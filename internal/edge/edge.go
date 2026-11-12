@@ -123,6 +123,9 @@ type Edge struct {
 	ReplicaProbe  func(context.Context, string, string) (replicas.Copy, error)
 	replicaMu     sync.Mutex
 	replicaProbes *replicaProber
+	// retired: the hosts whose replica copy this box retired within the
+	// grace (#511 R28, retiredcopy.go). Reload writes it; ServeHTTP reads it.
+	retired retiredCopies
 
 	demoTraffic      *demoTrafficState
 	demoTrafficOnce  sync.Once
@@ -572,6 +575,10 @@ type upstream struct {
 	// the app carries the same fleet placement on its row and serves it from
 	// the socket, and must file what it sees (emitEdgeError).
 	viaTunnel bool
+	// handoff is an ArmReplica entry's replaced forward row, while it is
+	// still authoritative (replicaHandoff, R23); nil otherwise. Reload
+	// reads it from the map it replaces to carry it to the next.
+	handoff *replicaHandoff
 	// alias marks an entry mapped in from route_aliases: it shares the
 	// primary's proxy/route/hibernating verbatim (so hibernation wakes the
 	// primary's actEntry and #152's per-primary prober state applies), and
@@ -652,6 +659,12 @@ func newEdge(reg *registry.Registry, act Activator, hold localHold) (*Edge, erro
 	if gs, ok := act.(GenSource); ok && gs.GenerationsOn() {
 		e.gens, e.genPools = gs, NewGenPools()
 		gs.OnGenRetired(e.genPools.Retire)
+	}
+	// The activator refuses a request it fails before any app read for a
+	// copy this edge retired (#511 R28 review round 2), so it is handed
+	// the edge's retired-copy check before the first Reload.
+	if rs, ok := act.(interface{ SetRetiringCopy(func(string) bool) }); ok {
+		rs.SetRetiringCopy(e.retired.retiring)
 	}
 	if err := e.Reload(); err != nil {
 		return nil, err
@@ -962,6 +975,10 @@ func (e *Edge) Reload() error {
 		return err
 	}
 	m := make(map[string]upstream, len(routes))
+	// prevMap is the map this reload replaces: only Reload publishes, under
+	// reloadMu, so it is the one requests are being served from. A replica
+	// set's handoff (R23) is judged against the host's entry in it.
+	prevMap := e.current()
 	// The hosts the activator should manage after this reload — feeds both the
 	// per-upstream gate and the retire pass below.
 	managed := make(map[string]bool)
@@ -1080,6 +1097,8 @@ func (e *Edge) Reload() error {
 		// ten: the tenancy of a host served through a tunnel (upgrades.go),
 		// from the same value that picks the arm's destination below.
 		var ten tenancy
+		// handoff: an ArmReplica entry's replaced forward row (R23).
+		var handoff *replicaHandoff
 		// served is the fleet arm's answer for this row (FleetArmVerdict's
 		// Arm): the fleet cases below take their fleet from it, and nothing
 		// else reaches a fleet's tunnel. The arm itself is DispatchArm, the
@@ -1092,7 +1111,11 @@ func (e *Edge) Reload() error {
 		switch arm {
 		// Sets select only live assigned copies, before legacy fleet fallback.
 		case ArmReplica:
-			p := replicaProxy(t.Host, served.Fleet, e.replicaProberForRouting(), e.tunnels)
+			prober := e.replicaProberForRouting()
+			prevUp, had := prevMap[t.Host]
+			handoff = replicaHandoffFor(t, served, prevUp, had, prober)
+			p := replicaProxy(t.Host, served.Fleet, prober, e.tunnels)
+			p.Transport.(*replicaTransport).handoff = handoff
 			p.ModifyResponse = classifyMoveStreams(e.responseModifier(t))
 			proxy, viaTunnel = p, true
 			ten = tenancy{Arm: ArmReplica, Account: served.Account, App: served.App, Fleet: served.Fleet}
@@ -1210,7 +1233,7 @@ func (e *Edge) Reload() error {
 			// (hib); viaTunnel is false in this arm by construction.
 			var p *httputil.ReverseProxy
 			if e.gens != nil && t.ActivatorOwned() {
-				p, genManaged = appSocketProxy(t.Host, e.gens, e.genPools), true
+				p, genManaged = appSocketProxyFor(t.Host, e.gens, e.genPools, ManyCopies(t), e.retired.retiring), true
 			} else {
 				p = unixProxy(t.Socket)
 			}
@@ -1394,7 +1417,7 @@ func (e *Edge) Reload() error {
 				"route %s is a hibernating instance but this box has no activator, so nothing here will create %s or start its process. If this box runs `carlos agent`, set CARLOS_HIBERNATE_BUCKET in /etc/carlos/host.env and restart carlos-edge; `carlos edge` on its own never runs instances.",
 				t.Host, t.Socket))
 		}
-		m[t.Host] = upstream{demoAPIProxy: demoAPIProxy, proxy: proxy, route: t, hibernating: hib, viaTunnel: viaTunnel, genManaged: genManaged,
+		m[t.Host] = upstream{demoAPIProxy: demoAPIProxy, proxy: proxy, route: t, hibernating: hib, viaTunnel: viaTunnel, genManaged: genManaged, handoff: handoff,
 			rate: e.parseRateSettings(t), tenancy: ten, localBackend: !viaTunnel && (arm == ArmSocket || hib)}
 	}
 	// Path routes, folded BEFORE aliases so an alias of a prefix-routed
@@ -1559,6 +1582,9 @@ func (e *Edge) Reload() error {
 	}
 	e.haIngressBlocked.Store(&blockedIngress)
 	e.demoNames.Store(&demoNames)
+	// Before the publication: a request that misses a retiring copy's host
+	// in m must already find it retiring (R28).
+	e.noteRetiredCopies(prevMap, m)
 	e.upstreams.Store(&m)
 	if h := e.hooks; h != nil && h.afterPublish != nil {
 		_ = h.afterPublish(id)
@@ -2408,6 +2434,14 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !pinned && r.URL.Path == replicaProbePath {
 		e.serveReplicaProbe(w, r, host, up.route, replicaProbe)
+		return
+	}
+	// A host this box no longer serves because its replica copy just
+	// retired (#511 R28): the hub may still send it requests until it
+	// drops the copy, so they are refused unprocessed for the hub to serve
+	// from another copy, never answered as an unknown host. After the
+	// probe's branch, so the hub's probe still fails and keeps the copy out.
+	if !ok && !pinned && e.refuseRetiredCopy(r, host) {
 		return
 	}
 	// GeoIP steps 3-4 (geoip spec §8.1, §8.2): decide once, keep it on the
@@ -4305,16 +4339,22 @@ var errFleetDark = errors.New("edge: fleet has no connected channel")
 // or "", and "" answers 503 with Retry-After (errFleetDark) until the box
 // reconnects or the console relabels the record.
 func fleetChannelFor(fleet, boxLabel string, authoritative bool, hub *TunnelHub) string {
+	// A channel that has ended or is draining (its box began shutting
+	// down, #511 R24) is not connected for this choice (Fable M4): the
+	// bound box's draining channel gives way to the fallback, and the
+	// fallback never picks one.
 	if boxLabel != "" {
-		if bound := fleet + "/" + boxLabel; hub.State(bound) == "connected" {
+		if bound := fleet + "/" + boxLabel; hub.serving(bound) {
 			return bound
 		}
 	}
 	if authoritative {
 		return ""
 	}
-	if names := hub.ConnectedOfFleet(fleet); len(names) > 0 {
-		return names[0]
+	for _, name := range hub.ConnectedOfFleet(fleet) {
+		if hub.serving(name) {
+			return name
+		}
 	}
 	return ""
 }
@@ -4348,7 +4388,45 @@ func fleetProxy(fleet, boxLabel string, authoritative bool, hub *TunnelHub) *htt
 			if name == "" {
 				return nil, errFleetDark
 			}
-			return hub.transportFor(name).RoundTrip(req)
+			// replicaRoundTrip sends exactly as transportFor would. The body
+			// goes through an attempt view, so a request the connection
+			// refused before writing it keeps its body whole.
+			var view *replicaAttemptBody
+			attempt := req
+			if req.Body != nil && req.Body != http.NoBody {
+				view = &replicaAttemptBody{src: req.Body}
+				attempt = req.Clone(req.Context())
+				attempt.Body = view
+			}
+			resp, reach, err := hub.replicaRoundTrip(name, attempt)
+			// A request that never reached a bound channel that has ended
+			// or is draining (#511 R22, R24; review round 2) goes to
+			// another connected box of the fleet when the row allows a
+			// fallback (no label): the same rule 2 a dark bound box gets,
+			// applied the moment the attempt proves the box never saw it,
+			// before the ping reaps the channel. A request that may have
+			// reached the box never falls back.
+			if err != nil && reach == reachNotWritten && !authoritative && (view == nil || !view.read.Load()) && hub.replicaChannelLost(name) {
+				if next := fleetChannelFor(fleet, boxLabel, authoritative, hub); next != "" && next != name {
+					name = next
+					if view != nil {
+						view = &replicaAttemptBody{src: req.Body}
+						attempt = req.Clone(req.Context())
+						attempt.Body = view
+					}
+					resp, reach, err = hub.replicaRoundTrip(name, attempt)
+				}
+			}
+			// A request that never reached a channel that has ended or is
+			// draining (a GOAWAY, #511 R24), or that its box refused
+			// unprocessed (R26, R27: the box is shutting down or its app
+			// is down), with no box left to try, answers as a dark fleet
+			// does, 503 with Retry-After, never the transport's bare 502:
+			// the box used to answer such requests with its own 503.
+			if err != nil && (reach == reachRefused || (reach == reachNotWritten && hub.replicaChannelLost(name))) {
+				return nil, errFleetDark
+			}
+			return resp, err
 		}),
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if errors.Is(err, errFleetDark) {

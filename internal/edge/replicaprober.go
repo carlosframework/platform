@@ -19,11 +19,11 @@ const (
 	replicaProbeInterval = time.Second
 	replicaProbeFail     = 2
 	replicaProbeRise     = 2
-	// copy SR-3-C03 (provisional)
+	// copy SR-3-C03
 	replicaFailed = "this copy did not pass its health check"
-	// copy SR-3-C04 (provisional)
+	// copy SR-3-C04
 	replicaDisconnected = "this box's tunnel is disconnected"
-	// copy SR-3-C05 (provisional)
+	// copy SR-3-C05
 	replicaWaiting = "waiting for this copy to pass its health check"
 	// copy SR-3-C06 (provisional)
 	replicaStale = "this health answer belongs to an earlier instance or assignment"
@@ -71,6 +71,10 @@ type replicaJob struct {
 	count    upstreamState
 	sample   replicas.Copy
 	evidence replicas.Copy
+	// risen: this job's copy has passed its health check at least once
+	// (count.up). It survives ejection and reconnection, and goes with
+	// the job when Sync replaces it (Risen, R23).
+	risen bool
 }
 type replicaProber struct {
 	mu      sync.Mutex
@@ -269,6 +273,7 @@ func (p *replicaProber) record(j *replicaJob, conn *tunnelConn, c replicas.Copy,
 		failure = errors.New(reason)
 	}
 	current.count.recordProbe(failure, replicaProbeFail, replicaProbeRise, p.clock.Now())
+	current.risen = current.risen || current.count.up
 	current.sample.Healthy = current.count.up
 	current.sample.ObservedAt = p.clock.Now()
 	if current.count.up {
@@ -334,17 +339,57 @@ func (p *replicaProber) Snapshot(host string) replicas.Snapshot {
 	return p.snapshotLocked(rt)
 }
 func (p *replicaProber) Live(host string) []replicas.Copy {
-	var live []replicas.Copy
-	for _, c := range p.Snapshot(host).Copies {
-		if c.Healthy && !c.ObservedAt.IsZero() && p.clock.Now().Sub(c.ObservedAt) <= replicaProbeFail*replicaProbeInterval+replicaProbeTimeout {
-			live = append(live, c)
-		}
-	}
+	live, _ := p.Select(host, "")
 	return live
 }
 
-// Eject is for a pre-dispatch missing channel or a closed tunnel only. An
-// ordinary dispatched request error must be left to the health probes.
+// Select is Live and Risen(host, incarnation) from one snapshot, under one
+// hold of the prober's lock (R25): record flips a copy's health and its
+// risen latch in the same hold, so no first rise falls between them.
+func (p *replicaProber) Select(host, incarnation string) (live []replicas.Copy, risen bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	rt, ok := p.routes[host]
+	if !ok {
+		return nil, false
+	}
+	now := p.clock.Now()
+	for _, c := range p.snapshotLocked(rt).Copies {
+		if c.Healthy && !c.ObservedAt.IsZero() && now.Sub(c.ObservedAt) <= replicaProbeFail*replicaProbeInterval+replicaProbeTimeout {
+			live = append(live, c)
+		}
+	}
+	return live, incarnation != "" && p.risenLocked(rt, incarnation)
+}
+
+// Risen reports whether any copy of host's current set, in incarnation, has
+// passed its health check since its job began: the moment a replaced
+// forward row stops being authoritative (replicaHandoff, R23).
+func (p *replicaProber) Risen(host, incarnation string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	rt, ok := p.routes[host]
+	if !ok {
+		return false
+	}
+	return p.risenLocked(rt, incarnation)
+}
+
+func (p *replicaProber) risenLocked(rt registry.Route, incarnation string) bool {
+	host := rt.Host
+	var boxes []string
+	_ = json.Unmarshal([]byte(rt.FleetBoxes), &boxes)
+	for _, box := range boxes {
+		if j := p.jobs[replicaSlot{host, box}]; j != nil && j.key.incarnation == incarnation && j.risen {
+			return true
+		}
+	}
+	return false
+}
+
+// Eject is for a copy whose connection is gone or refusing new streams
+// (TunnelHub.replicaChannelLost), found on a request's failure (R22). An
+// ordinary request error must be left to the health probes.
 func (p *replicaProber) Eject(host, box string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

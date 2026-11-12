@@ -3,12 +3,15 @@ package console
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/apppolicy"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -25,7 +28,11 @@ const (
 	copiesUnread   = "could not check every instance, release and fleet box, so the copy count was left unchanged. try again"
 	copiesManaged  = "more than one copy is available for platform-managed instances on an owned fleet only"
 	copiesMoving   = "this instance has an import or move in progress. finish it before changing the copy count"
-	copiesOverlap  = "more than one copy requires overlap deploys. select an overlap-compatible release and app policy first"
+	copiesOverlap  = "more than one copy needs a release and app policy that let each copy switch builds while its old build keeps serving. change them first"
+	// copy SR-4-C85 (#511 drill 1, R19)
+	copiesSize = "%d copies need %d boxes with room for size %s. this fleet has %d. choose a smaller size"
+	// copy SR-4-C91 (#511 drill 1 round 1, Astra A2)
+	copiesServing = "%s serves a copy of %s and has no room for size %s. choose a smaller size or move the instance first"
 )
 
 func atReplicaFloor(build string) bool {
@@ -34,12 +41,16 @@ func atReplicaFloor(build string) bool {
 	return ok && valid && v.Compare(floor) >= 0
 }
 
+// replicasActive is count admission's floor: the console and every box of
+// a fleet read whole at StatelessReplicasFloor, each box fresh and with no
+// automatic rollback below the floor left to it (RollbackAtReplicaFloor;
+// R16 and its amendment: only an unfinished apply restores carlos.prev).
 func (v *fleetView) replicasActive(consoleRelease string) bool {
 	if v == nil || !v.Complete || !atReplicaFloor(consoleRelease) {
 		return false
 	}
 	for _, b := range v.Boxes {
-		if !b.Fresh || !b.AtReplicaFloor {
+		if !b.Fresh || !b.AtReplicaFloor || !b.RollbackAtReplicaFloor {
 			return false
 		}
 	}
@@ -92,7 +103,20 @@ func (s *Server) handleAPICopies(w http.ResponseWriter, r *http.Request) {
 	var ref *doorRefusal
 	var got int
 	err := s.claimAppMutation(ctx, acct, app, "copies", func(ctx context.Context) error {
+		if *req.Copies > 1 {
+			// The stateless replicas floor (replicafloor.go): from the
+			// barrier through the config write under replicaFloorMu, so a
+			// system publication below the floor and these copies cannot
+			// both pass.
+			defer s.lockReplicaFloor()()
+		}
 		ref = s.copiesRefusal(ctx, acct, app, *req.Copies, nil)
+		if ref == nil && *req.Copies > 1 {
+			ref = s.replicaPolicyBarrier(ctx, acct, app)
+		}
+		if ref == nil && *req.Copies > 1 {
+			ref = s.copiesBaselineRefusal(ctx, acct, app)
+		}
 		if ref != nil {
 			return &statelessSelectionError{ref}
 		}
@@ -260,6 +284,16 @@ func (s *Server) copiesRefusal(ctx context.Context, acct *Account, app string, n
 	if n > available {
 		return refuse(fmt.Sprintf(copiesCapacity, n, n, available))
 	}
+	// The same predicate placement uses (replicaCandidates), at each
+	// instance's effective size, its policy default included (#511 drill
+	// 1, R19): a count placement could not place is refused here, rather
+	// than accepted and then left unplaced.
+	// The serving-box check applies only when the count is raised (round
+	// 2): lowering it never needs a box to take a copy.
+	raising := n > appconfig.CopiesOf(&cfg.manifest)
+	if ref := s.copiesSizeRefusal(ctx, acct, app, v, n, recs, rootfs, raising); ref != nil {
+		return ref
+	}
 	// Reuse the heartbeat read already memoized by loadFleetView. Only this
 	// fleet's current roster can supply evidence about an instance's build.
 	beats, complete, err := s.loadBoxes(ctx, s.cfg.Releases, "fleets/"+fleet+"/")
@@ -330,6 +364,61 @@ func (s *Server) copiesRefusal(ctx context.Context, acct *Account, app string, n
 		if rec.Pin != "" {
 			if ref := verify(rec.Pin); ref != nil {
 				return ref
+			}
+		}
+	}
+	return nil
+}
+
+// copiesSizeRefusal refuses n copies when fewer than n of the fleet's
+// boxes are eligible for some live instance at its effective size
+// (apppolicy.Policy.SizeFor, standard when none), by placement's own
+// predicate (replicaCandidates). An app with no live instance yet is
+// judged at its default size. A policy that cannot be read refuses.
+func (s *Server) copiesSizeRefusal(ctx context.Context, acct *Account, app string, v fleetView, n int, recs []provision.Record, rootfs, raising bool) *doorRefusal {
+	policy, _, err := apppolicy.Get(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, time.Now())
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: copiesUnread}
+	}
+	live := make([]provision.Record, 0, len(recs))
+	for _, rec := range recs {
+		if !rec.Retired {
+			live = append(live, rec)
+		}
+	}
+	if len(live) == 0 {
+		runtime := ""
+		if rootfs {
+			runtime = provision.RuntimeRootfsV1
+		}
+		live = append(live, provision.Record{Runtime: runtime})
+	}
+	for _, rec := range live {
+		size := replicaSizeName(policy.SizeFor(rec.Host, rec.CreatedAt))
+		candidates, err := replicaCandidates(rec, v, n, size)
+		if err != nil {
+			return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: copiesUnread}
+		}
+		fit := 0
+		eligible := map[string]bool{}
+		for _, c := range candidates {
+			if c.Eligible {
+				fit++
+				eligible[c.Label] = true
+			}
+		}
+		if fit < n {
+			return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(copiesSize, n, n, size, fit)}
+		}
+		// Raising copies keeps the serving box (round 1, Astra A2): one
+		// that cannot hold the size is refused here, never retired.
+		// Lowering is never refused by it (round 2).
+		if !raising {
+			continue
+		}
+		for _, box := range replicaServingBoxes(rec, v) {
+			if !eligible[box] {
+				return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(copiesServing, box, rec.Host, size)}
 			}
 		}
 	}

@@ -432,12 +432,12 @@ func (s *Server) handleAPISystemUpdate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// The rootfs, regional and fleet forward floors, the same way, for a
-	// named release: the job asks again before it reserves or writes
+	// The rootfs, regional, fleet forward and stateless replicas floors,
+	// the same way, for a named release: the job asks again before it reserves or writes
 	// (promoteHostUpdate), which also covers the latest release and an
 	// upload.
 	if in.Version != "" {
-		if _, err := s.systemFloorGate(r.Context(), in.Component, in.Channel, in.Version, in.AllowBelowRootfsFloor, in.AllowBelowRegionalFloor, in.AllowBelowFleetForwardFloor); errors.Is(err, errRootfsFloorPromotion) || errors.Is(err, errRegionalFloorPromotion) || errors.Is(err, errFleetFloorPromotion) {
+		if _, err := s.systemFloorGate(r.Context(), in.Component, in.Channel, in.Version, in.AllowBelowRootfsFloor, in.AllowBelowRegionalFloor, in.AllowBelowFleetForwardFloor); errors.Is(err, errRootfsFloorPromotion) || errors.Is(err, errRegionalFloorPromotion) || errors.Is(err, errFleetFloorPromotion) || errors.Is(err, errReplicaFloorPromotion) {
 			jsonError(w, http.StatusConflict, err.Error())
 			return
 		}
@@ -972,7 +972,7 @@ func (s *Server) handleAPISystemRollback(w http.ResponseWriter, r *http.Request)
 	p, err := s.rollbackHostUpdate(r.Context(), in.Component, in.Channel, addr, in.AllowBelowRootfsFloor, in.AllowBelowRegionalFloor, in.AllowBelowFleetForwardFloor)
 	var held activationHeldError
 	switch {
-	case errors.Is(err, errRootfsFloorPromotion), errors.Is(err, errRegionalFloorPromotion), errors.Is(err, errFleetFloorPromotion):
+	case errors.Is(err, errRootfsFloorPromotion), errors.Is(err, errRegionalFloorPromotion), errors.Is(err, errFleetFloorPromotion), errors.Is(err, errReplicaFloorPromotion):
 		jsonError(w, http.StatusConflict, err.Error())
 		return
 	case errors.Is(err, release.ErrCASConflict):

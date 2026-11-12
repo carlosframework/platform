@@ -444,7 +444,8 @@ func (a *Service) cleanupFailedWake(ctx context.Context, e *actEntry, rt registr
 			w.stopOutcome.replicaClosed = true
 		}
 	}
-	if !legacy && (a.gens || w.genUnproven || w.proc != nil) && !a.failedWakeStopped(rt, w.gen, w.proc, w.launchLayout) {
+	checked := !legacy && (a.gens || w.genUnproven || w.proc != nil)
+	if checked && !a.failedWakeStopped(rt, w.gen, w.proc, w.launchLayout) {
 		// Its leader did not exit (ErrStillRunning, a failed kill) or its
 		// child is not proven empty.
 		w.stopOutcome.mainExited = false
@@ -492,6 +493,21 @@ func (a *Service) cleanupFailedWake(ctx context.Context, e *actEntry, rt registr
 	}
 	if w.gen.Stateless && lease == nil {
 		w.stopOutcome.replicaClosed, w.stopOutcome.leaseReleased = true, true
+		// A stateless wake's only uncertainty is its generation (it
+		// starts no replica, and its sidecar comes after a healthy start).
+		// Proven stopped above, that uncertainty is discharged, as the
+		// reaper discharges a retained one: otherwise StopUncertain stays
+		// true with no retained wake left to clear it, and a restarted
+		// permit holder's failed cold wake wedges its permit (#511, P1b).
+		// A legacy start's proof already did this; a start left with an
+		// unproven legacy unit, or with nothing proven, keeps it.
+		if checked && !w.legacyUncertain {
+			w.stopOutcome.mainStop, w.stopOutcome.mainExited = true, true
+			w.stopOutcome.uncertain = false
+			if w.sidecar == nil {
+				w.stopOutcome.sidecarStop, w.stopOutcome.sidecarExited = true, true
+			}
+		}
 		return
 	}
 	w.stopOutcome.leaseReleased = a.giveBack(ctx, rt.Host, lease)

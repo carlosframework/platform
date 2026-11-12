@@ -57,15 +57,21 @@ func (s *Server) systemFloorGate(ctx context.Context, component, channel, target
 }
 
 // systemFloorSnapshot is systemFloorGate returning the judged pointer too
-// (nil for none): promoteHostUpdate judges the fleet forward and regional
-// floors on it again under fleetFloorMu and regionalMu just before it
-// publishes (fleetFloorPublish, regionalFloorPublish).
+// (nil for none): promoteHostUpdate judges the fleet forward, replicas and
+// regional floors on it again under fleetFloorMu, replicaFloorMu and
+// regionalMu just before it publishes (fleetFloorPublish,
+// replicaFloorPublish, regionalFloorPublish). The stateless replicas floor
+// (replicaFloorJudge, no override) judges both a pointer and a first
+// publication.
 func (s *Server) systemFloorSnapshot(ctx context.Context, component, channel, target string, allowRootfs, allowRegional, allowFleet bool) (*release.SystemPointer, string, error) {
 	cur, etag, err := release.GetSystemPointer(ctx, s.cfg.Releases, release.RootSigner(s.cfg.Key).RootPublicKey(), component, channel)
 	if errors.Is(err, os.ErrNotExist) {
 		// A first publication: the rootfs and regional floors have nothing
 		// to protect, the fleet forward floor still judges it (spec §9).
-		return nil, etag, s.fleetForwardFloorJudge(ctx, channel, nil, target, allowFleet)
+		if err := s.fleetForwardFloorJudge(ctx, channel, nil, target, allowFleet); err != nil {
+			return nil, etag, err
+		}
+		return nil, etag, s.replicaFloorJudge(ctx, channel, nil, target)
 	}
 	if err != nil {
 		return nil, "", err
@@ -76,7 +82,10 @@ func (s *Server) systemFloorSnapshot(ctx context.Context, component, channel, ta
 	if err := s.regionalFloorJudge(ctx, channel, cur, target, allowRegional); err != nil {
 		return cur, etag, err
 	}
-	return cur, etag, s.fleetForwardFloorJudge(ctx, channel, cur, target, allowFleet)
+	if err := s.fleetForwardFloorJudge(ctx, channel, cur, target, allowFleet); err != nil {
+		return cur, etag, err
+	}
+	return cur, etag, s.replicaFloorJudge(ctx, channel, cur, target)
 }
 
 // rootfsFloorJudge is the rootfs half of systemFloorGate's decision, on a

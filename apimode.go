@@ -18,6 +18,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,6 +45,7 @@ import (
 	"github.com/carlosframework/platform/internal/ratelimit"
 	"github.com/carlosframework/platform/internal/registrar"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/replicas"
 	"github.com/carlosframework/platform/internal/schedule"
 	"github.com/carlosframework/platform/internal/telemetry"
 	"github.com/carlosframework/platform/internal/updatewords"
@@ -993,13 +995,20 @@ func proposedFromBody(body []byte) error {
 // of anything this call site doesn't already ask for.
 func (s *apiSession) promote(ctx context.Context, a apiAcct, app, version, channel string, hotfix, retry bool, messages ...string) (apiPromoteResult, error) {
 	message := firstMutationMessage(messages)
+	// A retry names this invocation, so the console treats a resend of the
+	// same request as that request (stateless replicas retry intent).
+	requestID := ""
+	if retry {
+		requestID = rand.Text()
+	}
 	in := struct {
-		Version string `json:"version"`
-		Channel string `json:"channel"`
-		Hotfix  bool   `json:"hotfix,omitempty"`
-		Retry   bool   `json:"retry,omitempty"`
-		Message string `json:"message,omitempty"`
-	}{version, channel, hotfix, retry, message}
+		Version   string `json:"version"`
+		Channel   string `json:"channel"`
+		Hotfix    bool   `json:"hotfix,omitempty"`
+		Retry     bool   `json:"retry,omitempty"`
+		Message   string `json:"message,omitempty"`
+		RequestID string `json:"request_id,omitempty"`
+	}{version, channel, hotfix, retry, message, requestID}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/promote"), in)
 	if err != nil {
 		return apiPromoteResult{}, err
@@ -3517,6 +3526,18 @@ type apiInstanceRecord struct {
 	// requests do not reach the fleet. Absent from an older console and for
 	// every other instance.
 	RouteHeld string `json:"route_held,omitempty"`
+	// DeployStatus is the console's one-line state of a replicated deploy
+	// (release, then one box at a time). Absent from an older console and
+	// for an instance without a copy assignment.
+	DeployStatus string `json:"deploy_status,omitempty"`
+	// DesiredCopies and Copies are the console's live view of an instance
+	// with more than one copy (replicaViews): one entry per assigned box,
+	// then one "missing" entry per slot no box holds. Absent from an older
+	// console and for an instance with one copy. The record stays one host:
+	// copies expand only when printed (instances_copies.go), so set and
+	// delete still name the host.
+	DesiredCopies int             `json:"desired_copies,omitempty"`
+	Copies        []replicas.Copy `json:"copies,omitempty"`
 }
 
 // apiConfigRefusal mirrors the console's configRefusalView

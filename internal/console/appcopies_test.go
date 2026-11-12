@@ -11,6 +11,7 @@ import (
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/replicas"
 	"github.com/carlosframework/platform/internal/seeds"
 	"github.com/carlosframework/platform/internal/status"
 )
@@ -26,6 +27,7 @@ func copiesWorld(t *testing.T) (*consoleFixture, string) {
 			r.Hibernate = new(bool)
 			r.FleetBox = []string{"pi-1", "pi-2"}[i]
 		})
+		copiesBaseline(t, fx, host, []string{"v1", "v2"}[i])
 	}
 	shipStatelessFloorRelease(t, fx, "shop", "v1")
 	shipStatelessFloorRelease(t, fx, "shop", "v2")
@@ -40,6 +42,20 @@ func copiesWorld(t *testing.T) (*consoleFixture, string) {
 	}
 	return fx, token
 }
+
+// copiesBaseline gives host's record a legacy released deploy of ver:
+// the instance's last good build (R13), so copies above 1 may be set.
+func copiesBaseline(t *testing.T, fx *consoleFixture, host, ver string) {
+	t.Helper()
+	placementEdit(t, fx, host, func(r *provision.Record) {
+		inc, err := provision.Incarnation(r.Account, r.App, r.Host, r.CreatedAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.ReplicaDeploy = &replicas.Deploy{ID: "deploy-" + host, Incarnation: inc, Target: replicas.Build{Version: ver, Digest: "canonical"}, Phase: "released", Revision: 1}
+	})
+}
+
 func copiesManifest(t *testing.T, fx *consoleFixture, stateless, hibernate bool, swap string) {
 	t.Helper()
 	ctx := context.Background()
@@ -74,6 +90,14 @@ func copiesManifest(t *testing.T, fx *consoleFixture, stateless, hibernate bool,
 }
 func copiesBeat(t *testing.T, fx *consoleFixture, box, rel string, at time.Time) {
 	t.Helper()
+	writeCopiesBeat(t, fx, box, rel, "none", at)
+}
+
+// writeCopiesBeat is box's heartbeat at release rel with its rollback
+// binary (carlos.prev) at prev: "none" when it has none, "" unknown.
+// finished, when given, is the heartbeat's apply_finished.
+func writeCopiesBeat(t *testing.T, fx *consoleFixture, box, rel, prev string, at time.Time, finished ...bool) {
+	t.Helper()
 	hosts := map[string]status.HostRollout{}
 	host := "a.example.com"
 	if box == "pi-2" {
@@ -84,7 +108,7 @@ func copiesBeat(t *testing.T, fx *consoleFixture, box, rel string, at time.Time)
 		ver = "v2"
 	}
 	hosts[host] = status.HostRollout{Account: fx.sqid, App: "shop", Serving: ver, Installed: ver, Awake: true}
-	b := status.Box{Label: box, GeneratedAt: at, Metrics: &status.BoxMetrics{Release: rel, RootfsReady: true, Rollout: &status.RolloutReport{Hosts: hosts}}}
+	b := status.Box{Label: box, GeneratedAt: at, Metrics: &status.BoxMetrics{Release: rel, PrevRelease: prev, ApplyFinished: len(finished) > 0 && finished[0], RootfsReady: true, Rollout: &status.RolloutReport{Hosts: hosts}}}
 	if err := status.WriteBox(context.Background(), release.NewPrefixStore(fx.rel, "fleets/pi/"), b); err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +162,7 @@ func TestCopiesApplyToEveryInstance(t *testing.T) {
 	if _, err := appconfig.SetSwapPolicy(context.Background(), fx.rel, fx.sqid, "shop", "hold", 0); err != nil {
 		t.Fatal(err)
 	}
-	if code, out := copiesPut(t, fx, token, `{"copies":2}`); code != 409 || !strings.Contains(out, "overlap deploys") {
+	if code, out := copiesPut(t, fx, token, `{"copies":2}`); code != 409 || !strings.Contains(out, copiesOverlap) {
 		t.Fatalf("policy: %d %s", code, out)
 	}
 }

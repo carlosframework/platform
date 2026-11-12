@@ -10,6 +10,181 @@
 
 **Spec:** `docs/superpowers/specs/2026-11-01-stateless-replicas-design.md` (rev 2, approved 2026-11-01).
 
+## Refresh 2026-11-11 (binding; overrides the task text below where they differ)
+
+Plan 4 was written against main of 2026-11-01. It is refreshed here against main 5c9fc1c2. Region HA has moved since then: hadrain, harelease, hacache, §25 held requests, DR-5, the group roll verb and W6 ingress drain. So has 225c41d0 (#875). The full drift check is in the controller's `.superpowers/sdd/2026-11-01-stateless-replicas-4-deploy-and-drill/drift-report.md`. The rulings, numbered D1-D12:
+
+- **D1, deploy IDs stay box-minted.** The coordinator box selects the ID with `FailureBook.ReplicaDeployID` (`internal/rollout/failures.go:1331`), as Plan 1 built it. There is no console `beginReplicaDeploy` allocator, so there is only one ID authority. A retry stays the existing explicit deploy or instances-retry action, which clears the book's selection.
+- **D2, Task 1 extends the existing release record and does not add a second one.**
+  - The new transitions are order, permit, ACK, done and halt. They go through a typed `provision.SetRecordReplicaDeploy(ctx, s, id, expectedRevision uint64, change replicas.DeployChange, now time.Time, proof ...SoleFleetBox)`.
+  - That function keeps F8's `SoleFleetBox` re-check and the expected revision, matching `SetRecordReplicaRelease` (`internal/provision/replicadeploy.go:14`).
+  - `ReplicaSwapActive` and `HaltRecordReplicaDeploy` (`internal/provision/replicaassignment.go:268-295`) stay the source of truth for an active step.
+  - `POST .../release` (`internal/console/routedecls.go:422`) stays unchanged, for v0.34.x boxes at copies=1. A sibling `POST .../deploy` carries the swap transitions; only boxes at StatelessReplicasFloor call it.
+  - Files added: `internal/console/replicacoordinator.go`, `internal/console/routedecls.go`, `internal/host/replicacoordinator.go`, `internal/activator/statelessrelease.go` and `internal/provision/replicaassignment.go`.
+  - The worker's `Note(rec)` is fed from `RecordFactsOf`/`WithReplicaReleaseObservation` and the existing `CoordinationClient` tick. There is no new poller.
+- **D3, Task 1 shrinks.** Plan 1 already built these, so they are not rebuilt:
+  - the one-copy phases (pending, releasing, released, failed, unknown) and their replay and retake rules;
+  - closing a dead term's releasing phase as unknown (`statelessrelease.go:91-99`);
+  - commandless releases;
+  - a retry getting a new ID.
+
+  The task is the multi-box part: order, a single outstanding permit, ACK authentication by ActiveBox, and one path for promotion, rollback and first deploy.
+- **D4, Task 2: a returning box's target.** For a record with `ReplicaAssignment`, a returning box takes its target from the record's `ReplicaDeploy`: the last released or done target. F10's local `committedGood` recovery (`internal/activator/rootfsrelease.go:1014`, `internal/activator/stateless.go:389`) applies only to records with no assignment. `TestReplicaReturnsAfterDeploy` covers both.
+- **D5, Task 2: the HA start gates still apply.**
+  - `ReplicaSwap` and the cold join go through `tenantStartRefusal`: W6 `TenantStartsClosed` (`internal/activator/group_admission.go:15`) and the §25 start fence. A refused start sends no ACK and grants no next permit, and a test case covers it.
+  - The old generation's stop respects outstanding admission tickets (`handover.go:167`).
+  - In the path list, "held" means hold-swap, not §25 held requests, and F10 recovery is added to that list.
+  - Files added: `internal/activator/stateless.go`, `statelessrelease.go` and `group_admission.go`.
+- **D6, Task 3.**
+  - It also fixes F2: `carlos restart` refuses fleet instances.
+  - `carlos console` lives in `interactive_cli.go:613`, which is added to Files.
+  - The console reads Plan 3's snapshot socket `/run/carlos/.replicas/health.sock` (0700, agent uid). An explicit step decides that access: a group-readable mode, or a console-uid check per Plan 3's Q7.
+  - `doorRefusal` literals are keyed, and every 503 carries `Retry-After`.
+  - The docs say the edge page cache and purges are per copy.
+  - The `docs/site/cli.md` edits must pass `go test ./internal/docsite`.
+- **D7, Task 4 builds on 225c41d0.**
+  - `sizeBoxes` already narrows to the placed fleets (`internal/console/policysize.go:96-186`). It now also reports `fleetOnly`, and only then is `fleetSizeRefusal` (the budget `max(0, total - max(1 GiB, total/8))`) chosen over the quarter rule.
+  - The same predicate replaces `sizeRefusal` at `internal/console/replicaplacement.go:151`.
+  - "Spare boxes" means every active roster row of the placed fleet, assigned or not (`policysize.go:154-166`).
+  - Fleet tiers are refused for gVisor-family units (`internal/instancectl/gen.go:86`).
+  - The create door has no size check today, so adding one there is new work in its create handler.
+  - Index anchor `policysize.go:262` becomes `:339`.
+  - First-user check: a t4g.xlarge fleet box (about 15.6 GiB reported) has a budget of about 13.6 GiB, so the 12g tier fits.
+- **D8, follow-ups ride this branch.** They are the 11-04 smoke findings that matter for a first real user:
+  - F11: about 4 s of 503s and a false "deploy stopped" log on the stateful-to-stateless switch;
+  - F1b: no reason is shown for a stuck rollout;
+  - F4: a region line appears on fleet creates;
+  - F7: a premature "wake failed" line.
+
+  Each is a small commit with a witness. They land after Task 3 and before Task 5.
+- **D9, Task 5 publication judge.**
+  - The judge is `replicaFloorJudge(ctx, channel string, cur *release.SystemPointer, target string) error`. It is called from both branches of `systemFloorSnapshot` (`internal/console/rootfsfloor.go:63-82`) and re-judged under the floor mutex, as `fleetFloorPublish` is. There is no override flag.
+  - The copies door (`internal/console/appcopies.go:84`) takes the same mutex. The lock order is fleet, then replica, then regional.
+  - Count admission already refuses copies above 1 below the floor (`appcopies.go:31-46,251-252`). The new work is the publication side and the root backstop.
+  - Files added: `internal/console/hostactivation.go`, `apisystemupdate.go`, `fleetfloor.go` and `regionalfloor.go`.
+  - The group roll verb joins the publication audit, with its exclusion reason written down.
+- **D10, Task 5 root backstop.** `replicaFloorAllows` sits inside `activationRule` (`internal/host/systemapply.go:1336`), modelled on `errExecSandboxFloor`. W6's `refusalsBeforeDrain` (`:351`) therefore refuses before any load-balancer drain.
+- **D11, region HA guards (8a3d302, 2026-11-11).**
+  - Read region HA spec §25 and §7.5 first (`docs/superpowers/specs/2026-10-26-region-ha-without-claims-design.md`, lines 1049-1340 and 341-384). §25.15 is binding where it differs.
+  - The replica coordinator stays a record field and never becomes an HA `lock.json`.
+  - Copies stay refused for HA records.
+  - Any new S3 client in activator, console, edge or host uses `s3compat`.
+  - Every task touching activator, edge or placement runs these locally, targeted, and CI runs them on the tip:
+    - `go test ./internal/grouproll ./internal/grouprollaws -count=1`
+    - `go test . -run 'TestRegionHA' -count=1`
+- **D12, the drill.**
+  - It is a live window booked with 8a3d302 on #421, one window at a time.
+  - It hard-stops only a drill fleet box: the pre-approved 2x t4g.small fleet (P21), never an HA group member or a fixed HA box.
+  - The candidate build may use v0.35.0 only as an untagged dev candidate. The public v0.35.0 is cut by 8a3d302 after v0.34.46 and follows the normal dev-first roll.
+  - 8a3d302 also fixes `docs/region-ha-runbook.md:68`, whose `ha_floor` example reads v0.35.0.
+### Refresh round 2: Astra plan review, round 1 (R1-R8; these amend D1-D12)
+
+- **R1 (D1), one attempt per instance and build, across coordinators.**
+  - `ReplicaDeployID` runs only after the box holds the coordinator term. Today it runs before acquisition (`internal/activator/stateless.go:405`, `statelessrelease.go:63`); that call moves.
+  - It reconciles against the record before using its local book. If the record holds an attempt for the same incarnation and target that is not terminal, the box adopts that ID and overwrites its local selection. A local selection never wins over a durable attempt (today the local entry wins: `internal/rollout/failures.go:1341`).
+  - An explicit retry becomes durable, console-side: the retry action writes `RetryOf: <failed ID>` on the record. The coordinator consumes it exactly once by writing a new pending attempt that carries `RetryOf`. A successor that sees `RetryOf` already consumed mints nothing.
+  - Tests: two boxes with populated books; a coordinator change mid-attempt; a lost reply to the retry.
+- **R2 (D2), the permit lives apart from the release phase.**
+  - `ReplicaDeploy` gains a `Swap` sub-object: `Order`, `Completed`, `ActiveBox` and a permit revision. A permit stays unresolved from grant until a matching ACK, or until a halt that has proof the old generation stopped. A terminal release phase does not resolve it.
+  - `ReplicaSwapActive` is redefined as "an unresolved permit exists", which now covers the halted case. `HaltRecordReplicaDeploy` keeps the permit unresolved.
+  - Both writers (`/release` through `SetRecordReplicaRelease`, and `/deploy`) refuse a new ID while an unresolved permit exists.
+  - `done` is terminal and allows a new attempt: `replicadeploy.go:51` gains `done`.
+  - Tests: halt, then a new request, then the old box returns; two completed deploys in a row.
+- **R3 (D4), last good survives repeated failures.**
+  - The record keeps `LastGood`, the target of the last attempt whose release passed. It is written at the released transition and carried forward on every begin. Failed and unknown never clear it.
+  - The adapters at `internal/console/replicacoordinator.go:188` and `internal/host/replicacoordinator.go:54` copy `LastGood` on a new ID. Today they drop `Previous` on a new ID.
+  - A returning assigned box takes the attempt's target only when that release passed and the box is in `Completed`, or the deploy is `done`. Otherwise it takes `LastGood`. It never reruns a release, and never guesses from its own local state.
+  - A halted swap after a passed release is a different state from an unknown release result: the release phase stays released and the swap is halted.
+  - Tests: success, then failure, then failure, with stale local good state; a rollout halted partway.
+- **R4 (D9), the copies door checks published pointers.** Under the floor mutex, the copies door checks the published system pointers, as the fleet-create barrier does (`internal/console/fleetfloor.go:139,179`), not only the console build and box heartbeats (`appcopies.go:243`). An unreadable pointer refuses. Tests: both serialized orders, with the heartbeats unchanged.
+- **R5 (D10), the predicate runs at every activation step.**
+  - `replicaFloorAllows` is checked early in `activationRule`, before any drain.
+  - It is checked again at the commit step in `activationGuard` (`internal/host/systemapply.go:1231`), under its exclusion, and in forward recovery (`:2333`), whether or not a moves floor is armed.
+  - The evidence it reads is this box's records with copies or retiring assignments. That evidence is read inside the same exclusion.
+  - Tests: evidence changes after the early check; journal recovery.
+- **R6 (D7, D9, D10), large sizes are floor-gated at copies=1 too.**
+  - A fleet tier, or the relaxed budget, needs StatelessReplicasFloor on every possible destination whatever the copy count. The n==1 branch at `internal/console/replicaplacement.go:147` adds that floor when the size is a fleet tier.
+  - The publication judge also refuses a below-floor target while any record, or any app's default size, uses a fleet tier.
+  - Size-policy admission takes the same floor mutex.
+  - The root backstop also refuses a candidate that does not know a size used on this box, because `SizedLimit` would silently fall back (`internal/activator/size.go:21`).
+  - Tests: a single 12g copy; a default size set before any instance exists; scale-down from two copies.
+- **R7 (D2), how committed transitions reach the worker.**
+  - `Note(rec)` is fed by fanning out `ReconcileConfig.ReplicaObserved` (`internal/host/agent.go:3994`), keeping the placement worker's own observation, and by the existing fast tick (`:3234`).
+  - `WithReplicaReleaseObservation` is per attempt only.
+  - Test, through production wiring: a permit arrives while no launch attempt is running.
+- **R8 (D5), admission tickets across an overlap.**
+  - A ticket is tagged with the generation it selected at backend selection.
+  - Retiring the old generation waits only for tickets that selected the old one. Successor traffic is never awaited, and there is no HA `BeginMove` barrier for replicas.
+  - The retirement stop still goes through `swap.go:834`. The ACK follows the stop proof.
+  - Test: one request is paused between admission and selection while successor requests keep arriving; retirement stays bounded, and the ACK comes only after the stop proof.
+
+### Refresh round 3: Astra plan review, round 2 (R9-R13; refuse up front and enforce in one place)
+
+Round 2 found the same fault families again. Under stopping rule 2, these rulings refuse up front or centralise the enforcement; they do not add more per-path cases.
+
+- **R9 (R1), the durable attempt always wins.** The coordinator adopts the record's attempt ID in every phase: pending, releasing, released, failed, unknown or done. It mints a new ID only for a changed target or incarnation, or for an unconsumed durable `RetryOf`. The writer at `replicadeploy.go:51` enforces the same rule. Tests: takeover by a box with a populated book, after failed, after unknown and after done, with zero extra release commands.
+- **R10 (R5), the root floor is armed and only ever moves forward.** The box does not judge live registry evidence at activation.
+  - A durable root marker, "replica floor armed", is written once, before this box first projects anything that needs the floor: an assignment with copies above 1, a retiring assignment, or a fleet tier. It is written by the same root path that owns the existing moves floor (`rootMoves`, `readEffectiveMovesFloor`), and it is never cleared automatically.
+  - `activationRule`, `activationGuard` and forward recovery refuse a candidate below StatelessReplicasFloor whenever the marker is armed. That marker is the only evidence the guards read, so a projection writer racing the guards cannot invalidate the check.
+  - Tests: arm, then race a projection write after the final predicate, then attempt a downgrade, which is refused; journal recovery with the marker armed.
+- **R11 (R4, R6), one console barrier for all replica policy.**
+  - A single `replicaPolicyBarrier(ctx, need)` runs under the floor mutex. It checks the published system pointers (the `fleetfloor.go:139,179` pattern; an unreadable pointer refuses), the console build and the destination boxes.
+  - Every door whose result needs StatelessReplicasFloor calls it: copies, size override, default size, create with a size, and placement when the size is a fleet tier. The publication judge takes the same mutex.
+  - Tests: both orders, for copies 2 and for a 12g default, with the heartbeats unchanged.
+- **R12 (R6), the relaxed budget is only for fleet tiers.** Existing named sizes (small to xlarge) keep the quarter rule everywhere, so an old binary still applies an existing name exactly as before. Only the new fleet tiers (6g and up) use `FleetMemoryBudget`, and only they need the floor. The first user is unaffected: xlarge, 2 GiB, already fits a t4g.xlarge under the quarter rule. Test: xlarge on a 7990 MiB fleet box is still refused by the quarter rule; 6g on a 16 GiB fleet box is allowed.
+- **R13 (R3), copies above 1 need a durable baseline.**
+  - The first begin after the upgrade turns a legacy same-incarnation `released` record into `LastGood`.
+  - Raising copies above 1 is refused until the record holds `LastGood`, so a legacy record whose history is only failed or unknown must deploy successfully once first. That refusal uses a new SR-4 copy row: "deploy once, then set copies".
+  - Tests: legacy released, then upgrade, then failure, then failure, then a returning box joins A; a legacy failed record refuses copies 2.
+- **R14 (D2), parity.** `/deploy` is added to the coordinator row at `parity/parity.tsv:249`, and the parity docs and `internal/console/parity_test.go` stay green.
+
+- **R15 (Paul, 2026-11-11, option A; replaces R10's separate marker): the replica floor is the third root protocol floor.**
+  - It lives on the framework the moves and seeds floors already use (`internal/host/rootmovesfloor*.go`, `readRootProtocolBound`). Its exclusion, crash ordering, boot selector (`rootFloorBootCandidate`, `guardexec.go`) and recovery unit (`units/carlos-system-recover.service`) therefore enforce it, and nothing new is invented.
+  - Arming is a single transaction under that exclusion. It checks that the installed executable is at or above StatelessReplicasFloor, writes the bound durably, and only then authorises the first projection that needs the floor: copies above 1, a retiring assignment or a fleet tier.
+  - Tests:
+    - starting unarmed, concurrent activation and arming, in both orders;
+    - an armed bound, an unfinished journal and a below-floor `carlos.prev`, run through executable selection; that `.prev` is refused;
+    - the existing `testRootProtocolFloorCrashes` extended to the third floor.
+  - This closes Astra round 3's two P1s. Task 5 runs a root-scope census and a Fable review.
+
+- **R16 (Paul, 2026-11-11, option B+ after a Fable 5.2 steer; supersedes R15, R10, D10, R5 and R6's root bullet): no box-side replica floor backstop.**
+  - The root protocol floor framework engages only with a claims census (`internal/rootparticipation/production.go:78-82`). Claims are shelved, so real boxes take the legacy `/data/.moves` path and the recovery unit's shell clause, and A would have meant building that legacy path as well.
+  - An old v0.34.x binary on a box with copies costs availability, not correctness:
+    - an unpermitted swap;
+    - a returning box using its local `committedGood`;
+    - a 12g copy falling back to the build's tier.
+
+    It cannot run a second release, because R9's writer rule binds old boxes too.
+  - The console publication judge (D9, R4) and the single `replicaPolicyBarrier` (R11) remain.
+  - R11 additionally counts a box as at StatelessReplicasFloor only when its heartbeat `prev_release` is at the floor too (or prev is "none"). That closes the one automatic path back to an old binary: a failed first apply restoring `carlos.prev`.
+  - A manual root downgrade on a box with copies is not prevented. The Task 5 docs page says so.
+
+- **R17 (Paul, 2026-11-11, after Fable 5.2's scope steer; the first user confirmed one instance per app, two copies, and xlarge as enough): v0.35.0 scope.**
+  - **Kept:**
+    - Task 2 in full.
+    - Task 3's view only: `replicaViews`, the live "1 of 2" count and per-copy rows, plus one test that a run and a TTY start exactly once with two assigned boxes. Run pickup is already a single CAS (`internal/host/runs.go:224`), and attach is already single (`internal/console/apiinteractivebox.go:75`).
+    - F11.
+    - Task 5's publication judge and the copies-door barrier, with R4 and R16's `prev_release` rule, the docs page and `TestReplicaDrillAccounting`.
+  - **The drill is trimmed to the spec's four items:**
+    - the even spread;
+    - a hard-stop with zero failed reads, "1 of 2", worker heartbeats and websocket reconnect;
+    - the box returns and the spread evens again;
+    - one good deploy under load (release once, swaps in order) and one failing release.
+
+    Scale-down to 1 stays. The timing numbers (the 3 s view and the 5 s reconnect) are recorded as observations, because the spec says "within seconds". The drill reuses an existing rootfs Rails fixture if one fits.
+  - **Deferred to a later release:**
+    - Task 4 in full. R6, R11's size doors and R12 go with it; the barrier serves the copies door only.
+    - Task 3's `--box` flag, signed target grants, and per-box logs and metrics.
+    - F1b, F4 and F7.
+    - F2, unless restart cycles both copies at once; that gets checked in Task 3.
+  - The docs say to deploy apps one at a time.
+  - Production scale (separate worker instances, copy counts well above 2, per-process sizes) is #892.
+
+**Round limit.** This is the third and final plan round. If Astra's round 3 still finds a P1, the next step is to cut scope or ask Paul, not a fourth round.
+
+- **Test patterns.** Each task's red run names only its new tests, because `TestReplica(Release.*|Deploy.*|OnlyOne.*)$` already matches about 20 passing Plan 1 tests.
+- **Execution.** Opus implements; Astra reviews every task, and Fable is added for root, termination and the whole branch (Paul, 2026-11-08). Review rounds are capped at three.
+
 ## Global Constraints
 
 - Copy: use the series copy deck, ids `SR-<plan>-C<nn>`, pending until Paul's copy review; apply edits verbatim before building strings. No em dashes; neutral shop/example.com names.

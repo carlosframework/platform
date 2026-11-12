@@ -523,12 +523,20 @@ func withMovesFields(f edgesFile, dataDir, optDir string) edgesFile {
 	if fl, err := readLocalFloor(dataDir); err == nil && fl != nil {
 		f.MovesFloorMinRelease = fl.MinRelease
 	}
-	f.PrevRelease = ""
-	if _, err := os.Stat(systemPrevPath(optDir)); errors.Is(err, os.ErrNotExist) {
-		f.PrevRelease = "none"
-	} else if err == nil {
-		f.PrevRelease, _ = readLine(prevVersionPath(optDir))
-	}
+	f.PrevRelease = prevReleaseOf(optDir)
 	f.PrevAllowedFor, _ = readLine(prevAllowedPath(optDir))
 	return f
+}
+
+// prevReleaseOf is carlos.prev's release, from its version record: "none"
+// when there is no carlos.prev, "" when it cannot be told. The edges file
+// (withMovesFields) and the box's status report (#511 R16) both say it.
+func prevReleaseOf(optDir string) string {
+	if _, err := os.Stat(systemPrevPath(optDir)); errors.Is(err, os.ErrNotExist) {
+		return "none"
+	} else if err != nil {
+		return ""
+	}
+	v, _ := readLine(prevVersionPath(optDir))
+	return v
 }

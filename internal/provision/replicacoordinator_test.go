@@ -159,7 +159,7 @@ func TestCoordinatorPreservesDurableDeploy(t *testing.T) {
 	ctx, id := replicaFixture(t)
 	s, rec := fleetBoxFixture(t)
 	id.Incarnation, _ = Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
-	rec.ReplicaDeploy = &replicas.Deploy{ID: "deploy-a", Incarnation: id.Incarnation, Target: replicas.Build{Version: "v1", Digest: "digest"}, Previous: replicas.Build{Version: "v0", Digest: "previous"}, Phase: "released", Term: "old-term", Order: []string{"local"}, Completed: []string{"local"}, ActiveBox: "local", Revision: 4}
+	rec.ReplicaDeploy = &replicas.Deploy{ID: "deploy-a", Incarnation: id.Incarnation, Target: replicas.Build{Version: "v1", Digest: "digest"}, Previous: replicas.Build{Version: "v0", Digest: "previous"}, Phase: "released", Term: "old-term", Swap: replicas.Swap{Order: []string{"local"}, Completed: []string{"local"}, ActiveBox: "local", Permit: 3}, LastGood: replicas.Build{Version: "v1", Digest: "digest"}, RetryOf: "deploy-0", Revision: 4}
 	rec.FleetBox = "local"
 	key := RecordKey(id.Account, id.App, id.Host)
 	_, tag, err := s.Get(ctx, key)

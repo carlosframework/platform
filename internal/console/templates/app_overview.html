@@ -48,6 +48,11 @@
     <h2>Running</h2>
     <p class="tile-value">{{if eq .InstanceTotal 0}}—{{else if and (eq .InstanceExpected 0) (eq .InstanceUnknown 0)}}Served{{else if .MetricsUnavailable}}?{{else if eq .InstanceCounted 0}}?{{else}}{{.InstanceReporting}} of {{.InstanceCounted}}{{end}}</p>
     <p class="tile-detail">{{if eq .InstanceTotal 0}}nothing running yet{{else if and (eq .InstanceExpected 0) (eq .InstanceUnknown 0)}}static — the platform serves it, nothing to run{{else if or .MetricsUnavailable (and (eq .InstanceCounted 0) .InstanceUnknown)}}no data right now{{else if eq .InstanceCounted 0}}no readings for {{.InstanceNoReadings}} copies — stamp their units to see health{{else}}copies reporting{{if .InstanceAsleep}} · {{.InstanceAsleep}} asleep{{end}}{{if .InstanceNoReadings}} · {{.InstanceNoReadings}} no readings{{end}}{{end}}</p>
+    {{/* The hub's live count of an app whose instances run more than one
+         copy: SR-4-C01 when every copy has a reading, SR-4-C54 when any
+         does not, so a copy nobody can vouch for is never counted as
+         stopped. */}}
+    {{if .CopiesDesired}}<p class="tile-detail">{{if .CopiesUnknown}}{{.CopiesUnknown}} of {{.CopiesDesired}} copies have unknown status; {{.CopiesRunning}} are known to be running{{else}}{{.CopiesRunning}} of {{.CopiesDesired}} copies running{{end}}</p>{{end}}
   </a>
   <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/instances">
     <h2>Resources</h2>

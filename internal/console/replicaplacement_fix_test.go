@@ -165,7 +165,7 @@ func TestReplicaHaltDoesNotProjectUnwrittenLoad(t *testing.T) {
 	copiesBeat(t, fx, "pi-3", release.StatelessReplicasFloor, time.Now())
 	placementEdit(t, fx, "a.example.com", func(rec *provision.Record) {
 		inc, _ := provision.Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
-		rec.ReplicaDeploy = &replicas.Deploy{ID: "swap", Phase: "swapping", ActiveBox: "pi-2", Incarnation: inc, Revision: 1}
+		rec.ReplicaDeploy = &replicas.Deploy{ID: "swap", Phase: "released", Swap: replicas.Swap{Order: []string{"pi-1", "pi-2"}, Completed: []string{"pi-1"}, ActiveBox: "pi-2", Permit: 1}, Incarnation: inc, Revision: 1}
 	})
 	copiesBeat(t, fx, "pi-2", release.StatelessReplicasFloor, time.Now().Add(-time.Hour))
 	v, err := fx.srv.loadFleetView(context.Background(), "pi")
@@ -186,7 +186,7 @@ func TestReplicaHaltDoesNotProjectUnwrittenLoad(t *testing.T) {
 	if !reflect.DeepEqual(actual, v.Load) {
 		t.Fatalf("halt charged an unwritten assignment: %v actual %v", v.Load, actual)
 	}
-	if shopRec(t, fx, "a.example.com").ReplicaDeploy.Phase != "unknown" {
+	if d := shopRec(t, fx, "a.example.com").ReplicaDeploy; !d.Swap.Halted || d.Phase != "released" || d.Swap.ActiveBox != "pi-2" {
 		t.Fatal("loss did not halt")
 	}
 }
@@ -195,10 +195,10 @@ func TestReplicaLegacyActiveSwapDoesNotCreateSet(t *testing.T) {
 	fx, _, _ := replicaPlacementWorld(t)
 	placementEdit(t, fx, "a.example.com", func(rec *provision.Record) {
 		inc, _ := provision.Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
-		rec.ReplicaDeploy = &replicas.Deploy{ID: "swap", Phase: "swapping", ActiveBox: "pi-1", Incarnation: inc, Revision: 1}
+		rec.ReplicaDeploy = &replicas.Deploy{ID: "swap", Phase: "released", Swap: replicas.Swap{Order: []string{"pi-1"}, ActiveBox: "pi-1", Permit: 1}, Incarnation: inc, Revision: 1}
 	})
 	relabelPass(t, fx)
-	if rec := shopRec(t, fx, "a.example.com"); rec.ReplicaAssignment != nil || rec.ReplicaDeploy.Phase != "swapping" {
+	if rec := shopRec(t, fx, "a.example.com"); rec.ReplicaAssignment != nil || rec.ReplicaDeploy.Swap.ActiveBox != "pi-1" || rec.ReplicaDeploy.Swap.Halted {
 		t.Fatalf("legacy swap changed: %+v", rec)
 	}
 }

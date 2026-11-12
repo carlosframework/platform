@@ -742,6 +742,7 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/apps/{account}/{app}/source":                    claimSourceDownloadFixture(false),
 	"route POST /api/fleet/replicas/{account}/{app}/{host}/coordinator": {door: claimReplicaDoor("coordinator")},
 	"route POST /api/fleet/replicas/{account}/{app}/{host}/release":     {door: claimReplicaDoor("release")},
+	"route POST /api/fleet/replicas/{account}/{app}/{host}/deploy":      {door: claimReplicaDoor("deploy")},
 	"route GET /accounts": claimRead("renders only the signed-in person’s account memberships"),
 	// ---- methodless routes (the handler checks r.Method itself) ----
 	"route /api/economics/backhaul":     claimRead("operator backhaul report (GET only) computed from the economics view; writes nothing"),

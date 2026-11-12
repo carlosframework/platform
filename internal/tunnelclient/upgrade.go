@@ -91,12 +91,68 @@ func ValidUpgradeToken(tok string) bool {
 // ServeWith serves handler over the inverted conn until it dies, with the
 // server's stream count and receive windows taken from l.
 func ServeWith(conn net.Conn, handler http.Handler, l Limits) {
+	serveConn(conn, handler, l, nil)
+}
+
+// serveConn is ServeWith for a fleet tunnel when drain is not nil: its
+// streams can be refused (refuse.go), and once drain closes it refuses new
+// streams (#511 R24, R26). A nil drain serves exactly as ServeWith did.
+//
+// Draining refuses at the tunnel, before any handler (the upgrade shim,
+// the box's edge, its activator or an app) sees a new stream:
+//   - streamGate: a stream whose handler starts once drain is closed is
+//     reset with REFUSED_STREAM before the handler it wraps runs;
+//   - a graceful GOAWAY: once the connection's serve goroutine runs
+//     goAway, x/net's processFrame (server.go:1464, v0.62.0) discards
+//     every frame of a stream above the last stream it saw, before
+//     processHeaders, so no handler starts for it; the hub's ClientConn
+//     aborts such a stream with its "graceful shutdown GOAWAY" error, and
+//     once it has read the GOAWAY it refuses new streams before writing
+//     them. The hub retries all three on another copy whatever the method.
+//
+// Streams already accepted run to their end: the server closes the
+// connection only once they are done (goAwayTimeout after the last), or
+// the process exits under them, as before.
+func serveConn(conn net.Conn, handler http.Handler, l Limits, drain <-chan struct{}) {
 	srv := &http2.Server{
 		MaxConcurrentStreams:         l.MaxStreams,
 		MaxUploadBufferPerStream:     l.StreamWindow,
 		MaxUploadBufferPerConnection: l.ConnWindow,
 	}
-	srv.ServeConn(conn, &http2.ServeConnOpts{Handler: handler})
+	if drain == nil {
+		srv.ServeConn(conn, &http2.ServeConnOpts{Handler: handler})
+		return
+	}
+	// The base server exists only to carry the graceful shutdown to this
+	// one connection: ConfigureServer registers its onShutdown, and
+	// ServeConn registers the connection before its first ConnState call,
+	// so the drain waits for that call before shutting down.
+	registered := make(chan struct{})
+	var once sync.Once
+	base := &http.Server{ConnState: func(net.Conn, http.ConnState) { once.Do(func() { close(registered) }) }}
+	if err := http2.ConfigureServer(base, srv); err != nil {
+		conn.Close()
+		return
+	}
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-drain:
+		case <-done:
+			return
+		}
+		select {
+		case <-registered:
+		case <-done:
+			return
+		}
+		// No listener and no tracked connection: Shutdown runs the
+		// onShutdown hook (the GOAWAY) and returns.
+		_ = base.Shutdown(context.Background())
+	}()
+	rc := newRefusingConn(conn)
+	srv.ServeConn(rc, &http2.ServeConnOpts{Handler: streamGate{h: handler, drain: drain, conn: rc}, BaseConfig: base})
 }
 
 // upgradeShim is the box half of an upgrade, applied by Mark. A request

@@ -251,5 +251,5 @@ alert-signing-key	platform	internal		GET /alerts/signing-key			The public key al
 legacy-apps	platform	internal		GET /apps ; GET /apps/{app}			Old URLs kept as redirects into the account.
 billing-webhook	platform	internal		POST /billing/webhook			Stripe calls it.
 ses-events	platform	internal		POST /api/ses/events			Amazon SES delivery events.
-box-doors	platform	internal		POST /api/fleet/enrol ; GET /api/box/interactive/{id} ; GET /api/box/runs/{id} ; POST /api/fleet/replicas/{account}/{app}/{host}/coordinator ; POST /api/fleet/replicas/{account}/{app}/{host}/release			Doors boxes and managed fleets call, not people.
+box-doors	platform	internal		POST /api/fleet/enrol ; GET /api/box/interactive/{id} ; GET /api/box/runs/{id} ; POST /api/fleet/replicas/{account}/{app}/{host}/coordinator ; POST /api/fleet/replicas/{account}/{app}/{host}/release ; POST /api/fleet/replicas/{account}/{app}/{host}/deploy			Doors boxes and managed fleets call, not people.
 plumbing	platform	internal	__demo-snapshot ; __registry-child ; __rootfs-check-probe ; __rootfs-check-prepare ; __cgexec ; __cgprobe				Words the binary runs itself as, dispatched before the command switch.

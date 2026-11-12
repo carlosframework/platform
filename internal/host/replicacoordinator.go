@@ -46,12 +46,19 @@ func (s *replicaCoordinatorStore) coordinator(ctx context.Context, id replicas.I
 }
 func (s *replicaCoordinatorStore) releaseState(ctx context.Context, id replicas.Identity, change replicas.ReleaseChange) (replicas.Deploy, error) {
 	var result replicas.Deploy
+	var read *replicas.Deploy
+	readOK := false
 	err := release.WithAppMutation(ctx, s.store, id.Account, id.App, "host.replicaRelease", func(ctx context.Context) error {
 		current, _, err := provision.ReadRecordJudged(ctx, s.store, provision.JudgeFrom(ctx), id.Account, id.App, id.Host)
 		if err != nil {
 			return err
 		}
-		next := replicas.Deploy{ID: change.ID, Incarnation: id.Incarnation, Term: change.Term, Target: change.Target, Phase: change.Op}
+		read, readOK = nil, true
+		if current.ReplicaDeploy != nil {
+			d := current.ReplicaDeploy.Clone()
+			read = &d
+		}
+		next := replicas.Deploy{ID: change.ID, Incarnation: id.Incarnation, Term: change.Term, Target: change.Target, Phase: change.Op, RetryOf: change.RetryOf}
 		if next.Phase == "begin" {
 			next.Phase = "pending"
 		}
@@ -68,7 +75,17 @@ func (s *replicaCoordinatorStore) releaseState(ctx context.Context, id replicas.
 		}
 		return nil
 	})
-	return result, err
+	return result, releaseRefusal(err, read, readOK)
+}
+
+// releaseRefusal is err, carrying the record's attempt as this call read it
+// when the writer refused the transition (#511 F11): the box adopts from it
+// with no read of its own. Any other error is returned as it is.
+func releaseRefusal(err error, current *replicas.Deploy, read bool) error {
+	if err == nil || !read || !(errors.Is(err, replicas.ErrFenced) || errors.Is(err, replicas.ErrInvalid)) {
+		return err
+	}
+	return &replicas.ReleaseRefused{Err: err, Current: current}
 }
 
 type replicaCoordinatorAPI struct {
@@ -111,6 +128,17 @@ func (a *replicaCoordinatorAPI) post(ctx context.Context, id replicas.Identity, 
 			}
 			if d.Decode(&held) == nil && !held.RetryAt.IsZero() {
 				return &replicas.CoordinatorHeldError{RetryAt: held.RetryAt}
+			}
+		}
+		if resp.StatusCode == http.StatusConflict && op == "release" {
+			// A console that read the record names its attempt with the
+			// refusal (#511 F11); an older console sends none.
+			var refused struct {
+				Refused bool             `json:"refused"`
+				Current *replicas.Deploy `json:"replica_deploy"`
+			}
+			if d.Decode(&refused) == nil && refused.Refused {
+				return &replicas.ReleaseRefused{Err: replicas.ErrFenced, Current: refused.Current}
 			}
 		}
 		return replicas.ErrFenced

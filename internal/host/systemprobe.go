@@ -1,6 +1,9 @@
 package host
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/release"
@@ -45,4 +48,15 @@ func systemStateProbe(optDir string) *status.SystemState {
 		return nil
 	}
 	return &status.SystemState{Channel: r.Channel, Version: r.Version, PromotedAt: r.PromotedAt, Outcome: r.Outcome, Reason: r.Reason, At: r.At}
+}
+
+// systemApplyFinished reports whether this box's last system apply has
+// finished: root's apply journal (<opt>/system/router/journal.json, in the
+// root-owned, world-readable state directory) is absent. While it exists
+// an apply is open, and a failed one may still put carlos.prev back. Any
+// error but its absence is unknown, which reads as not finished (#511 R16
+// amendment).
+func systemApplyFinished(optDir string) bool {
+	_, err := os.Lstat(filepath.Join(systemRootDir(optDir), "journal.json"))
+	return errors.Is(err, os.ErrNotExist)
 }

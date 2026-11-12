@@ -78,6 +78,11 @@ type Config struct {
 	// the tunnel conn; nil means DefaultLimits. Tests pass small ones to
 	// reach the limits without production-sized traffic.
 	Limits *Limits
+	// Drain, when it closes, starts the channel's drain (#511 R24): the
+	// live connection refuses new streams at the tunnel (serveConn) and
+	// finishes the ones it has, and Loop never dials again; it returns
+	// once that connection has ended. nil never drains.
+	Drain <-chan struct{}
 }
 
 // Loop dials cfg.URL and serves cfg.Handler over the inverted conn, forever,
@@ -101,7 +106,7 @@ func Loop(ctx context.Context, cfg Config) {
 		limits = *cfg.Limits
 	}
 	backoff := BackoffFloor
-	for ctx.Err() == nil {
+	for ctx.Err() == nil && !closed(cfg.Drain) {
 		// Set BEFORE dialing, not only on error: Dial can block for up to
 		// HandshakeTimeout on a black-holed handshake, and a stale "" or
 		// "connected" during that window would read to the agent's heartbeat
@@ -109,6 +114,11 @@ func Loop(ctx context.Context, cfg Config) {
 		// we're actually hung waiting on a dead edge.
 		setState(StateReconnecting)
 		conn, err := Dial(ctx, cfg.URL, cfg.Name, cfg.Token)
+		if err == nil && closed(cfg.Drain) {
+			// Drained while dialing: this connection never serves.
+			conn.Close()
+			return
+		}
 		if err != nil {
 			sleep := backoff + rand.N(backoff/2)
 			logf("tunnel dial: %v (retry in %s)", err, sleep)
@@ -123,7 +133,11 @@ func Loop(ctx context.Context, cfg Config) {
 		setState(StateConnected)
 		logf("tunnel connected as %q", cfg.Name)
 		connectedAt := time.Now()
-		serveUntilDead(ctx, conn, Mark(cfg.Handler), limits) // blocks until the conn dies
+		serveUntilDead(ctx, conn, Mark(cfg.Handler), limits, cfg.Drain) // blocks until the conn dies
+		if closed(cfg.Drain) {
+			logf("tunnel drained: no new streams, not re-dialing")
+			return
+		}
 		setState(StateReconnecting)
 		logf("tunnel lost — re-dialing")
 		// A connection that stayed up a while earns a fast retry (the
@@ -161,7 +175,7 @@ func wait(ctx context.Context, d time.Duration) bool {
 // serveUntilDead is ServeWith plus cancellation: http2.Server.ServeConn blocks
 // until the conn dies and has no other stop signal, so closing the conn is
 // how a cancelled ctx gets Loop back.
-func serveUntilDead(ctx context.Context, conn net.Conn, handler http.Handler, l Limits) {
+func serveUntilDead(ctx context.Context, conn net.Conn, handler http.Handler, l Limits, drain <-chan struct{}) {
 	done := make(chan struct{})
 	go func() {
 		select {
@@ -171,7 +185,20 @@ func serveUntilDead(ctx context.Context, conn net.Conn, handler http.Handler, l 
 		}
 	}()
 	defer close(done)
-	ServeWith(conn, handler, l)
+	serveConn(conn, handler, l, drain)
+}
+
+// closed reports whether ch has closed; a nil ch never does.
+func closed(ch <-chan struct{}) bool {
+	if ch == nil {
+		return false
+	}
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
 }
 
 // bufferedConn replays bytes the handshake's bufio.Reader over-read (the h2

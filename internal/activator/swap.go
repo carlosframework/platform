@@ -53,6 +53,11 @@ type Attempt struct {
 	RestartID   string
 	SchedRev    uint64 // scheduler revision; the newest-attempt check compares it
 	Canary      bool   // observe the 10 s settle
+	// ProofOnly marks a replicated deploy's step on a sleeping copy
+	// (ReplicaSwap): it only proves, and runs nothing. Its StagedPath, when
+	// set, is the target's staged file, present but unverified; Digest is
+	// empty. Nothing was read or hashed for it.
+	ProofOnly bool
 }
 
 // SwapOutcome is how an attempt ended.
@@ -103,6 +108,25 @@ type SwapResult struct {
 	// triage T9). A replacement still running at the end of the window is
 	// SwapDone with CleanExit false.
 	CleanExit bool
+	// Proven is ReplicaSwap's proof for a replicated deploy's step. With
+	// SwapDone: the new generation is current and healthy through its
+	// settle window, its workers are started and alive, and every older
+	// generation's stop is proven (switched). With SwapFailed or
+	// SwapAbandoned: the incumbent is current and the failed successor's
+	// stop is proven, or nothing ran (kept). A box acknowledges its permit
+	// only for a result with Proven set. Swap itself never sets it.
+	Proven bool
+	// WorkersFailed, with a proven SwapDone, is ReplicaSwap's switched
+	// answer whose new workers crashed, restarted or did not all start
+	// within the settle window: the box acknowledges it as switched with
+	// its workers failed, which halts the deploy (replicaSwitchProof).
+	WorkersFailed bool
+	// WebFailed, with Proven, is ReplicaSwap's answer for a copy that
+	// switched and whose new generation then failed (it exited, did not
+	// come back, or stayed unhealthy), once its processes are proven
+	// stopped: switched, the build failed here, which halts the deploy.
+	// Its outcome is SwapAbandoned: nothing is serving to record as good.
+	WebFailed bool
 }
 
 var (
@@ -237,6 +261,13 @@ const (
 // the build runs, at the admission or at the exec, so a refusal that
 // surfaces from inside the spawn is abandonment, never the build's failure.
 //
+// A stateless release step that did not go through (#511 F11:
+// errReplicaRecordRefused, errReplicaTermLost, errReplicaStepUnconfirmed,
+// errReplicaMarkUnsaved, and errReplicaReleaseNotStarted for an attempt this
+// box knows never started here) is NoOwnership too: no release command ran,
+// so it is never the build's failure, and a resident's backoff does not
+// grow.
+//
 // errSwapStopped (the barrier's cancel, from memberCurrentLocked) is
 // NoOwnership too: the entry is stopping, so nothing may spawn for it.
 // classifyStep reads it as stepCancelled before it asks this.
@@ -262,7 +293,9 @@ func verdictOf(err error) gateVerdict {
 		errors.Is(err, instancectl.ErrStagedImage), errors.Is(err, errRootfsRefused),
 		errors.Is(err, errRootfsBinaryLaunch), errors.Is(err, errNoRootfsControl),
 		errors.Is(err, errBuildStateUnwritten), errors.Is(err, errOwnershipRefused),
-		errors.Is(err, errReleaseOpen), errors.Is(err, errReleaseNotPassed), errors.Is(err, errReleaseTurnedOff):
+		errors.Is(err, errReleaseOpen), errors.Is(err, errReleaseNotPassed), errors.Is(err, errReleaseTurnedOff),
+		errors.Is(err, errReplicaRecordRefused), errors.Is(err, errReplicaTermLost), errors.Is(err, errReplicaStepUnconfirmed),
+		errors.Is(err, errReplicaMarkUnsaved), errors.Is(err, errReplicaReleaseNotStarted):
 		return gateNoOwnership
 	}
 	return gateProceed
@@ -367,11 +400,25 @@ func (a *Service) Swap(ctx context.Context, at Attempt, newest func(host string)
 		return abandon(ErrFenced)
 	}
 	ctx = withStorageMode(ctx, route, id, mode, digest)
+	set := route.FleetBoxes != ""
+	if set {
+		// A copy of an assigned instance: overlap only, refused before any
+		// release preparation (replicadeploy.go).
+		if err := a.replicaSwapRefusal(at, mode); err != nil {
+			return abandon(err)
+		}
+		// Nor may a mode change below turn it into a hold: a copy's
+		// incumbent is always stateless (the stateful wake path refuses a
+		// set row), so one that is not is refused here.
+		if !oldStateless {
+			return abandon(errReplicaHold)
+		}
+	}
 	if mode {
 		prepared, err := a.prepareStateless(ctx, route, id, digest)
 		if err != nil {
 			res := releaseSwapResult(err, false, a.releaseOpen(at.Host))
-			if errors.Is(err, errReplicaReleaseFailed) || errors.Is(err, errReplicaReleaseUnknown) {
+			if errors.Is(err, errReplicaReleaseFailed) || errors.Is(err, errReplicaReleaseUnknown) || errors.Is(err, errReplicaReleaseNotStartedHeld) {
 				res = SwapResult{Outcome: SwapFailed, Reason: err.Error()}
 			}
 			if res.Outcome == SwapFailed {
@@ -381,6 +428,12 @@ func (a *Service) Swap(ctx context.Context, at Attempt, newest func(host string)
 			return res
 		}
 		ctx = prepared
+	}
+	if set && !a.replicaPolicyAllows(route, digest) {
+		// The release passed (or ran here) and this copy is not allowed the
+		// build yet: it waits for its permitted step. The exec gate would
+		// refuse it anyway; refusing here raises and spawns nothing.
+		return abandon(errReplicaTurn)
 	}
 	if mode != oldStateless {
 		at.Mode = ModeHold

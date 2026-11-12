@@ -152,6 +152,12 @@ type countingWriter struct {
 	status   int    // final status (>= 200); 0 until one is written
 	ctype    string // Content-Type at the final WriteHeader
 	wroteHdr bool
+	// hijacked: a Hijack succeeded. On the serving path only
+	// httputil.ReverseProxy hijacks, to relay an upstream's 101, which it
+	// writes to the hijacked connection, never through WriteHeader, so
+	// status stays 0. The request record reads this to file the answer as
+	// the 101 it was (observeRecords).
+	hijacked bool
 }
 
 // WriteHeader latches the first final status. 1xx are forwarded and never
@@ -188,7 +194,11 @@ func (c *countingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	if !ok {
 		return nil, nil, fmt.Errorf("edge: underlying ResponseWriter does not support http.Hijacker")
 	}
-	return hj.Hijack()
+	conn, brw, err := hj.Hijack()
+	if err == nil {
+		c.hijacked = true
+	}
+	return conn, brw, err
 }
 
 // Unwrap lets http.NewResponseController reach the underlying writer (write

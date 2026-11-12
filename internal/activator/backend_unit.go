@@ -384,6 +384,13 @@ func (b *SplitBackend) Processes(rt registry.Route, id release.StagedIdentity) (
 // ReleaseEnv forwards a release's environment (Group R) to the exec side.
 // A unit-backed row, or an exec side without the release, is refused as
 // Processes refuses it.
+func (b *SplitBackend) releaseConfigWait(ctx context.Context, rt registry.Route) error {
+	if g, ok := b.pick(rt).(releaseConfigGate); ok {
+		return g.releaseConfigWait(ctx, rt)
+	}
+	return nil
+}
+
 func (b *SplitBackend) ReleaseEnv(ctx context.Context, rt registry.Route) (map[string]string, error) {
 	if rt.Backing != registry.BackingUnit {
 		if r, ok := b.Exec.(ReleaseBackend); ok {

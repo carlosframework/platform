@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"strconv"
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/provision"
@@ -44,6 +45,22 @@ func (s *Server) captureCopiesAdmission(r *http.Request, acct *Account, app stri
 
 func copiesUnavailable() *doorRefusal {
 	return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: copiesUnread}
+}
+
+// copiesRetryAfter is the seconds a copies 503 asks a client to wait.
+const copiesRetryAfter = 5
+
+// writeDoorRefusal writes ref, with Retry-After on a 503: its own wait, or
+// copiesRetryAfter.
+func writeDoorRefusal(w http.ResponseWriter, ref *doorRefusal) {
+	if ref.Status == http.StatusServiceUnavailable {
+		after := ref.haCapacityRetryAfter
+		if after <= 0 {
+			after = copiesRetryAfter
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(after))
+	}
+	jsonError(w, ref.Status, ref.Msg)
 }
 
 func (s *Server) copiesStillApp(ctx context.Context, acct *Account, app string) *doorRefusal {
@@ -163,6 +180,16 @@ func (s *Server) copiesRecordRefusal(ctx context.Context, acct *Account, rec pro
 	}
 	configErr := err
 	n := appconfig.CopiesOf(&cfg.manifest)
+	if create && configErr != nil {
+		// R13 closed up front fails closed: a create that cannot read the
+		// app's count might be one into copies above 1 (503, Retry-After).
+		return copiesUnavailable()
+	}
+	if create && n > 1 {
+		// R13 closed up front: an instance born into copies above 1 would
+		// have no successful deploy behind it (SR-4-C78).
+		return &doorRefusal{Status: http.StatusConflict, Msg: copiesCreateAtCopies}
+	}
 	if n > 1 {
 		if rec.Demo != nil || (s.cfg.Demo.Fleet != "" && rec.Region == registry.PlacementTarget(s.cfg.Demo.Fleet)) || !rec.DerivesPaths() || rec.HA || rec.Role != "" || rec.Pool != "" || len(rec.Replicas) != 0 {
 			return &doorRefusal{Status: http.StatusConflict, Msg: copiesManaged}
@@ -194,14 +221,7 @@ func (s *Server) copiesRecordRefusal(ctx context.Context, acct *Account, rec pro
 		}
 		return copiesUnavailable()
 	}
-	if ref := s.copiesRefusal(ctx, acct, rec.App, n, target); ref != nil {
-		return ref
-	}
-	if create && n > 1 {
-		ctx = context.WithValue(ctx, copiesRootfsCreateKey{}, target.Kind == release.KindRootfs)
-		return s.copiesRefusal(ctx, acct, rec.App, n, nil)
-	}
-	return nil
+	return s.copiesRefusal(ctx, acct, rec.App, n, target)
 }
 
 func (s *Server) copiesCreateCheck(ctx context.Context, rec *provision.Record) error {
@@ -225,9 +245,6 @@ func (s *Server) copiesCreateCheck(ctx context.Context, rec *provision.Record) e
 		if err != nil || acct == nil {
 			return &statelessSelectionError{copiesUnavailable()}
 		}
-	}
-	if configErr == nil && appconfig.CopiesOf(&cfg.manifest) > 1 && rec.Runtime == "" && rec.Hibernate == nil && rec.DerivesPaths() {
-		rec.Hibernate = new(bool)
 	}
 	if ref := s.copiesRecordRefusal(ctx, acct, *rec, true); ref != nil {
 		return &statelessSelectionError{ref}

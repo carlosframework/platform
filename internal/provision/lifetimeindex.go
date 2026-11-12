@@ -2,7 +2,6 @@ package provision
 
 import (
 	"fmt"
-	"slices"
 	"sync"
 	"time"
 )
@@ -151,9 +150,7 @@ func replicaRecordSnapshot(rec Record) Record {
 		snapshot.Coordinator = &c
 	}
 	if rec.ReplicaDeploy != nil {
-		d := *rec.ReplicaDeploy
-		d.Order = slices.Clone(d.Order)
-		d.Completed = slices.Clone(d.Completed)
+		d := rec.ReplicaDeploy.Clone()
 		snapshot.ReplicaDeploy = &d
 	}
 	return snapshot

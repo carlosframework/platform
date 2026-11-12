@@ -220,6 +220,7 @@ func armRolloutAndRelay(ctx context.Context, getenv func(string) string, svc *ac
 	if svc != nil && svc.ReplicaDeployID == nil && !rollout.Enabled(getenv) {
 		if book, err := rollout.OpenFailureBook(dd); err == nil {
 			svc.ReplicaDeployID = book.ReplicaDeployID
+			svc.MarkReplicaRelease, svc.ReplicaReleaseMark = book.MarkReplicaRelease, book.ReplicaReleaseMark
 		}
 	}
 	if m != nil {

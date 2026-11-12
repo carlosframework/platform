@@ -129,6 +129,11 @@ func TestReplicaReconcileMemberWakeVerifiesGeneration(t *testing.T) {
 			if err := reg.SetInstancePaths(rt.Host, rt.DBPath, rt.Socket, rt.DBPath, filepath.Join(t.TempDir(), "app.sock")); err != nil {
 				t.Fatal(err)
 			}
+			// The pointer installed the build the wake boots (Task 2: a copy
+			// never releases a build its row does not name).
+			if err := reg.SetVersions(rt.Host, r.next.Version, ""); err != nil {
+				t.Fatal(err)
+			}
 			rt, err = reg.Get(rec.Host)
 			if err != nil || rt == nil {
 				t.Fatalf("route paths: %v", err)
@@ -147,13 +152,13 @@ func TestReplicaReconcileMemberWakeVerifiesGeneration(t *testing.T) {
 				if !ok {
 					return RecordFacts{}, ErrFenced
 				}
-				current.ReplicaDeploy = coordinator.snapshot()
+				current.ReplicaDeploy = permittedDeploy(coordinator.snapshot())
 				return RecordFactsOf(current)
 			}
 			r.a.Fleet = FleetWake{Mode: FleetWakeCheck, Fleet: "pi", Label: "a", Record: func(ctx context.Context, rt registry.Route) (*provision.Record, error) {
 				current, err := provision.GetRecord(ctx, store, rt.Account, rt.App, rt.Host)
 				if err == nil {
-					current.ReplicaDeploy = coordinator.snapshot()
+					current.ReplicaDeploy = permittedDeploy(coordinator.snapshot())
 				}
 				return current, err
 			}}

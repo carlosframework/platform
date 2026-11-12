@@ -1,0 +1,5 @@
+# Census overlay stateless-replicas-4-task1-fix1, written by census-propose (#369). census-ruling-stateless-replicas-4-task1-fix1, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-stateless-replicas-4-task1-fix1.md.
+# 0 body, 0 sites, 3 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	.	dc1c74fb50aa7854194bb8418be7d69387d4adbf2a87e7ab16ee0b4a39ca8b77
+@coverage	internal/host	935eb28883486b5c0ffcc7eb1ee82f607afa80cb6bcc498cbc559c633d12d7bf
+@coverage	internal/provision	de2fd746808c2ba6e22d1ee8acd17f8dd9303ef285a4c72dd8c9a64453526efb

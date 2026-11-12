@@ -901,6 +901,12 @@ type actEntry struct {
 	rootfsWorkers      map[string]*rootfsWorker
 	strayRootfsWorkers []*rootfsWorker
 	workerProofs       map[string]chan struct{}
+	// workersUnregistered is the generation whose declared workers could
+	// not be registered (registerRootfsWorkers: an unreadable or invalid
+	// declaration, or a backend that cannot run them), 0 if none. It is
+	// not an empty declaration: a replicated step answers it as switched
+	// with its workers failed (replicaSwitchProof). Written under a.mu.
+	workersUnregistered uint64
 }
 
 // shedChild is a respawn child that was exec'd and then refused at its
@@ -1292,11 +1298,37 @@ type Service struct {
 	// Set these before use. ObserveReplicaRelease reuses the wake/rollout
 	// record observation and supplies the canonical manifest digest, not
 	// the staged artifact digest. Missing observations refuse execution.
-	Coordinator           CoordinatorClient
-	StorageDeclaration    func(context.Context, registry.Route, release.StagedIdentity) (bool, string, error)
-	ReplicaDeployID       func(replicas.Identity, replicas.Build, *replicas.Deploy) (string, error)
+	Coordinator        CoordinatorClient
+	StorageDeclaration func(context.Context, registry.Route, release.StagedIdentity) (bool, string, error)
+	ReplicaDeployID    func(replicas.Identity, replicas.Build, *replicas.Deploy) (string, error)
+	// MarkReplicaRelease and ReplicaReleaseMark keep this box's evidence of
+	// the release attempt it moved to releasing (the failure book's
+	// replicas.ReleaseMark, #511 F11): whether the command started here.
+	// Without them the box cannot tell, and an unknown result says so.
+	MarkReplicaRelease    func(replicas.Identity, replicas.ReleaseMark) error
+	ReplicaReleaseMark    func(replicas.Identity) (replicas.ReleaseMark, bool)
 	ObserveReplicaRelease func(context.Context, registry.Route) (replicas.Identity, replicas.Build, *replicas.Deploy, error)
 	replicaReleaseLocks   sync.Map
+	// replicaPolicies is each set row's newest observed deploy
+	// (SetReplicaDeploy), guarded by mu. It refuses early; it grants nothing.
+	replicaPolicies map[string]replicaPolicy
+	// replicaFailed is, per set row, the permit whose step's successor
+	// failed here (ReplicaSwap): that step only proves what it kept.
+	replicaFailed map[string]replicaStepKey
+	// replicaSwitched is, per set row, the permit whose step switched this
+	// copy and when (ReplicaSwap): a later step of that permit that finds
+	// the switched generation failed (exited, gone, or unhealthy past
+	// replicaWebFailBound) answers switched with the build failed, once its
+	// processes are proven stopped.
+	replicaSwitched map[string]replicaSwitch
+	// replicaNoGen is, per set row, the permit an always-on copy holds
+	// with no generation at all and no switch evidence, and since when
+	// (replicaRestartedFailure): only the bound's clock, never evidence.
+	replicaNoGen map[string]replicaSwitch
+	// releaseConfigWaits is, per host, the clock of a stateless release's
+	// wait for its instance's config file (releaseConfigWait), for
+	// releaseConfigBound (#511 drill 1, R20). Under mu.
+	releaseConfigWaits map[string]releaseConfigClock
 
 	// Startup gates admission while the agent recovers installations. Set before publication.
 	Startup <-chan struct{}
@@ -1347,6 +1379,9 @@ type Service struct {
 	// test that doesn't wire it, and any caller that doesn't set it) keeps
 	// today's behaviour: the wake runs on the route it was handed.
 	Routes RouteLookup
+	// retiringCopy is the edge's retired-copy check (#511 R28 review round
+	// 2), handed over by edge.New through SetRetiringCopy; nil: none.
+	retiringCopy atomic.Pointer[func(string) bool]
 	// Fleet is whether this box is on a fleet, and what a labelled wake is
 	// checked against under the lease (routeCurrentUnderLease; managed
 	// fleets 1b): not on a fleet (the zero value: no check, no read), on a
@@ -1503,8 +1538,11 @@ type Service struct {
 	rootfsRefusedSeen map[string]string
 	// wakeFailMu guards wakeFailLogged, the journal's rate limit on failed
 	// wakes per host (logWakeFailure). A leaf lock, like rootfsGateMu.
+	// heldSeen, under the same lock, is each host's last failed wake held
+	// by a release attempt with no backoff (noteHeldWake, #511 F11).
 	wakeFailMu     sync.Mutex
 	wakeFailLogged map[string]*wakeFailNote
+	heldSeen       map[string]heldSeen
 	// Residency (Plan 3 Task 8, rootfs_service.go). residentLister is the
 	// DueStore read as a ResidentLister at New (nil: no residents).
 	// residents is each listed resident's backoff and reservation, by host;
@@ -2170,10 +2208,14 @@ func (a *Service) wake(e *actEntry) {
 			// the generation detail is the operator's.
 			log.Printf("activator: %s: wake failed and its generation is not proven stopped: %v", e.host, err)
 		}
+		said := a.noteHeldWake(e.host, err)
 		if errors.Is(err, errRootfsNotAdmitted) {
 			// Refused before the lease (Plan 3 Task 7): reported once per
 			// change, not on every attempt.
 			a.noteRootfsRefusal(e.route, err)
+		} else if !said {
+			// The same held release attempt as this host's last failed
+			// wake, with the same class: said once already (#511 F11).
 		} else if msg, ok := a.wakeFailureEvent(e, err); ok && !errors.Is(err, ErrDutyDeferred) {
 			emitEvent(a.Logs, e.route, "error", msg)
 		}
@@ -3943,10 +3985,17 @@ func (a *Service) Drifted() map[string]string {
 // this rests on does not exist for one; the sweep's convergeWorkerLocked,
 // behind the grace, remains a worker's path onto a new build.
 func (a *Service) ConvergeAdopted(host, ver string) bool {
+	// A copy that woke at copies 1 and is now one of a set never cycles here.
+	a.adoptReplicaRow(host)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	e := a.entries[host]
 	if e == nil || e.worker || e.probeHeld || e.state != actAwake || a.fences[host] != 0 {
+		return false
+	}
+	// A copy of an assigned instance moves only by its permitted step
+	// (replicadeploy.go): a repointed link alone never cycles it.
+	if e.route.FleetBoxes != "" {
 		return false
 	}
 	if ver == "" || e.spawnVersion == "" || e.spawnVersion == ver {
@@ -5759,6 +5808,11 @@ func (a *Service) sweepOnce() {
 			go a.OnDrift(host)
 			cycle = false
 		}
+		if cycle && e.route.FleetBoxes != "" {
+			// A copy of an assigned instance moves only by its permitted
+			// step (replicadeploy.go), never by this stop-then-wake cycle.
+			cycle = false
+		}
 		if cycle && a.convergeBudget > 0 {
 			// An always-on worker converges as one MOVE, not as a cycle: the
 			// cycle's second half is "something wakes it back up", and a
@@ -6488,7 +6542,7 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 		a.mu.Unlock()
 		if refusal != nil {
 			a.retryHALostHost(rt)
-			return a.serveWakeError(w, r, rt, refusal)
+			return a.serveWakeErrorBeforeApp(w, r, rt, refusal)
 		}
 	}
 
@@ -6497,7 +6551,7 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 		err := a.awaitStartup(r.Context(), deadline.C)
 		deadline.Stop()
 		if err != nil {
-			return a.serveWakeError(w, r, rt, err)
+			return a.serveWakeErrorBeforeApp(w, r, rt, err)
 		}
 		// The edge may have chosen rt and its proxy before startup recovery
 		// ran, whether this request waited here or arrived just as Startup
@@ -6509,7 +6563,7 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 		if a.nearStartup() && a.Routes != nil {
 			if fresh, ferr := a.Routes.Get(rt.Host); ferr == nil && fresh != nil &&
 				(fresh.Socket != rt.Socket || fresh.Addr != rt.Addr) {
-				return a.serveWakeError(w, r, rt, errWakeTimeout)
+				return a.serveWakeErrorBeforeApp(w, r, rt, errWakeTimeout)
 			}
 		}
 	}
@@ -6574,7 +6628,7 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 
 	release, err := a.begin(r.Context(), rt, stamp, r)
 	if err != nil {
-		return a.serveWakeError(w, r, rt, err)
+		return a.serveWakeErrorBeforeApp(w, r, rt, err)
 	}
 	defer release()
 	// A move of the host ends it early if its response is a stream
@@ -6586,6 +6640,63 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 	edge.ReleaseMoveTicket(r)
 	proxy.ServeHTTP(w, r)
 	return true
+}
+
+// serveWakeErrorBeforeApp is serveWakeError for a failure in serve before
+// its proxy runs, so before any app has read the request (#511 R27). On a
+// fleet tunnel stream (tunnelclient.Refuse) of a box whose tunnel drain has
+// begun (its shutdown has started), or, for a route with more than one
+// copy (edge.ManyCopies, review round 3), a host whose app last ended
+// without the activator asking it to (StoppedOutside: systemd's shutdown,
+// a hand stop, a crash), the stream is refused unprocessed instead of
+// answered, and the hub sends the request to another copy whatever its
+// method (R26). The same for a route with more than one copy whose copy
+// is retiring on this box (the edge's retired-copy set, #511 R28 review
+// round 2): a request that chose the row before the edge dropped it and
+// then fails here, waiting in begin across RetireExcept's stop or on a
+// fresh wake that finds the row gone. A client that went away is never
+// refused; every other request is answered as before.
+//
+// "Before any app read" is exactly these call sites: the HA lease refusal,
+// awaitStartup's refusal (errStartupStopped, errWakeTimeout, a cancelled
+// wait), the near-startup route recheck and begin's refusal, all of which
+// return before serve calls proxy.ServeHTTP, the only place the request is
+// written to the app. serveWakeError's other caller, ServeHTTP's duty
+// wrapper, may follow a serve that already proxied, so it never refuses.
+func (a *Service) serveWakeErrorBeforeApp(w http.ResponseWriter, r *http.Request, rt registry.Route, err error) bool {
+	// An outside stop counts only for a route with more than one copy
+	// (edge.ManyCopies, review round 3): a single-copy row is answered as
+	// before, unless the box is draining.
+	gone := a.StoppedOutside(rt.Host) || a.retiring(rt.Host)
+	if !errors.Is(err, context.Canceled) && edge.RefuseBeforeApp(r, gone && edge.ManyCopies(rt)) {
+		return true
+	}
+	return a.serveWakeError(w, r, rt, err)
+}
+
+// SetRetiringCopy takes the edge's retired-copy check (#511 R28 review
+// round 2): whether host's replica copy retired on this box within its
+// grace, the row dropped from the edge's map and RetireExcept stopping
+// its app. edge.New hands it over; serveWakeErrorBeforeApp reads it.
+func (a *Service) SetRetiringCopy(retiring func(string) bool) {
+	a.retiringCopy.Store(&retiring)
+}
+
+// retiring reports whether host's replica copy is retiring on this box,
+// by the edge's check (SetRetiringCopy); false without one.
+func (a *Service) retiring(host string) bool {
+	if f := a.retiringCopy.Load(); f != nil && *f != nil {
+		return (*f)(host)
+	}
+	return false
+}
+
+// StoppedOutside reports whether host's app last ended without the
+// activator asking it to, when the backend can tell (ExecBackend); false
+// otherwise (#511 R27).
+func (a *Service) StoppedOutside(host string) bool {
+	so, ok := a.backend.(interface{ StoppedOutside(string) bool })
+	return ok && so.StoppedOutside(host)
 }
 
 func (a *Service) serveWakeError(w http.ResponseWriter, r *http.Request, rt registry.Route, err error) bool {

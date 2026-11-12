@@ -18,6 +18,8 @@ package console
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -27,6 +29,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/replicas"
 )
 
 const (
@@ -79,8 +82,19 @@ var (
 // (errRetryUnsupported); a held host at epoch 0 is a box whose failure
 // book owes a save, and no grant clears anything until it lands
 // (errRetryUnsaved).
+//
+// A stateless host whose deploy attempt can be retried, with a copy
+// assignment or at copies 1 (#511 drill 1, R20), is held by its record,
+// not by any one box's report (#511 final wave, item 8; Fable I3): a failed
+// stateless release never enters a box's failure book. Its retry is the
+// durable RetryOf
+// the coordinator consumes once (requestHostRetry), whichever box's
+// failure book the report joined for the host names. A box grant is
+// still signed when that report holds the same build, and is otherwise
+// left out.
 func (s *Server) retryHostBuild(ctx context.Context, acct *Account, app, host string) (heldRestriction, error) {
-	if _, _, err := s.readRecord(ctx, acct.Sqid, app, host); err != nil {
+	rec, _, err := s.readRecord(ctx, acct.Sqid, app, host)
+	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return heldRestriction{}, errRetryNoRecord
 		}
@@ -88,6 +102,15 @@ func (s *Server) retryHostBuild(ctx context.Context, acct *Account, app, host st
 	}
 	join, _ := s.loadRolloutJoin(ctx, acct.Sqid, time.Now(), nil)
 	ro := join.rollout(host, acct.Sqid, app)
+	// One copy too (#511 drill 1, R20): a failed stateless release at
+	// copies 1 is never in a box's failure book, so its record holds it.
+	if d := rec.ReplicaDeploy; replicas.Retryable(d) {
+		held := heldRestriction{build: d.Target.Version, replicated: true}
+		if ro.retryable() && ro.retryRefusal() == nil && ro.HeldBy == held.build {
+			held.book, held.epoch, held.declined = ro.heldBook, ro.heldEpoch, ro.Unavailable != ""
+		}
+		return held, nil
+	}
 	if !ro.retryable() {
 		return heldRestriction{}, errRetryNotHeld
 	}
@@ -105,6 +128,10 @@ type heldRestriction struct {
 	build, book string
 	epoch       uint64
 	declined    bool
+	// replicated: the record holds the host (a retryable replicated
+	// attempt); book is empty when no box report holds the same build, and
+	// then no box grant is signed.
+	replicated bool
 }
 
 // requestHostRetry signs the retry grant for held (its build, book and
@@ -116,13 +143,33 @@ func (s *Server) requestHostRetry(ctx context.Context, acct, app, host string, h
 	if s.cfg.Key == nil {
 		return release.RestartRequest{}, errRetryNoKey
 	}
-	signed, err := release.SignHostRetry(release.RootSigner(s.cfg.Key), acct, app, host, held.build, held.book, held.epoch, time.Now())
+	// A replicated release retry (R1) is judged before anything is signed,
+	// so a refusal writes nothing, and is durable on the record before any
+	// box is told. The coordinator consumes it once, whatever its book says.
+	targets, err := s.hostReplicaRetryTargets(ctx, acct, app, host, held.build)
 	if err != nil {
 		return release.RestartRequest{}, err
 	}
-	req, err := release.AppendHostRetry(ctx, s.cfg.Releases, acct, app, host, signed)
-	if err != nil {
-		return release.RestartRequest{}, err
+	var req release.RestartRequest
+	if held.replicated && held.book == "" {
+		// The record alone holds this replicated host: its durable retry
+		// is the request, and no box's book is named.
+		var b [8]byte
+		_, _ = rand.Read(b[:])
+		req.ID = hex.EncodeToString(b[:])
+	} else {
+		signed, err := release.SignHostRetry(release.RootSigner(s.cfg.Key), acct, app, host, held.build, held.book, held.epoch, time.Now())
+		if err != nil {
+			return release.RestartRequest{}, err
+		}
+		if req, err = release.AppendHostRetry(ctx, s.cfg.Releases, acct, app, host, signed); err != nil {
+			return release.RestartRequest{}, err
+		}
+	}
+	if len(targets) != 0 {
+		if err := s.withRecordLock(acct, app, func() error { return s.armReplicaRetriesLocked(ctx, targets, "retry:"+req.ID) }); err != nil {
+			return release.RestartRequest{}, err
+		}
 	}
 	s.bumpSerial(ctx)
 	return req, nil
@@ -185,6 +232,10 @@ func (s *Server) handleAPIInstanceRetry(w http.ResponseWriter, r *http.Request) 
 	}
 	build := held.build
 	rr, err := s.requestHostRetry(ctx, acct.Sqid, app, host, held)
+	if errors.Is(err, provision.ErrReplicaSwitchOpen) {
+		jsonError(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		log.Printf("console: api instance retry %s/%s/%s: %v", acct.Sqid, app, host, err)
 		jsonError(w, http.StatusBadGateway, apiRetryStore)

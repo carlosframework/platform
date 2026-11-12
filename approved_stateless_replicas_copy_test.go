@@ -25,7 +25,8 @@ func statelessReplicaCopyRows(t *testing.T) []copyRow {
 			status := strings.TrimSpace(cells[len(cells)-2])
 			if strings.HasPrefix(status, "approved") {
 				cells[len(cells)-2] = " approved "
-			} else if strings.HasPrefix(status, "pending (") {
+			} else if strings.HasPrefix(status, "pending (") || strings.HasPrefix(status, "deferred (") || strings.HasPrefix(status, "diagnostic, not user copy") {
+				// Deferred and diagnostic rows are not built here.
 				cells[len(cells)-2] = " pending "
 			}
 			lines[i] = strings.Join(cells, "|")

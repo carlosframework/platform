@@ -63,13 +63,18 @@ func TestStatelessAssignmentFinalSpawnGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Task 2: the deploy is done, so the copy may start its target; only
+	// the membership is under test here.
+	target := replicas.Build{Version: "v1", Digest: "canonical"}
+	rec.ReplicaDeploy = &replicas.Deploy{ID: "deploy-v1", Incarnation: facts.Identity.Incarnation, Target: target, LastGood: target, Phase: "done", Revision: 4}
 	for _, removed := range []bool{false, true} {
 		t.Run(fmt.Sprint(removed), func(t *testing.T) {
 			current := rec
 			reads := 0
 			a := &Service{Routes: startupRoutes{rt.Host: rt}, Fleet: FleetWake{Mode: FleetWakeCheck, Fleet: "pi", Label: "a", Record: func(context.Context, registry.Route) (*provision.Record, error) { reads++; return &current, nil }}}
-			ctx := WithReplicaReleaseObservation(context.Background(), facts, replicas.Build{Version: "v1", Digest: "canonical"}, true)
+			ctx := WithReplicaReleaseObservation(context.Background(), facts, target, true)
 			ctx = context.WithValue(ctx, statelessRecordKey{}, rt)
+			ctx = context.WithValue(ctx, statelessPreparedKey{}, &statelessPreparation{route: rt, id: release.StagedIdentity{Version: "v1"}, digest: "canonical", deployID: "deploy-v1"})
 			ctx = a.withStatelessFinalCheck(ctx, rt)
 			if removed {
 				current.ReplicaAssignment = &replicas.Assignment{Desired: 2, Revision: 1, Boxes: []string{"b"}}
@@ -122,7 +127,7 @@ func TestStatelessAssignmentRemovedImmediatelyBeforeSpawn(t *testing.T) {
 	r.b.procs["v2"] = map[string]release.Process{release.ProcessWeb: {Command: []string{"serve"}}}
 	r.a.Fleet = FleetWake{Mode: FleetWakeCheck, Fleet: "pi", Label: "a", Record: func(context.Context, registry.Route) (*provision.Record, error) {
 		current := rec
-		current.ReplicaDeploy = store.snapshot()
+		current.ReplicaDeploy = permittedDeploy(store.snapshot())
 		return &current, nil
 	}}
 	r.a.BeforeExec = func(context.Context, string, string) error {
@@ -190,6 +195,7 @@ func TestStatelessAssignmentDeclaredWorkers(t *testing.T) {
 			r.rt.Stateless = true
 			rec := provision.Record{Schema: 1, Host: r.rt.Host, Account: r.rt.Account, App: r.rt.App, Channel: r.rt.Channel, Environment: r.rt.Environment, Runtime: r.rt.Runtime, Region: r.rt.Region, CreatedAt: time.Unix(1, 0), Hibernate: new(bool), ReplicaAssignment: &replicas.Assignment{Desired: 2, Revision: 1, Boxes: []string{"a", "b"}}}
 			r.rt.ReplicaIncarnation, _ = provision.Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
+			r.rt.Version = r.next.Version // the pointer installed the build the wake boots
 			r.routes.set(r.rt)
 			workers := &fakeWorkerBackend{killBackend: &killBackend{fakeBackend: r.b.fakeBackend}}
 			r.a.backend = &statelessWakeBackend{r.b, workers}
@@ -198,7 +204,7 @@ func TestStatelessAssignmentDeclaredWorkers(t *testing.T) {
 			var workerReads atomic.Int32
 			r.a.Fleet = FleetWake{Mode: FleetWakeCheck, Fleet: "pi", Label: "a", Record: func(context.Context, registry.Route) (*provision.Record, error) {
 				current := rec
-				current.ReplicaDeploy = store.snapshot()
+				current.ReplicaDeploy = permittedDeploy(store.snapshot())
 				if removed.Load() {
 					current.ReplicaAssignment = &replicas.Assignment{Desired: 2, Revision: 1, Boxes: []string{"b"}}
 				}

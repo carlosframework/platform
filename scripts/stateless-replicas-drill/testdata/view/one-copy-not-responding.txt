@@ -1,0 +1,2 @@
+HOST              REGION    CHANNEL  POOL  INSTALLED  SERVING  HEALTH          UPSTREAMS  DB  EGRESS  CREATED     BY   REASON  SEED  RUNTIME  WORKERS
+shop.example.com  fleet/pi  stable                    —        Not responding  -          -   -       2026-11-11  ops          -     rootfs   -

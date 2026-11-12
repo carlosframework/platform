@@ -78,6 +78,13 @@ func writeMemoKey(key string) bool {
 	return strings.HasPrefix(key, "copies-config:") || key == "edges" || strings.HasPrefix(key, "boxes:") || strings.HasPrefix(key, "stateless-system-pointer:") || strings.HasPrefix(key, "stateless-manifest:")
 }
 
+// withoutReqMemo is ctx with no request memo: every read under it goes to
+// the store. A binding judgment uses it (replicaFloorJudge), so a value
+// written after the request's earlier read is seen.
+func withoutReqMemo(ctx context.Context) context.Context {
+	return context.WithValue(ctx, reqMemoKey{}, (*reqMemo)(nil))
+}
+
 // memoOf is ctx's memo when it holds key, nil otherwise.
 func memoOf(ctx context.Context, key string) *reqMemo {
 	m, _ := ctx.Value(reqMemoKey{}).(*reqMemo)

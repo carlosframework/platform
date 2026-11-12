@@ -12,8 +12,10 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"sync/atomic"
 
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/tunnelclient"
 )
 
@@ -32,7 +34,7 @@ func tunnelState() string {
 // tunnelLoop dials CARLOS_TUNNEL_URL and serves handler over the inverted
 // conn, forever, with jittered capped backoff. Inert unless all three env
 // vars are set — the same convention as every other optional agent loop.
-func tunnelLoop(handler http.Handler) {
+func tunnelLoop(handler http.Handler, drain <-chan struct{}) {
 	rawURL := os.Getenv("CARLOS_TUNNEL_URL")
 	token := os.Getenv("CARLOS_TUNNEL_TOKEN")
 	name := os.Getenv("CARLOS_TUNNEL_NAME")
@@ -51,9 +53,26 @@ func tunnelLoop(handler http.Handler) {
 		Name:    name,
 		Token:   token,
 		Handler: handler,
+		Drain:   tunnelDrainFor(name, drain),
 		OnState: func(s string) { tunnelStateVal.Store(s) },
 		// The "agent: " prefix is what operators grep the journal for, so it
 		// is preserved here rather than baked into the leaf package.
 		Logf: func(format string, args ...any) { log.Printf("agent: "+format, args...) },
 	})
+}
+
+// tunnelDrainFor is the drain a channel named name follows (#511 R24): a
+// fleet box's channel ("<fleet>/<label>", the hub's dynamic credentials)
+// drains when the edge begins its graceful shutdown, so the hub retries
+// the box's new requests on another copy instead of meeting its shutdown
+// answers. A static channel (no "/", a `carlos route -tunnel` binding)
+// keeps today's behaviour: it serves until the process exits. A link's
+// home channel ("link:<id>/home", outside the fleet name alphabet) runs
+// its own loop (link_client.go) and is refused here too.
+func tunnelDrainFor(name string, drain <-chan struct{}) <-chan struct{} {
+	fleet, label, ok := strings.Cut(name, "/")
+	if !ok || !registry.ValidTunnelName(fleet) || !registry.ValidTunnelName(label) {
+		return nil
+	}
+	return drain
 }

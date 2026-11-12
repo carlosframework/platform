@@ -60,8 +60,13 @@ func TestCopiesPublicationDoors(t *testing.T) {
 			}
 			code, out := copiesCall(t, fx, token, door)
 			want := copiesRelease
-			if door.name == "hold" {
+			switch door.name {
+			case "hold":
 				want = copiesOverlap
+			case "create":
+				// R13 closed up front: no instance is created at copies
+				// above 1, whatever its release.
+				want = copiesCreateAtCopies
 			}
 			if code != 409 || !strings.Contains(out, want) {
 				t.Fatalf("publication: %d %s, want %s", code, out, want)
@@ -212,26 +217,24 @@ func TestCopiesPublicationEvidence(t *testing.T) {
 	}
 }
 
-func TestCopiesFreshInstanceInheritsCount(t *testing.T) {
+// A fresh instance is never created into a count above 1 (R13 closed up
+// front, Task 5 fix round 1): the create is refused (SR-4-C78) and the
+// app keeps its count.
+func TestCopiesFreshInstanceRefusedAtCount(t *testing.T) {
 	fx, token := copiesWorld(t)
 	if code, out := copiesPut(t, fx, token, `{"copies":2}`); code != 200 {
 		t.Fatalf("count: %d %s", code, out)
 	}
 	code, out := createShop(t, fx, token, `{"host":"new.example.com","channel":"edge"}`)
-	if code != 201 {
+	if code != 409 || !strings.Contains(out, copiesCreateAtCopies) {
 		t.Fatalf("create: %d %s", code, out)
 	}
-	var reply provision.Record
-	if err := json.Unmarshal([]byte(out), &reply); err != nil || reply.Hibernate == nil || *reply.Hibernate {
-		t.Fatalf("create reply lost inherited always-on setting: %s (%v)", out, err)
-	}
-	rec, _ := storedShop(t, fx, "new.example.com")
-	if rec.Hibernate == nil || *rec.Hibernate {
-		t.Fatal("new replicated instance did not inherit always-on")
+	if _, _, err := fx.rel.Get(context.Background(), provision.RecordKey(fx.sqid, "shop", "new.example.com")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("refused create wrote a record: %v", err)
 	}
 	m, _ := appconfig.Get(context.Background(), fx.rel, fx.sqid, "shop")
 	if appconfig.CopiesOf(m) != 2 {
-		t.Fatal("new instance lost app count")
+		t.Fatal("refused create changed the app count")
 	}
 }
 
@@ -494,6 +497,7 @@ func TestCopiesAdmissionSerializesShip(t *testing.T) {
 			r.Hibernate = new(bool)
 			r.FleetBox = []string{"pi-1", "pi-2"}[i]
 		})
+		copiesBaseline(t, fx, host, ver)
 		m := release.Manifest{Schema: 1, App: "shop", Version: ver, Kind: release.KindRootfs, Stateless: true, Processes: map[string]release.Process{"web": {Command: []string{"bin/web"}}}, Artifacts: map[string]release.Artifact{release.RootfsArtifactKey: {File: release.RootfsArtifactFile}}}
 		if err := release.Ship(context.Background(), fx.rel, fx.sqid, m, map[string][]byte{release.RootfsArtifactKey: []byte("rootfs image")}); err != nil {
 			t.Fatal(err)
@@ -587,7 +591,10 @@ func TestCopiesCannotAddSidecarAfterAdmission(t *testing.T) {
 	}
 }
 
-func TestCopiesFreshRootfsChecksEveryDestination(t *testing.T) {
+// An app with no instance cannot be set above one copy (R13 closed up
+// front, SR-4-C77), so a first rootfs instance is created at one copy,
+// and the create is not refused as replicated.
+func TestCopiesEmptyRootfsAppRefusesCount(t *testing.T) {
 	fx, token, _ := fleetBoxWorld(t, "copies-first-rootfs", "pi-1", "pi-2")
 	fx.srv.consoleBuild = release.StatelessReplicasFloor
 	piBeat(t, fx, "pi-1", true, time.Now(), release.StatelessReplicasFloor)
@@ -599,14 +606,15 @@ func TestCopiesFreshRootfsChecksEveryDestination(t *testing.T) {
 	if err := release.Promote(context.Background(), fx.rel, fx.priv, fx.sqid, "shop", "edge", "v1"); err != nil {
 		t.Fatal(err)
 	}
-	if code, out := copiesPut(t, fx, token, `{"copies":2}`); code != 200 {
-		t.Fatalf("count: %d %s", code, out)
+	// R13 closed up front (Task 5 fix round 1): an app with no instance
+	// cannot be set to copies above 1, so a first rootfs instance is never
+	// created into two copies; it is created at one, deployed, then raised
+	// through the copies door, which checks every box.
+	if code, out := copiesPut(t, fx, token, `{"copies":2}`); code != 409 || !strings.Contains(out, copiesNoInstances) {
+		t.Fatalf("count on an empty app: %d %s", code, out)
 	}
 	code, out := createShop(t, fx, token, `{"host":"first.example.com","channel":"edge"}`)
-	if code != 409 || !strings.Contains(out, "2 copies need 2 eligible boxes") {
-		t.Fatalf("rootfs copies admitted without two ready boxes: %d %s", code, out)
-	}
-	if _, _, err := fx.rel.Get(context.Background(), provision.RecordKey(fx.sqid, "shop", "first.example.com")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("refused create wrote a record: %v", err)
+	if strings.Contains(out, copiesCreateAtCopies) {
+		t.Fatalf("create at copies 1 refused as replicated: %d %s", code, out)
 	}
 }

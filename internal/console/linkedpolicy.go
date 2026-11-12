@@ -283,6 +283,7 @@ var linkedPolicies = map[string]linkedPolicy{
 	// The box doors: a linked app has no instance records for them to name.
 	"POST /api/fleet/replicas/{account}/{app}/{host}/coordinator": linkedRefuse,
 	"POST /api/fleet/replicas/{account}/{app}/{host}/release":     linkedRefuse,
+	"POST /api/fleet/replicas/{account}/{app}/{host}/deploy":      linkedRefuse,
 }
 
 // refuseLinkedJSON answers an API door's linked refusal, if any, and

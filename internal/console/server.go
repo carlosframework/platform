@@ -66,6 +66,7 @@ import (
 	"github.com/carlosframework/platform/internal/registrar"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/replicas"
 	"github.com/carlosframework/platform/internal/status"
 	"github.com/carlosframework/platform/internal/svcrole"
 	"github.com/carlosframework/platform/internal/telemetry"
@@ -1187,7 +1188,14 @@ type Server struct {
 	// `carlos db` door (apidb.go). NewServer points it at a small cache of
 	// lease.ReadReplicaClient values; tests point it at a file replica.
 	dbReplica func(ctx context.Context, prefix string) (replicaReader, error)
-	dbClients dbReplicaCache
+	// replicaHealth reads the hub's live copy table (replicaview.go). nil is
+	// the agent's private snapshot socket; tests set a fixed table.
+	replicaHealth func(ctx context.Context) (map[string]replicas.Snapshot, error)
+	// restartHeld, when set, runs inside a restart's copies exclusion,
+	// after its copies check and before it publishes (lockRestartCopies).
+	// Tests only.
+	restartHeld func()
+	dbClients   dbReplicaCache
 	// dbStreams bounds the db door's active file streams, and dbStreamIdle
 	// is how long one may go without moving a byte (apidb.go).
 	dbStreams    *dbStreamLimits
@@ -1580,6 +1588,16 @@ type Server struct {
 	// fleetFloorHooks are test seams around fleetFloorPublish's and the
 	// fleet-create door's critical sections; nil in production.
 	fleetFloorHooks fleetFloorHooks
+	// replicaFloorMu is the stateless replicas floor's mutex
+	// (replicafloor.go): every system pointer publication holds it from
+	// its last replicas floor judgment to its pointer write
+	// (replicaFloorPublish), taken after fleetFloorMu and before
+	// regionalMu, and the copies door holds it, after its app lock, from
+	// its pointer barrier to its config write. The zero value is ready.
+	replicaFloorMu sync.Mutex
+	// replicaFloorHooks are test seams around those critical sections;
+	// nil in production.
+	replicaFloorHooks replicaFloorHooks
 	// The trash sweep's clock (lifetimes_purge.go) and the box floor
 	// watch's memory (lifetimes_floor.go).
 	trashSweepState
@@ -4534,6 +4552,13 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	boxes, _ := s.pageBoxReports(r.Context())
 	dbJoin := joinBoxes(boxes, time.Now())
 	p.Overview = assembleOverview(p.Detail, acct.Sqid, metrics, versions, dbJoin)
+	// The copy counts read the records this page view already holds
+	// (pageRecords' held read) and the hub's live table: no bucket cadence.
+	if recs, err := s.pageRecords(r.Context(), acct.Sqid, app); err != nil {
+		log.Printf("console: overview copies %s/%s: %v", acct.Sqid, app, err)
+	} else {
+		p.Overview.countCopies(s.replicaViewsLogged(r.Context(), recs))
+	}
 	// The diagram is drawn from the SAME tenant-filtered rows the Running tab
 	// renders, so the two can never disagree about which addresses exist or
 	// how they are doing — see flow.go's package comment for why it is not

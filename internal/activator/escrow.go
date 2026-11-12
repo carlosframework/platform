@@ -186,6 +186,12 @@ type escrowState struct {
 	// offLogged: this process has said once that escrow is off for the
 	// host (escrowOff).
 	offLogged bool
+	// absence: a stateless host's escrow records, as of this process's
+	// last publish under authority, which trio files are absent here
+	// (escrowAbsentItem; #511 drill 1, R21b). Until it does, the sweep
+	// publishes the host even with no file changed, so an escrow an older
+	// build wrote is upgraded by its coordinator's next sweep or launch.
+	absence bool
 }
 
 // escrowBook is the backend's escrow state: one escrowState per host, the
@@ -708,6 +714,37 @@ type escrowRead struct {
 	plain []byte
 	stamp *statStamp // nil: none to keep (the launch's capture, a refusal, a stamp too recent)
 	stage bool
+	// absent: the file is not here (a trio file the app never wrote).
+	absent bool
+}
+
+// escrowAbsentItem is the platform item that records, for a stateless
+// host, that r's file was absent when its coordinator published (#511
+// drill 1, R21b): its plaintext is {"v":1}, never a secret. The platform
+// writes neither trio file: its instance key is CARLOS_INSTANCE_KEY in
+// <host>.env (ensureInstanceKey), escrowed in env.sealed or rendered from
+// the configuration, one source for every copy (R21c's recorded case).
+// instance.key and report.token exist only when the app writes them. An
+// escrow is complete for a joining copy when every trio item is either
+// published or recorded absent (escrowComplete). A published item wins
+// over its marker, and the coordinator removes the marker when it
+// publishes the item.
+func escrowAbsentItem(r pubclass.SealedRel) string { return hostfiles.SealedAbsentItem(r) }
+
+// escrowComplete reports whether m holds everything a joining copy needs:
+// the sealed env, and each other sealed item published or recorded
+// absent. A manifest from an older build, which records no absence, is
+// complete only with every item published, as before.
+func escrowComplete(m hostfiles.Manifest, lay pubclass.Layout, host string) bool {
+	for _, rel := range pubclass.SealedRels(lay, host) {
+		if _, ok := m.Platform[rel.Item()]; ok {
+			continue
+		}
+		if _, absent := m.Platform[escrowAbsentItem(rel)]; !absent || rel.Item() == hostfiles.SealedEnvItem {
+			return false
+		}
+	}
+	return true
 }
 
 func (b *ExecBackend) publishEscrowLocked(ctx context.Context, rt registry.Route, p instancePaths, lay pubclass.Layout, st *escrowState, env []byte) (escrowPublish, error) {
@@ -750,8 +787,9 @@ func (b *ExecBackend) publishEscrowLocked(ctx context.Context, rt registry.Route
 			refused = append(refused, fmt.Errorf("%s: %w", r.Rel(), err))
 			reads = append(reads, escrowRead{rel: r})
 		case unchanged || s.absent:
-			// Absent stages nothing: absence never deletes an escrow.
-			reads = append(reads, escrowRead{rel: r, stamp: stamp})
+			// Absent stages nothing: absence never deletes an escrow. A
+			// stateless host records it (escrowAbsentItem) below.
+			reads = append(reads, escrowRead{rel: r, stamp: stamp, absent: s.absent})
 		default:
 			reads = append(reads, escrowRead{rel: r, plain: body, stamp: stamp, stage: true})
 		}
@@ -759,6 +797,13 @@ func (b *ExecBackend) publishEscrowLocked(ctx context.Context, rt registry.Route
 	staging := pub != nil && pub.Dirty()
 	for _, r := range reads {
 		staging = staging || r.stage
+	}
+	// A stateless host's escrow says which trio files are absent (R21b):
+	// until this process has recorded it, the publish opens the escrow to
+	// check, and stages a marker for each absent file it lacks.
+	markAbsence := rt.Stateless
+	if markAbsence {
+		b.escrow.with(func() { staging = staging || !st.absence })
 	}
 	// keep records what was read: an item with a stamp is the publisher's
 	// as of that stamp; the launch's capture, or a refused item, leaves
@@ -795,6 +840,32 @@ func (b *ExecBackend) publishEscrowLocked(ctx context.Context, rt registry.Route
 	if err := b.stageEscrowReads(ctx, rt, p, pub, seal, reads); err != nil {
 		return out, err
 	}
+	decided := len(refused) == 0
+	if markAbsence {
+		m, err := baselineManifest(before)
+		if err != nil {
+			return out, fmt.Errorf("%w: %w", errEscrowUnreadable, err)
+		}
+		for _, r := range reads {
+			item := r.rel.Item()
+			if item == hostfiles.SealedEnvItem {
+				continue
+			}
+			marker := escrowAbsentItem(r.rel)
+			_, published := m.Platform[item]
+			_, marked := m.Platform[marker]
+			switch {
+			case r.absent && !published && !marked:
+				if err := pub.StageSealedAbsent(ctx, r.rel); err != nil {
+					return out, err
+				}
+			case r.stage && marked:
+				if err := pub.StagePlatformDelete(marker); err != nil {
+					return out, err
+				}
+			}
+		}
+	}
 	// Any raw secret an older box published under this prefix goes in the
 	// same commit (manifest only, no object deleted).
 	if err := pub.DropRawSecrets(rawSecretEntries); err != nil {
@@ -828,6 +899,9 @@ func (b *ExecBackend) publishEscrowLocked(ctx context.Context, rt registry.Route
 	out.base, out.exists = after, escrowedIn(after)
 	out.committed = before.ETag != after.ETag || before.Found != after.Found
 	keep()
+	if markAbsence && decided {
+		b.escrow.with(func() { st.absence = true })
+	}
 	if !out.committed {
 		// Nothing was written (the staged bytes were already escrowed), so
 		// nothing was learned about the bucket: a publisher opened from the
@@ -1433,6 +1507,13 @@ func (b *ExecBackend) escrowChanged(rt registry.Route, p instancePaths, lay pubc
 		}
 	})
 	if pub != nil && pub.Dirty() {
+		return true
+	}
+	// A stateless host whose escrow does not yet record its absent trio
+	// files, on the box that may publish it (R21b).
+	absence := true
+	b.escrow.with(func() { absence = st.absence })
+	if rt.Stateless && !absence && b.holdsEscrowAuthority(rt) {
 		return true
 	}
 	for _, r := range pubclass.SealedRels(lay, rt.Host) {

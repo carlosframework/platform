@@ -88,13 +88,15 @@ func replicaFieldsFixed(ctx context.Context, before, body []byte) error {
 		return ErrRecordSequence
 	}
 	field, _ := ctx.Value(replicaWriteKey{}).(string)
-	if field != "replica_assignment" && !reflect.DeepEqual(old.ReplicaAssignment, next.ReplicaAssignment) {
+	// replica_retired is RecordReplicaRetired: it removes a retiring box and
+	// may resolve that box's halted permit in the same write.
+	if field != "replica_assignment" && field != "replica_retired" && !reflect.DeepEqual(old.ReplicaAssignment, next.ReplicaAssignment) {
 		return replicas.ErrFenced
 	}
 	if field != "coordinator" && !reflect.DeepEqual(old.Coordinator, next.Coordinator) {
 		return replicas.ErrFenced
 	}
-	if field != "replica_deploy" && !reflect.DeepEqual(old.ReplicaDeploy, next.ReplicaDeploy) {
+	if field != "replica_deploy" && field != "replica_retired" && !reflect.DeepEqual(old.ReplicaDeploy, next.ReplicaDeploy) {
 		return replicas.ErrFenced
 	}
 	return nil

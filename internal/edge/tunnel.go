@@ -13,14 +13,17 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/http/httpguts"
@@ -140,6 +143,10 @@ type TunnelHub struct {
 	// and captured the connection a changed hash closes, just before it
 	// closes that connection.
 	beforeLinkClose func(name string)
+	// wrapConn is a test seam, nil in production: ServeHTTP passes a
+	// registered channel's raw connection through it, after the 101 and
+	// before the h2 session is built on it.
+	wrapConn func(name string, c net.Conn) net.Conn
 	// linkSeenWritten is a test seam, nil in production: recordLinkSeen
 	// calls it after each connection record it writes.
 	linkSeenWritten func(linkID string, seq uint64, connected bool)
@@ -268,6 +275,9 @@ func (h *TunnelHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err := bufrw.Flush(); err != nil {
 		conn.Close()
 		return
+	}
+	if h.wrapConn != nil {
+		conn = h.wrapConn(name, conn)
 	}
 	wire := &tunnelWire{Conn: conn, closed: make(chan struct{})}
 	conn = wire
@@ -828,19 +838,152 @@ func (h *TunnelHub) matchReplicaBoot(c *tunnelConn, boot string, learn bool) boo
 	return c.probeBoot == "" || c.probeBoot == boot
 }
 
-// replicaRoundTrip reports false only before touching the body or calling a
-// transport. ClientConn.RoundTrip (unlike http2.Transport) never retries. All
-// errors after entering that boundary are ambiguous, including stream resets
-// and upgrade admission failures; none proves an app did not act.
-func (h *TunnelHub) replicaRoundTrip(channel string, req *http.Request) (*http.Response, bool, error) {
+// replicaReach is what the hub can prove about a request it tried to send
+// down a tunnel (replicaRoundTrip).
+type replicaReach int
+
+const (
+	// reachNotWritten: the request's HEADERS were never handed to the
+	// connection, so the box cannot have seen it, and its body is untouched
+	// (R22).
+	reachNotWritten replicaReach = iota
+	// reachRefused: the box received the stream and refused it unprocessed
+	// (#511 R26): RST_STREAM REFUSED_STREAM (RFC 9113 §8.7, "not processed
+	// in any way"), or the stream was above the last-stream-id of a
+	// GOAWAY (§6.8), whatever its error code. The hub's ClientConn may have sent part of the
+	// body, so a retry needs a fresh copy of it.
+	reachRefused
+	// reachMaybe: anything else; the box may have acted on the request.
+	reachMaybe
+)
+
+// goAwayAbort and goAwayFirstStreamAbort are the two messages x/net
+// v0.62.0 aborts a stream with when it is above the last-stream-id of a
+// GOAWAY the box sent (ClientConn.setGoAway, transport.go:595-613): every
+// such stream gets errClientConnGotGoAway (transport_common.go:206),
+// whatever the GOAWAY's error code, except stream 1 under a GOAWAY with an
+// error code, which gets the second, formatted message. Both mean the box
+// did not process the stream (RFC 9113 §6.8). A stream at or below the
+// last-stream-id is left alone by setGoAway and ends some other way, which
+// stays reachMaybe. The values are unexported, so they are matched by
+// their text, which TestReplicaRefusedStreamBoundary pins against the real
+// ClientConn for every case: either code, stream 1 or a later one.
+const (
+	goAwayAbort            = "http2: Transport received Server's graceful shutdown GOAWAY"
+	goAwayFirstStreamAbort = "http2: Transport received GOAWAY from server ErrCode:"
+)
+
+// refusedByBox reports whether err is the box's refusal of the stream:
+// x/net's client surfaces a peer's RST_STREAM as StreamError{Code} (its
+// processResetStream, transport.go:2641), and itself never makes one with
+// REFUSED_STREAM; or a GOAWAY abort above.
+func refusedByBox(err error) bool {
+	var se http2.StreamError
+	if errors.As(err, &se) && se.Code == http2.ErrCodeRefusedStream {
+		return true
+	}
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return msg == goAwayAbort || strings.HasPrefix(msg, goAwayFirstStreamAbort)
+}
+
+// replicaRoundTrip sends req down channel and reports what the hub can
+// prove about whether it reached the box.
+//
+// reachNotWritten (R22) only when the request's HEADERS frame was provably
+// never handed to the connection:
+//   - the channel has no connection;
+//   - the connection's wire had already ended (its closed notice), or its
+//     ClientConn is closed or closing (a GOAWAY read, as from a draining
+//     box, #511 R24), so this never calls the transport;
+//   - ClientConn.RoundTrip failed before its WroteHeaders trace fired, with
+//     the attempt's context still live and no Request.Cancel. x/net/http2
+//     (v0.62.0, transport.go internalRoundTrip) returns such an error only
+//     on its abort path, which waits for the request's writer goroutine to
+//     finish (waitDone on cs.donec) before returning. That goroutine fires
+//     WroteHeaders right after its only HEADERS write, so an unfired trace
+//     at that point is final: nothing was or will be written. A refused
+//     stream on a closed or GOAWAY'd connection (errClientConnUnusable) is
+//     this case.
+//
+// reachRefused (R26) when no response arrived and the box refused the
+// stream (refusedByBox).
+//
+// Everything else is reachMaybe: a fired WroteHeaders (even if the write
+// then failed) with any other error, any failure on a cancelled context
+// (the writer may still be running), every other reset, and every other
+// upgrade failure after the closed-notice check, admission refusals
+// included. None of them proves an app did not act. ClientConn.RoundTrip
+// (unlike http2.Transport) never retries. TestReplicaNeverReachedBoundary
+// and TestReplicaRefusedStreamBoundary pin this against the real
+// ClientConn.
+func (h *TunnelHub) replicaRoundTrip(channel string, req *http.Request) (*http.Response, replicaReach, error) {
 	tc := h.channel(channel)
 	if tc == nil {
-		return nil, false, fmt.Errorf("tunnel %q not connected", channel)
+		return nil, reachNotWritten, fmt.Errorf("tunnel %q not connected", channel)
+	}
+	if tunnelConnLost(tc) {
+		return nil, reachNotWritten, fmt.Errorf("tunnel %q: its connection has ended or takes no new streams", channel)
 	}
 	if isUpgradeRequest(req) {
 		resp, err := h.roundTripUpgrade(channel, req)
-		return resp, true, err
+		if err != nil && resp == nil && refusedByBox(err) {
+			return nil, reachRefused, err
+		}
+		return resp, reachMaybe, err
 	}
-	resp, err := tc.cc.RoundTrip(req)
-	return resp, true, err
+	var wrote atomic.Bool
+	ctx := httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{WroteHeaders: func() { wrote.Store(true) }})
+	resp, err := tc.cc.RoundTrip(req.WithContext(ctx))
+	switch {
+	case err == nil || resp != nil:
+		return resp, reachMaybe, err
+	case !wrote.Load() && req.Context().Err() == nil && req.Cancel == nil:
+		return nil, reachNotWritten, err
+	case refusedByBox(err):
+		return nil, reachRefused, err
+	}
+	return nil, reachMaybe, err
+}
+
+// replicaChannelLost reports whether channel's current connection can carry
+// no new request: none, a wire whose closed notice has fired, or a
+// ClientConn that is closed or closing (a GOAWAY, sent or received). The
+// replica transport ejects a copy on a failure only when this holds, so a
+// request whose own failure says nothing about the box (an invalid header,
+// a reset stream) never takes a healthy copy out of the set.
+func (h *TunnelHub) replicaChannelLost(channel string) bool {
+	c := h.channel(channel)
+	return c == nil || tunnelConnLost(c)
+}
+
+// serving reports whether name has a connection that can take a new
+// stream: connected, its wire not ended, its ClientConn neither closed nor
+// closing.
+func (h *TunnelHub) serving(name string) bool {
+	c := h.channel(name)
+	return c != nil && !tunnelConnLost(c)
+}
+
+// tunnelConnLost reports whether c can carry no new request: its wire's
+// closed notice has fired, or its ClientConn is closed or closing.
+// x/net's Closing (v0.62.0 ClientConnState) is broader than a GOAWAY: it
+// is also set by doNotReuse, which a request carrying Connection: close
+// (Request.Close) sets on the whole connection. No caller sends one down a
+// tunnel today (httputil.ReverseProxy clears Close on the outbound
+// request); a direct caller that did would mark its box's channel lost
+// until it reconnects, so none may.
+func tunnelConnLost(c *tunnelConn) bool {
+	select {
+	case <-c.closed:
+		return true
+	default:
+	}
+	if c.cc == nil {
+		return true
+	}
+	st := c.cc.State()
+	return st.Closed || st.Closing
 }

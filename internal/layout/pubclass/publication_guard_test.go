@@ -918,9 +918,11 @@ func (g *publicationGuard) check(u *publicationUnit, c *ast.CallExpr, target pub
 		if len(args) < 2 || !publicationPlatformName(u.pkg.TypesInfo, args[1]) {
 			g.problem(u, c, "StagePlatform: name is not WakeItem or AdoptionItem")
 		}
-	case "StageSealed":
+	case "StageSealed", "StageSealedAbsent":
+		// StageSealedAbsent (#511 drill 1, R21b) stages only a sealed
+		// item's plaintext absence marker, named by the same SealedRel.
 		if len(args) < 2 || !publicationNamed(u.pkg.TypesInfo.TypeOf(args[1]), publicationClassifier, "SealedRel") {
-			g.problem(u, c, "StageSealed: argument is not SealedRel")
+			g.problem(u, c, target.kind+": argument is not SealedRel")
 		}
 	default:
 		skipIndex := 3

@@ -28,6 +28,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/apppolicy"
 	"github.com/carlosframework/platform/internal/caps"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/regionlabel"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -951,6 +952,9 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 		// fresh PromotedAt. It goes through the same rules, scope and
 		// Authorize checks as any promote.
 		Retry bool `json:"retry"`
+		// RequestID names one CLI invocation of a retry, so its resend
+		// finishes the same request (promoteRetryRequest). Optional.
+		RequestID string `json:"request_id,omitempty"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -1162,8 +1166,39 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 			return deployScopeAllows(p, pp, channel, req.Hotfix)
 		}
 	}
+	// A replicated release retry (R1) is judged before the pointer is
+	// touched, so a refusal writes nothing.
+	var retryTargets []provision.Record
+	retryRequest := promoteRetryRequest(channel, version, req.RequestID)
+	if req.Retry {
+		targets, err := s.channelReplicaRetryTargets(ctx, acct.Sqid, app, channel, version, retryRequest)
+		if errors.Is(err, provision.ErrReplicaSwitchOpen) {
+			jsonError(w, http.StatusConflict, err.Error())
+			return
+		} else if errors.Is(err, provision.ErrReplicaRetryUnreadable) {
+			jsonError(w, http.StatusBadGateway, err.Error())
+			return
+		} else if errors.Is(err, provision.ErrReplicaRetryStale) {
+			jsonError(w, http.StatusConflict, err.Error())
+			return
+		} else if err != nil {
+			log.Printf("console: api promote %s %s -> %s: replica retry: %v", app, version, channel, err)
+			jsonError(w, http.StatusBadGateway, apiRetryStore)
+			return
+		}
+		retryTargets = targets
+	}
 	res, err := signer.PromoteOnLadder(ctx, s.cfg.Releases, acct.Sqid, app, channel, version,
 		release.PromoteOptions{Actor: addr, Hotfix: hotfix, Retry: req.Retry, Authorize: authorize})
+	if err == nil && len(retryTargets) != 0 {
+		// The renewal passed its own checks; the intent lands before the
+		// serial announces it. The same request again finishes a partial one.
+		if aerr := s.armReplicaRetriesLocked(ctx, retryTargets, retryRequest); aerr != nil {
+			log.Printf("console: api promote %s %s -> %s: replica retry: %v", app, version, channel, aerr)
+			jsonError(w, http.StatusBadGateway, apiRetryStore)
+			return
+		}
+	}
 	if err != nil {
 		var ae *release.AuthorizationError
 		if errors.As(err, &ae) {
@@ -1573,6 +1608,12 @@ func (s *Server) handleAPIRestart(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+	ctx, unlock, ref := s.lockRestartCopies(ctx, acct, app)
+	if ref != nil {
+		writeDoorRefusalJSON(w, r, ref)
+		return
+	}
+	defer unlock()
 	if err := s.requestAppRestart(ctx, acct.Sqid, app); err != nil {
 		// Logged, not returned: a store error carries bucket names, endpoints
 		// and request ids. The caller gets the fixed sentence every other

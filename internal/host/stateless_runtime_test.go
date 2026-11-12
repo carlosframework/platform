@@ -99,12 +99,12 @@ func TestStatelessPreparationUsesReconcileObservation(t *testing.T) {
 	if _, err := read(rt); err == nil {
 		t.Fatal("missing reconcile observation accepted")
 	}
-	rec := provision.Record{Account: rt.Account, App: rt.App, Host: rt.Host, CreatedAt: time.Unix(1, 0), ReplicaDeploy: &replicas.Deploy{ID: "deploy", Phase: "released", Order: []string{"a"}}}
+	rec := provision.Record{Account: rt.Account, App: rt.App, Host: rt.Host, CreatedAt: time.Unix(1, 0), ReplicaDeploy: &replicas.Deploy{ID: "deploy", Phase: "released", Swap: replicas.Swap{Order: []string{"a"}}}}
 	index.Merge(map[string]provision.Record{rt.Host: rec})
 	rec.ReplicaDeploy.Phase = "failed"
-	rec.ReplicaDeploy.Order[0] = "changed"
+	rec.ReplicaDeploy.Swap.Order[0] = "changed"
 	first, err := read(rt)
-	if err != nil || first.ReplicaDeploy.Phase != "released" || first.ReplicaDeploy.Order[0] != "a" {
+	if err != nil || first.ReplicaDeploy.Phase != "released" || first.ReplicaDeploy.Swap.Order[0] != "a" {
 		t.Fatalf("observation=%+v err=%v", first, err)
 	}
 	first.ReplicaDeploy.Phase = "unknown"

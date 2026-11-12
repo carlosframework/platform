@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/instancectl"
@@ -168,6 +169,66 @@ func (b *ExecBackend) ReleaseEnv(ctx context.Context, rt registry.Route) (map[st
 		return nil, err
 	}
 	return b.rootfsReleaseVars(rt, env, p.dbPath), nil
+}
+
+// releaseConfigGate is the optional backend half of R20 (#511 drill 1):
+// whether a stateless release of rt must wait for its config file.
+type releaseConfigGate interface {
+	releaseConfigWait(ctx context.Context, rt registry.Route) error
+}
+
+// errReleaseConfigWait is a stateless release, or launch (round 1, Fable
+// I1), that waits for its instance's config file (#511 drill 1, R20): the configuration renders an
+// environment and this box has not written it yet, so a release now would
+// run without it. Nothing ran and no attempt began. It is a refusal
+// (ErrFenced to every classifier), never the build's failure; an always-on
+// copy asks again after releaseConfigPace (residentOwnerWait).
+type releaseConfigWait struct{ err error }
+
+// copy SR-4-C84
+func (e *releaseConfigWait) Error() string {
+	text := "this copy waits until the instance's configuration is written on this box. nothing ran yet"
+	if e.err != nil {
+		text += ": " + e.err.Error()
+	}
+	return text
+}
+func (e *releaseConfigWait) Unwrap() error        { return e.err }
+func (e *releaseConfigWait) Is(target error) bool { return target == ErrFenced }
+
+// releaseConfigPace is how long an always-on copy waits before it asks
+// again: a few config sync ticks, so the wait costs few bucket reads.
+const releaseConfigPace = 5 * time.Second
+
+// releaseConfigWait implements releaseConfigGate. A rootfs row whose
+// config file is present goes on with no read. Otherwise the instance
+// directory is made, as the release's own environment read makes it, so
+// config sync's next tick writes the file (it skips a row whose directory
+// is not made yet), and the bucket is asked whether the configuration
+// renders anything: if it does, the release waits; if it renders nothing,
+// there is no file to wait for. A configuration that cannot be read waits.
+func (b *ExecBackend) releaseConfigWait(ctx context.Context, rt registry.Route) error {
+	if !rt.Rootfs() || b.ConfiguredEnv == nil {
+		return nil
+	}
+	p := b.pathsFor(rt)
+	if p.layout != LayoutNested {
+		return nil // ReleaseEnv refuses it with its own reason
+	}
+	if fi, err := os.Lstat(p.configEnv); err == nil && fi.Mode().IsRegular() {
+		return nil
+	}
+	if err := os.MkdirAll(p.dataDir, 0o700); err != nil {
+		return err
+	}
+	expected, err := b.ConfiguredEnv(ctx, rt)
+	switch {
+	case err != nil:
+		return &releaseConfigWait{err: err}
+	case expected:
+		return &releaseConfigWait{}
+	}
+	return nil
 }
 
 // StartRelease implements ReleaseBackend: startRootfsCmd naming id's

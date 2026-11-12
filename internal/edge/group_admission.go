@@ -1,8 +1,9 @@
 package edge
 
 import (
-	"github.com/carlosframework/platform/internal/registry"
 	"net/http"
+
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 type HAAdmission interface{ TenantAdmitted() bool }
@@ -14,6 +15,13 @@ func (e *Edge) admissionRefuses(w http.ResponseWriter, r *http.Request, rt regis
 	}
 	if scope, ok := a.(interface{ TenantAdmissionExempt(registry.Route) bool }); ok && scope.TenantAdmissionExempt(rt) {
 		return false
+	}
+	// #511 R27: a fleet tunnel stream on a box whose shutdown has begun
+	// (its tunnel drain) is refused unprocessed rather than answered: no
+	// app has read it, and the hub sends it to another copy. Off a fleet
+	// tunnel, or before the drain, the answer is as ever.
+	if RefuseBeforeApp(r, false) {
+		return true
 	}
 	if phase, ok := a.(interface{ TenantAdmissionStarting() bool }); ok && !phase.TenantAdmissionStarting() {
 		AdmissionUnavailableResponse(w, r)

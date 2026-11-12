@@ -708,13 +708,16 @@ var plainReasonWord = regexp.MustCompile(`^[a-z0-9_]{1,40}$`)
 // instance is not running), then a held host (another route on the hub holds
 // the instance's name, so requests do not reach its fleet; the console's
 // FPR-C08 sentence, printed only when cleanConsoleText finds it fit for a
-// terminal), then a rollout reason (a failure hold outranks a preference),
+// terminal), then a replicated deploy's state, then a rollout reason (a failure hold outranks a preference),
 // else the settings reason.
 func reasonCell(r apiInstanceRecord) string {
 	if s := configRefusalReason(r); s != "" {
 		return s
 	}
 	if s := cleanConsoleText(r.RouteHeld, routeHeldMaxBytes); s != "" {
+		return s
+	}
+	if s := cleanConsoleText(r.DeployStatus, routeHeldMaxBytes); s != "" {
 		return s
 	}
 	if s := rolloutReason(r.Rollout); s != "" {
@@ -753,6 +756,7 @@ func printInstancesList(out io.Writer, recs []apiInstanceRecord) {
 			egressCell(r.Egress), r.CreatedAt, r.CreatedBy, reason, seedCell(r), runtimeCell(r), workersCell(r))
 	}
 	w.Flush()
+	printCopiesTable(out, recs)
 }
 
 func runInstancesList(args []string) {

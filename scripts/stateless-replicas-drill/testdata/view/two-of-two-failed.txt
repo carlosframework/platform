@@ -1,0 +1,6 @@
+HOST              REGION    CHANNEL  POOL  INSTALLED  SERVING  HEALTH   UPSTREAMS  DB  EGRESS  CREATED     BY   REASON                                                            SEED  RUNTIME  WORKERS
+shop.example.com  fleet/pi  stable                    —        Running  -          -   -       2026-11-11  ops  the release command failed, so no copy switched to the new build  -     rootfs   -
+
+HOST              BOX   BUILD  STATE    HEALTH   WORKERS
+shop.example.com  pi-1  v2     Running  Healthy  1/1
+shop.example.com  pi-2  v2     Running  Healthy  1/1

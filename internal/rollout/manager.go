@@ -17,6 +17,7 @@ import (
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/replicas"
 )
 
 // Activator is the part of *activator.Service the scheduler drives. Swap is
@@ -203,6 +204,13 @@ type Manager struct {
 	// round 1). Each is one count in inflight, taken and given back exactly
 	// once whatever the order of plans and events.
 	wakes map[uint64]struct{}
+
+	// replicaMu is a leaf, like joinMu: it guards the set rows' observed
+	// deploys (NoteReplicaDeploy) and this box's answers to its permits
+	// (replicas.go), and is taken under scheduler.mu by the queue.
+	replicaMu       sync.Mutex
+	replicaNotes    map[string]replicas.Deploy
+	replicaOutcomes map[string]replicaOutcome
 }
 
 // NewManager builds the manager. Its schedulers run until ctx ends.
@@ -347,6 +355,7 @@ func (m *Manager) scheduler(k appKey) *scheduler {
 			q: newAppQueue(k.acct, k.app, func(build, host string, served bool) bool {
 				return book.Blocks(k.acct, k.app, build, host, served)
 			})}
+		s.q.replica = m.replicaDecision
 		m.apps[k] = s
 		go s.loop(m.ctx)
 	}

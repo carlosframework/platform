@@ -225,11 +225,13 @@ func (s *Server) promoteHostUpdate(ctx context.Context, rel release.SystemReleas
 	// judges it too, the regional floor does not.
 	d := hostactors.Directory{Store: s.cfg.Releases, PublicKey: release.RootSigner(s.cfg.Key).RootPublicKey(), Bucket: s.cfg.Bucket}
 	return s.fleetFloorPublish(ctx, channel, judgedPointer(cur), rel.Version, options.AllowBelowFleetForwardFloor, func() (*release.SystemPointer, error) {
-		return s.regionalFloorPublish(ctx, channel, judgedPointer(cur), rel.Version, options.AllowBelowRegionalFloor, func() (*release.SystemPointer, error) {
-			if id == "" {
-				return release.PromoteSystem(ctx, s.cfg.Releases, release.RootSigner(s.cfg.Key), component, channel, rel, options, etag)
-			}
-			return d.PublishActivation(ctx, id)
+		return s.replicaFloorPublish(ctx, channel, judgedPointer(cur), rel.Version, func() (*release.SystemPointer, error) {
+			return s.regionalFloorPublish(ctx, channel, judgedPointer(cur), rel.Version, options.AllowBelowRegionalFloor, func() (*release.SystemPointer, error) {
+				if id == "" {
+					return release.PromoteSystem(ctx, s.cfg.Releases, release.RootSigner(s.cfg.Key), component, channel, rel, options, etag)
+				}
+				return d.PublishActivation(ctx, id)
+			})
 		})
 	})
 }
@@ -273,6 +275,8 @@ func (s *Server) rollbackHostUpdate(ctx context.Context, component, channel, act
 			// reason as the regional one (a fleet may have been created
 			// since), first, under fleetFloorMu; both judge the one read,
 			// since the CAS binds the publication to the pointer anyway.
+			// So does the stateless replicas floor, under replicaFloorMu
+			// between the two (copies may have been set since).
 			var standingRead bool
 			var standingPointer *release.SystemPointer
 			var standingErr error
@@ -287,8 +291,10 @@ func (s *Server) rollbackHostUpdate(ctx context.Context, component, channel, act
 				return standingPointer, standingErr
 			}
 			return s.fleetFloorPublish(ctx, channel, standing, held.Current.Version, allowBelowFleetForwardFloor, func() (*release.SystemPointer, error) {
-				return s.regionalFloorPublish(ctx, channel, standing, held.Current.Version, allowBelowRegionalFloor, func() (*release.SystemPointer, error) {
-					return d.PublishActivation(ctx, id)
+				return s.replicaFloorPublish(ctx, channel, standing, held.Current.Version, func() (*release.SystemPointer, error) {
+					return s.regionalFloorPublish(ctx, channel, standing, held.Current.Version, allowBelowRegionalFloor, func() (*release.SystemPointer, error) {
+						return d.PublishActivation(ctx, id)
+					})
 				})
 			})
 		}
@@ -315,6 +321,9 @@ func (s *Server) rollbackHostUpdate(ctx context.Context, component, channel, act
 	if err := s.fleetForwardFloorJudge(ctx, channel, current, target.Version, allowBelowFleetForwardFloor); err != nil {
 		return nil, err
 	}
+	if err := s.replicaFloorJudge(ctx, channel, current, target.Version); err != nil {
+		return nil, err
+	}
 	options := release.SystemPromoteOptions{Actor: actor, AllowBelowRootfsFloor: allowBelowRootfsFloor, AllowBelowRegionalFloor: allowBelowRegionalFloor,
 		AllowBelowFleetForwardFloor: allowBelowFleetForwardFloor}
 	id, err := s.reserveHostUpdate(ctx, &target, channel, "rollback", options, etag)
@@ -322,11 +331,13 @@ func (s *Server) rollbackHostUpdate(ctx context.Context, component, channel, act
 		return nil, err
 	}
 	return s.fleetFloorPublish(ctx, channel, judgedPointer(current), target.Version, allowBelowFleetForwardFloor, func() (*release.SystemPointer, error) {
-		return s.regionalFloorPublish(ctx, channel, judgedPointer(current), target.Version, allowBelowRegionalFloor, func() (*release.SystemPointer, error) {
-			if id == "" {
-				return release.RollbackSystem(ctx, s.cfg.Releases, release.RootSigner(s.cfg.Key), component, channel, options, etag)
-			}
-			return d.PublishActivation(ctx, id)
+		return s.replicaFloorPublish(ctx, channel, judgedPointer(current), target.Version, func() (*release.SystemPointer, error) {
+			return s.regionalFloorPublish(ctx, channel, judgedPointer(current), target.Version, allowBelowRegionalFloor, func() (*release.SystemPointer, error) {
+				if id == "" {
+					return release.RollbackSystem(ctx, s.cfg.Releases, release.RootSigner(s.cfg.Key), component, channel, options, etag)
+				}
+				return d.PublishActivation(ctx, id)
+			})
 		})
 	})
 }

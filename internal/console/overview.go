@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/replicas"
 )
 
 // OverviewStats is the Overview dashboard: the handful of numbers an owner
@@ -39,6 +40,16 @@ type OverviewStats struct {
 	// InstanceCounted is the Running tile's denominator: InstanceExpected
 	// minus the unknowable. Templates render facts, never compute them.
 	InstanceCounted int
+
+	// CopiesDesired is the copies the app's instances with more than one
+	// copy should have, summed, and CopiesRunning how many of them the
+	// hub's live reading proves healthy: desired minus the missing or
+	// unhealthy entries (replicaViews), never the number of assigned boxes.
+	// CopiesUnknown counts assigned copies with no live reading. All zero
+	// for an app whose instances have one copy each, which shows nothing.
+	CopiesDesired int
+	CopiesRunning int
+	CopiesUnknown int
 
 	// SidecarTotal is how many of this account's routes are standalone
 	// workers (Kind "sidecar") — counted apart from InstanceTotal on
@@ -245,7 +256,10 @@ func healthVerdict(st OverviewStats) (string, string) {
 		return "attention", "Needs attention"
 	case st.InstanceReporting+st.InstanceAsleep < st.InstanceCounted:
 		return "attention", "Needs attention"
-	case st.InstanceUnknown > 0:
+	case st.CopiesRunning+st.CopiesUnknown < st.CopiesDesired:
+		// A copy the hub reads down or failed, or a slot no box holds.
+		return "attention", "Needs attention"
+	case st.InstanceUnknown > 0, st.CopiesUnknown > 0:
 		return "unknown", "Can't tell right now"
 	case st.Deployment.ReportableCount == 0:
 		return "ok", "All good"
@@ -258,6 +272,18 @@ func healthVerdict(st OverviewStats) (string, string) {
 	default:
 		return "ok", "All good"
 	}
+}
+
+// countCopies adds the live copy views to the dashboard and recomputes its
+// verdict: a copy the hub reads down, or a slot no box holds, needs
+// attention, and a copy with no reading cannot be called fine.
+func (st *OverviewStats) countCopies(views map[string]replicas.Snapshot) {
+	for _, v := range views {
+		st.CopiesDesired += v.Desired
+		st.CopiesRunning += copiesRunning(v)
+		st.CopiesUnknown += copiesUnknown(v)
+	}
+	st.Verdict, st.VerdictLabel = healthVerdict(*st)
 }
 
 // domainNeedsAttention is the dashboard's one-bit read of a Domains row:

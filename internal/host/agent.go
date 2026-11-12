@@ -778,6 +778,19 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 				replicaWorker := newReplicaPlacementWorker(agentCtx, reg, svc, eb, publisher, os.Getenv("CARLOS_TUNNEL_URL"), os.Getenv("CARLOS_TUNNEL_TOKEN"), dd)
 				armedReplicaPlacement.Store(replicaWorker)
 				defer func() { armedReplicaPlacement.Store(nil); replicaWorker.close() }()
+				// The swap worker reads the same reconcile observations and
+				// fast tick; its transitions go through the console's /deploy.
+				deployAPI := &replicaCoordinatorAPI{base: strings.TrimRight(os.Getenv("CARLOS_TUNNEL_URL"), "/"), fleet: identity.Fleet, box: identity.Label, token: os.Getenv("CARLOS_TUNNEL_TOKEN"), client: &http.Client{Timeout: 30 * time.Second}}
+				deployWorker := newReplicaDeployWorker(deployAPI, identity.Label, svc)
+				// The box's permitted step runs on its rollout scheduler; the
+				// worker acknowledges only that step's proven answer.
+				deployWorker.step = armedReplicaStep
+				// The coordinator's tick duties (replicaRecovery): a release
+				// whose driver is gone, or an unconsumed retry, runs on the
+				// rollout scheduler's activator with no process swap.
+				deployWorker.drive = armedReplicaDrive
+				armedReplicaDeploy.Store(deployWorker)
+				defer func() { armedReplicaDeploy.Store(nil); deployWorker.close() }()
 				defer armedStatelessBindings.Store(nil)
 			}
 		}
@@ -1152,6 +1165,11 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	// tunnelLoop is handed off to its own goroutine rather than called here —
 	// calling it directly would block the front door forever.
 	var shutdownDeadline time.Time
+	// tunnelDrain closes when the edge begins its graceful shutdown, before
+	// it closes tenant admission (edge.beginShutdown): a fleet box's tunnel
+	// then refuses new streams (#511 R24, tunnelDrainFor).
+	tunnelDrain := make(chan struct{})
+	var tunnelDrainOnce sync.Once
 	// The fixed box's ingress drain (W6, ingressdrain.go). Its arming is
 	// read when a drain is asked for, so an identity IMDS answers late
 	// still arms it. The agent's own shutdown disarms its 3-minute exit.
@@ -1171,6 +1189,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		edge.WithShutdownStarted(func(at time.Time) {
 			shutdownDeadline = at.Add(agentShutdownBudget)
 			ingress.shutdownStarted()
+			tunnelDrainOnce.Do(func() { close(tunnelDrain) })
 		}),
 		// Certificate issuance is a deployment-global duty, so it runs where
 		// the housekeeper runs (housekeeper.go). The gate goes DOWN into the
@@ -1285,7 +1304,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 				serveHADrainSocket(healthCtx, haDrainSocketPath, driver)
 			}()
 		}
-		go tunnelLoop(e)
+		go tunnelLoop(e, tunnelDrain)
 		// The home side of a linked deployment (linked deployments spec
 		// §6.2): a second, registry-driven loop that dials the link's hub
 		// while this box holds the link, serving only published apps.
@@ -3241,6 +3260,9 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 	if worker := armedReplicaPlacement.Load(); worker != nil {
 		worker.tick()
 	}
+	if worker := armedReplicaDeploy.Load(); worker != nil {
+		worker.tick()
+	}
 	if d.coordinator != nil {
 		d.coordinator.SignalTick()
 	}
@@ -3997,8 +4019,15 @@ func BoxProvisionConfig(reg *registry.Registry, getenv func(string) string, judg
 	// The process's one lifetime index, which the activator reads before
 	// every wake of a provisioned instance (region HA P1a).
 	cfg.Lifetimes = boxLifetimes
-	if worker := armedReplicaPlacement.Load(); worker != nil {
-		cfg.ReplicaObserved = worker.observe
+	// One reconcile observation fans out to the placement worker and the
+	// swap worker (R7); neither reads the store on its own.
+	placement, deploy := armedReplicaPlacement.Load(), armedReplicaDeploy.Load()
+	if placement != nil || deploy != nil {
+		cfg.ReplicaObserved = func(rec provision.Record) {
+			// The scheduler is looked up per observation: it arms after
+			// this config may have been built.
+			replicaObserved(placement, deploy, armedRollout())(rec)
+		}
 	}
 	if publisher := armedStatelessBindings.Load(); publisher != nil {
 		cfg.StatelessBinding = publisher.publish
@@ -4971,6 +5000,14 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 			Load1:         readLoad1(),
 			DiskFreeBytes: readDiskFreeBytes(),
 			Release:       version.Build,
+			// carlos.prev's release, so the console can tell whether a
+			// failed apply here could restore a build below the
+			// stateless replicas floor (#511 R16).
+			PrevRelease: prevReleaseOf(release.OptDir()),
+			// Whether the last system apply finished (no open journal): a
+			// finished apply can no longer put carlos.prev back (R16
+			// amendment).
+			ApplyFinished: systemApplyFinished(release.OptDir()),
 			Platform:      runtime.GOOS + "-" + runtime.GOARCH,
 			// The metrics loop's disk forecast, nil unless it is growing.
 			DiskFullETAHours: diskETAProbe(&processDiskTrend, time.Now()),

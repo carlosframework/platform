@@ -101,7 +101,10 @@ func (s *Server) handleInstanceRetry(w http.ResponseWriter, r *http.Request) {
 		flash("err", swapCopy.RetryLimited)
 		return
 	}
-	if _, err := s.requestHostRetry(ctx, acct.Sqid, app, host, held); err != nil {
+	if _, err := s.requestHostRetry(ctx, acct.Sqid, app, host, held); errors.Is(err, provision.ErrReplicaSwitchOpen) {
+		flash("err", err.Error())
+		return
+	} else if err != nil {
 		log.Printf("console: browser retry %s/%s/%s: %v", acct.Sqid, app, host, err)
 		flash("err", swapCopy.RetryFailed)
 		return

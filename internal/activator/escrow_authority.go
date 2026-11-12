@@ -60,10 +60,15 @@ func (b *ExecBackend) followerEscrowEnv(ctx context.Context, rt registry.Route) 
 		return refuse(err)
 	}
 	var reads []escrowRead
+	// Every member must be published and readable, even if it exists
+	// locally, or recorded absent by the coordinator (R21b): a copy joins
+	// with exactly what exists. A listed item that cannot be read refuses.
+	if !escrowComplete(m, lay, rt.Host) {
+		return refuse(ErrEscrowNotReady)
+	}
 	for _, rel := range pubclass.SealedRels(lay, rt.Host) {
-		// Every member must be published and readable, even if it exists locally.
 		if _, ok := m.Platform[rel.Item()]; !ok {
-			return refuse(ErrEscrowNotReady)
+			continue
 		}
 		if _, err := hostfiles.ReadSealed(ctx, b.FilesStore, b.filesPrefix(rt.Host), m, rel.Item(), nil, seal); err != nil {
 			return refuse(err)
@@ -77,6 +82,9 @@ func (b *ExecBackend) followerEscrowEnv(ctx context.Context, rt registry.Route) 
 		return refuse(err)
 	}
 	for _, rel := range pubclass.SealedRels(lay, rt.Host) {
+		if _, ok := m.Platform[rel.Item()]; !ok {
+			continue // recorded absent: nothing to hold the local copy to
+		}
 		plain := c.own
 		if rel.Item() != hostfiles.SealedEnvItem {
 			plain, err = instancefs.ReadBeneathLimit(p.dataDir, filepath.FromSlash(rel.Rel()), haEnvReadLimit)
@@ -134,13 +142,7 @@ func (b *ExecBackend) prepareStatelessEscrow(ctx context.Context, rt registry.Ro
 	if err != nil {
 		return refuse(err)
 	}
-	complete := found
-	for _, rel := range pubclass.SealedRels(lay, rt.Host) {
-		if _, ok := m.Platform[rel.Item()]; !ok {
-			complete = false
-		}
-	}
-	if complete {
+	if found && escrowComplete(m, lay, rt.Host) {
 		return nil
 	}
 	if b.Coordination == nil {

@@ -3,11 +3,17 @@ package activator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/replicas"
 )
+
+// errReleaseTermNotHeld is ReleaseState's own refusal before any request:
+// this client does not hold the term (lost, expired, another term, or the
+// client closed). It is replicas.ErrFenced to every caller.
+var errReleaseTermNotHeld = fmt.Errorf("%w: this box does not hold the coordinator term", replicas.ErrFenced)
 
 var ErrReplicaReleaseUnknown = errors.New("the release command's result is unknown, so the deploy stopped and the previous build keeps serving. deploy again to retry the command")
 
@@ -50,6 +56,20 @@ func (c *CoordinationClient) Held(id replicas.Identity) replicas.Authority {
 		return a
 	}
 	return nil
+}
+
+// HeldTerm is the term of a currently held authority for this exact
+// lifetime, or "". Swap transitions name it; it performs no request.
+func (c *CoordinationClient) HeldTerm(id replicas.Identity) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return ""
+	}
+	if a := c.held[id]; a != nil && a.errLocked() == nil {
+		return a.term
+	}
+	return ""
 }
 
 // HeldForHost refuses ambiguous lifetimes rather than selecting authority
@@ -224,7 +244,7 @@ func (c *CoordinationClient) ReleaseState(ctx context.Context, id replicas.Ident
 	}
 	if c.closed || a == nil || a.errLocked() != nil || a.term != change.Term || c.release == nil {
 		c.mu.Unlock()
-		return replicas.Deploy{}, replicas.ErrFenced
+		return replicas.Deploy{}, errReleaseTermNotHeld
 	}
 	c.mu.Unlock()
 	d, err := c.release(ctx, id, change)
@@ -238,7 +258,8 @@ func (c *CoordinationClient) ReleaseState(ctx context.Context, id replicas.Ident
 	if phase == "begin" {
 		phase = "pending"
 	}
-	if d.Phase != phase || d.ID != change.ID || d.Term != change.Term || d.Incarnation != id.Incarnation || d.Target != change.Target {
+	// A lost success reply replayed after the swap finished reads done.
+	if (d.Phase != phase && !(phase == "released" && d.Phase == "done")) || d.ID != change.ID || d.Term != change.Term || d.Incarnation != id.Incarnation || d.Target != change.Target {
 		return replicas.Deploy{}, replicas.ErrFenced
 	}
 	return d, nil

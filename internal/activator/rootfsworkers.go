@@ -77,6 +77,11 @@ type rootfsWorker struct {
 	// strayAt is when a stray's stop was last tried: the sweep re-tries it
 	// at most every actStopTimeout.
 	strayAt time.Time
+	// registered is when this generation's worker was registered (the
+	// Service clock): a replicated deploy judges a worker that never
+	// started only once residentPoll + workerStartBound have passed since
+	// (replicaSwitchProof).
+	registered time.Time
 	// pending: declared by the wake and never started on this entry. The
 	// tick's first pass starts it, with no backoff and no crash counted
 	// (Paul's ruling, W1 round 2).
@@ -229,26 +234,41 @@ func (a *Service) registerRootfsWorkers(e *actEntry, rt registry.Route, g Gen, s
 	if !rt.Rootfs() || e.worker {
 		return
 	}
+	// failed marks g's registration as failed, not empty (#511 final wave,
+	// item 4): a replicated step answers it as workers failed, never as a
+	// clean proof.
+	failed := func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.entries[e.host] == e && still() {
+			e.workersUnregistered = g.N
+		}
+	}
 	procs, err := a.declaredProcesses(rt, g)
 	if err != nil {
 		log.Printf("activator: %s: build %s: its declared processes cannot be read, so this box runs web alone: %v", rt.Host, g.Build, err)
+		failed()
 		return
 	}
 	names, err := workerNames(procs)
 	if err != nil {
 		log.Printf("activator: %s: build %s: its declared processes are not valid, so this box runs no worker of it: %v", rt.Host, g.Build, err)
+		failed()
 		return
 	}
 	if len(names) == 0 {
+		// A declaration read successfully that names no worker.
 		return
 	}
 	if _, ok := a.backend.(RootfsWorkerBackend); !ok {
 		log.Printf("activator: %s: build %s declares workers (%s); this backend cannot run them, so web runs alone", rt.Host, g.Build, strings.Join(names, ", "))
+		failed()
 		return
 	}
 	build, err := stagedIdentityOf(g)
 	if err != nil {
 		log.Printf("activator: %s: build %s: no worker registered: %v", rt.Host, g.Build, err)
+		failed()
 		return
 	}
 	a.mu.Lock()
@@ -266,7 +286,7 @@ func (a *Service) registerRootfsWorkers(e *actEntry, rt registry.Route, g Gen, s
 				e.strayRootfsWorkers = append(e.strayRootfsWorkers, old)
 			}
 		}
-		e.rootfsWorkers[name] = &rootfsWorker{name: name, gen: g.N, build: build, pending: true}
+		e.rootfsWorkers[name] = &rootfsWorker{name: name, gen: g.N, build: build, pending: true, registered: a.now()}
 	}
 }
 
@@ -536,7 +556,7 @@ func (a *Service) strayWorkerLocked(e *actEntry, wk *rootfsWorker, now time.Time
 	}
 	delete(e.rootfsWorkers, wk.name)
 	if e.state == actAwake {
-		e.rootfsWorkers[wk.name] = &rootfsWorker{name: wk.name, gen: wk.gen, build: wk.build,
+		e.rootfsWorkers[wk.name] = &rootfsWorker{name: wk.name, gen: wk.gen, build: wk.build, registered: wk.registered,
 			retryAt: now.Add(max(wk.backoff, sidecarRestartBase)), backoff: wk.backoff, restarts: wk.restarts,
 			crashLoop: wk.crashLoop, lastExitEvent: wk.lastExitEvent, startFailed: true}
 	}

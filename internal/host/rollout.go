@@ -386,8 +386,9 @@ func armRollout(ctx context.Context, getenv func(string) string, svc *activator.
 		return nil
 	}
 	svc.ReplicaDeployID = book.ReplicaDeployID
+	svc.MarkReplicaRelease, svc.ReplicaReleaseMark = book.MarkReplicaRelease, book.ReplicaReleaseMark
 	m := rollout.NewManager(ctx, rollout.Deps{
-		Act: svc, Routes: reg, Book: book, OptDir: release.OptDir(), DataDir: dd, Box: BoxLabel(),
+		Act: svc, Routes: reg, Book: book, OptDir: release.OptDir(), DataDir: dd, Box: rolloutBox(svc),
 		Demand: func(ctx context.Context, acct, app, ver, path string) (string, string, error) {
 			selection, err := release.CanonicalRuntimeSelection(ctx, store, acct, app, ver, path, false)
 			return selection.Identity.Demand, selection.Identity.Digest, err
@@ -421,6 +422,18 @@ func armRollout(ctx context.Context, getenv func(string) string, svc *activator.
 	svc.ArmRootfs()
 	log.Printf("agent: overlap swaps armed (%s=overlap)", rollout.SwapEnv)
 	return m
+}
+
+// rolloutBox is the scheduler's box label. On a fleet box it is the fleet
+// identity's label, the same value the activator's replica gates hold
+// (svc.Fleet.Label, set from identity.Label before the scheduler arms), so
+// the scheduler's permits and the gates name one box. Elsewhere it is the
+// metrics label (BoxLabel), which only names the box in events.
+func rolloutBox(svc *activator.Service) string {
+	if svc.Fleet.Mode == activator.FleetWakeCheck && svc.Fleet.Label != "" {
+		return svc.Fleet.Label
+	}
+	return BoxLabel()
 }
 
 // rolloutLegFor is the converge leg with the flag on (spec §10): the agent

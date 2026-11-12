@@ -234,6 +234,19 @@ func (s *Server) handleAPIRestartScope(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+	// Every box matches an environment against its own routes, the copies'
+	// boxes included, all on one serial move. A host here is one of this
+	// box's own routes, never a replicated one (no copy runs on the hub).
+	if scope.Kind == release.RestartScopeEnvironment {
+		var unlock func()
+		var ref *doorRefusal
+		ctx, unlock, ref = s.lockRestartCopies(ctx, acct, app)
+		if ref != nil {
+			writeDoorRefusalJSON(w, r, ref)
+			return
+		}
+		defer unlock()
+	}
 	if err := s.writeRestartScope(ctx, acct.Sqid, app, scope); err != nil {
 		// Logged, not returned: a store error carries bucket names, endpoints
 		// and request ids. The caller gets the fixed sentence every other

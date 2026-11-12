@@ -436,6 +436,7 @@ var routeDecls = []routeDecl{
 	// TestEveryCLIDoorNamesItsRoles.
 	{Pattern: "POST /api/fleet/replicas/{account}/{app}/{host}/coordinator", Handler: (*Server).handleReplicaCoordinator},
 	{Pattern: "POST /api/fleet/replicas/{account}/{app}/{host}/release", Handler: (*Server).handleReplicaRelease},
+	{Pattern: "POST /api/fleet/replicas/{account}/{app}/{host}/deploy", Handler: (*Server).handleReplicaDeploy},
 	{Pattern: "POST /auth/cli/start", Handler: (*Server).handleCLIStart},
 	{Pattern: "POST /auth/cli/poll", Handler: (*Server).handleCLIPoll},
 	{Pattern: "GET /auth/cli", Handler: (*Server).handleCLIApprovePage},

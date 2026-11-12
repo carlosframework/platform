@@ -176,16 +176,25 @@ func (s *Server) handleReplicaRelease(w http.ResponseWriter, r *http.Request) {
 	var result *provision.Record
 	unauthorized := false
 	changed := false
+	var read *replicas.Deploy
+	readOK := false
 	err := s.withRecordLock(id.Account, id.App, func() error {
 		current, _, proof, ok := s.replicaFleetRecord(r)
 		if !ok {
 			unauthorized = true
 			return replicas.ErrFenced
 		}
+		read, readOK = nil, true
+		if current.ReplicaDeploy != nil {
+			d := current.ReplicaDeploy.Clone()
+			read = &d
+		}
 		if current.Coordinator == nil || current.Coordinator.Box != box || current.Coordinator.Term != req.Term {
 			return replicas.ErrFenced
 		}
-		next := replicas.Deploy{ID: req.ID, Incarnation: req.Incarnation, Term: req.Term, Target: req.Target, Phase: req.Op}
+		// The writer derives LastGood and carries RetryOf; a begin may only
+		// name the retry it consumes.
+		next := replicas.Deploy{ID: req.ID, Incarnation: req.Incarnation, Term: req.Term, Target: req.Target, Phase: req.Op, RetryOf: req.RetryOf}
 		if next.Phase == "begin" {
 			next.Phase = "pending"
 		}
@@ -209,6 +218,13 @@ func (s *Server) handleReplicaRelease(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, replicas.ErrFenced) || errors.Is(err, replicas.ErrInvalid) || errors.As(err, &held) {
 			status = http.StatusConflict
 		}
+		if status == http.StatusConflict && readOK && held == nil {
+			// The refusal names the attempt this call read, so the box adopts
+			// from it with no read of its own (#511 F11). It is the record
+			// the fleet box was already allowed to change.
+			writeJSON(w, status, replicaReleaseRefusal{Error: replicaReleaseChanged, Refused: true, Current: read})
+			return
+		}
 		jsonError(w, status, replicaReleaseChanged)
 		return
 	}
@@ -217,4 +233,13 @@ func (s *Server) handleReplicaRelease(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(result.ReplicaDeploy)
+}
+
+// replicaReleaseRefusal is a refused release transition's 409 body: the
+// error every refusal carries, and the record's attempt as the handler read
+// it (null when the record held none).
+type replicaReleaseRefusal struct {
+	Error   string           `json:"error"`
+	Refused bool             `json:"refused"`
+	Current *replicas.Deploy `json:"replica_deploy"`
 }

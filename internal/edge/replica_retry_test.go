@@ -38,8 +38,8 @@ func TestReplicaPostIsNotReplayedAfterDispatch(t *testing.T) {
 		hub, _, _ := replicaProxyFixture(t)
 		body := &replicaReadCounter{Reader: strings.NewReader("payload")}
 		req := replicaDispatchRequest(t, "POST", body)
-		_, dispatched, err := hub.replicaRoundTrip("pi/missing", req)
-		if dispatched || err == nil || body.reads != 0 || body.closed {
+		_, reach, err := hub.replicaRoundTrip("pi/missing", req)
+		if reach != reachNotWritten || err == nil || body.reads != 0 || body.closed {
 			t.Fatal("missing channel consumed body")
 		}
 	})

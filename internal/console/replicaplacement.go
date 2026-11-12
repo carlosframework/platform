@@ -117,6 +117,28 @@ func (s *Server) replicaNext(rec provision.Record, v fleetView, n int) (replicas
 	if err != nil {
 		return next, err
 	}
+	// Placement never removes a running copy because it cannot place
+	// (#511 drill 1, R19): a box that is up but no longer eligible (its
+	// size, its floor) is not retired while the result falls short of the
+	// count. The record keeps its FleetBox or its assignment as it is, and
+	// the pass reports the placement blocked. A draining box still leaves:
+	// the operator asked for that. Raising or keeping the count never
+	// retires a serving box either, even when other boxes could take the
+	// count (round 1, Astra A2): Place keeps every eligible current box,
+	// and an ineligible one blocks rather than leave before a replacement
+	// serves. Only lowering the count retires up boxes.
+	if len(next.Boxes) < n || n >= len(current.Boxes) {
+		for _, box := range current.Boxes {
+			if next.Contains(box) {
+				continue
+			}
+			for _, b := range v.Boxes {
+				if b.Label == box && b.Fresh && !b.Draining {
+					return replicas.Assignment{}, fmt.Errorf(replicaPlacementBlocked, box, n)
+				}
+			}
+		}
+	}
 	// Keep an eligible coordinator when reducing the deterministic prefix.
 	if c := rec.Coordinator; c != nil && slices.Contains(current.Boxes, c.Box) && !next.Contains(c.Box) {
 		for _, candidate := range candidates {
@@ -134,10 +156,18 @@ func (s *Server) replicaNext(rec provision.Record, v fleetView, n int) (replicas
 	return next, nil
 }
 
-func replicaCandidates(rec provision.Record, v fleetView, n int, sizeName string) ([]replicas.Candidate, error) {
+// replicaSizeName is the size a copy is placed at: the policy's size for
+// the instance (apppolicy.Policy.SizeFor), standard when it names none.
+// The copies door and placement share it (#511 drill 1, R19).
+func replicaSizeName(sizeName string) string {
 	if sizeName == "" {
-		sizeName = "standard"
+		return "standard"
 	}
+	return sizeName
+}
+
+func replicaCandidates(rec provision.Record, v fleetView, n int, sizeName string) ([]replicas.Candidate, error) {
+	sizeName = replicaSizeName(sizeName)
 	size, ok := cgroup.SizeByName(sizeName)
 	if !ok {
 		return nil, replicas.ErrInvalid
@@ -152,6 +182,31 @@ func replicaCandidates(rec provision.Record, v fleetView, n int, sizeName string
 		candidates = append(candidates, replicas.Candidate{Label: b.Label, Load: v.Load[b.Label], Eligible: eligible})
 	}
 	return candidates, nil
+}
+
+// replicaPlacementBlocked is placement's report when it would retire a
+// running copy only because that box cannot hold it. copy SR-4-C86
+const replicaPlacementBlocked = "placement blocked: %[1]s has no room left for this instance's copies (%[2]d asked), so its copy there keeps running where it is"
+
+// replicaServingBoxes are the boxes serving rec's copies now: its FleetBox
+// before any assignment, else the assignment's members that are up (fresh)
+// and not draining in v.
+func replicaServingBoxes(rec provision.Record, v fleetView) []string {
+	if rec.ReplicaAssignment == nil {
+		if rec.FleetBox == "" {
+			return nil
+		}
+		return []string{rec.FleetBox}
+	}
+	var out []string
+	for _, box := range rec.ReplicaAssignment.Boxes {
+		for _, b := range v.Boxes {
+			if b.Label == box && b.Fresh && !b.Draining {
+				out = append(out, box)
+			}
+		}
+	}
+	return out
 }
 
 type replicaActionKind uint8
@@ -198,7 +253,7 @@ func (s *Server) replicaAction(rec provision.Record, v fleetView, n int) (replic
 	if _, err := provision.WithReplicaAssignmentManifest(context.Background(), rec, v.ReplicaManifests[replicaRecordKey(rec)]); err != nil {
 		return replicaPlacementAction{}, err
 	}
-	if provision.ReplicaSwapActive(&rec) {
+	if provision.ReplicaSwapFrozen(&rec) {
 		if rec.ReplicaAssignment == nil || !replicaMemberLost(rec, v) {
 			return replicaPlacementAction{}, nil
 		}
@@ -288,7 +343,7 @@ func replicaMayChange(rec provision.Record, v fleetView, old replicaPlacementObs
 	if a == nil {
 		return false
 	}
-	if provision.ReplicaSwapActive(&rec) {
+	if provision.ReplicaSwapFrozen(&rec) {
 		return replicaMemberLost(rec, v)
 	}
 	if a.Desired != old.desired {

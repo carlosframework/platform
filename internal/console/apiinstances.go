@@ -49,6 +49,7 @@ import (
 	"github.com/carlosframework/platform/internal/regionlabel"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/replicas"
 	"github.com/carlosframework/platform/internal/status"
 )
 
@@ -274,6 +275,16 @@ type instanceListRecord struct {
 	// It is set only on the caller's own record and says nothing of the
 	// row that holds the host. Absent otherwise.
 	RouteHeld string `json:"route_held,omitempty"`
+	// DeployStatus is replicaDeployStatus: the release and box-by-box swap
+	// state of a record with a copy assignment. Absent otherwise.
+	DeployStatus string `json:"deploy_status,omitempty"`
+	// DesiredCopies and Copies are the live view of a record with more than
+	// one copy (replicaViews): one entry per assigned box with the hub's own
+	// reading of its build, state, health and workers, then one "missing"
+	// entry per slot no box holds. Absent for a record with one copy. The
+	// record stays one host object; nothing here is a record of its own.
+	DesiredCopies int             `json:"desired_copies,omitempty"`
+	Copies        []replicas.Copy `json:"copies,omitempty"`
 }
 
 // hubRouting is the console box's registry as its edge routes it: the rows
@@ -1315,6 +1326,12 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 	}
 	health, held := s.instanceHealth(ctx, recs)
 	fleetHealth(health, recs, join, acct.Sqid, app)
+	// A record with more than one copy takes its word from the hub's live
+	// reading only (replicaview.go), before counts and the health filter.
+	views := s.replicaViewsLogged(ctx, recs)
+	for host, v := range views {
+		health[host] = replicaHealthWord(v)
+	}
 	canon := s.canon(ctx) // one namespace listing for every row
 	counts := map[string]int{}
 	matched := make([]instanceListRecord, 0, len(recs))
@@ -1347,7 +1364,10 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 			RegionName:      regionlabel.ForRecord(rec, home, names).Text,
 			MovePhrase:      regionlabel.MovePhrase(rec, home, names),
 			Egress:          join.egressFor(rec.Host, acct.Sqid, app),
-			RouteHeld:       forwardHeldReason(held, rec)})
+			RouteHeld:       forwardHeldReason(held, rec),
+			DeployStatus:    replicaDeployStatus(rec),
+			DesiredCopies:   views[rec.Host].Desired,
+			Copies:          views[rec.Host].Copies})
 	}
 	total := len(matched)
 	// provision.ListRecords returns records host-sorted and nothing above
@@ -2542,7 +2562,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		if err := s.copiesCreateCheck(createContext, &rec); err != nil {
 			var selection *statelessSelectionError
 			if errors.As(err, &selection) {
-				jsonError(w, selection.ref.Status, selection.ref.Msg)
+				writeDoorRefusal(w, selection.ref)
 				return
 			}
 			jsonError(w, http.StatusServiceUnavailable, copiesUnread)
@@ -2642,7 +2662,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	if err := recordWriteErr; err != nil {
 		var selection *statelessSelectionError
 		if errors.As(err, &selection) {
-			jsonError(w, selection.ref.Status, selection.ref.Msg)
+			writeDoorRefusal(w, selection.ref)
 			return
 		}
 		if writeOwnedBindingRefusal(w, err) {

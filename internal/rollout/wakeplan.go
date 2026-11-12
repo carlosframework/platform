@@ -9,6 +9,7 @@ import (
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/replicas"
 )
 
 // wakeBook is the failure book's read half the planner needs.
@@ -112,6 +113,34 @@ func decideWake(in wakeInputs) (activator.WakePlan, error) {
 		plan.Fallback = &good // rolloutsim:M6
 	}
 	return plan, nil
+}
+
+// decideReplicaWake is decideWake for a copy of an assigned instance whose
+// record deploy the manager holds (replicas.go): want is the build the
+// record lets this box run now (replicas.Deploy.Want). The row's own good
+// build is never a recovery or a fallback here (D4): a returning copy
+// boots the committed target once it is allowed, and the attempt's
+// baseline before that. With no build that passed a release, it boots
+// nothing. The exec gate asks the record again.
+func decideReplicaWake(in wakeInputs, want replicas.Build) (activator.WakePlan, error) {
+	rt := in.Route
+	acct, app := release.RouteAccount(rt), rt.App
+	switch {
+	case want.Version == "":
+		return activator.WakePlan{Refuse: replicaNoBuildRefusal}, nil
+	case want.Version == rt.Version:
+		if rt.GoodVersion != rt.Version {
+			in.Route.GoodVersion, in.Route.GoodDigest, in.Route.GoodDemand = "", "", ""
+		}
+		return decideWake(in)
+	}
+	path := release.VersionPath(in.OptDir, acct, want.Version, app)
+	demand, digest, err := in.Demand(want.Version, path)
+	if err != nil {
+		return activator.WakePlan{Refuse: fmt.Sprintf("build %s is not staged correctly on this box", want.Version)}, err
+	}
+	return activator.WakePlan{Boot: release.StagedIdentity{Version: want.Version, StagedPath: path, Digest: digest, Demand: demand},
+		Mode: AttemptMode(in.Policy, demand)}, nil
 }
 
 // decideHoldRan is decideWake for an instance with a hold-ran marker (final
@@ -356,7 +385,15 @@ func (m *Manager) planRow(ctx context.Context, rt registry.Route, tok uint64) ac
 	m.mu.Lock()
 	rev := m.track(rt.Host).delivered
 	m.mu.Unlock()
-	plan, err := decideWake(in)
+	var (
+		plan activator.WakePlan
+		err  error
+	)
+	if want, set := m.replicaWant(rt); set {
+		plan, err = decideReplicaWake(in, want)
+	} else {
+		plan, err = decideWake(in)
+	}
 	plan.Declarations = declarations
 	plan.ConfigRev = rev
 	if err != nil {

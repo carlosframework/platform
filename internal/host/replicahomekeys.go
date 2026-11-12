@@ -32,13 +32,17 @@ const replicaHomeKeysPath = "/etc/carlos/replica-home-keys"
 type instanceKeyReaders struct {
 	HomeKeys   func(host string) (sha256 string, ok bool)
 	Configured func(context.Context, registry.Route) (sha256 string, err error)
+	// Env reads, from the same configuration, whether it renders any
+	// environment: a stateless release waits for that file (#511 drill 1,
+	// R20; ExecBackend.ConfiguredEnv).
+	Env func(context.Context, registry.Route) (bool, error)
 }
 
 // newInstanceKeyReaders builds the pair from a box: getenv for the secrets
 // key and the flags, open for the deploy store, list for the home-keys
 // file.
 func newInstanceKeyReaders(getenv func(string) string, open func(context.Context) (release.Store, error), list func() ([]byte, error)) instanceKeyReaders {
-	return instanceKeyReaders{HomeKeys: replicaHomeKeys(list), Configured: configuredKey(getenv, open)}
+	return instanceKeyReaders{HomeKeys: replicaHomeKeys(list), Configured: configuredKey(getenv, open), Env: configuredEnv(getenv, open)}
 }
 
 // productionInstanceKeyReaders reads this box: its environment, its deploy
@@ -51,6 +55,7 @@ func productionInstanceKeyReaders() instanceKeyReaders {
 func (k instanceKeyReaders) wire(eb *activator.ExecBackend) {
 	eb.ReplicaHomeKeys = k.HomeKeys
 	eb.ConfiguredKey = k.Configured
+	eb.ConfiguredEnv = k.Env
 }
 
 // replicaHomeKeys is ExecBackend.ReplicaHomeKeys (instance-key plan rulings
@@ -96,12 +101,27 @@ func replicaHomeKeys(read func() ([]byte, error)) func(host string) (string, boo
 // the mint is deferred or the replica refused, and is tried again at the
 // next launch.
 func configuredKey(getenv func(string) string, open func(context.Context) (release.Store, error)) func(context.Context, registry.Route) (string, error) {
+	return configuredRead(getenv, open, appconfig.ConfiguredKeyDigest)
+}
+
+// configuredEnv is ExecBackend.ConfiguredEnv: whether rt's configuration
+// in the bucket renders any environment now (appconfig.ConfiguredEnv),
+// read as configuredKey reads; a box with no configuration source renders
+// none, so nothing is waited for (#511 drill 1, R20).
+func configuredEnv(getenv func(string) string, open func(context.Context) (release.Store, error)) func(context.Context, registry.Route) (bool, error) {
+	return configuredRead(getenv, open, appconfig.ConfiguredEnv)
+}
+
+// configuredRead is configuredKey's store and key handling around one
+// read of rt's configuration.
+func configuredRead[T any](getenv func(string) string, open func(context.Context) (release.Store, error), read func(context.Context, release.Store, *ecdh.PrivateKey, registry.Route) (T, error)) func(context.Context, registry.Route) (T, error) {
 	var (
 		mu    sync.Mutex
 		store release.Store
 		priv  *ecdh.PrivateKey
 	)
-	return func(ctx context.Context, rt registry.Route) (string, error) {
+	return func(ctx context.Context, rt registry.Route) (T, error) {
+		var none T
 		mu.Lock()
 		if store == nil {
 			var k *ecdh.PrivateKey
@@ -110,22 +130,22 @@ func configuredKey(getenv func(string) string, open func(context.Context) (relea
 				k, err = appconfig.ParsePrivateKey(raw, "CARLOS_SECRETS_KEY")
 				if err != nil {
 					mu.Unlock()
-					return "", err
+					return none, err
 				}
 			}
 			st, err := open(ctx)
 			if errors.Is(err, errNoDeployStore) && noSealedConfigFlag(getenv) {
 				mu.Unlock()
-				return "", nil // no configuration source: nothing is on its way
+				return none, nil // no configuration source: nothing is on its way
 			}
 			if err != nil {
 				mu.Unlock()
-				return "", err
+				return none, err
 			}
 			store, priv = st, k
 		}
 		st, k := store, priv
 		mu.Unlock()
-		return appconfig.ConfiguredKeyDigest(ctx, st, k, rt)
+		return read(ctx, st, k, rt)
 	}
 }

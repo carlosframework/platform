@@ -43,7 +43,7 @@ func TestTunnelLoopStateTransitions(t *testing.T) {
 	// forever on context.Background()), so this goroutine outlives the test;
 	// the fake edge is torn down via defer, and any further redial attempts
 	// just fail fast against a closed listener.
-	go tunnelLoop(http.NewServeMux())
+	go tunnelLoop(http.NewServeMux(), nil)
 
 	waitForTunnelState(t, "connected")
 
@@ -75,7 +75,7 @@ func TestTunnelLoopInertUnlessFullyConfigured(t *testing.T) {
 
 			done := make(chan struct{})
 			go func() {
-				tunnelLoop(http.NewServeMux())
+				tunnelLoop(http.NewServeMux(), nil)
 				close(done)
 			}()
 			select {
@@ -97,4 +97,19 @@ func waitForTunnelState(t *testing.T, want string) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("tunnelState() = %q, want %q before deadline", tunnelState(), want)
+}
+
+// TestTunnelDrainOnlyForFleetChannels (#511 R24): only a fleet box's
+// channel drains at shutdown; a static channel and a link's home channel
+// keep serving until the process exits, as before.
+func TestTunnelDrainOnlyForFleetChannels(t *testing.T) {
+	drain := make(chan struct{})
+	if tunnelDrainFor("drill-sr3/box-2", drain) == nil {
+		t.Fatal("a fleet channel does not drain")
+	}
+	for _, name := range []string{"pi-box", "link:abc123/home", "link:0123456789abcdef0123456789abcdef/home", "/box-1", "pi/", ""} {
+		if tunnelDrainFor(name, drain) != nil {
+			t.Fatalf("%q drains", name)
+		}
+	}
 }

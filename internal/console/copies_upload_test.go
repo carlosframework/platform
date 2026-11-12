@@ -263,7 +263,7 @@ func TestCopiesClaimFinishRechecksAfterStorage(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := httptest.NewRecorder()
-	if fx.srv.finishCopiesClaimCreate(w, q, acct, "shop") || w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), copiesRelease) {
+	if fx.srv.finishCopiesClaimCreate(w, q, acct, "shop") || w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), copiesCreateAtCopies) {
 		t.Fatalf("finish reused admission from before storage: %d %s", w.Code, w.Body.String())
 	}
 	if fx.srv.appLocks.held(fx.sqid + "/shop") {

@@ -36,6 +36,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -570,8 +571,28 @@ func (s *Server) executePendingPromote(ctx context.Context, acct *Account, app, 
 	if ref := s.copiesPublicationRefusal(ctx, acct, app, nil, p.Version, false); ref != nil {
 		return "", &statelessSelectionError{ref}
 	}
+	// A replicated release retry (R1) is judged before the pointer is
+	// touched, so a refusal writes nothing.
+	var retryTargets []provision.Record
+	if p.Retry {
+		targets, err := s.channelReplicaRetryTargets(ctx, acct.Sqid, app, p.Channel, p.Version, "proposal:"+pc.ID)
+		if errors.Is(err, provision.ErrReplicaSwitchOpen) || errors.Is(err, provision.ErrReplicaRetryUnreadable) || errors.Is(err, provision.ErrReplicaRetryStale) {
+			return "", err
+		} else if err != nil {
+			log.Printf("console: execute promote %s %s -> %s: replica retry: %v", app, p.Version, p.Channel, err)
+			return "", errors.New(apiRetryStore)
+		}
+		retryTargets = targets
+	}
 	res, err := release.PromoteOnLadder(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, p.Channel, p.Version,
 		release.PromoteOptions{Actor: actor, Hotfix: p.Hotfix, Retry: p.Retry})
+	if err == nil && len(retryTargets) != 0 {
+		// The intent lands before the serial announces the renewal.
+		if aerr := s.armReplicaRetriesLocked(ctx, retryTargets, "proposal:"+pc.ID); aerr != nil {
+			log.Printf("console: execute promote %s %s -> %s: replica retry: %v", app, p.Version, p.Channel, aerr)
+			return "", errors.New(apiRetryStore)
+		}
+	}
 	if err != nil {
 		log.Printf("console: execute promote %s %s -> %s: %v", app, p.Version, p.Channel, err)
 		return "", err

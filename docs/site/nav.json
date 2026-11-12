@@ -24,6 +24,11 @@
           "blurb": "What a rootfs app's image is started with, what it can write, and where it may run."
         },
         {
+          "slug": "stateless-replicas",
+          "label": "Stateless replicas",
+          "blurb": "Run more than one copy of each instance across your fleet. Learn what happens when a box stops."
+        },
+        {
           "slug": "pdfs",
           "label": "PDFs",
           "blurb": "Render an invoice, attach it to an email, and use Gotenberg from your app."

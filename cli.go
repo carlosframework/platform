@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -2990,8 +2991,14 @@ func runPromote(args []string) {
 	if *app == "" {
 		log.Fatal(usage)
 	}
-	res, err := releaseSigner().PromoteOnLadder(context.Background(), openStore(),
-		acctOf(), *app, channel, version,
+	store, acctSqid := openStore(), acctOf()
+	if *retry {
+		if err := directRetryRefusal(context.Background(), store, acctSqid, *app, channel); err != nil {
+			log.Fatal(err)
+		}
+	}
+	res, err := releaseSigner().PromoteOnLadder(context.Background(), store,
+		acctSqid, *app, channel, version,
 		release.PromoteOptions{Hotfix: *hotfix, Retry: *retry, Actor: promoteActor()})
 	if err != nil {
 		log.Fatal(err)
@@ -4232,4 +4239,30 @@ func humanFloat(v *float64) string {
 		return "-"
 	}
 	return fmt.Sprintf("%.2f", *v)
+}
+
+// copy SR-4-C40
+var errDirectReplicaRetry = errors.New("this app runs stateless replicas, so retry it through the console: carlos instances retry <host>, or carlos promote --retry while logged in to the console")
+
+// directRetryRefusal refuses a direct-bucket `promote --retry` on a channel
+// that has a copy assignment or a stateless replica deploy. That retry is
+// durable intent the console writes under its record lock (stateless
+// replicas R1); a pointer renewal alone would leave the failed attempt in
+// place. The app's records are read strictly: a listing, a record read or a
+// record decode that fails refuses too, since that record could be one.
+// Nothing is written.
+func directRetryRefusal(ctx context.Context, store release.Store, acct, app, channel string) error {
+	recs, unreadable, err := provision.ListRecordsStrict(ctx, store, acct, app, math.MaxInt)
+	if err != nil || len(unreadable) != 0 {
+		if err != nil {
+			log.Printf("promote: read instance records: %v", err)
+		}
+		return provision.ErrReplicaRetryUnreadable
+	}
+	for _, rec := range recs {
+		if rec.Channel == channel && (rec.ReplicaAssignment != nil || rec.ReplicaDeploy != nil) {
+			return errDirectReplicaRetry
+		}
+	}
+	return nil
 }

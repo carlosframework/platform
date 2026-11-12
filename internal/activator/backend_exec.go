@@ -81,6 +81,12 @@ type ExecBackend struct {
 	SandboxEffective execsandbox.Effective
 	SandboxConfigErr error
 
+	// stoppedOutside: hosts whose app (the run role's unit) last ended
+	// without the activator asking it to stop (a system shutdown, a hand
+	// `systemctl stop`, a crash), until the host's next run unit starts
+	// (#511 R27, StoppedOutside).
+	stoppedOutside sync.Map
+
 	ServedPools        func() edgesfile.PoolEvidence
 	TenantStartAllowed func(registry.Route) bool
 	workerAPI          http.Handler
@@ -164,6 +170,13 @@ type ExecBackend struct {
 	// configuration change is in flight (ruling 27); there nil refuses
 	// every configured key.
 	ConfiguredKey func(ctx context.Context, rt registry.Route) (sha256 string, err error)
+	// ConfiguredEnv reads rt's configuration from the bucket now and
+	// reports whether it renders any environment (appconfig.ConfiguredEnv).
+	// A stateless release asks it only while rt's config file is absent
+	// here, and waits while the configuration renders one
+	// (releaseConfigWait; #511 drill 1, R20). Nil is a box with no
+	// configuration source: nothing is waited for.
+	ConfiguredEnv func(ctx context.Context, rt registry.Route) (bool, error)
 	// Cache, when non-nil, adds the purge verb to each spawned instance's
 	// control socket so it can invalidate its own cached responses right
 	// after a write. Nil disables that ONE verb, not the socket: the control

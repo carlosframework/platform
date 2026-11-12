@@ -86,7 +86,9 @@ func SetRecordReplicaAssignment(ctx context.Context, s release.Store, id replica
 			if err := replicaAssignmentEligible(ctx, rec, id); err != nil {
 				return err
 			}
-			if ReplicaSwapActive(rec) {
+			// A halted permit unfreezes membership; its box may only move to
+			// Retiring (below), whose stop proof resolves the permit.
+			if ReplicaSwapFrozen(rec) {
 				return replicas.ErrFenced
 			}
 			old := rec.ReplicaAssignment
@@ -140,18 +142,29 @@ func SetRecordReplicaAssignment(ctx context.Context, s release.Store, id replica
 func RecordReplicaRetired(ctx context.Context, s release.Store, id replicas.Identity, revision uint64, box string) (*Record, error) {
 	var result *Record
 	err := release.WithAppMutation(ctx, s, id.Account, id.App, "provision.RecordReplicaRetired", func(ctx context.Context) error {
-		ctx = context.WithValue(WithRecordSequence(ctx), replicaWriteKey{}, "replica_assignment")
+		ctx = context.WithValue(WithRecordSequence(ctx), replicaWriteKey{}, "replica_retired")
 		var err error
 		result, err = updateRecord(ctx, s, id.Account, id.App, id.Host, func(rec *Record) error {
 			if err := replicaIdentity(rec, id); err != nil {
 				return err
 			}
-			if ReplicaSwapActive(rec) {
+			if ReplicaSwapFrozen(rec) {
 				return replicas.ErrFenced
 			}
 			old := rec.ReplicaAssignment
 			if old == nil || old.HasUnknownFields() || replicas.ValidateAssignment(*old) != nil || old.Revision != revision {
 				return replicas.ErrFenced
+			}
+			// This root termination proof is the halted permit's stop proof:
+			// the permit resolves without completing, and no permit is granted.
+			if d := rec.ReplicaDeploy; d.PermitOutstanding() && d.Swap.ActiveBox == box && slices.Contains(old.Retiring, box) {
+				if d.Revision == math.MaxUint64 {
+					return replicas.ErrFenced
+				}
+				resolved := d.Clone()
+				resolved.Swap.ActiveBox = ""
+				resolved.Revision++
+				rec.ReplicaDeploy = &resolved
 			}
 			i := slices.Index(old.Retiring, box)
 			if i < 0 {
@@ -265,9 +278,17 @@ func ClearRecordReplicaAssignment(ctx context.Context, s release.Store, id repli
 	return result, err
 }
 
+// ReplicaSwapActive reports an unresolved swap permit, halted or not. Only
+// the permit's matching ACK, or its box's retirement stop proof after a halt,
+// resolves it; a release phase never does. No new attempt starts meanwhile.
 func ReplicaSwapActive(rec *Record) bool {
-	d := rec.ReplicaDeploy
-	return d != nil && d.ActiveBox != "" && (d.Phase == "swapping" || d.Phase == "releasing")
+	return rec.ReplicaDeploy.PermitOutstanding()
+}
+
+// ReplicaSwapFrozen reports an unresolved permit that is not halted: the
+// membership stays fixed until its step settles or placement halts it.
+func ReplicaSwapFrozen(rec *Record) bool {
+	return ReplicaSwapActive(rec) && !rec.ReplicaDeploy.Swap.Halted
 }
 
 func HaltRecordReplicaDeploy(ctx context.Context, s release.Store, id replicas.Identity, want replicas.Expect, deployRevision uint64) (*Record, error) {
@@ -280,11 +301,13 @@ func HaltRecordReplicaDeploy(ctx context.Context, s release.Store, id replicas.I
 				return err
 			}
 			a, d := rec.ReplicaAssignment, rec.ReplicaDeploy
-			if a == nil || want.Incarnation != id.Incarnation || want.Region != rec.Region || want.RecordSeq != rec.RecordSeq || want.Revision != a.Revision || !ReplicaSwapActive(rec) || d.Incarnation != id.Incarnation || d.Revision != deployRevision || d.Revision == math.MaxUint64 {
+			if a == nil || want.Incarnation != id.Incarnation || want.Region != rec.Region || want.RecordSeq != rec.RecordSeq || want.Revision != a.Revision || !ReplicaSwapFrozen(rec) || d.Incarnation != id.Incarnation || d.Revision != deployRevision || d.Revision == math.MaxUint64 {
 				return replicas.ErrFenced
 			}
-			next := *d
-			next.Phase = "unknown"
+			// The release phase is kept: a halted swap after a passed release
+			// is not an unknown release. The permit stays unresolved.
+			next := d.Clone()
+			next.Swap.Halted = true
 			next.Revision++
 			rec.ReplicaDeploy = &next
 			return nil

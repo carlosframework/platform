@@ -423,6 +423,18 @@ type residentState struct {
 	// nothing and a request is not held back by it; only the tick waits, so
 	// it does not ask the store for the lease every residentPoll.
 	waitUntil time.Time
+	// secretsSince: since when its wakes, the last one included, have been
+	// refused because the instance's shared secrets could not be had
+	// (errStatelessSecretsWaiting); zero otherwise. A copy's permitted step
+	// reads it to answer instead of waiting on them for ever
+	// (replicaRestartedFailure), and past replicaRestartBound a wake says
+	// so plainly (secretsRefusal; #511 drill 1, R21 and R21b).
+	secretsSince time.Time
+	// configSince: since when its wakes, the last one included, have been
+	// waiting for its configuration (releaseConfigWait); zero otherwise. A
+	// copy's permitted step keeps its step open for releaseConfigBound
+	// from it (replicaRestartedFailure; round 2).
+	configSince time.Time
 }
 
 // errResidentBackoff is begin's answer for a resident inside its backoff:
@@ -516,7 +528,13 @@ func markOwnershipRefusal(rt registry.Route, err error) error {
 func residentOwnerWait(err error) time.Duration {
 	var held *errLeaseHeld
 	var refused *errConfigRefused
+	var config *releaseConfigWait
+	var secrets *secretsRefused
 	switch {
+	case errors.As(err, &config):
+		return releaseConfigPace
+	case errors.As(err, &secrets):
+		return configRefusedRetryAfter * time.Second
 	case errors.As(err, &held):
 		return held.retryAfter
 	case errors.As(err, &refused):
@@ -800,7 +818,11 @@ func (a *Service) residentJob(ctx context.Context, rt registry.Route, st *reside
 		rootfsAdmittedKey: rootfsGateKey(rt)}
 	a.putEntryLocked(rt.Host, e)
 	a.mu.Unlock()
-	log.Printf("activator: %s: always-on rootfs instance is not running; starting it", rt.Host)
+	if !a.heldNow(rt.Host) {
+		// While its last start was held by a release attempt, a retry
+		// says nothing until the attempt or its class changes (#511 F11).
+		log.Printf("activator: %s: always-on rootfs instance is not running; starting it", rt.Host)
+	}
 	a.wake(e)
 }
 
@@ -1066,6 +1088,22 @@ func (a *Service) noteResidentWakeLocked(e *actEntry, err error) {
 		a.residentStarting--
 		if st := a.residents[e.host]; st != nil {
 			st.starting = false
+		}
+	}
+	if e.route.Resident() && (err != nil || a.residents[e.host] != nil) {
+		st := a.residentLocked(e.host)
+		switch {
+		case !errors.Is(err, errStatelessSecretsWaiting):
+			st.secretsSince = time.Time{}
+		case st.secretsSince.IsZero():
+			st.secretsSince = a.now()
+		}
+		var config *releaseConfigWait
+		switch {
+		case !errors.As(err, &config):
+			st.configSince = time.Time{}
+		case st.configSince.IsZero():
+			st.configSince = a.now()
 		}
 	}
 	if err == nil || !e.route.Resident() {

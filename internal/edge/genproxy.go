@@ -7,11 +7,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/http/httputil"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/carlosframework/platform/internal/tunnelclient"
 	"github.com/carlosframework/platform/internal/unixdial"
 )
 
@@ -80,6 +83,7 @@ func dialGen(ctx context.Context, d *net.Dialer, src GenSource, host string, own
 // and each wait is min(100ms, time left); an attempt the deadline cut
 // short gives errHoldExpired.
 func dialGenUntil(ctx context.Context, deadline time.Time, d *net.Dialer, src GenSource, host string, own GenInfo) (net.Conn, error) {
+	drained := tunnelclient.DrainSignal(ctx)
 	for {
 		actx, cancel := context.WithDeadline(ctx, deadline)
 		conn, err := unixdial.Checked(actx, d, own.Socket)
@@ -119,9 +123,15 @@ func dialGenUntil(ctx context.Context, deadline time.Time, d *net.Dialer, src Ge
 		if cur, ok := src.ServingGen(host); ok && (cur.N != own.N || cur.Socket != own.Socket) {
 			return nil, &genMovedError{to: cur}
 		}
+		if holdEnded(ctx, src, host) {
+			return nil, err
+		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-drained:
+			// The box began shutting down: the hold ends now (holdEnded).
+			return nil, err
 		case <-time.After(min(localDialStep, left)):
 		}
 		if !time.Now().Before(deadline) {
@@ -218,6 +228,14 @@ func genTransportFor(host string, src GenSource, own *GenInfo) *http.Transport {
 			return dialGen(ctx, dialer, src, host, g)
 		}
 	}
+	undialled := dial
+	dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := undialled(ctx, network, addr)
+		if err != nil {
+			return nil, &appDialError{err}
+		}
+		return conn, nil
+	}
 	return &http.Transport{
 		DialContext:       dial,
 		MaxIdleConns:      32,
@@ -235,7 +253,23 @@ type genRoundTripper struct {
 	host  string
 	src   GenSource
 	pools *GenPools
+	// replicated: the route has more than one copy (ManyCopies), so an
+	// outside stop of this box's app may end the dial hold (holdEnded).
+	replicated bool
+	// retiring, for a replicated route, reports whether host's copy is
+	// retiring on this box (#511 R28, retiredCopies): its row left the
+	// map and the activator's RetireExcept stops its app. nil: never.
+	retiring func(string) bool
 }
+
+// manyCopiesKey marks a request genRoundTripper sends for a route with
+// more than one copy, for the dial hold, which runs in a pool shared by
+// every route of the host's generation (holdEnded).
+type manyCopiesKey struct{}
+
+// retiringKey carries a replicated request's genRoundTripper.retiring to
+// the dial hold (holdEnded), for the same reason as manyCopiesKey.
+type retiringKey struct{}
 
 // genRetries bounds how often one request is sent again after its
 // generation moved under it.
@@ -256,10 +290,28 @@ func (t *genRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	// generation moved leaves the body untouched, and the request goes again
 	// on the current generation's pool, a streaming POST with no GetBody
 	// included.
+	if t.replicated {
+		ctx := context.WithValue(req.Context(), manyCopiesKey{}, true)
+		if t.retiring != nil {
+			ctx = context.WithValue(ctx, retiringKey{}, t.retiring)
+		}
+		req = req.WithContext(ctx)
+	}
 	var hb *heldBody
 	if req.Body != nil && req.Body != http.NoBody {
 		hb = &heldBody{rc: req.Body}
 		req.Body = hb
+	}
+	// wrote: some attempt's request headers went into a connection's
+	// write buffer (net/http fires WroteHeaders right after writing them),
+	// across every connection the transport tried, a reused one included.
+	var wrote atomic.Bool
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{WroteHeaders: func() { wrote.Store(true) }}))
+	notReached := func(err error) error {
+		if !wrote.Load() && (hb == nil || !hb.wasRead()) {
+			return &appNotReachedError{err}
+		}
+		return err
 	}
 	for attempt, stale := 0, 0; ; {
 		g, ok := t.src.ServingGen(t.host)
@@ -273,7 +325,7 @@ func (t *genRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 				if hb != nil {
 					hb.release()
 				}
-				return nil, errNoGeneration
+				return nil, notReached(errNoGeneration)
 			}
 		}
 		gp, ok := t.pools.pool(t.host, g, t.src)
@@ -284,9 +336,9 @@ func (t *genRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 					hb.release()
 				}
 				if cur, ok := t.src.ServingGen(t.host); ok {
-					return nil, &genMovedError{to: cur}
+					return nil, notReached(&genMovedError{to: cur})
 				}
-				return nil, errNoGeneration
+				return nil, notReached(errNoGeneration)
 			}
 			continue
 		}
@@ -302,6 +354,13 @@ func (t *genRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 		if err != nil {
 			if hb != nil {
 				hb.release()
+			}
+			var dialErr *appDialError
+			if errors.As(err, &dialErr) {
+				// The last connection was never made; notReached also
+				// requires that no earlier one (a reused idle connection
+				// net/http tried first) had the request written to it.
+				return nil, notReached(err)
 			}
 			return nil, err
 		}
@@ -320,19 +379,60 @@ func (t *genRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 // host to have a current generation, asking every 100 ms.
 func waitServingGen(ctx context.Context, src GenSource, host string) (GenInfo, bool) {
 	deadline := time.Now().Add(localDialHold)
+	drained := tunnelclient.DrainSignal(ctx)
 	for {
 		if g, ok := src.ServingGen(host); ok {
 			return g, true
 		}
-		if time.Now().After(deadline) {
+		if time.Now().After(deadline) || holdEnded(ctx, src, host) {
 			return GenInfo{}, false
 		}
 		select {
 		case <-ctx.Done():
 			return GenInfo{}, false
+		case <-drained:
+			return GenInfo{}, false
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
+}
+
+// holdEnded reports whether a hold waiting for host's app (dialGenUntil's
+// dial retries, waitServingGen's wait for a generation) must end now
+// rather than at localDialHold (#511 R27, review rounds 2 and 3): ctx is a
+// fleet tunnel stream nothing has been written to, and
+//   - its box's tunnel drain has begun, for any row: the box is going
+//     away (both holds also wait on the drain's signal, so this ends them
+//     at once); or
+//   - host's app was stopped from outside the activator (src's
+//     StoppedOutside), only for a route with more than one copy
+//     (manyCopiesKey), where another copy can serve; within one step. A
+//     single-copy row keeps the whole hold, so an app the activator
+//     restarts inside it still serves the request; or
+//   - host's copy is retiring on this box (#511 R28, review round 1),
+//     only for a route with more than one copy, within one step: a
+//     request that chose the route before Reload dropped it dials after
+//     RetireExcept stopped its app, and the app will not come back.
+//
+// The request then fails with nothing written to the app, and
+// refuseUnreachedApp refuses it unprocessed: drill 3's box exited about
+// 1.15 s after its SIGTERM, well inside the 13 s hold. Any other request
+// holds as before.
+func holdEnded(ctx context.Context, src GenSource, host string) bool {
+	if !tunnelclient.Refusable(ctx) {
+		return false
+	}
+	if tunnelclient.Draining(ctx) {
+		return true
+	}
+	if many, _ := ctx.Value(manyCopiesKey{}).(bool); !many {
+		return false
+	}
+	if retiring, _ := ctx.Value(retiringKey{}).(func(string) bool); retiring != nil && retiring(host) {
+		return true
+	}
+	so, ok := src.(interface{ StoppedOutside(string) bool })
+	return ok && so.StoppedOutside(host)
 }
 
 // heldBody is a request body the transport cannot consume or close before
@@ -377,6 +477,17 @@ func (b *heldBody) release() { _ = b.rc.Close() }
 // generations on: the same Rewrite, Host preservation, upgrade pass-through
 // and error handler, over genRoundTripper instead of one fixed socket.
 func appSocketProxy(host string, src GenSource, pools *GenPools) *httputil.ReverseProxy {
+	return appSocketProxyFor(host, src, pools, false, nil)
+}
+
+// appSocketProxyFor is appSocketProxy for a route with more than one copy
+// when replicated (ManyCopies): an outside stop of this box's app (#511
+// R27, review round 3), or the copy retiring on this box (retiring, R28
+// review round 1), may then end the dial hold and refuse the request.
+func appSocketProxyFor(host string, src GenSource, pools *GenPools, replicated bool, retiring func(string) bool) *httputil.ReverseProxy {
+	if !replicated {
+		retiring = nil
+	}
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			setForwarded(pr)
@@ -385,9 +496,48 @@ func appSocketProxy(host string, src GenSource, pools *GenPools) *httputil.Rever
 			pr.Out.Host = pr.In.Host   // backend sees the real hostname
 			scrubInboundPurgeHeader(pr)
 		},
-		Transport:    &genRoundTripper{host: host, src: src, pools: pools},
-		ErrorHandler: defaultProxyError(proxyCause),
+		Transport: &genRoundTripper{host: host, src: src, pools: pools, replicated: replicated, retiring: retiring},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if refuseUnreachedApp(r, host, src, replicated, retiring, err) {
+				return
+			}
+			defaultProxyError(proxyCause)(w, r, err)
+		},
 	}
+}
+
+// appDialError is a failure to connect to an app's socket: nothing of the
+// request was written on that connection.
+type appDialError struct{ error }
+
+func (e *appDialError) Unwrap() error { return e.error }
+
+// appNotReachedError is a generation round trip that failed before any of
+// the request reached the app (#511 R27): no current generation, a
+// generation that moved, or a dial that failed, with no request headers
+// written to any connection (net/http's WroteHeaders never fired, on any
+// attempt) and no byte of the body read.
+type appNotReachedError struct{ error }
+
+func (e *appNotReachedError) Unwrap() error { return e.error }
+
+// refuseUnreachedApp refuses r's fleet tunnel stream unprocessed (#511
+// R27), instead of the proxy's 502, when the app never got the request
+// (appNotReachedError) and either the box's shutdown has begun (its
+// tunnel drain), or, for a route with more than one copy (replicated),
+// the host's app last ended without the activator asking it to (src's
+// StoppedOutside) or its copy is retiring on this box (retiring, #511 R28
+// review round 1: RetireExcept stopped the app). The hub then sends the
+// request to another copy, or, for a single-copy row, answers its 503.
+// Anything else is answered as before.
+func refuseUnreachedApp(r *http.Request, host string, src GenSource, replicated bool, retiring func(string) bool, err error) bool {
+	var nr *appNotReachedError
+	if !errors.As(err, &nr) {
+		return false
+	}
+	so, _ := src.(interface{ StoppedOutside(string) bool })
+	gone := so != nil && so.StoppedOutside(host) || retiring != nil && retiring(host)
+	return RefuseBeforeApp(r, replicated && gone)
 }
 
 // AppSocketProxy is appSocketProxy for callers outside this package: the

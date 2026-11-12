@@ -74,6 +74,13 @@ type fleetBoxView struct {
 	Labelled                                                                  bool
 	LastSeen, DrainingSince                                                   time.Time
 	Release                                                                   string
+	// RollbackAtReplicaFloor: no automatic rollback can put this box below
+	// StatelessReplicasFloor (#511 R16 and its amendment): its heartbeat's
+	// prev_release (carlos.prev) is at the floor or "none", or its last
+	// system apply has finished (apply_finished), since only an unfinished
+	// apply restores carlos.prev. An unknown prev and a missing
+	// apply_finished are neither.
+	RollbackAtReplicaFloor bool
 }
 
 // fleetBoxViewOf is an active registry box before its heartbeat is read.
@@ -109,6 +116,7 @@ func joinBeats(boxes []fleetBoxView, hbs []status.Box, now time.Time) (unheard b
 				boxes[i].TotalMiB = *b.Metrics.MemTotalBytes >> 20
 			}
 			boxes[i].AtReplicaFloor = atReplicaFloor(b.Metrics.Release)
+			boxes[i].RollbackAtReplicaFloor = b.Metrics.PrevRelease == "none" || atReplicaFloor(b.Metrics.PrevRelease) || b.Metrics.ApplyFinished
 		}
 	}
 	return unheard

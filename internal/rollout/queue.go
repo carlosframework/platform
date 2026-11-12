@@ -64,6 +64,16 @@ type dispatch struct {
 	// carries it (HoldRan.Exec). SchedRev cannot serve: an abandoned
 	// attempt is derived again with the same revision.
 	ExecID string
+	// Replica: this box's permitted step of a replicated deploy
+	// (replicas.go), run through ReplicaSwap. The permit orders it across
+	// boxes, so the cohort's canary and halt rules do not; it is always
+	// settled as a canary.
+	Replica bool
+	// ProofOnly: a sleeping copy's replica step (sleepingStep), which
+	// swaps nothing and only proves. While the copy is still asleep at
+	// execute, nothing is staged, read or hashed for it (#511 micro-fix);
+	// a copy awake by then gets the full, verified resolve.
+	ProofOnly bool
 }
 
 // hostSlot is one instance's desired state. The attempt to run is derived
@@ -119,6 +129,10 @@ type appQueue struct {
 	rev         uint64
 	// blocks is the failure book's answer for this app (spec §8.4).
 	blocks func(build, host string, served bool) bool
+	// replica is the replicated deploy's answer for a set row
+	// (Manager.replicaDecision): its permitted step's build, or whether
+	// its adoption waits. Nil, or neither: today's derivation.
+	replica func(host, serving, want string) (step string, hold bool)
 }
 
 func newAppQueue(acct, app string, blocks func(build, host string, served bool) bool) *appQueue {
@@ -250,8 +264,29 @@ func (q *appQueue) pending(h *hostSlot) (dispatch, bool) {
 		return dispatch{}, false
 	}
 	id := Identity{Host: h.host, ConfigRev: h.wantConfig, RestartID: h.wantRestart}
+	want := h.wantBuild
+	if q.replica != nil {
+		step, hold := q.replica(h.host, h.serving, h.wantBuild)
+		if step != "" {
+			// The permitted step, also when the copy already serves the
+			// target (its answer was lost, or the agent restarted): the step
+			// then proves the switch and swaps nothing.
+			id.Cause, id.Build = activator.CauseRelease, step
+			if step == h.wantBuild && h.wantCause != "" {
+				id.Cause = h.wantCause
+			}
+			class := classRecover
+			if step != h.serving && step != h.good {
+				class = classAdopt
+			}
+			return dispatch{ID: id, SchedRev: h.buildRev, Class: class, Cohort: cohortKey(step, class), Replica: true}, true
+		}
+		if hold {
+			want = ""
+		}
+	}
 	switch {
-	case h.wantBuild != "" && h.wantBuild != h.serving && !q.blocks(h.wantBuild, h.host, h.wantBuild == h.good):
+	case want != "" && want != h.serving && !q.blocks(want, h.host, want == h.good):
 		id.Cause, id.Build = h.wantCause, h.wantBuild
 	case h.wantRestart != "":
 		id.Cause, id.Build = activator.CauseRestart, h.serving
@@ -318,6 +353,14 @@ func (q *appQueue) admit(view map[string]string, now time.Time) []dispatch {
 		h.serving = serving
 		if serving == "" {
 			h.wantRestart = ""
+			// A sleeping copy holding a permit still runs its step
+			// (#511 final wave, item 3): the step swaps nothing on a
+			// sleeping copy, and answers only when it proves that the
+			// generation it switched to failed and is stopped.
+			if d, ok := q.sleepingStep(h, now); ok && q.running < q.concurrency {
+				q.start(h, d)
+				out = append(out, d)
+			}
 			continue
 		}
 		d, ok := q.gate(h, now)
@@ -331,6 +374,20 @@ func (q *appQueue) admit(view map[string]string, now time.Time) []dispatch {
 		out = append(out, d)
 	}
 	return out
+}
+
+// sleepingStep is the permitted step of a sleeping copy of a set row, if
+// it holds this box's permit (replicaDecision), outside any deferral.
+func (q *appQueue) sleepingStep(h *hostSlot, now time.Time) (dispatch, bool) {
+	if q.replica == nil || now.Before(h.notBefore) {
+		return dispatch{}, false
+	}
+	step, _ := q.replica(h.host, "", h.wantBuild)
+	if step == "" {
+		return dispatch{}, false
+	}
+	id := Identity{Host: h.host, Cause: activator.CauseRelease, Build: step}
+	return dispatch{ID: id, SchedRev: h.buildRev, Class: classRecover, Cohort: cohortKey(step, classRecover), Replica: true, Canary: true, ProofOnly: true}, true
 }
 
 // gate is the per-host half of admit, shared with the worker recycle hook:
@@ -349,6 +406,12 @@ func (q *appQueue) gate(h *hostSlot, now time.Time) (dispatch, bool) {
 	}
 	if d.ID.Cause == activator.CauseConfig && now.Before(h.configAfter) {
 		return dispatch{}, false
+	}
+	if d.Replica {
+		// The permit orders a set row's copies across boxes; this box's
+		// cohort does not. The step is still settled (Canary).
+		d.Canary = true
+		return d, true
 	}
 	c := q.cohortFor(d.Cohort)
 	// The flag is tied to the build it was set for, so a retry on a host with
@@ -380,7 +443,7 @@ func (q *appQueue) gate(h *hostSlot, now time.Time) (dispatch, bool) {
 // the canary slot. A retried host's canary claims it like any other, and a
 // settled flag left over from before the halt starts again from false.
 func (q *appQueue) start(h *hostSlot, d dispatch) {
-	if d.Canary {
+	if d.Canary && !d.Replica {
 		c := q.cohortFor(d.Cohort)
 		c.canary, c.settled = h.host, false
 	}

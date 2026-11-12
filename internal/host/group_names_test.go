@@ -484,7 +484,23 @@ var groupNameProducerInventory = map[string]string{
 	// Linked deployments slice 1: link channel auth is applied first and a
 	// link-placed forward row is served under its exact host down its
 	// link's channel (ArmLink); no name is derived (see above).
-	"../edge/edge.go:*Edge.Reload": "ada1fc1e86d4e9f82f7e8e1104518223bb00fc3bcfe296dbc12012e645472acb",
+	// Stateless replicas #511 drill 3 (R23): for a replica-set row, Reload
+	// reads the host's own entry in the map it replaces and keeps a
+	// replicaHandoff (the replaced forward row's fleet and box) on the new
+	// entry, so that box serves the same host until a copy of the set has
+	// risen. It serves the host's existing name through an existing channel;
+	// no name is derived, published, renamed or routed anew; no name class.
+	// Review round 3: an activator-owned row's app socket proxy is built
+	// with ManyCopies(t), the row's copy count, which only scopes when an
+	// outside stop may refuse a request; no name class.
+	// R28: before publishing, Reload hands the map it replaces and the new
+	// one to noteRetiredCopies, which remembers, for a grace, the names of
+	// this box's replica copies that left the map, so their tunnel requests
+	// are refused for the hub to retry; it publishes, derives and routes no
+	// name; no name class. Review round 1: an activator-owned replica row's
+	// app socket proxy also gets that memory's retiring check, which only
+	// ends a dial hold and refuses; no name class.
+	"../edge/edge.go:*Edge.Reload": "4561f79487091772ee752716d12a37c553611c30d2175634e61c1ef0b55f4b53",
 	// Edge page cache slice 1: routeScope builds an in-memory upstream only to
 	// read the route's page scope (account, app, primary host). It publishes,
 	// registers and routes no name; no name class.
@@ -492,7 +508,12 @@ var groupNameProducerInventory = map[string]string{
 	"../edge/platformalias.go:PlatformAliasFold": "a18e4963cf88320ef3fb94b666b02838dc12cc3e9b2df3f2cbe2576ca682735f",
 	"../edge/regional.go:*Edge.foldRegional":     "2c52d0d9147ab4b426649a78573a8550e0ba1073e2f5e5ef10e894f2570e9a8d",
 	"../provision/forward.go:forwardRowFor":      "e7294d6a3c96e51646257200f5cedb26aaf491afea23be3d943b3e3f742c4db4",
-	"../provision/reconcile.go:Reconcile":        "1a56897323c0b0b26c6e7346b66bca03c95eeb56faded94b598082ae3eeff848",
+	// Stateless replicas #511 drill 1 (F4): the stateless binding callback
+	// is handed the row as convergeOwned left it (one local registry Get
+	// of the same host; a failed read is logged and bound next pass). The
+	// binding's host, fleet and boxes are the record's and row's as
+	// before; no name is derived, minted or published; same class.
+	"../provision/reconcile.go:Reconcile": "4890bce3357e26a3ab40fd7a642a60df275a2c5c14cc4adc2099cf860074f2ee",
 	// Resident replicas use nested local paths; exact-route names and owners do not change.
 	"../provision/reconcile.go:RouteFor":                  "f42827f4faca3572837e627a694c72928048e245573c50a75c357a44be28bb8d",
 	"../provision/reconcile.go:mintHeld":                  "9fe4ad876c727af36cc06bd0105baf344748c61e6f21ced48e5288a323851344",

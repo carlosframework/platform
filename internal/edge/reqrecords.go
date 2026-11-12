@@ -71,7 +71,15 @@ func (e *Edge) observeRecords(rt registry.Route, viaTunnel bool, r *http.Request
 		return
 	}
 	status := ob.status
-	if status == 0 {
+	switch {
+	case status == 0 && ob.hijacked:
+		// An upgrade the proxy relayed: the client got the upstream's 101
+		// on the hijacked connection, filed when the socket ends. It is
+		// no 2xx, so the minute counts leave it out of every class (#511
+		// drill 3, H2: each websocket dial was one 2xx the client never
+		// saw).
+		status = http.StatusSwitchingProtocols
+	case status == 0:
 		status = http.StatusOK // nothing written: net/http answers 200
 	}
 	x := requestResponse(rt, r, status)

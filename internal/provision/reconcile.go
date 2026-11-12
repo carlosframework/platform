@@ -2289,8 +2289,22 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 					}
 				}
 				if applied && existing.Stateless && !cfg.DryRun && cfg.StatelessBinding != nil {
-					if err := cfg.StatelessBinding(ctx, rec, existing); err != nil {
-						log.Printf("provision: stateless binding %s: %v", rec.Host, err)
+					// convergeOwned may have just converted the row's copy
+					// assignment (copies raised, #511 drill 1, F4): bind the
+					// row as it is now, not as this pass first read it, or
+					// the binding is refused as fenced. A row that cannot be
+					// read again is bound on the next pass.
+					bound := &existing
+					if rec.ReplicaAssignment != nil || existing.FleetBoxes != "" {
+						var err error
+						if bound, err = reg.Get(rec.Host); err != nil {
+							log.Printf("provision: stateless binding %s: read the converged row: %v (bound on the next pass)", rec.Host, err)
+						}
+					}
+					if bound != nil {
+						if err := cfg.StatelessBinding(ctx, rec, *bound); err != nil {
+							log.Printf("provision: stateless binding %s: %v", rec.Host, err)
+						}
 					}
 				}
 				pr.applied[rec.Host] = applied

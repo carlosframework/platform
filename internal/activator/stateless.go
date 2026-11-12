@@ -39,16 +39,38 @@ func (a *Service) statelessCurrent(ctx context.Context, rt registry.Route) error
 		return err
 	}
 	if rootfsGateKey(rt) != rootfsGateKey(*now) || rt.Channel != now.Channel || rt.Environment != now.Environment || rt.Caps != now.Caps || rt.Args != now.Args || rt.CreatedAt != now.CreatedAt || rt.Stateless != now.Stateless {
-		return ErrFenced
+		return errStatelessRowChanged
 	}
 	if observed, ok := ctx.Value(statelessRecordKey{}).(registry.Route); !ok || observed != rt {
-		return ErrFenced
+		return errStatelessRowChanged
 	}
 	_, _, _, err = ObservedReplicaRelease(ctx, rt)
 	return err
 }
 
 type statelessRecordKey struct{}
+
+// statelessRowChanged is a stateless start refused because the route row it
+// was prepared on is not the row it would start on (#511 F11). Nothing
+// started. It is ErrFenced to every classifier, as before, but its text
+// names no fence, since none is involved. copy SR-4-C58
+type statelessRowChanged struct{}
+
+func (statelessRowChanged) Error() string {
+	return "the instance changed after this start was prepared, so nothing started"
+}
+func (statelessRowChanged) Is(target error) bool { return target == ErrFenced }
+
+var errStatelessRowChanged error = statelessRowChanged{}
+
+// sameRowLifetime reports whether a hold's pinned wake may move its swap's
+// preparation from the row the swap read (prepared) onto the row the wake
+// read (wake): the same row lifetime (Incarnation, ServingSeq), no hold
+// operation begun or ended, and the same pointer build. Every other column
+// may differ; statelessCurrent then checks the launch fields.
+func sameRowLifetime(prepared, wake registry.Route) bool {
+	return prepared.Incarnation == wake.Incarnation && prepared.ServingSeq == wake.ServingSeq && prepared.HoldOp == wake.HoldOp && prepared.Version == wake.Version
+}
 
 func (b *ExecBackend) coordinationAuthority(host string) replicas.Authority {
 	if b.Coordination == nil {
@@ -155,7 +177,17 @@ func (a *Service) doStatelessWake(ctx context.Context, e *actEntry, id release.S
 		if a.releaseOpen(rt.Host) {
 			w.stopOutcome.uncertain = true
 		}
-		return w, err
+		return w, a.secretsRefusal(rt.Host, err)
+	}
+	// A stateless rootfs launch waits for its instance's config file, as
+	// its release does (#511 drill 1 round 1, Fable I1): a copy that joins
+	// on a box where its instance directory was never made would
+	// otherwise start with no configuration. Nothing has started; an
+	// always-on copy asks again after releaseConfigPace.
+	if g, ok := a.backend.(releaseConfigGate); ok && rt.Rootfs() {
+		if err := g.releaseConfigWait(ctx, rt); err != nil {
+			return w, err
+		}
 	}
 	ctx = prepared
 	gate := func() error {
@@ -207,7 +239,7 @@ func (a *Service) doStatelessWake(ctx context.Context, e *actEntry, id release.S
 			w.failed, w.failReason = &id, err.Error()
 			return w, &wakeModeChange{id: *in.plan.Fallback}
 		}
-		return w, err
+		return w, a.secretsRefusal(rt.Host, err)
 	}
 	if !a.wakeAllowed(rt.Host) || ctx.Err() != nil {
 		a.cleanupFailedWake(ctx, e, rt, w, nil)
@@ -319,7 +351,18 @@ func (a *Service) statelessFinalRecord(ctx context.Context, rt registry.Route) e
 	if facts.Identity != identity || facts.ID != identity.Incarnation {
 		return ErrFenced
 	}
-	if prepared, ok := ctx.Value(statelessPreparedKey{}).(*statelessPreparation); ok {
+	prepared, ok := ctx.Value(statelessPreparedKey{}).(*statelessPreparation)
+	if rt.FleetBoxes != "" {
+		// A copy of an assigned instance: the record read now decides every
+		// build, the target and the baseline alike (replicadeploy.go). Its
+		// target also needs the attempt this launch prepared.
+		if !ok || !facts.ReplicaDeploy.Allows(a.Fleet.Label, identity.Incarnation, prepared.digest) {
+			return errReplicaTurn
+		}
+		if d := facts.ReplicaDeploy; !prepared.baseline && (d.ID != prepared.deployID || d.Target != (replicas.Build{Version: prepared.id.Version, Digest: prepared.digest})) {
+			return ErrFenced
+		}
+	} else if ok {
 		if prepared.recovery {
 			good, err := a.committedGood(rt)
 			if err != nil || good.Version != prepared.id.Version || good.Digest != prepared.id.Digest {
@@ -327,7 +370,7 @@ func (a *Service) statelessFinalRecord(ctx context.Context, rt registry.Route) e
 			}
 		} else {
 			d := facts.ReplicaDeploy
-			if d == nil || d.ID != prepared.deployID || d.Incarnation != identity.Incarnation || d.Target != (replicas.Build{Version: prepared.id.Version, Digest: prepared.digest}) || d.Phase != "released" {
+			if d == nil || d.ID != prepared.deployID || d.Incarnation != identity.Incarnation || d.Target != (replicas.Build{Version: prepared.id.Version, Digest: prepared.digest}) || !replicas.ReleasePassed(d.Phase) {
 				return ErrFenced
 			}
 		}
@@ -375,6 +418,28 @@ func (a *Service) prepareStateless(ctx context.Context, rt registry.Route, id re
 		if err := a.statelessCurrent(observed, prepared.route); err != nil {
 			return ctx, err
 		}
+		if rt == prepared.route {
+			return observed, nil
+		}
+		// A hold's pinned wake (#511 F11): the swap prepared, and ran, the
+		// release on the row it read before the incumbent stopped. The wake
+		// re-reads the row after that stop, and other writers (the release's
+		// own build-state write among them) land in between. With the same
+		// row lifetime, hold operation and pointer build, and a prepared row
+		// that still matches the registry in every field statelessCurrent
+		// checks, the preparation moves onto the row this wake read, and
+		// that row is checked the same way. Every later gate, the exec's
+		// fresh record read included, then reads one row.
+		if !sameRowLifetime(prepared.route, rt) {
+			return ctx, errStatelessRowChanged
+		}
+		rebased := *prepared
+		rebased.route = rt
+		observed = context.WithValue(observed, statelessRecordKey{}, rt)
+		observed = context.WithValue(observed, statelessPreparedKey{}, &rebased)
+		if err := a.statelessCurrent(observed, rt); err != nil {
+			return ctx, err
+		}
 		return observed, nil
 	}
 
@@ -382,14 +447,61 @@ func (a *Service) prepareStateless(ctx context.Context, rt registry.Route, id re
 	if err != nil {
 		return ctx, err
 	}
-	identity, target, old, err := ObservedReplicaRelease(observed, rt)
-	if err != nil {
+	if _, _, _, err := ObservedReplicaRelease(observed, rt); err != nil {
 		return ctx, err
 	}
 	observation, _ := observed.Value(replicaObservationKey{}).(replicaObservation)
-	// Recovery uses the committed good build without replacing the failed
-	// deploy or rerunning its predecessor's release. The final gate checks it again.
-	if id.Version != rt.Version && id.Version != "" && id.Digest != "" {
+	if rt.FleetBoxes != "" {
+		// A copy of an assigned instance (D4). What it may start without a
+		// release is decided per box from the record, whatever its pointer
+		// says: a lagging pointer and a rollback look the same from here.
+		//   - This box's baseline (replicas.Deploy.Baseline): no release.
+		//   - This box's permitted target: the passed attempt is adopted,
+		//     its escrow initialization included; no new attempt.
+		//   - Anything else begins a new attempt, and only for the build the
+		//     pointer names (the rollback path, D3). A build the pointer does
+		//     not name is never released here; the box's local good build is
+		//     never used. The final gate asks the record again.
+		d, box, inc := observation.record.ReplicaDeploy, a.Fleet.Label, observation.record.Identity.Incarnation
+		build := replicas.Build{Version: id.Version, Digest: digest}
+		prepared := &statelessPreparation{route: rt, id: id, digest: digest, observation: observation}
+		switch {
+		case d != nil && d.Incarnation == inc && digest != "" && build == d.Baseline(box):
+			// This box's baseline first: a completed box, or any box once
+			// done, restarts on the target even while a retry is requested;
+			// consuming the retry stays with the coordinator's release path.
+			if build == d.Target && replicas.ReleasePassed(d.Phase) {
+				// The passed target: the escrow recovery the adopt path runs
+				// (it never coordinates or reruns a release).
+				if escrow, ok := a.backend.(statelessEscrowInitializer); ok {
+					launch := rt
+					launch.Stateless = true
+					if err := escrow.prepareStatelessEscrow(observed, launch, observation.record.Identity); err != nil {
+						return ctx, err
+					}
+				}
+			}
+			prepared.baseline = true
+			return context.WithValue(observed, statelessPreparedKey{}, prepared), nil
+		case d != nil && d.Incarnation == inc && build == d.Target && d.TargetAllowed(box):
+			if replicas.DurableAttempt(d, inc, d.Target) == nil {
+				return ctx, errReplicaTurn // a requested retry: only a named build begins one
+			}
+			launch := rt
+			launch.Stateless = true
+			deployID, err := a.prepareStatelessRelease(observed, launch, id, a.ReplicaDeployID)
+			if err != nil {
+				return ctx, withAttempt(deployID, err)
+			}
+			prepared.deployID = deployID
+			return context.WithValue(observed, statelessPreparedKey{}, prepared), nil
+		case id.Version != rt.Version:
+			return ctx, errReplicaTurn
+		}
+		// The pointer names it: the release path below.
+	} else if rt.FleetBoxes == "" && id.Version != rt.Version && id.Version != "" && id.Digest != "" {
+		// Recovery uses the committed good build without replacing the failed
+		// deploy or rerunning its predecessor's release. The final gate checks it again.
 		good, err := a.committedGood(rt)
 		if err != nil {
 			return ctx, err
@@ -402,14 +514,12 @@ func (a *Service) prepareStateless(ctx context.Context, rt registry.Route, id re
 	if a.ReplicaDeployID == nil {
 		return ctx, ErrFenced
 	}
-	deployID, err := a.ReplicaDeployID(identity, target, old)
-	if err != nil {
-		return ctx, err
-	}
 	launch := rt
 	launch.Stateless = true
-	if err := a.PrepareStatelessRelease(observed, launch, id, deployID); err != nil {
-		return ctx, err
+	// The book is consulted only after the coordinator term is held (R1).
+	deployID, err := a.prepareStatelessRelease(observed, launch, id, a.ReplicaDeployID)
+	if err != nil {
+		return ctx, withAttempt(deployID, err)
 	}
 	prepared := &statelessPreparation{route: rt, id: id, digest: digest, deployID: deployID, observation: observation}
 	return context.WithValue(observed, statelessPreparedKey{}, prepared), nil
@@ -423,6 +533,9 @@ type statelessPreparation struct {
 	deployID    string
 	observation replicaObservation
 	recovery    bool
+	// baseline: a copy of an assigned instance starting its record's
+	// baseline (replicas.Deploy.Baseline), with no release.
+	baseline bool
 }
 
 func carryStatelessPreparation(ctx context.Context, p *statelessPreparation) context.Context {

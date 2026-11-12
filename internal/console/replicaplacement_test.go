@@ -499,7 +499,7 @@ func TestReplicaSwapFreezeAndLossHalt(t *testing.T) {
 	relabelPass(t, fx)
 	placementEdit(t, fx, "a.example.com", func(rec *provision.Record) {
 		inc, _ := provision.Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
-		rec.ReplicaDeploy = &replicas.Deploy{ID: "swap", Incarnation: inc, Phase: "swapping", ActiveBox: "pi-1", Revision: 1}
+		rec.ReplicaDeploy = &replicas.Deploy{ID: "swap", Incarnation: inc, Phase: "released", Swap: replicas.Swap{Order: []string{"pi-1", "pi-2"}, ActiveBox: "pi-1", Permit: 1}, Revision: 1}
 	})
 	before := shopRec(t, fx, "a.example.com")
 	if code, out := copiesPut(t, fx, token, `{"copies":1}`); code != 200 {
@@ -507,7 +507,7 @@ func TestReplicaSwapFreezeAndLossHalt(t *testing.T) {
 	}
 	relabelPass(t, fx)
 	got := shopRec(t, fx, before.Host)
-	if got.ReplicaDeploy.Phase != "swapping" || !reflect.DeepEqual(got.ReplicaAssignment, before.ReplicaAssignment) {
+	if got.ReplicaDeploy.Swap.Halted || got.ReplicaDeploy.Swap.ActiveBox != "pi-1" || !reflect.DeepEqual(got.ReplicaAssignment, before.ReplicaAssignment) {
 		t.Fatal("active swap changed membership or halted without loss")
 	}
 	if _, err := reg.SetFleetBoxDraining("pi", "pi-1", time.Now().UnixNano()); err != nil {
@@ -515,13 +515,13 @@ func TestReplicaSwapFreezeAndLossHalt(t *testing.T) {
 	}
 	relabelPass(t, fx)
 	got = shopRec(t, fx, before.Host)
-	if got.ReplicaDeploy.Phase != "swapping" || !reflect.DeepEqual(got.ReplicaAssignment, before.ReplicaAssignment) {
+	if got.ReplicaDeploy.Swap.Halted || got.ReplicaDeploy.Swap.ActiveBox != "pi-1" || !reflect.DeepEqual(got.ReplicaAssignment, before.ReplicaAssignment) {
 		t.Fatal("drain interrupted active swap")
 	}
 	copiesBeat(t, fx, "pi-1", release.StatelessReplicasFloor, time.Now().Add(-time.Hour))
 	relabelPass(t, fx)
 	got = shopRec(t, fx, before.Host)
-	if got.ReplicaDeploy.Phase != "unknown" || !reflect.DeepEqual(got.ReplicaAssignment, before.ReplicaAssignment) {
+	if !got.ReplicaDeploy.Swap.Halted || got.ReplicaDeploy.Phase != "released" || got.ReplicaDeploy.Swap.ActiveBox != "pi-1" || !reflect.DeepEqual(got.ReplicaAssignment, before.ReplicaAssignment) {
 		t.Fatalf("loss did not halt first: %+v", got)
 	}
 	relabelPass(t, fx)

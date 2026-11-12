@@ -163,6 +163,45 @@ func (p *Publisher) StageSealed(ctx context.Context, r pubclass.SealedRel, plain
 	return nil
 }
 
+// AbsentSuffix names, after a sealed item, the platform item that records
+// that the item's file was absent when its publisher last looked (#511
+// drill 1, R21b): "instance.key.sealed.absent". Its object is the plaintext
+// absentBody, never a secret.
+const AbsentSuffix = ".absent"
+
+var absentBody = []byte(`{"v":1}`)
+
+// SealedAbsentItem is r's absence marker (AbsentSuffix).
+func SealedAbsentItem(r pubclass.SealedRel) string { return r.Item() + AbsentSuffix }
+
+// StageSealedAbsent records that r's file is absent: it stages r's absence
+// marker unless the manifest already holds it or holds r's item, which
+// wins over a marker. The env item is never recorded absent. A marker is
+// removed with StagePlatformDelete when its item is published.
+func (p *Publisher) StageSealedAbsent(ctx context.Context, r pubclass.SealedRel) error {
+	item := r.Item()
+	if item == "" || item == SealedEnvItem {
+		return fmt.Errorf("hostfiles: stage sealed absent: %q cannot be recorded absent", item)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stale != nil {
+		return p.stale
+	}
+	if _, ok := p.man.Platform[item]; ok {
+		return nil
+	}
+	if _, ok := p.man.Platform[item+AbsentSuffix]; ok {
+		return nil
+	}
+	e, err := p.put(ctx, absentBody, 0o600, false)
+	if err != nil {
+		return err
+	}
+	p.man.Platform[item+AbsentSuffix], p.dirty = e, true
+	return nil
+}
+
 // SealedOpenError distinguishes a verified object's envelope that cannot
 // open under the supplied key and binding from a failed storage read.
 // Callers may persist a key conflict without making transient GET errors

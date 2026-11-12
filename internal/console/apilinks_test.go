@@ -683,6 +683,7 @@ var linkedAllowQuery = map[string]string{
 var linkedWalkBoxDoors = map[string]bool{
 	"POST /api/fleet/replicas/{account}/{app}/{host}/coordinator": true,
 	"POST /api/fleet/replicas/{account}/{app}/{host}/release":     true,
+	"POST /api/fleet/replicas/{account}/{app}/{host}/deploy":      true,
 }
 
 // worldSnapshot is what a refused request must not change: every console

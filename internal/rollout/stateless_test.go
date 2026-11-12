@@ -101,9 +101,15 @@ func TestStatelessDeployIDExplicitRetry(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// R9: the local clear alone never replaces the durable attempt.
+			kept, err := b.ReplicaDeployID(id, target, old)
+			if err != nil || kept != first {
+				t.Fatalf("local clear replaced the durable attempt = %q, %v", kept, err)
+			}
+			old.RetryOf = old.ID
 			next, err := b.ReplicaDeployID(id, target, old)
 			if err != nil || next == first || next == "" {
-				t.Fatalf("retry after restart = %q, %v", next, err)
+				t.Fatalf("durable retry = %q, %v", next, err)
 			}
 			same, err := b.ReplicaDeployID(id, target, old)
 			if err != nil || same != next {
@@ -199,5 +205,72 @@ func TestStatelessDeployIDRejectedRetryKeepsID(t *testing.T) {
 	same, err := b.ReplicaDeployID(id, target, nil)
 	if err != nil || same != first {
 		t.Fatalf("rejected retry changed ID = %q, %v", same, err)
+	}
+}
+
+// TestReplicaDeployIDDurableAttemptWins (R9): a book holding its own
+// selection adopts the record's attempt for the same lifetime and target in
+// every phase and keeps it across a restart; it mints only for an
+// unconsumed durable retry, keeps that minted ID stable, and adopts the
+// attempt that consumed the retry.
+func TestReplicaDeployIDDurableAttemptWins(t *testing.T) {
+	id := replicas.Identity{Account: "bab", App: "shop", Host: "example.com", Incarnation: "lifetime"}
+	target := replicas.Build{Version: "v1", Digest: "canonical"}
+	for _, phase := range []string{"pending", "releasing", "released", "failed", "unknown", "done"} {
+		t.Run(phase, func(t *testing.T) {
+			dir := t.TempDir()
+			b, err := OpenFailureBook(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			local, err := b.ReplicaDeployID(id, target, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			durable := &replicas.Deploy{ID: "record-attempt", Incarnation: id.Incarnation, Target: target, Phase: phase}
+			got, err := b.ReplicaDeployID(id, target, durable)
+			if err != nil || got != durable.ID || got == local {
+				t.Fatalf("book won over the record: %q, %v", got, err)
+			}
+			b, err = OpenFailureBook(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := b.ReplicaDeployID(id, target, nil); err != nil || got != durable.ID {
+				t.Fatalf("adoption not durable: %q, %v", got, err)
+			}
+			if phase != "failed" && phase != "unknown" {
+				return
+			}
+			durable.RetryOf = durable.ID
+			retry, err := b.ReplicaDeployID(id, target, durable)
+			if err != nil || retry == durable.ID || retry == "" {
+				t.Fatalf("retry = %q, %v", retry, err)
+			}
+			b, err = OpenFailureBook(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if again, err := b.ReplicaDeployID(id, target, durable); err != nil || again != retry {
+				t.Fatalf("retry ID changed across restart: %q, %v", again, err)
+			}
+			// An older selection of this box is never reused for a retry it
+			// was not minted for.
+			fresh, err := OpenFailureBook(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			stale, err := fresh.ReplicaDeployID(id, target, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := fresh.ReplicaDeployID(id, target, durable); err != nil || got == stale || got == durable.ID {
+				t.Fatalf("stale selection reused for a retry: %q, %v", got, err)
+			}
+			consumed := &replicas.Deploy{ID: "other-box-retry", Incarnation: id.Incarnation, Target: target, Phase: "pending", RetryOf: durable.ID}
+			if got, err := b.ReplicaDeployID(id, target, consumed); err != nil || got != consumed.ID {
+				t.Fatalf("consumed retry minted again: %q, %v", got, err)
+			}
+		})
 	}
 }

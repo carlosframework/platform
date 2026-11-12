@@ -57,7 +57,7 @@ func replicaPost(t *testing.T, fx *interactiveFx, path, name, token string, payl
 func TestReplicaCoordinatorFleetIsolation(t *testing.T) {
 	fx, token, inc := replicaAPIFixture(t)
 	base := "/api/fleet/replicas/" + fx.acct + "/shop/" + ixHost
-	for _, door := range []string{"coordinator", "release"} {
+	for _, door := range []string{"coordinator", "release", "deploy"} {
 		for _, tc := range []struct{ name, path, identity, token, extra string }{
 			{"other fleet", base, "away/a1", token, ""},
 			{"other account", strings.Replace(base, fx.acct, "baj", 1), "home/b1", token, ""},
@@ -73,6 +73,9 @@ func TestReplicaCoordinatorFleetIsolation(t *testing.T) {
 				p := map[string]any{"incarnation": inc, "op": "acquire", "boot_id": "boot"}
 				if door == "release" {
 					p = map[string]any{"incarnation": inc, "op": "begin"}
+				}
+				if door == "deploy" {
+					p = map[string]any{"incarnation": inc, "op": "order"}
 				}
 				if tc.extra != "" {
 					p[tc.extra] = "spoofed"
@@ -190,7 +193,7 @@ func TestReplicaCoordinatorRevocationAndOwnerIsolation(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			for _, door := range []string{"coordinator", "release"} {
+			for _, door := range []string{"coordinator", "release", "deploy"} {
 				code, raw := replicaPost(t, fx, "/api/fleet/replicas/"+fx.acct+"/shop/"+ixHost+"/"+door, "home/b1", token, map[string]any{"op": "acquire"})
 				if code != 404 || string(raw) != "404 page not found\n" {
 					t.Fatalf("%s %d %q", door, code, raw)

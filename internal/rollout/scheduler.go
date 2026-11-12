@@ -155,14 +155,27 @@ func (s *scheduler) execute(ctx context.Context, d dispatch) {
 			return
 		}
 	}
-	a, err := m.resolve(ctx, d, *rt)
-	if err != nil {
-		m.stagingRefused(*rt, d.ID.Build, err)
-		s.mu.Lock()
-		s.q.deferHost(d.ID.Host, m.d.Now().Add(stagingDeferral))
-		s.mu.Unlock()
-		s.done(d, activator.SwapResult{Outcome: activator.SwapAbandoned, Reason: err.Error()}, "")
-		return
+	var a activator.Attempt
+	proofOnly := false
+	if d.Replica && d.ProofOnly {
+		_, awake := m.d.Act.Current(rt.Host)
+		proofOnly = !awake
+	}
+	if proofOnly {
+		// A sleeping copy's proof-only step (#511 micro-fix): it can run
+		// nothing, so nothing is staged, read or hashed for it. A copy
+		// that woke since takes the verified resolve below.
+		a = m.proofOnlyAttempt(d, *rt)
+	} else {
+		a, err = m.resolve(ctx, d, *rt)
+		if err != nil {
+			m.stagingRefused(*rt, d.ID.Build, err)
+			s.mu.Lock()
+			s.q.deferHost(d.ID.Host, m.d.Now().Add(stagingDeferral))
+			s.mu.Unlock()
+			s.done(d, activator.SwapResult{Outcome: activator.SwapAbandoned, Reason: err.Error()}, "")
+			return
+		}
 	}
 	// The failing pointer's PromotedAt, read now, while nothing is at stake:
 	// done() publishes a failure without a blocking read (spec §8.1).
@@ -212,6 +225,16 @@ func (s *scheduler) execute(ctx context.Context, d dispatch) {
 		// (spec §8.1), which the activator held back for this call.
 		s.done(d, s.executeWorker(ctx, *rt, a), a.Mode)
 		m.d.Act.PublishHeldServing(rt.Host)
+		return
+	}
+	if d.Replica {
+		// This box's permitted step of a replicated deploy (replicas.go).
+		// A step that only proves an earlier switch moves nothing, and a
+		// sleeping copy's step swaps nothing.
+		if g, ok := m.d.Act.Current(rt.Host); ok && g.Build != a.Build {
+			m.emit(*rt, EvSwapping, "info", textSwapping(a.Build, a.Cause))
+		}
+		s.done(d, m.replicaStep(ctx, a, s.newest), a.Mode)
 		return
 	}
 	m.emit(*rt, EvSwapping, "info", textSwapping(a.Build, a.Cause))

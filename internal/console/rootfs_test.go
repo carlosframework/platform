@@ -60,7 +60,7 @@ func writeFleetBoxOn(t *testing.T, fx *consoleFixture, fleet, label, region stri
 		s = release.NewPrefixStore(fx.rel, "fleets/"+fleet+"/")
 	}
 	b := status.Box{GeneratedAt: at, Label: label, Region: region,
-		Metrics: &status.BoxMetrics{Layout: &status.LayoutReport{Mode: "nested"}, RootfsReady: ready, Release: rel}}
+		Metrics: &status.BoxMetrics{Layout: &status.LayoutReport{Mode: "nested"}, RootfsReady: ready, Release: rel, PrevRelease: "none"}}
 	if err := status.WriteBox(context.Background(), s, b); err != nil {
 		t.Fatal(err)
 	}

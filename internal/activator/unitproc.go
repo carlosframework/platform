@@ -154,8 +154,20 @@ func (b *ExecBackend) newUnitProcFor(rt registry.Route, role instancectl.Role, g
 	unit := started.Unit
 	up := &unitProc{b: b, rt: rt, role: role, gen: gen, unit: unit, slice: instancectl.SliceName(rt.Host),
 		invocation: started.InvocationID, sandbox: started.Sandbox, runDir: p.runDir, dataDir: p.dataDir, ctl: ctl, logs: logs, extraListeners: extra, done: make(chan struct{})}
+	if role == instancectl.RoleRun {
+		b.stoppedOutside.Delete(rt.Host)
+	}
 	go b.observe(up)
 	return up, nil
+}
+
+// StoppedOutside reports whether host's app last ended without the
+// activator asking it to (#511 R27): its run unit was stopped by systemd
+// (a shutdown), by hand, or crashed, and no run unit of host has started
+// since.
+func (b *ExecBackend) StoppedOutside(host string) bool {
+	_, ok := b.stoppedOutside.Load(host)
+	return ok
 }
 
 // unitName is the unit a role of host runs as: the original template's, or
@@ -528,6 +540,9 @@ func (b *ExecBackend) observe(p *unitProc) {
 					p.removeRecord()
 				} else if p.worker == "" {
 					emitEvent(b.Logs, p.rt, "warn", "instance exited (status unknown: restarted outside the activator)")
+				}
+				if p.role == instancectl.RoleRun && p.worker == "" && !p.stopRequested.Load() {
+					b.stoppedOutside.Store(p.rt.Host, true)
 				}
 				p.finaliseGen()
 				p.exited.Store(true)

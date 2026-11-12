@@ -127,6 +127,15 @@ type Probes struct {
 	// unknown/not-applicable for both, never a guess.
 	Release string
 	Tunnel  string
+	// PrevRelease is the release of the box's rollback binary
+	// (carlos.prev): "none" when it has none, "" when unknown. The console
+	// counts a box at the stateless replicas floor only when this is at
+	// the floor too, or "none" (#511 R16): a failed apply restores it.
+	PrevRelease string
+	// ApplyFinished: the box's last system apply has finished (root's
+	// apply journal is absent), so a failed apply can no longer restore
+	// carlos.prev. False is unfinished or unknown (#511 R16 amendment).
+	ApplyFinished bool
 	// GeoIP is the edge's GeoIP mirror state (geoip spec §5.5); nil when
 	// the edge has not published one (no edge yet, or an older binary).
 	GeoIP *GeoIPState
@@ -581,6 +590,8 @@ type BoxMetrics struct {
 	Load1         *float64     `json:"load1,omitempty"`
 	DiskFreeBytes *int64       `json:"disk_free_bytes,omitempty"`
 	Release       string       `json:"release,omitempty"`        // running binary's version.Build
+	PrevRelease   string       `json:"prev_release,omitempty"`   // carlos.prev's release; "none": no carlos.prev
+	ApplyFinished bool         `json:"apply_finished,omitempty"` // no open system apply journal; absent: unfinished or unknown
 	Platform      string       `json:"platform,omitempty"`       // runtime.GOOS-runtime.GOARCH
 	SystemChannel string       `json:"system_channel,omitempty"` // CARLOS_SYSTEM_CHANNEL
 	System        *SystemState `json:"system,omitempty"`         // last self-update outcome
@@ -1191,7 +1202,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 	// exception is AliasesRead (#447): a successful read of no alias rows IS
 	// something to say, so it attaches the block on its own.
 	if p.MemTotalBytes != nil || p.MemAvailBytes != nil || p.Load1 != nil ||
-		p.DiskFreeBytes != nil || p.DiskFullETAHours != nil || p.Release != "" || p.Tunnel != "" ||
+		p.DiskFreeBytes != nil || p.DiskFullETAHours != nil || p.Release != "" || p.PrevRelease != "" || p.ApplyFinished || p.Tunnel != "" ||
 		p.InstanceID != "" || p.Platform != "" || p.SystemChannel != "" || p.System != nil ||
 		len(routeVersions) > 0 || len(routeServing) > 0 || len(aliasReadings) > 0 || p.AliasesRead || len(p.Upstreams) > 0 || len(p.ReplicaCopies) > 0 ||
 		len(routeDBBytes) > 0 || p.Layout != nil || len(p.ConfigRefusals) > 0 || len(p.ReleaseRefusals) > 0 || len(p.ProofWaits) > 0 || p.Rollout != nil || p.ConfigGuard != "" ||
@@ -1222,7 +1233,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 
 			MemTotalBytes: p.MemTotalBytes, MemAvailBytes: p.MemAvailBytes,
 			Load1: p.Load1, DiskFreeBytes: p.DiskFreeBytes, DiskFullETAHours: p.DiskFullETAHours,
-			Release: p.Release, Tunnel: p.Tunnel, GeoIP: p.GeoIP, HeldStreams: p.HeldStreams,
+			Release: p.Release, PrevRelease: p.PrevRelease, ApplyFinished: p.ApplyFinished, Tunnel: p.Tunnel, GeoIP: p.GeoIP, HeldStreams: p.HeldStreams,
 			Platform: p.Platform, SystemChannel: p.SystemChannel, System: p.System,
 			InstanceID:    p.InstanceID,
 			Alerts:        p.Alerts,

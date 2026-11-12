@@ -21,6 +21,9 @@ type replicaReleaseStore struct {
 	acquires  int
 	lostReply bool
 	beginHook func() error
+	// assigned: the record has a replica assignment, for the writer's
+	// per-box baseline (replicas.CarryBaselines).
+	assigned bool
 }
 
 func (s *replicaReleaseStore) Acquire(context.Context, replicas.Identity) (replicas.Authority, error) {
@@ -56,6 +59,18 @@ func (s *replicaReleaseStore) ReleaseState(_ context.Context, id replicas.Identi
 		phase = "pending"
 	}
 	d := replicas.Deploy{ID: c.ID, Target: c.Target, Incarnation: id.Incarnation, Term: c.Term, Phase: phase, Revision: rev + 1}
+	// LastGood and Previous as the real writer keeps them
+	// (provision.SetRecordReplicaRelease).
+	if s.d != nil && s.d.ID == c.ID {
+		d.LastGood, d.Previous, d.Baselines, d.BaselineSet = s.d.LastGood, s.d.Previous, s.d.Clone().Baselines, s.d.BaselineSet
+	} else {
+		d.LastGood = replicas.CarryLastGood(s.d, id.Incarnation)
+		d.Previous, d.Baselines = replicas.CarryBaselines(s.d, id.Incarnation, s.assigned)
+		d.BaselineSet = true
+	}
+	if phase == "released" {
+		d.LastGood = d.Target
+	}
 	s.d = &d
 	if c.Op == "begin" && s.beginHook != nil {
 		hook := s.beginHook
@@ -141,6 +156,14 @@ func TestReplicaReleaseUnknownStopsDeploy(t *testing.T) {
 	r.b.unit = newReleaseUnit()
 	r.b.started = make(chan struct{})
 	r.b.unit.done("1", "0", "success")
+	// R9: a fresh ID alone never replaces the durable attempt; the explicit
+	// retry is the console's durable RetryOf on the record.
+	if err := r.a.PrepareStatelessRelease(context.Background(), r.rt, r.id, "deploy-2"); !errors.Is(err, ErrReplicaReleaseUnknown) || r.b.startCount() != 1 {
+		t.Fatalf("fresh ID without a retry request: %v", err)
+	}
+	s.mu.Lock()
+	s.d.RetryOf = s.d.ID
+	s.mu.Unlock()
 	if err := r.a.PrepareStatelessRelease(context.Background(), r.rt, r.id, "deploy-2"); err != nil {
 		t.Fatal(err)
 	}

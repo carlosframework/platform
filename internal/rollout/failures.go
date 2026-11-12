@@ -231,12 +231,25 @@ type replicaReleaseSelection struct {
 	Identity replicas.Identity `json:"identity"`
 	Target   replicas.Build    `json:"target"`
 	ID       string            `json:"id"`
+	// RetryOf names the record attempt whose durable retry this ID was
+	// minted for; only that retry reuses it.
+	RetryOf string `json:"retry_of,omitempty"`
+}
+
+// replicaReleaseMark is a host's replicas.ReleaseMark with the lifetime it
+// belongs to.
+type replicaReleaseMark struct {
+	Identity replicas.Identity `json:"identity"`
+	replicas.ReleaseMark
 }
 
 type failureFile struct {
 	ReplicaReleases map[string]replicaReleaseSelection `json:"replica_releases,omitempty"`
-	Schema          int                                `json:"schema"`
-	Records         []FailureRecord                    `json:"records"`
+	// ReplicaMarks is additive to schema 3: an agent that predates it
+	// ignores the key, and a file without it has no marks.
+	ReplicaMarks map[string]replicaReleaseMark `json:"replica_release_marks,omitempty"`
+	Schema       int                           `json:"schema"`
+	Records      []FailureRecord               `json:"records"`
 	// HoldRan is the hold-ran markers by host. It is additive to schema 1: an
 	// agent that predates it ignores the key (encoding/json skips unknown
 	// fields), and a file without it has no markers.
@@ -385,6 +398,7 @@ func genKey(acct, app string) string { return acct + "/" + app }
 //     identity: drop the file's "book" key, and the open makes one (rule 4).
 type FailureBook struct {
 	replicaReleases map[string]replicaReleaseSelection
+	replicaMarks    map[string]replicaReleaseMark
 	write           func([]byte) error
 	path            string
 	mu              sync.Mutex
@@ -533,6 +547,7 @@ func OpenFailureBook(dataDir string) (*FailureBook, error) {
 		return nil, fmt.Errorf("%s: unknown schema %d", b.path, f.Schema)
 	}
 	b.replicaReleases = f.ReplicaReleases
+	b.replicaMarks = f.ReplicaMarks
 	b.recs = f.Records
 	b.held = f.HoldRan
 	b.intents = f.Intents
@@ -751,7 +766,7 @@ func (b *FailureBook) saveLocked() error {
 		return nil
 	}
 	raw, err := json.MarshalIndent(failureFile{Schema: failureSchema, Records: b.recs, HoldRan: b.held, Seq: b.seq, Intents: b.intents,
-		Book: b.idLocked(), Gens: b.gens, Durable: true, ReplicaReleases: b.replicaReleases}, "", "  ")
+		Book: b.idLocked(), Gens: b.gens, Durable: true, ReplicaReleases: b.replicaReleases, ReplicaMarks: b.replicaMarks}, "", "  ")
 	if err == nil {
 		if b.write != nil {
 			err = b.write(raw)
@@ -1325,9 +1340,53 @@ func (b *FailureBook) List() []FailureRecord {
 	return out
 }
 
-// ReplicaDeployID persists the selected release attempt before preparation can
-// acquire authority. Only a changed target/lifetime or an explicit retry changes
-// the ID. A durable terminal result never creates another attempt by itself.
+// MarkReplicaRelease saves this box's evidence of a release attempt it
+// moves to releasing (#511 F11), replacing the host's earlier mark. It is
+// durable when it returns nil; a failed save leaves the book's mark as it
+// was, and the caller runs nothing.
+func (b *FailureBook) MarkReplicaRelease(id replicas.Identity, mark replicas.ReleaseMark) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if id.Host == "" || id.Incarnation == "" || mark.ID == "" || mark.Term == "" {
+		return replicas.ErrInvalid
+	}
+	if err := b.retryLocked(); err != nil {
+		return err
+	}
+	prev, had := b.replicaMarks[id.Host]
+	if b.replicaMarks == nil {
+		b.replicaMarks = map[string]replicaReleaseMark{}
+	}
+	b.replicaMarks[id.Host] = replicaReleaseMark{Identity: id, ReleaseMark: mark}
+	if err := b.saveLocked(); err != nil {
+		if had {
+			b.replicaMarks[id.Host] = prev
+		} else {
+			delete(b.replicaMarks, id.Host)
+		}
+		// The earlier state is what the disk holds; nothing is owed.
+		b.dirty = false
+		return err
+	}
+	return nil
+}
+
+// ReplicaReleaseMark is this box's mark for the lifetime id, if it has one.
+func (b *FailureBook) ReplicaReleaseMark(id replicas.Identity) (replicas.ReleaseMark, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	m, ok := b.replicaMarks[id.Host]
+	if !ok || m.Identity != id {
+		return replicas.ReleaseMark{}, false
+	}
+	return m.ReleaseMark, true
+}
+
+// ReplicaDeployID persists the release attempt the coordinator term holder
+// uses. The record's attempt for this lifetime and target always wins, in
+// every phase, and overwrites the local selection (R9). Only a changed
+// target or lifetime, or an unconsumed durable retry on the record, selects
+// a new ID; a local retry clear alone never does.
 func (b *FailureBook) ReplicaDeployID(id replicas.Identity, target replicas.Build, observed *replicas.Deploy) (string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1340,14 +1399,21 @@ func (b *FailureBook) ReplicaDeployID(id replicas.Identity, target replicas.Buil
 	}
 	key := id.Host
 	selected, exists := b.replicaReleases[key]
-	if exists && selected.Identity == id && selected.Target == target && selected.ID != "" {
+	same := exists && selected.Identity == id && selected.Target == target && selected.ID != ""
+	next, retryOf := "", ""
+	if durable := replicas.DurableAttempt(observed, id.Incarnation, target); durable != nil {
+		next = durable.ID
+	} else if replicas.RetryRequested(observed) && observed.Incarnation == id.Incarnation && observed.Target == target {
+		// Keep the ID minted for this retry stable across restarts.
+		retryOf = observed.ID
+		if same && selected.RetryOf == retryOf {
+			return selected.ID, nil
+		}
+	} else if same {
 		return selected.ID, nil
 	}
-	next := ""
-	// Recover an attempt made by this or a previous box, unless the local
-	// durable selection explicitly invalidated it for a retry.
-	if !exists && observed != nil && observed.ID != "" && observed.Incarnation == id.Incarnation && observed.Target == target {
-		next = observed.ID
+	if same && selected.ID == next && selected.RetryOf == "" {
+		return next, nil
 	}
 	if next == "" {
 		var err error
@@ -1359,7 +1425,7 @@ func (b *FailureBook) ReplicaDeployID(id replicas.Identity, target replicas.Buil
 	if b.replicaReleases == nil {
 		b.replicaReleases = map[string]replicaReleaseSelection{}
 	}
-	b.replicaReleases[key] = replicaReleaseSelection{Identity: id, Target: target, ID: next}
+	b.replicaReleases[key] = replicaReleaseSelection{Identity: id, Target: target, ID: next, RetryOf: retryOf}
 	if err := b.saveLocked(); err != nil {
 		return "", err
 	}

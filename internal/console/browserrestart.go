@@ -126,6 +126,19 @@ func (s *Server) handleBrowserRestart(w http.ResponseWriter, r *http.Request, ho
 	defer cancel()
 	var restartErr error
 	if host == "" {
+		var unlock func()
+		var ref *doorRefusal
+		ctx, unlock, ref = s.lockRestartCopies(ctx, acct, app)
+		if ref != nil {
+			msg := words.Failed
+			if ref.Status == http.StatusConflict {
+				msg = restartCopiesRefusalPage
+			}
+			s.setFlash(w, "err", msg)
+			http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/instances", http.StatusSeeOther)
+			return
+		}
+		defer unlock()
 		restartErr = s.requestAppRestart(ctx, acct.Sqid, app)
 	} else {
 		restartErr = s.writeRestartScope(ctx, acct.Sqid, app, scope)

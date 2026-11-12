@@ -265,7 +265,8 @@ func TestReplicaUpgradeReservationCleanup(t *testing.T) {
 	req = req.WithContext(withUpgradeAdmission(req.Context(), adm))
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", "websocket")
-	_, dispatched, err := h.replicaRoundTrip("pi/box-00", req)
+	_, reach, err := h.replicaRoundTrip("pi/box-00", req)
+	dispatched := reach == reachMaybe
 	// The parent context is still live: only transport cleanup can release.
 	if err == nil || !dispatched || heldFor(h.edge, rt.Host) != 0 {
 		t.Fatal("failed upgrade retained its reservation")
