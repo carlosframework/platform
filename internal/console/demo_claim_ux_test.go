@@ -27,8 +27,8 @@ func TestDemoClaimUXProductionPages(t *testing.T) {
 	a := claimAccount(t, s, 801, "shop@example.com", RoleOwner)
 	s.cfg.PlanCatalog = examplePlanCatalog(t)
 	body = b.request("GET", "/demo/claim", nil).Body.String()
-	if !strings.Contains(body, `class="claim-slots"`) {
-		t.Error("no capacity drawing")
+	if !strings.Contains(body, `<span class="claim-usage">0 of 3 running</span>`) || !strings.Contains(body, `<span class="chip chip-health-ok">Has room</span>`) {
+		t.Error("no capacity figure or status chip")
 	}
 	if w := b.post("/demo/claim/select", url.Values{"accountId": {a.Sqid}}); w.Code != 303 {
 		t.Fatalf("select: %d %s", w.Code, w.Body)
@@ -43,7 +43,7 @@ func TestDemoClaimUXProductionPages(t *testing.T) {
 				t.Error("ticket lost after selection")
 			}
 			if phase == "done" {
-				for _, want := range []string{"Open your app", "Still in the chat where you built it?", "No saved source for this app.", `data-state="claimed"`} {
+				for _, want := range []string{demoClaimOpenConsole, `class="claim-open"`, "Still in the chat where you built it?", "No saved source for this app.", `data-state="claimed"`} {
 					if !strings.Contains(body, want) {
 						t.Errorf("result missing %q", want)
 					}

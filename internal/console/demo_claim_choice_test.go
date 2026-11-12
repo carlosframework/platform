@@ -114,6 +114,13 @@ func TestDemoClaimStatusDoor(t *testing.T) {
 			t.Error("missing stopping explanation")
 		}
 		want := 2
+		if tc.state == "claiming" {
+			// Only a claiming payload says whether the commit has happened.
+			want = 3
+			if got["committed"] != (tc.phase == "committed") {
+				t.Errorf("%s: committed = %v", tc.phase, got["committed"])
+			}
+		}
 		if tc.phase == "done" {
 			want = 3
 			if got["url"] != "https://"+op.Target.Host {
@@ -180,9 +187,9 @@ func TestDemoClaimChoiceRoom(t *testing.T) {
 		reason, room string
 	}{
 		{"fits exactly", RoleOwner, 0, true, false, "", "Has room"},
-		{"needs two slots", RoleMember, 1, true, false, "Not enough room: 2 of 3 apps and instances in use. This demo needs room for one app and its instance.", ""},
-		{"full", RoleOwner, 2, true, false, "Full: 3 of 3 apps and instances in use", ""},
-		{"over limit", RoleOwner, 3, true, false, "Full: 4 of 3 apps and instances in use", ""},
+		{"needs two slots", RoleMember, 1, true, false, demoClaimNoRoom, ""},
+		{"full", RoleOwner, 2, true, false, demoClaimFull, ""},
+		{"over limit", RoleOwner, 3, true, false, demoClaimFull, ""},
 		{"role", "viewer", 0, true, false, demoClaimRoleDenied, ""},
 		{"role at limit", "viewer", 2, true, false, demoClaimRoleDenied, ""},
 		{"plans off", RoleOwner, 1, false, false, "", ""},
@@ -215,8 +222,12 @@ func TestDemoClaimChoiceRoom(t *testing.T) {
 				if !strings.Contains(body, tc.reason) || !strings.Contains(body, `value="`+a.Sqid+`" disabled`) || strings.Contains(body, `action="/demo/claim/select"`) {
 					t.Error("ineligible account not disabled with its reason")
 				}
-				if !strings.Contains(body, "You are signed in as") || !strings.Contains(body, `<span class="claim-detail">`+tc.reason+"</span>") {
-					t.Error("no_accounts missing identity or muted reason")
+				if !strings.Contains(body, "You are signed in as") || !regexp.MustCompile(`<span class="chip chip-(stale|env)">`+regexp.QuoteMeta(tc.reason)+`</span>`).MatchString(body) {
+					t.Error("no_accounts missing identity or status chip")
+				}
+				note := map[string]string{demoClaimNoRoom: demoClaimNoRoomNote, demoClaimRoleDenied: demoClaimRoleDeniedNote}[tc.reason]
+				if note != "" && !strings.Contains(body, `<span class="claim-row-note">`+note+"</span>") {
+					t.Errorf("ineligible row missing its note %q", note)
 				}
 			} else if !strings.Contains(body, `type="hidden" name="accountId" value="`+a.Sqid+`"`) {
 				t.Error("eligible account lost")
@@ -228,18 +239,21 @@ func TestDemoClaimChoiceRoom(t *testing.T) {
 			if tc.room != "" && strings.Count(body, ">"+tc.room+"<") != 1 {
 				t.Errorf("single account must show exactly one %q line", tc.room)
 			}
-			if tc.reason == "" || tc.role == "viewer" {
-				if strings.Contains(body, "apps and instances") {
-					t.Error("eligible or role-disabled account shows counts")
-				}
-			} else if strings.Count(body, tc.reason) != 1 {
-				t.Error("capacity reason must appear once")
+			counted := tc.plans && !tc.fail && tc.role != "viewer"
+			if usage := fmt.Sprintf(demoClaimUsageOf, tc.instances+1, 3); counted != strings.Contains(body, `<span class="claim-usage">`+usage+"</span>") {
+				t.Errorf("usage %q shown = %v, want %v", usage, !counted, counted)
+			}
+			if !counted && strings.Contains(body, `class="claim-usage"`) {
+				t.Error("uncounted account shows a usage figure")
+			}
+			if tc.reason != "" && strings.Count(body, ">"+tc.reason+"<") != 1 {
+				t.Error("status chip must appear once")
 			}
 			if (!tc.plans || tc.role == "viewer") && spy.calls.Load() != 0 {
 				t.Error("plans off or role-disabled account read store")
 			}
 			if tc.plans && !tc.fail && tc.role != "viewer" {
-				if !strings.Contains(body, ">Free plan<") {
+				if !strings.Contains(body, `<span class="chip chip-env">Free</span>`) {
 					t.Error("missing plan")
 				}
 				if isPlanCap(s.checkRunningThings(t.Context(), a, 2)) != (tc.instances >= 1) {
@@ -386,7 +400,7 @@ func TestDemoClaimProgressAndOutcome(t *testing.T) {
 			address := "https://a-long-permanent-app-name.account.apps.example.com"
 			copy := demoClaimBrowserCopy()
 			copy["completeHeading"] = "example is yours"
-			if err := demoClaimPageTemplate.ExecuteTemplate(&rendered, "demo_claim.html", demoClaimPageData{Copy: copy, State: state, Step: 2, URL: address}); err != nil {
+			if err := demoClaimPageTemplate.ExecuteTemplate(&rendered, "demo_claim.html", demoClaimPageData{Copy: copy, State: state, Step: 2, URL: address, ConsoleURL: "/a/k3x9/apps/example", DeadlineIn: "240", DemoName: "example", DemoHost: "example-demo.example.com"}); err != nil {
 				t.Fatal(err)
 			}
 			body := rendered.String()
@@ -394,16 +408,29 @@ func TestDemoClaimProgressAndOutcome(t *testing.T) {
 				if !strings.Contains(body, `id="claim-status" class="claim-sr-only" role="status" aria-live="polite"`) || !strings.Contains(body, "#claim .claim-sr-only") {
 					t.Error("live status must use the scoped screen-reader-only class")
 				}
-				if !strings.Contains(body, `data-step="2" aria-current="step">`) || !strings.Contains(body, `<strong>Starting your app</strong>`) {
+				if !strings.Contains(body, `aria-current="step">`) || !strings.Contains(body, `<strong>Starting your app</strong>`) || !regexp.MustCompile(`data-step="2" data-hints="[^"]+" aria-current="step"`).MatchString(body) {
 					t.Error("current step is not marked")
+				}
+				for _, want := range []string{`data-deadline-in="240"`, `role="progressbar"`, `id="claim-stuck"`, `id="claim-elapsed"`, demoClaimStuckHeading} {
+					if !strings.Contains(body, want) {
+						t.Errorf("progress view missing %q", want)
+					}
 				}
 			} else {
 				if !strings.Contains(body, `<h1 id="claim-heading" tabindex="-1">example is yours</h1>`) || strings.Contains(body, demoClaimComplete) {
 					t.Error("outcome must appear once, as the heading")
 				}
-				link := regexp.MustCompile(`<a class="btn claim-open" href="([^"]+)" rel="noreferrer">([^<]+)</a>`).FindStringSubmatch(body)
-				if len(link) != 3 || link[1] != address || link[2] != demoClaimUX45 || !strings.Contains(body, `<p class="claim-result-address">`+address+`</p>`) {
-					t.Error("result link must display the permanent address")
+				// Two actions: the app in the console, and the live address as
+				// its own link opening a new tab, shown once.
+				if !strings.Contains(body, `<a class="btn claim-console" href="/a/k3x9/apps/example">`+demoClaimOpenConsole+`</a>`) {
+					t.Error("missing the console action")
+				}
+				link := regexp.MustCompile(`<a class="claim-open" href="([^"]+)" target="_blank" rel="noopener noreferrer"><span class="claim-open-address">([^<]+)</span><svg[^>]*aria-hidden="true"`).FindStringSubmatch(body)
+				if len(link) != 3 || link[1] != address || link[2] != address || !strings.Contains(body, demoClaimOpensNewTab) {
+					t.Error("result link must display the permanent address with an external-link icon")
+				}
+				if strings.Count(body, ">"+address+"<") != 2 || strings.Contains(body, "claim-result-address") {
+					t.Error("permanent address must show in the ticket and the action row only")
 				}
 			}
 		})
@@ -505,7 +532,7 @@ func TestDemoClaimChoiceAdmissionAndExemption(t *testing.T) {
 			if spy.calls.Load() != 0 {
 				t.Error("counted unavailable or exempt account")
 			}
-			if strings.Contains(body, ">Free plan<") {
+			if strings.Contains(body, `<span class="chip chip-env">Free</span>`) {
 				t.Error("false plan label")
 			}
 			if !exempt && (!strings.Contains(body, "<p>unavailable</p>") || strings.Contains(body, demoClaimNoEligibleAccount)) {
@@ -535,5 +562,166 @@ func TestDemoClaimChoicePrivacy(t *testing.T) {
 	body = b.request("GET", "/demo/claim", nil).Body.String()
 	if strings.Contains(body, `<div class="claim-summary">`) || strings.Contains(body, "Private account name") {
 		t.Error("another person's proved flow revealed summary or accounts")
+	}
+}
+
+// A sponsored account's "unlimited" limit is a sentinel (sponsorMost). The
+// picker shows how many things run, never the sentinel and never a meter
+// that would sit empty against it.
+func TestDemoClaimChoiceUnlimitedUsage(t *testing.T) {
+	s, _, token := claimTestServer(t)
+	b := newClaimBrowser(t, s, token)
+	b.login("shop@example.com", MethodEmail, true)
+	a := claimAccount(t, s, 501, "shop@example.com", RoleOwner)
+	claimAccount(t, s, 502, "shop@example.com", RoleOwner)
+	s.cfg.PlanCatalog = examplePlanCatalog(t)
+	unlimited := sponsorUnlimited()
+	if _, err := s.store.SetAccountPlan(a.ID, "personal", nil, 0, PlanSourceSponsored, &unlimited, "test", "ops@example.com", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.store.CreateAppIn(a.ID, "shop", "shop@example.com", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if choice := s.demoClaimAccountView(t.Context(), *a, true); choice.Limit != sponsorMost || choice.Usage != fmt.Sprintf(demoClaimUsage, 1) || choice.Status != demoClaimHasRoom {
+		t.Fatalf("sponsored choice = %+v", choice)
+	}
+	body := b.request("GET", "/demo/claim", nil).Body.String()
+	for _, banned := range []string{fmt.Sprint(int64(sponsorMost)), "<meter", "claim-slots"} {
+		if strings.Contains(body, banned) {
+			t.Errorf("sponsored account renders %q", banned)
+		}
+	}
+	if !strings.Contains(body, `<span class="claim-usage">1 running</span>`) || !strings.Contains(body, `<span class="claim-usage">0 of 3 running</span>`) {
+		t.Error("rows lack their usage figures")
+	}
+	for _, c := range []struct {
+		used, limit int
+		want        string
+	}{{17, sponsorMost, "17 running"}, {3, 5, "3 of 5 running"}, {0, 0, ""}} {
+		if got := demoClaimUsageText(c.used, c.limit); got != c.want {
+			t.Errorf("usage(%d, %d) = %q, want %q", c.used, c.limit, got, c.want)
+		}
+	}
+}
+
+// Past demoClaimSearchFrom accounts the list gets a search box (hidden until
+// the script shows it); rows that can take the demo come first, each group
+// in its original order.
+func TestDemoClaimChoiceSearchAndOrder(t *testing.T) {
+	for _, n := range []int{demoClaimSearchFrom, demoClaimSearchFrom + 1} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			s, _, token := claimTestServer(t)
+			b := newClaimBrowser(t, s, token)
+			b.login("shop@example.com", MethodEmail, true)
+			var want, viewers []string
+			for i := 0; i < n; i++ {
+				role := RoleOwner
+				if i%3 == 0 {
+					role = "viewer"
+				}
+				a := claimChoiceAccount(t, s, int64(501+i), "shop@example.com", role)
+				if role == "viewer" {
+					viewers = append(viewers, a.Sqid)
+				} else {
+					want = append(want, a.Sqid)
+				}
+			}
+			want = append(want, viewers...)
+			body := b.request("GET", "/demo/claim", nil).Body.String()
+			var got []string
+			for _, m := range regexp.MustCompile(`type="radio" name="accountId" value="([^"]+)"`).FindAllStringSubmatch(body, -1) {
+				got = append(got, m[1])
+			}
+			if strings.Join(got, ",") != strings.Join(want, ",") {
+				t.Errorf("row order %v, want %v", got, want)
+			}
+			searchable := n > demoClaimSearchFrom
+			if strings.Contains(body, `<p class="claim-search" hidden><input type="search" id="claim-search"`) != searchable || strings.Contains(body, `id="claim-search-empty"`) != searchable {
+				t.Errorf("search box shown = %v, want %v", !searchable, searchable)
+			}
+			if searchable && regexp.MustCompile(`id="claim-search"[^>]* name=`).MatchString(body) {
+				t.Error("search field would be posted with the choice")
+			}
+		})
+	}
+}
+
+// Status access does not establish console access. The claim's own browser
+// keeps seeing the result and the live address, but "Open in the console"
+// needs the signed-in person to be a member of the destination account now,
+// and the app to exist there.
+func TestDemoClaimDoneConsoleLinkNeedsMembership(t *testing.T) {
+	for _, condition := range []string{"member", "viewer", "membership removed", "other person", "app deleted", "signed out"} {
+		t.Run(condition, func(t *testing.T) {
+			s, _, b := claimSigninFixture(t)
+			b.login("shop@example.com", MethodEmail, true)
+			a := claimAccount(t, s, 801, "shop@example.com", RoleOwner)
+			if w := b.post("/demo/claim/select", url.Values{"accountId": {a.Sqid}}); w.Code != 303 {
+				t.Fatalf("select: %d %s", w.Code, w.Body)
+			}
+			if _, err := s.store.db.Exec(`UPDATE demo_claim_ops SET phase='done'`); err != nil {
+				t.Fatal(err)
+			}
+			switch condition {
+			case "viewer":
+				_, _ = s.store.db.Exec(`UPDATE memberships SET role='viewer' WHERE account_id=?`, a.ID)
+			case "membership removed":
+				_, _ = s.store.db.Exec(`DELETE FROM memberships WHERE account_id=?`, a.ID)
+			case "other person":
+				b.login("other@example.com", MethodEmail, true)
+			case "app deleted":
+				_, _ = s.store.db.Exec(`UPDATE apps SET deleted_at=1 WHERE account_id=?`, a.ID)
+			case "signed out":
+				b.session = ""
+			}
+			body := b.request("GET", "/demo/claim", nil).Body.String()
+			if !strings.Contains(body, `data-state="claimed"`) || !strings.Contains(body, `class="claim-open" href="https://`) {
+				t.Fatal("the claim's browser lost its result or live address")
+			}
+			wantLink := condition == "member" || condition == "viewer"
+			if got := strings.Contains(body, `class="btn claim-console"`); got != wantLink {
+				t.Errorf("console link shown = %v, want %v", got, wantLink)
+			}
+		})
+	}
+}
+
+// The commit is the claim's one-way boundary. The status payload and the
+// page say so, so the browser never judges a committed claim by the
+// rollback deadline.
+func TestDemoClaimStatusCommitted(t *testing.T) {
+	s, _, b := claimSigninFixture(t)
+	b.login("shop@example.com", MethodEmail, true)
+	a := claimAccount(t, s, 801, "shop@example.com", RoleOwner)
+	if w := b.post("/demo/claim/select", url.Values{"accountId": {a.Sqid}}); w.Code != 303 {
+		t.Fatalf("select: %d %s", w.Code, w.Body)
+	}
+	status := func() map[string]any {
+		t.Helper()
+		r := httptest.NewRequest("GET", "/demo/claim/status", nil)
+		r.Header.Set("Sec-Fetch-Site", "same-origin")
+		r.AddCookie(&http.Cookie{Name: browserClaimCookieName, Value: b.cookie})
+		w := httptest.NewRecorder()
+		s.mux.ServeHTTP(w, r)
+		var out map[string]any
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil {
+			t.Fatalf("status: %d %s", w.Code, w.Body)
+		}
+		return out
+	}
+	for _, c := range []struct {
+		phase     string
+		committed any
+	}{{"verifying", false}, {"committed", true}, {"done", nil}, {"aborting", nil}} {
+		if _, err := s.store.db.Exec(`UPDATE demo_claim_ops SET phase=?`, c.phase); err != nil {
+			t.Fatal(err)
+		}
+		if got := status()["committed"]; got != c.committed {
+			t.Errorf("%s: committed = %v, want %v", c.phase, got, c.committed)
+		}
+		body := b.request("GET", "/demo/claim", nil).Body.String()
+		if strings.Contains(body, "data-committed-for=") != (c.phase == "committed") {
+			t.Errorf("%s: page committed marker wrong", c.phase)
+		}
 	}
 }

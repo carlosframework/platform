@@ -45,7 +45,29 @@ func TestDemoClaimSelectStepUpHeadless(t *testing.T) {
 				mode.Store(4)
 				phase = "future-phase"
 			}
-			if _, err := s.store.db.Exec(`UPDATE demo_claim_ops SET phase=?`, phase); err != nil {
+			// Past the server's deadline by more than the page's grace, and
+			// still reporting progress: the page must call it stuck.
+			deadline := time.Now().Add(5 * time.Minute).Unix()
+			if r.URL.Query().Get("testProgress") == "stuck" {
+				mode.Store(5)
+				phase = "verifying"
+				deadline = time.Now().Add(-100 * time.Second).Unix()
+			}
+			if r.URL.Query().Get("testProgress") == "starting" {
+				mode.Store(5)
+				phase = "verifying"
+			}
+			// Committed five minutes ago, well past the rollback deadline,
+			// and still finishing: never the rollback box, the finishing one.
+			if r.URL.Query().Get("testProgress") == "committed" {
+				mode.Store(6)
+				phase = "committed"
+				deadline = time.Now().Add(-1000 * time.Second).Unix()
+				if _, err := s.store.db.Exec(`INSERT OR REPLACE INTO demo_claim_commits(operation_id,demo_id,committed_at) SELECT id,demo_id,? FROM demo_claim_ops`, time.Now().Add(-300*time.Second).Unix()); err != nil {
+					t.Error(err)
+				}
+			}
+			if _, err := s.store.db.Exec(`UPDATE demo_claim_ops SET phase=?,deadline=?`, phase, deadline); err != nil {
 				t.Error(err)
 			}
 		}
@@ -71,6 +93,12 @@ func TestDemoClaimSelectStepUpHeadless(t *testing.T) {
 			}
 			if mode.Load() == 4 {
 				phase = "future-phase"
+			}
+			if mode.Load() == 5 {
+				phase = "verifying"
+			}
+			if mode.Load() == 6 {
+				phase = "committed"
 			}
 			if mode.Load() == 2 {
 				phase = "aborted"
@@ -164,9 +192,53 @@ func TestDemoClaimSelectStepUpHeadless(t *testing.T) {
 			}
 		}
 	}
+	// Thirty accounts, as one person had on production: sponsored (no cap),
+	// capped with room, full, short of room and view-only rows.
+	picker, _, pickerToken := claimTestServer(t)
+	picker.registerRoute(routeDecl{Pattern: "GET /static/{hash}/{file...}"}, picker.handleStatic)
+	pickerServer := httptest.NewServer(picker.mux)
+	defer pickerServer.Close()
+	picker.cfg.Origin = pickerServer.URL
+	picker.cfg.PlanCatalog = examplePlanCatalog(t)
+	many := newClaimBrowser(t, picker, pickerToken)
+	many.login("shop@example.com", MethodEmail, true)
+	unlimited := sponsorUnlimited()
+	for i := 1; i <= 30; i++ {
+		role := RoleOwner
+		if i%7 == 0 {
+			role = "viewer"
+		}
+		a := claimChoiceAccount(t, picker, int64(800+i), "shop@example.com", role)
+		if _, err := picker.store.db.Exec(`UPDATE accounts SET name=? WHERE id=?`, fmt.Sprintf("team-%02d", i), a.ID); err != nil {
+			t.Fatal(err)
+		}
+		apps, instances := i%2, 0
+		switch i {
+		case 1, 4, 12:
+			if _, err := picker.store.SetAccountPlan(a.ID, "personal", nil, 0, PlanSourceSponsored, &unlimited, "test", "ops@example.com", time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			apps = 17
+		case 3, 10:
+			apps, instances = 1, 2
+		case 6:
+			apps, instances = 1, 1
+		}
+		for j := 0; j < apps; j++ {
+			if _, err := picker.store.CreateAppIn(a.ID, fmt.Sprintf("app%d", j), "shop@example.com", time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for j := 0; j < instances; j++ {
+			if _, err := picker.cfg.Releases.Put(t.Context(), provision.RecordKey(a.Sqid, "app0", fmt.Sprintf("app0-%d.example.com", j)), []byte(`{}`), ""); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	singleArgs, _ := json.Marshal(map[string]string{"target": singleServer.URL, "session": one.session, "cookie": one.cookie,
-		"capacityTarget": capacityServer.URL, "capacitySession": room.session, "capacityCookie": room.cookie})
-	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+		"capacityTarget": capacityServer.URL, "capacitySession": room.session, "capacityCookie": room.cookie,
+		"pickerTarget": pickerServer.URL, "pickerSession": many.session, "pickerCookie": many.cookie})
+	ctx, cancel := context.WithTimeout(t.Context(), 180*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, node, "testdata/demo_claim_resume_browser.mjs", chromium, t.TempDir(), ts.URL, b.session, b.cookie, a.Sqid, os.Getenv("CARLOS_DEMO_CLAIM_SCREENSHOTS"), string(singleArgs))
 	output, err := cmd.CombinedOutput()

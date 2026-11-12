@@ -117,14 +117,26 @@ const (
 	demoClaimDestination = "This goes into %s."
 	// CLAIM-KEEP-IN: action after choosing an account.
 	demoClaimKeepIn = "Keep in %s"
-	// CLAIM-ROOM-AVAILABLE: the account has room for the app and its instance.
+	// CLAIM-ROOM-AVAILABLE: status chip; the account has room for the app and its instance.
 	demoClaimHasRoom = "Has room"
-	// CLAIM-ROOM-FULL: current use is at or above the catalog cap.
-	demoClaimFull = "Full: %d of %d apps and instances in use"
-	// CLAIM-ROOM-INSUFFICIENT: one slot remains, but the claim needs two.
-	demoClaimNoRoom = "Not enough room: %d of %d apps and instances in use. This demo needs room for one app and its instance."
-	// CLAIM-ROLE-DENIED: membership cannot create apps.
-	demoClaimRoleDenied = "You can view this account but not add apps. Ask one of its owners."
+	// CLAIM-ROOM-FULL: status chip; current use is at or above the catalog cap.
+	demoClaimFull = "Full"
+	// CLAIM-ROOM-INSUFFICIENT: status chip; one slot remains, but the claim needs two.
+	demoClaimNoRoom = "No room"
+	// CLAIM-ROOM-INSUFFICIENT-NOTE: muted line under a no-room row.
+	demoClaimNoRoomNote = "Needs room for an app and its instance."
+	// CLAIM-ROLE-DENIED: status chip; membership cannot create apps.
+	demoClaimRoleDenied = "View only"
+	// CLAIM-ROLE-DENIED-NOTE: muted line under a view-only row.
+	demoClaimRoleDeniedNote = "Ask an owner to add apps."
+	// CLAIM-USAGE-CAPPED: row usage figure against a plan cap; used, limit.
+	demoClaimUsageOf = "%d of %d running"
+	// CLAIM-USAGE-UNLIMITED: row usage figure when the plan has no cap; used.
+	demoClaimUsage = "%d running"
+	// CLAIM-SEARCH-LABEL: search box label and placeholder above a long account list.
+	demoClaimSearchLabel = "Find an account"
+	// CLAIM-SEARCH-EMPTY: no account name matches the search.
+	demoClaimSearchEmpty = "No accounts match."
 	// CLAIM-STEP-COPYING: first progress step.
 	demoClaimCopying = "Copying your data"
 	// CLAIM-STEP-STARTING: second progress step.
@@ -187,8 +199,37 @@ const (
 	demoClaimUX75    = "Follow the directions on https://carlosframework.com/start"
 	demoClaimUX77    = "This app has already been kept"
 	demoClaimUX80    = "Sign in to the console"
-	demoClaimPlan    = "%s plan"
 	demoClaimOpening = "Opening your demo…"
+)
+
+// Progress reassurance, the stuck state and the result actions.
+const (
+	// CLAIM-PROGRESS-LABEL: accessible name of the progress bar.
+	demoClaimProgressLabel = "Progress"
+	// CLAIM-ELAPSED: shown after 30 s of progress; {elapsed} is "45 s" or "1 min 10 s".
+	demoClaimElapsed = "{elapsed} so far. This can take a few minutes."
+	// CLAIM-STUCK-HEADING: past the server's own deadline and the claim still reports running.
+	demoClaimStuckHeading = "This is taking longer than it should."
+	// CLAIM-STUCK-DETAIL: what is true while stuck, and what to do.
+	demoClaimStuckDetail = "Nothing is lost. A move that does not finish is undone, and your demo goes back to how it was."
+	// CLAIM-STUCK-ACTION: reloads the page to read the claim's state again.
+	demoClaimStuckAction = "Check again"
+	// CLAIM-FINISHING-HEADING: committed (the move cannot be undone) but the
+	// last steps are slow. New after copy review; awaiting review.
+	demoClaimFinishingHeading = "Your app is yours now. It is still finishing."
+	// CLAIM-FINISHING-DETAIL: what is true while a committed claim finishes. New; awaiting review.
+	demoClaimFinishingDetail = "The move is done and stays done. The last steps are taking longer than usual."
+	// CLAIM-OPEN-CONSOLE: done page primary action, the app's page in the console.
+	demoClaimOpenConsole = "Open in the console"
+	// CLAIM-OPENS-NEW-TAB: screen-reader suffix on the live address link.
+	demoClaimOpensNewTab = "(opens in a new tab)"
+)
+
+// CLAIM-HINTS-*: reassurance lines that rotate under the active step, one at
+// a time, after the step's own detail line.
+var (
+	demoClaimHintsCopying  = []string{"Pausing the demo so nothing changes mid-copy", "Packing up its saved data", "Checking everything arrived"}
+	demoClaimHintsStarting = []string{"Placing it on a server", "Restoring its saved data", "Waiting for its secure address", "Checking it answers", "Still working. A first start can take a minute or two."}
 )
 
 // COUNTDOWN-01..14, with the controller's singular-unit ruling.

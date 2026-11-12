@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 )
@@ -59,7 +60,22 @@ type demoClaimPageData struct {
 	TimeLeft, TimeLeftAccessible, EndTime        string
 	Step                                         int
 	CanClaim, HasIntent, EmailPending            bool
-	Footer                                       demoClaimFooter
+	// Searchable shows the account filter above a long list.
+	Searchable bool
+	// ConsoleURL is the claimed app's page in the console, for a reader who
+	// can open it; empty otherwise.
+	ConsoleURL string
+	// DeadlineIn is the seconds from render to the operation's server
+	// deadline (negative once past; empty with no operation). Past it the
+	// coordinator undoes an unfinished claim, so a claim that still reports
+	// progress well after it is stuck. Relative, so the browser's clock
+	// does not matter.
+	DeadlineIn string
+	// CommittedFor is set for a claim past its irreversible commit and still
+	// finishing: the seconds since the commit ("0" when unknown). Such a
+	// claim is never judged by the rollback deadline.
+	CommittedFor string
+	Footer       demoClaimFooter
 }
 
 func (s *Server) demoClaimPageHeaders(w http.ResponseWriter, keymailOrigin string) {
@@ -169,6 +185,15 @@ func (s *Server) handleDemoClaimPage(w http.ResponseWriter, r *http.Request) {
 			setDemoClaimCookie(w, cookie, expiry)
 			p.State, p.Step = demoClaimProgressStep(op.Phase)
 			p.ExpiresAt = op.SourceExpiresAt
+			p.DeadlineIn = fmt.Sprint(op.Deadline.Unix() - time.Now().Unix())
+			if op.Phase == "committed" {
+				var at int64
+				_ = s.store.db.QueryRowContext(r.Context(), `SELECT committed_at FROM demo_claim_commits WHERE operation_id=?`, op.ID).Scan(&at)
+				p.CommittedFor = fmt.Sprint(max(0, time.Now().Unix()-at))
+				if at == 0 {
+					p.CommittedFor = "0"
+				}
+			}
 			p.App = op.Target.App
 			if d, err := s.store.demoByID(r.Context(), op.DemoID); err == nil {
 				p.DemoName, p.DemoHost = d.Name, d.Host
@@ -185,6 +210,7 @@ func (s *Server) handleDemoClaimPage(w http.ResponseWriter, r *http.Request) {
 				if canContinue {
 					if acct, err := s.store.AccountByID(op.Target.AccountID); err == nil && acct != nil && acct.Sqid == op.Target.Sqid {
 						p.AccountName, p.AccountSqid = acct.Name, acct.Sqid
+						p.ConsoleURL = s.demoClaimConsoleURL(address, acct, p.App)
 						p.Copy["sameChat"] = "Still in the chat where you built it?"
 						p.Copy["sameChatLine"] = fmt.Sprintf("Tell your agent: “I kept %s. It now lives at %s in my account %s.”", p.App, p.URL, acct.Name)
 						p.Copy["agentHeading"] = "Starting fresh, in a new chat or with another agent?"
@@ -252,6 +278,9 @@ func (s *Server) handleDemoClaimPage(w http.ResponseWriter, r *http.Request) {
 							}
 						}
 					}
+					// Accounts that can take the demo come first, each group in
+					// its original order. Sort before Single points into the slice.
+					sort.SliceStable(p.Accounts, func(i, j int) bool { return p.Accounts[i].Reason == "" && p.Accounts[j].Reason != "" })
 					if p.Eligible == 1 {
 						for i := range p.Accounts {
 							if p.Accounts[i].Reason == "" {
@@ -264,6 +293,7 @@ func (s *Server) handleDemoClaimPage(w http.ResponseWriter, r *http.Request) {
 					if resume && selection.Create && len(accounts) == 0 {
 						p.AutoSubmit = p.CanClaim
 					}
+					p.Searchable = p.Single == nil && len(p.Accounts) > demoClaimSearchFrom
 					if len(accounts) > 0 && p.Eligible == 0 {
 						p.State, p.CanClaim = "no_accounts", false
 					}
@@ -617,8 +647,7 @@ func demoClaimBrowserCopy() map[string]string {
 		"codeHeading": demoClaimUX16, "codeWorking": demoClaimUX20, "codeRecovery": demoClaimUX21, "changeAddress": demoClaimUX22,
 		"accountsHeading": demoClaimUX24, "accountsLabel": demoClaimUX26, "selectWorking": demoClaimUX34,
 		"copyingDetail": demoClaimUX38, "startingDetail": demoClaimUX40,
-		"completeDetail": demoClaimUX44, "open": demoClaimUX45,
-		"keepGoing": demoClaimUX47, "agentHeading": demoClaimUX48, "agentDetail": demoClaimUX49,
+		"completeDetail": demoClaimUX44, "keepGoing": demoClaimUX47, "agentHeading": demoClaimUX48, "agentDetail": demoClaimUX49,
 		"cliHeading": demoClaimUX52, "failureHeading": demoClaimUX61,
 		"expiredHeading": demoClaimUX72, "newDemo": demoClaimUX74, "newDemoLine": demoClaimUX75,
 		"keptHeading": demoClaimUX77, "consoleSignin": demoClaimUX80, "opening": demoClaimOpening,
@@ -663,6 +692,20 @@ func demoClaimBrowserCopy() map[string]string {
 		"disabled":            demoClaimUnavailable,
 		"footerTerms":         demoClaimFooterTerms,
 		"footerAbuse":         demoClaimFooterAbuse,
+		"searchLabel":         demoClaimSearchLabel,
+		"searchEmpty":         demoClaimSearchEmpty,
+		"progressLabel":       demoClaimProgressLabel,
+		"elapsed":             demoClaimElapsed,
+		"stuckHeading":        demoClaimStuckHeading,
+		"stuckDetail":         demoClaimStuckDetail,
+		"stuckAction":         demoClaimStuckAction,
+		"finishingHeading":    demoClaimFinishingHeading,
+		"finishingDetail":     demoClaimFinishingDetail,
+		"openConsole":         demoClaimOpenConsole,
+		"opensNewTab":         demoClaimOpensNewTab,
+		// Rotating lines travel as one attribute each, a line per hint.
+		"hintsCopying":  strings.Join(demoClaimHintsCopying, "\n"),
+		"hintsStarting": strings.Join(demoClaimHintsStarting, "\n"),
 	}
 }
 
@@ -703,14 +746,73 @@ func (s *Server) continueDemoClaimKeymail(w http.ResponseWriter, r *http.Request
 	s.continueKeymailSignin(w, r, flow, "/demo/claim")
 }
 
+// demoClaimConsoleURL is the claimed app's console page, only when the
+// current session can open it: the signed-in person is a member (any role,
+// as the console's app pages ask) of the destination account and the app
+// exists there. The claim's status cookie shows progress and the live
+// address; it never establishes console access.
+func (s *Server) demoClaimConsoleURL(address string, acct *Account, app string) string {
+	if address == "" || acct == nil {
+		return ""
+	}
+	if role, err := s.store.Role(acct.ID, address); err != nil || role == "" {
+		return ""
+	}
+	if has, err := s.store.HasAppIn(acct.ID, app); err != nil || !has {
+		return ""
+	}
+	return "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app)
+}
+
+// demoClaimSearchFrom is the list length above which the picker offers a
+// search box: past it the list no longer fits a phone screen.
+const demoClaimSearchFrom = 6
+
 // Room is a GET-only hint. Reservation still checks under its account lock.
+// Reason is the status chip of an account that cannot take the demo (empty
+// when it can); Room is the chip of one that can, when it was counted.
+// Status and StatusClass are the chip the row shows, Note a short muted line
+// for an ineligible row, and Usage the running count, never the "unlimited"
+// sentinel.
 type demoClaimAccountChoice struct {
 	Sqid, Name, Plan, Room, Reason, Button string
-	Slots                                  []bool
+	Status, StatusClass, Note, Usage       string
 	Used, Limit                            int
 }
 
+// demoClaimUsageText is the row's running figure: "3 of 5 running" under a
+// cap, "17 running" when the plan has none (sponsorMost, as the billing page
+// treats it). A zero limit (not counted) shows nothing.
+func demoClaimUsageText(used, limit int) string {
+	switch {
+	case limit <= 0:
+		return ""
+	case int64(limit) >= sponsorMost:
+		return fmt.Sprintf(demoClaimUsage, used)
+	default:
+		return fmt.Sprintf(demoClaimUsageOf, used, limit)
+	}
+}
+
 func (s *Server) demoClaimAccountView(ctx context.Context, a Account, count bool) demoClaimAccountChoice {
+	c := s.demoClaimAccountCount(ctx, a, count)
+	c.Usage = demoClaimUsageText(c.Used, c.Limit)
+	switch {
+	case c.Reason == demoClaimRoleDenied:
+		// The plan does not matter to someone who cannot add apps.
+		c.Plan = ""
+		c.Status, c.StatusClass, c.Note = c.Reason, "chip-env", demoClaimRoleDeniedNote
+	case c.Reason == demoClaimNoRoom:
+		c.Status, c.StatusClass, c.Note = c.Reason, "chip-stale", demoClaimNoRoomNote
+	case c.Reason != "":
+		c.Status, c.StatusClass = c.Reason, "chip-stale"
+	case c.Room != "":
+		c.Status, c.StatusClass = c.Room, "chip-health-ok"
+	}
+	return c
+}
+
+func (s *Server) demoClaimAccountCount(ctx context.Context, a Account, count bool) demoClaimAccountChoice {
 	c := demoClaimAccountChoice{Sqid: a.Sqid, Name: a.Name, Button: fmt.Sprintf(demoClaimKeepIn, a.Name)}
 	if !demoClaimCanCreate(a) {
 		c.Reason = demoClaimRoleDenied
@@ -722,7 +824,7 @@ func (s *Server) demoClaimAccountView(ctx context.Context, a Account, count bool
 			if row != nil {
 				name = row.Plan
 			}
-			c.Plan = fmt.Sprintf(demoClaimPlan, planLabel(name))
+			c.Plan = planLabel(name)
 		}
 	}
 	if !count || c.Reason != "" || ctx.Err() != nil {
@@ -737,17 +839,11 @@ func (s *Server) demoClaimAccountView(ctx context.Context, a Account, count bool
 		return c
 	}
 	c.Used, c.Limit = n, limits.RunningThings
-	// Keep the drawing bounded for large plans; the numeric ratio stays exact.
-	if c.Limit <= 100 {
-		for i := 0; i < c.Limit; i++ {
-			c.Slots = append(c.Slots, i < n)
-		}
-	}
 	switch {
 	case n >= limits.RunningThings:
-		c.Reason = fmt.Sprintf(demoClaimFull, n, limits.RunningThings)
+		c.Reason = demoClaimFull
 	case n+2 > limits.RunningThings:
-		c.Reason = fmt.Sprintf(demoClaimNoRoom, n, limits.RunningThings)
+		c.Reason = demoClaimNoRoom
 	default:
 		c.Room = demoClaimHasRoom
 	}

@@ -38,6 +38,12 @@ func (s *Server) handleDemoClaimBrowserStatus(w http.ResponseWriter, r *http.Req
 	}
 	state, step := demoClaimProgressStep(op.Phase)
 	body := map[string]any{"state": state, "step": step}
+	// Past the commit the claim cannot be rolled back (demo_claim_transfer.go
+	// refuses an abort after it), and finishing may run past the deadline, so
+	// the page must not judge it by the rollback deadline.
+	if state == "claiming" {
+		body["committed"] = op.Phase == "committed"
+	}
 	if state == "claimed" {
 		body["url"] = "https://" + op.Target.Host
 	}

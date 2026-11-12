@@ -51,11 +51,11 @@ async function key(key, code, number) {
   await call('Input.dispatchKeyEvent', {type:'keyUp', key, code, windowsVirtualKeyCode:number});
 }
 async function capture(state) {
-  await captureClaim(call, evaluate, screenshots, state);
+  await captureClaim(call, evaluate, screenshots, state, [360, 1280]);
   await captureClaim(call, evaluate, '', state, [1100]);
   assert.equal(security.length, 0, JSON.stringify(security));
 }
-const timer = setTimeout(() => { chrome.kill('SIGKILL'); process.exitCode = 1; }, 115000);
+const timer = setTimeout(() => { chrome.kill('SIGKILL'); process.exitCode = 1; }, 175000);
 try {
   const created = await call('Target.createTarget', {url:'about:blank'}, false);
   session = (await call('Target.attachToTarget', {targetId:created.targetId, flatten:true}, false)).sessionId;
@@ -74,10 +74,12 @@ try {
     window.addEventListener('submit', event => {
       const form = event.target;
       if (form.getAttribute('action') !== '/demo/claim/select') return;
+      // A manual choice submits from the visible list with its button
+      // disabled; a resumed one from the progress view, with no list at all.
       claimSubmitted(JSON.stringify({
-        disabled:form.querySelector('button[type=submit]').disabled,
-        visible:form.getBoundingClientRect().height > 0,
-        auto:!document.getElementById('claim-resuming').hidden,
+        disabled:form.querySelector('button[type=submit]')?.disabled ?? null,
+        list:!!document.querySelector('#claim input[type=radio]'),
+        auto:!!document.querySelector('#claim-progress[data-pending]'),
         account:new FormData(form).get('accountId')
       }));
     });
@@ -96,7 +98,7 @@ try {
   await capture('one');
   await call('Page.navigate',{url:single.target+'/demo/claim?long=1'});
   await until('document.readyState === "complete" && document.querySelectorAll(".claim-card").length === 2');
-  assert.equal(await evaluate('document.querySelector(".claim-card strong").textContent.length > 100'), true);
+  assert.equal(await evaluate('document.querySelector(".claim-card .claim-row-name").textContent.length > 100'), true);
   assert.equal(await evaluate('document.querySelector(".claim-address .claim-old").textContent.length > 100'), true);
   await evaluate('document.querySelector(".claim-card input").click()');
   await capture('long-name');
@@ -108,9 +110,46 @@ try {
   await until('document.readyState === "complete" && document.querySelectorAll(".claim-card").length === 2');
   const capacityCards = await evaluate('Array.from(document.querySelectorAll(".claim-card"), card => ({text:card.innerText,disabled:card.querySelector("input").disabled}))');
   assert(capacityCards.every(card=>card.disabled));
-  assert(capacityCards.some(card=>card.text.includes('Full: 3 of 3 apps and instances in use')));
-  assert(capacityCards.some(card=>card.text.includes('Not enough room: 2 of 3 apps and instances in use. This demo needs room for one app and its instance.')));
+  assert(capacityCards.some(card=>card.text.includes('Full') && card.text.includes('3 of 3 running')));
+  assert(capacityCards.some(card=>card.text.includes('No room') && card.text.includes('2 of 3 running') && card.text.includes('Needs room for an app and its instance.')));
   await capture('capacity');
+  // The thirty-account picker: one line per account, no sentinel, no meter,
+  // the accounts that can take it first, and a search box that filters.
+  await call('Network.setCookies', {cookies:[
+    {name:'carlos_console_session',value:single.pickerSession,url:single.pickerTarget,path:'/',httpOnly:true,sameSite:'Lax'},
+    {name:'carlos_demo_claim_flow',value:single.pickerCookie,url:single.pickerTarget,path:'/demo/claim',httpOnly:true,secure:true,sameSite:'Lax'}
+  ]});
+  await call('Page.navigate',{url:single.pickerTarget+'/demo/claim'});
+  await until('document.readyState === "complete" && document.querySelectorAll(".claim-card").length === 30');
+  assert.equal(await evaluate('document.body.innerText.includes("2305843009213693951") || !!document.querySelector("meter")'), false, 'sentinel or meter shown');
+  assert.equal(await evaluate('document.querySelector(".claim-search").hidden'), false, 'script did not reveal the search box');
+  assert.deepEqual(await evaluate('(() => { const d = Array.from(document.querySelectorAll(".claim-card input"), i => i.disabled); return d.indexOf(true) === -1 || d.slice(d.indexOf(true)).every(Boolean); })()'), true, 'eligible rows must come first');
+  assert.equal(await evaluate('Array.from(document.querySelectorAll(".claim-card")).some(c => c.innerText.includes("17 running") && c.innerText.includes("Has room"))'), true, 'sponsored row');
+  assert.equal(await evaluate('Array.from(document.querySelectorAll(".claim-card")).some(c => c.innerText.includes("View only") && c.innerText.includes("Ask an owner"))'), true, 'viewer row');
+  // A row is one line at desktop width: its height is a single line plus padding.
+  await call('Emulation.setDeviceMetricsOverride', {width:1280, height:900, deviceScaleFactor:1, mobile:false});
+  assert.equal(await evaluate('Array.from(document.querySelectorAll(".claim-card:has(input:not(:disabled))")).every(c => c.getBoundingClientRect().height < 56)'), true, 'eligible rows wrap at desktop width');
+  await captureClaim(call, evaluate, screenshots, 'picker-30', [360, 1280]);
+  await evaluate('document.querySelector(".claim-card input:not(:disabled)").click()');
+  const pickedLabel = await evaluate('document.querySelector("#claim button[type=submit]").textContent');
+  await evaluate('document.getElementById("claim-search").focus()');
+  for (const ch of 'TEAM-2') await call('Input.insertText', {text:ch});
+  await until('Array.from(document.querySelectorAll(".claim-card")).filter(c => !c.hidden).length === 10');
+  assert.equal(await evaluate('Array.from(document.querySelectorAll(".claim-card")).filter(c => !c.hidden).every(c => c.querySelector(".claim-row-name").textContent.startsWith("team-2"))'), true);
+  assert.equal(await evaluate('document.querySelector(".claim-card input:checked")?.closest("label").hidden'), true, 'test needs the chosen row filtered out');
+  assert.equal(await evaluate('document.querySelector("#claim button[type=submit]").textContent'), pickedLabel, 'filtering changed the choice');
+  const submissionsBefore = submissions.length;
+  await key('Enter', 'Enter', 13);
+  await new Promise(r => setTimeout(r, 300));
+  assert.equal(submissions.length, submissionsBefore, 'Enter in the search box submitted the form');
+  assert.equal(await evaluate('location.pathname + location.search'), '/demo/claim');
+  await captureClaim(call, evaluate, screenshots, 'picker-search', [360, 1280]);
+  for (const ch of 'zz') await call('Input.insertText', {text:ch});
+  await until('document.getElementById("claim-search-empty").hidden === false');
+  assert.equal(await evaluate('document.querySelectorAll(".claim-card:not([hidden])").length'), 0);
+  assert.equal(await evaluate('!!document.querySelector(".claim-card input:checked")'), true, 'a filtered-out choice was cleared');
+  await captureClaim(call, evaluate, screenshots, 'picker-empty', [360]);
+  process.stdout.write('picker: thirty rows, eligible first, search filters, Enter stays put\n');
   await call('Network.setCookies', {cookies:[
     {name:'carlos_console_session',value:sessionToken,url:target,path:'/',httpOnly:true,sameSite:'Lax'},
     {name:'carlos_demo_claim_flow',value:flowCookie,url:target,path:'/demo/claim',httpOnly:true,secure:true,sameSite:'Lax'}
@@ -147,8 +186,10 @@ try {
   await evaluate(`document.querySelector('input[value='+${JSON.stringify(account)}+']').click()`);
   assert.equal(await evaluate('document.querySelectorAll("script").length'),1);
   assert.equal(await evaluate('document.querySelector("#claim button[type=submit]").textContent'), 'Keep in Personal projects');
-  assert.equal(await evaluate('Array.from(document.querySelectorAll(".claim-card:has(input:not(:disabled))")).every(card => card.innerText.includes("Has room") && !card.innerText.includes("apps and instances"))'),true);
-  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".claim-card:has(input:disabled) .claim-detail")).map(el => el.textContent)'),['Free plan', 'You can view this account but not add apps. Ask one of its owners.']);
+  assert.equal(await evaluate('Array.from(document.querySelectorAll(".claim-card:has(input:not(:disabled))")).every(card => card.innerText.includes("Has room") && card.innerText.includes(" running"))'),true);
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".claim-card:has(input:disabled) .chip, .claim-card:has(input:disabled) .claim-row-note")).map(el => el.textContent)'),['View only', 'Ask an owner to add apps.']);
+  assert.equal(await evaluate('document.querySelector(".claim-card:last-of-type input").disabled'),true,'the view-only account must sort last');
+  assert.equal(await evaluate('!!document.querySelector(".claim-search")'),false,'three accounts need no search box');
   await capture('many');
   await evaluate(`const form = document.querySelector('form[action="/demo/claim/select"]'); form.addEventListener('submit', event => event.preventDefault(), {once:true}); form.requestSubmit(); document.querySelector('#claim input[type=radio]:not(:disabled)').click()`);
   assert.equal(await evaluate('document.querySelector("#claim button[type=submit]").disabled'),true,'radio change re-enabled submitted button');
@@ -162,9 +203,9 @@ try {
   assert.equal(await evaluate('location.hash'),'');
   assert.equal(security.length,0,JSON.stringify(security));
   assert.deepEqual(submissions, [
-    {disabled:true,visible:true,auto:false,account},
-    {disabled:true,visible:true,auto:true,account}
-  ],'manual and automatic submissions must disable the button, retain the form and preserve the selected account');
+    {disabled:true,list:true,auto:false,account},
+    {disabled:null,list:false,auto:true,account}
+  ],'a manual choice disables its button; a resumed one posts the same account from the progress view, with no list painted');
   process.stdout.write('after: keyboard choice, redirect, callback, JS auto-submit; no CSP violations\n');
   await until('document.querySelector("li[aria-current=step]")?.dataset.step === "2"');
   assert.equal(await evaluate('document.getElementById("claim-status").textContent'),'Starting your app');
@@ -180,7 +221,11 @@ try {
   assert.equal(await evaluate('window.liveWrites'),0,'unchanged poll rewrote live region');
   await until('document.getElementById("claim").dataset.state === "claimed"');
   await capture('done');
-  assert.equal(await evaluate('document.querySelector(".claim-result a").textContent'),'Open your app');
+  assert.equal(await evaluate('document.querySelector(".claim-result .claim-console").textContent'),'Open in the console');
+  assert.equal(await evaluate('document.querySelector(".claim-result .claim-console").pathname.startsWith('+JSON.stringify('/a/'+account+'/apps/')+')'),true,'console link must name the claimed account');
+  assert.equal(await evaluate('document.querySelector(".claim-result .claim-open").target'),'_blank');
+  assert.equal(await evaluate('new URL(document.querySelector(".claim-result .claim-open").href).origin === document.querySelector(".claim-result .claim-open-address").textContent'),true);
+  assert.equal(await evaluate('document.querySelector(".claim-result .claim-open svg").getAttribute("aria-hidden")'),'true');
   assert.equal(await evaluate('document.querySelector("#claim h1").textContent.endsWith(" is yours")'),true);
   assert.equal(await evaluate('document.querySelector(".claim-command").open'),false);
   await evaluate('document.querySelector(".claim-command").open = true');
@@ -250,6 +295,55 @@ try {
   assert.equal(await evaluate('document.getElementById("claim-status").textContent'),'Keeping your demo in the account you chose…');
   assert.equal(await evaluate('document.querySelectorAll("[aria-current=step]").length'),0);
   process.stdout.write('fallback: stopped after three failures, retained no-script reload, stopped on abort; no CSP violations\n');
+  // A long "Starting your app": the bar sits inside the step's band and
+  // never goes back, and the step's detail rotates through reassurance.
+  await call('Page.navigate',{url:target+'/demo/claim?testProgress=starting'});
+  await until('document.querySelector("li[aria-current=step]")?.dataset.step === "2"');
+  const original = await evaluate('document.querySelector("li[aria-current=step] .claim-step-detail").textContent');
+  const bar = 'Number(document.querySelector(".claim-bar").getAttribute("aria-valuenow"))';
+  const first = await evaluate(bar);
+  assert(first >= 55 && first < 100, 'bar outside the starting band: '+first);
+  await until('document.querySelector("li[aria-current=step] .claim-step-detail").textContent !== '+JSON.stringify(original));
+  const later = await evaluate(bar);
+  assert(later >= first && later < 100, 'bar went back or finished early: '+first+' then '+later);
+  assert.equal(await evaluate('document.getElementById("claim-elapsed").hidden'),true,'elapsed shown before 30 s');
+  assert.equal(await evaluate('document.getElementById("claim-stuck").hidden'),true,'stuck before the deadline');
+  await capture('starting-hint');
+  // Past the server's deadline plus grace, still reporting progress: stuck.
+  await call('Page.navigate',{url:target+'/demo/claim?testProgress=stuck'});
+  await until('!!document.getElementById("claim-progress")');
+  assert.equal(await evaluate('document.getElementById("claim-stuck").hidden'),true,'stuck before polling');
+  await until('document.getElementById("claim-stuck")?.hidden === false');
+  assert.equal(await evaluate('document.getElementById("claim-stuck").getAttribute("role")'),'alert');
+  assert.equal(await evaluate('document.querySelector("#claim-stuck a").getAttribute("href")'),'/demo/claim');
+  assert.equal(await evaluate('document.querySelectorAll("#claim-stuck a").length'),1,'only the really-long case offers Check again');
+  assert.equal(await evaluate('document.getElementById("claim-progress").hasAttribute("data-stuck")'),true);
+  assert.equal(await evaluate('document.querySelector("li[aria-current=step] .claim-step-detail").textContent'),original,'stuck page still rotates reassurance');
+  await capture('stuck');
+  assert.equal(security.length,0,JSON.stringify(security));
+  process.stdout.write('reassurance: bar in band and monotonic, hints rotate, stuck after the deadline\n');
+  // Past the irreversible commit the rollback deadline does not apply: an
+  // overdue committed claim says it is the person's and still finishing,
+  // never that it will be undone.
+  await call('Page.navigate',{url:target+'/demo/claim?testProgress=committed'});
+  await until('!!document.getElementById("claim-progress")?.dataset.committedFor');
+  const committedPolls = statusRequests;
+  await until('document.getElementById("claim-finishing")?.hidden === false');
+  assert(statusRequests >= committedPolls + 2, 'finishing shown before two polls');
+  assert.equal(await evaluate('document.getElementById("claim-stuck").hidden'),true,'committed claim shown the rollback box');
+  assert.equal(await evaluate('document.getElementById("claim-progress").hasAttribute("data-stuck")'),false);
+  assert.equal(await evaluate('document.getElementById("claim-finishing").innerText.includes("undone")'),false);
+  assert.equal(await evaluate('document.getElementById("claim-finishing").getAttribute("role")'),'status');
+  // The page re-checks by itself; a finishing claim offers nothing to press.
+  assert.equal(await evaluate('document.querySelectorAll("#claim-finishing a, #claim-finishing button").length'),0,'finishing box has an action');
+  const finishingPolls = statusRequests;
+  for (let i=0; i<120 && statusRequests === finishingPolls; i++) await new Promise(r=>setTimeout(r,100));
+  assert(statusRequests > finishingPolls, 'finishing box stopped checking');
+  assert(await evaluate(bar) >= 90, 'committed bar below its band');
+  await capture('committed-finishing');
+  assert.equal(await evaluate('document.getElementById("claim-stuck").hidden'),true,'rollback box appeared later');
+  assert.equal(security.length,0,JSON.stringify(security));
+  process.stdout.write('committed: no rollback promise past the commit; finishing message instead\n');
 } finally {
   clearTimeout(timer);
   const closed = new Promise(resolve => chrome.once('exit',resolve));

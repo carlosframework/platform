@@ -29,6 +29,9 @@
   const working = [];
   addEventListener("pageshow", event => {
     if (!event.persisted) return;
+    // Back to a resumed choice's first paint: it was posted already and is
+    // never posted again; read the claim's real state instead.
+    if (document.querySelector("#claim-progress[data-pending]")) { location.replace("/demo/claim"); return; }
     submitted = false;
     for (const [button, label] of working) {
       button.disabled = false;
@@ -83,6 +86,25 @@
       button.textContent = selected ? selected.dataset.button : button.dataset.neutral;
     };
     if (radios.length) { choice.addEventListener("change", update); update(); }
+    // The filter only hides rows: a checked radio stays checked out of view,
+    // and the search field has no name, so it is never posted.
+    const search = document.getElementById("claim-search");
+    if (search) {
+      const rows = [...choice.querySelectorAll("#claim-accounts .claim-card")];
+      const empty = document.getElementById("claim-search-empty");
+      search.parentElement.hidden = false;
+      search.addEventListener("keydown", event => { if (event.key === "Enter") event.preventDefault(); });
+      search.addEventListener("input", () => {
+        const query = search.value.trim().toLocaleLowerCase();
+        let shown = 0;
+        for (const row of rows) {
+          const name = row.querySelector(".claim-row-name").textContent.toLocaleLowerCase();
+          row.hidden = query !== "" && !name.includes(query);
+          if (!row.hidden) shown++;
+        }
+        empty.hidden = shown > 0;
+      });
+    }
   }
   const clock = claim.querySelector("time[datetime]");
   if (clock) {
@@ -130,8 +152,98 @@
     let stage = Number(progress.dataset.stage), since = performance.now(), failures = 0;
     const setStatus = text => { if (status.textContent !== text) status.textContent = text; };
     const hold = async () => { await wait(Math.max(0, minimum - (performance.now() - since))); };
+
+    // Reassurance while the server works. The bar is honest: each stage owns
+    // a band ending at the next stage's mark, and within it the bar eases
+    // toward that mark over the stage's usual time without reaching it. It
+    // never moves back. The server's stage is the only thing that crosses a mark.
+    const opened = performance.now();
+    const fill = progress.querySelector(".claim-bar i");
+    const elapsed = document.getElementById("claim-elapsed");
+    const stuck = document.getElementById("claim-stuck");
+    const calm = matchMedia("(prefers-reduced-motion: reduce)");
+    const marks = [0, 0.1, 0.55, 1];
+    const pace = [5000, 15000, 30000];
+    let entered = opened, shown = marks[Math.min(stage, 3)], rotation = 0, claimingPolls = 0, timers = [];
+    // Stuck: the server undoes an unfinished claim at its deadline (5 minutes
+    // after the account was chosen) and then reports "stopping". A claim
+    // that, on two polls, still reports progress 90 s after that deadline is
+    // stuck. With no deadline to read, 6.5 minutes without a stage change is
+    // (the 5-minute deadline plus the same 90 s).
+    const deadline = progress.dataset.deadlineIn === undefined ? NaN : opened + Number(progress.dataset.deadlineIn) * 1000;
+    // Committed: past the irreversible commit nothing is undone and the
+    // deadline no longer applies; the server finishes on its own retries,
+    // which back off up to minutes apart. Two minutes after the commit the
+    // page says so (the app is theirs, still finishing), never "undone".
+    const finishing = document.getElementById("claim-finishing");
+    const committedFor = progress.dataset.committedFor;
+    let committedAt = committedFor === undefined ? NaN : opened - Number(committedFor) * 1000;
+    const committed = () => Number.isFinite(committedAt);
+    const isStuck = () => {
+      if (committed()) return false;
+      return Number.isFinite(deadline)
+        ? claimingPolls >= 2 && performance.now() > deadline + 90000
+        : performance.now() - entered > 390000;
+    };
+    const isSlowFinish = () => committed() && claimingPolls >= 2 && performance.now() - committedAt > 120000;
+    const draw = () => {
+      if (fill) {
+        let value = 1;
+        if (committed() && stage === 2) {
+          // Verified and committed: only the last steps remain.
+          value = 0.9 + 0.1 * 0.97 * (1 - Math.exp(-(performance.now() - Math.max(committedAt, entered)) / 10000));
+        } else if (stage < 3) {
+          const from = marks[stage], to = marks[stage + 1];
+          value = from + (to - from) * 0.97 * (1 - Math.exp(-(performance.now() - entered) / pace[stage]));
+        }
+        shown = Math.max(shown, value);
+        fill.style.transform = `scaleX(${Math.max(shown, 0.03)})`;
+        fill.parentElement.setAttribute("aria-valuenow", String(Math.round(shown * 100)));
+      }
+      const seconds = Math.floor((performance.now() - opened) / 1000);
+      if (elapsed && seconds >= 30) {
+        elapsed.textContent = elapsed.dataset.template.replace("{elapsed}", seconds >= 60 ? `${Math.floor(seconds / 60)} min ${seconds % 60} s` : `${seconds} s`);
+        elapsed.hidden = false;
+      }
+    };
+    const restoreDetails = () => {
+      rotation = 0;
+      for (const detail of progress.querySelectorAll(".claim-step-detail[data-original]")) {
+        detail.textContent = detail.dataset.original;
+        detail.classList.remove("is-swapping");
+      }
+    };
+    const rotate = () => {
+      const step = progress.querySelector('[aria-current="step"][data-hints]');
+      const detail = step?.querySelector(".claim-step-detail");
+      // Once stuck, the page stops saying it is still working; once
+      // committed, the starting hints (placing, checking) are already done.
+      if (!detail || progress.dataset.stuck !== undefined || committed()) return;
+      if (detail.dataset.original === undefined) detail.dataset.original = detail.textContent;
+      const lines = [detail.dataset.original, ...step.dataset.hints.split("\n").filter(Boolean)];
+      rotation = (rotation + 1) % lines.length;
+      const swap = () => { detail.textContent = lines[rotation]; detail.classList.remove("is-swapping"); };
+      if (calm.matches) swap();
+      else { detail.classList.add("is-swapping"); setTimeout(swap, 200); }
+    };
+    // Stop the reassurance when the claim ends either way.
+    const settle = () => {
+      for (const timer of timers) clearInterval(timer);
+      timers = [];
+      restoreDetails();
+      stuck.hidden = true;
+      finishing.hidden = true;
+      delete progress.dataset.stuck;
+    };
+    draw();
+    timers.push(setInterval(draw, 500), setInterval(rotate, 4500));
+
     const setStage = async n => {
       stage = n;
+      entered = performance.now();
+      shown = Math.max(shown, marks[Math.min(n, 3)]);
+      restoreDetails();
+      draw();
       progress.dataset.stage = String(n);
       for (const step of progress.querySelectorAll("[data-step]")) {
         const k = Number(step.dataset.step);
@@ -164,10 +276,14 @@
       const url = new URL(result.url);
       if (url.protocol !== "https:" || url.username || url.password) throw new Error();
       const finished = document.getElementById("claim-finished");
-      for (const link of claim.querySelectorAll("a.claim-new, .claim-open")) link.href = url.href;
+      // The fresh page carries the console link, which only it can name.
+      const actions = page.querySelector(".claim-result");
+      if (actions) claim.querySelector(".claim-result")?.replaceWith(document.importNode(actions, true));
+      for (const link of claim.querySelectorAll(".claim-open")) link.href = url.href;
+      for (const text of claim.querySelectorAll(".claim-open-address")) text.textContent = url.origin;
       const address = claim.querySelector(".claim-address .claim-new");
       if (address) address.textContent = url.host;
-      claim.querySelector(".claim-result-address").textContent = url.href;
+      settle();
       heading.textContent = claim.dataset.completeHeading;
       claim.dataset.state = "claimed";
       claim.querySelector(".claim-ticket")?.classList.add("is-settled");
@@ -176,7 +292,7 @@
       progress.hidden = true;
       setTimeout(() => claim.classList.remove("is-celebrating"), 1500);
     };
-    reload.hidden = true;
+    if (reload) reload.hidden = true;
     const poll = async () => {
       try {
         const response = await fetch("/demo/claim/status", {
@@ -187,9 +303,13 @@
         const result = await response.json();
         if (!((result.state === "claiming" && [0, 1, 2].includes(result.step)) ||
               (["stopping", "aborted"].includes(result.state) && result.step === 0) ||
-              (result.state === "claimed" && result.step === 3))) throw new Error();
+              (result.state === "claimed" && result.step === 3)) ||
+            (result.committed !== undefined && typeof result.committed !== "boolean")) throw new Error();
         if (result.state === "stopping" || result.state === "aborted") {
           await hold();
+          settle();
+          progress.querySelector(".claim-bar")?.remove();
+          elapsed?.remove();
           const failed = progress.querySelector('[aria-current="step"]');
           if (failed) { failed.classList.add("is-failed"); failed.removeAttribute("aria-current"); }
           progress.dataset.stage = "0";
@@ -200,20 +320,34 @@
         } else {
           await advance(result.step);
           if (result.state === "claimed") { await hold(); await finish(result); return; }
+          claimingPolls++;
+          // The commit is the one-way boundary: from here the rollback
+          // promise is false, so its stuck box goes for good.
+          if (result.committed === true && !committed()) {
+            committedAt = performance.now();
+            stuck.hidden = true;
+            delete progress.dataset.stuck;
+            restoreDetails();
+          }
+          if (isStuck() && stuck.hidden) { stuck.hidden = false; progress.dataset.stuck = ""; restoreDetails(); }
+          if (isSlowFinish()) finishing.hidden = false;
         }
         failures = 0;
       } catch (_) {
         if (++failures >= 3) {
+          settle();
           status.classList.remove("claim-sr-only");
           setStatus(progress.dataset.pollFailed);
           reload.hidden = false;
           return;
         }
       }
-      setTimeout(poll, 3000);
+      // Once stuck, keep checking, more slowly: a late finish still lands.
+      setTimeout(poll, stuck.hidden && finishing.hidden ? 3000 : 10000);
     };
-    // The initial stage is already painted by the server.
-    paint().then(() => { since = performance.now(); setTimeout(poll, minimum); });
+    // The initial stage is already painted by the server. A selection still
+    // to be posted has no operation to poll yet: the form below posts it.
+    if (progress.dataset.pending === undefined) paint().then(() => { since = performance.now(); setTimeout(poll, minimum); });
   }
   if (!token) {
     if (claim.dataset.reveal === "true" && claim.dataset.state === "claimed") {
@@ -225,13 +359,13 @@
     }
     if (opening) opening.hidden = true;
     if (missing) missing.hidden = false;
+    // A resumed selection: the server painted the progress view first, so
+    // post the chosen account straight away. It goes through the page's one
+    // submit guard like a manual choice.
     const selection = document.querySelector("form[data-auto-submit]");
     if (selection) {
       selection.removeAttribute("data-auto-submit");
-      const status = document.getElementById("claim-resuming");
-      try {
-        if (selection.checkValidity()) { status.hidden = false; selection.requestSubmit(); }
-      } catch (_) { status.hidden = true; }
+      selection.requestSubmit();
     }
     return;
   }

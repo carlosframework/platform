@@ -83,8 +83,19 @@ func TestDemoClaimSelectStepUpRoundTrip(t *testing.T) {
 				t.Fatal("resume must consume stash without claiming")
 			}
 			w = b.request("GET", "/demo/claim", nil)
-			if !strings.Contains(w.Body.String(), `data-auto-submit`) || !strings.Contains(w.Body.String(), `value="`+a.Sqid+`" checked`) {
+			if !strings.Contains(w.Body.String(), `data-auto-submit`) || !strings.Contains(w.Body.String(), `<input type="hidden" name="accountId" value="`+a.Sqid+`">`) {
 				t.Fatalf("selected account was not resumed: %s", w.Body)
+			}
+			// The first paint of a resumed choice is the progress view: no
+			// account list flashes up before the script posts the choice.
+			body := w.Body.String()
+			for _, banned := range []string{`type="radio"`, `class="claim-card"`, demoClaimUX24, `id="claim-accounts"`, demoClaimIdentityLabel} {
+				if strings.Contains(body, banned) {
+					t.Errorf("auto-submit first paint shows the account list (%q)", banned)
+				}
+			}
+			if !strings.Contains(body, `<div id="claim-progress" data-stage="0" data-pending`) || !strings.Contains(body, `<h1 id="claim-heading" tabindex="-1">`+demoClaimPageTitle+`</h1>`) || !strings.Contains(body, "<noscript><button type=\"submit\">") {
+				t.Errorf("auto-submit first paint is not the progress view with a no-script button: %s", body)
 			}
 			if claimBrowserCount(t, s, "demo_claim_ops") != 0 {
 				t.Fatal("GET claimed")
@@ -106,6 +117,11 @@ func TestDemoClaimSelectStepUpRoundTrip(t *testing.T) {
 			w = b.request("GET", "/demo/claim", nil)
 			if !strings.Contains(w.Body.String(), demoClaimCopying) {
 				t.Fatal("no claiming state")
+			}
+			// Reload or back after the automatic post renders the claim's
+			// progress, never the resumed choice again: nothing replays it.
+			if strings.Contains(w.Body.String(), "data-auto-submit") || strings.Contains(w.Body.String(), "data-pending") {
+				t.Fatal("a reload after the automatic post would post the choice again")
 			}
 			b.post("/demo/claim/select", url.Values{"accountId": {a.Sqid}})
 			if claimBrowserCount(t, s, "demo_claim_ops") != 1 {
