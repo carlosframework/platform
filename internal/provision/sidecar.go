@@ -346,6 +346,12 @@ func GetSidecarRecord(ctx context.Context, s release.Store, acct, app, name stri
 	if err != nil {
 		return nil, err
 	}
+	return decodeSidecarAt(raw, acct, app, name)
+}
+
+// decodeSidecarAt decodes a sidecar record read from acct/app/name's key,
+// refusing one whose body names another path.
+func decodeSidecarAt(raw []byte, acct, app, name string) (*SidecarRecord, error) {
 	var rec SidecarRecord
 	if err := json.Unmarshal(raw, &rec); err != nil {
 		return nil, fmt.Errorf("provision: sidecar record %s/%s/%s: %w", acct, app, name, err)

@@ -1,0 +1,12 @@
+Reviewed `178dcfe5..445ed3be813a146dad69bc5ea86fda98a9ce6875`, census round 1 of 3. No P1, P2, or P3 findings.
+
+| Unit / envelope | Verdict | Evidence |
+|---|---|---|
+| `hibernateRun.run` | **Approve** | Root is refused before monitor reads or store access at [ops.go:449](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/mb-2a-landing/internal/ops/ops.go:449). The empty-region exception retains malformed-region refusal at [ops.go:481](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/mb-2a-landing/internal/ops/ops.go:481) and exact record-region matching at [drillidentity.go:82](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/mb-2a-landing/internal/ops/drillidentity.go:82). The ls284 boundary remains intact. |
+| `internal/ops` | **Approve** | Staging uses the configured data bucket at [hibernate_verify.go:239](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/mb-2a-landing/internal/ops/hibernate_verify.go:239), with a one-key, host-delimited listing and error refusal at [hibernate_verify.go:508](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/mb-2a-landing/internal/ops/hibernate_verify.go:508). `LastMove` comparison uses the existing record read and discards results spanning a completed move at [drillidentity.go:104](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/mb-2a-landing/internal/ops/drillidentity.go:104). No new root authority. |
+| `internal/lease` | **Approve** | `VerifyReaderAt` uses the existing restore/check/cleanup path through a wrapper whose write and deletion methods unconditionally return `ErrReadOnly`; it does not expose the v0.3 client interface. [check.go:277](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/mb-2a-landing/internal/lease/check.go:277) |
+| `internal/dbdoor` | **Approve** | `PlanListed` retains the existing planner and returns a concrete wrapper exposing only list/open methods. Cached listings are reused; object opens retain the underlying reader’s errors. [plan_from.go:172](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/mb-2a-landing/internal/dbdoor/plan_from.go:172) |
+
+Targeted tests could not start: the read-only sandbox prevented Go from creating its work directory. `GOCACHE` remained unset. No files changed, no subagents spawned, and no full suites run.
+
+**READY**

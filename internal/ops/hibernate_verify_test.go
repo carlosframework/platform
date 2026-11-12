@@ -185,11 +185,17 @@ type drillFx struct {
 	cfg     *activator.Config
 	tmp     string
 
-	mu         sync.Mutex
-	replicaFor map[string]string // prefix -> replica dir
-	onList     map[string]func() // prefix -> hook run when planning lists it
-	verifies   []uint64          // the txids verifyAt was asked for
-	localReads atomic.Int32
+	// staging is this box's data bucket as the staged-copy check reads
+	// it: a move's staged copy lands under moves/<host>/ here.
+	staging *release.DirStore
+
+	mu          sync.Mutex
+	stagingErr  error             // when set, every staged-copy listing fails with it
+	stagingList []string          // the prefixes the staged-copy check listed, in order
+	replicaFor  map[string]string // prefix -> replica dir
+	onList      map[string]func() // prefix -> hook run when planning lists it
+	verifies    []uint64          // the txids verifyAt was asked for
+	localReads  atomic.Int32
 }
 
 var (
@@ -229,7 +235,7 @@ func newDrillFx(t *testing.T, hosts ...string) *drillFx {
 	t.Helper()
 	fx := &drillFx{
 		t:          t,
-		store:      release.NewDirStore(t.TempDir()),
+		store:      newVersionedStore(t.TempDir()), // versioned, as the deployment bucket is
 		replica:    sharedReplica(t),
 		empty:      t.TempDir(),
 		clock:      &fakeClock{t: at("2026-11-12T03:00:00Z")},
@@ -237,6 +243,7 @@ func newDrillFx(t *testing.T, hosts ...string) *drillFx {
 		tmp:        t.TempDir(),
 		replicaFor: map[string]string{},
 		onList:     map[string]func(){},
+		staging:    release.NewDirStore(t.TempDir()),
 	}
 	for _, h := range hosts {
 		fx.putRecord(fxAccount, h, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), nil)
@@ -254,11 +261,17 @@ func newDrillFx(t *testing.T, hosts ...string) *drillFx {
 		}
 		return &hookReader{ReplicaReader: lsfile.NewReplicaClient(dir), hook: hook}, nil
 	})
-	swap(t, &verifyAt, func(context.Context, string, string, string, string, uint64) (uint32, error) {
+	swap(t, &verifyAt, func(context.Context, lease.ReplicaReader, string, string, uint64) (uint32, error) {
 		return 1, nil
 	})
 	swap(t, &lockState, func(context.Context, string, string, string) (bool, string, time.Time, error) {
 		return false, "", time.Time{}, nil
+	})
+	swap(t, &openStaging, func(_ context.Context, bucket, region string) (release.PageLister, error) {
+		if bucket != fx.cfg.Bucket || region != fx.cfg.Region {
+			t.Errorf("staging opened in %s/%s, want %s/%s", bucket, region, fx.cfg.Bucket, fx.cfg.Region)
+		}
+		return stagingSpy{fx: fx}, nil
 	})
 	real := localFreshness
 	swap(t, &localFreshness, func(dbPath string, counter uint32) (freshness, string) {
@@ -270,9 +283,9 @@ func newDrillFx(t *testing.T, hosts ...string) *drillFx {
 
 // stubVerify replaces the restore; it records the txid it was asked for.
 func (fx *drillFx) stubVerify(fn func(ctx context.Context, prefix, dir string, txid uint64) (uint32, error)) {
-	swap(fx.t, &verifyAt, func(ctx context.Context, bucket, prefix, region, dir string, txid uint64) (uint32, error) {
-		if bucket != fx.cfg.Bucket || region != fx.cfg.Region {
-			fx.t.Errorf("restore from %s/%s, want %s/%s", bucket, region, fx.cfg.Bucket, fx.cfg.Region)
+	swap(fx.t, &verifyAt, func(ctx context.Context, rd lease.ReplicaReader, prefix, dir string, txid uint64) (uint32, error) {
+		if rd == nil {
+			fx.t.Error("restore with no reader: it must read the planner's listing")
 		}
 		fx.mu.Lock()
 		fx.verifies = append(fx.verifies, txid)
@@ -614,6 +627,13 @@ func TestVerifyHibernatingBracket(t *testing.T) {
 		"moving": {func(fx *drillFx) {
 			fx.putRecord(fxAccount, host, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), func(r *provision.Record) {
 				r.Move = &provision.MoveState{ID: "mv_x", To: "ie", State: "requested"}
+			})
+		}, ReasonMoving},
+		// A whole move began and closed inside the test (R1b): Move was
+		// never seen, but the close left its outcome in LastMove.
+		"a move completed": {func(fx *drillFx) {
+			fx.putRecord(fxAccount, host, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), func(r *provision.Record) {
+				r.LastMove = &provision.MoveOutcome{ID: "mv_x", Outcome: "done", At: time.Date(2026, 11, 12, 3, 0, 30, 0, time.UTC)}
 			})
 		}, ReasonMoving},
 	}

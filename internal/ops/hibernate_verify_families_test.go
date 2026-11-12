@@ -228,7 +228,7 @@ func TestDrillIdentityLeavesTheDbReadRuleAlone(t *testing.T) {
 	}
 	id, code, _, err := captureDrillIdentity(context.Background(), fx.store, fxRegion,
 		HibernatingRoute{Host: "resident.example.com", Account: fxAccount, App: fxApp})
-	if err != nil || code != "" || dbverify.Identity(id) != idFor(t, "resident.example.com", fxRegion, fxCreated) {
+	if err != nil || code != "" || dbverify.Identity(id.Identity) != idFor(t, "resident.example.com", fxRegion, fxCreated) {
 		t.Fatalf("captureDrillIdentity = %+v, %q, %v", id, code, err)
 	}
 }

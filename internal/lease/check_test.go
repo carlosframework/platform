@@ -678,3 +678,82 @@ func TestVerifyClientAt(t *testing.T) {
 	}
 	assertEmptyDir(t, dir)
 }
+
+// writeTrap is a full replica client that fails the test on any write: what
+// a reader handed to VerifyReaderAt may really be underneath.
+type writeTrap struct {
+	*lsfile.ReplicaClient
+	t *testing.T
+}
+
+func (w writeTrap) WriteLTXFile(context.Context, int, ltx.TXID, ltx.TXID, io.Reader) (*ltx.FileInfo, error) {
+	w.t.Error("a verify restore wrote an LTX file")
+	return nil, errors.New("trap")
+}
+
+func (w writeTrap) DeleteLTXFiles(context.Context, []*ltx.FileInfo) error {
+	w.t.Error("a verify restore deleted LTX files")
+	return errors.New("trap")
+}
+
+func (w writeTrap) DeleteAll(context.Context) error {
+	w.t.Error("a verify restore deleted the replica")
+	return errors.New("trap")
+}
+
+// listOpen is only the read half of a replica client.
+type listOpen struct{ rd ReplicaReader }
+
+func (l listOpen) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+	return l.rd.LTXFiles(ctx, level, seek, useMetadata)
+}
+
+func (l listOpen) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+	return l.rd.OpenLTXFile(ctx, level, minTXID, maxTXID, offset, size)
+}
+
+// VerifyReaderAt is VerifyClientAt over a reader that can only list and
+// open (member backups 2a, R2): the same pinned restore, check, counter and
+// sweep, and a client handed to litestream whose writes have no body but
+// ErrReadOnly, whatever the reader is underneath.
+func TestVerifyReaderAt(t *testing.T) {
+	replica, txids := replicatedBatches(t)
+	want, _ := restoredHeader(t, replica, txids[1])
+	trap := writeTrap{ReplicaClient: lsfile.NewReplicaClient(replica), t: t}
+	dir := t.TempDir()
+	got, err := VerifyReaderAt(context.Background(), listOpen{rd: trap}, "hib/x.example.com", dir, uint64(txids[1]))
+	if err != nil || got != want {
+		t.Fatalf("VerifyReaderAt = %d, %v; want %d", got, err, want)
+	}
+	assertEmptyDir(t, dir)
+
+	// The client litestream is given refuses every write, even over a
+	// reader whose dynamic type could write, and is never a v0.3 client.
+	c := readOnlyClient{rd: trap}
+	if _, err := c.WriteLTXFile(context.Background(), 0, 1, 1, strings.NewReader("x")); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("WriteLTXFile = %v, want ErrReadOnly", err)
+	}
+	if err := c.DeleteLTXFiles(context.Background(), nil); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("DeleteLTXFiles = %v, want ErrReadOnly", err)
+	}
+	if err := c.DeleteAll(context.Background()); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("DeleteAll = %v, want ErrReadOnly", err)
+	}
+	if _, ok := any(c).(litestream.ReplicaClientV3); ok {
+		t.Fatal("the read-only client is a v0.3 client; Restore would take the v0.3 path")
+	}
+}
+
+// A planned object gone before the download reads it still reaches the
+// caller as os.ErrNotExist through the read-only client, so the drill
+// replans.
+func TestVerifyReaderAtMissingObject(t *testing.T) {
+	replica, txids := replicatedBatches(t)
+	dir := t.TempDir()
+	rd := &vanishingClient{ReplicaClient: lsfile.NewReplicaClient(replica), dir: replica}
+	_, err := VerifyReaderAt(context.Background(), rd, "hib/x.example.com", dir, uint64(txids[1]))
+	if !errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrCheckFailed) || errors.Is(err, ErrNoReplica) {
+		t.Fatalf("VerifyReaderAt with a vanished object = %v, want os.ErrNotExist", err)
+	}
+	assertEmptyDir(t, dir)
+}

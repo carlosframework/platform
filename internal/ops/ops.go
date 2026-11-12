@@ -407,7 +407,7 @@ type hibernateRun struct {
 	Root         bool
 	Cfg          *activator.Config
 	OpenStore    func(context.Context) (release.Store, error)
-	Region       string // CARLOS_REGION: the region an instance's record must name
+	Region       string // CARLOS_REGION: the region an instance's record must name; "" on a home-region box
 	DataDir      string
 	RegPath      string
 	TmpDir       string
@@ -474,8 +474,11 @@ func (r hibernateRun) run(ctx context.Context) int {
 		return 1
 	}
 	// A fleet box's region is its placement (fleet/<name>), which its
-	// records name too.
-	if _, fleet := registry.FleetPlacement(r.Region); !dbreads.ValidRegion(r.Region) && !fleet {
+	// records name too. A home-region box has no CARLOS_REGION, and its
+	// instances' records carry region "": an empty region is the home
+	// region, which the bracket matches exactly (R3). Anything else that
+	// is not a region still refuses.
+	if _, fleet := registry.FleetPlacement(r.Region); r.Region != "" && !dbreads.ValidRegion(r.Region) && !fleet {
 		r.Logf("hibernate-verify: NOT RUN: CARLOS_REGION %q is not a region, so no verdict could be bound to an instance", r.Region)
 		return 1
 	}

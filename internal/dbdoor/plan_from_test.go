@@ -16,6 +16,7 @@ import (
 	"github.com/superfly/ltx"
 
 	"github.com/carlosframework/platform/internal/dbdoor/dbdoortest"
+	"github.com/carlosframework/platform/internal/lease"
 )
 
 // metaSpy records every useMetadata the listing passes down: the box must
@@ -408,5 +409,47 @@ func TestPositionAndHistoryFileCap(t *testing.T) {
 	_, _, known, err := PositionAndHistory(context.Background(), rd, n-1)
 	if !errors.Is(err, ErrTooManyFiles) || known {
 		t.Fatalf("PositionAndHistory over %d files capped at %d = %v, known %v; want ErrTooManyFiles", n, n-1, err, known)
+	}
+}
+
+// PlanListed plans what PlanFrom plans and hands back the listing it
+// planned from as a reader: a restore pinned to the plan's TXID through it
+// lists nothing again (each level once in all, member backups 2a R2), and
+// the reader has no method that writes, not even by type assertion.
+func TestPlanListedRestoresThroughItsListing(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	dbdoortest.Replicate(t, dir, 3)
+	want, err := PlanFrom(context.Background(), lsfile.NewReplicaClient(dir), time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rd := &countingLists{ReplicaReader: lsfile.NewReplicaClient(dir), lists: map[int]int{}}
+	plan, listed, err := PlanListed(context.Background(), rd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(plan, want) {
+		t.Fatalf("PlanListed planned %+v, PlanFrom %+v", plan, want)
+	}
+	if _, ok := listed.(litestream.ReplicaClient); ok {
+		t.Fatal("the listed reader is a full replica client: its holder can reach write methods")
+	}
+	if _, err := lease.VerifyReaderAt(context.Background(), listed, "hib/x.example.com", t.TempDir(), plan.TXID); err != nil {
+		t.Fatalf("restore through the listing: %v", err)
+	}
+	for level := 0; level <= litestream.SnapshotLevel; level++ {
+		if n := rd.lists[level]; n != 1 {
+			t.Errorf("level %d listed %d times by the plan and the restore, want once", level, n)
+		}
+	}
+}
+
+// An empty replica is ErrNothingReplicated, with no reader.
+func TestPlanListedAnEmptyReplica(t *testing.T) {
+	t.Parallel()
+	_, listed, err := PlanListed(context.Background(), lsfile.NewReplicaClient(t.TempDir()))
+	if !errors.Is(err, ErrNothingReplicated) || listed != nil {
+		t.Fatalf("PlanListed on an empty replica = %v, %v; want ErrNothingReplicated and no reader", listed, err)
 	}
 }

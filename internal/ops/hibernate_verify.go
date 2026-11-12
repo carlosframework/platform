@@ -27,6 +27,7 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -137,8 +138,25 @@ var (
 	openReplica = func(ctx context.Context, bucket, prefix, region string) (dbdoor.ReplicaReader, error) {
 		return lease.ReadReplicaClient(ctx, bucket, prefix, region)
 	}
-	verifyAt       = lease.VerifyReplicaAt
-	lockState      = lease.LockState
+	// verifyAt restores the planned position through the planner's own
+	// listing (member backups 2a, R2): it holds a reader that can only list
+	// and open, and lists nothing the plan did not.
+	verifyAt  = lease.VerifyReaderAt
+	lockState = lease.LockState
+	// openStaging opens this box's data bucket for the staged-copy check
+	// (stagedCopy): the bucket a move stages into and the activator's
+	// first wake promotes from. Once per run.
+	openStaging = func(ctx context.Context, bucket, region string) (release.PageLister, error) {
+		st, err := lease.NewFilesStore(ctx, bucket, region)
+		if err != nil {
+			return nil, err
+		}
+		pl, ok := st.(release.PageLister)
+		if !ok {
+			return nil, errors.New("the data bucket has no bounded listing")
+		}
+		return pl, nil
+	}
 	localFreshness = hibernateFreshness
 	// publishTicker is the run's publication clock: ticks every d, and a
 	// stop.
@@ -155,7 +173,8 @@ var (
 
 // Drill is one run's settings. Cfg names the hibernate bucket; Store is the
 // deployment bucket the provision records are read from; Region is this
-// box's region, which an instance's record must name; SelfRef is this
+// box's region, which an instance's record must name exactly ("" on a
+// home-region box, whose records carry ""); SelfRef is this
 // box's reference, the owner its lease locks carry; TmpDir is the on-disk
 // scratch each restore lands in.
 //
@@ -174,6 +193,11 @@ type Drill struct {
 	Budget       time.Duration
 	Max          int
 	PublishEvery time.Duration
+
+	// staging is the data bucket the staged-copy check lists, opened once
+	// by VerifyHibernating; stagingErr is why it could not be.
+	staging    release.PageLister
+	stagingErr error
 }
 
 // VerifyHibernating restore-drills the given hosts in order and returns a
@@ -202,7 +226,8 @@ type Drill struct {
 //
 // Each host is bracketed (P-11): its record is read before planning and
 // again after the last replica byte, and any difference discards what the
-// restore found. Freshness is judged only on the box that provably holds
+// restore found. So is its move staging (R1): a staged copy waiting for
+// the first wake's promotion at either end is unverified, moving. Freshness is judged only on the box that provably holds
 // the live lease (P-14).
 func VerifyHibernating(ctx context.Context, d Drill, hosts []HibernatingRoute, now func() time.Time, publish func(map[string]dbverify.Verdict) bool) map[string]dbverify.Verdict {
 	start := now()
@@ -211,6 +236,7 @@ func VerifyHibernating(ctx context.Context, d Drill, hosts []HibernatingRoute, n
 		runCtx, cancel = context.WithTimeout(ctx, d.Budget)
 	}
 	defer cancel()
+	d.staging, d.stagingErr = openStaging(runCtx, d.Cfg.Bucket, d.Cfg.Region)
 
 	var res runResults
 	if publish != nil && d.PublishEvery > 0 {
@@ -371,7 +397,7 @@ func (d Drill) drillOne(ctx context.Context, rt HibernatingRoute, now func() tim
 		}
 		return unverified(ReasonRecordUnreadable, err.Error())
 	}
-	v.Identity = dbverify.Identity(id)
+	v.Identity = dbverify.Identity(id.Identity)
 	switch code {
 	case codeNoRecord:
 		// No record of the host's family in this region when the test
@@ -379,6 +405,18 @@ func (d Drill) drillOne(ctx context.Context, rt HibernatingRoute, now func() tim
 		// streak and leaves coverage.
 		return unverified(dbverify.ReasonNoRecord, detail)
 	case dbreads.CodeMoving:
+		return unverified(ReasonMoving, "the instance was moving when the test began")
+	}
+	// A move that has landed here and not yet been promoted by the first
+	// wake (R1): its record is at rest, but the copy the instance will wake
+	// from is the staged one, not the replica this would test. Not tested;
+	// and when the staging cannot be read, nothing is either.
+	switch staged, err := d.stagedCopy(ctx, rt.Host); {
+	case err != nil && ctx.Err() != nil:
+		return dbverify.Verdict{}, false
+	case err != nil:
+		return unverified(ReasonStorageUnavailable, err.Error())
+	case staged:
 		return unverified(ReasonMoving, "the instance was moving when the test began")
 	}
 
@@ -419,6 +457,17 @@ func (d Drill) drillOne(ctx context.Context, rt HibernatingRoute, now func() tim
 	if code != "" {
 		return unverified(bracketReason(code), "the instance changed during the test, so its result was discarded")
 	}
+	// The staging again: a move's copy that arrived during the test (a
+	// landing, or its promotion racing the restore) discards the result,
+	// so neither a stale pass nor a mixed-lineage failure can stand.
+	switch staged, err := d.stagedCopy(ctx, rt.Host); {
+	case err != nil && ctx.Err() != nil:
+		return dbverify.Verdict{}, false
+	case err != nil:
+		return unverified(ReasonStorageUnavailable, "the move staging could not be read again after the restore, so its result was discarded: "+err.Error())
+	case staged:
+		return unverified(ReasonMoving, "the instance changed during the test, so its result was discarded")
+	}
 
 	v.VerifiedAt = now().UTC()
 	switch res.kind {
@@ -445,6 +494,41 @@ func (d Drill) drillOne(ctx context.Context, rt HibernatingRoute, now func() tim
 	return v, true
 }
 
+// stagedCopy reports whether a move's staged copy of host waits under
+// moves/<host>/ in this box's data bucket (member backups 2a, R1). That is
+// what the activator's first wake trusts (promoteStagedReplica): any
+// object there, of any name, is mirrored over instances/<host>/ before
+// the restore, because staging wins over the own prefix. While one waits,
+// the replica the drill would test is not the instance's: after an offline
+// move lands it is empty, or an orphan of an earlier stay on this box that
+// restores clean. The listing asks for one key, read-only, as the
+// console's restore staging check does (hostHasStaging); the trailing
+// slash keeps app.example.co from seeing app.example.com's keys. An error
+// is returned, never read as nothing staged.
+func (d Drill) stagedCopy(ctx context.Context, host string) (bool, error) {
+	if d.stagingErr != nil {
+		return false, fmt.Errorf("move staging: %w", d.stagingErr)
+	}
+	if d.staging == nil {
+		return false, errors.New("move staging: the data bucket was not opened")
+	}
+	prefix := activator.MovesPrefix(host)
+	if host == "" || !strings.HasSuffix(prefix, "/") {
+		return false, fmt.Errorf("move staging: no staging prefix for %q", host)
+	}
+	keys, err := d.staging.ListPage(ctx, prefix, "", 1)
+	if err != nil {
+		return false, fmt.Errorf("move staging: list %s: %w", prefix, err)
+	}
+	if len(keys) == 0 {
+		return false, nil
+	}
+	if !strings.HasPrefix(keys[0], prefix) {
+		return false, fmt.Errorf("move staging: the listing of %s returned %q, outside it", prefix, keys[0])
+	}
+	return true, nil
+}
+
 // bracketReason is the verdict reason for a bracket code.
 func bracketReason(code string) string {
 	if code == dbreads.CodeMoving {
@@ -453,7 +537,8 @@ func bracketReason(code string) string {
 	return ReasonRecordChanged
 }
 
-// restore plans the newest copy and restores exactly the planned position.
+// restore plans the newest copy and restores exactly the planned position,
+// through the plan's own listing (R2), so the restore lists nothing again.
 // Compaction between the two can make that position unrestorable, or
 // remove an object the plan named before its header or contents are read
 // (os.ErrNotExist, as the S3 client reports a missing key); that is not a
@@ -471,7 +556,7 @@ func bracketReason(code string) string {
 func (d Drill) restore(ctx context.Context, prefix, dir string) restoreResult {
 	var last restoreResult
 	for attempt := 0; attempt < 2; attempt++ {
-		plan, err := d.plan(ctx, prefix)
+		plan, listed, err := d.plan(ctx, prefix)
 		switch {
 		case errors.Is(err, dbdoor.ErrNothingReplicated):
 			return restoreResult{kind: restoreNothing, err: err}
@@ -481,7 +566,7 @@ func (d Drill) restore(ctx context.Context, prefix, dir string) restoreResult {
 		case err != nil:
 			return restoreResult{kind: restoreUnavailable, err: fmt.Errorf("plan: %w", err)}
 		}
-		counter, err := verifyAt(ctx, d.Cfg.Bucket, prefix, d.Cfg.Region, dir, plan.TXID)
+		counter, err := verifyAt(ctx, listed, prefix, dir, plan.TXID)
 		switch {
 		case err == nil:
 			return restoreResult{kind: restoreClean, plan: plan, counter: counter}
@@ -536,12 +621,16 @@ func storageError(err error) bool {
 		errors.As(err, &perr) || errors.As(err, &lerr) || errors.As(err, &serr) || errors.As(err, &errno)
 }
 
-func (d Drill) plan(ctx context.Context, prefix string) (dbdoor.RestorePlan, error) {
+// plan plans the newest copy and returns the listing it planned from, the
+// only reader the restore is given: each level is listed once per attempt,
+// and a file compacted away since answers os.ErrNotExist, which plans
+// again.
+func (d Drill) plan(ctx context.Context, prefix string) (dbdoor.RestorePlan, dbdoor.ReplicaReader, error) {
 	rd, err := openReplica(ctx, d.Cfg.Bucket, prefix, d.Cfg.Region)
 	if err != nil {
-		return dbdoor.RestorePlan{}, err
+		return dbdoor.RestorePlan{}, nil, err
 	}
-	return dbdoor.PlanFrom(ctx, rd, time.Time{})
+	return dbdoor.PlanListed(ctx, rd)
 }
 
 // freshness judges whether a clean replica is still tracking its source,

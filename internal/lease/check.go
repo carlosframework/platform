@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -258,6 +259,54 @@ func VerifyClientAt(ctx context.Context, client litestream.ReplicaClient, prefix
 		return restoreRecorded(ctx, client, out, ltx.TXID(txid))
 	})
 }
+
+// ReplicaReader is the read half of a replica client: list a level and
+// open a file, nothing that writes. dbdoor.ReplicaReader is the same
+// interface; a planner's listing is one.
+type ReplicaReader interface {
+	LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error)
+	OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error)
+}
+
+// VerifyReaderAt is VerifyClientAt over a reader that can only list and
+// open (member backups 2a, R2): the nightly drill restores through the
+// listing it planned from, so it lists each level once and holds nothing
+// that can write. litestream's restore needs a full client, so it is given
+// readOnlyClient, whose three writing methods have no body but ErrReadOnly,
+// whatever rd is underneath.
+func VerifyReaderAt(ctx context.Context, rd ReplicaReader, prefix, dir string, txid uint64) (uint32, error) {
+	return VerifyClientAt(ctx, readOnlyClient{rd: rd}, prefix, dir, txid)
+}
+
+// ErrReadOnly is every write a verify restore's client is asked for.
+var ErrReadOnly = errors.New("lease: this replica client is read-only; a verify restore never writes a replica")
+
+// readOnlyClient is a litestream.ReplicaClient made of a ReplicaReader. It
+// must never implement litestream.ReplicaClientV3, or Restore would take
+// the v0.3 path.
+type readOnlyClient struct{ rd ReplicaReader }
+
+func (c readOnlyClient) Type() string               { return "carlos-verify-read-only" }
+func (c readOnlyClient) Init(context.Context) error { return nil }
+func (c readOnlyClient) SetLogger(*slog.Logger)     {}
+
+func (c readOnlyClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+	return c.rd.LTXFiles(ctx, level, seek, useMetadata)
+}
+
+func (c readOnlyClient) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+	return c.rd.OpenLTXFile(ctx, level, minTXID, maxTXID, offset, size)
+}
+
+func (c readOnlyClient) WriteLTXFile(context.Context, int, ltx.TXID, ltx.TXID, io.Reader) (*ltx.FileInfo, error) {
+	return nil, ErrReadOnly
+}
+
+func (c readOnlyClient) DeleteLTXFiles(context.Context, []*ltx.FileInfo) error { return ErrReadOnly }
+
+func (c readOnlyClient) DeleteAll(context.Context) error { return ErrReadOnly }
+
+var _ litestream.ReplicaClient = readOnlyClient{}
 
 // ErrCheckFailed marks a CheckDB error (and so a VerifyReplicaAt error)
 // that proves the copy damaged: integrity_check answered something other

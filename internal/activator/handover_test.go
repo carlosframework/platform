@@ -13,6 +13,7 @@ import (
 	"github.com/carlosframework/platform/internal/boxchoice"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/instancectl"
+	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -408,7 +409,11 @@ func TestMoveTicketsPausePoints(t *testing.T) {
 			}
 		}
 		d := s.a.MoveState(s.rt, askClient)
-		go s.stopForTest(e)
+		stopDone := make(chan struct{})
+		go func() {
+			defer close(stopDone)
+			s.stopForTest(e)
+		}()
 		<-stopping
 		ctx, cancel := context.WithCancel(t.Context())
 		r := edge.WithMoveTicket(httptest.NewRequestWithContext(ctx, http.MethodGet, "https://shop.example.com/", nil), d.Done)
@@ -434,6 +439,21 @@ func TestMoveTicketsPausePoints(t *testing.T) {
 			t.Fatal(err)
 		}
 		close(finish)
+		// The stop runs on past finish: its release writes the lock's
+		// marker. It must have finished, marker written, before this test
+		// returns and its fixture closes; otherwise the marker's PUT fails,
+		// is owed into lease's process-wide obligation store, and the next
+		// test's acquire settles it against that test's fixture (the stray
+		// PUT TestLargeManifestReleaseThenKeep saw on CI, #898).
+		<-stopDone
+		if !s.stoppedFor(e) {
+			t.Fatal("the subtest ended with its stop still running")
+		}
+		for _, o := range lease.PendingObligations() {
+			if strings.HasSuffix(o.Key, s.lockKey()) {
+				t.Fatalf("the subtest left a release marker owed for %s", o.Key)
+			}
+		}
 	})
 }
 

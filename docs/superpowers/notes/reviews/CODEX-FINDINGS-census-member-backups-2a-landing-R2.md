@@ -1,0 +1,15 @@
+Reviewed `445ed3be..1eb84b682eb44db5ab4e7ab6fea9f84ec85e9ee9`, census round 2 of 3. Round 1 had no findings to carry forward. No new P1, P2, or P3 findings.
+
+| Unit / envelope | Verdict | Evidence |
+|---|---|---|
+| `hibernateRun.run` | **Approve** | Root refusal remains before monitor reads and store access. Its body is unchanged this round. [ops.go:449](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/mb-2a-landing/internal/ops/ops.go:449) |
+| `S3Store.GetStamped` | **Approve** | Same bucket, key, request, error mapping and body read as `Get`; metadata comes from that same response. The new `legacy / accepted-legacy` disposition fits these reads. [stamped.go:57](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/mb-2a-landing/internal/release/stamped.go:57) |
+| `internal/release` | **Approve** | Dispatch adds no writes or alternate read source. Fallback retains ordinary `Get`; stamp comparison checks all three fields. [stamped.go:28](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/mb-2a-landing/internal/release/stamped.go:28) |
+| `internal/provision` | **Approve** | Both stamped getters retain existing keys and decoding checks, including instance retirement refusal. The extracted sidecar validation is unchanged; all three record-write-census entries remain read-only key sites. [record_stamped.go:18](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/mb-2a-landing/internal/provision/record_stamped.go:18), [sidecar.go:344](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/mb-2a-landing/internal/provision/sidecar.go:344), [census:1024](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/mb-2a-landing/internal/provision/plan9_b8_census_test.go:1024) |
+| `internal/ops` | **Approve** | Existing identity and move refusals remain. A changed record stamp now discards the result; record-read failures still propagate. No new root authority. [drillidentity.go:115](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/mb-2a-landing/internal/ops/drillidentity.go:115) |
+| `internal/dbdoor` | **Approve** | Code and envelope pin are unchanged from round 1. `PlanListed` still exposes only listing and opening. [plan_from.go:172](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/mb-2a-landing/internal/dbdoor/plan_from.go:172) |
+| `internal/lease` | **Approve** | Code and envelope pin are unchanged from round 1. The restore wrapper still refuses every replica write and deletion. [check.go:277](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/mb-2a-landing/internal/lease/check.go:277) |
+
+`git diff --check` passed. Targeted tests, including both censuses, could not start because the read-only sandbox prevented Go from creating its work directory. `GOCACHE` remained unset. No files changed, subagents spawned, or full suites run.
+
+**READY**

@@ -39,6 +39,36 @@ type drillRecord struct {
 	account, app, host, region string
 	created                    time.Time
 	moving                     bool
+	lastMove                   string // moveStamp of the record's LastMove
+	// stamp is the record object's stamp from the same read (ETag, and
+	// on the versioned deployment bucket its version id and time).
+	stamp release.ObjectStamp
+}
+
+// drillIdentity is what the bracket captures at its open and confirms at
+// its close: the instance's identity, which the verdict publishes, and two
+// things only the bracket sees. lastMove stamps the record's latest
+// closed move: Move is set only from a move's prepare to its close, so a
+// whole move that began and closed between the two reads (R1b) shows as a
+// new outcome in LastMove. record is the record object's stamp, which
+// changes on every write of it: a legacy move (MovesEnabled false) closes
+// through MoveComplete and writes no LastMove, and a round trip there and
+// back leaves the record's bytes, and so its ETag, as they were, but not
+// its version (Astra's review of R1b).
+type drillIdentity struct {
+	dbreads.Identity
+	lastMove string
+	record   release.ObjectStamp
+}
+
+// moveStamp is the record's latest closed move, every field of it ("" when
+// it has none): a different move, outcome or close time is a different
+// stamp.
+func moveStamp(m *provision.MoveOutcome) string {
+	if m == nil {
+		return ""
+	}
+	return fmt.Sprintf("%q %q %s %g", m.ID, m.Outcome, m.At.UTC().Format(time.RFC3339Nano), m.OfflineS)
 }
 
 // captureDrillIdentity is the opening half of the drill's bracket: the
@@ -49,23 +79,24 @@ type drillRecord struct {
 // its placement); dbreads.CodeMoving, with the identity, when the instance
 // is mid-move. detail says why for a code. err is a record that could not
 // be read or whose identity cannot be computed.
-func captureDrillIdentity(ctx context.Context, s release.Store, region string, rt HibernatingRoute) (id dbreads.Identity, code, detail string, err error) {
+func captureDrillIdentity(ctx context.Context, s release.Store, region string, rt HibernatingRoute) (id drillIdentity, code, detail string, err error) {
 	rec, detail, err := readDrillRecord(ctx, s, rt)
 	if err != nil || detail != "" {
 		if detail != "" {
-			return dbreads.Identity{}, codeNoRecord, detail, nil
+			return drillIdentity{}, codeNoRecord, detail, nil
 		}
-		return dbreads.Identity{}, "", "", err
+		return drillIdentity{}, "", "", err
 	}
 	if rec.region != region {
-		return dbreads.Identity{}, codeNoRecord,
+		return drillIdentity{}, codeNoRecord,
 			fmt.Sprintf("its record places it in %q, not this box's %q", rec.region, region), nil
 	}
 	inc, err := provision.Incarnation(rec.account, rec.app, rec.host, rec.created)
 	if err != nil {
-		return dbreads.Identity{}, "", "", fmt.Errorf("the record's identity: %w", err)
+		return drillIdentity{}, "", "", fmt.Errorf("the record's identity: %w", err)
 	}
-	id = dbreads.Identity{Account: rec.account, App: rec.app, Host: rec.host, Region: region, Incarnation: inc}
+	id = drillIdentity{Identity: dbreads.Identity{Account: rec.account, App: rec.app, Host: rec.host, Region: region, Incarnation: inc},
+		lastMove: rec.lastMove, record: rec.stamp}
 	if rec.moving {
 		return id, dbreads.CodeMoving, "", nil
 	}
@@ -73,25 +104,34 @@ func captureDrillIdentity(ctx context.Context, s release.Store, region string, r
 }
 
 // confirmDrillIdentity is the closing half: captureDrillIdentity again for
-// want's host, and dbreads.CodeRecordChanged unless it finds want. A record
-// that has gone (or left this region) since the bracket opened is
-// CodeRecordChanged, never codeNoRecord, and a change outranks a move.
-func confirmDrillIdentity(ctx context.Context, s release.Store, rt HibernatingRoute, want dbreads.Identity) (code string, err error) {
+// want's host, and dbreads.CodeRecordChanged unless it finds want's
+// identity. A record that has gone (or left this region) since the
+// bracket opened is CodeRecordChanged, never codeNoRecord, and a change
+// outranks a move. The same identity mid-move, or with another latest
+// closed move, is dbreads.CodeMoving: a move ran inside the test (R1b).
+// Otherwise any write of the record object between the two reads is
+// CodeRecordChanged, whatever it left in the bytes: the record a verdict
+// is bound to must be the one the test began on.
+func confirmDrillIdentity(ctx context.Context, s release.Store, rt HibernatingRoute, want drillIdentity) (code string, err error) {
 	got, code, _, err := captureDrillIdentity(ctx, s, want.Region, rt)
 	switch {
 	case err != nil:
 		return "", err
-	case code == codeNoRecord, got != want:
+	case code == codeNoRecord, got.Identity != want.Identity:
+		return dbreads.CodeRecordChanged, nil
+	case code == dbreads.CodeMoving, got.lastMove != want.lastMove:
+		return dbreads.CodeMoving, nil
+	case !got.record.Same(want.record):
 		return dbreads.CodeRecordChanged, nil
 	}
-	return code, nil
+	return "", nil
 }
 
 // readDrillRecord reads rt's record from its family. A host with none, or
 // whose record names another host, is a detail saying so and no error.
 func readDrillRecord(ctx context.Context, s release.Store, rt HibernatingRoute) (drillRecord, string, error) {
 	if !rt.Sidecar {
-		rec, err := provision.GetRecord(ctx, s, rt.Account, rt.App, rt.Host)
+		rec, st, err := provision.GetRecordStamped(ctx, s, rt.Account, rt.App, rt.Host)
 		if errors.Is(err, os.ErrNotExist) {
 			return drillRecord{}, "this box has the host, but there is no instance record for it", nil
 		}
@@ -99,13 +139,13 @@ func readDrillRecord(ctx context.Context, s release.Store, rt HibernatingRoute) 
 			return drillRecord{}, "", err
 		}
 		return drillRecord{account: rec.Account, app: rec.App, host: rec.Host, region: rec.Region,
-			created: rec.CreatedAt, moving: rec.Move != nil}, "", nil
+			created: rec.CreatedAt, moving: rec.Move != nil, lastMove: moveStamp(rec.LastMove), stamp: st}, "", nil
 	}
 	name, ok := sidecarName(rt.Host)
 	if !ok {
 		return drillRecord{}, "this box has a sidecar route whose host names no sidecar", nil
 	}
-	rec, err := provision.GetSidecarRecord(ctx, s, rt.Account, rt.App, name)
+	rec, st, err := provision.GetSidecarRecordStamped(ctx, s, rt.Account, rt.App, name)
 	if errors.Is(err, os.ErrNotExist) {
 		return drillRecord{}, "this box has the sidecar, but there is no sidecar record for it", nil
 	}
@@ -115,7 +155,7 @@ func readDrillRecord(ctx context.Context, s release.Store, rt HibernatingRoute) 
 	if rec.Host != rt.Host {
 		return drillRecord{}, fmt.Sprintf("the sidecar record %q names host %q, not this one", name, rec.Host), nil
 	}
-	return drillRecord{account: rec.Account, app: rec.App, host: rec.Host, region: rec.Region, created: rec.CreatedAt}, "", nil
+	return drillRecord{account: rec.Account, app: rec.App, host: rec.Host, region: rec.Region, created: rec.CreatedAt, stamp: st}, "", nil
 }
 
 // sidecarName is the sidecar name a sidecar host carries, its first label

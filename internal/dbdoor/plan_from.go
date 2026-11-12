@@ -158,6 +158,37 @@ func PlanFrom(ctx context.Context, rd ReplicaReader, at time.Time) (RestorePlan,
 	return planFrom(ctx, &listing{rd: rd, asOf: !at.IsZero(), maxFiles: -1}, at)
 }
 
+// PlanListed plans the newest copy exactly as PlanFrom(ctx, rd,
+// time.Time{}) does, and returns with it the listing it planned from as a
+// reader (the nightly drill's restore, member backups 2a R2). Its LTXFiles
+// answers each level from what the plan listed (a level the plan did not
+// list is listed once, then kept) and its OpenLTXFile reads rd, so a
+// restore pinned to the plan's TXID through it lists nothing again and
+// reads the same snapshot of the replica the plan did. A file compacted
+// away since still answers its open with rd's error (os.ErrNotExist from
+// the S3 client), which is the caller's cue to plan again. The reader has
+// only those two methods: no write is reachable through it, not even by
+// type assertion.
+func PlanListed(ctx context.Context, rd ReplicaReader) (RestorePlan, ReplicaReader, error) {
+	l := &listing{rd: rd, maxFiles: -1}
+	plan, err := planFrom(ctx, l, time.Time{})
+	if err != nil {
+		return RestorePlan{}, nil, err
+	}
+	return plan, listedReader{l: l}, nil
+}
+
+// listedReader is a listing's read half and nothing else.
+type listedReader struct{ l *listing }
+
+func (r listedReader) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+	return r.l.LTXFiles(ctx, level, seek, useMetadata)
+}
+
+func (r listedReader) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+	return r.l.OpenLTXFile(ctx, level, minTXID, maxTXID, offset, size)
+}
+
 // planFrom is PlanFrom over a listing the caller made, so the caller can
 // read the same listing afterwards.
 func planFrom(ctx context.Context, l *listing, at time.Time) (RestorePlan, error) {

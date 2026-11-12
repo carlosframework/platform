@@ -1021,7 +1021,12 @@ var plan9B8CensusInventory = []censusEntry{
 	{"internal/provision/sidecar.go", "claimRawPutSidecarManifest", "nonrecord", "key:SidecarManifestKey,sel:Put", "66401ceb2d42a4fe11bc99441adc129db9698ebe767a6349dc11ac9c0e1ccc3d"},
 	{"internal/provision/sidecar.go", "claimRawPutSidecarManifestIfMatch", "nonrecord", "key:SidecarManifestKey,sel:Put", "89038c29241c04ab629e0fe90af058bc38a5cce3e3a73d1466293c69c620b9e8"},
 	{"internal/provision/sidecar.go", "CreateSidecarRecord", "record-writer", "key:CreateSidecarRecord,key:SidecarRecordKey,key:WriteRecord", "93de6854447d263138da0b47c325dd608a2bce699f00c5de1367c323528158c8"},
-	{"internal/provision/sidecar.go", "GetSidecarRecord", "key-site", "key:SidecarRecordKey", "0acb1da9d9e825e8ae17c50535ca62f606ece6e4bcffd410ec57319125947481"},
+	// Re-digested for member-backups-2a-landing (R1c, #898): the body's decode and path check moved, unchanged, into decodeSidecarAt, which GetSidecarRecordStamped shares. Same single Get of SidecarRecordKey; no write.
+	{"internal/provision/sidecar.go", "GetSidecarRecord", "key-site", "key:SidecarRecordKey", "8ebba63b266ab1a3c27f9f2b3cdefa94abe937962e02ee5d97fac9a2fae62645"},
+	// Added for member-backups-2a-landing (R1c, #898): GetRecord's read with the object's stamp, one GET of RecordKey through release.GetStamped, the same decode, path check and retired refusal; no write. The restore drill's bracket reads records through it.
+	{"internal/provision/record_stamped.go", "GetRecordStamped", "key-site", "key:RecordKey", "60144e9a0b8d2ef73bb524969aba0b8a30c9eda0f4dee82cbf49bdb30958b189"},
+	// Added for member-backups-2a-landing (R1c, #898): GetSidecarRecord's read with the object's stamp, one GET of SidecarRecordKey through release.GetStamped, decodeSidecarAt's checks; no write.
+	{"internal/provision/record_stamped.go", "GetSidecarRecordStamped", "key-site", "key:SidecarRecordKey", "80ac9047061ffb727b91b4eb9b8706a3f5c5acc90a0afbe19d00b6042e25fe21"},
 	{"internal/provision/sidecar.go", "ListSidecarRecords", "key-site", "key:SidecarsPrefix", "1e9fcdf53f04a9fd9ffb35574f7f63e778307d0deda8f34150b36047443fddf0"},
 	{"internal/provision/sidecar.go", "DeleteSidecarRecord", "key-site", "key:SidecarRecordKey", "b4dc694473fdf9e9787e15a11bf701a24e6bc32f0bf83245ad949ec7408b81e6"},
 	{"internal/provision/sidecar_reconcile.go", "ReconcileSidecars", "key-site", "key:ParseSidecarKey,key:SidecarRecordKey,lit:sidecars", "f9afc65bd1fb5dcba13fc6fa386b6decadcba2c509c9020acb36bab7fc1b6da2"},

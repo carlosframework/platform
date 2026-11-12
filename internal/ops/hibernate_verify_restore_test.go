@@ -121,8 +121,8 @@ func (c *missingClient) OpenLTXFile(ctx context.Context, level int, minTXID, max
 
 // A planned object that disappears before its header or contents are read
 // goes through the same bounded replan as an unreachable transaction
-// (Astra P2-3), through the real planner (dbdoor.PlanFrom) and the real
-// downloader and restore (lease.VerifyClientAt): a replan that finds the
+// (Astra P2-3), through the real planner (dbdoor.PlanListed) and the real
+// downloader and restore (lease.VerifyReaderAt): a replan that finds the
 // history whole passes, and history still missing on the second plan is
 // unverified, plan_moved, never a failure.
 func TestVerifyHibernatingReplansAMissingObject(t *testing.T) {
@@ -152,9 +152,7 @@ func TestVerifyHibernatingReplansAMissingObject(t *testing.T) {
 				plans++
 				return client, nil
 			})
-			swap(t, &verifyAt, func(ctx context.Context, _, prefix, _, dir string, txid uint64) (uint32, error) {
-				return lease.VerifyClientAt(ctx, client, prefix, dir, txid)
-			})
+			swap(t, &verifyAt, lease.VerifyReaderAt) // the production restore, over the planner's listing
 			v := fx.run(context.Background(), fx.drill(), fx.routes(host), nil)[host]
 			if v.Result != c.result || v.Reason != c.reason {
 				t.Fatalf("verdict %s/%s, want %s/%s (%+v)", v.Result, v.Reason, c.result, c.reason, v)
@@ -235,12 +233,78 @@ func TestVerifyHibernatingRealCorruptionFails(t *testing.T) {
 	swap(t, &openReplica, func(context.Context, string, string, string) (dbdoor.ReplicaReader, error) {
 		return client, nil
 	})
-	swap(t, &verifyAt, func(ctx context.Context, _, prefix, _, dir string, txid uint64) (uint32, error) {
-		return lease.VerifyClientAt(ctx, client, prefix, dir, txid)
-	})
+	swap(t, &verifyAt, lease.VerifyReaderAt) // the production restore, over the planner's listing
 	v := fx.run(context.Background(), fx.drill(), fx.routes(host), nil)[host]
 	if v.Result != dbverify.ResultFailed || v.Reason != ReasonRestoreError || !strings.Contains(v.Detail, "integrity_check") {
 		t.Fatalf("verdict %+v, want failed/restore_error from integrity_check", v)
+	}
+	fx.scratchEmpty()
+}
+
+// countingReader counts every listing of each level, per prefix, that a
+// drill makes through the reader openReplica hands it. Its dynamic type is
+// a full file replica client, which could write: the drill must not reach
+// that.
+type countingReader struct {
+	*lsfile.ReplicaClient
+	mu     *sync.Mutex
+	lists  map[string]map[int]int
+	prefix string
+	t      *testing.T
+}
+
+func (c *countingReader) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+	c.mu.Lock()
+	if c.lists[c.prefix] == nil {
+		c.lists[c.prefix] = map[int]int{}
+	}
+	c.lists[c.prefix][level]++
+	c.mu.Unlock()
+	return c.ReplicaClient.LTXFiles(ctx, level, seek, useMetadata)
+}
+
+func (c *countingReader) WriteLTXFile(context.Context, int, ltx.TXID, ltx.TXID, io.Reader) (*ltx.FileInfo, error) {
+	c.t.Error("the drill wrote an LTX file")
+	return nil, errors.New("trap")
+}
+
+func (c *countingReader) DeleteLTXFiles(context.Context, []*ltx.FileInfo) error {
+	c.t.Error("the drill deleted LTX files")
+	return errors.New("trap")
+}
+
+func (c *countingReader) DeleteAll(context.Context) error {
+	c.t.Error("the drill deleted a replica")
+	return errors.New("trap")
+}
+
+// The production restore (verifyAt as shipped) reads through the planner's
+// own listing (member backups 2a, R2): each level of each host is listed
+// once per run, by the plan, and never again by the restore (10 LISTs a
+// host, not 20), and nothing the drill holds can write the replica.
+func TestVerifyHibernatingListsEachLevelOncePerHost(t *testing.T) {
+	hosts := []string{"a.example.com", "b.example.com"}
+	fx := newDrillFx(t, hosts...)
+	swap(t, &verifyAt, lease.VerifyReaderAt) // the production restore, not the fixture's stub
+	var mu sync.Mutex
+	lists := map[string]map[int]int{}
+	swap(t, &openReplica, func(_ context.Context, _, prefix, _ string) (dbdoor.ReplicaReader, error) {
+		return &countingReader{ReplicaClient: lsfile.NewReplicaClient(fx.replica), mu: &mu, lists: lists, prefix: prefix, t: t}, nil
+	})
+	got := fx.run(context.Background(), fx.drill(), fx.routes(hosts...), nil)
+	for _, h := range hosts {
+		if v := got[h]; !v.OK() {
+			t.Fatalf("%s: verdict %+v, want passed", h, v)
+		}
+		levels := lists[fx.prefix(h)]
+		for level := 0; level <= litestream.SnapshotLevel; level++ {
+			if n := levels[level]; n != 1 {
+				t.Errorf("%s: level %d listed %d times, want once", h, level, n)
+			}
+		}
+		if len(levels) != litestream.SnapshotLevel+1 {
+			t.Errorf("%s: listed levels %v, want 0 to %d", h, levels, litestream.SnapshotLevel)
+		}
 	}
 	fx.scratchEmpty()
 }
