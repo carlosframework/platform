@@ -66,13 +66,22 @@ func TestCleanAndNeverReplicatedMarkersAreTakenAtOnce(t *testing.T) {
 				t.Fatal(err)
 			}
 		},
+		"unclean, finalized (files only)": func(t *testing.T, fx *locktest.LockFixture, prefix string) {
+			r := haReplicatorTTL(t, fx, prefix, ttl)
+			if _, err := r.Finish(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.ReleaseMarker(ctx, hafresh.Marker{V: 1, Finalized: true}); err != nil {
+				t.Fatal(err)
+			}
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			haBox(t)
 			fx := locktest.NewLockFixture(t)
 			release(t, fx, "instances/h")
 			m := lockView(t, fx, "instances/h").Lock.Release
-			if m == nil || !(m.Clean || m.Settled) || m.At.IsZero() {
+			if m == nil || !(m.Clean || m.Settled || m.Finalized) || m.At.IsZero() {
 				t.Fatalf("marker %+v: want clean or settled, with its time", m)
 			}
 			boxB()
@@ -110,20 +119,20 @@ func TestReplicatedUncleanMarkersAreNotSettled(t *testing.T) {
 				t.Fatal(err)
 			}
 		},
-		"abandoned": func(t *testing.T, fx *locktest.LockFixture, prefix string) {
+		"abandoned, claiming clean and finalized": func(t *testing.T, fx *locktest.LockFixture, prefix string) {
 			r := haReplicatorTTL(t, fx, prefix, ttl)
 			r.Abandon(ctx)
-			if err := r.ReleaseMarker(ctx, hafresh.Marker{V: 1, Clean: true}); err != nil {
+			if err := r.ReleaseMarker(ctx, hafresh.Marker{V: 1, Clean: true, Finalized: true}); err != nil {
 				t.Fatal(err)
 			}
 		},
-		"checkpointed handle": func(t *testing.T, fx *locktest.LockFixture, prefix string) {
+		"checkpointed handle, claiming finalized": func(t *testing.T, fx *locktest.LockFixture, prefix string) {
 			h := haHeldTTL(t, fx, prefix, ttl)
 			lease.SetReplicaClientForTest(h, lsfile.NewReplicaClient(t.TempDir()))
 			if _, err := h.Checkpoint(ctx, tempDB(t)); err != nil {
 				t.Fatal(err)
 			}
-			if err := h.ReleaseMarker(ctx, hafresh.Marker{V: 1}); err != nil {
+			if err := h.ReleaseMarker(ctx, hafresh.Marker{V: 1, Finalized: true}); err != nil {
 				t.Fatal(err)
 			}
 		},
@@ -134,8 +143,8 @@ func TestReplicatedUncleanMarkersAreNotSettled(t *testing.T) {
 			release(t, fx, "instances/h")
 			v := lockView(t, fx, "instances/h")
 			m := v.Lock.Release
-			if m == nil || m.Clean || m.Settled || m.At.IsZero() {
-				t.Fatalf("marker %+v: want unclean, not settled, with its time", m)
+			if m == nil || m.Clean || m.Settled || m.Finalized || m.At.IsZero() {
+				t.Fatalf("marker %+v: want unclean, not settled, not finalized, with its time", m)
 			}
 			boxB()
 			_, err := acquireAsB(fx, "instances/h", ttl)

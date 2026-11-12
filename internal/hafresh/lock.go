@@ -36,17 +36,27 @@ type Marker struct {
 	At       time.Time `json:"at"`
 	Clean    bool      `json:"clean"`
 	Settled  bool      `json:"settled,omitempty"`
+	// Finalized says the release's replica finalization (final sync and
+	// store close) and its final files commit both succeeded: the marker is
+	// unclean only for a reason that left no storage write outstanding (a
+	// files tree that could not be published completely, a local release
+	// record that could not be written). Its storage exposure is then a
+	// clean marker's, and it opens at once like one (2026-11-12 follow-up:
+	// files objects are create-only and the manifest moves by CAS, so a
+	// files-only release cannot collide the way an L0 can).
+	Finalized bool `json:"finalized,omitempty"`
 }
 
 // MarkerOpensAt is when m lets another holder take the lock, for a lease
-// term of term: at once (the zero time) when m is clean or settled;
+// term of term: at once (the zero time) when m is clean, settled or
+// finalized;
 // otherwise At plus term, the same margin an expired lock gives a write
 // its dead owner already sent (N-HA9). At is written after the holder's
 // finalization, so every replica request it sent was sent before At.
 // Every marker the lease package writes carries an At (releaseWithMarker
 // stamps it); one without reads as written at the zero time, long open.
 func MarkerOpensAt(m Marker, term time.Duration) time.Time {
-	if m.Clean || m.Settled || m.At.IsZero() {
+	if m.Clean || m.Settled || m.Finalized || m.At.IsZero() {
 		return time.Time{}
 	}
 	return m.At.Add(term)

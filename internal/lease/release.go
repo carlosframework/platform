@@ -117,7 +117,7 @@ func conditionFailed(err error) bool {
 // settled says the handle never replicated (hafresh.Marker.Settled).
 func uncleanMarker(base hafresh.Marker, txid uint64, settled bool) hafresh.Marker {
 	m := base
-	m.V, m.TXID, m.FilesGen, m.Clean, m.Settled, m.At = 1, txid, "", false, settled, time.Now().UTC()
+	m.V, m.TXID, m.FilesGen, m.Clean, m.Settled, m.Finalized, m.At = 1, txid, "", false, settled, false, time.Now().UTC()
 	return m
 }
 
@@ -171,7 +171,7 @@ func (h *Held) ReleaseMarker(ctx context.Context, m hafresh.Marker) error {
 	defer h.finish(true, nil)
 	lease := h.rn.stop()
 	m = withBase(h.base, m)
-	m.Clean = false
+	m.Clean, m.Finalized = false, false
 	m.Settled = !h.wroteReplica()
 	return releaseWithMarker(ctx, h.leaser, h.region, lease, m)
 }
@@ -285,7 +285,9 @@ func (r *Replicator) finalize(ctx context.Context, sync, snapshot bool) (uint64,
 // It finalizes first (waiting for a Finish already running) if Finish has
 // not run. The TXID is always the finalization's, and a marker is clean
 // only if m says so and the finalization succeeded. It is never settled,
-// whatever m says (hafresh.Marker.Settled). Otherwise the marker written
+// whatever m says (hafresh.Marker.Settled), and finalized only if m says
+// so (the caller's files commit succeeded) and the finalization did too
+// (hafresh.Marker.Finalized). Otherwise the marker written
 // is m: pool withdrawal compares it with the local release record built
 // from the same m. A failure is a persisted *ObligationError.
 func (r *Replicator) ReleaseMarker(ctx context.Context, m hafresh.Marker) error {
@@ -304,7 +306,7 @@ func (r *Replicator) ReleaseMarker(ctx context.Context, m hafresh.Marker) error 
 	m.TXID = txid
 	m.Settled = false
 	if err != nil {
-		m.Clean = false
+		m.Clean, m.Finalized = false, false
 	}
 	return releaseWithMarker(ctx, r.leaser, r.region, r.rn.stop(), m)
 }

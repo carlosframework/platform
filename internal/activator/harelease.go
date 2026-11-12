@@ -167,7 +167,8 @@ func haEntryRep(e *actEntry) (haRep, bool) {
 //     close, so the successor restores one file (§25.4 step 3.3). A
 //     snapshot that fails is logged and changes nothing else;
 //  5. ReleaseMarker, clean only when Final was complete, Finish succeeded
-//     and the record was written.
+//     and the record was written; finalized when Final's commit and Finish
+//     succeeded (it then opens at once even if unclean).
 //
 // Any other error is returned for the log: the marker was still written,
 // or, if its PUT failed, lease has persisted the obligation
@@ -222,6 +223,10 @@ func (a *Service) releaseHAClean(ctx context.Context, e *actEntry) error {
 	m := hb.haReleaseBase(rt)
 	m.TXID, m.FilesGen, m.At = txid, gen, time.Now().UTC()
 	m.Clean = complete && ferr == nil && finErr == nil
+	// Finalized (hafresh.Marker.Finalized): the files commit and the
+	// replica finalization both succeeded, so an incomplete tree or a
+	// failed record leaves the marker unclean but opening at once.
+	m.Finalized = ferr == nil && finErr == nil
 	rerr := hb.writeHARecord(rt, m, files)
 	if rerr != nil {
 		// Without the record nothing could keep on this copy: the marker

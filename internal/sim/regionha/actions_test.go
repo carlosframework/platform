@@ -581,7 +581,7 @@ func (w *world) tryRelease(b *box, h string) {
 	gen, complete := w.stopAndFinal(b, h, e, o.FinalIncomplete)
 	txid, synced := w.finish(b, h, e, o.SyncFails)
 	m := base
-	m.TXID, m.FilesGen, m.Clean = txid, gen, complete && synced
+	m.TXID, m.FilesGen, m.Clean, m.Finalized = txid, gen, complete && synced, synced
 	w.writeRecord(l, m)
 	w.putMarker(b, h, e, m, o.MarkerFails)
 	delete(b.Entries, h)

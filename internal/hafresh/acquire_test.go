@@ -231,6 +231,7 @@ func TestDecideAcquireUnsettledMarkerWaitsALeaseTerm(t *testing.T) {
 		{"unsettled, this box's own", at(mine, now.Add(-time.Minute), false, false), ActHeld, MarkerOwner(mine), now.Add(term - time.Minute)},
 		{"unsettled, no At", at(other, time.Time{}, false, false), ActTake, ReasonMarker, time.Time{}},
 		{"settled, no At", at(other, time.Time{}, false, true), ActTake, ReasonMarker, time.Time{}},
+		{"unclean, finalized (files only)", func() Marker { m := at(other, now, false, false); m.Finalized = true; return m }(), ActTake, ReasonMarker, time.Time{}},
 	} {
 		d := DecideAcquire(view(c.m), self, now, term, p)
 		if d.Action != c.action || d.Reason != c.reason || !d.Until.Equal(c.until) {
