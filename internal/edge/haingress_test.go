@@ -192,3 +192,47 @@ func TestHAIngressReceiverOwnAcquire(t *testing.T) {
 		})
 	}
 }
+
+// The visitor's country through the HA ingress (geoanswer.go, #962): the
+// ingress, which holds no row, sends the geo path to the holder over a
+// signed hop carrying its own lookup, and the holder answers from it
+// without looking the visitor up or reaching either app.
+func TestHAIngressGeoAnswerIsTheIngresss(t *testing.T) {
+	fx := locktest.NewLockFixture(t)
+	prefix := activator.HibernatePrefix("", edge.HAForwardHost)
+	body, _ := json.Marshal(hafresh.Lock{Generation: 9, ExpiresAt: time.Now().Add(time.Hour), Owner: hafresh.OwnerFor(hafresh.Self{Ref: "betty", IID: "i-b"}, 7, true)})
+	fx.PutLock(prefix, body)
+	cfg := activator.Config{Bucket: fx.Bucket, Idle: time.Hour, Self: func() hafresh.Self { return hafresh.Self{Ref: "annie", IID: "i-a"} }}
+	svc := activator.New(cfg, &activator.ExecBackend{ServedPools: (provision.ReconcileConfig{}).ServedPools, Cfg: cfg}, nil)
+	t.Cleanup(func() { svc.Shutdown(context.Background()) })
+	x := edge.NewHAForwardScene(t, svc)
+	x.IngressPools(t, "holder")
+	store := release.NewDirStore(t.TempDir())
+	rec := provision.Record{Schema: 1, Host: edge.HAForwardHost, Slug: "ha", App: "shop", Account: release.OpsAccount, Channel: "stable", Region: "", Pool: "ha", HA: true}
+	if err := provision.PutManifest(t.Context(), store, rec.Account, rec.App, provision.Manifest{Schema: 1, App: rec.App, Domain: "forward.test"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := provision.CreateRecord(t.Context(), store, rec); err != nil {
+		t.Fatal(err)
+	}
+	v := provision.NewRecordView(store, release.NewChangeWatch(store))
+	if err := v.Rebuild(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	routes, err := v.Snapshot().HAIngressRoutes("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.Ingress(t, func(host string) (registry.Route, bool) { rt, ok := routes[host]; return rt, ok }, "missing")
+	lookups := x.SpyGeo("SE")
+	code, got, cc := x.IngressGeo(t, edge.HAForwardHost, "81.2.69.142")
+	if code != 200 || got != `{"country":"SE","source":"TestDB-SE"}` || cc != "no-store, private" {
+		t.Fatalf("HA ingress geo = %d %q Cache-Control %q", code, got, cc)
+	}
+	if ingress, holder := lookups(); ingress != 1 || holder != 0 {
+		t.Fatalf("lookups ingress=%d holder=%d, want 1 and 0", ingress, holder)
+	}
+	if a, b := x.IngressCounts(); a != 0 || b != 0 {
+		t.Fatalf("app deliveries ingress=%d holder=%d, want none", a, b)
+	}
+}

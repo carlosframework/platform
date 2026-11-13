@@ -2761,6 +2761,22 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !e.planDisabledAdmit(w, r, host, up.route) {
 		return
 	}
+	// The visitor's country for the site's own pages (geoanswer.go,
+	// discussion #962), answered by the box that serves the route, from the
+	// geo answer decided above. Here because everything that decides WHO
+	// serves the host has run: the backhaul and HA forwards (whose hop
+	// carries the ingress's answer), the door's scope, the import gate and a
+	// lapse's disabled page. And before everything that would treat it as
+	// the site's traffic: the meter and the observer (it is never billed,
+	// counted in analytics or filed as a request record, like the other
+	// answers the edge makes itself), the guard and the password gate (it
+	// says nothing about the site), and the asset catch, the page cache and
+	// the LRU, which never see it. A linked request is the pinned app's
+	// alone (ServeLinked) and goes on to it.
+	if !pinned && isGeoPath(r.URL.Path) {
+		serveGeoAnswer(w, r)
+		return
+	}
 	// Every proxied request to an instance route carries a page mark holder
 	// (pagemark.go), whatever its method: here, once the final upstream is
 	// settled (the login re-resolution, the door's scope), and before every

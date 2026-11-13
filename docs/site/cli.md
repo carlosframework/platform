@@ -1794,6 +1794,25 @@ these headers, it must credit the database `X-Carlos-Geo-Source` names:
 - `GeoLite2-…`: "This product includes GeoLite2 data created by MaxMind,
   available from https://www.maxmind.com"
 
+### The visitor's country in a static page
+
+A static site runs no code, so it never sees these headers. Its pages can
+ask the edge instead. Every site, static or app, answers `GET /.carlos/geo`
+with the visitor's country:
+
+```json
+{"country":"IE","source":"DBIP-City-Lite"}
+```
+
+Both are `null` when the country is unknown, for the same reasons the
+headers can be missing. Fetch it from the page's own address, and fall back
+to another guess, such as the browser's language, on `null` or an error.
+
+The edge answers this address itself, so a file or route of your own at
+`/.carlos/geo` is never served. The answer is never cached, sets no cookie
+and isn't counted in analytics. Credit the database `source` names, as
+above.
+
 ### carlos geo
 
 ```sh

@@ -1046,6 +1046,14 @@ func (e *Edge) farAssetCatch(r *http.Request, host string) (a HostAssets, eip, b
 	if _, door := doorCallerFrom(r.Context()); door || hopVerified(r.Context()) {
 		return HostAssets{}, "", "", nil, false
 	}
+	// The visitor's country (geoanswer.go) is the home's answer, made from
+	// this edge's lookup carried on the hop, and never an asset, whatever
+	// prefix the app declared: a fill would drop the answer (runAssetFill
+	// sends geo off) and a stored copy would serve one visitor's country to
+	// the next.
+	if isGeoPath(r.URL.Path) {
+		return HostAssets{}, "", "", nil, false
+	}
 	m := e.homes.Load()
 	a, ok = m.AssetsFor(host, st.clock())
 	if !ok || !assetPrefixMatch(a.Paths, r.URL.Path) {

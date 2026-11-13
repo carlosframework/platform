@@ -200,11 +200,20 @@ func (e *Edge) serveDemoTraffic(dst http.ResponseWriter, r *http.Request, up ups
 	var delivered int64
 	ob := &countingWriter{ResponseWriter: dst, n: &delivered}
 	r, out := withOutcome(r)
-	if e.guard != guardOff && !isDoor && !hopDoorFrom(ctx) && !fromTunnel(ctx) {
+	// The visitor's country (geoanswer.go) is the edge's own answer on a
+	// demo as on every other site: answered below, after the demo's own
+	// refusals and before the guard, the throttles and the demo's traffic
+	// allowance, and never metered, counted or recorded, as on the
+	// ordinary path.
+	geoAsk := isGeoPath(r.URL.Path)
+	if e.guard != guardOff && !geoAsk && !isDoor && !hopDoorFrom(ctx) && !fromTunnel(ctx) {
 		out.guard = e.newGuardState(up.route)
 		out.guard.acct, out.guard.app = release.RouteAccount(up.route), up.route.App
 	}
 	defer func() {
+		if geoAsk {
+			return
+		}
 		if m := e.usageMeter.Load(); m != nil {
 			m.Record(up.route, 1, delivered, hopped)
 		}
@@ -255,6 +264,12 @@ func (e *Edge) serveDemoTraffic(dst http.ResponseWriter, r *http.Request, up ups
 	}()
 	refusal := &demoRefusalWriter{dst: policy, request: r, header: make(http.Header)}
 	if e.admissionRefuses(refusal, r, up.route) || !e.importGateAdmit(refusal, r, host, up.route) || !e.planDisabledAdmit(refusal, r, host, up.route) {
+		return
+	}
+	if geoAsk {
+		// Through the demo's response policy, which keeps its own headers
+		// (Cache-Control becomes its no-store) and refuses a cookie.
+		serveGeoAnswer(policy, r)
 		return
 	}
 	if out.guard != nil {

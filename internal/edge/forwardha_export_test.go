@@ -335,3 +335,22 @@ func (s *HAForwardScene) SetIngressReceiver(t *testing.T, act Activator) {
 		t.Fatal(err)
 	}
 }
+
+// SpyGeo makes every lookup on the ingress (annie) a hit for country and on
+// the holder (betty) a hit for "XX", and returns their lookup counts: the
+// geo answer's provenance across the HA ingress (geoanswer.go, #962).
+func (s *HAForwardScene) SpyGeo(country string) func() (ingress, holder int64) {
+	a, b := spyGeo(s.x.a.edge, country), spyGeo(s.x.b.edge, "XX")
+	return func() (int64, int64) { return a.Load(), b.Load() }
+}
+
+// IngressGeo is IngressRequest for a GET of the geo path from a visitor's
+// address, with the response's status, body and Cache-Control.
+func (s *HAForwardScene) IngressGeo(t *testing.T, host, from string) (int, string, string) {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodGet, "https://"+host+GeoPath, nil)
+	r.RemoteAddr = net.JoinHostPort(from, "4444")
+	w := httptest.NewRecorder()
+	s.x.a.edge.ServeHTTP(w, r)
+	return w.Code, w.Body.String(), w.Header().Get("Cache-Control")
+}
