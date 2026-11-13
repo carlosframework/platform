@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/instancekey"
+	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/replicas"
@@ -255,7 +256,14 @@ func (a *Service) doStatelessWake(ctx context.Context, e *actEntry, id release.S
 	return w, nil
 }
 
+// servingError is why e cannot serve: a lost lease (its replica's error),
+// no replica, or the write fence's event (writeFenced, answered before the
+// replica is read: the renewer may have latched nothing, or an earlier
+// error). nil serves. The caller holds a.mu.
 func servingError(e *actEntry) error {
+	if e.writeFenced {
+		return lease.ErrReplicaStale
+	}
 	if e.gen.Stateless {
 		return nil
 	}

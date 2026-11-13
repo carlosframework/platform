@@ -86,6 +86,7 @@ func releaseWithMarker(ctx context.Context, leaser *lss3.Leaser, region string, 
 // (RetryPending's spacing, AcquireHA's settle), so a 503 costs one request
 // per attempt, not the SDK's three.
 func putMarker(ctx context.Context, client lss3.S3API, o Obligation) error {
+	markerPutHook()
 	_, err := client.PutObject(ctx, &awss3.PutObjectInput{
 		Bucket:      aws.String(o.Bucket),
 		Key:         aws.String(o.Key),
@@ -101,6 +102,11 @@ func putMarker(ctx context.Context, client lss3.S3API, o Obligation) error {
 	}
 	return fmt.Errorf("lease: write release marker: %w", err)
 }
+
+// markerPutHook runs as each marker write is submitted, the release's
+// and every retry's (a test seam for the order of replica writes and
+// marker attempts).
+var markerPutHook = func() {}
 
 // noRetries turns the SDK's automatic retries off for one call.
 func noRetries(o *awss3.Options) { o.Retryer = aws.NopRetryer{} }
@@ -244,12 +250,21 @@ var finalSyncHook = func() {}
 // run, nothing syncs again: later calls, SyncAndWait included, get its
 // answer or ErrSpent.
 func (r *Replicator) finalize(ctx context.Context, sync, snapshot bool) (uint64, error) {
+	ctx = withFinalization(ctx) // the fence gate lets these replica calls through
 	r.finMu.Lock()
 	defer r.finMu.Unlock()
+	defer r.closeDone()
 	if r.finalized {
 		return r.finishTXID, r.finishErr
 	}
 	r.finalized = true
+	if r.gate != nil {
+		// The finalization owns the replica from here (Astra branch R1
+		// P2): cancel the monitor's work in flight and refuse it from
+		// now on, so the forced sync below never waits behind a hung
+		// upload past this release's own deadline. Its own calls pass.
+		r.gate.close()
+	}
 	syncErr := errAbandoned
 	if sync {
 		finalSyncHook()
@@ -272,13 +287,27 @@ func (r *Replicator) finalize(ctx context.Context, sync, snapshot bool) (uint64,
 	}
 	r.closeErr = r.store.Close(ctx)
 	r.finishTXID = uint64(r.db.Replica.Pos().TXID)
-	r.finishErr = errors.Join(syncErr, r.closeErr, r.rn.Err())
+	r.finishErr = errors.Join(syncErr, r.closeErr, r.rn.Err(), r.decideFinal())
 	if r.snapErr == nil && snapTXID != r.finishTXID {
 		// Harmless for a restore (the snapshot, then the L0 files after
 		// it), but not the one-file restore this was for.
 		r.snapErr = fmt.Errorf("lease: snapshot at txid %d, final txid %d", snapTXID, r.finishTXID)
 	}
 	return r.finishTXID, r.finishErr
+}
+
+// decideFinal is the finalization's terminal decision, ordered against
+// the fence's event under stateMu: ErrReplicaStale if the fence marked
+// first (the release is poisoned for good: finishErr is cached), nil if
+// not, and from here a trip is a no-op.
+func (r *Replicator) decideFinal() error {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	r.finalDecided = true
+	if r.fenceFired {
+		return ErrReplicaStale
+	}
+	return nil
 }
 
 // ReleaseMarker writes m as the release marker and spends the replicator.

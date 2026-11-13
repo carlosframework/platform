@@ -94,6 +94,12 @@ func haUnexpectedLoss(e *actEntry, err error) bool {
 // may spend their handles during release; that alone is not a loss.
 func (a *Service) haLeaseRefusalLocked(rt registry.Route) error {
 	e := a.entries[rt.Host]
+	if e != nil && e.state == actWaking && e.writeFenced {
+		// The write fence cancelled this wake (writefence.go): the failed
+		// wake's cleanup is its one stop owner, so nothing is latched or
+		// begun here, and no request waits on that cleanup.
+		return ErrHALeaseUnavailable
+	}
 	if e != nil && (e.route.HA || haHeld(nil, e.rep)) && !e.gen.Stateless {
 		health := servingError(e)
 		if e.state == actAwake && health != nil {

@@ -6,6 +6,7 @@ package main
 // (discussion #10).
 
 import (
+	"fmt"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -329,5 +330,96 @@ func TestRouteHibernateOffClearsTheRung(t *testing.T) {
 	// than a gap between two commands.
 	if out, err := run("route", "-registry", regPath, "-host", host, "-replication", "daily"); err == nil {
 		t.Errorf("route --replication on a woken route: want a refusal, got 0\n%s", out)
+	}
+}
+
+// TestReplicationHARail: an HA route replicates by stream only; batched and
+// daily would leave writes unreplicated past what the write fence allows.
+func TestReplicationHARail(t *testing.T) {
+	const host = "ha.example.com"
+	ha := registry.Route{Host: host, HA: true, Hibernate: true, DBPath: "/d/a.db"}
+	for _, class := range []string{registry.ReplicationBatched, registry.ReplicationDaily} {
+		err := replicationHARail(ha, class)
+		want := fmt.Sprintf(routeReplicationHARefusalFmt, host)
+		if err == nil || err.Error() != want {
+			t.Errorf("replicationHARail(HA, %q) = %v, want %q", class, err, want)
+		}
+	}
+	for _, class := range []string{"", registry.ReplicationStream} {
+		if err := replicationHARail(ha, class); err != nil {
+			t.Errorf("replicationHARail(HA, %q) = %v, want nil", class, err)
+		}
+	}
+	plain := ha
+	plain.HA = false
+	for _, class := range []string{"", registry.ReplicationStream, registry.ReplicationBatched, registry.ReplicationDaily} {
+		if err := replicationHARail(plain, class); err != nil {
+			t.Errorf("replicationHARail(non-HA, %q) = %v, want nil", class, err)
+		}
+	}
+}
+
+// TestRouteReplicationRefusedOnAnHARoute proves the command itself calls the
+// HA rail, as a subprocess against a registry row marked HA.
+func TestRouteReplicationRefusedOnAnHARoute(t *testing.T) {
+	bin := buildCarlos(t)
+	tmp := t.TempDir()
+	scratch := t.TempDir()
+	regPath := filepath.Join(tmp, "registry.db")
+	const host = "ha.example.com"
+
+	run := func(args ...string) (string, error) {
+		t.Helper()
+		cmd := exec.Command(bin, args...)
+		cmd.Env = carlosTestEnv(t)
+		cmd.Dir = scratch
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	replicationOf := func() string {
+		t.Helper()
+		reg, err := registry.Open(regPath)
+		if err != nil {
+			t.Fatalf("open registry: %v", err)
+		}
+		defer reg.Close()
+		rt, err := reg.Get(host)
+		if err != nil || rt == nil {
+			t.Fatalf("get %s: %+v, %v", host, rt, err)
+		}
+		return rt.Replication
+	}
+
+	if out, err := run("add", "-registry", regPath, "-app", "happ",
+		"-socket", filepath.Join(tmp, "s.sock"), "-hibernate", host); err != nil {
+		t.Fatalf("add route: %v\n%s", err, out)
+	}
+	reg, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetHA(host); err != nil {
+		t.Fatalf("SetHA: %v", err)
+	}
+	reg.Close()
+
+	want := fmt.Sprintf(routeReplicationHARefusalFmt, host)
+	for _, class := range []string{"batched", "daily"} {
+		out, err := run("route", "-registry", regPath, "-host", host, "-replication", class)
+		if err == nil {
+			t.Fatalf("route --replication %s on an HA route: want non-zero exit, got 0\n%s", class, out)
+		}
+		if !strings.Contains(out, want) {
+			t.Errorf("route --replication %s output = %q, want it to contain %q", class, out, want)
+		}
+		if got := replicationOf(); got != "" {
+			t.Fatalf("a refused --replication %s wrote %q", class, got)
+		}
+	}
+	if out, err := run("route", "-registry", regPath, "-host", host, "-replication", "stream"); err != nil {
+		t.Fatalf("route --replication stream on an HA route: %v\n%s", err, out)
+	}
+	if got := replicationOf(); got != registry.ReplicationStream {
+		t.Fatalf("replication = %q, want %q", got, registry.ReplicationStream)
 	}
 }

@@ -428,6 +428,14 @@ func (h *Held) Replicate(ctx context.Context, dbPath string, syncInterval time.D
 	if err != nil {
 		return nil, err
 	}
+	// The write fence (G6) is armed only for an HA lease at the stream
+	// class (sync interval 0). Its gate wraps the replica client before
+	// Open hands that client to the compactor and the monitors.
+	var gate *fenceGate
+	if h.ha && syncInterval == 0 {
+		gate = newFenceGate(db.Replica.Client)
+		db.Replica.Client = gate
+	}
 	if err := store.Open(opCtx); err != nil {
 		cancel()
 		closeErr := store.Close(opCtx)
@@ -439,7 +447,13 @@ func (h *Held) Replicate(ctx context.Context, dbPath string, syncInterval time.D
 		return nil, errors.Join(err, closeErr)
 	}
 	transferred = true
-	return &Replicator{leaser: h.leaser, store: store, db: db, rn: h.rn, ha: h.ha, base: h.base, region: h.region}, nil
+	r := &Replicator{leaser: h.leaser, store: store, db: db, rn: h.rn, ha: h.ha, base: h.base, region: h.region,
+		gate: gate, done: make(chan struct{}), fenced: make(chan struct{})}
+	if gate != nil {
+		ticks, stop := fenceTicks()
+		go r.runFence(db.WALPath(), ticks, stop, fenceSampled)
+	}
+	return r, nil
 }
 
 func (h *Held) newStore(dbPath string, syncInterval time.Duration) (*litestream.Store, *litestream.DB, error) {
@@ -525,7 +539,41 @@ type Replicator struct {
 	// nil for a snapshot written at the final TXID.
 	snapErr  error
 	closeErr error
+	// gate is the write fence's replica-client gate, nil when the fence
+	// is not armed (FenceArmed). fenced closes once, at the fence's event
+	// (tripFence, under fenceOnce); done closes once the replicator has
+	// ended (closeDone, under doneOnce) and stops the fence.
+	gate      *fenceGate
+	fenced    chan struct{}
+	fenceOnce sync.Once
+	done      chan struct{}
+	doneOnce  sync.Once
+	// stateMu orders the fence's event against the finalization's
+	// terminal decision (Astra branch R1 P1): whichever marks first
+	// wins. A fence that marked first (fenceFired) poisons the
+	// finalization's answer with ErrReplicaStale; a finalization that
+	// decided first (finalDecided) makes a later trip a no-op. Held only
+	// to read and set these two flags: never across I/O, never with
+	// finMu needed to release it.
+	stateMu      sync.Mutex
+	fenceFired   bool
+	finalDecided bool
 }
+
+// Done closes once the replicator has ended: at the end of an HA
+// replicator's finalization, after the store's close for any other.
+func (r *Replicator) Done() <-chan struct{} { return r.done }
+
+// Fenced closes once, at the write fence's event: a write has waited
+// longer than fenceLimit to reach storage. It never closes on a
+// replicator whose fence is not armed.
+func (r *Replicator) Fenced() <-chan struct{} { return r.fenced }
+
+// FenceArmed reports whether the write fence runs on this replicator: an
+// HA lease at the stream class.
+func (r *Replicator) FenceArmed() bool { return r.gate != nil }
+
+func (r *Replicator) closeDone() { r.doneOnce.Do(func() { close(r.done) }) }
 
 // ReplicateWithLease acquires the single-writer lease at
 // s3://bucket/prefix/lock.json and, only if that succeeds, starts litestream
@@ -589,6 +637,7 @@ func (r *Replicator) Abandon(ctx context.Context) {
 		return
 	}
 	_ = r.store.Close(ctx)
+	r.closeDone()
 }
 
 // Close stops replication (final sync included via litestream's DB.Close)
@@ -608,6 +657,7 @@ func (r *Replicator) Close(ctx context.Context) error {
 	// counts, and its error is returned.
 	_ = r.db.SyncAndWait(ctx)
 	err := r.store.Close(ctx)
+	r.closeDone()
 
 	lease := r.rn.stop()
 	if lease != nil {

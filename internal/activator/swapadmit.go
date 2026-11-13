@@ -89,6 +89,10 @@ func (a *Service) ownedLocked(e *actEntry, waking bool) error {
 	switch {
 	case e == nil || a.entries[e.host] != e:
 		return errSwapNotAwake
+	case e.writeFenced:
+		// The write fence fired (G6 F-C): nothing spawns, a waking
+		// entry's included.
+		return errSwapLeaseLost
 	case !waking && e.state != actAwake: // swapsim:M5
 		return errSwapNotAwake
 	case !waking && servingError(e) != nil:

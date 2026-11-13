@@ -2061,6 +2061,9 @@ func runRouteReplication(r *registry.Registry, rt registry.Route, class string, 
 	if err := replicationRail(rt); err != nil {
 		log.Fatalf("route: %s: %v", rt.Host, err)
 	}
+	if err := replicationHARail(rt, class); err != nil {
+		log.Fatalf("route: %s: %v", rt.Host, err)
+	}
 	prefix := ""
 	if dryRun {
 		prefix = colorFor(os.Stdout).warn("(dry run)") + " "
@@ -2110,6 +2113,21 @@ func replicationRail(rt registry.Route) error {
 		return fmt.Errorf("route hibernates but its row names no database (db_path is empty) — box-wide litestream excludes a hibernating route only when it knows WHERE its database is (`r.Hibernate && r.DBPath != \"\"`, ops.FleetDBs), "+
 			"so this route's file is still being replicated at /etc/litestream.yml's own interval and a rung set here would be honoured by nothing. "+
 			"Give the row its path first (`carlos add --host %s --db <absolute path>`, which rewrites the existing route), then set the rung", rt.Host)
+	}
+	return nil
+}
+
+// routeReplicationHARefusalFmt is copy id cli.route.replication_ha_refusal,
+// approved verbatim in the G6 copy review (approved_g6_fence_copy_test.go).
+const routeReplicationHARefusalFmt = "route %s has high availability on: only the stream class is allowed"
+
+// replicationHARail refuses a batched or daily class on an HA route: HA routes
+// replicate by stream only, because the write fence stands on a stream
+// replicator. A route already on another class keeps it; only setting one is
+// refused here.
+func replicationHARail(rt registry.Route, class string) error {
+	if rt.HA && (class == registry.ReplicationBatched || class == registry.ReplicationDaily) {
+		return fmt.Errorf(routeReplicationHARefusalFmt, rt.Host)
 	}
 	return nil
 }

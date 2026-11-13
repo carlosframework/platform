@@ -572,6 +572,14 @@ type actEntry struct {
 	// not go on past its next check (wakeGoesOn), whatever its lease says.
 	// Under a.mu.
 	retired bool
+	// writeFenced: the write fence fired on this entry's replica (G6 F-C,
+	// writefence.go). From then on it serves nothing (servingError) and
+	// spawns nothing (ownedLocked), and it stands down: an awake entry
+	// stops (StopLeaseLost), a waking one's wake is cancelled. fenceRep is
+	// the replica a watcher watches (watchWriteFenceLocked), so each
+	// replica gets one. Both under a.mu.
+	writeFenced bool
+	fenceRep    Rep
 
 	// stopWhy is why this entry is stopping (beginStopLocked), written under
 	// a.mu; finishStop hands it to a run it interrupts (run spec §5.3).
@@ -1704,6 +1712,19 @@ type Service struct {
 	// TestClaimSpawnIsATestSeam), where every claims-on launch is closed on
 	// this base and claimsSwapRefusal refuses the swap before its raise.
 	claimSpawn func(ctx context.Context, e *actEntry, rt registry.Route, work hostwrite.Work, g Gen) (Gen, Proc, error)
+	// fenceWatchers counts the running write-fence watchers
+	// (watchWriteFence); each ends with its replicator. Tests wait on it.
+	fenceWatchers sync.WaitGroup
+	// fenceWatchStarted, when set, is called under a.mu as a write-fence
+	// watcher starts. It is a test seam; nil in production.
+	fenceWatchStarted func(host string)
+	// retainDB, when set, replaces retainDatabase in doWake: the replica
+	// a wake starts. It is a test seam; nil in production.
+	retainDB func(ctx context.Context, rt registry.Route, l Lease) (Rep, error)
+	// wakeReturned, when set, is called by the wake goroutine once doWake
+	// has returned, before the critical section that ends the wake (wake).
+	// It is a test seam; nil in production.
+	wakeReturned func(host string)
 }
 
 // New wires the state machine to its side-effect backend and due-time store.
@@ -2185,6 +2206,9 @@ func (a *Service) wake(e *actEntry) {
 	if w != nil {
 		w.wakeTook = a.now().Sub(wakeStart)
 	}
+	if a.wakeReturned != nil {
+		a.wakeReturned(e.host)
+	}
 
 	// A due-fired wake CONSUMES the schedule it acted on — here, on success,
 	// and never at stop. The distinction is the whole fix: a worker that goes
@@ -2260,6 +2284,12 @@ func (a *Service) wake(e *actEntry) {
 			republish = republish || listed
 		}
 		e.err = err
+		if e.writeFenced {
+			// A wake the write fence cancelled (writefence.go): every
+			// waiter gets the lost lease's answer, never the cancellation
+			// (which reads as a caller that went away).
+			e.err = fmt.Errorf("%w (write fence: %v)", ErrHALeaseUnavailable, err)
+		}
 		outcome := &stopObservation{uncertain: true}
 		if w != nil && w.stopOutcome != nil {
 			outcome = w.stopOutcome
@@ -2349,7 +2379,14 @@ func (a *Service) wake(e *actEntry) {
 		// already reachable. The fence and bounce checks below come after
 		// it, so a stop they begin cancels it.
 		a.armFirstWatchLocked(e, w)
-		if a.fences[e.host] != 0 || a.shuttingDown {
+		if e.writeFenced {
+			// The write fence fired after doWake returned, when cancelling
+			// the wake did nothing (G6 F-C, F1): the entry stops here,
+			// before e.ready closes, and serves nothing. Its watcher has
+			// already marked it and gone.
+			log.Printf("activator: %s: write fence: standing down (stopping)", e.host)
+			a.beginStopLocked(e, StopLeaseLost)
+		} else if a.fences[e.host] != 0 || a.shuttingDown {
 			why := StopFenced
 			if a.fences[e.host] == 0 {
 				why = StopShutdown
@@ -3386,12 +3423,23 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (*wokenInstance, 
 	if hl, ok := lease.(haLease); ok && hl.HA() && replicationSyncInterval(rt.Replication) == 0 {
 		hl.SetMonitorInterval(time.Second)
 	}
-	rep, err := retainDatabase(ctx, rt, lease)
+	retain := retainDatabase
+	if a.retainDB != nil {
+		retain = a.retainDB
+	}
+	rep, err := retain(ctx, rt, lease)
 	w.rep = rep
 	if err != nil {
 		a.cleanupFailedWake(ctx, e, rt, w, lease)
 		return w, fmt.Errorf("replicate %s: %w", host, err)
 	}
+	// The write fence runs from here (G6 F-C, plan P1-5): its watcher
+	// attaches now, before the files publisher's open below can block on
+	// the store, so an event during it cancels this wake and the failed
+	// wake's cleanup is the one stop.
+	a.mu.Lock()
+	a.watchWriteFenceLocked(e, rep)
+	a.mu.Unlock()
 	// 5a. An HA host's files publisher, owned by the entry and run on the
 	// service's lifetime (region HA P1a): an HA host never serves without
 	// its files published, so a publisher that will not open fails the
@@ -3554,6 +3602,9 @@ func (a *Service) installProcLocked(e *actEntry, rep Rep, proc Proc, g Gen) {
 	if e.route.Rootfs() {
 		a.watchResidentLeaseLocked(e)
 	}
+	// A replica installed on a path other than doWake's gets its
+	// write-fence watcher here; doWake's own is not started twice.
+	a.watchWriteFenceLocked(e, e.rep)
 }
 
 // recordCurrentTierLocked records the tier the entry's current generation

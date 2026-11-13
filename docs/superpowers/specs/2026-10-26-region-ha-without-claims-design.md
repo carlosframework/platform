@@ -233,6 +233,8 @@ The local WAL capture runs every 10 s (`lease.go:96-104`, applied at `:406`). On
 
 The batched and daily classes keep their 5-minute and 24-hour sync intervals (`activator.go:438-443`). In a failover they lose up to that interval. The console states it beside the class, and the terminate drill measures committed-write loss for each class (§21).
 
+On an HA box, a stream instance whose replication has fallen more than 30 seconds behind its local writes refuses new requests at once and stops through its ordinary stop, releasing unclean. A storage outage then loses the writes acknowledged in about the last 32 seconds before that, plus those of requests already running; the stop ends its processes within 30 seconds, or within two minutes when a deploy or a sidecar start is under way. An instance with nothing unsynced is not affected.
+
 ## 6. Who serves
 
 ### 6.1 What serving boxes run (astra-1.11)
