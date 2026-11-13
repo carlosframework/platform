@@ -8,6 +8,7 @@ Two harnesses, neither reaching AWS or tofu:
 Run from the repo root: python3 -m unittest scripts/ppv2_step_test.py
 """
 import argparse
+import base64
 import contextlib
 import copy
 import fcntl
@@ -38,6 +39,8 @@ SOURCES = ['172.31.11.189', '172.31.29.110']
 PUBLIC = ['54.77.110.223', '54.77.110.224']
 INTERFACES = [{'private': SOURCES[0], 'public': PUBLIC[0]}, {'private': SOURCES[1], 'public': PUBLIC[1]}]
 ALARM = 'carlos-dev-ie-proxy-trust'
+CURRENT, PREV = '/opt/carlos/carlos', '/opt/carlos/carlos.prev'
+NEW_BINARY = '{"version":"v0.35.0","features":["ingress-proxy-v2"]}'
 APPLIED_AT = '2026-11-12T10:00:00.000000Z'
 STATES = {'S0': ('true', 'false'), 'S1': ('true', 'true'), 'S2': ('false', 'true'), 'S3': ('false', 'false')}
 EXPECT = {'A': 's1', 'B': 's2', 'R': 's1'}
@@ -47,7 +50,7 @@ TFVARS = (b'{ "ppv2_preserve_client_ip": {"80": true, "443": true},\n'
           b'  "ppv2_proxy_protocol_v2":  {"80": false, "443": false} }\n')
 
 FAKE = r'''
-import json, os, sys, time
+import base64, json, os, sys, time
 from pathlib import Path
 
 name = Path(sys.argv[0]).name
@@ -100,7 +103,14 @@ def invocation(iid, text):
     if 'journalctl' in text:
         return [iid, 'Success', 0, world['journal'][iid] + '\n']
     if 'system/guard/carlos' in text:
-        return [iid, 'Success', 0, world.get('guard', {}).get(iid, 'ppv2-step: guard binary absent') + '\n']
+        slots = world.get('guard', {}).get(iid)
+        if slots is None:
+            return [iid, 'Success', 0, 'ppv2-step: guard binary absent\n']
+        out = ''
+        for slot in ('/opt/carlos/carlos', '/opt/carlos/carlos.prev'):
+            said, rc = slots[slot]
+            out += f'ppv2-step: slot {slot} {rc} {base64.b64encode(said.encode()).decode()}\n'
+        return [iid, 'Success', 0, out]
     return [iid, 'Failed', 1, MARK + 'unknown command']
 
 if name == 'aws':
@@ -1827,9 +1837,9 @@ class PrereqTests(Harness):
                         and 'system/guard/carlos' in json.dumps(c['args'])]
         self.assertEqual(1, len(guard_checks))
         self.assertEqual(sorted(TARGETS), sorted(guard_checks[0]['instances']))
-        # A guard binary that reports the feature passes.
+        # A guard installed with both slots reporting the feature passes.
         self.setUp()
-        self.world['guard'] = {t: '{"version":"v0.35.0","features":["ingress-proxy-v2"]}' for t in TARGETS}
+        self.world['guard'] = {t: {CURRENT: (NEW_BINARY, 0), PREV: (NEW_BINARY, 0)} for t in TARGETS}
         self.run_prereq(expect=0)
         cases = {
             'TG not in S0': (lambda: self.live({'80': 'S1', '443': 'S0'}), 'S1'),
@@ -1848,11 +1858,19 @@ class PrereqTests(Harness):
                                            "are not the NLB's node addresses"),
             'no public address': (lambda: self.world['interfaces'][1].pop('public'), 'no public address'),
             'no interfaces': (lambda: self.world.update(nlb_suffix='net/other/1'), 'no network interfaces'),
-            # W12: an installed guard binary older than the PPv2 gate.
-            'old guard binary': (lambda: self.world.update(guard={TARGETS[1]: 'carlos v0.34.49'}),
-                                 TARGETS[1] + ': the installed guard binary /opt/carlos/system/guard/carlos does not report'),
-            'guard without the feature': (lambda: self.world.update(
-                guard={TARGETS[0]: '{"version":"v0.35.0","features":[]}'}), TARGETS[0] + ': the installed guard binary'),
+            # W12: with the guard installed, an old guard binary can fall
+            # back to carlos.prev, so both slots must report the feature.
+            'guard, old carlos.prev': (lambda: self.world.update(
+                guard={TARGETS[1]: {CURRENT: (NEW_BINARY, 0), PREV: ('{"version":"v0.34.49","features":[]}', 0)}}),
+                TARGETS[1] + ': this box has the guard installed, and its /opt/carlos/carlos.prev does not report '
+                'ingress-proxy-v2 ({"version":"v0.34.49","features":[]})'),
+            'guard, carlos.prev missing': (lambda: self.world.update(
+                guard={TARGETS[0]: {CURRENT: (NEW_BINARY, 0), PREV: ('', 127)}}),
+                TARGETS[0] + ': this box has the guard installed, and its /opt/carlos/carlos.prev does not report '
+                'ingress-proxy-v2 (exit 127)'),
+            'guard, current without the feature': (lambda: self.world.update(
+                guard={TARGETS[0]: {CURRENT: ('carlos v0.34.49', 2), PREV: (NEW_BINARY, 0)}}),
+                TARGETS[0] + ': this box has the guard installed, and its /opt/carlos/carlos does not report'),
         }
         for name, (fault, text) in cases.items():
             with self.subTest(case=name):
@@ -1864,6 +1882,62 @@ class PrereqTests(Harness):
                 self.assertIn('automated checks only', result.stderr)
                 record = json.loads((self.records / 'prereq.json').read_text())
                 self.assertFalse(record['passed'])
+
+
+class GuardCheckTests(unittest.TestCase):
+    """GUARD_CHECK run by a real sh against fake binaries, its output read
+    back by guard_refusals: the same text SSM would carry."""
+
+    def run_check(self, binaries, guard=True):
+        m = load_script()
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for slot, body in binaries.items():
+                path = root / slot.lstrip('/')
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('#!/bin/sh\n' + body + '\n')
+                path.chmod(0o755)
+            if guard:
+                g = root / m.GUARD_BINARY.lstrip('/')
+                g.parent.mkdir(parents=True, exist_ok=True)
+                g.write_text('')
+            script = m.GUARD_CHECK.replace('/opt/carlos/', str(root) + '/opt/carlos/')
+            r = subprocess.run(['sh', '-c', script], capture_output=True, text=True)
+            out = r.stdout.replace(str(root), '')
+        return m.guard_refusals(TARGETS[0], r.returncode, out, r.stderr)
+
+    def test_slots(self):
+        new = "echo '" + NEW_BINARY + "'"
+        old = """echo '{"version":"v0.34.49","features":[]}'"""
+        self.assertEqual([], self.run_check({}, guard=False))
+        self.assertEqual([], self.run_check({CURRENT: new, PREV: new}))
+        reasons = self.run_check({CURRENT: new, PREV: old})
+        self.assertEqual(1, len(reasons))
+        self.assertIn(f'its {PREV} does not report ingress-proxy-v2 ({{"version":"v0.34.49","features":[]}}). '
+                      "The guard's recovery can fall back", reasons[0])
+        reasons = self.run_check({CURRENT: new})
+        self.assertEqual(1, len(reasons))
+        self.assertIn(f'its {PREV} does not report', reasons[0])
+        # A binary that prints the feature but fails is not trusted.
+        reasons = self.run_check({CURRENT: new + '; exit 3', PREV: new})
+        self.assertEqual(1, len(reasons))
+        self.assertIn(f'its {CURRENT} does not report', reasons[0])
+        self.assertEqual(2, len(self.run_check({CURRENT: old, PREV: 'exit 1'})))
+        self.assertIn('(exit 1)', self.run_check({CURRENT: new, PREV: 'exit 1'})[0])
+        # Astra P1: a binary that prints a forged exit line and slot marker
+        # must not pass with its real exit code moved elsewhere.
+        forged = "printf '%s\\n' '" + NEW_BINARY + "' 'ppv2-step: exit 0' 'ppv2-step: slot diagnostic'; exit 3"
+        reasons = self.run_check({CURRENT: forged, PREV: new})
+        self.assertEqual(1, len(reasons))
+        self.assertIn(f'its {CURRENT} does not report', reasons[0])
+        # Nor can one slot's output answer for the other slot.
+        fake_prev = 'ppv2-step: slot /opt/carlos/carlos.prev 0 ' + base64.b64encode(NEW_BINARY.encode()).decode()
+        reasons = self.run_check({CURRENT: new + "; echo '" + fake_prev + "'", PREV: old})
+        self.assertEqual(1, len(reasons))
+        self.assertIn(f'its {PREV} does not report', reasons[0])
+        # A malformed answer refuses both slots.
+        m = load_script()
+        self.assertEqual(2, len(m.guard_refusals(TARGETS[0], 0, 'garbage\n', '')))
 
 
 if __name__ == '__main__':

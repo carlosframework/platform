@@ -502,7 +502,7 @@ func TestEdgeTrustVerbAnswers(t *testing.T) {
 		{"no socket, host.env unarmed", drainCallResult{V: 1, AgentDown: true, Error: "dial"}, nil, "", 0, []string{"trust-status"}, 2, "", "edge: this box is not armed for PROXY protocol\n"},
 		{"no socket, host.env armed", drainCallResult{V: 1, AgentDown: true, Error: "dial"}, nil, "172.31.29.110", 0, []string{"trust-barrier"}, 1, "", "edge: the agent's drain socket is not answering\n"},
 		{"no route, host.env unarmed", drainCallResult{V: 1, NoRoute: true, Error: "404"}, nil, "", 0, []string{"trust-barrier"}, 2, "", "edge: this box is not armed for PROXY protocol\n"},
-		{"no route, host.env armed", drainCallResult{V: 1, NoRoute: true, Error: "404"}, nil, "172.31.29.110", 0, []string{"trust-status"}, 1, "", "edge: the agent does not serve the trust routes: an older release, or not restarted since the key was set\n"},
+		{"no route, host.env armed", drainCallResult{V: 1, NoRoute: true, Error: "404"}, nil, "172.31.29.110", 0, []string{"trust-status"}, 1, "", "edge: the agent does not serve the trust routes: an older release, or not restarted since CARLOS_INGRESS_PROXY_SOURCES was set\n"},
 		{"agent error", drainCallResult{V: 1, Error: "edge: write trust barrier: disk\nfull"}, nil, "", 0, []string{"trust-barrier"}, 1, "", "edge: edge: write trust barrier: disk full\n"},
 		{"child failed", drainCallResult{}, errors.New("the drain call failed"), "", 0, []string{"trust-barrier"}, 1, "", "edge: the drain call failed\n"},
 		{"no answer", drainCallResult{V: 1}, nil, "", 0, []string{"trust-status"}, 1, "", "edge: the agent answered nothing usable\n"},

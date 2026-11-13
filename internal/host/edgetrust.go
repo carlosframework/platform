@@ -513,11 +513,11 @@ func (cmd edgeTrustCommand) run(ctx context.Context, args []string, out, stderr 
 	case r.NoRoute:
 		// A socket without the routes: a box not armed (whose socket
 		// serves other verbs), or an agent older than the routes or not
-		// restarted since the key was set. host.env tells which.
+		// restarted since CARLOS_INGRESS_PROXY_SOURCES was set. host.env tells which.
 		if getenv, err := cmd.hostEnv(); err == nil && !proxySourcesSet(getenv) {
 			return fail(2, errEdgeNotArmed.Error())
 		}
-		return fail(1, "the agent does not serve the trust routes: an older release, or not restarted since the key was set")
+		return fail(1, "the agent does not serve the trust routes: an older release, or not restarted since CARLOS_INGRESS_PROXY_SOURCES was set")
 	case r.Error != "":
 		return fail(1, oneLine(r.Error))
 	}

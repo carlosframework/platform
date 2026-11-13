@@ -15,11 +15,12 @@ them changes PPv2 while preservation is off, so no node can pass through S3.
 
   prereq    the automated part of the prerequisites (spec 6.1): both target
             groups in S0, every target armed with the NLB's node addresses,
-            barrier down, the trust alarm OK, and on every target the
-            installed guard binary (/opt/carlos/system/guard/carlos) absent
-            or reporting ingress-proxy-v2. Writes prereq.json with the NLB's
-            public addresses. Versions, the bootstrap object hash and a
-            delivered alarm notification are still checked by hand.
+            barrier down, the trust alarm OK, and on every box with the
+            guard installed, both /opt/carlos/carlos and /opt/carlos/carlos.prev
+            reporting ingress-proxy-v2. Writes prereq.json with the NLB's
+            public addresses. Versions, the bootstrap object hash, the group
+            module version and a delivered alarm notification are still
+            checked by hand.
   apply     makes one step on one target group through a targeted tofu plan,
             writes <step>-applied.json, then goes straight into convergence:
             it polls target health in BOTH target groups every 10 s, from
@@ -74,6 +75,7 @@ Exit codes: 0 done or passed, 1 refused or failed, 2 invalid arguments,
 130 interrupted.
 """
 import argparse
+import base64
 from collections import namedtuple
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -117,11 +119,23 @@ TRUST_STATUS = '/opt/carlos/carlos system edge trust-status'
 LISTENERS = ('80', '443')
 TRUST_KEYS = {'armed', 'barrier', 'edge_instance', 'counters', 'proxied_by_node', 'by_listener'}
 # The guard binary guard-arm installs; app updates do not refresh it, and an
-# old one's `guard-exec recover` has no PPv2 gate (spec 6.1).
+# old one's `guard-exec recover` can run /opt/carlos/carlos.prev without a
+# PPv2 gate (spec 6.1). carlos.prev only ever stays as it is or becomes the
+# outgoing current binary, and the current binary cannot go below vN on an
+# armed box. So once both slots report the feature, whatever an old guard
+# picks carries the full activation guard, and the guard binary itself stops
+# mattering. On a box with the guard installed, prereq checks both slots.
 GUARD_BINARY = '/opt/carlos/system/guard/carlos'
 GUARD_ABSENT = 'ppv2-step: guard binary absent'
-GUARD_CHECK = (f'g={GUARD_BINARY}; if [ -e "$g" ] || [ -L "$g" ]; then "$g" version --json; '
+GUARD_SLOTS = ('/opt/carlos/carlos', '/opt/carlos/carlos.prev')
+GUARD_SLOT_MARK = 'ppv2-step: slot'
+# One line per slot: the mark, the slot, its exit code and its output in
+# base64, so nothing a binary prints can pose as another slot's answer.
+GUARD_CHECK = (f'g={GUARD_BINARY}; if [ -e "$g" ] || [ -L "$g" ]; then '
+               f'for b in {" ".join(GUARD_SLOTS)}; do out=$("$b" version --json 2>&1); rc=$?; '
+               f'echo "{GUARD_SLOT_MARK} $b $rc $(printf %s "$out" | base64 -w0)"; done; '
                f"else echo '{GUARD_ABSENT}'; fi")
+GUARD_SLOT_RE = re.compile(r'^' + re.escape(GUARD_SLOT_MARK) + r' (\S+) (\d+)(?: ([A-Za-z0-9+/=]*))?$')
 FEATURE = 'ingress-proxy-v2'
 ARMED_LINE = 'edge: proxy protocol: armed on'
 JOURNAL = "journalctl -u carlos-edge.service -o cat --no-pager | grep -F '%s' | tail -n 1" % ARMED_LINE
@@ -1511,14 +1525,12 @@ def cmd_prereq(args, cloud):
                 reasons.append(f'{iid}: no armed line in the carlos-edge journal')
             elif sorted(match.group(1).split(',')) != private:
                 reasons.append(f"{iid} trusts {match.group(1)}, not the NLB's node addresses {','.join(private)}")
-        # The installed guard binary: guard-arm copies it, app updates do not
-        # refresh it, and an old one's guard-exec recover has no PPv2 gate.
+        # On a box with the guard installed, both slots an old guard binary
+        # can run must report the feature (GUARD_SLOTS).
         guards = {}
         for iid, (code, stdout, stderr) in cloud.ssm(targets, GUARD_CHECK).items():
-            guards[iid] = one_line(stdout or stderr)[:300]
-            reason = guard_refusal(iid, code, stdout, stderr)
-            if reason:
-                reasons.append(reason)
+            guards[iid] = one_line(stdout or stderr)[:600]
+            reasons.extend(guard_refusals(iid, code, stdout, stderr))
         alarms = cloud.aws('cloudwatch', 'describe-alarms', '--alarm-names', args.alarm).get('MetricAlarms') or []
         alarm = [a for a in alarms if a.get('AlarmName') == args.alarm]
         if not alarm:
@@ -1543,20 +1555,48 @@ def cmd_prereq(args, cloud):
     return 1
 
 
-def guard_refusal(iid, code, stdout, stderr):
-    """Why the installed guard binary on iid would let a pre-vN predecessor
-    run (it does not report ingress-proxy-v2), or None (absent, or it does)."""
+def guard_slots(stdout):
+    """GUARD_CHECK's answer on a box with the guard installed: each slot's
+    (output, exit code), or None unless it is exactly one well-formed line
+    per slot in GUARD_SLOTS, in order, and nothing else."""
+    lines = [line for line in (stdout or '').splitlines() if line.strip()]
+    if len(lines) != len(GUARD_SLOTS):
+        return None
+    slots = {}
+    for line, slot in zip(lines, GUARD_SLOTS):
+        match = GUARD_SLOT_RE.match(line.strip())
+        if not match or match.group(1) != slot:
+            return None
+        try:
+            out = base64.b64decode(match.group(3) or '', validate=True).decode('utf-8', 'replace')
+        except ValueError:
+            return None
+        slots[slot] = (out.strip(), int(match.group(2)))
+    return slots
+
+
+def guard_refusals(iid, code, stdout, stderr):
+    """Why iid's guard could fall back to a binary below vN: one reason per
+    slot in GUARD_SLOTS that does not report ingress-proxy-v2; empty when the
+    guard is absent or both slots report it."""
     text = (stdout or '').strip()
     if code == 0 and text == GUARD_ABSENT:
-        return None
-    if code == 0:
-        doc = first_json(text, 'features')
-        if doc and isinstance(doc.get('features'), list) and FEATURE in doc['features']:
-            return None
-    said = one_line(text or stderr)[:200] or f'exit {code}'
-    return (f'{iid}: the installed guard binary {GUARD_BINARY} does not report {FEATURE} ({said}); '
-            'app updates do not refresh it, so its guard-exec recover has no PPv2 gate. Bring it to vN or later '
-            'on this box before the key is published')
+        return []
+    slots = (guard_slots(stdout) if code == 0 else None) or {}
+    reasons = []
+    for slot in GUARD_SLOTS:
+        out, rc = slots.get(slot, ('', None))
+        if rc == 0:
+            doc = first_json(out, 'features')
+            if doc and isinstance(doc.get('features'), list) and FEATURE in doc['features']:
+                continue
+        said = one_line(out)[:200] or (f'exit {rc}' if rc is not None else
+                                       one_line(text or stderr)[:200] or f'exit {code}')
+        reasons.append(f'{iid}: this box has the guard installed, and its {slot} does not report {FEATURE} '
+                       f"({said}). The guard's recovery can fall back to that binary without a PROXY protocol "
+                       'check. Apply a release at vN or later once more so both /opt/carlos/carlos and '
+                       '/opt/carlos/carlos.prev are vN or later, then run prereq again')
+    return reasons
 
 
 def cmd_sync_tfvars(args, cloud):
