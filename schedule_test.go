@@ -266,9 +266,9 @@ func TestRenderScheduleList(t *testing.T) {
 	renderScheduleList(&buf, res, now)
 
 	want := "schedules for bab/app (updated 2026-08-23T22:14:09Z)\n" +
-		"  NAME       WHEN            PATH\n" +
-		"  reminders  cron 0 8 * * *  /jobs/reminders\n" +
-		"  sync       every 6h        /jobs/sync\n" +
+		"  NAME       WHEN              PATH\n" +
+		"  reminders  cron 0 8 * * *    /jobs/reminders\n" +
+		"  sync       every 6h, spread  /jobs/sync\n" +
 		"\n" +
 		"instances\n" +
 		"  a.bab.oncarlos.com  (box carlos-ie-1, reported 12s ago)\n" +
@@ -441,5 +441,23 @@ func TestScheduleVerbRefusals(t *testing.T) {
 	scheduleAt := strings.Index(out, "\n"+wantLine)
 	if restartAt == -1 || scheduleAt == -1 || scheduleAt < restartAt {
 		t.Fatalf("carlos help does not list schedule after restart:\n%s", out)
+	}
+}
+
+// The declaration table says which every-schedules are spread and which
+// fire every instance together; a cron line is neither.
+func TestRenderScheduleTableMarksSpreadAndAligned(t *testing.T) {
+	var b strings.Builder
+	renderScheduleTable(&b, []schedule.Schedule{
+		{Name: "digest", Cron: "0 9 * * *", Path: "/jobs/digest"},
+		{Name: "sweep", Every: "1h", Path: "/jobs/sweep"},
+		{Name: "together", Every: "1h", Aligned: true, Path: "/jobs/together"},
+	})
+	want := "  NAME      WHEN               PATH\n" +
+		"  digest    cron 0 9 * * *     /jobs/digest\n" +
+		"  sweep     every 1h, spread   /jobs/sweep\n" +
+		"  together  every 1h, aligned  /jobs/together\n"
+	if got := b.String(); got != want {
+		t.Fatalf("renderScheduleTable =\n%s\nwant\n%s", got, want)
 	}
 }

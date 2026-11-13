@@ -31,9 +31,12 @@ const scheduleUsage = `usage: carlos schedule <ls|set|rm|run> [flags]
   ls  --app <a> [flags]
                   this app's declared schedules, plus what each instance
                   reports it will do next and what happened last
-  set --app <a> --name <n> (--every <dur> | --cron "<5 fields>") --path </p> [flags]
+  set --app <a> --name <n> (--every <dur> [--aligned] | --cron "<5 fields>") --path </p> [flags]
                   declare a schedule, or replace one already declared under
-                  the same name
+                  the same name. an --every schedule is spread: each
+                  instance fires at its own fixed point in the period, so
+                  the app's instances are not all woken at once. --aligned
+                  fires every instance together on the period's boundary
   rm  --app <a> --name <n> [flags]
                   remove a declared schedule
   run --app <a> --name <n> [flags]
@@ -53,7 +56,7 @@ tick is due (within ~15s of a run, or at the schedule's next occurrence).
 const scheduleLsUsage = `usage: carlos schedule ls --app <a> [--account <a>] [--account-id <id>] [--console <origin>]
 `
 
-const scheduleSetUsage = `usage: carlos schedule set --app <a> --name <n> (--every <dur> | --cron "<5 fields>") --path </p> [--account <a>] [--account-id <id>] [--console <origin>]
+const scheduleSetUsage = `usage: carlos schedule set --app <a> --name <n> (--every <dur> [--aligned] | --cron "<5 fields>") --path </p> [--account <a>] [--account-id <id>] [--console <origin>]
 `
 
 const scheduleRmUsage = `usage: carlos schedule rm --app <a> --name <n> [--account <a>] [--account-id <id>] [--console <origin>]
@@ -128,6 +131,7 @@ func runScheduleSet(args []string) {
 	every := fs.String("every", "", "fire every duration, whole minutes only (1m to 720h) — give this or --cron, not both")
 	cron := fs.String("cron", "", `fire on a 5-field cron expression ("min hour dom mon dow") — give this or --every, not both`)
 	path := fs.String("path", "", "absolute path on the app's own instance to POST at each fire")
+	aligned := fs.Bool("aligned", false, "with --every: fire every instance together on the period's boundary. without it each instance fires at its own fixed point in the period")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := consoleOption(fs, "console to record through (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, scheduleSetUsage)
@@ -138,6 +142,9 @@ func runScheduleSet(args []string) {
 		Every: strings.TrimSpace(*every),
 		Cron:  strings.TrimSpace(*cron),
 		Path:  strings.TrimSpace(*path),
+		// Declarative like the rest of set: leaving --aligned off a schedule
+		// that had it puts the schedule back to spread.
+		Aligned: *aligned,
 	}
 	// Client-side gate before the server's, restart's and apps create's
 	// pattern: a request the console is certain to refuse should cost a
@@ -160,14 +167,20 @@ func runScheduleSet(args []string) {
 	if err != nil {
 		log.Fatalf("schedule set: %v", err)
 	}
-	// "first fire" is computed from OUR OWN validated spec, not read back
+	// The fire time is computed from OUR OWN validated spec, not read back
 	// off the response: the console's answer carries every declared
 	// schedule (scheduleAnswer), not just the one just set, and this value
-	// is already known client-side the moment Validate() succeeded.
-	fmt.Fprintf(stdout, "%s %s for %s/%s — %s → POST %s; first fire at %s (UTC); boxes pick it up within "+
+	// is already known client-side the moment Validate() succeeded. A spread
+	// schedule has no one fire time to print: each instance's is its own.
+	first := "first fire at " + sp.Next(time.Now()).UTC().Format(time.RFC3339) + " (UTC)"
+	if sc.Spread() {
+		first = "spread: each instance fires at its own fixed point in every " + strings.TrimPrefix(sp.String(), "every ") +
+			", the first time within one period (--aligned fires them all together)"
+	}
+	fmt.Fprintf(stdout, "%s %s for %s/%s — %s → POST %s; %s; boxes pick it up within "+
 		"seconds — `carlos schedule ls --app %s` shows each instance's next run\n",
 		colorFor(stdout).ok("recorded"), sc.Name, res.Account, res.App, sp.String(), sc.Path,
-		sp.Next(time.Now()).UTC().Format(time.RFC3339), res.App)
+		first, res.App)
 }
 
 func runScheduleRm(args []string) {
@@ -298,8 +311,14 @@ func renderScheduleTable(w io.Writer, scs []schedule.Schedule) {
 		}
 		sp, err := sc.Spec()
 		when := sp.String()
-		if err != nil {
+		switch {
+		case err != nil:
 			when = "(invalid: " + err.Error() + ")"
+		case sc.Spread():
+			// Each instance's own point in the period is its "next" below.
+			when += ", spread"
+		case sc.Every != "":
+			when += ", aligned"
 		}
 		whens[i] = when
 		if n := len(when); n > whenW {

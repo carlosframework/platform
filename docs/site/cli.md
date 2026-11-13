@@ -884,6 +884,26 @@ carlos schedule set --app hello --name nightly --every 6h --path /jobs/nightly
 
 `--every` takes whole minutes, from `1m` up to `720h`; `--cron` takes a
 five-field expression instead, and you give one or the other, never both.
+
+An `--every` schedule is spread. Each instance of the app fires at its own
+point in the period, and that point is fixed by the instance's host name: it
+is the same after a restart, after a move to another box, and when you
+declare the schedule again. One instance's runs are always exactly one period
+apart. Across the app the instances land evenly over the whole period, so an
+hourly schedule on a hundred instances wakes about one every 36 seconds and
+never all hundred at the top of the hour. Your handler does not change. Two
+schedules with the same period share an instance's point, and an instance's
+6h run falls on one of its 1h runs, so several schedules wake it once. The
+spread covers the whole period however long it is: an `--every 24h` schedule
+runs once a day on each instance, at any time of day.
+
+Add `--aligned` to fire every instance together on the period's boundary
+(the top of the hour for `1h`, midnight UTC for `24h`), as every schedule did
+before spreading. Setting the schedule again without `--aligned` spreads it
+again. A `--cron` schedule names a time of day and is never spread; it fires
+at that moment on every instance. `carlos schedule ls` marks each `--every`
+schedule `spread` or `aligned`, and each instance's `next in` is its own.
+
 `carlos schedule ls` prints the declared schedules alongside what each
 instance reports it will do next and what it did last. `carlos schedule run
 --app hello --name nightly` asks for one out-of-band run on top of the normal

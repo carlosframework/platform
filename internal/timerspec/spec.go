@@ -1,5 +1,6 @@
 // This file is the timers.spec column's grammar: parse the three stored
-// shapes ("every <duration>", "cron <5 fields>", "at <unix>"), compute each
+// shapes ("every <duration>" with an optional " offset <seconds>s",
+// "cron <5 fields>", "at <unix>"), compute each
 // one's next fire from now (spec §6.1's coalescing — always from now, never
 // from the scheduled time), and render the canonical text back for
 // Converge and Runner to store and for `carlos schedule ls` to show.
@@ -7,6 +8,8 @@
 package timerspec
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strconv"
@@ -33,25 +36,69 @@ const (
 type Spec struct {
 	Kind  string
 	Every time.Duration
-	Cron  *CronExpr
-	At    time.Time
+	// Offset is an every-row's phase: it fires at Offset past each
+	// epoch-aligned boundary of Every. Zero is the boundary itself. Whole
+	// seconds, 0 <= Offset < Every. It lives in the row's own spec text, so
+	// whoever holds the row (the runner, the activator's residency rule, a
+	// box the instance moved to) computes the same next fire with no other
+	// input. Converge is what sets it, from SpreadOffset.
+	Offset time.Duration
+	Cron   *CronExpr
+	At     time.Time
 }
 
-// ParseSpec reads the canonical column text: "every <duration>",
-// "cron <5 fields>", "at <unix>". String is its inverse.
+// SpreadOffset is the phase of host within an every-period: a hash of the
+// host name alone, reduced to whole seconds in [0, every). The instances of
+// one app land uniformly over the period and not all on its boundary, where
+// each would be awake for the same idle window.
+//
+// A function of the host and the period only, so it is the same after an
+// agent restart, on another box, and when the schedule is declared again.
+// The schedule's name is left out on purpose: two schedules of one instance
+// with the same period share a phase, and because one hash is reduced by
+// each period, a period that divides another (1h and 6h) fires on one of
+// the shorter one's ticks. An instance with several schedules is woken once
+// for them, not once each.
+func SpreadOffset(host string, every time.Duration) time.Duration {
+	e := uint64(every / time.Second)
+	if e == 0 {
+		return 0
+	}
+	sum := sha256.Sum256([]byte(host))
+	return time.Duration(binary.BigEndian.Uint64(sum[:8])%e) * time.Second
+}
+
+// ParseSpec reads the canonical column text: "every <duration>" or
+// "every <duration> offset <seconds>s", "cron <5 fields>", "at <unix>".
+// String is its inverse.
 func ParseSpec(s string) (Spec, error) {
 	kind, rest, _ := strings.Cut(strings.TrimSpace(s), " ")
 	rest = strings.TrimSpace(rest)
 	switch kind {
 	case "every":
-		d, err := time.ParseDuration(rest)
+		fields := strings.Fields(rest)
+		if len(fields) != 1 && (len(fields) != 3 || fields[1] != "offset") {
+			return Spec{}, fmt.Errorf("every: %q: want <duration> or <duration> offset <seconds>s", rest)
+		}
+		d, err := time.ParseDuration(fields[0])
 		if err != nil {
 			return Spec{}, fmt.Errorf("every: %w", err)
 		}
 		if err := ValidEvery(d); err != nil {
 			return Spec{}, err
 		}
-		return Spec{Kind: KindSchedule, Every: d}, nil
+		sp := Spec{Kind: KindSchedule, Every: d}
+		if len(fields) == 3 {
+			off, err := time.ParseDuration(fields[2])
+			if err != nil {
+				return Spec{}, fmt.Errorf("every: offset: %w", err)
+			}
+			if off < 0 || off >= d || off%time.Second != 0 {
+				return Spec{}, fmt.Errorf("every: offset %s: want whole seconds from 0 to less than %s", fields[2], shortEvery(d))
+			}
+			sp.Offset = off
+		}
+		return sp, nil
 	case "cron":
 		c, err := ParseCron(rest)
 		if err != nil {
@@ -83,6 +130,8 @@ func ValidEvery(d time.Duration) error {
 
 func (s Spec) String() string {
 	switch {
+	case s.Every > 0 && s.Offset > 0:
+		return "every " + shortEvery(s.Every) + " offset " + strconv.FormatInt(int64(s.Offset/time.Second), 10) + "s"
 	case s.Every > 0:
 		return "every " + shortEvery(s.Every)
 	case s.Cron != nil:
@@ -112,17 +161,23 @@ func shortEvery(d time.Duration) string {
 	}
 }
 
-// Next is the first fire strictly after now — epoch-aligned for every,
-// minute-stepped for cron, the instant itself for a pending once and the
+// Next is the first fire strictly after now — epoch-aligned for every and
+// then shifted by the row's Offset, so one row's fires are always exactly
+// Every apart, minute-stepped for cron, the instant itself for a pending once and the
 // zero time for a once that has passed. Always from now, never from the
 // scheduled time: that is what coalesces a missed run into one (spec §6.1).
 func (s Spec) Next(now time.Time) time.Time {
 	now = now.UTC()
 	switch {
 	case s.Every > 0:
-		n := now.Unix()
 		e := int64(s.Every / time.Second)
-		return time.Unix((n/e+1)*e, 0).UTC()
+		o := int64(s.Offset / time.Second)
+		n := now.Unix() - o
+		k := n / e
+		if n < 0 && n%e != 0 {
+			k-- // floor, not truncation, for an instant before the first offset
+		}
+		return time.Unix((k+1)*e+o, 0).UTC()
 	case s.Cron != nil:
 		return s.Cron.Next(now)
 	default:

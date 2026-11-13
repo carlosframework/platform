@@ -313,3 +313,53 @@ and nowhere else — see §4, this is not a blanket "confirm inert". Two checks:
 
 The separate idle-window tightening (15m → 90s) is verified on the *next*
 branch, against the same apps.
+
+## 8. Addendum, 2026-11-12: every-schedules are spread per instance
+
+A declaration is fanned out to every instance of the app, and an `every`
+fire was the epoch-aligned boundary, so every instance was due in the same
+second. Each tick earns its instance one idle window, so for that window
+after each boundary the whole population was resident together. Measured
+with 100 instances on `every 1h` and a 15m window: 27 awake on average,
+100 at the peak. Hibernation lowered the average and left the peak.
+
+The change: an `every` row fires at a per-host offset into the period.
+
+- **The offset.** `timerspec.SpreadOffset(host, every)`: the first 8 bytes
+  of sha256(host), modulo the period in seconds. It depends on the host
+  name and the period only, so it survives an agent restart, a move to
+  another box and declaring the schedule again. The schedule's name is not
+  an input: two schedules of one instance with the same period share a
+  phase, and a period that divides another (1h, 6h) fires on one of the
+  shorter one's ticks, so an instance with several schedules is still
+  woken once.
+- **Where it lives.** In the row's spec text: `every 1h offset 1234s`.
+  `Spec.Next` is `boundary + offset`, so the runner's re-arm, the duty
+  advance, `holdsAwake` and a row carried by a move all agree with no
+  second input, and one row's fires are exactly one period apart.
+- **No cap.** The spread covers the whole period at any length. The first
+  fire after a declaration was already up to one period away. A schedule
+  that means a time of day is a `cron` line.
+- **Default on, `aligned` opts out.** `schedules.json` gains
+  `"aligned": true` per schedule (`carlos schedule set --aligned`). Absent
+  means spread, so every existing declaration is spread with no change to
+  the app or its handler. Nothing in the tree depends on instances being
+  ticked together. `cron` and one-shots are never spread.
+- **Upgrade.** A row written before this carries `every 1h`. The first
+  converge pass of the new agent (at start) sees a different spec text and
+  re-arms the row at its spread time, as it does for any changed spec:
+  new registration, attempts reset. That one interval is between zero and
+  two periods long. Toggling `aligned` moves rows the same way.
+- **§3.2 and §3.3 need nothing.** The idle sweep's guard reads each host's
+  own `next_at` (`EarliestTimers`), and `HoldsAwake` compares the gap
+  between two fires with the idle window; the offset changes neither.
+
+A hash is not a comb: 100 hosts over an hour put about 33 in the busiest
+15 minutes, where an even comb would put 25.
+
+A box that predates the offset grammar cannot parse `every 1h offset
+1234s`. If it is handed such a row (a move or an HA wake state from a
+newer box) its runner drops the row as a bad spec and its own converger
+writes the aligned one back; the wake-state check on such a box
+(`internal/registry/ha_departures.go`) refuses the state. Upgrade the
+receiving side first.

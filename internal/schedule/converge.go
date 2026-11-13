@@ -301,7 +301,12 @@ func (c *Converger) convergeHost(ctx context.Context, rt registry.Route, decl De
 	keep := map[string]bool{}
 	changed := false
 	for _, sc := range decl.Schedules {
-		sp, err := sc.Spec()
+		// SpecFor, not Spec: a spread every-schedule's row carries this
+		// host's offset in its spec text. A row written before spread, or
+		// while the schedule was aligned, has a different text, so the
+		// comparison below re-arms it at the spread time on this pass. That
+		// is the whole upgrade path, and the way back too.
+		sp, err := sc.SpecFor(rt.Host)
 		if err != nil {
 			log.Printf("schedule: %s: schedule %q has an invalid spec (%v) — skipped", rt.Host, sc.Name, err)
 			continue

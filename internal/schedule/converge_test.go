@@ -9,6 +9,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/timerspec"
 )
 
 func TestHoldsAwakeWhenTheIntervalIsInsideTheIdleWindow(t *testing.T) {
@@ -104,7 +105,13 @@ func TestConvergeMaterialisesDeclarationPerExecInstance(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", h, err)
 		}
-		if tm.Kind != KindSchedule || tm.Spec != "every 6h" || tm.Path != "/jobs/sync" || tm.NextAt != at("2026-08-23T18:00:00Z").Unix() {
+		// Spread: the row carries this host's own offset into the 6h, and
+		// its first fire is that point, within one period of now.
+		sp, err := ParseSpec(tm.Spec)
+		if err != nil {
+			t.Fatalf("%s: %v", h, err)
+		}
+		if tm.Kind != KindSchedule || sp.Every != 6*time.Hour || sp.Offset != timerspec.SpreadOffset(h, 6*time.Hour) || tm.Path != "/jobs/sync" || tm.NextAt != sp.Next(now).Unix() {
 			t.Fatalf("%s: %+v", h, tm)
 		}
 	}

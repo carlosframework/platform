@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/timerspec"
 )
 
 const MaxSchedulesPerApp = 20
@@ -69,11 +70,40 @@ type Schedule struct {
 	Every string `json:"every,omitempty"`
 	Cron  string `json:"cron,omitempty"`
 	Path  string `json:"path"`
+	// Aligned keeps an every-schedule on the period's epoch-aligned
+	// boundary on every instance at once. Absent, which is every
+	// declaration written before the field existed, each instance fires at
+	// its own offset into the period (SpecFor). Spread is the default
+	// because a declaration is fanned out to every instance of the app and
+	// a tick earns each one an idle window: aligned, a box has to hold all
+	// of them awake together after each boundary. Not valid with cron,
+	// which names a wall-clock moment and is never spread.
+	Aligned bool `json:"aligned,omitempty"`
 }
 
-// Spec is the schedule as the box stores it. Exactly one of every/cron.
+// Spread reports whether the schedule's instances fire at their own offsets
+// into the period, not together: an every-schedule not declared aligned.
+func (s Schedule) Spread() bool { return s.Every != "" && !s.Aligned }
+
+// SpecFor is the schedule as host's timers row stores it: Spec, with the
+// host's own offset into the period when the schedule is spread.
+func (s Schedule) SpecFor(host string) (Spec, error) {
+	sp, err := s.Spec()
+	if err != nil {
+		return Spec{}, err
+	}
+	if s.Spread() {
+		sp.Offset = timerspec.SpreadOffset(host, sp.Every)
+	}
+	return sp, nil
+}
+
+// Spec is the schedule as declared, with no instance's offset. Exactly one
+// of every/cron.
 func (s Schedule) Spec() (Spec, error) {
 	switch {
+	case s.Aligned && s.Cron != "":
+		return Spec{}, errors.New("--aligned goes with --every: a cron schedule already fires at the same moment on every instance")
 	case s.Every != "" && s.Cron != "":
 		return Spec{}, errors.New("give --every or --cron, not both")
 	case s.Every != "":
