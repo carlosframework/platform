@@ -391,6 +391,9 @@ type Edge struct {
 	// plain tracks :80's requests for the fixed box's ingress drain only
 	// (ingressdrain.go); §25's connection drain never touches it.
 	plain connDrain
+	// proxy is the PROXY protocol v2 ingress (proxyingress.go): nil unless
+	// CARLOS_INGRESS_PROXY_SOURCES armed it at start.
+	proxy atomic.Pointer[proxyIngress]
 	// certs is the certificate mirror newCertMirror built, which control
 	// requests choose their TLS name from (hadrain.go).
 	certs atomic.Pointer[certMirror]
@@ -5108,6 +5111,16 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT)
 
+	// PROXY protocol on the public listeners (proxyingress.go): armed only
+	// by a non-empty CARLOS_INGRESS_PROXY_SOURCES, and never in dev mode.
+	// The barrier file is read here, before either listener binds and
+	// before the ready hook hands the Edge to the agent's socket.
+	if !*dev {
+		if err := e.loadProxyIngress(os.Getenv, dataDir); err != nil {
+			log.Fatal(err)
+		}
+	}
+
 	// The Edge is fully configured here — every EnableXxx applied and the
 	// route table rebuilt behind them — and nothing is listening yet.
 	if ready != nil {
@@ -5308,8 +5321,15 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	if err != nil {
 		log.Fatal(err)
 	}
+	// Outermost, after the hairpin: hairpinListener.Accept still classifies
+	// the raw socket and never waits on a header. Unarmed, a no-op.
+	httpsLn, httpLn = e.wrapProxyIngress(httpsSrv, httpSrv, httpsLn, httpLn)
 	e.conns.serve(httpsSrv, httpSrv)
 	log.Print(listenersLine(httpLn, *httpAddr, httpsLn, *httpsAddr))
+	if p := e.proxy.Load(); p != nil {
+		log.Print(p.armedLine())
+		go e.runProxyJournal() // process-lifetime; never stopped
+	}
 
 	// :80 serves the ACME HTTP-01 challenge and redirects everything else.
 	go func() {

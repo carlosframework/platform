@@ -343,3 +343,136 @@ To restore the previous time daemon, run NEEDRESTART_MODE=l DEBIAN_FRONTEND=noni
 Do not continue to G3 step 4 after a failed check.
 
 For new fixed boxes, have the deployment's host-init copy the reviewed `scripts/region-ha-g3/chrony-fixed-box.sh` to the box and run it with `</dev/null` after the `carlos` account and `/etc/carlos` exist. Do not apply that user_data change to running boxes, and never re-run user_data on a live box. A user_data change in the flagship root can stop and start the box. Keep this first-boot change separate from the attended convergence above.
+
+## PROXY protocol v2 on the region NLBs
+
+A region NLB can pass the client address to its targets in a PROXY protocol v2 header instead of by client IP preservation. The design is in `docs/superpowers/specs/2026-11-12-edge-proxy-protocol-design.md`. This section is for the operator who runs the cutover and for anyone who rolls a release onto NLB targets afterwards.
+
+A target group is in one of four states: S0 (preservation on, PPv2 off, today), S1 (preservation on, PPv2 on; targets ignore the header), S2 (preservation off, PPv2 on; the goal), and S3 (preservation off, PPv2 off; forbidden, because a client's own header would be believed). The step tool moves S0 to S1, S1 to S2 and S2 to S1. Nothing turns PPv2 off.
+
+### Order and gates
+
+- Dev IE first, in a dev #421 window, after vN is on dev.
+- Flagship US only after every dev witness row passes, in a flagship window with the lock posted on #421, and before G6 opens the US NLB to customers.
+- Never in the same window as a release roll or a group roll. The one exception is the group roll the prerequisites ask for.
+- The first apply of each kind needs the agent manager's GO.
+
+### Prerequisites, per NLB
+
+In this order:
+
+1. Every target in both target groups runs vN or later. Roll fixed boxes. Replace members through the group roll onto a launch template naming vN.
+2. The region's `boot/bootstrap-object` and `boot/bootstrap-sha256` name a vN build (check SSM and the object's hash) before you publish the key. A bootstrap below vN refuses the key and stops every new member at boot.
+3. `CARLOS_INGRESS_PROXY_SOURCES` equals the module's output, in the region's host-env parameters (then a group roll, because members write host.env only at launch) and in each fixed box's host.env (drained restart). Every target's journal shows `edge: proxy protocol: armed on :80 and :443, trusting ...` with exactly the module's addresses.
+4. The group module is at vN.
+5. `CARLOS_HOST_METRICS=cloudwatch` on every target, the module's `proxy_trust_alarm` set, both alarms applied and in OK, and a notification seen arriving.
+6. On a box with the guard armed, the installed guard binary `/opt/carlos/system/guard/carlos` is vN or later. guard-arm copies it once, and application updates do not refresh it. An older one runs `guard-exec recover` with no PPv2 check, so with a journal open it could restore a predecessor below vN. A box without the guard has no such file.
+
+`prereq` checks only the automated part: both target groups in S0, every target armed with the NLB's node addresses, the barrier down, the trust alarm OK, and item 6 on every target. For item 6 it runs the installed guard binary's `version --json` over SSM and refuses, naming the boxes, unless the binary is absent or reports `ingress-proxy-v2`. It writes `prereq.json`, including the NLB's public addresses, which the probes must target. Items 1, 2 and 4 and a delivered notification stay manual.
+
+```
+python3 scripts/ppv2-step.py prereq --nlb-arn <nlb> --tg-arn-80 <tg80> --tg-arn-443 <tg443> \
+  --sources <module proxy_protocol_sources> --alarm <trust alarm name> \
+  --record-dir <dir> --profile <profile> --region <region> --targets <i-...,i-...>
+```
+
+Before A80 you can unwind in reverse: remove the key from the parameters and fixed boxes, then a target or the bootstrap object may go below vN.
+
+Needs: the AWS profile must allow `ec2:DescribeNetworkInterfaces`, `ssm:SendCommand` and `ssm:ListCommandInvocations`, plus the target group and alarm reads and the tofu apply. The operator host and the probe host must both be NTP-synced. The tool tolerates 5 s of difference between them.
+
+Every root's plan role needs `ec2:DescribeNetworkInterfaces` from this release on, even with PPv2 off: the ingress module reads the NLB's node interfaces at plan time. Without it the root's re-pin plan fails, though it would change no target group. Put the permission on each root's re-pin card before its first plan at vN.
+
+### The steps
+
+Four steps per NLB, in this order: A80, A443 (PPv2 on), B80, B443 (preservation off). `:80` goes first in each pair. Each step starts only when the previous step's record exists and passed.
+
+`apply` changes one attribute on one target group, then goes straight into convergence. It watches the health of both target groups, `:80` and `:443`, every 10 s: from just after it writes `<step>-intent.json`, before `tofu apply` starts, through the apply and the convergence, until the record is written. Any unhealthy or unregistered target in either group, at any poll, fails the step, and so does more than 15 s without an answer from either group. It polls trust counters every 30 s. You need no watch of your own. Run the step like this:
+
+1. Start `apply`. It names both target groups, and `--port` and `--tg-address` say which one the step changes. It also needs `--probe-records`, two paths, one per NLB public address, that do not exist yet:
+
+   ```
+   python3 scripts/ppv2-step.py apply --root <tofu root> --nlb-arn <nlb> \
+     --tg-arn-80 <tg80> --tg-arn-443 <tg443> \
+     --tg-address <tofu address of the stepped tg> --port <80|443> --step <A80|A443|B80|B443> \
+     --record-dir <dir> --probe-records <new-a.json>,<new-b.json> \
+     --profile <profile> --region <region> --targets <i-...,i-...>
+   ```
+2. When it prints "Converging: start the probes", and not before, start both probes on the probe host, one per public address, each with its own source port range and a fresh record path:
+
+   ```
+   python3 scripts/ppv2-probe.py --nlb-ip <public address> --port <80|443> --host <echo host> \
+     --path <echo path> --expect-client <probe host public address> \
+     --source-ports <lo>-<hi> --expect <s0|s1|s2> --out <new-a.json>
+   ```
+
+   Use `--expect s1` for A steps and `--expect s2` for B steps. The tool rejects a record with any other expectation. A probe that started before the apply is refused, and so is a stale record file.
+3. Leave the probes and `apply` running until `apply` exits. Exit 0 means the step passed and wrote `<step>.json`. Run no restart, drain or group roll until then. Do maintenance between steps.
+
+Exit codes: 0 done or passed, 1 refused or failed, 2 invalid arguments, 130 interrupted. Records are in the record directory. `<step>-polls.jsonl` has every poll, including the health polls made during `tofu apply`.
+
+A B step converges only on its own port's traffic: every node's `proxied` count must rise on that listener (`by_listener` in trust-status). After B80, `:80` traffic does not count for B443.
+
+A restart of any target's edge during the window fails the step. The tool sees it as a new `edge_instance` in trust-status, or as any counter lower than at the poll before. Counters start from zero after a restart, so the window cannot prove what happened in between. Run `reverify` once the box is back.
+
+If the run is interrupted, or a convergence fails, or one `aws` call is slow enough to leave more than 15 s between health observations, the window fails. Use `reverify`, not `converge`. It opens a fresh window for a step already made (A steps cannot be undone) with new probes and new record paths:
+
+```
+python3 scripts/ppv2-step.py reverify --root <tofu root> --nlb-arn <nlb> \
+  --tg-arn-80 <tg80> --tg-arn-443 <tg443> \
+  --tg-address <tofu address of the stepped tg> --port <80|443> --step <step> \
+  --record-dir <dir> --probe-records <new-a.json>,<new-b.json> \
+  --profile <profile> --region <region> --targets <i-...,i-...> [--incident-cleared]
+```
+
+`reverify` also adopts the change if a `tofu apply` failed after it began and the target group is now in the step's target state. A reverify's result replaces the step's evidence, pass or fail. `converge` (flags `--step --record-dir --probe-records --tg-arn-80 --tg-arn-443 --profile --region --targets`) exists only to resume a window that was not broken.
+
+B steps refuse while any barrier is up. A steps, R steps and `reverify` of an A step do not.
+
+Watch item for the dev window: if the NLB sends its PROXY header only with the client's first bytes, an idle connection (a browser preconnect that never sends a request) reaches the 10 s header deadline and moves `timeout`. `timeout` must not move during a step, so B steps would never converge. Row 2 of the dev witness shows which way the NLB behaves. If `timeout` moves on idle preconnects, stop and report before B80.
+
+### Rollback
+
+Rollback ends at S1. Run `R443` then `R80` with `apply` (preservation on). `--probe-records` is optional for them. A80 and A443 are never reversed. The edge stays armed and ignores the NLB's header, as in S1.
+
+### The S3 incident procedure
+
+Run this if the trust-violation alarm fires, or the probe or a target's counters show `marker_trusted` or `no_client_refused` above zero. Some target group has PPv2 off with preservation off.
+
+1. On every target in that target group, over SSM, all at once: `carlos system edge trust-barrier`. No connection from an NLB node carries a client address after this, and forged ones are closed. Health checks still pass. It prints one JSON line with `barrier` and `closed`.
+2. Turn preservation on for the affected target group with `aws elbv2 modify-target-group-attributes`. This is the only direct command allowed, and only in an incident. The group is now in S0 (or S1 if PPv2 was still on).
+3. Bring `ppv2.auto.tfvars.json` back in line with live. Until you do, every step refuses with "disagrees with the live target group". `sync-tfvars` rewrites the file to both groups' live attributes under the step lock, keeps the old bytes in a `sync-tfvars-<time>.json` record, and refuses while either group is in S3. Then reconcile tofu with a plan that shows no change.
+
+   ```
+   python3 scripts/ppv2-step.py sync-tfvars --root <tofu root> --nlb-arn <nlb> \
+     --tg-arn-80 <tg80> --tg-arn-443 <tg443> --record-dir <dir> --profile <profile> --region <region>
+   ```
+4. Find who turned PPv2 off. If the attribute is off, run the A step again with `apply`, while the barrier stays up (A steps allow it). If it is already on, run `reverify` for the A step with `--incident-cleared`. `reverify` refuses after any S3 signal recorded for the step unless you pass the flag, so pass it only once you understand the incident.
+5. Check S1 with the probe, `--expect s1`, on both public addresses.
+6. On every target: `carlos system edge trust-resume`.
+7. Continue with the B steps, in a window.
+8. Report to 8a3d302 with the alarm, the counters and the barrier's close counts.
+
+To read a target at any time, `carlos system edge trust-status` prints one JSON line with `armed`, `barrier`, `edge_instance` (a random id the edge sets when it starts), the counters and `proxied_by_node` for both listeners together, and `by_listener` with each listener's own, under `"80"` and `"443"`. The three verbs exit 0 on success, 1 when refused or failed, 2 for bad arguments or a box not armed.
+
+Notes from the reviews:
+
+- `trust-barrier` raises the barrier and closes the connections first, then writes it to disk, so a slow or stalled disk delays only the file. It exits non-zero with `"persisted":false` when it could not write the barrier to disk. The barrier is up in memory but will not survive a restart. Fix the disk and raise it again.
+- Trust violations in the last partial minute before an agent stop are never published as a metric. After an unexpected stop, read the journal: `journalctl -u carlos-edge -g "proxy protocol:"`.
+- A refused boot recovery on a box with the guard armed keeps the edge down until an operator acts, because its edge unit has `Requires=carlos-system-recover.service`. On a fixed box that includes its EIP traffic.
+
+### The floor: nothing below vN on an NLB target
+
+Once A80 is done on a region's NLB, no build older than vN can run on any target of that NLB again. An older edge answers the NLB's header with a 400 or a TLS error and fails its health checks. If all targets do this at once, it is an outage. Rollback to any build at or above vN is fine, and so is a fix forward. Boxes that are not NLB targets are not affected. Today that means dev leo, sophie and the IE members, and flagship adi and the US members, from each region's A80.
+
+The box enforces it. A box whose host.env has `CARLOS_INGRESS_PROXY_SOURCES` refuses to activate a binary that does not report `ingress-proxy-v2` in `carlos version --json`, and keeps the running binary. The recovery unit makes the same check with `carlos system proxy-allows-prev /opt/carlos/carlos.prev` (exit 0 allowed or not armed, 1 refused, 2 bad arguments). A member launched from a template below vN fails its boot.
+
+The release recipe, before it promotes a build to a channel, changes a region's bootstrap object, or re-pins a launch template:
+
+- Reads `proxy_protocol_v2.enabled` on every region NLB target group of the deployment (`aws elbv2 describe-target-group-attributes`, read-only).
+- If any is `true`, refuses builds below vN. No re-promoting an old build as a quick rollback; cut forward.
+- Records per deployment: "PPv2 on since <date>: floor vN".
+
+The roll card:
+
+- Before the roll, makes the same read per region. For each region with PPv2 on it lists the NLB targets and states: "rollback below vN is off the table on these boxes; rollback target is <build at or above vN> or forward fix". The rollback section names that build.
+- After the roll, checks every NLB target shows the armed line with the module's addresses and the trust-violation alarm is OK.

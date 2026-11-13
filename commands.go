@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"sort"
@@ -207,8 +209,10 @@ func shimNodes() []*clireg.Node {
 // existence types it. `carlos version target ...` is the only string that
 // dispatches anywhere new (release versioning spec, 2026-08-08): a sub-verb
 // rather than a top-level `carlos target`, because what it sets IS the
-// app's version, and it reads that way at the terminal. Any other word or
-// flag after `version` still prints the build id.
+// app's version, and it reads that way at the terminal. `carlos version
+// --json`, the flag alone, is the build and its features as one JSON line
+// (edge PPv2 spec §7.3), which a box reads before it activates a binary.
+// Any other word or flag after `version` still prints the build id.
 func versionCommand() *clireg.Node {
 	return noHint(&clireg.Node{
 		Name:     "version",
@@ -216,13 +220,31 @@ func versionCommand() *clireg.Node {
 		Children: []*clireg.Node{raw("target", clireg.Customer, runVersionTarget)},
 		DefaultLeaf: &clireg.Node{
 			Audience: clireg.Customer,
-			Run: func(*clireg.Invocation) error {
-				fmt.Printf("carlos %s\n", version.Build)
+			Run: func(inv *clireg.Invocation) error {
+				writeVersion(stdout, inv.Raw)
 				return nil
 			},
 		},
 		DefaultOn: clireg.OnAbsent | clireg.OnFlag | clireg.OnWord,
 	})
+}
+
+// writeVersion prints `carlos version`: "carlos <build>" exactly as ever,
+// or, for the one argument --json, {"version":"<build>","features":[...]}.
+// A binary from before the features list prints its bare line for --json
+// too, which is how a box tells it has none. Write errors are ignored, as
+// fmt.Printf's always were here.
+func writeVersion(w io.Writer, args []string) {
+	if len(args) == 1 && (args[0] == "--json" || args[0] == "-json") {
+		// Marshal of two strings and a string slice cannot fail.
+		b, _ := json.Marshal(struct {
+			Version  string   `json:"version"`
+			Features []string `json:"features"`
+		}{version.Build, version.Features})
+		fmt.Fprintf(w, "%s\n", b)
+		return
+	}
+	fmt.Fprintf(w, "carlos %s\n", version.Build)
 }
 
 func runDemoSnapshot(args []string) {

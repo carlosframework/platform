@@ -29,6 +29,14 @@ package host
 //	GET  /v1/ingress/status  arming and the report so far
 //
 // On a fixed box the /v1/drain/* routes answer 404.
+//
+// It also carries the edge's trust barrier (edge PPv2 spec §4.7,
+// edgetrust.go), on every box that serves the socket, which a box armed
+// for PROXY protocol always does:
+//
+//	POST /v1/edge/trust-barrier  raise the barrier
+//	POST /v1/edge/trust-resume   lower it
+//	GET  /v1/edge/trust          arming, barrier and counters
 
 import (
 	"bytes"
@@ -69,11 +77,12 @@ type drainSocketServer interface {
 }
 
 // haDrainSocket is the socket's whole surface: the group drain's routes
-// when group is set (a group member), 404 otherwise, and the ingress
-// drain's routes when ingress is set.
+// when group is set (a group member), 404 otherwise, the ingress drain's
+// routes when ingress is set, and the trust barrier's when edge is set.
 type haDrainSocket struct {
 	group   *drainDriver
 	ingress *ingressDrain
+	edge    trustEdge
 }
 
 func (s *haDrainSocket) handler() http.Handler {
@@ -85,9 +94,17 @@ func (s *haDrainSocket) handler() http.Handler {
 	if s.ingress != nil {
 		ingress = s.ingress.handler()
 	}
+	var trust http.Handler
+	if s.edge != nil {
+		trust = edgeTrustHandler(s.edge)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if ingress != nil && strings.HasPrefix(r.URL.Path, "/v1/ingress/") {
 			ingress.ServeHTTP(w, r)
+			return
+		}
+		if trust != nil && strings.HasPrefix(r.URL.Path, "/v1/edge/") {
+			trust.ServeHTTP(w, r)
 			return
 		}
 		group.ServeHTTP(w, r)

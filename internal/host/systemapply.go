@@ -147,6 +147,7 @@ func productionSystemApplier(channel string) *systemApplier {
 		handRun:         systemApplyHandRun(os.Getenv),
 		askIngressDrain: execIngressDrain,
 		ingressArmed:    func() bool { return ingressDrainConfigured(os.Getenv) },
+		proxyEnv:        os.Getenv,
 	}
 	a.readEnvironment(os.Getenv)
 	a.floorHook = installFloorHook // decided under the apply lock, in Run
@@ -304,6 +305,14 @@ type systemApplier struct {
 	// dry-check the guard before its ask (refusalsBeforeDrain). Nil is a
 	// box with no drain, whose refusals stay where they were.
 	ingressArmed func() bool
+	// proxyEnv is the process environment the activation guard reads
+	// CARLOS_INGRESS_PROXY_SOURCES from, besides host.env under etcDir
+	// (proxyArmedHere): os.Getenv in production. Nil reads host.env only.
+	proxyEnv func(string) string
+	// proxyPrevDigest is the carlos.prev requirePrevFeatures last passed
+	// ("sha256:<hex>", "" when not armed or not passed), which the restore
+	// copy must match before its rename (restoreCopyAllowed).
+	proxyPrevDigest string
 }
 
 // ingressDrainConfigured is host.env's half of the drain's arming (spec
@@ -2040,14 +2049,27 @@ func (a *systemApplier) arm(plan bootstrapPlan) error {
 // build's, restoring them again would change nothing, and the box needs a
 // human rather than a loop.
 func (a *systemApplier) rollback(ctx context.Context, req systemRequest, reason string, j *systemJournal) error {
-	if err := a.groupTarget(systemPrevPath(a.optDir), true); err != nil {
-		return err
-	}
-	a.ops.logf("system apply: %s %s: rolling back: %s", a.channel, j.Target, reason)
 	failed := func(what string, err error) error {
 		_ = a.writeResult(req, systemOutcomeRollbackFailed, reason+"; "+what+": "+err.Error())
 		return fmt.Errorf("system apply: rollback of %s failed: %s: %v", j.Target, what, err)
 	}
+	// The activation guard (edge PPv2 spec §7.3) before anything changes:
+	// on a box armed for PROXY protocol, a carlos.prev without
+	// ingress-proxy-v2 is not rolled back to. On a group member the permit
+	// and carlos.prev's digest are checked first without consuming the
+	// permit (groupTargetCheck), so a refusal leaves it unconsumed and the
+	// hairpin uncleared; groupTarget consumes it only once the guard has
+	// passed. The journal stays, as for any refused restore.
+	if err := a.groupTargetCheck(systemPrevPath(a.optDir), true); err != nil {
+		return err
+	}
+	if err := a.requirePrevFeatures(ctx); err != nil {
+		return failed("restore", err)
+	}
+	if err := a.groupTarget(systemPrevPath(a.optDir), true); err != nil {
+		return err
+	}
+	a.ops.logf("system apply: %s %s: rolling back: %s", a.channel, j.Target, reason)
 	// The rollback restarts the edge, so it asks for the ingress drain,
 	// after the restore's refusals and before its quiesce (W6 spec §5.3).
 	plan, err := a.restoreFiles(ctx, j, true)
@@ -2185,6 +2207,12 @@ func (a *systemApplier) restoreFiles(ctx context.Context, j *systemJournal, drai
 		if err := a.rootProtocolAllowsBinary(restore); err != nil {
 			return err
 		}
+		// The activation guard once more, on the copy that is renamed in
+		// (edge PPv2 spec §7.3): rollback and recovery passed carlos.prev
+		// before anything moved, and the copy must be those same bytes.
+		if err := a.restoreCopyAllowed(restore); err != nil {
+			return err
+		}
 		renamed = true
 		if err := os.Rename(restore, systemBinaryPath(a.optDir)); err != nil {
 			return err
@@ -2301,7 +2329,20 @@ func (a *systemApplier) recoverIfNeeded(ctx context.Context) (bool, error) {
 	if err != nil || j == nil {
 		return false, err
 	}
+	// The activation guard (edge PPv2 spec §7.3) runs before the restore
+	// touches anything. A group member always restores (below), so its
+	// guard runs here, after a check of the permit and carlos.prev's digest
+	// that consumes nothing (groupTargetCheck) and before groupTarget
+	// consumes the permit and clears the hairpin.
+	prevChecked := false
 	if groupMarkerPresent(a.etcDir) {
+		if err := a.groupTargetCheck(systemPrevPath(a.optDir), true); err != nil {
+			return false, err
+		}
+		if err := a.requirePrevFeatures(ctx); err != nil {
+			return false, fmt.Errorf("system apply: recovery: %w", err) // journal kept, permit unconsumed
+		}
+		prevChecked = true
 		if err := a.groupTarget(systemPrevPath(a.optDir), true); err != nil {
 			return false, err
 		}
@@ -2363,6 +2404,16 @@ func (a *systemApplier) recoverIfNeeded(ctx context.Context) (bool, error) {
 				return false, fmt.Errorf("system apply: recovery: %w", err) // journal kept
 			}
 			a.ops.logf("system apply: recovery: %s passed its gate but %v; rolling back instead", j.Target, err)
+		}
+	}
+	// The activation guard (edge PPv2 spec §7.3) before the restore
+	// touches anything: on a box armed for PROXY protocol, a carlos.prev
+	// without ingress-proxy-v2 is not restored. The current binary and the
+	// journal stay, and the run fails with the reason (the recovery unit's
+	// own gate, proxy-allows-prev, sent it here rather than to carlos.prev).
+	if !prevChecked {
+		if err := a.requirePrevFeatures(ctx); err != nil {
+			return false, fmt.Errorf("system apply: recovery: %w", err) // journal kept
 		}
 	}
 	plan, err := a.restoreFiles(ctx, j, false)
@@ -2580,6 +2631,12 @@ func (a *systemApplier) stageCandidate(ctx context.Context, p *release.SystemPoi
 	}
 	if carlosVersionOf(out) != p.Current.Version {
 		return "", fmt.Errorf("candidate reports %q, not %s", strings.TrimSpace(out), p.Current.Version)
+	}
+	// The activation guard (edge PPv2 spec §7.3), for apply, system-update
+	// adoption and install-channel alike: on a box armed for PROXY
+	// protocol, a candidate without ingress-proxy-v2 goes no further.
+	if err := a.requireFeatures(ctx, staged); err != nil {
+		return "", err
 	}
 	return staged, nil
 }

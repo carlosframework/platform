@@ -256,6 +256,9 @@ system demos serving	operator	-	-	-	-	-
 system demos status	operator	-	-	-	-	-
 system demos takedown	operator	-	-	-	-	-
 system demos takedown-status	operator	-	-	-	-	-
+system edge trust-barrier	box-local	-	-	-	-	-
+system edge trust-resume	box-local	-	-	-	-	-
+system edge trust-status	box-local	-	-	-	-	-
 system exec-sandbox-allows-prev	box-local	-	-	-	-	-
 system files	box-local	-	-	-	-	-
 system floor-allows-prev	box-local	-	-	-	-	-
@@ -295,6 +298,7 @@ system managed-fleets set	operator	-	-	-	-	-
 system managed-fleets show	operator	-	-	-	-	-
 system named-units	box-local	-	-	-	-	-
 system pdf status	operator	-	-	-	-	-
+system proxy-allows-prev	box-local	-	-	-	-	-
 system rollback	operator	-	-	-	-	-
 system runsc-ensure	box-local	-	-	-	-	-
 system seeds-floor publish	operator	-	-	-	-	-

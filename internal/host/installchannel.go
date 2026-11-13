@@ -183,7 +183,7 @@ var errChannelIdentity = errors.New("the --identity file is not a release identi
 func newChannelInstall(channel string, policy, identity []byte) channelInstall {
 	in := channelInstall{
 		a: &systemApplier{ops: productionSysOps(), openStore: openSystemStore, channel: channel, optDir: release.OptDir(),
-			dataDir: dataDir(), etcDir: "/etc", build: version.Build, platform: runtime.GOOS + "-" + runtime.GOARCH},
+			dataDir: dataDir(), etcDir: "/etc", build: version.Build, platform: runtime.GOOS + "-" + runtime.GOARCH, proxyEnv: os.Getenv},
 		bucket: os.Getenv("CARLOS_DEPLOYMENT_BUCKET"),
 		fetchTo: func(ctx context.Context, s release.Store, key, dst, sha string) error {
 			return release.FetchToFile(ctx, s, key, dst, systemArtifactLimit, sha)

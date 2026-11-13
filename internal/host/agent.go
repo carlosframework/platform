@@ -1084,7 +1084,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		go statusLoop(reg, svc, collectBuildStates, egressStatus, boxJudge, func() bool { return demoEdge.Load().DemoMovedReady() })
 		// The memory early-warning (memory-pressure spec §2.4): per box, gated
 		// by CARLOS_HOST_METRICS — one log line and nothing else where unset.
-		go memwatchLoop()
+		go memwatchLoop(edgeProxyCounters(&demoEdge))
 		go domainsLoop(reg, peekAcmeCache(args), claims.Writes.Enabled)
 		go instancesLoop(reg, claims.Writes, bs, boxJudge, claims.Providers.Provision)
 		// The deployment-global election, armed BEFORE the loops it gates so a
@@ -1255,7 +1255,8 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// The agent-user-only drain socket's routes (hadrain_socket.go):
 		// the group drain's, set below on a group member, and the ingress
 		// drain's.
-		driver := &haDrainSocket{ingress: ingress}
+		// The edge's trust routes only on a box armed for PROXY protocol.
+		driver := newAgentDrainSocket(ingress, e, os.Getenv)
 		e.SetHAIngressLookup(boxHAIngress.lookup)
 		armedGroupReaders.Store(&groupReaderSource{snapshot: e.GroupReaderSnapshot})
 		// Read the current hub view on each private socket request.
@@ -1294,10 +1295,11 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		armDutyView(dutyView(e, boxLifetimes), setDutyView, groupReferenced(os.Getenv), func(view dutyViewFunc) {
 			go verifyAssignLoop(agentCtx, reg.List, view, dd, log.Printf)
 		})
-		// The drain socket: on a group member for its drain verbs, and on a
+		// The drain socket: on a group member for its drain verbs, on a
 		// fixed box whose ingress drain is configured, for the drain unit
-		// and the root verbs (W6 §5.2).
-		if driver.group != nil || ingressDrainServed(os.Getenv, admission) {
+		// and the root verbs (W6 §5.2), and on a box armed for PROXY
+		// protocol, for the trust barrier verbs (edge PPv2 §4.7).
+		if drainSocketServed(driver.group != nil, os.Getenv, admission) {
 			healthWG.Add(1)
 			go func() {
 				defer healthWG.Done()

@@ -87,3 +87,53 @@ resource "aws_cloudwatch_metric_alarm" "admitted" {
     Region     = var.regional_metrics.region
   }
 }
+
+locals {
+  proxy_trust_actions = var.proxy_trust_alarm == null ? [] : [var.proxy_trust_alarm.topic_arn]
+}
+
+# Edge PPv2 spec §4.5 and §8.1: any trust violation on an armed box means a
+# target group may have PROXY protocol v2 off with preservation off (S3).
+# Unarmed boxes publish nothing, so missing data is not breaching.
+resource "aws_cloudwatch_metric_alarm" "proxy_trust" {
+  count               = var.proxy_trust_alarm == null ? 0 : 1
+  alarm_name          = "${var.name}-proxy-trust"
+  alarm_description   = "A box refused a request with no client address, or trusted a forged PROXY header, in the last minute. A target group may have PROXY protocol v2 off with client IP preservation off. Run the S3 incident procedure now."
+  namespace           = "Carlos/Host"
+  metric_name         = "IngressProxyTrustViolations"
+  statistic           = "Maximum"
+  period              = 60
+  evaluation_periods  = 1
+  datapoints_to_alarm = 1
+  threshold           = 0
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = local.proxy_trust_actions
+  ok_actions          = local.proxy_trust_actions
+  dimensions = {
+    Deployment = var.proxy_trust_alarm.deployment
+    Region     = var.proxy_trust_alarm.region
+  }
+}
+
+# With client IP preservation off the NLB allocates its own source ports;
+# running out drops new connections.
+resource "aws_cloudwatch_metric_alarm" "port_allocation" {
+  count               = var.proxy_trust_alarm == null ? 0 : 1
+  alarm_name          = "${var.name}-port-allocation"
+  alarm_description   = "The load balancer could not allocate a source port for a new connection in the last five minutes, so that connection failed. Check connection volume to each target."
+  namespace           = "AWS/NetworkELB"
+  metric_name         = "PortAllocationErrorCount"
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 1
+  datapoints_to_alarm = 1
+  threshold           = 0
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = local.proxy_trust_actions
+  ok_actions          = local.proxy_trust_actions
+  dimensions = {
+    LoadBalancer = aws_lb.nlb.arn_suffix
+  }
+}

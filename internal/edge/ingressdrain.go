@@ -83,7 +83,10 @@ func (e *Edge) plainTracked(h http.Handler) http.Handler {
 // publicServers builds the edge's two public servers: :443 serving
 // https (the edge itself in production) and :80 serving challenge
 // through plainTracked. The caller registers both with e.conns.serve
-// after any other ConnContext (the hairpin) is set.
+// after any other ConnContext (the hairpin, then on an armed edge the
+// PROXY protocol wrap, wrapProxyIngress) is set. The wrap puts its
+// no-client gate outside both handlers, so on a connection with no client
+// address :80's health check never reaches plainTracked or the challenge.
 //
 // ReadHeaderTimeout guards the public front door against Slowloris-style
 // slow-header connection exhaustion. No ReadTimeout/WriteTimeout: those

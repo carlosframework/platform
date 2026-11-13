@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -632,6 +633,144 @@ func TestIngressTargetGroupsInAGroupBoxHostEnv(t *testing.T) {
 				}
 			} else if !errors.Is(err, ErrValue) || got != nil {
 				t.Fatalf("invalid %q: %v, want ErrValue", c.value, err)
+			}
+		})
+	}
+}
+
+// The region NLB's private node addresses the edge trusts to send a PROXY
+// protocol v2 header (edge PROXY protocol spec §4.2). Seed and Fetch
+// carry the value through; anything but 1 to 16 distinct private IPv4
+// addresses is refused by write and by seed alike, by name, never by
+// value.
+func TestProxySourcesHostEnv(t *testing.T) {
+	const key = "CARLOS_INGRESS_PROXY_SOURCES"
+	if !Allowed(key) {
+		t.Fatalf("%s is not in the host.env allowlist", key)
+	}
+	for _, value := range []string{"", "172.31.29.110", "172.31.29.110,172.31.11.189"} {
+		env := today()
+		if value != "" {
+			env[key] = value
+		}
+		p := &fakeParams{vals: map[string]string{}}
+		if _, err := Seed(t.Context(), p, "shop", "ie", env); err != nil {
+			t.Fatalf("seed %q: %v", value, err)
+		}
+		if value != "" && p.vals["/carlos/shop/ie/"+key] != value {
+			t.Fatalf("seed %q put it %v", value, p.vals)
+		}
+		body, err := Fetch(t.Context(), p, "shop", "ie")
+		if err != nil {
+			t.Fatalf("fetch %q: %v", value, err)
+		}
+		got, err := Parse(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got[key] != value {
+			t.Errorf("round trip of %q gave %q", value, got[key])
+		}
+	}
+}
+
+func TestProxySourcesParse(t *testing.T) {
+	sixteen := make([]string, 16)
+	var sixteenAddrs []netip.Addr
+	for i := range sixteen {
+		sixteen[i] = fmt.Sprintf("10.0.0.%d", i+1)
+		sixteenAddrs = append(sixteenAddrs, netip.MustParseAddr(sixteen[i]))
+	}
+	for value, want := range map[string][]netip.Addr{
+		"":                            nil,
+		"  ":                          nil,
+		"172.31.29.110":               {netip.MustParseAddr("172.31.29.110")},
+		"172.31.29.110,172.31.11.189": {netip.MustParseAddr("172.31.29.110"), netip.MustParseAddr("172.31.11.189")},
+		"10.1.2.3,192.168.0.9":        {netip.MustParseAddr("10.1.2.3"), netip.MustParseAddr("192.168.0.9")},
+		strings.Join(sixteen, ","):    sixteenAddrs,
+	} {
+		got, err := ParseProxySources(value)
+		if err != nil || !slices.Equal(got, want) {
+			t.Errorf("ParseProxySources(%q) = %v, %v; want %v", value, got, err, want)
+		}
+	}
+}
+
+func TestProxySourcesRefused(t *testing.T) {
+	const key = "CARLOS_INGRESS_PROXY_SOURCES"
+	seventeen := make([]string, 17)
+	for i := range seventeen {
+		seventeen[i] = fmt.Sprintf("172.31.1.%d", i+1)
+	}
+	for name, value := range map[string]string{
+		"public":     "54.77.110.223",
+		"repeated":   "172.31.1.1,172.31.1.1",
+		"ipv6":       "fe80::1",
+		"emptyEntry": "172.31.1.1,",
+		"seventeen":  strings.Join(seventeen, ","),
+		"cidr":       "172.31.1.1/32",
+	} {
+		t.Run(name, func(t *testing.T) {
+			checkMessage := func(what string, err error) {
+				t.Helper()
+				if !strings.Contains(err.Error(), key) {
+					t.Errorf("%s: %q does not name %s", what, err, key)
+				}
+				if strings.Contains(err.Error(), value) {
+					t.Errorf("%s: %q prints the value", what, err)
+				}
+			}
+			addrs, err := ParseProxySources(value)
+			if !errors.Is(err, ErrValue) || addrs != nil {
+				t.Fatalf("parse: %v, %v; want ErrValue", addrs, err)
+			}
+			checkMessage("parse", err)
+			env := today()
+			env[key] = value
+			p := &fakeParams{vals: map[string]string{}}
+			_, err = Seed(t.Context(), p, "shop", "ie", env)
+			if !errors.Is(err, ErrValue) {
+				t.Fatalf("seed: %v, want ErrValue", err)
+			}
+			checkMessage("seed", err)
+			if len(p.sets) != 0 {
+				t.Fatalf("seed wrote %v before refusing", p.sets)
+			}
+			shared, regional := Split(env)
+			got, err := Assemble(shared, regional)
+			if !errors.Is(err, ErrValue) || got != nil {
+				t.Fatalf("assemble: %v, want ErrValue", err)
+			}
+			checkMessage("assemble", err)
+		})
+	}
+}
+
+// A group box's host.env is assembled by AssembleGroup, which must refuse
+// a bad value the same way: group members are the boxes the region NLB
+// sends PROXY headers to.
+func TestProxySourcesInAGroupBoxHostEnv(t *testing.T) {
+	const key = "CARLOS_INGRESS_PROXY_SOURCES"
+	for name, c := range map[string]struct {
+		value string
+		valid bool
+	}{
+		"absent": {"", true},
+		"pair":   {"172.31.29.110,172.31.11.189", true},
+		"public": {"54.77.110.223", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			gc, env := groupEnvFixture()
+			if c.value != "" {
+				env[key] = c.value
+			}
+			got, err := AssembleGroup(nil, env, gc, "queue")
+			if c.valid {
+				if err != nil || got[key] != c.value {
+					t.Fatalf("valid %q: %v", c.value, err)
+				}
+			} else if !errors.Is(err, ErrValue) || got != nil || !strings.Contains(err.Error(), key) || strings.Contains(err.Error(), c.value) {
+				t.Fatalf("invalid %q: %v, want ErrValue naming %s only", c.value, err, key)
 			}
 		})
 	}

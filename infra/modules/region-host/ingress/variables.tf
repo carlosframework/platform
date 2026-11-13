@@ -77,3 +77,55 @@ variable "regional_metrics" {
     error_message = "regional_metrics must name the deployment bucket and region code used by the boxes"
   }
 }
+
+# Edge PROXY protocol v2 (edge PPv2 spec §8.1). A root moves one target group
+# at a time: S0 preserves client IPs, S1 adds PPv2, S2 drops preservation.
+# The defaults are S0, today's state, so re-pinning plans no change.
+variable "preserve_client_ip" {
+  type        = map(bool)
+  nullable    = false
+  default     = { "80" = true, "443" = true }
+  description = "Client IP preservation for each target group, keyed by port (\"80\" and \"443\")."
+  validation {
+    condition     = toset(keys(var.preserve_client_ip)) == toset(["80", "443"]) && alltrue([for on in values(var.preserve_client_ip) : on != null])
+    error_message = "preserve_client_ip must set true or false for exactly the keys 80 and 443"
+  }
+}
+
+variable "proxy_protocol_v2" {
+  type        = map(bool)
+  nullable    = false
+  default     = { "80" = false, "443" = false }
+  description = "PROXY protocol v2 for each target group, keyed by port (\"80\" and \"443\"). Turning it on needs proxy_trust_alarm."
+  validation {
+    condition     = toset(keys(var.proxy_protocol_v2)) == toset(["80", "443"]) && alltrue([for on in values(var.proxy_protocol_v2) : on != null])
+    error_message = "proxy_protocol_v2 must set true or false for exactly the keys 80 and 443"
+  }
+  # S3, preservation off with PPv2 off, delivers the NLB's own address as the
+  # peer with no header, so any client could supply its own and choose its
+  # address. It is never a declared state.
+  validation {
+    condition = alltrue([for port in ["80", "443"] :
+      try(var.preserve_client_ip[port] || var.proxy_protocol_v2[port], true)
+    ])
+    error_message = "each target group must preserve client IPs or send PROXY protocol v2; turning both off lets clients choose their address"
+  }
+}
+
+variable "proxy_trust_alarm" {
+  type = object({
+    deployment = string
+    region     = string
+    topic_arn  = string
+  })
+  default     = null
+  description = "Enable the PROXY trust and port allocation alarms. Deployment is CARLOS_DEPLOYMENT_BUCKET; region is the region_code in region-config.json; topic_arn is a confirmed SNS topic in this module's AWS region. Required before any target group sends PROXY protocol v2."
+  validation {
+    condition = var.proxy_trust_alarm == null ? true : (
+      try(length(trimspace(var.proxy_trust_alarm.deployment)) > 0, false) &&
+      can(regex("^[a-z][a-z0-9-]{0,31}$", var.proxy_trust_alarm.region)) &&
+      can(regex("^arn:[a-z0-9-]+:sns:${data.aws_region.current.region}:[0-9]{12}:[A-Za-z0-9_-]+$", var.proxy_trust_alarm.topic_arn))
+    )
+    error_message = "proxy_trust_alarm must name the deployment bucket and region code used by the boxes, and an SNS topic in this module's AWS region"
+  }
+}

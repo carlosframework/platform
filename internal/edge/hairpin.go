@@ -2,7 +2,6 @@ package edge
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"net"
 	"net/http"
@@ -80,12 +79,21 @@ func (l *hairpinListener) Accept() (net.Conn, error) {
 		return c, nil
 	}
 }
+
+// hairpinConnContext marks a hairpin connection's requests. The mark sits
+// under every wrapper the accept path adds (TLS on :443, the PROXY
+// protocol connection on an armed edge), so each NetConn() layer is
+// unwrapped until the hairpin connection or the raw socket.
 func hairpinConnContext(ctx context.Context, c net.Conn) context.Context {
-	if secure, ok := c.(*tls.Conn); ok {
-		c = secure.NetConn()
-	}
-	if h, ok := c.(*hairpinConnection); ok {
-		return context.WithValue(ctx, hairpinContextKey{}, h.public)
+	for c != nil {
+		if h, ok := c.(*hairpinConnection); ok {
+			return context.WithValue(ctx, hairpinContextKey{}, h.public)
+		}
+		u, ok := c.(interface{ NetConn() net.Conn })
+		if !ok {
+			break
+		}
+		c = u.NetConn()
 	}
 	return ctx
 }
@@ -120,7 +128,14 @@ func ConfigureGroupHairpin(srv *http.Server, ln net.Listener) (net.Listener, err
 	if err := hairpinSupported(); err != nil {
 		return nil, err
 	}
-	h := &hairpinIngress{config: *c}
+	return configureHairpin(srv, ln, *c), nil
+}
+
+// configureHairpin is ConfigureGroupHairpin once the configuration is
+// loaded and checked: it marks connections on ln and normalises their
+// requests on srv.
+func configureHairpin(srv *http.Server, ln net.Listener, c hairpin.Config) net.Listener {
+	h := &hairpinIngress{config: c}
 	previous := srv.ConnContext
 	srv.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
 		if previous != nil {
@@ -130,5 +145,5 @@ func ConfigureGroupHairpin(srv *http.Server, ln net.Listener) (net.Listener, err
 	}
 	handler := srv.Handler
 	srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { normalizeHairpin(r); handler.ServeHTTP(w, r) })
-	return &hairpinListener{Listener: ln, ingress: h}, nil
+	return &hairpinListener{Listener: ln, ingress: h}
 }

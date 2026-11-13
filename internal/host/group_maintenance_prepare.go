@@ -299,6 +299,15 @@ func (cmd *groupMaintenanceCommand) rollback(ctx context.Context, c *hostenv.Gro
 }
 
 func (a *systemApplier) rollbackCompletedApply(ctx context.Context) error {
+	// The activation guard (edge PPv2 spec §7.3) first, before groupTarget
+	// consumes the permit and clears the hairpin, and before anything is
+	// staged, begun or journaled: on a box armed for PROXY protocol, a
+	// carlos.prev without ingress-proxy-v2 is refused with no journal
+	// written and nothing drained or quiesced. rollback checked both slots'
+	// digests before taking the lock, so the binary asked is the permit's.
+	if err := a.requireFeatures(ctx, systemPrevPath(a.optDir)); err != nil {
+		return err
+	}
 	if err := a.groupTarget(systemPrevPath(a.optDir), true); err != nil {
 		return err
 	}

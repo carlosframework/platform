@@ -67,19 +67,29 @@ func RunSystemGuardExec(args []string) {
 	current := systemBinaryPath(release.OptDir())
 	candidate := current
 	component := "router"
+	platform := runtime.GOOS + "-" + runtime.GOARCH
 	switch args[0] {
 	case "apply", "recover":
-		_, err := os.Stat(filepath.Join(systemRootDir(release.OptDir()), "journal.json"))
-		if err == nil {
-			candidate = systemPrevPath(release.OptDir())
-		} else if !errors.Is(err, os.ErrNotExist) {
+		err := guardExecRouter(context.Background(), args[0], guardExecRouterBox{
+			opt:       release.OptDir(),
+			rootMoves: rootMovesFloorIdentity,
+			journal:   rootFloorJournalPresent,
+			withFloor: withRootFloorGuardCandidate,
+			prevAllowed: func(ctx context.Context, prev string) error {
+				return proxyPrevAllowed(ctx, prev, productionProxyArmed, func(ctx context.Context, name string, args ...string) ([]byte, error) {
+					ctx, cancel := context.WithTimeout(ctx, systemVersionWait)
+					defer cancel()
+					out, err := d.Run(ctx, name, platform, args...)
+					return []byte(out), err
+				})
+			},
+			exec: func(path string, args []string) error { return d.Exec(path, platform, args, os.Environ(), "router") },
+			logf: log.Printf,
+		})
+		if err != nil {
 			log.Fatal(err)
 		}
-		mode := args[0]
-		args = []string{"system", "apply"}
-		if mode == "recover" {
-			args = append(args, "--recover")
-		}
+		return
 	case "console":
 		if len(args) < 2 {
 			log.Fatal(hostfloor.ErrFloor)
@@ -92,28 +102,71 @@ func RunSystemGuardExec(args []string) {
 	default:
 		log.Fatal(hostfloor.ErrFloor)
 	}
-	if component == "router" && len(args) > 1 && args[0] == "system" {
-		id, required, e := rootMovesFloorIdentity()
-		if e != nil {
-			log.Fatal(e)
-		}
-		if required {
-			journal, e := rootFloorJournalPresent(release.OptDir())
-			if e != nil {
-				log.Fatal(e)
-			}
-			e = withRootFloorGuardCandidate(context.Background(), release.OptDir(), id, journal && len(args) > 1 && args[0] == "system", func(selected string) error {
-				return d.Exec(selected, runtime.GOOS+"-"+runtime.GOARCH, args, os.Environ(), component)
-			})
-			if e != nil {
-				log.Fatal(e)
-			}
-			return
-		}
-	}
-	if err = d.Exec(candidate, runtime.GOOS+"-"+runtime.GOARCH, args, os.Environ(), component); err != nil {
+	if err = d.Exec(candidate, platform, args, os.Environ(), component); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// guardExecRouterBox is what guardExecRouter needs from the box; the
+// production values are RunSystemGuardExec's, tests give their own.
+type guardExecRouterBox struct {
+	opt       string
+	rootMoves func() (rootFloorIdentity, bool, error)
+	// journal is rootFloorJournalPresent: the journal through root's
+	// checked open, for the floor judge.
+	journal   func(opt string) (bool, error)
+	withFloor func(ctx context.Context, opt string, id rootFloorIdentity, journal bool, prevAllowed func(context.Context, string) error, effect func(string) error) error
+	// prevAllowed is the PROXY protocol activation guard on carlos.prev
+	// (proxyPrevAllowed): nil, or the refusal.
+	prevAllowed func(ctx context.Context, prev string) error
+	exec        func(path string, args []string) error
+	logf        func(string, ...any)
+}
+
+// guardExecRouter is guard-exec apply and recover: `system apply
+// [--recover]` run from carlos.prev while a journal is open, else from the
+// current binary. Under a root moves floor the boot judge chooses, with the
+// activation guard in its carlos.prev reader; without one, a carlos.prev
+// the guard refuses (a box armed for PROXY protocol, a carlos.prev without
+// ingress-proxy-v2) is passed over for the current binary, whose own
+// recovery then refuses to restore it (edge PPv2 spec §7.3).
+func guardExecRouter(ctx context.Context, mode string, b guardExecRouterBox) error {
+	current := systemBinaryPath(b.opt)
+	candidate := current
+	_, err := os.Stat(filepath.Join(systemRootDir(b.opt), "journal.json"))
+	if err == nil {
+		candidate = systemPrevPath(b.opt)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	args := []string{"system", "apply"}
+	if mode == "recover" {
+		args = append(args, "--recover")
+	}
+	allowed := func(ctx context.Context, prev string) error {
+		err := b.prevAllowed(ctx, prev)
+		if err != nil {
+			b.logf("system guard-exec %s: %v; not running it", mode, err)
+		}
+		return err
+	}
+	id, required, err := b.rootMoves()
+	if err != nil {
+		return err
+	}
+	if required {
+		journal, err := b.journal(b.opt)
+		if err != nil {
+			return err
+		}
+		return b.withFloor(ctx, b.opt, id, journal, allowed, func(selected string) error {
+			return b.exec(selected, args)
+		})
+	}
+	if candidate != current && allowed(ctx, candidate) != nil {
+		candidate = current
+	}
+	return b.exec(candidate, args)
 }
 
 // recoverLockHeld reports whether another process holds the apply lock.

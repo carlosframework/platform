@@ -120,7 +120,23 @@ func rootFloorAllowsPrevIdentity(opt string, id rootFloorIdentity) error {
 	return rootFloorPrevVerdict(rootFloorJudge{floors: f, current: systemBinaryPath(opt), prev: systemPrevPath(opt), binary: func(path string) (rootFloorBinary, error) { return readRootFloorBinary(opt, path) }})
 }
 
-func withRootFloorGuardCandidate(ctx context.Context, opt string, id rootFloorIdentity, journal bool, effect func(string) error) error {
+// guardPrevReader is the boot judge's reader for carlos.prev under the
+// guard: its own floor gate first, then, when prevAllowed is set, the PROXY
+// protocol activation guard (proxyPrevAllowed). Either refusing makes the
+// judge fall back to the current binary through its own checks.
+func guardPrevReader(floorGate, prevAllowed func(context.Context, string) error) func(context.Context, string) error {
+	return func(ctx context.Context, path string) error {
+		if err := floorGate(ctx, path); err != nil {
+			return err
+		}
+		if prevAllowed != nil {
+			return prevAllowed(ctx, path)
+		}
+		return nil
+	}
+}
+
+func withRootFloorGuardCandidate(ctx context.Context, opt string, id rootFloorIdentity, journal bool, prevAllowed func(context.Context, string) error, effect func(string) error) error {
 	return withClaimRootRelease(ctx, true, func() (rootstate.Store, error) { return rootstate.Open(rootReleasePrivate, true, false) }, func() error {
 		return withPrevLock(opt, func() error {
 			idleErr := rootFloorDowngradeIdle(ctx)
@@ -145,10 +161,10 @@ func withRootFloorGuardCandidate(ctx context.Context, opt string, id rootFloorId
 			}
 			defer unlockSeeds()
 			j := rootFloorJudge{floors: f, current: systemBinaryPath(opt), prev: systemPrevPath(opt), binary: func(path string) (rootFloorBinary, error) { return readRootFloorBinary(opt, path) }}
-			candidate, err := rootFloorBootCandidate(ctx, j, journal, func(ctx context.Context, path string) error {
+			candidate, err := rootFloorBootCandidate(ctx, j, journal, guardPrevReader(func(ctx context.Context, path string) error {
 				_, err := productionSysOps().run(ctx, systemVersionWait, path, "system", "floor-allows-prev", "--root", opt)
 				return err
-			}, func(context.Context) error { return idleErr })
+			}, prevAllowed), func(context.Context) error { return idleErr })
 			if err != nil {
 				return err
 			}

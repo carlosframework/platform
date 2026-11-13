@@ -298,3 +298,209 @@ run "group_alarm_missing_producer_identity" {
   variables { regional_metrics = { deployment = "", region = "ie" } }
   expect_failures = [var.regional_metrics]
 }
+
+# Edge PROXY protocol v2 (edge PPv2 spec §8.1). Each target group's client
+# IP preservation and PPv2 come from per-port maps. The defaults are today's
+# S0, so a root re-pinned to this version plans no target group change.
+run "defaults_keep_today" {
+  command = plan
+  assert {
+    condition = alltrue([for key, tg in aws_lb_target_group.target :
+      tg.preserve_client_ip == "true" && tg.proxy_protocol_v2 == false
+    ]) && toset(keys(aws_lb_target_group.target)) == toset(["80", "443"])
+    error_message = "by default both target groups must preserve client IPs with PROXY protocol v2 off"
+  }
+  assert {
+    condition     = length(aws_cloudwatch_metric_alarm.proxy_trust) == 0 && length(aws_cloudwatch_metric_alarm.port_allocation) == 0
+    error_message = "the trust and port allocation alarms must be opt-in"
+  }
+}
+
+# S1 on port 80 only: one target group flips at a time, and PPv2 needs the
+# trust alarm input.
+run "ppv2_on_80_with_alarm" {
+  command = plan
+  variables {
+    proxy_protocol_v2 = { "80" = true, "443" = false }
+    proxy_trust_alarm = { deployment = "shop-deployment", region = "ie", topic_arn = "arn:aws:sns:eu-west-1:123456789012:shop-alerts" }
+  }
+  assert {
+    condition = (
+      aws_lb_target_group.target["80"].preserve_client_ip == "true" && aws_lb_target_group.target["80"].proxy_protocol_v2 == true &&
+      aws_lb_target_group.target["443"].preserve_client_ip == "true" && aws_lb_target_group.target["443"].proxy_protocol_v2 == false
+    )
+    error_message = "PROXY protocol v2 must change only the target group it names"
+  }
+}
+
+# S2 on port 80: preservation off with PPv2 on is allowed.
+run "ppv2_only_on_80_with_alarm" {
+  command = plan
+  variables {
+    preserve_client_ip = { "80" = false, "443" = true }
+    proxy_protocol_v2  = { "80" = true, "443" = false }
+    proxy_trust_alarm  = { deployment = "shop-deployment", region = "ie", topic_arn = "arn:aws:sns:eu-west-1:123456789012:shop-alerts" }
+  }
+  assert {
+    condition = (
+      aws_lb_target_group.target["80"].preserve_client_ip == "false" && aws_lb_target_group.target["80"].proxy_protocol_v2 == true &&
+      aws_lb_target_group.target["443"].preserve_client_ip == "true" && aws_lb_target_group.target["443"].proxy_protocol_v2 == false
+    )
+    error_message = "preservation off with PROXY protocol v2 on must plan for the named target group"
+  }
+}
+
+run "ppv2_without_alarm_refused" {
+  command = plan
+  variables {
+    proxy_protocol_v2 = { "80" = true, "443" = false }
+  }
+  expect_failures = [aws_lb_target_group.target]
+}
+
+# S3 (preservation off, PPv2 off) lets any client choose its address. It is
+# never a declared state.
+run "s3_refused" {
+  command = plan
+  variables {
+    preserve_client_ip = { "80" = false, "443" = true }
+    proxy_protocol_v2  = { "80" = false, "443" = false }
+  }
+  expect_failures = [var.proxy_protocol_v2]
+}
+
+run "s3_refused_on_443" {
+  command = plan
+  variables {
+    preserve_client_ip = { "80" = true, "443" = false }
+    proxy_protocol_v2  = { "80" = true, "443" = false }
+    proxy_trust_alarm  = { deployment = "shop-deployment", region = "ie", topic_arn = "arn:aws:sns:eu-west-1:123456789012:shop-alerts" }
+  }
+  expect_failures = [var.proxy_protocol_v2]
+}
+
+run "preserve_port_keys_refused" {
+  command = plan
+  variables {
+    preserve_client_ip = { "80" = true, "443" = true, "8080" = true }
+  }
+  expect_failures = [var.preserve_client_ip]
+}
+
+run "proxy_port_keys_refused" {
+  command = plan
+  variables {
+    proxy_protocol_v2 = { "80" = false }
+  }
+  expect_failures = [var.proxy_protocol_v2]
+}
+
+run "port_value_null_refused" {
+  command = plan
+  variables {
+    preserve_client_ip = { "80" = null, "443" = true }
+  }
+  expect_failures = [var.preserve_client_ip]
+}
+
+run "proxy_trust_alarm_wrong_region_refused" {
+  command = plan
+  variables {
+    proxy_trust_alarm = { deployment = "shop-deployment", region = "ie", topic_arn = "arn:aws:sns:us-east-1:123456789012:shop-alerts" }
+  }
+  expect_failures = [var.proxy_trust_alarm]
+}
+
+run "proxy_trust_alarm_missing_identity_refused" {
+  command = plan
+  variables {
+    proxy_trust_alarm = { deployment = "", region = "ie", topic_arn = "arn:aws:sns:eu-west-1:123456789012:shop-alerts" }
+  }
+  expect_failures = [var.proxy_trust_alarm]
+}
+
+run "alarms_shape" {
+  command = plan
+  variables {
+    proxy_trust_alarm = { deployment = "shop-deployment", region = "ie", topic_arn = "arn:aws:sns:eu-west-1:123456789012:shop-trust" }
+    alarm_topic_arn   = "arn:aws:sns:eu-west-1:123456789012:shop-alerts"
+  }
+  assert {
+    condition = (
+      length(aws_cloudwatch_metric_alarm.proxy_trust) == 1 &&
+      aws_cloudwatch_metric_alarm.proxy_trust[0].alarm_name == "shop-probe-proxy-trust" &&
+      aws_cloudwatch_metric_alarm.proxy_trust[0].namespace == "Carlos/Host" &&
+      aws_cloudwatch_metric_alarm.proxy_trust[0].metric_name == "IngressProxyTrustViolations" &&
+      aws_cloudwatch_metric_alarm.proxy_trust[0].statistic == "Maximum" &&
+      aws_cloudwatch_metric_alarm.proxy_trust[0].period == 60 &&
+      aws_cloudwatch_metric_alarm.proxy_trust[0].evaluation_periods == 1 &&
+      aws_cloudwatch_metric_alarm.proxy_trust[0].datapoints_to_alarm == 1 &&
+      aws_cloudwatch_metric_alarm.proxy_trust[0].threshold == 0 &&
+      aws_cloudwatch_metric_alarm.proxy_trust[0].comparison_operator == "GreaterThanThreshold" &&
+      aws_cloudwatch_metric_alarm.proxy_trust[0].treat_missing_data == "notBreaching" &&
+      aws_cloudwatch_metric_alarm.proxy_trust[0].dimensions == tomap({ Deployment = "shop-deployment", Region = "ie" }) &&
+      length(aws_cloudwatch_metric_alarm.proxy_trust[0].metric_query) == 0 &&
+      aws_cloudwatch_metric_alarm.proxy_trust[0].alarm_actions == toset(["arn:aws:sns:eu-west-1:123456789012:shop-trust"]) &&
+      aws_cloudwatch_metric_alarm.proxy_trust[0].ok_actions == toset(["arn:aws:sns:eu-west-1:123456789012:shop-trust"])
+    )
+    error_message = "the trust alarm must fire on any trust violation in one minute and notify its own topic"
+  }
+  assert {
+    condition = (
+      length(aws_cloudwatch_metric_alarm.port_allocation) == 1 &&
+      aws_cloudwatch_metric_alarm.port_allocation[0].alarm_name == "shop-probe-port-allocation" &&
+      aws_cloudwatch_metric_alarm.port_allocation[0].namespace == "AWS/NetworkELB" &&
+      aws_cloudwatch_metric_alarm.port_allocation[0].metric_name == "PortAllocationErrorCount" &&
+      aws_cloudwatch_metric_alarm.port_allocation[0].statistic == "Sum" &&
+      aws_cloudwatch_metric_alarm.port_allocation[0].period == 300 &&
+      aws_cloudwatch_metric_alarm.port_allocation[0].evaluation_periods == 1 &&
+      aws_cloudwatch_metric_alarm.port_allocation[0].datapoints_to_alarm == 1 &&
+      aws_cloudwatch_metric_alarm.port_allocation[0].threshold == 0 &&
+      aws_cloudwatch_metric_alarm.port_allocation[0].comparison_operator == "GreaterThanThreshold" &&
+      aws_cloudwatch_metric_alarm.port_allocation[0].treat_missing_data == "notBreaching" &&
+      aws_cloudwatch_metric_alarm.port_allocation[0].dimensions == tomap({ LoadBalancer = aws_lb.nlb.arn_suffix }) &&
+      length(aws_cloudwatch_metric_alarm.port_allocation[0].metric_query) == 0 &&
+      aws_cloudwatch_metric_alarm.port_allocation[0].alarm_actions == toset(["arn:aws:sns:eu-west-1:123456789012:shop-trust"]) &&
+      aws_cloudwatch_metric_alarm.port_allocation[0].ok_actions == toset(["arn:aws:sns:eu-west-1:123456789012:shop-trust"])
+    )
+    error_message = "the port allocation alarm must fire on any NLB port allocation error in five minutes and notify the trust topic"
+  }
+  assert {
+    condition     = length(aws_cloudwatch_metric_alarm.clock) == 0 && length(aws_cloudwatch_metric_alarm.admitted) == 0
+    error_message = "the trust alarm input must not switch on the clock and admission alarms"
+  }
+}
+
+# The edge trusts a PROXY header only from the NLB's own node addresses: one
+# interface per enabled zone, found by the NLB's ELB description. The lookup
+# reads the NLB's ARN, so a plan that creates the NLB defers it; this run
+# applies against the mock provider. It supplies both allocations so the test
+# creates no protected address, and it runs last so no other run sees its
+# state. OpenTofu 1.12 refuses keyed override_data, so the run pins one
+# address for every zone.
+run "sources_output" {
+  command = apply
+  variables {
+    zones = {
+      eu-west-1a = { subnet_id = "subnet-0123456789abcdef0", allocation_id = "eipalloc-0123456789abcdef0" }
+      eu-west-1b = { subnet_id = "subnet-0123456789abcdef1", allocation_id = "eipalloc-0123456789abcdef1" }
+    }
+  }
+  override_data {
+    target = data.aws_network_interface.node
+    values = { private_ip = "10.0.1.10" }
+  }
+  assert {
+    condition     = output.proxy_protocol_sources == tolist(["10.0.1.10", "10.0.1.10"])
+    error_message = "proxy_protocol_sources must list each zone's NLB node address"
+  }
+  assert {
+    condition = toset(keys(data.aws_network_interface.node)) == toset(keys(var.zones)) && alltrue([for az, eni in data.aws_network_interface.node :
+      { for filter in eni.filter : filter.name => toset(filter.values) } == {
+        description = toset(["ELB ${aws_lb.nlb.arn_suffix}"])
+        subnet-id   = toset([var.zones[az].subnet_id])
+      }
+    ])
+    error_message = "node lookups must filter by the NLB's ELB description and the zone's subnet"
+  }
+}

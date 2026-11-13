@@ -182,9 +182,9 @@ resource "aws_security_group" "group" {
     }
     precondition {
       condition = var.group_ingress == null ? true : alltrue([for port, tg in { "80" = data.aws_lb_target_group.group_http[0], "443" = data.aws_lb_target_group.group_https[0] } :
-        tg.vpc_id == var.vpc_id && tg.port == tonumber(port) && tg.protocol == "TCP" && tg.target_type == "instance" && tg.preserve_client_ip == "true" && tg.load_balancer_arns == toset([var.group_ingress.nlb_arn])
+        tg.vpc_id == var.vpc_id && tg.port == tonumber(port) && tg.protocol == "TCP" && tg.target_type == "instance" && (tg.preserve_client_ip == "true" || tg.proxy_protocol_v2) && tg.load_balancer_arns == toset([var.group_ingress.nlb_arn])
       ])
-      error_message = "existing target groups must preserve client IPs and serve TCP 80 and 443 in the group VPC through the selected NLB"
+      error_message = "existing target groups must preserve client IPs or send PROXY protocol v2, and serve TCP 80 and 443 in the group VPC through the selected NLB"
     }
   }
 }

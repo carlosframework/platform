@@ -22,6 +22,7 @@ import (
 	"github.com/carlosframework/platform/internal/controlname"
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/ingresshealth"
+	"net/netip"
 	"regexp"
 	"slices"
 	"sort"
@@ -94,6 +95,7 @@ var Optional = []string{
 	"CARLOS_HIBERNATE_PREFIX",
 	"CARLOS_HOST_CLAIM_RETIRED_LOCATIONS",
 	"CARLOS_HOST_METRICS",
+	"CARLOS_INGRESS_PROXY_SOURCES",
 	"CARLOS_INGRESS_TARGET_GROUPS",
 	"CARLOS_LAYOUT_DEFAULT",
 	"CARLOS_MOVES_PHASE1",
@@ -234,6 +236,9 @@ func Assemble(shared, regional map[string]string) (map[string]string, error) {
 	if err := validateIngressTargetGroups(env, "", ""); err != nil {
 		return nil, err
 	}
+	if err := validateProxySources(env); err != nil {
+		return nil, err
+	}
 	return env, nil
 }
 
@@ -281,6 +286,53 @@ func validateIngressTargetGroups(env map[string]string, account, region string) 
 		return fmt.Errorf("%w: %s", ErrValue, ingressTargetGroups)
 	}
 	return nil
+}
+
+// proxySources is the region NLB's private node addresses, the only
+// socket peers the edge trusts to send a PROXY protocol v2 header (edge
+// PROXY protocol spec §4.2).
+const proxySources = "CARLOS_INGRESS_PROXY_SOURCES"
+
+// maxProxySources bounds the list: one address per enabled zone of the
+// region NLB.
+const maxProxySources = 16
+
+// ParseProxySources reads a CARLOS_INGRESS_PROXY_SOURCES value: a
+// comma-separated list of 1 to 16 distinct RFC 1918 IPv4 addresses
+// (10/8, 172.16/12, 192.168/16), in the order given. An empty or
+// whitespace-only value is no list and gives nil, nil: the edge then
+// trusts no peer and reads no header. Anything else, a public or IPv6
+// address, a prefix, an empty entry, a repeat or a 17th entry, is
+// ErrValue naming the variable only, never the value. The edge reads its
+// list with this parser, and write and seed refuse with it, so a value
+// the edge would refuse never reaches a box.
+func ParseProxySources(value string) ([]netip.Addr, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil, nil
+	}
+	refused := fmt.Errorf("%w: %s", ErrValue, proxySources)
+	entries := strings.Split(value, ",")
+	if len(entries) > maxProxySources {
+		return nil, refused
+	}
+	out := make([]netip.Addr, 0, len(entries))
+	for _, raw := range entries {
+		addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+		if err != nil || !addr.Is4() || !addr.IsPrivate() || slices.Contains(out, addr) {
+			return nil, refused
+		}
+		out = append(out, addr)
+	}
+	return out, nil
+}
+
+// validateProxySources refuses, at write and seed, a
+// CARLOS_INGRESS_PROXY_SOURCES the edge could not read. An empty or
+// absent value passes: the edge reads no header, as before the variable.
+func validateProxySources(env map[string]string) error {
+	_, err := ParseProxySources(env[proxySources])
+	return err
 }
 
 // Missing lists the Required variables env has no value for, sorted.
@@ -463,6 +515,9 @@ func Seed(ctx context.Context, p Params, deployment, region string, env map[stri
 		return Seeded{}, err
 	}
 	if err := validateIngressTargetGroups(env, "", ""); err != nil {
+		return Seeded{}, err
+	}
+	if err := validateProxySources(env); err != nil {
 		return Seeded{}, err
 	}
 	shared, regional := Split(env)

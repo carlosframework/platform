@@ -101,7 +101,8 @@ resource "aws_lb_target_group" "target" {
   protocol             = "TCP"
   target_type          = "instance"
   vpc_id               = var.vpc_id
-  preserve_client_ip   = true
+  preserve_client_ip   = var.preserve_client_ip[each.key]
+  proxy_protocol_v2    = var.proxy_protocol_v2[each.key]
   deregistration_delay = 30
   health_check {
     enabled             = true
@@ -123,6 +124,14 @@ resource "aws_lb_target_group" "target" {
     enable_unhealthy_connection_termination = false
     unhealthy_draining_interval             = 180
   }
+  # Edge PPv2 spec §8.1: the trust alarm watches for PPv2 turned off behind
+  # an armed edge, so no target group gets PPv2 without it.
+  lifecycle {
+    precondition {
+      condition     = !var.proxy_protocol_v2[each.key] || var.proxy_trust_alarm != null
+      error_message = "set proxy_trust_alarm before a target group sends PROXY protocol v2"
+    }
+  }
 }
 
 resource "aws_lb_listener" "tcp" {
@@ -133,5 +142,19 @@ resource "aws_lb_listener" "tcp" {
   default_action {
     type             = "forward"
     target_group_arn = each.value.arn
+  }
+}
+
+# The NLB's node addresses, one interface per enabled zone. The edge trusts a
+# PROXY protocol header only from these peers (CARLOS_INGRESS_PROXY_SOURCES).
+data "aws_network_interface" "node" {
+  for_each = var.zones
+  filter {
+    name   = "description"
+    values = ["ELB ${aws_lb.nlb.arn_suffix}"]
+  }
+  filter {
+    name   = "subnet-id"
+    values = [each.value.subnet_id]
   }
 }

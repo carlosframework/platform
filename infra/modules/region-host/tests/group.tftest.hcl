@@ -469,3 +469,53 @@ run "group_home_placement" {
     error_message = "group home placement must remain empty beside its canonical region"
   }
 }
+
+# Edge PROXY protocol v2 (edge PPv2 spec §8.2): an existing target group may
+# preserve client IPs (S0), add PROXY protocol v2 (S1) or replace
+# preservation with it (S2). Preservation off with PPv2 off (S3) lets any
+# client choose its address and is refused.
+run "existing_tg_s0_accepted" {
+  command = plan
+  override_data {
+    target = data.aws_lb_target_group.group_http
+    values = { vpc_id = "vpc-0123456789abcdef0", port = 80, protocol = "TCP", target_type = "instance", load_balancer_arns = ["arn:aws:elasticloadbalancing:eu-west-1:123456789012:loadbalancer/net/test/1234"], preserve_client_ip = "true", proxy_protocol_v2 = false }
+  }
+  assert {
+    condition     = length(aws_security_group.group) == 1
+    error_message = "a target group preserving client IPs must be accepted"
+  }
+}
+run "existing_tg_s1_accepted" {
+  command = plan
+  override_data {
+    target = data.aws_lb_target_group.group_http
+    values = { vpc_id = "vpc-0123456789abcdef0", port = 80, protocol = "TCP", target_type = "instance", load_balancer_arns = ["arn:aws:elasticloadbalancing:eu-west-1:123456789012:loadbalancer/net/test/1234"], preserve_client_ip = "true", proxy_protocol_v2 = true }
+  }
+  assert {
+    condition     = length(aws_security_group.group) == 1
+    error_message = "a target group preserving client IPs and sending PROXY protocol v2 must be accepted"
+  }
+}
+run "existing_tg_s2_accepted" {
+  command = plan
+  override_data {
+    target = data.aws_lb_target_group.group_http
+    values = { vpc_id = "vpc-0123456789abcdef0", port = 80, protocol = "TCP", target_type = "instance", load_balancer_arns = ["arn:aws:elasticloadbalancing:eu-west-1:123456789012:loadbalancer/net/test/1234"], preserve_client_ip = "false", proxy_protocol_v2 = true }
+  }
+  override_data {
+    target = data.aws_lb_target_group.group_https
+    values = { vpc_id = "vpc-0123456789abcdef0", port = 443, protocol = "TCP", target_type = "instance", load_balancer_arns = ["arn:aws:elasticloadbalancing:eu-west-1:123456789012:loadbalancer/net/test/1234"], preserve_client_ip = "false", proxy_protocol_v2 = true }
+  }
+  assert {
+    condition     = length(aws_security_group.group) == 1
+    error_message = "target groups sending PROXY protocol v2 without preservation must be accepted"
+  }
+}
+run "existing_tg_s3_refused" {
+  command = plan
+  override_data {
+    target = data.aws_lb_target_group.group_https
+    values = { vpc_id = "vpc-0123456789abcdef0", port = 443, protocol = "TCP", target_type = "instance", load_balancer_arns = ["arn:aws:elasticloadbalancing:eu-west-1:123456789012:loadbalancer/net/test/1234"], preserve_client_ip = "false", proxy_protocol_v2 = false }
+  }
+  expect_failures = [aws_security_group.group]
+}

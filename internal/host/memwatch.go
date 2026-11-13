@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatch/types"
+	"github.com/carlosframework/platform/internal/proxyproto"
 	"github.com/carlosframework/platform/internal/rootaws"
 )
 
@@ -30,6 +31,10 @@ import (
 // Both keyed by InstanceId (IMDS). The region-host module's alarm reads the
 // first; the second is the early warning — it climbs minutes before
 // MemAvailable hits the floor.
+//
+// On a box armed for PROXY protocol it also publishes
+// IngressProxyTrustViolations (edge PPv2 spec §4.5, edgetrust.go), keyed by
+// Deployment and Region, in a minute with any.
 //
 // Per-box, not a housekeeper duty: every box reports itself. Armed only by
 // CARLOS_HOST_METRICS=cloudwatch in host.env, so a Pi or a customer fleet
@@ -57,6 +62,7 @@ func (f putMetricFunc) PutMetricData(ctx context.Context, in *cloudwatch.PutMetr
 
 type memwatch struct {
 	admission  *admissionMetrics
+	trust      *trustMetric
 	put        metricPutter
 	instanceID string
 	mem        func() (*int64, *int64) // MemTotal, MemAvailable in bytes
@@ -89,21 +95,53 @@ func memwatchArmed(getenv func(string) string) (armed bool, why string) {
 // and stays quiet rather than retrying — the operator set the env, so a
 // silent duty is a bug they'd want to see at arm time, in the journal.
 // Process-lifetime, like statusLoop: nothing stops the ticker.
-func memwatchLoop() {
-	if armed, why := memwatchArmed(os.Getenv); !armed {
-		log.Printf("agent: memwatch disabled (%s)", why)
+// trustCounters reads the running edge's PROXY protocol counters for the
+// trust-violation metric (false before the edge runs, or unarmed).
+func memwatchLoop(trustCounters func() (proxyproto.Counters, bool)) {
+	ctx := context.Background()
+	w := newMemwatch(ctx, os.Getenv, log.Printf, memwatchDeps{
+		loadConfig: func(ctx context.Context) (aws.Config, error) { return rootaws.LoadDefaultConfig(ctx) }, placement: readPlacementRegion,
+		instanceID: imdsInstanceID, trustCounters: trustCounters,
+	})
+	if w == nil {
 		return
 	}
-	ctx := context.Background()
+	for now := range time.Tick(memwatchPeriod) {
+		w.tick(ctx, now)
+	}
+}
+
+// memwatchDeps are what arming memwatch reaches outside the process.
+type memwatchDeps struct {
+	loadConfig    func(context.Context) (aws.Config, error)
+	placement     func() string
+	instanceID    func() (string, error)
+	trustCounters func() (proxyproto.Counters, bool)
+}
+
+// newMemwatch is memwatchLoop's arming: the duty, or nil (logged) when it
+// stays off. On a box armed for PROXY protocol, staying off also turns off
+// the trust-violation metric, the S3 alarm's only source, so each way off
+// says so as a warning (edge PPv2 spec §4.5, §6.1).
+func newMemwatch(ctx context.Context, getenv func(string) string, logf func(string, ...any), d memwatchDeps) *memwatch {
+	off := func(format string, args ...any) *memwatch {
+		logf(format, args...)
+		if proxySourcesSet(getenv) {
+			logf("memwatch: WARNING: this box is armed for PROXY protocol and IngressProxyTrustViolations is not published, so the trust-violation alarm cannot fire for it")
+		}
+		return nil
+	}
+	if armed, why := memwatchArmed(getenv); !armed {
+		return off("agent: memwatch disabled (%s)", why)
+	}
 	// Region comes from the default chain — AWS_REGION in host.env, else
 	// IMDS. A compatible-store deployment that points AWS_REGION at its
 	// own object store (internal/lease/endpoint.go's note) would aim the
 	// CloudWatch client at nonsense, which is one more reason this duty
 	// is opt-in per box rather than on wherever credentials resolve.
-	cfg, err := rootaws.LoadDefaultConfig(ctx)
+	cfg, err := d.loadConfig(ctx)
 	if err != nil {
-		log.Printf("agent: memwatch disabled: load aws config: %v", err)
-		return
+		return off("agent: memwatch disabled: load aws config: %v", err)
 	}
 	// The metric goes to the box's OWN region, not host.env's AWS_REGION:
 	// the flagship sets AWS_REGION=eu-west-1 fleet-wide (it names the
@@ -112,29 +150,30 @@ func memwatchLoop() {
 	// creates each box's alarm in the box's region, so three alarms would
 	// have watched an empty namespace forever. IMDS placement wins; "" (not
 	// on EC2) keeps the chain's answer.
-	cfg = groupMetricsAWSConfig(cfg, readPlacementRegion(), groupReferenced(os.Getenv))
-	id, err := imdsInstanceID()
+	cfg = groupMetricsAWSConfig(cfg, d.placement(), groupReferenced(getenv))
+	id, err := d.instanceID()
 	if err != nil {
-		log.Printf("agent: memwatch disabled: instance id: %v", err)
-		return
+		return off("agent: memwatch disabled: instance id: %v", err)
 	}
-	w := memwatch{
+	w := &memwatch{
 		put:        putMetricFunc(cloudwatch.NewFromConfig(cfg).PutMetricData),
 		instanceID: id,
 		mem:        readMemBytes,
 		pressure:   readPressureFile,
-		logf:       log.Printf,
+		logf:       logf,
 	}
-	w.admission = admissionMetricsFromEnv(os.Getenv, armedFixedAdmission.Load(), readRoleRegionConfig, func(ctx context.Context) (time.Duration, error) {
+	w.admission = admissionMetricsFromEnv(getenv, armedFixedAdmission.Load(), readRoleRegionConfig, func(ctx context.Context) (time.Duration, error) {
 		return readChronyTracking(ctx, exec.CommandContext)
 	})
-	if os.Getenv("CARLOS_GROUP_ADMISSION") == "1" && w.admission == nil {
-		log.Print("memwatch: admission metrics are disabled; group boxes require admission state, a deployment bucket, region configuration, and a verified launch binding")
+	if getenv("CARLOS_GROUP_ADMISSION") == "1" && w.admission == nil {
+		logf("memwatch: admission metrics are disabled; group boxes require admission state, a deployment bucket, region configuration, and a verified launch binding")
 	}
-	log.Printf("agent: memwatch armed (%s in %s, every %s, instance %s)", memwatchNamespace, cfg.Region, memwatchPeriod, id)
-	for now := range time.Tick(memwatchPeriod) {
-		w.tick(ctx, now)
+	w.trust = trustMetricFromEnv(getenv, readRoleRegionConfig, d.trustCounters)
+	if w.trust == nil && proxySourcesSet(getenv) {
+		logf("memwatch: WARNING: IngressProxyTrustViolations is disabled; a box armed for PROXY protocol requires a deployment bucket and region configuration")
 	}
+	logf("agent: memwatch armed (%s in %s, every %s, instance %s)", memwatchNamespace, cfg.Region, memwatchPeriod, id)
+	return w
 }
 
 // tick reads, builds, puts. A failed read skips the tick (a zero would look
@@ -164,7 +203,20 @@ func (w *memwatch) tick(ctx context.Context, now time.Time) {
 			input.MetricData = append(input.MetricData, groupMetricData(observation, w.admission.group, w.instanceID, availPct)...)
 		}
 	}
+	var trustSum uint64
+	trustPending := false
+	if w.trust != nil {
+		var d types.MetricDatum
+		if d, trustSum, trustPending = w.trust.pending(now); trustPending {
+			input.MetricData = append(input.MetricData, d)
+		}
+	}
 	_, err := w.put.PutMetricData(ctx, input)
+	if err == nil && trustPending {
+		// Advanced only on a put that landed: a failed one carries the
+		// increase into the next minute.
+		w.trust.sent = trustSum
+	}
 	switch {
 	case err != nil && err.Error() != w.lastPutErr:
 		w.lastPutErr = err.Error()

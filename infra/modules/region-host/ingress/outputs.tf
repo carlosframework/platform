@@ -17,3 +17,7 @@ output "nlb_arn_suffix" {
 output "target_group_arn_suffixes" {
   value = { for port, group in aws_lb_target_group.target : port => group.arn_suffix }
 }
+output "proxy_protocol_sources" {
+  description = "Private IPv4 addresses of the load balancer nodes, one per availability zone, sorted. These are the values for CARLOS_INGRESS_PROXY_SOURCES."
+  value       = sort([for node in data.aws_network_interface.node : node.private_ip])
+}

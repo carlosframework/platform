@@ -181,6 +181,44 @@ func (a *systemApplier) maintenanceUnconsumed(p groupMaintenancePermit) error {
 	return nil
 }
 
+// groupTargetCheck is groupTarget's checks without its effects: the
+// permit's fields, its action, the installed artifact and path's digest,
+// read and compared, with nothing consumed and the hairpin left alone.
+// The activation guard (proxyfeature.go) runs between it and groupTarget,
+// so a refusal leaves the permit as it was.
+func (a *systemApplier) groupTargetCheck(path string, rollback bool) error {
+	c, err := a.maintenanceConfig()
+	if err != nil || c == nil {
+		return err
+	}
+	g := a.maintenance()
+	if err := checkGroupMaintenanceDirectory(g.dir, g.owner); err != nil {
+		return err
+	}
+	b, err := g.read(filepath.Join(g.dir, "permit.json"), g.owner, 0600)
+	if err != nil {
+		return errors.Join(errGroupMaintenance, err)
+	}
+	p, err := a.validateMaintenancePermit(b, c)
+	if err != nil {
+		return err
+	}
+	action, want := "apply", p.NewSHA256
+	if rollback {
+		action, want = "rollback", p.OldSHA256
+	}
+	if action != p.Action && !(action == "rollback" && p.AllowRollback && p.Action == "apply") {
+		return errGroupMaintenance
+	}
+	if err := a.validateMaintenanceArtifact(p); err != nil {
+		return err
+	}
+	if !groupArtifactHolds(path, want) {
+		return errGroupMaintenance
+	}
+	return nil
+}
+
 func (a *systemApplier) groupTarget(path string, rollback bool) error {
 	if !groupMarkerPresent(a.etcDir) {
 		return nil

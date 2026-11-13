@@ -1,0 +1,59 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.12.5",
+  "errored": false,
+  "resource_changes": [
+    {
+      "address": "module.ingress_ie.aws_lb_target_group.target[\"80\"]",
+      "module_address": "module.ingress_ie",
+      "mode": "managed",
+      "type": "aws_lb_target_group",
+      "name": "target",
+      "index": "80",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": ["update"],
+        "before": {
+          "arn": "arn:aws:elasticloadbalancing:eu-west-1:123456789012:targetgroup/carlos-dev-ie-80/1111111111111111",
+          "connection_termination": false,
+          "deregistration_delay": "30",
+          "name": "carlos-dev-ie-80",
+          "port": 80,
+          "preserve_client_ip": "true",
+          "protocol": "TCP",
+          "proxy_protocol_v2": false,
+          "tags": {},
+          "tags_all": {},
+          "target_type": "instance",
+          "vpc_id": "vpc-0123456789abcdef0"
+        },
+        "after": {
+          "arn": "arn:aws:elasticloadbalancing:eu-west-1:123456789012:targetgroup/carlos-dev-ie-80/1111111111111111",
+          "connection_termination": false,
+          "deregistration_delay": "30",
+          "name": "carlos-dev-ie-80",
+          "port": 80,
+          "preserve_client_ip": "true",
+          "protocol": "TCP",
+          "proxy_protocol_v2": true,
+          "tags": {},
+          "tags_all": {},
+          "target_type": "instance",
+          "vpc_id": "vpc-0123456789abcdef0"
+        },
+        "after_unknown": {"tags": {}, "tags_all": {}},
+        "before_sensitive": {"tags": {}, "tags_all": {}},
+        "after_sensitive": {"tags": {}, "tags_all": {}}
+      }
+    },
+    {
+      "address": "module.ingress_ie.aws_lb.nlb",
+      "module_address": "module.ingress_ie",
+      "mode": "managed",
+      "type": "aws_lb",
+      "name": "nlb",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {"actions": ["no-op"], "before": {"name": "carlos-dev-ie"}, "after": {"name": "carlos-dev-ie"}, "after_unknown": {}}
+    }
+  ]
+}

@@ -1,11 +1,14 @@
 package main
 
 import (
+	"encoding/json"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/clireg"
+	"github.com/carlosframework/platform/internal/version"
 )
 
 // TestCommandTreeIsValid is spec A8: Validate runs here, never at init
@@ -108,6 +111,39 @@ func TestUpdateHintSkippedPerPath(t *testing.T) {
 	for _, line := range [][]string{{"ship"}, {"apps", "list"}, {"canary"}, {"channels"}, {"releases"}, {"channels", "zz"}, {"releases", "--app", "x"}} {
 		if pathSkipsHint(pathFor(line...)) {
 			t.Errorf("carlos %s: path skips the update hint", strings.Join(line, " "))
+		}
+	}
+}
+
+// TestVersionJSONHasFeatures pins `carlos version --json` (edge PPv2 spec
+// §7.3): one JSON line with the build and its features, which a box armed
+// for PROXY protocol reads before it activates a binary. Bare `carlos
+// version`, and every other argument, still prints the build id line that
+// install scripts parse, byte for byte.
+func TestVersionJSONHasFeatures(t *testing.T) {
+	run := func(args ...string) string {
+		out := captureStdout(t)
+		clireg.Dispatch(commandRoot(), append([]string{"version"}, args...))
+		return out.String()
+	}
+	bare := "carlos " + version.Build + "\n"
+	for _, args := range [][]string{nil, {"foo"}, {"-h"}, {"--json", "x"}, {"--zz"}} {
+		if got := run(args...); got != bare {
+			t.Errorf("carlos version %v printed %q, want %q", args, got, bare)
+		}
+	}
+	want := `{"version":"` + version.Build + `","features":["ingress-proxy-v2"]}` + "\n"
+	for _, flag := range []string{"--json", "-json"} {
+		got := run(flag)
+		if got != want {
+			t.Fatalf("carlos version %s printed %q, want %q", flag, got, want)
+		}
+		var v struct {
+			Version  string   `json:"version"`
+			Features []string `json:"features"`
+		}
+		if err := json.Unmarshal([]byte(got), &v); err != nil || v.Version != version.Build || !slices.Contains(v.Features, version.FeatureIngressProxyV2) {
+			t.Fatalf("carlos version %s: %+v %v", flag, v, err)
 		}
 	}
 }

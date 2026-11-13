@@ -432,7 +432,7 @@ Discussion #742.
 | release-keygen | box | `release-keygen` |  | Mints signing keys; the private key stays local. |
 | proof | box | `proof keygen`<br>`proof get`<br>`proof put`<br>`proof history` |  | Dev proofs a box needs to adopt. |
 | relay-box | box | `relay serve`<br>`relay keygen` |  | Runs the relay, or mints a region master key. |
-| system-box | box | `system apply`<br>`system files`<br>`system guard-arm`<br>`system guard-exec`<br>`system floor-allows-prev`<br>`system exec-sandbox-allows-prev`<br>`system runsc-ensure`<br>`system install-channel`<br>`system host-env`<br>`system named-units`<br>`system db-worker`<br>`system journal-migrate`<br>`system group-maintenance`<br>`system box publish-record` |  | Root oneshots and units on a box. |
+| system-box | box | `system apply`<br>`system files`<br>`system guard-arm`<br>`system guard-exec`<br>`system floor-allows-prev`<br>`system exec-sandbox-allows-prev`<br>`system runsc-ensure`<br>`system install-channel`<br>`system host-env`<br>`system named-units`<br>`system db-worker`<br>`system journal-migrate`<br>`system group-maintenance`<br>`system edge trust-barrier`<br>`system edge trust-resume`<br>`system edge trust-status`<br>`system proxy-allows-prev`<br>`system box publish-record` |  | Root oneshots and units on a box. |
 | status-dry-run | box | `status [--dry-run]` |  | A leak check against a fixture fleet, run locally. |
 | devbox-serve | box | `devbox serve` |  | The devbox service under systemd. |
 

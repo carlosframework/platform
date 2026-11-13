@@ -59,9 +59,13 @@ func systemCommand() *clireg.Node {
 			{Name: systemComponentRouter, Transparent: true},
 			raw("runsc-ensure", box, host.RunSystemRunscEnsure),
 			raw("exec-sandbox-allows-prev", box, host.RunSystemExecSandboxAllowsPrev),
+			// The recovery unit's PROXY protocol gate on carlos.prev (edge
+			// PPv2 spec §7.3); root's, not for operators.
+			raw("proxy-allows-prev", box, host.RunSystemProxyAllowsPrev),
 			raw("group-maintenance", box, func(args []string) {
 				os.Exit(host.RunGroupMaintenance(args, os.Stdin, os.Stdout, os.Stderr))
 			}),
+			systemEdgeCommand(),
 			systemDemosCommand(),
 			systemManagedFleetsCommand(),
 			raw("files", box, host.RunSystemFiles),
@@ -147,6 +151,27 @@ func systemVerb(args []string) (verb string, rest []string, component string) {
 
 func runSystem(args []string) {
 	clireg.Dispatch(systemCommand(), args)
+}
+
+// systemEdgeCommand is `carlos system edge trust-barrier|trust-resume|
+// trust-status` (edge PPv2 spec §4.7): root verbs on the box that reach
+// the agent's edge the way group-maintenance's drain verbs do. Any other
+// word, or none, is host.RunSystemEdge's usage.
+func systemEdgeCommand() *clireg.Node {
+	const box = clireg.BoxLocal
+	verb := func(name string) *clireg.Node {
+		return raw(name, box, func(args []string) {
+			os.Exit(host.RunSystemEdge(append([]string{name}, args...), os.Stdout, os.Stderr))
+		})
+	}
+	return noHint(&clireg.Node{
+		Name:     "edge",
+		Audience: box,
+		Children: []*clireg.Node{verb("trust-barrier"), verb("trust-resume"), verb("trust-status")},
+		Fallback: func(args, _ []string) {
+			os.Exit(host.RunSystemEdge(args, os.Stdout, os.Stderr))
+		},
+	})
 }
 
 // systemOneVerbCommand is a family with a single sub-verb (seeds-floor

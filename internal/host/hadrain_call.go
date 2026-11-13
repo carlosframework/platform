@@ -31,6 +31,10 @@ package host
 // agent's ingress report. The drain unit's ExecStop reaches the same route
 // without root, already as the agent's user (__ingress-drain,
 // ingressDrainEntry below).
+//
+// It also carries the edge's trust barrier verbs (edge PPv2 spec §4.7,
+// edgetrust.go): ops trust-barrier, trust-resume and trust-status,
+// transaction "-", answered with the edge's trustResult. Root prints it.
 
 import (
 	"bytes"
@@ -116,6 +120,7 @@ type drainCallResult struct {
 	Report  *drainReport   `json:"report,omitempty"`
 	Status  *drainStatus   `json:"status,omitempty"`
 	Ingress *ingressReport `json:"ingress,omitempty"`
+	Trust   *trustResult   `json:"trust,omitempty"`
 }
 
 // err is the call's failure as an error.
@@ -130,7 +135,7 @@ func (r drainCallResult) err() error {
 }
 
 // drainCaller makes one call of the agent's drain socket: op is withdraw,
-// move, cancel, status or ingress. peers is withdraw's and move's acknowledgement
+// move, cancel, status, ingress or a trust verb (edgeTrustVerb). peers is withdraw's and move's acknowledgement
 // population as the verb passed it, nil when it passed none (the agent
 // then refuses the step). A transport failure of the caller itself (the
 // child did not run or answered nothing usable) is the error; the agent's
@@ -139,13 +144,13 @@ type drainCaller func(ctx context.Context, op, txn string, peers []string) (drai
 
 // drainCallOp is whether op is a call the child makes.
 func drainCallOp(op string) bool {
-	return op == "withdraw" || op == "move" || op == "cancel" || op == "status" || op == "ingress"
+	return op == "withdraw" || op == "move" || op == "cancel" || op == "status" || op == "ingress" || edgeTrustVerb(op)
 }
 
 // drainCallTxnless is whether op takes no transaction ("-" on the child's
 // command line).
 func drainCallTxnless(op string) bool {
-	return op == "status" || op == "ingress"
+	return op == "status" || op == "ingress" || edgeTrustVerb(op)
 }
 
 // socketDrainCall is the call itself over c: the child's body, and the
@@ -166,6 +171,8 @@ func socketDrainCall(c *drainClient) drainCaller {
 			}
 		case "ingress":
 			r.Ingress, err = c.ingressDrain(ctx)
+		case "trust-barrier", "trust-resume", "trust-status":
+			r.Trust, err = c.trust(ctx, op)
 		default:
 			return r, errGroupMaintenance
 		}
@@ -179,7 +186,7 @@ func socketDrainCall(c *drainClient) drainCaller {
 }
 
 // drainCallArgs reads the child's arguments: an op and a transaction ("-"
-// for status and ingress), then for withdraw and move a --peers= list when root was
+// for status, ingress and the trust ops), then for withdraw and move a --peers= list when root was
 // given one (peers nil when not).
 func drainCallArgs(args []string) (op, txn string, peers []string, err error) {
 	if (len(args) != 2 && len(args) != 3) || !drainCallOp(args[0]) {
@@ -215,8 +222,11 @@ func runDrainCallBody(ctx context.Context, args []string, path string, out io.Wr
 		return err
 	}
 	bound := haDrainCallBound
-	if op == "ingress" {
+	switch {
+	case op == "ingress":
 		bound = ingressAskBound
+	case edgeTrustVerb(op):
+		bound = edgeTrustCallBound
 	}
 	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
@@ -228,7 +238,7 @@ func runDrainCallBody(ctx context.Context, args []string, path string, out io.Wr
 }
 
 // drainCallChildArgs is the child's argument list after the command: the
-// transaction is "-" for status and ingress; withdraw and move add
+// transaction is "-" for status, ingress and the trust ops; withdraw and move add
 // --peers= when root was given a list.
 func drainCallChildArgs(op, txn string, peers []string) []string {
 	if drainCallTxnless(op) {
