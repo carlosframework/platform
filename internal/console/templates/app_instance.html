@@ -63,10 +63,10 @@
 {{with .Backups}}{{$c := $.BackupsCopy}}
 <section class="backups">
   <div class="sectionhead"><h2 id="backups-heading">{{$c.Heading}}</h2></div>
-  {{if .Tiles}}<section class="tiles stat-tiles" aria-labelledby="backups-heading">
-    <div class="tile"><h2>{{$c.SavedLabel}}</h2><p class="tile-value"><time datetime="{{.SavedAt}}">{{.SavedTime}}</time></p><p class="tile-detail">{{.SavedDay}}</p></div>
+  {{if .TestTile}}<section class="tiles stat-tiles" aria-labelledby="backups-heading">
+    {{if .Tiles}}<div class="tile"><h2>{{$c.SavedLabel}}</h2><p class="tile-value"><time datetime="{{.SavedAt}}">{{.SavedTime}}</time></p><p class="tile-detail">{{.SavedDay}}</p></div>
     <div class="tile"><h2>{{$c.HistoryLabel}}</h2>{{if .HistoryDay}}<p class="tile-value"><time datetime="{{.HistoryAt}}">{{.HistoryDay}}</time></p><p class="tile-detail">{{$c.HistoryDetail}}</p>{{else}}<p class="tile-value">—</p>{{end}}</div>
-    <div class="tile"><h2>{{$c.TestLabel}}</h2><p class="tile-value">—</p><p class="tile-detail">{{$c.TestNone}}</p></div>
+    {{end}}<div class="tile{{if .TestWarn}} tile-warn{{end}}"><h2>{{$c.TestLabel}}</h2>{{if .TestValue}}<p class="tile-value">{{.TestValue}}</p><p class="tile-detail"><time datetime="{{.TestAt}}">{{.TestDetail}}</time></p>{{with .TestNote}}<p class="tile-detail">{{.}}</p>{{end}}{{else}}<p class="tile-value">—</p><p class="tile-detail">{{.TestDetail}}</p>{{end}}</div>
   </section>{{end}}
   <h3 class="small">{{$c.KeepHeading}}</h3>
   <div class="tablewrap"><table>

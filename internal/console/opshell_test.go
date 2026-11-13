@@ -288,8 +288,8 @@ func TestRailHidesStorageFromOtherOperators(t *testing.T) {
 		t.Fatalf("/fleet/index = %d", status)
 	}
 	links := opNavLinks(t, body)
-	if len(links) != 9 {
-		t.Fatalf("the rail has %d links, want 9: %+v", len(links), links)
+	if len(links) != 10 {
+		t.Fatalf("the rail has %d links, want 10: %+v", len(links), links)
 	}
 	if strings.Contains(body, `href="/fleet/store"`) {
 		t.Fatal("an operator not on StoreOperators is shown /fleet/store")

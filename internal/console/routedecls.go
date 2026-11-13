@@ -144,6 +144,8 @@ var routeDecls = []routeDecl{
 	// what the edge guard did across every app. Operators only, as Economics.
 	{Pattern: "GET /fleet/protection", Handler: (*Server).handleFleetProtection},
 	{Pattern: "GET /fleet/protection/data", Handler: (*Server).handleFleetProtectionData},
+	// The operator's restore tests (fleetbackups_page.go), operatorOnly.
+	{Pattern: "GET /fleet/backups", Handler: (*Server).handleFleetBackups},
 	// The deployment's map (archpage.go), same operatorOnly gate. BOTH are
 	// registered WITHOUT a method prefix, for the reason spelled out below
 	// the economics doors: a "GET /path" pattern answers a POST with 405 +
@@ -1068,6 +1070,9 @@ var routeDecls = []routeDecl{
 	{Pattern: "GET /api/cli/system/managed-fleets", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemManagedGet},
 	{Pattern: "PUT /api/cli/system/managed-fleets", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemManagedSet},
 	{Pattern: "GET /api/cli/system/status", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemStatus},
+	// /fleet/backups as JSON (fleetbackups_page.go): apiSystemRoller,
+	// the status door's gate (member backups 2b, B-2).
+	{Pattern: "GET /api/cli/system/backups", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemBackups},
 	{Pattern: "POST /api/cli/system/update", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemUpdate},
 	{Pattern: "GET /api/cli/system/jobs/{id}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemJob},
 	{Pattern: "PUT /api/cli/system/upload", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemUpload},

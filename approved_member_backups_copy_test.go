@@ -53,6 +53,15 @@ func TestApprovedMemberBackupsCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkApprovedCopyWithPending(t, raw, memberBackupsCopyIDs, memberBackupsPendingIDs)
+}
+
+// checkApprovedCopyWithPending is checkApprovedCopy for a record some of
+// whose entries a later slice or task applies: each entry's "pending" must
+// be the one pending names for its id (none for an applied id), and the
+// applied entries alone go through checkApprovedCopy against applied.
+func checkApprovedCopyWithPending(t *testing.T, raw []byte, applied []string, pending map[string]string) {
+	t.Helper()
 	var rec map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &rec); err != nil {
 		t.Fatal(err)
@@ -64,26 +73,26 @@ func TestApprovedMemberBackupsCopy(t *testing.T) {
 	if err := json.Unmarshal(rec["entries"], &entries); err != nil {
 		t.Fatal(err)
 	}
-	var applied []json.RawMessage
+	var kept []json.RawMessage
 	var all []json.RawMessage
 	if err := json.Unmarshal(rec["entries"], &all); err != nil {
 		t.Fatal(err)
 	}
 	var pendingSeen []string
 	for i, e := range entries {
-		slice, pending := memberBackupsPendingIDs[e.ID]
+		slice, isPending := pending[e.ID]
 		if e.Pending != slice {
 			t.Errorf("%s: the record says pending %q, the test %q", e.ID, e.Pending, slice)
 		}
-		if pending {
+		if isPending {
 			pendingSeen = append(pendingSeen, e.ID)
 			continue
 		}
-		applied = append(applied, all[i])
+		kept = append(kept, all[i])
 	}
 	sort.Strings(pendingSeen)
 	var wantPending []string
-	for id := range memberBackupsPendingIDs {
+	for id := range pending {
 		wantPending = append(wantPending, id)
 	}
 	sort.Strings(wantPending)
@@ -94,7 +103,8 @@ func TestApprovedMemberBackupsCopy(t *testing.T) {
 	// The applied entries alone go through the shared check: it fails on
 	// an entry the pinned list lacks, a pinned id the record lacks, a
 	// duplicate, and a text the named file doesn't hold.
-	rec["entries"], err = json.Marshal(applied)
+	var err error
+	rec["entries"], err = json.Marshal(kept)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,5 +112,5 @@ func TestApprovedMemberBackupsCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkApprovedCopy(t, only, ".", memberBackupsCopyIDs, nil)
+	checkApprovedCopy(t, only, ".", applied, nil)
 }

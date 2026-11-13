@@ -143,6 +143,7 @@ route GET /api/cli/status/instances
 route GET /api/cli/status/layout
 route GET /api/cli/store/approvals
 route GET /api/cli/system/antivirus
+route GET /api/cli/system/backups
 route GET /api/cli/system/geoip
 route GET /api/cli/system/hosts-used/status
 route GET /api/cli/system/jobs/{id}
@@ -167,6 +168,7 @@ route GET /fleet
 route GET /fleet/activity
 route GET /fleet/alerts
 route GET /fleet/alerts/history
+route GET /fleet/backups
 route GET /fleet/boxes
 route GET /fleet/economics
 route GET /fleet/economics/accounts

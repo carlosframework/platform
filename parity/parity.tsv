@@ -190,6 +190,7 @@ op-pages	operator	operator		GET /fleet ; GET /fleet/activity ; GET /fleet/index 
 op-alerts	operator	operator		GET /fleet/alerts ; GET /fleet/alerts/history ; /fleet/alerts/connectors ; /fleet/alerts/connectors/{id}/test ; /fleet/alerts/connectors/{id}/confirm-link ; /fleet/alerts/connectors/{id}/delete ; /fleet/alerts/rules/{rule}			Fleet alert connectors and rules, operator pages only.
 op-alert-links	operator	operator		GET /alerts/confirm/{token} ; POST /alerts/confirm/{token} ; GET /alerts/unsubscribe/{token} ; POST /alerts/unsubscribe/{token} ; GET /alerts/snooze/{token} ; POST /alerts/snooze/{token}			Links in fleet alert emails; the token is the credential.
 op-protection	operator	operator		GET /fleet/protection ; GET /fleet/protection/data			The fleet-wide protection view.
+op-backups	operator	operator		GET /fleet/backups			What the nightly restore tests found, region by region.
 op-architecture	operator	operator	status [--instances,--layout]	GET /fleet/boxes ; /fleet/architecture ; /fleet/architecture/refresh			The console shows counts and the map, not one row per instance.
 op-status-live	operator	operator	status [--live]	GET /fleet/boxes			What every box reported.
 op-store-approvals	operator	operator	store approvals ; store approve ; store decline	GET /fleet/store ; POST /fleet/store/{account}/{decision}			Deciding storage applications.

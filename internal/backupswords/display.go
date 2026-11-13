@@ -44,8 +44,28 @@ type Input struct {
 	Files                string
 	HABorn               bool
 	Host, App            string
-	Now                  time.Time
+	// Test is the instance's last accepted restore test (the door's
+	// last_test), nil when there is none.
+	Test *TestInput
+	Now  time.Time
 }
+
+// TestInput is the door's last_test: the result (passed or failed), when
+// the test reached it, the newest change in the copy it restored (kept in
+// the JSON, not shown: layout decision, Task 0), and whether a failure's
+// alert reaches an operator (operators_alerted).
+type TestInput struct {
+	Result        string
+	At            time.Time
+	CopyWrittenAt *time.Time
+	Alerted       bool
+}
+
+// The door's last_test results.
+const (
+	TestResultPassed = "passed"
+	TestResultFailed = "failed"
+)
 
 // Display is what the page and the CLI show, before either lays it out.
 // Every time is UTC.
@@ -71,6 +91,19 @@ type Display struct {
 	// PullLatest and PullAt are the two db pull commands, "" when db pull
 	// can't serve the instance.
 	PullLatest, PullAt string
+	// TestTile is whether the Restore test tile (the CLI's test row)
+	// shows: beside the other two whenever they show, and alone when they
+	// don't and there is a test, so a failure is never hidden because the
+	// copy's position couldn't be read (layout decision, Task 0).
+	TestTile bool
+	// TestValue is TestPassed or TestFailed, "" with no test (the page
+	// shows the unknown dash, the CLI nothing). TestDetail is TestWhen
+	// filled in, or TestNone with no test; TestAt is the test's time (zero
+	// with none). TestNote is TestAlerted or "". TestGap is a failure: the
+	// warning tone.
+	TestValue, TestDetail, TestNote string
+	TestAt                          time.Time
+	TestGap                         bool
 }
 
 // Show decides what the Backups section says about in. The reasons map to
@@ -78,7 +111,9 @@ type Display struct {
 // now" with no line. db pull serves a replicated instance, one in another
 // region (it forwards there) and one too large for the console to plan
 // (it plans it locally). A class or files value this binary doesn't know
-// reads "Not shown here"; a reason it doesn't know gives no line.
+// reads "Not shown here"; a reason it doesn't know gives no line. The
+// Restore test tile shows in.Test when it is passed or failed, and the
+// slice 1 "not shown yet" otherwise.
 func Show(in Input) Display {
 	now := in.Now.UTC()
 	d := Display{FilesChip: ChipNotCopied, FilesGap: true}
@@ -132,6 +167,23 @@ func Show(in Input) Display {
 			d.HistoryAt, d.HistoryDay = &h, Date(h, now, "2 Jan")
 		}
 	}
+	d.TestDetail = TestNone
+	if t := in.Test; t != nil && (t.Result == TestResultPassed || t.Result == TestResultFailed) {
+		at := t.At.UTC()
+		day := Date(at, now, "Mon 2 Jan")
+		if at.Year() == now.Year() && at.YearDay() == now.YearDay() {
+			day = SavedToday
+		}
+		d.TestAt, d.TestValue = at, TestPassed
+		d.TestDetail = strings.NewReplacer("{day}", day, "{time}", at.Format("15:04")).Replace(TestWhen)
+		if t.Result == TestResultFailed {
+			d.TestValue, d.TestGap = TestFailed, true
+			if t.Alerted {
+				d.TestNote = TestAlerted
+			}
+		}
+	}
+	d.TestTile = d.Tiles || d.TestValue != ""
 	if pull {
 		// db pull needs --out, a path that doesn't exist yet: the host's
 		// first label, and for --at the time too, so the two don't clash.

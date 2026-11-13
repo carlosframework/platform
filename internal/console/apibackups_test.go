@@ -6,15 +6,20 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"sort"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/superfly/ltx"
 
+	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/dbdoor"
 	"github.com/carlosframework/platform/internal/dbreads"
+	"github.com/carlosframework/platform/internal/dbverify"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/regionlabel"
 	"github.com/carlosframework/platform/internal/release"
@@ -303,5 +308,437 @@ func TestAPIInstanceBackupsOtherRegion(t *testing.T) {
 	res.Body.Close()
 	if len(lines) == 0 || lines[0].Admitted == "" {
 		t.Fatalf("forwarded pull lines %+v, want an admitted read", lines)
+	}
+}
+
+// ---- last_test (member backups slice 2b, Task 4) ----------------------------
+
+// ltVerdict is a decided verdict for rec's current identity (with no App,
+// rec as putDBRecord writes it: titogo in the ops account), restored from
+// this console's replica prefix for the host, reached at at.
+func ltVerdict(t *testing.T, fx *consoleFixture, rec provision.Record, result string, at time.Time) dbverify.Verdict {
+	t.Helper()
+	if rec.App == "" {
+		rec.App, rec.Account = "titogo", release.OpsAccount
+	}
+	inc, err := provision.Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dbverify.Verdict{
+		Result:          result,
+		Identity:        dbverify.Identity{Account: rec.Account, App: rec.App, Host: rec.Host, Region: rec.Region, Incarnation: inc},
+		Prefix:          activator.HibernatePrefix(fx.srv.cfg.HibernatePrefix, rec.Host),
+		BracketOpenedAt: at.Add(-time.Minute),
+		VerifiedAt:      at,
+		WrittenAt:       at.Add(-3 * time.Hour),
+	}
+}
+
+// ltPublish writes box's restore-test record holding vs, checked now.
+func ltPublish(t *testing.T, fx *consoleFixture, box string, vs ...dbverify.Verdict) {
+	t.Helper()
+	rec := &dbverify.Record{V: 2, Box: box, CheckedAt: time.Now(), Hosts: map[string]dbverify.Verdict{}}
+	for _, v := range vs {
+		rec.Hosts[v.Identity.Host] = v
+	}
+	if err := dbverify.Publish(context.Background(), fx.rel, rec); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ltReader starts a restore-test reader over the fixture's deployment
+// store, as StartVerifyReader would, without its goroutine.
+func ltReader(t *testing.T, fx *consoleFixture) *verifyReader {
+	t.Helper()
+	r := newVerifyReader(fx.rel, nil, time.Now)
+	if err := r.start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	fx.srv.verify.Store(r)
+	return r
+}
+
+// forgetVerifyAlertsReach drops verifyAlertsReach's cached answer.
+func (s *Server) forgetVerifyAlertsReach() {
+	s.verifyReach.mu.Lock()
+	s.verifyReach.at = time.Time{}
+	s.verifyReach.mu.Unlock()
+}
+
+// ltConfirmedEmail adds a confirmed operator email connector.
+func ltConfirmedEmail(t *testing.T, st *Store) int64 {
+	t.Helper()
+	id := alertTestConnector(t, st, alertConnectorEmail)
+	if err := st.ConfirmAlertConnector(id); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// TestAPIInstanceBackupsLastTest (spec §12): through the real router and
+// gate, as a member. A published passing test gives last_test with result,
+// at and copy_written_at; a failing one carries operators_alerted only when
+// a confirmed email connector and a sender exist; no record, an unaccepted
+// verdict, a pooled or a fleet instance omit the key; an instance in
+// another region still gets it; and the home region (Region "" on the
+// record, in the verdict and in the console's config) is matched (R2-1).
+func TestAPIInstanceBackupsLastTest(t *testing.T) {
+	fx := dbFixture(t)
+	if fx.srv.cfg.Region != "" {
+		t.Fatalf("the fixture's console region is %q, want the home region \"\"", fx.srv.cfg.Region)
+	}
+	fx.srv.sendFederated, fx.srv.consoleMail = nil, nil
+	const (
+		failing  = "fail.go.tito.io"
+		untested = "untested.go.tito.io"
+		stranger = "stranger.go.tito.io"
+		pooled   = "pool.go.tito.io"
+		fleet    = "fleet.go.tito.io"
+		far      = "far.go.tito.io"
+	)
+	recs := map[string]provision.Record{
+		dbTestHost: {Host: dbTestHost},
+		failing:    {Host: failing},
+		untested:   {Host: untested},
+		stranger:   {Host: stranger},
+		pooled:     {Host: pooled, Pool: "shared"},
+		fleet:      {Host: fleet, Region: "fleet/acme"},
+		far:        {Host: far, Region: "uk"},
+	}
+	for h, rec := range recs {
+		if h != dbTestHost {
+			putDBRecord(t, fx.consoleFixture, rec)
+		}
+	}
+	fx.replicate(t, dbTestHost, 2)
+	fx.replicate(t, failing, 1)
+
+	at := time.Now().Add(-2 * time.Hour).Truncate(time.Second).UTC()
+	pass := ltVerdict(t, fx.consoleFixture, recs[dbTestHost], dbverify.ResultPassed, at)
+	fail := ltVerdict(t, fx.consoleFixture, recs[failing], dbverify.ResultFailed, at)
+	fail.WrittenAt = time.Time{} // no restored transaction: no copy_written_at
+	wrong := ltVerdict(t, fx.consoleFixture, recs[stranger], dbverify.ResultPassed, at)
+	wrong.Identity.Incarnation = "an-earlier-instance"
+	farV := ltVerdict(t, fx.consoleFixture, recs[far], dbverify.ResultPassed, at)
+	ltPublish(t, fx.consoleFixture, "box-lt-a", pass, fail, wrong, farV,
+		ltVerdict(t, fx.consoleFixture, recs[pooled], dbverify.ResultPassed, at),
+		ltVerdict(t, fx.consoleFixture, recs[fleet], dbverify.ResultFailed, at))
+	ltReader(t, fx.consoleFixture)
+
+	door := func(host string) map[string]any {
+		t.Helper()
+		status, _, body := rawReq(t, http.MethodGet, backupsURL(fx.consoleFixture, "titogo", host), fx.member, "")
+		if status != http.StatusOK {
+			t.Fatalf("%s: backups = %d %s", host, status, body)
+		}
+		_, m := backupsKeys(t, body)
+		return m
+	}
+	lastTest := func(host string, keys []string) map[string]any {
+		t.Helper()
+		m := door(host)
+		raw, ok := m["last_test"]
+		if keys == nil {
+			if ok {
+				t.Fatalf("%s: last_test = %v, want the key omitted", host, raw)
+			}
+			return nil
+		}
+		lt, _ := raw.(map[string]any)
+		got := make([]string, 0, len(lt))
+		for k := range lt {
+			got = append(got, k)
+		}
+		sort.Strings(got)
+		if !slices.Equal(got, keys) {
+			t.Fatalf("%s: last_test keys %v, want exactly %v: %v", host, got, keys, m)
+		}
+		if ts, err := time.Parse(time.RFC3339Nano, lt["at"].(string)); err != nil || !ts.Equal(at) {
+			t.Fatalf("%s: at = %v (%v), want %s", host, lt["at"], err, at)
+		}
+		return lt
+	}
+
+	lt := lastTest(dbTestHost, []string{"at", "copy_written_at", "result"})
+	if lt["result"] != "passed" {
+		t.Fatalf("result = %v, want passed", lt["result"])
+	}
+	if w, err := time.Parse(time.RFC3339Nano, lt["copy_written_at"].(string)); err != nil || !w.Equal(pass.WrittenAt) {
+		t.Fatalf("copy_written_at = %v, want %s", lt["copy_written_at"], pass.WrittenAt)
+	}
+	if lt := lastTest(failing, []string{"at", "result"}); lt["result"] != "failed" {
+		t.Fatalf("failing: result = %v", lt["result"])
+	}
+	lastTest(untested, nil)
+	lastTest(stranger, nil)
+	lastTest(pooled, nil)
+	lastTest(fleet, nil)
+	if lt := lastTest(far, []string{"at", "copy_written_at", "result"}); lt["result"] != "passed" {
+		t.Fatalf("another region: result = %v", lt["result"])
+	}
+	if m := door(far); m["class"] != "not_shown" || m["reason"] != "other_region" {
+		t.Fatalf("another region: %v, want not_shown/other_region beside its test", m)
+	}
+
+	// A confirmed email connector with no sender: still no assurance.
+	ltConfirmedEmail(t, fx.st)
+	fx.srv.forgetVerifyAlertsReach()
+	lastTest(failing, []string{"at", "result"})
+	// With a sender it reaches an operator; a pass never says so.
+	fx.srv.consoleMail = &fakeConsoleMail{ready: true}
+	fx.srv.forgetVerifyAlertsReach()
+	if lt := lastTest(failing, []string{"at", "operators_alerted", "result"}); lt["operators_alerted"] != true {
+		t.Fatalf("operators_alerted = %v, want true", lt["operators_alerted"])
+	}
+	lastTest(dbTestHost, []string{"at", "copy_written_at", "result"})
+}
+
+// TestBackupsLastTestNotMemoised: the memo keeps the copy's position for
+// five minutes, never the test. A test the reader reads between two door
+// calls shows on the second, while the copy is not read again.
+func TestBackupsLastTestNotMemoised(t *testing.T) {
+	fx := dbFixture(t)
+	fx.replicate(t, dbTestHost, 2)
+	rec := provision.Record{Host: dbTestHost}
+	first := time.Now().Add(-26 * time.Hour).Truncate(time.Second).UTC()
+	ltPublish(t, fx.consoleFixture, "box-lt-m", ltVerdict(t, fx.consoleFixture, rec, dbverify.ResultPassed, first))
+	r := ltReader(t, fx.consoleFixture)
+
+	call := func() backupsView {
+		t.Helper()
+		status, _, body := rawReq(t, http.MethodGet, backupsURL(fx.consoleFixture, "titogo", dbTestHost), fx.member, "")
+		if status != http.StatusOK {
+			t.Fatalf("backups = %d %s", status, body)
+		}
+		var v backupsView
+		if err := json.Unmarshal([]byte(body), &v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	v := call()
+	if v.LastTest == nil || v.LastTest.Result != "passed" || !v.LastTest.At.Equal(first) {
+		t.Fatalf("first call: last_test %+v, want the pass at %s", v.LastTest, first)
+	}
+	opens := fx.opens.Load()
+
+	second := time.Now().Add(-time.Hour).Truncate(time.Second).UTC()
+	ltPublish(t, fx.consoleFixture, "box-lt-m", ltVerdict(t, fx.consoleFixture, rec, dbverify.ResultFailed, second))
+	r.relist(context.Background(), time.Now())
+	v = call()
+	if v.LastTest == nil || v.LastTest.Result != "failed" || !v.LastTest.At.Equal(second) {
+		t.Fatalf("second call: last_test %+v, want the new failure at %s", v.LastTest, second)
+	}
+	if fx.opens.Load() != opens {
+		t.Fatalf("the copy was read again (%d opens, then %d): the position should come from the memo", opens, fx.opens.Load())
+	}
+}
+
+// TestBackupsDoorRacesReaderStart (R3-2, run with -race): the backups door
+// called from several goroutines while StartVerifyReader publishes and
+// starts the reader. No race; once the reader has loaded, the test shows.
+func TestBackupsDoorRacesReaderStart(t *testing.T) {
+	fx := dbFixture(t)
+	fx.replicate(t, dbTestHost, 1)
+	rec := provision.Record{Host: dbTestHost}
+	ltPublish(t, fx.consoleFixture, "box-lt-r",
+		ltVerdict(t, fx.consoleFixture, rec, dbverify.ResultFailed, time.Now().Add(-time.Hour).UTC()))
+	full := rec
+	full.App, full.Account = "titogo", release.OpsAccount
+	yes := true
+	full.Hibernate = &yes
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				v := fx.srv.backupsFor(ctx, full)
+				if v.LastTest != nil && v.LastTest.Result != "failed" {
+					t.Errorf("last_test %+v, want the failure", v.LastTest)
+					return
+				}
+			}
+		}()
+	}
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; !stop.Load() && i < 50; i++ {
+				status, _, body := rawReq(t, http.MethodGet, backupsURL(fx.consoleFixture, "titogo", dbTestHost), fx.member, "")
+				if status != http.StatusOK {
+					t.Errorf("backups = %d %s", status, body)
+					return
+				}
+			}
+		}()
+	}
+	fx.srv.StartVerifyReader(ctx, nil)
+	deadline := time.Now().Add(10 * time.Second)
+	for fx.srv.backupsFor(ctx, full).LastTest == nil {
+		if time.Now().After(deadline) {
+			stop.Store(true)
+			wg.Wait()
+			t.Fatal("the door never showed the test")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	stop.Store(true)
+	wg.Wait()
+}
+
+// TestVerifyAlertsReach (R1-5, R2-2, B-4): "We've been alerted" is earned
+// only by a confirmed email connector the verify_failed rule reaches, not
+// suspended or unsubscribed, with a sender configured, on a console that
+// runs the alert engine. Sealed kinds never count, seal key or not. Any
+// store error is false. The answer is kept for a minute.
+func TestVerifyAlertsReach(t *testing.T) {
+	type setup struct {
+		srv *Server
+		st  *Store
+	}
+	fresh := func(t *testing.T) setup {
+		t.Helper()
+		st := openTestStore(t)
+		srv, err := NewServer(Config{Releases: release.NewDirStore(t.TempDir())}, st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv.sendFederated, srv.consoleMail = nil, &fakeConsoleMail{ready: true}
+		return setup{srv, st}
+	}
+	sealed := func(t *testing.T, s setup, kind string, withKey bool) {
+		t.Helper()
+		id := alertTestConnector(t, s.st, kind)
+		if err := s.st.ConfirmAlertConnector(id); err != nil {
+			t.Fatal(err)
+		}
+		if withKey {
+			seal, _, err := openConnectorSeal(filepath.Join(t.TempDir(), "alert-connectors.key"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.srv.alertSeal.Store(seal)
+		}
+	}
+	t0 := time.Date(2026, 11, 12, 9, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		name string
+		set  func(t *testing.T, s setup)
+		want bool
+	}{
+		{"confirmed email and a mailer", func(t *testing.T, s setup) { ltConfirmedEmail(t, s.st) }, true},
+		{"confirmed email and keymail only", func(t *testing.T, s setup) {
+			ltConfirmedEmail(t, s.st)
+			s.srv.consoleMail = nil
+			s.srv.sendFederated = func(context.Context, string, string, string) (string, error) { return "", nil }
+		}, true},
+		{"no connector", func(t *testing.T, s setup) {}, false},
+		{"confirmed email, no sender", func(t *testing.T, s setup) {
+			ltConfirmedEmail(t, s.st)
+			s.srv.consoleMail = nil
+		}, false},
+		{"unconfirmed email", func(t *testing.T, s setup) { alertTestConnector(t, s.st, alertConnectorEmail) }, false},
+		{"webhook, no seal key", func(t *testing.T, s setup) { sealed(t, s, alertConnectorWebhook, false) }, false},
+		{"webhook, seal key loaded", func(t *testing.T, s setup) { sealed(t, s, alertConnectorWebhook, true) }, false},
+		{"slack, no seal key", func(t *testing.T, s setup) { sealed(t, s, alertConnectorSlack, false) }, false},
+		{"slack, seal key loaded", func(t *testing.T, s setup) { sealed(t, s, alertConnectorSlack, true) }, false},
+		{"rule disabled", func(t *testing.T, s setup) {
+			ltConfirmedEmail(t, s.st)
+			if err := s.st.SetAlertRule(alertScopeFleet, "verify_failed", alertRuleSetting{Enabled: false}); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+		{"rule subscribed to a webhook only", func(t *testing.T, s setup) {
+			ltConfirmedEmail(t, s.st)
+			hook := alertTestConnector(t, s.st, alertConnectorWebhook)
+			if err := s.st.ConfirmAlertConnector(hook); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.st.SetAlertRule(alertScopeFleet, "verify_failed", alertRuleSetting{Enabled: true, ConnectorIDs: []int64{hook}}); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+		{"suspended email", func(t *testing.T, s setup) {
+			id := ltConfirmedEmail(t, s.st)
+			for _, at := range []time.Time{t0, t0.Add(alertSuspendAfter)} {
+				if _, err := s.st.SetConnectorHealth(id, false, at); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}, false},
+		{"unsubscribed email", func(t *testing.T, s setup) {
+			id := ltConfirmedEmail(t, s.st)
+			if _, err := s.st.db.Exec(`INSERT INTO alert_meta (k, v) VALUES (?, ?)`, alertUnsubscribedMarker(id), "1"); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+		{"one usable email beside a suspended one", func(t *testing.T, s setup) {
+			id := ltConfirmedEmail(t, s.st)
+			for _, at := range []time.Time{t0, t0.Add(alertSuspendAfter)} {
+				if _, err := s.st.SetConnectorHealth(id, false, at); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ltConfirmedEmail(t, s.st)
+		}, true},
+		// The store marks only sealed connectors for re-entry; an email
+		// connector so marked (by hand, or a later store) still never counts.
+		{"email needing re-entry", func(t *testing.T, s setup) {
+			id := ltConfirmedEmail(t, s.st)
+			if _, err := s.st.db.Exec(`UPDATE alert_connectors SET needs_reentry = 1 WHERE id = ?`, id); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+		{"store error", func(t *testing.T, s setup) {
+			ltConfirmedEmail(t, s.st)
+			s.st.Close()
+		}, false},
+		// The rules read, the connectors not: still false.
+		{"connector store error", func(t *testing.T, s setup) {
+			ltConfirmedEmail(t, s.st)
+			if _, err := s.st.db.Exec(`ALTER TABLE alert_connectors RENAME TO alert_connectors_gone`); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+		{"host-claim console", func(t *testing.T, s setup) {
+			ltConfirmedEmail(t, s.st)
+			s.srv.cfg.HostClaim = true
+		}, false},
+		{"no deployment store", func(t *testing.T, s setup) {
+			ltConfirmedEmail(t, s.st)
+			s.srv.cfg.Releases = nil
+		}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := fresh(t)
+			c.set(t, s)
+			if got := s.srv.verifyAlertsReach(); got != c.want {
+				t.Fatalf("verifyAlertsReach = %v, want %v", got, c.want)
+			}
+		})
+	}
+
+	// Kept for a minute: a change inside it is not seen until it passes.
+	s := fresh(t)
+	ltConfirmedEmail(t, s.st)
+	if !s.srv.verifyAlertsReach() {
+		t.Fatal("want true")
+	}
+	s.srv.consoleMail = nil
+	if !s.srv.verifyAlertsReach() {
+		t.Fatal("the cached answer was not kept")
+	}
+	s.srv.verifyReach.mu.Lock()
+	s.srv.verifyReach.at = s.srv.verifyReach.at.Add(-verifyAlertsReachTTL)
+	s.srv.verifyReach.mu.Unlock()
+	if s.srv.verifyAlertsReach() {
+		t.Fatal("the cached answer outlived a minute")
 	}
 }

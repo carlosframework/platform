@@ -11,21 +11,22 @@ import (
 	"testing"
 )
 
-// The digests are the claim page with no footer, retaken when the page itself
-// or its script changes (the script tag carries the asset hash; last: the
-// claim-picker-rows review fixes). With neither item configured (or both
-// invalid) the page is these exact bytes.
-const demoClaimFooterBaseStyleHash = "'sha256-jbEMQSC7VKnO3PowM9lc1xx5+TuvoIMmes/XPpn9IEM='"
+// The digests are the claim page with no footer, retaken when the page itself,
+// its script or the console chrome's CSS changes (the script tag carries the
+// asset hash; last: the .tile-warn rule member backups 2b added to the
+// chrome). With neither item configured (or both invalid) the page is these
+// exact bytes.
+const demoClaimFooterBaseStyleHash = "'sha256-VcClWuJxRJ9RoxIxo86MojoN2XfkXt2ui8g5v8Qpc30='"
 
 var demoClaimFooterBaseDigests = map[string]string{
-	"template-zero":    "307ae622a5541a738bd6d7117eaf00c2058afbc914e9a0f2e48157b3983356f2",
-	"template-missing": "c54a88efef115981799be2d80c0c47326d1fc2e7407cbcd6c96793be1026d8e1",
-	"template-error":   "bc32157b2db3b29a739b840e0e9fc6c77c1ed9f7e93341b2a8caa06d41c6cf79",
-	"template-claimed": "fe5aef8746a63ac522ee05652393de418ced5bebc3b2e6894a0f7c4484fa070d",
-	"template-proof":   "3c22418e10842d8cfad9a96518e011de43bf6c780b4db67546c2760c6dd81318",
-	"error-page":       "d503dc9f496c8eaa8cf34e0ed15862ddf11ac91125d7dfc3451da6f8b13ab0ac",
-	"get-claim":        "0d044d6e85e3f8db1a33c19e5e3844f76c7fe6dad9a1fd70da71a9aaeeca00e5",
-	"get-kept":         "b7b65fb23266019375e2ec0a8764f15183fcc3450b0f69d0d3c5b218345bc6c5",
+	"template-zero":    "c911c3466bc78c136ee04bbccf0a8e08b876ad30ff783ecbead9aa2fc3270bbc",
+	"template-missing": "3e7b0a796e966c26d30161b698c23a220e0414bd4e95df3088cdf476313d98cd",
+	"template-error":   "a49ba730c659ba4cdecbf32c30595a015a6589b9d00e0d235cd1bbac959e6b9f",
+	"template-claimed": "5f9c597911627798e931e7ed590aca67271e3ca214e40aa27aeb567c7943e103",
+	"template-proof":   "0fcad79d49b5de2b052a2832fc3b3f938d23294cb26353143817aeb1466a6ccd",
+	"error-page":       "faeda6bf43481d6e3d0e1d487cf9730bad83621cdfca4e79a01eb958bb1dc191",
+	"get-claim":        "506513ae098ebcbeb629cf3ee2aa53912177fc4ea21b48ad29afec68ffc80bc5",
+	"get-kept":         "26a877042107a98b471e8d1369dedd09045c9374b9eda652a1a902cbbc16d6b9",
 }
 
 const (

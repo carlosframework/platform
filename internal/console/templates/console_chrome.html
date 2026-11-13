@@ -379,6 +379,10 @@
   }
   .tile-value { font-size: 1.6rem; font-weight: 600; margin: 0; }
   .tile-detail { color: var(--muted); font-size: 0.8rem; margin: 0.25rem 0 0; }
+  /* A tile whose value is a problem (a failed restore test): the value in
+     the warning colour at its full size, so a failure never reads weaker
+     than a pass. */
+  .tile-warn .tile-value { color: var(--warn, #a6790f); }
   /* .chip-stale is bordered-only, no fill — a "trust this less" flag, not
      an outage marker, matching internal/status/assets/status.css. */
   .chip {

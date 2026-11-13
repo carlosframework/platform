@@ -14,6 +14,7 @@ import (
 	"github.com/carlosframework/platform/internal/backupswords"
 	"github.com/carlosframework/platform/internal/dbdoor"
 	"github.com/carlosframework/platform/internal/dbreads"
+	"github.com/carlosframework/platform/internal/dbverify"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/regionlabel"
 	"github.com/carlosframework/platform/internal/registry"
@@ -116,6 +117,8 @@ func classifyBackups(rec provision.Record, consoleRegion string) (backupClass, s
 // backupsView is the backups door's answer for one instance (spec §1).
 // Files is derived from HABorn: copies of files on disk are not made for
 // an instance that is not born HA, and not shown for one that is.
+// LastTest is the instance's last accepted restore test (slice 2b), nil
+// when there is none; it is never part of the memoised read.
 type backupsView struct {
 	Class       backupClass      `json:"class"`
 	Reason      string           `json:"reason,omitempty"`
@@ -123,7 +126,20 @@ type backupsView struct {
 	CopiedTo    *backupsPosition `json:"copied_to,omitempty"`
 	HistoryFrom *time.Time       `json:"history_from,omitempty"`
 	Files       string           `json:"files"`
+	LastTest    *backupsTest     `json:"last_test,omitempty"`
 	HABorn      bool             `json:"-"`
+}
+
+// backupsTest is the door's last_test (spec §1, B-3, B-4): the accepted
+// verdict's result (passed or failed, never unverified), when the test
+// reached it (VerifiedAt), the newest change in the copy it restored
+// (WrittenAt, when the restore read one), and, on a failure only, whether
+// the verify_failed alert reaches an operator (verifyAlertsReach).
+type backupsTest struct {
+	Result           string     `json:"result"`
+	At               time.Time  `json:"at"`
+	CopyWrittenAt    *time.Time `json:"copy_written_at,omitempty"`
+	OperatorsAlerted bool       `json:"operators_alerted,omitempty"`
 }
 
 // backupsPosition is the newest transaction a restore of the copy reaches
@@ -139,6 +155,10 @@ type backupsPosition struct {
 // PositionAndHistory over at most backupsMaxFiles files within
 // backupsDeadline, one read in flight per host, and a position or a
 // too-large answer kept for backupsMemoTTL (readBackups says which).
+//
+// LastTest is filled after the memo, on the caller's copy, for every
+// record replicaIntrinsic calls replicated, in any region: the memo keeps
+// only the position, so a test the reader reads shows on the next call.
 func (s *Server) backupsFor(ctx context.Context, rec provision.Record) backupsView {
 	var v backupsView
 	class, reason := classifyBackups(rec, s.cfg.Region)
@@ -158,7 +178,97 @@ func (s *Server) backupsFor(ctx context.Context, rec provision.Record) backupsVi
 	if v.HABorn {
 		v.Files = backupFilesNotShown
 	}
+	if intrinsic, _ := replicaIntrinsic(rec); intrinsic == backupReplicated {
+		v.LastTest = s.lastTest(rec, time.Now())
+	}
 	return v
+}
+
+// lastTest is rec's last accepted restore test as the door says it, nil
+// when acceptedTest gives none.
+func (s *Server) lastTest(rec provision.Record, now time.Time) *backupsTest {
+	tv, ok, _ := s.acceptedTest(rec, now)
+	if !ok {
+		return nil
+	}
+	lt := &backupsTest{Result: tv.Result, At: tv.VerifiedAt}
+	if !tv.WrittenAt.IsZero() {
+		w := tv.WrittenAt
+		lt.CopyWrittenAt = &w
+	}
+	if tv.Result == dbverify.ResultFailed {
+		lt.OperatorsAlerted = s.verifyAlertsReach()
+	}
+	return lt
+}
+
+// verifyAlertsReachTTL is how long verifyAlertsReach's answer is kept.
+const verifyAlertsReachTTL = time.Minute
+
+// verifyAlertsReachCache is verifyAlertsReach's last answer and when it
+// was worked out.
+type verifyAlertsReachCache struct {
+	mu sync.Mutex
+	at time.Time
+	ok bool
+}
+
+// verifyAlertsReach reports whether a failed restore test's verify_failed
+// alert would reach an operator (B-4, R1-5, R2-2), so the page and the CLI
+// may say "We've been alerted." True only when the alert engine runs on
+// this console (not a host-claim console, with a deployment store), the
+// rule is on in the fleet scope, and a connector the rule reaches is a
+// confirmed email connector, not suspended, needing re-entry or
+// unsubscribed, with a sender to send it (keymail or the mailer, the two
+// paths deliver uses). Slack and webhook connectors never count: their
+// targets are sealed, and proving one opens would mean decrypting it.
+// Nothing is probed and no target is read (alertTarget marks connectors).
+// Any store error is false. Local to this feature, not a shared
+// eligibility check; kept for verifyAlertsReachTTL.
+func (s *Server) verifyAlertsReach() bool {
+	now := time.Now()
+	c := &s.verifyReach
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.at.IsZero() && now.Sub(c.at) < verifyAlertsReachTTL && !now.Before(c.at) {
+		return c.ok
+	}
+	c.ok, c.at = s.verifyAlertsReachNow(), now
+	return c.ok
+}
+
+func (s *Server) verifyAlertsReachNow() bool {
+	if s.cfg.HostClaim || s.cfg.Releases == nil || s.store == nil {
+		return false
+	}
+	if s.sendFederated == nil && s.consoleMail == nil {
+		return false
+	}
+	settings, err := s.store.AlertRuleSettings(alertScopeFleet)
+	if err != nil {
+		log.Printf("console: restore tests: alert rules: %v", err)
+		return false
+	}
+	st, set := settings["verify_failed"]
+	if set && !st.Enabled {
+		return false
+	}
+	conns, err := s.store.AlertConnectors(alertScopeFleet)
+	if err != nil {
+		log.Printf("console: restore tests: alert connectors: %v", err)
+		return false
+	}
+	byID := make(map[int64]alertConnector, len(conns))
+	for _, c := range conns {
+		byID[c.ID] = c
+	}
+	for _, id := range alertRuleConnectors(st, conns) {
+		c := byID[id]
+		if c.Kind == alertConnectorEmail && c.Confirmed && !c.Suspended && !c.NeedsReentry && !c.Unsubscribed {
+			return true
+		}
+	}
+	return false
 }
 
 // readBackups is one read of rec's copy. keep is true only for an answer

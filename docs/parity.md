@@ -390,6 +390,7 @@ Discussion #742.
 | op-alerts | operator |  | `GET /fleet/alerts`<br>`GET /fleet/alerts/history`<br>`/fleet/alerts/connectors`<br>`/fleet/alerts/connectors/{id}/test`<br>`/fleet/alerts/connectors/{id}/confirm-link`<br>`/fleet/alerts/connectors/{id}/delete`<br>`/fleet/alerts/rules/{rule}` | Fleet alert connectors and rules, operator pages only. |
 | op-alert-links | operator |  | `GET /alerts/confirm/{token}`<br>`POST /alerts/confirm/{token}`<br>`GET /alerts/unsubscribe/{token}`<br>`POST /alerts/unsubscribe/{token}`<br>`GET /alerts/snooze/{token}`<br>`POST /alerts/snooze/{token}` | Links in fleet alert emails; the token is the credential. |
 | op-protection | operator |  | `GET /fleet/protection`<br>`GET /fleet/protection/data` | The fleet-wide protection view. |
+| op-backups | operator |  | `GET /fleet/backups` | What the nightly restore tests found, region by region. |
 | op-architecture | operator | `status [--instances,--layout]` | `GET /fleet/boxes`<br>`/fleet/architecture`<br>`/fleet/architecture/refresh` | The console shows counts and the map, not one row per instance. |
 | op-status-live | operator | `status [--live]` | `GET /fleet/boxes` | What every box reported. |
 | op-store-approvals | operator | `store approvals`<br>`store approve`<br>`store decline` | `GET /fleet/store`<br>`POST /fleet/store/{account}/{decision}` | Deciding storage applications. |

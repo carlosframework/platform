@@ -204,6 +204,20 @@ the tile an `<a>` when it leads to the page with the detail. Use tiles for
 three to six headline numbers at the top of a page, not for lists of
 things (that is a table).
 
+```html
+<div class="tile tile-warn">
+  <h2>Restore test</h2>
+  <p class="tile-value">Failed</p>
+  <p class="tile-detail"><time datetime="2026-11-12T03:12:00Z">today at 03:12 UTC</time></p>
+</div>
+```
+
+Add `.tile-warn` to a tile whose value is a problem (a failed restore
+test, a failure count above zero): the value takes the warning colour at
+its full size. Don't put a chip in the value instead: a chip is smaller
+and quieter than a plain value, so a failure would read weaker than the
+success beside it.
+
 ## Tables
 
 ```html

@@ -342,9 +342,10 @@ func (s *Server) handleAppInstance(w http.ResponseWriter, r *http.Request) {
 
 // backupsSection is the instance page's Backups section (member backups
 // spec §2, layout rev 5): the three tiles when the copy's position is
-// known, the "What we keep" table with a chip per row, one reason line
-// when a row needs one, and the db pull commands when db pull can serve
-// the instance. Every time is UTC, as the page's other times are.
+// known (the Restore test tile alone when it isn't and there is a test,
+// slice 2b), the "What we keep" table with a chip per row, one reason
+// line when a row needs one, and the db pull commands when db pull can
+// serve the instance. Every time is UTC, as the page's other times are.
 type backupsSection struct {
 	// Tiles is whether the tiles show: the copy is read and its newest
 	// point is known. SavedTime and SavedDay are the first tile's value
@@ -362,6 +363,17 @@ type backupsSection struct {
 	// PullLatest and PullAt are the two db pull commands, "" when db pull
 	// can't serve the instance.
 	PullLatest, PullAt string
+	// TestTile is whether the Restore test tile shows: beside the other
+	// two, or alone when they don't and there is a test (slice 2b).
+	// TestValue is Passed or Failed, "" for the unknown dash; TestDetail
+	// is the test's day and time, or "not shown yet"; TestAt is RFC 3339
+	// for <time datetime>, "" with no test; TestNote is "We've been
+	// alerted." or ""; TestWarn puts the tile in the warning tone
+	// (.tile-warn), for a failure.
+	TestTile                        bool
+	TestValue, TestDetail, TestNote string
+	TestAt                          string
+	TestWarn                        bool
 }
 
 // The chips' tones: chip-env is the neutral label, chip-stale the warning
@@ -381,6 +393,9 @@ func backupsSectionFor(v backupsView, app, host string, now time.Time) *backupsS
 	if v.CopiedTo != nil {
 		in.SavedAt = &v.CopiedTo.WrittenAt
 	}
+	if lt := v.LastTest; lt != nil {
+		in.Test = &backupswords.TestInput{Result: lt.Result, At: lt.At, CopyWrittenAt: lt.CopyWrittenAt, Alerted: lt.OperatorsAlerted}
+	}
 	d := backupswords.Show(in)
 	tone := func(gap bool) string {
 		if gap {
@@ -397,6 +412,12 @@ func backupsSectionFor(v backupsView, app, host string, now time.Time) *backupsS
 		FilesChip: d.FilesChip, FilesTone: tone(d.FilesGap),
 		Why:        d.Why,
 		PullLatest: d.PullLatest, PullAt: d.PullAt,
+		TestTile:  d.TestTile,
+		TestValue: d.TestValue, TestDetail: d.TestDetail, TestNote: d.TestNote,
+		TestWarn: d.TestGap,
+	}
+	if !d.TestAt.IsZero() {
+		s.TestAt = d.TestAt.Format(time.RFC3339)
 	}
 	if d.Tiles {
 		s.SavedAt = d.SavedAt.Format(time.RFC3339)

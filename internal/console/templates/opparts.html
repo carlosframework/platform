@@ -21,7 +21,7 @@
 {{/* stat: one reading in an rst-stats band. Delta carries its own sign.
      With an Href the whole cell is one link (one focus stop), its Flag
      and Link word after the note. */}}
-{{define "op_stat"}}{{if .Href}}<a rst-stat{{if .Lead}}="lead"{{end}} href="{{.Href}}">{{else}}<div rst-stat{{if .Lead}}="lead"{{end}}>{{end}}<span rst-stat-label>{{.Label}}</span><span rst-stat-num>{{.Value}}</span>{{with .Delta}}<span rst-stat-delta rst-tone="{{if $.Tone}}{{$.Tone}}{{else}}neutral{{end}}">{{.}}</span>{{end}}{{with .Note}}<span rst-stat-note>{{.}}</span>{{end}}{{with .Flag}}<span rst-status rst-tone="neutral" co-statflag>{{.}}</span>{{end}}{{if .Href}}{{with .Link}}<span co-statlink>{{.}}</span>{{end}}</a>{{else}}</div>{{end}}{{end}}
+{{define "op_stat"}}{{if .Href}}<a rst-stat{{if .Lead}}="lead"{{end}}{{if .Warn}} class="tile-warn"{{end}} href="{{.Href}}">{{else}}<div rst-stat{{if .Lead}}="lead"{{end}}{{if .Warn}} class="tile-warn"{{end}}>{{end}}<span rst-stat-label>{{.Label}}</span><span rst-stat-num>{{.Value}}</span>{{with .Delta}}<span rst-stat-delta rst-tone="{{if $.Tone}}{{$.Tone}}{{else}}neutral{{end}}">{{.}}</span>{{end}}{{with .Note}}<span rst-stat-note>{{.}}</span>{{end}}{{with .Flag}}<span rst-status rst-tone="neutral" co-statflag>{{.}}</span>{{end}}{{if .Href}}{{with .Link}}<span co-statlink>{{.}}</span>{{end}}</a>{{else}}</div>{{end}}{{end}}
 
 {{/* empty-state: an optional <h2> and one sentence, with no call to
      action on the operator pages. */}}

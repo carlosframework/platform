@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/dbdoor"
@@ -80,14 +81,26 @@ var _ release.StampedGetter = (*versionedStore)(nil)
 // legacy move makes, as the box's move pass applies them (SetRecordMove):
 // request, ready, cutting, and MoveComplete, which flips Region and clears
 // Move and writes no LastMove.
+//
+// The cut is the one a box older than member backups 2b writes. Since 2b
+// MoveComplete also stamps RegionChangedAt (wall clock), so a round trip by
+// a current box changes the record's bytes. An older box's MoveComplete has
+// no such field, and its decode and rewrite drop region_changed_at, so its
+// round trip can still bring the bytes back exactly. That is the case the
+// bracket must still catch while such boxes run, so the fixture writes it.
 func (fx *drillFx) legacyMove(host, to string) {
 	fx.t.Helper()
 	ctx := context.Background()
+	preRegionChangedAtComplete := func(rec *provision.Record) error {
+		err := provision.MoveComplete()(rec)
+		rec.RegionChangedAt = time.Time{}
+		return err
+	}
 	for _, mut := range []func(*provision.Record) error{
 		provision.MoveRequest(to, fx.clock.Now()),
 		provision.MovePromoteReady(fx.clock.Now()),
 		provision.MoveMarkCutting(),
-		provision.MoveComplete(),
+		preRegionChangedAtComplete,
 	} {
 		if _, err := provision.SetRecordMove(ctx, fx.store, fxAccount, fxApp, host, mut); err != nil {
 			fx.t.Fatalf("legacy move of %s to %s: %v", host, to, err)
@@ -168,9 +181,11 @@ func (fx *drillFx) dropStaging(host string) {
 	}
 }
 
-// A legacy round trip (uk -> us -> uk) with the returning move's staged
-// copy promoted over the replica under test and its staging dropped, all
-// inside the host's test. The old and new replicas are distinct lineages.
+// A legacy round trip (uk -> us -> uk), cut by a box older than member
+// backups 2b (legacyMove: a current box's cut stamps RegionChangedAt and so
+// changes the bytes), with the returning move's staged copy promoted over
+// the replica under test and its staging dropped, all inside the host's
+// test. The old and new replicas are distinct lineages.
 // Whether the restore read the old copy before the round trip (a stale
 // pass), the promoted new copy after it, or reported damage from a mixed
 // read, the verdict is unverified, record_changed: never passed, never

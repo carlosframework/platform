@@ -18,6 +18,7 @@ import (
 
 	"github.com/superfly/ltx"
 
+	"github.com/carlosframework/platform/internal/dbverify"
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/regionlabel"
@@ -736,4 +737,148 @@ func TestInstancePageBackupsRecordUnread(t *testing.T) {
 			t.Errorf("the section says %q without the record: %s", bad, sec)
 		}
 	}
+}
+
+// TestInstancePageBackupsRestoreTest (member backups slice 2b, Task 4):
+// the Restore test tile in each state of the approved layout. Passed today
+// and on an earlier date; failed, with "We've been alerted." only once an
+// alert would reach an operator, in the warning tone; no accepted test
+// (slice 1's dash and "not shown yet"); and the tile alone, full width,
+// when slice 1 hides the other two (another region, can't read now) and a
+// test exists, while without a test there are still no tiles. No state
+// says a forbidden word.
+func TestInstancePageBackupsRestoreTest(t *testing.T) {
+	now := time.Now().UTC()
+	span := spanReplica{from: now.Add(-6 * 24 * time.Hour), to: now.Add(-2 * time.Minute)}
+	fx, c := backupsPageFixture(t, map[string]replicaReader{
+		"instances/pass.carlosapp.dev":  span,
+		"instances/early.carlosapp.dev": span,
+		"instances/fail.carlosapp.dev":  span,
+		"instances/none.carlosapp.dev":  span,
+	})
+	fx.srv.sendFederated, fx.srv.consoleMail = nil, nil
+	recs := map[string]provision.Record{}
+	for _, rec := range []provision.Record{
+		{Host: "pass.carlosapp.dev"},
+		{Host: "early.carlosapp.dev"},
+		{Host: "fail.carlosapp.dev"},
+		{Host: "none.carlosapp.dev"},
+		{Host: "far.carlosapp.dev", Region: "uk"},
+		{Host: "broken.carlosapp.dev"},
+		{Host: "brokenquiet.carlosapp.dev"},
+	} {
+		putBackupsHost(t, fx, rec)
+		rec.App, rec.Account = "kass", fx.sqid
+		recs[rec.Host] = rec
+	}
+	today := now.Add(-time.Minute).Truncate(time.Second)
+	early := time.Date(now.Year(), now.Month(), now.Day(), 3, 12, 0, 0, time.UTC).Add(-3 * 24 * time.Hour)
+	v := func(host, result string, at time.Time) dbverify.Verdict {
+		return ltVerdict(t, fx, recs[host], result, at)
+	}
+	ltPublish(t, fx, "box-page-a",
+		v("pass.carlosapp.dev", dbverify.ResultPassed, today),
+		v("early.carlosapp.dev", dbverify.ResultPassed, early),
+		v("fail.carlosapp.dev", dbverify.ResultFailed, today),
+		v("far.carlosapp.dev", dbverify.ResultPassed, today),
+		v("broken.carlosapp.dev", dbverify.ResultFailed, early))
+	ltReader(t, fx)
+
+	// when is the detail line as the page should print it, worked out here
+	// rather than by backupswords.
+	when := func(at time.Time) string {
+		day := at.Format("Mon 2 Jan")
+		if at.Year() != now.Year() {
+			day = at.Format("Mon 2 Jan 2006")
+		}
+		if at.Year() == now.Year() && at.YearDay() == now.YearDay() {
+			day = "today"
+		}
+		return `<p class="tile-detail"><time datetime="` + at.Format(time.RFC3339) + `">` + day + " at " + at.Format("15:04") + " UTC</time></p>"
+	}
+	const (
+		label   = "<h2>Restore test</h2>"
+		passed  = `<div class="tile"><h2>Restore test</h2><p class="tile-value">Passed</p>`
+		failed  = `<div class="tile tile-warn"><h2>Restore test</h2><p class="tile-value">Failed</p>`
+		alerted = `<p class="tile-detail">We&#39;ve been alerted.</p>`
+		none    = `<div class="tile"><h2>Restore test</h2><p class="tile-value">—</p><p class="tile-detail">not shown yet</p></div>`
+		tiles   = `<section class="tiles stat-tiles" aria-labelledby="backups-heading">`
+	)
+	type state struct {
+		host           string
+		want           []string
+		alone, noTiles bool
+		alerted        bool
+	}
+	check := func(t *testing.T, s state) {
+		t.Helper()
+		sec := backupsPage(t, fx, c, s.host)
+		if sec == "" {
+			t.Fatal("no backups section")
+		}
+		for _, w := range s.want {
+			if !strings.Contains(sec, w) {
+				t.Errorf("missing %q in %s", w, sec)
+			}
+		}
+		if got := strings.Contains(sec, alerted); got != s.alerted {
+			t.Errorf("alerted line shown = %v, want %v: %s", got, s.alerted, sec)
+		}
+		if n := strings.Count(sec, label); n != map[bool]int{true: 0, false: 1}[s.noTiles] {
+			t.Errorf("%d Restore test tiles: %s", n, sec)
+		}
+		if got := strings.Contains(sec, "Last change saved"); got == (s.alone || s.noTiles) {
+			t.Errorf("first tile shown = %v, alone %v, no tiles %v: %s", got, s.alone, s.noTiles, sec)
+		}
+		if s.noTiles && strings.Contains(sec, "stat-tiles") {
+			t.Errorf("tiles without a position or a test: %s", sec)
+		}
+		low := strings.ToLower(sec)
+		for _, bad := range []string{"backed up", "up to date", "current", "✓", "&#10003;", "&#x2713;"} {
+			if strings.Contains(low, bad) {
+				t.Errorf("the section says %q: %s", bad, sec)
+			}
+		}
+	}
+	for _, s := range []state{
+		{host: "pass.carlosapp.dev", want: []string{tiles, passed + when(today) + "</div>"}},
+		{host: "early.carlosapp.dev", want: []string{tiles, passed + when(early) + "</div>"}},
+		{host: "fail.carlosapp.dev", want: []string{tiles, failed + when(today) + "</div>"}},
+		{host: "none.carlosapp.dev", want: []string{tiles, none}},
+		{host: "far.carlosapp.dev", alone: true, want: []string{tiles, passed + when(today) + "</div>",
+			`<span class="chip chip-env">Not shown here</span>`}},
+		{host: "broken.carlosapp.dev", alone: true, want: []string{tiles, failed + when(early) + "</div>",
+			`<span class="chip chip-env">Can&#39;t read now</span>`}},
+		{host: "brokenquiet.carlosapp.dev", noTiles: true, want: []string{`<span class="chip chip-env">Can&#39;t read now</span>`}},
+	} {
+		t.Run(s.host, func(t *testing.T) { check(t, s) })
+	}
+
+	// Once a failure's alert reaches an operator, its second line shows,
+	// on the tile beside the others and on the tile alone.
+	ltConfirmedEmail(t, fx.st)
+	fx.srv.consoleMail = &fakeConsoleMail{ready: true}
+	fx.srv.forgetVerifyAlertsReach()
+	for _, s := range []state{
+		{host: "fail.carlosapp.dev", alerted: true, want: []string{failed + when(today) + alerted + "</div>"}},
+		{host: "broken.carlosapp.dev", alone: true, alerted: true, want: []string{failed + when(early) + alerted + "</div>"}},
+		{host: "pass.carlosapp.dev", want: []string{passed + when(today) + "</div>"}},
+	} {
+		t.Run("alerted "+s.host, func(t *testing.T) { check(t, s) })
+	}
+
+	// Review Focus 1: the reader loaded, no record published yet. Every
+	// tile says slice 1's "not shown yet"; nothing fails.
+	t.Run("no records yet", func(t *testing.T) {
+		fx2, c2 := backupsPageFixture(t, map[string]replicaReader{"instances/pass.carlosapp.dev": span})
+		putBackupsHost(t, fx2, provision.Record{Host: "pass.carlosapp.dev"})
+		ltReader(t, fx2)
+		if !fx2.srv.verify.Load().Loaded() {
+			t.Fatal("the reader did not load")
+		}
+		sec := backupsPage(t, fx2, c2, "pass.carlosapp.dev")
+		if !strings.Contains(sec, tiles) || !strings.Contains(sec, none) || strings.Contains(sec, "tile-warn") {
+			t.Errorf("no records: %s", sec)
+		}
+	})
 }

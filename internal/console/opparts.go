@@ -27,6 +27,9 @@ type opStat struct {
 	Label, Value, Delta, Tone, Note string
 	Lead                            bool
 	Href, Link, Flag                string
+	// Warn puts the value in the warning tone (.tile-warn), for a count
+	// that is a problem when above zero (/fleet/backups' failed tests).
+	Warn bool
 }
 
 // opEmpty is op_empty's data: an optional <h2> and one sentence. The

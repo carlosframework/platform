@@ -1625,6 +1625,17 @@ type Server struct {
 	// rebuilt from one edges read at most every 10 minutes. The zero value
 	// is "nothing read yet": every label is its code.
 	labelNames regionNamesState
+	// verify is the restore-test reader (verifyreader.go), stored by
+	// StartVerifyReader before the server listens and before its goroutine
+	// starts (R2-3). nil when it is not running (no deployment store, a
+	// host-claim console, or not started); every user loads it.
+	verify atomic.Pointer[verifyReader]
+	// verifyReach is verifyAlertsReach's answer, kept for a minute
+	// (backups.go).
+	verifyReach verifyAlertsReachCache
+	// backupsFleet is /fleet/backups' view, built at most every five
+	// minutes (fleetbackups.go).
+	backupsFleet fleetBackupsMemo
 	// retireBeforeDeleteHook, when set, runs in the canary retire between
 	// the follower check and the final record comparison, holding the app
 	// lock. Tests only.
@@ -2676,6 +2687,8 @@ type page struct {
 	Protection *protectionView
 	// FleetProtection is the operator's page of the same name.
 	FleetProtection *fleetProtectionView
+	// FleetBackups is /fleet/backups (fleetbackups_page.go).
+	FleetBackups *fleetBackupsPage
 
 	// Action confirm interstitial (confirm.go): what is about to happen,
 	// carried fields and all. Nil everywhere except the confirm page.

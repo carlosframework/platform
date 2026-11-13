@@ -1,0 +1,46 @@
+{{/* /fleet/backups (fleetbackups_page.go): what the nightly restore tests
+     found, region by region; member backups 2b, Task 0's layout in the
+     operator shell. Every word comes from Go (fbCopy, approved copy);
+     every number and age is computed there from the view. Per region:
+     the tiles, the boxes to look at, the instances by class, then the
+     rows the platform cannot fill yet. A page-level state is one callout
+     at the top, never a sentence inside a region. */}}
+{{define "fleet_backups"}}{{template "op_top" .}}
+{{with .FleetBackups}}{{$w := .W}}
+{{template "op_page_header" (opHeader $.Title $w.Lede)}}
+{{with .Banner}}<div rst-callout{{with $.FleetBackups.BannerTone}} rst-tone="{{.}}"{{end}}><span rst-callout-ic aria-hidden="true">{{icon $.FleetBackups.BannerIcon}}</span><div rst-callout-body><p>{{.}}</p></div></div>{{end}}
+{{range $i, $r := .Regions}}
+<section aria-labelledby="fb-region-{{$i}}">
+<h2 co-region id="fb-region-{{$i}}">{{.Heading}}</h2>
+{{with .Stats}}<div rst-stats rst-card aria-labelledby="fb-region-{{$i}}">{{range .}}{{template "op_stat" .}}{{end}}</div>{{end}}
+{{with .Boxes}}<h3 co-h3>{{$w.BoxesHeading}}</h3>
+<div rst-card class="co-table-wrap">
+<table co-table>
+  <tr><th scope="col">{{$w.BoxesBox}}</th><th scope="col">{{$w.BoxesLast}}</th><th scope="col">{{$w.BoxesProblem}}</th></tr>
+  {{- range .}}
+  <tr><td>{{with .Name}}{{.}} {{end}}<code>{{.Box}}</code></td><td>{{if .At}}<time datetime="{{.At}}">{{.Last}}</time>{{else}}{{.Last}}{{end}}</td><td>{{range $j, $c := .Chips}}{{if $j}} {{end}}{{template "op_status" $c}}{{end}}</td></tr>
+  {{- end}}
+</table>
+</div>{{end}}
+<h3 co-h3>{{$w.InstancesHeading}}</h3>
+<div rst-card class="co-table-wrap">
+<table co-table>
+  <tr><th scope="col">{{$w.InstancesCopy}}</th><th scope="col">{{$w.InstancesWhy}}</th><th scope="col">{{$w.InstancesCount}}</th></tr>
+  {{- range .Classes}}
+  <tr><td>{{template "op_status" .Chip}}</td><td co-wrap>{{.Why}}</td><td>{{.Count}}</td></tr>
+  {{- end}}
+</table>
+</div>
+<div rst-card class="co-table-wrap">
+<table co-table>
+  <tr><td co-wrap>{{$w.NotReachedLabel}}</td><td>{{$w.NotReachedValue}}</td></tr>
+  <tr><td co-wrap>{{$w.OffsiteLabel}}</td><td>{{.Offsite}}</td></tr>
+  {{- if .ShowPrefix}}
+  <tr><td co-wrap>{{$w.PrefixLabel}}</td><td>{{if .PrefixChip}}{{template "op_status" (opPill .Prefix "warning")}}{{else}}{{.Prefix}}{{end}}</td></tr>
+  {{- end}}
+</table>
+</div>
+</section>
+{{end}}
+{{end}}
+{{template "op_bottom" .}}{{end}}

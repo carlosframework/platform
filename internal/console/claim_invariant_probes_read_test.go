@@ -235,6 +235,7 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /fleet/people/{address}":   claimPageRead(nil, "/fleet/people/paul@keymail.dev", "<h1>paul@keymail.dev</h1>"),
 	"route GET /fleet/protection":         claimPageRead(nil, "/fleet/protection", "<h1>Protection</h1>"),
 	"route GET /fleet/protection/data":    claimPageRead(nil, "/fleet/protection/data", `"unreadable_fleets"`),
+	"route GET /fleet/backups":            claimPageRead(nil, "/fleet/backups", "<h1>Backups</h1>"),
 	"route GET /fleet/store":              claimPageRead(claimWorldApply, "/fleet/store", "<h1>Storage requests</h1>"),
 	"route GET /healthz":                  claimPageRead(nil, "/healthz", "ok"),
 	"route GET /static/{hash}/{file...}":  claimPageRead(nil, assetURL("rastrillo/tokens.css"), "--rst-"),
@@ -369,6 +370,7 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /api/cli/system/managed-fleets":    claimAPIRead(nil, "/api/cli/system/managed-fleets", `"enabled":false`),
 	"route GET /api/cli/system/antivirus":         claimAPIRead(nil, "/api/cli/system/antivirus", `"wired":true`),
 	"route GET /api/cli/system/pdf":               claimAPIRead(nil, "/api/cli/system/pdf", `"configured":false`, `"rendered_24h":0`, `"refused_24h":0`, `"failed_24h":0`),
+	"route GET /api/cli/system/backups":           claimAPIRead(nil, "/api/cli/system/backups", `"loaded":false`, `"regions":[`),
 	"route GET /api/cli/system/geoip": func() claimProbe {
 		p := claimAPIRead(claimWorldGeoip, "/api/cli/system/geoip", `"pointer"`, "GeoIP2-City")
 		p.serial = "claimWorldGeoip swaps the package variable geoipProbeAddrs (withFixtureProbes)"

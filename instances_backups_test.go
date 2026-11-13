@@ -35,26 +35,110 @@ func backupsTestView(t *testing.T, body string) backupsJSON {
 	return v
 }
 
+// backupsTestCopied is a replicated door answer with the copy read, and
+// lastTest spliced in as its last_test ("" for none).
+func backupsTestCopied(lastTest string) string {
+	body := `{"class":"replicated","copied_to":{"transaction":42,"written_at":"2026-11-11T14:02:31Z"},"history_from":"2026-11-04T09:12:00Z","files":"not_copied"`
+	if lastTest != "" {
+		body += `,"last_test":` + lastTest
+	}
+	return body + "}"
+}
+
 // A replicated instance prints the page's facts as label/value lines, the
-// labels aligned, then the two db pull commands under their intros.
+// labels aligned, then the two db pull commands under their intros. The
+// Restore test row is the last accepted test (backups.cli.test.row), with
+// "We've been alerted." on the same row when a failure reaches an
+// operator (backups.cli.test.row.alerted), and slice 1's "not shown yet"
+// with none.
 func TestInstancesBackupsPrintsLines(t *testing.T) {
-	v := backupsTestView(t, `{"class":"replicated","copied_to":{"transaction":42,"written_at":"2026-11-11T14:02:31Z"},"history_from":"2026-11-04T09:12:00Z","files":"not_copied"}`)
-	var out bytes.Buffer
-	printBackups(&out, "shop", backupsTestHost, v, backupsTestNow)
-	want := "Backups for shop-1.shop.example.com\n" +
-		"Last change saved   14:02 UTC today\n" +
-		"Go back as far as   4 Nov (about 7 days of history)\n" +
-		"Restore test        not shown yet\n" +
-		"Database            Copied\n" +
-		"Files on disk       Not copied\n" +
-		"\n" +
-		"The latest copy:\n" +
-		"  " + backupsTestPullLatest + "\n" +
-		"\n" +
-		"As it was at a given time:\n" +
-		"  " + backupsTestPullAt + "\n"
-	if out.String() != want {
-		t.Fatalf("replicated:\n%s\nwant:\n%s", out.String(), want)
+	cases := []struct{ name, lastTest, row string }{
+		{"no test", "", "Restore test        not shown yet\n"},
+		{"passed today",
+			`{"result":"passed","at":"2026-11-11T03:12:09Z","copy_written_at":"2026-11-11T02:58:00Z"}`,
+			"Restore test        Passed, today at 03:12 UTC\n"},
+		{"failed and alerted",
+			`{"result":"failed","at":"2026-11-10T03:12:00Z","copy_written_at":"2026-11-10T02:58:00Z","operators_alerted":true}`,
+			"Restore test        Failed, Tue 10 Nov at 03:12 UTC. We've been alerted.\n"},
+		{"failed, no alert reaches an operator",
+			`{"result":"failed","at":"2026-11-10T03:12:00Z"}`,
+			"Restore test        Failed, Tue 10 Nov at 03:12 UTC\n"},
+		{"passed last year",
+			`{"result":"passed","at":"2025-12-31T23:40:00Z"}`,
+			"Restore test        Passed, Wed 31 Dec 2025 at 23:40 UTC\n"},
+		{"a result this binary doesn't know", `{"result":"skipped","at":"2026-11-11T03:12:00Z"}`,
+			"Restore test        not shown yet\n"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			v := backupsTestView(t, backupsTestCopied(c.lastTest))
+			var out bytes.Buffer
+			printBackups(&out, "shop", backupsTestHost, v, backupsTestNow)
+			want := "Backups for shop-1.shop.example.com\n" +
+				"Last change saved   14:02 UTC today\n" +
+				"Go back as far as   4 Nov (about 7 days of history)\n" +
+				c.row +
+				"Database            Copied\n" +
+				"Files on disk       Not copied\n" +
+				"\n" +
+				"The latest copy:\n" +
+				"  " + backupsTestPullLatest + "\n" +
+				"\n" +
+				"As it was at a given time:\n" +
+				"  " + backupsTestPullAt + "\n"
+			if out.String() != want {
+				t.Fatalf("got:\n%s\nwant:\n%s", out.String(), want)
+			}
+		})
+	}
+}
+
+// When the copy's position can't be shown but there is an accepted test,
+// the Restore test row prints alone, above Database and Files on disk, as
+// the page shows its tile alone: a failure is never hidden because the
+// copy couldn't be read.
+func TestInstancesBackupsTestRowAlone(t *testing.T) {
+	cases := []struct{ name, body, want string }{
+		{"other region, failed and alerted",
+			`{"class":"not_shown","reason":"other_region","region":"London","files":"not_copied","last_test":{"result":"failed","at":"2026-11-11T03:12:00Z","operators_alerted":true}}`,
+			"Backups for shop-1.shop.example.com\n" +
+				"Restore test        Failed, today at 03:12 UTC. We've been alerted.\n" +
+				"Database            Not shown here\n" +
+				"Files on disk       Not copied\n" +
+				"\n" +
+				"Copies in London aren't shown here yet. Use the command line below to get one.\n" +
+				"\n" +
+				"The latest copy:\n" +
+				"  " + backupsTestPullLatest + "\n" +
+				"\n" +
+				"As it was at a given time:\n" +
+				"  carlos db pull --app shop --instance shop-1.shop.example.com --at 2026-11-10T15:00:00Z --out shop-1-20261110T1500Z.db\n"},
+		{"unavailable, passed",
+			`{"class":"not_shown","reason":"unavailable","files":"not_copied","last_test":{"result":"passed","at":"2026-11-09T03:12:00Z"}}`,
+			"Backups for shop-1.shop.example.com\n" +
+				"Restore test        Passed, Mon 9 Nov at 03:12 UTC\n" +
+				"Database            Can't read now\n" +
+				"Files on disk       Not copied\n"},
+		{"unavailable, no test",
+			`{"class":"not_shown","reason":"unavailable","files":"not_copied"}`,
+			"Backups for shop-1.shop.example.com\n" +
+				"Database            Can't read now\n" +
+				"Files on disk       Not copied\n"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var out bytes.Buffer
+			printBackups(&out, "shop", backupsTestHost, backupsTestView(t, c.body), backupsTestNow)
+			if out.String() != c.want {
+				t.Fatalf("got:\n%s\nwant:\n%s", out.String(), c.want)
+			}
+			lower := strings.ToLower(out.String())
+			for _, banned := range []string{"backed up", "up to date", "current", "✓", "✔", "—"} {
+				if strings.Contains(lower, banned) {
+					t.Errorf("output says %q:\n%s", banned, out.String())
+				}
+			}
+		})
 	}
 }
 

@@ -68,13 +68,93 @@ func TestShowEveryClassAndReason(t *testing.T) {
 			if (d.PullLatest != "") != c.pull || (d.PullAt != "") != c.pull {
 				t.Errorf("pull %q %q, want shown %v", d.PullLatest, d.PullAt, c.pull)
 			}
-			for _, s := range []string{d.DBChip, d.FilesChip, d.Why, d.SavedDay, d.HistoryDay} {
-				for _, banned := range []string{"backed up", "up to date", "current", "✓", "✔", "—"} {
-					if strings.Contains(strings.ToLower(s), banned) {
-						t.Errorf("%q says %q", s, banned)
-					}
-				}
+			noForbiddenWords(t, d)
+			// No test: the slice 1 tile, and it shows only beside the
+			// other two.
+			if d.TestTile != d.Tiles || d.TestValue != "" || d.TestDetail != TestNone || d.TestNote != "" || d.TestGap || !d.TestAt.IsZero() {
+				t.Errorf("no test: %+v", d)
 			}
+		})
+	}
+}
+
+// noForbiddenWords fails when any shown field of d says a word that would
+// overclaim the copy, a tick or an em dash.
+func noForbiddenWords(t *testing.T, d Display) {
+	t.Helper()
+	for _, s := range []string{d.DBChip, d.FilesChip, d.Why, d.SavedDay, d.HistoryDay, d.TestValue, d.TestDetail, d.TestNote} {
+		for _, banned := range []string{"backed up", "up to date", "current", "✓", "✔", "—"} {
+			if strings.Contains(strings.ToLower(s), banned) {
+				t.Errorf("%q says %q", s, banned)
+			}
+		}
+	}
+}
+
+// TestShowRestoreTest: the Restore test tile (and the CLI's row) for every
+// test the door can carry: the result as the value, "{day} at {time} UTC"
+// as the detail with slice 1's day words, "We've been alerted." only on a
+// failure that reaches an operator, and the warning tone only on a failure.
+// With a test the tile shows even when the other two don't (layout
+// decision, Task 0); without one it shows only beside them, as in slice 1.
+func TestShowRestoreTest(t *testing.T) {
+	now := time.Date(2026, 11, 12, 15, 0, 0, 0, time.UTC)
+	saved := time.Date(2026, 11, 12, 14, 2, 0, 0, time.UTC)
+	today := time.Date(2026, 11, 12, 3, 12, 40, 0, time.FixedZone("CET", 3600)) // 02:12 UTC
+	earlier := time.Date(2026, 11, 10, 3, 12, 0, 0, time.UTC)
+	lastYear := time.Date(2025, 12, 26, 3, 12, 0, 0, time.UTC)
+	copyAt := earlier.Add(-time.Hour)
+	cases := []struct {
+		name             string
+		in               Input
+		value, detail    string
+		note             string
+		gap, tiles, tile bool
+		at               time.Time
+	}{
+		{name: "passed today", in: Input{Class: ClassReplicated, SavedAt: &saved, Test: &TestInput{Result: "passed", At: today}},
+			value: TestPassed, detail: "today at 02:12 UTC", tiles: true, tile: true, at: today},
+		{name: "passed on an earlier date", in: Input{Class: ClassReplicated, SavedAt: &saved, Test: &TestInput{Result: "passed", At: earlier, CopyWrittenAt: &copyAt}},
+			value: TestPassed, detail: "Tue 10 Nov at 03:12 UTC", tiles: true, tile: true, at: earlier},
+		{name: "passed in an earlier year", in: Input{Class: ClassReplicated, SavedAt: &saved, Test: &TestInput{Result: "passed", At: lastYear}},
+			value: TestPassed, detail: "Fri 26 Dec 2025 at 03:12 UTC", tiles: true, tile: true, at: lastYear},
+		{name: "passed, alerted is ignored", in: Input{Class: ClassReplicated, SavedAt: &saved, Test: &TestInput{Result: "passed", At: earlier, Alerted: true}},
+			value: TestPassed, detail: "Tue 10 Nov at 03:12 UTC", tiles: true, tile: true, at: earlier},
+		{name: "failed, alerted", in: Input{Class: ClassReplicated, SavedAt: &saved, Test: &TestInput{Result: "failed", At: today, Alerted: true}},
+			value: TestFailed, detail: "today at 02:12 UTC", note: TestAlerted, gap: true, tiles: true, tile: true, at: today},
+		{name: "failed, not alerted", in: Input{Class: ClassReplicated, SavedAt: &saved, Test: &TestInput{Result: "failed", At: earlier}},
+			value: TestFailed, detail: "Tue 10 Nov at 03:12 UTC", gap: true, tiles: true, tile: true, at: earlier},
+		{name: "no test", in: Input{Class: ClassReplicated, SavedAt: &saved},
+			detail: TestNone, tiles: true, tile: true},
+		{name: "a result this binary doesn't know", in: Input{Class: ClassReplicated, SavedAt: &saved, Test: &TestInput{Result: "unverified", At: today}},
+			detail: TestNone, tiles: true, tile: true},
+		// The tiles hidden (another region, too large, unavailable): the
+		// test tile shows alone, and only with a test.
+		{name: "other region, passed", in: Input{Class: ClassNotShown, Reason: ReasonOtherRegion, RegionLabel: "London", Test: &TestInput{Result: "passed", At: today}},
+			value: TestPassed, detail: "today at 02:12 UTC", tile: true, at: today},
+		{name: "too large, failed, alerted", in: Input{Class: ClassNotShown, Reason: ReasonTooLarge, Test: &TestInput{Result: "failed", At: today, Alerted: true}},
+			value: TestFailed, detail: "today at 02:12 UTC", note: TestAlerted, gap: true, tile: true, at: today},
+		{name: "unavailable, failed", in: Input{Class: ClassNotShown, Reason: ReasonUnavailable, Test: &TestInput{Result: "failed", At: earlier}},
+			value: TestFailed, detail: "Tue 10 Nov at 03:12 UTC", gap: true, tile: true, at: earlier},
+		{name: "unavailable, no test", in: Input{Class: ClassNotShown, Reason: ReasonUnavailable},
+			detail: TestNone},
+		{name: "replicated, position unknown, no test", in: Input{Class: ClassReplicated},
+			detail: TestNone},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			c.in.Host, c.in.App, c.in.Now, c.in.Files = "shop-1.shop.example.com", "shop", now, FilesNotCopied
+			d := Show(c.in)
+			if d.TestValue != c.value || d.TestDetail != c.detail || d.TestNote != c.note || d.TestGap != c.gap {
+				t.Errorf("test tile %q %q %q gap %v, want %q %q %q gap %v", d.TestValue, d.TestDetail, d.TestNote, d.TestGap, c.value, c.detail, c.note, c.gap)
+			}
+			if d.Tiles != c.tiles || d.TestTile != c.tile {
+				t.Errorf("tiles %v, test tile %v; want %v, %v", d.Tiles, d.TestTile, c.tiles, c.tile)
+			}
+			if !d.TestAt.Equal(c.at) || (!d.TestAt.IsZero() && d.TestAt.Location() != time.UTC) {
+				t.Errorf("test at %v, want %v in UTC", d.TestAt, c.at)
+			}
+			noForbiddenWords(t, d)
 		})
 	}
 }

@@ -739,6 +739,11 @@ func serve() {
 	// at start, then at most every 10 minutes on a generation change, else
 	// every 30 (±10%).
 	go srv.RunRegionNames(context.Background(), edgesWatch)
+	// The restore-test reader (member backups slice 2b): every box's
+	// control/verify/<ref>.json, read at start, then per moved scope while
+	// the change index vouches, with a relist at most every 6 hours. Stored
+	// synchronously, before the server listens; it runs its own goroutine.
+	srv.StartVerifyReader(context.Background(), edgesWatch)
 	// The move pass's pages (moves Plan 5 Task 7): the console's alert sinks,
 	// armed before the claim runtime binds the pass, so no pass runs unarmed.
 	armMovesPaging(context.Background(), cfg, os.Getenv)

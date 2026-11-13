@@ -37,6 +37,7 @@ var opShotPages = []struct{ name, path string }{
 	{"economics", "/fleet/economics"},
 	{"economics-accounts", "/fleet/economics/accounts"},
 	{"architecture", "/fleet/architecture"},
+	{"backups", "/fleet/backups"},
 }
 
 // seedOperatorShotExtras gives the moved pages something to show: an
@@ -64,6 +65,12 @@ func seedOperatorShotExtras(t *testing.T, fx *consoleFixture) {
 	month := usage.MonthOf(now)
 	putStoreJSON(t, fx.rel, economics.BillKey(month), economics.Bill{Schema: 1, Month: month, TotalUSD: 12.5,
 		Services: map[string]float64{"EC2": 10, "S3": 2.5}, Source: economics.SourceManual})
+	// /fleet/backups: a partial read with a healthy region and one with
+	// failures, quiet boxes and an unreadable record.
+	failing := fbFailing()
+	failing.UnreadableBoxes = []string{"box-7"}
+	primeFleetBackups(fx.srv, fleetBackupsView{GeneratedAt: fbPageNow, Loaded: true,
+		Regions: []fleetBackupsRegion{fbHealthy(), failing}})
 }
 
 // TestOperatorScreenshots is a review aid, not acceptance: it renders every

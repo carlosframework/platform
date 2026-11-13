@@ -96,6 +96,16 @@ type Record struct {
 	// absent on every record at rest on main.
 	LastMove *MoveOutcome `json:"last_move,omitempty"`
 
+	// RegionChangedAt is when a write outside a guarded move last changed
+	// Region: the legacy move's cut (MoveComplete) and placement's re-home
+	// (SetRecordRegion), neither of which writes LastMove. With LastMove.At
+	// it dates the instance's current copy (member backups slice 2b, B-1):
+	// a restore test bracketed before it tested an earlier copy. Additive
+	// and omitted when zero: every record written before it, and every
+	// record whose Region only ever changed through a guarded move, reads
+	// as never re-homed.
+	RegionChangedAt time.Time `json:"region_changed_at,omitzero"`
+
 	// ActiveRun is the instance's `carlos run`, if any (run spec §5.1):
 	// queued, picked or cancelling while open, then done, cancelled or
 	// expired until the console clears it. Runs, moves and imports all
@@ -1082,6 +1092,9 @@ func SetRecordRegion(ctx context.Context, s release.Store, acct, app, host, regi
 			// A box is a place inside a region: another region, no box.
 			// FleetBoxMoved stays as it is.
 			rec.FleetBox, rec.FleetBoxAt = "", ""
+			// A re-home outside a guarded move writes no LastMove: this
+			// dates the new copy (RegionChangedAt).
+			rec.RegionChangedAt = time.Now().UTC()
 		}
 		rec.Region = region
 		return nil
@@ -2939,13 +2952,15 @@ func MoveAbortComplete() func(*Record) error {
 
 // MoveComplete is the source's terminal act: Region flips to the target and
 // Move clears, in ONE write — every reader that knows nothing about moves
-// sees the old region right up until it sees the new one.
+// sees the old region right up until it sees the new one. The same write
+// stamps RegionChangedAt: a legacy move writes no LastMove, and a restore
+// test bracketed before the cut tested the old copy.
 func MoveComplete() func(*Record) error {
 	return func(rec *Record) error {
 		if rec.Move == nil || rec.Move.State != MoveCutting {
 			return fmt.Errorf("%w: complete is only legal from cutting", ErrMoveConflict)
 		}
-		rec.Region = rec.Move.To
+		rec.Region, rec.RegionChangedAt = rec.Move.To, time.Now().UTC()
 		rec.Move = nil
 		return nil
 	}

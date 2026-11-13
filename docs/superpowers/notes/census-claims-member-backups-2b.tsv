@@ -1,0 +1,17 @@
+# Census claims for member backups slice 2b (#898). <file>:<unit> TAB <what changed>.
+# No census unit changes; only the internal/provision envelope is re-pinned (Task 3 fix round 1, P1).
+# internal/provision/provision.go: Record gains RegionChangedAt (json region_changed_at, omitted when zero).
+# SetRecordRegion sets it to the current UTC time inside its existing updateRecord mutation, only when the
+# region changes (the branch that already clears FleetBox/FleetBoxAt); MoveComplete sets it in the same
+# mutation that flips Region and clears Move. Both write the same record under the same key and CAS, after
+# the same refusals. No new read, path, file, process, query or environment input; root reads nothing new.
+# The console reads the field to date an instance's current copy for restore-test acceptance (copySince).
+# Task 8 (re-based on main 4f95eb3, 2026-11-13). Two more envelopes re-pinned, no unit changes, no new read:
+# `.` (root CLI, instances_backups.go): `carlos instances backups` decodes the door's new last_test object
+# (result, at, copy_written_at, operators_alerted) from the same GET it already makes, and prints the Restore
+# test row through backupswords (printBackups) and the same object in --json (backupsJSON). No new request,
+# file, process, environment variable or path.
+# internal/backupswords (display.go, words.go): pure formatting. Display gains TestInput and the test tile
+# fields (value, detail, note, time, gap), computed from its input and the clock; words.go adds the approved
+# strings. No I/O of any kind.
+# Branch fix round 1 (2026-11-13): internal/provision envelope re-pinned, no unit changes, no new read. reconcile.go adds ListAllRecordsTolerantUnreadable, which returns readAllRecords(ctx, s, false) whole (the skipped-host set ListAllRecordsTolerant discards); same walk, same reads, no write. Its only caller is the console's /fleet/backups view.

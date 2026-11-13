@@ -1,0 +1,5 @@
+# Census overlay member-backups-2b, written by census-propose (#369). census-ruling-member-backups-2b, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-member-backups-2b.md.
+# 0 body, 0 sites, 3 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	.	0ae4841a3490af6e5bc9b44b1e7579f876f91982ce6cd0b8fd7ad605b190bf2e
+@coverage	internal/backupswords	33d98350e8cb59a49548cb8e31221ee9ebc670e936f51cee7db167cb63f899a3
+@coverage	internal/provision	40ef72c9db55952d7c54ce96a296d70ac224b6cec6963a6dcd36c0f631c684e2

@@ -3255,6 +3255,16 @@ func ListAllRecordsTolerant(ctx context.Context, s release.Store) (recs []Record
 	return recs, complete, err
 }
 
+// ListAllRecordsTolerantUnreadable is ListAllRecordsTolerant with the hosts
+// it skipped because their record read but did not decode or disagreed
+// with its own path (keyed by the host in the path), which leave complete
+// true. A caller reporting counts over the records (the operator backups
+// view) treats a nonempty unreadable as incomplete. unreadable is non-nil
+// whenever err is nil.
+func ListAllRecordsTolerantUnreadable(ctx context.Context, s release.Store) (recs []Record, complete bool, unreadable map[string]bool, err error) {
+	return readAllRecords(ctx, s, false)
+}
+
 // readAllRecords is both: strict fails on any read failure, as
 // ListAllRecords documents; tolerant logs it, skips what it could not read
 // and reports complete false. In both modes unreadable holds the path host

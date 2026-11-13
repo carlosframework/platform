@@ -204,6 +204,9 @@
 /* A heading inside a section: Architecture's resource groups, the
    economics knob drawer's parts. */
 [co-h3] { font-size: var(--rst-fs-base); margin: var(--rst-sp-5) 0 var(--rst-sp-2); }
+/* A region's heading on /fleet/backups: one step above the co-h3 tables
+   it heads, with room above it so each region reads as its own block. */
+[co-region] { font-size: var(--rst-fs-lg); margin: var(--rst-sp-6) 0 var(--rst-sp-3); }
 
 /* The economics knob drawer: one row per number, its label then its
    control. The drawer is a card that opens. */
@@ -285,6 +288,10 @@ a[rst-stat]:focus-visible { outline: 2px solid var(--rst-accent); outline-offset
 [rst-stat] > [co-statflag] { align-self: flex-start; margin-block-start: var(--rst-sp-1); }
 [co-statlink] { color: var(--rst-accent); font-size: var(--rst-fs-sm); font-weight: 600; margin-block-start: var(--rst-sp-1); }
 a[rst-stat]:hover [co-statlink] { text-decoration: underline; }
+/* A count that is a problem when above zero (/fleet/backups' failed
+   restore tests): the customer console's .tile-warn, in this shell's
+   warning ink. */
+[rst-stat].tile-warn [rst-stat-num] { color: var(--rst-tone-warning-fg); }
 /* With that tile the Dashboard's band holds six cells: narrower bases
    keep them on one row at desktop widths instead of leaving the sixth
    alone on a second. A band without a linked cell is untouched. */

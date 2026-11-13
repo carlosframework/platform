@@ -30,8 +30,10 @@ func (p page) InstanceAllURL() string {
 }
 
 // backupsCopyStrings is the instance page's Backups section, the member
-// backups copy review of 2026-11-11 (record:
-// docs/superpowers/plans/member-backups-slice1-copy.json, ids backups.*).
+// backups copy reviews of 2026-11-11 (record:
+// docs/superpowers/plans/member-backups-slice1-copy.json, ids backups.*)
+// and 2026-11-12, the Restore test tile (member-backups-slice2b-copy.json,
+// ids backups.test.*).
 // {host} and {region} are filled in when the line is shown. The strings
 // `carlos instances backups` shows too live in internal/backupswords; the
 // page-only ones are here.
@@ -42,6 +44,7 @@ type backupsCopyStrings struct {
 	WhyNoSleep, WhyOwnAddress, WhyNotInstance, WhyDemo, WhyPooled, WhyFleet           string
 	WhyOtherRegion, WhyNothingYet                                                     string
 	CLISummary, CLILatest, CLIAt                                                      string
+	TestPassed, TestFailed, TestWhen, TestAlerted                                     string
 }
 
 var backupsCopy = backupsCopyStrings{
@@ -71,6 +74,10 @@ var backupsCopy = backupsCopyStrings{
 	CLISummary:      "Use the command line",
 	CLILatest:       backupswords.CLILatest,
 	CLIAt:           backupswords.CLIAt,
+	TestPassed:      backupswords.TestPassed,
+	TestFailed:      backupswords.TestFailed,
+	TestWhen:        backupswords.TestWhen,
+	TestAlerted:     backupswords.TestAlerted,
 }
 
 func (p page) BackupsCopy() backupsCopyStrings { return backupsCopy }
