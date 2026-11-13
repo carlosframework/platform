@@ -354,7 +354,12 @@ func (fx *drillFx) routes(hosts ...string) []HibernatingRoute {
 	return out
 }
 
-func (fx *drillFx) run(ctx context.Context, d Drill, hosts []HibernatingRoute, publish func(map[string]dbverify.Verdict) bool) map[string]dbverify.Verdict {
+func (fx *drillFx) run(ctx context.Context, d Drill, hosts []HibernatingRoute, publish func(RunResults) bool) map[string]dbverify.Verdict {
+	return fx.runAll(ctx, d, hosts, publish).Verdicts
+}
+
+// runAll is run with the hosts left out too.
+func (fx *drillFx) runAll(ctx context.Context, d Drill, hosts []HibernatingRoute, publish func(RunResults) bool) RunResults {
 	return VerifyHibernating(ctx, d, hosts, fx.clock.Now, publish)
 }
 
@@ -429,6 +434,136 @@ func TestVerifyHibernatingVerdicts(t *testing.T) {
 		t.Fatalf("Failures() = %d, Unverified() = %d; want 1 and 1", rec.Failures(), rec.Unverified())
 	}
 	fx.scratchEmpty()
+}
+
+// TestVerifyHibernatingLeavesOutAHostWithNoDatabase: a host whose replica
+// holds nothing and whose live database file is absent from this box has
+// no database to back up (a static site, an instance that never opened
+// one). It gets no verdict: the run leaves it out, with when and the
+// incarnation. Only a proven absence counts: a file that is there, any
+// other answer from the disk, a relative path, and a route with no
+// database path keep nothing_replicated. Absence here proves nothing for
+// an HA host unless this box holds its lease (the evidence freshness
+// trusts); nor for a host whose prior verdict, for this incarnation,
+// shows it once had data. And the leave-out comes last: a host the
+// bracket refused, or whose bracket did not close clean, keeps the
+// verdict that says so.
+func TestVerifyHibernatingLeavesOutAHostWithNoDatabase(t *testing.T) {
+	const host = "site.example.com"
+	dir := t.TempDir()
+	absent := filepath.Join(dir, "absent.db")
+	present := filepath.Join(dir, "present.db")
+	notADir := filepath.Join(dir, "file")
+	dangling := filepath.Join(dir, "dangling.db")
+	for _, p := range []string{present, notADir} {
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(dir, "nowhere.db"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	lock := func(held bool, owner string, err error) func(fx *drillFx) {
+		return func(fx *drillFx) {
+			swap(fx.t, &lockState, func(_ context.Context, _, location, _ string) (bool, string, time.Time, error) {
+				if location != fx.prefix(host) {
+					fx.t.Errorf("lock read at %s, want %s", location, fx.prefix(host))
+				}
+				return held, owner, time.Now().Add(time.Minute), err
+			})
+		}
+	}
+	prior := func(mutate func(fx *drillFx, v *dbverify.Verdict)) func(fx *drillFx) dbverify.Verdict {
+		return func(fx *drillFx) dbverify.Verdict {
+			v := dbverify.Verdict{Result: dbverify.ResultUnverified, Reason: ReasonNothingReplicated, Identity: fx.identity(host),
+				UnverifiedRuns: 2, FirstSeen: at("2026-11-01T03:00:00Z"), VerifiedAt: at("2026-11-11T03:00:00Z")}
+			mutate(fx, &v)
+			return v
+		}
+	}
+	cases := map[string]struct {
+		dbPath  string
+		ha      bool
+		setup   func(fx *drillFx)
+		prior   func(fx *drillFx) dbverify.Verdict
+		leftOut bool
+		reason  string
+	}{
+		"no database file":          {dbPath: absent, leftOut: true},
+		"database file present":     {dbPath: present, reason: ReasonNothingReplicated},
+		"stat fails another way":    {dbPath: filepath.Join(notADir, "x.db"), reason: ReasonNothingReplicated},
+		"a dangling symlink":        {dbPath: dangling, reason: ReasonNothingReplicated},
+		"no database path recorded": {dbPath: "", reason: ReasonNothingReplicated},
+		"a relative database path":  {dbPath: filepath.Join("no-such-dir", "site.db"), reason: ReasonNothingReplicated},
+		"no record": {dbPath: absent, reason: dbverify.ReasonNoRecord,
+			setup: func(fx *drillFx) { fx.deleteRecord(fxAccount, host) }},
+		"a staged copy waits": {dbPath: absent, reason: ReasonMoving,
+			setup: func(fx *drillFx) { fx.stage(host) }},
+		"staging unreadable": {dbPath: absent, reason: ReasonStorageUnavailable,
+			setup: func(fx *drillFx) { fx.stagingErr = errors.New("AccessDenied") }},
+		"record changed during the test": {dbPath: absent, reason: ReasonRecordChanged,
+			setup: func(fx *drillFx) {
+				fx.onList[fx.prefix(host)] = func() { fx.deleteRecord(fxAccount, host) }
+			}},
+
+		"HA, this box holds the lease": {dbPath: absent, ha: true, leftOut: true,
+			setup: lock(true, selfOwner(fxSelf), nil)},
+		"HA, no lease holder": {dbPath: absent, ha: true, reason: ReasonNothingReplicated,
+			setup: lock(false, "", nil)},
+		"HA, another box holds the lease": {dbPath: absent, ha: true, reason: ReasonNothingReplicated,
+			setup: lock(true, selfOwner("box-b"), nil)},
+		"HA, the lease cannot be read": {dbPath: absent, ha: true, reason: ReasonNothingReplicated,
+			setup: lock(true, selfOwner(fxSelf), errors.New("SlowDown"))},
+
+		"prior unverified, never decided": {dbPath: absent, leftOut: true,
+			prior: prior(func(*drillFx, *dbverify.Verdict) {})},
+		"prior passed, same incarnation": {dbPath: absent, reason: ReasonNothingReplicated,
+			prior: prior(func(_ *drillFx, v *dbverify.Verdict) { v.Result, v.Reason = dbverify.ResultPassed, "" })},
+		"prior failed, same incarnation": {dbPath: absent, reason: ReasonNothingReplicated,
+			prior: prior(func(_ *drillFx, v *dbverify.Verdict) { v.Result, v.Reason = dbverify.ResultFailed, ReasonRestoreError })},
+		"prior restored a position": {dbPath: absent, reason: ReasonNothingReplicated,
+			prior: prior(func(_ *drillFx, v *dbverify.Verdict) { v.TXID = 7 })},
+		"prior was decided once": {dbPath: absent, reason: ReasonNothingReplicated,
+			prior: prior(func(_ *drillFx, v *dbverify.Verdict) { v.LastDecidedAt = at("2026-11-05T03:00:00Z") })},
+		"prior passed, identity unknown": {dbPath: absent, reason: ReasonNothingReplicated,
+			prior: prior(func(_ *drillFx, v *dbverify.Verdict) {
+				v.Result, v.Reason, v.Identity = dbverify.ResultPassed, "", dbverify.Identity{}
+			})},
+		"prior passed, another incarnation": {dbPath: absent, leftOut: true,
+			prior: prior(func(_ *drillFx, v *dbverify.Verdict) {
+				v.Result, v.Reason = dbverify.ResultPassed, ""
+				v.Identity.Incarnation = "an-earlier-one"
+			})},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			fx := newDrillFx(t, host)
+			fx.replicaFor[fx.prefix(host)] = fx.empty
+			if c.setup != nil {
+				c.setup(fx)
+			}
+			rt := fx.routes(host)
+			rt[0].DBPath, rt[0].HA = c.dbPath, c.ha
+			d := fx.drill()
+			if c.prior != nil {
+				d.Prior = &dbverify.Record{V: 2, Box: fxSelf, Hosts: map[string]dbverify.Verdict{host: c.prior(fx)}}
+			}
+			res := fx.runAll(context.Background(), d, rt, nil)
+			v, decided := res.Verdicts[host]
+			lo, left := res.LeftOut[host]
+			switch {
+			case c.leftOut && (decided || !left):
+				t.Fatalf("verdict %+v (decided %v), left out %v; want no verdict, left out", v, decided, res.LeftOut)
+			case c.leftOut && (!lo.At.Equal(fx.clock.Now()) || lo.Incarnation != fx.identity(host).Incarnation):
+				t.Fatalf("left out as %+v, want at %s, incarnation %s", lo, fx.clock.Now(), fx.identity(host).Incarnation)
+			case !c.leftOut && (!decided || left):
+				t.Fatalf("left out %v, verdict %v; want unverified/%s", res.LeftOut, decided, c.reason)
+			case !c.leftOut && (!v.Unverified() || v.Reason != c.reason):
+				t.Fatalf("verdict %s/%s, want unverified/%s (%+v)", v.Result, v.Reason, c.reason, v)
+			}
+			fx.scratchEmpty()
+		})
+	}
 }
 
 // The per-host prefix must be the one the activator actually writes to, or
@@ -1078,9 +1213,9 @@ func TestVerifyHibernatingPublishesPeriodically(t *testing.T) {
 	published := make(chan map[string]dbverify.Verdict, 8)
 	done := make(chan map[string]dbverify.Verdict)
 	go func() {
-		done <- fx.run(context.Background(), d, fx.routes(hosts...), func(r map[string]dbverify.Verdict) bool {
+		done <- fx.run(context.Background(), d, fx.routes(hosts...), func(r RunResults) bool {
 			ok := pub.publish(r)
-			published <- r
+			published <- r.Verdicts
 			return ok
 		})
 	}()
@@ -1143,7 +1278,7 @@ func TestVerifyHibernatingTickWithNothingNewIsQuiet(t *testing.T) {
 	var calls atomic.Int32
 	done := make(chan struct{})
 	go func() {
-		fx.run(context.Background(), d, fx.routes("a.example.com"), func(map[string]dbverify.Verdict) bool { calls.Add(1); return true })
+		fx.run(context.Background(), d, fx.routes("a.example.com"), func(RunResults) bool { calls.Add(1); return true })
 		close(done)
 	}()
 	<-blocked
@@ -1194,7 +1329,7 @@ func TestVerifyHibernatingStreakOncePerRun(t *testing.T) {
 	d.PublishEvery = 10 * time.Minute
 	pub := newVerifyPublisher(context.Background(), store, fxSelf, prior, hosts, nil, t.TempDir(), fx.clock.Now, t.Logf)
 	// The unverified host first, so every publish of the run carries it.
-	fx.run(context.Background(), d, fx.routes(hosts...), func(r map[string]dbverify.Verdict) bool {
+	fx.run(context.Background(), d, fx.routes(hosts...), func(r RunResults) bool {
 		ok := pub.publish(r)
 		published <- struct{}{}
 		return ok

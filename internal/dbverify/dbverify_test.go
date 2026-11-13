@@ -3,6 +3,7 @@ package dbverify
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -675,5 +676,116 @@ func TestMergeUnknownIdentityKeepsTheLastKnown(t *testing.T) {
 	v := Merge(rec, "box-a", n2, fleet, map[string]Verdict{"a.example.com": unverified(idB, "nothing_replicated", n2)}).Hosts["a.example.com"]
 	if v.Identity != idB || !v.FirstSeen.Equal(n2) || !v.LastDecidedAt.IsZero() || v.UnverifiedRuns != 1 {
 		t.Fatalf("A, unknown, B kept A's history for B: %+v", v)
+	}
+}
+
+// TestMergeLeftOut: a host the run left out (no database to back up) is
+// recorded under LeftOut, never in Hosts, whatever the prior verdict was.
+// An unvisited host keeps what it had, a verdict or a LeftOut entry; a
+// host with a verdict this run leaves LeftOut; a host started and
+// abandoned is an attempt like any other, so it goes to Hosts as
+// not_reached rather than staying hidden; and a host no longer in the
+// fleet leaves LeftOut as it leaves Hosts.
+func TestMergeLeftOut(t *testing.T) {
+	night1 := at("2026-11-13T03:00:00Z")
+	night2 := night1.Add(24 * time.Hour)
+	fleet := []string{"was-unverified.example.com", "still-out.example.com", "came-back.example.com",
+		"abandoned.example.com", "new.example.com"}
+	prior := &Record{V: 2, Box: "box-a", CheckedAt: night1,
+		Hosts: map[string]Verdict{
+			"was-unverified.example.com": {Result: ResultUnverified, Reason: "nothing_replicated", UnverifiedRuns: 2, FirstSeen: night1},
+		},
+		LeftOut: map[string]LeftOut{
+			"still-out.example.com": {At: night1, Incarnation: "s1"},
+			"came-back.example.com": {At: night1, Incarnation: "c1"},
+			"abandoned.example.com": {At: night1, Incarnation: "a1"},
+			"gone.example.com":      {At: night1, Incarnation: "g1"},
+		}}
+	rec := MergeLeftOut(prior, "box-a", night2, fleet,
+		map[string]Verdict{
+			"came-back.example.com": passed(Identity{Incarnation: "c1"}, night2),
+			"abandoned.example.com": {Result: ResultUnverified, Reason: ReasonNotReached, AttemptedAt: night2},
+		},
+		map[string]LeftOut{"was-unverified.example.com": {At: night2, Incarnation: "w1"}})
+
+	if want := []string{"abandoned.example.com", "came-back.example.com", "new.example.com"}; !slices.Equal(sortedKeys(rec.Hosts), want) {
+		t.Fatalf("Hosts %v, want %v", sortedKeys(rec.Hosts), want)
+	}
+	if got := sortedLeftOut(rec.LeftOut); !slices.Equal(got, []string{"still-out.example.com", "was-unverified.example.com"}) {
+		t.Fatalf("LeftOut %v", got)
+	}
+	if lo := rec.LeftOut["was-unverified.example.com"]; !lo.At.Equal(night2) || lo.Incarnation != "w1" {
+		t.Fatalf("this run's entry: %+v", lo)
+	}
+	if lo := rec.LeftOut["still-out.example.com"]; !lo.At.Equal(night1) || lo.Incarnation != "s1" {
+		t.Fatalf("an unvisited host's entry was not carried: %+v", lo)
+	}
+	if v := rec.Hosts["came-back.example.com"]; !v.OK() {
+		t.Fatalf("came-back: %+v", v)
+	}
+	if v := rec.Hosts["abandoned.example.com"]; v.Reason != ReasonNotReached || !v.AttemptedAt.Equal(night2) {
+		t.Fatalf("abandoned: %+v", v)
+	}
+
+	// Merge is MergeLeftOut with nothing left out this run: it still
+	// carries an unvisited host's entry.
+	if lo, ok := Merge(prior, "box-a", night2, fleet, nil).LeftOut["still-out.example.com"]; !ok || !lo.At.Equal(night1) {
+		t.Fatalf("Merge dropped an unvisited LeftOut entry: %+v", lo)
+	}
+	// And a record with none says nothing about it on the wire.
+	body, err := json.Marshal(Merge(nil, "box-a", night2, []string{"a.example.com"}, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(body, []byte("left_out")) {
+		t.Fatalf("an empty LeftOut was written: %s", body)
+	}
+}
+
+func sortedLeftOut(m map[string]LeftOut) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// A landing move clears a left-out host from the landing box's record as
+// it clears a verdict, and a publish built before the landing does not put
+// it back.
+func TestRemoveHostAndPublishOverClearLeftOut(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	now := at("2026-11-13T03:00:00Z")
+	start := MergeLeftOut(nil, "box-a", now, []string{"a.example.com", "site.example.com"},
+		map[string]Verdict{"a.example.com": passed(idA, now)},
+		map[string]LeftOut{"site.example.com": {At: now, Incarnation: "s1"}})
+	if err := Publish(ctx, s, start); err != nil {
+		t.Fatal(err)
+	}
+	known := map[string]bool{"a.example.com": true, "site.example.com": true}
+	if err := RemoveHost(ctx, s, "box-a", "site.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(ctx, s, "box-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got.LeftOut["site.example.com"]; ok {
+		t.Fatalf("RemoveHost left the LeftOut entry: %+v", got.LeftOut)
+	}
+	later := now.Add(10 * time.Minute)
+	rec := MergeLeftOut(start, "box-a", later, []string{"a.example.com", "site.example.com"}, nil,
+		map[string]LeftOut{"site.example.com": {At: later, Incarnation: "s1"}})
+	dropped, err := PublishOver(ctx, s, rec, known)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(dropped, []string{"site.example.com"}) {
+		t.Fatalf("dropped %v, want the removed left-out host", dropped)
+	}
+	if got, err = Load(ctx, s, "box-a"); err != nil || len(got.LeftOut) != 0 || !slices.Equal(sortedKeys(got.Hosts), []string{"a.example.com"}) {
+		t.Fatalf("published %+v, %v; want a alone and nothing left out", got, err)
 	}
 }

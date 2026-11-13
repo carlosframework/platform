@@ -25,6 +25,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -193,6 +194,10 @@ type Drill struct {
 	Budget       time.Duration
 	Max          int
 	PublishEvery time.Duration
+	// Prior is the record this box published last (nil when none): a host
+	// whose verdict there, for the same incarnation, shows it once had data
+	// is never left out for having none now.
+	Prior *dbverify.Record
 
 	// staging is the data bucket the staged-copy check lists, opened once
 	// by VerifyHibernating; stagingErr is why it could not be.
@@ -229,7 +234,14 @@ type Drill struct {
 // restore found. So is its move staging (R1): a staged copy waiting for
 // the first wake's promotion at either end is unverified, moving. Freshness is judged only on the box that provably holds
 // the live lease (P-14).
-func VerifyHibernating(ctx context.Context, d Drill, hosts []HibernatingRoute, now func() time.Time, publish func(map[string]dbverify.Verdict) bool) map[string]dbverify.Verdict {
+//
+// A host whose bracket closed clean with nothing replicated, and whose
+// live database is proven absent (noDatabase, and for an HA host this box
+// holds its lease), has no database to back up (a static site, an
+// instance that never opened one): it gets no verdict and is left out
+// (RunResults.LeftOut), unless the prior record shows this incarnation
+// once had data. The record lists it under LeftOut, never in Hosts.
+func VerifyHibernating(ctx context.Context, d Drill, hosts []HibernatingRoute, now func() time.Time, publish func(RunResults) bool) RunResults {
 	start := now()
 	runCtx, cancel := ctx, context.CancelFunc(func() {})
 	if d.Budget > 0 {
@@ -282,17 +294,31 @@ func VerifyHibernating(ctx context.Context, d Drill, hosts []HibernatingRoute, n
 			break
 		}
 		visited++
-		v, ok := d.drillOne(runCtx, rt, now)
-		if !ok {
+		v, outcome := d.drillOne(runCtx, rt, now)
+		switch outcome {
+		case drillAbandoned:
 			fmt.Printf("abandoned  %s: the run ended during its test; no verdict, and it goes to the back of the next run\n", rt.Host)
 			res.add(rt.Host, dbverify.Verdict{Result: dbverify.ResultUnverified, Reason: dbverify.ReasonNotReached,
 				Prefix: activator.HibernatePrefix(d.Cfg.Prefix, rt.Host), AttemptedAt: now().UTC()})
-			continue
+		case drillNoDatabase:
+			fmt.Printf("left out   %s: no database here (nothing replicated, and no file at %s)\n", rt.Host, rt.DBPath)
+			res.leaveOut(rt.Host, dbverify.LeftOut{At: v.VerifiedAt, Incarnation: v.Identity.Incarnation})
+		default:
+			res.add(rt.Host, v)
+			printVerdict(rt.Host, v)
 		}
-		res.add(rt.Host, v)
-		printVerdict(rt.Host, v)
 	}
 	return res.all()
+}
+
+// RunResults is what a run has finished: a verdict per host it decided
+// (or abandoned, as not_reached), and the hosts it left out because they
+// have no database to back up. A host left out has no verdict: the
+// publisher records it under the record's LeftOut, out of Hosts, so it
+// has no streak, no coverage, and no carry-over of an earlier verdict.
+type RunResults struct {
+	Verdicts map[string]dbverify.Verdict
+	LeftOut  map[string]dbverify.LeftOut
 }
 
 // runResults is a run's verdicts so far, shared by the drill and the
@@ -300,7 +326,8 @@ func VerifyHibernating(ctx context.Context, d Drill, hosts []HibernatingRoute, n
 type runResults struct {
 	mu        sync.Mutex
 	out       map[string]dbverify.Verdict
-	version   int // bumped by every add
+	leftOut   map[string]dbverify.LeftOut
+	version   int // bumped by every add and leaveOut
 	published int // the version the last successful ticker publish carried
 }
 
@@ -314,22 +341,42 @@ func (r *runResults) add(host string, v dbverify.Verdict) {
 	r.version++
 }
 
-// all is a copy of every verdict so far.
-func (r *runResults) all() map[string]dbverify.Verdict {
+// leaveOut records a host with no database to back up.
+func (r *runResults) leaveOut(host string, lo dbverify.LeftOut) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return cloneVerdicts(r.out)
+	if r.leftOut == nil {
+		r.leftOut = map[string]dbverify.LeftOut{}
+	}
+	r.leftOut[host] = lo
+	r.version++
 }
 
-// unpublished is a copy of every verdict so far and its version, when
+// all is a copy of everything so far.
+func (r *runResults) all() RunResults {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.snapshot()
+}
+
+// unpublished is a copy of everything so far and its version, when
 // something was added since the last acknowledged publish.
-func (r *runResults) unpublished() (map[string]dbverify.Verdict, int, bool) {
+func (r *runResults) unpublished() (RunResults, int, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.version == r.published {
-		return nil, 0, false
+		return RunResults{}, 0, false
 	}
-	return cloneVerdicts(r.out), r.version, true
+	return r.snapshot(), r.version, true
+}
+
+// snapshot copies the results; the caller holds mu.
+func (r *runResults) snapshot() RunResults {
+	left := make(map[string]dbverify.LeftOut, len(r.leftOut))
+	for h, lo := range r.leftOut {
+		left[h] = lo
+	}
+	return RunResults{Verdicts: cloneVerdicts(r.out), LeftOut: left}
 }
 
 // acknowledge records that the snapshot at version was published.
@@ -379,21 +426,36 @@ type restoreResult struct {
 	err     error
 }
 
-// drillOne tests one host. ok is false when the run's context ended while
-// the host was in progress: the host is abandoned, with no verdict.
-func (d Drill) drillOne(ctx context.Context, rt HibernatingRoute, now func() time.Time) (dbverify.Verdict, bool) {
+// drillOutcome is what drillOne came to for one host.
+type drillOutcome int
+
+const (
+	// drillAbandoned: the run's context ended while the host was in
+	// progress. No verdict; the run records it not_reached.
+	drillAbandoned drillOutcome = iota
+	// drillDecided: the host has a verdict.
+	drillDecided
+	// drillNoDatabase: the bracket closed clean, the replica holds
+	// nothing, and the live database is proven absent: there is no
+	// database to back up, so the host is left out of the record. The
+	// verdict returned carries only the identity and VerifiedAt.
+	drillNoDatabase
+)
+
+// drillOne tests one host.
+func (d Drill) drillOne(ctx context.Context, rt HibernatingRoute, now func() time.Time) (dbverify.Verdict, drillOutcome) {
 	prefix := activator.HibernatePrefix(d.Cfg.Prefix, rt.Host)
 	v := dbverify.Verdict{Prefix: prefix, BracketOpenedAt: now().UTC()}
-	unverified := func(reason, detail string) (dbverify.Verdict, bool) {
+	unverified := func(reason, detail string) (dbverify.Verdict, drillOutcome) {
 		v.Result, v.Reason, v.Detail = dbverify.ResultUnverified, reason, detail
 		v.VerifiedAt = now().UTC()
-		return v, true
+		return v, drillDecided
 	}
 
 	id, code, detail, err := captureDrillIdentity(ctx, d.Store, d.Region, rt)
 	if err != nil {
 		if ctx.Err() != nil {
-			return dbverify.Verdict{}, false
+			return dbverify.Verdict{}, drillAbandoned
 		}
 		return unverified(ReasonRecordUnreadable, err.Error())
 	}
@@ -413,7 +475,7 @@ func (d Drill) drillOne(ctx context.Context, rt HibernatingRoute, now func() tim
 	// and when the staging cannot be read, nothing is either.
 	switch staged, err := d.stagedCopy(ctx, rt.Host); {
 	case err != nil && ctx.Err() != nil:
-		return dbverify.Verdict{}, false
+		return dbverify.Verdict{}, drillAbandoned
 	case err != nil:
 		return unverified(ReasonStorageUnavailable, err.Error())
 	case staged:
@@ -427,13 +489,13 @@ func (d Drill) drillOne(ctx context.Context, rt HibernatingRoute, now func() tim
 	scratch, err := os.MkdirTemp(d.TmpDir, "drill-")
 	if err != nil {
 		fmt.Printf("hibernate-verify: %s: no scratch directory on this box: %v\n", rt.Host, err)
-		return dbverify.Verdict{}, false
+		return dbverify.Verdict{}, drillAbandoned
 	}
 	defer os.RemoveAll(scratch)
 
 	res := d.restore(ctx, prefix, scratch)
 	if res.err != nil && ctx.Err() != nil {
-		return dbverify.Verdict{}, false
+		return dbverify.Verdict{}, drillAbandoned
 	}
 	// Freshness is read before the bracket closes, so a record change
 	// while it is read discards it too.
@@ -443,14 +505,25 @@ func (d Drill) drillOne(ctx context.Context, rt HibernatingRoute, now func() tim
 	if res.kind == restoreClean {
 		fresh, stale, staleDetail = d.freshness(ctx, rt, prefix, res.counter)
 		if ctx.Err() != nil {
-			return dbverify.Verdict{}, false
+			return dbverify.Verdict{}, drillAbandoned
+		}
+	}
+	// An HA host's database lives on whichever box holds its lease, so
+	// absence here proves nothing unless that is this box: the same lease
+	// read freshness trusts, read before the bracket closes for the same
+	// reason.
+	ownsLease := false
+	if res.kind == restoreNothing && rt.HA {
+		ownsLease = d.holdsLease(ctx, prefix)
+		if ctx.Err() != nil {
+			return dbverify.Verdict{}, drillAbandoned
 		}
 	}
 
 	code, err = confirmDrillIdentity(ctx, d.Store, rt, id)
 	if err != nil {
 		if ctx.Err() != nil {
-			return dbverify.Verdict{}, false
+			return dbverify.Verdict{}, drillAbandoned
 		}
 		return unverified(ReasonRecordUnreadable, "the record could not be read again after the restore, so its result was discarded: "+err.Error())
 	}
@@ -462,7 +535,7 @@ func (d Drill) drillOne(ctx context.Context, rt HibernatingRoute, now func() tim
 	// so neither a stale pass nor a mixed-lineage failure can stand.
 	switch staged, err := d.stagedCopy(ctx, rt.Host); {
 	case err != nil && ctx.Err() != nil:
-		return dbverify.Verdict{}, false
+		return dbverify.Verdict{}, drillAbandoned
 	case err != nil:
 		return unverified(ReasonStorageUnavailable, "the move staging could not be read again after the restore, so its result was discarded: "+err.Error())
 	case staged:
@@ -472,26 +545,65 @@ func (d Drill) drillOne(ctx context.Context, rt HibernatingRoute, now func() tim
 	v.VerifiedAt = now().UTC()
 	switch res.kind {
 	case restoreNothing:
+		// Only here, with the bracket and the staging closed clean, and only
+		// on a proven absence: a file that is there is a database with
+		// nothing replicated, a real gap; so is a database this incarnation
+		// once had, now lost with its copy.
+		if noDatabase(rt.DBPath) && (!rt.HA || ownsLease) && !d.hadData(rt.Host, v.Identity) {
+			return v, drillNoDatabase
+		}
 		v.Result, v.Reason, v.Detail = dbverify.ResultUnverified, ReasonNothingReplicated, "no replica yet"
-		return v, true
+		return v, drillDecided
 	case restorePlanMoved:
 		v.Result, v.Reason, v.Detail = dbverify.ResultUnverified, ReasonPlanMoved, res.err.Error()
-		return v, true
+		return v, drillDecided
 	case restoreFailed:
 		v.Result, v.Reason, v.Detail = dbverify.ResultFailed, ReasonRestoreError, res.err.Error()
-		return v, true
+		return v, drillDecided
 	case restoreUnavailable:
 		v.Result, v.Reason, v.Detail = dbverify.ResultUnverified, ReasonStorageUnavailable, res.err.Error()
-		return v, true
+		return v, drillDecided
 	}
 	v.TXID, v.WrittenAt, v.RestoredBytes = res.plan.TXID, res.plan.At, res.plan.RestoredBytes
 	v.Freshness = fresh
 	if stale {
 		v.Result, v.Reason, v.Detail = dbverify.ResultFailed, ReasonStale, staleDetail
-		return v, true
+		return v, drillDecided
 	}
 	v.Result = dbverify.ResultPassed
-	return v, true
+	return v, drillDecided
+}
+
+// noDatabase reports whether the live database at path is proven absent
+// from this box: lstat answers that nothing at all is there. Any other
+// answer (a file, a dangling symlink, a permission or path error) is not
+// proof, and neither is a route with no path recorded, or a relative one,
+// which would be looked up from the drill's working directory rather than
+// where the instance keeps it.
+func noDatabase(path string) bool {
+	if path == "" || !filepath.IsAbs(path) {
+		return false
+	}
+	_, err := os.Lstat(path)
+	return errors.Is(err, fs.ErrNotExist)
+}
+
+// hadData reports whether the prior record's verdict for host, about the
+// same incarnation as id, shows the instance once had data: passed or
+// failed, a restored position, or a decision ever. A prior verdict whose
+// identity is unknown is not proof of another incarnation, so it counts.
+func (d Drill) hadData(host string, id dbverify.Identity) bool {
+	if d.Prior == nil {
+		return false
+	}
+	p, ok := d.Prior.Hosts[host]
+	if !ok {
+		return false
+	}
+	if p.Identity != (dbverify.Identity{}) && p.Identity.Incarnation != id.Incarnation {
+		return false
+	}
+	return p.Result == dbverify.ResultPassed || p.Result == dbverify.ResultFailed || p.TXID != 0 || !p.LastDecidedAt.IsZero()
 }
 
 // stagedCopy reports whether a move's staged copy of host waits under
@@ -641,11 +753,7 @@ func (d Drill) plan(ctx context.Context, prefix string) (dbdoor.RestorePlan, dbd
 // box's sleeping host carries a release marker, which ParseOwner refuses:
 // unknown, as the plan expects.
 func (d Drill) freshness(ctx context.Context, rt HibernatingRoute, prefix string, counter uint32) (fresh string, stale bool, detail string) {
-	held, owner, _, err := lockState(ctx, d.Cfg.Bucket, prefix, d.Cfg.Region)
-	if err != nil || !held {
-		return dbverify.FreshnessUnknown, false, ""
-	}
-	if o, ok := hafresh.ParseOwner(owner); !ok || o.Ref != d.SelfRef {
+	if !d.holdsLease(ctx, prefix) {
 		return dbverify.FreshnessUnknown, false, ""
 	}
 	switch f, detail := localFreshness(rt.DBPath, counter); f {
@@ -664,6 +772,19 @@ func (d Drill) freshness(ctx context.Context, rt HibernatingRoute, prefix string
 	default:
 		return dbverify.FreshnessUnknown, false, ""
 	}
+}
+
+// holdsLease reports whether this box provably holds the live lease on the
+// replica at prefix (P-14): the lock read without error, held, and owned
+// by this box's reference. A group box's sleeping host carries a release
+// marker, which ParseOwner refuses: not held.
+func (d Drill) holdsLease(ctx context.Context, prefix string) bool {
+	held, owner, _, err := lockState(ctx, d.Cfg.Bucket, prefix, d.Cfg.Region)
+	if err != nil || !held {
+		return false
+	}
+	o, ok := hafresh.ParseOwner(owner)
+	return ok && o.Ref == d.SelfRef
 }
 
 // drillSet is a run's hosts as this box records them: Drill to test, and
@@ -729,11 +850,17 @@ func selectHosts(self boxself.Self, dataDir string, now time.Time, hosts []Hiber
 // attempted (the later of VerifiedAt and AttemptedAt), most stale first,
 // so a run that runs out of budget works through the fleet instead of
 // drilling the same alphabetical prefix every night, and a host that was
-// started and abandoned waits behind the others. Hosts with no verdict at
-// all sort first — never verified is staler than any timestamp.
+// started and abandoned waits behind the others. A host left out for
+// having no database is ordered by when (LeftOut.At), as if decided then,
+// so it rotates rather than taking the head of every run. Hosts with no
+// verdict and no LeftOut entry sort first — never verified is staler than
+// any timestamp.
 func OldestFirst(hosts []HibernatingRoute, prior *dbverify.Record) []HibernatingRoute {
 	stamp := map[string]time.Time{}
 	if prior != nil {
+		for h, lo := range prior.LeftOut {
+			stamp[h] = lo.At
+		}
 		for h, v := range prior.Hosts {
 			stamp[h] = v.VerifiedAt
 			if v.AttemptedAt.After(v.VerifiedAt) {

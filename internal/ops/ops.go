@@ -374,6 +374,7 @@ func runHibernateVerify(args []string) {
 		Root:         os.Geteuid() == 0,
 		Cfg:          cfg,
 		OpenStore:    openDeployStore,
+		Fleet:        fleetBox(os.Getenv),
 		Region:       strings.TrimSpace(os.Getenv("CARLOS_REGION")),
 		DataDir:      dir,
 		RegPath:      rp,
@@ -404,9 +405,12 @@ var (
 // box named, so a test can run it whole.
 type hibernateRun struct {
 	// Root is a run as effective uid 0, which run refuses first of all.
-	Root         bool
-	Cfg          *activator.Config
-	OpenStore    func(context.Context) (release.Store, error)
+	Root      bool
+	Cfg       *activator.Config
+	OpenStore func(context.Context) (release.Store, error)
+	// Fleet is the fleet this box is on (CARLOS_FLEET), "" on a platform
+	// box. A fleet box with no deployment store of its own does not run.
+	Fleet        string
 	Region       string // CARLOS_REGION: the region an instance's record must name; "" on a home-region box
 	DataDir      string
 	RegPath      string
@@ -483,6 +487,14 @@ func (r hibernateRun) run(ctx context.Context) int {
 		return 1
 	}
 	store, err := r.OpenStore(ctx)
+	if errors.Is(err, errNoDeployStore) && r.Fleet != "" {
+		// A fleet box reaches its deployment through the console door, not
+		// a bucket of its own (openDeployStore), so the records the bracket
+		// binds each verdict to are out of its reach. Not a failure of the
+		// box: a unit failing every night on every fleet box is noise.
+		fmt.Println("hibernate-verify: fleet box: instance records are not reachable from here, so the drill does not run on fleet boxes yet")
+		return 0
+	}
 	if err != nil {
 		r.Logf("hibernate-verify: NOT RUN: the deployment bucket, which holds the instances' records and this box's verdicts: %v", err)
 		return 1
@@ -505,12 +517,15 @@ func (r hibernateRun) run(ctx context.Context) int {
 	ref := self.Ref
 	prior, err := dbverify.Load(ctx, store, ref)
 	if err != nil {
-		if len(hosts) == 0 {
-			r.Logf("hibernate-verify: reading %s: %v; no hosts here, and whether a record needs clearing is unknown, so nothing is published", dbverify.KeyFor(ref), err)
-			return 1
-		}
-		r.Logf("hibernate-verify: reading %s: %v (continuing; this run starts the record over)", dbverify.KeyFor(ref), err)
-		prior = nil
+		// An unreadable history is not an absent one: publishing over it
+		// would reset every streak and erase the evidence that a host once
+		// had data, which the leave-out rule relies on (a host with no
+		// database is left out only when its history shows none). So the
+		// run publishes nothing and fails; the record stands until a run
+		// can read it, and a record that stays unreadable surfaces as
+		// verify_coverage.
+		r.Logf("hibernate-verify: NOT RUN: reading %s: %v; nothing is published, so the record stands until it can be read", dbverify.KeyFor(ref), err)
+		return 1
 	}
 
 	set, why := selectHosts(self, r.DataDir, r.Now(), hosts, r.Cfg.Prefix)
@@ -528,7 +543,7 @@ func (r hibernateRun) run(ctx context.Context) int {
 			fmt.Println("hibernate-verify: no hibernating instances for this box to drill")
 			return 0
 		}
-		pub.publish(nil)
+		pub.publish(RunResults{})
 		fmt.Println("hibernate-verify: no hibernating instances for this box to drill; its record is cleared")
 		return 0
 	}
@@ -541,9 +556,10 @@ func (r hibernateRun) run(ctx context.Context) int {
 	defer os.RemoveAll(tmp)
 
 	d := Drill{Cfg: r.Cfg, Store: store, Region: r.Region, SelfRef: ref, TmpDir: tmp,
-		Budget: r.Budget, Max: r.Max, PublishEvery: r.PublishEvery}
+		Budget: r.Budget, Max: r.Max, PublishEvery: r.PublishEvery, Prior: prior}
 	results := VerifyHibernating(ctx, d, OldestFirst(set.Drill, prior), r.Now, pub.publish)
 	rec := pub.last
+	left := len(results.LeftOut)
 
 	if n := rec.Failures(); n > 0 {
 		r.Logf("hibernate-verify: %d replica(s) did not restore clean", n)
@@ -553,13 +569,15 @@ func (r hibernateRun) run(ctx context.Context) int {
 	// coverage, and a summary that said otherwise would be the same comfortable
 	// lie this verb exists to remove.
 	proven := 0
-	for _, v := range results {
+	for _, v := range results.Verdicts {
 		if v.OK() {
 			proven++
 		}
 	}
-	fmt.Printf("hibernate-verify: %d of %d replicas this box drills proven this run (%d visited, %d in its record)\n",
-		proven, len(set.Drill), len(results), len(set.Fleet))
+	// A host left out has no database, so no replica to prove: it is
+	// counted apart, not as one this box drills.
+	fmt.Printf("hibernate-verify: %d of %d replicas this box drills proven this run (%d visited, %d in its record%s)\n",
+		proven, len(set.Drill)-left, len(results.Verdicts)+left, len(rec.Hosts), leftOutNote(left))
 	return 0
 }
 
@@ -628,6 +646,9 @@ func newVerifyPublisher(ctx context.Context, store release.Store, ref string, pr
 		for h := range prior.Hosts {
 			p.known[h] = true
 		}
+		for h := range prior.LeftOut {
+			p.known[h] = true
+		}
 	}
 	return p
 }
@@ -638,17 +659,22 @@ func newVerifyPublisher(ctx context.Context, store release.Store, ref string, pr
 // stopped, still publishes what it finished. The local copy is written
 // whether or not the publish succeeded, so the box's own alerts see it.
 // It reports whether the bucket took the record.
-func (p *verifyPublisher) publish(results map[string]dbverify.Verdict) bool {
-	all := make(map[string]dbverify.Verdict, len(results)+len(p.extra))
+//
+// A host the run left out (no database to back up) goes to the record's
+// LeftOut (dbverify.MergeLeftOut), so neither its verdict from the
+// run-start record nor a not_reached is carried for it.
+func (p *verifyPublisher) publish(results RunResults) bool {
+	all := make(map[string]dbverify.Verdict, len(results.Verdicts)+len(p.extra))
 	for h, v := range p.extra {
 		all[h] = v
 	}
-	for h, v := range results {
+	for h, v := range results.Verdicts {
 		all[h] = v
 	}
-	rec := dbverify.Merge(p.prior, p.ref, p.now(), p.fleet, all)
+	rec := dbverify.MergeLeftOut(p.prior, p.ref, p.now(), p.fleet, all, results.LeftOut)
 	for h := range p.dropped {
 		delete(rec.Hosts, h)
+		delete(rec.LeftOut, h)
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(p.ctx), publishTimeout)
 	defer cancel()
@@ -664,7 +690,10 @@ func (p *verifyPublisher) publish(results map[string]dbverify.Verdict) bool {
 		for h := range rec.Hosts {
 			p.known[h] = true
 		}
-		fmt.Printf("hibernate-verify: published %s (%d hosts, %d unverified)\n", dbverify.KeyFor(p.ref), len(rec.Hosts), rec.Unverified())
+		for h := range rec.LeftOut {
+			p.known[h] = true
+		}
+		fmt.Printf("hibernate-verify: published %s (%d hosts, %d unverified%s)\n", dbverify.KeyFor(p.ref), len(rec.Hosts), rec.Unverified(), leftOutNote(len(results.LeftOut)))
 	} else {
 		p.logf("hibernate-verify: NOT PUBLISHED: %v; the verdicts exist only in this log and %s", err, localVerifyPath(p.dataDir))
 	}
@@ -672,6 +701,15 @@ func (p *verifyPublisher) publish(results map[string]dbverify.Verdict) bool {
 		p.logf("hibernate-verify: local copy %s: %v", localVerifyPath(p.dataDir), err)
 	}
 	return ok
+}
+
+// leftOutNote is the run log's count of the hosts left out for having no
+// database, "" when there are none.
+func leftOutNote(n int) string {
+	if n == 0 {
+		return ""
+	}
+	return fmt.Sprintf(", %d left out (no database)", n)
 }
 
 // localVerifyPath is the local alert copy, beside the agent's self record:
@@ -693,11 +731,22 @@ func writeLocalVerify(dataDir string, rec *dbverify.Record) error {
 	return boxself.WriteFile(localVerifyPath(dataDir), body, dbverify.LocalMax)
 }
 
+// errNoDeployStore is openDeployStore's answer when neither variable is set.
+var errNoDeployStore = errors.New("neither CARLOS_DEPLOYMENT_BUCKET nor CARLOS_DEPLOYMENT_DIR is set")
+
+// fleetBox is the fleet this box is on (CARLOS_FLEET), "" on a platform box.
+// The agent's own test is the variable being set (internal/host,
+// shouldSkipPublisherElection); a value of only spaces is not a fleet here,
+// so it fails as a platform box would rather than going quiet.
+func fleetBox(getenv func(string) string) string {
+	return strings.TrimSpace(getenv("CARLOS_FLEET"))
+}
+
 // openDeployStore resolves the deployment bucket the same way the agent's
 // bucket/dir env vars do. A fleet box that reaches its deployment through the
 // console door instead (openDeployStoreEnv's third case in internal/host) is
-// NOT covered here and is told so out loud rather than publishing nothing
-// quietly.
+// NOT covered here: it gets errNoDeployStore, and the run says so in one
+// line and stops without failing (hibernateRun.Fleet).
 func openDeployStore(ctx context.Context) (release.Store, error) {
 	if b := os.Getenv("CARLOS_DEPLOYMENT_BUCKET"); b != "" {
 		return release.NewDeploymentS3Store(ctx, b)
@@ -707,5 +756,5 @@ func openDeployStore(ctx context.Context) (release.Store, error) {
 		ds.EnableChangeIndex()
 		return ds, nil
 	}
-	return nil, errors.New("neither CARLOS_DEPLOYMENT_BUCKET nor CARLOS_DEPLOYMENT_DIR is set")
+	return nil, errNoDeployStore
 }

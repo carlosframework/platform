@@ -252,3 +252,21 @@ func TestReadVerifyMissingAndBroken(t *testing.T) {
 		t.Fatalf("unknown version = %+v, %v", v, err)
 	}
 }
+
+// TestReadVerifyIgnoresLeftOut: a host the drill left out for having no
+// database is recorded under left_out, which the rules do not read: it is
+// in no list, has no streak and is never behind. The field is additive
+// (the record stays v 2), so the reading of the hosts is unchanged.
+func TestReadVerifyIgnoresLeftOut(t *testing.T) {
+	now := time.Date(2026, 11, 20, 3, 0, 0, 0, time.UTC)
+	long := now.Add(-30 * 24 * time.Hour)
+	rec := &dbverify.Record{V: 2, Box: "b", CheckedAt: now,
+		Hosts: map[string]dbverify.Verdict{
+			"a.example.com": {Result: dbverify.ResultPassed, FirstSeen: long, LastDecidedAt: now},
+		},
+		LeftOut: map[string]dbverify.LeftOut{"site.example.com": {At: long, Incarnation: "s1"}}}
+	v := writeVerify(t, rec, now)
+	if !reflect.DeepEqual(v.Hosts, []string{"a.example.com"}) || len(v.UnverifiedStreak) != 0 || len(v.Behind) != 0 || len(v.Failed) != 0 {
+		t.Fatalf("reading %+v, want a.example.com alone, nothing behind", v)
+	}
+}

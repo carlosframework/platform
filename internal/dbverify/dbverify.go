@@ -164,11 +164,27 @@ func (v Verdict) OK() bool { return v.Result == ResultPassed }
 func (v Verdict) Unverified() bool { return v.Result == ResultUnverified }
 
 // Record is one box's standing at CheckedAt, at KeyFor(Box).
+//
+// LeftOut is the hosts the drill left out for having no database to back
+// up (nothing replicated, and no database where the drill can prove its
+// absence). It is scheduling history, not a verdict: no alert rule reads
+// it, and a host is in Hosts or in LeftOut, never both. It is additive:
+// the record stays v 2, every reader decodes it leniently, and a record
+// with none omits it.
 type Record struct {
 	V         int                `json:"v"` // 2
 	Box       string             `json:"box"`
 	CheckedAt time.Time          `json:"checked_at"`
 	Hosts     map[string]Verdict `json:"hosts"`
+	LeftOut   map[string]LeftOut `json:"left_out,omitempty"`
+}
+
+// LeftOut is when a run last left a host out, and the incarnation it found.
+// The drill orders the host by At, as if it had been decided then, so it
+// rotates behind hosts never seen or decided longer ago.
+type LeftOut struct {
+	At          time.Time `json:"at"`
+	Incarnation string    `json:"incarnation,omitempty"`
 }
 
 // Merge folds a run's verdicts into the prior record of box ref. prior may
@@ -200,15 +216,41 @@ type Record struct {
 // three over. A result with no identity (zero) keeps the prior verdict's
 // last known one; a prior with none is never "different".
 func Merge(prior *Record, ref string, now time.Time, fleet []string, results map[string]Verdict) *Record {
+	return MergeLeftOut(prior, ref, now, fleet, results, nil)
+}
+
+// MergeLeftOut is Merge with the hosts this run left out (no database to
+// back up). A fleet host in leftOut goes to the record's LeftOut and out
+// of Hosts, whatever its prior verdict. A fleet host the run did not
+// visit keeps what it had: its verdict, or else its LeftOut entry. Any
+// result this run, an abandoned attempt included, puts the host in Hosts
+// and takes it out of LeftOut, so a host that has a database again, or
+// that no run can finish, is counted rather than hidden. Hosts no longer
+// in fleet leave LeftOut as they leave Hosts.
+func MergeLeftOut(prior *Record, ref string, now time.Time, fleet []string, results map[string]Verdict, leftOut map[string]LeftOut) *Record {
 	now = now.UTC()
 	rec := &Record{V: 2, Box: ref, CheckedAt: now, Hosts: map[string]Verdict{}}
+	addLeftOut := func(host string, lo LeftOut) {
+		if rec.LeftOut == nil {
+			rec.LeftOut = map[string]LeftOut{}
+		}
+		lo.At = lo.At.UTC()
+		rec.LeftOut[host] = lo
+	}
 	for _, host := range fleet {
 		var p Verdict
 		had := false
+		var plo LeftOut
+		wasLeftOut := false
 		if prior != nil {
 			p, had = prior.Hosts[host]
+			plo, wasLeftOut = prior.LeftOut[host]
 		}
 		r, visited := results[host]
+		if lo, out := leftOut[host]; out {
+			addLeftOut(host, lo)
+			continue
+		}
 		switch {
 		case visited && r.Result == ResultUnverified && r.Reason == ReasonNotReached:
 			v := p
@@ -224,6 +266,8 @@ func Merge(prior *Record, ref string, now time.Time, fleet []string, results map
 			rec.Hosts[host] = mergeOne(p, had, r, now)
 		case had:
 			rec.Hosts[host] = p
+		case wasLeftOut:
+			addLeftOut(host, plo)
 		default:
 			rec.Hosts[host] = Verdict{Result: ResultUnverified, Reason: ReasonNotReached, FirstSeen: now}
 		}
@@ -314,9 +358,9 @@ func Load(ctx context.Context, s release.Store, ref string) (*Record, error) {
 	return &rec, nil
 }
 
-// RemoveHost drops host's verdict from box ref's own record: a moved
-// instance's replica is no longer this box's to verify (moves spec §6.3,
-// §7.6 local). Other boxes' records are never touched; their verdicts for
+// RemoveHost drops host's verdict, or its LeftOut entry, from box ref's
+// own record: a moved instance's replica is no longer this box's to
+// verify (moves spec §6.3, §7.6 local). Other boxes' records are never touched; their verdicts for
 // the host leave at their next run, when Merge drops hosts no longer in
 // their fleet. The load, the delete and the put run inside each CAS
 // attempt (moves Plan 2 ruling G31), so a record changed between the read
@@ -339,10 +383,13 @@ func RemoveHost(ctx context.Context, s release.Store, ref, host string) error {
 		if err := json.Unmarshal(body, &rec); err != nil {
 			return fmt.Errorf("parse %s: %w", key, err)
 		}
-		if _, ok := rec.Hosts[host]; !ok {
+		_, inHosts := rec.Hosts[host]
+		_, inLeftOut := rec.LeftOut[host]
+		if !inHosts && !inLeftOut {
 			return nil
 		}
 		delete(rec.Hosts, host)
+		delete(rec.LeftOut, host)
 		next, err := json.Marshal(&rec)
 		if err != nil {
 			return err
@@ -365,9 +412,10 @@ func Publish(ctx context.Context, s release.Store, rec *Record) error {
 }
 
 // PublishOver is Publish for a writer whose rec was built from an earlier
-// read of the record: known is the hosts that read held. Inside each CAS
-// attempt it reads the record now in the bucket, and every host in known
-// that the record no longer has was removed by someone else since (a
+// read of the record: known is the hosts that read held, in Hosts or
+// LeftOut (a removal clears either). Inside each CAS attempt it reads the
+// record now in the bucket, and every host in known that the record no
+// longer has, in either, was removed by someone else since (a
 // landing move's RemoveHost, the record's only other writer): it is
 // deleted from rec, so the publish does not put it back, and returned in
 // dropped. Hosts not in known are rec's own news and are kept. A record
@@ -389,11 +437,16 @@ func PublishOver(ctx context.Context, s release.Store, rec *Record, known map[st
 			var now Record
 			if json.Unmarshal(cur, &now) == nil {
 				for _, h := range sortedHosts(known) {
-					if _, still := now.Hosts[h]; still {
+					_, still := now.Hosts[h]
+					_, stillOut := now.LeftOut[h]
+					if still || stillOut {
 						continue
 					}
-					if _, ok := rec.Hosts[h]; ok {
+					_, inHosts := rec.Hosts[h]
+					_, inLeftOut := rec.LeftOut[h]
+					if inHosts || inLeftOut {
 						delete(rec.Hosts, h)
+						delete(rec.LeftOut, h)
 						dropped = append(dropped, h)
 					}
 				}
