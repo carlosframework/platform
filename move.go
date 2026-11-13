@@ -1498,6 +1498,17 @@ func (w *offlineRun) headline(r offlineReply) {
 		w.sayWaiting(r)
 		return
 	}
+	if v.State == provision.OfflineReverting && v.NeverOffline {
+		// An abort from staging: nothing moved and nothing comes back,
+		// only the staged copy goes (#339).
+		moveSay(w.m.out, fmt.Sprintf("Nothing moved. The stage of %s was abandoned, and %s kept serving in %s.", host, host, v.fromPlace()))
+		if v.Next == "finish" {
+			moveSay(w.m.out, fmt.Sprintf("The staged copy of %s is removed. Run carlos move offline finish --host %s to end the move.", host, host))
+		} else {
+			moveSay(w.m.out, fmt.Sprintf("Removing the staged copy of %s from %s.", host, v.toPlace()))
+		}
+		return
+	}
 	moveSay(w.m.out, moves.MoveStartingLine(host, v.fromPlace(), v.toPlace()))
 	if w.sayFailure(v) {
 		return
@@ -1600,6 +1611,11 @@ func (w *offlineRun) runStatus(ctx context.Context) int {
 	}
 	failed := false
 	for _, it := range v.Items {
+		if v.NeverOffline {
+			// Nothing of the manifest is checked for a move that never
+			// went offline; an older console still sends the items.
+			break
+		}
 		if it.Diagnostic == "" {
 			moveSay(w.m.out, fmt.Sprintf("Item %s is %s.", it.Slug, it.Check))
 		} else {

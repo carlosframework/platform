@@ -229,7 +229,38 @@ type Probes struct {
 	// SizeCommittedMiB is the sum, in MiB, of the sizes this box's awake
 	// instances run at (#329, spec §5.5), or nil with no activator armed.
 	SizeCommittedMiB *int64
+	// OfflineMove is what this box tells an offline move's stage and start
+	// doors while the instance still serves (#339), or nil when the box
+	// cannot take part in an offline move or cannot say. Private Metrics
+	// only: it names hosts.
+	OfflineMove *OfflineMoveFacts
 }
+
+// OfflineMoveFacts is what a box that can take part in an offline move
+// reports about its own disk for the console's stage and start doors
+// (#339): a live link it keeps for a host it has no row for, which would
+// otherwise refuse the move only at flip, with the instance offline.
+// Present (even empty) means the box looked; absent is a box that cannot
+// say, which the doors read as saying nothing.
+type OfflineMoveFacts struct {
+	// StaleLiveLinks are the hosts this box keeps a live link for
+	// (<opt>/live/<host>) with no route row here: what a box the instance
+	// once left keeps, root-owned. Sorted, and bounded: at most
+	// MaxStaleLiveLinks names and MaxStaleLiveLinkBytes bytes of them.
+	StaleLiveLinks []string `json:"stale_live_links,omitempty"`
+	// StaleLiveLinksOverflow says the box holds more than it reports
+	// (StaleLiveLinks is then a partial list), or stopped listing early.
+	// A door cannot tell from it that a host has no link.
+	StaleLiveLinksOverflow bool `json:"stale_live_links_overflow,omitempty"`
+}
+
+// The bounds on OfflineMoveFacts.StaleLiveLinks, which keep a box report
+// far below the reader's per-report cap (maxFleetBoxBodyBytes) whatever a
+// box holds: past either, the box sets StaleLiveLinksOverflow.
+const (
+	MaxStaleLiveLinks     = 128
+	MaxStaleLiveLinkBytes = 8 << 10
+)
 
 // HostEgress is one instance's egress read-back (#328, spec §4.4): the
 // addresses its slice holds, the entries refused and why, and a state word
@@ -777,6 +808,11 @@ type BoxMetrics struct {
 	// promised, beside MemTotalBytes and MemAvailBytes. Information for the
 	// console's size door, never a gate. Omitted with no activator armed.
 	SizeCommittedMiB *int64 `json:"size_committed_mib,omitempty"`
+	// OfflineMove is the box's offline move facts (#339, Probes.OfflineMove):
+	// the hosts it keeps a stale live link for. Hostname-bearing and private
+	// like RouteVersions. Omitted on a box that cannot take part in an
+	// offline move.
+	OfflineMove *OfflineMoveFacts `json:"offline_move,omitempty"`
 }
 
 // UpdateSettingsProtocol is the BoxMetrics.UpdateSettings a binary reports
@@ -1218,7 +1254,8 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		len(routeVersions) > 0 || len(routeServing) > 0 || len(aliasReadings) > 0 || p.AliasesRead || len(p.Upstreams) > 0 || len(p.ReplicaCopies) > 0 ||
 		len(routeDBBytes) > 0 || p.Layout != nil || len(p.ConfigRefusals) > 0 || len(p.ReleaseRefusals) > 0 || len(p.ProofWaits) > 0 || p.Rollout != nil || p.ConfigGuard != "" ||
 		p.Alerts != nil || p.GeoIP != nil || p.HeldStreams != nil || len(p.BuildStates) > 0 || p.BuildStatesErr != "" ||
-		p.DemoClaimSeedReady || p.DemoMovedReady || p.UpdateSettings != 0 || len(p.Updates) > 0 || len(p.Egress) > 0 || p.SizeCommittedMiB != nil {
+		p.DemoClaimSeedReady || p.DemoMovedReady || p.UpdateSettings != 0 || len(p.Updates) > 0 || len(p.Egress) > 0 || p.SizeCommittedMiB != nil ||
+		p.OfflineMove != nil {
 		var capabilities []string
 		if p.DemoClaimSeedReady {
 			capabilities = append(capabilities, seeds.DemoClaimCapability)
@@ -1276,6 +1313,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 			Egress:         p.Egress,
 
 			SizeCommittedMiB: p.SizeCommittedMiB,
+			OfflineMove:      p.OfflineMove,
 		}
 	}
 

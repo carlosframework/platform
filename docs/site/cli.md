@@ -3385,6 +3385,8 @@ The instance is offline from `start` until `open`. Until `open`, `abort` puts it
 
 `stage` is optional and comes before `start`. It copies the instance's data to the region it moves to while the instance keeps serving, and each time it runs it copies only what is new. The more it has copied, the less is left to copy while the instance is offline. Until `start`, `abort` removes the staged copy and the instance is never offline.
 
+`stage` and `start` refuse an offline move when a box in the target region still holds a live link for the instance from an earlier time it ran there, or has more live links than its report can carry. The refusal names the box and says what it found.
+
 ## On the host
 
 These are what systemd starts. You will rarely type them, but knowing what

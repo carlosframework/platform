@@ -161,8 +161,13 @@ func TestOfflineAbortFromStagingDoor(t *testing.T) {
 	w := newOfflineWorld(t, oneEach...)
 	w.stage()
 	w.staged("ie-box", nil)
-	if v := w.ok("/abort", "", provision.OfflineReverting); !v.NeverOffline {
-		t.Fatal("an abort from staging does not say the instance was never offline")
+	if v := w.ok("/abort", "", provision.OfflineReverting); !v.NeverOffline || len(v.Items) != 0 {
+		t.Fatalf("an abort from staging: never offline %v, items %v", v.NeverOffline, v.Items)
+	}
+	// Nothing of the manifest was ever checked, so the status lists no
+	// item as waiting (#339, item 2).
+	if st := w.status(); len(st.Items) != 0 {
+		t.Fatalf("the status of an abort from staging lists %d items", len(st.Items))
 	}
 	if rec := w.record(); rec.Region != "ie" || rec.Move.State != provision.OfflineReverting {
 		t.Fatalf("after abort: %q %+v", rec.Region, rec.Move)
@@ -321,5 +326,71 @@ func TestOfflineStagedMoveRefusesChangedCoordinates(t *testing.T) {
 			w2.fleet(c.target)
 			w2.refused(http.MethodPost, "/seal", "", http.StatusConflict, msgO192)
 		})
+	}
+}
+
+// ---- #339: refused while the instance still serves ----
+
+func msgO200(box string) string {
+	return box + " still holds a live link for " + offlineHost + " from when it last ran there. stage and start refuse until it is cleared, since a mismatched link fails the move only after " + offlineHost + " is offline. see the offline move runbook"
+}
+
+func msgO204(box string) string {
+	return box + " holds more live links than it can report, so stage and start cannot tell whether one is for " + offlineHost + ". see the offline move runbook"
+}
+
+// A target box that reports a live link for the host, left from an earlier
+// time the instance ran there, would fail the landing's release item at
+// flip, with the instance offline. Stage and start refuse it before
+// anything is written, and so does a box that could not report its links
+// whole. A link that appears after the stage refuses the start, the status
+// no longer offers start, and the move stays staging until it is gone.
+func TestOfflineStageAndStartRefuseAStaleLiveLinkOnTheTarget(t *testing.T) {
+	stale := offlineBox{Box: "uk-box", Placement: "uk", Bucket: "data-uk", LiveLinks: []string{"other.shop.example.com", offlineHost}}
+	w := newOfflineWorld(t, ieOff("ie-box"), stale)
+	w.refused(http.MethodPost, "/stage", `{"region":"uk"}`, http.StatusConflict, msgO200("uk-box"))
+	w.refused(http.MethodPost, "", `{"region":"uk"}`, http.StatusConflict, msgO200("uk-box"))
+	if rec := w.record(); rec.Move != nil {
+		t.Fatalf("a refused door wrote %+v", rec.Move)
+	}
+	if _, ok := w.lock(); ok {
+		t.Fatal("a refused door took the lock")
+	}
+
+	// A list the box could not report whole refuses too, the host in it
+	// or not.
+	full := offlineBox{Box: "uk-box", Placement: "uk", Bucket: "data-uk", LiveLinks: []string{"other.shop.example.com"}, LinksOverflow: true}
+	wo := newOfflineWorld(t, ieOff("ie-box"), full)
+	wo.refused(http.MethodPost, "/stage", `{"region":"uk"}`, http.StatusConflict, msgO204("uk-box"))
+	wo.refused(http.MethodPost, "", `{"region":"uk"}`, http.StatusConflict, msgO204("uk-box"))
+
+	// A link for another host, or one on a source box, refuses nothing.
+	w2 := newOfflineWorld(t, offlineBox{Box: "ie-box", Placement: "ie", Bucket: "data-ie", LiveLinks: []string{offlineHost}},
+		offlineBox{Box: "uk-box", Placement: "uk", Bucket: "data-uk", LiveLinks: []string{"other.shop.example.com"}})
+	w2.stage()
+
+	// The link appears after the stage: start refuses, the staging status
+	// says why instead of offering start, the move stays staging, and once
+	// the box no longer reports it start goes ahead.
+	for _, c := range []struct {
+		box  offlineBox
+		want string
+	}{{stale, msgO200("uk-box")}, {full, msgO204("uk-box")}} {
+		w3 := newOfflineWorld(t, oneEach...)
+		w3.stage()
+		if st := w3.status(); st.Next != offlineVerbStart {
+			t.Fatalf("a clean staged move: next %q, waiting %q", st.Next, st.Waiting)
+		}
+		w3.fleet(c.box)
+		if st := w3.status(); st.Next != "" || st.Waiting != c.want {
+			t.Fatalf("staged with a blocking report: next %q, waiting %q", st.Next, st.Waiting)
+		}
+		w3.refused(http.MethodPost, "", `{"region":"uk"}`, http.StatusConflict, c.want)
+		w3.refused(http.MethodPost, "/stage", `{"region":"uk"}`, http.StatusConflict, c.want)
+		if rec := w3.record(); rec.Move.State != provision.OfflineStaging {
+			t.Fatalf("after a refused start the move is %s", rec.Move.State)
+		}
+		w3.fleet(ukOff("uk-box"))
+		w3.ok("", `{"region":"uk"}`, provision.OfflineStopping)
 	}
 }

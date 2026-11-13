@@ -447,3 +447,26 @@ func TestDemoClaimSeedCapabilityConfigured(t *testing.T) {
 		t.Fatal("dormant claim changed status JSON")
 	}
 }
+
+// TestCollectBoxCarriesOfflineMoveFacts pins Probes.OfflineMove (#339): the
+// facts reach the private Metrics block as offline_move, and an empty
+// report (the box looked and found nothing) is still published, so a door
+// can tell it from a box that cannot say.
+func TestCollectBoxCarriesOfflineMoveFacts(t *testing.T) {
+	at := time.Date(2026, 11, 13, 9, 0, 0, 0, time.UTC)
+	facts := &OfflineMoveFacts{StaleLiveLinks: []string{"left.example.com"}, StaleLiveLinksOverflow: true}
+	b := CollectBox(nil, Probes{OfflineMove: facts}, at)
+	if b.Metrics == nil || b.Metrics.OfflineMove != facts {
+		t.Fatalf("metrics = %+v, want the offline move facts", b.Metrics)
+	}
+	out, err := json.Marshal(CollectBox(nil, Probes{OfflineMove: &OfflineMoveFacts{}}, at))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), `"offline_move":{}`) {
+		t.Fatalf("an empty report is not published: %s", out)
+	}
+	if b := CollectBox(nil, Probes{}, at); b.Metrics != nil {
+		t.Fatalf("no facts and nothing else known must mean no metrics block: %+v", b.Metrics)
+	}
+}

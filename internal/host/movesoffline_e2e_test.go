@@ -9,6 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -62,9 +65,10 @@ import (
 //     and the restore;
 //   - the operator page (sealWorld.arm's Page records instead of writing
 //     the outbox), so the test can say no page fired;
-//   - the box status snapshots, written once before the move as each box's
-//     status loop would (status.WriteBox), because the console's fleet read
-//     joins them and no status loop runs in a test;
+//   - the box status snapshots, written before the move as each box's
+//     status loop would (CollectBox with the box's offline move facts, then
+//     status.WriteBox), because the console's fleet read joins them and no
+//     status loop runs in a test;
 //   - the reconcile Layout intent (offBox.reconcile names flat or nested)
 //     instead of mintLayoutIntentWith, as T3 to T5's worlds do;
 //   - the source's config.env is rendered once by RenderHeld before the
@@ -379,15 +383,79 @@ func newE2EWorld(t *testing.T, opts landOpts) *e2eWorld {
 	// Both boxes published as their loops publish them, and their status
 	// snapshots.
 	w.tickAll()
-	for _, b := range []*offBox{ie, lw.uk} {
-		if err := status.WriteBox(ctx, rs, status.Box{Label: b.name, GeneratedAt: time.Now(), Metrics: &status.BoxMetrics{}}); err != nil {
-			t.Fatal(err)
-		}
-	}
+	w.reportStatus()
 	if !ie.lists(offHost) || lw.uk.lists(offHost) {
 		t.Fatal("fixture: ie-box must serve the host and uk-box must not")
 	}
 	return w
+}
+
+// reportStatus writes each box's status snapshot as its status loop does:
+// CollectBox over the box's rows with p.OfflineMove from the loop's own
+// probe (offlineMoveFactsProbe, #339), with the box's worker armed for the
+// call, under the box's name. The loop's assignment is checked first
+// (requireStatusLoopReportsOfflineFacts), so the snapshots are the loop's.
+func (w *e2eWorld) reportStatus() {
+	w.t.Helper()
+	requireStatusLoopReportsOfflineFacts(w.t)
+	if os.Geteuid() == 0 {
+		w.t.Skip("the offline move facts are never read as root")
+	}
+	prev := armedMovesWorker.Load()
+	defer armedMovesWorker.Store(prev)
+	for _, b := range []*offBox{w.ie, w.uk} {
+		routes, err := b.reg.List()
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		armedMovesWorker.Store(b.w)
+		var p status.Probes
+		p.OfflineMove = offlineMoveFactsProbe(routes)
+		box := status.CollectBox(routes, p, time.Now())
+		box.Label = b.name
+		if err := status.WriteBox(context.Background(), w.rs, box); err != nil {
+			w.t.Fatal(err)
+		}
+	}
+}
+
+// requireStatusLoopReportsOfflineFacts: statusLoop sets p.OfflineMove from
+// offlineMoveFactsProbe over the tick's routes. No test can run the loop
+// itself, so the E2E reads it: without the assignment no box would report
+// a live link and the doors would refuse nothing.
+func requireStatusLoopReportsOfflineFacts(t *testing.T) {
+	t.Helper()
+	file, err := parser.ParseFile(token.NewFileSet(), "agent.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "statusLoop" {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			as, ok := n.(*ast.AssignStmt)
+			if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+				return true
+			}
+			sel, ok := as.Lhs[0].(*ast.SelectorExpr)
+			call, isCall := as.Rhs[0].(*ast.CallExpr)
+			if !ok || !isCall || sel.Sel.Name != "OfflineMove" || len(call.Args) != 1 {
+				return true
+			}
+			if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "offlineMoveFactsProbe" {
+				if arg, ok := call.Args[0].(*ast.Ident); ok && arg.Name == "routes" {
+					found = true
+				}
+			}
+			return true
+		})
+	}
+	if !found {
+		t.Fatal("statusLoop does not set p.OfflineMove = offlineMoveFactsProbe(routes): no box reports its live links")
+	}
 }
 
 // publish is one pass of edgesFileLoop on b: the identity it builds at arm
@@ -1104,6 +1172,60 @@ func TestOfflineMoveE2E(t *testing.T) {
 	// minutes of belief in a report.
 	t.Run("doors back to back", func(t *testing.T) { offlineMoveDoorsApart(t, 0) })
 	t.Run("doors three minutes apart", func(t *testing.T) { offlineMoveDoorsApart(t, 3*time.Minute) })
+	// #339: a stale live link that failed a move only after the instance
+	// was offline is refused by stage and start, from the target box's own
+	// status report.
+	t.Run("stage and start refuse a stale live link on the target", offlineRefusesAStaleLiveLink)
+}
+
+// requireRefused posts verb and wants a 409 with msg, no write to the
+// deployment store and the record byte for byte as it was.
+func (w *e2eWorld) requireRefused(verb, msg string) {
+	w.t.Helper()
+	mark, rec := w.rs.mark(), w.recordRaw()
+	code, out := w.door(verb, `{"region":"uk"}`)
+	var e struct {
+		Error string `json:"error"`
+	}
+	_ = json.Unmarshal([]byte(out), &e)
+	if code != http.StatusConflict || e.Error != msg {
+		w.t.Fatalf("%s = %d %s\nwant 409 %q", verbName(verb), code, out, msg)
+	}
+	if writes := w.rs.since(mark); len(writes) != 0 {
+		w.t.Fatalf("a refused %s wrote %v", verbName(verb), writes)
+	}
+	if !bytes.Equal(w.recordRaw(), rec) {
+		w.t.Fatalf("a refused %s changed the record", verbName(verb))
+	}
+}
+
+// A return move to a box that still keeps the host's live link from the
+// last time it ran there (2026-10-21, #339 item 1): uk-box reports the link
+// in its status report, and stage and start refuse before anything is
+// written. Without the link stage goes ahead; a link that appears after the
+// stage refuses the start, with the instance still serving from ie-box.
+func offlineRefusesAStaleLiveLink(t *testing.T) {
+	w := newE2EWorld(t, landOpts{})
+	old := w.stageLive("v0")
+	w.reportStatus()
+	msg := "uk-box still holds a live link for " + offHost + " from when it last ran there. stage and start refuse until it is cleared, since a mismatched link fails the move only after " + offHost + " is offline. see the offline move runbook"
+	w.requireRefused("stage", msg)
+	w.requireRefused("", msg)
+	if got, err := os.Readlink(release.LiveLink(w.uk.opt, offHost)); err != nil || got != old {
+		t.Fatalf("the live link is %q (%v), want it left at %q", got, err, old)
+	}
+
+	if err := os.Remove(release.LiveLink(w.uk.opt, offHost)); err != nil {
+		t.Fatal(err)
+	}
+	w.reportStatus()
+	w.accept("stage", `{"region":"uk"}`, provision.OfflineStaging)
+	w.stageLive("v0")
+	w.reportStatus()
+	w.requireRefused("", msg)
+	if !w.ie.lists(offHost) {
+		t.Fatal("ie-box stopped serving the host over a refused start")
+	}
 }
 
 // e2eLoops are what acts on the two boxes between door calls in production,

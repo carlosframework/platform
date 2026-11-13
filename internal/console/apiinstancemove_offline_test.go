@@ -73,6 +73,10 @@ type offlineBox struct {
 	NoHibernation          bool     // hibernation_configured false
 	Hosts                  []string // hosts its edges file lists
 	FP                     string   // secrets_key_fp; testKeyFP when empty
+	// LiveLinks and LinksOverflow are the box's offline move facts (#339):
+	// the hosts it keeps a stale live link for, and whether it holds more.
+	LiveLinks     []string
+	LinksOverflow bool
 }
 
 func ieOff(box string) offlineBox { return offlineBox{Box: box, Placement: "ie", Bucket: "data-ie"} }
@@ -166,7 +170,8 @@ func (w *offlineWorld) fleet(boxes ...offlineBox) {
 		offlinePut(w.t, w.fx.rel, edgesFilePrefix+b.Box+".json", body)
 		sb := status.Box{Label: b.Box, GeneratedAt: time.Now()}
 		if !b.NoMetrics {
-			sb.Metrics = &status.BoxMetrics{HostClaimEnabled: b.ClaimsOn}
+			sb.Metrics = &status.BoxMetrics{HostClaimEnabled: b.ClaimsOn,
+				OfflineMove: &status.OfflineMoveFacts{StaleLiveLinks: b.LiveLinks, StaleLiveLinksOverflow: b.LinksOverflow}}
 		}
 		if err := status.WriteBox(context.Background(), w.fx.rel, sb); err != nil {
 			w.t.Fatal(err)

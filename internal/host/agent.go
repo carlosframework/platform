@@ -5078,6 +5078,12 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 		// activator's memory: no store request, no root call. nil with no
 		// activator. Private Metrics only.
 		p.SizeCommittedMiB = sizeCommittedMiB(armedSizeSource.Load(), routes)
+		// What an offline move's stage and start doors read from this box
+		// while its instances still serve (#339): stale live links and the
+		// entries beside each instance's files directory. Directory
+		// listings only; nil when the box cannot take part in an offline
+		// move. Private Metrics only: hosts.
+		p.OfflineMove = offlineMoveFactsProbe(routes)
 
 		// A fleet box (CARLOS_FLEET set) never gets here as a contender: it
 		// self-reports only, never attempting the election at all — no

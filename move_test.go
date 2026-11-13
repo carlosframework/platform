@@ -1914,6 +1914,30 @@ func TestMoveOfflineAbortStaged(t *testing.T) {
 	}
 }
 
+// status after an abort from staging (#339, item 2): nothing moved, so it
+// says so, and lists no item as waiting even from a console that still
+// sends the manifest's items.
+func TestMoveOfflineStatusAfterAStagedAbort(t *testing.T) {
+	const nothing = "Nothing moved. The stage of acme.shop.example.com was abandoned, and acme.shop.example.com kept serving in ie."
+	items := []frame{{"id": "db", "owner": "landing", "status": "waiting"}, {"id": "files", "owner": "landing", "status": "waiting"}}
+	c := &fakeOfflineConsole{gets: []frame{offView("offline-reverting", frame{"never_offline": true, "sealer": "", "items": items,
+		"reports": []frame{offReport("ie-box", "source", "reverted", true)}})}}
+	code, out := runOfflineAgainst(t, c, "status")
+	if want := nothing + "\n" + oUnstage + "\nie-box is reverted as the source.\n"; code != 0 || out != want {
+		t.Fatalf("exit %d, output:\n%s\nwant 0:\n%s", code, out, want)
+	}
+	c = &fakeOfflineConsole{gets: []frame{offView("offline-reverting", frame{"never_offline": true, "sealer": "", "next": "finish", "items": items})}}
+	code, out = runOfflineAgainst(t, c, "status")
+	if want := nothing + "\n" + oUnstaged + "\n"; code != 0 || out != want {
+		t.Fatalf("exit %d, output:\n%s\nwant 0:\n%s", code, out, want)
+	}
+	for _, line := range []string{oStarting, oBack, "Item "} {
+		if strings.Contains(out, line) {
+			t.Fatalf("the status of a staged abort says %q:\n%s", line, out)
+		}
+	}
+}
+
 // TestMoveLinesNameRegionsByLabel: surface 25. Labels in every sentence,
 // the request still sends the code.
 func TestMoveLinesNameRegionsByLabel(t *testing.T) {

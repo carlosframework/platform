@@ -110,6 +110,9 @@ var movesCopyIDs = []string{
 	"MV-O179", "MV-O180", "MV-O181", "MV-O182", "MV-O183", "MV-O184", "MV-O185", "MV-O186", "MV-O187", "MV-O188", "MV-O189",
 	"MV-O190", "MV-O191", "MV-O192",
 	"MV-O193",
+	// #339: refused while the instance still serves, and status after an
+	// abort from staging.
+	"MV-O200", "MV-O202", "MV-O203", "MV-O204",
 }
 
 // copyRow is one row of the record. The File cell is the file the sentence is
@@ -1213,6 +1216,7 @@ var movesScanFiles = []string{
 	"internal/host/movesrefusals.go",
 	"internal/console/movesrecovery.go",
 	"internal/console/apiinstancemove_offline.go",
+	"internal/console/apiinstancemove_offline_facts.go",
 	"internal/console/claim_runtime.go",
 	"internal/alerting/alerting.go",
 	"internal/hostops/move_log_writer.go",

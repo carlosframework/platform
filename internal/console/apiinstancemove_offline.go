@@ -572,6 +572,10 @@ func (s *Server) offlineBeginChecks(w http.ResponseWriter, r *http.Request, d of
 		writeRefusal(w, ref)
 		return "", offlineFleet{}, false
 	}
+	if ref := offlineBoxFacts(fleet, host, to); ref != nil {
+		writeRefusal(w, ref)
+		return "", offlineFleet{}, false
+	}
 	return to, fleet, true
 }
 
@@ -939,6 +943,9 @@ func (s *Server) offlineStepFor(ctx context.Context, d offlineDoor, mv *provisio
 			return offlineStep{}, &offlineRefusal{status: http.StatusConflict, msg: "the fleet's edges files could not all be read. try again"}
 		}
 		if ref := s.offlineSelect(ctx, fleet, host, mv.From, mv.To); ref != nil {
+			return offlineStep{}, ref
+		}
+		if ref := offlineBoxFacts(fleet, host, mv.To); ref != nil {
 			return offlineStep{}, ref
 		}
 		if ref := s.offlineStagerPresent(fleet, mv, host); ref != nil {
@@ -1397,7 +1404,11 @@ func (s *Server) offlineViewOf(ctx context.Context, rec *provision.Record) offli
 	for _, r := range ev.reports {
 		v.Reports = append(v.Reports, offlineReportView{OfflineReport: r.OfflineReport, Fresh: offlineFresh(r.OfflineReport, now)})
 	}
-	v.Items = offlineItems(ev, mv)
+	// A move that never went offline (staging, or reverting from it) has
+	// checked nothing of the manifest, so it lists no item as waiting.
+	if !v.NeverOffline {
+		v.Items = offlineItems(ev, mv)
+	}
 	v.Stage = offlineStageOf(ev)
 	for _, r := range ev.byRole(moves.OfflineRoleSource) {
 		for _, p := range r.Retired {
