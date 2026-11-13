@@ -108,7 +108,12 @@ func TestHairpinControlGroupDropIn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(base), "carlos-hairpin") || strings.Contains(string(base), "AF_NETLINK") {
+	// AF_NETLINK is in the fixed unit too since #990 (the edge fence runs
+	// nft on every non-group box); the hairpin's runtime directory is not.
+	if strings.Contains(string(base), "carlos-hairpin") {
 		t.Fatal("group hairpin hardening escaped into fixed unit")
+	}
+	if !strings.Contains(string(base), "\nRestrictAddressFamilies=AF_UNIX AF_NETLINK\n") {
+		t.Fatal("the fixed control unit must allow netlink for the edge fence (#990)")
 	}
 }

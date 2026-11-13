@@ -1,0 +1,11 @@
+table inet carlos_edge_fence {
+	chain output {
+		type filter hook output priority -300; policy accept;
+		socket cgroupv2 level 2 "carlos.slice/carlos-instances.slice" ip daddr 198.51.100.7 tcp dport { 80, 443 } accept
+		socket cgroupv2 level 2 "carlos.slice/carlos-instances.slice" ip daddr 198.51.100.7 meta l4proto 6 reject with tcp reset
+		socket cgroupv2 level 2 "carlos.slice/carlos-instances.slice" ip daddr 198.51.100.7 drop
+		socket cgroupv2 level 2 "carlos.slice/carlos-instances.slice" ip6 daddr 2001:db8::7 tcp dport { 80, 443 } accept
+		socket cgroupv2 level 2 "carlos.slice/carlos-instances.slice" ip6 daddr 2001:db8::7 meta l4proto 6 reject with tcp reset
+		socket cgroupv2 level 2 "carlos.slice/carlos-instances.slice" ip6 daddr 2001:db8::7 drop
+	}
+}

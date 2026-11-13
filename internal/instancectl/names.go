@@ -565,6 +565,9 @@ const RootfsReadyPath = "/ready/rootfs"
 const (
 	BoxAddrsPath      = "/opt/carlos/box-addrs"
 	ProbeBoxAddrsName = "box-addrs"
+	// BoxAddrFenceMark follows an address in box-addrs when the edge fence
+	// exempts it (#990): the probe then expects the edge to answer there.
+	BoxAddrFenceMark = "edge"
 )
 
 // ProbePtsPrivateEnv is the binary probe unit's advertisement that its
@@ -652,7 +655,26 @@ type ProbeReport struct {
 	Ready       bool                  `json:"ready"`
 	Lines       []VerdictLine         `json:"lines"`
 	Nonce       string                `json:"nonce,omitempty"`
+	// EdgeFence is the edge fence's state (#990), added by /ready from the
+	// deny last applied; the probe never sets it. Absent from an older
+	// control service.
+	EdgeFence *EdgeFenceReport `json:"edge_fence,omitempty"`
 }
+
+// EdgeFenceReport is whether instances on this box can call other apps on
+// it through the edge (#990): State is EdgeFenceOn or EdgeFenceOff, and
+// Reason says why when it is off. It reports what root applied, never a
+// routing outcome root did not observe (review round 1, P2).
+type EdgeFenceReport struct {
+	State  string `json:"state"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// The edge fence report's states.
+const (
+	EdgeFenceOn  = "on"
+	EdgeFenceOff = "off"
+)
 
 // BuildHeader carries the control service's version.Build on every /ready
 // answer (#256). The agent compares it with its own: both are meant to be

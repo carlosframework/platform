@@ -479,6 +479,19 @@ func (c *Client) SandboxStatus(ctx context.Context) (execsandbox.State, error) {
 	return state, err
 }
 
+// EdgeFence is the control service's edge fence state (#990), from its
+// /ready answer whether or not the box is ready. Nil, with no error, from
+// a control service too old to report it or one that has applied no deny
+// yet.
+func (c *Client) EdgeFence(ctx context.Context) (*EdgeFenceReport, error) {
+	rep, err := c.readyReport(ctx, "/ready", false)
+	var notReady *NotReadyError
+	if err != nil && !errors.As(err, &notReady) {
+		return nil, err
+	}
+	return rep.EdgeFence, nil
+}
+
 // Egress asks root to re-assert host's egress allow now (#328), after
 // the agent changed the host's registry column. The request names only
 // the host: root reads the addresses from its own source. A 502 carries

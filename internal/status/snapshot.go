@@ -310,6 +310,13 @@ type ExecSandbox struct {
 	Blocked    string       `json:"blocked,omitempty"`
 }
 
+// EdgeFence is root's edge fence report (#990): State is "on" or "off",
+// and Reason says why when it is off.
+type EdgeFence struct {
+	State  string `json:"state"`
+	Reason string `json:"reason,omitempty"`
+}
+
 type RunscStatus struct {
 	Version string `json:"version"`
 	SHA256  string `json:"sha256"`
@@ -322,9 +329,13 @@ type RunscStatus struct {
 // the box, keyed by host. It carries real hostnames, so — like RowLayout
 // above — it is private: BoxMetrics.Layout, never a field on Box itself.
 type LayoutReport struct {
-	ExecSandbox *ExecSandbox         `json:"exec_sandbox,omitempty"`
-	Mode        string               `json:"mode"`
-	Rows        map[string]RowLayout `json:"rows"`
+	ExecSandbox *ExecSandbox `json:"exec_sandbox,omitempty"`
+	// EdgeFence is whether instances here can call other apps on this box
+	// through the edge (#990). Absent when root did not say (an older
+	// control service, or none reachable): unknown.
+	EdgeFence *EdgeFence           `json:"edge_fence,omitempty"`
+	Mode      string               `json:"mode"`
+	Rows      map[string]RowLayout `json:"rows"`
 	// Default is set when Mode is nested by the deployment's default
 	// rather than by a recorded intent (design §8.6, "Nested by
 	// default"); DefaultBlocked is why the default is not in force on a

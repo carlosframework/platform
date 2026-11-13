@@ -604,6 +604,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		eb.Control = ctl
 		egressStatus = ctl
 		armExecSandboxStatus(ctl.SandboxStatus)
+		armEdgeFenceStatus(ctl.EdgeFence)
 		// A grant or revoke the agent converged into the registry reaches
 		// root on the next 2 s beat rather than root's 30 s loop (#328).
 		go egressNudgeLoop(agentCtx, reg, ctl)

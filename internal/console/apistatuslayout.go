@@ -73,6 +73,7 @@ func egressView(h status.HostEgress, ok bool, conflicts map[string]string) *apiE
 // other private reader of status/boxes/ uses), and its rows.
 type apiStatusLayoutBox struct {
 	ExecSandbox *status.ExecSandbox `json:"exec_sandbox,omitempty"`
+	EdgeFence   *status.EdgeFence   `json:"edge_fence,omitempty"`
 	Box         string              `json:"box"`
 	Mode        string              `json:"mode"`
 	// Region and RegionName are the box's placement code and label from
@@ -163,6 +164,7 @@ func (s *Server) handleAPIStatusLayout(w http.ResponseWriter, r *http.Request) {
 		out = append(out, apiStatusLayoutBox{
 			Box:            b.Label,
 			ExecSandbox:    b.Metrics.Layout.ExecSandbox,
+			EdgeFence:      b.Metrics.Layout.EdgeFence,
 			Region:         region,
 			RegionName:     regionName,
 			Mode:           b.Metrics.Layout.Mode,

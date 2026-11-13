@@ -82,7 +82,7 @@ func TestClaimControlUnitInstallers(t *testing.T) {
 					"StateDirectory":          {"carlos-claims"},
 					"StateDirectoryMode":      {"0700"},
 					"ReadWritePaths":          {"/run/carlos-control /run/carlos /var/lib/carlos-claims /var/lib/carlos-release/private /run/systemd/system /data /opt/carlos /etc/systemd/system /sys/fs/cgroup", "-/var/lib/carlos/oci-rootfs"},
-					"RestrictAddressFamilies": {"AF_UNIX AF_INET AF_INET6"},
+					"RestrictAddressFamilies": {"AF_UNIX AF_NETLINK AF_INET AF_INET6"},
 					"ProtectSystem":           {"strict"},
 					"ProtectHome":             {"yes"},
 				} {
@@ -294,7 +294,7 @@ func TestClaimBadUnitSettingsStillRepairSystemUnits(t *testing.T) {
 }
 
 func TestPlan14RootRetryUnitDirectoryScope(t *testing.T) {
-	raw := []byte("[Service]\nReadWritePaths=/run/carlos-control /run/systemd/system\nRestrictAddressFamilies=AF_UNIX\nMemoryMax=64M\n")
+	raw := []byte("[Service]\nReadWritePaths=/run/carlos-control /run/systemd/system\nRestrictAddressFamilies=AF_UNIX AF_NETLINK\nMemoryMax=64M\n")
 	legacy := claimUnitContent(claimControlUnit, raw, claimUnitSettings{enabled: true, data: "/data", opt: "/opt/carlos"})
 	if bytes.Contains(legacy, []byte(rootRetryProjection)) {
 		t.Fatal("no-census unit received E3 write access")

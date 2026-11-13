@@ -318,3 +318,33 @@ func TestStatusLayoutSandbox(t *testing.T) {
 		t.Fatalf("expected one line per box: %s", &out)
 	}
 }
+
+// #990: one line per box saying whether instances there can call another
+// app on the same box by hostname, from the console's JSON.
+func TestStatusLayoutSameBoxCalls(t *testing.T) {
+	var boxes []statusLayoutBox
+	raw := `[{"box":"leo","edge_fence":{"state":"on"},"rows":[]},` +
+		`{"box":"ec2","edge_fence":{"state":"off","reason":"no public address on this box"},"rows":[]},` +
+		`{"box":"held","edge_fence":{"state":"off","reason":"turned off with CARLOS_EDGE_FENCE=off"},"rows":[]},` +
+		`{"box":"old","rows":[]},` +
+		`{"box":"stale","stale":true,"edge_fence":{"state":"on"},"rows":[]}]`
+	if err := json.Unmarshal([]byte(raw), &boxes); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	printStatusLayout(&out, boxes)
+	for _, want := range []string{
+		"leo same-box calls: on\n",
+		"ec2 same-box calls: off (no public address on this box)\n",
+		"held same-box calls: off (turned off with CARLOS_EDGE_FENCE=off)\n",
+		"old same-box calls: unknown\n",
+		"stale same-box calls: unknown (stale report)\n",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing %q:\n%s", want, &out)
+		}
+	}
+	if n := strings.Count(out.String(), "same-box calls:"); n != 5 {
+		t.Fatalf("%d same-box lines, want one per box:\n%s", n, &out)
+	}
+}

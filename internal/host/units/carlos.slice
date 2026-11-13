@@ -10,8 +10,14 @@
 #
 # Percentages so one file fits a t4g.micro and a t4g.medium; 80% leaves what
 # the box's other units (keymail, console, ssm, litestream, journald) use.
+#
+# RefuseManualStop (#990): a stop here propagates to carlos-instances.slice
+# and recreates it, which a refusal on that slice alone does not catch (a
+# propagated stop is not a manual one). See carlos-instances.slice. Stop
+# the edge with `systemctl stop carlos-edge.service`, as before.
 [Unit]
 Description=carlos (edge, activator and every exec-backed instance)
+RefuseManualStop=yes
 
 [Slice]
 MemoryHigh=70%

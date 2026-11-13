@@ -4,7 +4,18 @@
 # walls are the per-host slices the control service sets the tier on. This
 # level exists so the sampler has one root to scan and so an operator can
 # `systemctl status carlos-instances.slice`.
+#
+# RefuseManualStop (#990, the edge fence): the fence's nft rules name this
+# slice by the cgroup id it had when they loaded, so a stop and a fresh
+# start leave them matching nothing. instance-control checks the fence
+# before every start it makes, and that check is what closes the gap; the
+# refusal is defence in depth against a unit started by hand after a
+# slice restart. Shutdown is unaffected. To stop every tenant at once:
+#   systemctl stop 'carlos-instances-*.slice'
+# or, to signal them without stopping the units:
+#   systemctl kill carlos-instances.slice
 [Unit]
 Description=carlos exec-backed instances
+RefuseManualStop=yes
 
 [Slice]

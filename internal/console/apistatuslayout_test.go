@@ -340,7 +340,7 @@ func TestStatusLayoutSandbox(t *testing.T) {
 	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
 		t.Fatal(err)
 	}
-	report := &status.LayoutReport{Mode: "nested", ExecSandbox: &status.ExecSandbox{Configured: "auto", Effective: "gvisor", Runsc: &status.RunscStatus{Version: "release-20261102.0", SHA256: "pin"}, Ready: false, Blocked: "probe-blocked"}, Rows: map[string]status.RowLayout{"demo.example.com": {Layout: "nested", Sandbox: "gvisor"}, "sleep.example.com": {Layout: "nested"}}}
+	report := &status.LayoutReport{Mode: "nested", ExecSandbox: &status.ExecSandbox{Configured: "auto", Effective: "gvisor", Runsc: &status.RunscStatus{Version: "release-20261102.0", SHA256: "pin"}, Ready: false, Blocked: "probe-blocked"}, EdgeFence: &status.EdgeFence{State: "off", Reason: "host claims mode"}, Rows: map[string]status.RowLayout{"demo.example.com": {Layout: "nested", Sandbox: "gvisor"}, "sleep.example.com": {Layout: "nested"}}}
 	seedLayoutBox(t, fx.rel, "fresh", time.Now(), report)
 	seedLayoutBox(t, fx.rel, "old", time.Now(), &status.LayoutReport{Mode: "nested"})
 	seedLayoutBox(t, fx.rel, "stale", time.Now().Add(-time.Hour), report)
@@ -359,13 +359,17 @@ func TestStatusLayoutSandbox(t *testing.T) {
 	}
 	for _, b := range out.Boxes {
 		if b.Box == "old" {
-			if b.ExecSandbox != nil {
+			if b.ExecSandbox != nil || b.EdgeFence != nil {
 				t.Fatal("old box has guessed status")
 			}
 			continue
 		}
 		if b.ExecSandbox == nil || b.ExecSandbox.Ready || b.ExecSandbox.Runsc.SHA256 != "pin" || b.ExecSandbox.Blocked != "probe-blocked" || b.Rows[0].Sandbox != "gvisor" || b.Rows[1].Sandbox != "" || b.Stale != (b.Box == "stale") {
 			t.Fatalf("projection: %+v", b)
+		}
+		// #990: the edge fence report passes through as the box sent it.
+		if b.EdgeFence == nil || b.EdgeFence.State != "off" || b.EdgeFence.Reason != "host claims mode" {
+			t.Fatalf("edge fence projection: %+v", b.EdgeFence)
 		}
 	}
 }

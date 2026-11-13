@@ -187,6 +187,7 @@ func layoutStatusReport(routes []registry.Route) *status.LayoutReport {
 	if pass == nil {
 		report := unmanagedLayoutReport(routes)
 		report.ExecSandbox = execSandboxStatusReport()
+		report.EdgeFence = edgeFenceStatusReport()
 		return report
 	}
 	mode := lastLayoutIntent()
@@ -224,7 +225,7 @@ func layoutStatusReport(routes []registry.Route) *status.LayoutReport {
 			rows[rt.Host] = status.RowLayout{Layout: "external"}
 		}
 	}
-	return &status.LayoutReport{Mode: mode, Rows: rows, Default: def.Applied, DefaultBlocked: def.Blocked, ExecSandbox: execSandboxStatusReport()}
+	return &status.LayoutReport{Mode: mode, Rows: rows, Default: def.Applied, DefaultBlocked: def.Blocked, ExecSandbox: execSandboxStatusReport(), EdgeFence: edgeFenceStatusReport()}
 }
 
 // Copy for a platform alias's row in `carlos status --layout` (#338,

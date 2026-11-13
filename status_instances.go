@@ -188,6 +188,7 @@ const (
 // statusLayoutBox is one box's layout report.
 type statusLayoutBox struct {
 	ExecSandbox *statusExecSandbox `json:"exec_sandbox"`
+	EdgeFence   *statusEdgeFence   `json:"edge_fence"`
 	Box         string             `json:"box"`
 	Mode        string             `json:"mode"`
 	Stale       bool               `json:"stale"`
@@ -312,6 +313,7 @@ func printStatusLayout(w io.Writer, boxes []statusLayoutBox) {
 		fmt.Fprintf(w, "%s  %s  %s  %s  %s  %s  %s  %s\n", l.box, l.region, l.host, l.layout, l.sandbox, l.size, l.egress, reason)
 	}
 	printExecSandboxStatus(w, boxes)
+	printEdgeFenceStatus(w, boxes)
 	// A size cell "in>want" is a new size waiting for a cold start (a
 	// populated slice is not shrunk live, and under host claims no size
 	// changes live). Said once, whatever the number of such rows.
@@ -351,6 +353,33 @@ type statusExecSandbox struct {
 	Runsc      *statusRunsc `json:"runsc"`
 	Ready      bool         `json:"ready"`
 	Blocked    string       `json:"blocked"`
+}
+
+// statusEdgeFence is a box's edge fence report (#990).
+type statusEdgeFence struct {
+	State  string `json:"state"`
+	Reason string `json:"reason"`
+}
+
+// printEdgeFenceStatus says, one line per box, whether instances there can
+// call other apps on the same box by hostname (#990): on, off with why,
+// or unknown.
+func printEdgeFenceStatus(w io.Writer, boxes []statusLayoutBox) {
+	sorted := append([]statusLayoutBox(nil), boxes...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Box < sorted[j].Box })
+	for _, b := range sorted {
+		f := b.EdgeFence
+		switch {
+		case b.Stale:
+			fmt.Fprintf(w, "%s same-box calls: unknown (stale report)\n", b.Box)
+		case f == nil || f.State == "":
+			fmt.Fprintf(w, "%s same-box calls: unknown\n", b.Box)
+		case f.State == "on":
+			fmt.Fprintf(w, "%s same-box calls: on\n", b.Box)
+		default:
+			fmt.Fprintf(w, "%s same-box calls: %s (%s)\n", b.Box, f.State, sandboxWord(f.Reason))
+		}
+	}
 }
 
 type statusRunsc struct {

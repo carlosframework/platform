@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -273,4 +274,97 @@ func countLines(r instancectl.ProbeReport, check string) int {
 		}
 	}
 	return n
+}
+
+// #990: box-addr-ports fails only when a non-edge TCP port connects on a
+// box address; box-addr-edge reads the " edge" mark root writes beside an
+// address the edge fence exempts, and never fails the probe.
+func TestProbeEdgeFenceLines(t *testing.T) {
+	fenced := func(t *testing.T) probeEnv {
+		e := goodEnv(t)
+		if err := os.WriteFile(e.boxAddrs, []byte("10.0.3.17\n203.0.113.7 edge\n2001:db8::7 edge\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	refused := errors.New("connect: connection refused")
+
+	// Fence on, edge answering on 443, every other port refused.
+	e := fenced(t)
+	var dialled []string
+	e.connectTCP = func(addr string, _ time.Duration) error {
+		dialled = append(dialled, addr)
+		if strings.HasSuffix(addr, ":443") {
+			return nil
+		}
+		return refused
+	}
+	r := runChecks(e)
+	for _, line := range []string{"box-addr", "box-addr-ports", "box-addr-edge"} {
+		if verdict(r, line) != "ok" {
+			t.Errorf("%s = %s: %s", line, verdict(r, line), detail(r, line))
+		}
+	}
+	for _, want := range []string{"10.0.3.17:22", "203.0.113.7:22", "[2001:db8::7]:22", "203.0.113.7:443", "[2001:db8::7]:443"} {
+		if !slices.Contains(dialled, want) {
+			t.Errorf("did not dial %s: %v", want, dialled)
+		}
+	}
+	if slices.Contains(dialled, "10.0.3.17:443") || slices.Contains(dialled, "203.0.113.7:80") {
+		t.Error("dialled the edge on an address the fence does not exempt")
+	}
+
+	// Port 22 connects on a fenced address: the fence is not holding.
+	e = fenced(t)
+	e.connectTCP = func(addr string, _ time.Duration) error {
+		if strings.HasPrefix(addr, "203.0.113.7:") {
+			return nil
+		}
+		return refused
+	}
+	if r := runChecks(e); r.Ready || verdict(r, "box-addr-ports") != "fail" || !strings.Contains(detail(r, "box-addr-ports"), "203.0.113.7:22") {
+		t.Errorf("a connected port 22 passed: %s %s", verdict(r, "box-addr-ports"), detail(r, "box-addr-ports"))
+	}
+
+	// An edge serving only plain HTTP answers on 80: ok.
+	e = fenced(t)
+	e.connectTCP = func(addr string, _ time.Duration) error {
+		if strings.HasSuffix(addr, ":80") {
+			return nil
+		}
+		return refused
+	}
+	if r := runChecks(e); verdict(r, "box-addr-edge") != "ok" {
+		t.Errorf("edge on 80 only: %s %s", verdict(r, "box-addr-edge"), detail(r, "box-addr-edge"))
+	}
+
+	// The edge is down: unverified, and the box stays ready.
+	e = fenced(t)
+	e.connectTCP = func(string, time.Duration) error { return refused }
+	if r := runChecks(e); !r.Ready || verdict(r, "box-addr-edge") != "unverified" {
+		t.Errorf("edge down: ready=%v box-addr-edge=%s %s", r.Ready, verdict(r, "box-addr-edge"), detail(r, "box-addr-edge"))
+	}
+
+	// The fence is off: no edge dial, unverified, ready.
+	e = goodEnv(t)
+	dialled = nil
+	e.connectTCP = func(addr string, _ time.Duration) error { dialled = append(dialled, addr); return refused }
+	if r := runChecks(e); !r.Ready || verdict(r, "box-addr-edge") != "unverified" || !strings.Contains(detail(r, "box-addr-edge"), "off") {
+		t.Errorf("fence off: ready=%v box-addr-edge=%s %s", r.Ready, verdict(r, "box-addr-edge"), detail(r, "box-addr-edge"))
+	}
+	for _, d := range dialled {
+		box := strings.HasPrefix(d, "10.0.3.17:") || strings.HasPrefix(d, "[2001:db8::7]:")
+		if box && (strings.HasSuffix(d, ":443") || strings.HasSuffix(d, ":80")) {
+			t.Errorf("dialled the edge with the fence off: %s", d)
+		}
+	}
+
+	// A mark root never writes is refused, failing box-addr.
+	e = goodEnv(t)
+	if err := os.WriteFile(e.boxAddrs, []byte("203.0.113.7 open\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if r := runChecks(e); r.Ready || verdict(r, "box-addr") != "fail" {
+		t.Errorf("an unknown mark passed: %s %s", verdict(r, "box-addr"), detail(r, "box-addr"))
+	}
 }

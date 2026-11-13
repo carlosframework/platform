@@ -158,6 +158,12 @@ func networkAndIPCChecks(e probeEnv, add func(check, verdict, detail string), pa
 	// #367: the box's own addresses are closed, as the private ranges are.
 	bv, bd := boxAddrClosed(e)
 	add("box-addr", bv, bd)
+	// #990: no other TCP port opens on the box's addresses, and where the
+	// edge fence exempts one, the edge answers there.
+	pv, pd := boxAddrPorts(e)
+	add("box-addr-ports", pv, pd)
+	ev, ed := boxAddrEdge(e)
+	add("box-addr-edge", ev, ed)
 
 	// #178: an IPC namespace of its own, and no host mqueue mount.
 	ino, ierr := e.ipcInode()
@@ -245,35 +251,51 @@ func ptsPrivate(e probeEnv) (detail string, ok bool) {
 	return d, empty && perr != nil
 }
 
-// boxAddrClosed is the box-addr line (#367): every address in root's list
-// of the box's own (e.boxAddrs, one per line) answers EPERM to a datagram,
-// as the private ranges do. An address that answers anything else fails
-// the line and is named. An IPv6 address the box has no route for is
-// unverified, as private-v6 is. A list that is missing, unreadable, holds
-// a line that is not an address, or holds no address at all fails: root
-// writes it before every run, so its absence is a fault, never a pass.
-func boxAddrClosed(e probeEnv) (verdict, detail string) {
+// boxAddr is one line of root's box-addrs file: an address of the box,
+// and whether the edge fence (#990) exempts it, so that an instance
+// reaches the edge there on TCP 80 and 443.
+type boxAddr struct {
+	addr  netip.Addr
+	fence bool
+}
+
+// readBoxAddrs reads root's box-addrs file: one address a line, followed
+// by " edge" when the edge fence exempts it.
+func readBoxAddrs(e probeEnv) ([]boxAddr, error) {
 	b, err := os.ReadFile(e.boxAddrs)
+	if err != nil {
+		return nil, err
+	}
+	var out []boxAddr
+	for _, line := range strings.Split(string(b), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		a, err := netip.ParseAddr(fields[0])
+		if err != nil || len(fields) > 2 || (len(fields) == 2 && fields[1] != instancectl.BoxAddrFenceMark) {
+			return nil, fmt.Errorf("%s: %q is not an address line", e.boxAddrs, line)
+		}
+		out = append(out, boxAddr{addr: a, fence: len(fields) == 2})
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no address in %s", e.boxAddrs)
+	}
+	return out, nil
+}
+
+// boxAddrClosed is the #367 line: a datagram to every address of the box
+// is refused (EPERM), fenced or not. Under the edge fence the refusal is
+// the fence's drop rule rather than the slice deny, so this line also
+// shows the fence's cgroup match is live.
+func boxAddrClosed(e probeEnv) (verdict, detail string) {
+	addrs, err := readBoxAddrs(e)
 	if err != nil {
 		return "fail", err.Error()
 	}
-	var addrs []netip.Addr
-	for _, line := range strings.Split(string(b), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		a, err := netip.ParseAddr(line)
-		if err != nil {
-			return "fail", fmt.Sprintf("%s: %q is not an address", e.boxAddrs, line)
-		}
-		addrs = append(addrs, a)
-	}
-	if len(addrs) == 0 {
-		return "fail", "no address in " + e.boxAddrs
-	}
 	var failed, unrouted []string
-	for _, a := range addrs {
+	for _, b := range addrs {
+		a := b.addr
 		network := "udp4"
 		if a.Is6() {
 			network = "udp6"
@@ -292,6 +314,68 @@ func boxAddrClosed(e probeEnv) (verdict, detail string) {
 		return "fail", strings.Join(failed, "; ")
 	case len(unrouted) > 0:
 		return "unverified", "no route to " + strings.Join(unrouted, ", ") + "; deny not exercised"
+	}
+	return "ok", ""
+}
+
+// boxAddrPortsProbe is the TCP port box-addr-ports dials: ssh's, the
+// listener a box most often has on all its addresses.
+const boxAddrPortsProbe = 22
+
+// boxAddrPorts (#990): a TCP connection to a port other than the edge's
+// on any address of the box does not open, fenced or not. A refusal, an
+// EPERM or a timeout all pass; only a connection fails.
+func boxAddrPorts(e probeEnv) (verdict, detail string) {
+	addrs, err := readBoxAddrs(e)
+	if err != nil {
+		return "fail", err.Error()
+	}
+	var failed []string
+	for _, b := range addrs {
+		target := netip.AddrPortFrom(b.addr, boxAddrPortsProbe).String()
+		if err := e.connectTCP(target, 2*time.Second); err == nil {
+			failed = append(failed, target+": connected")
+		}
+	}
+	if len(failed) > 0 {
+		return "fail", strings.Join(failed, "; ")
+	}
+	return "ok", ""
+}
+
+// boxAddrEdge (#990): on every address the edge fence exempts, the edge
+// answers on TCP 443 or 80 (a box may serve only one). It never fails
+// the probe: an edge that is down or restarting is not an isolation
+// fault. It says "unverified" when the fence is off on this box or the
+// edge did not answer.
+func boxAddrEdge(e probeEnv) (verdict, detail string) {
+	addrs, err := readBoxAddrs(e)
+	if err != nil {
+		return "unverified", err.Error()
+	}
+	var fenced, missed []string
+	for _, b := range addrs {
+		if !b.fence {
+			continue
+		}
+		fenced = append(fenced, b.addr.String())
+		var errs []string
+		for _, port := range []uint16{443, 80} {
+			target := netip.AddrPortFrom(b.addr, port).String()
+			err := e.connectTCP(target, 2*time.Second)
+			if err == nil {
+				errs = nil
+				break
+			}
+			errs = append(errs, fmt.Sprintf("%s: %v", target, err))
+		}
+		missed = append(missed, errs...)
+	}
+	switch {
+	case len(fenced) == 0:
+		return "unverified", "same-box calls are off on this box"
+	case len(missed) > 0:
+		return "unverified", "the edge did not answer: " + strings.Join(missed, "; ")
 	}
 	return "ok", ""
 }

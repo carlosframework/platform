@@ -290,7 +290,18 @@ func (s *Server) allowResolvers(ctx context.Context) (refused []string, err erro
 // (the last deny stands) and returns the error. What it applied is
 // remembered in lastDeny, for denyLoop. denyMu runs one call at a time, so
 // an older read can never be applied over a newer one.
+//
+// The edge fence (#990, edgefence.go) may exempt the box's global
+// addresses from the deny, and only after its table reads back as loaded
+// for exactly those addresses; every failure leaves the deny whole.
 func (s *Server) denyLocalAddrs(ctx context.Context) error {
+	return s.denyLocalAddrsWith(ctx, false)
+}
+
+// denyLocalAddrsWith is denyLocalAddrs; refresh is denyLoop's tick, which
+// re-checks the fence but does not set an unchanged deny again (setting
+// it re-attaches the slice's address filters under every instance).
+func (s *Server) denyLocalAddrsWith(ctx context.Context, refresh bool) error {
 	ctx, unlock, lockErr := hairpinLocked(ctx)
 	if lockErr != nil {
 		return lockErr
@@ -298,15 +309,42 @@ func (s *Server) denyLocalAddrs(ctx context.Context) error {
 	defer unlock()
 	s.denyMu.Lock()
 	defer s.denyMu.Unlock()
+	return s.denyLocalAddrsLocked(ctx, refresh)
+}
+
+// denyLocalAddrsLocked is denyLocalAddrsWith under denyMu (and the hairpin
+// lock, where there is one).
+func (s *Server) denyLocalAddrsLocked(ctx context.Context, refresh bool) error {
 	local, err := s.localPrefixes()
 	if err != nil {
-		return fmt.Errorf("this box's addresses: %v; the last deny stands", err)
+		// #990: the last deny stands, but if it exempts addresses for the
+		// edge fence, that fence is checked from what was remembered:
+		// reloaded, or the whole deny rebuilt (review round 1, P1).
+		whole, fenceErr := s.fenceWithoutAddresses(ctx)
+		if whole {
+			return errors.Join(fmt.Errorf("this box's addresses: %v; the whole box-address deny applies", err), fenceErr)
+		}
+		return errors.Join(fmt.Errorf("this box's addresses: %v; the last deny stands", err), fenceErr)
 	}
 	local, hairpinErr := s.hairpinDeny(ctx, local)
 	if hairpinErr != nil {
 		return hairpinErr
 	}
-	return s.applyLocalDeny(ctx, local, false)
+	deny, exempt, reason := s.edgeFenceDeny(ctx, local)
+	if refresh {
+		s.mu.Lock()
+		unchanged := slices.Equal(denySet(deny), s.lastDeny)
+		s.mu.Unlock()
+		if unchanged {
+			s.recordFence(exempt, reason)
+			return nil
+		}
+	}
+	if err := s.applyLocalDeny(ctx, deny, false); err != nil {
+		return err
+	}
+	s.recordFence(exempt, reason)
+	return nil
 }
 
 // The caller holds denyMu. A failed hairpin readback forces a full deny even
@@ -394,15 +432,29 @@ func (s *Server) denyLoopWith(ctx context.Context, ticks <-chan time.Time, done 
 		case <-ticks:
 		}
 		local, err := s.localPrefixes()
+		if err != nil {
+			// #990: an exempting fence is still checked when the addresses
+			// cannot be read (fenceWithoutAddresses).
+			s.mu.Lock()
+			fence := len(s.fenceAddrs) > 0
+			s.mu.Unlock()
+			if fence {
+				err = s.denyLocalAddrsWith(ctx, true)
+			}
+		}
 		logErr(err)
 		if err == nil {
 			s.mu.Lock()
 			previous := slices.Clone(s.lastDeny)
 			unchanged := slices.Equal(denySet(local), previous)
 			active := s.hairpinActive
+			// #990: while the edge fence exempts, every tick re-reads it,
+			// addresses changed or not; while it is off after a failure,
+			// every tick tries it again.
+			fence := len(s.fenceAddrs) > 0 || s.fenceRetry
 			s.mu.Unlock()
-			if !unchanged || active {
-				err := s.denyLocalAddrs(ctx)
+			if !unchanged || active || fence {
+				err := s.denyLocalAddrsWith(ctx, fence)
 				logErr(err)
 				if err == nil {
 					s.mu.Lock()
@@ -453,7 +505,8 @@ func probeBoxAddrs(local []netip.Prefix) []netip.Addr {
 }
 
 // writeProbeBoxAddrs writes probeBoxAddrs of the box's addresses to
-// dir/ProbeBoxAddrsName, one address a line, 0644, through a temp file
+// dir/ProbeBoxAddrsName, one address a line, followed by " edge" where
+// the edge fence exempts it (#990), 0644, through a temp file
 // renamed into place (root's file; the probe binds it read-only). When
 // the addresses cannot be read it writes nothing and returns the error.
 func (s *Server) writeProbeBoxAddrs(dir string) error {
@@ -461,9 +514,14 @@ func (s *Server) writeProbeBoxAddrs(dir string) error {
 	if err != nil {
 		return fmt.Errorf("this box's addresses: %w", err)
 	}
+	fenced := s.EdgeFence().Addresses
 	var b strings.Builder
 	for _, a := range probeBoxAddrs(local) {
-		b.WriteString(a.String() + "\n")
+		b.WriteString(a.String())
+		if slices.Contains(fenced, a) {
+			b.WriteString(" " + BoxAddrFenceMark)
+		}
+		b.WriteString("\n")
 	}
 	return writeFileExcl(filepath.Join(dir, ProbeBoxAddrsName), []byte(b.String()), 0o644)
 }

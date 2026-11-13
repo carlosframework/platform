@@ -52,6 +52,12 @@ PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
-RestrictAddressFamilies=AF_UNIX
+# AF_NETLINK is nft's (#990, the edge fence): this service loads and reads
+# back the carlos_edge_fence table before it lets an instance reach the
+# edge on the box's own address. Without it nft fails and the whole #367
+# deny stays. The group drop-in (60-hairpin.conf) already adds it on group
+# boxes. nft's modules (nft_socket, nft_reject_inet) autoload despite
+# ProtectKernelModules=: the kernel's helper loads them outside this unit.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
 MemoryDenyWriteExecute=yes
 MemoryMax=64M

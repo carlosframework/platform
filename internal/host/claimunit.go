@@ -184,7 +184,9 @@ func claimUnitContent(name string, content []byte, cfg claimUnitSettings) []byte
 	}
 	content = bytes.Replace(content, []byte("[Service]\n"), []byte("[Service]\nStateDirectory=carlos-claims\nStateDirectoryMode=0700\n"), 1)
 	content = bytes.Replace(content, []byte("ReadWritePaths=/run/carlos-control /run/systemd/system\n"), []byte("ReadWritePaths="+strings.Join(roots, " ")+"\n"), 1)
-	content = bytes.Replace(content, []byte("RestrictAddressFamilies=AF_UNIX\n"), []byte("RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n"), 1)
+	// The base unit's families carry AF_NETLINK for the edge fence (#990);
+	// claim mode keeps it (the fence is off in claim mode) and adds IP.
+	content = bytes.Replace(content, []byte("RestrictAddressFamilies=AF_UNIX AF_NETLINK\n"), []byte("RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6\n"), 1)
 	// Claim mode adds the root journal service, the offline legacy migration
 	// (up to 16 MiB of decoded, validated and re-marshalled rows) and the AWS
 	// fence pass to this process. 64M leaves no headroom over the Go runtime

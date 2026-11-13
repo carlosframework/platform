@@ -27,6 +27,7 @@ import (
 	"github.com/carlosframework/platform/internal/controlsock"
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/demobuild"
+	"github.com/carlosframework/platform/internal/edgefence"
 	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -140,6 +141,12 @@ type Server struct {
 	// inside it is never opened (#126). Production reads procfs
 	// (localPrefixes); nil closes every resolver.
 	LocalAddrs func() ([]netip.Prefix, error)
+	// NFT runs nft for the edge fence (#990); nil never loads it and keeps
+	// the full #367 deny (tests of other verbs, the hairpin reset server).
+	NFT edgefence.Runner
+	// EdgeFenceOff is host.env's CARLOS_EDGE_FENCE=off: the full deny,
+	// whatever the box's addresses.
+	EdgeFenceOff bool
 	// DenyEvery is denyLoop's cadence: how often the box's addresses are
 	// re-read for a change, so a new one is denied to every nested unit
 	// (#367; 10 s in production). Zero runs no loop.
@@ -235,6 +242,15 @@ type Server struct {
 	lastDeny      []netip.Prefix
 	hairpinActive bool
 	hairpinWatch  groupHairpinWatch
+	// fenceAddrs is what the deny denyLocalAddrs last applied exempts for
+	// the edge fence (#990, edgefence.go), sorted; empty when the deny is
+	// whole. fenceReason says why it is whole. denyApplied is whether any
+	// deny has been applied since this service started (guardStarts
+	// refuses starts until one has).
+	fenceAddrs  []netip.Addr
+	fenceReason string
+	fenceRetry  bool
+	denyApplied bool
 	// denyMu runs one denyLocalAddrs at a time (RunProbe's and denyLoop's),
 	// so an older read of the addresses is never applied over a newer one.
 	denyMu sync.Mutex
@@ -345,6 +361,8 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 		ResolvConf:        "/etc/resolv.conf",
 		ResolvedConf:      ResolvedConf,
 		LocalAddrs:        func() ([]netip.Prefix, error) { return localPrefixes(fibTriePath, ifInet6Path) },
+		NFT:               edgefence.Exec,
+		EdgeFenceOff:      os.Getenv(EdgeFenceEnv) == "off",
 		DenyEvery:         10 * time.Second,
 		DataRoot:          "/data/instances",
 		Statfs:            statfsBytes,
@@ -353,7 +371,11 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 		ExeCurrent:        installedBinaryCurrent,
 		Egress:            egress,
 	}
+	// #990: every start this service asks for checks the edge fence first
+	// (guardStarts, edgefence.go).
+	s.Systemctl = s.guardStarts(s.Systemctl)
 	s.bindSandboxEgress()
+	s.bindEgressFence()
 	ln, activated, err := activatedListener()
 	if err != nil {
 		log.Fatalf("instance-control: %v", err)
@@ -370,6 +392,13 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 	defer cancel()
 	if err := s.resumeGroupHairpin(ctx); err != nil {
 		log.Fatal(err)
+	}
+	// #990: the deny is a runtime drop-in that outlives this process, and
+	// may exempt an address whose fence an nft flush removed while it was
+	// down. Check the fence, or put the whole deny back, before serving.
+	// On a failure starts are refused (guardStarts) until a deny applies.
+	if err := s.denyLocalAddrs(ctx); err != nil {
+		log.Printf("instance-control: box-address deny at start: %v", err)
 	}
 	s.InspectMountpoints(ctx)
 	firstProbe := make(chan struct{})
@@ -1411,6 +1440,7 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(BuildHeader, s.Build)
 	}
 	rep, ready := s.Ready()
+	rep.EdgeFence = s.edgeFenceReport()
 	if ready {
 		writeJSON(w, http.StatusOK, rep)
 		return
