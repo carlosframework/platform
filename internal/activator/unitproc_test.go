@@ -28,6 +28,8 @@ type fakeControl struct {
 	inv      string
 	seed     instancectl.SeedResponse
 	startErr error
+	// startMaxes is the memory_max of every Start, in order.
+	startMaxes []int64
 	// stopGenErr is what fakeGenControl.StopGen answers.
 	stopGenErr error
 	// stopRootfsErr, when set, is what StopRootfs answers for every unit;
@@ -66,6 +68,9 @@ type fakeControl struct {
 func (f *fakeControl) rec(s string) { f.mu.Lock(); f.calls = append(f.calls, s); f.mu.Unlock() }
 func (f *fakeControl) Start(_ context.Context, host string, role instancectl.Role, max int64) (instancectl.StartResponse, error) {
 	f.rec("start " + host + " " + string(role))
+	f.mu.Lock()
+	f.startMaxes = append(f.startMaxes, max)
+	f.mu.Unlock()
 	if f.onStart != nil {
 		f.onStart()
 	}

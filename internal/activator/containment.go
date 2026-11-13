@@ -363,25 +363,25 @@ func (b *ExecBackend) startRole(ctx context.Context, rt registry.Route, role ins
 	if b.Cfg.HostWrites.Enabled {
 		return instancectl.StartResponse{}, ErrClaimIsolationUnavailable
 	}
+	// Zero is the live tier. A caller that read it already (spawnUnitFrom,
+	// whose launch file's GOMEMLIMIT follows it) passes what it read, so
+	// root is asked for that limit, not a second read of the live build.
+	if tier == (cgroup.Limit{}) {
+		tier = b.tier(rt)
+	}
 	if gen == 0 {
 		if exe == nil {
-			return b.Control.Start(ctx, rt.Host, role, b.tier(rt).MemoryMax)
+			return b.Control.Start(ctx, rt.Host, role, tier.MemoryMax)
 		}
 		xc, err := b.stagedExeControl()
 		if err != nil {
 			return instancectl.StartResponse{}, fmt.Errorf("%s: not started on %s: %w", rt.Host, exe.Version, err)
-		}
-		if tier == (cgroup.Limit{}) {
-			tier = b.tier(rt)
 		}
 		return xc.StartExe(ctx, rt.Host, role, tier.MemoryMax, *exe)
 	}
 	gc, err := b.genControl()
 	if err != nil {
 		return instancectl.StartResponse{}, err
-	}
-	if tier == (cgroup.Limit{}) {
-		tier = b.tier(rt)
 	}
 	if exe != nil {
 		// The staged artifact's own tier, not the live link's.

@@ -464,16 +464,16 @@ func TestTiers(t *testing.T) {
 
 // TestSizeTableIsTheSpecsBytes pins the size table to spec §5.1's numbers,
 // byte for byte: each row's MemoryMax, the memory.high HighOf derives from
-// it, its shares, and what SharesOf and SizeOf answer for its limit.
+// it, the GOMEMLIMIT default GoMemLimitOf derives (#991), its shares, and what SharesOf and SizeOf answer for its limit.
 func TestSizeTableIsTheSpecsBytes(t *testing.T) {
 	want := map[string]struct {
-		max, high int64
-		sh        Shares
+		max, high, gomem int64
+		sh               Shares
 	}{
-		"small":    {268435456, 241591905, Shares{CPUWeight: 50, CPUQuotaPercent: 50, IOWeight: 50}},
-		"standard": {536870912, 483183819, Shares{CPUWeight: 100, CPUQuotaPercent: 100, IOWeight: 100}},
-		"large":    {1073741824, 966367638, Shares{CPUWeight: 100, CPUQuotaPercent: 200, IOWeight: 100}},
-		"xlarge":   {2147483648, 1932735276, Shares{CPUWeight: 200, CPUQuotaPercent: 400, IOWeight: 200}},
+		"small":    {268435456, 241591905, 214748360, Shares{CPUWeight: 50, CPUQuotaPercent: 50, IOWeight: 50}},
+		"standard": {536870912, 483183819, 429496728, Shares{CPUWeight: 100, CPUQuotaPercent: 100, IOWeight: 100}},
+		"large":    {1073741824, 966367638, 858993456, Shares{CPUWeight: 100, CPUQuotaPercent: 200, IOWeight: 100}},
+		"xlarge":   {2147483648, 1932735276, 1717986912, Shares{CPUWeight: 200, CPUQuotaPercent: 400, IOWeight: 200}},
 	}
 	order := []string{"small", "standard", "large", "xlarge"}
 	if len(Sizes) != len(order) {
@@ -490,6 +490,12 @@ func TestSizeTableIsTheSpecsBytes(t *testing.T) {
 		}
 		if got := HighOf(row.Limit.MemoryMax); got != w.high {
 			t.Errorf("%s: HighOf = %d, want %d", row.Name, got, w.high)
+		}
+		if got := GoMemLimitOf(row.Limit.MemoryMax); got != w.gomem {
+			t.Errorf("%s: GoMemLimitOf = %d, want %d", row.Name, got, w.gomem)
+		}
+		if gomem := GoMemLimitOf(row.Limit.MemoryMax); gomem >= w.high {
+			t.Errorf("%s: GoMemLimitOf = %d is not below memory.high %d", row.Name, gomem, w.high)
 		}
 		if row.Shares != w.sh {
 			t.Errorf("%s: Shares = %+v, want %+v", row.Name, row.Shares, w.sh)
@@ -635,5 +641,43 @@ func TestLeftoverAfterAnUnreadableSweep(t *testing.T) {
 	}
 	if !retained.Leftover("new.example.com") {
 		t.Error("a retaining setup reported a host as known clean")
+	}
+}
+
+// Capped answers from the memory.max a start's cgroup holds: true only
+// when it reads back as the limit asked for (#991).
+func TestCappedReadsBackMemoryMax(t *testing.T) {
+	root := t.TempDir()
+	m := &Manager{root: root}
+	host := "h.example.com"
+	small := Limit{MemoryMax: 256 << 20}
+	if m.Capped(host, "", small) {
+		t.Error("no cgroup: capped")
+	}
+	dir := filepath.Join(root, ExecName(host))
+	if err := os.MkdirAll(filepath.Join(dir, GenChild(3)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "memory.max"), []byte("268435456\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !m.Capped(host, "", small) {
+		t.Error("memory.max at the limit: not capped")
+	}
+	if m.Capped(host, "", Limit{MemoryMax: 512 << 20}) || m.Capped(host, "", Limit{}) {
+		t.Error("another or a zero limit: capped")
+	}
+	if m.Capped(host, GenChild(3), small) || m.Capped(host, "../x", small) {
+		t.Error("a child with no memory.max, or a bad child name: capped")
+	}
+	if err := os.WriteFile(filepath.Join(dir, GenChild(3), "memory.max"), []byte("max\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if m.Capped(host, GenChild(3), small) {
+		t.Error("memory.max = max: capped")
+	}
+	var none *Manager
+	if none.Capped(host, "", small) {
+		t.Error("nil manager: capped")
 	}
 }

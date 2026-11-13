@@ -2597,6 +2597,16 @@ func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, soc
 	// both are live for exec-backed instances, and converging them is deferred
 	// (spec §10.3).
 	childVars := b.agentOwnedVars(rt, controlSocket, fileEnv, ctl != nil)
+	// The limit this spawn's cgroup takes, read once (b.tier reads the live
+	// build's manifest) and handed to the spawn below. GOMEMLIMIT follows
+	// it only when the cap was applied (#991): build runs after the cgroup
+	// manager has written the limits, and Capped reads back the child's
+	// memory.max. No delegation, a cgroup that could not be made, or a
+	// memory.max write that failed leaves the child uncapped, with no
+	// default.
+	if tier == (cgroup.Limit{}) {
+		tier = b.tier(rt)
+	}
 	// Record the build we're about to exec — read the symlink immediately before
 	// the start so it names the version the kernel will resolve. Reading it here,
 	// rather than back in wake() after the health wait, closes a real window: a
@@ -2682,7 +2692,11 @@ func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, soc
 			argv = b.statelessArgv(rt, bin, sock)
 		}
 		cmd := exec.Command(argv[0], argv[1:]...)
-		cmd.Env = childEnv(childVars)
+		vars := childVars
+		if b.Cgroups.Capped(host, child, tier) {
+			vars = withGoMemLimit(childVars, fileEnv, tier)
+		}
+		cmd.Env = childEnv(vars)
 		// The child logs through the agent's own stderr/stdout (journald
 		// under systemd); there's no per-instance unit to own a log stream
 		// anymore. With Logs set the same bytes are ALSO teed line-wise
@@ -2889,6 +2903,17 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 		return nil, "", err
 	}
 	childVars := b.agentOwnedVars(rt, sock+".control", fileEnv, ctl != nil)
+	// The limit root is asked to start the unit at (startRole), read once
+	// and handed to it below, so GOMEMLIMIT is derived from the memory.max
+	// the unit runs under (#991). Under gVisor root supplies its own fixed
+	// value and drops any the launch file carries (instance-exec's
+	// gvisorLauncher), so none is written.
+	if tier == (cgroup.Limit{}) {
+		tier = b.tier(rt)
+	}
+	if b.SandboxEffective != execsandbox.EffectiveGVisor {
+		childVars = withGoMemLimit(childVars, fileEnv, tier)
+	}
 	argv := []string{b.liveLink(rt.Host), "--socket", sock, "--db", p.dbPath}
 	if rt.Stateless {
 		argv = b.statelessArgv(rt, b.liveLink(rt.Host), sock)
@@ -2992,11 +3017,7 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 		// families gone before this failed wake releases its lease.
 		return fail(markLegacyStartUncertain(markStartUncertain(fmt.Errorf("%s: %w", rt.Host, exitedUnobserved{unit: inv.Unit}))))
 	}
-	started := tier
-	if started == (cgroup.Limit{}) {
-		started = b.tier(rt)
-	}
-	log.Printf("activator: %s: started %s memory.max=%d (%s)", rt.Host, inv.Unit, started.MemoryMax, steps.String())
+	log.Printf("activator: %s: started %s memory.max=%d (%s)", rt.Host, inv.Unit, tier.MemoryMax, steps.String())
 	up, err := b.newUnitProcFor(rt, instancectl.RoleRun, gen, p, inv, ctl, logs)
 	if err != nil {
 		// Root has started the unit by now, so the build may have run.
@@ -3326,6 +3347,12 @@ func (b *ExecBackend) instanceEnvParts(rt registry.Route) (cfgEnv, ownEnv map[st
 // is computed over exactly this env, so a target compares what would run,
 // not a reconstruction of it. The values are raw: the caller HMACs them
 // and must never log or return them.
+//
+// One spawn-time default is left out on purpose: GOMEMLIMIT
+// (withGoMemLimit, #991). It follows the size and the box's cgroup, not
+// the instance's layers, and an app-set value is in fileEnv and so here
+// already; pinning the default would refuse every move between a box that
+// sets it and one whose agent predates it.
 func (b *ExecBackend) LaunchEnvironment(rt registry.Route) (map[string]string, []string, error) {
 	env, _, shadowed, err := b.LaunchLayers(rt)
 	return env, shadowed, err

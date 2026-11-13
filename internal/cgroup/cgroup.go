@@ -160,6 +160,12 @@ func MaxLimit(a, b Limit) Limit {
 // same number.
 func HighOf(max int64) int64 { return max / 10 * 9 }
 
+// GoMemLimitOf is the GOMEMLIMIT a Go process gets by default under a
+// memory.max of max (#991): 80 percent, in bytes, computed as HighOf is.
+// It sits below memory.high (HighOf, 90 percent), so the runtime's
+// collector works hard before the kernel starts throttling the cgroup.
+func GoMemLimitOf(max int64) int64 { return max / 10 * 8 }
+
 // ExecOOMScoreAdj is written to every exec child's /proc/<pid>/oom_score_adj
 // right after it starts. The kernel's OOM killer — the memcg one that fires
 // when carlos-edge.service's own MemoryMax is hit included — scores per
@@ -441,6 +447,26 @@ var placeStart = func(m *Manager, dir string, cmd *exec.Cmd, before func() error
 // hostDir is the per-host cgroup: instance, sidecar and seed all share it —
 // a seed's first-boot cost and a sidecar's load ARE that instance's work.
 func (m *Manager) hostDir(host string) string { return filepath.Join(m.root, ExecName(host)) }
+
+// Capped reports whether host's cgroup (child "" for the host's own, else
+// that child) holds memory.max at limit.MemoryMax now: what a start's build
+// can ask, since every start calls build after its limits are written, to
+// learn whether the cap it asked for was applied (#991). A flat start that
+// could not make its cgroup (a plain start) or whose memory.max write
+// failed runs uncapped, and answers false, as do a nil manager, a zero
+// limit and an unreadable file. It reads; it never writes or changes a
+// start.
+func (m *Manager) Capped(host, child string, limit Limit) bool {
+	if m == nil || limit.MemoryMax <= 0 || (child != "" && !isChildName(child)) {
+		return false
+	}
+	raw, err := os.ReadFile(filepath.Join(m.hostDir(host), child, "memory.max"))
+	if err != nil {
+		return false
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+	return err == nil && n == limit.MemoryMax
+}
 
 // Start runs build() and starts the result inside host's cgroup, with
 // limit applied to that cgroup first (memory-pressure spec §2.3). Nil-safe:
