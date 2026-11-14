@@ -935,6 +935,7 @@ func (r *landRun) config(ctx context.Context) {
 		r.landWait("config", "the config file does not hold the rendered bytes")
 		return
 	}
+	// Root ack key: a door box writes under fleets/<fleet>/ (configAckStore, #966); moves refuse fleet routes.
 	body, _, err := r.s.Get(ctx, appconfig.ConfigAckKey(cfg.Box, r.host))
 	if err != nil {
 		r.landWaitErr("config", "the config ack could not be read", err)

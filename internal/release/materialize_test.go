@@ -3,7 +3,9 @@ package release
 import (
 	"context"
 	"crypto/ed25519"
+	"errors"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -253,5 +255,43 @@ func TestMaterializeHostKeepsTheGenericReasonForABinaryApp(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), StaticHeadUnderInstance) {
 		t.Errorf("error %q blames a static head on an app that has only ever shipped binaries", err)
+	}
+}
+
+// TestMaterializeHostTypesARelayedInstall (#1061, Fable final P2-1): a box
+// that never ran a build of the app has no live link, and when its pass
+// cannot write the version store it relays the stage to root. That absent
+// link is ErrInstallRelayed, an install under way, not a failed install.
+// Without a relay wired the same absence keeps its untyped reason.
+func TestMaterializeHostTypesARelayedInstall(t *testing.T) {
+	if os.Geteuid() == 0 || runtime.GOOS == "windows" {
+		t.Skip("requires Unix directory permissions enforced for a non-root user")
+	}
+	env := newMatFixture(t)
+	ctx := context.Background()
+	shipRelease(t, env.store, "bab", "matapp", "abc1234", adoptPlatform, []byte("fresh box build"))
+	if err := Promote(ctx, env.store, env.priv, "bab", "matapp", "canary/dev", "abc1234"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	addRoute(t, env.reg, "mat.test", "matapp", "canary/dev", false)
+	addRoute(t, env.reg, "other.test", "matapp", "canary/dev", false)
+	t.Cleanup(func() { os.Chmod(env.optDir, 0o755) })
+	if err := os.Chmod(env.optDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+
+	var relays []string
+	relay := OnStageBlocked(func(h, _ string, _ error) { relays = append(relays, h) })
+	err := MaterializeHost(ctx, env.reg, env.store, env.pub, env.optDir, env.dataDir, "mat.test", relay)
+	if !errors.Is(err, ErrInstallRelayed) {
+		t.Fatalf("MaterializeHost = %v, want ErrInstallRelayed", err)
+	}
+	if len(relays) != 1 || relays[0] != "mat.test" {
+		t.Fatalf("relays = %v, want the caller's callback still called once for mat.test", relays)
+	}
+
+	err = MaterializeHost(ctx, env.reg, env.store, env.pub, env.optDir, env.dataDir, "mat.test")
+	if err == nil || errors.Is(err, ErrInstallRelayed) {
+		t.Fatalf("MaterializeHost with no relay = %v, want an untyped failure", err)
 	}
 }

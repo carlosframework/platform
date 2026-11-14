@@ -19,6 +19,9 @@ import (
 func copiesWorld(t *testing.T) (*consoleFixture, string) {
 	t.Helper()
 	fx, token, _ := fleetBoxWorld(t, "copies", "pi-1", "pi-2")
+	// These tests drive placement passes themselves; the copies door's
+	// kick (#1061) is on only where a test turns it back on.
+	fx.srv.replicaKickOff = true
 	// The record label floor, above the replicas floor: a create on this
 	// two-box fleet is labelled, not refused (D1).
 	fx.srv.consoleBuild = release.FleetRecordLabelFloor

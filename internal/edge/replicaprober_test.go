@@ -1012,3 +1012,83 @@ func TestReplicaProbeRevisionChangeKeepsServing(t *testing.T) {
 		t.Fatalf("both copies must keep serving: %d, %d", hits[0].Load(), hits[1].Load())
 	}
 }
+
+// A copy that has never passed its health check is starting, not failed
+// (#1061): a join reads starting through its install and app boot. Once it
+// has risen, two failures read failed as before, and a copy that has not
+// risen within replicaStartingCap of its job's start reads failed too.
+func TestReplicaProbeNeverRisenReadsStarting(t *testing.T) {
+	probe := func(rt registry.Route, healthy *atomic.Bool) replicaProbeFunc {
+		return func(context.Context, string, string) (replicas.Copy, error) {
+			if !healthy.Load() {
+				return replicas.Copy{}, fmt.Errorf("%s", replicaFailed)
+			}
+			return replicaTestCopy(rt, "box-00"), nil
+		}
+	}
+	state := func(p *replicaProber, rt registry.Route) (string, string) {
+		c := p.Snapshot(rt.Host).Copies[0]
+		return c.State, c.Reason
+	}
+	t.Run("never risen", func(t *testing.T) {
+		clock := newReplicaTestClock()
+		hub, rt := replicaHubFixture(t, 1)
+		var healthy atomic.Bool
+		p := newReplicaProber(hub, probe(rt, &healthy), clock)
+		t.Cleanup(p.Stop)
+		p.Sync([]registry.Route{rt})
+		replicaSettled(t, clock, 1)
+		for n := 2; n <= 5; n++ {
+			clock.advance(time.Second)
+			replicaSettled(t, clock, n)
+		}
+		if s, r := state(p, rt); s != "starting" || r != replicaWaiting {
+			t.Fatalf("never-risen copy after 5 failures = %q %q, want starting %q", s, r, replicaWaiting)
+		}
+		if len(p.Live(rt.Host)) != 0 {
+			t.Fatal("a starting copy is live")
+		}
+	})
+	t.Run("risen then failing", func(t *testing.T) {
+		clock := newReplicaTestClock()
+		hub, rt := replicaHubFixture(t, 1)
+		var healthy atomic.Bool
+		healthy.Store(true)
+		p := newReplicaProber(hub, probe(rt, &healthy), clock)
+		t.Cleanup(p.Stop)
+		p.Sync([]registry.Route{rt})
+		replicaSettled(t, clock, 1)
+		clock.advance(time.Second)
+		replicaSettled(t, clock, 2)
+		if s, _ := state(p, rt); s != "running" {
+			t.Fatalf("after two passes = %q, want running", s)
+		}
+		healthy.Store(false)
+		clock.advance(time.Second)
+		replicaSettled(t, clock, 3)
+		clock.advance(time.Second)
+		replicaSettled(t, clock, 4)
+		if s, r := state(p, rt); s != "failed" || r != replicaFailed {
+			t.Fatalf("risen copy after 2 failures = %q %q, want failed %q", s, r, replicaFailed)
+		}
+	})
+	t.Run("past the cap", func(t *testing.T) {
+		clock := newReplicaTestClock()
+		hub, rt := replicaHubFixture(t, 1)
+		var healthy atomic.Bool
+		p := newReplicaProber(hub, probe(rt, &healthy), clock)
+		t.Cleanup(p.Stop)
+		p.Sync([]registry.Route{rt})
+		replicaSettled(t, clock, 1)
+		clock.advance(replicaStartingCap - time.Second)
+		replicaSettled(t, clock, 2)
+		if s, _ := state(p, rt); s != "starting" {
+			t.Fatalf("inside the cap = %q, want starting", s)
+		}
+		clock.advance(time.Second)
+		replicaSettled(t, clock, 3)
+		if s, r := state(p, rt); s != "failed" || r != replicaFailed {
+			t.Fatalf("never risen at the cap = %q %q, want failed %q", s, r, replicaFailed)
+		}
+	})
+}

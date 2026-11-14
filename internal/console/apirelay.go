@@ -364,11 +364,7 @@ func (s *Server) relayReply(ctx context.Context, acct *Account, app string, rec 
 	// every status call).
 	var acks []appconfig.ConfigAck
 	if rec.Enabled && len(routes) > 0 {
-		hosts := make(map[string]bool, len(routes))
-		for _, rt := range routes {
-			hosts[rt.Host] = true
-		}
-		acks, err = s.relayConfigAcks(ctx, hosts)
+		acks, err = s.relayConfigAcks(ctx, acct.Sqid, app, s.relayAckHosts(acct.Sqid, app, routes))
 		if err != nil {
 			return apiRelayReply{}, err
 		}

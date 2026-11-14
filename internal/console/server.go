@@ -1461,6 +1461,21 @@ type Server struct {
 	// linkFirstSyncs counts the poll's background first syncs
 	// (firstLinkSync), so a test can wait for them.
 	linkFirstSyncs sync.WaitGroup
+	// replicaKicks counts the copies door's background placement kick
+	// runs (kickReplicaPlacement), so a test can wait for them.
+	// replicaKickFleets, under replicaKickMu, is each fleet's run in
+	// flight and whether it owes a rerun.
+	replicaKicks      sync.WaitGroup
+	replicaKickMu     sync.Mutex
+	replicaKickFleets map[string]*replicaKickState
+	// replicaKickHook, when non-nil, is called when a fleet's kick run
+	// starts ("start"), when a run holds the fleet lock and has cleared
+	// its dirty mark, just before it reads its view ("view"), and when it
+	// has reconciled ("reconcile"). Tests only.
+	replicaKickHook func(fleet, stage string)
+	// replicaKickOff, when set, stops the copies door's placement kick.
+	// Tests only: worlds that drive placement passes themselves.
+	replicaKickOff bool
 	// linkPublishHook, when non-nil, is called at each stage of a publish
 	// (apilinks.go). Tests only: the barrier between the apps row and the
 	// forward row.

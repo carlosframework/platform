@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"slices"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
@@ -428,6 +430,137 @@ func (s *Server) reconcileReplicaFleet(ctx context.Context, fleet string, v flee
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// replicaKickTimeout bounds one copies-door placement kick run: the fleet
+// lock wait, the fleet view read and the assignment writes. A run that
+// cannot take the fleet lock in time gives up; the next pass places.
+const replicaKickTimeout = 2 * time.Minute
+
+// replicaKickRetry is how often a kick run retries a busy fleet lock.
+const replicaKickRetry = 100 * time.Millisecond
+
+// replicaKickState is one fleet's kick: at most one run in flight (the
+// state exists only while it is), and at most one rerun owed by kicks that
+// arrived after the run read its view.
+type replicaKickState struct {
+	dirty bool
+}
+
+// kickReplicaPlacement places a fleet's copies now rather than at the
+// next FleetRelabel pass, up to fleetRelabelInterval away (#1061). The
+// copies door calls it after it has answered and released the app lock:
+// reconcileReplicaApp only tryLocks the app, so a kick under the door's
+// lock would do nothing. It takes the fleet the door already resolved and
+// touches no database or bucket itself, so it never delays the answer. It
+// hands the fleet's work to one background run, coalesced per fleet: a
+// kick while that fleet's run is in flight only marks it dirty, and the
+// run goes round once more if a kick came after it read its view. So a
+// burst of writes behind a slow pass or drain holds at most one goroutine
+// per fleet. Each run does only what the worker's pass does for one fleet
+// (fleetRelabelPass: off on a host-claim console, one admitted unit of
+// record work, the fleet lock, a fresh view, reconcileReplicaFleet and its
+// serial bump), waits for the fleet lock no longer than
+// replicaKickTimeout, and logs its errors; a run that fails, gives up or
+// finds the app busy leaves the work to the next pass. replicaKicks lets
+// a test wait for the runs.
+func (s *Server) kickReplicaPlacement(fleet string) {
+	if fleet == "" || s.replicaKickOff || s.cfg.HostClaim || s.cfg.Releases == nil || s.cfg.Registry == "" {
+		return
+	}
+	s.replicaKickMu.Lock()
+	if s.replicaKickFleets == nil {
+		s.replicaKickFleets = map[string]*replicaKickState{}
+	}
+	st := s.replicaKickFleets[fleet]
+	if st != nil {
+		st.dirty = true
+		s.replicaKickMu.Unlock()
+		return
+	}
+	st = &replicaKickState{}
+	s.replicaKickFleets[fleet] = st
+	s.replicaKicks.Add(1)
+	s.replicaKickMu.Unlock()
+	if s.replicaKickHook != nil {
+		s.replicaKickHook(fleet, "start")
+	}
+	go func() {
+		defer s.replicaKicks.Done()
+		for {
+			ran := s.replicaKickRun(fleet, st)
+			s.replicaKickMu.Lock()
+			if ran && st.dirty {
+				st.dirty = false
+				s.replicaKickMu.Unlock()
+				continue
+			}
+			delete(s.replicaKickFleets, fleet)
+			s.replicaKickMu.Unlock()
+			return
+		}
+	}()
+}
+
+// replicaKickRun is one kick run for fleet; false when it could not take
+// the fleet lock in time (the next pass places, and owed reruns drop).
+func (s *Server) replicaKickRun(fleet string, st *replicaKickState) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), replicaKickTimeout)
+	defer cancel()
+	ran := true
+	s.lifetimesIteration(ctx, "replica placement kick", true, false, func(ctx context.Context) {
+		ran = s.replicaPlacementKick(ctx, fleet, st)
+	})
+	return ran
+}
+
+// replicaPlacementKick is fleetRelabelPass's placement step for one fleet,
+// as of the moment it holds the fleet lock. Kicks before that moment are
+// covered by the view it reads, so it clears the fleet's dirty mark there.
+func (s *Server) replicaPlacementKick(ctx context.Context, fleet string, st *replicaKickState) bool {
+	ctx = withWriteMemo(ctx)
+	unlock, ok := s.tryLockFleetUntil(ctx, fleet)
+	if !ok {
+		log.Printf("console: replica placement kick %s: fleet busy past %s (the relabel worker places it)", fleet, replicaKickTimeout)
+		return false
+	}
+	defer unlock()
+	s.replicaKickMu.Lock()
+	st.dirty = false
+	s.replicaKickMu.Unlock()
+	if s.replicaKickHook != nil {
+		s.replicaKickHook(fleet, "view")
+	}
+	now := time.Now()
+	v, err := s.loadFleetViewAt(ctx, fleet, now)
+	if err != nil {
+		log.Printf("console: replica placement kick %s: view: %v (the relabel worker places it)", fleet, err)
+		return true
+	}
+	if err := s.reconcileReplicaFleet(ctx, fleet, v, now); err != nil {
+		log.Printf("console: replica placement kick %s: %v (the relabel worker retries)", fleet, err)
+	}
+	if s.replicaKickHook != nil {
+		s.replicaKickHook(fleet, "reconcile")
+	}
+	return true
+}
+
+// tryLockFleetUntil takes lockFleet's mutex, retrying a busy one every
+// replicaKickRetry until ctx ends.
+func (s *Server) tryLockFleetUntil(ctx context.Context, fleet string) (func(), bool) {
+	m, _ := s.fleetLocks.LoadOrStore(fleet, &sync.Mutex{})
+	mu := m.(*sync.Mutex)
+	t := time.NewTicker(replicaKickRetry)
+	defer t.Stop()
+	for !mu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return nil, false
+		case <-t.C:
+		}
+	}
+	return mu.Unlock, true
 }
 
 func (s *Server) reconcileReplicaApp(ctx context.Context, fleet string, app AppRef, v fleetView, cache *replicaPlacementCache, now time.Time) (bool, error) {

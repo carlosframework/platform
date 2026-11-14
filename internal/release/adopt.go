@@ -1875,11 +1875,22 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 				rolled = " — restored the capability drop-ins the symlink still names"
 			}
 		}
-		fmt.Printf("  %s: repoint failed: %v%s\n", rt.Host, err, rolled)
+		// When the relay below is about to run, the refusal is being handled,
+		// not failing: the agent's read-only /opt is the expected reason it
+		// asks the root pass. The request is not guaranteed a line of its own:
+		// the host's throttle coalesces requests and can return silently while
+		// one is already pending, so a suppressed failure may log nothing here.
+		// If the authority guard trips, the "release authority changed" line
+		// prints instead. Every other failure, including a rolled-back caps
+		// converge, still prints.
+		relay := cfg.stageBlocked != nil && stageBlocked(err)
+		if !(relay && !converged) {
+			fmt.Printf("  %s: repoint failed: %v%s\n", rt.Host, err, rolled)
+		}
 		// A release staged by an earlier root pass can still need root to
 		// swap its live symlink. Relay that write refusal too, or the fast
 		// loop never requests another pass once the artifact exists.
-		if cfg.stageBlocked != nil && stageBlocked(err) {
+		if relay {
 			if guardErr := withReleaseWork(ctx, work, id, func() error { return nil }); guardErr != nil {
 				fmt.Printf("  %s: release authority changed before privileged staging relay: %v\n", rt.Host, guardErr)
 			} else {

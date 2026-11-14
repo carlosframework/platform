@@ -272,7 +272,7 @@ func (a *Service) doClaimWake(ctx context.Context, e *actEntry) (*wokenInstance,
 		}
 		plan := a.Planner(ctx, rt)
 		if plan.Refuse != "" {
-			return nil, fmt.Errorf("%s: refusing to wake: %s", rt.Host, plan.Refuse)
+			return nil, planRefusal(rt.Host, plan)
 		}
 		if plan.planned() {
 			pin := genOf(plan.Boot)

@@ -229,6 +229,16 @@ func TestStoreDoorACLMatrix(t *testing.T) {
 		{"fleets/other/status/boxes/box-a.json", opWrite, false, "and it cannot write there"},
 		{"fleets/other/status/boxes/box-a.json", opDelete, false, "nor delete there"},
 		{"fleets/pix/status/boxes/box-a.json", opWrite, false, "fleet prefix must not match a longer fleet name"},
+		// #966: a door box's config acks go into its own corner; the
+		// platform-root control/config-ack/ stays closed to every box (a
+		// fleet credential there could forge another tenant's ack).
+		{"fleets/pi/control/config-ack/box-a/app.example.com.json", opWrite, true, "own config ack, in the fleet corner"},
+		{"fleets/pi/control/config-ack/box-a/app.example.com.json", opRead, true, "the ack writer reads before it CASes"},
+		{"fleets/pi/control/config-ack/box-a/app.example.com.json", opDelete, true, "root's blind ack write deletes, then creates"},
+		{"fleets/other/control/config-ack/box-a/app.example.com.json", opDelete, false, "nor deletes another fleet's ack"},
+		{"control/config-ack/box-a/app.example.com.json", opWrite, false, "#966: never the platform-root ack"},
+		{"control/config-ack/box-a/app.example.com.json", opRead, false, "#966: nor read one"},
+		{"fleets/other/control/config-ack/box-a/app.example.com.json", opWrite, false, "nor another fleet's ack"},
 		{"fleets/pi", opWrite, false, "the fleet prefix itself is not an object"},
 
 		// --- domains/ claims: never through aclRead (#215) — serveClaim
@@ -375,6 +385,11 @@ func TestACLListScope(t *testing.T) {
 		{"bootstrap/", "", false},
 		{"", "", false},
 		{"status/", "", false},
+		// #966: the platform-root snapshots are every platform box's
+		// hostnames and backends; a fleet box never lists them.
+		{"status/boxes/", "", false},
+		{"status/boxes", "", false},
+		{"control/config-ack/", "", false},
 	}
 	for _, c := range cases {
 		got, ok := aclListScope(testSqid, testFleet, c.prefix)

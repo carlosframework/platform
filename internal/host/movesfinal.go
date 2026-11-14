@@ -661,6 +661,7 @@ func (f *sourceFinal) deleteRow(ctx context.Context) error {
 // the delete.
 func (f *sourceFinal) configAck(ctx context.Context) error {
 	cfg := f.cfg()
+	// Root ack key: a door box writes under fleets/<fleet>/ (configAckStore, #966); moves refuse fleet routes.
 	key := appconfig.ConfigAckKey(cfg.Box, f.rec.Host)
 	body, _, err := f.s.Get(ctx, key)
 	if errors.Is(err, os.ErrNotExist) {

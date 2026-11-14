@@ -440,8 +440,8 @@ func TestAFirstWakeNeverReplacesAnAttemptsIntent(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := h.m.Plan(context.Background(), h.rows.get("a"))
-	if p.Refuse != "this instance is still moving to another build" {
-		t.Fatalf("plan %+v: want the moving refusal", p)
+	if p.Refuse != "this instance is still moving to another build" || p.Installing {
+		t.Fatalf("plan %+v: want the moving refusal, not marked Installing (#1061)", p)
 	}
 	if in := h.book.intents["a"]; in.ID != "a1" {
 		t.Fatalf("intent %+v: the attempt's was replaced", in)

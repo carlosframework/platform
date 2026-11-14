@@ -33,6 +33,13 @@ type WakePlan struct {
 	Fallback *release.StagedIdentity
 	// Refuse, when set, fails the wake before the lease with this reason.
 	Refuse string
+	// Installing marks a Refuse that means no build is installed for this
+	// instance on this box yet (root's stamp has not landed): the wake is
+	// refused as errBuildNotInstalled, which is no crash of the build
+	// (residentFailure), and a joining copy's permitted step waits for it
+	// up to releaseInstallBound (replicaRestartedFailure; #1061). Only the
+	// planner sets it, with Refuse; nothing compares refusal texts.
+	Installing bool
 	// FailedUnder is the PromotedAt of the pointer Boot was promoted under,
 	// read by the planner before the wake runs, so a failed first wake is
 	// published with no blocking read (spec §8.1), as dispatch.FailedUnder
@@ -64,6 +71,28 @@ type WakePlan struct {
 }
 
 func (p WakePlan) planned() bool { return p.Boot.StagedPath != "" }
+
+// errBuildNotInstalled matches a wake the planner refused because no build
+// is installed for the instance on this box yet (WakePlan.Installing): a
+// wait for root's install, not a failure of any build (#1061).
+var errBuildNotInstalled = errors.New("activator: no build is installed for this instance yet")
+
+// installRefusal is a planner's Installing refusal: its text is the
+// plan's Refuse, unchanged, and errors.Is matches errBuildNotInstalled.
+type installRefusal struct{ text string }
+
+func (e installRefusal) Error() string        { return e.text }
+func (e installRefusal) Is(target error) bool { return target == errBuildNotInstalled }
+
+// planRefusal is the wake error of plan, a refused plan for host: the
+// refusal's text, typed errBuildNotInstalled when the planner marked it
+// Installing.
+func planRefusal(host string, plan WakePlan) error {
+	if plan.Installing {
+		return fmt.Errorf("%s: refusing to wake: %w", host, installRefusal{plan.Refuse})
+	}
+	return fmt.Errorf("%s: refusing to wake: %s", host, plan.Refuse)
+}
 
 // errPlanStale: the planned build is no longer the one to boot. A
 // supersession (gateSuperseded), so it records nothing and falls back to

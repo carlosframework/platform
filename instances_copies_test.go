@@ -55,6 +55,24 @@ func TestReplicaCopyListRowsPerBox(t *testing.T) {
 	}
 }
 
+// A copy the hub reads starting (never passed its health check; #1061)
+// prints Starting, with the health an Unknown copy shows.
+func TestReplicaCopyListStarting(t *testing.T) {
+	recs := []apiInstanceRecord{{Host: "shop.example.com", DesiredCopies: 2, Copies: []replicas.Copy{
+		{Box: "b1", Version: "v2", State: "running", Healthy: true, WorkersRunning: 1, WorkersDeclared: 1},
+		{Box: "b2", Version: "v2", State: "starting", Healthy: true, WorkersRunning: 0, WorkersDeclared: 1},
+	}}}
+	var buf bytes.Buffer
+	printInstancesList(&buf, recs)
+	lines := strings.Split(strings.TrimRight(copiesTable(t, buf.String()), "\n"), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("copies table, want a heading and two rows:\n%s", buf.String())
+	}
+	if got := strings.Join(strings.Fields(lines[2]), " "); got != "shop.example.com b2 v2 Starting Unknown -" {
+		t.Fatalf("starting row = %q", got)
+	}
+}
+
 // A hub word this client does not know, or bytes unfit for a terminal, are
 // never printed as they came.
 func TestReplicaCopyListCleansCells(t *testing.T) {

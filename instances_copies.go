@@ -24,6 +24,7 @@ const (
 	copyFailed       = "failed"    // copy SR-4-C09
 	copyUnknown      = "unknown"   // copy SR-4-C10
 	copyMissing      = "missing"   // copy SR-4-C11
+	copyStarting     = "starting"  // copy SR-6-C02
 	copyHealthy      = "Healthy"   // copy SR-4-C49
 	copyUnhealthy    = "Unhealthy" // copy SR-4-C50
 	copyCellMaxBytes = 128
@@ -71,20 +72,23 @@ func copyState(c replicas.Copy) string {
 		if c.Healthy {
 			return copyRunning
 		}
-	case copyDown, copyFailed, copyMissing:
+	case copyDown, copyFailed, copyMissing, copyStarting:
 		return c.State
 	}
 	return copyUnknown
 }
 
 // Words shown in the State column. The console's wire states stay lower
-// case above; these are the approved labels (SR-4-C06 to SR-4-C11).
+// case above; these are the approved labels (SR-4-C06 to SR-4-C11), and
+// Starting (SR-6-C02, #1061) for a copy that has not yet passed its health
+// check. Its health cell is the one an Unknown copy shows.
 const (
-	copyLabelRunning = "Running" // copy SR-4-C07
-	copyLabelDown    = "Down"    // copy SR-4-C08
-	copyLabelFailed  = "Failed"  // copy SR-4-C09
-	copyLabelUnknown = "Unknown" // copy SR-4-C10
-	copyLabelMissing = "Missing" // copy SR-4-C11
+	copyLabelRunning  = "Running"  // copy SR-4-C07
+	copyLabelDown     = "Down"     // copy SR-4-C08
+	copyLabelFailed   = "Failed"   // copy SR-4-C09
+	copyLabelUnknown  = "Unknown"  // copy SR-4-C10
+	copyLabelMissing  = "Missing"  // copy SR-4-C11
+	copyLabelStarting = "Starting" // copy SR-6-C02
 )
 
 // copyStateLabel is the printed label for a state word.
@@ -98,6 +102,8 @@ func copyStateLabel(state string) string {
 		return copyLabelFailed
 	case copyMissing:
 		return copyLabelMissing
+	case copyStarting:
+		return copyLabelStarting
 	}
 	return copyLabelUnknown
 }

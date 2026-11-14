@@ -31,6 +31,8 @@ const (
 	copiesCapacity   = "%d copies need %d eligible boxes. this fleet has %d"
 	copiesRelease    = "more than one copy requires a stateless, always-on release. set --copies 1 before selecting this release"
 	copiesFloor      = "copies above 1 need every fleet box and the console on %s or later. update them and try again"
+	// copiesNotRelease (#1060): floor, the console's build. copy SR-6-C03
+	copiesNotRelease = "copies above 1 need the console on release %s or later. this console runs %s, which is not a release version"
 	copiesUnread     = "could not check every instance, release and fleet box, so the copy count was left unchanged. try again"
 	copiesManaged    = "more than one copy is available for platform-managed instances on an owned fleet only"
 	copiesMoving     = "this instance has an import or move in progress. finish it before changing the copy count"
@@ -96,8 +98,21 @@ func (s *Server) handleAPICopies(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusServiceUnavailable, copiesUnread)
 		return
 	}
+	// Registered before the app lock's unlock, so it runs after it: the
+	// kick's placement only tryLocks the app (#1061). The fleet is the one
+	// copiesRefusal admitted the count against (copiesFleetKey), so the
+	// kick reads nothing on the request goroutine. A count of 1 is admitted
+	// without reading the placement, so lowering to 1 is not kicked; the
+	// FleetRelabel pass retires the extra copies.
+	written, fleet := false, ""
+	defer func() {
+		if written && fleet != "" {
+			s.kickReplicaPlacement(fleet)
+		}
+	}()
 	ctx, cancel := context.WithTimeout(r.Context(), configStoreTimeout)
 	defer cancel()
+	ctx = context.WithValue(ctx, copiesFleetKey{}, &fleet)
 	// The existing app lock covers validation and publication. SetCopies joins
 	// the claim mutation through ctx and does not acquire this mutex itself.
 	ctx, unlock, lockRef := s.beginCopiesMutation(ctx, acct, app)
@@ -143,8 +158,14 @@ func (s *Server) handleAPICopies(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auditActivity(acct, app, addr, Activity{Action: "copies", TargetType: "app", Target: app, Message: message, Detail: fmt.Sprintf("%s: %d copies requested for each instance", app, got)})
 	s.bumpSerial(ctx)
+	written = true
 	writeJSON(w, http.StatusOK, map[string]int{"copies": got})
 }
+
+// copiesFleetKey carries a *string through copiesRefusal: set, the fleet
+// a count above 1 was admitted against is written there for the copies
+// door's placement kick.
+type copiesFleetKey struct{}
 
 // copiesRefusal runs under the app mutation boundary. A nil target admits
 // a count against the complete inventory. A canonical target checks a
@@ -215,6 +236,9 @@ func (s *Server) copiesRefusal(ctx context.Context, acct *Account, app string, n
 	if !own {
 		return refuse(copiesManaged)
 	}
+	if out, ok := ctx.Value(copiesFleetKey{}).(*string); ok && out != nil {
+		*out = fleet
+	}
 	recs, err := placeRecords(ctx, s.cfg.Releases, provision.JudgeFrom(ctx), acct.Sqid, app)
 	if err != nil {
 		return unread()
@@ -282,6 +306,11 @@ func (s *Server) copiesRefusal(ctx context.Context, acct *Account, app string, n
 		build = version.Build
 	}
 	if !v.replicasActive(build) {
+		// A console build that is not a release stays below the floor
+		// (#1060); the refusal says so rather than ask for an update.
+		if release.NotReleaseBuild(build) {
+			return refuse(fmt.Sprintf(copiesNotRelease, release.StatelessReplicasFloor, build))
+		}
 		return refuse(fmt.Sprintf(copiesFloor, release.StatelessReplicasFloor))
 	}
 	available := 0

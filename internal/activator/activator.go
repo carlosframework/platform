@@ -2852,7 +2852,7 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (*wokenInstance, 
 		}
 		plan = a.Planner(ctx, rt)
 		if plan.Refuse != "" {
-			return w, fmt.Errorf("%s: refusing to wake: %s", host, plan.Refuse)
+			return w, planRefusal(host, plan)
 		}
 		a.mu.Lock()
 		e.plan, e.firstWake = plan, plan.FirstWake

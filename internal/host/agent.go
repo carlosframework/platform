@@ -1539,7 +1539,16 @@ func aliasPassReportingComplete(ctx context.Context, store release.Store, reg *r
 	}
 	start := auth.passBegin()
 	defer auth.passEnd()
-	deploymentRoutes, routesWhole := edgesfile.DeploymentRoutesComplete(ctx, store, time.Now())
+	// A door box (#966) does not fold: the door refuses a list of the
+	// platform-root status/boxes/ (other tenants' snapshots), and a fleet
+	// box publishes no edges file. The route set stays unknown, so the pass
+	// reports incomplete exactly as the refused list did (ruling 966-b),
+	// without the request or its log line.
+	var deploymentRoutes map[string]bool
+	routesWhole := false
+	if doorFleet(os.Getenv) == "" {
+		deploymentRoutes, routesWhole = edgesfile.DeploymentRoutesComplete(ctx, store, time.Now())
+	}
 	rep := domains.AliasReport{DeploymentRoutesPartial: deploymentRoutes != nil && !routesWhole, Region: region, StartupNoRemoval: startup}
 	// The apps domain as domainsTickConfig reads it: account subdomains
 	// (spec §4.4) derive <prefix>.<name>.<apps> from it, and none without it.
@@ -2108,6 +2117,7 @@ func (p *pendingDirs) appeared() (host string, ok bool) {
 // delivery itself depends on, and failing the whole sync pass over it would
 // make a bucket blip on the ack object cost every OTHER route its config.
 func configAckFunc(ctx context.Context, store release.Store, logPrefix string) func(appconfig.ConfigAck) {
+	store = configAckStore(store, os.Getenv)
 	box := BoxLabel()
 	return func(a appconfig.ConfigAck) {
 		a.Box = box
@@ -2123,6 +2133,7 @@ func configAckFunc(ctx context.Context, store release.Store, logPrefix string) f
 // triage T8). configAckFunc itself stays as it is, unbounded, for flag-off
 // sync and the root pass (plan review #11).
 func configAckWriter(store release.Store, logPrefix string) func(context.Context, appconfig.ConfigAck) {
+	store = configAckStore(store, os.Getenv)
 	box := BoxLabel()
 	return func(ctx context.Context, a appconfig.ConfigAck) {
 		a.Box = box
@@ -2130,6 +2141,53 @@ func configAckWriter(store release.Store, logPrefix string) func(context.Context
 			log.Printf("%s: config ack %s: %v", logPrefix, a.Host, err)
 		}
 	}
+}
+
+// configAckRootFunc is configAckFunc for the root adopt pass (SyncUnits).
+// On a door box the ack goes into the fleet corner, a key any box of the
+// fleet can write, and root must not read it (the root census rule), so it
+// is written blind: appconfig.ReplaceConfigAckBlind, a Delete and a
+// create-only Put, no Get or Open. Every other box keeps configAckFunc's
+// read-then-CAS write at the platform-root key, unchanged.
+func configAckRootFunc(ctx context.Context, store release.Store) func(appconfig.ConfigAck) {
+	if doorFleet(os.Getenv) == "" {
+		return configAckFunc(ctx, store, "adopt")
+	}
+	store = configAckStore(store, os.Getenv)
+	box := BoxLabel()
+	return func(a appconfig.ConfigAck) {
+		a.Box = box
+		if err := appconfig.ReplaceConfigAckBlind(ctx, store, a); err != nil {
+			log.Printf("adopt: config ack %s: %v", a.Host, err)
+		}
+	}
+}
+
+// configAckStore is where this box's config acks go (#966). A door box (a
+// bucketless fleet box: doorFleet) writes them under fleets/<fleet>/, the
+// only keyspace the store door lets it write; the platform-root
+// control/config-ack/ would 404 on every sync. The console reads them there
+// for a host placed on that fleet alone (relayConfigAcks). Every other box
+// keeps the root key. Acks only: config reads stay on the store as it is.
+func configAckStore(store release.Store, getenv func(string) string) release.Store {
+	if fleet := doorFleet(getenv); fleet != "" {
+		return release.NewPrefixStore(store, "fleets/"+fleet+"/")
+	}
+	return store
+}
+
+// doorFleet is the fleet whose store door this box's deployment store
+// speaks, or "" when it has a bucket or a directory: openDeployStoreEnv's
+// own branch rule, so it names a fleet exactly when that store is the door.
+func doorFleet(getenv func(string) string) string {
+	if getenv("CARLOS_DEPLOYMENT_BUCKET") != "" || getenv("CARLOS_DEPLOYMENT_DIR") != "" {
+		return ""
+	}
+	identity, err := resolveFleetIdentity(getenv)
+	if err != nil {
+		return ""
+	}
+	return identity.Fleet
 }
 
 // reconcileMu serializes the two provisioning loops' Reconcile passes
@@ -6019,7 +6077,7 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 		secretsPriv, err := appconfig.ParsePrivateKey(raw, "CARLOS_SECRETS_KEY")
 		if err != nil {
 			log.Printf("adopt: config sync disabled: %v", err)
-		} else if err := appconfig.SyncUnits(ctx, reg, store, secretsPriv, appconfig.DefaultEnvDir, restart, configAckFunc(ctx, store, "adopt"), productionUnitOps(appconfig.DefaultEnvDir), claims.Writes); err != nil {
+		} else if err := appconfig.SyncUnits(ctx, reg, store, secretsPriv, appconfig.DefaultEnvDir, restart, configAckRootFunc(ctx, store), productionUnitOps(appconfig.DefaultEnvDir), claims.Writes); err != nil {
 			log.Printf("adopt: config sync: %v", err)
 		}
 	}

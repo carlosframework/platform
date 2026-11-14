@@ -421,7 +421,8 @@ type residentState struct {
 	// [Astra Task 8 R1 5]: a lease another holder still has, or config this
 	// box cannot provide yet, is no failure of the build, so it counts
 	// nothing and a request is not held back by it; only the tick waits, so
-	// it does not ask the store for the lease every residentPoll.
+	// it does not ask the store for the lease every residentPoll. An install
+	// wait (errBuildNotInstalled) is paced the same way (installWaitPace).
 	waitUntil time.Time
 	// secretsSince: since when its wakes, the last one included, have been
 	// refused because the instance's shared secrets could not be had
@@ -435,6 +436,12 @@ type residentState struct {
 	// copy's permitted step keeps its step open for releaseConfigBound
 	// from it (replicaRestartedFailure; round 2).
 	configSince time.Time
+	// install is the install wait (#1061): set by the first wake refused
+	// because no build is installed for it on this box yet, for one key
+	// (row lifetime, target build; installKey). noteInstallWaitLocked
+	// alone sets and clears it, bindInstallTargetLocked gives a wait begun
+	// before any deploy its first target, and installWaitLocked reads it.
+	install installWait
 }
 
 // errResidentBackoff is begin's answer for a resident inside its backoff:
@@ -473,6 +480,9 @@ func retryAfterSeconds(d time.Duration) int {
 // classifyRelease reads it as the build's failure (a *ReleaseError): an
 // unproven unit holds the host as errWakeUnproven does, and a lease end, a
 // vanished unit or one with no exit recorded is not the build's (INV-R3).
+// Nor is a wake the planner refused because no build is installed for the
+// instance on this box yet (errBuildNotInstalled, #1061): that waits for
+// root's install, and the next tick after the stamp starts it.
 func residentFailure(err error) bool {
 	switch {
 	case err == nil:
@@ -480,7 +490,7 @@ func residentFailure(err error) bool {
 	case isReleaseResult(err):
 		return classifyRelease(err, false) == releaseFailed
 	case errors.Is(err, ErrFenced), errors.Is(err, errShuttingDown), errors.Is(err, context.Canceled),
-		errors.Is(err, errSwapBusy), errors.Is(err, errWakeUnproven):
+		errors.Is(err, errSwapBusy), errors.Is(err, errWakeUnproven), errors.Is(err, errBuildNotInstalled):
 		return false
 	}
 	switch verdictOf(err) {
@@ -522,15 +532,24 @@ func markOwnershipRefusal(rt registry.Route, err error) error {
 	return err
 }
 
+// installWaitPace is how long the tick waits before it plans an install
+// wait's wake again (Fable final P2-2, #1061): each plan runs the host's
+// install pass, with its store reads, so the wait for root's install asks
+// a few times a minute, not every residentPoll.
+const installWaitPace = 10 * time.Second
+
 // residentOwnerWait is how long the tick waits before it asks again after
 // an ownership refusal: a held lease's own retry-after, or the config
-// guard's; 0 for anything else.
+// guard's; after an install wait (errBuildNotInstalled), installWaitPace;
+// 0 for anything else.
 func residentOwnerWait(err error) time.Duration {
 	var held *errLeaseHeld
 	var refused *errConfigRefused
 	var config *releaseConfigWait
 	var secrets *secretsRefused
 	switch {
+	case errors.Is(err, errBuildNotInstalled):
+		return installWaitPace
 	case errors.As(err, &config):
 		return releaseConfigPace
 	case errors.As(err, &secrets):
@@ -1105,6 +1124,12 @@ func (a *Service) noteResidentWakeLocked(e *actEntry, err error) {
 		case st.configSince.IsZero():
 			st.configSince = a.now()
 		}
+		switch {
+		case err == nil:
+			a.noteInstallWaitLocked(st, e.route, installStarted)
+		case errors.Is(err, errBuildNotInstalled):
+			a.noteInstallWaitLocked(st, e.route, installRefused)
+		}
 	}
 	if err == nil || !e.route.Resident() {
 		return
@@ -1120,6 +1145,100 @@ func (a *Service) noteResidentWakeLocked(e *actEntry, err error) {
 	}
 	st.failures++
 	st.retryAt = now.Add(residentBackoff(st.failures, a.residentJitterLocked()))
+}
+
+// installWait is a resident's install wait (#1061): since when its wakes
+// have been refused because no build is installed for it on this box yet,
+// for key. Zero: no wait.
+type installWait struct {
+	since time.Time
+	key   installKey
+}
+
+// installKey is what an install wait is for: the row lifetime and the
+// target build of the replica deploy observed for it (SetReplicaDeploy),
+// "" while none is observed. Not the permit, and not the deploy's ID
+// (final fix, option A): a wait seen before this box's permit arrived
+// must still count once it has, and a later permit or deploy of the same
+// target inherits the wait, which can only make its step answer kept
+// (halt), never switched.
+type installKey struct {
+	incarnation, target string
+}
+
+// installKeyLocked is rt's install key now. The caller holds a.mu.
+func (a *Service) installKeyLocked(rt registry.Route) installKey {
+	k := installKey{incarnation: rt.ReplicaIncarnation}
+	if p, ok := a.replicaPolicies[rt.Host]; ok && p.deploy.Incarnation == rt.ReplicaIncarnation {
+		k.target = p.deploy.Target.Version
+	}
+	return k
+}
+
+// covers reports whether a wait of key w counts for key k: the same row
+// lifetime, and the same target, or a wait begun before any target was
+// observed (w.target "") read while still none is (bindInstallTargetLocked
+// binds it to the first target observed, so it never spans two targets).
+func (w installKey) covers(k installKey) bool {
+	return w.incarnation == k.incarnation && (w.target == "" || w.target == k.target)
+}
+
+// The events of an install wait (noteInstallWaitLocked).
+type installEvent int
+
+const (
+	installRefused installEvent = iota // a wake refused: no build installed (errBuildNotInstalled)
+	installStarted                     // a wake served: a generation started
+	installCrashed                     // a started generation crashed or lost its lease
+)
+
+// noteInstallWaitLocked is the one place the install wait (#1061) is set
+// and cleared (fix round 2, the controller's invariant):
+//   - set by a refusal for no installed build, when there is no wait for
+//     rt's key now (none, or one of another row lifetime or target starts
+//     its own); a wait begun before any target was observed takes the
+//     target observed since and keeps its start;
+//   - cleared only by a generation that started (a wake that served) or
+//     a started generation's crash (the build's failure).
+//
+// Nothing else touches it: not a registry outage, not the moving
+// refusal, not any other refusal or failure of a wake that started
+// nothing. Backoff is separate (residentFailure). The caller holds a.mu.
+func (a *Service) noteInstallWaitLocked(st *residentState, rt registry.Route, ev installEvent) {
+	switch ev {
+	case installRefused:
+		if k := a.installKeyLocked(rt); st.install.since.IsZero() || !st.install.key.covers(k) {
+			st.install = installWait{since: a.now(), key: k}
+		}
+	case installStarted, installCrashed:
+		st.install = installWait{}
+	}
+}
+
+// bindInstallTargetLocked is a replica deploy of target observed for
+// host's row lifetime incarnation (SetReplicaDeploy): a wait begun before
+// any deploy was observed (target "") is for this target, the first one
+// observed, keeping its start (Astra final check, P2). A later deploy of
+// another target then finds a wait of another key, which is no wait, and
+// its own first refusal starts its own. The caller holds a.mu.
+func (a *Service) bindInstallTargetLocked(host, incarnation, target string) {
+	st := a.residents[host]
+	if st == nil || st.install.since.IsZero() || target == "" ||
+		st.install.key.target != "" || st.install.key.incarnation != incarnation {
+		return
+	}
+	st.install.key.target = target
+}
+
+// installWaitLocked is since when rt's wakes have waited for its build's
+// install, for rt's key now; zero when there is no such wait. The caller
+// holds a.mu.
+func (a *Service) installWaitLocked(rt registry.Route) time.Time {
+	st := a.residents[rt.Host]
+	if st == nil || st.install.since.IsZero() || !st.install.key.covers(a.installKeyLocked(rt)) {
+		return time.Time{}
+	}
+	return st.install.since
 }
 
 // noteResidentStopLocked is a stop's outcome for residency, in finishStop as
@@ -1140,6 +1259,7 @@ func (a *Service) noteResidentStopLocked(e *actEntry) {
 		st.retryAt = now
 		return
 	}
+	a.noteInstallWaitLocked(st, e.route, installCrashed)
 	if now.Sub(e.spawnedAt) >= residentHealthyRun {
 		st.failures = 0
 	}

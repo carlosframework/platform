@@ -43,6 +43,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"maps"
 	"os"
@@ -51,6 +52,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/registry"
@@ -869,6 +871,7 @@ type relayRoute struct {
 	Socket      string
 	Unit        string
 	Environment string
+	Region      string // the listing's region: the record's, else the registry row's
 }
 
 // relayAppRoutes enumerates an app's routes from both places the console can
@@ -910,7 +913,7 @@ func (s *Server) relayAppRoutes(ctx context.Context, acct, app string) ([]relayR
 			addr = all[0]
 		}
 		out = append(out, relayRoute{Host: rec.Host, Kind: rec.Kind, Addr: addr,
-			Unit: rec.Unit, Environment: rec.Environment})
+			Unit: rec.Unit, Environment: rec.Environment, Region: rec.Region})
 	}
 	if s.cfg.Registry == "" {
 		return out, nil
@@ -934,7 +937,7 @@ func (s *Server) relayAppRoutes(ctx context.Context, acct, app string) ([]relayR
 		}
 		seen[rt.Host] = true
 		out = append(out, relayRoute{Host: rt.Host, Kind: rt.Kind, Addr: routeAddr(rt),
-			Socket: rt.Socket, Unit: rt.Unit, Environment: rt.Environment})
+			Socket: rt.Socket, Unit: rt.Unit, Environment: rt.Environment, Region: rt.Region})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Host < out[j].Host })
 	return out, nil
@@ -1353,18 +1356,306 @@ func (s *Server) relayHeartbeats(ctx context.Context) ([]relay.Heartbeat, error)
 }
 
 // relayConfigAcks reads every per-route config-adoption acknowledgement
-// under configAckPrefix whose HOST — a key's basename, ConfigAckKey's own
-// "<box>/<host>.json" shape — is in hosts. There is no per-host box list
-// to narrow the LISTING by, the same limit relayHeartbeats accepts for
-// control/relay-ack/, so this still lists every key under the prefix; but
-// hosts filters that listing down to this app's own routes before a
-// single Get is issued, so a status call costs one List plus a Get per
-// THIS APP's route, never a Get per ack in the whole fleet (review
-// finding 2026-09-07 — relayReply used to pass every ack for every app on
-// the deployment through this filter instead of narrowing the read
-// itself).
-func (s *Server) relayConfigAcks(ctx context.Context, hosts map[string]bool) ([]appconfig.ConfigAck, error) {
-	keys, err := s.cfg.Releases.List(ctx, configAckPrefix)
+// for acct/app's route hosts. hosts maps each host to the fleet its
+// registry row places it on ("" for none; relayAckHosts).
+//
+// Two places hold acks. A box with a bucket writes the platform-root
+// configAckPrefix, which no fleet credential can write, so an ack there is
+// read for any of hosts. A door box (a bucketless fleet box, #966) cannot
+// write the root and writes fleets/<its fleet>/ + configAckPrefix instead.
+// Any box of that fleet can write any key in that corner, so it is read
+// only for the fleet the app is placed on (placedFleet: refused unless it
+// is acct's own, the same fleet whose key seals the app's secrets), and an
+// ack there counts only for a host whose own placement is that fleet. The
+// ack body's Box and Host never choose the fleet.
+//
+// There is no per-host box list to narrow the LISTING by, the same limit
+// relayHeartbeats accepts for control/relay-ack/, so each place is listed
+// whole; but hosts filters the listing down to this app's own routes
+// before a single Get is issued, so a status call costs a List per place
+// plus a Get per THIS APP's route, never a Get per ack in the whole fleet
+// (review finding 2026-09-07). The fleet corner is fleet-writable, so its
+// read is bounded besides (relayFleetAcksUnder): it is read only through a
+// store that lists in truly bounded pages (fleetAckPager), lists at most
+// fleetAckListMax keys, not the whole corner, and bounds objects read,
+// bytes per object and the free text an ack keeps.
+func (s *Server) relayConfigAcks(ctx context.Context, acct, app string, hosts map[string]string) ([]appconfig.ConfigAck, error) {
+	out, err := s.relayAcksUnder(ctx, configAckPrefix, func(host string) bool {
+		_, ok := hosts[host]
+		return ok
+	})
+	if err != nil {
+		return nil, err
+	}
+	onFleet := false
+	for _, f := range hosts {
+		onFleet = onFleet || f != ""
+	}
+	if !onFleet {
+		return out, nil
+	}
+	pager, ok := fleetAckPager(s.cfg.Releases)
+	if !ok {
+		// Only a store that lists in truly bounded pages may list the
+		// fleet-writable corner (Astra final re-review): its routes read
+		// as awaiting delivery, as before #966.
+		return out, nil
+	}
+	fleet, err := s.relayAckFleet(acct, app)
+	if err != nil {
+		// Fail closed: the fleet corner is unread, so its routes read as
+		// awaiting delivery, never as adopted on an unchecked fleet.
+		log.Printf("console: relay config acks %s/%s: %v", acct, app, err)
+		return out, nil
+	}
+	if fleet == "" {
+		return out, nil
+	}
+	eligible := 0
+	for _, f := range hosts {
+		if f == fleet {
+			eligible++
+		}
+	}
+	if eligible == 0 {
+		return out, nil
+	}
+	more, err := s.relayFleetAcksUnder(ctx, pager, "fleets/"+fleet+"/"+configAckPrefix, func(host string) bool {
+		return hosts[host] == fleet
+	}, s.fleetAckReadCap(fleet, eligible))
+	if err != nil {
+		return nil, err
+	}
+	return append(out, more...), nil
+}
+
+// The fleet corner is written by fleet boxes, so what one holds is bounded
+// here, not by the writer (Astra final review, #966): a compromised box can
+// write any number of keys, each up to the door's upload limit.
+const (
+	// fleetAckMaxBytes bounds one fleet-corner ack. A real ack is a few
+	// hundred bytes; a bigger object is skipped unread past this limit.
+	fleetAckMaxBytes = 16 << 10
+	// fleetAckListMax bounds the keys one status call lists in the corner.
+	fleetAckListMax = 10000
+	// fleetAckListPage is the page size for a store that lists by page.
+	fleetAckListPage = 1000
+	// fleetAckReadsPerBox scales the per-request read cap: a host has one
+	// ack per fleet box that ever served it, so eligible hosts times fleet
+	// boxes is the most a real fleet holds, and this leaves room for
+	// stale acks of boxes since removed.
+	fleetAckReadsPerBox = 2
+	// fleetAckTextMax bounds the free-text field (RestartError) a
+	// fleet-corner ack keeps once decoded.
+	fleetAckTextMax = 512
+)
+
+// fleetAckReadCap is the most fleet-corner acks one status call reads for
+// eligible hosts on fleet: fleetAckReadsPerBox x eligible x the fleet's
+// registered boxes (one when the registry cannot say).
+func (s *Server) fleetAckReadCap(fleet string, eligible int) int {
+	boxes := 1
+	if s.cfg.Registry != "" {
+		if reg, err := openRegistry(s.cfg.Registry); err == nil {
+			if listed, err := reg.ListFleetBoxes(fleet); err == nil && len(listed) > boxes {
+				boxes = len(listed)
+			}
+		}
+	}
+	return fleetAckReadsPerBox * eligible * boxes
+}
+
+// relayFleetAcksUnder is relayAcksUnder for the fleet-writable corner, with
+// every cost bounded: at most fleetAckListMax keys are listed, at most
+// maxReads matching objects are read (the rest are left unread), each
+// through a fleetAckMaxBytes limit (a bigger one is skipped, not an error),
+// and the free text an ack keeps is cut to fleetAckTextMax bytes.
+func (s *Server) relayFleetAcksUnder(ctx context.Context, pager release.PageLister, prefix string, want func(host string) bool, maxReads int) ([]appconfig.ConfigAck, error) {
+	keys, err := listBounded(ctx, pager, prefix, fleetAckListMax)
+	if err != nil {
+		return nil, err
+	}
+	var out []appconfig.ConfigAck
+	reads := 0
+	for _, key := range keys {
+		host, ok := configAckKeyHost(key)
+		if !ok || !want(host) {
+			continue
+		}
+		if reads >= maxReads {
+			log.Printf("console: relay config acks under %s: read cap %d reached, the rest unread", prefix, maxReads)
+			break
+		}
+		reads++
+		body, err := readAckLimited(ctx, s.cfg.Releases, key)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if errors.Is(err, release.ErrTooLarge) {
+				log.Printf("console: relay config ack %s: over %d bytes, ignored", key, fleetAckMaxBytes)
+				continue
+			}
+			return nil, err
+		}
+		var a appconfig.ConfigAck
+		if err := json.Unmarshal(body, &a); err != nil {
+			log.Printf("console: relay config ack %s: %v", key, err)
+			continue
+		}
+		if a.Host != host {
+			continue
+		}
+		a.RestartError = cutText(a.RestartError, fleetAckTextMax)
+		out = append(out, a)
+	}
+	return out, nil
+}
+
+// boundedPager marks a store whose ListPage with a limit costs one bounded
+// request, whatever the prefix holds. *release.S3Store is the production
+// one (ListObjectsV2 with MaxKeys); a test fake opts in by implementing it.
+// DirStore does not: its ListPage reads and sorts every key under the
+// prefix before it slices a page, and a store with no ListPage at all
+// lists whole.
+type boundedPager interface {
+	release.PageLister
+	boundedPages()
+}
+
+// fleetAckPager is st's truly bounded page lister, and false for any store
+// that cannot list one page without enumerating the prefix. The fleet
+// corner is read only through one (relayConfigAcks): any fleet box can
+// fill that prefix with keys.
+func fleetAckPager(st release.Store) (release.PageLister, bool) {
+	switch p := st.(type) {
+	case *release.S3Store:
+		return p, true
+	case boundedPager:
+		return p, true
+	}
+	return nil, false
+}
+
+// listBounded lists at most limit keys under prefix through pl, a truly
+// bounded page lister (fleetAckPager), one page at a time.
+func listBounded(ctx context.Context, pl release.PageLister, prefix string, limit int) ([]string, error) {
+	var keys []string
+	after := ""
+	for len(keys) < limit {
+		want := min(fleetAckListPage, limit-len(keys))
+		page, err := pl.ListPage(ctx, prefix, after, want)
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, page...)
+		if len(page) < want {
+			break
+		}
+		after = page[len(page)-1]
+	}
+	return keys, nil
+}
+
+// readAckLimited reads key through a fleetAckMaxBytes limit, streaming where
+// the store can, so an oversized object costs at most the limit plus one
+// byte. release.ErrTooLarge marks one over the limit.
+func readAckLimited(ctx context.Context, st release.Store, key string) ([]byte, error) {
+	rc, _, err := release.OpenObject(ctx, st, key)
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	body, err := io.ReadAll(io.LimitReader(rc, fleetAckMaxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > fleetAckMaxBytes {
+		return nil, release.ErrTooLarge
+	}
+	return body, nil
+}
+
+// cutText cuts s to at most n bytes on a rune boundary.
+func cutText(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// configAckKeyHost is the host a config-ack key names (its basename,
+// ConfigAckKey's "<box>/<host>.json"), and false for a key of another shape.
+func configAckKeyHost(key string) (string, bool) {
+	if !strings.HasSuffix(key, ".json") {
+		return "", false
+	}
+	host := strings.TrimSuffix(key, ".json")
+	if idx := strings.LastIndexByte(host, '/'); idx >= 0 {
+		host = host[idx+1:]
+	}
+	return host, true
+}
+
+// relayAckHosts maps each of acct/app's route hosts to the fleet a
+// fleet-corner ack may be read from for it ("" for none: such a host takes
+// root acks only). The fleet comes from the console's own registry row for
+// the host, never from an instance record: records are bucket objects, not a
+// tenancy boundary (AGENTS.md). A host gets a fleet only when its registry
+// row is this account's and this app's, names a fleet, and agrees with the
+// region the route listing carried (a record's, when one exists); any
+// disagreement, a missing row, or a registry this console cannot read fails
+// closed to "".
+func (s *Server) relayAckHosts(acct, app string, routes []relayRoute) map[string]string {
+	hosts := make(map[string]string, len(routes))
+	for _, rt := range routes {
+		hosts[rt.Host] = ""
+	}
+	if s.cfg.Registry == "" {
+		return hosts
+	}
+	reg, err := openRegistry(s.cfg.Registry)
+	if err != nil {
+		log.Printf("console: relay config acks %s/%s: registry: %v", acct, app, err)
+		return hosts
+	}
+	for _, rt := range routes {
+		row, err := reg.Get(rt.Host)
+		if err != nil {
+			log.Printf("console: relay config acks %s/%s: registry %s: %v", acct, app, rt.Host, err)
+			continue
+		}
+		if row == nil || row.App != app || release.RouteAccount(*row) != acct || row.Region != rt.Region {
+			continue
+		}
+		if fleet, ok := registry.FleetPlacement(row.Region); ok {
+			hosts[rt.Host] = fleet
+		}
+	}
+	return hosts
+}
+
+// relayAckFleet is the fleet acct/app is placed on, checked to be acct's own
+// (placedFleet), or "" for an app placed nowhere.
+func (s *Server) relayAckFleet(acctSqid, app string) (string, error) {
+	acct, err := s.store.AccountBySqid(acctSqid)
+	if err != nil {
+		return "", err
+	}
+	if acct == nil {
+		return "", errUnknownAccount
+	}
+	fleet, _, err := s.placedFleet(acct, app)
+	return fleet, err
+}
+
+// relayAcksUnder reads every ack under prefix whose HOST (a key's basename,
+// ConfigAckKey's own "<box>/<host>.json" shape) want admits.
+func (s *Server) relayAcksUnder(ctx context.Context, prefix string, want func(host string) bool) ([]appconfig.ConfigAck, error) {
+	keys, err := s.cfg.Releases.List(ctx, prefix)
 	if err != nil {
 		return nil, err
 	}
@@ -1377,7 +1668,7 @@ func (s *Server) relayConfigAcks(ctx context.Context, hosts map[string]bool) ([]
 		if idx := strings.LastIndexByte(host, '/'); idx >= 0 {
 			host = host[idx+1:]
 		}
-		if !hosts[host] {
+		if !want(host) {
 			continue
 		}
 		body, _, err := s.cfg.Releases.Get(ctx, key)
@@ -1390,6 +1681,11 @@ func (s *Server) relayConfigAcks(ctx context.Context, hosts map[string]bool) ([]
 		var a appconfig.ConfigAck
 		if err := json.Unmarshal(body, &a); err != nil {
 			log.Printf("console: relay config ack %s: %v", key, err)
+			continue
+		}
+		if a.Host != host {
+			// The key names the host the box wrote it for; a body naming
+			// another is not this host's ack.
 			continue
 		}
 		out = append(out, a)

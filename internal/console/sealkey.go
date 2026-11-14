@@ -123,29 +123,16 @@ func (s *Server) chooseSealKey(ctx context.Context, acctSqid, app string) (sealC
 	if !found {
 		return sealChoice{}, errUnknownApp{App: app}
 	}
-	placement, reg, err := s.sealPlacement(acct, app)
+	name, row, err := s.placedFleet(acct, app)
 	if err != nil {
-		return sealChoice{}, fmt.Errorf("console: seal key: placement of %s/%s: %w", acct.Sqid, app, err)
+		return sealChoice{}, err
 	}
-	if placement == "" {
+	if name == "" {
 		pub, err := s.deploymentSealKey()
 		if err != nil {
 			return sealChoice{}, err
 		}
 		return sealChoice{sqid: acct.Sqid, pub: pub, bound: appconfig.BoundSealing()}, nil
-	}
-	name, ok := registry.FleetPlacement(placement)
-	if !ok {
-		// Not a placement any door writes. Refused rather than read as
-		// "not placed": the app may well run on a fleet.
-		return sealChoice{}, fmt.Errorf("console: seal key: %s/%s has placement %q, which names no fleet", acct.Sqid, app, placement)
-	}
-	row, err := reg.GetFleet(name)
-	if err != nil {
-		return sealChoice{}, fmt.Errorf("console: seal key: fleet %s: %w", name, err)
-	}
-	if row == nil || row.Account != acct.Sqid {
-		return sealChoice{}, errFleetNotOwned{Fleet: name}
 	}
 	if row.SecretsPub == "" {
 		return sealChoice{}, errFleetNoSecretsKey{Fleet: name}
@@ -161,6 +148,36 @@ func (s *Server) chooseSealKey(ctx context.Context, acctSqid, app string) (sealC
 	}
 	// Fleet-key envelopes are always v2, whatever the deployment switch says.
 	return sealChoice{sqid: acct.Sqid, pub: pub, bound: true, fleet: name}, nil
+}
+
+// placedFleet is the fleet acct's app is placed on, with its registry row,
+// or "" and nil for an app placed nowhere. A placement that names no fleet,
+// or a fleet that is not acct's own, is refused, never read as "not
+// placed". chooseSealKey and relayConfigAcks (#966) both read it, so the
+// fleet whose key seals an app's secrets is the fleet whose corner its
+// config acks are read from.
+func (s *Server) placedFleet(acct *Account, app string) (string, *registry.Fleet, error) {
+	placement, reg, err := s.sealPlacement(acct, app)
+	if err != nil {
+		return "", nil, fmt.Errorf("console: seal key: placement of %s/%s: %w", acct.Sqid, app, err)
+	}
+	if placement == "" {
+		return "", nil, nil
+	}
+	name, ok := registry.FleetPlacement(placement)
+	if !ok {
+		// Not a placement any door writes. Refused rather than read as
+		// "not placed": the app may well run on a fleet.
+		return "", nil, fmt.Errorf("console: seal key: %s/%s has placement %q, which names no fleet", acct.Sqid, app, placement)
+	}
+	row, err := reg.GetFleet(name)
+	if err != nil {
+		return "", nil, fmt.Errorf("console: seal key: fleet %s: %w", name, err)
+	}
+	if row == nil || row.Account != acct.Sqid {
+		return "", nil, errFleetNotOwned{Fleet: name}
+	}
+	return name, row, nil
 }
 
 // sealPlacement is appPlacement (the store's column, then routes) with the

@@ -148,6 +148,9 @@ func newConsoleFixtureWith(t *testing.T, o consoleFixtureOptions) *consoleFixtur
 	if err != nil {
 		t.Fatal(err)
 	}
+	// No copies-door placement kick outlives the fixture: this cleanup runs
+	// before the store and listener close.
+	t.Cleanup(srv.replicaKicks.Wait)
 	// Fixture route hosts don't resolve; keep the not-reporting verdict quick.
 	srv.instances.timeout = 100 * time.Millisecond
 	// A console that has been up a while: the canary-retire guard does not

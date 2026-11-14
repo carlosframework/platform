@@ -381,6 +381,19 @@ func ParseReleaseVersion(version string) (SemVer, bool) {
 	return ParseSemVer(strings.TrimPrefix(version, "v"))
 }
 
+// NotReleaseBuild reports whether build is set but is not a release
+// version, such as a commit hash stamped by a build from source (#1060).
+// "" and "unknown" mean nothing was reported and are not flagged. It
+// changes no floor: such a build stays below every floor, since a commit
+// cannot be ordered against a release. Callers use it only to say why.
+func NotReleaseBuild(build string) bool {
+	if build == "" || build == "unknown" {
+		return false
+	}
+	_, ok := ParseReleaseVersion(build)
+	return !ok
+}
+
 // BelowFloor reports whether version parses and is below floor. A tag that
 // does not parse is false: the caller decides what an unplaceable version
 // means for its own rule.

@@ -14,7 +14,9 @@ package console
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -23,7 +25,10 @@ import (
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/objstore"
+	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/relay"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // fsrRelayWorld is fcmFleetShop (bab, home, shop placed on it, the
@@ -648,5 +653,194 @@ func TestRelayReconcileReportsSealKeyFailures(t *testing.T) {
 				t.Fatal("the reconcile rewrote shop's relay config without a key")
 			}
 		})
+	}
+}
+
+// TestRelayStatusReadsFleetCornerAcks (#966): a door box writes its config
+// ack under fleets/<its fleet>/, the only keyspace the store door lets it
+// write. relay status for shop, placed on home, reads an ack there for a
+// host placed on home as adopted. The fleet corner is any home box's to
+// write, so it is trusted only for home's own hosts: an ack under home for
+// a host placed on away, one under away for a host placed on home, and one
+// keyed for a home host whose body names an away host, are all ignored.
+func TestRelayStatusReadsFleetCornerAcks(t *testing.T) {
+	w := fsrRelayWorld(t, "code-fsr-acks", true)
+	w.fx.srv.cfg.Releases = optInPages{w.fx.rel}
+	ctx := context.Background()
+	if status, body := postJSON(t, fleetsURL(w.fx, w.fx.sqid)+"/new", map[string]string{"name": "away", "bucket": "away-data"}, w.token); status != http.StatusOK {
+		t.Fatalf("create away = %d %v", status, body)
+	}
+	for _, rt := range []registry.Route{
+		{Host: "a.shop.example.com", Region: "fleet/home"},
+		{Host: "b.shop.example.com", Region: "fleet/away"},
+		{Host: "c.shop.example.com", Region: "fleet/home"},
+	} {
+		rt.Account, rt.App, rt.Kind, rt.Status = w.fx.sqid, "shop", "service", "ready"
+		rt.Unit = "shop-" + rt.Host[:1] + ".service"
+		w.fx.addRoute(t, rt)
+	}
+	fsrEnableRelay(t, w, "shop")
+	issued := relayRecord(t, w.fx, "shop").IssuedSuffixes
+	if issued["eu-west-1"] == "" {
+		t.Fatalf("enable issued nothing for eu-west-1: %v", issued)
+	}
+
+	home := release.NewPrefixStore(w.fx.rel, "fleets/home/")
+	away := release.NewPrefixStore(w.fx.rel, "fleets/away/")
+	for _, c := range []struct {
+		store release.Store
+		host  string
+	}{
+		{home, "a.shop.example.com"},
+		{home, "b.shop.example.com"},
+		{away, "c.shop.example.com"},
+	} {
+		if err := appconfig.WriteConfigAck(ctx, c.store, appconfig.ConfigAck{
+			Box: "box-1", Host: c.host, Shape: "unit", At: time.Now(),
+			Restarted: true, RelaySuffixes: maps.Clone(issued),
+		}); err != nil {
+			t.Fatalf("seed ack %s: %v", c.host, err)
+		}
+	}
+
+	// A home box forging b's ack under a key naming c, a home host: the
+	// body's Host never carries an ack across to another host.
+	forged, err := json.Marshal(appconfig.ConfigAck{
+		Box: "box-9", Host: "b.shop.example.com", Shape: "unit", At: time.Now(),
+		Restarted: true, RelaySuffixes: maps.Clone(issued),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := home.Put(ctx, appconfig.ConfigAckKey("box-9", "c.shop.example.com"), forged, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	_, out := getJSON(t, relayURL(w.fx, "shop"), w.token)
+	rows := relayRouteRows(t, out)
+	wantRoute(t, rows, "a.shop.example.com", "unit", "adopted at", "restarted")
+	for _, host := range []string{"b.shop.example.com", "c.shop.example.com"} {
+		if got := str(t, rows[host], "delivery"); got != "written, awaiting delivery" {
+			t.Fatalf("%s delivery = %q, want an ack from a fleet the host is not placed on ignored", host, got)
+		}
+	}
+}
+
+// TestRelayFleetAckNeedsTheRegistryPlacement (#966 fix round 1): a host's
+// fleet for a fleet-corner ack comes from the console's registry row alone,
+// and only a row of this account and app. An instance record is a bucket
+// object, not a tenancy boundary: a record that names home cannot make a
+// host home's when the registry places it elsewhere, places it nowhere, or
+// belongs to another account or app, and a record and registry row that disagree
+// fail closed. Each such host reads awaiting delivery even with an ack in
+// home's corner.
+func TestRelayFleetAckNeedsTheRegistryPlacement(t *testing.T) {
+	w := fsrRelayWorld(t, "code-fsr-acks-reg", true)
+	w.fx.srv.cfg.Releases = optInPages{w.fx.rel}
+	ctx := context.Background()
+	fskAway(t, w.fx) // cdef owns the fleet away
+	if status, body := postJSON(t, fleetsURL(w.fx, w.fx.sqid)+"/new", map[string]string{"name": "spare", "bucket": "spare-data"}, w.token); status != http.StatusOK {
+		t.Fatalf("create spare = %d %v", status, body)
+	}
+	for _, c := range []struct {
+		host      string
+		recRegion string // "" = no record
+		reg       *registry.Route
+	}{
+		// control: record and registry agree on home
+		{"a.shop.example.com", "fleet/home", &registry.Route{Account: w.fx.sqid, Region: "fleet/home"}},
+		// the record says home, the registry says spare
+		{"e.shop.example.com", "fleet/home", &registry.Route{Account: w.fx.sqid, Region: "fleet/spare"}},
+		// the record says home, the registry has no row
+		{"f.shop.example.com", "fleet/home", nil},
+		// the record says home, the registry row is another account's
+		{"g.shop.example.com", "fleet/home", &registry.Route{Account: "cdef", Region: "fleet/home"}},
+		// the registry says home, the record says spare: they disagree
+		{"i.shop.example.com", "fleet/spare", &registry.Route{Account: w.fx.sqid, Region: "fleet/home"}},
+		// the registry row is another app's
+		{"j.shop.example.com", "fleet/home", &registry.Route{Account: w.fx.sqid, App: "cart", Region: "fleet/home"}},
+		// the registry places it on another account's fleet
+		{"h.shop.example.com", "", &registry.Route{Account: w.fx.sqid, Region: "fleet/away"}},
+	} {
+		unit := "shop-" + c.host[:1] + ".service"
+		if c.recRegion != "" {
+			if err := provision.CreateRecord(ctx, w.fx.rel, provision.Record{
+				Schema: 1, Host: c.host, Slug: c.host[:1], App: "shop", Account: w.fx.sqid,
+				Kind: "service", Unit: unit, Channel: "stable", Region: c.recRegion,
+				CreatedAt: time.Now().UTC(),
+			}); err != nil {
+				t.Fatalf("record %s: %v", c.host, err)
+			}
+		}
+		if c.reg != nil {
+			rt := *c.reg
+			if rt.App == "" {
+				rt.App = "shop"
+			}
+			rt.Host, rt.Kind, rt.Unit, rt.Status = c.host, "service", unit, "ready"
+			w.fx.addRoute(t, rt)
+		}
+	}
+	fsrEnableRelay(t, w, "shop")
+	issued := relayRecord(t, w.fx, "shop").IssuedSuffixes
+
+	home := release.NewPrefixStore(w.fx.rel, "fleets/home/")
+	for _, host := range []string{"a", "e", "f", "g", "h", "i", "j"} {
+		if err := appconfig.WriteConfigAck(ctx, home, appconfig.ConfigAck{
+			Box: "box-1", Host: host + ".shop.example.com", Shape: "unit", At: time.Now(),
+			Restarted: true, RelaySuffixes: maps.Clone(issued),
+		}); err != nil {
+			t.Fatalf("seed ack %s: %v", host, err)
+		}
+	}
+
+	_, out := getJSON(t, relayURL(w.fx, "shop"), w.token)
+	rows := relayRouteRows(t, out)
+	wantRoute(t, rows, "a.shop.example.com", "unit", "adopted at")
+	for _, host := range []string{"e", "f", "g", "h", "i", "j"} {
+		h := host + ".shop.example.com"
+		if got := str(t, rows[h], "delivery"); got != "written, awaiting delivery" {
+			t.Fatalf("%s delivery = %q, want a fleet-corner ack ignored without the registry's own placement", h, got)
+		}
+	}
+}
+
+// TestRelayStatusSkipsFleetCornerOnADirStore (Astra final re-review): a
+// console whose store has a ListPage but not a truly bounded one (a
+// DirStore enumerates the prefix for each page) never lists the fleet
+// corner, which any fleet box can fill with keys.
+// An ack there is ignored and its route reads awaiting delivery, as
+// before #966.
+func TestRelayStatusSkipsFleetCornerOnADirStore(t *testing.T) {
+	w := fsrRelayWorld(t, "code-fsr-acks-dir", true)
+	ctx := context.Background()
+	rec := &listRecorder{Store: w.fx.rel}
+	w.fx.srv.cfg.Releases = rec
+	rt := registry.Route{Host: "a.shop.example.com", Region: "fleet/home", Account: w.fx.sqid, App: "shop", Kind: "service", Status: "ready", Unit: "shop-a.service"}
+	w.fx.addRoute(t, rt)
+	fsrEnableRelay(t, w, "shop")
+	issued := relayRecord(t, w.fx, "shop").IssuedSuffixes
+	home := release.NewPrefixStore(w.fx.rel, "fleets/home/")
+	if err := appconfig.WriteConfigAck(ctx, home, appconfig.ConfigAck{
+		Box: "box-1", Host: rt.Host, Shape: "unit", At: time.Now(),
+		Restarted: true, RelaySuffixes: maps.Clone(issued),
+	}); err != nil {
+		t.Fatalf("seed ack: %v", err)
+	}
+	rec.mu.Lock()
+	rec.prefixes = nil
+	rec.mu.Unlock()
+
+	_, out := getJSON(t, relayURL(w.fx, "shop"), w.token)
+	rows := relayRouteRows(t, out)
+	if got := str(t, rows[rt.Host], "delivery"); got != "written, awaiting delivery" {
+		t.Fatalf("delivery = %q, want the fleet-corner ack unread on an unbounded store", got)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	for _, p := range rec.prefixes {
+		if strings.HasPrefix(p, "fleets/") {
+			t.Fatalf("listed %q: a console without bounded pages listed the fleet corner", p)
+		}
 	}
 }

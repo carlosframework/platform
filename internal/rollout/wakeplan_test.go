@@ -3,6 +3,7 @@ package rollout
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -575,8 +576,8 @@ func TestAForeignRowsFailedHoldIsHeldDown(t *testing.T) {
 	h.pass()
 	waitFor(t, "the attempt to start", func() bool { _, started, _ := h.act.snapshot(); return len(started) == 1 })
 	// Approved wording (zdd.refuse.attempt-running, zdd.refuse.held-down).
-	if p := h.m.Plan(context.Background(), h.rows.get("a")); p.Refuse != "this instance is still moving to another build" {
-		t.Fatalf("a wake was planned while the instance's attempt ran: %+v", p)
+	if p := h.m.Plan(context.Background(), h.rows.get("a")); p.Refuse != "this instance is still moving to another build" || p.Installing {
+		t.Fatalf("a wake was planned while the instance's attempt ran, or its refusal is marked Installing (#1061): %+v", p)
 	}
 	close(gate)
 	waitFor(t, "the hold-down record", func() bool { return h.book.HeldDown("bab", "blog", "v2", "a") })
@@ -835,6 +836,121 @@ func TestAPlanInItsSlowReadsKeepsItsBuildsFailureRecord(t *testing.T) {
 		release3()
 		if p := <-done; p.Refuse == "" || p.Boot.StagedPath != "" {
 			t.Fatalf("plan %+v: the row moved twice during the plan, want refused", p)
+		}
+	})
+}
+
+// TestNotInstalledRefusalsAreMarkedInstalling (#1061): every refusal that
+// confirms no build is installed for the instance on this box yet carries
+// WakePlan.Installing, so the activator types it (a wait for root's
+// install, never a crash) without reading its text. A row that could not
+// be read or confirmed keeps the same words unmarked (fix round 1, P2):
+// a registry outage keeps its backoff. Other refusals are not marked.
+func TestNotInstalledRefusalsAreMarkedInstalling(t *testing.T) {
+	installing := func(t *testing.T, site string, p activator.WakePlan) {
+		t.Helper()
+		if p.Refuse != "no build is installed for this instance yet" || !p.Installing || p.Boot.StagedPath != "" {
+			t.Fatalf("%s: plan %+v, want the not-installed refusal marked Installing", site, p)
+		}
+	}
+	cold := func(h *harness) {
+		r := h.rows.get("a")
+		r.Version = ""
+		h.rows.put(r)
+	}
+	t.Run("decideWake: nothing installed", func(t *testing.T) {
+		p, _ := decideWake(inputs(wakeRoute("", ""), &FailureBook{}, DefaultPolicy()))
+		installing(t, "decideWake", p)
+	})
+	t.Run("Plan: cold, no installer", func(t *testing.T) {
+		h := newHarness(t, "a")
+		cold(h)
+		h.m.d.Materialize = nil
+		installing(t, "no Materialize", h.m.Plan(context.Background(), h.rows.get("a")))
+	})
+	t.Run("Plan: cold, the install left nothing installed", func(t *testing.T) {
+		h := newHarness(t, "a")
+		cold(h)
+		h.m.d.Materialize = func(context.Context, string) error { return nil }
+		installing(t, "row empty after install", h.m.Plan(context.Background(), h.rows.get("a")))
+	})
+	t.Run("Plan: cold, the install was relayed to root", func(t *testing.T) {
+		// A fresh box (no live link for the host) whose pass relayed its
+		// stage to root (Fable final P2-1): root's install is under way.
+		h := newHarness(t, "a")
+		cold(h)
+		h.m.d.Materialize = func(_ context.Context, host string) error {
+			return fmt.Errorf("materialize %s: %w", host, release.ErrInstallRelayed)
+		}
+		installing(t, "install relayed", h.m.Plan(context.Background(), h.rows.get("a")))
+	})
+	unconfirmed := func(t *testing.T, site string, p activator.WakePlan) {
+		t.Helper()
+		if p.Refuse != "no build is installed for this instance yet" || p.Installing || p.Boot.StagedPath != "" {
+			t.Fatalf("%s: plan %+v, want the same refusal unmarked: nothing confirms a missing install", site, p)
+		}
+	}
+	t.Run("Plan: the row cannot be read after its plan", func(t *testing.T) {
+		h := newHarness(t, "a")
+		h.stage("v2")
+		h.install("v2", "a")
+		rt := h.rows.get("a")
+		h.rows.mu.Lock()
+		h.rows.getErr = func(string) error { return errors.New("registry: disk I/O error") }
+		h.rows.mu.Unlock()
+		unconfirmed(t, "row unreadable after plan", h.m.Plan(context.Background(), rt))
+	})
+	t.Run("Plan: the row cannot be read after a cold install", func(t *testing.T) {
+		h := newHarness(t, "a")
+		cold(h)
+		h.m.d.Materialize = func(context.Context, string) error {
+			h.rows.mu.Lock()
+			h.rows.getErr = func(string) error { return errors.New("registry: disk I/O error") }
+			h.rows.mu.Unlock()
+			return nil
+		}
+		unconfirmed(t, "row unreadable after install", h.m.Plan(context.Background(), h.rows.get("a")))
+	})
+	t.Run("Plan: the row is gone after a cold install", func(t *testing.T) {
+		h := newHarness(t, "a")
+		cold(h)
+		h.m.d.Materialize = func(context.Context, string) error {
+			h.rows.mu.Lock()
+			delete(h.rows.rows, "a")
+			h.rows.mu.Unlock()
+			return nil
+		}
+		unconfirmed(t, "row gone after install", h.m.Plan(context.Background(), registry.Route{Host: "a", Kind: "instance", App: "blog", Account: "bab", Status: "ready", Hibernate: true}))
+	})
+	t.Run("Plan: the row moves twice", func(t *testing.T) {
+		h := newHarness(t, "a")
+		h.stage("v2", "v3", "v4")
+		h.install("v2", "a")
+		h.wakeHost("a")
+		blocked, release := h.blockDemand("v2")
+		defer release()
+		done := h.planAsync(h.rows.get("a"))
+		waitClosed(t, "Plan to read v2's demand", blocked)
+		h.install("v3", "a")
+		blocked3, release3 := h.blockDemand("v3")
+		defer release3()
+		release()
+		waitClosed(t, "the replan to read v3's demand", blocked3)
+		h.install("v4", "a")
+		release3()
+		unconfirmed(t, "moved twice", <-done)
+	})
+	t.Run("other refusals are not marked", func(t *testing.T) {
+		h := newHarness(t, "a")
+		cold(h)
+		h.m.d.Materialize = func(context.Context, string) error { return errors.New("no space left on device") }
+		if p := h.m.Plan(context.Background(), h.rows.get("a")); p.Refuse == "" || p.Installing {
+			t.Fatalf("a failed install: plan %+v, want refused and not marked Installing", p)
+		}
+		down := &FailureBook{}
+		down.Record(FailureRecord{Account: "bab", App: "blog", Build: "v2", Host: "a", HeldDown: []string{"a"}, At: t0})
+		if p, _ := decideWake(inputs(wakeRoute("v2", "v1"), down, DefaultPolicy())); p.Refuse == "" || p.Installing {
+			t.Fatalf("a held-down build: plan %+v, want refused and not marked Installing", p)
 		}
 	})
 }

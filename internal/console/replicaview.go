@@ -34,6 +34,9 @@ const (
 	copyStateFailed  = "failed"  // copy SR-4-C09
 	copyStateUnknown = "unknown" // copy SR-4-C10
 	copyStateMissing = "missing" // copy SR-4-C11
+	// A copy that has never passed its health check, inside the hub's cap
+	// (#1061). Older consoles read it unknown.
+	copyStateStarting = "starting" // copy SR-6-C02
 )
 
 // restartCopiesRefusal refuses `carlos restart` for an app with more than
@@ -201,7 +204,7 @@ func replicaView(rec provision.Record, live replicas.Snapshot, ok bool) replicas
 		}
 		c.Socket, c.BootID = "", ""
 		switch c.State {
-		case copyStateRunning, copyStateDown, copyStateFailed:
+		case copyStateRunning, copyStateDown, copyStateFailed, copyStateStarting:
 		default:
 			c.State = copyStateUnknown
 		}
@@ -233,11 +236,12 @@ func copiesRunning(v replicas.Snapshot) int {
 }
 
 // copiesUnknown is how many of a view's assigned copies have no live
-// reading.
+// reading. A starting copy has no verdict yet either, so it counts here,
+// never as down or failed (#1061).
 func copiesUnknown(v replicas.Snapshot) int {
 	n := 0
 	for _, c := range v.Copies {
-		if c.State == copyStateUnknown {
+		if c.State == copyStateUnknown || c.State == copyStateStarting {
 			n++
 		}
 	}
@@ -247,8 +251,8 @@ func copiesUnknown(v replicas.Snapshot) int {
 // replicaHealthWord is the instance-level health word of a replicated
 // record, from its live view only: Running while any copy is healthy, Not
 // responding when the hub reads every assigned copy down or failed, and
-// otherwise that it cannot tell. A box report saying the instance is awake
-// never makes it Running.
+// otherwise that it cannot tell. A starting copy reads as an unknown one.
+// A box report saying the instance is awake never makes it Running.
 func replicaHealthWord(v replicas.Snapshot) string {
 	if copiesRunning(v) > 0 {
 		return "Running"

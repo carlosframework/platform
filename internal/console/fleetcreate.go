@@ -23,6 +23,12 @@ import (
 // fleetCreateRetryAfter is the Retry-After, in seconds, of a C39 refusal.
 const fleetCreateRetryAfter = "30"
 
+// msgFleetCreateNotRelease is D1's floor refusal when this console's build is
+// not a release version (#1060): build, fleet. copy SR-6-C06
+func msgFleetCreateNotRelease(build, fleet string) string {
+	return fmt.Sprintf("this console runs %s, which is not a release build. it cannot tie new instances to a box of fleet %s. run a release build", build, fleet)
+}
+
 // msgFleetCreateUnavailable is C39: no box of the fleet can take the new
 // instance right now (an incomplete view, sidecars, a release below the
 // label floor, no destination, or a failed mark).
@@ -77,7 +83,8 @@ func (s *Server) fleetCreateApplies(v fleetView, verr error, rec provision.Recor
 // record (release.AuthorizedManifest), and one that cannot be is C39; a record the platform cannot place or move, judged with
 // that verified manifest, is C42; then an incomplete view, sidecars on the fleet, any active box or the console
 // below release.FleetRecordLabelFloor (fleetAtRecordFloor, the label
-// door's check), no destination, and a failed mark are C39 (503), with the
+// door's check; SR-6-C06 with no Retry-After when this console's build is
+// not a release, #1060), no destination, and a failed mark are C39 (503), with the
 // stateless publication refusal between the destination and the mark.
 // Otherwise the box is marked labelled and rec carries it (FleetBox,
 // FleetBoxAt). A new record has no data, so it is not FleetBoxMoved: an
@@ -121,6 +128,12 @@ func (s *Server) fleetCreateLabel(ctx context.Context, reg consoleRegistry, flee
 		return unavailable
 	case !s.fleetAtRecordFloor(v):
 		log.Printf("%s: below the record label floor %s; refused", tag, release.FleetRecordLabelFloor)
+		// A console build that is not a release stays below the floor
+		// (#1060), and retrying never helps: same status, but its own
+		// message, so the door sets no Retry-After (that is C39's only).
+		if build := s.replicaBuild(); release.NotReleaseBuild(build) {
+			return &doorRefusal{Status: unavailable.Status, Msg: msgFleetCreateNotRelease(build, fleet)}
+		}
 		return unavailable
 	}
 	box := v.chooseMoveDestination(rec.Runtime == provision.RuntimeRootfsV1, m != nil && m.Stateless, "")

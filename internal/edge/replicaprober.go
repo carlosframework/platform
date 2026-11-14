@@ -19,6 +19,10 @@ const (
 	replicaProbeInterval = time.Second
 	replicaProbeFail     = 2
 	replicaProbeRise     = 2
+	// replicaStartingCap bounds how long a copy that has never passed its
+	// health check reads starting rather than failed, from when its job
+	// began (#1061): an install and app boot fit well inside it.
+	replicaStartingCap = 15 * time.Minute
 	// copy SR-3-C03
 	replicaFailed = "this copy did not pass its health check"
 	// copy SR-3-C04
@@ -75,6 +79,10 @@ type replicaJob struct {
 	// (count.up). It survives ejection and reconnection, and goes with
 	// the job when Sync replaces it (Risen, R23).
 	risen bool
+	// started is when the prober began tracking this job, on its clock.
+	// A copy that has not risen by started+replicaStartingCap reads
+	// failed, not starting. Like risen, it survives reconnection.
+	started time.Time
 }
 type replicaProber struct {
 	mu      sync.Mutex
@@ -146,7 +154,7 @@ func (p *replicaProber) Sync(routes []registry.Route) {
 		}
 		fleet, _ := registry.FleetPlacement(rt.Region)
 		ctx, cancel := context.WithCancel(context.Background())
-		j := &replicaJob{key: replicaJobKey{rt.Host, rt.ReplicaIncarnation, slot.box}, route: rt, channel: fleet + "/" + slot.box, ctx: ctx, cancel: cancel, done: make(chan struct{})}
+		j := &replicaJob{key: replicaJobKey{rt.Host, rt.ReplicaIncarnation, slot.box}, route: rt, channel: fleet + "/" + slot.box, ctx: ctx, cancel: cancel, done: make(chan struct{}), started: p.clock.Now()}
 		p.reset(j, nil, replicaWaiting)
 		p.jobs[slot] = j
 		p.wg.Add(1)
@@ -282,7 +290,14 @@ func (p *replicaProber) record(j *replicaJob, conn *tunnelConn, c replicas.Copy,
 		current.sample.State = "unknown"
 		current.sample.Reason = replicaWaiting
 		if current.count.fails >= replicaProbeFail {
-			current.sample.State, current.sample.Reason = "failed", replicaFailed
+			// A copy that has never passed is starting (an install or an
+			// app boot), until the cap says it is not coming up (#1061).
+			// Display only: Select and Live read Healthy, not State.
+			if current.risen || p.clock.Now().Sub(current.started) >= replicaStartingCap {
+				current.sample.State, current.sample.Reason = "failed", replicaFailed
+			} else {
+				current.sample.State = "starting"
+			}
 		}
 	}
 }

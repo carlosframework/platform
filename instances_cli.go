@@ -1318,6 +1318,11 @@ var labelUnmovableReasons = map[string]string{
 // "console": it is this console that is below the floor.
 const labelFloorConsole = "the console" // approved copy (C49), Luna review by Paul's delegation 2026-11-14
 
+// labelFloorNotRelease is the floor refusal when the build that failed it is
+// not a release version (#1060), so it cannot be ordered against the floor:
+// who, build, floor, fleet. A release never reported keeps C29. copy SR-6-C04
+const labelFloorNotRelease = "%s runs %s, which is not a release version. tying instances to boxes needs release %s or later on the console and every active box of fleet %s"
+
 // instanceLabelBinding mirrors the door's labelBinding.
 type instanceLabelBinding struct {
 	Box         string `json:"box"`
@@ -1572,6 +1577,9 @@ func labelRefusal(host string, a *instanceLabelAnswer) string {
 		who := a.FloorBox
 		if who == "console" {
 			who = labelFloorConsole
+		}
+		if release.NotReleaseBuild(a.FloorRelease) {
+			return fmt.Sprintf(labelFloorNotRelease, who, a.FloorRelease, a.Floor, a.Fleet)
 		}
 		return fmt.Sprintf(labelFloor, who, a.FloorRelease, a.Floor, a.Fleet)
 	case "not_serving":

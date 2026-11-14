@@ -3130,6 +3130,24 @@ func TestCreateRefusesBelowLabelFloor(t *testing.T) {
 		fx.srv.consoleBuild = release.StatelessReplicasFloor
 		wantFleetCreateRefused(t, fx, reg, token, "a.example.com")
 	})
+	// #1060: a console whose build is not a release is still below the
+	// floor, but retrying never helps, so it answers SR-6-C06 with the same
+	// 503 and no Retry-After, and writes nothing.
+	t.Run("the console not on a release build", func(t *testing.T) {
+		fx, token, reg := d1World(t, "code-d1-floor-notrelease", "pi-1", "pi-2")
+		fx.srv.consoleBuild = "ac9ee36"
+		code, hdr, raw := rawReq(t, http.MethodPost, instancesURL(fx, fx.sqid, "shop"), token, `{"host":"a.example.com"}`)
+		want := "this console runs ac9ee36, which is not a release build. it cannot tie new instances to a box of fleet pi. run a release build"
+		if code != http.StatusServiceUnavailable || hdr.Get("Retry-After") != "" || errorOf(t, raw) != want {
+			t.Fatalf("create = %d (Retry-After %q) %s; want 503, no Retry-After and SR-6-C06", code, hdr.Get("Retry-After"), raw)
+		}
+		noShopRecord(t, fx, "a.example.com")
+		for _, b := range []string{"pi-1", "pi-2"} {
+			if boxRow(t, reg, b).LabelledAt != 0 {
+				t.Fatalf("%s marked labelled", b)
+			}
+		}
+	})
 	t.Run("a platform box below the box floor", func(t *testing.T) {
 		fx, token, reg := d1World(t, "code-d1-floor-deploy", "pi-1", "pi-2")
 		writeFleetBoxOn(t, fx, "", "box-1", "", true, time.Now(), "v0.32.9")

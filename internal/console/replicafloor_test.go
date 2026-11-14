@@ -139,6 +139,11 @@ func TestReplicaFloorEnablesOnlyCompleteFleet(t *testing.T) {
 			}
 		}, 0, ""},
 		{"old-console", func(t *testing.T, fx *consoleFixture) { fx.srv.consoleBuild = replicaBelow }, 409, floorMsg},
+		// #1060: a console build that is not a release stays below the
+		// floor, and the refusal says why (SR-6-C03) instead of asking for
+		// an update.
+		{"non-release-console", func(t *testing.T, fx *consoleFixture) { fx.srv.consoleBuild = "ac9ee36" }, 409,
+			fmt.Sprintf("copies above 1 need the console on release %s or later. this console runs ac9ee36, which is not a release version", release.StatelessReplicasFloor)},
 		{"channel-at-floor", func(t *testing.T, fx *consoleFixture) {
 			rfPublish(t, fx, "stable", replicaBelow)
 			rfPublish(t, fx, "stable", release.StatelessReplicasFloor)

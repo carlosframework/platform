@@ -678,6 +678,12 @@ func serve() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// A build that is not a release version keeps every release floor off
+	// (#1060): say so once, here, rather than leave each floor to fail
+	// silently.
+	if msg, ok := srv.NotReleaseBuildWarning(); ok {
+		log.Print(msg)
+	}
 	// The hostname history's mode, read once before the console serves
 	// (nearest-region never-reuse spec §3a): one GET per start. Bounded, and
 	// a failure is left for the first door that needs it, which refuses.

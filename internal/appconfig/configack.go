@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"strings"
@@ -215,6 +216,10 @@ func LatestConfigAck(ctx context.Context, s release.Store, host string) (*Config
 	return best, nil
 }
 
+// configAckReadMax bounds what WriteConfigAck reads of an existing ack when
+// the store hands no ETag with the stream. A real ack is well under 1 KiB.
+const configAckReadMax = 64 << 10
+
 // WriteConfigAck writes ack, get-then-put with the CAS etag of whatever is
 // there now — "" (create) only when nothing is. An ack is rewritten on
 // every sync that changes delivery, unlike release.Store.Put's create-only
@@ -232,7 +237,7 @@ func WriteConfigAck(ctx context.Context, s release.Store, ack ConfigAck) error {
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
 		etag := ""
-		_, curEtag, err := s.Get(ctx, key)
+		curEtag, err := configAckETag(ctx, s, key)
 		switch {
 		case errors.Is(err, os.ErrNotExist):
 			// no existing record: create-only Put below.
@@ -251,6 +256,67 @@ func WriteConfigAck(ctx context.Context, s release.Store, ack ConfigAck) error {
 		return nil
 	}
 	return lastErr
+}
+
+// ReplaceConfigAckBlind writes ack without reading the key first: a Delete,
+// then a create-only Put. It is the root adopt pass's writer on a door box
+// (#966), where the ack key sits in the fleet corner that any box of the
+// fleet can write, and root must not query a box-writable path at all
+// (AGENTS.md, the root census rule), not even for an ETag.
+//
+// WriteConfigAck reads first only because Store.Put has no unconditional
+// form (create-only or replace-on-ETag) and the store door refuses a PUT
+// with neither precondition; nothing in an ack is monotonic and no reader
+// compares versions. So delete-then-create loses nothing: if another writer
+// recreates the key between the two calls the Put fails with
+// ErrCASConflict and that writer's ack stands until the next sync that
+// changes delivery, which any box of the fleet could already arrange by
+// overwriting the key. Neither result is inspected beyond the error.
+func ReplaceConfigAckBlind(ctx context.Context, s release.Store, ack ConfigAck) error {
+	body, err := json.Marshal(ack)
+	if err != nil {
+		return err
+	}
+	key := ConfigAckKey(ack.Box, ack.Host)
+	delErr := s.Delete(ctx, key)
+	if _, err := s.Put(ctx, key, body, ""); err != nil {
+		return errors.Join(delErr, err)
+	}
+	return nil
+}
+
+// configAckETag is the ETag of the ack at key, read without buffering or
+// parsing its body (#966 fix round 1). On a door box the key sits in the
+// fleet corner, which any box of that fleet can write, and the root adopt
+// pass writes acks too, so the existing object is untrusted bytes of any
+// size. A store that hands an ETag with the stream (S3, the store door, a
+// prefix over either) is closed unread. One that does not (DirStore)
+// is read through a configAckReadMax cap, discarded, and only then asked for
+// its ETag; a larger object is refused, never overwritten. A store with no
+// streaming read at all is a test fake and is read whole, as before.
+func configAckETag(ctx context.Context, s release.Store, key string) (string, error) {
+	o, ok := s.(release.Opener)
+	if !ok {
+		_, etag, err := s.Get(ctx, key)
+		return etag, err
+	}
+	rc, etag, err := o.Open(ctx, key)
+	if err != nil {
+		return "", err
+	}
+	defer rc.Close()
+	if etag != "" {
+		return etag, nil
+	}
+	n, err := io.Copy(io.Discard, io.LimitReader(rc, configAckReadMax+1))
+	if err != nil {
+		return "", err
+	}
+	if n > configAckReadMax {
+		return "", fmt.Errorf("config ack %s: the existing object is over %d bytes, so it is not an ack and is left alone", key, configAckReadMax)
+	}
+	_, etag, err = s.Get(ctx, key)
+	return etag, err
 }
 
 // carlosRelayVar is the well-known var name relay enable's config write

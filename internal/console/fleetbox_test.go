@@ -208,8 +208,10 @@ func TestGateNeedsEveryDeploymentBoxCurrent(t *testing.T) {
 	wantCreateUnavailable(t, fx, token, "c.example.com")
 	piBeat(t, fx, "pi-2", true, time.Now(), release.FleetRecordLabelFloor)
 
-	// The console itself below the floor.
-	fx.srv.consoleBuild = "dev"
+	// The console itself below the floor: a release before it. A build
+	// that is not a release (#1060) answers SR-6-C06 instead, covered by
+	// TestCreateRefusesBelowLabelFloor.
+	fx.srv.consoleBuild = release.StatelessReplicasFloor
 	wantCreateUnavailable(t, fx, token, "d.example.com")
 	fx.srv.consoleBuild = release.FleetRecordLabelFloor
 

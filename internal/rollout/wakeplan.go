@@ -72,7 +72,7 @@ func decideWake(in wakeInputs) (activator.WakePlan, error) {
 	if installed == "" {
 		// Plan installs a cold host first; a plan for a host with nothing
 		// installed refuses rather than let the live link run unplanned.
-		return activator.WakePlan{Refuse: "no build is installed for this instance yet"}, nil
+		return notInstalledPlan(), nil
 	}
 	hasGood := rt.GoodVersion != "" && rt.GoodDigest != ""
 	good := release.StagedIdentity{Version: rt.GoodVersion, StagedPath: release.VersionPath(in.OptDir, acct, rt.GoodVersion, app),
@@ -281,18 +281,31 @@ func (m *Manager) Plan(ctx context.Context, rt registry.Route) (plan activator.W
 		// Nothing managed ever runs through an empty plan: the live-link
 		// wake would materialize the channel head and exec it unplanned.
 		if m.d.Materialize == nil {
-			return activator.WakePlan{Refuse: "no build is installed for this instance yet"}
+			return notInstalledPlan()
 		}
 		if err := m.d.Materialize(ctx, rt.Host); err != nil {
 			m.d.Logf("rollout: %s: install before its wake: %v", rt.Host, err)
+			if errors.Is(err, release.ErrInstallRelayed) {
+				// A box with no live link for the host relayed its stage
+				// to root (Fable final P2-1): root's install is under
+				// way, so this is the same install wait as a row with no
+				// installed build, not a failed install.
+				return notInstalledPlan()
+			}
 			return activator.WakePlan{Refuse: "its build could not be installed"}
 		}
 		fresh, err := m.d.Routes.Get(rt.Host)
-		if err != nil || fresh == nil || fresh.Version == "" {
+		if err != nil || fresh == nil {
+			// The row could not be read: nothing confirms the build is
+			// missing, so the refusal is not an install wait (#1061 fix
+			// round 1): a registry outage keeps its backoff.
 			if err != nil {
 				m.d.Logf("rollout: %s: read the row after its install: %v", rt.Host, err)
 			}
-			return activator.WakePlan{Refuse: "no build is installed for this instance yet"}
+			return unconfirmedPlan()
+		}
+		if fresh.Version == "" {
+			return notInstalledPlan()
 		}
 		rt = *fresh
 	}
@@ -306,18 +319,42 @@ func (m *Manager) Plan(ctx context.Context, rt registry.Route) (plan activator.W
 			if err != nil {
 				m.d.Logf("rollout: %s: read the row after its plan: %v", rt.Host, err)
 			}
-			return activator.WakePlan{Refuse: "no build is installed for this instance yet"}
+			return unconfirmedPlan()
 		}
 		if fresh.Version == rt.Version {
 			return plan
 		}
 		if again {
 			m.d.Logf("rollout: %s: its installed build moved twice while its wake was planned (%s, now %s); refusing the wake", rt.Host, rt.Version, fresh.Version)
-			return activator.WakePlan{Refuse: "no build is installed for this instance yet"}
+			return unconfirmedPlan()
 		}
 		m.d.Logf("rollout: %s: its installed build moved from %s to %s while its wake was planned; planning again", rt.Host, rt.Version, fresh.Version)
 		rt = *fresh
 	}
+}
+
+// notInstalledRefusal is a wake's refusal while no build is confirmed
+// installed for the instance on this box: its row, read, has no installed
+// build (notInstalledPlan), or its row could not be read or confirmed
+// (unconfirmedPlan). The words are the same; only the first is typed.
+const notInstalledRefusal = "no build is installed for this instance yet"
+
+// notInstalledPlan is notInstalledRefusal's plan for a row read with no
+// installed build, marked Installing so the activator types it
+// (errBuildNotInstalled): a wait for root's install, not a failure of the
+// build, which a joining copy's permitted step waits for within its bound
+// (#1061). Only a confirmed missing install is marked.
+func notInstalledPlan() activator.WakePlan {
+	return activator.WakePlan{Refuse: notInstalledRefusal, Installing: true}
+}
+
+// unconfirmedPlan is notInstalledRefusal's plan when the row could not be
+// read after an install or a plan, or moved twice during the plan: nothing
+// confirms a missing install, so it is not marked (#1061 fix round 1, P2),
+// and the activator counts it as it counts any unclassified failure (a
+// registry outage backs off).
+func unconfirmedPlan() activator.WakePlan {
+	return activator.WakePlan{Refuse: notInstalledRefusal}
 }
 
 // movingRefusal is a wake's refusal while the instance's attempt has not

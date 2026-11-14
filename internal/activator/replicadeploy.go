@@ -106,6 +106,7 @@ func (a *Service) SetReplicaDeploy(host string, deploy replicas.Deploy, box stri
 		a.replicaPolicies = make(map[string]replicaPolicy)
 	}
 	a.replicaPolicies[host] = replicaPolicy{deploy: deploy.Clone(), box: box}
+	a.bindInstallTargetLocked(host, deploy.Incarnation, deploy.Target.Version)
 }
 
 // replicaPolicyAllows is Allows over the observed policy for rt's lifetime
@@ -451,7 +452,9 @@ var replicaRestartBound = residentPoll + workerStartBound
 //
 // The bound counts from the first step that finds it so, and holds while
 // the copy's cold wakes keep failing; any awake generation resets it
-// (ReplicaSwap). Past it, the answer is switched, failed, once the stop is
+// (ReplicaSwap). A copy waiting for its configuration or for its build's
+// install keeps the step open past it, each up to its own bound (below).
+// Past it, the answer is switched, failed, once the stop is
 // proven (below): the ACK resolves the permit and halts the
 // deploy, and a retry, a fix build or a rollback can begin. decided is
 // false when the evidence does not hold: the step goes on.
@@ -467,7 +470,7 @@ func (a *Service) replicaRestartedFailure(ctx context.Context, at Attempt, deplo
 		return SwapResult{}, false
 	}
 	a.mu.Lock()
-	for _, why := range []string{keptSecrets, keptConfig} {
+	for _, why := range []string{keptSecrets, keptConfig, keptInstall} {
 		if a.fences[at.Host] == key.permit && a.fenceOwners[at.Host] == replicaKeptOwner(why, key.id, key.permit) {
 			// Already answered kept for this permit, its fence held since.
 			a.mu.Unlock()
@@ -495,10 +498,27 @@ func (a *Service) replicaRestartedFailure(ctx context.Context, at Attempt, deplo
 	if st := a.residents[at.Host]; st != nil {
 		configSince = st.configSince
 	}
+	// The install wait, for this row lifetime and target (installKeyLocked:
+	// SetReplicaDeploy above observed this deploy).
+	installSince := a.installWaitLocked(*rt)
 	if !configSince.IsZero() && a.now().Before(configSince.Add(releaseConfigBound)) {
 		a.mu.Unlock()
 		res := abandon(errSwapNotAwake)
 		res.Reason = "this copy holds the permit and waits for its configuration; the step stays open"
+		return res, true
+	}
+	// A copy whose wakes are refused because no build is installed on its
+	// box yet (#1061: a join onto a fresh box, root's install not stamped)
+	// keeps its step open likewise, up to releaseInstallBound from its
+	// first such refusal; past it, it answers kept with the install's
+	// reason, so the ACK halts the join without blaming the build. While
+	// the wait is set it is never answered switched-failed (fix round 2):
+	// only a started generation, its crash, or a new row lifetime or
+	// target clears it.
+	if !installSince.IsZero() && a.now().Before(installSince.Add(releaseInstallBound)) {
+		a.mu.Unlock()
+		res := abandon(errSwapNotAwake)
+		res.Reason = "this copy holds the permit and waits for its build to be installed; the step stays open"
 		return res, true
 	}
 	a.mu.Unlock()
@@ -518,12 +538,15 @@ func (a *Service) replicaRestartedFailure(ctx context.Context, at Attempt, deplo
 	// and the ACK (#511 drill 1 round 1, Astra A1).
 	a.mu.Lock()
 	st := a.residents[at.Host]
+	installing := !a.installWaitLocked(*rt).IsZero()
 	why := ""
 	switch {
 	case st != nil && !st.secretsSince.IsZero():
 		why = keptSecrets
 	case st != nil && !st.configSince.IsZero():
 		why = keptConfig
+	case installing:
+		why = keptInstall
 	}
 	a.mu.Unlock()
 	owner := fmt.Sprintf("replica-restart:%s:%d", key.id, key.permit)
@@ -548,7 +571,8 @@ func (a *Service) replicaRestartedFailure(ctx context.Context, at Attempt, deplo
 	if why != "" {
 		// Its wakes were refused for the instance's shared secrets (a
 		// joining copy whose escrow is not complete; #511 drill 1, R21),
-		// or for its configuration past releaseConfigBound (round 2): the
+		// or for its configuration past releaseConfigBound (round 2), or
+		// for its build's install past releaseInstallBound (#1061): the
 		// target never started here. The answer is kept, not switched, so
 		// the ACK resolves the permit and halts the deploy, and this copy
 		// is not left allowed a build it cannot start.
@@ -560,12 +584,20 @@ func (a *Service) replicaRestartedFailure(ctx context.Context, at Attempt, deplo
 // replicaKeptFencePrefix owns the fence of a kept answer (replicaKeptOwner).
 const replicaKeptFencePrefix = "replica-kept:"
 
-// Why a permitted step answered kept: the shared secrets, or the
-// configuration (round 2).
+// Why a permitted step answered kept: the shared secrets, the
+// configuration (round 2), or the build's install (#1061).
 const (
 	keptSecrets = "secrets"
 	keptConfig  = "config"
+	keptInstall = "install"
 )
+
+// releaseInstallBound is how long a joining copy's permitted step waits,
+// from its first wake refused because no build is installed on its box
+// yet, before it answers kept (#1061): an image download onto a fresh box
+// plus the agent's stage-request retries. Past it the join halts and the
+// existing copies keep serving; it is never answered switched.
+var releaseInstallBound = 10 * time.Minute
 
 // replicaKeptOwner is the owner of the kept answer's fence, for why, for
 // permit of attempt id.
@@ -575,14 +607,18 @@ func replicaKeptOwner(why, id string, permit uint64) string {
 
 // replicaKeptFor reports whether owner is a kept fence of permit of id.
 func replicaKeptFor(owner, id string, permit uint64) bool {
-	return owner == replicaKeptOwner(keptSecrets, id, permit) || owner == replicaKeptOwner(keptConfig, id, permit)
+	return owner == replicaKeptOwner(keptSecrets, id, permit) || owner == replicaKeptOwner(keptConfig, id, permit) ||
+		owner == replicaKeptOwner(keptInstall, id, permit)
 }
 
 // replicaKeptAnswer is a permitted step's proven kept answer, for why.
 func replicaKeptAnswer(why string) SwapResult {
 	reason := replicaSecretsRefusal
-	if why == keptConfig {
+	switch why {
+	case keptConfig:
 		reason = replicaConfigRefusal
+	case keptInstall:
+		reason = replicaInstallRefusal
 	}
 	return SwapResult{Outcome: SwapAbandoned, Proven: true, Reason: reason}
 }
@@ -591,6 +627,11 @@ func replicaKeptAnswer(why string) SwapResult {
 // because its configuration was not written on its box within
 // releaseConfigBound (round 2). copy SR-4-C92
 const replicaConfigRefusal = "the new copy's configuration was not written on its box in time, so it did not start. existing copies keep serving"
+
+// replicaInstallRefusal is the kept answer of a copy that never started
+// because no build was installed for it on its box within
+// releaseInstallBound (#1061). copy SR-6-C01
+const replicaInstallRefusal = "the new copy's build was not installed on its box within 10 minutes, so it did not start. existing copies keep serving"
 
 // replicaSecretsRefusal is the answer of a copy that never started for
 // want of the instance's shared secrets: its permitted step's, which halts

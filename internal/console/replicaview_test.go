@@ -224,6 +224,43 @@ func TestReplicaVisibilityPrefersLiveHealth(t *testing.T) {
 	}
 }
 
+// A copy the hub reads starting (never passed, inside its cap; #1061) is
+// listed as starting and counts as an unknown copy, never a failed one: an
+// instance whose other copy failed reads that it cannot tell, not Not
+// responding, and the overview says the copy's status is unknown.
+func TestReplicaVisibilityStartingIsNotFailed(t *testing.T) {
+	fx, _, _, rec := replicaViewFx(t, "code-rv-starting", 2)
+	browser := signInPaul(t, fx.consoleFixture)
+
+	hubSays(fx, rec, nil,
+		hubCopy(rec, "b1", "running", true, "v2", 2, 2),
+		hubCopy(rec, "b2", "starting", true, "v2", 0, 2))
+	got := onlyShopHost(t, mustList(t, fx))
+	if c := got.Copies[1]; c.Box != "b2" || c.State != "starting" || c.Healthy {
+		t.Fatalf("b2 %+v, want starting and not healthy", c)
+	}
+	if got.Health != "Running" {
+		t.Fatalf("health %q, want Running while one copy is", got.Health)
+	}
+	if tile := copiesLine(t, fx, browser); !strings.Contains(tile, "1 of 2 copies have unknown status; 1 are known to be running") {
+		t.Fatalf("overview tile with one copy starting:\n%s", tile)
+	}
+
+	hubSays(fx, rec, nil,
+		hubCopy(rec, "b1", "failed", false, "v2", 0, 2),
+		hubCopy(rec, "b2", "starting", false, "v2", 0, 2))
+	got = onlyShopHost(t, mustList(t, fx))
+	if c := got.Copies[1]; c.State != "starting" {
+		t.Fatalf("b2 %+v, want starting", c)
+	}
+	if got.Health != healthUnknown {
+		t.Fatalf("health %q with one copy failed and one starting, want %q", got.Health, healthUnknown)
+	}
+	if tile := copiesLine(t, fx, browser); !strings.Contains(tile, "1 of 2 copies have unknown status; 0 are known to be running") {
+		t.Fatalf("overview tile with one copy failed and one starting:\n%s", tile)
+	}
+}
+
 // mustList lists shop with no query.
 func mustList(t *testing.T, fx *interactiveFx) []listedInstance {
 	t.Helper()

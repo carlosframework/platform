@@ -41,7 +41,7 @@ func statelessReplicaCopyRows(t *testing.T) []copyRow {
 	// The deck contains a continued table after a blank line (SR-2-C17).
 	normalized := strings.Join(lines, "\n")
 	normalized = strings.ReplaceAll(normalized, "\n\n| SR-", "\n| SR-")
-	rows, err := parseCopyTableStatuses(normalized, statelessReplicaCopyDeck, regexp.MustCompile(`^SR-[1-4]-C[0-9]{2}$`), "an SR-<plan>-C<nn>", "pending", "approved")
+	rows, err := parseCopyTableStatuses(normalized, statelessReplicaCopyDeck, regexp.MustCompile(`^SR-[1-6]-C[0-9]{2}$`), "an SR-<plan>-C<nn>", "pending", "approved")
 	if err != nil {
 		t.Fatal(err)
 	}

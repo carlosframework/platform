@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -128,5 +130,73 @@ func TestOnStageBlockedUnsetByDefault(t *testing.T) {
 	c.stageBlocked("h", "v", syscall.EROFS)
 	if !called {
 		t.Error("hook not invoked")
+	}
+}
+
+// A pass that is about to relay a blocked live swap to the root pass must not
+// also print "repoint failed": the relay is the handling, not a failure. The
+// same refusal with no relay hook still prints it.
+func TestRelayedRepointDoesNotPrintFailure(t *testing.T) {
+	if os.Geteuid() == 0 || runtime.GOOS == "windows" {
+		t.Skip("requires Unix directory permissions enforced for a non-root user")
+	}
+	ctx := context.Background()
+	const host = "quiet.example.com"
+	run := func(opts ...PassOption) (out string, live string) {
+		s := NewDirStore(t.TempDir())
+		priv, pub := testKeys(t)
+		opt := t.TempDir()
+		reg := testRegistry(t)
+		t.Cleanup(func() { reg.Close() })
+		for _, ver := range []string{"v1", "v2"} {
+			shipRelease(t, s, "bab", "myapp", ver, adoptPlatform, []byte(ver))
+		}
+		if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v1"); err != nil {
+			t.Fatal(err)
+		}
+		addRoute(t, reg, host, "myapp", "canary/x", false)
+		if err := Pass(ctx, reg, s, pub, opt, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ensureStaged(ctx, s, opt, "bab", "myapp", "v2", host); err != nil {
+			t.Fatal(err)
+		}
+		if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v2"); err != nil {
+			t.Fatal(err)
+		}
+		live = filepath.Dir(LiveLink(opt, host))
+		t.Cleanup(func() { os.Chmod(live, 0o755) })
+		if err := os.Chmod(live, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		old := os.Stdout
+		os.Stdout = w
+		perr := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }, opts...)
+		os.Stdout = old
+		w.Close()
+		b, _ := io.ReadAll(r)
+		r.Close()
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		return string(b), live
+	}
+
+	var relayed int
+	out, _ := run(OnStageBlocked(func(string, string, error) { relayed++ }))
+	if relayed != 1 {
+		t.Fatalf("relays = %d, want 1", relayed)
+	}
+	if strings.Contains(out, "repoint failed") {
+		t.Errorf("relayed refusal still printed a repoint failure:\n%s", out)
+	}
+
+	out, _ = run()
+	if !strings.Contains(out, "repoint failed") {
+		t.Errorf("an unrelayed refusal must still print a repoint failure:\n%s", out)
 	}
 }

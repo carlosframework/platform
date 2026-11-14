@@ -3,6 +3,7 @@ package release
 import (
 	"context"
 	"crypto/ed25519"
+	"errors"
 	"fmt"
 	"os"
 
@@ -45,14 +46,34 @@ import (
 // stage to the root pass instead of just erroring (the agent's
 // materializeHook does exactly this). BakeDir is always set first and is not
 // the caller's to override.
+//
+// An absent link after a pass that relayed this host's stage to root (the
+// caller's OnStageBlocked fired for it) is ErrInstallRelayed: the install is
+// under way in root's pass, not failed, so a caller may wait for it.
 func MaterializeHost(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.PublicKey, optDir, dataDir, host string, opts ...PassOption) error {
 	only := func(rt registry.Route) bool { return rt.Host == host }
-	if err := PassFilter(ctx, reg, s, pub, optDir, nil, only, append([]PassOption{BakeDir(dataDir)}, opts...)...); err != nil {
+	relayed := false
+	noteRelay := func(c *passConfig) {
+		inner := c.stageBlocked
+		if inner == nil {
+			return // no relay wired: nothing reaches root, so nothing to wait for
+		}
+		c.stageBlocked = func(h, ver string, err error) {
+			if h == host {
+				relayed = true
+			}
+			inner(h, ver, err)
+		}
+	}
+	passOpts := append(append([]PassOption{BakeDir(dataDir)}, opts...), noteRelay)
+	if err := PassFilter(ctx, reg, s, pub, optDir, nil, only, passOpts...); err != nil {
 		return fmt.Errorf("materialize %s: %w", host, err)
 	}
 	link := LiveLink(optDir, host)
 	target, err := os.Readlink(link)
 	switch {
+	case err != nil && os.IsNotExist(err) && relayed:
+		return fmt.Errorf("materialize %s: %w", host, ErrInstallRelayed)
 	case err != nil && os.IsNotExist(err):
 		return fmt.Errorf("materialize %s: %s", host, noHeadReason(ctx, reg, s, pub, host))
 	case err != nil:
@@ -65,6 +86,11 @@ func MaterializeHost(ctx context.Context, reg *registry.Registry, s Store, pub e
 	}
 	return nil
 }
+
+// ErrInstallRelayed is MaterializeHost's error when the host has no live
+// link because its pass could not stage or point the build and relayed that
+// to root's pass (OnStageBlocked): an install in progress, not a failure.
+var ErrInstallRelayed = errors.New("its install is relayed to the root pass")
 
 // noAdoptableHead is what an absent live link means when nothing more
 // specific can be PROVEN: the channel has no pointer, the pointer would not

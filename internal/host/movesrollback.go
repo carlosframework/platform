@@ -1579,6 +1579,7 @@ func (r *rollbackRun) ownership(ctx context.Context, j *moves.Journal) (rollback
 			}
 		}
 	}
+	// Root ack key: a door box writes under fleets/<fleet>/ (configAckStore, #966); moves refuse fleet routes.
 	body, _, err := r.s.Get(ctx, appconfig.ConfigAckKey(cfg.Box, host))
 	switch {
 	case errors.Is(err, os.ErrNotExist):

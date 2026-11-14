@@ -257,6 +257,14 @@ func TestInstancesLabelRefusalExitsNonZero(t *testing.T) {
 			"box-2 runs v0.34.0. tying instances to boxes needs v9.9.9 or later on the console and every active box of fleet pi"},
 		{"floor: the console", refused("floor", map[string]any{"floor_box": "console", "floor_release": "v0.34.0", "floor": "v9.9.9"}), nil,
 			"the console runs v0.34.0. tying instances to boxes needs v9.9.9 or later on the console and every active box of fleet pi"},
+		// #1060: a release never reported keeps C29; a build that is not a
+		// release says so (SR-6-C04), for a box or for the console.
+		{"floor: unknown", refused("floor", map[string]any{"floor_box": "box-2", "floor_release": "unknown", "floor": "v9.9.9"}), nil,
+			"box-2 runs unknown. tying instances to boxes needs v9.9.9 or later on the console and every active box of fleet pi"},
+		{"floor: a box not on a release build", refused("floor", map[string]any{"floor_box": "box-2", "floor_release": "ac9ee36", "floor": "v9.9.9"}), nil,
+			"box-2 runs ac9ee36, which is not a release version. tying instances to boxes needs release v9.9.9 or later on the console and every active box of fleet pi"},
+		{"floor: the console not on a release build", refused("floor", map[string]any{"floor_box": "console", "floor_release": "ac9ee36", "floor": "v9.9.9"}), nil,
+			"the console runs ac9ee36, which is not a release version. tying instances to boxes needs release v9.9.9 or later on the console and every active box of fleet pi"},
 		{"not_serving", refused("not_serving", map[string]any{"box": "box-2"}), []string{"--box", "box-2"},
 			"box-2 is not the box serving it now. only that box can be named for now"},
 		{"disagree", refused("disagree", map[string]any{"hub_box": "box-2", "agree": false, "serving_box": "", "box": ""}), nil,
