@@ -21,14 +21,18 @@ import (
 
 const (
 	copiesStopping = "copies are still stopping on other boxes. wait for that to finish before selecting a release with a local database"
-	copiesBounds   = "copies must be a whole number of at least 1"
-	copiesCapacity = "%d copies need %d eligible boxes. this fleet has %d"
-	copiesRelease  = "more than one copy requires a stateless, always-on release. set --copies 1 before selecting this release"
-	copiesFloor    = "copies above 1 need every fleet box and the console on %s or later. update them and try again"
-	copiesUnread   = "could not check every instance, release and fleet box, so the copy count was left unchanged. try again"
-	copiesManaged  = "more than one copy is available for platform-managed instances on an owned fleet only"
-	copiesMoving   = "this instance has an import or move in progress. finish it before changing the copy count"
-	copiesOverlap  = "more than one copy needs a release and app policy that let each copy switch builds while its old build keeps serving. change them first"
+	// copiesUnlabelledGrowth (#1008, draft for copy review): host, fleet.
+	copiesUnlabelledGrowth = "%s runs a release without a local database and is not tied to a box of fleet %s, so a second active box would stop it. move it to a release with a local database before adding a box"
+	// copiesUnlabelled (#1008, draft for copy review): host, fleet.
+	copiesUnlabelled = "%s is not tied to one box of fleet %s, and that fleet has more than one box. a release without a local database needs that first, so keep this app on a release with a local database for now"
+	copiesBounds     = "copies must be a whole number of at least 1"
+	copiesCapacity   = "%d copies need %d eligible boxes. this fleet has %d"
+	copiesRelease    = "more than one copy requires a stateless, always-on release. set --copies 1 before selecting this release"
+	copiesFloor      = "copies above 1 need every fleet box and the console on %s or later. update them and try again"
+	copiesUnread     = "could not check every instance, release and fleet box, so the copy count was left unchanged. try again"
+	copiesManaged    = "more than one copy is available for platform-managed instances on an owned fleet only"
+	copiesMoving     = "this instance has an import or move in progress. finish it before changing the copy count"
+	copiesOverlap    = "more than one copy needs a release and app policy that let each copy switch builds while its old build keeps serving. change them first"
 	// copy SR-4-C85 (#511 drill 1, R19)
 	copiesSize = "%d copies need %d boxes with room for size %s. this fleet has %d. choose a smaller size"
 	// copy SR-4-C91 (#511 drill 1 round 1, Astra A2)
@@ -212,6 +216,9 @@ func (s *Server) copiesRefusal(ctx context.Context, acct *Account, app string, n
 	recs, err := placeRecords(ctx, s.cfg.Releases, provision.JudgeFrom(ctx), acct.Sqid, app)
 	if err != nil {
 		return unread()
+	}
+	if ref := unlabelledFleetRecordRefusal(reg, recs); ref != nil {
+		return ref
 	}
 	// A durable create allocation may publish its body during recovery.
 	// Do not admit a larger count while that record is still pending.
@@ -423,4 +430,164 @@ func (s *Server) copiesSizeRefusal(ctx context.Context, acct *Account, app strin
 		}
 	}
 	return nil
+}
+
+// statelessPublicationRefusal is the check every door that selects a
+// stateless build for an app's instances asks (promote, new canary,
+// rollback, fast-track, instance create): the runtime floor, then
+// unlabelledFleetRefusal (#1008). Hibernating stateless builds included:
+// their wake needs the coordinator too.
+func (s *Server) statelessPublicationRefusal(ctx context.Context, sqid, app, channel string, m *release.Manifest, fleet *fleetView, box string) *doorRefusal {
+	if ref := s.statelessRuntimeRefusal(ctx, channel, m, fleet, box); ref != nil {
+		return ref
+	}
+	if m == nil || !m.Stateless {
+		return nil
+	}
+	return s.unlabelledFleetRefusal(ctx, sqid, app)
+}
+
+// unlabelledFleetRefusal refuses a release without a local database, or
+// more than one copy, for an app with a live instance whose record is
+// placed on a fleet but tied to no box (no fleet_box, no replica
+// assignment) while that fleet has more than one active box (#1008). Every
+// box of the fleet serves such a record (provision ownsRecord), and the
+// console's coordinator door accepts it only on a one-box fleet
+// (replicaFleetRecord's sole-box rule), refusing every box otherwise: a
+// stateless build of it could never wake. Refused here, before anything is
+// published, rather than left to fail at the next wake.
+func (s *Server) unlabelledFleetRefusal(ctx context.Context, sqid, app string) *doorRefusal {
+	recs, err := placeRecords(ctx, s.cfg.Releases, provision.JudgeFrom(ctx), sqid, app)
+	if err != nil {
+		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: copiesUnread}
+	}
+	if !anyUnlabelledFleetRecord(recs) {
+		return nil
+	}
+	reg, err := s.openPassRegistry()
+	if err != nil {
+		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: copiesUnread}
+	}
+	return unlabelledFleetRecordRefusal(reg, recs)
+}
+
+func anyUnlabelledFleetRecord(recs []provision.Record) bool {
+	for _, rec := range recs {
+		if _, onFleet := registry.FleetPlacement(rec.Region); onFleet && !rec.Retired && rec.FleetBox == "" && rec.ReplicaAssignment == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// unlabelledFleetRecordRefusal is unlabelledFleetRefusal's judgment over
+// records already read. A fleet whose boxes can't be read answers 503.
+func unlabelledFleetRecordRefusal(reg consoleRegistry, recs []provision.Record) *doorRefusal {
+	active := map[string]int{}
+	for _, rec := range recs {
+		fleet, onFleet := registry.FleetPlacement(rec.Region)
+		if !onFleet || rec.Retired || rec.FleetBox != "" || rec.ReplicaAssignment != nil {
+			continue
+		}
+		n, seen := active[fleet]
+		if !seen {
+			boxes, err := reg.ListFleetBoxes(fleet)
+			if err != nil {
+				return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: copiesUnread}
+			}
+			for _, box := range boxes {
+				if box.Status == "active" {
+					n++
+				}
+			}
+			active[fleet] = n
+		}
+		if n > 1 {
+			return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(copiesUnlabelled, rec.Host, fleet)}
+		}
+	}
+	return nil
+}
+
+// fleetGrowthRefusal refuses adding or reactivating label on fleet when that
+// would take the fleet from at most one active box to more than one while
+// an unlabelled instance of the fleet runs a stateless build (#1008): the
+// coordinator door accepts such a record only on a one-box fleet, so the
+// growth alone would cut it off. Reads it can't finish answer 503.
+func (s *Server) fleetGrowthRefusal(ctx context.Context, reg consoleRegistry, acct *Account, fleet, label string) *doorRefusal {
+	return s.fleetGrowthBy(ctx, reg, acct, fleet, label, 1)
+}
+
+// fleetGrowthBy is fleetGrowthRefusal for adding boxes boxes at once (a
+// managed fleet's add, judged at reservation so nothing is provisioned).
+// label, when set, is the one box being added: already active, it is not
+// growth.
+func (s *Server) fleetGrowthBy(ctx context.Context, reg consoleRegistry, acct *Account, fleet, label string, boxes int) *doorRefusal {
+	unread := &doorRefusal{Status: http.StatusServiceUnavailable, Msg: msgFleetBoxNotAdded}
+	listed, err := reg.ListFleetBoxes(fleet)
+	if err != nil {
+		return unread
+	}
+	active := 0
+	for _, b := range listed {
+		if b.Status == "active" {
+			if label != "" && b.Label == label {
+				return nil // already active: not growth (the door answers the duplicate)
+			}
+			active++
+		}
+	}
+	if boxes < 1 || active+boxes <= 1 {
+		return nil
+	}
+	if s.cfg.Releases == nil {
+		return unread
+	}
+	apps, err := s.store.AppsIn(acct.ID)
+	if err != nil {
+		return unread
+	}
+	for _, app := range apps {
+		recs, err := placeRecords(ctx, s.cfg.Releases, provision.JudgeFrom(ctx), acct.Sqid, app)
+		if err != nil {
+			return unread
+		}
+		for _, rec := range recs {
+			if rec.Retired || rec.Region != "fleet/"+fleet || rec.FleetBox != "" || rec.ReplicaAssignment != nil {
+				continue
+			}
+			stateless, err := s.channelHeadStateless(ctx, acct.Sqid, app, rec.Channel)
+			if err != nil {
+				return unread
+			}
+			if stateless {
+				return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(copiesUnlabelledGrowth, rec.Host, fleet)}
+			}
+		}
+	}
+	return nil
+}
+
+// channelHeadStateless reports whether channel's current build declares no
+// local database. No channel, or an empty one, is false; a read that
+// fails is an error, never false.
+func (s *Server) channelHeadStateless(ctx context.Context, sqid, app, channel string) (bool, error) {
+	if channel == "" {
+		return false, nil
+	}
+	ptr, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, sqid, app, channel)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if ptr == nil || ptr.Version == "" {
+		return false, nil
+	}
+	m, err := release.GetManifest(ctx, s.cfg.Releases, sqid, app, ptr.Version)
+	if err != nil {
+		return false, err
+	}
+	return m != nil && m.Stateless, nil
 }

@@ -137,7 +137,7 @@ func (s *Server) handleAPIManagedFleetCreate(w http.ResponseWriter, r *http.Requ
 	s.managedAPIReserved(w, r, op)
 }
 func (s *Server) handleAPIManagedFleetAdd(w http.ResponseWriter, r *http.Request) {
-	addr, acct, fleet, _, ok := s.apiFleet(w, r)
+	addr, acct, fleet, reg, ok := s.apiFleet(w, r)
 	if !ok {
 		return
 	}
@@ -179,6 +179,13 @@ func (s *Server) handleAPIManagedFleetAdd(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if !s.managedAPIEntitlement(w, acct) {
+		return
+	}
+	// #1008: growth past one active box must not cut off an unlabelled
+	// instance running a stateless build. Judged before the reservation,
+	// so nothing is provisioned on a refusal.
+	if ref := s.fleetGrowthBy(r.Context(), reg, acct, fleet.Name, "", req.Boxes); ref != nil {
+		writeDoorRefusalJSON(w, r, ref)
 		return
 	}
 	op, _, _, err := s.reserveManagedFleet(r.Context(), req)

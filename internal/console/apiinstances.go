@@ -2189,7 +2189,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		if chHead != nil {
-			if ref := s.statelessRuntimeRefusal(ctx, channel, chHead.Manifest, nil, ""); ref != nil {
+			if ref := s.statelessPublicationRefusal(ctx, acct.Sqid, app, channel, chHead.Manifest, nil, ""); ref != nil {
 				jsonError(w, ref.Status, ref.Msg)
 				return
 			}
@@ -2511,7 +2511,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	if fleetActive != nil && fleetLabelsRecord(rec) && movable(rec) {
 		if box := fleetActive.chooseDestination(rec.Runtime == provision.RuntimeRootfsV1, ""); box != "" {
 			if chHead != nil {
-				if ref := s.statelessRuntimeRefusal(ctx, channel, chHead.Manifest, fleetActive, box); ref != nil {
+				if ref := s.statelessPublicationRefusal(ctx, acct.Sqid, app, channel, chHead.Manifest, fleetActive, box); ref != nil {
 					jsonError(w, ref.Status, ref.Msg)
 					return
 				}

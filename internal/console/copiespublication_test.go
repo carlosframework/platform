@@ -175,7 +175,10 @@ func TestCopiesPublicationEvidence(t *testing.T) {
 		{"unread config unsafe", false, false, "config", 503},
 		{"unread config safe", false, true, "config", 200},
 		{"unread inventory unsafe", true, false, "record", 503},
-		{"unread inventory safe", true, true, "record", 200},
+		// A stateless target reads the inventory for #1008's guard (an
+		// unlabelled record on a multi-box fleet), and an unreadable one
+		// refuses with a retry rather than publish unchecked.
+		{"unread inventory safe", true, true, "record", 503},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx, token := copiesWorld(t)
@@ -210,8 +213,11 @@ func TestCopiesPublicationEvidence(t *testing.T) {
 			if counter.gets[cfgKey] != 1 {
 				t.Fatalf("config GETs=%d, want exactly one", counter.gets[cfgKey])
 			}
-			if (!tc.explicit || tc.safe) && counter.gets[recKey] != 0 {
-				t.Fatal("legacy/safe target read assignments")
+			if !tc.explicit && !tc.safe && counter.gets[recKey] != 0 {
+				t.Fatal("legacy target read assignments")
+			}
+			if tc.safe && tc.failure != "record" && counter.gets[recKey] == 0 {
+				t.Fatal("stateless target published without reading the inventory (#1008)")
 			}
 		})
 	}

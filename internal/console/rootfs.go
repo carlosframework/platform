@@ -79,7 +79,7 @@ func (s *Server) statelessVersionRefusal(ctx context.Context, acct, app, channel
 	if err != nil {
 		return nil
 	}
-	return s.statelessRuntimeRefusal(ctx, channel, m, nil, "")
+	return s.statelessPublicationRefusal(ctx, acct, app, channel, m, nil, "")
 }
 
 type statelessSelectionError struct{ ref *doorRefusal }

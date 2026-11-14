@@ -414,6 +414,13 @@ func (s *Server) handleAPIFleetAddBox(w http.ResponseWriter, r *http.Request) {
 			"invalid box label — 1-32 characters of a-z, 0-9 and hyphen")
 		return
 	}
+	// #1008: a second active box would cut off an unlabelled instance that
+	// runs a stateless build on a one-box fleet (the coordinator's sole-box
+	// rule). AddFleetBox both adds and reactivates, so this covers both.
+	if ref := s.fleetGrowthRefusal(r.Context(), reg, acct, fleet.Name, label); ref != nil {
+		writeDoorRefusalJSON(w, r, ref)
+		return
+	}
 	plaintext, hash, err := mintFleetToken()
 	if err != nil {
 		log.Printf("console: fleet add-box %s/%s: mint token: %v", acct.Sqid, fleet.Name, err)

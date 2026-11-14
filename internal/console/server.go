@@ -5876,7 +5876,7 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		back("err", ref.Msg)
 		return
 	}
-	if ref := s.statelessRuntimeRefusal(ctx, channel, man, nil, ""); ref != nil {
+	if ref := s.statelessPublicationRefusal(ctx, acct.Sqid, app, channel, man, nil, ""); ref != nil {
 		back("err", ref.Msg)
 		return
 	}
@@ -6610,7 +6610,7 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 		back("err", ref.Msg)
 		return
 	}
-	if ref := s.statelessRuntimeRefusal(ctx, channel, man, nil, ""); ref != nil {
+	if ref := s.statelessPublicationRefusal(ctx, acct.Sqid, app, channel, man, nil, ""); ref != nil {
 		back("err", ref.Msg)
 		return
 	}

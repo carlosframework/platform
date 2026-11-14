@@ -1037,7 +1037,7 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
-	if ref := s.statelessRuntimeRefusal(ctx, channel, man, nil, ""); ref != nil {
+	if ref := s.statelessPublicationRefusal(ctx, acct.Sqid, app, channel, man, nil, ""); ref != nil {
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
@@ -2338,6 +2338,14 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	if err := release.ValidateStateless(&release.Manifest{Kind: meta.Kind, Stateless: meta.Stateless}); err != nil {
 		jsonError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	// A stateless build an instance of this app could never wake is
+	// refused before anything is uploaded (#1008).
+	if meta.Stateless {
+		if ref := s.unlabelledFleetRefusal(r.Context(), acct.Sqid, app); ref != nil {
+			writeDoorRefusal(w, ref)
+			return
+		}
 	}
 	if refuseBadSwap(w, meta.Swap) {
 		return
