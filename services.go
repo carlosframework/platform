@@ -16,8 +16,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"regexp"
@@ -32,7 +34,7 @@ import (
 
 const servicesUsage = `usage: carlos services <create|ls|rotate|revoke> [flags]
 
-  create --role <publish|deploy|instance|operate|service|run|admin> [--app <app>] [--account <sqid|name>] <name>
+  create --role <publish|deploy|instance|operate|service|run|admin> [--app <app>] [--account <sqid|name>] [--json] <name>
                   mint a credential a SERVER holds, bound to this account —
                   not to you. Unlike your own CLI token, its reach is fixed
                   at mint: adding you to another account later does not widen
@@ -48,6 +50,9 @@ const servicesUsage = `usage: carlos services <create|ls|rotate|revoke> [flags]
                   --role run needs --app and --commands, the command
                   prefixes it may run: --commands "import classic,import sync".
                   Words are matched exactly, from the start of the command.
+                  --json prints one JSON object and nothing else, the bare
+                  secret in its "secret" field: carlos services create
+                  ... --json name | jq -r .secret
 
   ls [--account <sqid|name>]
                   list every LIVE credential the account owns — name, role,
@@ -55,12 +60,13 @@ const servicesUsage = `usage: carlos services <create|ls|rotate|revoke> [flags]
                   who minted it. A revoked credential does not appear; there
                   is no history view here.
 
-  rotate [--account <sqid|name>] <name>
+  rotate [--account <sqid|name>] [--json] <name>
                   mint a FRESH secret for a credential that already exists,
                   printed exactly once. This refuses the credential's NEXT
                   call with the old secret. ROTATION IS NOT REVOCATION: it
                   does not stop work already in flight, and a credential that
-                  may be COMPROMISED needs revoke.
+                  may be COMPROMISED needs revoke. --json prints one JSON
+                  object, {"name", "account", "secret"}, and nothing else.
 
   revoke [--account <sqid|name>] <name-or-id>
                   the hard stop rotate is not: the credential's next call
@@ -172,10 +178,11 @@ func runServicesCreate(args []string) {
 	acctRaw := fs.String("account", "", "account (sqid or name) to mint the credential in (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	consoleFlag := consoleOption(fs, "console to create it through (default: the only logged-in one)")
+	asJSON := fs.Bool("json", false, "print the credential and its bare secret as one JSON object, for a script")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	const usageMsg = "usage: carlos services create --role <publish|deploy|instance|operate|service|run|team|admin> [--app <app>] " +
-		"[--rungs <list>] [--commands <list>] [--scope <name>] [--account <sqid|name>] [--account-id <sqid>] [--console <origin>] <name>"
+		"[--rungs <list>] [--commands <list>] [--scope <name>] [--account <sqid|name>] [--account-id <sqid>] [--console <origin>] [--json] <name>"
 	if fs.NArg() != 1 || strings.TrimSpace(*role) == "" {
 		log.Fatal(usageMsg)
 	}
@@ -216,12 +223,31 @@ func runServicesCreate(args []string) {
 		log.Fatal("services create: --role team needs --app, the one app it is bound to, and --scope, the scope name whose environments it owns")
 	}
 
+	var jsonOut io.Writer
+	if *asJSON {
+		var restore func()
+		jsonOut, restore = servicesJSONStdout()
+		defer restore()
+	}
 	sess := servicesSignedInSession(*consoleFlag)
-	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	if !*asJSON {
+		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	}
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	token, doors, gotRungs, gotCommands, gotScope, err := sess.createService(context.Background(), acct, name, roleV, appV, rungsV, commandsV, scopeV)
 	if err != nil {
 		log.Fatalf("services create: %v", err)
+	}
+	if *asJSON {
+		err := writeServiceJSON(jsonOut, serviceCreatedJSON{
+			Name: name, Account: acct.Seg, App: appV, Role: roleV,
+			Rungs: orEmpty(gotRungs), Commands: orEmpty(gotCommands), Scope: gotScope,
+			Doors: orEmpty(doors), Secret: token,
+		})
+		if err != nil {
+			log.Fatal(serviceSecretUnwritten("services create", "created", acct.Seg, name, err))
+		}
+		return
 	}
 	printServiceCreated(acct.Seg, name, roleV, appV, gotRungs, gotCommands, gotScope, token, doors)
 }
@@ -265,6 +291,71 @@ func deliverLine(appHint string) string {
 		app = appHint
 	}
 	return "carlos secrets set --app " + app + " CARLOS_SERVICE_TOKEN=<secret>"
+}
+
+// serviceCreatedJSON is `services create --json`: the credential as minted
+// and its bare secret, for a script (#1056: a script that cut the secret out
+// of the human text kept the CARLOS_SERVICE_TOKEN= in front of it, and every
+// call answered 401). Field names follow `services ls`'s wire shape; lists
+// are [] rather than null, and app is "" for an account-wide credential.
+type serviceCreatedJSON struct {
+	Name     string     `json:"name"`
+	Account  string     `json:"account"`
+	App      string     `json:"app"`
+	Role     string     `json:"role"`
+	Rungs    []string   `json:"rungs"`
+	Commands [][]string `json:"commands"`
+	Scope    string     `json:"scope"`
+	Doors    []string   `json:"doors"`
+	Secret   string     `json:"secret"`
+}
+
+// serviceRotatedJSON is `services rotate --json`. The rotate door answers
+// with the secret alone, so the name and account are what the caller gave.
+type serviceRotatedJSON struct {
+	Name    string `json:"name"`
+	Account string `json:"account"`
+	Secret  string `json:"secret"`
+}
+
+// servicesJSONStdout is --json's stdout discipline: a script reads stdout
+// whole, so the one JSON object must be the only thing on it. It returns
+// the real stdout for that object and points the package's stdout at
+// stderr until restore, so everything else this verb prints on the way
+// (the "account: …" line default account resolution writes, the chooser)
+// lands on stderr instead (#1056 review R1).
+func servicesJSONStdout() (out io.Writer, restore func()) {
+	out = stdout
+	stdout = os.Stderr
+	return out, func() { stdout = out }
+}
+
+// writeServiceJSON writes v to w, indented like `carlos email events
+// --json`, and returns the write's error: the credential has already
+// changed by now, and a secret that never reached its reader is not a
+// success (#1056 review R1).
+func writeServiceJSON(w io.Writer, v any) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
+
+// serviceSecretUnwritten is the refusal when --json could not write the
+// secret: the credential exists with a secret nobody holds, so the way out
+// is another rotate. The secret is never in it.
+func serviceSecretUnwritten(verb, done, acctSeg, name string, err error) error {
+	return fmt.Errorf(servicesCopySecretUnwritten, verb, name, done, err, acctSeg, name)
+}
+
+// #1056 review R1. Not yet through a copy pass.
+const servicesCopySecretUnwritten = "%s: %s was %s, but its secret could not be written (%v). Rotate it for a new one: carlos services rotate --account %s %s"
+
+// orEmpty is s, or an empty slice for nil, so JSON says [] and not null.
+func orEmpty[T any](s []T) []T {
+	if s == nil {
+		return []T{}
+	}
+	return s
 }
 
 // printServiceCreated is the ONE place a service credential's secret
@@ -391,23 +482,38 @@ func runServicesRotate(args []string) {
 	acctRaw := fs.String("account", "", "account (sqid or name) the credential belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	consoleFlag := consoleOption(fs, "console to rotate through (default: the only logged-in one)")
+	asJSON := fs.Bool("json", false, "print the name, account and bare secret as one JSON object, for a script")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
 		log.Fatal("usage: carlos services rotate [--account <sqid|name>] [--account-id <sqid>] " +
-			"[--console <origin>] <name>")
+			"[--console <origin>] [--json] <name>")
 	}
 	name := strings.TrimSpace(fs.Arg(0))
 	if err := validServiceName(name); err != nil {
 		log.Fatalf("services rotate: %v", err)
 	}
 
+	var jsonOut io.Writer
+	if *asJSON {
+		var restore func()
+		jsonOut, restore = servicesJSONStdout()
+		defer restore()
+	}
 	sess := servicesSignedInSession(*consoleFlag)
-	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	if !*asJSON {
+		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	}
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	token, err := sess.rotateService(context.Background(), acct, name)
 	if err != nil {
 		log.Fatalf("services rotate: %v", err)
+	}
+	if *asJSON {
+		if err := writeServiceJSON(jsonOut, serviceRotatedJSON{Name: name, Account: acct.Seg, Secret: token}); err != nil {
+			log.Fatal(serviceSecretUnwritten("services rotate", "rotated", acct.Seg, name, err))
+		}
+		return
 	}
 	printServiceRotated(acct.Seg, name, token)
 }

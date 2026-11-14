@@ -23,6 +23,7 @@ import (
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/mattn/go-isatty"
 )
 
 // restartAnswer is what one config write can be said to have left behind
@@ -413,13 +414,66 @@ func unsetVars(ctx context.Context, s release.Store, acct, app, environment stri
 }
 
 // parseKV turns ["KEY=value", "KEY2=value2"] into a map, refusing anything
-// without an "=" or with an empty key. Shared by `env set` and `secrets set`.
+// without an "=" or with an empty key. `env set`'s parser; `secrets set`
+// adds its stdin form and its variable-name refusal (parseSecretsArgs). An
+// env value like FILTER=FILTER=active is plausible, so env set keeps it.
 func parseKV(args []string) (map[string]string, error) {
+	return parseSecretsArgs(args, nil, false)
+}
+
+// secretsStdin is where `secrets set KEY -` reads its value, and whether
+// that is a terminal. A var so tests can stand a pipe in.
+var secretsStdin = func() (io.Reader, bool) {
+	return os.Stdin, stdinTerminal(os.Stdin.Fd(), isatty.IsTerminal, isatty.IsCygwinTerminal)
+}
+
+// stdinTerminal is go-isatty's answer, as `domains buy` uses, rather than
+// color.go's char-device test: /dev/null is a char device, and a script
+// running with stdin from it should get the empty-value refusal, not be
+// told it is at a terminal. A Cygwin or MSYS2 terminal on Windows is a
+// pipe to the console check, so it is asked separately (#1056 review R1):
+// reading there would sit waiting and echo a typed secret.
+func stdinTerminal(fd uintptr, console, cygwin func(uintptr) bool) bool {
+	return console(fd) || cygwin(fd)
+}
+
+// secretsStdinMaxBytes caps what `secrets set KEY -` reads. No per-value
+// limit exists for config values; the console takes 256 KiB per request
+// (configPutMaxBytes) and sealing grows a value by about 4/3, so 64 KiB of
+// plaintext is a generous single secret that still fits. Read as N+1 bytes
+// so a wrong file or an unending producer costs bounded memory.
+const secretsStdinMaxBytes = 64 << 10
+
+// parseSecretsArgs is parseKV plus `secrets set`'s stdin form (#1056): a
+// key followed by a lone "-" takes its value from stdin, read to EOF with
+// exactly one trailing newline (\n or \r\n) taken off, so the value never
+// sits in argv where a process list on a shared box shows it. Two separate
+// arguments, so it cannot collide with a real value: "KEY=-" still sets
+// "-". One such key per invocation, stdin read only after every argument
+// parsed, and never when stdin is a terminal, where nobody would know the
+// blinking cursor wants a secret. More than secretsStdinMaxBytes is refused
+// unread past the cap. stdin nil (env set) leaves the form unrecognised,
+// which is parseKV's old not-a-pair refusal. refuseNamed turns on
+// checkValueNotNamed for every value; `secrets set --literal` turns it off.
+//
+// An empty value is returned as such: checkNoEmptyValues refuses it with
+// the same words an empty KEY= gets.
+func parseSecretsArgs(args []string, stdin func() (io.Reader, bool), refuseNamed bool) (map[string]string, error) {
 	if len(args) == 0 {
 		return nil, fmt.Errorf("at least one KEY=value pair is required")
 	}
 	out := map[string]string{}
-	for i, a := range args {
+	stdinKey := ""
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if stdin != nil && a != "" && a != "-" && !strings.Contains(a, "=") && i+1 < len(args) && args[i+1] == "-" {
+			if stdinKey != "" {
+				return nil, fmt.Errorf(secretsCopyStdinTwice, stdinKey, a)
+			}
+			stdinKey = a
+			i++
+			continue
+		}
 		k, v, ok := strings.Cut(a, "=")
 		if !ok || k == "" {
 			// Named by position, never echoed: a mistyped `secrets set`
@@ -427,10 +481,63 @@ func parseKV(args []string) (map[string]string, error) {
 			// shell scrollback.
 			return nil, fmt.Errorf("argument %d is not a KEY=value pair", i+1)
 		}
+		if refuseNamed {
+			if err := checkValueNotNamed(k, v); err != nil {
+				return nil, err
+			}
+		}
 		out[k] = v
 	}
+	if stdinKey == "" {
+		return out, nil
+	}
+	r, terminal := stdin()
+	if terminal {
+		return nil, fmt.Errorf(secretsCopyStdinTerminal, stdinKey, stdinKey)
+	}
+	b, err := io.ReadAll(io.LimitReader(r, secretsStdinMaxBytes+1))
+	if err != nil {
+		// The read's own error, never what was read before it failed.
+		return nil, fmt.Errorf("%s: reading the value from stdin: %v", stdinKey, err)
+	}
+	if len(b) > secretsStdinMaxBytes {
+		return nil, fmt.Errorf(secretsCopyStdinTooLarge, stdinKey)
+	}
+	v := string(b)
+	if strings.HasSuffix(v, "\r\n") {
+		v = v[:len(v)-2]
+	} else if strings.HasSuffix(v, "\n") {
+		v = v[:len(v)-1]
+	}
+	if refuseNamed {
+		if err := checkValueNotNamed(stdinKey, v); err != nil {
+			return nil, err
+		}
+	}
+	out[stdinKey] = v
 	return out, nil
 }
+
+// checkValueNotNamed refuses a value that starts with its own key and "=":
+// CARLOS_SERVICE_TOKEN=CARLOS_SERVICE_TOKEN=<secret> is the variable's whole
+// line pasted in as its value (#1056), and the app's every call then
+// answers 401 with nothing to say why. The key is named, the value never.
+func checkValueNotNamed(k, v string) error {
+	if strings.HasPrefix(v, k+"=") {
+		return fmt.Errorf(secretsCopyNamedValue, k, k)
+	}
+	return nil
+}
+
+// The words of #1056's refusals. The verb's own "secrets set:" prefix is
+// added at the call site. The first three passed Luna's copy pass; the
+// --literal clause and the size refusal (review R1) have not yet.
+const (
+	secretsCopyNamedValue    = "%s: the value starts with %s=, so it includes the variable name: nothing stored. Give the value on its own, or add --literal if it really starts that way."
+	secretsCopyStdinTerminal = "%s: stdin is a terminal, so there is no value to read. Pipe the value in: ... | carlos secrets set --app <app> %s -"
+	secretsCopyStdinTwice    = "%s and %s both read stdin: only one key can take its value from stdin."
+	secretsCopyStdinTooLarge = "%s: the input on stdin is larger than 64 KiB: nothing stored."
+)
 
 func runEnvSet(args []string) {
 	fs := flag.NewFlagSet("env set", flag.ExitOnError)
@@ -858,6 +965,7 @@ const secretsUsage = `usage: carlos secrets <command>
 
 commands:
   set    --app <a> [--environment <name>] KEY=value [KEY2=value2 ...]   seal and set one or more secrets
+         --app <a> [--environment <name>] KEY -                         the same, reading KEY's value from stdin
   unset  --app <a> [--environment <name>] KEY [KEY2 ...]                remove secrets
   list   --app <a> [--environment <name>]                               list a secret's key names only — never values
   genkey                                                              mint a CARLOS_SECRETS_KEY/PUBKEY pair
@@ -1009,11 +1117,12 @@ func runSecretsSet(args []string) {
 	environment := environmentFlag(fs, "named environment bundle to set in (omit for the default bundle)")
 	acctRaw, acctIDRaw, regPath, acctOf := accountFlagsWithRegistry(fs)
 	consoleFlag := consoleOption(fs, "console origin to work through (API mode only; default: the only logged-in one)")
+	literal := fs.Bool("literal", false, "store a value that starts with its own key and = as it is")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos secrets set --app <a> [--environment <name>] [--console <origin>] KEY=value [KEY2=value2 ...]"
+	usage := "usage: carlos secrets set --app <a> [--environment <name>] [--console <origin>] [--literal] KEY=value [KEY2=value2 ...] [KEY -]"
 	checkEnvironmentFlag(*environment)
-	kv, err := parseKV(fs.Args())
+	kv, err := parseSecretsArgs(fs.Args(), secretsStdin, !*literal)
 	if err != nil {
 		log.Fatalf("secrets set: %v", err)
 	}

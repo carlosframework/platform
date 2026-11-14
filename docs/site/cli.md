@@ -1065,6 +1065,20 @@ values.
 carlos secrets set --app hello STRIPE_KEY=sk_live_example
 ```
 
+A lone `-` after a key reads that key’s value from stdin, so the value never
+appears in the command line, where other people on the same machine can see it. One
+trailing newline is dropped. Only one key per command can read stdin, and it
+must be a pipe or a file, not the terminal. The input can be up to 64 KiB, including its trailing newline.
+
+```sh
+op read op://shop/stripe/key | carlos secrets set --app hello STRIPE_KEY -
+```
+
+A value that starts with its own key and `=`, such as
+`STRIPE_KEY=STRIPE_KEY=sk_live_example`, is refused: the variable name has
+been pasted into the value. If a secret really does start that way, add
+`--literal` to store it as it is.
+
 A write that reaches a route no pass delivers to says so ("this write did
 not reach <host>"), with the two ways out: name the unit that runs the
 process on the box, or opt the bundle into file delivery. A stamped route
@@ -2635,6 +2649,15 @@ home's code does not admit the home.
 The secret prints once, same as a fleet token, and the same distinction
 applies at the other end: `rotate` refuses the credential's next call with
 the old secret, `revoke` stops it whatever secret it holds.
+
+For a script, `create` and `rotate` take `--json` and print one JSON object
+and nothing else. The secret alone is in its `secret` field, 43 characters,
+without the `CARLOS_SERVICE_TOKEN=` the human output puts in front of it:
+
+```sh
+carlos services create --role publish --app hello --json ci-shipper \
+  | jq -r .secret | carlos secrets set --app hello CARLOS_SERVICE_TOKEN -
+```
 
 ### carlos add
 
