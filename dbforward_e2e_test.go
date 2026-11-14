@@ -608,7 +608,12 @@ func checkProgressAtTheCLI(t *testing.T, e *dbfE2E, tap *dbfTap, atLeast time.Du
 				t.Logf("console conn: %s", line)
 			}
 		}
-		t.Fatalf("%q %v\n%s", out.String(), err, strings.Join(stderr, "\n"))
+		// The CLI's own sentence says why it stopped; log it the same way, or
+		// the CI summary keeps only Fatalf's first line and loses it (#1032).
+		for _, line := range stderr {
+			t.Logf("cli stderr: %s", line)
+		}
+		t.Fatalf("the CLI read stopped after %s: stdout %q, %v", end.Sub(start), out.String(), err)
 	}
 	if reading.IsZero() || reading.Sub(start) > time.Second {
 		t.Fatalf("DBF-11 after %s: %q", reading.Sub(start), stderr)
