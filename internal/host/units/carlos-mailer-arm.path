@@ -1,0 +1,18 @@
+# Arms the box-local mailer (platform mail submission design §5) once an
+# operator has written its key. The key is armed by hand, never through
+# user_data, SSM or the bucket, so this unit is how a box with no key stays
+# inert: nothing listens until /etc/carlos-mailer/keys exists. Bootstrap
+# enables and starts every .path (armedUnits), so writing the key is the
+# operator's only step.
+#
+# /etc/carlos-mailer is 0750 root:carlos-mailer (tmpfiles): uid carlos
+# cannot traverse it, and only root writes it. PID 1 watches the path.
+[Unit]
+Description=carlos mailer arming (start the mailer socket once its key exists)
+
+[Path]
+PathExists=/etc/carlos-mailer/keys
+Unit=carlos-mailer.socket
+
+[Install]
+WantedBy=multi-user.target

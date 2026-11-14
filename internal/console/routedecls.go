@@ -1231,6 +1231,7 @@ var routeDecls = []routeDecl{
 	{Pattern: "POST /api/cli/apps/{account}/{app}/email/domains/{domain}/verify", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIEmailDomainVerify},
 	{Pattern: "DELETE /api/cli/apps/{account}/{app}/email/domains/{domain}", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIEmailDomainRemove},
 	{Pattern: "POST /api/cli/apps/{account}/{app}/email/enable", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIEmailEnable},
+	{Pattern: "POST /api/cli/apps/{account}/{app}/email/submission", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIEmailSubmission},
 	{Pattern: "POST /api/cli/apps/{account}/{app}/email/rotate", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIEmailRotate},
 	{Pattern: "POST /api/cli/apps/{account}/{app}/email/credentials", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIEmailCredentialsCreate},
 	{Pattern: "DELETE /api/cli/apps/{account}/{app}/email/credentials/{name}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIEmailCredentialsRevoke},

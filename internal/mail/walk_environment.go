@@ -33,8 +33,12 @@ var ErrEnvironmentNotOwned = errors.New("mail: environment is not owned by a tea
 // bundle. Idempotent the way Enable is: a healthy delivered environment
 // (its record names a key and the five variables carry it) is a no-op,
 // and anything less reaps and re-mints.
+//
+// delivering is SwitchOff's "deliver although switched" path (P2-3, ruled
+// 2026-11-14), as for claimUnserializedEnable: the environment gets its own
+// credential while the switch is still on. Every other caller passes false.
 func claimUnserializedEnableEnvironment(ctx context.Context, s release.Store, p Provisioner, seal appconfig.Sealer,
-	d Deployment, acct, app, env string, now time.Time) (*Record, error) {
+	d Deployment, acct, app, env string, now time.Time, delivering bool) (*Record, error) {
 
 	if !appconfig.ValidEnvironmentName(env) {
 		return nil, fmt.Errorf("mail: invalid environment name %q", env)
@@ -45,6 +49,12 @@ func claimUnserializedEnableEnvironment(ctx context.Context, s release.Store, p 
 	}
 	if rec == nil || rec.Declared == nil {
 		return nil, ErrNotDeclared
+	}
+	// A switched app's environments get no credential (decision 10); an
+	// owned environment receives the From variable through
+	// DeliverMailFromIn instead.
+	if rec.switched() && !delivering {
+		return nil, ErrSubmissionOn
 	}
 	if rec.Provisioned == nil {
 		return nil, ErrNotProvisioned
@@ -89,21 +99,34 @@ func claimUnserializedEnableEnvironment(ctx context.Context, s release.Store, p 
 			return nil, err
 		}
 		if len(missing) == 0 && cur.IAMUser == user {
-			return rec, nil
+			// The bundle holds the recorded key: skip the mint only if IAM
+			// still holds that key, in the state the record says (ruled by
+			// Paul, 2026-11-14: switch-off checks keys).
+			live, err := deliveredKeyLive(ctx, p, user, cur.KeyID, !cur.Active)
+			if err != nil {
+				return nil, err
+			}
+			if live {
+				return rec, nil
+			}
 		}
 	}
 	// The pause state follows the app's: a paused app's environments are
 	// paused with it (SetSenderPaused), so a fresh mint under a paused app
-	// starts inactive.
-	active, prev := rec.Provisioned.Active, ""
+	// starts inactive. The app's pause is read through EffectivePause
+	// (decision 8), never Provisioned.Active directly.
+	active, prev := rec.EffectivePause() == nil, ""
 	if cur != nil {
 		prev, active = cur.PrevKeyID, cur.Active
 	}
-	var keep []string
-	if prev != "" {
-		keep = append(keep, prev)
+	// Replace first (ruled by Paul, 2026-11-14), as Enable: the key the
+	// environment's bundle still names is kept until its replacement is
+	// delivered and recorded, then deleted.
+	named, err := deliveredKeyIn(ctx, s, acct, app, env, rec.Declared.EnvPrefix)
+	if err != nil {
+		return nil, err
 	}
-	if err := p.ReapKeys(ctx, user, keep); err != nil {
+	if err := p.ReapKeys(ctx, user, keepBeforeMint(prev, named)); err != nil {
 		return nil, fmt.Errorf("mail: reap keys for %s: %w", user, err)
 	}
 	keyID, secret, err := p.MintKey(ctx, user)
@@ -121,16 +144,27 @@ func claimUnserializedEnableEnvironment(ctx context.Context, s release.Store, p 
 	if _, err := Put(ctx, s, acct, app, rec, etag); err != nil {
 		return nil, err
 	}
+	if err := retireReplacedKey(ctx, p, user, named, prev, keyID); err != nil {
+		return nil, err
+	}
 	return rec, nil
 }
 
 // ReapEnvironment revokes env's credential (team-scoped credentials §3a,
 // revocation): every key of its user is deleted, then the user, the
-// caller index entry goes, the five variables are taken out of env's
-// bundle, and the record drops the entry. Idempotent: an environment the
-// record does not name is nothing to reap, and a bundle that no longer
-// exists or holds none of the five is left alone.
-func claimUnserializedReapEnvironment(ctx context.Context, s release.Store, p Provisioner, acct, app, env string) (*Record, error) {
+// caller index entry goes, the five variables and the submit transport's
+// From variable (<stem>_MAIL_FROM, platform mail submission G3) are taken
+// out of env's bundle, and the record drops the entry. The variables are
+// taken out even when the record names no user for env, because a
+// switched app's environments hold the From variable and no user.
+// Idempotent: an environment the record does not name has no IAM user to
+// reap, and a bundle that no longer exists or holds none of the six is
+// left alone.
+//
+// keepFrom is SwitchOn's: the environment's From variable stays, so the
+// bundle of a switched app never goes without one (P2-3, ruled 2026-11-14).
+// Every other caller passes false and the From goes with the five.
+func claimUnserializedReapEnvironment(ctx context.Context, s release.Store, p Provisioner, acct, app, env string, keepFrom bool) (*Record, error) {
 	if !appconfig.ValidEnvironmentName(env) {
 		return nil, fmt.Errorf("mail: invalid environment name %q", env)
 	}
@@ -143,7 +177,27 @@ func claimUnserializedReapEnvironment(ctx context.Context, s release.Store, p Pr
 	}
 	ep := rec.Environments[env]
 	if ep == nil {
+		if rec.Declared != nil {
+			if err := unsetSMTPEnvIn(ctx, s, acct, app, env, rec.Declared.EnvPrefix, keepFrom); err != nil {
+				return nil, err
+			}
+		}
 		return rec, nil
+	}
+	// The variables come out of the bundle first, and only then do the
+	// keys and the user go (ruled by Paul, 2026-11-14: switch-on removes
+	// SMTP settings before deleting the user). A failure part-way then
+	// leaves either a bundle still naming a live key, or one naming none
+	// beside a user the record still holds, which a re-run deletes; never
+	// a bundle naming a dead key. The other order left a switched app's
+	// environment holding its From beside the five of a deleted user, and
+	// an instance started while the agent could not read the switch took
+	// SMTP from them and had no working channel (Astra, census review of
+	// 76f4f582c).
+	if rec.Declared != nil {
+		if err := unsetSMTPEnvIn(ctx, s, acct, app, env, rec.Declared.EnvPrefix, keepFrom); err != nil {
+			return nil, err
+		}
 	}
 	if err := p.ReapKeys(ctx, ep.IAMUser, nil); err != nil {
 		return nil, fmt.Errorf("mail: reap keys for %s: %w", ep.IAMUser, err)
@@ -153,11 +207,6 @@ func claimUnserializedReapEnvironment(ctx context.Context, s release.Store, p Pr
 	}
 	if err := DeleteCallerIndex(ctx, s, ep.IAMUser, acct, app, SenderAppID); err != nil {
 		return nil, err
-	}
-	if rec.Declared != nil {
-		if err := unsetSMTPEnvIn(ctx, s, acct, app, env, rec.Declared.EnvPrefix); err != nil {
-			return nil, err
-		}
 	}
 	delete(rec.Environments, env)
 	if len(rec.Environments) == 0 {
@@ -169,18 +218,23 @@ func claimUnserializedReapEnvironment(ctx context.Context, s release.Store, p Pr
 	return rec, nil
 }
 
-// unsetSMTPEnvIn removes the five delivered variables from env's bundle.
-// It reads first: an unset-only apply against a bundle that does not
-// exist is refused by appconfig (it would mint an empty bundle), and a
-// bundle that holds none of the five has nothing of ours to remove.
-func unsetSMTPEnvIn(ctx context.Context, s release.Store, acct, app, env, prefix string) error {
+// unsetSMTPEnvIn removes every variable mail delivers from env's bundle:
+// the five, and the From variable when the prefix names one, unless
+// keepFrom. It reads
+// first: an unset-only apply against a bundle that does not exist is
+// refused by appconfig (it would mint an empty bundle), and a bundle that
+// holds none of them has nothing of ours to remove.
+func unsetSMTPEnvIn(ctx context.Context, s release.Store, acct, app, env, prefix string, keepFrom bool) error {
 	m, _, found, err := appconfig.GetEnvironment(ctx, s, acct, app, env)
 	if err != nil || !found {
 		return err
 	}
-	host, port, user, pass, from := EnvNames(prefix)
 	var unsets []string
-	for _, k := range []string{host, port, user, pass, from} {
+	names := mailEnvNames(prefix)
+	if keepFrom {
+		names = smtpEnvNames(prefix)
+	}
+	for _, k := range names {
 		if _, ok := m.Vars[k]; ok {
 			unsets = append(unsets, k)
 		}
@@ -197,7 +251,7 @@ func unsetSMTPEnvIn(ctx context.Context, s release.Store, acct, app, env, prefix
 func EnableEnvironment(ctx context.Context, s release.Store, p Provisioner, seal appconfig.Sealer,
 	d Deployment, acct, app, env string, now time.Time) (*Record, error) {
 	if _, enabled := s.(ClaimMailStore); !enabled {
-		return claimUnserializedEnableEnvironment(ctx, s, p, seal, d, acct, app, env, now)
+		return claimUnserializedEnableEnvironment(ctx, s, p, seal, d, acct, app, env, now, false)
 	}
 	var claimResult0 *Record
 	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
@@ -206,7 +260,7 @@ func EnableEnvironment(ctx context.Context, s release.Store, p Provisioner, seal
 				p = claimMarkedProvisioner{raw: p}
 			}
 			var err error
-			claimResult0, err = claimUnserializedEnableEnvironment(ctx, s, p, seal, d, acct, app, env, now)
+			claimResult0, err = claimUnserializedEnableEnvironment(ctx, s, p, seal, d, acct, app, env, now, false)
 			return err
 		})
 	})
@@ -215,7 +269,7 @@ func EnableEnvironment(ctx context.Context, s release.Store, p Provisioner, seal
 
 func ReapEnvironment(ctx context.Context, s release.Store, p Provisioner, acct, app, env string) (*Record, error) {
 	if _, enabled := s.(ClaimMailStore); !enabled {
-		return claimUnserializedReapEnvironment(ctx, s, p, acct, app, env)
+		return claimUnserializedReapEnvironment(ctx, s, p, acct, app, env, false)
 	}
 	var claimResult0 *Record
 	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
@@ -224,7 +278,7 @@ func ReapEnvironment(ctx context.Context, s release.Store, p Provisioner, acct, 
 				p = claimMarkedProvisioner{raw: p}
 			}
 			var err error
-			claimResult0, err = claimUnserializedReapEnvironment(ctx, s, p, acct, app, env)
+			claimResult0, err = claimUnserializedReapEnvironment(ctx, s, p, acct, app, env, false)
 			return err
 		})
 	})

@@ -124,6 +124,9 @@ func (p claimPurgeMail) EnsureIdentity(context.Context, string, string, string, 
 func (p claimPurgeMail) IdentityStatus(ctx context.Context, region, domain string) (mail.Status, error) {
 	return p.raw.IdentityStatus(ctx, region, domain)
 }
+func (p claimPurgeMail) KeyState(ctx context.Context, user, keyID string) (mail.KeyState, error) {
+	return p.raw.KeyState(ctx, user, keyID)
+}
 func (p claimPurgeMail) DeleteIdentity(ctx context.Context, region, domain string) error {
 	return p.e.run(ctx, "email-domain:"+region+":"+domain, "delete-identity", map[string]string{"region": region, "domain": domain}, func(ctx context.Context) error {
 		return p.raw.DeleteIdentity(ctx, region, domain)

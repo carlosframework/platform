@@ -48,6 +48,9 @@ func (p claimMarkedProvisioner) EnsureIdentity(ctx context.Context, region, doma
 func (p claimMarkedProvisioner) IdentityStatus(ctx context.Context, region, domain string) (Status, error) {
 	return p.raw.IdentityStatus(ctx, region, domain)
 }
+func (p claimMarkedProvisioner) KeyState(ctx context.Context, user, keyID string) (KeyState, error) {
+	return p.raw.KeyState(ctx, user, keyID)
+}
 func (p claimMarkedProvisioner) DeleteIdentity(ctx context.Context, region, domain string) error {
 	err := p.raw.DeleteIdentity(ctx, region, domain)
 	markClaimMailEffect(ctx, hostops.MailAttempt{Surface: "ses-identity", Method: "DeleteIdentity", Region: region, Domain: domain}, err)

@@ -177,8 +177,13 @@ func (s *Server) handleAPIEnvironmentAdopt(w http.ResponseWriter, r *http.Reques
 	// (fleet secrets key spec §5.2.1). Taken here, after the app lock above
 	// was released, so the lock order holds.
 	unlockAcct := s.lockAccount(acct.Sqid)
-	s.mintOwnedEnvironment(ctx, acct, app, env)
+	mintErr := s.mintOwnedEnvironment(ctx, acct, app, env)
 	unlockAcct()
+	if fe := (*envFromError)(nil); errors.As(mintErr, &fe) {
+		// Adopted, but a switched app's From did not land (P2-4).
+		jsonError(w, http.StatusBadGateway, fe.msg())
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"environment": env, "scope": req.Scope, "stripped": stripped})
 }
 
@@ -358,8 +363,13 @@ func (s *Server) handleAPIEnvironmentFork(w http.ResponseWriter, r *http.Request
 		Detail: fmt.Sprintf("forked environment %s into %s for team scope %s, platform-managed keys left out: %s (cli)", from, to, req.Scope, noneOr(stripped)),
 	})
 	s.bumpSerial(ctx)
-	s.mintOwnedEnvironment(ctx, acct, app, to)
+	mintErr := s.mintOwnedEnvironment(ctx, acct, app, to)
 	releaseAcct.Do(unlockAcct)
+	if fe := (*envFromError)(nil); errors.As(mintErr, &fe) {
+		// Forked, but a switched app's From did not land (P2-4).
+		jsonError(w, http.StatusBadGateway, fe.msg())
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"from": from, "to": to, "scope": req.Scope, "stripped": stripped})
 }
 

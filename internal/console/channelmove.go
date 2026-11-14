@@ -186,6 +186,10 @@ func (s *Server) handleAPIInstanceChannel(w http.ResponseWriter, r *http.Request
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
+	if ref := s.judgeServing(ctx, rec.Account, rec.App, servingChange{record: rec}); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return
+	}
 	if err := provision.UpdateRecord(ctx, s.cfg.Releases, *rec, etag); err != nil {
 		if errors.Is(err, release.ErrCASConflict) {
 			jsonError(w, http.StatusConflict, "this instance changed while the request was in flight — try again")
@@ -235,6 +239,9 @@ func (s *Server) executePendingRouteChannel(ctx context.Context, acct *Account, 
 	}
 	rec.Channel = p.To
 	if ref := s.copiesRecordRefusal(ctx, acct, *rec, false); ref != nil {
+		return "", &statelessSelectionError{ref}
+	}
+	if ref := s.judgeServing(ctx, rec.Account, rec.App, servingChange{record: rec}); ref != nil {
 		return "", &statelessSelectionError{ref}
 	}
 	if err := provision.UpdateRecord(ctx, s.cfg.Releases, *rec, etag); err != nil {

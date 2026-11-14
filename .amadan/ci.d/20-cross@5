@@ -78,6 +78,13 @@ GOOS="$GOOS" GOARCH="$GOARCH" CGO_ENABLED=0 go build ./...
 # client in an interface. The ceiling is a tripwire for #275-style accidents,
 # not a size budget: 64 MB leaves about 11 MB for ordinary growth and still
 # fails a repeat of #275 (about 14 MB on top of today's size). Raised to
+# 65 MB on 2026-11-14 for platform mail submission (the box-local mailer,
+# carlos mailer): main was 63,766,690 bytes, 233 KB under 64 MB, and the
+# mailer adds about 520 KB (sesv2's SendEmail path, internal/mailer,
+# mailsubmit, mailwire, net/mail). Its SES client is stored as a method
+# value (mailer.sesSendFunc); stored in the interface it had added 3.1 MB,
+# which this tripwire caught. Confirmed by Paul, 2026-11-14. 65 MB still
+# fails a repeat of #275. Raised to
 # 70 MB on 2026-11-14 (Paul, #1056): main was 63,897,762 bytes, 102 KB under
 # 64 MB, after ordinary growth since 10-27; the -dumpdep check found no SDK
 # client in an interface beyond the inherent S3, STS and the SDK's own

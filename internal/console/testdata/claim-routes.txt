@@ -283,6 +283,7 @@ route POST /api/cli/apps/{account}/{app}/email/domains/{domain}/verify
 route POST /api/cli/apps/{account}/{app}/email/enable
 route POST /api/cli/apps/{account}/{app}/email/pause
 route POST /api/cli/apps/{account}/{app}/email/rotate
+route POST /api/cli/apps/{account}/{app}/email/submission
 route POST /api/cli/apps/{account}/{app}/environments/fork
 route POST /api/cli/apps/{account}/{app}/environments/{name}/adopt
 route POST /api/cli/apps/{account}/{app}/environments/{name}/release

@@ -398,7 +398,20 @@ func (s *Server) emailReply(ctx context.Context, acct *Account, app string, rec 
 	host, port, user, pass, from := mail.EnvNames(prefix)
 	names := []string{host, port, user, pass, from}
 	missing := []string{}
-	if rec.Provisioned != nil {
+	// The senders, read first: a switched app's bundles carry the From and
+	// not the five, by design, so the overlap week's kept key is not
+	// drift (Fable P2-6).
+	all, err := mail.ListSenders(ctx, s.cfg.Releases, acct.Sqid, app)
+	if err != nil {
+		return nil, err
+	}
+	switched := false
+	for _, sn := range all {
+		if sn.ID == mail.SenderAppID && mail.Switched(sn) {
+			switched = true
+		}
+	}
+	if rec.Provisioned != nil && !switched {
 		wantKeyID := rec.Provisioned.KeyID
 		// rec.Declared is guaranteed non-nil here: Provisioned is only ever
 		// set by Enable, which itself requires Declared != nil — so
@@ -423,21 +436,23 @@ func (s *Server) emailReply(ctx context.Context, acct *Account, app string, rec 
 	// The senders array (senders design §8). The top-level fields above keep
 	// describing the APP sender and the app's whole day, so an older CLI
 	// still works; this is the per-sender view beside them.
-	all, err := mail.ListSenders(ctx, s.cfg.Releases, acct.Sqid, app)
-	if err != nil {
-		return nil, err
-	}
 	senders := make([]map[string]any, 0, len(all))
 	for _, sn := range all {
 		sc, err := s.store.MailCounts(ctx, acct.Sqid, app, sn.ID, day)
 		if err != nil {
 			return nil, err
 		}
+		// The pause is read through mail.EffectivePause (decision 8): a
+		// record carrying it in its Pause field and a record from before
+		// that field read the same. "active" keeps its old meaning (a
+		// credential exists and is not paused) for an older CLI; "pause" is
+		// the pause itself, omitted when there is none.
+		pz := mail.EffectivePause(sn)
 		entry := map[string]any{
 			"id":        sn.ID,
 			"scope":     sn.Scope,
 			"source":    sn.Source,
-			"active":    sn.Provisioned != nil && sn.Provisioned.Active,
+			"active":    sn.Provisioned != nil && pz == nil,
 			"daily_cap": mailCapFor(sn.Grant),
 			"counts": map[string]any{
 				"sends": sc.Sends, "bounces": sc.Bounces,
@@ -453,13 +468,17 @@ func (s *Server) emailReply(ctx context.Context, acct *Account, app string, rec 
 		}
 		if sn.Provisioned != nil {
 			entry["key_id"] = sn.Provisioned.KeyID
-			if sn.Provisioned.PauseKind != "" {
-				entry["pause_kind"] = sn.Provisioned.PauseKind
+		}
+		if pz != nil {
+			entry["pause"] = pz
+			if pz.Kind != "" {
+				entry["pause_kind"] = pz.Kind
 			}
 		}
 		senders = append(senders, entry)
 	}
-	return map[string]any{
+	appPause := rec.EffectivePause()
+	out := map[string]any{
 		"app":          app,
 		"declared":     rec.Declared,
 		"grant":        rec.Grant,
@@ -473,14 +492,63 @@ func (s *Server) emailReply(ctx context.Context, acct *Account, app string, rec 
 		"pending_finish": rec.Provisioned != nil && rec.Provisioned.PrevKeyID != "",
 		"missing_vars":   missing,
 		"daily_cap":      mailEffectiveCap(rec),
-		"active":         rec.Provisioned != nil && rec.Provisioned.Active,
+		"active":         rec.Provisioned != nil && appPause == nil,
 		"counts": map[string]any{
 			"sends": counts.Sends, "bounces": counts.Bounces,
 			"complaints": counts.Complaints, "rejects": counts.Rejects,
 			"deliveries": counts.Deliveries,
 		},
 		"senders": senders,
-	}, nil
+	}
+	// The app sender's pause (decision 8), omitted when it has none. Additive:
+	// an older CLI reads "active" and provisioned.pause_kind as before.
+	if appPause != nil {
+		out["pause"] = appPause
+	}
+	// The submission switch (platform mail submission, Task 6), omitted
+	// while the app has never been switched. Additive.
+	for _, sn := range all {
+		if sn.ID == mail.SenderAppID && sn.Submission != nil {
+			out["submission"] = s.submissionStatus(ctx, acct.Sqid, app, sn)
+		}
+	}
+	return out, nil
+}
+
+// apiSubmissionStatus is the status reply's submission block: on or off,
+// since when and by whom, whether the app-level user was reaped, and, while
+// on, the boxes hosting the app whose mailer is not armed.
+type apiSubmissionStatus struct {
+	On              bool       `json:"on"`
+	At              time.Time  `json:"at"`
+	By              string     `json:"by,omitempty"`
+	AppUserReapedAt *time.Time `json:"app_user_reaped_at,omitempty"`
+	UnarmedBoxes    []string   `json:"unarmed_boxes,omitempty"`
+	BoxesUnknown    bool       `json:"boxes_unknown,omitempty"`
+}
+
+func (s *Server) submissionStatus(ctx context.Context, acct, app string, sn *mail.Sender) apiSubmissionStatus {
+	st := apiSubmissionStatus{On: sn.Submission.On, At: sn.Submission.At, By: sn.Submission.By, AppUserReapedAt: sn.Submission.AppUserReapedAt}
+	if !st.On {
+		return st
+	}
+	recs, unreadable, err := s.listRecordsStrict(ctx, acct, app, submissionRecordMax)
+	boxes, berr := s.submissionBoxes(ctx, acct)
+	if err != nil || len(unreadable) > 0 || berr != nil {
+		st.BoxesUnknown = true
+		return st
+	}
+	hosts := map[string]bool{}
+	for _, rec := range recs {
+		hosts[rec.Host] = true
+	}
+	_, hosting := submissionBoxJoin(boxes, hosts, time.Now())
+	for _, b := range hosting {
+		if !b.armed {
+			st.UnarmedBoxes = append(st.UnarmedBoxes, b.label)
+		}
+	}
+	return st
 }
 
 // mailWalkReply is the shared tail of every walk door that hands back a
@@ -552,6 +620,23 @@ func (s *Server) handleAPIEmailDeclare(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), mailTimeout)
 	defer cancel()
+	// Under the app lock the switch door holds (ruled by Paul, 2026-11-14):
+	// a switched app's declaration is its instances' From, so a re-declare
+	// and a switch-on are never interleaved.
+	defer s.lockApp(acct.Sqid, app)()
+	switched, ref := s.submissionSwitched(ctx, acct.Sqid, app)
+	if ref != nil {
+		writeDoorRefusalJSON(w, r, ref)
+		return
+	}
+	if switched {
+		// While switched, the From goes to every instance's bundle at once,
+		// so it must be one the box's mailer sends (one working channel).
+		if ref := s.submissionFromRefusal(ctx, acct.Sqid, app, from); ref != nil {
+			writeDoorRefusalJSON(w, r, ref)
+			return
+		}
+	}
 	rec0, _, err := mail.Get(ctx, s.cfg.Releases, acct.Sqid, app)
 	if err != nil {
 		log.Printf("console: api email read %s/%s: %v", acct.Sqid, app, err)
@@ -580,7 +665,25 @@ func (s *Server) handleAPIEmailDeclare(w http.ResponseWriter, r *http.Request) {
 	if changed {
 		s.audit(acct, app, addr, "email-declare", "declared email with env prefix "+prefix+" from "+from+" (cli)")
 	}
-	// No bumpSerial: a declaration touches nothing a box reads.
+	if switched {
+		// A switched app's From is in every bundle: deliver the declared
+		// one there, as the switch did (its idempotent re-run), so every
+		// instance sends as what is declared. Whenever switched, not only
+		// when the declaration changed: a retry after a delivery that
+		// failed changes nothing, and must still deliver (Fable P2-A,
+		// ruled 2026-11-14).
+		envs, err := s.ownedEnvironmentNames(ctx, acct.Sqid, app)
+		if err == nil {
+			_, err = mail.SwitchOn(ctx, s.claimMailStore(), s.cfg.MailProvisioner, acct.Sqid, app, envs, addr, time.Now())
+		}
+		if err != nil {
+			log.Printf("console: api email declare %s/%s: deliver the From: %v", acct.Sqid, app, err)
+			jsonError(w, http.StatusBadGateway, fmt.Sprintf(submissionCopy.DeclaredFromUndelivered, app, app))
+			return
+		}
+		s.bumpSerial(ctx)
+	}
+	// No bumpSerial otherwise: a declaration touches nothing a box reads.
 	out, err := s.emailReply(ctx, acct, app, rec)
 	if err != nil {
 		log.Printf("console: api email reply %s/%s: %v", acct.Sqid, app, err)
@@ -1316,6 +1419,10 @@ func (s *Server) handleAPIEmailRotate(w http.ResponseWriter, r *http.Request) {
 		return
 	case errors.Is(err, mail.ErrNotProvisioned):
 		jsonError(w, http.StatusConflict, "no provisioned email credential to rotate — enable email first")
+		return
+	case errors.Is(err, mail.ErrSubmissionOn):
+		// A switched app has no SMTP credential to rotate (Fable P3).
+		jsonError(w, http.StatusConflict, fmt.Sprintf(submissionCopy.RotateSwitched, app, app))
 		return
 	case err != nil:
 		log.Printf("console: api email rotate %s/%s: %v", acct.Sqid, app, err)

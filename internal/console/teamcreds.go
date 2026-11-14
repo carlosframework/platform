@@ -14,6 +14,7 @@ package console
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -26,17 +27,46 @@ import (
 
 // mintOwnedEnvironmentCredentials mints env's own platform credentials:
 // the mail walk's, when the app's mail is provisioned, and the relay's,
-// when the app's relay is enabled. Best-effort: a walk that fails is
-// logged, and the app-level enable or the relay reconcile repairs it, so
-// the door that brought the environment into being still answers for the
-// write it made.
-func (s *Server) mintOwnedEnvironmentCredentials(ctx context.Context, acct *Account, app, env string) {
+// when the app's relay is enabled. Best-effort for an app that is not
+// switched to email submission: a walk that fails is logged, and the
+// app-level enable or the relay reconcile repairs it, so the door that
+// brought the environment into being still answers for the write it made.
+//
+// For a switched app the From delivery is not best-effort (ruled by Paul,
+// 2026-11-14, P2-4): its failure is returned as an *envFromError, which
+// the door answers, so it never reports an environment ready that no
+// instance could send from. The relay half stays best-effort.
+func (s *Server) mintOwnedEnvironmentCredentials(ctx context.Context, acct *Account, app, env string) error {
+	var fromErr error
 	if err := s.mintOwnedEnvironmentMail(ctx, acct, app, env); err != nil {
 		log.Printf("console: team environment %s/%s (%s): mail credential: %v", acct.Sqid, app, env, err)
+		var fe *envFromError
+		if errors.As(err, &fe) {
+			fromErr = fe
+		}
 	}
 	if err := s.relayEnvironmentHook(ctx, acct.Sqid, app); err != nil {
 		log.Printf("console: team environment %s/%s (%s): relay identity: %v", acct.Sqid, app, env, err)
 	}
+	return fromErr
+}
+
+// envFromError is a switched app's From delivery that failed for a new or
+// adopted environment (P2-4): the door that made the environment answers it.
+type envFromError struct {
+	acct, app, env string
+	err            error
+}
+
+func (e *envFromError) Error() string {
+	return fmt.Sprintf("deliver the email From to environment %s of %s/%s: %v", e.env, e.acct, e.app, e.err)
+}
+
+func (e *envFromError) Unwrap() error { return e.err }
+
+// msg is the door's answer for it.
+func (e *envFromError) msg() string {
+	return fmt.Sprintf(submissionCopy.EnvironmentFromFailed, e.env, e.app, e.app)
 }
 
 // mintOwnedEnvironmentMail is the mail half: nothing when the app has no
@@ -51,11 +81,26 @@ func (s *Server) mintOwnedEnvironmentMail(ctx context.Context, acct *Account, ap
 	if s.cfg.Releases == nil || s.cfg.MailProvisioner == nil {
 		return nil
 	}
-	rec, _, err := mail.Get(ctx, s.claimMailStore(), acct.Sqid, app)
+	sn, _, err := mail.GetSender(ctx, s.claimMailStore(), acct.Sqid, app, mail.SenderAppID)
 	if err != nil {
-		return err
+		// Unread, the app may be switched: the door cannot tell, so it
+		// answers this as a From not delivered, never "ready" (Fable
+		// P2-A, ruled 2026-11-14).
+		return &envFromError{acct: acct.Sqid, app: app, env: env, err: err}
 	}
-	if rec == nil || rec.Provisioned == nil {
+	// A switched app (platform mail submission, decision 10) is checked
+	// explicitly, before Provisioned, which a switched app may or may not
+	// still have: its environments get no IAM user and no key, only the
+	// non-secret From variable the submit transport reads (gap G3, plan
+	// round 1 P1-1). A bundle does not inherit from the default, so without
+	// this a team environment created after the flip boots with no From.
+	if mail.Switched(sn) {
+		if err := mail.DeliverMailFromIn(ctx, s.claimMailStore(), acct.Sqid, app, env); err != nil {
+			return &envFromError{acct: acct.Sqid, app: app, env: env, err: err}
+		}
+		return nil
+	}
+	if sn == nil || sn.Provisioned == nil {
 		return nil
 	}
 	sealer, err := s.sealKeyFor(ctx, acct.Sqid, app)

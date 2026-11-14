@@ -177,6 +177,9 @@ func (s *Server) applyUpdates(ctx context.Context, acct *Account, app, principal
 	if ref := s.copiesRecordRefusal(ctx, acct, next, false); ref != nil {
 		return updatesView{}, ref.Status, ref.Msg
 	}
+	if ref := s.judgeServing(ctx, rec.Account, rec.App, servingChange{updates: &[2]provision.Record{*rec, next}}); ref != nil {
+		return updatesView{}, ref.Status, ref.Msg
+	}
 
 	// Only a change that turns a setting ON waits for the fleet: manual newly
 	// set, a different pin, or a new major. A value re-sent unchanged beside
@@ -236,6 +239,9 @@ func (s *Server) requestInstall(ctx context.Context, acct *Account, app, princip
 		next := *rec
 		next.InstallRequest = &provision.InstallRequest{ID: id, FastTrack: fast, At: time.Now().UTC().Truncate(time.Second), By: principal}
 		if ref := s.copiesRecordRefusal(ctx, acct, next, false); ref != nil {
+			return 0, ref.Status, ref.Msg
+		}
+		if ref := s.judgeServing(ctx, next.Account, next.App, servingChange{record: &next}); ref != nil {
 			return 0, ref.Status, ref.Msg
 		}
 		err := provision.UpdateRecord(ctx, s.cfg.Releases, next, etag)

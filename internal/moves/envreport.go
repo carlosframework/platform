@@ -54,12 +54,13 @@ var (
 	}
 	// AgentOwnedVars are the variables the agent sets, overwrites or
 	// removes on every launch (activator ExecBackend.agentOwnedVars): the
-	// control socket, the purge channel, the box's region and the host
-	// row's name. A tenant's env file never decides them, and each box sets
-	// its own, so they are box-owned (BoxOwned).
+	// control socket, the purge channel, the box's region, the host row's
+	// name and the mail submit channel (platform mail submission design,
+	// decision 11). A tenant's env file never decides them, and each box
+	// sets its own, so they are box-owned (BoxOwned).
 	// TestAgentOwnedVarsAreMovesBoxOwned (internal/activator) pins this set
 	// against agentOwnedVars.
-	AgentOwnedVars = map[string]bool{RegionVar: true, "CARLOS_CONTROL_SOCKET": true, "CARLOS_PURGE": true, "CARLOS_HOST": true}
+	AgentOwnedVars = map[string]bool{RegionVar: true, "CARLOS_CONTROL_SOCKET": true, "CARLOS_PURGE": true, "CARLOS_HOST": true, "CARLOS_MAIL": true}
 )
 
 // BoxOwned reports a variable whose value can be the box's rather than the

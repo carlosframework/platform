@@ -87,6 +87,11 @@ func (s *Server) createRecordWithLifetimeLocked(ctx context.Context, rec provisi
 	if err := s.copiesCreateCheck(ctx, &rec); err != nil {
 		return nil, err
 	}
+	// The serving judgement (ruled 2026-11-14), under the app lock the
+	// caller holds, before the write.
+	if ref := s.judgeServing(ctx, rec.Account, rec.App, servingChange{record: &rec}); ref != nil {
+		return nil, &statelessSelectionError{ref}
+	}
 	// The regional recheck (#447, spec §6.3 rev 5): the door's claim check
 	// ran before any lock, so a regional claim written since is caught here,
 	// under the hostname exclusion and before BeginAllocation. A refusal
@@ -485,6 +490,19 @@ func (s *Server) allocRecordLocked(ctx context.Context, a Allocation, doorMarked
 	key := provision.RecordKey(a.Account, a.App, a.Host)
 	if !doorMarked && allocationDataKind(a) && !s.recoveryMark(ctx, a) {
 		return nil, errLifetimePending
+	}
+	if !doorMarked {
+		// A recovery replay judges, as the door did, under the app lock
+		// it holds, before it writes (Task 6 review P3, ruled 2026-11-14):
+		// the switch may have gone on since the door's judgement. A
+		// refused replay stays pending, and is judged again each pass.
+		var rec provision.Record
+		if err := json.Unmarshal(a.Body, &rec); err == nil {
+			if ref := s.judgeServing(ctx, a.Account, a.App, servingChange{record: &rec}); ref != nil {
+				log.Printf("console: lifetimes: allocation %s of %s: %s (pending)", a.OpID, a.Host, ref.Msg)
+				return nil, errLifetimePending
+			}
+		}
 	}
 	_, seq, err := provision.WriteRecord(provision.WithRecordSequence(ctx), s.cfg.Releases, key, []byte(`{}`), a.Body, "")
 	if err != nil {

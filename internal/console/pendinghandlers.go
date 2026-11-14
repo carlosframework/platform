@@ -571,6 +571,9 @@ func (s *Server) executePendingPromote(ctx context.Context, acct *Account, app, 
 	if ref := s.copiesPublicationRefusal(ctx, acct, app, nil, p.Version, false); ref != nil {
 		return "", &statelessSelectionError{ref}
 	}
+	if ref := s.judgeServing(ctx, acct.Sqid, app, servingChange{version: p.Version}); ref != nil {
+		return "", &statelessSelectionError{ref}
+	}
 	// A replicated release retry (R1) is judged before the pointer is
 	// touched, so a refusal writes nothing.
 	var retryTargets []provision.Record
@@ -676,7 +679,7 @@ func (s *Server) executePendingFastTrack(ctx context.Context, acct *Account, app
 		return "", errors.New("channel " + p.Channel + " now serves " + cur.Version +
 			", not the " + p.Version + " this was proposed for — re-propose")
 	}
-	ver, err := release.FastTrack(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, p.Channel, actor, s.statelessSelectionGuard(ctx, acct.Sqid, app, p.Channel))
+	ver, err := release.FastTrack(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, p.Channel, actor, s.statelessSelectionGuard(ctx, acct.Sqid, app, p.Channel), s.submissionSelectionGuard(ctx, acct.Sqid, app))
 	if err != nil {
 		log.Printf("console: execute fast-track %s %s: %v", app, p.Channel, err)
 		return "", err

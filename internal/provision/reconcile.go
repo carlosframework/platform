@@ -556,6 +556,26 @@ func (cfg ReconcileConfig) ownsRecord(rec Record) bool {
 	return rec.FleetBox == "" || rec.FleetBox == cfg.FleetBox
 }
 
+// BoxScope is the part of a box's ReconcileConfig that decides which
+// instance records are its own: its region, its pools and, on a fleet, its
+// label.
+type BoxScope struct {
+	Region   string
+	Pools    []string
+	FleetBox string
+}
+
+// BoxServesRecord reports whether rec is a route of the box b describes,
+// by the reconciler's own predicates (inScope, everywhereClass, ownsRecord),
+// unchanged: so "on this box" means what a reconcile pass means by it. A
+// retired record is no box's. The box-local mailer asks it before it sends
+// for a route (platform mail submission design, decision 4): exact where a
+// fleet record names a box, region and pool otherwise.
+func BoxServesRecord(b BoxScope, rec Record) bool {
+	cfg := ReconcileConfig{Region: b.Region, Pools: b.Pools, FleetBox: b.FleetBox}
+	return cfg.inScope(rec.Region, rec.Pool, everywhereClass(rec)) && cfg.ownsRecord(rec) && !rec.Retired
+}
+
 // RouteFor is the one answer to "what route does this record describe". The
 // mint path builds from it and the adoption match test (design §4.2)
 // compares against it — one function, so a shape the reconciler would mint

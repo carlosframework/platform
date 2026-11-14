@@ -368,6 +368,7 @@ func (b *ExecBackend) spawnRootfs(ctx context.Context, rt registry.Route, sock s
 		}
 	}
 	childVars := storageVars(rt, rootfsVars(b.agentOwnedVars(rt, sock+".control", fileEnv, ctl != nil), sock, p.dbPath))
+	b.warnUndeclaredMailBuild(rt, id.Version)
 	steps.mark(time.Now(), "prepare ("+prep.String()+")")
 	if err := b.writeRootfsLaunchFor(p, instancectl.RoleRun, gen, rt.Host, release.ProcessWeb, rootfsLaunchEnv(childVars)); err != nil {
 		return fail(err)

@@ -52,6 +52,11 @@ const serviceUser = "carlos"
 // dial sockets".
 const socketsGroup = "carlos-sockets"
 
+// mailerUser is the box-local mailer's static user (platform mail
+// submission design, decision 2): its own uid, so the mailer's key is
+// readable by it and by nothing that runs as carlos.
+const mailerUser = "carlos-mailer"
+
 // tmpfilesConf keeps /run/carlos across reboots (/run is tmpfs). Owned by the
 // service user so the non-root units can bind their sockets there; group is
 // the consumers group with SETGID so every socket an exec child binds inside
@@ -103,6 +108,15 @@ const tmpfilesConf = "d /data/.parked 2770 " + serviceUser + " " + serviceUser +
 	// so no carlos process can create, rename or replace anything in it;
 	// group carlos with search so the agent can connect.
 	"d /run/carlos-control 0750 root " + serviceUser + " -\n" +
+	// The box-local mailer's socket directory and key directory (platform
+	// mail submission design §5). Both root's, beside /run/carlos and
+	// /etc/carlos rather than under them, and both in every instance
+	// template's InaccessiblePaths. The socket directory is group carlos
+	// with search so the agent can dial; the key directory is group
+	// carlos-mailer, which uid carlos cannot traverse, so the key the
+	// operator writes into it is the mailer's alone.
+	"d /run/carlos-mailer 0750 root " + serviceUser + " -\n" +
+	"d /etc/carlos-mailer 0750 root " + mailerUser + " -\n" +
 	// The readiness probe's fixture (design §8.5, codex R11-1): a file
 	// root:carlos 0640 that an isolated instance must NOT be able to read.
 	// Written here, not by the control service, whose ProtectSystem=strict
@@ -112,6 +126,14 @@ const tmpfilesConf = "d /data/.parked 2770 " + serviceUser + " " + serviceUser +
 	// see: its own /dev/shm is a private tmpfs (#126). Without a file
 	// here, an empty listing inside the probe would prove nothing.
 	"f /dev/shm/carlos-probe 0644 root root - probe\n"
+
+// sysusersConf is etc/sysusers.d/carlos.conf. The mailer's user comes
+// first: tmpfiles' /etc/carlos-mailer line names its group, and a tmpfiles
+// line whose group does not resolve is dropped, so a box whose confs arrive
+// by a staged-tree refresh (no live useradd) gets the user from here,
+// before systemd-tmpfiles-setup runs.
+const sysusersConf = "u " + mailerUser + " - \"CARLOS mailer\" - /usr/sbin/nologin\n" +
+	"g " + socketsGroup + " -\n"
 
 // journaldConfName is the journald drop-in every box gets (discussion #111).
 //
@@ -171,6 +193,11 @@ const relayUnitName = "carlos-relay.service"
 
 var enabledUnits = []string{"carlos-edge.service", relayUnitName, "carlos-adopt.timer", "carlos-adopt.path", "carlos-stage.path", "carlos-restart.path",
 	"carlos-system-update.path", "carlos-system-recover.service",
+	// The box-local mailer's arming path (platform mail submission design
+	// §5): armed like every .path, it starts carlos-mailer.socket only once
+	// an operator has written the key. The socket and the service are
+	// installed and never enabled on their own.
+	"carlos-mailer-arm.path",
 	// The isolated-exec mounts (design §3.2): the edge Requires= them.
 	"data-instances.mount", "run-carlos-instances.mount", "run-carlos-logs.mount",
 	// The root instance-control channel (design §5.2); socket-activated, so
@@ -623,7 +650,7 @@ func bootstrapWithGroup(root string, consumers []string, planJSON, group bool) e
 	// Before=systemd-tmpfiles-setup.service, so the group exists by the time
 	// the tmpfiles line is parsed, however the conf got there.
 	sysusersPath := filepath.Join(root, "etc", "sysusers.d", "carlos.conf")
-	if err := os.WriteFile(sysusersPath, []byte("g "+socketsGroup+" -\n"), 0o644); err != nil {
+	if err := os.WriteFile(sysusersPath, []byte(sysusersConf), 0o644); err != nil {
 		return fmt.Errorf("write %s: %v", sysusersPath, err)
 	}
 	fmt.Fprintf(out, "  wrote %s\n", sysusersPath)
@@ -747,6 +774,7 @@ func unitNames() ([]string, error) {
 func privilegedPlan(consumers []string) [][]string {
 	plan := [][]string{
 		{"useradd", "--system", "--user-group", "--no-create-home", "--shell", "/usr/sbin/nologin", serviceUser},
+		{"useradd", "--system", "--user-group", "--no-create-home", "--shell", "/usr/sbin/nologin", mailerUser},
 		{"groupadd", "--system", socketsGroup},
 		{"chown", "-R", serviceUser + ":" + serviceUser, "/data"},
 		{"chown", "-R", serviceUser + ":" + socketsGroup, "/run/carlos"},

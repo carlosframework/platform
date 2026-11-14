@@ -248,6 +248,15 @@ var alertCopy = map[string]string{
 	"rule.alert_delivery_broken.how_long":   "That box's own alerts reach nobody. If the console stops as well, nobody hears about it.",
 	"rule.alert_delivery_broken.what_to_do": "Set CARLOS_ALERT_WEBHOOK or CARLOS_ALERT_SNS_TOPIC_ARN in its host.env, then restart the agent.",
 
+	// Draft, pending Paul's copy review (platform mail submission plan,
+	// Task 6 step 0): not yet in an approved record. So is
+	// rules.when.mailer_unarmed in alertpages.go.
+	"rule.mailer_unarmed.title":      "Mailer not armed",
+	"rule.mailer_unarmed.what":       "%s hosts an app that sends mail through its mailer, and the mailer isn't working: it has no key, can't load it, is missing its regions, or AWS refuses the key.",
+	"rule.mailer_unarmed.what.none":  "A server hosting an app that sends mail through its mailer has a mailer that isn't working: no key, a key it can't load, missing regions, or a key AWS refuses.",
+	"rule.mailer_unarmed.how_long":   "That app's mail fails on this server until its mailer works.",
+	"rule.mailer_unarmed.what_to_do": "Check the server's mailer: its key file, its regions and its log. The mailer runbook's arming step says how.",
+
 	"rule.seal_key.title":      "Connector key",
 	"rule.seal_key.what":       "Slack and webhook connectors cannot send because the %s cannot open the key that protects their addresses.",
 	"rule.seal_key.what.none":  "Slack and webhook connectors cannot send because the key that protects their addresses cannot be opened.",

@@ -2494,6 +2494,7 @@ func runShip(args []string) {
 	notes := fs.String("notes", "", "changelog fragment for this release")
 	notesFile := fs.String("notes-file", "", "file holding the changelog fragment (mutually exclusive with --notes)")
 	stateless := fs.Bool("stateless", false, shipStatelessNote)
+	mail := fs.String("mail", "", shipMailFlagHelp)
 	swap := fs.String("swap", "", shipSwapFlagHelp)
 	var assets assetPathsFlag
 	fs.Var(&assets, "assets", shipAssetsFlagHelp)
@@ -2535,12 +2536,15 @@ func runShip(args []string) {
 	// the target (release versioning spec, 2026-08-08). Everything else about
 	// this check is unchanged — an app and at least one file are still the
 	// minimum a ship can mean.
-	usage := "usage: carlos ship --app <a> [--version <sha>] [--label <one line>] [--notes <text> | --notes-file <file>] [--kind binary|static] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>] [--capabilities <file.json>] [--program-change] [--swap hold] [--assets <folder>]... <files-or-site-dir>"
+	usage := "usage: carlos ship --app <a> [--version <sha>] [--label <one line>] [--notes <text> | --notes-file <file>] [--kind binary|static] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>] [--capabilities <file.json>] [--program-change] [--swap hold] [--mail submit] [--assets <folder>]... <files-or-site-dir>"
 	if fs.NArg() == 0 {
 		log.Fatal(usage)
 	}
 
 	if err := shipStatelessRefusal(*kind, *stateless); err != nil {
+		log.Fatal(err)
+	}
+	if err := validShipMail(*mail); err != nil {
 		log.Fatal(err)
 	}
 	noteText, err := shipNoteText(*notes, *notesFile)
@@ -2613,6 +2617,7 @@ func runShip(args []string) {
 			}
 		}
 		sess.shipStateless = *stateless
+		sess.shipMail = *mail
 		sess.shipSwap = *swap
 		sess.shipAssets = assets
 		if _, err := runShipAPI(sess, acct, fs, app2, *ver, *kind, *target, *label, noteText, capsSet, false, *programChange, message); err != nil {
@@ -2681,6 +2686,8 @@ func runShip(args []string) {
 		Capabilities: capsSet,
 		// "" when --swap was not given: omitempty keeps the bytes as before.
 		Stateless: *stateless, Swap: *swap,
+		// "" when --mail was not given: omitempty keeps the bytes as before.
+		Mail: *mail,
 		// nil when --assets was not given: omitempty keeps the bytes as before.
 		Assets: shipAssetsBlock(assets),
 	}

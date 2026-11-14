@@ -647,6 +647,9 @@ func (p claimMailProvisioner) EnsureIdentity(ctx context.Context, region, domain
 func (p claimMailProvisioner) IdentityStatus(ctx context.Context, region, domain string) (mail.Status, error) {
 	return p.raw.IdentityStatus(ctx, region, domain)
 }
+func (p claimMailProvisioner) KeyState(ctx context.Context, user, keyID string) (mail.KeyState, error) {
+	return p.raw.KeyState(ctx, user, keyID)
+}
 func (p claimMailProvisioner) DeleteIdentity(ctx context.Context, region, domain string) error {
 	if err := p.domain(ctx, "DeleteIdentity", domain, domainDestroy, region); err != nil {
 		return err

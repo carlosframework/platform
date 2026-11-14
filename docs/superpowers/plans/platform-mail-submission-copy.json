@@ -1,0 +1,343 @@
+{
+  "approved_by": "Paul",
+  "approved_on": "2026-11-14",
+  "status": "APPROVED: Paul approved all 56 strings unedited in the copy-review tool on 2026-11-14.",
+  "entries": [
+    {
+      "id": "PMS-C1",
+      "file": "internal/console/submissioncopy.go",
+      "text": "No email is declared for this app. Declare and enable it first.",
+      "note": "NotDeclared"
+    },
+    {
+      "id": "PMS-C2",
+      "file": "internal/console/submissioncopy.go",
+      "text": "Email is not enabled for this app. Run carlos email enable --app %s first.",
+      "note": "NotEnabled"
+    },
+    {
+      "id": "PMS-C3",
+      "file": "internal/console/submissioncopy.go",
+      "text": "This app's mail variables use the prefix %s, which does not end in _SMTP, so the submit transport can't find its From address. Declare it again with a prefix ending in _SMTP.",
+      "note": "PrefixNotSMTP"
+    },
+    {
+      "id": "PMS-C4",
+      "file": "internal/console/submissioncopy.go",
+      "text": "This deployment has no SES event destination, so mail sent through the platform's mailer couldn't be counted or capped. Submission needs event ingest.",
+      "note": "NoEventIngest"
+    },
+    {
+      "id": "PMS-C5",
+      "file": "internal/console/submissioncopy.go",
+      "text": "Sending domain %s has no configuration set in %s, so its mail couldn't be counted or capped. Submission needs one.",
+      "note": "DomainNoConfigSet"
+    },
+    {
+      "id": "PMS-C6",
+      "file": "internal/console/submissioncopy.go",
+      "text": "Can't confirm instance %s: no server has reported it recently. Wait for it to report, or check it is running.",
+      "note": "RouteUnreported"
+    },
+    {
+      "id": "PMS-C7",
+      "file": "internal/console/submissioncopy.go",
+      "text": "Instance %s runs build %s, which doesn't declare --mail submit. Ship a binary build with --mail submit (a rootfs release can't declare it yet) and promote it first.",
+      "note": "RouteUndeclared"
+    },
+    {
+      "id": "PMS-C8",
+      "file": "internal/console/submissioncopy.go",
+      "text": "Can't read this app's instances, so submission stays off. Try again.",
+      "note": "RoutesUnreadable"
+    },
+    {
+      "id": "PMS-C9",
+      "file": "internal/console/submissioncopy.go",
+      "text": "Channel %s points at build %s, which doesn't declare --mail submit. Ship a binary build with --mail submit (a rootfs release can't declare it yet) and promote it first.",
+      "note": "ChannelUndeclared"
+    },
+    {
+      "id": "PMS-C10",
+      "file": "internal/console/submissioncopy.go",
+      "text": "Can't confirm channel %s: its pointer or build couldn't be read. Try again.",
+      "note": "ChannelUnreadable"
+    },
+    {
+      "id": "PMS-C11",
+      "file": "internal/console/submissioncopy.go",
+      "text": "This app's sender sends as tenant %s, and %s isn't associated with it. Associate it first.",
+      "note": "TenantUnassociated"
+    },
+    {
+      "id": "PMS-C12",
+      "file": "internal/console/submissioncopy.go",
+      "text": "Can't confirm this app's SES tenant associations (the console's role needs ses:ListTenantResources), so submission stays off. Try again.",
+      "note": "TenantUnconfirmed"
+    },
+    {
+      "id": "PMS-C13",
+      "file": "internal/console/submissioncopy.go",
+      "text": "Server %s hosts this app and its mailer isn't armed. Ask the platform operator to arm it, then switch on.",
+      "note": "BoxUnarmed"
+    },
+    {
+      "id": "PMS-C14",
+      "file": "internal/console/submissioncopy.go",
+      "text": "Can't read the servers' reports, so submission stays off. Try again.",
+      "note": "BoxesUnreadable"
+    },
+    {
+      "id": "PMS-C15",
+      "file": "internal/console/submissioncopy.go",
+      "text": "This build doesn't declare --mail submit, and email submission is on for %s. Switch submission off first (carlos email submission off --app %s), or ship with --mail submit.",
+      "note": "BuildUndeclared"
+    },
+    {
+      "id": "PMS-C16",
+      "file": "internal/console/submissioncopy.go",
+      "text": "Couldn't change email submission, so it stays as it was; a switch-off may have delivered some SMTP credentials already. Run the same command again to finish.",
+      "note": "SwitchFailed"
+    },
+    {
+      "id": "PMS-C17",
+      "file": "internal/console/submissioncopy.go",
+      "text": "Submission changed, but the restart couldn't be requested (%s). Run carlos restart --app %s.",
+      "note": "RestartNotRequested"
+    },
+    {
+      "id": "PMS-C18",
+      "file": "mail_cli.go",
+      "text": "Email submission is on for %s.",
+      "note": "submissionOnLine"
+    },
+    {
+      "id": "PMS-C19",
+      "file": "mail_cli.go",
+      "text": "Its instances send through each server's mailer, with no SMTP credential, once they restart. Its app-level SMTP key stays valid for a week, until the reap.",
+      "note": "submissionOnDetail"
+    },
+    {
+      "id": "PMS-C20",
+      "file": "mail_cli.go",
+      "text": "A route with no instance record can't send mail now, and its app will refuse to start. Check carlos instances --app %s.",
+      "note": "submissionOnOutage"
+    },
+    {
+      "id": "PMS-C21",
+      "file": "mail_cli.go",
+      "text": "Email submission is off for %s.",
+      "note": "submissionOffLine"
+    },
+    {
+      "id": "PMS-C22",
+      "file": "mail_cli.go",
+      "text": "Its SMTP credential is delivered again; its instances use it once they restart.",
+      "note": "submissionOffDetail"
+    },
+    {
+      "id": "PMS-C23",
+      "file": "mail_cli.go",
+      "text": "  submission: on since %s, by %s (%s)",
+      "note": "submissionStatusOn"
+    },
+    {
+      "id": "PMS-C24",
+      "file": "mail_cli.go",
+      "text": "  submission: off since %s",
+      "note": "submissionStatusOff"
+    },
+    {
+      "id": "PMS-C25",
+      "file": "mail_cli.go",
+      "text": "app-level SMTP user kept until the reap: a week after the switch, once a send has gone through the mailer and no SMTP send has been seen for a week",
+      "note": "submissionAppUserKept"
+    },
+    {
+      "id": "PMS-C26",
+      "file": "mail_cli.go",
+      "text": "app-level SMTP user removed %s",
+      "note": "submissionAppUserGone"
+    },
+    {
+      "id": "PMS-C27",
+      "file": "mail_cli.go",
+      "text": "    mailer not armed on %s: mail from this app fails there until it is",
+      "note": "submissionUnarmedBoxes"
+    },
+    {
+      "id": "PMS-C28",
+      "file": "mail_cli.go",
+      "text": "    couldn't read the servers' reports to check their mailers",
+      "note": "submissionBoxesUnknown"
+    },
+    {
+      "id": "PMS-C29",
+      "file": "internal/console/alertnotify.go",
+      "text": "Mailer not armed",
+      "note": "rule.mailer_unarmed.title"
+    },
+    {
+      "id": "PMS-C30",
+      "file": "internal/console/alertnotify.go",
+      "text": "%s hosts an app that sends mail through its mailer, and the mailer isn't working: it has no key, can't load it, is missing its regions, or AWS refuses the key.",
+      "note": "rule.mailer_unarmed.what"
+    },
+    {
+      "id": "PMS-C31",
+      "file": "internal/console/alertnotify.go",
+      "text": "A server hosting an app that sends mail through its mailer has a mailer that isn't working: no key, a key it can't load, missing regions, or a key AWS refuses.",
+      "note": "rule.mailer_unarmed.what.none"
+    },
+    {
+      "id": "PMS-C32",
+      "file": "internal/console/alertnotify.go",
+      "text": "That app's mail fails on this server until its mailer works.",
+      "note": "rule.mailer_unarmed.how_long"
+    },
+    {
+      "id": "PMS-C33",
+      "file": "internal/console/alertnotify.go",
+      "text": "Check the server's mailer: its key file, its regions and its log. The mailer runbook's arming step says how.",
+      "note": "rule.mailer_unarmed.what_to_do"
+    },
+    {
+      "id": "PMS-C34",
+      "file": "internal/console/alertpages.go",
+      "text": "A server hosts an app switched to mail submission and its mailer isn't working.",
+      "note": "rules.when.mailer_unarmed"
+    },
+    {
+      "id": "PMS-C35",
+      "file": "ship_mail.go",
+      "text": "declare this build's mail transport. the one value is submit: the build sends through carlos's submission socket when CARLOS_MAIL=submit is set",
+      "note": "shipMailFlagHelp"
+    },
+    {
+      "id": "PMS-C36",
+      "file": "ship_mail.go",
+      "text": "--mail %q: the one value is submit",
+      "note": "shipBadMail"
+    },
+    {
+      "id": "PMS-C37",
+      "file": "ship_mail.go",
+      "text": "ship: this console predates --mail and stored the release without it. Nothing was promoted. Upgrade the console, then ship under a new version",
+      "note": "shipMailNoEcho"
+    },
+    {
+      "id": "PMS-C38",
+      "file": "internal/console/submissioncopy.go",
+      "text": "a rootfs release cannot declare --mail yet",
+      "note": "RootfsCannotDeclare"
+    },
+    {
+      "id": "PMS-C39",
+      "file": "internal/console/submissioncopy.go",
+      "text": "version %s was already shipped with a different mail declaration — versions are immutable; ship under a new version",
+      "note": "ReshipMailDiffers"
+    },
+    {
+      "id": "PMS-C40",
+      "file": "internal/activator/mailbuild.go",
+      "text": "build %s does not declare --mail submit, and email submission is on for this app, so it cannot send mail: ship with --mail submit, or switch submission off",
+      "note": "spawn event"
+    },
+    {
+      "id": "PMS-C41",
+      "file": "internal/console/submissioncopy.go",
+      "text": "This app sends as %s, and the platform's mailer would refuse it: %s must be granted to the app, list the app and be verified in %s. Run carlos email enable for the app again.",
+      "note": "FromNotSendable"
+    },
+    {
+      "id": "PMS-C42",
+      "file": "internal/console/submissioncopy.go",
+      "text": "Can't name the configuration set of %s from its identity, so its tenant can't be checked. Run carlos email domains add for it again.",
+      "note": "ConfigSetUnbuildable"
+    },
+    {
+      "id": "PMS-C43",
+      "file": "internal/console/submissioncopy.go",
+      "text": "Instance %s is pinned to build %s, which doesn't declare --mail submit. Pin a build that does, or unpin it, first.",
+      "note": "RoutePinUndeclared"
+    },
+    {
+      "id": "PMS-C44",
+      "file": "internal/console/submissioncopy.go",
+      "text": "Email submission is on for %s, and environment %s has no From address for it yet, so an instance there couldn't send. Run carlos email enable --app %s to deliver it.",
+      "note": "EnvironmentNoFrom"
+    },
+    {
+      "id": "PMS-C45",
+      "file": "internal/console/submissioncopy.go",
+      "text": "Environment %s was written, but email submission is on for %s and its From address couldn't be delivered, so no instance can use it yet. Run carlos email enable --app %s to deliver it.",
+      "note": "EnvironmentFromFailed"
+    },
+    {
+      "id": "PMS-C46",
+      "file": "internal/console/submissioncopy.go",
+      "text": "Declared, but email submission is on for %s and the new From couldn't reach every environment yet. Run carlos email enable --app %s to deliver it.",
+      "note": "DeclaredFromUndelivered"
+    },
+    {
+      "id": "PMS-C47",
+      "file": "internal/console/submissioncopy.go",
+      "text": "Couldn't confirm this build declares --mail submit, so nothing changed. Try again.",
+      "note": "BuildUnreadable"
+    },
+    {
+      "id": "PMS-C48",
+      "file": "internal/console/submissioncopy.go",
+      "text": "Couldn't confirm this environment can send email while submission is on, so nothing changed. Try again.",
+      "note": "EnvironmentUnreadable"
+    },
+    {
+      "id": "PMS-C49",
+      "file": "internal/console/submissioncopy.go",
+      "text": "This change isn't serialised with the email submission switch, so nothing changed. Try again.",
+      "note": "NotSerialised"
+    },
+    {
+      "id": "PMS-C50",
+      "file": "internal/console/submissioncopy.go",
+      "text": "the restart request couldn't be stored",
+      "note": "RestartWriteFailed"
+    },
+    {
+      "id": "PMS-C51",
+      "file": "internal/console/submissioncopy.go",
+      "text": "Email is not configured on this console.",
+      "note": "NotConfigured"
+    },
+    {
+      "id": "PMS-C52",
+      "file": "internal/console/submissioncopy.go",
+      "text": "Say \"on\": true or \"on\": false.",
+      "note": "SayOnOrOff"
+    },
+    {
+      "id": "PMS-C53",
+      "file": "internal/console/submissioncopy.go",
+      "text": "Email submission is on for %s, so it has no SMTP credential to rotate. Switch submission off first: carlos email submission off --app %s.",
+      "note": "RotateSwitched"
+    },
+    {
+      "id": "PMS-C54",
+      "file": "mail_cli.go",
+      "text": "Its instances are restarting now.",
+      "note": "submissionRestarting"
+    },
+    {
+      "id": "PMS-C55",
+      "file": "mail_cli.go",
+      "text": "  sending: %s, through each server's mailer",
+      "note": "submissionSendingActive"
+    },
+    {
+      "id": "PMS-C56",
+      "file": "mail_cli.go",
+      "text": "  sending: PAUSED — each server's mailer is refusing this app's mail right now",
+      "note": "submissionSendingPaused"
+    }
+  ]
+}

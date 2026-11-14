@@ -703,6 +703,12 @@ func (s *Server) createRecordMarkedLocked(ctx context.Context, rec provision.Rec
 	if err := s.copiesCreateCheck(ctx, &rec); err != nil {
 		return nil, err
 	}
+	// The serving judgement (ruled 2026-11-14), under the app lock, before
+	// the write: a switched app's instance serves a declared build and
+	// binds an environment holding its From.
+	if ref := s.judgeServing(ctx, rec.Account, rec.App, servingChange{record: &rec}); ref != nil {
+		return nil, &statelessSelectionError{ref}
+	}
 	// The regional recheck (spec §6.3): a regional claim written since the
 	// door's first check refuses the create before anything is marked.
 	if err := s.regionalRecheck(ctx, rec); err != nil {

@@ -43,6 +43,8 @@ func TestTopLevelWordsUnchanged(t *testing.T) {
 		"bootstrap", "adopt", "instance-control", "instance-exec",
 		"instance-exit", "instance-stop", "instance-probe", "vet", "update",
 		"canary",
+		// The box-local mailer (platform mail submission, Task 3).
+		"mailer",
 	}
 	var got []string
 	for _, c := range commandRoot().Children {

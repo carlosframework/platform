@@ -29,6 +29,9 @@ func TestMailSQLWritersRefuseWithoutPermit(t *testing.T) {
 	if err := s.RecordMailEvent(ctx, "bab", "titogo", mail.SenderAppID, "2026-10-07", mail.EventSend); err == nil {
 		t.Fatal("RecordMailEvent wrote without a permit")
 	}
+	if err := s.RecordMailCallerSend(ctx, "bab", "titogo", "2026-10-07", mail.CallerClassMailer); err == nil {
+		t.Fatal("RecordMailCallerSend wrote without a permit")
+	}
 	if err := s.SetMailEventHook(ctx, "bab", "titogo", "/mail/events", "a@b", now); err == nil {
 		t.Fatal("SetMailEventHook wrote without a permit")
 	}

@@ -331,14 +331,20 @@ type perfWriteLimit struct {
 // one for instance create, promote and instances-manifest put; other
 // request caps and every timing budget remain unchanged.
 // P8: binary/non-hibernating ships again read no copies config.
+// Platform mail submission Task 6 (2026-11-14) adds one GET to instance
+// create, promote and instances-manifest put: the serve doors' submission
+// gate (decision 10) reads the app sender object once, so a switched app
+// cannot be made to serve a build that does not declare --mail submit.
+// One object, one GET (the gate reads it as the agent does, never the
+// legacy email.json fallback); every timing budget is unchanged.
 func perfWriteLimits() map[string]perfWriteLimit {
 	return map[string]perfWriteLimit{
 		"ship":                   {Calls: 32, Budget: perfWriteBudget},
-		"instance create":        {Calls: 53, Budget: 700 * time.Millisecond, Over: "24 requests one after another: the manifest, the host holder (record then slot), the channel head (pointer then manifest), the plan cap's listings, then under the record lock the regional recheck's claim read (#447), the app's tombstone, this key's record and slot, every other app's, three writes in the lifetime protocol's order, the change index and the serial"},
+		"instance create":        {Calls: 54, Budget: 700 * time.Millisecond, Over: "24 requests one after another: the manifest, the host holder (record then slot), the channel head (pointer then manifest), the plan cap's listings, then under the record lock the regional recheck's claim read (#447), the app's tombstone, this key's record and slot, every other app's, three writes in the lifetime protocol's order, the change index and the serial"},
 		"app create":             {Calls: 50, Budget: perfWriteBudget},
-		"promote":                {Calls: 19, Budget: 600 * time.Millisecond, Over: "the signed promote's own reads and writes, one after another, inside release.PromoteOnLadder: on flagship 470 ms before this branch, one read fewer after it"},
+		"promote":                {Calls: 20, Budget: 600 * time.Millisecond, Over: "the signed promote's own reads and writes, one after another, inside release.PromoteOnLadder: on flagship 470 ms before this branch, one read fewer after it"},
 		"config put":             {Calls: 10, Budget: perfWriteBudget},
-		"instances-manifest put": {Calls: 7, Budget: perfWriteBudget},
+		"instances-manifest put": {Calls: 8, Budget: perfWriteBudget},
 	}
 }
 
@@ -433,8 +439,8 @@ func perfClaimInstanceCreate(t *testing.T) {
 		}
 		requests := recorder.all()
 		most = max(most, len(requests))
-		if len(requests) > 107 {
-			t.Errorf("claim create #%d: %d S3 requests, budget 107", n, len(requests))
+		if len(requests) > 108 {
+			t.Errorf("claim create #%d: %d S3 requests, budget 108", n, len(requests))
 		}
 		configReads := 0
 		for _, q := range requests {
@@ -453,6 +459,10 @@ func perfClaimInstanceCreate(t *testing.T) {
 	// P9 baseline: 107 requests and 3.50s at 25ms/S3, including claim
 	// registration, ownership/record effects and completion. This is a
 	// separate protocol budget; the claims-off limits above stay unchanged.
+	// 108 after platform mail submission Task 6 (2026-11-14): the create
+	// door's submission gate (submissionChannelRefusal, decision 10) reads
+	// the app sender object once, one GET, so a switched app cannot be
+	// put on a channel heading an undeclared build.
 	median := times[len(times)/2]
 	budget := 4 * time.Second
 	if median > budget {

@@ -291,6 +291,8 @@ off is the point of having one: ship mints the next iteration under it. Use
 is one line for humans and shows up in `carlos releases` and in the console,
 so write it for the person doing a rollback at 2am.
 
+`--mail submit` declares that the build can send mail through Carlos's submission socket when `CARLOS_MAIL=submit` is set. An app can only switch email submission on once every instance runs a build shipped with it. A rootfs release cannot declare it yet.
+
 `--assets` names a folder your build writes its files to, for example `/assets/`. Repeat it for up to 8 folders. Each must start and end with `/`, be at most 128 bytes, and contain none of `%`, `?`, `#`, `*` or `..`. `/` alone is refused, because it would keep copies of every page. No folder may sit inside another. A static site cannot use it, because a static site is already served from every region. The folders belong to the release, so a rollback to an older build uses the folders that build declared.
 
 Files under an asset folder are fetched without the visitor's cookies or login, so put only public files there. Anything that needs to know who is asking belongs outside those folders.
@@ -2295,6 +2297,21 @@ mints a fresh delivered credential and leaves the old one live until you run
 it again with `--finish`. `pause` and `resume` are operator verbs. None of it
 has a direct-bucket form; all of it wants a logged-in console.
 
+`submission on --app <a>` switches an app to sending through the box: its
+instances post each message to their own control socket, the box's mailer
+sends it, and no instance holds an SMTP credential. Each bundle gets one
+variable instead, `<P>_MAIL_FROM` (the prefix with its `_SMTP` cut off, so
+`CARLOS_MAIL_FROM` by default), which the app's mail library reads. The
+switch refuses until every instance runs a build shipped with
+`--mail submit`, every channel they follow heads one, every box hosting the
+app has its mailer armed, and the deployment counts sends through SES
+events; each refusal says what to do. A route with no instance record can't
+send mail once it is on, and its app refuses to start, so check
+`carlos instances --app <a>` first. While it is on, promoting, rolling back
+or pinning a build without `--mail submit` is refused. The app-level SMTP
+user goes a week after its key stops being used. `submission off` delivers
+the SMTP credential again. Both restart the app's instances.
+
 ### carlos ledger
 
 Append-only hash-chained ledgers an app can publish. `append` adds one JSON
@@ -3515,6 +3532,21 @@ ready while the binary it runs is no longer `/opt/carlos/carlos`, and the
 agent refuses to wake isolated instances while the service reports another
 build than its own, or none. Either way the reason in `carlos logs` ends
 with `restart carlos-instance-control.service`.
+
+### carlos mailer
+
+The box-local mailer. An instance of an app switched to platform mail
+submission sends a message by `POST /v1/mail` on its own control socket;
+the agent stamps it with that socket's route and hands it to this process,
+which checks the sender's From, pause, daily cap and rate, and sends it
+through SES as the region's dedicated IAM user. No instance holds a sending
+credential.
+
+`carlos mailer serve` is what `carlos-mailer.service` runs, as its own user,
+`carlos-mailer`. Not for operators: there is nothing to type.
+`carlos-mailer.socket` listens only once an operator has written the key to
+`/etc/carlos-mailer/keys`, and the mailer admits only the agent's own main
+process.
 
 ### carlos instance-exec
 

@@ -12,6 +12,9 @@ import "sync"
 type keyedLocks struct {
 	mu sync.Mutex
 	m  map[string]*keyedLock
+	// released, when set (tests only), is called with each key as its
+	// hold is released, still inside the hold.
+	released func(key string)
 }
 
 type keyedLock struct {
@@ -37,6 +40,9 @@ func (l *keyedLocks) lock(key string) func() {
 
 	e.mu.Lock()
 	return func() {
+		if l.released != nil {
+			l.released(key)
+		}
 		e.mu.Unlock()
 		l.mu.Lock()
 		e.refs--
@@ -68,6 +74,24 @@ func (s *Server) lockApp(sqid, app string) func() {
 		lockEvent("app", key, lockReleased)
 		unlock()
 	}
+}
+
+// held reports whether key's mutex is held now, by anyone. The serving
+// judgement (judgeServing) asserts with it that its caller holds the app
+// lock: it cannot say whose hold it sees, but a caller that forgot the
+// lock is caught whenever no other request holds it.
+func (l *keyedLocks) held(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	e := l.m[key]
+	if e == nil {
+		return false
+	}
+	if e.mu.TryLock() {
+		e.mu.Unlock()
+		return false
+	}
+	return true
 }
 
 // tryLock avoids reversing app-before-fleet order in a background pass.

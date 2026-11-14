@@ -775,3 +775,35 @@ func TestProxySourcesInAGroupBoxHostEnv(t *testing.T) {
 		})
 	}
 }
+
+// The box-local mailer's two AWS regions (platform mail submission plan,
+// Task 5) pass both assembly paths: a fixed box's host.env and a group
+// box's.
+func TestHostEnvAllowsMailRegion(t *testing.T) {
+	for _, k := range []string{"CARLOS_MAIL_REGION", "CARLOS_DEPLOYMENT_REGION"} {
+		if !Allowed(k) {
+			t.Fatalf("%s is not on the allowlist", k)
+		}
+	}
+	env := today()
+	env["CARLOS_MAIL_REGION"] = "eu-west-1"
+	env["CARLOS_DEPLOYMENT_REGION"] = "us-east-1"
+	shared, regional := Split(env)
+	got, err := Assemble(shared, regional)
+	if err != nil {
+		t.Fatalf("Assemble: %v", err)
+	}
+	if got["CARLOS_MAIL_REGION"] != "eu-west-1" || got["CARLOS_DEPLOYMENT_REGION"] != "us-east-1" {
+		t.Fatalf("Assemble dropped them: %v", got)
+	}
+	c, genv := groupEnvFixture()
+	genv["CARLOS_MAIL_REGION"] = "eu-west-1"
+	genv["CARLOS_DEPLOYMENT_REGION"] = "us-east-1"
+	gg, err := AssembleGroup(nil, genv, c, "queue")
+	if err != nil {
+		t.Fatalf("AssembleGroup: %v", err)
+	}
+	if gg["CARLOS_MAIL_REGION"] != "eu-west-1" || gg["CARLOS_DEPLOYMENT_REGION"] != "us-east-1" {
+		t.Fatalf("AssembleGroup dropped them: %v", gg)
+	}
+}

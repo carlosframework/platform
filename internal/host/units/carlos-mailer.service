@@ -1,0 +1,69 @@
+# The box-local mailer (platform mail submission design §5): an instance of
+# a switched app submits a message on its own control socket, the agent
+# stamps it with the socket's route and forwards it here, and this process
+# checks the sender's policy and sends through SES as the region's
+# dedicated IAM user, carlos-mailer-<region>.
+#
+# It runs as its own static user, carlos-mailer, never as carlos: the key in
+# /etc/carlos-mailer/keys (0640 root:carlos-mailer, under a 0750 directory
+# uid carlos cannot traverse) is readable by this process alone. The box
+# role grants it nothing, and IMDS is denied to it twice: here by
+# IPAddressDeny, and in the SDK by AWS_EC2_METADATA_DISABLED and by building
+# every client from the static key (rootaws.LoadStaticConfig).
+#
+# host.env is read by PID 1 (EnvironmentFile), so this user needs no read
+# access to it. Every credential a box's host.env may carry is unset before
+# exec: the mailer reads only the bucket, the two regions, the placement
+# and its state directory, and its one key comes from its own file. (An
+# allowlist would be stronger; systemd cannot express one over an
+# EnvironmentFile, so it is a follow-up.)
+#
+# Socket-activated by carlos-mailer.socket, which carlos-mailer-arm.path
+# starts once the key exists. Not enabled on its own.
+[Unit]
+Description=carlos mailer (box-local SES submission for switched apps)
+Requires=carlos-mailer.socket
+After=carlos-mailer.socket network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/carlos-mailer/keys
+
+[Service]
+EnvironmentFile=-/etc/carlos/host.env
+UnsetEnvironment=CARLOS_SECRETS_KEY CARLOS_RELEASE_KEY CARLOS_TUNNEL_TOKEN CARLOS_SERVICE_TOKEN CARLOS_SIDECAR_TOKEN CARLOS_DNSIMPLE_TOKEN CARLOS_ALERT_WEBHOOK CARLOS_ADMIN_TOKEN CARLOS_INSTANCE_KEY AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_ACCESS_KEY AWS_SECRET_KEY AWS_SESSION_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE
+Environment=AWS_EC2_METADATA_DISABLED=true
+ExecStart=/opt/carlos/carlos mailer serve
+Restart=always
+RestartSec=5
+
+User=carlos-mailer
+Group=carlos-mailer
+StateDirectory=carlos-mailer
+StateDirectoryMode=0700
+IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+# Four 10 MiB sends peak near 190 MiB live (internal/mailer maxInFlight);
+# GOMEMLIMIT makes the collector work hard well before MemoryHigh.
+Environment=GOMEMLIMIT=288MiB
+MemoryHigh=320M
+MemoryMax=384M

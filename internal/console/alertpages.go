@@ -108,6 +108,7 @@ var alertPageCopy = map[string]string{
 	"rules.when.cert_expiring":         "A served host's certificate expires within the threshold.",
 	"rules.when.alert_delivery_broken": "A box has no place to send its own alerts.",
 	"rules.when.seal_key":              "The console cannot open the key for Slack and webhook connectors, or a connector needs its URL entered again.",
+	"rules.when.mailer_unarmed":        "A server hosts an app switched to mail submission and its mailer isn't working.",
 	"rules.th.disk":                    "Default: 90 percent. Each box can set CARLOS_ALERT_DISK_PCT in its host.env.",
 	"rules.th.mem":                     "Default: 90 percent. Each box can set CARLOS_ALERT_MEM_PCT in its host.env.",
 	"rules.th.cpu":                     "Default: 95 percent. Each box can set CARLOS_ALERT_CPU_PCT in its host.env.",
@@ -223,7 +224,7 @@ const (
 // (TestAlertRuleOrderCoversEveryRule).
 var alertRuleOrder = []string{"disk_eta", "disk", "mem", "cpu", "lag", "geoip", "engine_silent", "restarts",
 	"verify_failed", "verify_unverified", "verify_coverage",
-	"box_silent", "service_down", "cert_expiring", "alert_delivery_broken", "seal_key"}
+	"box_silent", "service_down", "cert_expiring", "alert_delivery_broken", "mailer_unarmed", "seal_key"}
 
 // alertThresholdBounds are the editable thresholds' whole-number bounds:
 // box_silent in minutes, cert_expiring in days (ruling R-29).

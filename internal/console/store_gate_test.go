@@ -174,6 +174,8 @@ VALUES ('acct7', 'blog', 'n', 'r', 'm', 'Bounce', 1, 1)`)
 		requireDenied(t, "mail_events", err)
 		_, err = s.db.Exec(`INSERT INTO mail_sender_counts (account, app, sender, day) VALUES ('acct7', 'blog', 's', '2026-01-01')`)
 		requireDenied(t, "mail_sender_counts", err)
+		_, err = s.db.Exec(`INSERT INTO mail_caller_sends (account, app, day, class) VALUES ('acct7', 'blog', '2026-01-01', 'mailer')`)
+		requireDenied(t, "mail_caller_sends", err)
 	})
 	t.Run("app-scoped token", func(t *testing.T) {
 		_, err := s.db.Exec(`INSERT INTO cli_tokens (token_hash, address, created_at, expires_at, kind, account_id, app) VALUES ('h1', 'a', 1, 0, 'app', 7, 'blog')`)
@@ -718,7 +720,7 @@ func TestClaimSQLTableCensus(t *testing.T) {
 		}
 	}
 	for _, name := range []string{"apps", "owners", "audit", "cli_tokens", "door_keys", "door_key_revisions", "app_policy_revisions", "pending_changes", "pending_confirms",
-		"mail_counts", "mail_sender_counts", "mail_events", "mail_event_hooks", "mail_event_deliveries"} {
+		"mail_counts", "mail_sender_counts", "mail_caller_sends", "mail_events", "mail_event_hooks", "mail_event_deliveries"} {
 		if sp, ok := present[name]; !ok || sp.NonApp != "" {
 			t.Errorf("%s must be present and gated", name)
 		}

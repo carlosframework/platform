@@ -1023,6 +1023,15 @@ type Config struct {
 
 // Server is the console's http.Handler.
 type Server struct {
+	// mailCallerGaps holds caller-class sends not yet recorded (apisubmission.go).
+	mailCallerGaps mailCallerGapSet
+	// submissionSwitchHook, when set (tests only), is called by the email
+	// submission door at its stages: "locked" once it holds the app lock,
+	// "checked" once switch-on's preconditions pass, before the switch.
+	submissionSwitchHook func(on bool, stage string)
+	// servingJudged, when set (tests only), is called by judgeServing each
+	// time it judges, once it has confirmed the app lock is held.
+	servingJudged   func(acct, app string)
 	sourceDownloads sourceDownloads
 	haPools         map[string][]string
 	haScopeInvalid  bool
@@ -6001,6 +6010,10 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		back("err", ref.Msg)
 		return
 	}
+	if ref := s.judgeServing(ctx, acct.Sqid, app, servingChange{version: version}); ref != nil {
+		back("err", ref.Msg)
+		return
+	}
 	if !confirmed(r) {
 		s.confirmPromote(w, r, addr, raw, acct, role, app, channel, version, pipe)
 		return
@@ -6322,7 +6335,7 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 		back("err", planCheckFailedCopy)
 		return
 	}
-	if err := release.RootSigner(s.cfg.Key).RollbackAuthorized(ctx, s.cfg.Releases, acct.Sqid, app, channel, guard, s.statelessSelectionGuard(ctx, acct.Sqid, app, channel)); err != nil {
+	if err := release.RootSigner(s.cfg.Key).RollbackAuthorized(ctx, s.cfg.Releases, acct.Sqid, app, channel, guard, s.statelessSelectionGuard(ctx, acct.Sqid, app, channel), s.submissionSelectionGuard(ctx, acct.Sqid, app)); err != nil {
 		var selection *statelessSelectionError
 		if errors.As(err, &selection) {
 			back("err", selection.ref.Msg)
@@ -6537,7 +6550,7 @@ func (s *Server) handleFastTrack(w http.ResponseWriter, r *http.Request) {
 		back(kind, msg)
 		return
 	}
-	ver, err := release.FastTrack(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel, addr, s.statelessSelectionGuard(ctx, acct.Sqid, app, channel))
+	ver, err := release.FastTrack(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel, addr, s.statelessSelectionGuard(ctx, acct.Sqid, app, channel), s.submissionSelectionGuard(ctx, acct.Sqid, app))
 	if err != nil {
 		var selection *statelessSelectionError
 		if errors.As(err, &selection) {
@@ -6732,6 +6745,10 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ref := s.statelessPublicationRefusal(ctx, acct.Sqid, app, channel, man, nil, ""); ref != nil {
+		back("err", ref.Msg)
+		return
+	}
+	if ref := s.judgeServing(ctx, acct.Sqid, app, servingChange{version: version}); ref != nil {
 		back("err", ref.Msg)
 		return
 	}

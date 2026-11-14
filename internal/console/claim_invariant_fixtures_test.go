@@ -36,6 +36,7 @@ import (
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostops"
+	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -1447,7 +1448,8 @@ var claimFixtures = map[string]claimFixture{
 	}},
 
 	// ---- POST: unauthenticated, signed ----
-	// SES delivery events count against the sending app (mail_sender_counts).
+	// SES events count against the sending app (mail_sender_counts, and a Send
+	// by caller class in mail_caller_sends).
 	// Account subdomains (apisubdomain.go): every method of the door and
 	// the inventory refuses on a host-claim console, after the operator
 	// gate and before any read. The doors name no app; the setup enrolls
@@ -1492,11 +1494,16 @@ var claimFixtures = map[string]claimFixture{
 			cx.srv.snsVerify = func(snsEnvelope) error { return nil } // the signature check's own seam
 			cx.emailProvisioned(t)
 		},
+		// A Send named by the app's own IAM user: the named path writes the
+		// app's log rows (mail_events), its per-sender count
+		// (mail_sender_counts) and its caller-class count
+		// (mail_caller_sends, platform mail submission Task 2), all under
+		// bab/titogo's permit.
 		do: func(t *testing.T, cx *claimCase) int {
 			resp := sesPost(t, cx.consoleFixture, `{"Type":"Notification","TopicArn":"arn:aws:sns:eu-west-1:1:carlos-mail",`+
-				`"Message":"{\"eventType\":\"Delivery\",\"mail\":{\"source\":\"hello@`+claimMailDomain+`\",`+
-				`\"messageId\":\"claim-fixture-message\",\"destination\":[\"claim@example.com\"]},`+
-				`\"delivery\":{\"recipients\":[\"claim@example.com\"]}}",`+
+				`"Message":"{\"eventType\":\"Send\",\"mail\":{\"source\":\"hello@`+claimMailDomain+`\",`+
+				`\"messageId\":\"claim-fixture-message\",\"destination\":[\"claim@example.com\"],`+
+				`\"tags\":{\"ses:caller-identity\":[\"carlos-mail-bab-titogo\"]}}}",`+
 				`"SigningCertURL":"https://sns.eu-west-1.amazonaws.com/x.pem","Signature":"x"}`)
 			resp.Body.Close()
 			return resp.StatusCode
@@ -1730,6 +1737,35 @@ var claimFixtures = map[string]claimFixture{
 			cx.mustAPI(t, http.MethodPost, "/api/cli/apps/bab/titogo/email/rotate", `{}`, http.StatusOK)
 		},
 		do: claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/email/rotate", `{}`),
+	}},
+	// The submission switch (platform mail submission Task 6). The door
+	// switches off: on needs fresh box reports, records and declared
+	// builds this world does not stage, and both directions write the same
+	// app sender through the same claim mail store. Setup switches on
+	// directly, through that store.
+	"route POST /api/cli/apps/{account}/{app}/email/submission": {door: &claimDoor{
+		apps: claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) {
+			cx.emailProvisioned(t)
+			if _, err := mail.SwitchOn(context.Background(), cx.srv.claimMailStore(), cx.srv.cfg.MailProvisioner,
+				"bab", "titogo", nil, "setup@example.com", time.Now()); err != nil {
+				t.Fatalf("switch on: %v", err)
+			}
+		},
+		do: claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/email/submission", `{"on":false}`),
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			sn, _, err := mail.GetSender(context.Background(), cx.rel, "bab", "titogo", mail.SenderAppID)
+			if err != nil {
+				return err.Error()
+			}
+			switch switched := mail.Switched(sn); {
+			case open && switched:
+				return "the open run did not switch submission off"
+			case !open && !switched:
+				return "a refused run switched submission off"
+			}
+			return ""
+		},
 	}},
 	"route POST /api/cli/apps/{account}/{app}/features": {door: &claimDoor{
 		apps: claimRefs("bab/titogo"),

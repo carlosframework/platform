@@ -73,6 +73,11 @@ var Required = []string{
 // marker, which do select, are cross-checked against the signed roster
 // where the agent uses them (internal/host's mode selection). Adding a
 // variable is a code change, reviewed.
+//
+// CARLOS_MAIL_REGION and CARLOS_DEPLOYMENT_REGION are the box-local
+// mailer's two AWS regions, SES's and the deployment bucket's (platform
+// mail submission plan, Task 5). They select no box authority: they name
+// the regions the mailer's own key is used in.
 var Optional = []string{
 	"CARLOS_ACME_DELEGATION_ZONE",
 	"CARLOS_ACME_DIRECTORY",
@@ -84,6 +89,7 @@ var Optional = []string{
 	"CARLOS_CHANGE_INDEX",
 	"CARLOS_DEMO_API_CONSOLE_ORIGIN",
 	"CARLOS_DEMO_API_ORIGIN",
+	"CARLOS_DEPLOYMENT_REGION",
 	"CARLOS_DEPLOYMENT_SINGLE_TENANT",
 	"CARLOS_DNS_PROVIDER",
 	"CARLOS_EDGE_GZIP",
@@ -100,6 +106,7 @@ var Optional = []string{
 	"CARLOS_LAYOUT_DEFAULT",
 	"CARLOS_LOG_RETENTION_DAYS",
 	"CARLOS_LOG_RETENTION_MB",
+	"CARLOS_MAIL_REGION",
 	"CARLOS_MOVES_PHASE1",
 	"CARLOS_MOVE_READY_DELTA_BYTES",
 	"CARLOS_PLAN_LIMITS",

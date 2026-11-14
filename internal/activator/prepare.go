@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,11 +21,9 @@ import (
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/instancefs"
 	"github.com/carlosframework/platform/internal/instancekey"
-	"github.com/carlosframework/platform/internal/instanceupdates"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
-	"github.com/carlosframework/platform/internal/schedule"
 )
 
 // prepare is everything a nested role needs before its unit starts
@@ -268,7 +265,8 @@ func exitPrefix(role instancectl.Role, gen uint64) string {
 }
 
 // listenControl binds the control socket exactly as startChild does for an
-// exec child (the tokenReader and schedule mount are unchanged, aside from
+// exec child, through the same mount composer (controlMount; the tokenReader
+// is unchanged, aside from
 // reading beneath the instance directory rather than following a plain
 // path, design §3.2); a bind failure is logged and the instance runs
 // without its control verbs, as today.
@@ -284,18 +282,7 @@ func (b *ExecBackend) listenControl(rt registry.Route, control, envPath string, 
 		}
 		return env["CARLOS_ADMIN_TOKEN"], nil
 	}
-	var mount func(*http.ServeMux)
-	if b.Timers != nil || b.UpdatesReader != nil {
-		mount = func(mux *http.ServeMux) {
-			if b.Timers != nil {
-				schedule.MountGated(mux, rt.Host, b.Timers, tokenReader, time.Now, b.writeFence(rt.Host, gen))
-			}
-			if b.UpdatesReader != nil {
-				instanceupdates.Mount(mux, rt.Host, tokenReader, b.UpdatesReader)
-			}
-		}
-	}
-	ctl, err := edge.ListenControl(control, rt, b.Cache, mount)
+	ctl, err := edge.ListenControl(control, rt, b.Cache, b.controlMount(rt, tokenReader, gen))
 	if err != nil {
 		log.Printf("activator: control listener for %s: %v (continuing without it)", rt.Host, err)
 		return nil

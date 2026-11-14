@@ -310,6 +310,23 @@ func (s *Store) migrate() error {
   deliveries INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (account, app, sender, day)
 );`,
+		// Send events per app and UTC day by CALLER CLASS (platform mail
+		// submission, gap G4): "mailer" (the box-local mailer), "app_user"
+		// (the app's own app-level IAM user) or "other". mail_sender_counts
+		// cannot answer it: every class resolves to sender "app". The
+		// switch's reap reads it to see that the app-level SMTP key has
+		// stopped being used. The class comes from the caller alone, never
+		// from a tag (mail.CallerClass). Keyed like mail_sender_counts, by
+		// the account sqid, with the same day string, and it joins every
+		// app-keyed mail list beside it (mailAppTables, the store gate).
+		`CREATE TABLE IF NOT EXISTS mail_caller_sends (
+  account TEXT NOT NULL,
+  app     TEXT NOT NULL,
+  day     TEXT NOT NULL,   -- UTC YYYY-MM-DD
+  class   TEXT NOT NULL,   -- mail.CallerClass: mailer | app_user | other
+  sends   INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (account, app, day, class)
+);`,
 		// What happened to each message, per (account, app) — one row per
 		// recipient per SES notification (mailevents.go). The counts above
 		// say how many bounced today; this says which message, to whom, and

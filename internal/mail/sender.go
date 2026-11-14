@@ -23,8 +23,10 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/carlosframework/platform/internal/mailwire"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -54,7 +56,7 @@ const SenderAppID = "app"
 // exactly what per-instance mode exists to prevent. Nothing in this release
 // sets it; the refusals that read it are in place so step 5 cannot land
 // without them.
-const PauseKindPerInstance = "per-instance"
+const PauseKindPerInstance = mailwire.PauseKindPerInstance
 
 // Sender is apps/<acct>/<app>/email/senders/<id>.json, one object per
 // sender, each with its own CAS etag so two writers never contend over a
@@ -89,12 +91,56 @@ type Sender struct {
 	// app-sender enable, and the transition has to be one CAS write.
 	PerInstance bool `json:"per_instance,omitempty"`
 
+	// Pause is the sender's pause, independent of Provisioned (platform mail
+	// submission decision 8): a sender whose IAM user has been reaped can
+	// still be paused. Nil means not paused. A record written before this
+	// field existed carries its pause in Provisioned.Active and PauseKind,
+	// which EffectivePause still reads. While Provisioned exists the pause
+	// verb writes both. Additive: an older reader ignores it.
+	Pause *mailwire.Pause `json:"pause,omitempty"`
+	// Submission is the app sender's switch to the submit transport
+	// (decision 10), written by SwitchOn and SwitchOff (submission.go) and
+	// by the reap (sweep.go). Additive.
+	Submission *mailwire.Submission `json:"submission,omitempty"`
+
 	// Salt disambiguates a slug collision. The slug is 40 bits of a hash, so
 	// two senders can in principle want the same IAM user name; the caller
 	// index detects that and ResolveSenderNames recomputes the slug with a
 	// fresh salt, which has to be stored or the name would not be stable
 	// across the next enable.
 	Salt string `json:"salt,omitempty"`
+}
+
+// EffectivePause is a sender's pause: its Pause when it has one, else the
+// legacy reading of a record written before Pause existed (a Provisioned
+// block that is not active), else nil. Every reader of a sender's pause
+// state goes through this, never Provisioned.Active directly, so a record
+// of either shape reads the same (decision 8). mailwire.SenderView's
+// EffectivePause follows the same rule; a test pins the two together.
+func EffectivePause(sn *Sender) *mailwire.Pause {
+	if sn == nil {
+		return nil
+	}
+	if sn.Pause != nil {
+		return sn.Pause
+	}
+	if sn.Provisioned != nil && !sn.Provisioned.Active {
+		return &mailwire.Pause{Kind: sn.Provisioned.PauseKind, At: sn.Provisioned.At}
+	}
+	return nil
+}
+
+// Switched reports whether the sender's app has switched to the submit
+// transport (decision 10): its Submission is on.
+func Switched(sn *Sender) bool {
+	return sn != nil && sn.Submission != nil && sn.Submission.On
+}
+
+// CanSend reports whether anything can send as this sender at all: it has
+// an IAM credential (Provisioned), or its app is switched to the submit
+// transport. A sender that can send is one a pause means something for.
+func CanSend(sn *Sender) bool {
+	return sn != nil && (sn.Provisioned != nil || Switched(sn))
 }
 
 // SendersPrefix is where an app's senders live. Inside apps/<acct>/<app>/ on
@@ -436,6 +482,20 @@ func claimUnserializedResolveSenderNames(ctx context.Context, s release.Store, a
 // SenderOfCaller resolves the IAM identity SES stamps on an event
 // (mail.tags["ses:caller-identity"]) to the sender that owns it.
 //
+// THE CALLER DECIDES WHETHER A TAG IS BELIEVED, and that check is the
+// first statement (platform mail submission decision 6, guard test 8.11).
+// Only the box-local mailer (mailwire.IsMailerCaller: carlos-mailer-<region>,
+// by bare name or by its user ARN under /carlos-mailer/) sends for many
+// apps, so only its events are attributed by their account, app and sender
+// tags, and only when all three are valid. The bare name is all SES reports,
+// so the boundary is any principal in the SES account named
+// carlos-mailer-*, user or role, under any path (IsMailerCaller's comment).
+// Any SMTP-credentialed tenant can set the same tags with an
+// X-SES-MESSAGE-TAGS header (§9.0 confirmed SES honours it), so believing a
+// tag from any other caller would let a tenant charge its bounces and
+// complaints to another app. For every other caller, tags is never read and
+// the resolution below is unchanged.
+//
 // PARSE FIRST, in two steps, and the order is load-bearing. AppOfCaller
 // answers for carlos-mail-<acct>-<app> and its +s+ standalones, which is
 // every sender that exists today, and it costs nothing. Only a slugged +i+
@@ -447,7 +507,16 @@ func claimUnserializedResolveSenderNames(ctx context.Context, s release.Store, a
 //
 // An unreadable index entry is logged and answers "unknown", which puts the
 // event back on the domain-wide fallback rather than dropping it.
-func SenderOfCaller(ctx context.Context, s release.Store, caller string) (string, string, string, bool) {
+func SenderOfCaller(ctx context.Context, s release.Store, caller string, tags map[string]string) (string, string, string, bool) {
+	// Decision 6's guard. Nothing above it, and nothing below it reads tags.
+	if mailwire.IsMailerCaller(caller) {
+		acct, app, sender := tags[mailwire.TagAccount], tags[mailwire.TagApp], tags[mailwire.TagSender]
+		if release.ValidAccount(acct) && release.ValidApp(app) && ValidSenderID(sender) {
+			return acct, app, sender, true
+		}
+		logMailerUntagged(caller, time.Now())
+		return "", "", "", false
+	}
 	if acct, app, ok := AppOfCaller(caller); ok {
 		return acct, app, SenderAppID, true
 	}
@@ -470,6 +539,93 @@ func SenderOfCaller(ctx context.Context, s release.Store, caller string) (string
 		return "", "", "", false
 	}
 	return idx.Account, idx.App, idx.Sender, true
+}
+
+// mailerUntagged rate-limits the one log line a mailer event without valid
+// tags earns: once per caller per minute. The mailer always tags its sends,
+// so the line means something is wrong with the mailer or with SES, and a
+// burst of events must not flood the log with it.
+var mailerUntagged struct {
+	sync.Mutex
+	last map[string]time.Time
+}
+
+func logMailerUntagged(caller string, now time.Time) {
+	mailerUntagged.Lock()
+	if mailerUntagged.last == nil {
+		mailerUntagged.last = map[string]time.Time{}
+	}
+	if at, ok := mailerUntagged.last[caller]; ok && now.Sub(at) < time.Minute {
+		mailerUntagged.Unlock()
+		return
+	}
+	// Keep the map to the callers seen in the last minute.
+	for c, at := range mailerUntagged.last {
+		if now.Sub(at) >= time.Minute {
+			delete(mailerUntagged.last, c)
+		}
+	}
+	mailerUntagged.last[caller] = now
+	mailerUntagged.Unlock()
+	log.Printf("mail: mailer event without valid tags from %s; not attributed by tag", caller)
+}
+
+// The caller classes of a Send event (CallerClass), counted per app and day
+// in the console's mail_caller_sends.
+const (
+	CallerClassMailer  = "mailer"
+	CallerClassAppUser = "app_user"
+	CallerClassOther   = "other"
+	// CallerClassUnrecorded marks a day on which a Send's class could not
+	// be recorded (the console's write failed and was retried as this
+	// mark). It is not a caller: the switch's reap waits while one falls in
+	// its window, since the lost send may have been the app-level key's.
+	CallerClassUnrecorded = "unrecorded"
+)
+
+// CallerClass classifies the IAM identity that sent a message, for the app
+// the event was resolved to. It is decided from the caller alone, never from
+// tags: a forged tag can name an app, but it can neither hide an app-level
+// user's send nor pass one off as the mailer's.
+//
+//   - "mailer": the box-local mailer (mailwire.IsMailerCaller);
+//   - "app_user": the app's own app-level IAM user, UserName(acct, app)
+//     exactly, by bare name or by an IAM user ARN's last segment;
+//   - "other": everything else, including +s+ standalones, +e+ owned
+//     environment users and callers CARLOS never minted.
+func CallerClass(acct, app, caller string) string {
+	if mailwire.IsMailerCaller(caller) {
+		return CallerClassMailer
+	}
+	if !release.ValidAccount(acct) || !release.ValidApp(app) {
+		return CallerClassOther
+	}
+	if name, ok := callerUserName(caller); ok && name == UserName(acct, app) {
+		return CallerClassAppUser
+	}
+	return CallerClassOther
+}
+
+// callerUserName is the IAM user name a caller identity names: the bare
+// name itself, or an IAM USER ARN's last path segment, by AppOfCaller's
+// rule. Anything else (an assumed-role ARN, a path without an ARN) names no
+// user.
+func callerUserName(caller string) (string, bool) {
+	if strings.HasPrefix(caller, "arn:") {
+		i := strings.Index(caller, ":user/")
+		if i < 0 || !strings.HasPrefix(caller, "arn:aws") || strings.Count(caller[:i], ":") != 4 {
+			return "", false
+		}
+		name := caller[i+len(":user/"):]
+		if j := strings.LastIndex(name, "/"); j >= 0 {
+			name = name[j+1:]
+		}
+		return name, true
+	}
+	if strings.Contains(caller, "/") {
+		return "", false
+	}
+	return caller, true
 }
 
 func PutCallerIndex(ctx context.Context, s release.Store, iamUser, acct, app, sender string, now time.Time) error {

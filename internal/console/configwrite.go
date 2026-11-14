@@ -274,6 +274,13 @@ func (s *Server) configWriteStore(ctx context.Context, unlock func(), acct *Acco
 		// environment gets (§3, §4), with no log line.
 		return 0, &configRefusal{Code: configRefusalNotFound, Status: http.StatusNotFound, Msg: notFoundBody}
 	}
+	var fromErr *envFromError
+	if errors.As(err, &fromErr) {
+		// The environment was written; a switched app's From was not
+		// (P2-4, ruled 2026-11-14): say so, never "ready".
+		log.Printf("console: api config apply %s/%s (%s): %v", acct.Sqid, app, configBundleName(envName), err)
+		return removed, &configRefusal{Code: configRefusalStore, Status: http.StatusBadGateway, Msg: fromErr.msg()}
+	}
 	if err != nil {
 		return 0, configStoreRefusal(fmt.Sprintf("api config apply %s/%s (%s)", acct.Sqid, app, configBundleName(envName)), err)
 	}

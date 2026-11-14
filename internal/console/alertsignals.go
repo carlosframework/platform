@@ -4,7 +4,9 @@ package console
 // source reads go through engineReads, its own ETag cache:
 // after an object's first read, each read is a conditional GET, so an
 // unchanged object costs a 304. LIST calls are alerts/boxes/ every pass and
-// status/boxes/ every 5th pass, nothing else (spec §9). The heartbeat pass
+// status/boxes/ every 5th pass, plus, on that 5th pass and only while some
+// fresh box is unarmed, each mail-switched app's instances/ (mailer_unarmed),
+// nothing else (spec §9). The heartbeat pass
 // also checks retained group rows against identity and edges records through
 // the bounded HA reader before deriving signals.
 //
@@ -23,13 +25,17 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/alerting"
+	"github.com/carlosframework/platform/internal/mailwire"
 	"github.com/carlosframework/platform/internal/metrics"
+	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 )
@@ -67,6 +73,10 @@ type engineReads struct {
 	// fleetSeen is the last fleet.json decoded, reused while it is
 	// unchanged.
 	fleetSeen *status.Fleet
+	// senderAbsent is each app sender found missing, and when: a missing
+	// object has no ETag to read it conditionally under, so it is not read
+	// again until engineAbsentRecheck has passed (mailer_unarmed).
+	senderAbsent map[string]time.Time
 }
 
 // get reads key, conditionally once it has been read before: an unchanged
@@ -133,63 +143,75 @@ func (r *engineReads) forget(prefix string, keys []string) {
 // signals on. listedBoxes and unreadBoxes record what the listing held and
 // what of it could not be read.
 func (r *engineReads) boxes(ctx context.Context, store release.Store, now time.Time) ([]status.Box, error) {
-	keys, err := engineBoxKeyList(ctx, store, now)
+	boxes, _, listed, unread, err := r.boxesUnder(ctx, store, alertStatusBoxesPrefix, now)
 	if err != nil {
 		return nil, err
 	}
-	r.forget(alertStatusBoxesPrefix, keys)
-	r.listedBoxes, r.unreadBoxes = map[string]bool{}, map[string]bool{}
-	var boxes []status.Box
+	r.listedBoxes, r.unreadBoxes = listed, unread
+	return boxes, nil
+}
+
+// boxesUnder is boxes for the box reports under prefix (status/boxes/, or
+// a fleet's fleets/<name>/status/boxes/): the boxes read, every key
+// listed, and the labels listed and left unread. It forgets the cached
+// objects under prefix the listing no longer holds.
+func (r *engineReads) boxesUnder(ctx context.Context, store release.Store, prefix string, now time.Time) (boxes []status.Box, keys []string, listed, unread map[string]bool, err error) {
+	keys, err = engineBoxKeyList(ctx, store, prefix, now)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	r.forget(prefix, keys)
+	listed, unread = map[string]bool{}, map[string]bool{}
 	for i, key := range keys {
-		label := strings.TrimSuffix(strings.TrimPrefix(key, alertStatusBoxesPrefix), ".json")
+		label := strings.TrimSuffix(strings.TrimPrefix(key, prefix), ".json")
 		if label == "" || !strings.HasSuffix(key, ".json") {
 			continue
 		}
-		r.listedBoxes[label] = true
+		listed[label] = true
 		if i >= engineBoxKeys {
-			r.unreadBoxes[label] = true
+			unread[label] = true
 			continue
 		}
 		body, _, err := r.get(ctx, store, key)
 		if err != nil {
 			alertReadFailed(ctx, fmt.Errorf("read %s: %w", key, err))
-			r.unreadBoxes[label] = true
+			unread[label] = true
 			continue
 		}
 		var b status.Box
 		if len(body) > engineBoxBodyBytes {
 			alertReadFailed(ctx, fmt.Errorf("%s: body %d bytes exceeds %d", key, len(body), engineBoxBodyBytes))
-			r.unreadBoxes[label] = true
+			unread[label] = true
 			continue
 		}
 		if err := json.Unmarshal(body, &b); err != nil {
 			alertReadFailed(ctx, fmt.Errorf("corrupt %s: %w", key, err))
-			r.unreadBoxes[label] = true
+			unread[label] = true
 			continue
 		}
 		b.Label = label
 		boxes = append(boxes, b)
 	}
 	if len(keys) > engineBoxKeys {
-		log.Printf("console: alert engine: %d keys under %s, reading the first %d", len(keys), alertStatusBoxesPrefix, engineBoxKeys)
+		log.Printf("console: alert engine: %d keys under %s, reading the first %d", len(keys), prefix, engineBoxKeys)
 	}
-	return boxes, nil
+	return boxes, keys, listed, unread, nil
 }
 
-// engineBoxKeyList is one listing of status/boxes/ without the objects not
+// engineBoxKeyList is one listing of prefix (a status/boxes/) without the objects not
 // written within the horizon of now (the pass's clock), as status.LoadBoxes
 // lists it. A store that cannot say when an object was written is listed
 // whole, as is one whose listing with times answers errors.ErrUnsupported.
 // A listing with times that fails returns its error and is not listed
 // again plainly (ruling R-41).
-func engineBoxKeyList(ctx context.Context, store release.Store, now time.Time) ([]string, error) {
+func engineBoxKeyList(ctx context.Context, store release.Store, prefix string, now time.Time) ([]string, error) {
 	ml, ok := store.(release.ModLister)
 	if !ok {
-		return store.List(ctx, alertStatusBoxesPrefix)
+		return store.List(ctx, prefix)
 	}
-	mods, err := ml.ListMod(ctx, alertStatusBoxesPrefix)
+	mods, err := ml.ListMod(ctx, prefix)
 	if errors.Is(err, errors.ErrUnsupported) {
-		return store.List(ctx, alertStatusBoxesPrefix)
+		return store.List(ctx, prefix)
 	}
 	if err != nil {
 		return nil, err
@@ -359,15 +381,17 @@ func (s *Server) boxAlertSignals(ctx context.Context, sig *alertSignals) (boxAle
 }
 
 // heartbeatSignals reads the heartbeats and fleet.json, on every 5th pass,
-// and adds box_silent, alert_delivery_broken, cert_expiring and
-// service_down. A source whose read fails is logged, fails the run and adds
-// nothing.
+// and adds box_silent, alert_delivery_broken, cert_expiring, mailer_unarmed
+// and service_down. A source whose read fails is logged, fails the run and
+// adds nothing.
 func (s *Server) heartbeatSignals(ctx context.Context, settings map[string]alertRuleSetting, now time.Time, sig *alertSignals) {
 	r := &s.alertEngine.reads
 	if boxes, err := r.boxes(ctx, s.cfg.Releases, now); err != nil {
 		alertReadFailed(ctx, fmt.Errorf("list %s: %w", alertStatusBoxesPrefix, err))
 	} else {
-		heartbeatBoxSignals(s.activeStatusRows(ctx, boxes), r.unreadBoxes, settings, now, sig)
+		rows := s.activeStatusRows(ctx, boxes)
+		heartbeatBoxSignals(rows, r.unreadBoxes, settings, now, sig)
+		s.mailerUnarmedPass(ctx, rows, now, sig)
 	}
 	if f, err := r.fleet(ctx, s.cfg.Releases); err != nil {
 		alertReadFailed(ctx, fmt.Errorf("read %s: %w", alertFleetKey, err))
@@ -427,6 +451,260 @@ func heartbeatBoxSignals(boxes []status.Box, unread map[string]bool, settings ma
 	})
 }
 
+// mailerUnarmedPass reads the boxes the switch's door reads
+// (submissionBoxes: the platform's, and each account's own fleets') and
+// adds mailer_unarmed for them. The platform's are rows, read already. The
+// switched apps are read only when some box could fire: with no fleet,
+// and every platform box armed or hosting nothing, none can, and every box
+// is clear without a read. A fleet's boxes are read only while its account
+// has a switched app, or the switched set is partial; they are labelled
+// fleets/<name>/<label>. A registry that cannot be listed is logged, fails
+// the run, and keeps every open fleet box's incident as it is.
+func (s *Server) mailerUnarmedPass(ctx context.Context, rows []status.Box, now time.Time, sig *alertSignals) {
+	r := &s.alertEngine.reads
+	unread := maps.Clone(r.unreadBoxes)
+	if unread == nil {
+		unread = map[string]bool{}
+	}
+	var fleets []registry.Fleet
+	fleetsRead := true
+	if s.cfg.Registry != "" {
+		reg, err := s.openPassRegistry()
+		if err == nil {
+			fleets, err = reg.ListFleets()
+		}
+		if err != nil {
+			alertReadFailed(ctx, fmt.Errorf("list fleets for mailer_unarmed: %w", err))
+			fleetsRead = false
+		}
+	}
+	var switched map[string]string
+	partial := false
+	if len(fleets) > 0 || slices.ContainsFunc(rows, func(b status.Box) bool { return mailerCouldFire(b, now) }) {
+		switched, partial = s.mailerSwitchedHosts(ctx, now)
+	}
+	accts := map[string]bool{}
+	for _, acct := range switched {
+		accts[acct] = true
+	}
+	boxes, owner := slices.Clone(rows), map[string]string{}
+	var fleetKeys []string
+	for _, f := range fleets {
+		if !partial && !accts[f.Account] {
+			continue
+		}
+		prefix := "fleets/" + f.Name + "/" + alertStatusBoxesPrefix
+		fb, keys, _, funread, err := r.boxesUnder(ctx, s.cfg.Releases, prefix, now)
+		fleetKeys = append(fleetKeys, keys...)
+		if err != nil {
+			alertReadFailed(ctx, fmt.Errorf("list %s: %w", prefix, err))
+			fleetsRead = false
+			continue
+		}
+		for _, b := range fb {
+			b.Label = "fleets/" + f.Name + "/" + b.Label
+			owner[b.Label] = f.Account
+			boxes = append(boxes, b)
+		}
+		for label := range funread {
+			unread["fleets/"+f.Name+"/"+label] = true
+		}
+	}
+	if fleetsRead {
+		r.forget("fleets/", fleetKeys)
+	}
+	mailerUnarmedSignals(boxes, owner, switched, partial, unread, now, sig)
+	if !fleetsRead {
+		sig.keepMissing["mailer_unarmed"] = true
+	}
+}
+
+// mailerUnarmedSignals adds mailer_unarmed for every fresh box (platform
+// mail submission plan, gap G6 (b)): firing, value 1, while it reports a
+// route, installed or serving, whose host is in switched (an app switched
+// to mail submission, by its account) and its mailer is not armed; clear,
+// value 0, otherwise, so an open incident clears on its own. A fleet's box
+// (in owner, with its fleet's account) fires only for its own account's
+// apps, as the door reads it. A stale box adds nothing: box_silent covers
+// it. A box whose snapshot could not be read (unread) is unknown, not
+// clear. With partial set, switched is missing what could not be read: a
+// box it does not fire for is unknown too, unless its mailer is armed,
+// which clears it whatever the set holds.
+func mailerUnarmedSignals(boxes []status.Box, owner, switched map[string]string, partial bool, unread map[string]bool, now time.Time, sig *alertSignals) {
+	unknown := maps.Clone(unread)
+	if unknown == nil {
+		unknown = map[string]bool{}
+	}
+	for _, b := range boxes {
+		if status.BoxStale(b, now, status.SnapshotPeriod) {
+			continue
+		}
+		firing := false
+		if mailerCouldFire(b, now) {
+			own, fleet := owner[b.Label]
+			reports := func(routes map[string]string) bool {
+				for host := range routes {
+					if acct, ok := switched[host]; ok && (!fleet || own == acct) {
+						return true
+					}
+				}
+				return false
+			}
+			firing = reports(b.Metrics.RouteVersions) || reports(b.Metrics.RouteServing)
+			if !firing && partial {
+				unknown[b.Label] = true
+				continue
+			}
+		}
+		value := 0.0
+		if firing {
+			value = 1
+		}
+		sig.add(alertSignal{Key: alertKey{alertScopeFleet, "mailer_unarmed", b.Label}, Level: alertRuleLevel("mailer_unarmed"),
+			Firing: firing, Value: value, At: now})
+	}
+	sig.cover("mailer_unarmed", unknown)
+}
+
+// mailerCouldFire is whether box b is fresh, reports routes and has no
+// armed mailer: the boxes mailer_unarmed could fire for, if one of those
+// routes is a switched app's.
+func mailerCouldFire(b status.Box, now time.Time) bool {
+	return !status.BoxStale(b, now, status.SnapshotPeriod) && b.Metrics != nil && !b.Metrics.MailerArmed &&
+		(len(b.Metrics.RouteVersions) > 0 || len(b.Metrics.RouteServing) > 0)
+}
+
+// engineAbsentRecheck is how long an app with no sender object goes
+// before its sender is read again. A sender is made when the app's mail is
+// enabled, long before it can be switched, and the switch's door refuses
+// while a box hosting the app is unarmed; so this only delays the alert
+// for a box joining within the hour after a sender is first made and
+// switched.
+const engineAbsentRecheck = time.Hour
+
+// engineSwitchedRecordKeys bounds the instance records the engine reads
+// for one switched app. An app with more is partial: its boxes past the
+// cap could be its routes.
+const engineSwitchedRecordKeys = 1000
+
+// mailerSwitchedHosts is every host an instance record of an app switched
+// to mail submission names, with the app's account sqid: an app whose sender
+// apps/<acct>/<app>/email/senders/app.json has submission.on. The apps are
+// the console's own rows, trashed ones included (their routes may still
+// run); an app with no sender object is not switched, and its sender is
+// not read again for engineAbsentRecheck. Each sender and each switched
+// app's records are read through the engine's cache, so an unchanged
+// object costs a 304; the records are listed, one LIST a switched app. A
+// read that fails is logged, fails the run, and leaves the set partial, so
+// no box goes clear on it.
+func (s *Server) mailerSwitchedHosts(ctx context.Context, now time.Time) (hosts map[string]string, partial bool) {
+	r := &s.alertEngine.reads
+	apps, err := s.store.alertMailApps(ctx)
+	if err != nil {
+		alertReadFailed(ctx, fmt.Errorf("list apps for mailer_unarmed: %w", err))
+		return nil, true
+	}
+	absent := r.senderAbsent
+	r.senderAbsent = map[string]time.Time{}
+	hosts = map[string]string{}
+	var read []string
+	for _, a := range apps {
+		key := mailwire.SenderKey(a.Sqid, a.App, mailwire.SenderAppID)
+		if at, ok := absent[key]; ok && now.Sub(at) < engineAbsentRecheck {
+			r.senderAbsent[key] = at
+			continue
+		}
+		read = append(read, key)
+		body, _, err := r.get(ctx, s.cfg.Releases, key)
+		if errors.Is(err, os.ErrNotExist) {
+			r.senderAbsent[key] = now // no app sender: not switched
+			continue
+		}
+		if err != nil {
+			alertReadFailed(ctx, fmt.Errorf("read %s: %w", key, err))
+			partial = true
+			continue
+		}
+		var v mailwire.SenderView
+		if err := json.Unmarshal(body, &v); err != nil {
+			alertReadFailed(ctx, fmt.Errorf("unparsable %s: %w", key, err))
+			partial = true
+			continue
+		}
+		if v.Submission == nil || !v.Submission.On {
+			continue
+		}
+		keys, whole := r.switchedRecordHosts(ctx, s.cfg.Releases, a.Sqid, a.App, hosts)
+		read = append(read, keys...)
+		partial = partial || !whole
+	}
+	// Forget the objects of apps no longer listed, and records gone. Only
+	// this read caches keys under apps/.
+	r.forget("apps/", read)
+	return hosts, partial
+}
+
+// switchedRecordHosts adds to hosts the host of every instance record of
+// acct/app, reading each through the cache. keys is every record key read;
+// whole is false when the listing, a record or the cap left some out. A
+// record gone since the listing is a route gone, not a failure.
+func (r *engineReads) switchedRecordHosts(ctx context.Context, store release.Store, acct, app string, hosts map[string]string) (keys []string, whole bool) {
+	prefix := provision.RecordsPrefix(acct, app)
+	listed, err := store.List(ctx, prefix)
+	if err != nil {
+		alertReadFailed(ctx, fmt.Errorf("list %s: %w", prefix, err))
+		return nil, false
+	}
+	whole = true
+	for _, key := range listed {
+		host, ok := strings.CutSuffix(strings.TrimPrefix(key, prefix), ".json")
+		if !ok || host == "" || strings.Contains(host, "/") {
+			continue // the manifest or a nested key: not a record
+		}
+		if len(keys) >= engineSwitchedRecordKeys {
+			log.Printf("console: alert engine: more than %d records under %s, reading the first %d", engineSwitchedRecordKeys, prefix, engineSwitchedRecordKeys)
+			return keys, false
+		}
+		keys = append(keys, key)
+		body, _, err := r.get(ctx, store, key)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			alertReadFailed(ctx, fmt.Errorf("read %s: %w", key, err))
+			whole = false
+			continue
+		}
+		rec, err := provision.DecodeRecord(body)
+		if err != nil || rec.Account != acct || rec.App != app || rec.Host != host {
+			alertReadFailed(ctx, fmt.Errorf("unreadable record %s", key))
+			whole = false
+			continue
+		}
+		hosts[rec.Host] = acct
+	}
+	return keys, whole
+}
+
+// alertMailApps is every app row, trashed ones included, by its account's
+// sqid: the apps mailer_unarmed reads a sender for. A plain read.
+func (st *Store) alertMailApps(ctx context.Context) ([]AppRef, error) {
+	rows, err := st.db.QueryContext(ctx, `SELECT a.sqid,p.app FROM apps p JOIN accounts a ON a.id=p.account_id ORDER BY a.sqid,p.app`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AppRef
+	for rows.Next() {
+		var ref AppRef
+		if err := rows.Scan(&ref.Sqid, &ref.App); err != nil {
+			return nil, err
+		}
+		out = append(out, ref)
+	}
+	return out, rows.Err()
+}
+
 // serviceSignals adds service_down for every service fleet.json lists. A
 // nil fleet lists none.
 func serviceSignals(f *status.Fleet, now time.Time, sig *alertSignals) {
@@ -462,6 +740,7 @@ var alertRuleLevels = map[string]string{
 	"cert_expiring":         alerting.LevelWarning,
 	"alert_delivery_broken": alerting.LevelWarning,
 	"seal_key":              alerting.LevelIncident,
+	"mailer_unarmed":        alerting.LevelWarning,
 }
 
 // alertRuleKind is a rule's kind: the rule itself, or for a per-subject
@@ -478,6 +757,7 @@ func alertRuleKind(rule string) string {
 // rule is a box rule, read from the box's alert object.
 var alertConsoleRules = map[string]bool{
 	"box_silent": true, "service_down": true, "cert_expiring": true, "alert_delivery_broken": true, "seal_key": true,
+	"mailer_unarmed": true,
 }
 
 // alertRuleLevel is rule's level; a rule this console has not been taught

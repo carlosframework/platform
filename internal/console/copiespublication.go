@@ -379,6 +379,10 @@ func (s *Server) finishCopiesClaimCreate(w http.ResponseWriter, q *claimCreateRe
 		jsonError(w, http.StatusServiceUnavailable, copiesUnread)
 		return false
 	}
+	if ref := s.judgeServing(ctx, acct.Sqid, app, servingChange{record: &rec}); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return false
+	}
 	if ref := s.copiesRecordRefusal(ctx, acct, rec, true); ref != nil {
 		jsonError(w, ref.Status, ref.Msg)
 		return false

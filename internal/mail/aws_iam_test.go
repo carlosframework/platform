@@ -20,6 +20,7 @@ type stubIAM struct {
 	createUser   func(*iam.CreateUserInput) (*iam.CreateUserOutput, error)
 	getUser      func(*iam.GetUserInput) (*iam.GetUserOutput, error)
 	listUsers    func(*iam.ListUsersInput) (*iam.ListUsersOutput, error)
+	listKeys     func(*iam.ListAccessKeysInput) (*iam.ListAccessKeysOutput, error)
 	putBoundary  func(*iam.PutUserPermissionsBoundaryInput) error
 	boundariesOn []string
 
@@ -83,9 +84,60 @@ func (s *stubIAM) DeleteAccessKey(context.Context, *iam.DeleteAccessKeyInput, ..
 	return &iam.DeleteAccessKeyOutput{}, nil
 }
 
-func (s *stubIAM) ListAccessKeys(context.Context, *iam.ListAccessKeysInput, ...func(*iam.Options)) (*iam.ListAccessKeysOutput, error) {
+func (s *stubIAM) ListAccessKeys(_ context.Context, in *iam.ListAccessKeysInput, _ ...func(*iam.Options)) (*iam.ListAccessKeysOutput, error) {
 	s.calls = append(s.calls, "ListAccessKeys")
+	if s.listKeys != nil {
+		return s.listKeys(in)
+	}
 	return &iam.ListAccessKeysOutput{}, nil
+}
+
+// KeyState reads IAM's key listing and writes nothing: an absent user or
+// key is KeyMissing, a listed key its status, across pages; any other
+// error is an error, never missing (ruled by Paul, 2026-11-14: switch-off
+// checks keys).
+func TestKeyStateReadsIAM(t *testing.T) {
+	key := func(id string, st iamtypes.StatusType) iamtypes.AccessKeyMetadata {
+		return iamtypes.AccessKeyMetadata{AccessKeyId: aws.String(id), Status: st}
+	}
+	pages := func(in *iam.ListAccessKeysInput) (*iam.ListAccessKeysOutput, error) {
+		if in.Marker == nil {
+			return &iam.ListAccessKeysOutput{AccessKeyMetadata: []iamtypes.AccessKeyMetadata{key("AKIA1", iamtypes.StatusTypeInactive)},
+				IsTruncated: true, Marker: aws.String("p2")}, nil
+		}
+		return &iam.ListAccessKeysOutput{AccessKeyMetadata: []iamtypes.AccessKeyMetadata{key("AKIA2", iamtypes.StatusTypeActive)}}, nil
+	}
+	for _, c := range []struct {
+		name    string
+		list    func(*iam.ListAccessKeysInput) (*iam.ListAccessKeysOutput, error)
+		key     string
+		want    KeyState
+		wantErr bool
+	}{
+		{"active, on the second page", pages, "AKIA2", KeyActive, false},
+		{"inactive", pages, "AKIA1", KeyInactive, false},
+		{"not listed", pages, "AKIA3", KeyMissing, false},
+		{"no such user", func(*iam.ListAccessKeysInput) (*iam.ListAccessKeysOutput, error) {
+			return nil, &iamtypes.NoSuchEntityException{Message: aws.String("gone")}
+		}, "AKIA1", KeyMissing, false},
+		{"unreadable", func(*iam.ListAccessKeysInput) (*iam.ListAccessKeysOutput, error) {
+			return nil, errors.New("throttled")
+		}, "AKIA1", KeyMissing, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			stub := &stubIAM{listKeys: c.list}
+			p := &awsProvisioner{iam: stub, account: "123456789012", region: "eu-west-1"}
+			got, err := p.KeyState(context.Background(), "carlos-mail-bag-hm", c.key)
+			if (err != nil) != c.wantErr || got != c.want {
+				t.Fatalf("KeyState = %v, %v; want %v, error %v", got, err, c.want, c.wantErr)
+			}
+			for _, call := range stub.calls {
+				if call != "ListAccessKeys" {
+					t.Fatalf("KeyState called %s", call)
+				}
+			}
+		})
+	}
 }
 
 func (s *stubIAM) ListUsers(_ context.Context, in *iam.ListUsersInput, _ ...func(*iam.Options)) (*iam.ListUsersOutput, error) {

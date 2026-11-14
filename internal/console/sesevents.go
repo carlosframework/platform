@@ -497,7 +497,12 @@ func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event, notice
 	// shares it, the caller names the one sender that actually sent. The
 	// resolver parses before it reads, so an app enabled before senders
 	// existed still resolves with no index entry of its own.
-	callerAcct, callerApp, callerSender, named := mail.SenderOfCaller(ctx, s.cfg.Releases, ev.Caller)
+	//
+	// The event's account/app/sender tags are passed, and SenderOfCaller
+	// believes them only when the caller is the box-local mailer's own
+	// principal (platform mail submission decision 6). From any other
+	// caller they are ignored: any SMTP-credentialed tenant can set them.
+	callerAcct, callerApp, callerSender, named := mail.SenderOfCaller(ctx, s.cfg.Releases, ev.Caller, ev.Tags)
 	if named {
 		// The COUNT is gated on the app being live, exactly as the log row
 		// already is (recordMailMessage, sesevents.go:558). A caller name
@@ -521,6 +526,11 @@ func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event, notice
 		live, err := s.mailAppLiveErr(callerAcct, callerApp)
 		if err != nil {
 			log.Printf("console: ses events: checking %s/%s live: %v; falling back to domain attribution", callerAcct, callerApp, err)
+			// The fallback records no caller class, so this Send is a
+			// day the reap must not read as clean (Task 6 review P3).
+			if ev.Type == mail.EventSend {
+				s.mailCallerGaps.note(callerAcct, callerApp, day)
+			}
 		} else if !live {
 			return
 		} else {
@@ -530,6 +540,25 @@ func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event, notice
 			// note: a sibling app on the same domain is no longer charged for
 			// this send, which is the intent, but a tenant watching its own
 			// numbers will see them move.
+			// The caller-class count (gap G4): Send events only, on this
+			// named path only. The class is the CALLER's (mail.CallerClass
+			// reads ev.Caller and the resolved app, never a tag), so a
+			// forged tag can neither hide an app-level user's send nor pass
+			// one off as the mailer's. It is recorded first, whatever the
+			// per-sender count below does: the switch's reap reads it as
+			// "the app-level key was used", and a send lost here would let
+			// the reap pass early. A failed write here is logged and the
+			// count and the limits still run: the cap matters more.
+			if ev.Type == mail.EventSend {
+				class := mail.CallerClass(callerAcct, callerApp, ev.Caller)
+				if err := s.store.RecordMailCallerSend(ctx, callerAcct, callerApp, day, class); err != nil {
+					log.Printf("console: ses events: recording a %s send for %s/%s -> %v", class, callerAcct, callerApp, err)
+					// The reap must not read this day as clean (review P3).
+					s.mailCallerGaps.note(callerAcct, callerApp, day)
+				} else {
+					s.mailCallerGaps.flush(ctx, s.store.RecordMailCallerSend)
+				}
+			}
 			if err := s.store.RecordMailEvent(ctx, callerAcct, callerApp, callerSender, day, ev.Type); err != nil {
 				log.Printf("console: ses events: recording %s for %s/%s/%s -> %v", ev.Type, callerAcct, callerApp, callerSender, err)
 				return

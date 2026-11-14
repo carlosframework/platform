@@ -86,7 +86,7 @@ Envelopes re-pinned: `internal/host/units`, `internal/host`, `internal/instancec
 | `internal/mailsubmit/*` (every unit) | new | (0) | New package. `Mount` (`POST /v1/mail`: bearer by the existing verbs' rule, where an empty or unreadable token refuses everything and the compare is constant-time over SHA-256; size and shape checks; stamps account, app and host from the route, never the body) and `SocketForwarder` (HTTP over `/run/carlos-mailer/mailer.sock`). Agent process |
 | `internal/mailwire/*` (every unit) | new | (0) | New package, first in the root binary here. Pure wire types and helpers: `Pause`, `Submission`, `SenderView`, key functions, tag names, `IsMailerCaller`, the tier default cap. No I/O |
 | `internal/host/mailswitch.go` (every unit) | new | +1 bucket read | The agent's switch cache. A bounded `Get` of `apps/<acct>/<app>/email/senders/app.json` (console-written), decoded as `mailwire.SenderView`. Agent, not root |
-| `internal/host/agent.go` `runAgent` | body | unchanged | Wires `eb.Mail`, `eb.MailSwitch` and the cache's refresh on the serial bump. Agent, not root |
+| `internal/host/agent.go` `runAgent` | sites | +registry:App, +whole:Route | Wires `eb.Mail`, `eb.MailSwitch` and the cache's refresh on the serial bump. Task 6 adds `ManifestOf`, the same staged-manifest read as `TierOf`, for the spawn-time log of decision 10: the new sites are its `rt.App` and `RouteAccount(rt)`. Agent, not root |
 
 Envelopes re-pinned: `internal/activator`, `internal/moves`, `internal/host`. New envelopes: `internal/mailsubmit`, `internal/mailwire`.
 

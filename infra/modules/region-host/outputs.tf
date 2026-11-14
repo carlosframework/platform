@@ -97,3 +97,8 @@ output "managed_fleet_bucket_prefix" {
   description = "Bucket-name prefix managed fleet buckets are created under, for the console's fleet bucket prefix setting. Null when managed fleets are off."
   value       = var.managed_fleets_enabled ? var.managed_fleet_bucket_prefix : null
 }
+
+output "mailer_user_name" {
+  description = "The box-local mailer's IAM user (carlos-mailer-<region>, path /carlos-mailer/), for `aws iam create-access-key --user-name`. Null when mailer is unset. Its key is never in state: the runbook creates it."
+  value       = var.mailer == null ? null : aws_iam_user.mailer[0].name
+}

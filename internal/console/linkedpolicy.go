@@ -277,6 +277,7 @@ var linkedPolicies = map[string]linkedPolicy{
 	"POST /api/cli/apps/{account}/{app}/email/credentials":                    linkedRefuse,
 	"DELETE /api/cli/apps/{account}/{app}/email/credentials/{name}":           linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/email/pause":                          linkedRefuse,
+	"POST /api/cli/apps/{account}/{app}/email/submission":                     linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/email/domains":                        linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/email/domains/{domain}/verify":        linkedRefuse,
 	"DELETE /api/cli/apps/{account}/{app}/email/domains/{domain}":             linkedRefuse,

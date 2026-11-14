@@ -1064,6 +1064,10 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
+	if ref := s.judgeServing(ctx, acct.Sqid, app, servingChange{version: version}); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return
+	}
 	// The channel's own gate, LAST — after auth, after the account/app 404,
 	// after the key check, and after every refusal that costs nothing to
 	// answer. Same load-bearing order handlePromote's comment explains: a
@@ -1478,7 +1482,7 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, planCheckFailedCopy)
 		return
 	}
-	if err := signer.RollbackAuthorized(ctx, s.cfg.Releases, acct.Sqid, app, channel, bothAuthorize(authorize, guard), s.statelessSelectionGuard(ctx, acct.Sqid, app, channel)); err != nil {
+	if err := signer.RollbackAuthorized(ctx, s.cfg.Releases, acct.Sqid, app, channel, bothAuthorize(authorize, guard), s.statelessSelectionGuard(ctx, acct.Sqid, app, channel), s.submissionSelectionGuard(ctx, acct.Sqid, app)); err != nil {
 		var selection *statelessSelectionError
 		if errors.As(err, &selection) {
 			jsonError(w, selection.ref.Status, selection.ref.Msg)
@@ -2108,6 +2112,11 @@ type shipMeta struct {
 	// or absent. ADDITIVE: absent from every request without --swap.
 	Swap      string `json:"swap,omitempty"`
 	Stateless bool   `json:"stateless,omitempty"`
+	// Mail is the build's mail transport declaration (`carlos ship --mail
+	// submit`, platform mail submission decision 10): "submit" or absent.
+	// ADDITIVE: absent from every request without --mail. Stored on the
+	// manifest and echoed, so a CLI can refuse a console that dropped it.
+	Mail string `json:"mail,omitempty"`
 	// Processes, Hibernate, JIT and RootfsSize belong to a rootfs release
 	// (rootfs apps Plan 1) and to no other kind. Processes is held raw so
 	// a refusal is release.DecodeProcesses' own sentence; RootfsSize is the
@@ -2362,6 +2371,10 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := release.ValidateMail(meta.Mail); err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	// A stateless build an instance of this app could never wake is
 	// refused before anything is uploaded (#1008).
 	if meta.Stateless {
@@ -2379,6 +2392,14 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	// What the rest of the body may hold, now that the meta says the kind.
 	var procs map[string]release.Process
 	if rootfs {
+		// The rootfs door (apiship_rootfs.go) builds its own manifest and
+		// does not carry the mail declaration, so it is refused rather than
+		// dropped: a dropped declaration would ship a build that says it
+		// can submit as one that cannot.
+		if meta.Mail != "" {
+			refuseUnread(w, http.StatusBadRequest, submissionCopy.RootfsCannotDeclare)
+			return
+		}
 		var ref *doorRefusal
 		if procs, ref = rootfsMetaRefusal(meta); ref != nil {
 			refuseUnread(w, ref.Status, ref.Msg)
@@ -2577,6 +2598,7 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		Label:        meta.Label,
 		Notes:        meta.Notes,
 		Stateless:    meta.Stateless, Swap: meta.Swap,
+		Mail:   meta.Mail,   // "" when the meta part carried no key
 		Assets: meta.Assets, // nil when the meta part carried no key
 	}
 	// Longer than the other CLI doors' 15-20s: this one moves real bytes —
@@ -2624,6 +2646,11 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, http.StatusConflict, release.ErrStorageDeclarationConflict.Error())
 			return
 		}
+		if existing.Mail != meta.Mail {
+			jsonError(w, http.StatusConflict,
+				fmt.Sprintf(submissionCopy.ReshipMailDiffers, ver))
+			return
+		}
 		if refuseSwapConflict(w, existing.Swap, meta.Swap, ver) {
 			return
 		}
@@ -2647,6 +2674,9 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		addCapabilitiesEcho(body, existing.Capabilities)
 		if existing.Stateless {
 			body["stateless"] = true
+		}
+		if existing.Mail != "" {
+			body["mail"] = existing.Mail
 		}
 		addSwapEcho(body, existing.Swap)
 		addAssetsEcho(body, existing.Assets)
@@ -2713,6 +2743,9 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	addCapabilitiesEcho(body, m.Capabilities)
 	if m.Stateless {
 		body["stateless"] = true
+	}
+	if m.Mail != "" {
+		body["mail"] = m.Mail
 	}
 	addSwapEcho(body, m.Swap)
 	addAssetsEcho(body, m.Assets)

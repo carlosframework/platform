@@ -742,12 +742,15 @@ func (s *Server) mailCard(ctx context.Context, acct *Account, app string) *MailC
 			card.KeyAge = humanAge(time.Since(pr.At)) + " ago"
 		}
 		card.PendingFinish = pr.PrevKeyID != ""
-		// Active is the SENDING state, not the record's completeness — a
-		// provisioned-but-paused app has a credential, just one that must
-		// send nothing right now, which is exactly the sentence the page
-		// has to make impossible to miss.
-		card.Paused = !pr.Active
-		card.PauseKind = pr.PauseKind
+	}
+	// The pause is the SENDING state, not the record's completeness — a
+	// provisioned-but-paused app has a credential, just one that must send
+	// nothing right now, which is exactly the sentence the page has to make
+	// impossible to miss. Read through EffectivePause (decision 8), never
+	// Provisioned.Active directly.
+	if pz := rec.EffectivePause(); pz != nil {
+		card.Paused = true
+		card.PauseKind = pz.Kind
 	}
 	for _, sa := range rec.Standalone {
 		row := MailStandaloneView{Name: sa.Name, KeyID: sa.KeyID}

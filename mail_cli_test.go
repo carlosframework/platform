@@ -1135,7 +1135,7 @@ func TestEmailVerbDispatchAndRefusals(t *testing.T) {
 		if err == nil {
 			t.Fatalf("carlos %v exited 0:\n%s", args, out)
 		}
-		if !strings.Contains(out, "usage: carlos email <enable|domains|status|test|credentials|rotate|pause|resume>") {
+		if !strings.Contains(out, "usage: carlos email <enable|domains|status|test|credentials|submission|rotate|pause|resume>") {
 			t.Fatalf("carlos %v = %q, want the email usage block", args, out)
 		}
 	}
@@ -1406,5 +1406,89 @@ func TestPrintEmailStatusWithNoSendersArrayIsUnchanged(t *testing.T) {
 	})
 	if strings.Contains(buf.String(), "senders") {
 		t.Errorf("a reply with no senders array printed a senders heading:\n%s", buf.String())
+	}
+}
+
+// Decision 8: the status printer reads the pause from the reply's pause
+// block, and from "active" and provisioned.pause_kind when an older console
+// sends no block. The block wins: a reply whose pause block says cap is
+// described as a cap pause whatever the legacy kind says.
+func TestPrintEmailStatusReadsThePauseBlock(t *testing.T) {
+	var buf bytes.Buffer
+	printEmailStatus(&buf, apiEmailReply{
+		App: "harbourmail", DailyCap: 50, Active: false,
+		Provisioned: &apiEmailProvisioned{KeyID: "AKIA1", PauseKind: "rate"},
+		Pause:       &apiEmailPause{Kind: "cap"},
+		Counts:      apiEmailCounts{Sends: 51},
+		Senders: []apiEmailSender{
+			{ID: "app", Scope: "app", Source: "domain", Active: false, PauseKind: "rate", Pause: &apiEmailPause{Kind: "cap"}, DailyCap: 50},
+			{ID: "book.example.com", Scope: "instance", Source: "domain", Host: "book.example.com", Active: true, DailyCap: 50},
+		},
+	})
+	out := buf.String()
+	if !strings.Contains(out, "UTC day roll") {
+		t.Fatalf("a cap pause block is not described as a cap pause:\n%s", out)
+	}
+	if !strings.Contains(out, "paused (cap)") {
+		t.Fatalf("the sender line does not read the pause block:\n%s", out)
+	}
+
+	for _, c := range []struct {
+		p            *apiEmailPause
+		active       bool
+		legacy       string
+		paused       bool
+		kind         string
+		whatIsMissed string
+	}{
+		{nil, true, "", false, "", "an unpaused sender"},
+		{nil, false, "rate", true, "rate", "an older console's paused sender"},
+		{&apiEmailPause{Kind: "plan"}, false, "plan", true, "plan", "a newer console's paused sender"},
+		{&apiEmailPause{}, false, "", true, "", "a manual pause"},
+	} {
+		paused, kind := emailPauseOf(c.p, c.active, c.legacy)
+		if paused != c.paused || kind != c.kind {
+			t.Errorf("%s: emailPauseOf = %v %q, want %v %q", c.whatIsMissed, paused, kind, c.paused, c.kind)
+		}
+	}
+}
+
+// Fable P2-6: a switched app's status. During the overlap week (its
+// app-level user kept) and after the reap (none left), it sends through
+// each server's mailer, and its pause is the sender's pause block: never
+// "not enabled", never PAUSED because a reaped user reads inactive.
+func TestPrintEmailStatusSwitched(t *testing.T) {
+	at := time.Date(2026, 11, 14, 9, 0, 0, 0, time.UTC)
+	reaped := at.AddDate(0, 0, 8)
+	for name, c := range map[string]struct {
+		res     apiEmailReply
+		want    []string
+		mustNot []string
+	}{
+		"overlap week": {apiEmailReply{App: "docs", DailyCap: 50, Active: true,
+			Provisioned: &apiEmailProvisioned{KeyID: "AKIA1"},
+			Submission:  &apiEmailSubmission{On: true, At: at, By: "paul@keymail.dev"}},
+			[]string{"sending: active, through each server's mailer", submissionAppUserKept}, []string{"PAUSED", "not enabled", "key AKIA1"}},
+		"after the reap": {apiEmailReply{App: "docs", DailyCap: 50, Active: false,
+			Submission: &apiEmailSubmission{On: true, At: at, By: "paul@keymail.dev", AppUserReapedAt: &reaped}},
+			[]string{"sending: active, through each server's mailer", "app-level SMTP user removed"}, []string{"PAUSED", "not enabled"}},
+		"after the reap, paused at the cap": {apiEmailReply{App: "docs", DailyCap: 50, Active: false,
+			Pause:      &apiEmailPause{Kind: "cap"},
+			Submission: &apiEmailSubmission{On: true, At: at, AppUserReapedAt: &reaped}},
+			[]string{"PAUSED", "each server's mailer is refusing", "next UTC day roll"}, []string{"not enabled", "SMTP auth"}},
+	} {
+		var buf bytes.Buffer
+		printEmailStatus(&buf, c.res)
+		out := buf.String()
+		for _, w := range c.want {
+			if !strings.Contains(out, w) {
+				t.Errorf("%s: no %q in:\n%s", name, w, out)
+			}
+		}
+		for _, w := range c.mustNot {
+			if strings.Contains(out, w) {
+				t.Errorf("%s: %q in:\n%s", name, w, out)
+			}
+		}
 	}
 }

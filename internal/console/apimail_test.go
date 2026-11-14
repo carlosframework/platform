@@ -22,6 +22,7 @@ import (
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/mail"
+	"github.com/carlosframework/platform/internal/mailwire"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -1698,5 +1699,56 @@ func TestEmailReplyCarriesEverySenderAndKeepsItsTopLevelFields(t *testing.T) {
 	second, _ := senders[1]["counts"].(map[string]any)
 	if first["sends"] != 1 || second["sends"] != 1 {
 		t.Fatalf("per-sender counts = %v / %v, want one send each", first["sends"], second["sends"])
+	}
+}
+
+// Decision 8: the status reply carries the pause as a block, top level for
+// the app sender and per sender, read through mail.EffectivePause, and
+// omits it for a sender that is not paused. "active" and pause_kind keep
+// their meaning for an older CLI. A Pause field alone (over a Provisioned
+// block that says active) is reported as paused: the reply reads the
+// field, not Provisioned.Active.
+func TestAPIEmailStatusCarriesThePause(t *testing.T) {
+	fx, fake, _, token := emailArmed(t, "code-email-status-pause-block")
+	app, domain := "titogo", "titogo.bab.oncarlos.com"
+	provisionEmail(t, fx, fake, token, app, domain, "hello@"+domain)
+
+	status, out := getJSON(t, emailURL(fx, app), token)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d %v", status, out)
+	}
+	if _, ok := out["pause"]; ok {
+		t.Fatalf("an unpaused app's reply carries a pause: %v", out["pause"])
+	}
+	if _, ok := findSender(t, out, mail.SenderAppID)["pause"]; ok {
+		t.Fatal("an unpaused sender's entry carries a pause")
+	}
+
+	ctx := context.Background()
+	sn, etag, err := mail.GetSender(ctx, fx.rel, release.OpsAccount, app, mail.SenderAppID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sn.Pause = &mailwire.Pause{Kind: mail.PauseKindRate, At: time.Now()}
+	if _, err := mail.PutSender(ctx, fx.rel, release.OpsAccount, app, sn, etag); err != nil {
+		t.Fatal(err)
+	}
+	status, out = getJSON(t, emailURL(fx, app), token)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d %v", status, out)
+	}
+	if out["active"] != false {
+		t.Fatalf("active = %v, want false for a paused sender", out["active"])
+	}
+	pause, _ := out["pause"].(map[string]any)
+	if pause == nil || pause["kind"] != mail.PauseKindRate {
+		t.Fatalf("pause = %#v, want a rate pause block", out["pause"])
+	}
+	entry := findSender(t, out, mail.SenderAppID)
+	if entry["active"] != false || entry["pause_kind"] != mail.PauseKindRate {
+		t.Fatalf("sender entry = %#v, want inactive with pause_kind rate", entry)
+	}
+	if p, _ := entry["pause"].(map[string]any); p == nil || p["kind"] != mail.PauseKindRate {
+		t.Fatalf("sender pause = %#v, want a rate pause block", entry["pause"])
 	}
 }

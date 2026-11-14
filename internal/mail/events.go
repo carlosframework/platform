@@ -10,6 +10,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/carlosframework/platform/internal/mailwire"
 )
 
 const (
@@ -39,6 +41,14 @@ type Event struct {
 	// names the one app that actually sent. Empty when SES did not say;
 	// AppOfCaller reads it back.
 	Caller string
+	// Tags is the first value of each of the mailer's attribution tags
+	// (mailwire.TagAccount, TagApp, TagSender) in mail.tags, cleaned and
+	// bounded like every other field, and nil when none is present. ANY
+	// sender can set these (an X-SES-MESSAGE-TAGS header is honoured when
+	// the EmailTags parameter is absent, design §9.0), so nothing may
+	// believe them except SenderOfCaller, and only for the mailer's own
+	// principal (decision 6).
+	Tags map[string]string
 	// Destination is who the message was addressed to (mail.destination).
 	Destination []string
 	// Outcomes is what this event says about each recipient it concerns:
@@ -239,6 +249,18 @@ func readLogFields(body []byte, eventType string, ev *Event) {
 	}
 	if ids := envelope.Mail.Tags["ses:caller-identity"]; len(ids) > 0 {
 		ev.Caller = cleanField(ids[0], maxDiagnosticLen)
+	}
+	for _, name := range []string{mailwire.TagAccount, mailwire.TagApp, mailwire.TagSender} {
+		vs := envelope.Mail.Tags[name]
+		if len(vs) == 0 {
+			continue
+		}
+		if v := cleanField(vs[0], maxDiagnosticLen); v != "" {
+			if ev.Tags == nil {
+				ev.Tags = map[string]string{}
+			}
+			ev.Tags[name] = v
+		}
 	}
 	for _, to := range envelope.Mail.Destination {
 		if to = cleanField(to, maxAddressLen); to != "" {

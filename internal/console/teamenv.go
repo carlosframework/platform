@@ -230,9 +230,11 @@ func (s *Server) teamFilterRecords(ctx context.Context, tv *teamView, recs []pro
 // mintOwnedEnvironment asks the delivery walks for env's own platform
 // credentials (§3a): the mail walk's per-environment SMTP user and the
 // relay's per-environment identity. Best-effort: a walk that fails is
-// logged, and the app-level enable or the reconcile repairs it.
-func (s *Server) mintOwnedEnvironment(ctx context.Context, acct *Account, app, env string) {
-	s.mintOwnedEnvironmentCredentials(ctx, acct, app, env)
+// logged, and the app-level enable or the reconcile repairs it; except a
+// switched app's From delivery, whose failure is returned (*envFromError,
+// P2-4) for the door to answer.
+func (s *Server) mintOwnedEnvironment(ctx context.Context, acct *Account, app, env string) error {
+	return s.mintOwnedEnvironmentCredentials(ctx, acct, app, env)
 }
 
 // mintOwnedEnvironmentCredentials and reapOwnedEnvironmentCredentials are

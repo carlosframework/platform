@@ -15,6 +15,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/dnsrec"
+	"github.com/carlosframework/platform/internal/mailwire"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -638,7 +639,10 @@ func claimUnserializedDeclare(ctx context.Context, s release.Store, acct, app, e
 	// The env prefix is LOCKED once delivery has happened: moving it would
 	// leave the old variables standing in every instance's config, and the
 	// app would keep reading the stale pair.
-	if rec.Declared != nil && rec.Provisioned != nil && rec.Declared.EnvPrefix != envPrefix {
+	// A switched app counts as delivered too (review P3): its bundles hold
+	// <stem>_MAIL_FROM, named from this prefix, even once the app-level
+	// user is reaped and Provisioned is gone.
+	if rec.Declared != nil && (rec.Provisioned != nil || rec.switched()) && rec.Declared.EnvPrefix != envPrefix {
 		return nil, fmt.Errorf("mail: env prefix is %q and cannot move after delivery",
 			rec.Declared.EnvPrefix)
 	}
@@ -758,8 +762,14 @@ func EnvDeliveredIn(ctx context.Context, s release.Store, acct, app, env, prefix
 // checked; anything less and the rest of the walk runs too, because a
 // missing or stale variable means the app cannot send what the record
 // promises.
+//
+// delivering is SwitchOff's "deliver although switched" path (ruled by
+// Paul, 2026-11-14, the one-working-channel family, P2-3): the walk mints
+// and delivers the five as for an app that is off, while the switch is
+// still on, so every bundle holds a working SMTP channel before the switch
+// is turned off. Every other caller passes false.
 func claimUnserializedEnable(ctx context.Context, s release.Store, p Provisioner, seal appconfig.Sealer,
-	d Deployment, acct, app string, now time.Time) (*Record, error) {
+	d Deployment, acct, app string, now time.Time, delivering bool) (*Record, error) {
 
 	rec, etag, err := Get(ctx, s, acct, app)
 	if err != nil {
@@ -767,6 +777,17 @@ func claimUnserializedEnable(ctx context.Context, s release.Store, p Provisioner
 	}
 	if rec == nil || rec.Declared == nil {
 		return nil, ErrNotDeclared
+	}
+	// A switched app (decision 10) is delivered nothing. Once its app-level
+	// user is reaped there is nothing to refresh either, and no provisioner
+	// call is made.
+	switched := rec.switched() && !delivering
+	if switched && rec.Provisioned == nil {
+		// The From may have been re-declared: deliver it (review P3).
+		if err := writeMailFromIn(ctx, s, acct, app, "", rec.Declared.EnvPrefix, rec.Declared.From); err != nil {
+			return nil, err
+		}
+		return rec, nil
 	}
 
 	domains, err := grantedDomains(ctx, s, acct, app)
@@ -823,6 +844,18 @@ func claimUnserializedEnable(ctx context.Context, s release.Store, p Provisioner
 	if err := PutCallerIndex(ctx, s, user, acct, app, SenderAppID, now); err != nil {
 		return nil, fmt.Errorf("mail: index caller %s: %w", user, err)
 	}
+	// A switched app keeps its app-level user for the overlap week (§7.4):
+	// the policy refresh above still runs, and nothing is minted or
+	// delivered. SwitchOff delivers through this walk (delivering) before
+	// it turns the switch off.
+	if switched {
+		// The one thing a switched app is delivered: its From, which a
+		// re-declare may have changed (review P3).
+		if err := writeMailFromIn(ctx, s, acct, app, "", rec.Declared.EnvPrefix, rec.Declared.From); err != nil {
+			return nil, err
+		}
+		return rec, nil
+	}
 
 	// Idempotence short-circuit: governs ONLY the expensive mint-and-deliver
 	// half from here down.
@@ -832,7 +865,20 @@ func claimUnserializedEnable(ctx context.Context, s release.Store, p Provisioner
 			return nil, err
 		}
 		if len(missing) == 0 {
-			return rec, nil
+			// The bundle holds the recorded key: skip the mint only if IAM
+			// still holds that key, in the state the sender's pause says
+			// (ruled by Paul, 2026-11-14: switch-off checks keys).
+			owner := rec.Provisioned.IAMUser
+			if owner == "" {
+				owner = user
+			}
+			live, err := deliveredKeyLive(ctx, p, owner, rec.Provisioned.KeyID, rec.EffectivePause() != nil)
+			if err != nil {
+				return nil, err
+			}
+			if live {
+				return rec, nil
+			}
 		}
 	}
 
@@ -845,24 +891,34 @@ func claimUnserializedEnable(ctx context.Context, s release.Store, p Provisioner
 	// repair walk, which enforceMailLimits and the status-read auto-resume
 	// (R2) never resume, and which the CLI describes as needing an
 	// operator — resurrecting the exact defect PauseKind was added to fix,
-	// through this door instead of SetPaused. A first-time enable (no
-	// prior Provisioned block) starts active with no pause kind.
+	// through this door instead of SetPaused. The pause is read through
+	// EffectivePause (decision 8), so a sender paused while it had no
+	// Provisioned block (a switched app whose user was reaped) is minted
+	// paused too. A first-time enable of an unpaused sender starts active
+	// with no pause kind.
 	active, prev, pauseKind := true, "", ""
 	if rec.Provisioned != nil {
 		prev = rec.Provisioned.PrevKeyID
-		active = rec.Provisioned.Active
-		pauseKind = rec.Provisioned.PauseKind
+	}
+	if pz := rec.EffectivePause(); pz != nil {
+		active, pauseKind = false, pz.Kind
 	}
 
-	// Reap before minting: reaching here means delivery is missing, so any
-	// current key is either undelivered (its secret died with a failed
-	// config write) or stranded by a crash between mint and record. No
-	// record names either; only list-and-delete finds them. A pending-finish
-	// key from an unfinished rotation is kept for its explicit finish.
-	var keep []string
-	if prev != "" {
-		keep = append(keep, prev)
+	// Reap before minting, every key no bundle names: reaching here means
+	// delivery is missing, so such a key is either undelivered (its secret
+	// died with a failed config write) or stranded by a crash between mint
+	// and record. Only list-and-delete finds them. Kept: a pending-finish
+	// key from an unfinished rotation, for its explicit finish; and the key
+	// the bundle still names, until its replacement is delivered and
+	// recorded (ruled by Paul, 2026-11-14: replace first). Reaping that one
+	// first left a bundle naming a deleted key whenever the mint after it
+	// failed (seed 5063). With both kept, IAM's two-key ceiling refuses the
+	// mint, and the old working key stays.
+	named, err := deliveredKeyIn(ctx, s, acct, app, "", rec.Declared.EnvPrefix)
+	if err != nil {
+		return nil, err
 	}
+	keep := keepBeforeMint(prev, named)
 	if err := p.ReapKeys(ctx, user, keep); err != nil {
 		return nil, fmt.Errorf("mail: reap keys for %s: %w", user, err)
 	}
@@ -888,7 +944,51 @@ func claimUnserializedEnable(ctx context.Context, s release.Store, p Provisioner
 	if _, err := Put(ctx, s, acct, app, rec, etag); err != nil {
 		return nil, err
 	}
+	if err := retireReplacedKey(ctx, p, user, named, prev, keyID); err != nil {
+		return nil, err
+	}
 	return rec, nil
+}
+
+// deliveredKeyIn is the access key id a bundle delivers (its <P>_USER):
+// the default bundle (env == "") or an owned environment's. "" when it
+// names none.
+func deliveredKeyIn(ctx context.Context, s release.Store, acct, app, env, prefix string) (string, error) {
+	m, err := bundleFor(ctx, s, acct, app, env)
+	if err != nil {
+		return "", fmt.Errorf("mail: read the key %s/%s%s delivers: %w", acct, app, envLabel(env), err)
+	}
+	_, _, userVar, _, _ := EnvNames(prefix)
+	return m.Vars[userVar].Value, nil
+}
+
+// keepBeforeMint is the keys a mint walk's reap must leave: a pending
+// rotation's (prev) and the one the bundle still names (named), until its
+// replacement is in place (ruled by Paul, 2026-11-14: replace first).
+func keepBeforeMint(prev, named string) []string {
+	var keep []string
+	if prev != "" {
+		keep = append(keep, prev)
+	}
+	if named != "" && named != prev {
+		keep = append(keep, named)
+	}
+	return keep
+}
+
+// retireReplacedKey deletes the key a bundle named before a mint walk,
+// once the walk has delivered and recorded its replacement (replace
+// first). A pending rotation's key is left for its explicit finish. A
+// failure is returned: the replacement is already in place, and the old
+// key is left as a stray, which the next walk that mints reaps.
+func retireReplacedKey(ctx context.Context, p Provisioner, user, named, prev, minted string) error {
+	if named == "" || named == prev || named == minted {
+		return nil
+	}
+	if err := p.DeleteKey(ctx, user, named); err != nil {
+		return fmt.Errorf("mail: delete the replaced key %s of %s: %w", named, user, err)
+	}
+	return nil
 }
 
 func containsString(xs []string, want string) bool {
@@ -1012,6 +1112,35 @@ type StandaloneCreds struct {
 // `if !active`: unconditional self-corrects in both directions (an active
 // record's freshly minted key is confirmed active, not just left alone) and
 // cannot drift out of sync with the record.
+// deliveredKeyLive is the check a delivery walk makes before it skips a
+// mint because a bundle already holds a key (ruled by Paul, 2026-11-14:
+// switch-off checks keys). A part-failed walk can leave a bundle naming a
+// key whose user it already deleted, while the record still names that
+// user; matching the bundle against the record alone then read as
+// delivered, and a switch-off left the app's instances on a dead key.
+//
+// The key is live when IAM holds it under user and it is active, or, for
+// a paused sender (paused), inactive: a pause deactivates keys on purpose,
+// and a mint would only deactivate the new one again. A key state that
+// cannot be read is an error, never live and never missing: the walk
+// stops, and for a switch-off that is before the switch is written, so
+// the app stays switched and keeps its working channel. Treating it as
+// missing would reap and re-mint, deleting a key that running instances
+// may still be using.
+func deliveredKeyLive(ctx context.Context, p Provisioner, user, keyID string, paused bool) (bool, error) {
+	st, err := p.KeyState(ctx, user, keyID)
+	if err != nil {
+		return false, fmt.Errorf("mail: read the state of key %s of %s: %w", keyID, user, err)
+	}
+	switch st {
+	case KeyActive:
+		return true, nil
+	case KeyInactive:
+		return paused, nil
+	}
+	return false, nil
+}
+
 func enforceKeyActive(ctx context.Context, p Provisioner, user, keyID string, active bool) error {
 	if err := p.SetKeyActive(ctx, user, keyID, active); err != nil {
 		return fmt.Errorf("mail: set key active for %s/%s: %w", user, keyID, err)
@@ -1038,6 +1167,10 @@ func claimUnserializedRotate(ctx context.Context, s release.Store, p Provisioner
 	if rec == nil || rec.Declared == nil {
 		return nil, ErrNotDeclared
 	}
+	// A switched app has no delivered credential to rotate (decision 10).
+	if rec.switched() {
+		return nil, ErrSubmissionOn
+	}
 	if rec.Provisioned == nil {
 		return nil, ErrNotProvisioned
 	}
@@ -1063,7 +1196,7 @@ func claimUnserializedRotate(ctx context.Context, s release.Store, p Provisioner
 	// C1: a rotate against a PAUSED app must not silently lift the pause at
 	// IAM. MintKey returns an active key regardless; this brings it back in
 	// line with what the record already says.
-	if err := enforceKeyActive(ctx, p, user, keyID, rec.Provisioned.Active); err != nil {
+	if err := enforceKeyActive(ctx, p, user, keyID, rec.EffectivePause() == nil); err != nil {
 		return nil, err
 	}
 	if err := writeSMTPEnv(ctx, s, seal, acct, app, rec.Declared.EnvPrefix,
@@ -1200,6 +1333,15 @@ func claimUnserializedSetPaused(ctx context.Context, s release.Store, p Provisio
 // A resume is refused while PerInstance is set: the app's instances still
 // hold this credential, and re-arming it is exactly what per-instance mode
 // exists to prevent. A pause is always allowed.
+//
+// The pause itself is the sender's Pause field (platform mail submission
+// decision 8): set to {kind, now} on a pause and cleared on a resume, so it
+// means the same once the IAM user is gone. While Provisioned exists (the
+// overlap week before the app-level user is reaped) the walk also does
+// everything it did before Pause existed: the keys, and Provisioned's
+// Active, PauseKind and At, so an older console and the credential agree
+// with the record. A sender with neither Provisioned nor a switched app has
+// nothing that can send, and is refused with ErrNotProvisioned.
 func claimUnserializedSetSenderPaused(ctx context.Context, s release.Store, p Provisioner,
 	acct, app, sender string, paused bool, kind string, now time.Time, eligible func(*Sender) bool) (*Sender, error) {
 
@@ -1207,7 +1349,7 @@ func claimUnserializedSetSenderPaused(ctx context.Context, s release.Store, p Pr
 	if err != nil {
 		return nil, err
 	}
-	if sn == nil || sn.Provisioned == nil {
+	if !CanSend(sn) {
 		return nil, ErrNotProvisioned
 	}
 	// The caller's condition is asked of the sender as read HERE, inside
@@ -1220,15 +1362,20 @@ func claimUnserializedSetSenderPaused(ctx context.Context, s release.Store, p Pr
 	if !paused && sn.PerInstance {
 		return nil, fmt.Errorf("mail: %s/%s: resume its instance senders instead: %w", acct, app, ErrPerInstance)
 	}
-	user := sn.Provisioned.IAMUser
-	for _, id := range []string{sn.Provisioned.KeyID, sn.Provisioned.PrevKeyID} {
-		if id == "" {
-			continue
-		}
-		if err := p.SetKeyActive(ctx, user, id, !paused); err != nil {
-			return nil, err
+	if sn.Provisioned != nil {
+		user := sn.Provisioned.IAMUser
+		for _, id := range []string{sn.Provisioned.KeyID, sn.Provisioned.PrevKeyID} {
+			if id == "" {
+				continue
+			}
+			if err := p.SetKeyActive(ctx, user, id, !paused); err != nil {
+				return nil, err
+			}
 		}
 	}
+	// Standalones and owned environments are their own IAM users, so they
+	// are toggled whenever they exist, Provisioned or not: an abuse brake
+	// that left them sending would be no brake.
 	for _, sa := range sn.Standalone {
 		if err := p.SetKeyActive(ctx, sa.IAMUser, sa.KeyID, !paused); err != nil {
 			return nil, err
@@ -1249,13 +1396,20 @@ func claimUnserializedSetSenderPaused(ctx context.Context, s release.Store, p Pr
 		}
 		ep.Active = !paused
 	}
-	sn.Provisioned.Active = !paused
-	if paused {
-		sn.Provisioned.PauseKind = kind
-	} else {
-		sn.Provisioned.PauseKind = ""
+	if sn.Provisioned != nil {
+		sn.Provisioned.Active = !paused
+		if paused {
+			sn.Provisioned.PauseKind = kind
+		} else {
+			sn.Provisioned.PauseKind = ""
+		}
+		sn.Provisioned.At = now
 	}
-	sn.Provisioned.At = now
+	if paused {
+		sn.Pause = &mailwire.Pause{Kind: kind, At: now}
+	} else {
+		sn.Pause = nil
+	}
 	if _, err := PutSender(ctx, s, acct, app, sn, etag); err != nil {
 		return nil, err
 	}
@@ -1323,13 +1477,10 @@ func claimUnserializedCreateStandalone(ctx context.Context, s release.Store, p P
 	// A THIRD mint path, and enforceKeyActive's contract applies here just
 	// as it does to Enable and Rotate: minting a standalone credential for a
 	// PAUSED app must not hand back a live key just because the mint went
-	// through a different member verb. An app with no Provisioned block yet
-	// (declared and granted, never enabled) has nothing to be paused, so it
-	// defaults active.
-	active := true
-	if rec.Provisioned != nil {
-		active = rec.Provisioned.Active
-	}
+	// through a different member verb. The pause is read through
+	// EffectivePause (decision 8). An app with no Provisioned block and no
+	// Pause (declared and granted, never enabled) defaults active.
+	active := rec.EffectivePause() == nil
 	if err := enforceKeyActive(ctx, p, user, keyID, active); err != nil {
 		return StandaloneCreds{}, err
 	}
@@ -2030,7 +2181,7 @@ func Declare(ctx context.Context, s release.Store, acct, app, envPrefix, from, a
 func Enable(ctx context.Context, s release.Store, p Provisioner, seal appconfig.Sealer,
 	d Deployment, acct, app string, now time.Time) (*Record, error) {
 	if _, enabled := s.(ClaimMailStore); !enabled {
-		return claimUnserializedEnable(ctx, s, p, seal, d, acct, app, now)
+		return claimUnserializedEnable(ctx, s, p, seal, d, acct, app, now, false)
 	}
 	var claimResult0 *Record
 	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
@@ -2039,7 +2190,7 @@ func Enable(ctx context.Context, s release.Store, p Provisioner, seal appconfig.
 				p = claimMarkedProvisioner{raw: p}
 			}
 			var err error
-			claimResult0, err = claimUnserializedEnable(ctx, s, p, seal, d, acct, app, now)
+			claimResult0, err = claimUnserializedEnable(ctx, s, p, seal, d, acct, app, now, false)
 			return err
 		})
 	})

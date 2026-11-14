@@ -3,11 +3,13 @@ package console
 import (
 	"context"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/mail"
+	"github.com/carlosframework/platform/internal/mailwire"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -826,4 +828,248 @@ func TestResumeAuditDetailIsByteIdenticalForTheAppSender(t *testing.T) {
 		}
 	}
 	t.Fatalf("no mail.resumed audit entry found: %+v", entries)
+}
+
+// Test 8.13 as gap G1 reads it: with the pause on the sender record
+// (decision 8), a cap pause and a plan pause from yesterday lift on today's
+// enforceMailLimits; a rate, a manual and a per-instance pause from
+// yesterday do not. Each kind runs in three shapes: written by the pause
+// walk (Pause and, in the overlap week, Provisioned too); as a Pause field
+// alone over a Provisioned block that says active, which only a reader of
+// the Pause field gets right; and the legacy shape, in Provisioned alone,
+// which only a reader that falls back to Provisioned gets right.
+func TestPauseKindsSurvive(t *testing.T) {
+	for _, c := range []struct {
+		kind  string
+		lifts bool
+	}{
+		{mail.PauseKindCap, true},
+		{mail.PauseKindPlan, true},
+		{mail.PauseKindRate, false},
+		{"", false}, // manual
+		{mail.PauseKindPerInstance, false},
+	} {
+		for _, shape := range []string{"walk", "pause-field-only", "legacy"} {
+			name := c.kind
+			if name == "" {
+				name = "manual"
+			}
+			t.Run(name+"/"+shape, func(t *testing.T) {
+				fx, now := mailFixture(t)
+				ctx := context.Background()
+				yesterday := now.AddDate(0, 0, -1)
+				switch shape {
+				case "walk":
+					if _, err := mail.SetSenderPaused(ctx, fx.rel, fx.srv.cfg.MailProvisioner, release.OpsAccount, "harbourmail",
+						mail.SenderAppID, true, c.kind, yesterday); err != nil {
+						t.Fatal(err)
+					}
+				case "legacy":
+					// A record from before the Pause field: the pause is in
+					// Provisioned alone.
+					pauseDirectly(t, fx, "harbourmail", c.kind, yesterday)
+				case "pause-field-only":
+					sn, etag, err := mail.GetSender(ctx, fx.rel, release.OpsAccount, "harbourmail", mail.SenderAppID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					sn.Pause = &mailwire.Pause{Kind: c.kind, At: yesterday}
+					if _, err := mail.PutSender(ctx, fx.rel, release.OpsAccount, "harbourmail", sn, etag); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				paused, _, err := fx.srv.enforceMailLimits(ctx, release.OpsAccount, "harbourmail", mail.SenderAppID, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if paused {
+					t.Fatal("enforce reports a new pause on an empty day")
+				}
+				sn, _, err := mail.GetSender(ctx, fx.rel, release.OpsAccount, "harbourmail", mail.SenderAppID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				pz := mail.EffectivePause(sn)
+				if c.lifts {
+					if pz != nil {
+						t.Fatalf("a %s pause from yesterday is still on today: %+v", name, pz)
+					}
+					if sn.Pause != nil || !sn.Provisioned.Active {
+						t.Fatalf("lifted, but the record disagrees: Pause %+v, Provisioned %+v", sn.Pause, sn.Provisioned)
+					}
+					return
+				}
+				if pz == nil || pz.Kind != c.kind {
+					t.Fatalf("a %s pause from yesterday read as %+v today, want it kept", name, pz)
+				}
+			})
+		}
+	}
+}
+
+// mail_caller_sends (gap G4): sums by class from a day on, refuses a class
+// it does not know, and travels with the app on a rename and on a move to
+// another account, so the switch's reap cannot see "no app_user sends"
+// because the history stayed behind under the old name (round 2 P2-A).
+//
+// The plan also asks that pruning remove days past retention "with the same
+// retention as mail_sender_counts". mail_sender_counts has no retention: no
+// code prunes it. mail_caller_sends follows it, so nothing prunes it either,
+// and that is pinned here: an old day is still summed when asked for.
+func TestMailCallerSendsCounts(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC)
+	today := now.Format("2006-01-02")
+	yesterday := now.AddDate(0, 0, -1).Format("2006-01-02")
+	longAgo := now.AddDate(-1, 0, 0).Format("2006-01-02")
+	for _, app := range []string{"docs", "renaming", "moving"} {
+		if _, err := fx.st.CreateAppIn(OpsAccountID, app, "bill@tito.io", now.AddDate(-2, 0, 0)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record := func(app, day, class string) {
+		t.Helper()
+		if err := fx.st.RecordMailCallerSend(ctx, release.OpsAccount, app, day, class); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sends := func(acct, app, since string) map[string]int64 {
+		t.Helper()
+		got, err := fx.st.MailCallerSends(ctx, acct, app, since)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	record("docs", today, mail.CallerClassMailer)
+	record("docs", today, mail.CallerClassMailer)
+	record("docs", yesterday, mail.CallerClassAppUser)
+	record("docs", today, mail.CallerClassAppUser)
+	record("docs", today, mail.CallerClassOther)
+	record("docs", longAgo, mail.CallerClassAppUser)
+	if got, want := sends(release.OpsAccount, "docs", today), (map[string]int64{"mailer": 2, "app_user": 1, "other": 1}); !reflect.DeepEqual(got, want) {
+		t.Errorf("since today = %v, want %v", got, want)
+	}
+	if got, want := sends(release.OpsAccount, "docs", yesterday), (map[string]int64{"mailer": 2, "app_user": 2, "other": 1}); !reflect.DeepEqual(got, want) {
+		t.Errorf("since yesterday = %v, want %v", got, want)
+	}
+	if got, want := sends(release.OpsAccount, "docs", longAgo), (map[string]int64{"mailer": 2, "app_user": 3, "other": 1}); !reflect.DeepEqual(got, want) {
+		t.Errorf("since a year ago = %v, want %v (nothing prunes it, like mail_sender_counts)", got, want)
+	}
+	if got := sends(release.OpsAccount, "quiet", today); len(got) != 0 {
+		t.Errorf("an app with no sends = %v, want empty", got)
+	}
+	if err := fx.st.RecordMailCallerSend(ctx, release.OpsAccount, "docs", today, "tagged"); err == nil {
+		t.Error("an unknown class was recorded")
+	}
+
+	// A rename carries the history to the new name and leaves none behind.
+	record("renaming", yesterday, mail.CallerClassAppUser)
+	if err := fx.st.RenameAppIn(OpsAccountID, "renaming", "renamed"); err != nil {
+		t.Fatal(err)
+	}
+	if got := sends(release.OpsAccount, "renamed", yesterday); got[mail.CallerClassAppUser] != 1 {
+		t.Errorf("after a rename the new name has %v, want app_user:1", got)
+	}
+	if got := sends(release.OpsAccount, "renaming", yesterday); len(got) != 0 {
+		t.Errorf("after a rename the old name still has %v", got)
+	}
+
+	// So does a move to another account, keyed by the new sqid.
+	record("moving", yesterday, mail.CallerClassAppUser)
+	if err := fx.st.CreateAccount(99, "dest", "Destination", "bill@tito.io", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.MoveApp("moving", OpsAccountID, 99); err != nil {
+		t.Fatal(err)
+	}
+	if got := sends("dest", "moving", yesterday); got[mail.CallerClassAppUser] != 1 {
+		t.Errorf("after a move the new account has %v, want app_user:1", got)
+	}
+	if got := sends(release.OpsAccount, "moving", yesterday); len(got) != 0 {
+		t.Errorf("after a move the old account still has %v", got)
+	}
+
+	// And a purged app's rows go with it.
+	tx, err := fx.st.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := forgetMailApp(ctx, tx, release.OpsAccount, "docs"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if got := sends(release.OpsAccount, "docs", longAgo); len(got) != 0 {
+		t.Errorf("a forgotten app still has %v", got)
+	}
+}
+
+// pauseOnFirstRead is a release.Store that answers the first read of one key
+// with the object as it was, and pauses that sender by hand (manual, kind
+// "") underneath straight after: a caller holding the read now holds a stale
+// "not paused" snapshot, as one would if an operator paused in between.
+type pauseOnFirstRead struct {
+	release.Store
+	key    string
+	fired  bool
+	inject func()
+}
+
+func (w *pauseOnFirstRead) Get(ctx context.Context, key string) ([]byte, string, error) {
+	body, etag, err := w.Store.Get(ctx, key)
+	if key == w.key && !w.fired {
+		w.fired = true
+		w.inject()
+	}
+	return body, etag, err
+}
+
+func manualPauseBetween(t *testing.T, fx *consoleFixture, app string, at time.Time) {
+	t.Helper()
+	fx.srv.cfg.Releases = &pauseOnFirstRead{Store: fx.rel, key: mail.SenderKey(release.OpsAccount, app, mail.SenderAppID), inject: func() {
+		if _, err := mail.SetSenderPaused(context.Background(), fx.rel, fx.srv.cfg.MailProvisioner, release.OpsAccount, app, mail.SenderAppID, true, "", at); err != nil {
+			t.Errorf("manual pause: %v", err)
+		}
+	}}
+}
+
+// The automatic cap and rate pause asks its condition again of the sender
+// as read inside the mutation: a manual pause taken after enforceMailLimits
+// read the sender must stay a manual pause, not be rewritten as a cap pause
+// that would lift at the next day roll.
+func TestEnforceKeepsAManualPauseTakenMeanwhile(t *testing.T) {
+	fx, now := mailFixture(t)
+	seedCounts(t, fx, now.UTC().Format("2006-01-02"), MailCounts{Sends: 50})
+	manualPauseBetween(t, fx, "harbourmail", now)
+	paused, _, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "harbourmail", mail.SenderAppID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if paused {
+		t.Fatal("enforce reports its own pause over a manual one taken meanwhile")
+	}
+	sn, _, err := mail.GetSender(context.Background(), fx.rel, release.OpsAccount, "harbourmail", mail.SenderAppID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pz := mail.EffectivePause(sn); pz == nil || pz.Kind != "" {
+		t.Fatalf("pause = %+v, want the manual (kind-less) pause kept", pz)
+	}
+}
+
+// The mailer caps a grant with no DailyCap at mailwire.DefaultDailyCap
+// (platform mail submission plan, Task 5): the console's default tier cap
+// is the same constant, so the two cannot disagree.
+func TestTierDefaultCapShared(t *testing.T) {
+	if got := TierCap(""); got != mailwire.DefaultDailyCap {
+		t.Fatalf("TierCap(\"\") = %d, mailwire.DefaultDailyCap = %d", got, mailwire.DefaultDailyCap)
+	}
+	if TierCap("free") != mailwire.DefaultDailyCap {
+		t.Fatalf("the free tier's cap moved off the shared default")
+	}
 }

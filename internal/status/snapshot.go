@@ -42,6 +42,9 @@ import (
 // Probes carries everything CollectBox may not read from the registry —
 // each nil means "unknown", and unknown publishes as null, never a guess.
 type Probes struct {
+	// MailerArmed is whether this box's mailer answers its health check
+	// (platform mail submission plan, gap G6 (b)).
+	MailerArmed             bool
 	DemoClaimSeedReady      bool
 	DemoMovedReady          bool
 	ConsoleProcesses        []ConsoleProcess
@@ -697,6 +700,13 @@ type BoxMetrics struct {
 	// so it lives in this block and never reaches the public feed. Omitted
 	// when empty.
 	Updates map[string]HostUpdates `json:"updates,omitempty"`
+	// MailerArmed is true when this box's mailer socket exists and its
+	// GET /v1/health answered 200 within 2 s (platform mail submission
+	// plan, gap G6 (b)). The agent cannot read the key directory, which is
+	// the mailer's alone; the socket exists only once carlos-mailer-arm.path
+	// has seen the key, so it is the proxy. Absent (false) on every box
+	// with no key, and on every box from before the field.
+	MailerArmed bool `json:"mailer_armed,omitempty"`
 	// RouteVersions is host -> registry.Route.Version for every non-platform
 	// route this box carries with a Version the adopt pass has stamped
 	// (issue #78's staged_version chip) — a hostname-keyed map, which is
@@ -1255,7 +1265,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		len(routeDBBytes) > 0 || p.Layout != nil || len(p.ConfigRefusals) > 0 || len(p.ReleaseRefusals) > 0 || len(p.ProofWaits) > 0 || p.Rollout != nil || p.ConfigGuard != "" ||
 		p.Alerts != nil || p.GeoIP != nil || p.HeldStreams != nil || len(p.BuildStates) > 0 || p.BuildStatesErr != "" ||
 		p.DemoClaimSeedReady || p.DemoMovedReady || p.UpdateSettings != 0 || len(p.Updates) > 0 || len(p.Egress) > 0 || p.SizeCommittedMiB != nil ||
-		p.OfflineMove != nil {
+		p.MailerArmed || p.OfflineMove != nil {
 		var capabilities []string
 		if p.DemoClaimSeedReady {
 			capabilities = append(capabilities, seeds.DemoClaimCapability)
@@ -1313,6 +1323,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 			Egress:         p.Egress,
 
 			SizeCommittedMiB: p.SizeCommittedMiB,
+			MailerArmed:      p.MailerArmed,
 			OfflineMove:      p.OfflineMove,
 		}
 	}

@@ -87,6 +87,8 @@ email pause	operator	-	-	-	-	-
 email resume	operator	-	-	-	-	-
 email rotate	customer	-	-	-	-	-
 email status	customer	-	-	-	-	-
+email submission off	customer	-	-	-	-	-
+email submission on	customer	-	-	-	-	-
 email test	customer	-	-	-	-	-
 env adopt	customer	-	-	-	-	-
 env environments	customer	-	-	-	-	-
@@ -156,6 +158,7 @@ link status	operator	-	-	-	-	-
 link unpublish	operator	-	-	-	-	-
 links ls	customer	-	-	-	-	-
 logs	customer	-	-	-	-	-
+mailer serve	box-local	-	-	-	-	-
 move	customer	-	-	-	-	-
 move abort	customer	-	-	-	-	-
 move cut	customer	-	-	-	-	-

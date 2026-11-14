@@ -31,6 +31,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -830,5 +831,220 @@ func TestRecordAndEnforceMailSkipsAPerInstanceAppInTheDomainFallback(t *testing.
 	}
 	if got, _ := fx.st.MailEvents(ctx, release.OpsAccount, "jb-site", MailEventQuery{}, now); len(got) != 0 {
 		t.Errorf("jb-site's log got a row from a per-instance app sender's skipped domain fallback: %+v", got)
+	}
+}
+
+// Guard test 8.11 end to end (decision 6): an SMTP-credentialed app's
+// event carrying ANOTHER app's account/app/sender tags is counted against
+// the caller, and the tagged app is never charged. The same event from the
+// mailer's principal is counted against the tagged sender.
+func TestRecordAndEnforceChargesCallerNotForgedTag(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+	for _, app := range []string{"forger", "victim"} {
+		if _, err := fx.st.CreateAppIn(OpsAccountID, app, "bill@tito.io", now.Add(-time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	day := now.UTC().Format("2006-01-02")
+	bounces := func(app string) int {
+		t.Helper()
+		c, err := fx.st.MailCounts(ctx, release.OpsAccount, app, "", day)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c.Bounces
+	}
+	forged := map[string]string{"account": release.OpsAccount, "app": "victim", "sender": mail.SenderAppID}
+
+	ev := bounceTo("ann@example.com", "m-forged", now)
+	ev.Caller = mail.UserName(release.OpsAccount, "forger")
+	ev.Tags = forged
+	fx.srv.recordAndEnforceMail(ctx, ev, "sns-forged")
+	if got := bounces("forger"); got != 1 {
+		t.Errorf("forger bounces = %d, want 1: the caller is charged", got)
+	}
+	if got := bounces("victim"); got != 0 {
+		t.Errorf("victim bounces = %d, want 0: a forged tag charged another app", got)
+	}
+
+	mailer := bounceTo("bob@example.com", "m-mailer", now)
+	mailer.Caller = "carlos-mailer-eu-west-1"
+	mailer.Tags = forged
+	fx.srv.recordAndEnforceMail(ctx, mailer, "sns-mailer")
+	if got := bounces("victim"); got != 1 {
+		t.Errorf("victim bounces = %d after the mailer's event, want 1: the mailer's tags name the sender", got)
+	}
+	if got := bounces("forger"); got != 1 {
+		t.Errorf("forger bounces = %d after the mailer's event, want it unchanged at 1", got)
+	}
+}
+
+// The caller class is the caller's, never the tag's: an SMTP app's Send
+// carrying the mailer's tags for itself is still an app_user send, which is
+// what the switch's reap needs to see. A Bounce adds nothing to the
+// caller-class counts, and neither does a send that resolves to no app.
+func TestCallerClassIgnoresForgedTags(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "docs", "bill@tito.io", now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	// docs is on the events' sending domain, so an unnamed send reaches it
+	// through the domain fallback (and is counted there, checked below):
+	// "adds nothing to the caller-class counts" is then a real claim.
+	if _, err := mail.PutDomain(ctx, fx.rel, release.OpsAccount, &mail.DomainRecord{
+		Domain: "lgc.li", Kind: mail.KindCustom, Apps: []string{"docs"},
+		Regions: map[string]*mail.RegionState{"eu-west-1": {
+			IdentityARN: "arn:aws:ses:eu-west-1:1:identity/lgc.li", Status: mail.StatusVerified,
+		}},
+		CreatedAt: now,
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+	day := now.UTC().Format("2006-01-02")
+	selfTags := map[string]string{"account": release.OpsAccount, "app": "docs", "sender": mail.SenderAppID}
+	send := func(caller, msg string, typ string) {
+		t.Helper()
+		ev := mail.Event{Type: typ, Domain: "lgc.li", MessageID: msg, At: now, SentAt: now, Caller: caller, Tags: selfTags}
+		fx.srv.recordAndEnforceMail(ctx, ev, "sns-"+msg)
+	}
+
+	send(mail.UserName(release.OpsAccount, "docs"), "m-app-user", mail.EventSend)
+	send(mail.UserName(release.OpsAccount, "docs"), "m-app-user-bounce", mail.EventBounce)
+	send("someone-else", "m-unnamed", mail.EventSend)
+	if c, err := fx.st.MailCounts(ctx, release.OpsAccount, "docs", "", day); err != nil || c.Sends != 2 {
+		t.Fatalf("docs sends = %+v, %v; want 2: the app user's and the unnamed one through the domain fallback", c, err)
+	}
+	got, err := fx.st.MailCallerSends(ctx, release.OpsAccount, "docs", day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[mail.CallerClassAppUser] != 1 {
+		t.Fatalf("caller sends = %v, want {app_user:1}: one app-user Send, classed by its caller whatever its tags say; a Bounce and an unnamed send add nothing", got)
+	}
+
+	send("carlos-mailer-eu-west-1", "m-mailer", mail.EventSend)
+	send(mail.StandaloneUserName(release.OpsAccount, "docs", "laptop"), "m-laptop", mail.EventSend)
+	got, err = fx.st.MailCallerSends(ctx, release.OpsAccount, "docs", day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]int64{mail.CallerClassAppUser: 1, mail.CallerClassMailer: 1, mail.CallerClassOther: 1}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("caller sends = %v, want %v", got, want)
+	}
+}
+
+// The SES door's domain fallback on the gated (claims-on) console: an event
+// that names no caller is charged to every app on its sending domain, under
+// each app's own SQL permit, and adds nothing to the caller-class counts.
+// The door's claim fixture now sends a named Send (to reach
+// mail_caller_sends), so this keeps the unnamed path covered on the gate.
+func TestClaimSESDoorDomainFallbackOnTheGate(t *testing.T) {
+	cx := newClaimCase(t)
+	cx.srv.snsVerify = func(snsEnvelope) error { return nil }
+	cx.emailProvisioned(t)
+	resp := sesPost(t, cx.consoleFixture, `{"Type":"Notification","TopicArn":"arn:aws:sns:eu-west-1:1:carlos-mail",`+
+		`"Message":"{\"eventType\":\"Delivery\",\"mail\":{\"source\":\"hello@`+claimMailDomain+`\",`+
+		`\"timestamp\":\"`+time.Now().UTC().Format(time.RFC3339)+`\",`+
+		`\"messageId\":\"claim-fallback-message\",\"destination\":[\"claim@example.com\"]},`+
+		`\"delivery\":{\"recipients\":[\"claim@example.com\"]}}",`+
+		`"SigningCertURL":"https://sns.eu-west-1.amazonaws.com/x.pem","Signature":"x"}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	ctx := context.Background()
+	day := time.Now().UTC().Format("2006-01-02")
+	c, err := cx.st.MailCounts(ctx, "bab", "titogo", "", day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Deliveries != 1 {
+		t.Fatalf("titogo deliveries = %d, want 1 through the domain fallback", c.Deliveries)
+	}
+	got, err := cx.st.MailCallerSends(ctx, "bab", "titogo", day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("an unnamed event wrote caller-class counts: %v", got)
+	}
+}
+
+// The caller-class count does not depend on the per-sender count: with
+// mail_sender_counts unwritable, a named Send is still recorded by class, so
+// the switch's reap cannot see "no app-user sends" because the other write
+// failed (Fable Task 2 P3-4).
+func TestCallerSendRecordedWhenTheSenderCountFails(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "docs", "bill@tito.io", now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.db.Exec(`DROP TABLE mail_sender_counts`); err != nil {
+		t.Fatal(err)
+	}
+	ev := mail.Event{Type: mail.EventSend, Domain: "lgc.li", MessageID: "m-1", At: now, SentAt: now,
+		Caller: mail.UserName(release.OpsAccount, "docs")}
+	fx.srv.recordAndEnforceMail(ctx, ev, "sns-1")
+	got, err := fx.st.MailCallerSends(ctx, release.OpsAccount, "docs", now.UTC().Format("2006-01-02"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[mail.CallerClassAppUser] != 1 {
+		t.Fatalf("caller sends = %v, want app_user:1 though the per-sender count failed", got)
+	}
+}
+
+// Task 6 review P3: a named Send whose caller class cannot be recorded is
+// kept as a gap, whether the write fails or the live check does (the
+// domain fallback records no class), and written as an unrecorded day
+// once a write succeeds.
+func TestCallerSendGapNoted(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+	day := now.UTC().Format("2006-01-02")
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "docs", "bill@tito.io", now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	exec := func(q string) {
+		t.Helper()
+		if _, err := fx.st.db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send := func(msg string) {
+		t.Helper()
+		ev := mail.Event{Type: mail.EventSend, Domain: "lgc.li", MessageID: msg, At: now, SentAt: now,
+			Caller: mail.UserName(release.OpsAccount, "docs")}
+		fx.srv.recordAndEnforceMail(ctx, ev, "sns-"+msg)
+	}
+
+	exec(`ALTER TABLE mail_caller_sends RENAME TO mail_caller_sends_away`)
+	send("m-write-fails")
+	exec(`ALTER TABLE mail_caller_sends_away RENAME TO mail_caller_sends`)
+	if !fx.srv.mailCallerGaps.pending(release.OpsAccount, "docs", day) {
+		t.Fatal("a Send whose class write failed left no gap")
+	}
+	send("m-next")
+	if fx.srv.mailCallerGaps.pending(release.OpsAccount, "docs", day) {
+		t.Fatal("the next successful write did not flush the gap")
+	}
+	got, err := fx.st.MailCallerSends(ctx, release.OpsAccount, "docs", day)
+	if err != nil || got[mail.CallerClassUnrecorded] != 1 || got[mail.CallerClassAppUser] != 1 {
+		t.Fatalf("caller sends = %v %v, want app_user:1 and unrecorded:1", got, err)
+	}
+
+	exec(`ALTER TABLE apps RENAME TO apps_away`)
+	send("m-live-fails")
+	exec(`ALTER TABLE apps_away RENAME TO apps`)
+	if !fx.srv.mailCallerGaps.pending(release.OpsAccount, "docs", day) {
+		t.Fatal("a Send that fell back to the domain left no gap")
 	}
 }

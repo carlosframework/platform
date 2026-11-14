@@ -60,8 +60,10 @@ func (s *Server) enforceAccountMail(ctx context.Context, acct string, now time.T
 	// back (Astra plans-4b finding 4).
 	paused := false
 	var errs []error
+	// A sender anything can send as, and that is not already paused: the
+	// pause is read through mail.EffectivePause (decision 8).
 	eligible := func(cur *mail.Sender) bool {
-		return cur.Provisioned != nil && cur.Provisioned.Active && !cur.PerInstance
+		return mail.CanSend(cur) && mail.EffectivePause(cur) == nil && !cur.PerInstance
 	}
 	for _, app := range apps {
 		senders, err := mail.ListSenders(ctx, s.cfg.Releases, acct, app)
@@ -70,7 +72,7 @@ func (s *Server) enforceAccountMail(ctx context.Context, acct string, now time.T
 			continue
 		}
 		for _, sn := range senders {
-			if sn.Provisioned == nil || !sn.Provisioned.Active {
+			if !mail.CanSend(sn) || mail.EffectivePause(sn) != nil {
 				continue
 			}
 			if sn.PerInstance {

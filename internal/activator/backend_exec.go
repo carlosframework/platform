@@ -34,6 +34,7 @@ import (
 	"github.com/carlosframework/platform/internal/instancekey"
 	"github.com/carlosframework/platform/internal/instanceupdates"
 	"github.com/carlosframework/platform/internal/lease"
+	"github.com/carlosframework/platform/internal/mailsubmit"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -221,6 +222,34 @@ type ExecBackend struct {
 	// UpdatesReader answers the control socket's read-only GET /updates
 	// (instance update settings spec §5.1); nil mounts nothing.
 	UpdatesReader func(host string) (instanceupdates.Report, error)
+	// Mail, when non-nil, mounts POST /v1/mail on every spawned instance's
+	// control socket (platform mail submission design §4, decision 1),
+	// under its own condition and never under Timers' or UpdatesReader's.
+	// The verb stamps each message with the socket's route and forwards it
+	// to the box-local mailer through this. Nil mounts nothing.
+	Mail mailsubmit.Forwarder
+	// MailSwitch reports whether an app is switched to the submit transport
+	// (the app sender's submission block, cached by the agent): on, off, or
+	// unknown when the agent cannot read it. It decides CARLOS_MAIL with the
+	// bind (agentOwnedVars); an unknown answer is decided by the instance's
+	// own environment, never read as off (MailUnknownSubmits). Nil is off
+	// for every app.
+	MailSwitch func(acct, app string) MailSwitchState
+	// mailUnknownLogged holds the hosts agentOwnedVars has logged as
+	// started with the switch unreadable, so each is logged once.
+	mailUnknownLogged sync.Map
+	// mailUnprovisionedLogged holds the hosts agentOwnedVars has logged as
+	// unable to submit for want of an instance record, so each is logged
+	// once.
+	mailUnprovisionedLogged sync.Map
+	// ManifestOf reads the staged manifest of one named version of a
+	// route's app (release.ReadStagedManifest), for the spawn-time check
+	// that a switched app runs a build declaring --mail submit
+	// (warnUndeclaredMailBuild). Nil skips the check.
+	ManifestOf func(rt registry.Route, version string) (*release.Manifest, error)
+	// mailUndeclaredLogged holds the (host, version) pairs that check has
+	// logged, so each is logged, and its event emitted, once.
+	mailUndeclaredLogged sync.Map
 	// LayoutFacts supplies the box facts the classification of §8.1 needs
 	// beyond the row: journals and peers. Zero value: never fenced, never
 	// conflict. Named apart from the Layout method (the Classifier
@@ -2543,18 +2572,7 @@ func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, soc
 		}
 		return env["CARLOS_ADMIN_TOKEN"], nil
 	}
-	var mount func(*http.ServeMux)
-	if b.Timers != nil || b.UpdatesReader != nil {
-		mount = func(mux *http.ServeMux) {
-			if b.Timers != nil {
-				schedule.MountGated(mux, rt.Host, b.Timers, tokenReader, time.Now, b.writeFence(rt.Host, n))
-			}
-			if b.UpdatesReader != nil {
-				instanceupdates.Mount(mux, rt.Host, tokenReader, b.UpdatesReader)
-			}
-		}
-	}
-	ctl, err := edge.ListenControl(controlSocket, rt, b.Cache, mount)
+	ctl, err := edge.ListenControl(controlSocket, rt, b.Cache, b.controlMount(rt, tokenReader, n))
 	if err != nil {
 		log.Printf("activator: control listener for %s: %v (continuing without it)", rt.Host, err)
 		ctl = nil
@@ -2651,6 +2669,11 @@ func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, soc
 		liveGate = func() error { return b.LiveExecGate(rt, id.Version) }
 	} else if exe == "" {
 		spawnVer, _ = b.LiveVersion(host)
+	}
+	if exe != "" {
+		b.warnUndeclaredMailBuild(rt, build)
+	} else {
+		b.warnUndeclaredMailBuild(rt, spawnVer)
 	}
 	// The page cache's launch inputs (inputs.go): computed once, here,
 	// from the env this spawn read (fileEnv, before any agent-owned
@@ -2756,11 +2779,37 @@ func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, soc
 	return p, spawnVer, nil
 }
 
+// controlMount is the one composer of a control socket's verbs, for both
+// bind sites: the flat spawn (spawnChildFrom) and the nested and rootfs
+// listener (listenControl), so the two cannot drift. The scheduled-work
+// verbs and GET /updates are mounted as before. POST /v1/mail is mounted
+// under its own condition, b.Mail != nil (platform mail submission design,
+// decision 1). Nil when there is nothing to mount.
+//
+// gen is the generation the listener serves (0 for the original
+// templates): its schedule writes go through that generation's write fence.
+func (b *ExecBackend) controlMount(rt registry.Route, tokenReader func() (string, error), gen uint64) func(*http.ServeMux) {
+	if b.Timers == nil && b.UpdatesReader == nil && b.Mail == nil {
+		return nil
+	}
+	return func(mux *http.ServeMux) {
+		if b.Timers != nil {
+			schedule.MountGated(mux, rt.Host, b.Timers, tokenReader, time.Now, b.writeFence(rt.Host, gen))
+		}
+		if b.UpdatesReader != nil {
+			instanceupdates.Mount(mux, rt.Host, tokenReader, b.UpdatesReader)
+		}
+		if b.Mail != nil {
+			mailsubmit.Mount(mux, rt, tokenReader, b.Mail, b.mailVerbSwitched)
+		}
+	}
+}
+
 // agentOwnedNames are the variables agentOwnedVars decides: it sets or
 // removes each of them on every launch, whatever the instance's files say.
 // moves.AgentOwnedVars is the same set (TestAgentOwnedVarsAreMovesBoxOwned
 // pins both against agentOwnedVars itself).
-var agentOwnedNames = []string{"CARLOS_CONTROL_SOCKET", "CARLOS_PURGE", "CARLOS_REGION", "CARLOS_HOST"}
+var agentOwnedNames = []string{"CARLOS_CONTROL_SOCKET", "CARLOS_PURGE", "CARLOS_REGION", "CARLOS_HOST", "CARLOS_MAIL"}
 
 // agentOwnedVars composes the child's agent-owned environment variables,
 // namely the control socket, the purge channel, and the region, on top of
@@ -2786,6 +2835,11 @@ func (b *ExecBackend) agentOwnedVars(rt registry.Route, control string, fileEnv 
 	} else {
 		childVars = withoutVars(childVars, "CARLOS_REGION")
 	}
+	if b.mailSubmits(rt, haveControl, fileEnv) {
+		childVars = withVar(childVars, "CARLOS_MAIL", "submit")
+	} else {
+		childVars = withoutVars(childVars, "CARLOS_MAIL")
+	}
 	// The hostname, always, from the row (discussion #256 item 2). An app
 	// used to learn it from its socket's file name, /run/carlos/<host>.sock,
 	// and the nested layout's app.sock names nothing; three instances
@@ -2795,13 +2849,66 @@ func (b *ExecBackend) agentOwnedVars(rt registry.Route, control string, fileEnv 
 	return storageVars(rt, withVar(childVars, "CARLOS_HOST", rt.Host))
 }
 
+// mailSubmits decides CARLOS_MAIL=submit (platform mail submission design,
+// decision 11). It follows the BIND, not the mailer's health: set when the
+// control socket bound (so POST /v1/mail exists), the verb is mounted, and
+// the app is switched. Mailer health is what 503 MAILER_UNAVAILABLE is for;
+// a probe here would leave an instance with no channel for its lifetime.
+//
+// The route must also be Provisioned (plan round 1 P2-2): a hand-made row
+// with no instance record is invisible to the switch's door, and the
+// mailer would refuse it ROUTE_NOT_ON_BOX on every send. Such a route of a
+// switched app is never told it can submit; with its SMTP variables gone
+// it has neither channel, and the app refuses at boot (decision 11's loud
+// failure, plan gap G10). That is logged here at error level, once per
+// host, with the remedy.
+//
+// A switch the agent cannot read (MailSwitchUnknown) is never read as off
+// (Fable's final review, P2-2, ruled 2026-11-14): fileEnv, the environment
+// the instance is about to start with, decides it (MailUnknownSubmits). A
+// bundle holding a <stem>_MAIL_FROM and no <P>_SMTP_HOST submits; any
+// other keeps the SMTP channel its bundle carries. That is logged once per
+// host.
+//
+// Everything else strips the variable, including a tenant-supplied one.
+func (b *ExecBackend) mailSubmits(rt registry.Route, haveControl bool, fileEnv map[string]string) bool {
+	if !haveControl || b.Mail == nil || b.MailSwitch == nil {
+		return false
+	}
+	acct := release.RouteAccount(rt)
+	switch b.MailSwitch(acct, rt.App) {
+	case MailSwitchOn:
+	case MailSwitchUnknown:
+		submit := MailUnknownSubmits(fileEnv)
+		if _, seen := b.mailUnknownLogged.LoadOrStore(rt.Host, true); !seen {
+			channel := "its bundle's SMTP settings, if it has any"
+			if submit {
+				channel = "submission (its bundle holds a From and no SMTP host)"
+			}
+			log.Printf("activator: the email submission switch of %s/%s could not be read; %s starts with %s", acct, rt.App, rt.Host, channel)
+		}
+		if !submit {
+			return false
+		}
+	default:
+		return false
+	}
+	if !rt.Provisioned {
+		if _, seen := b.mailUnprovisionedLogged.LoadOrStore(rt.Host, true); !seen {
+			log.Printf("activator: ERROR: route %s has no instance record, so it cannot submit mail for switched app %s/%s; give it a record (adoption) or switch submission off", rt.Host, acct, rt.App)
+		}
+		return false
+	}
+	return true
+}
+
 // seedVars is the seed's environment over fileEnv: the control-channel
 // variables stripped (a seed has no listener for either; see seedChild's
 // comment), and CARLOS_HOST set, since a seed initialising a host's
 // database is as entitled to know which host as the instance is. One
 // composer for both seed paths, as agentOwnedVars is for both run paths.
 func seedVars(fileEnv map[string]string, host string) map[string]string {
-	return withVar(withoutVars(fileEnv, "CARLOS_CONTROL_SOCKET", "CARLOS_PURGE"), "CARLOS_HOST", host)
+	return withVar(withoutVars(fileEnv, "CARLOS_CONTROL_SOCKET", "CARLOS_PURGE", "CARLOS_MAIL"), "CARLOS_HOST", host)
 }
 
 // normalizeSocketMode is the PLATFORM's 0660 on a spawned instance's socket
@@ -2930,6 +3037,11 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 	spawnVer := pinned
 	if spawnVer == "" {
 		spawnVer, _ = b.LiveVersion(rt.Host)
+	}
+	if exe != nil {
+		b.warnUndeclaredMailBuild(rt, exe.Version)
+	} else {
+		b.warnUndeclaredMailBuild(rt, spawnVer)
 	}
 	// The page cache's launch inputs (inputs.go), once, from this read's
 	// env and the build root is asked to bind: a staged or pinned exe's

@@ -259,6 +259,9 @@ func (w *MailProvisionerBoundary) EnsureIdentity(ctx context.Context, region str
 func (w *MailProvisionerBoundary) IdentityStatus(ctx context.Context, region string, domain string) (mail.Status, error) {
 	return w.raw.IdentityStatus(ctx, region, domain)
 }
+func (w *MailProvisionerBoundary) KeyState(ctx context.Context, user, keyID string) (mail.KeyState, error) {
+	return w.raw.KeyState(ctx, user, keyID)
+}
 func (w *MailProvisionerBoundary) DeleteIdentity(ctx context.Context, region string, domain string) error {
 	body, err := json.Marshal(map[string]any{"region": region, "domain": domain})
 	if err != nil {

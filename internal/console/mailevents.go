@@ -110,7 +110,13 @@ func mailNoticeKey(notice string, ev mail.Event, now time.Time) string {
 // case in mailAppTimeColumn and carryMailApp below. mail_counts is
 // deliberately not here: nothing writes it any more and
 // DropLegacyMailCounts removes it whole.
-var mailAppTables = []string{"mail_events", "mail_event_hooks", "mail_event_deliveries", "mail_sender_counts"}
+//
+// mail_caller_sends joins on the same terms as mail_sender_counts (a day
+// string, its own case in mailAppTimeColumn). It has to travel with a
+// rename or a move: the switch's reap asks it whether the app-level user
+// sent in the last seven days, and history left under the old name would
+// answer "no" for an app whose key is still in use.
+var mailAppTables = []string{"mail_events", "mail_event_hooks", "mail_event_deliveries", "mail_sender_counts", "mail_caller_sends"}
 
 // execer is what carryMailApp and forgetMailApp need from a transaction.
 type execer interface {
@@ -186,15 +192,16 @@ func forgetMailApp(ctx context.Context, tx execer, sqid, app string) error {
 }
 
 // mailAppTimeColumn is the column that says when a row came to be. Most are
-// unix seconds; mail_sender_counts keys on a UTC date string, which compares
-// correctly against another ISO date and against nothing else.
+// unix seconds; mail_sender_counts and mail_caller_sends key on a UTC date
+// string, which compares correctly against another ISO date and against
+// nothing else.
 func mailAppTimeColumn(table string) string {
 	switch table {
 	case "mail_events":
 		return "received_at"
 	case "mail_event_hooks":
 		return "set_at"
-	case "mail_sender_counts":
+	case "mail_sender_counts", "mail_caller_sends":
 		return "day"
 	}
 	return "created_at"

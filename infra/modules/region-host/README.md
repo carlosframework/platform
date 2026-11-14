@@ -164,6 +164,41 @@ Neither input configures the process alert destination. Set
 `CARLOS_ALERT_SNS_TOPIC_ARN` in the host configuration to send in-process
 alerts to the chosen topic.
 
+## The box-local mailer's IAM user
+
+Set `mailer` to create the IAM user the box-local mailer sends as, one per
+region: `carlos-mailer-<region>`, under the path `/carlos-mailer/`. Leave it
+null, the default, on every deployment that has not switched mail submission
+on: nothing is created.
+
+```hcl
+mailer = {
+  ses_region               = "eu-west-1"
+  ses_account_id           = "271376211898" # the account this module runs in
+  deployment_bucket_region = "eu-west-1"
+  # deployment_bucket_kms_key_arn = "..." # only for an SSE-KMS bucket
+}
+```
+
+The user's inline policy grants `ses:SendRawEmail` on `identity/*`,
+`configuration-set/carlos-*` and `tenant/carlos-*/*` in `ses_region`, and `s3:GetObject` on the
+sender, instance and domain records of the deployment bucket. Nothing else:
+no `s3:ListBucket`, no write, no IAM. With `deployment_bucket_kms_key_arn` set
+it adds `kms:Decrypt` on that key, through S3 in the bucket's region only.
+The host role gains nothing. In group mode the module also writes
+`CARLOS_MAIL_REGION` and `CARLOS_DEPLOYMENT_REGION` as region parameters, so
+group boxes get them in `host.env`; fixed boxes need them in their
+operator-written `host.env`. `ses_account_id` must be the account the module
+runs in, and the plan refuses otherwise.
+
+The module creates **no access key**, and must never: the key would sit in
+tofu state. The operator creates it and arms each box by hand, and no other
+user or role in the account may be named `carlos-mailer-*`. Both are in
+`docs/mailer-runbook.md` in the platform repository. `mailer_user_name` is
+the user to create the key for. Its tests (`tests/mailer*.tftest.hcl`) need
+Terraform 1.14: OpenTofu 1.12.3 refuses the keyed `override_data` targets
+this directory's other tests use.
+
 ## Attended group maintenance
 
 Group mode installs and starts `amazon-ssm-agent` before CARLOS bootstrap.

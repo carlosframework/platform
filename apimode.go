@@ -90,6 +90,9 @@ type apiSession struct {
 	// reason: ship has many callers and only those two take the flag.
 	shipSwap      string
 	shipStateless bool
+	// shipMail is the release's mail declaration for ship (--mail), set by
+	// runShip and carried exactly as shipSwap is. "" sends no mail key.
+	shipMail string
 	// shipAssets is the release's asset folders for ship (--assets), set by
 	// runShip, carried exactly as shipSwap is. nil sends no assets key.
 	shipAssets []string
@@ -5109,7 +5112,8 @@ func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, la
 			Swap          string          `json:"swap,omitempty"`
 			Stateless     bool            `json:"stateless,omitempty"`
 			Assets        *release.Assets `json:"assets,omitempty"`
-		}{version, kind, label, notes, message, capsRaw, programChange, s.shipSwap, s.shipStateless, shipAssetsBlock(s.shipAssets)})
+			Mail          string          `json:"mail,omitempty"`
+		}{version, kind, label, notes, message, capsRaw, programChange, s.shipSwap, s.shipStateless, shipAssetsBlock(s.shipAssets), s.shipMail})
 		if err != nil {
 			return err
 		}
@@ -5140,6 +5144,9 @@ func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, la
 			return apiShipResult{}, err
 		}
 		if err := checkStatelessEcho(s.shipStateless, body); err != nil {
+			return apiShipResult{}, err
+		}
+		if err := checkMailEcho(s.shipMail, body); err != nil {
 			return apiShipResult{}, err
 		}
 		if err := checkSwapEcho(s.shipSwap, body); err != nil {

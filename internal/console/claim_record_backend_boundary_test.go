@@ -27,7 +27,7 @@ func TestEveryBackendMutationTraversesBoundary(t *testing.T) {
 	}{
 		{provisioner, reflect.TypeFor[objstore.Provisioner](), nil},
 		{scanner, reflect.TypeFor[objstore.Scanner](), []string{"Capacity", "Enforcement", "Provenance", "Status", "Verdict"}},
-		{email, reflect.TypeFor[mail.Provisioner](), []string{"IdentityStatus"}},
+		{email, reflect.TypeFor[mail.Provisioner](), []string{"IdentityStatus", "KeyState"}},
 		{dns, reflect.TypeFor[dnsrec.Writer](), nil},
 	}
 	for _, c := range cases {

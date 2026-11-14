@@ -452,9 +452,16 @@ var copyInventory = map[string]map[string]int{
 		// none: the stateless-replica deploy worker's in-memory queue, the
 		// record as noted (Note) and as taken off the queue (Pass); it
 		// writes no record.
-		"(*internal/host.replicaDeployWorker).Note":                       1,
-		"(*internal/host.replicaDeployWorker).Pass":                       1,
-		"(*internal/console.ClaimPlacementCoordinator).Resume":            2,
+		"(*internal/host.replicaDeployWorker).Note":            1,
+		"(*internal/host.replicaDeployWorker).Pass":            1,
+		"(*internal/console.ClaimPlacementCoordinator).Resume": 2,
+		// none: the mailer_unarmed alert decodes a switched app's instance
+		// records for their hosts (platform mail submission Task 6); it
+		// writes nothing.
+		"(*internal/console.engineReads).switchedRecordHosts": 1,
+		// none: the serving judgement (ruled 2026-11-14) reads the two
+		// records of an update-settings change it judges; it writes nothing.
+		"(*internal/console.Server).judgeServing":                         2,
 		"(*internal/console.Server).migrationFinishLocked":                1,
 		"(*internal/console.Server).movesRecovery":                        1,
 		"(*internal/console.Server).restoreProof":                         1,

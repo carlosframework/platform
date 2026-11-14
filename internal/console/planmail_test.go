@@ -251,3 +251,22 @@ func TestAccountMailContinuesPastABrokenApp(t *testing.T) {
 		t.Fatal("an unreadable app stopped the others pausing")
 	}
 }
+
+// The pause direction of TestPlanResumeRereadsTheSender: the plan pause
+// lists the senders first, and a manual pause taken after the listing must
+// not be rewritten as a plan pause, which would lift at the day roll.
+func TestPlanPauseRereadsTheSender(t *testing.T) {
+	fx := planMailFixture(t)
+	sends(t, fx, "blog", 60, planMailNow)
+	sends(t, fx, "shop", 40, planMailNow)
+	manualPauseBetween(t, fx, "blog", planMailNow)
+	if _, err := fx.srv.enforceAccountMail(context.Background(), release.OpsAccount, planMailNow); err != nil {
+		t.Fatal(err)
+	}
+	if p := senderState(t, fx, "blog"); p.Active || p.PauseKind != "" {
+		t.Fatalf("blog = active %v kind %q, want the manual pause kept", p.Active, p.PauseKind)
+	}
+	if p := senderState(t, fx, "shop"); p.Active || p.PauseKind != mail.PauseKindPlan {
+		t.Fatalf("shop = active %v kind %q, want paused for the plan", p.Active, p.PauseKind)
+	}
+}

@@ -105,7 +105,7 @@ BindReadOnlyPaths=/opt/carlos/carlos
 # connect from inside any instance's namespace is impossible outright,
 # not merely refused by the peer check on the far end (final review,
 # plan 2, item 3).
-InaccessiblePaths=/etc/carlos /run/carlos-control
+InaccessiblePaths=/etc/carlos /run/carlos-control -/run/carlos-mailer -/etc/carlos-mailer
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

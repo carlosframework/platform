@@ -1,0 +1,20 @@
+# The box-local mailer's socket (platform mail submission design §5). In
+# /run/carlos-mailer, a root-owned directory beside /run/carlos, never under
+# it, and hidden from every instance template by InaccessiblePaths, as
+# /run/carlos-control is. Owned by carlos so the agent can connect; the
+# mailer authenticates the peer process itself (decision 3: uid carlos AND
+# carlos-edge.service's MainPID), so a flat exec child of the agent, which
+# shares the uid, is still refused.
+#
+# Started by carlos-mailer-arm.path once the key exists. The condition keeps
+# a hand-run start on an unarmed box from listening.
+[Unit]
+Description=carlos mailer socket (agent to box-local mailer)
+ConditionPathExists=/etc/carlos-mailer/keys
+
+[Socket]
+ListenStream=/run/carlos-mailer/mailer.sock
+SocketUser=carlos
+SocketGroup=carlos
+SocketMode=0600
+Accept=no

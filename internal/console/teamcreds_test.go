@@ -394,7 +394,8 @@ func TestApplyCallersAreTheKnownWalks(t *testing.T) {
 	// disposition under §3a.
 	want := map[string]string{
 		"internal/mail/walk.go":             "ApplyEnvironment", // writeSMTPEnvIn: the SMTP five, per owned environment
-		"internal/mail/walk_environment.go": "ApplyEnvironment", // unsetSMTPEnvIn: the five taken back out on reap
+		"internal/mail/walk_environment.go": "ApplyEnvironment", // unsetSMTPEnvIn: the five and <stem>_MAIL_FROM taken back out on reap
+		"internal/mail/submission.go":       "ApplyEnvironment", // DeliverMailFromIn, SwitchOn, SwitchOff: <stem>_MAIL_FROM in place of the five (default bundle and owned environments)
 		"internal/objstore/walk.go":         "ApplyEnvironment", // writeEnv/unsetDelivered: per-environment store coordinates
 	}
 	for file, calls := range callers {

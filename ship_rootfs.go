@@ -87,7 +87,7 @@ var shipRootfsOnlyFlags = []string{"check", "hibernate", "jit", "processes"}
 // shipRootfsExcludedFlags are ship's binary and static flags, which a
 // rootfs release has no use for, in the order their refusal names them
 // (RFS-1-C35).
-var shipRootfsExcludedFlags = []string{"kind", "target", "capabilities", "program-change"}
+var shipRootfsExcludedFlags = []string{"kind", "target", "capabilities", "program-change", "mail"}
 
 // shipCheckExcludedFlags are the flags only a ship uses, which --check
 // refuses rather than ignores (RFS-1-C89): a check ships nothing, and a flag

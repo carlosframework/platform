@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/mail"
+	"github.com/carlosframework/platform/internal/mailwire"
 )
 
 // MailCounts is one app's activity for one UTC day.
@@ -72,7 +73,9 @@ func TierCap(tier string) int {
 	case "starter":
 		return 1000
 	default:
-		return 50
+		// The mailer caps a grant with no DailyCap at the same number
+		// (platform mail submission plan, Task 5): one constant.
+		return mailwire.DefaultDailyCap
 	}
 }
 
@@ -125,6 +128,48 @@ ON CONFLICT(account, app, sender, day) DO UPDATE SET %s = %s + 1`, col, col, col
 	})
 }
 
+// RecordMailCallerSend counts one Send event for (acct, app, day) under its
+// caller class (mail.CallerClass). The class is computed by the caller of
+// this function from the event's caller identity alone; this store method
+// takes it as given and validates only that it is one of the three.
+func (s *Store) RecordMailCallerSend(ctx context.Context, acct, app, day, class string) error {
+	switch class {
+	case mail.CallerClassMailer, mail.CallerClassAppUser, mail.CallerClassOther, mail.CallerClassUnrecorded:
+	default:
+		return fmt.Errorf("console: unknown mail caller class %q", class)
+	}
+	// A write of acct/app's row alone, under that app's permit
+	// (claim_mail_sql.go), like RecordMailEvent.
+	return s.withMailAppSQL(ctx, acct, app, "sql.RecordMailCallerSend", func(v *Store) error {
+		_, err := v.db.ExecContext(ctx, `INSERT INTO mail_caller_sends (account, app, day, class, sends)
+VALUES (?, ?, ?, ?, 1)
+ON CONFLICT(account, app, day, class) DO UPDATE SET sends = sends + 1`, acct, app, day, class)
+		return err
+	})
+}
+
+// MailCallerSends sums an app's Send events by caller class over every UTC
+// day on or after sinceDay (a YYYY-MM-DD string, compared as one). A class
+// with no sends is absent from the map, and a quiet app is an empty map.
+func (s *Store) MailCallerSends(ctx context.Context, acct, app, sinceDay string) (map[string]int64, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT class, COALESCE(SUM(sends), 0) FROM mail_caller_sends
+WHERE account = ? AND app = ? AND day >= ? GROUP BY class`, acct, app, sinceDay)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var class string
+		var n int64
+		if err := rows.Scan(&class, &n); err != nil {
+			return nil, err
+		}
+		out[class] = n
+	}
+	return out, rows.Err()
+}
+
 // MailCounts returns one sender's counts for one UTC day. An EMPTY sender
 // reads every sender the app has, which is what the status reply's
 // unchanged top-level figures mean and what a roll-up of an app in
@@ -162,44 +207,42 @@ FROM mail_sender_counts WHERE account = ? AND app = ? AND day = ?`
 // Both callers share this one function so they can never drift.
 //
 // Fail-safe by construction, matching "RATE AND MANUAL PAUSES NEVER
-// AUTO-RESUME" below: resumes ONLY when sn is currently paused (Active ==
-// false), the pause is a CAP pause on a sender that is not PerInstance
-// (PauseKind == mail.PauseKindCap — a RATE pause, a PER-INSTANCE pause or a
-// kind-less manual/pre-existing pause, PauseKind == "", all fall through
-// untouched), and the pause was applied on a UTC day STRICTLY EARLIER than
-// now — same-day resumes would make the cap meaningless.
+// AUTO-RESUME" below: resumes ONLY when sn is currently paused, the pause
+// lifts at the day roll (a CAP or a PLAN pause, mailwire.Pause's
+// LiftsAtDayRoll — a RATE pause, a PER-INSTANCE pause or a kind-less
+// manual/pre-existing pause all fall through untouched) on a sender that is
+// not PerInstance, and the pause was applied on a UTC day STRICTLY EARLIER
+// than now — same-day resumes would make the cap meaningless. The pause is
+// read through mail.EffectivePause (platform mail submission decision 8), so
+// a record carrying it in its Pause field and a record from before that
+// field, carrying it in Provisioned, read the same.
 //
 // Returns the freshly re-read sender when it resumes (sn's SetSenderPaused
-// write moves Active, PauseKind and At, so callers must not patch the
-// in-memory copy by hand) and whether a resume happened; sn is passed
-// straight back, and resumed is false, in every other case, including
-// sn == nil or sn.Provisioned == nil.
+// write moves the pause, so callers must not patch the in-memory copy by
+// hand) and whether a resume happened; sn is passed straight back, and
+// resumed is false, in every other case, including sn == nil or a sender
+// that is not paused.
 func (s *Server) resumeStaleCapPause(ctx context.Context, acct, app, sender string, sn *mail.Sender, now time.Time) (*mail.Sender, bool, error) {
-	if sn == nil || sn.Provisioned == nil || sn.Provisioned.Active {
-		return sn, false, nil
-	}
+	today := now.UTC().Format("2006-01-02")
+	// stale is the whole condition, asked first of sn and then again of the
+	// sender as read inside the mutation: sn may be a stale listing, and a
+	// pause taken since (manual, rate) must stay (Astra plans-4b finding 2).
+	//
 	// A RATE pause, a MANUAL pause and a PER-INSTANCE pause all fall through
 	// untouched. The first two never auto-resume by design; the third must
 	// not, because resuming reactivates every key including the standalones
 	// and the app credential every instance still holds.
-	if (sn.Provisioned.PauseKind != mail.PauseKindCap && sn.Provisioned.PauseKind != mail.PauseKindPlan) || sn.PerInstance {
+	stale := func(cur *mail.Sender) bool {
+		pz := mail.EffectivePause(cur)
+		// A pause dated earlier TODAY (or a clock oddity puts it in the
+		// future) is not a day roll yet.
+		return pz != nil && pz.LiftsAtDayRoll() && !cur.PerInstance &&
+			pz.At.UTC().Format("2006-01-02") < today
+	}
+	if sn == nil || !stale(sn) {
 		return sn, false, nil
 	}
-	pausedDay := sn.Provisioned.At.UTC().Format("2006-01-02")
-	today := now.UTC().Format("2006-01-02")
-	if pausedDay >= today {
-		// Paused earlier TODAY (or a clock oddity puts the pause in the
-		// future) — not a day roll yet.
-		return sn, false, nil
-	}
-	// Asked again of the sender as read inside the mutation: sn may be a
-	// stale listing, and a pause taken since (manual, rate) must stay
-	// (Astra plans-4b finding 2).
-	stillStale := func(cur *mail.Sender) bool {
-		return cur.Provisioned != nil && !cur.Provisioned.Active && !cur.PerInstance &&
-			(cur.Provisioned.PauseKind == mail.PauseKindCap || cur.Provisioned.PauseKind == mail.PauseKindPlan) &&
-			cur.Provisioned.At.UTC().Format("2006-01-02") < today
-	}
+	stillStale := stale
 	if _, err := mail.SetSenderPausedIf(ctx, s.claimMailStore(), s.cfg.MailProvisioner, acct, app, sender, false, "", now, stillStale); err != nil {
 		if errors.Is(err, mail.ErrNotEligible) {
 			return sn, false, nil
@@ -248,10 +291,11 @@ func (s *Server) enforceMailLimits(ctx context.Context, acct, app, sender string
 	if err != nil {
 		return false, "", err
 	}
-	if sn == nil || sn.Provisioned == nil {
+	// Nothing can send as this sender: no credential and no switched app.
+	if !mail.CanSend(sn) {
 		return false, "", nil
 	}
-	if !sn.Provisioned.Active {
+	if mail.EffectivePause(sn) != nil {
 		fresh, resumed, err := s.resumeStaleCapPause(ctx, acct, app, sender, sn, now)
 		if err != nil {
 			return false, "", err
@@ -260,11 +304,10 @@ func (s *Server) enforceMailLimits(ctx context.Context, acct, app, sender string
 			return false, "", nil
 		}
 		// Re-read via resumeStaleCapPause: SetSenderPaused just wrote a
-		// fresh sender (Active, PauseKind and At all moved), and everything
-		// below reads sn fresh rather than patching the in-memory copy by
-		// hand.
+		// fresh sender (the pause moved), and everything below reads sn
+		// fresh rather than patching the in-memory copy by hand.
 		sn = fresh
-		if sn == nil || sn.Provisioned == nil || !sn.Provisioned.Active {
+		if !mail.CanSend(sn) || mail.EffectivePause(sn) != nil {
 			return false, "", nil
 		}
 	}
@@ -302,7 +345,17 @@ func (s *Server) enforceMailLimits(ctx context.Context, acct, app, sender string
 		return false, "", nil
 	}
 
-	if _, err := mail.SetSenderPaused(ctx, s.claimMailStore(), s.cfg.MailProvisioner, acct, app, sender, true, kind, now); err != nil {
+	// Asked again of the sender as read inside the mutation: the read above
+	// may be stale, and a pause taken since (a manual one, say) must not be
+	// rewritten as this automatic one, whose kind could lift it at the day
+	// roll. The same rule as the plan pause (planmail.go).
+	stillUnpaused := func(cur *mail.Sender) bool {
+		return mail.CanSend(cur) && mail.EffectivePause(cur) == nil
+	}
+	if _, err := mail.SetSenderPausedIf(ctx, s.claimMailStore(), s.cfg.MailProvisioner, acct, app, sender, true, kind, now, stillUnpaused); err != nil {
+		if errors.Is(err, mail.ErrNotEligible) {
+			return false, "", nil
+		}
 		return false, "", err
 	}
 	// Audit AFTER the write it announces, and never before — a pause the

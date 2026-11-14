@@ -62,7 +62,7 @@ import (
 	"github.com/carlosframework/platform/internal/clireg"
 )
 
-const emailUsage = `usage: carlos email <enable|domains|status|test|credentials|rotate|pause|resume> [flags]
+const emailUsage = `usage: carlos email <enable|domains|status|test|credentials|submission|rotate|pause|resume> [flags]
 
   enable --app <a> [--env-prefix <PREFIX>] [--from <addr>] [--domain <d>] [--timeout <dur>]
                           declare, ensure a sending domain, wait for it to
@@ -126,6 +126,9 @@ const emailUsage = `usage: carlos email <enable|domains|status|test|credentials|
   credentials revoke --app <a> --name <n>
                           delete one standalone credential and its own IAM
                           principal.
+  submission on|off --app <a>
+                          send through the box, with no SMTP credential in
+                          the app (on), or deliver the credential again (off).
   rotate --app <a> [--finish]
                           mint a fresh delivered credential, leaving the old
                           one live until --finish deletes it.
@@ -190,6 +193,15 @@ func emailCommand() *clireg.Node {
 				},
 				Fallback: usage,
 			},
+			{
+				Name:     "submission",
+				Audience: cust,
+				Children: []*clireg.Node{
+					raw("on", cust, func(args []string) { runEmailSubmission(args, true) }),
+					raw("off", cust, func(args []string) { runEmailSubmission(args, false) }),
+				},
+				Fallback: usage,
+			},
 			raw("rotate", cust, runEmailRotate),
 			raw("pause", op, func(args []string) { runEmailPause(args, true) }),
 			raw("resume", op, func(args []string) { runEmailPause(args, false) }),
@@ -249,6 +261,16 @@ type apiEmailProvisioned struct {
 	At        time.Time `json:"at"`
 }
 
+// apiEmailPause is a sender's pause in the status reply (platform mail
+// submission decision 8): the console's reading of the sender record's
+// pause, whichever shape the record carries it in. Absent when the sender
+// is not paused, and always absent from an older console, which says the
+// same through "active" and provisioned.pause_kind.
+type apiEmailPause struct {
+	Kind string    `json:"kind,omitempty"`
+	At   time.Time `json:"at"`
+}
+
 type apiEmailStandalone struct {
 	Name    string    `json:"name"`
 	IAMUser string    `json:"iam_user"`
@@ -295,6 +317,7 @@ type apiEmailSender struct {
 	Address   string         `json:"address,omitempty"`
 	Active    bool           `json:"active"`
 	PauseKind string         `json:"pause_kind,omitempty"`
+	Pause     *apiEmailPause `json:"pause,omitempty"`
 	DailyCap  int            `json:"daily_cap"`
 	KeyID     string         `json:"key_id,omitempty"`
 	Counts    apiEmailCounts `json:"counts"`
@@ -314,6 +337,7 @@ type apiEmailReply struct {
 	MissingVars   []string             `json:"missing_vars"`
 	DailyCap      int                  `json:"daily_cap"`
 	Active        bool                 `json:"active"`
+	Pause         *apiEmailPause       `json:"pause,omitempty"`
 	Counts        apiEmailCounts       `json:"counts"`
 	Senders       []apiEmailSender     `json:"senders"`
 	// DefaultHost is this app's own host — <app>.<sqid>.<platform-suffix> —
@@ -322,6 +346,135 @@ type apiEmailReply struct {
 	// CARLOS_MAIL_PLATFORM_SUFFIX). Empty when this deployment has no
 	// platform suffix configured.
 	DefaultHost string `json:"default_host,omitempty"`
+	// Submission is the switch to sending through the box (platform mail
+	// submission, Task 6), absent from a console before it and for an app
+	// never switched.
+	Submission *apiEmailSubmission `json:"submission,omitempty"`
+}
+
+type apiEmailSubmission struct {
+	On              bool       `json:"on"`
+	At              time.Time  `json:"at"`
+	By              string     `json:"by,omitempty"`
+	AppUserReapedAt *time.Time `json:"app_user_reaped_at,omitempty"`
+	UnarmedBoxes    []string   `json:"unarmed_boxes,omitempty"`
+	BoxesUnknown    bool       `json:"boxes_unknown,omitempty"`
+}
+
+// apiSubmissionReply is the switch door's answer.
+type apiSubmissionReply struct {
+	App              string `json:"app"`
+	On               bool   `json:"on"`
+	RestartRequested bool   `json:"restart_requested"`
+	Warning          string `json:"warning,omitempty"`
+}
+
+func (s *apiSession) emailSubmission(ctx context.Context, a apiAcct, app string, on bool) (apiSubmissionReply, error) {
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/email/submission"), struct {
+		On bool `json:"on"`
+	}{on})
+	if err != nil {
+		return apiSubmissionReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiSubmissionReply{}, mailAPIError(status, body)
+	}
+	var out apiSubmissionReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiSubmissionReply{}, fmt.Errorf("email submission: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// The switch's words (draft PMS-C20..; docs/superpowers/plans/platform-mail-submission-copy.json).
+const (
+	submissionOnLine       = "Email submission is on for %s."
+	submissionOnDetail     = "Its instances send through each server's mailer, with no SMTP credential, once they restart. Its app-level SMTP key stays valid for a week, until the reap."
+	submissionOnOutage     = "A route with no instance record can't send mail now, and its app will refuse to start. Check carlos instances --app %s."
+	submissionOffLine      = "Email submission is off for %s."
+	submissionOffDetail    = "Its SMTP credential is delivered again; its instances use it once they restart."
+	submissionRestarting   = "Its instances are restarting now."
+	submissionStatusOn     = "  submission: on since %s, by %s (%s)"
+	submissionStatusOff    = "  submission: off since %s"
+	submissionAppUserKept  = "app-level SMTP user kept until the reap: a week after the switch, once a send has gone through the mailer and no SMTP send has been seen for a week"
+	submissionAppUserGone  = "app-level SMTP user removed %s"
+	submissionUnarmedBoxes = "    mailer not armed on %s: mail from this app fails there until it is"
+	submissionBoxesUnknown = "    couldn't read the servers' reports to check their mailers"
+	// The sending line of a switched app (Fable P2-6): mail goes through
+	// each server's mailer, under the app sender's pause.
+	submissionSendingActive = "  sending: %s, through each server's mailer"
+	submissionSendingPaused = "  sending: PAUSED — each server's mailer is refusing this app's mail right now"
+)
+
+// runEmailSubmission is `carlos email submission on|off`.
+func runEmailSubmission(args []string, on bool) {
+	verb := "off"
+	if on {
+		verb = "on"
+	}
+	fs := flag.NewFlagSet("email submission "+verb, flag.ExitOnError)
+	app := appFlag(fs, "app to switch")
+	acctRaw, acctIDRaw, _ := accountFlags(fs)
+	consoleFlag := consoleOption(fs, "console origin to switch through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
+	fs.Parse(args)
+	name := strings.TrimSpace(*app)
+	usage := "usage: carlos email submission " + verb + " --app <a> [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
+	if name != "" {
+		if err := validAppName(name); err != nil {
+			log.Fatalf("email submission %s: %v", verb, err)
+		}
+	}
+	sess := requireMailAPISession(*consoleFlag)
+	printUsing(stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	name = resolvedApp(sess, acct, name, usage)
+	res, err := sess.emailSubmission(context.Background(), acct, name, on)
+	if err != nil {
+		log.Fatalf("email submission %s: %v", verb, err)
+	}
+	printEmailSubmission(stdout, res)
+}
+
+func printEmailSubmission(w io.Writer, res apiSubmissionReply) {
+	if res.On {
+		fmt.Fprintf(w, submissionOnLine+"\n", res.App)
+		fmt.Fprintln(w, submissionOnDetail)
+		warnf(w, submissionOnOutage, res.App)
+	} else {
+		fmt.Fprintf(w, submissionOffLine+"\n", res.App)
+		fmt.Fprintln(w, submissionOffDetail)
+	}
+	// The restart is claimed only when the console requested it (Fable
+	// P2-4); otherwise its warning says why not.
+	if res.RestartRequested {
+		fmt.Fprintln(w, submissionRestarting)
+	}
+	if res.Warning != "" {
+		warnf(w, "%s", res.Warning)
+	}
+}
+
+// printSubmissionStatus is the status view's submission line.
+func printSubmissionStatus(w io.Writer, sub *apiEmailSubmission) {
+	if sub == nil {
+		return
+	}
+	if !sub.On {
+		fmt.Fprintf(w, submissionStatusOff+"\n", sub.At.Format(time.RFC3339))
+		return
+	}
+	user := submissionAppUserKept
+	if sub.AppUserReapedAt != nil {
+		user = fmt.Sprintf(submissionAppUserGone, sub.AppUserReapedAt.Format(time.RFC3339))
+	}
+	fmt.Fprintf(w, submissionStatusOn+"\n", sub.At.Format(time.RFC3339), sub.By, user)
+	if len(sub.UnarmedBoxes) > 0 {
+		warnf(w, submissionUnarmedBoxes, strings.Join(sub.UnarmedBoxes, ", "))
+	}
+	if sub.BoxesUnknown {
+		mutedf(w, "%s", submissionBoxesUnknown)
+	}
 }
 
 type apiDNSRecord struct {
@@ -1318,6 +1471,7 @@ func printEmailStatus(w io.Writer, res apiEmailReply) {
 	} else {
 		mutedf(w, "  not declared — carlos email enable --app %s", res.App)
 	}
+	printSubmissionStatus(w, res.Submission)
 
 	if len(res.Domains) == 0 {
 		mutedf(w, "  no sending domains yet — carlos email domains add --app %s <domain>", res.App)
@@ -1370,11 +1524,34 @@ func printEmailStatus(w io.Writer, res apiEmailReply) {
 		}
 	}
 
-	if res.Provisioned != nil {
-		if res.Active {
-			fmt.Fprintf(w, "  sending: %s (key %s)\n", c.ok("active"), res.Provisioned.KeyID)
+	// A switched app sends through each server's mailer, whatever its
+	// app-level user (kept the overlap week, then reaped): its state and
+	// pause come from the sender's pause block alone, never "active",
+	// which reads a reaped user as paused (Fable P2-6).
+	switched := res.Submission != nil && res.Submission.On
+	if res.Provisioned != nil || switched {
+		var paused bool
+		var kind string
+		if switched {
+			paused = res.Pause != nil
+			if paused {
+				kind = res.Pause.Kind
+			}
 		} else {
-			warnf(w, "  sending: PAUSED — SMTP auth is failing for this app right now")
+			paused, kind = emailPauseOf(res.Pause, res.Active, res.Provisioned.PauseKind)
+		}
+		switch {
+		case !paused && switched:
+			fmt.Fprintf(w, submissionSendingActive+"\n", c.ok("active"))
+		case !paused:
+			fmt.Fprintf(w, "  sending: %s (key %s)\n", c.ok("active"), res.Provisioned.KeyID)
+		}
+		if paused {
+			if switched {
+				warnf(w, "%s", submissionSendingPaused)
+			} else {
+				warnf(w, "  sending: PAUSED — SMTP auth is failing for this app right now")
+			}
 			// The record does not carry a causal reason beyond PauseKind
 			// (mail.Provisioned has no free-text Reason field) — the
 			// honest thing to print is the evidence a member CAN see
@@ -1395,7 +1572,7 @@ func printEmailStatus(w io.Writer, res apiEmailReply) {
 			// RATE pause, or a manual pause this reply carries no kind
 			// for, does not clear on its own and genuinely needs an
 			// operator.
-			switch res.Provisioned.PauseKind {
+			switch kind {
 			case "cap":
 				mutedf(w, "    daily cap reached — this clears at the next UTC day roll; running `carlos email status` after that will clear it")
 			case "rate":
@@ -1427,10 +1604,10 @@ func printEmailStatus(w io.Writer, res apiEmailReply) {
 				what = sn.Address
 			}
 			state := c.ok("active")
-			if !sn.Active {
+			if paused, kind := emailPauseOf(sn.Pause, sn.Active, sn.PauseKind); paused {
 				state = "paused"
-				if sn.PauseKind != "" {
-					state += " (" + sn.PauseKind + ")"
+				if kind != "" {
+					state += " (" + kind + ")"
 				}
 			}
 			fmt.Fprintf(w, "    %s %s: %s, %d/%d sends, %d bounces, %d complaints\n",
@@ -1444,6 +1621,21 @@ func printEmailStatus(w io.Writer, res apiEmailReply) {
 	if len(res.Standalone) > 0 {
 		fmt.Fprintf(w, "  standalone credentials: %s\n", standaloneNames(res.Standalone))
 	}
+}
+
+// emailPauseOf reads a sender's pause from the status reply: the reply's
+// pause block when it has one, else the older fields, "active" and the
+// pause kind, which an older console sends alone. A newer console sends the
+// pause block whenever the sender is paused, and the older fields agree
+// with it.
+func emailPauseOf(p *apiEmailPause, active bool, legacyKind string) (paused bool, kind string) {
+	if p != nil {
+		return true, p.Kind
+	}
+	if !active {
+		return true, legacyKind
+	}
+	return false, ""
 }
 
 func standaloneNames(sa []apiEmailStandalone) string {

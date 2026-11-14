@@ -78,6 +78,14 @@ type Manifest struct {
 	// than this field re-marshalled its copies without it.
 	Swap      string `json:"swap,omitempty"`
 	Stateless bool   `json:"stateless,omitempty"`
+	// Mail is the build's mail transport declaration (platform mail
+	// submission, decision 10): MailSubmit says this build sends through the
+	// agent's submission verb when CARLOS_MAIL=submit is set. Set by `carlos
+	// ship --mail submit`, because the apps have no manifest file to hold it.
+	// ADDITIVE to schema 1 like Label: absent from every manifest written
+	// before it, parsed as "", omitted from marshal when empty, ignored by old
+	// binaries. ValidateMail runs on ship and on every read.
+	Mail string `json:"mail,omitempty"`
 	// Artifacts is keyed "linux-arm64" etc for binaries, or "site" for a
 	// static tree tar.
 	Artifacts map[string]Artifact `json:"artifacts"`
@@ -407,6 +415,18 @@ func validArtifactFile(f string) bool {
 	return f != "" && f != "." && f != ".." && len(f) <= 128 && fileRe.MatchString(f)
 }
 
+// MailSubmit is the one mail transport a build can declare (Manifest.Mail).
+const MailSubmit = "submit"
+
+// ValidateMail accepts the additive mail declaration: empty (undeclared) or
+// MailSubmit. It is one gate for ship and for every manifest read.
+func ValidateMail(mail string) error {
+	if mail == "" || mail == MailSubmit {
+		return nil
+	}
+	return fmt.Errorf("invalid mail %q (the one value is %q)", mail, MailSubmit)
+}
+
 // validateManifest rejects a manifest that parsed but can't be acted on.
 func validateManifest(m *Manifest) error {
 	if m.Schema != 1 {
@@ -424,6 +444,9 @@ func validateManifest(m *Manifest) error {
 		return fmt.Errorf("invalid kind %q (binary | static | rootfs)", m.Kind)
 	}
 	if err := ValidateStateless(m); err != nil {
+		return err
+	}
+	if err := ValidateMail(m.Mail); err != nil {
 		return err
 	}
 	if err := validateRootfsShape(m); err != nil {

@@ -745,7 +745,7 @@ func claimWriterInventory(s *Server) map[string]bool {
 	}{
 		{"objstore.Provisioner", reflect.TypeFor[objstore.Provisioner](), nil},
 		{"objstore.Scanner", reflect.TypeFor[objstore.Scanner](), []string{"Capacity", "Enforcement", "Provenance", "Status", "Verdict"}},
-		{"mail.Provisioner", reflect.TypeFor[mail.Provisioner](), []string{"IdentityStatus"}},
+		{"mail.Provisioner", reflect.TypeFor[mail.Provisioner](), []string{"IdentityStatus", "KeyState"}},
 		{"dnsrec.Writer", reflect.TypeFor[dnsrec.Writer](), nil},
 	} {
 		for i := 0; i < b.iface.NumMethod(); i++ {

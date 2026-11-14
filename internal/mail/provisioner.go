@@ -115,4 +115,23 @@ type Provisioner interface {
 	// list-and-delete can find it.
 	ReapKeys(ctx context.Context, user string, keep []string) error
 	DeleteUser(ctx context.Context, user string) error
+	// KeyState reads one access key of user, and writes nothing: KeyMissing
+	// when the user or the key does not exist, else KeyActive or
+	// KeyInactive. An error means the state could not be read, never that
+	// the key is gone. The delivery walks ask it before they skip a mint
+	// because a bundle already holds a key (ruled by Paul, 2026-11-14:
+	// switch-off checks keys).
+	KeyState(ctx context.Context, user, keyID string) (KeyState, error)
 }
+
+// KeyState is what IAM holds for one access key.
+type KeyState int
+
+const (
+	// KeyMissing: the user, or the key under it, does not exist.
+	KeyMissing KeyState = iota
+	// KeyActive: the key exists and IAM accepts it.
+	KeyActive
+	// KeyInactive: the key exists and is deactivated (a pause).
+	KeyInactive
+)

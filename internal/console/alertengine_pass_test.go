@@ -232,7 +232,7 @@ func TestEngineReadsUnsupportedFallsBackToPlain(t *testing.T) {
 	if err != nil || !changed || string(body) != `{}` {
 		t.Fatalf("get = %q, %v, %v; want the object read plainly", body, changed, err)
 	}
-	keys, err := engineBoxKeyList(ctx, store, alertT0)
+	keys, err := engineBoxKeyList(ctx, store, alertStatusBoxesPrefix, alertT0)
 	if err != nil || len(keys) != 1 {
 		t.Fatalf("listing = %v, %v; want the object listed plainly", keys, err)
 	}

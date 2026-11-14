@@ -18,7 +18,8 @@ import (
 // until EnableChangeIndex, so the way a deployment-bucket writer goes missing
 // is a new call site that opens the bucket with the plain constructor. This
 // test finds every place the module builds a store over a bucket or a
-// directory (NewS3Store, NewS3StoreIn, an S3Store literal, NewDirStore) and
+// directory (NewS3Store, NewS3StoreIn, NewS3StoreFromConfig, an S3Store
+// literal, NewDirStore) and
 // makes each one say which kind it is for:
 //
 //   - an S3 deployment bucket (apps/, accounts/, control/): the site calls
@@ -54,6 +55,7 @@ var otherBucketOpeners = map[string]openerEntry{
 	"internal/lease/execution_store.go:ExecutionStore":                {"execution/build state: the hibernate and claim data bucket, keyed by host prefix", 1},
 	"internal/lease/endpoint.go:NewFilesStore":                        {"per-instance files store: the data/hibernate bucket, a host's published files under its hibernate prefix (files/0/), not the deployment bucket", 1},
 	"internal/status/dryrun.go:DryRun":                                {"status dry run: a throwaway scratch directory, not a deployment", 1},
+	"internal/mailer/ses.go:AWSClients":                               {"the box-local mailer's read-only deployment store over its own key: GetObject on sender, domain and instance records only, never a write, so no change-index bump is needed", 1},
 	"internal/grouprollaws/objects.go:read":                           {"carlos system group's read-only operator store (edges files, locks, router pointers in the deployment and data buckets) over each bucket's own region endpoint, never a configured one; its Put and Delete refuse, so no change-index bump is needed", 1},
 }
 
@@ -132,7 +134,7 @@ func scanOpenerSites(fset *token.FileSet, f *ast.File, rel string, inReleasePkg 
 				if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "EnableChangeIndex" {
 					enables++
 				}
-				for _, name := range []string{"NewS3Store", "NewS3StoreIn"} {
+				for _, name := range []string{"NewS3Store", "NewS3StoreIn", "NewS3StoreFromConfig"} {
 					if isRelease(x.Fun, name) {
 						found = append(found, openerSite{key: rel + ":" + fn, line: fset.Position(x.Pos()).Line, what: "call to " + name, kind: "s3call"})
 					}

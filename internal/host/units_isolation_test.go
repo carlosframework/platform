@@ -3,6 +3,7 @@ package host
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -373,7 +374,9 @@ func TestSameUIDAuditIsCoveredByTheTemplates(t *testing.T) {
 			for _, key := range []string{"TemporaryFileSystem=", "InaccessiblePaths="} {
 				if strings.HasPrefix(line, key) {
 					for _, p := range strings.Fields(strings.TrimPrefix(line, key)) {
-						p = strings.TrimSuffix(p, ":ro")
+						// A "-" prefix makes a missing path a no-op, not a
+						// different path: the entry still hides it.
+						p = strings.TrimPrefix(strings.TrimSuffix(p, ":ro"), "-")
 						if path == p || strings.HasPrefix(path, p+"/") {
 							return true
 						}
@@ -389,7 +392,10 @@ func TestSameUIDAuditIsCoveredByTheTemplates(t *testing.T) {
 	}
 	for _, name := range names {
 		u := readUnit(t, name)
-		if !strings.Contains(u, "User=carlos") {
+		// The audit is of uid carlos's units: User=carlos as a whole line.
+		// carlos-mailer.service runs as its own uid, which a tenant does
+		// not share, and its state directory is that uid's alone (0700).
+		if !slices.Contains(strings.Split(u, "\n"), "User=carlos") {
 			continue
 		}
 		for _, line := range strings.Split(u, "\n") {
@@ -417,7 +423,7 @@ func TestSameUIDAuditIsCoveredByTheTemplates(t *testing.T) {
 		}
 	}
 	// Credential inputs a carlos-group process reads (the second table).
-	for _, cred := range []string{"/etc/carlos/relay-masters"} {
+	for _, cred := range []string{"/etc/carlos/relay-masters", "/etc/carlos-mailer/keys"} {
 		if !hidden(cred) {
 			t.Errorf("credential input %s is not hidden from tenants", cred)
 		}
@@ -647,5 +653,174 @@ func TestLitestreamUnitLogsWarningsOnly(t *testing.T) {
 	}
 	if strings.Contains(l, "\nLogLevelMax=") {
 		t.Error("carlos-litestream.service sets LogLevelMax=, which would drop litestream's errors")
+	}
+}
+
+// The box-local mailer's socket and key directories (platform mail
+// submission design §5, decision 3) are hidden from every unit that hides
+// the root control channel: the set of units naming /run/carlos-control on
+// an active InaccessiblePaths= line is derived, never listed, so a new
+// tenant template that hides one and forgets the other fails here. Both
+// entries are "-"-prefixed: a box that has not yet run tmpfiles has neither
+// directory, and a missing non-optional target fails the unit's start,
+// which would fail every instance start on the fleet.
+//
+// Two renderings that are not unit files carry the control channel too:
+// the claim-bound template (dormant with claims) and the demo boxes'
+// drop-in, which resets InaccessiblePaths= on carlos-instance@ and
+// carlos-instance-gen@ and so would otherwise drop the mailer entries.
+func TestMailerPathsHiddenFromEveryTenantTemplate(t *testing.T) {
+	names, err := unitNames()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodies := map[string]string{"claimBoundTemplate": claimBoundTemplate, "demo_units/demo.conf": demoNetworkDropIn}
+	for _, name := range names {
+		bodies[name] = readUnit(t, name)
+	}
+	names = append(names, "claimBoundTemplate", "demo_units/demo.conf")
+	var carrying []string
+	for _, name := range names {
+		for _, line := range strings.Split(bodies[name], "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "InaccessiblePaths=") {
+				continue
+			}
+			fields := strings.Fields(strings.TrimPrefix(line, "InaccessiblePaths="))
+			if !slices.Contains(fields, "/run/carlos-control") && !slices.Contains(fields, "-/run/carlos-control") {
+				continue
+			}
+			carrying = append(carrying, name)
+			for _, want := range []string{"-/run/carlos-mailer", "-/etc/carlos-mailer"} {
+				if !slices.Contains(fields, want) {
+					t.Errorf("%s hides /run/carlos-control but not %s: %q", name, want, line)
+				}
+			}
+			for _, f := range fields {
+				if strings.Contains(f, "carlos-mailer") && !strings.HasPrefix(f, "-") {
+					t.Errorf("%s: %s is not optional; a box before tmpfiles ran would fail every start", name, f)
+				}
+			}
+		}
+	}
+	// The nine templates the plan names, at least: a derivation that found
+	// none would pass vacuously.
+	for _, want := range []string{"carlos-instance@.service", "carlos-instance-cmd@.service", "carlos-instance-gen@.service",
+		"carlos-instance-seed@.service", "carlos-instance-sidecar@.service", "carlos-instance-tty@.service",
+		"carlos-instance-probe.service", "carlos-dbread@.service", "carlos-demo-build@.service",
+		"claimBoundTemplate", "demo_units/demo.conf"} {
+		if !slices.Contains(carrying, want) {
+			t.Errorf("%s does not hide /run/carlos-control on an active line", want)
+		}
+	}
+	// And no unit names the mailer's paths without the control channel's.
+	for _, name := range names {
+		for _, line := range strings.Split(bodies[name], "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "InaccessiblePaths=") && strings.Contains(line, "carlos-mailer") && !slices.Contains(carrying, name) {
+				t.Errorf("%s hides the mailer's paths but not the control channel", name)
+			}
+		}
+	}
+}
+
+// The mailer's three units, directive for directive where it matters (test
+// 8.9's unit-file half: the mailer cannot reach IMDS, runs as its own user,
+// and writes nothing but its state directory).
+func TestMailerUnitShape(t *testing.T) {
+	svc := unitDirectives(t, "carlos-mailer.service")
+	for _, want := range []string{
+		"Requires=carlos-mailer.socket",
+		"ConditionPathExists=/etc/carlos-mailer/keys",
+		"EnvironmentFile=-/etc/carlos/host.env",
+		"Environment=AWS_EC2_METADATA_DISABLED=true",
+		"ExecStart=/opt/carlos/carlos mailer serve",
+		"Restart=always",
+		"RestartSec=5",
+		"User=carlos-mailer",
+		"Group=carlos-mailer",
+		"StateDirectory=carlos-mailer",
+		"StateDirectoryMode=0700",
+		"IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128",
+		"NoNewPrivileges=yes",
+		"ProtectSystem=strict",
+		"ProtectHome=yes",
+		"PrivateTmp=yes",
+		"PrivateDevices=yes",
+		"ProtectProc=invisible",
+		"RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
+		"RestrictNamespaces=yes",
+		"RestrictSUIDSGID=yes",
+		"MemoryDenyWriteExecute=yes",
+		"SystemCallFilter=@system-service",
+		"Environment=GOMEMLIMIT=288MiB",
+		"MemoryHigh=320M",
+		"MemoryMax=384M",
+	} {
+		if !slices.Contains(svc, want) {
+			t.Errorf("carlos-mailer.service lacks %q", want)
+		}
+	}
+	// Every credential a host.env may carry is unset before exec (review
+	// round 1, Task 3 P3): the secrets key, the box's tokens, a webhook, and
+	// any AWS key or profile, which the static-key clients must never see.
+	unset := map[string]bool{}
+	for _, d := range svc {
+		if v, ok := strings.CutPrefix(d, "UnsetEnvironment="); ok {
+			for _, n := range strings.Fields(v) {
+				unset[n] = true
+			}
+		}
+	}
+	for _, n := range []string{"CARLOS_SECRETS_KEY", "CARLOS_RELEASE_KEY", "CARLOS_TUNNEL_TOKEN", "CARLOS_SERVICE_TOKEN", "CARLOS_SIDECAR_TOKEN",
+		"CARLOS_DNSIMPLE_TOKEN", "CARLOS_ALERT_WEBHOOK", "CARLOS_ADMIN_TOKEN", "CARLOS_INSTANCE_KEY",
+		"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_ACCESS_KEY", "AWS_SECRET_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE", "AWS_DEFAULT_PROFILE"} {
+		if !unset[n] {
+			t.Errorf("carlos-mailer.service does not unset %s", n)
+		}
+	}
+	for _, d := range svc {
+		switch {
+		case strings.HasPrefix(d, "ReadWritePaths="), strings.HasPrefix(d, "BindPaths="):
+			t.Errorf("carlos-mailer.service writes outside its state directory: %q", d)
+		case strings.HasPrefix(d, "User=") && d != "User=carlos-mailer":
+			t.Errorf("carlos-mailer.service runs as %q", d)
+		case strings.HasPrefix(d, "IPAddressAllow="):
+			t.Errorf("carlos-mailer.service re-allows addresses: %q", d)
+		case strings.HasPrefix(d, "AmbientCapabilities="), strings.HasPrefix(d, "CapabilityBoundingSet="):
+			t.Errorf("carlos-mailer.service takes capabilities: %q", d)
+		}
+	}
+	sock := unitDirectives(t, "carlos-mailer.socket")
+	for _, want := range []string{
+		"ConditionPathExists=/etc/carlos-mailer/keys",
+		"ListenStream=/run/carlos-mailer/mailer.sock",
+		"SocketUser=carlos",
+		"SocketGroup=carlos",
+		"SocketMode=0600",
+		"Accept=no",
+	} {
+		if !slices.Contains(sock, want) {
+			t.Errorf("carlos-mailer.socket lacks %q", want)
+		}
+	}
+	if slices.ContainsFunc(sock, func(d string) bool { return strings.HasPrefix(d, "WantedBy=") }) {
+		t.Error("carlos-mailer.socket is installed into a target; only carlos-mailer-arm.path starts it")
+	}
+	arm := unitDirectives(t, "carlos-mailer-arm.path")
+	for _, want := range []string{"PathExists=/etc/carlos-mailer/keys", "Unit=carlos-mailer.socket", "WantedBy=multi-user.target"} {
+		if !slices.Contains(arm, want) {
+			t.Errorf("carlos-mailer-arm.path lacks %q", want)
+		}
+	}
+	// The path unit is enabled and armed like every .path; the socket and
+	// the service are installed and never enabled on their own.
+	if !slices.Contains(enabledUnits, "carlos-mailer-arm.path") || !slices.Contains(armedUnits(enabledUnits), "carlos-mailer-arm.path") {
+		t.Error("carlos-mailer-arm.path is not enabled and armed")
+	}
+	for _, never := range []string{"carlos-mailer.socket", "carlos-mailer.service"} {
+		if slices.Contains(enabledUnits, never) {
+			t.Errorf("%s is enabled; only the arming path may start it", never)
+		}
 	}
 }

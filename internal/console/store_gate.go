@@ -232,6 +232,7 @@ var claimSQLTables = map[string]claimSQLTable{
 	"pending_confirms":      {Account: "account_id", App: "app", Via: &claimSQLVia{Parent: "pending_changes", ChildCol: "change_id", ParentCol: "id"}},
 	"mail_counts":           {Sqid: "account", App: "app"},
 	"mail_sender_counts":    {Sqid: "account", App: "app"},
+	"mail_caller_sends":     {Sqid: "account", App: "app"},
 	"mail_events":           {Sqid: "account", App: "app"},
 	"pdf_renders":           {Sqid: "account", App: "app"},
 	"mail_event_hooks":      {Sqid: "account", App: "app"},

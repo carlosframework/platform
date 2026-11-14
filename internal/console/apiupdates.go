@@ -412,6 +412,10 @@ func (s *Server) handleAPIUpdatesPolicy(w http.ResponseWriter, r *http.Request) 
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
+	if ref := s.judgeServing(ctx, acct.Sqid, app, servingChange{policy: &servingPolicy{before: before, next: next, channel: m.Channel, nextChannel: nextChannel}}); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return
+	}
 	if err := provision.PutManifestIfMatch(ctx, s.cfg.Releases, acct.Sqid, app, out, etag); err != nil {
 		if errors.Is(err, release.ErrCASConflict) {
 			jsonError(w, http.StatusConflict, updatewords.Text("settings.console.changed"))

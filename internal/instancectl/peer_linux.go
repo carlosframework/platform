@@ -69,6 +69,30 @@ func productionPeerOK() func(net.Conn) error {
 	}
 }
 
+// EdgeMainPIDPeer is this package's peer rule for another box-local
+// service to apply at its own accept: uid carlos AND carlos-edge.service's
+// MainPID (isolated-exec design §5.4). The box-local mailer uses it
+// (platform mail submission design, decision 3). It is productionPeerOK,
+// unchanged: a missing carlos user is fatal at start, and the MainPID is
+// asked of systemctl with the same cache and forced re-read.
+func EdgeMainPIDPeer() func(net.Conn) error { return productionPeerOK() }
+
+// EdgePeerRuleFor is EdgeMainPIDPeer's decision with the carlos uid and
+// the MainPID source supplied rather than looked up: the same SO_PEERCRED
+// read and the same edgePeer check. It exists so another package's tests
+// (the mailer's peer tests) exercise this rule over a real socket, as the
+// test process's own uid and pid, without a carlos user or systemd.
+func EdgePeerRuleFor(carlosUID int, mainPID func() (int, error)) func(net.Conn) error {
+	peer := &edgePeer{carlosUID: carlosUID, mainPID: mainPID, now: time.Now}
+	return func(conn net.Conn) error {
+		cred, err := peerCred(conn)
+		if err != nil {
+			return err
+		}
+		return peer.check(cred.Uid, cred.Pid)
+	}
+}
+
 // systemdEdgeMainPID is carlos-edge.service's MainPID as systemd reports
 // it now; 0 when the unit has none.
 func systemdEdgeMainPID() (int, error) {

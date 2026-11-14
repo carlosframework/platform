@@ -205,6 +205,8 @@ import (
 	"github.com/carlosframework/platform/internal/layout"
 	"github.com/carlosframework/platform/internal/lbhealth"
 	"github.com/carlosframework/platform/internal/lease"
+	"github.com/carlosframework/platform/internal/mailsubmit"
+	"github.com/carlosframework/platform/internal/mailwire"
 	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/provision"
@@ -537,6 +539,12 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			TierOf: memTierOf(func(rt registry.Route, v string) (*release.Manifest, error) {
 				return release.ReadStagedManifest(release.OptDir(), release.RouteAccount(rt), v, rt.App)
 			}),
+			// The same read again, for the spawn-time mail declaration check
+			// (platform mail submission decision 10): a switched app running
+			// a build without --mail submit is logged, never refused.
+			ManifestOf: func(rt registry.Route, v string) (*release.Manifest, error) {
+				return release.ReadStagedManifest(release.OptDir(), release.RouteAccount(rt), v, rt.App)
+			},
 			// The scheduled-work verbs on every spawned instance's control
 			// socket write to the SAME registry this agent's converger and
 			// runner read (schedule spec §7.2): an app that asks for a
@@ -553,6 +561,20 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		if claims.Writes.Enabled {
 			eb.Timers = schedule.ClaimTimers{TimerStore: reg, Writes: claims.Writes, Context: agentCtx}
 		}
+		// POST /v1/mail on every control socket (platform mail submission
+		// design, decision 1), forwarded to the box-local mailer, and the
+		// per-app switch that decides CARLOS_MAIL (decision 11), read from
+		// the app sender record and refreshed on every serial move. While
+		// there is no deploy store the switch is unknown for every app: each
+		// instance's bundle decides its channel, the verb forwards, and the
+		// mailer refuses an unswitched app.
+		// A store that does not open now is retried, at most once a
+		// minute, with an error line each time, rather than leaving every
+		// app unswitched for the agent's life.
+		eb.Mail = mailsubmit.SocketForwarder{}
+		mailSwitch := newMailSwitchCacheOpening(openDeployStore)
+		eb.MailSwitch = mailSwitch.State
+		armedMailSwitch.Store(mailSwitch)
 		// Region HA P1a: the lifetime index the reconcile passes fill, the
 		// registry and files store an HA restore reads, the startup sweep's
 		// proof, and the obligation store, opened before the Service
@@ -3311,6 +3333,16 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 	default:
 		d.serialBroken = false
 		if doc.Serial != d.lastSerial && now.Sub(d.lastFull) >= fastFullClamp {
+			// Every cached mail switch answer goes stale first, at once,
+			// before anything this move runs can start an instance: the
+			// pass set cycles adopted instances, and the restart leg below
+			// bounces every instance of an app whose switch just flipped
+			// (Fable's final review, P2-1). Refresh, further down, runs on
+			// its own goroutine and has not reached the app by then, so a
+			// spawn reads the switch itself, bounded.
+			if c := armedMailSwitch.Load(); c != nil {
+				c.MarkStale()
+			}
 			d.runFull(ctx)
 			fullRan = true
 			if d.restartLeg != nil {
@@ -3328,6 +3360,13 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 			// still run on a box with no CARLOS_SECRETS_KEY.
 			if d.scheduleLeg != nil {
 				d.scheduleLeg(ctx)
+			}
+			// The mail switch rides the move too (platform mail submission
+			// plan Task 4): the console's switch door bumps the serial, and
+			// the next spawn of a switched app must see it. Its own
+			// goroutine: each read is bounded, and the tick waits on none.
+			if c := armedMailSwitch.Load(); c != nil {
+				go c.Refresh(context.WithoutCancel(ctx))
 			}
 			// The layout pass converges to the fleet's recorded layout on
 			// every move, after the pass set has minted and staged whatever
@@ -3929,6 +3968,29 @@ func domainsTickConfig(getenv func(string) string, publicIP string) (domains.Con
 	return cfg, ips, nil
 }
 
+// BoxScopeFromEnv is the part of provisionTickConfig that decides which
+// instance records are this box's: CARLOS_REGION, CARLOS_POOLS
+// (provision.ParseBoxPools) and the fleet label. The box-local mailer
+// reads its scope through it (platform mail submission design, decision
+// 4), so "on this box" is resolved by the agent's own rule.
+//
+// The fleet label is this box's own label in its fleet (managed fleets 1b,
+// rule 2), from the one identity every fleet loop resolves, and only when
+// that identity's fleet is the one this box's region places it on. An
+// identity that does not resolve, or names another fleet, leaves it empty:
+// a fleet box that cannot say which box it is admits only unlabelled
+// records, never another box's.
+func BoxScopeFromEnv(getenv func(string) string) provision.BoxScope {
+	scope := provision.BoxScope{
+		Region: strings.TrimSpace(getenv("CARLOS_REGION")),
+		Pools:  provision.ParseBoxPools(getenv("CARLOS_POOLS")),
+	}
+	if identity, err := resolveFleetIdentity(getenv); err == nil && scope.Region == registry.PlacementTarget(identity.Fleet) {
+		scope.FleetBox = identity.Label
+	}
+	return scope
+}
+
 // provisionTickConfig builds one instances reconcile pass's Config from the
 // environment — pure (getenv-injected), mirroring domainsTickConfig's shape.
 // Unlike domainsTickConfig, there is no inert zero-Config case: an unset
@@ -3942,8 +4004,8 @@ func domainsTickConfig(getenv func(string) string, publicIP string) (domains.Con
 // a declaration about what work THIS BOX will accept, independent of a
 // record's own "no-inbound" placement request — see ReconcileConfig.Inbound.
 func provisionTickConfig(getenv func(string) string) provision.ReconcileConfig {
-	region := strings.TrimSpace(getenv("CARLOS_REGION"))
-	pools := provision.ParseBoxPools(getenv("CARLOS_POOLS"))
+	scope := BoxScopeFromEnv(getenv)
+	region, pools := scope.Region, scope.Pools
 	dd := getenv("CARLOS_DATA_DIR")
 	if dd == "" {
 		dd = "/data"
@@ -3971,15 +4033,7 @@ func provisionTickConfig(getenv func(string) string) provision.ReconcileConfig {
 		// when none is armed (every test that does not arm one).
 		ConfigGate: configGate(),
 	}
-	// This box's own label in its fleet (managed fleets 1b, rule 2), from
-	// the one identity every fleet loop resolves, and only when that
-	// identity's fleet is the one this box's region places it on. An
-	// identity that does not resolve, or names another fleet, leaves it
-	// empty: a fleet box that cannot say which box it is admits only
-	// unlabelled records, never another box's.
-	if identity, err := resolveFleetIdentity(getenv); err == nil && region == registry.PlacementTarget(identity.Fleet) {
-		cfg.FleetBox = identity.Label
-	}
+	cfg.FleetBox = scope.FleetBox
 	// The root release public key, same source and same parser as adoptLoop's
 	// and domainsTickConfig's. It guards ONE decision in this pass: whether a
 	// trash marker may retire a production-flagged app's routes (#340).
@@ -5074,6 +5128,10 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 		// The update-settings protocol this box enforces, and root's last
 		// decision per instance (settings spec §4.3). Private Metrics only.
 		fillUpdateProbes(&p, reg, release.OptDir())
+		// Whether this box's mailer is armed and answering (platform mail
+		// submission plan, gap G6 (b)): a stat, and a health call only when
+		// the socket exists. Private Metrics only.
+		p.MailerArmed = mailerArmed(mailwire.MailerSocket, mailerHealthTimeout)
 		// Each instance's egress read-back as root last asserted it, with
 		// the agent's own policy state where root has none (#328). Root's
 		// local socket and an in-memory map: no store request. Private

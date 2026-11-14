@@ -72,6 +72,11 @@ const (
 	// instanceCreateAfterRestoreProof: a restore's early restoreProof was
 	// eligible (instance restore #658); no lock is held.
 	instanceCreateAfterRestoreProof = "after-restore-proof"
+	// instanceCreateAfterChannelCheck: the door has read the channel the
+	// instance follows, where it used to judge the email submission switch
+	// before any lock (ruled 2026-11-14: it now judges under the app lock at
+	// the record write); no lock is held.
+	instanceCreateAfterChannelCheck = "after-channel-check"
 	// instanceCreateAfterRecordWrite: the record write returned with the
 	// record written, still inside the app lock and the host exclusion
 	// (createRecordMarked, createRecordWithLifetime).
@@ -2160,6 +2165,24 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
+	if kind := strings.TrimSpace(req.Kind); m.PrivateStorage && (kind == "" || kind == "instance") {
+		// Fail fast, before paid work (a private store is provisioned before
+		// the record): the serving judgement under the app lock for its own
+		// moment. The one that binds is made under the app lock immediately
+		// before the record write, on every create
+		// (createRecordMarkedLocked, createRecordWithLifetimeLocked, the
+		// claim create), so a switch-on that lands in between is still
+		// judged (ruled 2026-11-14).
+		env := strings.TrimSpace(req.Environment)
+		unlockApp := s.lockApp(acct.Sqid, app)
+		ref := s.judgeServing(ctx, acct.Sqid, app, servingChange{channel: &channel, env: &env})
+		unlockApp()
+		if ref != nil {
+			jsonError(w, ref.Status, ref.Msg)
+			return
+		}
+	}
+	instanceCreateStage(instanceCreateAfterChannelCheck, host)
 	// Managed fleets 1b (rules 1, 7, 8): on a fleet the console labels, the
 	// record names the box that runs it. The fleet's lock is held from this
 	// read until the record is written, so concurrent creates count each
@@ -2614,6 +2637,13 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 				return
 			}
 			jsonError(w, http.StatusServiceUnavailable, copiesUnread)
+			return
+		}
+		// The claim create publishes the record under this hold
+		// (finishClaimCreate), or re-takes it (finishCopiesClaimCreate):
+		// the serving judgement, under it.
+		if ref := s.judgeServing(createContext, acct.Sqid, app, servingChange{record: &rec}); ref != nil {
+			writeDoorRefusal(w, ref)
 			return
 		}
 		var chooseErr error
@@ -3182,6 +3212,10 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 					jsonError(w, ref.Status, ref.Msg)
 					return
 				}
+				// A switched app's owned environment must hold its From
+				// (P2-4, ruled 2026-11-14).
+				// The serving judgement of the new binding is made under the
+				// record lock, immediately before the write, below.
 			}
 		}
 	}
@@ -3316,9 +3350,22 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 		if err := s.ownedBindingRecheck(lctx, *rec); err != nil {
 			return err
 		}
+		// A rebind of a switched app's instance into an owned environment
+		// without its From is refused (ruled 2026-11-14), under the app
+		// lock, immediately before the write.
+		if rec.Environment != stored.Environment {
+			if ref := s.judgeServing(ctx, rec.Account, rec.App, servingChange{env: &rec.Environment}); ref != nil {
+				return &statelessSelectionError{ref}
+			}
+		}
 		return provision.UpdateRecord(ctx, s.cfg.Releases, *rec, etag)
 	}); err != nil {
 		if writeOwnedBindingRefusal(w, err) {
+			return
+		}
+		var selection *statelessSelectionError
+		if errors.As(err, &selection) {
+			writeDoorRefusal(w, selection.ref)
 			return
 		}
 		if errors.Is(err, release.ErrCASConflict) {
@@ -3694,6 +3741,12 @@ func (s *Server) handleAPIInstanceEnable(w http.ResponseWriter, r *http.Request)
 	}
 	if req.PrivateStorage != nil {
 		m.PrivateStorage = *req.PrivateStorage
+	}
+	if req.Channel != nil {
+		if ref := s.judgeServing(ctx, acct.Sqid, app, servingChange{channel: &m.Channel}); ref != nil {
+			jsonError(w, ref.Status, ref.Msg)
+			return
+		}
 	}
 	if ref := s.writeEnableManifest(ctx, acct, app, addr, m, etag,
 		"enabled instances under "+domain+privateStorageAuditSuffix(req.PrivateStorage)+" (cli)"); ref != nil {

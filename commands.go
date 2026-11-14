@@ -129,6 +129,7 @@ func buildCommandRoot() *clireg.Node {
 		economicsCommand(),
 		storeCommand(),
 		relayCommand(),
+		mailerCommand(),
 		emailCommand(),
 		raw("logs", cust, runLogs),
 		raw("errors", cust, runErrors),

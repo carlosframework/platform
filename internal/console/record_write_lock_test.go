@@ -187,21 +187,6 @@ func witnessLockHeld(ds *deletableStore, key string) bool {
 	return false
 }
 
-// held reports whether key's mutex is held now, by anyone.
-func (l *keyedLocks) held(key string) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	e := l.m[key]
-	if e == nil {
-		return false
-	}
-	if e.mu.TryLock() {
-		e.mu.Unlock()
-		return false
-	}
-	return true
-}
-
 // consoleCaller walks the write's stack, past the store doubles and any
 // other package (release, provision), to the first frame in
 // internal/console, and reports its function and whether it is console code.

@@ -265,6 +265,39 @@ func (p *awsProvisioner) AssociateTenantResource(ctx context.Context, tenant, re
 	return nil
 }
 
+// tenantResourceLister is the one SES read ListTenantResources needs. The
+// real client has it; the narrow sesAPI does not, so the test fakes need
+// not grow.
+type tenantResourceLister interface {
+	ListTenantResources(context.Context, *sesv2.ListTenantResourcesInput, ...func(*sesv2.Options)) (*sesv2.ListTenantResourcesOutput, error)
+}
+
+// ListTenantResources is every resource ARN associated with the SES tenant
+// named (the mail submission switch's tenant check, plan gap G8). It needs
+// ses:ListTenantResources on the console's role.
+func (p *awsProvisioner) ListTenantResources(ctx context.Context, tenant string) ([]string, error) {
+	l, ok := p.ses.(tenantResourceLister)
+	if !ok {
+		return nil, fmt.Errorf("mail: this SES client cannot list tenant %q's resources", tenant)
+	}
+	var out []string
+	var token *string
+	for range 100 {
+		page, err := l.ListTenantResources(ctx, &sesv2.ListTenantResourcesInput{TenantName: aws.String(tenant), NextToken: token})
+		if err != nil {
+			return nil, fmt.Errorf("mail: list tenant %q's resources: %w", tenant, err)
+		}
+		for _, r := range page.TenantResources {
+			out = append(out, aws.ToString(r.ResourceArn))
+		}
+		if aws.ToString(page.NextToken) == "" {
+			return out, nil
+		}
+		token = page.NextToken
+	}
+	return nil, fmt.Errorf("mail: tenant %q lists more than 100 pages of resources", tenant)
+}
+
 // DisassociateTenantResource removes one association. It has to run before
 // DeleteEmailIdentity: SES refuses to delete an identity while an
 // association exists, which is also the cross-team contract for a borrowed
@@ -583,6 +616,34 @@ func (p *awsProvisioner) DeleteKey(ctx context.Context, user, keyID string) erro
 		return fmt.Errorf("mail: delete key %s: %w", keyID, err)
 	}
 	return nil
+}
+
+func (p *awsProvisioner) KeyState(ctx context.Context, user, keyID string) (KeyState, error) {
+	var marker *string
+	for {
+		out, err := p.iam.ListAccessKeys(ctx, &iam.ListAccessKeysInput{
+			UserName: aws.String(user), Marker: marker,
+		})
+		if err != nil {
+			if isNotFound(err) {
+				return KeyMissing, nil
+			}
+			return KeyMissing, fmt.Errorf("mail: list access keys for %q: %w", user, err)
+		}
+		for _, k := range out.AccessKeyMetadata {
+			if aws.ToString(k.AccessKeyId) != keyID {
+				continue
+			}
+			if k.Status == iamtypes.StatusTypeActive {
+				return KeyActive, nil
+			}
+			return KeyInactive, nil
+		}
+		if !out.IsTruncated || out.Marker == nil {
+			return KeyMissing, nil
+		}
+		marker = out.Marker
+	}
 }
 
 func (p *awsProvisioner) ReapKeys(ctx context.Context, user string, keep []string) error {

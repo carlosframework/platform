@@ -870,7 +870,22 @@ func newS3Store(ctx context.Context, bucket string, opts ...func(*awsconfig.Load
 	if err != nil {
 		return nil, fmt.Errorf("s3store: load aws config: %w", err)
 	}
-	client := awss3.NewFromConfig(cfg, s3compat.Options(), func(o *awss3.Options) {
+	return &S3Store{Client: newS3Client(cfg), Bucket: bucket}, nil
+}
+
+// NewS3StoreFromConfig is an S3Store over a config the caller built, with
+// the same client options as every other store here (newS3Client). The
+// box-local mailer builds its config from its own static key with
+// rootaws.LoadStaticConfig and an explicit region, and never from the
+// default chain (platform mail submission plan, Task 5).
+func NewS3StoreFromConfig(cfg aws.Config, bucket string) *S3Store {
+	return &S3Store{Client: newS3Client(cfg), Bucket: bucket}
+}
+
+// newS3Client is the store's S3 client over cfg: s3compat's options, which
+// honour CARLOS_S3_ENDPOINT and CARLOS_S3_QUIRKS, and the checksum settings.
+func newS3Client(cfg aws.Config) *awss3.Client {
+	return awss3.NewFromConfig(cfg, s3compat.Options(), func(o *awss3.Options) {
 		// s3compat sets these too, but only under a custom endpoint. This
 		// store has always set them on EVERY client including stock AWS, and
 		// the flagship runs on stock AWS — so the unconditional form stays
@@ -879,7 +894,6 @@ func newS3Store(ctx context.Context, bucket string, opts ...func(*awsconfig.Load
 		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
 	})
-	return &S3Store{Client: client, Bucket: bucket}, nil
 }
 
 // s3NotFound folds the shapes a missing object answers with (NoSuchKey on

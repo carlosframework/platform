@@ -211,11 +211,13 @@ var _ CmdBackend = (*ExecBackend)(nil)
 // environment carries CARLOS_INSTANCE_KEY and CARLOS_ADMIN_TOKEN through:
 // the command runs as the instance, on the instance's sealed data, with
 // the key the serving generation holds and never one of its own. Over it:
-// the control-channel variables stripped as seedVars strips them,
+// the control-channel variables stripped as seedVars strips them
+// (CARLOS_MAIL among them: a one-shot has no control socket, so it cannot
+// submit mail, and must not be told it can),
 // CARLOS_REGION set or removed from the backend's region as agentOwnedVars
 // does, CARLOS_HOST from the row, and the three run variables.
 func (b *ExecBackend) cmdVars(rt registry.Route, fileEnv map[string]string, dbPath, runID, runDir string) map[string]string {
-	v := withoutVars(fileEnv, "CARLOS_CONTROL_SOCKET", "CARLOS_PURGE")
+	v := withoutVars(fileEnv, "CARLOS_CONTROL_SOCKET", "CARLOS_PURGE", "CARLOS_MAIL")
 	if b.Region != "" {
 		v = withVar(v, "CARLOS_REGION", b.Region)
 	} else {

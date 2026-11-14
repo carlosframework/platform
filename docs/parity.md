@@ -12,10 +12,10 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 |---|---:|
 | both | 44 |
 | partial | 9 |
-| gap | 63 |
+| gap | 64 |
 | cli-only | 16 |
 | console-only | 17 |
-| Total | 149 |
+| Total | 150 |
 
 ## account
 
@@ -121,6 +121,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | email-events | gap | `email events`<br>`email events push` |  | [wp-email-storage](#wp-email-storage) |  |
 | email-credentials | partial | `email credentials create`<br>`email credentials list`<br>`email credentials revoke` | `GET /a/{sqid}/apps/{app}/settings/{section}` |  | The console lists credentials read-only; it cannot create or revoke them. |
 | email-rotate | gap | `email rotate` |  | [wp-email-storage](#wp-email-storage) |  |
+| email-submission | gap | `email submission on`<br>`email submission off` |  | [wp-email-storage](#wp-email-storage) | Switches an app to sending through the box: no SMTP credential in its instances. |
 
 ## fleets
 
@@ -318,6 +319,7 @@ Discussion #737.
 - `email-test` (email), CLI has `email test`
 - `email-events` (email), CLI has `email events`, `email events push`
 - `email-rotate` (email), CLI has `email rotate`
+- `email-submission` (email), CLI has `email submission on`, `email submission off`
 
 <a id="wp-cli-verbs"></a>
 
@@ -434,6 +436,7 @@ Discussion #742.
 | release-keygen | box | `release-keygen` |  | Mints signing keys; the private key stays local. |
 | proof | box | `proof keygen`<br>`proof get`<br>`proof put`<br>`proof history` |  | Dev proofs a box needs to adopt. |
 | relay-box | box | `relay serve`<br>`relay keygen` |  | Runs the relay, or mints a region master key. |
+| mailer-serve | box | `mailer serve` |  | Runs the box-local mailer; the unit's entry point. |
 | system-box | box | `system apply`<br>`system files`<br>`system guard-arm`<br>`system guard-exec`<br>`system floor-allows-prev`<br>`system exec-sandbox-allows-prev`<br>`system runsc-ensure`<br>`system install-channel`<br>`system host-env`<br>`system named-units`<br>`system db-worker`<br>`system journal-migrate`<br>`system group-maintenance`<br>`system edge trust-barrier`<br>`system edge trust-resume`<br>`system edge trust-status`<br>`system proxy-allows-prev`<br>`system box publish-record` |  | Root oneshots and units on a box. |
 | status-dry-run | box | `status [--dry-run]` |  | A leak check against a fixture fleet, run locally. |
 | devbox-serve | box | `devbox serve` |  | The devbox service under systemd. |

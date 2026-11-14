@@ -448,6 +448,26 @@ func TestDemoClaimSeedCapabilityConfigured(t *testing.T) {
 	}
 }
 
+// MailerArmed (platform mail submission plan, gap G6 (b)) reaches the
+// private Metrics block, attaches it on its own, and never reaches the
+// public feed's FleetBox.
+func TestCollectBoxCarriesMailerArmed(t *testing.T) {
+	b := CollectBox(nil, Probes{MailerArmed: true}, time.Unix(1_700_000_000, 0))
+	if b.Metrics == nil || !b.Metrics.MailerArmed {
+		t.Fatalf("Metrics = %+v, want MailerArmed", b.Metrics)
+	}
+	if b := CollectBox(nil, Probes{}, time.Unix(1_700_000_000, 0)); b.Metrics != nil && b.Metrics.MailerArmed {
+		t.Fatal("an unarmed box reports armed")
+	}
+	raw, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"mailer_armed":true`) {
+		t.Fatalf("the box JSON lacks mailer_armed: %s", raw)
+	}
+}
+
 // TestCollectBoxCarriesOfflineMoveFacts pins Probes.OfflineMove (#339): the
 // facts reach the private Metrics block as offline_move, and an empty
 // report (the box looked and found nothing) is still published, so a door

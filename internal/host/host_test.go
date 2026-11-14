@@ -82,6 +82,9 @@ var expectedUnits = []string{
 	"data-instances.mount",
 	"run-carlos-instances.mount",
 	"run-carlos-logs.mount",
+	"carlos-mailer-arm.path",
+	"carlos-mailer.service",
+	"carlos-mailer.socket",
 }
 
 // requireUnixSockets skips a test when the sandbox forbids unix-socket
@@ -1214,6 +1217,7 @@ func TestBootstrapPrivilegedPlanEnrollsConsumers(t *testing.T) {
 	// of consumer reach).
 	want := [][]string{
 		{"useradd", "--system", "--user-group", "--no-create-home", "--shell", "/usr/sbin/nologin", "carlos"},
+		{"useradd", "--system", "--user-group", "--no-create-home", "--shell", "/usr/sbin/nologin", "carlos-mailer"},
 		{"groupadd", "--system", "carlos-sockets"},
 		{"chown", "-R", "carlos:carlos", "/data"},
 		{"chown", "-R", "carlos:carlos-sockets", "/run/carlos"},
@@ -1226,8 +1230,8 @@ func TestBootstrapPrivilegedPlanEnrollsConsumers(t *testing.T) {
 		t.Errorf("privilegedPlan = %v, want %v", got, want)
 	}
 	// No consumers: same plan minus the usermod tail.
-	if got := privilegedPlan(nil); !reflect.DeepEqual(got, want[:6]) {
-		t.Errorf("privilegedPlan(nil) = %v, want %v", got, want[:6])
+	if got := privilegedPlan(nil); !reflect.DeepEqual(got, want[:7]) {
+		t.Errorf("privilegedPlan(nil) = %v, want %v", got, want[:7])
 	}
 }
 

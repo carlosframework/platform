@@ -411,3 +411,62 @@ func TestAPerRecipientEventThatNamesNobodyIsNotWidened(t *testing.T) {
 		t.Errorf("a bounce naming nobody was widened to %+v", rs)
 	}
 }
+
+// §9.0: the mailer's EmailTags arrive in mail.tags on Send, Delivery, Bounce
+// and Complaint, beside SES's own ses:* tags. Event.Tags keeps the first
+// value of exactly the three attribution tags, cleaned and cut like every
+// other field; it is nil when none is present.
+func TestParseEventKeepsTags(t *testing.T) {
+	long := strings.Repeat("a", maxDiagnosticLen+50)
+	body := []byte(`{
+  "eventType": "Bounce",
+  "mail": {
+    "timestamp": "2026-11-13T08:00:00.000Z",
+    "source": "noreply@docs.bds.oncarlos.com",
+    "messageId": "m-1",
+    "tags": {
+      "ses:caller-identity": ["carlos-mailer-eu-west-1"],
+      "ses:operation": ["SendRawEmail"],
+      "account": ["bds", "second"],
+      "app": ["docs\u0007"],
+      "sender": ["` + long + `"],
+      "forged": ["yes"]
+    }
+  },
+  "bounce": {"bounceType": "Permanent", "bouncedRecipients": [{"emailAddress": "bounce@simulator.amazonses.com"}]}
+}`)
+	ev, err := ParseEvent(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev.Caller != "carlos-mailer-eu-west-1" {
+		t.Fatalf("Caller = %q", ev.Caller)
+	}
+	if len(ev.Tags) != 3 {
+		t.Fatalf("Tags = %#v, want exactly account, app and sender", ev.Tags)
+	}
+	if ev.Tags["account"] != "bds" {
+		t.Errorf("account = %q, want the first value", ev.Tags["account"])
+	}
+	// cleanField replaces a control character rather than keeping it; the
+	// result is not a valid app name, so SenderOfCaller refuses it.
+	if ev.Tags["app"] != "docs " {
+		t.Errorf("app = %q, want the control character replaced", ev.Tags["app"])
+	}
+	if got := ev.Tags["sender"]; len(got) != maxDiagnosticLen {
+		t.Errorf("sender is %d bytes, want it cut to %d", len(got), maxDiagnosticLen)
+	}
+	for _, k := range []string{"forged", "ses:caller-identity", "ses:operation"} {
+		if _, ok := ev.Tags[k]; ok {
+			t.Errorf("Tags kept %q", k)
+		}
+	}
+
+	plain, err := ParseEvent([]byte(`{"eventType":"Send","mail":{"source":"a@lgc.li","tags":{"ses:caller-identity":["carlos-mail-beb-jb-book"]}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plain.Tags != nil {
+		t.Fatalf("an event with no attribution tags has Tags %#v, want nil", plain.Tags)
+	}
+}

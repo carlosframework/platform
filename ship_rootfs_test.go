@@ -119,6 +119,7 @@ func TestShipRootfsFlagRefusals(t *testing.T) {
 		{"rootfs with target", []string{"-app", "shop", "--rootfs", dir, "--processes", procs, "--target", "linux-arm64"}, "--rootfs cannot be combined with --target"},
 		{"rootfs with capabilities", []string{"-app", "shop", "--rootfs", dir, "--processes", procs, "--capabilities", caps}, "--rootfs cannot be combined with --capabilities"},
 		{"rootfs with program-change", []string{"-app", "shop", "--rootfs", dir, "--processes", procs, "--program-change"}, "--rootfs cannot be combined with --program-change"},
+		{"rootfs with mail", []string{"-app", "shop", "--rootfs", dir, "--processes", procs, "--mail", "submit"}, "--rootfs cannot be combined with --mail"},
 		{"rootfs with positional arguments", []string{"-app", "shop", "--rootfs", dir, "--processes", procs, "extra"}, "--rootfs takes the image or directory as its value, so leave the other arguments off"},
 		{"rootfs without processes", []string{"-app", "shop", "--rootfs", dir}, "--rootfs needs --processes, a JSON file holding the release's processes"},
 		{"rootfs without an app", []string{"--rootfs", dir, "--processes", procs}, "usage: carlos ship --app <a> --rootfs <image-or-dir> --processes <file.json> [--hibernate] [--jit]"},

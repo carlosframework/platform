@@ -14,6 +14,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/dnsrec"
+	"github.com/carlosframework/platform/internal/mailwire"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -234,16 +235,63 @@ func TestEnvironmentUserNameFitsIAMAtTheMaxima(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())
 	name := EnvironmentUserName(acct, app, "team")
-	if _, _, _, ok := SenderOfCaller(ctx, s, name); ok {
+	if _, _, _, ok := SenderOfCaller(ctx, s, name, nil); ok {
 		t.Fatal("an unindexed budgeted name resolved")
 	}
 	if err := PutCallerIndex(ctx, s, name, acct, app, SenderAppID, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	for _, caller := range []string{name, "arn:aws:iam::123456789012:user/carlos-mail/" + name} {
-		gotAcct, gotApp, sender, ok := SenderOfCaller(ctx, s, caller)
+		gotAcct, gotApp, sender, ok := SenderOfCaller(ctx, s, caller, nil)
 		if !ok || gotAcct != acct || gotApp != app || sender != SenderAppID {
 			t.Errorf("SenderOfCaller(%q) = %q, %q, %q, %v", caller, gotAcct, gotApp, sender, ok)
 		}
+	}
+}
+
+// Decision 8: an owned environment enabled while its app is paused gets a
+// key that starts INACTIVE, whichever shape the app's pause has: the legacy
+// shape (Provisioned.Active false, no Pause) and the Pause field alone (over
+// a Provisioned block that still says active). The second is what only a
+// reader of EffectivePause gets right.
+func TestEnableEnvironmentUnderAPausedApp(t *testing.T) {
+	for _, shape := range []string{"legacy", "pause-field-only"} {
+		t.Run(shape, func(t *testing.T) {
+			ctx, s, p, pub, now := enableFixture(t)
+			if _, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now); err != nil {
+				t.Fatal(err)
+			}
+			sn, etag, err := GetSender(ctx, s, "bag", "harbourmail", SenderAppID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch shape {
+			case "legacy":
+				sn.Provisioned.Active, sn.Provisioned.PauseKind = false, PauseKindRate
+			case "pause-field-only":
+				sn.Pause = &mailwire.Pause{Kind: PauseKindRate, At: now}
+			}
+			if _, err := PutSender(ctx, s, "bag", "harbourmail", sn, etag); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := appconfig.ApplyEnvironmentOwned(ctx, s, "bag", "harbourmail", "team", "alta",
+				map[string]appconfig.Var{"TEAM_ONLY": {Kind: "env", Value: "1"}}, nil); err != nil {
+				t.Fatal(err)
+			}
+			rec, err := EnableEnvironment(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", "team", now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ep := rec.Environments["team"]
+			if ep == nil || ep.KeyID == "" {
+				t.Fatalf("no environment credential minted: %+v", ep)
+			}
+			if ep.Active {
+				t.Fatal("the environment's record says active under a paused app")
+			}
+			if p.Users[ep.IAMUser].Keys[ep.KeyID].Active {
+				t.Fatal("the environment's key is active at the provisioner under a paused app")
+			}
+		})
 	}
 }

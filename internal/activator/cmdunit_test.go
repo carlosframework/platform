@@ -37,6 +37,9 @@ func TestCmdVarsComposeTheRunEnvironment(t *testing.T) {
 	file := map[string]string{
 		"APP_KEY": "k", "CARLOS_ADMIN_TOKEN": "tok", "CARLOS_CONTROL_SOCKET": "/x", "CARLOS_PURGE": "header",
 		"CARLOS_REGION": "us", "CARLOS_HOST": "liar.example.com", "CARLOS_RUN_ID": "planted",
+		// A one-shot has no control socket, so it cannot submit mail
+		// (Fable P3): the serving generation's CARLOS_MAIL is stripped.
+		"CARLOS_MAIL": "submit",
 	}
 	got := b.cmdVars(rt, file, "/data/instances/h.example.com/app.db", "run_a", "/data/instances/h.example.com/.carlos-run/run_a")
 	want := map[string]string{

@@ -21,9 +21,10 @@ const planNoticeDeliveryTimeout = 15 * time.Second
 
 // StartPlanGracePass measures every plan-governed account against its
 // effective limits, keeps each cap's grace clock and warns owners (plans
-// 4a, spec §6): now, then hourly. With no catalog it does nothing at all.
+// 4a, spec §6): now, then hourly. With no catalog it measures nothing, but
+// still runs the email submission reap for every account (Fable P2-5).
 func (s *Server) StartPlanGracePass(ctx context.Context) {
-	if s.cfg.Releases == nil || s.cfg.PlanCatalog == nil {
+	if s.cfg.Releases == nil {
 		return
 	}
 	t := time.NewTicker(planGracePassInterval)
@@ -39,9 +40,12 @@ func (s *Server) StartPlanGracePass(ctx context.Context) {
 }
 
 // planGracePass is one pass at the given clock. One account's failure
-// never stops the others; a cap that cannot be measured keeps its row.
+// never stops the others; a cap that cannot be measured keeps its row. The
+// email submission reap (gap G4, ruled 2026-11-13) runs for every account,
+// whether or not a catalog governs it or the account is exempt from plans
+// (Fable P2-5): it is not a plan measure.
 func (s *Server) planGracePass(ctx context.Context, now time.Time) {
-	if s.cfg.Releases == nil || s.cfg.PlanCatalog == nil {
+	if s.cfg.Releases == nil {
 		return
 	}
 	accts, err := s.store.Accounts()
@@ -54,9 +58,18 @@ func (s *Server) planGracePass(ctx context.Context, now time.Time) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := s.planGraceAccount(ctx, &accts[i], now); err != nil {
-			log.Printf("console: plan grace %s: %v", accts[i].Sqid, err)
-			jobFailed(ctx, fmt.Errorf("plan grace %s: %w", accts[i].Sqid, err))
+		if s.cfg.PlanCatalog != nil {
+			if err := s.planGraceAccount(ctx, &accts[i], now); err != nil {
+				log.Printf("console: plan grace %s: %v", accts[i].Sqid, err)
+				jobFailed(ctx, fmt.Errorf("plan grace %s: %w", accts[i].Sqid, err))
+			}
+		}
+		// The app-level user of an app switched to submission goes once
+		// its SMTP key has gone unused for a week (gap G4, ruled
+		// 2026-11-13).
+		if err := s.reapSubmittedAppUsers(ctx, &accts[i], now); err != nil {
+			log.Printf("console: plan grace %s: submission reap: %v", accts[i].Sqid, err)
+			jobFailed(ctx, fmt.Errorf("plan grace %s: submission reap: %w", accts[i].Sqid, err))
 		}
 	}
 }

@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/mailwire"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -77,15 +78,16 @@ type Provisioned struct {
 	At        time.Time `json:"at"`
 }
 
-// The two automatic pause kinds SetPaused records (spec §9, I3 review
-// follow-up). A manual (operator-driven) pause carries neither — see
-// Provisioned.PauseKind's own doc comment.
+// The automatic pause kinds SetPaused records (spec §9, I3 review
+// follow-up). A manual (operator-driven) pause carries none — see
+// Provisioned.PauseKind's own doc comment. They are defined once, in
+// internal/mailwire, which the mailer reads without importing this package.
 const (
-	PauseKindCap  = "cap"
-	PauseKindRate = "rate"
+	PauseKindCap  = mailwire.PauseKindCap
+	PauseKindRate = mailwire.PauseKindRate
 	// PauseKindPlan is the account-wide pause at twice the plan's daily
 	// email limit (plans 4b). Like a cap pause it lifts on the UTC day roll.
-	PauseKindPlan = "plan"
+	PauseKindPlan = mailwire.PauseKindPlan
 )
 
 // Standalone is a displayed credential for something not running on CARLOS.
@@ -150,6 +152,19 @@ func (r *Record) sender() *Sender {
 func (s *Sender) record(app string) *Record {
 	return &Record{Schema: Schema, App: app, Declared: s.Declared, Grant: s.Grant,
 		Provisioned: s.Provisioned, Standalone: s.Standalone, Environments: s.Environments, from: s}
+}
+
+// EffectivePause is the pause of the sender this record was read from, by
+// the same rule as the package-level EffectivePause. A record built from
+// nothing has only its Provisioned block to go on.
+func (r *Record) EffectivePause() *mailwire.Pause {
+	if r == nil {
+		return nil
+	}
+	if r.from != nil && r.from.Pause != nil {
+		return r.from.Pause
+	}
+	return EffectivePause(&Sender{Provisioned: r.Provisioned})
 }
 
 // legacySender renders a Record decoded from LegacyKey as the app sender:

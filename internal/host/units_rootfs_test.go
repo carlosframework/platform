@@ -66,11 +66,11 @@ func TestRootfsNamespaceRestatesTheBinaryBlock(t *testing.T) {
 		rfs[d] = true
 	}
 	dropped := map[string]string{
-		"TemporaryFileSystem=/var/cache:ro":                                    "the host's /var is not in an image root (probe root-image, mounts-allowlisted)",
-		"TemporaryFileSystem=/var/lib:ro":                                      "same",
-		"InaccessiblePaths=/etc/carlos /run/carlos-control":                    "neither path exists in an image root (probe etc-carlos, control-unreachable)",
-		"PrivateTmp=yes":                                                       "replaced by a tmpfs on /tmp (probe tmp-private)",
-		"ProtectControlGroups=yes":                                             "replaced by strict (probe cgroup-strict)",
+		"TemporaryFileSystem=/var/cache:ro": "the host's /var is not in an image root (probe root-image, mounts-allowlisted)",
+		"TemporaryFileSystem=/var/lib:ro":   "same",
+		"InaccessiblePaths=/etc/carlos /run/carlos-control -/run/carlos-mailer -/etc/carlos-mailer": "none of these paths exists in an image root (probe etc-carlos, control-unreachable); the mailer's two are optional on the binary templates and absent here for the same reason",
+		"PrivateTmp=yes":           "replaced by a tmpfs on /tmp (probe tmp-private)",
+		"ProtectControlGroups=yes": "replaced by strict (probe cgroup-strict)",
 		"BindReadOnlyPaths=-/run/systemd/resolve/resolv.conf:/etc/resolv.conf": "replaced by root's per-instance copy outside the block (probe dns)",
 	}
 	added := map[string]bool{

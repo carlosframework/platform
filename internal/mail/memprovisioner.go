@@ -7,6 +7,7 @@ package mail
 import (
 	"context"
 	"fmt"
+	"sort"
 	"sync"
 )
 
@@ -229,6 +230,23 @@ func (p *MemProvisioner) AssociateTenantResource(_ context.Context, tenant, reso
 	return nil
 }
 
+// ListTenantResources is every resource ARN associated with tenant.
+func (p *MemProvisioner) ListTenantResources(_ context.Context, tenant string) ([]string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.takeFailure("ListTenantResources"); err != nil {
+		return nil, err
+	}
+	var out []string
+	for arn, ok := range p.TenantResources[tenant] {
+		if ok {
+			out = append(out, arn)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
 func (p *MemProvisioner) DisassociateTenantResource(_ context.Context, tenant, resourceARN string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -337,6 +355,26 @@ func (p *MemProvisioner) ReapKeys(_ context.Context, user string, keep []string)
 		}
 	}
 	return nil
+}
+
+func (p *MemProvisioner) KeyState(_ context.Context, user, keyID string) (KeyState, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.takeFailure("KeyState"); err != nil {
+		return KeyMissing, err
+	}
+	u, ok := p.Users[user]
+	if !ok || u.Deleted {
+		return KeyMissing, nil
+	}
+	k, ok := u.Keys[keyID]
+	switch {
+	case !ok:
+		return KeyMissing, nil
+	case k.Active:
+		return KeyActive, nil
+	}
+	return KeyInactive, nil
 }
 
 func (p *MemProvisioner) DeleteUser(_ context.Context, user string) error {

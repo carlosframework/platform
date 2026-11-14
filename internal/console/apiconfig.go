@@ -749,8 +749,11 @@ func (s *Server) teamApplyEnvironment(ctx context.Context, tv *teamView, envName
 	if err == nil && !found {
 		// A bundle this scope just brought into being: the walks mint its
 		// own platform credentials (§3a), under the lock, best-effort — a
-		// re-enable repairs anything that did not land.
-		s.mintOwnedEnvironment(ctx, tv.acct, tv.app, envName)
+		// re-enable repairs anything that did not land — except a switched
+		// app's From, whose failure the door answers (P2-4).
+		if mintErr := s.mintOwnedEnvironment(ctx, tv.acct, tv.app, envName); mintErr != nil {
+			return removed, mintErr
+		}
 	}
 	return removed, err
 }

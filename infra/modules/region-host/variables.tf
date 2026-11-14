@@ -577,3 +577,33 @@ variable "ingress_target_group_arns" {
     error_message = "ingress_target_group_arns must be distinct Elastic Load Balancing target group ARNs (arn:aws:elasticloadbalancing:<region>:<account>:targetgroup/<name>/<id>)."
   }
 }
+
+variable "mailer" {
+  description = <<-EOT
+    The box-local mailer's IAM user (platform mail submission plan, Task 8).
+    Null, the default, creates nothing: every deployment that has not
+    switched mail submission on. Set, it creates carlos-mailer-<region>
+    under /carlos-mailer/ with SendRawEmail in ses_region and read-only
+    GetObject on the sender, domain and instance records, and NO access
+    key: the operator creates the key and arms each box by hand
+    (docs/mailer-runbook.md). ses_account_id must be the account this
+    module runs in. deployment_bucket_kms_key_arn is only for an SSE-KMS
+    deployment bucket.
+  EOT
+  type = object({
+    ses_region                    = string
+    ses_account_id                = string
+    deployment_bucket_region      = string
+    deployment_bucket_kms_key_arn = optional(string, "")
+  })
+  default = null
+  validation {
+    condition = var.mailer == null || (
+      can(regex("^[a-z]{2}(-[a-z]+)+-[0-9]$", var.mailer.ses_region)) &&
+      can(regex("^[0-9]{12}$", var.mailer.ses_account_id)) &&
+      can(regex("^[a-z]{2}(-[a-z]+)+-[0-9]$", var.mailer.deployment_bucket_region)) &&
+      (var.mailer.deployment_bucket_kms_key_arn == "" || can(regex("^arn:aws[a-z-]*:kms:", var.mailer.deployment_bucket_kms_key_arn)))
+    )
+    error_message = "mailer needs an AWS region for ses_region and deployment_bucket_region, a 12-digit ses_account_id, and a KMS key ARN or nothing for deployment_bucket_kms_key_arn."
+  }
+}
