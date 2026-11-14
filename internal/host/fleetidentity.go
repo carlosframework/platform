@@ -122,10 +122,11 @@ func fleetWakeFor(getenv func(string) string, identity FleetIdentity, identErr e
 			return activator.FleetWake{}
 		}
 		return activator.FleetWakeIdentityUnknown(fleet,
-			fmt.Errorf("CARLOS_REGION=%q places this box on fleet %q, but CARLOS_FLEET is not set", region, fleet))
+			fmt.Errorf("CARLOS_REGION=%q places this box on fleet %q, but CARLOS_FLEET is not set", region, fleet),
+			activator.FleetRecordFrom(store))
 	}
 	fleet := strings.TrimSpace(getenv("CARLOS_FLEET"))
-	return activator.FleetWakeIdentityUnknown(fleet, identErr)
+	return activator.FleetWakeIdentityUnknown(fleet, identErr, activator.FleetRecordFrom(store))
 }
 
 func recheckReplicaPickup(ctx context.Context, launch runLauncher, rt registry.Route) error {

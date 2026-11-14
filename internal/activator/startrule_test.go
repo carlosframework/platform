@@ -614,8 +614,8 @@ func TestMovedInstanceOnACleanBoxRefusesWithoutReplica(t *testing.T) {
 	rt := fleetRoute(b, assignB, true)
 	replicaCalls(t, false)
 	rb, err := wakeOn(t, b, rt, nil)
-	if !errors.Is(err, ErrNothingToRestore) || !strings.Contains(err.Error(), "moved") {
-		t.Fatalf("err %v; want ErrNothingToRestore saying the instance moved", err)
+	if !errors.Is(err, ErrNothingToRestore) || !strings.Contains(err.Error(), "it was tied to this box and there is no saved copy to restore") {
+		t.Fatalf("err %v; want ErrNothingToRestore in the C43 words", err)
 	}
 	if rb.starts != 0 {
 		t.Fatalf("starts = %d", rb.starts)
@@ -627,6 +627,53 @@ func TestMovedInstanceOnACleanBoxRefusesWithoutReplica(t *testing.T) {
 	replicaCalls(t, true)
 	if rb, err := wakeOn(t, b, rt, nil); err != nil || rb.starts != 1 {
 		t.Fatalf("with a replica: err %v starts %d", err, rb.starts)
+	}
+}
+
+// R2 (fleet record labels): the first label of an instance names the box
+// that was serving it, unlabelled. Its copy there carries no assignment
+// marker, so its next wake sets it aside; with no replica in the bucket to
+// restore, the start is refused rather than booted empty, and the refusal
+// names the set-aside copy for the operator.
+func TestFirstLabelOnServingBoxWithoutReplicaRefuses(t *testing.T) {
+	b := testExecBackend(t)
+	rt := fleetRoute(b, assignA, true)
+	want := localCopy(t, rt.DBPath, "") // served unlabelled: no marker
+	replicaCalls(t, false)
+	rb, err := wakeOn(t, b, rt, nil)
+	if !errors.Is(err, ErrNothingToRestore) {
+		t.Fatalf("err %v; want ErrNothingToRestore", err)
+	}
+	if rb.starts != 0 {
+		t.Fatalf("starts = %d; an unmarked copy with no replica must not boot", rb.starts)
+	}
+	entry := assertSetAside(t, b, rt.Host, want)
+	assertGoneFromLive(t, rt.DBPath, want)
+	c43 := "refusing to start shop.example.com empty: it was tied to this box and there is no saved copy to restore. set-aside copies: " + entry
+	if !strings.Contains(err.Error(), c43) {
+		t.Fatalf("the refusal %q is not the C43 text naming the set-aside copy: %q", err, c43)
+	}
+}
+
+// R2: a labelled, moved instance with no local copy, no set-aside copy and
+// no replica refuses to start empty, in the C43 words.
+func TestLabelledInstanceWithNoDatabaseAnywhereRefuses(t *testing.T) {
+	b := testExecBackend(t)
+	rt := fleetRoute(b, assignB, true)
+	replicaCalls(t, false)
+	rb, err := wakeOn(t, b, rt, nil)
+	if !errors.Is(err, ErrNothingToRestore) {
+		t.Fatalf("err %v; want ErrNothingToRestore", err)
+	}
+	const c43 = "refusing to start shop.example.com empty: it was tied to this box and there is no saved copy to restore. set-aside copies: none"
+	if !strings.Contains(err.Error(), c43) {
+		t.Fatalf("err %q; want the C43 text %q", err, c43)
+	}
+	if rb.starts != 0 {
+		t.Fatalf("starts = %d", rb.starts)
+	}
+	if names := supersededEntries(t, b, rt.Host); len(names) != 0 {
+		t.Fatalf("nothing was there to set aside, but entries %q appeared", names)
 	}
 }
 

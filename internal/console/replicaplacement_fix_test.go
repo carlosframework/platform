@@ -3,7 +3,6 @@ package console
 import (
 	"context"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -148,13 +147,30 @@ func TestReplicaLegacyDrainAndDiscoveryAfterDecrease(t *testing.T) {
 			t.Fatal("legacy app kept polling config", cs.gets)
 		}
 	}
-	// Inject the stale SQL state too: classification must depend on the record.
+	// Inject the stale SQL state too: classification must depend on the
+	// record. Each converted record is a labelled one-copy always-on
+	// stateless record with a verified manifest, so the drain moves it
+	// (R3, #1008 option B) rather than skipping it as a replica.
 	if err := fx.st.markReplicaApp(context.Background(), OpsAccountID, "shop", true); err != nil {
 		t.Fatal(err)
 	}
+	var onPi1 []string
+	for _, host := range []string{"a.example.com", "b.example.com"} {
+		if shopRec(t, fx, host).FleetBox == "pi-1" {
+			onPi1 = append(onPi1, host)
+		}
+	}
+	if len(onPi1) == 0 {
+		t.Fatal("no converted record is on pi-1; the drain proves nothing")
+	}
 	stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-1")
-	if err != nil || !slices.Equal(stuck, []string{"shop"}) {
-		t.Fatalf("stranded app was hidden: %v %v", stuck, err)
+	if err != nil || len(stuck) != 0 {
+		t.Fatalf("drainBox = %v, %v; want nothing stranded", stuck, err)
+	}
+	for _, host := range onPi1 {
+		if r := shopRec(t, fx, host); r.FleetBox != "pi-2" || !r.FleetBoxMoved || r.ReplicaAssignment != nil {
+			t.Fatalf("the drain hid %s: %+v", host, r)
+		}
 	}
 }
 

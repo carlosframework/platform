@@ -775,3 +775,39 @@ func TestStatelessObservedUnknownReleaseIsHeld(t *testing.T) {
 		t.Fatalf("incumbent: %+v %v", g, ok)
 	}
 }
+
+// TestLabelledStatelessRowStartsOnTheNewBox (R3, #1008 option B; a pin):
+// a stateless row the console relabelled onto this box (Assigned set,
+// Moved true) starts its stateless generation with no database work. The
+// moved-row start rule (an empty start refused) guards a database the box
+// never had; a stateless generation has none to guard.
+func TestLabelledStatelessRowStartsOnTheNewBox(t *testing.T) {
+	r := newWakeRelRig(t)
+	store := wireStatelessRig(r)
+	r.b.procs["v2"] = map[string]release.Process{release.ProcessWeb: {Command: []string{"serve"}}}
+	r.rt.Region, r.rt.Assigned, r.rt.Moved = "fleet/pi", "2026-11-14T08:00:00.000000000Z", true
+	r.routes.set(r.rt)
+	// The record as the console's relabel left it: on this box, moved.
+	r.a.Fleet = FleetWake{Mode: FleetWakeCheck, Fleet: "pi", Label: "pi-2", Record: func(_ context.Context, rt registry.Route) (*provision.Record, error) {
+		return &provision.Record{Schema: 1, Host: rt.Host, Account: rt.Account, App: rt.App, Region: rt.Region,
+			Channel: rt.Channel, Environment: rt.Environment, Runtime: rt.Runtime, CreatedAt: time.Unix(1, 0),
+			FleetBox: "pi-2", FleetBoxAt: rt.Assigned, FleetBoxMoved: true, ReplicaDeploy: store.snapshot()}, nil
+	}}
+	if err := waitErr(t, r.wake(r.a)); err != nil {
+		t.Fatalf("a moved stateless row did not start: %v", err)
+	}
+	acquires, restores, _ := r.b.counts()
+	if acquires != 0 || restores != 0 || r.b.seedCount() != 0 {
+		t.Fatalf("a moved stateless start did database work: acquire=%d restore=%d seed=%d", acquires, restores, r.b.seedCount())
+	}
+	if len(r.b.started()) == 0 {
+		t.Fatal("a moved stateless row served without a start")
+	}
+	r.a.mu.Lock()
+	e := r.a.entries[r.rt.Host]
+	ok := e != nil && e.gen.Stateless && e.rep == nil && e.proc != nil
+	r.a.mu.Unlock()
+	if !ok {
+		t.Fatal("the moved row's generation is not stateless, or owns a serving replica")
+	}
+}

@@ -675,6 +675,18 @@ type actEntry struct {
 	// proc.Exited() for every pendingStop entry and finishes the stop
 	// (finishPendingStop) the moment it's proven.
 	pendingStop bool
+	// The fleet checkpoint's state (fleet record labels R2), under a.mu.
+	// checkpointBusy is true from finishStop's CloseProven until its
+	// outcome has been handled (closeFleetCheckpoint); checkpointUnproven
+	// marks a stop kept pending over an unproven checkpoint;
+	// checkpointLeft marks one whose checkpoint answered unproven during
+	// Shutdown: nothing retries it and Shutdown does not wait for it, its
+	// lease left to its TTL. checkpointNamed is set once C45 names the
+	// host (nameCheckpointLocked), so it is logged once.
+	checkpointBusy     bool
+	checkpointUnproven bool
+	checkpointLeft     bool
+	checkpointNamed    bool
 	// stopRetrying is true while a retried proc.Stop call for a still-running
 	// pendingStop entry is in flight, so finishPendingStops does not launch a
 	// second one on top of it. stopRetriedAt is when the last retry was
@@ -1502,6 +1514,12 @@ type Service struct {
 	// the host's next wake until the sweep proves it
 	// (reapUnprovenWakesLocked). Under a.mu.
 	unprovenWakes map[string]*unprovenWake
+	// failedWakeCloses are the fleet failed wakes whose first CloseProven
+	// (cleanupFailedWake) is in flight, per host, registered before the
+	// close starts and moved to unprovenWakes, in one critical section,
+	// if it is kept. Shutdown names them (nameUnresolvedCheckpoints).
+	// Under a.mu.
+	failedWakeCloses map[string]*unprovenWake
 	// releaseOps are the rootfs release commands of this box (Plan 3
 	// Group R), one per host: each record owns its release from admission
 	// until its unit is proven gone, whatever happens to the entry, wake
@@ -1725,6 +1743,15 @@ type Service struct {
 	// has returned, before the critical section that ends the wake (wake).
 	// It is a test seam; nil in production.
 	wakeReturned func(host string)
+	// checkpointKept, when set, is called (off a.mu) each time finishStop
+	// keeps a fleet stop or failed wake over an unproven final checkpoint
+	// (R2 of the fleet record labels spec), pending or, during Shutdown,
+	// left. It is a test seam; nil in production.
+	checkpointKept func(host string)
+	// checkpointReturned, when set, is called (off a.mu) once a fleet
+	// stop's CloseProven has returned, before its outcome is handled
+	// (closeFleetCheckpoint). It is a test seam; nil in production.
+	checkpointReturned func(host string, err error)
 }
 
 // New wires the state machine to its side-effect backend and due-time store.
@@ -5222,7 +5249,9 @@ func (a *Service) finishPendingStops() {
 		// A run whose stop was asked for and is not proven, pending stop
 		// or not (re-review 6).
 		a.retryCmdSettlesLocked(e)
-		if !e.pendingStop || len(e.ops.members) > 0 || !a.respawnSettledLocked(e) {
+		// A stop left over its unproven fleet checkpoint at Shutdown is not
+		// tried again (checkpointLeft).
+		if !e.pendingStop || e.checkpointLeft || len(e.ops.members) > 0 || !a.respawnSettledLocked(e) {
 			continue
 		}
 		if e.proc == nil || e.proc.Exited() {
@@ -5422,6 +5451,18 @@ func (a *Service) finishStop(e *actEntry, outcome *stopObservation) {
 			a.mu.Unlock()
 			return
 		}
+	} else if pc, ok := a.fleetProvenCloser(e); ok {
+		// A fleet-placed row's release waits for a proven final checkpoint
+		// (fleet record labels R2): Close releases even when its final
+		// sync fails, so a successor's acquire would prove nothing.
+		// Unproven, the process stays stopped and the lease held and
+		// renewing, and the stop stays pending, as the HA arm's does: the
+		// sweep finishes it once the checkpoint succeeds.
+		var kept bool
+		kept, repErr = a.closeFleetCheckpoint(ctx, e, pc, outcome)
+		if kept {
+			return
+		}
 	} else if e.rep != nil {
 		repErr = e.rep.Close(ctx)
 	}
@@ -5486,6 +5527,239 @@ func (a *Service) finishStop(e *actEntry, outcome *stopObservation) {
 		go a.wake(next)
 	}
 	log.Printf("activator: %s hibernated", e.host)
+}
+
+// provenCloser is the optional half of Rep that a fleet stop releases
+// through (fleet record labels R2): lease's *Replicator. CloseProven
+// releases only over a proven final checkpoint. A Rep without it (a local
+// demo lease, which replicates nothing, or a test fake) closes with Close
+// as before.
+type provenCloser interface {
+	CloseProven(ctx context.Context) error
+}
+
+var _ provenCloser = (*lease.Replicator)(nil)
+
+// fleetProvenCloser is e's replica as a provenCloser when its stop must
+// prove its final checkpoint before the release: a non-HA replica of a
+// fleet-placed row (registry.FleetPlacement of the entry's route region).
+// Takes a.mu for the route; the caller does not hold it.
+func (a *Service) fleetProvenCloser(e *actEntry) (provenCloser, bool) {
+	a.mu.Lock()
+	region, rep := e.route.Region, e.rep
+	a.mu.Unlock()
+	if rep == nil {
+		return nil, false
+	}
+	if _, fleet := registry.FleetPlacement(region); !fleet {
+		return nil, false
+	}
+	pc, ok := rep.(provenCloser)
+	return pc, ok
+}
+
+// failedWakeProvenCloser is a failed wake's replica as a provenCloser when
+// its release must prove its final checkpoint first: a non-HA replica of a
+// fleet-placed row (registry.FleetPlacement of rt's region), as
+// fleetProvenCloser decides for a stop. An HA replica releases through its
+// marker as before.
+func failedWakeProvenCloser(rt registry.Route, l Lease, rep Rep) (provenCloser, bool) {
+	if rep == nil || haHeld(l, rep) {
+		return nil, false
+	}
+	if _, fleet := registry.FleetPlacement(rt.Region); !fleet {
+		return nil, false
+	}
+	pc, ok := rep.(provenCloser)
+	return pc, ok
+}
+
+// closeFailedWakeRep closes a failed wake's replica (cleanupFailedWake,
+// reapUnprovenWake). A fleet one (failedWakeProvenCloser) goes through
+// CloseProven (M1 review Fable P2-1), as a fleet stop does
+// (closeFleetCheckpoint):
+//
+//   - proven: the lease is released, kept false and err nil;
+//   - unproven: kept is true, and the caller retains the wake, the lease
+//     held and renewing. Outside a shutdown C44 is logged and the reaper
+//     retries it; during one, u is left (u.left): nothing retries it,
+//     Shutdown does not wait for it, and the lease runs to its TTL;
+//   - unproven over a lease whose renewal had failed: CloseProven has
+//     abandoned it, and C45 names the host, once (u.named).
+//
+// Any other replica closes with Close, as before. u is the wake's
+// retention, registered by the caller before this starts.
+func (a *Service) closeFailedWakeRep(ctx context.Context, u *unprovenWake) (kept bool, err error) {
+	pc, ok := failedWakeProvenCloser(u.rt, u.lease, u.rep)
+	if !ok {
+		return false, u.rep.Close(ctx)
+	}
+	err = pc.CloseProven(ctx)
+	switch {
+	case errors.Is(err, lease.ErrCheckpointAbandoned):
+		a.mu.Lock()
+		a.nameCheckpointLocked(&u.named, u.rt.Host)
+		a.mu.Unlock()
+	case errors.Is(err, lease.ErrCheckpointUnproven):
+		a.mu.Lock()
+		shutting := a.shuttingDown
+		u.left = shutting
+		a.mu.Unlock()
+		log.Printf("activator: final checkpoint %s: %v", u.rt.Host, err)
+		if !shutting {
+			logCheckpointKept(u.rt.Host)
+		}
+		return true, err
+	}
+	return false, err
+}
+
+// closeFleetCheckpoint is finishStop's release of a fleet-placed row
+// (fleet record labels R2), through CloseProven. kept reports that the
+// stop stays pending (or was left at Shutdown) and finishStop must
+// return; otherwise err is the release's outcome and the stop finishes,
+// unclean when err is not nil. outcome is the stop's, kept with a pending
+// stop:
+//
+//   - proven: the lease is released, err nil;
+//   - unproven, not shutting down: the stop is kept pending
+//     (keepPendingLocked), C44 is logged, and the sweep retries;
+//   - unproven during Shutdown: the stop is kept pending and left
+//     (checkpointLeft): nothing retries it, Shutdown does not wait for it,
+//     and the lease runs to its TTL. Shutdown names it (C45);
+//   - unproven over a lease whose renewal had failed: CloseProven has
+//     abandoned it (lease.ErrCheckpointAbandoned), and C45 names the host.
+//
+// While the call is in flight and until its outcome is handled,
+// e.checkpointBusy registers it, so Shutdown names it from memory if its
+// budget ends meanwhile (nameUnresolvedCheckpoints). Nothing cancels or
+// waits for the call (M1 cut, 8a3d302).
+func (a *Service) closeFleetCheckpoint(ctx context.Context, e *actEntry, pc provenCloser, outcome *stopObservation) (kept bool, err error) {
+	a.mu.Lock()
+	if e.checkpointLeft {
+		a.mu.Unlock()
+		return true, nil
+	}
+	e.checkpointBusy = true
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		e.checkpointBusy = false
+		a.mu.Unlock()
+	}()
+	err = pc.CloseProven(ctx)
+	a.mu.Lock()
+	returned := a.checkpointReturned
+	a.mu.Unlock()
+	if returned != nil {
+		returned(e.host, err)
+	}
+	switch {
+	case errors.Is(err, lease.ErrCheckpointAbandoned):
+		a.mu.Lock()
+		a.nameCheckpointLocked(&e.checkpointNamed, e.host)
+		a.mu.Unlock()
+	case errors.Is(err, lease.ErrCheckpointUnproven):
+		a.mu.Lock()
+		shutting := a.shuttingDown
+		a.keepPendingLocked(e, outcome)
+		e.checkpointUnproven, e.checkpointLeft = true, shutting
+		hook := a.checkpointKept
+		a.mu.Unlock()
+		log.Printf("activator: final checkpoint %s: %v", e.host, err)
+		if !shutting {
+			logCheckpointKept(e.host)
+		}
+		if hook != nil {
+			hook(e.host)
+		}
+		return true, err
+	}
+	return false, err
+}
+
+// logCheckpointKept is the line a fleet stop or failed wake kept over an
+// unproven final checkpoint logs (C44).
+func logCheckpointKept(host string) {
+	// draft for copy review (C44)
+	log.Printf("activator: final checkpoint for %s failed. keeping its lease until the checkpoint succeeds", host)
+}
+
+// nameCheckpointLocked logs C45 for host, unless named says it has been
+// already, and sets named: each fleet checkpoint is named once, by
+// Shutdown's scan or by the call that saw CloseProven abandon it. It logs
+// under a.mu, so Shutdown, whose scan takes a.mu, never returns before a
+// line another call has claimed is out. The caller holds a.mu.
+func (a *Service) nameCheckpointLocked(named *bool, host string) {
+	if *named {
+		return
+	}
+	*named = true
+	prefix := ""
+	if a.shuttingDown {
+		prefix = "shutdown: "
+	}
+	logCheckpointAbandoned(prefix, host)
+}
+
+// logCheckpointAbandoned is the ERROR a fleet checkpoint whose lease is
+// left to its TTL logs, naming the host; prefix says where ("shutdown: "
+// or ""). It is logged only through nameCheckpointLocked.
+func logCheckpointAbandoned(prefix, host string) {
+	// draft for copy review (C45)
+	log.Printf("activator: ERROR: %s%s: its final checkpoint failed, so its lease is not released and frees at its expiry", prefix, host)
+}
+
+// nameUnresolvedCheckpoints is Shutdown's only act on unproven fleet
+// checkpoints (fleet record labels R2; release manager ruling 8a3d302):
+// a scan of memory, under a.mu alone, that names (C45) each one still
+// unresolved, once per host. Nothing is released, abandoned, closed or
+// cancelled, and nothing here waits on litestream or the bucket; each
+// lease runs to its TTL, its renewal ending with the process, and a
+// CloseProven still in flight is left alone. Unresolved is:
+//
+//   - a fleet stop whose checkpoint is in flight or not yet handled
+//     (checkpointBusy), or kept pending, or left, over an unproven one
+//     (checkpointUnproven);
+//   - a fleet failed wake whose first close is in flight
+//     (failedWakeCloses);
+//   - a fleet failed wake retained over its unproven checkpoint, or whose
+//     reaper close is in flight (unprovenWakes, checkpoint or closing).
+func (a *Service) nameUnresolvedCheckpoints() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, e := range a.entries {
+		if e.checkpointBusy || e.checkpointUnproven {
+			a.nameCheckpointLocked(&e.checkpointNamed, e.host)
+		}
+	}
+	for host, u := range a.failedWakeCloses {
+		a.nameCheckpointLocked(&u.named, host)
+	}
+	for host, u := range a.unprovenWakes {
+		if checkpointWake(u) {
+			a.nameCheckpointLocked(&u.named, host)
+		}
+	}
+}
+
+// checkpointWake reports whether a retained failed wake owes only its
+// fleet replica's proven final checkpoint, or has a reaper close of it in
+// flight: Shutdown names it (C45), not as a failed wake not proven
+// stopped. The caller holds a.mu.
+func checkpointWake(u *unprovenWake) bool {
+	if !u.checkpoint && !u.closing {
+		return false
+	}
+	_, fleet := failedWakeProvenCloser(u.rt, u.lease, u.rep)
+	return fleet
+}
+
+// exitUnresolved is Shutdown's return once its budget has ended: unproven
+// fleet checkpoints named, then the rest.
+func (a *Service) exitUnresolved() {
+	a.nameUnresolvedCheckpoints()
+	a.logUnresolvedAtExit()
 }
 
 // Start launches the background sweeper that puts idle instances to sleep and
@@ -6345,15 +6619,15 @@ func (a *Service) Shutdown(ctx context.Context) {
 	// process that finally exits during shutdown still gets its final
 	// checkpoint instead of being abandoned mid-drain.
 	a.finishPendingStops()
-	var waits []chan struct{}
+	var waits []*actEntry
 	var waking []*actEntry
 	for _, e := range a.entries {
 		switch e.state {
 		case actAwake:
 			a.beginStopLocked(e, StopShutdown)
-			waits = append(waits, e.stopped)
+			waits = append(waits, e)
 		case actStopping:
-			waits = append(waits, e.stopped)
+			waits = append(waits, e)
 		case actWaking:
 			// Shutdown covers waking entries too (zero-downtime spec §7.4),
 			// whatever CARLOS_SWAP says. The wake is cancelled, and once it
@@ -6396,25 +6670,34 @@ func (a *Service) Shutdown(ctx context.Context) {
 			case <-poll.C:
 				pollPending()
 			case <-ctx.Done():
-				a.logUnresolvedAtExit()
+				a.exitUnresolved()
 				return
 			}
 		}
 		a.mu.Lock()
 		if a.entries[e.host] == e && e.state == actStopping {
-			waits = append(waits, e.stopped)
+			waits = append(waits, e)
 		}
 		a.mu.Unlock()
 	}
-	for _, w := range waits {
-		for done := false; !done; {
+	// A stop left over its unproven fleet checkpoint (checkpointLeft) is
+	// not waited for: nothing more will happen to it before the process
+	// exits, and its lease runs to its TTL (M1 cut, 8a3d302).
+	left := func(e *actEntry) bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return e.checkpointLeft
+	}
+	for _, e := range waits {
+		for done := left(e); !done; {
 			select {
-			case <-w:
+			case <-e.stopped:
 				done = true
 			case <-poll.C:
 				pollPending()
+				done = left(e)
 			case <-ctx.Done():
-				a.logUnresolvedAtExit()
+				a.exitUnresolved()
 				return
 			}
 		}
@@ -6442,20 +6725,25 @@ func (a *Service) Shutdown(ctx context.Context) {
 	// entry that started it, so Shutdown waits on the records themselves
 	// until each is proven (reapReleaseOpsLocked, inside the same pass) or
 	// the budget ends, and names each one left at exit.
+	//
+	// A failed wake left over its unproven fleet checkpoint (u.left) is not
+	// waited for either. Whatever ends Shutdown, its last act on fleet
+	// checkpoints is to name the unresolved ones (nameUnresolvedCheckpoints).
 	for {
 		a.mu.Lock()
-		left := len(a.unprovenWakes) + len(a.owedReleases) + len(a.releaseOps)
-		if left > 0 {
+		owed := a.unprovenWakesOwedLocked() + len(a.owedReleases) + len(a.releaseOps)
+		if owed > 0 {
 			a.finishPendingStops()
 		}
 		a.mu.Unlock()
-		if left == 0 {
+		if owed == 0 {
+			a.nameUnresolvedCheckpoints()
 			return
 		}
 		select {
 		case <-poll.C:
 		case <-ctx.Done():
-			a.logUnresolvedAtExit()
+			a.exitUnresolved()
 			return
 		}
 	}
@@ -6494,6 +6782,9 @@ func (a *Service) logUnresolvedAtExit() {
 	var held, owed, releasing []string
 	workers := a.workerStraysAtExitLocked()
 	for host, u := range a.unprovenWakes {
+		if checkpointWake(u) {
+			continue // named by C45 (nameUnresolvedCheckpoints)
+		}
 		held = append(held, fmt.Sprintf("%s (generation %d)", host, u.gen.N))
 	}
 	for o := range a.owedReleases {

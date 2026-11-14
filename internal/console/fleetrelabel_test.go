@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,8 +21,9 @@ import (
 	"github.com/carlosframework/platform/internal/status"
 )
 
-// Managed fleets 1b, Task 6: the relabel worker (first labelling from
-// bindings, moves off lost and draining boxes, the pause below the floor),
+// Managed fleets 1b, Task 6: the relabel worker (moves off lost and
+// draining boxes, the pause below the floor; since D2 of the fleet record
+// labels spec it writes no first label),
 // the drain, and the removal rule both detach doors ask (a box that has
 // run instances is detached only with its machine's termination
 // confirmed). App shop
@@ -33,6 +36,23 @@ func bindTo(t *testing.T, fx *consoleFixture, h, box string, at time.Time) {
 	t.Helper()
 	if err := host.WriteFleetBinding(context.Background(), fx.rel,
 		host.FleetBinding{Host: h, Fleet: "pi", Box: box, BoundAt: at.UnixMilli()}, true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// labelOn names box on shop's unlabelled record of h as the console's
+// labelling writes do (writeRelabels' order): the box is marked labelled in
+// the registry, then the record's label is written. The relabel worker no
+// longer writes a first label (D2), so a test that needs a labelled record
+// labels it here.
+func labelOn(t *testing.T, fx *consoleFixture, reg *registry.Registry, h, box string) {
+	t.Helper()
+	rec := shopRec(t, fx, h)
+	if err := reg.MarkFleetBoxLabelled("pi", box, time.Now().UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	want := provision.FleetBoxExpect{Region: rec.Region, Label: rec.FleetBox, CreatedAt: rec.CreatedAt}
+	if err := provision.SetRecordFleetBox(context.Background(), fx.rel, fx.sqid, "shop", h, want, box, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -85,45 +105,51 @@ func beat(t *testing.T, fx *consoleFixture, box string, at time.Time, mut func(*
 	}
 }
 
-func TestFirstLabellingFollowsBindings(t *testing.T) {
-	fx, _, reg := fleetBoxWorld(t, "code-rl-first", "pi-1", "pi-2")
-	for h, box := range map[string]string{"a.example.com": "pi-1", "b.example.com": "pi-1", "c.example.com": "pi-2"} {
-		putFleetRecord(t, fx, "shop", h, nil)
-		bindTo(t, fx, h, box, time.Now())
+// TestFirstLabellingIsOff pins D2 (fleet record labels spec §6): the
+// worker never writes a first label. The fleet is gated open and each
+// record has a binding a box wrote for it after it was created, which is
+// what the removed first labelling followed; the records stay unlabelled
+// across three passes at explicit times, and no box is marked labelled.
+// Each binding is valid by construction: the record is created at base,
+// and its binding is bound a second after the persisted creation time, so
+// the test can pass only because the first labelling is off.
+func TestFirstLabellingIsOff(t *testing.T) {
+	fx, _, reg := fleetBoxWorld(t, "code-rl-first-off", "pi-1", "pi-2")
+	base := time.Now().UTC()
+	hosts := map[string]string{"a.example.com": "pi-1", "b.example.com": "pi-1", "c.example.com": "pi-2"}
+	for h, box := range hosts {
+		putFleetRecord(t, fx, "shop", h, func(r *provision.Record) { r.CreatedAt = base })
+		created := shopRec(t, fx, h).CreatedAt
+		if !created.Equal(base) {
+			t.Fatalf("%s persisted created at %v; want %v", h, created, base)
+		}
+		bindTo(t, fx, h, box, created.Add(time.Second))
 	}
-	relabelPass(t, fx)
-	for h, box := range map[string]string{"a.example.com": "pi-1", "b.example.com": "pi-1", "c.example.com": "pi-2"} {
-		wantLabel(t, shopRec(t, fx, h), box)
+	v, err := fx.srv.loadFleetViewAt(context.Background(), "pi", base)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, l := range []string{"pi-1", "pi-2"} {
-		if b := boxRow(t, reg, l); b.LabelledAt == 0 {
-			t.Fatalf("%s was named on a record and not marked labelled", l)
+	if !v.labelActive() {
+		t.Fatalf("the fleet is not gated open, so the witness proves nothing: %+v", v)
+	}
+	cs := newCountStore(fx.rel)
+	fx.srv.cfg.Releases = cs
+	for i := 1; i <= 3; i++ {
+		if err := fx.srv.fleetRelabelPass(context.Background(), base.Add(time.Duration(i)*time.Minute)); err != nil {
+			t.Fatalf("pass %d: %v", i, err)
+		}
+		for h := range hosts {
+			wantNoLabel(t, shopRec(t, fx, h))
 		}
 	}
-	// Nothing moves on the next pass.
-	before := shopRec(t, fx, "a.example.com").FleetBoxAt
-	relabelPass(t, fx)
-	if r := shopRec(t, fx, "a.example.com"); r.FleetBox != "pi-1" || r.FleetBoxAt != before || r.FleetBoxMoved {
-		t.Fatalf("a second pass changed a: %+v", r)
+	if n := cs.recordPuts(); n != 0 {
+		t.Fatalf("three passes wrote %d records", n)
 	}
-}
-
-func TestFirstLabellingSkipsAnUnboundRecord(t *testing.T) {
-	fx, _, _ := fleetBoxWorld(t, "code-rl-unbound", "pi-1", "pi-2", "pi-3")
-	putFleetRecord(t, fx, "shop", "free.example.com", nil) // no binding at all
-	putFleetRecord(t, fx, "shop", "old.example.com", nil)  // bound before this record was created
-	bindTo(t, fx, "old.example.com", "pi-1", time.Now().Add(-time.Hour))
-	putFleetRecord(t, fx, "shop", "gone.example.com", nil) // bound to a box no longer fresh
-	bindTo(t, fx, "gone.example.com", "pi-3", time.Now())
-	piBeat(t, fx, "pi-3", true, time.Now().Add(-time.Hour), release.FleetBoxLabelFloor)
-	relabelPass(t, fx)
-	for _, h := range []string{"free.example.com", "old.example.com", "gone.example.com"} {
-		wantNoLabel(t, shopRec(t, fx, h))
+	for _, l := range []string{"pi-1", "pi-2"} {
+		if b := boxRow(t, reg, l); b.LabelledAt != 0 {
+			t.Fatalf("%s was marked labelled with no record named on it", l)
+		}
 	}
-	// Bound now: labelled to the box that serves it, never to a clean one.
-	bindTo(t, fx, "free.example.com", "pi-2", time.Now())
-	relabelPass(t, fx)
-	wantLabel(t, shopRec(t, fx, "free.example.com"), "pi-2")
 }
 
 func TestRelabelPassLeavesAnUngatedFleetAlone(t *testing.T) {
@@ -186,14 +212,16 @@ func TestLostBoxMovesToTheSurvivor(t *testing.T) {
 	}
 }
 
+// A move off a lost box that the pass planned loses to a placement change
+// made after the pass read the record.
 func TestRelabelLosesToAPlacementChange(t *testing.T) {
 	fx, _, _ := fleetBoxWorld(t, "code-rl-race", "pi-1", "pi-2")
-	putFleetRecord(t, fx, "shop", "a.example.com", nil)
-	bindTo(t, fx, "a.example.com", "pi-1", time.Now())
+	putFleetRecord(t, fx, "shop", "a.example.com", func(r *provision.Record) { r.FleetBox = "pi-1" })
+	piBeat(t, fx, "pi-1", true, time.Now().Add(-21*time.Minute), release.FleetBoxLabelFloor) // lost
 	ctx := context.Background()
 	v, err := fx.srv.loadFleetView(ctx, "pi")
-	if err != nil || !v.labelActive() {
-		t.Fatalf("view %+v, %v", v, err)
+	if err != nil || !v.Active || v.boxGone("pi-1", time.Now()) == "" {
+		t.Fatalf("view %+v, %v; want pi-1 lost on an active fleet", v, err)
 	}
 	// The app moves to another fleet after the pass read the record.
 	if err := provision.SetRecordRegion(ctx, fx.rel, fx.sqid, "shop", "a.example.com", "fleet/other"); err != nil {
@@ -204,7 +232,7 @@ func TestRelabelLosesToAPlacementChange(t *testing.T) {
 		t.Fatalf("relabelFleet = %d, %v; want nothing moved and no error", moved, err)
 	}
 	r := shopRec(t, fx, "a.example.com")
-	wantNoLabel(t, r)
+	wantNoLabel(t, r) // the region change cleared pi-1; the move did not land
 	if r.Region != "fleet/other" {
 		t.Fatalf("region %q; want the new fleet kept", r.Region)
 	}
@@ -229,11 +257,10 @@ func TestRelabelSkipsAnImportInFlight(t *testing.T) {
 }
 
 func TestBelowFloorBoxPausesAndAlerts(t *testing.T) {
-	fx, token, _ := fleetBoxWorld(t, "code-rl-floor", "pi-1", "pi-2", "pi-3")
+	fx, token, reg := fleetBoxWorld(t, "code-rl-floor", "pi-1", "pi-2", "pi-3")
 	putFleetRecord(t, fx, "shop", "a.example.com", func(r *provision.Record) { r.FleetBox = "pi-1" })
 	putFleetRecord(t, fx, "shop", "b.example.com", nil)
-	bindTo(t, fx, "b.example.com", "pi-2", time.Now())
-	relabelPass(t, fx)
+	labelOn(t, fx, reg, "b.example.com", "pi-2")
 	wantLabel(t, shopRec(t, fx, "b.example.com"), "pi-2") // labels exist now
 
 	piBeat(t, fx, "pi-1", true, time.Now().Add(-21*time.Minute), release.FleetBoxLabelFloor) // lost
@@ -312,10 +339,9 @@ func (f failListStore) List(ctx context.Context, prefix string) ([]string, error
 // listing that fails, both show unknown; a readable box below the floor
 // still shows paused beside an unreadable one.
 func TestLabelsPausedIsUnknownWhenReportsCannotBeRead(t *testing.T) {
-	fx, token, _ := fleetBoxWorld(t, "code-rl-unknown", "pi-1", "pi-2", "pi-3")
+	fx, token, reg := fleetBoxWorld(t, "code-rl-unknown", "pi-1", "pi-2", "pi-3")
 	putFleetRecord(t, fx, "shop", "a.example.com", nil)
-	bindTo(t, fx, "a.example.com", "pi-1", time.Now())
-	relabelPass(t, fx) // pi-1 holds a label: the fleet has labels
+	labelOn(t, fx, reg, "a.example.com", "pi-1") // pi-1 holds a label: the fleet has labels
 	if got := fleetListLabels(t, fx, token); got != "" {
 		t.Fatalf("a current fleet shows labels_paused %q; want it absent", got)
 	}
@@ -343,8 +369,7 @@ func TestLabelsPausedIsUnknownWhenReportsCannotBeRead(t *testing.T) {
 func TestLabelsPausedIsUnknownWhenABoxHasNoReport(t *testing.T) {
 	fx, token, reg := fleetBoxWorld(t, "code-rl-unheard", "pi-1", "pi-2")
 	putFleetRecord(t, fx, "shop", "a.example.com", nil)
-	bindTo(t, fx, "a.example.com", "pi-1", time.Now())
-	relabelPass(t, fx) // pi-1 holds a label: the fleet has labels
+	labelOn(t, fx, reg, "a.example.com", "pi-1") // pi-1 holds a label: the fleet has labels
 	if got := fleetListLabels(t, fx, token); got != "" {
 		t.Fatalf("a current fleet shows labels_paused %q; want it absent", got)
 	}
@@ -365,8 +390,7 @@ func TestLabelsPausedIsUnknownWhenABoxHasNoReport(t *testing.T) {
 func TestOneBoxLabelledFleetStillAlertsOnRollback(t *testing.T) {
 	fx, token, reg := fleetBoxWorld(t, "code-rl-onebox", "pi-1", "pi-2")
 	putFleetRecord(t, fx, "shop", "a.example.com", nil)
-	bindTo(t, fx, "a.example.com", "pi-1", time.Now())
-	relabelPass(t, fx)
+	labelOn(t, fx, reg, "a.example.com", "pi-1")
 	wantLabel(t, shopRec(t, fx, "a.example.com"), "pi-1")
 	// pi-2 never held a label: it detaches at once, leaving pi-1 alone.
 	if code, raw := detachAPI(t, fx, token, "pi-2", false); code != http.StatusOK {
@@ -488,8 +512,7 @@ func drainedPi1(t *testing.T, code string) (*consoleFixture, string, *registry.R
 	t.Helper()
 	fx, token, reg := fleetBoxWorld(t, code, "pi-1", "pi-2")
 	putFleetRecord(t, fx, "shop", "a.example.com", nil)
-	bindTo(t, fx, "a.example.com", "pi-1", time.Now())
-	relabelPass(t, fx)
+	labelOn(t, fx, reg, "a.example.com", "pi-1")
 	wantLabel(t, shopRec(t, fx, "a.example.com"), "pi-1")
 	if code, _, raw := rawReq(t, http.MethodPost, drainURL(fx, "pi-1"), token, `{}`); code != http.StatusOK {
 		t.Fatalf("drain = %d %s", code, raw)
@@ -609,8 +632,7 @@ func TestDetachRefusalSaysDrainThenTerminated(t *testing.T) {
 func TestSilentBoxDetachesOnlyTerminated(t *testing.T) {
 	fx, token, reg := fleetBoxWorld(t, "code-rl-silent", "pi-1", "pi-2")
 	putFleetRecord(t, fx, "shop", "a.example.com", nil)
-	bindTo(t, fx, "a.example.com", "pi-1", time.Now())
-	relabelPass(t, fx)
+	labelOn(t, fx, reg, "a.example.com", "pi-1")
 	piBeat(t, fx, "pi-1", true, time.Now().Add(-21*time.Minute), release.FleetBoxLabelFloor)
 	relabelPass(t, fx)
 	if r := shopRec(t, fx, "a.example.com"); r.FleetBox != "pi-2" {
@@ -635,13 +657,17 @@ func TestSilentBoxDetachesOnlyTerminated(t *testing.T) {
 
 // Review fix round 1, P1: a relabel that lands after the detach door is
 // called and before it takes the fleet's lock names the box on a record.
-// The door must see that and ask for the confirmation, at both doors.
+// The door must see that and ask for the confirmation, at both doors. Since
+// D2 the worker's only relabel is a move: a is on pi-2, pi-2 is lost, and
+// the pass that lands before the lock moves a to pi-1, the box being
+// detached.
 func TestDetachSeesARelabelThatLandsBeforeTheLock(t *testing.T) {
 	for _, door := range []string{"api", "page"} {
 		t.Run(door, func(t *testing.T) {
 			fx, token, reg := fleetBoxWorld(t, "code-rl-race-"+door, "pi-1", "pi-2")
 			putFleetRecord(t, fx, "shop", "a.example.com", nil)
-			bindTo(t, fx, "a.example.com", "pi-1", time.Now())
+			labelOn(t, fx, reg, "a.example.com", "pi-2")
+			piBeat(t, fx, "pi-2", true, time.Now().Add(-21*time.Minute), release.FleetBoxLabelFloor) // lost
 			if b := boxRow(t, reg, "pi-1"); b.LabelledAt != 0 {
 				t.Fatal("pi-1 is labelled before the race")
 			}
@@ -656,7 +682,9 @@ func TestDetachSeesARelabelThatLandsBeforeTheLock(t *testing.T) {
 			} else {
 				refused = strings.Contains(detachPage(t, fx, "pi-1", false), msgDetachNotDrainedPage("pi", "pi-1"))
 			}
-			wantLabel(t, shopRec(t, fx, "a.example.com"), "pi-1")
+			if r := shopRec(t, fx, "a.example.com"); r.FleetBox != "pi-1" || !r.FleetBoxMoved {
+				t.Fatalf("record on %q (moved %v); want moved to pi-1 before the lock", r.FleetBox, r.FleetBoxMoved)
+			}
 			if !refused {
 				t.Fatal("the detach passed on the box as it read it before the relabel")
 			}
@@ -772,5 +800,193 @@ func TestDrainRefusedOnAHostClaimConsole(t *testing.T) {
 	}
 	if _, err := fx.srv.drainBox(context.Background(), "pi", "pi-1"); !errors.Is(err, errFleetDrainHostClaim) {
 		t.Fatalf("drainBox on a host-claim console = %v", err)
+	}
+}
+
+// R3 (#1008 option B): the relabel worker and the drain verify an
+// always-on stateless binary against its selected manifest, so a labelled
+// one-copy stateless record moves off a lost or draining box like any
+// other. shop's edge channel heads a stateless binary release, v1.
+
+// statelessShopWorld is fleetBoxWorld with pi-1 and pi-2 beating at now
+// at the stateless runtime floor, shop's edge head a stateless binary v1,
+// and an always-on binary record of shop at a.example.com labelled pi-1,
+// on channel.
+func statelessShopWorld(t *testing.T, code, channel string, now time.Time) (*consoleFixture, *registry.Registry) {
+	t.Helper()
+	return statelessShopWorldOn(t, code, channel, now, map[string]string{"pi-1": release.StatelessRuntimeFloor, "pi-2": release.StatelessRuntimeFloor})
+}
+
+// statelessShopWorldOn is statelessShopWorld whose boxes (pi-1 among them)
+// beat at now at the releases in beats.
+func statelessShopWorldOn(t *testing.T, code, channel string, now time.Time, beats map[string]string) (*consoleFixture, *registry.Registry) {
+	t.Helper()
+	labels := slices.Sorted(maps.Keys(beats))
+	fx, _, reg := fleetBoxWorld(t, code, labels...)
+	shipStatelessFloorRelease(t, fx, "shop", "v1")
+	if err := release.Promote(context.Background(), fx.rel, fx.priv, fx.sqid, "shop", "edge", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range labels {
+		piBeat(t, fx, b, true, now, beats[b])
+	}
+	putFleetRecord(t, fx, "shop", "a.example.com", func(r *provision.Record) {
+		r.Channel, r.Hibernate, r.FleetBox = channel, new(bool), "pi-1"
+	})
+	return fx, reg
+}
+
+func TestLostBoxMovesAnAlwaysOnStatelessRecord(t *testing.T) {
+	now := time.Now()
+	fx, _ := statelessShopWorld(t, "code-r3-lost", "edge", now)
+	piBeat(t, fx, "pi-1", true, now.Add(-21*time.Minute), release.FleetBoxLabelFloor)
+	if err := fx.srv.RunFleetRelabelPass(context.Background(), now); err != nil {
+		t.Fatal(err)
+	}
+	if r := shopRec(t, fx, "a.example.com"); r.FleetBox != "pi-2" || !r.FleetBoxMoved {
+		t.Fatalf("an always-on stateless record on a lost box: %+v; want moved to pi-2", r)
+	}
+}
+
+func TestDrainMovesAnAlwaysOnStatelessRecord(t *testing.T) {
+	fx, reg := statelessShopWorld(t, "code-r3-drain", "edge", time.Now())
+	stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-1")
+	if err != nil || len(stuck) != 0 {
+		t.Fatalf("drainBox = %v, %v; want nothing stranded", stuck, err)
+	}
+	if r := shopRec(t, fx, "a.example.com"); r.FleetBox != "pi-2" || !r.FleetBoxMoved {
+		t.Fatalf("an always-on stateless record after the drain: %+v; want moved to pi-2", r)
+	}
+	if b := boxRow(t, reg, "pi-1"); b.DrainingSince == 0 {
+		t.Fatal("the drain did not mark pi-1 draining")
+	}
+}
+
+// A stateless release needs a box at the stateless runtime floor
+// (release.StatelessRuntimeFloor), above the label floor. A lost or
+// drained always-on stateless record moves only to such a box: pi-2 is at
+// the label floor alone and would win the tie on its label, so the record
+// goes to pi-3 (M1 review Astra P1-1).
+func TestStatelessMoveSkipsABoxBelowTheRuntimeFloor(t *testing.T) {
+	beats := map[string]string{"pi-1": release.StatelessRuntimeFloor, "pi-2": release.FleetBoxLabelFloor, "pi-3": release.StatelessRuntimeFloor}
+	t.Run("lost box", func(t *testing.T) {
+		now := time.Now()
+		fx, _ := statelessShopWorldOn(t, "code-r3-floor-lost", "edge", now, beats)
+		piBeat(t, fx, "pi-1", true, now.Add(-21*time.Minute), release.StatelessRuntimeFloor)
+		if err := fx.srv.RunFleetRelabelPass(context.Background(), now); err != nil {
+			t.Fatal(err)
+		}
+		if r := shopRec(t, fx, "a.example.com"); r.FleetBox != "pi-3" || !r.FleetBoxMoved {
+			t.Fatalf("a stateless record on a lost box: %+v; want moved to pi-3", r)
+		}
+	})
+	t.Run("drain", func(t *testing.T) {
+		fx, _ := statelessShopWorldOn(t, "code-r3-floor-drain", "edge", time.Now(), beats)
+		stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-1")
+		if err != nil || len(stuck) != 0 {
+			t.Fatalf("drainBox = %v, %v; want nothing stranded", stuck, err)
+		}
+		if r := shopRec(t, fx, "a.example.com"); r.FleetBox != "pi-3" || !r.FleetBoxMoved {
+			t.Fatalf("a stateless record after the drain: %+v; want moved to pi-3", r)
+		}
+	})
+}
+
+// With no other box at the stateless runtime floor, the record is left:
+// the relabel worker logs it, and the drain strands it, naming its app.
+func TestStatelessMoveWithNoBoxAtTheRuntimeFloor(t *testing.T) {
+	beats := map[string]string{"pi-1": release.StatelessRuntimeFloor, "pi-2": release.FleetBoxLabelFloor}
+	t.Run("lost box", func(t *testing.T) {
+		now := time.Now()
+		fx, _ := statelessShopWorldOn(t, "code-r3-nofloor-lost", "edge", now, beats)
+		piBeat(t, fx, "pi-1", true, now.Add(-21*time.Minute), release.StatelessRuntimeFloor)
+		before := *shopRec(t, fx, "a.example.com")
+		var logs bytes.Buffer
+		restore := captureLogTo(&logs)
+		err := fx.srv.RunFleetRelabelPass(context.Background(), now)
+		restore()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r := shopRec(t, fx, "a.example.com"); r.FleetBox != "pi-1" || r.FleetBoxMoved || r.FleetBoxAt != before.FleetBoxAt {
+			t.Fatalf("a stateless record moved below the runtime floor: %+v", r)
+		}
+		if !strings.Contains(logs.String(), "a.example.com") || !strings.Contains(logs.String(), "no box to move to") {
+			t.Fatalf("no log line names the host left without a box:\n%s", logs.String())
+		}
+	})
+	t.Run("drain", func(t *testing.T) {
+		fx, reg := statelessShopWorldOn(t, "code-r3-nofloor-drain", "edge", time.Now(), beats)
+		stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-1")
+		if err != nil || len(stuck) != 1 || stuck[0] != "shop" {
+			t.Fatalf("drainBox = %v, %v; want shop stranded", stuck, err)
+		}
+		if r := shopRec(t, fx, "a.example.com"); r.FleetBox != "pi-1" {
+			t.Fatalf("a refused drain moved a to %q", r.FleetBox)
+		}
+		if b := boxRow(t, reg, "pi-1"); b.DrainingSince != 0 {
+			t.Fatal("a refused drain marked the box draining")
+		}
+	})
+}
+
+// One copy and no assignment: replica placement does nothing with the
+// record, so the relabel is what moves it.
+func TestOneCopyStatelessFailsOverWithoutAssignment(t *testing.T) {
+	now := time.Now()
+	fx, _ := statelessShopWorld(t, "code-r3-onecopy", "edge", now)
+	piBeat(t, fx, "pi-1", true, now.Add(-21*time.Minute), release.FleetBoxLabelFloor)
+	rec := *shopRec(t, fx, "a.example.com")
+	if rec.ReplicaAssignment != nil {
+		t.Fatalf("the record has an assignment: %+v", rec.ReplicaAssignment)
+	}
+	v, err := fx.srv.loadFleetViewAt(context.Background(), "pi", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if action, err := fx.srv.replicaAction(rec, v, 1); err != nil || action.kind != replicaNone {
+		t.Fatalf("replicaAction(one copy, no assignment) = %+v, %v; want nothing", action, err)
+	}
+	if err := fx.srv.RunFleetRelabelPass(context.Background(), now); err != nil {
+		t.Fatal(err)
+	}
+	if r := shopRec(t, fx, "a.example.com"); r.FleetBox != "pi-2" || !r.FleetBoxMoved || r.ReplicaAssignment != nil {
+		t.Fatalf("one-copy stateless record after the pass: %+v; want relabelled to pi-2, no assignment", r)
+	}
+}
+
+// A manifest that cannot be read (the record's channel has no head) leaves
+// the record where it is, logged with its host; the drain refuses it,
+// naming its app.
+func TestUnverifiableManifestLeavesTheRecord(t *testing.T) {
+	now := time.Now()
+	fx, reg := statelessShopWorld(t, "code-r3-unverifiable", "beta", now)
+	piBeat(t, fx, "pi-1", true, now.Add(-21*time.Minute), release.FleetBoxLabelFloor)
+	before := *shopRec(t, fx, "a.example.com")
+	var logs bytes.Buffer
+	restore := captureLogTo(&logs)
+	err := fx.srv.RunFleetRelabelPass(context.Background(), now)
+	restore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := shopRec(t, fx, "a.example.com"); r.FleetBox != "pi-1" || r.FleetBoxMoved || r.FleetBoxAt != before.FleetBoxAt {
+		t.Fatalf("an unverifiable record moved: %+v", r)
+	}
+	if !strings.Contains(logs.String(), "a.example.com") || !strings.Contains(logs.String(), "manifest") {
+		t.Fatalf("no log line names the host and its manifest:\n%s", logs.String())
+	}
+
+	piBeat(t, fx, "pi-1", true, time.Now(), release.FleetBoxLabelFloor)
+	piBeat(t, fx, "pi-2", true, time.Now(), release.FleetBoxLabelFloor)
+	stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-1")
+	if err != nil || len(stuck) != 1 || stuck[0] != "shop" {
+		t.Fatalf("drainBox = %v, %v; want shop stranded", stuck, err)
+	}
+	if r := shopRec(t, fx, "a.example.com"); r.FleetBox != "pi-1" {
+		t.Fatalf("a refused drain moved a to %q", r.FleetBox)
+	}
+	if b := boxRow(t, reg, "pi-1"); b.DrainingSince != 0 {
+		t.Fatal("a refused drain marked the box draining")
 	}
 }

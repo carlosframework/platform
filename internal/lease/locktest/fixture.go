@@ -49,6 +49,10 @@ type LockFixture struct {
 	failWhen    []matchFault
 	beforeWrite func(method, key string)
 	afterWrite  func(method, key string)
+	// replicaFaults is every FailReplicaPuts fault in force, by id, to
+	// its prefix.
+	replicaFaults map[int]string
+	nextFault     int
 }
 
 // matchFault fails the next request of verb whose key and body match.
@@ -171,6 +175,39 @@ func (f *LockFixture) AfterWrite(hook func(method, key string)) {
 	f.afterWrite = hook
 }
 
+// FailReplicaPuts fails every PUT under prefix with 403 AccessDenied,
+// which the SDK does not retry, until heal is called: replication's
+// writes fail, as they do when the bucket refuses them. The prefix's own
+// lock.json is spared, so the lease is still taken, renewed and released.
+// Faults stack; each heal lifts only its own.
+func (f *LockFixture) FailReplicaPuts(prefix string) (heal func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.replicaFaults == nil {
+		f.replicaFaults = map[int]string{}
+	}
+	f.nextFault++
+	id := f.nextFault
+	f.replicaFaults[id] = prefix
+	return func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		delete(f.replicaFaults, id)
+	}
+}
+
+// replicaFaultLocked reports whether a FailReplicaPuts fault covers a PUT
+// of key. The caller holds f.mu.
+func (f *LockFixture) replicaFaultLocked(key string) bool {
+	for _, prefix := range f.replicaFaults {
+		under := prefix == "" || strings.HasPrefix(key, prefix+"/")
+		if under && key != lockKey(prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func (f *LockFixture) storeLocked(key string, body []byte) object {
 	sum := md5.Sum(body)
 	o := object{body: append([]byte(nil), body...), etag: `"` + hex.EncodeToString(sum[:]) + `"`, modified: time.Now().UTC()}
@@ -238,6 +275,9 @@ func (f *LockFixture) serve(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
+	}
+	if !failing && verb == http.MethodPut && f.replicaFaultLocked(key) {
+		status, failing = http.StatusForbidden, true
 	}
 	hook, after := f.beforeWrite, f.afterWrite
 	f.mu.Unlock()

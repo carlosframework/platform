@@ -897,12 +897,13 @@ func TestTwoBoxFleetEndToEnd_Real(t *testing.T) {
 	pi1.mustStop(fleetB)
 }
 
-// TestTwoBoxFleetEndToEnd_RealFirstLabelling is step 5: a fleet whose
-// instances were created and served unlabelled (its boxes below the label
-// floor) is labelled once every box is on the floor, each record to the
-// box its binding names. Nothing moves and nothing is lost: each box sets
-// its copy aside once and restores the same data.
-func TestTwoBoxFleetEndToEnd_RealFirstLabelling(t *testing.T) {
+// TestTwoBoxFleetEndToEnd_RealNoAutomaticFirstLabel is step 5: a fleet
+// whose instances were created and served unlabelled (its boxes below the
+// label floor) stays unlabelled once every box is on the floor. The relabel
+// worker never writes a first label (fleet record labels spec §6 D2), even
+// though each record has a binding its serving box wrote; both boxes keep
+// minting both records, as on main.
+func TestTwoBoxFleetEndToEnd_RealNoAutomaticFirstLabel(t *testing.T) {
 	w := newFleetWorld(t, fleetOpts{rel: "v0.32.9"})
 	pi1, pi2 := w.pi1, w.pi2
 	w.create(fleetA)
@@ -923,6 +924,24 @@ func TestTwoBoxFleetEndToEnd_RealFirstLabelling(t *testing.T) {
 	pi2.write(fleetB, "b1")
 	pi2.mustStop(fleetB)
 
+	// Each wake's binding is one the removed first labelling would have
+	// followed: this fleet, this host, the box that served it, bound no
+	// earlier than the record was created. Checked, so the witness below
+	// cannot pass on a binding that the old code would have refused.
+	for _, c := range []struct{ host, box string }{{fleetA, "pi-1"}, {fleetB, "pi-2"}} {
+		body, _, err := w.store.Get(context.Background(), fleetBindingKey(fleetName, c.host))
+		if err != nil {
+			t.Fatalf("binding of %s: %v", c.host, err)
+		}
+		var b FleetBinding
+		if err := json.Unmarshal(body, &b); err != nil {
+			t.Fatal(err)
+		}
+		if b.Fleet != fleetName || b.Host != c.host || b.Box != c.box || b.BoundAt < w.record(c.host).CreatedAt.UnixMilli() {
+			t.Fatalf("binding of %s %+v is not one the first labelling would follow to %s", c.host, b, c.box)
+		}
+	}
+
 	// While the boxes run an older release the pass labels nothing.
 	pi1.heartbeatRel(w.now, "v0.32.9")
 	pi2.heartbeatRel(w.now, "v0.32.9")
@@ -930,43 +949,26 @@ func TestTwoBoxFleetEndToEnd_RealFirstLabelling(t *testing.T) {
 	w.wantRecord(fleetA, "", false)
 	w.wantRecord(fleetB, "", false)
 
-	// Both boxes reach the floor: the first labelling follows the bindings.
-	w.advance(time.Minute)
-	pi1.heartbeat(w.now)
-	pi2.heartbeat(w.now)
-	w.relabel()
-	w.wantRecord(fleetA, "pi-1", false)
-	w.wantRecord(fleetB, "pi-2", false)
-	w.wantForwards(map[string]string{fleetA: "pi-1", fleetB: "pi-2"})
+	// Both boxes reach the floor: the pass still leaves both unlabelled,
+	// on this pass and the next.
+	for i := 0; i < 2; i++ {
+		w.advance(time.Minute)
+		pi1.heartbeat(w.now)
+		pi2.heartbeat(w.now)
+		w.relabel()
+		w.wantRecord(fleetA, "", false)
+		w.wantRecord(fleetB, "", false)
+	}
+	for _, l := range []string{"pi-1", "pi-2"} {
+		if b := w.boxRow(l); b.LabelledAt != 0 {
+			t.Fatalf("%s was marked labelled with no record named on it", l)
+		}
+	}
 
 	pi1.mustReconcile()
 	pi2.mustReconcile()
-	wantOnly(t, pi1, fleetA)
-	wantOnly(t, pi2, fleetB)
-	for _, c := range []struct {
-		b         *fleetBox
-		host, val string
-	}{{pi1, fleetA, "1"}, {pi2, fleetB, "b1"}} {
-		c.b.mustWake(c.host)
-		if got := c.b.read(c.host); got != c.val {
-			t.Fatalf("%s read %q from %s after the first labelling, want %s", c.b.label, got, c.host, c.val)
-		}
-		if n := len(c.b.setAside(c.host)); n != 1 {
-			t.Fatalf("%s set aside %d copies of %s, want 1", c.b.label, n, c.host)
-		}
-		w.wantLock(c.host, c.b.label)
-		c.b.write(c.host, c.val+"+")
-		c.b.mustStop(c.host)
-		// The next wake keeps the copy: it was kept under this assignment.
-		c.b.mustWake(c.host)
-		if got := c.b.read(c.host); got != c.val+"+" {
-			t.Fatalf("%s read %q from %s on a warm wake, want %s+", c.b.label, got, c.host, c.val)
-		}
-		if n := len(c.b.setAside(c.host)); n != 1 {
-			t.Fatalf("%s set aside %d copies of %s after a warm wake, want still 1", c.b.label, n, c.host)
-		}
-		c.b.mustStop(c.host)
-	}
+	wantOnly(t, pi1, fleetA, fleetB)
+	wantOnly(t, pi2, fleetA, fleetB)
 }
 
 // TestTwoBoxFleetEndToEnd_RealLostBox is step 6: pi-1's agent dies with a

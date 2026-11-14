@@ -51,6 +51,9 @@ func TestFleetWakeForTheBoxEnvironment(t *testing.T) {
 				if got.Err == nil || !strings.Contains(got.Err.Error(), tc.errHas) {
 					t.Fatalf("err = %v, want it to name %q", got.Err, tc.errHas)
 				}
+				if got.Record == nil {
+					t.Fatal("a fleet box with an invalid identity has no record reader for the unlabelled wake fence")
+				}
 			}
 		})
 	}

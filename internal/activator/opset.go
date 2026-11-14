@@ -795,6 +795,18 @@ type unprovenWake struct {
 	// (giveBackAfterStart), held only by its host slice. Every retained
 	// HA wake is proven by haHostEmpty too, whatever else proves it.
 	sliceOnly bool
+	// checkpoint: the generation is proven stopped, and only the fleet
+	// replica's proven final checkpoint is owed (fleet record labels R2,
+	// M1 review Fable P2-1): the reaper retries its CloseProven alone.
+	// closing marks a CloseProven of it in flight (the reaper's, or the
+	// first, cleanupFailedWake's). left marks one kept during Shutdown:
+	// nothing retries it and Shutdown does not wait for it, its lease left
+	// to its TTL. named is set once C45 names the host
+	// (nameCheckpointLocked). All under a.mu.
+	checkpoint bool
+	closing    bool
+	left       bool
+	named      bool
 }
 
 // errWakeUnproven refuses a wake while the host's last failed wake is not
@@ -855,11 +867,26 @@ func (a *Service) failedWakeStopped(rt registry.Route, g Gen, p Proc, launched L
 	return true
 }
 
+// unprovenWakesOwedLocked counts the retained failed wakes Shutdown still
+// waits for: all but those left over an unproven fleet checkpoint
+// (u.left), which nothing retries. The caller holds a.mu.
+func (a *Service) unprovenWakesOwedLocked() int {
+	n := 0
+	for _, u := range a.unprovenWakes {
+		if !u.left {
+			n++
+		}
+	}
+	return n
+}
+
 // reapUnprovenWakesLocked retries each unproven failed wake's proof and,
 // once it holds, gives the lease back. The caller holds a.mu.
 func (a *Service) reapUnprovenWakesLocked() {
 	for host, u := range a.unprovenWakes {
-		if u.busy {
+		// A wake left over its unproven checkpoint at Shutdown is not
+		// tried again (u.left).
+		if u.busy || u.left {
 			continue
 		}
 		// A legacy start's failed wake records its outcome as its entry
@@ -904,6 +931,8 @@ func (a *Service) reapUnprovenWake(host string, u *unprovenWake) {
 	}
 	proven := false
 	switch {
+	case u.checkpoint:
+		proven = true // proven already; only the checkpoint is owed
 	case u.sliceOnly:
 		proven = true
 	case u.legacy:
@@ -926,7 +955,29 @@ func (a *Service) reapUnprovenWake(host string, u *unprovenWake) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	var err error
 	if u.rep != nil {
-		err = u.rep.Close(ctx)
+		// A fleet replica's release proves its final checkpoint first
+		// (closeFailedWakeRep). Unproven outside a shutdown, the wake
+		// stays retained, now owing only the checkpoint, and the next
+		// pass retries it.
+		var kept bool
+		a.mu.Lock()
+		u.closing = true
+		a.mu.Unlock()
+		kept, err = a.closeFailedWakeRep(ctx, u)
+		if kept {
+			cancel()
+			a.mu.Lock()
+			u.closing, u.checkpoint, u.busy = false, true, false
+			hook := a.checkpointKept
+			a.mu.Unlock()
+			if hook != nil {
+				hook(host)
+			}
+			return
+		}
+		a.mu.Lock()
+		u.closing = false
+		a.mu.Unlock()
 		outcome.replicaClosed = err == nil
 	} else if u.lease != nil {
 		err = releaseLease(ctx, u.lease)

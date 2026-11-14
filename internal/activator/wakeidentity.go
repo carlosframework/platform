@@ -133,19 +133,32 @@ var errRecordUnreadUnderLease = errors.New("the instance record could not be rea
 // as the fence.
 var errFleetIdentityUnknown = errors.New("this box is on a fleet but its fleet identity is invalid, so a labelled instance cannot be checked against its record")
 
+// errUnlabelledRecordLabelled is an unlabelled fleet-placed wake refused
+// because its record already names a box or carries copies (R1): the row
+// has not converged, so the local copy may be older than the bucket's.
+// It is wrapped with errRouteChangedUnderLease, which members read as the
+// fence.
+var errUnlabelledRecordLabelled = errors.New("the record is tied to a box, but this route has not caught up")
+
 // FleetWakeMode is how a box treats a labelled wake under the lease.
 type FleetWakeMode int
 
 const (
-	// FleetWakeNone: the box is not on a fleet. No record is read and no
-	// labelled wake is refused for it.
+	// FleetWakeNone: the box is not on a fleet. No record is read: no
+	// labelled wake is refused for it, and an unlabelled fleet-placed wake
+	// is not fenced (R1).
 	FleetWakeNone FleetWakeMode = iota
 	// FleetWakeCheck: the box is on a fleet and knows its label. A labelled
 	// wake reads its record once, which must name the box at rt.Assigned.
+	// An unlabelled fleet-placed wake reads its record once too, which
+	// must still be unlabelled with no copies (the R1 fence,
+	// unlabelledFleetFence).
 	FleetWakeCheck
 	// FleetWakeUnknown: the box is on a fleet (CARLOS_FLEET set, or its
 	// region is a fleet placement) but its fleet identity is invalid. Every
-	// labelled wake is refused, naming the identity error.
+	// labelled wake is refused, naming the identity error. An unlabelled
+	// fleet-placed wake is fenced by its record as on FleetWakeCheck (R1,
+	// failing closed): the fence needs no label of the box's own.
 	FleetWakeUnknown
 )
 
@@ -158,7 +171,9 @@ type FleetWake struct {
 	// Label is the box's own label (FleetWakeCheck).
 	Label string
 	// Record reads a labelled route's instance record (FleetWakeCheck;
-	// FleetRecordFrom). Nil refuses, as an unreadable record does.
+	// FleetRecordFrom), and an unlabelled fleet-placed route's for the R1
+	// fence (FleetWakeCheck, FleetWakeUnknown). Nil refuses, as an
+	// unreadable record does.
 	Record func(ctx context.Context, rt registry.Route) (*provision.Record, error)
 	// Err is why the identity is invalid (FleetWakeUnknown).
 	Err error
@@ -171,12 +186,14 @@ func FleetWakeChecked(label string, store release.Store) FleetWake {
 }
 
 // FleetWakeIdentityUnknown is a box on fleet whose identity did not
-// resolve (err): its labelled wakes are refused.
-func FleetWakeIdentityUnknown(fleet string, err error) FleetWake {
+// resolve (err): its labelled wakes are refused. record reads an
+// unlabelled fleet-placed row's record for the stale wake fence (R1),
+// which needs no label of its own; nil refuses those wakes too.
+func FleetWakeIdentityUnknown(fleet string, err error, record func(context.Context, registry.Route) (*provision.Record, error)) FleetWake {
 	if err == nil {
 		err = errors.New("no reason given")
 	}
-	return FleetWake{Mode: FleetWakeUnknown, Fleet: fleet, Err: err}
+	return FleetWake{Mode: FleetWakeUnknown, Fleet: fleet, Record: record, Err: err}
 }
 
 // routeCurrentUnderLease is the one decision, under the instance lease, of
@@ -185,6 +202,9 @@ func FleetWakeIdentityUnknown(fleet string, err error) FleetWake {
 //
 //   - the box's registry (a.Routes): the row as it is now must be the row
 //     the wake began from (leaseRouteChanged);
+//   - for an unlabelled row placed on a fleet, on a box on a fleet, one GET
+//     of the instance record, which must still be unlabelled with no copies
+//     (unlabelledFleetFence, R1);
 //   - for a labelled row (rt.Assigned set), the box's fleet state
 //     (a.Fleet): not on a fleet, nothing more; on a fleet with a known
 //     label, one GET of the instance record, which must name the box at
@@ -219,6 +239,9 @@ func (a *Service) currentWakeRoute(ctx context.Context, rt registry.Route, worke
 		current = *now
 	}
 	if rt.Assigned == "" && rt.FleetBoxes == "" {
+		if err := a.unlabelledFleetFence(ctx, rt); err != nil {
+			return nil, nil, err
+		}
 		return &current, nil, nil
 	}
 	f := a.Fleet
@@ -264,6 +287,79 @@ func (a *Service) currentWakeRoute(ctx context.Context, rt registry.Route, worke
 			rt.Host, errRouteChangedUnderLease, rec.FleetBox, rec.FleetBoxAt, f.Label, rt.Assigned)
 	}
 	return &current, rec, nil
+}
+
+// unlabelledFleetRow reports whether rt is an unlabelled instance row
+// placed on a fleet: kind instance, no box label, no copies, and a fleet
+// placement. Such a row's wake is fenced by its record
+// (unlabelledFleetFence).
+//
+// Only the instance kind: that is the row minted from an instance record
+// (instances/<host>.json), the record the fence reads and the only one a
+// label is written to. A sidecar row's record is sidecars/<name>.json, so
+// the instance read would always miss and refuse every sidecar wake (M1
+// review Fable P1-1). Provisioned is deliberately not required: an
+// instance row on a fleet stays fenced however it was minted, failing
+// closed.
+func unlabelledFleetRow(rt registry.Route) bool {
+	if rt.Kind != "instance" || rt.Assigned != "" || rt.FleetBoxes != "" {
+		return false
+	}
+	_, ok := registry.FleetPlacement(rt.Region)
+	return ok
+}
+
+// unlabelledFleetFence is R1 of the fleet record labels spec, the stale
+// unlabelled wake fence. An unlabelled row can lag its record: the record
+// is labelled to a box (or given copies) and this box's reconcile has not
+// caught up, so its row still reads unlabelled and its local copy, kept as
+// a warm cache, may be older than the bucket's. On a box on a fleet
+// (FleetWakeCheck, or FleetWakeUnknown, failing closed), an unlabelled
+// fleet-placed row's wake reads the record once and is refused when the
+// record:
+//
+//   - names any FleetBox, even this box's: the row has not converged and
+//     must wake on the labelled path once it has;
+//   - carries a ReplicaAssignment;
+//   - is retired, missing or unreadable (errRecordUnreadUnderLease).
+//
+// Every refusal wraps errRouteChangedUnderLease, the unreadable ones
+// errRecordUnreadUnderLease as well (unlabelledFenceRefusal tells them
+// from other refusals).
+//
+// A box not on a fleet (FleetWakeNone), or a row not placed on one, reads
+// nothing. nil means the wake goes on as before.
+func (a *Service) unlabelledFleetFence(ctx context.Context, rt registry.Route) error {
+	if !unlabelledFleetRow(rt) || a.Fleet.Mode == FleetWakeNone {
+		return nil
+	}
+	if a.Fleet.Record == nil {
+		return fmt.Errorf("%s: refusing to wake: %w: %w: %v", rt.Host, errRouteChangedUnderLease, errRecordUnreadUnderLease, errNoRecordStore)
+	}
+	rec, err := a.Fleet.Record(ctx, rt)
+	if err != nil {
+		return fmt.Errorf("%s: refusing to wake: %w: %w: %v", rt.Host, errRouteChangedUnderLease, errRecordUnreadUnderLease, err)
+	}
+	if rec == nil || rec.Retired {
+		return fmt.Errorf("%s: refusing to wake: %w: %w: it is gone or retired", rt.Host, errRouteChangedUnderLease, errRecordUnreadUnderLease)
+	}
+	switch {
+	case rec.FleetBox != "":
+		return fmt.Errorf("%s: refusing to wake: %w: %w: it names box %q assigned %q",
+			rt.Host, errRouteChangedUnderLease, errUnlabelledRecordLabelled, rec.FleetBox, rec.FleetBoxAt)
+	case rec.ReplicaAssignment != nil:
+		return fmt.Errorf("%s: refusing to wake: %w: %w: it has a copy assignment",
+			rt.Host, errRouteChangedUnderLease, errUnlabelledRecordLabelled)
+	}
+	return nil
+}
+
+// unlabelledFenceRefusal reports whether err, from currentWakeRoute on an
+// unlabelled fleet-placed row, is the R1 fence's refusal (record labelled,
+// given copies, or unreadable) rather than a registry change. A worker
+// refused by it backs off like a crash, without one (runWorkerStart).
+func unlabelledFenceRefusal(err error) bool {
+	return errors.Is(err, errUnlabelledRecordLabelled) || errors.Is(err, errRecordUnreadUnderLease)
 }
 
 // errNoRecordStore is FleetRecordFrom's answer when the box has no

@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/benbjohnson/litestream"
@@ -482,6 +483,9 @@ func (h *Held) newStore(dbPath string, syncInterval time.Duration) (*litestream.
 	}
 	store := litestream.NewStore([]*litestream.DB{db}, compactionLevels)
 	quietStoreLogs(store, db)
+	if d := time.Duration(shutdownSyncTimeout.Load()); d != litestream.DefaultShutdownSyncTimeout {
+		store.SetShutdownSyncTimeout(d)
+	}
 	store.SnapshotInterval = SnapshotInterval
 	store.SnapshotRetention = SnapshotRetention
 	if h.generationPrefix != "" {
@@ -514,13 +518,23 @@ func (h *Held) newStore(dbPath string, syncInterval time.Duration) (*litestream.
 // acquired *before* replication starts and renewed on a ticker; Close stops
 // replication and releases the lease.
 type Replicator struct {
-	leaser        *lss3.Leaser
-	store         *litestream.Store
-	db            *litestream.DB
-	rn            *renewer
-	mu            sync.Mutex
-	busy          bool
-	spent         bool
+	leaser   *lss3.Leaser
+	store    *litestream.Store
+	db       *litestream.DB
+	rn       *renewer
+	mu       sync.Mutex
+	busy     bool
+	spent    bool
+	tornDown bool // a non-HA teardown has begun (claimTeardown); guarded by mu
+	closing  bool // a non-HA Close or CloseProven is syncing (beginClose); guarded by mu
+	// No lock is held across a sync (M1 cut, 8a3d302; Astra N1):
+	// litestream's DB.Sync can wait on the bucket behind the monitor, and
+	// no other path may wait with it. A teardown is terminal through mu
+	// alone (tornDown, beginClose). Production never tears a replicator
+	// down while one of its syncs runs: Close and CloseProven tear down
+	// only after their own sync (beginClose serialises them), and nothing
+	// abandons one from outside. Only a test's Abandon (a box's crash)
+	// can race a sync in flight.
 	poison        error
 	replicaClient litestream.ReplicaClient // private local-replica test seam
 	// An HA replicator's (Held.Replicate carries them over): it releases
@@ -609,8 +623,10 @@ func (r *Replicator) SyncAndWait(ctx context.Context) error {
 		if r.finalized {
 			return ErrSpent
 		}
+		return r.db.SyncAndWait(ctx)
 	}
-	return r.db.SyncAndWait(ctx)
+	// A non-HA replicator syncs nothing once torn down (ErrSpent).
+	return r.guardedSync(ctx, false)
 }
 
 // Err reports whether lease renewal has failed (leadership lost).
@@ -624,20 +640,79 @@ func (r *Replicator) Lost() <-chan struct{} { return r.rn.lost }
 
 // Abandon stops lease renewal and replication WITHOUT the final sync or the
 // lease release — the wreckage a crashed box leaves behind: lock.json simply
-// expires on its TTL, and the replica holds whatever was last synced. It
-// exists so tests can simulate hard box death in-process; production code has
-// no reason to call it (a real crash needs no help).
-func (r *Replicator) Abandon(ctx context.Context) {
+// expires on its TTL, and the replica holds whatever was last synced. Tests
+// use it to simulate hard box death in-process. In production only
+// CloseProven calls it, over a failed checkpoint whose lease no longer
+// renews (ErrCheckpointAbandoned). An agent's Shutdown never does: it
+// leaves an unproven fleet checkpoint as it is, and renewal ends with the
+// process (M1 cut, 8a3d302). Pass a context that is already done for no
+// further sync attempt at all.
+//
+// A non-HA replicator is torn down once: an Abandon after Close or another
+// Abandon does nothing (claimTeardown), and a Close or CloseProven after it
+// answers ErrSpent with no I/O.
+func (r *Replicator) Abandon(ctx context.Context) { r.abandon(ctx) }
+
+// abandon is Abandon, reporting whether this call is the one that tore a
+// non-HA replicator down: false when a teardown had already begun. An HA
+// replicator always answers true.
+func (r *Replicator) abandon(ctx context.Context) bool {
+	if r.ha {
+		r.rn.stop()                          // deliberately no ReleaseLease — the TTL is the point
+		_, _ = r.finalize(ctx, false, false) // the one teardown; a later release never syncs
+		return true
+	}
+	if !r.claimTeardown() {
+		return false
+	}
 	r.rn.stop() // deliberately no ReleaseLease — the TTL is the point
 	// litestream's only teardown is Close, which includes a sync a real crash
 	// would skip; it ships nothing as long as the caller killed the writer
 	// first, and reclaims the replication goroutines either way.
-	if r.ha {
-		_, _ = r.finalize(ctx, false, false) // the one teardown; a later release never syncs
-		return
-	}
 	_ = r.store.Close(ctx)
 	r.closeDone()
+	return true
+}
+
+// claimTeardown reports whether the caller is the one to tear a non-HA
+// replicator down (Close or Abandon); false once another has. It ends any
+// close's sync phase (closing). It takes mu only, never a lock a sync
+// holds.
+func (r *Replicator) claimTeardown() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.tornDown {
+		return false
+	}
+	r.tornDown, r.closing = true, false
+	return true
+}
+
+// beginClose claims a non-HA Close's or CloseProven's sync phase, before
+// any sync: false once a teardown has begun or another close is syncing,
+// and the caller then does nothing at all (ErrSpent). A close whose
+// checkpoint stays unproven ends the phase (endClose) so it can be tried
+// again; one that tears down ends it in claimTeardown.
+func (r *Replicator) beginClose() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.tornDown || r.closing {
+		return false
+	}
+	r.closing = true
+	return true
+}
+
+func (r *Replicator) endClose() {
+	r.mu.Lock()
+	r.closing = false
+	r.mu.Unlock()
+}
+
+func (r *Replicator) isTornDown() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.tornDown
 }
 
 // Close stops replication (final sync included via litestream's DB.Close)
@@ -647,15 +722,32 @@ func (r *Replicator) Close(ctx context.Context) error {
 	if r.ha {
 		return r.closeHA(ctx)
 	}
+	// A teardown is terminal: once one has begun (or another close is
+	// syncing), nothing is synced, reopened or released (M1 review Astra
+	// P2-1).
+	if !r.beginClose() {
+		return ErrSpent
+	}
 	// Force one full sync before teardown. litestream's DB.Close only
 	// final-syncs an *initialized* DB, and initialization happens on the
 	// monitor's first pass — so a checkpoint within ~a second of Replicate
 	// could silently ship nothing (a drain right after a wake, caught by the
-	// mesh live test: the replica held no restorable snapshot). SyncAndWait
+	// mesh live test: the replica held no restorable snapshot). The sync
 	// forces init + a replica sync; its error is deliberately dropped — with
 	// the DB now initialized, store.Close's own final sync is the one that
 	// counts, and its error is returned.
-	_ = r.db.SyncAndWait(ctx)
+	_ = r.guardedSync(ctx, false)
+	return r.teardownAndRelease(ctx)
+}
+
+// teardownAndRelease is a non-HA close's teardown once its sync phase is
+// over: the store closed (its own final sync included), then the lease
+// released under a budget of its own. ErrSpent, with nothing released,
+// when an abandonment tore the replicator down meanwhile.
+func (r *Replicator) teardownAndRelease(ctx context.Context) error {
+	if !r.claimTeardown() {
+		return ErrSpent // abandoned meanwhile: nothing is released
+	}
 	err := r.store.Close(ctx)
 	r.closeDone()
 
@@ -674,6 +766,217 @@ func (r *Replicator) Close(ctx context.Context) error {
 		}
 	}
 	return err
+}
+
+// ErrCheckpointUnproven is CloseProven's answer when the forced final sync
+// failed: the replica may not hold the last writes, so the lease was not
+// released. Replication still runs and the lease is still held and
+// renewing, so a later CloseProven can prove the checkpoint and release.
+var ErrCheckpointUnproven = errors.New("lease: final checkpoint not confirmed")
+
+// ErrCheckpointAbandoned is CloseProven's answer when the forced final sync
+// failed and the lease's renewal had already failed (Err): the replicator
+// is torn down without releasing the lease, which frees at its expiry. The
+// stop can finish, unclean; a retry could neither renew the lease nor
+// prove anything a successor could rely on.
+var ErrCheckpointAbandoned = errors.New("lease: final checkpoint not confirmed and the lease no longer renews; left to expire")
+
+// CloseProven is Close for a stop whose release must prove its final
+// checkpoint first (fleet record labels R2): the forced sync that Close
+// runs and ignores (guardedSync) is load-bearing. When it fails, nothing is
+// torn down and nothing released: the answer wraps ErrCheckpointUnproven
+// and the cause, replication keeps running and the lease stays held and
+// renewing, so the caller can call CloseProven again. When it succeeds,
+// CloseProven does exactly what Close does. So it does over a failed sync
+// that is a proven-empty checkpoint (provenEmpty: no local database file,
+// and nothing ever shipped to the prefix), the one failure that releases.
+//
+// A failed sync over a lease whose renewal has already failed (Err) is
+// different: that error latches on one failed renewal or a local pause,
+// and does not mean another box holds the lock. lock.json may still be
+// ours and unexpired, so releasing it would hand over unproven state. The
+// replicator is abandoned instead (Abandon: renewal and replication
+// stopped, no further sync, no release), the lock runs to its TTL, and the
+// answer wraps ErrCheckpointAbandoned, the prefix and the cause. An HA
+// replicator releases through its marker (closeHA) either way.
+//
+// Once a teardown has begun (a Close, an abandonment) CloseProven answers
+// ErrSpent before any sync, as Close does; an abandonment that lands while
+// its sync is in flight (a test's Abandon; production has none) makes it
+// answer ErrSpent too, with nothing released.
+func (r *Replicator) CloseProven(ctx context.Context) error {
+	if r.ha {
+		return r.closeHA(ctx)
+	}
+	if !r.beginClose() {
+		return ErrSpent // torn down, or another close is syncing: nothing more
+	}
+	err := r.guardedSync(ctx, true)
+	if err == nil {
+		return r.teardownAndRelease(ctx)
+	}
+	if r.isTornDown() {
+		// Abandoned while the checkpoint was in flight, which answers for
+		// the lease.
+		return fmt.Errorf("%w: the final checkpoint failed and the replicator was torn down meanwhile: %w", ErrSpent, err)
+	}
+	if empty, eerr := r.provenEmpty(ctx); eerr == nil && empty {
+		// Nothing to checkpoint: a proven-empty checkpoint, released as
+		// Close releases (M1 review Astra P1-2).
+		return r.teardownAndRelease(ctx)
+	}
+	r.endClose()
+	if lost := r.rn.Err(); lost != nil {
+		done, cancel := context.WithCancel(context.Background())
+		cancel() // no further sync: the checkpoint just failed
+		if !r.abandon(done) {
+			// Torn down meanwhile by another caller, which answers for
+			// the lease.
+			return fmt.Errorf("%w: the final checkpoint failed and the replicator was torn down meanwhile: %w", ErrSpent, err)
+		}
+		return fmt.Errorf("%w: %s (renewal: %v): %w", ErrCheckpointAbandoned, r.leaser.Path, lost, err)
+	}
+	return fmt.Errorf("%w: %w", ErrCheckpointUnproven, err)
+}
+
+// provenEmpty reports whether a non-HA replicator positively has nothing
+// to checkpoint (M1 review Astra P1-2, controller ruling): a fleet binary
+// that never creates its database leaves litestream's DB uninitialized,
+// and its replica sync can never succeed (no position, waiting for data),
+// so without this its stop would stay pending forever. Both halves are
+// observed, never inferred from the sync's error:
+//
+//   - the local database file does not exist now, at stop time (the
+//     writer is already stopped): there is nothing on disk to ship;
+//   - the replica prefix holds no LTX file at any level, 0 to
+//     litestream.SnapshotLevel: nothing was ever shipped there, by this
+//     lease or any other, so this lease neither shipped nor restored a
+//     generation (a wake restores only from this prefix, and a restore
+//     would have created the file).
+//
+// Any error, or any file found, is false: the checkpoint stays unproven.
+// It costs one LIST per level, and runs only after a failed final sync
+// over a missing database.
+func (r *Replicator) provenEmpty(ctx context.Context) (bool, error) {
+	if _, err := os.Stat(r.db.Path()); !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if r.db.Replica == nil || r.db.Replica.Client == nil {
+		return false, fmt.Errorf("no replica configured")
+	}
+	for level := 0; level <= litestream.SnapshotLevel; level++ {
+		itr, err := r.db.Replica.Client.LTXFiles(ctx, level, 0, false)
+		if err != nil {
+			return false, err
+		}
+		found := itr.Next()
+		err = itr.Close()
+		if found {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// guardedSync is litestream's DB.SyncAndWait, the database sync and then
+// the replica sync, for a non-HA replicator, guarded against its teardown:
+// ErrSpent, with nothing synced, once a teardown has begun (a completed
+// teardown is terminal; litestream's DB.init would reopen a closed
+// database, and nothing would close it again). No lock is held across
+// either sync (M1 cut, Astra N1): DB.Sync waits for the database's exec
+// lock, which the monitor can hold while it waits on the bucket. hook runs
+// the test seams, CloseProven's: closeProvenDBSync just before the
+// database sync and closeProvenReplicaSync between the two. The replica
+// sync waits for any replication already in flight whatever ctx says.
+func (r *Replicator) guardedSync(ctx context.Context, hook bool) error {
+	if r.db.Replica == nil {
+		return fmt.Errorf("no replica configured")
+	}
+	if r.isTornDown() {
+		return ErrSpent
+	}
+	if h := closeProvenDBSync.Load(); hook && h != nil {
+		(*h)()
+	}
+	err := r.db.Sync(ctx)
+	if err != nil {
+		return fmt.Errorf("db sync: %w", err)
+	}
+	if h := closeProvenReplicaSync.Load(); hook && h != nil {
+		(*h)()
+	}
+	if r.isTornDown() {
+		return ErrSpent
+	}
+	if err := r.db.Replica.Sync(ctx); err != nil {
+		return fmt.Errorf("replica sync: %w", err)
+	}
+	return nil
+}
+
+// closeProvenReplicaSync, when set, runs in CloseProven between its
+// database sync and its replica sync. A test seam; nil in production.
+var closeProvenReplicaSync atomic.Pointer[func()]
+
+// SetCloseProvenReplicaSyncHookForTest sets the hook CloseProven runs
+// between its database sync and its replica sync, and returns the
+// restore. Process-global, like SetShutdownSyncTimeoutForTest.
+func SetCloseProvenReplicaSyncHookForTest(hook func()) (restore func()) {
+	var p *func()
+	if hook != nil {
+		p = &hook
+	}
+	prev := closeProvenReplicaSync.Swap(p)
+	return func() { closeProvenReplicaSync.Store(prev) }
+}
+
+// closeProvenDBSync, when set, runs in CloseProven just before its
+// database sync: where litestream's DB.Sync waits for the database's
+// exec lock, which its background monitor can hold while it waits on the
+// bucket (M1 review Astra N1). A test seam; nil in production.
+var closeProvenDBSync atomic.Pointer[func()]
+
+// SetCloseProvenDBSyncHookForTest sets the hook CloseProven runs just
+// before its database sync, and returns the restore. A hook that blocks
+// stands in for a DB.Sync held behind a monitor waiting on the bucket.
+// Process-global, like SetCloseProvenReplicaSyncHookForTest.
+func SetCloseProvenDBSyncHookForTest(hook func()) (restore func()) {
+	var p *func()
+	if hook != nil {
+		p = &hook
+	}
+	prev := closeProvenDBSync.Swap(p)
+	return func() { closeProvenDBSync.Store(prev) }
+}
+
+// LoseLeaseForTest latches r's lease as lost with err, as a failed renewal
+// does, without touching lock.json. A test seam: a witness needs the loss
+// at a known point, not at the next renewal tick.
+func LoseLeaseForTest(r *Replicator, err error) {
+	r.rn.mu.Lock()
+	defer r.rn.mu.Unlock()
+	r.rn.loseLocked(err)
+}
+
+// shutdownSyncTimeout is how long a store's Close retries its final sync
+// (litestream's ShutdownSyncTimeout), in nanoseconds. Production keeps
+// litestream's default; SetShutdownSyncTimeoutForTest changes it.
+var shutdownSyncTimeout atomic.Int64
+
+func init() { shutdownSyncTimeout.Store(int64(litestream.DefaultShutdownSyncTimeout)) }
+
+// SetShutdownSyncTimeoutForTest sets how long the stores of replicators
+// created from now on retry their final sync at Close; 0 tries once. It
+// returns the restore. A test seam: a test whose final sync fails on
+// purpose need not wait out litestream's default 30 seconds of retries.
+// The setting is process-global, so it is safe only while no t.Parallel
+// test in the calling package (or in package lease) creates replicators.
+func SetShutdownSyncTimeoutForTest(d time.Duration) (restore func()) {
+	prev := shutdownSyncTimeout.Swap(int64(d))
+	return func() { shutdownSyncTimeout.Store(prev) }
 }
 
 // Restore pulls the newest replicated state of s3://bucket/prefix into

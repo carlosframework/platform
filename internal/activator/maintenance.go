@@ -487,7 +487,50 @@ func (a *Service) cleanupFailedWake(ctx context.Context, e *actEntry, rt registr
 	if w.rep != nil {
 		closeCtx, closeCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer closeCancel()
-		w.stopOutcome.replicaClosed = w.rep.Close(closeCtx) == nil
+		// A fleet replica's release proves its final checkpoint first
+		// (fleet record labels R2, M1 review Fable P2-1): the wake may
+		// have written (boot migrations) before it failed. Unproven, the
+		// wake is retained as an unproven one, its lease held and
+		// renewing: outside a shutdown the reaper retries the checkpoint
+		// alone; during one it is left to its TTL. A fleet close is
+		// registered before it starts (failedWakeCloses, M1 review Astra
+		// item 4), so Shutdown names it (C45) if its budget ends while the
+		// close is in flight, and it moves to unprovenWakes in the same
+		// critical section that unregisters it.
+		u := &unprovenWake{rt: rt, gen: w.gen, proc: w.proc, lease: lease, rep: w.rep, build: w.spawnIdentity,
+			layout: w.launchLayout, checkpoint: true}
+		_, fleet := failedWakeProvenCloser(rt, lease, w.rep)
+		if fleet {
+			a.mu.Lock()
+			if a.failedWakeCloses == nil {
+				a.failedWakeCloses = make(map[string]*unprovenWake)
+			}
+			u.closing = true
+			a.failedWakeCloses[rt.Host] = u
+			a.mu.Unlock()
+		}
+		kept, err := a.closeFailedWakeRep(closeCtx, u)
+		a.mu.Lock()
+		if fleet && a.failedWakeCloses[rt.Host] == u {
+			delete(a.failedWakeCloses, rt.Host)
+		}
+		u.closing = false
+		var hook func(string)
+		if kept {
+			if a.unprovenWakes == nil {
+				a.unprovenWakes = make(map[string]*unprovenWake)
+			}
+			a.unprovenWakes[rt.Host] = u
+			hook = a.checkpointKept
+		}
+		a.mu.Unlock()
+		if kept {
+			if hook != nil {
+				hook(rt.Host)
+			}
+			return
+		}
+		w.stopOutcome.replicaClosed = err == nil
 		w.stopOutcome.leaseReleased = w.stopOutcome.replicaClosed
 		return
 	}

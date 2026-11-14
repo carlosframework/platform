@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -414,5 +415,223 @@ func TestMarkerPutIsOneRequestPerAttempt(t *testing.T) {
 	attempt("AcquireHA's settle", func() error {
 		_, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1}, hafresh.Proofs{LocalEligible: func() bool { return true }})
 		return err
+	})
+}
+
+// rowsIn counts t's rows in the database at path.
+func rowsIn(t *testing.T, path string) int {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM t`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// Fleet record labels R2: a fleet stop's final checkpoint must succeed
+// before its lease is released. CloseProven's forced sync is load-bearing:
+// while replica writes fail it answers ErrCheckpointUnproven and keeps the
+// lease held and renewing, replication still running, so a later
+// CloseProven over a healed bucket ships the last write and only then
+// releases.
+func TestCloseProvenKeepsTheLeaseWhenTheFinalSyncFails(t *testing.T) {
+	fx := leasetest.NewLockFixture(t)
+	prefix := "instances/proven.example.com"
+	h, err := lease.Acquire(ctx, fx.Bucket, prefix, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbPath := tempDB(t)
+	r, err := h.Replicate(ctx, dbPath, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := false
+	t.Cleanup(func() {
+		if !closed {
+			r.Abandon(ctx)
+		}
+	})
+	if err := r.SyncAndWait(ctx); err != nil {
+		t.Fatalf("first sync: %v", err)
+	}
+
+	heal := fx.FailReplicaPuts(prefix)
+	addRows(t, dbPath, 5) // the last write, not yet in the bucket
+	err = r.CloseProven(ctx)
+	if !errors.Is(err, lease.ErrCheckpointUnproven) {
+		t.Fatalf("CloseProven over failing replica writes = %v, want ErrCheckpointUnproven", err)
+	}
+	if fx.LockBody(prefix) == nil {
+		t.Fatal("an unproven checkpoint released the lease: lock.json is gone")
+	}
+	if err := r.Err(); err != nil {
+		t.Fatalf("an unproven checkpoint gave up the lease: %v", err)
+	}
+
+	heal()
+	if err := r.CloseProven(ctx); err != nil {
+		t.Fatalf("CloseProven once healed: %v", err)
+	}
+	closed = true
+	if body := fx.LockBody(prefix); body != nil {
+		t.Fatalf("a proven checkpoint kept the lease: lock.json is %s", body)
+	}
+	restored := filepath.Join(t.TempDir(), "restored.db")
+	if ok, err := lease.Restore(ctx, restored, fx.Bucket, prefix, ""); err != nil || !ok {
+		t.Fatalf("restore: %v (restored %v)", err, ok)
+	}
+	if n := rowsIn(t, restored); n != 15 {
+		t.Fatalf("restored %d rows, want 15: the last write did not reach the bucket", n)
+	}
+}
+
+// R2 review fix: a failed renewal latches the lease lost without meaning
+// another box holds the lock, and a bucket fault that fails the final sync
+// fails renewals too. CloseProven over a failed sync and a lease whose
+// renewal has failed must not release: lock.json is still ours and
+// unexpired. It abandons (no DELETE, renewal stopped, replicator ended) and
+// answers ErrCheckpointAbandoned naming the prefix, so the stop can finish
+// unclean rather than wait forever.
+func TestCloseProvenAbandonsWhenTheLeaseIsLost(t *testing.T) {
+	fx := leasetest.NewLockFixture(t)
+	prefix := "instances/lost.example.com"
+	h, err := lease.Acquire(ctx, fx.Bucket, prefix, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbPath := tempDB(t)
+	r, err := h.Replicate(ctx, dbPath, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := false
+	t.Cleanup(func() {
+		if !closed {
+			r.Abandon(ctx)
+		}
+	})
+	if err := r.SyncAndWait(ctx); err != nil {
+		t.Fatalf("first sync: %v", err)
+	}
+	t.Cleanup(fx.FailReplicaPuts(prefix))
+	addRows(t, dbPath, 5) // the last write, which the final sync cannot ship
+	// The lock's own writes fail too from here, as the bucket fault that
+	// fails the sync fails a renewal; the loss is latched at once.
+	fx.FailNextMatching("PUT", 403, func(k string, _ []byte) bool { return k == prefix+"/lock.json" })
+	fx.FailNextMatching("DELETE", 403, func(k string, _ []byte) bool { return k == prefix+"/lock.json" })
+	lease.LoseLeaseForTest(r, errors.New("renewal: AccessDenied"))
+	lock := fx.LockBody(prefix)
+	before := len(fx.Requests())
+
+	err = r.CloseProven(ctx)
+	closed = true
+	if !errors.Is(err, lease.ErrCheckpointAbandoned) || errors.Is(err, lease.ErrCheckpointUnproven) {
+		t.Fatalf("CloseProven over a failed sync and a lost lease = %v, want ErrCheckpointAbandoned only", err)
+	}
+	if !strings.Contains(err.Error(), prefix) {
+		t.Fatalf("the answer %q does not name %s", err, prefix)
+	}
+	if got := fx.LockBody(prefix); !bytes.Equal(got, lock) {
+		t.Fatalf("lock.json changed: %s, want it left as it was (%s) to run to its TTL", got, lock)
+	}
+	for _, req := range fx.Requests()[before:] {
+		if strings.Contains(req, "lock.json") {
+			t.Fatalf("CloseProven touched the lock (%s): an abandoned lease is never released", req)
+		}
+	}
+	select {
+	case <-r.Done():
+	default:
+		t.Fatal("the replicator was not torn down")
+	}
+}
+
+// M1 review Astra P1-2: a fleet binary that never creates its database
+// has nothing to checkpoint, and its stop must still finish. With no
+// local database file and nothing at all in the prefix (no LTX file at
+// any level: nothing was ever shipped there, so nothing was restored
+// from it either), CloseProven's failed sync is a proven-empty checkpoint
+// and it releases as Close does.
+func TestCloseProvenReleasesANeverCreatedDatabase(t *testing.T) {
+	fx := leasetest.NewLockFixture(t)
+	prefix := "instances/empty.example.com"
+	h, err := lease.Acquire(ctx, fx.Bucket, prefix, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(t.TempDir(), "app.db") // never created
+	r, err := h.Replicate(ctx, dbPath, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.CloseProven(ctx); err != nil {
+		t.Fatalf("CloseProven over a database that was never created = %v, want the lease released", err)
+	}
+	if body := fx.LockBody(prefix); body != nil {
+		t.Fatalf("the lease is still held: %s", body)
+	}
+}
+
+// The proven-empty answer needs both halves. A database that exists but
+// cannot sync stays unproven over an empty bucket; a missing database
+// stays unproven over a prefix that holds a backup.
+func TestCloseProvenEmptyNeedsBothHalves(t *testing.T) {
+	// The cleanup's abandonment tries its failing final sync once.
+	t.Cleanup(lease.SetShutdownSyncTimeoutForTest(0))
+	t.Run("database exists, bucket empty", func(t *testing.T) {
+		fx := leasetest.NewLockFixture(t)
+		prefix := "instances/unsynced.example.com"
+		t.Cleanup(fx.FailReplicaPuts(prefix))
+		h, err := lease.Acquire(ctx, fx.Bucket, prefix, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := h.Replicate(ctx, tempDB(t), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { r.Abandon(ctx) })
+		if err := r.CloseProven(ctx); !errors.Is(err, lease.ErrCheckpointUnproven) {
+			t.Fatalf("CloseProven over an existing database that cannot sync = %v, want ErrCheckpointUnproven", err)
+		}
+		if fx.LockBody(prefix) == nil {
+			t.Fatal("the lease was released over an unproven checkpoint")
+		}
+	})
+	t.Run("database missing, bucket holds a backup", func(t *testing.T) {
+		fx := leasetest.NewLockFixture(t)
+		prefix := "instances/backedup.example.com"
+		h, err := lease.Acquire(ctx, fx.Bucket, prefix, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dbPath := tempDB(t)
+		r, err := h.Replicate(ctx, dbPath, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { r.Abandon(ctx) })
+		if err := r.SyncAndWait(ctx); err != nil {
+			t.Fatalf("first sync: %v", err)
+		}
+		t.Cleanup(fx.FailReplicaPuts(prefix))
+		addRows(t, dbPath, 1) // a write the bucket cannot take
+		for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+			if err := os.Remove(p); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := r.CloseProven(ctx); !errors.Is(err, lease.ErrCheckpointUnproven) {
+			t.Fatalf("CloseProven over a missing database with a backup = %v, want ErrCheckpointUnproven", err)
+		}
+		if fx.LockBody(prefix) == nil {
+			t.Fatal("the lease was released over an unproven checkpoint")
+		}
 	})
 }

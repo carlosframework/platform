@@ -29,16 +29,15 @@ import (
 //     same test, labelsPausedBy.
 //   - Otherwise, when the view was read whole: a record labelled to a box
 //     that is draining, lost (no heartbeat for fleetBoxLostAfter) or no
-//     longer an active box of the fleet moves to chooseDestination(rootfs,
-//     its box) (rules 4 and 5). Moving needs no open activation gate
-//     (controller ruling 1).
-//   - And when the activation gate is open (labelActive): an unlabelled
-//     record is labelled to the box its binding
-//     (fleets/<f>/bindings/<host>.json) names, when that binding was
-//     written for this record and the box is a valid destination. A record
-//     with no such binding stays unlabelled: the console never picks a box
-//     for an existing record, since a box that never served it would start
-//     it empty (rule 6, controller ruling 5).
+//     longer an active box of the fleet moves to chooseMoveDestination
+//     (rootfs, stateless, its box) (rules 4 and 5); a stateless release
+//     moves only to a box at the stateless runtime floor. Moving needs no
+//     open activation gate (controller ruling 1).
+//   - The worker never writes a first label (fleet record labels spec §6
+//     D2): an unlabelled record stays unlabelled, whatever its binding
+//     says. A first label is written at create, never by this worker,
+//     which would label with no owner's say; a console without D2 is
+//     below this slice's rollback floor.
 //
 // Every read comes first and any read that is not whole means no write for
 // the fleet. Every write is SetRecordFleetBox, conditional on the region,
@@ -141,9 +140,10 @@ type relabel struct {
 }
 
 // relabelFleet is one fleet's pass, from v (read under the fleet's lock by
-// the caller), as of now. moved counts the records written. err is a read
-// that was not whole, which writes nothing; a write that fails is logged
-// and the others still run.
+// the caller), as of now. moved counts the records written. err is nil
+// since the first labelling, whose binding reads could fail the pass, went
+// (D2); a manifest that cannot be verified leaves its record, and a write
+// that fails is logged and the others still run.
 func (s *Server) relabelFleet(ctx context.Context, fleet string, v fleetView, now time.Time) (moved int, err error) {
 	if box, rel := v.labelsPausedBy(); box != "" {
 		log.Printf("console: ERROR fleet %s: box %s reports release %s, below the label floor %s: relabelling is paused until it is updated",
@@ -153,17 +153,9 @@ func (s *Server) relabelFleet(ctx context.Context, fleet string, v fleetView, no
 	if !v.Active {
 		return 0, nil
 	}
+	// No first labelling here (D2): only records that already carry a
+	// label are moved.
 	var plan []relabel
-	if v.labelActive() {
-		first, err := s.planFirstLabelling(ctx, fleet, v)
-		if err != nil {
-			return 0, err
-		}
-		for _, p := range first {
-			v.Load[p.to]++
-		}
-		plan = append(plan, first...)
-	}
 	for _, rec := range v.Records {
 		if rec.ReplicaAssignment != nil || !fleetLabelsRecord(rec) || rec.FleetBox == "" {
 			continue
@@ -172,11 +164,17 @@ func (s *Server) relabelFleet(ctx context.Context, fleet string, v fleetView, no
 		if reason == "" {
 			continue
 		}
-		if !movable(rec) {
+		ok, stateless, err := s.movableVerified(ctx, rec)
+		if err != nil {
+			log.Printf("console: fleet relabel %s: %s on %s (%s): its manifest cannot be verified: %v; left", fleet, rec.Host, rec.FleetBox, reason, err)
+			jobFailed(ctx, err)
+			continue
+		}
+		if !ok {
 			log.Printf("console: fleet relabel %s: %s on %s (%s) is not a record the platform can move; left", fleet, rec.Host, rec.FleetBox, reason)
 			continue
 		}
-		to := v.chooseDestination(rec.Runtime == provision.RuntimeRootfsV1, rec.FleetBox)
+		to := v.chooseMoveDestination(rec.Runtime == provision.RuntimeRootfsV1, stateless, rec.FleetBox)
 		if to == "" {
 			log.Printf("console: fleet relabel %s: %s on %s (%s) has no box to move to; left", fleet, rec.Host, rec.FleetBox, reason)
 			continue
@@ -186,34 +184,6 @@ func (s *Server) relabelFleet(ctx context.Context, fleet string, v fleetView, no
 		plan = append(plan, relabel{rec: rec, to: to, reason: reason})
 	}
 	return s.writeRelabels(ctx, fleet, plan, now), nil
-}
-
-// planFirstLabelling is the first labelling's plan: each unlabelled record
-// whose binding names a valid destination, labelled there. A binding that
-// cannot be read is an error, and the pass writes nothing.
-func (s *Server) planFirstLabelling(ctx context.Context, fleet string, v fleetView) ([]relabel, error) {
-	var plan []relabel
-	for _, rec := range v.Records {
-		if rec.ReplicaAssignment != nil || !fleetLabelsRecord(rec) || rec.FleetBox != "" || !movable(rec) {
-			continue
-		}
-		b, ok, err := s.readFleetBinding(ctx, fleet, rec.Host)
-		if err != nil {
-			return nil, fmt.Errorf("binding of %s: %w", rec.Host, err)
-		}
-		// The binding must be this record's: written by a box of this
-		// fleet, for this host, after the record was created (a binding
-		// left by an earlier record at the same host names a box that
-		// served other data).
-		if !ok || b.Fleet != fleet || b.Host != rec.Host || b.BoundAt < rec.CreatedAt.UnixMilli() {
-			continue
-		}
-		if !v.validDestination(b.Box, rec.Runtime == provision.RuntimeRootfsV1) {
-			continue
-		}
-		plan = append(plan, relabel{rec: rec, to: b.Box, reason: "binding"})
-	}
-	return plan, nil
 }
 
 // writeRelabels makes plan's writes, each marking its box labelled first,
@@ -336,8 +306,10 @@ func (v fleetView) labelsPausedBy() (box, rel string) {
 }
 
 // fleetBinding is the part of a box's binding object (internal/host's
-// FleetBinding, written by the box that won the host's lease) the first
-// labelling reads.
+// FleetBinding, written by the box that won the host's lease) the console
+// reads. The relabel worker no longer reads it (D2); it is kept for the
+// labelling door of the next merge, which reads bindings through
+// readFleetBinding.
 type fleetBinding struct {
 	Host    string `json:"host"`
 	Fleet   string `json:"fleet"`
@@ -482,11 +454,20 @@ func (s *Server) drainBox(ctx context.Context, fleet, label string) (stuck []str
 		if !fleetLabelsRecord(rec) || (rec.FleetBox != "" && rec.FleetBox != label) {
 			continue
 		}
-		if rec.FleetBox == "" || !movable(rec) {
+		if rec.FleetBox == "" {
 			strand[rec.App] = true
 			continue
 		}
-		to := v.chooseDestination(rec.Runtime == provision.RuntimeRootfsV1, label)
+		ok, stateless, err := s.movableVerified(ctx, rec)
+		if err != nil {
+			log.Printf("console: fleet drain %s/%s: %s: its manifest cannot be verified: %v; left", fleet, label, rec.Host, err)
+			jobFailed(ctx, err)
+		}
+		if !ok {
+			strand[rec.App] = true
+			continue
+		}
+		to := v.chooseMoveDestination(rec.Runtime == provision.RuntimeRootfsV1, stateless, label)
 		if to == "" {
 			strand[rec.App] = true
 			continue

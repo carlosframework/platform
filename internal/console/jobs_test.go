@@ -70,7 +70,7 @@ var jobPassFuncs = map[string][]string{
 	"StartEgressReport":             {"egressReportPass"},
 	"ReportApexSquats":              {"apexSquats"},
 	"LogPlacementDiscrepancies":     {"logPlacementDiscrepancies"},
-	"FleetRelabel":                  {"fleetRelabelPass", "relabelFleet", "planFirstLabelling", "writeRelabels"},
+	"FleetRelabel":                  {"fleetRelabelPass", "relabelFleet", "writeRelabels"},
 	"ManagedFleets":                 {"managedFleetsPass", "stepManagedBox", "cleanupManagedBox"},
 	"LinkSync":                      {"linkSyncPass", "syncLinkChannel"},
 }

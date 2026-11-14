@@ -58,9 +58,23 @@ const (
 
 // ErrNothingToRestore is the start rule's refusal: a labelled row with no
 // kept copy and no replica, whose record has moved or of which a copy was
-// set aside on this box. The wrapping error names the set-aside path or
-// says the instance moved.
+// set aside on this box. The refusal is emptyStartRefusal (C43), naming
+// the set-aside copies or "none".
 var ErrNothingToRestore = errors.New("nothing to restore")
+
+// emptyStartRefusal is the start rule's refusal of an empty start for a
+// labelled row with no local copy and no replica (fleet record labels R2):
+// the C43 words, wrapping ErrNothingToRestore. setAside names what was set
+// aside on this box, newest first ("none" for a moved row with nothing set
+// aside), so the operator's recovery starts from the refusal.
+type emptyStartRefusal struct{ host, setAside string }
+
+func (r emptyStartRefusal) Error() string {
+	// draft for copy review (C43)
+	return fmt.Sprintf("refusing to start %s empty: it was tied to this box and there is no saved copy to restore. set-aside copies: %s", r.host, r.setAside)
+}
+
+func (emptyStartRefusal) Unwrap() error { return ErrNothingToRestore }
 
 // setAsideRename is the one move the set-aside makes, a seam for the
 // interrupted-move test. It never replaces anything at the destination.
@@ -362,15 +376,15 @@ func (b *ExecBackend) startAllowed(rt registry.Route, haveLocal, restored bool) 
 		return fmt.Errorf("%s: refusing to start: cannot tell whether a copy of it was set aside on this box: %w", host, err)
 	}
 	if n := len(entries); n > 0 {
-		newest := filepath.Join(dir, entries[n-1])
-		more := ""
-		if n > 1 {
-			more = fmt.Sprintf(" (%d set-aside copies under %s)", n, dir)
+		// Newest first, so the copy an operator restores leads the list.
+		paths := make([]string, 0, n)
+		for i := n - 1; i >= 0; i-- {
+			paths = append(paths, filepath.Join(dir, entries[i]))
 		}
-		return fmt.Errorf("%s: refusing to start empty: %w: no replica in the fleet bucket, and a copy of it was set aside on this box at %s%s", host, ErrNothingToRestore, newest, more)
+		return emptyStartRefusal{host: host, setAside: strings.Join(paths, ", ")}
 	}
 	if rt.Moved {
-		return fmt.Errorf("%s: refusing to start empty: %w: the instance has moved between boxes and no replica was found in the fleet bucket", host, ErrNothingToRestore)
+		return emptyStartRefusal{host: host, setAside: "none"}
 	}
 	return nil
 }

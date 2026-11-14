@@ -32,6 +32,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/carlosframework/platform/internal/instancectl"
@@ -58,9 +59,14 @@ type rootfsWorker struct {
 	// retryAt is when the next restart may run. Zero means an exit not yet
 	// noted (superviseRootfsLocked notes it, and sets it); set means the
 	// exit is noted and the restart waits for it.
-	retryAt  time.Time
-	backoff  time.Duration
-	restarts int
+	retryAt time.Time
+	backoff time.Duration
+	// fenceBackoff paces starts the unlabelled-row fence (R1) refused,
+	// sidecarRestartBase doubling to sidecarRestartMax. It is apart from
+	// backoff, the crash history, which a refusal never touches, and is
+	// cleared when a start installs (M1 review Astra P2-3).
+	fenceBackoff time.Duration
+	restarts     int
 	// crashLoop: the backoff reached sidecarRestartMax.
 	crashLoop bool
 	// starting marks a start in flight off a.mu; startDone is closed when
@@ -423,6 +429,9 @@ func (a *Service) runWorkerStart(ctx context.Context, wb RootfsWorkerBackend, e 
 		installed, refused bool
 		stray              bool
 		started            Proc // a handle root returned and that was not installed
+		// fenced: the gate's refusal was the unlabelled-row fence (R1).
+		// It is set by the gate, which may run off this goroutine.
+		fenced atomic.Bool
 	)
 	defer func() {
 		a.mu.Lock()
@@ -430,6 +439,22 @@ func (a *Service) runWorkerStart(ctx context.Context, wb RootfsWorkerBackend, e 
 		switch {
 		case installed:
 			wk.started, wk.retryAt, wk.startFailed, wk.pending = now, time.Time{}, false, false
+			wk.fenceBackoff = 0
+		case refused && fenced.Load():
+			// The unlabelled-row fence (R1) refused: the record names a
+			// box, has copies, or cannot be read, and each start reads it
+			// again. Not a crash (no exit noted, no event, no crash loop),
+			// but paced like one, so a refused worker does not read the
+			// record on every tick: its own pacing (fenceBackoff, not the
+			// crash backoff) doubles from sidecarRestartBase to
+			// sidecarRestartMax.
+			wk.startFailed = true
+			if wk.fenceBackoff == 0 {
+				wk.fenceBackoff = sidecarRestartBase
+			} else {
+				wk.fenceBackoff = min(wk.fenceBackoff*2, sidecarRestartMax)
+			}
+			wk.retryAt = now.Add(wk.fenceBackoff)
 		case refused:
 			// Not a crash: the exit is treated as noted, and the start is
 			// asked again after the current backoff.
@@ -469,13 +494,18 @@ func (a *Service) runWorkerStart(ctx context.Context, wb RootfsWorkerBackend, e 
 		refused = true
 		return
 	}
-	if g.Stateless && rt.FleetBoxes != "" {
+	// A stateless copy's worker, and one on an unlabelled fleet row (the
+	// R1 fence), rechecks its record through the one wake gate.
+	if g.Stateless && (rt.FleetBoxes != "" || unlabelledFleetRow(rt)) {
 		localGate := gate
 		gate = func() error {
 			if err := localGate(); err != nil {
 				return err
 			}
 			if err := a.routeCurrentUnderLease(ctx, rt, false); err != nil {
+				if unlabelledFleetRow(rt) && unlabelledFenceRefusal(err) {
+					fenced.Store(true)
+				}
 				return err
 			}
 			return localGate()

@@ -146,9 +146,19 @@ func (v fleetView) labelActive() bool {
 // ties broken by label. "" when there is none. It asks nothing of the other
 // boxes, so a survivor is chosen whatever state its siblings are in.
 func (v fleetView) chooseDestination(rootfs bool, exclude string) string {
+	return v.chooseMoveDestination(rootfs, false, exclude)
+}
+
+// chooseMoveDestination is chooseDestination for a record a label is acted
+// on (the relabel worker and the drain). A record whose verified selected
+// release is stateless (movableVerified) also needs a box at the stateless
+// runtime floor (release.StatelessRuntimeFloor), above the label floor, as
+// one-copy placement asks (replicaCandidates): a box below it cannot run
+// the release (M1 review Astra P1-1).
+func (v fleetView) chooseMoveDestination(rootfs, stateless bool, exclude string) string {
 	best, bestLoad := "", 0
 	for _, b := range v.Boxes {
-		if b.Label == exclude || !b.destinationFor(rootfs) {
+		if b.Label == exclude || !b.destinationFor(rootfs) || (stateless && !atStatelessRuntimeFloor(b.Release)) {
 			continue
 		}
 		load := v.Load[b.Label]
@@ -187,6 +197,26 @@ func movable(rec provision.Record, verified ...*release.Manifest) bool {
 		return err == nil
 	}
 	return rec.Runtime == provision.RuntimeRootfsV1 || rec.Hibernate == nil || *rec.Hibernate
+}
+
+// movableVerified is movable for a record a label is acted on (R3, #1008
+// option B): an always-on binary (no runtime, hibernation switched off) is
+// judged with its verified selected manifest (replicaSelected), so a
+// labelled one-copy stateless record moves like any other. Every other
+// record is movable(rec). A manifest that cannot be read or verified is
+// (false, false, err): the caller logs it and leaves the record where it
+// is. stateless reports that the verified selected manifest declares a
+// stateless release, so its destination must be at the stateless runtime
+// floor (chooseMoveDestination).
+func (s *Server) movableVerified(ctx context.Context, rec provision.Record) (ok, stateless bool, err error) {
+	if rec.Runtime == "" && rec.Hibernate != nil && !*rec.Hibernate {
+		m, err := s.replicaSelected(ctx, rec)
+		if err != nil {
+			return false, false, err
+		}
+		return movable(rec, m), m != nil && m.Stateless, nil
+	}
+	return movable(rec), false, nil
 }
 
 // atLabelFloor reports whether a platform release parses at or above
