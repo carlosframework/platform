@@ -115,7 +115,11 @@ type Activator interface {
 // its backend. The host→backend map is swapped atomically, so reloads and
 // zero-downtime deploys never drop a live connection.
 type Edge struct {
-	shutdownStarted  func(time.Time)
+	shutdownStarted func(time.Time)
+	// replicaConsole forwards fleet replica calls to the operator-configured
+	// console endpoint (replicaConsoleAddrEnv); nil uses the accountless
+	// console.service route. Set before serving.
+	replicaConsole   http.Handler
 	haIngress        atomic.Pointer[haIngressLookup]
 	haIngressBlocked atomic.Pointer[map[string]bool]
 	// ReplicaProbe is configured before the first syncReplicaProbes call.
@@ -5452,6 +5456,14 @@ func enableTunnelsFromEnv(e *Edge) error {
 		if !registry.ValidTunnelName(name) {
 			return fmt.Errorf("CARLOS_TUNNEL_CLIENTS: %q is not a valid tunnel name — want [a-z0-9-]{1,32}, and it must match a route's --tunnel to carry anything", name)
 		}
+	}
+	consoleAddr, err := parseReplicaConsoleAddr(os.Getenv(replicaConsoleAddrEnv))
+	if err != nil {
+		return err
+	}
+	if consoleAddr != "" {
+		e.replicaConsole = newReplicaConsoleProxy(consoleAddr)
+		log.Printf("edge: fleet replica calls go to the console at %s (%s)", consoleAddr, replicaConsoleAddrEnv)
 	}
 	e.EnableTunnels(NewTunnelHub(host, clients))
 	// Rebuild the route table so tunnel-backed routes that were skipped (or
