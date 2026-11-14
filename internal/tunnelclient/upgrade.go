@@ -152,7 +152,7 @@ func serveConn(conn net.Conn, handler http.Handler, l Limits, drain <-chan struc
 		_ = base.Shutdown(context.Background())
 	}()
 	rc := newRefusingConn(conn)
-	srv.ServeConn(rc, &http2.ServeConnOpts{Handler: streamGate{h: handler, drain: drain, conn: rc}, BaseConfig: base})
+	srv.ServeConn(servedConn(rc), &http2.ServeConnOpts{Handler: streamGate{h: handler, drain: drain, conn: rc}, BaseConfig: base})
 }
 
 // upgradeShim is the box half of an upgrade, applied by Mark. A request

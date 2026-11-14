@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"io"
 	"log"
@@ -210,6 +211,44 @@ type bufferedConn struct {
 
 func (b bufferedConn) Read(p []byte) (int, error) { return b.r.Read(p) }
 
+// dialRootCAs verifies the edge's certificate; nil is the system roots.
+// Only tests set it.
+var dialRootCAs *x509.CertPool
+
+// connectionStater is the method x/net's h2 server looks for on the conn
+// it serves (server.go, ServeConn): only when the conn has it does a
+// request with scheme https get r.TLS. The box's edge derives
+// X-Forwarded-Proto from r.TLS, so a tunnel conn that loses it turns every
+// tunnelled request into plain http at the app (the v0.35.0 fleet tunnel
+// regression: Rails force_ssl answered every request with a 301 to its own
+// URL).
+type connectionStater interface {
+	ConnectionState() tls.ConnectionState
+}
+
+// tlsStateConn is a wrapper conn that still exposes the TLS state of the
+// conn it wraps.
+type tlsStateConn struct {
+	net.Conn
+	st connectionStater
+}
+
+func (c tlsStateConn) ConnectionState() tls.ConnectionState { return c.st.ConnectionState() }
+
+// withTLSState returns outer, a conn wrapping inner, with inner's TLS state
+// when inner has one. A plain inner stays plain: x/net rejects a zero state
+// as TLS below 1.2.
+func withTLSState(outer, inner net.Conn) net.Conn {
+	if st, ok := inner.(connectionStater); ok {
+		return tlsStateConn{Conn: outer, st: st}
+	}
+	return outer
+}
+
+// servedConn is the conn a fleet tunnel's h2 server serves: rc, with the
+// TLS state of the conn rc wraps.
+func servedConn(rc *refusingConn) net.Conn { return withTLSState(rc, rc.Conn) }
+
 // Dial performs the registration handshake and returns the raw conn, ready to
 // serve h2 on. https URLs use real TLS (the edge's public cert — server auth
 // by PKI, client auth by bearer token); http is for tests.
@@ -238,6 +277,7 @@ func Dial(ctx context.Context, rawURL, name, token string) (net.Conn, error) {
 		// fails the dial instead of hanging it — and ctx on top of that.
 		td := &tls.Dialer{NetDialer: dialer, Config: &tls.Config{
 			ServerName: u.Hostname(),
+			RootCAs:    dialRootCAs,
 			NextProtos: []string{"http/1.1"}, // the handshake is 1.1; h2 starts after the 101
 		}}
 		conn, err = td.DialContext(ctx, "tcp", addr)
@@ -290,7 +330,7 @@ func Dial(ctx context.Context, rawURL, name, token string) (net.Conn, error) {
 		return nil, fmt.Errorf("tunnel: clear handshake deadline: %w", err)
 	}
 	if br.Buffered() > 0 {
-		return bufferedConn{r: io.MultiReader(br, conn), Conn: conn}, nil
+		return withTLSState(bufferedConn{r: io.MultiReader(br, conn), Conn: conn}, conn), nil
 	}
 	return conn, nil
 }
