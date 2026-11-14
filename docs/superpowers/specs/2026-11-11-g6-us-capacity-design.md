@@ -163,3 +163,19 @@ or retires boxes by hand and runs the verb's provider-neutral phases (verb §5.4
 
 1. 2 × t4g.medium now (recommended), or stay on 2 × t4g.small until the first
    app's size is known.
+
+## 9. Applied (2026-11-14)
+
+Window under the #421 flagship lock 06:17Z to 07:15Z, GO from 8a3d302, release S351 (v0.35.1).
+
+| Step | Result |
+|---|---|
+| 1 | carloku-infrastructure #54 merged 04d9b41: `t4g.medium`, launch template 14 to 15, `box_count` 3. Plan 0/2/0 on the branch and on merged main; applied 06:18Z. |
+| 2 | New member i-0041c51f76f8f1c2e is `t4g.medium`. `mem_total_mib` **3847** (the smalls report 1858; the section 3 estimate holds). `probe start` passed (no return hook); LT 15 observation placed. |
+| 3 | `replace` i-0772648f: hold 0 ms, 0 hosts moved, 1,359/1,359 probe requests 200. Replacement i-02c02583adbf8dd85 is `t4g.medium`. The replacement woke idle `heldwitness` at start-up and wrote an unclean, never-replicated marker (txid 0, nothing else written); ruled harmless by 8a3d302 on the bucket evidence, follow-up #1011. |
+| 4 | `remove` i-0fce1542 (the holder): hold 3,117 ms, 3 hosts moved, every release marker clean, 1,224/1,224 200. |
+| 5 | carloku-infrastructure #57 merged 566ad90: `box_count` 2. Plan 0/1/0 (`max_size` only); applied 07:13Z. |
+
+End state: 2/2/2 on LT 15, two `t4g.medium` members, LT 15 observation in place. Probe on one NLB address for the whole window: 10,315 requests, 0 non-2xx, 0 timeouts, 0 SSE gaps, 6,876 writes acknowledged and 0 missing. No alarm changed state; the capacity alarm did not fire.
+
+**Owed:** the section 6 exit test's `large` heldwitness load, left until the first app's size is known (8a3d302, 2026-11-14).
