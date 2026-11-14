@@ -108,6 +108,7 @@ Pass:
 - one file per live box, and no file for a box that no longer exists (a stale file naming the home placement blocks `seal`; removing it needs Paul);
 - every box in both regions lists `offline-move-1` **and** `offline-stage-1`;
 - the target's `placement` is the region you move to, and it has a `data_bucket` (that is `$TGTDATA`);
+- exactly one box in the target region has `hibernation_configured` true and `serves_shared_pool` true. That box is the target, and the doors count only its target report. A box beside it that serves only a named pool (`CARLOS_POOLS=cohort1`, like leo-climbing on dev) or a fleet is not a target and takes no part (amadan #413). A region with no such box is refused at `stage` and `start`. Do not change the target box's `CARLOS_POOLS` while a move holds it: a target that stops serving the shared pool skips its own revert, so an abort would leave its landed files unparked. If it has changed, set it back and restart the edge before you abort (amadan #413);
 - `hibernation_configured` true;
 - the target's `secrets_key_fp` equals the source's. The start door checks only the target's fingerprint against the console. A box with no `CARLOS_SECRETS_KEY` publishes no fingerprint at all; on dev, leo-climbing is such a box, and it is not a blocker unless it is the target.
 

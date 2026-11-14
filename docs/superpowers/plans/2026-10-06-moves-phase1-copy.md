@@ -719,6 +719,12 @@ Three more console door refusals for a staged move (`internal/console/apiinstanc
 | MV-O192 | internal/console/apiinstancemove_offline.go | <to> now publishes a different data bucket or region from what was recorded when <host> was staged. abort the move and stage it again | approved |
 | MV-O193 | internal/console/seedmove.go (haMoveSentence; RHA-P1a-C1 approved verbatim; emitted at apiinstancemove.go:450,631 and apiinstancemove_offline.go:538) | %s has high availability turned on. offline moves into or out of it are not available yet | approved |
 
+The start and stage doors' refusal of a region with no box that can hold the instance's row (`internal/console/apiinstancemove_offline.go`, amadan #413). Only a box that hibernates and serves the shared pool counts: a box that serves only a named pool (`CARLOS_POOLS=cohort1`) or a fleet never gets the row, so a move there would wait on it forever. Before this row such a region was refused with MV-O22 and a count of 0. MV-O22 keeps its text and still answers two or more such boxes. `<region>` is the region's name, `<host>` the instance. Approved by Luna 2026-11-13 under Paul's delegation.
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-O194 | internal/console/apiinstancemove_offline.go | <region> has no box that can take <host>. an offline move needs one box there that hibernates and serves the shared pool | approved |
+
 ## Offline move: refused while the instance still serves (#339)
 
 MV-O200, MV-O203 and MV-O204 approved by Luna on 2026-11-13 (Paul's 2026-10-25 delegation), as Luna rewrote them; MV-O202 approved by Luna unchanged.

@@ -214,6 +214,18 @@ type e2eWorld struct {
 	srcFiles, srcEnv, cfg string
 	srcTimers             map[string]registry.Timer
 	rows                  int
+	// pool is uk-pool when the world has one (landOpts.poolBox): a box in
+	// uk that serves only cohort1, ticked beside the others.
+	pool *offBox
+}
+
+// boxes are the world's boxes in the order they tick.
+func (w *e2eWorld) boxes() []*offBox {
+	out := []*offBox{w.ie, w.uk}
+	if w.pool != nil {
+		out = append(out, w.pool)
+	}
+	return out
 }
 
 func newE2EWorld(t *testing.T, opts landOpts) *e2eWorld {
@@ -342,6 +354,10 @@ func newE2EWorld(t *testing.T, opts landOpts) *e2eWorld {
 	lw.ukEB = &activator.ExecBackend{ServedPools: testSharedPoolEvidence, DataDir: lw.uk.dd, OptDir: lw.uk.opt, Region: "uk"}
 	lw.arm(lw.uk)
 	w := &e2eWorld{landWorld: lw, t: t, rs: rs, base: ts.URL + "/api/cli/apps/" + wd.acct + "/app/instances/" + offHost + "/move/offline", token: token}
+	if opts.poolBox {
+		w.pool = sw.box("uk-pool", "uk", map[string]string{"CARLOS_HIBERNATE_BUCKET": sealUK, "CARLOS_SECRETS_KEY": keyB64,
+			"CARLOS_HIBERNATE_REGION": sealUKRegion, "CARLOS_RELEASE_PUBKEY": pubB64, "CARLOS_POOLS": "cohort1"})
+	}
 
 	// The source box's production build-state carry, and each box's launch
 	// composer under its own agent environment.
@@ -395,6 +411,8 @@ func newE2EWorld(t *testing.T, opts landOpts) *e2eWorld {
 // probe (offlineMoveFactsProbe, #339), with the box's worker armed for the
 // call, under the box's name. The loop's assignment is checked first
 // (requireStatusLoopReportsOfflineFacts), so the snapshots are the loop's.
+// Every box reports, the pool box among them (#413), since the console's
+// fleet read sees all of them.
 func (w *e2eWorld) reportStatus() {
 	w.t.Helper()
 	requireStatusLoopReportsOfflineFacts(w.t)
@@ -403,7 +421,7 @@ func (w *e2eWorld) reportStatus() {
 	}
 	prev := armedMovesWorker.Load()
 	defer armedMovesWorker.Store(prev)
-	for _, b := range []*offBox{w.ie, w.uk} {
+	for _, b := range w.boxes() {
 		routes, err := b.reg.List()
 		if err != nil {
 			w.t.Fatal(err)
@@ -511,8 +529,9 @@ func (w *e2eWorld) setBoxClock(at time.Time) {
 
 func (w *e2eWorld) tickAll() {
 	w.t.Helper()
-	w.tick(w.ie)
-	w.tick(w.uk)
+	for _, b := range w.boxes() {
+		w.tick(b)
+	}
 }
 
 // door posts to one of the doors (verb "" is start).
@@ -1172,6 +1191,10 @@ func TestOfflineMoveE2E(t *testing.T) {
 	// minutes of belief in a report.
 	t.Run("doors back to back", func(t *testing.T) { offlineMoveDoorsApart(t, 0) })
 	t.Run("doors three minutes apart", func(t *testing.T) { offlineMoveDoorsApart(t, 3*time.Minute) })
+	// amadan #413, seen on dev 2026-10-26: uk also holds a box that serves
+	// only a named pool. Reconcile never gives it the row, so it must not
+	// report as the target, and no step may wait on it.
+	t.Run("a pool box beside the target", func(t *testing.T) { offlineMoveDone(t, landOpts{poolBox: true}) })
 	// #339: a stale live link that failed a move only after the instance
 	// was offline is refused by stage and start, from the target box's own
 	// status report.
@@ -1245,7 +1268,7 @@ type e2eLoops struct {
 
 func (w *e2eWorld) loops() *e2eLoops {
 	l := &e2eLoops{w: w, fast: map[*offBox]*fastDeps{}, tickAt: time.Now()}
-	for _, b := range []*offBox{w.ie, w.uk} {
+	for _, b := range w.boxes() {
 		// The sweep's registry is empty: the sweep stages releases and is
 		// not what this test is about. The serial leg is.
 		l.fast[b] = &fastDeps{reg: restartTestRegistry(w.t), store: w.rs, fullPass: func(context.Context) {
@@ -1261,7 +1284,7 @@ func (w *e2eWorld) loops() *e2eLoops {
 func (l *e2eLoops) round() bool {
 	before := l.passes
 	l.tickAt = l.tickAt.Add(fastFullClamp + time.Second)
-	for _, b := range []*offBox{l.w.ie, l.w.uk} {
+	for _, b := range l.w.boxes() {
 		fastTick(context.Background(), l.fast[b], l.tickAt)
 	}
 	return l.passes > before
@@ -1295,7 +1318,7 @@ func (l *e2eLoops) after(gap time.Duration) {
 
 func (l *e2eLoops) reassert(at time.Time) {
 	l.w.setBoxClock(at)
-	for _, b := range []*offBox{l.w.ie, l.w.uk} {
+	for _, b := range l.w.boxes() {
 		b.w.offlineReassert(context.Background(), l.w.rs)
 	}
 	l.again++
@@ -1419,6 +1442,14 @@ func offlineMoveDone(t *testing.T, opts landOpts) {
 	}
 	if r := w.wd.reportFor(w.id, moves.OfflineRoleTarget, "uk-box"); !r.Items["env-pin"].OK {
 		t.Fatalf("env-pin across the two agent environments: %+v", r.Items["env-pin"])
+	}
+	if w.pool != nil {
+		if rt := w.pool.row(offHost); rt != nil {
+			t.Fatalf("uk-pool holds a row for the host: %+v", rt)
+		}
+		if _, _, err := w.wd.s.Get(ctx, moves.OfflineReportKey(offHost, w.id, moves.OfflineRoleTarget, "uk-pool")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("uk-pool reported as a target: %v", err)
+		}
 	}
 	w.requireStopped("after the landing")
 	w.open()

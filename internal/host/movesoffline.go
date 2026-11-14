@@ -421,7 +421,7 @@ func (w *movesWorker) offlineRound(ctx context.Context, s release.Store, rec pro
 	}
 	here := cfg.parkRegion()
 	source := here != "" && regionname.PlacementMatches(cfg.ParkHomeRegion, m.From, here)
-	target := here != "" && regionname.PlacementMatches(cfg.ParkHomeRegion, m.To, here)
+	target := here != "" && regionname.PlacementMatches(cfg.ParkHomeRegion, m.To, here) && cfg.offlineTargetHere(rec)
 	sealer := cfg.Box != "" && cfg.Box == m.Sealer
 	if !cfg.OfflineCapable {
 		if source || target || sealer {
@@ -448,6 +448,16 @@ func (w *movesWorker) offlineRound(ctx context.Context, s release.Store, rec pro
 		errs = append(errs, w.offlineTargetStep(ctx, s, rec))
 	}
 	return errors.Join(errs...)
+}
+
+// offlineTargetHere says whether this box, in the region the move goes to,
+// can be the move's target (amadan #413): its pools admit the record. A box
+// whose pools do not never gets the row from reconcile, so it writes no
+// target report and lands nothing. The console counts a target report only
+// from a box its edges file says can hold the row, so this is the box's own
+// half of the same rule, and it reads nothing from the record but the pool.
+func (c moveCfg) offlineTargetHere(rec provision.Record) bool {
+	return c.OfflinePools.Serves(rec.Pool)
 }
 
 // offlineReassertEvery is how often a box that takes part in an offline move

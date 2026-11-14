@@ -32,6 +32,9 @@ type offlineE2E struct {
 	put  func(id, box, role, phase string, edit func(*moves.OfflineReport))
 	// srv is the real console, for a test that reads its region names.
 	srv *console.Server
+	// publish writes one more box's edges file and status snapshot;
+	// shared false is a box that serves only a named pool.
+	publish func(box, placement, aws, bucket string, shared bool)
 }
 
 func newOfflineE2E(t *testing.T, caps []string) *offlineE2E {
@@ -109,23 +112,23 @@ func newOfflineE2E(t *testing.T, caps []string) *offlineE2E {
 	if res.StatusCode != http.StatusCreated {
 		t.Fatalf("create the instance = %d", res.StatusCode)
 	}
-	for _, b := range []struct{ box, placement, aws, bucket string }{
-		{"ie-box", "ie", "eu-west-1", "data-ie"},
-		{"uk-box", "uk", "eu-west-2", "data-uk"},
-	} {
+	publish := func(box, placement, aws, bucket string, shared bool) {
+		t.Helper()
 		body, _ := json.Marshal(map[string]any{
-			"v": 1, "box": b.box, "box_id": b.box, "eip": "1.2.3.4", "region": b.aws, "placement": b.placement,
-			"data_bucket": b.bucket, "hibernation_configured": true, "serves_shared_pool": true,
+			"v": 1, "box": box, "box_id": box, "eip": "1.2.3.4", "region": aws, "placement": placement,
+			"data_bucket": bucket, "hibernation_configured": true, "serves_shared_pool": shared,
 			"accepts_inbound": true, "secrets_key_fp": fp,
 			"capabilities": caps, "hosts": map[string]any{},
 		})
-		if _, err := rel.Put(ctx, "control/edges/"+b.box+".json", body, ""); err != nil {
+		if _, err := rel.Put(ctx, "control/edges/"+box+".json", body, ""); err != nil {
 			t.Fatal(err)
 		}
-		if err := status.WriteBox(ctx, rel, status.Box{Label: b.box, GeneratedAt: time.Now(), Metrics: &status.BoxMetrics{}}); err != nil {
+		if err := status.WriteBox(ctx, rel, status.Box{Label: box, GeneratedAt: time.Now(), Metrics: &status.BoxMetrics{}}); err != nil {
 			t.Fatal(err)
 		}
 	}
+	publish("ie-box", "ie", "eu-west-1", "data-ie", true)
+	publish("uk-box", "uk", "eu-west-2", "data-uk", true)
 
 	run := func(c context.Context, args ...string) (int, string) {
 		var out bytes.Buffer
@@ -158,7 +161,7 @@ func newOfflineE2E(t *testing.T, caps []string) *offlineE2E {
 		}
 	}
 
-	return &offlineE2E{host: host, rel: rel, run: run, put: put, srv: srv}
+	return &offlineE2E{host: host, rel: rel, run: run, put: put, srv: srv, publish: publish}
 }
 
 // TestMoveOfflineAgainstTheRealDoors drives `carlos move offline start` and
@@ -382,4 +385,101 @@ func TestMoveOfflineNamesRegionsThroughTheRealDoors(t *testing.T) {
 		"Waiting for ie-box in Dublin (IE) to confirm it has stopped "+e.host+". "+e.host+" is offline.")
 	cancel()
 	<-done
+}
+
+// TestMoveOfflineFlipStepsOverAPoolBox (amadan #413, Astra round 1 finding
+// 2): uk also holds uk-a-pool, a box that serves only a named pool, and its
+// target report says it failed (it never gets the row). Through moveMain
+// against the real console, flip follows the landing past that report to
+// next == open and exits 0, and status says the move is ready to open: the
+// console returns only the reports of targets that can hold the row, so the
+// CLI, old or new, never reads the pool box's. The sealer, the source and
+// the target are played by their reports, and the target's landed
+// transition is written while flip polls.
+func TestMoveOfflineFlipStepsOverAPoolBox(t *testing.T) {
+	e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-1"})
+	e.publish("uk-a-pool", "uk", "eu-west-2", "data-uk", false)
+	host, rel, ctx := e.host, e.rel, context.Background()
+	const id = "mv_abcdefghijklmnopqrstuvwxyz"
+	move := func(mut func(*provision.Record) error) {
+		t.Helper()
+		if _, err := provision.SetRecordMove(ctx, rel, release.OpsAccount, "shop", host, mut); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sealed := map[string]moves.Check{}
+	for _, it := range moves.OfflineSourced() {
+		sealed[it.ID] = moves.Check{OK: true, Reason: "ok"}
+	}
+	landed := map[string]moves.Check{}
+	for _, it := range moves.OfflineOwned(moves.OfflineOwnerLanding) {
+		landed[it.ID] = moves.Check{OK: true, Reason: "ok"}
+	}
+	move(provision.OfflineStart(id, "ie", "uk", "paul@keymail.dev", time.Now()))
+	move(provision.OfflineSeal(id, "ie-box", []string{"ie-box"}))
+	seal, err := json.Marshal(moves.OfflineReport{V: moves.OfflineReportVersion, Op: id, Host: host, Box: "ie-box", Role: moves.OfflineRoleSealer,
+		Phase: moves.OfflinePhaseSealed, At: time.Now().UTC(), Items: sealed, FinalTXID: 7, TombstoneOwner: moves.TombstoneOwner(id)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rel.Put(ctx, moves.OfflineSealKey(host, id), seal, ""); err != nil {
+		t.Fatal(err)
+	}
+	move(provision.OfflineSealedBy(id, "ie-box", provision.MoveSource{FinalTXID: 7, Evidence: moves.OfflineSealEvidence(host, id, seal)}))
+	e.put(id, "ie-box", moves.OfflineRoleSource, moves.OfflinePhaseStopped, nil)
+	e.put(id, "ie-box", moves.OfflineRoleSealer, moves.OfflinePhaseSealed, func(r *moves.OfflineReport) {
+		r.Items, r.TombstoneOwner, r.TombstoneUntil = sealed, moves.TombstoneOwner(id), time.Now().Add(moves.TombstoneTTL)
+	})
+	e.put(id, "uk-box", moves.OfflineRoleTarget, moves.OfflinePhaseLanded, func(r *moves.OfflineReport) { r.Items = landed })
+	e.put(id, "uk-a-pool", moves.OfflineRoleTarget, moves.OfflinePhaseFailed, func(r *moves.OfflineReport) {
+		r.Held, r.Fenced, r.Quiesced = false, false, false
+		r.Items = map[string]moves.Check{}
+		for _, it := range moves.OfflineOwned(moves.OfflineOwnerLanding) {
+			r.Items[it.ID] = moves.Check{Reason: "not checked: the row is not held for this move"}
+		}
+	})
+
+	fctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	type result struct {
+		code int
+		out  string
+	}
+	flipped := make(chan result, 1)
+	go func() {
+		code, out := e.run(fctx, "flip")
+		flipped <- result{code, out}
+	}()
+	// flip polls the landing; a few polls later the target says landed.
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		rec, err := provision.GetRecord(ctx, rel, release.OpsAccount, "shop", host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.Move != nil && rec.Move.State == provision.OfflineLanding {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("flip never moved the record")
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	move(provision.OfflineLandedBy(id, "uk"))
+	ready := "uk holds everything " + host + " needs. Nothing is served yet. Run carlos move offline open --host " + host + " to serve it from uk."
+	select {
+	case r := <-flipped:
+		if r.code != 0 {
+			t.Fatalf("flip exit %d:\n%s", r.code, r.out)
+		}
+		wantLines(t, r.out, ready)
+		wantNoLine(t, r.out, "could not take")
+	case <-time.After(25 * time.Second):
+		t.Fatal("flip never finished")
+	}
+	code, out := e.run(ctx, "status")
+	if code != 0 {
+		t.Fatalf("status exit %d:\n%s", code, out)
+	}
+	wantLines(t, out, ready)
+	wantNoLine(t, out, "could not take", "uk-a-pool")
 }

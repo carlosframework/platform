@@ -110,6 +110,7 @@ var movesCopyIDs = []string{
 	"MV-O179", "MV-O180", "MV-O181", "MV-O182", "MV-O183", "MV-O184", "MV-O185", "MV-O186", "MV-O187", "MV-O188", "MV-O189",
 	"MV-O190", "MV-O191", "MV-O192",
 	"MV-O193",
+	"MV-O194",
 	// #339: refused while the instance still serves, and status after an
 	// abort from staging.
 	"MV-O200", "MV-O202", "MV-O203", "MV-O204",

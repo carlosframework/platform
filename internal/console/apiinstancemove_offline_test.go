@@ -440,6 +440,17 @@ func msgMC10(box string) string {
 func msgO178(box string) string {
 	return "the report from " + box + " is not current. it reports again within a minute. try again then"
 }
+
+// msgNoTarget is the start and stage doors' refusal of a region with no
+// box that can hold the row (amadan #413).
+func msgNoTarget(region string) string {
+	return region + " has no box that can take " + offlineHost + ". an offline move needs one box there that hibernates and serves the shared pool"
+}
+
+// poolOff is b serving only a named pool: serves_shared_pool false, as a
+// CARLOS_POOLS=cohort1 box publishes it.
+func poolOff(b offlineBox) offlineBox { b.NotSharedPool = true; return b }
+
 func msgO31(box string) string {
 	return box + " still runs a process for " + offlineHost + ". wait for it to stop, then flip"
 }
@@ -582,7 +593,15 @@ func TestOfflineStartRefusals(t *testing.T) {
 		{name: "an unreadable edges file", boxes: oneEach, body: body, code: 409, msg: "the fleet's edges files could not all be read. try again",
 			setup: func(w *offlineWorld) { offlinePut(t, w.fx.rel, edgesFilePrefix+"broken.json", []byte("{")) }},
 		{name: "no source box", boxes: []offlineBox{ukOff("uk-box")}, body: body, code: 400, msg: "no eligible box in ie publishes an edges file"},
-		{name: "no target box", boxes: []offlineBox{ieOff("ie-box")}, body: body, code: 409, msg: "uk has 0 boxes. an offline move needs exactly one box in the region it moves to"},
+		{name: "no target box", boxes: []offlineBox{ieOff("ie-box")}, body: body, code: 409, msg: msgNoTarget("uk")},
+		// amadan #413: a box that serves only a named pool, or does not
+		// hibernate, can never hold the row, so it is not a box the move can
+		// go to; a region of nothing else has none.
+		{name: "only a pool box in the target region", boxes: []offlineBox{ieOff("ie-box"), poolOff(ukOff("uk-pool"))}, body: body, code: 409, msg: msgNoTarget("uk")},
+		{name: "only a box that does not hibernate in the target region", boxes: []offlineBox{ieOff("ie-box"), func() offlineBox { b := ukOff("uk-cold"); b.NoHibernation = true; return b }()},
+			body: body, code: 409, msg: msgNoTarget("uk")},
+		{name: "two shared target boxes beside a pool box", boxes: []offlineBox{ieOff("ie-box"), ukOff("uk-a"), ukOff("uk-b"), poolOff(ukOff("uk-pool"))}, body: body, code: 409,
+			msg: "uk has 2 boxes. an offline move needs exactly one box in the region it moves to"},
 		{name: "two target boxes", boxes: []offlineBox{ieOff("ie-box"), ukOff("uk-a"), ukOff("uk-b")}, body: body, code: 409,
 			msg: "uk has 2 boxes. an offline move needs exactly one box in the region it moves to"},
 		{name: "a source box without the capability", boxes: []offlineBox{func() offlineBox { b := ieOff("ie-box"); b.NoCap = true; return b }(), ukOff("uk-box")},
@@ -1010,6 +1029,103 @@ func TestOfflineFinishDoor(t *testing.T) {
 	// The status of a host with no move is the outcome of the last.
 	if s := w.status(); s.State != "none" || s.Last == nil {
 		t.Fatalf("status = %+v", s)
+	}
+}
+
+// amadan #413, seen on dev 2026-10-26: the region a move goes to holds the
+// box that can take the row and, beside it, a box that serves only a named
+// pool (CARLOS_POOLS=cohort1). Reconcile never gives that box the row, so its
+// target report says row_present false with every item not checked, and it
+// can never be ready. A target report counts only from a box the edges files
+// say can hold the row (offlineMoveEvidence): open, finish, the items, the
+// failed flag and the reports the view returns all leave the pool box out.
+// Nothing about it is on the record, so a record rewritten by an older
+// writer (the sealer's and the target's transitions decode and re-encode
+// the whole record) still opens.
+func TestOfflineCountsOnlyTargetsThatCanHoldTheRow(t *testing.T) {
+	w := newOfflineWorld(t, ieOff("ie-box"), ukOff("uk-box"), poolOff(ukOff("uk-a-pool")))
+	w.start()
+	// The pool box (named to sort before the target, so a reader of every
+	// target report would meet it first) reports as a box from before the
+	// fix did: no row, every landing item waiting on it, and once failed.
+	pool := func(phase string) {
+		w.report(moves.OfflineRoleTarget, "uk-a-pool", phase, func(r *moves.OfflineReport) {
+			r.Held, r.Fenced, r.Quiesced = false, false, false
+			r.Items = map[string]moves.Check{}
+			for _, it := range moves.OfflineOwned(moves.OfflineOwnerLanding) {
+				r.Items[it.ID] = moves.Check{Reason: "not checked: the row is not held for this move"}
+			}
+		})
+	}
+	w.stopped(nil, "ie-box")
+	w.ok("/seal", "", provision.OfflineSealing)
+	w.sealed("ie-box")
+	w.sealerFresh("ie-box")
+	w.stopped(nil, "ie-box")
+	w.ok("/flip", "", provision.OfflineLanding)
+	pool(moves.OfflinePhaseLanded)
+	w.landed("uk-box")
+	w.stopped(nil, "ie-box")
+	w.sealerFresh("ie-box")
+	// An older writer's rewrite: the record decoded into the move shape every
+	// release has and written back whole.
+	w.rewriteRecord()
+	onlyTarget := func(v offlineView, when string) {
+		t.Helper()
+		for _, r := range v.Reports {
+			if r.Role == moves.OfflineRoleTarget && r.Box != "uk-box" {
+				t.Fatalf("%s: the view returns %s's target report", when, r.Box)
+			}
+		}
+		for _, it := range v.Items {
+			if it.Owner == moves.OfflineOwnerLanding && (it.Status != "ok" || it.Detail != "ok") {
+				t.Fatalf("%s: landing item %s reads %s (%s) from a box that cannot hold the row", when, it.ID, it.Status, it.Detail)
+			}
+		}
+	}
+	v := w.status()
+	if v.Next != offlineVerbOpen {
+		t.Fatalf("landed with a pool box beside the target: next %q, waiting %q", v.Next, v.Waiting)
+	}
+	onlyTarget(v, "landed")
+	pool(moves.OfflinePhaseFailed)
+	v = w.status()
+	if v.Failed || v.Next != offlineVerbOpen {
+		t.Fatalf("a failed report from the pool box: failed %v, next %q", v.Failed, v.Next)
+	}
+	onlyTarget(v, "the pool box failed")
+	// The fleet unread: no target report counts, and open says why.
+	offlinePut(t, w.fx.rel, edgesFilePrefix+"broken.json", []byte("{"))
+	w.refused(http.MethodPost, "/open", "", http.StatusConflict, "the fleet's edges files could not all be read. try again")
+	if err := w.fx.rel.Delete(context.Background(), edgesFilePrefix+"broken.json"); err != nil {
+		t.Fatal(err)
+	}
+	w.ok("/open", "", provision.OfflineOpen)
+	w.report(moves.OfflineRoleTarget, "uk-box", moves.OfflinePhaseOpened, func(r *moves.OfflineReport) { r.Items = okChecks(moves.OfflineOwnerLanding) })
+	w.report(moves.OfflineRoleSource, "ie-box", moves.OfflinePhaseParked, nil)
+	w.ok("/finish", "", provision.OfflineFinishing)
+}
+
+// rewriteRecord stands in for an older writer's transition: the record read,
+// decoded into provision.Record and written back whole under its etag.
+func (w *offlineWorld) rewriteRecord() {
+	w.t.Helper()
+	ctx := context.Background()
+	key := provision.RecordKey("bab", "shop", offlineHost)
+	raw, etag, err := w.fx.rel.Get(ctx, key)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	var rec provision.Record
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		w.t.Fatal(err)
+	}
+	out, err := json.Marshal(rec)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	if _, err := w.fx.rel.Put(ctx, key, out, etag); err != nil {
+		w.t.Fatal(err)
 	}
 }
 

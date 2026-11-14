@@ -215,7 +215,7 @@ func (b *offBox) restart() {
 
 func (b *offBox) reconcile() {
 	b.wd.t.Helper()
-	cfg := provision.ReconcileConfig{Region: b.region, DataDir: b.dd, Judge: b.wd.judge}
+	cfg := provision.ReconcileConfig{Region: b.region, Pools: provision.ParseBoxPools(b.getenv("CARLOS_POOLS")), DataDir: b.dd, Judge: b.wd.judge}
 	if b.nested {
 		cfg.Layout = func(context.Context, release.Store) (string, error) { return release.LayoutModeNested, nil }
 	} else {
@@ -284,6 +284,43 @@ func writeFile(t *testing.T, p, body string) {
 }
 
 // --- the hold ---------------------------------------------------------------
+
+// amadan #413: in the region a move goes to, a box takes the target role
+// only when its pools admit the record. armOffline reads the pools from
+// CARLOS_POOLS the way reconcile does, so a box serving only cohort1 (leo on
+// dev) never lands a shared-pool record nor reports for it.
+func TestOfflineTargetIsABoxThatCanHoldTheRow(t *testing.T) {
+	armed := func(pools string) moveCfg {
+		cfg := moveCfg{Region: "uk", Box: "uk-box"}
+		armOffline(&cfg, t.TempDir(), nil, nil, nil, hostwrite.Config{}, func(k string) string {
+			switch k {
+			case "CARLOS_POOLS":
+				return pools
+			case "CARLOS_HIBERNATE_BUCKET":
+				return "data-uk"
+			}
+			return ""
+		})
+		return cfg
+	}
+	rec := provision.Record{Host: offHost, Region: "uk", Move: &provision.MoveState{Kind: provision.MoveKindOffline, ID: offID, To: "uk", State: provision.OfflineLanding}}
+	for _, c := range []struct {
+		name string
+		cfg  moveCfg
+		want bool
+	}{
+		{"a shared box", armed(""), true},
+		{"a box serving the shared pool beside a named one", armed("@shared,cohort1"), true},
+		{"a box serving only a named pool", armed("cohort1"), false},
+		{"a box with no pools armed", moveCfg{Region: "uk", Box: "uk-box"}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := c.cfg.offlineTargetHere(rec); got != c.want {
+				t.Fatalf("offlineTargetHere = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
 
 // offlineHold's table: a pure function of the record and the box's
 // placement. The home's "" and a named region; every state.

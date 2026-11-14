@@ -154,6 +154,30 @@ func TestOfflineStageRefusesABoxThatCannotStage(t *testing.T) {
 	w.refused(http.MethodPost, "/stage", `{"region":"uk"}`, http.StatusConflict, msgO21("uk-box"))
 }
 
+// amadan #413: a box that serves only a named pool is never where a move
+// goes. A region holding nothing else is refused at stage, before anything
+// is written or locked; beside a box that serves the shared pool it is
+// stepped over (it need not even be able to stage), and the staged move
+// starts.
+func TestOfflineStageCountsOnlyBoxesThatCanHoldTheRow(t *testing.T) {
+	poolOnly := func() offlineBox { b := poolOff(ukOff("uk-pool")); b.NoStageCap = true; return b }
+	w := newOfflineWorld(t, ieOff("ie-box"), poolOnly())
+	w.refused(http.MethodPost, "/stage", `{"region":"uk"}`, http.StatusConflict, msgNoTarget("uk"))
+	if rec := w.record(); rec.Move != nil {
+		t.Fatalf("a refused stage wrote %+v", rec.Move)
+	}
+	if _, ok := w.lock(); ok {
+		t.Fatal("a refused stage took the lock")
+	}
+
+	w = newOfflineWorld(t, ieOff("ie-box"), ukOff("uk-box"), poolOnly())
+	w.stage()
+	if rec := w.record(); rec.Move.StageBucket != "data-uk" {
+		t.Fatalf("staged to %q", rec.Move.StageBucket)
+	}
+	w.ok("", `{"region":"uk"}`, provision.OfflineStopping)
+}
+
 // Abort from staging: reverting, the region untouched; finish waits for
 // every source box's reverted (the stager's comes after it has deleted the
 // staged copy), then ends a move that was never offline and frees the lock.

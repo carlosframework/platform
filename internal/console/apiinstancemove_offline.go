@@ -203,6 +203,10 @@ type offlineReport struct {
 type offlineEvidence struct {
 	reports []offlineReport
 	seal    *offlineReport
+	// targetsUnread: the move has target reports, and the edges files that
+	// say which of them count could not be read (offlineMoveEvidence), so
+	// none was kept and no door may decide from the target's side.
+	targetsUnread bool
 }
 
 func (e offlineEvidence) get(role, box string) (offlineReport, bool) {
@@ -279,6 +283,49 @@ func (s *Server) readOfflineEvidence(ctx context.Context, host, id string) (offl
 	}
 	return ev, nil
 }
+
+// offlineMoveEvidence is readOfflineEvidence for a move, with only the
+// target reports that count (amadan #413). It is the one read every door
+// and the status view decide from, so open, finish, the item list, the
+// failed flag and the reports the view returns (which the CLI reads) all
+// see the same targets. A target report counts only when the box that wrote
+// it is one the start door would have taken: published in the region the
+// move goes to, hibernating and serving the shared pool (boxesAt,
+// offlineCanHold), read fresh from the edges files. A box beside it that
+// serves only a named pool never gets the row, so its report is never
+// ready, and an old one that wrote a report anyway is not waited on. The
+// start door admits exactly one such box, so one target report counts.
+// Nothing is read from the record for this, so a record rewritten by an
+// older writer decides the same way.
+func (s *Server) offlineMoveEvidence(ctx context.Context, host string, mv *provision.MoveState) (offlineEvidence, error) {
+	ev, err := s.readOfflineEvidence(ctx, host, mv.ID)
+	if err != nil || len(ev.byRole(moves.OfflineRoleTarget)) == 0 {
+		return ev, err
+	}
+	fleet, ok := s.readOfflineFleet(ctx)
+	if !ok {
+		return offlineEligibleTargets(ev, nil, false), nil
+	}
+	return offlineEligibleTargets(ev, fleet.boxesAt(mv.To), true), nil
+}
+
+// offlineEligibleTargets keeps, of ev, the target reports of the boxes in
+// eligible, and every report of any other role. read false says the fleet
+// could not be read: no target report is kept, and targetsUnread is set.
+func offlineEligibleTargets(ev offlineEvidence, eligible []edgesFilePlacementView, read bool) offlineEvidence {
+	out := offlineEvidence{seal: ev.seal, targetsUnread: !read}
+	for _, r := range ev.reports {
+		if r.Role == moves.OfflineRoleTarget && !slices.ContainsFunc(eligible, func(b edgesFilePlacementView) bool { return b.Box == r.Box }) {
+			continue
+		}
+		out.reports = append(out.reports, r)
+	}
+	return out
+}
+
+// offlineFleetUnread is the refusal of a step whose evidence it could not
+// complete because the edges files could not all be read.
+var offlineFleetUnread = &offlineRefusal{status: http.StatusConflict, msg: "the fleet's edges files could not all be read. try again"}
 
 func offlineFresh(r moves.OfflineReport, now time.Time) bool {
 	age := now.Sub(r.At)
@@ -377,8 +424,10 @@ func (b offlineClaimsOnBox) ok() bool {
 // adds none, so every claims-on box fails this condition until one does.
 func offlineCensusReported(*status.BoxMetrics) *bool { return nil }
 
-// offlineSourceBoxes are the edges files of the record's source placement
-// that could hold the host, in box order.
+// boxesAt are the edges files of placement code whose boxes could hold the
+// host (offlineCanHold), in box order. A box that serves only named pools is
+// never one, since reconcile never gives it the row, and nor is one with
+// hibernation off.
 func (f offlineFleet) boxesAt(code string) []edgesFilePlacementView {
 	var out []edgesFilePlacementView
 	for _, b := range f.snap.Files {
@@ -399,6 +448,9 @@ func (f offlineFleet) boxesAt(code string) []edgesFilePlacementView {
 func (s *Server) offlineSelect(ctx context.Context, f offlineFleet, host, from, to string) *offlineRefusal {
 	fromName, toName := s.offlinePlace(from), s.offlinePlace(to)
 	src, tgt := f.boxesAt(from), f.boxesAt(to)
+	if len(tgt) == 0 {
+		return &offlineRefusal{status: http.StatusConflict, msg: fmt.Sprintf("%s has no box that can take %s. an offline move needs one box there that hibernates and serves the shared pool", toName, host)}
+	}
 	if len(tgt) != 1 {
 		return &offlineRefusal{status: http.StatusConflict, msg: fmt.Sprintf("%s has %d boxes. an offline move needs exactly one box in the region it moves to", toName, len(tgt))}
 	}
@@ -1121,6 +1173,9 @@ func processRefusal(box, host string) *offlineRefusal {
 // sealer's living report is from this pass and holds the tombstone for this
 // move, and every source box is still held, fenced and quiesced.
 func (s *Server) offlineOpenCheck(ev offlineEvidence, mv *provision.MoveState, host, from string, now time.Time) *offlineRefusal {
+	if ev.targetsUnread {
+		return offlineFleetUnread
+	}
 	tgt := ev.byRole(moves.OfflineRoleTarget)
 	if len(tgt) != 1 {
 		return offlineStateRefusal(mv.State, host)
@@ -1160,6 +1215,9 @@ func (s *Server) offlineOpenCheck(ev offlineEvidence, mv *provision.MoveState, h
 func offlineFinishCheck(ev offlineEvidence, mv *provision.MoveState, host, targetPhase, sealerPhase, sourcePhase string, boxes []string) *offlineRefusal {
 	refuse := offlineStateRefusal(mv.State, host)
 	if targetPhase != "" {
+		if ev.targetsUnread {
+			return offlineFleetUnread
+		}
 		tgt := ev.byRole(moves.OfflineRoleTarget)
 		if len(tgt) != 1 || tgt[0].Phase != targetPhase {
 			return refuse
@@ -1223,7 +1281,7 @@ func (s *Server) offlineVerbDoor(verb string) http.HandlerFunc {
 			return
 		}
 		ctx := r.Context()
-		ev, err := s.readOfflineEvidence(ctx, d.host, mv.ID)
+		ev, err := s.offlineMoveEvidence(ctx, d.host, mv)
 		if err != nil {
 			log.Printf("console: offline move %s: reports: %v", d.host, err)
 			jsonError(w, http.StatusBadGateway, "could not read the move's reports. try again")
@@ -1395,7 +1453,7 @@ func (s *Server) offlineViewOf(ctx context.Context, rec *provision.Record) offli
 	case provision.OfflineStaging, provision.OfflineStopping, provision.OfflineSealing, provision.OfflineSealed, provision.OfflineLanding, provision.OfflineLanded:
 		v.CanAbort = true
 	}
-	ev, err := s.readOfflineEvidence(ctx, rec.Host, mv.ID)
+	ev, err := s.offlineMoveEvidence(ctx, rec.Host, mv)
 	if err != nil {
 		log.Printf("console: offline move %s: reading the reports: %v", rec.Host, err)
 		v.Waiting = "could not read the move's reports. try again"

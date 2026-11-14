@@ -22,6 +22,7 @@ import (
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/controlsock"
 	"github.com/carlosframework/platform/internal/dbverify"
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostguard"
@@ -365,6 +366,7 @@ func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, 
 // for a record with an offline move.
 func armOffline(cfg *moveCfg, dataDir string, reg *registry.Registry, svc *activator.Service, eb *activator.ExecBackend, writes hostwrite.Config, getenv func(string) string) {
 	cfg.OfflineCapable = offlineCapable(getenv, hibernationConfigured(getenv))
+	cfg.OfflinePools = provision.ReconcileConfig{Pools: provision.ParseBoxPools(getenv("CARLOS_POOLS"))}.ServedPools()
 	cfg.Offline = newOfflineView(*cfg, holdStageRequester(dataDir))
 	if svc != nil {
 		cfg.FenceAs = fenceAsWith(svc)
@@ -1009,6 +1011,12 @@ type moveCfg struct {
 	// keep view reconcile reads (offlineView.keep); the hold needs none.
 	OfflineCapable bool
 	Offline        *offlineView
+	// OfflinePools are the pools this box serves, from CARLOS_POOLS through
+	// provision.ParseBoxPools, the parse reconcile and the edges file use.
+	// A box whose pools do not admit a record never takes the target role
+	// for it (offlineTargetHere): reconcile never gives it the row. Nil
+	// serves no pool.
+	OfflinePools edgesfile.PoolEvidence
 	// FenceAs installs, or meets again, an owned activator fence
 	// (activator.Service.FenceAndStopAs under a 2 s deadline,
 	// ErrStopUnproven counted as installed: fenceAsWith); LiftFenceAs lifts

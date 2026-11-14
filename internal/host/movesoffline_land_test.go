@@ -93,6 +93,10 @@ type landOpts struct {
 	// incarnation creates the record at that incarnation with no slot, as
 	// a claims-on box (no judge) sees one; only without judged or lifetime.
 	incarnation uint64
+	// poolBox adds uk-pool beside uk-box in uk, a capable box that serves
+	// only the named pool cohort1 (CARLOS_POOLS=cohort1), as leo did on dev
+	// (amadan #413). Only the end-to-end world reads it.
+	poolBox bool
 }
 
 // landWorld is offHost at home (ie-a, data-ie) moving to uk (uk-box,
