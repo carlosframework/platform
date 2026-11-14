@@ -2,6 +2,13 @@ data "aws_security_group" "client" {
   id = var.client_security_group_id
 }
 
+data "aws_security_group" "additional_client" {
+  # Keyed by list position, not by id, so an id another resource creates in
+  # the same apply (a new standby console's group) still plans.
+  for_each = { for i, id in var.additional_client_security_group_ids : tostring(i) => id }
+  id       = each.value
+}
+
 data "aws_vpc" "client" {
   id = data.aws_security_group.client.vpc_id
 }
@@ -25,7 +32,7 @@ resource "aws_security_group" "pdf" {
     from_port       = 3000
     to_port         = 3000
     protocol        = "tcp"
-    security_groups = [var.client_security_group_id]
+    security_groups = distinct(concat([var.client_security_group_id], var.additional_client_security_group_ids))
   }
 
   # Packages, the image and public assets. Administration uses Session Manager.
@@ -37,6 +44,13 @@ resource "aws_security_group" "pdf" {
   }
 
   tags = { Name = var.name }
+
+  lifecycle {
+    precondition {
+      condition     = alltrue([for g in data.aws_security_group.additional_client : g.vpc_id == data.aws_security_group.client.vpc_id])
+      error_message = "Every additional client security group must be in the client group's VPC; a group in another VPC cannot reach the PDF host."
+    }
+  }
 }
 
 resource "aws_iam_role" "pdf" {

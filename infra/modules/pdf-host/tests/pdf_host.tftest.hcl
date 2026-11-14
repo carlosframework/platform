@@ -340,3 +340,64 @@ run "memory_at_or_above_minimum_1G" {
     memory_max = "1G"
   }
 }
+
+run "a_standby_group_is_admitted_too" {
+  command = plan
+  variables {
+    additional_client_security_group_ids = ["sg-0fedcba9876543210"]
+  }
+  override_data {
+    target = data.aws_security_group.additional_client
+    values = { vpc_id = "vpc-0aaaaaaaaaaaaaaaa" }
+  }
+  assert {
+    condition = alltrue([
+      for i in aws_security_group.pdf.ingress :
+      i.from_port == 3000 && i.to_port == 3000 && i.protocol == "tcp"
+      && i.security_groups == toset([var.client_security_group_id, "sg-0fedcba9876543210"])
+    ])
+    error_message = "TCP 3000 from the client group and the standby group only"
+  }
+  assert {
+    condition     = length(aws_security_group.pdf.ingress) == 1 && aws_security_group.pdf.vpc_id == "vpc-0aaaaaaaaaaaaaaaa"
+    error_message = "one ingress rule, in the client's VPC"
+  }
+}
+
+run "a_standby_group_in_another_vpc_is_refused" {
+  command = plan
+  variables {
+    additional_client_security_group_ids = ["sg-0fedcba9876543210"]
+  }
+  override_data {
+    target = data.aws_security_group.additional_client
+    values = { vpc_id = "vpc-0bbbbbbbbbbbbbbbb" }
+  }
+  expect_failures = [aws_security_group.pdf]
+}
+
+run "a_malformed_additional_group_is_refused" {
+  command = plan
+  variables {
+    additional_client_security_group_ids = ["not-a-group"]
+  }
+  expect_failures = [var.additional_client_security_group_ids]
+}
+
+run "duplicate_groups_make_one_rule" {
+  command = plan
+  variables {
+    additional_client_security_group_ids = ["sg-0123456789abcdef0", "sg-0fedcba9876543210", "sg-0fedcba9876543210"]
+  }
+  override_data {
+    target = data.aws_security_group.additional_client
+    values = { vpc_id = "vpc-0aaaaaaaaaaaaaaaa" }
+  }
+  assert {
+    condition = alltrue([
+      for i in aws_security_group.pdf.ingress :
+      i.security_groups == toset([var.client_security_group_id, "sg-0fedcba9876543210"])
+    ])
+    error_message = "duplicates collapse to one entry per group"
+  }
+}

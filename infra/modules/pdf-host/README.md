@@ -2,7 +2,7 @@
 
 This module runs one Gotenberg container on a Debian arm64 EC2 box. The
 console sends PDF requests to its private address. TCP 3000 accepts only the
-console's security group. Administration uses SSM Session Manager; the role
+console’s security group and any groups in `additional_client_security_group_ids`. Administration uses SSM Session Manager; the role
 explicitly denies every SSM parameter read and has no bucket grants.
 
 ```hcl
@@ -21,6 +21,20 @@ console box's base AMI and security group. The default instance is
 pass `subnet_id` in the client security group's VPC. The subnet needs internet
 access for packages, the image and public page assets. It must provide a private
 IPv4 address; IPv6-only subnets are unsupported.
+
+## A standby console
+
+Allow both security groups from the start if the console can fail over to a
+standby box. A failover then needs no change here:
+
+```hcl
+  client_security_group_id             = module.host_ie.security_group_id
+  additional_client_security_group_ids = [module.standby_ie.security_group_id]
+```
+
+Every additional group must be in the client’s VPC. Adding or removing a group
+changes the ingress rule in place. The box and its private address stay the
+same.
 
 ## Wiring and replacement
 
@@ -114,8 +128,9 @@ the results for the deployment.
    the output: a successful PDF response alone does not prove a blocked fetch.
 2. Render a page with a public image addressed by hostname. It must load.
    Check DNS over both UDP and TCP to the VPC resolver.
-3. Confirm Session Manager opens a session. Check that the console can reach
-   port 3000 and a box outside its security group cannot.
+3. Confirm Session Manager opens a session. Check that the console, and a box
+   in each additional client group, can reach port 3000, and that a box in
+   none of those groups cannot.
 4. Restart Docker and reboot the box. Repeat the fetch checks and verify the
    fence is active before the container starts. In a controlled acceptance
    test, force the fence loader's nft invocation to fail, then separately make

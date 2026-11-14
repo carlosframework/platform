@@ -12,6 +12,16 @@ variable "client_security_group_id" {
   type        = string
 }
 
+variable "additional_client_security_group_ids" {
+  description = "more security groups that may reach the engine, such as a failover standby console's; each must be in the client group's VPC"
+  type        = list(string)
+  default     = []
+  validation {
+    condition     = alltrue([for id in var.additional_client_security_group_ids : can(regex("^sg-[0-9a-f]+$", id))])
+    error_message = "additional_client_security_group_ids must hold security group ids (sg-...)."
+  }
+}
+
 variable "region" {
   type = string
   validation {

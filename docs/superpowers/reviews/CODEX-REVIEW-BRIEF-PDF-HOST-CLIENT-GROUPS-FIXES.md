@@ -1,0 +1,3 @@
+# Census check: pdf-host client groups, round 2 P2 fixes (same budget)
+
+Branch `pdf-host-client-groups`, diff from the R2 brief commit to 8664539e3ba5c25da79e8dacb1540e5b6f8650d0. Not a new round. Give APPROVED or REFUSED for each changed census unit and envelope in the re-frozen overlay (`internal/provision/testdata/plan14-root-reads-pdf-host-client-groups.tsv`, card `docs/superpowers/notes/census-proposal-pdf-host-client-groups.md`): only test files and the README changed. One line each on R2's two P2s: resolved, partly or not (P2-1 is partly resolved by design: the controller declined the apply-time negative case with the reason in tests/computed.tftest.hcl; say if you disagree). End with READY or NOT READY. Do not edit files; no subagents.
