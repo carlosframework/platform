@@ -1,0 +1,1 @@
+internal/edge/guard.go:Edge.noteBurst	after the not-found check, returns early (counts nothing) when the request matched no rule and its path names a site icon (burstIconPath: favicon.ico/.png/.svg, favicon-*.png, apple-touch-icon*.png, a pure string test on r.URL.Path); no new read, no file or store access, only fewer counts

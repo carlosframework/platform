@@ -98,9 +98,9 @@ func (s *Server) handleAPIAvailability(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// telemetryGate is the instance gate plus the owner rule both telemetry
-// doors keep: the browser forms for these settings are owner-only, so the
-// person path here is too. A SERVICE holds no account role (AccountByID does
+// telemetryGate is the instance gate plus the owner rule the telemetry PUT
+// keeps: the browser forms for these settings are owner-only, so the person
+// path here is too. A SERVICE holds no account role (AccountByID does
 // not populate Role), which is why this reads the kind first.
 func (s *Server) telemetryGate(w http.ResponseWriter, r *http.Request) (string, *Account, string, bool) {
 	principal, acct, app, ok := s.instanceGate(w, r)
@@ -117,12 +117,18 @@ func (s *Server) telemetryGate(w http.ResponseWriter, r *http.Request) (string, 
 
 // handleAPITelemetryGet answers the app-level telemetry object as stored
 // (absent halves absent, so the caller sees what is set on the app itself,
-// not what it inherits). The PUT's gate: it is that door's read.
+// not what it inherits). An owner, or a service credential the PUT would
+// take, reads the whole object. A member who is not an owner reads the
+// protection half alone (#491): the Protection tab already shows every
+// member whether the app records only, so `carlos protection` shows them
+// the same; the errors and analytics halves stay the owner's.
 func (s *Server) handleAPITelemetryGet(w http.ResponseWriter, r *http.Request) {
-	_, acct, app, ok := s.telemetryGate(w, r)
+	_, acct, app, ok := s.instanceGate(w, r)
 	if !ok {
 		return
 	}
+	p, _ := principalFrom(r.Context())
+	protectionOnly := p.Kind == PrincipalUser && acct.Role != RoleOwner
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
 	st, _, err := telemetry.Read(ctx, s.cfg.Releases, telemetry.AppKey(acct.Sqid, app))
@@ -130,6 +136,9 @@ func (s *Server) handleAPITelemetryGet(w http.ResponseWriter, r *http.Request) {
 		log.Printf("console: api telemetry read %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not read the settings")
 		return
+	}
+	if protectionOnly {
+		st = telemetry.Settings{Protection: st.Protection}
 	}
 	writeJSON(w, http.StatusOK, st)
 }

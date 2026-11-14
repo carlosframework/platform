@@ -264,8 +264,9 @@ func TestAPITelemetryProtectionAuditLine(t *testing.T) {
 	}
 }
 
-// The read beside the PUT: the app's stored settings as stored, under the
-// PUT's gate (Operate, and a person must own the account).
+// The read beside the PUT: the app's stored settings as stored, for an
+// Operate credential or an owner. A member reads the protection half alone,
+// as the Protection tab shows it to them (#491).
 func TestAPITelemetryGet(t *testing.T) {
 	fx, _ := ptFixture(t)
 	getURL := fx.ts.URL + "/api/cli/apps/" + fx.sqid + "/shop/telemetry"
@@ -297,7 +298,24 @@ func TestAPITelemetryGet(t *testing.T) {
 		t.Fatal(err)
 	}
 	member := cliToken(t, fx, "kim@keymail.dev", "code-ps-get-member")
-	if status, _, body := rawReq(t, http.MethodGet, getURL, member, ""); status != http.StatusForbidden {
-		t.Fatalf("member GET = %d %s, want 403", status, body)
+	status, _, body = rawReq(t, http.MethodGet, getURL, member, "")
+	var st telemetry.Settings
+	if status != http.StatusOK || json.Unmarshal([]byte(body), &st) != nil || !telemetry.RecordOnly(st) ||
+		st.Errors != nil || st.Analytics != nil || strings.Contains(body, "log_level") {
+		t.Fatalf("member GET = %d %s, want the protection half alone", status, body)
+	}
+	// Nothing stored for protection: a member sees nothing at all.
+	if err := telemetry.Update(context.Background(), fx.rel, telemetry.AppKey(fx.sqid, "shop"), func(st *telemetry.Settings) {
+		st.Protection = nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if status, _, body := rawReq(t, http.MethodGet, getURL, member, ""); status != http.StatusOK || strings.TrimSpace(body) != "{}" {
+		t.Fatalf("member GET with no protection stored = %d %s, want {}", status, body)
+	}
+	// A stranger to the account gets nothing.
+	stranger := cliToken(t, fx, "sam@keymail.dev", "code-ps-get-stranger")
+	if status, _, body := rawReq(t, http.MethodGet, getURL, stranger, ""); status == http.StatusOK {
+		t.Fatalf("non-member GET = %d %s, want a refusal", status, body)
 	}
 }

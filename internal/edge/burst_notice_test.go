@@ -3,6 +3,7 @@ package edge
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -309,9 +310,19 @@ func transmitted(x *noticeEdge) int64 {
 }
 
 // A client that trips on annie is refused on betty, on betty's own app,
-// with the record saying the cool-down started on another app.
+// with the record saying the cool-down started on another app: in block
+// mode, and in the default mode since the promotion (#491).
 func TestBurstNoticeAppliesOnThePeer(t *testing.T) {
-	s := newNoticeScene(t, true)
+	for _, protect := range []string{"block", ""} {
+		t.Run("mode "+cmp.Or(protect, "default"), func(t *testing.T) {
+			s := newNoticeScene(t, true)
+			t.Setenv("CARLOS_EDGE_PROTECT", protect)
+			burstNoticeAppliesOnThePeer(t, s)
+		})
+	}
+}
+
+func burstNoticeAppliesOnThePeer(t *testing.T, s *noticeScene) {
 	a := s.add(t, "annie", "127.0.0.11", "shop.example.com", "bdk", "shop", true)
 	b := s.add(t, "betty", "127.0.0.12", "blog.example.com", "bab", "blog", true)
 	s.publish(t)
@@ -539,6 +550,111 @@ func TestBurstNoticeOnlyToAdvertisingPeers(t *testing.T) {
 	waitFor(t, 5*time.Second, "the notices to betty and carol", func() bool { return transmitted(a) == 3 })
 	if n := len(c.arrivals()); n != 1 || c.appNotice.Load() != 0 {
 		t.Fatalf("carol saw %d notices once it advertised (its app %d), want 1 (0)", n, c.appNotice.Load())
+	}
+}
+
+// #491 follow-up: a peer that leaves while a notice for it waits for a slot
+// in the budget is dropped at dispatch, not sent once the slot frees, and
+// its worker stops then rather than on the next trip. A peer that stayed
+// still gets its notice.
+func TestBurstNoticeDepartedPeerStopsAtDispatch(t *testing.T) {
+	s := newNoticeScene(t, true)
+	a := s.add(t, "annie", "127.0.0.11", "shop.example.com", "bdk", "shop", true)
+	b := s.add(t, "betty", "127.0.0.12", "blog.example.com", "bab", "blog", true)
+	c := s.add(t, "carol", "127.0.0.13", "docs.example.com", "bab", "docs", true)
+	s.publish(t)
+	stats := func() burstNoticeStats { return a.edge().notices.stats() }
+	peers := func() int {
+		n := a.edge().notices
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		return len(n.peers)
+	}
+
+	// 60 trips 50 s in use the whole budget; one more 105 s in waits for the
+	// slots that free at 110 s, one notice per peer.
+	s.clock.advance(50 * time.Second)
+	for i := range 60 {
+		s.trip(t, a, noticeClient(i))
+	}
+	waitFor(t, 10*time.Second, "120 notices sent", func() bool { return stats().Sent == 120 })
+	s.clock.advance(55 * time.Second)
+	s.trip(t, a, noticeClient(60))
+	time.Sleep(300 * time.Millisecond)
+	if st := stats(); st.Sent != 120 || st.Gone != 0 || peers() != 2 {
+		t.Fatalf("counts %+v, %d peers while two notices wait for a slot", st, peers())
+	}
+
+	// Betty stops advertising notices while hers waits.
+	b.file.advertise = false
+	s.publish(t)
+	s.clock.advance(5*time.Second + 100*time.Millisecond)
+	waitFor(t, 5*time.Second, "carol's notice sent and betty's dropped", func() bool {
+		st := stats()
+		return st.Sent == 121 && st.Gone == 1
+	})
+	if n := len(b.arrivals()); n != 60 {
+		t.Fatalf("betty saw %d notices, want the 60 sent before she left", n)
+	}
+	if n := len(c.arrivals()); n != 61 {
+		t.Fatalf("carol saw %d notices, want 61", n)
+	}
+	waitFor(t, 5*time.Second, "betty's worker gone", func() bool { return peers() == 1 })
+}
+
+// Astra R1 P2: a worker checking its peer never prunes with a home map
+// older than the one a newer peer was created from. The worker waits on
+// n.mu while sendBurstNotices, holding it, sees betty arrive in a newer
+// snapshot and creates her peer; once the worker has the lock, betty stays.
+// With the snapshot read before the lock the worker would prune her.
+func TestBurstPeerCurrentNeverPrunesWithAnOlderSnapshot(t *testing.T) {
+	file := func(box, eip, host string) edgesFileView {
+		return edgesFileView{V: 1, Box: box, EIP: eip, BurstNotices: true, Hosts: map[string]edgesHostView{host: {Role: "home"}}}
+	}
+	annie, betty, carol := file("annie", "192.0.2.11", "shop.example.com"), file("betty", "192.0.2.12", "blog.example.com"), file("carol", "192.0.2.13", "docs.example.com")
+	m := &homeMap{snap: &homeSnapshot{read: true, files: map[string]edgesFileView{
+		"control/edges/annie.json": annie, "control/edges/carol.json": carol,
+	}}}
+	e := &Edge{box: "annie"}
+	e.homes.Store(m)
+	n := newBurstNotices()
+	peer := func(box string) *burstPeer {
+		return &burstPeer{box: box, q: make(chan burstNotice, 1), stop: make(chan struct{})}
+	}
+	carolPeer := peer("carol")
+	n.peers["carol"] = carolPeer
+
+	n.mu.Lock()
+	done := make(chan bool, 1)
+	go func() { done <- e.burstPeerCurrent(n, carolPeer) }()
+	// Long enough for the worker to reach the lock (and, read in the old
+	// order, the snapshot without betty).
+	time.Sleep(200 * time.Millisecond)
+	m.mu.Lock()
+	m.snap = &homeSnapshot{read: true, files: map[string]edgesFileView{
+		"control/edges/annie.json": annie, "control/edges/betty.json": betty, "control/edges/carol.json": carol,
+	}}
+	m.mu.Unlock()
+	targets := n.targetsLocked(m.snapshot(), e.box, false)
+	if len(targets) != 2 {
+		t.Fatalf("targets %+v, want betty and carol", targets)
+	}
+	bettyPeer := peer("betty")
+	n.peers["betty"] = bettyPeer
+	n.mu.Unlock()
+
+	if !<-done {
+		t.Fatal("carol, still a peer, was reported gone")
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.peers["betty"] != bettyPeer {
+		t.Fatal("betty's new peer was pruned with the older snapshot")
+	}
+	select {
+	case <-bettyPeer.stop:
+		t.Fatal("betty's worker was stopped")
+	default:
 	}
 }
 

@@ -385,6 +385,27 @@ func (e *Edge) runBurstPeer(n *burstNotices, p *burstPeer) {
 	}
 }
 
+// burstPeerCurrent reports whether p is still one of this box's notice
+// peers in the home map as it stands now, pruning every peer that is not.
+// A box that left the edges files, stopped advertising notices or lost its
+// dial address is otherwise pruned only on the next trip, so a notice
+// queued for it, or waiting for a slot in the budget, would still be sent
+// to it (#491 follow-up). Checked before every slot is taken, so a dropped
+// notice never spends one.
+func (e *Edge) burstPeerCurrent(n *burstNotices, p *burstPeer) bool {
+	m := e.homes.Load()
+	if m == nil {
+		return false
+	}
+	// The snapshot is read under n.mu, as sendBurstNotices reads it, so a
+	// worker can never prune with a map older than the one a newer peer was
+	// created from (Astra R1 P2).
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.pruneLocked(n.targetsLocked(m.snapshot(), e.box, m.privateDial))
+	return n.peers[p.box] == p
+}
+
 // retire removes an idle peer, unless a notice arrived for it meanwhile.
 func (n *burstNotices) retire(p *burstPeer) bool {
 	n.mu.Lock()
@@ -405,6 +426,11 @@ func (n *burstNotices) retire(p *burstPeer) bool {
 func (e *Edge) dispatchBurstNotice(n *burstNotices, p *burstPeer, nt burstNotice) {
 	var at time.Time
 	for {
+		if !e.burstPeerCurrent(n, p) {
+			n.count(func(s *burstNoticeStats) { s.Gone++ })
+			e.logThrottled("burst-notice-gone", fmt.Sprintf("probe-burst notice to %s dropped: the box left the edges files", p.box))
+			return
+		}
 		now := e.burstNow()
 		if now.Sub(nt.trip) > burstNoticeMaxAge || !nt.until.After(now) {
 			n.count(func(s *burstNoticeStats) { s.Stale++ })

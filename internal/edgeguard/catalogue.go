@@ -116,8 +116,11 @@ var (
 // it, because the cool-down is about the client, and the edge decides it
 // beside Check rather than through it. It is here so a record or a
 // reference code that names it is explained like any other rule (RuleByID,
-// RuleByHash). Its mode is watch until blocking is approved.
-var BurstRule = &Rule{ID: reqrec.BurstRuleID, Group: "probe-burst", Tier: reqrec.TierBurst, Mode: ModeWatch}
+// RuleByHash). It blocks: a client in a cool-down is refused the catalogue
+// paths the app is not known to serve, wherever the cool-down started. It
+// watched from release until the calibration review (#491); an app's
+// record-only switch still turns it off for that app.
+var BurstRule = &Rule{ID: reqrec.BurstRuleID, Group: "probe-burst", Tier: reqrec.TierBurst, Mode: ModeBlock}
 
 var burstRuleHash = reqrec.RuleHash(BurstRule.ID)
 

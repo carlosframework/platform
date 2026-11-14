@@ -365,6 +365,14 @@ route (or one allow rule) removes it. *My call:* 60 not-founds in 60 s, a 10-min
 keyed by `clientIP` truncated as #358 does (/32 IPv4, /64 IPv6); the builder
 checks both numbers against request records before shipping.
 
+*Calibrated and promoted (#491, Paul 2026-11-14):* seven days of watch records
+(2026-11-07 to 11-13) held up 60 in 60 s and 10 minutes, and the rule blocks
+by default, platform-wide. One change from the review: a missing site icon
+(`favicon.ico`/`.png`/`.svg`, `favicon-*.png`, `apple-touch-icon*.png`, in any
+directory) never counts toward a trip, since link-preview fetchers and monitors
+ask for them on their own and one tripped four times on nothing else. A hard
+or probe match on such a path still counts.
+
 ### 5.6 The "under attack" switch
 
 A per-app switch, set by CLI or console and live within seconds, for an incident:

@@ -343,7 +343,7 @@ type Edge struct {
 	// guard is CARLOS_EDGE_PROTECT, read once in New: what the edge does
 	// with a request matching a hard or probe rule (guard.go). By default
 	// each rule's own mode: from catalogue version 2 the hard tier blocks
-	// and the probe tier watches.
+	// and the probe tier watches; the probe-burst rule blocks (#491).
 	guard guardMode
 	// guardMint is mintRef, bound once in New: a method value taken per
 	// request would allocate for every guarded request, and most never

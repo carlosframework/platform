@@ -155,7 +155,7 @@ func TestParseAccepts(t *testing.T) {
 // ever matches it, because a cool-down is about the client, not the request.
 func TestBurstRuleLookups(t *testing.T) {
 	r := BurstRule
-	if r.ID != "burst.probe-burst.cooldown" || r.Group != "probe-burst" || r.Tier != reqrec.TierBurst || r.Mode != ModeWatch {
+	if r.ID != "burst.probe-burst.cooldown" || r.Group != "probe-burst" || r.Tier != reqrec.TierBurst || r.Mode != ModeBlock {
 		t.Fatalf("BurstRule = %+v", *r)
 	}
 	if got, ok := RuleByID(r.ID); !ok || got != r {

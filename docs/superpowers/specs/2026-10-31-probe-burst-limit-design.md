@@ -76,7 +76,10 @@ Added here:
 - **What counts as a not-found.** A response the edge sends or passes on with
   status 404, plus any hard or probe tier match (watch or block) whatever the
   status. A burst-mode rule match (`probe/admin`) counts only if the answer
-  was a 404, since real admins use those paths. *My call.*
+  was a 404, since real admins use those paths. *My call.* A plain 404 for a
+  missing site icon (`favicon.ico`/`.png`/`.svg`, `favicon-*.png`,
+  `apple-touch-icon*.png`) never counts (Paul, 2026-11-14, from the #491
+  calibration review).
 - **Browsers never count** (builder check 1). A request carrying a
   `Sec-Fetch-Mode` header, which every current browser sends on every request
   and scanners do not, never counts toward a trip. *My call:* this stops a

@@ -23,8 +23,9 @@ type guardMode uint8
 const (
 	// guardCatalogue, the default, does what each rule's own mode says. From
 	// catalogue version 2 the hard tier blocks; the probe tier watches and
-	// the burst rule counts, so their matches are recorded with the app's
-	// answer.
+	// its burst-mode rules count, so their matches are recorded with the
+	// app's answer. The probe-burst rule (edgeguard.BurstRule) blocks since
+	// its calibration review (#491): a cooling client is refused.
 	guardCatalogue guardMode = iota
 	// guardOff runs no check at all.
 	guardOff
@@ -293,11 +294,31 @@ func burstNotFound(status int, v *guardVerdict) bool {
 	return v.rule.Tier == reqrec.TierHard || v.rule.Tier == reqrec.TierProbe
 }
 
+// burstIconPath reports whether path names a site icon that link-preview
+// fetchers, monitors and home-screen shortcuts ask for on their own:
+// favicon.ico or favicon.png/.svg, favicon-*.png, and apple-touch-icon*.png,
+// in any directory, any case. A miss on one never counts toward a trip
+// (Paul, #491 calibration, 2026-11-14): on 2026-11-13 a fetcher tripped four
+// times on one app collecting nothing but missing icons. A scanner gains
+// nothing from it, since an icon is never a catalogue path.
+func burstIconPath(path string) bool {
+	name := strings.ToLower(path[strings.LastIndexByte(path, '/')+1:])
+	switch name {
+	case "favicon.ico", "favicon.png", "favicon.svg":
+		return true
+	}
+	if strings.HasPrefix(name, "favicon-") && strings.HasSuffix(name, ".png") {
+		return true
+	}
+	return strings.HasPrefix(name, "apple-touch-icon") && strings.HasSuffix(name, ".png")
+}
+
 // noteBurst counts one answered request toward the probe-burst limit, from
 // the observer defer of the box that saw the visitor's own headers: a
 // request the guard ran for, that no browser sent (every current browser
 // sends Sec-Fetch-Mode on every request, scanners do not), and that is a
-// not-found by burstNotFound. A far edge's asset fill this box acknowledged
+// not-found by burstNotFound, and not a missing site icon (burstIconPath).
+// A far edge's asset fill this box acknowledged
 // is the far edge's to count. On a trip it mints the trip's code once,
 // files the trip record and tells the other edges.
 func (e *Edge) noteBurst(rt registry.Route, r *http.Request, status int, out *outcome) {
@@ -308,6 +329,9 @@ func (e *Edge) noteBurst(rt registry.Route, r *http.Request, status int, out *ou
 		status = http.StatusOK // nothing written: net/http answers 200
 	}
 	if !burstNotFound(status, out.guard.verdict) {
+		return
+	}
+	if out.guard.verdict == nil && burstIconPath(r.URL.Path) {
 		return
 	}
 	if _, browser := r.Header["Sec-Fetch-Mode"]; browser {
