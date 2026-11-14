@@ -1007,6 +1007,14 @@ type Config struct {
 	// existed. Set, every other account meets sidecarsPaused on the two
 	// doors that bring a sidecar into being (sidecarsgate.go).
 	SidecarAccounts []string
+	// HAPoolAccounts is the operator allowlist of account sqids that may
+	// create a record whose pool is restricted, a pool named in any
+	// region's ha_pools (CONSOLE_HA_POOL_ACCOUNTS, normalized by
+	// cmd/console exactly like SidecarAccounts). nil is NOBODY, the
+	// opposite of SidecarAccounts on purpose: a deployment that never sets
+	// it hands no restricted pool to anyone. Operators are not exempt.
+	// See hapool.go.
+	HAPoolAccounts []string
 	// Perf is the request-timing ring the console records into, shared
 	// with the S3 clients cmd/console builds so their calls count against
 	// the request that made them. nil: NewServer makes its own.
@@ -1018,6 +1026,14 @@ type Server struct {
 	sourceDownloads sourceDownloads
 	haPools         map[string][]string
 	haScopeInvalid  bool
+
+	// haRestrictedPools is every pool named in ANY region's ha_pools of the
+	// parsed HA capacity config (not only CONSOLE_HA_REGIONS' regions), and
+	// haPoolsBroken is a set but unparseable config, which restricts every
+	// named pool. Both feed haPoolRestricted (hapool.go) and nothing else.
+	haRestrictedPools map[string]bool
+	haPoolsBroken     bool
+
 	capacityStart   sync.Once
 	capacityDone    chan struct{}
 	haCapacityStart sync.Once
@@ -1157,11 +1173,14 @@ type Server struct {
 	seedCopies sync.WaitGroup
 	cfg        Config
 	store      *Store
-	// appRegionOf and beforeClaimInsert are TEST SEAMS (nil in
-	// production): a store failure on the app-region read (C20), and a
-	// competing insert landing after the region was resolved.
+	// appRegionOf, beforeClaimInsert and beforeClaimRegion are TEST SEAMS
+	// (nil in production): a store failure on the app-region read (C20), a
+	// competing insert landing after the region was resolved, and a change
+	// (the hostname history invalidated) landing after a create's checks
+	// and before its region is resolved.
 	appRegionOf       func(accountID int64, app string) (string, string, error)
 	beforeClaimInsert func()
+	beforeClaimRegion func()
 	// listRoutes is registryRoutes' TEST SEAM (nil in production): a
 	// test counts how often a request lists the registry, or makes the
 	// listing fail.
@@ -1992,11 +2011,19 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	}
 	if capacity, err := parseHACapacityConfig(cfg.HACapacityConfig, cfg.HARegions, cfg.HomeRegion); err != nil {
 		s.haScopeInvalid = len(cfg.HARegions) > 0
+		// The restricted set is unknown, so the pool gate fails closed for
+		// every named pool. Neither variable set is no HA anywhere, not a
+		// broken config: nothing is restricted (hapool.go).
+		s.haPoolsBroken = strings.TrimSpace(cfg.HACapacityConfig) != "" || len(cfg.HARegions) > 0
 	} else {
 		s.haPools = make(map[string][]string)
+		s.haRestrictedPools = make(map[string]bool)
 		for region, coords := range capacity.Regions {
 			if len(coords.HAPools) > 0 {
 				s.haPools[region] = coords.HAPools
+			}
+			for _, pool := range coords.HAPools {
+				s.haRestrictedPools[pool] = true
 			}
 		}
 	}
@@ -2269,6 +2296,12 @@ type page struct {
 	// NewAppAnalytics is the new-app page's analytics checkbox: nil = no
 	// checkbox, and the app follows the account (analyticsonramp.go).
 	NewAppAnalytics *newAppAnalyticsView
+	// NewAppHA shows the new-app page's high availability checkbox (G6):
+	// the account is on CONSOLE_HA_POOL_ACCOUNTS and the picker offers an
+	// HA region, or there is no picker and the home is one. Then
+	// NewAppHAHomeRegion is the home's code, posted as a hidden region.
+	NewAppHA           bool
+	NewAppHAHomeRegion string
 
 	AccountStore      *accountStoreView
 	StoreQueue        *storeQueueView
@@ -2289,6 +2322,9 @@ type page struct {
 	// from the region name map in memory.
 	CanSetRegion  bool
 	RegionOptions []regionOption
+	// HAStatus is Settings > General's high availability line, shown in
+	// place of the Region control (haStatusLine); "" shows nothing.
+	HAStatus string
 
 	InstanceDetail         *instanceDetail
 	InstanceGroups         []instanceGroup
@@ -5148,8 +5184,14 @@ func (s *Server) populateAppSettings(r *http.Request, p *page, acct *Account, se
 	if reads.swap {
 		s.loadSwapPolicy(r.Context(), p, acct)
 	}
-	if section == "general" && p.StoredRegion.Known && p.StoredRegion.Fleet == "" && s.canSetAppRegion(p.Address, p.Role) {
-		p.CanSetRegion, p.RegionOptions = true, s.appRegionPageChoices()
+	if section == "general" {
+		// A born-HA app's region is fixed (the region door refuses), so
+		// the page shows the HA line, or nothing, in place of the control.
+		var locked bool
+		p.HAStatus, locked = s.haStatusLine(r.Context(), acct, p.AppName)
+		if !locked && p.StoredRegion.Known && p.StoredRegion.Fleet == "" && s.canSetAppRegion(p.Address, p.Role) {
+			p.CanSetRegion, p.RegionOptions = true, s.appRegionPageChoices()
+		}
 	}
 	if !reads.telemetry {
 		return
@@ -5519,11 +5561,24 @@ func (s *Server) validateClaimAppName(ctx context.Context, acct *Account, name, 
 // §3, so any object under the prefix refuses), and inserts the row with its
 // expiry in the same statement that claims the name.
 func (s *Server) claimAppWith(ctx context.Context, acct *Account, name, addr, placement string, ownerClaim bool, rq regionReq, expiresAt time.Time) (outcome claimOutcome, placed string, held *apexHold) {
+	// A temporary app is never born HA: it stays on the shared fleet at its
+	// own platform address and expires by itself. No door asks for both
+	// today; a caller that does is refused before anything is read or
+	// written, never given one of the two silently.
+	if rq.haPool != "" && !expiresAt.IsZero() {
+		log.Printf("console: claim %s/%s: a temporary app cannot be born HA (pool %s); not created", acct.Sqid, name, rq.haPool)
+		return claimCreateFailed, "", nil
+	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	outcome, adoptingExistingApp, held := s.validateClaimAppName(ctx, acct, name, placement, ownerClaim, expiresAt)
 	if outcome != claimOK {
 		return outcome, "", held
+	}
+	// An HA create never adopts: adopting would turn an existing app's
+	// release history HA (G6 Review Focus 3). Refused before any write.
+	if rq.haPool != "" && adoptingExistingApp {
+		return claimTaken, "", nil
 	}
 	temporary := !expiresAt.IsZero()
 	// Adopting an app whose objects already exist onto a placement is a move
@@ -5542,13 +5597,29 @@ func (s *Server) claimAppWith(ctx context.Context, acct *Account, name, addr, pl
 			return claimStaleSealed, staleSealedRefusal(name, stale), nil
 		}
 	}
+	if s.beforeClaimRegion != nil {
+		s.beforeClaimRegion()
+	}
 	region, source := s.resolveNewAppRegion(ctx, rq, adoptingExistingApp)
+	// An HA pool is written only at the region it was admitted for. The
+	// switch resolveNewAppRegion reads can have turned off since the door
+	// checked (an invalidated hostname history), which would put the pool
+	// at the home. Nothing has been written yet; a retry meets the door's
+	// own refusal.
+	if rq.haPool != "" && region != rq.haRegion {
+		log.Printf("console: claim %s/%s: pool %s was admitted for region %q but the create resolved %q (%s); not created",
+			acct.Sqid, name, rq.haPool, s.homeRegionOut(rq.haRegion), s.homeRegionOut(region), source)
+		return claimCreateFailed, "", nil
+	}
 	if s.beforeClaimInsert != nil {
 		s.beforeClaimInsert()
 	}
 	created, err := s.createClaimAppRow(ctx, acct, name, func(st *Store) (bool, error) {
 		if temporary {
 			return st.CreateTemporaryAppInRegion(acct.ID, name, addr, region, source, time.Now(), expiresAt)
+		}
+		if rq.haPool != "" {
+			return st.CreateHAAppInRegion(acct.ID, name, addr, region, source, rq.haPool, time.Now())
 		}
 		return st.CreateAppInRegion(acct.ID, name, addr, region, source, time.Now())
 	})
@@ -5648,6 +5719,16 @@ func (s *Server) handleNewAppForm(w http.ResponseWriter, r *http.Request) {
 	p.mobileParentSection("apps")
 	p.RegionPicker = s.newAppPicker(r.Context(), s.personIP(r))
 	p.NewAppAnalytics = s.newAppAnalytics(r.Context(), acct.Sqid)
+	if s.haPoolListed(acct) {
+		switch {
+		case p.RegionPicker != nil:
+			p.NewAppHA = slices.ContainsFunc(p.RegionPicker.Options, func(o regionOption) bool { return o.HA })
+		case s.haPoolFor("") != "":
+			// No picker (dev's shape): the home is the one region a
+			// create can land in, so the form names it for the HA choice.
+			p.NewAppHA, p.NewAppHAHomeRegion = true, s.homeRegionOut("")
+		}
+	}
 	s.render(w, http.StatusOK, "app_new", p)
 }
 
@@ -5679,10 +5760,29 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 	name := normalizeAppName(r.FormValue("name"))
 	// The region is resolved inside claimApp, once it knows the claim is not
 	// an adoption; the timezone and the address only ever feed that guess.
-	rq, regionOK := s.pickedRegion(r.Context(), r)
+	// The high availability checkbox (G6) asks for HA with any value; an
+	// older form never posts it. With no picker the form names the home in
+	// ha_region, which counts only for an HA create: a plain create's
+	// region (and its stored source) is what the form posted before G6.
+	ha := r.FormValue("ha") != ""
+	region := r.FormValue("region")
+	if ha && strings.TrimSpace(region) == "" {
+		region = r.FormValue("ha_region")
+	}
+	rq, regionOK := s.pickedRegion(r.Context(), r, region)
 	if !regionOK {
 		fail(regionCopy.Unavailable)
 		return
+	}
+	// The HA choice is the API door's "ha", for the person this session
+	// is, before anything is written.
+	if ha {
+		pool, haRegion, ref := s.haCreateChoice(Principal{Kind: PrincipalUser, Address: addr}, acct, name, region, "")
+		if ref != nil {
+			fail(sentenceCase(ref.Msg))
+			return
+		}
+		rq.haPool, rq.haRegion = pool, haRegion
 	}
 	// The analytics checkbox (the on-ramp): "count" is edge or off from an
 	// owner's form, absent from a member's (whose checkbox is disabled) and
@@ -5750,12 +5850,23 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 		s.audit(acct, name, addr, "create", detail)
 		// After the claim, like the CLI door's flags: a failed write leaves the
 		// app created and following the account, and says so.
+		kind, flash := "ok", "Created app "+name+" — it's yours."
 		if err := s.applyNewAppAnalytics(r.Context(), acct, name, addr, choice, owner); err != nil {
 			log.Printf("console: create %s/%s: analytics setting: %v", acct.Sqid, name, err)
-			s.setFlash(w, "err", newAppAnalyticsSaveFailedFlash(name))
-		} else {
-			s.setFlash(w, "ok", "Created app "+name+" — it's yours.")
+			kind, flash = "err", newAppAnalyticsSaveFailedFlash(name)
 		}
+		// A born-HA app gets its instance manifest in the same request, so
+		// it is ready to deploy. A refusal leaves the app created, its row
+		// born HA and no manifest yet (the enable door writes it later), and
+		// the app page says why; it outranks the analytics notice, since
+		// the page shows one flash.
+		if rq.haPool != "" {
+			if ref := s.enableHAManifest(r.Context(), acct, name, addr); ref != nil {
+				log.Printf("console: create %s/%s: enable high availability: %d %s", acct.Sqid, name, ref.Status, ref.Msg)
+				kind, flash = "err", sentenceCase(ref.Msg)
+			}
+		}
+		s.setFlash(w, kind, flash)
 		http.Redirect(w, r, home+"apps/"+url.PathEscape(name), http.StatusSeeOther)
 	}
 }

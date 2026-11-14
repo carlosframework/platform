@@ -330,7 +330,7 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 	} else if !provision.ValidRegion(region) || !instanceRegionAllowed(m.Regions, region) {
 		msg := "invalid region"
 		if len(m.Regions) > 0 {
-			msg = "region " + s.homeRegionOut(region) + " is not one this app's sidecars run in — allowed: " + strings.Join(m.Regions, ", ")
+			msg = "region " + s.homeRegionOut(region) + " is not one this app's sidecars run in — allowed: " + strings.Join(s.homeRegionsOut(m.Regions), ", ")
 		}
 		jsonError(w, http.StatusBadRequest, msg)
 		return
@@ -379,6 +379,11 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 	// stranger still meets the 404 and a bad request its 400, and before
 	// the cap's listing, the leftover rail and either write arm.
 	if s.refuseSidecarsPaused(w, acct, app, "create") {
+		return
+	}
+	// The HA pool gate (hapool.go), keyed on the record's pool alone, at
+	// the same point and for the same reasons as the pause above.
+	if s.refuseHAPool(w, acct, app, rec.Pool, "api sidecars create") {
 		return
 	}
 	// Plans 3a: the plan caps workers per app, under the account lock.

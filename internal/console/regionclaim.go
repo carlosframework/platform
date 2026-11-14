@@ -21,6 +21,14 @@ type regionReq struct {
 	hasExplicit bool
 	tz          string
 	ip          net.IP // request-local, person requests only
+	// haPool is the HA pool the new row is born into, set only by an HA
+	// create (haCreateChoice). An adoption with one is refused.
+	haPool string
+	// haRegion is the region (record vocabulary) haCreateChoice admitted
+	// haPool for. claimAppWith writes the pool only when the region it
+	// resolves is this one: the region switch is read again there, and
+	// the hostname history can be invalidated in between.
+	haRegion string
 }
 
 // validateExplicitRegion checks a person's explicit region as the instance

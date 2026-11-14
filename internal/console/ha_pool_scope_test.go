@@ -135,6 +135,10 @@ func haPoolWorldNew(t *testing.T, region, pool string, tweak func(*Config)) *haP
 			c.SeedData = home
 			c.HADataStores = map[string]release.Store{region: data}
 			c.SecretsPub = testKeyPub
+			// The world's account may use the restricted pool "ha"
+			// (hapool.go: an empty list is nobody). A tweak that sets the
+			// list to nil exercises the gate.
+			c.HAPoolAccounts = []string{"bab"}
 			if tweak != nil {
 				tweak(c)
 			}

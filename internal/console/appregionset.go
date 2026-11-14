@@ -265,6 +265,18 @@ func (s *Server) setAppRegion(ctx context.Context, acct *Account, app string, fo
 	if ref := s.demoMutationRefusal(acct, app); ref != nil {
 		return appRegionView{}, ref
 	}
+	// A born-HA app's region is its pool's region (G6 Task 4), decided from
+	// the ROW: before its enable it has no manifest, which appPolicy reads
+	// as unrestricted. This is the early, clear answer; a name recreated as
+	// HA after it is caught by the incarnation check under the app lock
+	// below and by Store.SetAppRegion's ha_pool = '' condition.
+	switch pool, _, err := s.store.AppHAPool(ctx, acct.ID, app); {
+	case err != nil:
+		log.Printf("console: app region %s/%s: HA pool: %v", acct.Sqid, app, err)
+		return appRegionView{}, &doorRefusal{Status: http.StatusBadGateway, Msg: msgAppRegionUnreadable}
+	case pool != "":
+		return appRegionView{}, &doorRefusal{Status: http.StatusConflict, Msg: haCopyRegionLocked}
+	}
 	// A host-claim console gates every app-row write through a claim
 	// operation, and this one has none: refused before anything is read
 	// (host claims are shelved; claimRenameUnsupportedMsg is the precedent).
@@ -333,6 +345,9 @@ func (s *Server) setAppRegion(ctx context.Context, acct *Account, app string, fo
 		return appRegionView{}, &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(appRegionSetCopy.NotAllowed, raw, strings.Join(allowed, ", "))}
 	}
 
+	if appRegionAdmitted != nil {
+		appRegionAdmitted(acct.Sqid, app)
+	}
 	defer s.lockApp(acct.Sqid, app)()
 	inc, live, err := s.store.AppIncarnationContext(ctx, acct.ID, app)
 	if err != nil {
@@ -484,3 +499,9 @@ func sentenceCase(msg string) string {
 	}
 	return strings.ToUpper(msg[:1]) + msg[1:]
 }
+
+// appRegionAdmitted, when set (tests only; nil in production), runs in
+// setAppRegion after every check against the admitted app and before the
+// app lock, so a test can change the name under a request that holds no
+// lock (the backfillPlacementLocked precedent, sealkey.go).
+var appRegionAdmitted func(sqid, app string)

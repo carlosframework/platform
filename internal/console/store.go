@@ -692,6 +692,11 @@ func (s *Store) migrate() error {
 	if err := s.migrateLinks(); err != nil {
 		return err
 	}
+	// The apps row's HA pool (store_hapool.go), for the same reason; an
+	// ALTER after migrateAppsKey, like migrateLinks' linked_link_id.
+	if err := s.migrateAppHAPool(); err != nil {
+		return err
+	}
 	// Passkey step-up's own tables (stepup.go), for the same reason.
 	if err := s.migrateStepUp(); err != nil {
 		return err
@@ -1938,9 +1943,10 @@ func (s *Store) SetAppRegion(ctx context.Context, accountID int64, app string, i
 	}
 	// placement = '': the door refused a fleet-placed app, and a placement
 	// committed since must not let the write through (fleets.go writes the
-	// column without the app lock).
+	// column without the app lock). ha_pool = '': a born-HA app's region is
+	// its pool's and never changes (G6 Task 4), whatever the caller checked.
 	res, err := s.db.ExecContext(ctx, `UPDATE apps SET region = ?, region_source = 'changed', region_set_at = ?
-WHERE account_id = ? AND app = ? AND deleted_at = 0 AND created_at = ? AND region = ? AND placement = ''`,
+WHERE account_id = ? AND app = ? AND deleted_at = 0 AND created_at = ? AND region = ? AND placement = '' AND ha_pool = ''`,
 		to, now.Unix(), accountID, app, inc.createdAt, from)
 	if err != nil {
 		return false, err
@@ -2034,13 +2040,26 @@ func (s *Store) HasAppIn(accountID int64, app string) (bool, error) {
 // SetAppPlacement stamps an app's placement fact — the store-of-record
 // fleets.go's appPlacement consults FIRST, ahead of the older route-derived
 // fallback (2026-08-06 ruling). target "" clears it back to unplaced. The
-// row is guaranteed to exist here: every caller reaches this only after
-// apiAccountApp's HasAppIn gate (place) or a just-succeeded CreateAppIn
-// (create-with-place), so this is a plain UPDATE, never an upsert.
+// row is guaranteed to exist here: every caller reaches this only after a
+// just-succeeded CreateAppIn (create-with-place), so this is a plain
+// UPDATE, never an upsert. The place door and the backfill write through
+// SetAppPlacementIfContext instead (G6 Task 4).
 func (s *Store) claimRawSetAppPlacement(accountID int64, app, target string) error {
 	_, err := s.db.Exec(`UPDATE apps SET placement = ? WHERE account_id = ? AND app = ?`,
 		target, accountID, app)
 	return err
+}
+
+// claimRawSetAppPlacementIf is SetAppPlacementIfContext's UPDATE.
+func (s *Store) claimRawSetAppPlacementIf(ctx context.Context, accountID int64, app string, inc AppIncarnation, target string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE apps SET placement = ?
+WHERE account_id = ? AND app = ? AND deleted_at = 0 AND created_at = ? AND ha_pool = ''`,
+		target, accountID, app, inc.createdAt)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
 }
 
 // AppFlags reads the two per-app deployment facts the control-plane work
@@ -2101,14 +2120,26 @@ func (s *Store) claimRawSetAppBuildProbe(accountID int64, app, path string) erro
 // about that this store has no claim for at all) also reads as "", not an
 // error — the same "absence is un-placed" answer, for a caller that has
 // already proven the row exists as much as one that hasn't.
+//
+// A born-HA row reads "" whatever its column says (effectivePlacement, the
+// one placement rule).
 func (s *Store) AppPlacement(accountID int64, app string) (string, error) {
-	var placement string
-	err := s.db.QueryRow(`SELECT placement FROM apps WHERE account_id = ? AND app = ?`, accountID, app).
-		Scan(&placement)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+	placement, haPool, err := s.appPlacementRow(accountID, app)
+	if err != nil {
+		return "", err
 	}
-	return placement, err
+	return effectivePlacement(placement, haPool, nil)
+}
+
+// appPlacementRow is the row's raw placement column and HA pool, for
+// effectivePlacement; a missing row reads "", "".
+func (s *Store) appPlacementRow(accountID int64, app string) (placement, haPool string, err error) {
+	err = s.db.QueryRow(`SELECT placement, ha_pool FROM apps WHERE account_id = ? AND app = ?`, accountID, app).
+		Scan(&placement, &haPool)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", nil
+	}
+	return placement, haPool, err
 }
 
 // TrashAppRow marks an app trashed. Trashing twice keeps the FIRST timestamp
@@ -2343,6 +2374,8 @@ WHERE a.deleted_at = 0 ORDER BY a.sqid, p.app`)
 type namedAppPlace struct {
 	AccountID                    int64
 	Sqid, App, Region, Placement string
+	// HAPool is the row's HA pool, for effectivePlacement.
+	HAPool string
 }
 
 // LivePlacesNamed lists every live app holding one of names, across
@@ -2355,7 +2388,7 @@ func (s *Store) LivePlacesNamed(names []string) ([]namedAppPlace, error) {
 	for i, n := range names {
 		args[i] = n
 	}
-	rows, err := s.db.Query(`SELECT a.id, a.sqid, p.app, p.region, p.placement FROM apps p
+	rows, err := s.db.Query(`SELECT a.id, a.sqid, p.app, p.region, p.placement, p.ha_pool FROM apps p
 JOIN accounts a ON a.id = p.account_id
 WHERE p.deleted_at = 0 AND p.app IN (?`+strings.Repeat(",?", len(names)-1)+`) ORDER BY a.sqid, p.app`, args...)
 	if err != nil {
@@ -2365,7 +2398,7 @@ WHERE p.deleted_at = 0 AND p.app IN (?`+strings.Repeat(",?", len(names)-1)+`) OR
 	var out []namedAppPlace
 	for rows.Next() {
 		var r namedAppPlace
-		if err := rows.Scan(&r.AccountID, &r.Sqid, &r.App, &r.Region, &r.Placement); err != nil {
+		if err := rows.Scan(&r.AccountID, &r.Sqid, &r.App, &r.Region, &r.Placement, &r.HAPool); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -3357,6 +3390,27 @@ func (s *Store) SetAppPlacementContext(claimContext context.Context, accountID i
 		return claimResult0
 	})
 	return
+}
+
+// SetAppPlacementIfContext is SetAppPlacementContext for the place door
+// and the placement backfill (G6 Task 4): the write lands only on the incarnation the door admitted
+// (inc), and never on a born-HA app's row, whose region is its pool's. It
+// holds the name's lock, compares the whole incarnation under it as
+// SetAppRegion does (a same-second replacement cannot pass for the app it
+// replaced), and pins created_at and an empty ha_pool in the UPDATE
+// itself. ok is one row written.
+func (s *Store) SetAppPlacementIfContext(ctx context.Context, accountID int64, app string, inc AppIncarnation, target string) (ok bool, err error) {
+	defer s.lockAppNames(appNameKey{accountID, app})()
+	cur, live, err := s.AppIncarnationContext(ctx, accountID, app)
+	if err != nil || !live || cur != inc {
+		return false, err
+	}
+	err = s.withAutoAppSQL(ctx, accountID, app, "sql.SetAppPlacement", func(view *Store) error {
+		var werr error
+		ok, werr = view.claimRawSetAppPlacementIf(ctx, accountID, app, inc, target)
+		return werr
+	})
+	return ok, err
 }
 func (s *Store) TrashAppRow(accountID int64, app string, now time.Time) (claimResult0 error) {
 	return s.TrashAppRowContext(context.Background(), accountID, app, now)

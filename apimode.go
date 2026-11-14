@@ -1071,6 +1071,12 @@ type apiCreateAppResult struct {
 	// also ignores a requested choice; runAppsCreate checks the echo.
 	Analytics     string `json:"analytics"`
 	AnalyticsFrom string `json:"analytics_from"`
+
+	// HAPool and HAStatus are the console's echo for a born-HA create:
+	// the pool the app joined and the status sentence. Both "" from an
+	// older console, which ignores "ha"; runAppsCreate checks the echo.
+	HAPool   string `json:"ha_pool"`
+	HAStatus string `json:"ha_status"`
 }
 
 // createApp claims one app name through the console — the API door onto the
@@ -1110,6 +1116,13 @@ func (s *apiSession) createApp(ctx context.Context, a apiAcct, app, place string
 // than the account's default; the console refuses anyone else before the
 // name is claimed.
 func (s *apiSession) createAppAnalytics(ctx context.Context, a apiAcct, app, place string, controlPlane bool, buildProbe, region, timezone, analytics string) (apiCreateAppResult, error) {
+	return s.createAppHA(ctx, a, app, place, controlPlane, buildProbe, region, timezone, analytics, false)
+}
+
+// createAppHA is createAppAnalytics with ha: ask for a born-HA app
+// (`carlos apps create --ha`). "ha" is omitempty, so a plain create's body is
+// unchanged.
+func (s *apiSession) createAppHA(ctx context.Context, a apiAcct, app, place string, controlPlane bool, buildProbe, region, timezone, analytics string, ha bool) (apiCreateAppResult, error) {
 	in := struct {
 		Name         string `json:"name"`
 		Place        string `json:"place,omitempty"`
@@ -1118,7 +1131,8 @@ func (s *apiSession) createAppAnalytics(ctx context.Context, a apiAcct, app, pla
 		Region       string `json:"region,omitempty"`
 		Timezone     string `json:"timezone,omitempty"`
 		Analytics    string `json:"analytics,omitempty"`
-	}{app, place, controlPlane, buildProbe, region, timezone, analytics}
+		HA           bool   `json:"ha,omitempty"`
+	}{app, place, controlPlane, buildProbe, region, timezone, analytics, ha}
 	status, body, err := s.postJSON(ctx, apiPath(a, "new", ""), in)
 	if err != nil {
 		return apiCreateAppResult{}, err

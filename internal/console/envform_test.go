@@ -295,6 +295,14 @@ func TestNoBucketAppPagesRender(t *testing.T) {
 		}
 	}
 
+	// General reads the HA status line from the manifest (G6 Task 6): with
+	// no bucket there is none to read, so no line, and the page is the
+	// pre-G6 page.
+	for _, app := range []string{"sprout", "kass"} {
+		_, _, body := get(t, c, fx.u("/apps/"+app+"/settings/general"))
+		mustNotContain(t, body, strings.TrimSuffix(haCopyStatus, "%s"))
+	}
+
 	_, _, pipeBody := get(t, c, fx.u("/apps/sprout/settings/pipeline"))
 	mustContain(t, pipeBody, banners["environments"])
 	mustNotContain(t, pipeBody, `value="save"`, `/apps/sprout/pipeline"`, "template-edge-production")

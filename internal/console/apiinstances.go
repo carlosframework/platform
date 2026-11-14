@@ -2044,7 +2044,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	} else if !provision.ValidRegion(region) || !instanceRegionAllowed(m.Regions, region) {
 		msg := "invalid region"
 		if len(m.Regions) > 0 {
-			msg = "region " + region + " is not one this app runs in — allowed: " + strings.Join(m.Regions, ", ")
+			msg = "region " + s.homeRegionOut(region) + " is not one this app runs in — allowed: " + strings.Join(s.homeRegionsOut(m.Regions), ", ")
 		}
 		jsonError(w, http.StatusBadRequest, msg)
 		return
@@ -2335,6 +2335,13 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	}
 	if ref := s.haCreateShapeRefusal(rec); ref != nil {
 		jsonError(w, ref.Status, ref.Msg)
+		return
+	}
+	// The HA pool gate (hapool.go), keyed on the record's pool alone: after
+	// membership and the shape rails, before the environment binding and
+	// everything behind it (store ceiling, leftover LISTs, capacity, the
+	// seed, import and restore arms, every write).
+	if s.refuseHAPool(w, acct, app, rec.Pool, "api instances create") {
 		return
 	}
 	// Binding into an OWNED environment (team-scoped credentials §3): a
@@ -3554,17 +3561,8 @@ func (s *Server) handleAPIInstanceEnable(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}
-	if s.cfg.Releases == nil {
-		jsonError(w, http.StatusServiceUnavailable,
-			"no deployment bucket on this host — the console is running without one")
-		return
-	}
-	if s.cfg.AppsDomain == "" {
-		// Membership is proven, so this may name the operator act that fixes
-		// it. 503, not 409: the missing piece is deployment configuration
-		// (PLATFORM_APPS_DOMAIN on the console), not anything about this app.
-		jsonError(w, http.StatusServiceUnavailable,
-			"this console has no platform apps domain configured — an operator enables instances in store mode (carlos instances enable) or sets PLATFORM_APPS_DOMAIN on the console")
+	if ref := s.instancesConfigured(); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
 	// Channel and Seed are pointers because "absent" and "empty" are
@@ -3600,18 +3598,12 @@ func (s *Server) handleAPIInstanceEnable(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	}
-	domain := acct.Sqid + "." + s.cfg.AppsDomain
-	// The domain is about to be stamped into a manifest every future host
-	// gets checked against, and ValidHost only regex-checks the leading
-	// label — the suffix rides into bucket keys verbatim. Store mode
-	// validates its -domain for exactly this reason (instances_cli.go); a
-	// misconfigured PLATFORM_APPS_DOMAIN ("*.oncarlos.com" copied off a DNS
-	// record) must refuse here, not surface as records reconcile skips
-	// forever. The console also refuses garbage at boot (cmd/console); this
-	// guard covers embedders that build Config directly.
-	if !provision.ValidHostShape(domain) {
-		jsonError(w, http.StatusServiceUnavailable,
-			"this console's PLATFORM_APPS_DOMAIN is not a valid domain — fix the console configuration")
+	// After the request's own validation, as before the extraction: a body
+	// the caller can fix answers 400 before a domain only an operator can
+	// (TestAPIInstanceEnableValidationOrder).
+	domain, domainRef := s.instancesDomain(acct)
+	if domainRef != nil {
+		jsonError(w, domainRef.Status, domainRef.Msg)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
@@ -3623,32 +3615,16 @@ func (s *Server) handleAPIInstanceEnable(w http.ResponseWriter, r *http.Request)
 	}
 	defer copiesUnlock()
 
-	// Read WITH the etag and write guarded by it below: the domain-conflict
-	// refusal is only honest if nothing can land between this read and the
-	// write. PutManifest's upsert re-reads inside, so an operator's
-	// store-mode manifest written into that window would be silently
-	// re-homed — the exact overwrite the 409 exists to prevent.
-	m, etag, err := provision.GetManifestETag(ctx, s.cfg.Releases, acct.Sqid, app)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		m, etag = &provision.Manifest{Schema: 1, App: app, Domain: domain}, ""
-	case err != nil:
-		log.Printf("console: api instances enable read %s/%s: %v", acct.Sqid, app, err)
-		jsonError(w, http.StatusBadGateway, "could not read instance settings")
-		return
-	case m.Domain != domain:
-		// Never overwritten from here: a manifest naming any other domain
-		// was written by an operator in store mode, and re-homing every
-		// FUTURE host check under the platform domain would be this door
-		// rewriting operator policy. Membership is proven, so naming the
-		// standing domain leaks nothing the caller cannot already read.
-		jsonError(w, http.StatusConflict,
-			"instances for "+app+" are managed under "+m.Domain+
-				" — changing an app's instance domain is an operator act (carlos instances enable, store mode)")
+	m, etag, _, ref := s.readEnableManifest(ctx, acct, app, domain)
+	if ref != nil {
+		writeHARefusal(w, ref)
 		return
 	}
 	// Pool and Regions survive untouched on an update: they are operator
-	// policy this door never speaks for, in either direction. (Recorded
+	// policy this door never speaks for, in either direction. The one
+	// exception is a born-HA app's first manifest, whose Pool and Regions
+	// readEnableManifest set once, from the app's row (haManifestBinding);
+	// a legacy app's (no ha_pool on its row) are never touched. (Recorded
 	// debt: fields ADDED to schema 1 after this binary would be dropped by
 	// this read-modify-write, the same property the store-mode upsert has —
 	// an additive manifest field needs the console upgraded before members
@@ -3678,28 +3654,115 @@ func (s *Server) handleAPIInstanceEnable(w http.ResponseWriter, r *http.Request)
 	if req.PrivateStorage != nil {
 		m.PrivateStorage = *req.PrivateStorage
 	}
-	if ref := s.copiesChannelRefusal(ctx, acct, app, m.Channel); ref != nil {
+	if ref := s.writeEnableManifest(ctx, acct, app, addr, m, etag,
+		"enabled instances under "+domain+privateStorageAuditSuffix(req.PrivateStorage)+" (cli)"); ref != nil {
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
-	if err := provision.PutManifestIfMatch(ctx, s.cfg.Releases, acct.Sqid, app, *m, etag); err != nil {
-		if errors.Is(err, release.ErrCASConflict) {
-			jsonError(w, http.StatusConflict,
-				"instance settings changed while this request was in flight — try again")
-			return
-		}
-		log.Printf("console: api instances enable %s/%s: %v", acct.Sqid, app, err)
-		jsonError(w, http.StatusBadGateway, "could not enable instances — try again")
-		return
-	}
-	s.audit(acct, app, addr, "instance-enable", "enabled instances under "+domain+privateStorageAuditSuffix(req.PrivateStorage)+" (cli)")
-	// The manifest names the channel every minted route follows, so a change
-	// here changes what boxes converge onto — reconcile reads it each pass.
-	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"app": app, "domain": m.Domain, "pool": m.Pool, "channel": m.Channel,
 		"regions": m.Regions, "seed": m.Seed, "private_storage": m.PrivateStorage,
 	})
+}
+
+// instancesConfigured is the enable door's first configuration refusal,
+// before it reads the request body: no deployment bucket, or no platform
+// apps domain. Membership must already be proven: the refusals name the
+// operator act that fixes them.
+func (s *Server) instancesConfigured() *doorRefusal {
+	if s.cfg.Releases == nil {
+		return &doorRefusal{Status: http.StatusServiceUnavailable,
+			Msg: "no deployment bucket on this host — the console is running without one"}
+	}
+	if s.cfg.AppsDomain == "" {
+		// 503, not 409: the missing piece is deployment configuration
+		// (PLATFORM_APPS_DOMAIN on the console), not anything about this app.
+		return &doorRefusal{Status: http.StatusServiceUnavailable,
+			Msg: "this console has no platform apps domain configured — an operator enables instances in store mode (carlos instances enable) or sets PLATFORM_APPS_DOMAIN on the console"}
+	}
+	return nil
+}
+
+// instancesDomain is the domain the enable door pins acct's manifests to,
+// <account-sqid>.<AppsDomain>, or the refusal when this console cannot
+// write one: instancesConfigured's, or an apps domain that is not a valid
+// domain. The door runs instancesConfigured before reading the body and
+// this after validating it; enableHAManifest runs this alone.
+func (s *Server) instancesDomain(acct *Account) (string, *doorRefusal) {
+	if ref := s.instancesConfigured(); ref != nil {
+		return "", ref
+	}
+	domain := acct.Sqid + "." + s.cfg.AppsDomain
+	// The domain is about to be stamped into a manifest every future host
+	// gets checked against, and ValidHost only regex-checks the leading
+	// label — the suffix rides into bucket keys verbatim. Store mode
+	// validates its -domain for exactly this reason (instances_cli.go); a
+	// misconfigured PLATFORM_APPS_DOMAIN ("*.oncarlos.com" copied off a DNS
+	// record) must refuse here, not surface as records reconcile skips
+	// forever. The console also refuses garbage at boot (cmd/console); this
+	// guard covers embedders that build Config directly.
+	if !provision.ValidHostShape(domain) {
+		return "", &doorRefusal{Status: http.StatusServiceUnavailable,
+			Msg: "this console's PLATFORM_APPS_DOMAIN is not a valid domain — fix the console configuration"}
+	}
+	return domain, nil
+}
+
+// readEnableManifest is the enable door's read, under beginCopiesMutation's
+// lock: app's manifest and the etag the write is guarded by. An absent
+// manifest is the FIRST create (created true): a new one under domain. A
+// manifest under any other domain is refused. haManifestBinding then binds
+// (first create) or checks (update) a born-HA app's Pool and Regions.
+//
+// Read WITH the etag and write guarded by it: the domain-conflict refusal is
+// only honest if nothing can land between this read and the write.
+// PutManifest's upsert re-reads inside, so an operator's store-mode
+// manifest written into that window would be silently re-homed — the exact
+// overwrite the 409 exists to prevent.
+func (s *Server) readEnableManifest(ctx context.Context, acct *Account, app, domain string) (m *provision.Manifest, etag string, created bool, ref *doorRefusal) {
+	m, etag, err := provision.GetManifestETag(ctx, s.cfg.Releases, acct.Sqid, app)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		m, etag, created = &provision.Manifest{Schema: 1, App: app, Domain: domain}, "", true
+	case err != nil:
+		log.Printf("console: instances enable read %s/%s: %v", acct.Sqid, app, err)
+		return nil, "", false, &doorRefusal{Status: http.StatusBadGateway, Msg: "could not read instance settings"}
+	case m.Domain != domain:
+		// Never overwritten from here: a manifest naming any other domain
+		// was written by an operator in store mode, and re-homing every
+		// FUTURE host check under the platform domain would be this door
+		// rewriting operator policy. Membership is proven, so naming the
+		// standing domain leaks nothing the caller cannot already read.
+		return nil, "", false, &doorRefusal{Status: http.StatusConflict,
+			Msg: "instances for " + app + " are managed under " + m.Domain +
+				" — changing an app's instance domain is an operator act (carlos instances enable, store mode)"}
+	}
+	if ref := s.haManifestBinding(ctx, acct, app, m, created); ref != nil {
+		return nil, "", false, ref
+	}
+	return m, etag, created, nil
+}
+
+// writeEnableManifest is the enable door's write, under the same lock as
+// readEnableManifest: the copies channel check, the etag-guarded put, the
+// audit line (detail) and the serial bump.
+func (s *Server) writeEnableManifest(ctx context.Context, acct *Account, app, addr string, m *provision.Manifest, etag, detail string) *doorRefusal {
+	if ref := s.copiesChannelRefusal(ctx, acct, app, m.Channel); ref != nil {
+		return ref
+	}
+	if err := provision.PutManifestIfMatch(ctx, s.cfg.Releases, acct.Sqid, app, *m, etag); err != nil {
+		if errors.Is(err, release.ErrCASConflict) {
+			return &doorRefusal{Status: http.StatusConflict,
+				Msg: "instance settings changed while this request was in flight — try again"}
+		}
+		log.Printf("console: instances enable %s/%s: %v", acct.Sqid, app, err)
+		return &doorRefusal{Status: http.StatusBadGateway, Msg: "could not enable instances — try again"}
+	}
+	s.audit(acct, app, addr, "instance-enable", detail)
+	// The manifest names the channel every minted route follows, so a change
+	// here changes what boxes converge onto — reconcile reads it each pass.
+	s.bumpSerial(ctx)
+	return nil
 }
 
 // privateStorageAuditSuffix names the policy in the audit line only when

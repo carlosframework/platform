@@ -468,6 +468,9 @@ type newAppRow struct {
 	// publication of the link with this ID, served from its home
 	// deployment. "" for every other app.
 	LinkID string
+	// HAPool is the HA pool an app created with "ha" is born into (G6
+	// pool path). "" for every other app.
+	HAPool string
 }
 
 // insertAppRow is the one place an apps row is inserted, so every row gets a
@@ -484,11 +487,11 @@ func insertAppRow(ex appExecer, r newAppRow) (bool, error) {
 	if r.UnclaimedEverywhere {
 		unclaimed = 1
 	}
-	res, err := ex.Exec(`INSERT INTO apps (app, account_id, created_by, created_at, region, region_source, expires_at, lifetime, demo_claim_op, linked_link_id)
-SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+	res, err := ex.Exec(`INSERT INTO apps (app, account_id, created_by, created_at, region, region_source, expires_at, lifetime, demo_claim_op, linked_link_id, ha_pool)
+SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 WHERE ? = 0 OR NOT EXISTS (SELECT 1 FROM apps WHERE app = ?)
 ON CONFLICT(account_id, app) DO NOTHING`,
-		r.App, r.AccountID, r.CreatedBy, r.CreatedAt, r.Region, r.RegionSource, r.ExpiresAt, id, r.DemoClaimOp, r.LinkID, unclaimed, r.App)
+		r.App, r.AccountID, r.CreatedBy, r.CreatedAt, r.Region, r.RegionSource, r.ExpiresAt, id, r.DemoClaimOp, r.LinkID, r.HAPool, unclaimed, r.App)
 	if err != nil {
 		return false, err
 	}

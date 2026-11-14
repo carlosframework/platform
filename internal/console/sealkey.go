@@ -267,11 +267,21 @@ func (s *Server) backfillAppPlacements(ctx context.Context) error {
 // placement only if the column is still empty and the routes still say
 // fleet/<f>; "" means it wrote nothing. The background goroutine holds no
 // other lock, so neither is taken twice.
+//
+// The write is SetAppPlacementIfContext's (G6 Task 4): pinned to the
+// incarnation read here, and never onto a born-HA app's row. Nothing
+// deletes a purged app's routes, so a stale fleet/<f> route can outlive
+// its app and name a born-HA app recreated under the same name; that app's
+// region is its pool's, so the backfill leaves it unplaced and logs it.
 func (s *Server) backfillApp(ctx context.Context, reg consoleRegistry, acct Account, app string) (string, error) {
 	defer s.lockAccount(acct.Sqid)()
 	defer s.lockApp(acct.Sqid, app)()
 	placed, err := s.store.AppPlacement(acct.ID, app)
 	if err != nil || placed != "" {
+		return "", err
+	}
+	inc, live, err := s.store.AppIncarnationContext(ctx, acct.ID, app)
+	if err != nil || !live {
 		return "", err
 	}
 	routes, err := reg.List()
@@ -285,8 +295,13 @@ func (s *Server) backfillApp(ctx context.Context, reg consoleRegistry, acct Acco
 	if backfillPlacementLocked != nil {
 		backfillPlacementLocked(acct.Sqid, app)
 	}
-	if err := s.store.SetAppPlacementContext(ctx, acct.ID, app, target); err != nil {
+	ok, err := s.store.SetAppPlacementIfContext(ctx, acct.ID, app, inc, target)
+	if err != nil {
 		return "", err
+	}
+	if !ok {
+		log.Printf("console: app placement backfill: %s/%s left unplaced: its routes say %s, but the app is born HA or changed meanwhile", acct.Sqid, app, target)
+		return "", nil
 	}
 	return target, nil
 }

@@ -133,6 +133,12 @@ prints one line saying which and why:
 carlos apps create --app hello --region uk
 ```
 
+`--ha` turns on high availability: a second server in the region is kept ready to take over the app. It needs `--region` and an account that has high availability. [High availability](/docs/high-availability) says what it covers.
+
+```sh
+carlos apps create --app hello --region us --ha
+```
+
 `--analytics` or `--no-analytics` turns analytics on or off for the new app.
 Without either, the app follows the account's setting. Only an owner can
 choose differently from the account.

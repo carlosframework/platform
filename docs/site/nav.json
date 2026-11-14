@@ -29,6 +29,11 @@
           "blurb": "Run more than one copy of each instance across your fleet. Learn what happens when a box stops."
         },
         {
+          "slug": "high-availability",
+          "label": "High availability",
+          "blurb": "Keep a second server ready to take over your app, and see what happens when a server or its storage fails."
+        },
+        {
           "slug": "one-instance-per-customer",
           "label": "One instance per customer",
           "blurb": "Give each customer their own instance, with a hub app for sign-in, shared data, shared keys and reports."

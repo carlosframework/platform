@@ -1,6 +1,7 @@
 package console
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -107,6 +108,10 @@ func (f appRegionFacts) SourceSentence() string {
 	return ""
 }
 
+// errRoutesUnread is a route fold's answer when the caller's registry
+// listing failed: the placement is unknown.
+var errRoutesUnread = errors.New("the registry's routes could not be read")
+
 // legacyFleetFromRoutes is the placement an app placed by an older build
 // carries only in its rows: the first fleet placement among sqid/app's rows
 // that can carry one. A forward row is skipped (fleet public routes,
@@ -176,16 +181,19 @@ func (s *Server) registryRoutes() ([]registry.Route, bool) {
 // listed (routeFleet, with routesOK false when that listing failed). An
 // unread fact is unknown: never the home by default.
 func (s *Server) regionFactsFor(acct *Account, app, routeFleet string, routesOK bool) appRegionFacts {
-	placed, err := s.store.AppPlacement(acct.ID, app)
+	stored, haPool, err := s.store.appPlacementRow(acct.ID, app)
 	if err != nil {
 		log.Printf("console: region labels %s/%s: placement: %v", acct.Sqid, app, err)
 		return appRegionFacts{}
 	}
-	if placed == "" {
+	placed, err := effectivePlacement(stored, haPool, func() (string, error) {
 		if !routesOK {
-			return appRegionFacts{}
+			return "", errRoutesUnread
 		}
-		placed = routeFleet
+		return routeFleet, nil
+	})
+	if err != nil {
+		return appRegionFacts{}
 	}
 	if name, ok := registry.FleetPlacement(placed); ok {
 		return appRegionFacts{Known: true, Fleet: name, Label: regionlabel.ForCode(placed, s.regionHome(), s.regionNames())}
@@ -283,13 +291,15 @@ func (s *Server) fleetAppRegions(names []string) map[string]string {
 	home, n := s.regionHome(), s.regionNames()
 	seen := map[string]map[string]bool{}
 	for _, r := range rows {
-		placed := r.Placement
-		if placed == "" {
+		placed, err := effectivePlacement(r.Placement, r.HAPool, func() (string, error) {
 			if !routesOK {
-				seen[r.App] = map[string]bool{"": true, "?": true} // unknown: ambiguous by construction
-				continue
+				return "", errRoutesUnread
 			}
-			placed = fleetFromRoutes(routes, r.Sqid, r.App)
+			return fleetFromRoutes(routes, r.Sqid, r.App), nil
+		})
+		if err != nil {
+			seen[r.App] = map[string]bool{"": true, "?": true} // unknown: ambiguous by construction
+			continue
 		}
 		text := regionlabel.ForCode(r.Region, home, n).Text
 		if _, ok := registry.FleetPlacement(placed); ok {

@@ -38,7 +38,8 @@ release moves through, and what each one takes to promote onto.</p>
 <h2>{{.RegionCopy.PickerLabel}}</h2>
 {{if .StoredRegion.Known}}
 <p>{{.StoredRegion.Sentence}}{{with .StoredRegion.SourceSentence}} {{.}}{{end}}</p>
-<p class="small"><a href="{{.Nav}}/apps/{{.Detail.App}}/instances#app-region-line">{{.RegionLabelCopy.SeeRunning}}</a></p>
+{{with .HAStatus}}<p>{{.}}</p>
+{{end}}<p class="small"><a href="{{.Nav}}/apps/{{.Detail.App}}/instances#app-region-line">{{.RegionLabelCopy.SeeRunning}}</a></p>
 {{if and .CanSetRegion .RegionOptions}}
 <form method="post" action="{{.Base}}/apps/{{.Detail.App}}/region" class="settings-row">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -52,7 +53,8 @@ release moves through, and what each one takes to promote onto.</p>
 {{end}}
 {{else}}
 <p class="small">Could not read where this app runs.</p>
-{{end}}
+{{with .HAStatus}}<p>{{.}}</p>
+{{end}}{{end}}
 {{if .IsOwner}}
 {{if .Settings.ControlPlane}}
 <p class="small">This app is marked as the <strong>control plane</strong> — it

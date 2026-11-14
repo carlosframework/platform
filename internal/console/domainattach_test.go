@@ -35,7 +35,14 @@ import (
 // refusable. Tests that want an alias point cfg.Registry at attachRegistry.
 func attachFixture(t *testing.T) (*consoleFixture, *Account) {
 	t.Helper()
-	fx := newConsoleFixture(t)
+	return attachFixtureWith(t, nil)
+}
+
+// attachFixtureWith is attachFixture with tweak applied to the Config
+// before NewServer.
+func attachFixtureWith(t *testing.T, tweak func(*Config)) (*consoleFixture, *Account) {
+	t.Helper()
+	fx := newConsoleFixtureWith(t, consoleFixtureOptions{Tweak: tweak})
 	fx.srv.cfg.Registry = ""
 	fx.srv.cfg.AppsDomain = "oncarlos.com"
 	acct, err := fx.st.AccountBySqid(fx.sqid)
@@ -272,7 +279,23 @@ func TestAttachBackfillTakesChannelFromTheExistingRoute(t *testing.T) {
 }
 
 func TestAttachFirstRouteWritesClaimThenRecord(t *testing.T) {
-	fx, acct := attachFixture(t)
+	// Guard (G6 pool path, spec correction 11): the app's manifest names
+	// the restricted pool "ha" and the account is not on
+	// CONSOLE_HA_POOL_ACCOUNTS, yet the first route still goes through,
+	// because it never carries a pool: it always writes a static record in
+	// the shared pool. That is why this door needs no HA pool gate
+	// (hapool.go). If it ever copies the manifest's pool, this test fails.
+	fx, acct := attachFixtureWith(t, func(c *Config) {
+		c.HomeRegion = "ie"
+		c.HACapacityConfig = haPoolRaw("us", true)
+		c.HAPoolAccounts = nil
+	})
+	if fx.srv.haPoolAllowed(acct, "ha") {
+		t.Fatal("fixture: pool ha is not restricted for this account")
+	}
+	m := titoManifest()
+	m.App, m.Pool = "story", "ha"
+	enableInstances(t, fx, "story", m)
 	shipVersion(t, fx, "story", "v1")
 	seedChannel(t, fx, "story", "canary/live", "v1")
 	ops := &opStore{Store: fx.rel}
@@ -304,8 +327,8 @@ func TestAttachFirstRouteWritesClaimThenRecord(t *testing.T) {
 		t.Fatalf("record: %v", err)
 	}
 	if rec.Schema != 1 || rec.Kind != "static" || rec.Channel != "canary/live" ||
-		rec.CreatedBy != "paul@keymail.dev" || rec.Pool != "" || rec.Region != "" {
-		t.Errorf("record = %+v, want a schema-1 static record on canary/live in the shared pool", *rec)
+		rec.CreatedBy != "paul@keymail.dev" || rec.Pool != "" || rec.Region != "" || rec.HA {
+		t.Errorf("record = %+v, want a schema-1 static record on canary/live in the shared pool, not HA", *rec)
 	}
 	claimPut := ops.opIndex("put " + domains.ClaimKey(host))
 	recPut := ops.opIndex("put " + provision.RecordKey(fx.sqid, "story", host))

@@ -72,8 +72,12 @@ import (
 // member-facing and NEVER names another account: the 409 below is one
 // string whoever holds the host, including the caller.
 type doorRefusal struct {
-	Status               int
-	Msg                  string
+	Status int
+	Msg    string
+	// Code is an optional machine-readable code beside Msg (the HA pool
+	// gate's "ha-pool-not-allowed", hapool.go). Only writeHARefusal writes
+	// it; the generic writers answer Msg alone.
+	Code                 string
 	haCapacityRetryAfter int
 }
 

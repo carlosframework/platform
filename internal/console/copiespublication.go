@@ -253,7 +253,22 @@ func (s *Server) copiesCreateCheck(ctx context.Context, rec *provision.Record) e
 }
 
 // Swap's existing CAS read supplies the count; no second config GET is needed.
+//
+// A born-HA app swaps one instance at a time (G6 Task 4): a concurrency
+// above 1 is refused, from the ROW. 0 is "unchanged" and is not. ha_pool is
+// fixed at the row's insert, and a name recreated since the door admitted
+// it is refused by beginCopiesMutation's incarnation pin, so no store
+// condition is needed.
 func (s *Server) setCopiesSwapPolicy(ctx context.Context, acct *Account, app, swap string, concurrency int) (appconfig.SwapPolicy, error) {
+	if concurrency > 1 {
+		pool, _, err := s.store.AppHAPool(ctx, acct.ID, app)
+		if err != nil {
+			return appconfig.SwapPolicy{}, err
+		}
+		if pool != "" {
+			return appconfig.SwapPolicy{}, &statelessSelectionError{&doorRefusal{Status: http.StatusBadRequest, Msg: haCopySwapConcurrency}}
+		}
+	}
 	ctx, unlock, ref := s.beginCopiesMutation(ctx, acct, app)
 	if ref != nil {
 		return appconfig.SwapPolicy{}, &statelessSelectionError{ref}

@@ -451,6 +451,10 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 		// edge or off. An older console ignores the key; the "analytics"
 		// echo below is how the CLI tells.
 		Analytics string `json:"analytics"`
+		// HA asks for a born-HA app (G6): the app's row records the HA
+		// pool of the region it names. An older console ignores the key;
+		// the "ha_pool" echo below is how the CLI tells.
+		HA bool `json:"ha"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -523,11 +527,23 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// The HA option is checked after the place checks (a foreign fleet's
+	// 404 comes first) and before the region request, so "@auto" meets
+	// the HA refusal rather than the region's.
+	var haPool, haRegion string
+	if req.HA {
+		var ref *doorRefusal
+		if haPool, haRegion, ref = s.haCreateChoice(p, acct, name, req.Region, place); ref != nil {
+			writeHARefusal(w, ref)
+			return
+		}
+	}
 	rq, ref := s.newAppRegionReq(r, req.Region, req.Timezone)
 	if ref != nil {
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
+	rq.haPool, rq.haRegion = haPool, haRegion
 	// ownerClaim: a PERSON who owns this account may adopt objects already
 	// under its own prefix (#79). A service principal never may — it holds no
 	// account role, and handing a CI credential the power to adopt release
@@ -643,6 +659,13 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 			},
 		)
 		maps.Copy(out, region)
+		// Only an app born HA gains these, so a plain create's answer is
+		// what it always was. Read back, like the flags above: what stuck.
+		if pool, at, err := s.store.AppHAPool(r.Context(), acct.ID, name); err != nil {
+			log.Printf("console: claim %s/%s: read back ha_pool: %v", acct.Sqid, name, err)
+		} else if pool != "" {
+			out["ha_pool"], out["ha_status"] = pool, fmt.Sprintf(haCopyStatus, s.offlinePlace(at))
+		}
 		if analytics != nil {
 			out["analytics"], out["analytics_from"] = analytics.Count, analytics.CountFrom
 		}

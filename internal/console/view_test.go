@@ -45,6 +45,31 @@ type deletableStore struct {
 	// that was at the key just before (nil for none):
 	// newConsoleFixtureWith's app-lock check on record writes (#407).
 	putWitness atomic.Pointer[func(key string, body, prev []byte)]
+	// opWitness, when set, sees every mutation (put, delete) and every
+	// listing (list, listdirs, listmod, listsizes) before it reaches the
+	// store, whether it then succeeds or not: a refusal test's proof that
+	// a refused request wrote and listed nothing. Set with setOpWitness.
+	opWitness atomic.Pointer[func(op, key string)]
+}
+
+func (d *deletableStore) setOpWitness(h func(op, key string)) {
+	d.opWitness.Store(&h)
+}
+
+func (d *deletableStore) witnessOp(op, key string) {
+	if w := d.opWitness.Load(); w != nil && *w != nil {
+		(*w)(op, key)
+	}
+}
+
+func (d *deletableStore) List(ctx context.Context, prefix string) ([]string, error) {
+	d.witnessOp("list", prefix)
+	return d.Store.List(ctx, prefix)
+}
+
+func (d *deletableStore) ListDirs(ctx context.Context, prefix string) ([]string, error) {
+	d.witnessOp("listdirs", prefix)
+	return d.Store.ListDirs(ctx, prefix)
 }
 
 func (d *deletableStore) setGetHook(h func(ctx context.Context, key string) error) {
@@ -65,6 +90,7 @@ func (d *deletableStore) setDeleteHook(h func(ctx context.Context, key string) e
 }
 
 func (d *deletableStore) runDeleteHook(ctx context.Context, key string) error {
+	d.witnessOp("delete", key)
 	if w := d.witness.Load(); w != nil && *w != nil {
 		(*w)(key)
 	}
@@ -75,6 +101,7 @@ func (d *deletableStore) runDeleteHook(ctx context.Context, key string) error {
 }
 
 func (d *deletableStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	d.witnessOp("put", key)
 	if h := d.putHook; h != nil {
 		h(ctx, key)
 	}
@@ -139,6 +166,7 @@ func (d *deletableStore) Delete(ctx context.Context, key string) error {
 // real consumer of it, so the double must forward rather than lie about
 // what a production store can do.
 func (d *deletableStore) ListMod(ctx context.Context, prefix string) ([]release.KeyMod, error) {
+	d.witnessOp("listmod", prefix)
 	ml, ok := d.Store.(release.ModLister)
 	if !ok {
 		return nil, fmt.Errorf("deletablestore: wrapped store has no ListMod")
@@ -151,6 +179,7 @@ func (d *deletableStore) ListMod(ctx context.Context, prefix string) ([]release.
 // a real consumer, and a double that silently drops what the concrete store
 // underneath can answer makes the sweep look unable to size a real bucket.
 func (d *deletableStore) ListSizes(ctx context.Context, prefix string) ([]release.KeySize, error) {
+	d.witnessOp("listsizes", prefix)
 	sl, ok := d.Store.(release.SizeLister)
 	if !ok {
 		return nil, fmt.Errorf("deletablestore: wrapped store has no ListSizes")

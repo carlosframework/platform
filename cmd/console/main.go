@@ -63,6 +63,21 @@
 // #370 lands. Unset or empty is no gate. An entry that is not a sqid, or a
 // value that names no sqid at all, stops the console at startup.
 //
+// CONSOLE_HA_POOL_ACCOUNTS (comma-separated account sqids) names the accounts
+// that may put a record into a restricted pool: any pool named in any
+// region's ha_pools in CONSOLE_HA_CAPACITY_CONFIG, whatever the record's
+// region or kind (internal/console/hapool.go). Four doors gate on it and
+// refuse every other account (403 ha-pool-not-allowed at a JSON door, a
+// flash on the browser form): the instance create door, the standalone
+// sidecar create door, app create with "ha" (the API's and the browser
+// form's), and the instance enable door's first create of a born-HA app's
+// manifest. Unset or empty is NOBODY, the opposite of
+// CARLOS_SIDECAR_ACCOUNTS on purpose, and operators are not exempt: an
+// operator account must be listed too. The list is read once at startup, so
+// changing it is a console restart. It parses like CARLOS_SIDECAR_ACCOUNTS:
+// an entry that is not a sqid, or a value that names no sqid at all, stops
+// the console at startup.
+//
 // Tenant email (task 17) reads CARLOS_MAIL_OPERATORS (comma-separated
 // addresses; narrows the fleet-operator bit further for the pause/cap
 // door only — see mailOperators' doc comment), CARLOS_MAIL_REGION,
@@ -361,6 +376,10 @@ func serve() {
 	if err != nil {
 		log.Fatalf("console: %v", err)
 	}
+	haPoolAccts, err := haPoolAccounts(os.Getenv)
+	if err != nil {
+		log.Fatalf("console: %v", err)
+	}
 	hostClaim := hostClaimEnabled(os.Getenv)
 	st := openServeDB(hostClaim)
 	// One request-timing ring for the whole console: the server records
@@ -635,6 +654,10 @@ func serve() {
 		// The sidecar pause (internal/console/sidecarsgate.go). Unset is no
 		// gate; set, only these accounts may enable or create a sidecar.
 		SidecarAccounts: sidecarAccts,
+		// The HA pool allowlist (internal/console/hapool.go). Unset is
+		// nobody; set, only these accounts may create a record whose pool
+		// is named in any region's ha_pools.
+		HAPoolAccounts: haPoolAccts,
 	}
 	// The Phase 1 moves switch (CARLOS_MOVES_PHASE1, off by default, index
 	// D13): applied after the literal so a test can prove it reaches the
@@ -1212,6 +1235,40 @@ func sidecarAccounts(getenv func(string) string) ([]string, error) {
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("CARLOS_SIDECAR_ACCOUNTS: %q names no account sqid; unset it for no gate, or list at least one sqid", raw)
+	}
+	return out, nil
+}
+
+// haPoolAccounts parses CONSOLE_HA_POOL_ACCOUNTS (comma-separated account
+// sqids): the accounts that may create a record in a restricted pool, a
+// pool named in any region's ha_pools (internal/console/hapool.go). Each
+// entry is trimmed and lower-cased and must be a sqid (domains.ValidSqid),
+// exactly as sidecarAccounts; an invalid entry is an error for serve to
+// stop on.
+//
+// Unset or the empty string is nil, and nil is NOBODY: no account may use a
+// restricted pool. That is the opposite of sidecarAccounts on purpose, so a
+// deployment that never sets it never hands an HA pool to anyone. Any other
+// value that names no sqid at all ("," or " , ") is an error too: it reads
+// as a list someone meant to fill in.
+func haPoolAccounts(getenv func(string) string) ([]string, error) {
+	raw := getenv("CONSOLE_HA_POOL_ACCOUNTS")
+	if raw == "" {
+		return nil, nil
+	}
+	var out []string
+	for _, a := range strings.Split(raw, ",") {
+		a = strings.ToLower(strings.TrimSpace(a))
+		if a == "" {
+			continue
+		}
+		if !domains.ValidSqid(a) {
+			return nil, fmt.Errorf("CONSOLE_HA_POOL_ACCOUNTS: %q is not an account sqid (the account's id, e.g. bab, never its name)", a)
+		}
+		out = append(out, a)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("CONSOLE_HA_POOL_ACCOUNTS: %q names no account sqid; unset it for nobody, or list at least one sqid", raw)
 	}
 	return out, nil
 }

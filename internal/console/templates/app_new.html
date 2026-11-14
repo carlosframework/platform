@@ -14,7 +14,7 @@
   <label for="app-region">{{$.RegionCopy.PickerLabel}}</label>
   <select id="app-region" name="region">
     <option value="@auto" selected>{{.Auto}}</option>
-    {{range .Options}}<option value="{{.Value}}">{{.Label}}</option>{{end}}
+    {{range .Options}}<option value="{{.Value}}"{{if and .HA $.NewAppHA}} data-ha{{end}}>{{.Label}}</option>{{end}}
   </select>
   <input type="hidden" name="tz" value="">
   <p class="small">{{$.RegionCopy.PickerHelp}}</p>
@@ -39,6 +39,35 @@
       .catch(function () {});
   })();
   </script>{{end}}
+  {{- /* High availability (G6): server-rendered enabled. With the picker,
+       a small script disables it while the picked region has no data-ha
+       and enables it on change; with JS off it stays enabled and the
+       server's refusal answers. With no picker, the hidden ha_region names
+       the home, the one region this create can land in; the server reads
+       it only with ha set, so an unticked form posts what it always did. */}}
+  {{- if .NewAppHA}}
+  {{- with .NewAppHAHomeRegion}}
+  <input type="hidden" name="ha_region" value="{{.}}">
+  {{- end}}
+  <label><input type="checkbox" name="ha" value="1">
+    {{.HAPoolCopy.Label}}</label>
+  <p class="small">{{.HAPoolCopy.Explainer}}
+    <a href="{{.HAPoolCopy.DocsURL}}">{{.HAPoolCopy.DocsLink}}</a></p>
+  {{- if .RegionPicker}}
+  <script>
+  (function () {
+    var f = document.currentScript.closest("form"), sel = f.elements.region, ha = f.elements.ha;
+    function sync() {
+      var o = sel.options[sel.selectedIndex];
+      ha.disabled = !(o && o.hasAttribute("data-ha"));
+      if (ha.disabled) ha.checked = false;
+    }
+    sel.addEventListener("change", sync);
+    sync();
+  })();
+  </script>
+  {{- end}}
+  {{- end}}
   {{- /* The checkbox comes before the hidden "off": a ticked box posts
        count=edge first, and FormValue reads the first value. A member's box
        is disabled and posts nothing, so the app follows the account. */}}

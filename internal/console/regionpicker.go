@@ -16,7 +16,13 @@ import (
 // R2-3).
 const autoRegion = "@auto"
 
-type regionOption struct{ Value, Label string }
+// regionOption is one region a page offers. HA marks a create picker's
+// region as HA-scoped (haPoolFor), so the create form's script enables the
+// HA checkbox only there; the settings page's choices leave it false.
+type regionOption struct {
+	Value, Label string
+	HA           bool
+}
 
 type regionPickerView struct {
 	Auto        string // the @auto option's label (C3)
@@ -66,20 +72,21 @@ func (s *Server) newAppPicker(ctx context.Context, ip net.IP) *regionPickerView 
 	}
 	for _, c := range cands {
 		if c.Eligible {
-			v.Options = append(v.Options, regionOption{Value: s.homeRegionOut(c.Code), Label: s.placeOf(c.Code, cands)})
+			v.Options = append(v.Options, regionOption{Value: s.homeRegionOut(c.Code), Label: s.placeOf(c.Code, cands), HA: s.haPoolFor(c.Code) != ""})
 		}
 	}
 	return v
 }
 
-// pickedRegion turns the form's region field into a regionReq. ok=false
+// pickedRegion turns the form's region (v, the region field or the HA
+// fallback handleNewApp chose) into a regionReq. ok=false
 // means the submitted code is not an acceptable region NOW (C5). It is the
 // API door's check (validateExplicitRegion), because claimApp does not
 // re-validate an explicit region; with the switch off an explicit region is
 // neither validated nor refused (spec §9.6, as apicli.go does).
-func (s *Server) pickedRegion(ctx context.Context, r *http.Request) (regionReq, bool) {
+func (s *Server) pickedRegion(ctx context.Context, r *http.Request, v string) (regionReq, bool) {
 	rq := regionReq{tz: r.FormValue("tz"), ip: s.personIP(r)}
-	v := strings.TrimSpace(r.FormValue("region"))
+	v = strings.TrimSpace(v)
 	if v == "" || v == autoRegion || !s.appRegionsOn() {
 		return rq, true
 	}

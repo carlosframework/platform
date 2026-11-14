@@ -521,6 +521,7 @@ func runAppsCreate(args []string) {
 			"stamps from the route row and which therefore lies until the process restarts; "+
 			`the build must appear as a whole whitespace-delimited word in the body, e.g. "ok abc1234"`)
 	region := fs.String("region", "", flagRegionAppsCreate)
+	ha := fs.Bool("ha", false, flagHAAppsCreate)
 	analyticsOn := fs.Bool("analytics", false, "turn analytics on for the new app (default: follow the account)")
 	analyticsOff := fs.Bool("no-analytics", false, "turn analytics off for the new app (default: follow the account)")
 	// Not accountFlags: that helper also registers --registry for direct-mode
@@ -533,7 +534,7 @@ func runAppsCreate(args []string) {
 	fs.Parse(args)
 	if strings.TrimSpace(*app) == "" {
 		log.Fatal("usage: carlos apps create --app <name> [--place fleet/<f>] [--control-plane] " +
-			"[--build-probe /path] [--region <code>] [--analytics | --no-analytics] " +
+			"[--build-probe /path] [--region <code>] [--ha] [--analytics | --no-analytics] " +
 			"[--account <sqid|name>] [--account-id <sqid>] [--console <origin>]")
 	}
 	analytics, err := analyticsChoice(*analyticsOn, *analyticsOff)
@@ -575,8 +576,8 @@ func runAppsCreate(args []string) {
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	region2 := strings.TrimSpace(*region)
-	res, err := sess.createAppAnalytics(context.Background(), acct, strings.TrimSpace(*app), place2, *controlPlane, probe2,
-		region2, detectTimezone(), analytics)
+	res, err := sess.createAppHA(context.Background(), acct, strings.TrimSpace(*app), place2, *controlPlane, probe2,
+		region2, detectTimezone(), analytics, *ha)
 	if err != nil {
 		log.Fatalf("apps create: %v", err)
 	}
@@ -627,6 +628,31 @@ func runAppsCreate(args []string) {
 	if line := analyticsLine(res); line != "" {
 		fmt.Fprintf(stdout, "  %s\n", line)
 	}
+	// And for --ha: an older console ignores the field and answers a plain
+	// 200, so the echo of ha_pool is what says the app is really born HA.
+	if err := haMismatchErr(res.App, *ha, res.HAPool); err != nil {
+		log.Fatalf("apps create: %v", err)
+	}
+	if *ha {
+		fmt.Fprintf(stdout, "  %s\n", res.HAStatus)
+	}
+}
+
+// Approved copy (G6 reviews wlbznpwwh6cd7eo3ginvljcveu and
+// m4znh5chevof75qxxjtppkv5ja); pinned by TestApprovedAppsCreateHACopy.
+const (
+	flagHAAppsCreate        = "turn on high availability (needs --region; only for accounts that have it)"
+	appsCreateHAUnconfirmed = "app %s was created without high availability, because this console doesn't support it yet. High availability can't be added to an existing app."
+)
+
+// haMismatchErr is nil unless --ha was asked and the console did not echo
+// ha_pool, which is what an older console that ignores the field does. The
+// app WAS created, and the error names it.
+func haMismatchErr(app string, asked bool, gotPool string) error {
+	if asked && gotPool == "" {
+		return fmt.Errorf(appsCreateHAUnconfirmed, app)
+	}
+	return nil
 }
 
 // analyticsChoice maps --analytics and --no-analytics onto the create

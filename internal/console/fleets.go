@@ -727,21 +727,45 @@ func (s *Server) handleAPIFleetDrainBox(w http.ResponseWriter, r *http.Request) 
 // happens to send — see placeAppTarget's doc comment for why that
 // inheritance has to be a separate mechanism from the route/record stamping
 // below, not the same one.
+//
+// A born-HA app has NO fleet placement (G6, branch review R1): its region
+// is its pool's. Nothing deletes a purged app's routes, so a legacy
+// fleet/<f> route can outlive its app and name a born-HA app recreated
+// under the same name; effectivePlacement answers "" for that row whatever
+// its column or its routes say.
 func (s *Server) appPlacement(reg consoleRegistry, acct *Account, app string) (string, error) {
-	stored, err := s.store.AppPlacement(acct.ID, app)
+	stored, haPool, err := s.store.appPlacementRow(acct.ID, app)
 	if err != nil {
 		return "", err
-	}
-	if stored != "" {
-		return stored, nil
 	}
 	// Fallback: route-derived placement, for an app placed before the store
 	// column existed (see the doc comment above).
-	routes, err := reg.List()
-	if err != nil {
-		return "", err
+	return effectivePlacement(stored, haPool, func() (string, error) {
+		routes, err := reg.List()
+		if err != nil {
+			return "", err
+		}
+		return legacyFleetFromRoutes(routes, acct.Sqid, app), nil
+	})
+}
+
+// effectivePlacement is the ONE rule for an app's effective fleet
+// placement, from its row's placement column (stored) and HA pool, and a
+// route fold the caller supplies: a born-HA app (haPool set) has none, and
+// fold is never run for it; otherwise the column, and when the column is
+// empty, fold's route-derived placement for an app placed by an older
+// build. fold nil is "no route fallback" (Store.AppPlacement's column-only
+// reading). Every reader of placement reaches it: appPlacement,
+// Store.AppPlacement, fleetPlacedApps, regionFactsFor and fleetAppRegions
+// (TestEffectivePlacementIsTheOnlyRouteFallback keeps it so).
+func effectivePlacement(stored, haPool string, fold func() (string, error)) (string, error) {
+	if haPool != "" {
+		return "", nil
 	}
-	return legacyFleetFromRoutes(routes, acct.Sqid, app), nil
+	if stored != "" || fold == nil {
+		return stored, nil
+	}
+	return fold()
 }
 
 // staleSealedRefusal is FSK-C47: a move refused because the app has sealed
@@ -823,6 +847,22 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 	if ref := s.linkedRefusalFor(acct, app, linkedRefuse); ref != nil {
 		return ref.Status, ref.Msg
 	}
+	// A born-HA app's region is its pool's, so it is never placed (G6 Task
+	// 4), decided from the ROW (before its enable there is no manifest). The
+	// incarnation read here is the app this request admits: the re-read
+	// under the locks below, and SetAppPlacementIfContext's conditions,
+	// refuse a name trashed and recreated (as HA or not) since.
+	admitted, live, err := s.store.AppIncarnationContext(ctx, acct.ID, app)
+	if err != nil {
+		log.Printf("console: place %s/%s: incarnation: %v", acct.Sqid, app, err)
+		return http.StatusBadGateway, placeCheckFailed
+	}
+	if !live {
+		return http.StatusConflict, appRegionSetCopy.Changed
+	}
+	if ref := s.placeHARefusal(ctx, acct, app); ref != nil {
+		return ref.Status, ref.Msg
+	}
 	if s.cfg.Demo.Fleet != "" && target == "fleet/"+s.cfg.Demo.Fleet {
 		return http.StatusConflict, demoCopy["DEMO-POLICY"]
 	}
@@ -898,8 +938,24 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 	// sealed-values check below reads the app's bundles for the target's key
 	// and the write that follows must not land between a seal to the old key
 	// and this move (§5.2.1, §5.5). None of this function's callers holds it.
+	if placeAdmitted != nil {
+		placeAdmitted(acct.Sqid, app)
+	}
 	defer s.lockAccount(acct.Sqid)()
 	defer s.lockApp(acct.Sqid, app)()
+	// The early checks may have gone stale (round 1, P1-3): the name may now
+	// be another app, born HA or not. Every lifecycle change takes the app
+	// lock, so what is read here holds to the write.
+	if ref := s.placeHARefusal(ctx, acct, app); ref != nil {
+		return ref.Status, ref.Msg
+	}
+	switch inc, live, err := s.store.AppIncarnationContext(ctx, acct.ID, app); {
+	case err != nil:
+		log.Printf("console: place %s/%s: incarnation: %v", acct.Sqid, app, err)
+		return http.StatusBadGateway, placeCheckFailed
+	case !live || inc != admitted:
+		return http.StatusConflict, appRegionSetCopy.Changed
+	}
 	switch kind, err := release.EstablishedKind(ctx, s.cfg.Releases, acct.Sqid, app); {
 	case err != nil:
 		log.Printf("console: place %s/%s: read the app's kind: %v", acct.Sqid, app, err)
@@ -981,9 +1037,12 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 		}
 		return http.StatusAccepted, id
 	}
-	if err := s.store.SetAppPlacementContext(ctx, acct.ID, app, target); err != nil {
+	switch ok, err := s.store.SetAppPlacementIfContext(ctx, acct.ID, app, admitted, target); {
+	case err != nil:
 		log.Printf("console: place %s/%s: set placement: %v", acct.Sqid, app, err)
 		return http.StatusInternalServerError, "could not record placement — try again"
+	case !ok:
+		return http.StatusConflict, appRegionSetCopy.Changed
 	}
 	if target == "" {
 		if status, msg := clearLegacyPlacement(reg, acct.Sqid, app); status != 0 {
@@ -1715,4 +1774,29 @@ func (s *Server) handleFleetTagBoxPage(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(acct, fleet.Name, addr, "fleet-tag-box", "tagged "+fleet.Name+"/"+label+" ["+tags+"] (console)")
 	back("ok", "Tagged "+fleet.Name+"/"+label+".")
+}
+
+// placeAdmitted, when set (tests only; nil in production), runs in
+// placeAppTarget after its early checks and just before the account and
+// app locks, so a test can change the name under a request that holds no
+// lock (the backfillPlacementLocked precedent, sealkey.go).
+var placeAdmitted func(sqid, app string)
+
+// placeCheckFailed is the place door's 502 when the app's row cannot be
+// read: the sentence the instance and sidecar doors already say.
+const placeCheckFailed = "could not check this app's placement"
+
+// placeHARefusal is the place door's refusal for a born-HA app (its row
+// carries ha_pool): 409 haCopyRegionLocked, or a 502 when the row cannot be
+// read. nil for every other app.
+func (s *Server) placeHARefusal(ctx context.Context, acct *Account, app string) *doorRefusal {
+	pool, _, err := s.store.AppHAPool(ctx, acct.ID, app)
+	if err != nil {
+		log.Printf("console: place %s/%s: HA pool: %v", acct.Sqid, app, err)
+		return &doorRefusal{Status: http.StatusBadGateway, Msg: placeCheckFailed}
+	}
+	if pool != "" {
+		return &doorRefusal{Status: http.StatusConflict, Msg: haCopyRegionLocked}
+	}
+	return nil
 }

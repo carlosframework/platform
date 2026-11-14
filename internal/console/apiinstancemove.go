@@ -346,6 +346,17 @@ func (s *Server) homeRegionOut(region string) string {
 	return region
 }
 
+// homeRegionsOut is homeRegionOut over a list (a manifest's Regions, in
+// record vocabulary), for a refusal that names them: the home's "" reads
+// as the home's code, never as an empty name.
+func (s *Server) homeRegionsOut(regions []string) []string {
+	out := make([]string, len(regions))
+	for i, r := range regions {
+		out[i] = s.homeRegionOut(r)
+	}
+	return out
+}
+
 // moveTransition applies one guarded transition and maps its outcomes:
 // ErrMoveConflict → 409 with the transition's own sentence, success → the
 // flat move view + a serial bump so the source box notices in seconds.

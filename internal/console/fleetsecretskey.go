@@ -378,22 +378,25 @@ func (s *Server) fleetPlacedAppsIn(acct *Account, fleet string, includeTrash boo
 	listed := false
 	var out []string
 	for _, app := range apps {
-		placed, err := s.store.AppPlacement(acct.ID, app)
+		stored, haPool, err := s.store.appPlacementRow(acct.ID, app)
 		if err != nil {
 			return nil, err
 		}
-		if placed == "" {
+		placed, err := effectivePlacement(stored, haPool, func() (string, error) {
 			if !listed {
 				reg, err := openRegistry(s.cfg.Registry)
 				if err != nil {
-					return nil, err
+					return "", err
 				}
 				if routes, err = reg.List(); err != nil {
-					return nil, err
+					return "", err
 				}
 				listed = true
 			}
-			placed = legacyFleetFromRoutes(routes, acct.Sqid, app)
+			return legacyFleetFromRoutes(routes, acct.Sqid, app), nil
+		})
+		if err != nil {
+			return nil, err
 		}
 		if placed == target {
 			out = append(out, app)

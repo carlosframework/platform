@@ -335,3 +335,42 @@ func TestAPIInstanceEnableRefusals(t *testing.T) {
 		t.Fatalf("no-apps-domain body = %s, want it to name the missing configuration", out)
 	}
 }
+
+// TestAPIInstanceEnableValidationOrder: the deployment's configuration
+// refusals keep their places around the request's own validation. No
+// bucket or no apps domain answers 503 before the body is read; a body that
+// is malformed, or names a bad channel or seed, answers 400 before an apps
+// domain that is not a valid domain answers 503.
+func TestAPIInstanceEnableValidationOrder(t *testing.T) {
+	fx, member := instanceFixture(t, "code-inst-enable-order")
+	u := enableURL(fx, "bab", "titogo")
+	bad := []struct{ what, body string }{
+		{"malformed JSON", `{"channel":`},
+		{"bad channel", `{"channel":"NOT a channel"}`},
+		{"empty seed arg", `{"seed":[""]}`},
+	}
+	// Control: a valid domain enables.
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	if status, _, out := rawReq(t, http.MethodPut, u, member, `{}`); status != http.StatusOK {
+		t.Fatalf("control enable = %d %s, want 200", status, out)
+	}
+
+	fx.srv.cfg.AppsDomain = "*.oncarlos.test"
+	for _, c := range bad {
+		if status, _, out := rawReq(t, http.MethodPut, u, member, c.body); status != http.StatusBadRequest {
+			t.Errorf("invalid apps domain, %s = %d %s, want 400 first", c.what, status, out)
+		}
+	}
+	if status, _, out := rawReq(t, http.MethodPut, u, member, `{}`); status != http.StatusServiceUnavailable ||
+		!strings.Contains(out, "is not a valid domain") {
+		t.Errorf("invalid apps domain, valid body = %d %s, want 503 naming the domain", status, out)
+	}
+
+	fx.srv.cfg.AppsDomain = ""
+	for _, c := range bad {
+		if status, _, out := rawReq(t, http.MethodPut, u, member, c.body); status != http.StatusServiceUnavailable ||
+			!strings.Contains(out, "PLATFORM_APPS_DOMAIN") {
+			t.Errorf("no apps domain, %s = %d %s, want 503 first", c.what, status, out)
+		}
+	}
+}
