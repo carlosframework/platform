@@ -1,0 +1,6 @@
+# Census overlay fleet-record-labels-m2, written by census-propose (#369). census-ruling-fleet-record-labels-m2, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-fleet-record-labels-m2.md.
+# 0 body, 0 sites, 4 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	.	759e976518ceadd42262cf3d2071bfc0f24e4eda394e085ec98c3bcb94ad1fee
+@coverage	internal/activator	80de324fa6e417e5bd2a192691e1990795f1043ee2552e3f086e824f2ca8dbd8
+@coverage	internal/provision	401b85fb3f62196dac79407c07e7a1cd6195ea30bc503e0a44a0b75cc55d3934
+@coverage	internal/release	31f384ef2ecc0d2e3f12582c4dc60b1a967a93f2534589d9e20da465a19b8656

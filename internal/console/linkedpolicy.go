@@ -215,6 +215,7 @@ var linkedPolicies = map[string]linkedPolicy{
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}/ack":       linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/instances/{host}/interactive":          linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/retry":               linkedRefuse,
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/label":               linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/db/{host}/ltx/{level}":                 linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/db/{host}/ltx/{level}/{span}":          linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/db/{host}/reads":                      linkedRefuse,

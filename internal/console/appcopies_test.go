@@ -19,7 +19,9 @@ import (
 func copiesWorld(t *testing.T) (*consoleFixture, string) {
 	t.Helper()
 	fx, token, _ := fleetBoxWorld(t, "copies", "pi-1", "pi-2")
-	fx.srv.consoleBuild = release.StatelessReplicasFloor
+	// The record label floor, above the replicas floor: a create on this
+	// two-box fleet is labelled, not refused (D1).
+	fx.srv.consoleBuild = release.FleetRecordLabelFloor
 	for i, host := range []string{"a.example.com", "b.example.com"} {
 		channel := []string{"edge", "stable"}[i]
 		putFleetRecord(t, fx, "shop", host, func(r *provision.Record) {
@@ -38,7 +40,7 @@ func copiesWorld(t *testing.T) (*consoleFixture, string) {
 		t.Fatal(err)
 	}
 	for _, box := range []string{"pi-1", "pi-2"} {
-		copiesBeat(t, fx, box, release.StatelessReplicasFloor, time.Now())
+		copiesBeat(t, fx, box, release.FleetRecordLabelFloor, time.Now())
 	}
 	return fx, token
 }

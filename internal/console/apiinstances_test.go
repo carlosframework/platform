@@ -3027,3 +3027,430 @@ func TestExistingUpstreamRecordsKeepServing(t *testing.T) {
 		t.Fatalf("member restating the legacy addr = %d %s, want 200", status, out)
 	}
 }
+
+// ---- Fleet record labels D1 (#1008 option B, spec §6): no unlabelled
+// process create on a fleet with two or more active boxes ----
+
+// fleetCreateC39 is C39 for fleet pi.
+const fleetCreateC39 = "no box of fleet pi can take a new instance right now. try again in a minute"
+
+// d1World is fleetBoxWorld with every box beating now at the record label
+// floor and the console at it too: a create on it is labelled.
+func d1World(t *testing.T, code string, boxes ...string) (*consoleFixture, string, *registry.Registry) {
+	t.Helper()
+	fx, token, reg := fleetBoxWorld(t, code, boxes...)
+	for _, b := range boxes {
+		piBeat(t, fx, b, true, time.Now(), release.FleetRecordLabelFloor)
+	}
+	fx.srv.consoleBuild = release.FleetRecordLabelFloor
+	return fx, token, reg
+}
+
+// wantFleetCreateRefused creates shop's instance at host and fails unless
+// the door answers 503 with Retry-After 30 and C39, and wrote no record
+// and marked no box.
+func wantFleetCreateRefused(t *testing.T, fx *consoleFixture, reg *registry.Registry, token, host string) {
+	t.Helper()
+	wantCreateUnavailable(t, fx, token, host)
+	boxes, err := reg.ListFleetBoxes("pi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range boxes {
+		if b.LabelledAt != 0 {
+			t.Fatalf("a refused create marked %s labelled", b.Label)
+		}
+	}
+}
+
+// wantCreateUnavailable creates shop's instance at host and fails unless
+// the door answers 503 with Retry-After 30 and C39, and wrote no record.
+func wantCreateUnavailable(t *testing.T, fx *consoleFixture, token, host string) {
+	t.Helper()
+	code, hdr, raw := rawReq(t, http.MethodPost, instancesURL(fx, fx.sqid, "shop"), token, `{"host":"`+host+`"}`)
+	if code != http.StatusServiceUnavailable || hdr.Get("Retry-After") != "30" || errorOf(t, raw) != fleetCreateC39 {
+		t.Fatalf("create %s = %d (Retry-After %q) %s; want 503, Retry-After 30 and C39", host, code, hdr.Get("Retry-After"), raw)
+	}
+	noShopRecord(t, fx, host)
+}
+
+// putsAll is how many writes of any key were made.
+func (c *countStore) putsAll() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, v := range c.puts {
+		n += v
+	}
+	return n
+}
+
+func TestCreateRefusesWhenNoDestination(t *testing.T) {
+	fx, token, reg := d1World(t, "code-d1-nodest", "pi-1", "pi-2")
+	// Both boxes active, at the floor and heard from, neither fresh.
+	for _, b := range []string{"pi-1", "pi-2"} {
+		piBeat(t, fx, b, true, time.Now().Add(-time.Hour), release.FleetRecordLabelFloor)
+	}
+	cs := newCountStore(fx.srv.cfg.Releases)
+	fx.srv.cfg.Releases = cs
+	code, hdr, raw := rawReq(t, http.MethodPost, instancesURL(fx, fx.sqid, "shop"), token, `{"host":"a.example.com","environment":"prod"}`)
+	if code != http.StatusServiceUnavailable || hdr.Get("Retry-After") != "30" || errorOf(t, raw) != fleetCreateC39 {
+		t.Fatalf("create = %d (Retry-After %q) %s; want 503, Retry-After 30 and C39", code, hdr.Get("Retry-After"), raw)
+	}
+	// No record, environment or claim write: nothing was written to the
+	// bucket at all, and the registry holds no route for the host.
+	if n := cs.putsAll(); n != 0 {
+		t.Fatalf("a refused create made %d writes: %v", n, cs.puts)
+	}
+	noShopRecord(t, fx, "a.example.com")
+	if rt, err := reg.Get("a.example.com"); err != nil || rt != nil {
+		t.Fatalf("route for a refused create: %+v, %v", rt, err)
+	}
+	for _, b := range []string{"pi-1", "pi-2"} {
+		if boxRow(t, reg, b).LabelledAt != 0 {
+			t.Fatalf("%s marked labelled", b)
+		}
+	}
+}
+
+func TestCreateRefusesBelowLabelFloor(t *testing.T) {
+	t.Run("a box below the record floor", func(t *testing.T) {
+		fx, token, reg := d1World(t, "code-d1-floor-box", "pi-1", "pi-2")
+		// Above the box label floor, below the record label floor.
+		piBeat(t, fx, "pi-2", true, time.Now(), release.StatelessReplicasFloor)
+		wantFleetCreateRefused(t, fx, reg, token, "a.example.com")
+	})
+	t.Run("a stale box below the record floor", func(t *testing.T) {
+		fx, token, reg := d1World(t, "code-d1-floor-stale", "pi-1", "pi-2")
+		piBeat(t, fx, "pi-2", true, time.Now().Add(-time.Hour), release.StatelessReplicasFloor)
+		wantFleetCreateRefused(t, fx, reg, token, "a.example.com")
+	})
+	t.Run("the console below the record floor", func(t *testing.T) {
+		fx, token, reg := d1World(t, "code-d1-floor-console", "pi-1", "pi-2")
+		fx.srv.consoleBuild = release.StatelessReplicasFloor
+		wantFleetCreateRefused(t, fx, reg, token, "a.example.com")
+	})
+	t.Run("a platform box below the box floor", func(t *testing.T) {
+		fx, token, reg := d1World(t, "code-d1-floor-deploy", "pi-1", "pi-2")
+		writeFleetBoxOn(t, fx, "", "box-1", "", true, time.Now(), "v0.32.9")
+		wantFleetCreateRefused(t, fx, reg, token, "a.example.com")
+	})
+	t.Run("a static record is still created", func(t *testing.T) {
+		fx, token, _ := d1World(t, "code-d1-floor-static", "pi-1", "pi-2")
+		piBeat(t, fx, "pi-2", true, time.Now(), release.StatelessReplicasFloor)
+		if code, out := createShop(t, fx, token, `{"host":"s.example.com","kind":"static"}`); code != http.StatusCreated {
+			t.Fatalf("static create = %d %s; want 201", code, out)
+		}
+		rec, _ := storedShop(t, fx, "s.example.com")
+		wantNoLabel(t, rec)
+	})
+}
+
+func TestCreateRefusesWithSidecars(t *testing.T) {
+	fx, token, reg := d1World(t, "code-d1-sidecars", "pi-1", "pi-2")
+	if err := provision.CreateSidecarRecord(context.Background(), fx.rel, provision.SidecarRecord{Schema: 1, Name: "bot",
+		Host: provision.SidecarHost("bot", "shop", fx.sqid), App: "shop", Account: fx.sqid, Region: "fleet/pi",
+		Channel: "edge", CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	wantFleetCreateRefused(t, fx, reg, token, "a.example.com")
+}
+
+// A deployment heartbeat that cannot be read leaves the view incomplete
+// with no error.
+func TestCreateRefusesOnIncompleteView(t *testing.T) {
+	fx, token, reg := d1World(t, "code-d1-incomplete", "pi-1", "pi-2")
+	writeFleetBoxOn(t, fx, "", "box-1", "", true, time.Now(), release.FleetRecordLabelFloor)
+	fx.srv.cfg.Releases = &failGetStore{Store: fx.srv.cfg.Releases, key: "status/boxes/box-1.json"}
+	if v, err := fx.srv.loadFleetViewRequiredAt(context.Background(), "pi", time.Now(), true); err != nil || v.Complete {
+		t.Fatalf("view complete %v, %v; want incomplete with no error", v.Complete, err)
+	}
+	wantFleetCreateRefused(t, fx, reg, token, "a.example.com")
+}
+
+// The chosen box is detached after every check passed and before the
+// mark: MarkFleetBoxLabelled refuses it, so nothing is created.
+func TestCreateRefusesWhenMarkFails(t *testing.T) {
+	fx, token, reg := d1World(t, "code-d1-markfail", "pi-1", "pi-2")
+	fx.srv.createBeforeMark = func(host string) {
+		if err := reg.SetFleetBoxStatus("pi", "pi-1", "detached"); err != nil {
+			t.Error(err)
+		}
+	}
+	wantFleetCreateRefused(t, fx, reg, token, "a.example.com")
+}
+
+func TestCreateLabelsAFreshSurvivor(t *testing.T) {
+	fx, token, reg := d1World(t, "code-d1-survivor", "pi-1", "pi-2")
+	piBeat(t, fx, "pi-1", true, time.Now().Add(-time.Hour), release.FleetRecordLabelFloor) // stale, still active
+	wantLabel(t, createShopAt(t, fx, token, "a.example.com"), "pi-2")
+	if boxRow(t, reg, "pi-2").LabelledAt == 0 || boxRow(t, reg, "pi-1").LabelledAt != 0 {
+		t.Fatal("want pi-2, and only pi-2, marked labelled")
+	}
+}
+
+// A record the platform cannot move, already on the fleet, no longer keeps
+// the fleet's new creates unlabelled.
+func TestCreateLabelsMovableBesideAnUnmovable(t *testing.T) {
+	off := false
+	fx, token, _ := d1World(t, "code-d1-beside", "pi-1", "pi-2")
+	putFleetRecord(t, fx, "shop", "svc.example.com", func(r *provision.Record) { r.Kind = "instance"; r.Addr = "127.0.0.1:9000" })
+	putFleetRecord(t, fx, "shop", "db.example.com", func(r *provision.Record) { r.Hibernate = &off })
+	wantLabel(t, createShopAt(t, fx, token, "a.example.com"), "pi-1")
+	wantLabel(t, createShopAt(t, fx, token, "b.example.com"), "pi-2")
+}
+
+// alwaysOnShop is an always-on binary record of shop at host on fleet pi,
+// as fleetCreateLabel is handed it. The create door does not set
+// hibernation on a binary record today, so the door's own decision is
+// asked directly.
+func alwaysOnShop(fx *consoleFixture, host string) provision.Record {
+	off := false
+	return provision.Record{Schema: 1, Host: host, Slug: strings.TrimSuffix(host, ".example.com"), App: "shop",
+		Account: fx.sqid, Region: "fleet/pi", Channel: "edge", CreatedAt: time.Now().UTC(), Hibernate: &off}
+}
+
+func TestCreateRefusesAlwaysOnStatefulOnMultiBox(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		name, reason string
+		mut          func(*provision.Record)
+	}{
+		{"always on", "it never sleeps and keeps a local database", nil},
+		{"unit", "it runs as a system unit", func(r *provision.Record) { r.Unit = "shop.service" }},
+		{"ha", "it is a high availability instance", func(r *provision.Record) { r.HA = true }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fx, _, reg := d1World(t, "code-d1-stateful", "pi-1", "pi-2")
+			shipVersion(t, fx, "shop", "v1") // a binary, not stateless
+			seedChannel(t, fx, "shop", "edge", "v1")
+			head := fx.srv.readChannelHead(ctx, fx.sqid, "shop", "edge")
+			if head == nil {
+				t.Fatal("no channel head")
+			}
+			rec := alwaysOnShop(fx, "a.example.com")
+			if c.mut != nil {
+				c.mut(&rec)
+			}
+			v, verr := fx.srv.loadFleetView(ctx, "pi")
+			ref := fx.srv.fleetCreateLabel(ctx, reg, "pi", v, verr, &rec, head, nil)
+			want := "a.example.com cannot run on a fleet with more than one box: " + c.reason
+			if ref == nil || ref.Status != http.StatusConflict || ref.Msg != want {
+				t.Fatalf("refusal %+v; want 409 %q", ref, want)
+			}
+			wantNoLabel(t, &rec)
+			for _, b := range []string{"pi-1", "pi-2"} {
+				if boxRow(t, reg, b).LabelledAt != 0 {
+					t.Fatalf("%s marked labelled", b)
+				}
+			}
+		})
+	}
+}
+
+// Spec Q11: an always-on binary whose channel head is stateless is labelled
+// at create with that manifest; movable without it says no.
+func TestCreateLabelsAlwaysOnStateless(t *testing.T) {
+	ctx := context.Background()
+	fx, token, reg := d1World(t, "code-d1-stateless", "pi-1", "pi-2")
+	shipStatelessFloorRelease(t, fx, "shop", "v1")
+	seedChannel(t, fx, "shop", "edge", "v1")
+	head := fx.srv.readChannelHead(ctx, fx.sqid, "shop", "edge")
+	if head == nil || !head.Manifest.Stateless {
+		t.Fatalf("channel head %+v; want stateless v1", head)
+	}
+	rec := alwaysOnShop(fx, "a.example.com")
+	if movable(rec) {
+		t.Fatal("an always-on binary is movable without its manifest")
+	}
+	v, verr := fx.srv.loadFleetView(ctx, "pi")
+	if ref := fx.srv.fleetCreateLabel(ctx, reg, "pi", v, verr, &rec, head, nil); ref != nil {
+		t.Fatalf("refusal %+v; want labelled", ref)
+	}
+	wantLabel(t, &rec, "pi-1")
+	if boxRow(t, reg, "pi-1").LabelledAt == 0 {
+		t.Fatal("pi-1 not marked labelled")
+	}
+	// Through the door, a create following the stateless head is labelled
+	// (a's record above was decided, not written, so pi-1 is still empty).
+	wantLabel(t, createShopAt(t, fx, token, "b.example.com"), "pi-1")
+}
+
+// Seeded creates keep their own fleet refusal (seedPlacementRefusal), not
+// D1's.
+func TestCreateSeedOnFleetStillRefused(t *testing.T) {
+	fx, token, reg := d1World(t, "code-d1-seed", "pi-1", "pi-2")
+	putFleetRecord(t, fx, "shop", "a.example.com", nil)
+	code, _, raw := rawReq(t, http.MethodPost, instancesURL(fx, fx.sqid, "shop"), token, `{"host":"b.example.com","from":{"host":"a.example.com"}}`)
+	if code != http.StatusConflict || errorOf(t, raw) != "shop places its instances in a pool or on a fleet, so it cannot take a seeded instance." {
+		t.Fatalf("seeded create = %d %s; want 409 with the seed placement refusal", code, raw)
+	}
+	noShopRecord(t, fx, "b.example.com")
+	if boxRow(t, reg, "pi-1").LabelledAt != 0 || boxRow(t, reg, "pi-2").LabelledAt != 0 {
+		t.Fatal("a seeded create marked a box")
+	}
+}
+
+// Host-claim consoles keep their create protocol: D1 is off there. On a
+// fleet D1 would refuse (a box below the record floor, above the box label
+// floor), the host-claim path still runs the activation gate's labelling,
+// as before D1: it marks pi-1 before its claim, and never answers C39.
+func TestCreateOnHostClaimConsoleUnchanged(t *testing.T) {
+	fx, token, reg := d1World(t, "code-d1-claim", "pi-1", "pi-2")
+	piBeat(t, fx, "pi-2", true, time.Now(), release.StatelessReplicasFloor)
+	fx.srv.cfg.HostClaim = true
+	code, hdr, raw := rawReq(t, http.MethodPost, instancesURL(fx, fx.sqid, "shop"), token, `{"host":"a.example.com"}`)
+	if strings.Contains(raw, fleetCreateC39) || strings.Contains(raw, "cannot run on a fleet with more than one box") || hdr.Get("Retry-After") == "30" {
+		t.Fatalf("host-claim create = %d %s; want no D1 answer", code, raw)
+	}
+	if boxRow(t, reg, "pi-1").LabelledAt == 0 {
+		t.Fatalf("host-claim create = %d %s; want the activation gate's mark on pi-1, as before D1", code, raw)
+	}
+}
+
+// A one-box fleet is unchanged: below the record floor and with a sidecar,
+// a create there is still made, unlabelled.
+func TestCreateOnOneBoxFleetUnchanged(t *testing.T) {
+	fx, token, reg := d1World(t, "code-d1-onebox", "pi-1")
+	piBeat(t, fx, "pi-1", true, time.Now(), release.FleetBoxLabelFloor)
+	fx.srv.consoleBuild = release.FleetBoxLabelFloor
+	if err := provision.CreateSidecarRecord(context.Background(), fx.rel, provision.SidecarRecord{Schema: 1, Name: "bot",
+		Host: provision.SidecarHost("bot", "shop", fx.sqid), App: "shop", Account: fx.sqid, Region: "fleet/pi",
+		Channel: "edge", CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	wantNoLabel(t, createShopAt(t, fx, token, "a.example.com"))
+	if boxRow(t, reg, "pi-1").LabelledAt != 0 {
+		t.Fatal("pi-1 marked labelled")
+	}
+}
+
+// Fix round 1: the channel head's manifest is changed in the bucket after
+// its signed promotion. D1 verifies it (release.AuthorizedManifest) before
+// it decides anything, so the create is refused with C39 and nothing is
+// written or marked.
+func TestCreateRefusesATamperedManifest(t *testing.T) {
+	ctx := context.Background()
+	fx, token, reg := d1World(t, "code-d1-tampered", "pi-1", "pi-2")
+	shipVersion(t, fx, "shop", "v1")
+	seedChannel(t, fx, "shop", "edge", "v1")
+	key := release.ManifestKey(fx.sqid, "shop", "v1")
+	raw, etag, err := fx.rel.Get(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	m["built_at"] = "2026-11-14T00:00:00Z" // any change to the signed bytes
+	changed, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.rel.Put(ctx, key, changed, etag); err != nil {
+		t.Fatal(err)
+	}
+	fx.forgetFrame("shop")
+	if _, err := release.AuthorizedManifest(ctx, fx.rel, fx.srv.cfg.ReleasePub, fx.sqid, "shop", "v1"); err == nil {
+		t.Fatal("the changed manifest still verifies")
+	}
+	cs := newCountStore(fx.srv.cfg.Releases)
+	fx.srv.cfg.Releases = cs
+	code, hdr, out := rawReq(t, http.MethodPost, instancesURL(fx, fx.sqid, "shop"), token, `{"host":"a.example.com","environment":"prod"}`)
+	if code != http.StatusServiceUnavailable || hdr.Get("Retry-After") != "30" || errorOf(t, out) != fleetCreateC39 {
+		t.Fatalf("create = %d (Retry-After %q) %s; want 503, Retry-After 30 and C39", code, hdr.Get("Retry-After"), out)
+	}
+	if n := cs.putsAll(); n != 0 {
+		t.Fatalf("a refused create made %d writes: %v", n, cs.puts)
+	}
+	noShopRecord(t, fx, "a.example.com")
+	if rt, err := reg.Get("a.example.com"); err != nil || rt != nil {
+		t.Fatalf("route for a refused create: %+v, %v", rt, err)
+	}
+	for _, b := range []string{"pi-1", "pi-2"} {
+		if boxRow(t, reg, b).LabelledAt != 0 {
+			t.Fatalf("%s marked labelled", b)
+		}
+	}
+}
+
+// getFailStore fails the first n Gets of key (every one when n < 0) with
+// a store error that is not "does not exist".
+type getFailStore struct {
+	release.Store
+	key string
+	n   int
+}
+
+func (g *getFailStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == g.key && g.n != 0 {
+		g.n--
+		return nil, "", errors.New("injected read failure")
+	}
+	return g.Store.Get(ctx, key)
+}
+
+// M2 review P2 (Astra P2, Fable P3-3): a selected release D1 cannot read
+// is not judged as no release. A channel pointer or a manifest read that
+// fails is C39 (503, Retry-After 30) with nothing written or marked, as
+// the tampered manifest is. The manifest fails once, at the head's read:
+// a manifest that cannot be read at all already fails the rootfs check
+// (C08, 502) before D1.
+func TestCreateRefusesAnUnreadableSelectedRelease(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		key  func(sqid string) string
+		n    int
+	}{
+		{"pointer", func(sqid string) string { return release.ChannelKey(sqid, "shop", "edge") }, -1},
+		{"manifest", func(sqid string) string { return release.ManifestKey(sqid, "shop", "v1") }, 1},
+		// M2 re-review B: a manifest that is never readable is C39 too, not
+		// the history fallback's C08 (502, no Retry-After).
+		{"manifest never readable", func(sqid string) string { return release.ManifestKey(sqid, "shop", "v1") }, -1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fx, token, reg := d1World(t, "code-d1-unread-"+strings.ReplaceAll(c.name, " ", "-"), "pi-1", "pi-2")
+			shipVersion(t, fx, "shop", "v1")
+			seedChannel(t, fx, "shop", "edge", "v1")
+			fx.forgetFrame("shop")
+			cs := newCountStore(fx.srv.cfg.Releases)
+			fx.srv.cfg.Releases = &getFailStore{Store: cs, key: c.key(fx.sqid), n: c.n}
+			code, hdr, out := rawReq(t, http.MethodPost, instancesURL(fx, fx.sqid, "shop"), token, `{"host":"a.example.com","environment":"prod"}`)
+			if code != http.StatusServiceUnavailable || hdr.Get("Retry-After") != "30" || errorOf(t, out) != fleetCreateC39 {
+				t.Fatalf("create = %d (Retry-After %q) %s; want 503, Retry-After 30 and C39", code, hdr.Get("Retry-After"), out)
+			}
+			if n := cs.putsAll(); n != 0 {
+				t.Fatalf("a refused create made %d writes: %v", n, cs.puts)
+			}
+			noShopRecord(t, fx, "a.example.com")
+			for _, b := range []string{"pi-1", "pi-2"} {
+				if boxRow(t, reg, b).LabelledAt != 0 {
+					t.Fatalf("%s marked labelled", b)
+				}
+			}
+		})
+	}
+}
+
+// Fix round 1: a unit-backed record is refused with C42 even with no
+// manifest at all (no release shipped yet). Since M2 review P1 movable
+// refuses it too; D1 keeps its own early answer.
+func TestCreateRefusesAUnitWithNoManifest(t *testing.T) {
+	ctx := context.Background()
+	fx, _, reg := d1World(t, "code-d1-unit-nil", "pi-1", "pi-2")
+	rec := provision.Record{Schema: 1, Host: "a.example.com", Slug: "a", App: "shop", Account: fx.sqid,
+		Region: "fleet/pi", Channel: "edge", CreatedAt: time.Now().UTC(), Unit: "shop.service"}
+	v, verr := fx.srv.loadFleetView(ctx, "pi")
+	ref := fx.srv.fleetCreateLabel(ctx, reg, "pi", v, verr, &rec, nil, nil)
+	want := "a.example.com cannot run on a fleet with more than one box: it runs as a system unit"
+	if ref == nil || ref.Status != http.StatusConflict || ref.Msg != want {
+		t.Fatalf("refusal %+v; want 409 %q", ref, want)
+	}
+	wantNoLabel(t, &rec)
+	for _, b := range []string{"pi-1", "pi-2"} {
+		if boxRow(t, reg, b).LabelledAt != 0 {
+			t.Fatalf("%s marked labelled", b)
+		}
+	}
+}

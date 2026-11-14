@@ -294,6 +294,7 @@ route POST /api/cli/apps/{account}/{app}/instances/{host}/gate-pass
 route POST /api/cli/apps/{account}/{app}/instances/{host}/import/abort
 route POST /api/cli/apps/{account}/{app}/instances/{host}/import/commit
 route POST /api/cli/apps/{account}/{app}/instances/{host}/import/stopped
+route POST /api/cli/apps/{account}/{app}/instances/{host}/label
 route POST /api/cli/apps/{account}/{app}/instances/{host}/move
 route POST /api/cli/apps/{account}/{app}/instances/{host}/move/cut
 route POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline

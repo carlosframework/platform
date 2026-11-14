@@ -5681,7 +5681,7 @@ func (a *Service) closeFleetCheckpoint(ctx context.Context, e *actEntry, pc prov
 // logCheckpointKept is the line a fleet stop or failed wake kept over an
 // unproven final checkpoint logs (C44).
 func logCheckpointKept(host string) {
-	// draft for copy review (C44)
+	// approved copy (C44), Luna review by Paul's delegation 2026-11-14
 	log.Printf("activator: final checkpoint for %s failed. keeping its lease until the checkpoint succeeds", host)
 }
 
@@ -5706,8 +5706,8 @@ func (a *Service) nameCheckpointLocked(named *bool, host string) {
 // left to its TTL logs, naming the host; prefix says where ("shutdown: "
 // or ""). It is logged only through nameCheckpointLocked.
 func logCheckpointAbandoned(prefix, host string) {
-	// draft for copy review (C45)
-	log.Printf("activator: ERROR: %s%s: its final checkpoint failed, so its lease is not released and frees at its expiry", prefix, host)
+	// approved copy (C45), Luna review by Paul's delegation 2026-11-14
+	log.Printf("activator: ERROR: %s%s: its final checkpoint failed. its lease stays held until it expires", prefix, host)
 }
 
 // nameUnresolvedCheckpoints is Shutdown's only act on unproven fleet

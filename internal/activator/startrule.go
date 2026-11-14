@@ -70,7 +70,7 @@ var ErrNothingToRestore = errors.New("nothing to restore")
 type emptyStartRefusal struct{ host, setAside string }
 
 func (r emptyStartRefusal) Error() string {
-	// draft for copy review (C43)
+	// approved copy (C43), Luna review by Paul's delegation 2026-11-14
 	return fmt.Sprintf("refusing to start %s empty: it was tied to this box and there is no saved copy to restore. set-aside copies: %s", r.host, r.setAside)
 }
 

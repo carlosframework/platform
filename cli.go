@@ -600,6 +600,7 @@ func instancesCommand() *clireg.Node {
 			raw("set-assets", cust, runInstancesSetAssets),
 			raw("set-pages", cust, runInstancesSetPages),
 			raw("retry", cust, runInstancesRetry),
+			raw("label", cust, runInstancesLabel),
 		},
 		DefaultLeaf: &clireg.Node{Audience: clireg.BoxLocal, Run: clireg.RawArgs(runInstances)},
 		DefaultOn:   clireg.OnAbsent | clireg.OnFlag | clireg.OnWord,

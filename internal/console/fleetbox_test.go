@@ -21,7 +21,9 @@ import (
 
 // fleetBoxWorld is shop in bab, its instances enabled, placed on fleet pi,
 // with each of boxes registered active and a fresh, rootfs-ready heartbeat
-// at the label floor. The console runs the floor too.
+// at the record label floor (release.FleetRecordLabelFloor, above the box
+// label floor), so a create on two or more boxes is labelled (D1). The
+// console runs that floor too.
 func fleetBoxWorld(t *testing.T, code string, boxes ...string) (*consoleFixture, string, *registry.Registry) {
 	t.Helper()
 	fx, token := fleetFixture(t, code)
@@ -38,9 +40,9 @@ func fleetBoxWorld(t *testing.T, code string, boxes ...string) (*consoleFixture,
 	placeShop(t, fx, token, "pi")
 	for _, b := range boxes {
 		registerFleetBox(t, reg, "pi", b)
-		piBeat(t, fx, b, true, time.Now(), release.FleetBoxLabelFloor)
+		piBeat(t, fx, b, true, time.Now(), release.FleetRecordLabelFloor)
 	}
-	fx.srv.consoleBuild = release.FleetBoxLabelFloor
+	fx.srv.consoleBuild = release.FleetRecordLabelFloor
 	return fx, token, reg
 }
 
@@ -134,7 +136,7 @@ func TestCreateLabelsTheLeastLoadedReadyBox(t *testing.T) {
 
 func TestCreateSkipsStaleDrainingAndDetachedBoxes(t *testing.T) {
 	fx, token, reg := fleetBoxWorld(t, "code-fb-skip", "pi-1", "pi-2", "pi-3", "pi-4")
-	piBeat(t, fx, "pi-1", true, time.Now().Add(-time.Hour), release.FleetBoxLabelFloor) // stale
+	piBeat(t, fx, "pi-1", true, time.Now().Add(-time.Hour), release.FleetRecordLabelFloor) // stale
 	if err := reg.SetFleetBoxStatus("pi", "pi-2", "detached"); err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +190,7 @@ func TestGateNeedsEveryDeploymentBoxCurrent(t *testing.T) {
 	fx, token, reg := fleetBoxWorld(t, "code-fb-deploy", "pi-1", "pi-2")
 	// A platform box below the floor.
 	writeFleetBoxOn(t, fx, "", "box-1", "", true, time.Now(), "v0.32.9")
-	wantNoLabel(t, createShopAt(t, fx, token, "a.example.com"))
+	wantCreateUnavailable(t, fx, token, "a.example.com")
 	writeFleetBoxOn(t, fx, "", "box-1", "", true, time.Now(), release.FleetBoxLabelFloor)
 
 	// A box of another fleet below the floor.
@@ -198,18 +200,18 @@ func TestGateNeedsEveryDeploymentBoxCurrent(t *testing.T) {
 	}
 	registerFleetBox(t, reg, "away", "aw-1")
 	writeFleetBoxOn(t, fx, "away", "aw-1", "", true, time.Now(), "v0.31.1")
-	wantNoLabel(t, createShopAt(t, fx, token, "b.example.com"))
+	wantCreateUnavailable(t, fx, token, "b.example.com")
 	writeFleetBoxOn(t, fx, "away", "aw-1", "", true, time.Now(), release.FleetBoxLabelFloor)
 
 	// A box of this fleet that names no release.
 	piBeat(t, fx, "pi-2", true, time.Now(), "")
-	wantNoLabel(t, createShopAt(t, fx, token, "c.example.com"))
-	piBeat(t, fx, "pi-2", true, time.Now(), release.FleetBoxLabelFloor)
+	wantCreateUnavailable(t, fx, token, "c.example.com")
+	piBeat(t, fx, "pi-2", true, time.Now(), release.FleetRecordLabelFloor)
 
 	// The console itself below the floor.
 	fx.srv.consoleBuild = "dev"
-	wantNoLabel(t, createShopAt(t, fx, token, "d.example.com"))
-	fx.srv.consoleBuild = release.FleetBoxLabelFloor
+	wantCreateUnavailable(t, fx, token, "d.example.com")
+	fx.srv.consoleBuild = release.FleetRecordLabelFloor
 
 	// Every box and the console current: labelled.
 	wantLabel(t, createShopAt(t, fx, token, "e.example.com"), "pi-1")
@@ -223,7 +225,7 @@ func TestGateClosedForAFleetWithSidecars(t *testing.T) {
 		Channel: "edge", CreatedAt: time.Now().UTC()}); err != nil {
 		t.Fatal(err)
 	}
-	wantNoLabel(t, createShopAt(t, fx, token, "a.example.com"))
+	wantCreateUnavailable(t, fx, token, "a.example.com")
 	v, err := fx.srv.loadFleetView(context.Background(), "pi")
 	if err != nil {
 		t.Fatal(err)
@@ -247,8 +249,13 @@ func TestGateClosedForAnUnmanagedRecord(t *testing.T) {
 			fx, token, _ := fleetBoxWorld(t, "code-fb-unmanaged", "pi-1", "pi-2")
 			wantLabel(t, createShopAt(t, fx, token, "z.example.com"), "pi-1") // open before it
 			putFleetRecord(t, fx, "shop", "svc.example.com", tc.mut)
-			wantNoLabel(t, createShopAt(t, fx, token, "a.example.com"))
-			wantNoLabel(t, createShopAt(t, fx, token, "b.example.com"))
+			// It closes the host-claim gate; D1 labels new creates beside it.
+			v, err := fx.srv.loadFleetView(context.Background(), "pi")
+			if err != nil || !v.Unmovable || v.labelActive() {
+				t.Fatalf("view %+v, %v; want it unmovable and the host-claim gate closed", v, err)
+			}
+			wantLabel(t, createShopAt(t, fx, token, "a.example.com"), "pi-2")
+			wantLabel(t, createShopAt(t, fx, token, "b.example.com"), "pi-1")
 		})
 	}
 
@@ -281,7 +288,7 @@ func TestGateClosedOnAnIncompleteListing(t *testing.T) {
 		if err != nil || complete {
 			t.Fatalf("loadDeploymentBoxesComplete = %d boxes, complete %v, %v; want incomplete", len(boxes), complete, err)
 		}
-		wantNoLabel(t, createShopAt(t, fx, token, "a.example.com"))
+		wantCreateUnavailable(t, fx, token, "a.example.com")
 		fx.srv.cfg.Releases = base
 	})
 	t.Run("a capped listing", func(t *testing.T) {
@@ -292,7 +299,7 @@ func TestGateClosedOnAnIncompleteListing(t *testing.T) {
 		if _, complete, err := fx.srv.loadDeploymentBoxesComplete(context.Background()); err != nil || complete {
 			t.Fatalf("a capped listing: complete %v, %v; want incomplete", complete, err)
 		}
-		wantNoLabel(t, createShopAt(t, fx, token, "a.example.com"))
+		wantCreateUnavailable(t, fx, token, "a.example.com")
 	})
 	t.Run("everything read", func(t *testing.T) {
 		fx, _, _ := fleetBoxWorld(t, "code-fb-complete", "pi-1", "pi-2")
@@ -317,7 +324,7 @@ func TestSidecarOnlyAppClosesTheGate(t *testing.T) {
 	if err != nil || !complete || sidecars != 1 {
 		t.Fatalf("inventory: %d sidecars, complete %v, %v; want blog's one", sidecars, complete, err)
 	}
-	wantNoLabel(t, createShopAt(t, fx, token, "a.example.com"))
+	wantCreateUnavailable(t, fx, token, "a.example.com")
 }
 
 // countStore counts store calls by kind and key, and forwards the listing
@@ -527,7 +534,7 @@ func TestSidecarCreateRefusedOnAMultiBoxFleet(t *testing.T) {
 
 func TestRootfsAdmissionFollowsTheChosenBox(t *testing.T) {
 	fx, token, _ := fleetBoxWorld(t, "code-fb-rootfs", "pi-1", "pi-2")
-	piBeat(t, fx, "pi-1", false, time.Now(), release.FleetBoxLabelFloor) // not rootfs-ready
+	piBeat(t, fx, "pi-1", false, time.Now(), release.FleetRecordLabelFloor) // not rootfs-ready
 	shipShop(t, fx, false)
 	rec := createShopAt(t, fx, token, "a.example.com")
 	if rec.Runtime != provision.RuntimeRootfsV1 {
@@ -539,7 +546,7 @@ func TestRootfsAdmissionFollowsTheChosenBox(t *testing.T) {
 	wantLabel(t, createShopAt(t, fx, token, "b.example.com"), "pi-2")
 
 	// No ready destination on an active fleet: today's refusal.
-	piBeat(t, fx, "pi-2", false, time.Now(), release.FleetBoxLabelFloor)
+	piBeat(t, fx, "pi-2", false, time.Now(), release.FleetRecordLabelFloor)
 	code, out := createShop(t, fx, token, `{"host":"c.example.com"}`)
 	if code != http.StatusConflict || errorText(out) != fmt.Sprintf(rootfsFleetNotReadyMsg, "pi") {
 		t.Fatalf("create with no ready box = %d %s; want 409 %q", code, out, fmt.Sprintf(rootfsFleetNotReadyMsg, "pi"))
@@ -606,7 +613,7 @@ func TestGateNeedsAHeartbeatFromEveryActiveBox(t *testing.T) {
 	fx, token, reg := fleetBoxWorld(t, "code-fb-no-beat", "pi-1", "pi-2")
 	wantLabel(t, createShopAt(t, fx, token, "z.example.com"), "pi-1") // open with both reporting
 	registerFleetBox(t, reg, "pi", "pi-3")                            // attached, never reported
-	wantNoLabel(t, createShopAt(t, fx, token, "a.example.com"))
+	wantCreateUnavailable(t, fx, token, "a.example.com")
 	v, err := fx.srv.loadFleetView(context.Background(), "pi")
 	if err != nil {
 		t.Fatal(err)
@@ -614,7 +621,7 @@ func TestGateNeedsAHeartbeatFromEveryActiveBox(t *testing.T) {
 	if v.DeploymentCurrent || v.labelActive() {
 		t.Fatalf("view %+v; want the gate closed while pi-3 has no heartbeat", v)
 	}
-	piBeat(t, fx, "pi-3", true, time.Now(), release.FleetBoxLabelFloor)
+	piBeat(t, fx, "pi-3", true, time.Now(), release.FleetRecordLabelFloor)
 	wantLabel(t, createShopAt(t, fx, token, "b.example.com"), "pi-2")
 }
 
@@ -649,9 +656,9 @@ func TestInventoryListFailureClosesTheGate(t *testing.T) {
 	if _, _, complete, err := fx.srv.fleetInventoryFor(context.Background(), "pi"); err != nil || complete {
 		t.Fatalf("inventory with a failed listing: complete %v, %v; want incomplete", complete, err)
 	}
-	wantNoLabel(t, createShopAt(t, fx, token, "a.example.com"))
+	wantCreateUnavailable(t, fx, token, "a.example.com")
 	fx.srv.cfg.Releases = failETagStore{Store: base, prefix: provision.SidecarsPrefix(fx.sqid, "shop")}
-	wantNoLabel(t, createShopAt(t, fx, token, "b.example.com"))
+	wantCreateUnavailable(t, fx, token, "b.example.com")
 }
 
 // Review fix round 1, finding 3 (controller ruling): a static record is

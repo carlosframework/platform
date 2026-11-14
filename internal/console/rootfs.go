@@ -8,6 +8,7 @@ import (
 	"log"
 	"maps"
 	"net/http"
+	"os"
 	"slices"
 	"time"
 
@@ -184,18 +185,36 @@ type channelHead struct {
 // callers decide what an unread head means (staticHeadRefusal passes it,
 // rootfsHeadFrom falls back to the app's history).
 func (s *Server) readChannelHead(ctx context.Context, sqid, app, channel string) *channelHead {
+	head, _ := s.readChannelHeadChecked(ctx, sqid, app, channel)
+	return head
+}
+
+// readChannelHeadChecked is readChannelHead that tells "no selected
+// release" from "could not read it" (M2 review P2): (nil, nil) when there
+// is no store, no pointer, or a pointer naming no version; (nil, err) when
+// the pointer cannot be read or verified, or the manifest it names cannot
+// be read. D1 refuses on the error; the other callers keep nil.
+func (s *Server) readChannelHeadChecked(ctx context.Context, sqid, app, channel string) (*channelHead, error) {
 	if s.cfg.Releases == nil {
-		return nil
+		return nil, nil
 	}
 	ptr, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, sqid, app, channel)
-	if err != nil || ptr == nil || ptr.Version == "" {
-		return nil
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil, nil
+	case err != nil:
+		return nil, fmt.Errorf("channel %s: %w", channel, err)
+	case ptr == nil || ptr.Version == "":
+		return nil, nil
 	}
 	m, err := release.GetManifest(ctx, s.cfg.Releases, sqid, app, ptr.Version)
-	if err != nil || m == nil {
-		return nil
+	if err != nil {
+		return nil, fmt.Errorf("manifest %s: %w", ptr.Version, err)
 	}
-	return &channelHead{Version: ptr.Version, Manifest: m}
+	if m == nil {
+		return nil, fmt.Errorf("manifest %s: none", ptr.Version)
+	}
+	return &channelHead{Version: ptr.Version, Manifest: m}, nil
 }
 
 // rootfsHeadFrom is rootfsHeadFor on a head already read (Astra r1 P2-2:

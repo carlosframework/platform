@@ -746,6 +746,10 @@ var routeDecls = []routeDecl{
 	// `carlos instances retry <host>` (apiretry.go): the operate family's, as
 	// restart is. The {host} wildcard and the 404 are the instance family's.
 	{Pattern: "POST /api/cli/apps/{account}/{app}/instances/{host}/retry", Kind: kindCLIScoped, Allow: svcrole.Allow(svcrole.Operate), Target: scopeHost, Handler: (*Server).handleAPIInstanceRetry},
+	// The owner's first label (fleet record labels spec §5, instancelabel.go):
+	// ties an unlabelled fleet record to the box serving it now. Owner-gated
+	// inside, and closed to every service role, as the fleet doors.
+	{Pattern: "POST /api/cli/apps/{account}/{app}/instances/{host}/label", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInstanceLabel},
 	// The `carlos db` replica door (apidb.go; spec 2026-09-02 §6): an
 	// instance's replicated LTX files, by coordinate, for a member to
 	// restore on their own machine. The zero Set, deliberately: the payload

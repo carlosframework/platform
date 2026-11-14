@@ -2146,10 +2146,15 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	}
 	// The channel's head, read once (pointer, then manifest) for the two
 	// checks that ask it: an exec-shaped create is the only one either
-	// asks about. nil when it was not read or could not be.
-	var chHead *channelHead
+	// asks about. nil when it was not read or could not be; chHeadErr says
+	// it could not be (a pointer or manifest read that failed), which only
+	// D1 asks (fleetCreateLabel refuses it, M2 review P2).
+	var (
+		chHead    *channelHead
+		chHeadErr error
+	)
 	if kind := strings.TrimSpace(req.Kind); kind == "" || kind == "instance" {
-		chHead = s.readChannelHead(ctx, acct.Sqid, app, channel)
+		chHead, chHeadErr = s.readChannelHeadChecked(ctx, acct.Sqid, app, channel)
 	}
 	if ref := staticHeadRefusal(chHead, app, channel, strings.TrimSpace(req.Kind), host); ref != nil {
 		jsonError(w, ref.Status, ref.Msg)
@@ -2158,21 +2163,45 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// Managed fleets 1b (rules 1, 7, 8): on a fleet the console labels, the
 	// record names the box that runs it. The fleet's lock is held from this
 	// read until the record is written, so concurrent creates count each
-	// other's records and spread. fleetActive is nil unless the activation
-	// gate is open; a view that cannot be read leaves the record unlabelled,
-	// as on main, and the rootfs admission below asks as it always did. A
-	// one-box fleet reads nothing beyond its registry rows.
-	var fleetActive *fleetView
+	// other's records and spread. A one-box fleet reads nothing beyond its
+	// registry rows.
+	//
+	// Fleet record labels D1 (fleetcreate.go): on a fleet with two or more
+	// active boxes, a process create is labelled or refused below, before
+	// any write (fleetCreateLabel); the view read here, and its error, are
+	// what it decides on. fleetActive is the view the rootfs admission asks
+	// about the chosen box: there, a complete view; on a host-claim console,
+	// one the activation gate admits, as before D1. Otherwise nil, and the
+	// rootfs admission asks as it always did.
+	var (
+		fleetActive *fleetView
+		fleetName   string
+		fleetSeen   fleetView
+		fleetErr    error
+	)
 	unlockFleet := func() {}
 	defer func() { unlockFleet() }()
 	if fleet, ok := registry.FleetPlacement(placed); ok {
 		unlockFleet = s.lockFleet(fleet)
-		switch v, err := s.loadFleetView(ctx, fleet); {
-		case err != nil:
-			log.Printf("console: api instances create %s/%s: fleet %s view: %v", acct.Sqid, app, fleet, err)
-		case v.labelActive():
+		fleetName = fleet
+		fleetSeen, fleetErr = s.loadFleetView(ctx, fleet)
+		switch v := fleetSeen; {
+		case fleetErr != nil:
+			log.Printf("console: api instances create %s/%s: fleet %s view: %v", acct.Sqid, app, fleet, fleetErr)
+		case s.cfg.HostClaim && v.labelActive(), !s.cfg.HostClaim && v.Active:
 			fleetActive = &v
 		}
+	}
+	// A D1-eligible create (fleetCreateApplies on the record's kind and
+	// addresses) whose selected release could not be read is C39 here,
+	// before the history fallback below would answer C08 for a manifest
+	// that stays unreadable (M2 re-review B). Other creates are unchanged.
+	if chHeadErr != nil && fleetName != "" &&
+		s.fleetCreateApplies(fleetSeen, fleetErr, provision.Record{Kind: strings.TrimSpace(req.Kind), Addrs: req.Addrs}) {
+		log.Printf("console: api instances create %s/%s/%s: fleet %s: selected release cannot be read (%v); refused", acct.Sqid, app, host, fleetName, chHeadErr)
+		w.Header().Set("Retry-After", fleetCreateRetryAfter)
+		jsonError(w, http.StatusServiceUnavailable, msgFleetCreateUnavailable(fleetName))
+		return
 	}
 	// Rootfs apps (rootfs spec §5.0, §5.6, §5.7; Plan 4 Task 3). Only a
 	// socket-backed instance is a process the platform starts, so only its
@@ -2503,19 +2532,31 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// Born HA (region HA P1a): only here, after the seed doors above have
 	// taken their records, so a seed or an import is never stamped.
 	rec.HA = s.shouldStampHA(rec)
-	// The fleet box (managed fleets 1b, rule 1): on a fleet the gate admits,
-	// the ready box holding the fewest records, stamped with the time it was
+	// The fleet box (managed fleets 1b, rule 1; fleet record labels D1): the
+	// ready box holding the fewest records, stamped with the time it was
 	// assigned, before the claim, lifetime and plain writers below all write
-	// this rec. A static record, served by every box from the bucket, and a
-	// record the platform cannot move (rule 11) are left unlabelled. No box
-	// to choose leaves it unlabelled too; a rootfs create never gets here
-	// without one (rootfsChosenBoxRefusal).
+	// this rec. The box is marked labelled in the registry first (Task 6):
+	// from then on its detach needs the machine's termination confirmed
+	// (rule 5, detachHeld).
 	//
-	// The box is marked labelled in the registry first (Task 6): from then
-	// on its detach needs the machine's termination confirmed (rule 5,
-	// detachHeld). A mark that fails leaves the
-	// record unlabelled, as on main.
-	if fleetActive != nil && fleetLabelsRecord(rec) && movable(rec) {
+	// On a fleet with two or more active boxes a process create is labelled
+	// or refused here (fleetCreateLabel): every check above reads, and
+	// nothing has been written yet. The channel head's manifest, verified
+	// against its signed promotion record, decides an always-on binary's
+	// eligibility and a stateless release's box.
+	//
+	// On a host-claim console D1 is off, as before it: a static record, a
+	// record the platform cannot move (rule 11), no box to choose and a mark
+	// that fails all leave the record unlabelled.
+	if fleetName != "" && s.fleetCreateApplies(fleetSeen, fleetErr, rec) {
+		if ref := s.fleetCreateLabel(ctx, reg, fleetName, fleetSeen, fleetErr, &rec, chHead, chHeadErr); ref != nil {
+			if ref.Msg == msgFleetCreateUnavailable(fleetName) {
+				w.Header().Set("Retry-After", fleetCreateRetryAfter) // C39 only
+			}
+			jsonError(w, ref.Status, ref.Msg)
+			return
+		}
+	} else if s.cfg.HostClaim && fleetActive != nil && fleetLabelsRecord(rec) && movable(rec) {
 		if box := fleetActive.chooseDestination(rec.Runtime == provision.RuntimeRootfsV1, ""); box != "" {
 			if chHead != nil {
 				if ref := s.statelessPublicationRefusal(ctx, acct.Sqid, app, channel, chHead.Manifest, fleetActive, box); ref != nil {

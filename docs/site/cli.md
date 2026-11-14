@@ -1381,6 +1381,41 @@ Turns page caching on or off for one instance. `off` throws away the pages it ke
 carlos instances set-pages --app shop a.shop.example.com off
 ```
 
+### carlos instances label
+
+Ties an instance on a fleet to the box serving it now. An instance that is not tied to a box is carried by every box of its fleet. That is fine while the fleet has one box. With more than one, the platform will not add a box, run more than one copy, or switch it to a release without a local database until the instance is tied to one box.
+
+Use it when a refusal tells you to tie an instance first, or before you add a second box to a fleet that already runs instances. New process instances on a fleet with more than one box are tied when they are created. Older process instances are the ones that need it.
+
+Run it without `--box` first. This is a dry run and changes nothing. It shows two reports: the box that last reported running the instance, and the box the hub sends its requests to. When they agree, it names that box and gives you the command that ties it.
+
+```sh
+carlos instances label --app shop shop.example.com
+```
+
+```text
+shop.example.com is not tied to a box of fleet pi
+  last report from box-1 (3m05s ago)
+  the hub sends its requests to box-1
+  these agree: box-1 looks like the box serving it
+  this is what the boxes reported, not proof of which box runs it now
+box-1 can take it
+if the report is wrong, tying it moves the instance. it stops on the serving box and starts on box-1 from its last saved copy
+to tie it, run:
+  carlos instances label --app shop shop.example.com --box box-1
+dry run. nothing changed
+```
+
+The reports are not proof. If they are wrong, tying the instance moves it. It stops on the serving box and starts on the box you named from its last saved copy.
+
+You can only tie an instance to the box serving it now. Naming any other box is refused. To move an instance off a box, drain that box with `carlos fleets drain`. If the two reports disagree, or one is missing, wait for the instance to settle, or open it once, then try again in about 10 minutes.
+
+To tie it, run the command the dry run gave you. Only an account owner can tie an instance to a box. The other boxes stop carrying it once they update, usually within seconds. If the command cannot tell whether the change landed, run it again without `--box` to see.
+
+```sh
+carlos instances label --app shop shop.example.com --box box-1
+```
+
 ### carlos instances backups
 
 ```sh

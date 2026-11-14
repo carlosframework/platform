@@ -13,9 +13,9 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | both | 44 |
 | partial | 9 |
 | gap | 63 |
-| cli-only | 15 |
+| cli-only | 16 |
 | console-only | 17 |
-| Total | 148 |
+| Total | 149 |
 
 ## account
 
@@ -156,6 +156,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | instances-update | both | `instances update` | `POST /a/{sqid}/apps/{app}/instances/{host}/updates/install` |  |  |
 | instances-retry | both | `instances retry` | `POST /a/{sqid}/apps/{app}/instances/{host}/retry` |  |  |
 | instances-backups | both | `instances backups` | `GET /a/{sqid}/apps/{app}/instances/{host}` |  |  |
+| instances-label | cli-only | `instances label [--box, --dry-run]` |  |  | Ties an instance on a fleet to the box serving it now; owner only. The console has no labelling action yet (fleet record labels spec, out of scope). |
 | steering | gap | `steering` |  | [wp-instances](#wp-instances) |  |
 | routes | partial | `routes` | `GET /a/{sqid}/apps/{app}/instances`<br>`GET /a/{sqid}/apps/{app}/settings/{section}` |  | The console shows host and channel but no environment or replication column. |
 | restart | partial | `restart` | `POST /a/{sqid}/apps/{app}/restart`<br>`POST /a/{sqid}/apps/{app}/instances/{host}/restart` |  | The console has no environment scope and no dry-run list. |

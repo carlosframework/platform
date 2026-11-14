@@ -68,8 +68,9 @@ type Record struct {
 	// FleetBox is the label of the fleet box this instance is assigned to,
 	// FleetBoxAt when it was assigned (RFC 3339 nanoseconds, UTC), and
 	// FleetBoxMoved whether a relabel ever took it from one box to another.
-	// Written only through SetRecordFleetBox (fleetbox.go) and cleared, the
-	// first two, by a region change in SetRecordRegion. Additive and
+	// Written only through SetRecordFleetBox and SetRecordFirstFleetBox
+	// (fleetbox.go) and cleared, the first two, by a region change in
+	// SetRecordRegion. Additive and
 	// omitempty: every record written before them reads as unassigned.
 	FleetBox      string `json:"fleet_box,omitempty"`
 	FleetBoxAt    string `json:"fleet_box_at,omitempty"`

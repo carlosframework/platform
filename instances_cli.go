@@ -29,12 +29,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/provision"
@@ -230,6 +232,7 @@ var instancesRecordsUsage = `usage: carlos instances create --app <a> --host <h>
        carlos instances set-assets      --app <a> <host> on|off
        carlos instances set-pages       --app <a> <host> on|off
        carlos instances retry           --app <a> <host>
+       ` + instancesLabelUsageLine + `
 ` + updatewords.Text("settings.cli.instances-usage-lines") + `
 
 Signed-in only (carlos auth login): instance records are console-authorized
@@ -252,6 +255,8 @@ pipeline gates is proposed and finished in the console, like a promote.
 retry clears the failure hold on one instance: the build that failed on its
 box is tried again there, as a canary. "carlos promote --retry <version>
 <channel>" does the same on every box.
+
+` + instancesLabelHelp + `
 
 ` + updatewords.Text("settings.cli.instances-usage-para") + `
 
@@ -1246,4 +1251,426 @@ func runInstancesRetry(args []string) {
 		log.Fatalf("instances retry: %v", err)
 	}
 	fmt.Fprintf(stdout, instancesRetryDone+"\n", host, res.Version)
+}
+
+// `carlos instances label` (fleet record labels spec §5 and §9, #1008
+// option B): the client of the console's label door. Its strings are the
+// spec's drafts, each marked with its key until Paul's copy review.
+const (
+	instancesLabelUsageLine  = "carlos instances label --app <a> <host> [--box <b>] [--dry-run]"                                                                                // approved copy (C01), Luna review by Paul's delegation 2026-11-14
+	instancesLabelHelp       = "label ties an instance on a fleet to the box serving it now. without --box, or with --dry-run, it only shows what it found and changes nothing" // approved copy (C02), Luna review by Paul's delegation 2026-11-14
+	instancesLabelFlagBox    = "the box to tie it to. it must be the box serving it now"                                                                                        // approved copy (C03), Luna review by Paul's delegation 2026-11-14
+	instancesLabelFlagDry    = "show what would happen and change nothing"                                                                                                      // approved copy (C04), Luna review by Paul's delegation 2026-11-14
+	instancesLabelOneHost    = "name one instance host"                                                                                                                         // approved copy (C05), Luna review by Paul's delegation 2026-11-14
+	instancesLabelFlagAcctID = "account sqid, matched as a sqid only. it supersedes --account"                                                                                  // approved copy (C50), Luna review by Paul's delegation 2026-11-14
+
+	labelNotTied        = "%s is not tied to a box of fleet %s"                                                                                        // approved copy (C06), Luna review by Paul's delegation 2026-11-14
+	labelNothingToDo    = "%s is already tied to %s. nothing to do"                                                                                    // approved copy (C07), Luna review by Paul's delegation 2026-11-14
+	labelBindingSeen    = "last report from %s (%s ago)"                                                                                               // approved copy (C08), Luna review by Paul's delegation 2026-11-14
+	labelNoBinding      = "no box has reported running it since it was created"                                                                        // approved copy (C09), Luna review by Paul's delegation 2026-11-14
+	labelHubBox         = "the hub sends its requests to %s"                                                                                           // approved copy (C10), Luna review by Paul's delegation 2026-11-14
+	labelNoHubBox       = "the hub has no box for it yet"                                                                                              // approved copy (C10), Luna review by Paul's delegation 2026-11-14
+	labelAgree          = "these agree: %s looks like the box serving it"                                                                              // approved copy (C11), Luna review by Paul's delegation 2026-11-14
+	labelDisagree       = "these disagree. wait for it to settle, or open it once, then try again in about 10 minutes"                                 // approved copy (C12), Luna review by Paul's delegation 2026-11-14
+	labelNotProof       = "this is what the boxes reported, not proof of which box runs it now"                                                        // approved copy (C13), Luna review by Paul's delegation 2026-11-14
+	labelCanTake        = "%s can take it"                                                                                                             // approved copy (C14), Luna review by Paul's delegation 2026-11-14
+	labelRunToTie       = "to tie it, run:"                                                                                                            // approved copy (C48), Luna review by Paul's delegation 2026-11-14
+	labelIfWrong        = "if the report is wrong, tying it moves the instance. it stops on the serving box and starts on %s from its last saved copy" // approved copy (C15), Luna review by Paul's delegation 2026-11-14
+	labelDryRun         = "dry run. nothing changed"                                                                                                   // approved copy (C16), Luna review by Paul's delegation 2026-11-14
+	labelTied           = "tied %s to %s. the other boxes stop carrying it once they update, usually within seconds"                                   // approved copy (C17), Luna review by Paul's delegation 2026-11-14
+	labelNotOnFleet     = "%s is not on a fleet"                                                                                                       // approved copy (C19), Luna review by Paul's delegation 2026-11-14
+	labelAlreadyTied    = "%s is already tied to %s. to move it, drain that box with carlos fleets drain"                                              // approved copy (C20), Luna review by Paul's delegation 2026-11-14
+	labelCopies         = "%s runs as copies, so placement chooses its boxes"                                                                          // approved copy (C21), Luna review by Paul's delegation 2026-11-14
+	labelMoving         = "%s has a move in progress. finish it before tying it to a box"                                                              // approved copy (C22), Luna review by Paul's delegation 2026-11-14
+	labelImporting      = "%s has an import in progress. finish it before tying it to a box"                                                           // approved copy (C23), Luna review by Paul's delegation 2026-11-14
+	labelCoordinated    = "%s is being handled by %s right now. try again in a few minutes"                                                            // approved copy (C24), Luna review by Paul's delegation 2026-11-14
+	labelNotActive      = "%s is not an active box of fleet %s"                                                                                        // approved copy (C25), Luna review by Paul's delegation 2026-11-14
+	labelDraining       = "%s is draining. it cannot take an instance"                                                                                 // approved copy (C26), Luna review by Paul's delegation 2026-11-14
+	labelStale          = "%s has not reported in recently"                                                                                            // approved copy (C27), Luna review by Paul's delegation 2026-11-14
+	labelRuntime        = "%s cannot run this app's runtime yet"                                                                                       // approved copy (C28), Luna review by Paul's delegation 2026-11-14
+	labelFloor          = "%s runs %s. tying instances to boxes needs %s or later on the console and every active box of fleet %s"                     // approved copy (C29), Luna review by Paul's delegation 2026-11-14
+	labelNotServing     = "%s is not the box serving it now. only that box can be named for now"                                                       // approved copy (C30), Luna review by Paul's delegation 2026-11-14
+	labelUnmovable      = "%s cannot be tied to one box: %s"                                                                                           // approved copy (C31), Luna review by Paul's delegation 2026-11-14
+	labelSidecars       = "fleet %s has sidecars, so its instances cannot be tied to boxes yet"                                                        // approved copy (C32), Luna review by Paul's delegation 2026-11-14
+	labelCompetingWrite = "another change tied %s to %s first. nothing more changed"                                                                   // approved copy (C34), Luna review by Paul's delegation 2026-11-14
+	labelChanged        = "%s changed while it was being tied, so it was not tied. try again"                                                          // approved copy (C35), Luna review by Paul's delegation 2026-11-14
+	labelMarkFailed     = "could not record that %s holds this instance, so it was not tied. try again"                                                // approved copy (C36), Luna review by Paul's delegation 2026-11-14
+	labelReadFailed     = "could not read the instance or its fleet, so it was not tied. try again"                                                    // approved copy (C37), Luna review by Paul's delegation 2026-11-14
+	labelUnknown        = "the result is unknown: it may or may not be tied. to see which, run:"                                                       // approved copy (C38), Luna review by Paul's delegation 2026-11-14
+	labelNoEvidence     = "nothing shows which box serves it yet. open it once, then try again in about 10 minutes"                                    // approved copy (C47), Luna review by Paul's delegation 2026-11-14
+)
+
+// labelCommandLine is the command C14 and C38 hand back to run, indented on
+// a line of its own so it can be copied: C01's syntax, not copy.
+const labelCommandLine = "carlos instances label"
+
+// labelUnmovableReasons are C31's reasons, by the door's unmovable:<reason>.
+var labelUnmovableReasons = map[string]string{
+	"static":    "every box serves a static site",                            // approved copy (C31), Luna review by Paul's delegation 2026-11-14
+	"addr":      "it is served from an address the platform does not manage", // approved copy (C31), Luna review by Paul's delegation 2026-11-14
+	"always_on": "it never sleeps and keeps a local database",                // approved copy (C31), Luna review by Paul's delegation 2026-11-14
+	"unit":      "it runs as a system unit",                                  // approved copy (C31), Luna review by Paul's delegation 2026-11-14
+	"ha":        "it is a high availability instance",                        // approved copy (C31), Luna review by Paul's delegation 2026-11-14
+	"demo":      "it is a demo",                                              // approved copy (C31), Luna review by Paul's delegation 2026-11-14
+}
+
+// labelFloorConsole is C29's first blank when the door's floor_box is
+// "console": it is this console that is below the floor.
+const labelFloorConsole = "the console" // approved copy (C49), Luna review by Paul's delegation 2026-11-14
+
+// instanceLabelBinding mirrors the door's labelBinding.
+type instanceLabelBinding struct {
+	Box         string `json:"box"`
+	BoundAt     int64  `json:"bound_at"` // milliseconds
+	AfterCreate bool   `json:"after_create"`
+}
+
+// instanceLabelAnswer mirrors the door's instanceLabelAnswer
+// (internal/console/instancelabel.go), its one answer shape past the gate.
+// Applied is true only after the record write committed: a 200 is not
+// "applied".
+type instanceLabelAnswer struct {
+	Host       string                `json:"host"`
+	Fleet      string                `json:"fleet"`
+	Label      string                `json:"label"`
+	Binding    *instanceLabelBinding `json:"binding"`
+	HubBox     string                `json:"hub_box"`
+	Agree      bool                  `json:"agree"`
+	ServingBox string                `json:"serving_box"`
+	Box        string                `json:"box"`
+	Eligible   bool                  `json:"eligible"`
+	WhyNot     string                `json:"why_not"`
+	Applied    bool                  `json:"applied"`
+	// Set only on their refusals: coordinated, and floor.
+	CoordinatorBox string `json:"coordinator_box,omitempty"`
+	FloorBox       string `json:"floor_box,omitempty"` // a box label, or "console"
+	FloorRelease   string `json:"floor_release,omitempty"`
+	Floor          string `json:"floor,omitempty"`
+}
+
+// instanceLabelHTTPTimeout outlasts the door's own 30-second bound
+// (labelDoorTimeout), so the door, not this client, says when it gave up.
+const instanceLabelHTTPTimeout = 40 * time.Second
+
+// errLabelOutcomeUnknown is a write whose request was sent and whose answer
+// never came: a timeout, a lost connection, an unreadable answer, or a
+// gateway's 502 or 504. The record may or may not have changed.
+var errLabelOutcomeUnknown = errors.New("label: outcome unknown")
+
+// instanceLabel is the door's request. With box empty, or dryRun, nothing
+// is written and the door says so (dry_run true). A write that was sent and
+// got no readable answer is errLabelOutcomeUnknown; a request that never
+// left (the dial failed) is its own error.
+func (s *apiSession) instanceLabel(ctx context.Context, acct apiAcct, app, host, box string, dryRun bool) (*instanceLabelAnswer, error) {
+	clone, client := *s, *s.c
+	httpc := *s.c.httpc
+	httpc.Timeout = instanceLabelHTTPTimeout
+	client.httpc = &httpc
+	clone.c = &client
+
+	write := box != "" && !dryRun
+	in := struct {
+		Box    string `json:"box"`
+		DryRun bool   `json:"dry_run"`
+	}{box, !write}
+	status, body, err := clone.postJSON(ctx, apiPath(acct, app, "/instances/"+url.PathEscape(host)+"/label"), in)
+	switch {
+	// A gateway status decides before any body-read error: its body may
+	// be cut off, and the write may have landed either way.
+	case write && (status == http.StatusBadGateway || status == http.StatusGatewayTimeout):
+		return nil, errLabelOutcomeUnknown
+	case err != nil && write && (status == http.StatusOK || status == 0 && !labelNotSent(err)):
+		return nil, errLabelOutcomeUnknown
+	case err != nil:
+		return nil, err
+	case status != http.StatusOK:
+		return nil, apiErrorFromBody(status, body)
+	}
+	var out instanceLabelAnswer
+	if err := json.Unmarshal(body, &out); err != nil {
+		if write {
+			return nil, errLabelOutcomeUnknown
+		}
+		return nil, fmt.Errorf("instances label: unreadable response: %w", err)
+	}
+	return &out, nil
+}
+
+// labelNotSent reports whether err is a request that never reached the
+// console: the connection was never made.
+func labelNotSent(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
+}
+
+// instancesLabel asks the door and prints its answer to w. The error is the
+// line the verb exits non-zero on: a refusal's copy, C38 for an unknown
+// outcome, or the console's own refusal (owner only, not found). via is
+// the --console, --destination, --account and --account-id the operator
+// typed, as words, so the command C14 and C38 hand back reaches the same
+// console and account.
+func instancesLabel(ctx context.Context, w io.Writer, s *apiSession, acct apiAcct, app, host, box string, dryRun bool, via []string, now time.Time) error {
+	ans, err := s.instanceLabel(ctx, acct, app, host, box, dryRun)
+	if errors.Is(err, errLabelOutcomeUnknown) {
+		return labelUnknownError(app, host, via)
+	}
+	if err != nil {
+		return err
+	}
+	return renderInstanceLabel(w, app, host, box != "" && !dryRun, via, ans, now)
+}
+
+// labelUnknownError is C38 with the command that shows the outcome.
+func labelUnknownError(app, host string, via []string) error {
+	return errors.New(labelUnknown + "\n  " + labelCommand(app, host, "", via))
+}
+
+// labelCommand is `carlos instances label` for host, with the operator's
+// own console and account flags, and --box when box is set.
+func labelCommand(app, host, box string, via []string) string {
+	words := append([]string{labelCommandLine}, via...)
+	words = append(words, "--app", labelShellWord(app), labelShellWord(host))
+	if box != "" {
+		words = append(words, "--box", labelShellWord(box))
+	}
+	return strings.Join(words, " ")
+}
+
+// labelShellWord quotes s for a POSIX shell when it holds anything but the
+// characters hosts, labels, URLs and account names usually carry.
+func labelShellWord(s string) string {
+	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:/@=+-") == "" {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// labelVia is the console and account flags the operator set on fs, in a
+// fixed order, as words to repeat in a command.
+func labelVia(fs *flag.FlagSet) []string {
+	set := map[string]string{}
+	fs.Visit(func(f *flag.Flag) {
+		name := f.Name
+		if name == cliAliases["destination"] {
+			name = "destination"
+		}
+		set[name] = f.Value.String()
+	})
+	var via []string
+	for _, name := range []string{"console", "destination", "account", "account-id"} {
+		if v, ok := set[name]; ok && strings.TrimSpace(v) != "" {
+			via = append(via, "--"+name, labelShellWord(strings.TrimSpace(v)))
+		}
+	}
+	return via
+}
+
+// renderInstanceLabel prints one answer. Tied (C17) is printed only when
+// applied is true. The evidence (C06, C08-C11, C13) is printed for every
+// answer the door judged; the record refusals it answers before reading
+// the fleet carry none.
+func renderInstanceLabel(w io.Writer, app, host string, write bool, via []string, a *instanceLabelAnswer, now time.Time) error {
+	if a.Host != "" {
+		host = a.Host
+	}
+	if a.Applied {
+		fmt.Fprintf(w, labelTied+"\n", host, a.Label)
+		return nil
+	}
+	switch a.WhyNot {
+	case labelWhyLabelledFirst:
+		// A competing label won the write (C34); Label names it.
+		return fmt.Errorf(labelCompetingWrite, host, a.Label)
+	case labelWhyLabelled:
+		// The record was tied before the door read it.
+		if a.Box != "" && a.Box != a.Label {
+			return fmt.Errorf(labelAlreadyTied, host, a.Label)
+		}
+		fmt.Fprintf(w, labelNothingToDo+"\n", host, a.Label)
+		return nil
+	}
+	if a.Fleet != "" && !(labelEarlyRefusal(a.WhyNot) && !a.Agree) {
+		fmt.Fprintf(w, labelNotTied+"\n", host, a.Fleet)
+		if b := a.Binding; b != nil && b.AfterCreate {
+			age := now.Sub(time.UnixMilli(b.BoundAt))
+			if age < 0 {
+				age = 0
+			}
+			fmt.Fprintf(w, "  "+labelBindingSeen+"\n", b.Box, fmtDur(age))
+		} else {
+			fmt.Fprintln(w, "  "+labelNoBinding)
+		}
+		if a.HubBox != "" {
+			fmt.Fprintf(w, "  "+labelHubBox+"\n", a.HubBox)
+		} else {
+			fmt.Fprintln(w, "  "+labelNoHubBox)
+		}
+		if a.Agree {
+			fmt.Fprintf(w, "  "+labelAgree+"\n", a.ServingBox)
+		}
+		mutedf(w, "  "+labelNotProof+"\n")
+	}
+	if a.WhyNot != "" {
+		return errors.New(labelRefusal(host, a))
+	}
+	if write {
+		// Eligible and asked to write, yet not applied: the door's
+		// contract never answers this, so the outcome is not known.
+		return labelUnknownError(app, host, via)
+	}
+	// What it would do (C14, C15), then the command, on its own line to
+	// copy (C48), then that nothing changed (C16).
+	fmt.Fprintf(w, labelCanTake+"\n", a.Box)
+	fmt.Fprintf(w, labelIfWrong+"\n", a.Box)
+	fmt.Fprintln(w, labelRunToTie)
+	fmt.Fprintln(w, "  "+labelCommand(app, host, a.Box, via))
+	fmt.Fprintln(w, labelDryRun)
+	return nil
+}
+
+// The door's why_not codes (internal/console/instancelabel.go), mirrored.
+const (
+	labelWhyLabelled      = "labelled"
+	labelWhyLabelledFirst = "labelled_first"
+	labelWhyUnmovPfx      = "unmovable:"
+)
+
+// labelEarlyRefusal is a code the door can answer from the record alone,
+// before it reads the fleet's evidence. assigned, move and import are also
+// the writer's refusals after a judged read; those carry agree.
+func labelEarlyRefusal(code string) bool {
+	switch code {
+	case "not_fleet", labelWhyLabelled, "assigned", "move", "import", labelWhyUnmovPfx + "static":
+		return true
+	}
+	return false
+}
+
+// labelRefusal is the copy for a why_not other than labelled. A code this
+// binary does not know is named as it came.
+func labelRefusal(host string, a *instanceLabelAnswer) string {
+	switch a.WhyNot {
+	case "not_fleet":
+		return fmt.Sprintf(labelNotOnFleet, host)
+	case "assigned":
+		return fmt.Sprintf(labelCopies, host)
+	case "move":
+		return fmt.Sprintf(labelMoving, host)
+	case "import":
+		return fmt.Sprintf(labelImporting, host)
+	case "coordinated":
+		return fmt.Sprintf(labelCoordinated, host, a.CoordinatorBox)
+	case "not_active":
+		return fmt.Sprintf(labelNotActive, a.Box, a.Fleet)
+	case "draining":
+		return fmt.Sprintf(labelDraining, a.Box)
+	case "stale":
+		return fmt.Sprintf(labelStale, a.Box)
+	case "runtime":
+		return fmt.Sprintf(labelRuntime, a.Box)
+	case "floor":
+		who := a.FloorBox
+		if who == "console" {
+			who = labelFloorConsole
+		}
+		return fmt.Sprintf(labelFloor, who, a.FloorRelease, a.Floor, a.Fleet)
+	case "not_serving":
+		return fmt.Sprintf(labelNotServing, a.Box)
+	case "disagree":
+		return labelDisagree
+	case "no_evidence":
+		// The evidence block above already says which report is missing
+		// (C09 or C10's second form), so the refusal says what to do.
+		return labelNoEvidence
+	case "sidecars":
+		return fmt.Sprintf(labelSidecars, a.Fleet)
+	case "incomplete":
+		return labelReadFailed
+	case "changed":
+		return fmt.Sprintf(labelChanged, host)
+	case "mark_failed":
+		return fmt.Sprintf(labelMarkFailed, a.Box)
+	}
+	if reason, ok := strings.CutPrefix(a.WhyNot, labelWhyUnmovPfx); ok {
+		if text, ok := labelUnmovableReasons[reason]; ok {
+			reason = text
+		}
+		return fmt.Sprintf(labelUnmovable, host, reason)
+	}
+	return host + ": " + a.WhyNot
+}
+
+// runInstancesLabel is `carlos instances label <host>` (fleet record labels
+// spec §5). The host may come before, between or after the flags, as C01
+// and C14 write it. Without --box it is a dry run.
+func runInstancesLabel(args []string) {
+	fs := flag.NewFlagSet("instances label", flag.ExitOnError)
+	app := appFlag(fs, "app the instance belongs to")
+	box := fs.String("box", "", instancesLabelFlagBox)
+	dryRun := fs.Bool("dry-run", false, instancesLabelFlagDry)
+	consoleFlag := consoleOption(fs, "console to act through (default: the only logged-in one)")
+	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
+	acctIDRaw := fs.String("account-id", "", instancesLabelFlagAcctID)
+	fs.Usage = flagUsage(fs, instancesRecordsUsage)
+	words := interleavedArgs(fs, args)
+	host := ""
+	if len(words) == 1 {
+		host = strings.TrimSpace(words[0])
+	}
+	if host == "" {
+		log.Fatalf("%s\nusage: %s", instancesLabelOneHost, instancesLabelUsageLine)
+	}
+	host = strings.ToLower(host)
+	sess := requireAPISession("label", *consoleFlag)
+	printUsing(stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, instancesRecordsUsage)
+	if err := instancesLabel(context.Background(), stdout, sess, acct, app2, host, strings.TrimSpace(*box), *dryRun, labelVia(fs), time.Now()); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// interleavedArgs parses fs over args, reading flags on both sides of each
+// positional word, and returns the positional words in order. A "--" where
+// a flag would be ends the flags: every word after it is positional. The
+// terminator is found by the word's position as the scan reaches it, so a
+// value flag's own value "--" (--account --) is that flag's value (M2
+// review P2). The flags and their values are then parsed by fs, which
+// reports any error as before.
+func interleavedArgs(fs *flag.FlagSet, args []string) []string {
+	var flags, words []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			return parseInterleaved(fs, flags, append(words, args[i+1:]...))
+		case len(a) > 1 && a[0] == '-':
+			flags = append(flags, a)
+			name := strings.TrimPrefix(strings.TrimPrefix(a, "-"), "-")
+			if strings.Contains(name, "=") {
+				continue
+			}
+			if f := fs.Lookup(name); f != nil && !isBoolFlag(f) && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+		default:
+			words = append(words, a)
+		}
+	}
+	return parseInterleaved(fs, flags, words)
+}
+
+// parseInterleaved parses the flag words interleavedArgs collected and
+// answers the positional words.
+func parseInterleaved(fs *flag.FlagSet, flags, words []string) []string {
+	fs.Parse(flags)
+	return words
+}
+
+// isBoolFlag reports whether f takes no separate value, as package flag
+// decides it.
+func isBoolFlag(f *flag.Flag) bool {
+	b, ok := f.Value.(interface{ IsBoolFlag() bool })
+	return ok && b.IsBoolFlag()
 }

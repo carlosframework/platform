@@ -1699,7 +1699,7 @@ func TestFleetStopWithLostLeaseFinishesUncleanWithoutRelease(t *testing.T) {
 		t.Fatalf("the stop finished clean (%+v); want replicaClosed false", outcome)
 	}
 	logged := r.log.String()
-	if !strings.Contains(logged, "activator: ERROR: "+r.rt.Host+": its final checkpoint failed, so its lease is not released and frees at its expiry") {
+	if !strings.Contains(logged, "activator: ERROR: "+r.rt.Host+": its final checkpoint failed. its lease stays held until it expires") {
 		t.Fatalf("no ERROR naming %s:\n%s", r.rt.Host, logged)
 	}
 	if strings.Contains(logged, c44Line) {
@@ -1709,7 +1709,7 @@ func TestFleetStopWithLostLeaseFinishesUncleanWithoutRelease(t *testing.T) {
 
 // c45Text is the body of C45, the ERROR an abandoned fleet checkpoint
 // logs, whatever its prefix.
-const c45Text = "its final checkpoint failed, so its lease is not released and frees at its expiry"
+const c45Text = "its final checkpoint failed. its lease stays held until it expires"
 
 // holdCheckpointReturn holds the next fleet checkpoint's handling once its
 // CloseProven has returned (Service.checkpointReturned): returned receives

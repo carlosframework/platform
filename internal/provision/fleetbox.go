@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -76,4 +77,104 @@ func SetRecordFleetBox(ctx context.Context, s release.Store, acct, app, host str
 		return nil
 	})
 	return err
+}
+
+// The first label's refusals (fleet record labels spec §5). Each is
+// SetRecordFirstFleetBox's answer when the record it read, on any attempt,
+// is no longer one a first label may be written to.
+var (
+	// ErrFleetBoxNotFirst: the record already carries a label. The writer
+	// answers the record as read with it, so the caller can name the label
+	// that won.
+	ErrFleetBoxNotFirst = errors.New("provision: the record is already tied to a box")
+	// ErrFleetBoxAssigned: the record has a replica assignment; placement
+	// chooses its boxes.
+	ErrFleetBoxAssigned = errors.New("provision: the record has a replica assignment")
+	// ErrFleetBoxMoveInFlight: the record has a move journal (Move).
+	ErrFleetBoxMoveInFlight = errors.New("provision: the record has a move in flight")
+	// ErrFleetBoxCoordinated: an unexpired replica coordinator names a box
+	// other than the one being written.
+	ErrFleetBoxCoordinated = errors.New("provision: another box coordinates the record")
+)
+
+// FleetBoxCoordinatedError is SetRecordFirstFleetBox's ErrFleetBoxCoordinated
+// with the box the record's live coordinator named when it was refused, so
+// the caller can name it (M2 review P2). errors.Is(err,
+// ErrFleetBoxCoordinated) holds for it.
+type FleetBoxCoordinatedError struct {
+	Box string
+}
+
+func (e *FleetBoxCoordinatedError) Error() string {
+	return ErrFleetBoxCoordinated.Error() + ": " + e.Box
+}
+
+func (e *FleetBoxCoordinatedError) Unwrap() error { return ErrFleetBoxCoordinated }
+
+// firstLabelBeforeWrite, when set, runs in SetRecordFirstFleetBox's
+// mutation after the record it read passed every check and before the
+// write's CAS (tests only: an interleaving seam). Nil in production.
+var firstLabelBeforeWrite func(host string)
+
+// SetRecordFirstFleetBox writes the first label of an unlabelled
+// fleet-placed record (fleet record labels spec §5, R2): FleetBox is label,
+// FleetBoxAt is at (RFC 3339 nanoseconds, UTC) and FleetBoxMoved is true,
+// so the named box restores the record's last saved copy and never starts
+// it empty. It shares updateRecord, which keeps the protected-field checks,
+// and every check below runs inside each attempt, CAS retries included, so
+// a retry is judged against the record the retry read. It refuses, writing
+// nothing, unless:
+//
+//   - label is a valid box label;
+//   - the record is not retired, and its Region and CreatedAt equal want's,
+//     and want.Label is "" (otherwise ErrFleetBoxMoved);
+//   - FleetBox is "" (ErrFleetBoxNotFirst, answered with the record read,
+//     whose FleetBox names the label that won);
+//   - ReplicaAssignment is nil (ErrFleetBoxAssigned);
+//   - Move is nil (ErrFleetBoxMoveInFlight);
+//   - the seed does not block a move (ErrFleetBoxImportInFlight, wrapping a
+//     *SeedMoveError);
+//   - no unexpired Coordinator names another box (ErrFleetBoxCoordinated,
+//     as a *FleetBoxCoordinatedError naming that box). A coordinator with
+//     no expiry counts as unexpired.
+//
+// It answers the record as written.
+func SetRecordFirstFleetBox(ctx context.Context, s release.Store, acct, app, host string, want FleetBoxExpect, label string, at time.Time) (*Record, error) {
+	var current *Record
+	rec, err := updateRecord(ctx, s, acct, app, host, func(rec *Record) error {
+		if !registry.ValidTunnelName(label) {
+			return fmt.Errorf("provision: invalid box label %q", label)
+		}
+		if rec.Retired || want.Label != "" || rec.Region != want.Region || !rec.CreatedAt.Equal(want.CreatedAt) {
+			return ErrFleetBoxMoved
+		}
+		if rec.FleetBox != "" {
+			c := *rec
+			current = &c
+			return ErrFleetBoxNotFirst
+		}
+		if rec.ReplicaAssignment != nil {
+			return ErrFleetBoxAssigned
+		}
+		if rec.Move != nil {
+			return ErrFleetBoxMoveInFlight
+		}
+		if b := rec.Seed.MoveBlock(); b != "" {
+			return fmt.Errorf("%w: %w", ErrFleetBoxImportInFlight, &SeedMoveError{Block: b})
+		}
+		if c := rec.Coordinator; c != nil && c.Box != label && (c.ExpiresAt.IsZero() || time.Now().Before(c.ExpiresAt)) {
+			return &FleetBoxCoordinatedError{Box: c.Box}
+		}
+		rec.FleetBox = label
+		rec.FleetBoxAt = at.UTC().Format(time.RFC3339Nano)
+		rec.FleetBoxMoved = true
+		if firstLabelBeforeWrite != nil {
+			firstLabelBeforeWrite(host)
+		}
+		return nil
+	})
+	if errors.Is(err, ErrFleetBoxNotFirst) {
+		return current, err
+	}
+	return rec, err
 }

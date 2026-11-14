@@ -132,6 +132,7 @@ instances enable	customer	-	-	-	-	-
 instances import	customer	-	-	-	-	-
 instances import abort	customer	-	-	-	-	-
 instances import commit	customer	-	-	-	-	-
+instances label	customer	-	-	-	-	-
 instances list	customer	-	-	-	-	-
 instances retry	customer	-	-	-	-	-
 instances set	customer	-	-	-	-	-

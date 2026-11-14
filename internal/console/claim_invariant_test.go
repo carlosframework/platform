@@ -134,6 +134,9 @@ var claimUnsupported = map[string]string{
 		"the publish and unpublish doors refuse after linkRoute's gate and before they read or write any app",
 	claimFleetDrainUnsupportedMsg: "a drain relabels the box's instance records (managed fleets 1b, rule 5), which no claim operation gates; " +
 		"the drain door refuses after its caller gates and the box lookup, before it reads the fleet's records or writes anything",
+	claimInstanceLabelUnsupportedMsg: "a first fleet label rewrites the instance record and marks the box (fleet record labels spec §5), " +
+		"and no claim operation gates either write; the label door refuses after its owner, app and linked-app gates " +
+		"and before it reads the record or writes anything",
 	seedClaimConsoleRefusal().Msg: "seeded instances need nested boxes, and the claim-armed path waits for #250 (seeded-instances spec §3.4); " +
 		"every import door refuses before it reads the record, and the legacy route assignment before it reads anything",
 }

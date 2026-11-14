@@ -21,10 +21,12 @@ import (
 
 const (
 	copiesStopping = "copies are still stopping on other boxes. wait for that to finish before selecting a release with a local database"
-	// copiesUnlabelledGrowth (#1008, draft for copy review): host, fleet.
-	copiesUnlabelledGrowth = "%s runs a release without a local database and is not tied to a box of fleet %s, so a second active box would stop it. move it to a release with a local database before adding a box"
-	// copiesUnlabelled (#1008, draft for copy review): host, fleet.
-	copiesUnlabelled = "%s is not tied to one box of fleet %s, and that fleet has more than one box. a release without a local database needs that first, so keep this app on a release with a local database for now"
+	// copiesUnlabelledGrowth (#1008): host, fleet. It points at carlos
+	// instances label (fleet record labels C40), replacing SR-4-C96.
+	copiesUnlabelledGrowth = "%s is not tied to a box of fleet %s, so a second box would stop it. tie it first with carlos instances label, then add the box" // approved copy (C40), Luna review by Paul's delegation 2026-11-14
+	// copiesUnlabelled (#1008): host, fleet. It points at carlos instances
+	// label (fleet record labels C41), replacing SR-4-C95.
+	copiesUnlabelled = "%s is not tied to one box of fleet %s, and that fleet has more than one box. tie it first with carlos instances label, then try again" // approved copy (C41), Luna review by Paul's delegation 2026-11-14
 	copiesBounds     = "copies must be a whole number of at least 1"
 	copiesCapacity   = "%d copies need %d eligible boxes. this fleet has %d"
 	copiesRelease    = "more than one copy requires a stateless, always-on release. set --copies 1 before selecting this release"

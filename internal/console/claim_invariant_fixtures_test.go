@@ -1995,6 +1995,16 @@ var claimFixtures = map[string]claimFixture{
 			return ""
 		},
 	}},
+	// The owner's label door (fleet record labels spec §5) refuses on a
+	// host-claim console with C33, after its owner, app and linked-app
+	// gates and before it reads the record or writes anything.
+	"route POST /api/cli/apps/{account}/{app}/instances/{host}/label": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		setup:  claimWorldInstance,
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/acme.go.tito.io/label", `{"box":"box-1"}`),
+		status: http.StatusConflict,
+		msg:    claimInstanceLabelUnsupportedMsg,
+	}},
 	"route POST /api/cli/apps/{account}/{app}/instances/{host}/updates/install": {door: &claimDoor{
 		apps:  claimRefs("bab/titogo"),
 		setup: claimWorldInstance,

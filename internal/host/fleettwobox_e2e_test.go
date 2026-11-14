@@ -169,12 +169,13 @@ func newFleetWorld(t *testing.T, opts fleetOpts) *fleetWorld {
 	t.Helper()
 	ctx := context.Background()
 	if opts.rel == "" {
-		opts.rel = release.FleetBoxLabelFloor
+		opts.rel = release.FleetRecordLabelFloor
 	}
 	t.Setenv("CARLOS_HOST_CLAIM", "")
-	// The console runs the label floor (gate d).
+	// The console runs the record label floor, so a create on the two-box
+	// fleet is labelled (fleet record labels D1).
 	prevBuild := version.Build
-	version.Build = release.FleetBoxLabelFloor
+	version.Build = release.FleetRecordLabelFloor
 	t.Cleanup(func() { version.Build = prevBuild })
 
 	// The fleet's data bucket over the S3 wire protocol, on loopback.
@@ -540,9 +541,10 @@ func (b *fleetBox) setAside(host string) []string {
 	return out
 }
 
-// heartbeat writes the box's heartbeat composed at at, at the label floor.
+// heartbeat writes the box's heartbeat composed at at, at the record label
+// floor.
 func (b *fleetBox) heartbeat(at time.Time) status.Box {
-	return b.heartbeatRel(at, release.FleetBoxLabelFloor)
+	return b.heartbeatRel(at, release.FleetRecordLabelFloor)
 }
 
 // heartbeatRel is statusTick's composition with a chosen time and
@@ -628,6 +630,23 @@ func (w *fleetWorld) mustDo(method, path, body string, want int) string {
 func (w *fleetWorld) create(host string) provision.Record {
 	w.t.Helper()
 	w.mustDo(http.MethodPost, "/api/cli/apps/"+w.acct+"/shop/instances", `{"host":"`+host+`"}`, http.StatusCreated)
+	return w.record(host)
+}
+
+// legacyRecord writes shop's record of host straight to the bucket,
+// unlabelled, as a console before fleet record labels D1 created it on a
+// fleet whose label gate was closed. A create through the door on a
+// two-box fleet is now labelled or refused, so such a record predates it.
+func (w *fleetWorld) legacyRecord(host string) provision.Record {
+	w.t.Helper()
+	rec := provision.Record{Schema: 1, Host: host, Slug: strings.TrimSuffix(host, ".example.com"), App: "shop",
+		Account: w.acct, Region: "fleet/" + fleetName, Channel: "edge", CreatedAt: time.Now().UTC(), CreatedBy: fleetAddr}
+	if err := provision.EnsureAssetGen(&rec); err != nil {
+		w.t.Fatal(err)
+	}
+	if err := provision.CreateRecord(context.Background(), w.store, rec); err != nil {
+		w.t.Fatal(err)
+	}
 	return w.record(host)
 }
 
@@ -899,16 +918,17 @@ func TestTwoBoxFleetEndToEnd_Real(t *testing.T) {
 
 // TestTwoBoxFleetEndToEnd_RealNoAutomaticFirstLabel is step 5: a fleet
 // whose instances were created and served unlabelled (its boxes below the
-// label floor) stays unlabelled once every box is on the floor. The relabel
+// label floor, before D1 refused such creates) stays unlabelled once every
+// box is on the floor. The relabel
 // worker never writes a first label (fleet record labels spec §6 D2), even
 // though each record has a binding its serving box wrote; both boxes keep
 // minting both records, as on main.
 func TestTwoBoxFleetEndToEnd_RealNoAutomaticFirstLabel(t *testing.T) {
 	w := newFleetWorld(t, fleetOpts{rel: "v0.32.9"})
 	pi1, pi2 := w.pi1, w.pi2
-	w.create(fleetA)
+	w.legacyRecord(fleetA)
 	w.wantRecord(fleetA, "", false)
-	w.create(fleetB)
+	w.legacyRecord(fleetB)
 	w.wantRecord(fleetB, "", false)
 
 	// Unlabelled, as on main: both boxes mint both, the lease picks the

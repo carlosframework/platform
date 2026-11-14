@@ -161,6 +161,19 @@ func TestFleetBoxLabelFloorIsPinned(t *testing.T) {
 	}
 }
 
+func TestFleetRecordLabelFloorIsPinned(t *testing.T) {
+	v, ok := ParseReleaseVersion(FleetRecordLabelFloor)
+	if !ok || v != (SemVer{Major: 0, Minor: 35, Patch: 4}) {
+		t.Fatalf("FleetRecordLabelFloor = %q, want v0.35.4", FleetRecordLabelFloor)
+	}
+	for _, below := range []string{FleetBoxLabelFloor, StatelessRuntimeFloor} {
+		b, _ := ParseReleaseVersion(below)
+		if v.Compare(b) <= 0 {
+			t.Fatalf("FleetRecordLabelFloor %s is not above %s", FleetRecordLabelFloor, below)
+		}
+	}
+}
+
 // RootfsFloorAllows is the box-side rule by version alone (Task 15 round
 // 3): a box below the floor, or whose own version does not parse, installs
 // anything; one at or above it only a parseable candidate at or above it.

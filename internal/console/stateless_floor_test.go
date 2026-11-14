@@ -259,21 +259,23 @@ func TestStatelessRuntimeFloorBrowserAndPending(t *testing.T) {
 	}
 }
 
+// On a two-box fleet a box below the record label floor, which is above
+// the stateless runtime floor, refuses the create first (D1, C39): only a
+// fleet whose every box is at the record floor takes it, labelled.
 func TestStatelessRuntimeFloorCreateFleet(t *testing.T) {
-	for _, version := range []string{"v0.33.9", "v0.34.0"} {
+	for _, version := range []string{"v0.33.9", "v0.34.0", release.FleetRecordLabelFloor} {
 		t.Run(version, func(t *testing.T) {
 			fx, token, _ := fleetBoxWorld(t, "stateless-create", "pi-1", "pi-2")
 			shipStatelessFloorRelease(t, fx, "shop", "v1")
 			seedChannel(t, fx, "shop", "stable", "v1")
 			statelessFloorPointer(t, fx, "stable", "v0.34.0")
 			piBeat(t, fx, "pi-1", true, time.Now(), version)
-			piBeat(t, fx, "pi-2", true, time.Now(), "v0.34.0")
 			code, out := postJSON(t, instancesURL(fx, "bab", "shop"), map[string]any{"host": "new.example.com", "channel": "stable"}, token)
-			if version == "v0.33.9" {
-				if code != http.StatusConflict || out["error"] != statelessFloorWant {
+			if version != release.FleetRecordLabelFloor {
+				if code != http.StatusServiceUnavailable || out["error"] != fleetCreateC39 {
 					t.Fatalf("%d %v", code, out)
 				}
-			} else if code != http.StatusCreated {
+			} else if code != http.StatusCreated || out["fleet_box"] != "pi-1" {
 				t.Fatalf("%d %v", code, out)
 			}
 		})

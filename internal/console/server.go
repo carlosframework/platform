@@ -1087,6 +1087,16 @@ type Server struct {
 	// detachBeforeLock, when set, runs in both detach doors just before
 	// they take the fleet's lock (tests only: an interleaving seam).
 	detachBeforeLock func(fleet, label string)
+	// labelAfterRead and labelBeforeMark, when set, run in the owner's
+	// label door (instancelabel.go): the first after its judged record read,
+	// before it takes the fleet's lock, the second after every check passed
+	// and before MarkFleetBoxLabelled (tests only: interleaving seams).
+	labelAfterRead  func(host string)
+	labelBeforeMark func(host string)
+	// createBeforeMark, when set, runs in the create door's fleet label
+	// (D1, fleetCreateLabel) after every check passed and before
+	// MarkFleetBoxLabelled (tests only: an interleaving seam).
+	createBeforeMark func(host string)
 	// consoleBuild, when set, is the release this console reports to the
 	// fleet label gate instead of version.Build (tests only).
 	consoleBuild string

@@ -1,0 +1,573 @@
+[
+  {
+    "id": "C01",
+    "section": "Help and usage",
+    "label": "Usage line",
+    "text": "carlos instances label --app <a> <host> [--box <b>] [--dry-run]",
+    "context": "The one-line synopsis of the command. It shows in the list of instance commands and under any mistake in how the command was typed.",
+    "notes": "<a> is the app name, <host> the instance's hostname, <b> a box label. Command syntax: only the words in angle brackets are copy",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C02",
+    "section": "Help and usage",
+    "label": "What the command does",
+    "text": "label ties an instance on a fleet to the box serving it now. without --box, or with --dry-run, it only shows what it found and changes nothing",
+    "context": "The paragraph about this command in the help for carlos instances. It has to say what tying does and that the default run is safe.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C03",
+    "section": "Help and usage",
+    "label": "Help for --box",
+    "text": "the box to tie it to. it must be the box serving it now",
+    "context": "Shown next to the --box flag in the command's flag list.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C04",
+    "section": "Help and usage",
+    "label": "Help for --dry-run",
+    "text": "show what would happen and change nothing",
+    "context": "Shown next to the --dry-run flag in the command's flag list.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C50",
+    "section": "Help and usage",
+    "label": "Help for --account-id",
+    "text": "account sqid, matched as a sqid only. it supersedes --account",
+    "context": "Shown next to the --account-id flag in this command's flag list. Other commands still say this with capitals and a dash, so this is this command's own wording.",
+    "notes": "New key from the UX pass: this help was rewritten in an earlier review round and had no key",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C05",
+    "section": "Help and usage",
+    "label": "No host, or more than one",
+    "text": "name one instance host",
+    "context": "Printed when the command is run with no instance hostname, or with two. The usage line follows it on the next line. Nothing is sent to the console.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C06",
+    "section": "Dry run: what it found",
+    "label": "First line: the state",
+    "text": "%s is not tied to a box of fleet %s",
+    "context": "The first line of the answer, for an instance that is not tied yet. Everything after it explains what the platform knows and what it would do.",
+    "notes": "first %s: the instance hostname (shop.example.com). second %s: the fleet name",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C08",
+    "section": "Dry run: what it found",
+    "label": "Evidence: the last binding",
+    "text": "last report from %s (%s ago)",
+    "context": "Indented under the first line. Names the box that last reported running the instance, and how long ago.",
+    "notes": "first %s: a box label (box-1). second %s: a duration such as 3m05s",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C09",
+    "section": "Dry run: what it found",
+    "label": "Evidence: no binding",
+    "text": "no box has reported running it since it was created",
+    "context": "Indented under the first line, in place of the last binding, when no box has reported running the instance since it was created.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C10",
+    "section": "Dry run: what it found",
+    "label": "Evidence: where the hub sends requests",
+    "text": "the hub sends its requests to %s",
+    "context": "Indented, the second piece of evidence: the box the fleet's hub sends the instance's requests to.",
+    "notes": "%s: a box label",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C10.none",
+    "section": "Dry run: what it found",
+    "label": "Evidence: the hub has no box",
+    "text": "the hub has no box for it yet",
+    "context": "Indented, in place of the line above, when the hub has not yet picked a box for the instance.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C11",
+    "section": "Dry run: what it found",
+    "label": "Evidence: they agree",
+    "text": "these agree: %s looks like the box serving it",
+    "context": "Indented, shown only when both pieces of evidence name the same box.",
+    "notes": "%s: a box label",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C13",
+    "section": "Dry run: what it found",
+    "label": "What the evidence is not",
+    "text": "this is what the boxes reported, not proof of which box runs it now",
+    "context": "The last indented line of the evidence, shown dimmed. It warns that the boxes' own reports are evidence, not proof.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C14",
+    "section": "Dry run: the answer",
+    "label": "The box can take it",
+    "text": "%s can take it",
+    "context": "Follows the evidence when the box it names is allowed to take the instance. The next lines say what tying does if the evidence is wrong, then give the command.",
+    "notes": "%s: a box label. Changed in the UX pass: the command moved to its own line (C48)",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C15",
+    "section": "Dry run: the answer",
+    "label": "If the report is wrong",
+    "text": "if the report is wrong, tying it moves the instance. it stops on the serving box and starts on %s from its last saved copy",
+    "context": "Directly under the line above, before the command. It tells the owner the worst case of tying on wrong evidence.",
+    "notes": "%s: a box label",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C48",
+    "section": "Dry run: the answer",
+    "label": "Lead-in to the command",
+    "text": "to tie it, run:",
+    "context": "Introduces the command to run, which follows on its own indented line so it can be copied: carlos instances label --app shop shop.example.com --box box-1, with the --console and --account the person typed.",
+    "notes": "New key from the UX pass",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C16",
+    "section": "Dry run: the answer",
+    "label": "Nothing changed",
+    "text": "dry run. nothing changed",
+    "context": "The last line of every dry run that is not refused.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C17",
+    "section": "Tying it",
+    "label": "Tied",
+    "text": "tied %s to %s. the other boxes stop carrying it once they update, usually within seconds",
+    "context": "The whole answer when the instance was tied. It is printed only once the change is saved.",
+    "notes": "first %s: the instance hostname. second %s: a box label",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C07",
+    "section": "Tying it",
+    "label": "Already tied, nothing to do",
+    "text": "%s is already tied to %s. nothing to do",
+    "context": "Shown, as a success, when the instance is already tied to the box asked about, or no box was named. It is what a person sees when they check again after an unknown result.",
+    "notes": "first %s: the instance hostname. second %s: a box label",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C19",
+    "section": "Refusals: the instance",
+    "label": "Not on a fleet",
+    "text": "%s is not on a fleet",
+    "context": "The command was run for an instance that does not run on a fleet. Tying only applies to fleets.",
+    "notes": "%s: the instance hostname",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C20",
+    "section": "Refusals: the instance",
+    "label": "Tied to another box",
+    "text": "%s is already tied to %s. to move it, drain that box with carlos fleets drain",
+    "context": "The instance is already tied to a different box from the one named. This command does not move instances.",
+    "notes": "first %s: the instance hostname. second %s: the box it is tied to",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C21",
+    "section": "Refusals: the instance",
+    "label": "Runs as copies",
+    "text": "%s runs as copies, so placement chooses its boxes",
+    "context": "The instance runs as several copies, and the platform places those itself.",
+    "notes": "%s: the instance hostname",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C22",
+    "section": "Refusals: the instance",
+    "label": "Move in progress",
+    "text": "%s has a move in progress. finish it before tying it to a box",
+    "context": "The instance is being moved between regions or boxes.",
+    "notes": "%s: the instance hostname",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C23",
+    "section": "Refusals: the instance",
+    "label": "Import in progress",
+    "text": "%s has an import in progress. finish it before tying it to a box",
+    "context": "The instance is being imported.",
+    "notes": "%s: the instance hostname",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C24",
+    "section": "Refusals: the instance",
+    "label": "Coordinated right now",
+    "text": "%s is being handled by %s right now. try again in a few minutes",
+    "context": "Another box is coordinating the instance at this moment, for example while it switches releases.",
+    "notes": "first %s: the instance hostname. second %s: the coordinating box's label",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C31",
+    "section": "Refusals: the instance",
+    "label": "Cannot be tied to one box",
+    "text": "%s cannot be tied to one box: %s",
+    "context": "The instance is a kind the platform cannot place on one box. One of the reasons below completes the line.",
+    "notes": "first %s: the instance hostname. second %s: one of the six reasons that follow. The console keeps the same reasons for C42 (C46) and a test holds them to the same words",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C31.static",
+    "section": "Refusals: the instance",
+    "label": "Reason: static site",
+    "text": "every box serves a static site",
+    "context": "Completes C31 for a static site, which every box serves. Create on a fleet never refuses a static site, so C42 does not use it.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C31.addr",
+    "section": "Refusals: the instance",
+    "label": "Reason: outside address",
+    "text": "it is served from an address the platform does not manage",
+    "context": "Completes C31 (and C42) for an instance served from an address the platform does not run.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C31.always_on",
+    "section": "Refusals: the instance",
+    "label": "Reason: never sleeps, local database",
+    "text": "it never sleeps and keeps a local database",
+    "context": "Completes C31 (and C42) for an instance that never sleeps and keeps its database on its box.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C31.unit",
+    "section": "Refusals: the instance",
+    "label": "Reason: system unit",
+    "text": "it runs as a system unit",
+    "context": "Completes C31 (and C42) for an instance run as a system unit.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C31.ha",
+    "section": "Refusals: the instance",
+    "label": "Reason: high availability",
+    "text": "it is a high availability instance",
+    "context": "Completes C31 (and C42) for a high availability instance.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C31.demo",
+    "section": "Refusals: the instance",
+    "label": "Reason: demo",
+    "text": "it is a demo",
+    "context": "Completes C31 (and C42) for a demo instance.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C12",
+    "section": "Refusals: the evidence",
+    "label": "The reports disagree",
+    "text": "these disagree. wait for it to settle, or open it once, then try again in about 10 minutes",
+    "context": "Printed under the evidence when the two reports name different boxes. Nothing is tied.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C47",
+    "section": "Refusals: the evidence",
+    "label": "A report is missing",
+    "text": "nothing shows which box serves it yet. open it once, then try again in about 10 minutes",
+    "context": "Printed under the evidence when one of the two reports is missing. The evidence above already says which one, so this line says what to do.",
+    "notes": "New key from the UX pass: it replaces repeating C09 or C10's second form",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C30",
+    "section": "Refusals: the evidence",
+    "label": "Not the serving box",
+    "text": "%s is not the box serving it now. only that box can be named for now",
+    "context": "The --box named a box the evidence does not point to. For now only the serving box can be named.",
+    "notes": "%s: the box label that was named",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C25",
+    "section": "Refusals: the box",
+    "label": "Not an active box",
+    "text": "%s is not an active box of fleet %s",
+    "context": "The named box is not an active member of the fleet.",
+    "notes": "first %s: a box label. second %s: the fleet name",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C26",
+    "section": "Refusals: the box",
+    "label": "Draining",
+    "text": "%s is draining. it cannot take an instance",
+    "context": "The named box is being emptied.",
+    "notes": "%s: a box label",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C27",
+    "section": "Refusals: the box",
+    "label": "Not reported in",
+    "text": "%s has not reported in recently",
+    "context": "The named box has not checked in with the console recently.",
+    "notes": "%s: a box label",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C28",
+    "section": "Refusals: the box",
+    "label": "Cannot run the runtime",
+    "text": "%s cannot run this app's runtime yet",
+    "context": "The named box cannot run the kind of release this app ships.",
+    "notes": "%s: a box label",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C29",
+    "section": "Refusals: the box",
+    "label": "Below the release floor",
+    "text": "%s runs %s. tying instances to boxes needs %s or later on the console and every active box of fleet %s",
+    "context": "A box, or the console itself, runs a release too old for tying. The line names which one, so the owner knows what to update.",
+    "notes": "first %s: a box label, or C49 (the console). second %s: its release, such as v0.34.0, or unknown. third %s: the release needed. fourth %s: the fleet name. Changed in the UX pass",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C49",
+    "section": "Refusals: the box",
+    "label": "The console, as C29's subject",
+    "text": "the console",
+    "context": "Fills C29's first blank when the console, not a box, is the one below the floor: the console runs v0.34.0. tying instances to boxes needs ...",
+    "notes": "New key: added with the floor answer, before this pass, under C29's marker",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C32",
+    "section": "Refusals: the fleet and the console",
+    "label": "Fleet has sidecars",
+    "text": "fleet %s has sidecars, so its instances cannot be tied to boxes yet",
+    "context": "The fleet runs sidecars, which this first version does not handle.",
+    "notes": "%s: the fleet name",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C18",
+    "section": "Refusals: the fleet and the console",
+    "label": "Owners only",
+    "text": "tie an instance to a box",
+    "context": "Completes the console's shared owner-only refusal, so a member who is not an owner reads: only an account owner can tie an instance to a box.",
+    "notes": "Only these words are new. The start, only an account owner can, is shared",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C33",
+    "section": "Refusals: the fleet and the console",
+    "label": "Not on this console",
+    "text": "tying instances to boxes is not available on this console",
+    "context": "Shown on consoles that run their own box-claim protocol, where tying is switched off.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C34",
+    "section": "When the change does not go through",
+    "label": "Another change won",
+    "text": "another change tied %s to %s first. nothing more changed",
+    "context": "Two people or processes tied the instance at the same moment, and the other one landed first.",
+    "notes": "first %s: the instance hostname. second %s: a box label",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C35",
+    "section": "When the change does not go through",
+    "label": "It changed underneath",
+    "text": "%s changed while it was being tied, so it was not tied. try again",
+    "context": "The instance changed between the console's check and its write.",
+    "notes": "%s: the instance hostname",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C36",
+    "section": "When the change does not go through",
+    "label": "Could not mark the box",
+    "text": "could not record that %s holds this instance, so it was not tied. try again",
+    "context": "The console could not record the box as holding tied instances, so it stopped before tying.",
+    "notes": "%s: a box label",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C37",
+    "section": "When the change does not go through",
+    "label": "Could not read",
+    "text": "could not read the instance or its fleet, so it was not tied. try again",
+    "context": "The console could not read what it needs to judge the request. The console sends the same words.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C38",
+    "section": "When the change does not go through",
+    "label": "Result unknown",
+    "text": "the result is unknown: it may or may not be tied. to see which, run:",
+    "context": "The request to tie was sent but no clear answer came back: the console timed out, the connection dropped, a gateway failed, or the save failed in a way that does not say whether it landed. The command to check follows on its own indented line, with the person's own --console and --account.",
+    "notes": "Changed in the UX pass: the old wording, the console did not answer in time, was wrong when the save failed at once",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C38.door",
+    "section": "When the change does not go through",
+    "label": "Result unknown, from the console",
+    "text": "the result is unknown: it may or may not be tied. to see which, run carlos instances label --app %s %s",
+    "context": "The console's own answer when the save fails without saying whether it landed. The carlos command prints C38 instead; this one reaches other clients of the console.",
+    "notes": "first %s: the app name. second %s: the instance hostname",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C39",
+    "section": "Creating and growing on fleets",
+    "label": "No box can take a new instance",
+    "text": "no box of fleet %s can take a new instance right now. try again in a minute",
+    "context": "Refuses creating an instance on a fleet with more than one box, when no box can take it now (an old release, sidecars, an incomplete view). The instance is not created.",
+    "notes": "%s: the fleet name",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C42",
+    "section": "Creating and growing on fleets",
+    "label": "Cannot run on a multi-box fleet",
+    "text": "%s cannot run on a fleet with more than one box: %s",
+    "context": "Refuses creating an instance the platform can never place on one box, on a fleet with more than one box.",
+    "notes": "first %s: the instance hostname. second %s: one of C31's reasons (not the static one)",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C41",
+    "section": "Creating and growing on fleets",
+    "label": "Tie it first, then try again",
+    "text": "%s is not tied to one box of fleet %s, and that fleet has more than one box. tie it first with carlos instances label, then try again",
+    "context": "Refuses shipping a release without a local database, or more than one copy, for an app with an untied instance on a multi-box fleet.",
+    "notes": "first %s: the instance hostname. second %s: the fleet name. Replaces SR-5-C01, approved 2026-11-14, so it can point at the new command",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C40",
+    "section": "Creating and growing on fleets",
+    "label": "Tie it first, then add the box",
+    "text": "%s is not tied to a box of fleet %s, so a second box would stop it. tie it first with carlos instances label, then add the box",
+    "context": "Refuses adding or reactivating a box on a fleet where an untied instance runs a release without a local database.",
+    "notes": "first %s: the instance hostname. second %s: the fleet name. Replaces SR-5-C02, approved 2026-11-14, so it can point at the new command",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C43",
+    "section": "Box logs",
+    "label": "Refusing to start empty",
+    "text": "refusing to start %s empty: it was tied to this box and there is no saved copy to restore. set-aside copies: %s",
+    "context": "A line in a box's log when it will not start a tied instance with no data, because nothing saved can be restored. An operator reads it to recover.",
+    "notes": "first %s: the instance hostname. second %s: the set-aside copies on this box, newest first, or none",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C44",
+    "section": "Box logs",
+    "label": "Keeping the lease",
+    "text": "final checkpoint for %s failed. keeping its lease until the checkpoint succeeds",
+    "context": "A line in a box's log when an instance stopped but its last save failed, so the box keeps the right to run it.",
+    "notes": "%s: the instance hostname. The log adds the prefix activator: ",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "C45",
+    "section": "Box logs",
+    "label": "Lease left to expire",
+    "text": "%s%s: its final checkpoint failed. its lease stays held until it expires",
+    "context": "An error line in a box's log, often at shutdown, when an instance's last save failed and its lease is left to run out.",
+    "notes": "first %s: shutdown: or nothing. second %s: the instance hostname. The log adds activator: ERROR: before it",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "docs.cli.label.intro",
+    "section": "Docs: carlos instances label",
+    "label": "What it does",
+    "text": "Ties an instance on a fleet to the box serving it now. An instance that is not tied to a box is carried by every box of its fleet. That is fine while the fleet has one box. With more than one, the platform will not add a box, run more than one copy, or switch it to a release without a local database until the instance is tied to one box.",
+    "context": "The first paragraph under the command's heading on the CLI reference page. It says what tying is and why a multi-box fleet needs it.",
+    "status": "approved (Paul, copy review juppsfjm5cvfaxuvaa7kw2xk6m, 2026-11-14, no edits)"
+  },
+  {
+    "id": "docs.cli.label.when",
+    "section": "Docs: carlos instances label",
+    "label": "When to use it",
+    "text": "Use it when a refusal tells you to tie an instance first, or before you add a second box to a fleet that already runs instances. New process instances on a fleet with more than one box are tied when they are created. Older process instances are the ones that need it.",
+    "context": "Second paragraph: when an operator reaches for the command.",
+    "status": "approved (Paul, copy review juppsfjm5cvfaxuvaa7kw2xk6m, 2026-11-14, no edits)"
+  },
+  {
+    "id": "docs.cli.label.dryrun",
+    "section": "Docs: carlos instances label",
+    "label": "The dry run",
+    "text": "Run it without `--box` first. This is a dry run and changes nothing. It shows two reports: the box that last reported running the instance, and the box the hub sends its requests to. When they agree, it names that box and gives you the command that ties it.",
+    "context": "Third paragraph: what the safe first run shows.",
+    "status": "approved (Paul, copy review juppsfjm5cvfaxuvaa7kw2xk6m, 2026-11-14, no edits)"
+  },
+  {
+    "id": "docs.cli.label.dryrun-command",
+    "section": "Docs: carlos instances label",
+    "label": "Example: the dry-run command",
+    "text": "```sh\ncarlos instances label --app shop shop.example.com\n```",
+    "context": "A code block with the command to type.",
+    "notes": "Neutral example names: shop, shop.example.com, box-1, fleet main",
+    "status": "approved (Paul, copy review juppsfjm5cvfaxuvaa7kw2xk6m, 2026-11-14, no edits)"
+  },
+  {
+    "id": "docs.cli.label.dryrun-output",
+    "section": "Docs: carlos instances label",
+    "label": "Example: dry-run output",
+    "text": "```text\nshop.example.com is not tied to a box of fleet pi\n  last report from box-1 (3m05s ago)\n  the hub sends its requests to box-1\n  these agree: box-1 looks like the box serving it\n  this is what the boxes reported, not proof of which box runs it now\nbox-1 can take it\nif the report is wrong, tying it moves the instance. it stops on the serving box and starts on box-1 from its last saved copy\nto tie it, run:\n  carlos instances label --app shop shop.example.com --box box-1\ndry run. nothing changed\n```",
+    "context": "A code block with what the command prints. It must match the command's own lines (C06 to C16), so edit those keys rather than this block.",
+    "notes": "Neutral example names: shop, shop.example.com, box-1, fleet pi (Luna's review moved the fleet from main to pi)",
+    "status": "approved (Paul, copy review juppsfjm5cvfaxuvaa7kw2xk6m, 2026-11-14, no edits)"
+  },
+  {
+    "id": "docs.cli.label.notproof",
+    "section": "Docs: carlos instances label",
+    "label": "Not proof",
+    "text": "The reports are not proof. If they are wrong, tying the instance moves it. It stops on the serving box and starts on the box you named from its last saved copy.",
+    "context": "The paragraph after the example: what happens if the evidence is wrong.",
+    "status": "approved (Paul, copy review juppsfjm5cvfaxuvaa7kw2xk6m, 2026-11-14, no edits)"
+  },
+  {
+    "id": "docs.cli.label.serving-box",
+    "section": "Docs: carlos instances label",
+    "label": "Only the serving box",
+    "text": "You can only tie an instance to the box serving it now. Naming any other box is refused. To move an instance off a box, drain that box with `carlos fleets drain`. If the two reports disagree, or one is missing, wait for the instance to settle, or open it once, then try again in about 10 minutes.",
+    "context": "Says the command only ties to the serving box, how to move an instance instead, and what to do when the reports disagree.",
+    "status": "approved (Paul, copy review juppsfjm5cvfaxuvaa7kw2xk6m, 2026-11-14, no edits)"
+  },
+  {
+    "id": "docs.cli.label.tie",
+    "section": "Docs: carlos instances label",
+    "label": "Tying it",
+    "text": "To tie it, run the command the dry run gave you. Only an account owner can tie an instance to a box. The other boxes stop carrying it once they update, usually within seconds. If the command cannot tell whether the change landed, run it again without `--box` to see.",
+    "context": "The paragraph about the real run: who may run it, how soon it takes effect, and what to do when the outcome is unknown.",
+    "status": "approved (Paul, copy review juppsfjm5cvfaxuvaa7kw2xk6m, 2026-11-14, no edits)"
+  },
+  {
+    "id": "docs.cli.label.tie-command",
+    "section": "Docs: carlos instances label",
+    "label": "Example: the command that ties",
+    "text": "```sh\ncarlos instances label --app shop shop.example.com --box box-1\n```",
+    "context": "A code block with the command to type.",
+    "notes": "Neutral example names: shop, shop.example.com, box-1, fleet main",
+    "status": "approved (Paul, copy review juppsfjm5cvfaxuvaa7kw2xk6m, 2026-11-14, no edits)"
+  }
+]

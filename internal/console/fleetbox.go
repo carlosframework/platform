@@ -183,13 +183,13 @@ func fleetLabelsRecord(rec provision.Record) bool {
 // platform does not manage (Addr, Addrs), and either a rootfs runtime or a
 // hibernation that is not switched off. An HA record is never movable: HA
 // hosts are outside 1b's move machinery (controller ruling 3, Task 6), so a
-// fleet holding one is never labelled and a drain refuses it. An always-on
-// binary additionally needs the caller's verified selected stateless manifest.
+// fleet holding one is never labelled and a drain refuses it. A unit-backed
+// record is never movable either, whatever its hibernation, manifest or
+// assignment: its system unit belongs to the machine it runs on (M2 review
+// P1). An always-on binary additionally needs the caller's verified
+// selected stateless manifest.
 func movable(rec provision.Record, verified ...*release.Manifest) bool {
-	if rec.Demo != nil || rec.Addr != "" || len(rec.Addrs) > 0 || rec.HA {
-		return false
-	}
-	if rec.Unit != "" && (rec.ReplicaAssignment != nil || len(verified) != 0) {
+	if neverMovable(rec) {
 		return false
 	}
 	if rec.Runtime == "" && rec.Hibernate != nil && !*rec.Hibernate && len(verified) == 1 {
@@ -197,6 +197,12 @@ func movable(rec provision.Record, verified ...*release.Manifest) bool {
 		return err == nil
 	}
 	return rec.Runtime == provision.RuntimeRootfsV1 || rec.Hibernate == nil || *rec.Hibernate
+}
+
+// neverMovable is movable's refusal that no manifest changes: a demo, an
+// address the platform does not manage, an HA record or a system unit.
+func neverMovable(rec provision.Record) bool {
+	return rec.Demo != nil || rec.Addr != "" || len(rec.Addrs) > 0 || rec.HA || rec.Unit != ""
 }
 
 // movableVerified is movable for a record a label is acted on (R3, #1008
@@ -209,6 +215,11 @@ func movable(rec provision.Record, verified ...*release.Manifest) bool {
 // stateless release, so its destination must be at the stateless runtime
 // floor (chooseMoveDestination).
 func (s *Server) movableVerified(ctx context.Context, rec provision.Record) (ok, stateless bool, err error) {
+	if neverMovable(rec) {
+		// No manifest can make it movable, so none is read: an unreadable
+		// one would answer an error for a record that is refused anyway.
+		return false, false, nil
+	}
 	if rec.Runtime == "" && rec.Hibernate != nil && !*rec.Hibernate {
 		m, err := s.replicaSelected(ctx, rec)
 		if err != nil {

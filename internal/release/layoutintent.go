@@ -276,6 +276,18 @@ var RegionalDomainsFloor = SemVer{Major: 0, Minor: 31, Patch: 0}
 // or does not parse counts as below. TestFleetBoxLabelFloorIsPinned pins it.
 const FleetBoxLabelFloor = "v0.33.0"
 
+// FleetRecordLabelFloor is the first platform release whose fleet boxes
+// carry the fleet record labels slice's box behaviour (#1008 option B, spec
+// R1-R4): the stale unlabelled wake fence, the proven final checkpoint and
+// stateless eligibility wherever a label is acted on. The owner's label door
+// (console/instancelabel.go) ties a record to a box only while every active
+// box of the record's fleet, and the console itself, report a release at or
+// above it. It is above StatelessRuntimeFloor and FleetBoxLabelFloor, and it
+// must be at least the release that carries R1-R3 (release A). Provisional
+// (controller ruling, 2026-11-14): confirmed before the merge.
+// TestFleetRecordLabelFloorIsPinned pins it.
+const FleetRecordLabelFloor = "v0.35.4"
+
 // RootfsFloorOverrideFlag is the override's flag name, on `carlos system
 // update`, `carlos system rollback` and `carlos system apply`.
 const RootfsFloorOverrideFlag = "allow-below-rootfs-floor"

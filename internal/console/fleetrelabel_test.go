@@ -990,3 +990,33 @@ func TestUnverifiableManifestLeavesTheRecord(t *testing.T) {
 		t.Fatal("a refused drain marked the box draining")
 	}
 }
+
+// M2 review P1 (Astra): a labelled unit-backed record stays on its box. The
+// lost-box pass leaves it, and a drain strands its app by name, as every
+// other record the platform cannot move.
+func TestLostBoxAndDrainLeaveAUnitInPlace(t *testing.T) {
+	unit := func(r *provision.Record) { r.FleetBox, r.Unit = "pi-1", "shop.service" }
+	t.Run("lost box", func(t *testing.T) {
+		fx, _, _ := fleetBoxWorld(t, "code-rl-unit-lost", "pi-1", "pi-2")
+		putFleetRecord(t, fx, "shop", "a.example.com", unit)
+		piBeat(t, fx, "pi-1", true, time.Now().Add(-21*time.Minute), release.FleetBoxLabelFloor)
+		relabelPass(t, fx)
+		if r := shopRec(t, fx, "a.example.com"); r.FleetBox != "pi-1" || r.FleetBoxMoved {
+			t.Fatalf("a unit on a lost box: %+v; want left on pi-1", r)
+		}
+	})
+	t.Run("drain", func(t *testing.T) {
+		fx, _, reg := fleetBoxWorld(t, "code-rl-unit-drain", "pi-1", "pi-2")
+		putFleetRecord(t, fx, "shop", "a.example.com", unit)
+		stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-1")
+		if err != nil || len(stuck) != 1 || stuck[0] != "shop" {
+			t.Fatalf("drainBox = %v, %v; want shop stranded", stuck, err)
+		}
+		if r := shopRec(t, fx, "a.example.com"); r.FleetBox != "pi-1" || r.FleetBoxMoved {
+			t.Fatalf("a refused drain moved the unit: %+v", r)
+		}
+		if b := boxRow(t, reg, "pi-1"); b.DrainingSince != 0 {
+			t.Fatal("a refused drain marked the box draining")
+		}
+	})
+}

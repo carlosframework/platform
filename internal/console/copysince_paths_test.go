@@ -409,7 +409,10 @@ var copyInventory = map[string]map[string]int{
 		"(*internal/console.Server).handleAPIInstanceCreate": 2,
 	},
 	"literal": {
-		"(*internal/console.Server).handleAPIInstanceCreate": 7, // create: the new record (2154); none: probes and reservations (6)
+		// create: the new record (2241); none: probes and reservations (7),
+		// one of them D1's kind and addresses probe for fleetCreateApplies
+		// before C39 (2200).
+		"(*internal/console.Server).handleAPIInstanceCreate": 8,
 		"(*internal/console.Server).attachDomainAs":          2, // create: a static record (270); none: a reservation probe (143)
 		"(*internal/console.Server).attachFirstRouteLocked":  1, // create: a static record
 		"(*internal/console.Server).attachClaimFirstRoute":   1, // create: a static record, CreatedAt from PrepareInstance
@@ -526,6 +529,10 @@ var copyInventory = map[string]map[string]int{
 		"internal/provision.journalRecord":                          1,
 		"internal/provision.replicaRecordSnapshot":                  1,
 		"internal/provision.scanInstanceRecords":                    6,
+		// none: the label writer's copy of the record as read, returned
+		// with ErrFleetBoxNotFirst to name the competing label (C34); it
+		// writes FleetBox, FleetBoxAt and FleetBoxMoved, no copy field.
+		"internal/provision.SetRecordFirstFleetBox": 1,
 	},
 
 	"write": {

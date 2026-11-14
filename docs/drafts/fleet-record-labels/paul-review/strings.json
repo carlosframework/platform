@@ -1,0 +1,77 @@
+[
+  {
+    "id": "docs.cli.label.intro",
+    "section": "Docs: carlos instances label",
+    "label": "What it does",
+    "text": "Ties an instance on a fleet to the box serving it now. An instance that is not tied to a box is carried by every box of its fleet. That is fine while the fleet has one box. With more than one, the platform will not add a box, run more than one copy, or switch it to a release without a local database until the instance is tied to one box.",
+    "context": "The first paragraph under the command's heading on the CLI reference page. It says what tying is and why a multi-box fleet needs it.",
+    "status": "approved (Paul, copy review juppsfjm5cvfaxuvaa7kw2xk6m, 2026-11-14, no edits)"
+  },
+  {
+    "id": "docs.cli.label.when",
+    "section": "Docs: carlos instances label",
+    "label": "When to use it",
+    "text": "Use it when a refusal tells you to tie an instance first, or before you add a second box to a fleet that already runs instances. New process instances on a fleet with more than one box are tied when they are created. Older process instances are the ones that need it.",
+    "context": "Second paragraph: when an operator reaches for the command.",
+    "status": "approved (Paul, copy review juppsfjm5cvfaxuvaa7kw2xk6m, 2026-11-14, no edits)"
+  },
+  {
+    "id": "docs.cli.label.dryrun",
+    "section": "Docs: carlos instances label",
+    "label": "The dry run",
+    "text": "Run it without `--box` first. This is a dry run and changes nothing. It shows two reports: the box that last reported running the instance, and the box the hub sends its requests to. When they agree, it names that box and gives you the command that ties it.",
+    "context": "Third paragraph: what the safe first run shows.",
+    "status": "approved (Paul, copy review juppsfjm5cvfaxuvaa7kw2xk6m, 2026-11-14, no edits)"
+  },
+  {
+    "id": "docs.cli.label.dryrun-command",
+    "section": "Docs: carlos instances label",
+    "label": "Example: the dry-run command",
+    "text": "```sh\ncarlos instances label --app shop shop.example.com\n```",
+    "context": "A code block with the command to type.",
+    "notes": "Neutral example names: shop, shop.example.com, box-1, fleet main",
+    "status": "approved (Paul, copy review juppsfjm5cvfaxuvaa7kw2xk6m, 2026-11-14, no edits)"
+  },
+  {
+    "id": "docs.cli.label.dryrun-output",
+    "section": "Docs: carlos instances label",
+    "label": "Example: dry-run output",
+    "text": "```text\nshop.example.com is not tied to a box of fleet pi\n  last report from box-1 (3m05s ago)\n  the hub sends its requests to box-1\n  these agree: box-1 looks like the box serving it\n  this is what the boxes reported, not proof of which box runs it now\nbox-1 can take it\nif the report is wrong, tying it moves the instance. it stops on the serving box and starts on box-1 from its last saved copy\nto tie it, run:\n  carlos instances label --app shop shop.example.com --box box-1\ndry run. nothing changed\n```",
+    "context": "A code block with what the command prints. It must match the command's own lines (C06 to C16), so edit those keys rather than this block.",
+    "notes": "Neutral example names: shop, shop.example.com, box-1, fleet pi (Luna's review moved the fleet from main to pi)",
+    "status": "approved (Paul, copy review juppsfjm5cvfaxuvaa7kw2xk6m, 2026-11-14, no edits)"
+  },
+  {
+    "id": "docs.cli.label.notproof",
+    "section": "Docs: carlos instances label",
+    "label": "Not proof",
+    "text": "The reports are not proof. If they are wrong, tying the instance moves it. It stops on the serving box and starts on the box you named from its last saved copy.",
+    "context": "The paragraph after the example: what happens if the evidence is wrong.",
+    "status": "approved (Paul, copy review juppsfjm5cvfaxuvaa7kw2xk6m, 2026-11-14, no edits)"
+  },
+  {
+    "id": "docs.cli.label.serving-box",
+    "section": "Docs: carlos instances label",
+    "label": "Only the serving box",
+    "text": "You can only tie an instance to the box serving it now. Naming any other box is refused. To move an instance off a box, drain that box with `carlos fleets drain`. If the two reports disagree, or one is missing, wait for the instance to settle, or open it once, then try again in about 10 minutes.",
+    "context": "Says the command only ties to the serving box, how to move an instance instead, and what to do when the reports disagree.",
+    "status": "approved (Paul, copy review juppsfjm5cvfaxuvaa7kw2xk6m, 2026-11-14, no edits)"
+  },
+  {
+    "id": "docs.cli.label.tie",
+    "section": "Docs: carlos instances label",
+    "label": "Tying it",
+    "text": "To tie it, run the command the dry run gave you. Only an account owner can tie an instance to a box. The other boxes stop carrying it once they update, usually within seconds. If the command cannot tell whether the change landed, run it again without `--box` to see.",
+    "context": "The paragraph about the real run: who may run it, how soon it takes effect, and what to do when the outcome is unknown.",
+    "status": "approved (Paul, copy review juppsfjm5cvfaxuvaa7kw2xk6m, 2026-11-14, no edits)"
+  },
+  {
+    "id": "docs.cli.label.tie-command",
+    "section": "Docs: carlos instances label",
+    "label": "Example: the command that ties",
+    "text": "```sh\ncarlos instances label --app shop shop.example.com --box box-1\n```",
+    "context": "A code block with the command to type.",
+    "notes": "Neutral example names: shop, shop.example.com, box-1, fleet main",
+    "status": "approved (Paul, copy review juppsfjm5cvfaxuvaa7kw2xk6m, 2026-11-14, no edits)"
+  }
+]

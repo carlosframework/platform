@@ -219,10 +219,12 @@ func TestReplicaLegacyActiveSwapDoesNotCreateSet(t *testing.T) {
 	}
 }
 
+// M2 review P1: a unit-backed record is never movable, with or without an
+// assignment (it was movable with default hibernation before).
 func TestReplicaLegacyUnitMovability(t *testing.T) {
 	for _, rec := range []provision.Record{{Unit: "example.service"}, {Unit: "example.service", Runtime: provision.RuntimeRootfsV1}} {
-		if !movable(rec) {
-			t.Fatal("legacy unit behaviour changed")
+		if movable(rec) {
+			t.Fatal("unit accepted")
 		}
 		rec.ReplicaAssignment = &replicas.Assignment{Desired: 2, Boxes: []string{"a", "b"}}
 		if movable(rec) {
