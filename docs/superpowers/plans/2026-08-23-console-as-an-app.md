@@ -1957,7 +1957,7 @@ Run as `carlos`, not root. Verify by reading the routes back, then run one `carl
 
 ```
 carlos apps create -app console -account ops -control-plane -build-probe /healthz \
-    -console https://carlos.tito.io
+    -console https://console.platform.tito.io
 ```
 
 then the same against `https://platform.carlosframework.com`. One step, not two: a row without the flag is a window in which any ops member or `Publish` service credential can roll the production console.
@@ -1977,7 +1977,7 @@ GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build \
   -ldflags "-s -w -X github.com/carlosframework/platform/internal/version.Build=$(git rev-parse --short HEAD)" \
   -o /tmp/console ./cmd/console
 
-carlos deploy -app console -account ops -console https://carlos.tito.io \
+carlos deploy -app console -account ops -console https://console.platform.tito.io \
   -channel canary/console -host <tito-execstart-host> -target linux-arm64 /tmp/console
 ```
 

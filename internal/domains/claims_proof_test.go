@@ -186,7 +186,7 @@ func TestChallengeTokenIsBound(t *testing.T) {
 	base := ChallengeToken("console.carloku.com", "bes", "shop.example.com")
 	for name, other := range map[string]string{
 		"another account":    ChallengeToken("console.carloku.com", "bab", "shop.example.com"),
-		"another deployment": ChallengeToken("carlos.tito.io", "bes", "shop.example.com"),
+		"another deployment": ChallengeToken("console.example.net", "bes", "shop.example.com"),
 		"another host":       ChallengeToken("console.carloku.com", "bes", "www.example.com"),
 	} {
 		if other == base {

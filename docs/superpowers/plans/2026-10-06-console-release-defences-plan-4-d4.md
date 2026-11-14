@@ -150,7 +150,7 @@ coords() {
   case $1 in
     dev)      echo "kass carlos-dev-640012953448 i-05498eada6f0afd23 platform.dev.carlosframework.com";;
     flagship) echo "keymail carlos-flagship-271376211898 i-092c0c1eea75723cb platform.carlosframework.com";;
-    tito)     echo "titogo carlos-tito-platform-665106592142 i-025a0b70f3d93304d carlos.tito.io";;
+    tito)     echo "titogo carlos-tito-platform-665106592142 i-025a0b70f3d93304d console.platform.tito.io";;
     *) echo "unknown deployment $1: dev, flagship or tito" >&2; exit 2;;
   esac
 }

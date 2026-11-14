@@ -263,7 +263,7 @@ runs in `cliRoute` (`authcli.go:455`) before any handler, and that is fine. The 
 on a console without host-claim until #250 adds `cmd` to the reservation
 protocol. Nothing here bypasses or pre-empts #250.
 
-Tito's console (`carlos.tito.io`) serves runs today: a follow of an unknown
+Tito's console (`console.platform.tito.io`) serves runs today: a follow of an unknown
 run there answers "no such run", not the host-claim refusal (checked
 2026-10-24). So Fleet is not blocked by #250.
 

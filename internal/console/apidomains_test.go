@@ -254,7 +254,7 @@ func TestAPIDomainAttachConflictNeutral(t *testing.T) {
 // deny domain, under the deployment's apps domain, the console's own origin
 // host and a name under it, and a RETIRED console origin
 // (CONSOLE_REDIRECT_HOSTS, which this console still answers on and 301s
-// away, such as tito's carlos.tito.io).
+// away, such as an old console.example.org).
 func TestAPIDomainAttachValidation(t *testing.T) {
 	fx, member := instanceFixture(t, "code-dom-validate")
 	fx.srv.cfg.DenyDomains = []string{"", "denied.test"}

@@ -59,7 +59,7 @@ import (
 
 // consoleHosts are the hostnames this console itself answers on: the ORIGIN
 // host, plus the REDIRECT HOSTS (CONSOLE_REDIRECT_HOSTS: retired console
-// origins such as tito's carlos.tito.io, which this console still answers on
+// origins such as an old console.example.org, which this console still answers on
 // and 301s to Origin). Every deployment refuses these whether or not it
 // reserves platform domains (domainHostDenied). The reason is self-harm, not
 // tenant isolation: an alias on one of these names points the console's own

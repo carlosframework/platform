@@ -547,7 +547,7 @@ must reach the boxes **before** the first self-deploy.
 **0. Survey both boxes** (read-only, no changes). Per box: `console.service`'s
    `ExecStart` path and its `Type=`; which route carries the `Unit` stamp;
    every console route and channel (tito is entirely unsurveyed — it has
-   `console.platform.tito.io` and the still-serving `carlos.tito.io`);
+   `console.platform.tito.io`, plus a retired alias);
    `HasOwners("console")`; any legacy `apps/console/` prefix; the bucket
    production flag on `console`. Flagship's readings are in the appendix;
    **tito's are not, and step 7 deploys there first.**
