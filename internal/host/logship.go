@@ -6,7 +6,8 @@
 // immutable gzipped chunk per app into the deployment bucket. On each hour
 // boundary it prunes ITS OWN box subtree per app: hours beyond the age
 // floor, then oldest-first beyond the byte cap (sizes ride in the chunk
-// keys — applog.ChunkKeySize — so no Store interface change). The
+// keys — applog.ChunkKeySize — so no Store interface change). Both limits
+// are the operator's, from host.env (logretention.go). The
 // sampler/flush split mirrors metricsLoop for the same reason: the loop
 // shares a process with the box's traffic, so it recovers panics and
 // disables itself without a bucket rather than taking the box down.
@@ -29,8 +30,6 @@ import (
 const (
 	logshipTick     = 10 * time.Second
 	logshipDebounce = 2 * time.Second // event-poke settle: batch a wake's burst into one PUT
-	logshipMaxAge   = 7 * 24 * time.Hour
-	logshipMaxBytes = 50 << 20 // per app per box
 	// logshipMaxPending caps records held across failed flushes, per app.
 	// The bucket being unwritable must not grow the agent's heap forever
 	// (samplerMaxBuf's reasoning); oldest go first, silently — a box-wide
@@ -71,8 +70,10 @@ func logshipLoop(sink *applog.Sink, box string) {
 		}
 		return
 	}
-	log.Printf("agent: logship loop armed (10s ticks, event fast-flush), publishing to %s", target)
+	ret := logRetentionFromEnv(os.Getenv)
+	log.Printf("agent: logship loop armed (10s ticks, event fast-flush), publishing to %s, keeping %s", target, ret)
 
+	ledger := newPruneLedger(applog.FamilyLogs, box, ret)
 	pending := make(map[applog.AppKey][]applog.Record)
 	pruned := "" // last hour a prune ran for, "" = not yet
 	ticker := time.NewTicker(logshipTick)
@@ -84,15 +85,15 @@ func logshipLoop(sink *applog.Sink, box string) {
 			time.Sleep(logshipDebounce) // let the event's burst finish
 		}
 		logshipGather(sink, pending)
-		logshipFlush(ctx, s, pending)
+		logshipFlush(ctx, s, pending, ledger)
 
 		if hour := applog.HourOf(time.Now()); hour != pruned {
 			// Prune covers every app this box is CURRENTLY holding or has
 			// just flushed; an app that stops logging entirely ages out via
-			// other boxes' passes or the app's own deletion sweep. Sub-cap
-			// apps pay one ListDirs each per hour.
+			// other boxes' passes or the app's own deletion sweep. An app
+			// with nothing to drop pays one ListDirs per hour.
 			for _, k := range logshipKnownApps(pending, sink) {
-				chunkPrune(ctx, s, applog.FamilyLogs, box, k, time.Now())
+				ledger.prune(ctx, s, k, time.Now())
 			}
 			pruned = hour
 		}
@@ -113,9 +114,10 @@ func logshipGather(sink *applog.Sink, pending map[applog.AppKey][]applog.Record)
 
 // logshipFlush writes one chunk per pending app — create-only, keyed by the
 // batch's first seq, so a retried batch can never overwrite a delivered one
-// — and forgets what landed. A failed app keeps its records for the next
-// round; other apps' flushes proceed regardless.
-func logshipFlush(ctx context.Context, s release.Store, pending map[applog.AppKey][]applog.Record) {
+// — and forgets what landed, telling ledger what it wrote. A failed app
+// keeps its records for the next round; other apps' flushes proceed
+// regardless.
+func logshipFlush(ctx context.Context, s release.Store, pending map[applog.AppKey][]applog.Record, ledger *pruneLedger) {
 	for k, recs := range pending {
 		if len(recs) == 0 || strings.HasPrefix(k.App, demo.AppPrefix) {
 			delete(pending, k)
@@ -137,6 +139,7 @@ func logshipFlush(ctx context.Context, s release.Store, pending map[applog.AppKe
 			log.Printf("agent: logship flush %s/%s: %v (%d records held)", k.Acct, k.App, err, len(recs))
 			continue
 		}
+		ledger.wrote(k, key, len(body))
 		delete(pending, k)
 	}
 }
@@ -160,67 +163,6 @@ func logshipKnownApps(pending map[applog.AppKey][]applog.Record, sink *applog.Si
 		}
 	}
 	return out
-}
-
-// chunkPrune enforces retention for ONE app's ONE family on THIS box's
-// subtree only — each box owns what it wrote (spec §5). Hour granularity: an
-// hour goes when it is older than the age floor, or (oldest first) while the
-// subtree's key-embedded sizes total over the byte cap. Errors are logged
-// and left for the next hourly pass — retention is idempotent.
-func chunkPrune(ctx context.Context, s release.Store, fam applog.Family, box string, k applog.AppKey, now time.Time) {
-	prefix, err := applog.FamilyBoxPrefix(fam, k.Acct, k.App, box)
-	if err != nil {
-		unshippable(fam, k, err)
-		return
-	}
-	hourDirs, err := s.ListDirs(ctx, prefix)
-	if err != nil {
-		log.Printf("agent: logship prune %s: %v", prefix, err)
-		return
-	}
-	// ListDirs returns full prefixes ending in "/", sorted is not promised —
-	// the hour names sort chronologically, so order them ourselves via the
-	// keys' lexical shape. Collect per-hour keys+sizes as we go.
-	type hourEnt struct {
-		dir   string
-		keys  []string
-		bytes int64
-	}
-	var hours []hourEnt
-	var total int64
-	for _, dir := range hourDirs {
-		keys, err := s.List(ctx, dir)
-		if err != nil {
-			log.Printf("agent: logship prune %s: %v", dir, err)
-			return
-		}
-		var b int64
-		for _, key := range keys {
-			if n, ok := applog.ChunkKeySize(key); ok {
-				b += n
-			}
-		}
-		hours = append(hours, hourEnt{dir: dir, keys: keys, bytes: b})
-		total += b
-	}
-	// hourDirs from both implementations come lexically sorted (S3 lists in
-	// key order; DirStore sorts), and hour names are zero-padded UTC — so
-	// hours[0] is oldest.
-	cutoff := now.Add(-logshipMaxAge)
-	for _, h := range hours {
-		hourName := applog.HourNameOfDir(h.dir)
-		drop := applog.HourBefore(hourName, cutoff) || total > logshipMaxBytes
-		if !drop {
-			break // hours are oldest-first; nothing further is droppable
-		}
-		for _, key := range h.keys {
-			if err := s.Delete(ctx, key); err != nil {
-				log.Printf("agent: logship prune %s: %v", key, err)
-				return
-			}
-		}
-		total -= h.bytes
-	}
 }
 
 // unshippableSeen remembers which (family, app) pairs unshippable has

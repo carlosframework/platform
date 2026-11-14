@@ -781,11 +781,13 @@ var plan9B8CensusInventory = []censusEntry{
 	{"internal/host/rootexecution_authority.go", "ClaimRootHTTP.executionAuthority", "key-site", "key:RecordKey", "107989f561409fd8c11c2666d0672b8dbeb368842fe00ad6a7b84fece2150438"},
 	// Re-digested for fix-empty-app-key (census-ruling-fix-empty-app-key, platform-1e 2026-10-16): a chunk key the errors builder refuses (empty or invalid account or app) drops that app's records and logs once; no Put happens for it. Same single Put of the errors chunk; no record key.
 	// Re-digested for agent-start-demo-log-skip (Opus review, 2026-11-05): a tmp-demo- app's pending records are dropped before any Put, as UpsertDay drops demo analytics. One fewer write; same single Put of the errors chunk otherwise; no record key.
-	{"internal/host/errship.go", "errshipFlush", "nonrecord", "sel:Put", "cbd28ca322e52f3d0ee67e483c04911f635223963fba9e306d5148e54439585c"},
+	// Re-digested for log-retention-knobs (Astra review, 2026-11-14): after a successful Put it tells the prune ledger the chunk's key and size (ledger.wrote, in-memory only). Same single Put of the errors chunk; no record key.
+	{"internal/host/errship.go", "errshipFlush", "nonrecord", "sel:Put", "c4a77f8d81c0b045715d42395ae7fae3adcf901002537eba01df713af1e21f4c"},
 	{"internal/host/fleetbind.go", "WriteFleetBinding", "nonrecord", "sel:Put", "44ab984c2c9b30abcc938132118f61a6922ccc0cd40ed2b6cb61c7654aa0a1c3"},
 	// Re-digested for fix-empty-app-key (census-ruling-fix-empty-app-key, platform-1e 2026-10-16): as errshipFlush, for the logs family. Same single Put of the log chunk; no record key.
 	// Re-digested for agent-start-demo-log-skip (Opus review, 2026-11-05): as errshipFlush, for the logs family. Same single Put of the log chunk otherwise; no record key.
-	{"internal/host/logship.go", "logshipFlush", "nonrecord", "sel:Put", "6458f1225c8f079c5ecab6635f154e53fb5c5d643de9451854d75ab976a840d7"},
+	// Re-digested for log-retention-knobs (Astra review, 2026-11-14): as errshipFlush, for the logs family. Same single Put of the log chunk; no record key.
+	{"internal/host/logship.go", "logshipFlush", "nonrecord", "sel:Put", "8af5df40824469d43813170bd0e152048a676c3db35afbb5fc07dd0796be258a"},
 	{"internal/host/metrics_loop.go", "putAlertState", "nonrecord", "sel:Put", "d5b6e8b34dc5a731d6bbafeac0b7d0c5c20706d6f413dff38088b3321b35a26c"},
 	// Clears an aborting record through SetRecordMove (MoveGuardedAbortComplete) once nothing is owed under the op, then ReleaseAbort: record first, ruling M4.
 	{"internal/host/movesabort.go", "movesWorker.abortSource", "record-writer", "key:SetRecordMove", "51bafe02fe16f07c1f1e08cfbc224ba21c8277ec065fff1142349afe0dde675b"},

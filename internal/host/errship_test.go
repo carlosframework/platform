@@ -22,11 +22,11 @@ func TestErrshipFlushDropsDemoApps(t *testing.T) {
 	if known := errshipKnownApps(pending, sink); len(known) != 1 || known[0].App != "web" {
 		t.Fatalf("prune worklist should hold only the ordinary app: %v", known)
 	}
-	errshipFlush(t.Context(), failingStore{}, pending)
+	errshipFlush(t.Context(), failingStore{}, pending, nil)
 	if len(pending) != 1 || len(pending[applog.AppKey{Acct: "bab", App: "web"}]) != 1 {
 		t.Fatalf("only ordinary app should remain pending: %v", pending)
 	}
-	errshipFlush(t.Context(), s, pending)
+	errshipFlush(t.Context(), s, pending, nil)
 	keys, err := s.List(t.Context(), "apps/")
 	if err != nil || len(keys) != 1 || !strings.HasPrefix(keys[0], "apps/bab/web/errors/") || len(pending) != 0 {
 		t.Fatalf("flush: keys %v, pending %v, err %v", keys, pending, err)
@@ -41,7 +41,7 @@ func TestErrshipFlushWritesOneChunkPerApp(t *testing.T) {
 	sink.Add("bab", "web", apperr.Record{Source: apperr.SourceEdge, Kind: apperr.KindHTTP, Name: "500 GET /x", Host: "h1"})
 	pending := map[applog.AppKey][]apperr.Record{}
 	errshipGather(sink, pending)
-	errshipFlush(context.Background(), s, pending)
+	errshipFlush(context.Background(), s, pending, nil)
 	if len(pending) != 0 {
 		t.Fatalf("pending after flush = %d", len(pending))
 	}
@@ -53,7 +53,7 @@ func TestErrshipFlushWritesOneChunkPerApp(t *testing.T) {
 
 func TestErrshipFlushHoldsOnFailure(t *testing.T) {
 	pending := map[applog.AppKey][]apperr.Record{{Acct: "bab", App: "web"}: {{TS: time.Now(), Source: apperr.SourceEdge, Name: "x", FP: "f", Box: "box1", Seq: 1}}}
-	errshipFlush(context.Background(), failingStore{}, pending)
+	errshipFlush(context.Background(), failingStore{}, pending, nil)
 	if len(pending) != 1 {
 		t.Fatal("a failed flush must keep its records for the next round")
 	}

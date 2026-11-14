@@ -27,11 +27,11 @@ func TestLogshipFlushDropsDemoApps(t *testing.T) {
 	if known := logshipKnownApps(pending, sink); len(known) != 1 || known[0].App != "web" {
 		t.Fatalf("prune worklist should hold only the ordinary app: %v", known)
 	}
-	logshipFlush(t.Context(), failingStore{}, pending)
+	logshipFlush(t.Context(), failingStore{}, pending, nil)
 	if len(pending) != 1 || len(pending[applog.AppKey{Acct: "bab", App: "web"}]) != 1 {
 		t.Fatalf("only ordinary app should remain pending: %v", pending)
 	}
-	logshipFlush(t.Context(), s, pending)
+	logshipFlush(t.Context(), s, pending, nil)
 	keys, err := s.List(t.Context(), "apps/")
 	if err != nil || len(keys) != 1 || !strings.HasPrefix(keys[0], "apps/bab/web/logs/") || len(pending) != 0 {
 		t.Fatalf("flush: keys %v, pending %v, err %v", keys, pending, err)
@@ -47,7 +47,7 @@ func TestLogshipFlushWritesOneChunkPerApp(t *testing.T) {
 
 	pending := make(map[applog.AppKey][]applog.Record)
 	logshipGather(sink, pending)
-	logshipFlush(context.Background(), s, pending)
+	logshipFlush(context.Background(), s, pending, nil)
 	if len(pending) != 0 {
 		t.Fatalf("flushed apps still pending: %v", pending)
 	}
@@ -80,7 +80,7 @@ func TestLogshipFlushKeepsRecordsWhenTheBucketRefuses(t *testing.T) {
 	sink.App("bde", "ledgerpay", "h", "precious")
 	pending := make(map[applog.AppKey][]applog.Record)
 	logshipGather(sink, pending)
-	logshipFlush(context.Background(), failingStore{}, pending)
+	logshipFlush(context.Background(), failingStore{}, pending, nil)
 	k := applog.AppKey{Acct: "bde", App: "ledgerpay"}
 	if len(pending[k]) != 1 || pending[k][0].Msg != "precious" {
 		t.Fatalf("records lost on failed flush: %v", pending)
@@ -120,7 +120,7 @@ func TestLogshipPrune(t *testing.T) {
 	liveKey := put("box1", "2026-08-10-11", 3, 10)
 	otherBox := put("box2", "2026-08-01-10", 4, 10) // NOT ours to prune
 
-	chunkPrune(ctx, s, applog.FamilyLogs, "box1", k, now)
+	newPruneLedger(applog.FamilyLogs, "box1", defaultLogRetention).prune(ctx, s, k, now)
 
 	for key, want := range map[string]bool{oldKey: false, bigKey: false, liveKey: true, otherBox: true} {
 		_, _, err := s.Get(ctx, key)
@@ -147,7 +147,7 @@ func TestLogshipPruneKeepsRecentUnderCap(t *testing.T) {
 	if _, err := s.Put(ctx, key, make([]byte, 10), ""); err != nil {
 		t.Fatal(err)
 	}
-	chunkPrune(ctx, s, applog.FamilyLogs, "box1", k, now)
+	newPruneLedger(applog.FamilyLogs, "box1", defaultLogRetention).prune(ctx, s, k, now)
 	if _, _, err := s.Get(ctx, key); err != nil {
 		t.Fatalf("live chunk pruned: %v", err)
 	}

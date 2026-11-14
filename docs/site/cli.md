@@ -1711,6 +1711,8 @@ carlos logs --app hello --since 1h -f
 an RE2 pattern, `--stream app` drops the platform commentary, and `--host`
 narrows to one instance.
 
+Logs and errors are kept for 7 days, up to 50 MiB per app on each server, whichever runs out first. On your own servers you can change both in each server's host.env: `CARLOS_LOG_RETENTION_DAYS` takes whole days, and `CARLOS_LOG_RETENTION_MB` takes whole MiB or `off` for no size limit. A value the server can't use is logged, and the default stays.
+
 ### carlos explain
 
 `carlos explain <code> --app <a>` reads a reference code from a page the platform's edge protection answered. It says which rule fired and when, and shows the request while a record of it is kept, for 7 days.

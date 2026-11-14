@@ -41,16 +41,17 @@ func errshipLoop(sink *apperr.Sink, box string) {
 	}
 	log.Printf("agent: errship loop armed (10s ticks), publishing to %s", target)
 
+	ledger := newPruneLedger(applog.FamilyErrors, box, logRetentionFromEnv(os.Getenv))
 	pending := make(map[applog.AppKey][]apperr.Record)
 	pruned := ""
 	ticker := time.NewTicker(errshipTick)
 	defer ticker.Stop()
 	for range ticker.C {
 		errshipGather(sink, pending)
-		errshipFlush(ctx, s, pending)
+		errshipFlush(ctx, s, pending, ledger)
 		if hour := applog.HourOf(time.Now()); hour != pruned {
 			for _, k := range errshipKnownApps(pending, sink) {
-				chunkPrune(ctx, s, applog.FamilyErrors, box, k, time.Now())
+				ledger.prune(ctx, s, k, time.Now())
 			}
 			pruned = hour
 		}
@@ -71,7 +72,7 @@ func errshipGather(sink *apperr.Sink, pending map[applog.AppKey][]apperr.Record)
 
 // errshipFlush writes one create-only chunk per pending app and forgets
 // what landed; a failed app keeps its records for the next round.
-func errshipFlush(ctx context.Context, s release.Store, pending map[applog.AppKey][]apperr.Record) {
+func errshipFlush(ctx context.Context, s release.Store, pending map[applog.AppKey][]apperr.Record, ledger *pruneLedger) {
 	for k, recs := range pending {
 		if len(recs) == 0 || strings.HasPrefix(k.App, demo.AppPrefix) {
 			delete(pending, k)
@@ -93,6 +94,7 @@ func errshipFlush(ctx context.Context, s release.Store, pending map[applog.AppKe
 			log.Printf("agent: errship flush %s/%s: %v (%d records held)", k.Acct, k.App, err, len(recs))
 			continue
 		}
+		ledger.wrote(k, key, len(body))
 		delete(pending, k)
 	}
 }

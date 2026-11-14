@@ -142,13 +142,13 @@ func TestErrshipAppLessRouteWritesNothing(t *testing.T) {
 		if _, ok := pending[applog.AppKey{Acct: "bab", App: ""}]; !ok {
 			t.Fatalf("round %d: the edge did not file the app-less route under (bab, \"\"); pending = %v", round, pending)
 		}
-		errshipFlush(ctx, s, pending)
+		errshipFlush(ctx, s, pending, nil)
 		if len(pending) != 0 {
 			t.Fatalf("round %d: pending after flush = %v; a refused key must drop, not hold forever", round, pending)
 		}
 	}
 	for _, k := range errshipKnownApps(pending, sink) {
-		chunkPrune(ctx, s, applog.FamilyErrors, "leo-climbing", k, time.Now())
+		newPruneLedger(applog.FamilyErrors, "leo-climbing", defaultLogRetention).prune(ctx, s, k, time.Now())
 	}
 
 	var webPuts int
@@ -177,11 +177,11 @@ func TestLogshipAndAnalyticsDropAppLessRecords(t *testing.T) {
 	bad := applog.AppKey{Acct: "bab", App: ""}
 
 	pending := map[applog.AppKey][]applog.Record{bad: {{TS: time.Now(), Box: "box1", Seq: 1, Msg: "x"}}}
-	logshipFlush(ctx, s, pending)
+	logshipFlush(ctx, s, pending, nil)
 	if len(pending) != 0 {
 		t.Fatalf("logship pending = %v", pending)
 	}
-	chunkPrune(ctx, s, applog.FamilyLogs, "box1", bad, time.Now())
+	newPruneLedger(applog.FamilyLogs, "box1", defaultLogRetention).prune(ctx, s, bad, time.Now())
 
 	now := time.Date(2026, 10, 16, 6, 46, 0, 0, time.UTC)
 	am := analytics.NewMeter(t.TempDir(), "box1", func() time.Time { return now })

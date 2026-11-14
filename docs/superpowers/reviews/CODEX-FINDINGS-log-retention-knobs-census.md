@@ -1,0 +1,13 @@
+Reviewed `c48e91e5..44da25ab95d84ef57df2d8b9f8686addcc8027dc`, census round 1.
+
+- **`internal/host`: approve.** Reviewed the new ledger, both shipping loops and flushes, their callees, and the `agent.go` comment. Pruning starts at `FamilyBoxPrefix` and deletes only keys listed beneath its returned hour prefixes. Parsed sizes and timestamps affect eviction decisions, not delete destinations. No new filesystem, execution or root-authority path is introduced. Evidence: [logretention.go:113–229](/home/paulca/amadan.net/carlos/platform-log-retention-knobs/internal/host/logretention.go:113), [chunk.go:80–119](/home/paulca/amadan.net/carlos/platform-log-retention-knobs/internal/applog/chunk.go:80), [store.go:1236–1273](/home/paulca/amadan.net/carlos/platform-log-retention-knobs/internal/release/store.go:1236). The fleet door also rejects traversal segments before authorization: [storedoor.go:569](/home/paulca/amadan.net/carlos/platform-log-retention-knobs/internal/edge/storedoor.go:569).
+
+- **`internal/hostenv`: approve.** The two optional names change retention policy only. Existing environment rendering checks remain intact. Invalid numeric values log a refusal and independently retain their defaults; ceilings prevent arithmetic overflow. Explicit `MB=off` disables only the byte cap, leaving age retention active. Evidence: [hostenv.go:101](/home/paulca/amadan.net/carlos/platform-log-retention-knobs/internal/hostenv/hostenv.go:101), [hostenv.go:361–403](/home/paulca/amadan.net/carlos/platform-log-retention-knobs/internal/hostenv/hostenv.go:361), [logretention.go:60–78](/home/paulca/amadan.net/carlos/platform-log-retention-knobs/internal/host/logretention.go:60).
+
+- **9B8 re-digests: approve.** Each flush retains one `Put` call site for a non-record chunk. The added `ledger.wrote` call updates memory only. No record key or additional storage write is introduced. Evidence: [logship.go:120–144](/home/paulca/amadan.net/carlos/platform-log-retention-knobs/internal/host/logship.go:120), [errship.go:75–99](/home/paulca/amadan.net/carlos/platform-log-retention-knobs/internal/host/errship.go:75), [census entries:784–790](/home/paulca/amadan.net/carlos/platform-log-retention-knobs/internal/provision/plan9_b8_census_test.go:784).
+
+**Findings:** P1: none. P2: none. P3: none.
+
+`git diff --check` passed. Targeted tests could not start because the read-only sandbox prevented Go from creating its build directory; runtime tests and census digest checks remain unverified here. No files were edited, no subagents spawned, and no full suites run.
+
+**READY**

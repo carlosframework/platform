@@ -101,6 +101,11 @@
 //     when no layout intent is recorded, nested|flat (default nested;
 //     isolated-exec design §8.6, "Nested by default"). Nested applies only
 //     on a box whose isolation is ready; a recorded intent always wins.
+//   - CARLOS_LOG_RETENTION_DAYS / CARLOS_LOG_RETENTION_MB — how long and
+//     how much of each app's shipped logs and errors this box keeps
+//     (logretention.go): whole days, default 7; whole MiB per app per
+//     family, default 50, or off for no byte cap. A refused value is
+//     logged and keeps its default.
 //   - STATUS_HOST / STATUS_PUBLIC — NOT read anywhere in this file. They
 //     gate whether ops/tofu fronts the bucket's published status/ prefix
 //     with a public hostname; recorded here only so the fleet status

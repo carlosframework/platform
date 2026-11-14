@@ -1,0 +1,4 @@
+# Census overlay log-retention-knobs, written by census-propose (#369). census-ruling-log-retention-knobs, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-log-retention-knobs.md.
+# 0 body, 0 sites, 2 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	internal/host	5db3bd1ba62cb0a5fc25e53aa9748319adb53fedbb7c611a972533ed5f421d9d
+@coverage	internal/hostenv	d7eaaec935c96536449b38210eec2d3d8c71c3178f070a00bb97c5506f69db11
