@@ -28,11 +28,15 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/boxchoice"
@@ -42,14 +46,19 @@ import (
 
 // The drain's bounds (§25.4).
 var (
-	drainAckEvery       = 5 * time.Second
-	drainAckBound       = 2 * time.Minute
-	drainInflightBound  = 10 * time.Second
-	drainConnBound      = 60 * time.Second
-	drainTakeBound      = 40 * time.Second
-	drainDeadlineBase   = 15 * time.Minute
-	drainDeadlinePer20  = time.Minute
-	drainQuietPoll      = 100 * time.Millisecond
+	drainAckEvery      = 5 * time.Second
+	drainAckBound      = 2 * time.Minute
+	drainInflightBound = 10 * time.Second
+	drainConnBound     = 60 * time.Second
+	drainTakeBound     = 40 * time.Second
+	drainDeadlineBase  = 15 * time.Minute
+	drainDeadlinePer20 = time.Minute
+	drainQuietPoll     = 100 * time.Millisecond
+	// drainQuietBound is how long quiesce and settle wait for the box to
+	// settle before the move gives up (#1062), well inside the verb's own
+	// timeout, and drainQuietLogEvery how often they say what they wait on.
+	drainQuietBound     = 5 * time.Minute
+	drainQuietLogEvery  = time.Minute
 	drainMovesAtOnce    = 4
 	drainPublishTimeout = 2 * time.Minute
 )
@@ -76,6 +85,7 @@ func drainDeadline(awake int) time.Duration {
 // and handover.go).
 type drainActivator interface {
 	DrainQuietNow() activator.DrainQuiet
+	DrainQuietNamed() (activator.DrainQuiet, activator.DrainQuietHosts)
 	DrainHosts() []activator.DrainHost
 	DrainHeld() []string
 	BeginMove(host string) error
@@ -187,6 +197,10 @@ type drainDriver struct {
 	marks drainMarks
 	fence func() fenceState
 	now   func() time.Time
+	// quietTick is the quiesce and settle poll (a ticker, and its stop),
+	// and logf their log: seams for tests.
+	quietTick func() (<-chan time.Time, func())
+	logf      func(format string, args ...any)
 
 	mu sync.Mutex
 	// txn is the drain transaction this agent is in, "" for none.
@@ -199,6 +213,9 @@ type drainDriver struct {
 	withdrawn bool
 	// cancelling is set while cancel joins and clears: no step starts.
 	cancelling bool
+	// waiting is what quiesce or settle waits on, while it waits and after
+	// it gave up; nil once the box settled (#1062).
+	waiting *drainWaiting
 }
 
 type drainRun struct {
@@ -220,7 +237,11 @@ var (
 )
 
 func newDrainDriver(act drainActivator, e drainEdge, marks drainMarks, fence func() fenceState) *drainDriver {
-	return &drainDriver{act: act, edge: e, marks: marks, fence: fence, now: time.Now}
+	return &drainDriver{act: act, edge: e, marks: marks, fence: fence, now: time.Now, logf: log.Printf,
+		quietTick: func() (<-chan time.Time, func()) {
+			t := time.NewTicker(drainQuietPoll)
+			return t.C, t.Stop
+		}}
 }
 
 // start runs step for txn, or joins the same step already running, and
@@ -286,7 +307,7 @@ func (d *drainDriver) start(txn, step string, peers []string) (<-chan struct{}, 
 	r := &drainRun{step: step, peers: append([]string{}, peers...), cancel: cancel, done: make(chan struct{})}
 	rep := &drainReport{V: 1, Transaction: txn, Incarnation: agentIncarnation, Step: step, Result: "running", StartedAt: now,
 		Reasons: []string{}, Acked: []string{}, Moved: []drainMoved{}, Released: []drainLeft{}, Unclean: []string{}, Left: []drainLeft{}}
-	d.run, d.report = r, rep
+	d.run, d.report, d.waiting = r, rep, nil
 	go func() {
 		defer close(r.done)
 		defer cancel()
@@ -378,7 +399,7 @@ func (d *drainDriver) cancel(ctx context.Context, txn string) error {
 	d.edge.EndConnectionDrain()
 	d.marks.clear()
 	d.mu.Lock()
-	d.txn, d.run, d.report, d.withdrawn, d.deadline = "", nil, nil, false, time.Time{}
+	d.txn, d.run, d.report, d.withdrawn, d.deadline, d.waiting = "", nil, nil, false, time.Time{}, nil
 	d.mu.Unlock()
 	return nil
 }
@@ -391,12 +412,136 @@ type drainStatus struct {
 	Step        string `json:"step"`
 	Result      string `json:"result"`
 	Reasons     int    `json:"reasons"`
+	// Waiting is what the move's quiesce or settle step waits on, or gave
+	// up waiting on (#1062); absent when it is not waiting.
+	Waiting *drainWaiting `json:"waiting,omitempty"`
+}
+
+// drainWaiting is what quiesce or settle is waiting on (#1062): the
+// counts, and the hosts behind each, at most drainNamesMax per count.
+type drainWaiting struct {
+	// Step is "quiesce" (before the moves) or "settle" (after them).
+	Step  string    `json:"step"`
+	Since time.Time `json:"since"`
+	// GaveUp is set once the wait passed drainQuietBound and the move
+	// failed.
+	GaveUp bool                      `json:"gave_up"`
+	Quiet  activator.DrainQuiet      `json:"quiet"`
+	Hosts  activator.DrainQuietHosts `json:"hosts"`
+	// Held is settle's entries still here, by host.
+	Held      []string `json:"held"`
+	HeldCount int      `json:"held_count"`
+	// Truncated is set when a name was cut short or left out to keep the
+	// block within drainWaitingMaxBytes; the counts are always whole.
+	Truncated bool `json:"truncated"`
+}
+
+// drainNamesMax is how many hosts the log, the refusal and the status
+// name per count; the counts themselves are whole. drainNameMaxBytes
+// bounds each name (an owed key that is not a lock's is named whole), and
+// drainWaitingMaxBytes the waiting block's JSON, well inside the status
+// verb's 8192-byte answer.
+const (
+	drainNamesMax        = 3
+	drainNameMaxBytes    = 128
+	drainWaitingMaxBytes = 2048
+	// draft for copy review (D1062-5)
+	drainNameCut = "(cut)"
+)
+
+// firstNames is the first drainNamesMax names, each cut at
+// drainNameMaxBytes (on a rune boundary, marked drainNameCut).
+func firstNames(names []string, cut *bool) []string {
+	if len(names) > drainNamesMax {
+		names = names[:drainNamesMax]
+	}
+	out := make([]string, 0, len(names))
+	for _, n := range names {
+		if len(n) > drainNameMaxBytes {
+			i := drainNameMaxBytes
+			for i > 0 && !utf8.RuneStart(n[i]) {
+				i--
+			}
+			n = n[:i] + drainNameCut
+			*cut = true
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+// newDrainWaiting is the projection the log, the refusal and the status
+// share: at most drainNamesMax names per count, each bounded, and names
+// dropped from the last count first until the encoded block fits
+// drainWaitingMaxBytes. The counts stay whole.
+func newDrainWaiting(step string, since time.Time, q activator.DrainQuiet, names activator.DrainQuietHosts, held []string) *drainWaiting {
+	w := &drainWaiting{Step: step, Since: since, Quiet: q, HeldCount: len(held)}
+	w.Held = firstNames(held, &w.Truncated)
+	w.Hosts = activator.DrainQuietHosts{Waking: firstNames(names.Waking, &w.Truncated), Stopping: firstNames(names.Stopping, &w.Truncated),
+		Recovering: firstNames(names.Recovering, &w.Truncated), Owed: firstNames(names.Owed, &w.Truncated)}
+	lists := []*[]string{&w.Held, &w.Hosts.Waking, &w.Hosts.Stopping, &w.Hosts.Recovering, &w.Hosts.Owed}
+	for {
+		b, err := json.Marshal(w)
+		if err == nil && len(b) <= drainWaitingMaxBytes {
+			return w
+		}
+		dropped := false
+		for i := len(lists) - 1; i >= 0; i-- {
+			if l := lists[i]; len(*l) > 0 {
+				*l = (*l)[:len(*l)-1]
+				dropped = true
+				break
+			}
+		}
+		w.Truncated = true
+		if !dropped {
+			return w
+		}
+	}
+}
+
+// describe is the waiting counts that are not zero, each with its hosts:
+// "recovering 1 (shop.example.com); owed 2 (a.example.com, b.example.com)".
+func (w *drainWaiting) describe() string {
+	var parts []string
+	add := func(name string, n int, hosts []string) {
+		if n == 0 {
+			return
+		}
+		named := strings.Join(hosts, ", ")
+		if more := n - len(hosts); more > 0 && len(hosts) > 0 {
+			// draft for copy review (D1062-3)
+			named = fmt.Sprintf("%s and %d more", named, more)
+		}
+		if named == "" {
+			parts = append(parts, fmt.Sprintf("%s %d", name, n))
+			return
+		}
+		parts = append(parts, fmt.Sprintf("%s %d (%s)", name, n, named))
+	}
+	add("held", w.HeldCount, w.Held)
+	add("waking", w.Quiet.Waking, w.Hosts.Waking)
+	add("stopping", w.Quiet.Stopping, w.Hosts.Stopping)
+	add("recovering", w.Quiet.Recovering, w.Hosts.Recovering)
+	add("owed", w.Quiet.Owed, w.Hosts.Owed)
+	return strings.Join(parts, "; ")
+}
+
+func (w *drainWaiting) copy() *drainWaiting {
+	if w == nil {
+		return nil
+	}
+	c := *w
+	c.Held = append([]string{}, w.Held...)
+	c.Hosts = activator.DrainQuietHosts{Waking: append([]string{}, w.Hosts.Waking...), Stopping: append([]string{}, w.Hosts.Stopping...),
+		Recovering: append([]string{}, w.Hosts.Recovering...), Owed: append([]string{}, w.Hosts.Owed...)}
+	return &c
 }
 
 func (d *drainDriver) status() drainStatus {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	s := drainStatus{Incarnation: agentIncarnation, Transaction: d.txn, Result: "none"}
+	s := drainStatus{Incarnation: agentIncarnation, Transaction: d.txn, Result: "none", Waiting: d.waiting.copy()}
 	if d.report != nil {
 		s.Step, s.Result, s.Reasons = d.report.Step, d.report.Result, len(d.report.Reasons)
 	}
@@ -693,35 +838,64 @@ func (d *drainDriver) releaseOne(ctx context.Context, h activator.DrainHost, rep
 // quiesce waits, memory only, until nothing is settling: wakes restoring,
 // acquires on their PUT, recoveries, pending stops and owed markers.
 func (d *drainDriver) quiesce(ctx context.Context) error {
-	t := time.NewTicker(drainQuietPoll)
-	defer t.Stop()
-	for {
-		q := d.act.DrainQuietNow()
-		if q.Zero() {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("%w: %+v", ctx.Err(), q)
-		case <-t.C:
-		}
-	}
+	return d.waitQuiet(ctx, "quiesce", false)
 }
 
 // settle waits, memory only, until no entry is held here and nothing is
 // settling.
 func (d *drainDriver) settle(ctx context.Context) error {
-	t := time.NewTicker(drainQuietPoll)
-	defer t.Stop()
+	return d.waitQuiet(ctx, "settle", true)
+}
+
+// errDrainQuietBound is a quiesce or settle that gave up at
+// drainQuietBound (#1062).
+var errDrainQuietBound = errors.New("gave up waiting")
+
+// waitQuiet is quiesce (held false) and settle (held true). While the box
+// is not quiet it logs, once a minute, what it waits on and for which
+// hosts, and keeps that for the status op; at drainQuietBound it gives up,
+// naming the counts that did not clear and their hosts, and the move
+// fails as any failed move does (#1062).
+func (d *drainDriver) waitQuiet(ctx context.Context, step string, held bool) error {
+	tick, stop := d.quietTick()
+	defer stop()
+	start := d.now()
+	logged := start
 	for {
-		held, q := d.act.DrainHeld(), d.act.DrainQuietNow()
-		if len(held) == 0 && q.Zero() {
+		var h []string
+		if held {
+			h = d.act.DrainHeld()
+		}
+		q, names := d.act.DrainQuietNamed()
+		if len(h) == 0 && q.Zero() {
+			d.note(func() { d.waiting = nil })
 			return nil
+		}
+		w := newDrainWaiting(step, start, q, names, h)
+		now := d.now()
+		waited := now.Sub(start)
+		if waited >= drainQuietBound {
+			w.GaveUp = true
+			d.note(func() { d.waiting = w })
+			// draft for copy review (D1062-2)
+			err := fmt.Errorf("%w after %s: %s", errDrainQuietBound, drainQuietBound, w.describe())
+			// draft for copy review (D1062-4)
+			d.logf("agent: drain %s: %v", step, err)
+			return err
+		}
+		d.note(func() { d.waiting = w })
+		if now.Sub(logged) >= drainQuietLogEvery {
+			logged = now
+			// draft for copy review (D1062-1)
+			d.logf("agent: drain %s: waiting %s for the box to settle: %s", step, waited.Round(time.Second), w.describe())
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("%w: held %v, %+v", ctx.Err(), held, q)
-		case <-t.C:
+			if held {
+				return fmt.Errorf("%w: held %v, %+v", ctx.Err(), h, q)
+			}
+			return fmt.Errorf("%w: %+v", ctx.Err(), q)
+		case <-tick:
 		}
 	}
 }

@@ -284,6 +284,9 @@ type maintenanceDrainStatus struct {
 	Step        *string `json:"step"`
 	Result      *string `json:"result"`
 	Error       *string `json:"error"`
+	// Waiting is what the agent's move step waits on to settle, or gave
+	// up waiting on, by host (#1062); null when it is not waiting.
+	Waiting *drainWaiting `json:"waiting"`
 }
 type maintenanceProcessStatus struct {
 	State          string  `json:"state"`

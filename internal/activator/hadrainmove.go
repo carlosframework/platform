@@ -9,6 +9,7 @@ package activator
 import (
 	"context"
 	"errors"
+	"path"
 	"sort"
 	"time"
 
@@ -47,24 +48,69 @@ func (q DrainQuiet) Zero() bool { return q == DrainQuiet{} }
 
 // DrainQuietNow counts what is still settling, memory only.
 func (a *Service) DrainQuietNow() DrainQuiet {
-	owed := len(lease.PendingObligations())
+	q, _ := a.DrainQuietNamed()
+	return q
+}
+
+// DrainQuietHosts names the hosts behind each DrainQuiet count (#1062),
+// sorted, one name per count: a host can appear more than once in Owed
+// (an owed marker and an owed release, say).
+type DrainQuietHosts struct {
+	Waking     []string `json:"waking"`
+	Stopping   []string `json:"stopping"`
+	Recovering []string `json:"recovering"`
+	// Owed names each release obligation by its host: an owed marker by
+	// its lock's host (the key itself when it is not a lock), then owed
+	// legacy releases, retained failed wakes and open release commands.
+	Owed []string `json:"owed"`
+}
+
+// DrainQuietNamed is DrainQuietNow with the hosts behind each count, read
+// in the same critical section, memory only.
+func (a *Service) DrainQuietNamed() (DrainQuiet, DrainQuietHosts) {
+	obligations := lease.PendingObligations()
+	n := DrainQuietHosts{Waking: []string{}, Stopping: []string{}, Recovering: []string{}, Owed: []string{}}
+	for _, o := range obligations {
+		n.Owed = append(n.Owed, obligationHost(o.Key))
+	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	q := DrainQuiet{Owed: owed + len(a.unprovenWakes) + len(a.owedReleases) + len(a.releaseOps)}
-	for _, e := range a.entries {
+	for host := range a.unprovenWakes {
+		n.Owed = append(n.Owed, host)
+	}
+	for o := range a.owedReleases {
+		n.Owed = append(n.Owed, o.host)
+	}
+	for host := range a.releaseOps {
+		n.Owed = append(n.Owed, host)
+	}
+	for host, e := range a.entries {
 		switch e.state {
 		case actWaking:
-			q.Waking++
+			n.Waking = append(n.Waking, host)
 		case actStopping:
-			q.Stopping++
+			n.Stopping = append(n.Stopping, host)
 		}
 	}
-	for _, l := range a.haLoss.hosts {
+	for host, l := range a.haLoss.hosts {
 		if l.running || l.recovery != nil {
-			q.Recovering++
+			n.Recovering = append(n.Recovering, host)
 		}
 	}
-	return q
+	a.mu.Unlock()
+	for _, s := range [][]string{n.Waking, n.Stopping, n.Recovering, n.Owed} {
+		sort.Strings(s)
+	}
+	q := DrainQuiet{Waking: len(n.Waking), Stopping: len(n.Stopping), Recovering: len(n.Recovering), Owed: len(n.Owed)}
+	return q, n
+}
+
+// obligationHost is the host of an owed marker's lock key
+// (<prefix>/<host>/lock.json, haOwedKey), or the key itself.
+func obligationHost(key string) string {
+	if path.Base(key) == "lock.json" && path.Dir(key) != "." {
+		return path.Base(path.Dir(key))
+	}
+	return key
 }
 
 // DrainHost is one awake host the drain must release (§25.4 step 3).

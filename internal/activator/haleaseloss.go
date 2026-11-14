@@ -85,6 +85,20 @@ func (a *Service) latchHALossLocked(e *actEntry) {
 	a.pokeMoveLocked(e.host)
 }
 
+// endHARecoveryLocked is e leaving a.entries (a failed wake's cleanup, or
+// finishStop): if e was its loss's recovery entry, that recovery is over
+// (#1062). The loss stays latched, so local wakes are still refused, and
+// the next request starts a new recovery; only a recovery's healthy, newly
+// acquired replica discharges a loss. Left set, l.recovery named a gone
+// entry, so the drain counted it as recovering forever: only a new
+// recovery replaced it, and none starts without demand for a route that
+// is still there and eligible. Under a.mu.
+func (a *Service) endHARecoveryLocked(e *actEntry) {
+	if l := e.haRecovery; l != nil && l.recovery == e {
+		l.recovery = nil
+	}
+}
+
 func haUnexpectedLoss(e *actEntry, err error) bool {
 	return err != nil && (!e.haReleasing || !errors.Is(err, lease.ErrSpent))
 }

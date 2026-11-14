@@ -213,5 +213,6 @@ func (cmd *groupMaintenanceCommand) handoverStatus(ctx context.Context) (mainten
 	if s.Step != "" {
 		ds.Step = &s.Step
 	}
+	ds.Waiting = s.Waiting
 	return fs, ds
 }

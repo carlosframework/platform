@@ -48,6 +48,7 @@ func (r *recorder) events() []string {
 type fakeDrainAct struct {
 	rec   *recorder
 	quiet func() activator.DrainQuiet
+	named func() activator.DrainQuietHosts
 	stop  func(ctx context.Context, host string) (activator.DrainRelease, error)
 	owner func(rt registry.Route) (string, int64, bool)
 
@@ -82,6 +83,13 @@ func (f *fakeDrainAct) DrainQuietNow() activator.DrainQuiet {
 		return activator.DrainQuiet{}
 	}
 	return f.quiet()
+}
+func (f *fakeDrainAct) DrainQuietNamed() (activator.DrainQuiet, activator.DrainQuietHosts) {
+	q := f.DrainQuietNow()
+	if f.named == nil {
+		return q, activator.DrainQuietHosts{}
+	}
+	return q, f.named()
 }
 func (f *fakeDrainAct) quietCalls() int {
 	f.mu.Lock()

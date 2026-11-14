@@ -2324,6 +2324,7 @@ func (a *Service) wake(e *actEntry) {
 		a.rememberStopLocked(e.host, outcome)
 		a.cancelHeldLegsLocked(e, 0)
 		delete(a.entries, e.host) // next request retries from scratch
+		a.endHARecoveryLocked(e)
 	} else {
 		e.state = actAwake
 		e.sidecar, e.sidecarWanted = w.sidecar, w.sidecarWanted
@@ -5482,6 +5483,7 @@ func (a *Service) finishStop(e *actEntry, outcome *stopObservation) {
 	republish := e.worker || a.publishesLocked(e)
 	a.cancelHeldLegsLocked(e, 0)
 	delete(a.entries, e.host)
+	a.endHARecoveryLocked(e)
 	// A resident's stop, as it is forgotten (Plan 3 Task 8): a crash or a
 	// lost lease backs off; any other stop is restarted on the next tick.
 	a.noteResidentStopLocked(e)
