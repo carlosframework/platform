@@ -51,7 +51,7 @@ func opsPlanAccount(t *testing.T, fx *consoleFixture, owner string) *Account {
 // free assignment, published, with a throttle and a lapse mark.
 func opsSponsoredRow(t *testing.T, fx *consoleFixture, ops *Account) *AccountPlanRow {
 	t.Helper()
-	if _, err := fx.st.SetAccountPlan(ops.ID, "free", nil, 0, PlanSourceSponsored, &plans.Limits{RunningThings: 1}, "rehearsal", "paul@example.com", planNow); err != nil {
+	if _, err := fx.st.SetAccountPlan(ops.ID, "free", nil, PlanSourceSponsored, &plans.Limits{RunningThings: 1}, "rehearsal", "paul@example.com", planNow); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := fx.st.db.Exec(`UPDATE account_plans SET lapse_since = ?, throttle = '{"bandwidth":true,"until":"2099-01-01T00:00:00Z"}' WHERE account_id = ?`, planNow.Unix(), ops.ID); err != nil {
@@ -238,7 +238,7 @@ func TestPlanExemptPlanDoorRefuses(t *testing.T) {
 	if row, _ := fx.st.AccountPlan(ops.ID); row != nil {
 		t.Fatalf("refused POST wrote %+v", row)
 	}
-	if err := fx.srv.applyAccountPlan(context.Background(), ops, "personal", nil, 0, PlanSourceOperator, nil, "r", "x", planNow); err == nil {
+	if err := fx.srv.applyAccountPlan(context.Background(), ops, "personal", nil, PlanSourceOperator, nil, "r", "x", planNow); err == nil {
 		t.Fatal("a plan transition wrote ops's plan")
 	}
 	if row, _ := fx.st.AccountPlan(ops.ID); row != nil {
@@ -280,18 +280,15 @@ func TestPlanExemptHasNoBilling(t *testing.T) {
 		t.Fatal("another account's page is exempt")
 	}
 
-	// The doors: Checkout, change, renewal, seats, portal.
+	// The doors: Checkout, change, renewal, portal.
 	c := signInPaul(t, bf.consoleFixture)
 	csrf := sessionToken(t, bf.consoleFixture, c)
-	for _, door := range []string{"checkout", "change", "renewal", "seats", "portal", "confirm"} {
+	for _, door := range []string{"checkout", "change", "renewal", "portal", "confirm"} {
 		status, loc, _ := postForm(t, c, bf.ts.URL+"/a/"+ops.Sqid+"/billing/"+door,
 			url.Values{"csrf": {csrf}, "plan": {"personal"}, "currency": {"usd"}, "renewal": {"stop"}})
 		if status != http.StatusSeeOther || loc != billingPagePath(ops.Sqid) {
 			t.Errorf("%s for ops = %d -> %q, want the billing page", door, status, loc)
 		}
-	}
-	if team, err := bf.srv.billingTeam(ops); err != nil || team != nil {
-		t.Fatalf("ops billing team = %+v, %v", team, err)
 	}
 	bf.fake.Lock()
 	sent := bf.fake.Calls
@@ -310,12 +307,12 @@ var planExemptSites = []string{
 	"EnsureDefaultPlans", "publishAccountLimits", "EffectiveLimits",
 	// Caps and lifecycle (req 2).
 	"checkMemberCap", "pdfPlanCheck", "lapseEligible", "planBanner", "writePlanWarnings",
-	"transitionAccountPlan", "membershipTransition",
+	"transitionAccountPlan",
 	// Free accounts (req 3).
 	"checkNewFreeAccount",
 	// Billing (req 4).
 	"billingPageInputFor",
-	"billingTeam", "handleUpgrade", "billingOwner", "holdBilling",
+	"handleUpgrade", "billingOwner", "holdBilling",
 	"openBillingProblemTx", "handleAPIBillingHouse",
 	// The plan door (req 5).
 	"accountPlanDoor",

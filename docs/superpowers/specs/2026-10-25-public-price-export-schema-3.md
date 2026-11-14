@@ -7,6 +7,26 @@ replaces schema 2, which replaced schema 1 (amadan discussion #198). Schema
 1 carried bands, country bands and metered overage rates, and schema 2
 dropped all three. Schema 3 adds team plans, which are priced per member.
 
+## Since catalog 2026-11-14-v1: flat plans (#1033)
+
+Every plan is flat, priced on resources, with no limit on people except
+the free plan's. The schema number stays 3, because a schema 3 reader
+already treats a plan with no `team` block as flat. What a page sees:
+
+- No plan has a `team` block. `annual_minor` is the whole account's
+  yearly price, and `limits` are the catalog's own.
+- Every plan has `name`, what people see it called. The key `community`
+  is named "Teams"; the other plans are named after their keys
+  ("Personal"). Show `name`, and keep using `key` for links and the
+  checkout form.
+- `max_members` is set only on the free plan (3). No other plan caps
+  people.
+- Plans are ordered by price in the default currency, unpaid first.
+
+The sections below describe schema 3 as it was written for team plans.
+They still hold for a catalog that has them, which this console no longer
+loads.
+
 ## What changed from schema 2 (for the website)
 
 1. `schema` is `3`. A page that reads schema 2 must refuse this file, and

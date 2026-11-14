@@ -80,7 +80,7 @@ func TestBuyAdmissionNeutralityGuard(t *testing.T) {
 					}
 				}
 				if tc.name == "plan" {
-					if _, err := f.st.SetAccountPlan(f.acct.ID, "free", nil, 0, PlanSourceOperator, nil, "test", "operator", now); err != nil {
+					if _, err := f.st.SetAccountPlan(f.acct.ID, "free", nil, PlanSourceOperator, nil, "test", "operator", now); err != nil {
 						t.Fatal(err)
 					}
 				}

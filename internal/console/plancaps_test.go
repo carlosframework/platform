@@ -111,7 +111,7 @@ func TestRunningThingsCapUsesEffectiveLimits(t *testing.T) {
 	fx := newConsoleFixture(t)
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
 	acct := planAccount(t, fx, 501)
-	if _, err := fx.st.SetAccountPlan(acct.ID, "free", nil, 0, PlanSourceSponsored, &plans.Limits{RunningThings: 300}, "existing account", "ops@example.com", planNow); err != nil {
+	if _, err := fx.st.SetAccountPlan(acct.ID, "free", nil, PlanSourceSponsored, &plans.Limits{RunningThings: 300}, "existing account", "ops@example.com", planNow); err != nil {
 		t.Fatal(err)
 	}
 	for i := range 4 {
@@ -134,7 +134,7 @@ func TestSidecarCap(t *testing.T) {
 	if err := fx.srv.checkSidecars(context.Background(), acct, "shop"); !isCap(err) {
 		t.Fatalf("free, one sidecar: %v, want a plan cap", err)
 	}
-	if _, err := fx.st.SetAccountPlan(acct.ID, "personal", nil, 0, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
+	if _, err := fx.st.SetAccountPlan(acct.ID, "personal", nil, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
 		t.Fatal(err)
 	}
 	for _, n := range []string{"w2", "w3", "w4"} {
@@ -157,7 +157,7 @@ func TestNewFreeAccountCap(t *testing.T) {
 	if err := fx.srv.checkNewFreeAccount(owner); !isCap(err) {
 		t.Fatalf("owner of one free account: %v, want a plan cap", err)
 	}
-	if _, err := fx.st.SetAccountPlan(acct.ID, "personal", nil, 0, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
+	if _, err := fx.st.SetAccountPlan(acct.ID, "personal", nil, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
 		t.Fatal(err)
 	}
 	if err := fx.srv.checkNewFreeAccount(owner); err != nil {
@@ -180,7 +180,7 @@ func TestFleetsAndCustomDomainsFollowThePlan(t *testing.T) {
 	if !isCap(fx.srv.checkFleets(acct)) || !isCap(fx.srv.checkCustomDomains(acct)) {
 		t.Fatal("free plan allowed fleets or custom domains")
 	}
-	if _, err := fx.st.SetAccountPlan(acct.ID, "personal", nil, 0, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
+	if _, err := fx.st.SetAccountPlan(acct.ID, "personal", nil, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
 		t.Fatal(err)
 	}
 	if fx.srv.checkFleets(acct) != nil || fx.srv.checkCustomDomains(acct) != nil {

@@ -33,8 +33,11 @@ import (
 //     a definite restore applied in the same period, from the item the
 //     restore's answer names;
 //   - an upgrade (Call 4) is one ProrateNow swap of the plan item's price, to
-//     a plan whose lowest yearly total in the configured book is higher and
-//     that offers every pack held, priced from the subscription's own book.
+//     a plan whose yearly price in the configured book is higher and that
+//     offers every pack held, at quantity 1. Only a subscription on the
+//     configured book upgrades in place: an earlier book (before
+//     2026-11-14-v1) priced Teams and Business per member, so one of its
+//     plan prices at quantity 1 is not the plan's price (#1033).
 //
 // A charge needs confirmation (the confirm page, with a local estimate) and a
 // fresh sign-in proof. Renewal is one renewal operation and needs neither.
@@ -423,11 +426,15 @@ func (s *Server) packChangeLocked(h billingHold, ctx context.Context, acct *Acco
 }
 
 // upgradeLocked is a plan upgrade (Call 4) on the fresh allowance read: one
-// ProrateNow swap of the plan item's price, at the team's billed members or 1.
+// ProrateNow swap of the plan item's price, at quantity 1, on a subscription
+// under the configured book.
 func (s *Server) upgradeLocked(h billingHold, ctx context.Context, acct *Account, b *billingAccount, sub *billing.Subscription, purchase billing.Purchase, ask changeAsk, now time.Time) (changeReply, error) {
 	cat, prices, book := s.cfg.PlanCatalog, s.billing.cfg.Prices, s.billing.cfg.Book
 	if ask.Plan == purchase.Plan {
 		return changeReply{}, errChangeNone
+	}
+	if purchase.Book != book.Version {
+		return changeReply{}, errChangeBook
 	}
 	// Higher in the configured book, and offering every pack held: on the
 	// subscription now, or still paid for until renewal (a pack reduced to
@@ -444,7 +451,7 @@ func (s *Server) upgradeLocked(h billingHold, ctx context.Context, acct *Account
 	if !okFrom || !okTo || total <= floor || !offersAll(cat.Plans[ask.Plan], heldPacks(held)) {
 		return changeReply{}, errChangeBook
 	}
-	// Priced from the subscription's own book.
+	// Priced from the subscription's own book, which is the configured one.
 	price, ok := prices.ID(billing.PriceRef{Book: purchase.Book, Kind: billing.KindPlan, Name: ask.Plan, Currency: sub.Currency})
 	if !ok {
 		return changeReply{}, errChangeBook
@@ -453,14 +460,7 @@ func (s *Server) upgradeLocked(h billingHold, ctx context.Context, acct *Account
 	if !ok {
 		return changeReply{}, errAllowanceMismatch
 	}
-	qty := int64(1)
-	if t := cat.Plans[ask.Plan].Team; t != nil {
-		members, err := s.store.MemberCount(acct.ID)
-		if err != nil {
-			return changeReply{}, err
-		}
-		qty = int64(t.Billed(members))
-	}
+	const qty = 1
 	if !ask.Confirmed {
 		q := changeQuote{Currency: sub.Currency}
 		newAnnual, okNew := s.configuredPrice(purchase.Book, billing.KindPlan, ask.Plan, sub.Currency)
@@ -479,7 +479,7 @@ func (s *Server) upgradeLocked(h billingHold, ctx context.Context, acct *Account
 		return changeReply{}, err
 	}
 	return s.settleSuccessLocked(h, ctx, acct, out, now, changeReply{Kind: "ok", Done: doneUpgrade,
-		Text: fmt.Sprintf(billingCopy["done.upgrade.flash"], planLabel(ask.Plan))}), nil
+		Text: fmt.Sprintf(billingCopy["done.upgrade.flash"], s.planLabel(ask.Plan))}), nil
 }
 
 // configuredPrice is a yearly price from the configured book, known only when

@@ -708,7 +708,7 @@ func TestRootfsCreateUnderPlansMintsAlwaysOn(t *testing.T) {
 	fx, token := rootfsReadyFleetApp(t, "code-rfs-create-plans", false)
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
 	ops, _ := fx.st.AccountBySqid(fx.sqid)
-	if _, err := fx.st.SetAccountPlan(ops.ID, "personal", nil, 0, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
+	if _, err := fx.st.SetAccountPlan(ops.ID, "personal", nil, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
 		t.Fatal(err)
 	}
 	if code, out := createShop(t, fx, token, `{"host":"shop.example.com"}`); code != http.StatusCreated {

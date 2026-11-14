@@ -43,7 +43,7 @@ func atRunningCap(t *testing.T, fx *consoleFixture, capN int) *Account {
 		}
 		capsApp(t, fx, acct, fmt.Sprintf("filler%02d", i))
 	}
-	if _, err := fx.st.SetAccountPlan(acct.ID, "free", nil, 0, PlanSourceSponsored, &plans.Limits{RunningThings: capN}, "test", "ops@example.com", planNow); err != nil {
+	if _, err := fx.st.SetAccountPlan(acct.ID, "free", nil, PlanSourceSponsored, &plans.Limits{RunningThings: capN}, "test", "ops@example.com", planNow); err != nil {
 		t.Fatal(err)
 	}
 	return acct
@@ -55,7 +55,7 @@ func raiseRunningCap(t *testing.T, fx *consoleFixture, acct *Account, by int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fx.st.SetAccountPlan(acct.ID, "free", nil, 0, PlanSourceSponsored, &plans.Limits{RunningThings: n + by}, "test", "ops@example.com", planNow); err != nil {
+	if _, err := fx.st.SetAccountPlan(acct.ID, "free", nil, PlanSourceSponsored, &plans.Limits{RunningThings: n + by}, "test", "ops@example.com", planNow); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -169,7 +169,7 @@ func sponsorCustomDomains(t *testing.T, fx *consoleFixture, acct *Account) {
 	}
 	sp := *row.Sponsored
 	sp.CustomDomains = true
-	if _, err := fx.st.SetAccountPlan(acct.ID, "free", nil, 0, PlanSourceSponsored, &sp, "test", "ops@example.com", planNow); err != nil {
+	if _, err := fx.st.SetAccountPlan(acct.ID, "free", nil, PlanSourceSponsored, &sp, "test", "ops@example.com", planNow); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -333,7 +333,7 @@ func TestNewAccountAllowedWhenTheOtherIsPaid(t *testing.T) {
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
 	governOps(fx) // the fixture account is ops
 	ops, _ := fx.st.AccountBySqid(fx.sqid)
-	if _, err := fx.st.SetAccountPlan(ops.ID, "personal", nil, 0, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
+	if _, err := fx.st.SetAccountPlan(ops.ID, "personal", nil, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
 		t.Fatal(err)
 	}
 	token := cliToken(t, fx, "paul@keymail.dev", "code-cap-acct-paid")
@@ -421,7 +421,7 @@ func TestFreeAccountCapIsExactUnderConcurrentCreates(t *testing.T) {
 	if err := fx.st.CreateAccount(paidID, "cdef", "Paid", "carol@keymail.dev", planNow); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fx.st.SetAccountPlan(paidID, "personal", nil, 0, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
+	if _, err := fx.st.SetAccountPlan(paidID, "personal", nil, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
 		t.Fatal(err)
 	}
 	token := cliToken(t, fx, "carol@keymail.dev", "code-cap-acct-race")
@@ -589,7 +589,7 @@ func TestScheduleMinimumOnAPaidPlan(t *testing.T) {
 	fx, token := scheduleFixture(t, "code-cap-schedule-paid")
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
 	ops, _ := fx.st.AccountBySqid(fx.sqid)
-	if _, err := fx.st.SetAccountPlan(ops.ID, "personal", nil, 0, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
+	if _, err := fx.st.SetAccountPlan(ops.ID, "personal", nil, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
 		t.Fatal(err)
 	}
 	if status := setSchedule(t, fx, token, `{"name":"minutely","every":"1m","path":"/jobs/x"}`); status != http.StatusOK {

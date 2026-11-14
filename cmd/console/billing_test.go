@@ -91,7 +91,7 @@ func TestBillingConfigRefuses(t *testing.T) {
 	if err := os.WriteFile(approved, []byte(strings.Replace(string(src), `"status": "draft"`, `"status": "approved"`, 1)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(otherCatalog, []byte(strings.Replace(string(src), `"2026-10-20-v1"`, `"2026-01-01-v0"`, 1)), 0o600); err != nil {
+	if err := os.WriteFile(otherCatalog, []byte(strings.Replace(string(src), `"2026-11-14-v1"`, `"2026-01-01-v0"`, 1)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	cases := []struct {

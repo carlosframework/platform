@@ -32,7 +32,7 @@ func TestCheckDoorPlanGateFirst(t *testing.T) {
 	f.start(t)
 	holdBuyName(t, f, "held.com")
 	holdBuyName(t, f, "www.wwwheld.com")
-	if _, err := f.st.SetAccountPlan(f.acct.ID, "free", nil, 0, PlanSourceOperator, nil, "test", "operator", time.Now()); err != nil {
+	if _, err := f.st.SetAccountPlan(f.acct.ID, "free", nil, PlanSourceOperator, nil, "test", "operator", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	tok := buyToken(t, f)
@@ -222,7 +222,7 @@ func TestCheckLimiterPerAccountAndDeployment(t *testing.T) {
 	// Six independent paid accounts can spend at most 120 deployment tokens.
 	for i := 0; i < 6; i++ {
 		acct := planAccount(t, f.consoleFixture, int64(700+i))
-		if _, err := f.st.SetAccountPlan(acct.ID, "personal", nil, 0, PlanSourceOperator, nil, "test", "operator", time.Now()); err != nil {
+		if _, err := f.st.SetAccountPlan(acct.ID, "personal", nil, PlanSourceOperator, nil, "test", "operator", time.Now()); err != nil {
 			t.Fatal(err)
 		}
 		if err := f.st.SetBillingCustomer(acct.ID, fmt.Sprintf("cus_limit_%d", i), time.Now()); err != nil {

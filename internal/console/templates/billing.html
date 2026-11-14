@@ -45,10 +45,6 @@
   {{range $.Billing.StartOver}}<input type="hidden" name="{{.Name}}" value="{{.Value}}">
   {{end}}<button class="linkish" type="submit">{{billingText "button.start_over"}}</button>
 </form></div>{{end}}
-{{if eq . "match_seats"}}<div class="settings-row"><form method="post" action="{{$.Base}}/billing/seats">
-  <input type="hidden" name="csrf" value="{{$.CSRF}}">
-  <button type="submit">{{billingText "button.match_seats"}}</button>
-</form></div>{{end}}
 {{if eq . "resume"}}<div class="settings-row"><form method="post" action="{{$.Base}}/billing/renewal">
   <input type="hidden" name="csrf" value="{{$.CSRF}}">
   <input type="hidden" name="renewal" value="resume">
@@ -80,7 +76,6 @@
       <label><input type="radio" name="plan" value="{{.Name}}"{{if .Checked}} checked{{end}} required aria-describedby="plan-{{.Name}}-cost{{if .Includes}} plan-{{.Name}}-incl{{end}}"> <span class="plan-name">{{.Label}}</span></label>
       <span class="plan-cost" id="plan-{{.Name}}-cost">
       {{range .Prices}}<span class="small price price-{{.Code}}" data-currency="{{.Code}}">{{.Text}}</span>
-      {{end}}{{range .Totals}}<span class="small price price-{{.Code}} total" data-currency="{{.Code}}">{{.Text}}</span>
       {{end}}</span>
     </p>
     {{if .Includes}}<ul class="plan-incl" id="plan-{{.Name}}-incl">

@@ -116,11 +116,7 @@ func TestSponsorUnlimitedOverflowsNothing(t *testing.T) {
 	// Merged over every plan of the example catalog, nothing is held back.
 	cat := examplePlanCatalog(t)
 	for name, p := range cat.Plans {
-		members := 0
-		if p.Team != nil {
-			members = 2
-		}
-		got, err := cat.Effective(name, nil, &l, members)
+		got, err := cat.Effective(name, nil, &l)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
@@ -153,7 +149,7 @@ func TestSettleLaunchSponsorship(t *testing.T) {
 	ctx := context.Background()
 	old := planAccount(t, fx, 501)
 	assigned := planAccount(t, fx, 502)
-	if _, err := fx.st.SetAccountPlan(assigned.ID, "personal", nil, 0, PlanSourceOperator, nil, "upgraded", "ops@example.com", planNow); err != nil {
+	if _, err := fx.st.SetAccountPlan(assigned.ID, "personal", nil, PlanSourceOperator, nil, "upgraded", "ops@example.com", planNow); err != nil {
 		t.Fatal(err)
 	}
 	assignedRow, _ := fx.st.AccountPlan(assigned.ID)
@@ -371,7 +367,7 @@ func TestDefaultPlanAccountStillRefusedADaemon(t *testing.T) {
 // The billing page writes the sponsorship's figure as "Unlimited".
 func TestBillingShowsTheSponsorshipAsUnlimited(t *testing.T) {
 	sponsored := sponsorUnlimited()
-	l, err := sponsorCatalog(t, sponsorCutoffAt).Effective("free", nil, &sponsored, 0)
+	l, err := sponsorCatalog(t, sponsorCutoffAt).Effective("free", nil, &sponsored)
 	if err != nil {
 		t.Fatal(err)
 	}

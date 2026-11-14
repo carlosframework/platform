@@ -135,7 +135,7 @@ func TestBillingSyncGracePassAndOperatorDoNotDeadlock(t *testing.T) {
 						if i%2 == 1 {
 							plan = "free"
 						}
-						if err := bf.srv.applyAccountPlan(context.Background(), bf.acct, plan, nil, 0, PlanSourceOperator, nil, "race", "ops@example.com", now); err != nil {
+						if err := bf.srv.applyAccountPlan(context.Background(), bf.acct, plan, nil, PlanSourceOperator, nil, "race", "ops@example.com", now); err != nil {
 							t.Errorf("applyAccountPlan: %v", err)
 						}
 					}

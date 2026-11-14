@@ -23,8 +23,8 @@ type billingFact struct {
 	Created           time.Time
 	Apps              int
 	Plan              string
+	PlanName          string // what people see Plan called (Catalog.DisplayName); set by billingRevenueNow
 	Packs             map[string]int
-	Seats             int
 	PlanSource        string
 	Sponsored         bool // the plan row's source is sponsored, or it carries sponsored limits
 	House             bool // a billing_house row
@@ -51,7 +51,7 @@ type billingFact struct {
 func (s *Store) BillingFacts() ([]billingFact, error) {
 	rows, err := s.db.Query(`SELECT a.id, a.sqid, a.name, a.created_at,
  (SELECT COUNT(*) FROM apps WHERE apps.account_id = a.id AND apps.deleted_at = 0),
- COALESCE(p.plan, ''), COALESCE(p.packs, '{}'), COALESCE(p.seats, 0), COALESCE(p.source, ''), COALESCE(p.sponsored, ''),
+ COALESCE(p.plan, ''), COALESCE(p.packs, '{}'), COALESCE(p.source, ''), COALESCE(p.sponsored, ''),
  EXISTS(SELECT 1 FROM billing_house h WHERE h.account_id = a.id),
  COALESCE(b.subscription, ''), COALESCE(b.provider_status, ''), COALESCE(b.currency, ''),
  COALESCE(b.cancel_at_period_end, 0), COALESCE(b.period_end, 0), COALESCE(b.annual_amount, -1),
@@ -73,7 +73,7 @@ func (s *Store) BillingFacts() ([]billingFact, error) {
 		var live bool
 		var firstPaid sql.NullInt64
 		if err := rows.Scan(&f.AccountID, &f.Sqid, &f.Name, &created, &f.Apps,
-			&f.Plan, &packs, &f.Seats, &f.PlanSource, &sponsored, &f.House,
+			&f.Plan, &packs, &f.PlanSource, &sponsored, &f.House,
 			&f.Subscription, &f.ProviderStatus, &f.Currency,
 			&f.CancelAtPeriodEnd, &periodEnd, &f.Annual, &factsRead, &live, &f.Billable, &f.RenewalFailing, &firstPaid); err != nil {
 			return nil, err
@@ -376,6 +376,9 @@ func (s *Server) billingRevenueNow(now time.Time) (billingRevenue, []billingFact
 	facts, err := s.store.BillingFacts()
 	if err != nil {
 		return billingRevenue{}, nil, err
+	}
+	for i := range facts {
+		facts[i].PlanName = s.cfg.PlanCatalog.DisplayName(facts[i].Plan)
 	}
 	// Unknown does not depend on the rates: the inputs read the rates once,
 	// and ARR converts at those.

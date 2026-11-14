@@ -23,55 +23,28 @@ func planRowSponsored(row *AccountPlanRow) bool {
 
 // lapseStarted reports whether moving from old to the new assignment starts
 // a lapse: plans are on, neither assignment is sponsored, and paidFall
-// holds. Team plans are compared at their member counts (plans 6b): the
-// old row's seats, or the live count when it has none, and seats, or the
-// live count, for the new assignment. The live count is read at most once,
-// so both sides see the same figure, and only when a side is a team plan;
-// a count that cannot be read starts nothing.
-func (s *Server) lapseStarted(accountID int64, old *AccountPlanRow, plan string, packs map[string]int, seats int, sponsored *plans.Limits) bool {
+// holds.
+func (s *Server) lapseStarted(old *AccountPlanRow, plan string, packs map[string]int, sponsored *plans.Limits) bool {
 	cat := s.cfg.PlanCatalog
 	if cat == nil || sponsored != nil {
 		return false
 	}
-	oldPlan, oldPacks, oldSeats := cat.DefaultPlan, map[string]int(nil), 0
+	oldPlan, oldPacks := cat.DefaultPlan, map[string]int(nil)
 	if old != nil {
 		if planRowSponsored(old) {
 			return false
 		}
-		oldPlan, oldPacks, oldSeats = old.Plan, old.Packs, old.Seats
+		oldPlan, oldPacks = old.Plan, old.Packs
 	}
-	live, counted := 0, false
-	count := func() (int, error) {
-		if !counted {
-			n, err := s.store.MemberCount(accountID)
-			if err != nil {
-				return 0, err
-			}
-			live, counted = n, true
-		}
-		return live, nil
-	}
-	wasMembers, err := teamMembers(cat, oldPlan, oldSeats, count)
-	if err != nil {
-		log.Printf("console: plan lapse: member count for account %d: %v", accountID, err)
-		return false
-	}
-	nextMembers, err := teamMembers(cat, plan, seats, count)
-	if err != nil {
-		log.Printf("console: plan lapse: member count for account %d: %v", accountID, err)
-		return false
-	}
-	return paidFall(cat, oldPlan, oldPacks, wasMembers, plan, packs, nextMembers)
+	return paidFall(cat, oldPlan, oldPacks, plan, packs)
 }
 
-// paidFall is the one lapse-fall rule (plans 4d), shared by plan changes
-// (lapseStarted) and membership changes (membershipFell): the old
-// assignment was paid (a paid plan or any pack) and a limit the lapse
-// lifecycle governs fell from the old assignment at wasMembers to the new
-// one at nextMembers. An assignment the catalog cannot price starts
-// nothing. Callers rule out sponsored assignments first.
-func paidFall(cat *plans.Catalog, oldPlan string, oldPacks map[string]int, wasMembers int,
-	plan string, packs map[string]int, nextMembers int) bool {
+// paidFall is the one lapse-fall rule (plans 4d), for plan changes
+// (lapseStarted): the old assignment was paid (a paid plan or any pack) and
+// a limit the lapse lifecycle governs fell from the old assignment to the
+// new one. An assignment the catalog cannot price starts nothing. Callers
+// rule out sponsored assignments first.
+func paidFall(cat *plans.Catalog, oldPlan string, oldPacks map[string]int, plan string, packs map[string]int) bool {
 	p, ok := cat.Plans[oldPlan]
 	if !ok {
 		return false
@@ -85,32 +58,15 @@ func paidFall(cat *plans.Catalog, oldPlan string, oldPacks map[string]int, wasMe
 	if !paid {
 		return false
 	}
-	was, err := cat.Effective(oldPlan, oldPacks, nil, wasMembers)
+	was, err := cat.Effective(oldPlan, oldPacks, nil)
 	if err != nil {
 		return false
 	}
-	next, err := cat.Effective(plan, packs, nil, nextMembers)
+	next, err := cat.Effective(plan, packs, nil)
 	if err != nil {
 		return false
 	}
 	return plans.LimitsFell(was, next)
-}
-
-// teamMembers is the member count plan is limited at (plans 6b): seats
-// when billing wrote some, else count(). A plan that is not a team plan
-// (or that the catalog does not have) is 0 without counting: Effective
-// ignores the count there.
-func teamMembers(cat *plans.Catalog, plan string, seats int, count func() (int, error)) (int, error) {
-	if cat == nil {
-		return 0, nil
-	}
-	if p, ok := cat.Plans[plan]; !ok || p.Team == nil {
-		return 0, nil
-	}
-	if seats > 0 {
-		return seats, nil
-	}
-	return count()
 }
 
 // applyAccountPlan is the one way an operator changes an account's plan.
@@ -122,15 +78,13 @@ func teamMembers(cat *plans.Catalog, plan string, seats int, count func() (int, 
 // call, and publishes the account's limits record best-effort (the publish
 // pass retries anything this misses). ErrAccountGone comes back unchanged.
 // With no catalog it writes exactly what Store.SetAccountPlan writes.
-// seats is the paid seat count (plans 6b); the operator door passes 0, so
-// a team plan's limits follow the member count.
-func (s *Server) applyAccountPlan(ctx context.Context, acct *Account, plan string, packs map[string]int, seats int,
+func (s *Server) applyAccountPlan(ctx context.Context, acct *Account, plan string, packs map[string]int,
 	source string, sponsored *plans.Limits, reason, by string, now time.Time) error {
 	return s.transitionAccountPlan(ctx, acct, now, func(old *AccountPlanRow) (bool, error) {
 		// The fall is judged before the write, while the old row is the
 		// one the store holds.
-		fell := s.lapseStarted(acct.ID, old, plan, packs, seats, sponsored)
-		if _, err := s.store.SetAccountPlan(acct.ID, plan, packs, seats, source, sponsored, reason, by, now); err != nil {
+		fell := s.lapseStarted(old, plan, packs, sponsored)
+		if _, err := s.store.SetAccountPlan(acct.ID, plan, packs, source, sponsored, reason, by, now); err != nil {
 			return false, err
 		}
 		if fell {
@@ -161,7 +115,7 @@ func (s *Server) applyAccountPlan(ctx context.Context, acct *Account, plan strin
 // then the store transaction. Nothing takes them the other way round.
 func (s *Server) applyBillingPlan(ctx context.Context, acct *Account, next *billingAccount, plan *planChange, now time.Time) (written, owned bool, err error) {
 	err = s.transitionAccountPlan(ctx, acct, now, func(old *AccountPlanRow) (bool, error) {
-		lapse := plan != nil && s.lapseStarted(acct.ID, old, plan.Plan, plan.Packs, plan.Seats, nil)
+		lapse := plan != nil && s.lapseStarted(old, plan.Plan, plan.Packs, nil)
 		written, owned, err = s.store.SaveBillingSync(next, acct.ID, plan, lapse, lapseCaps, now)
 		return written, err
 	})

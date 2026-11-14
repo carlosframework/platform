@@ -16,7 +16,7 @@ import (
 // is attached read-only so fleet ownership and membership are read in the same
 // transaction. Use a dedicated Store: the attachment lasts for this call.
 // HTTP removal continues to use removeMemberTx and its last-owner guard.
-func (s *Store) RemoveDemoHoldingMember(accountID int64, address string, cfg demo.Config, registryPath string, cat *plans.Catalog, now time.Time) (err error) {
+func (s *Store) RemoveDemoHoldingMember(accountID int64, address string, cfg demo.Config, registryPath string, _ *plans.Catalog, _ time.Time) (err error) {
 	// Preparation works before admission is enabled, but needs the complete
 	// admission tuple. Validate a copy without changing the operator's switch.
 	cfg.Enabled = true
@@ -25,12 +25,6 @@ func (s *Store) RemoveDemoHoldingMember(accountID int64, address string, cfg dem
 	}
 	if accountID == OpsAccountID {
 		return fmt.Errorf("console: the ops account cannot be a demo holding account")
-	}
-	var old *AccountPlanRow
-	if cat != nil {
-		if old, err = s.AccountPlan(accountID); err != nil {
-			return err
-		}
 	}
 	path, err := filepath.Abs(registryPath)
 	if err != nil {
@@ -46,7 +40,7 @@ func (s *Store) RemoveDemoHoldingMember(accountID int64, address string, cfg dem
 			err = fmt.Errorf("console: removal committed but registry detach failed: %w", detachErr)
 		}
 	}()
-	_, err = s.MembershipTransition(accountID, cat, old, removeDemoHoldingMemberWrite(accountID, address, cfg), now)
+	err = s.MembershipTransition(removeDemoHoldingMemberWrite(accountID, address, cfg))
 	return err
 }
 

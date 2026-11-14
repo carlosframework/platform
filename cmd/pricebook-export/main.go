@@ -1,7 +1,9 @@
 // Command pricebook-export writes the public price export (schema 3) a
 // pricing page renders from: a plan catalog and the price book that prices
 // it, joined and byte-stable. The schema is
-// docs/superpowers/specs/2026-10-25-public-price-export-schema-3.md.
+// docs/superpowers/specs/2026-10-25-public-price-export-schema-3.md. Since
+// catalog 2026-11-14-v1 every plan is flat (no team block) and carries the
+// name people see it called (Teams for the key community).
 //
 //	pricebook-export -catalog <file> -book <file> [-o <file>]
 package main

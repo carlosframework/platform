@@ -68,9 +68,8 @@ func TestBillingStateRoundTrips(t *testing.T) {
 		State: billing.StatePaid, Book: "example-v1", Currency: "usd",
 		PeriodEnd: billingNow.AddDate(1, 0, 0), CancelAtPeriodEnd: true,
 		PaidPacks: map[string]int{"apps": 3}, PaidPeriodEnd: billingNow.AddDate(1, 0, 0), SyncedAt: billingNow,
-		Plan: "community", Seats: 11, PaidSeats: 14, Live: true, Collecting: true, PendingUpdate: true,
-		PendingExpires: billingNow.Add(23 * time.Hour), SeatsCheckedAt: billingNow.Add(-time.Hour),
-		SeatDriftAt: billingNow.Add(-2 * time.Hour), SeatDriftMembers: 9, CustomerAttempt: 2,
+		Plan: "community", Live: true, Collecting: true, PendingUpdate: true,
+		PendingExpires: billingNow.Add(23 * time.Hour), CustomerAttempt: 2,
 		CustomerPrepared: &billing.Prepared{Kind: billing.PreparedCustomer, Method: "POST", Path: "/v1/customers",
 			Body: []byte("metadata[account]=bab&\x00\xff"), Key: "customer:bab:2"},
 		CustomerFirstSentAt: billingNow.Add(-3 * time.Minute),
@@ -191,7 +190,7 @@ func TestOneOpenProblemPerReason(t *testing.T) {
 
 func testIntent(accountID int64, id string) checkoutIntent {
 	return checkoutIntent{
-		AccountID: accountID, ID: id, Book: "example-v1", Plan: "community", Currency: "usd", Seats: 12,
+		AccountID: accountID, ID: id, Book: "example-v1", Plan: "community", Currency: "usd",
 		Packs: map[string]int{"apps": 2, "email": 1},
 		Prepared: billing.Prepared{Kind: billing.PreparedCheckout, Method: "POST", Path: "/v1/checkout/sessions",
 			Body: []byte("line_items[0][quantity]=12&metadata[intent]=" + id + "&\x00\xfe\xff\r\n"), Key: "checkout:" + id},

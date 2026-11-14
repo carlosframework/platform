@@ -89,7 +89,7 @@ func TestDemoHoldingMemberWriteRechecksAndRollsBack(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			_, err = st.MembershipTransition(42, nil, nil, func(tx *sql.Tx) error {
+			err = st.MembershipTransition(func(tx *sql.Tx) error {
 				if err := write(tx); err != nil {
 					return err
 				}
@@ -97,7 +97,7 @@ func TestDemoHoldingMemberWriteRechecksAndRollsBack(t *testing.T) {
 					return errors.New("later failure")
 				}
 				return nil
-			}, time.Now())
+			})
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err=%v want %q", err, tc.want)
 			}
@@ -195,7 +195,7 @@ func TestDemoHoldingOpsAccountRefused(t *testing.T) {
 				if _, err := st.db.Exec(`ATTACH DATABASE ? AS demo_holding_registry`, path); err != nil {
 					t.Fatal(err)
 				}
-				_, err = st.MembershipTransition(OpsAccountID, nil, nil, removeDemoHoldingMemberWrite(OpsAccountID, "owner@keymail.dev", cfg), now)
+				err = st.MembershipTransition(removeDemoHoldingMemberWrite(OpsAccountID, "owner@keymail.dev", cfg))
 				want = "not the configured demo holding account"
 			}
 			if err == nil || !strings.Contains(err.Error(), want) {
@@ -260,7 +260,7 @@ VALUES(?, 'another@keymail.dev', 'deploy label', ?, ?, ?, ?, ?, ?)`, id, "deploy
 			if _, err := st.db.Exec(`ATTACH DATABASE ? AS demo_holding_registry`, path); err != nil {
 				t.Fatal(err)
 			}
-			_, err = st.MembershipTransition(42, nil, nil, write, now)
+			err = st.MembershipTransition(write)
 			if (err != nil) != tc.wantRefuse {
 				t.Fatalf("err=%v want refusal=%v", err, tc.wantRefuse)
 			}

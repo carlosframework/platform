@@ -996,7 +996,7 @@ var claimNonAppProbes = map[string]claimProbe{
 			cx.srv.cfg.ZoneHost = zonehosttest.New("ns1.example.test")
 			cx.srv.cfg.DomainCatalog = &domainreg.Catalog{DailyCap: 3}
 			sponsored := sponsorUnlimited()
-			if _, err := cx.st.SetAccountPlan(OpsAccountID, "free", nil, 0, PlanSourceSponsored, &sponsored, "test", "operator", time.Now()); err != nil {
+			if _, err := cx.st.SetAccountPlan(OpsAccountID, "free", nil, PlanSourceSponsored, &sponsored, "test", "operator", time.Now()); err != nil {
 				t.Fatal(err)
 			}
 		},
@@ -1101,26 +1101,6 @@ var claimNonAppProbes = map[string]claimProbe{
 				return "bab's subscription still renews at the provider"
 			}
 			return claimBillingPlanIs(t, cx, "personal")
-		},
-	},
-	"route POST /a/{sqid}/billing/seats": {
-		setup:  claimSeatsWorld,
-		do:     claimFormReply("/a/bab/billing/seats"),
-		status: http.StatusSeeOther, loc: "/a/bab/billing",
-		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
-			fake := cx.srv.billing.cfg.Provider.(*billingtest.Fake)
-			fake.Lock()
-			var q int64
-			for _, it := range fake.Subs["sub_claim"].Items {
-				if it.PriceID == testPriceID("example-v1/community/usd") {
-					q = it.Quantity
-				}
-			}
-			fake.Unlock()
-			if q != 10 {
-				return fmt.Sprintf("bab's seats are at %d at the provider, want 10", q)
-			}
-			return claimBillingPlanIs(t, cx, "community")
 		},
 	},
 	"route POST /api/cli/billing/house": {
@@ -1463,18 +1443,6 @@ func claimChangeWorld(t *testing.T, cx *claimCase) {
 	fake := cx.srv.billing.cfg.Provider.(*billingtest.Fake)
 	fake.Lock()
 	fake.Subs["sub_claim"] = testPersonalSub("sub_claim", "cus_claim", "bab", "active", map[string]int64{"apps": 2})
-	fake.Unlock()
-}
-
-// claimSeatsWorld is claimBillingWorld on a Community subscription with 13
-// seats, more than bab's members bill (the minimum of 10): Match seats
-// reduces it to 10.
-func claimSeatsWorld(t *testing.T, cx *claimCase) {
-	t.Helper()
-	claimBillingWorld(t, cx)
-	fake := cx.srv.billing.cfg.Provider.(*billingtest.Fake)
-	fake.Lock()
-	fake.Subs["sub_claim"] = testTeamSub("sub_claim", "cus_claim", "bab", "community", "active", 13)
 	fake.Unlock()
 }
 

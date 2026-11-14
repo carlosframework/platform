@@ -203,7 +203,7 @@ func buildOpBillingAccounts(rows []accountMoney, covered bool, in moneyInputs, r
 		f := a.Fact
 		earns, costs, margin := accountFigures(&v.Figures, a, covered, in, r, "accounts."+f.Sqid)
 		v.Rows = append(v.Rows, opBillingAccountRow{
-			Href: opBillingAccountHref(f.Sqid), Name: f.Name, Plan: planLabel(f.Plan), PlanNote: opBillingPlanNote(f),
+			Href: opBillingAccountHref(f.Sqid), Name: f.Name, Plan: f.PlanName, PlanNote: opBillingPlanNote(f),
 			Apps: f.Apps, Earns: earns, Costs: costs, Margin: margin, Joined: opBillingDate(f.Created),
 		})
 	}

@@ -190,7 +190,7 @@ func TestCheckoutStartsSession(t *testing.T) {
 	wantCounts(t, o.counts(), map[string]int{"LiveSubscriptions": 1, "Send": 1})
 	ci := o.intent(t)
 	pnow := o.providerClock()
-	if ci == nil || ci.State != intentOpen || ci.URL != r.Loc || ci.Plan != "personal" || ci.Currency != "usd" || ci.Seats != 0 ||
+	if ci == nil || ci.State != intentOpen || ci.URL != r.Loc || ci.Plan != "personal" || ci.Currency != "usd" ||
 		ci.Book != o.srv.billing.cfg.Book.Version || !reflect.DeepEqual(ci.Packs, map[string]int{"apps": 2}) {
 		t.Fatalf("intent = %+v", ci)
 	}
@@ -216,25 +216,19 @@ func TestCheckoutStartsSession(t *testing.T) {
 	}
 }
 
-func TestCheckoutTeamSeats(t *testing.T) {
-	for _, tc := range []struct {
-		members int
-		qty     int64
-	}{{4, 10}, {13, 13}} {
-		t.Run(fmt.Sprint(tc.members), func(t *testing.T) {
-			o := newCheckoutFixture(t, true)
-			for i := 1; i < tc.members; i++ {
-				if err := o.st.AddMember(o.acct.ID, fmt.Sprintf("m%d@example.com", i), RoleMember, time.Now()); err != nil {
-					t.Fatal(err)
-				}
-			}
-			wantSession(t, o.checkout(t, "plan", "community", "currency", "usd"))
-			ci := o.intent(t)
-			body := checkoutBodyOf(t, ci.Prepared)
-			if ci.Seats != int(tc.qty) || len(body.Items) != 1 || body.Items[0] != (billing.CheckoutItem{PriceID: testPriceID("example-v1/community/usd"), Quantity: tc.qty}) {
-				t.Fatalf("%d members: seats %d items %+v, want %d", tc.members, ci.Seats, body.Items, tc.qty)
-			}
-		})
+// TestCheckoutTeamsIsFlat: Teams is bought at quantity 1 however many
+// people the account has (#1033).
+func TestCheckoutTeamsIsFlat(t *testing.T) {
+	o := newCheckoutFixture(t, true)
+	for i := 1; i < 13; i++ {
+		if err := o.st.AddMember(o.acct.ID, fmt.Sprintf("m%d@example.com", i), RoleMember, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantSession(t, o.checkout(t, "plan", "community", "currency", "usd"))
+	body := checkoutBodyOf(t, o.intent(t).Prepared)
+	if len(body.Items) != 1 || body.Items[0] != (billing.CheckoutItem{PriceID: testPriceID("example-v1/community/usd"), Quantity: 1}) {
+		t.Fatalf("13 people: items %+v, want community at 1", body.Items)
 	}
 }
 
@@ -960,7 +954,7 @@ func TestCheckoutRefusesOperatorRows(t *testing.T) {
 	for _, source := range []string{PlanSourceOperator, PlanSourceSponsored} {
 		t.Run(source, func(t *testing.T) {
 			o := newCheckoutFixture(t, true)
-			if _, err := o.st.SetAccountPlan(o.acct.ID, "personal", nil, 0, source, nil, "set by hand", "op@example.com", time.Now()); err != nil {
+			if _, err := o.st.SetAccountPlan(o.acct.ID, "personal", nil, source, nil, "set by hand", "op@example.com", time.Now()); err != nil {
 				t.Fatal(err)
 			}
 			o.wantRefused(t, o.checkout(t, "plan", "personal", "currency", "usd"), billingCopy["notice.operator_plan"])
@@ -1057,7 +1051,6 @@ func TestPutCheckoutIntentGuards(t *testing.T) {
 	for name, edit := range map[string]func(c *checkoutIntent){
 		"plan":            func(c *checkoutIntent) { c.Plan = "business" },
 		"currency":        func(c *checkoutIntent) { c.Currency = "eur" },
-		"seats":           func(c *checkoutIntent) { c.Seats = 13 },
 		"packs":           func(c *checkoutIntent) { c.Packs = map[string]int{"apps": 3} },
 		"book":            func(c *checkoutIntent) { c.Book = "example-v2" },
 		"first sent":      func(c *checkoutIntent) { c.FirstSentAt = c.FirstSentAt.Add(time.Minute) },

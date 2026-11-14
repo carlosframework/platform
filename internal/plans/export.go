@@ -53,7 +53,10 @@ func FormatMinor(currency string, minor int64) string {
 }
 
 // The public export, schema 3: the catalog and the book joined into what a
-// pricing page renders from. Ordered structs, not maps, at every level whose
+// pricing page renders from. Since catalog 2026-11-14-v1 (#1033) no plan
+// carries a team block, and every plan carries its display name; both
+// changes keep a schema 3 reader correct (a plan with no team block was
+// always flat), so the schema number stays. Ordered structs, not maps, at every level whose
 // order is part of the contract, so the bytes are stable.
 type publicExport struct {
 	Schema                int               `json:"schema"`
@@ -78,27 +81,15 @@ type publicCurrency struct {
 
 type publicPlan struct {
 	Key         string           `json:"key"`
+	Name        string           `json:"name"` // what people see it called (Catalog.DisplayName)
 	Paid        bool             `json:"paid"`
 	Default     bool             `json:"default"`
 	AnnualMinor map[string]int64 `json:"annual_minor"`
 	MemoryMB    int              `json:"memory_mb"`
 	Limits      Limits           `json:"limits"`
 	Packs       []string         `json:"packs"`
-	// Team is set on a team plan: annual_minor is then per member, and
-	// limits are the pooled fields at the plan's minimum members.
-	Team *publicTeam `json:"team,omitempty"`
-	// MaxMembers caps the members on a non-team plan; absent for no cap.
+	// MaxMembers caps the account's people; absent for no cap.
 	MaxMembers int `json:"max_members,omitempty"`
-}
-
-// publicTeam is a team plan's pricing shape: the base plan whose pooled
-// limits multiply, the multiple per member as a decimal string, the member
-// minimum, and which limits are pooled (PooledLimits; disk is not).
-type publicTeam struct {
-	Base       string   `json:"base"`
-	PerMember  string   `json:"per_member"`
-	MinMembers int      `json:"min_members"`
-	Pooled     []string `json:"pooled"`
 }
 
 type publicPack struct {
@@ -148,29 +139,13 @@ func PublicExport(c *Catalog, b *PriceBook) ([]byte, error) {
 		}
 		slices.Sort(packs)
 		pp := publicPlan{
-			Key: name, Paid: p.Paid, Default: name == c.DefaultPlan, AnnualMinor: annual,
+			Key: name, Name: c.DisplayName(name), Paid: p.Paid, Default: name == c.DefaultPlan, AnnualMinor: annual,
 			MemoryMB: TierMemoryMB[p.Limits.MemoryTier], Limits: p.Limits, Packs: packs,
 			MaxMembers: p.MaxMembers,
 		}
-		if t := p.Team; t != nil {
-			lim, err := c.Effective(name, nil, nil, t.MinMembers)
-			if err != nil {
-				return nil, fmt.Errorf("plan %q at its minimum of %d members: %w", name, t.MinMembers, err)
-			}
-			pp.Limits = lim
-			pp.Team = &publicTeam{Base: t.Base, PerMember: t.PerMember(), MinMembers: t.MinMembers, Pooled: slices.Clone(PooledLimits)}
-		}
 		e.Plans = append(e.Plans, pp)
 	}
-	// The cheapest bill a plan can have: a team plan is billed at no fewer
-	// than its minimum members.
-	cheapest := func(p publicPlan) int64 {
-		n := int64(1)
-		if p.Team != nil {
-			n = int64(max(1, p.Team.MinMembers))
-		}
-		return p.AnnualMinor[b.DefaultCurrency] * n
-	}
+	cheapest := func(p publicPlan) int64 { return p.AnnualMinor[b.DefaultCurrency] }
 	sort.Slice(e.Plans, func(i, j int) bool {
 		a, z := e.Plans[i], e.Plans[j]
 		if a.Paid != z.Paid {

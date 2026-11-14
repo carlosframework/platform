@@ -338,9 +338,9 @@ func roleOf(t *testing.T, dbPath string, accountID int64, address string) string
 	return role
 }
 
-// A box-side removal on a live-counted team account goes through the same
-// membership transition as the console's doors: the revision moves (so the
-// console's limits pass republishes) and a fall starts the lapse.
+// A box-side removal on a Teams account removes the person and moves
+// nothing on the plan row: no plan's limits follow its people (#1033), so
+// there is no revision to republish and no lapse.
 func TestCLIMembershipTransition(t *testing.T) {
 	bin := buildConsole(t)
 	tmp := t.TempDir()
@@ -364,7 +364,7 @@ func TestCLIMembershipTransition(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := st.SetAccountPlan(42, "community", nil, 0, console.PlanSourceOperator, nil, "r", "ops@example.com", now); err != nil {
+	if _, err := st.SetAccountPlan(42, "community", nil, console.PlanSourceOperator, nil, "r", "ops@example.com", now); err != nil {
 		t.Fatal(err)
 	}
 	before, err := st.AccountPlan(42)
@@ -385,11 +385,11 @@ func TestCLIMembershipTransition(t *testing.T) {
 	if err != nil || after == nil {
 		t.Fatalf("plan row: %+v, %v", after, err)
 	}
-	if after.Revision != before.Revision+1 {
-		t.Fatalf("revision %d -> %d, want +1", before.Revision, after.Revision)
+	if after.Revision != before.Revision {
+		t.Fatalf("revision %d -> %d, want unchanged", before.Revision, after.Revision)
 	}
-	if after.LapseSince.IsZero() {
-		t.Fatal("14 -> 13 members on a live-counted community row did not start a lapse")
+	if !after.LapseSince.IsZero() {
+		t.Fatal("14 -> 13 people on Teams started a lapse")
 	}
 	if n, err := st.MemberCount(42); err != nil || n != 13 {
 		t.Fatalf("members = %d, %v; want 13", n, err)

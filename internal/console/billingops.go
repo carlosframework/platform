@@ -50,7 +50,7 @@ func opTerminal(state string) bool {
 const (
 	opPack    = "pack"    // a pack quantity change (a charged raise or a free reduction)
 	opPlan    = "plan"    // a plan upgrade
-	opSeat    = "seat"    // a charged seat for one join
+	opSeat    = "seat"    // a charged seat for one join; none since #1033, but an earlier one may still settle
 	opRestore = "restore" // a free raise back to the period's paid quantity
 	opRenewal = "renewal" // stop or resume renewal
 )
@@ -312,6 +312,16 @@ func (s *Store) MarkOpApplied(opID string, provedPeriodEnd, now time.Time) error
 		return err
 	}
 	return tx.Commit()
+}
+
+// consumeSeatAuthorisationTx spends the invite's seat authorisation in the
+// transaction that records the charge it authorised applied (Invariant 2:
+// single use, atomic with applied). No operation has carried one since
+// per-member plans went (#1033); an operation recorded before then may
+// still settle after it. An invite since revoked has nothing left to spend.
+func consumeSeatAuthorisationTx(tx *sql.Tx, token string, now time.Time) error {
+	_, err := tx.Exec(`UPDATE invites SET seat_consumed_at = ? WHERE token = ? AND seat_plan != '' AND seat_consumed_at = 0`, now.Unix(), token)
+	return err
 }
 
 // PutBillingOpState moves an outstanding operation to state (never applied:

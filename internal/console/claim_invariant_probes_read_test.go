@@ -50,7 +50,7 @@ func claimWorldFleet(t *testing.T, cx *claimCase) { t.Helper(); cx.fleet(t) }
 func claimWorldLapse(t *testing.T, cx *claimCase) {
 	t.Helper()
 	cx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
-	if _, err := cx.st.SetAccountPlan(OpsAccountID, "free", nil, 0, PlanSourceOperator, nil, "r", "ops@example.com", time.Now()); err != nil {
+	if _, err := cx.st.SetAccountPlan(OpsAccountID, "free", nil, PlanSourceOperator, nil, "r", "ops@example.com", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if err := cx.st.MarkLapse(OpsAccountID, time.Now()); err != nil {

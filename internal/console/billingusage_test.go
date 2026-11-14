@@ -217,7 +217,7 @@ func TestBillingPageUsageBuyView(t *testing.T) {
 		t.Errorf("want one as-of line, got %d", n)
 	}
 	// The usage spans never read as prices to the currency rules.
-	assertBuyFormPriced(t, pf, body, 1)
+	assertBuyFormPriced(t, pf, body)
 }
 
 // TestBillingPageUsageMember: a member sees the account's usage, in the

@@ -19,10 +19,8 @@ func pdfPlanCatalog(t *testing.T, limit int) *plans.Catalog {
 	t.Helper()
 	cat := examplePlanCatalog(t)
 	for name, p := range cat.Plans {
-		if p.Team == nil {
-			p.Limits.PDFRendersMonth = limit
-			cat.Plans[name] = p
-		}
+		p.Limits.PDFRendersMonth = limit
+		cat.Plans[name] = p
 	}
 	return cat
 }

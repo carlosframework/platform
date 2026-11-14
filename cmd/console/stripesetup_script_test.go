@@ -24,8 +24,10 @@ import (
 
 const (
 	stripeSetupScript = "../../scripts/stripe-setup.sh"
-	approvedBook      = "../../deploy/billing/pricebook-2026-11-01-v1.json"
+	approvedBook      = "../../deploy/billing/pricebook-2026-11-14-v2.json"
+	prevApprovedBook  = "../../deploy/billing/pricebook-2026-11-01-v1.json"
 	draftBook         = "../../deploy/billing/pricebook-2026-10-27-v1.json"
+	flatDraftBook     = "../../deploy/billing/pricebook-2026-11-14-v1.json"
 	sandboxAccount    = "acct_1UVFkoIiAD0xflDQ"
 	liveAccount       = "acct_LiveTest1"
 )
@@ -360,7 +362,7 @@ func TestStripeSetupLiveApply(t *testing.T) {
 		}
 	}
 	for _, p := range fw.Objects["prices"] {
-		if k, _ := p["lookup_key"].(string); !strings.HasPrefix(k, "2026-11-01-v1/") {
+		if k, _ := p["lookup_key"].(string); !strings.HasPrefix(k, "2026-11-14-v2/") {
 			t.Errorf("price %v has lookup key %q, not one of the approved book's", p["id"], k)
 		}
 	}
@@ -373,7 +375,7 @@ func TestStripeSetupLiveApply(t *testing.T) {
 	if got := fw.Objects["webhook_endpoints"][0]["enabled_events"]; !reflect.DeepEqual(got, webhookEvents) {
 		t.Errorf("webhook endpoint events %v, want %v", got, webhookEvents)
 	}
-	for _, want := range []string{"CARLOS_BILLING=live", `"2026-11-01-v1/pack/apps/gbp":"price_`, "rk_live_"} {
+	for _, want := range []string{"CARLOS_BILLING=live", `"2026-11-14-v2/pack/apps/gbp":"price_`, "rk_live_"} {
 		if !strings.Contains(stdout, want) {
 			t.Errorf("stdout lacks %q:\n%s", want, stdout)
 		}
@@ -451,7 +453,7 @@ func TestStripeSetupLiveDryRunSendsNothing(t *testing.T) {
 			}
 		}
 	}
-	if printed == 0 || !strings.Contains(stdout, "2026-11-01-v1/personal/usd") || !strings.Contains(stdout, "CARLOS_BILLING=live") {
+	if printed == 0 || !strings.Contains(stdout, "2026-11-14-v2/personal/usd") || !strings.Contains(stdout, "CARLOS_BILLING=live") {
 		t.Fatalf("the dry run printed no live plan:\n%s", stdout)
 	}
 }
@@ -577,7 +579,7 @@ func TestStripeSetupReplayedArchivedPriceStops(t *testing.T) {
 	fw := w.load()
 	archived := ""
 	for _, p := range fw.Objects["prices"] {
-		if p["lookup_key"] == "2026-11-01-v1/personal/usd" {
+		if p["lookup_key"] == "2026-11-14-v2/personal/usd" {
 			p["active"], p["lookup_key"] = false, nil
 			archived = p["id"].(string)
 		}
@@ -601,8 +603,14 @@ func TestStripeSetupReplayedArchivedPriceStops(t *testing.T) {
 	}
 }
 
-// Every book in deploy/billing loads against the example catalog (the one
-// dev runs), and the newest one is approved for live.
+// Every book in deploy/billing names its own version and a known status.
+// The books that price the example catalog (the one dev runs, and the one
+// the flagship installs) load against it. Books for catalog 2026-10-20-v1
+// priced its per-member team plans, which this console no longer loads
+// (#1033); they stay as the record of what was sold, and a subscription
+// bought under one keeps its price keys. approvedBook is the newest
+// approved book, 2026-11-14-v2 (Paul, 2026-11-14), written from the draft
+// 2026-11-14-v1, which stays as it was.
 func TestRepoPriceBooksLoad(t *testing.T) {
 	cat, err := plans.LoadCatalog("../../internal/plans/testdata/example-catalog.json")
 	if err != nil {
@@ -614,16 +622,107 @@ func TestRepoPriceBooksLoad(t *testing.T) {
 	}
 	slices.Sort(files)
 	name := regexp.MustCompile(`pricebook-(.+)\.json$`)
+	newestApproved, current := "", 0
 	for _, f := range files {
-		book, err := plans.LoadPriceBook(f, cat)
+		b, err := os.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if v := name.FindStringSubmatch(f)[1]; book.Version != v {
-			t.Errorf("%s holds version %q", f, book.Version)
+		var head struct {
+			Version        string `json:"version"`
+			Status         string `json:"status"`
+			CatalogVersion string `json:"catalog_version"`
+		}
+		if err := json.Unmarshal(b, &head); err != nil {
+			t.Fatalf("%s: %v", f, err)
+		}
+		if v := name.FindStringSubmatch(f)[1]; head.Version != v {
+			t.Errorf("%s holds version %q", f, head.Version)
+		}
+		switch head.CatalogVersion {
+		case cat.Version:
+			current++
+			if _, err := plans.LoadPriceBook(f, cat); err != nil {
+				t.Error(err)
+			}
+		case "2026-10-20-v1":
+		default:
+			t.Errorf("%s prices catalog %q, which the repo does not hold", f, head.CatalogVersion)
+		}
+		if head.Status == plans.BookApproved {
+			newestApproved = f
 		}
 	}
-	if newest, _ := plans.LoadPriceBook(files[len(files)-1], cat); !newest.Approved() || files[len(files)-1] != approvedBook {
-		t.Errorf("the newest book %s is not the approved one", files[len(files)-1])
+	if current == 0 {
+		t.Errorf("no book prices the example catalog %s", cat.Version)
+	}
+	if newestApproved != approvedBook {
+		t.Errorf("the newest approved book is %s, not %s", newestApproved, approvedBook)
+	}
+	draft, err := plans.LoadPriceBook(flatDraftBook, cat)
+	if err != nil || draft.Approved() {
+		t.Fatalf("%s: %v, approved %v; want a draft that loads", flatDraftBook, err, err == nil && draft.Approved())
+	}
+}
+
+// The flat book (#1033) on an account that already has the previous
+// approved book's objects: a sandbox --apply of the default (approved flat)
+// book reuses the eight products and adds its 24 prices beside the earlier
+// ones, Teams and Business at their flat yearly price; the printed price map
+// names only the flat book's keys. A live run, dry runs included, refuses the
+// draft it was approved from.
+func TestStripeSetupFlatBook(t *testing.T) {
+	w := newStripeWorld(t, sandboxAccount, false)
+	if stdout, stderr, code := w.run([]string{"PRICE_BOOK=" + prevApprovedBook}, "--apply"); code != 0 {
+		t.Fatalf("earlier book --apply failed (%d):\n%s\n%s", code, stdout, stderr)
+	}
+	stdout, stderr, code := w.run(nil, "--apply")
+	if code != 0 {
+		t.Fatalf("flat --apply failed (%d):\n%s\n%s", code, stdout, stderr)
+	}
+	fw := w.load()
+	if n := len(fw.Objects["products"]); n != 8 {
+		t.Errorf("%d products, want the approved run's 8 reused", n)
+	}
+	if n := len(fw.Objects["prices"]); n != 48 {
+		t.Errorf("%d prices, want 24 per book", n)
+	}
+	want := map[string]float64{
+		"2026-11-14-v2/community/eur": 5000, "2026-11-14-v2/community/usd": 6000, "2026-11-14-v2/community/gbp": 4500,
+		"2026-11-14-v2/business/eur": 50000, "2026-11-14-v2/business/usd": 60000, "2026-11-14-v2/business/gbp": 45000,
+		"2026-11-14-v2/personal/eur": 2400,
+	}
+	for _, p := range fw.Objects["prices"] {
+		k, _ := p["lookup_key"].(string)
+		if amount, ok := want[k]; ok {
+			if p["unit_amount"] != amount {
+				t.Errorf("%s: unit_amount %v, want %v", k, p["unit_amount"], amount)
+			}
+			delete(want, k)
+		}
+	}
+	if len(want) != 0 {
+		t.Errorf("no prices for %v", want)
+	}
+	line := ""
+	for _, l := range strings.Split(stdout, "\n") {
+		if strings.HasPrefix(l, "CARLOS_BILLING_PRICES='") {
+			line = strings.TrimSuffix(strings.TrimPrefix(l, "CARLOS_BILLING_PRICES='"), "'")
+		}
+	}
+	var printed map[string]string
+	if err := json.Unmarshal([]byte(line), &printed); err != nil || len(printed) != 24 {
+		t.Fatalf("printed price map %q: %v, want the flat book's 24 keys", line, err)
+	}
+	for k := range printed {
+		if !strings.HasPrefix(k, "2026-11-14-v2/") {
+			t.Errorf("printed key %q is not the flat book's", k)
+		}
+	}
+
+	live := newStripeWorld(t, liveAccount, true)
+	_, stderr, code = live.run([]string{"STRIPE_LIVE_ACCOUNT=" + liveAccount, "PRICE_BOOK=" + flatDraftBook}, "--live")
+	if code == 0 || !strings.Contains(stderr, "approved") {
+		t.Fatalf("a live dry run of the draft = %d %q, want refused for not being approved", code, stderr)
 	}
 }

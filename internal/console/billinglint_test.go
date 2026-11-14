@@ -525,33 +525,3 @@ func (s *Server) sendPreparedLocked(h billingHold, p int) { if err := s.requireB
 		t.Errorf("a well-formed gate and a mailer's Send: findings %v gates %d", got, n)
 	}
 }
-
-// TestSeatChargeTargetIsTheOnlyQuantityPlanInSeats: the seat code computes a
-// join's restore and charge only through seatJoinTarget, which refuses a
-// charge for uncovered members (plans 6b branch review, Invariant 2, Call
-// 11), so no second calculation in billingseats.go can charge past consent.
-func TestSeatChargeTargetIsTheOnlyQuantityPlanInSeats(t *testing.T) {
-	_, files := parsePackageSources(t)
-	f, ok := files["billingseats.go"]
-	if !ok {
-		t.Fatal("billingseats.go not parsed")
-	}
-	var callers []string
-	for _, d := range f.Decls {
-		fd, ok := d.(*ast.FuncDecl)
-		if !ok || fd.Body == nil {
-			continue
-		}
-		ast.Inspect(fd.Body, func(n ast.Node) bool {
-			if call, ok := n.(*ast.CallExpr); ok {
-				if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "quantityPlan" {
-					callers = append(callers, fd.Name.Name)
-				}
-			}
-			return true
-		})
-	}
-	if !slices.Equal(callers, []string{"seatJoinTarget"}) {
-		t.Fatalf("quantityPlan callers in billingseats.go = %v, want [seatJoinTarget]", callers)
-	}
-}

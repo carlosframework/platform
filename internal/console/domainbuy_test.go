@@ -238,7 +238,7 @@ func TestStartRefusesClaimHeldElsewhereBeforePayment(t *testing.T) {
 }
 func TestStartRefusesFreePlan(t *testing.T) {
 	f := newPurchaseFixture(t)
-	if _, err := f.st.SetAccountPlan(f.acct.ID, "free", nil, 0, PlanSourceOperator, nil, "test", "operator", time.Now()); err != nil {
+	if _, err := f.st.SetAccountPlan(f.acct.ID, "free", nil, PlanSourceOperator, nil, "test", "operator", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	_, _, ref := startQuotedPurchase(f.srv, context.Background(), f.acct, "kass", "shop.com", purchaseContact(), "buyer")

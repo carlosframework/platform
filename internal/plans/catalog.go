@@ -19,6 +19,8 @@ import (
 	"regexp"
 	"slices"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/carlosframework/platform/internal/ratelimit"
 )
@@ -66,16 +68,26 @@ const (
 	MemoryDefault = "default"
 )
 
-// Plan is one plan in a catalog.
+// Plan is one plan in a catalog. Every plan is flat: its price and its
+// limits are the same however many people the account has (#1033; the
+// per-member team plans of catalog 2026-10-20-v1 are gone).
 type Plan struct {
+	// Name is what people see the plan called, when that is not its key
+	// with a capital letter ("Teams" for the key community). Empty means
+	// the key, capitalised (DisplayName). Renaming a key would orphan
+	// every account row, record and price key that names it, so a new
+	// name goes here instead.
+	Name   string   `json:"name,omitempty"`
 	Paid   bool     `json:"paid"`
 	Limits Limits   `json:"limits"`
 	Packs  []string `json:"packs,omitempty"` // pack names this plan may buy
-	// Team makes this a team plan (team.go). Nil on every other plan.
-	Team *Team `json:"team,omitempty"`
-	// MaxMembers caps an account's members on a non-team plan. Zero is no
-	// cap; a team plan may not set it.
+	// MaxMembers caps an account's people (owners and members). Zero is
+	// no cap.
 	MaxMembers int `json:"max_members,omitempty"`
+	// Ceilings, when set, replaces the catalog's ceilings for this plan
+	// alone (CeilingsFor). A plan whose own limits sit near the catalog's
+	// ceilings needs room above them for its packs.
+	Ceilings *Limits `json:"ceilings,omitempty"`
 }
 
 // Pack is one pack type: what a unit adds, and how many units one account
@@ -128,6 +140,9 @@ func LoadCatalog(path string) (*Catalog, error) {
 // ParseCatalog parses and validates a catalog. Unknown fields are refused:
 // a misspelt limit would otherwise read as zero.
 func ParseCatalog(b []byte) (*Catalog, error) {
+	if err := refuseTeamPlans(b); err != nil {
+		return nil, fmt.Errorf("plan catalog: %w", err)
+	}
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	var c Catalog
@@ -144,6 +159,30 @@ func ParseCatalog(b []byte) (*Catalog, error) {
 	sum := sha256.Sum256(canon)
 	c.id = c.Version + "@" + hex.EncodeToString(sum[:])[:12]
 	return &c, nil
+}
+
+// refuseTeamPlans names the problem when a catalog still has a per-member
+// team plan, which the unknown-field refusal would only call "unknown field
+// team". Such a catalog (2026-10-20-v1 and earlier) needs replacing, with
+// the price book that prices it, not loading.
+func refuseTeamPlans(b []byte) error {
+	var raw struct {
+		Plans map[string]map[string]json.RawMessage `json:"plans"`
+	}
+	if json.Unmarshal(b, &raw) != nil {
+		return nil // the strict decode reports it
+	}
+	names := make([]string, 0, len(raw.Plans))
+	for name := range raw.Plans {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		if _, ok := raw.Plans[name]["team"]; ok {
+			return fmt.Errorf("plan %q is a per-member team plan, which this console no longer sells: install a catalog of flat plans (2026-11-14-v1 or later) with the price book that prices it", name)
+		}
+	}
+	return nil
 }
 
 // ID names this catalog's exact content: its version and a digest. A
@@ -200,6 +239,20 @@ func (c *Catalog) validate() error {
 		if err := p.Limits.nonNegative(); err != nil {
 			return fmt.Errorf("plan %q: %w", name, err)
 		}
+		if p.MaxMembers < 0 {
+			return fmt.Errorf("plan %q: max_members may not be negative", name)
+		}
+		if !planNameShape.MatchString(p.Name) {
+			return fmt.Errorf("plan %q: name %q is not 1 to 40 letters, digits, spaces or hyphens starting with a letter", name, p.Name)
+		}
+		if ce := p.Ceilings; ce != nil {
+			if err := ce.nonNegative(); err != nil {
+				return fmt.Errorf("plan %q: ceilings: %w", name, err)
+			}
+			if err := ce.rateAboveDefault(); err != nil {
+				return fmt.Errorf("plan %q: ceilings: %w", name, err)
+			}
+		}
 		if err := p.Limits.rateAboveDefault(); err != nil {
 			return fmt.Errorf("plan %q: %w", name, err)
 		}
@@ -225,7 +278,41 @@ func (c *Catalog) validate() error {
 			return fmt.Errorf("pack %q may only add running_things, disk_bytes, storage_bytes, email_per_day or bandwidth_bytes_month", name)
 		}
 	}
-	return c.validateTeams()
+	return nil
+}
+
+// planNameShape is what a plan's display name may be: empty, or a short
+// run of letters, digits, spaces and hyphens that starts with a letter.
+var planNameShape = regexp.MustCompile(`^(\p{L}[\p{L}\p{N} -]{0,39})?$`)
+
+// DisplayName is what people see plan called: its Name when the catalog
+// sets one, else its key with a capital letter ("personal" is "Personal").
+// A plan the catalog does not have is capitalised too.
+func (c *Catalog) DisplayName(plan string) string {
+	if c != nil {
+		if p, ok := c.Plans[plan]; ok && p.Name != "" {
+			return p.Name
+		}
+	}
+	return Capitalise(plan)
+}
+
+// Capitalise is s with its first letter in upper case.
+func Capitalise(s string) string {
+	if s == "" {
+		return ""
+	}
+	r, n := utf8.DecodeRuneInString(s)
+	return string(unicode.ToUpper(r)) + s[n:]
+}
+
+// CeilingsFor is the ceilings that clamp plan: its own when it sets them,
+// else the catalog's.
+func (c *Catalog) CeilingsFor(plan string) Limits {
+	if p, ok := c.Plans[plan]; ok && p.Ceilings != nil {
+		return *p.Ceilings
+	}
+	return c.Ceilings
 }
 
 func (l Limits) nonNegative() error {
@@ -262,36 +349,18 @@ func (l Limits) additive() Limits {
 }
 
 // Effective is an account's limits: the plan's, plus each pack's quantity
-// times its adds, clamped to the catalog's ceilings, then merged with a
-// sponsored override taking the more generous value per field. Sponsored
-// values are not clamped: a sponsored figure above a ceiling is an explicit
-// operator decision (spec §8.7).
-//
-// On a team plan, members is the account's member count (0 to
-// MaxTeamMembers). Each pooled field is the base plan's times the
-// per-member multiple times the billed members, rounded down; the rest,
-// disk included, are the team plan's own. Packs add flat per account. The
-// pooled fields' ceilings scale by the same factor when it is above 1;
-// idle and rate ceilings never do. On other plans members is ignored.
-func (c *Catalog) Effective(plan string, packs map[string]int, sponsored *Limits, members int) (Limits, error) {
+// times its adds, clamped to the plan's ceilings (CeilingsFor), then merged
+// with a sponsored override taking the more generous value per field.
+// Sponsored values are not clamped: a sponsored figure above a ceiling is
+// an explicit operator decision (spec §8.7). How many people the account
+// has never changes its limits.
+func (c *Catalog) Effective(plan string, packs map[string]int, sponsored *Limits) (Limits, error) {
 	p, ok := c.Plans[plan]
 	if !ok {
 		return Limits{}, fmt.Errorf("%w: %q", ErrUnknownPlan, plan)
 	}
 	l := p.Limits
-	ce := c.Ceilings
-	if t := p.Team; t != nil {
-		if members < 0 || members > MaxTeamMembers {
-			return Limits{}, fmt.Errorf("%w: %d, allowed 0 to %d", ErrTeamMembers, members, MaxTeamMembers)
-		}
-		scale := uint64(t.PerMemberMilli) * uint64(t.Billed(members))
-		if !scalePooled(&l, c.Plans[t.Base].Limits, scale) {
-			return Limits{}, fmt.Errorf("%w: %d members on %q overflows", ErrTeamMembers, members, plan)
-		}
-		if scale > 1000 && !scalePooled(&ce, c.Ceilings, scale) {
-			return Limits{}, fmt.Errorf("%w: %d members on %q overflows the ceilings", ErrTeamMembers, members, plan)
-		}
-	}
+	ce := c.CeilingsFor(plan)
 	names := make([]string, 0, len(packs))
 	for name := range packs {
 		names = append(names, name)

@@ -211,9 +211,6 @@ var routeDecls = []routeDecl{
 	// resuming renewal (billingchange.go). 404 with billing off.
 	{Pattern: "POST /a/{sqid}/billing/change", Handler: (*Server).handleBillingChange},
 	{Pattern: "POST /a/{sqid}/billing/renewal", Handler: (*Server).handleBillingRenewal},
-	// Plans 6b: an owner's Match seats to members (billingseats.go). 404
-	// with billing off.
-	{Pattern: "POST /a/{sqid}/billing/seats", Handler: (*Server).handleBillingSeats},
 	// Plans 6b: an owner's way to the provider's locked portal for cards
 	// and invoices (billingportal.go). 404 with billing off.
 	{Pattern: "POST /a/{sqid}/billing/portal", Handler: (*Server).handleBillingPortal},

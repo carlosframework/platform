@@ -115,15 +115,7 @@ func (s *Server) handleAPIAccountPlanSet(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusBadRequest, msg)
 		return
 	}
-	// Validated at the live member count: the door writes seats 0, so a
-	// team plan's limits follow the members.
-	members, err := s.store.MemberCount(acct.ID)
-	if err != nil {
-		log.Printf("console: api account plan %s: member count: %v", acct.Sqid, err)
-		jsonError(w, http.StatusInternalServerError, planCopySaveFailed)
-		return
-	}
-	if _, err := s.cfg.PlanCatalog.Effective(req.Plan, req.Packs, req.Sponsored, members); err != nil {
+	if _, err := s.cfg.PlanCatalog.Effective(req.Plan, req.Packs, req.Sponsored); err != nil {
 		jsonError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -131,7 +123,7 @@ func (s *Server) handleAPIAccountPlanSet(w http.ResponseWriter, r *http.Request)
 	if req.Sponsored != nil {
 		source = PlanSourceSponsored
 	}
-	if err := s.applyAccountPlan(r.Context(), acct, req.Plan, req.Packs, 0, source, req.Sponsored, reason, addr, time.Now()); err != nil {
+	if err := s.applyAccountPlan(r.Context(), acct, req.Plan, req.Packs, source, req.Sponsored, reason, addr, time.Now()); err != nil {
 		if errors.Is(err, ErrAccountGone) {
 			http.NotFound(w, r)
 			return
@@ -192,11 +184,7 @@ func (s *Server) accountPlanReplyFor(acct *Account) (accountPlanReply, error) {
 			reply.PublishedRevision = 0
 		}
 	}
-	members, err := s.planMembers(row, acct.ID)
-	if err != nil {
-		return accountPlanReply{}, err
-	}
-	if l, err := cat.Effective(reply.Plan, reply.Packs, reply.Sponsored, members); err != nil {
+	if l, err := cat.Effective(reply.Plan, reply.Packs, reply.Sponsored); err != nil {
 		reply.LimitsError = err.Error()
 	} else {
 		reply.Limits = &l

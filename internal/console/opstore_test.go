@@ -570,7 +570,7 @@ func TestAccountsPageColumns(t *testing.T) {
 		}
 	}
 	opMust(t, s.TrashAppRow(older, "gone", opNow))
-	_, err := s.SetAccountPlan(older, "personal", nil, 0, "operator", nil, "", "ann@example.com", opNow)
+	_, err := s.SetAccountPlan(older, "personal", nil, "operator", nil, "", "ann@example.com", opNow)
 	opMust(t, err)
 	page, total, err := s.AccountsPage("", 0, 50)
 	opMust(t, err)

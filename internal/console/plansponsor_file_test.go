@@ -35,7 +35,7 @@ func TestSponsoredUnlimitedFileIsTheLaunchSponsorship(t *testing.T) {
 	if msg := planRequestProblem(cat, setAccountPlanRequest{Plan: cat.DefaultPlan, Sponsored: &got}); msg != "" {
 		t.Fatal(msg)
 	}
-	if _, err := cat.Effective(cat.DefaultPlan, nil, &got, 1); err != nil {
+	if _, err := cat.Effective(cat.DefaultPlan, nil, &got); err != nil {
 		t.Fatalf("the plan door would refuse it: %v", err)
 	}
 }

@@ -157,7 +157,7 @@ func packUse(used map[capID]int64, adds, limits plans.Limits) *billingUse {
 // addUsage puts the account's usage on v: each pack row's, beside each
 // plan card's apps and instances, and the as-of line; in the summary when
 // no pack row carries it. Nothing measured this period leaves v as it was.
-func addUsage(v *billingView, cat *plans.Catalog, rows []capState, members int, now time.Time) {
+func addUsage(v *billingView, cat *plans.Catalog, rows []capState, now time.Time) {
 	used, oldest := accountUsage(rows, now)
 	if used == nil || v.limits == nil {
 		return
@@ -176,7 +176,7 @@ func addUsage(v *billingView, cat *plans.Catalog, rows []capState, members int, 
 		if n, ok := used[capRunningThings]; ok {
 			for i := range v.Buy.Plans {
 				opt := &v.Buy.Plans[i]
-				l, err := cat.Effective(opt.Name, nil, nil, members)
+				l, err := cat.Effective(opt.Name, nil, nil)
 				if err != nil || l.RunningThings <= 0 {
 					continue
 				}

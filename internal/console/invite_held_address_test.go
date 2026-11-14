@@ -7,8 +7,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/carlosframework/platform/internal/billing"
 )
 
 func addInviteHeldMethod(t *testing.T, st *Store, kind string, now time.Time) {
@@ -172,43 +170,31 @@ func TestInviteHeldAddressEndToEnd(t *testing.T) {
 	}
 }
 
-func TestInviteSeatPathHeldAddress(t *testing.T) {
-	o := newSeatsFixture(t, 10, 10)
+// TestInviteTeamsHeldAddress: on Teams, an invite to an address the
+// person holds joins that person, with no billing operation and nothing
+// sent (#1033); a second invite to a member spends itself and adds nobody.
+func TestInviteTeamsHeldAddress(t *testing.T) {
+	o := newTeamsFixture(t, 10)
 	now := time.Now()
 	addInviteHeldMethod(t, o.st, MethodEmail, now)
-	token := o.authorisedInvite(t, "alias@example.test")
+	token := o.plainInvite(t, "alias@example.test")
 	out, err := o.srv.admitMember(context.Background(), o.acct, token, "person@example.test", now)
 	if err != nil || out != admitJoined {
 		t.Fatalf("admitMember = %v, %v; want joined", out, err)
 	}
 	wantInviteRole(t, o.st, o.acct.ID, "person@example.test", RoleMember)
 	wantInviteRole(t, o.st, o.acct.ID, "alias@example.test", "")
-	if o.members(t) != 11 || o.seatQty(t) != 11 {
-		t.Fatalf("members %d seats %d; want 11 and 11", o.members(t), o.seatQty(t))
-	}
-	op := o.lastOp(t)
-	if op.Kind != opSeat || op.State != opApplied || op.InviteToken != token || op.AuthorisedBy != token ||
-		op.StartQuantity == nil || *op.StartQuantity != 10 || changeBodyOf(t, op.Prepared).Proration != billing.ProrateNow {
-		t.Fatalf("seat op = %+v", op)
-	}
-	if a := o.authorisation(t, token); a == nil || a.ConsumedAt.IsZero() {
-		t.Fatalf("authorisation not consumed: %+v", a)
-	}
-	if b := o.billingRow(t); b.PaidSeats != 11 || b.Seats != 11 {
-		t.Fatalf("billing row seats %d paid %d; want 11 and 11", b.Seats, b.PaidSeats)
+	if o.members(t) != 11 || o.planQty(t) != 1 || len(o.ops(t)) != 0 || o.counts()["Send"] != 0 {
+		t.Fatalf("members %d plan qty %d ops %d calls %v; want 11, 1, none", o.members(t), o.planQty(t), len(o.ops(t)), o.counts())
 	}
 	if o.pendingInvite(t, token) {
 		t.Fatal("joined invite still pending")
 	}
-	o.reset()
-	second := o.authorisedInvite(t, "alias@example.test")
+	second := o.plainInvite(t, "alias@example.test")
 	if out, err := o.srv.admitMember(context.Background(), o.acct, second, "person@example.test", now); err != nil || out != admitJoined {
 		t.Fatalf("existing member accept = %v, %v; want joined", out, err)
 	}
-	if o.members(t) != 11 || o.seatQty(t) != 11 || o.counts()["Send"] != 0 {
-		t.Fatalf("existing member changed seats: members %d seats %d calls %v", o.members(t), o.seatQty(t), o.counts())
-	}
-	if a := o.authorisation(t, second); a == nil || !a.ConsumedAt.IsZero() {
-		t.Fatalf("existing member consumed a seat authorisation: %+v", a)
+	if o.members(t) != 11 || o.pendingInvite(t, second) {
+		t.Fatalf("existing member: members %d pending %v; want 11 and spent", o.members(t), o.pendingInvite(t, second))
 	}
 }

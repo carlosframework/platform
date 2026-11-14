@@ -231,7 +231,6 @@ route POST /a/{sqid}/billing/checkout
 route POST /a/{sqid}/billing/confirm
 route POST /a/{sqid}/billing/portal
 route POST /a/{sqid}/billing/renewal
-route POST /a/{sqid}/billing/seats
 route POST /a/{sqid}/delete
 route POST /a/{sqid}/errors/level
 route POST /a/{sqid}/fleets/{fleet}/detach

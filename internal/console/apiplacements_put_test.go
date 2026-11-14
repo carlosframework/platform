@@ -1051,7 +1051,7 @@ func TestPlacementsPutPlanCapComesFirst(t *testing.T) {
 	attachShopClaim(t, w.fx, "zzz", "blog", "theirs.example.com", "theirs.example.net")
 	w.fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
 	governOps(w.fx) // the fixture account is ops
-	if _, err := w.fx.st.SetAccountPlan(OpsAccountID, "free", nil, 0, PlanSourceOperator, nil, "r", "ops@example.com", time.Now()); err != nil {
+	if _, err := w.fx.st.SetAccountPlan(OpsAccountID, "free", nil, PlanSourceOperator, nil, "r", "ops@example.com", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	freeCode, free := w.put(t, "free.example.com", rdBoth())

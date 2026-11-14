@@ -44,7 +44,7 @@ func (s *Server) enforceAccountMail(ctx context.Context, acct string, now time.T
 	if err != nil || l == nil {
 		return false, err
 	}
-	at := planMailPauseAt(l, s.cfg.PlanCatalog.Ceilings)
+	at := planMailPauseAt(l, s.planCeilings(a))
 	if at == 0 {
 		return false, nil
 	}

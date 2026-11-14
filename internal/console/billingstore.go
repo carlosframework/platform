@@ -275,20 +275,16 @@ type billingAccount struct {
 	SyncedAt          time.Time
 
 	// Plans 6b. Plan is the recognised plan of the subscription, "" when
-	// none; Seats is a team plan's current quantity and PaidSeats the
-	// highest paid for in the period ending PaidPeriodEnd (0 off team plans).
-	Plan             string
-	Seats, PaidSeats int
+	// none. (The seats, paid_seats, seats_checked_at, seat_drift_at and
+	// seat_drift_members columns held a per-member plan's seats until
+	// #1033; nothing reads or writes them now.)
+	Plan string
 	// The provider facts of the last read (billing.Subscription): Live is
 	// settlement, Collecting an open invoice still being collected,
 	// PendingUpdate a charged change waiting for payment until
 	// PendingExpires.
 	Live, Collecting, PendingUpdate bool
 	PendingExpires                  time.Time
-	// The seat drift check's console-local clocks and the member count it
-	// last saw over the paid seats.
-	SeatsCheckedAt, SeatDriftAt time.Time
-	SeatDriftMembers            int
 	// The customer create in flight: its attempt (each attempt has its own
 	// idempotency key), its prepared request exactly as sent, and the
 	// provider time stamped just before its first send (Invariant 9).
@@ -315,20 +311,20 @@ func billingRenewing(b *billingAccount) bool { return b.Live && !b.CancelAtPerio
 
 const billingAccountColumns = `b.account_id, b.customer, b.subscription, b.provider_status, b.state, b.book, b.currency,
  b.period_end, b.cancel_at_period_end, b.paid_packs, b.paid_period_end, b.synced_at,
- b.plan, b.seats, b.paid_seats, b.live, b.collecting, b.pending_update, b.pending_expires,
- b.seats_checked_at, b.seat_drift_at, b.seat_drift_members, b.customer_attempt, b.customer_prepared, b.customer_first_sent_at,
+ b.plan, b.live, b.collecting, b.pending_update, b.pending_expires,
+ b.customer_attempt, b.customer_prepared, b.customer_first_sent_at,
  b.annual_amount, b.facts_read_at, b.billable, b.renewal_failing`
 
 func scanBillingAccount(sc interface{ Scan(...any) error }) (*billingAccount, error) {
 	var b billingAccount
 	var state, packs string
-	var periodEnd, paidEnd, synced, pendingExpires, checked, drift, firstSent, factsRead int64
+	var periodEnd, paidEnd, synced, pendingExpires, firstSent, factsRead int64
 	var cancel, live, collecting, pending, billable, failing int
 	var prepared []byte
 	if err := sc.Scan(&b.AccountID, &b.Customer, &b.Subscription, &b.ProviderStatus, &state, &b.Book, &b.Currency,
 		&periodEnd, &cancel, &packs, &paidEnd, &synced,
-		&b.Plan, &b.Seats, &b.PaidSeats, &live, &collecting, &pending, &pendingExpires,
-		&checked, &drift, &b.SeatDriftMembers, &b.CustomerAttempt, &prepared, &firstSent,
+		&b.Plan, &live, &collecting, &pending, &pendingExpires,
+		&b.CustomerAttempt, &prepared, &firstSent,
 		&b.Annual, &factsRead, &billable, &failing); err != nil {
 		return nil, err
 	}
@@ -336,7 +332,7 @@ func scanBillingAccount(sc interface{ Scan(...any) error }) (*billingAccount, er
 	b.PeriodEnd, b.PaidPeriodEnd, b.SyncedAt = timeOrZero(periodEnd), timeOrZero(paidEnd), timeOrZero(synced)
 	b.CancelAtPeriodEnd = cancel != 0
 	b.Live, b.Collecting, b.PendingUpdate = live != 0, collecting != 0, pending != 0
-	b.PendingExpires, b.SeatsCheckedAt, b.SeatDriftAt = timeOrZero(pendingExpires), timeOrZero(checked), timeOrZero(drift)
+	b.PendingExpires = timeOrZero(pendingExpires)
 	b.CustomerFirstSentAt, b.FactsReadAt = timeOrZero(firstSent), timeOrZero(factsRead)
 	b.Billable, b.RenewalFailing = billable != 0, failing != 0
 	if err := json.Unmarshal([]byte(packs), &b.PaidPacks); err != nil {
@@ -461,25 +457,24 @@ func putBillingState(e sqlExecer, b billingAccount) error {
 	}
 	_, err = e.Exec(`INSERT INTO billing_accounts
  (account_id, subscription, provider_status, state, book, currency, period_end, cancel_at_period_end, paid_packs, paid_period_end, synced_at,
-  plan, seats, paid_seats, live, collecting, pending_update, pending_expires,
-  seats_checked_at, seat_drift_at, seat_drift_members, customer_attempt, customer_prepared, customer_first_sent_at,
+  plan, live, collecting, pending_update, pending_expires,
+  customer_attempt, customer_prepared, customer_first_sent_at,
   annual_amount, facts_read_at, billable, renewal_failing)
- VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
  ON CONFLICT(account_id) DO UPDATE SET subscription = excluded.subscription, provider_status = excluded.provider_status,
   state = excluded.state, book = excluded.book, currency = excluded.currency, period_end = excluded.period_end,
   cancel_at_period_end = excluded.cancel_at_period_end, paid_packs = excluded.paid_packs,
   paid_period_end = excluded.paid_period_end, synced_at = excluded.synced_at,
-  plan = excluded.plan, seats = excluded.seats, paid_seats = excluded.paid_seats, live = excluded.live,
+  plan = excluded.plan, live = excluded.live,
   collecting = excluded.collecting, pending_update = excluded.pending_update, pending_expires = excluded.pending_expires,
-  seats_checked_at = excluded.seats_checked_at, seat_drift_at = excluded.seat_drift_at,
-  seat_drift_members = excluded.seat_drift_members, customer_attempt = excluded.customer_attempt,
+  customer_attempt = excluded.customer_attempt,
   customer_prepared = excluded.customer_prepared, customer_first_sent_at = excluded.customer_first_sent_at,
   annual_amount = excluded.annual_amount, facts_read_at = excluded.facts_read_at,
   billable = excluded.billable, renewal_failing = excluded.renewal_failing`,
 		b.AccountID, b.Subscription, b.ProviderStatus, string(b.State), b.Book, b.Currency, unixOrZero(b.PeriodEnd),
 		boolInt(b.CancelAtPeriodEnd), packs, unixOrZero(b.PaidPeriodEnd), unixOrZero(b.SyncedAt),
-		b.Plan, b.Seats, b.PaidSeats, boolInt(b.Live), boolInt(b.Collecting), boolInt(b.PendingUpdate), unixOrZero(b.PendingExpires),
-		unixOrZero(b.SeatsCheckedAt), unixOrZero(b.SeatDriftAt), b.SeatDriftMembers, b.CustomerAttempt, prepared,
+		b.Plan, boolInt(b.Live), boolInt(b.Collecting), boolInt(b.PendingUpdate), unixOrZero(b.PendingExpires),
+		b.CustomerAttempt, prepared,
 		unixOrZero(b.CustomerFirstSentAt), b.Annual, unixOrZero(b.FactsReadAt),
 		boolInt(b.Billable), boolInt(b.RenewalFailing))
 	return err
@@ -638,7 +633,7 @@ func (s *Store) SaveBillingSync(next *billingAccount, accountID int64, plan *pla
 		}
 	}
 	if plan != nil {
-		written, owned, err = setBillingPlanTx(tx, accountID, plan.Plan, plan.Packs, plan.Seats, plan.Reason, now)
+		written, owned, err = setBillingPlanTx(tx, accountID, plan.Plan, plan.Packs, plan.Reason, now)
 		if errors.Is(err, ErrAccountGone) {
 			return false, false, nil
 		}
@@ -763,7 +758,6 @@ type checkoutIntent struct {
 	AccountID                                                 int64
 	ID, Session, URL                                          string
 	Book, Plan, Currency                                      string
-	Seats                                                     int
 	Packs                                                     map[string]int
 	Prepared                                                  billing.Prepared  // the create, exactly as sent
 	ExpirePrepared                                            *billing.Prepared // set when an expiry is prepared
@@ -790,7 +784,9 @@ func intentTerminal(ci *checkoutIntent) bool {
 	return false
 }
 
-const checkoutIntentColumns = `account_id, intent_id, session, url, book, plan, currency, seats, packs, prepared, expire_prepared,
+// The seats column held a per-member plan's seats until #1033; it is no
+// longer read or written.
+const checkoutIntentColumns = `account_id, intent_id, session, url, book, plan, currency, packs, prepared, expire_prepared,
  state, created_at, expires_at, first_sent_at, returned_at, resolved_at, expire_first_sent_at,
  create_indeterminate, expire_indeterminate`
 
@@ -800,7 +796,7 @@ func scanCheckoutIntent(sc interface{ Scan(...any) error }) (*checkoutIntent, er
 	var prepared, expire []byte
 	var created, expires, firstSent, returned, resolved, expireSent int64
 	var createIndeterminate, expireIndeterminate int
-	if err := sc.Scan(&ci.AccountID, &ci.ID, &ci.Session, &ci.URL, &ci.Book, &ci.Plan, &ci.Currency, &ci.Seats, &packs,
+	if err := sc.Scan(&ci.AccountID, &ci.ID, &ci.Session, &ci.URL, &ci.Book, &ci.Plan, &ci.Currency, &packs,
 		&prepared, &expire, &ci.State, &created, &expires, &firstSent, &returned, &resolved, &expireSent,
 		&createIndeterminate, &expireIndeterminate); err != nil {
 		return nil, err
@@ -875,7 +871,7 @@ func (s *Store) PutCheckoutIntent(ci checkoutIntent) error {
 		if err != nil {
 			return err
 		}
-		if cur.Book != ci.Book || cur.Plan != ci.Plan || cur.Currency != ci.Currency || cur.Seats != ci.Seats || curPacks != packs {
+		if cur.Book != ci.Book || cur.Plan != ci.Plan || cur.Currency != ci.Currency || curPacks != packs {
 			return fmt.Errorf("billing: checkout intent %s: what it buys cannot change", ci.ID)
 		}
 		if !writeOnce(cur.FirstSentAt, ci.FirstSentAt) || !writeOnce(cur.ExpireFirstSentAt, ci.ExpireFirstSentAt) {
@@ -889,14 +885,14 @@ func (s *Store) PutCheckoutIntent(ci checkoutIntent) error {
 		}
 	}
 	if _, err := tx.Exec(`INSERT INTO billing_checkout_intents (`+checkoutIntentColumns+`)
- VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
  ON CONFLICT(account_id) DO UPDATE SET intent_id = excluded.intent_id, session = excluded.session, url = excluded.url,
-  book = excluded.book, plan = excluded.plan, currency = excluded.currency, seats = excluded.seats, packs = excluded.packs,
+  book = excluded.book, plan = excluded.plan, currency = excluded.currency, packs = excluded.packs,
   prepared = excluded.prepared, expire_prepared = excluded.expire_prepared, state = excluded.state,
   created_at = excluded.created_at, expires_at = excluded.expires_at, first_sent_at = excluded.first_sent_at,
   returned_at = excluded.returned_at, resolved_at = excluded.resolved_at, expire_first_sent_at = excluded.expire_first_sent_at,
   create_indeterminate = excluded.create_indeterminate, expire_indeterminate = excluded.expire_indeterminate`,
-		ci.AccountID, ci.ID, ci.Session, ci.URL, ci.Book, ci.Plan, ci.Currency, ci.Seats, packs, prepared, expire,
+		ci.AccountID, ci.ID, ci.Session, ci.URL, ci.Book, ci.Plan, ci.Currency, packs, prepared, expire,
 		ci.State, unixOrZero(ci.CreatedAt), unixOrZero(ci.ExpiresAt), unixOrZero(ci.FirstSentAt),
 		unixOrZero(ci.ReturnedAt), unixOrZero(ci.ResolvedAt), unixOrZero(ci.ExpireFirstSentAt),
 		boolInt(ci.CreateIndeterminate), boolInt(ci.ExpireIndeterminate)); err != nil {

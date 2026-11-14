@@ -1537,7 +1537,6 @@ var claimFixtures = map[string]claimFixture{
 	"route POST /a/{sqid}/billing/renewal": claimNonApp("finishes the account's outstanding billing operation, then prepares and sends a renewal stop or resume as a billing operation under the billing hold, writing the operation, billing state, the plan row and billing problems; names no app"),
 	// Plans 6b Match seats: under the member lock and the billing hold, the
 	// team plan item is reduced to the members billed.
-	"route POST /a/{sqid}/billing/seats": claimNonApp("finishes the account's outstanding billing operation, then prepares and sends a seat reduction to the members billed as a billing operation under the member lock and billing hold, writing the operation, billing state, the seat observation, the plan row and billing problems; names no app"),
 
 	// ---- POST: CLI, account and deployment level ----
 	"route POST /accounts/new":                                          claimNonApp("creates an account and its owner membership"),

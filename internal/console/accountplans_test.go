@@ -42,11 +42,11 @@ func TestSetAccountPlanBumpsRevision(t *testing.T) {
 	st, ids := planStore(t, "aaa")
 	id := ids["aaa"]
 	sp := &plans.Limits{RunningThings: 12}
-	rev, err := st.SetAccountPlan(id, "personal", map[string]int{"apps": 2}, 0, "sponsored", sp, "existing user", "ops@example.com", planNow)
+	rev, err := st.SetAccountPlan(id, "personal", map[string]int{"apps": 2}, "sponsored", sp, "existing user", "ops@example.com", planNow)
 	if err != nil || rev != 1 {
 		t.Fatalf("first set: rev %d, %v", rev, err)
 	}
-	rev, err = st.SetAccountPlan(id, "personal", map[string]int{"apps": 3}, 0, "sponsored", sp, "more apps", "ops@example.com", planNow)
+	rev, err = st.SetAccountPlan(id, "personal", map[string]int{"apps": 3}, "sponsored", sp, "more apps", "ops@example.com", planNow)
 	if err != nil || rev != 2 {
 		t.Fatalf("second set: rev %d, %v", rev, err)
 	}
@@ -64,7 +64,7 @@ func TestSetAccountPlanBumpsRevision(t *testing.T) {
 	if row.Sponsored == nil || *row.Sponsored != *sp {
 		t.Fatalf("sponsored %+v", row.Sponsored)
 	}
-	if _, err := st.SetAccountPlan(id, "free", nil, 0, "operator", nil, "back to free", "ops@example.com", planNow); err != nil {
+	if _, err := st.SetAccountPlan(id, "free", nil, "operator", nil, "back to free", "ops@example.com", planNow); err != nil {
 		t.Fatal(err)
 	}
 	row, _ = st.AccountPlan(id)
@@ -75,7 +75,7 @@ func TestSetAccountPlanBumpsRevision(t *testing.T) {
 
 func TestEnsureDefaultPlansInsertsOnlyMissing(t *testing.T) {
 	st, ids := planStore(t, "aaa", "bbb", "ccc")
-	if _, err := st.SetAccountPlan(ids["bbb"], "personal", nil, 0, "operator", nil, "paid", "ops@example.com", planNow); err != nil {
+	if _, err := st.SetAccountPlan(ids["bbb"], "personal", nil, "operator", nil, "paid", "ops@example.com", planNow); err != nil {
 		t.Fatal(err)
 	}
 	n, err := st.EnsureDefaultPlans("free", planNow)
@@ -149,7 +149,7 @@ func TestMarkPlanPublishedIgnoresAStaleRevision(t *testing.T) {
 	st, ids := planStore(t, "aaa")
 	id := ids["aaa"]
 	for range 2 {
-		if _, err := st.SetAccountPlan(id, "free", nil, 0, "operator", nil, "r", "ops@example.com", planNow); err != nil {
+		if _, err := st.SetAccountPlan(id, "free", nil, "operator", nil, "r", "ops@example.com", planNow); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -173,13 +173,13 @@ func TestSetAccountPlanRefusesADeletedAccount(t *testing.T) {
 	if _, err := st.db.Exec(`UPDATE accounts SET deleted_at = ? WHERE id = ?`, planNow.Unix(), ids["gone"]); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.SetAccountPlan(ids["gone"], "free", nil, 0, PlanSourceOperator, nil, "r", "ops@example.com", planNow); !errors.Is(err, ErrAccountGone) {
+	if _, err := st.SetAccountPlan(ids["gone"], "free", nil, PlanSourceOperator, nil, "r", "ops@example.com", planNow); !errors.Is(err, ErrAccountGone) {
 		t.Fatalf("err %v, want ErrAccountGone", err)
 	}
 	if row, _ := st.AccountPlan(ids["gone"]); row != nil {
 		t.Fatalf("wrote %+v", row)
 	}
-	if _, err := st.SetAccountPlan(999999, "free", nil, 0, PlanSourceOperator, nil, "r", "ops@example.com", planNow); !errors.Is(err, ErrAccountGone) {
+	if _, err := st.SetAccountPlan(999999, "free", nil, PlanSourceOperator, nil, "r", "ops@example.com", planNow); !errors.Is(err, ErrAccountGone) {
 		t.Fatalf("unknown account: err %v, want ErrAccountGone", err)
 	}
 }
@@ -241,7 +241,7 @@ func TestSetBillingPlanLeavesSponsoredAndOperatorRows(t *testing.T) {
 		if source == PlanSourceSponsored {
 			sponsored = &plans.Limits{RunningThings: 50}
 		}
-		if _, err := st.SetAccountPlan(ids["bab"], "free", nil, 0, source, sponsored, "by hand", "op@example.com", planNow); err != nil {
+		if _, err := st.SetAccountPlan(ids["bab"], "free", nil, source, sponsored, "by hand", "op@example.com", planNow); err != nil {
 			t.Fatal(err)
 		}
 		before, _ := st.AccountPlan(ids["bab"])

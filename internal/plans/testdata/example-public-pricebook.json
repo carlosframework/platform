@@ -1,10 +1,10 @@
 {
   "schema": 3,
   "price_book": "example-v1",
-  "price_book_id": "example-v1@00788b08d45d",
+  "price_book_id": "example-v1@ff5d1fc26ca2",
   "status": "draft",
-  "catalog_version": "2026-10-20-v1",
-  "catalog_id": "2026-10-20-v1@063079f07e32",
+  "catalog_version": "2026-11-14-v1",
+  "catalog_id": "2026-11-14-v1@8e7b68394fca",
   "default_currency": "usd",
   "currencies": [
     {
@@ -57,6 +57,7 @@
   "plans": [
     {
       "key": "free",
+      "name": "Free",
       "paid": false,
       "default": true,
       "annual_minor": {},
@@ -78,6 +79,7 @@
     },
     {
       "key": "personal",
+      "name": "Personal",
       "paid": true,
       "default": false,
       "annual_minor": {
@@ -108,17 +110,17 @@
         "disk",
         "email",
         "storage"
-      ],
-      "max_members": 3
+      ]
     },
     {
       "key": "community",
+      "name": "Teams",
       "paid": true,
       "default": false,
       "annual_minor": {
-        "eur": 500,
-        "gbp": 450,
-        "usd": 600
+        "eur": 5000,
+        "gbp": 4500,
+        "usd": 6000
       },
       "memory_mb": 512,
       "limits": {
@@ -142,29 +144,17 @@
         "disk",
         "email",
         "storage"
-      ],
-      "team": {
-        "base": "personal",
-        "per_member": "0.2",
-        "min_members": 10,
-        "pooled": [
-          "running_things",
-          "awake_hours_month",
-          "storage_bytes",
-          "email_per_day",
-          "bandwidth_bytes_month",
-          "pdf_renders_month"
-        ]
-      }
+      ]
     },
     {
       "key": "business",
+      "name": "Business",
       "paid": true,
       "default": false,
       "annual_minor": {
-        "eur": 5000,
-        "gbp": 4500,
-        "usd": 6000
+        "eur": 50000,
+        "gbp": 45000,
+        "usd": 60000
       },
       "memory_mb": 512,
       "limits": {
@@ -189,20 +179,7 @@
         "disk",
         "email",
         "storage"
-      ],
-      "team": {
-        "base": "personal",
-        "per_member": "2",
-        "min_members": 10,
-        "pooled": [
-          "running_things",
-          "awake_hours_month",
-          "storage_bytes",
-          "email_per_day",
-          "bandwidth_bytes_month",
-          "pdf_renders_month"
-        ]
-      }
+      ]
     }
   ],
   "packs": [

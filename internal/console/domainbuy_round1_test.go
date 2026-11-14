@@ -138,7 +138,7 @@ func TestPurchaseSponsoredLimitsStillGate(t *testing.T) {
 	f := newPurchaseFixture(t)
 	firstPurchaseAccount(t, f)
 	partial := plans.Limits{RunningThings: 40}
-	if _, err := f.st.SetAccountPlan(f.acct.ID, "free", nil, 0, PlanSourceSponsored, &partial, "test", "operator", time.Now()); err != nil {
+	if _, err := f.st.SetAccountPlan(f.acct.ID, "free", nil, PlanSourceSponsored, &partial, "test", "operator", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.srv.checkCustomDomains(f.acct); !isPlanCap(err) {
@@ -194,12 +194,12 @@ func TestBillingAddCardRequiresDomainBuying(t *testing.T) {
 			case "disabled":
 				f.srv.cfg.DomainCatalog = nil
 			case "free":
-				if _, err := f.st.SetAccountPlan(f.acct.ID, "free", nil, 0, PlanSourceOperator, nil, "test", "operator", time.Now()); err != nil {
+				if _, err := f.st.SetAccountPlan(f.acct.ID, "free", nil, PlanSourceOperator, nil, "test", "operator", time.Now()); err != nil {
 					t.Fatal(err)
 				}
 			case "partial":
 				partial := plans.Limits{RunningThings: 40}
-				if _, err := f.st.SetAccountPlan(f.acct.ID, "free", nil, 0, PlanSourceSponsored, &partial, "test", "operator", time.Now()); err != nil {
+				if _, err := f.st.SetAccountPlan(f.acct.ID, "free", nil, PlanSourceSponsored, &partial, "test", "operator", time.Now()); err != nil {
 					t.Fatal(err)
 				}
 			}

@@ -22,17 +22,13 @@ type exportShape struct {
 	CountryCurrency map[string]string `json:"country_currency"`
 	Plans           []struct {
 		Key         string           `json:"key"`
+		Name        string           `json:"name"`
 		Paid        bool             `json:"paid"`
 		MemoryMB    int              `json:"memory_mb"`
 		AnnualMinor map[string]int64 `json:"annual_minor"`
 		Limits      Limits           `json:"limits"`
 		MaxMembers  int              `json:"max_members"`
-		Team        *struct {
-			Base       string   `json:"base"`
-			PerMember  string   `json:"per_member"`
-			MinMembers int      `json:"min_members"`
-			Pooled     []string `json:"pooled"`
-		} `json:"team"`
+		Team        json.RawMessage  `json:"team"`
 	} `json:"plans"`
 	Packs []struct {
 		Key string `json:"key"`
@@ -67,67 +63,36 @@ func TestPublicExportGolden(t *testing.T) {
 	}
 }
 
-// A team plan is priced per member per year, carries its team block, and
-// exports the pooled limits it has at its minimum; other plans carry no
-// team block, and max_members only where the catalog sets one.
-func TestPublicExportSchema3Team(t *testing.T) {
+// Every plan is flat (#1033): no team block, a yearly price for the whole
+// account, the catalog's own limits, and a display name. Only Free caps
+// the account's people.
+func TestPublicExportFlatPlans(t *testing.T) {
 	_, e := exampleExport(t)
 	by := map[string]int{}
 	for i, p := range e.Plans {
 		by[p.Key] = i
-	}
-	com := e.Plans[by["community"]]
-	if com.Team == nil {
-		t.Fatal("community has no team block")
-	}
-	if com.Team.Base != "personal" || com.Team.PerMember != "0.2" || com.Team.MinMembers != 10 {
-		t.Errorf("community team = %+v", com.Team)
-	}
-	if !slices.Equal(com.Team.Pooled, PooledLimits) || slices.Contains(com.Team.Pooled, "disk_bytes") {
-		t.Errorf("community pooled = %v, want %v", com.Team.Pooled, PooledLimits)
-	}
-	if com.AnnualMinor["usd"] != 600 {
-		t.Errorf("community annual usd = %d, want 600 per member", com.AnnualMinor["usd"])
-	}
-	if com.Limits.RunningThings != 50 || com.Limits.DiskBytes != 10737418240 {
-		t.Errorf("community limits = running_things %d disk_bytes %d, want 50 and 10 GiB", com.Limits.RunningThings, com.Limits.DiskBytes)
-	}
-	want, err := exampleCatalog(t).Effective("community", nil, nil, 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if com.Limits != want {
-		t.Errorf("community limits = %+v, want Effective at min_members %+v", com.Limits, want)
-	}
-	per := e.Plans[by["personal"]]
-	if per.Team != nil || per.MaxMembers != 3 {
-		t.Errorf("personal team %v max_members %d, want none and 3", per.Team, per.MaxMembers)
-	}
-	if free := e.Plans[by["free"]]; free.Team != nil || free.MaxMembers != 3 {
-		t.Errorf("free team %v max_members %d, want none and 3", free.Team, free.MaxMembers)
-	}
-	if bus := e.Plans[by["business"]]; bus.Team == nil || bus.Team.PerMember != "2" || bus.MaxMembers != 0 {
-		t.Errorf("business = %+v", bus)
-	}
-}
-
-// The order multiplies a team plan's per-member price by its minimum, so
-// a plan is ranked by the cheapest bill it can have.
-func TestPublicExportOrderCountsMinMembers(t *testing.T) {
-	_, e := exampleExport(t)
-	var prev int64 = -1
-	for _, p := range e.Plans {
-		if !p.Paid {
-			continue
-		}
-		total := p.AnnualMinor["usd"] * 1
 		if p.Team != nil {
-			total *= int64(p.Team.MinMembers)
+			t.Errorf("%s has a team block: %s", p.Key, p.Team)
 		}
-		if total < prev {
-			t.Errorf("%s (%d) is out of order after %d", p.Key, total, prev)
+	}
+	cat := exampleCatalog(t)
+	for _, tc := range []struct {
+		key, name  string
+		usd        int64
+		maxMembers int
+	}{
+		{"free", "Free", 0, 3},
+		{"personal", "Personal", 2800, 0},
+		{"community", "Teams", 6000, 0},
+		{"business", "Business", 60000, 0},
+	} {
+		p := e.Plans[by[tc.key]]
+		if p.Name != tc.name || p.AnnualMinor["usd"] != tc.usd || p.MaxMembers != tc.maxMembers {
+			t.Errorf("%s: name %q usd %d max_members %d, want %q %d %d", tc.key, p.Name, p.AnnualMinor["usd"], p.MaxMembers, tc.name, tc.usd, tc.maxMembers)
 		}
-		prev = total
+		if p.Limits != cat.Plans[tc.key].Limits {
+			t.Errorf("%s limits = %+v, want the catalog's %+v", tc.key, p.Limits, cat.Plans[tc.key].Limits)
+		}
 	}
 }
 
@@ -172,7 +137,7 @@ func TestPublicExportOrder(t *testing.T) {
 		t.Errorf("packs = %v", packs)
 	}
 	if e.Schema != 3 || e.Status != "draft" || e.PriceBook != "example-v1" || !strings.HasPrefix(e.PriceBookID, "example-v1@") ||
-		e.CatalogVersion != "2026-10-20-v1" || !strings.HasPrefix(e.CatalogID, "2026-10-20-v1@") || e.DefaultCurrency != "usd" {
+		e.CatalogVersion != "2026-11-14-v1" || !strings.HasPrefix(e.CatalogID, "2026-11-14-v1@") || e.DefaultCurrency != "usd" {
 		t.Errorf("header = %+v", e)
 	}
 	if !bytes.HasSuffix(raw, []byte("}\n")) {

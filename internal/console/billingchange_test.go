@@ -653,29 +653,24 @@ func TestChangeUnresolvedFinishedOnNextRequest(t *testing.T) {
 
 func TestPlanUpgrade(t *testing.T) {
 	o := newChangeFixture(t, map[string]int64{"apps": 1})
-	members, err := o.st.MemberCount(o.acct.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	seats := int64(o.srv.cfg.PlanCatalog.Plans["community"].Team.Billed(members))
 	planItem, ok := billing.FindItem(o.sub("sub_1"), o.srv.billing.cfg.Prices, billing.KindPlan, "")
 	if !ok || planItem.ItemID == "" {
 		t.Fatalf("plan item = %+v", planItem)
 	}
 
-	wantQuote(t, o.change(t, "plan", "community"), quoteLine("usd", prorateEstimate(600*seats-2800, 1, o.providerClock(), periodEnd)))
+	wantQuote(t, o.change(t, "plan", "community"), quoteLine("usd", prorateEstimate(6000-2800, 1, o.providerClock(), periodEnd)))
 	wantCounts(t, o.counts(), map[string]int{"Subscription": 1})
 
 	o.stepUp(t)
 	o.reset()
-	o.wantDone(t, o.change(t, "plan", "community", "confirmed", "1"), "upgrade", fmt.Sprintf(billingCopy["done.upgrade.flash"], "Community"))
+	o.wantDone(t, o.change(t, "plan", "community", "confirmed", "1"), "upgrade", fmt.Sprintf(billingCopy["done.upgrade.flash"], "Teams"))
 	wantCounts(t, o.counts(), map[string]int{"Subscription": 2, "Send": 1})
 	op := o.lastOp(t)
 	body := changeBodyOf(t, op.Prepared)
 	community, personal := testPriceID("example-v1/community/usd"), testPriceID("example-v1/personal/usd")
 	if op.Kind != opPlan || op.State != opApplied || body.Proration != billing.ProrateNow || len(body.Items) != 1 ||
-		body.Items[0].ItemID != planItem.ItemID || body.Items[0].PriceID != community || body.Items[0].Quantity != seats ||
-		*op.StartQuantity != 1 || op.Target.Quantities[community] != seats || op.Target.Quantities[personal] != 0 || len(op.Target.Quantities) != 2 {
+		body.Items[0].ItemID != planItem.ItemID || body.Items[0].PriceID != community || body.Items[0].Quantity != 1 ||
+		*op.StartQuantity != 1 || op.Target.Quantities[community] != 1 || op.Target.Quantities[personal] != 0 || len(op.Target.Quantities) != 2 {
 		t.Fatalf("upgrade = %+v body %+v", op, body)
 	}
 	if row := o.planRow(t); row.Plan != "community" || row.Packs["apps"] != 1 {
@@ -705,7 +700,7 @@ func TestUpgradeRefusedWhenPackNotOffered(t *testing.T) {
 		t.Fatal("a refused upgrade wrote")
 	}
 	// A plan that offers it is fine.
-	o.wantDone(t, o.change(t, "plan", "community", "confirmed", "1"), "upgrade", fmt.Sprintf(billingCopy["done.upgrade.flash"], "Community"))
+	o.wantDone(t, o.change(t, "plan", "community", "confirmed", "1"), "upgrade", fmt.Sprintf(billingCopy["done.upgrade.flash"], "Teams"))
 
 	// A pack reduced to 0 is still paid for until renewal, so it is still
 	// held: the upgrade is refused with nothing sent.
@@ -784,16 +779,22 @@ func TestChangeUsesTheSubscriptionsBook(t *testing.T) {
 	o.reset()
 	o.wantFlash(t, o.change(t, "pack", "email", "quantity", "1", "confirmed", "1"), "err", billingCopy["change.book"])
 	wantCounts(t, o.counts(), map[string]int{"Subscription": 1})
-	// An upgrade is priced from the subscription's book.
-	o.wantDone(t, o.change(t, "plan", "community", "confirmed", "1"), "upgrade", fmt.Sprintf(billingCopy["done.upgrade.flash"], "Community"))
-	if body := changeBodyOf(t, o.lastOp(t).Prepared); body.Items[0].PriceID != testPriceID("example-v0/community/usd") {
-		t.Fatalf("upgrade = %+v", body)
+	// No upgrade in place on an earlier book (#1033): it may have priced
+	// Teams per member, so its plan price at quantity 1 is not the plan's.
+	for _, plan := range []string{"community", "business"} {
+		o.reset()
+		o.wantFlash(t, o.change(t, "plan", plan, "confirmed", "1"), "err", billingCopy["change.book"])
+		if o.counts()["Send"] != 0 {
+			t.Fatalf("an upgrade to %s on an earlier book was sent", plan)
+		}
 	}
-	// One the earlier book never priced is not.
-	o.reset()
-	o.wantFlash(t, o.change(t, "plan", "business", "confirmed", "1"), "err", billingCopy["change.book"])
-	if o.counts()["Send"] != 0 {
-		t.Fatal("an unpriced upgrade was sent")
+	// And the page offers none.
+	b, _ := o.st.BillingAccount(o.acct.ID)
+	if ch := billingChange(o.srv.cfg.PlanCatalog, o.srv.billing.cfg.Book, "personal", map[string]int{"apps": 2}, "usd", b.Book); len(ch.Upgrades) != 0 {
+		t.Fatalf("upgrades offered on an earlier book: %+v", ch.Upgrades)
+	}
+	if ch := billingChange(o.srv.cfg.PlanCatalog, o.srv.billing.cfg.Book, "personal", nil, "usd", o.srv.billing.cfg.Book.Version); len(ch.Upgrades) == 0 {
+		t.Fatal("no upgrades offered on the configured book")
 	}
 }
 
@@ -1060,8 +1061,8 @@ func TestChangeSuccessScreen(t *testing.T) {
 
 	// An upgrade: the upgrade screen, naming the new plan.
 	r = o.change(t, "plan", "community", "confirmed", "1")
-	o.wantDone(t, r, "upgrade", fmt.Sprintf(billingCopy["done.upgrade.flash"], "Community"))
-	if screen := successScreen(follow(r)); !strings.Contains(screen, esc(fmt.Sprintf(billingCopy["done.upgrade.title"], "Community"))) {
+	o.wantDone(t, r, "upgrade", fmt.Sprintf(billingCopy["done.upgrade.flash"], "Teams"))
+	if screen := successScreen(follow(r)); !strings.Contains(screen, esc(fmt.Sprintf(billingCopy["done.upgrade.title"], "Teams"))) {
 		t.Fatalf("after an upgrade: no upgrade screen:\n%s", screen)
 	}
 

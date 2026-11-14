@@ -18,7 +18,7 @@ func firstPurchaseAccount(t *testing.T, f *purchaseFixture) {
 	t.Helper()
 	f.acct = planAccount(t, f.consoleFixture, 503)
 	sponsored := sponsorUnlimited()
-	if _, err := f.st.SetAccountPlan(f.acct.ID, "free", nil, 0, PlanSourceSponsored, &sponsored, "test", "operator", time.Now()); err != nil {
+	if _, err := f.st.SetAccountPlan(f.acct.ID, "free", nil, PlanSourceSponsored, &sponsored, "test", "operator", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.st.CreateAppIn(f.acct.ID, "kass", "buyer@example.test", time.Now()); err != nil {
@@ -109,7 +109,7 @@ func TestPurchaseOwnStateReasons(t *testing.T) {
 				tld.Register = map[string]int64{"eur": 1500}
 				f.srv.cfg.DomainCatalog.TLDs["com"] = tld
 			case "plan":
-				if _, err := f.st.SetAccountPlan(f.acct.ID, "free", nil, 0, PlanSourceOperator, nil, "test", "operator", time.Now()); err != nil {
+				if _, err := f.st.SetAccountPlan(f.acct.ID, "free", nil, PlanSourceOperator, nil, "test", "operator", time.Now()); err != nil {
 					t.Fatal(err)
 				}
 			case "daily":

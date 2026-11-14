@@ -133,24 +133,10 @@ func runMember(args []string) {
 }
 
 // memberTransition runs a membership write through the store's membership
-// transition (plans 6b), with the plan catalog when CARLOS_PLAN_CATALOG
-// names one: on a team account whose limits follow its members, the plan
-// revision moves (the console's limits pass publishes it within a minute)
-// and a fall starts the lapse, exactly as the console's own doors do.
-// Without a catalog it is just the write.
-func memberTransition(st *console.Store, acct *console.Account, write func(*sql.Tx) error) error {
-	cat, err := planCatalog()
-	if err != nil {
-		log.Fatalf("CARLOS_PLAN_CATALOG: %v", err)
-	}
-	var old *console.AccountPlanRow
-	if cat != nil {
-		if old, err = st.AccountPlan(acct.ID); err != nil {
-			return err
-		}
-	}
-	_, err = st.MembershipTransition(acct.ID, cat, old, write, time.Now())
-	return err
+// transition, as the console's own doors do. No plan's limits follow its
+// members (#1033), so nothing else moves.
+func memberTransition(st *console.Store, _ *console.Account, write func(*sql.Tx) error) error {
+	return st.MembershipTransition(write)
 }
 
 func memberList(st *console.Store, acct *console.Account) {

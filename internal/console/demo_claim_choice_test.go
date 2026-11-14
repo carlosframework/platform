@@ -588,7 +588,7 @@ func TestDemoClaimChoiceUnlimitedUsage(t *testing.T) {
 	claimAccount(t, s, 502, "shop@example.com", RoleOwner)
 	s.cfg.PlanCatalog = examplePlanCatalog(t)
 	unlimited := sponsorUnlimited()
-	if _, err := s.store.SetAccountPlan(a.ID, "personal", nil, 0, PlanSourceSponsored, &unlimited, "test", "ops@example.com", time.Now()); err != nil {
+	if _, err := s.store.SetAccountPlan(a.ID, "personal", nil, PlanSourceSponsored, &unlimited, "test", "ops@example.com", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.store.CreateAppIn(a.ID, "shop", "shop@example.com", time.Now()); err != nil {

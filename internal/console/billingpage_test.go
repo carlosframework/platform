@@ -43,8 +43,9 @@ func TestDecideBillingPage(t *testing.T) {
 	}{
 		{"not ready", billingPageInput{Billing: paid(nil), Retiring: true}, "notice.not_ready", nil},
 		{"retiring", billingPageInput{Ready: true, Retiring: true, Problems: []string{problemSeatsUnpaid}}, "notice.retiring", nil},
-		{"seats unpaid", billingPageInput{Ready: true, Billing: paid(nil), Problems: []string{problemOperationUnresolved, problemSeatsUnpaid}},
-			"notice.seats_unpaid", []string{"portal"}},
+		// A seats_unpaid problem left from per-member plans (#1033) is any problem.
+		{"seats unpaid left over", billingPageInput{Ready: true, Billing: paid(nil), Problems: []string{problemOperationUnresolved, problemSeatsUnpaid}},
+			"notice.unresolved", []string{"portal"}},
 		{"operation unresolved", billingPageInput{Ready: true, Billing: paid(nil), Problems: []string{problemOperationUnresolved}},
 			"notice.unresolved", []string{"portal"}},
 		{"restore after renewal", billingPageInput{Ready: true, Billing: paid(nil), Problems: []string{problemRestoreAfterRenewal}},
@@ -78,10 +79,8 @@ func TestDecideBillingPage(t *testing.T) {
 			"notice.settling", nil},
 		{"collecting", billingPageInput{Ready: true, Row: billingRow, Billing: paid(func(b *billingAccount) { b.Collecting = true; b.CancelAtPeriodEnd = true })},
 			"notice.collecting", []string{"portal"}},
-		{"ending", billingPageInput{Ready: true, Row: billingRow, Billing: paid(func(b *billingAccount) { b.CancelAtPeriodEnd = true; b.SeatDriftAt = now })},
+		{"ending", billingPageInput{Ready: true, Row: billingRow, Billing: paid(func(b *billingAccount) { b.CancelAtPeriodEnd = true })},
 			"notice.ending", []string{"resume", "portal"}},
-		{"seat drift", billingPageInput{Ready: true, Row: billingRow, Billing: paid(func(b *billingAccount) { b.SeatDriftAt = now; b.SeatDriftMembers = 9 })},
-			"notice.seat_drift", []string{"match_seats", "change", "stop", "portal"}},
 		{"paid", billingPageInput{Ready: true, Row: billingRow, Billing: paid(nil)}, "", []string{"change", "stop", "portal"}},
 		// Terminal intents are ignored, whatever their state.
 		{"intent completed", billingPageInput{Ready: true, Billing: free, Intent: intent(intentCompleted)}, "", []string{"buy", "portal"}},
@@ -108,11 +107,11 @@ func TestDecideBillingPage(t *testing.T) {
 	// Every key the plan drafts for the page, and no em dash anywhere.
 	// The plan's notice.past_due is notice.collecting here: "past_due" is a
 	// provider status word (TestConsoleBillingHasNoProviderWords).
-	for _, k := range []string{"page.title", "notice.not_ready", "notice.retiring", "notice.problem", "notice.seats_unpaid",
+	for _, k := range []string{"page.title", "notice.not_ready", "notice.retiring", "notice.problem",
 		"notice.unresolved", "notice.operator_plan", "notice.confirming", "notice.settling", "notice.pending_payment",
-		"notice.checkout_open", "notice.collecting", "notice.ending", "notice.seat_drift", "notice.owners_only",
-		"currency.refused", "currency.refused_unshown", "currency.fixed", "buy.title", "buy.button", "team.price",
-		"team.members_one", "team.members_many", "renews", "button.confirm", "button.continue", "button.start_over", "button.match_seats",
+		"notice.checkout_open", "notice.collecting", "notice.ending", "notice.owners_only",
+		"currency.refused", "currency.refused_unshown", "currency.fixed", "buy.title", "buy.button",
+		"renews", "button.confirm", "button.continue", "button.start_over",
 		"button.portal", "upgrade.not_owner_title", "upgrade.not_owner", "pick.title",
 		// Task 8's own labels and messages (no wording outside the map).
 		"page.eyebrow", "page.read_failed", "upgrade.read_failed", "error.title", "upgrade.new_account"} {
@@ -390,51 +389,40 @@ func TestBillingPageFixedCurrency(t *testing.T) {
 	}
 }
 
-func TestBillingPageTeamTotals(t *testing.T) {
+// TestBillingPageFlatPrices: every plan shows one yearly price for the
+// whole account, whatever its people (#1033): no per-member price, no
+// total.
+func TestBillingPageFlatPrices(t *testing.T) {
 	pf := newBillingPageFixture(t)
-	add := func(n int) {
-		for i := 0; i < n; i++ {
-			addr := fmt.Sprintf("m%d-%d@example.com", i, time.Now().UnixNano())
-			if err := pf.st.AddMember(pf.acct.ID, addr, RoleMember, time.Now()); err != nil {
-				t.Fatal(err)
-			}
+	for i := 0; i < 11; i++ { // the owner and 11: 12 people
+		if err := pf.st.AddMember(pf.acct.ID, fmt.Sprintf("m%d@example.com", i), RoleMember, time.Now()); err != nil {
+			t.Fatal(err)
 		}
 	}
-	total := func(minor int64) string {
-		return esc(fmt.Sprintf(billingCopy["team.total"], plans.FormatMinor("usd", minor)))
-	}
-
-	add(3) // 4 members: billed at 10
 	_, body := pf.page(t, "")
-	for _, want := range []string{
-		total(6000), total(60000),
-		esc(fmt.Sprintf(billingCopy["team.price"], plans.FormatMinor("usd", 600), 10)),
-		esc(fmt.Sprintf(billingCopy["team.price"], plans.FormatMinor("usd", 6000), 10)),
-		esc(fmt.Sprintf(billingCopy["plan.price"], plans.FormatMinor("usd", 2800))),
-	} {
-		if !strings.Contains(body, want) {
-			t.Errorf("4 members: missing %q", want)
+	for _, minor := range []int64{2800, 6000, 60000} {
+		if want := esc(fmt.Sprintf(billingCopy["plan.price"], plans.FormatMinor("usd", minor))); !strings.Contains(body, want) {
+			t.Errorf("missing %q", want)
 		}
 	}
-	add(8) // 12 members
-	_, body = pf.page(t, "")
-	for _, want := range []string{total(7200), total(72000)} {
-		if !strings.Contains(body, want) {
-			t.Errorf("12 members: missing %q", want)
-		}
+	if strings.Contains(body, " total\"") || strings.Contains(body, "per member") {
+		t.Errorf("a per-member price or total:\n%s", body)
+	}
+	if !strings.Contains(body, `<span class="plan-name">Teams</span>`) {
+		t.Errorf("community is not shown as Teams:\n%s", body)
 	}
 }
 
-// TestBillingPagePaidFacts: a paid team account shows its plan, packs,
-// members against paid seats, currency and renewal date, and the change,
+// TestBillingPagePaidFacts: a paid Teams account shows its plan, packs,
+// currency and renewal date, and the change,
 // stop and portal forms, each with CSRF.
 func TestBillingPagePaidFacts(t *testing.T) {
 	pf := newBillingPageFixture(t)
-	if _, err := pf.st.SetAccountPlan(pf.acct.ID, "community", map[string]int{"apps": 2}, 12, PlanSourceBilling, nil, "billing", "billing", time.Now()); err != nil {
+	if _, err := pf.st.SetAccountPlan(pf.acct.ID, "community", map[string]int{"apps": 2}, PlanSourceBilling, nil, "billing", "billing", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if err := pf.st.PutBillingState(billingAccount{AccountID: pf.acct.ID, Subscription: "sub_1", State: billing.StatePaid, Live: true,
-		Currency: "gbp", PeriodEnd: periodEnd, Plan: "community", Seats: 12, PaidSeats: 12, PaidPacks: map[string]int{"apps": 2}}); err != nil {
+		Book: "example-v1", Currency: "gbp", PeriodEnd: periodEnd, Plan: "community", PaidPacks: map[string]int{"apps": 2}}); err != nil {
 		t.Fatal(err)
 	}
 	// A view makes no provider request (the request budget's 0).
@@ -453,7 +441,6 @@ func TestBillingPagePaidFacts(t *testing.T) {
 	_, body := pf.page(t, "")
 	base := `action="/a/` + pf.acct.Sqid + `/billing/`
 	for _, want := range []string{
-		esc(fmt.Sprintf(billingCopy["team.members_one"], 1, 12)),
 		esc(fmt.Sprintf(billingCopy["renews"], periodEnd.UTC().Format("2 January 2006"))),
 		esc(fmt.Sprintf(billingCopy["fact.currency"], "GBP")),
 		base + `change"`, base + `renewal"`, base + `portal"`,
@@ -485,14 +472,8 @@ func TestBillingPagePaidFacts(t *testing.T) {
 	}
 	b.CancelAtPeriodEnd = false
 
-	// Seat drift adds Match seats and its notice.
-	b.SeatDriftAt, b.SeatDriftMembers = time.Now(), 10
 	if err := pf.st.PutBillingState(*b); err != nil {
 		t.Fatal(err)
-	}
-	_, body = pf.page(t, "")
-	if !strings.Contains(body, esc(fmt.Sprintf(billingCopy["notice.seat_drift"], 12, 10))) || !strings.Contains(body, base+`seats"`) {
-		t.Errorf("seat drift page:\n%s", body)
 	}
 
 	// An unresolved operation offers Confirm now.
@@ -506,35 +487,34 @@ func TestBillingPagePaidFacts(t *testing.T) {
 		t.Errorf("unresolved op page:\n%s", body)
 	}
 
-	// An open problem wins.
+	// An open problem wins: a seats_unpaid left from per-member plans
+	// (#1033) is any problem.
 	if _, err := pf.st.OpenBillingProblem(pf.acct.ID, "sub_1", problemSeatsUnpaid, "", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	_, body = pf.page(t, "")
-	if !strings.Contains(body, esc(billingCopy["notice.seats_unpaid"])) || strings.Contains(body, base+`confirm"`) {
-		t.Errorf("seats unpaid page:\n%s", body)
+	if !strings.Contains(body, esc(billingCopy["notice.problem"])) || strings.Contains(body, base+`confirm"`) || strings.Contains(body, base+`seats"`) {
+		t.Errorf("left-over seats unpaid page:\n%s", body)
 	}
 }
 
 // TestBillingPageOpenIntent: an open Checkout offers continue (a GET, so
 // the session token never rides in a URL) and start over (the intent's
 // own request, posted with CSRF).
-// TestBillingPageSummaryCountsPaidSeats: the summary shows a team plan's
-// limits at its paid seats, as enforcement counts them (teamMembers), not
-// at the current member count. 20 seats with 10 members is 20 seats'
-// limits: 25 x 0.2 x 20 = 100 apps and instances, not 50.
-func TestBillingPageSummaryCountsPaidSeats(t *testing.T) {
+// TestBillingPageSummaryIsFlat: Teams' limits are the same however many
+// people the account has (#1033): 10 people get 50 apps and instances.
+func TestBillingPageSummaryIsFlat(t *testing.T) {
 	pf := newBillingPageFixture(t)
-	for i := 0; i < 9; i++ { // the owner and 9: 10 members
+	for i := 0; i < 9; i++ { // the owner and 9: 10 people
 		if err := pf.st.AddMember(pf.acct.ID, fmt.Sprintf("s%d@example.com", i), RoleMember, time.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := pf.st.SetAccountPlan(pf.acct.ID, "community", map[string]int{}, 20, PlanSourceBilling, nil, "billing", "billing", time.Now()); err != nil {
+	if _, err := pf.st.SetAccountPlan(pf.acct.ID, "community", map[string]int{}, PlanSourceBilling, nil, "billing", "billing", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if err := pf.st.PutBillingState(billingAccount{AccountID: pf.acct.ID, Subscription: "sub_1", State: billing.StatePaid, Live: true,
-		Currency: "usd", PeriodEnd: periodEnd, Plan: "community", Seats: 20, PaidSeats: 20, PaidPacks: map[string]int{}}); err != nil {
+		Book: "example-v1", Currency: "usd", PeriodEnd: periodEnd, Plan: "community", PaidPacks: map[string]int{}}); err != nil {
 		t.Fatal(err)
 	}
 	_, body := pf.page(t, "")
@@ -545,8 +525,8 @@ func TestBillingPageSummaryCountsPaidSeats(t *testing.T) {
 	summary := body[i:]
 	summary = summary[:strings.Index(summary, "</section>")]
 	running := func(n string) string { return esc(fmt.Sprintf(billingCopy["limit.running"], n)) }
-	if !strings.Contains(summary, running("100")) || strings.Contains(summary, running("50")) {
-		t.Errorf("the summary is not at 20 paid seats (want %q):\n%s", running("100"), summary)
+	if !strings.Contains(summary, running("50")) || !strings.Contains(summary, "Teams") {
+		t.Errorf("the summary is not Teams at 50 apps (want %q):\n%s", running("50"), summary)
 	}
 }
 
@@ -788,7 +768,7 @@ func parseBuyForm(t *testing.T, form string) buyFormPrices {
 // and every offered pack, each the book's; no price is in a currency the
 // form can't submit; and with radios, a CSS rule per sold currency hides
 // every price but the checked currency's.
-func assertBuyFormPriced(t *testing.T, pf *billingPageFixture, body string, members int) buyFormPrices {
+func assertBuyFormPriced(t *testing.T, pf *billingPageFixture, body string) buyFormPrices {
 	t.Helper()
 	cat, book := pf.srv.cfg.PlanCatalog, pf.srv.billing.cfg.Book
 	form := htmlForm(body, `<form class="buy" method="post" action="/a/`+pf.acct.Sqid+`/billing/checkout">`)
@@ -813,15 +793,8 @@ func assertBuyFormPriced(t *testing.T, pf *billingPageFixture, body string, memb
 	}
 	for _, c := range got.submits {
 		for _, name := range paid {
-			p := cat.Plans[name]
 			price, _ := book.PlanPrice(name, c)
 			want := map[string]string{"price": fmt.Sprintf(billingCopy["plan.price"], plans.FormatMinor(c, price))}
-			if p.Team != nil {
-				want = map[string]string{
-					"price": fmt.Sprintf(billingCopy["team.price"], plans.FormatMinor(c, price), p.Team.MinMembers),
-					"total": fmt.Sprintf(billingCopy["team.total"], plans.FormatMinor(c, price*int64(p.Team.Billed(members)))),
-				}
-			}
 			for kind, w := range want {
 				if g := got.prices[name][c][kind]; g != w {
 					t.Errorf("plan %s, %s %s = %q, want %q", name, c, kind, g, w)
@@ -882,7 +855,7 @@ func TestBillingPagePricesFollowShownCurrency(t *testing.T) {
 	} {
 		t.Run(c.query, func(t *testing.T) {
 			_, body := pf.page(t, c.query)
-			got := assertBuyFormPriced(t, pf, body, 1)
+			got := assertBuyFormPriced(t, pf, body)
 			if !slices.Equal(got.submits, book.Currencies) {
 				t.Errorf("radios = %v, want the book's %v", got.submits, book.Currencies)
 			}
@@ -905,7 +878,7 @@ func TestBillingPagePricesFollowShownCurrency(t *testing.T) {
 		}
 	}
 	_, body := pf.page(t, "")
-	assertBuyFormPriced(t, pf, body, 12)
+	assertBuyFormPriced(t, pf, body)
 
 	// A fixed currency: text and the hidden field, its prices alone, no
 	// radios and no rules.
@@ -914,25 +887,25 @@ func TestBillingPagePricesFollowShownCurrency(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, body = pf.page(t, "currency=gbp")
-	got := assertBuyFormPriced(t, pf, body, 12)
+	got := assertBuyFormPriced(t, pf, body)
 	if !slices.Equal(got.submits, []string{"eur"}) || len(got.checked) != 0 {
 		t.Errorf("fixed eur: submits %v, checked %v", got.submits, got.checked)
 	}
 }
 
 // TestBillingPageActionsInOrder: the page renders the offered actions in
-// the decision's order (Change, Stop, Portal; Match seats first on drift).
+// the decision's order (Change, Stop, Portal).
 func TestBillingPageActionsInOrder(t *testing.T) {
 	pf := newBillingPageFixture(t)
-	if _, err := pf.st.SetAccountPlan(pf.acct.ID, "community", map[string]int{"apps": 2}, 12, PlanSourceBilling, nil, "billing", "billing", time.Now()); err != nil {
+	if _, err := pf.st.SetAccountPlan(pf.acct.ID, "community", map[string]int{"apps": 2}, PlanSourceBilling, nil, "billing", "billing", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	paid := billingAccount{AccountID: pf.acct.ID, Customer: "cus_1", Subscription: "sub_1", State: billing.StatePaid, Live: true,
-		Currency: "usd", PeriodEnd: periodEnd, Plan: "community", Seats: 12, PaidSeats: 12, PaidPacks: map[string]int{"apps": 2}}
+		Currency: "usd", PeriodEnd: periodEnd, Plan: "community", PaidPacks: map[string]int{"apps": 2}}
 	base := `/a/` + pf.acct.Sqid + `/billing/`
 	marker := map[string]string{
 		offerConfirm: base + `confirm"`, offerContinue: base + `continue"`, offerStartOver: `name="start_over"`,
-		offerMatchSeats: base + `seats"`, offerResume: `name="renewal" value="resume"`, offerChange: base + `change"`,
+		offerResume: `name="renewal" value="resume"`, offerChange: base + `change"`,
 		offerStop: `name="renewal" value="stop"`, offerPortal: base + `portal"`, offerBuy: base + `checkout"`,
 	}
 	for _, c := range []struct {
@@ -941,8 +914,6 @@ func TestBillingPageActionsInOrder(t *testing.T) {
 		want []string
 	}{
 		{"paid", nil, []string{offerChange, offerStop, offerPortal}},
-		{"seat drift", func(b *billingAccount) { b.SeatDriftAt, b.SeatDriftMembers = time.Now(), 10 },
-			[]string{offerMatchSeats, offerChange, offerStop, offerPortal}},
 		{"ending", func(b *billingAccount) { b.CancelAtPeriodEnd = true }, []string{offerResume, offerPortal}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -975,15 +946,11 @@ func TestBillingPageActionsInOrder(t *testing.T) {
 // packs, in usd; mod adjusts the billing state first.
 func (pf *billingPageFixture) payFor(t *testing.T, plan string, packs map[string]int, mod func(b *billingAccount)) {
 	t.Helper()
-	seats := 0
-	if p := pf.srv.cfg.PlanCatalog.Plans[plan]; p.Team != nil {
-		seats = p.Team.MinMembers
-	}
-	if _, err := pf.st.SetAccountPlan(pf.acct.ID, plan, packs, seats, PlanSourceBilling, nil, "billing", "billing", time.Now()); err != nil {
+	if _, err := pf.st.SetAccountPlan(pf.acct.ID, plan, packs, PlanSourceBilling, nil, "billing", "billing", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	b := billingAccount{AccountID: pf.acct.ID, Customer: "cus_1", Subscription: "sub_1", State: billing.StatePaid, Live: true,
-		Currency: "usd", PeriodEnd: periodEnd, Plan: plan, Seats: seats, PaidSeats: seats, PaidPacks: packs}
+		Book: "example-v1", Currency: "usd", PeriodEnd: periodEnd, Plan: plan, PaidPacks: packs}
 	if mod != nil {
 		mod(&b)
 	}
@@ -1020,7 +987,7 @@ func TestBillingPageSuccessScreen(t *testing.T) {
 	pf := newBillingPageFixture(t)
 	sqid := pf.acct.Sqid
 	pf.payFor(t, "personal", map[string]int{"apps": 2}, nil)
-	l, err := pf.srv.cfg.PlanCatalog.Effective("personal", map[string]int{"apps": 2}, nil, 1)
+	l, err := pf.srv.cfg.PlanCatalog.Effective("personal", map[string]int{"apps": 2}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1169,34 +1136,6 @@ func TestBillingPageSuccessScreenRefused(t *testing.T) {
 		if _, _, body := get(t, member, pf.ts.URL+pf.billingPath("done="+m)); successScreen(body) != "" || !strings.Contains(body, `class="tile billing-now"`) {
 			t.Errorf("a member, ?done=%s: want the billing page:\n%s", m, body)
 		}
-	}
-}
-
-// TestBillingPageMembersPlural: the summary counts a team's members as
-// "1 member" and "2 members".
-func TestBillingPageMembersPlural(t *testing.T) {
-	pf := newBillingPageFixture(t)
-	pf.payFor(t, "community", map[string]int{}, nil)
-	summary := func() string {
-		_, body := pf.page(t, "")
-		i := strings.Index(body, `class="tile billing-now"`)
-		if i < 0 {
-			t.Fatalf("no summary:\n%s", body)
-		}
-		s := body[i:]
-		return s[:strings.Index(s, "</section>")]
-	}
-	seats := pf.srv.cfg.PlanCatalog.Plans["community"].Team.MinMembers
-	one := fmt.Sprintf(billingCopy["team.members_one"], 1, seats)
-	if s := summary(); !strings.Contains(s, esc(one)) || !strings.HasPrefix(one, "1 member,") {
-		t.Errorf("one member: want %q:\n%s", one, s)
-	}
-	if err := pf.st.AddMember(pf.acct.ID, "second@example.com", RoleMember, time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	two := fmt.Sprintf(billingCopy["team.members_many"], 2, seats)
-	if s := summary(); !strings.Contains(s, esc(two)) || !strings.HasPrefix(two, "2 members,") {
-		t.Errorf("two members: want %q:\n%s", two, s)
 	}
 }
 

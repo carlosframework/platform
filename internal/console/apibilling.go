@@ -234,10 +234,9 @@ func (s *Server) closeOrphanBillingProblem(ctx context.Context, p *billingProble
 // (Call 17) closes when the fresh read shows the operation's target (then
 // applied), or on the operator's note saying what the Dashboard request log
 // shows: executed without the target visible is a 409; not-executed records
-// the operation abandoned. A seats_unpaid problem (plans 6b) closes only
-// when a fresh read shows the members within the paid seats
-// (closeSeatsUnpaidLocked), else 409. It answers the HTTP status and, for a
-// refusal,
+// the operation abandoned. A seats_unpaid problem (plans 6b; none opens
+// since #1033) closes on the operator's word, as the other reasons that are
+// closable while live do. It answers the HTTP status and, for a refusal,
 // the door copy.
 func (s *Server) closeBillingProblemLocked(h billingHold, ctx context.Context, p *billingProblem, addr, note string, now time.Time) (int, string) {
 	var acct *Account
@@ -259,20 +258,6 @@ func (s *Server) closeBillingProblemLocked(h billingHold, ctx context.Context, p
 	}
 	if !cur.ClosedAt.IsZero() {
 		return http.StatusConflict, billingCopyClosed
-	}
-	if cur.Reason == problemSeatsUnpaid && acct != nil {
-		// Plans 6b: closes only when a fresh read shows the members within
-		// the period's paid seats; the account's open seats_unpaid problems
-		// close together.
-		closed, err := s.closeSeatsUnpaidLocked(h, s.billingClock(ctx), acct, addr, note, now)
-		switch {
-		case err != nil:
-			log.Printf("console: api billing close %d: seats: %v", p.ID, err)
-			return http.StatusServiceUnavailable, billingCopyProviderDown
-		case !closed:
-			return http.StatusConflict, billingCopySeatsStillOver
-		}
-		return http.StatusOK, ""
 	}
 	if cur.Subscription != "" {
 		ctx = s.billingClock(ctx)

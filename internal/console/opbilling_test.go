@@ -216,7 +216,7 @@ func overviewSnaps(eur func(day string) int64) []arrSnapshot {
 // payingFactAt is a paying account first paid at paid.
 func payingFactAt(id int64, sqid, currency string, annual int64, paid time.Time) billingFact {
 	f := payingFact(id, currency, annual)
-	f.Sqid, f.Name, f.Plan, f.Subscribed, f.FactsReadAt = sqid, sqid+"-shop", "personal", true, overviewNow.Add(-time.Hour)
+	f.Sqid, f.Name, f.Plan, f.PlanName, f.Subscribed, f.FactsReadAt = sqid, sqid+"-shop", "personal", "Personal", true, overviewNow.Add(-time.Hour)
 	f.FirstPaid, f.PeriodEnd = paid, paid.AddDate(1, 0, 0)
 	f.Created = paid.AddDate(0, -1, 0)
 	return f
@@ -230,7 +230,7 @@ func overviewOneEUR() overviewWorld {
 	paid := time.Date(2026, 11, 7, 10, 0, 0, 0, time.UTC)
 	w.facts = append(w.facts, payingFactAt(2, "acca", "eur", 2400, paid))
 	for i := int64(3); i < 40; i++ {
-		f := billingFact{AccountID: i, Sqid: fmt.Sprintf("acc%d", i), Name: fmt.Sprintf("free%d", i), Plan: "free"}
+		f := billingFact{AccountID: i, Sqid: fmt.Sprintf("acc%d", i), Name: fmt.Sprintf("free%d", i), Plan: "free", PlanName: "Free"}
 		switch {
 		case i < 13:
 			f.Sponsored = true
@@ -373,7 +373,7 @@ func overviewMixed() overviewWorld {
 		{AccountID: 1, Sqid: "ops", Name: "ops"},
 		payingFactAt(2, "acca", "eur", 2400, sepPaid),
 		payingFactAt(3, "accb", "usd", 2800, novPaid),
-		{AccountID: 4, Sqid: "accf", Name: "free", Plan: "free"},
+		{AccountID: 4, Sqid: "accf", Name: "free", Plan: "free", PlanName: "Free"},
 		{AccountID: 5, Sqid: "accs", Name: "sponsored", Sponsored: true},
 		{AccountID: 6, Sqid: "acch", Name: "house", House: true},
 	}
@@ -879,7 +879,7 @@ func TestOverviewNativeAmounts(t *testing.T) {
 func accountsRow(id int64, g billingGroup, created time.Time, onceOff int64, currency string, usd float64) accountMoney {
 	sqid := fmt.Sprintf("acc%d", id)
 	a := accountMoney{
-		Fact:  billingFact{AccountID: id, Sqid: sqid, Name: sqid + "-shop", Plan: "free", Created: created, Apps: int(id % 4)},
+		Fact:  billingFact{AccountID: id, Sqid: sqid, Name: sqid + "-shop", Plan: "free", PlanName: "Free", Created: created, Apps: int(id % 4)},
 		Group: g, OnceOff: onceOff,
 	}
 	if currency != "" {
@@ -977,7 +977,7 @@ func TestBillingAccountsTabsAndCounts(t *testing.T) {
 		t.Errorf("rate note %q", v.RateNote)
 	}
 	r := v.Rows[0]
-	if r.Href != "/fleet/activity?account=acc13" || r.Joined != "1 Sep 2026" || r.Plan != planLabel("free") ||
+	if r.Href != "/fleet/activity?account=acc13" || r.Joined != "1 Sep 2026" || r.Plan != "Free" ||
 		r.Earns.Text != "€10.00" || r.Costs.Text != "€0.00" || r.Margin.Text != "€10.00" || r.Costs.Native != "" {
 		t.Errorf("first row = %+v", r)
 	}

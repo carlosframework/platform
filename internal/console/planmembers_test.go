@@ -94,136 +94,10 @@ func addMembersTransition(t *testing.T, fx *consoleFixture, acct *Account, now t
 	}
 }
 
-func TestTeamLimitsFollowMembers(t *testing.T) {
-	fx := newConsoleFixture(t)
-	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
-	acct := planAccount(t, fx, 501)
-	fillMembers(t, fx, acct.ID, 12)
-	applyPlan(t, fx, acct, "community", nil, nil, planNow)
-	if row := planRow(t, fx, acct.ID); row.Seats != 0 {
-		t.Fatalf("operator row seats = %d, want 0", row.Seats)
-	}
-	if got := runningLimit(t, fx, acct); got != 60 {
-		t.Fatalf("12 members: running things %d, want 60", got)
-	}
-	removeMembers(t, fx, acct, planNow.Add(time.Minute), "m100@example.com", "m101@example.com")
-	if got := runningLimit(t, fx, acct); got != 50 {
-		t.Fatalf("10 members: running things %d, want 50", got)
-	}
-	// The minimum: fewer than 10 members is still limited at 10.
-	removeMembers(t, fx, acct, planNow.Add(2*time.Minute), "m102@example.com")
-	if got := runningLimit(t, fx, acct); got != 50 {
-		t.Fatalf("9 members: running things %d, want 50 (minimum 10)", got)
-	}
-}
-
-func TestSeatsPinTeamLimits(t *testing.T) {
-	fx := newConsoleFixture(t)
-	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
-	acct := planAccount(t, fx, 501)
-	fillMembers(t, fx, acct.ID, 3)
-	if err := fx.srv.applyAccountPlan(context.Background(), acct, "community", nil, 14, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
-		t.Fatal(err)
-	}
-	if row := planRow(t, fx, acct.ID); row.Seats != 14 {
-		t.Fatalf("seats = %d, want 14", row.Seats)
-	}
-	if got := runningLimit(t, fx, acct); got != 70 {
-		t.Fatalf("seats 14 with 3 members: running things %d, want 70", got)
-	}
-	// A pinned row does not follow the count.
-	rev := planRow(t, fx, acct.ID).Revision
-	addMembersTransition(t, fx, acct, planNow.Add(time.Minute), "x@example.com")
-	if row := planRow(t, fx, acct.ID); row.Revision != rev {
-		t.Fatalf("a pinned row's revision moved on a join: %d -> %d", rev, row.Revision)
-	}
-	if got := runningLimit(t, fx, acct); got != 70 {
-		t.Fatalf("seats 14 with 4 members: running things %d, want 70", got)
-	}
-}
-
-// A join on a live-counted community account, through the accept door.
-func TestMembershipRiseReconvergesAndPublishes(t *testing.T) {
-	fx := newConsoleFixture(t)
-	fx.setUser("sam@keymail.dev")
-	sam := newBrowser(t)
-	signUp(t, fx, sam, "code-sam")
-	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
-	governOps(fx) // the fixture account is ops
-	acct := opsAccount(t, fx)
-	fillMembers(t, fx, acct.ID, 10)
-	applyPlan(t, fx, acct, "community", nil, nil, planNow)
-	before := planRow(t, fx, acct.ID)
-	tok, err := fx.st.CreateInvite(acct.ID, "sam@keymail.dev", "paul@keymail.dev", time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	st, _, _ := postForm(t, sam, fx.ts.URL+"/invite/"+tok, url.Values{"csrf": {sessionToken(t, fx, sam)}})
-	if st != http.StatusSeeOther {
-		t.Fatalf("accept = %d, want 303", st)
-	}
-	if n := memberCount(t, fx, acct.ID); n != 11 {
-		t.Fatalf("members = %d, want 11", n)
-	}
-	after := planRow(t, fx, acct.ID)
-	if after.Revision != before.Revision+1 {
-		t.Fatalf("revision %d -> %d, want +1", before.Revision, after.Revision)
-	}
-	if after.PublishedRevision != after.Revision {
-		t.Fatalf("published_revision %d, want %d", after.PublishedRevision, after.Revision)
-	}
-	rec, _ := readLimits(t, fx, acct.Sqid)
-	if rec == nil || rec.Revision != after.Revision || rec.Limits.RunningThings != 55 {
-		t.Fatalf("record = %+v, want revision %d with 55 running things", rec, after.Revision)
-	}
-	// The grace pass ran on the new limits.
-	states, err := fx.st.CapStates(acct.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ran := false
-	for _, s := range states {
-		if s.Cap == capRunningThings && s.Limit == 55 {
-			ran = true
-		}
-	}
-	if !ran {
-		t.Fatalf("no running-things state at the new limit: %+v", states)
-	}
-}
-
-func TestMembershipFallStartsLapse(t *testing.T) {
-	fx := newConsoleFixture(t)
-	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
-	acct := planAccount(t, fx, 501)
-	fillMembers(t, fx, acct.ID, 14)
-	applyPlan(t, fx, acct, "community", nil, nil, planNow.Add(-time.Hour))
-	// More running things than 11 members cover (55), so the lapse
-	// outlives the call's own re-converge.
-	for i := 0; i < 60; i++ {
-		lapseApp_(t, fx, acct, fmt.Sprintf("app%02d", i), at(-200+i))
-	}
-	old := planNow.Add(-30 * 24 * time.Hour)
-	if err := fx.st.PutCapState(capState{AccountID: acct.ID, Cap: capRunningThings, Level: levelOver, Used: 99, Limit: 70,
-		FirstOver: old, GraceEnds: old.Add(week), UpdatedAt: old}); err != nil {
-		t.Fatal(err)
-	}
-	removeMembers(t, fx, acct, planNow, "m100@example.com", "m101@example.com", "m102@example.com")
-	if got := lapseSince(t, fx, acct); !got.Equal(planNow) {
-		t.Fatalf("14 -> 11: lapse_since = %v, want %v", got, planNow)
-	}
-	states, err := fx.st.CapStates(acct.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, s := range states {
-		if s.Cap == capRunningThings && s.FirstOver.Equal(old) {
-			t.Fatalf("the running-things grace clock kept its old start: %+v", s)
-		}
-	}
-}
-
-func TestMembershipNoLimitChangeWritesNothing(t *testing.T) {
+// TestMembershipNeverChangesLimits: on Teams, adding people changes
+// neither the plan row nor the published limits (#1033): 4 people or 24,
+// 50 apps and instances.
+func TestMembershipNeverChangesLimits(t *testing.T) {
 	fx := newConsoleFixture(t)
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
 	acct := planAccount(t, fx, 501)
@@ -231,42 +105,24 @@ func TestMembershipNoLimitChangeWritesNothing(t *testing.T) {
 	applyPlan(t, fx, acct, "community", nil, nil, planNow)
 	before := planRow(t, fx, acct.ID)
 	recBefore, etag := readLimits(t, fx, acct.Sqid)
-	addMembersTransition(t, fx, acct, planNow.Add(time.Minute), "fifth@example.com")
-	if n := memberCount(t, fx, acct.ID); n != 5 {
-		t.Fatalf("members = %d, want 5", n)
+	var more []string
+	for i := 0; i < 20; i++ {
+		more = append(more, fmt.Sprintf("more%d@example.com", i))
+	}
+	addMembersTransition(t, fx, acct, planNow.Add(time.Minute), more...)
+	if n := memberCount(t, fx, acct.ID); n != 24 {
+		t.Fatalf("members = %d, want 24", n)
 	}
 	after := planRow(t, fx, acct.ID)
 	if after.Revision != before.Revision || !after.UpdatedAt.Equal(before.UpdatedAt) {
-		t.Fatalf("4 -> 5 (billed 10 both) bumped the row: %+v -> %+v", before, after)
+		t.Fatalf("4 -> 24 people bumped the row: %+v -> %+v", before, after)
 	}
 	recAfter, etag2 := readLimits(t, fx, acct.Sqid)
 	if etag2 != etag || recAfter.Revision != recBefore.Revision {
-		t.Fatalf("4 -> 5 republished: %+v (%s) -> %+v (%s)", recBefore, etag, recAfter, etag2)
+		t.Fatalf("4 -> 24 people republished: %+v (%s) -> %+v (%s)", recBefore, etag, recAfter, etag2)
 	}
-}
-
-func TestMembershipPublishFailureRetried(t *testing.T) {
-	fx := newConsoleFixture(t)
-	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
-	acct := planAccount(t, fx, 501)
-	fillMembers(t, fx, acct.ID, 10)
-	applyPlan(t, fx, acct, "community", nil, nil, planNow)
-	fp := &planFailingPuts{Store: fx.rel}
-	fx.srv.cfg.Releases = fp
-	fp.n.Store(1000)
-	addMembersTransition(t, fx, acct, planNow.Add(time.Minute), "eleventh@example.com")
-	row := planRow(t, fx, acct.ID)
-	if row.PublishedRevision >= row.Revision {
-		t.Fatalf("published_revision %d not behind revision %d after a failed publish", row.PublishedRevision, row.Revision)
-	}
-	fp.n.Store(0)
-	fx.srv.planLimitsPass(context.Background(), planNow.Add(2*time.Minute))
-	row = planRow(t, fx, acct.ID)
-	if row.PublishedRevision != row.Revision {
-		t.Fatalf("the limits pass left published_revision %d, revision %d", row.PublishedRevision, row.Revision)
-	}
-	if rec, _ := readLimits(t, fx, acct.Sqid); rec == nil || rec.Limits.RunningThings != 55 {
-		t.Fatalf("record after the pass = %+v, want 55 running things", rec)
+	if got := runningLimit(t, fx, acct); got != 50 {
+		t.Fatalf("24 people on Teams: running things %d, want 50", got)
 	}
 }
 
@@ -303,7 +159,7 @@ func TestConcurrentInvitesRespectCap(t *testing.T) {
 	governOps(fx) // the fixture account is ops
 	acct := opsAccount(t, fx)
 	fillMembers(t, fx, acct.ID, 2)
-	applyPlan(t, fx, acct, "personal", nil, nil, planNow)
+	applyPlan(t, fx, acct, "free", nil, nil, planNow)
 	inviteAttempts(fx)
 	csrf := sessionToken(t, fx, owner)
 	waits := memberLockWaits(t, acct.Sqid)
@@ -353,7 +209,7 @@ func TestConcurrentAcceptsRespectCap(t *testing.T) {
 	governOps(fx) // the fixture account is ops
 	acct := opsAccount(t, fx)
 	fillMembers(t, fx, acct.ID, 2)
-	applyPlan(t, fx, acct, "personal", nil, nil, planNow)
+	applyPlan(t, fx, acct, "free", nil, nil, planNow)
 	waits := memberLockWaits(t, acct.Sqid)
 	unlock := fx.srv.lockMembers(acct.Sqid)
 	codes := make([]int, 2)
@@ -441,18 +297,19 @@ func TestMemberCapAtInvite(t *testing.T) {
 		postForm(t, owner, fx.u("/invite"), url.Values{"csrf": {csrf}, "address": {to}})
 		return inviteFlashAfter(t, owner, fx.ts.URL)
 	}
-	applyPlan(t, fx, acct, "personal", nil, nil, planNow)
+	applyPlan(t, fx, acct, "free", nil, nil, planNow)
 	if kind, msg := invite("kim@keymail.dev"); kind != "err" || msg != capMessage("browser.cap.members", 3) {
-		t.Fatalf("personal, 2 members + 1 pending: flash %q %q, want err %q", kind, msg, capMessage("browser.cap.members", 3))
+		t.Fatalf("free, 2 members + 1 pending: flash %q %q, want err %q", kind, msg, capMessage("browser.cap.members", 3))
 	}
 	if pending, _ := fx.st.PendingInvites(acct.ID); len(pending) != 1 {
 		t.Fatalf("a refused invite was created: %+v", pending)
 	}
-	applyPlan(t, fx, acct, "community", nil, nil, planNow.Add(time.Minute))
+	// Every paid plan has unlimited people (#1033).
+	applyPlan(t, fx, acct, "personal", nil, nil, planNow.Add(time.Minute))
 	if kind, msg := invite("lee@keymail.dev"); kind != "ok" {
-		t.Fatalf("community: flash %q %q, want ok", kind, msg)
+		t.Fatalf("personal: flash %q %q, want ok", kind, msg)
 	}
-	applyPlan(t, fx, acct, "personal", nil, &plans.Limits{RunningThings: 30}, planNow.Add(2*time.Minute))
+	applyPlan(t, fx, acct, "free", nil, &plans.Limits{RunningThings: 30}, planNow.Add(2*time.Minute))
 	if kind, msg := invite("max@keymail.dev"); kind != "ok" {
 		t.Fatalf("sponsored: flash %q %q, want ok", kind, msg)
 	}
@@ -473,37 +330,8 @@ func TestMemberCountExcludesInvitesAndServices(t *testing.T) {
 	}
 }
 
-// Billing's guarded plan write compares seats too: a changed seat count is
-// a write (and a revision), an unchanged one is not.
-func TestSaveBillingSyncComparesSeats(t *testing.T) {
-	fx := newConsoleFixture(t)
-	acct := planAccount(t, fx, 501)
-	save := func(seats int, now time.Time) bool {
-		t.Helper()
-		written, _, err := fx.st.SaveBillingSync(nil, acct.ID, &planChange{Plan: "community", Seats: seats, Reason: "subscription sub_1 active"}, false, nil, now)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return written
-	}
-	if !save(10, planNow) {
-		t.Fatal("first billing write not written")
-	}
-	rev := planRow(t, fx, acct.ID).Revision
-	if save(10, planNow.Add(time.Minute)) {
-		t.Fatal("unchanged seats written")
-	}
-	if !save(11, planNow.Add(2*time.Minute)) {
-		t.Fatal("changed seats not written")
-	}
-	if row := planRow(t, fx, acct.ID); row.Seats != 11 || row.Revision != rev+1 {
-		t.Fatalf("row after a seat change = seats %d revision %d, want 11 and %d", row.Seats, row.Revision, rev+1)
-	}
-}
-
-// The browser remove door waits on the member lock and goes through the
-// membership transition: on a live-counted community row the revision
-// moves once the removal lands.
+// The browser remove door waits on the member lock, and the removal moves
+// nothing on the plan row (#1033).
 func TestMembershipRemoveDoorUnderLock(t *testing.T) {
 	fx := newConsoleFixture(t)
 	owner := newBrowser(t)
@@ -541,8 +369,8 @@ func TestMembershipRemoveDoorUnderLock(t *testing.T) {
 	if role, _ := fx.st.Role(acct.ID, "m100@example.com"); role != "" {
 		t.Fatalf("member still holds %q", role)
 	}
-	if got := planRow(t, fx, acct.ID).Revision; got != rev+1 {
-		t.Fatalf("revision %d -> %d, want +1 (11 -> 10 members on community)", rev, got)
+	if got := planRow(t, fx, acct.ID).Revision; got != rev {
+		t.Fatalf("revision %d -> %d, want unchanged (11 -> 10 people on Teams)", rev, got)
 	}
 }
 

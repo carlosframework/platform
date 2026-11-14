@@ -364,7 +364,9 @@ const (
 	billCopyDashTileLink = "Billing"
 	// BDP-148: after the note, only in test mode.
 	billCopyDashTileTestMode = "Stripe test mode"
-	// BDP-149: overview and accounts page, under the plan name.
+	// BDP-149: overview and accounts page, under the plan name. Unused
+	// since per-member plans went (#1033); kept because the approved
+	// record pins it.
 	billCopySeats = "%s seats"
 	// BDP-150: overview and accounts page, under the plan name, after BDP-149 joined by a comma.
 	billCopyPacks = "%s packs"

@@ -74,7 +74,7 @@ func TestEffectiveClampsRateFields(t *testing.T) {
 	c.Ceilings.RatePerSecond = 500
 	c.Ceilings.RateBurst = 2000
 
-	got, err := c.Effective("personal", nil, nil, 1)
+	got, err := c.Effective("personal", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +82,7 @@ func TestEffectiveClampsRateFields(t *testing.T) {
 		t.Fatalf("clamped = %+v, want %+v", got.RateCeiling(), want)
 	}
 
-	got, err = c.Effective("personal", nil, &Limits{RateClientShare: 60, RatePerSecond: 5000, RateBurst: 9000}, 1)
+	got, err = c.Effective("personal", nil, &Limits{RateClientShare: 60, RatePerSecond: 5000, RateBurst: 9000})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +91,7 @@ func TestEffectiveClampsRateFields(t *testing.T) {
 	}
 
 	// A sponsored zero is unset: the clamped plan value stands.
-	got, err = c.Effective("personal", nil, &Limits{RatePerSecond: 5000}, 1)
+	got, err = c.Effective("personal", nil, &Limits{RatePerSecond: 5000})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func TestEffectiveRateZeroUnderCeilingTakesTheCeiling(t *testing.T) {
 	c.Ceilings.RateBurst = 2000
 
 	// "free" sets no rate fields: the ceiling applies, it is not unlimited.
-	got, err := c.Effective("free", nil, nil, 1)
+	got, err := c.Effective("free", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func TestEffectiveRateZeroUnderCeilingTakesTheCeiling(t *testing.T) {
 		p.Limits.RateClientShare, p.Limits.RatePerSecond, p.Limits.RateBurst = 0, 0, 0
 		tc.set(&p.Limits)
 		c.Plans["personal"] = p
-		got, err := c.Effective("personal", nil, nil, 1)
+		got, err := c.Effective("personal", nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -138,7 +138,7 @@ func TestEffectiveRateZeroUnderCeilingTakesTheCeiling(t *testing.T) {
 	}
 
 	// A sponsored override still lifts it, and no ceiling stays zero.
-	got, err = c.Effective("free", nil, &Limits{RatePerSecond: 5000}, 1)
+	got, err = c.Effective("free", nil, &Limits{RatePerSecond: 5000})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +146,7 @@ func TestEffectiveRateZeroUnderCeilingTakesTheCeiling(t *testing.T) {
 		t.Fatalf("sponsored rate = %d, want 5000", got.RatePerSecond)
 	}
 	c.Ceilings.RateClientShare, c.Ceilings.RatePerSecond, c.Ceilings.RateBurst = 0, 0, 0
-	got, err = c.Effective("free", nil, nil, 1)
+	got, err = c.Effective("free", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +163,7 @@ func TestEffectiveSponsoredKeepsUnlimitedRate(t *testing.T) {
 	if c.Ceilings.RateClientShare != 0 || c.Ceilings.RatePerSecond != 0 || c.Ceilings.RateBurst != 0 {
 		t.Fatalf("example catalog has rate ceilings %+v; this test needs none", c.Ceilings.RateCeiling())
 	}
-	got, err := c.Effective("free", nil, &Limits{RateClientShare: 1, RatePerSecond: 1, RateBurst: 1}, 1)
+	got, err := c.Effective("free", nil, &Limits{RateClientShare: 1, RatePerSecond: 1, RateBurst: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +175,7 @@ func TestEffectiveSponsoredKeepsUnlimitedRate(t *testing.T) {
 	p := c.Plans["personal"]
 	p.Limits.RateClientShare, p.Limits.RatePerSecond, p.Limits.RateBurst = 20, 0, 1500
 	c.Plans["personal"] = p
-	got, err = c.Effective("personal", nil, &Limits{RateClientShare: 40, RatePerSecond: 400, RateBurst: 1200}, 1)
+	got, err = c.Effective("personal", nil, &Limits{RateClientShare: 40, RatePerSecond: 400, RateBurst: 1200})
 	if err != nil {
 		t.Fatal(err)
 	}

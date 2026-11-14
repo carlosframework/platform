@@ -90,11 +90,7 @@ func (s *Server) publishAccountLimits(ctx context.Context, row AccountPlanRow, n
 	if s.store.planExempt(row.AccountID) {
 		return nil
 	}
-	members, err := s.planMembers(&row, row.AccountID)
-	if err != nil {
-		return err
-	}
-	limits, err := cat.Effective(row.Plan, row.Packs, row.Sponsored, members)
+	limits, err := cat.Effective(row.Plan, row.Packs, row.Sponsored)
 	if err != nil {
 		return err
 	}
@@ -131,8 +127,7 @@ func (s *Server) publishAccountLimits(ctx context.Context, row AccountPlanRow, n
 
 // EffectiveLimits is acct's limits under the configured catalog, or nil
 // when plans are off or the account is exempt (planExempt). An account
-// with no row is on the default plan. A team plan is limited at
-// planMembers' count.
+// with no row is on the default plan.
 func (s *Server) EffectiveLimits(acct *Account) (*plans.Limits, error) {
 	cat := s.cfg.PlanCatalog
 	if cat == nil || s.store.planExempt(acct.ID) {
@@ -147,13 +142,20 @@ func (s *Server) EffectiveLimits(acct *Account) (*plans.Limits, error) {
 	if row != nil {
 		plan, packs, sponsored = row.Plan, row.Packs, row.Sponsored
 	}
-	members, err := s.planMembers(row, acct.ID)
-	if err != nil {
-		return nil, err
-	}
-	l, err := cat.Effective(plan, packs, sponsored, members)
+	l, err := cat.Effective(plan, packs, sponsored)
 	if err != nil {
 		return nil, err
 	}
 	return &l, nil
+}
+
+// planCeilings is the ceilings of acct's plan (Catalog.CeilingsFor): the
+// catalog's, unless the plan sets its own. Plans must be on.
+func (s *Server) planCeilings(acct *Account) plans.Limits {
+	cat := s.cfg.PlanCatalog
+	plan := cat.DefaultPlan
+	if row, err := s.store.AccountPlan(acct.ID); err == nil && row != nil {
+		plan = row.Plan
+	}
+	return cat.CeilingsFor(plan)
 }

@@ -109,8 +109,7 @@ func (s *Server) billingRound(ctx context.Context, now time.Time) error {
 }
 
 // billingSyncPass re-reads every live subscription, serially, paging by
-// account id, observing each team account's seats after its read
-// (observeSeats: drift and seats_unpaid, local writes only), then observes
+// account id, then observes
 // outstanding operations and open restore obligations (plans 6b) and runs
 // discovery. One account's error never
 // stops the others. The round shares one provider-time recorder: an
@@ -142,9 +141,6 @@ func (s *Server) billingSyncPass(ctx context.Context, now time.Time) {
 				jobFailed(ctx, fmt.Errorf("billing sync pass: account %d: %w", b.AccountID, err))
 			} else {
 				synced[b.Subscription] = true
-				// Plans 6b: the seats the read just stored, against the
-				// members now: drift and seats_unpaid, observed.
-				s.observeSeats(b.AccountID, now)
 			}
 		}
 		if len(page) < billingSyncBatch {

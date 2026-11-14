@@ -693,7 +693,7 @@ func opBillingPayingList(v *opBillingView, in opBillingInput, rows []accountMone
 		f := a.Fact
 		earns, costs, margin := accountFigures(&v.Figures, a, in.Covered, in.Gate, in.Rates, "paying."+f.Sqid)
 		row := opBillingAccountRow{
-			Href: opBillingAccountHref(f.Sqid), Name: f.Name, Plan: planLabel(f.Plan), PlanNote: opBillingPlanNote(f),
+			Href: opBillingAccountHref(f.Sqid), Name: f.Name, Plan: f.PlanName, PlanNote: opBillingPlanNote(f),
 			Apps: f.Apps, Earns: earns, Costs: costs, Margin: margin,
 			Renews: opBillingDate(f.PeriodEnd), Joined: opBillingDate(f.Created), Status: opBillingAccountStatus(f),
 		}
@@ -721,13 +721,9 @@ func opBillingHistoryNote(firstDay, month string) string {
 	return ""
 }
 
-// opBillingPlanNote is an account's seats and packs: "2 seats, 3 packs";
-// "" with neither.
+// opBillingPlanNote is an account's packs: "3 packs"; "" with none.
 func opBillingPlanNote(f billingFact) string {
 	var parts []string
-	if f.Seats > 0 {
-		parts = append(parts, fmt.Sprintf(billCopySeats, opNumber(f.Seats)))
-	}
 	packs := 0
 	for _, n := range f.Packs {
 		packs += max(n, 0)
@@ -849,7 +845,7 @@ func opBillingPaymentWhat(p paymentRow, f billingFact) string {
 	case p.Kind == billing.PaymentSubscription:
 		word := map[string]string{billing.ReasonFirst: billCopyWhatFirst, billing.ReasonRenewal: billCopyWhatRenewal,
 			billing.ReasonChange: billCopyWhatChange}[p.Reason]
-		plan := planLabel(f.Plan)
+		plan := f.PlanName
 		switch {
 		case plan == "":
 			return word

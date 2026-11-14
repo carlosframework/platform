@@ -1,7 +1,7 @@
 {
   "version": "example-v1",
   "status": "draft",
-  "catalog_version": "2026-10-20-v1",
+  "catalog_version": "2026-11-14-v1",
   "default_currency": "usd",
   "currencies": ["usd", "eur", "gbp"],
   "country_currency": {
@@ -10,8 +10,8 @@
   },
   "plans": {
     "personal": {"usd": 2800, "eur": 2400, "gbp": 2200},
-    "community": {"usd": 600, "eur": 500, "gbp": 450},
-    "business": {"usd": 6000, "eur": 5000, "gbp": 4500}
+    "community": {"usd": 6000, "eur": 5000, "gbp": 4500},
+    "business": {"usd": 60000, "eur": 50000, "gbp": 45000}
   },
   "packs": {
     "apps": {"usd": 1200, "eur": 1000, "gbp": 900},

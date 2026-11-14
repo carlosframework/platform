@@ -38,7 +38,7 @@ func TestRecognisePersonalWithPacks(t *testing.T) {
 			item("example-v1/pack/email/usd", 1, "usd"),
 		},
 	}
-	got, err := Recognise(sub, m, exampleCatalog(t))
+	got, err := Recognise(sub, m, exampleCatalog(t), "example-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +49,7 @@ func TestRecognisePersonalWithPacks(t *testing.T) {
 
 	// Personal alone has an empty, non-nil pack map.
 	sub.Items = sub.Items[:1]
-	got, err = Recognise(sub, m, exampleCatalog(t))
+	got, err = Recognise(sub, m, exampleCatalog(t), "example-v1")
 	if err != nil || got.Packs == nil || len(got.Packs) != 0 {
 		t.Errorf("personal alone = %+v, %v", got, err)
 	}
@@ -65,65 +65,62 @@ func TestRecogniseEarlierBook(t *testing.T) {
 	sub := &Subscription{ID: "sub_1", Currency: "eur", ItemsComplete: true, Items: []Item{
 		item("example-v0/personal/eur", 1, "eur"), item("example-v0/pack/apps/eur", 3, "eur"),
 	}}
-	got, err := Recognise(sub, m, exampleCatalog(t))
+	got, err := Recognise(sub, m, exampleCatalog(t), "example-v1")
 	if err != nil || got.Book != "example-v0" || got.Packs["apps"] != 3 {
 		t.Errorf("Recognise = %+v, %v", got, err)
 	}
 }
 
-// A team plan item's quantity is the billed seats: from the plan's minimum
-// to plans.MaxTeamMembers.
-func TestRecogniseTeamSeats(t *testing.T) {
+// Under the configured book every plan item is at quantity 1: the plans are
+// flat (#1033).
+func TestRecognisePlanQuantityIsOne(t *testing.T) {
 	m, item := recogniseFixture(t, nil)
 	cat := exampleCatalog(t)
-	for _, tc := range []struct {
-		key   string
-		qty   int64
-		plan  string
-		seats int
-	}{
-		{"example-v1/community/usd", 10, "community", 10},
-		{"example-v1/community/usd", 37, "community", 37},
-		{"example-v1/business/usd", 10000, "business", 10000},
-	} {
-		sub := &Subscription{ID: "sub_1", Currency: "usd", ItemsComplete: true, Items: []Item{
-			item(tc.key, tc.qty, "usd"), item("example-v1/pack/apps/usd", 2, "usd"),
-		}}
-		got, err := Recognise(sub, m, cat)
-		if err != nil {
-			t.Fatalf("%s x%d: %v", tc.key, tc.qty, err)
+	for _, key := range []string{"example-v1/personal/usd", "example-v1/community/usd", "example-v1/business/usd"} {
+		sub := &Subscription{ID: "sub_1", Currency: "usd", ItemsComplete: true, Items: []Item{item(key, 1, "usd")}}
+		if got, err := Recognise(sub, m, cat, "example-v1"); err != nil || got.Packs == nil {
+			t.Errorf("%s x1: %+v, %v", key, got, err)
 		}
-		if got.Plan != tc.plan || got.Seats != tc.seats || got.Packs["apps"] != 2 {
-			t.Errorf("%s x%d: %+v", tc.key, tc.qty, got)
+		for _, qty := range []int64{0, 2, 10} {
+			sub.Items[0].Quantity = qty
+			if _, err := Recognise(sub, m, cat, "example-v1"); !errors.Is(err, ErrUnrecognised) {
+				t.Errorf("%s x%d: err = %v, want ErrUnrecognised", key, qty, err)
+			}
 		}
 	}
-	// A plan that is not a team plan has no seats.
-	sub := &Subscription{ID: "sub_1", Currency: "usd", ItemsComplete: true, Items: []Item{item("example-v1/personal/usd", 1, "usd")}}
-	if got, err := Recognise(sub, m, cat); err != nil || got.Seats != 0 {
-		t.Errorf("personal: %+v, %v", got, err)
+	// A plan and another plan together are still two plan items.
+	sub := &Subscription{Currency: "usd", ItemsComplete: true, Items: []Item{
+		item("example-v1/community/usd", 1, "usd"), item("example-v1/personal/usd", 1, "usd"),
+	}}
+	if _, err := Recognise(sub, m, cat, "example-v1"); !errors.Is(err, ErrUnrecognised) {
+		t.Errorf("two plans: err = %v", err)
 	}
 }
 
-func TestRecogniseTeamRefuses(t *testing.T) {
-	m, item := recogniseFixture(t, nil)
+// A subscription under an earlier book may still carry the seats a
+// per-member plan was billed for, until an operator moves it to the
+// configured book. They buy nothing: the purchase is the flat plan.
+func TestRecogniseEarlierBookSeats(t *testing.T) {
+	m, item := recogniseFixture(t, map[string]string{
+		"example-v0/community/gbp": "price_v0communitygbp",
+		"example-v0/pack/apps/gbp": "price_v0appsgbp",
+	})
 	cat := exampleCatalog(t)
-	for name, qty := range map[string]int64{
-		"below the minimum": 9,
-		"one":               1,
-		"zero":              0,
-		"above the maximum": 10001,
-	} {
-		sub := &Subscription{Currency: "usd", ItemsComplete: true, Items: []Item{item("example-v1/community/usd", qty, "usd")}}
-		if _, err := Recognise(sub, m, cat); !errors.Is(err, ErrUnrecognised) {
-			t.Errorf("%s (%d): err = %v, want ErrUnrecognised", name, qty, err)
+	for _, qty := range []int64{1, 10, 37, MaxEarlierPlanQuantity} {
+		sub := &Subscription{ID: "sub_1", Currency: "gbp", ItemsComplete: true, Items: []Item{
+			item("example-v0/community/gbp", qty, "gbp"), item("example-v0/pack/apps/gbp", 2, "gbp"),
+		}}
+		got, err := Recognise(sub, m, cat, "example-v1")
+		want := Purchase{Book: "example-v0", Currency: "gbp", Plan: "community", Packs: map[string]int{"apps": 2}}
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("x%d: %+v, %v; want %+v", qty, got, err, want)
 		}
 	}
-	// A team plan and another plan together are still two plan items.
-	sub := &Subscription{Currency: "usd", ItemsComplete: true, Items: []Item{
-		item("example-v1/community/usd", 10, "usd"), item("example-v1/personal/usd", 1, "usd"),
-	}}
-	if _, err := Recognise(sub, m, cat); !errors.Is(err, ErrUnrecognised) {
-		t.Errorf("team and personal: err = %v", err)
+	for _, qty := range []int64{0, MaxEarlierPlanQuantity + 1} {
+		sub := &Subscription{ID: "sub_1", Currency: "gbp", ItemsComplete: true, Items: []Item{item("example-v0/community/gbp", qty, "gbp")}}
+		if _, err := Recognise(sub, m, cat, "example-v1"); !errors.Is(err, ErrUnrecognised) {
+			t.Errorf("x%d: err = %v, want ErrUnrecognised", qty, err)
+		}
 	}
 }
 
@@ -192,7 +189,7 @@ func TestRecogniseRefuses(t *testing.T) {
 		"free plan priced":  {Currency: "usd", ItemsComplete: true, Items: []Item{item("example-v0/free/usd", 1, "usd")}},
 	}
 	for name, sub := range cases {
-		if _, err := Recognise(sub, m, exampleCatalog(t)); !errors.Is(err, ErrUnrecognised) {
+		if _, err := Recognise(sub, m, exampleCatalog(t), "example-v1"); !errors.Is(err, ErrUnrecognised) {
 			t.Errorf("%s: err = %v, want ErrUnrecognised", name, err)
 		}
 	}

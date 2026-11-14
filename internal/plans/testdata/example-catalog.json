@@ -1,5 +1,5 @@
 {
-  "version": "2026-10-20-v1",
+  "version": "2026-11-14-v1",
   "default_plan": "free",
   "free_accounts_per_person": 1,
   "plans": {
@@ -21,7 +21,6 @@
     },
     "personal": {
       "paid": true,
-      "max_members": 3,
       "limits": {
         "running_things": 25,
         "sidecars_per_app": 5,
@@ -41,35 +40,46 @@
       "packs": ["apps", "disk", "storage", "email", "bandwidth"]
     },
     "community": {
+      "name": "Teams",
       "paid": true,
       "limits": {
+        "running_things": 50,
         "sidecars_per_app": 5,
         "idle_seconds": 900,
         "memory_tier": "default",
+        "awake_hours_month": 3000,
         "disk_bytes": 10737418240,
+        "storage_bytes": 53687091200,
         "storage_self_serve": true,
+        "email_per_day": 2000,
+        "bandwidth_bytes_month": 107374182400,
         "custom_domains": true,
         "fleets": true,
         "min_schedule_seconds": 60
       },
       "packs": ["apps", "disk", "storage", "email", "bandwidth"],
-      "team": {"base": "personal", "per_member_milli": 200, "min_members": 10}
+      "ceilings": {"running_things": 400, "email_per_day": 20000, "idle_seconds": 900}
     },
     "business": {
       "paid": true,
       "limits": {
+        "running_things": 500,
         "sidecars_per_app": 5,
         "idle_seconds": 900,
         "memory_tier": "default",
+        "awake_hours_month": 30000,
         "disk_bytes": 10737418240,
+        "storage_bytes": 536870912000,
         "storage_self_serve": true,
+        "email_per_day": 20000,
+        "bandwidth_bytes_month": 1073741824000,
         "custom_domains": true,
         "fleets": true,
         "min_schedule_seconds": 60,
         "history_days": 7
       },
       "packs": ["apps", "disk", "storage", "email", "bandwidth"],
-      "team": {"base": "personal", "per_member_milli": 2000, "min_members": 10}
+      "ceilings": {"running_things": 4000, "email_per_day": 200000, "idle_seconds": 900}
     }
   },
   "packs": {

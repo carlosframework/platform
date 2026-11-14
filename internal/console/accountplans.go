@@ -49,15 +49,11 @@ type AccountPlanRow struct {
 	LapseSince time.Time
 	// Disabled lists the hosts a lapse turned off, sorted; nil for none.
 	Disabled []string
-	// Seats is the paid seat count billing wrote (plans 6b): a team plan's
-	// limits follow it while it is above 0. 0 means "count the members
-	// now" (planMembers).
-	Seats int
 }
 
 const accountPlanColumns = `p.account_id, a.sqid, p.plan, p.packs, p.source, p.sponsored, p.reason,
  p.revision, p.published_revision, p.published_catalog, p.updated_by, p.updated_at, p.throttle,
- p.lapse_since, p.disabled, p.seats`
+ p.lapse_since, p.disabled`
 
 func scanAccountPlan(sc interface{ Scan(...any) error }) (*AccountPlanRow, error) {
 	var r AccountPlanRow
@@ -65,7 +61,7 @@ func scanAccountPlan(sc interface{ Scan(...any) error }) (*AccountPlanRow, error
 	var updated, lapse int64
 	if err := sc.Scan(&r.AccountID, &r.Sqid, &r.Plan, &packs, &r.Source, &sponsored, &r.Reason,
 		&r.Revision, &r.PublishedRevision, &r.PublishedCatalog, &r.UpdatedBy, &updated, &throttle,
-		&lapse, &disabled, &r.Seats); err != nil {
+		&lapse, &disabled); err != nil {
 		return nil, err
 	}
 	if lapse != 0 {
@@ -105,16 +101,15 @@ func (s *Store) AccountPlan(accountID int64) (*AccountPlanRow, error) {
 	return r, err
 }
 
-// SetAccountPlan writes the account's plan and seats and returns its new
-// revision. seats is the paid seat count (0 for "count the members").
+// SetAccountPlan writes the account's plan and returns its new revision.
 // It drops the account's throttle (plans 4c, Astra finding 3): a bigger
 // plan's relief must reach the boxes with its limits, and the grace pass
 // sets the throttle again within the hour if the new plan is still
 // exceeded.
 // It validates nothing: callers check the plan against the catalog first.
-func (s *Store) SetAccountPlan(accountID int64, plan string, packs map[string]int, seats int, source string,
+func (s *Store) SetAccountPlan(accountID int64, plan string, packs map[string]int, source string,
 	sponsored *plans.Limits, reason, by string, now time.Time) (int64, error) {
-	args, err := accountPlanUpsertArgs(accountID, plan, packs, seats, source, sponsored, reason, by, now)
+	args, err := accountPlanUpsertArgs(accountID, plan, packs, source, sponsored, reason, by, now)
 	if err != nil {
 		return 0, err
 	}
@@ -129,7 +124,8 @@ func (s *Store) SetAccountPlan(accountID int64, plan string, packs map[string]in
 // accountPlanUpsertSQL is SetAccountPlan's write, shared with billing's
 // guarded write (billingSetPlan) so both change a plan row the same way:
 // a deleted account writes nothing, and every change bumps the revision
-// and drops the throttle.
+// and drops the throttle. It writes seats 0: the column held a per-member
+// plan's paid seats until #1033 and is otherwise unused.
 const accountPlanUpsertSQL = `INSERT INTO account_plans
  (account_id, plan, packs, seats, source, sponsored, reason, revision, updated_by, updated_at)
  SELECT ?, ?, ?, ?, ?, ?, ?, 1, ?, ? WHERE EXISTS (SELECT 1 FROM accounts WHERE id = ? AND deleted_at = 0)
@@ -140,11 +136,8 @@ const accountPlanUpsertSQL = `INSERT INTO account_plans
  RETURNING revision`
 
 // accountPlanUpsertArgs are accountPlanUpsertSQL's arguments.
-func accountPlanUpsertArgs(accountID int64, plan string, packs map[string]int, seats int, source string,
+func accountPlanUpsertArgs(accountID int64, plan string, packs map[string]int, source string,
 	sponsored *plans.Limits, reason, by string, now time.Time) ([]any, error) {
-	if seats < 0 {
-		return nil, errors.New("console: negative seats")
-	}
 	pj, err := canonicalPacks(packs)
 	if err != nil {
 		return nil, err
@@ -157,7 +150,7 @@ func accountPlanUpsertArgs(accountID int64, plan string, packs map[string]int, s
 		}
 		sj = string(b)
 	}
-	return []any{accountID, plan, pj, seats, source, sj, reason, by, now.Unix(), accountID}, nil
+	return []any{accountID, plan, pj, 0, source, sj, reason, by, now.Unix(), accountID}, nil
 }
 
 // canonicalPacks is the stored form of a pack map: JSON with sorted keys,
@@ -176,12 +169,12 @@ const planBilling = "billing"
 // setBillingPlanTx is billing's guarded plan write (plans 6a), inside the
 // caller's transaction (Store.SaveBillingSync): it writes only a missing
 // row or one whose source is default or billing, and only when the plan,
-// canonical packs, seats (plans 6b) or source would change, so an unchanged
+// canonical packs or source would change, so an unchanged
 // subscription never bumps the revision or clears the 4c throttle. An operator or
 // sponsored row is never touched (not written, not owned). A deleted
 // account is ErrAccountGone. The writer named is always "billing". It
 // never commits.
-func setBillingPlanTx(tx *sql.Tx, accountID int64, plan string, packs map[string]int, seats int, reason string, now time.Time) (written, owned bool, err error) {
+func setBillingPlanTx(tx *sql.Tx, accountID int64, plan string, packs map[string]int, reason string, now time.Time) (written, owned bool, err error) {
 	want, err := canonicalPacks(packs)
 	if err != nil {
 		return false, false, err
@@ -194,8 +187,7 @@ func setBillingPlanTx(tx *sql.Tx, accountID int64, plan string, packs map[string
 		return false, false, ErrAccountGone
 	}
 	var curPlan, curPacks, curSource string
-	var curSeats int
-	err = tx.QueryRow(`SELECT plan, packs, source, seats FROM account_plans WHERE account_id = ?`, accountID).Scan(&curPlan, &curPacks, &curSource, &curSeats)
+	err = tx.QueryRow(`SELECT plan, packs, source FROM account_plans WHERE account_id = ?`, accountID).Scan(&curPlan, &curPacks, &curSource)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 	case err != nil:
@@ -211,11 +203,11 @@ func setBillingPlanTx(tx *sql.Tx, accountID int64, plan string, packs map[string
 		if err != nil {
 			return false, true, err
 		}
-		if curPlan == plan && have == want && curSeats == seats && curSource == PlanSourceBilling {
+		if curPlan == plan && have == want && curSource == PlanSourceBilling {
 			return false, true, nil
 		}
 	}
-	if err := billingSetPlan(tx, accountID, plan, packs, seats, reason, now); err != nil {
+	if err := billingSetPlan(tx, accountID, plan, packs, reason, now); err != nil {
 		return false, true, err
 	}
 	return true, true, nil
@@ -227,8 +219,8 @@ func setBillingPlanTx(tx *sql.Tx, accountID int64, plan string, packs map[string
 // cannot be split by another write. Billing reaches it only through
 // Server.applyBillingPlan, Plan 4d's shared plan transition (lapse lock,
 // lapse mark, re-converge, publish).
-func billingSetPlan(tx *sql.Tx, accountID int64, plan string, packs map[string]int, seats int, reason string, now time.Time) error {
-	args, err := accountPlanUpsertArgs(accountID, plan, packs, seats, PlanSourceBilling, nil, reason, planBilling, now)
+func billingSetPlan(tx *sql.Tx, accountID int64, plan string, packs map[string]int, reason string, now time.Time) error {
+	args, err := accountPlanUpsertArgs(accountID, plan, packs, PlanSourceBilling, nil, reason, planBilling, now)
 	if err != nil {
 		return err
 	}
@@ -315,11 +307,7 @@ func (s *Store) StartLaunchSponsorship(cat *plans.Catalog, cutoff time.Time, spo
 		if c.id == s.planExemptID || c.created >= rule.cutoff {
 			continue
 		}
-		members, err := teamMembers(cat, cat.DefaultPlan, 0, func() (int, error) { return memberCountOn(tx, c.id) })
-		if err != nil {
-			return 0, err
-		}
-		if _, err := cat.Effective(cat.DefaultPlan, nil, &sponsored, members); err != nil {
+		if _, err := cat.Effective(cat.DefaultPlan, nil, &sponsored); err != nil {
 			return 0, fmt.Errorf("account %d: %w", c.id, err)
 		}
 		wrote, err := rule.apply(tx, s.planExemptID, c.id, c.created, now)

@@ -188,7 +188,7 @@ func TestBillingFactsQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 	// bab pays: two subscription payments and a once-off before them.
-	if _, err := st.SetAccountPlan(ids["bab"], "personal", map[string]int{"apps": 2}, 0, PlanSourceBilling, nil, "", "billing", billingNow); err != nil {
+	if _, err := st.SetAccountPlan(ids["bab"], "personal", map[string]int{"apps": 2}, PlanSourceBilling, nil, "", "billing", billingNow); err != nil {
 		t.Fatal(err)
 	}
 	for _, app := range []string{"shop", "blog"} {
@@ -219,10 +219,10 @@ func TestBillingFactsQuery(t *testing.T) {
 	if err := st.SetBillingHouse(ids["bac"], true, "ops@example.com", "", billingNow); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.SetAccountPlan(ids["bad"], "personal", nil, 0, PlanSourceSponsored, &plans.Limits{RunningThings: 12}, "", "ops", billingNow); err != nil {
+	if _, err := st.SetAccountPlan(ids["bad"], "personal", nil, PlanSourceSponsored, &plans.Limits{RunningThings: 12}, "", "ops", billingNow); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.SetAccountPlan(ids["bae"], "free", nil, 0, PlanSourceOperator, &plans.Limits{RunningThings: 3}, "", "ops", billingNow); err != nil {
+	if _, err := st.SetAccountPlan(ids["bae"], "free", nil, PlanSourceOperator, &plans.Limits{RunningThings: 3}, "", "ops", billingNow); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.ReapAccount(ids["baf"], billingNow); err != nil {

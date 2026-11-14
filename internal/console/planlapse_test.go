@@ -44,7 +44,7 @@ func applyPlan(t *testing.T, fx *consoleFixture, acct *Account, plan string, pac
 	if sponsored != nil {
 		source = PlanSourceSponsored
 	}
-	if err := fx.srv.applyAccountPlan(context.Background(), acct, plan, packs, 0, source, sponsored, "r", "ops@example.com", now); err != nil {
+	if err := fx.srv.applyAccountPlan(context.Background(), acct, plan, packs, source, sponsored, "r", "ops@example.com", now); err != nil {
 		t.Fatalf("applyAccountPlan %s: %v", plan, err)
 	}
 }

@@ -122,7 +122,7 @@ func TestGracePassSkipsUnreadableMeasurements(t *testing.T) {
 	if err := fx.st.PutCapState(over); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fx.st.SetAccountPlan(acct.ID, "personal", nil, 0, "operator", nil, "test", "ops@example.com", planNow); err != nil {
+	if _, err := fx.st.SetAccountPlan(acct.ID, "personal", nil, "operator", nil, "test", "ops@example.com", planNow); err != nil {
 		t.Fatal(err)
 	}
 	fx.srv.planGracePass(context.Background(), planNow) // no storage sweep exists: storage is unknown

@@ -20,7 +20,7 @@ func TestBillingAddCardWithoutCustomer(t *testing.T) {
 	o.srv.cfg.ZoneHost = zonehosttest.New("ns1.example.test")
 	o.srv.cfg.DomainCatalog = &domainreg.Catalog{DailyCap: 3}
 	sponsored := sponsorUnlimited()
-	if _, err := o.st.SetAccountPlan(o.acct.ID, "free", nil, 0, PlanSourceSponsored, &sponsored, "test", "operator", time.Now()); err != nil {
+	if _, err := o.st.SetAccountPlan(o.acct.ID, "free", nil, PlanSourceSponsored, &sponsored, "test", "operator", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	page := o.request(t, http.MethodGet, o.billingBase(), nil)
@@ -116,7 +116,7 @@ func enableCardBuying(t *testing.T, o *opsFixture) {
 	o.srv.cfg.ZoneHost = zonehosttest.New("ns1.example.test")
 	o.srv.cfg.DomainCatalog = &domainreg.Catalog{DailyCap: 3}
 	sponsored := sponsorUnlimited()
-	if _, err := o.st.SetAccountPlan(o.acct.ID, "free", nil, 0, PlanSourceSponsored, &sponsored, "test", "operator", time.Now()); err != nil {
+	if _, err := o.st.SetAccountPlan(o.acct.ID, "free", nil, PlanSourceSponsored, &sponsored, "test", "operator", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 }

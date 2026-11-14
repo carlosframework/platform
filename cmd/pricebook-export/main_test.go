@@ -39,8 +39,8 @@ func TestRunWritesExport(t *testing.T) {
 	if !bytes.Equal(got, want) {
 		t.Error("written export differs from PublicExport")
 	}
-	if !bytes.HasPrefix(got, []byte("{\n  \"schema\": 3,\n")) || !bytes.Contains(got, []byte(`"team": {`)) {
-		t.Errorf("export is not schema 3 with a team plan: %.60s", got)
+	if !bytes.HasPrefix(got, []byte("{\n  \"schema\": 3,\n")) || !bytes.Contains(got, []byte(`"name": "Teams",`)) || bytes.Contains(got, []byte(`"team"`)) {
+		t.Errorf("export is not schema 3 with flat, named plans: %.60s", got)
 	}
 
 	var stdout bytes.Buffer
@@ -68,10 +68,23 @@ func TestRunRefusesABookForAnotherCatalog(t *testing.T) {
 		t.Fatal(err)
 	}
 	other := filepath.Join(dir, "book.json")
-	if err := os.WriteFile(other, bytes.Replace(b, []byte(`"2026-10-20-v1"`), []byte(`"2026-01-01-v0"`), 1), 0o600); err != nil {
+	if err := os.WriteFile(other, bytes.Replace(b, []byte(`"2026-11-14-v1"`), []byte(`"2026-01-01-v0"`), 1), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := run([]string{"-catalog", catalogPath, "-book", other}, new(bytes.Buffer)); err == nil {
 		t.Fatal("a book over another catalog version was exported")
+	}
+}
+
+// The repo's newest book exports against the example catalog, flat (#1033).
+func TestRunExportsTheDraftFlatBook(t *testing.T) {
+	var out bytes.Buffer
+	if err := run([]string{"-catalog", catalogPath, "-book", "../../deploy/billing/pricebook-2026-11-14-v1.json"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"price_book": "2026-11-14-v1"`, `"status": "draft"`, `"name": "Teams"`, `"eur": 50000`} {
+		if !bytes.Contains(out.Bytes(), []byte(want)) {
+			t.Errorf("export lacks %s", want)
+		}
 	}
 }

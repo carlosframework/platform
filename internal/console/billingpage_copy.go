@@ -41,16 +41,6 @@ var billingCopy = map[string]string{
 	"portal.none":   "This account hasn't bought anything yet.",
 	"portal.failed": "We couldn't open Payment and invoices. Try again in a minute.",
 
-	// Team seats (Task 11).
-	"seats.invite_line":       "When %s joins, the account pays about %s now for the rest of the year, plus any tax.",
-	"seats.join_wait_title":   "Not yet",
-	"seats.join_wait":         "This account can't add you yet because its payment didn't go through. Its owners can see this on their billing page. Try the link again later.",
-	"seats.join_consent":      "This invitation doesn't cover a new paid seat. Ask an owner to invite you again.",
-	"seats.join_busy":         "This account can't add you right now. Try the link again in a minute.",
-	"seats.join_uncertain":    "We couldn't confirm the account's payment for your seat. Try the link again in a few minutes.",
-	"seats.join_near_renewal": "This account renews within a day. Try the link again after it renews.",
-	"seats.revoke_wait":       "This person's payment is still going through. Try again in a minute.",
-
 	// Checkout (Task 9).
 	"checkout.already":   "This account already has a paid plan, or a payment is finishing. Check back in a minute.",
 	"checkout.failed":    "We couldn't start the payment. Try again in a minute.",
@@ -74,7 +64,6 @@ var billingCopy = map[string]string{
 	"notice.not_ready":         "Billing isn't available right now. Try again in a few minutes.",
 	"notice.retiring":          "This account is being deleted, so nothing can be bought or changed.",
 	"notice.problem":           "We're checking this purchase. Your plan hasn't changed yet, and nothing more will be charged.",
-	"notice.seats_unpaid":      "This account has more members than it pays for. Remove members, or ask an operator.",
 	"notice.unresolved":        "We couldn't confirm a recent change, and someone is checking it. Nothing more will be charged.",
 	"notice.operator_plan":     "An operator set this account's plan, so there's nothing to buy here.",
 	"notice.exempt":            "This is the deployment's own account. It has no plan, so there's nothing to buy here.", // draft 2026-10-28, awaiting copy review
@@ -84,21 +73,16 @@ var billingCopy = map[string]string{
 	"notice.checkout_open":     "Your payment page is still open.",
 	"notice.collecting":        "Your last payment didn't go through. Update your card in Payment and invoices. Your plan stays while we retry.",
 	"notice.ending":            "Your plan ends on %s. After that the account moves to the free plan.",
-	"notice.seat_drift":        "Your next renewal bills %d seats for %d members.",
 	"notice.owners_only":       "Only an owner of this account can change its plan.",
 	"currency.refused":         "We don't support %q. Choose USD, EUR or GBP.",
 	"currency.refused_unshown": "We don't support that currency. Choose USD, EUR or GBP.",
 	"currency.fixed":           "This account pays in %s. To change that, ask an operator.",
 	"buy.title":                "Choose a plan",
 	"buy.button":               "Continue to payment",
-	"team.price":               "%s per member a year, for at least %d members",
-	"team.members_one":         "%d member, %d seats paid for",
-	"team.members_many":        "%d members, %d seats paid for",
 	"renews":                   "Renews on %s",
 	"button.confirm":           "Confirm now",
 	"button.continue":          "Continue to payment",
 	"button.start_over":        "Start over",
-	"button.match_seats":       "Match seats to members",
 	"button.portal":            "Payment and invoices",
 	"upgrade.not_owner_title":  "Only owners can upgrade",
 	"upgrade.not_owner":        "Only an owner of an account can upgrade it. Create an account of your own to choose a plan.",
@@ -111,7 +95,6 @@ var billingCopy = map[string]string{
 	"fact.currency":   "Pays in %s",
 	"plan.price":      "%s a year",
 	"pack.price":      "%s a year each",
-	"team.total":      "Today that's %s a year.",
 	"currency.legend": "Currency",
 	"button.change":   "Change",
 	"button.upgrade":  "Upgrade to %s",
@@ -141,8 +124,8 @@ var billingCopy = map[string]string{
 	"limit.pdf":        "%s PDFs a month",
 	"limit.bandwidth":  "%s bandwidth a month",
 	"limit.domains":    "Custom domains",
-	"limit.members":    "Up to %d members",
-	"limit.unlimited":  "Unlimited", // in place of a number at the launch sponsorship's figure (plansponsor.go); DRAFT 2026-10-31
+	"limit.members":    "Up to %d people", // approved by Paul, 2026-11-14 (#1057)
+	"limit.unlimited":  "Unlimited",       // in place of a number at the launch sponsorship's figure (plansponsor.go); DRAFT 2026-10-31
 	"duration.second":  "%d second",
 	"duration.seconds": "%d seconds",
 	"duration.minute":  "%d minute",

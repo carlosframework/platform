@@ -146,7 +146,7 @@ func lapsedOps(t *testing.T, fx *consoleFixture) (*Account, capState) {
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
 	governOps(fx) // the fixture account is ops
 	acct, _ := fx.st.AccountBySqid(fx.sqid)
-	if _, err := fx.st.SetAccountPlan(acct.ID, "free", nil, 0, PlanSourceOperator, nil, "r", "ops@example.com", time.Now()); err != nil {
+	if _, err := fx.st.SetAccountPlan(acct.ID, "free", nil, PlanSourceOperator, nil, "r", "ops@example.com", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if err := fx.st.MarkLapse(acct.ID, time.Now().Add(-time.Hour)); err != nil {

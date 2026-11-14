@@ -9,13 +9,19 @@ import (
 )
 
 // Purchase is what a subscription bought: one paid plan and the packs on
-// it, under one book, in one currency. Seats is a team plan's billed
-// member count (its plan item's quantity); 0 on any other plan.
+// it, under one book, in one currency. Every plan is flat (#1033), so what
+// a purchase grants never depends on how many people the account has.
 type Purchase struct {
 	Book, Currency, Plan string
 	Packs                map[string]int
-	Seats                int
 }
+
+// MaxEarlierPlanQuantity bounds the plan item's quantity on a subscription
+// under an earlier book than the configured one. Books before 2026-11-14-v1
+// sold Community and Business per member, at 10 to 10,000 members; such a
+// subscription keeps its quantity until an operator moves it to the
+// current book, and the quantity buys nothing more.
+const MaxEarlierPlanQuantity = 10000
 
 // ErrUnrecognised is a subscription whose items are not a purchase the
 // console sells. Each error wraps it with the reason.
@@ -26,12 +32,13 @@ func unrecognised(format string, a ...any) error {
 }
 
 // Recognise turns a subscription's items into a purchase: exactly one paid
-// plan, at quantity 1 or, for a team plan, at its billed seats (the plan's
-// minimum to plans.MaxTeamMembers), and at most one item per pack that plan offers, each
-// within its quantity bounds, all under one book and in the subscription's
-// currency. A subscription under an earlier book is read from its keys
-// alone; the current book is not consulted.
-func Recognise(sub *Subscription, prices PriceMap, cat *plans.Catalog) (Purchase, error) {
+// plan, and at most one item per pack that plan offers, each within its
+// quantity bounds, all under one book and in the subscription's currency.
+// The plan item's quantity is 1 under book, the configured book's version;
+// under an earlier book it may be 1 to MaxEarlierPlanQuantity, the seats a
+// per-member plan was billed for. A subscription under an earlier book is
+// otherwise read from its keys alone; the current book is not consulted.
+func Recognise(sub *Subscription, prices PriceMap, cat *plans.Catalog, book string) (Purchase, error) {
 	if !sub.ItemsComplete {
 		return Purchase{}, unrecognised("the provider did not send every item")
 	}
@@ -60,13 +67,11 @@ func Recognise(sub *Subscription, prices PriceMap, cat *plans.Catalog) (Purchase
 			if !ok || !plan.Paid {
 				return Purchase{}, unrecognised("plan %q is not a paid plan in the catalog", ref.Name)
 			}
-			if t := plan.Team; t != nil {
-				if it.Quantity < int64(t.MinMembers) || it.Quantity > plans.MaxTeamMembers {
-					return Purchase{}, unrecognised("team plan %s has quantity %d, allowed %d to %d", ref.Name, it.Quantity, t.MinMembers, plans.MaxTeamMembers)
-				}
-				p.Seats = int(it.Quantity)
-			} else if it.Quantity != 1 {
+			switch {
+			case ref.Book == book && it.Quantity != 1:
 				return Purchase{}, unrecognised("plan %s has quantity %d", ref.Name, it.Quantity)
+			case it.Quantity < 1 || it.Quantity > MaxEarlierPlanQuantity:
+				return Purchase{}, unrecognised("plan %s under book %s has quantity %d, allowed 1 to %d", ref.Name, ref.Book, it.Quantity, MaxEarlierPlanQuantity)
 			}
 			p.Plan = ref.Name
 		case KindPack:

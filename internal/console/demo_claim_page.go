@@ -824,7 +824,7 @@ func (s *Server) demoClaimAccountCount(ctx context.Context, a Account, count boo
 			if row != nil {
 				name = row.Plan
 			}
-			c.Plan = planLabel(name)
+			c.Plan = cat.DisplayName(name)
 		}
 	}
 	if !count || c.Reason != "" || ctx.Err() != nil {

@@ -24,22 +24,21 @@ import (
 // buttons post to the doors Tasks 9 to 12 build.
 
 // problemSeatsUnpaid: a team account with more members than paid seats
-// (Call 11). Declared here (pre-flight Ruling R3); the seat doors open and
-// close it.
+// (Call 11). None has opened since per-member plans went (#1033); one
+// opened before shows as any other problem until an operator closes it.
 const problemSeatsUnpaid = "seats_unpaid"
 
 // The page's buttons, as decideBillingPage offers them.
 const (
-	offerBuy        = "buy"
-	offerChange     = "change"
-	offerStop       = "stop"
-	offerResume     = "resume"
-	offerPortal     = "portal"
-	offerCard       = "card"
-	offerConfirm    = "confirm"
-	offerContinue   = "continue"
-	offerStartOver  = "start_over"
-	offerMatchSeats = "match_seats"
+	offerBuy       = "buy"
+	offerChange    = "change"
+	offerStop      = "stop"
+	offerResume    = "resume"
+	offerPortal    = "portal"
+	offerCard      = "card"
+	offerConfirm   = "confirm"
+	offerContinue  = "continue"
+	offerStartOver = "start_over"
 )
 
 // billingPageInput is everything the page decides from.
@@ -106,8 +105,6 @@ func decideBillingOwner(in billingPageInput) (string, []string) {
 		return "notice.not_ready", nil
 	case in.Retiring:
 		return "notice.retiring", nil
-	case slices.Contains(in.Problems, problemSeatsUnpaid):
-		return "notice.seats_unpaid", []string{offerPortal}
 	case slices.Contains(in.Problems, problemOperationUnresolved):
 		return "notice.unresolved", []string{offerPortal}
 	case len(in.Problems) > 0:
@@ -138,8 +135,6 @@ func decideBillingOwner(in billingPageInput) (string, []string) {
 		return "notice.collecting", []string{offerPortal}
 	case b.CancelAtPeriodEnd:
 		return "notice.ending", []string{offerResume, offerPortal}
-	case !b.SeatDriftAt.IsZero():
-		return "notice.seat_drift", []string{offerMatchSeats, offerChange, offerStop, offerPortal}
 	default:
 		return "", []string{offerChange, offerStop, offerPortal}
 	}
@@ -235,7 +230,7 @@ type billingView struct {
 // billingOffers is decideBillingPage's Offered as flags, for the parts of
 // the page that only ask whether an action is offered.
 type billingOffers struct {
-	Buy, Change, Stop, Resume, Portal, Confirm, Continue, StartOver, MatchSeats bool
+	Buy, Change, Stop, Resume, Portal, Confirm, Continue, StartOver bool
 }
 
 type billingField struct{ Name, Value string }
@@ -278,9 +273,8 @@ type billingPrice struct{ Code, Text string }
 type billingPlanOption struct {
 	Name, Label string
 	Checked     bool
-	// Prices and, on a team plan, Totals: one per currency the form can
-	// submit.
-	Prices, Totals []billingPrice
+	// Prices: one per currency the form can submit.
+	Prices []billingPrice
 	// Includes is a few of the plan's limits for this account today
 	// (planIncludes).
 	Includes []billingInclude
@@ -372,14 +366,8 @@ func (s *Server) handleBilling(w http.ResponseWriter, r *http.Request) {
 		s.renderMessage(w, r, http.StatusInternalServerError, billingCopy["error.title"], billingCopy["page.read_failed"])
 		return
 	}
-	members, err := s.store.MemberCount(acct.ID)
-	if err != nil {
-		log.Printf("console: billing page %s: members: %v", acct.Sqid, err)
-		s.renderMessage(w, r, http.StatusInternalServerError, billingCopy["error.title"], billingCopy["page.read_failed"])
-		return
-	}
 	st := decideBillingPage(in)
-	view := s.billingViewFor(r, in, st, members)
+	view := s.billingViewFor(r, in, st)
 	if view.Success = billingSuccessFor(r.URL.Query().Get("done"), acct, in, st, view); view.Success != nil {
 		s.renderBillingSuccess(w, r, view)
 		return
@@ -392,7 +380,7 @@ func (s *Server) handleBilling(w http.ResponseWriter, r *http.Request) {
 	s.render(w, http.StatusOK, "billing", p)
 }
 
-func (s *Server) billingViewFor(r *http.Request, in billingPageInput, st billingPageState, members int) *billingView {
+func (s *Server) billingViewFor(r *http.Request, in billingPageInput, st billingPageState) *billingView {
 	cat, book := s.cfg.PlanCatalog, s.billing.cfg.Book
 	b := in.Billing
 	v := &billingView{Actions: st.Offered}
@@ -400,8 +388,6 @@ func (s *Server) billingViewFor(r *http.Request, in billingPageInput, st billing
 	case "":
 	case "notice.ending":
 		v.Notice = fmt.Sprintf(billingCopy[st.Notice], billingDate(b.PeriodEnd))
-	case "notice.seat_drift":
-		v.Notice = fmt.Sprintf(billingCopy[st.Notice], b.Seats, b.SeatDriftMembers)
 	default:
 		v.Notice = billingCopy[st.Notice]
 	}
@@ -429,28 +415,23 @@ func (s *Server) billingViewFor(r *http.Request, in billingPageInput, st billing
 			v.Offers.Continue = true
 		case offerStartOver:
 			v.Offers.StartOver = true
-		case offerMatchSeats:
-			v.Offers.MatchSeats = true
 		}
 	}
 
 	// The summary.
 	plan, packs := cat.DefaultPlan, map[string]int(nil)
 	var sponsored *plans.Limits
-	seats := 0
 	if in.Row != nil {
-		plan, packs, sponsored, seats = in.Row.Plan, in.Row.Packs, in.Row.Sponsored, in.Row.Seats
+		plan, packs, sponsored = in.Row.Plan, in.Row.Packs, in.Row.Sponsored
 	}
-	v.Plan = planLabel(plan)
+	v.Plan = s.planLabel(plan)
 	if p, ok := cat.Plans[plan]; ok {
 		held := map[string]int{}
 		for _, name := range heldPacks(packs) {
 			held[name] = packs[name]
 		}
-		// The limits the account has now: a team plan's at its paid seats
-		// when billing wrote some, as enforcement counts them (teamMembers).
-		limitedAt, _ := teamMembers(cat, plan, seats, func() (int, error) { return members, nil })
-		if l, err := cat.Effective(plan, held, sponsored, limitedAt); err == nil {
+		// The limits the account has now.
+		if l, err := cat.Effective(plan, held, sponsored); err == nil {
 			maxMembers := p.MaxMembers
 			if in.Row != nil && planRowSponsored(in.Row) {
 				maxMembers = 0 // checkMemberCap passes a sponsored row
@@ -465,14 +446,7 @@ func (s *Server) billingViewFor(r *http.Request, in billingPageInput, st billing
 		if packs[name] == 1 {
 			key = "fact.pack_one"
 		}
-		v.Facts = append(v.Facts, fmt.Sprintf(billingCopy[key], packs[name], planLabel(name)))
-	}
-	if p, ok := cat.Plans[plan]; ok && p.Team != nil && b != nil {
-		key := "team.members_many"
-		if members == 1 {
-			key = "team.members_one"
-		}
-		v.Facts = append(v.Facts, fmt.Sprintf(billingCopy[key], members, b.PaidSeats))
+		v.Facts = append(v.Facts, fmt.Sprintf(billingCopy[key], packs[name], packLabel(name)))
 	}
 	if b != nil && b.Currency != "" {
 		v.Facts = append(v.Facts, fmt.Sprintf(billingCopy["fact.currency"], strings.ToUpper(b.Currency)))
@@ -487,12 +461,12 @@ func (s *Server) billingViewFor(r *http.Request, in billingPageInput, st billing
 	}
 
 	if v.Offers.Buy {
-		v.Buy = s.billingBuy(r, book, b, members, &v.CurrencyNotice)
+		v.Buy = s.billingBuy(r, book, b, &v.CurrencyNotice)
 	}
 	if v.Offers.Change && b != nil {
-		v.Change = billingChange(cat, book, plan, packs, b.Currency)
+		v.Change = billingChange(cat, book, plan, packs, b.Currency, b.Book)
 	}
-	addUsage(v, cat, in.Caps, members, in.Now)
+	addUsage(v, cat, in.Caps, in.Now)
 	if v.Offers.StartOver && in.Intent != nil {
 		ci := in.Intent
 		v.StartOver = []billingField{{"plan", ci.Plan}, {"currency", ci.Currency}}
@@ -563,7 +537,7 @@ func (s *Server) renderBillingSuccess(w http.ResponseWriter, r *http.Request, vi
 // explicit sold code, else the visitor's country's, else the book's
 // default. An explicit code not sold is refused with nothing preselected
 // (Call 2), and the required radios make the owner choose one.
-func (s *Server) billingBuy(r *http.Request, book *plans.PriceBook, b *billingAccount, members int, notice *string) *billingBuyView {
+func (s *Server) billingBuy(r *http.Request, book *plans.PriceBook, b *billingAccount, notice *string) *billingBuyView {
 	cat := s.cfg.PlanCatalog
 	buy := &billingBuyView{}
 	raw := r.URL.Query().Get("currency")
@@ -594,15 +568,15 @@ func (s *Server) billingBuy(r *http.Request, book *plans.PriceBook, b *billingAc
 		}
 	}
 
-	// The plans in the order of their lowest yearly total in one currency
+	// The plans in the order of their yearly price in one currency
 	// (the book prices every paid plan in every sold currency), so the
 	// order doesn't move with the radios.
 	want := r.URL.Query().Get("plan")
 	seen := map[string]bool{}
 	for _, name := range paidPlansByTotal(cat, book, order) {
 		p := cat.Plans[name]
-		opt := billingPlanOption{Name: name, Label: planLabel(name), Checked: name == want}
-		if l, err := cat.Effective(name, nil, nil, members); err == nil {
+		opt := billingPlanOption{Name: name, Label: s.planLabel(name), Checked: name == want}
+		if l, err := cat.Effective(name, nil, nil); err == nil {
 			opt.Includes = planIncludes(l, p.MaxMembers)
 		}
 		for _, c := range codes {
@@ -610,12 +584,7 @@ func (s *Server) billingBuy(r *http.Request, book *plans.PriceBook, b *billingAc
 			if !ok {
 				continue
 			}
-			if p.Team != nil {
-				opt.Prices = append(opt.Prices, billingPrice{c, fmt.Sprintf(billingCopy["team.price"], plans.FormatMinor(c, price), p.Team.MinMembers)})
-				opt.Totals = append(opt.Totals, billingPrice{c, fmt.Sprintf(billingCopy["team.total"], plans.FormatMinor(c, price*int64(p.Team.Billed(members))))})
-			} else {
-				opt.Prices = append(opt.Prices, billingPrice{c, fmt.Sprintf(billingCopy["plan.price"], plans.FormatMinor(c, price))})
-			}
+			opt.Prices = append(opt.Prices, billingPrice{c, fmt.Sprintf(billingCopy["plan.price"], plans.FormatMinor(c, price))})
 		}
 		buy.Plans = append(buy.Plans, opt)
 		for _, pk := range p.Packs {
@@ -623,7 +592,7 @@ func (s *Server) billingBuy(r *http.Request, book *plans.PriceBook, b *billingAc
 				continue
 			}
 			seen[pk] = true
-			in := billingPackInput{Name: pk, Label: planLabel(pk), Adds: packAdds(cat.Packs[pk].Adds), Max: cat.Packs[pk].MaxQuantity}
+			in := billingPackInput{Name: pk, Label: packLabel(pk), Adds: packAdds(cat.Packs[pk].Adds), Max: cat.Packs[pk].MaxQuantity}
 			for _, c := range codes {
 				if price, ok := book.PackPrice(pk, c); ok {
 					in.Prices = append(in.Prices, billingPrice{c, fmt.Sprintf(billingCopy["pack.price"], plans.FormatMinor(c, price))})
@@ -636,10 +605,11 @@ func (s *Server) billingBuy(r *http.Request, book *plans.PriceBook, b *billingAc
 }
 
 // billingChange is the paid account's pack forms and its upgrades: a plan
-// is offered when its lowest yearly total in the configured book, in the
+// is offered when its yearly price in the configured book, in the
 // subscription's currency, is higher than the current plan's and it offers
-// every pack held (Call 4). Task 10's door decides again.
-func billingChange(cat *plans.Catalog, book *plans.PriceBook, plan string, packs map[string]int, currency string) *billingChangeView {
+// every pack held (Call 4), and only to a subscription on the configured
+// book (subBook; upgradeLocked says why). Task 10's door decides again.
+func billingChange(cat *plans.Catalog, book *plans.PriceBook, plan string, packs map[string]int, currency, subBook string) *billingChangeView {
 	ch := &billingChangeView{}
 	cur, ok := cat.Plans[plan]
 	if !ok {
@@ -652,7 +622,7 @@ func billingChange(cat *plans.Catalog, book *plans.PriceBook, plan string, packs
 		ch.Packs = append(ch.Packs, packInput(cat, book, pk, currency, packs[pk]))
 	}
 	floor, ok := lowestTotal(cat, book, plan, currency)
-	if !ok {
+	if !ok || subBook != book.Version {
 		return ch
 	}
 	for _, name := range paidPlansByTotal(cat, book, currency) {
@@ -660,21 +630,21 @@ func billingChange(cat *plans.Catalog, book *plans.PriceBook, plan string, packs
 		if total <= floor || !offersAll(cat.Plans[name], heldPacks(packs)) {
 			continue
 		}
-		ch.Upgrades = append(ch.Upgrades, billingPlanOption{Name: name, Label: fmt.Sprintf(billingCopy["button.upgrade"], planLabel(name))})
+		ch.Upgrades = append(ch.Upgrades, billingPlanOption{Name: name, Label: fmt.Sprintf(billingCopy["button.upgrade"], cat.DisplayName(name))})
 	}
 	return ch
 }
 
 func packInput(cat *plans.Catalog, book *plans.PriceBook, name, currency string, value int) billingPackInput {
-	in := billingPackInput{Name: name, Label: planLabel(name), Adds: packAdds(cat.Packs[name].Adds), Max: cat.Packs[name].MaxQuantity, Value: value}
+	in := billingPackInput{Name: name, Label: packLabel(name), Adds: packAdds(cat.Packs[name].Adds), Max: cat.Packs[name].MaxQuantity, Value: value}
 	if price, ok := book.PackPrice(name, currency); ok {
 		in.Price = fmt.Sprintf(billingCopy["pack.price"], plans.FormatMinor(currency, price))
 	}
 	return in
 }
 
-// lowestTotal is a paid plan's lowest yearly total in currency: its price,
-// times its minimum members on a team plan.
+// lowestTotal is a paid plan's yearly total in currency: its price. Every
+// plan is flat (#1033).
 func lowestTotal(cat *plans.Catalog, book *plans.PriceBook, plan, currency string) (int64, bool) {
 	p, ok := cat.Plans[plan]
 	if !ok || !p.Paid {
@@ -683,9 +653,6 @@ func lowestTotal(cat *plans.Catalog, book *plans.PriceBook, plan, currency strin
 	price, ok := book.PlanPrice(plan, currency)
 	if !ok {
 		return 0, false
-	}
-	if p.Team != nil {
-		price *= int64(p.Team.MinMembers)
 	}
 	return price, true
 }
@@ -732,14 +699,12 @@ func heldPacks(packs map[string]int) []string {
 	return out
 }
 
-// planLabel is a plan name as the page shows it: "community" is
-// "Community".
-func planLabel(name string) string {
-	if name == "" {
-		return ""
-	}
-	return strings.ToUpper(name[:1]) + name[1:]
-}
+// planLabel is a plan as people see it called: the catalog's display name
+// ("Teams" for the key community), else the key with a capital letter.
+func (s *Server) planLabel(name string) string { return s.cfg.PlanCatalog.DisplayName(name) }
+
+// packLabel is a pack name as the page shows it: "apps" is "Apps".
+func packLabel(name string) string { return plans.Capitalise(name) }
 
 func billingDate(t time.Time) string { return t.UTC().Format("2 January 2006") }
 

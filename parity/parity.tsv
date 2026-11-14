@@ -176,7 +176,7 @@ getting-started	account	console-only		POST /a/{sqid}/getting-started/hide ; POST
 nav-index	account	console-only		GET /a/{sqid}/index ; GET /a/{sqid}/apps/{app}/index ; GET /a/{sqid}/apps/{app}/settings/index			Phone navigation pages that list sections.
 
 # billing
-billing	billing	console-only		GET /a/{sqid}/billing ; GET /upgrade ; POST /a/{sqid}/billing/confirm ; POST /a/{sqid}/billing/checkout ; GET /a/{sqid}/billing/continue ; GET /a/{sqid}/billing/done ; POST /a/{sqid}/billing/change ; POST /a/{sqid}/billing/renewal ; POST /a/{sqid}/billing/seats ; POST /a/{sqid}/billing/portal ; POST /a/{sqid}/billing/card			Payment goes through the Stripe pages in a browser.
+billing	billing	console-only		GET /a/{sqid}/billing ; GET /upgrade ; POST /a/{sqid}/billing/confirm ; POST /a/{sqid}/billing/checkout ; GET /a/{sqid}/billing/continue ; GET /a/{sqid}/billing/done ; POST /a/{sqid}/billing/change ; POST /a/{sqid}/billing/renewal ; POST /a/{sqid}/billing/portal ; POST /a/{sqid}/billing/card			Payment goes through the Stripe pages in a browser.
 
 # tooling
 config-destinations	tooling	cli-only	config destinations list ; config destinations add ; config destinations set ; config destinations default ; config destinations remove ; config destinations rename				Named deploy targets in a local file.

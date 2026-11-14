@@ -463,7 +463,7 @@ func (s *Server) planStage(acct *Account, now time.Time) func(capState) string {
 	if err != nil || l == nil {
 		return nil
 	}
-	pauseAt := planMailPauseAt(l, s.cfg.PlanCatalog.Ceilings)
+	pauseAt := planMailPauseAt(l, s.planCeilings(acct))
 	lapse := s.lapseStages(acct)
 	return func(st capState) string {
 		if stage := lapse(st); stage != "" {

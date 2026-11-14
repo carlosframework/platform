@@ -143,7 +143,7 @@ func TestDemoClaimSelectStepUpHeadless(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.cfg.PlanCatalog = examplePlanCatalog(t)
-	if _, err := s.store.SetAccountPlan(a.ID, "personal", nil, 0, PlanSourceSponsored, nil, "test", "ops@example.com", time.Now()); err != nil {
+	if _, err := s.store.SetAccountPlan(a.ID, "personal", nil, PlanSourceSponsored, nil, "test", "ops@example.com", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -215,7 +215,7 @@ func TestDemoClaimSelectStepUpHeadless(t *testing.T) {
 		apps, instances := i%2, 0
 		switch i {
 		case 1, 4, 12:
-			if _, err := picker.store.SetAccountPlan(a.ID, "personal", nil, 0, PlanSourceSponsored, &unlimited, "test", "ops@example.com", time.Now()); err != nil {
+			if _, err := picker.store.SetAccountPlan(a.ID, "personal", nil, PlanSourceSponsored, &unlimited, "test", "ops@example.com", time.Now()); err != nil {
 				t.Fatal(err)
 			}
 			apps = 17

@@ -480,29 +480,6 @@ func TestStaleRetirementClears(t *testing.T) {
 	})
 }
 
-// Every seat path refuses while retiring, after taking the hold and before
-// any provider request: a join, Match seats, a removal's reduction and an
-// invite that needs a new paid seat.
-func TestRetiringRefusesSeatPaths(t *testing.T) {
-	o := newSeatsFixture(t, 10, 10)
-	in := o.invitee(t, "joiner@example.com")
-	tok := o.authorisedInvite(t, in.addr)
-	if err := o.st.BeginBillingRetirement(o.acct.ID, o.ownerAddr(), time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	o.reset()
-	wantAdmit(t, o.accept(in, tok), "billing.retiring")
-	o.wantFlash(t, o.request(t, http.MethodPost, o.billingBase()+"/seats", nil), "err", billingCopy["billing.retiring"])
-	r := o.request(t, http.MethodPost, o.teamPath("/invite"), url.Values{"address": {"new@example.com"}})
-	if r.Status != http.StatusSeeOther || r.Flash != "err" || r.FlashMsg != billingCopy["billing.retiring"] {
-		t.Fatalf("invite = %d %q flash %s:%q, want billing.retiring", r.Status, r.Loc, r.Flash, r.FlashMsg)
-	}
-	if inv, _ := o.st.PendingInvites(o.acct.ID); len(inv) != 1 {
-		t.Fatalf("invites = %+v, want only the first", inv)
-	}
-	wantCounts(t, o.counts(), map[string]int{})
-}
-
 // ---- fix round 1: the mark's lifecycle around the sign-in step ---------------
 
 // A step-up that cannot start (Keymail cannot re-authenticate) parks no

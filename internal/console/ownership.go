@@ -47,16 +47,12 @@ func (s *Server) handleRemoveMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := strings.TrimSpace(r.FormValue("address"))
-	// Under the member lock and through the membership transition (plans
-	// 6b): a team account's limits follow the removal at once.
+	// Under the member lock (plans 6b), so it and an accept or an invite
+	// are one after the other.
 	unlock := s.lockMembers(acct.Sqid)
-	now := time.Now()
-	err := s.membershipTransition(r.Context(), acct, now, func(tx *sql.Tx) error {
+	err := s.membershipTransition(r.Context(), acct, time.Now(), func(tx *sql.Tx) error {
 		return removeMemberTx(tx, acct.ID, target)
 	})
-	if err == nil {
-		s.removalSeats(r.Context(), acct, now)
-	}
 	unlock()
 	if err != nil {
 		log.Printf("console: remove member: %v", err)
@@ -65,35 +61,6 @@ func (s *Server) handleRemoveMember(w http.ResponseWriter, r *http.Request) {
 		s.setFlash(w, "ok", target+" is no longer a member of this account.")
 	}
 	http.Redirect(w, r, "/a/"+acct.Sqid+"/team", http.StatusSeeOther)
-}
-
-// removalSeats is a removal's billing step (plans 6b, Call 12), under the
-// member lock the removal holds: on a billing team, under the billing hold,
-// the plan item comes down to the members billed with no proration
-// (reconcileSeatsLocked), and seats_unpaid follows. The membership is
-// already gone; a failure here is logged and left to the owner's Match
-// seats, the drift the pass records showing them it is due.
-func (s *Server) removalSeats(ctx context.Context, acct *Account, now time.Time) {
-	team, err := s.billingTeam(acct)
-	if err != nil || team == nil {
-		if err != nil {
-			log.Printf("console: remove member: billing plan: %v", err)
-		}
-		return
-	}
-	ctx = s.billingClock(ctx)
-	h, release, err := s.holdBilling(acct)
-	if err != nil {
-		return
-	}
-	defer release()
-	members, err := s.store.MemberCount(acct.ID)
-	if err == nil {
-		_, err = s.reconcileSeatsLocked(h, ctx, acct, members, now)
-	}
-	if err != nil {
-		log.Printf("console: remove member: seats for %s: %v", acct.Sqid, err)
-	}
 }
 
 // handleTransferOwnership hands the account to another member and steps the

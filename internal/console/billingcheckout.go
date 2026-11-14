@@ -232,9 +232,6 @@ func (s *Server) checkoutLocked(h billingHold, ctx context.Context, acct *Accoun
 		return "", err
 	}
 	want := checkoutIntent{AccountID: acct.ID, Book: cfg.Book.Version, Plan: ask.Plan, Currency: ask.Currency, Packs: ask.Packs}
-	if want.Seats, err = s.checkoutSeats(acct, ask.Plan); err != nil {
-		return "", err
-	}
 	if _, err := s.checkoutItems(&want); err != nil {
 		return "", err
 	}
@@ -341,7 +338,7 @@ func sameCheckout(a, b *checkoutIntent) bool {
 		}
 		return out
 	}
-	return a.Book == b.Book && a.Plan == b.Plan && a.Currency == b.Currency && a.Seats == b.Seats && maps.Equal(held(a.Packs), held(b.Packs))
+	return a.Book == b.Book && a.Plan == b.Plan && a.Currency == b.Currency && maps.Equal(held(a.Packs), held(b.Packs))
 }
 
 // houseCoupon is the coupon id a house account's Checkout carries, read
@@ -361,22 +358,8 @@ func (s *Server) houseCoupon(acct *Account) (string, error) {
 	return coupon, nil
 }
 
-// checkoutSeats is a team plan's billed seats for the account's members now
-// (at least the plan's minimum), 0 off team plans.
-func (s *Server) checkoutSeats(acct *Account, plan string) (int, error) {
-	p := s.cfg.PlanCatalog.Plans[plan]
-	if p.Team == nil {
-		return 0, nil
-	}
-	members, err := s.store.MemberCount(acct.ID)
-	if err != nil {
-		return 0, err
-	}
-	return p.Team.Billed(members), nil
-}
-
 // checkoutItems resolves an intent's purchase into provider prices: the
-// plan at 1, or at its seats on a team plan, then each held pack by name.
+// plan at 1 (every plan is flat, #1033), then each held pack by name.
 // Anything the book or the price map does not price is refused.
 func (s *Server) checkoutItems(ci *checkoutIntent) ([]billing.CheckoutItem, error) {
 	cfg, cat := s.billing.cfg, s.cfg.PlanCatalog
@@ -391,14 +374,7 @@ func (s *Server) checkoutItems(ci *checkoutIntent) ([]billing.CheckoutItem, erro
 	if !ok {
 		return nil, errCheckoutFailed
 	}
-	qty := int64(1)
-	if plan.Team != nil {
-		if ci.Seats < plan.Team.MinMembers {
-			return nil, errCheckoutFailed
-		}
-		qty = int64(ci.Seats)
-	}
-	items := []billing.CheckoutItem{{PriceID: id, Quantity: qty}}
+	items := []billing.CheckoutItem{{PriceID: id, Quantity: 1}}
 	for _, name := range heldPacks(ci.Packs) {
 		if _, ok := cfg.Book.PackPrice(name, ci.Currency); !ok || !slices.Contains(plan.Packs, name) {
 			return nil, errCheckoutFailed
@@ -1167,7 +1143,7 @@ func (s *Server) doneLocked(h billingHold, ctx context.Context, acct *Account, s
 	if err != nil || row == nil || row.Source != PlanSourceBilling {
 		return "", "", err
 	}
-	return "ok", fmt.Sprintf(billingCopy["checkout.done"], planLabel(row.Plan)), nil
+	return "ok", fmt.Sprintf(billingCopy["checkout.done"], s.planLabel(row.Plan)), nil
 }
 
 // resyncCompletedLocked reads a completed intent's session and syncs the

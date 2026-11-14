@@ -20,12 +20,12 @@ var capCopy = map[string]string{
 	"cli.cap.always_on":          "on shared boxes apps sleep when idle, so sidecars cannot be set to stay awake. place the app on your own boxes (a fleet) to keep them running, or remove hibernate: false",
 	"cli.cap.schedule":           "on shared boxes this plan runs schedules at most every %d minutes. choose a longer interval, place the app on your own boxes (a fleet), or move to a plan that allows more",
 	"cli.cap.pdf_renders":        "this account has rendered %d PDFs this month, twice its monthly limit of %d. rendering starts again on the 1st of the UTC month, or move to a larger plan",
-	// Plans 6b: the member cap and the free-account refusal above. DRAFTS
-	// for the Luna pass.
-	"browser.cap.members":      "This plan has room for %d members. Move to a team plan to add more.",
-	"browser.cap.members_join": "This account is full on its plan. Ask an owner to move it to a team plan.",
-	"cli.cap.members":          "this plan has room for %d members. move to a team plan to add more",
-	"cli.cap.members_join":     "this account is full on its plan. ask an owner to move it to a team plan",
+	// Plans 6b: the member cap (Free's 3 people since #1033). Approved by
+	// Paul, 2026-11-14 (#1057, copy review, no edits).
+	"browser.cap.members":      "This plan has room for %d people. Move to a paid plan to add more.",
+	"browser.cap.members_join": "This account is full on its plan. Ask an owner to move it to a paid plan.",
+	"cli.cap.members":          "this plan has room for %d people. move to a paid plan to add more",
+	"cli.cap.members_join":     "this account is full on its plan. ask an owner to move it to a paid plan",
 }
 
 // planCheckFailedCopy is the approved answer when an account's plan could

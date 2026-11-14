@@ -3,17 +3,16 @@ package console
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
 	"time"
-
-	"github.com/carlosframework/platform/internal/plans"
 )
 
-// Seats and membership (plans 6b). A team plan's pooled limits follow its
-// member count: the paid seats billing wrote on the plan row, or, while
-// that is 0, the members counted now. So every membership change goes
-// through the plan transition (membershipTransition), under the account's
-// member lock, and invites and joins are admitted inside that lock against
-// the plan's max_members (checkMemberCap).
+// Membership and plans. Every plan is flat (#1033): how many people an
+// account has never changes its limits or its bill. The one thing a plan
+// says about people is max_members, the cap a plan may set (Free's 3), and
+// invites and joins are admitted against it under the account's member
+// lock (checkMemberCap), so two at once cannot both fit under it.
 //
 // Lock order: member, then billing, then lapse, then the store.
 
@@ -22,8 +21,8 @@ type sqlQueryRower interface {
 	QueryRow(query string, args ...any) *sql.Row
 }
 
-// MemberCount is who the account is billed and limited for: its owners
-// and members. Pending invites and service credentials never count.
+// MemberCount is the account's people for its plan's cap: its owners and
+// members. Pending invites and service credentials never count.
 func (s *Store) MemberCount(accountID int64) (int, error) {
 	return memberCountOn(s.db, accountID)
 }
@@ -33,22 +32,6 @@ func memberCountOn(q sqlQueryRower, accountID int64) (int, error) {
 	err := q.QueryRow(`SELECT COUNT(*) FROM memberships WHERE account_id = ? AND role IN (?, ?)`,
 		accountID, RoleOwner, RoleMember).Scan(&n)
 	return n, err
-}
-
-// planMembers is the member count a plan row is limited at: on a team
-// plan, its seats when billing wrote some, else the members counted now. A
-// nil row is the default plan. Any other plan, or no catalog, is 0 without
-// a count (teamMembers): Effective ignores it there.
-func (s *Server) planMembers(row *AccountPlanRow, accountID int64) (int, error) {
-	cat := s.cfg.PlanCatalog
-	if cat == nil {
-		return 0, nil
-	}
-	plan, seats := cat.DefaultPlan, 0
-	if row != nil {
-		plan, seats = row.Plan, row.Seats
-	}
-	return teamMembers(cat, plan, seats, func() (int, error) { return s.store.MemberCount(accountID) })
 }
 
 // lockMembers takes the account's member lock and returns its release.
@@ -67,106 +50,32 @@ func (s *Server) lockMembers(sqid string) func() {
 	}
 }
 
-// liveTeam is row's team block when row is a live-counted team row (a
-// team plan with no seats written), else nil.
-func liveTeam(cat *plans.Catalog, row *AccountPlanRow) *plans.Team {
-	if cat == nil || row == nil || row.Seats > 0 {
-		return nil
-	}
-	p, ok := cat.Plans[row.Plan]
-	if !ok {
-		return nil
-	}
-	return p.Team
-}
-
-// membershipFell reports whether a membership change from before to after
-// members is a fall that starts a lapse: the row is a live-counted team
-// row, not sponsored, and paidFall (the rule plan changes use too) holds
-// for its own assignment at the two counts.
-func membershipFell(cat *plans.Catalog, row *AccountPlanRow, before, after int) bool {
-	if liveTeam(cat, row) == nil || planRowSponsored(row) {
-		return false
-	}
-	return paidFall(cat, row.Plan, row.Packs, before, row.Plan, row.Packs, after)
-}
-
 // MembershipTransition runs write, a membership change, in one
-// transaction with what it does to the plan row old (the caller's read):
-// it counts the members before and after, and on a live-counted team row
-// whose billed count changed it bumps the revision, so the limits record
-// is republished; on a fall (membershipFell) it also marks the lapse and
-// clears the lapse caps' grace clocks, as a plan change does. changed
-// reports the bump. With no catalog it is just write, committed. A write
-// error rolls everything back and comes back unchanged.
-func (s *Store) MembershipTransition(accountID int64, cat *plans.Catalog, old *AccountPlanRow,
-	write func(tx *sql.Tx) error, now time.Time) (changed bool, err error) {
+// transaction and commits it. A write error rolls it back and comes back
+// unchanged. (Until #1033 a team plan's limits followed its member count,
+// and this also republished them; no plan's do now.)
+func (s *Store) MembershipTransition(write func(tx *sql.Tx) error) error {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
-	team := liveTeam(cat, old)
-	var before int
-	if team != nil {
-		if before, err = memberCountOn(tx, accountID); err != nil {
-			return false, err
-		}
-	}
-	if err := write(tx); err != nil {
-		return false, err
-	}
-	if team != nil {
-		after, err := memberCountOn(tx, accountID)
-		if err != nil {
-			return false, err
-		}
-		if team.Billed(before) != team.Billed(after) {
-			if _, err := tx.Exec(`UPDATE account_plans SET revision = revision + 1, updated_at = ? WHERE account_id = ?`,
-				now.Unix(), accountID); err != nil {
-				return false, err
-			}
-			changed = true
-			if membershipFell(cat, old, before, after) {
-				if _, err := tx.Exec(markLapseSQL, now.Unix(), accountID); err != nil {
-					return false, err
-				}
-				for _, c := range lapseCaps {
-					if _, err := tx.Exec(deleteCapStateSQL, accountID, string(c)); err != nil {
-						return false, err
-					}
-				}
-			}
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return false, err
-	}
-	return changed, nil
-}
-
-// membershipTransition is every membership change in the console: write
-// inside Store.MembershipTransition, wrapped in the plan transition
-// (transitionAccountPlan), so a change that moves a team's limits
-// re-converges the account and publishes its record at once (the limits
-// pass retries a failed publication). Callers hold the account's member
-// lock. Without a catalog, or for the exempt account (planExempt), it is
-// just the membership write.
-func (s *Server) membershipTransition(ctx context.Context, acct *Account, now time.Time, write func(tx *sql.Tx) error) error {
-	cat := s.cfg.PlanCatalog
-	if cat == nil || s.store.planExempt(acct.ID) {
-		_, err := s.store.MembershipTransition(acct.ID, nil, nil, write, now)
 		return err
 	}
-	return s.transitionAccountPlan(ctx, acct, now, func(old *AccountPlanRow) (bool, error) {
-		return s.store.MembershipTransition(acct.ID, cat, old, write, now)
-	})
+	defer tx.Rollback()
+	if err := write(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// membershipTransition is every membership change in the console. Callers
+// hold the account's member lock.
+func (s *Server) membershipTransition(_ context.Context, _ *Account, _ time.Time, write func(tx *sql.Tx) error) error {
+	return s.store.MembershipTransition(write)
 }
 
 // checkMemberCap refuses adding more people to an account whose plan caps
-// its members (max_members, Call 14) when they would pass the cap. Team
-// plans, sponsored rows, plans with no cap, the exempt account and consoles
-// with no catalog pass. Callers hold the account's member lock.
+// them (max_members, Call 14) when they would pass the cap. Sponsored rows,
+// plans with no cap, the exempt account and consoles with no catalog pass.
+// Callers hold the account's member lock.
 func (s *Server) checkMemberCap(acct *Account, adding int) error {
 	cat := s.cfg.PlanCatalog
 	if cat == nil || s.store.planExempt(acct.ID) {
@@ -184,7 +93,7 @@ func (s *Server) checkMemberCap(acct *Account, adding int) error {
 		plan = row.Plan
 	}
 	p, ok := cat.Plans[plan]
-	if !ok || p.Team != nil || p.MaxMembers <= 0 {
+	if !ok || p.MaxMembers <= 0 {
 		return nil
 	}
 	n, err := s.store.MemberCount(acct.ID)
@@ -195,4 +104,50 @@ func (s *Server) checkMemberCap(acct *Account, adding int) error {
 		return &planCapError{capMessage("cli.cap.members", p.MaxMembers), capMessage("browser.cap.members", p.MaxMembers)}
 	}
 	return nil
+}
+
+// admitOutcome is what an accept came to.
+type admitOutcome int
+
+const (
+	admitJoined  admitOutcome = iota // a member now
+	admitRefused                     // the invite is gone or the cap is reached
+)
+
+// errAdmitRead is an accept that could not read what it needed.
+var errAdmitRead = errors.New("console: accept: read failed")
+
+// admitMember is one accept of an invite (Invariant 2), under the account's
+// member lock: the invite, the membership and the member cap are checked
+// again there, then the join is written. The error accompanies the
+// outcome: with admitRefused, a planCapError, nil for an invite that is
+// gone, or what to log. addr is the session's person; the membership and
+// the cap use that person even when the invite names another address they
+// hold.
+func (s *Server) admitMember(ctx context.Context, acct *Account, token, addr string, now time.Time) (admitOutcome, error) {
+	defer s.lockMembers(acct.Sqid)()
+	inv, err := s.store.PendingInviteFor(token, addr, now)
+	if err != nil || inv.AccountID != acct.ID {
+		return admitRefused, nil
+	}
+	role, err := s.store.Role(acct.ID, addr)
+	if err != nil {
+		return admitRefused, fmt.Errorf("%w: role: %w", errAdmitRead, err)
+	}
+	if role == "" {
+		// Already a member spends the invite and adds nobody.
+		if err := s.checkMemberCap(acct, 1); err != nil {
+			if isPlanCap(err) {
+				return admitRefused, err
+			}
+			return admitRefused, fmt.Errorf("%w: member cap: %w", errAdmitRead, err)
+		}
+	}
+	if err := s.membershipTransition(ctx, acct, now, func(tx *sql.Tx) error {
+		_, err := acceptInviteTx(tx, token, addr, now)
+		return err
+	}); err != nil {
+		return admitRefused, err
+	}
+	return admitJoined, nil
 }

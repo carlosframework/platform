@@ -42,7 +42,7 @@ func TestParseExampleCatalog(t *testing.T) {
 func TestParseCatalogRefuses(t *testing.T) {
 	base := exampleBytes(t)
 	cases := map[string]string{
-		"empty version":             strings.Replace(base, `"version": "2026-10-20-v1"`, `"version": ""`, 1),
+		"empty version":             strings.Replace(base, `"version": "2026-11-14-v1"`, `"version": ""`, 1),
 		"default plan missing":      strings.Replace(base, `"default_plan": "free"`, `"default_plan": "gold"`, 1),
 		"pack offered not defined":  strings.Replace(base, `["apps", "disk", "storage", "email", "bandwidth"]`, `["apps", "seats"]`, 1),
 		"pack adds idle":            strings.Replace(base, `{"running_things": 5}`, `{"running_things": 5, "idle_seconds": 60}`, 1),
@@ -54,6 +54,12 @@ func TestParseCatalogRefuses(t *testing.T) {
 		"no plans":                  `{"version": "v", "default_plan": "free", "plans": {}}`,
 		"negative running things":   strings.Replace(base, `"running_things": 3,`, `"running_things": -3,`, 1),
 		"pack adds negative amount": strings.Replace(base, `{"email_per_day": 1000}`, `{"email_per_day": -1000}`, 1),
+		"negative max members":      strings.Replace(base, `"max_members": 3,`, `"max_members": -1,`, 1),
+		"name starts with a digit":  strings.Replace(base, `"name": "Teams",`, `"name": "1 Teams",`, 1),
+		"name too long":             strings.Replace(base, `"name": "Teams",`, `"name": "`+strings.Repeat("T", 41)+`",`, 1),
+		"name with markup":          strings.Replace(base, `"name": "Teams",`, `"name": "Teams<b>",`, 1),
+		"negative plan ceiling":     strings.Replace(base, `"ceilings": {"running_things": 400,`, `"ceilings": {"running_things": -400,`, 1),
+		"plan ceiling rate low":     strings.Replace(base, `"ceilings": {"running_things": 400,`, `"ceilings": {"rate_per_second": 1, "running_things": 400,`, 1),
 	}
 	for name, body := range cases {
 		if body == base {
@@ -78,7 +84,7 @@ func TestCatalogIDChangesWithContent(t *testing.T) {
 	if a.ID() != again.ID() {
 		t.Fatalf("same bytes, different IDs: %s vs %s", a.ID(), again.ID())
 	}
-	if !strings.HasPrefix(a.ID(), "2026-10-20-v1@") || len(a.ID()) != len("2026-10-20-v1@")+12 {
+	if !strings.HasPrefix(a.ID(), "2026-11-14-v1@") || len(a.ID()) != len("2026-11-14-v1@")+12 {
 		t.Fatalf("ID shape: %q", a.ID())
 	}
 	changed, err := ParseCatalog([]byte(strings.Replace(base, `"running_things": 3,`, `"running_things": 4,`, 1)))
@@ -90,7 +96,7 @@ func TestCatalogIDChangesWithContent(t *testing.T) {
 	}
 	reformatted := strings.Join(strings.Fields(base), " ")
 	reformatted = strings.Replace(reformatted, `"free_accounts_per_person": 1, "plans"`, `"plans"`, 1)
-	reformatted = strings.Replace(reformatted, `"version": "2026-10-20-v1",`, `"free_accounts_per_person": 1, "version": "2026-10-20-v1",`, 1)
+	reformatted = strings.Replace(reformatted, `"version": "2026-11-14-v1",`, `"free_accounts_per_person": 1, "version": "2026-11-14-v1",`, 1)
 	r, err := ParseCatalog([]byte(reformatted))
 	if err != nil {
 		t.Fatal(err)
@@ -102,7 +108,7 @@ func TestCatalogIDChangesWithContent(t *testing.T) {
 
 func TestEffectivePlanOnly(t *testing.T) {
 	c := exampleCatalog(t)
-	got, err := c.Effective("free", nil, nil, 1)
+	got, err := c.Effective("free", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +119,7 @@ func TestEffectivePlanOnly(t *testing.T) {
 
 func TestEffectiveAddsPacks(t *testing.T) {
 	c := exampleCatalog(t)
-	got, err := c.Effective("personal", map[string]int{"apps": 2, "email": 1}, nil, 1)
+	got, err := c.Effective("personal", map[string]int{"apps": 2, "email": 1}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +130,7 @@ func TestEffectiveAddsPacks(t *testing.T) {
 
 func TestEffectiveClampsToCeilings(t *testing.T) {
 	c := exampleCatalog(t)
-	got, err := c.Effective("personal", map[string]int{"apps": 20, "email": 20}, nil, 1)
+	got, err := c.Effective("personal", map[string]int{"apps": 20, "email": 20}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +141,7 @@ func TestEffectiveClampsToCeilings(t *testing.T) {
 		t.Fatalf("email_per_day %d, want the 10000 ceiling", got.EmailPerDay)
 	}
 	c.Ceilings.RunningThings = 100
-	got, err = c.Effective("personal", map[string]int{"apps": 20}, nil, 1)
+	got, err = c.Effective("personal", map[string]int{"apps": 20}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +166,7 @@ func TestEffectiveRefuses(t *testing.T) {
 		{"zero", "personal", map[string]int{"apps": 0}, ErrPackQuantity},
 	}
 	for _, tc := range cases {
-		if _, err := c.Effective(tc.plan, tc.packs, nil, 1); !errors.Is(err, tc.want) {
+		if _, err := c.Effective(tc.plan, tc.packs, nil); !errors.Is(err, tc.want) {
 			t.Errorf("%s: err %v, want %v", tc.name, err, tc.want)
 		}
 	}
@@ -168,7 +174,7 @@ func TestEffectiveRefuses(t *testing.T) {
 
 func TestEffectiveSponsoredTakesTheMoreGenerous(t *testing.T) {
 	c := exampleCatalog(t)
-	got, err := c.Effective("personal", nil, &Limits{RunningThings: 300, EmailPerDay: 20}, 1)
+	got, err := c.Effective("personal", nil, &Limits{RunningThings: 300, EmailPerDay: 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +184,7 @@ func TestEffectiveSponsoredTakesTheMoreGenerous(t *testing.T) {
 	if got.EmailPerDay != 1000 {
 		t.Fatalf("email_per_day %d, want the plan's 1000", got.EmailPerDay)
 	}
-	got, err = c.Effective("free", nil, &Limits{CustomDomains: true, MemoryTier: "default"}, 1)
+	got, err = c.Effective("free", nil, &Limits{CustomDomains: true, MemoryTier: "default"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,14 +195,14 @@ func TestEffectiveSponsoredTakesTheMoreGenerous(t *testing.T) {
 
 func TestEffectiveSponsoredZeroIsUnset(t *testing.T) {
 	c := exampleCatalog(t)
-	got, err := c.Effective("free", nil, &Limits{RunningThings: 40}, 1)
+	got, err := c.Effective("free", nil, &Limits{RunningThings: 40})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got.MinScheduleSeconds != 900 || got.RunningThings != 40 {
 		t.Fatalf("min_schedule_seconds %d (want 900), running_things %d (want 40)", got.MinScheduleSeconds, got.RunningThings)
 	}
-	got, err = c.Effective("free", nil, &Limits{MinScheduleSeconds: 60}, 1)
+	got, err = c.Effective("free", nil, &Limits{MinScheduleSeconds: 60})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +219,7 @@ func TestEffectiveRefusesOverflow(t *testing.T) {
 	pk.Adds.StorageBytes = 1 << 62
 	c.Packs["storage"] = pk
 	c.Ceilings.StorageBytes = 100
-	got, err := c.Effective("personal", map[string]int{"storage": 2}, nil, 1)
+	got, err := c.Effective("personal", map[string]int{"storage": 2}, nil)
 	if !errors.Is(err, ErrPackQuantity) {
 		t.Fatalf("err %v (limits %+v), want ErrPackQuantity", err, got)
 	}
@@ -297,14 +303,6 @@ func TestLimitsPDFRendersMonth(t *testing.T) {
 			t.Fatalf("generous = %d", got)
 		}
 	}
-	c := exampleCatalog(t)
-	p := c.Plans["personal"]
-	p.Limits.PDFRendersMonth = 100
-	c.Plans["personal"] = p
-	team, err := c.Effective("community", nil, nil, 15)
-	if err != nil || team.PDFRendersMonth != 300 {
-		t.Fatalf("pooled PDF limit = %d, %v", team.PDFRendersMonth, err)
-	}
 }
 
 func TestEffectivePDFCeiling(t *testing.T) {
@@ -312,16 +310,14 @@ func TestEffectivePDFCeiling(t *testing.T) {
 		name           string
 		limit, ceiling int
 		plan           string
-		members        int
 		sponsored      *Limits
 		want           int
 	}{
-		{"clamped", 200, 100, "personal", 1, nil, 100},
-		{"below", 50, 100, "personal", 1, nil, 50},
-		{"no ceiling", 200, 0, "personal", 1, nil, 200},
-		{"unlimited", 0, 100, "personal", 1, nil, 0},
-		{"team", 200, 100, "community", 15, nil, 300},
-		{"sponsored", 200, 100, "personal", 1, &Limits{PDFRendersMonth: 500}, 500},
+		{"clamped", 200, 100, "personal", nil, 100},
+		{"below", 50, 100, "personal", nil, 50},
+		{"no ceiling", 200, 0, "personal", nil, 200},
+		{"unlimited", 0, 100, "personal", nil, 0},
+		{"sponsored", 200, 100, "personal", &Limits{PDFRendersMonth: 500}, 500},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := exampleCatalog(t)
@@ -329,10 +325,86 @@ func TestEffectivePDFCeiling(t *testing.T) {
 			p.Limits.PDFRendersMonth = tc.limit
 			c.Plans["personal"] = p
 			c.Ceilings.PDFRendersMonth = tc.ceiling
-			got, err := c.Effective(tc.plan, nil, tc.sponsored, tc.members)
+			got, err := c.Effective(tc.plan, nil, tc.sponsored)
 			if err != nil || got.PDFRendersMonth != tc.want {
 				t.Fatalf("PDF limit = %d, %v; want %d", got.PDFRendersMonth, err, tc.want)
 			}
 		})
+	}
+}
+
+// A catalog with a per-member team plan (2026-10-20-v1 and earlier) is
+// refused by name, not as an unknown field: it has to be replaced, with its
+// price book, before this console can run.
+func TestParseCatalogRefusesTeamPlans(t *testing.T) {
+	body := strings.Replace(exampleBytes(t), `"name": "Teams",`, `"team": {"base": "personal", "per_member_milli": 200, "min_members": 10},`, 1)
+	_, err := ParseCatalog([]byte(body))
+	if err == nil || !strings.Contains(err.Error(), `plan "community" is a per-member team plan`) {
+		t.Fatalf("err = %v, want the team plan refusal", err)
+	}
+}
+
+// Teams (the community key) and Business are flat at what the per-member
+// plans of catalog 2026-10-20-v1 gave at their minimum of 10 members: 0.2
+// and 2 times Personal's pooled limits per member, and ceilings scaled the
+// same way, so neither reaches more or less than before with any packs.
+func TestFlatPlansKeepTheTenMemberLimits(t *testing.T) {
+	c := exampleCatalog(t)
+	per := c.Plans["personal"].Limits
+	for _, tc := range []struct {
+		plan  string
+		times int64
+	}{{"community", 2}, {"business", 20}} {
+		l := c.Plans[tc.plan].Limits
+		if int64(l.RunningThings) != tc.times*int64(per.RunningThings) || int64(l.AwakeHoursMonth) != tc.times*int64(per.AwakeHoursMonth) ||
+			l.StorageBytes != tc.times*per.StorageBytes || int64(l.EmailPerDay) != tc.times*int64(per.EmailPerDay) ||
+			l.BandwidthBytesMonth != tc.times*per.BandwidthBytesMonth || l.DiskBytes != per.DiskBytes {
+			t.Errorf("%s limits %+v are not %d times personal's pooled limits", tc.plan, l, tc.times)
+		}
+		ce := c.CeilingsFor(tc.plan)
+		if int64(ce.RunningThings) != tc.times*int64(c.Ceilings.RunningThings) || int64(ce.EmailPerDay) != tc.times*int64(c.Ceilings.EmailPerDay) ||
+			ce.IdleSeconds != c.Ceilings.IdleSeconds {
+			t.Errorf("%s ceilings %+v are not %d times the catalog's", tc.plan, ce, tc.times)
+		}
+		if c.Plans[tc.plan].MaxMembers != 0 {
+			t.Errorf("%s caps people at %d", tc.plan, c.Plans[tc.plan].MaxMembers)
+		}
+	}
+	if c.Plans["free"].MaxMembers != 3 || c.Plans["personal"].MaxMembers != 0 {
+		t.Errorf("max_members free %d personal %d, want 3 and none", c.Plans["free"].MaxMembers, c.Plans["personal"].MaxMembers)
+	}
+}
+
+// A plan's own ceilings replace the catalog's for it alone.
+func TestEffectiveClampsToThePlansCeilings(t *testing.T) {
+	c := exampleCatalog(t)
+	all := map[string]int{"apps": 20, "email": 20}
+	per, err := c.Effective("personal", all, nil)
+	if err != nil || per.RunningThings != 125 || per.EmailPerDay != 10000 {
+		t.Fatalf("personal = %d apps, %d email, %v; want 125 and the catalog's 10000", per.RunningThings, per.EmailPerDay, err)
+	}
+	com, err := c.Effective("community", all, nil)
+	if err != nil || com.RunningThings != 150 || com.EmailPerDay != 20000 {
+		t.Fatalf("community = %d apps, %d email, %v; want 150 and its own 20000", com.RunningThings, com.EmailPerDay, err)
+	}
+	bus, err := c.Effective("business", all, nil)
+	if err != nil || bus.RunningThings != 600 || bus.EmailPerDay != 40000 {
+		t.Fatalf("business = %d apps, %d email, %v; want 600 and 40000", bus.RunningThings, bus.EmailPerDay, err)
+	}
+	if got := c.CeilingsFor("nope"); got != c.Ceilings {
+		t.Fatalf("an unknown plan's ceilings = %+v", got)
+	}
+}
+
+func TestDisplayName(t *testing.T) {
+	c := exampleCatalog(t)
+	for plan, want := range map[string]string{"community": "Teams", "personal": "Personal", "free": "Free", "gone": "Gone", "": ""} {
+		if got := c.DisplayName(plan); got != want {
+			t.Errorf("DisplayName(%q) = %q, want %q", plan, got, want)
+		}
+	}
+	var none *Catalog
+	if got := none.DisplayName("community"); got != "Community" {
+		t.Errorf("no catalog: %q", got)
 	}
 }

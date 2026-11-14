@@ -4,17 +4,16 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"net/url"
 	"testing"
-	"time"
+
+	"github.com/carlosframework/platform/internal/billing"
 )
 
 // No billing write while billing isn't ready (plans 6b branch review, P1;
 // 6a's readiness). Readiness has failed, so the provider's prices may not be
 // what the configured book says; subscriptions stay readable and the Fake
-// would accept every write. Nothing reaches the provider's Send, no seat
-// authorisation is recorded against the unverified price, and deletion is
-// refused. Reads, and a join that needs no write, still go through.
+// would accept every write. Nothing reaches the provider's Send, and
+// deletion is refused. Reads, joins and removals still go through.
 
 // notReady marks billing not ready on the fixture's server and resets the
 // counters.
@@ -33,120 +32,43 @@ func (o *opsFixture) wantNoSend(t *testing.T) {
 	}
 }
 
-func TestInviteRecordsNoSeatAuthorisationWhileNotReady(t *testing.T) {
-	o := newSeatsFixture(t, 10, 10)
-	o.stepUp(t)
-	o.notReady()
-	for _, confirmed := range []bool{false, true} {
-		form := url.Values{"address": {"new@example.com"}}
-		if confirmed {
-			form.Set("confirmed", "1")
-		}
-		r := o.request(t, http.MethodPost, o.teamPath("/invite"), form)
-		if r.Status != http.StatusSeeOther || r.Flash != "err" || r.FlashMsg != billingCopy["notice.not_ready"] {
-			t.Fatalf("confirmed=%v: invite = %d %q flash %s:%q, want the not-ready refusal", confirmed, r.Status, r.Loc, r.Flash, r.FlashMsg)
-		}
-		if inv, _ := o.st.PendingInvites(o.acct.ID); len(inv) != 0 {
-			t.Fatalf("confirmed=%v: an invite needing a paid seat was created while billing isn't ready: %+v", confirmed, inv)
-		}
-	}
-	o.wantNoSend(t)
-	// An invite that needs no new seat is not billing's business.
-	o.srv.billing.ready.Store(true)
-	o.setSeats(t, 12)
-	o.notReady()
-	if r := o.request(t, http.MethodPost, o.teamPath("/invite"), url.Values{"address": {"spare@example.com"}}); r.Status != http.StatusSeeOther || r.Loc != o.teamPath("/team") {
-		t.Fatalf("spare-seat invite = %+v", r)
-	}
-}
-
-func TestJoinNeedingAChargeSendsNothingWhileNotReady(t *testing.T) {
-	o := newSeatsFixture(t, 10, 10)
-	in := o.invitee(t, "kim@example.com")
-	tok := o.authorisedInvite(t, in.addr)
-	o.notReady()
-	wantAdmit(t, o.accept(in, tok), "seats.join_uncertain")
-	o.wantNoSend(t)
-	if o.members(t) != 10 || o.seatQty(t) != 10 || len(o.ops(t)) != 0 || !o.pendingInvite(t, tok) {
-		t.Fatalf("members %d seats %d ops %d pending %v", o.members(t), o.seatQty(t), len(o.ops(t)), o.pendingInvite(t, tok))
-	}
-	if a := o.authorisation(t, tok); a == nil || !a.ConsumedAt.IsZero() {
-		t.Fatalf("authorisation = %+v, want unspent", a)
-	}
-	// Once ready, the same accept charges and joins.
-	o.srv.billing.ready.Store(true)
-	o.wantJoined(t, o.accept(in, tok))
-}
-
-func TestFreeJoinGoesThroughWhileNotReady(t *testing.T) {
-	o := newSeatsFixture(t, 10, 11)
+// A join and a removal need no billing write (#1033), so they go through
+// while billing isn't ready, and nothing is sent.
+func TestJoinAndRemovalGoThroughWhileNotReady(t *testing.T) {
+	o := newTeamsFixture(t, 11)
 	in := o.invitee(t, "kim@example.com")
 	tok := o.plainInvite(t, in.addr)
 	o.notReady()
 	o.wantJoined(t, o.accept(in, tok))
+	if r := o.removeMember(t, "m100@example.com"); r.Status != http.StatusSeeOther || r.Flash != "ok" {
+		t.Fatalf("remove = %+v", r)
+	}
 	o.wantNoSend(t)
-	if o.members(t) != 11 {
-		t.Fatalf("members %d", o.members(t))
+	if o.members(t) != 11 || o.planQty(t) != 1 || len(o.ops(t)) != 0 {
+		t.Fatalf("members %d plan qty %d ops %d", o.members(t), o.planQty(t), len(o.ops(t)))
 	}
 }
 
 func TestRecoveryResendsNothingWhileNotReady(t *testing.T) {
-	o := newSeatsFixture(t, 10, 10)
-	in := o.invitee(t, "kim@example.com")
-	o.unresolvedSeat(t, in)
-	opID := o.lastOp(t).ID
+	o := newOpsFixture(t, map[string]int64{"apps": 1})
+	o.signInOwner(t)
+	o.observe()
+	op := o.packOp(t, "op_ready", "sub_1", "apps", 2, billing.ProrateNow, opPack)
+	o.unresolved(t, op)
 	o.notReady()
 	// Confirm now.
 	if status, _ := o.confirm(t); status != http.StatusSeeOther {
 		t.Fatalf("confirm = %d", status)
 	}
 	o.wantNoSend(t)
-	// finishOpLocked itself, as admission, removal, Match seats and the
-	// retirement gate reach it.
+	// finishOpLocked itself, as a change and the retirement gate reach it.
 	o.fresh()
-	if _, err := o.finish(t, opID); !errors.Is(err, errBillingNotReady) {
+	if _, err := o.finish(t, op.ID); !errors.Is(err, errBillingNotReady) {
 		t.Fatalf("finish = %v, want errBillingNotReady", err)
 	}
 	o.wantNoSend(t)
-	if op := o.op(t, opID); op.State != opUnresolved {
-		t.Fatalf("op = %+v, want still unresolved", op)
-	}
-}
-
-func TestMatchSeatsSendsNothingWhileNotReady(t *testing.T) {
-	o := newSeatsFixture(t, 10, 13)
-	o.notReady()
-	o.request(t, http.MethodPost, o.billingBase()+"/seats", nil)
-	o.wantNoSend(t)
-	// The reduction itself, as a removal reaches it.
-	o.fresh()
-	h, release := o.hold()
-	_, err := o.srv.reconcileSeatsLocked(h, o.ctx, o.acct, 10, time.Now())
-	release()
-	if !errors.Is(err, errBillingNotReady) {
-		t.Fatalf("reconcile = %v, want errBillingNotReady", err)
-	}
-	o.wantNoSend(t)
-	if o.seatQty(t) != 13 || len(o.ops(t)) != 0 {
-		t.Fatalf("seats %d ops %d", o.seatQty(t), len(o.ops(t)))
-	}
-}
-
-func TestRemovalWhileNotReadyRemovesAndSendsNothing(t *testing.T) {
-	o := newSeatsFixture(t, 11, 11)
-	o.notReady()
-	if r := o.removeMember(t, "m100@example.com"); r.Status != http.StatusSeeOther || r.Flash != "ok" {
-		t.Fatalf("remove = %+v", r)
-	}
-	o.wantNoSend(t)
-	if o.members(t) != 10 || o.seatQty(t) != 11 || len(o.ops(t)) != 0 {
-		t.Fatalf("members %d seats %d ops %d", o.members(t), o.seatQty(t), len(o.ops(t)))
-	}
-	// Once ready, the pass marks the drift, so the page offers Match seats.
-	o.srv.billing.ready.Store(true)
-	o.pass(time.Now())
-	if b := o.billingRow(t); b.SeatDriftAt.IsZero() || b.SeatDriftMembers != 10 {
-		t.Fatalf("drift not recorded after the skipped reduction: %+v", b)
+	if got := o.op(t, op.ID); got.State != opUnresolved {
+		t.Fatalf("op = %+v, want still unresolved", got)
 	}
 }
 

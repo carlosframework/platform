@@ -31,7 +31,6 @@ type billingInput struct {
 type planChange struct {
 	Plan   string
 	Packs  map[string]int
-	Seats  int // the paid seat count (plans 6b): PaidSeats, 0 for non-team plans
 	Reason string
 }
 
@@ -58,9 +57,9 @@ func liveState(s billing.State) bool { return s == billing.StatePaid || s == bil
 //   - pending: adopt it, change no plan;
 //   - paid but not recognised: adopt it, open a problem, change no plan;
 //   - paid and recognised: adopt it and write the plan with the period's
-//     highest paid pack quantities and, on a team plan, seats (PaidSeats);
+//     highest paid pack quantities;
 //   - ended, and it is the current subscription (or none is recorded): the
-//     default plan, packs and team fields cleared.
+//     default plan, packs cleared.
 //
 // Every saved decision carries the read's provider facts (Live,
 // Collecting, PendingUpdate, PendingExpires) and, from a fresh read only,
@@ -105,9 +104,9 @@ func decideBilling(in billingInput) billingDecision {
 	}
 	if other {
 		// A new subscription after the old one ended: nothing of the old
-		// period carries over, its seats included.
+		// period carries over.
 		next.PaidPacks, next.PaidPeriodEnd, next.Book = map[string]int{}, time.Time{}, ""
-		next.Plan, next.Seats, next.PaidSeats = "", 0, 0
+		next.Plan = ""
 	}
 	d := billingDecision{Save: true, Next: next}
 	// Adopting a replacement for a subscription that has ended (a fresh
@@ -133,15 +132,7 @@ func decideBilling(in billingInput) billingDecision {
 			return d
 		}
 		d.Next.Book = in.Purchase.Book
-		// Seats (plans 6b): a new period, plan or subscription starts the
-		// paid count again at the billed quantity; within one, the highest
-		// paid for holds until renewal, as packs do.
-		if !d.Next.PaidPeriodEnd.Equal(sub.PeriodEnd) || prev.Plan != in.Purchase.Plan || prev.Subscription != sub.ID {
-			d.Next.PaidSeats = in.Purchase.Seats
-		} else {
-			d.Next.PaidSeats = max(d.Next.PaidSeats, in.Purchase.Seats)
-		}
-		d.Next.Plan, d.Next.Seats = in.Purchase.Plan, in.Purchase.Seats
+		d.Next.Plan = in.Purchase.Plan
 		if !d.Next.PaidPeriodEnd.Equal(sub.PeriodEnd) {
 			// A new period: reductions made in the last one take effect.
 			d.Next.PaidPacks = maps.Clone(in.Purchase.Packs)
@@ -156,12 +147,12 @@ func decideBilling(in billingInput) billingDecision {
 				d.Next.PaidPacks[name] = max(d.Next.PaidPacks[name], q)
 			}
 		}
-		d.Plan = &planChange{Plan: in.Purchase.Plan, Packs: maps.Clone(d.Next.PaidPacks), Seats: d.Next.PaidSeats,
+		d.Plan = &planChange{Plan: in.Purchase.Plan, Packs: maps.Clone(d.Next.PaidPacks),
 			Reason: fmt.Sprintf("subscription %s %s", sub.ID, sub.ProviderStatus)}
 		return d
 	default: // ended, and it is the current subscription or none is recorded
 		d.Next.PaidPacks, d.Next.PaidPeriodEnd = map[string]int{}, time.Time{}
-		d.Next.Plan, d.Next.Seats, d.Next.PaidSeats = "", 0, 0
+		d.Next.Plan = ""
 		d.Plan = &planChange{Plan: in.DefaultPlan, Reason: fmt.Sprintf("subscription %s ended (%s)", sub.ID, sub.ProviderStatus)}
 		return d
 	}
@@ -351,7 +342,7 @@ func (s *Server) allowanceLocked(h billingHold, ctx context.Context, acct *Accou
 	if sub == nil || !sub.Live || sub.State != billing.StatePaid {
 		return nil, nil, billing.Purchase{}, errAllowanceEnded
 	}
-	purchase, unrecognised := billing.Recognise(sub, s.billing.cfg.Prices, s.cfg.PlanCatalog)
+	purchase, unrecognised := billing.Recognise(sub, s.billing.cfg.Prices, s.cfg.PlanCatalog, s.billing.cfg.Book.Version)
 	if unrecognised != nil || b == nil || b.Subscription != sub.ID || !b.PaidPeriodEnd.Equal(sub.PeriodEnd) {
 		return nil, nil, billing.Purchase{}, errAllowanceMismatch
 	}
@@ -363,7 +354,7 @@ func (s *Server) allowanceLocked(h billingHold, ctx context.Context, acct *Accou
 // transition). The caller holds the billing account lock.
 func (s *Server) applyBillingRead(ctx context.Context, acct *Account, prev *billingAccount, sub *billing.Subscription, now time.Time) error {
 	cfg := s.billing.cfg
-	purchase, unrecognised := billing.Recognise(sub, cfg.Prices, s.cfg.PlanCatalog)
+	purchase, unrecognised := billing.Recognise(sub, cfg.Prices, s.cfg.PlanCatalog, cfg.Book.Version)
 	d := decideBilling(billingInput{
 		Prev: prev, Sub: sub, Purchase: purchase, Unrecognised: unrecognised,
 		AccountSqid: acct.Sqid, LiveMode: cfg.LiveMode, DefaultPlan: s.cfg.PlanCatalog.DefaultPlan,
