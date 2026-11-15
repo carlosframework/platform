@@ -2,13 +2,16 @@ package console
 
 import (
 	"context"
+	"crypto/rand"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // The pre-copy door (offline-staging), in-process against the offline
@@ -417,4 +420,86 @@ func TestOfflineStageAndStartRefuseAStaleLiveLinkOnTheTarget(t *testing.T) {
 		w3.fleet(ukOff("uk-box"))
 		w3.ok("", `{"region":"uk"}`, provision.OfflineStopping)
 	}
+}
+
+// stageRaceStore writes, once, a move of someone else's into the record
+// just as the door takes the one-move lock: after the door read the record
+// at rest, before its own write. It stands for a second operator whose
+// stage lands between the two.
+type stageRaceStore struct {
+	release.Store
+	race func()
+}
+
+func (s *stageRaceStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	if key == moves.OfflineActiveKey && s.race != nil {
+		race := s.race
+		s.race = nil
+		race()
+	}
+	return s.Store.Put(ctx, key, body, ifMatch)
+}
+
+// TestOfflineStageCreateOnly is the stage door's create-only condition
+// (plan 2026-11-15-offline-move-run, Astra branch round 1, finding 1):
+// "new": true creates a move or refuses, and never restages one that is
+// there. The refusal is the begin transition's own sentence, checked under
+// the record write's compare-and-set, so a move staged by someone else
+// after the door read the record is refused too, and theirs is left as
+// they wrote it. Without the flag the door restages as it always has.
+func TestOfflineStageCreateOnly(t *testing.T) {
+	t.Run("at rest: created, and the reply says so", func(t *testing.T) {
+		w := newOfflineWorld(t, ieOff("ie-box"), ukOff("uk-box"))
+		code, out := w.req(http.MethodPost, "/stage", `{"region":"uk","new":true}`)
+		if code != http.StatusAccepted || !strings.Contains(out, `"new":true`) {
+			t.Fatalf("stage new = %d %s", code, out)
+		}
+		if v := w.view(code, out); v.State != provision.OfflineStaging || v.ID == "" || w.record().Move.ID != v.ID {
+			t.Fatalf("stage new answered %+v", v)
+		}
+	})
+	t.Run("staging: refused, nothing written", func(t *testing.T) {
+		w := newOfflineWorld(t, ieOff("ie-box"), ukOff("uk-box"))
+		w.stage()
+		w.refused(http.MethodPost, "/stage", `{"region":"uk","new":true}`, http.StatusConflict, "a move to uk is already "+provision.OfflineStaging)
+		// The id of the move that is there changes nothing: still refused.
+		w.refused(http.MethodPost, "/stage", `{"region":"uk","new":true,"id":"`+w.id+`"}`, http.StatusConflict, "a move to uk is already "+provision.OfflineStaging)
+		// The start door honours the flag the same way: it does not start
+		// the staged move.
+		w.refused(http.MethodPost, "", `{"region":"uk","new":true}`, http.StatusConflict, "a move to uk is already "+provision.OfflineStaging)
+		// Without the flag the door restages, and its reply has no "new".
+		code, out := w.req(http.MethodPost, "/stage", `{"region":"uk"}`)
+		if code != http.StatusAccepted || strings.Contains(out, `"new"`) {
+			t.Fatalf("restage = %d %s", code, out)
+		}
+	})
+	t.Run("someone stages between the door's read and its write", func(t *testing.T) {
+		w := newOfflineWorld(t, ieOff("ie-box"), ukOff("uk-box"))
+		theirs, err := moves.NewMoveID(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inner := w.fx.srv.cfg.Releases
+		var theirRaw []byte
+		w.fx.srv.cfg.Releases = &stageRaceStore{Store: inner, race: func() {
+			st := provision.StageTarget{Stager: "ie-box", Bucket: "data-uk", Region: "eu-west-2"}
+			if _, err := provision.SetRecordMove(context.Background(), inner, "bab", "shop", offlineHost,
+				provision.OfflineStage(theirs, "ie", "uk", "bob@keymail.dev", st, time.Now())); err != nil {
+				t.Fatal(err)
+			}
+			theirRaw, _, _ = inner.Get(context.Background(), provision.RecordKey("bab", "shop", offlineHost))
+		}}
+		code, out := w.req(http.MethodPost, "/stage", `{"region":"uk","new":true}`)
+		if code != http.StatusConflict || errorText(out) != "a move to uk is already "+provision.OfflineStaging {
+			t.Fatalf("stage new over their stage = %d %s", code, out)
+		}
+		rec := w.record()
+		if rec.Move == nil || rec.Move.ID != theirs {
+			t.Fatalf("the record carries %+v, want their move %s", rec.Move, theirs)
+		}
+		raw, _, err := inner.Get(context.Background(), provision.RecordKey("bab", "shop", offlineHost))
+		if err != nil || string(raw) != string(theirRaw) {
+			t.Fatalf("their record changed after the refusal:\n%s\nwas\n%s", raw, theirRaw)
+		}
+	})
 }

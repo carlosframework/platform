@@ -715,6 +715,7 @@ var routeDecls = []routeDecl{
 	{Pattern: "POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/open", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Instance), Build: func(s *Server) http.HandlerFunc { return s.offlineVerbDoor(offlineVerbOpen) }},
 	{Pattern: "POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/finish", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Instance), Build: func(s *Server) http.HandlerFunc { return s.offlineVerbDoor(offlineVerbFinish) }},
 	{Pattern: "POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/abort", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Instance), Handler: (*Server).handleAPIInstanceOfflineAbort},
+	{Pattern: "POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/nudge", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Instance), Handler: (*Server).handleAPIInstanceOfflineNudge},
 	{Pattern: "DELETE /api/cli/apps/{account}/{app}/instances/{host}", Kind: kindCLIScoped, Allow: svcrole.Allow(svcrole.Instance), Target: scopeHost, Handler: (*Server).handleAPIInstanceDelete},
 	// The import door (seeded-instances spec §5): the instance role, like
 	// the create door that begins it.

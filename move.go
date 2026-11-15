@@ -84,9 +84,10 @@ const (
 	moveNoFlipTime  = "The move's flip time could not be read, so its target cannot be declared lost from here."
 	moveOtherLoss   = "The console asks to confirm a loss carlos move does not know. Use carlos ops host resolve."
 	moveLossChanged = "The move changed since it was read. Nothing was declared. Run the command again."
-	// The offline subcommand named no verb, or one it does not have (MV-O181,
-	// which replaced MV-O56 when stage became a verb).
-	moveOfflineUsage = "carlos move offline needs stage, start, seal, flip, open, finish, abort or status."
+	// The offline subcommand named no verb, or one it does not have (OR66,
+	// which replaced MV-O181 when run became a verb, as MV-O181 replaced
+	// MV-O56 when stage did).
+	moveOfflineUsage = "carlos move offline needs run, stage, start, seal, flip, open, finish, abort or status."
 )
 
 func moveSay(out io.Writer, line string) {
@@ -119,7 +120,7 @@ func moveCommand() *clireg.Node {
 		})
 	}
 	var offline []*clireg.Node
-	for _, name := range []string{"stage", "start", "seal", "flip", "open", "finish", "abort", "status"} {
+	for _, name := range []string{"stage", "start", "seal", "flip", "open", "finish", "abort", "status", "run"} {
 		offline = append(offline, verb(name, "offline"))
 	}
 	return &clireg.Node{
@@ -159,17 +160,34 @@ type moveDeps struct {
 	// operator's own read-only EC2 seam (awsinv.NewEC2Reader).
 	stdin io.Reader
 	ec2   func(ctx context.Context, region string) (awsinv.ExactEC2API, error)
+	// offline run's seams (move_offline_run.go), each its real one when
+	// nil: the wall clock (time.Now, also the monotonic one), the poll
+	// timer (time.After), the probe (an HTTPS GET) and the Ctrl-C source.
+	now   func() time.Time
+	after func(time.Duration) <-chan time.Time
+	probe func(ctx context.Context, url string) int
+	// stderr is offline run's standard error (os.Stderr when nil): where
+	// it says, once, that its --log stopped taking writes.
+	stderr io.Writer
+	// interrupts starts the Ctrl-C source: it calls add once per Ctrl-C,
+	// from any goroutine, until stop.
+	interrupts func(add func()) (stop func())
 }
 
 type moveArgs struct {
 	verb                    string // request | status | cut | abort | resolve | offline
-	offline                 string // the offline verb: stage | start | seal | flip | open | finish | abort | status
+	offline                 string // the offline verb: stage | start | seal | flip | open | finish | abort | status | run
 	host, to, app           string
 	account, accountID      string
 	console                 string
 	manualCut, noWait, wait bool
 	retry                   bool
 	lostBox                 string // the box to declare lost (Task 1b)
+	// offline run's own (move_offline_run.go): --resume, --no-finish,
+	// --max-offline (0 is the default), --probe-path ("" is /) and --log.
+	resume, probePath, logPath string
+	noFinish                   bool
+	maxOffline                 time.Duration
 }
 
 // parseMoveArgs reads `carlos move [status|cut|abort|resolve] <flags>`. Each
@@ -213,8 +231,17 @@ func parseMoveArgs(args []string, out io.Writer) (moveArgs, error) {
 	case "cut", "abort":
 		fs.BoolVar(&a.noWait, "no-wait", false, "return once the console has accepted it")
 	case "offline":
-		if a.offline == "start" || a.offline == "stage" {
+		if a.offline == "start" || a.offline == "stage" || a.offline == "run" {
 			fs.StringVar(&a.to, "to", "", "the region to move the instance to")
+		}
+		if a.offline == "run" {
+			// The defaults are in the usage strings (OR05, OR06), so the
+			// flags' own are zero and the flag package prints none.
+			fs.StringVar(&a.resume, "resume", "", "carry on the move with this id from wherever it stands")
+			fs.BoolVar(&a.noFinish, "no-finish", false, "stop once the instance is served from the new region, before the old region is cleaned up")
+			fs.DurationVar(&a.maxOffline, "max-offline", 0, "when to move the instance back if it is still offline (default 15m)")
+			fs.StringVar(&a.probePath, "probe-path", "", "the path run checks after the instance opens (default /)")
+			fs.StringVar(&a.logPath, "log", "", "also write each step to this file")
 		}
 	case "resolve":
 		fs.BoolVar(&a.retry, "retry", false, "retry a stuck move once its cause is fixed")
@@ -222,6 +249,9 @@ func parseMoveArgs(args []string, out io.Writer) (moveArgs, error) {
 		fs.BoolVar(&a.noWait, "no-wait", false, "return once the console has accepted it")
 	}
 	if err := fs.Parse(args); err != nil {
+		if a.offline == "run" {
+			sayRunUsage(out)
+		}
 		moveFlagHelp(out, fs, &parsed)
 		return moveArgs{}, err
 	}
@@ -233,7 +263,7 @@ func parseMoveArgs(args []string, out io.Writer) (moveArgs, error) {
 	case a.host == "":
 		moveSay(out, moveNeedsHost)
 		return moveArgs{}, errors.New("no --host")
-	case (a.verb == "request" || a.offline == "start" || a.offline == "stage") && a.to == "":
+	case (a.verb == "request" || a.offline == "start" || a.offline == "stage" || (a.offline == "run" && a.resume == "")) && a.to == "":
 		moveSay(out, moveNeedsTo)
 		return moveArgs{}, errors.New("no --to")
 	case a.verb == "resolve" && a.retry && a.lostBox != "":
@@ -288,13 +318,20 @@ func moveMain(ctx context.Context, args []string, out io.Writer, d moveDeps) int
 	}
 	acct := resolvedAccount(sess, &a.account, &a.accountID)
 	app := resolvedApp(sess, acct, a.app, moveNoApp)
-	m := &mover{sess: sess, out: out, host: a.host, poll: d.poll,
+	now := d.now
+	if now == nil {
+		now = time.Now
+	}
+	m := &mover{sess: sess, out: out, host: a.host, poll: d.poll, now: now,
 		path: apiPath(acct, app, "/instances/"+url.PathEscape(a.host)+"/move")}
 
 	// The offline move is the operator's tool for a console with Phase 1 off.
 	// It has no Phase 1 marker to check: its doors refuse for themselves.
 	if a.verb == "offline" {
 		m.path += "/offline"
+		if a.offline == "run" {
+			return m.offlineRun(ctx, a, d)
+		}
 		return m.offline(ctx, a)
 	}
 
@@ -422,9 +459,16 @@ type mover struct {
 	host string
 	path string
 	poll time.Duration
+	// now is the wall clock (moveDeps.now, else time.Now): status's times.
+	now func() time.Time
 	// limited: a 429 was answered, so the command waits 10 seconds between
 	// calls now and has said so (once).
 	limited bool
+	// sendOnce: run's requests leave at most once per call. The POST body
+	// cannot be rewound (no GetBody), so the transport never resends it on
+	// its own (an HTTP/2 REFUSED_STREAM retry, a 307/308): every POST run
+	// makes passes offlinerun's dispatch gate (branch review round 4).
+	sendOnce bool
 }
 
 func (m *mover) withDetail() string {
@@ -473,6 +517,9 @@ func (m *mover) roundTrip(ctx context.Context, method, path string, in any) move
 	}
 	if m.sess.c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+m.sess.c.token)
+	}
+	if m.sendOnce && method != http.MethodGet {
+		req.GetBody = nil
 	}
 	res, err := m.sess.c.httpc.Do(req)
 	if err != nil {
@@ -1041,7 +1088,7 @@ func (m *mover) refusal(r moveReply) int {
 // or the move waits for the operator, 5 the console refused, 1 an error.
 // Refusals are the console's own sentences (serverText); the CLI invents none.
 
-// moveOfflineVerbs are the eight verbs after `carlos move offline`: the
+// moveOfflineVerbs are the nine verbs after `carlos move offline`: the
 // children of moveCommand's offline node.
 func moveOfflineVerbs() []string {
 	var out []string
@@ -1084,6 +1131,15 @@ type offlineView struct {
 	// StagedAt is the latest stage request (Unix nanoseconds), which
 	// Copying.Answered equals once the stager has run its round.
 	StagedAt int64 `json:"staged_at"`
+	// RequestedAt is when the move was requested, reset by start (Unix
+	// seconds); UpdatedAt when the record last changed; OpenedAt when it
+	// opened. 0 from a console that does not send them.
+	RequestedAt int64 `json:"requested_at"`
+	UpdatedAt   int64 `json:"updated_at"`
+	OpenedAt    int64 `json:"opened_at"`
+	// New: the reply to a create-only stage says this request created the
+	// move (offline run's first stage).
+	New bool `json:"new"`
 	// Failed: a box's report says the step cannot finish (the status view's
 	// own flag; the CLI says MV-O6 or MV-O9 for it).
 	Failed  bool                `json:"failed"`
@@ -1600,15 +1656,25 @@ func (w *offlineRun) runStatus(ctx context.Context) int {
 		}
 		return moveExitDone
 	}
-	w.headline(r)
+	// The state first, then the block (plan 2026-11-15-offline-move-run,
+	// Task 6), then what the boxes say.
+	w.sayStateName(v)
+	w.statusBlock(r)
 	if v.State == provision.OfflineStaging {
 		// Nothing of the manifest is checked before the start, so the
-		// items would all say waiting. The stage's own line said it.
+		// items would all say waiting. The stage's own line says it.
+		w.sayStaged(v)
 		if v.Copying != nil && v.Copying.Phase == moves.OfflinePhaseFailed {
 			return moveExitWaiting
 		}
 		return moveExitDone
 	}
+	if v.State == provision.OfflineReverting && v.NeverOffline {
+		// An abort from staging: nothing moved and nothing comes back,
+		// only the staged copy goes (#339).
+		moveSay(w.m.out, fmt.Sprintf("Nothing moved. The stage of %s was abandoned, and %s kept serving in %s.", host, host, v.fromPlace()))
+	}
+	w.sayFailure(v)
 	failed := false
 	for _, it := range v.Items {
 		if v.NeverOffline {
@@ -1637,6 +1703,117 @@ func (w *offlineRun) runStatus(ctx context.Context) int {
 		return moveExitWaiting
 	}
 	return moveExitDone
+}
+
+// sayStateName is status's first line: the state, in a word or two
+// (OR30 to OR38; landed is OR35, OR74 or OR75 by what it is ready for). A
+// state this CLI does not know is shown as the console named it.
+func (w *offlineRun) sayStateName(v offlineView) {
+	switch v.State {
+	case provision.OfflineStaging:
+		moveSay(w.m.out, "Staging")
+	case provision.OfflineStopping:
+		moveSay(w.m.out, "Stopping")
+	case provision.OfflineSealing:
+		moveSay(w.m.out, "Copying")
+	case provision.OfflineSealed:
+		moveSay(w.m.out, "Copied")
+	case provision.OfflineLanding:
+		moveSay(w.m.out, fmt.Sprintf("Starting in %s", v.toPlace()))
+	case provision.OfflineLanded:
+		// Ready only when the console says open is next (finding 8 of
+		// the branch review): a landing a box failed, or one the console
+		// is still checking, is not.
+		_, _, failed := v.failure()
+		switch {
+		case v.Next == "open":
+			moveSay(w.m.out, "Ready to open")
+		case failed:
+			moveSay(w.m.out, "Copy failed")
+		default:
+			moveSay(w.m.out, "Checking the copy")
+		}
+	case provision.OfflineOpen:
+		moveSay(w.m.out, "Open")
+	case provision.OfflineFinishing:
+		moveSay(w.m.out, "Finishing")
+	case provision.OfflineReverting:
+		moveSay(w.m.out, "Moving back")
+	default:
+		fmt.Fprintln(w.m.out, v.State)
+	}
+}
+
+// offlineStatusLabels are the block's labels in order (OR41, as approved).
+const offlineStatusLabels = "move | offline | this step | waiting | forward | back"
+
+// offlineWhenReady is OR44: the forward command waits for the console.
+const offlineWhenReady = ", when ready"
+
+// offlineForward is the verb that moves a state on, whether or not the
+// console has cleared it yet ("" for none).
+func offlineForward(state string) string {
+	switch state {
+	case provision.OfflineStaging:
+		return "start"
+	case provision.OfflineStopping:
+		return "seal"
+	case provision.OfflineSealing, provision.OfflineSealed:
+		return "flip"
+	case provision.OfflineLanding, provision.OfflineLanded:
+		return "open"
+	case provision.OfflineOpen, provision.OfflineFinishing, provision.OfflineReverting:
+		return "finish"
+	}
+	return ""
+}
+
+// offlineStatusRow is one row of status's block: a label and its value.
+// The block is data (an id, regions, times, commands); its fixed words are
+// OR41 to OR44, so the rows are written here rather than said as
+// sentences.
+func offlineStatusRow(out io.Writer, label, value string) {
+	fmt.Fprintf(out, "  %-12s%s\n", label, value)
+}
+
+// statusBlock is status's label and value rows (the UX pass in
+// docs/drafts/offline-move-run): the move, how long it has been offline,
+// how long in this step, what it waits for, the one command forward and
+// the one back.
+func (w *offlineRun) statusBlock(r offlineReply) {
+	v, host, out := r.v, w.m.host, w.m.out
+	label := strings.Split(offlineStatusLabels, " | ")
+	now := w.m.now()
+	offlineStatusRow(out, label[0], fmt.Sprintf("%s, %s to %s", v.ID, v.fromPlace(), v.toPlace()))
+	if v.State != provision.OfflineStaging && !v.NeverOffline && v.RequestedAt != 0 {
+		since := time.Unix(v.RequestedAt, 0)
+		until := now
+		if v.OpenedAt != 0 {
+			until = time.Unix(v.OpenedAt, 0)
+		}
+		offlineStatusRow(out, label[1], fmt.Sprintf("%s, since %s", runDuration(until.Sub(since)), runClock(since)))
+	}
+	if v.UpdatedAt != 0 {
+		offlineStatusRow(out, label[2], runDuration(now.Sub(time.Unix(v.UpdatedAt, 0))))
+	}
+	if r.hasWaiting {
+		fmt.Fprintf(out, "  %-12s", label[3])
+		saySpoken(out, r.waiting)
+	}
+	_, _, failed := v.failure()
+	if verb := offlineForward(v.State); verb != "" && !(failed && v.CanAbort) {
+		cmd := "carlos move offline " + verb + " --host " + host
+		if verb == "start" {
+			cmd += " --to " + v.To
+		}
+		if v.Next != verb {
+			cmd += offlineWhenReady
+		}
+		offlineStatusRow(out, label[4], cmd)
+	}
+	if v.CanAbort {
+		offlineStatusRow(out, label[5], "carlos move offline abort --host "+host)
+	}
 }
 
 // runStage posts the stage door, then waits for the round that answers the

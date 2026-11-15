@@ -76,7 +76,7 @@ instances-label	instances	cli-only	instances label [--box, --dry-run]				Ties an
 steering	instances	gap	steering		wp-instances		
 routes	instances	partial	routes	GET /a/{sqid}/apps/{app}/instances ; GET /a/{sqid}/apps/{app}/settings/{section}			The console shows host and channel but no environment or replication column.
 restart	instances	partial	restart	POST /a/{sqid}/apps/{app}/restart ; POST /a/{sqid}/apps/{app}/instances/{host}/restart			The console has no environment scope and no dry-run list.
-move	instances	gap	move ; move status ; move cut ; move abort ; move resolve [--retry] ; move offline stage ; move offline start ; move offline seal ; move offline flip ; move offline open ; move offline finish ; move offline abort ; move offline status		wp-instances		Region moves; the instance page shows only that a move is running.
+move	instances	gap	move ; move status ; move cut ; move abort ; move resolve [--retry] ; move offline stage ; move offline start ; move offline seal ; move offline flip ; move offline open ; move offline finish ; move offline abort ; move offline status ; move offline run		wp-instances		Region moves; the instance page shows only that a move is running.
 
 # domains
 domains-list	domains	both	domains list	GET /a/{sqid}/apps/{app}/settings/{section}			

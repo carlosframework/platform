@@ -771,6 +771,7 @@ var exemptFromLegacyPin = map[string]bool{
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/open":   true,
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/finish": true,
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/abort":  true,
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/nudge":  true,
 	"GET /api/cli/apps/{account}/{app}/sidecars":                              true,
 	"POST /api/cli/apps/{account}/{app}/sidecars":                             true,
 	"GET /api/cli/apps/{account}/{app}/sidecars/{name}":                       true,

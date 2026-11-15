@@ -1,0 +1,138 @@
+[
+  {
+    "id": "OR50",
+    "section": "CLI page",
+    "label": "What carlos move offline is",
+    "text": "`carlos move offline` moves one instance with planned downtime. It is for operators. `run` carries a move through every step. Each other verb does one step and says which verb comes next.",
+    "context": "docs/site/cli.md, under ### carlos move, the offline-moves part. First paragraph, above the block of commands. Replaces the approved MV-O32, which said the verbs “never act on their own”; that stopped being true with run. Approving OR50 withdraws MV-O32.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR51",
+    "section": "CLI page",
+    "label": "What run does",
+    "text": "`run` copies the instance’s data while it still serves, then takes it offline and runs `start`, `seal`, `flip` and `open` in turn. Once the instance answers in the new region, it runs `finish`. It prints one line per step with the time, and an indented line when the console starts waiting on a box:",
+    "context": "docs/site/cli.md, under ### carlos move, the offline-moves part. After the block of commands and the approved MV-O33 (offline from start until open). Introduces the example below it.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR52",
+    "section": "CLI page",
+    "label": "run example",
+    "text": "$ carlos move offline run --host shop.example.com --to uk\n06:12:03Z  stage    sent, accepted\nMoving shop.example.com from Dublin (IE) to London (UK). Move mv_7kq2xw5rbt3yfn6hd4jm2pcsea.\n06:12:31Z  stage    1204 of 1204 objects (48.2 of 48.2 MB)\n06:12:31Z  stage    sent, accepted\n06:12:38Z  stage    1204 of 1204 objects (48.3 of 48.3 MB)\n06:12:38Z  start    sent, accepted. Offline from now.\n  Waiting for box-1 in Dublin (IE) to confirm it has stopped shop.example.com. shop.example.com is offline.\n06:12:58Z  seal     sent, accepted\n06:13:40Z  flip     sent, accepted\n06:13:52Z  open     sent, accepted\n06:13:55Z  check    https://shop.example.com/ answered 200\n06:13:56Z  finish   sent, accepted\n06:14:31Z  finish   sent, accepted\nMoved. shop.example.com is served from London (UK). It was offline for 74 seconds.",
+    "context": "docs/site/cli.md, under ### carlos move, the offline-moves part. A text fence under OR51. Every output line is already approved (M-C1 + OR10, OR11/OR12, OR15, OR16, OR18, MovedLine) or is the console’s own waiting sentence; what is new here is the example itself: the host, the times, two stage rounds, a 74-second window. Matches the order run really prints in (the move line comes after the first stage answers, and finish is sent twice: once to start finishing, once to end the move). Region labels as a current console sends them.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR53",
+    "section": "CLI page",
+    "label": "When run moves it back",
+    "text": "Before `open`, if a step fails or takes too long, `run` moves the instance back and exits 3. `--max-offline` sets how long the instance may stay offline before that happens (15 minutes by default). After `open`, `run` never moves it back. If the instance does not answer within 2 minutes of `open`, `run` stops with exit 4 and leaves `finish` to you.",
+    "context": "docs/site/cli.md, under ### carlos move, the offline-moves part. After the example. The step budgets (stop 3 min, seal 10 min, landing 5 min, open check 2 min) are not named: they are drafts the dev rehearsal sets.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR54",
+    "section": "CLI page",
+    "label": "run's other flags",
+    "text": "`--no-finish` stops once the instance is served from the new region, so you can check it before `finish` cleans up the old one. `--probe-path` is the path `run` checks after `open` (`/` by default). `--log` also writes every line to a file.",
+    "context": "docs/site/cli.md, under ### carlos move, the offline-moves part. Echoes the approved flag help OR04, OR06, OR07.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR55",
+    "section": "CLI page",
+    "label": "Ctrl-C",
+    "text": "The first Ctrl-C before `open` moves the instance back. A second one stops watching and leaves the move running. After `open`, Ctrl-C only stops watching.",
+    "context": "docs/site/cli.md, under ### carlos move, the offline-moves part. Paul’s decision 3 (#1005). What the terminal says is OR28, OR29, OR40.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR56",
+    "section": "CLI page",
+    "label": "When run stops partway",
+    "text": "On Linux and macOS a dropped SSH connection does not stop `run`. If `run` stops for any other reason, the move waits where it is, even while the instance is offline. Run `status` first. Then use `run --resume <move-id>` to carry the move on from where it stands, or, before `open`, `abort` and then `finish` to move it back. Without `--resume`, `run` refuses a host that already has a move.",
+    "context": "docs/site/cli.md, under ### carlos move, the offline-moves part. run ignores SIGHUP on unix only, hence “On Linux and macOS”. The refusal it names is OR27.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR57",
+    "section": "CLI page",
+    "label": "Exit codes, lead-in",
+    "text": "`run` ends with one of these exit codes:",
+    "context": "docs/site/cli.md, under ### carlos move, the offline-moves part. Above a two-column table with the page’s existing header (exit code | meaning). OR58 to OR62 are its rows, in this order.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR58",
+    "section": "CLI page",
+    "label": "Exit 0",
+    "text": "the move finished, or is open with `--no-finish`",
+    "context": "docs/site/cli.md, under ### carlos move, the offline-moves part. Exit table, row `0`.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR59",
+    "section": "CLI page",
+    "label": "Exit 3",
+    "text": "the instance was moved back",
+    "context": "docs/site/cli.md, under ### carlos move, the offline-moves part. Exit table, row `3`.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR60",
+    "section": "CLI page",
+    "label": "Exit 4",
+    "text": "`run` stopped, and you decide what comes next",
+    "context": "docs/site/cli.md, under ### carlos move, the offline-moves part. Exit table, row `4`. Its last lines say which command to run (OR24, OR25, OR27).",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR61",
+    "section": "CLI page",
+    "label": "Exit 5",
+    "text": "the console refused the first stage, and nothing was written",
+    "context": "docs/site/cli.md, under ### carlos move, the offline-moves part. Exit table, row `5`.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR62",
+    "section": "CLI page",
+    "label": "Exit 1",
+    "text": "the console could not be reached or answered with an error, or the `--log` file could not be opened",
+    "context": "docs/site/cli.md, under ### carlos move, the offline-moves part. Exit table, row `1`. Close to the carlos move table above it; run also exits 1 when it cannot open its --log file (OR45). Amended by Luna on the branch review's fixes: 'opened', not 'written', since a log write that fails once run is under way is said on standard error and does not end the run (Astra round 2, R2-5).",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR63",
+    "section": "CLI page",
+    "label": "What status shows",
+    "text": "`status` leads with the state, then shows the move, how long the instance has been offline when that applies, how long it has been in this step, and the one command forward and the one back:",
+    "context": "docs/site/cli.md, under ### carlos move, the offline-moves part. Introduces the status example. Follows the UX pass in docs/drafts/offline-move-run/README.md.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR64",
+    "section": "CLI page",
+    "label": "status example",
+    "text": "$ carlos move offline status --host shop.example.com\nReady to open\n  move        mv_7kq2xw5rbt3yfn6hd4jm2pcsea, Dublin (IE) to London (UK)\n  offline     1 min 2 s, since 06:12:38Z\n  this step   4 s\n  forward     carlos move offline open --host shop.example.com\n  back        carlos move offline abort --host shop.example.com",
+    "context": "docs/site/cli.md, under ### carlos move, the offline-moves part. A text fence under OR63. The words are approved (OR35, OR41, OR42, OR43); new here is the example. A landed move: next is open, so there is no waiting row and no “, when ready”. Item and report lines follow in real output; OR65 says so rather than listing twenty items.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR65",
+    "section": "CLI page",
+    "label": "After the status block",
+    "text": "While the console waits on a box, a `waiting` row says what for, and the forward command ends with “when ready”. Under the block, `status` lists each item the move checks and each box’s report.",
+    "context": "docs/site/cli.md, under ### carlos move, the offline-moves part. After the status example.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR66",
+    "section": "Help",
+    "label": "Usage line for carlos move offline",
+    "text": "carlos move offline needs run, stage, start, seal, flip, open, finish, abort or status.",
+    "context": "move.go, moveOfflineUsage: said when carlos move offline gets no verb or one it does not have (exit 2). Replaces the approved MV-O181, which lacks run. run is first because it is the usual way. Not applied yet: the code keeps MV-O181 until this is approved.",
+    "status": "approved (Luna, by Paul's delegation)"
+  }
+]

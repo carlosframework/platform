@@ -3451,9 +3451,13 @@ to confirm.
 
 Operators who are members of the instance's account.
 
-`carlos move offline` moves one instance with planned downtime, one step at a time. It is for operators, works with host claims and Phase 1 moves off, and never acts on its own: each verb does one step and says which verb comes next.
+`carlos move offline` moves one instance with planned downtime. It is for operators. `run` carries a move through every step. Each other verb does one step and says which verb comes next.
 
 ```sh
+carlos move offline run    --host <host> --to <region>
+carlos move offline run    --host <host> --resume <move-id>
+carlos move offline status --host <host>
+
 carlos move offline stage  --host <host> --to <region>
 carlos move offline start  --host <host> --to <region>
 carlos move offline seal   --host <host>
@@ -3461,10 +3465,61 @@ carlos move offline flip   --host <host>
 carlos move offline open   --host <host>
 carlos move offline finish --host <host>
 carlos move offline abort  --host <host>
-carlos move offline status --host <host>
 ```
 
 The instance is offline from `start` until `open`. Until `open`, `abort` puts it back where it was with nothing lost. After `open`, moving it back is a new move.
+
+`run` copies the instance’s data while it still serves, then takes it offline and runs `start`, `seal`, `flip` and `open` in turn. Once the instance answers in the new region, it runs `finish`. It prints one line per step with the time, and an indented line when the console starts waiting on a box:
+
+```text
+$ carlos move offline run --host shop.example.com --to uk
+06:12:03Z  stage    sent, accepted
+Moving shop.example.com from Dublin (IE) to London (UK). Move mv_7kq2xw5rbt3yfn6hd4jm2pcsea.
+06:12:31Z  stage    1204 of 1204 objects (48.2 of 48.2 MB)
+06:12:31Z  stage    sent, accepted
+06:12:38Z  stage    1204 of 1204 objects (48.3 of 48.3 MB)
+06:12:38Z  start    sent, accepted. Offline from now.
+  Waiting for box-1 in Dublin (IE) to confirm it has stopped shop.example.com. shop.example.com is offline.
+06:12:58Z  seal     sent, accepted
+06:13:40Z  flip     sent, accepted
+06:13:52Z  open     sent, accepted
+06:13:55Z  check    https://shop.example.com/ answered 200
+06:13:56Z  finish   sent, accepted
+06:14:31Z  finish   sent, accepted
+Moved. shop.example.com is served from London (UK). It was offline for 74 seconds.
+```
+
+Before `open`, if a step fails or takes too long, `run` moves the instance back and exits 3. `--max-offline` sets how long the instance may stay offline before that happens (15 minutes by default). After `open`, `run` never moves it back. If the instance does not answer within 2 minutes of `open`, `run` stops with exit 4 and leaves `finish` to you.
+
+`--no-finish` stops once the instance is served from the new region, so you can check it before `finish` cleans up the old one. `--probe-path` is the path `run` checks after `open` (`/` by default). `--log` also writes every line to a file.
+
+The first Ctrl-C before `open` moves the instance back. A second one stops watching and leaves the move running. After `open`, Ctrl-C only stops watching.
+
+On Linux and macOS a dropped SSH connection does not stop `run`. If `run` stops for any other reason, the move waits where it is, even while the instance is offline. Run `status` first. Then use `run --resume <move-id>` to carry the move on from where it stands, or, before `open`, `abort` and then `finish` to move it back. Without `--resume`, `run` refuses a host that already has a move.
+
+`run` ends with one of these exit codes:
+
+| exit code | meaning |
+|---|---|
+| `0` | the move finished, or is open with `--no-finish` |
+| `3` | the instance was moved back |
+| `4` | `run` stopped, and you decide what comes next |
+| `5` | refused before anything was written: by the console, at the first status read or the first stage (`--resume` included), or by `carlos` itself (run as root, or with no console) |
+| `1` | the console could not be reached or answered with an error, or the `--log` file could not be opened |
+
+`status` leads with the state, then shows the move, how long the instance has been offline when that applies, how long it has been in this step, and the one command forward and the one back:
+
+```text
+$ carlos move offline status --host shop.example.com
+Ready to open
+  move        mv_7kq2xw5rbt3yfn6hd4jm2pcsea, Dublin (IE) to London (UK)
+  offline     1 min 2 s, since 06:12:38Z
+  this step   4 s
+  forward     carlos move offline open --host shop.example.com
+  back        carlos move offline abort --host shop.example.com
+```
+
+While the console waits on a box, a `waiting` row says what for, and the forward command ends with “when ready”. Under the block, `status` lists each item the move checks and each box’s report.
 
 `stage` is optional and comes before `start`. It copies the instance's data to the region it moves to while the instance keeps serving, and each time it runs it copies only what is new. The more it has copied, the less is left to copy while the instance is offline. Until `start`, `abort` removes the staged copy and the instance is never offline.
 

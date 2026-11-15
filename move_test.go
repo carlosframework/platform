@@ -1114,13 +1114,21 @@ type offPost struct {
 // status door returns the next scripted view (the last repeats); each POST
 // returns the next scripted answer of its door. Anything outside the offline
 // doors is a 404, so a verb that read the Phase 1 door would fail.
+//
+// As the doors do since the run plan's Task 3, a POST whose body names a
+// move id other than the record's answers 409 and writes nothing; the
+// record's move is moveID, or the model's. With sim set, every door is
+// answered from that model of the move (offlineSim) instead of the
+// scripts, the nudge door (Task 4) among them.
 type fakeOfflineConsole struct {
-	mu    sync.Mutex
-	gets  []frame
-	i     int
-	posts map[string][]offPost // keyed by the door's tail: "", "/seal", ...
-	n     map[string]int
-	log   []string // method path body
+	mu     sync.Mutex
+	gets   []frame
+	i      int
+	posts  map[string][]offPost // keyed by the door's tail: "", "/seal", ...
+	n      map[string]int
+	log    []string // method path body
+	moveID string
+	sim    *offlineSim
 }
 
 func (c *fakeOfflineConsole) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -1137,6 +1145,32 @@ func (c *fakeOfflineConsole) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if r.Method == http.MethodGet && r.URL.Path == tOfflinePth && c.sim != nil {
+		if c.sim.limitGets > 0 {
+			c.sim.limitGets--
+			if c.sim.onLimit != nil {
+				c.sim.onLimit()
+			}
+			write(http.StatusTooManyRequests, frame{"error": "too many requests"})
+			return
+		}
+		if c.sim.getRaw != nil && c.sim.getRaw(c.sim, w) {
+			return
+		}
+		if c.sim.getFault != nil {
+			if code, body, ok := c.sim.getFault(c.sim); ok {
+				write(code, body)
+				return
+			}
+		}
+		c.i++
+		v := c.sim.get()
+		if c.sim.onGet != nil {
+			c.sim.onGet(c.sim)
+		}
+		write(http.StatusOK, v)
+		return
+	}
 	if r.Method == http.MethodGet && r.URL.Path == tOfflinePth {
 		n := c.i
 		if n >= len(c.gets) {
@@ -1147,13 +1181,66 @@ func (c *fakeOfflineConsole) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tail := strings.TrimPrefix(r.URL.Path, tOfflinePth)
+	if c.n == nil {
+		c.n = map[string]int{}
+	}
+	createOnly := false
+	if r.Method == http.MethodPost {
+		var req struct {
+			ID  string `json:"id"`
+			New bool   `json:"new"`
+		}
+		_ = json.Unmarshal(body, &req)
+		createOnly = req.New
+		record := c.moveID
+		if c.sim != nil {
+			record = c.sim.recordID()
+		}
+		if req.ID != "" && req.ID != record {
+			c.n[tail]++
+			write(http.StatusConflict, frame{"error": "the record carries a different offline move"})
+			return
+		}
+	}
+	if c.sim != nil {
+		if r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		verb := strings.TrimPrefix(tail, "/")
+		if tail == "" {
+			verb = "start"
+		}
+		if c.sim.limit[verb] > 0 {
+			// The rate limit answers before any door: nothing is done.
+			c.sim.limit[verb]--
+			if c.sim.onLimit != nil {
+				c.sim.onLimit()
+			}
+			write(http.StatusTooManyRequests, frame{"error": "too many requests"})
+			return
+		}
+		c.n[tail]++
+		code, v, drop := c.sim.post(tail, createOnly)
+		if drop && c.sim.onDrop != nil {
+			c.sim.onDrop()
+		}
+		if drop {
+			// The write committed; the reply is lost on the way back.
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					conn.Close()
+					return
+				}
+			}
+		}
+		write(code, v)
+		return
+	}
 	list := c.posts[tail]
 	if r.Method != http.MethodPost || len(list) == 0 {
 		http.NotFound(w, r)
 		return
-	}
-	if c.n == nil {
-		c.n = map[string]int{}
 	}
 	k := c.n[tail]
 	if k >= len(list) {
@@ -1230,6 +1317,9 @@ const (
 	oBack     = "Moving acme.shop.example.com back to ie."
 	oPutBack  = "Every box has put acme.shop.example.com back in ie. Run carlos move offline finish --host acme.shop.example.com to end the move."
 	oWaitBox  = "Waiting for ie-box in ie to confirm it has stopped acme.shop.example.com. acme.shop.example.com is offline."
+	// status's block (Task 6 of the run plan).
+	oMoveRow = "  move        " + tMoveID + ", ie to uk"
+	oBackRow = "  back        carlos move offline abort --host acme.shop.example.com"
 )
 
 func TestParseMoveArgsOffline(t *testing.T) {
@@ -1265,7 +1355,7 @@ func TestParseMoveArgsOffline(t *testing.T) {
 	if _, err := parseMoveArgs([]string{"offline", "cut", "--host", oHost}, &out); err == nil {
 		t.Fatal("an unknown offline verb parsed")
 	}
-	wantLines(t, out.String(), "carlos move offline needs stage, start, seal, flip, open, finish, abort or status.")
+	wantLines(t, out.String(), "carlos move offline needs run, stage, start, seal, flip, open, finish, abort or status.")
 	out.Reset()
 	_, _ = parseMoveArgs([]string{"offline", "start", "--host", oHost}, &out)
 	wantLines(t, out.String(), "carlos move needs --to <region>.")
@@ -1585,7 +1675,7 @@ func TestMoveOfflineStatus(t *testing.T) {
 		"reports": []frame{offReport("ie-box", "source", "stopped", true), offReport("ie-box", "sealer", "sealed", false)},
 	})}}
 	code, out := runOfflineAgainst(t, c, "status")
-	want := oStarting + "\n" + oCopied + "\n" +
+	want := "Copied\n" + oMoveRow + "\n  forward     carlos move offline flip --host acme.shop.example.com\n" +
 		"Item db is waiting.\nItem files is ok: 12 files.\n" +
 		"ie-box is stopped as the source.\nie-box is sealed as the sealer. Its report is not current.\n"
 	if code != 0 || out != want {
@@ -1596,16 +1686,17 @@ func TestMoveOfflineStatus(t *testing.T) {
 	}
 
 	// A failed item is the operator's: exit 4.
-	c = &fakeOfflineConsole{gets: []frame{offView("offline-landing", frame{"items": []frame{{"id": "db", "owner": "landing", "status": "failed", "detail": "digest differs"}}})}}
+	c = &fakeOfflineConsole{gets: []frame{offView("offline-landing", frame{"can_abort": true, "items": []frame{{"id": "db", "owner": "landing", "status": "failed", "detail": "digest differs"}}})}}
 	code, out = runOfflineAgainst(t, c, "status")
-	wantF := oStarting + "\nuk could not take acme.shop.example.com: digest differs. Run carlos move offline abort --host acme.shop.example.com to move it back.\nItem db is failed: digest differs.\n"
+	wantF := "Starting in uk\n" + oMoveRow + "\n" + oBackRow + "\nuk could not take acme.shop.example.com: digest differs. Run carlos move offline abort --host acme.shop.example.com to move it back.\nItem db is failed: digest differs.\n"
 	if code != 4 || out != wantF {
 		t.Fatalf("exit %d, output:\n%s\nwant 4:\n%s", code, out, wantF)
 	}
 
 	// Waiting states say the console's sentence.
 	c = &fakeOfflineConsole{gets: []frame{offView("offline-stopping", frame{"waiting": oWaitBox})}}
-	if code, out := runOfflineAgainst(t, c, "status"); code != 0 || out != oStarting+"\n"+oWaitBox+"\n" {
+	if code, out := runOfflineAgainst(t, c, "status"); code != 0 || out != "Stopping\n"+oMoveRow+"\n  waiting     "+oWaitBox+
+		"\n  forward     carlos move offline seal --host acme.shop.example.com, when ready\n" {
 		t.Fatalf("exit %d:\n%s", code, out)
 	}
 
@@ -1625,7 +1716,7 @@ func TestMoveOfflineWaitingAfterOpenAndAbort(t *testing.T) {
 	c := &fakeOfflineConsole{gets: []frame{offView("offline-finishing", frame{
 		"reports": []frame{offReport("ie-box", "source", "gone", true), offReport("ie-box", "sealer", "sealed", true)}})}}
 	code, out := runOfflineAgainst(t, c, "status")
-	want := oStarting + "\n" + oServed + "\nWaiting for ie-box to clean up acme.shop.example.com.\n" +
+	want := "Finishing\n" + oMoveRow + "\n  forward     carlos move offline finish --host acme.shop.example.com, when ready\n" +
 		"ie-box is gone as the source.\nie-box is sealed as the sealer.\n"
 	if code != 0 || out != want {
 		t.Fatalf("exit %d, output:\n%s\nwant:\n%s", code, out, want)
@@ -1664,8 +1755,9 @@ func TestMoveOfflineRidesOutARateLimit(t *testing.T) {
 	}
 }
 
-// The page's paragraph is the copy record's rows MV-O32 and MV-O33, word for
-// word, and its examples parse as the seven offline verbs.
+// The page's paragraphs are the copy record's rows OR50 (which replaced
+// MV-O32 when run came) and MV-O33, word for word, and its examples parse
+// as the offline verbs.
 func TestMoveDocsOfflineParagraph(t *testing.T) {
 	raw, err := os.ReadFile("docs/site/cli.md")
 	if err != nil {
@@ -1676,7 +1768,7 @@ func TestMoveDocsOfflineParagraph(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []string{"MV-O32", "MV-O33"} {
+	for _, id := range []string{"OR50", "MV-O33"} {
 		text := ""
 		for _, line := range strings.Split(string(rec), "\n") {
 			if cells := strings.Split(line, "|"); len(cells) >= 5 && strings.TrimSpace(cells[1]) == id {
@@ -1727,26 +1819,30 @@ func TestMoveOfflineStatusFailed(t *testing.T) {
 		state string
 		extra frame
 		say   string
+		first string
 	}{
 		{"failed seal, flag only", "offline-sealing", frame{"failed": true},
-			"The move could not finish a step: failed. Run carlos move offline status --host acme.shop.example.com for each item."},
+			"The move could not finish a step: failed. Run carlos move offline status --host acme.shop.example.com for each item.", "Copying"},
 		{"failed seal, sealer report", "offline-sealing", frame{"failed": true, "reports": []frame{sealerFailed}},
-			"The move could not finish a step: special file in the archive. Run carlos move offline status --host acme.shop.example.com for each item."},
+			"The move could not finish a step: special file in the archive. Run carlos move offline status --host acme.shop.example.com for each item.", "Copying"},
 		{"failed landing, target report", "offline-landed", frame{"failed": true, "reports": []frame{targetFailed}},
-			"uk could not take acme.shop.example.com: failed. Run carlos move offline abort --host acme.shop.example.com to move it back."},
+			"uk could not take acme.shop.example.com: failed. Run carlos move offline abort --host acme.shop.example.com to move it back.", "Copy failed"},
 		{"failed target before the flip", "offline-stopping", frame{"failed": true, "reports": []frame{targetFailed}},
-			"uk could not take acme.shop.example.com: failed. Run carlos move offline abort --host acme.shop.example.com to move it back."},
+			"uk could not take acme.shop.example.com: failed. Run carlos move offline abort --host acme.shop.example.com to move it back.", "Stopping"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			c.extra["can_abort"] = true
 			f := &fakeOfflineConsole{gets: []frame{offView(c.state, c.extra)}}
 			code, out := runOfflineAgainst(t, f, "status")
 			if code != 4 {
 				t.Errorf("exit %d, want 4:\n%s", code, out)
 			}
-			if !strings.HasPrefix(out, oStarting+"\n"+c.say+"\n") {
-				t.Errorf("output:\n%s\nwant the failure line after the headline: %s", out, c.say)
+			if !strings.HasPrefix(out, c.first+"\n"+oMoveRow+"\n") || !strings.Contains(out, "\n"+c.say+"\n") {
+				t.Errorf("output:\n%s\nwant the state, the block and the failure line: %s", out, c.say)
 			}
-			wantNoLine(t, out, "Copying")
+			// A failed seal is not said as progress, and abort is the
+			// way on: no command forward.
+			wantNoLine(t, out, oCopying, "  forward ")
 		})
 	}
 }
@@ -1790,8 +1886,9 @@ func TestMoveOfflineFailedReportAfterTheOpen(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			f := &fakeOfflineConsole{gets: []frame{offView(c.state, frame{"reports": []frame{c.rep}})}}
 			code, out := runOfflineAgainst(t, f, "status")
-			if code != 4 || !strings.HasPrefix(out, oStarting+"\n"+c.say+"\n") {
-				t.Errorf("status exit %d, output:\n%s\nwant 4 and %q after the headline", code, out, c.say)
+			if code != 4 || !strings.HasPrefix(out, map[string]string{"offline-open": "Open", "offline-finishing": "Finishing", "offline-reverting": "Moving back"}[c.state]+"\n"+oMoveRow+"\n") ||
+				!strings.Contains(out, "\n"+c.say+"\n") {
+				t.Errorf("status exit %d, output:\n%s\nwant 4, the state, the block and %q", code, out, c.say)
 			}
 			if c.state == "offline-open" {
 				f := &fakeOfflineConsole{
@@ -1881,12 +1978,14 @@ func TestMoveOfflineStage(t *testing.T) {
 func TestMoveOfflineStatusWhileStaging(t *testing.T) {
 	c := &fakeOfflineConsole{gets: []frame{stageView(200, 0, "", nil)}}
 	code, out := runOfflineAgainst(t, c, "status")
-	if want := oStaging + "\nWaiting for the first staging round of acme.shop.example.com.\n"; code != 0 || out != want {
+	if want := "Staging\n" + oMoveRow + "\n  forward     carlos move offline start --host acme.shop.example.com --to uk, when ready\n" + oBackRow +
+		"\nWaiting for the first staging round of acme.shop.example.com.\n"; code != 0 || out != want {
 		t.Fatalf("exit %d, output:\n%s\nwant 0:\n%s", code, out, want)
 	}
 	c = &fakeOfflineConsole{gets: []frame{stageView(200, 200, "staged", frame{"next": "start"})}}
 	code, out = runOfflineAgainst(t, c, "status")
-	want := oStaging + "\nStaged 305 of 305 objects for acme.shop.example.com in uk (1580.0 of 1580.0 MB) at 2026-10-21 09:00 UTC.\n" + oReady + "\n"
+	want := "Staging\n" + oMoveRow + "\n  forward     carlos move offline start --host acme.shop.example.com --to uk\n" + oBackRow +
+		"\nStaged 305 of 305 objects for acme.shop.example.com in uk (1580.0 of 1580.0 MB) at 2026-10-21 09:00 UTC.\n"
 	if code != 0 || out != want {
 		t.Fatalf("exit %d, output:\n%s\nwant 0:\n%s", code, out, want)
 	}
@@ -1923,12 +2022,13 @@ func TestMoveOfflineStatusAfterAStagedAbort(t *testing.T) {
 	c := &fakeOfflineConsole{gets: []frame{offView("offline-reverting", frame{"never_offline": true, "sealer": "", "items": items,
 		"reports": []frame{offReport("ie-box", "source", "reverted", true)}})}}
 	code, out := runOfflineAgainst(t, c, "status")
-	if want := nothing + "\n" + oUnstage + "\nie-box is reverted as the source.\n"; code != 0 || out != want {
+	if want := "Moving back\n" + oMoveRow + "\n  forward     carlos move offline finish --host acme.shop.example.com, when ready\n" +
+		nothing + "\nie-box is reverted as the source.\n"; code != 0 || out != want {
 		t.Fatalf("exit %d, output:\n%s\nwant 0:\n%s", code, out, want)
 	}
 	c = &fakeOfflineConsole{gets: []frame{offView("offline-reverting", frame{"never_offline": true, "sealer": "", "next": "finish", "items": items})}}
 	code, out = runOfflineAgainst(t, c, "status")
-	if want := nothing + "\n" + oUnstaged + "\n"; code != 0 || out != want {
+	if want := "Moving back\n" + oMoveRow + "\n  forward     carlos move offline finish --host acme.shop.example.com\n" + nothing + "\n"; code != 0 || out != want {
 		t.Fatalf("exit %d, output:\n%s\nwant 0:\n%s", code, out, want)
 	}
 	for _, line := range []string{oStarting, oBack, "Item "} {
@@ -1975,17 +2075,15 @@ func TestMoveLinesNameRegionsByLabel(t *testing.T) {
 func TestMoveOfflineLinesNameRegionsByLabel(t *testing.T) {
 	named := func(f frame) frame { f["from_name"], f["to_name"] = "Dublin (IE)", "London (UK)"; return f }
 	c := &fakeOfflineConsole{gets: []frame{named(offView("offline-sealed", frame{"next": "flip"}))}}
-	if code, out := runOfflineAgainst(t, c, "status"); code != 0 || out != "Moving "+oHost+" from Dublin (IE) to London (UK).\n"+
-		"Copied and checked. Run carlos move offline flip --host "+oHost+" to start it in London (UK).\n" {
+	if code, out := runOfflineAgainst(t, c, "status"); code != 0 || out != "Copied\n  move        "+tMoveID+", Dublin (IE) to London (UK)\n"+
+		"  forward     carlos move offline flip --host "+oHost+"\n" {
 		t.Fatalf("exit %d:\n%s", code, out)
 	}
 	// Staged, ready to start: the prose names the label, the command keeps
 	// the code an operator pastes.
 	c = &fakeOfflineConsole{gets: []frame{named(offView("offline-staging", frame{"next": "start"}))}}
 	_, out := runOfflineAgainst(t, c, "status")
-	wantLines(t, out,
-		"Staging "+oHost+" in London (UK). "+oHost+" keeps serving while the data is copied.",
-		oHost+" keeps serving. Run carlos move offline start --host "+oHost+" --to uk when you are ready to take it offline.")
+	wantLines(t, out, "Staging", "  forward     carlos move offline start --host "+oHost+" --to uk")
 	// No bare code in prose, in any state: once the labels, the box name
 	// and --to's value are taken out, no "ie" or "uk" is left.
 	bare := regexp.MustCompile(`\b(ie|uk)\b`)
@@ -2000,9 +2098,9 @@ func TestMoveOfflineLinesNameRegionsByLabel(t *testing.T) {
 			}
 		}
 	}
-	// An older console: today's bytes (TestMoveOfflineStatus's oStarting).
+	// An older console: the codes (TestMoveOfflineStatus's oMoveRow).
 	c = &fakeOfflineConsole{gets: []frame{offView("offline-sealed", frame{"next": "flip"})}}
-	if _, out := runOfflineAgainst(t, c, "status"); !strings.HasPrefix(out, oStarting+"\n"+oCopied+"\n") {
+	if _, out := runOfflineAgainst(t, c, "status"); !strings.HasPrefix(out, "Copied\n"+oMoveRow+"\n") {
 		t.Fatalf("older console:\n%s", out)
 	}
 }

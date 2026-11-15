@@ -166,6 +166,7 @@ move offline abort	customer	-	-	-	-	-
 move offline finish	customer	-	-	-	-	-
 move offline flip	customer	-	-	-	-	-
 move offline open	customer	-	-	-	-	-
+move offline run	customer	-	-	-	-	-
 move offline seal	customer	-	-	-	-	-
 move offline stage	customer	-	-	-	-	-
 move offline start	customer	-	-	-	-	-

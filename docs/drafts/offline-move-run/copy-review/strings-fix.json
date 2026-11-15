@@ -1,0 +1,66 @@
+[
+  {
+    "id": "OR70",
+    "section": "Ctrl-C",
+    "label": "Ctrl-C before anything was sent",
+    "text": "Stopped. Nothing was sent.",
+    "context": "carlos move offline run, a Ctrl-C before run has sent anything: during its first status read, or while a rate limit holds up its first stage (no door took it). No move was staged. Exit 4. Astra branch review round 1, finding 2.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR71",
+    "section": "run stops",
+    "label": "No status for a while",
+    "text": "No status from the console for %s. run keeps asking. To see where the move is, run:",
+    "context": "carlos move offline run, once the move is under way: the status reads have failed in a way that may pass (no answer, a 5xx, the rate limit) for 2 minutes. Said once per outage; the next line is the status command (carlos move offline status --host <host>). %s is '2 min'. run sends nothing while it has no status, and goes on when the console answers. A refusal that will not pass (401, 403, 404) ends run instead, with exit 1: the console's own sentence, then OR29 and the status command. Astra branch review round 1, finding 6.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR72",
+    "section": "run lines",
+    "label": "A step failed (run moves it back)",
+    "text": "The move could not finish a step: %s.",
+    "context": "carlos move offline run, before open, when the sealer (stop or copy) reports a failure. %s is the box's own reason. The next line is '<time>  abort    Moving it back to <from>.' (OR22), and run aborts by itself. MV-O9's opening words without its tail ('Run carlos move offline status ... for each item'), which read as if the operator had to act. A target's failure says the approved M-C8 instead ('<to> could not start <host>: <reason>. Moving it back to <from>.'). Astra branch review round 1, finding 7.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR73",
+    "section": "run lines",
+    "label": "A staging round failed (run abandons the stage)",
+    "text": "The last staging round failed: %s. %s keeps serving and nothing went offline.",
+    "context": "carlos move offline run, on the 'abort' step line, when a staging round reports a failure: run abandons the stage by itself (abort, then finish; exit 3). %s the stager box's own reason, %s the host. MV-O185's opening words without its advice to stage again, with OR23's ending. Replaces OR22 here: the instance never left, so nothing moves back. Astra branch review round 1, finding 7.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR74",
+    "section": "status",
+    "label": "State: landed, still being checked",
+    "text": "Checking the copy",
+    "context": "First line of carlos move offline status for a landed move whose open the console has not cleared yet (no 'next', nothing failed): the target is still reporting, or a check is stale. OR35 ('Ready to open') is now only for a landed move whose next step is open. Astra branch review round 1, finding 8.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR75",
+    "section": "status",
+    "label": "State: landed, a box failed",
+    "text": "Copy failed",
+    "context": "First line of carlos move offline status for a landed move a box reports failed (the landing's checks did not pass). The failure sentence and the abort command follow under the block. Astra branch review round 1, finding 8.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR76",
+    "section": "run lines",
+    "label": "Staging gave up for other reasons",
+    "text": "Stopped staging after %d tries without starting a round. %s keeps serving and nothing went offline.",
+    "context": "carlos move offline run, step column 'limit'. %d is 10, %s the host. Said when run has asked for 10 more staging rounds for reasons other than a round over 1 MB: each small round went stale before start could be sent, or the console refused the request or it wrote nothing. run then abandons the stage (abort, then finish; exit 3). OR23 stays for five rounds that each copied over 1 MB, which are now the only ones it counts. Astra branch review round 1, finding 9. Luna changed the wording on review (was: 'tries that left no round ready to start').",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR77",
+    "section": "CLI page",
+    "label": "Exit 5",
+    "text": "refused before anything was written: by the console, at the first status read or the first stage (`--resume` included), or by `carlos` itself (run as root, or with no console)",
+    "context": "docs/site/cli.md, under ### carlos move, the offline-moves part. Exit table, row `5`. Replaces OR61 ('the console refused the first stage, and nothing was written'), which named only one of the ways run exits 5: the console also answers the first status read with a refusal (a 4xx, --resume included), and carlos refuses by itself when run as root or with no console. Approving OR77 withdraws OR61. Astra branch review round 1, finding 10.",
+    "status": "approved (Luna, by Paul's delegation)"
+  }
+]

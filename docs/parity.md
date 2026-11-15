@@ -161,7 +161,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | steering | gap | `steering` |  | [wp-instances](#wp-instances) |  |
 | routes | partial | `routes` | `GET /a/{sqid}/apps/{app}/instances`<br>`GET /a/{sqid}/apps/{app}/settings/{section}` |  | The console shows host and channel but no environment or replication column. |
 | restart | partial | `restart` | `POST /a/{sqid}/apps/{app}/restart`<br>`POST /a/{sqid}/apps/{app}/instances/{host}/restart` |  | The console has no environment scope and no dry-run list. |
-| move | gap | `move`<br>`move status`<br>`move cut`<br>`move abort`<br>`move resolve [--retry]`<br>`move offline stage`<br>`move offline start`<br>`move offline seal`<br>`move offline flip`<br>`move offline open`<br>`move offline finish`<br>`move offline abort`<br>`move offline status` |  | [wp-instances](#wp-instances) | Region moves; the instance page shows only that a move is running. |
+| move | gap | `move`<br>`move status`<br>`move cut`<br>`move abort`<br>`move resolve [--retry]`<br>`move offline stage`<br>`move offline start`<br>`move offline seal`<br>`move offline flip`<br>`move offline open`<br>`move offline finish`<br>`move offline abort`<br>`move offline status`<br>`move offline run` |  | [wp-instances](#wp-instances) | Region moves; the instance page shows only that a move is running. |
 
 ## observe
 
@@ -269,7 +269,7 @@ Discussion #734.
 - `instances-set-assets` (instances), CLI has `instances set-assets`
 - `instances-set-pages` (instances), CLI has `instances set-pages`
 - `steering` (instances), CLI has `steering`
-- `move` (instances), CLI has `move`, `move status`, `move cut`, `move abort`, `move resolve [--retry]`, `move offline stage`, `move offline start`, `move offline seal`, `move offline flip`, `move offline open`, `move offline finish`, `move offline abort`, `move offline status`
+- `move` (instances), CLI has `move`, `move status`, `move cut`, `move abort`, `move resolve [--retry]`, `move offline stage`, `move offline start`, `move offline seal`, `move offline flip`, `move offline open`, `move offline finish`, `move offline abort`, `move offline status`, `move offline run`
 
 <a id="wp-settings"></a>
 

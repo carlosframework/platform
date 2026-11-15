@@ -13,6 +13,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -36,6 +38,7 @@ import (
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/lease/leasetest"
 	"github.com/carlosframework/platform/internal/moves"
+	"github.com/carlosframework/platform/internal/moves/offlinerun"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -199,10 +202,13 @@ type e2eView struct {
 type e2eWorld struct {
 	*landWorld
 	t     *testing.T
+	srv   *console.Server
 	rs    *recordingStore
 	base  string // the doors' base URL
 	token string
-	ieEB  *activator.ExecBackend // ie-box's real lease take and restore
+	// mint is one more CLI token for the operator, as another login.
+	mint func() string
+	ieEB *activator.ExecBackend // ie-box's real lease take and restore
 
 	id        string
 	recBefore map[string]any
@@ -353,7 +359,23 @@ func newE2EWorld(t *testing.T, opts landOpts) *e2eWorld {
 	lw.bundle(landStore)
 	lw.ukEB = &activator.ExecBackend{ServedPools: testSharedPoolEvidence, DataDir: lw.uk.dd, OptDir: lw.uk.opt, Region: "uk"}
 	lw.arm(lw.uk)
-	w := &e2eWorld{landWorld: lw, t: t, rs: rs, base: ts.URL + "/api/cli/apps/" + wd.acct + "/app/instances/" + offHost + "/move/offline", token: token}
+	w := &e2eWorld{landWorld: lw, t: t, srv: srv, rs: rs, base: ts.URL + "/api/cli/apps/" + wd.acct + "/app/instances/" + offHost + "/move/offline", token: token}
+	w.mint = func() string {
+		t.Helper()
+		at := time.Now()
+		userCode, deviceCode, err := cst.NewCLIAuth("ops@laptop", "127.0.0.1", at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cst.ApproveCLIAuth(userCode, e2eAddr, at); err != nil {
+			t.Fatal(err)
+		}
+		_, token, _, err := cst.PollCLIAuth(deviceCode, at)
+		if err != nil || token == "" {
+			t.Fatalf("no CLI token: %v", err)
+		}
+		return token
+	}
 	if opts.poolBox {
 		w.pool = sw.box("uk-pool", "uk", map[string]string{"CARLOS_HIBERNATE_BUCKET": sealUK, "CARLOS_SECRETS_KEY": keyB64,
 			"CARLOS_HIBERNATE_REGION": sealUKRegion, "CARLOS_RELEASE_PUBKEY": pubB64, "CARLOS_POOLS": "cohort1"})
@@ -546,11 +568,17 @@ func (w *e2eWorld) door(verb, body string) (int, string) {
 
 func (w *e2eWorld) do(method, u, body string) (int, string) {
 	w.t.Helper()
+	return w.doAs(w.token, method, u, body)
+}
+
+// doAs is do with the CLI token given.
+func (w *e2eWorld) doAs(token, method, u, body string) (int, string) {
+	w.t.Helper()
 	req, err := http.NewRequest(method, u, strings.NewReader(body))
 	if err != nil {
 		w.t.Fatal(err)
 	}
-	req.Header.Set("Authorization", "Bearer "+w.token)
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -1924,4 +1952,1112 @@ func offlineArmedReleaser(t *testing.T) {
 	if lexists(marker) {
 		t.Fatal("a release that changed nothing touched the marker")
 	}
+}
+
+// ---- carlos move offline run over the two boxes (plan 2026-11-15-offline-move-run, Task 7) ----
+
+// e2eRunPost is one POST a run or a hand made, with the record either side
+// of it.
+type e2eRunPost struct {
+	hand          bool
+	pending       bool // a Ctrl-C was pending as the run dispatched it
+	afterAbort    bool // the run had taken a pre-open Ctrl-C (InterruptAbort) before it
+	verb, id      string
+	code          int
+	lost          bool // the reply was lost after the door answered
+	limited       bool // the rate limit answered it: it reached no door
+	stale         bool // the run had made no status read since its last POST
+	before, after e2eRecSnap
+}
+
+// e2eRecSnap is the part of the record a POST is judged by.
+type e2eRecSnap struct {
+	id, state string
+	opened    bool
+	raw       string // the record's bytes: a write changes them
+	last      *provision.MoveOutcome
+}
+
+func (s e2eRecSnap) String() string { return s.id + "@" + s.state }
+
+func (w *e2eWorld) snap() e2eRecSnap {
+	w.t.Helper()
+	rec := w.wd.record()
+	s := e2eRecSnap{state: "none", raw: string(w.recordRaw()), last: rec.LastMove}
+	if rec.Move != nil {
+		s.id, s.state, s.opened = rec.Move.ID, rec.Move.State, rec.Move.OpenedAt != nil
+	}
+	return s
+}
+
+// e2eRunDoors is the run's offlinerun.Transport over the console's real
+// HTTP doors: the production doors (offlinerun.HTTPDoors) and their status
+// classifier run over it, as they do over the CLI's wire, so what the run
+// sends, how it reads an answer and what a status failure means are the
+// production code's, not a model's. Each call is one request. The faults
+// are the wire's: lose throws a reply away after the door answered it (the
+// write, if any, has committed); limit answers a POST 429 before any door;
+// statusFault answers a status read itself. Every POST is kept with the
+// record either side of it.
+type e2eRunDoors struct {
+	w        *e2eWorld
+	tokens   map[bool]*e2eToken // the run's and the hand's
+	posts    []e2eRunPost
+	lose     func(verb string) bool
+	limit    func(verb string) bool
+	accepted func(verb string) // called after a POST the door accepted
+	// beforeRunPost, when set, runs as the run is about to send verb:
+	// after its status read, before its POST (a second operator's hand in
+	// between, Astra branch round 1, finding 1).
+	beforeRunPost func(verb string)
+	// ints is the run's Ctrl-Cs, aborted that it has taken a pre-open
+	// one: each run POST is kept with both as it was dispatched.
+	ints    *offlinerun.Interrupts
+	aborted bool
+	// onStatus, when set, runs inside each status read. A Ctrl-C it
+	// presses ends the read, as it ends the CLI's: unanswered, unless
+	// deliver says the answer got through first.
+	onStatus func()
+	deliver  func() bool
+	// onLimit, when set, runs as the rate limit answers a POST.
+	onLimit func()
+	// statusFault, when set, may answer a status read itself.
+	statusFault func() (offlinerun.Exchange, bool)
+	// reads counts the run's status reads; sent every request it made.
+	// lastView is the latest status view the run was answered with, and
+	// mine the move its create-only stage made.
+	reads, sent int
+	lastView    offlinerun.View
+	mine        string
+	// fresh: the run has read status since its last POST. The loop does
+	// at most one thing a read, so a POST with no read before it was not
+	// decided by the loop: a door sent it again by itself.
+	fresh bool
+}
+
+// e2eToken is a CLI login's token and the requests it has made. The
+// console allows a token 60 instance requests a minute; the run makes at
+// most two a tick, 2 s apart (one status read, one POST), but the test's
+// ticks take no wall time, so a token is swapped for a fresh login's every
+// 50 requests, as the minute passing would.
+type e2eToken struct {
+	token string
+	n     int
+}
+
+func (d *e2eRunDoors) do(hand bool, method, u, body string) (int, string) {
+	d.w.t.Helper()
+	if d.tokens == nil {
+		d.tokens = map[bool]*e2eToken{}
+	}
+	tk := d.tokens[hand]
+	if tk == nil || tk.n >= 50 {
+		tk = &e2eToken{token: d.w.mint()}
+		d.tokens[hand] = tk
+	}
+	tk.n++
+	return d.w.doAs(tk.token, method, u, body)
+}
+
+// Do is one request of the run's (offlinerun.Transport).
+func (d *e2eRunDoors) Do(ctx context.Context, method, tail string, body any) offlinerun.Exchange {
+	d.sent++
+	if method == http.MethodGet {
+		d.reads++
+		d.fresh = true
+		if d.statusFault != nil {
+			if x, ok := d.statusFault(); ok {
+				return x
+			}
+		}
+		code, out := d.do(false, http.MethodGet, d.w.base, "")
+		if d.onStatus != nil {
+			d.onStatus()
+		}
+		if ctx.Err() != nil && (d.deliver == nil || !d.deliver()) {
+			return offlinerun.Exchange{} // the Ctrl-C ended the read
+		}
+		if code == http.StatusOK {
+			var v offlinerun.View
+			if json.Unmarshal([]byte(out), &v) == nil {
+				d.lastView = v
+			}
+		}
+		return offlinerun.Exchange{Status: code, Body: []byte(out)}
+	}
+	verb := strings.TrimPrefix(tail, "/")
+	if tail == "" {
+		verb = offlinerun.VerbStart
+	}
+	sent, _ := body.(map[string]any)
+	id, _ := sent["id"].(string)
+	pending, aborted, stale := d.ints.Pending(), d.aborted, !d.fresh
+	d.fresh = false
+	if d.beforeRunPost != nil && verb != "nudge" {
+		d.beforeRunPost(verb)
+	}
+	if d.limit != nil && d.limit(verb) {
+		// The rate limit answers before any door: nothing is asked of it.
+		snap := d.w.snap()
+		d.posts = append(d.posts, e2eRunPost{verb: verb, id: id, code: http.StatusTooManyRequests, limited: true,
+			pending: pending, afterAbort: aborted, stale: stale, before: snap, after: snap})
+		if d.onLimit != nil {
+			d.onLimit()
+		}
+		return offlinerun.Exchange{Status: http.StatusTooManyRequests}
+	}
+	raw, _ := json.Marshal(body)
+	code, out := d.send(false, verb, id, d.w.base+tail, string(raw))
+	last := &d.posts[len(d.posts)-1]
+	last.pending, last.afterAbort, last.stale = pending, aborted, stale
+	if d.mine == "" && verb == offlinerun.VerbStage && id == "" && code == http.StatusAccepted {
+		d.mine = last.after.id
+	}
+	if last.lost {
+		return offlinerun.Exchange{}
+	}
+	return offlinerun.Exchange{Status: code, Body: []byte(out)}
+}
+
+// post sends one door by a second operator's hand: no id and no "new", as
+// the hand verbs send it.
+func (d *e2eRunDoors) post(hand bool, verb, id string) (int, string) {
+	body := map[string]any{}
+	if id != "" {
+		body["id"] = id
+	}
+	if verb == offlinerun.VerbStage || verb == offlinerun.VerbStart {
+		body["region"] = "uk"
+	}
+	raw, _ := json.Marshal(body)
+	u := d.w.base
+	if verb != offlinerun.VerbStart {
+		u += "/" + verb
+	}
+	return d.send(hand, verb, id, u, string(raw))
+}
+
+// send is one POST to the console, kept with the record either side.
+func (d *e2eRunDoors) send(hand bool, verb, id, u, raw string) (int, string) {
+	p := e2eRunPost{hand: hand, verb: verb, id: id, before: d.w.snap()}
+	code, out := d.do(hand, http.MethodPost, u, raw)
+	p.code, p.after = code, d.w.snap()
+	p.lost = !hand && d.lose != nil && d.lose(verb)
+	d.posts = append(d.posts, p)
+	if p.code >= 200 && p.code <= 299 && d.accepted != nil {
+		d.accepted(verb)
+	}
+	return code, out
+}
+
+// e2ePressWatch is the simulation's Watcher: it may press Ctrl-C while it
+// "writes" (Saw, Acting), and keeps every Ctrl-C the run took.
+type e2ePressWatch struct {
+	press  func()
+	doors  *e2eRunDoors
+	kinds  []offlinerun.Interrupt
+	takes  int
+	pressN *int
+	// unread counts the status reads that got no view; bad keeps each
+	// abort the run promised (InterruptAbort) with the view it had read
+	// last not its own move in a state abort applies to (invariant C).
+	unread int
+	bad    []string
+}
+
+func (w *e2ePressWatch) Unread(bool, time.Duration) { w.unread++ }
+
+func (w *e2ePressWatch) Saw(offlinerun.View)                         { w.press() }
+func (w *e2ePressWatch) Acting(offlinerun.Action, offlinerun.Memory) { w.press() }
+func (w *e2ePressWatch) Withdrawn(offlinerun.Action)                 {}
+func (w *e2ePressWatch) Acted(offlinerun.Action, offlinerun.Result, offlinerun.Memory) {
+}
+func (w *e2ePressWatch) Interrupted(i offlinerun.Interrupt, _ offlinerun.Memory) {
+	w.kinds = append(w.kinds, i)
+	if i == offlinerun.InterruptAbort {
+		w.doors.aborted = true
+		switch v := w.doors.lastView; {
+		case v.ID == "" || v.ID != w.doors.mine:
+			w.bad = append(w.bad, fmt.Sprintf("promised an abort on a view of %q in %s; the run's move is %q", v.ID, v.State, w.doors.mine))
+		case v.State == provision.OfflineOpen || v.State == provision.OfflineFinishing || v.State == "none":
+			w.bad = append(w.bad, "promised an abort on a view in "+v.State)
+		}
+	}
+}
+
+// runVerbs lists the run's POSTs that reached a door, as "<verb>" in order.
+func (d *e2eRunDoors) runVerbs() []string {
+	var out []string
+	for _, p := range d.posts {
+		if !p.hand && !p.limited {
+			out = append(out, p.verb)
+		}
+	}
+	return out
+}
+
+// e2eQuiet is a Watcher that watches nothing.
+type e2eQuiet struct{}
+
+func (e2eQuiet) Saw(offlinerun.View)                                           {}
+func (e2eQuiet) Acting(offlinerun.Action, offlinerun.Memory)                   {}
+func (e2eQuiet) Withdrawn(offlinerun.Action)                                   {}
+func (e2eQuiet) Acted(offlinerun.Action, offlinerun.Result, offlinerun.Memory) {}
+func (e2eQuiet) Interrupted(offlinerun.Interrupt, offlinerun.Memory)           {}
+func (e2eQuiet) Unread(bool, time.Duration)                                    {}
+
+// e2eSerialOnly is the boxes woken by the serial and by nothing else: each
+// box's fastTick (the real serial rule) with the agent's pass set behind
+// it, as e2eLoops; no re-assert loop and no timed pass. deaf, when set, is
+// asked before each pass the serial earned: true and the box misses that
+// wake (fastTick has taken the serial; the pass does not run), as a box
+// whose read of the bump was lost.
+type e2eSerialOnly struct {
+	w        *e2eWorld
+	fast     map[*offBox]*fastDeps
+	clock    func() time.Time // the boxes' clock, which their reports are written by
+	tickAt   time.Time
+	deaf     func(b *offBox) bool
+	passes   int
+	missed   int
+	rendered string // the move whose source config was rendered
+}
+
+func (w *e2eWorld) serialOnly(deaf func(b *offBox) bool, clock func() time.Time) *e2eSerialOnly {
+	s := &e2eSerialOnly{w: w, fast: map[*offBox]*fastDeps{}, clock: clock, tickAt: clock(), deaf: deaf}
+	for _, b := range w.boxes() {
+		s.fast[b] = &fastDeps{reg: restartTestRegistry(w.t), store: w.rs, fullPass: func(context.Context) {
+			if s.deaf != nil && s.deaf(b) {
+				s.missed++
+				return
+			}
+			s.passes++
+			w.tickAt(b, s.clock())
+		}}
+	}
+	s.round() // the boot read seeds each box's serial
+	return s
+}
+
+// round is one fastTick on each box, past the clamp; it reports whether a
+// box took a serial move (ran its pass or missed it).
+func (s *e2eSerialOnly) round() bool {
+	before := s.passes + s.missed
+	s.tickAt = s.tickAt.Add(fastFullClamp + time.Second)
+	for _, b := range s.w.boxes() {
+		fastTick(context.Background(), s.fast[b], s.tickAt)
+	}
+	return s.passes+s.missed > before
+}
+
+// settle runs rounds until no box takes a serial move (a pass can bump the
+// serial again), then renders the source's config once its row is held for
+// a move, standing in for config sync's render at rest as begin does.
+func (s *e2eSerialOnly) settle() {
+	t := s.w.t
+	t.Helper()
+	for rounds := 0; s.round(); rounds++ {
+		if rounds > 6 {
+			t.Fatal("the serial kept moving after six rounds of passes")
+		}
+	}
+	rec := s.w.wd.record()
+	if mv := rec.Move; mv != nil && mv.ID != s.rendered && mv.State == provision.OfflineStopping {
+		if rt := s.w.ie.row(offHost); rt != nil && rt.HoldOp == mv.ID {
+			s.w.id, s.rendered = mv.ID, mv.ID
+			s.w.renderSourceConfig()
+		}
+	}
+}
+
+// e2eRun drives one offlinerun.Runner over the world: the production loop
+// (Runner.Run) over the production doors (offlinerun.HTTPDoors) over the
+// console's real handlers. The world's time is the loop's waits: each one
+// moves the virtual clock on by what the loop asked for (a poll's 2 s, or
+// the back-off after a rate limit), wakes the boxes by the serial only,
+// and runs between (a second operator, say). It answers how the run ended;
+// err is the loop's own error, when its first status reads never answered.
+type e2eRun struct {
+	w       *e2eWorld
+	doors   *e2eRunDoors
+	boxes   *e2eSerialOnly
+	policy  offlinerun.Policy
+	now     time.Duration
+	between func()
+	ticks   int
+	err     error
+	// ints and watch, when set, are the run's Ctrl-Cs and its Watcher
+	// (e2eQuiet when nil).
+	ints  *offlinerun.Interrupts
+	watch offlinerun.Watcher
+}
+
+func (r *e2eRun) probe(context.Context) int {
+	// The edge serves the target from its registry: a ready row, not held.
+	if rt := r.w.uk.row(offHost); rt != nil && rt.Status == "ready" && rt.HoldOp == "" {
+		return http.StatusOK
+	}
+	return http.StatusServiceUnavailable
+}
+
+func (r *e2eRun) run(maxTicks int) offlinerun.Done {
+	t := r.w.t
+	t.Helper()
+	var watch offlinerun.Watcher = e2eQuiet{}
+	if r.watch != nil {
+		watch = r.watch
+	}
+	doors := &offlinerun.HTTPDoors{Wire: r.doors, Region: "uk", Interrupts: r.ints}
+	runner := &offlinerun.Runner{Doors: doors, Probe: r.probe, Policy: r.policy,
+		Clock: func() time.Duration { return r.now }, Poll: offlinerun.DefaultPoll, Watch: watch, Interrupts: r.ints}
+	runner.After = func(d time.Duration) <-chan time.Time {
+		if r.ticks++; r.ticks > maxTicks {
+			t.Fatalf("the run did not end in %d ticks; the record is %s; POSTs %v", maxTicks, r.w.snap(), r.doors.runVerbs())
+		}
+		r.now += d
+		r.boxes.settle()
+		if r.between != nil {
+			r.between()
+			r.boxes.settle()
+		}
+		fired := make(chan time.Time, 1)
+		fired <- time.Time{}
+		return fired
+	}
+	done, _, err := runner.Run(context.Background(), offlinerun.NewMemory(""))
+	r.err = err
+	return done
+}
+
+// newRun is a run over w, before anything is posted: the source's timers
+// are kept for requireTarget.
+func (w *e2eWorld) newRun(deaf func(b *offBox) bool) *e2eRun {
+	w.t.Helper()
+	timers, err := w.ie.reg.TimersFor(offHost)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	w.srcTimers = map[string]registry.Timer{}
+	for _, tm := range timers {
+		w.srcTimers[tm.Name] = tm
+	}
+	// One clock for the run, the boxes' reports and the doors' judgement
+	// of their freshness: the run's virtual time from now. Without it the
+	// boxes wrote reports on the wall clock while the run's budgets ran on
+	// its own, and a seed's outcome could hang on how fast the machine was
+	// (Astra branch round 1, finding 10).
+	r := &e2eRun{w: w, doors: &e2eRunDoors{w: w}, policy: offlinerun.DefaultPolicy()}
+	base := time.Now()
+	clock := func() time.Time { return base.Add(r.now) }
+	w.srv.UseOfflineClockForTest(clock)
+	r.boxes = w.serialOnly(deaf, clock)
+	return r
+}
+
+// e2eRunHappy is the run's POSTs on a move nothing goes wrong with. The
+// nudge between the two finishes is not a fault: on the first finish's bump
+// the source's pass reconciles before its moves pass reads the record at
+// offline-finishing, so its row is still there and it reports gone only on
+// its next pass (offlineSourceGone), which only the nudge's bump starts.
+const e2eRunHappy = "stage,start,seal,flip,open,finish,nudge,finish"
+
+// TestOfflineMoveRunE2E is the two-box witness for carlos move offline
+// run's loop: offlinerun.Runner's Run over its production doors
+// (offlinerun.HTTPDoors), over the console's real handlers, and both boxes'
+// production passes woken only by the serial (the
+// doors' bumps and the boxes' own), nothing else. The move goes from
+// nothing through a stage round to done and the target holds the source's
+// instance. Then a box that misses one wake: the move stands still until
+// the run's nudge, whose bump alone gets it going, at every step a box
+// does. Without the nudge the same miss stalls the stop until its budget
+// aborts the move.
+func TestOfflineMoveRunE2E(t *testing.T) {
+	t.Run("done by the loop, woken by the serial", func(t *testing.T) {
+		w := newE2EWorld(t, landOpts{})
+		r := w.newRun(nil)
+		done := r.run(200)
+		if done.Exit != offlinerun.ExitDone || done.Reason != offlinerun.ReasonDone {
+			t.Fatalf("the run ended %+v; POSTs %v", done, r.doors.runVerbs())
+		}
+		if got := strings.Join(r.doors.runVerbs(), ","); got != e2eRunHappy {
+			t.Fatalf("POSTs %s, want %s", got, e2eRunHappy)
+		}
+		rec := w.wd.record()
+		if rec.Move != nil || rec.LastMove == nil || rec.LastMove.Outcome != "done" || rec.LastMove.ID != w.id || rec.Region != "uk" {
+			t.Fatalf("after the run: region %q, move %+v, last %+v", rec.Region, rec.Move, rec.LastMove)
+		}
+		for _, p := range r.doors.posts[1:] {
+			if p.id != w.id {
+				t.Fatalf("%s named %q, the move is %s", p.verb, p.id, w.id)
+			}
+		}
+		if r.boxes.passes == 0 || r.boxes.missed != 0 {
+			t.Fatalf("passes %d, missed %d", r.boxes.passes, r.boxes.missed)
+		}
+		w.requireTarget()
+		w.requireTombstoneLifted()
+		if rt := w.ie.row(offHost); rt != nil {
+			t.Fatalf("ie-box still has a row after finish: %+v", rt)
+		}
+		t.Logf("%d ticks, %d serial passes", r.ticks, r.boxes.passes)
+	})
+	// The box that acts on each accepted door's bump, made to miss it.
+	for _, c := range []struct {
+		verb, box string
+	}{
+		{offlinerun.VerbStage, "ie-box"},  // the stager's round
+		{offlinerun.VerbStart, "ie-box"},  // the source's stop
+		{offlinerun.VerbSeal, "ie-box"},   // the sealer
+		{offlinerun.VerbFlip, "uk-box"},   // the target's landing
+		{offlinerun.VerbOpen, "uk-box"},   // the target's open
+		{offlinerun.VerbFinish, "ie-box"}, // the source's park ends (the first finish)
+	} {
+		t.Run(c.box+" misses the "+c.verb+" bump, the nudge wakes it", func(t *testing.T) {
+			w := newE2EWorld(t, landOpts{})
+			armed := false
+			r := w.newRun(func(b *offBox) bool {
+				if armed && b.name == c.box {
+					armed = false
+					return true
+				}
+				return false
+			})
+			once := false
+			r.doors.accepted = func(verb string) {
+				if verb == c.verb && !once {
+					armed, once = true, true
+				}
+			}
+			done := r.run(300)
+			if done.Exit != offlinerun.ExitDone {
+				t.Fatalf("the run ended %+v; POSTs %v", done, r.doors.runVerbs())
+			}
+			if r.boxes.missed != 1 {
+				t.Fatalf("%s missed %d wakes, want 1", c.box, r.boxes.missed)
+			}
+			// Between the missed wake and the nudge the record stood still:
+			// every POST is the run's own, and the first after the missed
+			// door is the nudge, with the record as the door left it.
+			var door e2eRunPost
+			var after []e2eRunPost
+			for i, p := range r.doors.posts {
+				if p.verb == c.verb && p.code == http.StatusAccepted {
+					door, after = p, r.doors.posts[i+1:]
+					break
+				}
+			}
+			if len(after) == 0 || after[0].verb != "nudge" {
+				t.Fatalf("after %s the run posted %v, want a nudge first", c.verb, r.doors.runVerbs())
+			}
+			if after[0].before.raw != door.after.raw {
+				t.Fatalf("the record moved between %s and the nudge: %s, then %s", c.verb, door.after, after[0].before)
+			}
+			if after[0].before.raw != after[0].after.raw {
+				t.Fatal("the nudge wrote the record")
+			}
+			got := strings.Join(r.doors.runVerbs(), ",")
+			want := strings.Replace(e2eRunHappy, c.verb, c.verb+",nudge", 1)
+			if got != want {
+				t.Fatalf("POSTs %s, want %s", got, want)
+			}
+			w.requireTarget()
+		})
+	}
+	// A second operator takes the host over between the run's stage and its
+	// next read: aborts the run's move, finishes it once the boxes have
+	// reverted, and stages their own. The run is bound to the move its
+	// stage made, so it stops and sends nothing for theirs.
+	t.Run("a second operator takes the host over before the run's first read", func(t *testing.T) {
+		w := newE2EWorld(t, landOpts{})
+		r := w.newRun(nil)
+		taken := false
+		r.between = func() {
+			if taken {
+				return
+			}
+			taken = true
+			for _, verb := range []string{offlinerun.VerbAbort, offlinerun.VerbFinish, offlinerun.VerbStage} {
+				if code, out := r.doors.post(true, verb, ""); code != http.StatusAccepted {
+					t.Fatalf("hand %s = %d %s", verb, code, out)
+				}
+				r.boxes.settle()
+			}
+		}
+		done := r.run(50)
+		if done.Exit != offlinerun.ExitStopped || done.Reason != offlinerun.ReasonOtherMove {
+			t.Fatalf("the run ended %+v; POSTs %v", done, r.doors.runVerbs())
+		}
+		if got := strings.Join(r.doors.runVerbs(), ","); got != "stage" {
+			t.Fatalf("the run posted %s", got)
+		}
+		mine, theirs := r.doors.posts[0].after.id, w.snap().id
+		if mine == "" || theirs == "" || mine == theirs {
+			t.Fatalf("the run's move %q, the record's %q", mine, theirs)
+		}
+	})
+	// A second operator stages between the run's first status read and its
+	// stage. The run's stage is create-only: the door refuses it, their
+	// move is left exactly as they wrote it, and the run ends with exit 5
+	// having sent nothing else.
+	t.Run("a second operator stages between the run's read and its stage", func(t *testing.T) {
+		w := newE2EWorld(t, landOpts{})
+		r := w.newRun(nil)
+		r.doors.beforeRunPost = func(verb string) {
+			if verb == offlinerun.VerbStage && w.snap().id == "" {
+				if code, out := r.doors.post(true, offlinerun.VerbStage, ""); code != http.StatusAccepted {
+					t.Fatalf("hand stage = %d %s", code, out)
+				}
+			}
+		}
+		done := r.run(20)
+		if done.Exit != offlinerun.ExitRefused {
+			t.Fatalf("the run ended %+v; POSTs %v", done, r.doors.runVerbs())
+		}
+		if got := strings.Join(r.doors.runVerbs(), ","); got != "stage" {
+			t.Fatalf("the run posted %s", got)
+		}
+		hand, mine := r.doors.posts[0], r.doors.posts[1]
+		if !hand.hand || mine.hand || mine.code != http.StatusConflict {
+			t.Fatalf("POSTs %+v", r.doors.posts)
+		}
+		if mine.before.raw != mine.after.raw || mine.after.id != hand.after.id {
+			t.Fatalf("the run's refused stage changed their move: %s -> %s", mine.before, mine.after)
+		}
+	})
+	// The run's first stage commits and its reply is lost. The next read
+	// shows a move the run cannot prove is its own: it stops with exit 4
+	// and sends nothing more, for the operator to resume by id.
+	t.Run("the run's first stage reply is lost", func(t *testing.T) {
+		w := newE2EWorld(t, landOpts{})
+		r := w.newRun(nil)
+		lost := false
+		r.doors.lose = func(verb string) bool {
+			if verb == offlinerun.VerbStage && !lost {
+				lost = true
+				return true
+			}
+			return false
+		}
+		done := r.run(20)
+		if done.Exit != offlinerun.ExitStopped || done.Reason != offlinerun.ReasonStageUncertain {
+			t.Fatalf("the run ended %+v; POSTs %v", done, r.doors.runVerbs())
+		}
+		if got := strings.Join(r.doors.runVerbs(), ","); got != "stage" {
+			t.Fatalf("the run posted %s", got)
+		}
+		if end := w.snap(); end.id == "" || end.id != r.doors.posts[0].after.id || end.state != provision.OfflineStaging {
+			t.Fatalf("the record is %s", end)
+		}
+	})
+	// Without the nudge (NudgeAfter past every budget) the same miss stalls
+	// the stop: nothing moves until the stop's budget aborts the move, and
+	// the abort's bump reverts it.
+	t.Run("no nudge: the missed stop stalls until the budget aborts", func(t *testing.T) {
+		w := newE2EWorld(t, landOpts{})
+		armed := false
+		r := w.newRun(func(b *offBox) bool {
+			if armed && b.name == "ie-box" {
+				armed = false
+				return true
+			}
+			return false
+		})
+		r.policy.NudgeAfter, r.policy.NudgeEvery = time.Hour, time.Hour
+		r.doors.accepted = func(verb string) {
+			if verb == offlinerun.VerbStart {
+				armed = true
+			}
+		}
+		done := r.run(300)
+		if done.Exit != offlinerun.ExitAborted {
+			t.Fatalf("the run ended %+v; POSTs %v", done, r.doors.runVerbs())
+		}
+		if got := strings.Join(r.doors.runVerbs(), ","); got != "stage,start,abort,finish" {
+			t.Fatalf("POSTs %s", got)
+		}
+		if r.now < offlinerun.DefaultStop {
+			t.Fatalf("aborted after %s, before the stop budget", r.now)
+		}
+		rec := w.wd.record()
+		if rec.Move != nil || rec.LastMove == nil || rec.LastMove.Outcome != "aborted" || rec.Region != "" && rec.Region != "ie" {
+			t.Fatalf("after the run: region %q, move %+v, last %+v", rec.Region, rec.Move, rec.LastMove)
+		}
+		w.tickAll()
+		if !w.ie.lists(offHost) {
+			t.Fatal("ie-box does not serve the host after the abort")
+		}
+	})
+}
+
+// TestOfflineMoveRunSimulation is Task 7's seeded simulation: the run's
+// production loop, gate, doors and status classifier (offlinerun.Runner.Run
+// over offlinerun.HTTPDoors) over the two-box world as TestOfflineMoveRunE2E
+// drives it, with, at points each seed picks, replies lost after the door
+// answered (the write, if any, committed), POSTs and status reads the rate
+// limit answers, status reads that fail in ways that pass (no answer, a
+// 5xx, a body cut short) and, on some seeds, one that will not (a revoked
+// token, a redirect to a login page, a 200 that is not a status view),
+// Ctrl-Cs wherever one can land, serial wakes a box misses, and a second operator
+// posting any door by hand between ticks (no id, as the hand verbs send) or
+// taking the host over (abort, finish, a stage of their own). Half the seeds
+// run on short budgets, so the run's own aborts land at random points too.
+// Every seed must keep:
+//   - the run's POSTs name its own move: the first is the stage that made
+//     it, every later one carries its id, never another move's;
+//   - one writer per step: no record transition is written twice;
+//   - no abort from the run once the move was open, and a nudge never
+//     writes the record;
+//   - the run ends cleared, done or aborted as last says (exit 0 or 3), or
+//     stopped (exit 4) with the record still carrying a move in a named
+//     state;
+//   - invariant A: no POST leaves with a Ctrl-C pending, and no forward
+//     POST after a Ctrl-C before open, the rate limit's answers included
+//     (each is one request, and the next is decided afresh);
+//   - invariant B: a status read that won't pass ends the run at that
+//     read, with nothing sent after it; one that may pass never does;
+//   - invariant C: the run promises an abort only with its own move's
+//     view in hand, in a state abort applies to.
+//
+// CI runs offlineRunSimSeeds seeds; OFFLINE_RUN_SIM_SEEDS=<n> runs n.
+func TestOfflineMoveRunSimulation(t *testing.T) {
+	seeds := offlineRunSimSeeds
+	if v := os.Getenv("OFFLINE_RUN_SIM_SEEDS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			t.Fatalf("OFFLINE_RUN_SIM_SEEDS=%q", v)
+		}
+		seeds = n
+	}
+	var all offlineRunSimTally
+	for seed := 1; seed <= seeds; seed++ {
+		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
+			all.add(offlineRunSim(t, uint64(seed)))
+		})
+	}
+	t.Logf("%d seeds: %+v", seeds, all)
+	// The faults happened: a simulation that injected none proves nothing.
+	if !t.Failed() && seeds >= offlineRunSimSeeds &&
+		(all.done == 0 || all.aborted == 0 || all.stopped == 0 || all.refused == 0 || all.runAborts == 0 || all.lost == 0 || all.missed == 0 || all.handWrites == 0 ||
+			all.pressAbort == 0 || all.pressOpen == 0 || all.pressStop == 0 ||
+			all.limited == 0 || all.unread == 0 || all.gone == 0 || all.goneFirst == 0) {
+		t.Fatalf("the seeds did not exercise every fault and ending: %+v", all)
+	}
+}
+
+// offlineRunSimSeeds is how many seeds CI runs.
+const offlineRunSimSeeds = 50
+
+// The simulation's odds: a reply lost, a serial wake missed, and a hand
+// POST between two ticks.
+const (
+	simLoseReply = 0.15
+	simMissWake  = 0.2
+	simHandDoor  = 0.04
+	simTakeOver  = 0.005
+	// simHandBeforePost is a hand POST between the run's read and its POST;
+	// simHandStagesFirst a hand stage before the run's first stage.
+	simHandBeforePost  = 0.04
+	simHandStagesFirst = 0.06
+	simLoseFirstStage  = 0.03
+	// simPress is a Ctrl-C at each point one can land on, on the seeds
+	// that press.
+	simPress = 0.015
+	// simLimitPost is a POST the rate limit answers; simStatusPasses a
+	// status read that fails in a way that may pass; simStatusGone, on the
+	// seeds that have one, a status read that will not (the run ends).
+	simLimitPost    = 0.06
+	simStatusPasses = 0.06
+	simStatusGone   = 0.06
+)
+
+type offlineRunSimTally struct {
+	done, aborted, stopped int
+	refused                int
+	// Ctrl-Cs: pressed, taken by the run, and of those the first before
+	// open (abort), after open (or an open with no answer), and the rest
+	// (a second one, or before anything was sent).
+	pressed, taken                   int
+	pressAbort, pressOpen, pressStop int
+	lost, missed, handPosts          int
+	handWrites, nudges, ticks        int
+	runAborts                        int
+	// limited: POSTs the rate limit answered. unread: status reads that
+	// got no view. gone: runs a status read that won't pass ended, and
+	// goneFirst those it ended before any view.
+	limited, unread, gone, goneFirst int
+}
+
+func (a *offlineRunSimTally) add(b offlineRunSimTally) {
+	a.done += b.done
+	a.aborted += b.aborted
+	a.stopped += b.stopped
+	a.refused += b.refused
+	a.pressed += b.pressed
+	a.taken += b.taken
+	a.pressAbort += b.pressAbort
+	a.pressOpen += b.pressOpen
+	a.pressStop += b.pressStop
+	a.lost += b.lost
+	a.missed += b.missed
+	a.handPosts += b.handPosts
+	a.handWrites += b.handWrites
+	a.nudges += b.nudges
+	a.ticks += b.ticks
+	a.runAborts += b.runAborts
+	a.limited += b.limited
+	a.unread += b.unread
+	a.gone += b.gone
+	a.goneFirst += b.goneFirst
+}
+
+func offlineRunSim(t *testing.T, seed uint64) offlineRunSimTally {
+	rng := rand.New(rand.NewPCG(seed, 0x0ff11e))
+	w := newE2EWorld(t, landOpts{})
+	r := w.newRun(func(*offBox) bool { return rng.Float64() < simMissWake })
+	r.doors.lose = func(string) bool {
+		// The first stage's lost reply ends the run at once (exit 4, it
+		// never adopts the move it then reads), so it is kept rarer than
+		// the rest, which the run rides out.
+		if len(r.doors.runVerbs()) == 0 {
+			return rng.Float64() < simLoseFirstStage
+		}
+		return rng.Float64() < simLoseReply
+	}
+	hands := []string{offlinerun.VerbStage, offlinerun.VerbStart, offlinerun.VerbSeal, offlinerun.VerbFlip,
+		offlinerun.VerbOpen, offlinerun.VerbFinish, offlinerun.VerbAbort}
+	// A hand between the run's status read and its POST, on the read's
+	// view: the case finding 1 of the branch review found the simulation
+	// never reached.
+	r.doors.beforeRunPost = func(string) {
+		switch x := rng.Float64(); {
+		case len(r.doors.runVerbs()) == 0 && x < simHandStagesFirst:
+			// Someone stages between the run's first read and its stage.
+			r.doors.post(true, offlinerun.VerbStage, "")
+		case x < simHandBeforePost:
+			r.doors.post(true, hands[rng.IntN(len(hands))], "")
+		}
+	}
+	r.between = func() {
+		switch x := rng.Float64(); {
+		case x < simTakeOver:
+			// A second operator takes the host over: aborts the move,
+			// finishes it once the boxes have reverted, and stages a move
+			// of their own, all before the run's next read.
+			for _, verb := range []string{offlinerun.VerbAbort, offlinerun.VerbFinish, offlinerun.VerbStage} {
+				r.doors.post(true, verb, "")
+				r.boxes.settle()
+			}
+		case x < simTakeOver+simHandDoor:
+			r.doors.post(true, hands[rng.IntN(len(hands))], "")
+		}
+	}
+	// Ctrl-C at random points, on half the seeds (the other half keep the
+	// run's own endings common): while a status read is on the wire, while
+	// the run writes a view or an action's line (before the gate's last
+	// check), inside a POST already dispatched, and between ticks.
+	pressing := rng.IntN(2) == 0
+	pressed := 0
+	press := func() {
+		if pressing && rng.Float64() < simPress {
+			pressed++
+			r.ints.Add()
+		}
+	}
+	r.ints = offlinerun.NewInterrupts()
+	r.doors.ints = r.ints
+	watch := &e2ePressWatch{press: press, doors: r.doors}
+	r.watch = watch
+	r.doors.onStatus = press
+	// As the rate limit answers a POST: the case round 3 found, where a
+	// door that sent the POST again by itself would send it past a Ctrl-C.
+	// It is pressed more often here than elsewhere, the point being rare.
+	r.doors.onLimit = func() {
+		if pressing && rng.Float64() < 20*simPress {
+			pressed++
+			r.ints.Add()
+		}
+	}
+	hand := r.between
+	r.between = func() {
+		hand()
+		press()
+	}
+	handBefore := r.doors.beforeRunPost
+	r.doors.beforeRunPost = func(verb string) {
+		handBefore(verb)
+		press()
+	}
+	// Half the seeds run on budgets short enough for the run's own aborts
+	// (a step or the time offline over its limit) to land at random points.
+	if rng.IntN(2) == 0 {
+		d := func() time.Duration { return time.Duration(10+rng.IntN(110)) * time.Second }
+		r.policy.Stop, r.policy.Seal, r.policy.Landing, r.policy.OpenCheck = d(), d(), d(), d()
+		r.policy.Offline = d() + d()
+	}
+	// The wire's own faults, through the production doors and classifier.
+	// The rate limit answers a POST before any door. A status read fails
+	// in a way that may pass. A Ctrl-C that ends a read may still lose the
+	// race with its answer. And on a third of the seeds one status read is
+	// answered in a way that will not pass: the run must end at that read
+	// (goneAt is the read, goneSent the requests the run had made by then).
+	r.doors.limit = func(string) bool { return rng.Float64() < simLimitPost }
+	r.doors.deliver = func() bool { return rng.IntN(2) == 0 }
+	notAView := []byte(`{"state":"offline-landed","id":"mv-not-a-view","next":123}`)
+	passes := []offlinerun.Exchange{{}, {Status: http.StatusBadGateway}, {Status: http.StatusServiceUnavailable, Body: []byte(`{"error":"x"}`)},
+		{Status: http.StatusTooManyRequests}, {Status: http.StatusOK, Cut: true}}
+	gone := []offlinerun.Exchange{{Status: http.StatusUnauthorized}, {Status: http.StatusUnauthorized, Cut: true}, {Status: http.StatusForbidden},
+		{Status: http.StatusNotFound}, {Status: http.StatusFound}, {Status: http.StatusMovedPermanently}, {Status: http.StatusNoContent},
+		{Status: http.StatusOK, Body: []byte("<html>")}, {Status: http.StatusOK, Body: notAView}}
+	goes := rng.IntN(3) == 0
+	goneAt, goneSent, statusFaults := 0, 0, 0
+	r.doors.statusFault = func() (offlinerun.Exchange, bool) {
+		if goneAt != 0 {
+			return gone[0], true // asked again after the end: the check below fails on it
+		}
+		switch x := rng.Float64(); {
+		case goes && (x < simStatusGone || (r.doors.reads == 1 && x < 0.25)):
+			goneAt, goneSent = r.doors.reads, r.doors.sent
+			return gone[rng.IntN(len(gone))], true
+		case x < simStatusGone+simStatusPasses:
+			statusFaults++
+			return passes[rng.IntN(len(passes))], true
+		}
+		return offlinerun.Exchange{}, false
+	}
+	done := r.run(3000)
+
+	var tally offlineRunSimTally
+	tally.missed, tally.ticks = r.boxes.missed, r.ticks
+	tally.pressed = pressed
+	for _, k := range watch.kinds {
+		tally.taken++
+		switch k {
+		case offlinerun.InterruptAbort:
+			tally.pressAbort++
+		case offlinerun.InterruptAfterOpen, offlinerun.InterruptOpenUncertain:
+			tally.pressOpen++
+		default:
+			tally.pressStop++
+		}
+	}
+	tally.unread = watch.unread
+	var trail []string
+	for _, p := range r.doors.posts {
+		if p.limited {
+			tally.limited++
+		}
+		who := "run"
+		if p.hand {
+			who = "hand"
+			tally.handPosts++
+			if p.before.raw != p.after.raw {
+				tally.handWrites++
+			}
+		}
+		if p.lost {
+			tally.lost++
+		}
+		if p.verb == "nudge" && !p.hand {
+			tally.nudges++
+		}
+		trail = append(trail, fmt.Sprintf("%s %s %s %d %s->%s", who, p.verb, p.id, p.code, p.before, p.after))
+	}
+	fail := func(format string, args ...any) {
+		t.Helper()
+		t.Fatalf("seed %d: %s\nended %+v after %d ticks\n%s", seed, fmt.Sprintf(format, args...), done, r.ticks, strings.Join(trail, "\n"))
+	}
+
+	// Invariant C: an abort was promised only on the run's own move's
+	// view, in a state abort applies to.
+	if len(watch.bad) > 0 {
+		fail("%s", strings.Join(watch.bad, "; "))
+	}
+	// Invariant B: a status read that won't pass ended the run at that
+	// read: the loop's error before any view (nothing was sent at all),
+	// exit 1 after one, and no request of any kind after it. One that may
+	// pass never ends a run.
+	if goneAt != 0 {
+		if r.doors.sent != goneSent {
+			fail("the run made %d requests after status read %d was refused for good", r.doors.sent-goneSent, goneAt)
+		}
+		tally.gone++
+		switch {
+		case errors.Is(r.err, offlinerun.ErrStatusRefused):
+			tally.goneFirst++
+			if len(r.doors.posts) != 0 {
+				fail("the first status reads never answered, yet POSTs were made")
+			}
+		case r.err != nil || done != (offlinerun.Done{Exit: offlinerun.ExitError, Reason: offlinerun.ReasonStatusRefused}):
+			fail("status read %d was refused for good; the run ended %+v, err %v", goneAt, done, r.err)
+		}
+		t.Logf("seed %d: status read %d refused for good; err %v, %+v; run %s", seed, goneAt, r.err, done, strings.Join(r.doors.runVerbs(), ","))
+		return tally
+	}
+	if r.err != nil || done.Exit == offlinerun.ExitError {
+		fail("the run ended %+v, err %v, with no status read refused for good (%d failed in ways that pass)", done, r.err, statusFaults)
+	}
+
+	// The run's own move: its first POST is the create-only stage. When
+	// it created a move, that is the run's; when it was refused (someone
+	// staged between the run's read and its POST) it wrote nothing, and
+	// the run posts nothing after it.
+	var mine string
+	first := -1
+	opened := map[string]bool{}
+	written := map[string]bool{}
+	for i, p := range r.doors.posts {
+		switch {
+		case p.hand:
+		case p.limited:
+			// The rate limit answered: no door was reached, nothing was
+			// written, and the gate's checks below still hold for it.
+			if p.before.raw != p.after.raw {
+				fail("a POST the rate limit answered wrote the record")
+			}
+		case first < 0:
+			first = i
+			if p.verb != offlinerun.VerbStage || p.id != "" {
+				fail("the run's first POST is %s %q on %s", p.verb, p.id, p.before)
+			}
+			if p.code == http.StatusAccepted {
+				if p.before.state != "none" || p.after.id == "" {
+					fail("the run's create-only stage was accepted on %s, leaving %s", p.before, p.after)
+				}
+				mine = p.after.id
+			} else if p.before.raw != p.after.raw {
+				fail("the run's refused stage (%d) wrote the record: %s -> %s", p.code, p.before, p.after)
+			}
+		case mine == "":
+			fail("the run posted %s %q after a stage that made no move of its own", p.verb, p.id)
+		case p.id != mine:
+			fail("the run posted %s naming %q; its move is %s", p.verb, p.id, mine)
+		}
+		// The dispatch gate (Astra round 2, R2-1/R2-2): nothing leaves
+		// while a Ctrl-C is pending, and after a pre-open one no forward
+		// POST leaves at all.
+		if !p.hand && p.pending {
+			fail("the run dispatched %s with a Ctrl-C pending", p.verb)
+		}
+		// One thing a read: every POST was decided by the loop from a
+		// status read made since the last one. A door that sent a POST
+		// again by itself (after a 429, say) fails here.
+		if !p.hand && p.stale {
+			fail("the run posted %s with no status read since its last POST", p.verb)
+		}
+		if !p.hand && p.afterAbort {
+			switch p.verb {
+			case offlinerun.VerbStage, offlinerun.VerbStart, offlinerun.VerbSeal, offlinerun.VerbFlip, offlinerun.VerbOpen:
+				fail("the run posted %s after a Ctrl-C before open", p.verb)
+			}
+		}
+		if !p.hand && p.verb == offlinerun.VerbAbort {
+			tally.runAborts++
+			if opened[p.before.id] || p.before.opened {
+				fail("the run posted abort on %s, which was open", p.before)
+			}
+		}
+		if p.before.raw != p.after.raw {
+			if p.verb == "nudge" {
+				fail("a nudge wrote the record: %s -> %s", p.before, p.after)
+			}
+			// One writer per step: a transition is written once. A
+			// restage (staging to staging) is the one repeatable write.
+			if step := p.before.String() + "->" + p.after.String(); p.before.state != p.after.state || p.before.id != p.after.id {
+				if written[step] {
+					fail("%s was written twice", step)
+				}
+				written[step] = true
+			}
+		}
+		for _, s := range []e2eRecSnap{p.before, p.after} {
+			if s.opened || s.state == provision.OfflineOpen || s.state == provision.OfflineFinishing {
+				opened[s.id] = true
+			}
+		}
+	}
+
+	end := w.snap()
+	// A run that took a Ctrl-C ends aborted, or stopped (exit 4); done
+	// only when every Ctrl-C it took came after open; exit 5 only when its
+	// first stage was refused and nothing of its own exists.
+	if len(watch.kinds) > 0 {
+		afterOpenOnly := true
+		for _, k := range watch.kinds {
+			if k != offlinerun.InterruptAfterOpen {
+				afterOpenOnly = false
+			}
+		}
+		switch done.Exit {
+		case offlinerun.ExitAborted, offlinerun.ExitStopped:
+		case offlinerun.ExitDone:
+			if !afterOpenOnly {
+				fail("done after Ctrl-Cs %v", watch.kinds)
+			}
+		case offlinerun.ExitRefused:
+			if mine != "" {
+				fail("exit 5 after Ctrl-Cs %v with a move of its own", watch.kinds)
+			}
+		default:
+			fail("exit %d after Ctrl-Cs %v", done.Exit, watch.kinds)
+		}
+		// The first pre-open Ctrl-C on a bound move is followed through:
+		// once it was taken, the run ends aborted unless a second Ctrl-C,
+		// an open or another operator ended it otherwise.
+		if watch.kinds[0] == offlinerun.InterruptAbort && len(watch.kinds) == 1 && done.Exit == offlinerun.ExitStopped &&
+			done.Reason != offlinerun.ReasonOtherMove && done.Reason != offlinerun.ReasonProbeFailed && done.Reason != offlinerun.ReasonMoveGone &&
+			done.Reason != offlinerun.ReasonUnexpectedState {
+			fail("the run took a Ctrl-C before open and stopped (%s) instead of following the abort", done.Reason)
+		}
+	}
+	switch done.Exit {
+	case offlinerun.ExitDone:
+		tally.done++
+		if done.Reason != offlinerun.ReasonDone || end.state != "none" || end.last == nil || end.last.ID != mine || end.last.Outcome != "done" {
+			fail("exit 0 (%s) with the record %s, last %+v", done.Reason, end, end.last)
+		}
+		r.boxes.settle()
+		if rt := w.uk.row(offHost); rt == nil || rt.Status != "ready" || rt.HoldOp != "" {
+			fail("done, but uk-box's row is %+v", rt)
+		}
+	case offlinerun.ExitAborted:
+		tally.aborted++
+		if done.Reason != offlinerun.ReasonAborted || end.state != "none" || end.last == nil || end.last.ID != mine || end.last.Outcome != "aborted" {
+			fail("exit 3 (%s) with the record %s, last %+v", done.Reason, end, end.last)
+		}
+		if opened[mine] {
+			fail("aborted after open")
+		}
+		// The edges loop's pass on the release the revert made.
+		r.boxes.settle()
+		w.publish(w.ie)
+		if rt := w.ie.row(offHost); rt == nil || rt.HoldOp != "" || !w.ie.lists(offHost) {
+			fail("aborted, but ie-box's row is %+v (listed %v)", rt, w.ie.lists(offHost))
+		}
+	case offlinerun.ExitRefused:
+		tally.refused++
+		if runs := r.doors.runVerbs(); len(runs) != 1 || mine != "" {
+			fail("exit 5 after the run posted %v (its move %q)", runs, mine)
+		}
+	case offlinerun.ExitStopped:
+		tally.stopped++
+		runs := len(r.doors.runVerbs())
+		switch {
+		case done.Reason == offlinerun.ReasonOtherMove && end.id != "" && end.id != mine:
+		case done.Reason == offlinerun.ReasonProbeFailed && end.id == mine && end.state == provision.OfflineOpen:
+		// The first stage's reply was lost: the run stopped without
+		// adopting the move it then read, and sent nothing more.
+		case done.Reason == offlinerun.ReasonStageUncertain && runs == 1 && end.id != "":
+		case done.Reason == offlinerun.ReasonStageNotWritten && runs == 1 && mine == "":
+		// Stopped by Ctrl-C: before anything was sent, or a second one,
+		// one after open, or one after an open with no answer.
+		case done.Reason == offlinerun.ReasonNothingSent && runs == 0:
+		case done.Reason == offlinerun.ReasonStoppedWatching && len(watch.kinds) > 0:
+		default:
+			fail("exit 4 (%s) with the record %s", done.Reason, end)
+		}
+	default:
+		fail("exit %d", done.Exit)
+	}
+	t.Logf("seed %d: exit %d %s in %d ticks; run %s", seed, done.Exit, done.Reason, r.ticks, strings.Join(r.doors.runVerbs(), ","))
+	return tally
 }

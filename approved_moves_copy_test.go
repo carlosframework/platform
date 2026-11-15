@@ -95,7 +95,7 @@ var movesCopyIDs = []string{
 	// The offline operator move (plans/2026-10-20-offline-operator-move.md).
 	"MV-O1", "MV-O2", "MV-O3", "MV-O4", "MV-O5", "MV-O6", "MV-O7", "MV-O8", "MV-O9", "MV-O10",
 	"MV-O20", "MV-O21", "MV-O22", "MV-O23", "MV-O24", "MV-O25", "MV-O26", "MV-O27", "MV-O28", "MV-O29", "MV-O30", "MV-O31",
-	"MV-O32", "MV-O33",
+	"MV-O33", // MV-O32 withdrawn: OR50 replaces it (offline move run, Task 8)
 	"MV-O34", "MV-O35", "MV-O36", "MV-O37", "MV-O38", "MV-O39", "MV-O40", "MV-O41", "MV-O42", "MV-O43",
 	"MV-O50", "MV-O51", "MV-O52", "MV-O53", "MV-O54", "MV-O55", "MV-O57", "MV-O58", "MV-O59", "MV-O60", "MV-O61", "MV-O62", "MV-O63", "MV-O64", "MV-O65",
 	"MV-O66", "MV-O67", "MV-O68", "MV-O69", "MV-O70", "MV-O71", "MV-O72", "MV-O73", "MV-O74", "MV-O75", "MV-O76", "MV-O77", "MV-O78", "MV-O79", "MV-O80", "MV-O81",
@@ -107,13 +107,30 @@ var movesCopyIDs = []string{
 	"MV-O158", "MV-O159", "MV-O160", "MV-O161", "MV-O162", "MV-O163", "MV-O164", "MV-O165", "MV-O166", "MV-O167", "MV-O168", "MV-O169", "MV-O170", "MV-O171",
 	"MV-O172", "MV-O173", "MV-O174", "MV-O175", "MV-O176", "MV-O177",
 	"MV-O178",
-	"MV-O179", "MV-O180", "MV-O181", "MV-O182", "MV-O183", "MV-O184", "MV-O185", "MV-O186", "MV-O187", "MV-O188", "MV-O189",
+	"MV-O179", "MV-O180", "MV-O182", "MV-O183", "MV-O184", "MV-O185", "MV-O186", "MV-O187", "MV-O188", "MV-O189",
 	"MV-O190", "MV-O191", "MV-O192",
 	"MV-O193",
 	"MV-O194",
 	// #339: refused while the instance still serves, and status after an
 	// abort from staging.
 	"MV-O200", "MV-O202", "MV-O203", "MV-O204",
+	// carlos move offline run (plans/2026-11-15-offline-move-run.md, Task 5;
+	// deck docs/drafts/offline-move-run/copy-review/strings.json).
+	"OR01", "OR02", "OR03", "OR04", "OR05", "OR06", "OR07",
+	"OR10", "OR11", "OR12", "OR13", "OR14", "OR15", "OR16", "OR17", "OR18", "OR19",
+	"OR20", "OR21", "OR22", "OR23", "OR24", "OR25", "OR26", "OR27", "OR28", "OR29",
+	"OR40", "OR45",
+	// carlos move offline status's dashboard (the same plan, Task 6).
+	"OR30", "OR31", "OR32", "OR33", "OR34", "OR35", "OR36", "OR37", "OR38",
+	"OR41", "OR42", "OR43", "OR44",
+	// The CLI page and the usage line (the same plan, Task 8; deck
+	// strings-task8.json beside strings.json). OR66 replaced MV-O181.
+	"OR50", "OR51", "OR53", "OR54", "OR55", "OR56", "OR57", "OR58", "OR59",
+	"OR60", "OR62", "OR63", "OR65", "OR66", // OR61 withdrawn: OR77 replaces it
+
+	// The fixes for Astra's branch review, round 1 (deck
+	// strings-fix.json beside strings.json; pending).
+	"OR70", "OR71", "OR72", "OR73", "OR74", "OR75", "OR76", "OR77",
 }
 
 // copyRow is one row of the record. The File cell is the file the sentence is
@@ -131,7 +148,7 @@ func (r copyRow) Path() string {
 	return r.File
 }
 
-var movesCopyIDPattern = regexp.MustCompile(`^(M-C|MV-N|MV-O|HC5-N|RUN-C)[0-9]+$`)
+var movesCopyIDPattern = regexp.MustCompile(`^(M-C|MV-N|MV-O|HC5-N|RUN-C|OR)[0-9]+$`)
 
 // parseMovesCopyRecord reads the record's tables. A data row is a line that
 // follows a `| id | file | text | status |` header; the separator line is
@@ -146,7 +163,7 @@ func parseMovesCopyRecord(path string) ([]copyRow, error) {
 }
 
 func parseMovesCopyTable(src, name string) ([]copyRow, error) {
-	return parseCopyTable(src, name, movesCopyIDPattern, "an M-C<n>, MV-N<n>, MV-O<n>, HC5-N<n> or RUN-C<n>")
+	return parseCopyTable(src, name, movesCopyIDPattern, "an M-C<n>, MV-N<n>, MV-O<n>, HC5-N<n>, RUN-C<n> or OR<n>")
 }
 
 // parseCopyTable reads a copy record's tables: the moves record, the run
@@ -1374,6 +1391,11 @@ var movesScanFiles = []string{
 	"internal/stopevidence/reconstruct_other.go",
 	"main.go",
 	"move.go",
+	// carlos move offline run (plans/2026-11-15-offline-move-run.md).
+	"move_offline_run.go",
+	"internal/moves/offlinerun/decide.go",
+	"internal/moves/offlinerun/run.go",
+	"internal/moves/offlinerun/doors.go",
 	// Region HA stage B: relocation files that import internal/moves (the
 	// shared build, the probe attempts, the landing and wake owners).
 	"internal/host/relocationattempts.go",
@@ -1448,6 +1470,12 @@ var movesLocalSinks = map[string]map[string]int{
 	// Text the console wrote goes through saySpoken instead, which is no
 	// sink here: it takes only serverText (movesServerText).
 	"move.go": {"moveSay": 1},
+	// carlos move offline run: moveSay for a whole line, runPiece for part
+	// of one (a step line is written before its POST and completed with
+	// the answer). The time and step columns (runWatcher.column), the
+	// separators (runSep) and the commands under a sentence
+	// (sayRunCommand) are no sentence.
+	"move_offline_run.go": {"moveSay": 1, "runPiece": 1},
 }
 
 var movesCopyTables = map[string][]string{
@@ -1576,6 +1604,12 @@ type movesDiagnosticWrite struct {
 }
 
 var movesDiagnosticWrites = map[string]map[string]movesDiagnosticWrite{
+	"move_offline_run.go": {
+		"sayLogTrouble|runLogTrouble.logReason": {
+			Why:   "the OS error of opening or writing the --log file (err.Error() of os.OpenFile or of the file's Write), which OR45 shows as its <system error> by its approved wording; a diagnostic, not copy",
+			Count: 1,
+		},
+	},
 	"internal/host/movesoffline.go": {
 		"retire|RetiredPath.Reason": {
 			Why:   "the parked report's reason for a path left in place ends in the OS error of the rename (leftCannot or leftNotYet plus err.Error()), a box diagnostic that `carlos move offline status` shows as MV-O58's <reason>; it is not copy",

@@ -301,6 +301,7 @@ route POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline
 route POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/abort
 route POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/finish
 route POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/flip
+route POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/nudge
 route POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/open
 route POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/seal
 route POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/stage

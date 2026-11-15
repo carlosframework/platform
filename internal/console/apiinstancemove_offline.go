@@ -1,6 +1,7 @@
 package console
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -8,12 +9,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
 	"slices"
 	"sort"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
@@ -36,12 +39,15 @@ import (
 //	POST .../instances/{host}/move/offline/open                        landed -> open
 //	POST .../instances/{host}/move/offline/finish                      open -> finishing -> cleared
 //	POST .../instances/{host}/move/offline/abort                       back to the source
+//	POST .../instances/{host}/move/offline/nudge                       the serial bump alone
 //	GET  .../instances/{host}/move/offline                             the status view
 //
 // Every door is moveOperatorGate (the byte-identical 404 for anyone but an
 // operator's own CLI token), then MV-O20 when this console runs host claims
 // or Phase 1 moves, then its own checks, then exactly one SetRecordMove
-// transition and a serial bump, and answers 202 with the status view.
+// transition and a serial bump, and answers 202 with the status view. A
+// door that acts on a move takes the id of the move its caller expects as an
+// optional "id" member of its body, and refuses any other (offlineMoveIs).
 //
 // The doors decide from evidence the console reads and never from what the
 // operator says: the record, the edges files, the boxes' status reports and
@@ -117,6 +123,50 @@ func (s *Server) offlineInFlight(w http.ResponseWriter, d offlineDoor) (*provisi
 		return nil, false
 	}
 	return d.rec.Move, true
+}
+
+// offlineMoveIs refuses a request that expects a move the record does not
+// carry (plan 2026-11-15-offline-move-run, Task 3): MV-O24 when it carries
+// no offline move, MV-O35 when it carries another. An empty id expects
+// nothing, and the door goes on as it did before ids.
+func (s *Server) offlineMoveIs(w http.ResponseWriter, d offlineDoor, id string) bool {
+	if id == "" {
+		return true
+	}
+	mv, ok := s.offlineInFlight(w, d)
+	if !ok {
+		return false
+	}
+	if mv.ID != id {
+		jsonError(w, http.StatusConflict, "the record carries a different offline move")
+		return false
+	}
+	return true
+}
+
+// offlineExpects reads the id of the move a verb's caller expects, when it
+// sends one, and refuses it as offlineMoveIs does. A request with no body,
+// or none with an id in it, is answered as before.
+func (s *Server) offlineExpects(w http.ResponseWriter, r *http.Request, d offlineDoor) bool {
+	var req struct {
+		ID string `json:"id"`
+	}
+	if r.ContentLength < 0 && r.Body != nil {
+		// A body of unknown length (chunked) that turns out empty is no
+		// body, as it always was for these doors.
+		br := bufio.NewReader(r.Body)
+		if _, err := br.Peek(1); errors.Is(err, io.EOF) {
+			return s.offlineMoveIs(w, d, "")
+		}
+		r.Body = struct {
+			io.Reader
+			io.Closer
+		}{br, r.Body}
+	}
+	if !readJSONAllowEmpty(w, r, &req) {
+		return false
+	}
+	return s.offlineMoveIs(w, d, req.ID)
 }
 
 // offlineStateRefusal is MV-O25.
@@ -326,6 +376,26 @@ func offlineEligibleTargets(ev offlineEvidence, eligible []edgesFilePlacementVie
 // offlineFleetUnread is the refusal of a step whose evidence it could not
 // complete because the edges files could not all be read.
 var offlineFleetUnread = &offlineRefusal{status: http.StatusConflict, msg: "the fleet's edges files could not all be read. try again"}
+
+// offlineNow is the clock the offline doors judge box reports' freshness
+// by: time.Now, or a test's (UseOfflineClockForTest).
+func (s *Server) offlineNow() time.Time {
+	if s.offlineClock != nil {
+		return s.offlineClock()
+	}
+	return time.Now()
+}
+
+// UseOfflineClockForTest sets the clock this server's offline doors judge
+// box reports' freshness by, for a test whose boxes write their reports on
+// a clock of its own (the seeded simulation of offline run, Astra branch
+// round 1, finding 10). Production binaries panic here.
+func (s *Server) UseOfflineClockForTest(now func() time.Time) {
+	if !testing.Testing() {
+		panic("console: UseOfflineClockForTest outside a test binary")
+	}
+	s.offlineClock = now
+}
 
 func offlineFresh(r moves.OfflineReport, now time.Time) bool {
 	age := now.Sub(r.At)
@@ -552,62 +622,74 @@ func (s *Server) offlineClaimEvidence(ctx context.Context, d offlineDoor) *offli
 // code and the fleet it read, or false once it has answered the request.
 // A staged move is checked again in full when it starts: the fleet and the
 // claims may have changed since the stage.
-func (s *Server) offlineBeginChecks(w http.ResponseWriter, r *http.Request, d offlineDoor) (string, offlineFleet, bool) {
+//
+// createOnly is the body's "new": true (plan 2026-11-15-offline-move-run,
+// Astra branch round 1, finding 1): the caller wants a move created and
+// nothing else. The door then never restages or starts a move that is
+// there; it goes straight to offlineBegin, whose transition refuses any
+// move on the record under the record write's compare-and-set. Without it
+// the door is as it was.
+func (s *Server) offlineBeginChecks(w http.ResponseWriter, r *http.Request, d offlineDoor) (to string, fleet offlineFleet, createOnly, ok bool) {
 	rec, host := d.rec, d.host
 	if s.refuseSeedMove(w, rec) || s.refuseRootfsMove(w, rec) {
-		return "", offlineFleet{}, false
+		return "", offlineFleet{}, false, false
 	}
 	if rec.Role != "" {
 		jsonError(w, http.StatusBadRequest, "a replica does not move. delete it and create one in the new region")
-		return "", offlineFleet{}, false
+		return "", offlineFleet{}, false, false
 	}
 	if len(rec.Replicas) > 0 {
 		jsonError(w, http.StatusBadRequest, "a home with replicas does not move. remove its replicas first")
-		return "", offlineFleet{}, false
+		return "", offlineFleet{}, false, false
 	}
 	if rec.Steering != "" || rec.Unit != "" {
 		jsonError(w, http.StatusBadRequest, fmt.Sprintf("%s is steered or runs under a unit. offline moves cannot carry either yet", host))
-		return "", offlineFleet{}, false
+		return "", offlineFleet{}, false, false
 	}
 	ctx := r.Context()
 	if ref := s.offlineClaimEvidence(ctx, d); ref != nil {
 		writeRefusal(w, ref)
-		return "", offlineFleet{}, false
+		return "", offlineFleet{}, false, false
 	}
 	var req struct {
 		Region string `json:"region"`
+		ID     string `json:"id"`
+		New    bool   `json:"new"`
 	}
 	if !readJSON(w, r, &req) {
-		return "", offlineFleet{}, false
+		return "", offlineFleet{}, false, false
+	}
+	if !s.offlineMoveIs(w, d, req.ID) {
+		return "", offlineFleet{}, false, false
 	}
 	region := strings.TrimSpace(req.Region)
-	to := s.homeRegionIn(region)
+	to = s.homeRegionIn(region)
 	if region == "" || !provision.ValidRegion(to) {
 		jsonError(w, http.StatusBadRequest, "invalid region")
-		return "", offlineFleet{}, false
+		return "", offlineFleet{}, false, false
 	}
 	if block := s.haTransferRegion(rec, to); block != "" {
 		jsonError(w, http.StatusConflict, haMoveSentence(block))
-		return "", offlineFleet{}, false
+		return "", offlineFleet{}, false, false
 	}
 	if to == rec.Region {
 		jsonError(w, http.StatusConflict, "the instance is already in "+region)
-		return "", offlineFleet{}, false
+		return "", offlineFleet{}, false, false
 	}
 	m, err := provision.GetManifest(ctx, s.cfg.Releases, d.acct.Sqid, d.app)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		log.Printf("console: offline move %s: manifest: %v", host, err)
 		jsonError(w, http.StatusServiceUnavailable, "could not read the app's instances manifest. try again")
-		return "", offlineFleet{}, false
+		return "", offlineFleet{}, false, false
 	}
 	if m != nil && !s.moveRegionAllowed(m.Regions, to) {
 		jsonError(w, http.StatusBadRequest, "region "+region+" is not one of this app's regions: "+strings.Join(m.Regions, ", "))
-		return "", offlineFleet{}, false
+		return "", offlineFleet{}, false, false
 	}
-	fleet, ok := s.readOfflineFleet(ctx)
+	fleet, ok = s.readOfflineFleet(ctx)
 	if !ok {
 		jsonError(w, http.StatusConflict, "the fleet's edges files could not all be read. try again")
-		return "", offlineFleet{}, false
+		return "", offlineFleet{}, false, false
 	}
 	if to == "" || rec.Region == "" {
 		// A box that sets CARLOS_REGION to the home's name is home to this
@@ -616,19 +698,19 @@ func (s *Server) offlineBeginChecks(w http.ResponseWriter, r *http.Request, d of
 		for _, f := range fleet.snap.Files {
 			if f.Placement != "" && homePlacementCode(s.moveHomeName(), f.Placement) == "" {
 				jsonError(w, http.StatusConflict, f.Box+" sets CARLOS_REGION, so it cannot take a move into the home region")
-				return "", offlineFleet{}, false
+				return "", offlineFleet{}, false, false
 			}
 		}
 	}
 	if ref := s.offlineSelect(ctx, fleet, host, rec.Region, to); ref != nil {
 		writeRefusal(w, ref)
-		return "", offlineFleet{}, false
+		return "", offlineFleet{}, false, false
 	}
 	if ref := offlineBoxFacts(fleet, host, to); ref != nil {
 		writeRefusal(w, ref)
-		return "", offlineFleet{}, false
+		return "", offlineFleet{}, false, false
 	}
-	return to, fleet, true
+	return to, fleet, req.New, true
 }
 
 // offlineStagedFor is the refusal of a start or a stage that names another
@@ -687,13 +769,13 @@ func (s *Server) handleAPIInstanceOfflineStart(w http.ResponseWriter, r *http.Re
 	if !ok {
 		return
 	}
-	to, fleet, ok := s.offlineBeginChecks(w, r, d)
+	to, fleet, createOnly, ok := s.offlineBeginChecks(w, r, d)
 	if !ok {
 		return
 	}
 	// A staged instance starts the move it is staged for: staging to
 	// stopping, the instance offline from now. The lock is the stage's.
-	if mv, staged := offlineStaged(d.rec); staged {
+	if mv, staged := offlineStaged(d.rec); staged && !createOnly {
 		if to != mv.To {
 			writeRefusal(w, s.offlineStagedFor(d.host, mv.To))
 			return
@@ -709,7 +791,7 @@ func (s *Server) handleAPIInstanceOfflineStart(w http.ResponseWriter, r *http.Re
 		s.offlineAdvance(w, r, d, provision.OfflineStartStaged(mv.ID, d.addr, time.Now()))
 		return
 	}
-	s.offlineBegin(w, r, d, func(id string) func(*provision.Record) error {
+	s.offlineBegin(w, r, d, createOnly, func(id string) func(*provision.Record) error {
 		return provision.OfflineStart(id, d.rec.Region, to, d.addr, time.Now())
 	})
 }
@@ -719,17 +801,18 @@ func (s *Server) handleAPIInstanceOfflineStart(w http.ResponseWriter, r *http.Re
 // under the same one-move lock, and the source region's stager runs one
 // round on the serial bump. On a record already staging for that region it
 // moves staged_at forward (OfflineRestage), so the stager runs one more
-// round; each round copies only what is new (the receipts).
+// round; each round copies only what is new (the receipts). With "new":
+// true it only ever creates (offlineBeginChecks).
 func (s *Server) handleAPIInstanceOfflineStage(w http.ResponseWriter, r *http.Request) {
 	d, ok := s.offlineGate(w, r)
 	if !ok {
 		return
 	}
-	to, fleet, ok := s.offlineBeginChecks(w, r, d)
+	to, fleet, createOnly, ok := s.offlineBeginChecks(w, r, d)
 	if !ok {
 		return
 	}
-	if mv, staged := offlineStaged(d.rec); staged {
+	if mv, staged := offlineStaged(d.rec); staged && !createOnly {
 		if to != mv.To {
 			writeRefusal(w, s.offlineStagedFor(d.host, mv.To))
 			return
@@ -768,15 +851,17 @@ func (s *Server) handleAPIInstanceOfflineStage(w http.ResponseWriter, r *http.Re
 		}
 	}
 	st := provision.StageTarget{Stager: moves.OfflineStager(names), Bucket: tgt.DataBucket, Region: tgt.DataBucketRegion}
-	s.offlineBegin(w, r, d, func(id string) func(*provision.Record) error {
+	s.offlineBegin(w, r, d, createOnly, func(id string) func(*provision.Record) error {
 		return provision.OfflineStage(id, d.rec.Region, to, d.addr, st, time.Now())
 	})
 }
 
 // offlineBegin mints the move's id and writes the transition begin makes
 // with it (OfflineStart or OfflineStage) under the one-move lock, then
-// bumps the serial and answers 202 with the status view.
-func (s *Server) offlineBegin(w http.ResponseWriter, r *http.Request, d offlineDoor, begin func(id string) func(*provision.Record) error) {
+// bumps the serial and answers 202 with the status view. A create-only
+// request (offlineBeginChecks) gets "new": true in that view: the move it
+// names is the one this request created.
+func (s *Server) offlineBegin(w http.ResponseWriter, r *http.Request, d offlineDoor, createOnly bool, begin func(id string) func(*provision.Record) error) {
 	ctx := r.Context()
 	host := d.host
 	id, err := moves.NewMoveID(rand.Reader)
@@ -818,7 +903,9 @@ func (s *Server) offlineBegin(w http.ResponseWriter, r *http.Request, d offlineD
 		return
 	}
 	s.bumpSerial(ctx)
-	writeJSON(w, http.StatusAccepted, s.offlineViewOf(ctx, got))
+	v := s.offlineViewOf(ctx, got)
+	v.New = createOnly
+	writeJSON(w, http.StatusAccepted, v)
 }
 
 // offlineStartWrite bounds the start door's record write.
@@ -1273,7 +1360,7 @@ func (s *Server) offlineVerbDoor(verb string) http.HandlerFunc {
 			return
 		}
 		mv, ok := s.offlineInFlight(w, d)
-		if !ok {
+		if !ok || !s.offlineExpects(w, r, d) {
 			return
 		}
 		if offlineVerbOf(mv.State) != verb {
@@ -1287,7 +1374,7 @@ func (s *Server) offlineVerbDoor(verb string) http.HandlerFunc {
 			jsonError(w, http.StatusBadGateway, "could not read the move's reports. try again")
 			return
 		}
-		step, ref := s.offlineStepFor(ctx, d, mv, ev, time.Now())
+		step, ref := s.offlineStepFor(ctx, d, mv, ev, s.offlineNow())
 		if ref != nil {
 			writeRefusal(w, ref)
 			return
@@ -1302,7 +1389,7 @@ func (s *Server) handleAPIInstanceOfflineAbort(w http.ResponseWriter, r *http.Re
 		return
 	}
 	mv, ok := s.offlineInFlight(w, d)
-	if !ok {
+	if !ok || !s.offlineExpects(w, r, d) {
 		return
 	}
 	switch mv.State {
@@ -1315,6 +1402,23 @@ func (s *Server) handleAPIInstanceOfflineAbort(w http.ResponseWriter, r *http.Re
 		return
 	}
 	s.offlineAdvance(w, r, d, provision.OfflineAbort(mv.ID))
+}
+
+// handleAPIInstanceOfflineNudge announces the move again without moving it
+// (plan 2026-11-15-offline-move-run, Task 4): the serial bump every
+// transition makes, so a box that missed the last one acts now and not on
+// its timed pass. It writes nothing else and answers 202 with the status
+// view.
+func (s *Server) handleAPIInstanceOfflineNudge(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.offlineGate(w, r)
+	if !ok {
+		return
+	}
+	if _, ok := s.offlineInFlight(w, d); !ok || !s.offlineExpects(w, r, d) {
+		return
+	}
+	s.bumpSerial(r.Context())
+	writeJSON(w, http.StatusAccepted, s.offlineViewOf(r.Context(), d.rec))
 }
 
 // ---- status ----
@@ -1383,6 +1487,9 @@ type offlineView struct {
 	Reports  []offlineReportView    `json:"reports,omitempty"`
 	Items    []offlineItemView      `json:"items,omitempty"`
 	Last     *provision.MoveOutcome `json:"last,omitempty"`
+	// New is set only on the reply to a create-only stage or start
+	// ("new": true in the request): this request created the move.
+	New bool `json:"new,omitempty"`
 }
 
 // offlineStageView is the pre-copy's progress, from the latest stager
@@ -1436,7 +1543,7 @@ func (s *Server) offlineViewOf(ctx context.Context, rec *provision.Record) offli
 	if mv == nil || !mv.Offline() {
 		return v
 	}
-	now := time.Now()
+	now := s.offlineNow()
 	v.State, v.ID = mv.State, mv.ID
 	v.From, v.To = s.offlineName(mv.From), s.offlineName(mv.To)
 	v.FromName, v.ToName = s.offlinePlace(mv.From), s.offlinePlace(mv.To)

@@ -1172,6 +1172,9 @@ type Server struct {
 	movesClock    func() time.Time
 	moveCloseMu   sync.Mutex
 	moveCloseSeen map[string]time.Time
+	// offlineClock is the offline doors' clock for report freshness (nil
+	// is time.Now; a TEST SEAM, UseOfflineClockForTest).
+	offlineClock func() time.Time
 	// moveReleaseFault, when set, fails the pass's claim release just before
 	// it is made (a TEST SEAM: a release that fails after its log entry is
 	// queued, movesrecovery.go).

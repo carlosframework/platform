@@ -514,11 +514,10 @@ Plan `docs/superpowers/plans/2026-10-20-offline-operator-move.md`. The rows take
 | MV-O30 | internal/console/apiinstancemove_offline.go | <other> is moving offline. move one instance at a time | approved |
 | MV-O31 | internal/console/apiinstancemove_offline.go | <box> still runs a process for <host>. wait for it to stop, then flip | approved |
 
-The docs page (`docs/site/cli.md`, under `### carlos move`) gets two paragraphs and one block of commands. The block is commands, not prose, and is not a row. The docsite gate reads it.
+The docs page (`docs/site/cli.md`, under `### carlos move`) gets two paragraphs and one block of commands. The block is commands, not prose, and is not a row. The docsite gate reads it. MV-O32, the first paragraph, was withdrawn when `run` came: OR50 replaces it (offline move run, Task 8).
 
 | id | file | text | status |
 |---|---|---|---|
-| MV-O32 | docs/site/cli.md | `carlos move offline` moves one instance with planned downtime, one step at a time. It is for operators, works with host claims and Phase 1 moves off, and never acts on its own: each verb does one step and says which verb comes next. | approved |
 | MV-O33 | docs/site/cli.md | The instance is offline from `start` until `open`. Until `open`, `abort` puts it back where it was with nothing lost. After `open`, moving it back is a new move. | approved |
 
 The offline transitions' refusals (fix round 1, review M4). A refusal that names no value is a whole sentence; the ones that name a value are one format. The no-move, same-region, malformed-start, replica and in-flight refusals reuse the existing rows (MV-N45, MV-N16, MV-N14, MV-N44, MV-N43).
@@ -694,13 +693,12 @@ A door's answer to a box report it cannot believe for its age (harness Run 9, fi
 
 MV-O179 and MV-O180 are console door refusals (`internal/console/apiinstancemove_offline.go`), lower case like the other door sentences. MV-O179 answers a `stage` or `start` that names another region than the one the instance is staged for (`<to>` is that region's name). MV-O180 is the stage door's own box rule: every box in both regions must publish `offline-stage-1`.
 
-MV-O181 is the usage line with `stage` added. It replaces MV-O56, whose withdrawal Luna approved with it. MV-O182 to MV-O188 are `carlos move offline` output (`move.go`): what `stage` says when it posts and when its round has run, what `status` says while the move is staging, and what `abort` says for a move that was staged and never started (nothing is moved back, only the staged copy is removed). In MV-O183, `<staged>` and `<total>` are object counts, `<staged_mb>` and `<total_mb>` are megabytes with one decimal, and `<time>` is the round's end as `2006-01-02 15:04 UTC`. In MV-O185, `<reason>` is the stager box's own diagnostic, not copy. MV-O189 is the CLI page's paragraph for `stage`.
+MV-O181 is the usage line with `stage` added. It replaces MV-O56, whose withdrawal Luna approved with it. MV-O181 was withdrawn in turn when `run` came: OR66 replaces it (offline move run, Task 8). MV-O182 to MV-O188 are `carlos move offline` output (`move.go`): what `stage` says when it posts and when its round has run, what `status` says while the move is staging, and what `abort` says for a move that was staged and never started (nothing is moved back, only the staged copy is removed). In MV-O183, `<staged>` and `<total>` are object counts, `<staged_mb>` and `<total_mb>` are megabytes with one decimal, and `<time>` is the round's end as `2006-01-02 15:04 UTC`. In MV-O185, `<reason>` is the stager box's own diagnostic, not copy. MV-O189 is the CLI page's paragraph for `stage`.
 
 | id | file | text | status |
 |---|---|---|---|
 | MV-O179 | internal/console/apiinstancemove_offline.go | <host> is staged for <to>. abort the move to move it to another region | approved |
 | MV-O180 | internal/console/apiinstancemove_offline.go | <box> cannot stage an offline move. it runs an older release | approved |
-| MV-O181 | move.go | carlos move offline needs stage, start, seal, flip, open, finish, abort or status. | approved |
 | MV-O182 | move.go | Staging <host> in <to>. <host> keeps serving while the data is copied. | approved |
 | MV-O183 | move.go | Staged <staged> of <total> objects for <host> in <to> (<staged_mb> of <total_mb> MB) at <time>. | approved |
 | MV-O184 | move.go | <host> keeps serving. Run carlos move offline start --host <host> --to <to> when you are ready to take it offline. | approved |
@@ -737,3 +735,93 @@ A live link the target box still kept for the host from an earlier time it ran t
 | MV-O202 | move.go | Nothing moved. The stage of <host> was abandoned, and <host> kept serving in <from>. | approved |
 | MV-O203 | docs/site/cli.md | `stage` and `start` refuse an offline move when a box in the target region still holds a live link for the instance from an earlier time it ran there, or has more live links than its report can carry. The refusal names the box and says what it found. | approved |
 | MV-O204 | internal/console/apiinstancemove_offline_facts.go | <box> holds more live links than it can report, so stage and start cannot tell whether one is for <host>. see the offline move runbook | approved |
+
+## Offline move run (`carlos move offline run`)
+
+Approved by Luna on 2026-11-15 under Paul's 2026-10-25 delegation (deck `docs/drafts/offline-move-run/copy-review/strings.json`, UX pass in that directory's README; OR02, OR05, OR06, OR21, OR25 and OR29 as Luna changed them). The deck's `%s` and `%d` are written here as `<placeholders>`; the words are the deck's. A step line is `<time>  <step>  <fact>`: OR11 is written before the POST, then `, ` and OR12, OR13 or OR14 once it answers, and OR15 after `. ` for `start`. The step column (a verb, `waiting`, `check` or `limit`), the separators and the commands printed under OR24, OR27 and OR29 are not sentences and have no rows. OR13's `<console sentence>` is the console's own refusal (server text), or MV-N368 when it gave none. OR45's `<system error>` is the OS's error (movesDiagnosticWrites).
+
+| id | file | text | status |
+|---|---|---|---|
+| OR01 | move_offline_run.go | carlos move offline run --host <host> --to <region> [--resume <move-id>] [--no-finish] [--max-offline <duration>] [--probe-path <path>] [--log <file>] | approved |
+| OR02 | move_offline_run.go | run carries the move through each step: it stages the data, takes the instance offline, copies it, starts it in the new region and checks that it answers. If a step fails or takes too long before it opens, it moves the instance back. | approved |
+| OR03 | move.go | carry on the move with this id from wherever it stands | approved |
+| OR04 | move.go | stop once the instance is served from the new region, before the old region is cleaned up | approved |
+| OR05 | move.go | when to move the instance back if it is still offline (default 15m) | approved |
+| OR06 | move.go | the path run checks after the instance opens (default /) | approved |
+| OR07 | move.go | also write each step to this file | approved |
+| OR10 | move_offline_run.go | Move <id>. | approved |
+| OR11 | move_offline_run.go | sent | approved |
+| OR12 | move_offline_run.go | accepted | approved |
+| OR13 | move_offline_run.go | refused: <console sentence> | approved |
+| OR14 | move_offline_run.go | no answer, checking where the move stands | approved |
+| OR15 | move_offline_run.go | Offline from now. | approved |
+| OR16 | move_offline_run.go | <staged> of <total> objects (<staged MB> of <total MB> MB) | approved |
+| OR17 | move_offline_run.go | no change for <duration>, woke the boxes | approved |
+| OR18 | move_offline_run.go | <url> answered <status> | approved |
+| OR19 | move_offline_run.go | <url> did not answer within <duration> | approved |
+| OR20 | move_offline_run.go | offline for <duration>, over the limit. Moving it back to <from>. | approved |
+| OR21 | move_offline_run.go | The <step> step took over <duration>. Moving it back to <from>. | approved |
+| OR22 | move_offline_run.go | Moving it back to <from>. | approved |
+| OR23 | move_offline_run.go | Stopped staging after <rounds> rounds: each still copied over 1 MB. <host> keeps serving and nothing went offline. | approved |
+| OR24 | move_offline_run.go | <host> is open in <to> but not finished. Check the site, then run: | approved |
+| OR25 | move_offline_run.go | <host> now has a different move (<id>). This run sent nothing for that move and stopped. | approved |
+| OR26 | move_offline_run.go | <host>'s move is <id>, not <resume id>. Nothing was sent. | approved |
+| OR27 | move_offline_run.go | <host> already has a move in flight (<id>). See where it is, then carry it on: | approved |
+| OR28 | move_offline_run.go | Moving <host> back to <from>. Press Ctrl-C again to stop watching. | approved |
+| OR29 | move_offline_run.go | Stopped watching. The move is still running. To see where it is, run: | approved |
+| OR40 | move_offline_run.go | <host> is already served from <to>, so the move is not undone. Stopped watching. | approved |
+| OR45 | move_offline_run.go | cannot write the log <path>: <system error> | approved |
+
+`carlos move offline status` leads with the state (OR30 to OR38, one per record state), then a block of label and value rows (OR41's labels, in that order) and then the item, report and left lines as before. OR42 is the move row, OR43 the offline row (only once the move started: not while staging, not for an abandoned stage; for an open move, until it opened), OR44 follows the forward command while the console has not cleared that step. The this-step row's value is a duration, the waiting row's the console's own sentence, and the forward and back rows' commands; none of them is a sentence. The rows are written by `offlineStatusRow`, not a sink: their fixed words are these rows.
+
+| id | file | text | status |
+|---|---|---|---|
+| OR30 | move.go | Staging | approved |
+| OR31 | move.go | Stopping | approved |
+| OR32 | move.go | Copying | approved |
+| OR33 | move.go | Copied | approved |
+| OR34 | move.go | Starting in <to> | approved |
+| OR35 | move.go | Ready to open | approved |
+| OR36 | move.go | Open | approved |
+| OR37 | move.go | Finishing | approved |
+| OR38 | move.go | Moving back | approved |
+| OR41 | move.go | move | offline | this step | waiting | forward | back | approved |
+| OR42 | move.go | <id>, <from> to <to> | approved |
+| OR43 | move.go | <duration>, since <time> | approved |
+| OR44 | move.go | , when ready | approved |
+
+## Offline move run: the CLI page and the usage line (Task 8)
+
+Task 8 of the offline move run plan (deck `docs/drafts/offline-move-run/copy-review/strings-task8.json`). Approved by Luna on 2026-11-15 under Paul's 2026-10-25 delegation; OR50, OR62 and OR63 as Luna changed them. OR50 replaces MV-O32, whose “never acts on its own” stopped being true with `run`; MV-O32 is withdrawn. The page's two examples are deck rows OR52 (`run`) and OR64 (`status`) and have no rows here: they are fenced output whose lines are approved rows already (M-C1, OR10 to OR18, OR35, OR41 to OR43, MovedLine) and the console's own waiting sentence. OR58 to OR62 are the meaning cells of `run`'s exit-code table, for `0`, `3`, `4`, `5` and `1`; OR61, the `5` cell, was withdrawn for OR77 (the branch review's fixes, below), and Luna amended OR62 with those fixes ("opened" for "written": a log write that fails mid-run does not end the run). OR66 is `moveOfflineUsage` with `run` added. It replaces MV-O181, which is withdrawn.
+
+| id | file | text | status |
+|---|---|---|---|
+| OR50 | docs/site/cli.md | `carlos move offline` moves one instance with planned downtime. It is for operators. `run` carries a move through every step. Each other verb does one step and says which verb comes next. | approved |
+| OR51 | docs/site/cli.md | `run` copies the instance’s data while it still serves, then takes it offline and runs `start`, `seal`, `flip` and `open` in turn. Once the instance answers in the new region, it runs `finish`. It prints one line per step with the time, and an indented line when the console starts waiting on a box: | approved |
+| OR53 | docs/site/cli.md | Before `open`, if a step fails or takes too long, `run` moves the instance back and exits 3. `--max-offline` sets how long the instance may stay offline before that happens (15 minutes by default). After `open`, `run` never moves it back. If the instance does not answer within 2 minutes of `open`, `run` stops with exit 4 and leaves `finish` to you. | approved |
+| OR54 | docs/site/cli.md | `--no-finish` stops once the instance is served from the new region, so you can check it before `finish` cleans up the old one. `--probe-path` is the path `run` checks after `open` (`/` by default). `--log` also writes every line to a file. | approved |
+| OR55 | docs/site/cli.md | The first Ctrl-C before `open` moves the instance back. A second one stops watching and leaves the move running. After `open`, Ctrl-C only stops watching. | approved |
+| OR56 | docs/site/cli.md | On Linux and macOS a dropped SSH connection does not stop `run`. If `run` stops for any other reason, the move waits where it is, even while the instance is offline. Run `status` first. Then use `run --resume <move-id>` to carry the move on from where it stands, or, before `open`, `abort` and then `finish` to move it back. Without `--resume`, `run` refuses a host that already has a move. | approved |
+| OR57 | docs/site/cli.md | `run` ends with one of these exit codes: | approved |
+| OR58 | docs/site/cli.md | the move finished, or is open with `--no-finish` | approved |
+| OR59 | docs/site/cli.md | the instance was moved back | approved |
+| OR60 | docs/site/cli.md | `run` stopped, and you decide what comes next | approved |
+| OR62 | docs/site/cli.md | the console could not be reached or answered with an error, or the `--log` file could not be opened | approved |
+| OR63 | docs/site/cli.md | `status` leads with the state, then shows the move, how long the instance has been offline when that applies, how long it has been in this step, and the one command forward and the one back: | approved |
+| OR65 | docs/site/cli.md | While the console waits on a box, a `waiting` row says what for, and the forward command ends with “when ready”. Under the block, `status` lists each item the move checks and each box’s report. | approved |
+| OR66 | move.go | carlos move offline needs run, stage, start, seal, flip, open, finish, abort or status. | approved |
+
+## Offline move run: the branch review's fixes (Astra round 1)
+
+Sentences the fixes for Astra's whole-branch review of `offline-move-run` (round 1) need. OR77 is the CLI page's exit-5 cell; it replaces OR61, withdrawn here (the page carries OR77). Deck `docs/drafts/offline-move-run/copy-review/strings-fix.json`, approved by Luna on 2026-11-15 under Paul's 2026-10-25 delegation; OR76 as Luna changed it.
+
+| id | file | text | status |
+|---|---|---|---|
+| OR70 | move_offline_run.go | Stopped. Nothing was sent. | approved |
+| OR71 | move_offline_run.go | No status from the console for <duration>. run keeps asking. To see where the move is, run: | approved |
+| OR72 | move_offline_run.go | The move could not finish a step: <reason>. | approved |
+| OR73 | move_offline_run.go | The last staging round failed: <reason>. <host> keeps serving and nothing went offline. | approved |
+| OR74 | move.go | Checking the copy | approved |
+| OR75 | move.go | Copy failed | approved |
+| OR76 | move_offline_run.go | Stopped staging after <tries> tries without starting a round. <host> keeps serving and nothing went offline. | approved |
+| OR77 | docs/site/cli.md | refused before anything was written: by the console, at the first status read or the first stage (`--resume` included), or by `carlos` itself (run as root, or with no console) | approved |

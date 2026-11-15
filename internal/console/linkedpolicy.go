@@ -202,6 +202,7 @@ var linkedPolicies = map[string]linkedPolicy{
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/open":   linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/finish": linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/abort":  linkedRefuse,
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/nudge":  linkedRefuse,
 	"DELETE /api/cli/apps/{account}/{app}/instances/{host}":                   linkedRefuse,
 	"PUT /api/cli/apps/{account}/{app}/instances/{host}/import":               linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/import/stopped":      linkedRefuse,

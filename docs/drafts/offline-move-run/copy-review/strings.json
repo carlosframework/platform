@@ -1,0 +1,339 @@
+[
+  {
+    "id": "OR01",
+    "section": "Help",
+    "label": "Usage line",
+    "text": "carlos move offline run --host <host> --to <region> [--resume <move-id>] [--no-finish] [--max-offline <duration>] [--probe-path <path>] [--log <file>]",
+    "context": "Synopsis in carlos move offline help.",
+    "notes": "Only words in angle brackets are copy.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR02",
+    "section": "Help",
+    "label": "What run does",
+    "text": "run carries the move through each step: it stages the data, takes the instance offline, copies it, starts it in the new region and checks that it answers. If a step fails or takes too long before it opens, it moves the instance back.",
+    "context": "Paragraph under the usage line.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR03",
+    "section": "Help",
+    "label": "--resume",
+    "text": "carry on the move with this id from wherever it stands",
+    "context": "Flag help.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR04",
+    "section": "Help",
+    "label": "--no-finish",
+    "text": "stop once the instance is served from the new region, before the old region is cleaned up",
+    "context": "Flag help.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR05",
+    "section": "Help",
+    "label": "--max-offline",
+    "text": "when to move the instance back if it is still offline (default 15m)",
+    "context": "Flag help.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR06",
+    "section": "Help",
+    "label": "--probe-path",
+    "text": "the path run checks after the instance opens (default /)",
+    "context": "Flag help.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR07",
+    "section": "Help",
+    "label": "--log",
+    "text": "also write each step to this file",
+    "context": "Flag help.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR10",
+    "section": "run lines",
+    "label": "Header move id",
+    "text": "Move %s.",
+    "context": "Appended to the reused 'Moving <host> from <from> to <to>.' line; %s is the move id, e.g. m-4f2a.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR11",
+    "section": "run lines",
+    "label": "Step sent",
+    "text": "sent",
+    "context": "Second word of a step line, printed before the request goes out. Format: '<time>  <step>  sent, accepted'.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR12",
+    "section": "run lines",
+    "label": "Step accepted",
+    "text": "accepted",
+    "context": "Appended after 'sent, ' when the console accepts the step.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR13",
+    "section": "run lines",
+    "label": "Step refused",
+    "text": "refused: %s",
+    "context": "Appended when the console refuses; %s is the console's own sentence.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR14",
+    "section": "run lines",
+    "label": "No answer",
+    "text": "no answer, checking where the move stands",
+    "context": "Appended when the request got no reply; run reads the status next instead of sending again.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR15",
+    "section": "run lines",
+    "label": "Offline from now",
+    "text": "Offline from now.",
+    "context": "Appended to the start step's 'sent, accepted'.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR16",
+    "section": "run lines",
+    "label": "Stage progress",
+    "text": "%d of %d objects (%s of %s MB)",
+    "context": "A stage round's result on its own line. Numbers only.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR17",
+    "section": "run lines",
+    "label": "Nudge",
+    "text": "no change for %s, woke the boxes",
+    "context": "Step column reads 'waiting'. %s is e.g. '30 s'.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR18",
+    "section": "run lines",
+    "label": "Probe passed",
+    "text": "%s answered %d",
+    "context": "Step column reads 'check'. %s is the URL, %d the HTTP status.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR19",
+    "section": "run lines",
+    "label": "Probe failed",
+    "text": "%s did not answer within %s",
+    "context": "Step column reads 'check'. %s URL, %s e.g. '2 min'. Exit 4 follows.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR20",
+    "section": "run lines",
+    "label": "Over offline limit",
+    "text": "offline for %s, over the limit. Moving it back to %s.",
+    "context": "Step column reads 'limit'. %s e.g. '15 min', %s the old region's label.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR21",
+    "section": "run lines",
+    "label": "Step too slow",
+    "text": "The %s step took over %s. Moving it back to %s.",
+    "context": "Step column reads 'limit'. %s the step (e.g. 'seal'), %s e.g. '10 min', %s the old region.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR22",
+    "section": "run lines",
+    "label": "Moving back after a failure",
+    "text": "Moving it back to %s.",
+    "context": "Printed after the reused failure sentence; %s the old region.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR23",
+    "section": "run lines",
+    "label": "Staging never settles",
+    "text": "Stopped staging after %d rounds: each still copied over 1 MB. %s keeps serving and nothing went offline.",
+    "context": "Step column reads 'limit'. Writes keep arriving faster than staging catches up: five answered rounds each copied over 1 MB (only such rounds count). run then abandons the stage (abort, then finish), so it exits 3.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR24",
+    "section": "run stops",
+    "label": "Open but not finished",
+    "text": "%s is open in %s but not finished. Check the site, then run:",
+    "context": "Exit 4 after a failed check. The next line is the finish command.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR25",
+    "section": "run stops",
+    "label": "Another move took over",
+    "text": "%s now has a different move (%s). This run sent nothing for that move and stopped.",
+    "context": "Exit 4. %s host, %s the other move id.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR26",
+    "section": "run stops",
+    "label": "Wrong --resume id",
+    "text": "%s's move is %s, not %s. Nothing was sent.",
+    "context": "Exit 4 before any request.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR27",
+    "section": "run stops",
+    "label": "Move already in flight",
+    "text": "%s already has a move in flight (%s). See where it is, then carry it on:",
+    "context": "run without --resume refuses. Two commands follow: status, and run --resume.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR28",
+    "section": "Ctrl-C",
+    "label": "First Ctrl-C before open",
+    "text": "Moving %s back to %s. Press Ctrl-C again to stop watching.",
+    "context": "Then run aborts and follows through to finish.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR29",
+    "section": "Ctrl-C",
+    "label": "Second Ctrl-C",
+    "text": "Stopped watching. The move is still running. To see where it is, run:",
+    "context": "Next line is the status command.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR40",
+    "section": "Ctrl-C",
+    "label": "Ctrl-C after open",
+    "text": "%s is already served from %s, so the move is not undone. Stopped watching.",
+    "context": "After open run never aborts.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR30",
+    "section": "status",
+    "label": "State: staging",
+    "text": "Staging",
+    "context": "First line of status. The instance is still serving from the old region.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR31",
+    "section": "status",
+    "label": "State: stopping",
+    "text": "Stopping",
+    "context": "First line of status.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR32",
+    "section": "status",
+    "label": "State: sealing",
+    "text": "Copying",
+    "context": "First line of status.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR33",
+    "section": "status",
+    "label": "State: sealed",
+    "text": "Copied",
+    "context": "First line of status.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR34",
+    "section": "status",
+    "label": "State: landing",
+    "text": "Starting in %s",
+    "context": "First line; %s the new region.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR35",
+    "section": "status",
+    "label": "State: landed",
+    "text": "Ready to open",
+    "context": "First line of status.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR36",
+    "section": "status",
+    "label": "State: open",
+    "text": "Open",
+    "context": "First line of status.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR37",
+    "section": "status",
+    "label": "State: finishing",
+    "text": "Finishing",
+    "context": "First line of status.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR38",
+    "section": "status",
+    "label": "State: reverting",
+    "text": "Moving back",
+    "context": "First line of status.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR41",
+    "section": "status",
+    "label": "Row labels",
+    "text": "move | offline | this step | waiting | forward | back",
+    "context": "Left column labels of the status block, separated here by ' | '.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR42",
+    "section": "status",
+    "label": "Move row",
+    "text": "%s, %s to %s",
+    "context": "move id, old region, new region.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR43",
+    "section": "status",
+    "label": "Offline row",
+    "text": "%s, since %s",
+    "context": "duration e.g. '3 min 12 s', then a UTC time like 06:12:44Z.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR44",
+    "section": "status",
+    "label": "Forward row suffix",
+    "text": ", when ready",
+    "context": "Appended to the forward command when the console has not cleared it yet.",
+    "status": "approved (Luna, by Paul's delegation)"
+  },
+  {
+    "id": "OR45",
+    "section": "Errors",
+    "label": "Log file",
+    "text": "cannot write the log %s: %v",
+    "context": "%s the --log path, %v the system error. Exit 1 before anything is sent when the file cannot be opened. Once the run is under way a write to the file that fails says it once on standard error, and the run carries on (the move is never stopped for its log).",
+    "status": "approved (Luna, by Paul's delegation)"
+  }
+]
