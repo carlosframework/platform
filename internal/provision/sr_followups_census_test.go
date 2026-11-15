@@ -27,6 +27,18 @@ package provision
 //     a door box, through configAckStore's fleets/<fleet>/ prefix store. A
 //     config ack is not a host record and names no record key: nonrecord,
 //     sel:Put, as WriteConfigAck.
+//
+// Fleet drain follow-ups (#1008 T9 follow-ups), one re-digest:
+//   - internal/console/fleetrelabel.go Server.writeRelabels (record-writer):
+//     after the loop, when any relabel landed (moved > 0), it calls
+//     s.bumpSerial(ctx) once, announcing the pass's record writes so boxes
+//     converge now rather than at their next instance pass, as the label
+//     door announces its own. The detach doors reach this writer through
+//     relabelAfterDetach, which runs the fleet's relabel under the door's
+//     lock so a detached box's records move to a survivor at once. The
+//     record writes are unchanged: MarkFleetBoxLabelled, then
+//     provision.SetRecordFleetBox only; bumpSerial writes no record. Still
+//     record-writer, key:SetRecordFleetBox.
 func srFollowupsWriteCensusInventory() []censusEntry {
 	entries := append([]censusEntry(nil), flatPlansWriteCensusInventory()...)
 	for _, r := range []censusEntry{
@@ -34,6 +46,8 @@ func srFollowupsWriteCensusInventory() []censusEntry {
 		{"internal/appconfig/configack.go", "WriteConfigAck", "nonrecord", "sel:Put", "8dba7cab65ff994109d3edc75058101c90c2998f52afdce4734d29bb8259913c"},
 		{"internal/host/movesfinal.go", "sourceFinal.configAck", "nonrecord", "sel:Put", "29eb4a6dd1944a8ba33b8cdb3b794d45336557b988976fbbcd6ff77dd1e054b3"},
 		{"internal/appconfig/configack.go", "ReplaceConfigAckBlind", "nonrecord", "sel:Put", "4abea553f02c2bd0a520e6d1d39ccb79f4563a36d5575a49c2d29513f701edea"},
+		// Fleet drain follow-ups (#1008 T9): one bumpSerial after the loop when a relabel landed, and the detach doors' relabel reaches it; same typed SetRecordFleetBox write, no new record key.
+		{"internal/console/fleetrelabel.go", "Server.writeRelabels", "record-writer", "key:SetRecordFleetBox", "2c69e710573d6da5de7622b825e822140d51b8f6c94621d5697dcbca1cfe3bb2"},
 	} {
 		replaced := false
 		for i, e := range entries {

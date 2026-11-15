@@ -506,6 +506,294 @@ func TestDrainRefusesAnUnmanagedRecord(t *testing.T) {
 	}
 }
 
+// blogRecBytes is the raw object of blog's record of h.
+func blogRecBytes(t *testing.T, fx *consoleFixture, h string) []byte {
+	t.Helper()
+	b, _, err := fx.rel.Get(context.Background(), provision.RecordKey(fx.sqid, "blog", h))
+	if err != nil {
+		t.Fatalf("read blog's record of %s: %v", h, err)
+	}
+	return b
+}
+
+// #1008 T9 finding 1: an app in the Trash blocked every drain of its
+// fleet until it purged. An unlabelled record of an app whose marker is
+// read and whose production flag is clear is not served by any box, is
+// still carried by every other box, and comes back on restore, so it no
+// longer holds the drain. Its record is not written.
+func TestDrainSkipsATrashedAppsUnlabelledRecord(t *testing.T) {
+	ctx := context.Background()
+	fx, _, reg := fleetBoxWorld(t, "code-rl-drain-trash", "pi-1", "pi-2")
+	placeBlog(t, fx)
+	putFleetRecord(t, fx, "shop", "a.example.com", func(r *provision.Record) { r.FleetBox = "pi-1" })
+	putFleetRecord(t, fx, "blog", "x.example.com", nil) // unlabelled: every box carries it
+	before := blogRecBytes(t, fx, "x.example.com")      // raw object bytes, for "not written"
+
+	// Baseline: live, it strands the drain (as TestDrainRefusesAnUnmanagedRecord/unlabelled).
+	if stuck, err := fx.srv.drainBox(ctx, "pi", "pi-1"); err != nil || !slices.Equal(stuck, []string{"blog"}) {
+		t.Fatalf("live: drainBox = %v, %v; want blog stranded", stuck, err)
+	}
+	if err := release.TrashApp(ctx, fx.rel, fx.sqid, "blog", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	stuck, err := fx.srv.drainBox(ctx, "pi", "pi-1")
+	if err != nil || len(stuck) != 0 {
+		t.Fatalf("trashed: drainBox = %v, %v; want nothing stranded", stuck, err)
+	}
+	if r := shopRec(t, fx, "a.example.com"); r.FleetBox != "pi-2" || !r.FleetBoxMoved {
+		t.Fatalf("shop's record after the drain: %+v; want moved to pi-2", r)
+	}
+	if b := boxRow(t, reg, "pi-1"); b.DrainingSince == 0 {
+		t.Fatal("the drain did not mark pi-1 draining")
+	}
+	if got := blogRecBytes(t, fx, "x.example.com"); !bytes.Equal(got, before) {
+		t.Fatalf("the trashed app's record was written:\n%s\nwant\n%s", got, before)
+	}
+	// Restore keeps working: the marker goes and the record is there,
+	// unlabelled, on the fleet, for the remaining boxes to mint.
+	if err := release.RestoreApp(ctx, fx.rel, fx.sqid, "blog"); err != nil {
+		t.Fatal(err)
+	}
+	r, err := provision.GetRecord(ctx, fx.rel, fx.sqid, "blog", "x.example.com")
+	if err != nil || r.Retired || r.Region != "fleet/pi" {
+		t.Fatalf("after restore: %+v, %v; want the record kept on fleet/pi", r, err)
+	}
+	wantNoLabel(t, r)
+}
+
+// Fix round 1 (review P1): the excuse needs a box that stays. On a
+// one-box fleet a trashed app's unlabelled record still strands the drain,
+// since a restore racing the drain would leave the instance on no box. The
+// trash state is not even read there.
+func TestDrainOfTheLastBoxStillRefusesATrashedApp(t *testing.T) {
+	ctx := context.Background()
+	fx, _, reg := fleetBoxWorld(t, "code-rl-trash-last", "pi-1")
+	placeBlog(t, fx)
+	putFleetRecord(t, fx, "blog", "x.example.com", nil)
+	if err := release.TrashApp(ctx, fx.rel, fx.sqid, "blog", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	cs := newCountStore(fx.rel)
+	fx.srv.cfg.Releases = cs
+	stuck, err := fx.srv.drainBox(ctx, "pi", "pi-1")
+	if err != nil || !slices.Equal(stuck, []string{"blog"}) {
+		t.Fatalf("drainBox = %v, %v; want blog stranded", stuck, err)
+	}
+	if n := cs.recordPuts(); n != 0 {
+		t.Fatalf("a refused drain wrote %d records", n)
+	}
+	if n := cs.getsOf(release.AppTombstoneKey(fx.sqid, "blog")); n != 0 {
+		t.Fatalf("the trash marker was read %d times with no box to stay", n)
+	}
+	if b := boxRow(t, reg, "pi-1"); b.DrainingSince != 0 {
+		t.Fatal("a refused drain marked the box draining")
+	}
+}
+
+// restoreOnGet restores app blog (deletes its trash marker) once, just
+// after the first read of key: a restore landing between the drain's trash
+// read and the drain's end.
+type restoreOnGet struct {
+	release.Store
+	key  string
+	fx   *consoleFixture
+	done bool
+}
+
+func (r *restoreOnGet) Get(ctx context.Context, key string) ([]byte, string, error) {
+	body, etag, err := r.Store.Get(ctx, key)
+	if key == r.key && !r.done {
+		r.done = true
+		if rerr := release.RestoreApp(ctx, r.fx.rel, r.fx.sqid, "blog"); rerr != nil {
+			return nil, "", rerr
+		}
+	}
+	return body, etag, err
+}
+
+// Fix round 1 (review P1), the race: blog is restored after the drain read
+// its trash marker and before the drain ends. The drain still succeeds,
+// excusing the record, and that is safe: the record was not written, so it
+// is still unlabelled on the fleet, and the surviving box pi-2 is one a
+// record can be on, so the restored instance is carried by pi-2.
+func TestDrainRacingARestoreLeavesTheInstanceOnTheSurvivor(t *testing.T) {
+	ctx := context.Background()
+	fx, _, reg := fleetBoxWorld(t, "code-rl-trash-race", "pi-1", "pi-2")
+	placeBlog(t, fx)
+	putFleetRecord(t, fx, "blog", "x.example.com", nil)
+	before := blogRecBytes(t, fx, "x.example.com")
+	if err := release.TrashApp(ctx, fx.rel, fx.sqid, "blog", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	race := &restoreOnGet{Store: fx.rel, key: release.AppTombstoneKey(fx.sqid, "blog"), fx: fx}
+	fx.srv.cfg.Releases = race
+	stuck, err := fx.srv.drainBox(ctx, "pi", "pi-1")
+	if err != nil || len(stuck) != 0 {
+		t.Fatalf("drainBox = %v, %v; want nothing stranded", stuck, err)
+	}
+	if !race.done {
+		t.Fatal("the drain never read the trash marker, so the witness proves nothing")
+	}
+	if tomb, err := release.ReadAppTombstone(ctx, fx.rel, fx.sqid, "blog"); err != nil || tomb != nil {
+		t.Fatalf("blog is still in the trash (%v, %v); the restore did not land", tomb, err)
+	}
+	if b := boxRow(t, reg, "pi-1"); b.DrainingSince == 0 {
+		t.Fatal("the drain did not mark pi-1 draining")
+	}
+	if got := blogRecBytes(t, fx, "x.example.com"); !bytes.Equal(got, before) {
+		t.Fatalf("the excused record was written:\n%s\nwant\n%s", got, before)
+	}
+	r, err := provision.GetRecord(ctx, fx.rel, fx.sqid, "blog", "x.example.com")
+	if err != nil || r.Retired || r.Region != "fleet/pi" {
+		t.Fatalf("after the race: %+v, %v; want the record kept on fleet/pi", r, err)
+	}
+	wantNoLabel(t, r) // unlabelled: every box of the fleet carries it
+	v, err := fx.srv.loadFleetView(ctx, "pi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, stateless, err := fx.srv.movableVerified(ctx, *r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if to := v.chooseMoveDestination(r.Runtime == provision.RuntimeRootfsV1, stateless, "pi-1"); to != "pi-2" {
+		t.Fatalf("the restored instance's survivor = %q; want pi-2, able to run it (stateless %v): %+v", to, stateless, v.Boxes)
+	}
+}
+
+// Fix round 2 (review P1): the survivor must be able to run the release a
+// restore brings back. shop's trashed always-on stateless record is
+// unlabelled; pi-1 is at the stateless runtime floor, pi-2 only at the
+// label floor. Draining pi-1 would leave a restored shop on a box that
+// cannot run it, so the drain refuses, naming shop, and writes nothing.
+func TestDrainRefusesATrashedStatelessRecordWithNoCapableSurvivor(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	fx, _, reg := fleetBoxWorld(t, "code-rl-trash-stateless", "pi-1", "pi-2")
+	shipStatelessFloorRelease(t, fx, "shop", "v1")
+	if err := release.Promote(ctx, fx.rel, fx.priv, fx.sqid, "shop", "edge", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	piBeat(t, fx, "pi-1", true, now, release.StatelessRuntimeFloor)
+	piBeat(t, fx, "pi-2", true, now, release.FleetBoxLabelFloor)
+	putFleetRecord(t, fx, "shop", "a.example.com", func(r *provision.Record) {
+		r.Channel, r.Hibernate = "edge", new(bool) // always-on, unlabelled
+	})
+	if err := release.TrashApp(ctx, fx.rel, fx.sqid, "shop", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, stateless, err := fx.srv.movableVerified(ctx, *shopRec(t, fx, "a.example.com")); err != nil || !stateless {
+		t.Fatalf("movableVerified: stateless %v, %v; the witness needs a stateless release", stateless, err)
+	}
+	cs := newCountStore(fx.rel)
+	fx.srv.cfg.Releases = cs
+	stuck, err := fx.srv.drainBox(ctx, "pi", "pi-1")
+	if err != nil || !slices.Equal(stuck, []string{"shop"}) {
+		t.Fatalf("drainBox = %v, %v; want shop stranded", stuck, err)
+	}
+	if n := cs.recordPuts(); n != 0 {
+		t.Fatalf("a refused drain wrote %d records", n)
+	}
+	if b := boxRow(t, reg, "pi-1"); b.DrainingSince != 0 {
+		t.Fatal("a refused drain marked the box draining")
+	}
+}
+
+// The excuse is the box's own removable test (marker and production flag
+// both positively read, the flag clear) and covers unlabelled records
+// only. A trashed app the boxes still serve, or whose state cannot be
+// read, or whose record is labelled and cannot move, still strands the
+// drain with nothing written.
+func TestDrainStillRefusesATrashedAppTheBoxesServe(t *testing.T) {
+	// overwrite replaces the object at key with body.
+	overwrite := func(t *testing.T, fx *consoleFixture, key string, body []byte) {
+		t.Helper()
+		_, etag, err := fx.rel.Get(context.Background(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fx.rel.Put(context.Background(), key, body, etag); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		recMut func(*provision.Record)
+		// before runs before blog is trashed (the production flag cannot be
+		// set on a trashed app), after once it is.
+		before, after func(t *testing.T, fx *consoleFixture)
+	}{
+		{"production", nil, func(t *testing.T, fx *consoleFixture) {
+			if err := release.SetProduction(context.Background(), fx.rel, fx.priv, fx.sqid, "blog", true, "paul@keymail.dev"); err != nil {
+				t.Fatal(err)
+			}
+		}, nil},
+		{"unreadable marker", nil, nil, func(t *testing.T, fx *consoleFixture) {
+			overwrite(t, fx, release.AppTombstoneKey(fx.sqid, "blog"), []byte(`{"schema":2}`))
+		}},
+		{"unreadable flag", nil, nil, func(t *testing.T, fx *consoleFixture) {
+			if _, err := fx.rel.Put(context.Background(), release.ProductionKey(fx.sqid, "blog"), []byte("not a flag"), ""); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"labelled and unmovable", func(r *provision.Record) { r.FleetBox, r.Addr = "pi-1", "127.0.0.1:9000" }, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			fx, _, reg := fleetBoxWorld(t, "code-rl-trash-served-"+strings.ReplaceAll(tc.name, " ", "-"), "pi-1", "pi-2")
+			if !fx.srv.cfg.ReleasePub.Equal(fx.pub) {
+				t.Fatal("the fixture's console does not hold the release root's public key")
+			}
+			placeBlog(t, fx)
+			putFleetRecord(t, fx, "shop", "a.example.com", func(r *provision.Record) { r.FleetBox = "pi-1" })
+			putFleetRecord(t, fx, "blog", "x.example.com", tc.recMut)
+			if tc.before != nil {
+				tc.before(t, fx)
+			}
+			if err := release.TrashApp(ctx, fx.rel, fx.sqid, "blog", "paul@keymail.dev", time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			if tc.after != nil {
+				tc.after(t, fx)
+			}
+			cs := newCountStore(fx.rel)
+			fx.srv.cfg.Releases = cs
+			stuck, err := fx.srv.drainBox(ctx, "pi", "pi-1")
+			if err != nil || !slices.Equal(stuck, []string{"blog"}) {
+				t.Fatalf("drainBox = %v, %v; want blog stranded", stuck, err)
+			}
+			if n := cs.recordPuts(); n != 0 {
+				t.Fatalf("a refused drain wrote %d records", n)
+			}
+			if b := boxRow(t, reg, "pi-1"); b.DrainingSince != 0 {
+				t.Fatal("a refused drain marked the box draining")
+			}
+		})
+	}
+}
+
+// The trash state is read only for an app with an unlabelled record on the
+// fleet, and once per app per drain however many such records it has.
+func TestDrainReadsTrashStateOnlyForUnlabelledApps(t *testing.T) {
+	fx, _, _ := fleetBoxWorld(t, "code-rl-trash-reads", "pi-1", "pi-2")
+	placeBlog(t, fx)
+	putFleetRecord(t, fx, "shop", "a.example.com", func(r *provision.Record) { r.FleetBox = "pi-1" })
+	putFleetRecord(t, fx, "shop", "b.example.com", nil)
+	putFleetRecord(t, fx, "shop", "c.example.com", nil)
+	putFleetRecord(t, fx, "blog", "x.example.com", func(r *provision.Record) { r.FleetBox = "pi-1" })
+	cs := newCountStore(fx.rel)
+	fx.srv.cfg.Releases = cs
+	if _, err := fx.srv.drainBox(context.Background(), "pi", "pi-1"); err != nil {
+		t.Fatal(err)
+	}
+	if n := cs.getsOf(release.AppTombstoneKey(fx.sqid, "blog")); n != 0 {
+		t.Fatalf("blog, with no unlabelled record, had its trash marker read %d times", n)
+	}
+	if n := cs.getsOf(release.AppTombstoneKey(fx.sqid, "shop")); n != 1 {
+		t.Fatalf("shop's trash marker was read %d times; want once for its two unlabelled records", n)
+	}
+}
+
 // drainedPi1 is a world where pi-1 held a.example.com and was drained: its
 // record is on pi-2 and pi-1 is draining.
 func drainedPi1(t *testing.T, code string) (*consoleFixture, string, *registry.Registry) {
@@ -1017,6 +1305,413 @@ func TestLostBoxAndDrainLeaveAUnitInPlace(t *testing.T) {
 		}
 		if b := boxRow(t, reg, "pi-1"); b.DrainingSince != 0 {
 			t.Fatal("a refused drain marked the box draining")
+		}
+	})
+}
+
+// #1008 T9 finding 2: a two-box fleet loses a box. After detach-box
+// --terminated the records labelled to it stayed tied to it and answered
+// 503: the worker skipped fleets with fewer than two active boxes. The
+// worker now reads a one-box fleet whole when a detached box was ever
+// labelled, and moves those records to the survivor, restore-required
+// (R2). A record already on the survivor is not written.
+func TestDetachedBoxRecordsMoveToTheSoleSurvivor(t *testing.T) {
+	ctx := context.Background()
+	fx, _, reg := fleetBoxWorld(t, "code-rl-sole", "pi-1", "pi-2")
+	for _, h := range []string{"a.example.com", "b.example.com", "c.example.com"} {
+		putFleetRecord(t, fx, "shop", h, nil)
+	}
+	labelOn(t, fx, reg, "a.example.com", "pi-1")
+	labelOn(t, fx, reg, "b.example.com", "pi-2")
+	labelOn(t, fx, reg, "c.example.com", "pi-2")
+	if err := reg.SetFleetBoxStatus("pi", "pi-2", "detached"); err != nil { // the machine is gone
+		t.Fatal(err)
+	}
+	now := time.Now()
+	// The old gate: one active box is never Active.
+	if v, err := fx.srv.loadFleetViewAt(ctx, "pi", now); err != nil || v.Active || v.Complete {
+		t.Fatalf("plain view %+v, %v; want neither Active nor Complete", v, err)
+	}
+	cs := newCountStore(fx.rel)
+	fx.srv.cfg.Releases = cs
+	if err := fx.srv.fleetRelabelPass(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []string{"b.example.com", "c.example.com"} {
+		wantMovedTo(t, shopRec(t, fx, h), "pi-1")
+	}
+	if r := shopRec(t, fx, "a.example.com"); r.FleetBox != "pi-1" || r.FleetBoxMoved {
+		t.Fatalf("a was already on the survivor and was rewritten: %+v", r)
+	}
+	if n := cs.recordPuts(); n != 2 {
+		t.Fatalf("the pass wrote %d records; want 2", n)
+	}
+	// A second pass finds nothing to move.
+	cs.reset()
+	if err := fx.srv.fleetRelabelPass(ctx, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if n := cs.recordPuts(); n != 0 {
+		t.Fatalf("a second pass wrote %d records", n)
+	}
+}
+
+// wantMovedTo fails unless rec is labelled box, assigned now, and marked
+// moved, so it never starts empty there (R2).
+func wantMovedTo(t *testing.T, rec *provision.Record, box string) {
+	t.Helper()
+	if rec.FleetBox != box {
+		t.Fatalf("record %s labelled %q; want %q", rec.Host, rec.FleetBox, box)
+	}
+	at, err := time.Parse(time.RFC3339Nano, rec.FleetBoxAt)
+	if err != nil || time.Since(at) > time.Minute {
+		t.Fatalf("record %s assigned at %q (%v); want now", rec.Host, rec.FleetBoxAt, err)
+	}
+	if !rec.FleetBoxMoved {
+		t.Fatalf("%s moved without FleetBoxMoved: it could start empty (R2)", rec.Host)
+	}
+}
+
+// soleSurvivorWorld is pi-1 holding a and pi-2 holding b and c, both boxes
+// marked labelled, each record labelled at its creation with mut applied
+// (a rootfs record's runtime is fixed when it is created).
+func soleSurvivorWorld(t *testing.T, code string, mut func(*provision.Record)) (*consoleFixture, string, *registry.Registry) {
+	t.Helper()
+	fx, token, reg := fleetBoxWorld(t, code, "pi-1", "pi-2")
+	for _, b := range []string{"pi-1", "pi-2"} {
+		if err := reg.MarkFleetBoxLabelled("pi", b, time.Now().UnixNano()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for h, box := range map[string]string{"a.example.com": "pi-1", "b.example.com": "pi-2", "c.example.com": "pi-2"} {
+		putFleetRecord(t, fx, "shop", h, func(r *provision.Record) {
+			r.FleetBox, r.FleetBoxAt = box, time.Now().UTC().Format(time.RFC3339Nano)
+			if mut != nil {
+				mut(r)
+			}
+		})
+	}
+	return fx, token, reg
+}
+
+// The detach doors move the detached box's records at once, under the
+// lock they hold, with no worker pass, and answer as before.
+func TestDetachDoorMovesTheDetachedBoxesRecords(t *testing.T) {
+	for _, door := range []string{"api", "page"} {
+		t.Run(door, func(t *testing.T) {
+			fx, token, reg := soleSurvivorWorld(t, "code-rl-door-sole-"+door, nil)
+			if door == "api" {
+				if code, raw := detachAPI(t, fx, token, "pi-2", true); code != http.StatusOK || strings.TrimSpace(raw) != "{}" {
+					t.Fatalf("API detach = %d %s; want 200 {}", code, raw)
+				}
+			} else if body := detachPage(t, fx, "pi-2", true); !strings.Contains(body, "Detached pi/pi-2.") {
+				t.Fatalf("page detach shows no confirmation:\n%s", body)
+			}
+			if b := boxRow(t, reg, "pi-2"); b.Status != "detached" {
+				t.Fatalf("box %+v; want detached", b)
+			}
+			for _, h := range []string{"b.example.com", "c.example.com"} {
+				wantMovedTo(t, shopRec(t, fx, h), "pi-1")
+			}
+			if r := shopRec(t, fx, "a.example.com"); r.FleetBox != "pi-1" || r.FleetBoxMoved {
+				t.Fatalf("a was rewritten: %+v", r)
+			}
+		})
+	}
+}
+
+// The sole survivor is a destination only as chooseMoveDestination allows:
+// a stale, draining, not-ready (for a rootfs record) or below-floor
+// survivor takes nothing.
+func TestSoleSurvivorMustBeAValidDestination(t *testing.T) {
+	cases := []struct {
+		name  string
+		mut   func(*provision.Record)
+		setup func(t *testing.T, fx *consoleFixture, reg *registry.Registry, now time.Time)
+		log   string
+	}{
+		{name: "stale", setup: func(t *testing.T, fx *consoleFixture, reg *registry.Registry, now time.Time) {
+			piBeat(t, fx, "pi-1", true, now.Add(-21*time.Minute), release.FleetRecordLabelFloor)
+		}},
+		{name: "draining", setup: func(t *testing.T, fx *consoleFixture, reg *registry.Registry, now time.Time) {
+			if _, err := reg.SetFleetBoxDraining("pi", "pi-1", now.UnixNano()); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "rootfs not ready", mut: func(r *provision.Record) {
+			alwaysOn := false
+			r.Runtime, r.Hibernate = provision.RuntimeRootfsV1, &alwaysOn
+		},
+			setup: func(t *testing.T, fx *consoleFixture, reg *registry.Registry, now time.Time) {
+				piBeat(t, fx, "pi-1", false, now, release.FleetRecordLabelFloor)
+			}},
+		{name: "below the label floor", log: "relabelling is paused",
+			setup: func(t *testing.T, fx *consoleFixture, reg *registry.Registry, now time.Time) {
+				piBeat(t, fx, "pi-1", true, now, "v0.32.0")
+			}},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			now := time.Now()
+			fx, _, reg := soleSurvivorWorld(t, "code-rl-sole-bad-"+string(rune('a'+i)), tc.mut)
+			if err := reg.SetFleetBoxStatus("pi", "pi-2", "detached"); err != nil {
+				t.Fatal(err)
+			}
+			tc.setup(t, fx, reg, now)
+			cs := newCountStore(fx.rel)
+			fx.srv.cfg.Releases = cs
+			var logs bytes.Buffer
+			restore := captureLogTo(&logs)
+			err := fx.srv.fleetRelabelPass(ctx, now)
+			restore()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r := shopRec(t, fx, "b.example.com"); r.FleetBox != "pi-2" || r.FleetBoxMoved {
+				t.Fatalf("b moved to an invalid survivor: %+v", r)
+			}
+			if n := cs.recordPuts(); n != 0 {
+				t.Fatalf("the pass wrote %d records; want none", n)
+			}
+			if tc.log != "" && !strings.Contains(logs.String(), tc.log) {
+				t.Fatalf("no %q line in the log:\n%s", tc.log, logs.String())
+			}
+		})
+	}
+}
+
+// R3 across a detach: an always-on stateless record on a detached box moves
+// to the sole survivor only when it runs the stateless runtime floor.
+func TestDetachedStatelessRecordNeedsTheRuntimeFloor(t *testing.T) {
+	for _, tc := range []struct {
+		name, survivor string
+		moves          bool
+	}{
+		{"survivor at the label floor", release.FleetBoxLabelFloor, false},
+		{"survivor at the runtime floor", release.StatelessRuntimeFloor, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			code := "code-r3-detached-stay"
+			if tc.moves {
+				code = "code-r3-detached-move"
+			}
+			fx, reg := statelessShopWorldOn(t, code, "edge", now,
+				map[string]string{"pi-1": release.StatelessRuntimeFloor, "pi-2": tc.survivor})
+			if err := reg.MarkFleetBoxLabelled("pi", "pi-1", now.UnixNano()); err != nil {
+				t.Fatal(err)
+			}
+			if err := reg.SetFleetBoxStatus("pi", "pi-1", "detached"); err != nil {
+				t.Fatal(err)
+			}
+			if err := fx.srv.fleetRelabelPass(context.Background(), now); err != nil {
+				t.Fatal(err)
+			}
+			r := shopRec(t, fx, "a.example.com")
+			if tc.moves {
+				wantMovedTo(t, r, "pi-2")
+			} else if r.FleetBox != "pi-1" || r.FleetBoxMoved {
+				t.Fatalf("a stateless record moved below the runtime floor: %+v", r)
+			}
+		})
+	}
+}
+
+// Request budget: a one-box fleet is read whole only when a detached box
+// was labelled. Without one, a pass lists no records and writes none.
+func TestOneBoxFleetReadsNoInventoryWithoutAGoneLabelledBox(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		second bool
+	}{
+		{"never had a second box", false},
+		{"detached box never labelled", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code := "code-rl-onebox-lone"
+			if tc.second {
+				code = "code-rl-onebox-unlabelled"
+			}
+			fx, _, reg := fleetBoxWorld(t, code, "pi-1")
+			putFleetRecord(t, fx, "shop", "a.example.com", nil)
+			labelOn(t, fx, reg, "a.example.com", "pi-1")
+			if tc.second {
+				registerFleetBox(t, reg, "pi", "pi-2")
+				if err := reg.SetFleetBoxStatus("pi", "pi-2", "detached"); err != nil {
+					t.Fatal(err)
+				}
+				if b := boxRow(t, reg, "pi-2"); b.LabelledAt != 0 {
+					t.Fatalf("pi-2 is labelled: %+v", b)
+				}
+			}
+			cs := newCountStore(fx.rel)
+			fx.srv.cfg.Releases = cs
+			if err := fx.srv.fleetRelabelPass(context.Background(), time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			if n := cs.listsOf(provision.RecordsPrefix(fx.sqid, "shop"), provision.SidecarsPrefix(fx.sqid, "shop")); n != 0 {
+				t.Fatalf("the pass listed shop's records %d times; want none", n)
+			}
+			if n := cs.recordPuts(); n != 0 {
+				t.Fatalf("the pass wrote %d records; want none", n)
+			}
+		})
+	}
+}
+
+func TestGoneLabelledBox(t *testing.T) {
+	box := func(label, status string, labelledAt int64) registry.FleetBox {
+		return registry.FleetBox{Fleet: "pi", Label: label, Status: status, LabelledAt: labelledAt}
+	}
+	for _, tc := range []struct {
+		name  string
+		boxes []registry.FleetBox
+		want  bool
+	}{
+		{"one active, one detached labelled", []registry.FleetBox{box("pi-1", "active", 1), box("pi-2", "detached", 1)}, true},
+		{"one active, one detached unlabelled", []registry.FleetBox{box("pi-1", "active", 1), box("pi-2", "detached", 0)}, false},
+		{"two active, one detached labelled", []registry.FleetBox{box("pi-1", "active", 0), box("pi-2", "active", 0), box("pi-3", "detached", 1)}, false},
+		{"none active", []registry.FleetBox{box("pi-1", "detached", 1), box("pi-2", "detached", 1)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := goneLabelledBox(tc.boxes); got != tc.want {
+				t.Fatalf("goneLabelledBox = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Final review F1: a trashed app's unlabelled record is excused only when
+// it could move (movableVerified ok) and another box could carry it. One
+// that can never move (a system unit, which belongs to the machine; an
+// unmanaged upstream address) would be lost with the drained machine: a
+// restore brings it back unlabelled to a survivor that lacks it, and no
+// pass labels it. It strands the drain, with nothing written.
+func TestDrainRefusesATrashedAppsUnmovableUnlabelledRecord(t *testing.T) {
+	cases := map[string]func(*provision.Record){
+		"unit": func(r *provision.Record) { r.Unit = "blog.service" },
+		"addr": func(r *provision.Record) { r.Addr = "127.0.0.1:9000" },
+	}
+	for name, mut := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			fx, _, reg := fleetBoxWorld(t, "code-rl-trash-unmovable-"+name, "pi-1", "pi-2")
+			placeBlog(t, fx)
+			putFleetRecord(t, fx, "shop", "a.example.com", func(r *provision.Record) { r.FleetBox = "pi-1" })
+			putFleetRecord(t, fx, "blog", "x.example.com", mut) // unlabelled, never movable
+			if err := release.TrashApp(ctx, fx.rel, fx.sqid, "blog", "paul@keymail.dev", time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			if ok, _, err := fx.srv.movableVerified(ctx, *mustRecord(t, fx, "blog", "x.example.com")); ok || err != nil {
+				t.Fatalf("movableVerified = %v, %v; the witness needs a record that cannot move", ok, err)
+			}
+			cs := newCountStore(fx.rel)
+			fx.srv.cfg.Releases = cs
+			stuck, err := fx.srv.drainBox(ctx, "pi", "pi-1")
+			if err != nil || !slices.Equal(stuck, []string{"blog"}) {
+				t.Fatalf("drainBox = %v, %v; want blog stranded", stuck, err)
+			}
+			if n := cs.recordPuts(); n != 0 {
+				t.Fatalf("a refused drain wrote %d records", n)
+			}
+			if b := boxRow(t, reg, "pi-1"); b.DrainingSince != 0 {
+				t.Fatal("a refused drain marked the box draining")
+			}
+		})
+	}
+}
+
+// mustRecord reads app's record of h.
+func mustRecord(t *testing.T, fx *consoleFixture, app, h string) *provision.Record {
+	t.Helper()
+	rec, err := provision.GetRecord(context.Background(), fx.rel, fx.sqid, app, h)
+	if err != nil {
+		t.Fatalf("read %s/%s: %v", app, h, err)
+	}
+	return rec
+}
+
+// serialOf reads the bucket's serial.
+func serialOf(t *testing.T, fx *consoleFixture) int64 {
+	t.Helper()
+	doc, _, err := release.ReadSerial(context.Background(), fx.rel)
+	if err != nil {
+		t.Fatalf("read serial: %v", err)
+	}
+	return doc.Serial
+}
+
+// Final review F2: a label move is a write the boxes consume, so it is
+// announced (the serial is bumped) once the writes land, as the label
+// door does; a survivor that is already running then drops or takes the
+// routes at once rather than at its next instance pass. A pass that moves
+// nothing does not bump. Each door that moves records: the worker, the
+// drain and the detach doors.
+func TestRelabelMovesBumpTheSerial(t *testing.T) {
+	t.Run("worker", func(t *testing.T) {
+		ctx := context.Background()
+		now := time.Now()
+		fx, _, _ := fleetBoxWorld(t, "code-rl-serial-worker", "pi-1", "pi-2")
+		putFleetRecord(t, fx, "shop", "a.example.com", func(r *provision.Record) { r.FleetBox = "pi-1" })
+		piBeat(t, fx, "pi-1", true, now.Add(-21*time.Minute), release.FleetBoxLabelFloor)
+		before := serialOf(t, fx)
+		if err := fx.srv.fleetRelabelPass(ctx, now); err != nil {
+			t.Fatal(err)
+		}
+		wantMovedTo(t, shopRec(t, fx, "a.example.com"), "pi-2")
+		moved := serialOf(t, fx)
+		if moved <= before {
+			t.Fatalf("a pass that moved a record left the serial at %d (before %d)", moved, before)
+		}
+		// The next pass has nothing to move: no announcement.
+		if err := fx.srv.fleetRelabelPass(ctx, now.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if got := serialOf(t, fx); got != moved {
+			t.Fatalf("an idle pass bumped the serial: %d, was %d", got, moved)
+		}
+	})
+	t.Run("drain", func(t *testing.T) {
+		fx, _, _ := fleetBoxWorld(t, "code-rl-serial-drain", "pi-1", "pi-2")
+		putFleetRecord(t, fx, "shop", "a.example.com", func(r *provision.Record) { r.FleetBox = "pi-1" })
+		before := serialOf(t, fx)
+		if stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-1"); err != nil || len(stuck) != 0 {
+			t.Fatalf("drainBox = %v, %v", stuck, err)
+		}
+		wantMovedTo(t, shopRec(t, fx, "a.example.com"), "pi-2")
+		if got := serialOf(t, fx); got <= before {
+			t.Fatalf("a drain that moved a record left the serial at %d (before %d)", got, before)
+		}
+	})
+	t.Run("detach", func(t *testing.T) {
+		fx, token, _ := soleSurvivorWorld(t, "code-rl-serial-detach", nil)
+		before := serialOf(t, fx)
+		if code, raw := detachAPI(t, fx, token, "pi-2", true); code != http.StatusOK {
+			t.Fatalf("API detach = %d %s", code, raw)
+		}
+		wantMovedTo(t, shopRec(t, fx, "b.example.com"), "pi-1")
+		if got := serialOf(t, fx); got <= before {
+			t.Fatalf("a detach that moved records left the serial at %d (before %d)", got, before)
+		}
+	})
+	t.Run("cancelled context", func(t *testing.T) {
+		// The writes landed before the caller's context ended (a detach
+		// that timed out mid-plan): they are still announced.
+		fx, _, reg := fleetBoxWorld(t, "code-rl-serial-cancel", "pi-1", "pi-2")
+		putFleetRecord(t, fx, "shop", "a.example.com", func(r *provision.Record) { r.FleetBox = "pi-1" })
+		if err := reg.MarkFleetBoxLabelled("pi", "pi-2", time.Now().UnixNano()); err != nil {
+			t.Fatal(err)
+		}
+		before := serialOf(t, fx)
+		ctx, cancel := context.WithCancel(context.Background())
+		plan := []relabel{{rec: *shopRec(t, fx, "a.example.com"), to: "pi-2", reason: "test"}}
+		cancel()
+		if moved := fx.srv.writeRelabels(ctx, "pi", plan, time.Now()); moved != 1 {
+			t.Fatalf("writeRelabels moved %d; want 1", moved)
+		}
+		if got := serialOf(t, fx); got <= before {
+			t.Fatalf("a move under a cancelled context left the serial at %d (before %d)", got, before)
 		}
 	})
 }

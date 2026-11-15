@@ -145,6 +145,20 @@ func viewStore(ctx context.Context, live release.Store) (s release.Store, epoch 
 	return sn.Store(live), sn.Epoch, true
 }
 
+// requestBootFullPass asks the fast converge loop for one full pass at boot
+// when no record view is armed (every fleet box; any box with the index
+// off). An armed box gets that request from recordViewBackstop's first
+// rebuild; an unarmed one has no rebuild, and the fast loop's first tick only
+// seeds a present serial, so without this the first reconcile after a restart
+// was instancesLoop's, a minute away (#1008 T9, P3). It is a convergence
+// pass, not a replay: the serial's restart, wake and schedule legs still
+// treat the bumps behind the seed as history.
+func requestBootFullPass(v *provision.RecordView, due *atomic.Bool) {
+	if v == nil {
+		due.Store(true)
+	}
+}
+
 // recordViewBackstopLoop is the backstop (spec §4.4): Rebuild at start and
 // every release.ChangeIndexBackstop, jittered by +-10%, each followed by the
 // unrestricted full pass, so every leg is re-run over everything at least

@@ -1262,6 +1262,41 @@ func TestFastTickActsOnSerialChangeNotBoot(t *testing.T) {
 	}
 }
 
+// TestUnindexedBootRunsOneFullPass pins P3 (#1008 T9): a restarted box with
+// no record view (every fleet box) has no backstop rebuild to request the
+// boot full pass, so RunAgent requests it. The fast loop's first tick, which
+// only SEEDS the present serial (no replay of its legs), runs that one full
+// pass instead of leaving the box unreconciled until instancesLoop, a minute
+// away. An armed box's request stays the backstop's.
+func TestUnindexedBootRunsOneFullPass(t *testing.T) {
+	env := newFastFixture(t)
+	now := time.Unix(1754640000, 0)
+	// The label written while the agent was down: a present serial.
+	if err := release.BumpSerial(context.Background(), env.store, now); err != nil {
+		t.Fatalf("BumpSerial: %v", err)
+	}
+	var due atomic.Bool
+	var passes int
+	d := env.deps(func() { passes++ })
+	d.fullDue = &due
+	requestBootFullPass(nil, &due)
+	fastTick(context.Background(), d, now) // seeds the serial and runs the boot pass
+	if passes != 1 || due.Load() {
+		t.Fatalf("unindexed boot: passes=%d due=%v, want one pass and the request taken", passes, due.Load())
+	}
+	fastTick(context.Background(), d, now.Add(10*time.Second)) // unchanged serial, nothing due
+	if passes != 1 {
+		t.Fatalf("boot pass must run once, got %d", passes)
+	}
+
+	var due2 atomic.Bool
+	live := release.NewDirStore(t.TempDir())
+	requestBootFullPass(provision.NewRecordView(live, release.NewChangeWatch(live)), &due2)
+	if due2.Load() {
+		t.Fatal("an armed box's boot pass is the backstop's to request")
+	}
+}
+
 // TestFastTickClampsFullPasses pins the 5s clamp: a bump landing inside the
 // window is DEFERRED (the acted serial is not recorded), and the next tick
 // past the window fires it — a burst of console writes costs one pass set

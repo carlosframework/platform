@@ -1074,6 +1074,9 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// loops that read through it, with its backstop running from here.
 		// Without an index the backstop loop handles early full-pass requests.
 		v := armChangeIndex(agentCtx, os.Getenv, openDeployStore)
+		// Requested here, not in the backstop loop: that loop starts only
+		// once the HA ingress startup pass returns, tens of seconds later.
+		requestBootFullPass(v, &backstopFullDue)
 		go func() {
 			runHAIngressStartup(agentCtx, openDeployStore, boxJudge, reg)
 			if agentCtx.Err() == nil {

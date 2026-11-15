@@ -45,7 +45,10 @@ import (
 // records count toward neither (fleetLabelsRecord). Records is the
 // inventory the view was built from (every record placed on the fleet,
 // static ones included), read only when the fleet has two or more active
-// boxes; the relabel worker and the drain act on it.
+// boxes; the relabel worker and the drain act on it. Complete: every read
+// above was whole; on a one-box view it is set only when the caller asked
+// for the whole view, as the relabel worker does for a fleet whose other
+// box was detached after being named on a record (relabelView).
 type fleetView struct {
 	Boxes                                  []fleetBoxView
 	Active, HasSidecars, DeploymentCurrent bool

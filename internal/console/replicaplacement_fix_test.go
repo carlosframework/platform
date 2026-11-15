@@ -85,18 +85,22 @@ func TestReplicaLegacyRelabelSurvivesEarlyReturn(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// rv is the view replica placement returns early on. The relabel
+			// acts on v: an incomplete view writes nothing (its gate is
+			// Complete), so "incomplete" withholds it from placement alone.
+			rv := v
 			switch reason {
 			case "busy":
 				unlock := fx.srv.lockApp(fx.sqid, "blog")
 				defer unlock()
 			case "incomplete":
-				v.Complete = false
+				rv.Complete = false
 			case "floor":
 				fx.srv.consoleBuild = release.StatelessRuntimeFloor
 			}
 			unlock := fx.srv.lockFleet("pi")
 			defer unlock()
-			if err := fx.srv.reconcileReplicaFleet(context.Background(), "pi", v, time.Now()); err != nil {
+			if err := fx.srv.reconcileReplicaFleet(context.Background(), "pi", rv, time.Now()); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := fx.srv.relabelFleet(context.Background(), "pi", v, time.Now()); err != nil {

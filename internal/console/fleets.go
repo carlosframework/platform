@@ -633,6 +633,7 @@ func (s *Server) handleAPIFleetDetachBox(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	s.audit(acct, fleet.Name, addr, "fleet-detach-box", "detached "+fleet.Name+"/"+label+" (cli)")
+	s.relabelAfterDetach(r.Context(), fleet.Name)
 	reply := map[string]any{}
 	if len(warnings) > 0 {
 		reply["warnings"] = warnings
@@ -1722,6 +1723,7 @@ func (s *Server) handleFleetDetachBoxPage(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.audit(acct, fleet.Name, addr, "fleet-detach-box", "detached "+fleet.Name+"/"+label+" (console)")
+	s.relabelAfterDetach(r.Context(), fleet.Name)
 	confirmation := "Detached " + fleet.Name + "/" + label + "."
 	back("ok", strings.Join(append([]string{confirmation}, warnings...), "\n"))
 }

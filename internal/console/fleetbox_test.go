@@ -418,10 +418,15 @@ func (c *countStore) getsOf(keys ...string) int {
 	return n
 }
 
-func (c *countStore) listsOf(prefix string) int {
+// listsOf is how many listings of prefixes were made.
+func (c *countStore) listsOf(prefixes ...string) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.lists[prefix]
+	n := 0
+	for _, p := range prefixes {
+		n += c.lists[p]
+	}
+	return n
 }
 
 func TestInventoryRereadsOnlyChangedRecords(t *testing.T) {

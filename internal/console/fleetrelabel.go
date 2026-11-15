@@ -20,7 +20,9 @@ import (
 // Managed fleets 1b, Task 6 (spec "1b addendum", rules 2, 4, 5, 8, 11).
 //
 // The relabel worker, FleetRelabel, runs one pass every five minutes. Per
-// fleet, under the fleet's lock and from one loadFleetView:
+// fleet, under the fleet's lock and from one relabelView (loadFleetView,
+// read whole also for a fleet left with one active box after a box named
+// on a record was detached, #1008 T9 finding 2):
 //
 //   - When the fleet has labels and one of its boxes reports a release
 //     below release.FleetBoxLabelFloor, the pass logs an ERROR naming the
@@ -49,11 +51,16 @@ import (
 //
 // The drain (`carlos fleets drain`, drainBox) moves every record the box
 // runs or refuses up front, naming the apps, and marks the box draining in
-// the registry (draining_since). A draining box stays active, so it keeps
-// its fleet access and can see its records leave. The worker finishes any
-// move the drain could not make at once. The detach doors refuse a box the
-// console ever named on a record unless the request confirms its machine
-// is terminated (rule 5, detachHeld).
+// the registry (draining_since). An unlabelled record of an app in the
+// Trash whose routes the boxes have retired (trashRetired) does not hold
+// the drain, when another box could carry it, and is left as it is. A
+// draining box stays active, so it keeps its fleet access and can see its
+// records leave. The worker finishes any move the drain could not make at
+// once. The detach doors refuse a box the console ever named on a record
+// unless the request confirms its machine is terminated (rule 5,
+// detachHeld). A detach door then runs the fleet's relabel at once under
+// the lock it holds (relabelAfterDetach), so the detached box's records
+// move to a survivor without waiting for the worker.
 
 // fleetRelabelInterval is the worker's period.
 const fleetRelabelInterval = 5 * time.Minute
@@ -112,7 +119,7 @@ func (s *Server) fleetRelabelPass(ctx context.Context, now time.Time) error {
 	ctx = withWriteMemo(ctx)
 	for _, f := range fleets {
 		unlock := s.lockFleet(f.Name)
-		v, err := s.loadFleetViewAt(ctx, f.Name, now)
+		v, err := s.relabelView(ctx, f.Name, now)
 		if err != nil {
 			log.Printf("console: fleet relabel %s: view: %v", f.Name, err)
 			jobFailed(ctx, err)
@@ -130,6 +137,63 @@ func (s *Server) fleetRelabelPass(ctx context.Context, now time.Time) error {
 		unlock()
 	}
 	return nil
+}
+
+// goneLabelledBox reports whether a relabel pass must read a one-box fleet
+// whole: exactly one of boxes is active, and some box that is not active
+// (detached) was named on a record (LabelledAt != 0), so records may still
+// name it (#1008 T9 finding 2). Lost and draining boxes stay active, so a
+// fleet that still has two active boxes is read whole anyway.
+func goneLabelledBox(boxes []registry.FleetBox) bool {
+	active, gone := 0, false
+	for _, b := range boxes {
+		if b.Status == "active" {
+			active++
+		} else if b.LabelledAt != 0 {
+			gone = true
+		}
+	}
+	return active == 1 && gone
+}
+
+// relabelView is the view a relabel pass acts on, as of now:
+// loadFleetViewRequiredAt, read whole also when goneLabelledBox holds.
+func (s *Server) relabelView(ctx context.Context, fleet string, now time.Time) (fleetView, error) {
+	reg, err := s.openPassRegistry()
+	if err != nil {
+		return fleetView{Load: map[string]int{}}, err
+	}
+	boxes, err := reg.ListFleetBoxes(fleet)
+	if err != nil {
+		return fleetView{Load: map[string]int{}}, err
+	}
+	return s.loadFleetViewRequiredAt(ctx, fleet, now, goneLabelledBox(boxes))
+}
+
+// fleetDetachRelabelTimeout bounds the relabel a detach door runs.
+const fleetDetachRelabelTimeout = 20 * time.Second
+
+// relabelAfterDetach runs fleet's relabel at once after a detach door
+// detached a box, under the fleet lock the door holds, so the detached
+// box's records move to a survivor now rather than at the next worker
+// pass. Best effort: an error is logged and the worker repeats it within
+// fleetRelabelInterval. Off on a host-claim console, as the worker is.
+func (s *Server) relabelAfterDetach(ctx context.Context, fleet string) {
+	if s.cfg.HostClaim || s.cfg.Releases == nil || s.cfg.Registry == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, fleetDetachRelabelTimeout)
+	defer cancel()
+	now := time.Now()
+	v, err := s.relabelView(ctx, fleet, now)
+	if err != nil {
+		log.Printf("console: fleet detach %s: relabel: view: %v; the relabel worker moves its records", fleet, err)
+		return
+	}
+	moved, _ := s.relabelFleet(ctx, fleet, v, now)
+	if moved > 0 {
+		log.Printf("console: fleet detach %s: moved %d records off the detached box", fleet, moved)
+	}
 }
 
 // relabel is one planned label write: rec to box to, and why.
@@ -150,7 +214,12 @@ func (s *Server) relabelFleet(ctx context.Context, fleet string, v fleetView, no
 			fleet, box, releaseOrUnknown(rel), release.FleetBoxLabelFloor)
 		return 0, nil
 	}
-	if !v.Active {
+	// Moving off a gone box needs the whole view and nothing more: on two
+	// or more active boxes Complete is Active, and a one-box view is whole
+	// only when relabelView or replica placement asked for it.
+	// chooseMoveDestination still refuses a stale, draining or below-floor
+	// survivor.
+	if !v.Complete {
 		return 0, nil
 	}
 	// No first labelling here (D2): only records that already carry a
@@ -187,7 +256,8 @@ func (s *Server) relabelFleet(ctx context.Context, fleet string, v fleetView, no
 }
 
 // writeRelabels makes plan's writes, each marking its box labelled first,
-// and answers how many records were written.
+// announces them with one serial bump when any landed, and answers how
+// many records were written.
 func (s *Server) writeRelabels(ctx context.Context, fleet string, plan []relabel, now time.Time) int {
 	if len(plan) == 0 {
 		return 0
@@ -224,6 +294,14 @@ func (s *Server) writeRelabels(ctx context.Context, fleet string, plan []relabel
 			moved++
 			log.Printf("console: fleet relabel %s: %s from %s to %s (%s)", fleet, p.rec.Host, boxOrNone(p.rec.FleetBox), p.to, p.reason)
 		}
+	}
+	if moved > 0 {
+		// A box-consumed write, announced once for the pass as the label
+		// door announces its own: a running box drops or takes the routes
+		// now rather than at its next instance pass. bumpSerial is
+		// detached from ctx, so moves that landed before a caller's
+		// timeout (a detach door's) are still announced.
+		s.bumpSerial(ctx)
 	}
 	return moved
 }
@@ -374,7 +452,15 @@ func (e *fleetPausedError) Error() string { return msgLabelsPaused(e.fleet, e.bo
 // fleet's lock, it moves every record the box runs to another box, or
 // refuses, answering the apps whose records cannot move, sorted, with
 // nothing written. A record cannot move when it is unlabelled (every box
-// runs it), when the platform cannot move it (movable), or when no other
+// runs it), unless its app is in the Trash and the boxes have retired its
+// routes (trashRetired) and another box of the fleet could carry it
+// (chooseMoveDestination, excluding this one, with the stateless answer of
+// movableVerified, whose error strands the drain): such a record is not
+// served, every remaining box still carries it, and a restore mints it
+// again from the record, so it does not hold the drain and is left
+// unlabelled. On the fleet's last box it still holds the drain: a restore
+// racing the drain would leave the instance with no box. A record also
+// cannot move when the platform cannot move it (movable), or when no other
 // box can take it. Otherwise the box is marked draining (it keeps its
 // fleet access and gets no new assignment) and each record is relabelled
 // to chooseDestination's choice. A record that changed since it was read,
@@ -446,6 +532,11 @@ func (s *Server) drainBox(ctx context.Context, fleet, label string) (stuck []str
 		return nil, errFleetDrainIncomplete
 	}
 	strand := map[string]bool{}
+	// retired memoises trashRetired per app: one marker read and at most
+	// one flag read per app per drain, only for apps with an unlabelled
+	// record here.
+	retired := map[AppRef]bool{}
+	excused := map[AppRef]bool{} // apps whose excuse was logged
 	var plan []relabel
 	for _, rec := range recs {
 		if rec.ReplicaAssignment != nil {
@@ -455,7 +546,56 @@ func (s *Server) drainBox(ctx context.Context, fleet, label string) (stuck []str
 			continue
 		}
 		if rec.FleetBox == "" {
-			strand[rec.App] = true
+			// The excuse needs a box that stays: some other active box of
+			// the fleet that could carry the record (chooseMoveDestination,
+			// excluding this one). On the fleet's last box a restore racing
+			// the drain would leave the instance with no box at all, so
+			// there the record strands the drain as before. This first
+			// test reads nothing; the stateless one below needs the
+			// manifest and is asked only of a trashed app's record.
+			rootfs := rec.Runtime == provision.RuntimeRootfsV1
+			if v.chooseMoveDestination(rootfs, false, label) == "" {
+				strand[rec.App] = true
+				continue
+			}
+			ref := AppRef{Sqid: rec.Account, App: rec.App}
+			gone, seen := retired[ref]
+			if !seen {
+				var err error
+				gone, err = s.trashRetired(ctx, rec.Account, rec.App)
+				if err != nil {
+					log.Printf("console: fleet drain %s/%s: %s/%s: trash state unreadable: %v; treated as served", fleet, label, rec.Account, rec.App, err)
+					gone = false
+				}
+				retired[ref] = gone
+			}
+			if !gone {
+				strand[rec.App] = true
+				continue
+			}
+			// The survivor must also be able to run what a restore would
+			// bring back, the same test the labelled path asks below. The
+			// record must be movable (movableVerified's ok): one that never
+			// is (a system unit, which belongs to this machine; an
+			// unmanaged address) would come back unlabelled to a survivor
+			// that lacks it, and no pass labels it. An always-on stateless
+			// one needs a box at the stateless runtime floor. A manifest
+			// that cannot be verified strands the drain.
+			ok, stateless, err := s.movableVerified(ctx, rec)
+			if err != nil {
+				log.Printf("console: fleet drain %s/%s: %s: its manifest cannot be verified: %v; left", fleet, label, rec.Host, err)
+				jobFailed(ctx, err)
+				strand[rec.App] = true
+				continue
+			}
+			if !ok || v.chooseMoveDestination(rootfs, stateless, label) == "" {
+				strand[rec.App] = true
+				continue
+			}
+			if !excused[ref] {
+				excused[ref] = true
+				log.Printf("console: fleet drain %s/%s: %s/%s is in the trash and its routes are retired; its unlabelled records stay as they are and do not hold the drain", fleet, label, rec.Account, rec.App)
+			}
 			continue
 		}
 		ok, stateless, err := s.movableVerified(ctx, rec)
@@ -507,6 +647,28 @@ func (s *Server) drainBox(ctx context.Context, fleet, label string) (stuck []str
 		log.Printf("console: fleet drain %s/%s: moved %d of %d records; the relabel worker moves the rest", fleet, label, moved, len(plan))
 	}
 	return nil, nil
+}
+
+// trashRetired reports whether the boxes have retired app's routes because
+// it is in the Trash: its marker positively read (release.ReadAppTombstone)
+// and its production flag positively clear (release.GetProduction with
+// s.cfg.ReleasePub: absent, or present and not production). This is
+// reconcile's removable test (internal/provision/reconcile.go:1766-1775,
+// productionClear) asked of the same bucket. An unreadable marker or flag
+// is an error, which the caller treats as "still served".
+func (s *Server) trashRetired(ctx context.Context, sqid, app string) (bool, error) {
+	tomb, err := release.ReadAppTombstone(ctx, s.cfg.Releases, sqid, app)
+	if err != nil {
+		return false, err
+	}
+	if tomb == nil {
+		return false, nil
+	}
+	flag, err := release.GetProduction(ctx, s.cfg.Releases, s.cfg.ReleasePub, sqid, app)
+	if err != nil {
+		return false, err
+	}
+	return flag == nil || !flag.Production, nil
 }
 
 // The values of `carlos fleets ls`'s labels_paused: absent when the fleet
