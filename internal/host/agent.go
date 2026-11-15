@@ -2925,6 +2925,31 @@ type fastDeps struct {
 	// (startuptiming.go); nil on every other tick, where its calls do
 	// nothing.
 	startup *startupSteps
+
+	// serialAfter holds the serial unread, and so unseeded, until it is
+	// closed: fastBoot closes it when the request baselines have read, so a
+	// request they take as history has its serial bump taken as history too
+	// (fastBoot's comment). nil: no hold.
+	serialAfter <-chan struct{}
+	// fullBeforeSeed is set when a full pass ran on a tick whose serial was
+	// held: the seed asks for one more full pass, for whatever the bumps it
+	// absorbed carried while that pass was running.
+	fullBeforeSeed bool
+}
+
+// serialHeld reports whether this tick must leave the serial unread
+// (serialAfter still open), and drops the hold once it has opened.
+func (d *fastDeps) serialHeld() bool {
+	if d.serialAfter == nil {
+		return false
+	}
+	select {
+	case <-d.serialAfter:
+		d.serialAfter = nil
+		return false
+	default:
+		return true
+	}
 }
 
 // canaryRead is one canary group's last good pointer read: the head it
@@ -3346,6 +3371,10 @@ func logSlow(what string, start time.Time, detail string) {
 //     is deferred by NOT recording the acted serial, so the next tick past
 //     the window re-fires. Read errors are tolerated silently (one log
 //     line per state change, never per tick).
+//     At startup the read waits for fastBoot's request baselines
+//     (serialAfter): until they have read, a tick reads no serial, so it
+//     neither seeds nor moves, and a full pass it runs meanwhile is run once
+//     more after the seed.
 //     The restart leg (issue #113) rides that same move, AFTER the pass set:
 //     a bump can carry a promote and a restart request at once, and cycling
 //     processes before their new version and config land would cycle them onto
@@ -3397,9 +3426,17 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 	}
 	d.startup.done("restart gain")
 	fullRan := false
-	doc, _, err := release.ReadSerial(ctx, d.store)
-	d.startup.done("serial read")
+	held := d.serialHeld()
+	var doc release.SerialDoc
+	var err error
+	if !held {
+		doc, _, err = release.ReadSerial(ctx, d.store)
+		d.startup.done("serial read")
+	}
 	switch {
+	case held:
+		// fastBoot's request baselines have not read yet: no seed, no move.
+		d.startup.done("serial held for the request baselines")
 	case err != nil:
 		if !d.serialBroken {
 			log.Printf("agent: fast converge serial read: %v", err)
@@ -3416,6 +3453,13 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 		// must not act on (adoptLoop's 1-minute first pass covers boot).
 		d.lastSerial, d.seeded = doc.Serial, true
 		d.serialBroken = false
+		// A full pass that ran while the serial was held may have missed
+		// what the bumps behind this seed carried: one more, under the
+		// clamp, as the backstop's request runs.
+		if d.fullBeforeSeed && d.fullDue != nil {
+			d.fullDue.Store(true)
+		}
+		d.fullBeforeSeed = false
 	default:
 		d.serialBroken = false
 		if doc.Serial != d.lastSerial && now.Sub(d.lastFull) >= fastFullClamp {
@@ -3491,6 +3535,7 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 		d.runFull(ctx)
 		fullRan = true
 		d.lastFull = now
+		d.fullBeforeSeed = d.fullBeforeSeed || held
 		d.startup.done("full pass")
 	}
 	// An index-only change runs the scoped pass (spec §4.5).
@@ -3701,12 +3746,14 @@ func (d *fastDeps) indexTick(ctx context.Context, now time.Time, obs map[string]
 // its new binary, not wait for hibernation. Nil is fine.
 //
 // Thin and untested by convention, like adoptLoop/statusLoop — the tick's
-// whole decision lives in fastTick/fastMembers, which are tested.
+// whole decision lives in fastTick/fastMembers, and the order it arms in
+// lives in fastBoot, which are tested.
 func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps, writes hostwrite.Config, serialNotify chan<- struct{}, bs *buildStates, judge *provision.LifetimeJudge, configure ...func(*provision.ReconcileConfig)) {
 	// Startup timing (startuptiming.go): every step before the loop arms,
-	// the first tick and the first full pass each get a line. The seeds
-	// read through a counting wrapper (seedStore); what is kept for the
-	// loop's life holds the plain store.
+	// the first tick, the seeds beside it and the first full pass each get
+	// a line. The arming views read through a counting wrapper (viewStore),
+	// the seeds through one of their own; what is kept for the loop's life
+	// holds the plain store.
 	startup := newStartupLog()
 	startup.at("fast converge loop entered")
 	arming := startup.steps("arming: ", nil)
@@ -3717,9 +3764,9 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 		declinedHoldsStay("no deploy store")
 		return // adoptLoop already logged this
 	}
-	seedStore, seedOps := countStore(store)
+	viewStore, viewOps := countStore(store)
 	arming.done("deploy store")
-	arming.count(seedOps)
+	arming.count(viewOps)
 	pub, err := release.ParsePublicKey(os.Getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
 	if err != nil {
 		declinedHoldsStay("no release key")
@@ -3757,7 +3804,7 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	d.mintLeg = (&mintAsker{reg: reg, store: store, sys: systemdUnits{}, optDir: optDir,
 		policyPath: release.ProofPolicyPath, request: mintRequester(dd), now: time.Now}).tick
 	// The restart check's memory (issue #113, narrowed requests added by
-	// discussion #16), seeded ONCE here — two reads per app at arming (the
+	// discussion #16), seeded ONCE at arming (fastBoot) — two reads per app (the
 	// app-wide generation and the narrowed request log) and never again except
 	// on a serial move or for an app the box gains later (restartGainSeed),
 	// which is what keeps an idle box at exactly one serial GET per tick. See restartSeed for why the baseline cannot wait for the
@@ -3783,49 +3830,20 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 		})
 	}
 	arming.done("held holds")
-	restartSeed(ctx, reg, seedStore, dd, restartMem)
-	arming.done("restart seed")
 	// The seed alone is not enough on a fresh box: its agent arms before
 	// reconcile has minted a route, so the seed sees no apps, and the leg
 	// runs only on a serial move. The gain hook baselines each app as its
 	// first route appears (restartGainSeed), so the first `carlos restart`
 	// after a replacement box comes up is acted on, not taken as the
-	// baseline.
+	// baseline. Built here, handed to the loop by fastBoot once the seed
+	// has run.
 	restartGain, restartLeg := armRestartLegs(reg, store, dd, restartMem, bounceFn(svc), wakeFn(svc))
-	arming.done("restart legs")
 	// The sidecar wake leg's own memory, seeded the same way and for the
 	// same reason: one silent read per served sidecar at arming so the
 	// FIRST wake request after a boot is acted on rather than swallowed as
 	// the baseline (sidecarWakeSeed's own doc comment).
 	sidecarWakeMem := newSidecarWakeMemory(writes.Enabled)
-	sidecarWakeSeed(ctx, reg, seedStore, sidecarWakeMem)
 	sidecarWake := wakeFn(svc)
-	arming.done("sidecar wake seed")
-	// The moves hold view, built before the converge below: that converge
-	// runs before the first moves pass, and an unbuilt view freezes every
-	// host (moves spec §9.4). Nothing with the Phase 1 switch off.
-	refreshMovesHolds(ctx, seedStore)
-	arming.done("moves holds")
-	// The offline keep view, likewise before any reconcile pass: once it is
-	// read, keep answers false for every host with no offline move, so the
-	// first pass removes what it always has (movesoffline.go).
-	refreshOfflineView(ctx, seedStore, armedOfflineView())
-	arming.done("offline view")
-	// carlos run's boot pass (run spec §5.2, index item 2): reconcile's
-	// first pass is a minute away and the CLI expires a run at 60 s.
-	runRunsBootPass(ctx)
-	arming.done("runs boot pass")
-	// The schedule converge's own seed, on restartSeed's precedent and for the
-	// same shape of reason: the leg below runs only on a serial MOVE, so
-	// without one pass here a box that booted after the bump would carry no
-	// timer rows (and report no status) until the hourly floor in adoptLoop —
-	// up to an hour of a schedule silently not running. It also seeds the
-	// converger's etag memory, which is what makes a run signal older than this
-	// process read as history rather than as a fresh request to run.
-	if err := sd.converge(ctx); err != nil {
-		log.Printf("agent: schedule converge (start): %v", err)
-	}
-	arming.done("schedule converge")
 	d.restart = restart
 	d.passOpts = opts
 	// The scheduler's pass with CARLOS_SWAP=overlap armed, nothing while
@@ -3859,17 +3877,13 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 		// (spec §5). Built here, after RunAgent armed the index.
 		d.canaryGate = newChangeGate()
 	}
-	// The restart leg: this process's own children bounced here, everything
-	// unit-shaped relayed to a root pass. Deliberately NOT inside fullPass
-	// above — see fastTick's comment for both reasons.
-	d.restartLeg = restartLeg
-	d.restartGain = restartGain
 	// The sidecar wake leg: apps/<acct>/<app>/sidecar-wake/<name>.json
-	// (release.SidecarWakeKey) compared and dispatched here, riding the
-	// same serial move as the restart leg immediately above it — see
-	// fastTick's comment for why both must run after fullPass and on a
-	// box with no CARLOS_SECRETS_KEY.
-	d.wakeLeg = func(ctx context.Context) {
+	// (release.SidecarWakeKey) compared and dispatched on a serial move,
+	// riding the same move as the restart leg — see fastTick's comment for
+	// why both must run after fullPass and on a box with no
+	// CARLOS_SECRETS_KEY. The restart leg is deliberately NOT inside
+	// fullPass either (fastTick's comment). fastBoot hands both to the loop.
+	wakeLeg := func(ctx context.Context) {
 		routes, err := reg.List()
 		if err != nil {
 			log.Printf("agent: sidecar wake check: list routes: %v", err)
@@ -3879,7 +3893,8 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	}
 	// The schedule leg: converge this box's timer rows from the apps'
 	// declarations. Nil when the box has no scheduled work armed, which
-	// fastTick tolerates.
+	// fastTick tolerates. It rides a serial move only, so the first tick
+	// never runs it; the converger's own seed is fastBoot's.
 	d.scheduleLeg = scheduleLegFor(sd)
 	// The layout leg: this box's label is the one its status publishes
 	// under, which is the label an operator scopes a layout request to.
@@ -3890,39 +3905,45 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// ever fetches into /data and writes a request. It lives here rather than
 	// in a loop of its own because the spread deadline needs a seconds
 	// cadence to run down on, and this is the loop that already has one.
-	arming.done("loop wiring")
-	d.systemLeg = newSystemLeg(store, pub, os.Getenv, dd, optDir)
-	if d.systemLeg != nil {
-		d.systemLeg.readers = cachedGroupReaders
-		// One observe at arming, on restartSeed's precedent: the leg below only
-		// re-observes on a serial move or at its hourly floor, so a box that
-		// (re)starts under an already-promoted pointer would otherwise sit on the
-		// old build for up to an hour with nobody to bump the serial. observe
-		// handles "no pointer" itself, which is every deployment before its first
-		// `carlos system update`. Read through the counting wrapper for
-		// this one observe only.
-		d.systemLeg.store = seedStore
-		d.systemLeg.observe(ctx)
-		d.systemLeg.store = store
+	// One observe at arming (fastBoot's seeds), on restartSeed's precedent:
+	// the leg only re-observes on a serial move or at its hourly floor, so a
+	// box that (re)starts under an already-promoted pointer would otherwise
+	// sit on the old build for up to an hour with nobody to bump the serial.
+	// observe handles "no pointer" itself, which is every deployment before
+	// its first `carlos system update`.
+	system := newSystemLeg(store, pub, os.Getenv, dd, optDir)
+	if system != nil {
+		system.readers = cachedGroupReaders
 	}
-	arming.done("system pointer")
-	arming.total("total")
-	log.Printf("agent: fast converge loop armed (2s + jitter: serial poll + canary/* + unstaged routes + system pointer)")
-	first := true
-	for {
-		time.Sleep(fastTickEvery + rand.N(time.Second))
-		if !first {
-			fastTick(ctx, d, time.Now())
-			continue
-		}
+	arming.done("loop wiring")
+	// The views, then the first tick at once with the seeds beside it
+	// (fastBoot, which says why each seed's promise holds in that order).
+	// The first tick runs the boot full pass requestBootFullPass asked for,
+	// so on a fleet box the routes a stopped box missed are minted without
+	// waiting for every seed and a tick's sleep. The seeds read through
+	// their own counting store, so their lines and the views' stay apart.
+	seedsStore, seedsOps := countStore(store)
+	boot := &fastBoot{reg: reg, viewStore: viewStore, seedStore: seedsStore, dd: dd, sd: sd,
+		restartMem: restartMem, wakeMem: sidecarWakeMem, system: system,
+		restartGain: restartGain, restartLeg: restartLeg, wakeLeg: wakeLeg,
+		arming: arming, log: startup, seedOps: seedsOps}
+	ready := boot.start(ctx, d, func() {
+		arming.total("total")
+		log.Printf("agent: fast converge loop armed (2s + jitter: serial poll + canary/* + unstaged routes + system pointer)")
 		// The first tick, timed part by part, its own reads counted.
-		first = false
-		arming.done("first tick wait")
 		tickStore, tickOps := countStore(store)
 		d.store, d.startup = tickStore, startup.steps("first tick: ", tickOps)
 		fastTick(ctx, d, time.Now())
 		d.startup.total("total")
 		d.store, d.startup = store, nil
+	})
+	for {
+		time.Sleep(fastTickEvery + rand.N(time.Second))
+		if ready != nil {
+			ready() // the seeds' legs, before any tick that could act on a serial move
+			ready = nil
+		}
+		fastTick(ctx, d, time.Now())
 	}
 }
 

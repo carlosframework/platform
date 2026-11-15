@@ -265,12 +265,29 @@ func sidecarWakeLeg(ctx context.Context, routes []registry.Route, store release.
 // "every sidecar on this box is brand new" and waking the lot. A per-sidecar
 // read error is narrower — that one sidecar is left out of the cache and may
 // be woken once on its next sighting.
+//
+// fastConvergeLoop takes the route list itself, before its first full pass,
+// and runs sidecarWakeBaseline over it beside that pass (fastBoot): a list
+// taken after the pass would record a sidecar the pass just minted as
+// history, and drop the wake standing at it.
 func sidecarWakeSeed(ctx context.Context, reg *registry.Registry, store release.Store, mem *sidecarWakeMemory) {
 	routes, err := reg.List()
 	if err != nil {
-		log.Printf("agent: sidecar wake baseline: list routes: %v (the first request may need a second try)", err)
+		logSidecarWakeListError(err)
 		return
 	}
+	sidecarWakeBaseline(ctx, routes, store, mem)
+}
+
+// logSidecarWakeListError is the seed's line for a route list it could not
+// read, which leaves the memory unseeded.
+func logSidecarWakeListError(err error) {
+	log.Printf("agent: sidecar wake baseline: list routes: %v (the first request may need a second try)", err)
+}
+
+// sidecarWakeBaseline is sidecarWakeSeed's silent pass over a given route
+// list, the one the agent served when it armed.
+func sidecarWakeBaseline(ctx context.Context, routes []registry.Route, store release.Store, mem *sidecarWakeMemory) {
 	_, readErrs := sidecarWakeChanges(ctx, routes, store, mem)
 	if len(readErrs) > 0 {
 		log.Printf("agent: sidecar wake baseline: %d sidecars unreadable: %v", len(readErrs), readErrs[0])

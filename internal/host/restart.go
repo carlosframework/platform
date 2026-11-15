@@ -934,13 +934,24 @@ func restartRequestLeg(ctx context.Context, routes []registry.Route, store relea
 // narrowed log, is verified and applied here (applyRetries), so one written
 // before this agent started is not lost to the baseline. One spent or made
 // stale since clears nothing.
+//
+// fastConvergeLoop runs it through fastBoot, first on the seeds' goroutine,
+// beside the view walks and the first tick. The loop reads no serial until
+// it has returned, and gets the restart legs only once it has: the baseline
+// exists before the serial is seeded, as it did when the seed ran before
+// arming.
 func restartSeed(ctx context.Context, reg *registry.Registry, store release.Store, dd string, mem *restartMemory) {
 	routes, err := reg.List()
 	if err != nil {
-		log.Printf("agent: restart baseline: list routes: %v (the first request may need a second try)", err)
+		logRestartListError(err)
 		return
 	}
 	restartBaseline(ctx, routes, store, dd, mem)
+}
+
+// logRestartListError is the seed's line for a route list it could not read.
+func logRestartListError(err error) {
+	log.Printf("agent: restart baseline: list routes: %v (the first request may need a second try)", err)
 }
 
 // restartBaseline is restartSeed's sweep over a given route set, and every
@@ -1115,11 +1126,11 @@ func restartGainSeed(ctx context.Context, routes []registry.Route, store release
 
 // armRestartLegs builds the agent's two restart hooks over ONE memory: gain,
 // which fastTick runs on every tick (restartGainSeed), and leg, which it runs
-// on a serial move (restartRequestLeg). The memory is passed in already
-// seeded (restartSeed), because fastConvergeLoop arms more than this file
-// knows about on it first. fastConvergeLoop takes both hooks from here, and
-// so do the tests, so the wiring a test exercises is the wiring production
-// runs.
+// on a serial move (restartRequestLeg). Building them reads nothing; the
+// memory is seeded by restartSeed, which fastConvergeLoop runs through
+// fastBoot, and fastBoot hands both hooks to the loop only once that seed has
+// returned. fastConvergeLoop takes both hooks from here, and so do the
+// tests, so the wiring a test exercises is the wiring production runs.
 func armRestartLegs(reg *registry.Registry, store release.Store, dd string, mem *restartMemory,
 	bounce func(host string) bool, wake func(rt registry.Route) error) (gain func(ctx context.Context, now time.Time), leg func(ctx context.Context)) {
 	gain = func(ctx context.Context, now time.Time) {

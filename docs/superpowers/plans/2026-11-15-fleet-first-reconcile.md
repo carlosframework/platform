@@ -106,3 +106,101 @@ door reads inside reconcile and the moves pass, with S3 cost flat; mint
 already-owned records before the moves stage. Deterministic witnesses:
 barrier or fake-clock tests showing the first reconcile is not gated by the
 seeds or the moves pass.
+
+## Phase 2 tasks (from Task 2's report, task-2-report.md in the SDD workspace)
+
+Local numbers (60 ms/op fake door): ~2 s of reads before the first mint, so
+the dev 17 s is mostly costs a fixed-latency door cannot show. The prime
+suspects: (a) on the door, `provision.listAppSubtree` cannot use ListDirs
+(`release.HasBucketListDirs` is false for the fleetapi store) and falls back
+to `List("apps/")`, which the door maps to the account's whole `apps/<sqid>/`
+subtree (every artifact and log chunk, paged from S3 at the hub; #231
+measured 60 pages for apps/ on the flagship), and `List("accounts/")`, which
+the door pages across every account and filters. Each runs about 4 times
+before the first pass ends (offline view at arming, reconcile, moves, ...).
+(b) the activator startup latch (sweep + Recover) before the duties start
+(cannot be measured locally; dev numbers after the next release).
+
+### Task 3: door-shaped record walk
+
+Goal: on a fleet box, every record walk lists only what it needs over the
+door: the account's app directories, then each app's `instances/` (or the
+`sub` the caller asks for), never the whole `apps/<sqid>/` subtree, and never
+an unscoped `accounts/` listing that the door pages across the platform.
+
+1. Read `provision.listAppSubtree`, `readAllRecordsJudged` and every caller of
+   `List("apps/")` / `List("accounts/")` on the paths a fleet box runs in its
+   first pass and at arming (offline view, reconcile record scan, moves pass,
+   snapshot build in recordview_store.go). Read the door's `serveListing`,
+   `aclListScope` and `aclDir` (internal/edge/storedoor.go) to learn exactly
+   what `/store/dirs` answers for `apps/`, `apps/<acct>/`,
+   `apps/<acct>/<app>/` and `accounts/` from a fleet box.
+2. Make the walk use the door's delimiter listing in the shape the door
+   really answers. Preferred: a capability the fleetapi store declares (an
+   optional interface in `release`, like `BucketListDirs`) that says "ListDirs
+   works per known account", and a walk branch that lists
+   `apps/<acct>/` for each known account, then `<app>/<sub>` per app, with
+   the existing bounded concurrency (`forEach`). Same for the `accounts/`
+   listing if it is on the path: list only the known accounts' prefixes.
+   Keep the fallback for stores that declare nothing. Do not change the
+   door server unless step 1 shows it cannot answer a needed shape; if it
+   must change, it must stay compatible with old boxes, and a NEW box must
+   work against an OLD hub (the walk runs before any hub upgrade in a roll):
+   prove the old hub already answers what the new box asks.
+3. Results must be identical: the same set of keys/records as the full
+   listing, for records, partial-walk reporting and errors (a failed listing
+   still marks the pass partial, never "no records"). Test with the real
+   fleetapi client against the real door handler (there are door tests in
+   internal/edge and internal/host fleetbind_door_test.go to copy setup
+   from), over a fixture with artifacts and log chunks under the app: assert
+   the key set equals the full listing's and that no listing is made of a
+   whole app subtree (count requests by path and prefix at the handler).
+4. S3 cost: count the hub's S3 listings before and after for the same
+   fixture; the new walk must not cost more S3 list calls than the old one
+   for an account with at least one artifact (report the numbers).
+5. The census (root-read and record-write) will fail for changed units:
+   run `make census-card`, write a CLAIMS file, `make census-propose
+   NAME=fleet-first-reconcile-speed-2 CLAIMS=<file>`; the controller gets
+   it approved.
+
+### Task 4: the first pass runs when the loop arms, seeds off its path
+
+Goal: the first full pass starts as soon as `fastConvergeLoop` has built
+what that pass needs, not after every seed and a tick's sleep.
+
+1. Keep before the first pass, in order: `refreshMovesHolds` (moves spec
+   §9.4: an unbuilt view freezes every host) and `refreshOfflineView`
+   (movesoffline.go: keep answers false only once read), and whatever else
+   the pass's legs read (d.restart, d.passOpts, legs). Every other pre-arm
+   step (`restartSeed`, `armRestartLegs`, `sidecarWakeSeed`,
+   `runRunsBootPass`, `sd.converge`, `systemLeg.observe`, heldHolds'
+   pointer loop) moves after the first pass or runs concurrently, ONLY if
+   its own doc comment's guarantee still holds. In particular restartSeed
+   and sidecarWakeSeed must establish their baseline before the first serial
+   MOVE is acted on (the serial is seeded by the first tick, and the restart
+   and wake legs ride only a serial move), and restartGain must not treat a
+   route minted by the first pass as a request. Read each seed's doc comment
+   and say in the report, per seed, why its guarantee holds in the new order.
+2. Run the boot full pass immediately on arming (the requested boot pass,
+   `requestBootFullPass`, today waits for the first tick's sleep), then
+   enter the tick loop. The pass runs on the loop goroutine as today; no new
+   goroutine may run a pass concurrently with the tick.
+3. Witness tests (deterministic, barriers or a fake clock, no sleeps): (a)
+   the first reconcile starts before restartSeed, sidecarWakeSeed,
+   sd.converge and systemLeg.observe finish (block each on a barrier; the
+   reconcile must still run); (b) the first reconcile does not start before
+   refreshMovesHolds and refreshOfflineView have returned; (c) a restart
+   request already in the store at boot is still not replayed, and one
+   written after the seed is acted on at the next serial move. Use test
+   seams that already exist where possible; a new seam is a package-level
+   func var defaulting to production.
+4. Census as Task 3 (NAME=fleet-first-reconcile-speed-4).
+
+### Parked
+
+- Offline view built from reconcile's own scan (saves one walk, ~0.8 s at
+  39 records locally): revisit after Task 3, whose fix makes each walk cheap.
+- The activator startup latch: needs the dev numbers from the next release
+  (Task 1's "duties: wait for the activator startup" line). The latch is a
+  safety order (sweep before wakes and before reconcile acts on seeded
+  records); any change gets its own task and review.
