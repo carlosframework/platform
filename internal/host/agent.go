@@ -5692,12 +5692,12 @@ func OpenDeployStore(ctx context.Context) (release.Store, error) { return openDe
 // selection rule can be tested without mutating process-wide env.
 //
 // Order is the whole contract (spec F5): a bucket or dir still set WINS,
-// before fleet identity is even consulted, so every platform box and every
-// grandfathered fleet box that still has bucket credentials keeps exactly
-// today's store, byte for byte. Only a box that resolves a fleet identity
-// AND has no bucket/dir at all reaches the door — that is the cutover
-// switch, per box, no flag day: drop the bucket var and the box is on the
-// API; put it back and it is off.
+// before fleet identity is even consulted, so every platform box keeps
+// exactly today's store, byte for byte. Only a box that resolves a fleet
+// identity AND has no bucket/dir at all reaches the door. Fleet boxes must
+// not set the bucket var: region-remote-host no longer grants a fleet box
+// any access to the deployment bucket (#1007), so the bucket branch is for
+// platform boxes only.
 func openDeployStoreEnv(ctx context.Context, getenv func(string) string) (release.Store, error) {
 	if b := getenv("CARLOS_DEPLOYMENT_BUCKET"); b != "" {
 		return release.NewDeploymentS3Store(ctx, b)

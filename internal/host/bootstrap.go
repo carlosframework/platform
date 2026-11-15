@@ -395,9 +395,10 @@ func (f *repeatableFlag) Set(v string) error {
 
 // bootstrapOffcloud is bootstrap for a box with no EC2 instance profile
 // (issue #53 point 4): identical structural work, plus the credential
-// preconditions — a staged 0600 credentials file scoped (at IAM) to the
-// deployment bucket + this host's own region bucket and nothing else, so
-// wrong-region-fails-at-IAM holds off-cloud too. The flag is explicit; no
+// preconditions — a staged 0600 credentials file scoped (at IAM) to this
+// host's own region bucket and nothing else, so wrong-region-fails-at-IAM
+// holds off-cloud too. Releases and heartbeats go through the fleet door,
+// not a deployment-bucket grant (#1007). The flag is explicit; no
 // IMDS sniffing (the agent's one IMDS probe is already gated for non-EC2).
 //
 // Credential shape and mode checks precede bootstrap mutations. A rejected

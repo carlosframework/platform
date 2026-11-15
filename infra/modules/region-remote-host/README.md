@@ -6,26 +6,26 @@ inline policy and access key, limited to this region's data bucket and
 nothing else (wrong-region-fails-at-IAM, the same residency property
 `region-host` gives cloud hosts).
 
-Consumed by customer fleets (paulca/pi-fleet is the live example) and
-the platform's tito hq box. The module is reusable as-is for both — they
-differ only in account and variable values, not shape.
+Consumed by customer fleets and self-hosted operators' fleets from their
+own tofu roots, by git URL.
 
-**`deployment_bucket_arn` is optional (default `""`).** The fleet API
-surface (issue #73) means a fleet box no longer needs any IAM grant on the
-platform's deployment bucket at all: it reads releases and status, and
-writes heartbeats, through the console's edge (`/store/o/...`) using the
-same tunnel token it already dials with — the door authenticates and
-scopes the request, not a bucket-level AWS credential. That is the shape
-every new fleet-API consumer's tofu root should apply with: leave
-`deployment_bucket_arn` unset, and the module emits no deployment-bucket
-IAM statement at all.
+**The principal gets nothing on the platform's deployment bucket.** A fleet
+box reads releases and status, and writes heartbeats, through the console's
+edge (`/store/o/...`) with the tunnel token it already dials in with. The
+door checks the token and limits the box to its own fleet and apps.
 
-The variable still exists for **grandfathered direct-S3 boxes** — ones
-still running the pre-#73 agent, or deliberately kept off the fleet API —
-which need RW straight on the deployment bucket exactly as before; set
-`deployment_bucket_arn` explicitly for those and the module emits the
-extra scoped statement (`aws_iam_user_policy.host_deployment_bucket`) on
-top of the always-present own-data-bucket grant.
+The module used to grant read and write on the whole deployment bucket when
+`deployment_bucket_arn` was set, for boxes on the pre-fleet-API agent. That
+let a box rewrite any instance record in the bucket (#1007), so the grant is
+gone. The variable stays only to fail a plan that still sets it. If your
+root sets it: remove it, and move the box to the fleet door. Register the
+box with `carlos fleets add-box`, set `CARLOS_FLEET` and the
+`CARLOS_TUNNEL_` variables, and unset `CARLOS_DEPLOYMENT_BUCKET`. The
+console's BYO fleet page has the full list.
+
+**`access_key_status`** (`Active` by default) switches the host's access
+key off without destroying it. Once you deactivate a key by hand, set this
+to `Inactive` in your root, or the next apply turns the key back on.
 
 The S3 action list in the inline policy is not independently chosen: it is
 copied verbatim from `infra/modules/region-host/main.tf`'s

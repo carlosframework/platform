@@ -406,12 +406,12 @@ func TestFleetBYOPageMemberReadable(t *testing.T) {
 			t.Fatalf("BYO page missing %q in:\n%s", want, body)
 		}
 	}
-	// The primary env contract is bucketless: no platform-bucket var or
-	// credential belongs there (the box reaches releases/heartbeats through
-	// the console's edge with its tunnel token). CARLOS_DEPLOYMENT_BUCKET
-	// still appears, but only inside the demoted legacy-direct-S3 note.
-	if !strings.Contains(body, "Legacy direct-S3") {
-		t.Fatalf("BYO page missing the legacy direct-S3 note in:\n%s", body)
+	// The env contract is bucketless: no platform-bucket var or credential
+	// belongs there (the box reaches releases/heartbeats through the
+	// console's edge with its tunnel token). The direct-S3 path is closed
+	// (#1007), so the page must not offer it any more.
+	if strings.Contains(body, "Legacy direct-S3") || strings.Contains(body, "grandfathered") {
+		t.Fatalf("BYO page still offers the closed direct-S3 path in:\n%s", body)
 	}
 }
 

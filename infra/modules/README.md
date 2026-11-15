@@ -139,23 +139,22 @@ Outputs: `clamd_addr` (set as the console's `CARLOS_CLAMD_ADDR`), `stream_max_by
 
 ## region-remote-host
 
-What an off-cloud CARLOS host (customer fleets and tito's hq)
-needs from AWS when there is no EC2 instance profile to lean on: a region
-data bucket plus a scoped IAM user + access key, limited to this region's
-data bucket always, plus the deployment bucket only when
-`deployment_bucket_arn` is set — the same wrong-region-fails-at-IAM
-residency property `region-host` gives cloud hosts. Fleet-API consumers
-(issue #73) omit `deployment_bucket_arn` entirely: the box reaches the
-platform's deployment bucket over the console's edge with its tunnel
-token, not a direct IAM grant. Consumed by customer fleets (paulca/pi-fleet
-is the live example) and the platform's tito hq; the module is reusable
-as-is for both.
+What an off-cloud CARLOS host needs from AWS when there is no EC2
+instance profile to lean on: a region data bucket, plus an IAM user and
+access key limited to that bucket (the same wrong-region-fails-at-IAM
+property `region-host` gives cloud hosts). The user gets nothing on the
+platform's deployment bucket: the box reaches it through the console's edge
+with its tunnel token. Setting `deployment_bucket_arn` fails the plan
+(#1007); see the module's README.
 
 | Variable | Description |
 |---|---|
 | `region_code` | Short region code this host serves (e.g. `pi`, `hq`). |
 | `data_bucket_name` | Name of this region's data bucket (created here). |
-| `deployment_bucket_arn` | ARN of the existing deployment bucket the host reads releases/status from and writes heartbeats to. |
+| `sibling_staging_arns` | Sibling regions' data buckets this host may stage moves into (`moves/*` only). Default none. |
+| `data_noncurrent_days` | Days a noncurrent version in the data bucket is kept. Default 7. |
+| `access_key_status` | `Active` (default) or `Inactive`. Pin `Inactive` after switching a key off, so an apply cannot turn it back on. |
+| `deployment_bucket_arn` | Removed. Must stay unset. |
 
 Outputs: `bucket_name`, `access_key_id`, `secret_access_key` (sensitive).
 

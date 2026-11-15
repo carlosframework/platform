@@ -9,9 +9,25 @@ variable "data_bucket_name" {
 }
 
 variable "deployment_bucket_arn" {
-  description = "ARN of the existing deployment bucket the host reads releases/status from and writes heartbeats to. Optional (default \"\"): a fleet-API box (fleet API surface, issue #73) reaches the platform's deployment bucket over the console's edge with its tunnel token, not a direct IAM grant — leave this unset and no deployment-bucket statement is emitted. Only a grandfathered direct-S3 box needs it set."
+  description = "Removed (#1007). Must stay unset. The module no longer grants any access to the platform's deployment bucket: a fleet box reads releases and writes heartbeats through the fleet door with its tunnel token."
   type        = string
   default     = ""
+
+  validation {
+    condition     = var.deployment_bucket_arn == ""
+    error_message = "deployment_bucket_arn is no longer supported (#1007): it gave the box write access to every record in the deployment bucket. Remove it from your root and move the box to the fleet door: register it with carlos fleets add-box, set CARLOS_FLEET and the CARLOS_TUNNEL_ variables, and unset CARLOS_DEPLOYMENT_BUCKET."
+  }
+}
+
+variable "access_key_status" {
+  description = "Status of the host's access key: Active (the default) or Inactive. Set Inactive to switch a key off without destroying it, so a later apply cannot quietly turn it back on."
+  type        = string
+  default     = "Active"
+
+  validation {
+    condition     = contains(["Active", "Inactive"], var.access_key_status)
+    error_message = "access_key_status must be Active or Inactive."
+  }
 }
 
 variable "sibling_staging_arns" {

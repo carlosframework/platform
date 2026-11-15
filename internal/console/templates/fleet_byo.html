@@ -51,13 +51,6 @@ in with — not a bucket-level AWS grant.</p>
 defaults to this on its own; set it explicitly only if you're pointing status/heartbeats
 somewhere non-standard.</p>
 
-<h3>Legacy direct-S3 (grandfathered)</h3>
-<p class="small">A box still running a pre-fleet-API agent build needs
-<code>CARLOS_DEPLOYMENT_BUCKET</code> set to the platform's own deployment bucket, plus an AWS
-credential granting it RW there, in addition to the hibernate-bucket vars above. New boxes should
-not be configured this way — it is kept working for boxes that haven't upgraded yet, not as a
-choice.</p>
-
 <h2>Hardening</h2>
 <ul>
   <li>Run the agent as a dedicated non-root user, not root.</li>

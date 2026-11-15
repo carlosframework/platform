@@ -10,9 +10,12 @@ GOOS-GOARCH — linux-arm64 or linux-amd64; a 32-bit OS resolves nothing).
 ## Steps
 
 1. Provision the IAM principal + region data bucket
-   (`infra/modules/region-remote-host`). Scope: deployment bucket + this
-   host's own region bucket, and NOTHING else — wrong-region-fails-at-IAM
-   holds off-cloud too. A scoped access key is acceptable to start; IAM
+   (`infra/modules/region-remote-host`). Scope: this host's own region
+   bucket and nothing else, so wrong-region-fails-at-IAM holds off-cloud
+   too. The key gets nothing on the platform's deployment bucket: the box
+   reads releases and writes heartbeats through the fleet door with its
+   tunnel token (#1007). Register the fleet and box first, as the console's
+   BYO fleet page (`/a/{sqid}/fleet/byo`) describes. A scoped access key is acceptable to start; IAM
    Roles Anywhere is the long-term, hq-grade alternative (no long-lived
    key on the box at all).
 
