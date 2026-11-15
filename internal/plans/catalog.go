@@ -30,21 +30,31 @@ import (
 // any packed plan may reach. Zero means "not set" for sponsored overrides
 // and ceilings.
 type Limits struct {
-	RunningThings       int    `json:"running_things,omitempty"`
-	SidecarsPerApp      int    `json:"sidecars_per_app,omitempty"`
-	IdleSeconds         int    `json:"idle_seconds,omitempty"`
-	MemoryTier          string `json:"memory_tier,omitempty"` // MemorySmall | MemoryDefault
-	AwakeHoursMonth     int    `json:"awake_hours_month,omitempty"`
-	DiskBytes           int64  `json:"disk_bytes,omitempty"`    // per running thing
-	StorageBytes        int64  `json:"storage_bytes,omitempty"` // per account
-	StorageSelfServe    bool   `json:"storage_self_serve,omitempty"`
-	EmailPerDay         int    `json:"email_per_day,omitempty"`
-	BandwidthBytesMonth int64  `json:"bandwidth_bytes_month,omitempty"`
-	PDFRendersMonth     int    `json:"pdf_renders_month,omitempty"`
-	CustomDomains       bool   `json:"custom_domains,omitempty"`
-	Fleets              bool   `json:"fleets,omitempty"`
-	MinScheduleSeconds  int    `json:"min_schedule_seconds,omitempty"`
-	HistoryDays         int    `json:"history_days,omitempty"`
+	RunningThings    int    `json:"running_things,omitempty"`
+	SidecarsPerApp   int    `json:"sidecars_per_app,omitempty"`
+	IdleSeconds      int    `json:"idle_seconds,omitempty"`
+	MemoryTier       string `json:"memory_tier,omitempty"` // MemorySmall | MemoryDefault
+	AwakeHoursMonth  int    `json:"awake_hours_month,omitempty"`
+	DiskBytes        int64  `json:"disk_bytes,omitempty"`    // per running thing
+	StorageBytes     int64  `json:"storage_bytes,omitempty"` // per account
+	StorageSelfServe bool   `json:"storage_self_serve,omitempty"`
+	// StorageScanRequired is set on a plan whose self-serve stores are
+	// always virus-scanned (#1076): the console turns scanning and its
+	// enforcement on when it provisions one, and refuses a store it cannot
+	// scan. A requirement, not an allowance, so a sponsored override never
+	// lifts it (generous).
+	StorageScanRequired bool `json:"storage_scan_required,omitempty"`
+	EmailPerDay         int  `json:"email_per_day,omitempty"`
+	// EmailPerHour caps the account's sends in one UTC hour (#1076). Zero
+	// is no hourly limit. The console holds the account's mail back once
+	// the hour's sends reach it, until the hour rolls (planmail.go).
+	EmailPerHour        int   `json:"email_per_hour,omitempty"`
+	BandwidthBytesMonth int64 `json:"bandwidth_bytes_month,omitempty"`
+	PDFRendersMonth     int   `json:"pdf_renders_month,omitempty"`
+	CustomDomains       bool  `json:"custom_domains,omitempty"`
+	Fleets              bool  `json:"fleets,omitempty"`
+	MinScheduleSeconds  int   `json:"min_schedule_seconds,omitempty"`
+	HistoryDays         int   `json:"history_days,omitempty"`
 
 	// What an instance owner may set for the edge rate limit (spec
 	// 2026-10-24-edge-rate-limit-design.md §5.3). Zero is no ceiling. The
@@ -88,7 +98,26 @@ type Plan struct {
 	// alone (CeilingsFor). A plan whose own limits sit near the catalog's
 	// ceilings needs room above them for its packs.
 	Ceilings *Limits `json:"ceilings,omitempty"`
+	// KeptStorage, when set, is the object storage an account on this plan
+	// keeps from the plan's earlier offer (#1076): an account an operator
+	// approved for object storage before ApprovedBefore keeps StorageBytes
+	// when the plan's own is lower. The console records it on the account
+	// once (internal/console/plankept.go); Limits.WithKept applies it.
+	KeptStorage *KeptStorage `json:"kept_storage,omitempty"`
 }
+
+// KeptStorage is a plan's grandfathered object storage (Plan.KeptStorage).
+type KeptStorage struct {
+	// ApprovedBefore is an RFC 3339 time in whole seconds: only an
+	// approval decided before it is kept.
+	ApprovedBefore string `json:"approved_before"`
+	StorageBytes   int64  `json:"storage_bytes"`
+
+	approvedBefore time.Time
+}
+
+// Cutoff is ApprovedBefore as a time.
+func (k *KeptStorage) Cutoff() time.Time { return k.approvedBefore }
 
 // Pack is one pack type: what a unit adds, and how many units one account
 // may hold.
@@ -196,6 +225,14 @@ var sponsorCutoffShape = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2
 
 var errSponsorCutoffShape = errors.New("not whole seconds")
 
+// wholeSecondTime parses s, which must have sponsorCutoffShape.
+func wholeSecondTime(s string) (time.Time, error) {
+	if !sponsorCutoffShape.MatchString(s) {
+		return time.Time{}, errSponsorCutoffShape
+	}
+	return time.Parse(time.RFC3339, s)
+}
+
 // SponsorCutoff is SponsorAccountsBefore as a time, or the zero time when
 // it is unset.
 func (c *Catalog) SponsorCutoff() time.Time { return c.sponsorCutoff }
@@ -219,11 +256,7 @@ func (c *Catalog) validate() error {
 		// second, so any fraction would be compared truncated, and Go's
 		// parser takes '.' and ',' fractions and drops digits past the
 		// ninth. Anything the pattern lets through is a whole second.
-		var t time.Time
-		err := errSponsorCutoffShape
-		if sponsorCutoffShape.MatchString(c.SponsorAccountsBefore) {
-			t, err = time.Parse(time.RFC3339, c.SponsorAccountsBefore)
-		}
+		t, err := wholeSecondTime(c.SponsorAccountsBefore)
 		if err != nil {
 			return fmt.Errorf("sponsor_accounts_before %q is not an RFC 3339 time in whole seconds, like 2026-11-01T09:00:00Z", c.SponsorAccountsBefore)
 		}
@@ -255,6 +288,16 @@ func (c *Catalog) validate() error {
 		}
 		if err := p.Limits.rateAboveDefault(); err != nil {
 			return fmt.Errorf("plan %q: %w", name, err)
+		}
+		if k := p.KeptStorage; k != nil {
+			t, err := wholeSecondTime(k.ApprovedBefore)
+			if err != nil {
+				return fmt.Errorf("plan %q: kept_storage approved_before %q is not an RFC 3339 time in whole seconds, like 2026-11-15T00:00:00Z", name, k.ApprovedBefore)
+			}
+			if k.StorageBytes <= 0 {
+				return fmt.Errorf("plan %q: kept_storage storage_bytes must be positive", name)
+			}
+			k.approvedBefore = t
 		}
 		switch p.Limits.MemoryTier {
 		case "", MemorySmall, MemoryDefault:
@@ -317,7 +360,7 @@ func (c *Catalog) CeilingsFor(plan string) Limits {
 
 func (l Limits) nonNegative() error {
 	if l.RunningThings < 0 || l.SidecarsPerApp < 0 || l.IdleSeconds < 0 || l.AwakeHoursMonth < 0 ||
-		l.DiskBytes < 0 || l.StorageBytes < 0 || l.EmailPerDay < 0 || l.BandwidthBytesMonth < 0 ||
+		l.DiskBytes < 0 || l.StorageBytes < 0 || l.EmailPerDay < 0 || l.EmailPerHour < 0 || l.BandwidthBytesMonth < 0 ||
 		l.MinScheduleSeconds < 0 || l.HistoryDays < 0 || l.PDFRendersMonth < 0 ||
 		l.RateClientShare < 0 || l.RatePerSecond < 0 || l.RateBurst < 0 {
 		return errors.New("limits may not be negative")
@@ -431,6 +474,9 @@ func (l Limits) generous(o Limits) Limits {
 	l.DiskBytes = max(l.DiskBytes, o.DiskBytes)
 	l.StorageBytes = max(l.StorageBytes, o.StorageBytes)
 	l.EmailPerDay = max(l.EmailPerDay, o.EmailPerDay)
+	// Zero on the plan side is no hourly limit, the most generous value
+	// (generousRate's rule).
+	l.EmailPerHour = generousRate(l.EmailPerHour, o.EmailPerHour)
 	l.BandwidthBytesMonth = max(l.BandwidthBytesMonth, o.BandwidthBytesMonth)
 	l.PDFRendersMonth = max(l.PDFRendersMonth, o.PDFRendersMonth)
 	l.HistoryDays = max(l.HistoryDays, o.HistoryDays)
@@ -438,6 +484,7 @@ func (l Limits) generous(o Limits) Limits {
 	l.RatePerSecond = generousRate(l.RatePerSecond, o.RatePerSecond)
 	l.RateBurst = generousRate(l.RateBurst, o.RateBurst)
 	l.StorageSelfServe = l.StorageSelfServe || o.StorageSelfServe
+	// StorageScanRequired stays the plan's: o cannot lift a requirement.
 	l.CustomDomains = l.CustomDomains || o.CustomDomains
 	l.Fleets = l.Fleets || o.Fleets
 	if o.MemoryTier == MemoryDefault {
@@ -448,6 +495,16 @@ func (l Limits) generous(o Limits) Limits {
 		l.MinScheduleSeconds = o.MinScheduleSeconds
 	}
 	return l
+}
+
+// WithKept is l with an account's kept limits (Plan.KeptStorage, recorded
+// on the account) merged in, keeping the more generous value per field. nil
+// keeps l.
+func (l Limits) WithKept(kept *Limits) Limits {
+	if kept == nil {
+		return l
+	}
+	return l.generous(*kept)
 }
 
 // generousRate is generous for a rate field. On the plan side zero is no

@@ -57,6 +57,17 @@ func (s *Server) accountStorePane(ctx context.Context, acct *Account) *accountSt
 			v.State = "Declined"
 		}
 	}
+	// A plan with self-serve storage (#1076) needs no application: the
+	// member's own create provisions the store. An approval still wins,
+	// and so does a pending application, which an operator may yet decide.
+	if !v.Unavailable && (e == nil || (!e.Approved() && !e.Pending())) {
+		if selfServe, _, err := s.storeSelfServe(acct); err != nil {
+			log.Printf("console: storage settings %s: plan limits: %v", acct.Sqid, err)
+		} else if selfServe {
+			v.State = freeStorageCopy["store.pane.included"]
+			v.CanApply = false
+		}
+	}
 	events, err := s.store.Events(acct.ID, "", activityCap)
 	if err != nil {
 		log.Printf("console: account storage events %s: %v", acct.Sqid, err)

@@ -214,6 +214,12 @@ func (s *Server) storeReply(ctx context.Context, acct *Account, app, env string,
 	if err != nil {
 		return nil, err
 	}
+	selfServe := false
+	if !entitlement.Approved() {
+		if selfServe, _, err = s.storeSelfServe(acct); err != nil {
+			return nil, err
+		}
+	}
 	prefix := storeEffectivePrefix(rec)
 	wantEndpoint := rec.Provisioned != nil && rec.Provisioned.Endpoint != ""
 	bucket, region, endpoint, accessKey, secretKey := objstore.EnvNames(prefix)
@@ -241,6 +247,10 @@ func (s *Server) storeReply(ctx context.Context, acct *Account, app, env string,
 		// so it is always present and always says which.
 		"environment": env,
 		"entitlement": tenantEntitlement(entitlement, ctx),
+		// self_serve: the account's plan lets the member's own `carlos
+		// store create` provision this store with no approval (#1076). A
+		// CLI that predates it reads the entitlement alone, as before.
+		"self_serve":  selfServe,
 		"backend":     s.cfg.StoreDeployment.Backend,
 		"declared":    rec.Declared,
 		"grant":       rec.Grant,

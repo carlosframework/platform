@@ -284,6 +284,18 @@ func (s *Server) handleAPIScanRequest(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	rec, err := s.writeScanRecord(ctx, acct, app, func(rec *objstore.Record) error {
+		// A store the plan made and requires scanned (#1076) cannot be
+		// attested client-encrypted: that would leave the plan's scanning
+		// nothing it can read.
+		if *req.Encrypted {
+			required, err := s.storeScanRequiredFor(acct, rec)
+			if err != nil {
+				return err
+			}
+			if required {
+				return errScanRequiredEncrypted
+			}
+		}
 		if rec.Scanning == nil {
 			rec.Scanning = &objstore.ScanBlock{}
 		}
@@ -292,6 +304,10 @@ func (s *Server) handleAPIScanRequest(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	})
+	if errors.Is(err, errScanRequiredEncrypted) {
+		jsonError(w, http.StatusConflict, freeStorageCopy["store.scan_required.encrypted"])
+		return
+	}
 	if errors.Is(err, objstore.ErrNotDeclared) {
 		jsonError(w, http.StatusConflict,
 			"no store is declared for this app — run `carlos store create` first")

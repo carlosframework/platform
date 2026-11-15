@@ -176,7 +176,9 @@ func (s *Server) accountPlanReplyFor(acct *Account) (accountPlanReply, error) {
 	}
 	reply := accountPlanReply{Account: acct.Sqid, CatalogID: cat.ID(), Plan: cat.DefaultPlan,
 		Packs: map[string]int{}, Source: PlanSourceDefault}
+	var kept *plans.Limits
 	if row != nil {
+		kept = row.Kept
 		reply.Plan, reply.Packs, reply.Source = row.Plan, row.Packs, row.Source
 		reply.Sponsored, reply.Reason, reply.UpdatedBy = row.Sponsored, row.Reason, row.UpdatedBy
 		reply.Revision, reply.PublishedRevision = row.Revision, row.PublishedRevision
@@ -187,6 +189,7 @@ func (s *Server) accountPlanReplyFor(acct *Account) (accountPlanReply, error) {
 	if l, err := cat.Effective(reply.Plan, reply.Packs, reply.Sponsored); err != nil {
 		reply.LimitsError = err.Error()
 	} else {
+		l = l.WithKept(kept)
 		reply.Limits = &l
 	}
 	return reply, nil

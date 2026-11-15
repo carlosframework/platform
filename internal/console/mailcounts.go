@@ -128,6 +128,34 @@ ON CONFLICT(account, app, sender, day) DO UPDATE SET %s = %s + 1`, col, col, col
 	})
 }
 
+// mailHour is t's UTC hour as mail_hour_sends keys it.
+func mailHour(t time.Time) string { return t.UTC().Format("2006-01-02T15") }
+
+// RecordMailHourSend counts one Send event for (acct, app) in the UTC hour
+// of at (#1076), and drops that app's rows older than two days: the hourly
+// limit reads the current hour alone.
+func (s *Store) RecordMailHourSend(ctx context.Context, acct, app string, at time.Time) error {
+	return s.withMailAppSQL(ctx, acct, app, "sql.RecordMailHourSend", func(v *Store) error {
+		if _, err := v.db.ExecContext(ctx, `INSERT INTO mail_hour_sends (account, app, hour, sends)
+VALUES (?, ?, ?, 1)
+ON CONFLICT(account, app, hour) DO UPDATE SET sends = sends + 1`, acct, app, mailHour(at)); err != nil {
+			return err
+		}
+		_, err := v.db.ExecContext(ctx, `DELETE FROM mail_hour_sends WHERE account = ? AND app = ? AND hour < ?`,
+			acct, app, mailHour(at.Add(-48*time.Hour)))
+		return err
+	})
+}
+
+// AccountHourSends is the account's sends in one UTC hour over every app:
+// the figure a plan's hourly email limit reads (#1076).
+func (s *Store) AccountHourSends(ctx context.Context, account string, at time.Time) (int64, error) {
+	var n int64
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(sends), 0) FROM mail_hour_sends
+ WHERE account = ? AND hour = ?`, account, mailHour(at)).Scan(&n)
+	return n, err
+}
+
 // RecordMailCallerSend counts one Send event for (acct, app, day) under its
 // caller class (mail.CallerClass). The class is computed by the caller of
 // this function from the event's caller identity alone; this store method
@@ -232,15 +260,38 @@ func (s *Server) resumeStaleCapPause(ctx context.Context, acct, app, sender stri
 	// untouched. The first two never auto-resume by design; the third must
 	// not, because resuming reactivates every key including the standalones
 	// and the app credential every instance still holds.
+	hour := mailHour(now)
 	stale := func(cur *mail.Sender) bool {
 		pz := mail.EffectivePause(cur)
+		if pz == nil || cur.PerInstance {
+			return false
+		}
 		// A pause dated earlier TODAY (or a clock oddity puts it in the
-		// future) is not a day roll yet.
-		return pz != nil && pz.LiftsAtDayRoll() && !cur.PerInstance &&
-			pz.At.UTC().Format("2006-01-02") < today
+		// future) is not a day roll yet; the plan's hourly pause (#1076)
+		// lifts on the hour roll the same way.
+		return (pz.LiftsAtDayRoll() && pz.At.UTC().Format("2006-01-02") < today) ||
+			(pz.LiftsAtHourRoll() && mailHour(pz.At) < hour)
 	}
 	if sn == nil || !stale(sn) {
 		return sn, false, nil
+	}
+	// A plan hold, the day's or the hour's, lifts only under the one resume
+	// rule (planMailSpent; Paul, #1086 decision 6): not while the day's or
+	// the current hour's allowance is spent. This is every resume path's
+	// one check. The account check runs first, so an hourly hold whose day
+	// is spent becomes the day's; the stillStale check inside the write
+	// below then sees the day's hold, and lifts nothing.
+	if pz := mail.EffectivePause(sn); pz.Kind == mail.PauseKindPlan || pz.LiftsAtHourRoll() {
+		if _, err := s.enforceAccountMail(ctx, acct, now); err != nil {
+			return nil, false, err
+		}
+		spent, err := s.planMailSpent(ctx, acct, now)
+		if err != nil {
+			return nil, false, err
+		}
+		if spent {
+			return sn, false, nil
+		}
 	}
 	stillStale := stale
 	if _, err := mail.SetSenderPausedIf(ctx, s.claimMailStore(), s.cfg.MailProvisioner, acct, app, sender, false, "", now, stillStale); err != nil {
@@ -253,7 +304,11 @@ func (s *Server) resumeStaleCapPause(ctx context.Context, acct, app, sender stri
 		log.Printf("console: mail resume audit: resolving account %s: %v", acct, err)
 		jobFailed(ctx, fmt.Errorf("mail resume audit: resolving account %s: %w", acct, err))
 	} else if a != nil {
-		s.audit(a, app, "ses", "mail.resumed", fmt.Sprintf("%s: daily cap pause cleared on the UTC day roll", mailAuditSubject(app, sender)))
+		what := "daily cap pause cleared on the UTC day roll"
+		if mail.EffectivePause(sn).LiftsAtHourRoll() {
+			what = freeStorageCopy["mail.plan_hour.resumed"]
+		}
+		s.audit(a, app, "ses", "mail.resumed", fmt.Sprintf("%s: %s", mailAuditSubject(app, sender), what))
 	}
 	fresh, _, err := mail.GetSender(ctx, s.cfg.Releases, acct, app, sender)
 	if err != nil {

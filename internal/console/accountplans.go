@@ -49,20 +49,31 @@ type AccountPlanRow struct {
 	LapseSince time.Time
 	// Disabled lists the hosts a lapse turned off, sorted; nil for none.
 	Disabled []string
+	// Kept is what the account keeps from its plan's earlier offer
+	// (#1076, plankept.go), merged into its limits by Limits.WithKept;
+	// nil for none. Not a sponsorship: it exempts the account from
+	// nothing.
+	Kept *plans.Limits
 }
 
 const accountPlanColumns = `p.account_id, a.sqid, p.plan, p.packs, p.source, p.sponsored, p.reason,
  p.revision, p.published_revision, p.published_catalog, p.updated_by, p.updated_at, p.throttle,
- p.lapse_since, p.disabled`
+ p.lapse_since, p.disabled, p.kept`
 
 func scanAccountPlan(sc interface{ Scan(...any) error }) (*AccountPlanRow, error) {
 	var r AccountPlanRow
-	var packs, sponsored, throttle, disabled string
+	var packs, sponsored, throttle, disabled, kept string
 	var updated, lapse int64
 	if err := sc.Scan(&r.AccountID, &r.Sqid, &r.Plan, &packs, &r.Source, &sponsored, &r.Reason,
 		&r.Revision, &r.PublishedRevision, &r.PublishedCatalog, &r.UpdatedBy, &updated, &throttle,
-		&lapse, &disabled); err != nil {
+		&lapse, &disabled, &kept); err != nil {
 		return nil, err
+	}
+	if kept != "" {
+		r.Kept = &plans.Limits{}
+		if err := json.Unmarshal([]byte(kept), r.Kept); err != nil {
+			return nil, err
+		}
 	}
 	if lapse != 0 {
 		r.LapseSince = time.Unix(lapse, 0)
@@ -400,6 +411,28 @@ func (s *Store) SetAccountThrottle(accountID int64, t *plans.Throttle, now time.
 	}
 	res, err := s.db.Exec(`UPDATE account_plans SET throttle = ?, revision = revision + 1, updated_at = ?
  WHERE account_id = ? AND throttle <> ?`, val, now.Unix(), accountID, val)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// SetAccountKept records what the account keeps from its plan's earlier
+// offer (#1076) and bumps the revision so the publish pass carries it. An
+// unchanged value writes nothing. An account with no plan row is
+// (false, nil).
+func (s *Store) SetAccountKept(accountID int64, kept *plans.Limits, now time.Time) (bool, error) {
+	val := ""
+	if kept != nil {
+		b, err := json.Marshal(kept)
+		if err != nil {
+			return false, err
+		}
+		val = string(b)
+	}
+	res, err := s.db.Exec(`UPDATE account_plans SET kept = ?, revision = revision + 1, updated_at = ?
+ WHERE account_id = ? AND kept <> ?`, val, now.Unix(), accountID, val)
 	if err != nil {
 		return false, err
 	}

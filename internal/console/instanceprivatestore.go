@@ -450,5 +450,5 @@ func (s *Server) instancePrivateStorageAllowed(ctx context.Context, w http.Respo
 			"this account is not approved for object storage, so its instances cannot be given storage of their own — run `carlos store apply` and ask an operator to approve it first")
 		return false
 	}
-	return true
+	return s.refuseInstanceStoresIfScanned(w, acct)
 }

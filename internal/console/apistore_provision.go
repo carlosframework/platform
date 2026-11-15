@@ -10,8 +10,9 @@ import (
 	"github.com/carlosframework/platform/internal/objstore"
 )
 
-// Provision spends the account approval on one app. Grant owns retry and
-// repair: a grant block without provisioning must still run the walk.
+// Provision spends the account approval, or the plan's self-serve storage
+// (#1076, storeselfserve.go), on one app. Grant owns retry and repair: a
+// grant block without provisioning must still run the walk.
 func (s *Server) handleAPIStoreProvision(w http.ResponseWriter, r *http.Request) {
 	actor, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
@@ -26,7 +27,7 @@ func (s *Server) handleAPIStoreProvision(w http.ResponseWriter, r *http.Request)
 	}
 	preCtx, preCancel := context.WithTimeout(r.Context(), storeTimeout)
 	defer preCancel()
-	if _, ok := s.storeProvisionApproval(preCtx, w, acct); !ok {
+	if _, ok := s.storeProvisionAuthority(preCtx, w, acct, actor); !ok {
 		return
 	}
 	p, _ := principalFrom(r.Context())
@@ -56,15 +57,19 @@ func (s *Server) handleAPIStoreProvision(w http.ResponseWriter, r *http.Request)
 	// holding a spent context and fail its first Get for no reason at all.
 	ctx, cancel := context.WithTimeout(r.Context(), storeGrantTimeout)
 	defer cancel()
-	// A queued request may have waited while an operator revoked approval.
-	// An already-running walk completes; decline does not tear down estate.
-	e, ok := s.storeProvisionApproval(ctx, w, acct)
+	// A queued request may have waited while an operator revoked approval,
+	// or the plan changed. An already-running walk completes; decline does
+	// not tear down estate.
+	auth, ok := s.storeProvisionAuthority(ctx, w, acct, actor)
 	if !ok {
+		return
+	}
+	if auth, ok = s.storeScanPreflight(ctx, w, acct, app, auth, env); !ok {
 		return
 	}
 	rec, err := claimAppCall(s, ctx, acct, app, "store-provision", func(ctx context.Context) (*objstore.Record, error) {
 		return objstore.GrantIn(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreDeployment,
-			sealer, acct.Sqid, app, env, e.Decision.By, objstore.GrantSourceAccountApproval, "", time.Now())
+			sealer, acct.Sqid, app, env, auth.by, auth.source, "", time.Now())
 	})
 	switch {
 	case errors.Is(err, objstore.ErrNotDeclared):
@@ -80,6 +85,25 @@ func (s *Server) handleAPIStoreProvision(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	s.audit(acct, app, actor, "store-provision", "provisioned a store in bucket "+storeBucketName(rec)+storeEnvSuffix(env)+" (cli)")
+	if auth.scanRequired {
+		// The plan requires the store scanned (#1076). The store exists
+		// now; if scanning does not come on, the member is told and
+		// re-running `carlos store create` resumes here.
+		if err := s.forceStoreScanning(ctx, sealer, acct, app, actor); err != nil {
+			log.Printf("console: api store provision %s/%s: force scanning: %v", acct.Sqid, app, err)
+			s.bumpSerial(ctx)
+			if errors.Is(err, errScanRequiredEncrypted) {
+				jsonError(w, http.StatusConflict, freeStorageCopy["store.scan_required.encrypted"])
+				return
+			}
+			jsonError(w, http.StatusBadGateway, freeStorageCopy["store.scan_required.unfinished"])
+			return
+		}
+		s.audit(acct, app, actor, "store-scan-grant", "the plan requires scanning: enabled scanning and enforcement on the store")
+		if r, _, err := objstore.GetIn(ctx, s.cfg.Releases, acct.Sqid, app, env); err == nil && r != nil {
+			rec = r
+		}
+	}
 	s.bumpSerial(ctx)
 	s.storeWalkReply(ctx, w, acct, app, env, rec)
 }
@@ -95,5 +119,28 @@ func (s *Server) storeProvisionApproval(ctx context.Context, w http.ResponseWrit
 		jsonError(w, http.StatusForbidden, "this account is not approved for object storage. run `carlos store apply` to ask for it")
 		return nil, false
 	}
+	// Per-instance stores are environment stores, which are not scanned:
+	// a plan that requires scanning gets none, approval or not (Paul, #1086
+	// decision 8). This is the instance and seed create paths' gate, both
+	// before the walk and again under its lock.
+	if !s.refuseInstanceStoresIfScanned(w, acct) {
+		return nil, false
+	}
 	return e, true
+}
+
+// refuseInstanceStoresIfScanned answers false, having refused on w, when
+// acct's plan requires its stores scanned (storeScanRequired).
+func (s *Server) refuseInstanceStoresIfScanned(w http.ResponseWriter, acct *Account) bool {
+	scan, err := s.storeScanRequired(acct)
+	if err != nil {
+		log.Printf("console: instance store %s: plan limits: %v", acct.Sqid, err)
+		jsonError(w, http.StatusBadGateway, "could not read the storage application. try again")
+		return false
+	}
+	if scan {
+		jsonError(w, http.StatusConflict, freeStorageCopy["store.scan_required.instance"])
+		return false
+	}
+	return true
 }

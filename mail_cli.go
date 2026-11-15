@@ -133,7 +133,9 @@ const emailUsage = `usage: carlos email <enable|domains|status|test|credentials|
                           mint a fresh delivered credential, leaving the old
                           one live until --finish deletes it.
   pause --app <a>          stop this app's sending — operator only.
-  resume --app <a>         resume it.
+  resume --app <a>         resume it — operator only. this lifts a plan's
+                          email hold too, until the app's next send while its
+                          limit is still used up
 
   --account <sqid|name>   account the app belongs to (default: your only
                          account, or the configured/chosen one).
@@ -1577,6 +1579,8 @@ func printEmailStatus(w io.Writer, res apiEmailReply) {
 				mutedf(w, "    daily cap reached — this clears at the next UTC day roll; running `carlos email status` after that will clear it")
 			case "rate":
 				mutedf(w, "    bounce/complaint rate over threshold — this does not clear on its own; ask a deployment operator to resume it")
+			case "plan-hour":
+				mutedf(w, "    %s", cliEmailCopyPlanHourPaused)
 			default:
 				mutedf(w, "    paused by a deployment operator — ask them to resume it")
 			}

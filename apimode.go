@@ -2154,6 +2154,10 @@ type apiStoreReply struct {
 	// exactly as it always did.
 	Scanning    *apiScanBlock         `json:"scanning,omitempty"`
 	Entitlement *objstore.Entitlement `json:"entitlement"`
+	// SelfServe says the account's plan lets `carlos store create`
+	// provision the store with no operator approval (#1076). An older
+	// console never sends it, which reads as false: the approval alone.
+	SelfServe bool `json:"self_serve,omitempty"`
 	// Size is the bucket's size from the console's daily storage sweep, nil
 	// before a sweep has measured it (and from an older console).
 	Size *apiStoreSize `json:"size"`

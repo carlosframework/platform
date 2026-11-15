@@ -116,7 +116,10 @@ func mailNoticeKey(notice string, ev mail.Event, now time.Time) string {
 // rename or a move: the switch's reap asks it whether the app-level user
 // sent in the last seven days, and history left under the old name would
 // answer "no" for an app whose key is still in use.
-var mailAppTables = []string{"mail_events", "mail_event_hooks", "mail_event_deliveries", "mail_sender_counts", "mail_caller_sends"}
+//
+// mail_hour_sends (#1076) joins too, keyed on a UTC hour string that
+// compares against a day string the way the day tables do.
+var mailAppTables = []string{"mail_events", "mail_event_hooks", "mail_event_deliveries", "mail_sender_counts", "mail_caller_sends", "mail_hour_sends"}
 
 // execer is what carryMailApp and forgetMailApp need from a transaction.
 type execer interface {
@@ -203,6 +206,8 @@ func mailAppTimeColumn(table string) string {
 		return "set_at"
 	case "mail_sender_counts", "mail_caller_sends":
 		return "day"
+	case "mail_hour_sends":
+		return "hour"
 	}
 	return "created_at"
 }
@@ -213,7 +218,9 @@ func mailAppTimeColumn(table string) string {
 // string in SQLite is not an error, it is simply always false, so getting
 // this wrong would silently carry nothing.
 func mailAppTimeSince(table string, createdAt int64) any {
-	if mailAppTimeColumn(table) == "day" {
+	// An hour string "YYYY-MM-DDTHH" sorts at or after its own day's
+	// "YYYY-MM-DD", so the day is the right bound for it too.
+	if c := mailAppTimeColumn(table); c == "day" || c == "hour" {
 		return time.Unix(createdAt, 0).UTC().Format("2006-01-02")
 	}
 	return createdAt

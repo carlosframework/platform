@@ -420,9 +420,9 @@ func (s *Server) billingViewFor(r *http.Request, in billingPageInput, st billing
 
 	// The summary.
 	plan, packs := cat.DefaultPlan, map[string]int(nil)
-	var sponsored *plans.Limits
+	var sponsored, kept *plans.Limits
 	if in.Row != nil {
-		plan, packs, sponsored = in.Row.Plan, in.Row.Packs, in.Row.Sponsored
+		plan, packs, sponsored, kept = in.Row.Plan, in.Row.Packs, in.Row.Sponsored, in.Row.Kept
 	}
 	v.Plan = s.planLabel(plan)
 	if p, ok := cat.Plans[plan]; ok {
@@ -432,6 +432,7 @@ func (s *Server) billingViewFor(r *http.Request, in billingPageInput, st billing
 		}
 		// The limits the account has now.
 		if l, err := cat.Effective(plan, held, sponsored); err == nil {
+			l = l.WithKept(kept)
 			maxMembers := p.MaxMembers
 			if in.Row != nil && planRowSponsored(in.Row) {
 				maxMembers = 0 // checkMemberCap passes a sponsored row
@@ -729,6 +730,12 @@ func planIncludes(l plans.Limits, maxMembers int) []billingInclude {
 	}
 	if l.PDFRendersMonth > 0 {
 		add(fmt.Sprintf(billingCopy["limit.pdf"], billingCount(int64(l.PDFRendersMonth))))
+	}
+	if l.EmailPerHour > 0 {
+		add(fmt.Sprintf(freeStorageCopy["billing.limit.email_hour"], billingCount(int64(l.EmailPerHour))))
+	}
+	if l.StorageScanRequired {
+		add(freeStorageCopy["billing.limit.storage_scanned"])
 	}
 	if l.CustomDomains {
 		add(billingCopy["limit.domains"])

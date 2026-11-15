@@ -563,6 +563,7 @@ func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event, notice
 				log.Printf("console: ses events: recording %s for %s/%s/%s -> %v", ev.Type, callerAcct, callerApp, callerSender, err)
 				return
 			}
+			s.recordMailHourSend(ctx, callerAcct, callerApp, ev.Type, at)
 			if _, reason, err := s.enforceMailLimits(ctx, callerAcct, callerApp, callerSender, at); err != nil {
 				log.Printf("console: ses events: enforcing limits for %s/%s/%s -> %v", callerAcct, callerApp, callerSender, err)
 			} else if reason != "" {
@@ -611,6 +612,7 @@ func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event, notice
 					log.Printf("console: ses events: recording %s for %s/%s: %v", ev.Type, a.Sqid, app, err)
 					continue
 				}
+				s.recordMailHourSend(ctx, a.Sqid, app, ev.Type, at)
 				if _, reason, err := s.enforceMailLimits(ctx, a.Sqid, app, mail.SenderAppID, at); err != nil {
 					log.Printf("console: ses events: enforcing limits for %s/%s: %v", a.Sqid, app, err)
 				} else if reason != "" {

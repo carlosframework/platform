@@ -50,6 +50,9 @@ func (s *Server) planLimitsPass(ctx context.Context, now time.Time) {
 		return
 	}
 	s.settlePlanExempt(ctx, now)
+	if !s.settleKeptStorage(ctx, now) {
+		return
+	}
 	// Page by account id: a row that cannot be published (an orphaned
 	// assignment) stays due, but never holds a later account back.
 	var after int64
@@ -94,6 +97,7 @@ func (s *Server) publishAccountLimits(ctx context.Context, row AccountPlanRow, n
 	if err != nil {
 		return err
 	}
+	limits = limits.WithKept(row.Kept)
 	rec := &plans.Record{
 		Account:   row.Sqid,
 		CatalogID: cat.ID(),
@@ -138,14 +142,15 @@ func (s *Server) EffectiveLimits(acct *Account) (*plans.Limits, error) {
 		return nil, err
 	}
 	plan, packs := cat.DefaultPlan, map[string]int(nil)
-	var sponsored *plans.Limits
+	var sponsored, kept *plans.Limits
 	if row != nil {
-		plan, packs, sponsored = row.Plan, row.Packs, row.Sponsored
+		plan, packs, sponsored, kept = row.Plan, row.Packs, row.Sponsored, row.Kept
 	}
 	l, err := cat.Effective(plan, packs, sponsored)
 	if err != nil {
 		return nil, err
 	}
+	l = l.WithKept(kept)
 	return &l, nil
 }
 

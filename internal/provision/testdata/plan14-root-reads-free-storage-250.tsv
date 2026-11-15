@@ -1,0 +1,6 @@
+# Census overlay free-storage-250, written by census-propose (#369). census-ruling-free-storage-250, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-free-storage-250.md.
+# 0 body, 0 sites, 4 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	.	65322d780e5bdd4aa76e30adf9a7c16ee9c0e97a3944f65ba12b9274f5ecaf93
+@coverage	internal/mailwire	a893d16d652f17db332243441dfe0d69f84419141ac5213e1e6964fd71de54cc
+@coverage	internal/objstore	4596987e07cb1e55d9c15e7ca3599e821f12cf2b11b3a694c72055b63b867cf2
+@coverage	internal/plans	0179b728f765872b2cd85536365e58a9b382be1818d44f7dc096f87a166ee244

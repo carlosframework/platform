@@ -200,7 +200,7 @@ func ValidBucketName(name string) bool { return bucketNameRe.MatchString(name) }
 // existing bucket to adopt instead of minting one; it is honoured only on the
 // FIRST grant, since the recorded bucket is what the app's data is in.
 //
-// source is GrantSourceOperator or GrantSourceAccountApproval — why this grant
+// source is GrantSourceOperator, GrantSourceAccountApproval or GrantSourcePlan — why this grant
 // is authorised — and lands in the grant block beside actor. It is recorded
 // only on the FIRST grant, with the block itself: a re-run repairs an estate
 // whose authority was already established and must not restate it, exactly as

@@ -44,13 +44,33 @@ func (s *Server) enforceAccountMail(ctx context.Context, acct string, now time.T
 	if err != nil || l == nil {
 		return false, err
 	}
-	at := planMailPauseAt(l, s.planCeilings(a))
-	if at == 0 {
-		return false, nil
+	// The day's pause first: it holds until the day rolls, so it is the
+	// one to take when both are due.
+	kind, audit := "", ""
+	if at := planMailPauseAt(l, s.planCeilings(a)); at > 0 {
+		sent, err := s.store.AccountSends(ctx, acct, usage.DayOf(now))
+		if err != nil {
+			return false, err
+		}
+		if sent >= at {
+			kind = mail.PauseKindPlan
+			audit = fmt.Sprintf("plan: %d of %d emails today, paused at twice the limit until the UTC day rolls", sent, l.EmailPerDay)
+		}
 	}
-	sent, err := s.store.AccountSends(ctx, acct, usage.DayOf(now))
-	if err != nil || sent < at {
-		return false, err
+	// The hour's (#1076): held back once the hour's sends reach the
+	// plan's hourly limit, until the hour rolls (resumePlanMail).
+	if kind == "" && l.EmailPerHour > 0 {
+		sent, err := s.store.AccountHourSends(ctx, acct, now)
+		if err != nil {
+			return false, err
+		}
+		if sent >= int64(l.EmailPerHour) {
+			kind = mail.PauseKindPlanHour
+			audit = fmt.Sprintf(freeStorageCopy["mail.plan_hour.paused"], sent, l.EmailPerHour)
+		}
+	}
+	if kind == "" {
+		return false, nil
 	}
 	apps, err := s.store.AppsIn(a.ID)
 	if err != nil {
@@ -61,9 +81,16 @@ func (s *Server) enforceAccountMail(ctx context.Context, acct string, now time.T
 	paused := false
 	var errs []error
 	// A sender anything can send as, and that is not already paused: the
-	// pause is read through mail.EffectivePause (decision 8).
+	// pause is read through mail.EffectivePause (decision 8). The day's
+	// pause also replaces an hourly one (Astra #1076 R1 finding 2): left as
+	// plan-hour, it would lift at the hour roll with the day's allowance
+	// spent.
+	free := func(cur *mail.Sender) bool {
+		pz := mail.EffectivePause(cur)
+		return pz == nil || (kind == mail.PauseKindPlan && pz.LiftsAtHourRoll())
+	}
 	eligible := func(cur *mail.Sender) bool {
-		return mail.CanSend(cur) && mail.EffectivePause(cur) == nil && !cur.PerInstance
+		return mail.CanSend(cur) && free(cur) && !cur.PerInstance
 	}
 	for _, app := range apps {
 		senders, err := mail.ListSenders(ctx, s.cfg.Releases, acct, app)
@@ -72,30 +99,78 @@ func (s *Server) enforceAccountMail(ctx context.Context, acct string, now time.T
 			continue
 		}
 		for _, sn := range senders {
-			if !mail.CanSend(sn) || mail.EffectivePause(sn) != nil {
+			if !mail.CanSend(sn) || !free(sn) {
 				continue
 			}
 			if sn.PerInstance {
 				log.Printf("console: plan mail %s: %s/%s is per-instance; left to its own cap", acct, app, sn.ID)
 				continue
 			}
-			if _, err := mail.SetSenderPausedIf(ctx, s.claimMailStore(), s.cfg.MailProvisioner, acct, app, sn.ID, true, mail.PauseKindPlan, now, eligible); err != nil {
+			if _, err := mail.SetSenderPausedIf(ctx, s.claimMailStore(), s.cfg.MailProvisioner, acct, app, sn.ID, true, kind, now, eligible); err != nil {
 				if !errors.Is(err, mail.ErrNotEligible) {
 					errs = append(errs, fmt.Errorf("%s/%s: %w", app, sn.ID, err))
 				}
 				continue
 			}
 			paused = true
-			s.audit(a, app, "ses", "mail.paused", fmt.Sprintf("%s: plan: %d of %d emails today, paused at twice the limit until the UTC day rolls",
-				mailAuditSubject(app, sn.ID), sent, l.EmailPerDay))
+			s.audit(a, app, "ses", "mail.paused", fmt.Sprintf("%s: %s", mailAuditSubject(app, sn.ID), audit))
 		}
 	}
 	return paused, errors.Join(errs...)
 }
 
-// resumePlanMail lifts plan and cap pauses from an earlier UTC day on every
-// sender of the account. A paused sender sends nothing, so no SES event
-// would ever resume it; the hourly grace pass does.
+// planMailSpent is the one resume rule for plan holds (Paul, #1086
+// decision 6; Astra #1076 R1 and R2 finding 2): a plan hold, the day's or
+// the hour's, may be lifted only while neither the day's allowance (at the
+// day's pause point, twice the daily limit) nor the current UTC hour's
+// (the hourly limit) is spent. Every resume path reaches it through
+// resumeStaleCapPause: the hourly grace pass (resumePlanMail), the SES
+// event path (enforceMailLimits) and `carlos email status`. With plans off
+// or no limit set, nothing is spent.
+func (s *Server) planMailSpent(ctx context.Context, acct string, now time.Time) (bool, error) {
+	if s.cfg.PlanCatalog == nil {
+		return false, nil
+	}
+	a, err := s.store.AccountBySqid(acct)
+	if err != nil || a == nil {
+		return false, err
+	}
+	l, err := s.EffectiveLimits(a)
+	if err != nil || l == nil {
+		return false, err
+	}
+	if at := planMailPauseAt(l, s.planCeilings(a)); at > 0 {
+		sent, err := s.store.AccountSends(ctx, acct, usage.DayOf(now))
+		if err != nil || sent >= at {
+			return err == nil, err
+		}
+	}
+	if l.EmailPerHour > 0 {
+		sent, err := s.store.AccountHourSends(ctx, acct, now)
+		if err != nil || sent >= int64(l.EmailPerHour) {
+			return err == nil, err
+		}
+	}
+	return false, nil
+}
+
+// recordMailHourSend counts a Send event toward the account's hourly
+// email limit (#1076). A failed write is logged and the ingest goes on: the
+// day's counts and limits still run.
+func (s *Server) recordMailHourSend(ctx context.Context, acct, app, evType string, at time.Time) {
+	if evType != mail.EventSend {
+		return
+	}
+	if err := s.store.RecordMailHourSend(ctx, acct, app, at); err != nil {
+		log.Printf("console: ses events: recording an hourly send for %s/%s -> %v", acct, app, err)
+	}
+}
+
+// resumePlanMail lifts plan and cap pauses from an earlier UTC day, and
+// plan pauses from an earlier UTC hour (#1076), on every sender of the
+// account. A paused sender sends nothing, so no SES event would ever resume
+// it; the hourly grace pass does. An account whose day's sends are still at
+// the day's pause is paused again for the day straight after.
 func (s *Server) resumePlanMail(ctx context.Context, acct *Account, now time.Time) error {
 	apps, err := s.store.AppsIn(acct.ID)
 	if err != nil {
@@ -113,6 +188,9 @@ func (s *Server) resumePlanMail(ctx context.Context, acct *Account, now time.Tim
 				errs = append(errs, fmt.Errorf("%s/%s: %w", app, sn.ID, err))
 			}
 		}
+	}
+	if _, err := s.enforceAccountMail(ctx, acct.Sqid, now); err != nil {
+		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }

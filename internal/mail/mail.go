@@ -88,6 +88,9 @@ const (
 	// PauseKindPlan is the account-wide pause at twice the plan's daily
 	// email limit (plans 4b). Like a cap pause it lifts on the UTC day roll.
 	PauseKindPlan = mailwire.PauseKindPlan
+	// PauseKindPlanHour is the account-wide pause at the plan's hourly
+	// email limit (#1076). It lifts on the UTC hour roll.
+	PauseKindPlanHour = mailwire.PauseKindPlanHour
 )
 
 // Standalone is a displayed credential for something not running on CARLOS.

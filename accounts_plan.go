@@ -222,6 +222,7 @@ func printAccountPlan(w io.Writer, r accountPlanReply) {
 		{cliPlanCopyLimitDisk, planBytes(l.DiskBytes)},
 		{cliPlanCopyLimitStorage, storage},
 		{cliPlanCopyLimitEmail, strconv.Itoa(l.EmailPerDay)},
+		{cliPlanCopyLimitEmailHour, emailPerHour(l.EmailPerHour)},
 		{cliPlanCopyLimitBandwidth, planBytes(l.BandwidthBytesMonth)},
 		{cliPlanCopyLimitDomains, allowed(l.CustomDomains)},
 		{cliPlanCopyLimitFleets, allowed(l.Fleets)},
@@ -290,4 +291,12 @@ func requirePlanAPISession(consoleFlag string) *apiSession {
 		log.Fatal(cliPlanCopyNeedsConsole)
 	}
 	return sess
+}
+
+// emailPerHour is the hourly email limit as `carlos accounts plan` shows it.
+func emailPerHour(n int) string {
+	if n <= 0 {
+		return cliPlanCopyNoHourlyLimit
+	}
+	return plural(n, "email")
 }

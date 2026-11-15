@@ -29,6 +29,12 @@ const (
 	// (gap G1: the plan keeps today's behaviour rather than spec decision
 	// 8's wording, which would have been a billing change).
 	PauseKindPlan = "plan"
+	// PauseKindPlanHour is the account-wide pause once the account's sends
+	// in one UTC hour reach the plan's hourly email limit (#1076). It lifts
+	// on the UTC hour roll (LiftsAtHourRoll). A reader that predates it
+	// treats it as a pause that does not lift on its own, which only ever
+	// holds mail back longer.
+	PauseKindPlanHour = "plan-hour"
 	// PauseKindPerInstance is the pause an app sender carries once its app
 	// has moved to per-instance senders. It never lifts on its own.
 	PauseKindPerInstance = "per-instance"
@@ -50,6 +56,12 @@ func (p *Pause) LiftsAtDayRoll() bool {
 		return false
 	}
 	return p.Kind == PauseKindCap || p.Kind == PauseKindPlan
+}
+
+// LiftsAtHourRoll reports whether the pause clears itself once the UTC hour
+// it was taken in has passed: the plan's hourly pause, and nothing else.
+func (p *Pause) LiftsAtHourRoll() bool {
+	return p != nil && p.Kind == PauseKindPlanHour
 }
 
 // Submission is the per-app switch to the submit transport (decision 10).

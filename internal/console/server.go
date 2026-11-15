@@ -1112,6 +1112,9 @@ type Server struct {
 	// planExemptSettled is set once settlePlanExempt has cleared what plans
 	// left on the exempt account in this process (planexempt.go).
 	planExemptSettled atomic.Bool
+	// keptSettled is the catalog ID settleKeptStorage last finished for
+	// (#1076): once per console start and catalog.
+	keptSettled       atomic.Pointer[string]
 	claimLossPageMu   sync.Mutex
 	claimLossPageDone chan struct{}
 

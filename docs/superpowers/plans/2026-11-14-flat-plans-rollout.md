@@ -145,6 +145,9 @@ the flat plan's limits.
 
 - `curl -sI https://console.carloku.com/` reports the new version.
 - A Teams account's billing page shows "Teams" and a flat yearly price.
-- `go run ./cmd/pricebook-export -catalog internal/plans/testdata/example-catalog.json -book deploy/billing/<book>`
+- `go run ./cmd/pricebook-export -catalog deploy/billing/catalog-2026-11-14-v1.json -book deploy/billing/<book>`
   regenerates the public export for the carloku pricing page, which
-  follows in its own repo.
+  follows in its own repo. (Until #1076 this said the testdata example
+  catalog, which lacks the flagship's PDF allowances and sponsor cutoff, so
+  the export named a catalog id the flagship does not run. The flagship's
+  catalog is now recorded in `deploy/billing/`.)

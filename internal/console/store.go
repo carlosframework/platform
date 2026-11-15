@@ -319,6 +319,18 @@ func (s *Store) migrate() error {
 		// from a tag (mail.CallerClass). Keyed like mail_sender_counts, by
 		// the account sqid, with the same day string, and it joins every
 		// app-keyed mail list beside it (mailAppTables, the store gate).
+		// Send events per app and UTC hour (#1076): what a plan's hourly
+		// email limit reads, summed over the account (planmail.go). Keyed
+		// like mail_sender_counts, by the account sqid, and joins every
+		// app-keyed mail list beside it (mailAppTables, the store gate).
+		// Rows older than two days are dropped as new ones are written.
+		`CREATE TABLE IF NOT EXISTS mail_hour_sends (
+  account TEXT NOT NULL,
+  app     TEXT NOT NULL,
+  hour    TEXT NOT NULL,   -- UTC YYYY-MM-DDTHH
+  sends   INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (account, app, hour)
+);`,
 		`CREATE TABLE IF NOT EXISTS mail_caller_sends (
   account TEXT NOT NULL,
   app     TEXT NOT NULL,
@@ -563,6 +575,10 @@ func (s *Store) migrate() error {
 		// JSON, "" for none.
 		`ALTER TABLE account_plans ADD COLUMN lapse_since INTEGER NOT NULL DEFAULT 0;`,
 		`ALTER TABLE account_plans ADD COLUMN disabled TEXT NOT NULL DEFAULT '';`,
+		// #1076: what the account keeps from its plan's earlier offer
+		// (plans.Plan.KeptStorage, settled by plankept.go), JSON limits,
+		// "" for none.
+		`ALTER TABLE account_plans ADD COLUMN kept TEXT NOT NULL DEFAULT '';`,
 		// deliveries (tenant-email, ruling 2a): SES already publishes
 		// Delivery to the event destination and the ingest already
 		// verifies and parses it — this stops throwing the answer away.

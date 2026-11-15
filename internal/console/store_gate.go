@@ -233,6 +233,7 @@ var claimSQLTables = map[string]claimSQLTable{
 	"mail_counts":           {Sqid: "account", App: "app"},
 	"mail_sender_counts":    {Sqid: "account", App: "app"},
 	"mail_caller_sends":     {Sqid: "account", App: "app"},
+	"mail_hour_sends":       {Sqid: "account", App: "app"},
 	"mail_events":           {Sqid: "account", App: "app"},
 	"pdf_renders":           {Sqid: "account", App: "app"},
 	"mail_event_hooks":      {Sqid: "account", App: "app"},

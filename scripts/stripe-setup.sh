@@ -40,7 +40,7 @@
 #                        be using. It is the second confirmation of a live run.
 #                        Without --live it must be unset.
 #   PRICE_BOOK           the book file. Default
-#                        deploy/billing/pricebook-2026-11-14-v2.json.
+#                        deploy/billing/pricebook-2026-11-15-v2.json.
 #   PRICE_BOOK_PATH      where the console box keeps the book, for the
 #                        printed CARLOS_PRICE_BOOK. Default
 #                        /etc/carlos/<book file name>.
@@ -168,7 +168,7 @@ else
   [[ "$account" =~ ^acct_[A-Za-z0-9]+$ ]] || die "STRIPE_ACCOUNT must look like acct_..."
 fi
 
-book_file="${PRICE_BOOK:-$here/../deploy/billing/pricebook-2026-11-14-v2.json}"
+book_file="${PRICE_BOOK:-$here/../deploy/billing/pricebook-2026-11-15-v2.json}"
 [[ -r "$book_file" ]] || die "PRICE_BOOK $book_file cannot be read"
 book_path="${PRICE_BOOK_PATH:-/etc/carlos/$(basename "$book_file")}"
 catalog_path="${PLAN_CATALOG_PATH:-/etc/carlos/plans.json}"

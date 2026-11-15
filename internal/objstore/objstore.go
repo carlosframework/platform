@@ -54,6 +54,11 @@ const (
 	// operator who approved the account — a real person who really did
 	// authorise this spend, one level up.
 	GrantSourceAccountApproval = "account-approval"
+	// GrantSourcePlan: the account's PLAN includes self-serve object
+	// storage (#1076), so the member's own declare provisioned it with no
+	// operator in the loop. By names that member. A plan that also requires
+	// scanning has it switched on as the store is made.
+	GrantSourcePlan = "plan"
 )
 
 type GrantBlock struct {

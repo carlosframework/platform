@@ -48,8 +48,12 @@ func (s *Server) measureCaps(ctx context.Context, acct *Account, l *plans.Limits
 		}
 	}
 	if l.StorageBytes > 0 {
-		n, err := s.accountStoreBytes(ctx, acct, now)
-		put(capStorage, n, l.StorageBytes, err)
+		if s.keptUnsettled() {
+			errs[capStorage] = errKeptUnsettled
+		} else {
+			n, err := s.accountStoreBytes(ctx, acct, now)
+			put(capStorage, n, l.StorageBytes, err)
+		}
 	}
 	if l.EmailPerDay > 0 {
 		n, err := s.store.AccountSends(ctx, acct.Sqid, usage.DayOf(now))

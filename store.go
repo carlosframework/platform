@@ -234,7 +234,7 @@ func storeCreateAndProvision(ctx context.Context, sess *apiSession, acct apiAcct
 		return err
 	}
 	printStoreCreate(out, res)
-	if res.Backend == "" || !res.Entitlement.Approved() {
+	if res.Backend == "" || !res.mayProvision() {
 		return nil
 	}
 	res, err = sess.storeProvision(ctx, acct, app, env)
@@ -486,7 +486,7 @@ func printStoreCreate(w io.Writer, res apiStoreReply) {
 		fmt.Fprintf(w, "  provisioned: bucket %s in %s, user %s\n", p.Bucket, p.Region, p.IAMUser)
 		if len(res.MissingVars) > 0 {
 			verb := "grant"
-			if res.Entitlement.Approved() {
+			if res.mayProvision() {
 				verb = "create"
 			}
 			warnf(w, "credentials are not fully delivered: %s. re-run `carlos store %s --app %s` to repair",
@@ -496,7 +496,7 @@ func printStoreCreate(w io.Writer, res apiStoreReply) {
 		}
 		return
 	}
-	if !res.Entitlement.Approved() {
+	if !res.mayProvision() {
 		// The four-state printer, not the one-line "go apply": a PENDING
 		// applicant told to apply again overwrites their own Applied.At, and
 		// the queue sorts oldest first, so following that instruction sends
@@ -507,6 +507,12 @@ func printStoreCreate(w io.Writer, res apiStoreReply) {
 		warnf(w, "this deployment has no object storage backend configured yet (the operator sets "+
 			"CARLOS_STORE_BACKEND) — the declaration will simply wait until one is")
 	}
+}
+
+// mayProvision reports whether the member's own create provisions the
+// store: the account is approved, or its plan is self-serve (#1076).
+func (res apiStoreReply) mayProvision() bool {
+	return res.Entitlement.Approved() || res.SelfServe
 }
 
 // printStoreGrant answers `carlos store grant`: the walk already ran inline
@@ -613,7 +619,7 @@ func printStoreStatus(w io.Writer, res apiStoreReply) {
 			p.Bucket, p.Region, p.IAMUser, p.KeyID, p.At.Format(time.RFC3339))
 		printStoreSize(w, res.Size)
 	} else {
-		if res.Entitlement.Approved() {
+		if res.mayProvision() {
 			mutedf(w, "  nothing is provisioned yet. re-run carlos store create --app %s", res.App)
 		} else {
 			mutedf(w, "  nothing is provisioned yet. waiting on a deployment operator (carlos store grant --app %s)", res.App)
@@ -642,7 +648,7 @@ func printStoreStatus(w io.Writer, res apiStoreReply) {
 		// no way to know from one snapshot, so the line names the repair
 		// rather than pronouncing a verdict.
 		verb := "grant"
-		if res.Entitlement.Approved() {
+		if res.mayProvision() {
 			verb = "create"
 		}
 		warnf(w, "drift: %s not yet delivered to this app's config. re-run `carlos store %s --app %s` to "+
