@@ -2565,6 +2565,10 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if e.serveAssetFar(w, r, host) || e.backhaul(w, r, host) {
 			return
 		}
+		// The hub forwarded a host this box has not routed yet (fleetunrouted.go).
+		if e.fleetUnrouted(w, r, host) {
+			return
+		}
 		e.unknownHost(w, r)
 		return
 	}

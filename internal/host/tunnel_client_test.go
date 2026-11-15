@@ -113,3 +113,15 @@ func TestTunnelDrainOnlyForFleetChannels(t *testing.T) {
 		}
 	}
 }
+
+// Only a fleet box's hub channel ("<fleet>/<label>") is wrapped with the
+// edge's fleet-channel mark; a static channel and a link's home channel
+// are served unchanged (#1008).
+func TestFleetChannelHandlerWrapsOnlyFleetChannels(t *testing.T) {
+	h := http.NewServeMux()
+	for name, wrapped := range map[string]bool{"acme/box-1": true, "static-name": false, "link:abc/home": false, "acme/": false} {
+		if got := fleetChannelHandler(name, h) != http.Handler(h); got != wrapped {
+			t.Errorf("%q: wrapped=%v, want %v", name, got, wrapped)
+		}
+	}
+}

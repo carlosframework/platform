@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/tunnelclient"
 )
@@ -52,7 +53,7 @@ func tunnelLoop(handler http.Handler, drain <-chan struct{}) {
 		URL:     rawURL,
 		Name:    name,
 		Token:   token,
-		Handler: handler,
+		Handler: fleetChannelHandler(name, handler),
 		Drain:   tunnelDrainFor(name, drain),
 		OnState: func(s string) { tunnelStateVal.Store(s) },
 		// The "agent: " prefix is what operators grep the journal for, so it
@@ -70,9 +71,26 @@ func tunnelLoop(handler http.Handler, drain <-chan struct{}) {
 // home channel ("link:<id>/home", outside the fleet name alphabet) runs
 // its own loop (link_client.go) and is refused here too.
 func tunnelDrainFor(name string, drain <-chan struct{}) <-chan struct{} {
-	fleet, label, ok := strings.Cut(name, "/")
-	if !ok || !registry.ValidTunnelName(fleet) || !registry.ValidTunnelName(label) {
+	if !fleetChannelName(name) {
 		return nil
 	}
 	return drain
+}
+
+// fleetChannelName reports whether name is a fleet box's hub channel,
+// "<fleet>/<label>"; a static channel or a link's home channel is not.
+func fleetChannelName(name string) bool {
+	fleet, label, ok := strings.Cut(name, "/")
+	return ok && registry.ValidTunnelName(fleet) && registry.ValidTunnelName(label)
+}
+
+// fleetChannelHandler marks a fleet box's hub channel (the shape
+// tunnelDrainFor drains) so the edge can tell a hub forward from a static
+// channel's request (edge.MarkFleetChannel); any other channel is served
+// unchanged.
+func fleetChannelHandler(name string, h http.Handler) http.Handler {
+	if !fleetChannelName(name) {
+		return h
+	}
+	return edge.MarkFleetChannel(h)
 }
