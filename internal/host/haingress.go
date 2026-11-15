@@ -206,6 +206,17 @@ func runHAIngressStartup(ctx context.Context, open func(context.Context) (releas
 }
 
 func refreshHAIngressAtStart(ctx context.Context, open func(context.Context) (release.Store, error), judge *provision.LifetimeJudge) error {
+	// A fleet box (its region a fleet placement) never forwards: the routes
+	// HAIngressRoutesFromRecords builds leave out every record placed on a
+	// fleet, so the startup scan could only list and read the account's
+	// records for nothing (#964). The alias pass still runs. It publishes
+	// the empty projection only where none exists yet: a pass may already
+	// have published refusal markers (retired HA records get one before the
+	// fleet check), and those must stand (Astra review, P2).
+	if _, fleet := registry.FleetPlacement(provisionTickConfig(os.Getenv).Region); fleet {
+		boxHAIngress.routes.CompareAndSwap(nil, &map[string]registry.Route{})
+		return nil
+	}
 	// Share the instance pass's publication order without waiting beyond the
 	// startup attempt's deadline for a pass already in flight.
 	for !reconcileMu.TryLock() {
