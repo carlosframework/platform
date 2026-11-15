@@ -376,6 +376,12 @@ type passLegs struct {
 	writes  hostwrite.Config
 	bs      *buildStates
 	cfg     func() provision.ReconcileConfig // read per pass, as provisionTickConfig always was
+
+	// startup, when set, times the first run's stages, one line each with
+	// the store ops each made
+	// (startuptiming.go). Later runs log only when slow, as before.
+	startup  *startupLog
+	firstRan atomic.Bool
 }
 
 // passAfterReconcileHook, when set, runs in every pass right after its
@@ -411,15 +417,26 @@ func (l *passLegs) run(ctx context.Context, what string, keep func(registry.Rout
 	// journal says WHICH stage held a promote back.
 	var took []string
 	t := time.Now()
+	// The first run after start reads through a counting wrapper and logs
+	// every stage; store is l.store on every other run.
+	store := l.store
+	var stages *startupSteps
+	if l.startup != nil && l.firstRan.CompareAndSwap(false, true) {
+		var ops *storeCounter
+		store, ops = countStore(l.store)
+		stages = l.startup.steps("first pass: ", ops)
+		defer stages.total("total")
+	}
 	mark := func(name string) {
 		took = append(took, fmt.Sprintf("%s %s", name, time.Since(t).Round(100*time.Millisecond)))
 		t = time.Now()
+		stages.done(name)
 	}
 	defer func(start time.Time) { logSlow(what, start, strings.Join(took, ", ")) }(time.Now())
 
 	cfg := l.cfg()
 	cfg.PolicyScope = policyScope
-	if err := reconcileSerialized(ctx, l.store, l.reg, cfg); err != nil {
+	if err := reconcileSerialized(ctx, store, l.reg, cfg); err != nil {
 		log.Printf("agent: fast converge reconcile: %v", err)
 	}
 	mark("reconcile")
@@ -434,19 +451,19 @@ func (l *passLegs) run(ctx context.Context, what string, keep func(registry.Rout
 		l.bs.refreshKept(ctx, keep)
 		mark("build states")
 	}
-	telemetryPass(ctx, l.store, l.reg)
+	telemetryPass(ctx, store, l.reg)
 	mark("telemetry")
 	// The plans pass is box-wide (the marker, then every served account's
 	// limits record, published as one whole snapshot), so a scoped pass
 	// leaves it out: the full pass, the instances floor and the backstop's
 	// full pass run it.
 	if keep == nil {
-		plansPass(ctx, l.store, l.reg, os.Getenv)
+		plansPass(ctx, store, l.reg, os.Getenv)
 		mark("plans")
 	}
 	// The moves pass takes its own snapshot inside w.pass (spec §4.3): it
 	// is handed the plain store, never this pass's reconcile snapshot.
-	runMovesPass(ctx, l.store)
+	runMovesPass(ctx, store)
 	mark("moves")
 	runRunsPass(ctx)
 	mark("runs")
@@ -471,17 +488,17 @@ func (l *passLegs) run(ctx context.Context, what string, keep func(registry.Rout
 		// the domain claims, not the record families, so they read the
 		// bucket. The pass's report feeds the box's domain confirmed time
 		// (edge asset cache design §4.2).
-		if err := aliasPassReporting(ctx, l.store, l.reg, &aliasClaimCache, boxAssetAuthority, cfg.Region); err != nil {
+		if err := aliasPassReporting(ctx, store, l.reg, &aliasClaimCache, boxAssetAuthority, cfg.Region); err != nil {
 			log.Printf("agent: fast converge alias pass: %v", err)
 		}
 		mark("aliases")
 	}
-	if err := release.PassFilter(ctx, l.reg, l.store, l.pub, l.optDir, l.restart, keep, l.opts...); err != nil {
+	if err := release.PassFilter(ctx, l.reg, store, l.pub, l.optDir, l.restart, keep, l.opts...); err != nil {
 		log.Printf("agent: fast converge adopt pass: %v", err)
 	}
 	mark("adopt")
 	if l.priv != nil {
-		if err := syncExecSerializedFiltered(ctx, keep, l.reg, l.store, l.priv, l.dd, l.svc, l.writes); err != nil {
+		if err := syncExecSerializedFiltered(ctx, keep, l.reg, store, l.priv, l.dd, l.svc, l.writes); err != nil {
 			log.Printf("agent: fast converge config sync: %v", err)
 		}
 		mark("config")
