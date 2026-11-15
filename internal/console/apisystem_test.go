@@ -318,3 +318,99 @@ func TestSystemPDFStatus(t *testing.T) {
 		}
 	})
 }
+
+// The read-only status doors answer either operator list: a deployment
+// system operator (CARLOS_SYSTEM_OPERATORS) runs the platform and needs to
+// see whether its services work, without holding the store operator's
+// authority to change scanning. The doors that change scanning stay the
+// store operator's alone.
+func TestSystemStatusDoorsAdmitEitherOperator(t *testing.T) {
+	doors := []struct {
+		name, path, word string
+		handler          func(*Server, http.ResponseWriter, *http.Request)
+	}{
+		{"pdf", "/api/cli/system/pdf", "pdf status", (*Server).handleAPISystemPDFGet},
+		{"antivirus", systemAntivirusURL, "antivirus status", (*Server).handleAPISystemAntivirusGet},
+	}
+	for _, door := range doors {
+		t.Run(door.name, func(t *testing.T) {
+			t.Run("system operator", func(t *testing.T) {
+				fx, token := systemArmed(t, "code-sys-read-system")
+				fx.srv.cfg.StoreOperators = []string{"someone-else@keymail.dev"}
+				fx.srv.cfg.SystemOperators = []string{"Alice@Keymail.dev"}
+				if status, out := getJSON(t, fx.ts.URL+door.path, token); status != http.StatusOK {
+					t.Fatalf("system operator = %d %v, want 200", status, out)
+				}
+			})
+			t.Run("store operator", func(t *testing.T) {
+				fx, token := systemArmed(t, "code-sys-read-store")
+				if status, out := getJSON(t, fx.ts.URL+door.path, token); status != http.StatusOK {
+					t.Fatalf("store operator = %d %v, want 200", status, out)
+				}
+			})
+			t.Run("member", func(t *testing.T) {
+				fx, token := systemArmed(t, "code-sys-read-member")
+				fx.srv.cfg.StoreOperators = []string{"someone-else@keymail.dev"}
+				fx.srv.cfg.SystemOperators = []string{"someone-else@keymail.dev"}
+				status, out := getJSON(t, fx.ts.URL+door.path, token)
+				if status != http.StatusForbidden {
+					t.Fatalf("member = %d %v, want 403", status, out)
+				}
+				msg := str(t, out, "error")
+				if !strings.Contains(msg, door.word) || strings.Contains(msg, "changing") ||
+					!strings.Contains(msg, "CARLOS_SYSTEM_OPERATORS") || !strings.Contains(msg, "CARLOS_STORE_OPERATORS") {
+					t.Fatalf("member refusal = %q, want it about %s naming both lists", msg, door.word)
+				}
+			})
+			t.Run("non-person", func(t *testing.T) {
+				fx, _ := systemArmed(t, "code-sys-read-nonperson")
+				stranger := httptest.NewRecorder()
+				http.NotFound(stranger, httptest.NewRequest(http.MethodGet, door.path, nil))
+				for _, p := range []*Principal{
+					nil,
+					{Kind: PrincipalService, Address: "alice@keymail.dev"},
+					{Kind: PrincipalLink, Address: "alice@keymail.dev"},
+				} {
+					fx.srv.cfg.StoreOperators = []string{"alice@keymail.dev"}
+					fx.srv.cfg.SystemOperators = []string{"alice@keymail.dev"}
+					req := httptest.NewRequest(http.MethodGet, door.path, nil)
+					if p != nil {
+						req = req.WithContext(context.WithValue(req.Context(), cliRouteKey{}, *p))
+					}
+					rec := httptest.NewRecorder()
+					door.handler(fx.srv, rec, req)
+					if rec.Code != http.StatusNotFound || rec.Body.String() != stranger.Body.String() {
+						t.Fatalf("non-person %+v = %d %q, want a stranger's 404", p, rec.Code, rec.Body.String())
+					}
+				}
+			})
+		})
+	}
+}
+
+// Widening the status doors must not widen the doors that change scanning:
+// a system operator who is not a store operator is refused there with the
+// original sentence.
+func TestSystemScanningWritesStayStoreOperatorOnly(t *testing.T) {
+	const want = "changing deployment-wide scanning needs a deployment operator (CARLOS_STORE_OPERATORS)"
+	fx, token := systemArmed(t, "code-sys-write-system")
+	fx.srv.cfg.StoreOperators = []string{"someone-else@keymail.dev"}
+	fx.srv.cfg.SystemOperators = []string{"alice@keymail.dev"}
+	for _, door := range []struct {
+		path string
+		body map[string]any
+	}{
+		{systemAntivirusURL, map[string]any{"enabled": true}},
+		{systemAntivirusURL, map[string]any{"enabled": false}},
+		{systemAntivirusURL + "/rotate-webhook-key", map[string]any{}},
+	} {
+		status, out := postJSON(t, fx.ts.URL+door.path, door.body, token)
+		if status != http.StatusForbidden || str(t, out, "error") != want {
+			t.Fatalf("POST %s %v as a system operator = %d %v, want 403 %q", door.path, door.body, status, out, want)
+		}
+	}
+	av, _, err := release.GetAntivirus(context.Background(), fx.srv.cfg.Releases)
+	if err != nil || av != nil {
+		t.Fatalf("antivirus record after refusals = %+v, %v; want none", av, err)
+	}
+}

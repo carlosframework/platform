@@ -3176,6 +3176,8 @@ The migration census reads the backfill plan `backfill-collect` wrote. It report
 carlos system pdf status
 ```
 
+For system operators (`CARLOS_SYSTEM_OPERATORS`) and store operators (`CARLOS_STORE_OPERATORS`).
+
 #### Deployment-wide object scanning
 
 ```sh
@@ -3197,7 +3199,8 @@ not just the hourly pass. `enable` is refused when no engine is wired: a record
 claiming enabled with nothing behind it would report health for a deployment
 where no scan can run.
 
-Deployment operators only (`CARLOS_STORE_OPERATORS`). Enabling scans nothing by
+`enable` and `disable` are for store operators only (`CARLOS_STORE_OPERATORS`).
+`status` is also open to system operators (`CARLOS_SYSTEM_OPERATORS`). Enabling scans nothing by
 itself — a member still requests scanning for their app and an operator still
 grants it per store.
 

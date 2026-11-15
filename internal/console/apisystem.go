@@ -12,7 +12,11 @@
 //
 // AUTHORITY IS AN ADDRESS, not a role. Operators are the addresses on
 // CARLOS_STORE_OPERATORS (server.go), the same list that governs `store grant`
-// and every scan operator verb. A service actor renders as "service:"/"app:"
+// and every scan operator verb. The read-only status doors (`system pdf
+// status`, `system antivirus status`) also answer an address on
+// CARLOS_SYSTEM_OPERATORS (apiSystemStatusReader): the people who run the
+// deployment need to see whether its services work, and reading that changes
+// nothing. A service actor renders as "service:"/"app:"
 // (apicli.go) and can never match one, so the empty role set and the operator
 // check are belt and braces pointing the same way: enabling this starts
 // reading tenant bytes across the whole deployment, and that is the
@@ -35,8 +39,9 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-// apiSystemPerson resolves the caller as a person and checks the operator
-// list. It is the whole gate for these doors.
+// apiSystemOperator resolves the caller as a person and checks the store
+// operator list. It is the whole gate for the doors that change scanning;
+// the read-only status doors use apiSystemStatusReader.
 //
 // A non-person gets the same 404 a stranger gets, not a 403: these doors do
 // not confirm the shape of the caller any more than the store doors confirm
@@ -57,6 +62,28 @@ func (s *Server) apiSystemOperator(w http.ResponseWriter, r *http.Request) (stri
 		return "", false
 	}
 	return p.Address, true
+}
+
+// apiSystemStatusReader is the gate for the read-only status doors. It
+// admits a store operator, as apiSystemOperator does, and also a deployment
+// system operator (CARLOS_SYSTEM_OPERATORS), who runs the platform but may
+// not hold the store list. refusal names the door, so a member is not told
+// they tried to change something.
+//
+// A non-person gets the same 404 a stranger gets, exactly as at
+// apiSystemOperator. No deployment bucket is required here: a door that
+// reads one checks for it itself.
+func (s *Server) apiSystemStatusReader(w http.ResponseWriter, r *http.Request, refusal string) bool {
+	p, ok := principalFrom(r.Context())
+	if !ok || p.Kind != PrincipalUser {
+		http.NotFound(w, r)
+		return false
+	}
+	if !s.storeOperator(p.Address) && !s.systemOperator(p.Address) {
+		jsonError(w, http.StatusForbidden, refusal)
+		return false
+	}
+	return true
 }
 
 // handleAPISystemWebhookRotate spends one sweep-sized request budget sealing
@@ -214,7 +241,12 @@ func (s *Server) systemAntivirusReply(ctx context.Context) map[string]any {
 
 // handleAPISystemAntivirusGet answers `carlos system antivirus status`.
 func (s *Server) handleAPISystemAntivirusGet(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.apiSystemOperator(w, r); !ok {
+	if !s.apiSystemStatusReader(w, r,
+		"antivirus status needs a deployment operator (CARLOS_SYSTEM_OPERATORS or CARLOS_STORE_OPERATORS)") {
+		return
+	}
+	if s.cfg.Releases == nil {
+		storeNoBucket(w)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), storeTimeout)
@@ -222,8 +254,10 @@ func (s *Server) handleAPISystemAntivirusGet(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, s.systemAntivirusReply(ctx))
 }
 
+// handleAPISystemPDFGet answers `carlos system pdf status`.
 func (s *Server) handleAPISystemPDFGet(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.apiSystemOperator(w, r); !ok {
+	if !s.apiSystemStatusReader(w, r,
+		"pdf status needs a deployment operator (CARLOS_SYSTEM_OPERATORS or CARLOS_STORE_OPERATORS)") {
 		return
 	}
 	rendered, refused, failed, err := s.store.PDFRenderSummary(r.Context(), time.Now().Add(-24*time.Hour))
