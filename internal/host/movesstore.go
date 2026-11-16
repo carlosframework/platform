@@ -16,6 +16,7 @@ import (
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/objstore"
+	"github.com/carlosframework/platform/internal/rootaws"
 )
 
 // The storage probes of the target's report: T4's probe of every store
@@ -31,6 +32,9 @@ import (
 // credentials, the delivered region, and the endpoint path-style when one
 // is delivered.
 func probeStores(ctx context.Context, env map[string]string, id string) (string, error) {
+	// The caller's context has no deadline (the instances loop's pass), and
+	// the pass holds the moves worker's mutex throughout, so the probe
+	// client carries the shared stall bounds (probeStoreOptions).
 	for _, p := range storePrefixes(env) {
 		if err := probeStore(ctx, env, p, id); err != nil {
 			return p, err
@@ -40,22 +44,8 @@ func probeStores(ctx context.Context, env map[string]string, id string) (string,
 }
 
 func probeStore(ctx context.Context, env map[string]string, prefix, id string) error {
-	bn, rn, en, ak, sk := objstore.EnvNames(prefix)
-	region := env[rn]
-	if region == "" {
-		region = "us-east-1"
-	}
-	opts := awss3.Options{
-		Region:                     region,
-		Credentials:                credentials.NewStaticCredentialsProvider(env[ak], env[sk], ""),
-		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
-		ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired,
-	}
-	if ep := env[en]; ep != "" {
-		opts.BaseEndpoint = aws.String(ep)
-		opts.UsePathStyle = true
-	}
-	c := awss3.New(opts)
+	bn, _, _, _, _ := objstore.EnvNames(prefix)
+	c := awss3.New(probeStoreOptions(env, prefix))
 	bucket := aws.String(env[bn])
 	key := aws.String(".carlos-move-probe/" + id)
 	body := []byte("carlos move probe " + id)
@@ -81,6 +71,32 @@ func probeStore(ctx context.Context, env map[string]string, prefix, id string) e
 		return fmt.Errorf("delete: %w", err)
 	}
 	return nil
+}
+
+// probeStoreOptions is the T4 client for the store bound at prefix: the
+// delivered static credentials and region, the delivered endpoint
+// path-style, checksums only where required, and rootaws's bounded HTTP
+// client (a header timeout and a body inactivity limit), so a store that
+// takes a request and goes quiet fails the probe instead of holding the
+// pass.
+func probeStoreOptions(env map[string]string, prefix string) awss3.Options {
+	_, rn, en, ak, sk := objstore.EnvNames(prefix)
+	region := env[rn]
+	if region == "" {
+		region = "us-east-1"
+	}
+	opts := awss3.Options{
+		Region:                     region,
+		Credentials:                credentials.NewStaticCredentialsProvider(env[ak], env[sk], ""),
+		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
+		ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired,
+		HTTPClient:                 rootaws.BoundedHTTPClient(),
+	}
+	if ep := env[en]; ep != "" {
+		opts.BaseEndpoint = aws.String(ep)
+		opts.UsePathStyle = true
+	}
+	return opts
 }
 
 // laneProbe is T10 in production: put-if-absent then delete-by-version of

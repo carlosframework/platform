@@ -907,14 +907,18 @@ func (c *cutRun) lease(ctx context.Context) (waiting bool, err error) {
 		}
 		return false, fmt.Errorf("staging lease: %w", err)
 	}
+	// The error paths release through releaseLease, with its bound: a store
+	// that hangs at this moment must not hang the cut's goroutine.
 	stg, err := c.w.staging(ctx, tgt.DataBucketRegion)
 	if err != nil {
-		rel(context.Background())
+		c.release = rel
+		c.releaseLease()
 		return false, err
 	}
 	own, err := c.w.mirror(ctx, tgt.DataBucketRegion)
 	if err != nil {
-		rel(context.Background())
+		c.release = rel
+		c.releaseLease()
 		return false, err
 	}
 	c.gm = &guardedMirror{w: stg, g: moves.Guarded{Lease: held, Now: cfg.Now}, dst: tgt.DataBucket, own: own}

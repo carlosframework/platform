@@ -236,3 +236,4 @@ plan14-root-reads-sec-edge-redirect-linklocal.tsv	4eda67fee53800e2cfa4177b954c7f
 plan14-root-reads-sec-unit-app-demobuild.tsv	fea6bec1f00dace47aa6006bf8606602efda4cecfa4fe3c3890136c0fb27720c
 plan14-root-reads-audit-request-path.tsv	3f7dc37d114377b168c6bc1ae48e7bf815dbc1f5a569274af642e00e7d08ca2a
 plan14-root-reads-audit-gate-vet-staticcheck.tsv	d4d3f367ca135da40d2c392d22b51669281d2d8268c0a5aa22ebf738cbe65080
+plan14-root-reads-audit-aws-timeouts.tsv	c3e74a3069651a7ae638b2ecba5e38c4dbaec2831865318a52f254b5a041160f
