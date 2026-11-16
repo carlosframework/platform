@@ -23,9 +23,18 @@ func TestEveryRegisteredClaimWorkerIsStarted(t *testing.T) {
 	if len(registered) < 10 {
 		t.Fatalf("found only %d registered workers; the pattern no longer matches claim_workers.go", len(registered))
 	}
+	// Each is started through startClaimWorker, which runs it on the stop's
+	// worker context (stop.go), never on a background one a stop cannot
+	// cancel or wait for.
 	started := map[string]bool{}
-	for _, m := range regexp.MustCompile(`RunClaimWorker\(context\.Background\(\), "([A-Za-z]+)"\)`).FindAllSubmatch(main, -1) {
+	for _, m := range regexp.MustCompile(`(?m)^\tstartClaimWorker\("([A-Za-z]+)"\)$`).FindAllSubmatch(main, -1) {
 		started[string(m[1])] = true
+	}
+	if !regexp.MustCompile(`startClaimWorker := func\(name string\) \{\s+work\.Go\(name, func\(ctx context\.Context\) \{ srv\.RunClaimWorker\(ctx, name\) \}\)`).Match(main) {
+		t.Error("startClaimWorker no longer runs RunClaimWorker on work's context")
+	}
+	if regexp.MustCompile(`RunClaimWorker\(context\.Background\(\)`).Match(main) {
+		t.Error("a claim worker is started on context.Background(), which a stop cannot cancel or wait for")
 	}
 	names := map[string]bool{}
 	for _, m := range registered {

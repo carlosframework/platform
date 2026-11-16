@@ -59,9 +59,36 @@ func TestHACapacityServeWiring(t *testing.T) {
 	if serve == nil {
 		t.Fatal("serve missing")
 	}
-	var starts, stops, waits int
+	var starts, stops, handed int
 	fields := map[string]string{}
 	ast.Inspect(serve.Body, func(n ast.Node) bool {
+		// The stop (stop.go) is handed the observer's cancel and its join;
+		// TestConsoleStopOrder proves it cancels and joins it before the
+		// lease release.
+		if lit, ok := n.(*ast.CompositeLit); ok {
+			if u, ok := lit.Type.(*ast.Ident); ok && u.Name == "consoleStop" {
+				for _, e := range lit.Elts {
+					if kv, ok := e.(*ast.KeyValueExpr); ok {
+						switch {
+						case isIdent(kv.Key, "stopCapacity") && isIdent(kv.Value, "stopCapacity"),
+							isIdent(kv.Key, "capacityDone") && isIdent(kv.Value, "capacityDone"):
+							handed++
+						}
+					}
+				}
+			}
+		}
+		// The observer's context is the workers' context's child: a stop
+		// cancels it with them.
+		if as, ok := n.(*ast.AssignStmt); ok && len(as.Lhs) == 2 && isIdent(as.Lhs[0], "capacityCtx") && len(as.Rhs) == 1 {
+			call, ok := as.Rhs[0].(*ast.CallExpr)
+			sel, ok2 := call.Fun.(*ast.SelectorExpr)
+			if !ok || !ok2 || sel.Sel.Name != "WithCancel" || len(call.Args) != 1 {
+				t.Error("capacityCtx is not a WithCancel context")
+			} else if arg, ok := call.Args[0].(*ast.SelectorExpr); !ok || !isIdent(arg.X, "work") || arg.Sel.Name != "ctx" {
+				t.Error("capacityCtx does not derive from work.ctx")
+			}
+		}
 		if kv, ok := n.(*ast.KeyValueExpr); ok {
 			if k, ok := kv.Key.(*ast.Ident); ok {
 				if call, ok := kv.Value.(*ast.CallExpr); ok && len(call.Args) == 1 {
@@ -86,13 +113,10 @@ func TestHACapacityServeWiring(t *testing.T) {
 				}
 			}
 		}
-		if u, ok := n.(*ast.UnaryExpr); ok && u.Op == token.ARROW && isIdent(u.X, "capacityDone") {
-			waits++
-		}
 		return true
 	})
-	if starts != 1 || stops != 2 || waits != 1 {
-		t.Fatalf("start=%d cancel=%d shutdown wait=%d", starts, stops, waits)
+	if starts != 1 || stops != 1 || handed != 2 {
+		t.Fatalf("start=%d deferred cancel=%d handed to the stop=%d", starts, stops, handed)
 	}
 	if fields["HACapacityConfig"] != `"CONSOLE_HA_CAPACITY_CONFIG"` || fields["HACapacityDirectory"] != `"CARLOS_DEPLOYMENT_DIR"` {
 		t.Fatalf("configuration wiring: %v", fields)

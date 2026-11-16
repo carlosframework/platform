@@ -13,10 +13,10 @@ import (
 )
 
 func TestOpenGeoIPIsOptionalAndNeverFatal(t *testing.T) {
-	if openGeoIP("") != nil {
+	if openGeoIP("", testWorkers(t)) != nil {
 		t.Fatal("unset CONSOLE_GEOIP_DB must mean no locator")
 	}
-	if openGeoIP(filepath.Join(t.TempDir(), "missing.mmdb")) != nil {
+	if openGeoIP(filepath.Join(t.TempDir(), "missing.mmdb"), testWorkers(t)) != nil {
 		t.Fatal("an unopenable file must mean no locator, not a crash")
 	}
 }
@@ -96,7 +96,7 @@ func TestGeoIPOverrideIsClosedAtExpiryAndRefusedWhenExpired(t *testing.T) {
 }
 
 func TestConsoleGeoReaderNeverYieldsATypedNil(t *testing.T) {
-	sw := consoleGeoReader(filepath.Join(t.TempDir(), "missing.mmdb"))
+	sw := consoleGeoReader(filepath.Join(t.TempDir(), "missing.mmdb"), testWorkers(t))
 	if sw != nil {
 		t.Fatal("an unusable override must give no reader")
 	}

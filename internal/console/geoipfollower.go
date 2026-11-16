@@ -6,6 +6,7 @@ package console
 // database without a second download or a restart.
 
 import (
+	"context"
 	"errors"
 	"log"
 	"os"
@@ -98,11 +99,17 @@ func (f *geoipFollower) logHourly(msg string) {
 	}
 }
 
-// Run ticks once a minute, forever (process lifetime, like the console's
-// other loops started from cmd/console).
-func (f *geoipFollower) Run() {
-	f.Tick()
-	for range time.Tick(time.Minute) {
+// Run ticks at once and then once a minute until ctx ends (cmd/console
+// runs it as one of the workers its stop cancels and waits for).
+func (f *geoipFollower) Run(ctx context.Context) {
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
 		f.Tick()
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
 	}
 }

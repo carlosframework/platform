@@ -489,7 +489,11 @@ func serve() {
 	}
 	// Before the server exists: every door that seals reads this switch.
 	appconfig.SetBoundSealing(secretsEnvelopeV2())
-	geoReader := consoleGeoReader(strings.TrimSpace(os.Getenv("CONSOLE_GEOIP_DB")))
+	// Every background loop the console runs, from the GeoIP reader's on,
+	// runs on work's context, so a stop cancels them together and waits for
+	// them (stop.go).
+	work := newWorkers(context.Background(), time.Now)
+	geoReader := consoleGeoReader(strings.TrimSpace(os.Getenv("CONSOLE_GEOIP_DB")), work)
 	regionalIngress, err := regionIngress(os.Getenv)
 	if err != nil {
 		log.Fatal(err)
@@ -692,22 +696,39 @@ func serve() {
 		defer cancel()
 		srv.LoadHostsMode(ctx)
 	}()
-	capacityCtx, stopCapacity := context.WithCancel(context.Background())
+	capacityCtx, stopCapacity := context.WithCancel(work.ctx)
 	defer stopCapacity()
 	capacityDone := startHACapacity(capacityCtx, srv, cfg)
-	// A graceful stop releases the app policy writer lease, so a rolled
-	// console's successor need not wait out its TTL (the housekeeper's
-	// "graceful stand-down must be reachable"). Cancel and join the capacity
-	// observer before releasing the lease and exiting.
-	go func() {
-		sig := make(chan os.Signal, 1)
-		signal.Notify(sig, syscall.SIGTERM, os.Interrupt)
-		<-sig
-		stopCapacity()
-		<-capacityDone
-		srv.ReleasePolicyWriter(context.Background())
-		os.Exit(0)
-	}()
+	// The graceful stop (stop.go): drain the requests, cancel and join the
+	// workers and the capacity observer, then release the app policy writer
+	// lease, so a rolled console's successor need not wait out its TTL (the
+	// housekeeper's "graceful stand-down must be reachable"). The capacity
+	// observer is joined before the lease is released. Armed here, before
+	// the first worker starts; until serving begins a signal stops with no
+	// requests to drain.
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, syscall.SIGTERM, os.Interrupt)
+	stop := &consoleStop{
+		work:         work,
+		stopCapacity: stopCapacity,
+		capacityDone: capacityDone,
+		release:      srv.ReleasePolicyWriter,
+		drain:        stopDrainBound,
+		cutGrace:     stopCutGrace,
+		workerWait:   stopWorkerBound,
+		logf:         log.Printf,
+		now:          time.Now,
+	}
+	handOff := stop.untilServing(sigs, os.Exit)
+	// The startup steps below run on work's context, which an early stop
+	// cancels. A step that then fails is the stop's doing, not a fault: it
+	// waits for the stop to exit instead of exiting 1 under it.
+	fatalUnlessStopping := func(format string, a ...any) {
+		if work.ctx.Err() != nil {
+			handOff() // a stop has begun: blocks until it exits
+		}
+		log.Fatalf(format, a...)
+	}
 	// The console mailer's identity ensure (consoleMailer above) — makes or
 	// re-reads the sending domain's SES/DKIM identity. Started here, not in
 	// NewServer, same reasoning as the alert watcher below: constructing a
@@ -715,18 +736,18 @@ func serve() {
 	// no overall timeout, and an ensure that never returns would hold the
 	// mailer for good (a send gives up at its own deadline, but every one
 	// would).
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	work.Go("ensureConsoleMail", func(ctx context.Context) {
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		defer cancel()
 		ensureConsoleMail(ctx)
-	}()
+	})
 	// The senders migration's tail (tenant-email senders design §5): once a
 	// release has passed with every console writing senders/app.json, an
 	// operator sets CARLOS_MAIL_LEGACY_SWEEP=1 and the next start deletes the
 	// email.json objects that have already been replaced. Off by default, and
 	// it never touches an app that has not been migrated.
 	if os.Getenv("CARLOS_MAIL_LEGACY_SWEEP") == "1" {
-		go sweepLegacyMail(cfg.HostClaim, rel, st)
+		work.Go("sweepLegacyMail", func(ctx context.Context) { sweepLegacyMail(ctx, cfg.HostClaim, rel, st) })
 	}
 	// The mail user boundary backfill (CARLOS_MAIL_USER_BOUNDARY): an
 	// operator sets CARLOS_MAIL_BOUNDARY_SWEEP=1 and the next start puts the
@@ -737,7 +758,9 @@ func serve() {
 	// the legacy sweep is: it would act on IAM users outside the claim mail
 	// gate and the apps' permits.
 	if os.Getenv("CARLOS_MAIL_BOUNDARY_SWEEP") == "1" {
-		go sweepMailBoundaries(context.Background(), cfg.HostClaim, mailProvisioner, log.Printf)
+		work.Go("sweepMailBoundaries", func(ctx context.Context) {
+			sweepMailBoundaries(ctx, cfg.HostClaim, mailProvisioner, log.Printf)
+		})
 	}
 	// The S3 change index's reader (CARLOS_CHANGE_INDEX=read, change-index
 	// design §4.6): the run and seed sweeps read their records through a
@@ -751,33 +774,36 @@ func serve() {
 		demoView = v
 		edgesWatch = w
 	}
-	if err := srv.SetManagedConfigWatch(context.Background(), edgesWatch); err != nil {
+	if err := srv.SetManagedConfigWatch(work.ctx, edgesWatch); err != nil {
 		log.Printf("console: managed configuration: %v", err)
 	}
-	recoveryCtx, recoveryCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	recoveryCtx, recoveryCancel := context.WithTimeout(work.ctx, 10*time.Second)
 	recoveryErr := srv.ReconcileDemoJobs(recoveryCtx, true)
 	recoveryCancel()
 	if recoveryErr != nil {
-		log.Fatalf("console: demo job recovery: %v", recoveryErr)
+		fatalUnlessStopping("console: demo job recovery: %v", recoveryErr)
 	}
 	if demoView != nil || cfg.Demo.Enabled || cfg.Demo.BoxMode() {
-		go recordViewBackstopLoop(context.Background(), demoView, srv)
+		work.Go("recordViewBackstopLoop", func(ctx context.Context) { recordViewBackstopLoop(ctx, demoView, srv) })
 	}
-	go srv.RunDemoJobs(context.Background(), edgesWatch)
+	work.Go("RunDemoJobs", func(ctx context.Context) { srv.RunDemoJobs(ctx, edgesWatch) })
 	// The region labels' name map (region labels spec §3.2): one edges read
 	// at start, then at most every 10 minutes on a generation change, else
 	// every 30 (±10%).
-	go srv.RunRegionNames(context.Background(), edgesWatch)
+	work.Go("RunRegionNames", func(ctx context.Context) { srv.RunRegionNames(ctx, edgesWatch) })
 	// The restore-test reader (member backups slice 2b): every box's
 	// control/verify/<ref>.json, read at start, then per moved scope while
 	// the change index vouches, with a relist at most every 6 hours. Stored
-	// synchronously, before the server listens; it runs its own goroutine.
-	srv.StartVerifyReader(context.Background(), edgesWatch)
+	// synchronously, before the server listens; its tick runs in its own
+	// goroutine, which the stop waits for like any worker.
+	work.Spawn("StartVerifyReader", func(ctx context.Context) <-chan struct{} {
+		return srv.StartVerifyReader(ctx, edgesWatch)
+	})
 	// The move pass's pages (moves Plan 5 Task 7): the console's alert sinks,
 	// armed before the claim runtime binds the pass, so no pass runs unarmed.
-	armMovesPaging(context.Background(), cfg, os.Getenv)
-	if err := srv.ConfigureClaimRuntime(context.Background()); err != nil {
-		log.Fatalf("console: claim recovery: %v", err)
+	armMovesPaging(work.ctx, cfg, os.Getenv)
+	if err := srv.ConfigureClaimRuntime(work.ctx); err != nil {
+		fatalUnlessStopping("console: claim recovery: %v", err)
 	}
 	// The fleet owner record backfill (rootfs apps Plan 4 D7): once per
 	// start, every fleet's accounts/<acct>/fleets/<fleet>.json, create-only,
@@ -790,121 +816,125 @@ func serve() {
 	// the placement column from routes, for apps placed before the column
 	// existed. Not before the first seal: sealKeyFor reads the same routes
 	// until it lands.
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	work.Go("fleetBackfills", func(ctx context.Context) {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		defer cancel()
 		srv.RunFleetOwnerBackfill(ctx)
 		srv.RunAppPlacementBackfill(ctx)
-	}()
+	})
+	// Each claim worker runs on work's context under its own name.
+	startClaimWorker := func(name string) {
+		work.Go(name, func(ctx context.Context) { srv.RunClaimWorker(ctx, name) })
+	}
 	// The alert engine reads the alert signals every minute, steps the
 	// incidents and sends what they owe (internal/console/alertwatch.go).
 	// It refuses on a host-claim console and says so in its job status.
 	// Started here rather than in NewServer so constructing a Server —
 	// which every console test does — never starts a goroutine or sends
 	// anything.
-	go srv.RunClaimWorker(context.Background(), "StartHostReports")
-	go srv.RunClaimWorker(context.Background(), "StartAlertEngine")
+	startClaimWorker("StartHostReports")
+	startClaimWorker("StartAlertEngine")
 	// The geoip orphan sweep and D1 expiry, at startup and daily.
-	go srv.RunClaimWorker(context.Background(), "StartGeoipJobs")
+	startClaimWorker("StartGeoipJobs")
 	// The moves console record (moves Task 13): with the switch on or a
 	// secrets key, best-effort, logged by the method itself.
-	go srv.RunClaimWorker(context.Background(), "PublishMovesConsole")
+	startClaimWorker("PublishMovesConsole")
 	// The economics pass writes the daily usage/census/storage/statement
 	// objects and pulls the AWS bill (internal/console/economicspass.go).
 	// Same placement rule as the alert engine: started here, never in
 	// NewServer, so constructing a Server stays goroutine-free.
-	go srv.RunClaimWorker(context.Background(), "StartClaimRecoveryPass")
-	go srv.RunClaimWorker(context.Background(), "StartEconomicsPass")
+	startClaimWorker("StartClaimRecoveryPass")
+	startClaimWorker("StartEconomicsPass")
 	// The infrastructure inventory pass writes infra/inventory.json for
 	// /fleet/architecture (internal/console/infrapass.go). Same placement
 	// rule as the economics pass: started here, never in NewServer.
-	go srv.RunClaimWorker(context.Background(), "StartInfraPass")
+	startClaimWorker("StartInfraPass")
 	// The object-storage scan pass advances each opted-in store's coverage
 	// (internal/console/scanpass.go). Same placement rule again: started
 	// here, never in NewServer. It returns immediately when no engine is
 	// configured, which is every deployment that has not opted in.
-	go srv.RunClaimWorker(context.Background(), "StartScanPass")
+	startClaimWorker("StartScanPass")
 	// The on-demand drain, on its own clock (spec §7.2). Separate goroutine
 	// from the sweep above and not a phase inside it: a queue phase behind a
 	// sequential per-app budget would starve for as long as the sweep takes.
-	go srv.RunClaimWorker(context.Background(), "StartScanDrain")
+	startClaimWorker("StartScanDrain")
 	// The temporary-app expiry pass (internal/console/expirypass.go). Same
 	// placement rule as every pass above: started here, never in NewServer.
-	go srv.RunClaimWorker(context.Background(), "StartExpiryPass")
+	startClaimWorker("StartExpiryPass")
 	// The plan limits pass (internal/console/planlimits.go): publishes each
 	// account's limits record. A no-op with CARLOS_PLAN_CATALOG unset.
-	go srv.RunClaimWorker(context.Background(), "StartPlanLimitsPass")
-	go srv.RunClaimWorker(context.Background(), "StartPlanGracePass")
+	startClaimWorker("StartPlanLimitsPass")
+	startClaimWorker("StartPlanGracePass")
 	// The billing sync (internal/console/billingpass.go, plans 6a): returns
 	// at once with CARLOS_BILLING off.
-	go srv.RunClaimWorker(context.Background(), "StartBillingSyncPass")
-	go srv.RunClaimWorker(context.Background(), "StartDomainPurchasePass")
+	startClaimWorker("StartBillingSyncPass")
+	startClaimWorker("StartDomainPurchasePass")
 	// The plans deployment marker (internal/console/plansmarker.go): once per
 	// start. Writes nothing on a deployment that never set a catalog.
-	go srv.RunClaimWorker(context.Background(), "PublishPlansMarker")
+	startClaimWorker("PublishPlansMarker")
 	// The run sweep (internal/console/runsweep.go): expires queued runs,
 	// ends lost ones, deletes a day-old run's objects. Same placement rule.
-	go srv.RunClaimWorker(context.Background(), "StartRunSweep")
+	startClaimWorker("StartRunSweep")
 	// The seeds sweep (internal/console/seedsweep.go, seeded-instances spec
 	// §3.1, §5.6): abandons stale reservations and imports, finishes
 	// rolled-back seeds, deletes snapshots no live seed needs. Same
 	// placement rule as every pass above.
-	go srv.RunClaimWorker(context.Background(), "StartSeedsPass")
+	startClaimWorker("StartSeedsPass")
 	// The lifetimes cutover watch (internal/console/lifetimes_cutover.go):
 	// reads control/lifetimes-cutover.json every 10 seconds, turns instance
 	// lifetimes on once the work admitted before it has drained, and runs the
 	// claims-off app materialisation as its first admitted iteration. Off on
 	// a host-claim console.
-	go srv.RunClaimWorker(context.Background(), "StartLifetimesCutoverWatch")
+	startClaimWorker("StartLifetimesCutoverWatch")
 	// The lifetime recovery pass (internal/console/lifetimes_recovery.go):
 	// every 60 seconds, finishes or ends each create and orphan retirement
 	// a crash or a failed write left pending. It does work only once
 	// lifetimes are on, and is off on a host-claim console.
-	go srv.RunClaimWorker(context.Background(), "StartLifetimeRecoveryPass")
+	startClaimWorker("StartLifetimeRecoveryPass")
 	// The incarnation migration pass (internal/console/lifetimes_migrate.go):
 	// every 60 seconds, moves up to 50 fieldless instance records into
 	// slot-governed lifetimes, oldest first. Off unless
 	// CARLOS_LIFETIMES_MIGRATE=1, it does work only once lifetimes are on,
 	// and is off on a host-claim console.
-	go srv.RunClaimWorker(context.Background(), "StartIncarnationMigrationPass")
+	startClaimWorker("StartIncarnationMigrationPass")
 	// The relay's writer lease and its converging reconcile
 	// (internal/console/relayops.go). Same placement rule as every pass
 	// above, and it returns immediately when CARLOS_RELAY_REGIONS is empty —
 	// which is every deployment that has not armed a relay.
-	go srv.RunClaimWorker(context.Background(), "StartRelay")
+	startClaimWorker("StartRelay")
 	// The email-events push (internal/console/mailpush.go): delivers the
 	// SES outcomes an app asked to be told about. Same placement rule as
 	// every pass above; with nothing queued, a pass is two indexed queries.
-	go srv.RunClaimWorker(context.Background(), "StartMailEventPush")
+	startClaimWorker("StartMailEventPush")
 	// Door keys (#175 P7): re-sign every app's record before its 72-hour
 	// expiry, once at startup and then every 12 hours. Inert without a
 	// signing key or a deployment bucket.
-	go srv.RunClaimWorker(context.Background(), "StartDoorKeyResign")
+	startClaimWorker("StartDoorKeyResign")
 	// The fleet-address report (internal/console/egressfleet.go, #328):
 	// re-checks every live egress allow against the boxes' published
 	// addresses on an edges change and the 30-minute backstop, and alerts.
 	// Read-only, on every console; idle with no allow.
-	go srv.RunClaimWorker(context.Background(), "StartEgressReport")
+	startClaimWorker("StartEgressReport")
 	// Once, at boot: log any route already sitting at another app's platform
 	// apex (internal/console/apex.go). Reports; repairs nothing.
-	go srv.RunClaimWorker(context.Background(), "ReportApexSquats")
+	startClaimWorker("ReportApexSquats")
 	// Spec §5.7: after any roll, list possible placement discrepancies for
 	// operator review. Read-only; never blocks startup.
-	go srv.RunClaimWorker(context.Background(), "LogPlacementDiscrepancies")
+	startClaimWorker("LogPlacementDiscrepancies")
 	// Managed fleets 1b (rules 2, 4, 5, 8): every 5 minutes, label existing
 	// fleet records to the box their binding names, move records off lost
 	// and draining boxes, and pause with an alert while a fleet box is below
 	// the label floor. Off on a host-claim console.
-	go srv.RunClaimWorker(context.Background(), "FleetRelabel")
-	go srv.RunClaimWorker(context.Background(), "ManagedFleets")
+	startClaimWorker("FleetRelabel")
+	startClaimWorker("ManagedFleets")
 	// The link sync (internal/console/links_sync.go): every 10 seconds,
 	// and once at start, writes the hub registry's channel for each linked
 	// deployment whose last write failed. Reads only the console database.
-	go srv.RunClaimWorker(context.Background(), "LinkSync")
+	startClaimWorker("LinkSync")
 	addr := envOr("CONSOLE_ADDR", "127.0.0.1:8090")
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		log.Fatalf("console: listen %s: %v", addr, err)
+		fatalUnlessStopping("console: listen %s: %v", addr, err)
 	}
 	log.Printf("console: %s listening on %s", origin, addr)
 	// ReadHeaderTimeout guards against Slowloris-style slow-header connection
@@ -931,10 +961,12 @@ func serve() {
 	// line fails its restart — and the adopt pass rolls the symlink back and
 	// starts the previous version, instead of stamping a build that never
 	// served (internal/release/adopt.go).
+	stop.attach(httpSrv)
+	handOff()
 	if err := NotifyReady(); err != nil {
 		log.Printf("console: notifying systemd of readiness: %v", err)
 	}
-	log.Fatal(httpSrv.Serve(ln))
+	os.Exit(stop.serve(ln, sigs))
 }
 
 // openServeDB is openConsoleDB for the serving console. With
@@ -1795,14 +1827,14 @@ func haRegionsList(v string) []string {
 // The mapping sits behind a geo.Swappable so D1 can close it (geoip spec §0
 // D1, §11.3, codex R10-1): a GeoLite2 override already past its 30 days is
 // refused here, and one that expires while the console runs is closed by
-// watchGeoIPExpiry. The file is the operator's; the platform never deletes
-// it, and the log says to replace it.
-func openGeoIP(path string) geo.Locator {
+// watchGeoIPExpiry, run as one of work's workers. The file is the
+// operator's; the platform never deletes it, and the log says to replace it.
+func openGeoIP(path string, work *workers) geo.Locator {
 	sw := openGeoIPAt(path, time.Now())
 	if sw == nil {
 		return nil
 	}
-	go watchGeoIPExpiry(sw, path, time.Minute, time.Now)
+	work.Go("watchGeoIPExpiry", func(ctx context.Context) { watchGeoIPExpiry(ctx, sw, path, time.Minute, time.Now) })
 	return sw
 }
 
@@ -1836,10 +1868,15 @@ func openGeoIPAt(path string, now time.Time) *geo.Swappable {
 
 // watchGeoIPExpiry closes the override once D1 says so. It returns when it
 // has closed it (nothing left to watch).
-func watchGeoIPExpiry(sw *geo.Swappable, path string, every time.Duration, now func() time.Time) {
+func watchGeoIPExpiry(ctx context.Context, sw *geo.Swappable, path string, every time.Duration, now func() time.Time) {
 	t := time.NewTicker(every)
 	defer t.Stop()
-	for range t.C {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
 		if geoIPExpiryTick(sw, path, now()) {
 			return
 		}
@@ -2057,17 +2094,18 @@ func consoleBoxLabel() string {
 // consoleGeoReader is the console's one GeoIP reader. With CONSOLE_GEOIP_DB
 // set it is that override (opened once, D1-checked, closed at expiry);
 // otherwise it follows the generation this box's edge mirrors, under
-// CARLOS_DATA_DIR (default /data) as carlos/geoip, once a minute.
-func consoleGeoReader(override string) *geo.Swappable {
+// CARLOS_DATA_DIR (default /data) as carlos/geoip, once a minute. Either
+// loop runs as one of work's workers.
+func consoleGeoReader(override string, work *workers) *geo.Swappable {
 	if override != "" {
-		if loc, ok := openGeoIP(override).(*geo.Swappable); ok {
+		if loc, ok := openGeoIP(override, work).(*geo.Swappable); ok {
 			return loc
 		}
 		return nil
 	}
 	sw := geo.NewSwappable()
 	f := console.NewGeoipFollower(filepath.Join(envOr("CARLOS_DATA_DIR", "/data"), "carlos", "geoip"), sw)
-	go f.Run()
+	work.Go("geoipFollower", f.Run)
 	return sw
 }
 
@@ -2081,12 +2119,12 @@ func geoLocator(sw *geo.Swappable) geo.Locator {
 	return sw
 }
 
-func sweepLegacyMail(claims bool, rel release.Store, st *console.Store) {
+func sweepLegacyMail(ctx context.Context, claims bool, rel release.Store, st *console.Store) {
 	if claims {
 		log.Printf("console: mail legacy sweep: %v", mail.ErrClaimMailPending)
 		return
 	}
-	n, err := mail.SweepLegacyRecords(context.Background(), rel, true)
+	n, err := mail.SweepLegacyRecords(ctx, rel, true)
 	if err != nil {
 		log.Printf("console: mail legacy sweep: %v", err)
 		return

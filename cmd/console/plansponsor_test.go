@@ -163,7 +163,7 @@ func TestServeSettlesTheSponsorshipBeforeItServes(t *testing.T) {
 	if p, ok := first["planCatalog"]; !ok || p > at {
 		t.Error("sponsorAtStart runs before planCatalog loads the catalog")
 	}
-	for _, later := range []string{"billingConfigFor", "console.NewServer", "srv.RunClaimWorker", "net.Listen", "httpSrv.Serve", "NotifyReady"} {
+	for _, later := range []string{"billingConfigFor", "console.NewServer", "srv.RunClaimWorker", "net.Listen", "stop.serve", "NotifyReady"} {
 		p, ok := first[later]
 		if !ok {
 			t.Errorf("serve() no longer calls %s; update this test", later)

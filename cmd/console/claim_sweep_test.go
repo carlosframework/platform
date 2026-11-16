@@ -38,7 +38,7 @@ func TestClaimLegacySweepRefusesEnabled(t *testing.T) {
 			old := log.Writer()
 			log.SetOutput(&logs)
 			defer log.SetOutput(old)
-			sweepLegacyMail(enabled, s, st)
+			sweepLegacyMail(ctx, enabled, s, st)
 			_, _, err = s.Get(ctx, key)
 			if enabled {
 				if err != nil {

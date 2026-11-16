@@ -268,7 +268,10 @@ func (s *Server) relayWriterLoop(ctx context.Context) {
 // StartRelay runs the relay's two background loops: the writer lease, and the
 // converging reconcile every five minutes and once at start. Started from
 // cmd/console beside the other passes — never from NewServer, which stays
-// goroutine-free so constructing a Server in a test starts nothing.
+// goroutine-free so constructing a Server in a test starts nothing. It
+// returns only once both loops have, so the console's stop, which waits for
+// its workers, waits for the lease loop too and names this worker if that
+// loop is stuck.
 //
 // Gated on a configured region list rather than on holding the lease: a
 // deployment with no relay has nothing to converge and should not be reading
@@ -277,7 +280,13 @@ func (s *Server) StartRelay(ctx context.Context) {
 	if s.cfg.Releases == nil || len(s.relayRegions()) == 0 {
 		return
 	}
-	go s.relayWriterLoop(ctx)
+	var writer sync.WaitGroup
+	writer.Add(1)
+	go func() {
+		defer writer.Done()
+		s.relayWriterLoop(ctx)
+	}()
+	defer writer.Wait()
 	// The first reconcile is the one that finishes whatever the previous
 	// holder abandoned, so it is worth a short wait for the lease rather
 	// than five minutes of drift.

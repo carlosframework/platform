@@ -612,16 +612,22 @@ func verifyRefOfScope(scope string) (string, bool) {
 // ctx ends. Not on a console without a deployment store, nor on a
 // host-claim console. watch is the record view's change watch, nil when the
 // index is not armed (start and relists only). Call it once, before the
-// server listens; a second call is a no-op.
-func (s *Server) StartVerifyReader(ctx context.Context, watch *release.ChangeWatch) {
+// server listens; a second call is a no-op. The returned channel closes
+// when the tick has stopped (at once when none was started), so the
+// console's stop can wait for it.
+func (s *Server) StartVerifyReader(ctx context.Context, watch *release.ChangeWatch) <-chan struct{} {
+	done := make(chan struct{})
 	if s.cfg.Releases == nil || s.cfg.HostClaim {
-		return
+		close(done)
+		return done
 	}
 	r := newVerifyReader(s.cfg.Releases, watch, time.Now)
 	if !s.verify.CompareAndSwap(nil, r) {
-		return
+		close(done)
+		return done
 	}
 	go func() {
+		defer close(done)
 		for {
 			tctx, cancel := context.WithTimeout(ctx, instanceStoreTimeout)
 			r.tick(tctx, r.now())
@@ -633,4 +639,5 @@ func (s *Server) StartVerifyReader(ctx context.Context, watch *release.ChangeWat
 			}
 		}
 	}()
+	return done
 }
