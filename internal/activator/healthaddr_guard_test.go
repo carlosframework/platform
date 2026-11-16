@@ -1,6 +1,7 @@
 package activator
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/http"
@@ -24,8 +25,8 @@ func TestWaitHealthyAddrRefusesLinkLocal(t *testing.T) {
 		name string
 		wait func() error
 	}{
-		{"name resolving to IMDS", func() error { return waitHealthyAddrVia(base, "imds.test:80", 5*time.Second) }},
-		{"IMDS literal, production dialer", func() error { return waitHealthyAddr("169.254.169.254:80", 5*time.Second) }},
+		{"name resolving to IMDS", func() error { return waitHealthyAddrVia(context.Background(), base, "imds.test:80", 5*time.Second) }},
+		{"IMDS literal, production dialer", func() error { return waitHealthyAddrCtx(context.Background(), "169.254.169.254:80", 5*time.Second) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			start := time.Now()
@@ -43,7 +44,7 @@ func TestWaitHealthyAddrRefusesLinkLocal(t *testing.T) {
 func TestWaitHealthyAddrLoopbackStillWorks(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	t.Cleanup(srv.Close)
-	if err := waitHealthyAddr(strings.TrimPrefix(srv.URL, "http://"), 2*time.Second); err != nil {
+	if err := waitHealthyAddrCtx(context.Background(), strings.TrimPrefix(srv.URL, "http://"), 2*time.Second); err != nil {
 		t.Fatalf("waitHealthyAddr on loopback: %v", err)
 	}
 }

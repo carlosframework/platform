@@ -262,20 +262,21 @@ type unitRep struct{}
 func (unitRep) Err() error                  { return nil }
 func (unitRep) Close(context.Context) error { return nil }
 
-// waitHealthyAddr is waitHealthy for TCP upstreams (rt.Addr — unit tenants
-// that can't accept a unix listener yet; see the carlos-app@.socket unit's
-// fallback note).
-func waitHealthyAddr(addr string, timeout time.Duration) error {
-	return waitHealthyAddrVia(net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}, addr, timeout)
+// waitHealthyAddrCtx is waitHealthyCtx for TCP upstreams (rt.Addr — unit
+// tenants that can't accept a unix listener yet; see the
+// carlos-app@.socket unit's fallback note), and stops probing when ctx
+// ends in the same way.
+func waitHealthyAddrCtx(ctx context.Context, addr string, timeout time.Duration) error {
+	return waitHealthyAddrVia(ctx, net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}, addr, timeout)
 }
 
-// waitHealthyAddrVia is waitHealthyAddr dialing with base (a test sets its
-// Resolver) behind upstreamguard: rt.Addr is route-supplied, so a link-local
-// or IMDS destination is refused after resolution and before connect, and
-// that refusal ends the wait at once. The transport is the default one's
-// settings without the environment proxy, so the guard judges the upstream
-// itself rather than a proxy.
-func waitHealthyAddrVia(base net.Dialer, addr string, timeout time.Duration) error {
+// waitHealthyAddrVia is waitHealthyAddrCtx dialing with base (a test sets
+// its Resolver) behind upstreamguard: rt.Addr is route-supplied, so a
+// link-local or IMDS destination is refused after resolution and before
+// connect, and that refusal ends the wait at once. The transport is the
+// default one's settings without the environment proxy, so the guard
+// judges the upstream itself rather than a proxy.
+func waitHealthyAddrVia(ctx context.Context, base net.Dialer, addr string, timeout time.Duration) error {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = nil
 	tr.DialContext = upstreamguard.Dialer(base).DialContext
@@ -285,27 +286,21 @@ func waitHealthyAddrVia(base net.Dialer, addr string, timeout time.Duration) err
 	var last error
 	var poll time.Duration
 	for time.Now().Before(deadline) {
-		if last = probeHealth(client, "http://"+addr+"/"); last == nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if last = probeHealth(ctx, client, "http://"+addr+"/"); last == nil {
 			return nil
 		}
 		if errors.Is(last, upstreamguard.ErrLinkLocal) {
 			return fmt.Errorf("instance health check: %w", last)
 		}
 		poll = nextHealthPoll(poll)
-		time.Sleep(poll)
+		if err := healthPause(ctx, poll); err != nil {
+			return err
+		}
 	}
 	return fmt.Errorf("instance not healthy within %s: %v", timeout, last)
-}
-
-func waitHealthyAddrCtx(ctx context.Context, addr string, timeout time.Duration) error {
-	done := make(chan error, 1)
-	go func() { done <- waitHealthyAddr(addr, timeout) }()
-	select {
-	case err := <-done:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
 }
 
 // SplitBackend composes the two production backends behind the one Backend

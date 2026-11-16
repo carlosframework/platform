@@ -4009,12 +4009,13 @@ func unixProxy(socketPath string) *httputil.ReverseProxy {
 // A loopback upstream is this box's own process, so a refused dial there is
 // a restart in progress: the dial is retried for hold.dial (one deadline
 // fixed per dial) instead of 502ing at once. hold.dial <= 0, or a remote
-// addr, dials once. Either way the dial is upstreamDialer's (hold.dialer is
-// nil in production), which refuses link-local and IMDS addresses.
+// addr, dials once. Either way the dial is tcpUpstreamDialer's (hold.dialer
+// is nil in production), which refuses link-local and IMDS addresses and
+// gives up on a connect after tcpUpstreamDialTimeout.
 func tcpProxy(addr string, hold localHold) *httputil.ReverseProxy {
 	dial := hold.dialer
 	if dial == nil {
-		dial = upstreamDialer().DialContext
+		dial = tcpUpstreamDialer().DialContext
 	}
 	tr := &http.Transport{
 		MaxIdleConns:    32,
@@ -5164,9 +5165,10 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 			log.Printf("edge: edge-local door off in dev mode")
 		}
 		// ReadHeaderTimeout guards against Slowloris-style slow-header
-		// connection exhaustion. No ReadTimeout/WriteTimeout — those would
-		// break long-lived proxied WebSockets.
-		srv := &http.Server{Addr: *httpAddr, Handler: e, ReadHeaderTimeout: 10 * time.Second}
+		// connection exhaustion; publicIdleTimeout closes idle keep-alives.
+		// No ReadTimeout/WriteTimeout — those would break long-lived
+		// proxied WebSockets.
+		srv := &http.Server{Addr: *httpAddr, Handler: e, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: publicIdleTimeout}
 		// Bound here, on this goroutine, as ListenAndServe would; the line
 		// below means the bind succeeded.
 		ln, err := listen("http", *httpAddr, ":http")

@@ -196,9 +196,9 @@ func (e *Edge) openDoor(path string) (closeDoor func(), err error) {
 		ln.Close()
 		return nil, err
 	}
-	// ReadHeaderTimeout for the public listeners' Slowloris reason; no
-	// Read/WriteTimeout, which would cut long-lived streams.
-	srv := &http.Server{Handler: http.HandlerFunc(e.serveDoor), ReadHeaderTimeout: 10 * time.Second}
+	// ReadHeaderTimeout and IdleTimeout for the public listeners' reasons;
+	// no Read/WriteTimeout, which would cut long-lived streams.
+	srv := &http.Server{Handler: http.HandlerFunc(e.serveDoor), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: publicIdleTimeout}
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("edge: edge-local door on %s stopped: %v", path, err)

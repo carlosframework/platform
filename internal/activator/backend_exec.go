@@ -2923,7 +2923,7 @@ func seedVars(fileEnv map[string]string, host string) map[string]string {
 // already happened and this wins.
 //
 // The two guards make "only a socket THIS backend's child bound" true
-// rather than merely intended. waitHealthy tolerates a squatter (its own
+// rather than merely intended. waitHealthyCtx tolerates a squatter (its own
 // contract: it only dials), so a child that lost the bind race with a
 // stray supervisor (EADDRINUSE, exits) can still see the health wait
 // succeed off the SQUATTER's answers; a dead child means the socket is
@@ -4031,23 +4031,48 @@ func socketClient(socket string) *http.Client {
 	}
 }
 
-// waitHealthy blocks until the instance answers an HTTP request on its socket,
-// or the timeout elapses. It retries, so it's robust to the restart window
-// (socket briefly absent, or a stale socket left by an abruptly-killed old
-// process) — and a broken binary that never becomes healthy fails the wake.
-func waitHealthy(socket string, timeout time.Duration) error {
+// waitHealthyCtx blocks until the instance answers an HTTP request on its
+// socket, the timeout elapses, or ctx ends. It retries, so it's robust to
+// the restart window (socket briefly absent, or a stale socket left by an
+// abruptly-killed old process) — and a broken binary that never becomes
+// healthy fails the wake.
+//
+// When ctx ends it returns ctx.Err() and probes no more: the request in
+// flight is cancelled with ctx and no further one starts. An aborted wake
+// must not keep probing a socket nobody wants anymore, since a retried
+// wake binds the same path and a stale probe would land on its process.
+func waitHealthyCtx(ctx context.Context, socket string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	client := healthClient(socketClient(socket))
+	defer client.CloseIdleConnections()
 	var last error
 	var poll time.Duration
 	for time.Now().Before(deadline) {
-		if last = probeHealth(client, "http://carlos/"); last == nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if last = probeHealth(ctx, client, "http://carlos/"); last == nil {
 			return nil
 		}
 		poll = nextHealthPoll(poll)
-		time.Sleep(poll)
+		if err := healthPause(ctx, poll); err != nil {
+			return err
+		}
 	}
 	return fmt.Errorf("instance not healthy within %s: %v", timeout, last)
+}
+
+// healthPause waits d between two health probes, or returns ctx.Err() as
+// soon as ctx ends.
+func healthPause(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 // healthClient is c made fit for a health probe: it never follows a
@@ -4065,8 +4090,9 @@ func healthClient(c *http.Client) *http.Client {
 // says X-Forwarded-Proto: https, as the edge does on every real request
 // (they all arrive over TLS), so an app that redirects plain http takes its
 // normal path rather than answering the probe with a redirect (#845).
-func probeHealth(client *http.Client, url string) error {
-	req, err := http.NewRequest(http.MethodGet, url, nil)
+// ctx cancels the request, in flight or not yet sent.
+func probeHealth(ctx context.Context, client *http.Client, url string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
 	}
@@ -4095,19 +4121,6 @@ const (
 // nextHealthPoll is the wait after one of d; zero gives the first.
 func nextHealthPoll(d time.Duration) time.Duration {
 	return min(max(2*d, healthPollMin), healthPollMax)
-}
-
-// waitHealthyCtx is waitHealthy bounded by ctx as well as its own timeout, so
-// an aborted wake doesn't keep probing a socket nobody wants anymore.
-func waitHealthyCtx(ctx context.Context, socket string, timeout time.Duration) error {
-	done := make(chan error, 1)
-	go func() { done <- waitHealthy(socket, timeout) }()
-	select {
-	case err := <-done:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
 }
 
 // readEnvFile parses a KEY=value EnvironmentFile (blank lines and #comments

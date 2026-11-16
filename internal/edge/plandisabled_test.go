@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -108,5 +109,41 @@ func TestNoDisabledHookUnchanged(t *testing.T) {
 	s.e.SetPlanDisabledFor(func(registry.Route, string) bool { return false })
 	if rec := gateDo(s.e, http.MethodGet, disabledHost, "/", ""); rec.Code != http.StatusOK {
 		t.Fatalf("a hook answering false: %d", rec.Code)
+	}
+}
+
+// TestDisabledCatchAllLogsOncePerRoute: the throttled log line is keyed on
+// the route a request resolved to, never on the request's host. Under a
+// turned-off catch-all every invented label is answered with the page, and
+// all of them share one throttle entry, so a stranger cannot grow the map
+// (or the journal) one subdomain at a time.
+func TestDisabledCatchAllLogsOncePerRoute(t *testing.T) {
+	t.Parallel()
+	const catchAll = "*.lapsed.example"
+	srv, backend := newGateBackend(t, "app", "")
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: catchAll, Kind: "instance", Addr: srv.Listener.Addr().String(),
+		Status: "ready", App: "shop", Account: "bab"}); err != nil {
+		t.Fatal(err)
+	}
+	e, err := New(reg, &fakeActivator{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(e.probers.Stop)
+	e.SetPlanDisabledFor(func(rt registry.Route, _ string) bool { return rt.Host == catchAll })
+
+	const n = 50
+	for i := range n {
+		host := fmt.Sprintf("invented-%d.lapsed.example", i)
+		wantDisabledPage(t, gateDo(e, http.MethodGet, host, "/", ""), host)
+	}
+	if seen, _ := backend.seen(); seen != 0 {
+		t.Fatalf("upstream saw %d requests, want none", seen)
+	}
+	e.logMu.Lock()
+	defer e.logMu.Unlock()
+	if len(e.logN) != 1 || e.logN["plan-disabled "+catchAll] != n {
+		t.Fatalf("throttle map %v, want one entry for %s counting %d", e.logN, catchAll, n)
 	}
 }

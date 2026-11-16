@@ -141,3 +141,25 @@ func TestUpstreamDialSitesRefuseLinkLocal(t *testing.T) {
 		conn.Close()
 	})
 }
+
+// TestTCPUpstreamDialerIsBounded: tcpProxy's production dialer gives up on a
+// connect after tcpUpstreamDialTimeout instead of the kernel's two minutes,
+// keeps TCP keep-alives on, and is still behind upstreamguard.
+func TestTCPUpstreamDialerIsBounded(t *testing.T) {
+	d := tcpUpstreamDialer()
+	if d.Timeout != tcpUpstreamDialTimeout || d.KeepAlive != tcpUpstreamKeepAlive {
+		t.Fatalf("Timeout %v KeepAlive %v, want %v and %v", d.Timeout, d.KeepAlive, tcpUpstreamDialTimeout, tcpUpstreamKeepAlive)
+	}
+	if d.Timeout <= 0 || d.Timeout > 30*time.Second {
+		t.Fatalf("Timeout %v: want a bound no longer than net/http's 30 s default", d.Timeout)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	conn, err := d.DialContext(ctx, "tcp", "169.254.169.254:80")
+	if conn != nil {
+		conn.Close()
+	}
+	if !errors.Is(err, upstreamguard.ErrLinkLocal) {
+		t.Fatalf("dial err = %v, want upstreamguard.ErrLinkLocal", err)
+	}
+}

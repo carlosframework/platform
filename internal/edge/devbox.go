@@ -218,8 +218,8 @@ func serveDevbox(ctx context.Context, cfg DevboxConfig, seams devboxSeams) error
 	go w.run()
 	go e.Watch(stop)
 
-	// ReadHeaderTimeout for the same slow-header reason as Run's servers,
-	// and no Read/WriteTimeout, which would cut proxied WebSockets.
+	// ReadHeaderTimeout and IdleTimeout for the same reasons as Run's
+	// servers, and no Read/WriteTimeout, which would cut proxied WebSockets.
 	selfHost, _, _ := net.SplitHostPort(cfg.ListenAddr)
 	selfIP, _ := netip.ParseAddr(selfHost) // checked before building the edge
 	srv := &http.Server{
@@ -231,6 +231,7 @@ func serveDevbox(ctx context.Context, cfg DevboxConfig, seams devboxSeams) error
 			MinVersion: tls.VersionTLS12,
 		},
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       publicIdleTimeout,
 		ErrorLog:          seams.errorLog,
 	}
 	served := make(chan error, 1)

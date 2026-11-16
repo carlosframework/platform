@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"html/template"
 	"net/http"
+	"strconv"
 
 	"github.com/carlosframework/platform/internal/registry"
 )
@@ -77,7 +78,15 @@ func (e *Edge) planDisabledAdmit(w http.ResponseWriter, r *http.Request, host st
 	if f == nil || rt.Kind == "status" || !(*f)(rt, host) {
 		return true
 	}
-	e.logThrottled("plan-disabled "+host, "plan: answered "+host+" with the disabled page (turned off after a lapse)")
+	// Keyed on the route, never the request's host: under a catch-all every
+	// invented label would add a map entry and a journal line
+	// (logThrottled's contract). The line names the route and, when it
+	// differs, the host of the request that was logged, quoted.
+	msg := "plan: answered " + rt.Host + " with the disabled page (turned off after a lapse)"
+	if host != rt.Host {
+		msg += " for host " + strconv.Quote(host)
+	}
+	e.logThrottled("plan-disabled "+rt.Host, msg)
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	h.Set("Cache-Control", "no-store")

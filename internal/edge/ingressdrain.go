@@ -89,13 +89,36 @@ func (e *Edge) plainTracked(h http.Handler) http.Handler {
 // address :80's health check never reaches plainTracked or the challenge.
 //
 // ReadHeaderTimeout guards the public front door against Slowloris-style
-// slow-header connection exhaustion. No ReadTimeout/WriteTimeout: those
-// would break long-lived proxied WebSockets.
+// slow-header connection exhaustion, and publicIdleTimeout closes the
+// connections that sit idle between requests. No ReadTimeout/WriteTimeout:
+// those would break long uploads, edge-held streams (#432) and long-lived
+// proxied WebSockets (#471).
 func (e *Edge) publicServers(https, challenge http.Handler, tlsCfg *tls.Config, httpAddr, httpsAddr string) (httpsSrv, httpSrv *http.Server) {
-	httpSrv = &http.Server{Addr: httpAddr, Handler: e.plainTracked(challenge), ReadHeaderTimeout: 10 * time.Second}
-	httpsSrv = &http.Server{Addr: httpsAddr, Handler: https, TLSConfig: tlsCfg, ReadHeaderTimeout: 10 * time.Second}
+	httpSrv = &http.Server{Addr: httpAddr, Handler: e.plainTracked(challenge), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: publicIdleTimeout}
+	httpsSrv = &http.Server{Addr: httpsAddr, Handler: https, TLSConfig: tlsCfg, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: publicIdleTimeout}
 	return httpsSrv, httpSrv
 }
+
+// publicIdleTimeout is how long a server the edge exposes (:80, :443, the
+// dev listener, the devbox listener and the edge-local door) keeps a
+// connection with no request on it: an HTTP/1.1 keep-alive connection
+// between requests, or an HTTP/2 connection with no open stream. With
+// IdleTimeout and ReadTimeout both zero, net/http keeps such a connection,
+// its goroutine and its TLS state for as long as the client likes;
+// ReadHeaderTimeout starts only at the next request's first byte. It never
+// touches a request in flight, an edge-held stream (an open request) or a
+// hijacked connection (WebSockets, tunnels), so it is safe where
+// ReadTimeout and WriteTimeout are not.
+//
+// It must stay under the idle timeout of the region NLB in front of a
+// fixed edge: AWS's TCP default of 350 s, since the listeners in
+// infra/modules/region-host/ingress set no tcp_idle_timeout_seconds. The
+// edge then closes first, with a FIN the client sees, instead of the NLB
+// forgetting the flow and the client's next request on it getting a reset.
+// It is also above the 90 s IdleConnTimeout of the edge's own backhaul
+// client, so a box-to-box hop's pool drops a connection before the far
+// edge does.
+const publicIdleTimeout = 120 * time.Second
 
 // CloseIngress is step 3's edge half: close the public listeners
 // gracefully, waiting up to wait (the connection wait).

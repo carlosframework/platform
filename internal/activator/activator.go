@@ -4147,7 +4147,7 @@ var errWorkerExitedEarly = errors.New("worker exited during its settle window")
 
 // awaitWorkerSettle is the socketless child's health probe: it is up once it
 // says so over the agent socket, or once it has survived sidecarSettle without
-// exiting. Real time, not a.now — like waitHealthy, this bounds a real
+// exiting. Real time, not a.now — like waitHealthyCtx, this bounds a real
 // process's first seconds, and the test clock exists to move idle windows, not
 // to model a boot.
 func (a *Service) awaitWorkerSettle(ctx context.Context, e *actEntry, proc Proc) error {

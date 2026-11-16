@@ -1,6 +1,7 @@
 package activator
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"strings"
@@ -51,7 +52,7 @@ func TestWaitHealthySaysHTTPS(t *testing.T) {
 		t.Fatal(err)
 	}
 	https := forceSSLApp(t, ln)
-	if err := waitHealthy(sock, 2*time.Second); err != nil {
+	if err := waitHealthyCtx(context.Background(), sock, 2*time.Second); err != nil {
 		t.Fatalf("waitHealthy: %v", err)
 	}
 	if https.Load() == 0 {
@@ -69,7 +70,7 @@ func TestWaitHealthyDoesNotFollowRedirects(t *testing.T) {
 		t.Fatal(err)
 	}
 	redirectingApp(t, ln)
-	if err := waitHealthy(sock, 2*time.Second); err != nil {
+	if err := waitHealthyCtx(context.Background(), sock, 2*time.Second); err != nil {
 		t.Fatalf("waitHealthy on a redirecting app: %v", err)
 	}
 }
@@ -81,7 +82,7 @@ func TestWaitHealthyAddrSaysHTTPSAndDoesNotFollowRedirects(t *testing.T) {
 		t.Fatal(err)
 	}
 	https := forceSSLApp(t, ln)
-	if err := waitHealthyAddr(ln.Addr().String(), 2*time.Second); err != nil {
+	if err := waitHealthyAddrCtx(context.Background(), ln.Addr().String(), 2*time.Second); err != nil {
 		t.Fatalf("waitHealthyAddr: %v", err)
 	}
 	if https.Load() == 0 {
@@ -93,7 +94,7 @@ func TestWaitHealthyAddrSaysHTTPSAndDoesNotFollowRedirects(t *testing.T) {
 		t.Fatal(err)
 	}
 	redirectingApp(t, ln2)
-	if err := waitHealthyAddr(ln2.Addr().String(), 2*time.Second); err != nil {
+	if err := waitHealthyAddrCtx(context.Background(), ln2.Addr().String(), 2*time.Second); err != nil {
 		t.Fatalf("waitHealthyAddr on a redirecting app: %v", err)
 	}
 }
@@ -110,7 +111,7 @@ func TestWaitHealthyStillFailsA500(t *testing.T) {
 	})}
 	go srv.Serve(ln)
 	t.Cleanup(func() { srv.Close() })
-	err = waitHealthyAddr(ln.Addr().String(), 200*time.Millisecond)
+	err = waitHealthyAddrCtx(context.Background(), ln.Addr().String(), 200*time.Millisecond)
 	if err == nil || !strings.Contains(err.Error(), "HTTP 500") {
 		t.Fatalf("waitHealthyAddr on a 500 = %v, want HTTP 500", err)
 	}
