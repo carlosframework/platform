@@ -1,0 +1,9 @@
+# Vulnerabilities `make govulncheck` (.amadan/ci.d/50-govulncheck) lets
+# through although the code calls them. One per line, tab-separated:
+#
+#   OSV id <TAB> expires (YYYY-MM-DD, valid through that day) <TAB> reason
+#
+# The step fails once an exception expires, and fails when one no longer
+# matches a called finding (remove it then). Lines starting with # are
+# comments. scripts/govulncheck-gate reads this file.
+GO-2026-6859	2027-01-31	net/http MaxBytesReader header race, fixed in go1.26.11. CI and releases stay on go1.26.10 because 1.26.11 deadlocks the edge's Expect: 100-continue path (#897, .amadan/go-toolchain.sh); #904 checked every production MaxBytesReader site and found it unreachable.

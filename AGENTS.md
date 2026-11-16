@@ -288,6 +288,13 @@ anything.
   `make test` also vets with `-tags rootrunner,carlos_cutover_witness`,
   so the root-runner tests must compile even though only the root runner
   runs them.
+- `50-govulncheck` runs `make govulncheck` (v1.8.0, pinned) over this
+  module and `launchctx`. It fails on a vulnerability the code calls
+  unless `.amadan/govulncheck-exceptions.tsv` lists it (id, expiry,
+  reason), and on an exception that has expired or no longer matches
+  anything. Imported-only and required-only findings are printed, not
+  fatal. It needs `vuln.go.dev` and the module proxy; `.amadan/README.md`
+  has the details.
 - `20-cross@5` adds `GOOS=darwin`/`windows`/`linux-arm64` compiles, one
   per shard. **The gate is not Linux-only**: `internal/host` is linked
   into the CLI, which people run on Macs, so a Linux-only type assumption

@@ -33,7 +33,7 @@ no longer exists.
 | `minio-contract` | `30-minio-contract` | MinIO on loopback, no container |
 | `gofmt` | `10-gate` | repo-wide, via `make test` — see below |
 
-Two checks have no ancestor; the deleted workflow never ran them. They
+Three checks have no ancestor; the deleted workflow never ran them. They
 were added on 2026-11-16 after a code audit found the gate could not see
 them.
 
@@ -41,6 +41,41 @@ them.
 |---|---|---|
 | tagged vet | `10-gate` | `go vet -tags rootrunner,carlos_cutover_witness ./...`, via `make test`: the root-runner tests are type-checked, not run |
 | `staticcheck` | `40-staticcheck` | `make staticcheck`: v0.8.2, bug checks only; `staticcheck.conf` names the families still off |
+| `govulncheck` | `50-govulncheck` | `make govulncheck`: v1.8.0 over this module and `launchctx`; fails only on vulnerabilities the code calls, less the exceptions file; see below |
+
+## `govulncheck`: what turns it red
+
+govulncheck sorts each known vulnerability by how close the code gets to
+it: **called** (a call path reaches the vulnerable function), **imported**
+(the package is imported but nothing reaches the function) or
+**required** (the module is in `go.mod` but the package is not
+imported). Only **called** findings can fail the step. The other two are
+printed, so they stay visible, but they never turn the step red.
+
+govulncheck has no way to accept a finding, so it runs with
+`-format json` and `scripts/govulncheck-gate` judges the output against
+`.amadan/govulncheck-exceptions.tsv`: one line per OSV id, with an
+expiry date and the reason. The step fails when:
+
+- a called finding is not in the file: upgrade, or add an exception;
+- an exception is past its expiry date: re-check it, then fix or renew;
+- an exception matches no called finding: remove it, so the file cannot
+  rot;
+- either scan fails to run, or its output is not one whole source-mode
+  scan (protocol v1.0.0, a config first, an SBOM naming what it scanned).
+
+The one exception today is GO-2026-6859 in `net/http`, fixed in
+go1.26.11. CI stays on go1.26.10 because 1.26.11 deadlocks the edge
+(#897, `go-toolchain.sh`), and #904 found 6859 unreachable in practice.
+When the toolchain moves past the fix, the exception goes stale and the
+step says to remove it.
+
+It scans release code only (no `-test`) for the runner's own platform.
+It needs the network: the Go module proxy to fetch govulncheck (every
+step already reaches it, because amadan jobs share the worker's network
+rather than getting `--unshare-net`) and `vuln.go.dev` for the database,
+which is fetched fresh on every run. If either is unreachable the step
+fails; it does not pass on an empty answer.
 
 ## `gofmt`: ported by widening it, not by reproducing it
 

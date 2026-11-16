@@ -1,0 +1,25 @@
+#!/bin/sh
+# Known vulnerabilities (vuln.go.dev) that the code actually calls:
+# govulncheck v1.8.0, pinned, over this module and launchctx's.
+# `make govulncheck` is the one definition; this step only runs it, so a
+# developer gets the same answer with the same command.
+#
+# Its own step, not part of `make test`, for staticcheck's reasons: a red
+# here is a finding, not a failed test, and `make test` stays no slower.
+#
+# Red means one of: a called vulnerability that
+# .amadan/govulncheck-exceptions.tsv does not list (upgrade, or add an
+# exception with an expiry and a reason); an exception past its expiry; an
+# exception nothing calls any more (remove it); or a scan that could not
+# run. Imported-only and required-only findings are printed, never fatal.
+#
+# The stdlib's findings follow the toolchain sourced below. Moving it to a
+# Go that fixes an excepted vulnerability makes that exception stale, and
+# the step then says to remove it.
+#
+# Network: the Go module proxy, as every step already uses, and
+# vuln.go.dev, fetched fresh on every run.
+set -eu
+. .amadan/go-toolchain.sh
+
+make govulncheck

@@ -7,7 +7,7 @@ LDFLAGS := -s -w -X github.com/carlosframework/platform/internal/version.Build=$
 GOOS ?=
 GOARCH ?=
 
-.PHONY: test build build-console fmt staticcheck census-card census-propose console-mockup-kit parity-doc
+.PHONY: test build build-console fmt staticcheck govulncheck census-card census-propose console-mockup-kit parity-doc
 
 # The build gate: vet, format, tests. `.amadan/ci.d/10-gate` runs this same
 # target, so what CI checks and what you check are one definition.
@@ -71,6 +71,33 @@ staticcheck:
 	if [ -n "$$out" ]; then printf '%s\n' "$$out"; fi; \
 	if [ $$rc -ne 0 ] || [ -n "$$out" ]; then echo "staticcheck: findings above (staticcheck.conf says which checks run)" >&2; exit 1; fi; \
 	echo "staticcheck: clean"
+
+# Known vulnerabilities the code calls, as CI checks them
+# (.amadan/ci.d/50-govulncheck). Not part of `make test`, like staticcheck,
+# and pinned and fetched with `go run pkg@version` for the same reason (no
+# tool line in go.mod).
+#
+# Both modules the gate tests: this one and launchctx, which has its own
+# go.mod. Release code only (no -test), for the platform make runs on.
+# govulncheck cannot accept a finding, so it writes JSON and
+# scripts/govulncheck-gate judges it: a called finding fails unless
+# .amadan/govulncheck-exceptions.tsv lists it, and an expired or unused
+# exception fails too. Imported-only and required-only findings are
+# printed, not fatal. In JSON mode govulncheck exits 0 whatever it finds,
+# so a non-zero exit is a scan that failed (no vuln.go.dev, no module
+# proxy) and fails the target.
+#
+# Keep the `&&` chain: the checker must only see output from scans that
+# exited 0. The JSON has no end marker, so a scan that crashes after its
+# SBOM leaves a stream that looks complete, and only the exit status
+# tells the two apart. The checker rejects everything else that is not
+# a whole source scan.
+GOVULNCHECK := golang.org/x/vuln/cmd/govulncheck@v1.8.0
+govulncheck:
+	@dir=$$(mktemp -d) || exit 1; trap 'rm -rf "$$dir"' EXIT; \
+	go run $(GOVULNCHECK) -format json ./... >"$$dir/platform.json" && \
+	(cd launchctx && go run $(GOVULNCHECK) -format json ./...) >"$$dir/launchctx.json" && \
+	go run ./scripts/govulncheck-gate -exceptions .amadan/govulncheck-exceptions.tsv "$$dir/platform.json" "$$dir/launchctx.json"
 
 # Regenerates docs/console-mockup-kit/shell.html: a signed-in console page
 # from the real templates with every stylesheet inlined and an empty
