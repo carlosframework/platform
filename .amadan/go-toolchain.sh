@@ -15,8 +15,16 @@
 # only switches to a toolchain line NEWER than the local one. GOTOOLCHAIN
 # does downgrade. "+auto" still lets a go.mod that needs a newer Go fetch it.
 #
-# Re-check when Go ships a fix for the deadlock: move this to that version
-# (it also carries GO-2026-6859), with the early subtests as the witness.
+# Re-check when Go ships a fix for the deadlock: move this to that version,
+# with the early subtests as the witness.
+#
+# GO-2026-6859 is present in 1.26.10. Triggering it needs a request body
+# that exceeds its MaxBytesReader limit, read on another goroutine than the
+# handler's while the handler writes headers, with net/http's own response
+# writer passed to MaxBytesReader; #904 checked every production
+# MaxBytesReader site and found none. Go 1.26.11 contains both the
+# GO-2026-6859 fix and a separate change that deadlocks the edge proxy, and
+# no release yet has the fix without the deadlock.
 GOTOOLCHAIN=go1.26.10+auto
 export GOTOOLCHAIN
 go version
