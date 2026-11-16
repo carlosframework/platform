@@ -1381,6 +1381,10 @@ design's §5 migration steps). Stamping it arms the **hourly**
 `carlos-adopt.timer`, and `carlos adopt` for a `daemon` route enables and
 STARTS the service — so the data copy comes before the stamp, not after it.
 
+**Unit backing is for operator-trusted tenants only.** A `carlos-app@<host>`
+tenant can reach loopback, the VPC and abstract unix sockets, so never set
+`--backing unit` for a tenant you would not give a shell on the box.
+
 A declared-but-ungranted capability does not fail the app or fail adoption:
 the drop-in simply is not written, and the hourly adopt pass logs one line
 naming the route, the capability, and the exact grant command. The mirror

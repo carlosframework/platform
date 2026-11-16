@@ -307,6 +307,8 @@ type Route struct {
 	// agent (the activator spawns live/<host> itself — the Eleven shape), or
 	// BackingUnit = a carlos-app@<host> systemd unit (whole-app tenants:
 	// DynamicUser, StateDirectory) that the activator drives via systemctl.
+	// Unit backing is for operator-trusted tenants only: the unit has no
+	// network fence or abstract-socket scoping (carlos-app@.service).
 	Backing string
 
 	// Unit is the systemd unit that owns this route's process when it is
@@ -2343,6 +2345,11 @@ func (r *Registry) SetInstancePaths(host, fromDB, fromSock, toDB, toSock string)
 // merges into (SetCaps's case) and not a value an hourly pass rewrites
 // (SetDBPath's): it is one operator, at one step of a documented migration,
 // naming the value they want.
+//
+// BackingUnit is for operator-trusted tenants only: a carlos-app@ tenant
+// can reach loopback, the VPC and abstract unix sockets
+// (carlos-app@.service's header), so never stamp it for a tenant you would
+// not give a shell on the box.
 func (r *Registry) SetBacking(host, backing string) error {
 	if r.remote != nil {
 		_, err := r.remote.call(nil, remoteRequest{Method: "SetBacking", Host: host, Backing: backing}, nil)

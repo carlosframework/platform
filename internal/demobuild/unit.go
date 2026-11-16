@@ -225,18 +225,7 @@ func (w *Worker) prepareUnit(ctx context.Context, dir string, src Source) (clean
 		if err != nil {
 			return cleanup, err
 		}
-	} else if err = filepath.WalkDir(l.cache, func(p string, de fs.DirEntry, e error) error {
-		if e != nil {
-			return e
-		}
-		if de.Type()&os.ModeSymlink != 0 {
-			return ErrBuild
-		}
-		if de.IsDir() {
-			return os.Chmod(p, 0777)
-		}
-		return nil
-	}); err != nil {
+	} else if err = chmodCacheDirs(l.cache, 0777); err != nil {
 		return cleanup, err
 	}
 	step = "open-unit-root"
@@ -706,4 +695,42 @@ func buildFailure(step string, err error) error {
 	}
 	log.Printf("demo-build: %s: %v", step, err)
 	return ErrBuild
+}
+
+// beforeCacheChmod is a test seam: where a directory swapped for a link
+// after the walk listed it would race a chmod by path.
+var beforeCacheChmod = func(path string) {}
+
+// chmodCacheDirs sets mode on every directory of the build cache. The walk
+// refuses a link it lists, as before, but a listing is not the chmod: the
+// previous build's tenant wrote this tree, and a directory it swaps for a
+// link after the listing would take a chmod by path, as root, to wherever
+// the link points. So each directory is opened beneath the cache with no
+// link at any component (instancefs.OpenDirBeneath, as ownBuildDirectories
+// does for the gVisor family) and chmodded through that descriptor. Linux
+// only, like the systemd family that calls it; elsewhere OpenDirBeneath
+// answers ErrUnsupported.
+func chmodCacheDirs(cache string, mode os.FileMode) error {
+	return filepath.WalkDir(cache, func(p string, de fs.DirEntry, e error) error {
+		if e != nil {
+			return e
+		}
+		if de.Type()&os.ModeSymlink != 0 {
+			return ErrBuild
+		}
+		if !de.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(cache, p)
+		if err != nil {
+			return err
+		}
+		beforeCacheChmod(p)
+		f, err := instancefs.OpenDirBeneath(cache, rel)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		return f.Chmod(mode)
+	})
 }

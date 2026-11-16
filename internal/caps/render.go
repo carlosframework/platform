@@ -213,6 +213,18 @@ func RenderService(app string, s *Set, g Grants) ([]byte, error) {
 			"TasksMax="+docEngineTasksMax,
 		)
 
+		// The template's tenant syscall filter (sec review 2026-11-16) may
+		// add only what cannot break a tenant, and no conversion engine has
+		// been run under it: Chromium and V8 reach for calls outside
+		// @system-service (pkey_*, ptrace, seccomp). An empty assignment
+		// clears the list, allow and deny halves alike, so an engine keeps
+		// exactly the syscall surface it had before the filter; the error
+		// number goes back to its default with it. PrivateIPC=,
+		// ProtectControlGroups= and SystemCallArchitectures= stay: headless
+		// Chromium and LibreOffice use neither SysV/POSIX IPC across units
+		// nor cgroupfs writes, and run native.
+		lines = append(lines, "SystemCallFilter=", "SystemCallErrorNumber=")
+
 		// The fence that pays for all of the above. Empty assignment first
 		// resets the list — same documented systemd pattern the ExecStart
 		// reset uses — so these bytes are self-contained and do not depend on

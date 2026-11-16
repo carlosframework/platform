@@ -2,6 +2,17 @@
 # is also the live/<host> symlink the adopt pass repoints and the unit
 # the agent's restartRoute try-restarts).
 #
+# Trust: unit backing is for operator-trusted tenants only (Paul,
+# 2026-11-16). It is set only by box root through
+# `carlos route --backing unit` / `carlos add --backing unit`, never by
+# the console. It does not carry the instance sandbox's network fence or
+# abstract-socket scoping: a unit tenant can reach loopback, the VPC and
+# abstract unix sockets. Never set it for a tenant you would not give a
+# shell on the box. The hardening below is only what cannot break such a
+# tenant: no PrivatePIDs= (#528), and no loopback or private-range
+# IPAddressDeny (the edge dials Addr tenants on loopback, and the box's
+# resolver may sit in the VPC).
+#
 # DynamicUser: systemd mints an ephemeral uid per service at start — apps
 # share no identity with each other or the platform, and nobody manages
 # user accounts. State lives in /var/lib/carlos-app/<host> (chowned to
@@ -61,6 +72,14 @@ ProtectKernelLogs=yes
 ProtectClock=yes
 ProtectHostname=yes
 RemoveIPC=yes
+# Each unit gets its own SysV and POSIX IPC namespace (#178). PrivateDevices=
+# carries the host's /dev/mqueue into the private /dev, and that mount would
+# still reach the host namespace's queues, so it is replaced.
+PrivateIPC=yes
+TemporaryFileSystem=/dev/mqueue:ro
+# /sys/fs/cgroup read-only: no write to another unit's cgroup.kill or
+# cgroup.freeze.
+ProtectControlGroups=yes
 LockPersonality=yes
 RestrictRealtime=yes
 RestrictNamespaces=yes
@@ -68,6 +87,15 @@ CapabilityBoundingSet=
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128
 MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+# The tenant syscall surface (#527 Q5), as on carlos-instance@: systemd's
+# baseline for an ordinary service, less io_uring, the kernel keyring and
+# userfaultfd. A refused call answers ENOSYS, so runtimes take the fallback
+# they already have rather than being killed. A granted doc_engine's
+# drop-in clears it (internal/caps/render.go): no engine has run under it.
+SystemCallFilter=@system-service
+SystemCallFilter=~@keyring io_uring_setup io_uring_enter io_uring_register userfaultfd
+SystemCallErrorNumber=ENOSYS
 MemoryMax=512M
 # Throttle-and-reclaim before the kill — the same band the exec path's
 # memory.high gives (internal/cgroup applyLimit, 90% of max).

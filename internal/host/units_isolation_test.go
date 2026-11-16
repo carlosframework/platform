@@ -824,3 +824,32 @@ func TestMailerUnitShape(t *testing.T) {
 		}
 	}
 }
+
+// carlos-app@ is for operator-trusted tenants only (Paul, 2026-11-16): it
+// keeps loopback, the VPC and abstract sockets open, so it gets only the
+// hardening that cannot break such a tenant. The syscall floor and private
+// IPC come from the instance template; PrivatePIDs= (#528's stop race) and
+// a loopback or RFC 1918 fence (the edge dials Addr tenants on loopback,
+// and the box's DNS may sit in the VPC) do not. The IMDS pair stays exact:
+// widening it to 169.254.0.0/16 would cut the VPC resolver at .253.
+func TestAppUnitHardeningFloor(t *testing.T) {
+	u := readUnit(t, "carlos-app@.service")
+	for _, want := range append(slices.Clone(syscallBlock),
+		"ProtectControlGroups=yes", "PrivateIPC=yes", "TemporaryFileSystem=/dev/mqueue:ro",
+		"IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128") {
+		if !hasDirective(u, want) {
+			t.Errorf("carlos-app@.service lacks %q", want)
+		}
+	}
+	for _, d := range directives(u) {
+		if strings.HasPrefix(d, "PrivatePIDs=") {
+			t.Errorf("carlos-app@.service carries %q (#528)", d)
+		}
+		if strings.HasPrefix(d, "IPAddressDeny=") && d != "IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128" {
+			t.Errorf("carlos-app@.service carries %q; only the IMDS pair is fenced here", d)
+		}
+	}
+	if !strings.Contains(u, "operator-trusted tenants only") {
+		t.Error("carlos-app@.service does not state that unit backing is for operator-trusted tenants only")
+	}
+}

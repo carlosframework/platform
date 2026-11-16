@@ -560,3 +560,48 @@ func TestCommandIdenticalToTemplateDefaultStillEmitsReset(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
+
+// TestOnlyDocEngineResetsTheSyscallFilter: carlos-app@ carries the tenant
+// syscall filter (sec review 2026-11-16), which may only add what cannot
+// break a tenant. A conversion engine (Chromium, LibreOffice) has not been
+// run under it, so a granted doc_engine clears it and keeps the behaviour
+// it had before the filter; no other capability touches it.
+func TestOnlyDocEngineResetsTheSyscallFilter(t *testing.T) {
+	syscallLines := func(b []byte) []string {
+		var out []string
+		for _, line := range strings.Split(string(b), "\n") {
+			if strings.HasPrefix(line, "SystemCall") {
+				out = append(out, line)
+			}
+		}
+		return out
+	}
+	engine, err := RenderService("gotenberg", gotenbergSet(t), gotenbergGrants())
+	if err != nil {
+		t.Fatalf("RenderService(gotenberg): %v", err)
+	}
+	if got, want := strings.Join(syscallLines(engine), "|"), "SystemCallFilter=|SystemCallErrorNumber="; got != want {
+		t.Errorf("doc_engine drop-in syscall lines = %q, want %q:\n%s", got, want, engine)
+	}
+
+	others := map[string]func() ([]byte, error){
+		"keymail":          func() ([]byte, error) { return RenderService("keymail", keymailSet(t), keymailGrants()) },
+		"console":          func() ([]byte, error) { return RenderService("console", consoleSet(t), consoleGrants()) },
+		"engine ungranted": func() ([]byte, error) { return RenderService("gotenberg", gotenbergSet(t), Grants{}) },
+		"children only":    func() ([]byte, error) { return RenderService("app", &Set{V: 1, Children: true}, Grants{}) },
+		"runtime_dir only": func() ([]byte, error) { return RenderService("app", &Set{V: 1, RuntimeDir: "app"}, Grants{}) },
+		"engine grant alone": func() ([]byte, error) {
+			return RenderService("app", &Set{V: 1, Command: "serve"}, Grants{DocEngine: true})
+		},
+		"socket": func() ([]byte, error) { return RenderSocket(keymailSet(t), keymailGrants()) },
+	}
+	for name, render := range others {
+		b, err := render()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if l := syscallLines(b); len(l) != 0 {
+			t.Errorf("%s renders %q; only a granted doc_engine resets the syscall filter", name, l)
+		}
+	}
+}
