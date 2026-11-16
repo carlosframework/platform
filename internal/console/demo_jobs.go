@@ -179,7 +179,7 @@ func scanDemoJob(row interface{ Scan(...any) error }) (demoJobRow, error) {
 // under the app lock. A failed object write leaves the same durable outbox row.
 func (s *Server) enqueueDemo(ctx context.Context, d DemoRow, src demobuild.Source) (demobuild.Job, error) {
 	var job demobuild.Job
-	err := s.withDemoLocked(ctx, d.ID, func(current DemoRow, life AppLife) error {
+	err := s.withDemoLocked(ctx, d.ID, func(current DemoRow, _ AppLife) error {
 		if current.Generation != d.Generation {
 			return errDemoJob
 		}

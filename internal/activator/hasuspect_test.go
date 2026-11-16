@@ -497,6 +497,7 @@ func TestDepartureFailedHolderObservation(t *testing.T) {
 	s.a.OnDepartureSuspect = func(ref string) {
 		calls++
 		s.a.mu.Lock()
+		//lint:ignore SA2001 taking and releasing a.mu proves the callback runs off the lock
 		s.a.mu.Unlock()
 		if ref != "b" {
 			t.Fatalf("suspect %q", ref)

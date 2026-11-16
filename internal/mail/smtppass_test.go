@@ -39,7 +39,7 @@ func TestSMTPPasswordIsRegionScoped(t *testing.T) {
 
 func TestSMTPPasswordIsDeterministic(t *testing.T) {
 	secret := "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-	if SMTPPassword(secret, "eu-west-1") != SMTPPassword(secret, "eu-west-1") {
+	if first, again := SMTPPassword(secret, "eu-west-1"), SMTPPassword(secret, "eu-west-1"); first != again {
 		t.Fatal("derivation is not deterministic")
 	}
 }

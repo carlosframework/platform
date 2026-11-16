@@ -79,7 +79,7 @@ func TestMailSwitchCache(t *testing.T) {
 		t.Fatalf("a hit read the store again (%d reads)", st.n())
 	}
 	// An app with no sender record is off, and cached.
-	if c.State("abcxyz", "sheets") != off || c.State("abcxyz", "sheets") != off || st.n() != 2 {
+	if first, again := c.State("abcxyz", "sheets"), c.State("abcxyz", "sheets"); first != off || again != off || st.n() != 2 {
 		t.Fatalf("absent record: %d reads", st.n())
 	}
 	// A record with no submission block, or one switched off, is off.
@@ -107,7 +107,7 @@ func TestMailSwitchCache(t *testing.T) {
 	// A read error with nothing cached is unknown, never off (P2-2),
 	// logged once a minute, and retried only after mailSwitchRetryErr.
 	st.fail = errors.New("store down")
-	if c.State("abcxyz", "calendar") != unknown || c.State("abcxyz", "calendar") != unknown {
+	if first, again := c.State("abcxyz", "calendar"), c.State("abcxyz", "calendar"); first != unknown || again != unknown {
 		t.Fatal("an unreadable switch is not unknown")
 	}
 	if len(logs) != 1 || !strings.Contains(logs[0], "abcxyz/calendar") {

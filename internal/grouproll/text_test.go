@@ -47,8 +47,9 @@ func TestTextRefusesProgrammingErrors(t *testing.T) {
 	for name, call := range map[string]func(){
 		"unknown key":         func() { Text("no_such_key") },
 		"missing placeholder": func() { Text("journal") },
-		"odd args":            func() { Text("journal", "path") },
-		"unused arg":          func() { Text("journal", "path", "/p", "extra", "x") },
+		//lint:ignore SA5012 an odd argument count is the programming error under test
+		"odd args":   func() { Text("journal", "path") },
+		"unused arg": func() { Text("journal", "path", "/p", "extra", "x") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			defer func() {

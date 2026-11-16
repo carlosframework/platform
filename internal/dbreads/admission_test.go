@@ -30,7 +30,8 @@ func TestAdmissionTwoReadsThenBusy(t *testing.T) {
 		t.Fatalf("a third read: %v", err)
 	}
 	// The probe still has its connection (spec §7.1, codex 9).
-	if !a.opened() || !a.opened() || !a.admitProbe(ctx) || !a.opened() {
+	read1, read2, probe := a.opened(), a.opened(), a.admitProbe(ctx)
+	if !read1 || !read2 || !probe || !a.opened() {
 		t.Fatal("two reads and a probe do not fit three connections")
 	}
 	if a.opened() {

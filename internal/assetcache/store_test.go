@@ -114,7 +114,7 @@ func openStore(t *testing.T, dir string) *Store {
 
 func TestKeyIDIsStableAndDistinct(t *testing.T) {
 	a := Key{Account: "abc", App: "shop", Gen: "g1", Host: "shop.example.com", Path: "/a.css", RawQuery: "v=1"}
-	if a.ID() != a.ID() {
+	if first, again := a.ID(), a.ID(); first != again {
 		t.Fatal("same key gave two ids")
 	}
 	if len(a.ID()) != 64 || strings.Trim(a.ID(), "0123456789abcdef") != "" {

@@ -1,0 +1,11 @@
+# Census overlay audit-gate-vet-staticcheck, written by census-propose (#369). census-ruling-audit-gate-vet-staticcheck, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-audit-gate-vet-staticcheck.md.
+# 1 body, 0 sites, 5 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+# 1 new dispositions: 0 reads re-frozen at their disposition with the claim, 1 new units frozen accepted-legacy, 0 quiet units retired while they read nothing, 0 other.
+@legacy	6ed96f0dc2e712f8d9b92a596f446a04acc80010c61c6b1484a911076e037dce	staticcheck.conf	external	legacy	accepted-legacy	accepted-legacy;rev3=census-ruling-audit-gate-vet-staticcheck;basis=new: staticcheck configuration at the module root (which SA checks run). Read only by the staticcheck tool in CI and make staticcheck; nothing in the root binary reads it. No read added.	file:external@0	d2b2d75c3f91e6751d17759fec6fc40a8bece2f47fbb31cb8e756a9c8397ccb9
+internal/hostbox/regionalworker.go	RegionalWorker.runHost	authority	C,J2,J4	root-input;rev3=census-ruling-audit-gate-vet-staticcheck;basis=removed an empty if whose body was only a comment (staticcheck SA9003/SA4017: strings.HasPrefix result ignored); the comment stays. No behaviour change, no read added.	file:Exec@2438,file:Read@2221,file:Read@227,file:Read@3079,file:Read@513	a834c97e73e57e2c1c50a034492291335b30d3cb4f1e574d8f69011c57acf4ad
+staticcheck.conf	external	legacy	accepted-legacy	accepted-legacy;rev3=census-ruling-audit-gate-vet-staticcheck;basis=new: staticcheck configuration at the module root (which SA checks run). Read only by the staticcheck tool in CI and make staticcheck; nothing in the root binary reads it. No read added.	file:external@0	d2b2d75c3f91e6751d17759fec6fc40a8bece2f47fbb31cb8e756a9c8397ccb9
+@coverage	.	8ffa200e1e12d845e51d43acc487d5e3a699498cc39a63e54e796b55f510fcaa
+@coverage	internal/edge	d5fef8000a7fe08d0d75ef925033a192fa6682834c83b8e0c173bb78282289fd
+@coverage	internal/hostbox	077232c23a8d98b294e456c7196b466249ffb6614ec14e1901283880a5781459
+@coverage	internal/schedule	e450d3b6c9becdca0324dacc4a90010c62813f74667dc35183a63b6c1648fc96
+@coverage	internal/tunnelclient	edef6df2f9f7cb71991afde19db500b95f46e2dd5ea7accf1bc4b0290e6bb7ad

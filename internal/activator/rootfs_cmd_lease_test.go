@@ -602,7 +602,8 @@ func TestHibernatingRootfsTickFallbackKillsItsRun(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the tick asked no kill")
 	}
-	a.mu.Lock() // the kill runs off a.mu
+	a.mu.Lock()
+	//lint:ignore SA2001 a barrier: taking a.mu proves the kill runs off it
 	a.mu.Unlock()
 	letGo()
 	a.rootfsTick()

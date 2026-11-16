@@ -70,7 +70,8 @@ func (e *Edge) servingPathLive() bool {
 	done := make(chan struct{})
 	go func() {
 		c.mu.Lock()
-		c.mu.Unlock() //nolint:staticcheck // take and release is the probe
+		//lint:ignore SA2001 take and release is the probe
+		c.mu.Unlock()
 		e.probing.Store(false)
 		close(done)
 	}()

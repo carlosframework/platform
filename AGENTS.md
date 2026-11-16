@@ -280,6 +280,14 @@ anything.
 - **GitHub follows amadan.** If GitHub's `main` is behind amadan's after a
   merge, fast-forward it from amadan; never the other way round, and
   never with anything that is not already on amadan's `main`.
+- `40-staticcheck` runs `make staticcheck` (v0.8.2, pinned): the `SA`
+  bug checks, with the families still off listed in `staticcheck.conf`.
+  It is green only with no output at all, and it is not part of
+  `make test`. A deliberate case takes `//lint:ignore <check> <reason>`
+  on the line above the one staticcheck reports; it ignores `//nolint`.
+  `make test` also vets with `-tags rootrunner,carlos_cutover_witness`,
+  so the root-runner tests must compile even though only the root runner
+  runs them.
 - `20-cross@5` adds `GOOS=darwin`/`windows`/`linux-arm64` compiles, one
   per shard. **The gate is not Linux-only**: `internal/host` is linked
   into the CLI, which people run on Macs, so a Linux-only type assumption

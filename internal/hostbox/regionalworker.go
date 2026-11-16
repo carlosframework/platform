@@ -226,9 +226,8 @@ func (w RegionalWorker) runHost(ctx context.Context, host string) error {
 			}
 			o.Park = &scope
 		}
-		if o.Kind == "park-replica" && o.Park != nil && strings.HasPrefix(o.Park.Location, "moves/"+host+"/") {
-			// park-staging uses the existing park-replica shape and moves scope.
-		}
+		// park-staging uses the existing park-replica shape and moves scope:
+		// a park-replica op under moves/<host>/ needs nothing more here.
 		if err := w.Regional.Run(ctx, park.Work{Host: host, ID: o.ID, Op: o.Op}); err != nil {
 			if errors.Is(err, park.ErrPending) {
 				pending = true

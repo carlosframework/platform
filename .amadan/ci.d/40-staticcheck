@@ -1,0 +1,19 @@
+#!/bin/sh
+# staticcheck's bug checks (SA), pinned, over the whole module with the
+# rootrunner tag (the Makefile says why not the cutover witnesses' tag
+# too). `make staticcheck` is the one definition; this step only runs it,
+# so a developer gets the same answer with the same command.
+#
+# Its own step, not part of `make test`: a red here is a finding in the
+# code, and it should read as that, not as a failed test run. It also keeps
+# `make test` no slower for whoever did not ask for staticcheck.
+#
+# Which checks, and which families are off with a follow-up owning them,
+# is staticcheck.conf's business. The step is green only with no output at
+# all: a finding, or a //lint:ignore that no longer matches anything, fails
+# it. A deliberate case takes a `//lint:ignore <check> <reason>` on the
+# line above it.
+set -eu
+. .amadan/go-toolchain.sh
+
+make staticcheck

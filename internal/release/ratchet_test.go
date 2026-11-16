@@ -125,7 +125,7 @@ func TestRatchetDirs(t *testing.T) {
 
 func TestSharedRatchetIsOnePerDirectory(t *testing.T) {
 	d := t.TempDir()
-	if SharedDigestRatchet(d, nil, false) != SharedDigestRatchet(d, nil, false) {
+	if first, again := SharedDigestRatchet(d, nil, false), SharedDigestRatchet(d, nil, false); first != again {
 		t.Fatal("two calls for the same directory built two ratchets")
 	}
 }

@@ -289,7 +289,7 @@ var newRef = GroupBoxReference("123", "i-new")
 // reference is a pseudonym of account and instance, stable, and outside
 // the label space.
 func TestGroupBoxReferencesDoNotCollide(t *testing.T) {
-	if GroupBoxReference("123", "i-0a61f580df1acfa65") != GroupBoxReference("123", "i-0a61f580df1acfa65") {
+	if first, again := GroupBoxReference("123", "i-0a61f580df1acfa65"), GroupBoxReference("123", "i-0a61f580df1acfa65"); first != again {
 		t.Fatal("not stable")
 	}
 	if GroupBoxReference("123", "i-a") == GroupBoxReference("124", "i-a") {

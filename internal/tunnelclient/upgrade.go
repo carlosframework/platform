@@ -388,7 +388,8 @@ func (c *upgradedConn) fence() {
 	if c.hookFence != nil {
 		c.hookFence()
 	}
-	c.life.Lock() // an empty critical section: a barrier, not a guard
+	c.life.Lock()
+	//lint:ignore SA2001 an empty critical section: a barrier, not a guard
 	c.life.Unlock()
 }
 

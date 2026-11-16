@@ -293,7 +293,7 @@ func TestMovesClaimPolicyRefusesOtherRoles(t *testing.T) {
 		if err := moves(ctx, c, s, hostwrite.Identity{}); !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
 		}
-		//lint:ignore SA1012 the nil context is the case under test
+		// The nil context is the case under test.
 		if err := moves(nil, c, s, hostwrite.Identity{}); !errors.Is(err, ErrMovesRefused) { //nolint:staticcheck
 			t.Fatal(err)
 		}

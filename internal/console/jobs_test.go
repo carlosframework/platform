@@ -181,7 +181,8 @@ func TestPanickingPassIsRecordedAndTheJobRunsAgain(t *testing.T) {
 	go func() {
 		errc <- fx.srv.jobs.Run(context.Background(), "StartAlertEngine", func(context.Context) error {
 			var m map[string]int
-			m["boom"]++ // a nil map write: a runtime panic
+			//lint:ignore SA5000 the nil map write is the runtime panic under test
+			m["boom"]++
 			return nil
 		})
 	}()

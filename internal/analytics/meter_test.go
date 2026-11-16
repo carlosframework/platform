@@ -241,7 +241,7 @@ func TestMeterRestartedPerAppOnStartDay(t *testing.T) {
 
 func TestVisitorHashAndEventName(t *testing.T) {
 	s1, s2 := []byte("salt-a"), []byte("salt-b")
-	if VisitorHash(s1, "h", "ip", "ua") != VisitorHash(s1, "h", "ip", "ua") {
+	if first, again := VisitorHash(s1, "h", "ip", "ua"), VisitorHash(s1, "h", "ip", "ua"); first != again {
 		t.Fatal("deterministic")
 	}
 	if VisitorHash(s1, "h", "ip", "ua") == VisitorHash(s2, "h", "ip", "ua") {

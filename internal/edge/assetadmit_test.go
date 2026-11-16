@@ -331,6 +331,7 @@ func TestStoredHeaderDropsHopAndPlatformHeaders(t *testing.T) {
 			t.Errorf("%s survived: %v", name, got[name])
 		}
 	}
+	//lint:ignore SA1008 the raw lower-case key set on the input above is what must not survive
 	if _, ok := got["x-carlos-lower"]; ok {
 		t.Error("a non-canonical x-carlos-* key survived")
 	}

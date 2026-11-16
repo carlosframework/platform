@@ -39,7 +39,7 @@ func assertNoVisitorHeaders(t *testing.T, h http.Header) {
 	t.Helper()
 	for k := range h {
 		for _, name := range []string{"Carlos-Visitor-Login", "Carlos-Visitor-Name", "Carlos-Visitor-Node"} {
-			if strings.ToUpper(strings.ReplaceAll(k, "-", "_")) == strings.ToUpper(strings.ReplaceAll(name, "-", "_")) {
+			if strings.EqualFold(strings.ReplaceAll(k, "-", "_"), strings.ReplaceAll(name, "-", "_")) {
 				t.Errorf("visitor header remains: %q = %q", k, h[k])
 			}
 		}

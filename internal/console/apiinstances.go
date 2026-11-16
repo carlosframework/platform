@@ -451,7 +451,6 @@ func (s *Server) instanceHealth(ctx context.Context, recs []provision.Record) (h
 	// routeFor is the join reduced to the routes that ANSWER for these
 	// records, built once and used by both loops so the two can never drift.
 	routeFor := make(map[string]registry.Route, len(recs))
-	var hosts []string
 	unitByHost := map[string]string{}
 	for _, rec := range recs {
 		rt, ok := byHost[rec.Host]
@@ -475,7 +474,6 @@ func (s *Server) instanceHealth(ctx context.Context, recs []provision.Record) (h
 			continue
 		}
 		routeFor[rec.Host] = rt
-		hosts = append(hosts, rec.Host)
 		if rt.Unit != "" {
 			unitByHost[rec.Host] = rt.Unit
 		}

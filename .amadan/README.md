@@ -2,7 +2,7 @@
 
 `ci.d/` is this repo's gate, running on a self-hosted amadan runner.
 **It is the only one.** `.github/workflows/ci.yml` was deleted on
-2026-08-24; nothing stands behind these three steps. A green run here
+2026-08-24; nothing stands behind these steps. A green run here
 is the whole of what "green" means for this repo, and a red one is not
 a discrepancy to reconcile against a more official run somewhere else.
 
@@ -32,6 +32,15 @@ no longer exists.
 | `cross` | `20-cross@5` | one target per shard, all five |
 | `minio-contract` | `30-minio-contract` | MinIO on loopback, no container |
 | `gofmt` | `10-gate` | repo-wide, via `make test` — see below |
+
+Two checks have no ancestor; the deleted workflow never ran them. They
+were added on 2026-11-16 after a code audit found the gate could not see
+them.
+
+| added | here | |
+|---|---|---|
+| tagged vet | `10-gate` | `go vet -tags rootrunner,carlos_cutover_witness ./...`, via `make test`: the root-runner tests are type-checked, not run |
+| `staticcheck` | `40-staticcheck` | `make staticcheck`: v0.8.2, bug checks only; `staticcheck.conf` names the families still off |
 
 ## `gofmt`: ported by widening it, not by reproducing it
 

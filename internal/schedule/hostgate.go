@@ -74,6 +74,7 @@ func (g *HostGate) Drain(ctx context.Context, host string) error {
 	go func() {
 		// The barrier is the acquisition itself: nothing runs inside it.
 		l.Lock()
+		//lint:ignore SA2001 an empty critical section is the barrier
 		l.Unlock()
 		close(done)
 	}()

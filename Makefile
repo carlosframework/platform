@@ -7,7 +7,7 @@ LDFLAGS := -s -w -X github.com/carlosframework/platform/internal/version.Build=$
 GOOS ?=
 GOARCH ?=
 
-.PHONY: test build build-console fmt census-card census-propose console-mockup-kit parity-doc
+.PHONY: test build build-console fmt staticcheck census-card census-propose console-mockup-kit parity-doc
 
 # The build gate: vet, format, tests. `.amadan/ci.d/10-gate` runs this same
 # target, so what CI checks and what you check are one definition.
@@ -31,6 +31,46 @@ build-console:
 
 fmt:
 	gofmt -w .
+
+# staticcheck's bug checks, as CI runs them (.amadan/ci.d/40-staticcheck).
+# Not part of `make test`: it adds a few minutes of CPU that a developer
+# who did not ask for it should not pay. staticcheck.conf at the root says
+# which checks run, and which families are off until a follow-up fixes
+# them.
+#
+# Pinned, and fetched with `go run pkg@version` rather than a tool line in
+# go.mod: a tool's requirements would join the module graph the release
+# binaries are built from, and could move a shared dependency
+# (golang.org/x/tools, x/sync) under them. Bump the pin with the Go
+# toolchain (.amadan/go-toolchain.sh): a staticcheck older than the Go it
+# reads cannot decode that release's export data.
+#
+# -tags rootrunner, so the root-runner tests are read too. The one file
+# that drops out under it, internal/host/departure_queue_default.go, is two
+# one-line stubs; its rootrunner twin is read in its place. The cutover
+# witnesses' tag is not named here: TestCutoverWitnessControlsAreTagged
+# allows it only in .amadan/test-gate.sh and the files it builds, so no
+# Makefile target can ever build with it. Its two files are vetted by the
+# gate's vet-tags job and compiled by its cutover-witness job instead.
+STATICCHECK := honnef.co/go/tools/cmd/staticcheck@v0.8.2
+# staticcheck caches in the user cache directory (~/.cache/staticcheck),
+# which a sandboxed CI runner may mount read-only. Where the environment
+# hands make an absolute GOCACHE, staticcheck's cache goes inside it,
+# writable wherever Go's is and evicted with it. Otherwise (a laptop, this
+# repo's shared dev box) it stays in the default user cache.
+ifneq ($(filter /%,$(firstword $(GOCACHE))),)
+export STATICCHECK_CACHE ?= $(GOCACHE)/staticcheck
+endif
+
+# Green means no findings at all, not just a zero exit: a //lint:ignore
+# that no longer matches anything is reported, and the exit status alone
+# does not promise to count it. Findings go to stdout; go run's own
+# "downloading" lines go to stderr and are left alone.
+staticcheck:
+	@out=$$(go run $(STATICCHECK) -tags rootrunner ./...); rc=$$?; \
+	if [ -n "$$out" ]; then printf '%s\n' "$$out"; fi; \
+	if [ $$rc -ne 0 ] || [ -n "$$out" ]; then echo "staticcheck: findings above (staticcheck.conf says which checks run)" >&2; exit 1; fi; \
+	echo "staticcheck: clean"
 
 # Regenerates docs/console-mockup-kit/shell.html: a signed-in console page
 # from the real templates with every stylesheet inlined and an empty

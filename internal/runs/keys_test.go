@@ -114,7 +114,7 @@ func TestValidFileHash(t *testing.T) {
 }
 
 func TestCallerOfSeparatesCallers(t *testing.T) {
-	if CallerOf("svc:a") == CallerOf("user:a") || CallerOf("svc:a") != CallerOf("svc:a") || len(CallerOf("x")) != 64 {
+	if first, again := CallerOf("svc:a"), CallerOf("svc:a"); first == CallerOf("user:a") || first != again || len(CallerOf("x")) != 64 {
 		t.Fatal("CallerOf does not name callers apart")
 	}
 	if CallerOf("svc:a") == ScopedKey("svc:a", "") {
