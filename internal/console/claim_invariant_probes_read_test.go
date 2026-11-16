@@ -270,6 +270,8 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /api/cli/apps/{account}/{app}/availability": claimAPIRead(nil, "/api/cli/apps/bab/titogo/availability", `"groups"`),
 	"route GET /api/cli/apps/{account}/{app}/channels":     claimAPIRead(nil, "/api/cli/apps/bab/kass/channels", `"stable"`),
 	"route GET /api/cli/apps/{account}/{app}/config":       claimAPIRead(nil, "/api/cli/apps/bab/titogo/config", `"bundle"`),
+	"route GET /api/cli/apps/{account}/{app}/config/effective": claimAPIRead(claimWorldInstance,
+		"/api/cli/apps/bab/titogo/config/effective?host=acme.go.tito.io", `"host":"acme.go.tito.io"`),
 	"route GET /api/cli/apps/{account}/{app}/db/{host}/ltx/{level}": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.dbWorld(t) },
 		"/api/cli/apps/bab/titogo/db/"+claimDBHost+"/ltx/0", `"files"`, `"handle"`, `"min_txid":1`),
 	"route GET /api/cli/apps/{account}/{app}/domains":        claimAPIRead(claimWorldAlias, "/api/cli/apps/bab/titogo/domains", "tickets.example.com"),

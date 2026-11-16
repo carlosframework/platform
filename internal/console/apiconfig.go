@@ -26,9 +26,12 @@
 package console
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"sort"
@@ -36,6 +39,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // configStoreTimeout bounds every store round trip these handlers make — the
@@ -140,10 +144,13 @@ func (s *Server) configStoreError(w http.ResponseWriter, what string, err error)
 // An app that has never been configured answers as an empty bundle rather
 // than a 404 — appconfig.Get's own "never configured is not an error"
 // convention, which `list` needs since it has nothing to print either way.
-// The same is true of a NAMED bundle: appconfig.LoadEnvironment returns an
-// empty manifest and a nil error when the object is absent (environments.go),
-// so there is no not-found case to translate here — a bundle you haven't
-// created yet lists empty.
+// The same is true of a NAMED bundle: appconfig.LoadLayer returns an empty
+// manifest and a nil error when the object is absent, so there is no
+// not-found case to translate here — a bundle you haven't created yet lists
+// empty, at version "none".
+//
+// The bundle's version and each var's digest (#522) let a caller tell later
+// whether the bundle, or one var, has moved since this read.
 func (s *Server) handleAPIConfigGet(w http.ResponseWriter, r *http.Request) {
 	_, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
@@ -163,16 +170,23 @@ func (s *Server) handleAPIConfigGet(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), configStoreTimeout)
 	defer cancel()
-	var m *appconfig.Manifest
-	var err error
-	if envName == "" {
-		m, err = appconfig.Get(ctx, s.cfg.Releases, acct.Sqid, app)
-	} else {
-		m, err = appconfig.LoadEnvironment(ctx, s.cfg.Releases, acct.Sqid, app, envName)
-	}
+	// One read gives the vars and the version of the bytes they came from
+	// (#522): a version taken from a second read could describe a bundle
+	// written in between. An absent bundle lists empty, version "none".
+	layer, err := appconfig.LoadLayer(ctx, s.cfg.Releases, appconfig.BundleKey(acct.Sqid, app, envName), app)
+	m := layer.Manifest
 	if err != nil {
 		log.Printf("console: api config get %s/%s (%s): %v", acct.Sqid, app, configBundleName(envName), err)
 		jsonError(w, http.StatusBadGateway, "could not read the config — try again")
+		return
+	}
+	// A team is authorised on the bytes it is about to be shown, not only
+	// on the scope step's earlier read (round 1, P1-2): the bundle can be
+	// released or handed to another scope in between, and its new vars,
+	// digests and version are then not this caller's. The scope step's
+	// answer for a bundle it does not own, byte for byte.
+	if team && (!layer.Found || layer.Manifest.OwnerScope != tv.scope) {
+		http.NotFound(w, r)
 		return
 	}
 	// Always present, possibly empty: it powers `carlos env environments`
@@ -200,7 +214,9 @@ func (s *Server) handleAPIConfigGet(w http.ResponseWriter, r *http.Request) {
 	vars := make([]map[string]any, 0, len(keys))
 	for _, k := range keys {
 		v := m.Vars[k]
-		row := map[string]any{"key": k, "kind": v.Kind}
+		// The digest is taken over the stored var, envelope included for a
+		// secret; the envelope itself still has no field here.
+		row := map[string]any{"key": k, "kind": v.Kind, "digest": appconfig.Digest(v)}
 		if v.Kind == "env" {
 			row["value"] = v.Value
 		}
@@ -208,6 +224,7 @@ func (s *Server) handleAPIConfigGet(w http.ResponseWriter, r *http.Request) {
 	}
 	out := map[string]any{
 		"bundle":       configBundleName(envName),
+		"version":      layer.Version,
 		"environments": envs,
 		"vars":         vars,
 	}
@@ -275,8 +292,17 @@ func (s *Server) handleAPIConfigGet(w http.ResponseWriter, r *http.Request) {
 
 // handleAPIConfigPut answers `carlos env set/unset`, `carlos secrets
 // set/unset` and `carlos env exec-delivery`: one bundle, one request, one CAS
-// write for the set/unset half (appconfig.Apply) — two would mean a
+// write for the set/unset half (appconfig.ApplyIf) — two would mean a
 // half-applied request whenever the second lost a race.
+//
+// With if_version that write is conditional on the bundle's
+// version (#522 §4.5): a bundle not at it is a 412 naming the version it is
+// at, nothing written. Every set/unset write answers with a receipt (§4.6)
+// saying exactly what it did, and the version the whole request left the
+// bundle at (configReceiptReread). Versions and digests go to
+// this caller only, never to a log line or an audit row: a version of plain
+// vars is a hash of plaintext, and an audit reader could test guesses
+// against it (R1-1).
 //
 // EVERY REFUSAL RUNS BEFORE THE FIRST STORE CALL. That is not tidiness: a
 // request carrying one good var and one malformed one must leave the bundle
@@ -324,8 +350,15 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 		// the field would otherwise be indistinguishable from one asking to
 		// turn the flag OFF.
 		ExecDelivery *string `json:"exec_delivery"`
+		// if_version is deliberately NOT a field here. Whether a request
+		// carries a precondition is decided in one place, configIfVersion,
+		// from the raw body: a struct field cannot tell an absent member
+		// from a null one, and keeps only the last of a repeated one.
 	}
-	if !readJSONLimit(w, r, &req, configPutMaxBytes) {
+	// One read of the whole body, and everything below works from it: the
+	// struct and the precondition come from the same bytes (round 3).
+	rawBody, ok := readConfigPutBody(w, r, &req)
+	if !ok {
 		return
 	}
 	message, ok := checkedActivityMessage(w, req.Message)
@@ -412,11 +445,56 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// The precondition's refusals come last among the body checks and,
+	// like them, before the first store call: a request refused here has
+	// read nothing, so it cannot have learnt a version either.
+	ifVersion, ok := configIfVersion(w, r, rawBody)
+	if !ok {
+		return
+	}
+	if ifVersion != "" {
+		if req.ExecDelivery != nil {
+			// exec_delivery is a second CAS write (below), and one
+			// precondition cannot guard two writes.
+			jsonError(w, http.StatusBadRequest,
+				"if_version cannot cover exec_delivery. send exec_delivery in a request of its own")
+			return
+		}
+		if !release.HasAtomicConditionalPut(s.cfg.Releases) {
+			// The guarantee is the store's to keep (R2-2): a DirStore checks
+			// the etag under a mutex one process holds, so a conditional
+			// write there would promise what it cannot keep.
+			jsonError(w, http.StatusBadRequest, "conditional writes are not supported here")
+			return
+		}
+		if team && ifVersion == appconfig.VersionNone {
+			// Creating an owned environment mints its platform credentials
+			// in further writes (mintOwnedEnvironment), which one
+			// precondition cannot cover (R1-3).
+			teamRefuse(w, `cannot create an environment with if_version "none". create it without if_version, then send the version in its receipt`)
+			return
+		}
+		// A name in both halves: applyToManifest unsets then sets, so the
+		// write is well defined, but a receipt listing the name as both set
+		// and removed answers a question the caller should not have asked
+		// while promising exactness. Refused only here, so an unconditional
+		// write behaves exactly as it always has.
+		if k := configSetAndUnset(keys, req.Unset); k != "" {
+			jsonError(w, http.StatusBadRequest,
+				fmt.Sprintf("%s is in both set and unset. a write with if_version accepts it in only one of them", k))
+			return
+		}
+	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), configStoreTimeout)
 	defer cancel()
 	bundle := configBundleName(envName)
 	removed := 0
+	var receipt *apiConfigReceipt
+	// rereadReceipt is set when the request writes the bundle again after
+	// the set/unset write: exec_delivery, or the credentials a team's new
+	// environment is minted.
+	rereadReceipt := req.ExecDelivery != nil
 	audit := ""
 	// The account lock and the seal check under it are configWriteBegin's
 	// (configwrite.go), the same first half writeConfig runs. A team write
@@ -450,17 +528,58 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 	if len(sets) > 0 || len(req.Unset) > 0 {
 		// configWriteStore runs the test hook, the write, the unlock and
 		// the store error's mapping: writeConfig's second half. The team
-		// path is this door's alone.
+		// path is this door's alone. The closures keep what the shared
+		// half does not carry: the write's receipt (config receipts §4.6),
+		// and its error, so a conditional write refused for its version is
+		// answered here with a 412 rather than as a store failure.
+		var (
+			rc         appconfig.Receipt
+			applyErr   error
+			created    bool
+			defBefore  string
+			defReadErr error
+		)
 		if team {
 			removed, ref = s.configWriteStore(ctx, unlockAcct, acct, app, envName, func(ctx context.Context) (int, error) {
-				return s.teamApplyEnvironment(ctx, tv, envName, sets, req.Unset)
+				rc, created, applyErr = s.teamApplyEnvironment(ctx, tv, envName, ifVersion, sets, req.Unset)
+				return len(rc.Unset), applyErr
 			})
+			if created {
+				rereadReceipt = true
+			}
 		} else {
-			removed, ref = s.configWriteBundle(ctx, unlockAcct, acct, app, envName, nil, sets, req.Unset)
+			if envName != "" {
+				defBefore, defReadErr = s.configDefaultVersion(ctx, acct.Sqid, app)
+			}
+			removed, ref = s.configWriteStore(ctx, unlockAcct, acct, app, envName, func(ctx context.Context) (int, error) {
+				rc, applyErr = appconfig.ApplyIf(ctx, s.cfg.Releases, acct.Sqid, app, envName, ifVersion, sets, req.Unset)
+				return len(rc.Unset), applyErr
+			})
+		}
+		if errors.Is(applyErr, appconfig.ErrVersionMismatch) {
+			s.configPreconditionFailed(w, r, ctx, fmt.Sprintf("api config apply %s/%s (%s)", acct.Sqid, app, bundle), acct.Sqid, app, envName, tv, applyErr)
+			return
 		}
 		if ref != nil {
 			ref.writeJSONDoor(w, r)
 			return
+		}
+		receipt = configReceiptWire(bundle, rc)
+		// For a named environment that folds the default in, the default's
+		// version either side of the write (§4.6). The two are separate
+		// objects with no shared transaction, so this reports, it does not
+		// guard: a before and after that differ mean someone wrote the
+		// default during this request. A team's environment is owned, and a
+		// team sees nothing of the default. Either read failing costs the
+		// write nothing and is reported as such (round 1, P2-4): the pair is
+		// marked unavailable and keeps the read that worked, because a
+		// receipt with no pair would read as one where the default does not
+		// matter.
+		if envName != "" && !team && !rc.Owned {
+			defAfter, defAfterErr := s.configDefaultVersion(ctx, acct.Sqid, app)
+			receipt.Others = map[string]apiConfigVersionPair{
+				appconfig.DefaultBundle: configVersionPair(defBefore, defReadErr, defAfter, defAfterErr),
+			}
 		}
 		// Counts and the bundle, never keys and never values — an audit trail
 		// that recorded a secret's envelope would be a copy of the secret
@@ -498,7 +617,21 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 		s.audit(acct, app, addr, "exec-delivery", "exec-delivery "+*req.ExecDelivery+" ("+bundle+") (cli)")
 		s.bumpSerial(ctx)
 	}
+	// The receipt describes the completed request (round 1, P2-3). When
+	// the request wrote the bundle again after its set/unset write, the
+	// version that write reported is already history, so the bundle is read
+	// once more and the receipt reports that version: the one a caller can
+	// pass as its next if_version.
+	if receipt != nil && rereadReceipt {
+		receipt = s.configReceiptReread(ctx, acct.Sqid, app, envName, tv, receipt)
+	}
 	out := map[string]any{"result": "ok", "removed": removed}
+	// Only the set/unset half has a receipt: an exec_delivery-only request
+	// wrote through a setter that reports no versions, and an answer
+	// claiming one would describe a write this door did not make.
+	if receipt != nil {
+		out["receipt"] = receipt
+	}
 	// Whether this write landed on a process that will never read it
 	// (discussion #16). Computed AFTER both writes, because it describes
 	// what they left behind, and only when something actually changed: an
@@ -713,47 +846,307 @@ var errTeamOutOfScope = errors.New("console: environment is out of the team's sc
 // or that any bundle already holds, is not the scope's to create; the
 // scope's own bundle is written, and a bundle another scope holds is out
 // of scope. The ownership is re-checked on the CAS bytes inside
-// appconfig.ApplyEnvironmentOwned, so a release or adopt that lands between
+// appconfig.ApplyEnvironmentOwnedIf, so a release or adopt that lands between
 // the check here and the write is a refusal, not a write into a bundle the
 // scope no longer holds.
-func (s *Server) teamApplyEnvironment(ctx context.Context, tv *teamView, envName string, sets map[string]appconfig.Var, unsets []string) (int, error) {
+//
+// created reports that this write brought the bundle into being, and so
+// that the credentials minted into it after the write have moved its
+// version on.
+func (s *Server) teamApplyEnvironment(ctx context.Context, tv *teamView, envName, ifVersion string, sets map[string]appconfig.Var, unsets []string) (rc appconfig.Receipt, created bool, err error) {
 	defer s.lockApp(tv.acct.Sqid, tv.app)()
 	m, _, found, err := appconfig.GetEnvironment(ctx, s.cfg.Releases, tv.acct.Sqid, tv.app, envName)
 	if err != nil {
-		return 0, err
+		return appconfig.Receipt{}, false, err
 	}
 	if found {
 		if m.OwnerScope != tv.scope {
-			return 0, errTeamOutOfScope
+			return appconfig.Receipt{}, false, errTeamOutOfScope
 		}
 	} else {
 		recs, truncated, err := s.listRecords(ctx, tv.acct.Sqid, tv.app, instanceListMax)
 		if err != nil {
-			return 0, err
+			return appconfig.Receipt{}, false, err
 		}
 		if truncated {
 			// More records than the listing holds: whether one references
 			// the name is not known, so the name is not the scope's.
-			return 0, fmt.Errorf("config: %s/%s has more than %d instance records, so a new environment's name cannot be checked against them", tv.acct.Sqid, tv.app, instanceListMax)
+			return appconfig.Receipt{}, false, fmt.Errorf("config: %s/%s has more than %d instance records, so a new environment's name cannot be checked against them", tv.acct.Sqid, tv.app, instanceListMax)
 		}
 		for _, rec := range recs {
 			if rec.Environment == envName {
-				return 0, errTeamOutOfScope
+				return appconfig.Receipt{}, false, errTeamOutOfScope
 			}
 		}
 	}
-	removed, err := appconfig.ApplyEnvironmentOwned(ctx, s.cfg.Releases, tv.acct.Sqid, tv.app, envName, tv.scope, sets, unsets)
+	// The version is compared inside, on the read whose etag guards the
+	// write, after the ownership check there: the check above is not the
+	// one the write rests on (§4.5, R1-3).
+	rc, err = appconfig.ApplyEnvironmentOwnedIf(ctx, s.cfg.Releases, tv.acct.Sqid, tv.app, envName, tv.scope, ifVersion, sets, unsets)
 	if errors.Is(err, appconfig.ErrNotOwnedBy) {
-		return 0, errTeamOutOfScope
+		return appconfig.Receipt{}, false, errTeamOutOfScope
 	}
 	if err == nil && !found {
 		// A bundle this scope just brought into being: the walks mint its
 		// own platform credentials (§3a), under the lock, best-effort — a
 		// re-enable repairs anything that did not land — except a switched
-		// app's From, whose failure the door answers (P2-4).
+		// app's From, whose failure the door answers (P2-4). Never after a
+		// conditional write: the door refuses "none" for a team, and any
+		// other version of an absent bundle is a mismatch.
 		if mintErr := s.mintOwnedEnvironment(ctx, tv.acct, tv.app, envName); mintErr != nil {
-			return removed, mintErr
+			return rc, true, mintErr
+		}
+		return rc, true, nil
+	}
+	return rc, false, err
+}
+
+// readConfigPutBody reads the PUT's whole body once, within
+// configPutMaxBytes, decodes it into out and hands the same bytes back for
+// configIfVersion. The body must be exactly one JSON value with nothing but
+// whitespace after it (round 3 ruling): a second object, a literal or
+// garbage after the first is a 400 before any store read. A decoder that
+// stops at the end of the first value never looks at what follows, so a
+// precondition placed there would vanish, and a write meant to be
+// conditional would land unconditionally.
+//
+// Its own reader rather than the shared decodeJSONBody, which other doors
+// use and which this ruling leaves alone; the refusals for content type,
+// size and malformed JSON keep that function's words.
+func readConfigPutBody(w http.ResponseWriter, r *http.Request, out any) ([]byte, bool) {
+	ct, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
+	if strings.TrimSpace(strings.ToLower(ct)) != "application/json" {
+		jsonError(w, http.StatusUnsupportedMediaType, "send a JSON body with Content-Type: application/json")
+		return nil, false
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, configPutMaxBytes))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			jsonError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return nil, false
+		}
+		jsonError(w, http.StatusBadRequest, "could not read the request body")
+		return nil, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(out); err != nil {
+		jsonError(w, http.StatusBadRequest, "malformed JSON body")
+		return nil, false
+	}
+	var rest json.RawMessage
+	if err := dec.Decode(&rest); err != io.EOF {
+		jsonError(w, http.StatusBadRequest, configCopyTrailingBody)
+		return nil, false
+	}
+	return raw, true
+}
+
+// configIfVersion is the PUT's precondition, and the ONE place that decides
+// whether the request supplied one (round 2 ruling, after the same fault
+// recurred in rounds 1 and 2): a supplied precondition must never become
+// none on the way in. It reads the raw body, the same bytes
+// readConfigPutBody decoded the request from (one JSON object, nothing
+// after it), and answers the 400 itself.
+//
+// Absent means an unconditional write, as it always did. Otherwise
+// if_version must be exactly one top-level member holding a non-empty JSON
+// string. null, an empty or blank string, any other JSON type, and a
+// member that appears more than once are refused: decoded into a struct,
+// null reads as absent and a repeated member keeps only its last value, so
+// either could turn a conditional write into an unconditional one. The
+// member is matched as encoding/json matches names, ignoring case, so
+// "IF_VERSION" is the precondition too and never an ignored field.
+//
+// The If-Match header is not a synonym (it was until round 2): a request
+// carrying one is refused, so a client that relied on it learns rather
+// than writing unconditionally. All of this runs before any store read.
+func configIfVersion(w http.ResponseWriter, r *http.Request, raw []byte) (string, bool) {
+	if len(r.Header.Values("If-Match")) > 0 {
+		jsonError(w, http.StatusBadRequest, configCopyIfMatch)
+		return "", false
+	}
+	version, refusal := configIfVersionMember(raw)
+	if refusal != "" {
+		jsonError(w, http.StatusBadRequest, refusal)
+		return "", false
+	}
+	return version, true
+}
+
+// configIfVersionMember is the version the body's if_version member names,
+// "" when there is no such member, or the refusal for any other shape.
+func configIfVersionMember(raw []byte) (version, refusal string) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return "", configCopyIfVersionUnreadable
+	}
+	seen := false
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return "", configCopyIfVersionUnreadable
+		}
+		name, _ := tok.(string)
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return "", configCopyIfVersionUnreadable
+		}
+		if !strings.EqualFold(name, "if_version") {
+			continue
+		}
+		if seen {
+			return "", configCopyIfVersionTwice
+		}
+		seen = true
+		var s string
+		if len(value) == 0 || value[0] != '"' || json.Unmarshal(value, &s) != nil {
+			return "", configCopyIfVersionNotString
+		}
+		if version = strings.TrimSpace(s); version == "" {
+			return "", configCopyEmptyIfVersion
 		}
 	}
-	return removed, err
+	return version, ""
+}
+
+// The precondition's 400s.
+const (
+	configCopyEmptyIfVersion      = "if_version is empty. send the version to write against, or leave the field out"
+	configCopyIfVersionNotString  = "if_version must be a version string. send the version to write against, or leave the field out"
+	configCopyIfVersionTwice      = "if_version is in the body more than once. send it once"
+	configCopyIfVersionUnreadable = "if_version could not be read from the body. send the body as one JSON object"
+	configCopyIfMatch             = "this request takes if_version in the body, not an If-Match header"
+	configCopyTrailingBody        = "the body must be one JSON object with nothing after it"
+)
+
+// configSetAndUnset is the first of keys (sorted) that unsets also names,
+// "" when none: a request with several such names always refuses on the
+// same one.
+func configSetAndUnset(keys, unsets []string) string {
+	unset := make(map[string]bool, len(unsets))
+	for _, k := range unsets {
+		unset[k] = true
+	}
+	for _, k := range keys {
+		if unset[k] {
+			return k
+		}
+	}
+	return ""
+}
+
+// configDefaultVersion is the default bundle's version, for a receipt's
+// others. A failure is logged and handed back; the caller marks the pair
+// unavailable.
+func (s *Server) configDefaultVersion(ctx context.Context, acct, app string) (string, error) {
+	l, err := appconfig.LoadLayer(ctx, s.cfg.Releases, appconfig.Key(acct, app), app)
+	if err != nil {
+		log.Printf("console: api config apply %s/%s: default version: %v", acct, app, err)
+		return "", err
+	}
+	return l.Version, nil
+}
+
+// configVersionPair is a receipt's pair for another layer, from the two
+// reads either side of the write. A read that failed leaves its half out
+// and marks the pair unavailable, so "could not compare" never reads as
+// "compared, and nothing moved".
+func configVersionPair(before string, beforeErr error, after string, afterErr error) apiConfigVersionPair {
+	var p apiConfigVersionPair
+	if beforeErr == nil {
+		p.Before = before
+	}
+	if afterErr == nil {
+		p.After = after
+	}
+	p.Unavailable = beforeErr != nil || afterErr != nil
+	return p
+}
+
+// configReceiptReread is rc with its version_after and changed taken from a
+// fresh read of the bundle, for a request that wrote it again after the
+// set/unset write. It answers nil, and the request answers with no receipt
+// (as an older console's does), when that read fails, or when, for a team,
+// the bundle read is no longer its scope's: a version the request cannot
+// vouch for, or one that is another scope's, is not reported.
+func (s *Server) configReceiptReread(ctx context.Context, acct, app, envName string, tv *teamView, rc *apiConfigReceipt) *apiConfigReceipt {
+	l, err := appconfig.LoadLayer(ctx, s.cfg.Releases, appconfig.BundleKey(acct, app, envName), app)
+	if err != nil {
+		log.Printf("console: api config apply %s/%s (%s): receipt version: %v", acct, app, configBundleName(envName), err)
+		return nil
+	}
+	if tv != nil && (!l.Found || l.Manifest.OwnerScope != tv.scope) {
+		return nil
+	}
+	rc.VersionAfter = l.Version
+	rc.Changed = rc.VersionBefore != l.Version
+	return rc
+}
+
+// configPreconditionFailed answers a conditional write refused because the
+// bundle was not at the caller's version, at read or by the write. The
+// answer names the version now stored, read once more, so the caller can
+// re-read and decide without a second round trip to learn it. A team hears
+// it only for a bundle its scope still owns (or one still absent, which it
+// could create): the bundle can change hands between the refused write and
+// this read, and another scope's version is not this caller's to see. If
+// the read fails the 412 still stands, without a version: nothing was
+// written either way.
+func (s *Server) configPreconditionFailed(w http.ResponseWriter, r *http.Request, ctx context.Context, what, acct, app, envName string, tv *teamView, err error) {
+	log.Printf("console: %s: %v", what, err)
+	out := map[string]any{"error": "the bundle is not at the version you sent, so nothing was written. read it again before you retry"}
+	l, rerr := appconfig.LoadLayer(ctx, s.cfg.Releases, appconfig.BundleKey(acct, app, envName), app)
+	switch {
+	case rerr != nil:
+		log.Printf("console: %s: current version: %v", what, rerr)
+	case tv != nil && l.Found && l.Manifest.OwnerScope != tv.scope:
+		http.NotFound(w, r)
+		return
+	default:
+		out["version"] = l.Version
+	}
+	writeJSON(w, http.StatusPreconditionFailed, out)
+}
+
+// apiConfigReceipt is the wire shape of one write's receipt (§4.6). Names
+// and digests only: a secret's envelope has no field here, as on the GET.
+type apiConfigReceipt struct {
+	Bundle        string            `json:"bundle"`
+	VersionBefore string            `json:"version_before"`
+	VersionAfter  string            `json:"version_after"`
+	Changed       bool              `json:"changed"`
+	Set           []string          `json:"set"`
+	Unset         []string          `json:"unset"`
+	UnsetAbsent   []string          `json:"unset_absent"`
+	Digests       map[string]string `json:"digests"`
+	// Others names other layers' versions either side of the write, keyed
+	// by bundle: today only the default, for a named environment that folds
+	// it in.
+	Others map[string]apiConfigVersionPair `json:"others,omitempty"`
+}
+
+// apiConfigVersionPair is another layer's version either side of a write.
+// Unavailable marks a pair where a read failed: the half that was read is
+// kept and the other left out.
+type apiConfigVersionPair struct {
+	Before      string `json:"before,omitempty"`
+	After       string `json:"after,omitempty"`
+	Unavailable bool   `json:"unavailable,omitempty"`
+}
+
+// configReceiptWire copies a Receipt onto the wire field by field, so a
+// field added to appconfig.Receipt reaches callers only when chosen here
+// (Owned, for one, is the door's to act on, not to report).
+func configReceiptWire(bundle string, rc appconfig.Receipt) *apiConfigReceipt {
+	return &apiConfigReceipt{
+		Bundle:        bundle,
+		VersionBefore: rc.VersionBefore,
+		VersionAfter:  rc.VersionAfter,
+		Changed:       rc.Changed,
+		Set:           rc.Set,
+		Unset:         rc.Unset,
+		UnsetAbsent:   rc.UnsetAbsent,
+		Digests:       rc.Digests,
+	}
 }

@@ -873,6 +873,11 @@ var routeDecls = []routeDecl{
 	{Pattern: "GET /api/cli/apps/{account}/{app}/config", Kind: kindCLIScoped, Allow: svcrole.Allow(svcrole.Operate), Target: scopeEnvironmentQuery, Handler: (*Server).handleAPIConfigGet},
 	{Pattern: "PUT /api/cli/apps/{account}/{app}/config", Kind: kindCLIScoped, Allow: svcrole.Allow(svcrole.Operate), Target: scopeEnvironmentBody, Handler: (*Server).handleAPIConfigPut},
 	{Pattern: "POST /api/cli/apps/{account}/{app}/config/sync", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Operate), Handler: (*Server).handleAPIConfigSync},
+	// The effective view of one route (apiconfigeffective.go, #522): which
+	// layer each key comes from. A plain CLI door, not a scoped one, so a
+	// team credential is refused here as on sync: a team never sees the
+	// default bundle or an overlay, not even their versions.
+	{Pattern: "GET /api/cli/apps/{account}/{app}/config/effective", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Operate), Handler: (*Server).handleAPIConfigEffective},
 	// The routes read (apiroutes.go, issue #64) — the member-only door onto
 	// this box's registry rows for one app, so a route's environment
 	// binding can be read back without a box shell.

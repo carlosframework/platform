@@ -97,59 +97,87 @@ func EnvironmentOwners(ctx context.Context, s release.Store, acct, app string) (
 // rules (no record references the name, under the app's record lock) run
 // before this; this function cannot see records.
 func claimRawApplyEnvironmentOwned(ctx context.Context, s release.Store, acct, app, envName, scope string, sets map[string]Var, unsets []string) (int, error) {
+	r, err := applyEnvironmentOwned(ctx, s, acct, app, envName, scope, "", sets, unsets)
+	return len(r.Unset), err
+}
+
+// ApplyEnvironmentOwnedIf is ApplyEnvironmentOwned conditional on the
+// bundle's version (config receipts spec §4.5), answering with a Receipt.
+// ifVersion "" is the unconditional write ApplyEnvironmentOwned makes.
+// Otherwise the ownership check comes first, so a scope that does not own
+// the bundle hears ErrNotOwnedBy and learns nothing of its version; then a
+// version other than the one read is ErrVersionMismatch, as is a write that
+// loses a race to another writer. Nothing is written on any refusal.
+//
+// ifVersion "none" is refused outright (ErrConditionalCreateOwned), before
+// anything is read, so the answer says nothing about whether the bundle
+// exists: creating an owned environment is followed by minting its platform
+// credentials in further writes, which one precondition cannot cover.
+func claimRawApplyEnvironmentOwnedIf(ctx context.Context, s release.Store, acct, app, envName, scope, ifVersion string, sets map[string]Var, unsets []string) (Receipt, error) {
+	return applyEnvironmentOwned(ctx, s, acct, app, envName, scope, ifVersion, sets, unsets)
+}
+
+// applyEnvironmentOwned is the owned write both doors share: expect "" for
+// the unconditional one, a version for the conditional one. The ownership
+// check, the version compare, the mutation and the receipt all come from
+// the one read whose etag guards the write.
+func applyEnvironmentOwned(ctx context.Context, s release.Store, acct, app, envName, scope, expect string, sets map[string]Var, unsets []string) (Receipt, error) {
 	if !release.ValidAccount(acct) {
-		return 0, fmt.Errorf("config: invalid account %q", acct)
+		return Receipt{}, fmt.Errorf("config: invalid account %q", acct)
 	}
 	if !release.ValidApp(app) {
-		return 0, fmt.Errorf("config: invalid app %q", app)
+		return Receipt{}, fmt.Errorf("config: invalid app %q", app)
 	}
 	if !ValidEnvironmentName(envName) {
-		return 0, fmt.Errorf("config: invalid environment name %q", envName)
+		return Receipt{}, fmt.Errorf("config: invalid environment name %q", envName)
 	}
 	if scope == "" {
-		return 0, errors.New("config: an owned write needs a scope")
+		return Receipt{}, errors.New("config: an owned write needs a scope")
 	}
 	for k, v := range sets {
 		if !ValidVarName(k) {
-			return 0, fmt.Errorf("config: invalid var name %q", k)
+			return Receipt{}, fmt.Errorf("config: invalid var name %q", k)
 		}
 		if v.Kind == "env" {
 			if err := ValidVarValue(v.Value); err != nil {
-				return 0, fmt.Errorf("config: var %s: %w", k, err)
+				return Receipt{}, fmt.Errorf("config: var %s: %w", k, err)
 			}
 		}
 	}
+	if expect == VersionNone {
+		return Receipt{}, ErrConditionalCreateOwned
+	}
 	key := EnvironmentKey(acct, app, envName)
-	m, etag, found, err := getForWriteAt(ctx, s, key, app)
+	m, etag, before, found, err := getForWriteAtVersion(ctx, s, key, app)
 	if err != nil {
-		return 0, err
+		return Receipt{}, err
 	}
 	if !found {
 		if len(sets) == 0 {
-			return 0, fmt.Errorf("config: %s has no %s bundle — nothing to unset", app, envName)
+			return Receipt{}, fmt.Errorf("config: %s has no %s bundle — nothing to unset", app, envName)
+		}
+		// A conditional write never reaches the create: "none" was refused
+		// above, so any expected version here names an object that is not
+		// there.
+		if expect != "" {
+			return Receipt{}, ErrVersionMismatch
 		}
 		m.OwnerScope = scope
 	} else if m.OwnerScope != scope {
-		return 0, ErrNotOwnedBy
+		return Receipt{}, ErrNotOwnedBy
 	}
-	if m.Vars == nil {
-		m.Vars = map[string]Var{}
+	if expect != "" && expect != before {
+		return Receipt{}, ErrVersionMismatch
 	}
-	removed := 0
-	for _, k := range unsets {
-		if _, ok := m.Vars[k]; ok {
-			removed++
-		}
-		delete(m.Vars, k)
+	r := applyToManifest(&m, sets, unsets)
+	raw, _, err := putManifestAt(ctx, s, key, app, &m, etag)
+	if err != nil {
+		return Receipt{}, conditionalPutErr(expect, err)
 	}
-	for k, v := range sets {
-		m.Vars[k] = v
-	}
-	if _, err := putManifestAt(ctx, s, key, app, &m, etag); err != nil {
-		return 0, err
-	}
+	r.VersionBefore, r.VersionAfter = before, Version(raw, true)
+	r.Changed = r.VersionBefore != r.VersionAfter
 	touchLogged(ctx, s, acct, app)
-	return removed, nil
+	return r, nil
 }
 
 // SetEnvironmentOwner marks app's envName bundle as owned by scope (adopt:
@@ -189,7 +217,7 @@ func claimRawSetEnvironmentOwner(ctx context.Context, s release.Store, acct, app
 	if m.Vars == nil {
 		m.Vars = map[string]Var{}
 	}
-	if _, err := putManifestAt(ctx, s, key, app, &m, etag); err != nil {
+	if _, _, err := putManifestAt(ctx, s, key, app, &m, etag); err != nil {
 		return err
 	}
 	touchLogged(ctx, s, acct, app)
@@ -246,7 +274,7 @@ func claimRawForkEnvironment(ctx context.Context, s release.Store, acct, app, fr
 			dst.Vars[k] = v
 		}
 	}
-	_, err = putManifestAt(ctx, s, EnvironmentKey(acct, app, to), app, dst, "")
+	_, _, err = putManifestAt(ctx, s, EnvironmentKey(acct, app, to), app, dst, "")
 	if errors.Is(err, release.ErrCASConflict) {
 		return ErrEnvironmentExists
 	}
@@ -286,6 +314,13 @@ func ForkEnvironment(ctx context.Context, s release.Store, acct, app, from, to, 
 	claimResult0 = release.WithAppMutation(ctx, s, acct, app, "appconfig.ForkEnvironment", func(claimContext context.Context) error {
 		claimResult0 = claimRawForkEnvironment(claimContext, s, acct, app, from, to, scope, strip)
 		return claimResult0
+	})
+	return
+}
+func ApplyEnvironmentOwnedIf(ctx context.Context, s release.Store, acct, app, envName, scope, ifVersion string, sets map[string]Var, unsets []string) (claimResult0 Receipt, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "appconfig.ApplyEnvironmentOwnedIf", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawApplyEnvironmentOwnedIf(claimContext, s, acct, app, envName, scope, ifVersion, sets, unsets)
+		return claimResult1
 	})
 	return
 }

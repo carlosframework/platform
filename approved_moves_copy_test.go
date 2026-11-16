@@ -1403,6 +1403,9 @@ var movesScanFiles = []string{
 	"internal/host/relocationlanding.go",
 	"internal/host/relocationowners.go",
 	"internal/host/relocationwake.go",
+	// Config receipts (#522 plan 1) changed the env and secrets verbs in
+	// this file, which imports internal/moves to read moves.ConsoleKey.
+	"appconfig_cli.go",
 }
 
 // The scan's base is the main commit moves-phase1 last merged: the diff from

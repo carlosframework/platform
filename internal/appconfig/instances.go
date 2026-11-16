@@ -132,7 +132,7 @@ func claimRawApplyInstance(ctx context.Context, s release.Store, acct, app, host
 	if !ValidInstanceHost(host) {
 		return 0, "", fmt.Errorf("config: invalid instance host %q", host)
 	}
-	removed, etag, err := applyAt(ctx, s, InstanceConfigKey(acct, app, host), app, "instance "+host, sets, unsets)
+	r, etag, err := applyAt(ctx, s, InstanceConfigKey(acct, app, host), app, "instance "+host, "", sets, unsets)
 	if err != nil {
 		return 0, "", err
 	}
@@ -143,7 +143,7 @@ func claimRawApplyInstance(ctx context.Context, s release.Store, acct, app, host
 	// best-effort demotion every other write here makes: the manifest has
 	// landed, so a failed touch is logged, never returned.
 	touchLogged(ctx, s, acct, app)
-	return removed, etag, nil
+	return len(r.Unset), etag, nil
 }
 
 // DeleteInstanceConfig removes one instance's overlay outright, which

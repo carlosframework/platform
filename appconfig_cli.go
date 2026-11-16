@@ -248,9 +248,12 @@ const (
 const envUsage = `usage: carlos env <command>
 
 commands:
-  set           --app <a> [--environment <name>] KEY=value [KEY2=value2 ...]   set one or more plain config vars
-  unset         --app <a> [--environment <name>] KEY [KEY2 ...]                remove config vars
-  list          --app <a> [--environment <name>]                               list an app's config vars
+  set           --app <a> [--environment <name>] [--if-version <v>] KEY=value [KEY2=value2 ...]   set one or more plain config vars
+  unset         --app <a> [--environment <name>] [--if-version <v>] KEY [KEY2 ...]                remove config vars
+  list          --app <a> [--environment <name>] [--digests] [--json]                            list an app's config vars and the bundle's version
+  effective     --app <a> --host <h> [--json]                                                   show what one route gets from each config layer
+  digest        --kind env --value <v>                                                          print a plain var's digest for comparison
+  digest        --kind secret --envelope-file <path> [--sealed-to <fp>]                         print a secret's digest from the envelope that was sent
   environments  --app <a>                                                     list an app's named environment bundles
   exec-delivery --app <a> [--environment <name>] file|off|inherit             opt one bundle's TCP-addr exec routes into config delivery
   sync          --app <a>                                                    request immediate config convergence (issue #44)
@@ -290,6 +293,22 @@ the agent can only request that pass, not write /etc or restart units
 itself. It never restarts a box's shared edge service, only the one app's
 own delivery.
 
+every bundle has a version, which changes whenever its contents change,
+and every var has a digest, which changes whenever that var changes. list
+shows the version, and --digests adds the digests. set and unset print a
+receipt with what changed and the version after. --if-version <v> writes
+only if the bundle is still at version v ("none" if it must not exist
+yet). otherwise nothing is written, the current version is printed and
+carlos exits with code 4. --if-version needs a console
+
+effective shows, for one route, each key, the layer it comes from (default,
+environment or overlay) and the lower layers it hides. it works through a
+console only.
+
+digest computes a digest locally. for a secret, pass the envelope that was
+sent and, with --sealed-to, the fingerprint of the key it was sealed to.
+both are part of the stored var, and secrets set fills in sealed_to
+
 adopt, release and fork are an account owner's acts, through a logged-in
 console only: an environment a team scope owns is standalone (it never
 inherits the default bundle) and receives platform credentials minted for
@@ -315,6 +334,8 @@ func envCommand() *clireg.Node {
 			raw("set", cust, runEnvSet),
 			raw("unset", cust, runEnvUnset),
 			raw("list", cust, runEnvList),
+			raw("effective", cust, runEnvEffective),
+			raw("digest", cust, runEnvDigest),
 			raw("environments", cust, runEnvEnvironments),
 			raw("exec-delivery", cust, runEnvExecDelivery),
 			raw("sync", cust, runEnvSync),
@@ -362,16 +383,139 @@ func checkEnvironmentFlag(environment string) {
 	}
 }
 
-// loadBundle fetches the manifest a `list` command shows: the default
+// loadBundleLayer fetches the bundle a `list` command shows: the default
 // bundle when environment=="", or the named environment's own bundle
 // otherwise — never merged. LoadMerged is what a bound route actually gets
 // at materialization time; `list` shows exactly one bundle, matching what
-// `set`/`unset` write to for the same --environment value.
-func loadBundle(ctx context.Context, s release.Store, acct, app, environment string) (*appconfig.Manifest, error) {
-	if environment == "" {
-		return appconfig.Get(ctx, s, acct, app)
+// `set`/`unset` write to for the same --environment value. One read gives
+// both the manifest and its version, so the version printed is the version
+// of exactly the vars printed.
+func loadBundleLayer(ctx context.Context, s release.Store, acct, app, environment string) (appconfig.Layer, error) {
+	if !release.ValidAccount(acct) {
+		return appconfig.Layer{}, fmt.Errorf("config: invalid account %q", acct)
 	}
-	return appconfig.LoadEnvironment(ctx, s, acct, app, environment)
+	if !release.ValidApp(app) {
+		return appconfig.Layer{}, fmt.Errorf("config: invalid app %q", app)
+	}
+	if environment != "" && !appconfig.ValidEnvironmentName(environment) {
+		return appconfig.Layer{}, fmt.Errorf("config: invalid environment name %q", environment)
+	}
+	return appconfig.LoadLayer(ctx, s, appconfig.BundleKey(acct, app, environment), app)
+}
+
+// exitVersionMismatch is the process exit code when a set or unset is
+// refused because the bundle is not at --if-version. A code of its own so a
+// script can tell "re-read and decide" from every other failure, which
+// exits 1.
+const exitVersionMismatch = 4
+
+// exitCodeFor maps a config write's error to the process exit code.
+func exitCodeFor(err error) int {
+	var vm *apiVersionMismatch
+	if errors.As(err, &vm) {
+		return exitVersionMismatch
+	}
+	return 1
+}
+
+// fatalConfigWrite is log.Fatal for a config write's error, with the exit
+// code exitCodeFor picks.
+func fatalConfigWrite(err error) {
+	log.Print(err)
+	os.Exit(exitCodeFor(err))
+}
+
+// ifVersionFlag registers --if-version on the four writing verbs.
+func ifVersionFlag(fs *flag.FlagSet) *string {
+	return fs.String("if-version", "", `write only if the bundle is at this version ("none": only if it does not exist yet). needs a console`)
+}
+
+// checkIfVersionGiven refuses an --if-version that was passed but names no
+// version, as in --if-version "$V" with V unset. Read as absent it would turn
+// a conditional write into an unconditional one, which is the one thing the
+// flag exists to prevent. Called before anything is read or written.
+func checkIfVersionGiven(fs *flag.FlagSet, ifVersion *string) {
+	if err := ifVersionGiven(fs, ifVersion); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// ifVersionGiven is checkIfVersionGiven without the exit, and trims the
+// version it keeps.
+func ifVersionGiven(fs *flag.FlagSet, ifVersion *string) error {
+	given := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "if-version" {
+			given = true
+		}
+	})
+	*ifVersion = strings.TrimSpace(*ifVersion)
+	if given && *ifVersion == "" {
+		return errors.New(ifVersionCopyEmpty)
+	}
+	return nil
+}
+
+// checkIfVersionDirect refuses --if-version in direct bucket mode. The
+// guarantee rests on the store refusing a write whose etag moved, whoever
+// wrote in between, and a directory store only checks that inside one
+// process (#522 §4.5); a console's store does it for every writer.
+func checkIfVersionDirect(ifVersion string) error {
+	if ifVersion == "" {
+		return nil
+	}
+	return errors.New(ifVersionCopyDirect)
+}
+
+// The receipt and version lines, one block so they read as one voice.
+const (
+	ifVersionCopyDirect   = "--if-version works through a console only, so nothing was written. unset CARLOS_DEPLOYMENT_BUCKET and CARLOS_DEPLOYMENT_DIR and run carlos auth login"
+	receiptCopySet        = "set: %s"
+	receiptCopyUnset      = "removed: %s"
+	receiptCopyAbsent     = "not there: %s"
+	receiptCopyVersion    = "version %s, was %s"
+	receiptCopyUnchanged  = "nothing changed. the bundle is still at version %s"
+	receiptCopyOtherMoved = "the default bundle changed while this was written. it is now at version %s, was %s"
+	receiptCopyOtherGone  = "the default bundle could not be read before or after this write, so it is not known whether it changed"
+	ifVersionCopyEmpty    = "--if-version is empty, so nothing was written. pass the version to write against, or omit the flag"
+	effectiveCopyDirect   = "carlos env effective works through a console only. unset CARLOS_DEPLOYMENT_BUCKET and CARLOS_DEPLOYMENT_DIR and run carlos auth login"
+)
+
+// printReceipt writes what a set or unset did, from the console's receipt:
+// the exact names, and the version after (or that nothing changed). A nil
+// receipt, from an older console, prints nothing: silence makes no claim,
+// where a guess from the arguments would.
+func printReceipt(w io.Writer, rc *apiConfigReceipt) {
+	if rc == nil {
+		return
+	}
+	c := colorFor(w)
+	for _, l := range []struct {
+		format string
+		names  []string
+	}{{receiptCopySet, rc.Set}, {receiptCopyUnset, rc.Unset}, {receiptCopyAbsent, rc.UnsetAbsent}} {
+		if len(l.names) > 0 {
+			fmt.Fprintf(w, "  %s\n", fmt.Sprintf(l.format, strings.Join(l.names, ", ")))
+		}
+	}
+	if rc.Changed {
+		fmt.Fprintf(w, "  %s\n", c.muted(fmt.Sprintf(receiptCopyVersion, rc.VersionAfter, rc.VersionBefore)))
+	} else {
+		fmt.Fprintf(w, "  %s\n", fmt.Sprintf(receiptCopyUnchanged, rc.VersionAfter))
+	}
+	// The two layers share no transaction, so the console can only report
+	// that the default moved during the write; what that means is the
+	// caller's call, and the line says no more than the receipt does. A
+	// pair the console could not complete says so: silence there would read
+	// as "the default did not move".
+	p, ok := rc.Others["default"]
+	switch {
+	case !ok:
+	case p.Unavailable:
+		fmt.Fprintf(w, "%s %s\n", c.warn("note:"), receiptCopyOtherGone)
+	case p.Before != p.After:
+		fmt.Fprintf(w, "%s %s\n", c.warn("note:"), fmt.Sprintf(receiptCopyOtherMoved, p.After, p.Before))
+	}
 }
 
 // saveEnvVars writes plain config vars to the default bundle when
@@ -544,11 +688,13 @@ func runEnvSet(args []string) {
 	messageFlags := addMutationMessageFlags(fs)
 	app := appFlag(fs, "")
 	environment := environmentFlag(fs, "named environment bundle to set in (omit for the default bundle)")
+	ifVersion := ifVersionFlag(fs)
 	acctRaw, acctIDRaw, regPath, acctOf := accountFlagsWithRegistry(fs)
 	consoleFlag := consoleOption(fs, "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos env set --app <a> [--environment <name>] [--console <origin>] KEY=value [KEY2=value2 ...]"
+	checkIfVersionGiven(fs, ifVersion)
+	usage := "usage: carlos env set --app <a> [--environment <name>] [--if-version <v>] [--console <origin>] KEY=value [KEY2=value2 ...]"
 	checkEnvironmentFlag(*environment)
 	kv, err := parseKV(fs.Args())
 	if err != nil {
@@ -572,17 +718,21 @@ func runEnvSet(args []string) {
 			log.Fatalf("env set: %v", merr)
 		}
 		res, err := sess.configApply(context.Background(), acct, app2,
-			apiConfigApply{Environment: *environment, Set: set, Message: message})
+			apiConfigApply{Environment: *environment, Set: set, Message: message, IfVersion: *ifVersion})
 		if err != nil {
-			log.Fatal(err)
+			fatalConfigWrite(err)
 		}
 		fmt.Printf("%s %d env var(s) for %s (%s)\n", colorFor(os.Stdout).ok("set"), len(kv), app2, bundleLabel(*environment))
+		printReceipt(os.Stdout, res.Receipt)
 		printRestartNotice(os.Stdout, app2, restartFromAPI(res.Restart))
 		return
 	}
 
 	if *app == "" {
 		log.Fatal(usage)
+	}
+	if err := checkIfVersionDirect(*ifVersion); err != nil {
+		log.Fatal(err)
 	}
 	store := openStore()
 	if err := saveEnvVars(context.Background(), store, acctOf(), *app, *environment, kv); err != nil {
@@ -610,11 +760,13 @@ func runEnvUnset(args []string) {
 	messageFlags := addMutationMessageFlags(fs)
 	app := appFlag(fs, "")
 	environment := environmentFlag(fs, "named environment bundle to remove from (omit for the default bundle)")
+	ifVersion := ifVersionFlag(fs)
 	acctRaw, acctIDRaw, regPath, acctOf := accountFlagsWithRegistry(fs)
 	consoleFlag := consoleOption(fs, "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos env unset --app <a> [--environment <name>] [--console <origin>] KEY [KEY2 ...]"
+	checkIfVersionGiven(fs, ifVersion)
+	usage := "usage: carlos env unset --app <a> [--environment <name>] [--if-version <v>] [--console <origin>] KEY [KEY2 ...]"
 	if fs.NArg() == 0 {
 		log.Fatal(usage)
 	}
@@ -633,17 +785,21 @@ func runEnvUnset(args []string) {
 			log.Fatalf("env unset: %v", merr)
 		}
 		res, err := sess.configApply(context.Background(), acct, app2,
-			apiConfigApply{Environment: *environment, Unset: fs.Args(), Message: message})
+			apiConfigApply{Environment: *environment, Unset: fs.Args(), Message: message, IfVersion: *ifVersion})
 		if err != nil {
-			log.Fatal(err)
+			fatalConfigWrite(err)
 		}
 		fmt.Printf("%s %d of %d var(s) for %s (%s)\n", colorFor(os.Stdout).ok("unset"), res.Removed, fs.NArg(), app2, bundleLabel(*environment))
+		printReceipt(os.Stdout, res.Receipt)
 		printRestartNotice(os.Stdout, app2, restartFromAPI(res.Restart))
 		return
 	}
 
 	if *app == "" {
 		log.Fatal(usage)
+	}
+	if err := checkIfVersionDirect(*ifVersion); err != nil {
+		log.Fatal(err)
 	}
 	store := openStore()
 	removed, err := unsetVars(context.Background(), store, acctOf(), *app, *environment, fs.Args())
@@ -663,86 +819,160 @@ func runEnvList(args []string) {
 	fs := flag.NewFlagSet("env list", flag.ExitOnError)
 	app := appFlag(fs, "")
 	environment := environmentFlag(fs, "named environment bundle to list (omit for the default bundle)")
+	digests := fs.Bool("digests", false, "add each var's digest")
+	asJSON := fs.Bool("json", false, "print the bundle as JSON, including its version and every digest")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := consoleOption(fs, "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos env list --app <a> [--environment <name>] [--console <origin>]"
+	usage := "usage: carlos env list --app <a> [--environment <name>] [--digests] [--json] [--console <origin>]"
 	checkEnvironmentFlag(*environment)
+	// --json is the whole bundle, secrets included as digests: one read a
+	// script can take its baseline from. The table stays plain vars only.
+	kind := "env"
+	if *asJSON {
+		kind = ""
+	}
+	l := loadListing(*app, *environment, acctRaw, acctIDRaw, acctOf, *consoleFlag, usage, kind, !*asJSON)
+	if *asJSON {
+		printListingJSON(os.Stdout, l)
+		return
+	}
+	printEnvList(os.Stdout, l, *digests)
+}
 
-	sess, err := resolveMode(*consoleFlag)
+// bundleListing is one bundle as `env list` and `secrets list` show it,
+// the same whichever mode fetched it, and the shape of their --json.
+// Version is "" from a console that predates #522, and the header then
+// reads as it always did.
+type bundleListing struct {
+	App          string      `json:"app"`
+	Bundle       string      `json:"bundle"`
+	Version      string      `json:"version"`
+	ExecDelivery string      `json:"exec_delivery,omitempty"`
+	Vars         []listedVar `json:"vars"`
+}
+
+// listedVar is one row. Value is a pointer so a secret row has no value
+// field at all, while a plain var's empty value still shows as "".
+type listedVar struct {
+	Key    string  `json:"key"`
+	Kind   string  `json:"kind"`
+	Value  *string `json:"value,omitempty"`
+	Digest string  `json:"digest"`
+}
+
+// loadListing fetches one bundle's vars of one kind, through the console
+// or straight from the bucket, sorted by key. kind "" keeps every var, of
+// every kind: that is `env list --json`, the one read a script can take a
+// whole bundle from, plain vars and secrets under one version (round 1,
+// P2-5), where two listings could describe two different bundles. A secret
+// row still carries no value and no envelope (listedVarOf). printUsing is
+// skipped for --json, whose stdout must be one JSON document. exec_delivery
+// belongs to the env listing only, as it always has.
+func loadListing(app, environment string, acctRaw, acctIDRaw *string, acctOf func() string, consoleFlag, usage, kind string, announce bool) bundleListing {
+	sess, err := resolveMode(consoleFlag)
 	if err != nil {
 		log.Fatal(err)
 	}
+	var l bundleListing
 	if sess != nil {
-		printUsing(os.Stdout, sess)
+		if announce {
+			printUsing(os.Stdout, sess)
+		}
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
-		app2 := resolvedApp(sess, acct, *app, usage)
-		cfg, err := sess.configGet(context.Background(), acct, app2, *environment)
+		app2 := resolvedApp(sess, acct, app, usage)
+		cfg, err := sess.configGet(context.Background(), acct, app2, environment)
 		if err != nil {
 			log.Fatal(err)
 		}
-		printEnvList(app2, *environment, cfg.ExecDelivery, envVarsFromAPI(cfg.Vars))
-		return
-	}
-
-	if *app == "" {
-		log.Fatal(usage)
-	}
-	m, err := loadBundle(context.Background(), openStore(), acctOf(), *app, *environment)
-	if err != nil {
-		log.Fatal(err)
-	}
-	envVars := map[string]string{}
-	for k, v := range m.Vars {
-		if v.Kind == "env" {
-			envVars[k] = v.Value
+		l = bundleListing{App: app2, Version: cfg.Version, ExecDelivery: cfg.ExecDelivery}
+		for _, v := range cfg.Vars {
+			if kind == "" || v.Kind == kind {
+				l.Vars = append(l.Vars, listedVarOf(v.Key, v.Kind, v.Value, v.Digest))
+			}
+		}
+	} else {
+		if app == "" {
+			log.Fatal(usage)
+		}
+		layer, err := loadBundleLayer(context.Background(), openStore(), acctOf(), app, environment)
+		if err != nil {
+			log.Fatal(err)
+		}
+		l = bundleListing{App: app, Version: layer.Version, ExecDelivery: layer.Manifest.ExecDelivery}
+		for k, v := range layer.Manifest.Vars {
+			if kind == "" || v.Kind == kind {
+				l.Vars = append(l.Vars, listedVarOf(k, v.Kind, v.Value, appconfig.Digest(v)))
+			}
 		}
 	}
-	printEnvList(*app, *environment, m.ExecDelivery, envVars)
+	l.Bundle = bundleLabel(environment)
+	if kind == "secret" {
+		l.ExecDelivery = ""
+	}
+	if l.Vars == nil {
+		l.Vars = []listedVar{}
+	}
+	sort.Slice(l.Vars, func(i, j int) bool { return l.Vars[i].Key < l.Vars[j].Key })
+	return l
 }
 
-// envVarsFromAPI narrows an apiConfig's Vars to the kind=="env" rows, keyed
-// by name — configGet's response shape for the API branch of runEnvList,
-// matching the direct branch's own map[key]value shape so printEnvList
-// prints identically regardless of mode.
-func envVarsFromAPI(vars []apiConfigVar) map[string]string {
-	out := map[string]string{}
-	for _, v := range vars {
-		if v.Kind == "env" {
-			out[v.Key] = v.Value
-		}
+func listedVarOf(key, kind, value, digest string) listedVar {
+	r := listedVar{Key: key, Kind: kind, Digest: digest}
+	if kind == "env" {
+		r.Value = &value
 	}
-	return out
+	return r
+}
+
+// listHeader is the line above a listing. The version sits in it (spec
+// §4.9) so a copy of the listing always says which state it shows.
+func listHeader(l bundleListing) string {
+	if l.Version == "" {
+		return fmt.Sprintf("%s (%s):", l.App, l.Bundle)
+	}
+	return fmt.Sprintf("%s (%s, version %s):", l.App, l.Bundle, l.Version)
+}
+
+func printListingJSON(w io.Writer, l bundleListing) {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(l); err != nil {
+		log.Fatal(err)
+	}
 }
 
 // printEnvList renders `env list`'s output — header line, an exec-delivery
 // line when the listed bundle sets one (see appconfig.Manifest.ExecDelivery),
-// then a sorted KEY/VALUE tabwriter —
+// then a sorted KEY/VALUE table, with a DIGEST column for --digests —
 // byte-identical between the direct and API branches of runEnvList, which
-// differ only in HOW they fetch execDelivery/vars.
-func printEnvList(app, environment, execDelivery string, vars map[string]string) {
-	fmt.Printf("%s\n", colorFor(os.Stdout).head(fmt.Sprintf("%s (%s):", app, bundleLabel(environment))))
+// differ only in HOW they fetch the listing.
+func printEnvList(w io.Writer, l bundleListing, digests bool) {
+	fmt.Fprintf(w, "%s\n", colorFor(w).head(listHeader(l)))
 	// exec_delivery is printed for whichever bundle is being listed — since
 	// issue #195 it can be set in a named one, where it means "routes bound
 	// to this environment get files". A bundle SILENT on it prints nothing
 	// rather than the value it inherits: the listing shows what this bundle
 	// holds, and rendering an inherited value would make the bundle look
 	// like it states something it does not.
-	if execDelivery != "" {
-		fmt.Printf("exec-delivery: %s\n", execDelivery)
+	if l.ExecDelivery != "" {
+		fmt.Fprintf(w, "exec-delivery: %s\n", l.ExecDelivery)
 	}
-	var keys []string
-	for k := range vars {
-		keys = append(keys, k)
+	t := newTable(w)
+	if digests {
+		fmt.Fprintln(t, "KEY\tVALUE\tDIGEST")
+	} else {
+		fmt.Fprintln(t, "KEY\tVALUE")
 	}
-	sort.Strings(keys)
-	w := newTable(os.Stdout)
-	fmt.Fprintln(w, "KEY\tVALUE")
-	for _, k := range keys {
-		fmt.Fprintf(w, "%s\t%s\n", k, vars[k])
+	for _, v := range l.Vars {
+		if digests {
+			fmt.Fprintf(t, "%s\t%s\t%s\n", v.Key, *v.Value, v.Digest)
+		} else {
+			fmt.Fprintf(t, "%s\t%s\n", v.Key, *v.Value)
+		}
 	}
-	w.Flush()
+	t.Flush()
 }
 
 // runEnvExecDelivery is `carlos env exec-delivery` — issue #18's opt-in
@@ -964,10 +1194,10 @@ func runEnvSync(args []string) {
 const secretsUsage = `usage: carlos secrets <command>
 
 commands:
-  set    --app <a> [--environment <name>] KEY=value [KEY2=value2 ...]   seal and set one or more secrets
-         --app <a> [--environment <name>] KEY -                         the same, reading KEY's value from stdin
-  unset  --app <a> [--environment <name>] KEY [KEY2 ...]                remove secrets
-  list   --app <a> [--environment <name>]                               list a secret's key names only — never values
+  set    --app <a> [--environment <name>] [--if-version <v>] KEY=value [KEY2=value2 ...]   seal and set one or more secrets
+         --app <a> [--environment <name>] [--if-version <v>] KEY -                         the same, reading KEY's value from stdin
+  unset  --app <a> [--environment <name>] [--if-version <v>] KEY [KEY2 ...]                remove secrets
+  list   --app <a> [--environment <name>] [--digests] [--json]                            list a secret's key names only — never values
   genkey                                                              mint a CARLOS_SECRETS_KEY/PUBKEY pair
   fingerprint [--file <path>]   print the fingerprint of the key in a host.env, never the key
 
@@ -985,6 +1215,11 @@ it's set in this terminal's own environment, otherwise the console's own
 served public key (Config.SecretsPub) if it has one — CARLOS_SECRETS_KEY
 (the PRIVATE half) never leaves the box holding it either way.
 genkey and fingerprint are always local, in both modes.
+
+versions, digests and --if-version work as for "carlos env". a secret's
+digest is computed from its sealed envelope, so it reveals nothing about the
+value and changes every time the secret is set, even to the same value
+
 for an app placed on a fleet the console serves the fleet's own key, so leave
 CARLOS_SECRETS_PUBKEY unset. register that key with "carlos fleets secrets-key".
 `
@@ -1115,12 +1350,14 @@ func runSecretsSet(args []string) {
 	fs := flag.NewFlagSet("secrets set", flag.ExitOnError)
 	app := appFlag(fs, "")
 	environment := environmentFlag(fs, "named environment bundle to set in (omit for the default bundle)")
+	ifVersion := ifVersionFlag(fs)
 	acctRaw, acctIDRaw, regPath, acctOf := accountFlagsWithRegistry(fs)
 	consoleFlag := consoleOption(fs, "console origin to work through (API mode only; default: the only logged-in one)")
 	literal := fs.Bool("literal", false, "store a value that starts with its own key and = as it is")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos secrets set --app <a> [--environment <name>] [--console <origin>] [--literal] KEY=value [KEY2=value2 ...] [KEY -]"
+	checkIfVersionGiven(fs, ifVersion)
+	usage := "usage: carlos secrets set --app <a> [--environment <name>] [--if-version <v>] [--console <origin>] [--literal] KEY=value [KEY2=value2 ...] [KEY -]"
 	checkEnvironmentFlag(*environment)
 	kv, err := parseSecretsArgs(fs.Args(), secretsStdin, !*literal)
 	if err != nil {
@@ -1184,17 +1421,21 @@ func runSecretsSet(args []string) {
 			set[k] = appconfig.Var{Kind: "secret", Envelope: env, SealedTo: sealedTo}
 		}
 		res, err := sess.configApply(context.Background(), acct, app2,
-			apiConfigApply{Environment: *environment, Set: set})
+			apiConfigApply{Environment: *environment, Set: set, IfVersion: *ifVersion})
 		if err != nil {
-			log.Fatal(err)
+			fatalConfigWrite(err)
 		}
 		fmt.Printf("%s %d secret(s) for %s (%s)\n", colorFor(os.Stdout).ok("set"), len(kv), app2, bundleLabel(*environment))
+		printReceipt(os.Stdout, res.Receipt)
 		printRestartNotice(os.Stdout, app2, restartFromAPI(res.Restart))
 		return
 	}
 
 	if *app == "" {
 		log.Fatal(usage)
+	}
+	if err := checkIfVersionDirect(*ifVersion); err != nil {
+		log.Fatal(err)
 	}
 	pub := secretsPubKey()
 	acct := acctOf()
@@ -1317,11 +1558,13 @@ func runSecretsUnset(args []string) {
 	fs := flag.NewFlagSet("secrets unset", flag.ExitOnError)
 	app := appFlag(fs, "")
 	environment := environmentFlag(fs, "named environment bundle to remove from (omit for the default bundle)")
+	ifVersion := ifVersionFlag(fs)
 	acctRaw, acctIDRaw, regPath, acctOf := accountFlagsWithRegistry(fs)
 	consoleFlag := consoleOption(fs, "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos secrets unset --app <a> [--environment <name>] [--console <origin>] KEY [KEY2 ...]"
+	checkIfVersionGiven(fs, ifVersion)
+	usage := "usage: carlos secrets unset --app <a> [--environment <name>] [--if-version <v>] [--console <origin>] KEY [KEY2 ...]"
 	if fs.NArg() == 0 {
 		log.Fatal(usage)
 	}
@@ -1336,17 +1579,21 @@ func runSecretsUnset(args []string) {
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		app2 := resolvedApp(sess, acct, *app, usage)
 		res, err := sess.configApply(context.Background(), acct, app2,
-			apiConfigApply{Environment: *environment, Unset: fs.Args()})
+			apiConfigApply{Environment: *environment, Unset: fs.Args(), IfVersion: *ifVersion})
 		if err != nil {
-			log.Fatal(err)
+			fatalConfigWrite(err)
 		}
 		fmt.Printf("%s %d of %d secret(s) for %s (%s)\n", colorFor(os.Stdout).ok("unset"), res.Removed, fs.NArg(), app2, bundleLabel(*environment))
+		printReceipt(os.Stdout, res.Receipt)
 		printRestartNotice(os.Stdout, app2, restartFromAPI(res.Restart))
 		return
 	}
 
 	if *app == "" {
 		log.Fatal(usage)
+	}
+	if err := checkIfVersionDirect(*ifVersion); err != nil {
+		log.Fatal(err)
 	}
 	store := openStore()
 	removed, err := unsetVars(context.Background(), store, acctOf(), *app, *environment, fs.Args())
@@ -1363,62 +1610,42 @@ func runSecretsUnset(args []string) {
 // printSecretsList renders `secrets list`'s output — header line, then
 // sorted key names only, never values — byte-identical between the direct
 // and API branches of runSecretsList, which differ only in HOW they fetch
-// the key set.
-func printSecretsList(app, environment string, keys []string) {
-	fmt.Printf("%s\n", colorFor(os.Stdout).head(fmt.Sprintf("%s (%s):", app, bundleLabel(environment))))
-	sort.Strings(keys)
-	for _, k := range keys {
-		fmt.Println(k)
+// the listing. --digests turns the names into a KEY/DIGEST table: a
+// secret's digest is over its envelope, so it says only "changed since".
+func printSecretsList(w io.Writer, l bundleListing, digests bool) {
+	fmt.Fprintf(w, "%s\n", colorFor(w).head(listHeader(l)))
+	if !digests {
+		for _, v := range l.Vars {
+			fmt.Fprintln(w, v.Key)
+		}
+		return
 	}
+	t := newTable(w)
+	fmt.Fprintln(t, "KEY\tDIGEST")
+	for _, v := range l.Vars {
+		fmt.Fprintf(t, "%s\t%s\n", v.Key, v.Digest)
+	}
+	t.Flush()
 }
 
 func runSecretsList(args []string) {
 	fs := flag.NewFlagSet("secrets list", flag.ExitOnError)
 	app := appFlag(fs, "")
 	environment := environmentFlag(fs, "named environment bundle to list (omit for the default bundle)")
+	digests := fs.Bool("digests", false, "add each secret's digest")
+	asJSON := fs.Bool("json", false, "print the bundle's secrets as JSON, including its version and every digest")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := consoleOption(fs, "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos secrets list --app <a> [--environment <name>] [--console <origin>]"
+	usage := "usage: carlos secrets list --app <a> [--environment <name>] [--digests] [--json] [--console <origin>]"
 	checkEnvironmentFlag(*environment)
-
-	sess, err := resolveMode(*consoleFlag)
-	if err != nil {
-		log.Fatal(err)
-	}
-	if sess != nil {
-		printUsing(os.Stdout, sess)
-		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
-		app2 := resolvedApp(sess, acct, *app, usage)
-		cfg, err := sess.configGet(context.Background(), acct, app2, *environment)
-		if err != nil {
-			log.Fatal(err)
-		}
-		var keys []string
-		for _, v := range cfg.Vars {
-			if v.Kind == "secret" {
-				keys = append(keys, v.Key)
-			}
-		}
-		printSecretsList(app2, *environment, keys)
+	l := loadListing(*app, *environment, acctRaw, acctIDRaw, acctOf, *consoleFlag, usage, "secret", !*asJSON)
+	if *asJSON {
+		printListingJSON(os.Stdout, l)
 		return
 	}
-
-	if *app == "" {
-		log.Fatal(usage)
-	}
-	m, err := loadBundle(context.Background(), openStore(), acctOf(), *app, *environment)
-	if err != nil {
-		log.Fatal(err)
-	}
-	var keys []string
-	for k, v := range m.Vars {
-		if v.Kind == "secret" {
-			keys = append(keys, k)
-		}
-	}
-	printSecretsList(*app, *environment, keys)
+	printSecretsList(os.Stdout, l, *digests)
 }
 
 func runSecretsGenkey(args []string) {
@@ -1582,4 +1809,168 @@ func requireEnvConsoleSession(verb, consoleFlag string) *apiSession {
 			"owner's console-authorized write; unset the store env and run: carlos auth login --console <url>", verb)
 	}
 	return sess
+}
+
+// runEnvEffective is `carlos env effective`: for one route, every key it
+// gets from the stored layers, which layer it comes from and which lower
+// layers it hides (#522 §4.4). Console only: the route's environment comes
+// from its instance record, which the console reads with the gate in front
+// of it. Values set on the box itself (an exec route's own <host>.env, the
+// agent's control vars) are not in the bucket and are not shown.
+func runEnvEffective(args []string) {
+	fs := flag.NewFlagSet("env effective", flag.ExitOnError)
+	app := appFlag(fs, "")
+	host := fs.String("host", "", "the route to show (one of the app's hosts)")
+	asJSON := fs.Bool("json", false, "print the console's answer as JSON")
+	acctRaw, acctIDRaw, _ := accountFlags(fs)
+	consoleFlag := consoleOption(fs, "console origin to work through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
+	fs.Parse(args)
+	usage := "usage: carlos env effective --app <a> --host <h> [--json] [--console <origin>]"
+	if *host == "" || fs.NArg() != 0 {
+		log.Fatal(usage)
+	}
+	sess, err := resolveMode(*consoleFlag)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if sess == nil {
+		log.Fatal(effectiveCopyDirect)
+	}
+	if !*asJSON {
+		printUsing(os.Stdout, sess)
+	}
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, usage)
+	e, err := sess.configEffective(context.Background(), acct, app2, *host)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(e); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	printEffective(os.Stdout, e)
+}
+
+// printEffective renders the effective view: a header naming the route and
+// its environment, each layer's version, then one row per key. A layer that
+// is no part of the merge is left out, as the console leaves it out.
+func printEffective(w io.Writer, e apiConfigEffective) {
+	c := colorFor(w)
+	env := e.Environment
+	if env == "" {
+		env = "no environment"
+	}
+	if e.Owned {
+		env += ", owned by a team"
+	}
+	fmt.Fprintf(w, "%s\n", c.head(fmt.Sprintf("%s (%s):", e.Host, env)))
+	t := newTable(w)
+	fmt.Fprintln(t, "LAYER\tVERSION")
+	for _, l := range []struct {
+		name string
+		v    *apiLayerVersion
+	}{{appconfig.FromDefault, e.Layers.Default}, {appconfig.FromEnvironment, e.Layers.Environment}, {appconfig.FromOverlay, e.Layers.Overlay}} {
+		if l.v != nil {
+			fmt.Fprintf(t, "%s\t%s\n", l.name, l.v.Version)
+		}
+	}
+	t.Flush()
+	fmt.Fprintln(w)
+	t = newTable(w)
+	fmt.Fprintln(t, "KEY\tKIND\tFROM\tHIDES\tVALUE")
+	for _, v := range e.Vars {
+		value := ""
+		if v.Value != nil {
+			value = *v.Value
+		}
+		fmt.Fprintf(t, "%s\t%s\t%s\t%s\t%s\n", v.Key, v.Kind, v.From, strings.Join(v.Shadows, ", "), value)
+	}
+	t.Flush()
+}
+
+// digestInput is `carlos env digest`'s flags, split out so the checks can be
+// tested without a process exit.
+type digestInput struct {
+	kind, value  string
+	valueSet     bool // --value given, so "" is a value rather than a missing flag
+	envelopeFile string
+	sealedTo     string
+}
+
+// The digest verb's refusals.
+const (
+	digestCopyKind          = `--kind must be "env" or "secret"`
+	digestCopyNeedValue     = "--kind env needs --value"
+	digestCopyEnvOnly       = "--envelope-file and --sealed-to are for --kind secret"
+	digestCopyNeedEnvelope  = "--kind secret needs --envelope-file"
+	digestCopySecretNoValue = "--value is for --kind env. for a secret, pass the sealed envelope with --envelope-file"
+	digestCopyEmptyEnvelope = "%s is empty. it should contain the envelope that was sent"
+)
+
+// envDigest is appconfig.Digest of the var the flags describe: exactly the
+// fields the console stores, so the answer matches the digest in a receipt
+// or a listing for the same var (#522 §4.7 step 3). The envelope file is
+// trimmed because a saved envelope usually ends in a newline that was never
+// part of it.
+func envDigest(in digestInput) (string, error) {
+	switch in.kind {
+	case "env":
+		if in.envelopeFile != "" || in.sealedTo != "" {
+			return "", errors.New(digestCopyEnvOnly)
+		}
+		if !in.valueSet {
+			return "", errors.New(digestCopyNeedValue)
+		}
+		return appconfig.Digest(appconfig.Var{Kind: "env", Value: in.value}), nil
+	case "secret":
+		if in.valueSet {
+			return "", errors.New(digestCopySecretNoValue)
+		}
+		if in.envelopeFile == "" {
+			return "", errors.New(digestCopyNeedEnvelope)
+		}
+		raw, err := os.ReadFile(in.envelopeFile)
+		if err != nil {
+			return "", err
+		}
+		envelope := strings.TrimSpace(string(raw))
+		if envelope == "" {
+			return "", fmt.Errorf(digestCopyEmptyEnvelope, in.envelopeFile)
+		}
+		return appconfig.Digest(appconfig.Var{Kind: "secret", Envelope: envelope, SealedTo: in.sealedTo}), nil
+	}
+	return "", errors.New(digestCopyKind)
+}
+
+// runEnvDigest is `carlos env digest`. Local in both modes: it reads nothing
+// but its own flags and the envelope file.
+func runEnvDigest(args []string) {
+	fs := flag.NewFlagSet("env digest", flag.ExitOnError)
+	kind := fs.String("kind", "", `"env" for a plain var, "secret" for a sealed one`)
+	value := fs.String("value", "", "the plain var's value (--kind env)")
+	envelopeFile := fs.String("envelope-file", "", "a file containing the sealed envelope that was sent (--kind secret)")
+	sealedTo := fs.String("sealed-to", "", "the fingerprint the secret was sealed to, as sent in sealed_to (--kind secret). carlos secrets set always sends one")
+	fs.Usage = flagUsage(fs, "usage: carlos env digest --kind env --value <v>\n   or: carlos env digest --kind secret --envelope-file <path> [--sealed-to <fp>]")
+	fs.Parse(args)
+	if fs.NArg() != 0 {
+		fs.Usage()
+		os.Exit(2)
+	}
+	in := digestInput{kind: *kind, value: *value, envelopeFile: *envelopeFile, sealedTo: *sealedTo}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "value" {
+			in.valueSet = true
+		}
+	})
+	d, err := envDigest(in)
+	if err != nil {
+		log.Fatalf("env digest: %v", err)
+	}
+	fmt.Println(d)
 }

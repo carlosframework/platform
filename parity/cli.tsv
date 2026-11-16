@@ -91,6 +91,8 @@ email submission off	customer	-	-	-	-	-
 email submission on	customer	-	-	-	-	-
 email test	customer	-	-	-	-	-
 env adopt	customer	-	-	-	-	-
+env digest	customer	-	-	-	-	-
+env effective	customer	-	-	-	-	-
 env environments	customer	-	-	-	-	-
 env exec-delivery	customer	-	-	-	-	-
 env fork	customer	-	-	-	-	-

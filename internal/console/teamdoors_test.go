@@ -61,6 +61,8 @@ var teamDoors = []string{
 // scoped registration has to argue with the words next to it.
 var teamClosed = []string{
 	"POST /api/cli/apps/{account}/{app}/config/sync",
+	// The effective view (#522) shows the default bundle and overlays.
+	"GET /api/cli/apps/{account}/{app}/config/effective",
 	"POST /api/cli/apps/{account}/{app}/restart",
 	"GET /api/cli/apps",
 	"GET /api/cli/apps/{account}/{app}/regions",

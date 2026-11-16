@@ -94,12 +94,22 @@ func getIfExistsAtETag(ctx context.Context, s release.Store, key string) (*Manif
 // Generalized to any manifest key; see getIfExistsAt's doc comment for why
 // one path serves both the default bundle and a named environment.
 func getForWriteAt(ctx context.Context, s release.Store, key, app string) (Manifest, string, bool, error) {
+	m, etag, _, found, err := getForWriteAtVersion(ctx, s, key, app)
+	return m, etag, found, err
+}
+
+// getForWriteAtVersion is getForWriteAt plus the Version of the exact bytes
+// the manifest was parsed from, for a conditional write: the version it
+// compares, the etag it writes at and the manifest it changes all come from
+// this one read, so none of them can describe a different object than the
+// others. An absent object is VersionNone.
+func getForWriteAtVersion(ctx context.Context, s release.Store, key, app string) (Manifest, string, string, bool, error) {
 	raw, etag, err := s.Get(ctx, key)
 	switch {
 	case err == nil:
 		var m Manifest
 		if uerr := json.Unmarshal(raw, &m); uerr != nil {
-			return Manifest{}, "", false, fmt.Errorf("config %s: %w", key, uerr)
+			return Manifest{}, "", "", false, fmt.Errorf("config %s: %w", key, uerr)
 		}
 		// Same newer-schema refusal as getIfExists — writing back through
 		// this path would downgrade the object to schema 1 minus the fields
@@ -107,40 +117,41 @@ func getForWriteAt(ctx context.Context, s release.Store, key, app string) (Manif
 		// this is what keeps an old CLI in bucket mode from rewriting it
 		// without its owner_scope.
 		if m.Schema > MaxSchema {
-			return Manifest{}, "", false, fmt.Errorf("config %s: schema %d is newer than this binary understands — upgrade carlos", key, m.Schema)
+			return Manifest{}, "", "", false, fmt.Errorf("config %s: schema %d is newer than this binary understands — upgrade carlos", key, m.Schema)
 		}
-		return m, etag, true, nil
+		return m, etag, Version(raw, true), true, nil
 	case errors.Is(err, os.ErrNotExist):
-		return Manifest{Schema: 1, App: app, Vars: map[string]Var{}}, "", false, nil
+		return Manifest{Schema: 1, App: app, Vars: map[string]Var{}}, "", VersionNone, false, nil
 	default:
-		return Manifest{}, "", false, err
+		return Manifest{}, "", "", false, err
 	}
 }
 
 // apply reads, applies sets and unsets, and writes back via CAS, reporting
-// how many of unsets were actually present. A racing concurrent write
-// surfaces as release.ErrCASConflict — callers report it and let the operator
-// re-run; there is no automatic retry, matching release.Promote's own
-// behavior.
+// what it did as a Receipt (len(Unset) is how many of unsets were actually
+// present). A racing concurrent write surfaces as release.ErrCASConflict —
+// callers report it and let the operator re-run; there is no automatic
+// retry, matching release.Promote's own behavior. expect, when not "", makes
+// the write conditional on the layer's version (see applyAt).
 //
 // On success it also touches the app's generation object (generation.go), so
 // the change is visible to the agent's fast loop within seconds rather than
 // at the next hourly sweep. Best-effort by construction: the manifest write
 // has already landed by then, so a failed touch is logged, never returned
 // (see touchLogged).
-func apply(ctx context.Context, s release.Store, acct, app, bundle string, sets map[string]Var, unsets []string) (int, error) {
+func apply(ctx context.Context, s release.Store, acct, app, bundle, expect string, sets map[string]Var, unsets []string) (Receipt, error) {
 	if !release.ValidAccount(acct) {
-		return 0, fmt.Errorf("config: invalid account %q", acct)
+		return Receipt{}, fmt.Errorf("config: invalid account %q", acct)
 	}
 	if !release.ValidApp(app) {
-		return 0, fmt.Errorf("config: invalid app %q", app)
+		return Receipt{}, fmt.Errorf("config: invalid app %q", app)
 	}
-	removed, _, err := applyAt(ctx, s, Key(acct, app), app, bundle, sets, unsets)
+	r, _, err := applyAt(ctx, s, Key(acct, app), app, bundle, expect, sets, unsets)
 	if err != nil {
-		return 0, err
+		return Receipt{}, err
 	}
 	touchLogged(ctx, s, acct, app)
-	return removed, nil
+	return r, nil
 }
 
 // applyAt is apply generalized to any manifest key — see getIfExistsAt's doc
@@ -159,9 +170,19 @@ func apply(ctx context.Context, s release.Store, acct, app, bundle string, sets 
 // environment bundles that then satisfied `carlos route -environment`'s
 // existence rail. Sets still create, which is how a bundle is meant to come
 // into being.
-func applyAt(ctx context.Context, s release.Store, key, app, bundle string, sets map[string]Var, unsets []string) (int, string, error) {
-	removed, newETag, _, err := applyAtExpecting(ctx, s, key, app, bundle, nil, sets, unsets)
-	return removed, newETag, err
+//
+// expect, when not "", makes the write conditional (config receipts spec
+// §4.5): the layer's version on the one read this write is made against
+// must equal it ("none": no object yet), else ErrVersionMismatch and nothing
+// is written. The comparison follows the existing refusals above it, so a
+// conditional unset-only call against a missing bundle is still refused as
+// a missing bundle. The etag from that same read guards the write, so the
+// compare holds up to the write only on a store whose conditional Put is
+// atomic (release.HasAtomicConditionalPut); choosing to rely on that is the
+// caller's decision, not this function's.
+func applyAt(ctx context.Context, s release.Store, key, app, bundle, expect string, sets map[string]Var, unsets []string) (Receipt, string, error) {
+	r, newETag, _, err := applyAtExpecting(ctx, s, key, app, bundle, nil, expect, sets, unsets)
+	return r, newETag, err
 }
 
 // applyAtExpecting is applyAt with an expectation: when want is not nil,
@@ -174,10 +195,14 @@ func applyAt(ctx context.Context, s release.Store, key, app, bundle string, sets
 // that is already gone is a no-op"), and wrote is false so the caller
 // skips the generation touch too. applyAt passes nil, which is applyAt's
 // behaviour unchanged.
-func applyAtExpecting(ctx context.Context, s release.Store, key, app, bundle string, want *BundleVersion, sets map[string]Var, unsets []string) (removed int, newETag string, wrote bool, err error) {
+//
+// want (console secrets: the etag a settings page displayed) and expect
+// (config receipts: a cv1 version) are independent expectations on the
+// same read. Each keeps its own refusal; no caller passes both today.
+func applyAtExpecting(ctx context.Context, s release.Store, key, app, bundle string, want *BundleVersion, expect string, sets map[string]Var, unsets []string) (Receipt, string, bool, error) {
 	for k, v := range sets {
 		if !ValidVarName(k) {
-			return 0, "", false, fmt.Errorf("config: invalid var name %q", k)
+			return Receipt{}, "", false, fmt.Errorf("config: invalid var name %q", k)
 		}
 		// Env values are validated here, while the operator can still see
 		// the plaintext — a bad value that only failed at render time would
@@ -186,56 +211,71 @@ func applyAtExpecting(ctx context.Context, s release.Store, key, app, bundle str
 		// CLI, before sealing; by this point they're opaque envelopes.
 		if v.Kind == "env" {
 			if err := ValidVarValue(v.Value); err != nil {
-				return 0, "", false, fmt.Errorf("config: var %s: %w", k, err)
+				return Receipt{}, "", false, fmt.Errorf("config: var %s: %w", k, err)
 			}
 		}
 	}
-	m, etag, found, err := getForWriteAt(ctx, s, key, app)
+	m, etag, before, found, err := getForWriteAtVersion(ctx, s, key, app)
 	if err != nil {
-		return 0, "", false, err
+		return Receipt{}, "", false, err
 	}
 	if want != nil && (found != want.Found || (found && etag != want.ETag)) {
-		return 0, "", false, fmt.Errorf("config: %s %s bundle changed since it was read: %w", app, bundle, release.ErrCASConflict)
+		return Receipt{}, "", false, fmt.Errorf("config: %s %s bundle changed since it was read: %w", app, bundle, release.ErrCASConflict)
 	}
 	if !found && len(sets) == 0 {
-		return 0, "", false, fmt.Errorf("config: %s has no %s bundle — nothing to unset", app, bundle)
+		return Receipt{}, "", false, fmt.Errorf("config: %s has no %s bundle — nothing to unset", app, bundle)
 	}
-	if m.Vars == nil {
-		m.Vars = map[string]Var{}
+	if expect != "" && expect != before {
+		return Receipt{}, "", false, ErrVersionMismatch
 	}
-	for _, k := range unsets {
-		if _, ok := m.Vars[k]; ok {
-			removed++
-		}
-		delete(m.Vars, k)
-	}
-	if want != nil && len(sets) == 0 && removed == 0 {
-		return 0, etag, false, nil
-	}
-	for k, v := range sets {
-		m.Vars[k] = v
+	r := applyToManifest(&m, sets, unsets)
+	if want != nil && len(sets) == 0 && len(r.Unset) == 0 {
+		r.VersionBefore, r.VersionAfter = before, before
+		return r, etag, false, nil
 	}
 	// The new etag is returned because the instance layer's writer (design
 	// §6.5) has to hand it to whoever will later compare it with an agent's
 	// delivery ack. The other two bundles' callers ignore it.
-	newETag, err = putManifestAt(ctx, s, key, app, &m, etag)
+	raw, newETag, err := putManifestAt(ctx, s, key, app, &m, etag)
 	if err != nil {
-		return 0, "", false, err
+		return Receipt{}, "", false, conditionalPutErr(expect, err)
 	}
-	return removed, newETag, true, nil
+	r.VersionBefore, r.VersionAfter = before, Version(raw, true)
+	r.Changed = r.VersionBefore != r.VersionAfter
+	return r, newETag, true, nil
+}
+
+// conditionalPutErr is a manifest write's error as a conditional caller
+// must see it. The write was made at the etag of the read whose version
+// matched expect, so a CAS conflict means another writer moved the layer in
+// between: for a conditional write that is the same refusal as a mismatch at
+// read, and nothing was written. An unconditional write keeps
+// release.ErrCASConflict, which its callers already answer.
+func conditionalPutErr(expect string, err error) error {
+	if expect != "" && errors.Is(err, release.ErrCASConflict) {
+		return ErrVersionMismatch
+	}
+	return err
 }
 
 // putManifestAt is the ONE write of a manifest object: it stamps the app
 // and the schema (manifestSchema: 2 for an owned environment, 1 otherwise,
 // so owner_scope and the schema number always travel together) and writes
-// at the caller's CAS position. etag "" is create-only.
-func putManifestAt(ctx context.Context, s release.Store, key, app string, m *Manifest, etag string) (string, error) {
+// at the caller's CAS position. etag "" is create-only. It returns the bytes
+// it wrote as well as the new etag: a layer's version is a hash of its
+// bytes, and these are the only bytes this process knows landed, so a
+// receipt names them rather than a second read another writer could race.
+func putManifestAt(ctx context.Context, s release.Store, key, app string, m *Manifest, etag string) ([]byte, string, error) {
 	m.Schema, m.App = manifestSchema(m), app
 	raw, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
-		return "", err
+		return nil, "", err
 	}
-	return s.Put(ctx, key, raw, etag)
+	newETag, err := s.Put(ctx, key, raw, etag)
+	if err != nil {
+		return nil, "", err
+	}
+	return raw, newETag, nil
 }
 
 // DefaultBundle is how the default bundle (config.json) is named to a human
@@ -250,7 +290,7 @@ func claimRawSetEnv(ctx context.Context, s release.Store, acct, app string, kv m
 	for k, v := range kv {
 		sets[k] = Var{Kind: "env", Value: v}
 	}
-	_, err := apply(ctx, s, acct, app, DefaultBundle, sets, nil)
+	_, err := apply(ctx, s, acct, app, DefaultBundle, "", sets, nil)
 	return err
 }
 
@@ -264,7 +304,7 @@ func claimRawSetSecret(ctx context.Context, s release.Store, acct, app string, s
 		v.Kind = "secret"
 		sets[k] = v
 	}
-	_, err := apply(ctx, s, acct, app, DefaultBundle, sets, nil)
+	_, err := apply(ctx, s, acct, app, DefaultBundle, "", sets, nil)
 	return err
 }
 
@@ -273,7 +313,8 @@ func claimRawSetSecret(ctx context.Context, s release.Store, acct, app string, s
 // set is a no-op success, matching heroku config:unset's idempotence —
 // unsetting from a bundle that does not EXIST is not (see applyAt).
 func claimRawUnset(ctx context.Context, s release.Store, acct, app string, keys []string) (int, error) {
-	return apply(ctx, s, acct, app, DefaultBundle, nil, keys)
+	r, err := apply(ctx, s, acct, app, DefaultBundle, "", nil, keys)
+	return len(r.Unset), err
 }
 
 // SetExecDelivery writes (`file`) or clears (`""`) the DEFAULT bundle's
@@ -330,7 +371,7 @@ func claimRawSetExecDeliveryAt(ctx context.Context, s release.Store, acct, app, 
 		return fmt.Errorf("config: %s has no %s bundle — nothing to turn off", app, label)
 	}
 	m.ExecDelivery = value
-	if _, err := putManifestAt(ctx, s, key, app, &m, etag); err != nil {
+	if _, _, err := putManifestAt(ctx, s, key, app, &m, etag); err != nil {
 		return err
 	}
 	// The opt-in flag changes what SyncExec delivers for this app's routes,

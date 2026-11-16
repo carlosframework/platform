@@ -235,6 +235,7 @@ var linkedPolicies = map[string]linkedPolicy{
 	"GET /api/cli/apps/{account}/{app}/config":                                linkedRefuse,
 	"PUT /api/cli/apps/{account}/{app}/config":                                linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/config/sync":                          linkedRefuse,
+	"GET /api/cli/apps/{account}/{app}/config/effective":                      linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/routes":                                linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/place":                                linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/build-probe":                          linkedRefuse,

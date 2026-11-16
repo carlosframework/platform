@@ -111,6 +111,33 @@ func HasBucketListDirs(s Store) bool {
 // BucketShapedListDirs: rebasing keeps the shape of the store underneath.
 func (p prefixStore) BucketShapedListDirs() bool { return HasBucketListDirs(p.Store) }
 
+// AtomicConditionalStore is the optional half of Store that promises its
+// Put's ifMatch is checked and applied as one step against every writer,
+// in any process: a write whose etag has moved is refused whoever moved it.
+// A console's conditional config write (if_version, config receipts spec
+// §4.5) rests on exactly that, and refuses on a store without it rather
+// than offer a guarantee the store cannot keep.
+//
+// DirStore deliberately does not implement it: its check and replace are
+// one step only under a mutex inside one store instance, and a bucket-mode
+// CLI builds its own instance, so two processes can both pass the check.
+type AtomicConditionalStore interface {
+	AtomicConditionalPut()
+}
+
+// HasAtomicConditionalPut reports whether s promises an atomic conditional
+// Put (AtomicConditionalStore). A prefix store answers for the store beneath
+// it: rebasing a key changes nothing about how the write is checked, and a
+// marker method on prefixStore itself would claim the promise over a
+// DirStore too.
+func HasAtomicConditionalPut(s Store) bool {
+	if p, ok := s.(prefixStore); ok {
+		return HasAtomicConditionalPut(p.Store)
+	}
+	_, ok := s.(AtomicConditionalStore)
+	return ok
+}
+
 // NewPrefixStore wraps s so every key is rebased under prefix. An empty
 // prefix returns s UNCHANGED (not a prefixStore with an empty base) — every
 // deployment that never sets the namespacing env var (every platform box
@@ -1002,6 +1029,11 @@ func NewDeploymentS3StoreIn(ctx context.Context, bucket, region string) (*S3Stor
 	s.EnableChangeIndex()
 	return s, nil
 }
+
+// AtomicConditionalPut: the bucket itself evaluates If-Match and
+// If-None-Match against the object as it stands when the write lands, so no
+// writer in any process can slip between the check and the replace.
+func (s *S3Store) AtomicConditionalPut() {}
 
 func (s *S3Store) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
 	etag, err := s.putRaw(ctx, key, body, ifMatch)

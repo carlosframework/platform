@@ -117,14 +117,34 @@ func touchLogged(ctx context.Context, s release.Store, acct, app string) {
 // SetEnv/SetSecret/Unset remain the narrow verbs the CLI's direct mode uses;
 // this is the same underlying path, just not pre-narrowed to one kind.
 func claimRawApply(ctx context.Context, s release.Store, acct, app string, sets map[string]Var, unsets []string) (int, error) {
-	return apply(ctx, s, acct, app, DefaultBundle, sets, unsets)
+	r, err := apply(ctx, s, acct, app, DefaultBundle, "", sets, unsets)
+	return len(r.Unset), err
 }
 
 // ApplyEnvironment is Apply for a named environment bundle — same one-write
 // mixed set/unset contract, same refusal to create a bundle on an
 // unset-only call (see applyAt).
 func claimRawApplyEnvironment(ctx context.Context, s release.Store, acct, app, envName string, sets map[string]Var, unsets []string) (int, error) {
-	return applyEnvironment(ctx, s, acct, app, envName, sets, unsets)
+	r, err := applyEnvironment(ctx, s, acct, app, envName, "", sets, unsets)
+	return len(r.Unset), err
+}
+
+// ApplyIf is Apply and ApplyEnvironment in one, conditional on the target
+// layer's version and answering with a Receipt (config receipts spec
+// §4.5-4.6): envName "" is the default bundle, anything else a named
+// environment. ifVersion "" is the same unconditional write Apply makes,
+// release.ErrCASConflict on a lost race included. Otherwise the layer must
+// be at ifVersion ("none": no object yet) on the one read the write is made
+// against, and a write that loses a race after that read is refused the
+// same way; both are ErrVersionMismatch with nothing written.
+//
+// Owned environments go through ApplyEnvironmentOwnedIf instead, which
+// checks the scope; this function, like ApplyEnvironment, does not.
+func claimRawApplyIf(ctx context.Context, s release.Store, acct, app, envName, ifVersion string, sets map[string]Var, unsets []string) (Receipt, error) {
+	if envName == "" {
+		return apply(ctx, s, acct, app, DefaultBundle, ifVersion, sets, unsets)
+	}
+	return applyEnvironment(ctx, s, acct, app, envName, ifVersion, sets, unsets)
 }
 func Apply(ctx context.Context, s release.Store, acct, app string, sets map[string]Var, unsets []string) (claimResult0 int, claimResult1 error) {
 	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "appconfig.Apply", func(claimContext context.Context) error {
@@ -143,6 +163,13 @@ func ApplyEnvironment(ctx context.Context, s release.Store, acct, app, envName s
 func ApplyAtVersion(ctx context.Context, s release.Store, acct, app, envName string, want BundleVersion, sets map[string]Var, unsets []string) (claimResult0 int, claimResult1 error) {
 	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "appconfig.ApplyAtVersion", func(claimContext context.Context) error {
 		claimResult0, claimResult1 = claimRawApplyAtVersion(claimContext, s, acct, app, envName, want, sets, unsets)
+		return claimResult1
+	})
+	return
+}
+func ApplyIf(ctx context.Context, s release.Store, acct, app, envName, ifVersion string, sets map[string]Var, unsets []string) (claimResult0 Receipt, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "appconfig.ApplyIf", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawApplyIf(claimContext, s, acct, app, envName, ifVersion, sets, unsets)
 		return claimResult1
 	})
 	return

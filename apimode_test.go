@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -4164,4 +4165,239 @@ func testSecretsPubkey(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return pub
+}
+
+// ---- #522 plan 1 task 5: versions, digests, receipts, if_version ----------
+
+// configWireStub is a console that answers the config GET with version and
+// digests and the PUT with whatever put says, recording the PUT body.
+func configWireStub(t *testing.T, version string, put func(w http.ResponseWriter, body []byte)) (*httptest.Server, *[]string) {
+	t.Helper()
+	var bodies []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			out := map[string]any{"bundle": "default", "environments": []string{}, "vars": []any{}}
+			if version != "" {
+				out["version"] = version
+			}
+			json.NewEncoder(w).Encode(out)
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(b))
+		put(w, b)
+	}))
+	t.Cleanup(ts.Close)
+	return ts, &bodies
+}
+
+func TestConfigGetParsesVersionAndDigest(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"bundle":       "default",
+			"version":      "cv1:aaaa",
+			"environments": []string{},
+			"vars": []map[string]any{
+				{"key": "LOG_LEVEL", "kind": "env", "value": "info", "digest": "vd1:1111"},
+				{"key": "BANK_KEY", "kind": "secret", "digest": "vd1:2222"},
+			},
+		})
+	}))
+	defer ts.Close()
+	cfg, err := newTestSession(ts.URL).configGet(context.Background(), apiAcct{Seg: "acct"}, "app", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Version != "cv1:aaaa" {
+		t.Fatalf("Version = %q", cfg.Version)
+	}
+	if cfg.Vars[0] != (apiConfigVar{Key: "LOG_LEVEL", Kind: "env", Value: "info", Digest: "vd1:1111"}) ||
+		cfg.Vars[1] != (apiConfigVar{Key: "BANK_KEY", Kind: "secret", Digest: "vd1:2222"}) {
+		t.Fatalf("vars = %+v", cfg.Vars)
+	}
+}
+
+func TestConfigApplySendsIfVersion(t *testing.T) {
+	ts, bodies := configWireStub(t, "cv1:aaaa", func(w http.ResponseWriter, _ []byte) {
+		json.NewEncoder(w).Encode(map[string]any{"result": "ok", "removed": 0})
+	})
+	_, err := newTestSession(ts.URL).configApply(context.Background(), apiAcct{Seg: "acct"}, "app", apiConfigApply{
+		Set:       map[string]appconfig.Var{"PORT": {Kind: "env", Value: "8080"}},
+		IfVersion: "cv1:aaaa",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"environment":"","set":{"PORT":{"kind":"env","value":"8080"}},"if_version":"cv1:aaaa"}`; len(*bodies) != 1 || (*bodies)[0] != want {
+		t.Fatalf("PUT bodies = %q, want [%q]", *bodies, want)
+	}
+}
+
+// An older console ignores a body field it does not know, so if_version sent
+// to one would make an unconditional write. configApply asks first and
+// refuses before writing anything.
+func TestConfigApplyIfVersionOlderConsoleRefused(t *testing.T) {
+	ts, bodies := configWireStub(t, "", func(w http.ResponseWriter, _ []byte) {
+		json.NewEncoder(w).Encode(map[string]any{"result": "ok", "removed": 0})
+	})
+	_, err := newTestSession(ts.URL).configApply(context.Background(), apiAcct{Seg: "acct"}, "app", apiConfigApply{
+		Set:       map[string]appconfig.Var{"PORT": {Kind: "env", Value: "8080"}},
+		IfVersion: "cv1:aaaa",
+	})
+	if err == nil || !strings.Contains(err.Error(), "--if-version") {
+		t.Fatalf("err = %v, want the older-console refusal", err)
+	}
+	if len(*bodies) != 0 {
+		t.Fatalf("PUT sent to a console that cannot check if_version: %q", *bodies)
+	}
+}
+
+func TestConfigApplyParsesReceipt(t *testing.T) {
+	ts, _ := configWireStub(t, "cv1:aaaa", func(w http.ResponseWriter, _ []byte) {
+		io.WriteString(w, `{"result":"ok","removed":1,"receipt":{"bundle":"prod","version_before":"cv1:aaaa","version_after":"cv1:bbbb",
+			"changed":true,"set":["A"],"unset":["OLD"],"unset_absent":["NEVER"],"digests":{"A":"vd1:1111"},
+			"others":{"default":{"before":"cv1:d1","after":"cv1:d2"}}}}`)
+	})
+	res, err := newTestSession(ts.URL).configApply(context.Background(), apiAcct{Seg: "acct"}, "app", apiConfigApply{
+		Environment: "prod", Set: map[string]appconfig.Var{"A": {Kind: "env", Value: "1"}}, Unset: []string{"OLD", "NEVER"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc := res.Receipt
+	if rc == nil {
+		t.Fatal("Receipt = nil")
+	}
+	if rc.Bundle != "prod" || rc.VersionBefore != "cv1:aaaa" || rc.VersionAfter != "cv1:bbbb" || !rc.Changed ||
+		!slices.Equal(rc.Set, []string{"A"}) || !slices.Equal(rc.Unset, []string{"OLD"}) || !slices.Equal(rc.UnsetAbsent, []string{"NEVER"}) ||
+		rc.Digests["A"] != "vd1:1111" || rc.Others["default"] != (apiConfigVersionPair{Before: "cv1:d1", After: "cv1:d2"}) {
+		t.Fatalf("receipt = %+v", rc)
+	}
+	if res.Removed != 1 {
+		t.Fatalf("Removed = %d", res.Removed)
+	}
+}
+
+func TestConfigApplyOlderConsoleNoReceipt(t *testing.T) {
+	ts, _ := configWireStub(t, "", func(w http.ResponseWriter, _ []byte) {
+		json.NewEncoder(w).Encode(map[string]any{"result": "ok", "removed": 0})
+	})
+	res, err := newTestSession(ts.URL).configApply(context.Background(), apiAcct{Seg: "acct"}, "app", apiConfigApply{
+		Set: map[string]appconfig.Var{"PORT": {Kind: "env", Value: "8080"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Receipt != nil {
+		t.Fatalf("Receipt = %+v, want nil from a console that sends none", res.Receipt)
+	}
+	var buf bytes.Buffer
+	printReceipt(&buf, res.Receipt) // must not panic, must say nothing
+	if buf.Len() != 0 {
+		t.Fatalf("printReceipt(nil) wrote %q", buf.String())
+	}
+}
+
+// TestEnvSet412ExitsWithVersionMismatch: the CLI verbs exit through
+// exitCodeFor (Ruling 3: no subprocess harness), so the mapping and the
+// printed version are what is pinned here.
+func TestEnvSet412ExitsWithVersionMismatch(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, wantVersion string
+	}{
+		{"with version", `{"error":"the bundle is not at the version you sent, so nothing was written. read it again before you retry","version":"cv1:cccc"}`, "cv1:cccc"},
+		{"read failed, no version", `{"error":"the bundle is not at the version you sent, so nothing was written. read it again before you retry"}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, _ := configWireStub(t, "cv1:aaaa", func(w http.ResponseWriter, _ []byte) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusPreconditionFailed)
+				io.WriteString(w, tc.body)
+			})
+			_, err := newTestSession(ts.URL).configApply(context.Background(), apiAcct{Seg: "acct"}, "app", apiConfigApply{
+				Set: map[string]appconfig.Var{"PORT": {Kind: "env", Value: "8080"}}, IfVersion: "cv1:aaaa",
+			})
+			if err == nil {
+				t.Fatal("configApply on 412 returned no error")
+			}
+			if got := exitCodeFor(err); got != exitVersionMismatch || exitVersionMismatch != 4 {
+				t.Fatalf("exitCodeFor = %d, want 4", got)
+			}
+			if !strings.Contains(err.Error(), "nothing was written") {
+				t.Fatalf("err = %q, want the console's message", err)
+			}
+			if tc.wantVersion != "" && !strings.Contains(err.Error(), "current version: "+tc.wantVersion) {
+				t.Fatalf("err = %q, want the current version printed", err)
+			}
+			if tc.wantVersion == "" && strings.Contains(err.Error(), "current version") {
+				t.Fatalf("err = %q names a version the console did not send", err)
+			}
+		})
+	}
+	if got := exitCodeFor(errors.New("anything else")); got != 1 {
+		t.Fatalf("exitCodeFor(other) = %d, want 1", got)
+	}
+}
+
+func TestConfigEffectiveParses(t *testing.T) {
+	var gotURI string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotURI = r.URL.RequestURI()
+		io.WriteString(w, `{"host":"shop.example.com","environment":"prod","owned":false,
+			"layers":{"default":{"version":"cv1:d"},"environment":{"name":"prod","version":"cv1:e"},"overlay":{"version":"none"}},
+			"vars":[{"key":"A","kind":"env","digest":"vd1:a","from":"environment","value":"","shadows":["default"]},
+			        {"key":"S","kind":"secret","digest":"vd1:s","from":"default","shadows":null}]}`)
+	}))
+	defer ts.Close()
+	e, err := newTestSession(ts.URL).configEffective(context.Background(), apiAcct{Seg: "acct"}, "app", "shop.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotURI != "/api/cli/apps/acct/app/config/effective?host=shop.example.com" {
+		t.Fatalf("uri = %q", gotURI)
+	}
+	if e.Host != "shop.example.com" || e.Environment != "prod" || e.Owned ||
+		e.Layers.Default == nil || e.Layers.Default.Version != "cv1:d" ||
+		e.Layers.Environment == nil || e.Layers.Environment.Name != "prod" || e.Layers.Environment.Version != "cv1:e" ||
+		e.Layers.Overlay == nil || e.Layers.Overlay.Version != "none" {
+		t.Fatalf("effective = %+v", e)
+	}
+	if len(e.Vars) != 2 || e.Vars[0].Value == nil || *e.Vars[0].Value != "" || e.Vars[1].Value != nil {
+		t.Fatalf("vars = %+v: an empty plain value must stay distinct from no value", e.Vars)
+	}
+	if e.Vars[1].Shadows == nil {
+		t.Fatal("shadows decoded nil; want [] so --json never prints null")
+	}
+}
+
+// The effective door's 404 is the gate's byte-identical one, so the message
+// names the host and an older console as well as the membership riddle, as
+// restart's does; a JSON error body is still shown as sent.
+func TestConfigEffectiveNotFoundNamesHostAndOlderConsole(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("host") == "json.example.com" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, `{"error":"a door's own words"}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+	_, err := newTestSession(ts.URL).configEffective(context.Background(), apiAcct{Seg: "acct"}, "app", "shop.example.com")
+	if err == nil || !errors.Is(err, errMembershipNotFound) {
+		t.Fatalf("err = %v, want the membership 404", err)
+	}
+	for _, want := range []string{"shop.example.com", "--host", "needs updating before carlos env effective"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %q, want it to mention %q", err, want)
+		}
+	}
+	if strings.ContainsAny(err.Error(), "—–") {
+		t.Errorf("err = %q carries a dash", err)
+	}
+	_, err = newTestSession(ts.URL).configEffective(context.Background(), apiAcct{Seg: "acct"}, "app", "json.example.com")
+	if err == nil || err.Error() != "a door's own words" {
+		t.Fatalf("err = %v, want the door's own message", err)
+	}
 }

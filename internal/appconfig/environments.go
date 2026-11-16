@@ -86,7 +86,7 @@ func LoadEnvironment(ctx context.Context, s release.Store, acct, app, envName st
 // bundle (applyAt) — a named environment gets the same racing-write
 // ErrCASConflict discipline the default bundle already has.
 func claimRawSaveEnvironment(ctx context.Context, s release.Store, acct, app, envName string, sets map[string]Var, unsets []string) error {
-	_, err := applyEnvironment(ctx, s, acct, app, envName, sets, unsets)
+	_, err := applyEnvironment(ctx, s, acct, app, envName, "", sets, unsets)
 	return err
 }
 
@@ -97,7 +97,8 @@ func claimRawSaveEnvironment(ctx context.Context, s release.Store, acct, app, en
 // refused here rather than minted (applyAt's doc comment has the why; a
 // phantom bundle satisfies `carlos route -environment`'s existence rail).
 func claimRawUnsetEnvironment(ctx context.Context, s release.Store, acct, app, envName string, keys []string) (int, error) {
-	return applyEnvironment(ctx, s, acct, app, envName, nil, keys)
+	r, err := applyEnvironment(ctx, s, acct, app, envName, "", nil, keys)
+	return len(r.Unset), err
 }
 
 // applyEnvironment is apply's environment-scoped twin — same validation,
@@ -106,22 +107,22 @@ func claimRawUnsetEnvironment(ctx context.Context, s release.Store, acct, app, e
 // route's own (app, environment) pair itself, so one signal per app is
 // enough, and a per-bundle signal would mean the watcher had to enumerate
 // bundles to know what to watch.
-func applyEnvironment(ctx context.Context, s release.Store, acct, app, envName string, sets map[string]Var, unsets []string) (int, error) {
+func applyEnvironment(ctx context.Context, s release.Store, acct, app, envName, expect string, sets map[string]Var, unsets []string) (Receipt, error) {
 	if !release.ValidAccount(acct) {
-		return 0, fmt.Errorf("config: invalid account %q", acct)
+		return Receipt{}, fmt.Errorf("config: invalid account %q", acct)
 	}
 	if !release.ValidApp(app) {
-		return 0, fmt.Errorf("config: invalid app %q", app)
+		return Receipt{}, fmt.Errorf("config: invalid app %q", app)
 	}
 	if !ValidEnvironmentName(envName) {
-		return 0, fmt.Errorf("config: invalid environment name %q", envName)
+		return Receipt{}, fmt.Errorf("config: invalid environment name %q", envName)
 	}
-	removed, _, err := applyAt(ctx, s, EnvironmentKey(acct, app, envName), app, envName, sets, unsets)
+	r, _, err := applyAt(ctx, s, EnvironmentKey(acct, app, envName), app, envName, expect, sets, unsets)
 	if err != nil {
-		return 0, err
+		return Receipt{}, err
 	}
 	touchLogged(ctx, s, acct, app)
-	return removed, nil
+	return r, nil
 }
 
 // ListEnvironments returns app's named environment bundle names (bare
@@ -207,28 +208,51 @@ func loadMergedETags(ctx context.Context, s release.Store, acct, app, envName st
 	if err != nil {
 		return nil, "", "", err
 	}
-	if envName == "" {
-		if !defFound {
-			return &Manifest{Schema: 1, App: app, Vars: map[string]Var{}}, "", "", nil
+	if envName != "" {
+		if !envRead {
+			return nil, "", "", fmt.Errorf("config: invalid environment name %q", envName)
 		}
-		return def, defETag, "", nil
+		if err := envErr; err != nil {
+			return nil, "", "", err
+		}
 	}
-	if !envRead {
-		return nil, "", "", fmt.Errorf("config: invalid environment name %q", envName)
-	}
-	if err := envErr; err != nil {
+	merged, err := mergeEnvironment(acct, app, envName, def, defFound, env, envFound)
+	if err != nil {
 		return nil, "", "", err
 	}
+	switch {
+	case envName == "":
+		return merged, defETag, "", nil
+	case env.Owned():
+		// The default's etag is reported as "" because that layer was no
+		// part of the merge (see mergeEnvironment's standalone branch).
+		return merged, "", envETag, nil
+	}
+	return merged, defETag, envETag, nil
+}
+
+// mergeEnvironment is the two-layer rule once both reads are in: the
+// default bundle alone for an unbound route, a named environment over it
+// per key, an owned environment alone. It is split out of loadMergedETags
+// so the console's effective view (LoadHostLayers) merges with the very
+// code a box renders with rather than a copy of it. def and env may be nil
+// when their found flag is false; env is not consulted for envName "".
+func mergeEnvironment(acct, app, envName string, def *Manifest, defFound bool, env *Manifest, envFound bool) (*Manifest, error) {
+	if envName == "" {
+		if !defFound {
+			return &Manifest{Schema: 1, App: app, Vars: map[string]Var{}}, nil
+		}
+		return def, nil
+	}
 	if !envFound {
-		return nil, "", "", fmt.Errorf("config: environment %q not found for %s/%s — bound but never created (`carlos env set --app %s --environment %s ...`)", envName, acct, app, app, envName)
+		return nil, fmt.Errorf("config: environment %q not found for %s/%s — bound but never created (`carlos env set --app %s --environment %s ...`)", envName, acct, app, app, envName)
 	}
 	// THE STANDALONE BRANCH (team-scoped credentials §3, round 1 P1-1): an
-	// owned environment renders from itself ALONE. The default bundle was
-	// read beside it (the read above is one call either way) and is
+	// owned environment renders from itself ALONE. Every caller reads the
+	// default bundle beside it (one call either way), and it is
 	// deliberately not folded in: a team credential controls the other
 	// variables of the same process, and any inherited secret would be one
-	// it could make the app hand to a host of its choosing. The default's
-	// etag is reported as "" because that layer was no part of the merge.
+	// it could make the app hand to a host of its choosing.
 	// TestLoadMergedOwnedEnvironmentIsStandalone fails if this branch is
 	// removed.
 	if env.OwnerScope != "" {
@@ -237,7 +261,7 @@ func loadMergedETags(ctx context.Context, s release.Store, acct, app, envName st
 		for k, v := range env.Vars {
 			merged.Vars[k] = v
 		}
-		return merged, "", envETag, nil
+		return merged, nil
 	}
 	merged := &Manifest{Schema: 1, App: app, Vars: map[string]Var{}}
 	if defFound {
@@ -248,7 +272,7 @@ func loadMergedETags(ctx context.Context, s release.Store, acct, app, envName st
 	for k, v := range env.Vars {
 		merged.Vars[k] = v
 	}
-	return merged, defETag, envETag, nil
+	return merged, nil
 }
 func SaveEnvironment(ctx context.Context, s release.Store, acct, app, envName string, sets map[string]Var, unsets []string) (claimResult0 error) {
 	claimResult0 = release.WithAppMutation(ctx, s, acct, app, "appconfig.SaveEnvironment", func(claimContext context.Context) error {

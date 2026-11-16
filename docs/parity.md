@@ -12,10 +12,10 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 |---|---:|
 | both | 44 |
 | partial | 9 |
-| gap | 64 |
-| cli-only | 16 |
+| gap | 65 |
+| cli-only | 17 |
 | console-only | 17 |
-| Total | 150 |
+| Total | 152 |
 
 ## account
 
@@ -75,6 +75,8 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | env-exec-delivery | gap | `env exec-delivery` |  | [wp-settings](#wp-settings) |  |
 | env-sync | gap | `env sync` |  | [wp-settings](#wp-settings) |  |
 | env-ownership | gap | `env adopt`<br>`env release`<br>`env fork` |  | [wp-settings](#wp-settings) |  |
+| env-effective | gap | `env effective` |  | [wp-settings](#wp-settings) | Which config layer each of one route's keys comes from. The settings page shows each bundle, not one route's result. |
+| env-digest | cli-only | `env digest` |  |  | Computes a digest on this machine. |
 | secrets | both | `secrets set`<br>`secrets unset`<br>`secrets list` | `GET /a/{sqid}/apps/{app}/settings/{section}`<br>`POST /a/{sqid}/apps/{app}/settings/environments` |  | The browser seals the value before it is sent. |
 | secrets-genkey | cli-only | `secrets genkey` |  |  | The private key must stay on this machine. |
 | secrets-fingerprint | cli-only | `secrets fingerprint` |  |  | Reads a key file on this machine. |
@@ -287,6 +289,7 @@ Discussion #735.
 - `env-exec-delivery` (config), CLI has `env exec-delivery`
 - `env-sync` (config), CLI has `env sync`
 - `env-ownership` (config), CLI has `env adopt`, `env release`, `env fork`
+- `env-effective` (config), CLI has `env effective`
 - `features-set` (config), CLI has `features set`
 - `domains-paths` (domains), CLI has `domains paths`
 - `domains-placements` (domains), CLI has `domains placements`

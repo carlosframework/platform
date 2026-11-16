@@ -2927,9 +2927,11 @@ func (s *apiSession) patchJSON(ctx context.Context, path string, in any) (int, [
 // ever populated for Kind=="env": a secret row's value is structurally
 // absent on the wire (the console couldn't read it if it wanted to), so
 // Value simply decodes to "" for those rows, same as an env var's own empty
-// string would.
+// string would. Digest is appconfig.Digest of the stored var, so a script
+// can tell whether a key moved without seeing a secret; "" from a console
+// that predates #522.
 type apiConfigVar struct {
-	Key, Kind, Value string
+	Key, Kind, Value, Digest string
 }
 
 // apiConfig is one bundle's config read back through the console, mirroring
@@ -2940,7 +2942,12 @@ type apiConfigVar struct {
 // (see secretsPubKey's API-mode resolution order in appconfig_cli.go).
 // Environments is always present (possibly empty).
 type apiConfig struct {
-	Bundle        string
+	Bundle string
+	// Version names the bundle's stored bytes ("none" when it has no
+	// object), the value --if-version takes; "" from a console that
+	// predates #522, which is also how configApply tells such a console
+	// apart before trusting it with a precondition.
+	Version       string
 	ExecDelivery  string
 	SecretsPubkey string
 	// SecretsAccount is the account sqid secrets for this app are sealed
@@ -2962,18 +2969,9 @@ type apiConfig struct {
 // non-empty: the server's own zero value for "no ?environment=" is an
 // absent parameter, not one carrying "".
 func (s *apiSession) configGet(ctx context.Context, a apiAcct, app, environment string) (apiConfig, error) {
-	// The one caller-side query append in this package: apiPath's own
-	// invariant ("no tail carries a query string") still holds — the tail
-	// here is a bare "/config" — but apiPath itself may have added
-	// ?exact=sqid for an --account-id call, so this append has to pick its
-	// separator instead of assuming "?".
 	path := apiPath(a, app, "/config")
 	if environment != "" {
-		sep := "?"
-		if strings.Contains(path, "?") {
-			sep = "&"
-		}
-		path += sep + "environment=" + url.QueryEscape(environment)
+		path = withQuery(path, "environment", environment)
 	}
 	status, body, err := s.getJSON(ctx, path)
 	if err != nil {
@@ -2984,15 +2982,17 @@ func (s *apiSession) configGet(ctx context.Context, a apiAcct, app, environment 
 	}
 	var res struct {
 		Bundle         string   `json:"bundle"`
+		Version        string   `json:"version"`
 		ExecDelivery   string   `json:"exec_delivery"`
 		SecretsPubkey  string   `json:"secrets_pubkey"`
 		SecretsAccount string   `json:"secrets_account"`
 		KeylessFleet   string   `json:"secrets_keyless_fleet"`
 		Environments   []string `json:"environments"`
 		Vars           []struct {
-			Key   string `json:"key"`
-			Kind  string `json:"kind"`
-			Value string `json:"value"`
+			Key    string `json:"key"`
+			Kind   string `json:"kind"`
+			Value  string `json:"value"`
+			Digest string `json:"digest"`
 		} `json:"vars"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
@@ -3000,6 +3000,7 @@ func (s *apiSession) configGet(ctx context.Context, a apiAcct, app, environment 
 	}
 	out := apiConfig{
 		Bundle:              res.Bundle,
+		Version:             res.Version,
 		ExecDelivery:        res.ExecDelivery,
 		SecretsPubkey:       res.SecretsPubkey,
 		SecretsAccount:      res.SecretsAccount,
@@ -3008,9 +3009,21 @@ func (s *apiSession) configGet(ctx context.Context, a apiAcct, app, environment 
 		Vars:                make([]apiConfigVar, len(res.Vars)),
 	}
 	for i, v := range res.Vars {
-		out.Vars[i] = apiConfigVar{Key: v.Key, Kind: v.Kind, Value: v.Value}
+		out.Vars[i] = apiConfigVar{Key: v.Key, Kind: v.Kind, Value: v.Value, Digest: v.Digest}
 	}
 	return out, nil
+}
+
+// withQuery appends one query parameter to an apiPath result. apiPath's own
+// invariant ("no tail carries a query string") still holds, but apiPath
+// itself may have added ?exact=sqid for an --account-id call, so the
+// separator has to be picked rather than assumed.
+func withQuery(path, key, value string) string {
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	return path + sep + key + "=" + url.QueryEscape(value)
 }
 
 // apiConfigApply is one config write through the console's config door,
@@ -3029,6 +3042,11 @@ type apiConfigApply struct {
 	Unset        []string                 `json:"unset,omitempty"`
 	ExecDelivery *string                  `json:"exec_delivery,omitempty"`
 	Message      string                   `json:"message,omitempty"`
+	// IfVersion makes the set/unset write conditional on the bundle being
+	// at this version (#522 §4.5): "none" for "only if it does not exist
+	// yet", "" for no precondition. Last, and omitempty, so every request
+	// without one is byte for byte what it was.
+	IfVersion string `json:"if_version,omitempty"`
 }
 
 // configApply sends one PUT to the console's config door — a set, an unset,
@@ -3038,10 +3056,27 @@ type apiConfigApply struct {
 // the server's count of unsets ACTUALLY present, never the argument count —
 // the same rule unsetVars already follows for direct mode (a count of
 // arguments reads as success for a typo'd key).
+//
+// With IfVersion set it first reads the bundle: a console that predates
+// #522 ignores a body field it does not know, so the precondition would be
+// dropped and the write made unconditionally. Such a console sends no
+// version on its GET, and is refused here before anything is written.
 func (s *apiSession) configApply(ctx context.Context, a apiAcct, app string, req apiConfigApply) (apiConfigApplyResult, error) {
+	if req.IfVersion != "" {
+		cfg, err := s.configGet(ctx, a, app, req.Environment)
+		if err != nil {
+			return apiConfigApplyResult{}, err
+		}
+		if cfg.Version == "" {
+			return apiConfigApplyResult{}, errors.New(ifVersionCopyOldConsole)
+		}
+	}
 	status, body, err := s.putJSON(ctx, apiPath(a, app, "/config"), req)
 	if err != nil {
 		return apiConfigApplyResult{}, err
+	}
+	if status == http.StatusPreconditionFailed {
+		return apiConfigApplyResult{}, versionMismatchFromBody(status, body)
 	}
 	if status != http.StatusOK {
 		return apiConfigApplyResult{}, apiErrorFromBody(status, body)
@@ -3050,11 +3085,46 @@ func (s *apiSession) configApply(ctx context.Context, a apiAcct, app string, req
 		Result  string            `json:"result"`
 		Removed int               `json:"removed"`
 		Restart *apiConfigRestart `json:"restart"`
+		Receipt *apiConfigReceipt `json:"receipt"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
 		return apiConfigApplyResult{}, fmt.Errorf("config: unreadable response: %w", err)
 	}
-	return apiConfigApplyResult{Removed: res.Removed, Restart: res.Restart}, nil
+	return apiConfigApplyResult{Removed: res.Removed, Restart: res.Restart, Receipt: res.Receipt}, nil
+}
+
+// ifVersionCopyOldConsole refuses --if-version against a console that
+// cannot check it.
+const ifVersionCopyOldConsole = "this console cannot check --if-version yet, so nothing was written. run the command without --if-version, or wait for the console to be updated"
+
+// apiVersionMismatch is a conditional write the console refused with 412:
+// the bundle was not at the version sent, and nothing was written. It is a
+// type of its own so the verbs can exit with exitVersionMismatch, which a
+// script tells apart from every other failure. Version is the version the
+// console read after refusing, "" when it could not read one.
+type apiVersionMismatch struct {
+	Message, Version string
+}
+
+func (e *apiVersionMismatch) Error() string {
+	if e.Version == "" {
+		return e.Message
+	}
+	return e.Message + "\ncurrent version: " + e.Version
+}
+
+// versionMismatchFromBody decodes the 412 body {"error","version"}. A body
+// without a message still means the same thing, so it gets the CLI's own.
+func versionMismatchFromBody(status int, body []byte) error {
+	var e struct {
+		Error   string `json:"error"`
+		Version string `json:"version"`
+	}
+	_ = json.Unmarshal(body, &e)
+	if e.Error == "" {
+		e.Error = fmt.Sprintf("the bundle is not at the version you sent, so nothing was written (status %d)", status)
+	}
+	return &apiVersionMismatch{Message: e.Error, Version: e.Version}
 }
 
 // apiConfigApplyResult is one config write's answer — a struct rather than
@@ -3075,6 +3145,113 @@ type apiConfigApplyResult struct {
 	// means these are the routes, and an empty Hosts there really does mean
 	// none.
 	Restart *apiConfigRestart
+	// Receipt is what the set/unset write did to the bundle (#522 §4.6).
+	// Nil from a console that predates receipts, and for an
+	// exec_delivery-only write, which has none; either way the verbs print
+	// nothing for it rather than a guess.
+	Receipt *apiConfigReceipt
+}
+
+// apiConfigReceipt mirrors the console's receipt (internal/console
+// apiconfig.go). Lists are sorted by the console; Unset is what was present
+// and removed, UnsetAbsent what was asked for and not there, and Digests
+// covers the keys just set so a caller can check what it sent.
+type apiConfigReceipt struct {
+	Bundle        string            `json:"bundle"`
+	VersionBefore string            `json:"version_before"`
+	VersionAfter  string            `json:"version_after"`
+	Changed       bool              `json:"changed"`
+	Set           []string          `json:"set"`
+	Unset         []string          `json:"unset"`
+	UnsetAbsent   []string          `json:"unset_absent"`
+	Digests       map[string]string `json:"digests"`
+	// Others is present for a write to a named environment that folds the
+	// default bundle in: the default's version just before and just after.
+	// They differ when somebody else wrote the default during this write,
+	// and the pair is marked unavailable when the console could not read
+	// the default on one side of it.
+	Others map[string]apiConfigVersionPair `json:"others,omitempty"`
+}
+
+// apiConfigVersionPair is one of a receipt's others. Unavailable is set
+// when the console could not read that layer on one side of the write or
+// both; the half it did read is kept, the other is "".
+type apiConfigVersionPair struct {
+	Before      string `json:"before"`
+	After       string `json:"after"`
+	Unavailable bool   `json:"unavailable"`
+}
+
+// apiConfigEffective is GET .../config/effective?host=: what one route's
+// stored config resolves to, layer by layer (#522 §4.4). The json tags are
+// the wire's, so `carlos env effective --json` re-encodes the fields this
+// CLI knows under the console's own names. A field a newer console adds is
+// dropped, not passed through: the output is typed, by choice.
+type apiConfigEffective struct {
+	Host        string             `json:"host"`
+	Environment string             `json:"environment"`
+	Owned       bool               `json:"owned"`
+	Layers      apiEffectiveLayers `json:"layers"`
+	Vars        []apiEffectiveVar  `json:"vars"`
+}
+
+// apiEffectiveLayers: a layer that is no part of the route's merge is absent
+// rather than empty (the default for an owned environment, the environment
+// for a route bound to none), hence the pointers.
+type apiEffectiveLayers struct {
+	Default     *apiLayerVersion `json:"default,omitempty"`
+	Environment *apiLayerVersion `json:"environment,omitempty"`
+	Overlay     *apiLayerVersion `json:"overlay,omitempty"`
+}
+
+type apiLayerVersion struct {
+	Name    string `json:"name,omitempty"`
+	Version string `json:"version"`
+}
+
+// apiEffectiveVar is one key as the route gets it. Value is a pointer
+// because an empty plain value and no value at all (a secret, or an
+// overlay's plain var) are different answers.
+type apiEffectiveVar struct {
+	Key     string   `json:"key"`
+	Kind    string   `json:"kind"`
+	Digest  string   `json:"digest"`
+	From    string   `json:"from"`
+	Value   *string  `json:"value,omitempty"`
+	Shadows []string `json:"shadows"`
+}
+
+// configEffective reads one route's effective config. host must be a route
+// of app; anything else is the gate's 404. That 404 is the same bytes an
+// unknown account or app, a non-member and a console with no effective door
+// at all get, so the message names --host and an older console as well as
+// the membership riddle, as restart's 404 does.
+func (s *apiSession) configEffective(ctx context.Context, a apiAcct, app, host string) (apiConfigEffective, error) {
+	status, body, err := s.getJSON(ctx, withQuery(apiPath(a, app, "/config/effective"), "host", host))
+	if err != nil {
+		return apiConfigEffective{}, err
+	}
+	if status == http.StatusNotFound && !hasJSONError(body) {
+		return apiConfigEffective{}, fmt.Errorf("%w. or %s is not one of this app's routes (check --host), or this console needs updating before carlos env effective can be used", notFoundErr(), host)
+	}
+	if status != http.StatusOK {
+		return apiConfigEffective{}, apiErrorFromBody(status, body)
+	}
+	var out apiConfigEffective
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiConfigEffective{}, fmt.Errorf("config: unreadable response: %w", err)
+	}
+	// [] rather than null, so --json never prints a null where the console
+	// meant "shadows nothing".
+	if out.Vars == nil {
+		out.Vars = []apiEffectiveVar{}
+	}
+	for i := range out.Vars {
+		if out.Vars[i].Shadows == nil {
+			out.Vars[i].Shadows = []string{}
+		}
+	}
+	return out, nil
 }
 
 // apiConfigRestart mirrors the console's own restart notice across the wire

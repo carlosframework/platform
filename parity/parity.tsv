@@ -53,6 +53,8 @@ env-environments	config	both	env environments	GET /a/{sqid}/apps/{app}/settings/
 env-exec-delivery	config	gap	env exec-delivery		wp-settings		
 env-sync	config	gap	env sync		wp-settings		
 env-ownership	config	gap	env adopt ; env release ; env fork		wp-settings		
+env-effective	config	gap	env effective		wp-settings		Which config layer each of one route's keys comes from. The settings page shows each bundle, not one route's result.
+env-digest	config	cli-only	env digest				Computes a digest on this machine.
 secrets	config	both	secrets set ; secrets unset ; secrets list	GET /a/{sqid}/apps/{app}/settings/{section} ; POST /a/{sqid}/apps/{app}/settings/environments			The browser seals the value before it is sent.
 secrets-genkey	config	cli-only	secrets genkey				The private key must stay on this machine.
 secrets-fingerprint	config	cli-only	secrets fingerprint				Reads a key file on this machine.

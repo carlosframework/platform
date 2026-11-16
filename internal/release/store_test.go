@@ -394,3 +394,34 @@ func TestNewS3StoreInPinsTheRegion(t *testing.T) {
 		t.Fatalf("region = %q, want eu-west-1", got)
 	}
 }
+
+// TestHasAtomicConditionalPut pins which stores may carry a console's
+// conditional config write (config receipts spec §4.5): the S3 store, whose
+// If-Match is checked by the bucket whoever wrote in between, and not
+// DirStore, whose check is a mutex inside one process. The S3 store is
+// built by the deployment constructor the console uses, and a prefix store
+// keeps the answer of the store beneath it.
+func TestHasAtomicConditionalPut(t *testing.T) {
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_ACCESS_KEY_ID", "k")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "s")
+	s3, err := NewDeploymentS3Store(context.Background(), "b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := NewDirStore(t.TempDir())
+	for _, c := range []struct {
+		name string
+		s    Store
+		want bool
+	}{
+		{"S3Store", s3, true},
+		{"DirStore", dir, false},
+		{"prefix over S3Store", NewPrefixStore(s3, "fleets/pi/"), true},
+		{"prefix over DirStore", NewPrefixStore(dir, "fleets/pi/"), false},
+	} {
+		if got := HasAtomicConditionalPut(c.s); got != c.want {
+			t.Errorf("HasAtomicConditionalPut(%s) = %v, want %v", c.name, got, c.want)
+		}
+	}
+}

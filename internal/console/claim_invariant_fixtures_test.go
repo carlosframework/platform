@@ -860,6 +860,7 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/apps/{account}/{app}/availability":          claimRead("reads availability counts"),
 	"route GET /api/cli/apps/{account}/{app}/channels":              claimRead("reads channel pointers"),
 	"route GET /api/cli/apps/{account}/{app}/config":                claimRead("reads app config metadata (never secret values)"),
+	"route GET /api/cli/apps/{account}/{app}/config/effective":      claimRead("reads one route's config layers, versions and digests (never secret values)"),
 	"route GET /api/cli/apps/{account}/{app}/db/{host}/ltx/{level}": claimRead("serves exact LTX versions through lease.VersionedStore reads only"),
 	"route GET /api/cli/apps/{account}/{app}/domains":               claimRead("lists domain claims"),
 	"route GET /api/cli/apps/{account}/{app}/domains/{host}":        claimRead("reads one domain claim and its DNS status"),

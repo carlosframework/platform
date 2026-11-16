@@ -92,12 +92,12 @@ func claimRawApplyAtVersion(ctx context.Context, s release.Store, acct, app, env
 	if err != nil {
 		return 0, err
 	}
-	removed, _, wrote, err := applyAtExpecting(ctx, s, key, app, bundle, &want, sets, unsets)
+	r, _, wrote, err := applyAtExpecting(ctx, s, key, app, bundle, &want, "", sets, unsets)
 	if err != nil {
 		return 0, err
 	}
 	if wrote {
 		touchLogged(ctx, s, acct, app)
 	}
-	return removed, nil
+	return len(r.Unset), nil
 }

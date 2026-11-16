@@ -343,7 +343,9 @@ func TestScanRefusesAStoreBoundToAnOwnedEnvironment(t *testing.T) {
 }
 
 // TestApplyCallersAreTheKnownWalks is §8.18: every appconfig.Apply,
-// ApplyEnvironment and ApplyEnvironmentOwned caller outside
+// ApplyEnvironment and ApplyEnvironmentOwned caller (and every other bundle
+// writer named in the switch below, the conditional ApplyIf and
+// ApplyEnvironmentOwnedIf of #522 included) outside
 // internal/console and internal/appconfig is one of the two walks, and
 // the console's own callers are exactly the files pinned here, so a new
 // writer into bundles cannot appear unreviewed.
@@ -377,7 +379,10 @@ func TestApplyCallersAreTheKnownWalks(t *testing.T) {
 				return true
 			}
 			switch sel.Sel.Name {
-			case "Apply", "ApplyEnvironment", "ApplyAtVersion", "ApplyEnvironmentOwned", "SetEnv", "SetSecret", "SaveEnvironment", "SetEnvironmentOwner", "ForkEnvironment", "ApplyInstance":
+			case "Apply", "ApplyEnvironment", "ApplyAtVersion", "ApplyEnvironmentOwned", "SetEnv", "SetSecret", "SaveEnvironment", "SetEnvironmentOwner", "ForkEnvironment", "ApplyInstance",
+				// #522's conditional writers: the same bundles, the same CAS,
+				// with a version precondition and a receipt.
+				"ApplyIf", "ApplyEnvironmentOwnedIf":
 				if callers[rel] == nil {
 					callers[rel] = map[string]bool{}
 				}
@@ -415,7 +420,7 @@ func TestApplyCallersAreTheKnownWalks(t *testing.T) {
 	// events key (default bundle only), the scan callback secret (default
 	// bundle only), the config doors, and the ownership doors.
 	consoleWant := []string{
-		"internal/console/apiconfig.go",   // the config doors, a team's through ApplyEnvironmentOwned
+		"internal/console/apiconfig.go",   // the config doors through ApplyIf, a team's through ApplyEnvironmentOwnedIf
 		"internal/console/apienv.go",      // adopt, release and fork
 		"internal/console/apimail.go",     // CARLOS_MAIL_EVENTS_KEY, default bundle only
 		"internal/console/apiscan.go",     // the scan callback secret's removal, default bundle only
@@ -435,11 +440,13 @@ func TestApplyCallersAreTheKnownWalks(t *testing.T) {
 		t.Errorf("console callers of appconfig writers =\n%s\nwant\n%s", strings.Join(consoleGot, "\n"), strings.Join(consoleWant, "\n"))
 	}
 	// The default-bundle-only callers write through Apply and never
-	// ApplyEnvironment, ApplyEnvironmentOwned or ApplyAtVersion (which
-	// takes an environment): the scan secret and the mail-events key are
-	// not delivered to an owned environment.
+	// ApplyEnvironment, ApplyEnvironmentOwned, ApplyAtVersion or ApplyIf
+	// (which take an environment) or ApplyEnvironmentOwnedIf: the scan
+	// secret and the mail-events key are not delivered to an owned
+	// environment.
 	for _, file := range []string{"internal/console/apimail.go", "internal/console/scankeysync.go", "internal/console/apiscan.go"} {
-		if callers[file]["ApplyEnvironment"] || callers[file]["ApplyEnvironmentOwned"] || callers[file]["ApplyAtVersion"] {
+		if callers[file]["ApplyEnvironment"] || callers[file]["ApplyEnvironmentOwned"] || callers[file]["ApplyAtVersion"] ||
+			callers[file]["ApplyIf"] || callers[file]["ApplyEnvironmentOwnedIf"] {
 			t.Errorf("%s writes a named environment; §3a delivers its value to the default bundle only", file)
 		}
 	}

@@ -84,6 +84,7 @@ route GET /api/cli/apps/{account}/{app}/assets
 route GET /api/cli/apps/{account}/{app}/availability
 route GET /api/cli/apps/{account}/{app}/channels
 route GET /api/cli/apps/{account}/{app}/config
+route GET /api/cli/apps/{account}/{app}/config/effective
 route GET /api/cli/apps/{account}/{app}/db/{host}/ltx/{level}
 route GET /api/cli/apps/{account}/{app}/db/{host}/ltx/{level}/{span}
 route GET /api/cli/apps/{account}/{app}/domains
