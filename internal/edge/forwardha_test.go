@@ -74,6 +74,9 @@ type fwAct struct {
 	asked       atomic.Int64
 	mu          sync.Mutex
 	notes       []fwNote
+	// noteC, when set, is sent every note once it is recorded, so a test
+	// can wait for one instead of sleeping. Give it room for every note.
+	noteC chan fwNote
 }
 
 type fwNote struct {
@@ -107,9 +110,25 @@ func (a *fwAct) ForwardTarget(_ context.Context, _ registry.Route, _ func() boxc
 }
 
 func (a *fwAct) NoteForward(host string, res ForwardResult) {
+	n := fwNote{host, res}
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.notes = append(a.notes, fwNote{host, res})
+	a.notes = append(a.notes, n)
+	a.mu.Unlock()
+	if a.noteC != nil {
+		a.noteC <- n
+	}
+}
+
+// nextNote waits for the next note on noteC.
+func (a *fwAct) nextNote(t *testing.T) fwNote {
+	t.Helper()
+	select {
+	case n := <-a.noteC:
+		return n
+	case <-time.After(10 * time.Second):
+		t.Fatalf("no note within 10 s; noted %+v", a.noted())
+		return fwNote{}
+	}
 }
 
 func (a *fwAct) noted() []fwNote {
@@ -1438,6 +1457,17 @@ func (w fwFinalRecorder) WriteHeader(status int) {
 	w.ResponseRecorder.WriteHeader(status)
 }
 
+// ShortenHolderSilenceForTest sets the time a connected holder may send no
+// final headers before it is reported silent (holderHeaderSuspectAfter,
+// 3 s in production) to d until the test ends. A test that needs the report
+// shortens the window and waits for the report, not three seconds.
+func ShortenHolderSilenceForTest(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := holderHeaderSuspectAfter
+	holderHeaderSuspectAfter = d
+	t.Cleanup(func() { holderHeaderSuspectAfter = old })
+}
+
 // ForwardHolderForTest keeps the real signed-hop proxy and callback path while
 // redirecting its TLS transport to a loopback test server. The external-package
 // witness uses this to connect the edge to the real activator without a cycle.
@@ -1514,7 +1544,8 @@ func TestCanceledHolderDoesNotConfirm(t *testing.T) {
 func TestSlowHolderResponseIsNotAborted(t *testing.T) {
 	for _, informational := range []bool{false, true} {
 		t.Run(fmt.Sprint(informational), func(t *testing.T) {
-			fw := &fwAct{}
+			ShortenHolderSilenceForTest(t, 100*time.Millisecond)
+			fw := &fwAct{noteC: make(chan fwNote, 8)}
 			started, headers, body := make(chan struct{}), make(chan struct{}), make(chan struct{})
 			var writes atomic.Int32
 			ctx, cancel := context.WithCancel(t.Context())
@@ -1552,7 +1583,7 @@ func TestSlowHolderResponseIsNotAborted(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("server never received request")
 			}
-			time.Sleep(3200 * time.Millisecond)
+			fw.nextNote(t)
 			notes := fw.noted()
 			if len(notes) != 1 || notes[0].res.Outcome != ForwardSilent || notes[0].res.Gen != 7 || notes[0].res.Ref != "betty" || notes[0].host != fwHost {
 				cancel()
@@ -1565,14 +1596,13 @@ func TestSlowHolderResponseIsNotAborted(t *testing.T) {
 			default:
 			}
 			if !informational {
-				// The three-second observation must still allow a twenty-second app.
-				time.Sleep(17 * time.Second)
+				// The observation must still allow an app far slower than
+				// its window: six more windows after the report, as the
+				// three-second window allowed a twenty-second app.
+				time.Sleep(6 * holderHeaderSuspectAfter)
 			}
 			close(headers)
-			deadline := time.Now().Add(time.Second)
-			for len(fw.noted()) < 2 && time.Now().Before(deadline) {
-				time.Sleep(time.Millisecond)
-			}
+			fw.nextNote(t)
 			notes = fw.noted()
 			if len(notes) != 2 || notes[1].res.Status != http.StatusCreated || notes[1].res.Outcome != ForwardDone {
 				cancel()
@@ -1596,6 +1626,9 @@ func TestSlowHolderResponseIsNotAborted(t *testing.T) {
 }
 
 func TestCanceledHolderDoesNotConfirmNearThreshold(t *testing.T) {
+	// Cancelled 200 ms before the window ends and checked 300 ms after
+	// cancelling, the margins the three-second window had.
+	ShortenHolderSilenceForTest(t, 500*time.Millisecond)
 	fw := &fwAct{}
 	started := make(chan struct{})
 	ctx, cancel := context.WithCancel(t.Context())
@@ -1649,6 +1682,7 @@ func TestSlowHolderResponseIsNotAbortedAfterHeaderDisconnect(t *testing.T) {
 }
 
 func TestSilentHolderObservationJoinsCallback(t *testing.T) {
+	ShortenHolderSilenceForTest(t, 100*time.Millisecond)
 	started, release := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
 	ctx, stop := observeHolderHeaders(t.Context(), func() {

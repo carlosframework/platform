@@ -506,7 +506,10 @@ func (e *Edge) handoverInRegion(v string, rt registry.Route) (handoverNext, bool
 	return handoverNext{ref: ref, dial: dial}, true
 }
 
-const holderHeaderSuspectAfter = 3 * time.Second
+// holderHeaderSuspectAfter is how long a connected holder may send no final
+// headers before observeHolderHeaders reports silence. A var only so a test
+// can shorten it.
+var holderHeaderSuspectAfter = 3 * time.Second
 
 // Observation never cancels the transport. Joining at final headers orders
 // their confirmation after any suspicion already being reported. Joining on

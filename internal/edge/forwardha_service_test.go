@@ -31,8 +31,42 @@ func holderService(t *testing.T) (*activator.Service, registry.Route, *locktest.
 	return a, rt, fx
 }
 
+// silenceSignal is the activator with a signal sent once it has handled a
+// silent-holder note, so a test waits for the report instead of sleeping
+// past the window.
+type silenceSignal struct {
+	*activator.Service
+	silent chan struct{}
+}
+
+func newSilenceSignal(a *activator.Service) *silenceSignal {
+	return &silenceSignal{Service: a, silent: make(chan struct{}, 8)}
+}
+
+func (f *silenceSignal) NoteForward(host string, res edge.ForwardResult) {
+	f.Service.NoteForward(host, res)
+	if res.Outcome == edge.ForwardSilent {
+		select {
+		case f.silent <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// wait waits for the next silent-holder note to be handled.
+func (f *silenceSignal) wait(t *testing.T) {
+	t.Helper()
+	select {
+	case <-f.silent:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the silent holder was never reported")
+	}
+}
+
 func TestSilentHolderRevalidatesOnceThroughEdge(t *testing.T) {
+	edge.ShortenHolderSilenceForTest(t, 100*time.Millisecond)
 	a, rt, fx := holderService(t)
+	fw := newSilenceSignal(a)
 	d := a.ForwardTarget(t.Context(), rt, nil)
 	if d.Ref != "betty" {
 		t.Fatalf("discovery: %+v", d)
@@ -42,7 +76,7 @@ func TestSilentHolderRevalidatesOnceThroughEdge(t *testing.T) {
 	started := make(chan struct{})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	forward := edge.ForwardHolderForTest(t, a, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	forward := edge.ForwardHolderForTest(t, fw, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writes.Add(1)
 		close(started)
 		<-r.Context().Done()
@@ -56,7 +90,7 @@ func TestSilentHolderRevalidatesOnceThroughEdge(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no request")
 	}
-	time.Sleep(3200 * time.Millisecond)
+	fw.wait(t)
 	if got, hit := a.ForwardTargetFromMemory(rt, nil); !hit || got.Refuse || got.Ref != "betty" {
 		t.Fatalf("silence alone refused: %+v", got)
 	}
@@ -109,12 +143,14 @@ func TestSlowHolderResponseIsNotAbortedThroughEdge(t *testing.T) {
 	}
 	for _, newer := range []bool{false, true} {
 		t.Run(map[bool]string{false: "same holder", true: "new holder"}[newer], func(t *testing.T) {
+			edge.ShortenHolderSilenceForTest(t, 100*time.Millisecond)
 			a, rt, _ := holderService(t)
+			fw := newSilenceSignal(a)
 			d := a.ForwardTarget(t.Context(), rt, nil)
 			headers, body := make(chan struct{}), make(chan struct{})
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			forward := edge.ForwardHolderForTest(t, a, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			forward := edge.ForwardHolderForTest(t, fw, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusEarlyHints)
 				select {
 				case <-headers:
@@ -132,7 +168,7 @@ func TestSlowHolderResponseIsNotAbortedThroughEdge(t *testing.T) {
 			}))
 			done := make(chan edge.ForwardResult, 1)
 			go func() { done <- forward(ctx, d) }()
-			time.Sleep(3200 * time.Millisecond)
+			fw.wait(t)
 			if got, hit := a.ForwardTargetFromMemory(rt, nil); !hit || got.Refuse || got.Ref != "betty" {
 				cancel()
 				<-done
@@ -184,6 +220,7 @@ func (f *pausedSilentForwarder) NoteForward(host string, res edge.ForwardResult)
 func TestSilentHolderNewOwnershipDuringTimer(t *testing.T) {
 	for _, owner := range []string{"carol", "annie"} {
 		t.Run(owner, func(t *testing.T) {
+			edge.ShortenHolderSilenceForTest(t, 100*time.Millisecond)
 			a, rt, _ := holderService(t)
 			d := a.ForwardTarget(t.Context(), rt, nil)
 			fw := &pausedSilentForwarder{Service: a, started: make(chan struct{}), release: make(chan struct{})}
@@ -217,15 +254,18 @@ func TestSilentHolderNewOwnershipDuringTimer(t *testing.T) {
 	}
 }
 
+// The window stays at its production three seconds here: the twenty seconds
+// are the app's, measured against the activator's own timers.
 func TestSlowHolderTwentySecondHeadersKeepForwarding(t *testing.T) {
 	a, rt, fx := holderService(t)
+	fw := newSilenceSignal(a)
 	d := a.ForwardTarget(t.Context(), rt, nil)
 	var writes atomic.Int32
 	headers := make(chan struct{})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	arrived := make(chan time.Time, 1)
-	forward := edge.ForwardHolderForTest(t, a, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	forward := edge.ForwardHolderForTest(t, fw, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if writes.Add(1) == 1 {
 			arrived <- time.Now()
 		}
@@ -243,7 +283,7 @@ func TestSlowHolderTwentySecondHeadersKeepForwarding(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("holder did not receive original POST")
 	}
-	time.Sleep(3300 * time.Millisecond)
+	fw.wait(t)
 	for range 3 {
 		next := a.ForwardTarget(ctx, rt, nil)
 		if next.Refuse || next.Ref != "betty" {

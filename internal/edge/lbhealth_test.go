@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -64,9 +65,11 @@ func fallbackGet(e *Edge, method, path, host string) *httptest.ResponseRecorder 
 }
 
 // healthyState meets every condition now.
-func healthyState() *lbhealth.State {
+func healthyState() *lbhealth.State { return healthyStateAt(time.Now()) }
+
+// healthyStateAt is healthyState with every beat taken at now.
+func healthyStateAt(now time.Time) *lbhealth.State {
 	s := &lbhealth.State{}
-	now := time.Now()
 	s.SetHosting(true)
 	s.MapLoaded()
 	s.KeyLoaded()
@@ -152,16 +155,23 @@ func TestHomeMapFeedsTheHealthState(t *testing.T) {
 	h := &lbhealth.State{}
 	m := newHomeMap(s, "annie")
 	m.health = h
+	// The map stamps its attempts on its own clock, so the test moves time
+	// on rather than sleeping.
+	clk := &testClock{t: time.Now()}
+	m.now = clk.now
 	refreshHomeMap(t, m)
-	now := time.Now()
+	now := clk.now()
 	failing := strings.Join(h.Failing(now), ",")
 	if strings.Contains(failing, lbhealth.CondForwarding) || strings.Contains(failing, lbhealth.CondRefresh) {
 		t.Fatalf("after a good refresh: %s", failing)
 	}
 
-	// A bucket outage: the attempt fails but finishes, and the latches hold.
+	// A bucket outage a minute later: the attempt fails but finishes, and
+	// the latches hold. A window after it, the good refresh's stamp has
+	// aged out, so only the failed attempt's own stamp keeps it fresh.
+	clk.advance(time.Minute)
 	s.down = true
-	before := time.Now()
+	before := clk.now()
 	if err := m.Refresh(context.Background()); err == nil {
 		t.Fatal("refresh against a down bucket succeeded")
 	}
@@ -175,15 +185,15 @@ func TestHomeMapFeedsTheHealthState(t *testing.T) {
 	// A stamp taken at entry would be fresh here.
 	s.down = false
 	s.block, s.entered = make(chan struct{}), make(chan struct{}, 1)
-	time.Sleep(1200 * time.Millisecond)
-	t0 := time.Now()
+	clk.advance(1200 * time.Millisecond)
+	t0 := clk.now()
 	done := make(chan struct{})
 	go func() { _ = m.Refresh(context.Background()); close(done) }()
 	<-s.entered
 	if got := strings.Join(h.Failing(t0.Add(lbhealth.RefreshWindow-time.Second)), ","); !strings.Contains(got, lbhealth.CondRefresh) {
 		t.Fatalf("a refresh stuck inside its attempt was stamped at entry: %s", got)
 	}
-	stuckAt := time.Now()
+	stuckAt := clk.now()
 	if got := strings.Join(h.Failing(stuckAt.Add(lbhealth.RefreshWindow+time.Second)), ","); !strings.Contains(got, lbhealth.CondRefresh) {
 		t.Fatalf("a refresh stuck for longer than the window still counts: %s", got)
 	}
@@ -229,16 +239,32 @@ func TestRegistryWatchBeats(t *testing.T) {
 	t.Cleanup(e.probers.Stop)
 	h := &lbhealth.State{}
 	e.lbHealth = h
-	stop := make(chan struct{})
-	t.Cleanup(func() { close(stop) })
-	go e.Watch(stop)
-	deadline := time.Now().Add(5 * time.Second)
-	for strings.Contains(strings.Join(h.Failing(time.Now()), ","), lbhealth.CondEdge) {
-		if time.Now().After(deadline) {
-			t.Fatal("the registry watch never beat")
-		}
-		time.Sleep(50 * time.Millisecond)
+	tick := tickedWatch(t, e)
+	// The tick channel is unbuffered: the second send returns only once the
+	// first poll is wholly handled.
+	sendTick(t, tick)
+	sendTick(t, tick)
+	if strings.Contains(strings.Join(h.Failing(time.Now()), ","), lbhealth.CondEdge) {
+		t.Fatal("the registry watch never beat")
 	}
+}
+
+// tickedWatch runs e.Watch on a test tick channel in place of its 2 s
+// ticker and returns the channel. Cleanup stops Watch and waits for it.
+func tickedWatch(t *testing.T, e *Edge) chan<- time.Time {
+	t.Helper()
+	tick := make(chan time.Time)
+	e.watchTick = tick
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		e.Watch(stop)
+		close(done)
+	}()
+	t.Cleanup(func() {
+		close(stop)
+		<-done
+	})
+	return tick
 }
 
 // A certificate mirror whose first list fails has loaded nothing: the
@@ -295,18 +321,20 @@ func TestRegistryWatchDoesNotBeatOnFingerprintError(t *testing.T) {
 	e.reg = failingFingerprint(t)
 	h := &lbhealth.State{}
 	e.lbHealth = h
-	stop := make(chan struct{})
-	t.Cleanup(func() { close(stop) })
-	go e.Watch(stop)
-	time.Sleep(5 * time.Second)
+	tick := tickedWatch(t, e)
+	// Three sends: the first two polls are wholly handled, each one failed.
+	for range 3 {
+		sendTick(t, tick)
+	}
 	if !strings.Contains(strings.Join(h.Failing(time.Now()), ","), lbhealth.CondEdge) {
 		t.Fatal("a failing Fingerprint beat")
 	}
 }
 
-// wedgedProbe runs an edge over a state that is healthy at setup (every beat
-// taken then), so only the edge's beat can still move, and reports what is
-// failing a little before the window ends.
+// wedgedProbe runs an edge over a state that was healthy five seconds ago
+// (every beat taken then), so only the edge's beat can still move, ticks the
+// registry watch twice by hand, and reports what is failing a little before
+// the window ends.
 func wedgedProbe(t *testing.T, wedge bool) (failing string) {
 	t.Helper()
 	old := servingProbeTimeout
@@ -318,7 +346,9 @@ func wedgedProbe(t *testing.T, wedge bool) (failing string) {
 	}
 	t.Cleanup(e.probers.Stop)
 	e.EnableCache(NewCache(10, 1<<20))
-	h := healthyState()
+	// Setup's beats are taken five seconds back, where waiting five seconds
+	// for the watch's own ticker used to leave them.
+	h := healthyStateAt(time.Now().Add(-5 * time.Second))
 	h.SetActivator(time.Now) // the activator is not what this test wedges
 	e.lbHealth = h
 	if wedge {
@@ -327,13 +357,26 @@ func wedgedProbe(t *testing.T, wedge bool) (failing string) {
 		e.cache.mu.Lock()
 		t.Cleanup(e.cache.mu.Unlock)
 	}
-	stop := make(chan struct{})
-	t.Cleanup(func() { close(stop) })
-	go e.Watch(stop)
-	time.Sleep(5 * time.Second)
-	// Set the clock 57s ahead: a beat from the last tick or two is still
-	// inside the 60s window, one from before the wedge (setup, 5s+ ago) is not.
-	now := time.Now().Add(lbhealth.HeartbeatWindow - 3*time.Second)
+	tick := tickedWatch(t, e)
+	// The tick channel is unbuffered: the second send returns only once the
+	// first poll is wholly handled, and a wedged path still lets the poll run.
+	sendTick(t, tick)
+	sendTick(t, tick)
+	// Set the clock 57s ahead: a beat from the ticks is still inside the 60s
+	// window, one from before the wedge (setup, 5s back) is not.
+	ahead := func() time.Time { return time.Now().Add(lbhealth.HeartbeatWindow - 3*time.Second) }
+	if !wedge {
+		// A free path's probe can still lose to servingProbeTimeout on a
+		// loaded box, and that poll records no beat: keep polling until one
+		// beats, within a bound. The wedged case takes no retries, so a
+		// retry cannot hide a beat it should never emit.
+		deadline := time.Now().Add(5 * time.Second)
+		for slices.Contains(h.Failing(ahead()), lbhealth.CondEdge) && time.Now().Before(deadline) {
+			sendTick(t, tick)
+			sendTick(t, tick)
+		}
+	}
+	now := ahead()
 	got := h.Failing(now)
 	w := httptest.NewRecorder()
 	lbhealth.Serve(w, httptest.NewRequest(http.MethodGet, lbhealth.Path, nil), h, now)
