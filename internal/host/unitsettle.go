@@ -29,6 +29,7 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/upstreamguard"
 )
 
 type unitProps struct {
@@ -294,7 +295,8 @@ func unitSettleTimeout(getenv func(string) string) time.Duration {
 // routeReady is the readiness check for rt's effective upstream (spec §2.4):
 // Socket wins over Addr. With a configured probe it is an HTTP GET; without
 // one, a connect. nil when the route has no upstream: settle then requires
-// the unit to stay active for its Hold.
+// the unit to stay active for its Hold. Both dial through upstreamguard
+// (readyConnect, readyProbe).
 func routeReady(rt registry.Route, timeout time.Duration) func() error {
 	network, address := "unix", rt.Socket
 	if address == "" {
@@ -304,13 +306,7 @@ func routeReady(rt registry.Route, timeout time.Duration) func() error {
 		return nil
 	}
 	if rt.Health == "" {
-		return func() error {
-			c, err := net.DialTimeout(network, address, timeout)
-			if err != nil {
-				return fmt.Errorf("connect %s: %w", address, err)
-			}
-			return c.Close()
-		}
+		return readyConnect(net.Dialer{}, network, address, timeout)
 	}
 	var h provision.Health
 	if err := json.Unmarshal([]byte(rt.Health), &h); err != nil {
@@ -321,10 +317,31 @@ func routeReady(rt registry.Route, timeout time.Duration) func() error {
 	if hostHdr == "" {
 		hostHdr = rt.Host
 	}
+	return readyProbe(net.Dialer{}, network, address, h, hostHdr, timeout)
+}
+
+// readyConnect is routeReady's connect check, dialing with base (a test sets
+// its Resolver) behind upstreamguard: a TCP upstream is route-supplied, so a
+// link-local or IMDS destination is refused after resolution and before
+// connect. A unix socket path passes the guard.
+func readyConnect(base net.Dialer, network, address string, timeout time.Duration) func() error {
+	base.Timeout = timeout
+	dialer := upstreamguard.Dialer(base)
+	return func() error {
+		c, err := dialer.Dial(network, address)
+		if err != nil {
+			return fmt.Errorf("connect %s: %w", address, err)
+		}
+		return c.Close()
+	}
+}
+
+// readyProbe is routeReady's HTTP probe, dialing as readyConnect does.
+func readyProbe(base net.Dialer, network, address string, h provision.Health, hostHdr string, timeout time.Duration) func() error {
+	dialer := upstreamguard.Dialer(base)
 	client := &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }, Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, network, address)
+			return dialer.DialContext(ctx, network, address)
 		},
 	}}
 	return func() error {
@@ -335,7 +352,7 @@ func routeReady(rt registry.Route, timeout time.Duration) func() error {
 		req.Host = hostHdr
 		resp, err := client.Do(req)
 		if err != nil {
-			return fmt.Errorf("dial: %v", err)
+			return fmt.Errorf("dial: %w", err)
 		}
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 		resp.Body.Close()

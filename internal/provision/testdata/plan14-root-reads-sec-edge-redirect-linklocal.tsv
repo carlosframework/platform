@@ -1,0 +1,7 @@
+# Census overlay sec-edge-redirect-linklocal, written by census-propose (#369). census-ruling-sec-edge-redirect-linklocal, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-sec-edge-redirect-linklocal.md.
+# 1 body, 0 sites, 4 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+internal/host/unitsettle.go	routeReady	authority	B3,J1,J4	root-route;rev3=census-ruling-sec-edge-redirect-linklocal;basis=same reads (Socket, Addr, Health, Host); the connect and the HTTP probe move into readyConnect/readyProbe, which dial through upstreamguard and so refuse a link-local or IMDS upstream after resolution, before connect; unix sockets, timeout and probe unchanged; no read added	registry:Addr@160,registry:Health@211,registry:Health@352,registry:Host@554,registry:Socket@102	28727e6d1982928fec940b8b4be5ff0f70a88cd74818f027b7f0510d9209ddf8
+@coverage	internal/activator	b638116af5b710dd44ac56956f6cf627d881f87f22ed48de22c057d4efc94ada
+@coverage	internal/edge	489fb5122e86036adb06ffb77fb8aaa79767d3dbb64458dd718fa5b667945edf
+@coverage	internal/host	80e3a350373509c6d7d074c2b06512206200a3369a86298d4cdae3ca42eafa1c
+@coverage	internal/upstreamguard	2da6f647eb21296c5af4af7496adf65340a6cc9f82ab4501ff8f4e92063fc6b9

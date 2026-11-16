@@ -51,6 +51,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os/exec"
 	"strings"
@@ -64,6 +65,7 @@ import (
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/upstreamguard"
 )
 
 // UnitName is the systemd unit backing a unit-backed tenant's route —
@@ -264,13 +266,30 @@ func (unitRep) Close(context.Context) error { return nil }
 // that can't accept a unix listener yet; see the carlos-app@.socket unit's
 // fallback note).
 func waitHealthyAddr(addr string, timeout time.Duration) error {
+	return waitHealthyAddrVia(net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}, addr, timeout)
+}
+
+// waitHealthyAddrVia is waitHealthyAddr dialing with base (a test sets its
+// Resolver) behind upstreamguard: rt.Addr is route-supplied, so a link-local
+// or IMDS destination is refused after resolution and before connect, and
+// that refusal ends the wait at once. The transport is the default one's
+// settings without the environment proxy, so the guard judges the upstream
+// itself rather than a proxy.
+func waitHealthyAddrVia(base net.Dialer, addr string, timeout time.Duration) error {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	tr.DialContext = upstreamguard.Dialer(base).DialContext
+	defer tr.CloseIdleConnections()
 	deadline := time.Now().Add(timeout)
-	client := healthClient(&http.Client{Timeout: 3 * time.Second})
+	client := healthClient(&http.Client{Timeout: 3 * time.Second, Transport: tr})
 	var last error
 	var poll time.Duration
 	for time.Now().Before(deadline) {
 		if last = probeHealth(client, "http://"+addr+"/"); last == nil {
 			return nil
+		}
+		if errors.Is(last, upstreamguard.ErrLinkLocal) {
+			return fmt.Errorf("instance health check: %w", last)
 		}
 		poll = nextHealthPoll(poll)
 		time.Sleep(poll)

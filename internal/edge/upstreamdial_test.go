@@ -1,0 +1,143 @@
+package edge
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/upstreamguard"
+	"github.com/carlosframework/platform/internal/upstreamguard/guardtest"
+)
+
+// proxyErr serves one request through p and returns the status and the
+// error p's ErrorHandler was handed (nil if it was not called), keeping the
+// production ErrorHandler's answer.
+func proxyErr(t *testing.T, p *httputil.ReverseProxy) (int, error) {
+	t.Helper()
+	var got error
+	orig := p.ErrorHandler
+	p.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		got = err
+		orig(w, r, err)
+	}
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://shop.example.com/", nil))
+	return rec.Code, got
+}
+
+// TestTCPProxyRefusesNameResolvingToIMDS: an upstream NAME is checked after
+// resolution, at the address the dialer is about to connect to. imds.test
+// resolves (through a fake DNS zone, guardtest.Resolver) to 169.254.169.254; the
+// Control hook runs before connect, so nothing is connected and the request
+// answers 502 with the refusal as its cause.
+func TestTCPProxyRefusesNameResolvingToIMDS(t *testing.T) {
+	d := upstreamDialer()
+	d.Resolver = guardtest.Resolver(t, "imds.test", "169.254.169.254")
+	p := tcpProxy("imds.test:80", localHold{dialer: d.DialContext})
+	code, err := proxyErr(t, p)
+	if code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", code)
+	}
+	if !errors.Is(err, upstreamguard.ErrLinkLocal) {
+		t.Fatalf("proxy error = %v, want one wrapping upstreamguard.ErrLinkLocal", err)
+	}
+}
+
+// TestUpstreamDialSitesRefuseLinkLocal checks the production wiring: with
+// hold.dialer nil, as New leaves it, each of the three upstream dial sites
+// (tcpProxy, multiProxy, the prober's transport) dials through the guarded
+// dialer rather than the stdlib's default. Each nil check comes before any
+// dial, so a missing guard fails the test without connecting anywhere.
+func TestUpstreamDialSitesRefuseLinkLocal(t *testing.T) {
+	hold := defaultLocalHold()
+	if hold.dialer != nil {
+		t.Fatal("defaultLocalHold has a dialer; this test is about the nil (production) path")
+	}
+
+	t.Run("tcpProxy", func(t *testing.T) {
+		p := tcpProxy("169.254.169.254:80", hold)
+		tr, ok := p.Transport.(*http.Transport)
+		if !ok || tr.DialContext == nil {
+			t.Fatal("tcpProxy transport has no DialContext: it would dial with the stdlib's unguarded default")
+		}
+		code, err := proxyErr(t, p)
+		if code != http.StatusBadGateway || !errors.Is(err, upstreamguard.ErrLinkLocal) {
+			t.Fatalf("status = %d, err = %v; want 502 wrapping upstreamguard.ErrLinkLocal", code, err)
+		}
+	})
+
+	t.Run("prober", func(t *testing.T) {
+		ps := newProberSet(hold)
+		tr, ok := ps.client.Transport.(*http.Transport)
+		if !ok || tr.DialContext == nil {
+			t.Fatal("prober transport has no DialContext: it would dial with the stdlib's unguarded default")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		conn, err := tr.DialContext(ctx, "tcp", "169.254.169.254:80")
+		if conn != nil {
+			conn.Close()
+		}
+		if !errors.Is(err, upstreamguard.ErrLinkLocal) {
+			t.Fatalf("probe dial err = %v, want upstreamguard.ErrLinkLocal", err)
+		}
+	})
+
+	// multiProxy's fallback dialer is a closure variable the test cannot
+	// inspect, so its upstream is fe80::1 with no zone: unguarded, the kernel
+	// refuses that connect locally (no interface to send on); guarded, the
+	// Control hook refuses it first. Either way nothing leaves the box.
+	t.Run("multiProxy", func(t *testing.T) {
+		const host = "ha.example.com"
+		ps := newProberSet(hold)
+		defer ps.Stop()
+		ps.Sync(map[string]probeSpec{host: {Host: host, Addrs: []string{"[fe80::1]:80"}, Health: frozenHealth()}})
+		tr, ok := multiProxy(host, ps, hold).Transport.(*http.Transport)
+		if !ok {
+			t.Fatal("multiProxy transport is not an *http.Transport")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		conn, err := tr.DialContext(ctx, "tcp", multiDialHost)
+		if conn != nil {
+			conn.Close()
+		}
+		if !errors.Is(err, errNoLiveUpstream) || !strings.Contains(err.Error(), upstreamguard.ErrLinkLocal.Error()) {
+			t.Fatalf("multi dial err = %v, want errNoLiveUpstream naming upstreamguard.ErrLinkLocal", err)
+		}
+	})
+
+	// The guard must not cost a real upstream anything: loopback, through
+	// tcpProxy's local-hold path and through the prober.
+	t.Run("loopback allowed", func(t *testing.T) {
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer backend.Close()
+		addr := backend.Listener.Addr().String()
+
+		p := tcpProxy(addr, hold)
+		code, err := proxyErr(t, p)
+		if code != http.StatusOK || err != nil {
+			t.Fatalf("tcpProxy to %s: status = %d, err = %v; want 200", addr, code, err)
+		}
+
+		ps := newProberSet(hold)
+		tr := ps.client.Transport.(*http.Transport)
+		if tr.DialContext == nil {
+			t.Fatal("prober transport has no DialContext")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		conn, err := tr.DialContext(ctx, "tcp", addr)
+		if err != nil {
+			t.Fatalf("probe dial %s: %v", addr, err)
+		}
+		conn.Close()
+	})
+}

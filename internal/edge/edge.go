@@ -3864,7 +3864,14 @@ func (e *Edge) httpFallbackHandler() http.Handler {
 			http.Error(w, "Use HTTPS", http.StatusBadRequest)
 			return
 		}
-		http.Redirect(w, r, "https://"+host+r.URL.RequestURI(), http.StatusFound)
+		// Only a rooted path may follow the host: a rootless target
+		// ("x:@evil.example/p", "*") would otherwise splice itself onto the
+		// authority. Twin of console.redirectTarget (console imports edge).
+		uri := r.URL.RequestURI()
+		if !strings.HasPrefix(uri, "/") {
+			uri = "/"
+		}
+		http.Redirect(w, r, "https://"+host+uri, http.StatusFound)
 	})
 }
 
@@ -4002,18 +4009,19 @@ func unixProxy(socketPath string) *httputil.ReverseProxy {
 // A loopback upstream is this box's own process, so a refused dial there is
 // a restart in progress: the dial is retried for hold.dial (one deadline
 // fixed per dial) instead of 502ing at once. hold.dial <= 0, or a remote
-// addr, keeps the stock dialer (hold.dialer is nil in production).
+// addr, dials once. Either way the dial is upstreamDialer's (hold.dialer is
+// nil in production), which refuses link-local and IMDS addresses.
 func tcpProxy(addr string, hold localHold) *httputil.ReverseProxy {
+	dial := hold.dialer
+	if dial == nil {
+		dial = upstreamDialer().DialContext
+	}
 	tr := &http.Transport{
 		MaxIdleConns:    32,
 		IdleConnTimeout: 90 * time.Second,
-		DialContext:     hold.dialer,
+		DialContext:     dial,
 	}
 	if hold.dial > 0 && isLocalUpstream(addr) {
-		dial := hold.dialer
-		if dial == nil {
-			dial = (&net.Dialer{}).DialContext
-		}
 		tr.DialContext = func(ctx context.Context, network, a string) (net.Conn, error) {
 			return retryLocalDial(ctx, time.Now().Add(hold.dial), func(actx context.Context) (net.Conn, error) {
 				return dial(actx, network, a)
@@ -4108,7 +4116,7 @@ func multiProxy(host string, p *proberSet, hold localHold) *httputil.ReverseProx
 	var cursor atomic.Uint64
 	dial := hold.dialer
 	if dial == nil {
-		dial = (&net.Dialer{}).DialContext
+		dial = upstreamDialer().DialContext // refuses link-local and IMDS
 	}
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
