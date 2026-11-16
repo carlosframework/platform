@@ -466,10 +466,14 @@ func (s *Server) mailerUnarmedPass(ctx context.Context, rows []status.Box, now t
 	if unread == nil {
 		unread = map[string]bool{}
 	}
-	var fleets []registry.Fleet
+	var (
+		fleets []registry.Fleet
+		reg    consoleRegistry
+	)
 	fleetsRead := true
 	if s.cfg.Registry != "" {
-		reg, err := s.openPassRegistry()
+		var err error
+		reg, err = s.openPassRegistry()
 		if err == nil {
 			fleets, err = reg.ListFleets()
 		}
@@ -500,6 +504,18 @@ func (s *Server) mailerUnarmedPass(ctx context.Context, rows []status.Box, now t
 			alertReadFailed(ctx, fmt.Errorf("list %s: %w", prefix, err))
 			fleetsRead = false
 			continue
+		}
+		// A box the registry holds detached is no longer the fleet's: its
+		// report is neither signalled nor unknown, whatever it says.
+		detached, err := detachedFleetBoxes(ctx, reg, f.Name)
+		if err != nil {
+			alertReadFailed(ctx, fmt.Errorf("list fleet %s boxes: %w", f.Name, err))
+			fleetsRead = false
+			continue
+		}
+		fb = withoutDetached(fb, detached)
+		for label := range detached {
+			delete(funread, label)
 		}
 		for _, b := range fb {
 			b.Label = "fleets/" + f.Name + "/" + b.Label

@@ -280,3 +280,65 @@ func TestEnginePassMailerUnarmedFleetBox(t *testing.T) {
 		t.Fatalf("%d mailer_unarmed incidents open with the registry unreadable, want 1", n)
 	}
 }
+
+// TestEnginePassSkipsDetachedFleetBox: a box the registry holds detached
+// is no longer the fleet's, so its report raises nothing, even one still
+// fresh from a machine that runs on after the detach. Its active neighbour,
+// reporting the same unarmed route, still fires; and no fleet box report
+// raises box_silent, which judges the platform's own boxes only.
+func TestEnginePassSkipsDetachedFleetBox(t *testing.T) {
+	ef := newEngineFixture(t, nil)
+	ef.operator(t, opA)
+	ctx := context.Background()
+	if _, err := ef.st.CreateApp("shop", "test", alertT0); err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(mailwire.SenderView{ID: mailwire.SenderAppID, Submission: &mailwire.Submission{On: true, At: alertT0}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	putAlertBody(t, ef.rel, mailwire.SenderKey(opsSqid, "shop", mailwire.SenderAppID), b)
+	if err := provision.CreateRecord(ctx, ef.rel, provision.Record{Schema: 1, Host: "shop.example.com", Slug: "shop",
+		App: "shop", Account: opsSqid, Channel: "stable", CreatedAt: alertT0}); err != nil {
+		t.Fatal(err)
+	}
+	reg := openTestReg(t, ef.consoleFixture)
+	t.Cleanup(func() { reg.Close() })
+	if _, err := reg.CreateFleet(registry.Fleet{Name: "own", Account: opsSqid, Bucket: "own-bucket"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, label := range []string{"fbox", "dbox"} {
+		if err := reg.AddFleetBox(registry.FleetBox{Fleet: "own", Label: label, TokenHash: strings.Repeat("a", 64)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reg.SetFleetBoxStatus("own", "dbox", "detached"); err != nil {
+		t.Fatal(err)
+	}
+	ef.fleetServices(t, map[string]bool{"keymail": true})
+	beat := func(at time.Time) {
+		ef.heartbeat(t, "box-1", at, &status.BoxMetrics{MailerArmed: true, RouteVersions: map[string]string{"shop.example.com": "v1"}})
+		for _, label := range []string{"fbox", "dbox"} {
+			body, err := json.Marshal(status.Box{GeneratedAt: at, Label: label, Metrics: &status.BoxMetrics{
+				RouteServing: map[string]string{"shop.example.com": "v1"}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			putAlertBody(t, ef.rel, "fleets/own/status/boxes/"+label+".json", body)
+		}
+	}
+	beat(alertT0)
+	ef.passAt(t, 0)
+	beat(alertT0.Add(4 * time.Minute))
+	ef.passesTo(t, time.Minute, 5*time.Minute)
+	fire := ef.mailsTo(opA)
+	if len(fire) != 1 || !strings.Contains(fire[0], "fleets/own/fbox") || strings.Contains(fire[0], "dbox") {
+		t.Fatalf("A got %v, want one mailer_unarmed fire for fleets/own/fbox, none for the detached dbox", fire)
+	}
+	if n := ef.count(t, `SELECT COUNT(*) FROM alert_incidents WHERE closed_at IS NULL AND rule = 'mailer_unarmed'`); n != 1 {
+		t.Fatalf("%d mailer_unarmed incidents open, want 1 (fbox only)", n)
+	}
+	if n := ef.count(t, `SELECT COUNT(*) FROM alert_incidents WHERE rule = 'box_silent'`); n != 0 {
+		t.Fatalf("%d box_silent incidents, want 0", n)
+	}
+}

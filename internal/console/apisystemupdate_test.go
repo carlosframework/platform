@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/publicrelease"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 )
@@ -698,5 +699,73 @@ func TestSystemDoorsRefuseBelowTheRegionalFloor(t *testing.T) {
 	}
 	if p := pointer(); !p.AllowBelowRegionalFloor {
 		t.Fatalf("the override's rollback pointer = %+v", p)
+	}
+}
+
+// TestSystemStatusHidesDetachedFleetBoxes: carlos fleets detach-box leaves
+// the box's report under fleets/<name>/status/boxes/, so system status
+// listed a detached box as UNREACHABLE for as long as the object stayed.
+// A fleet box whose registry row is detached is not listed; an active box,
+// fresh or stale, still is, and a stale one still reads stale; a label added
+// again shows again; and a platform box under the same label as a detached
+// fleet box is untouched.
+func TestSystemStatusHidesDetachedFleetBoxes(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-detached")
+	now := time.Now()
+	seedBox(t, fx, "gone", "linux-arm64", "stable", "v0.25.0") // a platform box
+
+	reg := openTestReg(t, fx)
+	t.Cleanup(func() { reg.Close() })
+	if err := reg.UpsertFleet(registry.Fleet{Name: "pi", Account: fx.sqid, Bucket: "pi-bucket"}); err != nil {
+		t.Fatal(err)
+	}
+	fleetStore := release.NewPrefixStore(fx.rel, "fleets/pi/")
+	for _, c := range []struct {
+		label string
+		at    time.Time
+	}{{"live", now}, {"dark", now.Add(-20 * time.Minute)}, {"gone", now.Add(-20 * time.Minute)}} {
+		if err := reg.AddFleetBox(registry.FleetBox{Fleet: "pi", Label: c.label, TokenHash: strings.Repeat("a", 64)}); err != nil {
+			t.Fatal(err)
+		}
+		b := status.CollectBox(nil, status.Probes{Release: "v0.25.0", Platform: "linux-amd64"}, c.at)
+		b.Label = c.label
+		if err := status.WriteBox(context.Background(), fleetStore, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reg.SetFleetBoxStatus("pi", "gone", "detached"); err != nil {
+		t.Fatal(err)
+	}
+
+	rows := func() map[string][]bool {
+		t.Helper()
+		st, out := getJSON(t, fx.ts.URL+"/api/cli/system/status", owner)
+		if st != http.StatusOK {
+			t.Fatalf("status = %d %v", st, out)
+		}
+		if out["partial"] != false {
+			t.Fatalf("partial = %v, want false", out["partial"])
+		}
+		got := map[string][]bool{}
+		for _, r := range out["boxes"].([]any) {
+			row := r.(map[string]any)
+			got[row["label"].(string)] = append(got[row["label"].(string)], row["stale"].(bool))
+		}
+		return got
+	}
+	got := rows()
+	want := map[string][]bool{"gone": {false}, "live": {false}, "dark": {true}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("rows (label: stale) = %v, want %v: the platform's gone, the fleet's live and dark, never the detached fleet box", got, want)
+	}
+
+	// add-box reactivates the detached label: its report shows again.
+	if err := reg.AddFleetBox(registry.FleetBox{Fleet: "pi", Label: "gone", TokenHash: strings.Repeat("b", 64)}); err != nil {
+		t.Fatal(err)
+	}
+	got = rows()
+	if len(got["gone"]) != 2 {
+		t.Fatalf("rows = %v, want the platform's gone and the reactivated fleet box gone", got)
 	}
 }

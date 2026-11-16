@@ -272,10 +272,11 @@ func (s *Server) systemBoxes(ctx context.Context, strict bool) ([]status.Box, bo
 }
 
 func (s *Server) systemBoxesFiltered(ctx context.Context, strict, skipRetiredGroups bool) ([]status.Box, bool, error) {
-	_, fleets, fleetsErr := s.systemFleets()
+	reg, fleets, fleetsErr := s.systemFleets()
 	// The platform's heartbeats and each fleet's are read at once, then
 	// taken in the order they were always taken: the platform's, then the
-	// fleets in registry order.
+	// fleets in registry order. Each fleet's reports drop the boxes its
+	// registry rows hold detached (withoutDetached).
 	type read struct {
 		boxes []status.Box
 		err   error
@@ -289,6 +290,14 @@ func (s *Server) systemBoxesFiltered(ctx context.Context, strict, skipRetiredGro
 	reads := make([]read, len(prefixes))
 	forEachLimit(len(prefixes), readConcurrency, func(i int) {
 		b, _, err := s.loadBoxes(ctx, s.cfg.Releases, prefixes[i])
+		if err == nil && i > 0 {
+			fleet := fleets[i-1].Name
+			detached, derr := detachedFleetBoxes(ctx, reg, fleet)
+			if derr != nil {
+				log.Printf("console: api system: fleet %s registry boxes: %v; showing every report", fleet, derr)
+			}
+			b = withoutDetached(b, detached)
+		}
 		reads[i] = read{b, err}
 	})
 	boxes, err := reads[0].boxes, reads[0].err
@@ -342,6 +351,50 @@ func (s *Server) systemFleets() (consoleRegistry, []registry.Fleet, error) {
 		return nil, nil, err
 	}
 	return reg, fleets, nil
+}
+
+// detachedFleetBoxes is the labels of fleet's boxes whose registry rows are
+// detached (carlos fleets detach-box). Nothing deletes a detached box's
+// report object, and a box detached while its machine still runs may go on
+// rewriting it, so without this a detached box is listed as unreachable, or
+// as a live box, for as long as the object is listed. A label added again
+// (add-box reactivates the row) is active and is no longer in the set. The
+// read is the console's own registry, no bucket request.
+func detachedFleetBoxes(ctx context.Context, reg consoleRegistry, fleet string) (map[string]bool, error) {
+	if reg == nil {
+		return nil, nil
+	}
+	rows, err := reg.ListFleetBoxesContext(ctx, fleet)
+	if err != nil {
+		return nil, err
+	}
+	var detached map[string]bool
+	for _, r := range rows {
+		if r.Status == "detached" {
+			if detached == nil {
+				detached = map[string]bool{}
+			}
+			detached[r.Label] = true
+		}
+	}
+	return detached, nil
+}
+
+// withoutDetached is boxes without the ones whose Label is in detached, in
+// a new slice: boxes may be a request memo's (loadBoxes), shared with other
+// readers. A report under a label the registry has no row for is kept, as
+// before; only a row the registry holds detached hides its box.
+func withoutDetached(boxes []status.Box, detached map[string]bool) []status.Box {
+	if len(detached) == 0 {
+		return boxes
+	}
+	kept := make([]status.Box, 0, len(boxes))
+	for _, b := range boxes {
+		if !detached[b.Label] {
+			kept = append(kept, b)
+		}
+	}
+	return kept
 }
 
 // systemFleetsUnreadable is the shared answer to "this console cannot say
