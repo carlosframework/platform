@@ -3,7 +3,6 @@ package console
 import (
 	"context"
 	"crypto/rand"
-	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -153,7 +152,7 @@ func (s *Server) handleBillingChange(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	if !csrfFormOK(r, raw) {
 		s.billingCSRFRefused(w, r)
 		return
 	}
@@ -203,7 +202,7 @@ func (s *Server) renderChangeConfirm(w http.ResponseWriter, r *http.Request, add
 	if q.Known {
 		line = fmt.Sprintf(billingCopy["confirm.line"], plans.FormatMinor(q.Currency, q.Estimate))
 	}
-	fields := [][2]string{{"csrf", raw}}
+	fields := [][2]string{{"csrf", csrfToken(raw)}}
 	if ask.Plan != "" {
 		fields = append(fields, [2]string{"plan", ask.Plan})
 	} else {
@@ -581,7 +580,7 @@ func (s *Server) handleBillingRenewal(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	if !csrfFormOK(r, raw) {
 		s.billingCSRFRefused(w, r)
 		return
 	}

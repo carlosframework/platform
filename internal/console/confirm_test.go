@@ -41,7 +41,7 @@ func confirmCard(t *testing.T, status int, body, title, csrf string) string {
 	if !strings.Contains(body, `<input type="hidden" name="confirmed" value="1">`) {
 		t.Fatalf("card carries no confirmed=1 marker, so its button cannot land the action:\n%s", body)
 	}
-	if !strings.Contains(body, `<input type="hidden" name="csrf" value="`+csrf+`">`) {
+	if !strings.Contains(body, `<input type="hidden" name="csrf" value="`+csrfToken(csrf)+`">`) {
 		t.Fatalf("card carries no csrf field, so its resubmit would be refused:\n%s", body)
 	}
 	if !strings.Contains(body, `<button type="submit"`) {

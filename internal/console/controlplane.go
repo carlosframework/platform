@@ -29,7 +29,6 @@ package console
 import (
 	"bytes"
 	"context"
-	"crypto/subtle"
 	"debug/buildinfo"
 	"debug/elf"
 	"errors"
@@ -210,7 +209,7 @@ func (s *Server) handleAppControlPlaneClear(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	if !csrfFormOK(r, raw) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
@@ -267,7 +266,7 @@ func (s *Server) handleAppControlPlaneSet(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	if !csrfFormOK(r, raw) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}

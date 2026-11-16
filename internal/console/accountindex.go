@@ -19,7 +19,7 @@ func (s *Server) handleAccountsIndex(w http.ResponseWriter, r *http.Request) {
 		accounts[i].Seg = preferredSeg(accounts, &accounts[i])
 	}
 	p := page{
-		Title: "Accounts", Address: addr, CSRF: raw,
+		Title: "Accounts", Address: addr, CSRF: csrfToken(raw),
 		Accounts: accounts, IndexOf: indexAccounts,
 	}
 	p.Flash, p.FlashErr = s.takeFlash(w, r)

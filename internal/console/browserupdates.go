@@ -17,7 +17,6 @@ package console
 
 import (
 	"context"
-	"crypto/subtle"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -224,7 +223,7 @@ func (s *Server) updatesFormGate(w http.ResponseWriter, r *http.Request, ctx con
 	if !ok {
 		return updatesFormTarget{}, false
 	}
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	if !csrfFormOK(r, raw) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return updatesFormTarget{}, false
 	}

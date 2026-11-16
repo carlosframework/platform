@@ -2,7 +2,6 @@ package console
 
 import (
 	"context"
-	"crypto/subtle"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -89,7 +88,7 @@ func (s *Server) domainBuyBrowserGate(w http.ResponseWriter, r *http.Request) (s
 	if !ok {
 		return "", "", nil, "", false
 	}
-	if r.Method == http.MethodPost && subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	if r.Method == http.MethodPost && !csrfFormOK(r, raw) {
 		s.renderMessage(w, r, 403, domainBuyCopy["refused"], domainBuyCopy["csrf"])
 		return "", "", nil, "", false
 	}

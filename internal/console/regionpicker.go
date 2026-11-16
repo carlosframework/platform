@@ -2,7 +2,6 @@ package console
 
 import (
 	"context"
-	"crypto/subtle"
 	"fmt"
 	"github.com/carlosframework/platform/internal/geo"
 	"github.com/carlosframework/platform/internal/geoip"
@@ -106,7 +105,7 @@ func (s *Server) handleNewAppRegion(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	if !csrfFormOK(r, raw) {
 		jsonError(w, http.StatusForbidden, "Cross-site request blocked.")
 		return
 	}

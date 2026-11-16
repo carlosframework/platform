@@ -2379,7 +2379,7 @@ type page struct {
 
 	Title              string
 	Address            string // signed-in address, "" when signed out
-	CSRF               string // the session token, double-submitted on the signout POST
+	CSRF               string // csrfToken(session) (csrf.go), double-submitted on every form POST
 	Error              string
 	Welcome            bool // one-shot "account created" banner
 	BrowserRestartCopy BrowserRestartCopy
@@ -2963,7 +2963,7 @@ func (s *Server) basePage(r *http.Request) page {
 	if !ok {
 		return page{}
 	}
-	return page{Address: addr, CSRF: raw}
+	return page{Address: addr, CSRF: csrfToken(raw)}
 }
 
 // ---- session plumbing -------------------------------------------------------
@@ -3292,7 +3292,7 @@ func (s *Server) handleNewAccountForm(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
 	}
-	p := page{Title: "New account", Address: addr, CSRF: raw, MobileParent: &navLink{Label: "Accounts", Href: "/accounts#nav-new"}}
+	p := page{Title: "New account", Address: addr, CSRF: csrfToken(raw), MobileParent: &navLink{Label: "Accounts", Href: "/accounts#nav-new"}}
 	p.Flash, p.FlashErr = s.takeFlash(w, r)
 	if accts, err := s.store.AccountsFor(addr); err != nil {
 		log.Printf("console: switcher: %v", err)
@@ -3327,7 +3327,7 @@ func (s *Server) handleNewAccount(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	if !csrfFormOK(r, raw) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
@@ -3373,7 +3373,7 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	if !csrfFormOK(r, raw) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
@@ -3546,7 +3546,7 @@ func (s *Server) handleRevokeInvite(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	if !csrfFormOK(r, raw) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
@@ -3627,7 +3627,7 @@ func (s *Server) handleInvitePage(w http.ResponseWriter, r *http.Request) {
 		Title:     "Join " + a.Name + "?",
 		Lines:     []string{inv.InvitedBy + " invited you to join " + a.Name + " as a member."},
 		Action:    "/invite/" + url.PathEscape(token),
-		Fields:    [][2]string{{"csrf", raw}},
+		Fields:    [][2]string{{"csrf", csrfToken(raw)}},
 		Button:    "Join " + a.Name,
 		CancelURL: "/",
 	}
@@ -3645,7 +3645,7 @@ func (s *Server) handleAcceptInvite(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	if !csrfFormOK(r, raw) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
@@ -3937,8 +3937,8 @@ func (s *Server) handleSignout(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
-	// CSRF: the session token double-submitted as a hidden form field.
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	// CSRF: csrfToken(session) double-submitted as a hidden form field.
+	if !csrfFormOK(r, raw) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
@@ -4236,7 +4236,7 @@ func (s *Server) accountPage(w http.ResponseWriter, r *http.Request, addr, raw s
 	}
 	end()
 	p := page{
-		Address: addr, CSRF: raw,
+		Address: addr, CSRF: csrfToken(raw),
 		Account: acct, Role: role, Base: "/a/" + url.PathEscape(acct.Sqid),
 		CanPromote: s.cfg.Key != nil,
 		BillingNav: s.billing != nil,
@@ -5701,7 +5701,7 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	if !csrfFormOK(r, raw) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
@@ -5853,7 +5853,7 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	if !csrfFormOK(r, raw) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
@@ -6130,7 +6130,7 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	if !csrfFormOK(r, raw) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
@@ -6313,7 +6313,7 @@ func (s *Server) handleProduction(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	if !csrfFormOK(r, raw) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
@@ -6385,7 +6385,7 @@ func (s *Server) handleFastTrack(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	if !csrfFormOK(r, raw) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
@@ -6630,7 +6630,7 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	if !csrfFormOK(r, raw) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
@@ -6808,7 +6808,7 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	if !csrfFormOK(r, raw) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}

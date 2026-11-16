@@ -2,7 +2,6 @@ package console
 
 import (
 	"crypto/rand"
-	"crypto/subtle"
 	"encoding/hex"
 	"log"
 	"net/http"
@@ -35,7 +34,7 @@ func (s *Server) handleBillingPortal(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	if !csrfFormOK(r, raw) {
 		s.billingCSRFRefused(w, r)
 		return
 	}

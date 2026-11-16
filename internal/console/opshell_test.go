@@ -319,7 +319,7 @@ func TestOperatorShellAccountMenu(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInOperator(t, fx)
 	_, _, body := get(t, c, fx.ts.URL+"/fleet/index")
-	csrf := sessionToken(t, fx, c)
+	csrf := csrfToken(sessionToken(t, fx, c))
 	for _, want := range []string{
 		`<a href="/">Customer console</a>`,
 		`<form method="post" action="/auth/signout">`,

@@ -23,7 +23,6 @@ package console
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1114,7 +1113,7 @@ func (s *Server) handleCLIApprovePage(w http.ResponseWriter, r *http.Request) {
 		s.renderHome(w, r, homeForm{Next: next, Banner: copyText("cli.signin_prompt")})
 		return
 	}
-	p := cliPage{page: page{Title: copyText("cli.title"), Address: addr, CSRF: raw},
+	p := cliPage{page: page{Title: copyText("cli.title"), Address: addr, CSRF: csrfToken(raw)},
 		Days: int(CLITokenTTL / (24 * time.Hour))}
 	switch {
 	case code == "":
@@ -1224,14 +1223,14 @@ func (s *Server) handleCLIApprove(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	if !csrfFormOK(r, raw) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
 	code := NormalizeUserCode(r.FormValue("code"))
 	action := r.FormValue("action")
 	now := time.Now()
-	p := cliPage{page: page{Title: copyText("cli.title"), Address: addr, CSRF: raw},
+	p := cliPage{page: page{Title: copyText("cli.title"), Address: addr, CSRF: csrfToken(raw)},
 		Code: code, Days: int(CLITokenTTL / (24 * time.Hour))}
 
 	// Wrong codes are counted wherever a code is resolved, and against both
@@ -1376,7 +1375,7 @@ func (s *Server) handleCLITokens(w http.ResponseWriter, r *http.Request) {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read your terminals. Please try again.")
 		return
 	}
-	p := cliPage{page: page{Title: "Your settings", Address: addr, CSRF: raw, MobileParent: &navLink{Label: "Accounts", Href: "/accounts"}},
+	p := cliPage{page: page{Title: "Your settings", Address: addr, CSRF: csrfToken(raw), MobileParent: &navLink{Label: "Accounts", Href: "/accounts"}},
 		Tokens: toks, Console: s.cfg.Origin, Days: int(CLITokenTTL / (24 * time.Hour)),
 		ServiceAccounts: s.serviceAccountSqids(toks)}
 	methods, err := s.store.SignInMethodsFor(addr)
@@ -1432,7 +1431,7 @@ func (s *Server) handleCLITokenRevoke(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	if !csrfFormOK(r, raw) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}

@@ -18,7 +18,6 @@ package console
 
 import (
 	"context"
-	"crypto/subtle"
 	"fmt"
 	"log"
 	"net/http"
@@ -270,14 +269,17 @@ func (s *Server) handlePipelineSettingsSave(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(p.CSRF)) != 1 {
+	// p.CSRF is the derived token; the step-up gate below wants the session
+	// itself, which appPage has already validated.
+	_, raw, _ := s.session(r)
+	if !csrfFormOK(r, raw) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
 	if s.refuseAppNoBucket(w, r) {
 		return
 	}
-	addr, raw, app := p.Address, p.CSRF, p.AppName
+	addr, app := p.Address, p.AppName
 	rows := parsePipelineRows(r)
 
 	switch action := r.FormValue("action"); {

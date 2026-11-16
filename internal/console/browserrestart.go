@@ -2,7 +2,6 @@ package console
 
 import (
 	"context"
-	"crypto/subtle"
 	"log"
 	"net/http"
 	"net/url"
@@ -48,7 +47,7 @@ func (s *Server) handleBrowserRestart(w http.ResponseWriter, r *http.Request, ho
 	if !ok {
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	if !csrfFormOK(r, raw) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
@@ -102,7 +101,7 @@ func (s *Server) handleBrowserRestart(w http.ResponseWriter, r *http.Request, ho
 	}
 	words := approvedBrowserRestartCopy
 	if !confirmed(r) {
-		cv := &ConfirmView{Action: r.URL.Path, Fields: [][2]string{{"csrf", raw}}, CancelTab: "instances"}
+		cv := &ConfirmView{Action: r.URL.Path, Fields: [][2]string{{"csrf", csrfToken(raw)}}, CancelTab: "instances"}
 		if host == "" {
 			cv.Title, cv.Lines, cv.Button = words.AppTitle, []string{words.AppLine}, words.Button
 		} else {

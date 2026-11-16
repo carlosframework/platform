@@ -115,7 +115,7 @@ func (s *Server) confirmPromote(w http.ResponseWriter, r *http.Request, addr, ra
 		Title:  "Promote " + version + " to " + channel + "?",
 		Action: "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app) + "/promote",
 		Fields: [][2]string{
-			{"csrf", raw}, {"channel", channel}, {"version", version}, {"back", r.FormValue("back")},
+			{"csrf", csrfToken(raw)}, {"channel", channel}, {"version", version}, {"back", r.FormValue("back")},
 		},
 		Button:    "Promote " + version,
 		CancelTab: backTab(r),
@@ -177,7 +177,7 @@ func (s *Server) confirmRollback(w http.ResponseWriter, r *http.Request, addr, r
 		// target pins what the card promised: the confirmed POST refuses if
 		// the channel's history has moved on since this was rendered.
 		Fields: [][2]string{
-			{"csrf", raw}, {"channel", channel}, {"target", target}, {"back", r.FormValue("back")},
+			{"csrf", csrfToken(raw)}, {"channel", channel}, {"target", target}, {"back", r.FormValue("back")},
 		},
 		Button:    "Roll back to " + target,
 		Danger:    true,
@@ -198,7 +198,7 @@ func (s *Server) confirmFastTrack(w http.ResponseWriter, r *http.Request, addr, 
 		Note:   "You'll confirm it's really you with your passkey. The version keeps a permanent 'delay skipped' badge.",
 		Action: "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app) + "/fasttrack",
 		Fields: [][2]string{
-			{"csrf", raw}, {"channel", channel},
+			{"csrf", csrfToken(raw)}, {"channel", channel},
 		},
 		Button: "Skip the delay",
 		Danger: true,
@@ -229,7 +229,7 @@ func (s *Server) confirmRetireCanary(w http.ResponseWriter, r *http.Request, add
 		},
 		Action: "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app) + "/canary/retire",
 		Fields: [][2]string{
-			{"csrf", raw}, {"name", name}, {"back", r.FormValue("back")},
+			{"csrf", csrfToken(raw)}, {"name", name}, {"back", r.FormValue("back")},
 		},
 		Button:    "Retire " + name,
 		Danger:    true,

@@ -78,7 +78,6 @@
 package console
 
 import (
-	"crypto/subtle"
 	"errors"
 	"fmt"
 	"log"
@@ -249,7 +248,7 @@ func (s *Server) serviceOwner(w http.ResponseWriter, r *http.Request) (addr, raw
 	if !ok {
 		return "", "", nil, false
 	}
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	if !csrfFormOK(r, raw) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return "", "", nil, false
 	}

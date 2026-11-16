@@ -332,9 +332,10 @@ func (s *Server) stashRequest(w http.ResponseWriter, r *http.Request, addr, raw 
 		s.renderMessage(w, r, http.StatusBadRequest, "Refused", "That request could not be read.")
 		return "", false
 	}
-	// The csrf field is deliberately NOT stored. It is the raw session token,
-	// and sessions are kept hashed here precisely so a database read is not a
-	// session; parking a live one in a form blob would quietly undo that. The
+	// The csrf field is deliberately NOT stored. It is derived from the session
+	// (csrf.go) and, from a page rendered before csrf-v1, may be the raw session
+	// token itself; sessions are kept hashed here precisely so a database read
+	// is not a session, and parking one in a form blob would undo that. The
 	// resume re-injects it from the cookie the resuming request carries — which
 	// costs nothing in safety, because the cross-site question was already
 	// answered before this stash was ever created.
@@ -481,7 +482,7 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request, p *pendingAction
 	// the resumed request must satisfy the same CSRF check as any other, and
 	// the token it satisfies it with is this browser's own, read from its
 	// cookie, not something recovered from storage.
-	form.Set("csrf", raw)
+	form.Set("csrf", csrfToken(raw))
 	req, err := http.NewRequestWithContext(context.WithValue(r.Context(), stepUpReplayKey{}, true), p.Method, p.Path, strings.NewReader(form.Encode()))
 	if err != nil {
 		log.Printf("console: resume %s %s: %v", p.Method, p.Path, err)

@@ -2,7 +2,6 @@ package console
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -89,7 +88,7 @@ func (s *Server) storeFormCSRF(w http.ResponseWriter, r *http.Request, raw strin
 		s.renderMessage(w, r, http.StatusBadRequest, "Refused", "Could not read the form. Please try again.")
 		return false
 	}
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	if !csrfFormOK(r, raw) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return false
 	}

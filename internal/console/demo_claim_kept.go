@@ -32,7 +32,7 @@ func (s *Server) handleDemoClaimKeptPage(w http.ResponseWriter, r *http.Request)
 	}
 	_, session, _ := s.session(r)
 	s.demoClaimPageHeaders(w, s.km.Origin())
-	_ = s.renderDemoClaimPage(w, demoClaimPageData{Chrome: page{Brand: s.brandName()}, Copy: demoClaimBrowserCopy(), State: "missing", Nonce: demoClaimNonce(raw, session), CSRF: session})
+	_ = s.renderDemoClaimPage(w, demoClaimPageData{Chrome: page{Brand: s.brandName()}, Copy: demoClaimBrowserCopy(), State: "missing", Nonce: demoClaimNonce(raw, session), CSRF: csrfToken(session)})
 }
 
 func (s *Server) handleDemoClaimKept(w http.ResponseWriter, r *http.Request) {
@@ -47,7 +47,7 @@ func (s *Server) handleDemoClaimKept(w http.ResponseWriter, r *http.Request) {
 	cookie := demoClaimCookie(r)
 	_, session, _ := s.session(r)
 	nonce := r.PostForm.Get("nonce")
-	if cookie == "" || nonce == "" || subtle.ConstantTimeCompare([]byte(nonce), []byte(demoClaimNonce(cookie, session))) != 1 || (session != "" && subtle.ConstantTimeCompare([]byte(r.PostForm.Get("csrf")), []byte(session)) != 1) {
+	if cookie == "" || nonce == "" || subtle.ConstantTimeCompare([]byte(nonce), []byte(demoClaimNonce(cookie, session))) != 1 || (session != "" && !csrfFormOK(r, session)) {
 		s.demoClaimBrowserError(w, 403, demoClaimWrongSite)
 		return
 	}

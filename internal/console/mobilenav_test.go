@@ -336,7 +336,7 @@ func TestHeaderHoldsBackAndProfile(t *testing.T) {
 		`<details class="profile" id="profile">`,
 		`<summary aria-label="`,
 		`<a class="addr" href="/settings">`,
-		`name="csrf" value="` + csrf + `"`,
+		`name="csrf" value="` + csrfToken(csrf) + `"`,
 		`<script data-profile-menu>`,
 	} {
 		if !strings.Contains(head+rest, need) {

@@ -83,7 +83,7 @@ func (s *Server) opPage(addr, raw, rail string) page {
 	return page{
 		Title:   opRailLabel(rail),
 		Address: addr,
-		CSRF:    raw,
+		CSRF:    csrfToken(raw),
 		Op: &opShell{
 			Rail:          rail,
 			View:          "page",

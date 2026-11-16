@@ -6,7 +6,7 @@
 // Form protocol, POST /a/{sqid}/apps/{app}/settings/environments, sent
 // application/x-www-form-urlencoded only:
 //
-//	csrf                   the session token
+//	csrf                   csrfToken(session), csrf.go
 //	bundle                 the bundle with staged changes, "" when none
 //	ver.<b>                every card's version as the page showed it
 //	sealed_to              the fingerprint of the key the page seals to:
@@ -48,7 +48,6 @@ package console
 
 import (
 	"context"
-	"crypto/subtle"
 	"errors"
 	"log"
 	"mime"
@@ -715,7 +714,7 @@ func (s *Server) handleEnvForm(w http.ResponseWriter, r *http.Request) {
 		s.renderMessage(w, r, http.StatusRequestEntityTooLarge, "Refused", "This form is too large.")
 		return
 	}
-	if tok := r.PostForm["csrf"]; len(tok) != 1 || subtle.ConstantTimeCompare([]byte(tok[0]), []byte(raw)) != 1 {
+	if !csrfFormOK(r, raw) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}

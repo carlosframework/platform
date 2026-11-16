@@ -2,7 +2,6 @@ package console
 
 import (
 	"context"
-	"crypto/subtle"
 	"errors"
 	"log"
 	"net/http"
@@ -34,7 +33,7 @@ func (s *Server) handleInstanceRetry(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	if !csrfFormOK(r, raw) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
@@ -91,7 +90,7 @@ func (s *Server) handleInstanceRetry(w http.ResponseWriter, r *http.Request) {
 	}
 	if !confirmed(r) {
 		s.renderConfirm(w, r, addr, raw, acct, role, app, &ConfirmView{
-			Action: r.URL.Path, Fields: [][2]string{{"csrf", raw}}, CancelURL: back,
+			Action: r.URL.Path, Fields: [][2]string{{"csrf", csrfToken(raw)}}, CancelURL: back,
 			Title: fill.Replace(swapCopy.RetryTitle), Lines: []string{fill.Replace(line)},
 			Button: swapCopy.RetryButton,
 		})

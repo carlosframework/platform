@@ -252,7 +252,7 @@ func TestBillingPageOffAndGate(t *testing.T) {
 		t.Errorf("the eyebrow %q is not the map's", want)
 	}
 	for _, want := range []string{
-		`action="/a/` + pf.acct.Sqid + `/billing/checkout"`, `name="csrf" value="` + pf.csrf + `"`,
+		`action="/a/` + pf.acct.Sqid + `/billing/checkout"`, `name="csrf" value="` + csrfToken(pf.csrf) + `"`,
 		`name="plan" value="personal"`, `name="plan" value="community"`, `name="plan" value="business"`,
 		esc(billingCopy["buy.title"]), esc(billingCopy["buy.button"]),
 		`name="pack_apps"`, `max="20"`,
@@ -455,7 +455,7 @@ func TestBillingPagePaidFacts(t *testing.T) {
 	if strings.Contains(body, base+`checkout"`) {
 		t.Error("a paid account was offered checkout")
 	}
-	if n, m := strings.Count(body, `method="post" action="/a/`+pf.acct.Sqid+`/billing/`), strings.Count(body, `name="csrf" value="`+pf.csrf+`"`); m < n || n == 0 {
+	if n, m := strings.Count(body, `method="post" action="/a/`+pf.acct.Sqid+`/billing/`), strings.Count(body, `name="csrf" value="`+csrfToken(pf.csrf)+`"`); m < n || n == 0 {
 		t.Errorf("%d billing forms, %d CSRF fields", n, m)
 	}
 

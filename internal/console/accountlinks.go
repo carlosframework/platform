@@ -21,7 +21,6 @@ package console
 
 import (
 	"context"
-	"crypto/subtle"
 	"errors"
 	"log"
 	"net/http"
@@ -340,7 +339,7 @@ func (s *Server) handleLinkUnlinkPage(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+	if !csrfFormOK(r, raw) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
@@ -363,7 +362,7 @@ func (s *Server) handleLinkUnlinkPage(w http.ResponseWriter, r *http.Request) {
 			Title:     linkCopy(copyLD28, "home", l.Name),
 			Lines:     []string{linkCopy(copyLD27, "home", l.Name)},
 			Action:    "/a/" + url.PathEscape(acct.Sqid) + "/links/" + l.ID + "/unlink",
-			Fields:    [][2]string{{"csrf", raw}},
+			Fields:    [][2]string{{"csrf", csrfToken(raw)}},
 			Button:    linkCopy(copyLD28, "home", l.Name),
 			Danger:    true,
 			CancelURL: p.Nav + "/fleet",

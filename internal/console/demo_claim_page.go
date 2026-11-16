@@ -163,7 +163,7 @@ func (s *Server) handleDemoClaimPage(w http.ResponseWriter, r *http.Request) {
 		setDemoClaimCookie(w, cookie, time.Now().Add(15*time.Minute))
 	}
 	address, session, _ := s.session(r)
-	p := demoClaimPageData{Chrome: s.basePage(r), Copy: demoClaimBrowserCopy(), Nonce: demoClaimNonce(cookie, session), CSRF: session, Address: address, State: "missing"}
+	p := demoClaimPageData{Chrome: s.basePage(r), Copy: demoClaimBrowserCopy(), Nonce: demoClaimNonce(cookie, session), CSRF: csrfToken(session), Address: address, State: "missing"}
 	selection, resume := s.takeDemoClaimSelection(w, r, session, p.Nonce)
 	s.chrome(&p.Chrome)
 	p.Copy["next"] = fmt.Sprintf(demoClaimCLINext, s.cfg.Origin)
@@ -330,7 +330,7 @@ func (s *Server) demoClaimBrowserGate(w http.ResponseWriter, r *http.Request) bo
 	cookie := demoClaimCookie(r)
 	_, session, _ := s.session(r)
 	nonce := r.PostForm.Get("nonce")
-	if cookie == "" || nonce == "" || subtle.ConstantTimeCompare([]byte(nonce), []byte(demoClaimNonce(cookie, session))) != 1 || (session != "" && subtle.ConstantTimeCompare([]byte(r.PostForm.Get("csrf")), []byte(session)) != 1) {
+	if cookie == "" || nonce == "" || subtle.ConstantTimeCompare([]byte(nonce), []byte(demoClaimNonce(cookie, session))) != 1 || (session != "" && !csrfFormOK(r, session)) {
 		s.demoClaimBrowserError(w, 403, demoClaimWrongSite)
 		return false
 	}
