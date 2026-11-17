@@ -737,8 +737,10 @@ func TestTeamFloorBarrier(t *testing.T) {
 
 // TestTeamPlatformManagedKeysRefused is §8.20: a team's PUT /config cannot
 // set or unset a key the delivery walks own, computed from the app's mail
-// and store records (the prefixes are the member's), nor the two fixed
-// names.
+// and store records (the prefixes are the member's), nor the three fixed
+// names. The mail record's keys include the submit transport's From
+// (<stem>_MAIL_FROM), and the fixed names CARLOS_MAIL, which the box
+// composes at every spawn (mail submission follow-ups).
 func TestTeamPlatformManagedKeysRefused(t *testing.T) {
 	w := newTeamWorld(t, "code-team-managed")
 	ctx := context.Background()
@@ -752,6 +754,7 @@ func TestTeamPlatformManagedKeysRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, k := range []string{"TITO_SMTP_PASS", "TITO_SMTP_HOST", "TITO_SMTP_FROM", MailEventsKeyEnv, relayVar,
+		"TITO_MAIL_FROM", "CARLOS_MAIL",
 		"TITO_S3_ACCESS_KEY", "TITO_S3_SCAN_CALLBACK_SECRET", "TEAM_S3_BUCKET", "TEAM_S3_SCAN_CALLBACK_SECRET"} {
 		set := fmt.Sprintf(`{"environment":"team","set":{%q:{"kind":"env","value":"x"}}}`, k)
 		if status, _, out := rawReq(t, http.MethodPut, w.url("/config"), w.team, set); status != http.StatusBadRequest || !strings.Contains(out, k) {
@@ -763,9 +766,13 @@ func TestTeamPlatformManagedKeysRefused(t *testing.T) {
 		}
 	}
 	// A key with the prefix's shape but not one of the five is the
-	// team's own.
-	if status, _, out := rawReq(t, http.MethodPut, w.url("/config"), w.team, `{"environment":"team","set":{"TITO_SMTP_REPLY_TO":{"kind":"env","value":"x"}}}`); status != http.StatusOK {
-		t.Errorf("set a team's own key = %d %s", status, out)
+	// team's own, and so is a From named with the _SMTP kept: the submit
+	// transport's From is mail.MailFromName's, the stem plus _MAIL_FROM.
+	for _, k := range []string{"TITO_SMTP_REPLY_TO", "TITO_SMTP_MAIL_FROM"} {
+		set := fmt.Sprintf(`{"environment":"team","set":{%q:{"kind":"env","value":"x"}}}`, k)
+		if status, _, out := rawReq(t, http.MethodPut, w.url("/config"), w.team, set); status != http.StatusOK {
+			t.Errorf("set a team's own key %s = %d %s", k, status, out)
+		}
 	}
 	// A person is not bound by this: the walks overwrite what they own.
 	if status, _, out := rawReq(t, http.MethodPut, w.url("/config"), w.member, `{"environment":"plain","set":{"TITO_SMTP_PASS":{"kind":"env","value":"x"}}}`); status != http.StatusOK {

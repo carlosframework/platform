@@ -1,0 +1,53 @@
+{
+  "approved_by": "Luna copy pass (gpt-5.6-luna), delegated under Paul's standing rule of 2026-10-25 for platform copy. Round 1: MSF-C3 and MSF-C4 applied verbatim as Luna rewrote them, MSF-C1, MSF-C2 and MSF-C5 approved as drafted. Round 2: MSF-C6 and MSF-C7 applied verbatim as Luna rewrote them (line wraps only). No flags in either round",
+  "approved_on": "2026-11-17",
+  "status": "APPROVED by Luna under Paul's delegation (2026-10-25), two rounds.",
+  "change": "Mail submission follow-ups (branch feat/mail-submission-followups, approved by Paul 2026-11-17): carlos deploy and carlos canary take --mail submit; <stem>_MAIL_FROM and CARLOS_MAIL are platform-managed.",
+  "reused": "Unchanged approved strings this change shows in more places, for context only: PMS-C35 (the --mail flag help, now in deploy -h and canary -h), PMS-C36 (the bad-value refusal), PMS-C37 (the no-echo refusal, printed by deploy as 'deploy: ship: <text>' and by canary as 'canary: ship: <text>'), PMS-C39 (the re-ship conflict), and the team config door's refusal 'cannot set or unset a platform-managed key (%s): the platform delivers those into its environments itself' (internal/console/apiconfig.go), which can now name <stem>_MAIL_FROM and CARLOS_MAIL.",
+  "entries": [
+    {
+      "id": "MSF-C1",
+      "file": "deploy.go",
+      "text": "[--swap hold] [--mail submit] [--assets <folder>]...",
+      "note": "deployUsage: carlos deploy's usage line gains [--mail submit]"
+    },
+    {
+      "id": "MSF-C2",
+      "file": "canary.go",
+      "text": "[--mail submit] [--timeout 120s] <files-or-site-dir>",
+      "note": "canaryUsage: carlos canary [deploy]'s usage gains [--mail submit]"
+    },
+    {
+      "id": "MSF-C3",
+      "file": "docs/site/cli.md",
+      "text": "`--mail submit` declares that the build can send mail through Carlos's submission socket. It has the same meaning as [carlos ship](/docs/cli#carlos-ship). Once email submission is on for the app, deploy every build with it. A build without it is shipped but not promoted.",
+      "note": "docs: carlos deploy section, before --swap hold"
+    },
+    {
+      "id": "MSF-C4",
+      "file": "docs/site/cli.md",
+      "text": "`--mail submit` declares that the build can send mail through Carlos's submission socket. It has the same meaning as [carlos deploy](/docs/cli#carlos-deploy).",
+      "note": "docs: carlos canary section, after --region"
+    },
+    {
+      "id": "MSF-C5",
+      "file": "docs/site/cli.md",
+      "text": "`--mail submit` (`carlos ship`, `carlos deploy` and `carlos canary` all take\nit), every channel",
+      "note": "docs: carlos email section, the submission on paragraph's precondition"
+    },
+    {
+      "id": "MSF-C6",
+      "file": "canary.go",
+      "text": "Promotion into a canary is allowed from any rung, unless email submission is\non and the build lacks --mail submit. A canary costs no rung: a build that has\nbeen on one still enters the pipeline as a fresh build, so canarying and then\npromoting to edge is the ordinary path, not a bypass.",
+      "note": "canaryUsage: the promotion paragraph, qualified for the submission gate (was: 'Promotion into a canary is never refused, and a canary costs no rung: ...'). Opus review P3; Luna round 2 text, wrapped at 78 columns."
+    },
+    {
+      "id": "MSF-C7",
+      "file": "docs/site/cli.md",
+      "text": "Promotion into a canary is allowed from any rung, unless email submission is\non and the build lacks `--mail submit`. A canary does not cost you a rung:\ncanary channels sit outside every pipeline, so a build that has been on one\nstill enters the pipeline as a fresh build. You can canary a build, then\npromote it to your entry channel, without changing the ladder.",
+      "note": "docs: carlos canary section, the promotion paragraph, qualified for the submission gate (was: 'Promotion into a canary is never refused, on any app, from any rung. Nor does a canary cost you a rung: ...'). Opus review P3; Luna round 2 text, wrapped at 78 columns."
+    }
+  ],
+  "brief": "docs/superpowers/notes/LUNA-COPY-BRIEF-mail-submission-followups.md",
+  "result": "docs/superpowers/notes/LUNA-COPY-RESULT-mail-submission-followups.md (round 1) and docs/superpowers/notes/LUNA-COPY-RESULT-mail-submission-followups-R2.md (round 2)"
+}

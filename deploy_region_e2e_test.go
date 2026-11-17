@@ -26,7 +26,7 @@ type regionE2E struct {
 	creds  string
 	url    string
 	store  release.Store
-	mode   atomic.Value // "", "fail", "legacy", "region-unknown", "placement-unknown"
+	mode   atomic.Value // "", "fail", "legacy", "region-unknown", "placement-unknown", "no-mail-echo"
 	writes atomic.Int64
 	// creates counts instance-create requests (POST …/instances), so a
 	// test can tell a duplicate create from the other writes (Task 22).
@@ -121,6 +121,19 @@ func regionE2EConsole(t *testing.T, appRegion string) *regionE2E {
 				json.NewEncoder(w).Encode(m)
 				return
 			}
+		}
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/releases") && e.mode.Load().(string) == "no-mail-echo" {
+			// A console from before --mail: it stores the release and
+			// answers without the declaration.
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, r)
+			var m map[string]any
+			json.Unmarshal(rec.Body.Bytes(), &m)
+			delete(m, "mail")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(rec.Code)
+			json.NewEncoder(w).Encode(m)
+			return
 		}
 		srv.ServeHTTP(w, r)
 	}))

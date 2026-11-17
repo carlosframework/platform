@@ -2183,7 +2183,7 @@ host-context	internal/host	validateServingParkRecord	context.Background	2
 host-context	internal/host	wireRawSecretPages	context.Background	1
 host-context	internal/host	withEffectiveMovesFloorLock	context.Background	2
 func-lines	.	TestFleetAppServesThroughTheHub	-	408
-func-lines	.	runDeploy	-	331
+func-lines	.	runDeploy	-	329
 func-lines	.	runRoute	-	519
 func-lines	cmd/console	serve	-	370
 func-lines	internal/activator	(*Service).doWakeOnce	-	567

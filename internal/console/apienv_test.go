@@ -52,6 +52,8 @@ func TestEnvironmentAdoptAndRelease(t *testing.T) {
 		"OWN":            {Kind: "env", Value: "1"},
 		"TITO_SMTP_PASS": {Kind: "secret", Envelope: "x"},
 		"TITO_SMTP_HOST": {Kind: "env", Value: "h"},
+		"TITO_MAIL_FROM": {Kind: "env", Value: "someone@example.com"},
+		"CARLOS_MAIL":    {Kind: "env", Value: "submit"},
 		relayVar:         {Kind: "secret", Envelope: "y"},
 	}, nil); err != nil {
 		t.Fatal(err)
@@ -86,7 +88,7 @@ func TestEnvironmentAdoptAndRelease(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &res); err != nil {
 		t.Fatal(err)
 	}
-	if res.Scope != "alta" || strings.Join(res.Stripped, ",") != "CARLOS_RELAY,TITO_SMTP_HOST,TITO_SMTP_PASS" {
+	if res.Scope != "alta" || strings.Join(res.Stripped, ",") != "CARLOS_MAIL,CARLOS_RELAY,TITO_MAIL_FROM,TITO_SMTP_HOST,TITO_SMTP_PASS" {
 		t.Fatalf("adopt answer = %+v", res)
 	}
 	m, _, _, err := appconfig.GetEnvironment(ctx, fx.rel, "bab", "titogo", "lagged")
@@ -140,6 +142,7 @@ func TestEnvironmentFork(t *testing.T) {
 	_, _, envelope := sealedFor(t, "s")
 	if err := appconfig.SaveEnvironment(ctx, fx.rel, "bab", "titogo", "lagged", map[string]appconfig.Var{
 		"OWN": {Kind: "env", Value: "1"}, "S": {Kind: "secret", Envelope: envelope}, relayVar: {Kind: "secret", Envelope: "y"},
+		mailTransportVar: {Kind: "env", Value: "submit"},
 	}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -176,8 +179,10 @@ func TestEnvironmentFork(t *testing.T) {
 	if err != nil || m.OwnerScope != "alta" || m.Schema != 2 {
 		t.Fatalf("forked = %+v, %v", m, err)
 	}
-	if _, ok := m.Vars[relayVar]; ok {
-		t.Error("fork carried CARLOS_RELAY")
+	for _, k := range []string{relayVar, mailTransportVar} {
+		if _, ok := m.Vars[k]; ok {
+			t.Errorf("fork carried %s", k)
+		}
 	}
 	if _, ok := m.Vars["OWNER_CANARY"]; ok {
 		t.Error("fork carried a default-bundle key")
@@ -190,7 +195,7 @@ func TestEnvironmentFork(t *testing.T) {
 	}
 	// The source is untouched, and a team credential now reaches the fork.
 	src, _, _, _ := appconfig.GetEnvironment(ctx, fx.rel, "bab", "titogo", "lagged")
-	if src.OwnerScope != "" || len(src.Vars) != 3 {
+	if src.OwnerScope != "" || len(src.Vars) != 4 {
 		t.Errorf("source after fork = %+v", src)
 	}
 	team := teamToken(t, fx.st, OpsAccountID, "alta-titogo", "titogo", "alta")

@@ -384,6 +384,8 @@ having no instances to resolve a channel from.
 carlos deploy --app website --kind static --host www.example.com ./dist
 ```
 
+`--mail submit` declares that the build can send mail through Carlos's submission socket. It has the same meaning as [carlos ship](/docs/cli#carlos-ship). Once email submission is on for the app, deploy every build with it. A build without it is shipped but not promoted.
+
 `--swap hold` ships a release that stops each instance before starting the
 new build, for a migration the previous build cannot share the database
 with. It applies to that release only; `carlos apps set --swap hold` makes it
@@ -618,10 +620,13 @@ dashes. The name and the app share one hostname label, so together they can be a
 region). It is refused for an existing canary in another region, and for an
 app that runs on one of your fleets.
 
-Promotion into a canary is never refused, on any app, from any rung. Nor
-does a canary cost you a rung: canary channels sit outside every pipeline, so
-a build that has been on one still enters the pipeline as a fresh build.
-Canary, then promote to your entry channel, and the ladder is untouched.
+`--mail submit` declares that the build can send mail through Carlos's submission socket. It has the same meaning as [carlos deploy](/docs/cli#carlos-deploy).
+
+Promotion into a canary is allowed from any rung, unless email submission is
+on and the build lacks `--mail submit`. A canary does not cost you a rung:
+canary channels sit outside every pipeline, so a build that has been on one
+still enters the pipeline as a fresh build. You can canary a build, then
+promote it to your entry channel, without changing the ladder.
 
 **If your app carries config, reach for `--environment`.** A canary is a
 second instance standing alongside a live one, and config in CARLOS is
@@ -2493,7 +2498,8 @@ sends it, and no instance holds an SMTP credential. Each bundle gets one
 variable instead, `<P>_MAIL_FROM` (the prefix with its `_SMTP` cut off, so
 `CARLOS_MAIL_FROM` by default), which the app's mail library reads. The
 switch refuses until every instance runs a build shipped with
-`--mail submit`, every channel they follow heads one, every box hosting the
+`--mail submit` (`carlos ship`, `carlos deploy` and `carlos canary` all take
+it), every channel they follow heads one, every box hosting the
 app has its mailer armed, and the deployment counts sends through SES
 events; each refusal says what to do. A route with no instance record can't
 send mail once it is on, and its app refuses to start, so check

@@ -91,7 +91,8 @@ type apiSession struct {
 	shipSwap      string
 	shipStateless bool
 	// shipMail is the release's mail declaration for ship (--mail), set by
-	// runShip and carried exactly as shipSwap is. "" sends no mail key.
+	// runShip, runDeploy and runCanaryDeploy and carried exactly as
+	// shipSwap is. "" sends no mail key.
 	shipMail string
 	// shipAssets is the release's asset folders for ship (--assets), set by
 	// runShip, carried exactly as shipSwap is. nil sends no assets key.

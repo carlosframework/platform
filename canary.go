@@ -38,7 +38,7 @@ import (
 
 const canaryUsage = `usage: carlos canary [deploy] --app <a> [--name <n>] [--version <sha>] [--kind binary|static]
                      [--region <code>] [--environment <e>] [--target <goos-goarch>] [--label <l>]
-                     [--timeout 120s] <files-or-site-dir>
+                     [--mail submit] [--timeout 120s] <files-or-site-dir>
        carlos canary ls --app <a>
        carlos canary rm --app <a> --name <n>
 
@@ -58,9 +58,10 @@ a WebAuthn RP ID, the cookie Secure flag — refuses requests on the canary host
 while GETs look healthy. "carlos env --app <a> --environment <e> KEY=V" writes
 a bundle; this flag points the canary at it.
 
-Promotion into a canary is never refused, and a canary costs no rung: a build
-that has been on one still enters the pipeline as a fresh build, so canarying
-and then promoting to edge is the ordinary path, not a bypass.
+Promotion into a canary is allowed from any rung, unless email submission is
+on and the build lacks --mail submit. A canary costs no rung: a build that has
+been on one still enters the pipeline as a fresh build, so canarying and then
+promoting to edge is the ordinary path, not a bypass.
 
 Canaries carry a seven-day lease, refreshed by every re-promote. "canary ls"
 shows what is left of it.`
@@ -503,6 +504,7 @@ func runCanaryDeploy(args []string) {
 	target := fs.String("target", "linux-arm64", "GOOS-GOARCH the binary was built for (binary kind, single file)")
 	label := fs.String("label", "", "one line for humans — shows up in carlos releases and in the console")
 	timeout := fs.Duration("timeout", defaultDeployTimeout, "how long to watch the canary URL before failing")
+	mail := fs.String("mail", "", shipMailFlagHelp)
 	fs.Usage = flagUsage(fs, canaryUsage)
 	fs.Parse(args)
 
@@ -516,8 +518,10 @@ func runCanaryDeploy(args []string) {
 	if *ver == "" {
 		*ver = gitShortHead()
 	}
+	// --mail is ship's declaration, refused as ship refuses it, with the
+	// name and before the console is asked anything.
 	canary, err := canaryNameFrom(strings.TrimSpace(*name), gitBranch())
-	if err != nil {
+	if err = errors.Join(err, validShipMail(*mail)); err != nil {
 		log.Fatal(err)
 	}
 
@@ -648,12 +652,15 @@ func runCanaryDeploy(args []string) {
 	}
 
 	// printBanner false: printUsing above already said it once.
+	sess.shipMail = *mail
 	if _, err = runShipAPI(sess, acct, fs, app2, *ver, *kind, *target, *label, "", nil, false, false); err != nil {
 		log.Fatalf("canary: ship: %v", err)
 	}
 
-	// Never refused — on any app, from any rung, pipelined or not. hotfix is
-	// false because there is no ladder rule here to bypass.
+	// Never refused by the ladder: on any app, from any rung, pipelined or
+	// not. hotfix is false because there is no ladder rule here to bypass.
+	// The email submission gate (judgeServing) still refuses a build
+	// without --mail submit while the app's submission is on.
 	if _, err = sess.promote(ctx, acct, app2, *ver, channel, false, false); err != nil {
 		log.Fatalf("canary: promote %s to %s: %v", *ver, channel, err)
 	}

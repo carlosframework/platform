@@ -664,3 +664,61 @@ func TestRotateRefusesASwitchedApp(t *testing.T) {
 		t.Fatalf("rotate while switched: %d %s, want 409 naming the switch", status, out)
 	}
 }
+
+// Mail submission follow-ups: <stem>_MAIL_FROM and CARLOS_MAIL are
+// platform-managed, so adopt and fork leave a bundle's own copies out, and
+// the platform's delivery still puts the switched app's From into the
+// environment each door makes owned. The copies a person planted (a From
+// that is not the app's, a transport the box decides) never reach a scope.
+func TestSwitchedAdoptAndForkLeaveTheFromToThePlatform(t *testing.T) {
+	w := newSubmissionWorld(t, "code-submission-adopt-from")
+	w.switchOn(t)
+	ctx := context.Background()
+	const from = "noreply@titogo.bab.oncarlos.com"
+	if err := appconfig.SaveEnvironment(ctx, w.fx.rel, "bab", "titogo", "loose", map[string]appconfig.Var{
+		"OWN":            {Kind: "env", Value: "1"},
+		"TITO_MAIL_FROM": {Kind: "env", Value: "someone@example.com"},
+		mailTransportVar: {Kind: "env", Value: "submit"},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The owned environment the world made: its From is the platform's;
+	// a CARLOS_MAIL written beside it directly is what a fork must drop.
+	if _, err := appconfig.ApplyEnvironment(ctx, w.fx.rel, "bab", "titogo", "team",
+		map[string]appconfig.Var{mailTransportVar: {Kind: "env", Value: "submit"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	check := func(what, env, out string) {
+		t.Helper()
+		var res struct {
+			Stripped []string `json:"stripped"`
+		}
+		if err := json.Unmarshal([]byte(out), &res); err != nil {
+			t.Fatalf("%s: %v %s", what, err, out)
+		}
+		stripped := strings.Join(res.Stripped, ",")
+		if !strings.Contains(stripped, "TITO_MAIL_FROM") || !strings.Contains(stripped, mailTransportVar) {
+			t.Errorf("%s left out %q, want TITO_MAIL_FROM and %s", what, stripped, mailTransportVar)
+		}
+		vars := w.vars(t, env)
+		if got := vars["TITO_MAIL_FROM"].Value; got != from {
+			t.Errorf("%s: %s holds TITO_MAIL_FROM %q, want the platform's %q", what, env, got, from)
+		}
+		if _, ok := vars[mailTransportVar]; ok {
+			t.Errorf("%s: %s holds %s", what, env, mailTransportVar)
+		}
+	}
+	status, _, out := rawReq(t, http.MethodPost, w.fx.ts.URL+"/api/cli/apps/bab/titogo/environments/loose/adopt", w.owner, `{"scope":"alta"}`)
+	if status != http.StatusOK {
+		t.Fatalf("adopt = %d %s", status, out)
+	}
+	check("adopt", "loose", out)
+	if w.vars(t, "loose")["OWN"].Value != "1" {
+		t.Error("adopt dropped the environment's own key")
+	}
+	status, _, out = rawReq(t, http.MethodPost, w.fx.ts.URL+"/api/cli/apps/bab/titogo/environments/fork", w.owner, `{"from":"team","to":"crew","scope":"alta"}`)
+	if status != http.StatusOK {
+		t.Fatalf("fork = %d %s", status, out)
+	}
+	check("fork", "crew", out)
+}

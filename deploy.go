@@ -125,6 +125,12 @@ func deployAssetsToSave(flagSet bool, paths, saved []string) ([]string, bool) {
 	return paths, true
 }
 
+// deployUsage is runDeploy's usage line (C11.23).
+const deployUsage = "usage: carlos deploy --app <a> [--version <sha>] [--kind binary|static] [--target linux-arm64] " +
+	"[--account <sqid-or-name>] [--account-id <sqid>] [--console <origin> | -d <destination>] [--capabilities <file.json>] " +
+	"[--channel <ch>] [--host <host>] [--region <code>] [--label <text>] [--notes <text>] [--swap hold] [--mail submit] [--assets <folder>]... [--no-assets] [--temporary] [--ttl 7d] [--timeout 120s] <files-or-site-dir>\n" +
+	"or, in a project with saved defaults (or at a terminal, to create them): carlos deploy [-d <destination>]"
+
 // runDeploy is `carlos deploy`. API-mode only (spec §6): direct-bucket
 // operators keep ship + promote as separate acts; deploy is the member path
 // that ships, promotes to the channel the app's instances already follow,
@@ -157,6 +163,7 @@ func runDeploy(args []string) {
 	ttlFlag := fs.String("ttl", "", "how long a temporary app lives, 1h to 30d (default 7d); implies --temporary")                                                           // C11.22
 	regionFlag := fs.String("region", "", flagRegionDeploy)
 	swap := fs.String("swap", "", shipSwapFlagHelp)
+	mail := fs.String("mail", "", shipMailFlagHelp)
 	var assets assetPathsFlag
 	fs.Var(&assets, "assets", shipAssetsFlagHelp)
 	var envValues deployEnvFlag
@@ -168,10 +175,7 @@ func runDeploy(args []string) {
 	if envErr != nil {
 		log.Fatalf("deploy: %v", envErr)
 	}
-	usage := "usage: carlos deploy --app <a> [--version <sha>] [--kind binary|static] [--target linux-arm64] " +
-		"[--account <sqid-or-name>] [--account-id <sqid>] [--console <origin> | -d <destination>] [--capabilities <file.json>] " +
-		"[--channel <ch>] [--host <host>] [--region <code>] [--label <text>] [--notes <text>] [--swap hold] [--assets <folder>]... [--no-assets] [--temporary] [--ttl 7d] [--timeout 120s] <files-or-site-dir>\n" + // C11.23
-		"or, in a project with saved defaults (or at a terminal, to create them): carlos deploy [-d <destination>]"
+	usage := deployUsage
 	temp, ttl, terr := temporaryDeployFlags(*temporary, flagWasSet(fs, "ttl"), *ttlFlag, *hostFlag, flagWasSet(fs, "kind"), *kind, fs.NArg())
 	if terr != nil {
 		log.Fatalf("deploy: %v", terr)
@@ -197,7 +201,9 @@ func runDeploy(args []string) {
 	if err := deployPreflight(".", flagWasSet(fs, "version")); err != nil {
 		log.Fatal(err)
 	}
-	if err := validSwapFlag(*swap); err != nil {
+	// --swap and --mail are ship's declarations, refused here as ship
+	// refuses them, before the console is asked anything.
+	if err := errors.Join(validSwapFlag(*swap), validShipMail(*mail)); err != nil {
 		log.Fatal(err)
 	}
 	// A bad capability file is still refused before anything ships — but the
@@ -214,7 +220,7 @@ func runDeploy(args []string) {
 	sess := requireDeployAPISession(*consoleFlag) // API-mode only: member verb
 	sess.deferSaves = true                        // deploy makes ONE combined save offer, below
 	printUsing(stdout, sess)                      // printed HERE, once: runShipAPI's own banner is suppressed below
-	sess.shipSwap = *swap
+	sess.shipSwap, sess.shipMail = *swap, *mail
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	ctx := context.Background()
 

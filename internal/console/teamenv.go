@@ -23,20 +23,28 @@ import (
 // platformManagedKeys is the set of var names the delivery walks own in
 // app's bundles (§3a), computed from the app's records rather than a
 // constant list (round 3, P3-2): the SMTP five from the mail record's
-// prefix (mail.EnvNames), the object-store five and the scan callback
-// secret from each store record's prefix (the app store and env's own
-// store), plus the two fixed names, the mail-events key and CARLOS_RELAY.
-// A team's PUT /config refuses any of them; adopt and fork never copy
-// them. An app with no mail or store record contributes only the fixed
-// names: a prefix the member has not chosen yet protects nothing.
+// prefix (mail.EnvNames) and the submit transport's From the switch
+// delivers in their place (mail.MailFromName, <stem>_MAIL_FROM), the
+// object-store five and the scan callback secret from each store record's
+// prefix (the app store and env's own store), plus the three fixed names:
+// the mail-events key, CARLOS_RELAY and CARLOS_MAIL. A team's PUT /config
+// refuses any of them; adopt and fork never copy them. An app with no mail
+// or store record contributes only the fixed names: a prefix the member
+// has not chosen yet protects nothing.
 func (s *Server) platformManagedKeys(ctx context.Context, acct, app, env string) (map[string]bool, error) {
-	keys := map[string]bool{MailEventsKeyEnv: true, relayVar: true}
+	keys := map[string]bool{MailEventsKeyEnv: true, relayVar: true, mailTransportVar: true}
 	if rec, _, err := mail.Get(ctx, s.cfg.Releases, acct, app); err != nil {
 		return nil, fmt.Errorf("mail record: %w", err)
 	} else if rec != nil && rec.Declared != nil && rec.Declared.EnvPrefix != "" {
 		h, p, u, pw, f := mail.EnvNames(rec.Declared.EnvPrefix)
 		for _, k := range []string{h, p, u, pw, f} {
 			keys[k] = true
+		}
+		// The From is managed whether or not the app is switched now: the
+		// switch writes it and switch-off takes it out. A prefix with no
+		// _SMTP stem names no From and is never delivered one.
+		if mf, err := mail.MailFromName(rec.Declared.EnvPrefix); err == nil {
+			keys[mf] = true
 		}
 	}
 	stores := []string{""}
@@ -58,6 +66,12 @@ func (s *Server) platformManagedKeys(ctx context.Context, acct, app, env string)
 	}
 	return keys, nil
 }
+
+// mailTransportVar is the variable a box composes for each instance from
+// the app's submission switch (CARLOS_MAIL=submit, decision 11): the
+// agent sets or strips it at every spawn, so a bundle's copy is never
+// read, and a team has no business writing one.
+const mailTransportVar = "CARLOS_MAIL"
 
 // platformManagedList is the keys of m that are platform-managed, sorted:
 // what adopt and fork strip (§5), and what a team write is refused for.
