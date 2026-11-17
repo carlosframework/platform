@@ -1,0 +1,80 @@
+#!/bin/sh
+# The code-health record may only go down (the Go code health plan,
+# docs/superpowers/plans/2026-11-16-go-code-health.md, Part 2).
+#
+# The gate (TestCodeHealth, run by 60-code-health) compares the code with
+# .amadan/code-health.tsv. This step compares the record with the merge
+# base's copy, so the record cannot be raised to fit the code: a line that
+# is new, or higher than at the merge base, fails here unless it carries a
+# new "# raised: <reason>" or is a valid "# moved-from:" transfer (its
+# count plus what the old site keeps is no more than the old site's
+# allowance at the merge base). Lowered and dropped lines need nothing.
+# The rule is TestRecordAgainstBase's, in internal/codehealth; this step
+# only finds the base and hands it over.
+#
+# Finding the base. amadan CI checks out a shallow clone (depth 1) of the
+# commit being built and tells the job only its commit and branch, so main
+# and the history between are usually missing. The step fetches main from
+# origin, which the job can read without credentials, into FETCH_HEAD. In
+# a shallow clone the fetch is --unshallow, which takes the whole history
+# once per runner workspace; the runner keeps a clone that is no longer
+# shallow as it is. The base is then the merge base of HEAD and main. On
+# main itself HEAD is that merge base, and the base is HEAD's parent: the
+# main that each merge landed on. If the fetch fails the step fails; it
+# does not pass on a base it could not read.
+set -eu
+. .amadan/go-toolchain.sh
+# A fetch that would need credentials fails at once instead of waiting
+# on a prompt nobody answers.
+GIT_TERMINAL_PROMPT=0
+export GIT_TERMINAL_PROMPT
+
+record=.amadan/code-health.tsv
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/code-health-record-XXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+
+if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+	git fetch -q --unshallow origin main
+else
+	git fetch -q origin main
+fi
+main=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+head=$(git rev-parse --verify 'HEAD^{commit}')
+base=$(git merge-base "$head" "$main") || {
+	echo "no merge base between HEAD ($head) and main ($main)" >&2
+	exit 1
+}
+if [ "$base" = "$head" ]; then
+	base=$(git rev-parse --verify 'HEAD^1^{commit}') || {
+		echo "HEAD ($head) is on main and has no parent to compare with" >&2
+		exit 1
+	}
+	echo "code-health record: HEAD is on main; comparing with its parent $base"
+else
+	echo "code-health record: comparing with the merge base $base (main is $main)"
+fi
+
+if ! git cat-file -e "$base:$record" 2>/dev/null; then
+	echo "code-health record: $record does not exist at $base, so there is nothing to compare."
+	echo "This is the branch that adds it."
+	exit 0
+fi
+git show "$base:$record" >"$scratch/base.tsv"
+
+out=$scratch/test.log
+set +e
+CODEHEALTH_BASE="$scratch/base.tsv" \
+	go test ./internal/codehealth/ -run '^TestRecordAgainstBase$' -count=1 -v >"$out" 2>&1
+status=$?
+set -e
+cat "$out"
+if [ "$status" -ne 0 ]; then
+	exit "$status"
+fi
+# The test skips without CODEHEALTH_BASE, and a skipped test exits 0: the
+# PASS line is what says the comparison ran.
+if ! grep -q '^--- PASS: TestRecordAgainstBase (' "$out"; then
+	echo "TestRecordAgainstBase did not PASS: it was skipped, filtered out or renamed." >&2
+	exit 1
+fi
+echo "code-health record: no line went up without a reason"

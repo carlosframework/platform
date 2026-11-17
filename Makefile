@@ -7,7 +7,7 @@ LDFLAGS := -s -w -X github.com/carlosframework/platform/internal/version.Build=$
 GOOS ?=
 GOARCH ?=
 
-.PHONY: test build build-console fmt staticcheck govulncheck census-card census-propose console-mockup-kit parity-doc
+.PHONY: test build build-console fmt staticcheck govulncheck census-card census-propose code-health code-health-record console-mockup-kit parity-doc
 
 # The build gate: vet, format, tests. `.amadan/ci.d/10-gate` runs this same
 # target, so what CI checks and what you check are one definition.
@@ -132,3 +132,31 @@ census-card:
 census-propose:
 	@if [ -z '$(NAME)' ] || [ -z '$(CLAIMS)' ]; then echo "usage: make census-propose NAME=<branch> CLAIMS=<file>" >&2; exit 2; fi; \
 	CARLOS_CENSUS_PROPOSE='$(NAME)'; export CARLOS_CENSUS_PROPOSE; $(CENSUS_CLAIMS); $(CENSUS_RUN)
+
+# The code-health ratchet's gate, as CI runs it (.amadan/ci.d/60-code-health):
+# scans the tree and fails where the code is above .amadan/code-health.tsv,
+# naming the site. It prints every count, the sites below the record, the
+# line metrics' physical lengths and the files it did not scan. Not part
+# of `make test`: on a cold build cache the scan's other architecture and
+# tag set compile every package again. The test skips without
+# CODEHEALTH_GATE, and a skipped test exits 0, so its PASS line must show.
+code-health:
+	@out=$$(mktemp "$${TMPDIR:-/tmp}/code-health.XXXXXX") || exit 1; \
+	trap 'rm -f "$$out"' EXIT; \
+	CODEHEALTH_GATE=1 go test ./internal/codehealth/ -run '^TestCodeHealth$$' -count=1 -v >"$$out" 2>&1; rc=$$?; \
+	grep -v '^=== RUN' "$$out"; \
+	if [ $$rc -eq 0 ] && ! grep -q '^--- PASS: TestCodeHealth (' "$$out"; then echo "code-health: TestCodeHealth did not PASS (skipped, filtered out or renamed)" >&2; rc=1; fi; \
+	exit $$rc
+
+# The code-health ratchet's record, .amadan/code-health.tsv (its header
+# says how the ratchet works): lowers every line to what the code has and
+# drops the sites that are gone. It never adds or raises a line, and it
+# writes nothing while the code is above the record anywhere; it says
+# which sites. MOVE='<old>:<new>' first carries a site's allowance to its
+# new name, each side "package function callee", ";" between pairs.
+code-health-record:
+	@out=$$(mktemp "$${TMPDIR:-/tmp}/code-health.XXXXXX") || exit 1; \
+	trap 'rm -f "$$out"' EXIT; \
+	CODEHEALTH_RECORD=1 CODEHEALTH_MOVE='$(MOVE)' go test ./internal/codehealth/ -run '^TestCodeHealthRecord$$' -count=1 -v >"$$out" 2>&1; rc=$$?; \
+	if [ $$rc -eq 0 ]; then sed -n '/^--- code-health-record ---$$/,/^--- end code-health-record ---$$/p' "$$out" | sed '1d;$$d'; \
+	else grep -v '^=== RUN' "$$out" >&2; fi; exit $$rc

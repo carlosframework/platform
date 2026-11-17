@@ -33,15 +33,17 @@ no longer exists.
 | `minio-contract` | `30-minio-contract` | MinIO on loopback, no container |
 | `gofmt` | `10-gate` | repo-wide, via `make test` — see below |
 
-Three checks have no ancestor; the deleted workflow never ran them. They
-were added on 2026-11-16 after a code audit found the gate could not see
-them.
+Five checks have no ancestor; the deleted workflow never ran them. The
+first three were added on 2026-11-16 after a code audit found the gate
+could not see them, and the code-health ratchet's two on 2026-11-17.
 
 | added | here | |
 |---|---|---|
 | tagged vet | `10-gate` | `go vet -tags rootrunner,carlos_cutover_witness ./...`, via `make test`: the root-runner tests are type-checked, not run |
 | `staticcheck` | `40-staticcheck` | `make staticcheck`: v0.8.2, bug checks only; `staticcheck.conf` names the families still off |
 | `govulncheck` | `50-govulncheck` | `make govulncheck`: v1.8.0 over this module and `launchctx`; fails only on vulnerabilities the code calls, less the exceptions file; see below |
+| code-health gate | `60-code-health` | `make code-health`: the code against `.amadan/code-health.tsv`, scanned with type information; see below |
+| code-health record | `61-code-health-record` | the record against the merge base's copy; see below |
 
 ## `govulncheck`: what turns it red
 
@@ -76,6 +78,39 @@ step already reaches it, because amadan jobs share the worker's network
 rather than getting `--unshare-net`) and `vuln.go.dev` for the database,
 which is fetched fresh on every run. If either is unreachable the step
 fails; it does not pass on an empty answer.
+
+## The code-health ratchet: what turns it red
+
+`.amadan/code-health.tsv` records every known offence of a few kinds
+(`log.Fatal` in the CLI, sleeps in tests, database calls with no
+context, long functions and files, and more; its header lists them and
+says how they are counted). Two checks hold it, and a count can only
+go down:
+
+- **`60-code-health`** (`make code-health`) scans the tree with type
+  information and fails when the code has more at a site than the
+  record allows, or an offence at a site with no line. Fewer passes,
+  and the log prints those sites. `make code-health-record` then
+  lowers the record; it never adds or raises a line. A moved site keeps
+  its allowance with `MOVE='<old>:<new>'`.
+- **`61-code-health-record`** compares the record with the merge base's
+  copy and fails on a line that is new or higher there unless it ends in
+  a new `# raised: <reason>`, or is a `# moved-from:` transfer within the
+  old site's allowance. So a raise is always a visible, reviewed edit.
+
+The scan is its own step, not part of `make test`, because of its cost.
+It type-checks every package and its tests four times: for linux/amd64
+and linux/arm64, each with no tags and with the gate's tags. Only the
+untagged load for the runner's own architecture reuses the compiles
+`make test` already does. The other three compile every package and its
+test variant again: on a cold cache the scan took 174 s at
+`GOMAXPROCS=4`, against 35 s warm. `make test` still runs the package's
+fixture tests and checks the record's syntax.
+
+The record step needs main's history, which the runner's shallow clone
+lacks. It fetches main from `origin` (readable without credentials) and,
+the first time on a workspace, unshallows the clone. Its header says
+how it finds the base, and why it uses HEAD's parent on main.
 
 ## `gofmt`: ported by widening it, not by reproducing it
 

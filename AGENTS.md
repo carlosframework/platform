@@ -306,6 +306,46 @@ anything.
   the tell), run the go command with the sandbox off. `GOFLAGS=-mod=mod
   GOPROXY=off` still apply.
 
+## Writing Go here (Paul, 2026-11-17)
+
+These come from the 2026-11-16 code audit (#1123) and the code-health
+plan (`docs/superpowers/plans/2026-11-16-go-code-health.md`). Each
+names what holds it. "The ratchet" is `make code-health` (CI's
+`60-code-health` step, `TestCodeHealth` in `internal/codehealth`): the
+counts in `.amadan/code-health.tsv` can only go down (its header and
+`.amadan/README.md` say how). It is not part of `make test`; run it
+before pushing a branch that touches Go.
+
+- **Network calls carry a deadline; AWS clients come from
+  `internal/rootaws`.** `TestAWSClientsAreBounded` (internal/rootaws)
+  fails an AWS client in the root binary that skips the bounded
+  transport; `TestEveryEdgeServerSetsIdleTimeout` (internal/edge) fails
+  an edge `http.Server` without its timeouts.
+- **A function that has a `ctx` passes it on.** A detached
+  `context.Background()` carries a comment saying why. The ratchet holds
+  database calls with no context (`db-no-context`, every package) and
+  `context.Background`/`TODO` in internal/host (`host-context`).
+- **New CLI commands return errors; they do not call `log.Fatal`.** The
+  ratchet holds `log.Fatal*` and `os.Exit` in the root package
+  (`fatal`).
+- **New tests wait on a signal or a seam, not `time.Sleep`.** The
+  ratchet holds test sleeps (`sleep`).
+- **Errors are compared with `errors.Is`/`errors.As`** and wrapped with
+  `%w` when a caller might branch on them; never match `err.Error()`
+  text. No guard yet: review holds this one.
+- **A function past 300 lines of code, or a file past 3,000, is split by
+  concern** in the branch that would grow it. Comments and blank lines
+  are not counted, so a safety explanation never costs anything, and
+  deleting comments to fit is not a split. The ratchet holds both
+  (`func-lines`, `file-lines`).
+
+When the ratchet fails, fix the code. A rename or a move to another
+package keeps its allowance with `make code-health-record
+MOVE='<old>:<new>'`. A deliberate raise is a hand edit ending in
+`# raised: <reason>`, which CI's `61-code-health-record` step checks
+against the merge base. After removing offences, `make
+code-health-record` lowers the record; it never adds or raises a line.
+
 ## Console mockups use the kit (Paul, 2026-11-08)
 
 Console mockups and new console UI are drawn in the real console, not in
