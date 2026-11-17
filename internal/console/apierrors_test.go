@@ -241,7 +241,10 @@ func TestAppErrorsPage(t *testing.T) {
 			t.Errorf("page missing %q", want)
 		}
 	}
-	for _, not := range []string{"wake failed", "502", "phpinfo"} {
+	// Availability's rows, by what the page would print for them. Not a bare
+	// "502": a CSRF token, asset digest or nonce on the page contains it now
+	// and then, which failed this test by chance on CI (#1161).
+	for _, not := range []string{"wake failed", "502 GET /.env", "502 GET /phpinfo.php", apperr.AvailabilityName(502, apperr.CauseRefused), "phpinfo"} {
 		if strings.Contains(body, not) {
 			t.Errorf("errors page shows Availability's %q", not)
 		}
