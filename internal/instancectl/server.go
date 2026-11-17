@@ -32,6 +32,7 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/systemd"
 	"github.com/carlosframework/platform/internal/version"
 )
 
@@ -179,6 +180,10 @@ type Server struct {
 	// inspectMountpoints uses it, and every argument it passes is a
 	// constant: nothing from a request reaches it.
 	Run func(ctx context.Context, args ...string) (string, error)
+	// Journal runs journalctl with args and returns its combined output;
+	// production is internal/systemd's bounded journalctl Command, tests
+	// record. nil skips the journal tail a failed gVisor probe logs.
+	Journal func(ctx context.Context, args ...string) (string, error)
 
 	// Build is the build this process runs (version.Build), answered on
 	// every /ready as the BuildHeader so the agent can see it talks to
@@ -330,7 +335,11 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 		ClaimStop:        claim,
 		ClaimHeldRelease: heldRelease,
 		Systemctl: func(ctx context.Context, args ...string) (string, error) {
-			out, err := exec.CommandContext(ctx, "systemctl", args...).CombinedOutput()
+			out, err := systemd.Command(systemd.Systemctl, args...).CombinedOutput(ctx)
+			return string(out), err
+		},
+		Journal: func(ctx context.Context, args ...string) (string, error) {
+			out, err := systemd.Command(systemd.Journalctl, args...).CombinedOutput(ctx)
 			return string(out), err
 		},
 		Run: func(ctx context.Context, args ...string) (string, error) {

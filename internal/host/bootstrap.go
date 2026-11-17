@@ -10,9 +10,11 @@
 package host
 
 import (
+	"context"
 	"github.com/carlosframework/platform/internal/cliflag"
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/hostenv"
+	"github.com/carlosframework/platform/internal/systemd"
 
 	"embed"
 	"encoding/json"
@@ -848,7 +850,8 @@ func bootstrapOwner(owner, group string) (int, int, error) {
 }
 
 func systemctl(args ...string) error {
-	out, err := exec.Command("systemctl", args...).CombinedOutput()
+	// Background: systemctl takes no context; a mutation has no deadline of its own (internal/systemd), as with exec.Command.
+	out, err := systemd.Command(systemd.Systemctl, args...).CombinedOutput(context.Background())
 	if err != nil {
 		return fmt.Errorf("systemctl %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}

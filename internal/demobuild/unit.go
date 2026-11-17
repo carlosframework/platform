@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -18,6 +17,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/instancefs"
+	"github.com/carlosframework/platform/internal/systemd"
 )
 
 var unitRoot = "/run/systemd/system"
@@ -76,12 +76,10 @@ func mountName(p string) string {
 }
 
 var systemctl = func(ctx context.Context, args ...string) (string, error) {
-	c := exec.CommandContext(ctx, "/usr/bin/systemctl", args...)
-	c.Env = []string{"PATH=/usr/bin:/bin", "LANG=C", "SYSTEMD_COLORS=0", "SYSTEMD_PAGER="}
 	var b limitedLog
-	c.Stdout = &b
-	c.Stderr = &b
-	err := c.Run()
+	c := systemd.Command(systemd.SystemctlAbsolute, args...)
+	c.Env = []string{"PATH=/usr/bin:/bin", "LANG=C", "SYSTEMD_COLORS=0", "SYSTEMD_PAGER="}
+	err := c.Run(ctx, &b, &b)
 	if err != nil {
 		err = fmt.Errorf("systemctl %v: %w: %s", args, err, strings.TrimSpace(string(b.b)))
 	}

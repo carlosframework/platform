@@ -5,6 +5,7 @@
 package host
 
 import (
+	"context"
 	"log"
 	"os/exec"
 	"os/user"
@@ -14,6 +15,7 @@ import (
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/systemd"
 )
 
 // warnBackingMismatch reports hosts whose route claims exec backing
@@ -52,7 +54,8 @@ func unitsAreActive(hosts []string) map[string]bool {
 	for _, h := range hosts {
 		args = append(args, "carlos-app@"+h+".service")
 	}
-	out, _ := exec.Command("systemctl", args...).Output()
+	// Background: unitsAreActive takes no context; QueryTimeout is this query's deadline.
+	out, _ := systemd.Command(systemd.Systemctl, args...).Output(context.Background())
 	return parseIsActiveBatch(out, hosts)
 }
 

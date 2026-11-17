@@ -10,12 +10,12 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
-	"os/exec"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/hairpin"
+	"github.com/carlosframework/platform/internal/systemd"
 )
 
 var (
@@ -323,7 +323,7 @@ func ClearGroupHairpin(ctx context.Context) error {
 }
 func newHairpinResetServer() *Server {
 	return &Server{LocalAddrs: LocalAddresses, Systemctl: func(ctx context.Context, args ...string) (string, error) {
-		out, err := exec.CommandContext(ctx, "systemctl", args...).CombinedOutput()
+		out, err := systemd.Command(systemd.Systemctl, args...).CombinedOutput(ctx)
 		return string(out), err
 	}}
 }

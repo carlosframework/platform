@@ -2,10 +2,11 @@ package host
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"github.com/carlosframework/platform/internal/instancectl"
+	"github.com/carlosframework/platform/internal/systemd"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -324,7 +325,8 @@ func parseIsEnabled(out string) *bool {
 // rather than productionSysOps().systemctl's fail-on-non-zero. The error
 // comes back only so a caller left with no word to read can say why.
 func systemctlProbe(args ...string) (string, error) {
-	out, err := exec.Command("systemctl", args...).Output()
+	// Background: systemctlProbe takes no context; QueryTimeout is this query's deadline.
+	out, err := systemd.Command(systemd.Systemctl, args...).Output(context.Background())
 	return string(out), err
 }
 

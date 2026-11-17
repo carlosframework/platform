@@ -6,14 +6,15 @@ package host
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/systemd"
 )
 
 // dropInRoot is where systemd looks for a unit's drop-ins whichever tree
@@ -138,7 +139,8 @@ func lockConfigSync(path string) (unlock func(), err error) {
 // post-reload verification compare against.
 func probeUnits(units []string) (map[string]appconfig.UnitState, error) {
 	args := append([]string{"show", "-p", "Id,LoadState,EnvironmentFiles"}, units...)
-	out, err := exec.Command("systemctl", args...).Output()
+	// Background: probeUnits takes no context; QueryTimeout is this query's deadline.
+	out, err := systemd.Command(systemd.Systemctl, args...).Output(context.Background())
 	if err != nil && len(out) == 0 {
 		return nil, fmt.Errorf("systemctl show: %w", err)
 	}
@@ -188,7 +190,8 @@ func parseSystemctlShow(out []byte, units []string) (map[string]appconfig.UnitSt
 }
 
 func daemonReload() error {
-	out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput()
+	// Background: daemonReload takes no context; a mutation has no deadline of its own (internal/systemd), as with exec.Command.
+	out, err := systemd.Command(systemd.Systemctl, "daemon-reload").CombinedOutput(context.Background())
 	if err != nil {
 		return fmt.Errorf("daemon-reload: %w: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -199,7 +202,8 @@ func daemonReload() error {
 // unit owes a restart even when a previous one left it inactive (spec
 // §3.2 step 4). Logs and returns like systemctlTryRestartUnit.
 func systemctlRestartUnit(unit string) error {
-	out, err := exec.Command("systemctl", "restart", unit).CombinedOutput()
+	// Background: systemctlRestartUnit takes no context; a mutation has no deadline of its own (internal/systemd), as with exec.Command.
+	out, err := systemd.Command(systemd.Systemctl, "restart", unit).CombinedOutput(context.Background())
 	if err != nil {
 		log.Printf("adopt: restart %s: %v: %s", unit, err, strings.TrimSpace(string(out)))
 		return fmt.Errorf("restart %s: %w: %s", unit, err, strings.TrimSpace(string(out)))

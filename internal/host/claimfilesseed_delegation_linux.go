@@ -6,10 +6,10 @@ import (
 	"context"
 	"fmt"
 	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/systemd"
 	"golang.org/x/sys/unix"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -19,7 +19,7 @@ import (
 func filesSeedEdgePID(ctx context.Context) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	b, err := exec.CommandContext(ctx, "systemctl", "show", "-p", "MainPID", "--value", "carlos-edge.service").Output()
+	b, err := systemd.Command(systemd.Systemctl, "show", "-p", "MainPID", "--value", "carlos-edge.service").Output(ctx)
 	if err != nil {
 		return 0, err
 	}

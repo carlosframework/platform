@@ -34,6 +34,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"slices"
 	"sync"
@@ -129,17 +130,23 @@ type proberSet struct {
 // newProberSet builds the set with hold.probe as the probe timeout (T in
 // the readmission formula, spec §3), and hold.dialer, when set, as the
 // probes' dialer, so a test's instrumented dialer sees the probes too;
-// unset (production), the probes dial with upstreamDialer, which refuses
-// link-local and IMDS addresses. A non-positive probe falls back to
-// probeTimeout: an unbounded probe would stall every tick behind one
-// black-holed upstream.
+// unset (production), the probes dial with probeDialer, which refuses
+// link-local and IMDS addresses and gives up a connect at the probe
+// timeout. A non-positive probe falls back to probeTimeout: an unbounded
+// probe would stall every tick behind one black-holed upstream.
 func newProberSet(hold localHold) *proberSet {
+	return newProberSetDialing(hold, net.Dialer{})
+}
+
+// newProberSetDialing is newProberSet with base as the dialer probeDialer
+// starts from: a plain net.Dialer in production, a test's black hole.
+func newProberSetDialing(hold localHold, base net.Dialer) *proberSet {
 	if hold.probe <= 0 {
 		hold.probe = probeTimeout
 	}
 	dial := hold.dialer
 	if dial == nil {
-		dial = upstreamDialer().DialContext
+		dial = probeDialer(base, hold.probe).DialContext
 	}
 	return &proberSet{
 		hosts: make(map[string]*hostProber),

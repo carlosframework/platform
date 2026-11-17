@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -22,6 +21,7 @@ import (
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/stopevidence"
+	"github.com/carlosframework/platform/internal/systemd"
 )
 
 // stopKernelRoots are the trees root observes. Production uses the real
@@ -388,7 +388,7 @@ func emptyContainmentAt(ctx context.Context, dir, name string) (string, error) {
 func agentUnitCgroup(ctx context.Context) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "systemctl", "show", "-p", "ControlGroup", "--value", "carlos-edge.service").Output()
+	out, err := systemd.Command(systemd.Systemctl, "show", "-p", "ControlGroup", "--value", "carlos-edge.service").Output(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -433,7 +433,7 @@ func noProcessGroups(ctx context.Context, roots stopKernelRoots, host string, re
 func rootStopAgentCgroup(ctx context.Context) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	raw, err := exec.CommandContext(ctx, "systemctl", "show", "-p", "ControlGroup,Id,Slice,ActiveState", "carlos-edge.service").Output()
+	raw, err := systemd.Command(systemd.Systemctl, "show", "-p", "ControlGroup,Id,Slice,ActiveState", "carlos-edge.service").Output(ctx)
 	if err != nil {
 		return "", err
 	}

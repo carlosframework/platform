@@ -165,7 +165,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path"
 	"path/filepath"
@@ -217,6 +216,7 @@ import (
 	"github.com/carlosframework/platform/internal/rootstate"
 	"github.com/carlosframework/platform/internal/schedule"
 	"github.com/carlosframework/platform/internal/status"
+	"github.com/carlosframework/platform/internal/systemd"
 	"github.com/carlosframework/platform/internal/version"
 )
 
@@ -5546,7 +5546,8 @@ func makeStartRoute(reg *registry.Registry, startUnit func(unit string) error) f
 // line; they simply have nothing here to restart, and pick the new version
 // up on their next wake.
 func systemctlTryRestart(host string) {
-	out, err := exec.Command("systemctl", "try-restart", activator.UnitName(host)).CombinedOutput()
+	// Background: systemctlTryRestart takes no context; a mutation has no deadline of its own (internal/systemd), as with exec.Command.
+	out, err := systemd.Command(systemd.Systemctl, "try-restart", activator.UnitName(host)).CombinedOutput(context.Background())
 	if err != nil {
 		log.Printf("adopt: try-restart carlos-app@%s: %v: %s (continuing)", host, err, strings.TrimSpace(string(out)))
 	}
@@ -5566,12 +5567,13 @@ func systemctlTryRestart(host string) {
 // summary line per host; the exit status and systemctl's own words belong in
 // the journal where an operator greps for the unit name.
 //
-// The unit reaches exec.Command as ONE argv element, so there is no shell for
+// The unit reaches systemctl as ONE argv element, so there is no shell for
 // a name to escape into; the shape rail lives at the write (registry's
 // ValidUnitName), where a typo can still be reported to the person who typed
 // it.
 func systemctlTryRestartUnit(unit string) error {
-	out, err := exec.Command("systemctl", "try-restart", unit).CombinedOutput()
+	// Background: systemctlTryRestartUnit takes no context; a mutation has no deadline of its own (internal/systemd), as with exec.Command.
+	out, err := systemd.Command(systemd.Systemctl, "try-restart", unit).CombinedOutput(context.Background())
 	if err != nil {
 		log.Printf("adopt: try-restart %s: %v: %s", unit, err, strings.TrimSpace(string(out)))
 		return fmt.Errorf("try-restart %s: %w: %s", unit, err, strings.TrimSpace(string(out)))
@@ -5691,9 +5693,10 @@ func agentRollbackUnitRestart(reg *registry.Registry, sys unitSystem, optDir str
 // nothing, and the caller's one summary line per host must say so while the
 // exit status and systemd's own words stay in the journal under the unit
 // name an operator would grep for. Same no-shell shape too: the unit reaches
-// exec.Command as ONE argv element.
+// systemctl as ONE argv element.
 func systemctlStartUnit(unit string) error {
-	out, err := exec.Command("systemctl", "start", unit).CombinedOutput()
+	// Background: systemctlStartUnit takes no context; a mutation has no deadline of its own (internal/systemd), as with exec.Command.
+	out, err := systemd.Command(systemd.Systemctl, "start", unit).CombinedOutput(context.Background())
 	if err != nil {
 		log.Printf("adopt: start %s: %v: %s", unit, err, strings.TrimSpace(string(out)))
 		return fmt.Errorf("start %s: %w: %s", unit, err, strings.TrimSpace(string(out)))

@@ -20,7 +20,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -29,6 +28,7 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/systemd"
 	"github.com/carlosframework/platform/internal/upstreamguard"
 )
 
@@ -59,8 +59,9 @@ type unitSystem interface {
 type systemdUnits struct{}
 
 func (systemdUnits) Show(unit string) (unitProps, error) {
-	out, err := exec.Command("systemctl", "show", unit,
-		"-p", "Id", "-p", "FragmentPath", "-p", "DropInPaths", "-p", "ActiveState", "-p", "SubState", "-p", "InvocationID", "-p", "MainPID", "-p", "NRestarts", "-p", "ExecStart", "-p", "ActiveEnterTimestamp").Output()
+	// Background: unitSystem.Show takes no context; QueryTimeout is this query's deadline.
+	out, err := systemd.Command(systemd.Systemctl, "show", unit,
+		"-p", "Id", "-p", "FragmentPath", "-p", "DropInPaths", "-p", "ActiveState", "-p", "SubState", "-p", "InvocationID", "-p", "MainPID", "-p", "NRestarts", "-p", "ExecStart", "-p", "ActiveEnterTimestamp").Output(context.Background())
 	if err != nil {
 		return unitProps{}, fmt.Errorf("systemctl show %s: %w", unit, err)
 	}
@@ -72,7 +73,8 @@ func (systemdUnits) Restart(unit string) error     { return systemctlVerb("resta
 func (systemdUnits) ResetFailed(unit string) error { return systemctlVerb("reset-failed", unit) }
 
 func (systemdUnits) JournalTail(unit string, n int) string {
-	out, _ := exec.Command("journalctl", "-u", unit, "-o", "cat", "-n", strconv.Itoa(n), "--no-pager").Output()
+	// Background: unitSystem.JournalTail takes no context; QueryTimeout is this query's deadline.
+	out, _ := systemd.Command(systemd.Journalctl, "-u", unit, "-o", "cat", "-n", strconv.Itoa(n), "--no-pager").Output(context.Background())
 	return strings.TrimSpace(string(out))
 }
 
@@ -103,7 +105,8 @@ func (systemdUnits) StartTime(pid int) (string, error) {
 }
 
 func systemctlVerb(verb, unit string) error {
-	out, err := exec.Command("systemctl", verb, unit).CombinedOutput()
+	// Background: systemctlVerb takes no context; a mutation has no deadline of its own (internal/systemd), as with exec.Command.
+	out, err := systemd.Command(systemd.Systemctl, verb, unit).CombinedOutput(context.Background())
 	if err != nil {
 		return fmt.Errorf("systemctl %s %s: %w: %s", verb, unit, err, strings.TrimSpace(string(out)))
 	}
@@ -175,6 +178,23 @@ type settleOpts struct {
 // nothing and restarts nothing.
 var errUnitStopped = errors.New("unit was stopped during settle")
 
+// unobservedNotUp is settleUnit's answer when its deadline passed while
+// systemctl show kept failing (refused, a D-Bus error, killed at its
+// QueryTimeout): ONE error that adoption reads two ways. It is a
+// *release.UnitNotUpError (errors.As), so adoption gives the route the
+// not-up recovery, whose reset-failed and restart replace whatever runs.
+// And it is temporary, because nothing was seen to fail, so adoption does
+// not poison the version for the rest of the pass. A failure settle did see
+// (failed, restarted, the wrong executable, not ready) is a plain
+// UnitNotUpError, not temporary.
+type unobservedNotUp struct {
+	*release.UnitNotUpError
+	show error // the last show's error
+}
+
+func (e *unobservedNotUp) Unwrap() []error { return []error{e.UnitNotUpError, e.show} }
+func (e *unobservedNotUp) Temporary() bool { return true }
+
 // settleUnit watches unit after a try-restart. beforeInvocation is the
 // InvocationID before the restart; "" means the unit was not running, and an
 // inactive unit is then "nothing started", not a failure. Otherwise a unit
@@ -200,10 +220,19 @@ func settleUnit(sys unitSystem, unit, beforeInvocation string, o settleOpts) err
 		p, err := sys.Show(unit)
 		if err != nil {
 			// One failed `systemctl show` says nothing about the build (a
-			// busy bus, a timed-out D-Bus call). Retried until the deadline,
-			// and only a deadline that still cannot observe the unit fails.
+			// busy bus, a timed-out D-Bus call, a show killed at its
+			// QueryTimeout). Retried until the deadline, and only a deadline
+			// that still cannot observe the unit fails: as a temporary
+			// UnitNotUpError (unobservedNotUp), so the not-up recovery
+			// (reset-failed and restart) replaces whatever runs and the
+			// version is not poisoned. Reading this as an unknown outcome
+			// instead belongs to the outcome-reconciliation follow-up (amadan
+			// discussion #1214): adoption would roll the symlink back and
+			// plain-start the unit, which leaves a new process that did come
+			// up running under the old link.
 			if !o.Now().Before(deadline) {
-				return notUp(fmt.Sprintf("cannot observe %s: %v", unit, err))
+				return &unobservedNotUp{show: err, UnitNotUpError: &release.UnitNotUpError{
+					Unit: unit, Reason: fmt.Sprintf("cannot observe %s: %v", unit, err), Journal: sys.JournalTail(unit, 20)}}
 			}
 			o.Sleep(o.Poll)
 			continue

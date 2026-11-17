@@ -5,9 +5,10 @@ package host
 import (
 	"context"
 	"net"
-	"os/exec"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/carlosframework/platform/internal/systemd"
 )
 
 func dialDBReadWorker(ctx context.Context) (net.Conn, error) {
@@ -17,7 +18,7 @@ func dialDBReadWorker(ctx context.Context) (net.Conn, error) {
 
 // dbReadUnits lists carlos-dbread@ units, readable without privilege.
 func dbReadUnits(ctx context.Context) (int, error) {
-	out, err := exec.CommandContext(ctx, "systemctl", "list-units", "--all", "--plain", "--no-legend", "--no-pager", "carlos-dbread@*.service").Output()
+	out, err := systemd.Command(systemd.Systemctl, "list-units", "--all", "--plain", "--no-legend", "--no-pager", "carlos-dbread@*.service").Output(ctx)
 	if err != nil {
 		return 0, err
 	}

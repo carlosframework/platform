@@ -2081,6 +2081,7 @@ host-context	internal/host	RunSystemJournalMigrate	context.Background	1
 host-context	internal/host	RunSystemProxyAllowsPrev	context.Background	1
 host-context	internal/host	RunSystemRunscEnsure	context.Background	1
 host-context	internal/host	adoptLoop	context.Background	1
+host-context	internal/host	adoptTimerActive	context.Background	1	# raised: bounded-systemctl: systemctl/journalctl through internal/systemd from a function with no context to pass; an explicit, counted Background, not a hidden one (Astra r1 P2-5)
 host-context	internal/host	agentEntry	context.Background	2
 host-context	internal/host	armDBReads	context.Background	1
 host-context	internal/host	armHAPlacement	context.Background	1
@@ -2092,9 +2093,11 @@ host-context	internal/host	boxRecordLoop	context.Background	1
 host-context	internal/host	checkedUnitRestart	context.Background	4
 host-context	internal/host	closeReplicaCoordinator	context.Background	1
 host-context	internal/host	configGenLoop	context.Background	1
+host-context	internal/host	configPathActive	context.Background	1	# raised: bounded-systemctl: systemctl/journalctl through internal/systemd from a function with no context to pass; an explicit, counted Background, not a hidden one (Astra r1 P2-5)
 host-context	internal/host	configSyncLoop	context.Background	1
 host-context	internal/host	configureGroupHairpinClient	context.Background	2
 host-context	internal/host	createClaimEdgeMask	context.Background	1
+host-context	internal/host	daemonReload	context.Background	1	# raised: bounded-systemctl: systemctl/journalctl through internal/systemd from a function with no context to pass; an explicit, counted Background, not a hidden one (Astra r1 P2-5)
 host-context	internal/host	domainsLoop	context.Background	2
 host-context	internal/host	edgeFenceStatusReport	context.Background	1
 host-context	internal/host	edgesFileLoop	context.Background	2
@@ -2125,7 +2128,9 @@ host-context	internal/host	package-level	context.Background	1
 host-context	internal/host	parkRecoveryJournal	context.Background	1
 host-context	internal/host	parkRevertJournal	context.Background	1
 host-context	internal/host	platformUnitRestarts	context.Background	1
+host-context	internal/host	probeUnits	context.Background	1	# raised: bounded-systemctl: systemctl/journalctl through internal/systemd from a function with no context to pass; an explicit, counted Background, not a hidden one (Astra r1 P2-5)
 host-context	internal/host	productionRootRestartChecks	context.Background	1
+host-context	internal/host	productionSysOps	context.Background	2	# raised: bounded-systemctl: systemctl/journalctl through internal/systemd from a function with no context to pass; an explicit, counted Background, not a hidden one (Astra r1 P2-5)
 host-context	internal/host	proofObserver.observe	context.Background	2
 host-context	internal/host	proofRoot.stillLive	context.Background	1
 host-context	internal/host	publishResidentFleetBindings	context.Background	1
@@ -2139,6 +2144,7 @@ host-context	internal/host	releaseHousekeeperLease	context.Background	1
 host-context	internal/host	releaseOwnLease	context.Background	1
 host-context	internal/host	resolveHost	context.Background	1
 host-context	internal/host	restartBoundUnit	context.Background	4
+host-context	internal/host	restartPathActive	context.Background	1	# raised: bounded-systemctl: systemctl/journalctl through internal/systemd from a function with no context to pass; an explicit, counted Background, not a hidden one (Astra r1 P2-5)
 host-context	internal/host	retentionLoop	context.Background	1
 host-context	internal/host	rollbackUnitRestart	context.Background	5
 host-context	internal/host	rootInstallationHostApp	context.Background	3
@@ -2160,7 +2166,18 @@ host-context	internal/host	startHousekeeper	context.Background	1
 host-context	internal/host	statusLoop	context.Background	1
 host-context	internal/host	steeringLoop	context.Background	1
 host-context	internal/host	sweepStagedVersions	context.Background	1
+host-context	internal/host	systemUpdatePathActive	context.Background	1	# raised: bounded-systemctl: systemctl/journalctl through internal/systemd from a function with no context to pass; an explicit, counted Background, not a hidden one (Astra r1 P2-5)
+host-context	internal/host	systemctl	context.Background	1	# raised: bounded-systemctl: systemctl/journalctl through internal/systemd from a function with no context to pass; an explicit, counted Background, not a hidden one (Astra r1 P2-5)
+host-context	internal/host	systemctlProbe	context.Background	1	# raised: bounded-systemctl: systemctl/journalctl through internal/systemd from a function with no context to pass; an explicit, counted Background, not a hidden one (Astra r1 P2-5)
+host-context	internal/host	systemctlRestartUnit	context.Background	1	# raised: bounded-systemctl: systemctl/journalctl through internal/systemd from a function with no context to pass; an explicit, counted Background, not a hidden one (Astra r1 P2-5)
+host-context	internal/host	systemctlStartUnit	context.Background	1	# raised: bounded-systemctl: systemctl/journalctl through internal/systemd from a function with no context to pass; an explicit, counted Background, not a hidden one (Astra r1 P2-5)
+host-context	internal/host	systemctlTryRestart	context.Background	1	# raised: bounded-systemctl: systemctl/journalctl through internal/systemd from a function with no context to pass; an explicit, counted Background, not a hidden one (Astra r1 P2-5)
+host-context	internal/host	systemctlTryRestartUnit	context.Background	1	# raised: bounded-systemctl: systemctl/journalctl through internal/systemd from a function with no context to pass; an explicit, counted Background, not a hidden one (Astra r1 P2-5)
+host-context	internal/host	systemctlVerb	context.Background	1	# raised: bounded-systemctl: systemctl/journalctl through internal/systemd from a function with no context to pass; an explicit, counted Background, not a hidden one (Astra r1 P2-5)
+host-context	internal/host	systemdUnits.JournalTail	context.Background	1	# raised: bounded-systemctl: systemctl/journalctl through internal/systemd from a function with no context to pass; an explicit, counted Background, not a hidden one (Astra r1 P2-5)
+host-context	internal/host	systemdUnits.Show	context.Background	1	# raised: bounded-systemctl: systemctl/journalctl through internal/systemd from a function with no context to pass; an explicit, counted Background, not a hidden one (Astra r1 P2-5)
 host-context	internal/host	tunnelLoop	context.Background	1
+host-context	internal/host	unitsAreActive	context.Background	1	# raised: bounded-systemctl: systemctl/journalctl through internal/systemd from a function with no context to pass; an explicit, counted Background, not a hidden one (Astra r1 P2-5)
 host-context	internal/host	usageLoop	context.Background	1
 host-context	internal/host	validateServingParkRecord	context.Background	2
 host-context	internal/host	wireRawSecretPages	context.Background	1

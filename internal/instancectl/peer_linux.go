@@ -9,7 +9,6 @@ import (
 	"log"
 	"net"
 	"os"
-	"os/exec"
 	"os/user"
 	"strconv"
 	"strings"
@@ -17,6 +16,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/carlosframework/platform/internal/systemd"
 )
 
 // peerCred reads SO_PEERCRED from a connected unix socket.
@@ -98,7 +99,7 @@ func EdgePeerRuleFor(carlosUID int, mainPID func() (int, error)) func(net.Conn) 
 func systemdEdgeMainPID() (int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "systemctl", "show", "-p", "MainPID", "--value", edgeUnit).Output()
+	out, err := systemd.Command(systemd.Systemctl, "show", "-p", "MainPID", "--value", edgeUnit).Output(ctx)
 	if err != nil {
 		return 0, err
 	}

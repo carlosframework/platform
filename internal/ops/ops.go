@@ -7,6 +7,7 @@ package ops
 import (
 	"github.com/carlosframework/platform/internal/cliflag"
 	"github.com/carlosframework/platform/internal/clireg"
+	"github.com/carlosframework/platform/internal/systemd"
 
 	"context"
 	"encoding/json"
@@ -17,7 +18,6 @@ import (
 	"io/fs"
 	"log"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -232,7 +232,7 @@ const daemonReloadTimeout = time.Minute
 func systemdDaemonReload() error {
 	ctx, cancel := context.WithTimeout(context.Background(), daemonReloadTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "systemctl", "daemon-reload").CombinedOutput()
+	out, err := systemd.Command(systemd.Systemctl, "daemon-reload").CombinedOutput(ctx)
 	if err != nil {
 		return fmt.Errorf("systemctl daemon-reload: %v: %s", err, strings.TrimSpace(string(out)))
 	}

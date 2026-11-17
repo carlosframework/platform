@@ -14,13 +14,13 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/metrics"
+	"github.com/carlosframework/platform/internal/systemd"
 )
 
 // restartWindow is how far back a unit's restarts are counted. A unit's
@@ -258,8 +258,8 @@ func saveRestartWatch(path string, w restartWatch) error {
 func platformUnitRestarts() map[string]unitRestartState {
 	ctx, cancel := context.WithTimeout(context.Background(), restartProbeTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "systemctl", "show",
-		"--property=Id", "--property=NRestarts", "--property=ActiveState", "carlos-*.service").Output()
+	out, err := systemd.Command(systemd.Systemctl, "show",
+		"--property=Id", "--property=NRestarts", "--property=ActiveState", "carlos-*.service").Output(ctx)
 	if err != nil {
 		return nil
 	}

@@ -170,14 +170,14 @@ func newProbeFlow(t *testing.T) *probeFlow {
 		}
 		return nil
 	}
-	s.Run = func(ctx context.Context, args ...string) (string, error) {
+	s.Journal = func(ctx context.Context, args ...string) (string, error) {
 		// Only this attempt's lines: a --since bound no earlier than the
 		// probe's start, so a failure never replays older probes' journal.
-		if len(args) != 6 || strings.Join(args[:4], " ") != "journalctl --no-pager --output=cat --lines=20" || args[5] != "--unit="+gvisorProbeUnit || !strings.HasPrefix(args[4], "--since=@") {
+		if len(args) != 5 || strings.Join(args[:3], " ") != "--no-pager --output=cat --lines=20" || args[4] != "--unit="+gvisorProbeUnit || !strings.HasPrefix(args[3], "--since=@") {
 			t.Error(args)
-		} else if since, err := strconv.ParseInt(strings.TrimPrefix(args[4], "--since=@"), 10, 64); err != nil || since > time.Now().Unix() || (!f.callStart.IsZero() && since < f.callStart.Unix()) {
+		} else if since, err := strconv.ParseInt(strings.TrimPrefix(args[3], "--since=@"), 10, 64); err != nil || since > time.Now().Unix() || (!f.callStart.IsZero() && since < f.callStart.Unix()) {
 			// Within this probe call, allowing whole-second truncation.
-			t.Error("journal window not bounded to this attempt", args[4], f.callStart)
+			t.Error("journal window not bounded to this attempt", args[3], f.callStart)
 		}
 		deadline, ok := ctx.Deadline()
 		if !ok || time.Until(deadline) > 5*time.Second {

@@ -10,13 +10,13 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/rootstate"
+	"github.com/carlosframework/platform/internal/systemd"
 	"golang.org/x/sys/unix"
 )
 
@@ -106,7 +106,7 @@ type generationExeBinding struct {
 }
 
 func generationServiceShow(ctx context.Context, unit string) (map[string]string, error) {
-	out, err := exec.CommandContext(ctx, "systemctl", "show", unit, "-p", "ControlGroup", "-p", "MainPID", "-p", "ExecStart", "-p", "FragmentPath", "-p", "DropInPaths").Output()
+	out, err := systemd.Command(systemd.Systemctl, "show", unit, "-p", "ControlGroup", "-p", "MainPID", "-p", "ExecStart", "-p", "FragmentPath", "-p", "DropInPaths").Output(ctx)
 	if err != nil {
 		return nil, err
 	}

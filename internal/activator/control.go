@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/carlosframework/platform/internal/instancectl"
+	"github.com/carlosframework/platform/internal/systemd"
 )
 
 // Control is what the exec backend needs from the root instance-control
@@ -118,7 +119,7 @@ var _ StagedExeControl = (*instancectl.Client)(nil)
 type UnitState func(ctx context.Context, unit string) (active, invocation string, err error)
 
 func systemctlUnitState(ctx context.Context, unit string) (string, string, error) {
-	out, err := exec.CommandContext(ctx, "systemctl", "show", "-p", "ActiveState,InvocationID", unit).Output()
+	out, err := systemd.Command(systemd.Systemctl, "show", "-p", "ActiveState,InvocationID", unit).Output(ctx)
 	if err != nil {
 		return "", "", unitStateError(err)
 	}
@@ -141,7 +142,7 @@ func systemctlUnitState(ctx context.Context, unit string) (string, string, error
 type UnitsListed func(ctx context.Context, glob string) (string, error)
 
 func systemctlUnitsListed(ctx context.Context, glob string) (string, error) {
-	out, err := exec.CommandContext(ctx, "systemctl", "list-units", "--all", "--plain", "--no-legend", "--no-pager", glob).Output()
+	out, err := systemd.Command(systemd.Systemctl, "list-units", "--all", "--plain", "--no-legend", "--no-pager", glob).Output(ctx)
 	if err != nil {
 		return "", unitStateError(err)
 	}
@@ -164,7 +165,7 @@ type MainExit struct {
 }
 
 func systemctlUnitMainExit(ctx context.Context, unit string) (MainExit, error) {
-	out, err := exec.CommandContext(ctx, "systemctl", "show", "-p", "InvocationID,ExecMainCode,ExecMainStatus,SuccessExitStatus", unit).Output()
+	out, err := systemd.Command(systemd.Systemctl, "show", "-p", "InvocationID,ExecMainCode,ExecMainStatus,SuccessExitStatus", unit).Output(ctx)
 	if err != nil {
 		return MainExit{}, unitStateError(err)
 	}
@@ -197,7 +198,7 @@ type CgroupEvents func(slice, unit string) (exists, populated bool, err error)
 type ControlGroupOf func(ctx context.Context, unit string) (string, error)
 
 func systemctlControlGroup(ctx context.Context, unit string) (string, error) {
-	out, err := exec.CommandContext(ctx, "systemctl", "show", "-p", "ControlGroup", "--value", unit).Output()
+	out, err := systemd.Command(systemd.Systemctl, "show", "-p", "ControlGroup", "--value", unit).Output(ctx)
 	if err != nil {
 		return "", unitStateError(err)
 	}

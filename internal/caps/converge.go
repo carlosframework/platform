@@ -10,6 +10,7 @@ package caps
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -19,6 +20,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/carlosframework/platform/internal/systemd"
 )
 
 const (
@@ -1035,9 +1038,10 @@ func (o Ops) systemctl(args ...string) error {
 	if o.Systemctl != nil {
 		return o.Systemctl(args...)
 	}
-	out, err := exec.Command("systemctl", args...).CombinedOutput()
+	// Background: Ops.systemctl takes no context; a mutation has no deadline of its own (internal/systemd), as with exec.Command.
+	out, err := systemd.Command(systemd.Systemctl, args...).CombinedOutput(context.Background())
 	if err != nil {
-		return fmt.Errorf("systemctl %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("systemctl %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -1058,7 +1062,8 @@ func (o Ops) query(args ...string) bool {
 	if o.Query != nil {
 		return o.Query(args...)
 	}
-	return exec.Command("systemctl", args...).Run() == nil
+	// Background: Ops.query takes no context; QueryTimeout is this query's deadline.
+	return systemd.Command(systemd.Systemctl, args...).Run(context.Background(), nil, nil) == nil
 }
 
 // ensureUser creates the locked, home-less, nologin system user a host_role

@@ -16,6 +16,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/systemd"
 )
 
 type fakeUnits struct {
@@ -188,14 +189,50 @@ func TestSettleRetriesATransientShowError(t *testing.T) {
 	}
 }
 
+// A settle whose deadline passes while systemd cannot be asked about the
+// unit is a UnitNotUpError ("cannot observe"), whether the show was refused
+// or killed at its QueryTimeout: the not-up recovery (reset-failed and
+// restart) then replaces whatever runs, so the restored symlink and the
+// running process agree. The same error is temporary, because nothing was
+// seen to fail: adoption does not poison the version over it. A failure
+// settle did see (here, the unit failed) is a UnitNotUpError that is not
+// temporary. Reading the unobserved case as an unknown outcome instead
+// waits for the outcome-reconciliation follow-up (amadan discussion #1214).
 func TestSettleShowErrorAtTheDeadline(t *testing.T) {
-	sys := &showFails{fakeUnits: &fakeUnits{}}
+	for name, showErr := range map[string]error{
+		"refused":   errors.New("Access denied"),
+		"timed out": &systemd.TimeoutError{Program: "systemctl", Verb: "show", Units: []string{"console.service"}, After: systemd.QueryTimeout},
+	} {
+		sys := &showErrs{fakeUnits: &fakeUnits{}, err: showErr}
+		err := settleUnit(sys, "console.service", "old", opts(func() error { return nil }))
+		var nu *release.UnitNotUpError
+		if !errors.As(err, &nu) || nu.Reason != "cannot observe console.service: "+showErr.Error() {
+			t.Errorf("%s: settle = %v, want a deadline UnitNotUpError saying the unit could not be observed", name, err)
+		}
+		if !temporary(err) {
+			t.Errorf("%s: settle = %v, want it temporary: nothing was seen to fail", name, err)
+		}
+	}
+	failed := settleUnit(&fakeUnits{shows: []unitProps{{ActiveState: "failed", SubState: "failed", InvocationID: "new"}}},
+		"console.service", "old", opts(func() error { return nil }))
 	var nu *release.UnitNotUpError
-	err := settleUnit(sys, "console.service", "old", opts(func() error { return nil }))
-	if !errors.As(err, &nu) || !strings.Contains(nu.Reason, "cannot observe console.service: Access denied") {
-		t.Fatalf("settle = %v, want a deadline UnitNotUpError saying the unit could not be observed", err)
+	if !errors.As(failed, &nu) || temporary(failed) {
+		t.Errorf("failed unit: settle = %v, want a UnitNotUpError that is not temporary", failed)
 	}
 }
+
+// temporary is the check adoption makes before it poisons a version.
+func temporary(err error) bool {
+	var t interface{ Temporary() bool }
+	return errors.As(err, &t) && t.Temporary()
+}
+
+type showErrs struct {
+	*fakeUnits
+	err error
+}
+
+func (s showErrs) Show(string) (unitProps, error) { return unitProps{}, s.err }
 
 // Final review F2: inactive/dead after the restart is an operator's stop.
 func TestSettleStoppedUnitIsErrUnitStopped(t *testing.T) {

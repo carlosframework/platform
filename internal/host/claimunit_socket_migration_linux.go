@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -14,6 +13,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/rootstate"
 	"github.com/carlosframework/platform/internal/safefile"
+	"github.com/carlosframework/platform/internal/systemd"
 	"golang.org/x/sys/unix"
 )
 
@@ -95,7 +95,7 @@ func captureProductionClaimUnitSocket(ctx context.Context, s claimUnitShape, p c
 	if err != nil {
 		return before, err
 	}
-	out, err := exec.CommandContext(ctx, "systemctl", "show", "-p", "MainPID", "--value", p.Unit).Output()
+	out, err := systemd.Command(systemd.Systemctl, "show", "-p", "MainPID", "--value", p.Unit).Output(ctx)
 	if err != nil {
 		return before, err
 	}

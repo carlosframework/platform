@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -13,6 +12,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostclaim"
 	execlease "github.com/carlosframework/platform/internal/hostexec"
 	"github.com/carlosframework/platform/internal/instancectl"
+	"github.com/carlosframework/platform/internal/systemd"
 )
 
 // ClaimRootWithLaunch is the claim-mode root handler with the isolated
@@ -92,7 +92,7 @@ func claimLaunchFor(root ClaimRootHTTP, actor func(context.Context) (hostbox.Act
 	}
 	units := instancectl.ClaimUnits{
 		Systemctl: func(ctx context.Context, args ...string) (string, error) {
-			out, err := exec.CommandContext(ctx, "systemctl", args...).CombinedOutput()
+			out, err := systemd.Command(systemd.Systemctl, args...).CombinedOutput(ctx)
 			return string(out), err
 		},
 		CgroupRoot: "/sys/fs/cgroup",

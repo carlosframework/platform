@@ -18,7 +18,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strconv"
@@ -32,6 +31,7 @@ import (
 	"github.com/carlosframework/platform/internal/layout"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/systemd"
 )
 
 // boxWhollyNested: no row is a sidecar member (IsSidecar, Kind "sidecar":
@@ -384,7 +384,7 @@ func userUID(name string) (string, bool, error) {
 
 // systemctlOutput runs systemctl and returns its combined output.
 func systemctlOutput(ctx context.Context, args ...string) (string, error) {
-	out, err := exec.CommandContext(ctx, "systemctl", args...).CombinedOutput()
+	out, err := systemd.Command(systemd.Systemctl, args...).CombinedOutput(ctx)
 	return string(out), err
 }
 

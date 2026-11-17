@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -17,6 +16,7 @@ import (
 	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/systemd"
 )
 
 func RunSystemRunscEnsure(args []string) {
@@ -34,7 +34,7 @@ func RunSystemRunscEnsure(args []string) {
 	}
 }
 func runscSystemctl(ctx context.Context, args ...string) (string, error) {
-	out, err := exec.CommandContext(ctx, "systemctl", args...).CombinedOutput()
+	out, err := systemd.Command(systemd.Systemctl, args...).CombinedOutput(ctx)
 	return string(out), err
 }
 

@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -19,6 +18,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/safefile"
+	"github.com/carlosframework/platform/internal/systemd"
 	"golang.org/x/sys/unix"
 )
 
@@ -40,7 +40,7 @@ type claimEdgeMaskRecord struct {
 }
 
 var claimSystemctl = func(ctx context.Context, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, "systemctl", args...).Output()
+	return systemd.Command(systemd.Systemctl, args...).Output(ctx)
 }
 
 func claimEdgeMaskAnchor(token string) string {

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/hostenv"
+	"github.com/carlosframework/platform/internal/systemd"
 	"golang.org/x/sys/unix"
 )
 
@@ -75,7 +76,7 @@ func Authenticate(ctx context.Context, conn net.Conn, p Process) error {
 	return Current(ctx, p)
 }
 func MainProcess(ctx context.Context) (Process, error) {
-	raw, err := exec.CommandContext(ctx, "systemctl", "show", "carlos-edge.service", "--property=MainPID", "--property=LoadState").CombinedOutput()
+	raw, err := systemd.Command(systemd.Systemctl, "show", "carlos-edge.service", "--property=MainPID", "--property=LoadState").CombinedOutput(ctx)
 	fields := map[string]string{}
 	for _, line := range strings.Split(string(raw), "\n") {
 		if k, v, ok := strings.Cut(line, "="); ok {

@@ -12,14 +12,15 @@ package host
 
 import (
 	"bufio"
+	"context"
 	"io"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/carlosframework/platform/internal/status"
+	"github.com/carlosframework/platform/internal/systemd"
 
 	"github.com/carlosframework/platform/internal/registry"
 )
@@ -42,7 +43,8 @@ const adoptTimerUnit = "carlos-adopt.timer"
 // does. A systemctl that couldn't run at all prints nothing, and nothing maps
 // to nil.
 func adoptTimerActive() *bool {
-	out, _ := exec.Command("systemctl", "is-active", adoptTimerUnit).Output()
+	// Background: adoptTimerActive takes no context; QueryTimeout is this query's deadline.
+	out, _ := systemd.Command(systemd.Systemctl, "is-active", adoptTimerUnit).Output(context.Background())
 	return parseIsActive(string(out))
 }
 
@@ -60,7 +62,8 @@ const configPathUnit = "carlos-adopt.path"
 // happily, and nothing ever reads it — so this probe is the only thing that
 // can tell an operator the box quietly fell back to the hourly config floor.
 func configPathActive() *bool {
-	out, _ := exec.Command("systemctl", "is-active", configPathUnit).Output()
+	// Background: configPathActive takes no context; QueryTimeout is this query's deadline.
+	out, _ := systemd.Command(systemd.Systemctl, "is-active", configPathUnit).Output(context.Background())
 	return parseIsActive(string(out))
 }
 
@@ -79,7 +82,8 @@ const restartPathUnit = "carlos-restart.path"
 // pass comes round. Nothing inside the agent can see the difference: it writes
 // its marker either way.
 func restartPathActive() *bool {
-	out, _ := exec.Command("systemctl", "is-active", restartPathUnit).Output()
+	// Background: restartPathActive takes no context; QueryTimeout is this query's deadline.
+	out, _ := systemd.Command(systemd.Systemctl, "is-active", restartPathUnit).Output(context.Background())
 	return parseIsActive(string(out))
 }
 
@@ -93,7 +97,8 @@ const systemUpdatePathUnit = "carlos-system-update.path"
 // the self-update relay: an unarmed path here means an agent that fetched and
 // verified a new build touches its marker and nothing ever picks it up.
 func systemUpdatePathActive() *bool {
-	out, _ := exec.Command("systemctl", "is-active", systemUpdatePathUnit).Output()
+	// Background: systemUpdatePathActive takes no context; QueryTimeout is this query's deadline.
+	out, _ := systemd.Command(systemd.Systemctl, "is-active", systemUpdatePathUnit).Output(context.Background())
 	return parseIsActive(string(out))
 }
 

@@ -53,7 +53,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os/exec"
 	"strings"
 	"sync"
 	"time"
@@ -65,6 +64,7 @@ import (
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/systemd"
 	"github.com/carlosframework/platform/internal/upstreamguard"
 )
 
@@ -110,7 +110,7 @@ func (b *UnitBackend) systemctl(ctx context.Context, verb, unit string) error {
 	if b.Systemctl != nil {
 		return b.Systemctl(ctx, verb, unit)
 	}
-	out, err := exec.CommandContext(ctx, "systemctl", verb, unit).CombinedOutput()
+	out, err := systemd.Command(systemd.Systemctl, verb, unit).CombinedOutput(ctx)
 	if err != nil {
 		return fmt.Errorf("systemctl %s %s: %v: %s", verb, unit, err, strings.TrimSpace(string(out)))
 	}

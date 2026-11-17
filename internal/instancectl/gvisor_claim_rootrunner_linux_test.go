@@ -55,6 +55,10 @@ func rootrunnerClaimControl() error {
 		Run: func(ctx context.Context, args ...string) (string, error) {
 			b, e := exec.CommandContext(ctx, args[0], args[1:]...).CombinedOutput()
 			return string(b), e
+		},
+		Journal: func(ctx context.Context, args ...string) (string, error) {
+			b, e := exec.CommandContext(ctx, "journalctl", args...).CombinedOutput()
+			return string(b), e
 		}}
 	s.snapshots = newDemoSnapshotSupervisor(s)
 	prepare := s.snapshots.prepare

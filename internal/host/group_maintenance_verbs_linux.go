@@ -10,13 +10,14 @@ import (
 	"errors"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/carlosframework/platform/internal/systemd"
 )
 
 // Open every ancestor by descriptor. Production starts at /; the test anchor
@@ -165,13 +166,11 @@ func (b *maintenanceBoundedOutput) Write(p []byte) (int, error) {
 func maintenanceEdgeProcess(ctx context.Context) (int, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "/usr/bin/systemctl", "show", "--property=MainPID", "--value", "carlos-edge.service")
+	var out maintenanceBoundedOutput
+	cmd := systemd.Command(systemd.SystemctlAbsolute, "show", "--property=MainPID", "--value", "carlos-edge.service")
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C"}
 	cmd.Dir = "/"
-	cmd.WaitDelay = time.Second
-	var out maintenanceBoundedOutput
-	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Run(ctx, &out, nil); err != nil {
 		return 0, "", err
 	}
 	pid, err := maintenanceMainPID(out.body)

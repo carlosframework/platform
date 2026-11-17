@@ -30,6 +30,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/rootparticipation"
+	"github.com/carlosframework/platform/internal/systemd"
 	"github.com/carlosframework/platform/internal/version"
 )
 
@@ -204,7 +205,10 @@ func openSystemRegistry(dataDir string) (*registry.Registry, error) {
 func productionSysOps() sysOps {
 	return sysOps{
 		systemctl: func(args ...string) (string, error) {
-			out, err := exec.Command("systemctl", args...).CombinedOutput()
+			// Background: the sysOps seam takes no context. A query is bounded
+			// by QueryTimeout; a mutation (the edge restart above all) has no
+			// deadline of its own, as before (internal/systemd).
+			out, err := systemd.Command(systemd.Systemctl, args...).CombinedOutput(context.Background())
 			if err != nil {
 				return string(out), fmt.Errorf("systemctl %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 			}
@@ -242,7 +246,8 @@ func productionSysOps() sysOps {
 			return nil
 		},
 		edgeStartedThisBoot: func() bool {
-			out, err := exec.Command("systemctl", "show", "-p", "ActiveEnterTimestampMonotonic", "--value", systemEdgeUnit).Output()
+			// Background: edgeStartedThisBoot takes no context; QueryTimeout is this query's deadline.
+			out, err := systemd.Command(systemd.Systemctl, "show", "-p", "ActiveEnterTimestampMonotonic", "--value", systemEdgeUnit).Output(context.Background())
 			return err == nil && strings.TrimSpace(string(out)) != "" && strings.TrimSpace(string(out)) != "0"
 		},
 		logf: log.Printf,

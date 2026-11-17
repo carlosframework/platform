@@ -178,10 +178,10 @@ func (s *Server) runGVisorProbe(ctx context.Context) (report ProbeReport) {
 		}
 		s.report, s.probed = report, true
 		s.mu.Unlock()
-		if !report.Ready && s.Run != nil && attempted {
+		if !report.Ready && s.Journal != nil && attempted {
 			diag, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			out, err := s.Run(diag, "journalctl", "--no-pager", "--output=cat", "--lines=20", "--since=@"+strconv.FormatInt(started.Unix(), 10), "--unit="+gvisorProbeUnit)
+			out, err := s.Journal(diag, "--no-pager", "--output=cat", "--lines=20", "--since=@"+strconv.FormatInt(started.Unix(), 10), "--unit="+gvisorProbeUnit)
 			if len(out) > 4096 {
 				out = out[len(out)-4096:]
 			}

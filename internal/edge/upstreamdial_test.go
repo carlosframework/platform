@@ -3,10 +3,12 @@ package edge
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -156,6 +158,60 @@ func TestTCPUpstreamDialerIsBounded(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	conn, err := d.DialContext(ctx, "tcp", "169.254.169.254:80")
+	if conn != nil {
+		conn.Close()
+	}
+	if !errors.Is(err, upstreamguard.ErrLinkLocal) {
+		t.Fatalf("dial err = %v, want upstreamguard.ErrLinkLocal", err)
+	}
+}
+
+// TestProberDialIsBounded: a probe whose connect never completes gives up
+// at the probe timeout. The prober's http.Client.Timeout ends the request
+// but not the dial, which net/http runs outside the request's deadline, so
+// without a dialer Timeout a black-holed upstream leaves a dial behind on
+// every tick for the kernel's two minutes. The black hole is a Control
+// hook that holds the connect until the dial's own context ends: the dial
+// gives up only if the dialer carries the bound. Nothing is connected.
+func TestProberDialIsBounded(t *testing.T) {
+	const bound = 200 * time.Millisecond
+	stop := make(chan struct{})
+	defer close(stop)
+	gaveUp := make(chan time.Duration, 8)
+	base := net.Dialer{ControlContext: func(ctx context.Context, _, _ string, _ syscall.RawConn) error {
+		start := time.Now()
+		select {
+		case <-ctx.Done():
+			gaveUp <- time.Since(start)
+			return ctx.Err()
+		case <-stop:
+			return errors.New("test over")
+		}
+	}}
+	ps := newProberSetDialing(localHold{probe: bound}, base)
+	req, err := http.NewRequest(http.MethodGet, "http://127.0.0.1:9/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := ps.client.Do(req); err == nil {
+		resp.Body.Close()
+		t.Fatal("a black-holed probe answered")
+	}
+	select {
+	case took := <-gaveUp:
+		if took > bound+time.Second {
+			t.Fatalf("the dial gave up after %s, want about the %s probe timeout", took, bound)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the probe's dial is still connecting 5 s after its request ended: it has no bound")
+	}
+
+	// The bound keeps the link-local refusal in front of it.
+	d := probeDialer(net.Dialer{}, bound)
+	if d.Timeout != bound {
+		t.Fatalf("probe dialer Timeout %v, want %v", d.Timeout, bound)
+	}
+	conn, err := d.DialContext(context.Background(), "tcp", "169.254.169.254:80")
 	if conn != nil {
 		conn.Close()
 	}

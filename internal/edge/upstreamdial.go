@@ -10,13 +10,10 @@ import (
 // upstreamDialer is the dialer for a TCP upstream when no test dialer is set
 // (hold.dialer nil, as in production): the plain net.Dialer the transports
 // used before, behind upstreamguard, which refuses link-local and IMDS
-// addresses after resolution and before connect. multiProxy and the prober
-// use it; tcpProxy uses tcpUpstreamDialer; unix sockets, backhaul hops and
-// tunnels use neither. multiProxy bounds each dial with a context deadline
-// (multiDialTimeout). The prober's dial is still unbounded: its
-// http.Client.Timeout and ResponseHeaderTimeout do not reach the dial,
-// since net/http strips the request's deadline before dialing. Bounding it
-// is follow-up work.
+// addresses after resolution and before connect. multiProxy uses it, and
+// bounds each dial with a context deadline (multiDialTimeout); tcpProxy
+// uses tcpUpstreamDialer and the prober probeDialer, which carry their own
+// connect bounds; unix sockets, backhaul hops and tunnels use none of them.
 func upstreamDialer() *net.Dialer {
 	return upstreamguard.Dialer(net.Dialer{})
 }
@@ -38,4 +35,19 @@ const (
 // keep-alive: still behind upstreamguard, so the link-local refusal holds.
 func tcpUpstreamDialer() *net.Dialer {
 	return upstreamguard.Dialer(net.Dialer{Timeout: tcpUpstreamDialTimeout, KeepAlive: tcpUpstreamKeepAlive})
+}
+
+// probeDialer is the prober's dialer when no test dialer is set: base (a
+// plain net.Dialer in production) with a connect bound of the probe
+// timeout, behind upstreamguard, so the link-local refusal holds. The
+// bound has to be on the dialer: the prober's http.Client.Timeout and
+// ResponseHeaderTimeout end the request, but net/http dials outside the
+// request's deadline, so without it every tick against a black-holed
+// upstream leaves a dial behind for the kernel's connect timeout (about
+// two minutes on Linux). The probe timeout is the right size because the
+// spec gives a whole probe, connect through body, that long (probeTimeout,
+// 2 s): a connect that takes longer has already failed its probe.
+func probeDialer(base net.Dialer, timeout time.Duration) *net.Dialer {
+	base.Timeout = timeout
+	return upstreamguard.Dialer(base)
 }
