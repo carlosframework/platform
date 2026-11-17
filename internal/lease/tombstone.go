@@ -40,6 +40,8 @@ import (
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/benbjohnson/litestream"
 	lss3 "github.com/benbjohnson/litestream/s3"
+
+	"github.com/carlosframework/platform/internal/hafresh"
 )
 
 // TombstonePrefix starts the owner of every tombstone lease. The three
@@ -63,6 +65,10 @@ var (
 	// ErrTombstoneLost reports that the tombstone Reassert was asked to
 	// keep is absent or expired: the stop was lost. Nothing was written.
 	ErrTombstoneLost = errors.New("lease: the tombstone is absent or expired; the stop was lost")
+	// ErrUnknownLockField refuses a lock carrying a carlos_ field this
+	// binary does not know (hafresh.UnknownFields): a later release wrote
+	// it, and Tombstone does not write over it. Nothing was written.
+	ErrUnknownLockField = errors.New("lease: the lock carries fields this release does not know")
 )
 
 // leaseFree is the predicate litestream's AcquireLease applies to the lease
@@ -118,33 +124,43 @@ func tombstoneLeaser(ctx context.Context, bucket, location, region, owner string
 // NoSuchKey is absence (lockAbsent); a garbled body, an oversized one or a
 // lock with no expiry is an error, never "free".
 func readLock(ctx context.Context, leaser *lss3.Leaser, key string) (lock *litestream.Lease, absent bool, err error) {
+	lock, _, absent, err = readLockFields(ctx, leaser, key)
+	return lock, absent, err
+}
+
+// readLockFields is readLock, plus the lock body's carlos_ fields this
+// binary does not know (hafresh.UnknownFields).
+func readLockFields(ctx context.Context, leaser *lss3.Leaser, key string) (lock *litestream.Lease, unknown []string, absent bool, err error) {
 	out, err := leaser.Client().GetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String(leaser.Bucket), Key: aws.String(key)})
 	if err != nil {
 		if lockAbsent(err) {
-			return nil, true, nil
+			return nil, nil, true, nil
 		}
-		return nil, false, fmt.Errorf("lease: read %s: %w", key, err)
+		return nil, nil, false, fmt.Errorf("lease: read %s: %w", key, err)
 	}
 	defer out.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(out.Body, lockBodyLimit+1))
 	if err != nil {
-		return nil, false, fmt.Errorf("lease: read %s: %w", key, err)
+		return nil, nil, false, fmt.Errorf("lease: read %s: %w", key, err)
 	}
 	if len(body) > lockBodyLimit {
-		return nil, false, fmt.Errorf("lease: %s is larger than a lock", key)
+		return nil, nil, false, fmt.Errorf("lease: %s is larger than a lock", key)
 	}
 	var l litestream.Lease
 	if err := json.Unmarshal(body, &l); err != nil {
-		return nil, false, fmt.Errorf("lease: decode %s: %w", key, err)
+		return nil, nil, false, fmt.Errorf("lease: decode %s: %w", key, err)
 	}
 	if l.ExpiresAt.IsZero() {
-		return nil, false, fmt.Errorf("lease: %s has no expiry", key)
+		return nil, nil, false, fmt.Errorf("lease: %s has no expiry", key)
 	}
 	if out.ETag == nil || *out.ETag == "" {
-		return nil, false, fmt.Errorf("lease: %s came back without an ETag", key)
+		return nil, nil, false, fmt.Errorf("lease: %s came back without an ETag", key)
+	}
+	if unknown, err = hafresh.UnknownFields(body); err != nil {
+		return nil, nil, false, fmt.Errorf("lease: decode %s: %w", key, err)
 	}
 	l.ETag = *out.ETag
-	return &l, false, nil
+	return &l, unknown, false, nil
 }
 
 func heldErr(l *litestream.Lease) error {
@@ -154,17 +170,22 @@ func heldErr(l *litestream.Lease) error {
 // Tombstone writes the lease at s3://bucket/<location>/lock.json owned by
 // owner (moved:<id>), expiring ttl from now (at most MaxTombstoneTTL).
 //
+//   - carrying a carlos_ field this binary does not know, live or not:
+//     ErrUnknownLockField, nothing written;
 //   - absent, or expired (as Acquire reads it): created (IfNoneMatch "*") or
 //     replaced (IfMatch on the expired lease's ETag);
 //   - live and held by owner: nil and no write; the caller re-asserts with
 //     Reassert;
 //   - live and held by anyone else: a *HeldError, nothing written;
-//   - the lock changed under the write and cannot be read back:
-//     ErrTombstoneChanged.
+//   - the lock changed under the write: read back, and answered as the
+//     winner is (its owner's *HeldError, nil for owner itself,
+//     ErrUnknownLockField), or ErrTombstoneChanged when it cannot be read
+//     back.
 //
-// A live holder is never replaced: the replace is conditional on the ETag of
-// the lease that was read as expired, so a holder that renews in between
-// wins and Tombstone reports it as held.
+// A live holder is never replaced: the write is conditional on the exact
+// version that was read and classified (absent, or expired with known
+// fields only), so a holder that renews in between, or a later release's
+// lock written in between, wins and Tombstone refuses.
 func Tombstone(ctx context.Context, bucket, location, region, owner string, ttl time.Duration) error {
 	if !tombstoneOwnerOK(owner) {
 		return ErrTombstoneOwner
@@ -176,9 +197,12 @@ func Tombstone(ctx context.Context, bucket, location, region, owner string, ttl 
 	if err != nil {
 		return err
 	}
-	cur, absent, err := readLock(ctx, leaser, key)
+	cur, unknown, absent, err := readLockFields(ctx, leaser, key)
 	if err != nil {
 		return err
+	}
+	if len(unknown) > 0 {
+		return unknownFieldErr(unknown, cur.Owner)
 	}
 	if !absent && !leaseFree(cur.ExpiresAt, time.Now()) {
 		if cur.Owner == owner {
@@ -186,26 +210,42 @@ func Tombstone(ctx context.Context, bucket, location, region, owner string, ttl 
 		}
 		return heldErr(cur)
 	}
-	// Absent or expired. AcquireLease reads again and writes conditionally:
-	// IfNoneMatch "*" when absent, IfMatch on the ETag it reads otherwise.
-	// If a holder appeared since our read it answers LeaseExistsError.
-	if _, err := leaser.AcquireLease(ctx); err != nil {
-		var lexists *litestream.LeaseExistsError
-		if errors.As(err, &lexists) {
-			switch lexists.Owner {
-			case "":
-				// The write lost its condition and AcquireLease could not
-				// read the winner back (it was removed again, or the read
-				// failed). There is no holder to name.
-				return fmt.Errorf("tombstone lease: %w", ErrTombstoneChanged)
-			case owner:
-				return nil
-			}
-			return fmt.Errorf("acquire lease: %w", &HeldError{Owner: lexists.Owner, ExpiresAt: lexists.ExpiresAt})
-		}
+	// Absent or expired: the write is conditional on exactly the version
+	// just classified (IfNoneMatch "*" when absent, IfMatch on its ETag),
+	// never on a later read of its own, so nothing written in between (a
+	// holder, or a lock with fields this binary does not know) is replaced.
+	next := &litestream.Lease{Generation: 1, ExpiresAt: time.Now().Add(ttl), Owner: owner}
+	seen := hafresh.View{Absent: true}
+	if !absent {
+		next.Generation = cur.Generation + 1
+		seen = hafresh.View{ETag: cur.ETag}
+	}
+	_, err = putLock(ctx, leaser.Client(), leaser.Bucket, key, next, seen)
+	if err == nil {
+		return nil
+	}
+	if !preconditionFailed(err) && (absent || !lockAbsent(err)) {
 		return fmt.Errorf("tombstone lease: %w", err)
 	}
-	return nil
+	// The write lost its condition: read the winner back to name it.
+	won, unknown, gone, rerr := readLockFields(ctx, leaser, key)
+	switch {
+	case rerr != nil || gone:
+		// Removed again, or unreadable: there is no holder to name.
+		return fmt.Errorf("tombstone lease: %w", ErrTombstoneChanged)
+	case len(unknown) > 0:
+		return unknownFieldErr(unknown, won.Owner)
+	case won.Owner == owner:
+		return nil
+	}
+	return heldErr(won)
+}
+
+// unknownFieldErr is Tombstone's refusal of a lock carrying carlos_ fields
+// this binary does not know: a later release's lock (storage generations,
+// spec §9 slice 0).
+func unknownFieldErr(unknown []string, owner string) error {
+	return fmt.Errorf("tombstone lease: %w (%s; owner %q)", ErrUnknownLockField, strings.Join(unknown, ", "), owner)
 }
 
 // Reassert moves the expiry of a tombstone owner already holds to now+ttl:

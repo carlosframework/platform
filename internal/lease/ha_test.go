@@ -300,6 +300,31 @@ func TestLegacyAcquireRefusesHALock(t *testing.T) {
 	}
 }
 
+// Slice 0 (storage generations spec §9): the legacy path refuses a lock
+// carrying a carlos_ field it does not know, even under a legacy owner
+// that has expired (which it would otherwise take), and writes nothing.
+func TestLegacyAcquireRefusesUnknownField(t *testing.T) {
+	var m map[string]any
+	if err := json.Unmarshal(leaseBody("ip-10-0-0-1:77", time.Now().Add(-time.Hour)), &m); err != nil {
+		t.Fatal(err)
+	}
+	m["carlos_generation"] = "g-00000000000000000009"
+	body, _ := json.Marshal(m)
+	fx := leasetest.NewLockFixture(t)
+	fx.PutLock("instances/h", body)
+	_, err := lease.Acquire(ctx, fx.Bucket, "instances/h", "")
+	var ha *lease.HALockError
+	if !errors.As(err, &ha) || !slices.Equal(ha.View.Unknown, []string{"carlos_generation"}) {
+		t.Fatalf("legacy path took a lock with an unknown field: %v", err)
+	}
+	if !bytes.Equal(fx.LockBody("instances/h"), body) {
+		t.Fatalf("the lock was rewritten: %s", fx.LockBody("instances/h"))
+	}
+	if w := writes(fx); !slices.Equal(w, []string{"PUT instances/h/lock.json"}) { // the create-only write, refused
+		t.Fatalf("writes %v", w)
+	}
+}
+
 // r3.1 interleaving: the legacy take is conditional on the ETag it
 // classified, and a lost condition is reclassified.
 func TestLegacyTakeIsConditionalOnTheClassifiedETag(t *testing.T) {

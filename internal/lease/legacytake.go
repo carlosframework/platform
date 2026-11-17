@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -19,13 +20,18 @@ import (
 )
 
 // HALockError is the legacy acquire's answer for an HA-format lock (a
-// release marker, or an owner with ;ha=1): nothing was written, whatever
-// the caller believed about the host. The caller takes the HA acquire
-// instead and treats the host as HA from then on. View is the lock as it
-// was classified.
+// release marker, or an owner with ;ha=1), or for any lock carrying a
+// carlos_ field this binary does not know (View.Unknown, a later
+// release's lock): nothing was written, whatever the caller believed about
+// the host. The caller takes the HA acquire instead and treats the host as
+// HA from then on; that acquire refuses an unknown field too
+// (hafresh.ReasonUnknownField). View is the lock as it was classified.
 type HALockError struct{ View hafresh.View }
 
 func (e *HALockError) Error() string {
+	if len(e.View.Unknown) > 0 {
+		return fmt.Sprintf("lease: the lock carries fields this release does not know (%s; owner %q); the legacy acquire wrote nothing", strings.Join(e.View.Unknown, ", "), e.View.Lock.Owner)
+	}
 	return fmt.Sprintf("lease: the lock is HA-format (owner %q); the legacy acquire wrote nothing", e.View.Lock.Owner)
 }
 
@@ -41,7 +47,8 @@ const takeRounds = 3
 // present, in place of litestream's AcquireLease (which decodes an HA lock
 // leniently and would take an expired one):
 //
-//   - an HA-format lock: *HALockError, nothing written;
+//   - an HA-format lock, or one carrying a carlos_ field this binary does
+//     not know: *HALockError, nothing written;
 //   - unexpired, written by this box under an earlier kernel boot
 //     (hafresh.PreviousBoot): taken at once, as an expired one is (#451);
 //   - unexpired otherwise (leaseFree is false): *HeldError, nothing written;
@@ -62,7 +69,7 @@ func takeLegacy(ctx context.Context, client lss3.S3API, l *lss3.Leaser, self haf
 		if v.Absent {
 			return nil
 		}
-		if v.HAOn() {
+		if v.HAOn() || len(v.Unknown) > 0 {
 			return &HALockError{View: v}
 		}
 		if !leaseFree(v.Lock.ExpiresAt, time.Now()) {

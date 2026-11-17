@@ -1,0 +1,9 @@
+# Census overlay ha-generations-floor, written by census-propose (#369). census-ruling-ha-generations-floor, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-ha-generations-floor.md.
+# 0 body, 0 sites, 2 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+# 2 new dispositions: 0 reads re-frozen at their disposition with the claim, 1 new units frozen accepted-legacy, 1 quiet units retired while they read nothing, 0 other.
+@legacy	5daeb6c64cf1c021cf2f49949163b7ce7b5cec6a06819710f8024f1a8d9f3bc6	internal/lease/tombstone.go	readLockFields	legacy	accepted-legacy	accepted-legacy;rev3=census-ruling-ha-generations-floor;basis=new: reads lock.json from the data bucket (ReadAll of the S3 GET body, 64 KiB cap as before) and keeps its ETag, so the tombstone write is conditional on the checked version and refuses unknown carlos_ fields; replaces readLock	file:ReadAll@451	de53c91dc22adf625deccf0820888ec301873c793dffa7ff52cb593c5c7f319a
+internal/lease/tombstone.go	readLockFields	legacy	accepted-legacy	accepted-legacy;rev3=census-ruling-ha-generations-floor;basis=new: reads lock.json from the data bucket (ReadAll of the S3 GET body, 64 KiB cap as before) and keeps its ETag, so the tombstone write is conditional on the checked version and refuses unknown carlos_ fields; replaces readLock	file:ReadAll@451	de53c91dc22adf625deccf0820888ec301873c793dffa7ff52cb593c5c7f319a
+@remove	internal/lease/tombstone.go	readLock
+@removed	internal/lease/tombstone.go	readLock	H3	census-ruling-ha-generations-floor;basis=quiet: replaced by readLockFields
+@coverage	internal/hafresh	309c4de285da78dde11b1bfbc50c7d3f22a2a96cc442dc5402b108a151d3697a
+@coverage	internal/lease	f760f036a1fb0ffb71685148244a0309727cece3de6ad8f56e5fb819def4a2e1

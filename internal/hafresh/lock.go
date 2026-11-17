@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
@@ -74,10 +75,40 @@ type Lock struct {
 // View is one read of a lock: absent, or the lock and the ETag it was read
 // at. Every conditional write is made against exactly the ETag of the
 // view it classified.
+//
+// Unknown lists, sorted, the lock body's carlos_ keys this binary does not
+// know (UnknownFields): a later release's lock, which every take refuses
+// (ReasonUnknownField). Nil when there are none.
 type View struct {
-	Absent bool
-	Lock   Lock
-	ETag   string
+	Absent  bool
+	Lock    Lock
+	ETag    string
+	Unknown []string
+}
+
+// knownLockFields are the lock body keys this binary reads. Any other key
+// starting carlos_ was written by a later release (storage generations
+// writes carlos_generation and carlos_release_g), and a take that does not
+// know what it means must not write over it. Other keys are ignored:
+// litestream may add fields of its own.
+var knownLockFields = map[string]bool{"generation": true, "expires_at": true, "owner": true, "carlos_release": true}
+
+// UnknownFields is the sorted list of body's top-level carlos_ keys that
+// are not knownLockFields, nil when there are none. A body that is not a
+// JSON object is an error.
+func UnknownFields(body []byte) ([]string, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return nil, err
+	}
+	var unknown []string
+	for k := range fields {
+		if strings.HasPrefix(k, "carlos_") && !knownLockFields[k] {
+			unknown = append(unknown, k)
+		}
+	}
+	sort.Strings(unknown)
+	return unknown, nil
 }
 
 // MarkerOwnerPrefix starts a release marker's owner. A marker is never a
@@ -114,6 +145,7 @@ func MarkerBody(generation int64, m Marker) ([]byte, error) {
 // DecodeLock reads a lock.json body read at etag. A body that is not a
 // lock, or a lock with no expiry, is an error, never "free": absence is
 // only ever S3's own answer, which the caller reads before calling this.
+// The view's Unknown lists the carlos_ fields this binary does not know.
 func DecodeLock(body []byte, etag string) (View, error) {
 	var l Lock
 	if err := json.Unmarshal(body, &l); err != nil {
@@ -122,7 +154,11 @@ func DecodeLock(body []byte, etag string) (View, error) {
 	if l.ExpiresAt.IsZero() {
 		return View{}, errors.New("hafresh: the lock has no expiry")
 	}
-	return View{Lock: l, ETag: etag}, nil
+	unknown, err := UnknownFields(body)
+	if err != nil {
+		return View{}, fmt.Errorf("hafresh: decode lock: %w", err)
+	}
+	return View{Lock: l, ETag: etag, Unknown: unknown}, nil
 }
 
 // HAOn reports whether the lock is HA-format: a release marker (the

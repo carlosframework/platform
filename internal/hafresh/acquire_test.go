@@ -273,3 +273,66 @@ func TestMarkerSettledField(t *testing.T) {
 		}
 	}
 }
+
+// Slice 0 (storage generations spec §9): a lock carrying a carlos_ field
+// this binary does not know is refused outright, whatever else it says.
+// The row sits right after pool eligibility, so it comes before the
+// marker row (a clean marker is not taken), the held row (no wait for an
+// expiry) and the proof rows (no proof is asked).
+func TestDecideAcquireRefusesUnknownField(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	const term = 15 * time.Minute
+	self := Self{Ref: "a", IID: "i-a"}
+	asked := 0
+	p := Proofs{LocalEligible: func() bool { return true },
+		SameBoxEmpty:    func() (bool, error) { asked++; return true, nil },
+		OwnerTerminated: func(string) (bool, error) { asked++; return true, nil }}
+	other, mine := OwnerFor(Self{Ref: "b", IID: "i-b"}, 9, true), OwnerFor(self, 9, true)
+	clean, _ := MarkerBody(3, Marker{V: 1, Box: "b", IID: "i-b", Clean: true, Settled: true, At: now})
+	body := func(owner string, expires time.Time) []byte {
+		b, _ := json.Marshal(Lock{Generation: 9, ExpiresAt: expires, Owner: owner})
+		return b
+	}
+	for _, c := range []struct {
+		name  string
+		body  []byte
+		was   Action // the decision without the field
+		field string
+	}{
+		{"held HA lock", body(other, now.Add(time.Minute)), ActHeld, "carlos_generation"},
+		{"clean marker", clean, ActTake, "carlos_release_g"},
+		{"another box's expired lock, terminated", body(other, now.Add(-time.Minute)), ActTake, "carlos_generation"},
+		{"same box, proven empty", body(mine, now.Add(-time.Minute)), ActTake, "carlos_generation"},
+		{"leftover legacy lock", body("ip-10-0-0-1:77", now.Add(-time.Minute)), ActRefuse, "carlos_generation"},
+	} {
+		v, err := DecodeLock(c.body, "e1")
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if d := DecideAcquire(v, self, now, term, p); d.Action != c.was {
+			t.Fatalf("%s without the field: %+v, want %v", c.name, d, c.was)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(c.body, &m); err != nil {
+			t.Fatal(err)
+		}
+		m[c.field] = "g-00000000000000000003"
+		withField, _ := json.Marshal(m)
+		if v, err = DecodeLock(withField, "e2"); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		asked = 0
+		d := DecideAcquire(v, self, now, term, p)
+		if d.Action != ActRefuse || d.Reason != ReasonUnknownField || !d.Until.IsZero() {
+			t.Errorf("%s with %s: %+v, want refuse %q", c.name, c.field, d, ReasonUnknownField)
+		}
+		if asked != 0 {
+			t.Errorf("%s with %s: %d proofs asked", c.name, c.field, asked)
+		}
+	}
+	// Pool eligibility still comes first.
+	v := View{Lock: Lock{ExpiresAt: now.Add(time.Minute), Owner: other}, Unknown: []string{"carlos_generation"}}
+	if d := DecideAcquire(v, self, now, term, Proofs{}); d.Reason != ReasonPoolIneligible {
+		t.Fatalf("ineligible box: %+v", d)
+	}
+}

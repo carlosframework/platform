@@ -31,7 +31,16 @@ type tombStore struct {
 	*leasetest.VersionedBucket
 	mu     sync.Mutex
 	before func(method string)
+	after  func()   // runs once, after the next GET of lock.json is answered
 	writes []string // "PUT" and "DELETE" requests that reached lock.json, in order
+}
+
+// afterRead arms hook to run once, after the next GET of lock.json has
+// been answered and before the code under test sends anything else.
+func (s *tombStore) afterRead(hook func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.after = hook
 }
 
 // beforeWrite arms hook for the next write to lock.json, once.
@@ -60,6 +69,15 @@ func tombFixture(t *testing.T) *tombStore {
 			}
 		}
 		inner.ServeHTTP(w, r)
+		if strings.HasSuffix(key, "lock.json") && r.Method == http.MethodGet {
+			s.mu.Lock()
+			hook := s.after
+			s.after = nil
+			s.mu.Unlock()
+			if hook != nil {
+				hook()
+			}
+		}
 	}))
 	t.Cleanup(srv.Close)
 	t.Setenv("AWS_ACCESS_KEY_ID", "test-key")
@@ -228,6 +246,68 @@ func TestTombstoneAndAcquireAgreeOnFree(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Slice 0 (storage generations spec §9): Tombstone takes an expired lock
+// over, so it refuses one carrying a carlos_ field this binary does not
+// know (a storage-generations lock or release marker), and writes nothing.
+func TestTombstoneRefusesUnknownField(t *testing.T) {
+	for _, field := range []string{"carlos_generation", "carlos_release_g"} {
+		s := tombFixture(t)
+		body, err := json.Marshal(map[string]any{"generation": 3, "expires_at": time.Now().Add(-time.Hour).UTC(), "owner": "box/v1;ref=b;iid=i-b;pid=7;ha=1", field: "g-00000000000000000003"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Put("data", tombLoc+"/lock.json", body)
+		err = lease.Tombstone(context.Background(), "data", tombLoc, tombRegion, tombMove, time.Hour)
+		if !errors.Is(err, lease.ErrUnknownLockField) || !strings.Contains(err.Error(), field) {
+			t.Fatalf("%s: Tombstone = %v, want ErrUnknownLockField naming the field", field, err)
+		}
+		if _, after, _ := s.lock(t, tombLoc); !bytes.Equal(after, body) {
+			t.Fatalf("%s: lock.json changed: %s", field, after)
+		}
+		if s.writeCount() != 0 {
+			t.Fatalf("%s: Tombstone wrote %v", field, s.methods())
+		}
+	}
+}
+
+// Slice 0, the window: the lock Tombstone classified is replaced by a
+// storage-generations release marker before its write lands, either just
+// after the read it checked (where litestream's AcquireLease read again and
+// took the marker over) or just before the PUT. The write is conditional on
+// the exact version it checked, so it loses; the read-back names the
+// unknown field, and the marker stands.
+func TestTombstoneRefusesUnknownFieldWrittenBeforeItsWrite(t *testing.T) {
+	marker, err := json.Marshal(map[string]any{"generation": 4, "expires_at": time.Unix(0, 0).UTC(), "owner": "released/v1;ref=b;iid=i-b;gen=1",
+		"carlos_release_g": map[string]any{"v": 1, "box": "b", "iid": "i-b", "clean": true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setups := map[string]func(s *tombStore, t *testing.T){
+		"absent":  func(s *tombStore, t *testing.T) {},
+		"expired": func(s *tombStore, t *testing.T) { s.putLock(t, tombLoc, "box-a:1", 3, time.Now().Add(-time.Hour)) },
+	}
+	arms := map[string]func(s *tombStore, install func()){
+		"after the checked read": func(s *tombStore, install func()) { s.afterRead(install) },
+		"before the write":       func(s *tombStore, install func()) { s.beforeWrite(func(string) { install() }) },
+	}
+	for sname, setup := range setups {
+		for aname, arm := range arms {
+			t.Run(sname+", "+aname, func(t *testing.T) {
+				s := tombFixture(t)
+				setup(s, t)
+				arm(s, func() { s.Put("data", tombLoc+"/lock.json", marker) })
+				err := lease.Tombstone(context.Background(), "data", tombLoc, tombRegion, tombMove, time.Hour)
+				if !errors.Is(err, lease.ErrUnknownLockField) || !strings.Contains(err.Error(), "carlos_release_g") {
+					t.Fatalf("Tombstone = %v, want ErrUnknownLockField naming carlos_release_g", err)
+				}
+				if _, now, _ := s.lock(t, tombLoc); !bytes.Equal(now, marker) {
+					t.Fatalf("the marker was overwritten: %s", now)
+				}
+			})
+		}
 	}
 }
 

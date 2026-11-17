@@ -62,12 +62,19 @@ const (
 	ReasonOtherExpired   = "another box's expired lease"
 	ReasonSameBox        = "same box, proven empty"
 	ReasonTerminated     = "holder terminated"
+	// ReasonUnknownField refuses a lock carrying a carlos_ field this
+	// binary does not know (View.Unknown): a later release wrote it.
+	ReasonUnknownField = "unknown lock field"
 )
 
 // DecideAcquire is the HA acquire's one table (I1), for HA hosts only.
 // term is the lease term (lease.LeaseTTL in production):
 //
 //   - absent: create (the caller still proves the prefix empty);
+//   - present, carrying a carlos_ field this binary does not know
+//     (View.Unknown): refuse, whatever else the lock says. A later release
+//     wrote it (a storage-generations lock or release marker), and taking
+//     it would ignore what the field means (spec §9, slice 0);
 //   - present, not HA-format: refuse, a leftover lock;
 //   - a clean or settled release marker: take;
 //   - an unsettled release marker: held until its At plus term, then take
@@ -87,6 +94,9 @@ const (
 func DecideAcquire(v View, self Self, now time.Time, term time.Duration, p Proofs) Decision {
 	if p.LocalEligible == nil || !p.LocalEligible() {
 		return Decision{Action: ActRefuse, Reason: ReasonPoolIneligible}
+	}
+	if len(v.Unknown) > 0 {
+		return Decision{Action: ActRefuse, Reason: ReasonUnknownField}
 	}
 	if v.Absent {
 		return Decision{Action: ActCreate, Reason: ReasonAbsent}
