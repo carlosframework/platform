@@ -385,7 +385,11 @@ func runSystemUpdate(args []string) {
 		log.Fatalf("carlos system update: %s", apiErrorFromBody(st, body))
 	}
 	var cur systemStatusResponse
-	_ = json.Unmarshal(body, &cur)
+	if err := json.Unmarshal(body, &cur); err != nil {
+		// Read on, and the preview below would say "0 box(es) will roll"
+		// about a promote that may reach every box.
+		log.Fatalf("carlos system update: could not read the console's system status, so there is no telling which boxes this would reach; nothing was promoted (%v)", err)
+	}
 	var reach []string
 	for _, b := range cur.Boxes {
 		if b.Channel == *channel {
@@ -455,11 +459,11 @@ func runSystemUpdate(args []string) {
 		}
 		log.Fatalf("carlos system update: %s", apiErrorFromBody(st, body))
 	}
-	var started struct {
-		Job string `json:"job"`
+	job, err := systemUpdateJob(body, *channel)
+	if err != nil {
+		log.Fatal(err)
 	}
-	_ = json.Unmarshal(body, &started)
-	if err := sess.watchSystemJob(ctx, started.Job, stdout); err != nil {
+	if err := sess.watchSystemJob(ctx, job, stdout); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Fprintf(stdout, "%s boxes on %s roll themselves; watch with: carlos system status --channel %s\n",
@@ -486,11 +490,31 @@ func systemLadderWarning(pointers map[string]*systemPointerRow, channel, version
 	return fmt.Sprintf("warning: %s has not been on canary; promoting straight to stable", version)
 }
 
+// systemUpdateJob reads the job id out of the console's 200 answer to a
+// promote. The promote is already under way by then, so neither refusal
+// says it failed: each says the job cannot be watched from here and where
+// to look instead. An empty id used to be polled as /jobs/ for 15 minutes.
+func systemUpdateJob(body []byte, channel string) (string, error) {
+	var started struct {
+		Job string `json:"job"`
+	}
+	if err := json.Unmarshal(body, &started); err != nil {
+		return "", fmt.Errorf("carlos system update: the console accepted the promote but its answer could not be read (%v); follow it with: carlos system status --channel %s", err, channel)
+	}
+	if started.Job == "" {
+		return "", fmt.Errorf("carlos system update: the console accepted the promote but named no job to watch; follow it with: carlos system status --channel %s", channel)
+	}
+	return started.Job, nil
+}
+
 // watchSystemJob polls the job and prints each step once, as deploy's
 // watchVersion does for a route. The console runs the promote off the
 // request precisely so a dropped connection cannot abandon it, so this is a
 // view of work already under way, not the work itself.
 func (s *apiSession) watchSystemJob(ctx context.Context, id string, w io.Writer) error {
+	if id == "" {
+		return errors.New("carlos system update: no job to watch")
+	}
 	printed := 0
 	deadline := time.Now().Add(15 * time.Minute)
 	for {
@@ -506,7 +530,11 @@ func (s *apiSession) watchSystemJob(ctx context.Context, id string, w io.Writer)
 			Done  bool     `json:"done"`
 			Error string   `json:"error"`
 		}
-		_ = json.Unmarshal(body, &j)
+		if err := json.Unmarshal(body, &j); err != nil {
+			// An unreadable answer never says done, so polling on would
+			// spin for the whole 15 minutes on a reply that will not change.
+			return fmt.Errorf("carlos system update: job %s: could not read the console's progress report (%v); the promote may still be running", id, err)
+		}
 		for ; printed < len(j.Steps); printed++ {
 			fmt.Fprintf(w, "  %s\n", j.Steps[printed])
 		}
@@ -688,11 +716,24 @@ func runSystemRollback(args []string) {
 	if st != http.StatusOK {
 		log.Fatalf("carlos system rollback: %s", apiErrorFromBody(st, body))
 	}
+	printSystemRolledBack(stdout, *channel, body)
+}
+
+// printSystemRolledBack reports a rollback the console has already done
+// (it answered 200). An answer that cannot be read or names no version
+// still means the rollback happened, so this never fails the command: a
+// non-zero exit would invite a second rollback, one release further back.
+// It says the version is unknown and where to read it instead.
+func printSystemRolledBack(w io.Writer, channel string, body []byte) {
 	var out struct {
 		Version string `json:"version"`
 	}
-	_ = json.Unmarshal(body, &out)
-	fmt.Fprintf(stdout, "%s %s → %s\n", colorFor(stdout).ok("rolled back"), *channel, out.Version)
+	if err := json.Unmarshal(body, &out); err != nil || out.Version == "" {
+		fmt.Fprintf(w, "%s %s; the console did not say which release it is on now. check with: carlos system status --channel %s\n",
+			colorFor(w).ok("rolled back"), channel, channel)
+		return
+	}
+	fmt.Fprintf(w, "%s %s → %s\n", colorFor(w).ok("rolled back"), channel, out.Version)
 }
 
 // systemPDFCommand is `carlos system pdf status`. Bare is the usage and

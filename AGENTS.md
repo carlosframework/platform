@@ -300,9 +300,11 @@ anything.
   into the CLI, which people run on Macs, so a Linux-only type assumption
   breaks `go build .` for them. Cross-compiling is enough to catch it —
   no Mac required.
-- Sandbox note: use `GOCACHE=/tmp/claude-1001/gocache GOFLAGS=-mod=mod
-  GOPROXY=off`; go commands may need the sandbox disabled ("read-only file
-  system" from the toolchain is the tell).
+- Sandbox note: leave `GOCACHE` at its default; the machine policy bans
+  pointing it anywhere else, `/tmp` above all. If the sandbox makes the
+  default cache read-only ("read-only file system" from the toolchain is
+  the tell), run the go command with the sandbox off. `GOFLAGS=-mod=mod
+  GOPROXY=off` still apply.
 
 ## Console mockups use the kit (Paul, 2026-11-08)
 

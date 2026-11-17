@@ -134,3 +134,41 @@ func TestVerifyOverHTTP(t *testing.T) {
 		t.Fatalf("res=%+v err=%v", res, err)
 	}
 }
+
+// TestVerifyRefusesMalformedHead: a HEAD that decodes but names no chain
+// ({}, null, a zero count, a missing key, a digest that is not a sha256) is
+// refused, never reported as a clean empty ledger. Before checkHead, {} and
+// null decoded to the zero Head, the walk never started, and Verify returned
+// success with an empty HeadSHA256, which the CLI then sliced and panicked on.
+func TestVerifyRefusesMalformedHead(t *testing.T) {
+	ctx := context.Background()
+	key := Prefix("bab", "platform", "carbon") + "entries/x.json"
+	sha := strings.Repeat("a", 64)
+	for name, head := range map[string]string{
+		"empty object":   `{}`,
+		"null":           `null`,
+		"zero count":     `{"head_key":"` + key + `","head_sha256":"` + sha + `","count":0}`,
+		"negative count": `{"count":-1}`,
+		"no key":         `{"head_sha256":"` + sha + `","count":1}`,
+		"no digest":      `{"head_key":"` + key + `","count":1}`,
+		"short digest":   `{"head_key":"` + key + `","head_sha256":"abc","count":1}`,
+		"upper digest":   `{"head_key":"` + key + `","head_sha256":"` + strings.Repeat("A", 64) + `","count":1}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			get := func(_ context.Context, k string) ([]byte, error) {
+				if k == HeadKey("bab", "platform", "carbon") {
+					return []byte(head), nil
+				}
+				t.Fatalf("walked to %s from a malformed HEAD", k)
+				return nil, nil
+			}
+			res, err := Verify(ctx, get, "bab", "platform", "carbon")
+			if err == nil {
+				t.Fatalf("HEAD %s verified: %+v", head, res)
+			}
+			if !strings.Contains(err.Error(), "HEAD malformed") {
+				t.Fatalf("error = %v, want it to say the HEAD is malformed", err)
+			}
+		})
+	}
+}

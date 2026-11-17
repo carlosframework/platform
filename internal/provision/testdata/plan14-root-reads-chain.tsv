@@ -242,3 +242,4 @@ plan14-root-reads-audit-edge-test-sleeps.tsv	4abde13ec40d53a479684b7f1e2079fbedb
 plan14-root-reads-ha-generations-floor.tsv	7ca068c5c146a679b4726d74fe43cf9c47f97080f9c08b761a36a9a12a5a3c54
 plan14-root-reads-fix-1193-wal-close-test.tsv	7ca068c5c146a679b4726d74fe43cf9c47f97080f9c08b761a36a9a12a5a3c54
 plan14-root-reads-ha-1192.tsv	8df52839a0c961d3721f3a5c3247d06202dae4e00d011844b7117f8e918803d4
+plan14-root-reads-audit-bugs-2.tsv	1610abfc476fe45d259494242243756dac9cfec49cdd7f7f7b238329392241a1

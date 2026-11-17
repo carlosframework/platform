@@ -467,7 +467,11 @@ func (s *Server) subdomainWrite(w http.ResponseWriter, ctx context.Context, acct
 	}
 	cur, etag, err := domains.GetClaimETag(ctx, s.cfg.Releases, host)
 	if errors.Is(err, os.ErrNotExist) {
-		newETag, created, err := domains.AttachAccountNamespace(ctx, s.cfg.Releases, name, domain, acct.Sqid,
+		// Plain assignment, not :=, so the re-read below a lost race sets
+		// the err the check after this block reads (#1141).
+		var newETag string
+		var created bool
+		newETag, created, err = domains.AttachAccountNamespace(ctx, s.cfg.Releases, name, domain, acct.Sqid,
 			now.UTC().Format(time.RFC3339), addr)
 		if err != nil {
 			unreadable("write", err)

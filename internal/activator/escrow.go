@@ -499,7 +499,27 @@ func (b *ExecBackend) escrowConflict(host string) error {
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	return fmt.Errorf("ALERT: %s: escrow: the host's local secrets differ from its escrow in the bucket; every launch of the host on this box is refused until an operator settles them against the escrow and removes %s", host, path)
+	return newEscrowAlert("ALERT: %s: escrow: the host's local secrets differ from its escrow in the bucket; every launch of the host on this box is refused until an operator settles them against the escrow and removes %s", host, path)
+}
+
+// escrowAlert is an escrow refusal an operator has to act on. Its text is
+// unchanged, "ALERT: " first (operators and tests read it), but callers
+// recognise one by type with isEscrowAlert, never by that prefix: an alert
+// errors.Join puts second (stageEscrowReads joins a SealedOpenError ahead of
+// one), or one wrapped with context, does not start with it.
+type escrowAlert struct{ msg string }
+
+func (e *escrowAlert) Error() string { return e.msg }
+
+// newEscrowAlert formats an escrowAlert exactly as fmt.Errorf would.
+func newEscrowAlert(format string, args ...any) error {
+	return &escrowAlert{msg: fmt.Sprintf(format, args...)}
+}
+
+// isEscrowAlert reports whether err is, wraps or joins an escrowAlert.
+func isEscrowAlert(err error) bool {
+	var a *escrowAlert
+	return errors.As(err, &a)
 }
 
 // writeEscrowConflict persists host's conflict marker, durably.
@@ -1031,7 +1051,7 @@ func (b *ExecBackend) escrowConflictFound(rt registry.Route, p instancePaths, di
 	if err := b.writeEscrowConflict(rt.Host, diverged); err != nil {
 		log.Printf("activator: %s: escrow: the conflict marker %s was not written: %v (the launch stays refused while the divergence lasts)", rt.Host, path, err)
 	}
-	err := fmt.Errorf("ALERT: %s: escrow: %s differs from what the host's escrow in the bucket holds, and an escrowed instance.key, report.token or platform-minted env variable is never replaced; the bucket's copy came first, so this launch stops and the local files (%s and the files directory) are left for an operator; every launch of the host on this box is refused until the operator settles them against the escrow and removes %s",
+	err := newEscrowAlert("ALERT: %s: escrow: %s differs from what the host's escrow in the bucket holds, and an escrowed instance.key, report.token or platform-minted env variable is never replaced; the bucket's copy came first, so this launch stops and the local files (%s and the files directory) are left for an operator; every launch of the host on this box is refused until the operator settles them against the escrow and removes %s",
 		rt.Host, strings.Join(diverged, " and "), p.envFile, path)
 	log.Print(err)
 	return err
@@ -1306,7 +1326,7 @@ func (b *ExecBackend) escrowEnvOf(ctx context.Context, rt registry.Route, m host
 
 // errEscrowWriter is the alert a second supersession raises.
 func errEscrowWriter(host string) error {
-	return fmt.Errorf("ALERT: %s: escrow: another writer publishes this host's escrow", host)
+	return newEscrowAlert("ALERT: %s: escrow: another writer publishes this host's escrow", host)
 }
 
 // escrowReread is a superseded publish's second look: the bucket's
@@ -1435,7 +1455,7 @@ func (b *ExecBackend) escrowedLaunchEnv(ctx context.Context, rt registry.Route) 
 				return nil, instancekey.LayerNone, fmt.Errorf("instance key for %s: %w", rt.Host, err)
 			}
 			continue
-		case err != nil && strings.HasPrefix(err.Error(), "ALERT: "):
+		case isEscrowAlert(err):
 			return nil, instancekey.LayerNone, err
 		case errors.Is(err, errEscrowNoLease):
 			// The lease was lost on the way to the commit, and nothing was
@@ -1650,7 +1670,7 @@ func (b *ExecBackend) EscrowSweep(ctx context.Context, rows []registry.Route) Es
 				tally.add(func(r *EscrowSweepReport) { r.Failing = append(r.Failing, c.rt.Host) })
 				// A failure that repeats every sweep (a file the tenant made
 				// unreadable, say) is said once an hour; an alert every time.
-				if strings.HasPrefix(err.Error(), "ALERT: ") {
+				if isEscrowAlert(err) {
 					log.Print(err)
 				} else {
 					logPerFile("escrow", c.rt.Host, fmt.Sprintf("activator: %s: escrow: %v (retried every sweep)", c.rt.Host, err))

@@ -1,10 +1,13 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http/httputil"
 	"net/url"
 	"os/exec"
@@ -108,6 +111,25 @@ func TestHAPlacementPageWiring(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("no page")
+	}
+}
+
+// TestHAPlacementLogsAFailedPage: a capacity page the sink refuses is
+// logged, as the raw-secret page is (wireRawSecretPages). It used to be
+// dropped with _ =, so a region could run short with no trace anywhere.
+func TestHAPlacementLogsAFailedPage(t *testing.T) {
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	t.Cleanup(func() { setHAAwakeApps(nil) })
+	svc := &activator.Service{}
+	armHAPlacement(svc, func(context.Context, string, string, string) error {
+		return errors.New("sink unreachable")
+	})
+	svc.OnHAOverCapacity("ie", "shop.example.com", "b")
+	if got := buf.String(); !strings.Contains(got, "shop.example.com") || !strings.Contains(got, "region ie capacity page failed: sink unreachable") {
+		t.Fatalf("log = %q, want the failed capacity page", got)
 	}
 }
 

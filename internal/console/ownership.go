@@ -160,7 +160,7 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 // act on by dropping its registry row.
 func (s *Server) deletionRefused(w http.ResponseWriter, r *http.Request, acct *Account) bool {
 	if acct.ID == OpsAccountID {
-		s.setFlash(w, "err", deletionAdvice(fmt.Errorf("console: ops")))
+		s.setFlash(w, "err", deletionAdvice(errOpsAccountUndeletable))
 		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
 		return true
 	}
@@ -718,11 +718,16 @@ func deletionAdvice(err error) string {
 		return "This account still holds apps. Move or retire them first — deleting an account " +
 			"never deletes an app."
 	}
-	if strings.Contains(err.Error(), "ops") {
+	if errors.Is(err, errOpsAccountUndeletable) {
 		return "The ops account is the platform's own and cannot be deleted."
 	}
 	return "Could not delete this account."
 }
+
+// errOpsAccountUndeletable is DeleteAccount's refusal of the ops account.
+// deletionAdvice matches it with errors.Is: matching "ops" in the message
+// also matched any store error that happened to contain those letters.
+var errOpsAccountUndeletable = errors.New("console: the ops account cannot be deleted")
 
 // ---- store ------------------------------------------------------------------
 
@@ -784,7 +789,7 @@ func (s *Store) TransferOwnership(accountID int64, from, to string, now time.Tim
 // done, and a deletion is not a reason to lose it.
 func (s *Store) DeleteAccount(accountID int64, now time.Time) error {
 	if accountID == OpsAccountID {
-		return fmt.Errorf("console: the ops account cannot be deleted")
+		return errOpsAccountUndeletable
 	}
 	tx, err := s.db.Begin()
 	if err != nil {

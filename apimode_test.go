@@ -2661,6 +2661,62 @@ func TestLedgerVerifyVerb(t *testing.T) {
 	}
 }
 
+// TestLedgerVerifyRefusesEmptyHead: a status host that serves {} or null as
+// HEAD.json gets a refusal, not a "verified" line. Before the fix this
+// returned success with an empty head digest and the verb panicked slicing
+// it for display.
+func TestLedgerVerifyRefusesEmptyHead(t *testing.T) {
+	for _, body := range []string{`{}`, `null`} {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte(body))
+		}))
+		res, err := verifyPublishedLedger(ts.URL+"/", "bab", "platform", "carbon")
+		ts.Close()
+		if err == nil {
+			t.Fatalf("HEAD %s verified: %+v", body, res)
+		}
+		if !strings.Contains(err.Error(), "HEAD malformed") {
+			t.Fatalf("HEAD %s: error = %v, want a malformed-HEAD refusal", body, err)
+		}
+	}
+	if got := short12("abc"); got != "abc" {
+		t.Fatalf("short12(abc) = %q", got)
+	}
+}
+
+// TestLedgerVerifyIsBounded: a status host that accepts the request and never
+// answers fails the walk within ledgerVerifyTimeout instead of hanging the
+// command. The old verb used http.DefaultClient, which has no timeout.
+func TestLedgerVerifyIsBounded(t *testing.T) {
+	hold := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-hold:
+		case <-r.Context().Done():
+		}
+	}))
+	defer ts.Close()
+	defer close(hold)
+
+	old := ledgerVerifyTimeout
+	ledgerVerifyTimeout = 200 * time.Millisecond
+	defer func() { ledgerVerifyTimeout = old }()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := verifyPublishedLedger(ts.URL, "bab", "platform", "carbon")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a status host that never answered verified")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("ledger verify still waiting on a silent status host after 10s")
+	}
+}
+
 // ---- Task 3: config client methods (configGet/configApply/configSync) ----
 
 // TestAPISessionConfigGetFullShape pins configGet's decode of the full wire

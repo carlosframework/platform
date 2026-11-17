@@ -3824,12 +3824,36 @@ func runLedgerVerify(args []string) {
 		log.Fatalf("ledger verify: invalid ledger name %q", name)
 	}
 
-	g := ledger.HTTPGetter(http.DefaultClient, strings.TrimRight(*urlBase, "/"))
-	res, err := ledger.Verify(context.Background(), g, *account, *app, name)
+	res, err := verifyPublishedLedger(*urlBase, *account, *app, name)
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Fprintf(stdout, "%s %d entries, head %s\n", colorFor(stdout).ok("verified:"), res.Count, res.HeadSHA256[:12])
+	fmt.Fprintf(stdout, "%s %d entries, head %s\n", colorFor(stdout).ok("verified:"), res.Count, short12(res.HeadSHA256))
+}
+
+// ledgerVerifyTimeout bounds each GET of a `carlos ledger verify` walk, the
+// header wait and the body together. Every object is a HEAD or one entry of
+// at most ledger.MaxBlob, so 30 s is generous; without it a status host that
+// accepts the connection and never answers hangs the command for good.
+var ledgerVerifyTimeout = 30 * time.Second
+
+// verifyPublishedLedger walks a published ledger over plain HTTPS with a
+// bounded client. The public status host needs no credential, so this is
+// a client of its own rather than a console session's.
+func verifyPublishedLedger(urlBase, account, app, name string) (ledger.VerifyResult, error) {
+	client := &http.Client{Timeout: ledgerVerifyTimeout}
+	g := ledger.HTTPGetter(client, strings.TrimRight(urlBase, "/"))
+	return ledger.Verify(context.Background(), g, account, app, name)
+}
+
+// short12 is the first 12 characters of a digest for display, or the whole
+// string when it is shorter: a display helper must never panic on a value a
+// remote server supplied.
+func short12(s string) string {
+	if len(s) > 12 {
+		return s[:12]
+	}
+	return s
 }
 
 // defaultGrantTTL is how long a scoped key lives when the operator does not

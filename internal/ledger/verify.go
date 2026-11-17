@@ -38,6 +38,37 @@ func HTTPGetter(client *http.Client, base string) Getter {
 	}
 }
 
+// checkHead refuses a HEAD that cannot name a chain. There is no empty
+// ledger HEAD: Append writes HEAD.json only after the entry it points at, so
+// a ledger with no entries has no HEAD object and the GET for it fails.
+// Every HEAD therefore names at least one entry: a non-empty head_key, that
+// entry's sha256 as 64 lowercase hex digits, and a count of one or more.
+// Without this a HEAD of {} or null decodes to the zero value, the walk never
+// starts, and the empty chain "verifies" with no head digest at all.
+func checkHead(h Head) error {
+	switch {
+	case h.Count < 1:
+		return fmt.Errorf("ledger: HEAD malformed: count %d, a HEAD names at least one entry", h.Count)
+	case h.HeadKey == "":
+		return fmt.Errorf("ledger: HEAD malformed: no head_key")
+	case !isSHA256Hex(h.HeadSHA256):
+		return fmt.Errorf("ledger: HEAD malformed: head_sha256 %q is not a sha256 digest", h.HeadSHA256)
+	}
+	return nil
+}
+
+func isSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 type VerifyResult struct {
 	Count      int
 	HeadSHA256 string
@@ -55,6 +86,9 @@ func Verify(ctx context.Context, get Getter, sqid, app, name string) (VerifyResu
 	var head Head
 	if err := json.Unmarshal(hb, &head); err != nil {
 		return VerifyResult{}, fmt.Errorf("ledger: HEAD corrupt: %w", err)
+	}
+	if err := checkHead(head); err != nil {
+		return VerifyResult{}, err
 	}
 
 	// The walk follows keys the CHAIN supplies (HEAD.json's head_key, then

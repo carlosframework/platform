@@ -1,6 +1,8 @@
 package console
 
 import (
+	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -638,6 +640,30 @@ func TestDeleteAccountRefusesOps(t *testing.T) {
 	s := openTestStore(t)
 	if err := s.DeleteAccount(OpsAccountID, time.Now()); err == nil {
 		t.Fatal("DeleteAccount(ops) succeeded, want a refusal")
+	}
+}
+
+// TestDeletionAdviceNamesOpsOnlyForTheOpsRefusal: the ops-account advice is
+// given for DeleteAccount's ops refusal, wrapped or not, and for nothing else.
+// It used to be chosen by finding "ops" anywhere in the error text, so a
+// store failure such as one naming a "workshops" table told the owner their
+// account was the platform's own.
+func TestDeletionAdviceNamesOpsOnlyForTheOpsRefusal(t *testing.T) {
+	const opsAdvice = "The ops account is the platform's own and cannot be deleted."
+	s := openTestStore(t)
+	refusal := s.DeleteAccount(OpsAccountID, time.Now())
+	for _, err := range []error{refusal, fmt.Errorf("delete: %w", refusal)} {
+		if got := deletionAdvice(err); got != opsAdvice {
+			t.Fatalf("deletionAdvice(%v) = %q, want the ops advice", err, got)
+		}
+	}
+	for _, err := range []error{
+		errors.New("no such table: workshops"),
+		errors.New("database is locked; ops retried"),
+	} {
+		if got := deletionAdvice(err); got != "Could not delete this account." {
+			t.Fatalf("deletionAdvice(%v) = %q, want the generic advice", err, got)
+		}
 	}
 }
 

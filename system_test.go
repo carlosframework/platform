@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -430,5 +431,88 @@ func TestSystemGroupMaintenanceVerb(t *testing.T) {
 		if verb != "group-maintenance" || len(rest) != 1 || rest[0] != leaf {
 			t.Fatalf("dispatch: %q %v", verb, rest)
 		}
+	}
+}
+
+// TestSystemUpdateJobRefusesNoJob: the console's 200 answer to a promote
+// must name a job. An unreadable answer or one with no id is refused with
+// where to follow the promote instead; before, both came out as "" and the
+// CLI polled /api/cli/system/jobs/ for 15 minutes.
+func TestSystemUpdateJobRefusesNoJob(t *testing.T) {
+	for _, body := range []string{`{}`, `{"job":""}`, `not json`, ``} {
+		job, err := systemUpdateJob([]byte(body), "canary")
+		if err == nil {
+			t.Fatalf("answer %q gave job %q, want a refusal", body, job)
+		}
+		if !strings.Contains(err.Error(), "carlos system status --channel canary") {
+			t.Fatalf("answer %q: %v, want it to say where to follow the promote", body, err)
+		}
+	}
+	if job, err := systemUpdateJob([]byte(`{"job":"j1"}`), "canary"); err != nil || job != "j1" {
+		t.Fatalf("job = %q, %v; want j1", job, err)
+	}
+}
+
+// TestWatchSystemJobStopsOnNoJobOrUnreadableReport: watchSystemJob never polls
+// an empty id, and a progress report it cannot read ends the watch at once
+// instead of polling an answer that will never say done for 15 minutes.
+func TestWatchSystemJobStopsOnNoJobOrUnreadableReport(t *testing.T) {
+	var emptyPolls, jobPolls atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/cli/system/jobs/":
+			emptyPolls.Add(1)
+			w.Write([]byte(`{}`))
+		case "/api/cli/system/jobs/j1":
+			jobPolls.Add(1)
+			w.Write([]byte(`<html>not a job</html>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(ts.Close)
+	sess := &apiSession{c: newConsoleClient(ts.URL, "tok"), console: ts.URL}
+
+	watch := func(id string) error {
+		done := make(chan error, 1)
+		go func() { done <- sess.watchSystemJob(context.Background(), id, io.Discard) }()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(5 * time.Second):
+			t.Fatalf("watchSystemJob(%q) still polling after 5s", id)
+			return nil
+		}
+	}
+	if err := watch(""); err == nil {
+		t.Fatal("watched a job with no id")
+	}
+	if n := emptyPolls.Load(); n != 0 {
+		t.Fatalf("polled /api/cli/system/jobs/ %d times for an empty id", n)
+	}
+	err := watch("j1")
+	if err == nil || !strings.Contains(err.Error(), "could not read") {
+		t.Fatalf("unreadable report: %v, want a could-not-read error", err)
+	}
+	if n := jobPolls.Load(); n != 1 {
+		t.Fatalf("polled j1 %d times, want 1", n)
+	}
+}
+
+// TestSystemRollbackReportsAnUnreadableAnswer: a rollback the console has
+// done is reported as done even when its answer names no version, and the
+// line says where to read the version rather than ending in a blank arrow.
+func TestSystemRollbackReportsAnUnreadableAnswer(t *testing.T) {
+	for _, body := range []string{`{}`, `not json`} {
+		var out bytes.Buffer
+		printSystemRolledBack(&out, "canary", []byte(body))
+		if !strings.Contains(out.String(), "rolled back canary;") || !strings.Contains(out.String(), "carlos system status --channel canary") {
+			t.Fatalf("answer %q printed %q", body, out.String())
+		}
+	}
+	var out bytes.Buffer
+	printSystemRolledBack(&out, "canary", []byte(`{"version":"v0.31.0"}`))
+	if !strings.Contains(out.String(), "canary → v0.31.0") {
+		t.Fatalf("printed %q", out.String())
 	}
 }
