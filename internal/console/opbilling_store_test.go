@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"reflect"
 	"testing"
 	"time"
@@ -18,7 +19,7 @@ func TestBillingFunnel(t *testing.T) {
 	if _, err := st.EnsureUser("faa@example.com", old); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.TouchLastSeen("faa@example.com", recent); err != nil {
+	if err := st.TouchLastSeen(context.Background(), "faa@example.com", recent); err != nil {
 		t.Fatal(err)
 	}
 	// fab: an app, its owner seen long ago, but signed in recently.
@@ -28,7 +29,7 @@ func TestBillingFunnel(t *testing.T) {
 	if _, err := st.EnsureUser("fab@example.com", old); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.TouchLastSeen("fab@example.com", old); err != nil {
+	if err := st.TouchLastSeen(context.Background(), "fab@example.com", old); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.CreateSession("fab@example.com", "", recent); err != nil {
@@ -62,7 +63,7 @@ func TestBillingFunnel(t *testing.T) {
 	if _, err := st.EnsureUser("m@example.com", old); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.TouchLastSeen("m@example.com", recent); err != nil {
+	if err := st.TouchLastSeen(context.Background(), "m@example.com", recent); err != nil {
 		t.Fatal(err)
 	}
 	// faf: deleted, with an app and a recent visit; counts nowhere.
@@ -72,7 +73,7 @@ func TestBillingFunnel(t *testing.T) {
 	if _, err := st.EnsureUser("faf@example.com", old); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.TouchLastSeen("faf@example.com", recent); err != nil {
+	if err := st.TouchLastSeen(context.Background(), "faf@example.com", recent); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.ReapAccount(ids["faf"], now); err != nil {

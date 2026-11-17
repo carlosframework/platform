@@ -1392,10 +1392,17 @@ func (s *Store) AccountBySqid(sqid string) (*Account, error) {
 }
 
 // AccountByID is AccountBySqid keyed the other way, for the MRU landing.
+// It is AccountByIDContext for callers with no request to follow.
 func (s *Store) AccountByID(id int64) (*Account, error) {
+	return s.AccountByIDContext(context.Background(), id)
+}
+
+// AccountByIDContext is AccountByID under the caller's context, so a
+// request that goes away stops waiting for the one connection.
+func (s *Store) AccountByIDContext(ctx context.Context, id int64) (*Account, error) {
 	var a Account
 	var created int64
-	err := s.db.QueryRow(`SELECT id, sqid, name, created_at FROM accounts WHERE id = ? AND deleted_at = 0`, id).
+	err := s.db.QueryRowContext(ctx, `SELECT id, sqid, name, created_at FROM accounts WHERE id = ? AND deleted_at = 0`, id).
 		Scan(&a.ID, &a.Sqid, &a.Name, &created)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -1436,9 +1443,16 @@ func (s *Store) AccountAnyBySqid(sqid string) (*Account, bool, error) {
 // AccountsFor returns the accounts address is a member of, in creation order
 // — the switcher's list, and the "your first membership" fallback when there
 // is no MRU history. Ordered by created_at then id so two accounts created in
-// the same second still order deterministically.
+// the same second still order deterministically. It is AccountsForContext
+// for callers with no request to follow.
 func (s *Store) AccountsFor(address string) ([]Account, error) {
-	rows, err := s.db.Query(`SELECT a.id, a.sqid, a.name, a.created_at, m.role
+	return s.AccountsForContext(context.Background(), address)
+}
+
+// AccountsForContext is AccountsFor under the caller's context: the gate on
+// every account page asks it.
+func (s *Store) AccountsForContext(ctx context.Context, address string) ([]Account, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT a.id, a.sqid, a.name, a.created_at, m.role
 FROM accounts a JOIN memberships m ON m.account_id = a.id
 WHERE m.address = ? AND a.deleted_at = 0 ORDER BY a.created_at, a.id`, address)
 	if err != nil {
@@ -1533,10 +1547,16 @@ func (s *Store) AccountTiers() (map[string]string, error) {
 }
 
 // Role is address's role in the account, "" when they are not a member. It is
-// the one permission check every account-scoped route makes.
+// the one permission check every account-scoped route makes. It is
+// RoleContext for callers with no request to follow.
 func (s *Store) Role(accountID int64, address string) (string, error) {
+	return s.RoleContext(context.Background(), accountID, address)
+}
+
+// RoleContext is Role under the caller's context.
+func (s *Store) RoleContext(ctx context.Context, accountID int64, address string) (string, error) {
 	var role string
-	err := s.db.QueryRow(`SELECT role FROM memberships WHERE account_id = ? AND address = ?`,
+	err := s.db.QueryRowContext(ctx, `SELECT role FROM memberships WHERE account_id = ? AND address = ?`,
 		accountID, address).Scan(&role)
 	if err == sql.ErrNoRows {
 		return "", nil
@@ -1672,8 +1692,8 @@ func lastOwnerGuard(tx *sql.Tx, accountID int64, address string) error {
 // SetLastAccount records where a user was last, so signing in lands them
 // back there. Upserts the users row: an invited address that has never
 // signed in still gets a landing spot.
-func (s *Store) SetLastAccount(address string, accountID int64) error {
-	_, err := s.db.Exec(`INSERT INTO users (address, created_at, last_account) VALUES (?, ?, ?)
+func (s *Store) SetLastAccount(ctx context.Context, address string, accountID int64) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO users (address, created_at, last_account) VALUES (?, ?, ?)
 ON CONFLICT(address) DO UPDATE SET last_account = excluded.last_account`,
 		address, time.Now().Unix(), accountID)
 	return err
@@ -1681,9 +1701,9 @@ ON CONFLICT(address) DO UPDATE SET last_account = excluded.last_account`,
 
 // LastAccount is the account id a user was last in, 0 when there is no
 // history (a fresh user, or one whose only account was deleted).
-func (s *Store) LastAccount(address string) (int64, error) {
+func (s *Store) LastAccount(ctx context.Context, address string) (int64, error) {
 	var id int64
-	err := s.db.QueryRow(`SELECT last_account FROM users WHERE address = ?`, address).Scan(&id)
+	err := s.db.QueryRowContext(ctx, `SELECT last_account FROM users WHERE address = ?`, address).Scan(&id)
 	if err == sql.ErrNoRows {
 		return 0, nil
 	}
@@ -1944,9 +1964,15 @@ func (s *Store) CreateAppInRegion(accountID int64, app, createdBy, region, sourc
 }
 
 // AppRegion reads an app's region and its source label. A missing row
-// reads as the home with no source.
+// reads as the home with no source. It is AppRegionContext for callers with
+// no request to follow.
 func (s *Store) AppRegion(accountID int64, app string) (region, source string, err error) {
-	err = s.db.QueryRow(`SELECT region, region_source FROM apps WHERE account_id = ? AND app = ?`, accountID, app).
+	return s.AppRegionContext(context.Background(), accountID, app)
+}
+
+// AppRegionContext is AppRegion under the caller's context.
+func (s *Store) AppRegionContext(ctx context.Context, accountID int64, app string) (region, source string, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT region, region_source FROM apps WHERE account_id = ? AND app = ?`, accountID, app).
 		Scan(&region, &source)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", nil
@@ -2022,9 +2048,16 @@ WHERE p.region != '' AND p.deleted_at = 0 ORDER BY a.sqid, p.app`)
 // filtered out — every door this feeds (API resolution, ship claim, account
 // page listings) is a door a trashed app must vanish from automatically,
 // without each caller having to remember to ask. TrashedAppsIn is the
-// dedicated listing for the Trash page itself.
+// dedicated listing for the Trash page itself. It is AppsInContext for
+// callers with no request to follow.
 func (s *Store) AppsIn(accountID int64) ([]string, error) {
-	rows, err := s.db.Query(`SELECT app FROM apps WHERE account_id = ? AND deleted_at = 0 ORDER BY app`, accountID)
+	return s.AppsInContext(context.Background(), accountID)
+}
+
+// AppsInContext is AppsIn under the caller's context: the account home's
+// app list reads it.
+func (s *Store) AppsInContext(ctx context.Context, accountID int64) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT app FROM apps WHERE account_id = ? AND deleted_at = 0 ORDER BY app`, accountID)
 	if err != nil {
 		return nil, err
 	}
@@ -2062,10 +2095,17 @@ func (s *Store) AppsIncludingTrashIn(accountID int64) ([]string, error) {
 // HasAppIn reports whether an account already claims a LIVE app name.
 // Filtered the same way as AppsIn: a trashed name still occupies the row (see
 // CreateAppIn / the name-reservation rule) but must read as absent to a caller
-// asking "is this name in use right now".
+// asking "is this name in use right now". It is HasAppInContext for callers
+// with no request to follow.
 func (s *Store) HasAppIn(accountID int64, app string) (bool, error) {
+	return s.HasAppInContext(context.Background(), accountID, app)
+}
+
+// HasAppInContext is HasAppIn under the caller's context: the gate on every
+// app page asks it.
+func (s *Store) HasAppInContext(ctx context.Context, accountID int64, app string) (bool, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM apps WHERE account_id = ? AND app = ? AND deleted_at = 0`,
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM apps WHERE account_id = ? AND app = ? AND deleted_at = 0`,
 		accountID, app).Scan(&n)
 	return n > 0, err
 }
@@ -2157,7 +2197,8 @@ func (s *Store) claimRawSetAppBuildProbe(accountID int64, app, path string) erro
 // A born-HA row reads "" whatever its column says (effectivePlacement, the
 // one placement rule).
 func (s *Store) AppPlacement(accountID int64, app string) (string, error) {
-	placement, haPool, err := s.appPlacementRow(accountID, app)
+	// AppPlacement's callers carry no context yet.
+	placement, haPool, err := s.appPlacementRow(context.Background(), accountID, app)
 	if err != nil {
 		return "", err
 	}
@@ -2165,9 +2206,9 @@ func (s *Store) AppPlacement(accountID int64, app string) (string, error) {
 }
 
 // appPlacementRow is the row's raw placement column and HA pool, for
-// effectivePlacement; a missing row reads "", "".
-func (s *Store) appPlacementRow(accountID int64, app string) (placement, haPool string, err error) {
-	err = s.db.QueryRow(`SELECT placement, ha_pool FROM apps WHERE account_id = ? AND app = ?`, accountID, app).
+// effectivePlacement; a missing row reads "", "". It runs under ctx.
+func (s *Store) appPlacementRow(ctx context.Context, accountID int64, app string) (placement, haPool string, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT placement, ha_pool FROM apps WHERE account_id = ? AND app = ?`, accountID, app).
 		Scan(&placement, &haPool)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", nil
@@ -2299,8 +2340,8 @@ type TrashedApp struct {
 
 // TrashedAppsIn lists an account's trashed apps, sorted by name — the Trash
 // page's listing, and the mirror image of AppsIn's "live only" filter.
-func (s *Store) TrashedAppsIn(accountID int64) ([]TrashedApp, error) {
-	rows, err := s.db.Query(`SELECT app, deleted_at, purge_after FROM apps WHERE account_id = ? AND deleted_at != 0 ORDER BY app`,
+func (s *Store) TrashedAppsIn(ctx context.Context, accountID int64) ([]TrashedApp, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT app, deleted_at, purge_after FROM apps WHERE account_id = ? AND deleted_at != 0 ORDER BY app`,
 		accountID)
 	if err != nil {
 		return nil, err
@@ -2336,10 +2377,16 @@ func (s *Store) AppNameState(accountID int64, app string) (live, trashed bool, e
 
 // HasTrashedAppIn reports whether an account holds a TRASHED row for app —
 // the check the claim-once door uses to explain a refusal ("that name is in
-// the trash") rather than just saying no.
+// the trash") rather than just saying no. It is HasTrashedAppInContext for
+// callers with no request to follow.
 func (s *Store) HasTrashedAppIn(accountID int64, app string) (bool, error) {
+	return s.HasTrashedAppInContext(context.Background(), accountID, app)
+}
+
+// HasTrashedAppInContext is HasTrashedAppIn under the caller's context.
+func (s *Store) HasTrashedAppInContext(ctx context.Context, accountID int64, app string) (bool, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM apps WHERE account_id = ? AND app = ? AND deleted_at != 0`,
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM apps WHERE account_id = ? AND app = ? AND deleted_at != 0`,
 		accountID, app).Scan(&n)
 	return n > 0, err
 }
@@ -3036,10 +3083,10 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`,
 
 // SessionAddress resolves a raw session token to its address; ok is false
 // for unknown or expired tokens.
-func (s *Store) SessionAddress(rawToken string, now time.Time) (string, bool) {
+func (s *Store) SessionAddress(ctx context.Context, rawToken string, now time.Time) (string, bool) {
 	var addr string
 	var exp int64
-	err := s.db.QueryRow(`SELECT address, expires_at FROM sessions WHERE token_hash = ?`,
+	err := s.db.QueryRowContext(ctx, `SELECT address, expires_at FROM sessions WHERE token_hash = ?`,
 		hashToken(rawToken)).Scan(&addr, &exp)
 	if err != nil || now.Unix() > exp {
 		return "", false
@@ -3183,9 +3230,15 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, accountID, app, address, activity.Action,
 }
 
 // Events returns one account's audit rows for an app, newest first, capped at
-// limit.
+// limit. It is EventsContext for callers with no request to follow.
 func (s *Store) Events(accountID int64, app string, limit int) ([]Event, error) {
-	rows, err := s.db.Query(`SELECT app, address, action, target_type, target, message, detail, created_at
+	return s.EventsContext(context.Background(), accountID, app, limit)
+}
+
+// EventsContext is Events under the caller's context: the app overview's
+// activity strip reads it.
+func (s *Store) EventsContext(ctx context.Context, accountID int64, app string, limit int) ([]Event, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT app, address, action, target_type, target, message, detail, created_at
 FROM audit WHERE account_id = ? AND app = ? ORDER BY id DESC LIMIT ?`, accountID, app, limit)
 	if err != nil {
 		return nil, err

@@ -763,13 +763,19 @@ VALUES (?, ?, ?, '', ?, 0, ?, ?, ?, ?)`,
 // is false for unknown, revoked and expired tokens. This is the whole
 // authorization decision for every CLI-facing endpoint.
 func (s *Store) CLITokenAddress(rawToken string, now time.Time) (string, bool) {
+	return s.CLITokenAddressContext(context.Background(), rawToken, now)
+}
+
+// CLITokenAddressContext is CLITokenAddress under the caller's context: a
+// person's CLI doors resolve their bearer with it.
+func (s *Store) CLITokenAddressContext(ctx context.Context, rawToken string, now time.Time) (string, bool) {
 	if rawToken == "" {
 		return "", false
 	}
 	hash := hashToken(rawToken)
 	var storedHash, addr, kind string
 	var expires, revoked int64
-	err := s.db.QueryRow(`SELECT token_hash, address, kind, expires_at, revoked_at FROM cli_tokens WHERE token_hash = ?`,
+	err := s.db.QueryRowContext(ctx, `SELECT token_hash, address, kind, expires_at, revoked_at FROM cli_tokens WHERE token_hash = ?`,
 		hash).Scan(&storedHash, &addr, &kind, &expires, &revoked)
 	if err != nil {
 		return "", false
@@ -794,7 +800,7 @@ func (s *Store) CLITokenAddress(rawToken string, now time.Time) (string, bool) {
 	}
 	// Best-effort: "last used" is for the owner's benefit on the tokens page,
 	// and a failed write must not fail the request it is annotating.
-	s.db.Exec(`UPDATE cli_tokens SET last_used = ? WHERE token_hash = ?`, now.Unix(), hash)
+	s.db.ExecContext(ctx, `UPDATE cli_tokens SET last_used = ? WHERE token_hash = ?`, now.Unix(), hash)
 	return addr, true
 }
 
@@ -844,9 +850,16 @@ func scanCLITokenRows(rows *sql.Rows) ([]CLIToken, error) {
 //
 // A link credential is not listed: its address is the person who approved
 // the link, but it does not speak as them, and it is managed (rotated,
-// unlinked) on the account, never revoked from a person's settings.
+// unlinked) on the account, never revoked from a person's settings. It is
+// CLITokensContext for callers with no request to follow.
 func (s *Store) CLITokens(address string) ([]CLIToken, error) {
-	rows, err := s.db.Query(`SELECT token_hash, address, label, remote_addr, kind, account_id, app,
+	return s.CLITokensContext(context.Background(), address)
+}
+
+// CLITokensContext is CLITokens under the caller's context: the account
+// home's Getting started card reads it.
+func (s *Store) CLITokensContext(ctx context.Context, address string) ([]CLIToken, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT token_hash, address, label, remote_addr, kind, account_id, app,
 role, name, created_at, expires_at, last_used, revoked_at, rotated_at, rungs, commands, scope
 FROM cli_tokens WHERE address = ? AND revoked_at = 0 AND kind != ? ORDER BY created_at DESC, token_hash`, address, cliKindLink)
 	if err != nil {

@@ -91,7 +91,7 @@ func seedOperatorWorld(t *testing.T, fx *consoleFixture) operatorWorld {
 			t.Fatal(err)
 		}
 		if p.seen {
-			if err := fx.st.TouchLastSeen(p.addr, now); err != nil {
+			if err := fx.st.TouchLastSeen(context.Background(), p.addr, now); err != nil {
 				t.Fatal(err)
 			}
 		}

@@ -53,7 +53,7 @@ func linkPrincipalFrom(ctx context.Context) (Principal, bool) {
 func (s *Server) linkRoute(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		tok := bearer(r)
-		p, ok := s.store.CLIPrincipal(tok, time.Now())
+		p, ok := s.store.CLIPrincipalContext(r.Context(), tok, time.Now())
 		if !ok || p.Kind != PrincipalLink || p.LinkID == "" {
 			// A revoked link's last credential reaches the unlink door and
 			// no other: its only power there is to run the revocation
@@ -73,7 +73,7 @@ func (s *Server) linkRoute(h http.HandlerFunc) http.HandlerFunc {
 			jsonError(w, http.StatusServiceUnavailable, copyLD13)
 			return
 		}
-		if again, ok := s.store.CLIPrincipal(tok, time.Now()); !ok || again.Kind != PrincipalLink || again.LinkID != p.LinkID {
+		if again, ok := s.store.CLIPrincipalContext(r.Context(), tok, time.Now()); !ok || again.Kind != PrincipalLink || again.LinkID != p.LinkID {
 			s.cliNotSignedIn(w)
 			return
 		}

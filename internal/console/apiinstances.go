@@ -1938,7 +1938,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		raw = restoreRegion
 	} else if raw == "" && placed == "" && strings.TrimSpace(req.Role) == "" &&
 		(provision.Record{Kind: strings.TrimSpace(req.Kind), Addrs: req.Addrs}).DerivesPaths() {
-		appRegion, _, err := s.appRegion(acct.ID, app)
+		appRegion, _, err := s.appRegion(r.Context(), acct.ID, app)
 		if err != nil {
 			log.Printf("console: api instances create %s/%s: read app region: %v", acct.Sqid, app, err)
 			jsonError(w, http.StatusBadGateway, msgAppRegionUnreadable)

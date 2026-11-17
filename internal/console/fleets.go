@@ -733,8 +733,16 @@ func (s *Server) handleAPIFleetDrainBox(w http.ResponseWriter, r *http.Request) 
 // fleet/<f> route can outlive its app and name a born-HA app recreated
 // under the same name; effectivePlacement answers "" for that row whatever
 // its column or its routes say.
+//
+// appPlacement is appPlacementContext for callers with no request to
+// follow.
 func (s *Server) appPlacement(reg consoleRegistry, acct *Account, app string) (string, error) {
-	stored, haPool, err := s.store.appPlacementRow(acct.ID, app)
+	return s.appPlacementContext(context.Background(), reg, acct, app)
+}
+
+// appPlacementContext is appPlacement with its store read under ctx.
+func (s *Server) appPlacementContext(ctx context.Context, reg consoleRegistry, acct *Account, app string) (string, error) {
+	stored, haPool, err := s.store.appPlacementRow(ctx, acct.ID, app)
 	if err != nil {
 		return "", err
 	}
@@ -838,13 +846,13 @@ const placeInstancesFailed = "could not update this app's instances — try agai
 // A console with no deployment bucket configured (cfg.Releases == nil)
 // refuses the whole request: it has no records to stamp.
 func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target string) (status int, errMsg string) {
-	if ref := s.demoMutationRefusal(acct, app); ref != nil {
+	if ref := s.demoMutationRefusal(ctx, acct, app); ref != nil {
 		return ref.Status, ref.Msg
 	}
 	// A linked app is served from its home deployment: nothing here places
 	// it (LD-C11). The fleet page's Place form names its app in the form,
 	// where no route policy sees it.
-	if ref := s.linkedRefusalFor(acct, app, linkedRefuse); ref != nil {
+	if ref := s.linkedRefusalFor(ctx, acct, app, linkedRefuse); ref != nil {
 		return ref.Status, ref.Msg
 	}
 	// A born-HA app's region is its pool's, so it is never placed (G6 Task

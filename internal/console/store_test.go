@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -83,19 +84,19 @@ func TestSessions(t *testing.T) {
 	if raw == "" {
 		t.Fatal("empty raw session token")
 	}
-	if addr, ok := s.SessionAddress(raw, now.Add(time.Hour)); !ok || addr != "paul@keymail.dev" {
+	if addr, ok := s.SessionAddress(context.Background(), raw, now.Add(time.Hour)); !ok || addr != "paul@keymail.dev" {
 		t.Fatalf("SessionAddress = %q %v, want paul@keymail.dev true", addr, ok)
 	}
-	if _, ok := s.SessionAddress("not-a-token", now); ok {
+	if _, ok := s.SessionAddress(context.Background(), "not-a-token", now); ok {
 		t.Fatal("bogus token resolved")
 	}
-	if _, ok := s.SessionAddress(raw, now.Add(SessionTTL+time.Minute)); ok {
+	if _, ok := s.SessionAddress(context.Background(), raw, now.Add(SessionTTL+time.Minute)); ok {
 		t.Fatal("expired session resolved")
 	}
 	if err := s.DeleteSession(raw); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := s.SessionAddress(raw, now); ok {
+	if _, ok := s.SessionAddress(context.Background(), raw, now); ok {
 		t.Fatal("deleted session resolved")
 	}
 }
@@ -114,7 +115,7 @@ func TestPurgeExpired(t *testing.T) {
 	if err := s.PurgeExpired(now.Add(SessionTTL + time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := s.SessionAddress(raw, now); ok {
+	if _, ok := s.SessionAddress(context.Background(), raw, now); ok {
 		t.Fatal("purged session still resolves at an in-window time")
 	}
 	if _, ok := s.TakeConfirmation(conf, now); ok {
@@ -458,7 +459,7 @@ func TestTrashAppRowRoundTrip(t *testing.T) {
 	if has, err := s.HasTrashedAppIn(acct, "zephyr"); err != nil || !has {
 		t.Fatalf("HasTrashedAppIn after trash = %v %v, want true", has, err)
 	}
-	trashed, err := s.TrashedAppsIn(acct)
+	trashed, err := s.TrashedAppsIn(context.Background(), acct)
 	if err != nil || len(trashed) != 1 || trashed[0].App != "zephyr" {
 		t.Fatalf("TrashedAppsIn = %+v %v, want one zephyr row", trashed, err)
 	}
@@ -475,7 +476,7 @@ func TestTrashAppRowRoundTrip(t *testing.T) {
 	if err := s.TrashAppRow(acct, "zephyr", later); err != nil {
 		t.Fatal(err)
 	}
-	trashed, err = s.TrashedAppsIn(acct)
+	trashed, err = s.TrashedAppsIn(context.Background(), acct)
 	if err != nil || len(trashed) != 1 || !trashed[0].DeletedAt.Equal(time.Unix(now.Unix(), 0).UTC()) {
 		t.Fatalf("second TrashAppRow moved the timestamp: %+v %v", trashed, err)
 	}
@@ -689,7 +690,7 @@ func TestReapAccountClearsAndMarks(t *testing.T) {
 	if _, err := s.CreateInvite(id, "carol@keymail.dev", "paul@keymail.dev", now); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetLastAccount("bob@keymail.dev", id); err != nil {
+	if err := s.SetLastAccount(context.Background(), "bob@keymail.dev", id); err != nil {
 		t.Fatal(err)
 	}
 
@@ -706,13 +707,13 @@ func TestReapAccountClearsAndMarks(t *testing.T) {
 	if apps, err := s.AppsIn(id); err != nil || len(apps) != 0 {
 		t.Fatalf("AppsIn after reap = %v %v, want empty", apps, err)
 	}
-	if trashed, err := s.TrashedAppsIn(id); err != nil || len(trashed) != 0 {
+	if trashed, err := s.TrashedAppsIn(context.Background(), id); err != nil || len(trashed) != 0 {
 		t.Fatalf("TrashedAppsIn after reap = %v %v, want empty — reap deletes app rows, it does not trash them", trashed, err)
 	}
 	if invites, err := s.PendingInvites(id); err != nil || len(invites) != 0 {
 		t.Fatalf("PendingInvites after reap = %v %v, want empty", invites, err)
 	}
-	if last, err := s.LastAccount("bob@keymail.dev"); err != nil || last != 0 {
+	if last, err := s.LastAccount(context.Background(), "bob@keymail.dev"); err != nil || last != 0 {
 		t.Fatalf("LastAccount after reap = %d %v, want 0", last, err)
 	}
 	if a, err := s.AccountBySqid(sqid); err != nil || a != nil {

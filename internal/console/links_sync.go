@@ -57,7 +57,7 @@ func (s *Server) syncLinkChannel(ctx context.Context, linkID string) error {
 	if s.linkSyncHook != nil {
 		s.linkSyncHook(linkID, linkSyncBeforeRead)
 	}
-	row, err := s.store.linkRow(linkID)
+	row, err := s.store.linkRow(ctx, linkID)
 	if err != nil {
 		return fmt.Errorf("link %s: read: %w", linkID, err)
 	}

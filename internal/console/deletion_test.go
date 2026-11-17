@@ -245,7 +245,7 @@ func TestTrashPageSurvivesAnUnreadableMarker(t *testing.T) {
 	}
 	// The ROW's own date stands in, so the page still says when this will be
 	// destroyed rather than showing the zero time.
-	rows, err := fx.st.TrashedAppsIn(OpsAccountID)
+	rows, err := fx.st.TrashedAppsIn(context.Background(), OpsAccountID)
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("TrashedAppsIn = %+v %v", rows, err)
 	}

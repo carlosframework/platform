@@ -40,14 +40,14 @@ func (s *Server) enforceAccountMail(ctx context.Context, acct string, now time.T
 	if err != nil || a == nil {
 		return false, err
 	}
-	l, err := s.EffectiveLimits(a)
+	l, err := s.EffectiveLimitsContext(ctx, a)
 	if err != nil || l == nil {
 		return false, err
 	}
 	// The day's pause first: it holds until the day rolls, so it is the
 	// one to take when both are due.
 	kind, audit := "", ""
-	if at := planMailPauseAt(l, s.planCeilings(a)); at > 0 {
+	if at := planMailPauseAt(l, s.planCeilings(ctx, a)); at > 0 {
 		sent, err := s.store.AccountSends(ctx, acct, usage.DayOf(now))
 		if err != nil {
 			return false, err
@@ -135,11 +135,11 @@ func (s *Server) planMailSpent(ctx context.Context, acct string, now time.Time) 
 	if err != nil || a == nil {
 		return false, err
 	}
-	l, err := s.EffectiveLimits(a)
+	l, err := s.EffectiveLimitsContext(ctx, a)
 	if err != nil || l == nil {
 		return false, err
 	}
-	if at := planMailPauseAt(l, s.planCeilings(a)); at > 0 {
+	if at := planMailPauseAt(l, s.planCeilings(ctx, a)); at > 0 {
 		sent, err := s.store.AccountSends(ctx, acct, usage.DayOf(now))
 		if err != nil || sent >= at {
 			return err == nil, err

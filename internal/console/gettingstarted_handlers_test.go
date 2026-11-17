@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 	"testing"
@@ -9,7 +10,7 @@ import (
 
 func gsMarksOf(t *testing.T, fx *consoleFixture, address string) map[gsMark]bool {
 	t.Helper()
-	got, err := fx.st.GettingStartedMarks(OpsAccountID, address)
+	got, err := fx.st.GettingStartedMarks(context.Background(), OpsAccountID, address)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -332,7 +332,7 @@ func (s *Server) executePending(ctx context.Context, acct *Account, app, actor s
 	if err != nil {
 		return "", err
 	}
-	counted, err := s.store.MemberConfirms(pc.AccountID, pc.ID)
+	counted, err := s.store.MemberConfirms(ctx, pc.AccountID, pc.ID)
 	if err != nil {
 		log.Printf("console: execute %s %s: member confirms: %v", pc.Kind, pc.ID, err)
 		return "", errors.New("could not check who has confirmed this change")
@@ -454,9 +454,9 @@ func requiredQuorum(pc *PendingChange, pipe *release.Pipeline) (int, error) {
 // The gap between this and len(pc.Confirms) is deliberately not hidden: a
 // change stuck because someone left the account shows fewer confirmations
 // than it has rows, which is the honest explanation for why it is stuck.
-func (s *Server) pendingTally(pc PendingChange, pipe *release.Pipeline) (confirmed, needed int) {
+func (s *Server) pendingTally(ctx context.Context, pc PendingChange, pipe *release.Pipeline) (confirmed, needed int) {
 	confirmed, needed = len(pc.Confirms), pc.Quorum
-	if counted, err := s.store.MemberConfirms(pc.AccountID, pc.ID); err != nil {
+	if counted, err := s.store.MemberConfirms(ctx, pc.AccountID, pc.ID); err != nil {
 		log.Printf("console: pending tally %s: member confirms: %v", pc.ID, err)
 	} else {
 		confirmed = len(counted)
@@ -773,7 +773,7 @@ func (s *Server) handlePendingConfirm(w http.ResponseWriter, r *http.Request) {
 	// gets and the row the trail keeps say the same thing the gate does.
 	// Deciding on it also keeps the not-met path a plain progress message
 	// rather than an execution that refuses a beat later.
-	confirmed, needed := s.pendingTally(*pc, s.pendingPipeline(ctx, acct, app))
+	confirmed, needed := s.pendingTally(ctx, *pc, s.pendingPipeline(ctx, acct, app))
 	if confirmed < needed {
 		s.audit(acct, app, addr, "confirmed", fmt.Sprintf("%s (%d of %d confirmations)",
 			pendingSummary(*pc), confirmed, needed))
@@ -877,7 +877,7 @@ func (s *Server) handleAPIPending(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]map[string]any, 0, len(list))
 	for _, pc := range list {
-		confirmed, needed := s.pendingTally(pc, pipe)
+		confirmed, needed := s.pendingTally(r.Context(), pc, pipe)
 		out = append(out, map[string]any{
 			"id":        pc.ID,
 			"kind":      pc.Kind,

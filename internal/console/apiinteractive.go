@@ -105,7 +105,7 @@ func (s *Server) handleAPIInteractive(w http.ResponseWriter, r *http.Request) {
 		s.journalUnplaced(r, p, sw.status)
 		return
 	}
-	if ref := s.demoMutationRefusal(acct, app); ref != nil {
+	if ref := s.demoMutationRefusal(r.Context(), acct, app); ref != nil {
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}

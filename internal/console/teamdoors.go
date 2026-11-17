@@ -288,7 +288,7 @@ func (tv *teamView) claimInScope(ctx context.Context, s *Server, c *domains.Clai
 // as either in or out of scope; a console with no bucket answers the
 // instance family's 503 before any read.
 func (s *Server) teamInScope(w http.ResponseWriter, r *http.Request, p Principal, target scopeTarget) (*teamView, bool) {
-	acct, ok := s.serviceBinding(p)
+	acct, ok := s.serviceBinding(r.Context(), p)
 	if !ok || r.PathValue("account") != acct.Sqid || p.App == "" || p.App != r.PathValue("app") {
 		http.NotFound(w, r)
 		return nil, false

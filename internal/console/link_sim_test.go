@@ -530,7 +530,7 @@ func (s *consoleSim) check() {
 		s.t.Fatal(err)
 	}
 	for i, l := range s.links {
-		row, err := s.fx.st.linkRow(l.id)
+		row, err := s.fx.st.linkRow(context.Background(), l.id)
 		if err != nil || row == nil {
 			s.t.Fatalf("L%d: links row %v %v", i, row, err)
 		}

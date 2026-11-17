@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"sync"
@@ -89,14 +90,14 @@ func TestResolveSignInCreatesPerson(t *testing.T) {
 
 func TestResolveSignInExistingUserNoMethod(t *testing.T) {
 	s := openTestStore(t)
-	if err := s.SetLastAccount("op@x.test", 7); err != nil {
+	if err := s.SetLastAccount(context.Background(), "op@x.test", 7); err != nil {
 		t.Fatal(err)
 	}
 	m, created, err := s.ResolveSignIn("keymail", "op@x.test", time.Unix(1700000000, 0))
 	if err != nil || created || m.Address != "op@x.test" {
 		t.Fatalf("ResolveSignIn = %+v, %v, %v", m, created, err)
 	}
-	if id, err := s.LastAccount("op@x.test"); err != nil || id != 7 {
+	if id, err := s.LastAccount(context.Background(), "op@x.test"); err != nil || id != 7 {
 		t.Fatalf("LastAccount = %d, %v", id, err)
 	}
 	assertSignInCounts(t, s, 1, 1)
@@ -210,7 +211,7 @@ func TestSignInMethodsReadOnly(t *testing.T) {
 		t.Fatalf("new person = %v, %v", got, err)
 	}
 	assertSignInCounts(t, s, 0, 0)
-	if err := s.SetLastAccount("person@x.test", 7); err != nil {
+	if err := s.SetLastAccount(context.Background(), "person@x.test", 7); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.db.Exec(`INSERT INTO sign_in_methods (kind, subject, address, label, added_at) VALUES

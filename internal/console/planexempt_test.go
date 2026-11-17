@@ -206,7 +206,7 @@ func TestPlanExemptHasNoGraceLapseOrWarnings(t *testing.T) {
 	if fx.st.lapseEligible(row) {
 		t.Fatal("ops's row is on the lapse path")
 	}
-	if lines, seen := fx.srv.planBanner(ops, RoleOwner, planNow); len(lines) != 0 || len(seen) != 0 {
+	if lines, seen := fx.srv.planBanner(context.Background(), ops, RoleOwner, planNow); len(lines) != 0 || len(seen) != 0 {
 		t.Fatalf("ops banner = %v", lines)
 	}
 	fx.srv.planGracePass(context.Background(), planNow)
@@ -303,8 +303,9 @@ func TestPlanExemptHasNoBilling(t *testing.T) {
 // planExemptSites are the functions that decide plans or billing for one
 // account and must ask planExempt themselves.
 var planExemptSites = []string{
-	// Limits (req 1).
-	"EnsureDefaultPlans", "publishAccountLimits", "EffectiveLimits",
+	// Limits (req 1). EffectiveLimits is a wrapper over
+	// EffectiveLimitsContext, which asks.
+	"EnsureDefaultPlans", "publishAccountLimits", "EffectiveLimitsContext",
 	// Caps and lifecycle (req 2).
 	"checkMemberCap", "pdfPlanCheck", "lapseEligible", "planBanner", "writePlanWarnings",
 	"transitionAccountPlan",
@@ -383,7 +384,7 @@ func planExemptFindings(files map[string]*ast.File, sites []string) (findings, f
 				}
 				continue
 			}
-			if (buildsPlanCap(fd) || callsAny(fd, "PutLimits")) && !asksPlanExempt(fd) && !callsAny(fd, "EffectiveLimits") {
+			if (buildsPlanCap(fd) || callsAny(fd, "PutLimits")) && !asksPlanExempt(fd) && !callsAny(fd, "EffectiveLimits", "EffectiveLimitsContext") {
 				findings = append(findings, name+" applies a plan without asking planExempt or EffectiveLimits")
 			}
 		}
@@ -411,11 +412,12 @@ func TestPlanExemptConsulted(t *testing.T) {
 func (s *Server) checkNewThing(acct *Account) error { return &planCapError{msg: "x"} }
 func (s *Server) publishSideways(ctx int) { plans.PutLimits(nil, nil, nil, "") }
 func (s *Server) checkCounted(acct *Account) error { s.EffectiveLimits(acct); return &planCapError{msg: "x"} }
-func (s *Server) EffectiveLimits(acct *Account) {}
+func (s *Server) checkCountedCtx(acct *Account) error { s.EffectiveLimitsContext(nil, acct); return &planCapError{msg: "x"} }
+func (s *Server) EffectiveLimitsContext(acct *Account) {}
 `)
 	got, _ := planExemptFindings(planted, planExemptSites)
 	want := []string{
-		"EffectiveLimits does not ask planExempt",
+		"EffectiveLimitsContext does not ask planExempt",
 		"checkNewThing applies a plan without asking planExempt or EffectiveLimits",
 		"publishSideways applies a plan without asking planExempt or EffectiveLimits",
 	}

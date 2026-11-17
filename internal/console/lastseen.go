@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"log"
 	"time"
 )
@@ -51,13 +52,15 @@ func (s *Server) reserveSeen(addr string, now time.Time) bool {
 }
 
 // noteSeen records that addr was seen at now, when its hour is not already
-// reserved. Called only after a gate has passed for addr as a person.
-func (s *Server) noteSeen(addr string, now time.Time) {
+// reserved. Called only after a gate has passed for addr as a person. The
+// write runs under the request's ctx: a request that has gone away does not
+// queue it.
+func (s *Server) noteSeen(ctx context.Context, addr string, now time.Time) {
 	if !s.reserveSeen(addr, now) {
 		return
 	}
 	s.lastSeenWrites.Add(1)
-	if err := s.store.TouchLastSeen(addr, now); err != nil {
+	if err := s.store.TouchLastSeen(ctx, addr, now); err != nil {
 		log.Printf("console: last seen %s: %v", addr, err)
 	}
 }

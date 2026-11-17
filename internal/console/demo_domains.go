@@ -17,11 +17,11 @@ func (s *Server) demoDomainReserved(host string) bool {
 	return domain != "" && (host == domain || strings.HasSuffix(host, "."+domain))
 }
 
-func (s *Server) demoMutationRefusal(acct *Account, app string) *doorRefusal {
-	if ref := s.demoClaimMutationRefusal(context.Background(), acct.ID, app); ref != nil {
+func (s *Server) demoMutationRefusal(ctx context.Context, acct *Account, app string) *doorRefusal {
+	if ref := s.demoClaimMutationRefusal(ctx, acct.ID, app); ref != nil {
 		return ref
 	}
-	life, err := s.store.AppLife(acct.ID, app)
+	life, err := s.store.AppLifeContext(ctx, acct.ID, app)
 	if err != nil {
 		log.Printf("console: demo mutation %s/%s: app life: %v", acct.Sqid, app, err)
 		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: demoCopy["DEMO-CHECK-FAILED"]}

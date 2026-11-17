@@ -235,7 +235,7 @@ func (s *Server) handleAppIndex(w http.ResponseWriter, r *http.Request) {
 	p := s.accountPage(w, r, addr, raw, acct, role)
 	p.Title = app
 	p.AppName = app
-	p.LinkedApp = s.linkedAppPage(acct, app)
+	p.LinkedApp = s.linkedAppPage(r.Context(), acct, app)
 	p.ActiveNav = "apps"
 	p.IndexOf = indexApp
 	s.render(w, http.StatusOK, "nav_index", p)

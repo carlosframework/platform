@@ -369,7 +369,7 @@ func TestGettingStartedSecretsNoLinkWithoutLiveApp(t *testing.T) {
 	for _, live := range []map[string]bool{{}, {"elsewhere": true}} {
 		var p page
 		p.Apps = apps
-		fx.srv.fillGettingStarted(&p, acct, "paul@keymail.dev", RoleOwner, live)
+		fx.srv.fillGettingStarted(context.Background(), &p, acct, "paul@keymail.dev", RoleOwner, live)
 		v := p.GettingStarted
 		if v == nil {
 			t.Fatalf("live %v: no card", live)
@@ -380,7 +380,7 @@ func TestGettingStartedSecretsNoLinkWithoutLiveApp(t *testing.T) {
 	}
 	var p page
 	p.Apps = apps
-	fx.srv.fillGettingStarted(&p, acct, "paul@keymail.dev", RoleOwner, map[string]bool{"idle": true})
+	fx.srv.fillGettingStarted(context.Background(), &p, acct, "paul@keymail.dev", RoleOwner, map[string]bool{"idle": true})
 	if want := appSettingsURL(fx.sqid, "idle", "environments"); p.GettingStarted == nil || p.GettingStarted.SecretsURL != want {
 		t.Errorf("live idle: view %+v, want secrets URL %q", p.GettingStarted, want)
 	}

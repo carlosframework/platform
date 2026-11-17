@@ -378,7 +378,8 @@ func (s *Server) fleetPlacedAppsIn(acct *Account, fleet string, includeTrash boo
 	listed := false
 	var out []string
 	for _, app := range apps {
-		stored, haPool, err := s.store.appPlacementRow(acct.ID, app)
+		// fleetPlacedAppsIn's callers carry no context yet.
+		stored, haPool, err := s.store.appPlacementRow(context.Background(), acct.ID, app)
 		if err != nil {
 			return nil, err
 		}

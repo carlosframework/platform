@@ -34,7 +34,7 @@ type appDefaultView struct {
 func boolp(b bool) *bool { return &b }
 
 func (s *Server) appDefault(ctx context.Context, acct *Account, app string) appDefaultView {
-	stored, source, rerr := s.appRegion(acct.ID, app)
+	stored, source, rerr := s.appRegion(ctx, acct.ID, app)
 	snap, ferr := s.liveEdges(ctx)
 	cands := homeOnlyCandidates()
 	if ferr == nil {

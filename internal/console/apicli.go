@@ -101,7 +101,7 @@ func (s *Server) apiAccountAppSaying(w http.ResponseWriter, r *http.Request, has
 		return "", nil, "", false
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		if ref := s.demoMutationRefusal(acct, app); ref != nil {
+		if ref := s.demoMutationRefusal(r.Context(), acct, app); ref != nil {
 			jsonError(w, ref.Status, ref.Msg)
 			return "", nil, "", false
 		}
@@ -154,14 +154,17 @@ func auditActor(p Principal, acct *Account) string {
 // Only a SERVICE principal has a binding here. A link principal is bound to
 // an account too, but to the link doors alone: it is refused here by kind,
 // so no service door can ever read it as a binding.
-func (s *Server) serviceBinding(p Principal) (*Account, bool) {
+//
+// The account read runs under ctx, the request's: a store error, a
+// cancelled request among them, is a refusal like any other.
+func (s *Server) serviceBinding(ctx context.Context, p Principal) (*Account, bool) {
 	if p.Kind != PrincipalService {
 		return nil, false
 	}
 	if p.AccountID == 0 || (p.Name == "" && p.App == "") {
 		return nil, false
 	}
-	acct, err := s.store.AccountByID(p.AccountID)
+	acct, err := s.store.AccountByIDContext(ctx, p.AccountID)
 	if err != nil {
 		log.Printf("console: api principal account %d: %v", p.AccountID, err)
 		return nil, false
@@ -266,7 +269,7 @@ func (s *Server) apiPrincipalAccountSaying(w http.ResponseWriter, r *http.Reques
 	var addr string
 	switch p.Kind {
 	case PrincipalService:
-		acct, ok := s.serviceBinding(p)
+		acct, ok := s.serviceBinding(r.Context(), p)
 		if !ok || seg != acct.Sqid {
 			http.NotFound(w, r)
 			return Principal{}, nil, false
@@ -762,12 +765,12 @@ func (s *Server) handleAPIApps(w http.ResponseWriter, r *http.Request) {
 		// an error — the credential's scope is simply empty — and above all
 		// it is not a fall-through to every account, which is the failure
 		// mode serviceBinding exists to refuse.
-		if acct, ok := s.serviceBinding(p); ok {
+		if acct, ok := s.serviceBinding(r.Context(), p); ok {
 			accts = []Account{*acct}
 		}
 	case PrincipalUser:
 		var err error
-		accts, err = s.store.AccountsFor(p.Address)
+		accts, err = s.store.AccountsForContext(r.Context(), p.Address)
 		if err != nil {
 			log.Printf("console: api apps for %s: %v", p.Address, err)
 			jsonError(w, http.StatusInternalServerError, "could not load accounts")
@@ -779,7 +782,7 @@ func (s *Server) handleAPIApps(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]map[string]any, 0, len(accts))
 	for _, a := range accts {
-		apps, err := s.store.AppsIn(a.ID)
+		apps, err := s.store.AppsInContext(r.Context(), a.ID)
 		if err != nil {
 			log.Printf("console: api apps in %s: %v", a.Sqid, err)
 			jsonError(w, http.StatusInternalServerError, "could not load apps")

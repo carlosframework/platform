@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -140,10 +141,10 @@ func TestRecordCapNoticeOnlyWhenOver(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := fx.st.RecordCapNotice(acct.ID, []capState{warn, over}, planNow); err != nil {
+	if err := fx.st.RecordCapNotice(context.Background(), acct.ID, []capState{warn, over}, planNow); err != nil {
 		t.Fatal(err)
 	}
-	if err := fx.st.RecordCapNotice(acct.ID, []capState{over}, planNow.Add(time.Hour)); err != nil {
+	if err := fx.st.RecordCapNotice(context.Background(), acct.ID, []capState{over}, planNow.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := fx.st.CapStates(acct.ID)
@@ -172,7 +173,7 @@ func TestPutCapStateKeepsConcurrentNotice(t *testing.T) {
 		t.Fatal(err)
 	}
 	snapshot := st // the pass read this before the owner's page view
-	if err := fx.st.RecordCapNotice(acct.ID, []capState{st}, planNow.Add(time.Minute)); err != nil {
+	if err := fx.st.RecordCapNotice(context.Background(), acct.ID, []capState{st}, planNow.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	snapshot.Used, snapshot.UpdatedAt = 160, planNow.Add(2*time.Minute)
@@ -207,13 +208,13 @@ func TestRecordCapNoticeMatchesTheEpisodeShown(t *testing.T) {
 	if err := fx.st.PutCapState(today); err != nil { // the pass rolled the day after the page read yesterday's row
 		t.Fatal(err)
 	}
-	if err := fx.st.RecordCapNotice(acct.ID, []capState{yesterday}, planNow); err != nil {
+	if err := fx.st.RecordCapNotice(context.Background(), acct.ID, []capState{yesterday}, planNow); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := capRow(t, fx, acct, capEmail); !got.NoticeAt.IsZero() {
 		t.Fatalf("yesterday's warning counted as notice for today: %v", got.NoticeAt)
 	}
-	if err := fx.st.RecordCapNotice(acct.ID, []capState{today}, planNow.Add(-time.Minute)); err != nil {
+	if err := fx.st.RecordCapNotice(context.Background(), acct.ID, []capState{today}, planNow.Add(-time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := capRow(t, fx, acct, capEmail); !got.NoticeAt.IsZero() {

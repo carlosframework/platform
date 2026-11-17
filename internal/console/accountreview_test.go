@@ -30,7 +30,7 @@ func TestAccountReviewExcludesLegitimateSameNamedApp(t *testing.T) {
 	if err != nil || viewed == nil {
 		t.Fatal(err)
 	}
-	review, all, err := fx.srv.appAccountReview("paul@keymail.dev", viewed, "kass")
+	review, all, err := fx.srv.appAccountReview(context.Background(), "paul@keymail.dev", viewed, "kass")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,14 +63,14 @@ func TestAccountReviewSiblingPreventsUnrelatedMove(t *testing.T) {
 	fx.addRoute(t, registry.Route{Host: "sibling.example", App: "kass", Account: "cdef", Kind: "instance"})
 	fx.addRoute(t, registry.Route{Host: "candidate.example", App: "kass", Account: "cghi", Kind: "instance"})
 	viewed, _ := fx.st.AccountBySqid("bab")
-	review, all, err := fx.srv.appAccountReview("paul@keymail.dev", viewed, "kass")
+	review, all, err := fx.srv.appAccountReview(context.Background(), "paul@keymail.dev", viewed, "kass")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if review.Count != 1 || all {
 		t.Fatalf("review = %+v all=%v; sibling must prevent move authority", review, all)
 	}
-	if _, agreed, err := fx.srv.routeAccountFor("paul@keymail.dev", viewed, "kass"); !errors.Is(err, errMoveTargetUnavailable) || agreed {
+	if _, agreed, err := fx.srv.routeAccountFor(context.Background(), "paul@keymail.dev", viewed, "kass"); !errors.Is(err, errMoveTargetUnavailable) || agreed {
 		t.Fatalf("routeAccountFor agreed=%v err=%v; same-named sibling must hide the move target", agreed, err)
 	}
 }
@@ -79,14 +79,14 @@ func TestAccountReviewHidesInaccessibleSource(t *testing.T) {
 	fx := newConsoleFixture(t)
 	fx.addRoute(t, registry.Route{Host: "secret.example", App: "kass", Account: "unknown", Kind: "instance"})
 	viewed, _ := fx.st.AccountBySqid("bab")
-	review, all, err := fx.srv.appAccountReview("paul@keymail.dev", viewed, "kass")
+	review, all, err := fx.srv.appAccountReview(context.Background(), "paul@keymail.dev", viewed, "kass")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if review.Count != 0 || all {
 		t.Fatalf("inaccessible source disclosed: %+v all=%v", review, all)
 	}
-	if _, agreed, err := fx.srv.routeAccountFor("paul@keymail.dev", viewed, "kass"); !errors.Is(err, errMoveTargetUnavailable) || agreed {
+	if _, agreed, err := fx.srv.routeAccountFor(context.Background(), "paul@keymail.dev", viewed, "kass"); !errors.Is(err, errMoveTargetUnavailable) || agreed {
 		t.Fatalf("routeAccountFor agreed=%v err=%v; an inaccessible source must hide the move target", agreed, err)
 	}
 }
@@ -105,14 +105,14 @@ func TestAccountReviewTreatsTrashedSameNamedAppAsSibling(t *testing.T) {
 	}
 	fx.addRoute(t, registry.Route{Host: "trashed-sibling.example", App: "kass", Account: "cdef", Kind: "instance"})
 	viewed, _ := fx.st.AccountBySqid("bab")
-	review, all, err := fx.srv.appAccountReview("paul@keymail.dev", viewed, "kass")
+	review, all, err := fx.srv.appAccountReview(context.Background(), "paul@keymail.dev", viewed, "kass")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if review.Count != 0 || all {
 		t.Fatalf("trashed sibling became a move candidate: %+v all=%v", review, all)
 	}
-	if _, agreed, err := fx.srv.routeAccountFor("paul@keymail.dev", viewed, "kass"); !errors.Is(err, errMoveTargetUnavailable) || agreed {
+	if _, agreed, err := fx.srv.routeAccountFor(context.Background(), "paul@keymail.dev", viewed, "kass"); !errors.Is(err, errMoveTargetUnavailable) || agreed {
 		t.Fatalf("routeAccountFor agreed=%v err=%v; trashed sibling must hide the move target", agreed, err)
 	}
 }

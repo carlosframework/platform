@@ -303,7 +303,7 @@ func TestLapseWaitsForNotice(t *testing.T) {
 	if !ok || !st.NoticeAt.IsZero() {
 		t.Fatalf("running_things row %+v (present %v), want no notice yet", st, ok)
 	}
-	if err := fx.st.RecordCapNotice(acct.ID, []capState{st}, planNow.Add(week-71*time.Hour)); err != nil {
+	if err := fx.st.RecordCapNotice(context.Background(), acct.ID, []capState{st}, planNow.Add(week-71*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	fx.srv.planGracePass(context.Background(), planNow.Add(week))

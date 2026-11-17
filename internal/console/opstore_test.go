@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"math"
@@ -367,14 +368,14 @@ func opHas(list []string, s string) bool {
 func TestTouchLastSeenNeverMovesBack(t *testing.T) {
 	s := openOpStore(t)
 	opUser(t, s, "ann@example.com", opNow.Add(-24*time.Hour))
-	opMust(t, s.TouchLastSeen("ann@example.com", opNow))
-	opMust(t, s.TouchLastSeen("ann@example.com", opNow.Add(-time.Hour)))
+	opMust(t, s.TouchLastSeen(context.Background(), "ann@example.com", opNow))
+	opMust(t, s.TouchLastSeen(context.Background(), "ann@example.com", opNow.Add(-time.Hour)))
 	var seen int64
 	opMust(t, s.db.QueryRow(`SELECT last_seen FROM users WHERE address = 'ann@example.com'`).Scan(&seen))
 	if seen != opNow.Unix() {
 		t.Fatalf("last_seen = %d, want %d", seen, opNow.Unix())
 	}
-	opMust(t, s.TouchLastSeen("nobody@example.com", opNow))
+	opMust(t, s.TouchLastSeen(context.Background(), "nobody@example.com", opNow))
 	var n int
 	opMust(t, s.db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n))
 	if n != 1 {
@@ -411,8 +412,8 @@ func TestOperatorCountsWindows(t *testing.T) {
 	opMust(t, s.RecordEvent(acctA, "blog", "a@example.com", "rollback", "rolled back stable to v1", opNow.Add(-time.Hour)))
 	opMust(t, s.RecordEvent(acctA, "blog", "a@example.com", "promote", "promoted v0 to stable", opNow.Add(-24*time.Hour)))
 	opMust(t, s.RecordEvent(acctA, "blog", "a@example.com", "rename", "renamed", opNow.Add(-time.Hour)))
-	opMust(t, s.TouchLastSeen("a@example.com", opNow.Add(-time.Hour)))
-	opMust(t, s.TouchLastSeen("b@example.com", opNow.Add(-5*24*time.Hour)))
+	opMust(t, s.TouchLastSeen(context.Background(), "a@example.com", opNow.Add(-time.Hour)))
+	opMust(t, s.TouchLastSeen(context.Background(), "b@example.com", opNow.Add(-5*24*time.Hour)))
 	if _, err := s.CreateSessionMethod("c@example.com", "", MethodKeymail, opNow.Add(-3*24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
@@ -467,7 +468,7 @@ func TestNewestPeopleAndPeoplePage(t *testing.T) {
 	if _, err := s.CreateAppIn(acct, "shop", "ed@notes.test", opNow); err != nil {
 		t.Fatal(err)
 	}
-	opMust(t, s.TouchLastSeen("ed@notes.test", opNow))
+	opMust(t, s.TouchLastSeen(context.Background(), "ed@notes.test", opNow))
 	newest, err := s.NewestPeople(2)
 	opMust(t, err)
 	if len(newest) != 2 || newest[0].Address != "ed@notes.test" || newest[1].Address != "di@demo.invalid" {
@@ -714,7 +715,7 @@ func TestActivityFeedFiltersAndPages(t *testing.T) {
 
 func TestGatedStoreOpensWithTheNewSchema(t *testing.T) {
 	cx := newClaimCase(t)
-	if err := cx.st.TouchLastSeen(claimFxOwner, time.Now()); err != nil {
+	if err := cx.st.TouchLastSeen(context.Background(), claimFxOwner, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 }

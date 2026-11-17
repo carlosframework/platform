@@ -500,7 +500,7 @@ func (s *Server) cliGateRefused(allow svcrole.Set, h http.HandlerFunc, refused f
 			r.Body = s.cliBodyWrap(r)
 		}
 		now := time.Now()
-		p, ok := s.store.CLIPrincipal(bearer(r), now)
+		p, ok := s.store.CLIPrincipalContext(r.Context(), bearer(r), now)
 		if !ok {
 			// The same 401, with the same body, cliUser has always given:
 			// an expired token, a revoked one and a fabricated one are not
@@ -514,7 +514,7 @@ func (s *Server) cliGateRefused(allow svcrole.Set, h http.HandlerFunc, refused f
 		// (their own gate) admit it.
 		switch p.Kind {
 		case PrincipalUser:
-			s.noteSeen(p.Address, now)
+			s.noteSeen(r.Context(), p.Address, now)
 		case PrincipalService:
 		default:
 			s.cliNotSignedIn(w)
@@ -729,12 +729,12 @@ func (s *Server) cliNotSignedIn(w http.ResponseWriter) {
 // and a service credential are not distinguishable from outside.
 func (s *Server) cliUser(w http.ResponseWriter, r *http.Request) (string, bool) {
 	now := time.Now()
-	addr, ok := s.store.CLITokenAddress(bearer(r), now)
+	addr, ok := s.store.CLITokenAddressContext(r.Context(), bearer(r), now)
 	if !ok {
 		s.cliNotSignedIn(w)
 		return "", false
 	}
-	s.noteSeen(addr, now)
+	s.noteSeen(r.Context(), addr, now)
 	return addr, true
 }
 

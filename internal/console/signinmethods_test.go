@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 	"testing"
@@ -125,7 +126,7 @@ func TestSigninExistingUserNoMethodNotWelcomed(t *testing.T) {
 	if err := fx.st.CreateAccount(acctID, "cdef", "Demo", addr, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err := fx.st.SetLastAccount(addr, acctID); err != nil {
+	if err := fx.st.SetLastAccount(context.Background(), addr, acctID); err != nil {
 		t.Fatal(err)
 	}
 	if methods, err := fx.st.SignInMethodsFor(addr); err != nil || len(methods) != 0 {
@@ -144,7 +145,7 @@ func TestSigninExistingUserNoMethodNotWelcomed(t *testing.T) {
 	if methods, err := fx.st.SignInMethodsFor(addr); err != nil || len(methods) != 1 {
 		t.Fatalf("methods after sign-in = %v, %v; want one", methods, err)
 	}
-	if id, err := fx.st.LastAccount(addr); err != nil || id != acctID {
+	if id, err := fx.st.LastAccount(context.Background(), addr); err != nil || id != acctID {
 		t.Fatalf("last account = %d, %v; want %d", id, err, acctID)
 	}
 }

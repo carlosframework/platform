@@ -1106,7 +1106,7 @@ func (s *Server) appPolicyState(ctx context.Context, acct *Account, name string)
 // behind, and the moved app, which no create clears for, would take up an
 // earlier app's at the destination. "" means the move may go ahead.
 func (s *Server) movePolicyRefusal(ctx context.Context, from, to *Account, app string) string {
-	if has, err := s.store.hasClaimedSource(from.ID, app); err != nil {
+	if has, err := s.store.hasClaimedSource(ctx, from.ID, app); err != nil {
 		return sourceUnavailable
 	} else if has {
 		return sourceMoveRefused
@@ -1720,7 +1720,7 @@ func (s *Server) handleAppMoveAccount(w http.ResponseWriter, r *http.Request) {
 		back("err", msg)
 		return
 	}
-	target, agreed, err := s.routeAccountFor(addr, acct, app)
+	target, agreed, err := s.routeAccountFor(r.Context(), addr, acct, app)
 	if errors.Is(err, errMoveTargetUnavailable) {
 		http.NotFound(w, r)
 		return
@@ -1845,8 +1845,8 @@ var errMoveTargetUnavailable = errors.New("move target unavailable to this viewe
 // routeAccountFor recomputes the viewer-safe diagnostic at action time. It
 // grants a target only when every relevant route points to one accessible
 // account which does not already claim its own same-named app.
-func (s *Server) routeAccountFor(address string, source *Account, app string) (target string, agreed bool, err error) {
-	review, all, err := s.appAccountReview(address, source, app)
+func (s *Server) routeAccountFor(ctx context.Context, address string, source *Account, app string) (target string, agreed bool, err error) {
+	review, all, err := s.appAccountReview(ctx, address, source, app)
 	if err != nil {
 		return "", false, err
 	}

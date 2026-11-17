@@ -555,7 +555,7 @@ func (s *Server) moveOperatorGate(w http.ResponseWriter, r *http.Request) (acct 
 // token, and whose. A service token, a member's token and an error reading
 // the operator flag are all "no" (the error is logged).
 func (s *Server) moveOperator(r *http.Request) (addr string, ok bool) {
-	addr, ok = s.store.CLITokenAddress(bearer(r), time.Now())
+	addr, ok = s.store.CLITokenAddressContext(r.Context(), bearer(r), time.Now())
 	if !ok {
 		return "", false
 	}

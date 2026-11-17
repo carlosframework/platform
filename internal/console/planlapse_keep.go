@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net/http"
@@ -30,15 +31,15 @@ type planKeepRow struct {
 // planKeepOffered is whether an account's owners get the keep page link:
 // plans on, the account on the lapse path, and its running things or
 // workers over.
-func (s *Server) planKeepOffered(acct *Account) bool {
+func (s *Server) planKeepOffered(ctx context.Context, acct *Account) bool {
 	if s.cfg.PlanCatalog == nil {
 		return false
 	}
-	row, err := s.store.AccountPlan(acct.ID)
+	row, err := s.store.AccountPlanContext(ctx, acct.ID)
 	if err != nil || !s.store.lapseEligible(row) {
 		return false
 	}
-	states, err := s.store.CapStates(acct.ID)
+	states, err := s.store.CapStatesContext(ctx, acct.ID)
 	if err != nil {
 		return false
 	}

@@ -427,7 +427,7 @@ func TestSyncCannotResurrect(t *testing.T) {
 				if tokenB, err = fx.st.RotateLinkToken(linkID, time.Now()); err != nil {
 					t.Fatal(err)
 				}
-				if l, _ := fx.st.linkRow(linkID); l == nil || l.generation != 2 {
+				if l, _ := fx.st.linkRow(context.Background(), linkID); l == nil || l.generation != 2 {
 					t.Fatalf("after rotate the row is %+v, want generation 2", l)
 				}
 			}
@@ -829,7 +829,7 @@ func TestLinkDoorsRefuseEveryOtherBearer(t *testing.T) {
 		}
 	}
 	// None of them changed anything a link door would.
-	if apps, err := fx.st.AppLivesIn(acct.ID); err != nil {
+	if apps, err := fx.st.AppLivesIn(context.Background(), acct.ID); err != nil {
 		t.Fatal(err)
 	} else {
 		for _, a := range apps {

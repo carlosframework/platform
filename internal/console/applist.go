@@ -71,8 +71,8 @@ ON CONFLICT (account_id, address, lifetime) DO NOTHING`, accountID, address, lif
 
 // StarredLifetimes is the set of app lifetimes address has starred in the
 // account.
-func (s *Store) StarredLifetimes(accountID int64, address string) (map[string]bool, error) {
-	rows, err := s.db.Query(`SELECT lifetime FROM app_stars WHERE account_id = ? AND address = ?`, accountID, address)
+func (s *Store) StarredLifetimes(ctx context.Context, accountID int64, address string) (map[string]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT lifetime FROM app_stars WHERE account_id = ? AND address = ?`, accountID, address)
 	if err != nil {
 		return nil, err
 	}
@@ -109,12 +109,12 @@ func partitionApps(rows []appRow) (starred, regular, temporary []appRow) {
 // app's expiry, then fills the page's three lists from the rows q keeps.
 // p.Apps stays every live app, so the page can tell "no apps" from "no
 // matches".
-func (s *Server) fillAppLists(p *page, acct *Account, addr, q string) error {
-	lives, err := s.store.AppLivesIn(acct.ID)
+func (s *Server) fillAppLists(ctx context.Context, p *page, acct *Account, addr, q string) error {
+	lives, err := s.store.AppLivesIn(ctx, acct.ID)
 	if err != nil {
 		return err
 	}
-	stars, err := s.store.StarredLifetimes(acct.ID, addr)
+	stars, err := s.store.StarredLifetimes(ctx, acct.ID, addr)
 	if err != nil {
 		return err
 	}

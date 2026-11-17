@@ -102,14 +102,21 @@ var ErrNoServicePrincipal = errors.New("console: no such credential")
 // row — for a role name this binary does not recognise: a caller that reads
 // "unparseable" as "no authority" would still be wrong if this returned a
 // role-less service principal instead of refusing outright, so it refuses.
+// It is CLIPrincipalContext for callers with no request to follow.
 func (s *Store) CLIPrincipal(rawToken string, now time.Time) (Principal, bool) {
+	return s.CLIPrincipalContext(context.Background(), rawToken, now)
+}
+
+// CLIPrincipalContext is CLIPrincipal under the caller's context: every CLI
+// door's gate resolves its bearer with it.
+func (s *Store) CLIPrincipalContext(ctx context.Context, rawToken string, now time.Time) (Principal, bool) {
 	if rawToken == "" {
 		return Principal{}, false
 	}
 	hash := hashToken(rawToken)
 	var storedHash, addr, kind, app, role, name, rungs, credID, commands, teamScope string
 	var accountID, expires, revoked int64
-	err := s.db.QueryRow(`SELECT token_hash, address, kind, account_id, app, role, name, expires_at, revoked_at, rungs,
+	err := s.db.QueryRowContext(ctx, `SELECT token_hash, address, kind, account_id, app, role, name, expires_at, revoked_at, rungs,
 credential_id, commands, scope
 FROM cli_tokens WHERE token_hash = ?`, hash).
 		Scan(&storedHash, &addr, &kind, &accountID, &app, &role, &name, &expires, &revoked, &rungs, &credID, &commands, &teamScope)
@@ -210,7 +217,7 @@ FROM cli_tokens WHERE token_hash = ?`, hash).
 		// A row carrying an app, a role or any scope column is not one
 		// this console wrote. No Address: it speaks for no person.
 		if accountID == 0 || app != "" || role != "" || rungs != "" || commands != "" || teamScope != "" ||
-			!s.linkPrincipalLive(hash, accountID, name) {
+			!s.linkPrincipalLive(ctx, hash, accountID, name) {
 			return Principal{}, false
 		}
 		p = Principal{Kind: PrincipalLink, AccountID: accountID, LinkID: name}
@@ -219,7 +226,7 @@ FROM cli_tokens WHERE token_hash = ?`, hash).
 	}
 	// Best-effort: "last used" is for the owner's benefit on the tokens page,
 	// and a failed write must not fail the request it is annotating.
-	s.db.Exec(`UPDATE cli_tokens SET last_used = ? WHERE token_hash = ?`, now.Unix(), hash)
+	s.db.ExecContext(ctx, `UPDATE cli_tokens SET last_used = ? WHERE token_hash = ?`, now.Unix(), hash)
 	return p, true
 }
 

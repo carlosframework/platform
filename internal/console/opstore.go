@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -284,8 +285,8 @@ func (s *Store) OperatorPerson(address string) (*PersonDetail, error) {
 
 // TouchLastSeen records that address was seen at now. It never moves
 // last_seen backwards and never creates a users row.
-func (s *Store) TouchLastSeen(address string, now time.Time) error {
-	_, err := s.db.Exec(opSQLTouchLastSeen, now.Unix(), address, now.Unix())
+func (s *Store) TouchLastSeen(ctx context.Context, address string, now time.Time) error {
+	_, err := s.db.ExecContext(ctx, opSQLTouchLastSeen, now.Unix(), address, now.Unix())
 	return err
 }
 

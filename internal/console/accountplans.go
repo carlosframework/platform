@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -102,9 +103,16 @@ func scanAccountPlan(sc interface{ Scan(...any) error }) (*AccountPlanRow, error
 	return &r, nil
 }
 
-// AccountPlan is the account's plan row, or nil when it has none.
+// AccountPlan is the account's plan row, or nil when it has none. It is
+// AccountPlanContext for callers with no request to follow.
 func (s *Store) AccountPlan(accountID int64) (*AccountPlanRow, error) {
-	r, err := scanAccountPlan(s.db.QueryRow(`SELECT `+accountPlanColumns+`
+	return s.AccountPlanContext(context.Background(), accountID)
+}
+
+// AccountPlanContext is AccountPlan under the caller's context: the plan
+// banner on every account page reads it.
+func (s *Store) AccountPlanContext(ctx context.Context, accountID int64) (*AccountPlanRow, error) {
+	r, err := scanAccountPlan(s.db.QueryRowContext(ctx, `SELECT `+accountPlanColumns+`
  FROM account_plans p JOIN accounts a ON a.id = p.account_id WHERE p.account_id = ?`, accountID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil

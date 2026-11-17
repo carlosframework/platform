@@ -50,9 +50,15 @@ func scanAppLife(sc interface{ Scan(...any) error }) (AppLife, error) {
 	return l, err
 }
 
-// AppLife reads one row's lifecycle. (nil, nil) when there is no row.
+// AppLife reads one row's lifecycle. (nil, nil) when there is no row. It is
+// AppLifeContext for callers with no request to follow.
 func (s *Store) AppLife(accountID int64, app string) (*AppLife, error) {
-	l, err := scanAppLife(s.db.QueryRow(`SELECT `+appLifeCols+` FROM apps WHERE account_id = ? AND app = ?`, accountID, app))
+	return s.AppLifeContext(context.Background(), accountID, app)
+}
+
+// AppLifeContext is AppLife under the caller's context.
+func (s *Store) AppLifeContext(ctx context.Context, accountID int64, app string) (*AppLife, error) {
+	l, err := scanAppLife(s.db.QueryRowContext(ctx, `SELECT `+appLifeCols+` FROM apps WHERE account_id = ? AND app = ?`, accountID, app))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -62,8 +68,8 @@ func (s *Store) AppLife(accountID int64, app string) (*AppLife, error) {
 	return &l, nil
 }
 
-func (s *Store) appLives(query string, args ...any) ([]AppLife, error) {
-	rows, err := s.db.Query(query, args...)
+func (s *Store) appLives(ctx context.Context, query string, args ...any) ([]AppLife, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -81,8 +87,8 @@ func (s *Store) appLives(query string, args ...any) ([]AppLife, error) {
 
 // AppLivesIn is every row in the account, trashed included, by name: the
 // input to GET /api/cli/apps/{account}/list (spec §7).
-func (s *Store) AppLivesIn(accountID int64) ([]AppLife, error) {
-	return s.appLives(`SELECT `+appLifeCols+` FROM apps WHERE account_id = ? ORDER BY app`, accountID)
+func (s *Store) AppLivesIn(ctx context.Context, accountID int64) ([]AppLife, error) {
+	return s.appLives(ctx, `SELECT `+appLifeCols+` FROM apps WHERE account_id = ? ORDER BY app`, accountID)
 }
 
 // liveTemporaryWhere is the cap's definition of a live temporary app (spec
@@ -92,7 +98,8 @@ const liveTemporaryWhere = `expires_at > 0 AND (deleted_at = 0 OR restoring = 1)
 // LiveTemporaryApps lists the rows the cap counts, soonest expiry first, so
 // the refusal can say what each one is and when it goes.
 func (s *Store) LiveTemporaryApps(accountID int64) ([]AppLife, error) {
-	return s.appLives(`SELECT `+appLifeCols+` FROM apps WHERE account_id = ? AND `+liveTemporaryWhere+` ORDER BY expires_at, app`, accountID)
+	// Its one caller, temporaryCapCheck, carries no context yet.
+	return s.appLives(context.Background(), `SELECT `+appLifeCols+` FROM apps WHERE account_id = ? AND `+liveTemporaryWhere+` ORDER BY expires_at, app`, accountID)
 }
 
 // CreateTemporaryAppIn is CreateTemporaryAppInRegion at the home, the way

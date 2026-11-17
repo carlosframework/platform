@@ -178,7 +178,7 @@ func (s *Server) sourceAdmission(next http.HandlerFunc, cli bool) http.HandlerFu
 			// gets the same 404 as a stranger, before any storage read. A
 			// link credential is no credential here: it falls through to
 			// the gate's 401, exactly as no bearer does.
-			p, ok := s.store.CLIPrincipal(bearer(r), time.Now())
+			p, ok := s.store.CLIPrincipalContext(r.Context(), bearer(r), time.Now())
 			if ok && p.Kind == PrincipalService {
 				http.NotFound(w, r)
 				return
@@ -284,8 +284,8 @@ func (s *Server) serveAppSource(w http.ResponseWriter, r *http.Request, actor st
 	_, _ = w.Write(b)
 }
 
-func (s *Store) hasClaimedSource(accountID int64, app string) (bool, error) {
+func (s *Store) hasClaimedSource(ctx context.Context, accountID int64, app string) (bool, error) {
 	var exists bool
-	err := s.db.QueryRow(`SELECT claimed_source!='' FROM apps WHERE account_id=? AND app=?`, accountID, app).Scan(&exists)
+	err := s.db.QueryRowContext(ctx, `SELECT claimed_source!='' FROM apps WHERE account_id=? AND app=?`, accountID, app).Scan(&exists)
 	return exists, err
 }

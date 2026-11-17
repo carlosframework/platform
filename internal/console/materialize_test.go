@@ -2,6 +2,7 @@ package console
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"log"
 	"os"
@@ -410,7 +411,7 @@ func TestMaterializeReapsTombstonedAccounts(t *testing.T) {
 	if _, err := st.CreateAppIn(id, "blog", "paul@keymail.dev", now); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SetLastAccount("paul@keymail.dev", id); err != nil {
+	if err := st.SetLastAccount(context.Background(), "paul@keymail.dev", id); err != nil {
 		t.Fatal(err)
 	}
 
@@ -435,10 +436,10 @@ func TestMaterializeReapsTombstonedAccounts(t *testing.T) {
 	if apps, _ := st.AppsIn(id); len(apps) != 0 {
 		t.Errorf("AppsIn = %v, want none", apps)
 	}
-	if trashed, _ := st.TrashedAppsIn(id); len(trashed) != 0 {
+	if trashed, _ := st.TrashedAppsIn(context.Background(), id); len(trashed) != 0 {
 		t.Errorf("TrashedAppsIn = %+v, want none — the app rows are reaped with the account", trashed)
 	}
-	if last, err := st.LastAccount("paul@keymail.dev"); err != nil || last != 0 {
+	if last, err := st.LastAccount(context.Background(), "paul@keymail.dev"); err != nil || last != 0 {
 		t.Errorf("LastAccount = %d %v, want 0 — the MRU must not land anyone in a reaped account", last, err)
 	}
 	// Stable: a second pass finds a marked row and a tombstoned manifest agreeing.
@@ -606,7 +607,7 @@ func TestMaterializeAppsConverges(t *testing.T) {
 	// The cooloff clock comes from the MARKER, not from this pass: the bucket
 	// records when the app was trashed, and a console catching up days later
 	// must not restart the 30 days.
-	trashedRows, err := st.TrashedAppsIn(id)
+	trashedRows, err := st.TrashedAppsIn(context.Background(), id)
 	if err != nil {
 		t.Fatal(err)
 	}

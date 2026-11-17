@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -180,8 +181,8 @@ func (s *Server) registryRoutes() ([]registry.Route, bool) {
 // store's columns and a route fleet the caller already folded from rows it
 // listed (routeFleet, with routesOK false when that listing failed). An
 // unread fact is unknown: never the home by default.
-func (s *Server) regionFactsFor(acct *Account, app, routeFleet string, routesOK bool) appRegionFacts {
-	stored, haPool, err := s.store.appPlacementRow(acct.ID, app)
+func (s *Server) regionFactsFor(ctx context.Context, acct *Account, app, routeFleet string, routesOK bool) appRegionFacts {
+	stored, haPool, err := s.store.appPlacementRow(ctx, acct.ID, app)
 	if err != nil {
 		log.Printf("console: region labels %s/%s: placement: %v", acct.Sqid, app, err)
 		return appRegionFacts{}
@@ -198,7 +199,7 @@ func (s *Server) regionFactsFor(acct *Account, app, routeFleet string, routesOK 
 	if name, ok := registry.FleetPlacement(placed); ok {
 		return appRegionFacts{Known: true, Fleet: name, Label: regionlabel.ForCode(placed, s.regionHome(), s.regionNames())}
 	}
-	region, source, err := s.appRegion(acct.ID, app)
+	region, source, err := s.appRegion(ctx, acct.ID, app)
 	if err != nil {
 		log.Printf("console: region labels %s/%s: region: %v", acct.Sqid, app, err)
 		return appRegionFacts{}

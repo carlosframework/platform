@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -762,7 +763,7 @@ func signedOut(t *testing.T, fx *consoleFixture, c *http.Client) bool {
 	if raw == "" {
 		return true
 	}
-	_, ok := fx.st.SessionAddress(raw, time.Now())
+	_, ok := fx.st.SessionAddress(context.Background(), raw, time.Now())
 	return !ok
 }
 

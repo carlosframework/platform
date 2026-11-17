@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"reflect"
 	"testing"
 	"time"
@@ -15,7 +16,7 @@ func TestGettingStartedMarksRoundTrip(t *testing.T) {
 	if err := st.SetGettingStartedMark(1, "a@example.com", gsHidden, now); err != nil {
 		t.Fatal(err)
 	}
-	got, err := st.GettingStartedMarks(1, "a@example.com")
+	got, err := st.GettingStartedMarks(context.Background(), 1, "a@example.com")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +35,7 @@ func TestGettingStartedDoneReplacesSkip(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		got, err := st.GettingStartedMarks(1, addr)
+		got, err := st.GettingStartedMarks(context.Background(), 1, addr)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -52,7 +53,7 @@ func TestGettingStartedReset(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if ok, err := st.CompleteGettingStarted(1, "a@example.com", now); err != nil || !ok {
+	if ok, err := st.CompleteGettingStarted(context.Background(), 1, "a@example.com", now); err != nil || !ok {
 		t.Fatalf("complete: %v %v", ok, err)
 	}
 	if err := st.SetGettingStartedMark(1, "b@example.com", gsHidden, now); err != nil {
@@ -61,11 +62,11 @@ func TestGettingStartedReset(t *testing.T) {
 	if err := st.ResetGettingStarted(1, "a@example.com"); err != nil {
 		t.Fatal(err)
 	}
-	got, err := st.GettingStartedMarks(1, "a@example.com")
+	got, err := st.GettingStartedMarks(context.Background(), 1, "a@example.com")
 	if err != nil || len(got) != 0 {
 		t.Fatalf("after reset: %v %v", got, err)
 	}
-	if other, _ := st.GettingStartedMarks(1, "b@example.com"); !other[gsHidden] {
+	if other, _ := st.GettingStartedMarks(context.Background(), 1, "b@example.com"); !other[gsHidden] {
 		t.Fatal("reset touched another person")
 	}
 }
@@ -75,10 +76,10 @@ func TestGettingStartedMarksPerAccount(t *testing.T) {
 	if err := st.SetGettingStartedMark(1, "a@example.com", gsHidden, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := st.GettingStartedMarks(2, "a@example.com"); len(got) != 0 {
+	if got, _ := st.GettingStartedMarks(context.Background(), 2, "a@example.com"); len(got) != 0 {
 		t.Fatalf("leaked to account 2: %v", got)
 	}
-	if got, _ := st.GettingStartedMarks(1, "b@example.com"); len(got) != 0 {
+	if got, _ := st.GettingStartedMarks(context.Background(), 1, "b@example.com"); len(got) != 0 {
 		t.Fatalf("leaked to another address: %v", got)
 	}
 }
@@ -96,7 +97,7 @@ func TestGettingStartedCleanup(t *testing.T) {
 	if err := st.RemoveMember(id, "member@example.com"); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := st.GettingStartedMarks(id, "member@example.com"); err != nil || len(got) != 0 {
+	if got, err := st.GettingStartedMarks(context.Background(), id, "member@example.com"); err != nil || len(got) != 0 {
 		t.Fatalf("after RemoveMember: %v %v", got, err)
 	}
 	for _, reap := range []bool{false, true} {
@@ -114,7 +115,7 @@ func TestGettingStartedCleanup(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, err := st.GettingStartedMarks(id, "member@example.com"); err != nil || len(got) != 0 {
+		if got, err := st.GettingStartedMarks(context.Background(), id, "member@example.com"); err != nil || len(got) != 0 {
 			t.Fatalf("reap=%v: %v %v", reap, got, err)
 		}
 	}
@@ -128,11 +129,11 @@ func TestGettingStartedCompleteConditional(t *testing.T) {
 	const addr = "a@example.com"
 	complete := func(want bool) {
 		t.Helper()
-		ok, err := st.CompleteGettingStarted(1, addr, now)
+		ok, err := st.CompleteGettingStarted(context.Background(), 1, addr, now)
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, _ := st.GettingStartedMarks(1, addr)
+		got, _ := st.GettingStartedMarks(context.Background(), 1, addr)
 		if ok != want || got[gsCompleted] != want {
 			t.Fatalf("complete = %v, stored %v, want %v (marks %v)", ok, got[gsCompleted], want, got)
 		}
@@ -162,7 +163,7 @@ func TestGettingStartedCompleteConditional(t *testing.T) {
 	if err := st.SetGettingStartedMark(1, addr, gsCompleted, now); err == nil {
 		t.Fatal("SetGettingStartedMark wrote completed unconditionally")
 	}
-	if got, _ := st.GettingStartedMarks(1, addr); got[gsCompleted] {
+	if got, _ := st.GettingStartedMarks(context.Background(), 1, addr); got[gsCompleted] {
 		t.Fatal("refused completed was stored")
 	}
 }

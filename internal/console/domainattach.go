@@ -134,7 +134,7 @@ func (s *Server) attachDomainAs(ctx context.Context, view *namespaceView, acct *
 	// Every attach, whichever door or pass asks (a purchase's completion
 	// names its app from the stored purchase): a linked app takes no custom
 	// domain (LD-C12).
-	if ref := s.linkedRefusalFor(acct, app, linkedRefuseDomains); ref != nil {
+	if ref := s.linkedRefusalFor(ctx, acct, app, linkedRefuseDomains); ref != nil {
 		return attachResult{}, ref
 	}
 	if msg, status := s.temporaryRefusal(acct, app, "attach a domain to it"); msg != "" {

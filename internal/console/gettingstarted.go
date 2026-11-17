@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"log"
 	"reflect"
 	"strings"
@@ -142,15 +143,15 @@ func buildGettingStarted(marks map[gsMark]bool, connected, anyLive bool, role st
 // not the filtered lists. Only console-database reads: no bucket call. A
 // failed read never fails the page: unread tokens leave step 1 open,
 // unread marks show no card and no Show link.
-func (s *Server) fillGettingStarted(p *page, acct *Account, addr, role string, live map[string]bool) {
+func (s *Server) fillGettingStarted(ctx context.Context, p *page, acct *Account, addr, role string, live map[string]bool) {
 	now := time.Now()
 	connected := false
-	if tokens, err := s.store.CLITokens(addr); err != nil {
+	if tokens, err := s.store.CLITokensContext(ctx, addr); err != nil {
 		log.Printf("console: getting started tokens %s: %v", acct.Sqid, err)
 	} else {
 		connected = personConnected(tokens, now)
 	}
-	marks, err := s.store.GettingStartedMarks(acct.ID, addr)
+	marks, err := s.store.GettingStartedMarks(ctx, acct.ID, addr)
 	if err != nil {
 		log.Printf("console: getting started marks %s: %v", acct.Sqid, err)
 		return
@@ -167,7 +168,7 @@ func (s *Server) fillGettingStarted(p *page, acct *Account, addr, role string, l
 		// Conditional on the manual steps' marks still being there: a Show
 		// pressed since the read above wins (CompleteGettingStarted). Either
 		// way this response offers Show; the next one reads the live state.
-		if _, err := s.store.CompleteGettingStarted(acct.ID, addr, now); err != nil {
+		if _, err := s.store.CompleteGettingStarted(ctx, acct.ID, addr, now); err != nil {
 			log.Printf("console: getting started completed %s: %v", acct.Sqid, err)
 		}
 		p.ShowGettingStarted = true

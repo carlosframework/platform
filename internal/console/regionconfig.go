@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"log"
 
 	"github.com/carlosframework/platform/internal/appconfig"
@@ -28,13 +29,13 @@ func (s *Server) expectedSecretsFP() string {
 	return fp
 }
 
-// appRegion reads the app's stored region through the test seam when one
-// is set.
-func (s *Server) appRegion(accountID int64, app string) (string, string, error) {
+// appRegion reads the app's stored region, under ctx, through the test seam
+// when one is set.
+func (s *Server) appRegion(ctx context.Context, accountID int64, app string) (string, string, error) {
 	if s.appRegionOf != nil {
 		return s.appRegionOf(accountID, app)
 	}
-	return s.store.AppRegion(accountID, app)
+	return s.store.AppRegionContext(ctx, accountID, app)
 }
 
 // logRegionConfig names, once at startup, each configuration that leaves

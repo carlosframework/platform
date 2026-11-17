@@ -56,10 +56,10 @@ type PendingChangeView struct {
 // pipe is the app's pipeline, read ONCE by the caller for the whole listing
 // (nil is fine — a legacy app, or a read that failed: the tally then degrades
 // to the stored quorum, which is exactly what it was before this existed).
-func (s *Server) pendingChangeViews(pcs []PendingChange, pipe *release.Pipeline) []PendingChangeView {
+func (s *Server) pendingChangeViews(ctx context.Context, pcs []PendingChange, pipe *release.Pipeline) []PendingChangeView {
 	out := make([]PendingChangeView, len(pcs))
 	for i, pc := range pcs {
-		confirmed, needed := s.pendingTally(pc, pipe)
+		confirmed, needed := s.pendingTally(ctx, pc, pipe)
 		out[i] = PendingChangeView{
 			ID: pc.ID, Kind: pc.Kind, Summary: pendingSummary(pc),
 			Confirmed: confirmed, Needed: needed,

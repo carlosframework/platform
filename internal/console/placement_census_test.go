@@ -55,7 +55,7 @@ func TestEffectivePlacementIsTheOnlyRouteFallback(t *testing.T) {
 		},
 		"appPlacementRow": {
 			"store.go:AppPlacement":                "hands both columns to effectivePlacement (no fold)",
-			"fleets.go:appPlacement":               "hands both columns to effectivePlacement",
+			"fleets.go:appPlacementContext":        "hands both columns to effectivePlacement (appPlacement is its wrapper)",
 			"fleetsecretskey.go:fleetPlacedAppsIn": "hands both columns to effectivePlacement",
 			"regionfacts.go:regionFactsFor":        "hands both columns to effectivePlacement",
 		},

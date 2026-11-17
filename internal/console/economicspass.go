@@ -200,7 +200,7 @@ func (s *Server) censusRecords(ctx context.Context) ([]censusTenancy, error) {
 		if err != nil {
 			return nil, err
 		}
-		gone, err := s.store.TrashedAppsIn(a.ID)
+		gone, err := s.store.TrashedAppsIn(ctx, a.ID)
 		if err != nil {
 			return nil, err
 		}

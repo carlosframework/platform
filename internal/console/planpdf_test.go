@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -145,7 +146,7 @@ func TestPDFCapBanner(t *testing.T) {
 	if err := fx.st.PutCapState(st); err != nil {
 		t.Fatal(err)
 	}
-	lines, _ := fx.srv.planBanner(acct, RoleOwner, now)
+	lines, _ := fx.srv.planBanner(context.Background(), acct, RoleOwner, now)
 	if len(lines) != 1 || lines[0] != pdfCeilingBanner {
 		t.Fatalf("banner = %q", lines)
 	}
@@ -153,11 +154,11 @@ func TestPDFCapBanner(t *testing.T) {
 		t.Fatalf("usage = %q", got)
 	}
 	next := time.Date(now.Year(), now.Month()+1, 1, 0, 0, 0, 0, time.UTC)
-	if lines, _ := fx.srv.planBanner(acct, RoleOwner, next); len(lines) != 0 {
+	if lines, _ := fx.srv.planBanner(context.Background(), acct, RoleOwner, next); len(lines) != 0 {
 		t.Fatalf("stale banner = %q", lines)
 	}
 	fx.srv.cfg.PlanCatalog = pdfPlanCatalog(t, 200)
-	lines, _ = fx.srv.planBanner(acct, RoleOwner, now)
+	lines, _ = fx.srv.planBanner(context.Background(), acct, RoleOwner, now)
 	if strings.Contains(strings.Join(lines, " "), pdfCeilingBanner) {
 		t.Fatalf("larger plan still refuses: %q", lines)
 	}
@@ -208,7 +209,7 @@ func TestPDFCapNotices(t *testing.T) {
 				date := time.Date(now.Year(), now.Month()+1, 1, 0, 0, 0, 0, time.UTC).Format("2 January 2006")
 				banner, cli = fmt.Sprintf(banner, date), fmt.Sprintf(cli, date)
 			}
-			lines, _ := fx.srv.planBanner(acct, RoleOwner, now)
+			lines, _ := fx.srv.planBanner(context.Background(), acct, RoleOwner, now)
 			if len(lines) != 1 || lines[0] != banner {
 				t.Errorf("banner = %q, want %q", lines, banner)
 			}

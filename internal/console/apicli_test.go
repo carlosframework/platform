@@ -2190,7 +2190,7 @@ func TestAPITrashAndRestoreApp(t *testing.T) {
 	// One clock, and it is the MARKER's: the auto-purge pass measures the 30
 	// days from there, so a row stamped with anything else would give the
 	// Trash page a "days remaining" nothing honours.
-	trashed, err := fx.st.TrashedAppsIn(OpsAccountID)
+	trashed, err := fx.st.TrashedAppsIn(context.Background(), OpsAccountID)
 	if err != nil || len(trashed) != 1 || trashed[0].App != "titogo" {
 		t.Fatalf("TrashedAppsIn = %+v %v, want exactly titogo", trashed, err)
 	}
@@ -2357,7 +2357,7 @@ func TestAPITrashUnconfirmedWindowIsRefused(t *testing.T) {
 	if want := old.Add(release.TrashCooloff); until.Sub(want) > time.Minute || want.Sub(until) > time.Minute {
 		t.Fatalf("restorable_until = %s, want the ORIGINAL marker's window ~%s", until, want)
 	}
-	trashed, err := fx.st.TrashedAppsIn(OpsAccountID)
+	trashed, err := fx.st.TrashedAppsIn(context.Background(), OpsAccountID)
 	if err != nil || len(trashed) != 1 {
 		t.Fatalf("TrashedAppsIn = %+v %v, want exactly titogo", trashed, err)
 	}

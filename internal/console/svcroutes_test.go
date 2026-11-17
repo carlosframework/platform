@@ -1525,7 +1525,7 @@ func TestAuthCLIFamilyResolvesOnlyPersons(t *testing.T) {
 		}
 		assertNoLinkResolver(t, src, d.pattern, fd.Body, map[string]bool{})
 	}
-	if lr := src.funcs["linkRoute"]; lr == nil || !callsSelector(lr.Body, "CLIPrincipal") {
+	if lr := src.funcs["linkRoute"]; lr == nil || !callsSelector(lr.Body, "CLIPrincipal") && !callsSelector(lr.Body, "CLIPrincipalContext") {
 		t.Error("linkRoute does not resolve the bearer through CLIPrincipal")
 	}
 
@@ -1557,7 +1557,8 @@ func assertResolvesOnlyPersons(t *testing.T, src *cliSource, what string, fd *as
 
 // assertBodyResolvesOnlyPersons fails if a handler outside /api/cli/ resolves
 // a bearer by any route other than cliUser. CLIPrincipal answers for a
-// SERVICE credential and CLITokenAddress is the raw resolver cliUser wraps;
+// SERVICE credential and CLITokenAddress is the raw resolver cliUser wraps
+// (each with its ...Context form, which is the same resolver);
 // a handler over here calling either one has stopped being person-only, and
 // that is precisely the drift this catches. It matches identifiers, not
 // only selectors: principalFrom is a package function, so a call of it is
@@ -1573,7 +1574,7 @@ func assertBodyResolvesOnlyPersons(t *testing.T, src *cliSource, what string, bo
 			return true
 		}
 		switch id.Name {
-		case "CLIPrincipal", "CLITokenAddress", "principalFrom":
+		case "CLIPrincipal", "CLIPrincipalContext", "CLITokenAddress", "CLITokenAddressContext", "principalFrom":
 			t.Errorf("%s: resolves a bearer through %s at %s — the /auth/cli/ family must go through cliUser, which answers only for a person",
 				what, id.Name, src.fset.Position(id.Pos()))
 		}
@@ -1583,7 +1584,8 @@ func assertBodyResolvesOnlyPersons(t *testing.T, src *cliSource, what string, bo
 
 // assertNoLinkResolver fails if body, or a (*Server) method or package
 // function it calls (transitively, within the package), resolves a bearer:
-// CLIPrincipal, CLITokenAddress, cliUser or bearer, or reads the CLI gate's
+// CLIPrincipal, CLITokenAddress (or either's ...Context form), cliUser or
+// bearer, or reads the CLI gate's
 // principal (principalFrom). seen stops the descent at a function already
 // read.
 func assertNoLinkResolver(t *testing.T, src *cliSource, what string, body *ast.BlockStmt, seen map[string]bool) {
@@ -1602,7 +1604,7 @@ func assertNoLinkResolver(t *testing.T, src *cliSource, what string, body *ast.B
 			return true
 		}
 		switch name {
-		case "CLIPrincipal", "CLITokenAddress", "cliUser", "bearer", "principalFrom":
+		case "CLIPrincipal", "CLIPrincipalContext", "CLITokenAddress", "CLITokenAddressContext", "cliUser", "bearer", "principalFrom":
 			t.Errorf("%s: resolves a bearer through %s at %s; a link door reads linkRoute's principal (linkPrincipalFrom)",
 				what, name, src.fset.Position(n.Pos()))
 		case "linkRoute":

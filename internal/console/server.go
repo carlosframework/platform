@@ -2446,10 +2446,9 @@ type page struct {
 	BillingPickQuery string
 	// BillingNav shows the account nav's billing link: billing is on.
 	BillingNav bool
-	// planSeen are the over rows behind PlanNotices when the viewer owns
+	// planNotice is the over rows behind PlanNotices when the viewer owns
 	// the account; render records them as notice once the page is written.
-	planSeen   []capState
-	planAcctID int64
+	planNotice bannerNotice
 	FlashErr   string // one-shot error notice
 
 	Apps []appRow // account home
@@ -2904,7 +2903,7 @@ func (s *Server) render(w http.ResponseWriter, status int, name string, p page) 
 	if s.writeTemplate(w, status, name, p) != nil {
 		return
 	}
-	s.recordBannerNotice(p.planAcctID, p.planSeen, time.Now()) // plans 4a: the banner was served
+	s.recordBannerNotice(p.planNotice, time.Now()) // plans 4a: the banner was served
 }
 
 // templateBufs holds the buffers writeTemplate renders into. One grown past
@@ -2975,12 +2974,12 @@ func (s *Server) session(r *http.Request) (address, rawToken string, ok bool) {
 	}
 	end := perf.Span(r, "db")
 	now := time.Now()
-	addr, ok := s.store.SessionAddress(c.Value, now)
+	addr, ok := s.store.SessionAddress(r.Context(), c.Value, now)
 	end()
 	if !ok {
 		return "", "", false
 	}
-	s.noteSeen(addr, now)
+	s.noteSeen(r.Context(), addr, now)
 	return addr, c.Value, true
 }
 
@@ -3060,7 +3059,7 @@ func (s *Server) redirectToCurrentAccount(w http.ResponseWriter, r *http.Request
 		return
 	}
 	seg := sqid
-	if accts, err := s.store.AccountsFor(addr); err == nil {
+	if accts, err := s.store.AccountsForContext(r.Context(), addr); err == nil {
 		for i := range accts {
 			if accts[i].Sqid == sqid {
 				seg = preferredSeg(accts, &accts[i])
@@ -3080,8 +3079,11 @@ func (s *Server) redirectToCurrentAccount(w http.ResponseWriter, r *http.Request
 // minting) give one personal account, not two. It runs detached from the
 // request's cancellation, bounded by landingMintTimeout: a browser that gives
 // up mid-mint must not leave a manifest in the bucket with no console row.
+// The membership reads that decide whether to mint are detached too:
+// a landing whose request is already gone still finds or mints the account,
+// so the next sign-in lands on it rather than on a half-made one.
 func (s *Server) currentAccount(ctx context.Context, addr string) (string, error) {
-	a, err := s.memberAccount(addr)
+	a, err := s.memberAccount(context.WithoutCancel(ctx), addr)
 	if err != nil {
 		return "", err
 	}
@@ -3091,7 +3093,7 @@ func (s *Server) currentAccount(ctx context.Context, addr string) (string, error
 	mu := s.landingLock(addr)
 	mu.Lock()
 	defer mu.Unlock()
-	if a, err := s.memberAccount(addr); err != nil {
+	if a, err := s.memberAccount(context.WithoutCancel(ctx), addr); err != nil {
 		return "", err
 	} else if a != nil {
 		return a.Sqid, nil
@@ -3114,14 +3116,14 @@ const landingMintTimeout = 30 * time.Second
 // by creation order, else nil. Split out because pages that merely want the
 // header's account context — /accounts/new — must not create an account as a
 // side effect of being looked at. Only landing mints.
-func (s *Server) memberAccount(addr string) (*Account, error) {
-	if id, err := s.store.LastAccount(addr); err != nil {
+func (s *Server) memberAccount(ctx context.Context, addr string) (*Account, error) {
+	if id, err := s.store.LastAccount(ctx, addr); err != nil {
 		return nil, err
 	} else if id != 0 {
-		if role, err := s.store.Role(id, addr); err != nil {
+		if role, err := s.store.RoleContext(ctx, id, addr); err != nil {
 			return nil, err
 		} else if role != "" {
-			a, err := s.store.AccountByID(id)
+			a, err := s.store.AccountByIDContext(ctx, id)
 			if err != nil {
 				return nil, err
 			}
@@ -3131,7 +3133,7 @@ func (s *Server) memberAccount(addr string) (*Account, error) {
 			}
 		}
 	}
-	accts, err := s.store.AccountsFor(addr)
+	accts, err := s.store.AccountsForContext(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
@@ -3180,7 +3182,7 @@ func (s *Server) mintAccount(ctx context.Context, name, ownerAddr string) (*Acco
 			"locally: %v — accounts/%s/account.json is stranded with no owner", sqid, id, name, err, sqid)
 		return nil, err
 	}
-	if err := s.store.SetLastAccount(ownerAddr, id); err != nil {
+	if err := s.store.SetLastAccount(ctx, ownerAddr, id); err != nil {
 		log.Printf("console: set last account for %s: %v", ownerAddr, err)
 	}
 	acct := &Account{ID: id, Sqid: sqid, Name: name, Role: RoleOwner, CreatedAt: now}
@@ -3208,7 +3210,7 @@ func (s *Server) account(w http.ResponseWriter, r *http.Request) (addr, raw stri
 		return "", "", nil, "", false
 	}
 	end := perf.Span(r, "db")
-	accts, err := s.store.AccountsFor(addr)
+	accts, err := s.store.AccountsForContext(r.Context(), addr)
 	end()
 	if err != nil {
 		log.Printf("console: account lookup: %v", err)
@@ -3294,7 +3296,7 @@ func (s *Server) handleNewAccountForm(w http.ResponseWriter, r *http.Request) {
 	}
 	p := page{Title: "New account", Address: addr, CSRF: csrfToken(raw), MobileParent: &navLink{Label: "Accounts", Href: "/accounts#nav-new"}}
 	p.Flash, p.FlashErr = s.takeFlash(w, r)
-	if accts, err := s.store.AccountsFor(addr); err != nil {
+	if accts, err := s.store.AccountsForContext(r.Context(), addr); err != nil {
 		log.Printf("console: switcher: %v", err)
 	} else {
 		p.Accounts = accts
@@ -3305,7 +3307,7 @@ func (s *Server) handleNewAccountForm(w http.ResponseWriter, r *http.Request) {
 	// The header chrome wants an account to name in the switcher's trigger.
 	// memberAccount, not currentAccount: looking at this page must never mint.
 	// A user with no memberships at all simply gets the wordmark header.
-	if a, err := s.memberAccount(addr); err != nil {
+	if a, err := s.memberAccount(r.Context(), addr); err != nil {
 		log.Printf("console: new-account chrome: %v", err)
 	} else if a != nil {
 		p.Account = a
@@ -3665,7 +3667,7 @@ func (s *Server) handleAcceptInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	accountID := a.ID
-	if err := s.store.SetLastAccount(addr, accountID); err != nil {
+	if err := s.store.SetLastAccount(r.Context(), addr, accountID); err != nil {
 		log.Printf("console: set last account: %v", err)
 	}
 	s.auditInviteAccepted(a, addr)
@@ -4102,7 +4104,7 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 		p.Welcome = true
 		s.clearCookie(w, welcomeCookie)
 	}
-	apps, err := s.store.AppsIn(acct.ID)
+	apps, err := s.store.AppsInContext(r.Context(), acct.ID)
 	if err != nil {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read your apps. Please try again.")
 		return
@@ -4118,14 +4120,14 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 		}
 		// Linked apps are labelled by their home. Best-effort: a failed read
 		// costs the label, never the page.
-		homes, err := s.store.linkedAppHomes(acct.ID)
+		homes, err := s.store.linkedAppHomes(r.Context(), acct.ID)
 		if err != nil {
 			log.Printf("console: app list %s: linked apps: %v", acct.Sqid, err)
 		}
 		for _, v := range views {
 			row := summarize(v, acct.Sqid)
 			// Assemble listed the registry: its rows give the legacy fleet.
-			row.Region = s.regionFactsFor(acct, v.App, v.routeFleet, true)
+			row.Region = s.regionFactsFor(r.Context(), acct, v.App, v.routeFleet, true)
 			row.Elsewhere = elsewhereCounts(v.Routes, acct.Sqid, row.Region)
 			if home, ok := homes[v.App]; ok {
 				row.ServedFrom = linkCopy(copyLD31, "home", home)
@@ -4137,7 +4139,7 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		// The viewer's stars, the expiries and the q filter (applist.go).
-		if err := s.fillAppLists(&p, acct, addr, r.URL.Query().Get("q")); err != nil {
+		if err := s.fillAppLists(r.Context(), &p, acct, addr, r.URL.Query().Get("q")); err != nil {
 			log.Printf("console: app list %s: %v", acct.Sqid, err)
 			s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read your apps. Please try again.")
 			return
@@ -4145,12 +4147,12 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 	}
 	// The Trash link, and only when there is something in it. Best-effort: a
 	// failed count costs a link, never the page.
-	if trashed, err := s.store.TrashedAppsIn(acct.ID); err != nil {
+	if trashed, err := s.store.TrashedAppsIn(r.Context(), acct.ID); err != nil {
 		log.Printf("console: trashed apps: %v", err)
 	} else {
 		p.TrashN = len(trashed)
 	}
-	s.fillGettingStarted(&p, acct, addr, role, live)
+	s.fillGettingStarted(r.Context(), &p, acct, addr, role, live)
 	s.render(w, http.StatusOK, "apps", p)
 }
 
@@ -4231,7 +4233,7 @@ func (s *Server) handleAccountSettings(w http.ResponseWriter, r *http.Request) {
 // the MRU, so signing in lands you back on the account you were last in.
 func (s *Server) accountPage(w http.ResponseWriter, r *http.Request, addr, raw string, acct *Account, role string) page {
 	end := perf.Span(r, "db")
-	if err := s.store.SetLastAccount(addr, acct.ID); err != nil {
+	if err := s.store.SetLastAccount(r.Context(), addr, acct.ID); err != nil {
 		log.Printf("console: set last account: %v", err)
 	}
 	end()
@@ -4243,7 +4245,7 @@ func (s *Server) accountPage(w http.ResponseWriter, r *http.Request, addr, raw s
 	}
 	p.Flash, p.FlashErr = s.takeFlash(w, r)
 	end = perf.Span(r, "db")
-	accts, err := s.store.AccountsFor(addr)
+	accts, err := s.store.AccountsForContext(r.Context(), addr)
 	end()
 	if err != nil {
 		log.Printf("console: switcher: %v", err)
@@ -4261,9 +4263,9 @@ func (s *Server) accountPage(w http.ResponseWriter, r *http.Request, addr, raw s
 		p.Accounts[i].Seg = preferredSeg(p.Accounts, &p.Accounts[i])
 	}
 	p.Nav = "/a/" + url.PathEscape(preferredSeg(p.Accounts, acct))
-	p.PlanNotices, p.planSeen = s.planBanner(acct, role, time.Now())
-	p.planAcctID = acct.ID
-	if role == RoleOwner && s.planKeepOffered(acct) {
+	p.PlanNotices, p.planNotice.seen = s.planBanner(r.Context(), acct, role, time.Now())
+	p.planNotice.ctx, p.planNotice.accountID = r.Context(), acct.ID
+	if role == RoleOwner && s.planKeepOffered(r.Context(), acct) {
 		p.PlanKeepURL = "/a/" + url.PathEscape(acct.Sqid) + "/plan/keep"
 		p.PlanKeepLink = planKeepCopy["keep.link"]
 	}
@@ -4281,7 +4283,7 @@ func (s *Server) accountApp(w http.ResponseWriter, r *http.Request) (addr, raw s
 	}
 	app = r.PathValue("app")
 	end := perf.Span(r, "db")
-	has, err := s.store.HasAppIn(acct.ID, app)
+	has, err := s.store.HasAppInContext(r.Context(), acct.ID, app)
 	end()
 	if err != nil {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read your apps. Please try again.")
@@ -4298,7 +4300,7 @@ func (s *Server) accountApp(w http.ResponseWriter, r *http.Request) (addr, raw s
 		return "", "", nil, "", "", false
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		if ref := s.demoMutationRefusal(acct, app); ref != nil {
+		if ref := s.demoMutationRefusal(r.Context(), acct, app); ref != nil {
 			s.renderMessage(w, r, ref.Status, "Demo", ref.Msg)
 			return "", "", nil, "", "", false
 		}
@@ -4345,24 +4347,24 @@ func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (pa
 	p := s.accountPage(w, r, addr, raw, acct, role)
 	p.Title = app
 	p.AppName = app
-	p.LinkedApp = s.linkedAppPage(acct, app)
+	p.LinkedApp = s.linkedAppPage(r.Context(), acct, app)
 	if role == RoleOwner || role == RoleMember {
-		p.HasClaimedSource, _ = s.store.hasClaimedSource(acct.ID, app)
+		p.HasClaimedSource, _ = s.store.hasClaimedSource(r.Context(), acct.ID, app)
 	}
 	p.ActiveTab = tab
 	p.ActiveNav = "apps"
 	p.Detail = &views[0]
-	p.StoredRegion = s.regionFactsFor(acct, app, views[0].routeFleet, true)
+	p.StoredRegion = s.regionFactsFor(r.Context(), acct, app, views[0].routeFleet, true)
 	p.StoredElsewhere = elsewhereCounts(views[0].Routes, acct.Sqid, p.StoredRegion)
 	end := perf.Span(r, "db")
-	life, err := s.store.AppLife(acct.ID, app)
+	life, err := s.store.AppLifeContext(r.Context(), acct.ID, app)
 	end()
 	if err != nil {
 		log.Printf("console: app lifecycle %s/%s: %v", acct.Sqid, app, err)
 	} else if life != nil && life.Temporary() {
 		p.ExpiresAt = time.Unix(life.ExpiresAt, 0).UTC()
 	}
-	if review, all, err := s.appAccountReview(addr, acct, app); err != nil {
+	if review, all, err := s.appAccountReview(r.Context(), addr, acct, app); err != nil {
 		log.Printf("console: account review %s/%s: %v", acct.Sqid, app, err)
 	} else {
 		// The review itself reads the console box's registry: it is about
@@ -4573,7 +4575,7 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	}
 	p.Flow = assembleFlow(p.Detail, p.InstanceRows, latest, latestAt, p.Nav+"/apps/"+p.AppName+"/instances")
 	end := perf.Span(r, "db")
-	events, err := s.store.Events(acct.ID, app, overviewActivityCap)
+	events, err := s.store.EventsContext(r.Context(), acct.ID, app, overviewActivityCap)
 	end()
 	if err != nil {
 		log.Printf("console: events %s: %v", app, err)
@@ -4588,7 +4590,7 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	} else if len(pcs) > 0 {
 		// The frame's pipeline for the whole card: the rows show the quorum
 		// EXECUTION will require, not the one they were proposed under.
-		p.Pending = s.pendingChangeViews(pcs, p.Detail.Pipeline)
+		p.Pending = s.pendingChangeViews(r.Context(), pcs, p.Detail.Pipeline)
 	}
 	end = perf.Span(r, "s3")
 	wait := time.NewTimer(trafficWait(start, time.Now()))
@@ -4642,7 +4644,7 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Printf("console: pending changes %s/%s: %v", acct.Sqid, p.AppName, err)
 	} else if len(pcs) > 0 {
-		p.Pending = s.pendingChangeViews(pcs, p.Detail.Pipeline)
+		p.Pending = s.pendingChangeViews(r.Context(), pcs, p.Detail.Pipeline)
 	}
 	p.ReleaseSummary = assembleReleaseSummary(p.Detail.Channels, p.Detail.Routes, acct.Sqid)
 	p.PromoteChannels = promoteChannelOptions(p.Detail.Channels, p.Detail.Pipeline)

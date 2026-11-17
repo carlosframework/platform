@@ -177,7 +177,7 @@ func (s *Server) copiesRefusal(ctx context.Context, acct *Account, app string, n
 		return &doorRefusal{Status: http.StatusBadRequest, Msg: copiesBounds}
 	}
 	if n > 1 {
-		if ref := s.demoMutationRefusal(acct, app); ref != nil {
+		if ref := s.demoMutationRefusal(ctx, acct, app); ref != nil {
 			return ref
 		}
 		if s.cfg.Demo.Account != "" && acct.Sqid == s.cfg.Demo.Account {

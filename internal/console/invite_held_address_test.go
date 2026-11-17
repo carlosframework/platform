@@ -162,7 +162,7 @@ func TestInviteHeldAddressEndToEnd(t *testing.T) {
 	}
 	wantInviteRole(t, fx.st, accountID, "person@example.test", RoleMember)
 	wantInviteRole(t, fx.st, accountID, "alias@example.test", "")
-	if id, err := fx.st.LastAccount("person@example.test"); err != nil || id != accountID {
+	if id, err := fx.st.LastAccount(context.Background(), "person@example.test"); err != nil || id != accountID {
 		t.Fatalf("LastAccount = %d, %v; want %d", id, err, accountID)
 	}
 	if status, _, _ := get(t, c, fx.ts.URL+"/a/cdef/"); status != http.StatusOK {

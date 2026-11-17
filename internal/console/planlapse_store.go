@@ -36,9 +36,15 @@ type lapseItem struct {
 	UpdatedAt    time.Time
 }
 
-// LapseItems is every lapse item row for the account.
+// LapseItems is every lapse item row for the account. It is
+// LapseItemsContext for callers with no request to follow.
 func (s *Store) LapseItems(accountID int64) ([]lapseItem, error) {
-	rows, err := s.db.Query(`SELECT app, kind, ref, thing_created, keep, disabled_at, updated_at
+	return s.LapseItemsContext(context.Background(), accountID)
+}
+
+// LapseItemsContext is LapseItems under the caller's context.
+func (s *Store) LapseItemsContext(ctx context.Context, accountID int64) ([]lapseItem, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT app, kind, ref, thing_created, keep, disabled_at, updated_at
  FROM plan_lapse_items WHERE account_id = ? ORDER BY kind, ref`, accountID)
 	if err != nil {
 		return nil, err

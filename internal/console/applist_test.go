@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"github.com/carlosframework/platform/internal/release"
 	"net/http"
 	"net/url"
@@ -12,12 +13,12 @@ import (
 
 func starredOf(t *testing.T, fx *consoleFixture, address string) map[string]bool {
 	t.Helper()
-	lifes, err := fx.st.StarredLifetimes(OpsAccountID, address)
+	lifes, err := fx.st.StarredLifetimes(context.Background(), OpsAccountID, address)
 	if err != nil {
 		t.Fatal(err)
 	}
 	out := map[string]bool{}
-	lives, err := fx.st.AppLivesIn(OpsAccountID)
+	lives, err := fx.st.AppLivesIn(context.Background(), OpsAccountID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +105,7 @@ func TestAppStarGates(t *testing.T) {
 			t.Errorf("non-member star = %d %q, want a bare 404", status, body)
 		}
 	}
-	if l, _ := fx.st.StarredLifetimes(OpsAccountID, "eve@keymail.dev"); len(l) != 0 {
+	if l, _ := fx.st.StarredLifetimes(context.Background(), OpsAccountID, "eve@keymail.dev"); len(l) != 0 {
 		t.Fatalf("a non-member's star was written: %v", l)
 	}
 	// Signed out: sent to the front page, nothing written.
@@ -136,7 +137,7 @@ func TestAppStarFollowsTheAppLifetime(t *testing.T) {
 	if status, _ := star(t, fx, paul, csrf, "blog", "true"); status != http.StatusSeeOther {
 		t.Fatalf("star = %d", status)
 	}
-	if l, _ := fx.st.StarredLifetimes(otherID, "paul@keymail.dev"); len(l) != 0 {
+	if l, _ := fx.st.StarredLifetimes(context.Background(), otherID, "paul@keymail.dev"); len(l) != 0 {
 		t.Fatalf("a star in bab shows in another account: %v", l)
 	}
 	if err := fx.st.RenameAppIn(OpsAccountID, "blog", "blog-two"); err != nil {
@@ -218,7 +219,7 @@ func TestAccountHomePartitionsByViewer(t *testing.T) {
 		for _, a := range []string{"kass", "titogo", "tmp-a", "tmp-b"} {
 			p.Apps = append(p.Apps, appRow{App: a})
 		}
-		if err := fx.srv.fillAppLists(&p, acct, addr, q); err != nil {
+		if err := fx.srv.fillAppLists(context.Background(), &p, acct, addr, q); err != nil {
 			t.Fatal(err)
 		}
 		return p
@@ -265,10 +266,10 @@ func TestAppStarsSurviveReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if l, err := st.StarredLifetimes(1, "paul@keymail.dev"); err != nil || !l["life-1"] || len(l) != 1 {
+	if l, err := st.StarredLifetimes(context.Background(), 1, "paul@keymail.dev"); err != nil || !l["life-1"] || len(l) != 1 {
 		t.Fatalf("after reopen = %v %v", l, err)
 	}
-	if l, _ := st.StarredLifetimes(2, "paul@keymail.dev"); len(l) != 0 {
+	if l, _ := st.StarredLifetimes(context.Background(), 2, "paul@keymail.dev"); len(l) != 0 {
 		t.Fatalf("account 2 sees account 1's star: %v", l)
 	}
 }

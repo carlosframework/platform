@@ -231,8 +231,8 @@ type linkedAppView struct {
 // linkedAppPage is the linked-app view of app in acct for its pages' nav,
 // or nil for an ordinary app. A failed read is logged and costs only the
 // linked view: every refused tab still refuses (linkedAppRefusal).
-func (s *Server) linkedAppPage(acct *Account, app string) *linkedAppView {
-	linkID, err := s.store.appLinkID(acct.ID, app)
+func (s *Server) linkedAppPage(ctx context.Context, acct *Account, app string) *linkedAppView {
+	linkID, err := s.store.appLinkIDContext(ctx, acct.ID, app)
 	if err != nil {
 		log.Printf("console: linked app page %s/%s: %v", acct.Sqid, app, err)
 		return nil
@@ -241,7 +241,7 @@ func (s *Server) linkedAppPage(acct *Account, app string) *linkedAppView {
 		return nil
 	}
 	v := &linkedAppView{LinkID: linkID, Home: linkID}
-	if l, err := s.store.LinkByID(linkID); err != nil {
+	if l, err := s.store.LinkByIDContext(ctx, linkID); err != nil {
 		log.Printf("console: linked app page %s/%s: link %s: %v", acct.Sqid, app, linkID, err)
 	} else if l != nil && l.Name != "" {
 		v.Home = l.Name

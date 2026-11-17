@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"net/http"
@@ -130,7 +131,7 @@ func TestLastSeenReservationIsAtomic(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			fx.srv.noteSeen(lastSeenPaul, now)
+			fx.srv.noteSeen(context.Background(), lastSeenPaul, now)
 		}()
 	}
 	close(start)
@@ -248,7 +249,7 @@ func TestLastSeenWithNoUserRowIsHarmless(t *testing.T) {
 		t.Fatal(err)
 	}
 	expireSeen(t, fx, lastSeenPaul, false)
-	fx.srv.noteSeen(lastSeenPaul, time.Now())
+	fx.srv.noteSeen(context.Background(), lastSeenPaul, time.Now())
 	if got := fx.srv.lastSeenWrites.Load() - base; got != 2 {
 		t.Fatalf("lastSeenWrites after a direct noteSeen past the hour = +%d, want +2", got)
 	}
@@ -273,7 +274,7 @@ func TestLastSeenFailedWriteKeepsTheHour(t *testing.T) {
 BEGIN SELECT RAISE(ABORT, 'test: last_seen refused'); END;`); err != nil {
 		t.Fatal(err)
 	}
-	if err := fx.st.TouchLastSeen(lastSeenPaul, time.Now()); err == nil {
+	if err := fx.st.TouchLastSeen(context.Background(), lastSeenPaul, time.Now()); err == nil {
 		t.Fatal("TouchLastSeen succeeded past the refusing trigger; the test would not exercise a failed write")
 	}
 	before, _ := lastSeenOf(t, fx, lastSeenPaul)

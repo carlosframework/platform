@@ -301,7 +301,7 @@ func (s *Server) appPolicy(ctx context.Context, acct *Account, app string) regio
 		log.Printf("console: region policy %s/%s: open registry: %v", acct.Sqid, app, err)
 		return regionPolicy{State: policyUnreadable}
 	}
-	placed, err := s.appPlacement(reg, acct, app)
+	placed, err := s.appPlacementContext(ctx, reg, acct, app)
 	if err != nil {
 		log.Printf("console: region policy %s/%s: placement: %v", acct.Sqid, app, err)
 		return regionPolicy{State: policyUnreadable}

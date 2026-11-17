@@ -211,20 +211,20 @@ func TestLastAccountRoundTrips(t *testing.T) {
 		t.Fatal(err)
 	}
 	// No history yet is 0, not an error.
-	if got, err := st.LastAccount("paul@keymail.dev"); err != nil || got != 0 {
+	if got, err := st.LastAccount(context.Background(), "paul@keymail.dev"); err != nil || got != 0 {
 		t.Fatalf("LastAccount before any visit = %d, %v; want 0, nil", got, err)
 	}
-	if err := st.SetLastAccount("paul@keymail.dev", 42); err != nil {
+	if err := st.SetLastAccount(context.Background(), "paul@keymail.dev", 42); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := st.LastAccount("paul@keymail.dev"); got != 42 {
+	if got, _ := st.LastAccount(context.Background(), "paul@keymail.dev"); got != 42 {
 		t.Errorf("LastAccount = %d, want 42", got)
 	}
 	// It works for an address that has never signed in (the invite case).
-	if err := st.SetLastAccount("newcomer@keymail.dev", 42); err != nil {
+	if err := st.SetLastAccount(context.Background(), "newcomer@keymail.dev", 42); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := st.LastAccount("newcomer@keymail.dev"); got != 42 {
+	if got, _ := st.LastAccount(context.Background(), "newcomer@keymail.dev"); got != 42 {
 		t.Errorf("LastAccount(newcomer) = %d, want 42", got)
 	}
 }

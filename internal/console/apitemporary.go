@@ -393,7 +393,7 @@ func (s *Server) handleAPIAppList(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	lives, err := s.store.AppLivesIn(acct.ID)
+	lives, err := s.store.AppLivesIn(r.Context(), acct.ID)
 	if err != nil {
 		log.Printf("console: api list %s: %v", acct.Sqid, err)
 		jsonError(w, http.StatusInternalServerError, "could not load apps")
@@ -419,7 +419,7 @@ func (s *Server) handleAPIAppList(w http.ResponseWriter, r *http.Request) {
 		// SQLite and the one registry listing above. region_name is always
 		// sent by this console, "" when the placement could not be read, so
 		// a CLI can tell an unknown from an older console.
-		f := s.regionFactsFor(acct, l.App, fleetFromRoutes(routes, acct.Sqid, l.App), routesOK)
+		f := s.regionFactsFor(r.Context(), acct, l.App, fleetFromRoutes(routes, acct.Sqid, l.App), routesOK)
 		entry["region_name"] = f.Text()
 		if f.Known {
 			entry["region"] = f.Code()

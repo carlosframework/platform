@@ -52,7 +52,7 @@ func TestRegionFactsByCase(t *testing.T) {
 		{"legacy", nil, false, "", "", ""},
 		{"cart", nil, false, "fleet private", "This app runs on your fleet private.", ""}, // the store's placement needs no registry
 	} {
-		f := fx.srv.regionFactsFor(acct, c.app, fleetFromRoutes(c.routes, fx.sqid, c.app), c.routesOK)
+		f := fx.srv.regionFactsFor(context.Background(), acct, c.app, fleetFromRoutes(c.routes, fx.sqid, c.app), c.routesOK)
 		if f.Text() != c.text || f.Sentence() != c.sentence || f.SourceSentence() != c.source {
 			t.Errorf("%s (registry read %v): %q / %q / %q, want %q / %q / %q", c.app, c.routesOK,
 				f.Text(), f.Sentence(), f.SourceSentence(), c.text, c.sentence, c.source)

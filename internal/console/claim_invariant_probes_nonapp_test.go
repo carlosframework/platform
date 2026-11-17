@@ -547,7 +547,7 @@ var claimNonAppProbes = map[string]claimProbe{
 		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
 			// "/" is also where a signed-out request is bounced, so the proof is
 			// the session itself: it was live and is gone.
-			if _, ok := cx.st.SessionAddress(cx.csrf, time.Now()); ok {
+			if _, ok := cx.st.SessionAddress(context.Background(), cx.csrf, time.Now()); ok {
 				return "the session is still live after sign-out"
 			}
 			return ""
@@ -718,7 +718,7 @@ var claimNonAppProbes = map[string]claimProbe{
 			if err != nil || l == nil {
 				return fmt.Sprintf("read kass: %v", err)
 			}
-			stars, err := cx.st.StarredLifetimes(OpsAccountID, claimFxOwner)
+			stars, err := cx.st.StarredLifetimes(context.Background(), OpsAccountID, claimFxOwner)
 			if err != nil {
 				return err.Error()
 			}
@@ -1564,7 +1564,7 @@ func claimGettingStartedProbe(action string, kv []string, mark gsMark, want bool
 		do:     claimFormReply("/a/bab/getting-started/"+action, form...),
 		status: http.StatusSeeOther, loc: "/a/bab/",
 		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
-			marks, err := cx.st.GettingStartedMarks(OpsAccountID, claimFxOwner)
+			marks, err := cx.st.GettingStartedMarks(context.Background(), OpsAccountID, claimFxOwner)
 			if err != nil {
 				return err.Error()
 			}

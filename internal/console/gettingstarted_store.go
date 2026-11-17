@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"errors"
 	"time"
 )
@@ -38,8 +39,8 @@ func (s *Store) migrateGettingStarted() error {
 }
 
 // GettingStartedMarks is the set of marks address has set in the account.
-func (s *Store) GettingStartedMarks(accountID int64, address string) (map[gsMark]bool, error) {
-	rows, err := s.db.Query(`SELECT mark FROM getting_started_marks WHERE account_id = ? AND address = ?`, accountID, address)
+func (s *Store) GettingStartedMarks(ctx context.Context, accountID int64, address string) (map[gsMark]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT mark FROM getting_started_marks WHERE account_id = ? AND address = ?`, accountID, address)
 	if err != nil {
 		return nil, err
 	}
@@ -90,8 +91,8 @@ ON CONFLICT (account_id, address, mark) DO NOTHING`, accountID, address, string(
 // then undo a Show pressed since: the reset deleted those marks, so the
 // write finds nothing to stand on. ok reports whether completed is stored
 // (already present counts).
-func (s *Store) CompleteGettingStarted(accountID int64, address string, now time.Time) (ok bool, err error) {
-	if _, err := s.db.Exec(`INSERT INTO getting_started_marks (account_id, address, mark, marked_at)
+func (s *Store) CompleteGettingStarted(ctx context.Context, accountID int64, address string, now time.Time) (ok bool, err error) {
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO getting_started_marks (account_id, address, mark, marked_at)
 SELECT ?, ?, ?, ?
 WHERE EXISTS (SELECT 1 FROM getting_started_marks WHERE account_id = ? AND address = ? AND mark IN (?, ?))
   AND EXISTS (SELECT 1 FROM getting_started_marks WHERE account_id = ? AND address = ? AND mark IN (?, ?))
@@ -102,7 +103,7 @@ ON CONFLICT (account_id, address, mark) DO NOTHING`,
 		return false, err
 	}
 	var n int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM getting_started_marks WHERE account_id = ? AND address = ? AND mark = ?`,
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM getting_started_marks WHERE account_id = ? AND address = ? AND mark = ?`,
 		accountID, address, string(gsCompleted)).Scan(&n); err != nil {
 		return false, err
 	}

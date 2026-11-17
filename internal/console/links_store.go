@@ -198,8 +198,8 @@ func scanLinkState(scan func(...any) error) (*linkState, error) {
 }
 
 // linkRow reads one link's whole row; nil, nil when there is none.
-func (s *Store) linkRow(id string) (*linkState, error) {
-	l, err := scanLinkState(s.db.QueryRow(`SELECT `+linkStateCols+`
+func (s *Store) linkRow(ctx context.Context, id string) (*linkState, error) {
+	l, err := scanLinkState(s.db.QueryRowContext(ctx, `SELECT `+linkStateCols+`
 FROM links l LEFT JOIN accounts a ON a.id = l.account_id WHERE l.id = ?`, id).Scan)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -207,9 +207,15 @@ FROM links l LEFT JOIN accounts a ON a.id = l.account_id WHERE l.id = ?`, id).Sc
 	return l, err
 }
 
-// LinkByID returns one link, revoked or not; nil, nil when there is none.
+// LinkByID returns one link, revoked or not; nil, nil when there is none. It
+// is LinkByIDContext for callers with no request to follow.
 func (s *Store) LinkByID(id string) (*Link, error) {
-	l, err := s.linkRow(id)
+	return s.LinkByIDContext(context.Background(), id)
+}
+
+// LinkByIDContext is LinkByID under the caller's context.
+func (s *Store) LinkByIDContext(ctx context.Context, id string) (*Link, error) {
+	l, err := s.linkRow(ctx, id)
 	if l == nil || err != nil {
 		return nil, err
 	}
@@ -354,10 +360,10 @@ func (s *Store) RevokeLink(id string, now time.Time) error {
 // account and link ID) is the live credential of a live link: the links
 // row exists, is not revoked, belongs to the same account, which is live
 // (deleted_at 0), and holds this hash as its current one.
-func (s *Store) linkPrincipalLive(hash string, accountID int64, linkID string) bool {
+func (s *Store) linkPrincipalLive(ctx context.Context, hash string, accountID int64, linkID string) bool {
 	var acct, revoked int64
 	var current string
-	err := s.db.QueryRow(`SELECT l.account_id, l.revoked_at, l.token_hash
+	err := s.db.QueryRowContext(ctx, `SELECT l.account_id, l.revoked_at, l.token_hash
 FROM links l JOIN accounts a ON a.id = l.account_id
 WHERE l.id = ? AND a.deleted_at = 0`, linkID).Scan(&acct, &revoked, &current)
 	return err == nil && revoked == 0 && acct == accountID && current == hash
@@ -385,10 +391,17 @@ func (s *Store) CreateLinkedApp(accountID int64, app, createdBy, linkID string, 
 }
 
 // appLinkID reads the link app belongs to in accountID: "" for an ordinary
-// app and for no row at all.
+// app and for no row at all. It is appLinkIDContext for callers with no
+// request to follow.
 func (s *Store) appLinkID(accountID int64, app string) (string, error) {
+	return s.appLinkIDContext(context.Background(), accountID, app)
+}
+
+// appLinkIDContext is appLinkID under the caller's context: the linked-app
+// guard on every app door asks it.
+func (s *Store) appLinkIDContext(ctx context.Context, accountID int64, app string) (string, error) {
 	var id string
-	err := s.db.QueryRow(`SELECT linked_link_id FROM apps WHERE account_id = ? AND app = ?`, accountID, app).Scan(&id)
+	err := s.db.QueryRowContext(ctx, `SELECT linked_link_id FROM apps WHERE account_id = ? AND app = ?`, accountID, app).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -526,8 +539,8 @@ WHERE t.token_hash = ? AND t.kind = ? AND l.token_hash = t.token_hash AND l.acco
 // linkedAppHomes maps each linked app of accountID to the name of the
 // deployment it is served from: what the account's app list labels it
 // with (LD-C31) and what the Fleet tab leaves out of its platform count.
-func (s *Store) linkedAppHomes(accountID int64) (map[string]string, error) {
-	rows, err := s.db.Query(`SELECT p.app, l.name FROM apps p JOIN links l ON l.id = p.linked_link_id
+func (s *Store) linkedAppHomes(ctx context.Context, accountID int64) (map[string]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT p.app, l.name FROM apps p JOIN links l ON l.id = p.linked_link_id
 WHERE p.account_id = ? AND p.linked_link_id != ''`, accountID)
 	if err != nil {
 		return nil, err

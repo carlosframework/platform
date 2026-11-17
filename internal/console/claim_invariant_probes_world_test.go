@@ -164,7 +164,7 @@ func (cx *claimCase) signedInAs(c *http.Client, address string) bool {
 	if raw == "" {
 		return false
 	}
-	got, ok := cx.st.SessionAddress(raw, time.Now())
+	got, ok := cx.st.SessionAddress(context.Background(), raw, time.Now())
 	return ok && got == address
 }
 

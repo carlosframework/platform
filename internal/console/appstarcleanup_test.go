@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -18,7 +19,7 @@ func TestAppStarsEndWithMembership(t *testing.T) {
 	if err := st.RemoveMember(id, "member@example.com"); err != nil {
 		t.Fatal(err)
 	}
-	stars, err := st.StarredLifetimes(id, "member@example.com")
+	stars, err := st.StarredLifetimes(context.Background(), id, "member@example.com")
 	if err != nil || len(stars) != 0 {
 		t.Fatalf("stars after removal: %v %v", stars, err)
 	}
@@ -41,7 +42,7 @@ func TestAppStarsEndWithAccount(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		stars, err := st.StarredLifetimes(id, "member@example.com")
+		stars, err := st.StarredLifetimes(context.Background(), id, "member@example.com")
 		if err != nil || len(stars) != 0 {
 			t.Fatalf("reap=%v: stars after deletion: %v %v", reap, stars, err)
 		}
@@ -62,7 +63,7 @@ func TestAppStarsEndOnlyWhenAppPurged(t *testing.T) {
 	if err := st.PurgeAppRow(id, "demo"); err != nil {
 		t.Fatal(err)
 	}
-	stars, err := st.StarredLifetimes(id, "member@example.com")
+	stars, err := st.StarredLifetimes(context.Background(), id, "member@example.com")
 	if err != nil || len(stars) != 1 {
 		t.Fatal("live app lost star")
 	}
@@ -72,7 +73,7 @@ func TestAppStarsEndOnlyWhenAppPurged(t *testing.T) {
 	if err := st.PurgeAppRow(id, "demo"); err != nil {
 		t.Fatal(err)
 	}
-	stars, err = st.StarredLifetimes(id, "member@example.com")
+	stars, err = st.StarredLifetimes(context.Background(), id, "member@example.com")
 	if err != nil || len(stars) != 0 {
 		t.Fatalf("stars after purge: %v %v", stars, err)
 	}

@@ -133,7 +133,7 @@ func (s *Server) hostHolder(ctx context.Context, acct *Account, host, own string
 	if err != nil {
 		return nil, &apexErr{err: err}
 	}
-	trashed, err := s.store.TrashedAppsIn(acct.ID)
+	trashed, err := s.store.TrashedAppsIn(ctx, acct.ID)
 	if err != nil {
 		return nil, &apexErr{err: err}
 	}

@@ -217,7 +217,7 @@ func (s *Server) handleDemoClaimPage(w http.ResponseWriter, r *http.Request) {
 						p.Copy["agentDetail"] = "Give your agent this prompt so it can help you sign in, fetch the source, and deploy changes to this app."
 						p.Copy["agentLine"] = fmt.Sprintf("Continue app %s in account %s (ID %s) on console %s. Follow https://carlosframework.com/start#after-you-keep-it to help me sign in, fetch its claimed source, then build and deploy my changes to that existing app.", p.App, acct.Name, acct.Sqid, s.cfg.Origin)
 						p.Copy["sourceNote"] = "Source was saved when you kept this app. Later deployments do not update it."
-						if has, err := s.store.hasClaimedSource(acct.ID, p.App); err == nil && has {
+						if has, err := s.store.hasClaimedSource(r.Context(), acct.ID, p.App); err == nil && has {
 							p.SourceSteps = claimSourceSteps(p.App, acct.Sqid, s.cfg.Origin)
 						} else {
 							p.Copy["sourceNote"] = "No saved source for this app."

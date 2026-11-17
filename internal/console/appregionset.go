@@ -212,7 +212,7 @@ func (s *Server) handleAPIAppRegionGet(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, appRegionView{App: app, Region: l.Code, Label: l.Text, Fleet: name})
 		return
 	}
-	region, source, err := s.appRegion(acct.ID, app)
+	region, source, err := s.appRegion(r.Context(), acct.ID, app)
 	if err != nil {
 		log.Printf("console: app region %s/%s: read: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, msgAppRegionUnreadable)
@@ -261,7 +261,7 @@ func (s *Server) handleAPIAppRegionSet(w http.ResponseWriter, r *http.Request) {
 // region it read, or not at all. via is appended to the audit line ("cli"
 // or "" for the browser).
 func (s *Server) setAppRegion(ctx context.Context, acct *Account, app string, found AppIncarnation, raw, addr, via string) (appRegionView, *doorRefusal) {
-	if ref := s.demoMutationRefusal(acct, app); ref != nil {
+	if ref := s.demoMutationRefusal(ctx, acct, app); ref != nil {
 		return appRegionView{}, ref
 	}
 	// A born-HA app's region is its pool's region (G6 Task 4), decided from

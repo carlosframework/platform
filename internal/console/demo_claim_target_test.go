@@ -65,7 +65,7 @@ func TestDemoClaimAccounts(t *testing.T) {
 				claimAccount(t, s, int64(501+i), f.Person, RoleMember)
 			}
 			if n > 0 {
-				if err := s.store.SetLastAccount(f.Person, 501); err != nil {
+				if err := s.store.SetLastAccount(context.Background(), f.Person, 501); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -257,7 +257,7 @@ func TestDemoClaimTargetIsolation(t *testing.T) {
 			}
 		})
 	}
-	if ref := s.demoMutationRefusal(a, op.Target.App); ref == nil || ref.Status != 409 {
+	if ref := s.demoMutationRefusal(context.Background(), a, op.Target.App); ref == nil || ref.Status != 409 {
 		t.Fatalf("ordinary doors: %+v", ref)
 	}
 	if err := s.appMutation(withDemoClaimOperation(t.Context(), op.ID), a, op.Target.App, "claim-transfer", func(context.Context) error { return nil }); err != nil {

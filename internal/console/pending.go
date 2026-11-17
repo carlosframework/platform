@@ -181,7 +181,8 @@ func (s *Store) ConfirmChange(id, address string, now time.Time) (*PendingChange
 		id, address, now.Unix()); err != nil {
 		return nil, false, err
 	}
-	confirms, err := confirmsFor(tx, id)
+	// ConfirmChange carries no context yet.
+	confirms, err := confirmsFor(context.Background(), tx, id)
 	if err != nil {
 		return nil, false, err
 	}
@@ -193,13 +194,13 @@ func (s *Store) ConfirmChange(id, address string, now time.Time) (*PendingChange
 }
 
 // PendingChangesFor lists an account/app's unexpired, unexecuted changes.
-func (s *Store) claimRawPendingChangesFor(accountID int64, app string, now time.Time) ([]PendingChange, error) {
-	tx, err := s.db.Begin()
+func (s *Store) claimRawPendingChangesFor(ctx context.Context, accountID int64, app string, now time.Time) ([]PendingChange, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	rows, err := tx.Query(`SELECT id, account_id, app, kind, payload, quorum, proposer, created_at, expires_at
+	rows, err := tx.QueryContext(ctx, `SELECT id, account_id, app, kind, payload, quorum, proposer, created_at, expires_at
 FROM pending_changes
 WHERE account_id = ? AND app = ? AND executed_at = 0 AND expires_at > ?
 ORDER BY created_at, id`, accountID, app, now.Unix())
@@ -226,7 +227,7 @@ ORDER BY created_at, id`, accountID, app, now.Unix())
 		return nil, err
 	}
 	for i, id := range ids {
-		confirms, err := confirmsFor(tx, id)
+		confirms, err := confirmsFor(ctx, tx, id)
 		if err != nil {
 			return nil, err
 		}
@@ -260,7 +261,8 @@ func (s *Store) PendingChange(id string, now time.Time) (*PendingChange, error) 
 	if !executedAtZero(tx, id) {
 		return nil, nil
 	}
-	confirms, err := confirmsFor(tx, id)
+	// PendingChange carries no context yet.
+	confirms, err := confirmsFor(context.Background(), tx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -285,8 +287,8 @@ func (s *Store) PendingChange(id string, now time.Time) (*PendingChange, error) 
 // keeps showing every row — the gap between the two numbers is the honest
 // picture, and a card that quietly dropped a name would make a stuck change
 // unexplainable.
-func (s *Store) MemberConfirms(accountID int64, id string) ([]string, error) {
-	rows, err := s.db.Query(`SELECT c.address FROM pending_confirms c
+func (s *Store) MemberConfirms(ctx context.Context, accountID int64, id string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT c.address FROM pending_confirms c
 JOIN memberships m ON m.address = c.address AND m.account_id = ?
 WHERE c.change_id = ? ORDER BY c.confirmed_at, c.address`, accountID, id)
 	if err != nil {
@@ -367,8 +369,8 @@ func executedAtZero(tx *sql.Tx, id string) bool {
 
 // confirmsFor returns a change's confirming addresses, sorted by when they
 // confirmed.
-func confirmsFor(tx *sql.Tx, id string) ([]string, error) {
-	rows, err := tx.Query(`SELECT address FROM pending_confirms WHERE change_id = ? ORDER BY confirmed_at, address`, id)
+func confirmsFor(ctx context.Context, tx *sql.Tx, id string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT address FROM pending_confirms WHERE change_id = ? ORDER BY confirmed_at, address`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -392,7 +394,7 @@ func (s *Store) PendingChangesFor(accountID int64, app string, now time.Time) (c
 // shows the pending card register with the gate and refuse under a foreign
 // operation. The armed triggers still refuse any write it could ever grow.
 func (s *Store) PendingChangesForContext(claimContext context.Context, accountID int64, app string, now time.Time) (claimResult0 []PendingChange, claimResult1 error) {
-	return s.claimRawPendingChangesFor(accountID, app, now)
+	return s.claimRawPendingChangesFor(claimContext, accountID, app, now)
 }
 func (s *Store) ProposeChange(accountID int64, app, kind string, payload []byte, quorum int, proposer string, proposerConfirmed bool, now time.Time) (claimResult0 *PendingChange, claimResult1 error) {
 	return s.ProposeChangeContext(context.Background(), accountID, app, kind, payload, quorum, proposer, proposerConfirmed, now)

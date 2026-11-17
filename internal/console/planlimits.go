@@ -129,15 +129,21 @@ func (s *Server) publishAccountLimits(ctx context.Context, row AccountPlanRow, n
 	return errors.New("lost two write races; the next pass retries")
 }
 
-// EffectiveLimits is acct's limits under the configured catalog, or nil
-// when plans are off or the account is exempt (planExempt). An account
-// with no row is on the default plan.
+// EffectiveLimits is EffectiveLimitsContext for callers with no request to
+// follow.
 func (s *Server) EffectiveLimits(acct *Account) (*plans.Limits, error) {
+	return s.EffectiveLimitsContext(context.Background(), acct)
+}
+
+// EffectiveLimitsContext is acct's limits under the configured catalog, or
+// nil when plans are off or the account is exempt (planExempt). An account
+// with no row is on the default plan. Its read runs under ctx.
+func (s *Server) EffectiveLimitsContext(ctx context.Context, acct *Account) (*plans.Limits, error) {
 	cat := s.cfg.PlanCatalog
 	if cat == nil || s.store.planExempt(acct.ID) {
 		return nil, nil
 	}
-	row, err := s.store.AccountPlan(acct.ID)
+	row, err := s.store.AccountPlanContext(ctx, acct.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -156,10 +162,10 @@ func (s *Server) EffectiveLimits(acct *Account) (*plans.Limits, error) {
 
 // planCeilings is the ceilings of acct's plan (Catalog.CeilingsFor): the
 // catalog's, unless the plan sets its own. Plans must be on.
-func (s *Server) planCeilings(acct *Account) plans.Limits {
+func (s *Server) planCeilings(ctx context.Context, acct *Account) plans.Limits {
 	cat := s.cfg.PlanCatalog
 	plan := cat.DefaultPlan
-	if row, err := s.store.AccountPlan(acct.ID); err == nil && row != nil {
+	if row, err := s.store.AccountPlanContext(ctx, acct.ID); err == nil && row != nil {
 		plan = row.Plan
 	}
 	return cat.CeilingsFor(plan)

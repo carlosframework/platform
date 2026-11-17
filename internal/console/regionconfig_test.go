@@ -2,6 +2,7 @@ package console
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdh"
 	"encoding/base64"
 	"log"
@@ -56,13 +57,13 @@ func TestExpectedSecretsFP(t *testing.T) {
 
 func TestAppRegionUsesTheSeamWhenSet(t *testing.T) {
 	fx := newConsoleFixture(t)
-	if r, src, err := fx.srv.appRegion(OpsAccountID, "nobody"); err != nil || r != "" || src != "" {
+	if r, src, err := fx.srv.appRegion(context.Background(), OpsAccountID, "nobody"); err != nil || r != "" || src != "" {
 		t.Fatalf("store read of a missing app = %q %q %v, want empty", r, src, err)
 	}
 	fx.srv.appRegionOf = func(id int64, app string) (string, string, error) {
 		return "uk", "timezone", nil
 	}
-	if r, src, err := fx.srv.appRegion(OpsAccountID, "nobody"); err != nil || r != "uk" || src != "timezone" {
+	if r, src, err := fx.srv.appRegion(context.Background(), OpsAccountID, "nobody"); err != nil || r != "uk" || src != "timezone" {
 		t.Fatalf("seam read = %q %q %v, want uk timezone", r, src, err)
 	}
 }

@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"net/http"
 	"sort"
 	"strconv"
@@ -29,7 +30,7 @@ func (a AccountReview) SummaryText() string {
 // appAccountReview returns only candidates whose source account the viewer
 // can access. A source with its own same-named app is a legitimate sibling,
 // not evidence that the viewed app is half-migrated.
-func (s *Server) appAccountReview(address string, viewed *Account, app string) (AccountReview, bool, error) {
+func (s *Server) appAccountReview(ctx context.Context, address string, viewed *Account, app string) (AccountReview, bool, error) {
 	reg, err := openRegistry(s.cfg.Registry)
 	if err != nil {
 		return AccountReview{}, false, err
@@ -38,7 +39,7 @@ func (s *Server) appAccountReview(address string, viewed *Account, app string) (
 	if err != nil {
 		return AccountReview{}, false, err
 	}
-	accounts, err := s.store.AccountsFor(address)
+	accounts, err := s.store.AccountsForContext(ctx, address)
 	if err != nil {
 		return AccountReview{}, false, err
 	}
@@ -62,12 +63,12 @@ func (s *Server) appAccountReview(address string, viewed *Account, app string) (
 			hidden = true
 			continue
 		}
-		has, err := s.store.HasAppIn(account.ID, app)
+		has, err := s.store.HasAppInContext(ctx, account.ID, app)
 		if err != nil {
 			return AccountReview{}, false, err
 		}
 		if !has {
-			has, err = s.store.HasTrashedAppIn(account.ID, app)
+			has, err = s.store.HasTrashedAppInContext(ctx, account.ID, app)
 			if err != nil {
 				return AccountReview{}, false, err
 			}

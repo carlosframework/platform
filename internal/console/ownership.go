@@ -237,7 +237,7 @@ func (s *Server) handleTrash(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rows, err := s.store.TrashedAppsIn(acct.ID)
+	rows, err := s.store.TrashedAppsIn(r.Context(), acct.ID)
 	if err != nil {
 		log.Printf("console: trash %s: %v", acct.Sqid, err)
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error",

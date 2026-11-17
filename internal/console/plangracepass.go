@@ -220,7 +220,7 @@ func noticeDue(st capState, now time.Time, stage string, lastOff time.Time) bool
 // due. Marks are set, and notice recorded, only when at least one owner's
 // delivery was accepted; otherwise the next pass tries again.
 func (s *Server) notifyPlanOwners(ctx context.Context, acct *Account, states []capState, now time.Time) error {
-	stage := s.planStage(acct, now)
+	stage := s.planStage(ctx, acct, now)
 	lastOff := s.lapseLastOff(acct)
 	var due []capState
 	for _, st := range states {
@@ -269,7 +269,7 @@ func (s *Server) notifyPlanOwners(ctx context.Context, acct *Account, states []c
 			return err
 		}
 	}
-	return s.store.RecordCapNotice(acct.ID, due, now)
+	return s.store.RecordCapNotice(ctx, acct.ID, due, now)
 }
 
 func (s *Server) planNoticeEmail(acct *Account, due []capState, stage func(capState) string) (string, string) {
@@ -362,18 +362,18 @@ func humanGB(b int64) string {
 // or over, and the rows behind them when the viewer is an owner. It records
 // nothing: notice is the banner actually served, so render records it once
 // the page is written (Astra plans-4a finding 3). A store error shows no
-// banner and never fails the page.
-func (s *Server) planBanner(acct *Account, role string, now time.Time) ([]string, []capState) {
+// banner and never fails the page. Its reads run under the request's ctx.
+func (s *Server) planBanner(ctx context.Context, acct *Account, role string, now time.Time) ([]string, []capState) {
 	if s.cfg.PlanCatalog == nil || s.store.planExempt(acct.ID) {
 		return nil, nil
 	}
-	states, err := s.store.CapStates(acct.ID)
+	states, err := s.store.CapStatesContext(ctx, acct.ID)
 	if err != nil {
 		log.Printf("console: plan banner %s: %v", acct.Sqid, err)
 		return nil, nil
 	}
 	var lines []string
-	for _, n := range planNoticesOf(states, now, s.planStage(acct, now)) {
+	for _, n := range planNoticesOf(states, now, s.planStage(ctx, acct, now)) {
 		lines = append(lines, planNoticeText(n, "banner"))
 	}
 	if role != RoleOwner || len(lines) == 0 {
@@ -393,14 +393,23 @@ func shownStates(states []capState, now time.Time) []capState {
 	return out
 }
 
+// bannerNotice is a page's plan banner as an owner was shown it: the
+// account, the over rows behind it (planBanner's second answer) and the
+// request it was served on, whose context the notice write runs under.
+type bannerNotice struct {
+	ctx       context.Context
+	accountID int64
+	seen      []capState
+}
+
 // recordBannerNotice records notice for a page whose banner was served to
-// an owner.
-func (s *Server) recordBannerNotice(accountID int64, seen []capState, now time.Time) {
-	if len(seen) == 0 {
+// an owner, under that page's request context.
+func (s *Server) recordBannerNotice(n bannerNotice, now time.Time) {
+	if len(n.seen) == 0 {
 		return
 	}
-	if err := s.store.RecordCapNotice(accountID, seen, now); err != nil {
-		log.Printf("console: plan banner %d: notice: %v", accountID, err)
+	if err := s.store.RecordCapNotice(n.ctx, n.accountID, n.seen, now); err != nil {
+		log.Printf("console: plan banner %d: notice: %v", n.accountID, err)
 	}
 }
 
@@ -419,20 +428,20 @@ func (s *Server) writePlanWarnings(w http.ResponseWriter, r *http.Request, p Pri
 	if s.cfg.PlanCatalog == nil || s.store.planExempt(acct.ID) || r.Header.Get(planWarningsAccept) != "1" {
 		return
 	}
-	states, err := s.store.CapStates(acct.ID)
+	states, err := s.store.CapStatesContext(r.Context(), acct.ID)
 	if err != nil {
 		log.Printf("console: plan warnings %s: %v", acct.Sqid, err)
 		return
 	}
 	now := time.Now()
-	for _, n := range planNoticesOf(states, now, s.planStage(acct, now)) {
+	for _, n := range planNoticesOf(states, now, s.planStage(r.Context(), acct, now)) {
 		w.Header().Add(planWarningHeader, planNoticeText(n, "cli"))
 	}
 	seen := shownStates(states, now)
 	if len(seen) == 0 || p.Kind != PrincipalUser || !s.isOwner(acct, p.Address) {
 		return
 	}
-	if err := s.store.RecordCapNotice(acct.ID, seen, now); err != nil {
+	if err := s.store.RecordCapNotice(r.Context(), acct.ID, seen, now); err != nil {
 		log.Printf("console: plan warnings %s: notice: %v", acct.Sqid, err)
 	}
 }
@@ -458,13 +467,13 @@ func (s *Server) isOwner(acct *Account, addr string) bool {
 // "lapse_off" while something of its kind is turned off, otherwise
 // "lapse_grace" while it is over.
 // nil when the account's limits cannot be read.
-func (s *Server) planStage(acct *Account, now time.Time) func(capState) string {
-	l, err := s.EffectiveLimits(acct)
+func (s *Server) planStage(ctx context.Context, acct *Account, now time.Time) func(capState) string {
+	l, err := s.EffectiveLimitsContext(ctx, acct)
 	if err != nil || l == nil {
 		return nil
 	}
-	pauseAt := planMailPauseAt(l, s.planCeilings(acct))
-	lapse := s.lapseStages(acct)
+	pauseAt := planMailPauseAt(l, s.planCeilings(ctx, acct))
+	lapse := s.lapseStages(ctx, acct)
 	return func(st capState) string {
 		if stage := lapse(st); stage != "" {
 			return stage

@@ -14,6 +14,7 @@ package console
 // a pattern the table does not know is refused (fail closed).
 
 import (
+	"context"
 	"log"
 	"net/http"
 )
@@ -320,7 +321,7 @@ func (s *Server) refuseLinkedPage(w http.ResponseWriter, r *http.Request, acct *
 // method, reads included. The policy is read first, so an allowed door
 // costs no lookup. A store error refuses (503): the guard fails closed.
 func (s *Server) linkedAppRefusal(r *http.Request, acct *Account, app string) *doorRefusal {
-	return s.linkedRefusalFor(acct, app, linkedAppPolicy(r.Pattern))
+	return s.linkedRefusalFor(r.Context(), acct, app, linkedAppPolicy(r.Pattern))
 }
 
 // linkedRefusalFor is linkedAppRefusal under policy pol rather than the
@@ -329,11 +330,11 @@ func (s *Server) linkedAppRefusal(r *http.Request, acct *Account, app string) *d
 // (TestLinkedPolicyCoversBodyAppDoors lists those doors): a domain
 // purchase and its completion's attach (linkedRefuseDomains), and a
 // placement (linkedRefuse).
-func (s *Server) linkedRefusalFor(acct *Account, app string, pol linkedPolicy) *doorRefusal {
+func (s *Server) linkedRefusalFor(ctx context.Context, acct *Account, app string, pol linkedPolicy) *doorRefusal {
 	if pol == linkedAllow {
 		return nil
 	}
-	linkID, err := s.store.appLinkID(acct.ID, app)
+	linkID, err := s.store.appLinkIDContext(ctx, acct.ID, app)
 	if err != nil {
 		log.Printf("console: linked check %s/%s: %v", acct.Sqid, app, err)
 		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: copyLinkedCheckFailed}
@@ -345,7 +346,7 @@ func (s *Server) linkedRefusalFor(acct *Account, app string, pol linkedPolicy) *
 		return &doorRefusal{Status: http.StatusConflict, Msg: copyLD12}
 	}
 	home := linkID
-	if l, err := s.store.LinkByID(linkID); err != nil {
+	if l, err := s.store.LinkByIDContext(ctx, linkID); err != nil {
 		log.Printf("console: linked check %s/%s: link %s: %v", acct.Sqid, app, linkID, err)
 	} else if l != nil && l.Name != "" {
 		home = l.Name

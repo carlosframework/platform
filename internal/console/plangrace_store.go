@@ -1,6 +1,9 @@
 package console
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 // Plans 4a's own table, kept here so the feature is one file to read.
 func (s *Store) migratePlanGrace() error {
@@ -36,9 +39,16 @@ func timeOrZero(sec int64) time.Time {
 	return time.Unix(sec, 0).UTC()
 }
 
-// CapStates is every cap row for the account, in capOrder.
+// CapStates is every cap row for the account, in capOrder. It is
+// CapStatesContext for callers with no request to follow.
 func (s *Store) CapStates(accountID int64) ([]capState, error) {
-	rows, err := s.db.Query(`SELECT cap, period, level, used, cap_limit, first_over, grace_ends,
+	return s.CapStatesContext(context.Background(), accountID)
+}
+
+// CapStatesContext is CapStates under the caller's context: the plan banner
+// on every account page reads it.
+func (s *Store) CapStatesContext(ctx context.Context, accountID int64) ([]capState, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT cap, period, level, used, cap_limit, first_over, grace_ends,
  warned_at, reminded_at, notice_at, updated_at FROM plan_cap_state WHERE account_id = ?`, accountID)
 	if err != nil {
 		return nil, err
@@ -106,12 +116,12 @@ const deleteCapStateSQL = `DELETE FROM plan_cap_state WHERE account_id = ? AND c
 // for the episode shown (same period and first over, Astra plans-4a
 // finding 2), only once the cap was over and not before it went over
 // (spec §6), and the first such notice is kept.
-func (s *Store) RecordCapNotice(accountID int64, seen []capState, at time.Time) error {
+func (s *Store) RecordCapNotice(ctx context.Context, accountID int64, seen []capState, at time.Time) error {
 	for _, st := range seen {
 		if !st.Level.over() || st.FirstOver.IsZero() || at.Before(st.FirstOver) {
 			continue
 		}
-		if _, err := s.db.Exec(`UPDATE plan_cap_state SET notice_at = ? WHERE account_id = ? AND cap = ?
+		if _, err := s.db.ExecContext(ctx, `UPDATE plan_cap_state SET notice_at = ? WHERE account_id = ? AND cap = ?
  AND period = ? AND first_over = ? AND level IN ('over', 'ceiling') AND notice_at = 0`,
 			at.Unix(), accountID, string(st.Cap), st.Period, st.FirstOver.Unix()); err != nil {
 			return err

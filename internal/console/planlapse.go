@@ -338,13 +338,13 @@ func lapseCapOf(kind string) capID {
 // lapseStages answers planStage's lapse question for acct, reading the plan
 // row and the lapse items once. A store error, or an account not on the
 // lapse path, answers "" for every row.
-func (s *Server) lapseStages(acct *Account) func(capState) string {
+func (s *Server) lapseStages(ctx context.Context, acct *Account) func(capState) string {
 	none := func(capState) string { return "" }
-	row, err := s.store.AccountPlan(acct.ID)
+	row, err := s.store.AccountPlanContext(ctx, acct.ID)
 	if err != nil || !s.store.lapseEligible(row) {
 		return none
 	}
-	items, err := s.store.LapseItems(acct.ID)
+	items, err := s.store.LapseItemsContext(ctx, acct.ID)
 	if err != nil {
 		return none
 	}
