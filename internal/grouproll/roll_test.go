@@ -1930,16 +1930,16 @@ func (h *harness) checkClosed(t *testing.T, tx string) {
 	if err := h.closeLost(tx); err != nil {
 		t.Fatal(err)
 	}
-	if h.activeTx() != "" || !reflect.DeepEqual(h.f.ops(), []string{"group", "ec2_instance"}) {
+	if h.activeTx() != "" || !reflect.DeepEqual(h.f.ops(), []string{"group", "ec2_instance", "edges_list"}) {
 		t.Fatalf("calls %v", h.f.ops())
 	}
 	j := h.txJournal(tx)
 	rows := j.Rows()
 	var kinds []string
-	for _, r := range rows[len(rows)-6:] {
+	for _, r := range rows[len(rows)-8:] {
 		kinds = append(kinds, r["kind"].(string))
 	}
-	if !reflect.DeepEqual(kinds, []string{"intent", "response", "intent", "response", "lost-member-closed", "done"}) {
+	if !reflect.DeepEqual(kinds, []string{"intent", "response", "intent", "response", "intent", "response", "lost-member-closed", "done"}) {
 		t.Fatalf("rows %v", kinds)
 	}
 	closed, _ := j.Last("lost-member-closed", nil)
@@ -1961,6 +1961,65 @@ func (h *harness) checkClosed(t *testing.T, tx string) {
 	if !strings.Contains(h.out.String(), Text("lost_closed")) {
 		t.Fatal("not said")
 	}
+	// #1192 (V20): the lost member's edges record is still listed here, and
+	// close-lost says so, naming it, without touching it.
+	ref := h.f.boxes[fakeIID]["box_ref"].(string)
+	if closed["edges_published"] != true || !strings.Contains(h.out.String(), Text("lost_edges_published", "key", "control/edges/"+ref+".json")) {
+		t.Fatalf("edges_published %v; out %s", closed["edges_published"], h.out.String())
+	}
+	if len(h.f.writes) != 0 {
+		t.Fatalf("writes %v", h.f.writes)
+	}
+}
+
+// #1192 (V20): a lost member whose edges record is already retired closes
+// with edges_published false and no line about it; a failed listing
+// refuses and leaves the transaction open, like a failed describe.
+func TestCloseLostEdgesRecord(t *testing.T) {
+	t.Run("retired", func(t *testing.T) {
+		h := newHarness(t, 2)
+		tx := h.seedLost()
+		ref := h.f.boxes[fakeIID]["box_ref"].(string)
+		h.f.intercept = func(op string, _ map[string]any, _ bool, perform func() (any, error)) (any, error) {
+			r, err := perform()
+			if op != "edges_list" || err != nil {
+				return r, err
+			}
+			var keep []string
+			for _, k := range r.([]string) {
+				if k != "control/edges/"+ref+".json" {
+					keep = append(keep, k)
+				}
+			}
+			return keep, nil
+		}
+		must(t, h.closeLost(tx))
+		closed, _ := h.txJournal(tx).Last("lost-member-closed", nil)
+		if closed["edges_published"] != false || strings.Contains(h.out.String(), "edges record") {
+			t.Fatalf("edges_published %v; out %s", closed["edges_published"], h.out.String())
+		}
+	})
+	t.Run("listing fails", func(t *testing.T) {
+		h := newHarness(t, 2)
+		tx := h.seedLost()
+		h.f.before = func(op string, _ map[string]any) error {
+			if op == "edges_list" {
+				return Uncertain{Key: "api"}
+			}
+			return nil
+		}
+		if err := h.closeLost(tx); err == nil {
+			t.Fatal("close-lost closed with an unread edges listing")
+		}
+		if h.activeTx() != tx {
+			t.Fatalf("active %q", h.activeTx())
+		}
+		for _, k := range []string{"lost-member-closed", "done"} {
+			if _, ok := h.txJournal(tx).Last(k, nil); ok {
+				t.Fatalf("%s recorded", k)
+			}
+		}
+	})
 }
 
 // test_close_lost_terminated_preserves_flags_and_status.

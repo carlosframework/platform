@@ -325,15 +325,12 @@ type trashState struct {
 // marker on purpose has to be told why nothing happened, or they will assume
 // deletion is broken.
 func productionClear(ctx context.Context, s release.Store, pub ed25519.PublicKey, acct, app string) bool {
-	if pub == nil {
-		return true
-	}
-	flag, err := release.GetProduction(ctx, s, pub, acct, app)
+	ok, err := release.ProductionClear(ctx, s, pub, acct, app)
 	switch {
 	case err != nil:
 		log.Printf("provision: cannot read the production flag for %s/%s — refusing to act on the trash marker: %v", acct, app, err)
 		return false
-	case flag != nil && flag.Production:
+	case !ok:
 		log.Printf("provision: trash marker on production app %s/%s — refusing to act on it; turn production off first", acct, app)
 		return false
 	}

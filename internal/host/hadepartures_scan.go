@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/carlosframework/platform/internal/boxid"
 	"os"
 	"path"
 	"strconv"
@@ -169,6 +170,7 @@ func (c *Controller) ScanPass(ctx context.Context) (bool, error) {
 	}
 	blockers := []provision.DepartureHost{}
 	departed := map[string]bool{}
+	trash := map[string]bool{}
 	count := 0
 	for _, h := range inv.Records {
 		digest := scanDigest(h)
@@ -292,8 +294,12 @@ func (c *Controller) ScanPass(ctx context.Context) (bool, error) {
 		old.Result = "pending"
 		old.NotBefore = time.Time{}
 		s.Hosts[h.Host] = old
+		// #1192: a host of an app the boxes retired to the Trash is never
+		// adopted (no box mints its route), so it does not hold the
+		// departure either. Like unserved, it waits for rule 1 below.
+		trashed := c.trashed(ctx, h, trash)
 		unserved := false
-		if !CanAdopt(h, c.cfg.Policy()) || !h.HA {
+		if !trashed && (!CanAdopt(h, c.cfg.Policy()) || !h.HA) {
 			// DR-5 (spec §7.5): a host no surviving box could adopt does not
 			// hold the departure. It is neither imported nor touched.
 			if unserved = c.unserved(ctx, d, h, departed); !unserved {
@@ -306,6 +312,12 @@ func (c *Controller) ScanPass(ctx context.Context) (bool, error) {
 			old.NotBefore = v.Lock.ExpiresAt
 			s.Hosts[h.Host] = old
 			wait(old.NotBefore)
+			continue
+		}
+		if trashed {
+			old.Result = departureTrashed
+			s.Hosts[h.Host] = old
+			c.logf("ha_departure_trashed departure=%s box=%s host=%s app=%s/%s generation=%d", d.ID, d.Box.Ref, h.Host, h.Account, h.App, v.Lock.Generation)
 			continue
 		}
 		if unserved {
@@ -389,6 +401,36 @@ func (c *Controller) ScanPass(ctx context.Context) (bool, error) {
 // could adopt it remains, so the departure finishes without an import.
 const departureUnserved = "unserved"
 
+// departureTrashed marks a host discharged because its app is in the Trash
+// and the boxes have retired its routes (release.TrashRetired, #1192): no
+// box will adopt it until a restore, so the departure finishes without an
+// import. Rule 1 (a release marker or a passed expiry) still applies.
+const departureTrashed = "trashed"
+
+// trashed reports whether h's app is TrashRetired. It asks only when this
+// box holds no route for the host: a host this box serves reads nothing.
+// A matched host outside this box's pools (one DR-5 may find unserved) has
+// no route here either, so it costs the marker read (and, when a marker is
+// present, the flag read), once per app per pass, memoized in memo. Any
+// read failure answers false: the host keeps the departure as before.
+func (c *Controller) trashed(ctx context.Context, h provision.DepartureHost, memo map[string]bool) bool {
+	if c.cfg.TrashRetired == nil || h.Account == "" || h.App == "" {
+		return false
+	}
+	if rt, err := c.cfg.Registry.Get(h.Host); err != nil || (rt != nil && rt.Account == h.Account && rt.App == h.App) {
+		return false
+	}
+	key := h.Account + "/" + h.App
+	if known, ok := memo[key]; ok {
+		return known
+	}
+	call, cancel := context.WithTimeout(ctx, 5*time.Second)
+	retired, err := c.cfg.TrashRetired(call, h.Account, h.App)
+	cancel()
+	memo[key] = err == nil && retired
+	return memo[key]
+}
+
 // unserved applies spec §7.5 rules 2 and 3 (rule 1, the release marker or
 // the passed expiry, is the scan's own wait). It reads only this box's
 // departure view and local journal: no S3 request. departed memoizes the
@@ -431,16 +473,28 @@ func (c *Controller) unserved(ctx context.Context, d registry.HADeparture, h pro
 }
 
 // unservedRevoked reports the first current host recorded unserved that no
-// longer meets spec §7.5: this box could now adopt it, or a possible server
-// is in view. It reads only the view, the policy and the local journal.
+// longer meets spec §7.5 (this box could now adopt it, or a possible server
+// is in view), or recorded trashed whose app is no longer TrashRetired (a
+// restore, #1192). Unserved reads only the view, the policy and the local
+// journal; trashed reads the marker and flag again, once per app.
 func (c *Controller) unservedRevoked(ctx context.Context, d registry.HADeparture, s registry.HADepartureScan, inv provision.InventorySnapshot) (string, bool) {
 	departed := map[string]bool{}
+	trash := map[string]bool{}
 	for _, h := range inv.Records {
-		if hs, ok := s.Hosts[h.Host]; !ok || hs.Result != departureUnserved || hs.Lifetime != h.Lifetime {
+		hs, ok := s.Hosts[h.Host]
+		if !ok || hs.Lifetime != h.Lifetime {
 			continue
 		}
-		if (CanAdopt(h, c.cfg.Policy()) && h.HA) || !c.unserved(ctx, d, h, departed) {
-			return h.Host, true
+		switch hs.Result {
+		case departureTrashed:
+			// #1192: a restore since the scan gives the host back to a box.
+			if !c.trashed(ctx, h, trash) {
+				return h.Host, true
+			}
+		case departureUnserved:
+			if (CanAdopt(h, c.cfg.Policy()) && h.HA) || !c.unserved(ctx, d, h, departed) {
+				return h.Host, true
+			}
 		}
 	}
 	return "", false
@@ -462,15 +516,26 @@ func (c *Controller) provenDeparted(ctx context.Context, d registry.HADeparture,
 		memo[ref] = ref == groupReferenceOf(d.Box.Account, d.Box.InstanceID)
 		return memo[ref]
 	}
+	memo[ref] = c.PeerDeparted(ctx, ref)
+	return memo[ref]
+}
+
+// PeerDeparted is provenDeparted's rule for any other box, and the drain's
+// (#1192): ref is a group reference, bound to its one account and instance
+// by a verified identity, whose departure this box's journal holds (any
+// phase). Enrollment requires termination proof, so a true answer means
+// the instance is terminated and nothing will publish under ref again.
+// Any failure, an unknown ref, a fixed ref or this box answers false.
+func (c *Controller) PeerDeparted(ctx context.Context, ref string) bool {
+	if c == nil || !boxid.ValidBox(ref) || ref == c.cfg.Self.Ref {
+		return false
+	}
 	o, ok, err := c.cfg.Identities.Resolve(ctx, ref, "")
 	if err != nil || !ok || !o.Known || o.PlacementNull || o.Box.Ref != ref || ref != groupReferenceOf(o.Box.Account, o.Box.InstanceID) {
 		return false
 	}
-	if _, err = c.cfg.Registry.Departure(ctx, departureID(c.cfg.DeploymentBucket, o.Box)); err != nil {
-		return false
-	}
-	memo[ref] = true
-	return true
+	_, err = c.cfg.Registry.Departure(ctx, departureID(c.cfg.DeploymentBucket, o.Box))
+	return err == nil
 }
 
 type departureLockListing struct {
@@ -797,7 +862,7 @@ func (c *Controller) complete(ctx context.Context, id string) (result error) {
 	c.telemetry.mu.Unlock()
 	recovered := 0
 	for _, h := range s.Hosts {
-		if h.Result != departureUnserved {
+		if h.Result != departureUnserved && h.Result != departureTrashed {
 			recovered++
 		}
 	}

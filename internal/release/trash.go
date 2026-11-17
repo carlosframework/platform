@@ -94,6 +94,38 @@ func ReadAppTombstone(ctx context.Context, s Store, acct, app string) (*AppTombs
 	return &t, nil
 }
 
+// ProductionClear is the production half of the trash rule: whether app's
+// production flag is positively clear (absent, or present and not
+// production). A nil pub is a box with no release key, which retires
+// trashed apps without reading the flag (internal/host agent.go), so it
+// answers clear. An unreadable flag is an error, never "clear".
+func ProductionClear(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app string) (bool, error) {
+	if pub == nil {
+		return true, nil
+	}
+	flag, err := GetProduction(ctx, s, pub, acct, app)
+	if err != nil {
+		return false, err
+	}
+	return flag == nil || !flag.Production, nil
+}
+
+// TrashRetired is the one rule for "a trashed app's records never hold HA
+// or fleet work" (#1192, #1008 T9): true only when app's trash marker is
+// positively read and present AND its production flag is positively clear
+// (ProductionClear). That is exactly when the boxes retire the app's routes
+// (provision reconcile's removable), so no box will ever wake, adopt or
+// serve its hosts until a restore deletes the marker. Any read failure is
+// an error, which every caller treats as "still served": a fleet drain
+// keeps waiting and a departure keeps its host.
+func TrashRetired(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app string) (bool, error) {
+	tomb, err := ReadAppTombstone(ctx, s, acct, app)
+	if err != nil || tomb == nil {
+		return false, err
+	}
+	return ProductionClear(ctx, s, pub, acct, app)
+}
+
 // RestoreApp deletes the marker. Store.Delete is idempotent by contract, so
 // restoring an app that is not in the trash is a no-op, not an error.
 func RestoreApp(ctx context.Context, s Store, acct, app string) error {

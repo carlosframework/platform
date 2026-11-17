@@ -71,3 +71,9 @@ func sampleDepartures() *metrics.DepartureSample {
 	s, _ := c.Metrics(ctx)
 	return &s
 }
+
+// armedPeerDeparted is the armed departure controller's PeerDeparted, false
+// while none is armed (the drain driver's departed, #1192).
+func armedPeerDeparted(ctx context.Context, ref string) bool {
+	return metricsDepartures.Load().PeerDeparted(ctx, ref)
+}

@@ -88,6 +88,9 @@ type DepartureConfig struct {
 	Pending      func(context.Context, registry.HADeparture, provision.InventorySnapshot) error
 	Page         func(context.Context, registry.HADeparture, []provision.DepartureHost) error
 	PageIdentity func(context.Context, registry.HAPendingTermination, string) error
+	// TrashRetired is release.TrashRetired over the deployment bucket with
+	// this box's release key (#1192). Nil never discharges a host.
+	TrashRetired func(ctx context.Context, account, app string) (bool, error)
 }
 type Controller struct {
 	telemetry  departureTelemetry

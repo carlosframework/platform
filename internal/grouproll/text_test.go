@@ -18,9 +18,10 @@ func TestTextRendersEveryKey(t *testing.T) {
 	// another region than the group, 2026-11-10), and remote_said (the
 	// member's own refusal, 2026-11-11); bucket_region, remote_said and the
 	// fixed remove_minimum approved in copy review 2026-11-11 (Paul,
-	// unchanged).
-	if len(text) != 147 {
-		t.Fatalf("text has %d keys, want the 139 approved plus 8", len(text))
+	// unchanged), and lost_edges_published (#1192, 2026-11-17; approved by
+	// delegation: Luna pass, docs/superpowers/reviews/LUNA-COPY-*-ha-1192.md).
+	if len(text) != 148 {
+		t.Fatalf("text has %d keys, want the 139 approved plus 9", len(text))
 	}
 	for key, raw := range text {
 		var args []string

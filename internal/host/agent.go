@@ -1330,6 +1330,10 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 				// only: the drain verbs are theirs.
 				if admission != nil && admission.group {
 					driver.group = newDrainDriver(svc, e, boxDrain, groupStartFence.read)
+					// #1192: a proven-departed member is not waited on.
+					// The departure controller arms later, behind
+					// admission; read it as armed at each ask.
+					driver.group.departed = armedPeerDeparted
 				}
 				setDutyView = svc.SetDutyView
 			}

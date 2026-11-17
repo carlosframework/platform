@@ -1586,8 +1586,18 @@ func (e *Engine) closeLost(ctx context.Context) error {
 	if evidence.IID != iid || (evidence.State != "terminated" && evidence.State != "not-found") {
 		return refuse("close_lost_refused")
 	}
-	if _, err := e.event("lost-member-closed", map[string]any{"iid": iid, "group": groupMap(g),
-		"describe": instanceMap(evidence), "attended_by": e.attended}); err != nil {
+	// #1192 (V20): the member's edges record is retired by the boxes'
+	// termination recovery, never by this verb. Say whether it is still
+	// published, so the operator knows that recovery still owes it.
+	ref, published, err := e.lostEdgesPublished(ctx)
+	if err != nil {
+		return err
+	}
+	closed := map[string]any{"iid": iid, "group": groupMap(g), "describe": instanceMap(evidence), "attended_by": e.attended}
+	if ref != "" {
+		closed["edges_published"] = published
+	}
+	if _, err := e.event("lost-member-closed", closed); err != nil {
 		return err
 	}
 	if _, err := e.event("done", map[string]any{"outcome": "failed-member-lost"}); err != nil {
@@ -1597,8 +1607,37 @@ func (e *Engine) closeLost(ctx context.Context) error {
 		return err
 	}
 	e.say("close-lost", Text("lost_closed"))
+	if published {
+		e.say("close-lost", Text("lost_edges_published", "key", "control/edges/"+ref+".json"))
+	}
 	if _, err := os.Lstat(e.s.DivergencePath()); err == nil {
 		e.say("close-lost", Text("divergence_retained", "path", e.s.DivergencePath()))
 	}
 	return nil
+}
+
+// lostEdgesPublished is close-lost's one read of control/edges/ (#1192,
+// V20): ref is the member's box reference from the validated row ("" when
+// the transaction never validated one, and then nothing is read), and
+// published whether its edges record is still listed.
+func (e *Engine) lostEdgesPublished(ctx context.Context) (string, bool, error) {
+	valid, ok := e.last("validated", nil)
+	if !ok {
+		return "", false, nil
+	}
+	identity, _ := valid["identity"].(map[string]any)
+	ref, _ := identity["box_ref"].(string)
+	if !EdgesKey.MatchString("control/edges/" + ref + ".json") {
+		return "", false, nil
+	}
+	keys, err := e.edgesList(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	for _, k := range keys {
+		if m := EdgesKey.FindStringSubmatch(k); m != nil && m[1] == ref {
+			return ref, true, nil
+		}
+	}
+	return ref, false, nil
 }

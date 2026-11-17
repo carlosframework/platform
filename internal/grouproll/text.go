@@ -26,6 +26,7 @@ var text = map[string]string{
 	"close-lost":             "Close an active transaction after confirming that its member is gone. Record failure.",
 	"close_lost_refused":     "The member must be absent from the exact group and either terminated or absent from EC2.",
 	"lost_closed":            "Transaction closed with outcome failed-member-lost. This does not record recovery.",
+	"lost_edges_published":   "The member's edges record `{key}` is still published. Do not delete it by hand. Termination recovery on the remaining boxes retires it. Drains on the other members do not wait for the member once a box has recorded its departure.",
 	"divergence_retained":    "Provider divergence flag retained: {path}",
 	"abandoned":              "Transaction abandoned before any group write intent.",
 	"abandon_refused":        "A write intent exists. Use resume, rollback or return.",

@@ -144,17 +144,20 @@ type drainReport struct {
 	Reasons []string `json:"reasons"`
 	// Fence is the start fence's transaction as the move step read it,
 	// at its start and again at its end.
-	Fence      string        `json:"fence"`
-	StartedAt  time.Time     `json:"started_at"`
-	FinishedAt *time.Time    `json:"finished_at"`
-	Acked      []string      `json:"acked"`
-	Moved      []drainMoved  `json:"moved"`
-	Released   []drainLeft   `json:"released"`
-	Unclean    []string      `json:"unclean"`
-	Left       []drainLeft   `json:"left"`
-	Holds      drainHolds    `json:"holds"`
-	Closed     int           `json:"connections_closed_at_bound"`
-	Quiet      drainQuietOut `json:"quiet"`
+	Fence      string     `json:"fence"`
+	StartedAt  time.Time  `json:"started_at"`
+	FinishedAt *time.Time `json:"finished_at"`
+	Acked      []string   `json:"acked"`
+	// Departed is the listed peers not waited for: group members whose
+	// departure this box has enrolled, termination proven (#1192).
+	Departed []string      `json:"departed,omitempty"`
+	Moved    []drainMoved  `json:"moved"`
+	Released []drainLeft   `json:"released"`
+	Unclean  []string      `json:"unclean"`
+	Left     []drainLeft   `json:"left"`
+	Holds    drainHolds    `json:"holds"`
+	Closed   int           `json:"connections_closed_at_bound"`
+	Quiet    drainQuietOut `json:"quiet"`
 }
 
 // drainMoved is one host moved: its confirmed holder and lock generation.
@@ -201,6 +204,10 @@ type drainDriver struct {
 	// and logf their log: seams for tests.
 	quietTick func() (<-chan time.Time, func())
 	logf      func(format string, args ...any)
+	// departed reports a peer that is a group member whose departure this
+	// box has enrolled (Controller.PeerDeparted): terminated, proven, and
+	// never coming back under that reference. Nil waits for every peer.
+	departed func(ctx context.Context, ref string) bool
 
 	mu sync.Mutex
 	// txn is the drain transaction this agent is in, "" for none.
@@ -353,6 +360,7 @@ func (d *drainDriver) snapshot() *drainReport {
 	c := *d.report
 	c.Reasons = append([]string(nil), c.Reasons...)
 	c.Acked = append([]string(nil), c.Acked...)
+	c.Departed = append([]string(nil), c.Departed...)
 	c.Moved = append([]drainMoved(nil), c.Moved...)
 	c.Released = append([]drainLeft(nil), c.Released...)
 	c.Unclean = append([]string(nil), c.Unclean...)
@@ -591,6 +599,10 @@ func (d *drainDriver) publishAndAck(ctx context.Context, txn, phase string, rep 
 	// their answers back on a channel.
 	seen := map[string]bool{}
 	why := map[string]string{}
+	// gone: peers proven departed (#1192). A dead member cannot answer,
+	// and its edges record stays published until its departure finishes,
+	// so waiting for it only fails the drain at the bound.
+	gone := map[string]bool{}
 	type answer struct {
 		peer string
 		ok   bool
@@ -605,13 +617,26 @@ func (d *drainDriver) publishAndAck(ctx context.Context, txn, phase string, rep 
 		}
 		var pending []string
 		for _, p := range peers {
-			if !seen[p] {
+			if !seen[p] && !gone[p] && d.departed != nil && d.departed(actx, p) {
+				gone[p] = true
+				d.logf("ha-drain: %s is a departed group member (termination proven); its acknowledgement is not awaited", p)
+			}
+			if !seen[p] && !gone[p] {
 				pending = append(pending, p)
 			}
 		}
 		if len(pending) == 0 {
-			sort.Strings(peers)
-			d.note(func() { rep.Acked = append([]string(nil), peers...) })
+			var acked, departed []string
+			for _, p := range peers {
+				if gone[p] && !seen[p] {
+					departed = append(departed, p)
+				} else {
+					acked = append(acked, p)
+				}
+			}
+			sort.Strings(acked)
+			sort.Strings(departed)
+			d.note(func() { rep.Acked, rep.Departed = acked, departed })
 			return nil
 		}
 		answers := make(chan answer, len(pending))
@@ -634,11 +659,11 @@ func (d *drainDriver) publishAndAck(ctx context.Context, txn, phase string, rep 
 				why[a.peer] = "not seen yet"
 			}
 		}
-		if allSeen(peers, seen) {
+		if allSeen(pending, seen) {
 			continue
 		}
 		var missing []string
-		for _, p := range peers {
+		for _, p := range pending {
 			if !seen[p] {
 				missing = append(missing, p+" ("+why[p]+")")
 			}

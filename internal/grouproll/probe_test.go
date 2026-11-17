@@ -441,16 +441,16 @@ func TestProbeCloseLost(t *testing.T) {
 	checkClosed := func(t *testing.T, h *harness, tx string) {
 		t.Helper()
 		must(t, closeLost(h, tx))
-		if h.activeTx() != "" || !reflect.DeepEqual(h.f.ops(), []string{"group", "ec2_instance"}) {
+		if h.activeTx() != "" || !reflect.DeepEqual(h.f.ops(), []string{"group", "ec2_instance", "edges_list"}) {
 			t.Fatalf("calls %v", h.f.ops())
 		}
 		j := h.txJournal(tx)
 		rows := j.Rows()
 		var kinds []string
-		for _, r := range rows[len(rows)-6:] {
+		for _, r := range rows[len(rows)-8:] {
 			kinds = append(kinds, r["kind"].(string))
 		}
-		if !reflect.DeepEqual(kinds, []string{"intent", "response", "intent", "response", "lost-member-closed", "done"}) {
+		if !reflect.DeepEqual(kinds, []string{"intent", "response", "intent", "response", "intent", "response", "lost-member-closed", "done"}) {
 			t.Fatalf("rows %v", kinds)
 		}
 		closed, _ := j.Last("lost-member-closed", nil)

@@ -650,25 +650,12 @@ func (s *Server) drainBox(ctx context.Context, fleet, label string) (stuck []str
 }
 
 // trashRetired reports whether the boxes have retired app's routes because
-// it is in the Trash: its marker positively read (release.ReadAppTombstone)
-// and its production flag positively clear (release.GetProduction with
-// s.cfg.ReleasePub: absent, or present and not production). This is
-// reconcile's removable test (internal/provision/reconcile.go:1766-1775,
-// productionClear) asked of the same bucket. An unreadable marker or flag
-// is an error, which the caller treats as "still served".
+// it is in the Trash: release.TrashRetired, the one rule the departure scan
+// shares (#1192), asked of the same bucket with s.cfg.ReleasePub. An
+// unreadable marker or flag is an error, which the caller treats as "still
+// served".
 func (s *Server) trashRetired(ctx context.Context, sqid, app string) (bool, error) {
-	tomb, err := release.ReadAppTombstone(ctx, s.cfg.Releases, sqid, app)
-	if err != nil {
-		return false, err
-	}
-	if tomb == nil {
-		return false, nil
-	}
-	flag, err := release.GetProduction(ctx, s.cfg.Releases, s.cfg.ReleasePub, sqid, app)
-	if err != nil {
-		return false, err
-	}
-	return flag == nil || !flag.Production, nil
+	return release.TrashRetired(ctx, s.cfg.Releases, s.cfg.ReleasePub, sqid, app)
 }
 
 // The values of `carlos fleets ls`'s labels_paused: absent when the fleet
