@@ -5,12 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"io"
-	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/benbjohnson/litestream"
 	lsfile "github.com/benbjohnson/litestream/file"
@@ -250,24 +248,14 @@ func TestDrainReleaseSnapshotEarlyRefusalReleasesTheWAL(t *testing.T) {
 	if m := lockView(t, fx, "instances/h").Lock.Release; m == nil || !m.Clean || m.TXID != txid {
 		t.Fatalf("marker %+v, want clean at %d", m, txid)
 	}
-	wal := path + "-wal"
-	openWAL := func() bool {
-		ents, err := os.ReadDir("/proc/self/fd")
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, e := range ents {
-			if target, err := os.Readlink(filepath.Join("/proc/self/fd", e.Name())); err == nil && target == wal {
-				return true
-			}
-		}
-		return false
-	}
-	for deadline := time.Now().Add(2 * time.Second); openWAL(); time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("%s is still open after the release: the snapshot encoder was not released", wal)
-		}
-	}
+	// The encoder is litestream's goroutine (DB.SnapshotReader) and
+	// nothing can join it: once its pipe is closed, its next write fails
+	// and it closes the WAL as it returns, some time after the release.
+	// So the check waits for the descriptor itself to close (#1193; a 2 s
+	// window failed twice, #810). An encoder blocked on a pipe nobody
+	// closed never closes it, and the helper's guard fails the test.
+	lease.WaitDescriptorsForTest(t, path+"-wal", "the snapshot encoder was not released",
+		func(open int) bool { return open == 0 })
 	out, _ := restoreCounting(t, dir)
 	if got, want := dbRows(t, out), dbRows(t, path); got != want {
 		t.Fatalf("restored %q, want %q", got, want)

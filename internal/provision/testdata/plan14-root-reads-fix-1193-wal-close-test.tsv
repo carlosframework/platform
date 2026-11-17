@@ -1,0 +1,3 @@
+# Census overlay fix-1193-wal-close-test, written by census-propose (#369). census-ruling-fix-1193-wal-close-test, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-fix-1193-wal-close-test.md.
+# 0 body, 0 sites, 1 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	internal/lease	39394174608cbf40e565d37ee490ce4dfe3838152cbbb655d99deae4b2e27827

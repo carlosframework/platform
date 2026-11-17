@@ -19,6 +19,9 @@ var (
 	LockHeldForTest  = lockHeld
 	LeaseFreeForTest = leaseFree
 	AcquireHATTL     = acquireHATTL
+	// WaitDescriptorsForTest waits on this process's open descriptors on
+	// a path, with a guard that fires only on a real bug.
+	WaitDescriptorsForTest = waitDescriptors
 )
 
 // ResetForTest is a fresh process's lease state: no self, no obligation

@@ -141,3 +141,35 @@ func TestFenceGateRefusesAndCancels(t *testing.T) {
 		t.Fatal("finalizing does not read the tag")
 	}
 }
+
+// A write the gate refuses, or cancels at its close, releases a pipe
+// body it never read: litestream's DB.Snapshot leaves that reader open,
+// and its encoder, blocked on the pipe, would hold the WAL open for good
+// (#811, #1193).
+func TestFenceGateReleasesAnUnreadPipeBody(t *testing.T) {
+	inner := &gateInner{entered: make(chan struct{}, 1)}
+	g := newFenceGate(inner)
+	write := func() <-chan error {
+		pr, pw := io.Pipe()
+		encoder := make(chan error, 1)
+		go func() { _, err := pw.Write([]byte("ltx")); encoder <- err }()
+		go func() { _, _ = g.WriteLTXFile(context.Background(), litestream.SnapshotLevel, 1, 1, pr) }()
+		return encoder
+	}
+	released := func(what string, encoder <-chan error) {
+		t.Helper()
+		select {
+		case err := <-encoder:
+			if !errors.Is(err, io.ErrClosedPipe) {
+				t.Fatalf("%s: the encoder's write ended with %v, want io.ErrClosedPipe", what, err)
+			}
+		case <-time.After(30 * time.Second): // fires only on a leak
+			t.Fatalf("%s: the encoder is still blocked on the pipe", what)
+		}
+	}
+	inFlight := write()
+	<-inner.entered
+	g.close()
+	released("cancelled at close", inFlight)
+	released("refused after close", write())
+}

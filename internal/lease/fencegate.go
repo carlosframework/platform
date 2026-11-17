@@ -117,7 +117,16 @@ func (g *fenceGate) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID
 	return &gatedReader{ReadCloser: rd, release: release}, nil
 }
 
+// WriteLTXFile closes a pipe body on every outcome, as litestream's
+// compactor and generationClient do. litestream's DB.Snapshot never
+// closes its reader when the write fails (#811): a store monitor's
+// snapshot refused here, after the release or the fence closed the gate,
+// would leave its encoder blocked on the pipe, holding the WAL open for
+// the life of the process (#1193).
 func (g *fenceGate) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+	if pipe, ok := r.(*io.PipeReader); ok {
+		defer pipe.Close()
+	}
 	ctx, release, err := g.admit(ctx)
 	if err != nil {
 		return nil, err
