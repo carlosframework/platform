@@ -1224,9 +1224,10 @@ func TestLinkRevocationDoesNotWaitOnStateWrite(t *testing.T) {
 	resumed := time.Now()
 	w.reloadHome(t)
 	linkEndsWithin(t, "shop's SSE response with state writes held", sse, resumed, linkWatch)
-	if stall.stalled.Load() == 0 {
-		t.Fatal("no state write was held: the test proved nothing")
-	}
+	// The loop's state write can come just after the revocation closes the
+	// stream (a fast run): wait for it to arrive and be held, so the test
+	// still proves a held write never kept the revocation waiting.
+	linkWait(t, "a state write held", func() bool { return stall.stalled.Load() > 0 })
 }
 
 // A link replaced by another (new ID, unclaimed) closes the old link's
