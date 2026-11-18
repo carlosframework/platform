@@ -113,7 +113,7 @@ func TestDemoClaimDevAcceptance(t *testing.T) {
 		if cfg.AccountID == "" {
 			t.Fatal("fixture requires exact account selection")
 		}
-		code, body, _ = request("POST", cfg.Console+"/api/demo/claims/select", "", map[string]string{"flowToken": flow, "accountId": cfg.AccountID})
+		code, _, _ = request("POST", cfg.Console+"/api/demo/claims/select", "", map[string]string{"flowToken": flow, "accountId": cfg.AccountID})
 	}
 	if code != 202 {
 		t.Fatal("dev reservation refused")

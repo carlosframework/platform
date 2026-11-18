@@ -160,7 +160,7 @@ func (s *Server) managedFleetsPass(ctx context.Context, now time.Time) error {
 	ctx = context.WithValue(ctx, managedReadinessPassKey{}, &managedReadinessPass{})
 	ctx = s.managedPassClock(ctx, now)
 	unprepared := map[string]bool{}
-	ops, boxes, err := s.store.ManagedWork(ctx)
+	ops, _, err := s.store.ManagedWork(ctx)
 	if err != nil {
 		return errManagedWorker
 	}
@@ -215,7 +215,7 @@ func (s *Server) managedFleetsPass(ctx context.Context, now time.Time) error {
 			unlock()
 		}
 	}
-	_, boxes, err = s.store.ManagedWork(ctx)
+	_, boxes, err := s.store.ManagedWork(ctx)
 	if err != nil {
 		return errManagedWorker
 	}

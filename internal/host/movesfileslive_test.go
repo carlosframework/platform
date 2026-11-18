@@ -494,8 +494,8 @@ func admitTarget(t *testing.T, h *landingHarness) {
 // parked/.
 func TestSourceCleanupKeepsTheFilesLiveSetUntilTheCommit(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
 	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
+	ctx := context.Background()
 	h := newFinalHarness(t)
 	h.advanceToProbed(t)
 	admitTarget(t, h.landingHarness)
@@ -554,8 +554,8 @@ func TestSourceCleanupKeepsTheFilesLiveSetUntilTheCommit(t *testing.T) {
 // back, the target's cleaning runs it and the files are retired.
 func TestRollbackReturnCleanupKeepsTheFilesLiveSet(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
 	skipParkedSecretFlow(t, "its flow carries <host>.env and stops at one of the parked refusals")
+	ctx := context.Background()
 	h := newRollbackHarness(t)
 	admitTarget(t, h.landingHarness)
 	location := strings.TrimSuffix(h.claim(t).Holder.Location, "/")

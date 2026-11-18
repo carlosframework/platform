@@ -480,6 +480,7 @@ func TestDirtyReturnInstallsUnderTheSourceStamp(t *testing.T) {
 func TestDirtyReturnParksAnUnregisteredSource(t *testing.T) {
 	t.Parallel()
 	h := newReturnHarness(t, false)
+	//lint:ignore SA4006 the inputs are pinned before the install; pinned is read after the parked flow's skip comes off
 	pinned := h.read(t, p1Host).Move.Inputs
 	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	if refused, err := h.install(t); err != nil || refused != "" {

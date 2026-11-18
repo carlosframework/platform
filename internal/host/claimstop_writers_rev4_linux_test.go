@@ -38,7 +38,6 @@ func TestRev4WritersPrefixCoverage(t *testing.T) {
 				if err := os.Remove(target); err != nil {
 					t.Fatal(err)
 				}
-				target += " (deleted)"
 			}
 			if shape == "empty-directory" {
 				if err := os.Remove(fx.db); err != nil {

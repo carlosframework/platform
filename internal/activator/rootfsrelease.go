@@ -666,14 +666,14 @@ func (a *Service) settleRelease(op *releaseOp) error {
 		defer cancel()
 		return op.hold.stop(sctx, reason)
 	}
-	tripped, deadline := op.trippedAt()
+	tripped, _ := op.trippedAt()
 	reason := ""
 	if tripped {
 		reason = StopLeaseLost
 	}
 	err := attempt(reason)
 	for err != nil {
-		tripped, deadline = op.trippedAt()
+		tripped, deadline := op.trippedAt()
 		if !tripped || deadline.IsZero() || !time.Now().Add(releaseSettleRetry).Before(deadline) {
 			return err
 		}

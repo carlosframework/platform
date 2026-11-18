@@ -268,7 +268,7 @@ func (p Participant) Step(ctx context.Context, host string) (hostclaim.Observed,
 		if err != nil {
 			return obs, err
 		}
-		obs, c = counted, counted.Claim
+		obs = counted
 		session, passed, err := p.Effects.Probe(ctx, obs, certified)
 		if err != nil || !passed {
 			return obs, errors.Join(ErrNotYet, err)

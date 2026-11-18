@@ -216,8 +216,8 @@ func TestCheckLimiterPerAccountAndDeployment(t *testing.T) {
 	f.setUser("owner" + f.acct.Sqid + "@example.com")
 	signUp(t, f.consoleFixture, browser, "limited")
 	status, _, body = postForm(t, browser, f.ts.URL+"/a/"+f.acct.Sqid+"/apps/kass/domains/check", map[string][]string{"csrf": {sessionToken(t, f.consoleFixture, browser)}, "name": {"shop.com"}})
-	if status != 429 {
-		t.Errorf("browser budget: status %d", status)
+	if status != 429 || !strings.Contains(body, domainBuyCopy["rate"]) {
+		t.Errorf("browser budget: %d %s", status, body)
 	}
 	// Six independent paid accounts can spend at most 120 deployment tokens.
 	for i := 0; i < 6; i++ {

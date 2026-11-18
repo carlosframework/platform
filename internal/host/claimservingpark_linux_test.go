@@ -603,7 +603,8 @@ func TestServingParkLedgerDurableWriteFailures(t *testing.T) {
 				}
 				if err == nil {
 					f.now = r.ReapAfter
-					err = f.ledger.withNamespace(t.Context(), func() error { return f.ledger.reapLocked(t.Context(), a.ID) })
+					// The reap is the last write; whether its fault landed or not, the replay below must finish it.
+					_ = f.ledger.withNamespace(t.Context(), func() error { return f.ledger.reapLocked(t.Context(), a.ID) })
 				}
 				f.ledger.state, f.fs.state = f.disk, f.disk
 				if _, readErr := f.disk.Read("namespace.json"); os.IsNotExist(readErr) {

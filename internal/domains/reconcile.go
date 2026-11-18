@@ -346,7 +346,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// --- 3. canary hosts: mint for hostless pointers, remove for retired ----
 	canaryChannels := map[appKey]map[string]bool{} // (account, app) -> live canary/<name> channels
 	for _, key := range keys {
-		acctOfKey, app, _, ok := appKeyOwner(key, known)
+		acctOfKey, _, _, ok := appKeyOwner(key, known)
 		if !ok {
 			continue
 		}

@@ -368,6 +368,7 @@ func TestInteractiveRefusalsInOrder(t *testing.T) {
 	s.cli.instances.allow(hashToken(fx.alice), time.Now())
 	code, h, out := ixGet(t, fx, ixHost, stranger)
 	assertNotFound(t, "2 a stranger", canonicalNotFound(t), code, h, out)
+	ixNothingWritten(t, fx, ixHost, snap)
 
 	steps := []step{
 		{"3 host claims", fx.alice, ixHost, http.StatusConflict, claimInteractiveUnsupportedMsg, func() { s.cfg.HostClaim = false }},

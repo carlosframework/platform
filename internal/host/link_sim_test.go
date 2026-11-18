@@ -518,7 +518,7 @@ func (s *homeSim) openWS(name string) {
 	}
 	buf := make([]byte, 4)
 	if _, err := conn.Write([]byte("ping")); err == nil {
-		_, err = io.ReadFull(br, buf)
+		io.ReadFull(br, buf) // a short read fails the echo check below
 	}
 	conn.SetDeadline(time.Time{})
 	got := s.reached(id, "a WebSocket open")

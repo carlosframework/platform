@@ -345,7 +345,7 @@ func TestReplicaAssignmentManifestEvidence(t *testing.T) {
 	if _, err := SetRecordReplicaAssignment(ctx, s, id, want, replicas.Assignment{Desired: 2, Boxes: []string{"a", "b"}}); err == nil || !bytes.Equal(before, assignmentBytes(t, s, id)) {
 		t.Fatal("bootstrap lost the old copy")
 	}
-	got, err := SetRecordReplicaAssignment(ctx, s, id, want, replicas.Assignment{Desired: 2, Boxes: []string{"a", "b"}, Retiring: []string{"old"}})
+	_, err := SetRecordReplicaAssignment(ctx, s, id, want, replicas.Assignment{Desired: 2, Boxes: []string{"a", "b"}, Retiring: []string{"old"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,7 +360,7 @@ func TestReplicaAssignmentManifestEvidence(t *testing.T) {
 	ctx, s, _, id, want = assignmentFixture(t)
 	assignmentReplace(t, s, id, func(r *Record) { r.RecordSeq = 0 })
 	want.RecordSeq = 0
-	got, err = SetRecordReplicaAssignment(ctx, s, id, want, replicas.Assignment{Desired: 1, Boxes: []string{"a"}})
+	got, err := SetRecordReplicaAssignment(ctx, s, id, want, replicas.Assignment{Desired: 1, Boxes: []string{"a"}})
 	if err != nil || got.RecordSeq != 1 {
 		t.Fatalf("legacy counter: %+v %v", got, err)
 	}
@@ -419,10 +419,10 @@ func (s *assignmentCountingStore) Put(ctx context.Context, key string, body []by
 
 func TestReplicaAssignmentLegacyWriterReadBudget(t *testing.T) {
 	for _, region := range []bool{false, true} {
-		ctx, base, rec, id, _ := assignmentFixture(t)
+		_, base, rec, id, _ := assignmentFixture(t)
 		// A legacy stateful record has no manifest evidence or assignment.
 		assignmentReplace(t, base, id, func(r *Record) { r.Hibernate = nil })
-		ctx = context.Background()
+		ctx := context.Background()
 		s := &assignmentCountingStore{Store: base}
 		var err error
 		if region {
@@ -488,12 +488,12 @@ func TestReplicaAssignmentUnknownMembersSurviveOrdinaryWrite(t *testing.T) {
 
 func TestReplicaCoordinatorTransferAfterExpiry(t *testing.T) {
 	ctx, s, _, id, want := assignmentFixture(t)
-	rec, err := SetRecordReplicaAssignment(ctx, s, id, want, replicas.Assignment{Desired: 2, Boxes: []string{"a", "b"}})
+	_, err := SetRecordReplicaAssignment(ctx, s, id, want, replicas.Assignment{Desired: 2, Boxes: []string{"a", "b"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	rec, err = SetRecordCoordinator(ctx, s, id, replicas.CoordinatorChange{Op: "acquire", Box: "a", BootID: "boot"}, now)
+	rec, err := SetRecordCoordinator(ctx, s, id, replicas.CoordinatorChange{Op: "acquire", Box: "a", BootID: "boot"}, now)
 	if err != nil {
 		t.Fatal(err)
 	}

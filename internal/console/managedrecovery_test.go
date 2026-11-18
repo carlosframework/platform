@@ -363,7 +363,7 @@ func TestManagedDeadlineBeforeBackoff(t *testing.T) {
 		t.Run(state, func(t *testing.T) {
 			s, p, _, now := managedWorkerFixture(t)
 			b := workerStep(t, s, now)
-			b = workerAdvance(t, s, b, func(b *managedBox) {
+			workerAdvance(t, s, b, func(b *managedBox) {
 				b.State = state
 				b.ReadyAt = now.Add(time.Minute)
 				if state == "publishing" {

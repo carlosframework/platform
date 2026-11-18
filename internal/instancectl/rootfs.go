@@ -745,7 +745,7 @@ func (s *Server) startRootfs(w http.ResponseWriter, r *http.Request, req request
 	var slice string
 	applied, tierSet := true, false
 	if perStart {
-		slice, applied, tierSet = s.rootfsView(ctx, req.host, unit, image, req.tier, withTier)
+		_, applied, tierSet = s.rootfsView(ctx, req.host, unit, image, req.tier, withTier)
 	}
 	reload := "skipped"
 	if !applied || changed || s.jitReloadOwed() {

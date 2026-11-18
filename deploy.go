@@ -485,7 +485,7 @@ func runDeploy(args []string) {
 	}
 	if len(envSet) > 0 {
 		if staticDeploy && *hostFlag != "" {
-			recs, truncated, total, err = sess.instanceList(ctx, acct, *app, "", "")
+			recs, truncated, _, err = sess.instanceList(ctx, acct, *app, "", "")
 			if err != nil {
 				log.Fatalf("deploy: list instances: %v", err)
 			}

@@ -826,6 +826,9 @@ func TestRunDomainsInstanceCatchall(t *testing.T) {
 	if !strings.HasSuffix(fc.lastDetachPath, "/domains/*.teams.example.com") {
 		t.Fatalf("detach path = %s", fc.lastDetachPath)
 	}
+	if !strings.Contains(buf.String(), "detached *.teams.example.com") {
+		t.Fatalf("stdout = %q, want the detached confirmation", buf.String())
+	}
 }
 
 // TestAPISessionDomainPlacements: domainPlacements GETs the placements door

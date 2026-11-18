@@ -25,8 +25,8 @@ import (
 
 func enrolFixture(t *testing.T) (*Server, managedBox, string, time.Time) {
 	t.Helper()
-	s, _, _, now := managedWorkerFixture(t)
-	now = time.Now().UTC()
+	s, _, _, _ := managedWorkerFixture(t)
+	now := time.Now().UTC()
 	b := workerStep(t, s, now)
 	key, _, err := openManagedEnrolKey(s.cfg.AlertSealKeyPath)
 	if err != nil {

@@ -147,7 +147,7 @@ func TestPutLinkChannelPrunesOnlyItsLink(t *testing.T) {
 	// L1 moves to acct2: its acct1 rows go; L2's acct1 row, L3's acct2 row,
 	// the acct1 fleet row and both ordinary rows stay.
 	putLink(t, reg, activeLink(testLinkA, "acct2", 3))
-	snap = assertOnlyChanged(t, "account change", snap, reg, hostL1Shop, hostL1Blog)
+	assertOnlyChanged(t, "account change", snap, reg, hostL1Shop, hostL1Blog)
 	assertGone(t, reg, hostL1Shop, hostL1Blog)
 
 	// An acct2 row on L1, then a write that revokes L1: only that row goes.

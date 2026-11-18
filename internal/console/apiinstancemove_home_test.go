@@ -213,6 +213,9 @@ func TestMoveDoorHomeStagingFromItsEdgesFile(t *testing.T) {
 	if code, _, out := rawReq(t, http.MethodPost, moveURL, token, `{"region":"ie"}`); code != http.StatusAccepted {
 		t.Fatalf("home with a data bucket = %d %s, want 202", code, out)
 	}
+	if n := homeMoveRegistrations(t, fx); n != 1 {
+		t.Fatalf("an accepted move registered %d moves, want 1", n)
+	}
 
 	// The list names the home by its name, and never as an empty code.
 	caps := map[string]placementCapability{

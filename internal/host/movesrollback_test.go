@@ -327,8 +327,8 @@ func TestRollbackDecisionConvertsTheMark(t *testing.T) {
 // they were. The open is the commit's path (Plan 3 Task 7).
 func TestRollbackCASLosesToCommit(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
 	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
+	ctx := context.Background()
 	h := newRollbackHarness(t)
 	h.step(t, provision.LandProbing, provision.LandProbed)
 	stale := h.read(t, p1Host)
@@ -375,8 +375,8 @@ func TestRollbackCASLosesToCommit(t *testing.T) {
 // park-local, and the target region's predecessors are covered.
 func TestReleaseIsCleanWhenNothingChanged(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
 	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
+	ctx := context.Background()
 	h := newRollbackHarness(t)
 	rewriteP1Claim(t, h.s, func(c *hostclaim.Claim) {
 		c.Holder.Admissions = append(c.Holder.Admissions, hostclaim.AdmissionRecord{Region: "uk", PredecessorRegion: "uk", Session: 3,
@@ -473,8 +473,8 @@ func TestReleaseBeforeProbingNeedsNoDigests(t *testing.T) {
 // return lane gets the staged seal's exact versions, as given.
 func TestReleaseIsDirtyWithoutSrcCovered(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
 	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
+	ctx := context.Background()
 	h := newRollbackHarness(t)
 	h.uncover(t)
 	staged := h.seal(t)
@@ -585,8 +585,8 @@ func decodeLTXDatabase(t *testing.T, body []byte, path string) ltx.Header {
 // the return seal names exactly it.
 func TestDirtyReturnSnapshotsTheStoppedDatabase(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
 	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
+	ctx := context.Background()
 	h := newRollbackHarness(t)
 	dbPath := provision.DefaultDBPath(h.tdir, p1Host)
 	d, err := sql.Open("sqlite", dbPath)
@@ -679,8 +679,8 @@ func TestDirtyReturnSnapshotsTheStoppedDatabase(t *testing.T) {
 // LeaseUntil + H, not before.
 func TestReturnLaneWriterIsGuarded(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
 	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
+	ctx := context.Background()
 	h := newRollbackHarness(t)
 	h.uncover(t)
 	h.rollBack(t)

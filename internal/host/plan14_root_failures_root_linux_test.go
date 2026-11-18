@@ -88,7 +88,7 @@ func TestPlan14SwapFailureHostileRootRunner(t *testing.T) {
 		}
 		return op()
 	})
-	b, err = rollout.OpenRootFailures(fault, "box/en/1")
+	_, err = rollout.OpenRootFailures(fault, "box/en/1")
 	if err == nil {
 		t.Fatal("owed directory sync admitted")
 	}

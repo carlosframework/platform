@@ -132,7 +132,7 @@ func TestGuardResumeCrashProjectionAndContracts(t *testing.T) {
 		denied(t, f, &p, []string{"home.operator.v1"})
 	}
 	oldProjection, _ := s.Projection()
-	s = f.step(t, c, s, guard.Resumed)
+	f.step(t, c, s, guard.Resumed)
 	// Durable guard publication without the record CAS must not open admission.
 	denied(t, f, &oldProjection, []string{"home.operator.v1"})
 	denied(t, f, nil, []string{"home.operator.v1"})
@@ -177,7 +177,7 @@ func TestGuardStaleWorkersAndExecutingRecovery(t *testing.T) {
 		t.Fatal("stale write did not preserve CAS conflict", e)
 	}
 	s := f.step(t, c, second, guard.Fenced)
-	s = f.step(t, c, s, guard.Executing)
+	f.step(t, c, s, guard.Executing)
 	afterCrash, e := f.repo.ReadGuard(ctx, f.identity.Host)
 	if e != nil {
 		t.Fatal(e)

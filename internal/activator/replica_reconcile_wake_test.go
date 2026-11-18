@@ -111,7 +111,7 @@ func TestReplicaReconcileMemberWakeVerifiesGeneration(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				recp, err = provision.ClearRecordReplicaAssignment(writeCtx, store, id, replicas.Expect{Incarnation: inc, Region: recp.Region, RecordSeq: recp.RecordSeq, Revision: recp.ReplicaAssignment.Revision})
+				_, err = provision.ClearRecordReplicaAssignment(writeCtx, store, id, replicas.Expect{Incarnation: inc, Region: recp.Region, RecordSeq: recp.RecordSeq, Revision: recp.ReplicaAssignment.Revision})
 				if err != nil {
 					t.Fatal(err)
 				}

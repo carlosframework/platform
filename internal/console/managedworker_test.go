@@ -143,7 +143,7 @@ func TestManagedDeadline(t *testing.T) {
 		t.Run(state, func(t *testing.T) {
 			s, p, _, now := managedWorkerFixture(t)
 			b := workerStep(t, s, now)
-			b = workerAdvance(t, s, b, func(b *managedBox) { b.State = state })
+			workerAdvance(t, s, b, func(b *managedBox) { b.State = state })
 			workerStep(t, s, now.Add(20*time.Minute-time.Second))
 			if got := workerBox(t, s); got.State == "failed" || got.State == "terminating" {
 				t.Fatal("early failure")
@@ -276,8 +276,8 @@ func TestManagedAcceptedTerminateAbsent(t *testing.T) {
 	for _, kind := range []string{"lost-response", "notfound", "crash-before-dispatch", "no-attempt", "different-id", "identity-empty", "stopped", "shutting-down"} {
 		t.Run(kind, func(t *testing.T) {
 			s, p, _, now := managedWorkerFixture(t)
-			b := workerStep(t, s, now)
-			b = workerStep(t, s, now.Add(20*time.Minute))
+			workerStep(t, s, now)
+			b := workerStep(t, s, now.Add(20*time.Minute))
 			spy := &managedComputeScript{Fake: p}
 			s.cfg.ManagedCompute = spy
 			switch kind {
@@ -843,9 +843,9 @@ func TestManagedFailedEnrolledBeforeTerminate(t *testing.T) {
 }
 
 func TestManagedWorkerClearsRetrySchedule(t *testing.T) {
-	s, _, b, now := managedWorkerFixture(t)
-	b = workerStep(t, s, now)
-	b = workerAdvance(t, s, b, func(b *managedBox) { b.NextCleanupAt = now.Add(time.Second) })
+	s, _, _, now := managedWorkerFixture(t)
+	b := workerStep(t, s, now)
+	workerAdvance(t, s, b, func(b *managedBox) { b.NextCleanupAt = now.Add(time.Second) })
 	b = workerStep(t, s, now.Add(time.Second))
 	if !b.NextCleanupAt.IsZero() {
 		t.Fatal("successful observation retained an expired retry time")

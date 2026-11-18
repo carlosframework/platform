@@ -1283,7 +1283,7 @@ func TestFreshResolverForgetEndsTheBackoff(t *testing.T) {
 // cost) to the zone, as main did. A new name never climbs: the cache
 // hears nothing below the registrable domain.
 func TestFreshResolverUpgradeClimbsPastNonZoneLabels(t *testing.T) {
-	w, last := deepWorld(t)
+	w, _ := deepWorld(t)
 	ips, err := w.resolver(clock()).ResolveUpgrade(deepGapName)
 	if err != nil || len(ips) != 1 || ips[0] != edgeIP {
 		t.Fatalf("ResolveUpgrade = %v, %v; want [%s] from a.b.c.d.example.com", ips, err, edgeIP)
@@ -1292,7 +1292,7 @@ func TestFreshResolverUpgradeClimbsPastNonZoneLabels(t *testing.T) {
 	if got := strings.Join(w.cached, ","); got != want {
 		t.Fatalf("cached queries = %s, want %s", got, want)
 	}
-	w, last = deepWorld(t)
+	w, last := deepWorld(t)
 	if ips, err := w.resolver(clock()).Resolve(deepGapName); err == nil {
 		t.Fatalf("Resolve = %v, want the new name's walk refused at the referral bound", ips)
 	}

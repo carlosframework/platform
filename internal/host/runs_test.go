@@ -179,11 +179,11 @@ func TestRunsWorkerForwardsACancelToItsRun(t *testing.T) {
 	w := testWorker(s, runOwnedRoute(runHost), "box-1", "boot-1", &l)
 	h := newRunHandle()
 	w.active[id] = h
-	got, err := provision.SetRecordRun(context.Background(), s, "bab", "shop", runHost, provision.RunPick(id, "box-1", "boot-1", time.Now().Add(time.Hour)))
-	if err != nil {
+	if _, err := provision.SetRecordRun(context.Background(), s, "bab", "shop", runHost, provision.RunPick(id, "box-1", "boot-1", time.Now().Add(time.Hour))); err != nil {
 		t.Fatal(err)
 	}
-	if got, err = provision.SetRecordRun(context.Background(), s, "bab", "shop", runHost, provision.RunCancelTransition(id)); err != nil {
+	got, err := provision.SetRecordRun(context.Background(), s, "bab", "shop", runHost, provision.RunCancelTransition(id))
+	if err != nil {
 		t.Fatal(err)
 	}
 	w.consider(context.Background(), *got)

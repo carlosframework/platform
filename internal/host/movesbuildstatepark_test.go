@@ -27,6 +27,7 @@ func TestALandingOntoALocationHoldingABuildStateCompletes(t *testing.T) {
 	h := newLandingHarness(t)
 	storeState(h.phase1Harness, "data-ie", cutRoot+"/build-state.json", "v6")
 	h.flip(t)
+	//lint:ignore SA4006 the residue is planted here, before the landing; keys is read after the parked flow's skip comes off
 	keys := h.residue(t)
 	dst := cutRoot + "/build-state.json"
 	if _, err := h.vs.PutIfAbsent(context.Background(), "data-uk", dst, []byte(p1StateBody("v3"))); err != nil {

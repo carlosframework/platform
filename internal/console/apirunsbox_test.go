@@ -689,7 +689,7 @@ func TestRunRelayRequestBudget(t *testing.T) {
 			runChunk(t, ws, 2, runs.StreamOut, []byte("two\n"))
 			runEndAck(t, ws, runs.Result{Box: "box-a", LastSeq: 2})
 			fx.srv.runRelays.relays.Wait()
-			got := counts{}
+			var got counts
 			stable := time.Now().Add(5 * time.Second)
 			for {
 				mu.Lock()

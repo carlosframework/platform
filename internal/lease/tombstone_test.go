@@ -668,6 +668,9 @@ func TestLiftTombstoneAlreadyLifted(t *testing.T) {
 			t.Fatalf("already lifted: lifted %v err %v", lifted, err)
 		}
 	}
+	if s.writeCount() != writes {
+		t.Fatal("lifting a lifted tombstone again wrote")
+	}
 	// An own tombstone that simply ran out is lifted too.
 	s.putLock(t, tombLoc, tombMove, 4, time.Now().Add(-48*time.Hour))
 	writes = s.writeCount()

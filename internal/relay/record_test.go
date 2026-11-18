@@ -29,8 +29,8 @@ func TestRecordRoundTrip(t *testing.T) {
 	if _, err := PutRecord(ctx, s, "abc", "meet", &Record{}, "stale-etag"); !errors.Is(err, release.ErrCASConflict) {
 		t.Fatalf("stale put = %v, want CAS conflict", err)
 	}
-	r, _, _ = GetRecord(ctx, s, "abc", "meet")
-	if !r.Enabled || r.Op != 1 {
-		t.Fatalf("record = %+v", r)
+	r, got, err := GetRecord(ctx, s, "abc", "meet")
+	if err != nil || !r.Enabled || r.Op != 1 || got != etag {
+		t.Fatalf("record = %+v etag %q %v, want the put's etag %q", r, got, err, etag)
 	}
 }

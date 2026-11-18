@@ -43,7 +43,7 @@ func TestEnvironmentUserNameAndCallerParsing(t *testing.T) {
 
 func TestEnableEnvironmentMintsADistinctCredentialIntoTheOwnedBundle(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	rec, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
+	_, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +61,7 @@ func TestEnableEnvironmentMintsADistinctCredentialIntoTheOwnedBundle(t *testing.
 		t.Fatal(err)
 	}
 	before, _ := appconfig.Get(ctx, s, "bag", "harbourmail")
-	rec, err = EnableEnvironment(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", "team", now)
+	rec, err := EnableEnvironment(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", "team", now)
 	if err != nil {
 		t.Fatalf("EnableEnvironment: %v", err)
 	}

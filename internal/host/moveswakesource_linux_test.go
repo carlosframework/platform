@@ -760,8 +760,8 @@ func mwDeclare(t *testing.T, f *rcFixture) (ed25519.PublicKey, string, string) {
 // restore does not contain the move id's generation) and the uncovered cut
 // at the seal's maximum; the source restores its own baseline.
 func TestLostTargetRecoveryRunsAgainstARealDeclaration(t *testing.T) {
-	ctx := t.Context()
 	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
+	ctx := t.Context()
 	f := newRCFixture(t, rcClean)
 	pub, lossID, rb := mwDeclare(t, f)
 	o := f.read()

@@ -628,8 +628,8 @@ func (failingList) ListVersions(context.Context, string, string) ([]lease.Object
 // or that is not the source baseline, waits (hostbox.ErrChanged), which the
 // probe adapter turns into another pass.
 func TestLossSourcesReadOnlyTheRestorePlan(t *testing.T) {
-	ctx := context.Background()
 	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
+	ctx := context.Background()
 	f := newRCFixture(t, rcClean)
 	pub := f.declare(false, []hostclaim.WriteSource{rcCutSource()}, rcBeforeTarget)
 	o := f.read()
@@ -663,8 +663,8 @@ func TestLossSourcesReadOnlyTheRestorePlan(t *testing.T) {
 // lineage link and the source baseline before the CAS, as every recovery
 // admission does.
 func TestRecoveryAdmissionEvidenceAcceptsTheFrozenMaximum(t *testing.T) {
-	ctx := context.Background()
 	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
+	ctx := context.Background()
 	f := newRCFixture(t, rcClean)
 	pub := f.declare(false, []hostclaim.WriteSource{rcCutSource()}, rcBeforeTarget)
 	o := f.read()
@@ -838,8 +838,8 @@ func TestLostTargetReturnDeclaresEverySessionOnce(t *testing.T) {
 // mv's generation) is declared lost. The validated source carries the same
 // 0, which the claim compares (lost.go:194).
 func TestLostTargetGenerationOutsideTheRestoreDeclaresAllItsWrites(t *testing.T) {
-	ctx := context.Background()
 	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
+	ctx := context.Background()
 	f := newRCFixture(t, rcClean)
 	// The target's own bucket, which the source never reads: t2 restarted
 	// at [1, 1] and holds TXID 2.

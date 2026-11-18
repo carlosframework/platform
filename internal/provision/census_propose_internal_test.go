@@ -343,12 +343,12 @@ func TestCensusNamesWholeKeys(t *testing.T) {
 
 // A body change to a unit whose key has a space is still an approval.
 func TestCensusClassifiesAKeyWithASpace(t *testing.T) {
-	got, inv, seal := proposeFixture(t)
+	got, inv, _ := proposeFixture(t)
 	key := "internal/a/t.go:type gen"
 	e := classifiedRootRead{rootReadEntry: rootReadEntry{File: "internal/a/t.go", Unit: "type gen", Kinds: "registry:Host@3", Digest: strings.Repeat("7", 64)}, Class: "legacy", Task: "accepted-legacy", Basis: "accepted-legacy;rev3=J1;basis=root-route"}
 	inv.Entries[key], inv.Frozen[key] = e, e
 	inv.Legacy[rootReadLegacyFingerprint(e)] = true
-	seal = rootReadLegacySeal(inv)
+	seal := rootReadLegacySeal(inv)
 	got.Entries = append(got.Entries, e.rootReadEntry)
 	got.Declarations[key] = e.Digest
 	change(&got, key, "registry:Host@4", strings.Repeat("8", 64))

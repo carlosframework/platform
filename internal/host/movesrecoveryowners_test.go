@@ -688,13 +688,13 @@ func TestRevertProbeAdmitsUncovered(t *testing.T) {
 // the recovery owners, and the moving kind nothing; without C8 the
 // recovery kinds refuse, typed, while the landing is unchanged.
 func TestMovesOwnersDispatchByKind(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	ctx := t.Context()
 	dispatch := func(m *movesProbeOwners) ClaimOwnerDispatch {
 		owners := m.MovesOwners(&movesProbeAttempts{}).ClaimKindOwners
 		return ClaimOwnerDispatch{Moves: &owners}
 	}
 
-	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	landing := newPOFixture(t)
 	landing.owners.Files = &rcFiles{f: landing}
 	in, err := dispatch(landing.owners).Select(ctx, landing.route, landing.read(), poProbe)

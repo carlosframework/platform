@@ -252,10 +252,10 @@ func TestManagedPublicationRefreshBudget(t *testing.T) {
 		}
 	})
 	t.Run("crash-after-attempt", func(t *testing.T) {
-		s, b, now := readyFixture(t)
+		s, _, now := readyFixture(t)
 		st := countReadiness(s)
 		st.failPut = true
-		b = workerStep(t, s, now)
+		b := workerStep(t, s, now)
 		st.failPut = false
 		// The attempt stamp was written, then the process died before any
 		// observation: the old passing checks must not authorize a PUT.

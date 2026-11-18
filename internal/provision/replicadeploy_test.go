@@ -236,7 +236,7 @@ func TestReplicaReleaseLegalTransitions(t *testing.T) {
 				t.Fatalf("begin replay: %+v %v", replay, err)
 			}
 			d.Phase = "releasing"
-			r, err = SetRecordReplicaRelease(ctx, s, id, 1, d)
+			_, err = SetRecordReplicaRelease(ctx, s, id, 1, d)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -386,11 +386,11 @@ var swapTarget = replicas.Build{Version: "v2", Digest: "canonical-2"}
 func newSwapWorld(t *testing.T, phases ...string) *swapWorld {
 	t.Helper()
 	ctx, s, _, id, want := assignmentFixture(t)
-	rec, err := SetRecordReplicaAssignment(ctx, s, id, want, replicas.Assignment{Desired: 2, Boxes: []string{"a", "b"}})
+	_, err := SetRecordReplicaAssignment(ctx, s, id, want, replicas.Assignment{Desired: 2, Boxes: []string{"a", "b"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec, err = SetRecordCoordinator(ctx, s, id, replicas.CoordinatorChange{Op: "acquire", Box: "a", BootID: "boot"}, time.Now())
+	rec, err := SetRecordCoordinator(ctx, s, id, replicas.CoordinatorChange{Op: "acquire", Box: "a", BootID: "boot"}, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}

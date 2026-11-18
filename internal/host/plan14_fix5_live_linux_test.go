@@ -167,7 +167,7 @@ func fix5Run(t *testing.T, kind, history string, main bool) []fix5Result {
 	pr := f.e.root
 	pr.obs = observer
 	restart := rootRestartRouteWith(f.e.root.reg, u, f.u.opt, getenv, observer.recordSettled(f.e.bake), f.c)
-	rollback := rollbackUnitRestart(f.e.root.reg, u, f.u.opt, getenv, f.c)
+	var rollback func(string) error
 	startChecks := f.c
 	startChecks.legacyStart = u.Start
 	start := rollbackUnitRestart(f.e.root.reg, u, f.u.opt, getenv, startChecks)

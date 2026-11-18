@@ -1245,13 +1245,12 @@ func TestReusedVerdictCarriesNoProvenance(t *testing.T) {
 	s, sc, idx, bucket := queueFixture(t, 1)
 
 	// Pre-tag the object at its current version, as a sweep would have.
-	obj := ScanObject{Key: objectName(0), ETag: "etag-" + objectName(0), Size: 10}
 	status, seen, err := sc.Status(ctx, bucket, objectName(0))
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = status
-	obj = seen
+	obj := seen
 	sc.Put(bucket, objectName(0), obj.Version(), VerdictClean)
 	enqueueN(t, s, idx, 1)
 

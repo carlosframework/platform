@@ -32,7 +32,7 @@ func TestPlan10G2ReadAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	o, err = hostclaim.Update(ctx, f.claims, o, func(c *hostclaim.Claim) error {
+	_, err = hostclaim.Update(ctx, f.claims, o, func(c *hostclaim.Claim) error {
 		c.Op = hostclaim.Op{Kind: hostclaim.KindLanding, ID: "m1", Phase: hostclaim.PhaseProbing, Exec: "box-1", Participants: []string{"box-0", "box-1"}, Intent: map[string]string{"source": "box-0", "target": "box-1", "to": "ie"}}
 		return nil
 	})

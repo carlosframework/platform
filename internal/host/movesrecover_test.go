@@ -661,8 +661,8 @@ func TestSourceRecoveryNeverReverifiesAfterProbing(t *testing.T) {
 // (TestBoxClosesAreRecordFirst).
 func TestRolledBackFinalizationReleasesTheClaim(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
 	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
+	ctx := context.Background()
 	h := newRecoverHarness(t, false)
 	h.released(t)
 	h.srcPass(t)

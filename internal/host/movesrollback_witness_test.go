@@ -43,8 +43,8 @@ func sourceGenerationObjects(h *recoverHarness) map[string]fakeMoveObject {
 // Commit covers the record (hostclaim's half of the witness).
 func TestRollbackBaselineSurvivesTheCleanReturn(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
 	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
+	ctx := context.Background()
 	h := newRecoverHarness(t, false)
 	baseline := sourceGenerationObjects(h)
 	if len(baseline) == 0 {

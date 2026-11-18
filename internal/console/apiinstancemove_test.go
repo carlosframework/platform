@@ -1384,7 +1384,6 @@ func TestMoveDoorGateSentences(t *testing.T) {
 			check("instance GET, ambiguous account", http.MethodGet, u+"/st.go.tito.io", "", http.StatusConflict, ambiguousLegacy)
 			check("channels GET, ambiguous account", http.MethodGet, fx.ts.URL+"/api/cli/apps/bab/titogo/channels", "", http.StatusConflict, ambiguousLegacy)
 			check("app create, ambiguous account", http.MethodPost, fx.ts.URL+"/api/cli/apps/bab/new", `{"name":"other"}`, http.StatusConflict, ambiguousLegacy)
-			u = u + "?exact=sqid"
 			// The shared instance gate: the rate limit, spent last.
 			for i := 0; i < cliInstanceBurst; i++ {
 				fx.srv.cli.instances.allow(hashToken(token), time.Now())

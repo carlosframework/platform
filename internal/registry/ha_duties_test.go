@@ -259,8 +259,8 @@ func TestHAAdoptDutyPersistence(t *testing.T) {
 	ctx := context.Background()
 	s := adoptState(t, r)
 	ok, err := r.CompareDuty(ctx, "shop.example.com", "life", s.Revision, DutyState{Basis: "adopted"})
-	if ok {
-		t.Fatal("minted adoption without receipt")
+	if ok || err != nil {
+		t.Fatalf("adoption without a receipt = %v %v, want a refusal that is not an error", ok, err)
 	}
 	ok, err = r.CompareDuty(ctx, "shop.example.com", "life", s.Revision, DutyState{Basis: "local-release", HolderRef: "peer", HolderIID: "i-peer"})
 	if err != nil || !ok {

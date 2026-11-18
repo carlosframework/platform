@@ -147,7 +147,9 @@ func (w *ControlWriter) ReconcileMailGate(ctx context.Context, gateID string, mi
 		if err != nil {
 			return MailGateReconciliation{}, err
 		}
-		if tag, err = w.raw.Put(ctx, MailGateKey, body, tag); err != nil {
+		// The fenced revision is what step 4 checks: it re-reads the gate
+		// and its tag, so this write's tag is not kept.
+		if _, err = w.raw.Put(ctx, MailGateKey, body, tag); err != nil {
 			return MailGateReconciliation{}, err
 		}
 	}

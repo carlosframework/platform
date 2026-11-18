@@ -422,13 +422,14 @@ func (s *Server) startGen(w http.ResponseWriter, r *http.Request, req request) {
 	// straight away, so the next reference reads the drop-in fresh: the
 	// common case needs no reload, which on a small box was a third of the
 	// whole wake. The check is the same either way (genDropInApplied).
-	slice, applied, tierSet := s.genView(ctx, req.host, unit, req.tier)
+	_, applied, tierSet := s.genView(ctx, req.host, unit, req.tier)
 	if !applied {
 		reloadStart := time.Now()
 		if out, err := s.Systemctl(ctx, "daemon-reload"); err != nil {
 			fail(http.StatusBadGateway, "daemon-reload: "+strings.TrimSpace(out+" "+err.Error()))
 			return
 		}
+		var slice string
 		if slice, applied, tierSet = s.genView(ctx, req.host, unit, req.tier); !applied {
 			fail(http.StatusBadGateway, "not starting "+unit+": its drop-in did not apply (slice "+strconv.Quote(slice)+")")
 			return

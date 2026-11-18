@@ -473,9 +473,13 @@ var groupNameProducerInventory = map[string]string{
 	"../domains/namespacealiases.go:deriveNamespaceAliases": "b4066d58cc5618c1323dadfc885d940143ba3abbcee0287df9639578e45fb67d",
 	"../domains/namespacealiases.go:repairNamespaceStatus":  "1b9bae5baa6aeb724e484f17edaaafecc1df9d249f7c8723e9581be83b0536c0",
 	"../domains/aliases.go:deriveRegional":                  "79fd7c432e6b0a9ffd945312851e52af2c450769416ef44ff9a4bea681b44cde",
-	"../domains/reconcile.go:Reconcile":                     "8b2848535d0a15117d578ac28c7486997c6ad8960b58b6dca5d4b35cde14eed0",
-	"../domains/reconcile.go:mintedRoute":                   "dbd2211f62fc606661c6d8258ecfbf18f0b3c865e775522c5b363d01c442fca9",
-	"../edge/assetcatch.go:*Edge.AssetOwners":               "2b9ce5620a6defa16f12cb38d389ac59aa594049d37d84746f0a76419ab05b5f",
+	// staticcheck SA4006: the canary pass drops appKeyOwner's app, which
+	// canaryPointer (built on appKeyOwner for the same key) replaced before
+	// any read; every canary name is minted from the same values; no name
+	// class.
+	"../domains/reconcile.go:Reconcile":       "99411971c4ecde7c00124e78e87f4231a06b174bea31826eb7a88eccdb98b560",
+	"../domains/reconcile.go:mintedRoute":     "dbd2211f62fc606661c6d8258ecfbf18f0b3c865e775522c5b363d01c442fca9",
+	"../edge/assetcatch.go:*Edge.AssetOwners": "2b9ce5620a6defa16f12cb38d389ac59aa594049d37d84746f0a76419ab05b5f",
 	// Name resolution and owner binding unchanged in class; farForward now resolves owner and destination from one snapshot via backhaul; no new name class produced.
 	"../edge/assetcatch.go:*Edge.serveAssetFar": "775ee62d683e07fbcee8a9ea21e03b0b364a5d07aadef8f333da37985c2eaa9b",
 	// Demo protections wrap existing proxies and retain refusal-only names.

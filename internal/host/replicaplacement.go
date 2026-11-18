@@ -123,7 +123,9 @@ func (w *replicaPlacementWorker) run(ctx context.Context, now time.Time) {
 		} else if err == nil && a.Contains(w.box) && rt != nil && rt.ReplicaIncarnation == inc && rt.ReplicaRevision == a.Revision && provision.ReplicaCoordinatorBox(&rec, now) == w.box && w.coordinator != nil {
 			if _, err = w.coordinator.Acquire(rctx, id); err == nil && w.publisher != nil {
 				// Acquire's new term reaches the publisher through the next record pass.
-				done, err = w.publisher.publishCurrent(rctx, rec, *rt)
+				// publishCurrent answers false with every error, so done alone
+				// decides the retry. Like Acquire's, the error is not logged.
+				done, _ = w.publisher.publishCurrent(rctx, rec, *rt)
 			}
 		}
 		cancel()
