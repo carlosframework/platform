@@ -2257,6 +2257,68 @@ func firstSegmentClean(p string) string {
 	return firstSegment(path.Clean(p))
 }
 
+// withDeclaredBodyEnd gives an HTTP/1 request with a declared
+// Content-Length a body that answers EOF itself once those bytes have been
+// read (#1032).
+//
+// After a proxy's transport has sent the declared bytes upstream, it reads
+// the body once more to confirm EOF before it counts the request as
+// written. On HTTP/1.1 net/http may close the server's request body when it
+// flushes the response head, so an upstream that answers the moment it has
+// the body (a forwarded db read streams at once) can make that read land on
+// a closed body. The read fails ("invalid Read on closed Body"), the
+// transport closes the upstream connection, and the streamed answer is cut
+// after its first bytes. With the end answered here, the confirming read
+// never reaches the server's body. On HTTP/1 the server's framing has
+// already ended the body at that length, so the EOF is the one it would
+// give.
+//
+// HTTP/2 is left alone: there the declared bytes arriving do not end the
+// stream (trailers, a reset or excess DATA come on a later read), and the
+// server never closes the body under a handler, so the race does not exist.
+//
+// Full duplex (ResponseController.EnableFullDuplex) would also keep the
+// body open, but then a transport goroutine still reading the body after
+// the handler returns races the server's read of the next request on the
+// same connection, which net/http answers with a panic.
+func withDeclaredBodyEnd(r *http.Request) *http.Request {
+	if r.ProtoMajor != 1 || r.ContentLength <= 0 || r.Body == nil || r.Body == http.NoBody {
+		return r
+	}
+	out := r.WithContext(r.Context())
+	out.Body = &declaredBody{ReadCloser: r.Body, left: r.ContentLength}
+	return out
+}
+
+// declaredBody is a request body that ends after its declared length.
+//
+// Reads are serialised, as net/http's own body serialises them: the
+// transport and an early answer's cleanup (finishEarlyAnswer) may read at
+// the same time, and left must count both. Close does not take mu, so it
+// reaches the body under a pending read exactly as it did before.
+type declaredBody struct {
+	io.ReadCloser
+	mu   sync.Mutex
+	left int64
+}
+
+func (b *declaredBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.left <= 0 {
+		return 0, io.EOF
+	}
+	if int64(len(p)) > b.left {
+		p = p[:b.left]
+	}
+	n, err := b.ReadCloser.Read(p)
+	b.left -= int64(n)
+	if b.left <= 0 && err == nil {
+		err = io.EOF
+	}
+	return n, err
+}
+
 func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// A linked request (ServeLinked) is pinned to one published app: every
 	// handler below that is the edge's own, rather than a stage on the way
@@ -2274,7 +2336,9 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// flight here is one the drain waits for, and ends at its bound.
 	// After the drain's final barrier a new request is refused at once
 	// through the bounded exit, with today's answer: never forwarded.
-	r, untrack, admitted := e.conns.track(w, r)
+	// The tracked request's body ends at its declared length
+	// (withDeclaredBodyEnd, #1032): everything below may proxy it.
+	r, untrack, admitted := e.conns.track(w, withDeclaredBodyEnd(r))
 	if !admitted {
 		handoverExit(w, r, answerHolderUnreachable)
 		return
