@@ -195,9 +195,11 @@ func TestEdgeFilesUnavailableByCause(t *testing.T) {
 		http.Error(w, "busy", http.StatusServiceUnavailable)
 	}))
 	t.Cleanup(backend.Close)
-	dead := httptest.NewServer(http.NotFoundHandler())
-	deadAddr := dead.Listener.Addr().String()
-	dead.Close() // nothing listens here now: every dial is refused
+	// Port 1 on loopback: nothing listens there and an unprivileged test
+	// cannot bind it, so every dial is refused. A closed test server's port
+	// is not safe: on a busy CI runner another test can take it before the
+	// dial, and the edge then reaches a live server (seen on CI).
+	deadAddr := "127.0.0.1:1"
 
 	reg := openReg(t)
 	for _, rt := range []registry.Route{
