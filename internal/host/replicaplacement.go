@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"slices"
 	"strings"
@@ -21,6 +22,9 @@ type replicaPlacementWork struct {
 	retry time.Time
 	delay time.Duration
 	done  bool
+	// logged: this backoff step has reported its failure. A step ends when
+	// the backoff advances; attempts a moved record repeats at once share it.
+	logged bool
 }
 
 type replicaPlacementWorker struct {
@@ -57,6 +61,7 @@ func (w *replicaPlacementWorker) observe(rec provision.Record) {
 		old.retry = time.Time{}
 		old.delay = 0
 		old.done = false
+		old.logged = false
 	}
 	old.rec = rec
 	w.pending[rec.Host] = old
@@ -103,14 +108,24 @@ func (w *replicaPlacementWorker) run(ctx context.Context, now time.Time) {
 		}
 		inc, err := provision.Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
 		if err != nil {
+			// Skipped with no backoff, so every tick comes back here: one line
+			// for each assignment.
+			if w.firstSkipReport(rec) {
+				logReplicaPlacementFailure(rec.Host, "incarnation", err)
+			}
 			continue
 		}
 		id := replicas.Identity{Account: rec.Account, App: rec.App, Host: rec.Host, Incarnation: inc}
 		rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		done := false
+		var step string
+		var failure error
 		// Serialize local removal/proof against reconcile minting a new lifetime.
 		reconcileMu.Lock()
 		rt, err := w.reg.Get(rec.Host)
+		if err != nil {
+			step, failure = "read route", err
+		}
 		proven := false
 		if err == nil && slices.Contains(a.Retiring, w.box) && rt == nil && w.quiet != nil && w.quiet(rec.Host) && w.empty != nil {
 			proof := provision.RouteFor(rec, w.dataDir, "", false, nil)
@@ -120,29 +135,70 @@ func (w *replicaPlacementWorker) run(ctx context.Context, now time.Time) {
 		if proven && w.retired != nil {
 			err = w.retired(rctx, id, a.Revision)
 			done = err == nil || errors.Is(err, replicas.ErrFenced)
+			if !done {
+				step, failure = "retire", err
+			}
 		} else if err == nil && a.Contains(w.box) && rt != nil && rt.ReplicaIncarnation == inc && rt.ReplicaRevision == a.Revision && provision.ReplicaCoordinatorBox(&rec, now) == w.box && w.coordinator != nil {
-			if _, err = w.coordinator.Acquire(rctx, id); err == nil && w.publisher != nil {
+			if _, err = w.coordinator.Acquire(rctx, id); err != nil {
+				step, failure = "acquire", err
+			} else if w.publisher != nil {
 				// Acquire's new term reaches the publisher through the next record pass.
 				// publishCurrent answers false with every error, so done alone
-				// decides the retry. Like Acquire's, the error is not logged.
-				done, _ = w.publisher.publishCurrent(rctx, rec, *rt)
+				// decides the retry.
+				if done, err = w.publisher.publishCurrent(rctx, rec, *rt); err != nil {
+					step, failure = "publish", err
+				}
 			}
 		}
 		cancel()
 		w.mu.Lock()
 		current := w.pending[rec.Host]
-		if current.rec.RecordSeq == rec.RecordSeq && current.rec.CreatedAt == rec.CreatedAt && current.rec.ReplicaAssignment != nil && current.rec.ReplicaAssignment.Revision == a.Revision {
+		sameAssignment := current.rec.CreatedAt == rec.CreatedAt && current.rec.ReplicaAssignment != nil && current.rec.ReplicaAssignment.Revision == a.Revision
+		// An attempt the assignment has moved past answers for its own step.
+		logged := p.logged
+		if sameAssignment {
+			logged = current.logged
+		}
+		// A worker stopping fails what it was doing; that is not news.
+		report := failure != nil && !logged && ctx.Err() == nil
+		if sameAssignment && current.rec.RecordSeq == rec.RecordSeq {
 			if done {
 				current.done = true
 				w.pending[rec.Host] = current
 			} else {
 				p.delay = min(max(p.delay*2, time.Second), time.Minute)
 				p.retry = now.Add(p.delay)
+				p.logged = false
 				w.pending[rec.Host] = p
 			}
+		} else if sameAssignment && report {
+			current.logged = true
+			w.pending[rec.Host] = current
 		}
 		w.mu.Unlock()
+		if report {
+			logReplicaPlacementFailure(rec.Host, step, failure)
+		}
 	}
+}
+
+// firstSkipReport says whether rec's assignment has yet to report a failure
+// that skips the attempt, and marks it reported. observe clears the mark when
+// the assignment changes.
+func (w *replicaPlacementWorker) firstSkipReport(rec provision.Record) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	current, ok := w.pending[rec.Host]
+	if !ok || current.logged || current.rec.CreatedAt != rec.CreatedAt || current.rec.ReplicaAssignment == nil || current.rec.ReplicaAssignment.Revision != rec.ReplicaAssignment.Revision {
+		return false
+	}
+	current.logged = true
+	w.pending[rec.Host] = current
+	return true
+}
+
+func logReplicaPlacementFailure(host, step string, err error) {
+	log.Printf("agent: replica placement %s: %s failed, will retry: %v", host, step, err)
 }
 
 func newReplicaPlacementWorker(ctx context.Context, reg *registry.Registry, svc *activator.Service, backend *activator.ExecBackend, publisher *statelessBindingPublisher, base, token, dataDir string) *replicaPlacementWorker {

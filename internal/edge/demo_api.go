@@ -120,6 +120,7 @@ func (e *Edge) serveDemoAPIAlias(w http.ResponseWriter, r *http.Request, host st
 		return false
 	}
 	dw := &demoAPIResponseWriter{ResponseWriter: w, header: make(http.Header)}
+	defer func() { finishEarlyAnswer(w, dw.body) }()
 	defer dw.finish()
 	if !allowed {
 		dw.WriteHeader(http.StatusNotFound)
@@ -130,6 +131,14 @@ func (e *Edge) serveDemoAPIAlias(w http.ResponseWriter, r *http.Request, host st
 	// refusal, so a client waiting for the response can stall both edges.
 	// HTTP/2 already permits concurrent reads and writes.
 	_ = http.NewResponseController(w).EnableFullDuplex()
+	// Full duplex lets the proxy's transport still be reading the body when
+	// the handler returns. If net/http then reads the next request from this
+	// connection it panics, and an unfinished chunked body is misread as a
+	// request (#1248). So an HTTP/1 answer that beats the body closes the
+	// connection (demoAPIResponseWriter.WriteHeader, finishEarlyAnswer).
+	if r.ProtoMajor == 1 {
+		r, dw.body = watchBody(r)
+	}
 	_, door := doorCallerFrom(r.Context())
 	if door || hopDoorFrom(r.Context()) || fromTunnel(r.Context()) || hopPresent && !hopped {
 		demoAPIUnavailable(dw)
@@ -272,6 +281,8 @@ type demoAPIResponseWriter struct {
 	header    http.Header
 	committed bool
 	trailers  []string
+	// body is the HTTP/1 request body still being relayed, nil otherwise.
+	body *streamedBody
 }
 
 func (w *demoAPIResponseWriter) Header() http.Header         { return w.header }
@@ -291,6 +302,10 @@ func (w *demoAPIResponseWriter) WriteHeader(code int) {
 	}
 	if code >= 200 {
 		w.committed = true
+		if w.body != nil && !w.body.done.Load() {
+			dst.Set("Connection", "close")
+			w.body.closing.Store(true)
+		}
 		for _, v := range h.Values("Trailer") {
 			for _, n := range strings.Split(v, ",") {
 				w.trailers = append(w.trailers, http.CanonicalHeaderKey(strings.TrimSpace(n)))

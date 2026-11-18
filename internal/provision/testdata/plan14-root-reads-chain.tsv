@@ -250,3 +250,4 @@ plan14-root-reads-aws-followups-1143.tsv	33e5eaaa9b2d80f6f8f5de8d04e908e39ecfc82
 plan14-root-reads-fix-dbforward-reuse-1032.tsv	ec3c40098ec0a652c735d54925f334b9b9680c9e2b6cd0c3d9497b8a615fb86f
 plan14-root-reads-staticcheck-sa1012.tsv	5fcd060180e923773dad3faee7cc60ee250779a242b1dc14f4576f413dc8a774
 plan14-root-reads-staticcheck-sa1019.tsv	f9be26c06eb1c844b91a75f65faa51997048cb2900f3ed078be2ae28c65c0e98
+plan14-root-reads-small-fixes-1246-1248.tsv	c6d366dcf2211b714977b7a69180289555b362dfe5f36a5780af90b5ece82998
