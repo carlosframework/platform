@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 )
@@ -10,7 +11,7 @@ import (
 // this write. Replay accepts only the exact resulting row, including ownership.
 func (r *Registry) MaterializeTimerRegistration(t Timer, expected string) (*Timer, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "MaterializeTimerRegistration", T: t, Expected: expected}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "MaterializeTimerRegistration", T: t, Expected: expected}, nil)
 		return out.Timer, err
 	}
 	if !t.ClaimOwnership.Valid() || t.Registration == "" || t.Registration != t.ClaimRowID {
@@ -72,7 +73,7 @@ func (r *Registry) MaterializeTimerRegistration(t Timer, expected string) (*Time
 // copied registration but another installation's ownership.
 func (r *Registry) DeleteTimerOwnedRegistration(t Timer) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "DeleteTimerOwnedRegistration", T: t}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "DeleteTimerOwnedRegistration", T: t}, nil)
 		return err
 	}
 	if !t.ClaimOwnership.Valid() || t.Registration == "" || t.Registration != t.ClaimRowID {

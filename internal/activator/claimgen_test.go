@@ -275,7 +275,7 @@ func TestAClaimedPlannedWakeOnAClosedLaunchRecordsNoFailure(t *testing.T) {
 	if !errors.Is(err, ErrClaimIsolationUnavailable) || !errors.Is(err, errClaimsAdmission) {
 		t.Fatalf("startAdmitted = %v, want the closed launch as the admission's refusal", err)
 	}
-	if got := classifyStep(nil, err); got != stepStale {
+	if got := classifyStep(context.Background(), err); got != stepStale {
 		t.Fatalf("classifyStep = %v, want stepStale", got)
 	}
 	if prepares != 1 || restores != 1 {

@@ -225,7 +225,7 @@ func (r *Registry) freshFleetsConn() (*sql.DB, error) {
 // UpsertFleet inserts or updates a fleet's account/bucket linkage by name.
 func (r *Registry) UpsertFleet(f Fleet) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "UpsertFleet", F: f}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "UpsertFleet", F: f}, nil)
 		return err
 	}
 
@@ -255,7 +255,7 @@ ON CONFLICT(name) DO UPDATE SET
 // call makes no change to the existing row at all — not even a rev bump.
 func (r *Registry) CreateFleet(f Fleet) (created bool, err error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "CreateFleet", F: f}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "CreateFleet", F: f}, nil)
 		return out.Changed, err
 	}
 
@@ -330,7 +330,7 @@ func (r *Registry) FleetOwners() (map[string]string, error) {
 // ListFleets returns every fleet, ordered by name, over a fresh connection.
 func (r *Registry) ListFleets() ([]Fleet, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "ListFleets"}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "ListFleets"}, nil)
 		return out.Fleets, err
 	}
 
@@ -373,7 +373,7 @@ func (r *Registry) SetFleetSecretsKey(name, pub, fp, by string, at int64) error 
 		return fmt.Errorf("fleet %q: a secrets key and its fingerprint are set together", name)
 	}
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetFleetSecretsKey", Name: name, Pub: pub, KeyFP: fp, By: by, At: at}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetFleetSecretsKey", Name: name, Pub: pub, KeyFP: fp, By: by, At: at}, nil)
 		return err
 	}
 
@@ -453,7 +453,7 @@ const sqliteConstraintUnique = 2067
 // an actual failure below.
 func (r *Registry) AddFleetBox(b FleetBox) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "AddFleetBox", B: b}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "AddFleetBox", B: b}, nil)
 		return err
 	}
 
@@ -521,7 +521,7 @@ WHERE fleet_boxes.status <> 'active'`,
 // changes no length Fingerprint could otherwise key off.
 func (r *Registry) SetFleetBoxToken(fleet, label, tokenHash string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetFleetBoxToken", Fleet: fleet, Label: label, TokenHash: tokenHash}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetFleetBoxToken", Fleet: fleet, Label: label, TokenHash: tokenHash}, nil)
 		return err
 	}
 
@@ -552,7 +552,7 @@ func (r *Registry) SetFleetBoxToken(fleet, label, tokenHash string) error {
 // RowsAffected guard for an unknown (fleet, label).
 func (r *Registry) SetFleetBoxTags(fleet, label, tags string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetFleetBoxTags", Fleet: fleet, Label: label, Tags: tags}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetFleetBoxTags", Fleet: fleet, Label: label, Tags: tags}, nil)
 		return err
 	}
 
@@ -586,7 +586,7 @@ func (r *Registry) SetFleetBoxTags(fleet, label, tags string) error {
 // invisible to it.
 func (r *Registry) SetFleetBoxStatus(fleet, label, status string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetFleetBoxStatus", Fleet: fleet, Label: label, Status: status}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetFleetBoxStatus", Fleet: fleet, Label: label, Status: status}, nil)
 		return err
 	}
 
@@ -621,7 +621,7 @@ func (r *Registry) SetFleetBoxStatus(fleet, label, status string) error {
 // column is written.
 func (r *Registry) SetFleetBoxDraining(fleet, label string, since int64) (int64, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "SetFleetBoxDraining", Fleet: fleet, Label: label, At: since}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "SetFleetBoxDraining", Fleet: fleet, Label: label, At: since}, nil)
 		return out.Number64, err
 	}
 
@@ -657,7 +657,7 @@ WHERE fleet = ? AND label = ? AND status = 'active' AND draining_since IS NULL`,
 // detached box is an error.
 func (r *Registry) MarkFleetBoxLabelled(fleet, label string, at int64) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "MarkFleetBoxLabelled", Fleet: fleet, Label: label, At: at}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "MarkFleetBoxLabelled", Fleet: fleet, Label: label, At: at}, nil)
 		return err
 	}
 
@@ -756,7 +756,7 @@ func PlacementTarget(fleet string) string {
 // Registry handle and reloads this whenever Fingerprint moves).
 func (r *Registry) FleetChannelAuth() (map[string]string, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "FleetChannelAuth"}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "FleetChannelAuth"}, nil)
 		return out.StringMap, err
 	}
 
@@ -783,7 +783,7 @@ func (r *Registry) FleetChannelAuth() (map[string]string, error) {
 
 func (r *Registry) DeleteEmptyManagedFleet(name, account string) (bool, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "DeleteEmptyManagedFleet", F: Fleet{Name: name, Account: account}}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "DeleteEmptyManagedFleet", F: Fleet{Name: name, Account: account}}, nil)
 		return out.Changed, err
 	}
 	res, err := r.sql.Exec(`DELETE FROM fleets WHERE name=? AND account=? AND managed=1 AND bucket='' AND secrets_pubkey='' AND secrets_key_fp='' AND secrets_key_set_at=0 AND secrets_key_set_by='' AND NOT EXISTS(SELECT 1 FROM fleet_secrets_key_fps WHERE fleet=fleets.name) AND NOT EXISTS(SELECT 1 FROM fleet_boxes WHERE fleet=?)`, name, account, name)
@@ -799,7 +799,7 @@ func (r *Registry) SetManagedFleetBucket(name, account, bucket string) (bool, er
 		return false, errors.New("managed bucket is empty")
 	}
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "SetManagedFleetBucket", F: Fleet{Name: name, Account: account, Bucket: bucket}}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "SetManagedFleetBucket", F: Fleet{Name: name, Account: account, Bucket: bucket}}, nil)
 		return out.Changed, err
 	}
 	res, err := r.sql.Exec(`UPDATE fleets SET bucket=?,rev=rev+1 WHERE name=? AND account=? AND managed=1 AND (bucket='' OR bucket=?)`, bucket, name, account, bucket)
@@ -814,7 +814,7 @@ func (r *Registry) SetManagedFleetBucket(name, account, bucket string) (bool, er
 // console. A later member drain is preserved. Missing rows fail closed.
 func (r *Registry) ClearFleetBoxDraining(fleet, label string, since int64) (bool, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "ClearFleetBoxDraining", Fleet: fleet, Label: label, At: since}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "ClearFleetBoxDraining", Fleet: fleet, Label: label, At: since}, nil)
 		return out.Changed, err
 	}
 	if !ValidTunnelName(fleet) || !ValidTunnelName(label) || since <= 0 {
@@ -832,7 +832,7 @@ func (r *Registry) ClearFleetBoxDraining(fleet, label string, since int64) (bool
 // the same transaction. Even a detached existing identity is never replaced.
 func (r *Registry) AddManagedFleetBox(b FleetBox, drainingSince int64) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "AddManagedFleetBox", B: b, At: drainingSince}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "AddManagedFleetBox", B: b, At: drainingSince}, nil)
 		return err
 	}
 	if !ValidTunnelName(b.Fleet) || !ValidTunnelName(b.Label) || !validTokenHash(b.TokenHash) || drainingSince <= 0 || (b.Status != "" && b.Status != "active") {

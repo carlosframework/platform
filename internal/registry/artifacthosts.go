@@ -1,12 +1,15 @@
 package registry
 
-import "os"
+import (
+	"context"
+	"os"
+)
 
 // ArtifactHosts discovers candidates; it supplies no installation authority.
 // Include orphan and inactive timers. Due-time filtering would hide obligations.
 func (r *Registry) ArtifactHosts() ([]string, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "ArtifactHosts"}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "ArtifactHosts"}, nil)
 		return out.Hosts, err
 	}
 	rows, err := r.sql.Query(`SELECT host FROM routes UNION SELECT host FROM timers ORDER BY host LIMIT 8193`)

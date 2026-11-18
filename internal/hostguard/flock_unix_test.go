@@ -169,6 +169,7 @@ func TestGuardReleasesAfterErrorAndPanic(t *testing.T) {
 	if err := f.g.With(ctx, host, captured, allow, nil); !errors.Is(err, ErrInvalidInput) {
 		t.Fatal(err)
 	}
+	//lint:ignore SA1012 a nil context is the input under test
 	if err := f.g.Activate(nil, host, "uk", nil); !errors.Is(err, ErrInvalidInput) {
 		t.Fatal(err)
 	}

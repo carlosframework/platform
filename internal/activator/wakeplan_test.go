@@ -325,7 +325,7 @@ func TestThePlanCheckAtTheExecRefusesWithoutRecording(t *testing.T) {
 	if !errors.Is(err, errPlanStale) {
 		t.Fatalf("err = %v, want errPlanStale from the exec's gate", err)
 	}
-	if got := classifyStep(nil, err); got != stepStale {
+	if got := classifyStep(context.Background(), err); got != stepStale {
 		t.Fatalf("classifyStep = %v, want stepStale: a refusal at the exec is abandonment", got)
 	}
 	if gens := b.started(); len(gens) != 0 {
@@ -1009,7 +1009,7 @@ func TestAPlannedWorkerRefusedAtItsPublicationAttemptsNoSpawn(t *testing.T) {
 // PF9: the one publication sentinel is abandonment wherever it surfaces.
 func TestErrBuildNotPublishedIsAbandonment(t *testing.T) {
 	err := fmt.Errorf("start bot.x.internal: %w", fmt.Errorf("%w: disk full", ErrBuildNotPublished))
-	if got := classifyStep(nil, err); got != stepStale {
+	if got := classifyStep(context.Background(), err); got != stepStale {
 		t.Fatalf("classifyStep = %v, want stepStale", got)
 	}
 	if got := verdictOf(err); got != gateProceed {
@@ -1039,7 +1039,7 @@ func TestTheWorkerPublicationSentinelKeepsMainsText(t *testing.T) {
 	if errors.Is(inst, ErrBuildNotPublished) || errors.Is(worker, errStagedBuildNotPublished) {
 		t.Fatal("the worker and instance sentinels must be distinct")
 	}
-	if got := classifyStep(nil, inst); got != stepStale {
+	if got := classifyStep(context.Background(), inst); got != stepStale {
 		t.Fatalf("classifyStep(instance) = %v, want stepStale", got)
 	}
 	if got := verdictOf(inst); got != gateProceed {

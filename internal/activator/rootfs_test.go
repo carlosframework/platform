@@ -1162,8 +1162,8 @@ func TestRootfsRefusalsAreNeverABuildFailure(t *testing.T) {
 			t.Errorf("%s: no refusal", name)
 			continue
 		}
-		if verdictOf(err) != gateNoOwnership || classifyStep(nil, err) != stepStale {
-			t.Errorf("%s: verdictOf %d, classifyStep %d, want a refusal: %v", name, verdictOf(err), classifyStep(nil, err), err)
+		if verdictOf(err) != gateNoOwnership || classifyStep(context.Background(), err) != stepStale {
+			t.Errorf("%s: verdictOf %d, classifyStep %d, want a refusal: %v", name, verdictOf(err), classifyStep(context.Background(), err), err)
 		}
 	}
 	for _, err := range []error{errNoRootfsControl, errRootfsBinaryLaunch, fmt.Errorf("x: %w", instancectl.ErrStagedImage)} {

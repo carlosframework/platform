@@ -199,7 +199,7 @@ func TestTheExecGateIsAskedAtTheBackendsLaunchPoint(t *testing.T) {
 			a, evs := launchActivator(t, b, WakePlan{Boot: next, Mode: ModeOverlap, FirstWake: true, Fallback: &good})
 			b.eb.launchHook = onCall(1, func() { b.lastRep().setErr(errors.New("lease renewal failed")) })
 			_, err := a.beginRequest(context.Background(), testRoute("one.example.com"))
-			if !errors.Is(err, errSwapLeaseLost) || classifyStep(nil, err) == stepFailed {
+			if !errors.Is(err, errSwapLeaseLost) || classifyStep(context.Background(), err) == stepFailed {
 				t.Fatalf("wake = %v, want the lost lease, abandonment", err)
 			}
 			gens := b.gens()
@@ -348,7 +348,7 @@ func TestAGateRefusalOnAShortWindowAbandonsRatherThanGoingUntried(t *testing.T) 
 	if !errors.Is(err, errPlanStale) || errors.Is(err, errNoTimeForVerdict) {
 		t.Fatalf("wake = %v, want the gate's refusal (errPlanStale), never a lack of time", err)
 	}
-	if got := classifyStep(nil, err); got != stepStale {
+	if got := classifyStep(context.Background(), err); got != stepStale {
 		t.Fatalf("classifyStep = %v, want stepStale: abandonment", got)
 	}
 	if gens := b.started(); len(gens) != 0 {

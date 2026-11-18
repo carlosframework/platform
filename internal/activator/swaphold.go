@@ -334,11 +334,13 @@ func (a *Service) holdResult(sctx context.Context, at Attempt, newest func(strin
 			return abandon(cerr)
 		}
 		return SwapResult{Outcome: SwapDone, Gen: g, Drain: drain}
-	case classifyStep(nil, werr) == stepStale:
+	// These two classify the wake's error alone. Not sctx: a hold that ended
+	// meanwhile must not turn a refused or failed wake into a stop.
+	case classifyStep(context.Background(), werr) == stepStale:
 		// The pinned wake's own gate refused the exec (pinCheck): nothing
 		// of the build ran, and this is no failure of it.
 		return abandon(werr)
-	case classifyStep(nil, werr) == stepCancelled:
+	case classifyStep(context.Background(), werr) == stepCancelled:
 		// An intentional stop ended the pinned wake (spec §6.4).
 		return abandon(errSwapStopped)
 	}
@@ -478,7 +480,7 @@ func (a *Service) wakeFailureEvent(e *actEntry, err error) (string, bool) {
 	a.mu.Lock()
 	failable := pinBuildFailedLocked(e, err)
 	a.mu.Unlock()
-	if !a.pinExecReached(e) || !failable || classifyStep(nil, err) != stepFailed || errors.Is(err, errPinMismatch) {
+	if !a.pinExecReached(e) || !failable || classifyStep(context.Background(), err) != stepFailed || errors.Is(err, errPinMismatch) {
 		log.Printf("activator: %s: hold's pinned wake refused or abandoned: %v", e.host, err)
 		return "", false
 	}

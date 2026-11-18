@@ -72,7 +72,7 @@ END;
 
 func (r *Registry) HADuty(host, lifetime string) (DutyState, bool, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "HADuty", Host: host, Lifetime: lifetime}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "HADuty", Host: host, Lifetime: lifetime}, nil)
 		return out.Duty, out.Changed, err
 	}
 	var d DutyState

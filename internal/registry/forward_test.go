@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"context"
 	"errors"
 	"reflect"
 	"sort"
@@ -317,7 +318,7 @@ func TestPutForwardRefusesWhatIsNotAForwardRow(t *testing.T) {
 		{"local", local, local.PutForward},
 		{"remote client", remote, remote.PutForward},
 		{"raw remote request", remote, func(rt Route) error {
-			_, err := remote.remote.call(nil, remoteRequest{Method: "PutForward", TValue: rt}, nil)
+			_, err := remote.remote.call(context.Background(), remoteRequest{Method: "PutForward", TValue: rt}, nil)
 			return err
 		}},
 	}
@@ -350,7 +351,7 @@ func TestPutForwardRefusesWhatIsNotAForwardRow(t *testing.T) {
 	// The raw request is not refused for its shape alone: a valid forward
 	// row sent the same way is written, so the refusals above are the
 	// worker's judgment of each argument.
-	if _, err := remote.remote.call(nil, remoteRequest{Method: "PutForward", TValue: validForward("shop.example.com", "home")}, nil); err != nil {
+	if _, err := remote.remote.call(context.Background(), remoteRequest{Method: "PutForward", TValue: validForward("shop.example.com", "home")}, nil); err != nil {
 		t.Fatalf("raw remote PutForward of a valid forward row: %v", err)
 	}
 	if got, err := remote.Get("shop.example.com"); err != nil || got == nil || !got.InertForward() {

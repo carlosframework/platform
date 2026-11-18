@@ -190,7 +190,7 @@ func TestStatelessFallbackWrapsOnlyModeChange(t *testing.T) {
 	primary := errors.New("target failed")
 	for _, fallback := range []error{ErrFenced, errShuttingDown, errSwapLeaseLost, context.Canceled, errGenUnproven, markLegacyStartUncertain(ErrFenced), &ReleaseError{Build: "v1", Exit: 1}} {
 		err := fallbackWakeError(primary, fallback, "the good build was not started")
-		if !errors.Is(err, primary) || errors.Is(err, fallback) || classifyStep(nil, err) != classifyStep(nil, primary) || residentFailure(err) != residentFailure(primary) {
+		if !errors.Is(err, primary) || errors.Is(err, fallback) || classifyStep(context.Background(), err) != classifyStep(context.Background(), primary) || residentFailure(err) != residentFailure(primary) {
 			t.Fatalf("fallback changed classification: %v", err)
 		}
 	}

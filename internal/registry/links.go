@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -144,7 +145,7 @@ func (r *Registry) PutLinkChannel(c LinkChannel) (applied bool, err error) {
 		return false, fmt.Errorf("registry: link %s: generation %d out of range", c.LinkID, c.Generation)
 	}
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "PutLinkChannel", Link: c}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "PutLinkChannel", Link: c}, nil)
 		return out.Changed, err
 	}
 
@@ -188,7 +189,7 @@ func (r *Registry) RevokeLinkChannel(linkID string) (bool, error) {
 		return false, fmt.Errorf("registry: invalid link id %q", linkID)
 	}
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "RevokeLinkChannel", LinkID: linkID}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "RevokeLinkChannel", LinkID: linkID}, nil)
 		return out.Changed, err
 	}
 
@@ -219,7 +220,7 @@ WHERE link_channels.status <> 'revoked'`, linkID, time.Now().Unix())
 // reason as FleetChannelAuth.
 func (r *Registry) LinkChannelAuth() (map[string]string, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "LinkChannelAuth"}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "LinkChannelAuth"}, nil)
 		return out.StringMap, err
 	}
 	return r.activeLinkMap(`SELECT link_id, token_hash FROM link_channels WHERE status = 'active'`, LinkChannelName)
@@ -230,7 +231,7 @@ func (r *Registry) LinkChannelAuth() (map[string]string, error) {
 // for fleet rows. Never nil when err is nil.
 func (r *Registry) LinkOwners() (map[string]string, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "LinkOwners"}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "LinkOwners"}, nil)
 		return out.StringMap, err
 	}
 	return r.activeLinkMap(`SELECT link_id, account FROM link_channels WHERE status = 'active'`, func(id string) string { return id })
@@ -273,7 +274,7 @@ func (r *Registry) SetLinkSeen(linkID string, seq uint64, connected bool, at tim
 		return fmt.Errorf("registry: link %s: seq %d out of range", linkID, seq)
 	}
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetLinkSeen", LinkID: linkID, Seq: seq, On: connected, SeenAt: at}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetLinkSeen", LinkID: linkID, Seq: seq, On: connected, SeenAt: at}, nil)
 		return err
 	}
 
@@ -294,7 +295,7 @@ func (r *Registry) SetLinkSeen(linkID string, seq uint64, connected bool, at tim
 // no connection outlives the process that held it.
 func (r *Registry) ResetLinkSeen() error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "ResetLinkSeen"}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "ResetLinkSeen"}, nil)
 		return err
 	}
 	_, err := r.sql.Exec(`UPDATE link_channels SET connected = 0 WHERE connected <> 0`)
@@ -305,7 +306,7 @@ func (r *Registry) ResetLinkSeen() error {
 // links included. Fresh connection.
 func (r *Registry) LinkSeen() (map[string]LinkSeen, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "LinkSeen"}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "LinkSeen"}, nil)
 		return out.LinkSeen, err
 	}
 
@@ -343,7 +344,7 @@ func (r *Registry) LinkForwards(linkID string) ([]Route, error) {
 		return nil, fmt.Errorf("registry: invalid link id %q", linkID)
 	}
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "LinkForwards", LinkID: linkID}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "LinkForwards", LinkID: linkID}, nil)
 		return out.Routes, err
 	}
 
@@ -378,7 +379,7 @@ func (r *Registry) DeleteLinkForward(host, linkID string) (bool, error) {
 		return false, fmt.Errorf("registry: invalid link id %q", linkID)
 	}
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "DeleteLinkForward", Host: host, LinkID: linkID}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "DeleteLinkForward", Host: host, LinkID: linkID}, nil)
 		return out.Changed, err
 	}
 

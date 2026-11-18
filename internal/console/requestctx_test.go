@@ -238,6 +238,7 @@ func (d *requestCtxDB) note(ctx context.Context, method, query string) {
 }
 
 func (d *requestCtxDB) Exec(query string, args ...any) (sql.Result, error) {
+	//lint:ignore SA1012 nil is how note records a call made with no context
 	d.note(nil, "Exec", query)
 	return d.sqlHandle.Exec(query, args...)
 }
@@ -248,6 +249,7 @@ func (d *requestCtxDB) ExecContext(ctx context.Context, query string, args ...an
 }
 
 func (d *requestCtxDB) Query(query string, args ...any) (*sql.Rows, error) {
+	//lint:ignore SA1012 nil is how note records a call made with no context
 	d.note(nil, "Query", query)
 	return d.sqlHandle.Query(query, args...)
 }
@@ -258,6 +260,7 @@ func (d *requestCtxDB) QueryContext(ctx context.Context, query string, args ...a
 }
 
 func (d *requestCtxDB) QueryRow(query string, args ...any) *sql.Row {
+	//lint:ignore SA1012 nil is how note records a call made with no context
 	d.note(nil, "QueryRow", query)
 	return d.sqlHandle.QueryRow(query, args...)
 }
@@ -268,6 +271,7 @@ func (d *requestCtxDB) QueryRowContext(ctx context.Context, query string, args .
 }
 
 func (d *requestCtxDB) Begin() (*sql.Tx, error) {
+	//lint:ignore SA1012 nil is how note records a call made with no context
 	d.note(nil, "Begin", "")
 	return d.sqlHandle.Begin()
 }
@@ -278,6 +282,7 @@ func (d *requestCtxDB) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.T
 }
 
 func (d *requestCtxDB) Prepare(query string) (*sql.Stmt, error) {
+	//lint:ignore SA1012 nil is how note records a call made with no context
 	d.note(nil, "Prepare", query)
 	return d.sqlHandle.Prepare(query)
 }

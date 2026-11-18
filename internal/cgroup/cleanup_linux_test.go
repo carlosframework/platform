@@ -127,6 +127,7 @@ func TestCleanupRefusals(t *testing.T) {
 	if err := c.KillAndEmpty(context.Background()); !errors.Is(err, ErrStrictDeadline) {
 		t.Fatal(err)
 	}
+	//lint:ignore SA1012 a nil context is the input under test
 	if err := c.KillAndEmpty(nil); !errors.Is(err, ErrStrictDeadline) {
 		t.Fatal(err)
 	}

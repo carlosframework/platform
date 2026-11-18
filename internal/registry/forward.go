@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -33,7 +34,7 @@ import (
 // currently fulfilling it.
 func (r *Registry) SetFleetBoxIf(host, fleet, label string) (bool, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "SetFleetBoxIf", Host: host, Fleet: fleet, Label: label}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "SetFleetBoxIf", Host: host, Fleet: fleet, Label: label}, nil)
 		return out.Changed, err
 	}
 
@@ -386,7 +387,7 @@ func (r *Registry) PutForward(rt Route) error {
 		return ErrNotForward
 	}
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "PutForward", TValue: rt}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "PutForward", TValue: rt}, nil)
 		return err
 	}
 
@@ -450,7 +451,7 @@ func (r *Registry) PutForward(rt Route) error {
 // false with no error.
 func (r *Registry) DeleteForward(host string) (bool, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "DeleteForward", Host: host}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "DeleteForward", Host: host}, nil)
 		return out.Changed, err
 	}
 

@@ -147,7 +147,7 @@ func (r *Registry) ImportJournals() ([]ImportJournal, error) {
 // child too, so a collector that runs as root can ask.
 func (r *Registry) ImportJournalHosts() ([]string, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "ImportJournalHosts"}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "ImportJournalHosts"}, nil)
 		if err != nil {
 			return nil, err
 		}

@@ -554,7 +554,7 @@ func TestWatchRolloutListsOnItsOwnCadence(t *testing.T) {
 }
 
 func TestDeployWatchCadence(t *testing.T) {
-	rw := newDeployWatch(nil, nil, apiAcct{Seg: "acme"}, "shop", B, "edge", "", time.Minute, nil)
+	rw := newDeployWatch(context.Background(), nil, apiAcct{Seg: "acme"}, "shop", B, "edge", "", time.Minute, nil)
 	if rw.listEvery != 5*time.Second || rw.interval != 2*time.Second {
 		t.Fatalf("list every %s, poll every %s: want 5s and 2s", rw.listEvery, rw.interval)
 	}

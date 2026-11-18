@@ -255,10 +255,10 @@ func TestCancelledPlacementReadsAsTheCallersOwnEnd(t *testing.T) {
 	const host = "h.example.com"
 	cancelled := fmt.Errorf("seeding %s: %w", host, context.Canceled)
 	timedOut := fmt.Errorf("seeding %s: %w", host, fmt.Errorf("timed out after %s and was killed: %w", seedTimeout, context.DeadlineExceeded))
-	if got := classifyStep(nil, cancelled); got != stepCancelled {
+	if got := classifyStep(context.Background(), cancelled); got != stepCancelled {
 		t.Errorf("classifyStep(cancelled placement) = %v, want stepCancelled", got)
 	}
-	if got, want := classifyStep(nil, timedOut), classifyStep(nil, context.DeadlineExceeded); got != want {
+	if got, want := classifyStep(context.Background(), timedOut), classifyStep(context.Background(), context.DeadlineExceeded); got != want {
 		t.Errorf("classifyStep(timed-out placement) = %v, want %v, as for a direct start's deadline", got, want)
 	}
 	for err, want := range map[error]string{

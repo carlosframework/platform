@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"errors"
@@ -174,7 +175,7 @@ func scanHomeLink(scan func(...any) error) (*HomeLink, error) {
 // linked. Fresh connection: the agent reads what the console wrote.
 func (r *Registry) HomeLink() (*HomeLink, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "HomeLink"}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "HomeLink"}, nil)
 		return out.HomeLink, err
 	}
 	db, err := r.freshFleetsConn()
@@ -204,7 +205,7 @@ func (r *Registry) PutHomeLink(l HomeLink) error {
 		return fmt.Errorf("registry: link %s: no token", l.ID)
 	}
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "PutHomeLink", HomeLink: l}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "PutHomeLink", HomeLink: l}, nil)
 		return err
 	}
 	if err := CheckCredentialFile(r.path); err != nil {
@@ -241,7 +242,7 @@ ON CONFLICT(id) DO UPDATE SET
 // transaction. No link is no error.
 func (r *Registry) DeleteHomeLink() error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "DeleteHomeLink"}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "DeleteHomeLink"}, nil)
 		return err
 	}
 	return r.inImmediateTx(func(tx txer) error {
@@ -261,7 +262,7 @@ func (r *Registry) ClaimHomeLink(label string) (bool, error) {
 		return false, errors.New("registry: claiming the home link needs a box label")
 	}
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "ClaimHomeLink", Label: label}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "ClaimHomeLink", Label: label}, nil)
 		return out.Changed, err
 	}
 	res, err := r.sql.Exec(`UPDATE home_link SET box_label = ? WHERE box_label = ''`, label)
@@ -281,7 +282,7 @@ func (r *Registry) SetHomeLinkState(state string) error {
 		return fmt.Errorf("registry: home link state %q is not connected, reconnecting or empty", state)
 	}
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetHomeLinkState", Status: state}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetHomeLinkState", Status: state}, nil)
 		return err
 	}
 	_, err := r.sql.Exec(`UPDATE home_link SET state = ?`, state)
@@ -296,7 +297,7 @@ func (r *Registry) SetHomeLinkUnlinkPending(id string, pending bool) error {
 		return fmt.Errorf("registry: invalid link id %q", id)
 	}
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetHomeLinkUnlinkPending", LinkID: id, On: pending}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetHomeLinkUnlinkPending", LinkID: id, On: pending}, nil)
 		return err
 	}
 	v := 0
@@ -324,7 +325,7 @@ func (r *Registry) RotateHomeLinkKey(id, token string, pending bool) error {
 		return fmt.Errorf("registry: link %s: no token", id)
 	}
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "RotateHomeLinkKey",
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "RotateHomeLinkKey",
 			HomeLink: HomeLink{ID: id, Token: token, RotatePending: pending}}, nil)
 		return err
 	}
@@ -361,7 +362,7 @@ func (r *Registry) ClearHomeLinkRotatePending(id string, gen uint64) (bool, erro
 		return false, nil
 	}
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "ClearHomeLinkRotatePending", LinkID: id, Seq: gen}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "ClearHomeLinkRotatePending", LinkID: id, Seq: gen}, nil)
 		return out.Changed, err
 	}
 	res, err := r.sql.Exec(`UPDATE home_link SET rotate_pending = 0 WHERE id = ? AND rotate_gen = ? AND rotate_pending <> 0`, id, int64(gen))
@@ -376,7 +377,7 @@ func (r *Registry) ClearHomeLinkRotatePending(id string, gen uint64) (bool, erro
 // connection.
 func (r *Registry) HomeLinkApps() ([]HomeLinkApp, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "HomeLinkApps"}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "HomeLinkApps"}, nil)
 		return out.HomeLinkApps, err
 	}
 	db, err := r.freshFleetsConn()
@@ -411,7 +412,7 @@ func (r *Registry) HomeLinkApps() ([]HomeLinkApp, error) {
 // seen by the next request, never a stale snapshot.
 func (r *Registry) HomeLinkAppByName(linkID, name string) (*HomeLinkApp, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "HomeLinkAppByName", LinkID: linkID, Name: name}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "HomeLinkAppByName", LinkID: linkID, Name: name}, nil)
 		return out.HomeLinkApp, err
 	}
 	if !ValidLinkID(linkID) {
@@ -446,7 +447,7 @@ func (r *Registry) PutHomeLinkApp(a HomeLinkApp) error {
 		return fmt.Errorf("registry: home link app %+v: every field is required", a)
 	}
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "PutHomeLinkApp", HomeLinkApp: a}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "PutHomeLinkApp", HomeLinkApp: a}, nil)
 		return err
 	}
 	return r.inImmediateTx(func(tx txer) error {
@@ -482,7 +483,7 @@ func (r *Registry) PutHomeLinkApp(a HomeLinkApp) error {
 // agent replaces the connection and every stream open for the app ends.
 func (r *Registry) DeleteHomeLinkApp(name string) (bool, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "DeleteHomeLinkApp", Name: name}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "DeleteHomeLinkApp", Name: name}, nil)
 		return out.Changed, err
 	}
 	deleted := false

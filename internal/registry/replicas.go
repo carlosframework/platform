@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"math"
@@ -70,7 +71,7 @@ func (r *Registry) setReplicaAssignment(host, incarnation string, assignment rep
 			q.Method = "SeedReplicaAssignment"
 			q.Observed = *observed
 		}
-		_, err := r.remote.call(nil, q, nil)
+		_, err := r.remote.call(context.Background(), q, nil)
 		return err
 	}
 	return r.inImmediateTx(func(tx txer) error {
@@ -102,7 +103,7 @@ func (r *Registry) DeleteReplicaAssignment(observed Route) (bool, error) {
 		return false, ErrReplicaAssignment
 	}
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "DeleteReplicaAssignment", Observed: observed}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "DeleteReplicaAssignment", Observed: observed}, nil)
 		return out.Changed, err
 	}
 	deleted := false
@@ -130,7 +131,7 @@ func (r *Registry) ReplaceReplicaAssignment(observed, next Route) (bool, error) 
 		return false, ErrReplicaAssignment
 	}
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "ReplaceReplicaAssignment", Observed: observed, TValue: next}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "ReplaceReplicaAssignment", Observed: observed, TValue: next}, nil)
 		return out.Changed, err
 	}
 	changed := false
@@ -168,7 +169,7 @@ func (r *Registry) ClearReplicaAssignment(observed Route, box string) error {
 		return ErrReplicaAssignment
 	}
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "ClearReplicaAssignment", Observed: observed, Host: box}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "ClearReplicaAssignment", Observed: observed, Host: box}, nil)
 		return err
 	}
 	return r.inImmediateTx(func(tx txer) error {

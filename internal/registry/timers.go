@@ -53,7 +53,7 @@ func scanTimer(row interface{ Scan(...any) error }) (Timer, error) {
 // UpsertTimer inserts t, or updates an existing row's spec/path. A changed spec/path or non-zero NextAt starts a new registration and resets attempts; unchanged declarations preserve delivery state.
 func (r *Registry) UpsertTimer(t Timer) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "UpsertTimer", T: t}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "UpsertTimer", T: t}, nil)
 		return err
 	}
 
@@ -125,7 +125,7 @@ AND timers.claim_stamp=excluded.claim_stamp AND timers.claim_owner=excluded.clai
 // and resets the runner's bookkeeping on a rearm.
 func (r *Registry) ReplaceTimers(host string, rows []Timer) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "ReplaceTimers", Host: host, Rows: rows}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "ReplaceTimers", Host: host, Rows: rows}, nil)
 		return err
 	}
 
@@ -169,7 +169,7 @@ func (r *Registry) ReplaceTimers(host string, rows []Timer) error {
 
 func (r *Registry) GetTimer(host, name string) (*Timer, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "GetTimer", Host: host, Name: name}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "GetTimer", Host: host, Name: name}, nil)
 		return out.Timer, err
 	}
 
@@ -185,7 +185,7 @@ func (r *Registry) GetTimer(host, name string) (*Timer, error) {
 
 func (r *Registry) DeleteTimer(host, name string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "DeleteTimer", Host: host, Name: name}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "DeleteTimer", Host: host, Name: name}, nil)
 		return err
 	}
 
@@ -195,7 +195,7 @@ func (r *Registry) DeleteTimer(host, name string) error {
 
 func (r *Registry) DeleteTimerRegistration(host, name, registration string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "DeleteTimerRegistration", Host: host, Name: name, Registration: registration}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "DeleteTimerRegistration", Host: host, Name: name, Registration: registration}, nil)
 		return err
 	}
 
@@ -222,7 +222,7 @@ func (r *Registry) queryTimers(q string, args ...any) ([]Timer, error) {
 
 func (r *Registry) TimersFor(host string) ([]Timer, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "TimersFor", Host: host}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "TimersFor", Host: host}, nil)
 		return out.Timers, err
 	}
 
@@ -242,7 +242,7 @@ func (r *Registry) TimersFor(host string) ([]Timer, error) {
 // is no filter, which is the ordinary case: nothing in flight.
 func (r *Registry) DueTimers(now int64, limit int, excludeHosts []string) ([]Timer, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "DueTimers", Now: now, Limit: limit, ExcludeHosts: excludeHosts}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "DueTimers", Now: now, Limit: limit, ExcludeHosts: excludeHosts}, nil)
 		return out.Timers, err
 	}
 
@@ -258,7 +258,7 @@ func (r *Registry) DueTimers(now int64, limit int, excludeHosts []string) ([]Tim
 // DueTimers stays main's query.
 func (r *Registry) DueUnheldTimers(now int64, limit int, excludeHosts []string) ([]Timer, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "DueUnheldTimers", Now: now, Limit: limit, ExcludeHosts: excludeHosts}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "DueUnheldTimers", Now: now, Limit: limit, ExcludeHosts: excludeHosts}, nil)
 		return out.Timers, err
 	}
 
@@ -301,7 +301,7 @@ func (r *Registry) dueTimers(now int64, limit int, excludeHosts []string, skipHe
 // delivery of the next natural one).
 func (r *Registry) FireTimerNow(host, name string, now int64) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "FireTimerNow", Host: host, Name: name, Now: now}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "FireTimerNow", Host: host, Name: name, Now: now}, nil)
 		return err
 	}
 
@@ -320,7 +320,7 @@ func (r *Registry) FireTimerNow(host, name string, now int64) error {
 // of the occurrence just attempted — the runner decides which.
 func (r *Registry) MarkTimerFired(host, name, registration string, at int64, status string, ms int64, attempts int, next, due int64) (bool, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "MarkTimerFired", Host: host, Name: name, Registration: registration, At: at, Status: status, Ms: ms, Attempts: attempts, NextAt: next, Due: due}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "MarkTimerFired", Host: host, Name: name, Registration: registration, At: at, Status: status, Ms: ms, Attempts: attempts, NextAt: next, Due: due}, nil)
 		return out.Changed, err
 	}
 
@@ -338,7 +338,7 @@ func (r *Registry) MarkTimerFired(host, name, registration string, at int64, sta
 // status reads as a condition, not a fire.
 func (r *Registry) SetTimerStatus(host, name, status string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetTimerStatus", Host: host, Name: name, Status: status}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetTimerStatus", Host: host, Name: name, Status: status}, nil)
 		return err
 	}
 
@@ -348,7 +348,7 @@ func (r *Registry) SetTimerStatus(host, name, status string) error {
 
 func (r *Registry) CountTimers(host, kind string) (int, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "CountTimers", Host: host, Kind: kind}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "CountTimers", Host: host, Kind: kind}, nil)
 		return out.Number, err
 	}
 
@@ -370,7 +370,7 @@ func (r *Registry) CountTimers(host, kind string) (int, error) {
 // same, or say in its own comment why the wipe is what it wants.
 func (r *Registry) PruneTimers(alive map[string]bool, doneBefore int64) (int, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "PruneTimers", Alive: alive, DoneBefore: doneBefore}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "PruneTimers", Alive: alive, DoneBefore: doneBefore}, nil)
 		return out.Number, err
 	}
 
@@ -399,7 +399,7 @@ func (r *Registry) PruneTimers(alive map[string]bool, doneBefore int64) (int, er
 
 func (r *Registry) DeleteTimersExcept(host, kind string, keep map[string]bool) (int, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "DeleteTimersExcept", Host: host, Kind: kind, Keep: keep}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "DeleteTimersExcept", Host: host, Kind: kind, Keep: keep}, nil)
 		return out.Number, err
 	}
 
@@ -435,7 +435,7 @@ func (r *Registry) DeleteTimersExcept(host, kind string, keep map[string]bool) (
 // caller, matching DueTimers' own `next_at > 0` gate.
 func (r *Registry) EarliestTimers() (map[string]int64, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "EarliestTimers"}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "EarliestTimers"}, nil)
 		return out.Times, err
 	}
 

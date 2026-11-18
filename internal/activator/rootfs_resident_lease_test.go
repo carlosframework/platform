@@ -400,7 +400,7 @@ func TestOwnershipRefusalIsARuntimeRowsOnly(t *testing.T) {
 		if got := markOwnershipRefusal(binary, cause); got != cause {
 			t.Errorf("%T: a binary row's error was marked: %v", cause, got)
 		}
-		if v, s := verdictOf(cause), classifyStep(nil, cause); v != gateProceed || s != stepFailed {
+		if v, s := verdictOf(cause), classifyStep(context.Background(), cause); v != gateProceed || s != stepFailed {
 			t.Errorf("%T unmarked: verdictOf %d, classifyStep %d; want main's gateProceed and stepFailed", cause, v, s)
 		}
 		for _, row := range []struct {

@@ -177,7 +177,7 @@ func TestMemberSeesFencedForAnUnwrittenBuildState(t *testing.T) {
 // reads it.
 func TestAnUnwrittenBuildStateIsARefusal(t *testing.T) {
 	err := fmt.Errorf("spawn: %w", fmt.Errorf("%w: s3: access denied", errBuildStateUnwritten))
-	if got := classifyStep(nil, err); got != stepStale {
+	if got := classifyStep(context.Background(), err); got != stepStale {
 		t.Fatalf("classifyStep = %v, want stepStale", got)
 	}
 	if got := verdictOf(err); got != gateNoOwnership {

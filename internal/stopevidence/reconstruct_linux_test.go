@@ -502,7 +502,8 @@ func TestReconstructInvalidInputs(t *testing.T) {
 	if _, err := Reconstruct(context.Background(), in); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("nil manager: err %v", err)
 	}
-	if _, err := reconstruct(nil, f.inputs(), opener(&fakeTree{}, nil)); !errors.Is(err, ErrInvalidInput) { //nolint:staticcheck // a nil context is the input under test
+	//lint:ignore SA1012 a nil context is the input under test
+	if _, err := reconstruct(nil, f.inputs(), opener(&fakeTree{}, nil)); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("nil context: err %v", err)
 	}
 }

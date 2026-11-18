@@ -346,7 +346,7 @@ func TestStartStagedHARefusalOfARootfsRowIsARootfsRefusal(t *testing.T) {
 	if v := verdictOf(err); v != gateNoOwnership {
 		t.Errorf("verdictOf = %d, want gateNoOwnership", v)
 	}
-	if s := classifyStep(nil, err); s != stepStale {
+	if s := classifyStep(context.Background(), err); s != stepStale {
 		t.Errorf("classifyStep = %d, want stepStale (abandoned, never a build failure)", s)
 	}
 	if residentFailure(err) {

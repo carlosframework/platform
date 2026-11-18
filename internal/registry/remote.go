@@ -146,7 +146,7 @@ func (c *remoteClient) acquire(ctx context.Context) error {
 func (c *remoteClient) release() { <-c.slot }
 
 func (c *remoteClient) close() error {
-	c.acquire(nil)
+	c.acquire(context.Background())
 	defer c.release()
 	return c.stop()
 }

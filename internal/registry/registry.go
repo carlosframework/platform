@@ -1042,7 +1042,7 @@ type Account struct {
 // identical on every box in a deployment.
 func (r *Registry) PutAccount(id int64, sqid, name string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "PutAccount", IdValue: id, Sqid: sqid, Name: name}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "PutAccount", IdValue: id, Sqid: sqid, Name: name}, nil)
 		return err
 	}
 
@@ -1065,7 +1065,7 @@ ON CONFLICT(id) DO UPDATE SET sqid = excluded.sqid, name = excluded.name`, id, s
 // thing to keep in step than a cycle is to break.
 func (r *Registry) DeleteAccount(sqid string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "DeleteAccount", Sqid: sqid}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "DeleteAccount", Sqid: sqid}, nil)
 		return err
 	}
 
@@ -1079,7 +1079,7 @@ const opsAccountID = 1
 // (0, "", nil) when absent — "no such account" is an answer, not an error.
 func (r *Registry) AccountBySqid(sqid string) (int64, string, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "AccountBySqid", Sqid: sqid}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "AccountBySqid", Sqid: sqid}, nil)
 		return out.Number64, out.Text, err
 	}
 
@@ -1099,7 +1099,7 @@ func (r *Registry) AccountBySqid(sqid string) (int64, string, error) {
 // always first).
 func (r *Registry) Accounts() ([]Account, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "Accounts"}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "Accounts"}, nil)
 		return out.Accounts, err
 	}
 
@@ -1182,7 +1182,7 @@ func scanRoute(scan func(...any) error) (Route, error) {
 // reload-rare, so the ~1ms open cost is nothing.
 func (r *Registry) List() ([]Route, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "List"}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "List"}, nil)
 		return out.Routes, err
 	}
 
@@ -1270,7 +1270,7 @@ func (r *Registry) readCols(db *sql.DB) (string, error) {
 // Get returns the route for host, or (nil, nil) if there is none.
 func (r *Registry) Get(host string) (*Route, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "Get", Host: host}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "Get", Host: host}, nil)
 		return out.Route, err
 	}
 
@@ -1295,7 +1295,7 @@ func (r *Registry) Get(host string) (*Route, error) {
 // error, as before.
 func (r *Registry) Delete(host string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "Delete", Host: host}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "Delete", Host: host}, nil)
 		return err
 	}
 
@@ -1520,7 +1520,7 @@ func (r *Registry) Upsert(t Route) error {
 		return ErrForwardRow
 	}
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "Upsert", TValue: t}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "Upsert", TValue: t}, nil)
 		return err
 	}
 	return r.upsert(t, "")
@@ -1538,7 +1538,7 @@ func (r *Registry) UpsertUnlessRootfs(t Route) error {
 		return ErrForwardRow
 	}
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "UpsertUnlessRootfs", TValue: t}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "UpsertUnlessRootfs", TValue: t}, nil)
 		return err
 	}
 	err := r.upsert(t, " AND routes.runtime = ''")
@@ -1776,7 +1776,7 @@ func IsHold(status string) bool { return HoldStatuses[status] }
 // marker lives outside this table.
 func (r *Registry) SetHold(host, status, op string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetHold", Host: host, Status: status, Op: op}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetHold", Host: host, Status: status, Op: op}, nil)
 		return err
 	}
 
@@ -1811,7 +1811,7 @@ func (r *Registry) SetHold(host, status, op string) error {
 // write that landed.
 func (r *Registry) SetHoldIf(host, status, op, expectOp string) (bool, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "SetHoldIf", Host: host, Status: status, Op: op, ExpectOp: expectOp}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "SetHoldIf", Host: host, Status: status, Op: op, ExpectOp: expectOp}, nil)
 		return out.Changed, err
 	}
 
@@ -1843,7 +1843,7 @@ func (r *Registry) SetHoldIf(host, status, op, expectOp string) (bool, error) {
 // after a hand-over that landed, which this package cannot reach.
 func (r *Registry) HandHold(host, status, toOp, fromOp string) (bool, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "HandHold", Host: host, Status: status, ToOp: toOp, FromOp: fromOp}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "HandHold", Host: host, Status: status, ToOp: toOp, FromOp: fromOp}, nil)
 		return out.Changed, err
 	}
 
@@ -1863,7 +1863,7 @@ func (r *Registry) HandHold(host, status, toOp, fromOp string) (bool, error) {
 // finished operation, an unheld row, or an empty op).
 func (r *Registry) ReleaseHold(host, op string) (bool, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "ReleaseHold", Host: host, Op: op}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "ReleaseHold", Host: host, Op: op}, nil)
 		return out.Changed, err
 	}
 
@@ -1883,7 +1883,7 @@ func (r *Registry) ReleaseHold(host, op string) (bool, error) {
 // op, or not held, is not deleted and the answer is false.
 func (r *Registry) DeleteIfHold(host, op string) (bool, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "DeleteIfHold", Host: host, Op: op}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "DeleteIfHold", Host: host, Op: op}, nil)
 		return out.Changed, err
 	}
 
@@ -1905,7 +1905,7 @@ func (r *Registry) DeleteIfHold(host, op string) (bool, error) {
 // ahead of the row it belongs to or lands on a successor's rows.
 func (r *Registry) DeleteIfHoldWithTimers(host, op string) (bool, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "DeleteIfHoldWithTimers", Host: host, Op: op}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "DeleteIfHoldWithTimers", Host: host, Op: op}, nil)
 		return out.Changed, err
 	}
 
@@ -1954,7 +1954,7 @@ type Pair struct {
 // write that landed.
 func (r *Registry) SetHoldIfSeq(host, status, op, expectOp string, pair Pair) (bool, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "SetHoldIfSeq", Host: host, Status: status, Op: op, ExpectOp: expectOp, Pair: pair}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "SetHoldIfSeq", Host: host, Status: status, Op: op, ExpectOp: expectOp, Pair: pair}, nil)
 		return out.Changed, err
 	}
 
@@ -1982,7 +1982,7 @@ func (r *Registry) SetHoldIfSeq(host, status, op, expectOp string, pair Pair) (b
 // nothing matched.
 func (r *Registry) ReleaseHoldSeq(host, op string, pair Pair) (bool, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "ReleaseHoldSeq", Host: host, Op: op, Pair: pair}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "ReleaseHoldSeq", Host: host, Op: op, Pair: pair}, nil)
 		return out.Changed, err
 	}
 
@@ -2006,7 +2006,7 @@ func (r *Registry) ReleaseHoldSeq(host, op string, pair Pair) (bool, error) {
 // hold's. false with no error means nothing matched.
 func (r *Registry) InstallLifetimeIf(host string, expect, next Pair) (bool, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "InstallLifetimeIf", Host: host, ExpectPair: expect, Pair: next}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "InstallLifetimeIf", Host: host, ExpectPair: expect, Pair: next}, nil)
 		return out.Changed, err
 	}
 
@@ -2024,7 +2024,7 @@ func (r *Registry) InstallLifetimeIf(host string, expect, next Pair) (bool, erro
 // sees the latest commit.
 func (r *Registry) HoldRows() ([]Route, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "HoldRows"}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "HoldRows"}, nil)
 		return out.Routes, err
 	}
 
@@ -2063,7 +2063,7 @@ func (r *Registry) HoldRows() ([]Route, error) {
 // rolled back. fn's error is returned.
 func (r *Registry) WithHoldsFrozen(fn func(held []Route) error) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "WithHoldsFrozen"}, func(out remoteResponse) error { return fn(out.Held) })
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "WithHoldsFrozen"}, func(out remoteResponse) error { return fn(out.Held) })
 		return err
 	}
 
@@ -2104,7 +2104,7 @@ func (r *Registry) WithHoldsFrozen(fn func(held []Route) error) error {
 // SetNextDue) would clobber those columns.
 func (r *Registry) SetAccount(host, account string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetAccount", Host: host, Account: account}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetAccount", Host: host, Account: account}, nil)
 		return err
 	}
 
@@ -2120,7 +2120,7 @@ func (r *Registry) SetAccount(host, account string) error {
 // is the one setter a human types a hostname into directly.
 func (r *Registry) SetChannel(host, channel string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetChannel", Host: host, Channel: channel}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetChannel", Host: host, Channel: channel}, nil)
 		return err
 	}
 
@@ -2146,7 +2146,7 @@ func (r *Registry) SetChannel(host, channel string) error {
 // is what quiesces the child ahead of the final mirror round.
 func (r *Registry) SetStatus(host, status string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetStatus", Host: host, Status: status}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetStatus", Host: host, Status: status}, nil)
 		return err
 	}
 
@@ -2187,7 +2187,7 @@ func (r *Registry) SetStatus(host, status string) error {
 // against reality.
 func (r *Registry) SetCaps(host, from, to string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetCaps", Host: host, From: from, To: to}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetCaps", Host: host, From: from, To: to}, nil)
 		return err
 	}
 
@@ -2246,7 +2246,7 @@ func capsOrNone(caps string) string {
 // the next pass re-decides against reality.
 func (r *Registry) SetDBPath(host, from, to string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetDBPath", Host: host, From: from, To: to}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetDBPath", Host: host, From: from, To: to}, nil)
 		return err
 	}
 
@@ -2292,7 +2292,7 @@ var ErrPathsChanged = errors.New("registry: instance paths changed underneath th
 // it (carryAliasesTx). A missed compare-and-swap carries nothing.
 func (r *Registry) SetInstancePaths(host, fromDB, fromSock, toDB, toSock string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetInstancePaths", Host: host, FromDB: fromDB, FromSock: fromSock, ToDB: toDB, ToSock: toSock}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetInstancePaths", Host: host, FromDB: fromDB, FromSock: fromSock, ToDB: toDB, ToSock: toSock}, nil)
 		return err
 	}
 
@@ -2352,7 +2352,7 @@ func (r *Registry) SetInstancePaths(host, fromDB, fromSock, toDB, toSock string)
 // not give a shell on the box.
 func (r *Registry) SetBacking(host, backing string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetBacking", Host: host, Backing: backing}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetBacking", Host: host, Backing: backing}, nil)
 		return err
 	}
 
@@ -2397,7 +2397,7 @@ func (r *Registry) SetBacking(host, backing string) error {
 // clearing the binding is a legitimate write (see ValidUnitName).
 func (r *Registry) SetUnit(host, unit string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetUnit", Host: host, Unit: unit}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetUnit", Host: host, Unit: unit}, nil)
 		return err
 	}
 
@@ -2435,7 +2435,7 @@ func (r *Registry) SetUnit(host, unit string) error {
 // a full-row Upsert, which preserves the column instead.
 func (r *Registry) SetReplication(host, class string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetReplication", Host: host, Class: class}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetReplication", Host: host, Class: class}, nil)
 		return err
 	}
 
@@ -2491,7 +2491,7 @@ func (r *Registry) SetReplication(host, class string) error {
 // the wrong row.
 func (r *Registry) SetUpstreams(host, addr, addrs, health string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetUpstreams", Host: host, Addr: addr, Addrs: addrs, Health: health}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetUpstreams", Host: host, Addr: addr, Addrs: addrs, Health: health}, nil)
 		return err
 	}
 
@@ -2529,7 +2529,7 @@ func (r *Registry) SetUpstreams(host, addr, addrs, health string) error {
 // underneath, not silently do nothing.
 func (r *Registry) SetSteering(host, steering string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetSteering", Host: host, Steering: steering}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetSteering", Host: host, Steering: steering}, nil)
 		return err
 	}
 
@@ -2555,7 +2555,7 @@ func (r *Registry) SetSteering(host, steering string) error {
 // Errors on an unmatched host, like SetSteering.
 func (r *Registry) SetAssets(host string, off bool, gen string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetAssets", Host: host, AssetsOff: off, AssetGen: gen}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetAssets", Host: host, AssetsOff: off, AssetGen: gen}, nil)
 		return err
 	}
 
@@ -2579,7 +2579,7 @@ func (r *Registry) SetAssets(host string, off bool, gen string) error {
 // SetAssets.
 func (r *Registry) SetPages(host string, off bool) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetPages", Host: host, PagesOff: off}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetPages", Host: host, PagesOff: off}, nil)
 		return err
 	}
 
@@ -2603,7 +2603,7 @@ func (r *Registry) SetPages(host string, off bool) error {
 // SetSteering.
 func (r *Registry) SetUpdateSettings(host, col string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetUpdateSettings", Host: host, UpdateSettings: col}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetUpdateSettings", Host: host, UpdateSettings: col}, nil)
 		return err
 	}
 
@@ -2628,7 +2628,7 @@ func (r *Registry) SetUpdateSettings(host, col string) error {
 // in root). Errors on an unmatched host, like SetUpdateSettings.
 func (r *Registry) SetPolicy(host, egressAllow, size, expiresAt string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetPolicy", Host: host, EgressAllow: egressAllow, Size: size, PolicyExpiresAt: expiresAt}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetPolicy", Host: host, EgressAllow: egressAllow, Size: size, PolicyExpiresAt: expiresAt}, nil)
 		return err
 	}
 
@@ -2652,7 +2652,7 @@ func (r *Registry) SetPolicy(host, egressAllow, size, expiresAt string) error {
 // including down to "". Errors on an unmatched host, like SetUpdateSettings.
 func (r *Registry) SetBuildState(host, col string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetBuildState", Host: host, BuildState: col}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetBuildState", Host: host, BuildState: col}, nil)
 		return err
 	}
 
@@ -2682,7 +2682,7 @@ func (r *Registry) SetBuildState(host, col string) error {
 // underneath rather than silently do nothing.
 func (r *Registry) SetReplicas(host, replicas string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetReplicas", Host: host, Replicas: replicas}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetReplicas", Host: host, Replicas: replicas}, nil)
 		return err
 	}
 
@@ -2710,7 +2710,7 @@ func (r *Registry) SetReplicas(host, replicas string) error {
 // must notice it vanishing underneath, not silently do nothing.
 func (r *Registry) SetReplica(host string, replica bool) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetReplica", Host: host, Replica: replica}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetReplica", Host: host, Replica: replica}, nil)
 		return err
 	}
 
@@ -2733,7 +2733,7 @@ func (r *Registry) SetReplica(host string, replica bool) error {
 // clears it (region HA P1a).
 func (r *Registry) SetHA(host string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetHA", Host: host}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetHA", Host: host}, nil)
 		return err
 	}
 	res, err := r.sql.Exec(`UPDATE routes SET ha = 1 WHERE host = ? AND kind <> 'forward'`, host)
@@ -2759,7 +2759,7 @@ func (r *Registry) SetHA(host string) error {
 // forward row is never written (ErrForwardRow).
 func (r *Registry) SetFleetAssignment(host, assigned string, moved bool) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetFleetAssignment", Host: host, Assigned: assigned, Moved: moved}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetFleetAssignment", Host: host, Assigned: assigned, Moved: moved}, nil)
 		return err
 	}
 	res, err := r.sql.Exec(`UPDATE routes SET fleet_assigned = ?, fleet_moved = ? WHERE host = ? AND kind <> 'forward'`, assigned, b2iDB(moved), host)
@@ -2791,7 +2791,7 @@ func b2iDB(b bool) int {
 // SetBacking's contract.
 func (r *Registry) SetGate(host, hash string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetGate", Host: host, Hash: hash}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetGate", Host: host, Hash: hash}, nil)
 		return err
 	}
 
@@ -2816,7 +2816,7 @@ func (r *Registry) SetGate(host, hash string) error {
 // unmatched host, SetBacking's contract.
 func (r *Registry) SetRateLimit(host, canonical string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetRateLimit", Host: host, RateLimit: canonical}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetRateLimit", Host: host, RateLimit: canonical}, nil)
 		return err
 	}
 
@@ -2846,7 +2846,7 @@ func (r *Registry) SetRateLimit(host, canonical string) error {
 // as SetChannel, but any single failure rolls the whole batch back.
 func (r *Registry) SetChannels(hosts []string, channel string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetChannels", Hosts: hosts, Channel: channel}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetChannels", Hosts: hosts, Channel: channel}, nil)
 		return err
 	}
 
@@ -2902,7 +2902,7 @@ func (r *Registry) SetChannels(hosts []string, channel string) error {
 // this function itself has no notion of "clear" beyond writing "".
 func (r *Registry) SetEnvironment(host, env string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetEnvironment", Host: host, Env: env}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetEnvironment", Host: host, Env: env}, nil)
 		return err
 	}
 
@@ -2929,7 +2929,7 @@ func (r *Registry) SetEnvironment(host, env string) error {
 // function itself has no notion of "clear" beyond writing "".
 func (r *Registry) SetTunnel(host, tunnel string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetTunnel", Host: host, Tunnel: tunnel}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetTunnel", Host: host, Tunnel: tunnel}, nil)
 		return err
 	}
 
@@ -2962,7 +2962,7 @@ func (r *Registry) SetTunnel(host, tunnel string) error {
 // typo, not a silent no-op.
 func (r *Registry) SetPlacement(host, target string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetPlacement", Host: host, Target: target}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetPlacement", Host: host, Target: target}, nil)
 		return err
 	}
 
@@ -3006,7 +3006,7 @@ func (r *Registry) SetPlacement(host, target string) error {
 // every route has cleared it does it call this to write.
 func (r *Registry) SetEnvironments(hosts []string, env string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetEnvironments", Hosts: hosts, Env: env}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetEnvironments", Hosts: hosts, Env: env}, nil)
 		return err
 	}
 
@@ -3063,7 +3063,7 @@ func (r *Registry) SetEnvironments(hosts []string, env string) error {
 // checks to completion before this is called.
 func (r *Registry) SetChannelsAndEnvironments(hosts []string, channel, env string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetChannelsAndEnvironments", Hosts: hosts, Channel: channel, Env: env}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetChannelsAndEnvironments", Hosts: hosts, Channel: channel, Env: env}, nil)
 		return err
 	}
 
@@ -3114,7 +3114,7 @@ func (r *Registry) SetChannelsAndEnvironments(hosts []string, channel, env strin
 // (same rationale as SetAccount; this lands every few minutes on every host).
 func (r *Registry) SetDNSStatus(host, status string, checkedAt int64) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetDNSStatus", Host: host, Status: status, CheckedAt: checkedAt}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetDNSStatus", Host: host, Status: status, CheckedAt: checkedAt}, nil)
 		return err
 	}
 
@@ -3126,7 +3126,7 @@ func (r *Registry) SetDNSStatus(host, status string, checkedAt int64) error {
 // unknown (no cert in the cache, or one we couldn't parse).
 func (r *Registry) SetCertExpiresAt(host string, at int64) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetCertExpiresAt", Host: host, At: at}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetCertExpiresAt", Host: host, At: at}, nil)
 		return err
 	}
 
@@ -3139,7 +3139,7 @@ func (r *Registry) SetCertExpiresAt(host string, at int64) error {
 // other columns.
 func (r *Registry) SetVersions(host, ver, prev string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetVersions", Host: host, Ver: ver, Prev: prev}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetVersions", Host: host, Ver: ver, Prev: prev}, nil)
 		return err
 	}
 
@@ -3165,7 +3165,7 @@ var ErrGoodBuildChanged = errors.New("registry: good build changed underneath th
 // current cannot both win; the loser learns what the row holds now.
 func (r *Registry) SetGoodBuild(host string, expect, next GoodBuild) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetGoodBuild", Host: host, ExpectGood: expect, NextGood: next}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetGoodBuild", Host: host, ExpectGood: expect, NextGood: next}, nil)
 		return err
 	}
 
@@ -3208,7 +3208,7 @@ func (r *Registry) SeedStateless(observed Route, stateless bool) error {
 		return ErrGoodBuildChanged
 	}
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SeedStateless", Observed: observed, On: stateless}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SeedStateless", Observed: observed, On: stateless}, nil)
 		return err
 	}
 	tx, err := r.sql.Begin()
@@ -3235,7 +3235,7 @@ func (r *Registry) SeedStateless(observed Route, stateless bool) error {
 // SetServingMode projects the actual serving generation in one update.
 func (r *Registry) SetServingMode(host, version string, stateless bool) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetServingMode", Host: host, Ver: version, On: stateless}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetServingMode", Host: host, Ver: version, On: stateless}, nil)
 		return err
 	}
 	_, err := r.sql.Exec(`UPDATE routes SET serving_version = ?, stateless = ? WHERE host = ? AND kind <> 'forward'`, version, b2iDB(stateless), host)
@@ -3246,7 +3246,7 @@ func (r *Registry) SetServingMode(host, version string, stateless bool) error {
 // current (spec §3), as a narrow UPDATE.
 func (r *Registry) SetServingVersion(host, ver string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetServingVersion", Host: host, Ver: ver}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetServingVersion", Host: host, Ver: ver}, nil)
 		return err
 	}
 
@@ -3287,7 +3287,7 @@ func (r *Registry) SetServingVersion(host, ver string) error {
 // dropped so it is a fact they are told, not one they discover.
 func (r *Registry) SetHibernate(host string, on bool) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetHibernate", Host: host, On: on}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetHibernate", Host: host, On: on}, nil)
 		return err
 	}
 
@@ -3322,7 +3322,7 @@ func (r *Registry) SetHibernate(host string, on bool) error {
 // the activator can wake a sleeping instance for its own schedule. 0 = none.
 func (r *Registry) SetNextDue(host string, due int64) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetNextDue", Host: host, Due: due}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetNextDue", Host: host, Due: due}, nil)
 		return err
 	}
 
@@ -3351,7 +3351,7 @@ func (r *Registry) SetNextDue(host string, due int64) error {
 // under us is simply left alone.
 func (r *Registry) ClearNextDueIf(host string, due int64) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "ClearNextDueIf", Host: host, Due: due}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "ClearNextDueIf", Host: host, Due: due}, nil)
 		return err
 	}
 
@@ -3370,7 +3370,7 @@ func (r *Registry) ClearNextDueIf(host string, due int64) error {
 // rows carry — a row still provisioning, or draining, must not be spawned.
 func (r *Registry) AlwaysOnWorkers() ([]Route, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "AlwaysOnWorkers"}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "AlwaysOnWorkers"}, nil)
 		return out.Routes, err
 	}
 
@@ -3398,7 +3398,7 @@ WHERE kind = 'sidecar' AND hibernate = 0 AND (status = '' OR status = 'ready') O
 // The residency sweep asks it, as AlwaysOnWorkers' sweep does for sidecars.
 func (r *Registry) ResidentInstances() ([]Route, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "ResidentInstances"}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "ResidentInstances"}, nil)
 		return out.Routes, err
 	}
 
@@ -3428,7 +3428,7 @@ AND hold_op = '' AND import_gate = '' AND socket != '' AND backing = '' AND tunn
 // notice a row that vanished under it rather than silently doing nothing.
 func (r *Registry) SetSeed(host, seed string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetSeed", Host: host, Seed: seed}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetSeed", Host: host, Seed: seed}, nil)
 		return err
 	}
 
@@ -3450,7 +3450,7 @@ func (r *Registry) SetSeed(host, seed string) error {
 // reconcile pass uses when the app's manifest changed.
 func (r *Registry) SetArgs(host, args string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetArgs", Host: host, Args: args}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetArgs", Host: host, Args: args}, nil)
 		return err
 	}
 
@@ -3464,7 +3464,7 @@ func (r *Registry) SetArgs(host, args string) error {
 // the sweeper reads on every tick.
 func (r *Registry) SetWorkerLimits(host string, idle, maxRun int) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetWorkerLimits", Host: host, Idle: idle, MaxRun: maxRun}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetWorkerLimits", Host: host, Idle: idle, MaxRun: maxRun}, nil)
 		return err
 	}
 
@@ -3487,7 +3487,7 @@ func (r *Registry) SetWorkerLimits(host string, idle, maxRun int) error {
 // it does so only after matching the row's shape against the record.
 func (r *Registry) SetProvisioned(host string, on bool) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetProvisioned", Host: host, On: on}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetProvisioned", Host: host, On: on}, nil)
 		return err
 	}
 
@@ -3517,7 +3517,7 @@ func (r *Registry) SetProvisioned(host string, on bool) error {
 // notice a row that vanished under it rather than silently doing nothing.
 func (r *Registry) SetStatusNamed(host string, on bool) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetStatusNamed", Host: host, On: on}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetStatusNamed", Host: host, On: on}, nil)
 		return err
 	}
 
@@ -3545,7 +3545,7 @@ func (r *Registry) SetStatusNamed(host string, on bool) error {
 // nothing can dial a sidecar, so no request will ever wake one.
 func (r *Registry) DueInstances(now int64) ([]Route, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "DueInstances", Now: now}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "DueInstances", Now: now}, nil)
 		return out.Routes, err
 	}
 
@@ -3589,7 +3589,7 @@ type RouteAlias struct {
 // ListAliases returns every route alias, ordered by alias.
 func (r *Registry) ListAliases() ([]RouteAlias, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "ListAliases"}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "ListAliases"}, nil)
 		return out.Aliases, err
 	}
 
@@ -3620,7 +3620,7 @@ dns_checked_at, cert_expires_at, created_at FROM route_aliases ORDER BY alias`)
 // every writer of this table already knows it must not carry stamps).
 func (r *Registry) UpsertAlias(a RouteAlias) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "UpsertAlias", A: a}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "UpsertAlias", A: a}, nil)
 		return err
 	}
 
@@ -3636,7 +3636,7 @@ ON CONFLICT(alias) DO UPDATE SET host=excluded.host, account=excluded.account, a
 // gone is a success, same contract as Delete on routes.
 func (r *Registry) DeleteAlias(alias string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "DeleteAlias", Alias: alias}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "DeleteAlias", Alias: alias}, nil)
 		return err
 	}
 
@@ -3649,7 +3649,7 @@ func (r *Registry) DeleteAlias(alias string) error {
 // cadence and must not race a concurrent UpsertAlias repoint).
 func (r *Registry) SetAliasDNSStatus(alias, status string, at int64) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetAliasDNSStatus", Alias: alias, Status: status, At: at}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetAliasDNSStatus", Alias: alias, Status: status, At: at}, nil)
 		return err
 	}
 
@@ -3661,7 +3661,7 @@ func (r *Registry) SetAliasDNSStatus(alias, status string, at int64) error {
 // 0 = unknown (same rationale as SetCertExpiresAt on routes).
 func (r *Registry) SetAliasCertExpiresAt(alias string, at int64) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetAliasCertExpiresAt", Alias: alias, At: at}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetAliasCertExpiresAt", Alias: alias, At: at}, nil)
 		return err
 	}
 
@@ -3684,7 +3684,7 @@ type WildcardDomain struct {
 // ListWildcardDomains returns every wildcard domain, ordered by host.
 func (r *Registry) ListWildcardDomains() ([]WildcardDomain, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "ListWildcardDomains"}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "ListWildcardDomains"}, nil)
 		return out.Wildcards, err
 	}
 
@@ -3707,7 +3707,7 @@ func (r *Registry) ListWildcardDomains() ([]WildcardDomain, error) {
 // UpsertWildcardDomain inserts or updates a row by host.
 func (r *Registry) UpsertWildcardDomain(w WildcardDomain) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "UpsertWildcardDomain", W: w}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "UpsertWildcardDomain", W: w}, nil)
 		return err
 	}
 
@@ -3723,7 +3723,7 @@ ON CONFLICT(host) DO UPDATE SET account=excluded.account, app=excluded.app, crea
 // is a success, same contract as DeleteAlias.
 func (r *Registry) DeleteWildcardDomain(host string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "DeleteWildcardDomain", Host: host}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "DeleteWildcardDomain", Host: host}, nil)
 		return err
 	}
 
@@ -3736,7 +3736,7 @@ func (r *Registry) DeleteWildcardDomain(host string) error {
 // empty table is an empty, non-nil map.
 func (r *Registry) ListAccountNamespaces() (map[string]string, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "ListAccountNamespaces"}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "ListAccountNamespaces"}, nil)
 		if err == nil && out.StringMap == nil {
 			out.StringMap = map[string]string{}
 		}
@@ -3770,7 +3770,7 @@ func (r *Registry) SetAccountNamespaces(m map[string]string) error {
 		}
 	}
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetAccountNamespaces", Names: m}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetAccountNamespaces", Names: m}, nil)
 		return err
 	}
 
@@ -3806,7 +3806,7 @@ type RegionalDomain struct {
 // ListRegional returns every regional_domains row, ordered by host.
 func (r *Registry) ListRegional() ([]RegionalDomain, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "ListRegional"}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "ListRegional"}, nil)
 		return out.Regional, err
 	}
 
@@ -3858,7 +3858,7 @@ func (r *Registry) ReplaceRegionalSet(host string, rows []RegionalDomain) error 
 		seen[d.Host] = true
 	}
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "ReplaceRegionalSet", Host: host, RDs: rows}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "ReplaceRegionalSet", Host: host, RDs: rows}, nil)
 		return err
 	}
 
@@ -3910,7 +3910,7 @@ type RoutePath struct {
 // ListPaths returns every path route, ordered by host then prefix.
 func (r *Registry) ListPaths() ([]RoutePath, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "ListPaths"}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "ListPaths"}, nil)
 		return out.Paths, err
 	}
 
@@ -3936,7 +3936,7 @@ FROM route_paths ORDER BY host, prefix`)
 // table is maintained on a separate cadence — so every column is overwritten.
 func (r *Registry) UpsertPath(p RoutePath) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "UpsertPath", P: p}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "UpsertPath", P: p}, nil)
 		return err
 	}
 
@@ -3954,7 +3954,7 @@ ON CONFLICT(host, prefix) DO UPDATE SET
 // unconditionally from its own view of what is no longer desired.
 func (r *Registry) DeletePath(host, prefix string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "DeletePath", Host: host, Prefix: prefix}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "DeletePath", Host: host, Prefix: prefix}, nil)
 		return err
 	}
 
@@ -4077,7 +4077,7 @@ func (r *Registry) DeletePath(host, prefix string) error {
 // false NEGATIVE.
 func (r *Registry) Fingerprint() (string, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "Fingerprint"}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "Fingerprint"}, nil)
 		return out.Text, err
 	}
 
@@ -4534,7 +4534,7 @@ var snapshotPairCols = map[string]bool{
 
 func (r *Registry) SnapshotFingerprint() (string, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "SnapshotFingerprint"}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "SnapshotFingerprint"}, nil)
 		return out.Text, err
 	}
 
@@ -4736,7 +4736,7 @@ FROM fleet_boxes ORDER BY fleet, label`)
 // path than the one os.Stat just checked, silently defeating the guard.
 func (r *Registry) SnapshotTo(path string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SnapshotTo", Path: path}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SnapshotTo", Path: path}, nil)
 		return err
 	}
 

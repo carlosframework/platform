@@ -1181,7 +1181,7 @@ func TestRootfsRefusalsAreNotBuildFailures(t *testing.T) {
 		if v := verdictOf(c.err); v != gateNoOwnership {
 			t.Errorf("%s: verdictOf = %d, want gateNoOwnership: %v", c.name, v, c.err)
 		}
-		if s := classifyStep(nil, c.err); s != stepStale {
+		if s := classifyStep(context.Background(), c.err); s != stepStale {
 			t.Errorf("%s: classifyStep = %d, want stepStale (never stepFailed): %v", c.name, s, c.err)
 		}
 		// Task 8: a resident's failure count reads the same classification.

@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -13,7 +14,7 @@ var ErrTimerChanged = errors.New("registry: timer registration changed")
 // resulting registration in the same transaction. Empty means absent at read.
 func (r *Registry) UpsertTimerRegistration(t Timer, expected string) (*Timer, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "UpsertTimerRegistration", T: t, Expected: expected}, nil)
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "UpsertTimerRegistration", T: t, Expected: expected}, nil)
 		return out.Timer, err
 	}
 
@@ -70,7 +71,7 @@ func (r *Registry) UpsertTimerRegistration(t Timer, expected string) (*Timer, er
 
 func (r *Registry) SetTimerStatusRegistration(host, name, registration, status string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetTimerStatusRegistration", Host: host, Name: name, Registration: registration, Status: status}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetTimerStatusRegistration", Host: host, Name: name, Registration: registration, Status: status}, nil)
 		return err
 	}
 
@@ -83,7 +84,7 @@ func (r *Registry) SetTimerStatusRegistration(host, name, registration, status s
 
 func (r *Registry) FireTimerNowRegistration(host, name, registration string, now int64) error {
 	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "FireTimerNowRegistration", Host: host, Name: name, Registration: registration, Now: now}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "FireTimerNowRegistration", Host: host, Name: name, Registration: registration, Now: now}, nil)
 		return err
 	}
 
