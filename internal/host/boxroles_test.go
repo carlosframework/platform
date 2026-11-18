@@ -1,7 +1,6 @@
 package host
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,7 +11,6 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
-	"log"
 	"strings"
 	"testing"
 	"time"
@@ -536,10 +534,7 @@ func TestRoleBackstopJitter(t *testing.T) {
 }
 
 func TestRoleUnreadableLogThrottle(t *testing.T) {
-	var out bytes.Buffer
-	old := log.Writer()
-	log.SetOutput(&out)
-	t.Cleanup(func() { log.SetOutput(old) })
+	out := captureLogBuffer(t)
 	r, s, _, _, _ := roleReaderFixture(t)
 	s.fail = "control/box-roles/box.json"
 	now := time.Now()

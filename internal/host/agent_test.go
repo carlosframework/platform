@@ -815,9 +815,7 @@ func TestAdoptPassRefusesToStampAVersionAWrongUnitDidNotStart(t *testing.T) {
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	var journal bytes.Buffer
-	log.SetOutput(&journal)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	journal := captureLogBuffer(t)
 
 	restart := makeRestartRoute(reg, systemctlTryRestart, agentCheckedUnitRestart(systemdUnits{}, optDir, os.Getenv, nil), nil)
 	if err := release.Pass(ctx, reg, s, pub, optDir, restart); err != nil {
@@ -942,9 +940,7 @@ func TestAdoptPassStartsTheNamedUnitAgainAfterAFailedRestart(t *testing.T) {
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	var journal bytes.Buffer
-	log.SetOutput(&journal)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	captureLogBuffer(t) // keeps the pass's log out of the test output
 
 	if err := release.Pass(ctx, reg, s, pub, optDir, makeRestartRoute(reg, systemctlTryRestart, agentCheckedUnitRestart(systemdUnits{}, optDir, os.Getenv, nil), nil),
 		release.WithStartUnit(makeStartRoute(reg, systemctlStartUnit))); err != nil {

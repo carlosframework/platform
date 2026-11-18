@@ -3,9 +3,7 @@
 package host
 
 import (
-	"bytes"
 	"errors"
-	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -111,10 +109,7 @@ func TestBootstrapOwnershipWalkSkipsUnsafeEntries(t *testing.T) {
 	if err := os.WriteFile(plain, []byte("ordinary"), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	var logs bytes.Buffer
-	old := log.Writer()
-	log.SetOutput(&logs)
-	defer log.SetOutput(old)
+	logs := captureLogBuffer(t)
 	if err := bootstrapChownTree(dir, os.Getuid(), os.Getgid()); err != nil {
 		t.Fatal(err)
 	}

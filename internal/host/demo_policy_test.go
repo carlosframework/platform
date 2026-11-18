@@ -1,10 +1,8 @@
 package host
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -245,10 +243,7 @@ func TestDemoPolicyConsoleTupleDoesNotConfigureBox(t *testing.T) {
 }
 
 func TestDemoPolicyRemovalWarningsRetry(t *testing.T) {
-	var warnings bytes.Buffer
-	oldWriter := log.Writer()
-	log.SetOutput(&warnings)
-	t.Cleanup(func() { log.SetOutput(oldWriter) })
+	warnings := captureLogBuffer(t)
 	for _, obstruction := range []string{"parent-file", "nonempty-drop-in-directory"} {
 		t.Run(obstruction, func(t *testing.T) {
 			dir := t.TempDir()
@@ -306,7 +301,7 @@ func TestDemoPolicyRemovalWarningsRetry(t *testing.T) {
 				t.Fatalf("absent drop-in: %v %v", changed, err)
 			}
 			if warnings.Len() != 0 {
-				t.Errorf("successful/absent cleanup warned: %s", &warnings)
+				t.Errorf("successful/absent cleanup warned: %s", warnings)
 			}
 		})
 	}

@@ -1,12 +1,10 @@
 package host
 
 import (
-	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"log"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -591,9 +589,7 @@ func TestSwapArmingDeclinesWhenPlacementFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	resetRollout(t)
-	var buf bytes.Buffer
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	buf := captureLogBuffer(t)
 	eb := armableBackend(t)
 	var got *cgroup.Manager
 	orig := placementCheck
@@ -663,9 +659,7 @@ func TestPlacementDeclineHonoursFailureRecords(t *testing.T) {
 func TestSwapArmingDeclinesWhenHostClaimsAreOn(t *testing.T) {
 	resetRollout(t)
 	forbidPlacementCheck(t)
-	var buf bytes.Buffer
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	buf := captureLogBuffer(t)
 	// No cgroups either: the claims check must come first, so the code
 	// says claims, not delegation.
 	eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, Cfg: activator.Config{HostWrites: hostwrite.Config{Enabled: true}}}

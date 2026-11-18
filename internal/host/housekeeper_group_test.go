@@ -99,7 +99,7 @@ func housekeeperDirEndpoint(t *testing.T) (*release.DirStore, *atomic.Int64) {
 func TestHousekeeperGroupNeverWritesLease(t *testing.T) {
 	store, writes := housekeeperDirEndpoint(t)
 	t.Setenv("CARLOS_BOX_REFERENCE", "group")
-	buf := captureRacyLog(t)
+	buf := captureLogBuffer(t)
 	hk := newHousekeeper(os.Getenv, acquireDeploymentLease)
 	old := theHousekeeper.Swap(hk)
 	t.Cleanup(func() { theHousekeeper.Store(old) })

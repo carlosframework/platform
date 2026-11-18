@@ -3,7 +3,6 @@ package activator
 import (
 	"context"
 	"errors"
-	"log"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -340,10 +339,7 @@ func TestPoolWithdrawalLogsProofAttempt(t *testing.T) {
 			if fail {
 				s.b.StartupSwept = func() bool { return false }
 			}
-			var logs syncBuffer
-			old := log.Writer()
-			log.SetOutput(&logs)
-			defer log.SetOutput(old)
+			logs := captureLog(t)
 			job := &poolWithdrawal{route: row, owner: "pool-withdrawal/" + row.Host}
 			s.a.provePoolWithdrawal(s.b, job)
 			if !job.done || (job.err != nil) != fail {

@@ -2,13 +2,11 @@ package host
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"slices"
@@ -104,10 +102,7 @@ func assertHairpinWaiting(t *testing.T, a *fixedAdmission) {
 func TestGroupHairpinAdmissionRetrySuccess(t *testing.T) {
 	f := newHairpinRetryFixture(t)
 	a := f.a
-	var output bytes.Buffer
-	old := log.Writer()
-	log.SetOutput(&output)
-	defer log.SetOutput(old)
+	output := captureLogBuffer(t)
 	completions, attempts := 0, 0
 	a.completer = groupCompleteFunc(func(context.Context, groupadmission.Launch) error {
 		completions++
@@ -406,10 +401,7 @@ func TestGroupHairpinAdmissionWaitingAfterAdmit(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.readers.Store(false)
-	var output bytes.Buffer
-	old := log.Writer()
-	log.SetOutput(&output)
-	defer log.SetOutput(old)
+	output := captureLogBuffer(t)
 	for _, step := range []struct {
 		at   time.Duration
 		logs int
@@ -437,10 +429,7 @@ func TestGroupHairpinAdmissionWaitingNamesRealGate(t *testing.T) {
 				a.hairpin = func(bool) error { return nil }
 				a.group = true
 			}
-			var output bytes.Buffer
-			old := log.Writer()
-			log.SetOutput(&output)
-			defer log.SetOutput(old)
+			output := captureLogBuffer(t)
 			a.tick(t.Context())
 			if strings.Contains(output.String(), "hosting") == group || strings.Contains(output.String(), "hairpin") != group {
 				t.Fatalf("wrong gate: %s", output.String())

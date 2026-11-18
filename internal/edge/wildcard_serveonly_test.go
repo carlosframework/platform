@@ -1,12 +1,10 @@
 package edge
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
-	"log"
 	"net"
 	"net/http/httptest"
 	"strings"
@@ -121,10 +119,7 @@ func TestWildcardWithoutDNSNeverOrders(t *testing.T) {
 			w.directory = ca.URL
 			w.issuer = func() (context.Context, bool) { return context.Background(), held }
 			w.refresh()
-			var logs bytes.Buffer
-			old := log.Writer()
-			log.SetOutput(&logs)
-			defer log.SetOutput(old)
+			logs := captureLog(t)
 			now := time.Now()
 			clock := func() time.Time { return now }
 			for i := 0; i < 3; i++ {

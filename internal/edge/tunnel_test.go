@@ -1,14 +1,11 @@
 package edge
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -478,9 +475,7 @@ func TestEnableTunnelsFromEnv(t *testing.T) {
 		t.Setenv("CARLOS_TUNNEL_HOST", "tunnel.test")
 		t.Setenv("CARLOS_TUNNEL_CLIENTS", "")
 		e := newEdge()
-		var buf bytes.Buffer
-		log.SetOutput(&buf)
-		t.Cleanup(func() { log.SetOutput(os.Stderr) })
+		buf := captureLog(t)
 		if err := enableTunnelsFromEnv(e); err != nil {
 			t.Fatalf("CARLOS_TUNNEL_HOST with no static clients: %v", err)
 		}

@@ -18,7 +18,9 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 )
 
-// syncBuffer is a bytes.Buffer two goroutines may write.
+// syncBuffer is a bytes.Buffer two goroutines may write, and a test may
+// read while they do: this package's log capture (captureLog) writes
+// into one.
 type syncBuffer struct {
 	mu sync.Mutex
 	b  bytes.Buffer
@@ -30,6 +32,7 @@ func (s *syncBuffer) Write(p []byte) (int, error) {
 	return s.b.Write(p)
 }
 func (s *syncBuffer) String() string { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
+func (s *syncBuffer) Reset()         { s.mu.Lock(); defer s.mu.Unlock(); s.b.Reset() }
 
 func TestCmdVarsComposeTheRunEnvironment(t *testing.T) {
 	b := &ExecBackend{ServedPools: eligibleSharedPools, Region: "ie"}

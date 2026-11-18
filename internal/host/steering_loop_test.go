@@ -487,7 +487,7 @@ func TestSteeringLoopArmsWithoutReleasePubkey(t *testing.T) {
 	t.Setenv("CARLOS_RELEASE_PUBKEY", "") // deliberately unset — the whole point
 	t.Setenv("CARLOS_STEERING_ZONE_ID", "")
 
-	buf := captureRacyLog(t)
+	buf := captureLogBuffer(t)
 	go steeringLoop(nil)
 
 	waitFor(t, "the steering loop to arm despite no CARLOS_RELEASE_PUBKEY", func() bool {
@@ -504,7 +504,7 @@ func TestSteeringLoopDormantWhenZoneUnset(t *testing.T) {
 	t.Setenv("CARLOS_DEPLOYMENT_DIR", t.TempDir())
 	t.Setenv("CARLOS_STEERING_ZONE_ID", "")
 
-	buf := captureRacyLog(t)
+	buf := captureLogBuffer(t)
 	go steeringLoop(nil)
 
 	waitFor(t, "the dormant line", func() bool {
@@ -523,7 +523,7 @@ func TestSteeringLoopDormantWhenZoneMalformed(t *testing.T) {
 	t.Setenv("CARLOS_DEPLOYMENT_DIR", t.TempDir())
 	t.Setenv("CARLOS_STEERING_ZONE_ID", "/hostedzone/Z0ABCDEF1234")
 
-	buf := captureRacyLog(t)
+	buf := captureLogBuffer(t)
 	go steeringLoop(nil)
 
 	waitFor(t, "the dormant line for a malformed zone id", func() bool {

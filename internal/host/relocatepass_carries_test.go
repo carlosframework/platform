@@ -75,7 +75,7 @@ func TestCompletionPassFinishesOnlyWhatServesOnThisBox(t *testing.T) {
 	}
 	// No answer to "which box is this": nothing is finished.
 	f.calls = nil
-	buf := captureRacyLog(t)
+	buf := captureLogBuffer(t)
 	r = &RelocationRuntime{Finish: f.finish, Hosts: hosts, Self: func(context.Context) (string, error) { return "", errors.New("no verified identity") }}
 	r.once(ctx, store)
 	if len(f.calls) != 0 || !strings.Contains(buf.String(), "no verified identity") {
@@ -93,7 +93,7 @@ func TestCompletionPassRetriesARefusedFinishAndAChangedClaim(t *testing.T) {
 	store := release.NewDirStore(t.TempDir())
 	passClaim(t, store, "a.example", hostclaim.Op{})
 	completeOn(t, store, "a.example", "rel-a", "dst", false)
-	buf := captureRacyLog(t)
+	buf := captureLogBuffer(t)
 	f := &finishRecorder{err: hostbox.ErrChanged}
 	r := &RelocationRuntime{Finish: f.finish, Box: "dst"}
 	r.once(ctx, store)
@@ -128,7 +128,7 @@ func TestCompletionPassAlertsAnUnreadableRecord(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	buf := captureRacyLog(t)
+	buf := captureLogBuffer(t)
 	f := &finishRecorder{}
 	r := &RelocationRuntime{Finish: f.finish, Box: "dst"}
 	r.once(ctx, store)

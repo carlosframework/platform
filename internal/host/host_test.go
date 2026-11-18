@@ -1,14 +1,12 @@
 package host
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -956,9 +954,7 @@ func TestProvisionTickConfig(t *testing.T) {
 	// A key SET but unparseable must not be mistaken for a key that parsed.
 	// It lands on nil — the same unguarded end state domains.Config accepts
 	// for the same decision — and says so in the log rather than silently.
-	var logged bytes.Buffer
-	log.SetOutput(&logged)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	logged := captureLogBuffer(t)
 	got = provisionTickConfig(env(map[string]string{"CARLOS_RELEASE_PUBKEY": "not-a-key"}))
 	if got.ReleasePub != nil {
 		t.Error("ReleasePub set from an unparseable CARLOS_RELEASE_PUBKEY")
@@ -2073,12 +2069,17 @@ func TestBootstrapAppliesTmpfilesBeforeArming(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Read while bootstrap writes: a pipe holds as little as one page when
+	// its user is over the kernel's pipe-user-pages-soft limit (a busy
+	// shared box), and a plan longer than that blocked the write forever.
+	read := make(chan []byte, 1)
+	go func() { b, _ := io.ReadAll(r); read <- b }()
 	stdout := os.Stdout
 	os.Stdout = w
 	berr := bootstrap(t.TempDir(), nil)
 	os.Stdout = stdout
 	w.Close()
-	b, _ := io.ReadAll(r)
+	b := <-read
 	if berr != nil {
 		t.Fatalf("bootstrap: %v", berr)
 	}

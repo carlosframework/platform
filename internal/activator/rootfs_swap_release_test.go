@@ -741,7 +741,7 @@ func TestShutdownCancelsAReleaseBeforeASwap(t *testing.T) {
 // the record is gone.
 func TestSwapReleaseLeaseLossRacesTheSweep(t *testing.T) {
 	shrinkRelease(t, 200*time.Millisecond, 50*time.Millisecond)
-	logs := captureLockedLog(t)
+	logs := captureLog(t)
 	for round := 0; round < 5; round++ {
 		f := newRelSwapFixture(t, true)
 		incumbent := f.b.lastProc()
@@ -824,7 +824,7 @@ func TestUnprovenSwapReleaseIsNotABuildFailure(t *testing.T) {
 // C8: a hibernating incumbent is neither idled nor ceilinged while the
 // release runs; the ceiling fires on the first sweep after it ends.
 func TestIncumbentNeverIdlesThroughAMigration(t *testing.T) {
-	logs := captureLockedLog(t)
+	logs := captureLog(t)
 	f := newRelSwapFixture(t, true)
 	incumbent := f.b.lastProc()
 	f.a.SetMaxRunFor(func(registry.Route) time.Duration { return 3 * time.Hour })

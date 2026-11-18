@@ -139,7 +139,7 @@ func TestCompletionPassReadsTheHostsItsJournalsName(t *testing.T) {
 	if len(hosts) != 2 || hosts[0] != "row.example" || hosts[1] != "rowless.example" || err == nil {
 		t.Fatalf("hosts %v, err %v: want the row, the journal's host and the unreadable journal", hosts, err)
 	}
-	buf := captureRacyLog(t)
+	buf := captureLogBuffer(t)
 	f := &finishRecorder{}
 	r.Finish = f.finish
 	r.once(ctx, store)
@@ -161,7 +161,7 @@ func TestRelocatePassAlertsPerStepAndForgetsClearedCauses(t *testing.T) {
 	r := &RelocationRuntime{Worker: stepRecorder{name: "worker", order: &order, err: same}, Participant: participant, Box: "dst"}
 	listed := []string{"a.example"}
 	r.Hosts = func() ([]string, error) { return listed, nil }
-	buf := captureRacyLog(t)
+	buf := captureLogBuffer(t)
 	r.once(ctx, store)
 	r.once(ctx, store)
 	if strings.Count(buf.String(), "relocate a.example: participant: "+same.Error()) != 1 || strings.Count(buf.String(), "relocate a.example: worker: "+same.Error()) != 1 {
@@ -279,7 +279,7 @@ func TestLaunchRelocationPassReadsNothingTheLoopOwns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	buf := captureRacyLog(t)
+	buf := captureLogBuffer(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := launchRelocationPass(ctx, r, store, true)
 	<-stepped

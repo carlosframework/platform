@@ -39,7 +39,7 @@ func TestRelocatePassSaysAClaimItCannotRead(t *testing.T) {
 	passClaim(t, dir, "b.example", relocatingOp("rel-b"))
 	key, _ := hostclaim.Key("b.example")
 	store := unreadableClaim{Store: dir, key: key}
-	buf := captureRacyLog(t)
+	buf := captureLogBuffer(t)
 	var order []string
 	r := &RelocationRuntime{Worker: stepRecorder{name: "worker", order: &order}, Participant: stepRecorder{name: "participant", order: &order}, Box: "dst"}
 	r.once(ctx, store)
@@ -70,7 +70,7 @@ func TestRelocationPassBuildsTheFullPassOnceItCan(t *testing.T) {
 	local := &productionClaimLocal{legacyParticipation: true, assembly: &ClaimAssembly{Claims: store, Guard: hostguard.Guard{DataDir: t.TempDir()}, stopLocal: func(context.Context) (claimStopLocal, error) {
 		return claimStopLocal{Actor: hostbox.Actor{Box: "dst"}}, nil
 	}}}
-	buf := captureRacyLog(t)
+	buf := captureLogBuffer(t)
 	var order []string
 	builds := 0
 	unreadable := errors.New("the roster could not be read")
@@ -129,7 +129,7 @@ func TestRelocationPassBuildsTheFullPassOnceItCan(t *testing.T) {
 // Claim mode is on, so a completion recorded here must be finished here:
 // the agent never leaves the completion pass unstarted without saying so.
 func TestStartRelocationPassSaysWhyItDidNotStart(t *testing.T) {
-	buf := captureRacyLog(t)
+	buf := captureLogBuffer(t)
 	claimCtx := context.WithValue(t.Context(), claimEntryKey{}, claimEntry{Enabled: true, FlagRead: true})
 	startRelocationPass(t.Context(), claimCtx, &ClaimWiring{}, nil, &activator.Service{})
 	if !strings.Contains(buf.String(), "relocation completion pass not started") {

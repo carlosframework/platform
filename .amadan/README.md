@@ -33,9 +33,10 @@ no longer exists.
 | `minio-contract` | `30-minio-contract` | MinIO on loopback, no container |
 | `gofmt` | `10-gate` | repo-wide, via `make test` — see below |
 
-Five checks have no ancestor; the deleted workflow never ran them. The
+Six checks have no ancestor; the deleted workflow never ran them. The
 first three were added on 2026-11-16 after a code audit found the gate
-could not see them, and the code-health ratchet's two on 2026-11-17.
+could not see them, and the code-health ratchet's two and the race
+detector on 2026-11-17.
 
 | added | here | |
 |---|---|---|
@@ -44,6 +45,7 @@ could not see them, and the code-health ratchet's two on 2026-11-17.
 | `govulncheck` | `50-govulncheck` | `make govulncheck`: v1.8.0 over this module and `launchctx`; fails only on vulnerabilities the code calls, less the exceptions file; see below |
 | code-health gate | `60-code-health` | `make code-health`: the code against `.amadan/code-health.tsv`, scanned with type information; see below |
 | code-health record | `61-code-health-record` | the record against the merge base's copy; see below |
+| race detector | `70-race` | `make race`: `go test -race` over the edge, rootaws and systemd packages and host's loop and lease tests, sharded like the gate; see below |
 
 ## `govulncheck`: what turns it red
 
@@ -111,6 +113,39 @@ The record step needs main's history, which the runner's shallow clone
 lacks. It fetches main from `origin` (readable without credentials) and,
 the first time on a workspace, unshallows the clone. Its header says
 how it finds the base, and why it uses HEAD's parent on main.
+
+## `-race`: what it covers, and what it leaves out
+
+`70-race` runs `make race`, which is `.amadan/test-gate.sh` with
+`GATE_RACE=1`: the tests in `RACE_SPLIT`'s packages, with `-race`,
+dealt onto shards by `test-weights.tsv` and held by the same fence as
+`make test`, so a new test is covered without touching anything. The
+packages are the ones with real concurrency: every test of
+`internal/edge` (less `TestLinkPinForwardedFallback`, `RACE_SKIP`: its
+ten bcrypt logins outlast the rate-limit window under `-race`),
+`internal/rootaws` and `internal/systemd`, and of `internal/host` the
+tests named for a loop or a lease (`RACE_ONLY`). The whole host suite under `-race` is far past
+the step's budget: measured once on docs-t1 (16 cores, `GOMAXPROCS=4`,
+the machine otherwise busy), every host shard ran past fifteen minutes.
+The link simulations run fewer seeds here (`LINKSIM_SEEDS`); `make test`
+runs them at full breadth. It is its own
+step because `-race` compiles those packages again and runs their tests
+several times slower.
+
+Three packages are left out. The root package's e2e tests build the CLI
+many times over and are too slow under `-race`. `internal/activator` has
+45 tests that shrink a package-level timing knob and restore it in a
+cleanup while the wake they started is still running, so the restore
+races the wake's read. Production never changes those knobs; the fix is
+for the tests to wait for their wakes, or for the knobs to stop being
+plain variables, and the package joins the step then. `internal/lease` trips a
+race inside litestream v0.5.14: `Store.Close` closes the database while
+the store's own snapshot monitor is still reading it. Upstream fixed it
+in v0.5.18 (`Store.Close` now stops its monitors first); lease joins the
+step with that bump.
+
+`-race` needs cgo, so the target sets `CGO_ENABLED=1`, and the runner
+needs a C compiler.
 
 ## `gofmt`: ported by widening it, not by reproducing it
 

@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"log"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -26,15 +25,6 @@ type baselinePUTStore struct {
 func (s *baselinePUTStore) Put(ctx context.Context, key string, body []byte, match string) (string, error) {
 	s.puts++
 	return s.Store.Put(ctx, key, body, match)
-}
-
-func baselineLog(t *testing.T) *bytes.Buffer {
-	t.Helper()
-	var out bytes.Buffer
-	old := log.Writer()
-	log.SetOutput(&out)
-	t.Cleanup(func() { log.SetOutput(old) })
-	return &out
 }
 
 func TestEstablishRefusesRawSecretBaselineBeforeAnyPUT(t *testing.T) {
@@ -60,7 +50,7 @@ func TestEstablishRefusesRawSecretBaselineBeforeAnyPUT(t *testing.T) {
 			o := x.observe(servingObserved("g2", "g1:uk:@root:uk", "g2:uk:g1:uk"), "g1", "g2")
 			store := &baselinePUTStore{Store: x.files}
 			x.f.Files = store
-			out := baselineLog(t)
+			out := captureLogBuffer(t)
 			err = x.f.Establish(t.Context(), o, launchInputs("g2"), x)
 			if name == "tenant.txt" {
 				if err != nil || store.puts == 0 {
@@ -126,7 +116,7 @@ func TestReleaseFlushRefusesRawSecretBaselineBeforeAnyPUT(t *testing.T) {
 			mkTree(t, dir, map[string]string{"tenant.txt": "current"})
 			flush := ReleaseFlushFiles{Data: store, Registry: reg, FilesDir: func(string) string { return dir }, EnvPath: func(string) string { return filepath.Join(envDir, host+".env") }}
 			obs := hostclaim.Observed{Host: host, Claim: &hostclaim.Claim{Host: host, Holder: &hostclaim.Holder{Location: "instances/" + host + "/inc", Generation: "g6"}}}
-			out := baselineLog(t)
+			out := captureLogBuffer(t)
 			_, err = flush.Flush(t.Context(), obs)
 			if name == "tenant.txt" {
 				if err != nil || store.puts == 0 {
@@ -157,7 +147,7 @@ func TestPreparedEstablishRefusesRawSecretBaselineBeforeAnyPUT(t *testing.T) {
 			x, pm, obs, in := preparedFixture(t, name)
 			store := &baselinePUTStore{Store: x.files}
 			x.f.Files = store
-			out := baselineLog(t)
+			out := captureLogBuffer(t)
 			err := x.f.Establish(t.Context(), obs, in, x)
 			if !errors.Is(err, pubclass.ErrSecretPath) {
 				t.Errorf("raw prepared baseline admitted: %v", err)

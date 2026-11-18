@@ -2,17 +2,14 @@ package edge
 
 import (
 	"bufio"
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/textproto"
-	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -1127,9 +1124,7 @@ func TestPurgeHeaderListedInConnectionIsEatenBeforeTheHook(t *testing.T) {
 // line per request forever. Same first-then-every-300th shape as the registry
 // watcher in edge.go.
 func TestPurgeHeaderComplaintLogIsRateLimited(t *testing.T) {
-	var buf bytes.Buffer
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	buf := captureLog(t)
 
 	e, _ := purgeEdge(t, "noisy.example.com", false, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Carlos-Purge", "a.example.com/smuggled")
@@ -1623,9 +1618,7 @@ func TestPurgeHostHeaderScrubbedFromRequestOverUnixSocket(t *testing.T) {
 // remote party's response on the request hot path, so they share the
 // first-then-every-300th shape every other purge complaint uses.
 func TestPurgeHostOverrideRefusalIsLoggedRateLimited(t *testing.T) {
-	var buf bytes.Buffer
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	buf := captureLog(t)
 
 	e, _ := purgeOverrideEdge(t,
 		route("a.example.com", "app-x", "tenanta"),

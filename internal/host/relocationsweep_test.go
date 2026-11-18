@@ -3,7 +3,6 @@ package host
 import (
 	"encoding/json"
 	"errors"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -247,9 +246,7 @@ func TestRelocationSweepRemovesLeftoversAndLogsAStrayOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	var logged strings.Builder
-	log.SetOutput(&logged)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	logged := captureLogBuffer(t)
 	for pass := 0; pass < 2; pass++ {
 		if err := sweepRelocationJournals(t.Context(), data, store); err != nil {
 			t.Fatalf("pass %d: %v", pass, err)

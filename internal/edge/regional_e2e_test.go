@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -219,24 +218,6 @@ func rgGolden(t *testing.T, name string) map[string]string {
 		out[h] = c.String()
 	}
 	return out
-}
-
-// rgLogBuffer is a log writer safe to read while the edge writes.
-type rgLogBuffer struct {
-	mu sync.Mutex
-	b  bytes.Buffer
-}
-
-func (l *rgLogBuffer) Write(p []byte) (int, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.b.Write(p)
-}
-
-func (l *rgLogBuffer) String() string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.b.String()
 }
 
 // rgDo drives one request at one box through its client and reads the body.
@@ -586,9 +567,7 @@ func TestRegionalNameNeverLeavesItsRegion(t *testing.T) {
 			t.Fatalf("precondition: B answers %d %q, want 200 tuk", resp.StatusCode, body)
 		}
 
-		logs := &rgLogBuffer{}
-		log.SetOutput(logs)
-		t.Cleanup(func() { log.SetOutput(io.Discard) })
+		logs := captureLog(t)
 
 		addr, accepts := rgTCPCounter(t)
 		for _, h := range []string{rgStar, rgApex} {

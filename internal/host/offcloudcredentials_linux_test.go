@@ -4,7 +4,6 @@ package host
 
 import (
 	"bytes"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -158,10 +157,7 @@ func TestOffcloudCredentialsInvalidContentsNotRepaired(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer f.Close()
-			var logs bytes.Buffer
-			previous := log.Writer()
-			log.SetOutput(&logs)
-			defer log.SetOutput(previous)
+			logs := captureLogBuffer(t)
 			if err := secureOffcloudCredentials(f, os.Getegid()); err == nil {
 				t.Fatal("accepted invalid credentials")
 			}
@@ -209,10 +205,7 @@ func TestOffcloudCredentialsRefuseLinksAndSpecials(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var logs bytes.Buffer
-			previous := log.Writer()
-			log.SetOutput(&logs)
-			defer log.SetOutput(previous)
+			logs := captureLogBuffer(t)
 			if err := repairOffcloudCredentials(path); err == nil {
 				t.Fatal("accepted unsafe credentials")
 			}

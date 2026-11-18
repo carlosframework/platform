@@ -12,7 +12,6 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"log"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -729,9 +728,7 @@ func TestEdgesFilePublishesPointingAliasesOfServedPrimaries(t *testing.T) {
 		}
 		return f.Hosts
 	}
-	var buf strings.Builder
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	buf := captureLogBuffer(t)
 	hosts := publish()
 	h, ok := hosts["www.customer.com"]
 	if !ok || h.Role != "home" || !h.Alias || h.Platform {

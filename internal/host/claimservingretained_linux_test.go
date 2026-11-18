@@ -5,7 +5,6 @@ package host
 import (
 	"bytes"
 	"fmt"
-	"log"
 	"os"
 	"testing"
 
@@ -37,10 +36,7 @@ func TestServingParkRetainedDoesNotBlockRetirement(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			var report bytes.Buffer
-			output := log.Writer()
-			log.SetOutput(&report)
-			defer log.SetOutput(output)
+			report := captureLogBuffer(t)
 			for n := uint64(2); n <= 3; n++ {
 				body := fmt.Sprintf("tenant writes %d", n)
 				f.put("", body)

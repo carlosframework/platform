@@ -576,14 +576,26 @@ func TestAHeldUnitRowRefusesALinkThatMovedAfterTheWait(t *testing.T) {
 // budget) never holds the wake past wakeWaitBound.
 func TestAHeldWakesReaskNeverOutlastsTheWait(t *testing.T) {
 	// The re-ask comes 8 polls (175 ms) into a 400 ms wait, and its answer
-	// takes 5 s: the wait must end at its own bound.
+	// does not come back until the test is over (the refresh's own 5 s
+	// budget, and longer): the wait must end at its own bound.
 	shrinkHeldPoll(t, 25*time.Millisecond)
 	shrinkWakeWait(t, 400*time.Millisecond)
 	a, b := identityActivator(t, "v3")
+	// The slow answer is released, and has returned, before the cleanups
+	// registered above put the package's bounds back: a goroutine left
+	// running past the test would outlive what it was testing.
+	release, returned := make(chan struct{}), make(chan struct{}, 4)
 	var asked atomic.Int32
+	t.Cleanup(func() {
+		close(release)
+		for range asked.Load() - 1 {
+			<-returned
+		}
+	})
 	a.HeldTarget = func(string) HeldWake {
 		if asked.Add(1) > 1 {
-			time.Sleep(5 * time.Second) // the refresh's own budget
+			<-release
+			defer func() { returned <- struct{}{} }()
 		}
 		return HeldWake{Target: "v1", Held: true}
 	}

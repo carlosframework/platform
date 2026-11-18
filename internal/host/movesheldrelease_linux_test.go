@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"log"
 	"net"
 	"net/http"
 	"os"
@@ -232,10 +231,7 @@ func TestHeldReleaseRootLogsOnlyValidatedFields(t *testing.T) {
 	ctx := context.Background()
 	f := newHRFixture(t)
 	f.root.Authenticate = func(context.Context, net.Conn) (StopPeer, error) { return hrPeer, nil }
-	var logs syncBuffer
-	prev := log.Writer()
-	log.SetOutput(&logs)
-	t.Cleanup(func() { log.SetOutput(prev) })
+	logs := captureLogBuffer(t)
 	client := newHeldReleaseRootClient(serveClaimRootWithHeldRelease(t, ClaimRootWithLaunch{HeldRelease: f.root}))
 
 	forged := f.request(heldReleasePublish)

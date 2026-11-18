@@ -1,7 +1,6 @@
 package edge
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -195,25 +194,6 @@ func TestDevboxEdgeSwitchesOff(t *testing.T) {
 	if e.localStaticRoot != spool {
 		t.Errorf("localStaticRoot = %q, want %q", e.localStaticRoot, spool)
 	}
-}
-
-// lockedBuffer is a bytes.Buffer safe for the server's goroutines to write
-// while the test reads it.
-type lockedBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *lockedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *lockedBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
 }
 
 // heldBackend is an upstream whose handler signals entered and then holds

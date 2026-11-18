@@ -1,13 +1,11 @@
 package host
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http/httputil"
 	"net/url"
 	"os/exec"
@@ -118,10 +116,7 @@ func TestHAPlacementPageWiring(t *testing.T) {
 // logged, as the raw-secret page is (wireRawSecretPages). It used to be
 // dropped with _ =, so a region could run short with no trace anywhere.
 func TestHAPlacementLogsAFailedPage(t *testing.T) {
-	var buf bytes.Buffer
-	prev := log.Writer()
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(prev) })
+	buf := captureLogBuffer(t)
 	t.Cleanup(func() { setHAAwakeApps(nil) })
 	svc := &activator.Service{}
 	armHAPlacement(svc, func(context.Context, string, string, string) error {

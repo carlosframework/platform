@@ -259,7 +259,7 @@ func TestRelocatePassRetriesAMissingProbeFenceOwner(t *testing.T) {
 	if err := os.Remove(marker); err != nil {
 		t.Fatal(err)
 	}
-	buf := captureRacyLog(t)
+	buf := captureLogBuffer(t)
 	w.pass()
 	w.pass()
 	if ok, barrier := w.marked(); ok || !w.held() || w.discharged != 0 || w.act.svc.FenceGeneration(finishHost) != 12 || !errors.Is(barrier, hostclaim.ErrPendingChore) {
@@ -299,7 +299,7 @@ func TestCompletionPassSaysACompletionWhoseRowIsGone(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.runtime = r
-	buf := captureRacyLog(t)
+	buf := captureLogBuffer(t)
 	w.pass()
 	w.pass()
 	if n := strings.Count(buf.String(), "has no row on this box"); n != 1 {

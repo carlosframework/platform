@@ -2,7 +2,6 @@ package host
 
 import (
 	"context"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -362,10 +361,7 @@ func TestResidentSettingsRefsWaitForBuildState(t *testing.T) {
 // every rootfs row on every pass; the leg neither logs it nor retries for
 // it, as for unchanged. Not parallel: it captures the log.
 func TestLayoutLegIsQuietAboutKeptRootfsRows(t *testing.T) {
-	var buf strings.Builder
-	prev := log.Writer()
-	log.SetOutput(&buf)
-	defer log.SetOutput(prev)
+	buf := captureLogBuffer(t)
 	if logLayoutResults([]layout.Result{{Host: "shop.example.com", Outcome: "kept", Reason: "rootfs instances are always nested"}}) {
 		t.Error("a kept rootfs row asked the leg to run again")
 	}

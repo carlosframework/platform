@@ -110,7 +110,7 @@ func TestHAShutdownFinalDeadlineReservesMarker(t *testing.T) {
 }
 
 func TestHAShutdownStuckFinishWritesNoMarker(t *testing.T) {
-	logs := lockedLog(t)
+	logs := captureLog(t)
 	s, e, _, _, marker := shutdownFixture(t)
 	entered, unblock := make(chan struct{}), make(chan struct{})
 	r := e.rep.(*shutdownRep)
@@ -195,7 +195,7 @@ func TestHANormalReleaseBudgetsUnchanged(t *testing.T) {
 }
 
 func TestHAShutdownJoinsMarker(t *testing.T) {
-	logs := lockedLog(t)
+	logs := captureLog(t)
 	s, e, _, _, marker := shutdownFixture(t)
 	entered, unblock := make(chan struct{}), make(chan struct{})
 	r := e.rep.(*shutdownRep)
@@ -261,7 +261,7 @@ func TestHAShutdownCancelledContextKeepsReleaseBudget(t *testing.T) {
 }
 
 func TestHAShutdownLogsFailedMarkerAfterEntryRemoved(t *testing.T) {
-	logs := lockedLog(t)
+	logs := captureLog(t)
 	s, e, _, _, _ := shutdownFixture(t)
 	e.rep.(*shutdownRep).marker = func(context.Context, hafresh.Marker) error { return errors.New("test marker failure") }
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

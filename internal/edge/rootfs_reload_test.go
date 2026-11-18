@@ -1,8 +1,6 @@
 package edge
 
 import (
-	"bytes"
-	"log"
 	"strings"
 	"testing"
 
@@ -96,10 +94,7 @@ func TestReloadManagesResidentRootfs(t *testing.T) {
 // edge's diagnostic names every row only an activator would start, a
 // resident rootfs instance included, and no binary awake row.
 func TestNoActivatorAdviceNamesResidentRootfs(t *testing.T) {
-	var buf bytes.Buffer
-	prev := log.Writer()
-	log.SetOutput(&buf)
-	defer log.SetOutput(prev)
+	buf := captureLog(t)
 	if _, err := New(reloadRegistry(t), nil); err != nil {
 		t.Fatalf("New: %v", err)
 	}

@@ -10,7 +10,6 @@ import (
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/provision"
-	"log"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -345,10 +344,7 @@ func TestDemoConnectClearsReadiness(t *testing.T) {
 func TestDemoMovedFaultStillServesAndRetires(t *testing.T) {
 	for _, fault := range []string{"signature", "monotonic"} {
 		t.Run(fault, func(t *testing.T) {
-			var logs bytes.Buffer
-			old := log.Writer()
-			log.SetOutput(&logs)
-			defer log.SetOutput(old)
+			logs := captureLogBuffer(t)
 			testDemoRetirementStream(t, true, false, false, fault)
 			if n := strings.Count(logs.String(), "agent: demo moved: "); n != 1 {
 				t.Fatalf("repeated fault across reconnect logged %d times, want 1", n)

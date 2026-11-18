@@ -1,10 +1,8 @@
 package host
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,9 +59,7 @@ func TestReplicaHomeKeysReadsTheListAtEveryLaunch(t *testing.T) {
 // otherwise reach the log), and verifies nothing.
 func TestReplicaHomeKeysLogsAMalformedListWithoutItsText(t *testing.T) {
 	sha := instancekey.Digest("home-key")
-	var buf bytes.Buffer
-	log.SetOutput(&buf)
-	defer log.SetOutput(os.Stderr)
+	buf := captureLogBuffer(t)
 	keys := replicaHomeKeys(func() ([]byte, error) { return []byte("shop-au.example.com=" + sha + "\n" + sha + "\n"), nil })
 	if _, ok := keys("shop-au.example.com"); ok {
 		t.Fatal("a malformed list verified a key")

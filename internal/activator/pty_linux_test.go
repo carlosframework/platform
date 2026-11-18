@@ -502,25 +502,32 @@ func TestRootfsTTYKeepsTheDeclaredProcess(t *testing.T) {
 }
 
 // recordEvents wraps b's cgroup reader to record every unit it is asked
-// about.
-func recordEvents(b *ExecBackend) func() []string {
+// about once arm is called. Install it before anything starts: a unit's
+// observer reads b.CgroupEvents from its own goroutine, so swapping the
+// field after a start is a data race. arm marks where recording begins.
+func recordEvents(b *ExecBackend) (arm func(), units func() []string) {
 	var mu sync.Mutex
-	var units []string
+	var armed bool
+	var got []string
 	prev := b.CgroupEvents
 	b.CgroupEvents = func(slice, unit string) (bool, bool, error) {
 		mu.Lock()
-		units = append(units, unit)
+		if armed {
+			got = append(got, unit)
+		}
 		mu.Unlock()
 		if prev == nil {
 			return false, false, nil
 		}
 		return prev(slice, unit)
 	}
-	return func() []string {
+	arm = func() { mu.Lock(); armed = true; mu.Unlock() }
+	units = func() []string {
 		mu.Lock()
 		defer mu.Unlock()
-		return slices.Clone(units)
+		return slices.Clone(got)
 	}
+	return arm, units
 }
 
 // TTYUnitPollsAndStopsItsOwnRole (PF-7): on either kind of row, a
@@ -529,7 +536,8 @@ func recordEvents(b *ExecBackend) func() []string {
 func TestTTYUnitPollsAndStopsItsOwnRole(t *testing.T) {
 	t.Run("binary", func(t *testing.T) {
 		b, rt, ctl, _, u := startBinaryTTY(t)
-		events := recordEvents(b)
+		arm, events := recordEvents(b)
+		arm()
 		ctl.ttyStatus = instancectl.CmdStatus{InvocationID: "inv-t", State: instancectl.CmdRunning}
 		ctl.cmdStatus = instancectl.CmdStatus{InvocationID: "inv-t", State: instancectl.CmdGone}
 		st, err := u.Poll(context.Background())
@@ -555,6 +563,7 @@ func TestTTYUnitPollsAndStopsItsOwnRole(t *testing.T) {
 	})
 	t.Run("rootfs", func(t *testing.T) {
 		b, ctl := newRootfsBackend(t)
+		arm, events := recordEvents(b)
 		ctl.ttyInv = "inv-t"
 		rt := rootfsRoute(b)
 		up, _ := startRootfsGen7(t, b, ctl, rt, "SHOP_MODE=live\n")
@@ -563,7 +572,7 @@ func TestTTYUnitPollsAndStopsItsOwnRole(t *testing.T) {
 		if err != nil {
 			t.Fatalf("StartCmd: %v", err)
 		}
-		events := recordEvents(b)
+		arm()
 		ctl.ttyStatusRootfs = instancectl.CmdStatus{InvocationID: "inv-t", State: instancectl.CmdRunning}
 		ctl.cmdStatusRootfs = instancectl.CmdStatus{InvocationID: "inv-t", State: instancectl.CmdGone}
 		st, err := u.Poll(context.Background())
@@ -586,7 +595,9 @@ func TestTTYUnitPollsAndStopsItsOwnRole(t *testing.T) {
 			t.Errorf("the settle read %q, want the rootfs tty unit %s", got, ttyUnit)
 		}
 		for _, unit := range got {
-			if unit != ttyUnit {
+			// The serving generation's own observer reads its unit for as
+			// long as it runs; that is not the session's settle.
+			if unit != ttyUnit && unit != up.unit {
 				t.Errorf("the settle read another unit's cgroup: %s", unit)
 			}
 		}

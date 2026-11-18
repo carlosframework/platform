@@ -24,9 +24,11 @@ func TestClaimStopFullDuplexSocket(t *testing.T) {
 	server := instancectl.Server{PeerOK: func(net.Conn) error { return nil }, ClaimStop: handler}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(ctx, ln) }()
-	ctx, timeout := context.WithTimeout(ctx, 5*time.Second)
+	// Its own variable: reassigning ctx here raced with the server
+	// goroutine reading it above.
+	callCtx, timeout := context.WithTimeout(ctx, 5*time.Second)
 	defer timeout()
-	got, err := collectClaimStop(ctx, "unused", req, c.Drainer, func(context.Context, string, string) (net.Conn, error) { return client, nil })
+	got, err := collectClaimStop(callCtx, "unused", req, c.Drainer, func(context.Context, string, string) (net.Conn, error) { return client, nil })
 	if err != nil {
 		t.Fatal(err)
 	}

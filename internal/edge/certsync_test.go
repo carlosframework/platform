@@ -127,10 +127,7 @@ func (f *failingStore) Delete(context.Context, string) error {
 // failure is loud, and autocert never sees an error (a returned error would
 // abort an issuance that actually succeeded).
 func TestPublishingCacheBucketFailureNeverFailsTheLocalOperation(t *testing.T) {
-	var buf bytes.Buffer
-	prev := log.Writer()
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(prev) })
+	buf := captureLog(t)
 
 	s := &failingStore{Store: release.NewDirStore(t.TempDir()), putErr: errors.New("bucket down")}
 	dir := t.TempDir()

@@ -228,7 +228,7 @@ func TestRelocatePassAlertsOnceWhileAConversionWaitsForATarget(t *testing.T) {
 	ctx := t.Context()
 	store := release.NewDirStore(t.TempDir())
 	passClaim(t, store, "a.example", relocatingOp("rel-a"))
-	buf := captureRacyLog(t)
+	buf := captureLogBuffer(t)
 	var order []string
 	none := errors.New("no eligible box for the converted landing")
 	r := &RelocationRuntime{Worker: stepRecorder{name: "worker", order: &order, err: none}, Participant: stepRecorder{name: "participant", order: &order, err: hostrelocate.ErrNotYet}, Box: "dst"}

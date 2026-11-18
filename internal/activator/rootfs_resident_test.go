@@ -11,7 +11,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -540,10 +539,7 @@ func TestResidentReplicationIsTheActivators(t *testing.T) {
 func TestResidentRefusalCountsNoFailure(t *testing.T) {
 	host := "shop.example.com"
 	a, b, clk, _, _, _ := residentService(t, time.Hour, residentRoute(host))
-	var buf syncBuffer
-	prev := log.Writer()
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(prev) })
+	buf := captureLog(t)
 	b.mu.Lock()
 	b.startable = func(context.Context, registry.Route) error {
 		return refuseRootfs(errors.New("this box is shared"))

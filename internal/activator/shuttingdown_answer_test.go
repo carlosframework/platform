@@ -1,8 +1,6 @@
 package activator
 
 import (
-	"bytes"
-	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -30,10 +28,7 @@ func TestShuttingDownAnswersRetryAfter(t *testing.T) {
 			a.shuttingDown = true
 			a.mu.Unlock()
 
-			var logs bytes.Buffer
-			prev, flags := log.Writer(), log.Flags()
-			log.SetOutput(&logs)
-			t.Cleanup(func() { log.SetOutput(prev); log.SetFlags(flags) })
+			logs := captureLog(t)
 
 			rt := testRoute("shop.example.com")
 			rt.HA = tc.forwarded

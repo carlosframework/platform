@@ -1,12 +1,10 @@
 package activator
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"github.com/carlosframework/platform/internal/release"
-	"log"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -555,10 +553,7 @@ func TestHAAdoptAmbiguousMarkerResponse(t *testing.T) {
 }
 func TestDepartureFinalizeTelemetry(t *testing.T) {
 	s, req := haAdoptionFixture(t)
-	var output bytes.Buffer
-	old := log.Writer()
-	log.SetOutput(&output)
-	defer log.SetOutput(old)
+	output := captureLog(t)
 	body, _ := json.Marshal(hafresh.Lock{Generation: 5, Owner: heldByB, ExpiresAt: time.Now().Add(-time.Hour)})
 	putLockFor(t, s.b, s.rt, body)
 	var err error

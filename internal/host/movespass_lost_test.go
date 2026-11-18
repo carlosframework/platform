@@ -1,9 +1,7 @@
 package host
 
 import (
-	"log"
 	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/hostclaim"
@@ -11,20 +9,6 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
-
-// count is how many times s was logged (housekeeper_test.go's buffer).
-func (l *lockedBuffer) count(s string) int { return strings.Count(l.String(), s) }
-
-// lostLog sends the log to a buffer for the rest of the test; a pass may
-// log from goroutines, so the buffer is housekeeper_test.go's locked one.
-func lostLog(t *testing.T) *lockedBuffer {
-	t.Helper()
-	buf := &lockedBuffer{}
-	out, flags := log.Writer(), log.Flags()
-	log.SetOutput(buf)
-	t.Cleanup(func() { log.SetOutput(out); log.SetFlags(flags) })
-	return buf
-}
 
 // rcLose lists box in the host claim's Lost, as a declaration leaves it.
 func rcLose(t *testing.T, h *phase1Harness, box string) {
@@ -54,7 +38,7 @@ func TestReturningLostBoxRefusesEveryMoveStep(t *testing.T) {
 	}
 	t.Run("the source before the flip", func(t *testing.T) {
 		skipParkedSecretSubtests(t, "its flow carries <host>.env and stops at one of the parked refusals", "the_source's_recovery")
-		buf := lostLog(t)
+		buf := captureLogBuffer(t)
 		h := newPhase1Harness(t)
 		h.start(t, "auto")
 		rcLose(t, h, "ie-box")
@@ -80,7 +64,7 @@ func TestReturningLostBoxRefusesEveryMoveStep(t *testing.T) {
 	})
 	t.Run("the target before the flip", func(t *testing.T) {
 		skipParkedSecretSubtests(t, "its flow carries <host>.env and stops at one of the parked refusals", "the_source's_recovery")
-		lostLog(t)
+		captureLogBuffer(t)
 		h := newPhase1Harness(t)
 		h.start(t, "auto")
 		h.pass(t)
@@ -96,7 +80,7 @@ func TestReturningLostBoxRefusesEveryMoveStep(t *testing.T) {
 	})
 	t.Run("the source's recovery", func(t *testing.T) {
 		skipParkedSecretSubtests(t, "its flow carries <host>.env and stops at one of the parked refusals", "the_source's_recovery")
-		buf := lostLog(t)
+		buf := captureLogBuffer(t)
 		h := newRecoverHarness(t, false)
 		h.released(t)
 		rewriteP1Claim(t, h.s, func(c *hostclaim.Claim) {
@@ -135,7 +119,7 @@ func rcCorruptClaim(t *testing.T, s release.Store) {
 // report and no journal sweep: nothing is reported, committed or retired.
 func TestLostBoxGateCoversTheWholePass(t *testing.T) {
 	t.Run("an unreadable claim blocks the target's report", func(t *testing.T) {
-		buf := lostLog(t)
+		buf := captureLogBuffer(t)
 		h := newPhase1Harness(t)
 		h.start(t, "auto")
 		h.pass(t)
@@ -157,7 +141,7 @@ func TestLostBoxGateCoversTheWholePass(t *testing.T) {
 		"an unreadable claim": func(t *testing.T, h *revertHarness) { rcCorruptClaim(t, h.s) },
 	} {
 		t.Run(name+" blocks the journal sweep", func(t *testing.T) {
-			lostLog(t)
+			captureLogBuffer(t)
 			h := newRevertHarness(t)
 			h.fromStopped(t)
 			h.arm(t)

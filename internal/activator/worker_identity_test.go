@@ -455,8 +455,8 @@ func TestWorkerRecycleNeverConvergesWhenTheSchedulerIsPresent(t *testing.T) {
 // is what starts it. Before the fix both respawned from live/<host>.
 func TestAnArmedBoxNeverRecyclesAnUncapturedWorkerFromTheLiveLink(t *testing.T) {
 	const said = "has no captured build, and the release scheduler owns its recycles"
-	capture := func(t *testing.T) *syncLog {
-		logs := &syncLog{}
+	capture := func(t *testing.T) *syncBuffer {
+		logs := &syncBuffer{}
 		flags := log.Flags()
 		log.SetOutput(logs)
 		t.Cleanup(func() { log.SetOutput(os.Stderr); log.SetFlags(flags) })

@@ -28,37 +28,6 @@ import (
 
 // ---- helpers ---------------------------------------------------------------
 
-// lockedBuffer is an io.Writer safe for the election goroutine and the test
-// body to touch at once — log output is the assertion in the "stays quiet"
-// tests, so it has to be read while the loop is still running.
-type lockedBuffer struct {
-	mu sync.Mutex
-	b  strings.Builder
-}
-
-func (l *lockedBuffer) Write(p []byte) (int, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.b.Write(p)
-}
-
-func (l *lockedBuffer) String() string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.b.String()
-}
-
-// captureRacyLog redirects the standard logger for one test, through a
-// mutexed buffer: unlike this package's other captureLog, the writer here is
-// shared with a live election goroutine.
-func captureRacyLog(t *testing.T) *lockedBuffer {
-	t.Helper()
-	buf := &lockedBuffer{}
-	log.SetOutput(buf)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
-	return buf
-}
-
 // quietLog silences the standard logger for a test that doesn't assert on it.
 func quietLog(t *testing.T) {
 	t.Helper()
@@ -195,7 +164,7 @@ func TestRunHousekeeperDutiesRunsEachDutyOncePerTickWhenHeld(t *testing.T) {
 }
 
 func TestRunHousekeeperDutiesSkipsQuietlyWhenNotHeld(t *testing.T) {
-	buf := captureRacyLog(t)
+	buf := captureLogBuffer(t)
 	ran := 0
 	runHousekeeperDuties(noGate,
 		housekeeperDuty{"retention pass", func(context.Context) error { ran++; return nil }},
@@ -211,7 +180,7 @@ func TestRunHousekeeperDutiesSkipsQuietlyWhenNotHeld(t *testing.T) {
 }
 
 func TestRunHousekeeperDutiesLogsOneDutysErrorAndRunsTheRest(t *testing.T) {
-	buf := captureRacyLog(t)
+	buf := captureLogBuffer(t)
 	later := 0
 	runHousekeeperDuties(heldGate,
 		housekeeperDuty{"retention pass", func(context.Context) error { return errors.New("boom") }},
@@ -306,7 +275,7 @@ func TestHousekeeperAcquiresTheDeploymentLeaseAndHolds(t *testing.T) {
 }
 
 func TestHousekeeperLosingTheElectionIsQuietAndKeepsTrying(t *testing.T) {
-	buf := captureRacyLog(t)
+	buf := captureLogBuffer(t)
 	a := &acquirer{answer: func(int) (heldLease, error) { return nil, contended() }}
 	hk := fastHousekeeper(envFunc(map[string]string{"CARLOS_DEPLOYMENT_BUCKET": "dep-bucket"}), a)
 	// The arming line is not what this test is about; drop everything logged
@@ -328,7 +297,7 @@ func TestHousekeeperLosingTheElectionIsQuietAndKeepsTrying(t *testing.T) {
 }
 
 func TestHousekeeperLogsARealAcquireFailure(t *testing.T) {
-	buf := captureRacyLog(t)
+	buf := captureLogBuffer(t)
 	a := &acquirer{answer: func(int) (heldLease, error) { return nil, errors.New("no credentials") }}
 	hk := fastHousekeeper(envFunc(map[string]string{"CARLOS_DEPLOYMENT_BUCKET": "dep-bucket"}), a)
 	runElection(t, hk)
@@ -482,7 +451,7 @@ func TestHousekeeperCancelsDutiesWhenTheHoldEnds(t *testing.T) {
 // did not fail, so it must not be logged as a failure — and the duties behind
 // it in the same tick are no longer this box's to run.
 func TestRunHousekeeperDutiesStopQuietlyWhenTheHoldEndsMidTick(t *testing.T) {
-	buf := captureRacyLog(t)
+	buf := captureLogBuffer(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	later := 0
 	runHousekeeperDuties(
@@ -550,7 +519,7 @@ func TestMintMeshKeyLoopArmsWithoutReleasePubkey(t *testing.T) {
 	t.Setenv("CARLOS_DEPLOYMENT_DIR", t.TempDir())
 	t.Setenv("CARLOS_RELEASE_PUBKEY", "") // deliberately unset — the whole point
 
-	buf := captureRacyLog(t)
+	buf := captureLogBuffer(t)
 	// mintMeshKeyLoop never returns once armed: run it in its own goroutine
 	// (it parks in a time.Sleep for a minute, long past this test's end) and
 	// wait for the arming log line against a synchronized sink.

@@ -1,11 +1,9 @@
 package host
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -385,9 +383,7 @@ func TestRunsWorkerLogsAnUnfitRequestOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	putJSONObject(t, s, key, req)
-	var buf bytes.Buffer
-	log.SetOutput(&buf)
-	defer log.SetOutput(os.Stderr)
+	buf := captureLogBuffer(t)
 	var l execLog
 	w := testWorker(s, runOwnedRoute(runHost), "box-1", "boot-1", &l)
 	for range 3 {

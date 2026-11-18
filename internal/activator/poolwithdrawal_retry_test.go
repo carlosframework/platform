@@ -3,7 +3,6 @@ package activator
 import (
 	"context"
 	"errors"
-	"log"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -45,10 +44,7 @@ func TestPoolWithdrawalReconcileRetriesAdmissionAfterRestart(t *testing.T) {
 	if !view.Snapshot().Complete {
 		t.Fatal("incomplete record view")
 	}
-	var logs syncBuffer
-	old := log.Writer()
-	log.SetOutput(&logs)
-	t.Cleanup(func() { log.SetOutput(old) })
+	logs := captureLog(t)
 	now := time.Now()
 	withdrawn := 0
 	cfg := provision.ReconcileConfig{

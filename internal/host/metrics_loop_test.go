@@ -1,11 +1,9 @@
 package host
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -854,10 +852,7 @@ func TestLogRejectedAlertOverrides(t *testing.T) {
 		"CARLOS_ALERT_MEM_PCT":  "85",   // accepted
 		// CARLOS_ALERT_CPU_PCT unset
 	}
-	var buf bytes.Buffer
-	prev := log.Writer()
-	log.SetOutput(&buf)
-	defer log.SetOutput(prev)
+	buf := captureLogBuffer(t)
 
 	logRejectedAlertOverrides(func(k string) string { return env[k] })
 
@@ -900,10 +895,7 @@ func TestMetricsBoxLabelUsesFleetIdentity(t *testing.T) {
 	})
 
 	t.Run("invalid fleet identity degrades to the hashed pseudonym and warns", func(t *testing.T) {
-		var buf bytes.Buffer
-		prev := log.Writer()
-		log.SetOutput(&buf)
-		defer log.SetOutput(prev)
+		buf := captureLogBuffer(t)
 
 		got := metricsBoxLabel(envFunc(map[string]string{
 			"CARLOS_FLEET": "pi",

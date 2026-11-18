@@ -116,19 +116,6 @@ func readDropIns(t *testing.T, o caps.Ops, host string) (svc, sock string) {
 	return svc, sock
 }
 
-// captureLog redirects the standard logger — where every advisory in this
-// package lands — for the duration of the returned func.
-func captureLog(t *testing.T) func() string {
-	t.Helper()
-	var buf bytes.Buffer
-	old := log.Writer()
-	flags := log.Flags()
-	log.SetOutput(&buf)
-	log.SetFlags(0)
-	t.Cleanup(func() { log.SetOutput(old); log.SetFlags(flags) })
-	return buf.String
-}
-
 // ---- capabilityPass --------------------------------------------------------
 
 // The pass converges from the staged manifest of the version that is LIVE,

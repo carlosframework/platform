@@ -1,11 +1,9 @@
 package activator
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"strings"
 	"testing"
@@ -68,12 +66,9 @@ func TestSweepLogsAJoinedAlertAsAnAlert(t *testing.T) {
 	nb.EscrowKey = testEscrowKey(t)
 	holdLease(t, nb, rt)
 
-	var buf bytes.Buffer
-	prev := log.Writer()
-	log.SetOutput(&buf)
-	defer log.SetOutput(prev)
+	buf := captureLog(t)
 	rep := nb.EscrowSweep(ctx, []registry.Route{rt})
-	log.SetOutput(prev)
+	out := buf.String() // the sweep's lines, before anything else logs
 
 	if len(rep.Failing) != 1 || rep.Failing[0] != host {
 		t.Fatalf("sweep = %+v, want %s failing", rep, host)
@@ -81,7 +76,6 @@ func TestSweepLogsAJoinedAlertAsAnAlert(t *testing.T) {
 	if _, err := os.Lstat(escrowConflictPath(nb.DataDir, host)); err != nil {
 		t.Fatalf("no conflict marker, so the joined alert was not raised: %v", err)
 	}
-	out := buf.String()
 	if !strings.Contains(out, "ALERT: "+host+": escrow: ") {
 		t.Fatalf("log = %q, want the alert", out)
 	}

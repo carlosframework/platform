@@ -1,13 +1,11 @@
 package host
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"log"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -603,10 +601,7 @@ func TestCoordinatorAPIConsoleUnreachable(t *testing.T) {
 }
 
 func TestCoordinatorAPIReachabilityLogsTransitions(t *testing.T) {
-	var buf bytes.Buffer
-	old := log.Writer()
-	log.SetOutput(&buf)
-	defer log.SetOutput(old)
+	buf := captureLogBuffer(t)
 	api := &replicaCoordinatorAPI{}
 	id := replicas.Identity{Host: "shop.example.com"}
 	for _, err := range []error{nil, replicas.ErrConsoleUnreachable, replicas.ErrConsoleUnreachable, nil, nil, replicas.ErrConsoleUnreachable} {

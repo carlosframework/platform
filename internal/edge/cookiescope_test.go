@@ -1,12 +1,9 @@
 package edge
 
 import (
-	"bytes"
 	"fmt"
-	"log"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -213,9 +210,7 @@ func TestCookieScopeOnTheCachePath(t *testing.T) {
 
 // One log line per route per process, naming the route.
 func TestCookieScopeLogsOncePerRoute(t *testing.T) {
-	var buf bytes.Buffer
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	buf := captureLog(t)
 	e := cookieEdge(t, cookieAcct, setCookies("a=1; Domain=oncarlos.com", "b=2; Domain=oncarlos.com"), cookieHost, "blog.kmqa.oncarlos.com")
 	for range 3 {
 		getCookies(t, e, "http://"+cookieHost+"/")

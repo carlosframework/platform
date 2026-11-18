@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -112,10 +111,8 @@ func TestEnsureInstanceKeyNeverRewritesAnExistingKey(t *testing.T) {
 		if err := os.WriteFile(p, []byte(existing), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		var buf bytes.Buffer
-		log.SetOutput(&buf)
+		buf := captureLog(t)
 		got, err := ensureInstanceKeyNoConfig(p)
-		log.SetOutput(os.Stderr)
 		if err != nil || got != InstanceKeyPresent {
 			t.Fatalf("ensure over %q = %v, %v; want present", existing, got, err)
 		}

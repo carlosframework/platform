@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1986,33 +1985,6 @@ func TestUnprovenReleaseOnAnAwakeIncumbentIsRetried(t *testing.T) {
 	}
 }
 
-// captureLockedLog sends the package log to a buffer goroutines may write
-// to, for one test. Not parallel.
-func captureLockedLog(t *testing.T) *lockedBuffer {
-	t.Helper()
-	buf := &lockedBuffer{}
-	log.SetOutput(buf)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
-	return buf
-}
-
-type lockedBuffer struct {
-	mu sync.Mutex
-	b  bytes.Buffer
-}
-
-func (l *lockedBuffer) Write(p []byte) (int, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.b.Write(p)
-}
-
-func (l *lockedBuffer) String() string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.b.String()
-}
-
 // shutdownIn runs Shutdown with budget in the background; the channel
 // closes when it returns.
 func shutdownIn(a *Service, budget time.Duration) <-chan struct{} {
@@ -2239,7 +2211,7 @@ func TestShutdownDrainsReleaseOps(t *testing.T) {
 	t.Run("still unproven at the deadline", func(t *testing.T) {
 		r := newConsumerRig(t, true)
 		orphan(t, r)
-		buf := captureLockedLog(t)
+		buf := captureLog(t)
 		select {
 		case <-shutdownIn(r.a, 300*time.Millisecond):
 		case <-time.After(5 * time.Second):

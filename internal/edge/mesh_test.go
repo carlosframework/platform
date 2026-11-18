@@ -4,25 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
-	"log"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/release"
 )
-
-// captureLog redirects the standard logger for the duration of a test —
-// synchronous callers only (mintMeshKey, loadMeshKeys direct calls here are
-// never run concurrently with the read), same shape certsync_test.go uses.
-func captureLog(t *testing.T) *bytes.Buffer {
-	t.Helper()
-	var buf bytes.Buffer
-	prev := log.Writer()
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(prev) })
-	return &buf
-}
 
 // meshTestStore is a fresh directory-backed store, the same DirStore every
 // other edge test in this package uses in place of live S3.

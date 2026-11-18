@@ -1,13 +1,11 @@
 package host
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"log"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -558,10 +556,7 @@ func (errPutStore) Put(ctx context.Context, key string, body []byte, ifMatch str
 }
 
 func TestFleetBindingHookLogsErrorWithoutPanicking(t *testing.T) {
-	var buf bytes.Buffer
-	prev := log.Writer()
-	log.SetOutput(&buf)
-	defer log.SetOutput(prev)
+	buf := captureLogBuffer(t)
 
 	store := errPutStore{Store: release.NewDirStore(t.TempDir())}
 	hook := fleetBindingHook(store, "pi", "amber-gliding")

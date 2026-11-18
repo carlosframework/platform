@@ -7,7 +7,7 @@ LDFLAGS := -s -w -X github.com/carlosframework/platform/internal/version.Build=$
 GOOS ?=
 GOARCH ?=
 
-.PHONY: test build build-console fmt staticcheck govulncheck census-card census-propose code-health code-health-record console-mockup-kit parity-doc
+.PHONY: test build build-console fmt staticcheck govulncheck race census-card census-propose code-health code-health-record console-mockup-kit parity-doc
 
 # The build gate: vet, format, tests. `.amadan/ci.d/10-gate` runs this same
 # target, so what CI checks and what you check are one definition.
@@ -98,6 +98,16 @@ govulncheck:
 	go run $(GOVULNCHECK) -format json ./... >"$$dir/platform.json" && \
 	(cd launchctx && go run $(GOVULNCHECK) -format json ./...) >"$$dir/launchctx.json" && \
 	go run ./scripts/govulncheck-gate -exceptions .amadan/govulncheck-exceptions.tsv "$$dir/platform.json" "$$dir/launchctx.json"
+
+# The race detector over the packages with real concurrency, as CI runs it
+# (.amadan/ci.d/70-race). Not part of `make test`: -race compiles every
+# package again and runs its tests several times slower. The tests in
+# those packages (internal/host's loop and lease tests only), dealt onto
+# shards and fenced by .amadan/test-gate.sh exactly as `make test` deals
+# its own (GATE_RACE=1; RACE_SPLIT names the packages and shard counts,
+# RACE_ONLY narrows one). Needs cgo and a C compiler.
+race:
+	GATE_RACE=1 .amadan/test-gate.sh
 
 # Regenerates docs/console-mockup-kit/shell.html: a signed-in console page
 # from the real templates with every stylesheet inlined and an empty

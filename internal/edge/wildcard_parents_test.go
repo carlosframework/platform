@@ -3,8 +3,6 @@ package edge
 import (
 	"context"
 	"fmt"
-	"log"
-	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -431,9 +429,7 @@ func TestHomeMapWildcardCollisionMergesClasses(t *testing.T) {
 func TestUnionDelegatedCapsAndWarns(t *testing.T) {
 	delegatedCapLogged.Store(0) // once-per-process throttles: isolate from -count>1
 	delegationZoneUnsetOnce = sync.Once{}
-	var buf strings.Builder
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	buf := captureLog(t)
 	local := []string{"l1.example", "l2.example"}
 	remote := make([]string, 0, 40)
 	for i := 0; i < 40; i++ {
@@ -564,10 +560,7 @@ func TestRefreshKeepsLastGoodNamesOnReadError(t *testing.T) {
 	}
 	// The failed reads below log by design: capture them, so they do not
 	// escape into test output, and check the names reader said so.
-	var buf strings.Builder
-	prev := log.Writer()
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(prev) })
+	buf := captureLog(t)
 	reg.Close() // every read fails from here
 	if _, err := reg.ListAccountNamespaces(); err == nil {
 		t.Fatal("test bug: the read was supposed to fail")

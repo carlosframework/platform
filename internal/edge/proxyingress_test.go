@@ -8,7 +8,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -270,10 +269,7 @@ func TestProxiedRequestReachesLimiterAndXFF(t *testing.T) {
 	fixed := time.Now()
 	e.rateLimiter = ratelimit.NewLimiter(func() time.Time { return fixed }, 100_000)
 	armed(t, e, ppLoopback, t.TempDir())
-	logs := &lockedBuffer{}
-	prev := log.Writer()
-	log.SetOutput(logs)
-	t.Cleanup(func() { log.SetOutput(prev) })
+	logs := captureLog(t)
 	pe := newProxyEdge(t, e, proxyOpts{})
 
 	res := pe.exchange(t, true, ppv2Proxy("203.0.113.7:51000"), http.MethodGet, rlHost, "/")

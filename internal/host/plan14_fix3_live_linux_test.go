@@ -1,12 +1,10 @@
 package host
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -166,10 +164,7 @@ func TestR2UnguardedConsoleUpdate(t *testing.T) {
 	for _, kind := range []string{"none", "list"} {
 		t.Run(kind, func(t *testing.T) {
 			f := r2Fixture(t, kind)
-			var logged bytes.Buffer
-			previousLog := log.Writer()
-			log.SetOutput(&logged)
-			defer log.SetOutput(previousLog)
+			logged := captureLogBuffer(t)
 			if err := f.pass(t); err != nil {
 				t.Fatal(err)
 			}

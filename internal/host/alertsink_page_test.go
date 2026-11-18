@@ -1,11 +1,9 @@
 package host
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
 	"strings"
 	"testing"
 
@@ -68,10 +66,7 @@ func TestPageOperatorUsesTheArmedSinks(t *testing.T) {
 	}
 
 	// No sinks: nil, and one line in the journal however often it is asked.
-	var buf bytes.Buffer
-	prev := log.Writer()
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(prev) })
+	buf := captureLogBuffer(t)
 	armPaging(nil)
 	var none *alertSinks
 	for range 2 {

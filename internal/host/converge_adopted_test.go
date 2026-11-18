@@ -1,9 +1,7 @@
 package host
 
 import (
-	"bytes"
 	"context"
-	"log"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -431,11 +429,7 @@ func TestAdoptRestartDispatchSparesAConvergedChild(t *testing.T) {
 // A leg past slowLegAfter says so in the journal, with what it was doing; a
 // quick one says nothing, because the fast loop runs every two seconds.
 func TestLogSlowSpeaksOnlyWhenSlow(t *testing.T) {
-	var buf bytes.Buffer
-	prev, flags := log.Writer(), log.Flags()
-	log.SetOutput(&buf)
-	log.SetFlags(0)
-	t.Cleanup(func() { log.SetOutput(prev); log.SetFlags(flags) })
+	buf := captureLogBuffer(t)
 
 	logSlow("fast sweep", time.Now(), "3 routes")
 	if buf.Len() != 0 {

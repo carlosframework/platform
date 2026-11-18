@@ -586,7 +586,6 @@ sleep	internal/activator	TestAFallbackWakeRecordsTheFailureBeforeItPublishes	tim
 sleep	internal/activator	TestAFirstWakeEndedAfterItsExecReportsThatItRan	time.Sleep	3
 sleep	internal/activator	TestAFirstWakeWithNoTimeForAVerdictBootsTheGoodBuild	time.Sleep	1
 sleep	internal/activator	TestAGateRefusalOnAShortWindowAbandonsRatherThanGoingUntried	time.Sleep	1
-sleep	internal/activator	TestAHeldWakesReaskNeverOutlastsTheWait	time.Sleep	1
 sleep	internal/activator	TestALateLeaseKillNeverReachesTheNextRun	time.Sleep	2
 sleep	internal/activator	TestALiveExecGateGatesAWorkerSpawnFromTheLiveLink	time.Sleep	1
 sleep	internal/activator	TestALiveExecGateGatesTheFlatLiveLinkSpawn	time.Sleep	1
@@ -2198,7 +2197,7 @@ func-lines	internal/console	TestHAP2ProductionDoors	-	321
 func-lines	internal/domains	ReconcileAliasesReport	-	364
 func-lines	internal/edge	(*Edge).ServeHTTP	-	421
 func-lines	internal/edge	TestDemoAPIAliasBoundary	-	360
-func-lines	internal/edge	TestRegionalNameNeverLeavesItsRegion	-	332
+func-lines	internal/edge	TestRegionalNameNeverLeavesItsRegion	-	330
 func-lines	internal/edge	TestTunnelWebSocketEndToEnd	-	327
 func-lines	internal/host	(*ClaimWakeAssembly).Build	-	421
 func-lines	internal/host	TestPagingIsRateLimited	-	509

@@ -1,9 +1,7 @@
 package host
 
 import (
-	"bytes"
 	"context"
-	"log"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -69,14 +67,10 @@ func (k *keyLog) all() []string {
 
 // captureShipLog swaps the standard logger's output for the test and forgets
 // which apps unshippable has reported, so its once-only line is observable.
-func captureShipLog(t *testing.T) *bytes.Buffer {
+func captureShipLog(t *testing.T) *lockedBuffer {
 	t.Helper()
 	unshippableSeen.Range(func(k, _ any) bool { unshippableSeen.Delete(k); return true })
-	var buf bytes.Buffer
-	prev, flags := log.Writer(), log.Flags()
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(prev); log.SetFlags(flags) })
-	return &buf
+	return captureLogBuffer(t)
 }
 
 // TestErrshipAppLessRouteWritesNothing is the dev-bucket regression end to

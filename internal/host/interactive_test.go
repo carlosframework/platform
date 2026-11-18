@@ -19,7 +19,6 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
-	"log"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -613,20 +612,9 @@ func (wd *ixWorld) eventMsgs() []string {
 	return out
 }
 
-// ixCaptureLog collects the package log for the test.
-func ixCaptureLog(t *testing.T) func() string {
-	t.Helper()
-	var mu sync.Mutex
-	var buf bytes.Buffer
-	prev := log.Writer()
-	log.SetOutput(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return buf.Write(p) }))
-	t.Cleanup(func() { log.SetOutput(prev) })
-	return func() string { mu.Lock(); defer mu.Unlock(); return buf.String() }
-}
-
 func TestInteractiveWorkerIgnoresAForgedGrant(t *testing.T) {
 	wd := newIxWorld(t)
-	logs := ixCaptureLog(t)
+	logs := captureLog(t)
 	_, other, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -706,7 +694,7 @@ func TestInteractiveWorkerChecksTheIDBeforeTheGrantKey(t *testing.T) {
 // again.
 func TestInteractiveWorkerLogsADoorRefusalOnce(t *testing.T) {
 	wd := newIxWorld(t)
-	logs := ixCaptureLog(t)
+	logs := captureLog(t)
 	wd.door.refuse = http.StatusNotFound
 	rec, _ := wd.session()
 	wd.wait()
@@ -920,7 +908,7 @@ func TestInteractiveWorkerOnAnHARouteOnlyWhenItHoldsTheHost(t *testing.T) {
 		wd.w.routes = ixRoutes(ha)
 		var asked []string
 		wd.w.holds = func(h string) bool { asked = append(asked, h); return false }
-		logs := ixCaptureLog(t)
+		logs := captureLog(t)
 		rec := ixRecord(ixID(t), time.Now().Add(time.Minute))
 		wd.grant(rec, nil, nil)
 		wd.store.reset()
@@ -1494,7 +1482,7 @@ func TestArmInteractivePassNeedsItsInputs(t *testing.T) {
 		{"a bad release key", svc, reg, "bm90IGEga2V5"},
 	} {
 		t.Setenv("CARLOS_RELEASE_PUBKEY", c.key)
-		logs := ixCaptureLog(t)
+		logs := captureLog(t)
 		armInteractivePass(c.svc, c.reg, nil, nil)
 		if armedInteractive.Load() != nil || strings.Count(logs(), "agent: interactive sessions disabled: ") != 1 {
 			t.Fatalf("%s: armed %v, log:\n%s", c.name, armedInteractive.Load() != nil, logs())
@@ -1719,7 +1707,7 @@ func TestARestartedWorkerCannotRelaunchAnEndedSession(t *testing.T) {
 
 	// Worker B, as after an agent restart: nothing seen. Its grant is valid
 	// and before its pickup, but the door has ended the session.
-	logs := ixCaptureLog(t)
+	logs := captureLog(t)
 	launchB := &ixLaunch{handle: newIxHandle(newIxTerm())}
 	b := newInteractiveWorker(&grantStore{Store: c.store, key: key, wire: wire}, ixRoutes(ixRoute(ixHost)), launchB, c.pub, "box-a")
 	var dials atomic.Int32
@@ -1943,7 +1931,7 @@ func TestInteractiveWorkerLaunchErrorWaitsForTheSettlement(t *testing.T) {
 		return wd, rec, later
 	}
 	t.Run("the proof comes later", func(t *testing.T) {
-		logs := ixCaptureLog(t)
+		logs := captureLog(t)
 		wd, rec, later := launchFails(t)
 		time.Sleep(200 * time.Millisecond)
 		for drained := false; !drained; {

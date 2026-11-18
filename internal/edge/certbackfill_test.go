@@ -227,9 +227,7 @@ func TestBackfillAccountKeySeedsOnlyFromTheIssuer(t *testing.T) {
 // bucket copy's identity, so the settled box un-settles on its next poll
 // and republishes the newer cert — the clobber is transient, not durable.
 func TestBackfillRepairsAnOlderLeafClobber(t *testing.T) {
-	var buf strings.Builder
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	buf := captureLog(t)
 	s := release.NewDirStore(t.TempDir())
 	local := autocert.DirCache(t.TempDir())
 	newer := hostCertPEM(t, "a.example.com", time.Now().Add(48*time.Hour))
@@ -326,9 +324,7 @@ func (f *failingPutStore) Put(context.Context, string, []byte, string) (string, 
 // A write-denied bucket retries every pass and says so on the file's
 // first-and-every-tenth cadence, never every 30 seconds.
 func TestBackfillFailureIsRetriedAndThrottled(t *testing.T) {
-	var buf strings.Builder
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	buf := captureLog(t)
 	inner := release.NewDirStore(t.TempDir())
 	local := autocert.DirCache(t.TempDir())
 	putLocal(t, local, "a.example.com", hostCertPEM(t, "a.example.com", time.Now().Add(time.Hour)))
@@ -371,8 +367,7 @@ func TestBackfillSteadyStateDoesNotReread(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	var buf strings.Builder
-	log.SetOutput(&buf)
+	buf := captureLog(t)
 	c := &putCountingStore{Store: s}
 	m.s = c
 	m.backfill(context.Background())

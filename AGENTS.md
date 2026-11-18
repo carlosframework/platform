@@ -295,6 +295,15 @@ anything.
   anything. Imported-only and required-only findings are printed, not
   fatal. It needs `vuln.go.dev` and the module proxy; `.amadan/README.md`
   has the details.
+- `70-race` runs `make race`: `internal/edge`, `internal/rootaws`,
+  `internal/systemd` and `internal/host`'s tests named for a loop or a
+  lease, under `-race`, sharded by `.amadan/test-gate.sh` (`GATE_RACE=1`,
+  `RACE_SPLIT`, `RACE_ONLY`, `RACE_SKIP`). It needs cgo and a C compiler. A test
+  in edge, activator or host that reads the standard log uses its
+  package's `captureLog` (a locked buffer; host also has
+  `captureLogBuffer`), never a plain `bytes.Buffer`, and a goroutine a
+  test starts ends before the test does. `internal/activator` and
+  `internal/lease` are out for now (`.amadan/README.md` says why).
 - `20-cross@5` adds `GOOS=darwin`/`windows`/`linux-arm64` compiles, one
   per shard. **The gate is not Linux-only**: `internal/host` is linked
   into the CLI, which people run on Macs, so a Linux-only type assumption

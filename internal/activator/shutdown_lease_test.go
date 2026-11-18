@@ -3,11 +3,8 @@ package activator
 import (
 	"context"
 	"errors"
-	"log"
-	"os"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
@@ -217,7 +214,7 @@ func TestShutdownRetriesAFailedLeaseRelease(t *testing.T) {
 // P3's other half: a release still unresolved when Shutdown's budget ends
 // is logged by host, not dropped silently.
 func TestShutdownLogsALeaseReleaseItCouldNotResolve(t *testing.T) {
-	logs := lockedLog(t)
+	logs := captureLog(t)
 	a, b, _, _ := testActivator(t, time.Hour)
 	b.startErr = errors.New("start failed")
 	b.releaseErrs = []error{errors.New("delete lease: timeout")}
@@ -236,37 +233,6 @@ func TestShutdownLogsALeaseReleaseItCouldNotResolve(t *testing.T) {
 	if out := logs.String(); !strings.Contains(out, "unresolved") || !strings.Contains(out, "dark.example.com") {
 		t.Fatalf("no unresolved-release line naming the host at exit; log:\n%s", out)
 	}
-}
-
-// lockedBuf is a log sink safe against the activator's own goroutines.
-type lockedBuf struct {
-	mu  sync.Mutex
-	buf strings.Builder
-}
-
-func (l *lockedBuf) Write(p []byte) (int, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.buf.Write(p)
-}
-
-func (l *lockedBuf) String() string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.buf.String()
-}
-
-func lockedLog(t *testing.T) *lockedBuf {
-	t.Helper()
-	l := &lockedBuf{}
-	flags := log.Flags()
-	log.SetOutput(l)
-	log.SetFlags(0)
-	t.Cleanup(func() {
-		log.SetOutput(os.Stderr)
-		log.SetFlags(flags)
-	})
-	return l
 }
 
 // Once Shutdown has begun, nothing wakes. A request queued on a stop must
@@ -383,7 +349,7 @@ func TestAnExitAfterShutdownBeganIsNotUnexpected(t *testing.T) {
 // records pass their own expiry the retries retire them (logged) instead
 // of running forever.
 func TestOwedReleasesAreRetiredOnceTheirRecordsExpire(t *testing.T) {
-	logs := lockedLog(t)
+	logs := captureLog(t)
 	a, b, _, _ := testActivator(t, time.Hour)
 	b.startErr = errors.New("start failed")
 	hosts := []string{"one.example.com", "two.example.com", "three.example.com"}

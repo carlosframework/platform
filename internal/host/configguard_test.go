@@ -1,7 +1,6 @@
 package host
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
@@ -9,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"strings"
 	"sync"
@@ -144,15 +142,6 @@ func reasonOfGate(t *testing.T, err error) string {
 	return r.Reason
 }
 
-func guardCaptureLog(t *testing.T) *bytes.Buffer {
-	t.Helper()
-	var buf bytes.Buffer
-	old := log.Writer()
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(old) })
-	return &buf
-}
-
 func TestNeedsConfigIsTheShapeTheActivatorSpawns(t *testing.T) {
 	cases := []struct {
 		name string
@@ -197,7 +186,7 @@ func TestGuardNoSealedConfigAdmitsKeylessBox(t *testing.T) {
 func TestGuardKeylessBoxRefusesSealedInstanceAndPublishesIt(t *testing.T) {
 	e := newGuardEnv(t)
 	e.putConfig("bab", "shop", map[string]appconfig.Var{"DB": e.seal("pw")})
-	logs := guardCaptureLog(t)
+	logs := captureLogBuffer(t)
 	g := e.guard("")
 
 	err := g.Gate(context.Background(), guardRoute("kpmg.example.com"))
@@ -293,7 +282,7 @@ func TestGuardLogsOncePerHostAndAgainWhenTheReasonChanges(t *testing.T) {
 	e := newGuardEnv(t)
 	e.putConfig("bab", "shop", map[string]appconfig.Var{"DB": e.seal("pw")})
 	g := e.guard("")
-	logs := guardCaptureLog(t)
+	logs := captureLogBuffer(t)
 	ctx := context.Background()
 
 	for i := 0; i < 5; i++ {
@@ -469,7 +458,7 @@ func TestGuardBypassIsLoud(t *testing.T) {
 	}
 	g := newConfigGuard(env, noStore)
 	g.now = e.clock.now
-	logs := guardCaptureLog(t)
+	logs := captureLogBuffer(t)
 
 	if got := g.Status(); got != "bypassed (CARLOS_NO_SEALED_CONFIG)" {
 		t.Errorf("status = %q", got)
@@ -494,7 +483,7 @@ func TestGuardBypassIsLoud(t *testing.T) {
 	// The flag beside a real store is ignored, and says so, and is not
 	// reported as a bypass.
 	withStore := newConfigGuard(env, func(context.Context) (release.Store, error) { return e.store, nil })
-	logs2 := guardCaptureLog(t)
+	logs2 := captureLogBuffer(t)
 	if got := withStore.Status(); got != "" {
 		t.Errorf("flag with a store reported %q", got)
 	}
@@ -505,7 +494,7 @@ func TestGuardBypassIsLoud(t *testing.T) {
 
 	// No flag: quiet, and nothing published.
 	plain := newConfigGuard(func(string) string { return "" }, noStore)
-	logs3 := guardCaptureLog(t)
+	logs3 := captureLogBuffer(t)
 	plain.Announce()
 	if plain.Status() != "" || logs3.Len() != 0 {
 		t.Errorf("a box without the flag said something: %q / %q", plain.Status(), logs3.String())
@@ -573,7 +562,7 @@ func TestGuardPublishesNoSecretMaterial(t *testing.T) {
 	v := e.seal("hunter2")
 	e.putConfig("bab", "shop", map[string]appconfig.Var{"DB": v})
 	g := e.guard(keyB64(e.other))
-	logs := guardCaptureLog(t)
+	logs := captureLogBuffer(t)
 	_ = g.Gate(context.Background(), guardRoute("a.example.com"))
 	list, _ := g.Refusals()
 	raw, _ := json.Marshal(list)

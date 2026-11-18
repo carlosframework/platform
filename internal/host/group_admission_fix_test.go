@@ -1,10 +1,8 @@
 package host
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -254,10 +252,7 @@ func TestAdmissionAgentResponsePhase(t *testing.T) {
 	}
 }
 func TestAdmissionWaitingLogThrottled(t *testing.T) {
-	var out bytes.Buffer
-	old := log.Writer()
-	log.SetOutput(&out)
-	defer log.SetOutput(old)
+	out := captureLogBuffer(t)
 	a := newFixedAdmission(admissionEnv, admissionHealth())
 	a.tick(t.Context())
 	a.tick(t.Context())

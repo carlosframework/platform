@@ -51,7 +51,43 @@
 #
 # The last thing the gate prints is how much CPU its jobs used against
 # how long it took, so a slow run says whether it was short of cores.
+#
+# RACE. GATE_RACE=1 is `make race` (.amadan/ci.d/70-race), not `make
+# test`: the race detector over RACE_SPLIT's packages and nothing else (no
+# vet, gofmt, launchctx, unsplit packages or cutover witnesses; `make
+# test` has those). Every test in those packages is dealt onto shards and
+# fenced exactly as above, with -race on the list and on every shard.
+# RACE_SPLIT overrides the packages and their shard counts the way
+# TEST_SPLIT does; TEST_SPLIT itself is ignored in this mode. RACE_ONLY
+# narrows a package to the listed tests whose names match a regex and
+# RACE_SKIP drops the ones that match ("dir=regex", no spaces); the fence
+# then holds for what is left. -race needs
+# cgo, so CGO_ENABLED=1 is set here and the machine needs a C compiler.
 set -eu
+
+race=""
+if [ "${GATE_RACE:-}" = 1 ]; then
+	# The packages with real concurrency (.amadan/ci.d/70-race says why
+	# these and not the rest), heaviest first like TEST_SPLIT.
+	: "${RACE_SPLIT=./internal/edge=16 ./internal/host=2 ./internal/rootaws=1 ./internal/systemd=1}"
+	# internal/host's whole suite under -race is far past the step's
+	# budget (every shard ran past fifteen minutes on a 16-core box), so
+	# only its loops and its lease handling: the tests named for them.
+	: "${RACE_ONLY=./internal/host=Loop|Lease}"
+	# Ten bcrypt logins must land inside one rate-limit window, and under
+	# -race they take long enough for the bucket to refill.
+	: "${RACE_SKIP=./internal/edge=^TestLinkPinForwardedFallback\$}"
+	TEST_SPLIT=$RACE_SPLIT
+	race=-race
+	# The seeded simulations search for invariant breaks, which `make
+	# test` does at full breadth. Here they only need to drive the
+	# concurrent paths, and at full breadth under -race one link sim
+	# alone ran past twelve minutes. A value already set is kept.
+	: "${LINKSIM_SEEDS=50}"
+	export LINKSIM_SEEDS
+	CGO_ENABLED=1
+	export CGO_ENABLED
+fi
 
 # Heaviest first: shards start in this order once their package's tests
 # have compiled, and the packages that dominate the wall clock should not
@@ -167,18 +203,21 @@ discover() {
 	return "$discover_rc"
 }
 
-start launchctx sh -c 'cd launchctx && go vet ./... && go test ./... -count=1'
-start vet go vet ./...
-# The tagged tests: about 130 test files behind `linux && rootrunner` (the
-# root runner's fixtures, nearly all in internal/host) and the cutover
-# witnesses. Only the root runner and the cutover-witness job below ever
-# compiled them, so a refactor could break a root-runner test and stay
-# green. Its own job rather than tags on the line above, because one file,
-# internal/host/departure_queue_default.go, is `!rootrunner` and would
-# drop out of the plain vet. Nothing here runs those tests: they need
-# root.
-start vet-tags go vet -tags rootrunner,carlos_cutover_witness ./...
-start gofmt sh -c 'fmt_out=$(gofmt -l .); if [ -n "$fmt_out" ]; then echo "gofmt needed:"; echo "$fmt_out"; exit 1; fi; echo "gofmt -l .: clean"'
+# The rest of `make test`; `make race` is only the race shards.
+if [ -z "$race" ]; then
+	start launchctx sh -c 'cd launchctx && go vet ./... && go test ./... -count=1'
+	start vet go vet ./...
+	# The tagged tests: about 130 test files behind `linux && rootrunner` (the
+	# root runner's fixtures, nearly all in internal/host) and the cutover
+	# witnesses. Only the root runner and the cutover-witness job below ever
+	# compiled them, so a refactor could break a root-runner test and stay
+	# green. Its own job rather than tags on the line above, because one file,
+	# internal/host/departure_queue_default.go, is `!rootrunner` and would
+	# drop out of the plain vet. Nothing here runs those tests: they need
+	# root.
+	start vet-tags go vet -tags rootrunner,carlos_cutover_witness ./...
+	start gofmt sh -c 'fmt_out=$(gofmt -l .); if [ -n "$fmt_out" ]; then echo "gofmt needed:"; echo "$fmt_out"; exit 1; fi; echo "gofmt -l .: clean"'
+fi
 
 # The split packages' test lists, all at once. `go test -list` compiles the
 # test binary, which the shards then reuse from the build cache. One after
@@ -195,7 +234,7 @@ for spec in $TEST_SPLIT; do
 	(
 		set +e
 		t0=$(date +%s)
-		go test -count=1 -list '.*' "${spec%=*}" >"$out/list-$tag.raw" 2>&1
+		go test $race -count=1 -list '.*' "${spec%=*}" >"$out/list-$tag.raw" 2>&1
 		echo $? >"$out/list-$tag.rc"
 		echo $(($(date +%s) - t0)) >"$out/list-$tag.secs"
 	) &
@@ -203,40 +242,42 @@ for spec in $TEST_SPLIT; do
 	eval "list_pid_$tag=\$!"
 done
 
-# Everything not split runs as one ordinary `go test`. Packages are named
-# by import path, so match TEST_SPLIT's directories through `go list`.
-split_paths=""
-for spec in $TEST_SPLIT; do
-	discover go list "${spec%=*}" >"$out/go-list"
-	split_paths="$split_paths $(cat "$out/go-list")"
-done
-# go list runs on its own, not in a pipeline: a pipeline's status is its
-# last command's, and a go list that failed halfway would hand on a short
-# package list with a zero status. Each go list goes through discover, and
-# set -e stops the gate on its status.
-discover go list ./... >"$out/go-list"
-all=$(cat "$out/go-list")
-if [ -z "$all" ]; then
-	echo "go list ./... found no packages" >&2
-	exit 1
+if [ -z "$race" ]; then
+	# Everything not split runs as one ordinary `go test`. Packages are named
+	# by import path, so match TEST_SPLIT's directories through `go list`.
+	split_paths=""
+	for spec in $TEST_SPLIT; do
+		discover go list "${spec%=*}" >"$out/go-list"
+		split_paths="$split_paths $(cat "$out/go-list")"
+	done
+	# go list runs on its own, not in a pipeline: a pipeline's status is its
+	# last command's, and a go list that failed halfway would hand on a short
+	# package list with a zero status. Each go list goes through discover, and
+	# set -e stops the gate on its status.
+	discover go list ./... >"$out/go-list"
+	all=$(cat "$out/go-list")
+	if [ -z "$all" ]; then
+		echo "go list ./... found no packages" >&2
+		exit 1
+	fi
+	rest=""
+	for p in $all; do
+		case " $split_paths " in
+		*" $p "*) ;;
+		*) rest="$rest $p" ;;
+		esac
+	done
+	# With no packages left, go test would test the current directory instead.
+	if [ -n "$rest" ]; then
+		# shellcheck disable=SC2086 # one word per package, on purpose
+		start rest go test -count=1 -timeout 15m $rest
+	fi
+	# The fleet-run cutover witnesses (rootfs apps Plan 6 Task 16): the real CLI
+	# against a fleet run queued across a lifetimes cutover. They and the console
+	# controls they need are built only with this tag, which no other job and no
+	# production build sets.
+	start cutover-witness go test -count=1 -timeout 15m -tags carlos_cutover_witness -run '^TestQueuedFleetRunAtACutoverExpires' .
 fi
-rest=""
-for p in $all; do
-	case " $split_paths " in
-	*" $p "*) ;;
-	*) rest="$rest $p" ;;
-	esac
-done
-# With no packages left, go test would test the current directory instead.
-if [ -n "$rest" ]; then
-	# shellcheck disable=SC2086 # one word per package, on purpose
-	start rest go test -count=1 -timeout 15m $rest
-fi
-# The fleet-run cutover witnesses (rootfs apps Plan 6 Task 16): the real CLI
-# against a fleet run queued across a lifetimes cutover. They and the console
-# controls they need are built only with this tag, which no other job and no
-# production build sets.
-start cutover-witness go test -count=1 -timeout 15m -tags carlos_cutover_witness -run '^TestQueuedFleetRunAtACutoverExpires' .
 
 # The split shards' -json, in weights mode only (see WEIGHTS above).
 shard_json=""
@@ -264,6 +305,22 @@ deal_split() {
 		return
 	fi
 	grep -E '^(Test|Example|Fuzz)' "$out/list-$tag.raw" | sort -u >"$out/list-$tag" || true
+	# RACE_ONLY's regex for this package, if it names one: only the tests
+	# it matches are dealt. A regex that matches none is a failure below.
+	set -f # a regex is not a glob
+	for only in ${race:+${RACE_ONLY:-}}; do
+		if [ "${only%%=*}" = "$dir" ]; then
+			grep -E "${only#*=}" "$out/list-$tag" >"$out/list-$tag.only" || true
+			mv "$out/list-$tag.only" "$out/list-$tag"
+		fi
+	done
+	for skip in ${race:+${RACE_SKIP:-}}; do
+		if [ "${skip%%=*}" = "$dir" ]; then
+			grep -vE "${skip#*=}" "$out/list-$tag" >"$out/list-$tag.only" || true
+			mv "$out/list-$tag.only" "$out/list-$tag"
+		fi
+	done
+	set +f
 	listed=$(wc -l <"$out/list-$tag")
 	if [ "$listed" -eq 0 ]; then
 		fail_job "$tag" "go test -list found no tests in $pkg, which is not believable"
@@ -296,7 +353,7 @@ deal_split() {
 	while [ "$i" -lt "$shards" ]; do
 		pattern=$(awk -v i="$i" -F '\t' '$1 == i { printf "%s%s", sep, $2; sep = "|" }' "$out/deal-$tag")
 		if [ -n "$pattern" ]; then
-			start "$tag@$i" go test $shard_json -count=1 -timeout 15m -run "^($pattern)\$" "$dir"
+			start "$tag@$i" go test $race $shard_json -count=1 -timeout 15m -run "^($pattern)\$" "$dir"
 			launched=$((launched + $(awk -v i="$i" -F '\t' '$1 == i' "$out/deal-$tag" | wc -l)))
 		fi
 		i=$((i + 1))
@@ -420,6 +477,11 @@ if [ -n "$failed" ]; then
 	for name in $failed; do
 		echo "--- $name"
 		grep -E '^[[:space:]]*--- FAIL|^panic:|^FAIL[[:space:]]|^[[:space:]]+[A-Za-z0-9_./-]+_test\.go:[0-9]+:|^[[:space:]]*running tests:|^[[:space:]]+Test[A-Za-z0-9_/-]* \([0-9.]+[a-z]+\)$' "$out/$name.log" 2>/dev/null | head -60 || true
+		# A race fails its test with no message of its own, and CI keeps
+		# only the log's tail, so the reports themselves come here too.
+		if [ -n "$race" ]; then
+			awk '/WARNING: DATA RACE/ { n++; p = n <= 3 } p && !/go-dist/ { print } /^==================$/ { p = 0 }' "$out/$name.log" 2>/dev/null | head -80 || true
+		fi
 	done
 	echo
 	echo "FAILED:$failed"

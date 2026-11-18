@@ -911,25 +911,6 @@ func TestSwapWitnessUnprovenWakeKeepsTheLease(t *testing.T) {
 	}
 }
 
-// syncLog is a log destination that goroutines may write concurrently (the
-// reapers log off the test's goroutine).
-type syncLog struct {
-	mu sync.Mutex
-	b  strings.Builder
-}
-
-func (s *syncLog) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.Write(p)
-}
-
-func (s *syncLog) String() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.String()
-}
-
 // Shutdown covers a retained failed wake (spec §7.4, I2: nothing runs after
 // Shutdown returns). No entry waits for one, so Shutdown polls its reaper
 // until the generation is proven stopped and the lease given back, or the
@@ -967,7 +948,7 @@ func TestSwapWitnessShutdownWaitsForAnUnprovenWake(t *testing.T) {
 			if !retained() || b.releaseCount() != 0 {
 				t.Fatalf("retained %v, lease releases %d: want the failed wake retained with its lease", retained(), b.releaseCount())
 			}
-			logs := &syncLog{}
+			logs := &syncBuffer{}
 			if !row.heal {
 				flags := log.Flags()
 				log.SetOutput(logs)

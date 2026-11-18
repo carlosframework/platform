@@ -6,13 +6,11 @@ package host
 // the narrowing, and that a selector this build cannot read cycles NOTHING.
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -718,9 +716,7 @@ func TestRestartLegDropsARetryThatIsNotTheRootsGrant(t *testing.T) {
 	forShop, _ := release.SignHostRetry(release.RootSigner(priv), "bab", "shop", "a.example.com", "v2", "bk", 5, time.Now())
 	askSignedRetry(t, ctx, s, "bab", "eleven", "a.example.com", forShop)
 
-	var logbuf bytes.Buffer
-	log.SetOutput(&logbuf)
-	defer log.SetOutput(os.Stderr)
+	logbuf := captureLogBuffer(t)
 	restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem)
 	if n := strings.Count(logbuf.String(), "agent: retry requested for a.example.com, dropped:"); n != 4 {
 		t.Fatalf("log = %q, want four dropped retries", logbuf.String())
@@ -830,9 +826,7 @@ func TestRestartLegDropsARetryWithNoManager(t *testing.T) {
 	restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem)
 	legacyRetry(t, ctx, s, "bab", "eleven", "a.example.com", "")
 
-	var logbuf bytes.Buffer
-	log.SetOutput(&logbuf)
-	defer log.SetOutput(os.Stderr)
+	logbuf := captureLogBuffer(t)
 	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem); asked {
 		t.Fatal("a retry with no manager asked for a root pass")
 	}
@@ -863,9 +857,7 @@ func TestRestartLegSaysNothingOfAHistoricRetryOnABoxWithNoManager(t *testing.T) 
 	restartRequestLeg(ctx, one, s, dd, bounce, nil, mem) // baseline: carloku is not here yet
 	legacyRetry(t, ctx, s, "bab", "carloku", "c.example.com", "")
 
-	var logbuf bytes.Buffer
-	log.SetOutput(&logbuf)
-	defer log.SetOutput(os.Stderr)
+	logbuf := captureLogBuffer(t)
 	if asked := restartRequestLeg(ctx, both, s, dd, bounce, nil, mem); asked {
 		t.Fatal("a historic retry asked for a root pass")
 	}
@@ -878,9 +870,7 @@ func TestRestartLegSaysNothingOfAHistoricRetryOnABoxWithNoManager(t *testing.T) 
 // must never address one for it, on the agent's half or the root pass's.
 func TestScopedHostsAndRootPassStepOverARetry(t *testing.T) {
 	routes := titogoRoutes()
-	var logbuf bytes.Buffer
-	log.SetOutput(&logbuf)
-	defer log.SetOutput(os.Stderr)
+	logbuf := captureLogBuffer(t)
 	got := scopedHosts(routes, [2]string{"bab", "titogo"}, []release.RestartRequest{
 		{ID: "1", Scope: release.RestartScope{Kind: release.RestartScopeRetry, Value: "bill.example.com"}},
 	}, func(registry.Route) bool { return true })
@@ -934,9 +924,7 @@ func TestRestartLegLogsARetryWithNothingHeld(t *testing.T) {
 	bounce := func(h string) bool { t.Errorf("%s was bounced", h); return true }
 	restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem)
 	askRetry(t, ctx, s, priv, "bab", "eleven", "a.example.com", "v2", "bk", 5)
-	var logbuf bytes.Buffer
-	log.SetOutput(&logbuf)
-	defer log.SetOutput(os.Stderr)
+	logbuf := captureLogBuffer(t)
 	restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem)
 	got := logbuf.String()
 	if !strings.Contains(got, "retry for a.example.com: nothing cleared") || strings.Contains(got, "hold is cleared") {
@@ -966,9 +954,7 @@ func TestRestartLegAppliesALegacySignedRetryWithTheSameChecks(t *testing.T) {
 	legacySignedRetry(t, ctx, s, priv, "bab", "eleven", "b.example.com", "v2", "bk", 5)
 	legacyRetry(t, ctx, s, "bab", "eleven", "a.example.com", "")
 	legacySignedRetry(t, ctx, s, other, "bab", "eleven", "a.example.com", "v2", "bk", 5)
-	var logbuf bytes.Buffer
-	log.SetOutput(&logbuf)
-	defer log.SetOutput(os.Stderr)
+	logbuf := captureLogBuffer(t)
 	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem); asked {
 		t.Fatal("a retry-only move asked for a root restart pass")
 	}

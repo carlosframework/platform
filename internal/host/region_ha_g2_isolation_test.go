@@ -4,11 +4,9 @@ package host
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
 	"net"
 	"net/http"
 	"os"
@@ -28,10 +26,7 @@ func TestG2PoolIsolationProductionVerdict(t *testing.T) {
 	previousBuild := layoutBuild
 	layoutBuild = func() string { return "v0.34.7" }
 	t.Cleanup(func() { layoutBuild = previousBuild })
-	var output bytes.Buffer
-	previousWriter := log.Writer()
-	log.SetOutput(&output)
-	t.Cleanup(func() { log.SetOutput(previousWriter) })
+	output := captureLogBuffer(t)
 	store := release.NewDirStore(t.TempDir())
 	const invocation = "0123456789abcdef0123456789abcdef"
 	for _, ready := range []bool{false, true, false} {

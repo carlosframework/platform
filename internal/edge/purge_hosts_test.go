@@ -1,12 +1,9 @@
 package edge
 
 import (
-	"bytes"
 	"fmt"
-	"log"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 
@@ -237,9 +234,7 @@ func TestPurgeHostListOneBadEntryRefusesTheWholeList(t *testing.T) {
 // cost the purge of the hosts this edge does serve. The unserved host's own
 // (orphaned) entry is left alone: skipped means not judged, never purged.
 func TestPurgeHostListSkipsUnservedHosts(t *testing.T) {
-	var buf bytes.Buffer
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	buf := captureLog(t)
 
 	e := purgeHostsEdge(t, titoAccount(), func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Carlos-Purge-Host", "ghost.example, tickets.acme.example")

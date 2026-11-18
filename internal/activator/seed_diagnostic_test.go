@@ -1,9 +1,7 @@
 package activator
 
 import (
-	"bytes"
 	"github.com/carlosframework/platform/internal/registry"
-	"log"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -11,10 +9,7 @@ import (
 )
 
 func TestUnseededDiagnosticsStayBoundedWhileEveryRequestRefuses(t *testing.T) {
-	var logs bytes.Buffer
-	old := log.Writer()
-	log.SetOutput(&logs)
-	defer log.SetOutput(old)
+	logs := captureLog(t)
 	now := time.Unix(100, 0)
 	a := &Service{now: func() time.Time { return now }}
 	rt := registry.Route{Host: "b.example"}

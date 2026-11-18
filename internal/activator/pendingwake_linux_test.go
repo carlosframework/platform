@@ -1415,7 +1415,7 @@ type checkpointRig struct {
 	a      *Service
 	rt     registry.Route
 	prefix string
-	log    *lockedBuf
+	log    *syncBuffer
 	// kept receives the host each time a stop is kept pending over an
 	// unproven checkpoint (Service.checkpointKept).
 	kept chan string
@@ -1442,7 +1442,7 @@ func newCheckpointRig(t *testing.T, region string) *checkpointRig {
 	if err := reg.Upsert(rt); err != nil {
 		t.Fatal(err)
 	}
-	r := &checkpointRig{fx: fx, b: b, rt: rt, prefix: b.Cfg.hibernatePrefix(rt.Host), log: lockedLog(t), kept: make(chan string, 8)}
+	r := &checkpointRig{fx: fx, b: b, rt: rt, prefix: b.Cfg.hibernatePrefix(rt.Host), log: captureLog(t), kept: make(chan string, 8)}
 	r.a = New(Config{Bucket: fx.Bucket, Idle: time.Hour}, b, reg)
 	r.a.checkpointKept = func(host string) { r.kept <- host }
 	// Whatever a test leaves running stops before the fixture closes,

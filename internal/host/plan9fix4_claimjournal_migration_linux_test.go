@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -137,10 +136,7 @@ func TestPlan9Fix4RootAssemblyIgnoresReplacedLegacyDirectory(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				var logs bytes.Buffer
-				previous := log.Writer()
-				log.SetOutput(&logs)
-				defer log.SetOutput(previous)
+				logs := captureLogBuffer(t)
 				assembly, err := OpenProductionClaimAssembly(t.Context(), store, resources, owners)
 				if err != nil {
 					t.Fatalf("agent-controlled legacy directory prevented root startup: %v", err)

@@ -96,17 +96,21 @@ func TestEnsureAdminTokenTightensAFileThatAlreadyHoldsAToken(t *testing.T) {
 // test in this package (the activator's sweeper logs) can drop a line in
 // here at any moment, and a test that fails on someone else's log line is a
 // flake, not a finding.
-func captureLog(t *testing.T) *strings.Builder {
+//
+// The buffer is this package's syncBuffer, locked, for the same reason: a
+// goroutine still logging while the test reads (a plain strings.Builder
+// here is a data race that `make race` reports).
+func captureLog(t *testing.T) *syncBuffer {
 	t.Helper()
-	var buf strings.Builder
+	buf := &syncBuffer{}
 	flags := log.Flags()
-	log.SetOutput(&buf)
+	log.SetOutput(buf)
 	log.SetFlags(0)
 	t.Cleanup(func() {
 		log.SetOutput(os.Stderr)
 		log.SetFlags(flags)
 	})
-	return &buf
+	return buf
 }
 
 // The ruling (2026-08-24): a malformed existing token is WARNED about and

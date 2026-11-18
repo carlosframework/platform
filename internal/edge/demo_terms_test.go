@@ -1,9 +1,7 @@
 package edge
 
 import (
-	"bytes"
 	"io"
-	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -39,10 +37,7 @@ func TestDemoBannerTerms(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("CARLOS_DEMO_TERMS_URL", tc.value)
-			var logs bytes.Buffer
-			old := log.Writer()
-			log.SetOutput(&logs)
-			defer log.SetOutput(old)
+			logs := captureLog(t)
 			reg, err := registry.Open(t.TempDir() + "/registry.db")
 			if err != nil {
 				t.Fatal(err)

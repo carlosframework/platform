@@ -1,11 +1,9 @@
 package host
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -445,10 +443,7 @@ func TestBoxDeliverLogsNoWebhookURL(t *testing.T) {
 	refused := "http://" + l.Addr().String() + "/services/T000/B000/" + secret
 	l.Close()
 
-	var buf bytes.Buffer
-	prev, flags := log.Writer(), log.Flags()
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(prev); log.SetFlags(flags) })
+	buf := captureLogBuffer(t)
 
 	counts := &alertCounters{}
 	s := newAlertSinks(refused, httpPostWebhook, "", nil, counts)
