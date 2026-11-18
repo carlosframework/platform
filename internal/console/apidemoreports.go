@@ -238,5 +238,5 @@ func (s *Server) demoReportForwardedByEdge(r *http.Request, xff string) bool {
 		return false
 	}
 	current, next := s.edgeProofKeys(r.Context())
-	return edgeproof.Verify(current, next, r.Host, xff, proof, time.Now())
+	return edgeproof.Verify(current, next, r.Host, xff, proof, s.edgeProofNow())
 }

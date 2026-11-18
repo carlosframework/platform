@@ -768,7 +768,6 @@ sleep	internal/console	(*claimCase).systemJob	time.Sleep	1
 sleep	internal/console	(*dbFx).waitIdle	time.Sleep	1
 sleep	internal/console	(*dbfFixture).admitWithin	time.Sleep	1
 sleep	internal/console	(*dbfHeldWriter).Write	time.Sleep	1
-sleep	internal/console	(*demoAPIExpiryBody).Read	time.Sleep	1
 sleep	internal/console	(*reportCDP).wait	time.Sleep	1
 sleep	internal/console	(*slowCountingStore).Get	time.Sleep	1
 sleep	internal/console	(*slowGetStore).Get	time.Sleep	1

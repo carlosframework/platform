@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -329,18 +330,32 @@ func TestDemoAPIHostOwnership(t *testing.T) {
 	}
 }
 
-// Delay the first body read until the admitted proof has expired.
+// demoAPIExpiryBody runs expire at the first body read, so a proof admitted
+// at the door has expired by the time the handler has the body.
 type demoAPIExpiryBody struct {
 	io.Reader
-	delay time.Duration
+	expire func()
 }
 
 func (b *demoAPIExpiryBody) Read(p []byte) (int, error) {
-	if b.delay != 0 {
-		time.Sleep(b.delay)
-		b.delay = 0
+	if b.expire != nil {
+		b.expire()
+		b.expire = nil
 	}
 	return b.Reader.Read(p)
+}
+
+// demoAPIProofClock gives s a proof clock that moves only when expire is
+// called, past edgeproof.Skew. A proof signed at now() is therefore valid at
+// the door however slowly the machine runs. Signing 29 s in the past on the
+// real clock left at most a second, and less the later in a second it was
+// signed: a stall there got the door's empty 503 (#1247).
+func demoAPIProofClock(s *Server) (now func() time.Time, expire func()) {
+	var at atomic.Int64
+	at.Store(time.Now().UnixNano())
+	now = func() time.Time { return time.Unix(0, at.Load()) }
+	s.edgeProof.now = now
+	return now, func() { at.Add(int64(edgeproof.Skew + time.Second)) }
 }
 
 func TestDemoAPIProofRequiredPublishExpiry(t *testing.T) {
@@ -351,17 +366,18 @@ func TestDemoAPIProofRequiredPublishExpiry(t *testing.T) {
 	if _, err := s.cfg.Releases.Put(t.Context(), edgeproof.MeshKeyObject, []byte(hex.EncodeToString(key)), ""); err != nil {
 		t.Fatal(err)
 	}
-	r := httptest.NewRequest("POST", s.cfg.Origin+"/api/demo/apps", &demoAPIExpiryBody{Reader: bytes.NewReader(demoHTTPSource(t)), delay: 3 * time.Second})
+	now, expire := demoAPIProofClock(s)
+	r := httptest.NewRequest("POST", s.cfg.Origin+"/api/demo/apps", &demoAPIExpiryBody{Reader: bytes.NewReader(demoHTTPSource(t)), expire: expire})
 	r.RemoteAddr = "127.0.0.1:1234"
 	r.Header.Set("Content-Type", "application/gzip")
 	r.Header.Set("X-Forwarded-For", "192.0.2.1")
-	r.Header.Set(edgeproof.Header, edgeproof.Sign(key, r.Host, "192.0.2.1", time.Now().Add(-29*time.Second)))
+	r.Header.Set(edgeproof.Header, edgeproof.Sign(key, r.Host, "192.0.2.1", now()))
 	w := newDemoRecorder()
 	s.mux.ServeHTTP(w, r)
 	if w.Code != 202 {
-		t.Fatalf("publish status = %d", w.Code)
+		t.Fatalf("publish status = %d, headers = %v", w.Code, w.Header())
 	}
-	if edgeproof.Verify(key, nil, r.Host, "192.0.2.1", r.Header.Get(edgeproof.Header), time.Now()) {
+	if edgeproof.Verify(key, nil, r.Host, "192.0.2.1", r.Header.Get(edgeproof.Header), now()) {
 		t.Fatal("proof did not expire during upload")
 	}
 	var ip string

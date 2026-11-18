@@ -61,6 +61,18 @@ type edgeProofState struct {
 	loaded atomic.Bool
 	seen   atomic.Bool
 	warned atomic.Bool
+
+	// now is the clock proofs are checked against; nil means time.Now. Tests
+	// use it to expire a proof at an exact point in a request.
+	now func() time.Time
+}
+
+// edgeProofNow is the time a proof's age is measured at.
+func (s *Server) edgeProofNow() time.Time {
+	if s.edgeProof.now != nil {
+		return s.edgeProof.now()
+	}
+	return time.Now()
 }
 
 // forwardedByEdge reports whether a loopback peer's X-Forwarded-For chain
@@ -69,7 +81,7 @@ func (s *Server) forwardedByEdge(r *http.Request, xff string) bool {
 	st := &s.edgeProof
 	if proof := r.Header.Get(edgeproof.Header); proof != "" {
 		current, next := s.edgeProofKeys(r.Context())
-		if edgeproof.Verify(current, next, r.Host, xff, proof, time.Now()) {
+		if edgeproof.Verify(current, next, r.Host, xff, proof, s.edgeProofNow()) {
 			s.markEdgeProofSeen()
 			return true
 		}

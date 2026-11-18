@@ -200,22 +200,27 @@ func TestDemoAPIProofRequiredClaimExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.markEdgeProofSeen()
+	now, expire := demoAPIProofClock(s)
 	const client, peer, forged = "192.0.2.1", "127.0.0.1", "203.0.113.9"
 	send := func(path string, fields map[string]string) *httptest.ResponseRecorder {
 		b, err := json.Marshal(fields)
 		if err != nil {
 			t.Fatal(err)
 		}
-		r := httptest.NewRequest("POST", s.cfg.Origin+path, &demoAPIExpiryBody{Reader: strings.NewReader(string(b)), delay: 3 * time.Second})
+		r := httptest.NewRequest("POST", s.cfg.Origin+path, &demoAPIExpiryBody{Reader: strings.NewReader(string(b)), expire: expire})
 		r.RemoteAddr = peer + ":1234"
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Forwarded", "for="+forged)
 		r.Header.Set("X-Real-IP", forged)
 		r.Header.Set("X-Forwarded-For", client)
-		r.Header.Set(edgeproof.Header, edgeproof.Sign(key, r.Host, client, time.Now().Add(-29*time.Second)))
+		r.Header.Set(edgeproof.Header, edgeproof.Sign(key, r.Host, client, now()))
 		w := httptest.NewRecorder()
 		s.mux.ServeHTTP(w, r)
-		if edgeproof.Verify(key, nil, r.Host, client, r.Header.Get(edgeproof.Header), time.Now()) {
+		if w.Body.Len() == 0 {
+			// requireDemoAPIProof's refusal is an empty 503 by design.
+			t.Fatalf("%s: empty reply: status = %d, headers = %v", path, w.Code, w.Header())
+		}
+		if edgeproof.Verify(key, nil, r.Host, client, r.Header.Get(edgeproof.Header), now()) {
 			t.Fatal("proof did not expire during body read")
 		}
 		var response map[string]json.RawMessage
@@ -297,7 +302,7 @@ func TestDemoAPIProofRequiredClaimExpiry(t *testing.T) {
 		r.RemoteAddr = peer + ":1234"
 		r.Header.Set("Authorization", "Bearer "+start.Flow)
 		r.Header.Set("X-Forwarded-For", client)
-		r.Header.Set(edgeproof.Header, edgeproof.Sign(key, r.Host, client, time.Now()))
+		r.Header.Set(edgeproof.Header, edgeproof.Sign(key, r.Host, client, now()))
 		w := httptest.NewRecorder()
 		s.mux.ServeHTTP(w, r)
 		want := http.StatusAccepted

@@ -49,7 +49,7 @@ func (s *Server) requireDemoAPIProof(w http.ResponseWriter, r *http.Request) boo
 	if err == nil && origin.Host != "" && normalizeHost(r.Host) == normalizeHost(origin.Host) && len(xff) == 1 && len(proofs) == 1 {
 		if ip, err := demo.CanonicalIP(xff[0]); err == nil && ip == xff[0] {
 			current, next := s.edgeProofKeys(r.Context())
-			if edgeproof.Verify(current, next, r.Host, xff[0], proofs[0], time.Now()) {
+			if edgeproof.Verify(current, next, r.Host, xff[0], proofs[0], s.edgeProofNow()) {
 				return true
 			}
 		}
