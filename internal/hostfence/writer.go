@@ -15,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/carlosframework/platform/internal/hostfloor"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/rootaws"
 )
 
 type fenceCredentials struct {
@@ -57,7 +58,11 @@ func OpenRootFenceStore(ctx context.Context, bucket string) (release.Store, erro
 	if err != nil {
 		return nil, err
 	}
-	cfg := aws.Config{Region: c.Region, Credentials: aws.NewCredentialsCache(credentials.NewStaticCredentialsProvider(c.AccessKey, c.SecretKey, ""))}
+	// The bounded client carries the STS exchange too: the credentials
+	// cache retrieves with the caller's deadline removed, so only the
+	// client's own bounds can end a stalled AssumeRole (rootaws stall.go).
+	cfg := aws.Config{Region: c.Region, HTTPClient: rootaws.BoundedHTTPClient(),
+		Credentials: aws.NewCredentialsCache(credentials.NewStaticCredentialsProvider(c.AccessKey, c.SecretKey, ""))}
 	provider := stscreds.NewAssumeRoleProvider(sts.NewFromConfig(cfg), c.Role, func(o *stscreds.AssumeRoleOptions) { o.RoleSessionName = "carlos-root-fence" })
 	cfg.Credentials = aws.NewCredentialsCache(provider)
 	return &release.S3Store{Client: s3.NewFromConfig(cfg), Bucket: c.Bucket}, nil

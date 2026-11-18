@@ -246,3 +246,4 @@ plan14-root-reads-audit-bugs-2.tsv	1610abfc476fe45d259494242243756dac9cfec49cdd7
 plan14-root-reads-bounded-systemctl.tsv	16cae3931aadfa57a5293d69becf318645681400777cc08972cf08eb449c2457
 plan14-root-reads-mail-submission-followups.tsv	c9cd3c8fdf31240b83affa0b2798422f3a99e1d0d400dbaf68665c1127996448
 plan14-root-reads-staticcheck-sa4006.tsv	33e5eaaa9b2d80f6f8f5de8d04e908e39ecfc820c5fe7b44c870e671565e1063
+plan14-root-reads-aws-followups-1143.tsv	33e5eaaa9b2d80f6f8f5de8d04e908e39ecfc820c5fe7b44c870e671565e1063

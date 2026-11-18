@@ -17,10 +17,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
@@ -52,11 +54,12 @@ func TestLoadersInstallStallBounds(t *testing.T) {
 		// LoadDefaultConfig's root branch: its own options come after the
 		// caller's, and the config is bounded after it loads.
 		"loadRootConfig": func(t *testing.T) (aws.Config, error) {
-			cfg, err := loadRootConfig(context.Background(), filepath.Join(t.TempDir(), "absent"), withStallBounds(nil)...)
+			opts, l := withStallBounds(nil)
+			cfg, err := loadRootConfig(context.Background(), filepath.Join(t.TempDir(), "absent"), opts...)
 			if err != nil {
 				return cfg, err
 			}
-			return boundConfig(cfg, BodyIdleTimeout)
+			return boundConfig(cfg, l)
 		},
 	}
 	for name, load := range loaders {
@@ -75,16 +78,61 @@ func TestLoadersInstallStallBounds(t *testing.T) {
 }
 
 // A caller's explicit HTTP client is a deliberate override and stays as
-// given (awsmanaged's tests inject fake transports this way).
+// given (awsmanaged's tests inject fake transports this way), whether or not
+// it is a BuildableClient like the one the loaders inject (#1143), and
+// however the caller sets it.
 func TestCallerHTTPClientStays(t *testing.T) {
+	overrides := map[string]func() aws.HTTPClient{
+		"http.Client":     func() aws.HTTPClient { return &http.Client{} },
+		"BuildableClient": func() aws.HTTPClient { return awshttp.NewBuildableClient() },
+	}
+	for name, client := range overrides {
+		for _, set := range []string{"WithHTTPClient", "option"} {
+			t.Run(name+"/"+set, func(t *testing.T) {
+				isolatedAWSEnv(t)
+				own := client()
+				opt := awsconfig.WithHTTPClient(own)
+				if set == "option" {
+					opt = func(o *awsconfig.LoadOptions) error { o.HTTPClient = own; return nil }
+				}
+				cfg, err := LoadStaticConfig(context.Background(), "ACCESS", "SECRET", opt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if cfg.HTTPClient != own {
+					t.Fatalf("the caller's client was replaced by %T", cfg.HTTPClient)
+				}
+			})
+		}
+	}
+}
+
+// With a CA bundle the SDK hands back its own copy of a caller's
+// BuildableClient, carrying the bundle: still the caller's, so it is not
+// bounded, while the loaders' own client under the same bundle is
+// (TestStallBoundsKeepCABundle).
+func TestCallerBuildableClientStaysUnderCABundle(t *testing.T) {
 	isolatedAWSEnv(t)
-	own := &http.Client{}
+	srv := httptest.NewTLSServer(http.NotFoundHandler())
+	defer srv.Close()
+	t.Setenv("AWS_CA_BUNDLE", caBundle(t, srv))
+	own := awshttp.NewBuildableClient()
 	cfg, err := LoadStaticConfig(context.Background(), "ACCESS", "SECRET", awsconfig.WithHTTPClient(own))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.HTTPClient != own {
-		t.Fatalf("the caller's client was replaced by %T", cfg.HTTPClient)
+	if IsBounded(cfg.HTTPClient) {
+		t.Fatal("the caller's BuildableClient was replaced by the bounded client")
+	}
+	bc, ok := cfg.HTTPClient.(*awshttp.BuildableClient)
+	if !ok {
+		t.Fatalf("the caller's client came back as %T", cfg.HTTPClient)
+	}
+	if h := bc.GetTransport().ResponseHeaderTimeout; h != 0 {
+		t.Fatalf("the caller's client picked up a header timeout: %s", h)
+	}
+	if bc.GetTransport().TLSClientConfig == nil || bc.GetTransport().TLSClientConfig.RootCAs == nil {
+		t.Fatal("the CA bundle did not reach the caller's client")
 	}
 }
 
@@ -155,21 +203,61 @@ const (
 	stallDeadline = 10 * time.Second
 )
 
+// errNotLocal is a test client's refusal to dial anything but loopback.
+var errNotLocal = errors.New("rootaws test: refusing to dial a non-loopback address")
+
+// loopbackOnly is a dialer Control that refuses every address but a
+// loopback one. It runs on the address actually dialed, after name
+// resolution and before any packet is sent, and survives the dialer copies
+// a defaults mode and the bounded client make.
+func loopbackOnly(network, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("%w: %s %s", errNotLocal, network, address)
+	}
+	return nil
+}
+
+// localStallLoad is newStallLoad for tests: its loading client dials only
+// loopback addresses and uses no proxy, whatever the environment says, so a
+// test can reach nothing but its own fixtures. The client stays the one the
+// load injects, so the loads it runs are owned and take the production
+// wrapping path.
+func localStallLoad(header, idle time.Duration) *stallLoad {
+	l := newStallLoad(header, idle)
+	l.loading = l.loading.WithDialerOptions(func(d *net.Dialer) { d.Control = loopbackOnly }).
+		WithTransportOptions(func(t *http.Transport) { t.Proxy = nil })
+	return l
+}
+
+// The test clients refuse a non-loopback address before dialing it.
+func TestLocalStallLoadDialsOnlyLoopback(t *testing.T) {
+	isolatedAWSEnv(t)
+	_, err := get(stallClient(t, "http://192.0.2.1", testIdleTimeout))
+	if !errors.Is(err, errNotLocal) {
+		t.Fatalf("a non-loopback dial was not refused: %v", err)
+	}
+}
+
 // stallClient is an S3 client built the way the loaders build one, with
 // the test bounds (testHeaderTimeout and idle), one attempt per call,
 // against url. The environment (AWS_CA_BUNDLE, AWS_DEFAULTS_MODE) applies.
 func stallClient(t *testing.T, url string, idle time.Duration) *awss3.Client {
 	t.Helper()
-	cfg, err := awsconfig.LoadDefaultConfig(context.Background(),
+	l := localStallLoad(testHeaderTimeout, idle)
+	cfg, err := awsconfig.LoadDefaultConfig(context.Background(), l.options([]func(*awsconfig.LoadOptions) error{
 		awsconfig.WithRegion("us-east-1"),
 		awsconfig.WithSharedConfigFiles([]string{}), awsconfig.WithSharedCredentialsFiles([]string{}),
 		awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("ACCESS", "SECRET", "")),
 		awsconfig.WithRetryMaxAttempts(1),
-		awsconfig.WithHTTPClient(loadingClient(testHeaderTimeout)))
+	})...)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg, err = boundConfig(cfg, idle); err != nil {
+	if cfg, err = boundConfig(cfg, l); err != nil {
 		t.Fatal(err)
 	}
 	return awss3.NewFromConfig(cfg, func(o *awss3.Options) {

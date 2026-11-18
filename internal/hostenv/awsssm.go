@@ -52,11 +52,10 @@ func openSSMParamsMode(ctx context.Context, awsRegion, kmsKey string, group bool
 	if group {
 		opts = append(opts, config.WithRetryMaxAttempts(1))
 	}
-	load := config.LoadDefaultConfig
-	if group {
-		load = rootaws.LoadDefaultConfig
-	}
-	cfg, err := load(ctx, opts...)
+	// Both paths load through rootaws, for its stall bounds: write and seed
+	// run on context.Background(), so nothing else would end a stalled SSM
+	// call.
+	cfg, err := rootaws.LoadDefaultConfig(ctx, opts...)
 	if err != nil {
 		return nil, err
 	}

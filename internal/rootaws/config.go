@@ -37,7 +37,13 @@ func offcloudCredentials(path string) (aws.Credentials, error) {
 // both shared-file lists, including paths selected through HOME or AWS_* vars.
 // Both get the stall bounds (stall.go).
 func LoadDefaultConfig(ctx context.Context, opts ...func(*awsconfig.LoadOptions) error) (aws.Config, error) {
-	opts = withStallBounds(opts)
+	return loadDefaultConfig(ctx, newStallLoad(ResponseHeaderTimeout, BodyIdleTimeout), opts...)
+}
+
+// loadDefaultConfig is LoadDefaultConfig under l's bounds (tests use short
+// ones).
+func loadDefaultConfig(ctx context.Context, l *stallLoad, opts ...func(*awsconfig.LoadOptions) error) (aws.Config, error) {
+	opts = l.options(opts)
 	var cfg aws.Config
 	var err error
 	if os.Geteuid() != 0 {
@@ -48,7 +54,7 @@ func LoadDefaultConfig(ctx context.Context, opts ...func(*awsconfig.LoadOptions)
 	if err != nil {
 		return cfg, err
 	}
-	return boundConfig(cfg, BodyIdleTimeout)
+	return boundConfig(cfg, l)
 }
 
 func LoadStaticConfig(ctx context.Context, accessKeyID, secretAccessKey string, opts ...func(*awsconfig.LoadOptions) error) (aws.Config, error) {
@@ -61,7 +67,8 @@ func LoadStaticConfig(ctx context.Context, accessKeyID, secretAccessKey string, 
 	if os.Getenv("AWS_PROFILE") != "" || os.Getenv("AWS_DEFAULT_PROFILE") != "" {
 		return aws.Config{}, errors.New("static AWS clients do not support AWS_PROFILE or AWS_DEFAULT_PROFILE")
 	}
-	opts = append(withStallBounds(opts), awsconfig.WithSharedConfigFiles([]string{}),
+	opts, l := withStallBounds(opts)
+	opts = append(opts, awsconfig.WithSharedConfigFiles([]string{}),
 		awsconfig.WithSharedCredentialsFiles([]string{}), awsconfig.WithSharedConfigProfile(""),
 		awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(accessKeyID, secretAccessKey, "")),
 		func(o *awsconfig.LoadOptions) error {
@@ -74,7 +81,7 @@ func LoadStaticConfig(ctx context.Context, accessKeyID, secretAccessKey string, 
 	if err != nil {
 		return cfg, err
 	}
-	return boundConfig(cfg, BodyIdleTimeout)
+	return boundConfig(cfg, l)
 }
 
 func loadRootConfig(ctx context.Context, path string, opts ...func(*awsconfig.LoadOptions) error) (aws.Config, error) {

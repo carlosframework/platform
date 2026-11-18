@@ -1,0 +1,6 @@
+# Census overlay aws-followups-1143, written by census-propose (#369). census-ruling-aws-followups-1143, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-aws-followups-1143.md.
+# 1 body, 0 sites, 3 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+internal/hostfence/writer.go	OpenRootFenceStore	authority	F,J4	rev3=PROPOSED-activation-tools;identity=root fence service and explicit installer uid 0;basis=dedicated root fence credentials retain 0400 compatibility; 0600 needs a matching protected installation receipt; absent explicit installation keeps prior refusal;rev3=census-ruling-aws-followups-1143;basis=the literal config now carries rootaws.BoundedHTTPClient(), so the STS AssumeRole exchange (which the credentials cache runs with the deadline removed) and the S3 client have header and body stall bounds; credentials file reads, mode checks, receipt check and credential selection unchanged; no read added	file:Stat@346	686ef27f7a39a4586ab23ba19dd5905bc383176601c62c36bb2afd904ffd7e0c
+@coverage	internal/hostenv	21ba98aa5bbda53c35ad2a8472ff5357d5339d3e7740888d6a658194c47ef8ed
+@coverage	internal/hostfence	942080a512bc30b3b0634943158fc8ea79cd85d2eaa6557ede65de416f00c008
+@coverage	internal/rootaws	822d20f32f53fb4895201366687f677dd7c02ea9dce9b64f58c8068843ae7703

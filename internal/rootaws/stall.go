@@ -3,6 +3,7 @@ package rootaws
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,13 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws/defaults"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials/endpointcreds"
+	"github.com/aws/aws-sdk-go-v2/credentials/logincreds"
+	"github.com/aws/aws-sdk-go-v2/credentials/ssocreds"
+	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
+	"github.com/aws/aws-sdk-go-v2/service/sso"
+	"github.com/aws/aws-sdk-go-v2/service/ssooidc"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
 )
 
 // The invariant (stopping rule 2, root-worker liveness): every response a
@@ -25,8 +33,11 @@ import (
 // limit measured per response, before net/http's own client sees the
 // response, so a redirect body the client drains is bounded too. The
 // loaders here (LoadDefaultConfig, LoadStaticConfig) hand out configs whose
-// HTTPClient is that transport's client, and BoundedHTTPClient is the same
-// client for one built from bare service options. TestAWSClientsAreBounded
+// HTTPClient is that transport's client, the credential clients the SDK
+// builds while loading (STS, SSO, container credentials) call through it
+// too, login-session credentials, which cannot, are refused, and
+// BoundedHTTPClient is the same client for one built from bare service
+// options. TestAWSClientsAreBounded
 // fails when root-graph code builds an AWS config or client another way,
 // apart from its commented allowlist.
 //
@@ -67,24 +78,75 @@ const (
 	BodyIdleTimeout = 120 * time.Second
 )
 
-// withStallBounds puts the loading client ahead of the caller's options, so
-// an explicit WithHTTPClient from a caller still wins: a deliberate
-// override, which only tests use (awsmanaged's fake transports) and
-// TestAWSClientsAreBounded keeps out of the root binary's production code.
-// boundConfig finishes the job once the config loads.
-func withStallBounds(opts []func(*awsconfig.LoadOptions) error) []func(*awsconfig.LoadOptions) error {
-	return append([]func(*awsconfig.LoadOptions) error{awsconfig.WithHTTPClient(loadingClient(ResponseHeaderTimeout))}, opts...)
+// stallLoad is one config load under the stall bounds: the body bound, the
+// loading client it injects (which carries the header bound), and whether
+// that client is still the one the SDK loads over once every option has run
+// (owned). A caller's explicit
+// client (WithHTTPClient, or an option setting LoadOptions.HTTPClient) is a
+// deliberate override, which only tests use (awsmanaged's fake transports)
+// and TestAWSClientsAreBounded keeps out of the root binary's production
+// code: it is left as given, and so are the credential clients built over
+// it. Ownership is decided by identity before the SDK resolves anything,
+// so a CA bundle, which the SDK applies to a copy of whichever
+// BuildableClient it was given, does not blur ours with a caller's.
+type stallLoad struct {
+	idle    time.Duration
+	loading *awshttp.BuildableClient
+	owned   bool // set while the options run, before the SDK resolves
+	// login is set when a credential the load resolved is a login session
+	// (logincreds), directly or as an assumed role's source: its sign-in
+	// client cannot be bounded, so boundConfig refuses the load.
+	login bool
+}
+
+// errLoginSession refuses login-session credentials (a profile's
+// login_session): the SDK builds their sign-in client from the config while
+// it loads and offers no hook to replace it, so their refresh would have the
+// header bound but no body bound.
+var errLoginSession = errors.New("rootaws: login-session credentials (login_session) are not supported: their sign-in client cannot be bounded; use another credential source")
+
+func newStallLoad(header, idle time.Duration) *stallLoad {
+	return &stallLoad{idle: idle, loading: loadingClient(header)}
+}
+
+// withStallBounds is the production bounds around the caller's options.
+func withStallBounds(opts []func(*awsconfig.LoadOptions) error) ([]func(*awsconfig.LoadOptions) error, *stallLoad) {
+	l := newStallLoad(ResponseHeaderTimeout, BodyIdleTimeout)
+	return l.options(opts), l
+}
+
+// options puts the loading client ahead of the caller's options, so a
+// caller's own client still wins, and an option after them that records
+// whether it did and, if not, bounds the credential clients
+// (boundCredentialClients). The loaders' own options that follow set neither
+// the HTTP client nor a credential provider's options. boundConfig finishes
+// the job once the config loads.
+func (l *stallLoad) options(opts []func(*awsconfig.LoadOptions) error) []func(*awsconfig.LoadOptions) error {
+	out := make([]func(*awsconfig.LoadOptions) error, 0, len(opts)+2)
+	out = append(out, awsconfig.WithHTTPClient(l.loading))
+	out = append(out, opts...)
+	return append(out, func(o *awsconfig.LoadOptions) error {
+		l.owned = o.HTTPClient == aws.HTTPClient(l.loading)
+		if l.owned {
+			l.boundCredentialClients(o)
+		}
+		return nil
+	})
 }
 
 // loadingClient is the HTTP client the SDK loads the config over: a
 // BuildableClient, because the SDK applies a CA bundle (AWS_CA_BUNDLE) only
 // to one and refuses to load a bundle over anything else, with the header
 // timeout and HTTP/1.1 only already set (http1Only). The credential clients
-// the loader builds (STS, SSO, IMDS) keep this client, so they get the
-// header timeout but not the body limit; IMDS adds its own 250 ms dial and
-// 500 ms header timeouts to a BuildableClient, which a non-buildable client
-// would lose. Service clients built from the loaded config get
-// boundConfig's client instead.
+// the loader builds over it (STS for assume-role and web identity, SSO and
+// SSO OIDC) are bounded when their providers are built, and container
+// credentials, which the SDK would give a default client of their own, get
+// a bounded one (boundCredentialClients). Login-session credentials are
+// refused (errLoginSession). IMDS keeps this client as the SDK builds it:
+// IMDS adds its own 250 ms dial and 500 ms header timeouts to a
+// BuildableClient, which a non-buildable client would lose, and its
+// provider builds the client after every option has run. Service clients
+// built from the loaded config get boundConfig's client.
 func loadingClient(header time.Duration) *awshttp.BuildableClient {
 	return awshttp.NewBuildableClient().WithTransportOptions(func(t *http.Transport) {
 		t.ResponseHeaderTimeout = header
@@ -113,19 +175,150 @@ func http1Only(t *http.Transport) {
 	}
 }
 
+// boundCredentialClients bounds the clients the SDK builds for credential
+// providers while it loads: each provider's options hook gets ours first,
+// then any hook the caller set, so a client the caller's hook supplies stays
+// as given. Ours wraps the SDK's client so every call it makes passes the
+// bounded client as a per-operation option, built from that client's own
+// HTTP client: the loading client with the CA bundle and defaults mode the
+// SDK applied. Rebuilding the service client instead would rerun its
+// constructor's finalizers on options that already carry them.
+func (l *stallLoad) boundCredentialClients(o *awsconfig.LoadOptions) {
+	endpoint := o.EndpointCredentialOptions
+	o.EndpointCredentialOptions = func(eo *endpointcreds.Options) {
+		// Container credentials (AWS_CONTAINER_CREDENTIALS_*): with no
+		// client the provider would build a default one with no bounds. The
+		// loading client without its CA bundle, as that default has none.
+		if eo.HTTPClient == nil {
+			eo.HTTPClient = mustBoundedClient(l.loading, l.idle)
+		}
+		if endpoint != nil {
+			endpoint(eo)
+		}
+	}
+	assumeRole := o.AssumeRoleCredentialOptions
+	o.AssumeRoleCredentialOptions = func(ro *stscreds.AssumeRoleOptions) {
+		if c, ok := ro.Client.(*sts.Client); ok {
+			// The source credentials the role is assumed with. This SDK
+			// refuses a login-session source profile itself; the check
+			// keeps the refusal if a later one accepts it.
+			if aws.IsCredentialsProvider(c.Options().Credentials, (*logincreds.Provider)(nil)) {
+				l.login = true
+			}
+			if hc, ok := l.credentialClient(c.Options().HTTPClient); ok {
+				ro.Client = boundedSTS{c: c, hc: hc}
+			}
+		}
+		if assumeRole != nil {
+			assumeRole(ro)
+		}
+	}
+	webIdentity := o.WebIdentityRoleCredentialOptions
+	o.WebIdentityRoleCredentialOptions = func(wo *stscreds.WebIdentityRoleOptions) {
+		// The SDK runs this hook twice: once with no client, to see whether
+		// the options name one, then on the provider over its own client.
+		if c, ok := wo.Client.(*sts.Client); ok {
+			if hc, ok := l.credentialClient(c.Options().HTTPClient); ok {
+				wo.Client = boundedSTS{c: c, hc: hc}
+			}
+		}
+		if webIdentity != nil {
+			webIdentity(wo)
+		}
+	}
+	ssoProvider := o.SSOProviderOptions
+	o.SSOProviderOptions = func(so *ssocreds.Options) {
+		if c, ok := so.Client.(*sso.Client); ok {
+			if hc, ok := l.credentialClient(c.Options().HTTPClient); ok {
+				so.Client = boundedSSO{c: c, hc: hc}
+			}
+		}
+		if ssoProvider != nil {
+			ssoProvider(so)
+		}
+	}
+	ssoToken := o.SSOTokenProviderOptions
+	o.SSOTokenProviderOptions = func(to *ssocreds.SSOTokenProviderOptions) {
+		if c, ok := to.Client.(*ssooidc.Client); ok {
+			if hc, ok := l.credentialClient(c.Options().HTTPClient); ok {
+				to.Client = boundedSSOOIDC{c: c, hc: hc}
+			}
+		}
+		if ssoToken != nil {
+			ssoToken(to)
+		}
+	}
+}
+
+// credentialClient is the bounded client over a credential client's own
+// HTTP client, which is the loading client (or the SDK's CA-bundle copy of
+// it, with the client's defaults mode applied) while the load is owned.
+func (l *stallLoad) credentialClient(hc any) (aws.HTTPClient, bool) {
+	bc, ok := hc.(*awshttp.BuildableClient)
+	if !ok {
+		return nil, false
+	}
+	return mustBoundedClient(bc, l.idle), true
+}
+
+// boundedSTS, boundedSSO and boundedSSOOIDC are the SDK's credential
+// clients with the bounded HTTP client set ahead of the provider's own
+// per-operation options.
+type boundedSTS struct {
+	c  *sts.Client
+	hc aws.HTTPClient
+}
+
+func (b boundedSTS) use(o *sts.Options) { o.HTTPClient = b.hc }
+
+func (b boundedSTS) AssumeRole(ctx context.Context, in *sts.AssumeRoleInput, optFns ...func(*sts.Options)) (*sts.AssumeRoleOutput, error) {
+	return b.c.AssumeRole(ctx, in, append([]func(*sts.Options){b.use}, optFns...)...)
+}
+
+func (b boundedSTS) AssumeRoleWithWebIdentity(ctx context.Context, in *sts.AssumeRoleWithWebIdentityInput, optFns ...func(*sts.Options)) (*sts.AssumeRoleWithWebIdentityOutput, error) {
+	return b.c.AssumeRoleWithWebIdentity(ctx, in, append([]func(*sts.Options){b.use}, optFns...)...)
+}
+
+type boundedSSO struct {
+	c  *sso.Client
+	hc aws.HTTPClient
+}
+
+func (b boundedSSO) GetRoleCredentials(ctx context.Context, in *sso.GetRoleCredentialsInput, optFns ...func(*sso.Options)) (*sso.GetRoleCredentialsOutput, error) {
+	use := func(o *sso.Options) { o.HTTPClient = b.hc }
+	return b.c.GetRoleCredentials(ctx, in, append([]func(*sso.Options){use}, optFns...)...)
+}
+
+type boundedSSOOIDC struct {
+	c  *ssooidc.Client
+	hc aws.HTTPClient
+}
+
+func (b boundedSSOOIDC) CreateToken(ctx context.Context, in *ssooidc.CreateTokenInput, optFns ...func(*ssooidc.Options)) (*ssooidc.CreateTokenOutput, error) {
+	use := func(o *ssooidc.Options) { o.HTTPClient = b.hc }
+	return b.c.CreateToken(ctx, in, append([]func(*ssooidc.Options){use}, optFns...)...)
+}
+
 // boundConfig replaces the loaded config's HTTP client with the bounded
 // one, built from the client the SDK loaded over (so a CA bundle it applied
 // stays) with the config's defaults mode applied now, as each service client
 // would have applied it. The result is not a BuildableClient, so no service
 // client can rewrite its dialer and drop the progress wrap under a
-// non-legacy defaults mode. A client that is not a BuildableClient is a
-// caller's own (withStallBounds) and is left as given.
-func boundConfig(cfg aws.Config, idle time.Duration) (aws.Config, error) {
-	bc, ok := cfg.HTTPClient.(*awshttp.BuildableClient)
-	if !ok {
+// non-legacy defaults mode. A load whose client the caller overrode
+// (stallLoad) is left as given, whatever the client's type. A load that
+// resolved login-session credentials is refused (errLoginSession).
+func boundConfig(cfg aws.Config, l *stallLoad) (aws.Config, error) {
+	if !l.owned {
 		return cfg, nil
 	}
-	client, err := boundedClient(withDefaultsMode(bc, cfg), idle)
+	if l.login || aws.IsCredentialsProvider(cfg.Credentials, (*logincreds.Provider)(nil)) {
+		return aws.Config{}, errLoginSession
+	}
+	bc, ok := cfg.HTTPClient.(*awshttp.BuildableClient)
+	if !ok {
+		return aws.Config{}, fmt.Errorf("rootaws: the SDK loaded over a %T, not the loading client", cfg.HTTPClient)
+	}
+	client, err := boundedClient(withDefaultsMode(bc, cfg), l.idle)
 	if err != nil {
 		return aws.Config{}, err
 	}
@@ -161,7 +354,11 @@ func withDefaultsMode(bc *awshttp.BuildableClient, cfg aws.Config) *awshttp.Buil
 // service options rather than a loaded config: set it as the options'
 // HTTPClient.
 func BoundedHTTPClient() aws.HTTPClient {
-	c, err := boundedClient(loadingClient(ResponseHeaderTimeout), BodyIdleTimeout)
+	return mustBoundedClient(loadingClient(ResponseHeaderTimeout), BodyIdleTimeout)
+}
+
+func mustBoundedClient(bc *awshttp.BuildableClient, idle time.Duration) aws.HTTPClient {
+	c, err := boundedClient(bc, idle)
 	if err != nil {
 		// Only an SDK whose frozen client is no longer an *http.Client gets
 		// here, and TestExportedStallBounds fails on it first.
