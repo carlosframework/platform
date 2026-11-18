@@ -5,6 +5,7 @@ import (
 	"errors"
 	"go/parser"
 	"go/token"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -124,17 +125,22 @@ func TestAdmissionCloseWins(t *testing.T) {
 	}
 }
 func TestAdmissionCoreImports(t *testing.T) {
-	pkgs, err := parser.ParseDir(token.NewFileSet(), ".", nil, parser.ImportsOnly)
+	entries, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range pkgs {
-		for _, f := range p.Files {
-			for _, imp := range f.Imports {
-				v, _ := strconv.Unquote(imp.Path.Value)
-				if strings.Contains(v, "aws") {
-					t.Fatal(v)
-				}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") {
+			continue
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), e.Name(), nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, imp := range f.Imports {
+			v, _ := strconv.Unquote(imp.Path.Value)
+			if strings.Contains(v, "aws") {
+				t.Fatal(v)
 			}
 		}
 	}

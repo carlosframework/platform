@@ -946,24 +946,26 @@ func scanCLISource(t *testing.T) *cliSource {
 func parseConsoleSource(t *testing.T) (*token.FileSet, []*ast.File) {
 	t.Helper()
 	fset := token.NewFileSet()
-	pkgs, err := parser.ParseDir(fset, ".", func(fi os.FileInfo) bool {
-		return !strings.HasSuffix(fi.Name(), "_test.go")
-	}, 0)
+	entries, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatalf("parse package: %v", err)
 	}
-	pkg, ok := pkgs["console"]
-	if !ok {
+	var files []*ast.File // in name order: ReadDir sorts
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatalf("parse package: %v", err)
+		}
+		if f.Name.Name == "console" {
+			files = append(files, f)
+		}
+	}
+	if len(files) == 0 {
 		t.Fatal("package console not found by the parser")
-	}
-	names := make([]string, 0, len(pkg.Files))
-	for name := range pkg.Files {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	files := make([]*ast.File, 0, len(names))
-	for _, name := range names {
-		files = append(files, pkg.Files[name])
 	}
 	return fset, files
 }

@@ -53,8 +53,25 @@ type dbFileHandle struct {
 	SnapshotCRC64 *uint64 `json:"snapshot_crc64,omitempty"`
 }
 
+// dbHandleSecret derives the handle key from the signing key's scalar, held
+// at 32 bytes so handles already issued keep verifying. Bytes pads to the
+// curve's width, so on a wider curve the excess leading bytes are zero
+// whenever the value fits. A key whose value does not fit, or that cannot
+// be encoded, panics: NewServer calls this once, at startup.
 func dbHandleSecret(key *ecdsa.PrivateKey) []byte {
-	mac := hmac.New(sha256.New, key.D.FillBytes(make([]byte, 32)))
+	scalar, err := key.Bytes()
+	if err != nil {
+		panic("console: database handle key: " + err.Error())
+	}
+	for len(scalar) > 32 {
+		if scalar[0] != 0 {
+			panic("console: database handle key: the signing key's scalar does not fit in 32 bytes")
+		}
+		scalar = scalar[1:]
+	}
+	padded := make([]byte, 32)
+	copy(padded[32-len(scalar):], scalar)
+	mac := hmac.New(sha256.New, padded)
 	mac.Write([]byte("carlos-db-handle-key-v1\x00"))
 	return mac.Sum(nil)
 }

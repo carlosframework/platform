@@ -290,11 +290,14 @@ func (c *stuckConn) Read(p []byte) (int, error) {
 
 // stuckPair serves handler (through Mark, as Loop does) on a tunnel whose
 // box end can be made to stop reading.
+//
+//lint:ignore SA1019 drives the x/net ClientConn the hub uses in production (internal/edge/tunnel.go)
 func stuckPair(t *testing.T, handler http.Handler) (*http2.ClientConn, *stuckConn) {
 	t.Helper()
 	boxEnd, hubEnd := net.Pipe()
 	sc := &stuckConn{Conn: boxEnd, stuck: make(chan struct{}), absorbed: make(chan struct{}), unstick: make(chan struct{})}
 	go tunnelclient.ServeWith(sc, tunnelclient.Mark(handler), tunnelclient.DefaultLimits)
+	//lint:ignore SA1019 drives the x/net ClientConn the hub uses in production (internal/edge/tunnel.go)
 	cc, err := (&http2.Transport{}).NewClientConn(hubEnd)
 	if err != nil {
 		t.Fatal(err)

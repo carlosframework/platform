@@ -550,6 +550,12 @@ func TestAWSFleetBucketContract(t *testing.T) {
 			r.NoncurrentVersionExpiration = &s3types.NoncurrentVersionExpiration{NoncurrentDays: aws.Int32(30)}
 			w.buckets[b] = &fakeBucket{region: testRegion, owner: testAccount, tags: ownTags(testFleet), rules: []s3types.LifecycleRule{r}}
 		}},
+		"our rule scoped by the legacy top-level prefix": {testRegion, func(w *fakeS3World, b string) {
+			r := fleetLifecycleRule()
+			//lint:ignore SA1019 S3 can still return this field, and the rule that sets it is not ours
+			r.Prefix = aws.String("logs/")
+			w.buckets[b] = &fakeBucket{region: testRegion, owner: testAccount, tags: ownTags(testFleet), rules: []s3types.LifecycleRule{r}}
+		}},
 		"our rule plus another": {testRegion, func(w *fakeS3World, b string) {
 			w.buckets[b] = &fakeBucket{region: testRegion, owner: testAccount, tags: ownTags(testFleet), rules: []s3types.LifecycleRule{fleetLifecycleRule(),
 				{ID: aws.String("x"), Status: s3types.ExpirationStatusDisabled, Filter: &s3types.LifecycleRuleFilter{}}}}

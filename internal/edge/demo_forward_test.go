@@ -156,7 +156,7 @@ func TestDemoTrafficForwardFailure(t *testing.T) {
 	rt.FleetLabel = "box"
 	rt.Socket = ""
 	rt.Hibernate = false
-	p := &httputil.ReverseProxy{Director: func(r *http.Request) { r.URL.Scheme = "http"; r.URL.Host = "example.com" }, Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) { return nil, context.DeadlineExceeded })}
+	p := &httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) { pr.Out.URL.Scheme = "http"; pr.Out.URL.Host = "example.com" }, Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) { return nil, context.DeadlineExceeded })}
 	demoSetProxy(e, rt, p)
 	rec := httptest.NewRecorder()
 	e.ServeHTTP(rec, httptest.NewRequest("GET", "https://"+rt.Host+"/", nil))

@@ -237,6 +237,10 @@ func forbiddenFile(name string, isDir bool) bool {
 	return false
 }
 
+// tarTypeRegNUL is the typeflag old tar writers use for a regular file.
+// plainTar reads raw records, before archive/tar turns it into TypeReg.
+const tarTypeRegNUL = '\x00'
+
 func plainTar(b []byte) bool {
 	for len(b) >= 512 {
 		h := b[:512]
@@ -252,7 +256,7 @@ func plainTar(b []byte) bool {
 			}
 			return true
 		}
-		if h[156] != tar.TypeReg && h[156] != tar.TypeRegA && h[156] != tar.TypeDir {
+		if h[156] != tar.TypeReg && h[156] != tarTypeRegNUL && h[156] != tar.TypeDir {
 			return false
 		}
 		// NUL is a terminator in USTAR, never a way to smuggle another name.

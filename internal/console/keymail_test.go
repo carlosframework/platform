@@ -473,10 +473,9 @@ func testVerify(b64pub string, msg []byte, b64sig string) bool {
 	if err != nil || len(raw) != 65 || raw[0] != 4 {
 		return false
 	}
-	pub := &ecdsa.PublicKey{
-		Curve: elliptic.P256(),
-		X:     new(big.Int).SetBytes(raw[1:33]),
-		Y:     new(big.Int).SetBytes(raw[33:65]),
+	pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), raw)
+	if err != nil {
+		return false
 	}
 	sig, err := base64.StdEncoding.DecodeString(b64sig)
 	if err != nil || len(sig) != 64 {

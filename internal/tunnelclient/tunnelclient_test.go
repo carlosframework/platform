@@ -30,6 +30,7 @@ func fakeTunnelEdge(t *testing.T, wantToken, wantName string) (*httptest.Server,
 		}
 		fmt.Fprintf(bufrw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: carlos-tunnel/1\r\nConnection: Upgrade\r\n\r\n")
 		bufrw.Flush()
+		//lint:ignore SA1019 drives the x/net ClientConn the hub uses in production (internal/edge/tunnel.go)
 		cc, err := (&http2.Transport{}).NewClientConn(conn)
 		if err != nil {
 			t.Errorf("h2 client: %v", err)

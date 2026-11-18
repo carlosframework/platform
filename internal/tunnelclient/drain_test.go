@@ -20,6 +20,7 @@ import (
 // dialing again. A drain closed before Loop starts dials nothing.
 func TestLoopDrain(t *testing.T) {
 	var registrations atomic.Int32
+	//lint:ignore SA1019 drives the x/net ClientConn the hub uses in production (internal/edge/tunnel.go)
 	conns := make(chan *http2.ClientConn, 4)
 	edge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		registrations.Add(1)
@@ -30,6 +31,7 @@ func TestLoopDrain(t *testing.T) {
 		}
 		fmt.Fprintf(bufrw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: carlos-tunnel/1\r\nConnection: Upgrade\r\n\r\n")
 		bufrw.Flush()
+		//lint:ignore SA1019 drives the x/net ClientConn the hub uses in production (internal/edge/tunnel.go)
 		cc, err := (&http2.Transport{}).NewClientConn(conn)
 		if err != nil {
 			t.Errorf("h2 client: %v", err)
@@ -56,6 +58,7 @@ func TestLoopDrain(t *testing.T) {
 		defer close(done)
 		Loop(context.Background(), Config{URL: edge.URL, Name: "pi/box-1", Token: "t", Handler: handler, Drain: drain, Logf: t.Logf})
 	}()
+	//lint:ignore SA1019 drives the x/net ClientConn the hub uses in production (internal/edge/tunnel.go)
 	var cc *http2.ClientConn
 	select {
 	case cc = <-conns:

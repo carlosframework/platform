@@ -98,8 +98,9 @@ type tunnelConn struct {
 	generation uint64
 	probeBoot  string // first valid platform answer on this connection; guarded by hub.mu
 	closed     <-chan struct{}
-	cc         *http2.ClientConn
-	raw        net.Conn
+	//lint:ignore SA1019 net/http's ClientConn has no Ping or Closing state, which pingLoop and tunnelConnLost need
+	cc  *http2.ClientConn
+	raw net.Conn
 	// dynamic records that this conn authenticated against the registry-backed
 	// (fleet) credential source rather than the static env map — the one fact
 	// ServeHTTP knows and pingLoop needs for pingCadence.
@@ -281,7 +282,9 @@ func (h *TunnelHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	wire := &tunnelWire{Conn: conn, closed: make(chan struct{})}
 	conn = wire
+	//lint:ignore SA1019 net/http's Transport.NewClientConn dials an address and cannot adopt this hijacked conn
 	tr := &http2.Transport{}
+	//lint:ignore SA1019 net/http's Transport.NewClientConn dials an address and cannot adopt this hijacked conn
 	cc, err := tr.NewClientConn(conn)
 	if err != nil {
 		log.Printf("edge: tunnel %s: h2 client conn: %v", name, err)
@@ -392,6 +395,8 @@ func (h *TunnelHub) recordLinkSeen(name, linkID string, tc *tunnelConn, connecte
 // dynamic carries the credential source through from ServeHTTP: fleet
 // channels reap on a tighter bound because that bound is their failover
 // window (see pingCadence).
+//
+//lint:ignore SA1019 net/http's ClientConn has no Ping
 func (h *TunnelHub) pingLoop(name string, cc *http2.ClientConn, raw net.Conn, dynamic bool) {
 	every, timeout := pingCadence(dynamic)
 	for {
@@ -940,6 +945,7 @@ func (h *TunnelHub) replicaRoundTrip(channel string, req *http.Request) (*http.R
 	switch {
 	case err == nil || resp != nil:
 		return resp, reachMaybe, err
+	//lint:ignore SA1019 x/net's ClientConn still honours Request.Cancel, so a caller's Cancel can end the attempt with the context live
 	case !wrote.Load() && req.Context().Err() == nil && req.Cancel == nil:
 		return nil, reachNotWritten, err
 	case refusedByBox(err):

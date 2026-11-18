@@ -1335,9 +1335,21 @@ func TestMoveOfflineRunGateBoundaries(t *testing.T) {
 // added on this side fails here.
 func TestRunDoorsWireIsSingleShot(t *testing.T) {
 	fset := token.NewFileSet()
-	pkgs, err := parser.ParseDir(fset, ".", func(fi os.FileInfo) bool { return !strings.HasSuffix(fi.Name(), "_test.go") }, 0)
+	entries, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatal(err)
+	}
+	files := map[string]*ast.File{}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[name] = f
 	}
 	recv := func(fn *ast.FuncDecl) string {
 		if fn.Recv == nil || len(fn.Recv.List) == 0 {
@@ -1360,66 +1372,64 @@ func TestRunDoorsWireIsSingleShot(t *testing.T) {
 		return false
 	}
 	roundTrips, httpDos := map[string]int{}, 0
-	for _, pkg := range pkgs {
-		for name, f := range pkg.Files {
-			run := name == "move_offline_run.go"
-			for _, decl := range f.Decls {
-				fn, ok := decl.(*ast.FuncDecl)
-				if !ok || fn.Body == nil {
-					continue
+	for name, f := range files {
+		run := name == "move_offline_run.go"
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			where := recv(fn) + "." + fn.Name.Name
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				if n == nil {
+					return true
 				}
-				where := recv(fn) + "." + fn.Name.Name
-				ast.Inspect(fn.Body, func(n ast.Node) bool {
-					if n == nil {
+				if loop(n) && ((run && where != ".ctrlC") || where == "mover.roundTrip") {
+					t.Errorf("%s: %s has a loop", name, where)
+				}
+				switch n := n.(type) {
+				case *ast.SelectStmt:
+					if run && where != ".ctrlC" {
+						t.Errorf("%s: %s selects: the run waits only in the Runner's loop", name, where)
+					}
+				case *ast.SelectorExpr:
+					if id, ok := n.X.(*ast.Ident); run && ok && id.Name == "http" && strings.HasPrefix(n.Sel.Name, "Method") &&
+						(n.Sel.Name != "MethodGet" || (where != "runWire.Do" && where != ".probeOnce")) {
+						t.Errorf("%s: %s names http.%s: the doors choose what is sent", name, where, n.Sel.Name)
+					}
+				case *ast.CallExpr:
+					sel, ok := n.Fun.(*ast.SelectorExpr)
+					if !ok {
 						return true
 					}
-					if loop(n) && ((run && where != ".ctrlC") || where == "mover.roundTrip") {
-						t.Errorf("%s: %s has a loop", name, where)
+					if where == "mover.roundTrip" && sel.Sel.Name == "Do" {
+						httpDos++
 					}
-					switch n := n.(type) {
-					case *ast.SelectStmt:
-						if run && where != ".ctrlC" {
-							t.Errorf("%s: %s selects: the run waits only in the Runner's loop", name, where)
+					if !run {
+						return true
+					}
+					switch sel.Sel.Name {
+					case "roundTrip":
+						roundTrips[where]++
+					case "Post", "Nudge", "Status", "Do":
+						if where == ".probeOnce" && sel.Sel.Name == "Do" {
+							break // the probe's one GET of the instance, not a door
 						}
-					case *ast.SelectorExpr:
-						if id, ok := n.X.(*ast.Ident); run && ok && id.Name == "http" && strings.HasPrefix(n.Sel.Name, "Method") &&
-							(n.Sel.Name != "MethodGet" || (where != "runWire.Do" && where != ".probeOnce")) {
-							t.Errorf("%s: %s names http.%s: the doors choose what is sent", name, where, n.Sel.Name)
-						}
-					case *ast.CallExpr:
-						sel, ok := n.Fun.(*ast.SelectorExpr)
-						if !ok {
-							return true
-						}
-						if where == "mover.roundTrip" && sel.Sel.Name == "Do" {
-							httpDos++
-						}
-						if !run {
-							return true
-						}
-						switch sel.Sel.Name {
-						case "roundTrip":
-							roundTrips[where]++
-						case "Post", "Nudge", "Status", "Do":
-							if where == ".probeOnce" && sel.Sel.Name == "Do" {
-								break // the probe's one GET of the instance, not a door
-							}
-							t.Errorf("%s: %s calls .%s: only the Runner's gate and the doors may", name, where, sel.Sel.Name)
-						case "sleep", "interval", "get", "getReply", "send", "mutate", "poll", "post", "follow", "readFlat", "readDetail":
-							t.Errorf("%s: %s calls the mover's .%s, which waits or sends again", name, where, sel.Sel.Name)
-						case "Sleep", "After", "NewTimer", "NewTicker", "Tick", "AfterFunc":
-							if id, ok := sel.X.(*ast.Ident); ok && id.Name == "time" {
-								t.Errorf("%s: %s calls time.%s", name, where, sel.Sel.Name)
-							}
-						}
-					case *ast.Ident:
-						if n.Name == "runWire" && !run {
-							t.Errorf("%s reaches runWire", name)
+						t.Errorf("%s: %s calls .%s: only the Runner's gate and the doors may", name, where, sel.Sel.Name)
+					case "sleep", "interval", "get", "getReply", "send", "mutate", "poll", "post", "follow", "readFlat", "readDetail":
+						t.Errorf("%s: %s calls the mover's .%s, which waits or sends again", name, where, sel.Sel.Name)
+					case "Sleep", "After", "NewTimer", "NewTicker", "Tick", "AfterFunc":
+						if id, ok := sel.X.(*ast.Ident); ok && id.Name == "time" {
+							t.Errorf("%s: %s calls time.%s", name, where, sel.Sel.Name)
 						}
 					}
-					return true
-				})
-			}
+				case *ast.Ident:
+					if n.Name == "runWire" && !run {
+						t.Errorf("%s reaches runWire", name)
+					}
+				}
+				return true
+			})
 		}
 	}
 	if len(roundTrips) != 1 || roundTrips["runWire.Do"] != 1 {

@@ -20,6 +20,8 @@ import (
 // h2Pair serves handler with ServeWith on one end of an in-memory pipe and
 // returns an HTTP/2 client conn on the other: the box half of the tunnel
 // with nothing between the test and Mark but x/net.
+//
+//lint:ignore SA1019 drives the x/net ClientConn the hub uses in production (internal/edge/tunnel.go)
 func h2Pair(t *testing.T, handler http.Handler) *http2.ClientConn {
 	t.Helper()
 	box, hub := net.Pipe()
@@ -28,6 +30,7 @@ func h2Pair(t *testing.T, handler http.Handler) *http2.ClientConn {
 		defer close(done)
 		ServeWith(box, handler, DefaultLimits)
 	}()
+	//lint:ignore SA1019 drives the x/net ClientConn the hub uses in production (internal/edge/tunnel.go)
 	cc, err := (&http2.Transport{}).NewClientConn(hub)
 	if err != nil {
 		t.Fatalf("h2 client: %v", err)

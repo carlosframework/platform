@@ -57,6 +57,7 @@ func TestFleetTunnelKeepsHTTPS(t *testing.T) {
 				edge.ServeHTTP(w, r)
 			})
 
+			//lint:ignore SA1019 drives the x/net ClientConn the hub uses in production (internal/edge/tunnel.go)
 			conns := make(chan *http2.ClientConn, 1)
 			hub := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				conn, bufrw, err := w.(http.Hijacker).Hijack()
@@ -66,6 +67,7 @@ func TestFleetTunnelKeepsHTTPS(t *testing.T) {
 				}
 				fmt.Fprintf(bufrw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: carlos-tunnel/1\r\nConnection: Upgrade\r\n\r\n")
 				bufrw.Flush()
+				//lint:ignore SA1019 drives the x/net ClientConn the hub uses in production (internal/edge/tunnel.go)
 				cc, err := (&http2.Transport{}).NewClientConn(conn)
 				if err != nil {
 					t.Errorf("h2 client: %v", err)
@@ -90,6 +92,7 @@ func TestFleetTunnelKeepsHTTPS(t *testing.T) {
 				Loop(ctx, Config{URL: hub.URL, Name: "pi/box-1", Token: "t", Handler: handler, Drain: drain, Logf: t.Logf})
 			}()
 			defer func() { cancel(); <-done }()
+			//lint:ignore SA1019 drives the x/net ClientConn the hub uses in production (internal/edge/tunnel.go)
 			var cc *http2.ClientConn
 			select {
 			case cc = <-conns:

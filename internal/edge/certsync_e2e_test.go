@@ -388,11 +388,11 @@ func jwkThumbprintFromJSON(raw json.RawMessage) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("jwk y: %w", err)
 	}
-	return acme.JWKThumbprint(&ecdsa.PublicKey{
-		Curve: elliptic.P256(),
-		X:     new(big.Int).SetBytes(x),
-		Y:     new(big.Int).SetBytes(y),
-	})
+	pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), append(append([]byte{4}, x...), y...))
+	if err != nil {
+		return "", fmt.Errorf("jwk point: %w", err)
+	}
+	return acme.JWKThumbprint(pub)
 }
 
 // ---- two edges -----------------------------------------------------------

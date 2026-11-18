@@ -5,7 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"io/fs"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -120,49 +120,65 @@ func TestTenanciesRouteChangedInPlace(t *testing.T) {
 	}
 }
 
+// nonTestGoFiles parses every non-test .go file in the package directory,
+// keyed by name. Build tags do not narrow it: a guard here reads the files
+// this platform's build leaves out too.
+func nonTestGoFiles(t *testing.T, fset *token.FileSet) map[string]*ast.File {
+	t.Helper()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]*ast.File{}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[name] = f
+	}
+	return files
+}
+
 // TestEntriesEnterThroughPutEntryLocked: putEntryLocked is how the host's
 // tenants are recorded, so an entry inserted any other way would be a
 // tenant Tenancies never saw. Fails on any other assignment into
 // a.entries in the package's production code.
 func TestEntriesEnterThroughPutEntryLocked(t *testing.T) {
 	fset := token.NewFileSet()
-	pkgs, err := parser.ParseDir(fset, ".", func(fi fs.FileInfo) bool {
-		return !strings.HasSuffix(fi.Name(), "_test.go")
-	}, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
 	found := 0
-	for _, pkg := range pkgs {
-		for _, f := range pkg.Files {
-			for _, d := range f.Decls {
-				fn, ok := d.(*ast.FuncDecl)
-				if !ok || fn.Body == nil {
-					continue
-				}
-				ast.Inspect(fn.Body, func(n ast.Node) bool {
-					as, ok := n.(*ast.AssignStmt)
-					if !ok {
-						return true
-					}
-					for _, lhs := range as.Lhs {
-						ix, ok := lhs.(*ast.IndexExpr)
-						if !ok {
-							continue
-						}
-						sel, ok := ix.X.(*ast.SelectorExpr)
-						if !ok || sel.Sel.Name != "entries" {
-							continue
-						}
-						if fn.Name.Name == "putEntryLocked" {
-							found++
-							continue
-						}
-						t.Errorf("%s: %s assigns into entries directly; use putEntryLocked", fset.Position(as.Pos()), fn.Name.Name)
-					}
-					return true
-				})
+	for _, f := range nonTestGoFiles(t, fset) {
+		for _, d := range f.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
 			}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				as, ok := n.(*ast.AssignStmt)
+				if !ok {
+					return true
+				}
+				for _, lhs := range as.Lhs {
+					ix, ok := lhs.(*ast.IndexExpr)
+					if !ok {
+						continue
+					}
+					sel, ok := ix.X.(*ast.SelectorExpr)
+					if !ok || sel.Sel.Name != "entries" {
+						continue
+					}
+					if fn.Name.Name == "putEntryLocked" {
+						found++
+						continue
+					}
+					t.Errorf("%s: %s assigns into entries directly; use putEntryLocked", fset.Position(as.Pos()), fn.Name.Name)
+				}
+				return true
+			})
 		}
 	}
 	if found != 1 {

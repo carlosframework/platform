@@ -17,11 +17,14 @@ import (
 
 // refuseRig is a box h2 server (serveConn with a drain) and the hub's
 // ClientConn on the other end of a pipe.
+//
+//lint:ignore SA1019 drives the x/net ClientConn the hub uses in production (internal/edge/tunnel.go)
 func refuseRig(t *testing.T, handler http.Handler, drain <-chan struct{}) *http2.ClientConn {
 	t.Helper()
 	a, b := net.Pipe()
 	done := make(chan struct{})
 	go func() { defer close(done); serveConn(b, handler, DefaultLimits, drain) }()
+	//lint:ignore SA1019 drives the x/net ClientConn the hub uses in production (internal/edge/tunnel.go)
 	cc, err := (&http2.Transport{}).NewClientConn(a)
 	if err != nil {
 		t.Fatal(err)
@@ -30,6 +33,7 @@ func refuseRig(t *testing.T, handler http.Handler, drain <-chan struct{}) *http2
 	return cc
 }
 
+//lint:ignore SA1019 drives the x/net ClientConn the hub uses in production (internal/edge/tunnel.go)
 func refuseDo(t *testing.T, cc *http2.ClientConn, method, body string) (*http.Response, error) {
 	t.Helper()
 	var rd io.Reader
@@ -131,8 +135,10 @@ func TestStreamGateRefusesOnceDraining(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		//lint:ignore SA1019 serves the tunnel with the x/net server serveConn uses in production
 		(&http2.Server{}).ServeConn(rc, &http2.ServeConnOpts{Handler: streamGate{h: http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }), drain: drain, conn: rc}})
 	}()
+	//lint:ignore SA1019 drives the x/net ClientConn the hub uses in production (internal/edge/tunnel.go)
 	cc, err := (&http2.Transport{}).NewClientConn(a)
 	if err != nil {
 		t.Fatal(err)

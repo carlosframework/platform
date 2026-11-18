@@ -137,6 +137,7 @@ func TestRunAgentWiresCurrentInputs(t *testing.T) {
 	}
 	// declaredBy reports whether id was declared by an assignment whose one
 	// right-hand side satisfies rhs.
+	//lint:ignore SA1019 this witness parses agent.go alone; go/types would have to load internal/host's whole import graph
 	declaredBy := func(e ast.Expr, rhs func(ast.Expr) bool) (*ast.Object, bool) {
 		id, ok := e.(*ast.Ident)
 		if !ok || id.Obj == nil {
@@ -169,6 +170,7 @@ func TestRunAgentWiresCurrentInputs(t *testing.T) {
 		return ok && selector(cl.Type, "activator", "ExecBackend")
 	}
 	var wires []*ast.CallExpr
+	//lint:ignore SA1019 this witness parses agent.go alone; go/types would have to load internal/host's whole import graph
 	var served *ast.Object
 	var wiredAt, servedAt token.Pos
 	ast.Inspect(run, func(n ast.Node) bool {

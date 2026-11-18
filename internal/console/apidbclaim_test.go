@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -97,6 +98,56 @@ func cloneDoorClaim(c *hostclaim.Claim) *hostclaim.Claim {
 	var out hostclaim.Claim
 	_ = json.Unmarshal(b, &out)
 	return &out
+}
+
+// TestDBHandleSecretIsStable: a handle signed before a deploy has to verify
+// after it, so the secret derived from the signing key is pinned to exact
+// bytes. The scalar's value is always held in 32 bytes: a short one is padded
+// on the left, and only a value that needs more than 32 bytes is refused,
+// whatever the width of the curve it is on.
+func TestDBHandleSecretIsStable(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		curve  elliptic.Curve
+		scalar string
+		want   string
+	}{
+		{"p256", elliptic.P256(), "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721", "8714a34444d6b53233f72d189cac8f2f38d0798f20bc93eddebfcf0785958575"},
+		{"p256 leading zeros", elliptic.P256(), "00000000000000000000000000000000000000000000000000000000000000a7", "80d5e0a5531a5e5fb1905ca93b00476515363c9a08b53c006a2409feb7bc8933"},
+		{"p224 padded to 32 bytes", elliptic.P224(), "f220266e1105bfe3083e03ec2a1a2fbb8dcb1d2a1f2e3d4c5b6a7988", "e1f9ace4df16f326b5a6743db65924cf2abd0eefe1387c4a574f4ca9f5038cca"},
+		{"p384 scalar that fits", elliptic.P384(), "00000000000000000000000000000000c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721", "8714a34444d6b53233f72d189cac8f2f38d0798f20bc93eddebfcf0785958575"},
+		{"p384 scalar of one", elliptic.P384(), "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001", "130fa6293b53ed4f6ab2786ad4e431338c77729222cd70777da6ad4f511a9f55"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := hex.DecodeString(tc.scalar)
+			if err != nil {
+				t.Fatal(err)
+			}
+			key, err := ecdsa.ParseRawPrivateKey(tc.curve, raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := hex.EncodeToString(dbHandleSecret(key)); got != tc.want {
+				t.Fatalf("secret = %s, want %s", got, tc.want)
+			}
+		})
+	}
+	t.Run("p384 scalar one bit past 32 bytes refused", func(t *testing.T) {
+		raw, err := hex.DecodeString("00000000000000000000000000000001c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")
+		if err != nil {
+			t.Fatal(err)
+		}
+		key, err := ecdsa.ParseRawPrivateKey(elliptic.P384(), raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if recover() == nil {
+				t.Fatal("a scalar that needs 33 bytes produced a secret")
+			}
+		}()
+		dbHandleSecret(key)
+	})
 }
 
 func TestDoorPlanHandles(t *testing.T) {

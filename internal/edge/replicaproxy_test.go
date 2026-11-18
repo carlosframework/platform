@@ -35,6 +35,7 @@ func replicaProxyFixture(t *testing.T, handlers ...http.HandlerFunc) (*TunnelHub
 			tunnelclient.ServeWith(b, tunnelclient.Mark(handler), tunnelclient.DefaultLimits)
 		}()
 		wire := &tunnelWire{Conn: a, closed: make(chan struct{})}
+		//lint:ignore SA1019 drives the x/net ClientConn the hub uses in production (internal/edge/tunnel.go)
 		cc, err := (&http2.Transport{}).NewClientConn(wire)
 		if err != nil {
 			t.Fatal(err)

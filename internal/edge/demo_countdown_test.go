@@ -51,7 +51,7 @@ func TestDemoBannerCountdownBrowser(t *testing.T) {
 	for _, remaining := range []int64{7230, 270} {
 		expiry := time.Now().Unix() + remaining
 		e := &Edge{demoReportOrigin: "https://console.example.com"}
-		proxy := e.demoProxy(&httputil.ReverseProxy{Director: func(r *http.Request) {}, Transport: demoBannerRoundTrip(func(r *http.Request) (*http.Response, error) {
+		proxy := e.demoProxy(&httputil.ReverseProxy{Rewrite: func(*httputil.ProxyRequest) {}, Transport: demoBannerRoundTrip(func(r *http.Request) (*http.Response, error) {
 			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/html"}}, Body: io.NopCloser(strings.NewReader(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Demo</title></head><body><main>Demo app</main></body></html>`))}, nil
 		})}, registry.Route{Host: "shop.example.com", DemoExpiresAt: expiry})
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

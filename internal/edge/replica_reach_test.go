@@ -122,6 +122,7 @@ func replicaFramerBox(t *testing.T, hub *TunnelHub, p *replicaProber, host, box,
 		}
 	}()
 	wire := &tunnelWire{Conn: a, closed: make(chan struct{})}
+	//lint:ignore SA1019 drives the x/net ClientConn the hub uses in production (internal/edge/tunnel.go)
 	cc, err := (&http2.Transport{}).NewClientConn(wire)
 	if err != nil {
 		t.Fatal(err)

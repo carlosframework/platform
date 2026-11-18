@@ -194,6 +194,18 @@ func TestDemoSourceLimits(t *testing.T) {
 		})
 	}
 }
+
+// TestDemoSourceAcceptsNULTypeflag: old tar writers mark a regular file with
+// a NUL typeflag, and the physical record check has to let it through.
+func TestDemoSourceAcceptsNULTypeflag(t *testing.T) {
+	es := starter(t)
+	offset := len(tarBytes(t, es)) - 1024
+	b := tarBytes(t, append(es, archiveEntry{"extra.go", "package main\n", tar.TypeReg}))
+	b[offset+156] = 0
+	fixHeaderChecksum(b[offset:])
+	validate(t, gzipBytes(t, b), true)
+}
+
 func TestDemoSourceCannotEscapeLock(t *testing.T) {
 	for _, tc := range []struct {
 		kind byte

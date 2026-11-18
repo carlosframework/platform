@@ -5,9 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
-	"go/parser"
 	"go/token"
-	"io/fs"
 	"os/exec"
 	"strings"
 	"testing"
@@ -426,27 +424,21 @@ func TestEveryClaimsBackedSwapIsRefusedBeforeItsSideEffects(t *testing.T) {
 func TestClaimSpawnIsATestSeam(t *testing.T) {
 	t.Parallel()
 	fset := token.NewFileSet()
-	pkgs, err := parser.ParseDir(fset, ".", func(fi fs.FileInfo) bool { return !strings.HasSuffix(fi.Name(), "_test.go") }, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, pkg := range pkgs {
-		for name, file := range pkg.Files {
-			ast.Inspect(file, func(n ast.Node) bool {
-				switch x := n.(type) {
-				case *ast.AssignStmt:
-					for _, l := range x.Lhs {
-						if sel, ok := l.(*ast.SelectorExpr); ok && sel.Sel.Name == "claimSpawn" {
-							t.Errorf("%s: %s assigns claimSpawn", name, fset.Position(x.Pos()))
-						}
-					}
-				case *ast.KeyValueExpr:
-					if id, ok := x.Key.(*ast.Ident); ok && id.Name == "claimSpawn" {
-						t.Errorf("%s: %s sets claimSpawn in a literal", name, fset.Position(x.Pos()))
+	for name, file := range nonTestGoFiles(t, fset) {
+		ast.Inspect(file, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.AssignStmt:
+				for _, l := range x.Lhs {
+					if sel, ok := l.(*ast.SelectorExpr); ok && sel.Sel.Name == "claimSpawn" {
+						t.Errorf("%s: %s assigns claimSpawn", name, fset.Position(x.Pos()))
 					}
 				}
-				return true
-			})
-		}
+			case *ast.KeyValueExpr:
+				if id, ok := x.Key.(*ast.Ident); ok && id.Name == "claimSpawn" {
+					t.Errorf("%s: %s sets claimSpawn in a literal", name, fset.Position(x.Pos()))
+				}
+			}
+			return true
+		})
 	}
 }

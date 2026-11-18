@@ -428,6 +428,7 @@ func fleetLifecycleRule() s3types.LifecycleRule {
 // S3 reads it back (an empty filter may come back with or without Prefix).
 func isFleetLifecycleRule(r s3types.LifecycleRule) bool {
 	f := r.Filter
+	//lint:ignore SA1019 S3 can still return a rule scoped by the legacy Prefix, and such a rule does not cover the whole bucket
 	return aws.ToString(r.ID) == lifecycleRuleID && r.Status == s3types.ExpirationStatusEnabled && r.Prefix == nil &&
 		f != nil && f.And == nil && f.Tag == nil && f.ObjectSizeGreaterThan == nil && f.ObjectSizeLessThan == nil && aws.ToString(f.Prefix) == "" &&
 		r.Expiration == nil && len(r.Transitions) == 0 && len(r.NoncurrentVersionTransitions) == 0 &&

@@ -314,6 +314,7 @@ func scanFile(fset *token.FileSet, f *ast.File, rel string, seen map[string]int)
 	return out
 }
 
+//lint:ignore SA1019 this scan resolves names one file at a time; go/types would have to load every package it reads
 func isTopFunc(o *ast.Object) bool {
 	fd, ok := o.Decl.(*ast.FuncDecl)
 	return o.Kind == ast.Fun && ok && fd.Recv == nil

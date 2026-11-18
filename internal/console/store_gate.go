@@ -1542,7 +1542,8 @@ func (s *claimStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (
 	if err != nil {
 		return nil, err
 	}
-	return s.inner.Exec(vals) //nolint:staticcheck // legacy driver path
+	//lint:ignore SA1019 the only way to run a statement on a driver without StmtExecContext, as database/sql does
+	return s.inner.Exec(vals)
 }
 
 func (s *claimStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
@@ -1567,7 +1568,8 @@ func (s *claimStmt) QueryContext(ctx context.Context, args []driver.NamedValue) 
 		if verr != nil {
 			return nil, verr
 		}
-		rows, err = s.inner.Query(vals) //nolint:staticcheck // legacy driver path
+		//lint:ignore SA1019 the only way to run a statement on a driver without StmtQueryContext, as database/sql does
+		rows, err = s.inner.Query(vals)
 	}
 	if err != nil {
 		return nil, err

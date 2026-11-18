@@ -114,12 +114,17 @@ func ServeWith(conn net.Conn, handler http.Handler, l Limits) {
 // connection only once they are done (goAwayTimeout after the last), or
 // the process exits under them, as before.
 func serveConn(conn net.Conn, handler http.Handler, l Limits, drain <-chan struct{}) {
+	//lint:ignore SA1019 moving to http.Server.Serve changes how drain's GOAWAY and stream refusal reach this conn
 	srv := &http2.Server{
-		MaxConcurrentStreams:         l.MaxStreams,
-		MaxUploadBufferPerStream:     l.StreamWindow,
+		//lint:ignore SA1019 moving to http.Server.Serve changes how drain's GOAWAY and stream refusal reach this conn
+		MaxConcurrentStreams: l.MaxStreams,
+		//lint:ignore SA1019 moving to http.Server.Serve changes how drain's GOAWAY and stream refusal reach this conn
+		MaxUploadBufferPerStream: l.StreamWindow,
+		//lint:ignore SA1019 moving to http.Server.Serve changes how drain's GOAWAY and stream refusal reach this conn
 		MaxUploadBufferPerConnection: l.ConnWindow,
 	}
 	if drain == nil {
+		//lint:ignore SA1019 moving to http.Server.Serve changes how drain's GOAWAY and stream refusal reach this conn
 		srv.ServeConn(conn, &http2.ServeConnOpts{Handler: handler})
 		return
 	}
@@ -130,6 +135,7 @@ func serveConn(conn net.Conn, handler http.Handler, l Limits, drain <-chan struc
 	registered := make(chan struct{})
 	var once sync.Once
 	base := &http.Server{ConnState: func(net.Conn, http.ConnState) { once.Do(func() { close(registered) }) }}
+	//lint:ignore SA1019 moving to http.Server.Serve changes how drain's GOAWAY and stream refusal reach this conn
 	if err := http2.ConfigureServer(base, srv); err != nil {
 		conn.Close()
 		return
@@ -152,6 +158,7 @@ func serveConn(conn net.Conn, handler http.Handler, l Limits, drain <-chan struc
 		_ = base.Shutdown(context.Background())
 	}()
 	rc := newRefusingConn(conn)
+	//lint:ignore SA1019 moving to http.Server.Serve changes how drain's GOAWAY and stream refusal reach this conn
 	srv.ServeConn(servedConn(rc), &http2.ServeConnOpts{Handler: streamGate{h: handler, drain: drain, conn: rc}, BaseConfig: base})
 }
 
@@ -477,6 +484,8 @@ var hookHandshake func()
 // or after the 101. x/net alone does not watch the context while it waits
 // on an open request body, so the context's end fails the pipe, which
 // x/net answers with RST_STREAM.
+//
+//lint:ignore SA1019 the hub's tunnel connection is x/net's ClientConn (internal/edge/tunnel.go)
 func RoundTripUpgrade(ctx context.Context, cc *http2.ClientConn, req *http.Request) (*http.Response, error) {
 	tok := req.Header.Get("Upgrade")
 	if !ValidUpgradeToken(tok) {

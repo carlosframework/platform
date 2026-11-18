@@ -34,8 +34,9 @@ func (b *stoppedOutsideBackend) StoppedOutside(string) bool { return b.stopped.L
 // streams arriving from a fake hub's ClientConn (cc). Its instance waits in
 // awaitStartup (a.Startup open) until the test stops the activator.
 type refuseBox struct {
-	a        *Service
-	b        *stoppedOutsideBackend
+	a *Service
+	b *stoppedOutsideBackend
+	//lint:ignore SA1019 drives the x/net ClientConn the hub uses in production (internal/edge/tunnel.go)
 	cc       *http2.ClientConn
 	drain    chan struct{}
 	entered  chan struct{}
@@ -59,6 +60,7 @@ func newRefuseBox(t *testing.T, rt registry.Route) *refuseBox {
 	}
 	x.a = New(Config{Bucket: "test-bucket", Idle: time.Hour}, x.b, reg)
 	x.a.Startup = make(chan struct{})
+	//lint:ignore SA1019 drives the x/net ClientConn the hub uses in production (internal/edge/tunnel.go)
 	conns := make(chan *http2.ClientConn, 1)
 	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, bufrw, err := w.(http.Hijacker).Hijack()
@@ -68,6 +70,7 @@ func newRefuseBox(t *testing.T, rt registry.Route) *refuseBox {
 		}
 		fmt.Fprintf(bufrw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: carlos-tunnel/1\r\nConnection: Upgrade\r\n\r\n")
 		bufrw.Flush()
+		//lint:ignore SA1019 drives the x/net ClientConn the hub uses in production (internal/edge/tunnel.go)
 		cc, err := (&http2.Transport{}).NewClientConn(conn)
 		if err != nil {
 			t.Errorf("h2 client: %v", err)
