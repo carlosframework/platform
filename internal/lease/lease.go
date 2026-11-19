@@ -477,7 +477,8 @@ func (h *Held) newStore(dbPath string, syncInterval time.Duration) (*litestream.
 			return nil, nil, err
 		}
 	}
-	db.Replica = litestream.NewReplicaWithClient(db, client)
+	// A snapshot whose upload fails must not keep the WAL open (#811).
+	db.Replica = litestream.NewReplicaWithClient(db, pipeClosingClient{client})
 	if syncInterval > 0 {
 		db.Replica.SyncInterval = syncInterval
 	}
