@@ -70,7 +70,7 @@ func TestEscrowReadRefusesLinkFIFOAndOversize(t *testing.T) {
 			tc.plant(t, path)
 
 			done := make(chan EscrowSweepReport, 1)
-			go func() { done <- b.EscrowSweep(context.Background(), []registry.Route{rt}) }()
+			goTracked(func() { done <- b.EscrowSweep(context.Background(), []registry.Route{rt}) })
 			var rep EscrowSweepReport
 			select {
 			case rep = <-done:
@@ -121,7 +121,7 @@ func TestFallbackIgnoresARefusedTrioPath(t *testing.T) {
 				t.Fatal(err)
 			}
 			done := make(chan error, 1)
-			go func() { _, err := s.wakeForTest(context.Background()); done <- err }()
+			goTracked(func() { _, err := s.wakeForTest(context.Background()); done <- err })
 			select {
 			case err := <-done:
 				if err != nil {

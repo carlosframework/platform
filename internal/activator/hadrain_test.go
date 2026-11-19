@@ -68,11 +68,10 @@ func TestSilentDrainingHolderIsNotSuspect(t *testing.T) {
 	}
 	var reads atomic.Int32
 	old := readHolderLock
-	readHolderLock = func(ctx context.Context, bucket, prefix, region string) (hafresh.View, error) {
+	setKnob(t, &readHolderLock, func(ctx context.Context, bucket, prefix, region string) (hafresh.View, error) {
 		reads.Add(1)
 		return old(ctx, bucket, prefix, region)
-	}
-	t.Cleanup(func() { readHolderLock = old })
+	})
 	s.a.NoteForward(s.rt.Host, edge.ForwardResult{Kind: edge.Holder, Outcome: edge.ForwardSilent, Ref: d.Ref, Gen: d.Gen, PeerGen: d.PeerGen})
 	if s.a.peers.snapshot(time.Now()).Suspect["b"] {
 		t.Fatal("silence from a draining box made it a placement suspect")
@@ -169,7 +168,7 @@ func TestDrainedDropOutlivesAPausedRead(t *testing.T) {
 		return holderRead{Ref: "b", View: &hafresh.View{}}
 	}
 	got := make(chan holderResolution, 1)
-	go func() { got <- c.resolve(context.Background(), host, read) }()
+	goTracked(func() { got <- c.resolve(context.Background(), host, read) })
 	<-paused
 	s.a.DropHoldersNaming("a") // the fold's drained effect, before its ack
 	close(resume)

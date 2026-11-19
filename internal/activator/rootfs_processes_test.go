@@ -493,7 +493,7 @@ func TestProcessesThroughTheProductionBackend(t *testing.T) {
 	logs := captureLogLines(t)
 	eb, _ := newRootfsBackend(t)
 	pb := productionBackend(t, eb)
-	a := New(Config{Bucket: "test-bucket"}, pb, nil)
+	a := newTrackedService(t, Config{Bucket: "test-bucket"}, pb, nil)
 	t.Cleanup(func() { a.Shutdown(context.Background()) })
 	rt := rootfsRoute(eb)
 	id := stageDeclared(t, eb, "v2", declaredProcs(), nil)

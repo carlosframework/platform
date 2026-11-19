@@ -103,9 +103,7 @@ func startsFromStagedIdentity(b *fakeBackend) {
 // shrinkResidentPoll sets residentPoll for one test. Start reads it once.
 func shrinkResidentPoll(t *testing.T, d time.Duration) {
 	t.Helper()
-	old := residentPoll
-	residentPoll = d
-	t.Cleanup(func() { residentPoll = old })
+	setKnob(t, &residentPoll, d)
 }
 
 // residentOf is a copy of host's residency state (zero when none).
@@ -721,12 +719,12 @@ func TestResidentRequestAndTickRaceOneWake(t *testing.T) {
 	codes := make(chan int, 50)
 	for i := 0; i < 50; i++ {
 		wg.Add(1)
-		go func() {
+		goTracked(func() {
 			defer wg.Done()
 			rec := httptest.NewRecorder()
 			a.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://shop.example.com/", nil), rt, okHandler())
 			codes <- rec.Code
-		}()
+		})
 	}
 	wg.Wait()
 	close(codes)

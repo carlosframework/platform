@@ -51,14 +51,12 @@ func (r *loopRun) log(event string) {
 // is read exactly, with no real time in it.
 func recordClaimBackoff(t *testing.T, run *loopRun) {
 	t.Helper()
-	old := claimBackoffTimer
-	claimBackoffTimer = func(d time.Duration) (<-chan time.Time, func() bool) {
+	setKnob(t, &claimBackoffTimer, func(d time.Duration) (<-chan time.Time, func() bool) {
 		run.log("wait " + d.String())
 		fired := make(chan time.Time, 1)
 		fired <- time.Now()
 		return fired, func() bool { return false }
-	}
-	t.Cleanup(func() { claimBackoffTimer = old })
+	})
 }
 
 func (r *loopRun) starts() []time.Time {

@@ -101,7 +101,7 @@ func residentKillService(t *testing.T, routes ...registry.Route) (*Service, *kil
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, kb, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, kb, reg)
 	a.now = clk.now
 	a.gens = true
 	armRootfsForTest(a)
@@ -115,9 +115,7 @@ func residentKillService(t *testing.T, routes ...registry.Route) (*Service, *kil
 
 func shrinkDrainBudget(t *testing.T, d time.Duration) {
 	t.Helper()
-	old := residentDrainBudget
-	residentDrainBudget = d
-	t.Cleanup(func() { residentDrainBudget = old })
+	setKnob(t, &residentDrainBudget, d)
 }
 
 func indexWithPrefix(events []string, prefix string) int {

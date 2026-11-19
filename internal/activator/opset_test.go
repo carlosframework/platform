@@ -39,12 +39,12 @@ func plantMember(t *testing.T, a *Service, host string, role genRole, p *fakePro
 	}
 	a.addMemberLocked(e, m)
 	a.mu.Unlock()
-	go func() {
+	goTracked(func() {
 		if role != roleRetiring {
 			<-ctx.Done()
 		}
 		a.dropMember(e, m)
-	}()
+	})
 	return m
 }
 
@@ -166,9 +166,7 @@ func TestSwapWitnessBarrierJoinsBeforeTheLease(t *testing.T) {
 // finishes the member once it exits, and then the stop completes.
 func TestBarrierKeepsTheLeaseWhileAGenerationIsUnproven(t *testing.T) {
 	x := awakeForBarrier(t, true)
-	old := opJoinBound
-	opJoinBound = 100 * time.Millisecond
-	t.Cleanup(func() { opJoinBound = old })
+	setKnob(t, &opJoinBound, 100*time.Millisecond)
 	member := &fakeProc{label: "gen:9", rec: x.b, stuck: true}
 	plantMember(t, x.a, x.host, roleRetiring, member, 9)
 	waitFor(t, "the member marked unproven", func() bool {
@@ -244,9 +242,7 @@ func (k *killGenBackend) killed() []uint64 {
 // releases the lease over the surviving descendant.
 func TestSwapWitnessMemberStopProvesTheGenerationChildEmpty(t *testing.T) {
 	x := awakeForBarrier(t, true)
-	old := opJoinBound
-	opJoinBound = 100 * time.Millisecond
-	t.Cleanup(func() { opJoinBound = old })
+	setKnob(t, &opJoinBound, 100*time.Millisecond)
 	kb := &killGenBackend{fakeBackend: x.b, err: errors.New("g9 still holds a process")}
 	x.a.backend = kb
 	member := &fakeProc{label: "gen:9", rec: x.b} // its leader exits on SIGTERM
@@ -686,9 +682,7 @@ func (g *execGenBackend) firstGen() uint64 {
 // errNoGenContainment as ExecBackend's does with containment off; this
 // backend has no host kill, so the lease goes back.
 func TestAPlacedSpawnWithAFailedHealthWaitProvesItsChild(t *testing.T) {
-	old := spawnHealthTimeout
-	spawnHealthTimeout = 300 * time.Millisecond
-	t.Cleanup(func() { spawnHealthTimeout = old })
+	setKnob(t, &spawnHealthTimeout, 300*time.Millisecond)
 	rows := []struct {
 		name        string
 		containment bool
@@ -1340,9 +1334,7 @@ var (
 // the lease back.
 func TestARealFlatHealthFailedWakeProvesItsHostCgroup(t *testing.T) {
 	requireUnixSockets(t)
-	old := spawnHealthTimeout
-	spawnHealthTimeout = 500 * time.Millisecond
-	t.Cleanup(func() { spawnHealthTimeout = old })
+	setKnob(t, &spawnHealthTimeout, 500*time.Millisecond)
 	a, b, _, _ := testActivator(t, time.Hour)
 	a.gens = false
 	exec := testExecBackend(t)

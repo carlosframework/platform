@@ -60,7 +60,7 @@ func (s *haSvc) note(d edge.ForwardDecision, res edge.ForwardResult) {
 func (s *haSvc) concurrently(n int) <-chan edge.ForwardDecision {
 	out := make(chan edge.ForwardDecision, n)
 	for range n {
-		go func() { out <- s.decide() }()
+		goTracked(func() { out <- s.decide() })
 	}
 	return out
 }
@@ -153,12 +153,11 @@ func TestSuspectWindowEndReadsOnce(t *testing.T) {
 	gate := make(chan struct{})
 	var reads atomic.Int32
 	old := readHolderLock
-	readHolderLock = func(ctx context.Context, bucket, prefix, region string) (hafresh.View, error) {
+	setKnob(t, &readHolderLock, func(ctx context.Context, bucket, prefix, region string) (hafresh.View, error) {
 		reads.Add(1)
 		<-gate
 		return old(ctx, bucket, prefix, region)
-	}
-	t.Cleanup(func() { readHolderLock = old })
+	})
 	got := s.concurrently(20)
 	waitFor(t, "the read", func() bool { return reads.Load() == 1 })
 	time.Sleep(50 * time.Millisecond) // the others queue on it
@@ -218,13 +217,11 @@ func TestSuspectRevalidationFailureRenewsTheWindow(t *testing.T) {
 		s, clk := suspectB(t)
 		clk.advance(holderSuspectTTL + time.Millisecond)
 		var reads atomic.Int32
-		old := readHolderLock
-		readHolderLock = func(ctx context.Context, _, _, _ string) (hafresh.View, error) {
+		setKnob(t, &readHolderLock, func(ctx context.Context, _, _, _ string) (hafresh.View, error) {
 			reads.Add(1)
 			<-ctx.Done()
 			return hafresh.View{}, ctx.Err()
-		}
-		t.Cleanup(func() { readHolderLock = old })
+		})
 		got := s.concurrently(5)
 		for i := range 5 {
 			if d := recv(t, got); !d.Refuse {
@@ -240,13 +237,11 @@ func TestSuspectRevalidationFailureRenewsTheWindow(t *testing.T) {
 		clk.advance(holderSuspectTTL + time.Millisecond)
 		gate := make(chan struct{})
 		var reads atomic.Int32
-		old := readHolderLock
-		readHolderLock = func(ctx context.Context, _, _, _ string) (hafresh.View, error) {
+		setKnob(t, &readHolderLock, func(ctx context.Context, _, _, _ string) (hafresh.View, error) {
 			reads.Add(1)
 			<-gate
 			return hafresh.View{}, context.DeadlineExceeded
-		}
-		t.Cleanup(func() { readHolderLock = old })
+		})
 		got := s.concurrently(1)
 		waitFor(t, "the read", func() bool { return reads.Load() == 1 })
 		s.a.NoteForward(s.rt.Host, edge.ForwardResult{Outcome: edge.ForwardDone, Ref: "c", Status: 503, Holder: "c"})
@@ -266,13 +261,11 @@ func TestSuccessDuringRevalidationWins(t *testing.T) {
 		t.Helper()
 		gate := make(chan struct{})
 		var reads atomic.Int32
-		old := readHolderLock
-		readHolderLock = func(ctx context.Context, _, _, _ string) (hafresh.View, error) {
+		setKnob(t, &readHolderLock, func(ctx context.Context, _, _, _ string) (hafresh.View, error) {
 			reads.Add(1)
 			<-gate
 			return hafresh.View{}, context.DeadlineExceeded
-		}
-		t.Cleanup(func() { readHolderLock = old })
+		})
 		return func() bool { return reads.Load() == 1 }, func() { close(gate) }
 	}
 	t.Run("success", func(t *testing.T) {
@@ -617,18 +610,16 @@ func TestSuspectWindowRevalidationTimeout(t *testing.T) {
 	s := haHeldByB(t)
 	s.note(s.decide(), edge.ForwardResult{Outcome: edge.ForwardUnreachable})
 	var reads atomic.Int32
-	old := readHolderLock
-	readHolderLock = func(ctx context.Context, _, _, _ string) (hafresh.View, error) {
+	setKnob(t, &readHolderLock, func(ctx context.Context, _, _, _ string) (hafresh.View, error) {
 		reads.Add(1)
 		<-ctx.Done()
 		return hafresh.View{}, ctx.Err()
-	}
-	t.Cleanup(func() { readHolderLock = old })
+	})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	first := make(chan edge.ForwardDecision, 1)
 	start := time.Now()
-	go func() { first <- s.a.ForwardTarget(ctx, s.rt, nil) }()
+	goTracked(func() { first <- s.a.ForwardTarget(ctx, s.rt, nil) })
 	waitFor(t, "suspect read", func() bool { return reads.Load() == 1 })
 	cancel()
 	recv(t, first)
@@ -692,7 +683,7 @@ func TestSilentHolderRevalidatesOnce(t *testing.T) {
 			}
 			old := readHolderLock
 			var reads atomic.Int32
-			readHolderLock = func(ctx context.Context, bucket, prefix, region string) (hafresh.View, error) {
+			setKnob(t, &readHolderLock, func(ctx context.Context, bucket, prefix, region string) (hafresh.View, error) {
 				reads.Add(1)
 				if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > holderReadTimeout {
 					t.Error("unbounded suspect read")
@@ -712,8 +703,7 @@ func TestSilentHolderRevalidatesOnce(t *testing.T) {
 				default:
 					return old(ctx, bucket, prefix, region)
 				}
-			}
-			t.Cleanup(func() { readHolderLock = old })
+			})
 			out := s.concurrently(50)
 			free := answer == "absent" || answer == "released"
 			for range 50 {

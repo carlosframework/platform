@@ -41,9 +41,7 @@ func (g *stopEventGate) Event(_, _, _, _, msg string) {
 // in-flight sidecar start for one test.
 func shrinkSidecarJoinWait(t *testing.T) {
 	t.Helper()
-	prev := sidecarStartJoinWait
-	sidecarStartJoinWait = 50 * time.Millisecond
-	t.Cleanup(func() { sidecarStartJoinWait = prev })
+	setKnob(t, &sidecarStartJoinWait, 50*time.Millisecond)
 }
 
 // Fix wave 1, item 1 (Astra final review 1, finding 1): the missed-join

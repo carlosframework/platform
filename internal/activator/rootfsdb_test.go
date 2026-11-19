@@ -244,16 +244,14 @@ func bucketServiceOn(t *testing.T, rig *bucketRig, bucket release.Store) (*Servi
 	eb, ctl, rt := newStagedRootfsRig(t)
 	eb.FilesStore = bucket
 	ctl.setServe(serveVersions(t, eb, rt, 0, "v1")) // serves, never opens CARLOS_DB
-	old := restoreReplica
-	restoreReplica = func(ctx context.Context, dbPath, _, _, _ string) (bool, error) { return rig.restore(ctx, dbPath) }
-	t.Cleanup(func() { restoreReplica = old })
+	setKnob(t, &restoreReplica, func(ctx context.Context, dbPath, _, _, _ string) (bool, error) { return rig.restore(ctx, dbPath) })
 	bb := &bucketBackend{ExecBackend: eb, rig: rig}
 	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { reg.Close() })
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, bb, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, bb, reg)
 	a.gens = true
 	armRootfsForTest(a)
 	t.Cleanup(func() { a.Shutdown(context.Background()) })

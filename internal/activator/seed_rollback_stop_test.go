@@ -172,13 +172,13 @@ func (x *importRollback) wake(t *testing.T) <-chan error {
 	t.Helper()
 	rt := *x.row(t)
 	done := make(chan error, 1)
-	go func() {
+	goTracked(func() {
 		release, err := x.a.beginRequest(context.Background(), rt)
 		if err == nil {
 			release()
 		}
 		done <- err
-	}()
+	})
 	return done
 }
 

@@ -67,9 +67,7 @@ func generationsHost(t *testing.T, a *Service, path, host string) []string {
 // (root's pin set) until the proof holds. The process may still run those
 // bytes, so root must not restage or sweep them.
 func TestARetainedFailedWorkerWakeKeepsItsBuildPinned(t *testing.T) {
-	old := sidecarSettle
-	sidecarSettle = 20 * time.Millisecond
-	t.Cleanup(func() { sidecarSettle = old })
+	setKnob(t, &sidecarSettle, 20*time.Millisecond)
 	a, b, _, _, _ := stagedActivator(t)
 	a.gens = true
 	hk := &stagedHostKill{stagedFake: b, bad: true}

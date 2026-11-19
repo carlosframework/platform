@@ -156,7 +156,7 @@ func testCmdActivator(t *testing.T, cfg Config) (*Service, *cmdFakeBackend, *fak
 	if cfg.Idle == 0 {
 		cfg.Idle = time.Second
 	}
-	a := New(cfg, cb, reg)
+	a := newTrackedService(t, cfg, cb, reg)
 	a.now = clk.now
 	return a, cb, clk
 }
@@ -621,10 +621,10 @@ func TestALostCmdResponseStopsTheCmdRoleBeforeReplicationCloses(t *testing.T) {
 			}
 			ctl.stopHook = func(_ string, role instancectl.Role) {
 				if role == instancectl.RoleCmd {
-					go func() {
+					goTracked(func() {
 						time.Sleep(50 * time.Millisecond)
 						unit.set("inactive", "inv1", false, false)
-					}()
+					})
 				}
 			}
 			cb.startCmd = b.StartCmd

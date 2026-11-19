@@ -110,7 +110,7 @@ func TestStartAdmittedRefusesAGenerationMismatch(t *testing.T) {
 func TestClaimGenAt(t *testing.T) {
 	b := testExecBackend(t)
 	b.RunDirOverride = t.TempDir()
-	a := New(Config{}, b, nil)
+	a := newTrackedService(t, Config{}, b, nil)
 	flat := registry.Route{Host: "c.example.com", Kind: "instance", DBPath: b.DataDir + "/c.example.com.db", Socket: b.RunDirOverride + "/c.example.com.sock"}
 	if g := a.claimGenAt(flat, 4); g.N != 4 || g.Socket != b.flatGenSocket(flat.Host, 4) || g.Control != g.Socket+".control" {
 		t.Fatalf("flat: %+v", g)
@@ -121,7 +121,7 @@ func TestClaimGenAt(t *testing.T) {
 	}
 	// The split backend asks its exec half; a unit-backed row has no
 	// generation path of its own.
-	split := New(Config{}, &SplitBackend{Exec: b}, nil)
+	split := newTrackedService(t, Config{}, &SplitBackend{Exec: b}, nil)
 	if g := split.claimGenAt(flat, 6); g.N != 6 || g.Socket != b.flatGenSocket(flat.Host, 6) {
 		t.Fatalf("split, flat: %+v", g)
 	}

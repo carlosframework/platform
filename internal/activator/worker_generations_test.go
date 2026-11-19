@@ -167,7 +167,7 @@ func TestWorkerCapturedBuildSurvivesARestageOfItsReusedName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, &realWorkerBackend{fakeBackend: fb, exec: eb}, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, &realWorkerBackend{fakeBackend: fb, exec: eb}, reg)
 	a.liveVer = eb.LiveVersion
 	a.GenerationsFile = release.GenerationsPath(dataDir)
 	t.Cleanup(func() { a.Shutdown(context.Background()) })
@@ -450,7 +450,7 @@ func TestWorkerFromAChainedLinkIsPublishedByPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, &realWorkerBackend{fakeBackend: fb, exec: eb}, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, &realWorkerBackend{fakeBackend: fb, exec: eb}, reg)
 	a.liveVer = eb.LiveVersion
 	a.GenerationsFile = release.GenerationsPath(t.TempDir())
 	t.Cleanup(func() { a.Shutdown(context.Background()) })

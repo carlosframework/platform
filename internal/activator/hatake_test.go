@@ -336,9 +336,7 @@ func TestTakeRefusals(t *testing.T) {
 func TestTakeWithinTheWakeBound(t *testing.T) {
 	s := haService(t, "shop.example.com")
 	putLockFor(t, s.b, s.rt, takeMarker(t, s.lifetime(), 6))
-	old := wakeWaitBound
-	wakeWaitBound = 200 * time.Millisecond
-	t.Cleanup(func() { wakeWaitBound = old })
+	setKnob(t, &wakeWaitBound, 200*time.Millisecond)
 	// The take's wake runs on, detached, after the take answers, holding
 	// the lease it acquired; ended, it gives the lease back (a release
 	// marker). It must end inside this test. Left running, it wrote that
@@ -480,13 +478,9 @@ func TestTakeBoundOnAFirstWake(t *testing.T) {
 				e, _ := s.b.Lifetimes.Lookup(s.rt.Host)
 				lifetime = e.ID
 			}
-			old := wakeWaitBound
-			wakeWaitBound = 200 * time.Millisecond
-			t.Cleanup(func() { wakeWaitBound = old })
+			setKnob(t, &wakeWaitBound, 200*time.Millisecond)
 			extendedCh := make(chan struct{}, 4)
-			oldHook := wakeBoundExtended
-			wakeBoundExtended = func() { extendedCh <- struct{}{} }
-			t.Cleanup(func() { wakeBoundExtended = oldHook })
+			setKnob(t, &wakeBoundExtended, func() { extendedCh <- struct{}{} })
 			// A first wake under way: never ready until the test ends it.
 			var e *actEntry
 			s.a.mu.Lock()
@@ -507,17 +501,17 @@ func TestTakeBoundOnAFirstWake(t *testing.T) {
 			})
 			// An ordinary waiter: extended past the bound.
 			ordinary := make(chan error, 1)
-			go func() {
+			goTracked(func() {
 				if worker {
 					ordinary <- s.a.WakeWorker(s.rt)
 				} else {
 					_, err := s.a.beginRequest(context.Background(), s.rt)
 					ordinary <- err
 				}
-			}()
+			})
 			took := make(chan edge.TakeAnswer, 1)
 			began := time.Now()
-			go func() { took <- s.a.TakeHost(context.Background(), s.rt, lifetime, 6) }()
+			goTracked(func() { took <- s.a.TakeHost(context.Background(), s.rt, lifetime, 6) })
 			select {
 			case ans := <-took:
 				if d := time.Since(began); d > 2*time.Second {

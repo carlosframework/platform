@@ -300,10 +300,10 @@ func TestWriteFenceRequestAndWatcherStopOnce(t *testing.T) {
 			case "together":
 				r.setErr(lease.ErrReplicaStale)
 				answered := make(chan struct{})
-				go func() {
+				goTracked(func() {
 					defer close(answered)
 					assertLostResponse(t, s)
-				}()
+				})
 				r.trip()
 				<-answered
 				waitFenced(t, s, e)
@@ -484,10 +484,10 @@ func TestWriteFenceDuringABlockedPublisherOpen(t *testing.T) {
 	woke := make(chan result, 1)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
-	go func() {
+	goTracked(func() {
 		e, err := s.wakeForTest(ctx)
 		woke <- result{e, err}
-	}()
+	})
 	var r *fenceTestRep
 	select {
 	case r = <-reps:
@@ -530,10 +530,10 @@ func TestWriteFenceDuringABlockedPublisherOpen(t *testing.T) {
 		t.Errorf("want an unclean marker, the lock is %+v", v)
 	}
 	ended := make(chan struct{})
-	go func() {
+	goTracked(func() {
 		s.a.fenceWatchers.Wait()
 		close(ended)
-	}()
+	})
 	waitClosed(t, "the watcher to end", ended, 5*time.Second)
 }
 
@@ -686,10 +686,10 @@ func TestWriteFenceWakingAnswersAtOnce(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
 	r, store, entry := fencedPublisherWake(t, s, func() {
-		go func() {
+		goTracked(func() {
 			_, err := s.wakeForTest(ctx)
 			woke <- err
-		}()
+		})
 	})
 	r.trip()
 	store.armed.Store(false)
@@ -732,7 +732,7 @@ func TestWriteFenceWaitingCallerGetsTheLossAnswer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
 	r, store, _ := fencedPublisherWake(t, s, func() {
-		go func() { answered <- serveRequest(s, ctx) }()
+		goTracked(func() { answered <- serveRequest(s, ctx) })
 	})
 	r.trip()
 	store.armed.Store(false)
@@ -749,10 +749,10 @@ func TestWriteFenceWatcherEndsOnCleanHibernation(t *testing.T) {
 	s, e, r := fencedEntry(t)
 	s.stopForTest(e)
 	ended := make(chan struct{})
-	go func() {
+	goTracked(func() {
 		s.a.fenceWatchers.Wait()
 		close(ended)
-	}()
+	})
 	waitClosed(t, "the watchers to end", ended, 5*time.Second)
 	assertOneRelease(t, s, r)
 }

@@ -69,6 +69,16 @@ func TestDrainStopFinishFailsMarkerUnclean(t *testing.T) {
 // not quiet. The activator keeps the stop.
 func TestDrainStopUnprovenKeepsTheLease(t *testing.T) {
 	s, e := haServiceEntry(t, "shop.example.com")
+	// The stop this test leaves pending ends with the test: the unit goes,
+	// and the stop's goroutine is finished before the rig is taken down.
+	t.Cleanup(func() {
+		s.unit.set(func(u *haUnit) { u.stuck = false; u.active, u.unitPop, u.slicePop = "inactive", false, false })
+		select {
+		case <-e.stopped:
+		case <-time.After(knobJoinBound):
+			t.Errorf("the pending stop did not finish within %s of the unit going", knobJoinBound)
+		}
+	})
 	s.unit.set(func(u *haUnit) { u.stuck, u.slicePop = true, false })
 	before := len(s.lockWriteLog())
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
@@ -109,10 +119,10 @@ func TestDrainQuietWaitsForAnAcquireBeforeItsPUT(t *testing.T) {
 		}
 	})
 	woke := make(chan error, 1)
-	go func() {
+	goTracked(func() {
 		_, err := s.wakeForTest(context.Background())
 		woke <- err
-	}()
+	})
 	<-paused
 	if q := s.a.DrainQuietNow(); q.Waking != 1 || q.Zero() {
 		t.Fatalf("quiet with an acquire on its PUT: %+v", q)
@@ -173,10 +183,10 @@ func TestDrainHoldStats(t *testing.T) {
 	if r := s.a.MoveState(s.rt, edge.MoveAsk{Hop: true}); r.Phase != edge.MoveRefused {
 		t.Fatalf("a non-replayable hop: %+v", r)
 	}
-	go func() {
+	goTracked(func() {
 		time.Sleep(50 * time.Millisecond)
 		s.a.SetMoveLeft(s.rt.Host, "test")
-	}()
+	})
 	if got := d.Wait(context.Background()); got.Phase != edge.MoveRefused {
 		t.Fatalf("held: %+v", got)
 	}

@@ -370,10 +370,9 @@ func TestHALostLeaseRecoversOnlyAfterFreshAcquireNewLifetime(t *testing.T) {
 func TestHALostLeaseRecoveryAttemptAndShutdown(t *testing.T) {
 	s, e, r := lostTestEntry(t)
 	finishLostTestEntry(t, s, e, r)
-	old := readHolderLock
 	entered := make(chan struct{})
 	finished := make(chan struct{})
-	readHolderLock = func(ctx context.Context, _, _, _ string) (hafresh.View, error) {
+	setKnob(t, &readHolderLock, func(ctx context.Context, _, _, _ string) (hafresh.View, error) {
 		defer close(finished)
 		deadline, ok := ctx.Deadline()
 		if !ok || time.Until(deadline) > 2*time.Second {
@@ -382,8 +381,7 @@ func TestHALostLeaseRecoveryAttemptAndShutdown(t *testing.T) {
 		close(entered)
 		<-ctx.Done()
 		return hafresh.View{}, ctx.Err()
-	}
-	t.Cleanup(func() { readHolderLock = old })
+	})
 	s.a.retryHALostHost(s.rt)
 	<-entered
 	for i := 0; i < 20; i++ {
@@ -442,9 +440,8 @@ func TestHALostOrdinaryStopStillWaits(t *testing.T) {
 func TestHALostLeaseRecoveryAcquireBudget(t *testing.T) {
 	s, e, r := lostTestEntry(t)
 	finishLostTestEntry(t, s, e, r)
-	old := acquireHALease
 	called := false
-	acquireHALease = func(ctx context.Context, bucket, prefix, region string, base hafresh.Marker, p hafresh.Proofs, opts lease.AcquireOptions) (*lease.Held, error) {
+	setKnob(t, &acquireHALease, func(ctx context.Context, bucket, prefix, region string, base hafresh.Marker, p hafresh.Proofs, opts lease.AcquireOptions) (*lease.Held, error) {
 		called = true
 		deadline, ok := ctx.Deadline()
 		if !ok || time.Until(deadline) > 2*time.Second {
@@ -452,8 +449,7 @@ func TestHALostLeaseRecoveryAcquireBudget(t *testing.T) {
 		}
 		<-ctx.Done()
 		return nil, ctx.Err()
-	}
-	t.Cleanup(func() { acquireHALease = old })
+	})
 	s.a.retryHALostHost(s.rt)
 	s.a.haLoss.joined.Wait()
 	if !called {
@@ -471,7 +467,7 @@ func (lostDiscoveryBackend) readHolderView(ctx context.Context, _ registry.Route
 }
 
 func TestHALostLeaseRecoveryWorkersBounded(t *testing.T) {
-	a := New(Config{}, lostDiscoveryBackend{}, nil)
+	a := newTrackedService(t, Config{}, lostDiscoveryBackend{}, nil)
 	a.haLoss.hosts = make(map[string]*haLeaseLoss)
 	a.Routes = withdrawalLookup(func(host string) (*registry.Route, error) {
 		return &registry.Route{Host: host, HA: true, Kind: "instance"}, nil
@@ -525,7 +521,7 @@ func TestHALostRecoveryShutdownDoesNotWaitForWake(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	done := make(chan struct{})
-	go func() { s.a.Shutdown(ctx); close(done) }()
+	goTracked(func() { s.a.Shutdown(ctx); close(done) })
 	select {
 	case <-done:
 	case <-time.After(time.Second):
@@ -618,10 +614,10 @@ func TestHALostQueuedStopWaiterRefusesOnLoss(t *testing.T) {
 	defer cancel()
 	w := httptest.NewRecorder()
 	done := make(chan struct{})
-	go func() {
+	goTracked(func() {
 		s.a.ServeHTTP(w, httptest.NewRequest("GET", "http://shop.example.com/", nil).WithContext(ctx), s.rt, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("proxied") }))
 		close(done)
-	}()
+	})
 	select {
 	case <-done:
 		t.Fatal("ordinary stop did not wait")
@@ -654,7 +650,7 @@ func (b *lostCountingBackend) readHolderView(context.Context, registry.Route) (h
 
 func TestHALostRecoveryMassLossAndDemandExpiry(t *testing.T) {
 	b := &lostCountingBackend{fakeBackend: &fakeBackend{}}
-	a := New(Config{}, b, nil)
+	a := newTrackedService(t, Config{}, b, nil)
 	defer a.lifeStop()
 	clk := &fakeClock{t: time.Now()}
 	a.now = clk.now

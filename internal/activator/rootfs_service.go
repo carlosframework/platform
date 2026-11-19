@@ -909,6 +909,7 @@ func (a *Service) watchResidentLeaseLocked(e *actEntry) {
 	}
 	done := make(chan struct{})
 	e.ownerDone = done
+	a.leaseWork.Add(1)
 	go a.watchResidentLease(e, sig, done)
 }
 
@@ -921,6 +922,7 @@ func (a *Service) watchResidentLeaseLocked(e *actEntry) {
 // generations are killed at once (residentLeaseLost), and the stop path's
 // proof still decides when the lease goes.
 func (a *Service) watchResidentLease(e *actEntry, sig residentOwnership, done <-chan struct{}) {
+	defer a.leaseWork.Done()
 	draining := false
 	for {
 		until, err := sig.SafeUntil()
@@ -942,6 +944,9 @@ func (a *Service) watchResidentLease(e *actEntry, sig residentOwnership, done <-
 		}
 		select {
 		case <-done:
+			stopTimer(t)
+			return
+		case <-a.leaseWatchStop: // nil, never ready, outside tests
 			stopTimer(t)
 			return
 		case <-sig.Lost():
@@ -991,7 +996,11 @@ func (a *Service) residentLeaseShort(e *actEntry, left time.Duration) {
 	}
 	a.mu.Unlock()
 	for _, f := range oneShots {
-		go f()
+		a.leaseWork.Add(1)
+		go func() {
+			defer a.leaseWork.Done()
+			f()
+		}()
 	}
 }
 

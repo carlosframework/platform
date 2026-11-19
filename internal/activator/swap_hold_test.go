@@ -102,14 +102,12 @@ func (c *doneAskedCtx) Done() <-chan struct{} {
 // the moment the pinned wake is ready, and a crash a second later neither
 // fails the attempt nor halts the rollout.
 func TestSwapHoldCanarySettles(t *testing.T) {
-	old := swapSettle
-	t.Cleanup(func() { swapSettle = old })
 	start := func(t *testing.T, f *swapFixture) (chan SwapResult, Gen, *fakeProc) {
 		t.Helper()
 		at := f.attempt(ModeHold)
 		at.Canary = true
 		results := make(chan SwapResult, 1)
-		go func() { results <- f.a.Swap(context.Background(), at, f.newest) }()
+		goTracked(func() { results <- f.a.Swap(context.Background(), at, f.newest) })
 		var g Gen
 		var p *fakeProc
 		waitFor(t, "the pinned generation awake", func() bool {
@@ -122,7 +120,7 @@ func TestSwapHoldCanarySettles(t *testing.T) {
 		return results, g, p
 	}
 	t.Run("an exit in the window is down, with no fallback", func(t *testing.T) {
-		swapSettle = 5 * time.Second
+		setKnob(t, &swapSettle, 5*time.Second)
 		f := newSwapFixture(t)
 		results, _, p := start(t, f)
 		select {
@@ -140,7 +138,7 @@ func TestSwapHoldCanarySettles(t *testing.T) {
 		}
 	})
 	t.Run("surviving the window is done", func(t *testing.T) {
-		swapSettle = 100 * time.Millisecond
+		setKnob(t, &swapSettle, 100*time.Millisecond)
 		f := newSwapFixture(t)
 		began := time.Now()
 		results, g, _ := start(t, f)
@@ -153,7 +151,7 @@ func TestSwapHoldCanarySettles(t *testing.T) {
 		}
 	})
 	t.Run("an intentional stop in the window is not a failure", func(t *testing.T) {
-		swapSettle = 5 * time.Second
+		setKnob(t, &swapSettle, 5*time.Second)
 		f := newSwapFixture(t)
 		results, _, _ := start(t, f)
 		f.a.Bounce(f.host)
@@ -567,7 +565,7 @@ func TestSwapHoldReleasesItsCallerWhileTheStopIsPending(t *testing.T) {
 		{"the caller's context ends", func(f *swapFixture) SwapResult {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			go func() {
+			goTracked(func() {
 				// Cancel once the hold's stop has begun (bounded: the test's
 				// own assertion reports a hold that never got there).
 				for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
@@ -580,17 +578,15 @@ func TestSwapHoldReleasesItsCallerWhileTheStopIsPending(t *testing.T) {
 					}
 				}
 				cancel()
-			}()
+			})
 			return f.a.Swap(ctx, f.attempt(ModeHold), f.newest)
 		}, errSwapStopped},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			old := wakeWaitBound
-			t.Cleanup(func() { wakeWaitBound = old })
-			f := newSwapFixture(t)
 			if errors.Is(tc.want, errHoldStopSlow) {
-				wakeWaitBound = 100 * time.Millisecond
+				setKnob(t, &wakeWaitBound, 100*time.Millisecond)
 			}
+			f := newSwapFixture(t)
 			gate := make(chan struct{})
 			incumbent := f.b.lastProc()
 			incumbent.setStopGate(gate)

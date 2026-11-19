@@ -80,9 +80,7 @@ func seededRoute(t *testing.T, b *ExecBackend, rt registry.Route, state string) 
 
 func noOwnReplica(t *testing.T) {
 	t.Helper()
-	old := hasOwnReplica
-	hasOwnReplica = func(context.Context, string, string, string) (bool, error) { return false, nil }
-	t.Cleanup(func() { hasOwnReplica = old })
+	setKnob(t, &hasOwnReplica, func(context.Context, string, string, string) (bool, error) { return false, nil })
 }
 
 func TestSeededRestorePlacesTheSnapshot(t *testing.T) {
@@ -276,11 +274,9 @@ func TestSeededRestoreRefusesClaimAndFlat(t *testing.T) {
 }
 
 func TestSeededRestoreFailsWhenTheReplicaCannotBeListed(t *testing.T) {
-	old := hasOwnReplica
-	hasOwnReplica = func(context.Context, string, string, string) (bool, error) {
+	setKnob(t, &hasOwnReplica, func(context.Context, string, string, string) (bool, error) {
 		return false, errors.New("listing failed")
-	}
-	defer func() { hasOwnReplica = old }()
+	})
 	b, rt := nestedBackend(t, &fakeControl{}, &fakeUnit{})
 	rt, objs, _ := seededRoute(t, b, rt, seeds.StateReady)
 	if fresh, err := b.Restore(context.Background(), rt); err == nil || fresh || objs.opens != 0 {
@@ -289,16 +285,12 @@ func TestSeededRestoreFailsWhenTheReplicaCannotBeListed(t *testing.T) {
 }
 
 func TestSeededRestoreUsesItsOwnReplicaOnceItHasOne(t *testing.T) {
-	old := hasOwnReplica
-	hasOwnReplica = func(context.Context, string, string, string) (bool, error) { return true, nil }
-	defer func() { hasOwnReplica = old }()
-	oldRestore := restoreReplica
+	setKnob(t, &hasOwnReplica, func(context.Context, string, string, string) (bool, error) { return true, nil })
 	restored := 0
-	restoreReplica = func(_ context.Context, dbPath, _, _, _ string) (bool, error) {
+	setKnob(t, &restoreReplica, func(_ context.Context, dbPath, _, _, _ string) (bool, error) {
 		restored++
 		return true, writeMinimalSQLite(dbPath)
-	}
-	defer func() { restoreReplica = oldRestore }()
+	})
 	b, rt := nestedBackend(t, &fakeControl{}, &fakeUnit{})
 	rt, objs, _ := seededRoute(t, b, rt, seeds.StateReady)
 	if fresh, err := b.Restore(context.Background(), rt); err != nil || fresh || restored != 1 || objs.opens != 0 {
@@ -310,12 +302,8 @@ func TestSeededRestoreUsesItsOwnReplicaOnceItHasOne(t *testing.T) {
 // come back fresh: fresh would boot the instance empty and run the
 // manifest's seed command over a seeded row.
 func TestSeededRestoreNeverReportsFreshWhenItsReplicaVanishes(t *testing.T) {
-	old := hasOwnReplica
-	hasOwnReplica = func(context.Context, string, string, string) (bool, error) { return true, nil }
-	defer func() { hasOwnReplica = old }()
-	oldRestore := restoreReplica
-	restoreReplica = func(context.Context, string, string, string, string) (bool, error) { return false, nil }
-	defer func() { restoreReplica = oldRestore }()
+	setKnob(t, &hasOwnReplica, func(context.Context, string, string, string) (bool, error) { return true, nil })
+	setKnob(t, &restoreReplica, func(context.Context, string, string, string, string) (bool, error) { return false, nil })
 	b, rt := nestedBackend(t, &fakeControl{}, &fakeUnit{})
 	rt, objs, _ := seededRoute(t, b, rt, seeds.StateReady)
 	if fresh, err := b.Restore(context.Background(), rt); err == nil || fresh || objs.opens != 0 {
@@ -336,9 +324,7 @@ func fmtWrap(err error) error { return errors.Join(errors.New("restore shop.exam
 func countOwnReplicaLists(t *testing.T, has bool) *int {
 	t.Helper()
 	n := 0
-	old := hasOwnReplica
-	hasOwnReplica = func(context.Context, string, string, string) (bool, error) { n++; return has, nil }
-	t.Cleanup(func() { hasOwnReplica = old })
+	setKnob(t, &hasOwnReplica, func(context.Context, string, string, string) (bool, error) { n++; return has, nil })
 	return &n
 }
 
@@ -353,16 +339,14 @@ func TestSeededRestoreOfAPlacedSeedPromotesAStagedReplica(t *testing.T) {
 	f := newFakeMirrorStore()
 	b.Mirror = f
 	f.put(b.Cfg.Bucket, MovesPrefix(rt.Host)+"generations/a/snapshot", "e1")
-	oldRestore := restoreReplica
 	var restoredFrom []string
-	restoreReplica = func(_ context.Context, dbPath, bucket, prefix, _ string) (bool, error) {
+	setKnob(t, &restoreReplica, func(_ context.Context, dbPath, bucket, prefix, _ string) (bool, error) {
 		if got, _ := f.List(context.Background(), bucket, prefix); len(got) == 0 {
 			return false, nil
 		}
 		restoredFrom = append(restoredFrom, prefix)
 		return true, writeMinimalSQLite(dbPath)
-	}
-	defer func() { restoreReplica = oldRestore }()
+	})
 	os.MkdirAll(filepath.Dir(rt.DBPath), 0o700) // lease.Restore's own MkdirAll
 	fresh, err := b.Restore(context.Background(), rt)
 	if err != nil || fresh || objs.opens != 0 || *lists != 0 || len(restoredFrom) != 1 {
@@ -375,12 +359,10 @@ func TestSeededRestoreOfAPlacedSeedKeepsTheWarmCopyWithoutListing(t *testing.T) 
 	b, rt := nestedBackend(t, &fakeControl{}, &fakeUnit{})
 	rt, objs, _ := seededRoute(t, b, rt, seeds.StatePlaced)
 	b.ClaimArmed = true
-	oldRestore := restoreReplica
-	restoreReplica = func(context.Context, string, string, string, string) (bool, error) {
+	setKnob(t, &restoreReplica, func(context.Context, string, string, string, string) (bool, error) {
 		t.Fatal("a warm copy was restored over")
 		return false, nil
-	}
-	defer func() { restoreReplica = oldRestore }()
+	})
 	os.MkdirAll(filepath.Dir(rt.DBPath), 0o700)
 	if err := writeMinimalSQLite(rt.DBPath); err != nil {
 		t.Fatal(err)
@@ -394,9 +376,7 @@ func TestSeededRestoreOfAPlacedSeedWithNothingToRestoreFails(t *testing.T) {
 	countOwnReplicaLists(t, false)
 	b, rt := nestedBackend(t, &fakeControl{}, &fakeUnit{})
 	rt, objs, _ := seededRoute(t, b, rt, seeds.StatePlaced)
-	oldRestore := restoreReplica
-	restoreReplica = func(context.Context, string, string, string, string) (bool, error) { return false, nil }
-	defer func() { restoreReplica = oldRestore }()
+	setKnob(t, &restoreReplica, func(context.Context, string, string, string, string) (bool, error) { return false, nil })
 	if fresh, err := b.Restore(context.Background(), rt); err == nil || fresh || objs.opens != 0 {
 		t.Fatalf("fresh %v err %v opens %d; want a failed wake, never fresh", fresh, err, objs.opens)
 	}
@@ -423,10 +403,8 @@ func TestSeededRestoreOfACommittedImportWithNothingToRestoreFails(t *testing.T) 
 	lists := countOwnReplicaLists(t, false)
 	b, rt := nestedBackend(t, &fakeControl{}, &fakeUnit{})
 	rt, objs := committedImport(t, b, rt)
-	oldRestore := restoreReplica
 	restored := 0
-	restoreReplica = func(context.Context, string, string, string, string) (bool, error) { restored++; return false, nil }
-	defer func() { restoreReplica = oldRestore }()
+	setKnob(t, &restoreReplica, func(context.Context, string, string, string, string) (bool, error) { restored++; return false, nil })
 	if fresh, err := b.Restore(context.Background(), rt); err == nil || fresh || restored != 1 || objs.opens != 0 || *lists != 0 {
 		t.Fatalf("fresh %v err %v restored %d opens %d lists %d; want a failed wake, never fresh", fresh, err, restored, objs.opens, *lists)
 	}
@@ -437,11 +415,9 @@ func TestSeededRestoreOfACommittedImportRestoresItsOwnReplica(t *testing.T) {
 	b, rt := nestedBackend(t, &fakeControl{}, &fakeUnit{})
 	rt, objs := committedImport(t, b, rt)
 	b.ClaimArmed = true // as placed: no claim refusal for a restore of its own
-	oldRestore := restoreReplica
-	restoreReplica = func(_ context.Context, dbPath, _, _, _ string) (bool, error) {
+	setKnob(t, &restoreReplica, func(_ context.Context, dbPath, _, _, _ string) (bool, error) {
 		return true, writeMinimalSQLite(dbPath)
-	}
-	defer func() { restoreReplica = oldRestore }()
+	})
 	os.MkdirAll(filepath.Dir(rt.DBPath), 0o700)
 	if fresh, err := b.Restore(context.Background(), rt); err != nil || fresh || objs.opens != 0 || *lists != 0 {
 		t.Fatalf("fresh %v err %v opens %d lists %d; want its own replica, no fetch", fresh, err, objs.opens, *lists)
@@ -470,10 +446,8 @@ func TestSeededRestoreLeavesAnUnplaceableSeedToThePlainPath(t *testing.T) {
 			lists := countOwnReplicaLists(t, false)
 			b, rt := nestedBackend(t, &fakeControl{}, &fakeUnit{})
 			rt, objs, _ := seededRoute(t, b, rt, state)
-			oldRestore := restoreReplica
 			restored := 0
-			restoreReplica = func(context.Context, string, string, string, string) (bool, error) { restored++; return false, nil }
-			defer func() { restoreReplica = oldRestore }()
+			setKnob(t, &restoreReplica, func(context.Context, string, string, string, string) (bool, error) { restored++; return false, nil })
 			fresh, err := b.Restore(context.Background(), rt)
 			if err != nil || !fresh || restored != 1 || objs.opens != 0 || *lists != 0 {
 				t.Fatalf("fresh %v err %v restored %d opens %d lists %d; want the plain path", fresh, err, restored, objs.opens, *lists)
@@ -557,7 +531,7 @@ func TestSeededRestoreRefusesASwappedTempFile(t *testing.T) {
 			}
 			old := checkSeedDB
 			readSwapped := false
-			checkSeedDB = func(ctx context.Context, path string) error {
+			setKnob(t, &checkSeedDB, func(ctx context.Context, path string) error {
 				if !c.swapAfter {
 					swap()
 					// The check is handed the fetched file itself, not a
@@ -571,8 +545,7 @@ func TestSeededRestoreRefusesASwappedTempFile(t *testing.T) {
 					swap()
 				}
 				return err
-			}
-			defer func() { checkSeedDB = old }()
+			})
 			var spe *SeedPlacementError
 			_, err := b.Restore(context.Background(), rt)
 			if readSwapped {
@@ -721,12 +694,8 @@ func TestSeedPlacedWaitsForTheFirstUpload(t *testing.T) {
 // finishes the placement; a failure there never fails the wake, and the
 // wake after that asks again.
 func TestSeedPlacedIsFinishedOnTheNextWake(t *testing.T) {
-	old := hasOwnReplica
-	hasOwnReplica = func(context.Context, string, string, string) (bool, error) { return true, nil }
-	defer func() { hasOwnReplica = old }()
-	oldRestore := restoreReplica
-	restoreReplica = func(_ context.Context, dbPath, _, _, _ string) (bool, error) { return true, writeMinimalSQLite(dbPath) }
-	defer func() { restoreReplica = oldRestore }()
+	setKnob(t, &hasOwnReplica, func(context.Context, string, string, string) (bool, error) { return true, nil })
+	setKnob(t, &restoreReplica, func(_ context.Context, dbPath, _, _, _ string) (bool, error) { return true, writeMinimalSQLite(dbPath) })
 	b, rt := nestedBackend(t, &fakeControl{}, &fakeUnit{})
 	rt, objs, id := seededRoute(t, b, rt, seeds.StateReady) // the CAS was lost last wake
 	rt.Account, rt.App = "acct", "shop"
@@ -786,11 +755,9 @@ func TestSeededRestoreOfItsOwnReplicaWritesTheMarker(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			oldRestore := restoreReplica
-			restoreReplica = func(_ context.Context, dbPath, _, _, _ string) (bool, error) {
+			setKnob(t, &restoreReplica, func(_ context.Context, dbPath, _, _, _ string) (bool, error) {
 				return true, writeMinimalSQLite(dbPath)
-			}
-			defer func() { restoreReplica = oldRestore }()
+			})
 			os.MkdirAll(filepath.Dir(rt.DBPath), 0o700)
 			if c.warm {
 				if err := writeMinimalSQLite(rt.DBPath); err != nil {
@@ -852,15 +819,13 @@ func TestPlainRestoreNeverServesAnotherSeedsDatabase(t *testing.T) {
 			b, rt := nestedBackend(t, &fakeControl{}, &fakeUnit{})
 			rt, marker := c.seed(t, b, rt)
 			restored := 0
-			oldRestore := restoreReplica
-			restoreReplica = func(_ context.Context, dbPath, _, _, _ string) (bool, error) {
+			setKnob(t, &restoreReplica, func(_ context.Context, dbPath, _, _, _ string) (bool, error) {
 				restored++
 				if !c.replica {
 					return false, nil
 				}
 				return true, writeMinimalSQLite(dbPath)
-			}
-			defer func() { restoreReplica = oldRestore }()
+			})
 			if err := os.MkdirAll(filepath.Dir(rt.DBPath), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -913,9 +878,7 @@ func TestPlainRestoreNeverServesAnotherSeedsDatabase(t *testing.T) {
 func TestPlainWakeOverAMarkerOnlyLeftoverKeepsTheReplacementsData(t *testing.T) {
 	countOwnReplicaLists(t, false)
 	b, rt := nestedBackend(t, &fakeControl{}, &fakeUnit{})
-	oldRestore := restoreReplica
-	restoreReplica = func(context.Context, string, string, string, string) (bool, error) { return false, nil }
-	defer func() { restoreReplica = oldRestore }()
+	setKnob(t, &restoreReplica, func(context.Context, string, string, string, string) (bool, error) { return false, nil })
 	dir := filepath.Dir(rt.DBPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -951,12 +914,10 @@ func TestPlainWakeOverAMarkerOnlyLeftoverKeepsTheReplacementsData(t *testing.T) 
 // there, and nothing is created beside it.
 func TestPlainWakeFailsOnAnUnreadableMarkerAlone(t *testing.T) {
 	b, rt := nestedBackend(t, &fakeControl{}, &fakeUnit{})
-	oldRestore := restoreReplica
-	restoreReplica = func(context.Context, string, string, string, string) (bool, error) {
+	setKnob(t, &restoreReplica, func(context.Context, string, string, string, string) (bool, error) {
 		t.Fatal("restored beside an unreadable marker")
 		return false, nil
-	}
-	defer func() { restoreReplica = oldRestore }()
+	})
 	os.MkdirAll(filepath.Dir(rt.DBPath), 0o700)
 	a, _ := seeds.NewID()
 	marker := rt.DBPath + SeedMarkerSuffix

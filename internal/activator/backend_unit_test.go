@@ -84,7 +84,7 @@ func testUnitActivator(t *testing.T, idle time.Duration) (*Service, *fakeBackend
 	if err != nil {
 		t.Fatalf("open registry: %v", err)
 	}
-	a := New(Config{Bucket: "test-bucket", Idle: idle}, &SplitBackend{Exec: eb, Unit: ub}, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: idle}, &SplitBackend{Exec: eb, Unit: ub}, reg)
 	a.now = clk.now
 	return a, eb, sc, clk, reg
 }
@@ -203,7 +203,7 @@ func TestUnitTenantFailedHealthStopsUnit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open registry: %v", err)
 	}
-	a := New(Config{Bucket: "test-bucket", Idle: time.Minute}, &SplitBackend{Exec: &fakeBackend{}, Unit: ub}, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Minute}, &SplitBackend{Exec: &fakeBackend{}, Unit: ub}, reg)
 
 	if _, err := a.beginRequest(context.Background(), route); err == nil {
 		t.Fatal("wake succeeded despite the health gate failing")
@@ -379,7 +379,7 @@ func TestUnitTenantWakeServesHeldRequest(t *testing.T) {
 		srvMu.Lock()
 		srv = s
 		srvMu.Unlock()
-		go s.Serve(l)
+		goTracked(func() { s.Serve(l) })
 	}
 	sc.onStop = func() {
 		srvMu.Lock()
@@ -391,9 +391,7 @@ func TestUnitTenantWakeServesHeldRequest(t *testing.T) {
 		}
 	}
 
-	old := spawnHealthTimeout
-	spawnHealthTimeout = 5 * time.Second
-	t.Cleanup(func() { spawnHealthTimeout = old })
+	setKnob(t, &spawnHealthTimeout, 5*time.Second)
 
 	eb := &fakeBackend{}
 	ub := &UnitBackend{Systemctl: sc.run, OptDir: t.TempDir()} // nil WaitHealthy: the real prober
@@ -402,7 +400,7 @@ func TestUnitTenantWakeServesHeldRequest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open registry: %v", err)
 	}
-	a := New(Config{Bucket: "test-bucket", Idle: 10 * time.Second}, &SplitBackend{Exec: eb, Unit: ub}, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: 10 * time.Second}, &SplitBackend{Exec: eb, Unit: ub}, reg)
 	a.now = clk.now
 
 	route := registry.Route{Host: "kass.example.com", Kind: "instance", Addr: addr,

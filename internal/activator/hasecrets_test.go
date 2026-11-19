@@ -296,7 +296,7 @@ func TestLegacyLaunchPublishesNothing(t *testing.T) {
 // host's tick is left alone.
 func TestFillScheduledToken(t *testing.T) {
 	b, rt := haLaunchBackend(t, "shop.example.com")
-	a := New(Config{Bucket: b.Cfg.Bucket, Idle: time.Hour}, b, b.Registry)
+	a := newTrackedService(t, Config{Bucket: b.Cfg.Bucket, Idle: time.Hour}, b, b.Registry)
 	writeEnv(t, b, rt, "CARLOS_ADMIN_TOKEN=restored\n")
 	r := httptest.NewRequest(http.MethodPost, "http://shop.example.com/tick", nil)
 	r.Header.Set("Authorization", "Bearer ")
@@ -366,10 +366,10 @@ func TestFirstWakeCrashBeforePublishRemints(t *testing.T) {
 		}
 	})
 	dead := make(chan struct{})
-	go func() {
+	goTracked(func() {
 		defer close(dead)
 		_, _ = s.wakeForTest(context.Background())
-	}()
+	})
 	t.Cleanup(func() {
 		close(release)
 		select {

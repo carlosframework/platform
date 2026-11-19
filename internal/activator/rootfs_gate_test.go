@@ -687,9 +687,9 @@ func TestFirstWakeBudgetIsTheRowsBound(t *testing.T) {
 // answered.
 func TestRootfsPlannedFirstWakeGetsTheRootfsBudget(t *testing.T) {
 	shrinkHealthBounds(t, 300*time.Millisecond, 2*time.Second, 100*time.Millisecond)
-	ob, or, ow := firstWakeBudget, firstWakeKillReserve, wakeWaitBound
-	firstWakeBudget, firstWakeKillReserve, wakeWaitBound = 600*time.Millisecond, 300*time.Millisecond, 100*time.Millisecond
-	t.Cleanup(func() { firstWakeBudget, firstWakeKillReserve, wakeWaitBound = ob, or, ow })
+	setKnob(t, &firstWakeBudget, 600*time.Millisecond)
+	setKnob(t, &firstWakeKillReserve, 300*time.Millisecond)
+	setKnob(t, &wakeWaitBound, 100*time.Millisecond)
 	lb, ctl := newRootfsLaunch(t, &fakeSwapBackend{fakeBackend: &fakeBackend{}})
 	next, good := stagedRootfsIdentity(t, lb.eb, "v2"), stagedRootfsIdentity(t, lb.eb, "v3")
 	ctl.setServe(serveVersions(t, lb.eb, lb.rt, 900*time.Millisecond, "v2", "v3"))

@@ -365,7 +365,7 @@ func awakeHarnessRow(t *testing.T, h *rootfsCtlHarness) (*Service, *runHarnessBa
 	}
 	t.Cleanup(func() { reg.Close() })
 	hb := &runHarnessBackend{harnessBackend: &harnessBackend{SplitBackend: productionBackend(t, h.eb)}, rep: &heldRep{}}
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, hb, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, hb, reg)
 	clk := &fakeClock{t: time.Unix(1_700_000_000, 0)}
 	a.now = clk.now
 	a.gens = true
@@ -397,9 +397,7 @@ func TestRootfsRunPollsAndStopsTheRootfsUnit(t *testing.T) {
 	if !harnessStartsImages() {
 		t.Skipf("the harness's root starts a rootfs image only on linux-arm64, and this box is %s", release.BoxPlatform())
 	}
-	old := roleEmptyBound
-	roleEmptyBound = 300 * time.Millisecond
-	t.Cleanup(func() { roleEmptyBound = old })
+	setKnob(t, &roleEmptyBound, 300*time.Millisecond)
 	h := newRootfsCtlHarness(t)
 	h.runProbes()
 	h.eb.ObservePoll = 20 * time.Millisecond
@@ -428,10 +426,10 @@ func TestRootfsRunPollsAndStopsTheRootfsUnit(t *testing.T) {
 		err error
 	}
 	pollDone := make(chan polled, 1)
-	go func() {
+	goTracked(func() {
 		st, err := run.Poll(context.Background())
 		pollDone <- polled{st, err}
-	}()
+	})
 	select {
 	case p := <-pollDone:
 		t.Fatalf("Poll answered %+v (%v) while the rootfs cmd unit runs; the binary unit would read as gone", p.st, p.err)

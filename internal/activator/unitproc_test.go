@@ -660,9 +660,7 @@ func TestSeedUnitFailureStopsBeforeCleanupAndKeepsTheDBWhenProcessesRemain(t *te
 	if roleEmptyBound != actStopTimeout {
 		t.Fatalf("roleEmptyBound = %v, want actStopTimeout (%v) outside a test", roleEmptyBound, actStopTimeout)
 	}
-	old := roleEmptyBound
-	roleEmptyBound = 300 * time.Millisecond
-	t.Cleanup(func() { roleEmptyBound = old })
+	setKnob(t, &roleEmptyBound, 300*time.Millisecond)
 	ctl := &fakeControl{seed: instancectl.SeedResponse{InvocationID: "s1", Result: "exit-code", Status: "3", Code: "exited"}}
 	unit := &fakeUnit{}
 	b, rt := nestedBackend(t, ctl, unit)

@@ -67,9 +67,8 @@ func needRootfsStart(t *testing.T) {
 // a test that settles a cmd unit. Not parallel: both are package vars.
 func shrinkCmdBounds(t *testing.T) {
 	t.Helper()
-	oldEmpty, oldGrace := roleEmptyBound, cmdAcceptGrace
-	roleEmptyBound, cmdAcceptGrace = 200*time.Millisecond, 50*time.Millisecond
-	t.Cleanup(func() { roleEmptyBound, cmdAcceptGrace = oldEmpty, oldGrace })
+	setKnob(t, &roleEmptyBound, 200*time.Millisecond)
+	setKnob(t, &cmdAcceptGrace, 50*time.Millisecond)
 }
 
 // settleAtEnd stops and proves u gone when the test ends.
@@ -181,10 +180,10 @@ func TestReleasePollsTheRootfsCmdUnit(t *testing.T) {
 		err error
 	}
 	done := make(chan answer, 1)
-	go func() {
+	goTracked(func() {
 		st, err := u.Poll(context.Background())
 		done <- answer{st, err}
-	}()
+	})
 	// A poll of the binary unit would answer CmdGone at once: the running
 	// rootfs unit keeps root's long poll open.
 	select {

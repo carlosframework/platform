@@ -22,9 +22,7 @@ import (
 // asForwarded makes every request in the test a verified hop.
 func asForwarded(t *testing.T) {
 	t.Helper()
-	old := forwardedHop
-	forwardedHop = func(*http.Request) bool { return true }
-	t.Cleanup(func() { forwardedHop = old })
+	setKnob(t, &forwardedHop, func(*http.Request) bool { return true })
 }
 
 // lockGets counts the GETs of rt's lock.json.
@@ -138,12 +136,11 @@ func TestForwardTargetSingleFlight(t *testing.T) {
 	gate := make(chan struct{})
 	var reads atomic.Int32
 	old := readHolderLock
-	readHolderLock = func(ctx context.Context, bucket, prefix, region string) (hafresh.View, error) {
+	setKnob(t, &readHolderLock, func(ctx context.Context, bucket, prefix, region string) (hafresh.View, error) {
 		reads.Add(1)
 		<-gate
 		return old(ctx, bucket, prefix, region)
-	}
-	t.Cleanup(func() { readHolderLock = old })
+	})
 	got := s.concurrently(20)
 	waitFor(t, "the first read", func() bool { return reads.Load() == 1 })
 	time.Sleep(50 * time.Millisecond) // the other 19 queue on it
@@ -284,9 +281,7 @@ func refusal(t *testing.T, ha bool, setup func(*Service, *fakeBackend)) *httptes
 
 func TestHoppedOtherRefusalsSayNone(t *testing.T) {
 	asForwarded(t)
-	old := wakeWaitBound
-	wakeWaitBound = 100 * time.Millisecond
-	t.Cleanup(func() { wakeWaitBound = old })
+	setKnob(t, &wakeWaitBound, 100*time.Millisecond)
 	cases := []struct {
 		name  string
 		retry string
@@ -366,11 +361,10 @@ func TestScheduledTickNeverForwards(t *testing.T) {
 	s := haHeldByB(t)
 	var reads atomic.Int32
 	old := readHolderLock
-	readHolderLock = func(ctx context.Context, bucket, prefix, region string) (hafresh.View, error) {
+	setKnob(t, &readHolderLock, func(ctx context.Context, bucket, prefix, region string) (hafresh.View, error) {
 		reads.Add(1)
 		return old(ctx, bucket, prefix, region)
-	}
-	t.Cleanup(func() { readHolderLock = old })
+	})
 	rec := httptest.NewRecorder()
 	s.a.ServeScheduled(rec, httptest.NewRequest("POST", "http://shop.example.com/", nil), s.rt, mustNotProxy(t))
 	if rec.Code != 503 || rec.Header().Get("Retry-After") == "" || rec.Header().Get("Retry-After") == "1" ||
@@ -393,7 +387,7 @@ func TestScheduledTickNeverForwards(t *testing.T) {
 // unit-backed row, which cannot be born HA here, reads nothing.
 func TestForwardTargetThroughSplitBackend(t *testing.T) {
 	s := haHeldByB(t)
-	a := New(Config{Bucket: s.b.Cfg.Bucket, Idle: time.Hour}, &SplitBackend{Exec: s.b, Unit: &UnitBackend{}}, s.b.Registry)
+	a := newTrackedService(t, Config{Bucket: s.b.Cfg.Bucket, Idle: time.Hour}, &SplitBackend{Exec: s.b, Unit: &UnitBackend{}}, s.b.Registry)
 	d := a.ForwardTarget(context.Background(), s.rt, nil)
 	if d.Ref != "b" {
 		t.Fatalf("ForwardTarget through the split backend = %+v, want b", d)
@@ -482,7 +476,7 @@ func TestForwardTargetStalledReadIsBounded(t *testing.T) {
 	start := time.Now()
 	got := make(chan string, 10)
 	for range cap(got) {
-		go func() { got <- s.a.ForwardTarget(context.Background(), s.rt, nil).Ref }()
+		goTracked(func() { got <- s.a.ForwardTarget(context.Background(), s.rt, nil).Ref })
 	}
 	bound := time.After(holderReadTimeout + 2*time.Second)
 	for range cap(got) {

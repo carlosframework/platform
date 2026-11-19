@@ -605,9 +605,7 @@ func TestTTYUnitPollsAndStopsItsOwnRole(t *testing.T) {
 }
 
 func TestTTYUnitStopAndSettleClosesTheMaster(t *testing.T) {
-	old := roleEmptyBound
-	roleEmptyBound = 100 * time.Millisecond
-	t.Cleanup(func() { roleEmptyBound = old })
+	setKnob(t, &roleEmptyBound, 100*time.Millisecond)
 	b, rt, _, unit, u := startBinaryTTY(t)
 	term := u.Terminal()
 	sock := b.logSocketNamed(rt.Host, TTYSocketName)

@@ -295,15 +295,24 @@ anything.
   anything. Imported-only and required-only findings are printed, not
   fatal. It needs `vuln.go.dev` and the module proxy; `.amadan/README.md`
   has the details.
-- `70-race` runs `make race`: `internal/edge`, `internal/rootaws`,
-  `internal/systemd` and `internal/host`'s tests named for a loop or a
+- `70-race` runs `make race`: `internal/edge`, `internal/activator`,
+  `internal/rootaws`, `internal/systemd` and `internal/host`'s tests named for a loop or a
   lease, under `-race`, sharded by `.amadan/test-gate.sh` (`GATE_RACE=1`,
   `RACE_SPLIT`, `RACE_ONLY`, `RACE_SKIP`). It needs cgo and a C compiler. A test
   in edge, activator or host that reads the standard log uses its
   package's `captureLog` (a locked buffer; host also has
   `captureLogBuffer`), never a plain `bytes.Buffer`, and a goroutine a
-  test starts ends before the test does. `internal/activator` and
-  `internal/lease` are out for now (`.amadan/README.md` says why).
+  test starts ends before the test does. An activator test changes a
+  package-level setting only with `setKnob` and builds its Service with
+  `newTrackedService`, so the restore waits for the test's wakes. A
+  subtest may not change one while a Service it does not own runs (its
+  parent's, or one it built first): `setKnob` fails it, and the setting
+  goes in the parent, before the parent builds anything. Test code such
+  a test can reach starts goroutines with `goTracked` (timers with
+  `afterTracked`), never `go`, `time.AfterFunc` or a `Go` method, so the
+  restore waits for them too;
+  `TestKnobTestsStartNoUntrackedGoroutine` enforces it.
+  `internal/lease` is out for now (`.amadan/README.md` says why).
 - `80-gitleaks` runs `make gitleaks` (v8.30.1, pinned) over the tracked
   files through `scripts/gitleaks-gate`, which first proves that planted
   keys are still reported. A real finding is removed, and rotated if it

@@ -106,7 +106,7 @@ func replicaReleaseRig(t *testing.T) (*releaseRig, *replicaReleaseStore) {
 }
 func prepareReplica(r *releaseRig, id string) <-chan error {
 	ch := make(chan error, 1)
-	go func() { ch <- r.a.PrepareStatelessRelease(context.Background(), r.rt, r.id, id) }()
+	goTracked(func() { ch <- r.a.PrepareStatelessRelease(context.Background(), r.rt, r.id, id) })
 	return ch
 }
 func replicaResult(t *testing.T, ch <-chan error) error {

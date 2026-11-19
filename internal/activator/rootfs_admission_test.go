@@ -76,7 +76,7 @@ func harnessService(t *testing.T, h *rootfsCtlHarness) (*Service, *harnessBacken
 	}
 	t.Cleanup(func() { reg.Close() })
 	hb := &harnessBackend{SplitBackend: productionBackend(t, h.eb)}
-	a := New(Config{Bucket: "test-bucket", Idle: 400 * time.Millisecond}, hb, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: 400 * time.Millisecond}, hb, reg)
 	clk := &fakeClock{t: time.Unix(1_700_000_000, 0)}
 	a.now = clk.now
 	a.gens = true

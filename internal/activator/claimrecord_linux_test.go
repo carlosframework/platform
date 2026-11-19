@@ -311,7 +311,7 @@ func claimedSidecarRestart(t *testing.T, pinned bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := New(Config{Idle: time.Hour, HostWrites: hostwrite.Config{Enabled: true}, Claims: &ClaimRuntime{Box: "box", Bucket: "data",
+	a := newTrackedService(t, Config{Idle: time.Hour, HostWrites: hostwrite.Config{Enabled: true}, Claims: &ClaimRuntime{Box: "box", Bucket: "data",
 		Read: func(context.Context, string) (hostclaim.Observed, error) {
 			mu.Lock()
 			defer mu.Unlock()

@@ -192,7 +192,7 @@ func haService(t *testing.T, host string) *haSvc {
 			h.mu.Unlock()
 		}
 	})
-	s.a = New(Config{Bucket: b.Cfg.Bucket, Idle: time.Hour}, b, b.Registry)
+	s.a = newTrackedService(t, Config{Bucket: b.Cfg.Bucket, Idle: time.Hour}, b, b.Registry)
 	t.Cleanup(s.abandon)
 	return s
 }
@@ -314,7 +314,7 @@ func (s *haSvc) peer(t *testing.T) *haSvc {
 	t.Cleanup(func() { haFixtures.Delete(b) })
 	s2 := &haSvc{t: t, b: b, rt: s.rt, fx: s.fx, ctl: s.ctl, unit: s.unit, owedDir: s.owedDir}
 	s2.wire(b)
-	s2.a = New(Config{Bucket: b.Cfg.Bucket, Idle: time.Hour}, b, b.Registry)
+	s2.a = newTrackedService(t, Config{Bucket: b.Cfg.Bucket, Idle: time.Hour}, b, b.Registry)
 	t.Cleanup(s2.abandon)
 	return s2
 }
@@ -477,7 +477,7 @@ func TestNoWriteAfterMarker(t *testing.T) {
 	stop := make(chan struct{})
 	var writer sync.WaitGroup
 	writer.Add(1)
-	go func() { // keepWriting: the trio, an app file and the database
+	goTracked(func() { // keepWriting: the trio, an app file and the database
 		defer writer.Done()
 		db, _ := sql.Open("sqlite", s.b.pathsFor(s.rt).dbPath)
 		defer db.Close()
@@ -491,7 +491,7 @@ func TestNoWriteAfterMarker(t *testing.T) {
 			_ = os.WriteFile(filepath.Join(dir, "a.txt"), []byte(time.Now().String()), 0o600)
 			_, _ = db.Exec("insert into t values (?)", i)
 		}
-	}()
+	})
 	time.Sleep(1500 * time.Millisecond) // the publisher's platform pass has run
 	s.unit.set(func(u *haUnit) { u.active, u.unitPop, u.slicePop = "inactive", false, false })
 	if err := s.a.releaseHAClean(context.Background(), e); err != nil {
@@ -763,9 +763,7 @@ func TestSweepRetriesOwedMarkers(t *testing.T) {
 	s := haService(t, "shop.example.com")
 	var calls atomic.Int32
 	release := make(chan struct{})
-	prev := retryPendingMarkers
-	retryPendingMarkers = func(context.Context) error { calls.Add(1); <-release; return nil }
-	t.Cleanup(func() { retryPendingMarkers = prev })
+	setKnob(t, &retryPendingMarkers, func(context.Context) error { calls.Add(1); <-release; return nil })
 	s.a.sweepOnce()
 	s.a.sweepOnce() // the first is still running: no second pass
 	waitFor(t, "the retry", func() bool { return calls.Load() == 1 })

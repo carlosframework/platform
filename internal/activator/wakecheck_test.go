@@ -28,9 +28,7 @@ func heldOn(v string) func(string) HeldWake {
 // bound its waiters have).
 func shrinkWakeWait(t *testing.T, d time.Duration) {
 	t.Helper()
-	old := wakeWaitBound
-	wakeWaitBound = d
-	t.Cleanup(func() { wakeWaitBound = old })
+	setKnob(t, &wakeWaitBound, d)
 }
 
 // shrinkHeldPoll sets how often a held wake polls while it waits, for one
@@ -38,9 +36,7 @@ func shrinkWakeWait(t *testing.T, d time.Duration) {
 // waits for a re-ask waits heldReask*d.
 func shrinkHeldPoll(t *testing.T, d time.Duration) {
 	t.Helper()
-	old := heldPoll
-	heldPoll = d
-	t.Cleanup(func() { heldPoll = old })
+	setKnob(t, &heldPoll, d)
 }
 
 // asks records RequestStage calls as host@build.
@@ -548,7 +544,7 @@ func TestAHeldUnitRowRefusesALinkThatMovedAfterTheWait(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, split, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, split, reg)
 	ur := identityRoute(t, "u.example.com")
 	ur.Backing = registry.BackingUnit
 	routes := &countingRoutes{rt: ur}

@@ -453,9 +453,7 @@ func TestRootfsWorkerIdentity(t *testing.T) {
 
 // Not parallel: it shrinks roleEmptyBound.
 func TestRootfsWorkerStopAnswers(t *testing.T) {
-	old := roleEmptyBound
-	roleEmptyBound = 150 * time.Millisecond
-	t.Cleanup(func() { roleEmptyBound = old })
+	setKnob(t, &roleEmptyBound, 150*time.Millisecond)
 	b, ctl, rt, units := newWorkerBackend(t)
 	unit := instancectl.WorkerUnitName(rt.Host, "jobs")
 	units.stopEmpties = false
@@ -503,10 +501,10 @@ func TestRootfsWorkerStopAnswers(t *testing.T) {
 	n := asks()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	go func() {
+	goTracked(func() {
 		time.Sleep(3 * b.ObservePoll)
 		units.set(unit, "inactive", "inv1", false)
-	}()
+	})
 	if err := b.RootfsWorkerGone(ctx, rt, "jobs"); err != nil {
 		t.Errorf("RootfsWorkerGone on a cancelled context = %v, want the stop and the proof to run anyway", err)
 	}

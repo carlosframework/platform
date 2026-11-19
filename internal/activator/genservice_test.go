@@ -61,7 +61,7 @@ func genActivator(t *testing.T, on bool) (*Service, *genFakeBackend) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return New(Config{Bucket: "test-bucket", Idle: time.Hour}, gb, reg), gb
+	return newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, gb, reg), gb
 }
 
 // genTestRoute is testRoute with its canonical socket in the test's own

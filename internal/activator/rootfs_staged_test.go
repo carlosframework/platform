@@ -212,7 +212,7 @@ func rootfsPlanned(t *testing.T, b Backend, plan WakePlan, runtime string) (*Ser
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, b, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, b, reg)
 	a.gens = true
 	armRootfsForTest(a)
 	evs := &genLog{}
@@ -227,9 +227,9 @@ func rootfsPlanned(t *testing.T, b Backend, plan WakePlan, runtime string) (*Ser
 
 func shrinkHealthBounds(t *testing.T, binary, rootfs, floor time.Duration) {
 	t.Helper()
-	b, r, f := spawnHealthTimeout, rootfsHealthTimeout, firstWakeMinVerdict
-	spawnHealthTimeout, rootfsHealthTimeout, firstWakeMinVerdict = binary, rootfs, floor
-	t.Cleanup(func() { spawnHealthTimeout, rootfsHealthTimeout, firstWakeMinVerdict = b, r, f })
+	setKnob(t, &spawnHealthTimeout, binary)
+	setKnob(t, &rootfsHealthTimeout, rootfs)
+	setKnob(t, &firstWakeMinVerdict, floor)
 }
 
 // noBinaryStart fails t if root was asked for any binary unit's start.

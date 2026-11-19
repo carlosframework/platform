@@ -16,7 +16,7 @@ import (
 func TestPoolGateCannotFallBackLocal(t *testing.T) {
 	for _, kind := range []string{"forward", "static", "unit", "non-hibernating", "tunnel"} {
 		t.Run(kind, func(t *testing.T) {
-			a := New(Config{}, poolDeniedBackend{}, nil)
+			a := newTrackedService(t, Config{}, poolDeniedBackend{}, nil)
 			rt := registry.Route{Host: "pass.example.com", Kind: kind, Pool: ""}
 			if kind == "unit" || kind == "non-hibernating" || kind == "tunnel" {
 				rt.Kind = "instance"
@@ -97,7 +97,7 @@ type poolDeniedBackend struct{ Backend }
 func (poolDeniedBackend) poolEligible(registry.Route) bool { return false }
 
 func TestPoolGateIndependentAdmissions(t *testing.T) {
-	a := New(Config{}, poolDeniedBackend{}, nil)
+	a := newTrackedService(t, Config{}, poolDeniedBackend{}, nil)
 	rt := registry.Route{Host: "known.example.com", HA: true, Pool: "ha"}
 	if d := a.ForwardTarget(t.Context(), rt, nil); !d.Unavailable {
 		t.Fatalf("no reader: %+v", d)
@@ -134,15 +134,15 @@ func TestPoolGateIndependentAdmissions(t *testing.T) {
 		}
 		delete(s.a.entries, s.rt.Host) // synthetic entries own no process or lease
 	}
-	t.Run("placement generation lost", func(t *testing.T) {
-		s := haService(t, "shop.example.com")
-		s.rt.HA = true
-		s.b.ServedPools = func() edgesfile.PoolEvidence { return edgesfile.PoolEvidence(`[]`) }
-		d := s.a.ForwardTarget(t.Context(), s.rt, func() boxchoice.WakeSnapshot { s.a.holders.drop(s.rt.Host); return placementSnapshot(time.Now()) })
-		if !d.Unavailable {
-			t.Fatalf("lost observation fell through: %+v", d)
-		}
-	})
+	// A placement generation lost. Not a subtest: haService changes a package
+	// setting, which a subtest may not do while this test's Services run.
+	s := haService(t, "shop.example.com")
+	s.rt.HA = true
+	s.b.ServedPools = func() edgesfile.PoolEvidence { return edgesfile.PoolEvidence(`[]`) }
+	d := s.a.ForwardTarget(t.Context(), s.rt, func() boxchoice.WakeSnapshot { s.a.holders.drop(s.rt.Host); return placementSnapshot(time.Now()) })
+	if !d.Unavailable {
+		t.Fatalf("placement generation lost: the lost observation fell through: %+v", d)
+	}
 }
 
 func TestPoolGateExpiredOwnerNeedsEligibleReceiver(t *testing.T) {

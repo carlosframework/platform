@@ -896,7 +896,7 @@ func testActivator(t *testing.T, idle time.Duration) (*Service, *fakeBackend, *f
 	if err != nil {
 		t.Fatalf("open registry: %v", err)
 	}
-	a := New(Config{Bucket: "test-bucket", Idle: idle}, b, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: idle}, b, reg)
 	a.now = clk.now
 	return a, b, clk, reg
 }
@@ -2008,9 +2008,7 @@ func TestActivatorRequestDuringStopRewakes(t *testing.T) {
 // (503 at the edge) rather than piling connections up behind it.
 func TestActivatorWakeTimeout(t *testing.T) {
 	a, b, _, _ := testActivator(t, time.Minute)
-	old := wakeWaitBound
-	wakeWaitBound = 100 * time.Millisecond
-	t.Cleanup(func() { wakeWaitBound = old })
+	setKnob(t, &wakeWaitBound, 100*time.Millisecond)
 
 	gate := make(chan struct{})
 	b.startGate = gate
@@ -2834,7 +2832,7 @@ func TestActivatorDueSurvivesRestart(t *testing.T) {
 
 	// "Restart": a fresh activator, same registry.
 	b2 := &fakeBackend{}
-	a2 := New(Config{Bucket: "test-bucket", Idle: 10 * time.Second}, b2, reg)
+	a2 := newTrackedService(t, Config{Bucket: "test-bucket", Idle: 10 * time.Second}, b2, reg)
 	a2.now = clk.now
 
 	clk.advance(25 * time.Second) // past the due time
@@ -3696,12 +3694,10 @@ func noteReadyAsChild(t *testing.T, a *Service, b *fakeBackend, host, version st
 // not only once the entry is awake.
 func TestWorkerTokenIsLiveDuringTheSettleWindow(t *testing.T) {
 	a, b, _, _ := testActivator(t, time.Hour)
-	old := sidecarSettle
-	sidecarSettle = 5 * time.Second
-	defer func() { sidecarSettle = old }()
+	setKnob(t, &sidecarSettle, 5*time.Second)
 
 	done := make(chan error, 1)
-	go func() { done <- a.WakeWorker(testWorkerRoute("bot.x.internal")) }()
+	goTracked(func() { done <- a.WakeWorker(testWorkerRoute("bot.x.internal")) })
 	waitFor(t, "the waking entry to appear", func() bool { return a.Owns("bot.x.internal") })
 	waitFor(t, "the child to be spawned", func() bool { return b.workerStarts() == 1 })
 
@@ -3749,9 +3745,7 @@ func TestWorkerExitInSettleWindowFailsWakeAndReleasesLease(t *testing.T) {
 // A child that survives the window is up — no probe, no readiness call needed.
 func TestWorkerSurvivingSettleWindowIsAwake(t *testing.T) {
 	a, _, _, _ := testActivator(t, time.Hour)
-	old := sidecarSettle
-	sidecarSettle = 60 * time.Millisecond
-	defer func() { sidecarSettle = old }()
+	setKnob(t, &sidecarSettle, 60*time.Millisecond)
 
 	start := time.Now()
 	if err := a.WakeWorker(testWorkerRoute("bot.x.internal")); err != nil {
@@ -3769,13 +3763,11 @@ func TestWorkerSurvivingSettleWindowIsAwake(t *testing.T) {
 // not pay ten seconds of dead time on every wake.
 func TestWorkerReadyEndsSettleWindowEarly(t *testing.T) {
 	a, b, _, _ := testActivator(t, time.Hour)
-	old := sidecarSettle
-	sidecarSettle = 5 * time.Second
-	defer func() { sidecarSettle = old }()
+	setKnob(t, &sidecarSettle, 5*time.Second)
 
 	done := make(chan error, 1)
 	start := time.Now()
-	go func() { done <- a.WakeWorker(testWorkerRoute("bot.x.internal")) }()
+	goTracked(func() { done <- a.WakeWorker(testWorkerRoute("bot.x.internal")) })
 
 	waitFor(t, "the waking entry to appear", func() bool { return a.Owns("bot.x.internal") })
 	// The entry appears before the wake has minted the token and spawned the
@@ -4610,9 +4602,7 @@ func TestSleepWorkerIgnoresAnAlwaysOnWorker(t *testing.T) {
 // process down with it.
 func TestWorkerTokenMintFailureFailsWakeAndReleasesLease(t *testing.T) {
 	a, b, _, _ := testActivator(t, time.Hour)
-	old := randRead
-	randRead = func([]byte) (int, error) { return 0, errors.New("entropy pool exhausted") }
-	defer func() { randRead = old }()
+	setKnob(t, &randRead, func([]byte) (int, error) { return 0, errors.New("entropy pool exhausted") })
 
 	err := a.WakeWorker(testWorkerRoute("bot.x.internal"))
 	if err == nil {
@@ -5911,9 +5901,7 @@ func TestExecBackendRestoreErrorIsNotFresh(t *testing.T) {
 // swapRestoreReplica points the replica-restore seam at a stub for one test.
 func swapRestoreReplica(t *testing.T, fn func(ctx context.Context, dbPath, bucket, prefix, region string) (bool, error)) {
 	t.Helper()
-	prev := restoreReplica
-	restoreReplica = fn
-	t.Cleanup(func() { restoreReplica = prev })
+	setKnob(t, &restoreReplica, fn)
 }
 
 // The seed contract, end to end through a real exec: the app's declared argv
@@ -6060,9 +6048,8 @@ func TestExecBackendSeedIsTimeBounded(t *testing.T) {
 	host := "hangs.example.com"
 	stageSeedScript(t, b, host, "v1", "sleep 30\n")
 
-	prevTimeout, prevGrace := seedTimeout, seedDrainGrace
-	seedTimeout, seedDrainGrace = 200*time.Millisecond, 200*time.Millisecond
-	t.Cleanup(func() { seedTimeout, seedDrainGrace = prevTimeout, prevGrace })
+	setKnob(t, &seedTimeout, 200*time.Millisecond)
+	setKnob(t, &seedDrainGrace, 200*time.Millisecond)
 
 	start := time.Now()
 	err := b.Seed(context.Background(), registry.Route{Host: host, Kind: "instance", Seed: `["seed"]`})
@@ -6144,9 +6131,8 @@ func TestExecBackendSeedSucceedsDespiteLingeringChild(t *testing.T) {
 	// sleeper inherits stderr and holds the pipe open past the drain grace.
 	stageSeedScript(t, b, host, "v1", "printf seeded > \"$3\"\nsleep 5 &\nexit 0\n")
 
-	prevTimeout, prevGrace := seedTimeout, seedDrainGrace
-	seedTimeout, seedDrainGrace = 10*time.Second, 200*time.Millisecond
-	t.Cleanup(func() { seedTimeout, seedDrainGrace = prevTimeout, prevGrace })
+	setKnob(t, &seedTimeout, 10*time.Second)
+	setKnob(t, &seedDrainGrace, 200*time.Millisecond)
 
 	if err := b.Seed(context.Background(), registry.Route{Host: host, Kind: "instance", Seed: `["seed"]`}); err != nil {
 		t.Fatalf("Seed = %v, want nil — the seed exited 0; a leaked output pipe is not a failed seed", err)
@@ -6480,9 +6466,7 @@ func TestExecBackendFailedWakeDoesNotNormalizeSocketMode(t *testing.T) {
 	stageServingLive(t, b, host)
 	t.Setenv("ACTIVATOR_FAKE_APP_UNHEALTHY", "1")
 
-	old := spawnHealthTimeout
-	spawnHealthTimeout = 500 * time.Millisecond
-	defer func() { spawnHealthTimeout = old }()
+	setKnob(t, &spawnHealthTimeout, 500*time.Millisecond)
 
 	rt := registry.Route{Host: host, Kind: "instance", Socket: tmpSock(t)}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -6905,9 +6889,7 @@ func TestDoWakeRefreshesTheRouteFromTheRegistry(t *testing.T) {
 // compares entry identity (the *actEntry captured at launch) rather than a
 // counter, and the fresh wake below still gets its own sidecar.
 func TestAStopKeepsTheLeaseUntilAnInFlightSidecarStartReturns(t *testing.T) {
-	prev := sidecarStartJoinWait
-	sidecarStartJoinWait = 50 * time.Millisecond
-	t.Cleanup(func() { sidecarStartJoinWait = prev })
+	setKnob(t, &sidecarStartJoinWait, 50*time.Millisecond)
 	a, b, _, _ := testActivator(t, time.Hour)
 	h := &hostEmptyFake{fakeBackend: b}
 	a.backend = h
@@ -7002,7 +6984,7 @@ func TestDoWakeRecordsSeedPlacementAfterReplication(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, b, reg)
+		a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, b, reg)
 		rt := testRoute("shop.example.com")
 		rt.SeedSource = seeds.RowSeed{ID: "sd_aaaaaaaaaaaaaaaaaaaaaaaaaa", Kind: seeds.KindReplica, State: seeds.StateReady}.Encode()
 		if err := reg.Upsert(rt); err != nil {

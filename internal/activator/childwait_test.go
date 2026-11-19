@@ -107,7 +107,7 @@ func recordedCtx(within time.Duration, paths ...string) (context.Context, contex
 // for when it sat out the timeout.
 func ctxUntil(within time.Duration, done func() bool) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithTimeout(context.Background(), within)
-	go func() {
+	goTracked(func() {
 		t := time.NewTicker(5 * time.Millisecond)
 		defer t.Stop()
 		for {
@@ -121,7 +121,7 @@ func ctxUntil(within time.Duration, done func() bool) (context.Context, context.
 				return
 			}
 		}
-	}()
+	})
 	return ctx, cancel
 }
 

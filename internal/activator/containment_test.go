@@ -641,9 +641,7 @@ func TestASeedWhoseObligationCannotBeWrittenRunsNothing(t *testing.T) {
 	b, _ := delegatedBackend(t, host)
 	runs := filepath.Join(t.TempDir(), "runs")
 	stageSeedScript(t, b, host, "v1", fmt.Sprintf("echo run >> %q\nprintf half > \"$3\"\nexit 0\n", runs))
-	orig := writeSeedObligationFile
-	t.Cleanup(func() { writeSeedObligationFile = orig })
-	writeSeedObligationFile = func(string, []byte, os.FileMode) error { return syscall.ENOSPC }
+	setKnob(t, &writeSeedObligationFile, func(string, []byte, os.FileMode) error { return syscall.ENOSPC })
 
 	err := b.Seed(context.Background(), registry.Route{Host: host, Kind: "instance", Seed: `["seed"]`})
 	if err == nil || errors.Is(err, ErrSeedUnproven) || !errors.Is(err, syscall.ENOSPC) {

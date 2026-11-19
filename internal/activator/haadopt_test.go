@@ -413,7 +413,7 @@ func TestHAAdoptRestartPhases(t *testing.T) {
 			defer reg.Close()
 			s.b.Registry = reg
 			sameBoxReady(s.b)
-			fresh := New(s.a.cfg, s.b, reg)
+			fresh := newTrackedService(t, s.a.cfg, s.b, reg)
 			fresh.DutyStore = reg
 			got, err := fresh.AdoptHost(ctx, s.rt, req)
 			if err != nil || (got != Adopted && got != AlreadyAdopted) {
@@ -501,7 +501,7 @@ func TestHAAdoptSequentialDepartures(t *testing.T) {
 				t.Fatal(err)
 			}
 			s.b.Registry = reg
-			s.a = New(s.a.cfg, s.b, reg)
+			s.a = newTrackedService(t, s.a.cfg, s.b, reg)
 			s.a.DutyStore = reg
 			req.Observed, err = lease.ReadLock(ctx, s.b.Cfg.Bucket, s.b.Cfg.hibernatePrefix(s.rt.Host), s.b.Cfg.Region)
 			if err != nil {
@@ -526,7 +526,7 @@ func TestHAAdoptSequentialDepartures(t *testing.T) {
 		return false, nil
 	}
 	s.a.now = func() time.Time { return time.Now().Add(48 * time.Hour) }
-	fresh := New(s.a.cfg, s.b, s.b.Registry)
+	fresh := newTrackedService(t, s.a.cfg, s.b, s.b.Registry)
 	fresh.DutyStore = s.b.Registry
 	fresh.now = s.a.now
 	s.a = fresh
@@ -807,7 +807,7 @@ func TestHAAdoptRestartAcquiringDepartedLock(t *testing.T) {
 	}
 	defer reg.Close()
 	s.b.Registry = reg
-	fresh := New(s.a.cfg, s.b, reg)
+	fresh := newTrackedService(t, s.a.cfg, s.b, reg)
 	fresh.DutyStore = reg
 	if got, err := fresh.AdoptHost(context.Background(), s.rt, req); err != nil || got != Adopted {
 		t.Fatalf("restart %v %v", got, err)

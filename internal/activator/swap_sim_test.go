@@ -65,9 +65,8 @@ func TestSwapInvariants(t *testing.T) {
 		}
 		first, last = n, n+1
 	}
-	oldSettle, oldJoin := swapSettle, opJoinBound
-	swapSettle, opJoinBound = 2*time.Millisecond, 3*time.Second
-	t.Cleanup(func() { swapSettle, opJoinBound = oldSettle, oldJoin })
+	setKnob(t, &swapSettle, 2*time.Millisecond)
+	setKnob(t, &opJoinBound, 3*time.Second)
 	// The Service's own log lines go into the seed's event log, so a failure
 	// prints them in order with the model's events, and a passing sweep
 	// prints nothing.
@@ -93,7 +92,7 @@ func TestSwapInvariants(t *testing.T) {
 		t.Logf("seeds %d..%d: seed settings and Swap results (mode/outcome: reason, normalized):\n%s", first, last-1, strings.Join(lines, "\n"))
 	})
 	for seed := first; seed < last; seed++ {
-		violations, events, outcomes := simulateSwapOnce(seed, staged, sockDir, sink)
+		violations, events, outcomes := simulateSwapOnce(t, seed, staged, sockDir, sink)
 		for k, n := range outcomes {
 			tally[k] += n
 		}
@@ -619,7 +618,7 @@ func (p *simProc) exitLater() {
 		return
 	}
 	d := time.Duration(1+p.w.intn(15)) * time.Millisecond
-	time.AfterFunc(d, func() { p.die("late exit") })
+	afterTracked(d, func() { p.die("late exit") })
 }
 
 func (p *simProc) Exited() bool {
@@ -955,7 +954,7 @@ func onOff(b bool) string {
 	return "off"
 }
 
-func simulateSwapOnce(seed int, staged map[string]simArtifact, sockDir string, sink *simLogSink) ([]string, []string, map[string]int) {
+func simulateSwapOnce(t testing.TB, seed int, staged map[string]simArtifact, sockDir string, sink *simLogSink) ([]string, []string, map[string]int) {
 	hosts := []string{"one.sim.example.com", "two.sim.example.com"}
 	w := &simWorld{rng: rand.New(rand.NewSource(int64(seed))), running: map[string]map[*simProc]bool{},
 		live: map[string]string{}, staged: map[string]string{}, seen: map[string]bool{}, outcomes: map[string]int{},
@@ -979,7 +978,7 @@ func simulateSwapOnce(seed int, staged map[string]simArtifact, sockDir string, s
 	}
 	sb := &simBackend{w: w, dir: sockDir, reps: map[string]*simRep{}, wakes: map[string]int{}}
 	clk := &fakeClock{t: time.Unix(1_700_000_000, 0)}
-	a := New(Config{Bucket: "sim", Idle: time.Hour}, sb, simDue{})
+	a := newTrackedService(t, Config{Bucket: "sim", Idle: time.Hour}, sb, simDue{})
 	a.gens = w.gensOn
 	a.now = w.simHeldClock(clk.now)
 	// I4's record: every leg this Service registers, under a.mu.
@@ -1007,7 +1006,7 @@ func simulateSwapOnce(seed int, staged map[string]simArtifact, sockDir string, s
 	newest := func(h string) uint64 { return revs[h].Load() }
 
 	stopCheck, checked := make(chan struct{}), make(chan struct{})
-	go func() { defer close(checked); w.checkGenerations(a, hosts, stopCheck) }()
+	goTracked(func() { defer close(checked); w.checkGenerations(a, hosts, stopCheck) })
 
 	var reqs, swaps sync.WaitGroup
 	var fenceGen atomic.Uint64
@@ -1024,7 +1023,7 @@ func simulateSwapOnce(seed int, staged map[string]simArtifact, sockDir string, s
 		sweepMu.Unlock()
 	}
 	stopSweeper, sweeperDone := make(chan struct{}), make(chan struct{})
-	go func() {
+	goTracked(func() {
 		defer close(sweeperDone)
 		tick := time.NewTicker(5 * time.Millisecond)
 		defer tick.Stop()
@@ -1036,7 +1035,7 @@ func simulateSwapOnce(seed int, staged map[string]simArtifact, sockDir string, s
 				sweep()
 			}
 		}
-	}()
+	})
 	for i := 0; i < 25; i++ {
 		host := hosts[w.intn(len(hosts))]
 		rt := registry.Route{Host: host, Kind: "instance", Socket: filepath.Join(sockDir, host+".sock"),
@@ -1044,7 +1043,7 @@ func simulateSwapOnce(seed int, staged map[string]simArtifact, sockDir string, s
 		switch w.intn(15) {
 		case 0, 1:
 			reqs.Add(1)
-			go func() {
+			goTracked(func() {
 				defer reqs.Done()
 				// An ordinary request: shared with other requests, never
 				// with a held admission on the host (I5).
@@ -1056,7 +1055,7 @@ func simulateSwapOnce(seed int, staged map[string]simArtifact, sockDir string, s
 					w.jitter()
 					release()
 				}
-			}()
+			})
 		case 2, 3, 4:
 			mode := ModeOverlap
 			if w.intn(3) == 0 {
@@ -1070,7 +1069,7 @@ func simulateSwapOnce(seed int, staged map[string]simArtifact, sockDir string, s
 			// pinned wake; the rest meet whatever state the host is in.
 			wakeFirst := w.intn(4) != 0
 			swaps.Add(1)
-			go func() {
+			goTracked(func() {
 				defer swaps.Done()
 				if wakeFirst {
 					w.heldHost[host].RLock()
@@ -1082,7 +1081,7 @@ func simulateSwapOnce(seed int, staged map[string]simArtifact, sockDir string, s
 					w.heldHost[host].RUnlock()
 				}
 				w.checkSwap(at, a.Swap(context.Background(), at, newest))
-			}()
+			})
 		case 5:
 			clk.advance(2 * time.Hour)
 			sweep()
@@ -1093,7 +1092,7 @@ func simulateSwapOnce(seed int, staged map[string]simArtifact, sockDir string, s
 			a.Bounce(host)
 		case 8:
 			reqs.Add(1)
-			go func() {
+			goTracked(func() {
 				defer reqs.Done()
 				g := fenceGen.Add(1)
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1101,7 +1100,7 @@ func simulateSwapOnce(seed int, staged map[string]simArtifact, sockDir string, s
 				_, _ = a.FenceAndStop(ctx, host, g)
 				w.jitter()
 				a.LiftFence(host, g)
-			}()
+			})
 		case 9:
 			w.setLive(host, []string{"v1", "v2"}[w.intn(2)])
 			revs[host].Add(1) // the scheduler's newer desired build supersedes in-flight attempts
@@ -1117,10 +1116,10 @@ func simulateSwapOnce(seed int, staged map[string]simArtifact, sockDir string, s
 		case 12, 13:
 			// Edge-held streams: admit a held leg (I4, I5).
 			reqs.Add(1)
-			go func() {
+			goTracked(func() {
 				defer reqs.Done()
 				w.admitHeld(a, sb, rt)
-			}()
+			})
 		case 14:
 			w.finishHeld()
 		}
@@ -1146,7 +1145,7 @@ func simulateSwapOnce(seed int, staged map[string]simArtifact, sockDir string, s
 		w.violatef("I2: %d generation process(es) still run after Shutdown returned", n)
 	}
 	done := make(chan struct{})
-	go func() { swaps.Wait(); close(done) }()
+	goTracked(func() { swaps.Wait(); close(done) })
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):

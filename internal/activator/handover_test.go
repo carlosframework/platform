@@ -30,15 +30,14 @@ var (
 
 func shortMoveBounds(t *testing.T, client, hop time.Duration) {
 	t.Helper()
-	oc, oh := moveHoldClient, moveHoldHop
-	moveHoldClient, moveHoldHop = client, hop
-	t.Cleanup(func() { moveHoldClient, moveHoldHop = oc, oh })
+	setKnob(t, &moveHoldClient, client)
+	setKnob(t, &moveHoldHop, hop)
 }
 
 // waitAsync runs d.Wait in the background.
 func waitAsync(ctx context.Context, d edge.MoveDecision) <-chan edge.MoveDecision {
 	ch := make(chan edge.MoveDecision, 1)
-	go func() { ch <- d.Wait(ctx) }()
+	goTracked(func() { ch <- d.Wait(ctx) })
 	return ch
 }
 
@@ -346,7 +345,7 @@ func TestMoveTicketsPausePoints(t *testing.T) {
 			t.Fatalf("the move did not wait for the ticket: %v", err)
 		}
 		done := make(chan error, 1)
-		go func() { done <- s.a.WaitMoveTickets(t.Context(), s.rt.Host) }()
+		goTracked(func() { done <- s.a.WaitMoveTickets(t.Context(), s.rt.Host) })
 		time.Sleep(20 * time.Millisecond)
 		d.Done()
 		d.Done() // twice is once
@@ -369,7 +368,7 @@ func TestMoveTicketsPausePoints(t *testing.T) {
 		waited := make(chan error, 1)
 		wctx, wcancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer wcancel()
-		go func() { waited <- s.a.WaitMoveTickets(wctx, s.rt.Host) }()
+		goTracked(func() { waited <- s.a.WaitMoveTickets(wctx, s.rt.Host) })
 		select {
 		case err := <-waited:
 			t.Fatalf("the move went on past a request ForwardTarget sent here: %v", err)
@@ -386,7 +385,7 @@ func TestMoveTicketsPausePoints(t *testing.T) {
 		})
 		r := edge.WithMoveTicket(httptest.NewRequest(http.MethodGet, "https://shop.example.com/", nil), d.Done)
 		served := make(chan bool, 1)
-		go func() { served <- s.a.ServeHTTP(httptest.NewRecorder(), r, s.rt, proxy) }()
+		goTracked(func() { served <- s.a.ServeHTTP(httptest.NewRecorder(), r, s.rt, proxy) })
 		<-inProxy
 		if err := <-waited; err != nil {
 			t.Fatal(err)
@@ -410,19 +409,19 @@ func TestMoveTicketsPausePoints(t *testing.T) {
 		}
 		d := s.a.MoveState(s.rt, askClient)
 		stopDone := make(chan struct{})
-		go func() {
+		goTracked(func() {
 			defer close(stopDone)
 			s.stopForTest(e)
-		}()
+		})
 		<-stopping
 		ctx, cancel := context.WithCancel(t.Context())
 		r := edge.WithMoveTicket(httptest.NewRequestWithContext(ctx, http.MethodGet, "https://shop.example.com/", nil), d.Done)
 		served := make(chan struct{})
-		go func() {
+		goTracked(func() {
 			s.a.ServeHTTP(httptest.NewRecorder(), r, s.rt, http.NotFoundHandler())
 			d.Done() // the edge's own end of the request
 			close(served)
-		}()
+		})
 		waitUntil(t, "the request waiting in begin on the stop", func() bool {
 			s.a.mu.Lock()
 			defer s.a.mu.Unlock()
@@ -490,7 +489,7 @@ func TestConfirmMoveHolderCoalesced(t *testing.T) {
 	results := make(chan edge.MoveDecision, 20)
 	for range 20 {
 		wg.Add(1)
-		go func() { defer wg.Done(); results <- s.a.ConfirmMoveHolder(t.Context(), s.rt, snap()) }()
+		goTracked(func() { defer wg.Done(); results <- s.a.ConfirmMoveHolder(t.Context(), s.rt, snap()) })
 	}
 	wg.Wait()
 	close(results)

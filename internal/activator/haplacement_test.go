@@ -201,11 +201,9 @@ func TestPlacementSnapshotIsLazy(t *testing.T) {
 				s.a.holders.unreachable(s.rt.Host, gen)
 				if mode == "failed revalidation" {
 					clk.advance(holderSuspectTTL)
-					old := readHolderLock
-					readHolderLock = func(context.Context, string, string, string) (hafresh.View, error) {
+					setKnob(t, &readHolderLock, func(context.Context, string, string, string) (hafresh.View, error) {
 						return hafresh.View{}, context.DeadlineExceeded
-					}
-					t.Cleanup(func() { readHolderLock = old })
+					})
 				}
 			case "awake":
 				s.a.entries[s.rt.Host] = &actEntry{route: s.rt, state: actAwake, proc: &fakeProc{}, rep: &fakeRep{}}
@@ -235,21 +233,20 @@ func TestPlacementSingleFlight(t *testing.T) {
 	old := readHolderLock
 	gate := make(chan struct{})
 	var reads atomic.Int32
-	readHolderLock = func(ctx context.Context, b, p, r string) (hafresh.View, error) {
+	setKnob(t, &readHolderLock, func(ctx context.Context, b, p, r string) (hafresh.View, error) {
 		reads.Add(1)
 		<-gate
 		return old(ctx, b, p, r)
-	}
-	t.Cleanup(func() { readHolderLock = old })
+	})
 	ctx, cancel := context.WithCancel(context.Background())
 	first := make(chan edge.ForwardDecision, 1)
-	go func() { first <- s.a.ForwardTarget(ctx, s.rt, nil) }()
+	goTracked(func() { first <- s.a.ForwardTarget(ctx, s.rt, nil) })
 	waitFor(t, "read", func() bool { return reads.Load() == 1 })
 	got := make(chan edge.ForwardDecision, 20)
 	for range 20 {
-		go func() {
+		goTracked(func() {
 			got <- s.a.ForwardTarget(context.Background(), s.rt, func() boxchoice.WakeSnapshot { return placementSnapshot(time.Now()) })
-		}()
+		})
 	}
 	cancel()
 	select {
@@ -270,11 +267,9 @@ func TestPlacementSingleFlight(t *testing.T) {
 func TestPlacementProbeFailureUsesBase(t *testing.T) {
 	s := haService(t, "shop.example.com")
 	s.rt.HA = true
-	old := readHolderLock
-	readHolderLock = func(context.Context, string, string, string) (hafresh.View, error) {
+	setKnob(t, &readHolderLock, func(context.Context, string, string, string) (hafresh.View, error) {
 		return hafresh.View{}, errors.New("unavailable")
-	}
-	t.Cleanup(func() { readHolderLock = old })
+	})
 	if d := s.a.ForwardTarget(context.Background(), s.rt, func() boxchoice.WakeSnapshot { return placementSnapshot(time.Now()) }); d != (edge.ForwardDecision{}) {
 		t.Fatal(d)
 	}

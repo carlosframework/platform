@@ -16,9 +16,7 @@ import (
 // switch proof is still open (the worker wait).
 func switchedRig(t *testing.T) (*replicaSetRig, func() SwapResult) {
 	t.Helper()
-	prev := swapSettle
-	swapSettle = 20 * time.Millisecond
-	t.Cleanup(func() { swapSettle = prev })
+	setKnob(t, &swapSettle, 20*time.Millisecond)
 	r := newReplicaSetRig(t, "b", replicaAttempt("released", replicas.Swap{Order: []string{"a", "b"}, Completed: []string{"a"}, ActiveBox: "b", Permit: 5}))
 	// Copies need an always-on release (appcopies.go): a resident row.
 	r.rt.Hibernate, r.rt.Kind = false, "instance"

@@ -227,10 +227,10 @@ func TestEachRawRevisionIsReportedOnce(t *testing.T) {
 	for range 16 {
 		p := openAt()
 		wg.Add(1)
-		go func() {
+		goTracked(func() {
 			defer wg.Done()
 			b.noteRawBaseline(rt.Host, p)
-		}()
+		})
 	}
 	wg.Wait()
 	n := 0

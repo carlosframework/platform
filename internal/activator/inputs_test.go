@@ -239,8 +239,7 @@ func TestCurrentInputsChanges(t *testing.T) {
 }
 
 func TestCurrentInputsStatCache(t *testing.T) {
-	defer func(d time.Duration) { inputsStampRacy = d }(inputsStampRacy)
-	inputsStampRacy = 0 // every stamp old enough to keep
+	setKnob(t, &inputsStampRacy, 0) // every stamp old enough to keep
 	k := newInputsKit(t)
 	k.deliver(t, map[string]string{"LOG_LEVEL": "debug"})
 	writeOwnEnv(t, k.b, k.rt, "OWN=1\n")
@@ -658,8 +657,7 @@ func TestSplitBackendPublishesInputsForExecRowsOnly(t *testing.T) {
 // (RetainInputs, from the edge's reload), and its cached reads stay bounded
 // by the instances on the box. A host that stays keeps its read.
 func TestRetainInputsBoundsChurn(t *testing.T) {
-	defer func(d time.Duration) { inputsStampRacy = d }(inputsStampRacy)
-	inputsStampRacy = 0 // every stamp old enough to keep
+	setKnob(t, &inputsStampRacy, 0) // every stamp old enough to keep
 	k := newInputsKit(t)
 	writeOwnEnv(t, k.b, k.rt, "OWN=1\n")
 	stay := mustCurrent(t, k.b, k.rt)

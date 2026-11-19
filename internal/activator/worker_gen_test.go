@@ -16,9 +16,7 @@ func TestWorkerGenerations(t *testing.T) {
 	for _, on := range []bool{true, false} {
 		a, b, _, _ := testActivator(t, time.Hour)
 		a.gens = on
-		old := sidecarSettle
-		sidecarSettle = 20 * time.Millisecond
-		t.Cleanup(func() { sidecarSettle = old })
+		setKnob(t, &sidecarSettle, 20*time.Millisecond)
 		rt := testWorkerRoute("bot.example.com")
 		if err := a.WakeWorker(rt); err != nil {
 			t.Fatal(err)
@@ -152,9 +150,7 @@ func TestWorkerTerminationProvesItsHostCgroup(t *testing.T) {
 		}
 	})
 	t.Run("a failed worker wake keeps its lease", func(t *testing.T) {
-		old := sidecarSettle
-		sidecarSettle = 20 * time.Millisecond
-		t.Cleanup(func() { sidecarSettle = old })
+		setKnob(t, &sidecarSettle, 20*time.Millisecond)
 		a, b, _, _ := testActivator(t, time.Hour)
 		a.gens = true
 		hk := &hostKillBackend{fakeBackend: b, bad: true}
@@ -189,9 +185,7 @@ func TestWorkerTerminationProvesItsHostCgroup(t *testing.T) {
 		waitFor(t, "the lease given back", given)
 	})
 	t.Run("a respawn execs nothing beside the old child", func(t *testing.T) {
-		old := sidecarSettle
-		sidecarSettle = 20 * time.Millisecond
-		t.Cleanup(func() { sidecarSettle = old })
+		setKnob(t, &sidecarSettle, 20*time.Millisecond)
 		a, b, clk, _ := testActivator(t, time.Hour)
 		a.gens = true
 		hk := &hostKillBackend{fakeBackend: b}

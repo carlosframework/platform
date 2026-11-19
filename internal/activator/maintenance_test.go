@@ -171,7 +171,7 @@ func TestMaintenanceFenceBlocksEveryAdmissionIncludingStaleRoute(t *testing.T) {
 		t.Fatal("older generation accepted")
 	}
 	// A new process has no closure evidence from the old activator's lifetime.
-	fresh := New(a.cfg, a.backend, reg)
+	fresh := newTrackedService(t, a.cfg, a.backend, reg)
 	if proof, err := fresh.FenceAndStop(maintenanceContext(t, time.Second), host, 3); err != ErrStopUnproven || proof != nil {
 		t.Fatal("restart invented old evidence")
 	}

@@ -61,7 +61,7 @@ func newHeldClaimed(t *testing.T, live, hashed string) *heldClaimed {
 	}
 	var mu sync.Mutex
 	reads := 0
-	c.a = New(Config{Idle: time.Hour, HostWrites: hostwrite.Config{Enabled: true}, Claims: &ClaimRuntime{Box: "box", Bucket: "data",
+	c.a = newTrackedService(t, Config{Idle: time.Hour, HostWrites: hostwrite.Config{Enabled: true}, Claims: &ClaimRuntime{Box: "box", Bucket: "data",
 		Read: func(context.Context, string) (hostclaim.Observed, error) {
 			mu.Lock()
 			defer mu.Unlock()

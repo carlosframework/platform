@@ -226,13 +226,13 @@ func TestHADutyVisitorCoalescing(t *testing.T) {
 		return boxchoice.WakeSnapshot{}
 	})
 	bg := make(chan error, 1)
-	go func() {
+	goTracked(func() {
 		bg <- s.a.WithDuty(context.Background(), s.rt, func(context.Context) error { t.Error("losing background callback ran"); return nil })
-	}()
+	})
 	<-entered
 	visitor := make(chan error, 1)
 	vc := &dutyWaitContext{Context: context.Background(), waiting: make(chan struct{})}
-	go func() { _, err := s.wakeForTest(vc); visitor <- err }()
+	goTracked(func() { _, err := s.wakeForTest(vc); visitor <- err })
 	<-vc.waiting // the visitor is waiting on the background entry's ready channel
 	close(unblock)
 	if err := <-bg; !errors.Is(err, ErrDutyDeferred) {

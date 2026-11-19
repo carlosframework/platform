@@ -141,7 +141,7 @@ func newHeldE2E(t *testing.T, o heldE2EOpts) *heldE2E {
 		t.Fatal(err)
 	}
 	be := &heldE2EBackend{fakeSwapBackend: &fakeSwapBackend{fakeBackend: &fakeBackend{}}, exec: exec}
-	h.a = New(Config{Bucket: "test-bucket", Idle: o.idle}, be, reg)
+	h.a = newTrackedService(t, Config{Bucket: "test-bucket", Idle: o.idle}, be, reg)
 	h.a.gens = o.gens
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -396,7 +396,7 @@ func (b *sseBrowser) connect() *sseConn {
 		close(conn.done)
 		return conn
 	}
-	go b.read(conn)
+	goTracked(func() { b.read(conn) })
 	return conn
 }
 

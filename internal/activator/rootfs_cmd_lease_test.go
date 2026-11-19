@@ -189,7 +189,7 @@ func runLeaseService(t *testing.T, routes ...registry.Route) (*Service, *runLeas
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, b, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, b, reg)
 	a.now = clk.now
 	a.gens = true
 	armRootfsForTest(a)
@@ -858,9 +858,8 @@ func (c *hangingRootfsCtl) askedCount() int {
 // backend returns, so the entry's count drops back, without any timer
 // clearing it.
 func TestALeaseKillIsBoundedByKillOneShotsBudgets(t *testing.T) {
-	oldC, oldE := oneShotKillControlBound, roleEmptyBound
-	oneShotKillControlBound, roleEmptyBound = 200*time.Millisecond, 200*time.Millisecond
-	t.Cleanup(func() { oneShotKillControlBound, roleEmptyBound = oldC, oldE })
+	setKnob(t, &oneShotKillControlBound, 200*time.Millisecond)
+	setKnob(t, &roleEmptyBound, 200*time.Millisecond)
 	const slack = 2 * time.Second
 
 	t.Run("the control service hangs", func(t *testing.T) {

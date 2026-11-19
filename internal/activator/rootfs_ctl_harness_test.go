@@ -163,7 +163,7 @@ func newRootfsCtlHarness(t *testing.T) *rootfsCtlHarness {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	served := make(chan struct{})
-	go func() { defer close(served); _ = h.srv.Serve(ctx, ln) }()
+	goTracked(func() { defer close(served); _ = h.srv.Serve(ctx, ln) })
 	front := filepath.Join(root, "front.sock")
 	fln, err := net.Listen("unix", front)
 	if err != nil {
@@ -196,7 +196,7 @@ func newRootfsCtlHarness(t *testing.T) *rootfsCtlHarness {
 		}
 		proxy.ServeHTTP(w, r)
 	})}
-	go func() { _ = fs.Serve(fln) }()
+	goTracked(func() { _ = fs.Serve(fln) })
 	t.Cleanup(func() {
 		fs.Close()
 		cancel()

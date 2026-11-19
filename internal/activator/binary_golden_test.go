@@ -278,9 +278,8 @@ func serveAfter(t *testing.T, sock string, delay time.Duration) {
 func TestGenHealthyBoundBinary(t *testing.T) {
 	var out strings.Builder
 	fmt.Fprintf(&out, "spawnHealthTimeout %s\n", spawnHealthTimeout)
-	oldBound, oldFloor := spawnHealthTimeout, firstWakeMinVerdict
-	spawnHealthTimeout, firstWakeMinVerdict = time.Second, 50*time.Millisecond
-	t.Cleanup(func() { spawnHealthTimeout, firstWakeMinVerdict = oldBound, oldFloor })
+	setKnob(t, &spawnHealthTimeout, time.Second)
+	setKnob(t, &firstWakeMinVerdict, 50*time.Millisecond)
 	dir, err := os.MkdirTemp("", "gh")
 	if err != nil {
 		t.Fatal(err)

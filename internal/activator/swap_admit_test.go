@@ -144,7 +144,7 @@ func TestOwnershipIsCheckedApartFromSupersession(t *testing.T) {
 // Claims off: hostwrite's legacy work. The check runs alone, under the
 // entry lock that fn takes itself.
 func TestAdmitClaimsOffRunsTheCheckAlone(t *testing.T) {
-	a := New(Config{}, &fakeBackend{}, nil)
+	a := newTrackedService(t, Config{}, &fakeBackend{}, nil)
 	work, err := a.selectWork(context.Background(), "h.example.com")
 	if err != nil || !hostwrite.Legacy(work) {
 		t.Fatalf("claims off selected %T, %v; want the legacy work", work, err)
@@ -161,7 +161,7 @@ func TestAdmitClaimsOffRunsTheCheckAlone(t *testing.T) {
 func TestAdmitClaimsOnValidatesFirstAndNeverFallsBack(t *testing.T) {
 	ctx := context.Background()
 	w := &swapWork{}
-	a := New(Config{HostWrites: hostwrite.Config{Enabled: true, Selector: &swapSelector{work: w}}}, &fakeBackend{}, nil)
+	a := newTrackedService(t, Config{HostWrites: hostwrite.Config{Enabled: true, Selector: &swapSelector{work: w}}}, &fakeBackend{}, nil)
 	work, err := a.selectWork(ctx, "h.example.com")
 	if err != nil || hostwrite.Legacy(work) {
 		t.Fatalf("claims on selected %T, %v", work, err)

@@ -217,7 +217,7 @@ func (f *relSwapFixture) attemptV3(mode SwapMode) Attempt {
 // swapAsync runs Swap in the background.
 func (f *relSwapFixture) swapAsync(at Attempt) <-chan SwapResult {
 	ch := make(chan SwapResult, 1)
-	go func() { ch <- f.a.Swap(context.Background(), at, f.newest) }()
+	goTracked(func() { ch <- f.a.Swap(context.Background(), at, f.newest) })
 	return ch
 }
 
@@ -757,8 +757,8 @@ func TestSwapReleaseLeaseLossRacesTheSweep(t *testing.T) {
 		start := make(chan struct{})
 		var wg sync.WaitGroup
 		wg.Add(2)
-		go func() { defer wg.Done(); <-start; f.rep.lose(lease.ErrLost) }()
-		go func() { defer wg.Done(); <-start; f.a.sweepOnce() }()
+		goTracked(func() { defer wg.Done(); <-start; f.rep.lose(lease.ErrLost) })
+		goTracked(func() { defer wg.Done(); <-start; f.a.sweepOnce() })
 		close(start)
 		wg.Wait()
 		res := waitSwap(t, ch)
@@ -1007,7 +1007,7 @@ func TestReleaseRerunsAfterAnAgentRestart(t *testing.T) {
 	}
 	// The seam between the pass and swapOverlap: the agent restarts. A new
 	// Service over the same registry and backend wakes the incumbent.
-	b := New(Config{Bucket: "test-bucket", Idle: time.Hour}, f.rb, f.reg)
+	b := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, f.rb, f.reg)
 	b.gens, b.now = true, f.clk.now
 	b.genHealth = func(context.Context, Gen) error { return nil }
 	b.Logs = f.sink

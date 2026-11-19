@@ -196,7 +196,7 @@ func TestMoveEndsAStreamThatOpensAfterItsStart(t *testing.T) {
 func wantStreamEnded(t *testing.T, r io.Reader) {
 	t.Helper()
 	done := make(chan struct{})
-	go func() { io.Copy(io.Discard, r); close(done) }()
+	goTracked(func() { io.Copy(io.Discard, r); close(done) })
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
@@ -281,7 +281,7 @@ func TestMoveKeepsTheBoundForAnOrdinaryRequest(t *testing.T) {
 	release := make(chan struct{})
 	front := moveStreamFront(t, s, moveStreamUpstream(t, release))
 	got := make(chan string, 1)
-	go func() {
+	goTracked(func() {
 		resp, err := http.Get(front + "/slow")
 		if err != nil {
 			got <- err.Error()
@@ -290,7 +290,7 @@ func TestMoveKeepsTheBoundForAnOrdinaryRequest(t *testing.T) {
 		defer resp.Body.Close()
 		b, _ := io.ReadAll(resp.Body)
 		got <- string(b)
-	}()
+	})
 	waitUntil(t, "the request in flight", func() bool { return s.inflight() == 1 })
 	took, err := moveAndWait(t, s, 300*time.Millisecond)
 	if !errors.Is(err, context.DeadlineExceeded) || took < 300*time.Millisecond {

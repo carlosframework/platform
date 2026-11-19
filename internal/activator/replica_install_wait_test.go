@@ -47,9 +47,7 @@ func newInstallRig(t *testing.T) *installRig {
 // newInstallRigIn is newInstallRig with the record's deploy in state.
 func newInstallRigIn(t *testing.T, state func(string) *replicas.Deploy) *installRig {
 	t.Helper()
-	prev := swapSettle
-	swapSettle = 20 * time.Millisecond
-	t.Cleanup(func() { swapSettle = prev })
+	setKnob(t, &swapSettle, 20*time.Millisecond)
 	r := newReplicaSetRig(t, "b", state)
 	r.rt.Hibernate = false
 	r.routes.set(r.rt)

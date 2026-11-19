@@ -85,9 +85,7 @@ func startTestCmd(t *testing.T) (*ExecBackend, registry.Route, *fakeControl, *fa
 // connect their streams, so every Drain waits the whole grace.
 func shrinkCmdAcceptGrace(t *testing.T, d time.Duration) {
 	t.Helper()
-	old := cmdAcceptGrace
-	cmdAcceptGrace = d
-	t.Cleanup(func() { cmdAcceptGrace = old })
+	setKnob(t, &cmdAcceptGrace, d)
 }
 
 func TestStartCmdWritesTheLaunchFileAndStartsTheUnit(t *testing.T) {

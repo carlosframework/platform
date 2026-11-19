@@ -381,9 +381,7 @@ func TestRootfsStartTreatsA502AsAStartThatMayHaveRun(t *testing.T) {
 // cgroup proven empty; unproven, the error says so and nothing is
 // released.
 func TestRootfsGenerationStartFailureStopsAndProvesTheGeneration(t *testing.T) {
-	old := roleEmptyBound
-	roleEmptyBound = 60 * time.Millisecond
-	t.Cleanup(func() { roleEmptyBound = old })
+	setKnob(t, &roleEmptyBound, 60*time.Millisecond)
 	for _, tc := range []struct {
 		name string
 		// rootUnproven: root's kill answered ErrGenUnproven (files kept);
@@ -452,9 +450,7 @@ func TestRootfsGenerationStartFailureStopsAndProvesTheGeneration(t *testing.T) {
 // while the rootfs gen unit's group is populated, asks about that unit and
 // never the binary one, and holds once that group is empty.
 func TestTheReaperNeverProvesARootfsGenerationGoneThroughTheBinaryUnit(t *testing.T) {
-	old := roleEmptyBound
-	roleEmptyBound = 60 * time.Millisecond
-	t.Cleanup(func() { roleEmptyBound = old })
+	setKnob(t, &roleEmptyBound, 60*time.Millisecond)
 	b, ctl := newRootfsBackend(t)
 	b.GenContainment = true
 	b.Control = fakeGenControl{ctl}
@@ -758,9 +754,7 @@ func TestRootfsHealthBoundIs120Seconds(t *testing.T) {
 	}
 	// And a rootfs wake uses it: with a short override the wake fails with
 	// the rootfs line, and the unit is stopped through the rootfs verb.
-	old := rootfsHealthTimeout
-	rootfsHealthTimeout = 200 * time.Millisecond
-	t.Cleanup(func() { rootfsHealthTimeout = old })
+	setKnob(t, &rootfsHealthTimeout, 200*time.Millisecond)
 	b, ctl := newRootfsBackend(t)
 	rt := rootfsRoute(b)
 	began := time.Now()
@@ -892,9 +886,7 @@ func TestRootfsCmdUnitPollsStopsAndProvesTheRootfsUnit(t *testing.T) {
 		asked = append(asked, unit)
 		return true, populated[unit], nil
 	}
-	old := roleEmptyBound
-	roleEmptyBound = 50 * time.Millisecond
-	t.Cleanup(func() { roleEmptyBound = old })
+	setKnob(t, &roleEmptyBound, 50*time.Millisecond)
 	ctl.cmdStatusRootfs = instancectl.CmdStatus{InvocationID: "inv-r", State: instancectl.CmdRunning}
 	ctl.cmdStatus = instancectl.CmdStatus{InvocationID: "inv-r", State: instancectl.CmdGone} // what the BINARY unit's poll would say
 	u := &cmdUnit{b: b, rt: rt, role: instancectl.RoleCmd, inv: "inv-r", io: oneShotIO{out: emptyCmdStream(t), errs: emptyCmdStream(t)}}

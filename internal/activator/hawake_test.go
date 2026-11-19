@@ -140,8 +140,7 @@ func haBackendEmptyIndex(t *testing.T, host string) (*ExecBackend, registry.Rout
 		}
 		return RecordFactsOf(rec)
 	}
-	old, oldRoot := restoreReplica, restoreRootReplica
-	restoreReplica = func(_ context.Context, dbPath, _, _, _ string) (bool, error) {
+	restore := func(_ context.Context, dbPath, _, _, _ string) (bool, error) {
 		h.mu.Lock()
 		h.restores++
 		h.mu.Unlock()
@@ -150,9 +149,9 @@ func haBackendEmptyIndex(t *testing.T, host string) (*ExecBackend, registry.Rout
 		}
 		return true, writeMinimalSQLite(dbPath)
 	}
+	setKnob(t, &restoreReplica, restore)
 	// restoreHA's root restore (no second head.json read) counts the same.
-	restoreRootReplica = restoreReplica
-	t.Cleanup(func() { restoreReplica, restoreRootReplica = old, oldRoot })
+	setKnob(t, &restoreRootReplica, restore)
 	haFixtures.Store(b, h)
 	t.Cleanup(func() { haFixtures.Delete(b) })
 	return b, rt
@@ -1159,7 +1158,7 @@ func TestWakeReplicatesAtTheRestoredClass(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := New(Config{Bucket: "test-bucket", Idle: time.Minute}, &restoredClassBackend{fakeBackend: fb, class: replicationStream}, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Minute}, &restoredClassBackend{fakeBackend: fb, class: replicationStream}, reg)
 	rt := testRoute("shop.example.com")
 	rt.Replication = replicationDaily
 	release, err := a.beginRequest(context.Background(), rt)

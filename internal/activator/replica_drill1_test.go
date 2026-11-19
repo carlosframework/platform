@@ -30,9 +30,7 @@ import (
 // proved on the running generation without starting anything, and
 // nothing stopped.
 func TestReplicaCopyKeepsServingWhenCopiesRaised(t *testing.T) {
-	prev := swapSettle
-	swapSettle = 20 * time.Millisecond
-	t.Cleanup(func() { swapSettle = prev })
+	setKnob(t, &swapSettle, 20*time.Millisecond)
 	r := newWakeRelRig(t)
 	store := wireStatelessRig(r)
 	r.rt.Region, r.rt.Hibernate, r.rt.Stateless = "fleet/pi", false, true
@@ -601,9 +599,7 @@ func TestReplicaKeptFenceHeldUntilAck(t *testing.T) {
 //     the configuration's reason (SR-4-C92); the ACK halts the join and
 //     the box is not in Completed.
 func TestJoinConfigWaitKeepsStepOpen(t *testing.T) {
-	prev := swapSettle
-	swapSettle = 20 * time.Millisecond
-	t.Cleanup(func() { swapSettle = prev })
+	setKnob(t, &swapSettle, 20*time.Millisecond)
 	join := func(inc string) *replicas.Deploy {
 		return &replicas.Deploy{ID: "deploy-v2", Incarnation: inc, Target: replicaTarget, BaselineSet: true, LastGood: replicaTarget, Phase: "released", Term: "term", Revision: 5,
 			Swap: replicas.Swap{Order: []string{"a", "b"}, Completed: []string{"a"}, ActiveBox: "b", Permit: 5}}

@@ -53,7 +53,7 @@ func refusedWake(t *testing.T, eb *ExecBackend, rt registry.Route) (error, []str
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { reg.Close() })
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, &execIdentityBackend{fakeBackend: fb, eb: eb}, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, &execIdentityBackend{fakeBackend: fb, eb: eb}, reg)
 	l := &execLog{}
 	a.BeforeExec = l.hook
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

@@ -113,7 +113,7 @@ func pwFlip() hostclaim.Observed {
 func pwService(t *testing.T, r *pwRuntime) (*Service, *pwRoutes) {
 	t.Helper()
 	routes := &pwRoutes{rt: registry.Route{Host: pwHost, Kind: "instance", Status: "landing", HoldOp: pwOp, Socket: "/run/x.sock", DBPath: "/data/x.db"}}
-	a := New(Config{HostWrites: hostwrite.Config{Enabled: true}, Claims: r.runtime(t)}, &fakeBackend{}, nil)
+	a := newTrackedService(t, Config{HostWrites: hostwrite.Config{Enabled: true}, Claims: r.runtime(t)}, &fakeBackend{}, nil)
 	a.Routes = routes
 	return a, routes
 }
@@ -354,12 +354,11 @@ func TestRetireExceptKeepsAProbeInsertedBetweenTheLocks(t *testing.T) {
 	inserted := &actEntry{host: "two.example.com", route: held, state: actAwake, ready: make(chan struct{}), proc: &fakeProc{}, rep: &fakeRep{},
 		probe: &probeEntry{policy: startPolicy{Probe: true}, op: pwOp, holdOp: pwOp}}
 	close(inserted.ready)
-	retireBetweenLocks = func() {
+	setKnob(t, &retireBetweenLocks, func() {
 		a.mu.Lock()
 		a.entries[inserted.host] = inserted
 		a.mu.Unlock()
-	}
-	t.Cleanup(func() { retireBetweenLocks = nil })
+	})
 	a.RetireExcept(map[string]bool{})
 	retireBetweenLocks = nil
 	a.mu.Lock()
@@ -389,8 +388,7 @@ func TestProbeWakeCancelBeforeTheWakeStarts(t *testing.T) {
 		return prereq(ctx, route, o, p)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
-	probeWakePublished = cancel
-	t.Cleanup(func() { probeWakePublished = nil })
+	setKnob(t, &probeWakePublished, (func())(cancel))
 	_, err := a.ProbeWake(ctx, pwConfig())
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v", err)
@@ -548,15 +546,14 @@ func TestRetireExceptRevalidatesTheOpenUnderTheFinalLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := pwHeldEntry(t, a)
-	retireBeforeRegistryRead = func() {
+	setKnob(t, &retireBeforeRegistryRead, func() {
 		if !a.OpenProbeEntry("one.example.com", pwOp) {
 			t.Error("not marked")
 		}
 		if ok, err := reg.ReleaseHold("one.example.com", pwOp); err != nil || !ok {
 			t.Errorf("release: %v %v", ok, err)
 		}
-	}
-	t.Cleanup(func() { retireBeforeRegistryRead = nil })
+	})
 	a.RetireExcept(map[string]bool{})
 	retireBeforeRegistryRead = nil
 	a.mu.Lock()
@@ -582,7 +579,7 @@ func TestRetireExceptOverlappingReloadsAcrossTheOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := pwHeldEntry(t, a)
-	retireBeforeRegistryRead = func() {
+	setKnob(t, &retireBeforeRegistryRead, func() {
 		retireBeforeRegistryRead = nil // the newer pass runs without the pause
 		if !a.OpenProbeEntry("one.example.com", pwOp) {
 			t.Error("not marked")
@@ -592,8 +589,7 @@ func TestRetireExceptOverlappingReloadsAcrossTheOpen(t *testing.T) {
 		}
 		a.ConfirmProbeOpened("one.example.com", pwOp)
 		a.RetireExcept(map[string]bool{"one.example.com": true})
-	}
-	t.Cleanup(func() { retireBeforeRegistryRead = nil })
+	})
 	a.RetireExcept(map[string]bool{})
 	a.mu.Lock()
 	state := e.state

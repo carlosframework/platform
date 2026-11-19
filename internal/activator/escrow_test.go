@@ -350,7 +350,7 @@ func TestNotReadyRefusesRestoreMintAndFirstLaunch(t *testing.T) {
 	nb := restartEscrow(t, s.b)
 	s.b = nb
 	s.wire(nb)
-	s.a = New(Config{Bucket: nb.Cfg.Bucket, Idle: time.Hour}, nb, nb.Registry)
+	s.a = newTrackedService(t, Config{Bucket: nb.Cfg.Bucket, Idle: time.Hour}, nb, nb.Registry)
 	t.Cleanup(s.abandon)
 	nb.EscrowKey = nil
 	if nb.escrowModeOf(s.rt) != escrowNoKey {
@@ -1034,7 +1034,7 @@ func TestSweepBurstOf252MeetsTheDeadline(t *testing.T) {
 	if rep.Published != 252 || rep.Deferred != 0 || len(rep.Failing) != 0 {
 		t.Fatalf("sweep: %+v", rep)
 	}
-	if elapsed >= EscrowEvery {
+	if !raceBuild && elapsed >= EscrowEvery {
 		t.Fatalf("252 publishes took %v of store time, past the %v sweep period", elapsed, EscrowEvery)
 	}
 	if p := ls.peak.Load(); p > escrowSweepWorkers || p < 2 {
@@ -1150,7 +1150,7 @@ func TestABoxThatChangesKeyFailsClosed(t *testing.T) {
 			nb.FilesStore = cs
 			s.b = nb
 			s.wire(nb)
-			s.a = New(Config{Bucket: nb.Cfg.Bucket, Idle: time.Hour}, nb, nb.Registry)
+			s.a = newTrackedService(t, Config{Bucket: nb.Cfg.Bucket, Idle: time.Hour}, nb, nb.Registry)
 			sealB := sealerOf(t, nb, rt)
 			release := holdLease(t, nb, rt)
 			rep := nb.EscrowSweep(ctx, []registry.Route{rt})
@@ -1252,14 +1252,14 @@ func TestSweepRacesNoLaunchOrWorker(t *testing.T) {
 	}
 	rows = append(rows, rt)
 	done := make(chan struct{})
-	go func() {
+	goTracked(func() {
 		defer close(done)
 		for i := 0; i < 20; i++ {
 			if _, err := b.publishEscrow(ctx, rt, []byte(fmt.Sprintf("%sN=%d\n", envA, i))); err != nil {
 				t.Errorf("publish %d: %v", i, err)
 			}
 		}
-	}()
+	})
 	for i := 0; i < 20; i++ {
 		rep := b.EscrowSweep(ctx, rows)
 		if len(rep.Failing) != 0 {
@@ -1272,9 +1272,7 @@ func TestSweepRacesNoLaunchOrWorker(t *testing.T) {
 // writeFailingMarker makes every conflict-marker write fail for the test.
 func writeFailingMarker(t *testing.T) {
 	t.Helper()
-	old := writeEscrowMarker
-	writeEscrowMarker = func(string, string, []byte) error { return errors.New("disk full") }
-	t.Cleanup(func() { writeEscrowMarker = old })
+	setKnob(t, &writeEscrowMarker, func(string, string, []byte) error { return errors.New("disk full") })
 }
 
 // P1-1 (round 2): an escrowed instance.key is write-once. A local key that

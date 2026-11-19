@@ -69,11 +69,11 @@ func TestReplaceWorkerFallsBackToTheGoodBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	good := fakeIdentity("v1")
-	go func() {
+	goTracked(func() {
 		waitForWorkerStarts(t, b, 2)
 		time.Sleep(50 * time.Millisecond)
 		b.lastWorker().crash()
-	}()
+	})
 	res := a.ReplaceWorker(context.Background(), workerAttempt(CauseRelease, ModeOverlap, fakeIdentity("v2")), &good, one)
 	if res.Outcome != SwapFailed || res.Gen.Build != "v1" {
 		t.Fatalf("ReplaceWorker = %+v, want failed with the good v1 serving", res)
@@ -112,12 +112,12 @@ func TestACrashInsideAReplaceWorkerObservationIsCoalesced(t *testing.T) {
 		t.Fatal(err)
 	}
 	good := fakeIdentity("v1")
-	go func() {
+	goTracked(func() {
 		waitForWorkerStarts(t, b, 2)
 		time.Sleep(100 * time.Millisecond)
 		b.lastWorker().crash()
 		a.sweepOnce() // the crash restart's arm, inside the observation
-	}()
+	})
 	running.Store(true)
 	res := a.ReplaceWorker(context.Background(), workerAttempt(CauseRelease, ModeOverlap, fakeIdentity("v2")), &good, one)
 	running.Store(false)
@@ -146,11 +146,11 @@ func TestReplaceWorkerInHoldModeStaysDown(t *testing.T) {
 		t.Fatal(err)
 	}
 	good := fakeIdentity("v1")
-	go func() {
+	goTracked(func() {
 		waitForWorkerStarts(t, b, 2)
 		time.Sleep(50 * time.Millisecond)
 		b.lastWorker().crash()
-	}()
+	})
 	res := a.ReplaceWorker(context.Background(), workerAttempt(CauseRelease, ModeHold, fakeIdentity("v2")), &good, one)
 	if res.Outcome != SwapDown {
 		t.Fatalf("ReplaceWorker = %+v, want down", res)
@@ -171,11 +171,11 @@ func TestReplaceWorkerRestartFailureRespawnsTheServingBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	serving := a.entryServing(host)
-	go func() {
+	goTracked(func() {
 		waitForWorkerStarts(t, b, 2)
 		time.Sleep(50 * time.Millisecond)
 		b.lastWorker().crash()
-	}()
+	})
 	res := a.ReplaceWorker(context.Background(), workerAttempt(CauseRestart, ModeOverlap, serving), nil, one)
 	if res.Outcome != SwapFailed {
 		t.Fatalf("ReplaceWorker = %+v", res)
@@ -193,10 +193,10 @@ func TestReplaceWorkerOneShotCleanExitIsReady(t *testing.T) {
 	if err := a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")); err != nil {
 		t.Fatal(err)
 	}
-	go func() {
+	goTracked(func() {
 		waitForWorkerStarts(t, b, 2)
 		b.lastWorker().exit()
-	}()
+	})
 	res := a.ReplaceWorker(context.Background(), workerAttempt(CauseRelease, ModeOverlap, fakeIdentity("v2")), nil, one)
 	if res.Outcome != SwapDone {
 		t.Fatalf("ReplaceWorker = %+v, want done", res)
@@ -229,9 +229,7 @@ func TestReplaceWorkerRunningChildIsNotACleanExit(t *testing.T) {
 // "timed out" for a wake that went on to succeed. A wake that is not a
 // first wake still gives up at the ordinary bound.
 func TestWakeWorkerWaitsOutAFirstWakeFallback(t *testing.T) {
-	old := wakeWaitBound
-	wakeWaitBound = 100 * time.Millisecond
-	t.Cleanup(func() { wakeWaitBound = old })
+	setKnob(t, &wakeWaitBound, 100*time.Millisecond)
 	for _, tc := range []struct {
 		name      string
 		firstWake bool
@@ -261,7 +259,7 @@ func TestWakeWorkerWaitsOutAFirstWakeFallback(t *testing.T) {
 				switch {
 				case tc.firstWake && n == 1:
 					// The failing build dies inside its settle window.
-					time.AfterFunc(20*time.Millisecond, func() { b.lastWorker().crash() })
+					afterTracked(20*time.Millisecond, func() { b.lastWorker().crash() })
 				case tc.firstWake && n == 2, !tc.firstWake && n == 1:
 					time.Sleep(250 * time.Millisecond) // the good build boots slowly
 				}
@@ -301,10 +299,10 @@ func TestReplaceWorkerReChecksAtTheSpawnAndBeforeTheResult(t *testing.T) {
 		var rev atomic.Uint64
 		rev.Store(1)
 		results := make(chan SwapResult, 1)
-		go func() {
+		goTracked(func() {
 			results <- a.ReplaceWorker(context.Background(), workerAttempt(CauseRelease, ModeOverlap, fakeIdentity("v2")), nil,
 				func(string) uint64 { return rev.Load() })
-		}()
+		})
 		waitFor(t, "the retire to begin", func() bool { return a.entryRespawning(host) })
 		rev.Store(2) // a newer release lands while the old child drains
 		close(gate)
@@ -331,10 +329,10 @@ func TestReplaceWorkerReChecksAtTheSpawnAndBeforeTheResult(t *testing.T) {
 		}
 		var rev atomic.Uint64
 		rev.Store(1)
-		go func() {
+		goTracked(func() {
 			waitForWorkerStarts(t, b, 2)
 			rev.Store(2)
-		}()
+		})
 		res := a.ReplaceWorker(context.Background(), workerAttempt(CauseRelease, ModeOverlap, fakeIdentity("v2")), nil,
 			func(string) uint64 { return rev.Load() })
 		if res.Outcome != SwapAbandoned || !strings.Contains(res.Reason, errSwapSuperseded.Error()) {
@@ -447,9 +445,9 @@ func TestReplaceWorkerWithoutOwnershipSpawnsNothing(t *testing.T) {
 	gate := make(chan struct{})
 	b.lastWorker().setStopGate(gate)
 	results := make(chan SwapResult, 1)
-	go func() {
+	goTracked(func() {
 		results <- a.ReplaceWorker(context.Background(), workerAttempt(CauseRelease, ModeOverlap, fakeIdentity("v2")), nil, one)
-	}()
+	})
 	waitFor(t, "the retire to begin", func() bool { return a.entryRespawning(host) })
 	b.lastRep().setErr(errors.New("lease renewal failed")) // ownership lost mid-retire
 	close(gate)
@@ -516,7 +514,7 @@ func TestReplaceWorkerAnIntentionalStopDuringTheObservationIsNoVerdict(t *testin
 	a.mu.Lock()
 	a.entries[host].unexpectedExit = true // left by an earlier crash restart
 	a.mu.Unlock()
-	go func() {
+	goTracked(func() {
 		waitForWorkerStarts(t, b, 2)
 		waitFor(t, "the observation", func() bool {
 			a.mu.Lock()
@@ -527,7 +525,7 @@ func TestReplaceWorkerAnIntentionalStopDuringTheObservationIsNoVerdict(t *testin
 		a.mu.Lock()
 		a.beginStopLocked(a.entries[host], StopIdle) // an operator's stop
 		a.mu.Unlock()
-	}()
+	})
 	res := a.ReplaceWorker(context.Background(), workerAttempt(CauseRelease, ModeOverlap, fakeIdentity("v2")), nil, one)
 	if res.Outcome != SwapAbandoned {
 		t.Fatalf("ReplaceWorker = %+v, want abandoned: an intentional stop records nothing", res)
@@ -631,9 +629,9 @@ func TestALateWakePublicationNeverOverwritesItsReplacement(t *testing.T) {
 	e, inc0 := a.entries[host], a.entries[host].workerInc
 	a.mu.Unlock()
 	results := make(chan SwapResult, 1)
-	go func() {
+	goTracked(func() {
 		results <- a.ReplaceWorker(context.Background(), workerAttempt(CauseRelease, ModeOverlap, fakeIdentity("v2")), nil, one)
-	}()
+	})
 	waitFor(t, "B's install", func() bool { a.mu.Lock(); defer a.mu.Unlock(); return e.workerInc > inc0 })
 	a.servingMu.Unlock()
 	locked = false
@@ -692,12 +690,12 @@ func TestAWorkerFallbackWithoutOwnershipSpawnsNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	good := fakeIdentity("v1")
-	go func() {
+	goTracked(func() {
 		waitForWorkerStarts(t, b, 2)
 		b.lastRep().setErr(errors.New("lease renewal failed")) // ownership lost after B's exec
 		time.Sleep(50 * time.Millisecond)
 		b.lastWorker().crash()
-	}()
+	})
 	res := a.ReplaceWorker(context.Background(), workerAttempt(CauseRelease, ModeOverlap, fakeIdentity("v2")), &good, one)
 	if res.Outcome != SwapFailed || res.Gen.Build != "" {
 		t.Fatalf("ReplaceWorker = %+v, want failed with nothing serving", res)
@@ -768,15 +766,15 @@ func TestAWorkerFallbackPublishesOnlyWhenReleased(t *testing.T) {
 		t.Fatal("the wake never published its identity")
 	}
 	good := fakeIdentity("v1")
-	go func() {
+	goTracked(func() {
 		waitForWorkerStarts(t, b, 2)
 		time.Sleep(50 * time.Millisecond)
 		b.lastWorker().crash()
-	}()
+	})
 	results := make(chan SwapResult, 1)
-	go func() {
+	goTracked(func() {
 		results <- a.ReplaceWorker(context.Background(), workerAttempt(CauseRelease, ModeOverlap, fakeIdentity("v2")), &good, one)
-	}()
+	})
 	select {
 	case res := <-results:
 		if res.Outcome != SwapFailed || res.Gen.Build != "v1" {
@@ -825,13 +823,13 @@ func TestAFallbackWakeRecordsTheFailureBeforeItPublishes(t *testing.T) {
 		called.Store(true)
 		<-block
 	}
-	go func() {
+	goTracked(func() {
 		waitForWorkerStarts(t, b, 1)
 		time.Sleep(50 * time.Millisecond)
 		b.lastWorker().crash()
-	}()
-	go a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")) //nolint:errcheck
-	evs.wait(t, GenFellBack)                               // arrives while the publication is still blocked
+	})
+	goTracked(func() { _ = a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")) })
+	evs.wait(t, GenFellBack) // arrives while the publication is still blocked
 	waitFor(t, "the publication", func() bool { return called.Load() })
 	close(block)
 	if !sawFailure.Load() {
@@ -959,7 +957,7 @@ func TestAnExitedOneShotIsGoodOnlyAfterACleanPark(t *testing.T) {
 				t.Fatal(err)
 			}
 			done := make(chan struct{})
-			go func() {
+			goTracked(func() {
 				defer close(done)
 				waitForWorkerStarts(t, b, 2)
 				waitFor(t, "the observation", func() bool {
@@ -970,7 +968,7 @@ func TestAnExitedOneShotIsGoodOnlyAfterACleanPark(t *testing.T) {
 				})
 				b.lastWorker().exit() // status 0: the one-shot finished
 				tc.stop(t, a, b, host)
-			}()
+			})
 			res := a.ReplaceWorker(context.Background(), workerAttempt(CauseRelease, ModeOverlap, fakeIdentity("v2")), nil, one)
 			<-done
 			if tc.clean {
@@ -993,15 +991,13 @@ func TestAnExitedOneShotIsGoodOnlyAfterACleanPark(t *testing.T) {
 func awaitExtensionSeam(t *testing.T, a *Service, release chan struct{}) *atomic.Int32 {
 	t.Helper()
 	var calls atomic.Int32
-	old := wakeBoundExtended
-	wakeBoundExtended = func() {
+	setKnob(t, &wakeBoundExtended, func() {
 		if calls.Add(1) != 1 {
 			return
 		}
 		close(release)
 		waitFor(t, "the failed wake to delete its entry", func() bool { return a.entryCount() == 0 })
-	}
-	t.Cleanup(func() { wakeBoundExtended = old })
+	})
 	return &calls
 }
 
@@ -1011,9 +1007,7 @@ func awaitExtensionSeam(t *testing.T, a *Service, release chan struct{}) *atomic
 // entry, so the waiter found nothing and started a second wake, a second
 // lease acquire and a second spawn (#184's shape).
 func TestWakeWorkerAWakeFailingInsideTheExtensionStartsNoSecond(t *testing.T) {
-	old := wakeWaitBound
-	wakeWaitBound = 50 * time.Millisecond
-	t.Cleanup(func() { wakeWaitBound = old })
+	setKnob(t, &wakeWaitBound, 50*time.Millisecond)
 	a, b, _, _, _ := stagedActivator(t)
 	a.gens = true
 	a.backend = &plannedHostKill{stagedFake: b}
@@ -1047,9 +1041,7 @@ func TestWakeWorkerAWakeFailingInsideTheExtensionStartsNoSecond(t *testing.T) {
 // The same window for a request (begin): the failed wake reports to its
 // waiter, and nothing wakes the instance a second time.
 func TestBeginAWakeFailingInsideTheExtensionStartsNoSecond(t *testing.T) {
-	old := wakeWaitBound
-	wakeWaitBound = 50 * time.Millisecond
-	t.Cleanup(func() { wakeWaitBound = old })
+	setKnob(t, &wakeWaitBound, 50*time.Millisecond)
 	next := stagedID(t, t.TempDir(), "v2")
 	a, b, _ := planActivator(t, WakePlan{Boot: next, Mode: ModeOverlap, FirstWake: true})
 	boom := errors.New("GET / answered 500")

@@ -216,8 +216,7 @@ func TestTheExecGateIsAskedAtTheBackendsLaunchPoint(t *testing.T) {
 			}
 		})
 		t.Run(layout+"/planned fallback, fenced", func(t *testing.T) {
-			defer func(k time.Duration) { firstWakeKillBound = k }(firstWakeKillBound)
-			firstWakeKillBound = 500 * time.Millisecond
+			setKnob(t, &firstWakeKillBound, 500*time.Millisecond)
 			b := newLaunchBackend(t, layout, &fakeSwapBackend{fakeBackend: &fakeBackend{}})
 			dir := t.TempDir()
 			markB, markGood := filepath.Join(t.TempDir(), "v2.ran"), filepath.Join(t.TempDir(), "v1.ran")
@@ -311,7 +310,7 @@ func launchActivator(t *testing.T, b *launchBackend, plan WakePlan) (*Service, *
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, b, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, b, reg)
 	a.gens = true
 	evs := &genLog{}
 	a.OnGen = evs.add
@@ -424,7 +423,7 @@ func workerGateService(t *testing.T, flip func()) (*Service, *ExecBackend, regis
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, &realWorkerBackend{fakeBackend: &fakeBackend{}, exec: eb}, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, &realWorkerBackend{fakeBackend: &fakeBackend{}, exec: eb}, reg)
 	a.GenerationsFile = release.GenerationsPath(t.TempDir())
 	t.Cleanup(func() { a.Shutdown(context.Background()) })
 	return a, eb, workerRoute(host), out, dir

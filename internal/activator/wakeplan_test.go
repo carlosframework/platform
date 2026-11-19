@@ -187,7 +187,7 @@ func planActivator(t *testing.T, plan WakePlan) (*Service, *planGenBackend, *gen
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, b, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, b, reg)
 	a.gens = true // plan 1's switch, as CARLOS_SWAP=overlap sets it before New
 	evs := &genLog{}
 	a.OnGen = evs.add
@@ -198,9 +198,9 @@ func planActivator(t *testing.T, plan WakePlan) (*Service, *planGenBackend, *gen
 
 func shrinkFirstWake(t *testing.T, budget, reserve, settle time.Duration) {
 	t.Helper()
-	b, r, s, k := firstWakeBudget, firstWakeKillReserve, firstWakeSettle, firstWakeKillBound
-	firstWakeBudget, firstWakeKillReserve, firstWakeSettle = budget, reserve, settle
-	t.Cleanup(func() { firstWakeBudget, firstWakeKillReserve, firstWakeSettle, firstWakeKillBound = b, r, s, k })
+	setKnob(t, &firstWakeBudget, budget)
+	setKnob(t, &firstWakeKillReserve, reserve)
+	setKnob(t, &firstWakeSettle, settle)
 }
 
 func TestFirstWakeFallsBackToTheGoodBuildWithinTheBudget(t *testing.T) {
@@ -478,16 +478,14 @@ func TestAFirstWakeThatSurvivesSettles(t *testing.T) {
 }
 
 func TestFirstWakeWaitersGetTheLongerBudget(t *testing.T) {
-	old := wakeWaitBound
-	wakeWaitBound = 100 * time.Millisecond
-	t.Cleanup(func() { wakeWaitBound = old })
+	setKnob(t, &wakeWaitBound, 100*time.Millisecond)
 	shrinkFirstWake(t, 600*time.Millisecond, 200*time.Millisecond, time.Millisecond)
 	dir := t.TempDir()
 	good, next := stagedID(t, dir, "v1"), stagedID(t, dir, "v2")
 
 	first, b, _ := planActivator(t, WakePlan{Boot: next, Mode: ModeOverlap, FirstWake: true, Fallback: &good})
 	b.gate = make(chan struct{})
-	time.AfterFunc(250*time.Millisecond, func() { close(b.gate) })
+	afterTracked(250*time.Millisecond, func() { close(b.gate) })
 	done, err := first.beginRequest(context.Background(), testRoute("one.example.com"))
 	if err != nil {
 		t.Fatalf("a first wake's waiter gave up at the ordinary bound: %v", err)
@@ -496,7 +494,7 @@ func TestFirstWakeWaitersGetTheLongerBudget(t *testing.T) {
 
 	plain, b2, _ := planActivator(t, WakePlan{Boot: good, Mode: ModeOverlap})
 	b2.gate = make(chan struct{})
-	time.AfterFunc(250*time.Millisecond, func() { close(b2.gate) })
+	afterTracked(250*time.Millisecond, func() { close(b2.gate) })
 	if _, err := plain.beginRequest(context.Background(), testRoute("two.example.com")); !errors.Is(err, errWakeTimeout) {
 		t.Fatalf("an ordinary wake's waiter = %v, want errWakeTimeout at wakeWaitBound", err)
 	}
@@ -538,9 +536,7 @@ func TestAClaimedFirstWakeReportsLikeAnUnclaimedOne(t *testing.T) {
 // shrinkClaimStartBackoff sets startAdmitted's backoff base for one test.
 func shrinkClaimStartBackoff(t *testing.T, d time.Duration) {
 	t.Helper()
-	old := claimStartBackoff
-	claimStartBackoff = d
-	t.Cleanup(func() { claimStartBackoff = old })
+	setKnob(t, &claimStartBackoff, d)
 }
 
 // PF17: every claims-on launch refuses on this base (RoleLaunch.Start
@@ -575,7 +571,7 @@ func TestAPlannedClaimedWakeRefusesAtTheLaunchRecordingNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour, HostWrites: hostwrite.Config{Enabled: true}, Claims: &ClaimRuntime{Box: "box",
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour, HostWrites: hostwrite.Config{Enabled: true}, Claims: &ClaimRuntime{Box: "box",
 		Read: func(context.Context, string) (hostclaim.Observed, error) {
 			if reads.Add(1) == 1 {
 				return obs, nil
@@ -695,9 +691,7 @@ func stagedScript(t *testing.T, dir, ver, body string) release.StagedIdentity {
 func TestAPlannedFirstWakeOnTheRealExecBackendFallsBackInTime(t *testing.T) {
 	for _, layout := range []string{"flat", "foreign"} {
 		t.Run(layout, func(t *testing.T) {
-			oldBound := wakeWaitBound
-			wakeWaitBound = time.Second
-			t.Cleanup(func() { wakeWaitBound = oldBound })
+			setKnob(t, &wakeWaitBound, time.Second)
 			shrinkFirstWake(t, 4*time.Second, 2*time.Second, time.Millisecond) // B's health window: 2 s
 			// The floor shrinks with the window, or B (2 s) would never be
 			// exec'd under the spec's 20 s floor.
@@ -723,7 +717,7 @@ func TestAPlannedFirstWakeOnTheRealExecBackendFallsBackInTime(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, b, reg)
+			a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, b, reg)
 			a.gens = true
 			evs := &genLog{}
 			a.OnGen = evs.add
@@ -868,11 +862,11 @@ func TestAFailedWorkerFirstWakeFallsBackOnlyOnceItsCgroupIsEmpty(t *testing.T) {
 	a.Planner = func(context.Context, registry.Route) WakePlan {
 		return WakePlan{Boot: next, Mode: ModeOverlap, FirstWake: true, Fallback: &good}
 	}
-	go func() {
+	goTracked(func() {
 		waitFor(t, "the v2 child", func() bool { return len(b.calls()) == 1 })
 		time.Sleep(50 * time.Millisecond)
 		b.lastWorker().crash()
-	}()
+	})
 	_ = a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal"))
 	if calls := b.calls(); len(calls) != 1 {
 		t.Fatalf("spawns %v: the good build started beside the failed worker's unproven host cgroup", calls)
@@ -895,11 +889,11 @@ func TestAFailedWorkerFirstWakeFallsBackToTheGoodBuild(t *testing.T) {
 	a.Planner = func(context.Context, registry.Route) WakePlan {
 		return WakePlan{Boot: next, Mode: ModeOverlap, FirstWake: true, Fallback: &good}
 	}
-	go func() {
+	goTracked(func() {
 		waitFor(t, "the v2 child", func() bool { return len(b.calls()) == 1 })
 		time.Sleep(50 * time.Millisecond)
 		b.lastWorker().crash()
-	}()
+	})
 	if err := a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")); err != nil {
 		t.Fatalf("WakeWorker: %v, want the good build serving", err)
 	}
@@ -1258,9 +1252,7 @@ func TestBounceTextIsTheApprovedWording(t *testing.T) {
 // in milliseconds rather than the spec's seconds.
 func shrinkVerdictFloor(t *testing.T, floor time.Duration) {
 	t.Helper()
-	old := firstWakeMinVerdict
-	firstWakeMinVerdict = floor
-	t.Cleanup(func() { firstWakeMinVerdict = old })
+	setKnob(t, &firstWakeMinVerdict, floor)
 }
 
 // slowFirstCheck is a plan's selection gate whose first call, checkPlan's

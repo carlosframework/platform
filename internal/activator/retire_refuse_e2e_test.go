@@ -182,7 +182,7 @@ func TestRetiringCopyRefusedInBegin(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := &fakeBackend{}
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, b, reg1)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, b, reg1)
 	routes := &gatedRoutes{reg: reg1, release: make(chan struct{})}
 	a.Routes = routes
 	t.Cleanup(func() {

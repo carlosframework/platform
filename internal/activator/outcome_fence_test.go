@@ -130,9 +130,7 @@ func TestANewWakeWaitsForAFailedFirstWakesOutcome(t *testing.T) {
 // Before the fix the wake planned after the bound and could boot B again
 // without its record.
 func TestTheOutcomeFenceFailsClosed(t *testing.T) {
-	old := outcomeFenceWait
-	outcomeFenceWait = 200 * time.Millisecond
-	t.Cleanup(func() { outcomeFenceWait = old })
+	setKnob(t, &outcomeFenceWait, 200*time.Millisecond)
 	dir := t.TempDir()
 	next := stagedID(t, dir, "v2")
 	a, b, _ := planActivator(t, WakePlan{})
@@ -222,10 +220,10 @@ func TestAFirstWakeObserverDeliversItsOutcomeBeforeAdmissionReopens(t *testing.T
 		t.Fatal("Current showed the first wake while its failure was still being delivered: firstWatch was cleared first")
 	}
 	second := make(chan error, 1)
-	go func() {
+	goTracked(func() {
 		_, err := a.beginRequest(context.Background(), testRoute(host))
 		second <- err
-	}()
+	})
 	select {
 	case rec := <-saw:
 		close(o.release)

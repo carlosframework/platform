@@ -603,7 +603,7 @@ func TestANestedUnversionedLinkWithNoHookWakesAsToday(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, &leaselessExec{ExecBackend: eb, fb: &fakeBackend{}}, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, &leaselessExec{ExecBackend: eb, fb: &fakeBackend{}}, reg)
 	done, err := a.beginRequest(context.Background(), rt)
 	if err != nil {
 		t.Fatalf("a nested unversioned link with no hook did not wake: %v\nroot was asked:\n%s", err, ctl.joined())
@@ -674,7 +674,7 @@ func TestAUnitRouteOnASplitBackendKeepsTodaysWake(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, split, reg) // as agent.go builds it
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, split, reg) // as agent.go builds it
 	l := &execLog{}
 	a.BeforeExec = l.hook
 	unit.restoreFresh = true
@@ -857,7 +857,7 @@ func sidecarActivator(t *testing.T, live string) (*Service, *planGenBackend) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, b, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, b, reg)
 	b.sidecarStaged = true
 	if live != "" {
 		b.fakeBackend.setIdentity(live)
@@ -1080,9 +1080,7 @@ func TestAWorkerTokenMintFailureDropsThePendingBuild(t *testing.T) {
 	a, b, _, _, _ := stagedActivator(t)
 	b.fakeBackend.setIdentity("v1")
 	a.GenerationsFile = filepath.Join(t.TempDir(), "zdd", "generations.json")
-	old := randRead
-	randRead = func([]byte) (int, error) { return 0, errors.New("entropy pool exhausted") }
-	defer func() { randRead = old }()
+	setKnob(t, &randRead, func([]byte) (int, error) { return 0, errors.New("entropy pool exhausted") })
 	host := "bot.x.internal"
 	if err := a.WakeWorker(testWorkerRoute(host)); err == nil || !strings.Contains(err.Error(), "mint worker token") {
 		t.Fatalf("WakeWorker = %v, want the mint failure", err)

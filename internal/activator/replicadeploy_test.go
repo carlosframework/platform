@@ -313,9 +313,7 @@ func TestReplicaReturnsAfterDeploy(t *testing.T) {
 // that is closed, a hold, or a box without the permit swaps nothing. An
 // admission ticket left open across the swap does not hold it up (R8).
 func TestReplicaSwapAcksOnlyAfterProof(t *testing.T) {
-	prev := swapSettle
-	swapSettle = 20 * time.Millisecond
-	t.Cleanup(func() { swapSettle = prev })
+	setKnob(t, &swapSettle, 20*time.Millisecond)
 	permitted := replicaAttempt("released", replicas.Swap{Order: []string{"a", "b"}, Completed: []string{"a"}, ActiveBox: "b", Permit: 5})
 	ctx := context.Background()
 
@@ -463,9 +461,7 @@ func TestReplicaReturnsAfterDeployWithStaleInstall(t *testing.T) {
 // unproven stop: no answer until its stop is proven, then kept, never a
 // second swap. A permit whose pointer moved on still switches.
 func TestReplicaSwapProofOnlySteps(t *testing.T) {
-	prev := swapSettle
-	swapSettle = 20 * time.Millisecond
-	t.Cleanup(func() { swapSettle = prev })
+	setKnob(t, &swapSettle, 20*time.Millisecond)
 	ctx := context.Background()
 	permit := replicas.Swap{Order: []string{"a", "b"}, Completed: []string{"a"}, ActiveBox: "b", Permit: 5}
 	halted := permit
@@ -551,9 +547,7 @@ func TestReplicaSwapProofOnlySteps(t *testing.T) {
 // resolves and the deploy halts instead of staying open. Nothing restarts
 // a worker to try for a clean proof.
 func TestReplicaSwapWaitsForWorkers(t *testing.T) {
-	prev := swapSettle
-	swapSettle = 20 * time.Millisecond
-	t.Cleanup(func() { swapSettle = prev })
+	setKnob(t, &swapSettle, 20*time.Millisecond)
 	ctx := context.Background()
 	// A worker that never starts is judged against its start bound
 	// (TestReplicaSwapWorkerProofTiming, fix round 3).
@@ -621,9 +615,7 @@ func TestReplicaWakeAndAdoptLaggingPointer(t *testing.T) {
 // to it finishes (its drain), while successor requests keep arriving, are
 // served and are never awaited; the answer follows the stop proof.
 func TestReplicaSwapRetiresAfterRoutedRequests(t *testing.T) {
-	prev := swapSettle
-	swapSettle = 20 * time.Millisecond
-	t.Cleanup(func() { swapSettle = prev })
+	setKnob(t, &swapSettle, 20*time.Millisecond)
 	r := newReplicaSetRig(t, "b", replicaAttempt("released", replicas.Swap{Order: []string{"a", "b"}, Completed: []string{"a"}, ActiveBox: "b", Permit: 5}))
 	r.awake(t)
 	old, _ := r.a.Current(r.rt.Host)
@@ -639,9 +631,9 @@ func TestReplicaSwapRetiresAfterRoutedRequests(t *testing.T) {
 		}
 	})
 	out := make(chan SwapResult, 1)
-	go func() {
+	goTracked(func() {
 		out <- r.a.ReplicaSwap(context.Background(), r.attempt(CauseRelease, ModeOverlap), *r.store.snapshot(), "b", newestOne)
-	}()
+	})
 	waitFor(t, "the old generation's drain", func() bool {
 		p.mu.Lock()
 		defer p.mu.Unlock()
@@ -680,9 +672,7 @@ func TestReplicaSwapRetiresAfterRoutedRequests(t *testing.T) {
 // that never started is answered "workers failed" only after residentPoll
 // + workerStartBound from its registration, which bounds the wait.
 func TestReplicaSwapWorkerProofTiming(t *testing.T) {
-	prev := swapSettle
-	swapSettle = 20 * time.Millisecond
-	t.Cleanup(func() { swapSettle = prev })
+	setKnob(t, &swapSettle, 20*time.Millisecond)
 	ctx := context.Background()
 	setup := func(t *testing.T) (*replicaSetRig, *fakeWorkerBackend) {
 		r := newReplicaSetRig(t, "b", replicaAttempt("released", replicas.Swap{Order: []string{"a", "b"}, Completed: []string{"a"}, ActiveBox: "b", Permit: 5}))

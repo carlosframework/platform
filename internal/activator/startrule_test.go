@@ -207,7 +207,7 @@ func wakeOn(t *testing.T, eb *ExecBackend, rt registry.Route, tweak func(*ruleBa
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { reg.Close() })
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, rb, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, rb, reg)
 	release, err := a.beginRequest(context.Background(), rt)
 	if err == nil {
 		release()
@@ -457,11 +457,11 @@ func recordDurability(t *testing.T, fail func(dir string) error) *[]string {
 	t.Helper()
 	var ops []string
 	prevRename, prevSync := setAsideRename, durableSync
-	setAsideRename = func(sd, sn, dd, dn string) error {
+	setKnob(t, &setAsideRename, func(sd, sn, dd, dn string) error {
 		ops = append(ops, "rename "+filepath.Join(sd, sn)+" -> "+filepath.Join(dd, dn))
 		return prevRename(sd, sn, dd, dn)
-	}
-	durableSync = func(dir string) error {
+	})
+	setKnob(t, &durableSync, func(dir string) error {
 		ops = append(ops, "sync "+dir)
 		if fail != nil {
 			if err := fail(dir); err != nil {
@@ -469,8 +469,7 @@ func recordDurability(t *testing.T, fail func(dir string) error) *[]string {
 			}
 		}
 		return prevSync(dir)
-	}
-	t.Cleanup(func() { setAsideRename, durableSync = prevRename, prevSync })
+	})
 	return &ops
 }
 

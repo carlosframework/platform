@@ -19,7 +19,7 @@ func testActivatorSlots(t *testing.T, slots int) (*Service, *fakeBackend) {
 	if err != nil {
 		t.Fatalf("open registry: %v", err)
 	}
-	return New(Config{Bucket: "test-bucket", Idle: time.Minute, WakeSlots: slots}, b, reg), b
+	return newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Minute, WakeSlots: slots}, b, reg), b
 }
 
 // A burst of first requests to different hosts (#524) wakes at most
@@ -212,13 +212,13 @@ func TestWakeSlotQueuedFirstWakeStillExecsTheCandidate(t *testing.T) {
 	a.wakeSlots = make(chan struct{}, 1)
 	hold := a.acquireWakeSlot(context.Background(), "other.example.com")
 	out := make(chan error, 1)
-	go func() {
+	goTracked(func() {
 		done, err := a.beginRequest(context.Background(), testRoute("one.example.com"))
 		if err == nil {
 			done()
 		}
 		out <- err
-	}()
+	})
 	time.Sleep(2500 * time.Millisecond)
 	if gens := b.started(); len(gens) != 0 {
 		t.Fatalf("spawned %+v while every slot was held", gens)

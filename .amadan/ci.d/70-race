@@ -1,14 +1,15 @@
 #!/bin/sh
 # The race detector over the packages with real concurrency: the edge
-# (servers, pollers, the tunnel), the host agent's loops and lease handling, and the two packages those
-# loops call into for AWS and systemd, internal/rootaws and
-# internal/systemd. `make race` is the one definition; this step only
-# runs it, so a developer gets the same answer with the same command.
+# (servers, pollers, the tunnel), the activator (wakes, stops, swaps), the
+# host agent's loops and lease handling, and the two packages those loops
+# call into for AWS and systemd, internal/rootaws and internal/systemd.
+# `make race` is the one definition; this step only runs it, so a developer
+# gets the same answer with the same command.
 #
 # The tests in those packages, with -race, dealt onto shards and fenced by
 # .amadan/test-gate.sh exactly as `make test` deals its own (GATE_RACE=1;
 # RACE_SPLIT in that file names the packages and how many shards each).
-# Every test of edge, rootaws and systemd, less one (RACE_SKIP); of
+# Every test of edge, activator, rootaws and systemd, less one (RACE_SKIP); of
 # internal/host only the tests named for a loop or a lease (RACE_ONLY),
 # because its whole suite under -race is far past this step's budget.
 # Its own step, not part of 10-gate: -race compiles the packages again and
@@ -18,12 +19,6 @@
 # Left out, each for a reason:
 #   - the root package: its e2e tests build the CLI many times over, too
 #     slow under -race;
-#   - internal/activator: 45 tests shrink a package-level timing knob and
-#     put it back in a cleanup while the wake they started is still
-#     running, so the restore races the wake's read. The race is in how
-#     the tests end, not in production, where the knobs never change. It
-#     joins this step once those tests wait for their wakes, or the knobs
-#     stop being plain variables;
 #   - internal/lease: litestream v0.5.14's Store.Close closes the database
 #     while its own snapshot monitor still reads it (a race inside the
 #     dependency, fixed upstream in v0.5.18, which stops the monitors

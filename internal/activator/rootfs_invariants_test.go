@@ -650,9 +650,7 @@ var rootfsProofHandles = map[string]func(t *testing.T, r *rootfsProofRig){
 		r.noBinaryVerb(t)
 	},
 	"rootfs cmdUnit": func(t *testing.T, r *rootfsProofRig) {
-		old := roleEmptyBound
-		roleEmptyBound = 100 * time.Millisecond
-		t.Cleanup(func() { roleEmptyBound = old })
+		setKnob(t, &roleEmptyBound, 100*time.Millisecond)
 		r.ctl.cmdStatusRootfs = instancectl.CmdStatus{InvocationID: "inv-r", State: instancectl.CmdRunning}
 		r.ctl.cmdStatus = instancectl.CmdStatus{InvocationID: "inv-r", State: instancectl.CmdGone} // the binary unit's answer
 		u := &cmdUnit{b: r.b, rt: r.rt, role: instancectl.RoleCmd, inv: "inv-r", io: oneShotIO{out: emptyCmdStream(t), errs: emptyCmdStream(t)}}
@@ -677,9 +675,8 @@ var rootfsProofHandles = map[string]func(t *testing.T, r *rootfsProofRig){
 	// start, poll and stop name it, and its settle stays unproven while
 	// that unit's group is populated, whatever the binary unit answers.
 	"release cmdUnit (StartRelease)": func(t *testing.T, r *rootfsProofRig) {
-		oldEmpty, oldGrace := roleEmptyBound, cmdAcceptGrace
-		roleEmptyBound, cmdAcceptGrace = 100*time.Millisecond, 20*time.Millisecond
-		t.Cleanup(func() { roleEmptyBound, cmdAcceptGrace = oldEmpty, oldGrace })
+		setKnob(t, &roleEmptyBound, 100*time.Millisecond)
+		setKnob(t, &cmdAcceptGrace, 20*time.Millisecond)
 		id := stagedRootfsIdentity(t, r.b, "v2")
 		r.ctl.cmdInv = "inv-rel"
 		r.ctl.cmdStatusRootfs = instancectl.CmdStatus{InvocationID: "inv-rel", State: instancectl.CmdRunning}
@@ -719,9 +716,7 @@ var rootfsProofHandles = map[string]func(t *testing.T, r *rootfsProofRig){
 	// launch file stays, and root is never asked to kill a worker. Proven
 	// once the group empties.
 	"rootfs worker unitProc": func(t *testing.T, r *rootfsProofRig) {
-		old := roleEmptyBound
-		roleEmptyBound = 100 * time.Millisecond
-		t.Cleanup(func() { roleEmptyBound = old })
+		setKnob(t, &roleEmptyBound, 100*time.Millisecond)
 		unit := instancectl.WorkerUnitName(r.rt.Host, "jobs")
 		r.mu.Lock()
 		r.unit[unit] = [2]string{"active", "inv1"}
@@ -783,9 +778,7 @@ var rootfsProofHandles = map[string]func(t *testing.T, r *rootfsProofRig){
 // stays open until that proof; and the lease's kill of it names the tty
 // unit and stays unproven while its group is populated.
 func rootfsSessionProofRow(t *testing.T, r *rootfsProofRig) {
-	old := roleEmptyBound
-	roleEmptyBound = 100 * time.Millisecond
-	t.Cleanup(func() { roleEmptyBound = old })
+	setKnob(t, &roleEmptyBound, 100*time.Millisecond)
 	unit := instancectl.RootfsUnitName(instancectl.RoleTTY, r.rt.Host)
 	r.mu.Lock()
 	r.unit[unit] = [2]string{"active", "inv-t"}
@@ -849,9 +842,7 @@ func rootfsSessionProofRow(t *testing.T, r *rootfsProofRig) {
 // lease's kill of it (KillOneShot through SplitBackend) names it too and
 // stays unproven while its group is populated.
 func rootfsRunProofRow(t *testing.T, r *rootfsProofRig) {
-	old := roleEmptyBound
-	roleEmptyBound = 100 * time.Millisecond
-	t.Cleanup(func() { roleEmptyBound = old })
+	setKnob(t, &roleEmptyBound, 100*time.Millisecond)
 	r.ctl.cmdInv = "inv-r"
 	r.ctl.cmdStatusRootfs = instancectl.CmdStatus{InvocationID: "inv-r", State: instancectl.CmdRunning}
 	r.ctl.cmdStatus = instancectl.CmdStatus{InvocationID: "inv-r", State: instancectl.CmdGone} // the binary unit's answer

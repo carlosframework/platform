@@ -1688,6 +1688,15 @@ type Service struct {
 	// wakes' reapers (reapUnprovenWake). Nothing in the agent waits on it;
 	// tests do, before their files go (#897).
 	background atomic.Int64
+	// leaseWork counts each lease watch and the one-shot stops a short lease
+	// starts from it. Production never waits on it: it is how a test knows that
+	// work has ended before it restores a timing setting the work reads.
+	leaseWork sync.WaitGroup
+	// leaseWatchStop, once closed, ends every lease watch of this Service,
+	// whether or not its entry is still in a.entries. It is nil in
+	// production, so the watch's case on it never fires; a test makes it
+	// before the Service starts and closes it before restoring a setting.
+	leaseWatchStop chan struct{}
 
 	// schedMu guards schedFences, each host's schedule write fence
 	// (schedfence.go). It is never held with a.mu or a fence's own lock.

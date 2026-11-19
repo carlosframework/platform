@@ -278,7 +278,7 @@ func newSwapFixtureOn(t *testing.T, wrap func(*fakeSwapBackend) Backend) *swapFi
 	if wrap != nil {
 		be = wrap(b)
 	}
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, be, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, be, reg)
 	a.gens = true // plan 1's switch, as plan 5 sets it from CARLOS_SWAP
 	a.now = clk.now
 	a.genHealth = func(context.Context, Gen) error { return nil }

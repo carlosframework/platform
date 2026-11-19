@@ -296,16 +296,14 @@ func TestRestoreStagingFallback(t *testing.T) {
 	// passes — exactly when the fake bucket holds objects under the prefix
 	// it was pointed at, which is the promotion's observable effect.
 	var restoredFrom []string
-	oldRestore := restoreReplica
-	restoreReplica = func(_ context.Context, dbPath, bucket, prefix, region string) (bool, error) {
+	setKnob(t, &restoreReplica, func(_ context.Context, dbPath, bucket, prefix, region string) (bool, error) {
 		objs, _ := f.List(context.Background(), bucket, prefix)
 		if len(objs) == 0 {
 			return false, nil
 		}
 		restoredFrom = append(restoredFrom, bucket+"/"+prefix)
 		return true, writeMinimalSQLite(dbPath)
-	}
-	defer func() { restoreReplica = oldRestore }()
+	})
 
 	// Nothing staged, nothing own: plain fresh boot (restored=false→fresh=true).
 	fresh, err := b.Restore(ctx, rt)
@@ -389,16 +387,14 @@ func TestRestoreIgnoresMoveReceipts(t *testing.T) {
 	}
 
 	var restoredFrom []string
-	oldRestore := restoreReplica
-	restoreReplica = func(_ context.Context, dbPath, bucket, prefix, region string) (bool, error) {
+	setKnob(t, &restoreReplica, func(_ context.Context, dbPath, bucket, prefix, region string) (bool, error) {
 		objs, _ := f.List(context.Background(), bucket, prefix)
 		if len(objs) == 0 {
 			return false, nil
 		}
 		restoredFrom = append(restoredFrom, bucket+"/"+prefix)
 		return true, writeMinimalSQLite(dbPath)
-	}
-	defer func() { restoreReplica = oldRestore }()
+	})
 
 	// Receipts alone: a fresh boot, nothing promoted, receipts untouched.
 	f.put(b.Cfg.Bucket, receipts, "r1")
@@ -643,9 +639,7 @@ func (r *recordingStrict) seen() []string {
 // under a deadline) and then closed. With Strict false or unset the plain
 // spawn runs exactly as before and the seam is never asked.
 func TestSpawnUnderAMoveIsStrictOrRefused(t *testing.T) {
-	old := spawnHealthTimeout
-	spawnHealthTimeout = 300 * time.Millisecond
-	t.Cleanup(func() { spawnHealthTimeout = old })
+	setKnob(t, &spawnHealthTimeout, 300*time.Millisecond)
 	host := "strict.example.com"
 	// argvPath is the recorder's first file: once it exists and the child
 	// has exited, the health wait the recorder never answers is over.
@@ -862,9 +856,7 @@ func (f *flakyStrict) Close() error {
 // succeeds, strict spawns work again. A drain that succeeded is not
 // repeated when only the close failed.
 func TestStrictCleanupIsRetriedAndRefusesUntilItSucceeds(t *testing.T) {
-	old := spawnHealthTimeout
-	spawnHealthTimeout = 300 * time.Millisecond
-	t.Cleanup(func() { spawnHealthTimeout = old })
+	setKnob(t, &spawnHealthTimeout, 300*time.Millisecond)
 	host := "retry.example.com"
 	for name, tc := range map[string]struct {
 		killFails, closeFails int
@@ -874,9 +866,7 @@ func TestStrictCleanupIsRetriedAndRefusesUntilItSucceeds(t *testing.T) {
 		"the close fails once": {0, 1, "start,kill-and-empty,close failed,close"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			oldBackoff := strictCleanupBackoff
-			strictCleanupBackoff = []time.Duration{400 * time.Millisecond, 400 * time.Millisecond}
-			t.Cleanup(func() { strictCleanupBackoff = oldBackoff })
+			setKnob(t, &strictCleanupBackoff, []time.Duration{400 * time.Millisecond, 400 * time.Millisecond})
 			b := testExecBackend(t)
 			b.Cgroups = delegatedManager(t)
 			b.strictPreflight = func() error { return nil }
@@ -954,9 +944,7 @@ func TestStrictCleanupIsRetriedAndRefusesUntilItSucceeds(t *testing.T) {
 // When it runs out the handle is kept and the host's strict spawns stay
 // refused: a group that never drained may still hold a process.
 func TestStrictCleanupGivesUpButStaysRefused(t *testing.T) {
-	oldBackoff := strictCleanupBackoff
-	strictCleanupBackoff = []time.Duration{10 * time.Millisecond, 10 * time.Millisecond}
-	t.Cleanup(func() { strictCleanupBackoff = oldBackoff })
+	setKnob(t, &strictCleanupBackoff, []time.Duration{10 * time.Millisecond, 10 * time.Millisecond})
 	host := "stuck.example.com"
 	b := testExecBackend(t)
 	h := &flakyStrict{recordingStrict: newRecordingStrict(), killFails: 100}
@@ -1064,9 +1052,7 @@ func (d *dirStrict) Close() error {
 // strict spawns work afterwards. Meanwhile any spawn of the host, an
 // ordinary one included (Strict switched off), is refused and never runs.
 func TestPendingStrictCleanupOwnsTheGroup(t *testing.T) {
-	old := spawnHealthTimeout
-	spawnHealthTimeout = 300 * time.Millisecond
-	t.Cleanup(func() { spawnHealthTimeout = old })
+	setKnob(t, &spawnHealthTimeout, 300*time.Millisecond)
 	host := "owned.example.com"
 	for name, tc := range map[string]struct {
 		killFails, closeFails int
@@ -1076,9 +1062,7 @@ func TestPendingStrictCleanupOwnsTheGroup(t *testing.T) {
 		"a transient close failure on an empty group": {0, 1, "start,kill-and-empty,close failed,close"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			oldBackoff := strictCleanupBackoff
-			strictCleanupBackoff = []time.Duration{500 * time.Millisecond, 500 * time.Millisecond}
-			t.Cleanup(func() { strictCleanupBackoff = oldBackoff })
+			setKnob(t, &strictCleanupBackoff, []time.Duration{500 * time.Millisecond, 500 * time.Millisecond})
 			b := testExecBackend(t)
 			b.Cgroups = delegatedManager(t)
 			b.strictPreflight = func() error { return nil }
@@ -1214,9 +1198,7 @@ func hookAt(point string, fn func()) func(string) {
 // itself; an exit that runs once any owner exists, live or pending, removes
 // nothing. A strict child whose cleanup then fails keeps its directory.
 func TestAnOlderExitCannotRemoveANewOwnersGroup(t *testing.T) {
-	oldBackoff := strictCleanupBackoff
-	strictCleanupBackoff = []time.Duration{time.Hour}
-	t.Cleanup(func() { strictCleanupBackoff = oldBackoff })
+	setKnob(t, &strictCleanupBackoff, []time.Duration{time.Hour})
 	host := "race.example.com"
 	b := testExecBackend(t)
 	b.Cgroups = delegatedManager(t)
@@ -1238,11 +1220,11 @@ func TestAnOlderExitCannotRemoveANewOwnersGroup(t *testing.T) {
 	var settle func()
 	var cmd *exec.Cmd
 	b.strictHook = hookAt("exit-cleanup-checked", func() {
-		go func() {
+		goTracked(func() {
 			var err error
 			cmd, settle, err = b.spawnInCgroup(registry.Route{Host: host}, func() *exec.Cmd { return exec.Command("/bin/true") })
 			spawned <- err
-		}()
+		})
 		select {
 		case err := <-spawned:
 			t.Errorf("a strict spawn took the host while an exit held its gate: %v", err)
@@ -1283,9 +1265,7 @@ func TestAnOlderExitCannotRemoveANewOwnersGroup(t *testing.T) {
 // only ever read and written under the host gate, so -race stays quiet
 // however the two interleave.
 func TestAPendingTransitionRacesARefusal(t *testing.T) {
-	oldBackoff := strictCleanupBackoff
-	strictCleanupBackoff = []time.Duration{time.Hour}
-	t.Cleanup(func() { strictCleanupBackoff = oldBackoff })
+	setKnob(t, &strictCleanupBackoff, []time.Duration{time.Hour})
 	host := "transition.example.com"
 	b := testExecBackend(t)
 	b.Strict = func(string) bool { return false }
@@ -1314,7 +1294,7 @@ func TestAPendingTransitionRacesARefusal(t *testing.T) {
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
 		looping.Add(1)
-		go func() {
+		goTracked(func() {
 			defer wg.Done()
 			first := true
 			for {
@@ -1333,7 +1313,7 @@ func TestAPendingTransitionRacesARefusal(t *testing.T) {
 				default:
 				}
 			}
-		}()
+		})
 	}
 	looping.Wait()
 	b.settleStrict(host2, o2) // turns pending while the refusals run
@@ -1413,9 +1393,7 @@ func TestAStalledStartBlocksOnlyItsHost(t *testing.T) {
 // never taken (held by the test throughout, a spawn that wanted it would
 // hang).
 func TestSwitchedOffSpawnsTakeNoNewLock(t *testing.T) {
-	old := spawnHealthTimeout
-	spawnHealthTimeout = 300 * time.Millisecond
-	t.Cleanup(func() { spawnHealthTimeout = old })
+	setKnob(t, &spawnHealthTimeout, 300*time.Millisecond)
 	b := testExecBackend(t)
 	b.Cgroups = delegatedManager(t)
 	host := "off.example.com"
@@ -1423,7 +1401,7 @@ func TestSwitchedOffSpawnsTakeNoNewLock(t *testing.T) {
 	b.strictMu.Lock()
 	defer b.strictMu.Unlock()
 	done := make(chan struct{})
-	go func() {
+	goTracked(func() {
 		defer close(done)
 		rt := registry.Route{Host: host, Kind: "instance", Socket: filepath.Join(t.TempDir(), "i.sock")}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1432,7 +1410,7 @@ func TestSwitchedOffSpawnsTakeNoNewLock(t *testing.T) {
 		if proc != nil {
 			_ = proc.Stop(context.Background())
 		}
-	}()
+	})
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
@@ -1441,7 +1419,7 @@ func TestSwitchedOffSpawnsTakeNoNewLock(t *testing.T) {
 	waitForFile(t, argvPath, time.Second)
 	// The exit path's call, again, with the lock held.
 	cleaned := make(chan struct{})
-	go func() { b.cleanupHost(host); close(cleaned) }()
+	goTracked(func() { b.cleanupHost(host); close(cleaned) })
 	select {
 	case <-cleaned:
 	case <-time.After(2 * time.Second):
@@ -1465,15 +1443,13 @@ func TestRestoreDoesNotPromoteStagingUnderPhase1(t *testing.T) {
 	host := "moved.example.com"
 	rt := registry.Route{Host: host, Kind: "instance", Socket: filepath.Join(t.TempDir(), "i.sock")}
 
-	oldRestore := restoreReplica
-	restoreReplica = func(_ context.Context, dbPath, bucket, prefix, region string) (bool, error) {
+	setKnob(t, &restoreReplica, func(_ context.Context, dbPath, bucket, prefix, region string) (bool, error) {
 		objs, _ := f.List(context.Background(), bucket, prefix)
 		if len(objs) == 0 {
 			return false, nil
 		}
 		return true, writeMinimalSQLite(dbPath)
-	}
-	defer func() { restoreReplica = oldRestore }()
+	})
 
 	// The legacy shape and the Phase 1 shape (moves/<host>/<op>/...).
 	f.put(b.Cfg.Bucket, "moves/"+host+"/generations/a/snapshot", "e1")

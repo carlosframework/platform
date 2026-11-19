@@ -1060,10 +1060,10 @@ func TestHAWakeDoesNotWaitForRetirement(t *testing.T) {
 		err error
 	}
 	woke := make(chan result, 1)
-	go func() {
+	goTracked(func() {
 		e, err := s.wakeForTest(context.Background())
 		woke <- result{e, err}
-	}()
+	})
 	select {
 	case <-blk.entered:
 	case <-time.After(30 * time.Second):
@@ -1079,7 +1079,7 @@ func TestHAWakeDoesNotWaitForRetirement(t *testing.T) {
 		t.Fatalf("wake: %+v %v, want awake while retirement is held", r.e, r.err)
 	}
 	retired := make(chan struct{})
-	go func() { s.b.retiring.Wait(); close(retired) }()
+	goTracked(func() { s.b.retiring.Wait(); close(retired) })
 	select {
 	case <-retired:
 		t.Fatal("retirement finished while its listing was held")

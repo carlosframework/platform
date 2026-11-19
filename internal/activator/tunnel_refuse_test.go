@@ -58,7 +58,7 @@ func newRefuseBox(t *testing.T, rt registry.Route) *refuseBox {
 	if err != nil {
 		t.Fatal(err)
 	}
-	x.a = New(Config{Bucket: "test-bucket", Idle: time.Hour}, x.b, reg)
+	x.a = newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, x.b, reg)
 	x.a.Startup = make(chan struct{})
 	//lint:ignore SA1019 drives the x/net ClientConn the hub uses in production (internal/edge/tunnel.go)
 	conns := make(chan *http2.ClientConn, 1)
@@ -169,7 +169,7 @@ func TestServeRefusesBeforeAppRead(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, b, reg)
+		a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, b, reg)
 		a.Startup = make(chan struct{})
 		a.lifeStop()
 		w := httptest.NewRecorder()

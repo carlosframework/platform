@@ -379,7 +379,7 @@ func newWorkerRig(t *testing.T, rt registry.Route, workers ...string) *workerRig
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, wb, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, wb, reg)
 	a.now = clk.now
 	lc := &leaseClock{t0: time.Now()}
 	a.leaseNow = lc.now
@@ -1556,7 +1556,7 @@ func TestRootfsWorkersReport(t *testing.T) {
 func TestWorkersThroughTheProductionBackendInTheService(t *testing.T) {
 	b, ctl, rt, units := newWorkerBackend(t)
 	pb := productionBackend(t, b)
-	a := New(Config{Bucket: "test-bucket"}, pb, nil)
+	a := newTrackedService(t, Config{Bucket: "test-bucket"}, pb, nil)
 	armRootfsForTest(a)
 	t.Cleanup(func() { a.Shutdown(context.Background()) })
 	web, g := startWorkerWeb(t, b, ctl, rt, units, "SHOP_MODE=live\n")
@@ -1760,7 +1760,7 @@ func TestWorkerGateStrayRule(t *testing.T) {
 // watch (or with a replica that has no lease signal, which the tick
 // watches).
 func TestRootfsWorkerInstallNeedsTheLeaseWatch(t *testing.T) {
-	a := New(Config{Bucket: "test-bucket"}, &fakeBackend{}, nil)
+	a := newTrackedService(t, Config{Bucket: "test-bucket"}, &fakeBackend{}, nil)
 	signal := newOwnedRep(&fakeRep{}, time.Now().Add(time.Hour))
 	t.Cleanup(func() { signal.timer.Stop() })
 	lost := &fakeRep{}
@@ -1809,9 +1809,8 @@ func TestRootfsWorkerInstallNeedsTheLeaseWatch(t *testing.T) {
 // and so workerStartLead. Not parallel: they are package vars.
 func shrinkWorkerBounds(t *testing.T, start, proof time.Duration) {
 	t.Helper()
-	oldStart, oldProof := workerStartBound, workerProofBound
-	workerStartBound, workerProofBound = start, proof
-	t.Cleanup(func() { workerStartBound, workerProofBound = oldStart, oldProof })
+	setKnob(t, &workerStartBound, start)
+	setKnob(t, &workerProofBound, proof)
 }
 
 // [C7; Astra W1 r1 P1, r2 P2] Every worker is stopped and proven before

@@ -92,7 +92,7 @@ func TestHAShutdownFinalDeadlineReservesMarker(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	deadline, _ := ctx.Deadline()
 	done := make(chan struct{})
-	go func() { s.a.Shutdown(ctx); close(done) }()
+	goTracked(func() { s.a.Shutdown(ctx); close(done) })
 	t.Cleanup(func() { close(abort); cancel(); <-done; <-e.stopped })
 	f := awaitShutdownCall(t, final)
 	if remaining := f.deadline.Sub(f.at); remaining < 500*time.Millisecond || remaining > time.Second {
@@ -119,7 +119,7 @@ func TestHAShutdownStuckFinishWritesNoMarker(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	deadline, _ := ctx.Deadline()
 	done := make(chan struct{})
-	go func() { s.a.Shutdown(ctx); close(done) }()
+	goTracked(func() { s.a.Shutdown(ctx); close(done) })
 	t.Cleanup(func() { close(unblock); cancel(); <-done; <-e.stopped })
 	select {
 	case <-entered:
@@ -204,7 +204,7 @@ func TestHAShutdownJoinsMarker(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	done := make(chan struct{})
-	go func() { s.a.Shutdown(ctx); close(done) }()
+	goTracked(func() { s.a.Shutdown(ctx); close(done) })
 	t.Cleanup(func() {
 		select {
 		case <-unblock:

@@ -835,11 +835,9 @@ func TestHibernationRestoreKeepsTheInstanceKey(t *testing.T) {
 	if !wellFormedInstanceKey(key) {
 		t.Fatal("the first start minted no key")
 	}
-	old := restoreReplica
-	restoreReplica = func(_ context.Context, dbPath, bucket, prefix, region string) (bool, error) {
+	setKnob(t, &restoreReplica, func(_ context.Context, dbPath, bucket, prefix, region string) (bool, error) {
 		return true, writeMinimalSQLite(dbPath)
-	}
-	t.Cleanup(func() { restoreReplica = old })
+	})
 	_ = os.Remove(filepath.Join(b.DataDir, host+".db")) // hibernated: the database is gone
 	rt := registry.Route{Host: host, Kind: "instance", Socket: tmpSock(t)}
 	if fresh, err := b.Restore(context.Background(), rt); err != nil || fresh {

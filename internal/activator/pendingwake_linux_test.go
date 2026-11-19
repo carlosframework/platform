@@ -204,7 +204,7 @@ func fleetBox(t *testing.T, name string, lock *sharedLock, bucket *fleetBucket, 
 	}
 	box := &leasedBox{ruleBackend: &ruleBackend{fakeBackend: &fakeBackend{}, eb: eb, t: t},
 		t: t, name: name, lock: lock, bucket: bucket, dbPath: rt.DBPath}
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, box, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, box, reg)
 	a.Routes = reg
 	return a, box, reg
 }
@@ -272,13 +272,13 @@ func TestPendingWakeDoesNotBootAStaleCopy(t *testing.T) {
 
 			// A's wake reads its route and waits for the lease.
 			woke := make(chan error, 1)
-			go func() {
+			goTracked(func() {
 				release, err := aSvc.beginRequest(context.Background(), rtA)
 				if err == nil {
 					release()
 				}
 				woke <- err
-			}()
+			})
 			select {
 			case <-boxA.entered:
 			case <-time.After(10 * time.Second):
@@ -378,13 +378,13 @@ func TestRetirementFencesAPendingWake(t *testing.T) {
 	a, box, _ := fleetBox(t, "pi-1", lock, bucket, eb, rt)
 	box.gate, box.entered = make(chan struct{}), make(chan struct{})
 	woke := make(chan error, 1)
-	go func() {
+	goTracked(func() {
 		release, err := a.beginRequest(context.Background(), rt)
 		if err == nil {
 			release()
 		}
 		woke <- err
-	}()
+	})
 	<-box.entered
 	a.RetireExcept(map[string]bool{})
 	close(box.gate)
@@ -935,7 +935,7 @@ func TestUnlabelledWakeFencedWhenLabelledWhileWaitingForTheLease(t *testing.T) {
 	asFleetBox(r.a, "pi-1", store)
 	r.box.gate, r.box.entered = make(chan struct{}), make(chan struct{})
 	woke := make(chan error, 1)
-	go func() { woke <- r.wake(r.a) }()
+	goTracked(func() { woke <- r.wake(r.a) })
 	select {
 	case <-r.box.entered:
 	case <-time.After(10 * time.Second):
@@ -979,7 +979,7 @@ func TestFenceHoldsAfterAgentRestartBeforeReconcile(t *testing.T) {
 	r.bucket.upload(t, newer)
 	moveRecord(t, store, "", "pi-2", assignB)
 
-	restarted := New(Config{Bucket: "test-bucket", Idle: time.Hour}, r.box, r.reg)
+	restarted := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, r.box, r.reg)
 	restarted.Routes = r.reg
 	asFleetBox(restarted, "pi-1", store)
 	t.Cleanup(func() { restarted.Shutdown(context.Background()) })
@@ -1443,7 +1443,7 @@ func newCheckpointRig(t *testing.T, region string) *checkpointRig {
 		t.Fatal(err)
 	}
 	r := &checkpointRig{fx: fx, b: b, rt: rt, prefix: b.Cfg.hibernatePrefix(rt.Host), log: captureLog(t), kept: make(chan string, 8)}
-	r.a = New(Config{Bucket: fx.Bucket, Idle: time.Hour}, b, reg)
+	r.a = newTrackedService(t, Config{Bucket: fx.Bucket, Idle: time.Hour}, b, reg)
 	r.a.checkpointKept = func(host string) { r.kept <- host }
 	// Whatever a test leaves running stops before the fixture closes,
 	// unless the test shut the agent down itself.
@@ -1741,10 +1741,10 @@ func (r *checkpointRig) shutdownSpent(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	done := make(chan struct{})
-	go func() {
+	goTracked(func() {
 		r.a.Shutdown(ctx)
 		close(done)
-	}()
+	})
 	select {
 	case <-done:
 	case <-time.After(30 * time.Second):

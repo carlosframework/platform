@@ -134,9 +134,7 @@ func TestAShedRespawnChildIsRetainedUntilItsExitIsProven(t *testing.T) {
 		name := map[bool]string{false: "the shed Stop fails", true: "the shed Stop blocks past the stop's respawn wait"}[blocked]
 		t.Run(name, func(t *testing.T) {
 			if blocked {
-				old := respawnJoinBound
-				respawnJoinBound = 100 * time.Millisecond
-				t.Cleanup(func() { respawnJoinBound = old })
+				setKnob(t, &respawnJoinBound, 100*time.Millisecond)
 			}
 			a, b, _, _, ver := stagedActivator(t)
 			a.gens = false

@@ -62,12 +62,10 @@ func TestDemoDatabaseSurvivesLocalRestart(t *testing.T) {
 	b.FilesStore = spy
 	rt := demoDataRoute(t, b)
 	var replicaGETs atomic.Int64
-	old := restoreReplica
-	restoreReplica = func(context.Context, string, string, string, string) (bool, error) {
+	setKnob(t, &restoreReplica, func(context.Context, string, string, string, string) (bool, error) {
 		replicaGETs.Add(1)
 		return false, nil
-	}
-	t.Cleanup(func() { restoreReplica = old })
+	})
 	fresh, err := b.Restore(ctx, rt)
 	if err != nil || !fresh {
 		t.Fatalf("new instance: fresh=%v err=%v", fresh, err)
@@ -391,13 +389,11 @@ func TestDemoDatabaseServiceSleepWakeAndAdoption(t *testing.T) {
 	rt := demoDataRoute(t, disk)
 	spy := &demoDataSpy{Store: release.NewDirStore(t.TempDir())}
 	disk.FilesStore = spy
-	old := restoreReplica
 	var restores atomic.Int64
-	restoreReplica = func(context.Context, string, string, string, string) (bool, error) {
+	setKnob(t, &restoreReplica, func(context.Context, string, string, string, string) (bool, error) {
 		restores.Add(1)
 		return false, nil
-	}
-	t.Cleanup(func() { restoreReplica = old })
+	})
 	a, b, _, reg := testActivator(t, time.Hour)
 	t.Cleanup(func() { a.Shutdown(ctx); reg.Close() })
 	a.backend = &demoRestoreBackend{fakeBackend: b, disk: disk}
@@ -591,15 +587,14 @@ func TestDemoDatabaseInitializationRetry(t *testing.T) {
 			store := &demoInitFaultStore{Store: release.NewDirStore(t.TempDir()), fault: fault}
 			b.FilesStore = store
 			originalSync := durableSync
-			t.Cleanup(func() { durableSync = originalSync })
-			durableSync = func(dir string) error {
+			setKnob(t, &durableSync, func(dir string) error {
 				_, dbErr := os.Stat(rt.DBPath)
 				_, markerErr := os.Stat(rt.DBPath + AssignedMarkerSuffix)
 				if dir == filepath.Dir(rt.DBPath) && (fault == "assignment-sync" && markerErr == nil || fault == "database-sync" && dbErr == nil) {
 					return errors.New("injected directory sync failure")
 				}
 				return originalSync(dir)
-			}
+			})
 			if fresh, err := b.Restore(ctx, rt); err == nil || fresh {
 				t.Fatalf("first attempt: fresh=%v err=%v", fresh, err)
 			}

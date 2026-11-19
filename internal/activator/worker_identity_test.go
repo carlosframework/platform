@@ -26,7 +26,7 @@ func stagedActivator(t *testing.T) (*Service, *stagedFake, *fakeClock, *registry
 	if err != nil {
 		t.Fatalf("open registry: %v", err)
 	}
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, b, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, b, reg)
 	a.now = clk.now
 	var ver atomic.Value
 	ver.Store("v1")

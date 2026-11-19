@@ -55,11 +55,9 @@ func (p *cancelOnPoll) Exited() bool {
 }
 
 func TestSwapCanarySettle(t *testing.T) {
-	old := swapSettle
-	t.Cleanup(func() { swapSettle = old })
 
 	t.Run("exit during the settle fails the build", func(t *testing.T) {
-		swapSettle = 2 * time.Second
+		setKnob(t, &swapSettle, 2*time.Second)
 		f := newSwapFixture(t)
 		f.a.genHealth = func(context.Context, Gen) error {
 			// Alive at the settle's opening check, dead at its next poll.
@@ -78,7 +76,7 @@ func TestSwapCanarySettle(t *testing.T) {
 		}
 	})
 	t.Run("a canary waits out the settle", func(t *testing.T) {
-		swapSettle = 100 * time.Millisecond
+		setKnob(t, &swapSettle, 100*time.Millisecond)
 		f := newSwapFixture(t)
 		at := f.attempt(ModeOverlap)
 		at.Canary = true
@@ -91,10 +89,10 @@ func TestSwapCanarySettle(t *testing.T) {
 		}
 	})
 	t.Run("a swap after the canary does not settle", func(t *testing.T) {
-		swapSettle = time.Hour
+		setKnob(t, &swapSettle, time.Hour)
 		f := newSwapFixture(t)
 		done := make(chan SwapResult, 1)
-		go func() { done <- f.a.Swap(context.Background(), f.attempt(ModeOverlap), f.newest) }()
+		goTracked(func() { done <- f.a.Swap(context.Background(), f.attempt(ModeOverlap), f.newest) })
 		select {
 		case res := <-done:
 			if res.Outcome != SwapDone {
@@ -110,9 +108,7 @@ func TestSwapCanarySettle(t *testing.T) {
 // observation and is not a failure (spec §6.4). The successor is stopped
 // before the incumbent, through the barrier.
 func TestSwapIntentionalStopDuringSettleIsNotAFailure(t *testing.T) {
-	old := swapSettle
-	swapSettle = 5 * time.Second
-	t.Cleanup(func() { swapSettle = old })
+	setKnob(t, &swapSettle, 5*time.Second)
 	for _, tc := range []struct {
 		name string
 		stop func(f *swapFixture)
@@ -121,14 +117,14 @@ func TestSwapIntentionalStopDuringSettleIsNotAFailure(t *testing.T) {
 		{"hibernate", func(f *swapFixture) { f.clk.advance(2 * time.Hour); f.a.sweepOnce() }},
 		{"lease lost", func(f *swapFixture) { f.b.lastRep().setErr(errors.New("renewal failed")); f.a.sweepOnce() }},
 		{"maintenance fence", func(f *swapFixture) {
-			go func() {
+			goTracked(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
 				f.a.FenceAndStop(ctx, f.host, 1) //nolint:errcheck
-			}()
+			})
 		}},
 		{"move or park retire", func(f *swapFixture) { f.a.RetireExcept(map[string]bool{}) }},
-		{"shutdown", func(f *swapFixture) { go f.a.Shutdown(context.Background()) }},
+		{"shutdown", func(f *swapFixture) { goTracked(func() { f.a.Shutdown(context.Background()) }) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newSwapFixture(t)
@@ -138,7 +134,7 @@ func TestSwapIntentionalStopDuringSettleIsNotAFailure(t *testing.T) {
 			at := f.attempt(ModeOverlap)
 			at.Canary = true
 			results := make(chan SwapResult, 1)
-			go func() { results <- f.a.Swap(context.Background(), at, f.newest) }()
+			goTracked(func() { results <- f.a.Swap(context.Background(), at, f.newest) })
 			<-healthy
 			// The settle has begun once it has polled the successor (nothing
 			// else asks it between the health check and the settle).

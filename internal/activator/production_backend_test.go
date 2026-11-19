@@ -158,7 +158,7 @@ func TestRootfsGatesThroughTheProductionBackend(t *testing.T) {
 	eb, ctl := newRootfsBackend(t)
 	eb.RootfsOK = func(context.Context) error { return errors.New("root-image fail") }
 	cb := &countingSplit{SplitBackend: productionBackend(t, eb)}
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, cb, nil)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, cb, nil)
 	a.gens = true
 	armRootfsForTest(a)
 	t.Cleanup(func() { a.Shutdown(context.Background()) })

@@ -612,7 +612,7 @@ func newReleaseRig(t *testing.T) *releaseRig {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { reg.Close() })
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, b, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, b, reg)
 	a.now = clk.now
 	sink := &rootfsSink{}
 	a.Logs = sink
@@ -648,10 +648,10 @@ type releaseResult struct {
 // channel.
 func (r *releaseRig) run(ctx context.Context) <-chan releaseResult {
 	ch := make(chan releaseResult, 1)
-	go func() {
+	goTracked(func() {
 		ex, err := r.a.runRelease(ctx, r.e, r.rt, r.id, r.held, r.gate)
 		ch <- releaseResult{ex, err}
-	}()
+	})
 	return ch
 }
 
@@ -726,11 +726,10 @@ func pinnedNow(t *testing.T, a *Service, host, v string) bool {
 // parallel: they are package vars.
 func shrinkRelease(t *testing.T, lead, recheck time.Duration) {
 	t.Helper()
-	oldLead, oldRecheck, oldPoll, oldSettle := releaseStopLead, releaseLeaseRecheck, releasePollRetry, releaseSettleRetry
-	releaseStopLead, releaseLeaseRecheck, releasePollRetry, releaseSettleRetry = lead, recheck, 10*time.Millisecond, 20*time.Millisecond
-	t.Cleanup(func() {
-		releaseStopLead, releaseLeaseRecheck, releasePollRetry, releaseSettleRetry = oldLead, oldRecheck, oldPoll, oldSettle
-	})
+	setKnob(t, &releaseStopLead, lead)
+	setKnob(t, &releaseLeaseRecheck, recheck)
+	setKnob(t, &releasePollRetry, 10*time.Millisecond)
+	setKnob(t, &releaseSettleRetry, 20*time.Millisecond)
 }
 
 func TestReleasePassesAndEachExitIsMapped(t *testing.T) {
@@ -1121,7 +1120,7 @@ func TestReleaseKeepsRunningWhileTheLeaseRenews(t *testing.T) {
 	r := newReleaseRig(t)
 	r.held = newOwnedLease(time.Now().Add(time.Second), false)
 	renew := make(chan struct{})
-	go func() {
+	goTracked(func() {
 		tk := time.NewTicker(20 * time.Millisecond)
 		defer tk.Stop()
 		for {
@@ -1132,7 +1131,7 @@ func TestReleaseKeepsRunningWhileTheLeaseRenews(t *testing.T) {
 				r.held.setUntil(time.Now().Add(time.Second))
 			}
 		}
-	}()
+	})
 	defer close(renew)
 	ch := r.run(context.Background())
 	r.waitStarted(t)
@@ -1237,8 +1236,8 @@ func TestReleaseLeaseLossRacesExit(t *testing.T) {
 		r.waitStarted(t)
 		var wg sync.WaitGroup
 		wg.Add(2)
-		go func() { defer wg.Done(); r.held.lose(lease.ErrLost) }()
-		go func() { defer wg.Done(); r.b.unit.done("1", "0", "success") }()
+		goTracked(func() { defer wg.Done(); r.held.lose(lease.ErrLost) })
+		goTracked(func() { defer wg.Done(); r.b.unit.done("1", "0", "success") })
 		wg.Wait()
 		res := wait(t, ch)
 		if res.err == nil || !errors.Is(res.err, errSwapLeaseLost) || !errors.Is(res.err, errReleaseLeaseLost) {
@@ -1467,7 +1466,7 @@ func TestEveryReleaseResultIsClassified(t *testing.T) {
 	// read every result the same way. Only a failure is the hold's
 	// SwapDown and B's recorded failure; every other result abandons the
 	// hold and records nothing of B, with execution as the release left it.
-	a := New(Config{Bucket: "test-bucket"}, &fakeBackend{}, nil)
+	a := newTrackedService(t, Config{Bucket: "test-bucket"}, &fakeBackend{}, nil)
 	boot := release.StagedIdentity{Version: "v2", StagedPath: "/opt/carlos/versions/v2/app", Digest: "bb22"}
 	rt := testRoute("shop.example.com")
 	rt.Runtime = registry.RuntimeRootfsV1
@@ -1571,7 +1570,7 @@ func newConsumerRig(t *testing.T, gens bool) *consumerRig {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { reg.Close() })
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, &releaseCmdFake{cmdFakeBackend: cb, rel: rel}, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, &releaseCmdFake{cmdFakeBackend: cb, rel: rel}, reg)
 	a.now = clk.now
 	a.gens = gens
 	sink := &rootfsSink{}
@@ -1606,10 +1605,10 @@ func (r *consumerRig) gate() error {
 func (r *consumerRig) start(t *testing.T, ctx context.Context) <-chan releaseResult {
 	t.Helper()
 	ch := make(chan releaseResult, 1)
-	go func() {
+	goTracked(func() {
 		ex, err := r.a.runRelease(ctx, r.e, r.rrt, r.id, r.held, r.gate)
 		ch <- releaseResult{ex, err}
-	}()
+	})
 	select {
 	case <-r.rel.started:
 	case res := <-ch:

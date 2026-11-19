@@ -13,7 +13,7 @@ import (
 
 func TestPreAdmissionNonHTTP(t *testing.T) {
 	b := &fakeBackend{}
-	a := New(Config{}, b, nil)
+	a := newTrackedService(t, Config{}, b, nil)
 	a.TenantStartAllowed = func() bool { return false }
 	a.TenantAdmittedFunc = func() bool { return false }
 	rt := testRoute("shop.example.com")
@@ -65,7 +65,7 @@ func TestPreAdmissionDirectAndHop(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := &fakeBackend{}
-	a := New(Config{}, b, nil)
+	a := newTrackedService(t, Config{}, b, nil)
 	a.TenantAdmittedFunc = func() bool { return false }
 	a.TenantStartAllowed = func() bool { return false }
 	e, err := edge.New(reg, a)
@@ -126,7 +126,7 @@ func TestAdmissionLaunchRecheck(t *testing.T) {
 
 func TestAdmissionClosesBeforeAcquire(t *testing.T) {
 	b := &fakeBackend{}
-	a := New(Config{}, b, nil)
+	a := newTrackedService(t, Config{}, b, nil)
 	checks := 0
 	a.TenantStartAllowed = func() bool { checks++; return checks == 1 }
 	rt := testRoute("shop.example.com")
@@ -142,7 +142,7 @@ func TestAdmissionClosesBeforeAcquire(t *testing.T) {
 // job for a unit bound to the edge would queue behind the drain unit's
 // stop and could cancel the edge's pending stop (W6 final review F4).
 func TestTenantStartsClosedRefusesExemptRoutesToo(t *testing.T) {
-	a := New(Config{}, &fakeBackend{}, nil)
+	a := newTrackedService(t, Config{}, &fakeBackend{}, nil)
 	a.TenantExempt = func(rt registry.Route) bool { return rt.Platform }
 	platform, tenant := registry.Route{Host: "console.example.com", Platform: true}, testRoute("shop.example.com")
 	if a.tenantStartRefusal(platform) != nil || a.tenantStartRefusal(tenant) != nil {

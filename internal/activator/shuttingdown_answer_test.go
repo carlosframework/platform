@@ -23,7 +23,7 @@ func TestShuttingDownAnswersRetryAfter(t *testing.T) {
 				asForwarded(t)
 			}
 			b := &fakeBackend{}
-			a := New(Config{}, b, nil)
+			a := newTrackedService(t, Config{}, b, nil)
 			a.mu.Lock()
 			a.shuttingDown = true
 			a.mu.Unlock()

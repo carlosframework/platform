@@ -45,7 +45,7 @@ on 2026-11-17, and gitleaks on 2026-11-18.
 | `govulncheck` | `50-govulncheck` | `make govulncheck`: v1.8.0 over this module and `launchctx`; fails only on vulnerabilities the code calls, less the exceptions file; see below |
 | code-health gate | `60-code-health` | `make code-health`: the code against `.amadan/code-health.tsv`, scanned with type information; see below |
 | code-health record | `61-code-health-record` | the record against the merge base's copy; see below |
-| race detector | `70-race` | `make race`: `go test -race` over the edge, rootaws and systemd packages and host's loop and lease tests, sharded like the gate; see below |
+| race detector | `70-race` | `make race`: `go test -race` over the edge, activator, rootaws and systemd packages and host's loop and lease tests, sharded like the gate; see below |
 | `gitleaks` | `80-gitleaks` | `make gitleaks`: v8.30.1 over the tracked files, after proving that planted keys are still reported; see below |
 
 ## `govulncheck`: what turns it red
@@ -124,8 +124,8 @@ dealt onto shards by `test-weights.tsv` and held by the same fence as
 packages are the ones with real concurrency: every test of
 `internal/edge` (less `TestLinkPinForwardedFallback`, `RACE_SKIP`: its
 ten bcrypt logins outlast the rate-limit window under `-race`),
-`internal/rootaws` and `internal/systemd`, and of `internal/host` the
-tests named for a loop or a lease (`RACE_ONLY`). The whole host suite under `-race` is far past
+`internal/activator`, `internal/rootaws` and `internal/systemd`, and of
+`internal/host` the tests named for a loop or a lease (`RACE_ONLY`). The whole host suite under `-race` is far past
 the step's budget: measured once on docs-t1 (16 cores, `GOMAXPROCS=4`,
 the machine otherwise busy), every host shard ran past fifteen minutes.
 The link simulations run fewer seeds here (`LINKSIM_SEEDS`); `make test`
@@ -133,13 +133,8 @@ runs them at full breadth. It is its own
 step because `-race` compiles those packages again and runs their tests
 several times slower.
 
-Three packages are left out. The root package's e2e tests build the CLI
-many times over and are too slow under `-race`. `internal/activator` has
-45 tests that shrink a package-level timing knob and restore it in a
-cleanup while the wake they started is still running, so the restore
-races the wake's read. Production never changes those knobs; the fix is
-for the tests to wait for their wakes, or for the knobs to stop being
-plain variables, and the package joins the step then. `internal/lease` trips a
+Two packages are left out. The root package's e2e tests build the CLI
+many times over and are too slow under `-race`. `internal/lease` trips a
 race inside litestream v0.5.14: `Store.Close` closes the database while
 the store's own snapshot monitor is still reading it. Upstream fixed it
 in v0.5.18 (`Store.Close` now stops its monitors first); lease joins the

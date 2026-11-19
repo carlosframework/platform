@@ -24,7 +24,7 @@ func TestSwapWitnessAgentRestartMidSwap(t *testing.T) {
 		t.Helper()
 		f.b.execVerFn = func() string { return "v2" } // root installed v2
 		gensBefore, _, _ := f.b.calls()
-		a2 := New(Config{Bucket: "test-bucket", Idle: time.Hour}, f.b, f.reg)
+		a2 := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, f.b, f.reg)
 		a2.gens = true
 		arrangeAwake(t, a2, testRoute(f.host))
 		if got := f.b.startCount(); got != 2 {
@@ -191,12 +191,10 @@ func TestSwapNeverHealthyAppKeepsTheIncumbentServing(t *testing.T) {
 			t.Skipf("cannot bind a unix socket here (%v); run with TMPDIR=/tmp/k", err)
 		}
 		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(code) })}
-		go srv.Serve(ln) //nolint:errcheck
+		goTracked(func() { _ = srv.Serve(ln) })
 		return func() { srv.Close() }
 	}
-	old := spawnHealthTimeout
-	spawnHealthTimeout = 600 * time.Millisecond
-	t.Cleanup(func() { spawnHealthTimeout = old })
+	setKnob(t, &spawnHealthTimeout, 600*time.Millisecond)
 
 	f := newSwapFixture(t)
 	f.a.genHealth = nil // the real check: GET / through the generation's handle
@@ -212,7 +210,7 @@ func TestSwapNeverHealthyAppKeepsTheIncumbentServing(t *testing.T) {
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)
-	go func() {
+	goTracked(func() {
 		defer wg.Done()
 		for {
 			select {
@@ -236,7 +234,7 @@ func TestSwapNeverHealthyAppKeepsTheIncumbentServing(t *testing.T) {
 			}
 			resp.Body.Close()
 		}
-	}()
+	})
 	res := f.a.Swap(context.Background(), f.attempt(ModeOverlap), f.newest)
 	close(stop)
 	wg.Wait()

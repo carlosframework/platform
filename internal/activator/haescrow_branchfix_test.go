@@ -236,9 +236,8 @@ func TestHASnapshotRefreshRestagesWholeTree(t *testing.T) {
 		t.Fatal(err)
 	}
 	previous := syncFilesAt
-	t.Cleanup(func() { syncFilesAt = previous })
 	first := true
-	syncFilesAt = func(ctx context.Context, p *hostfiles.Publisher, dir *os.File, skip func(string, bool) bool) (hostfiles.SyncStats, error) {
+	setKnob(t, &syncFilesAt, func(ctx context.Context, p *hostfiles.Publisher, dir *os.File, skip func(string, bool) bool) (hostfiles.SyncStats, error) {
 		if !first {
 			return previous(ctx, p, dir, skip)
 		}
@@ -255,7 +254,7 @@ func TestHASnapshotRefreshRestagesWholeTree(t *testing.T) {
 			t.Fatal(err)
 		}
 		return hostfiles.SyncStats{}, p.Stage(ctx, "b.txt", []byte("b"), 0o600, false)
-	}
+	})
 	if err := f.publishSnapshot(ctx); err == nil || f.lastDigest != "" {
 		t.Fatalf("discarded app stage earned a completed snapshot: %v", err)
 	}

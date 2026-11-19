@@ -276,7 +276,7 @@ func (r *wakeRelRig) service(t *testing.T) *Service {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { reg.Close() })
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, r.b, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, r.b, reg)
 	a.now = r.clk.now
 	a.gens = true
 	armRootfsForTest(a)
@@ -312,13 +312,13 @@ func (r *wakeRelRig) setPlan(p WakePlan) {
 func (r *wakeRelRig) wake(a *Service) <-chan error {
 	r.requests.Add(1)
 	ch := make(chan error, 1)
-	go func() {
+	goTracked(func() {
 		done, err := a.beginRequest(context.Background(), r.rt)
 		if err == nil {
 			done()
 		}
 		ch <- err
-	}()
+	})
 	return ch
 }
 

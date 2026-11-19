@@ -677,9 +677,7 @@ func (s *sizingBackend) ResizeLive(_ context.Context, _ registry.Route, size cgr
 // with the lease, and neither of reapCurrentGen's proofs releases it while
 // the resize runs. Not parallel: it sets opJoinBound.
 func TestPendingStopKeepsTheLeaseWhileAResizeRuns(t *testing.T) {
-	prev := opJoinBound
-	opJoinBound = 100 * time.Millisecond
-	t.Cleanup(func() { opJoinBound = prev })
+	setKnob(t, &opJoinBound, 100*time.Millisecond)
 	for _, gens := range []bool{true, false} {
 		name := "generations off"
 		if gens {

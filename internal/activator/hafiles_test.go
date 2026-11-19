@@ -112,7 +112,7 @@ func TestTrioPublishedWithinOneSecond(t *testing.T) {
 	f.snapshotEvery = time.Hour
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go f.Run(ctx)
+	goTracked(func() { f.Run(ctx) })
 	p := b.pathsFor(rt)
 	const env = "CARLOS_ADMIN_TOKEN=tok-5f2e9c\nCARLOS_INSTANCE_KEY=k1\n"
 	writeFiles(t, b, rt, map[string]string{"a.txt": "app", "instance.key": "key-8b41d7"})
@@ -161,7 +161,7 @@ func TestTrioPublishedWithinOneSecond(t *testing.T) {
 	f2.platformEvery, f2.snapshotEvery = time.Hour, 200*time.Millisecond
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	defer cancel2()
-	go f2.Run(ctx2)
+	goTracked(func() { f2.Run(ctx2) })
 	waitFor(t, "the snapshot of a.txt", func() bool { return loadManifest(t, b, rt).Entries["a.txt"].Object != "" })
 }
 
@@ -236,16 +236,15 @@ func TestIncompleteSnapshotRunsAgainOverAnUnchangedTree(t *testing.T) {
 	f.platformEvery, f.snapshotEvery = time.Hour, 100*time.Millisecond
 	var calls atomic.Int32
 	prev := syncFilesAt
-	syncFilesAt = func(ctx context.Context, p *hostfiles.Publisher, dir *os.File, skip func(string, bool) bool) (hostfiles.SyncStats, error) {
+	setKnob(t, &syncFilesAt, func(ctx context.Context, p *hostfiles.Publisher, dir *os.File, skip func(string, bool) bool) (hostfiles.SyncStats, error) {
 		if calls.Add(1) == 1 { // a transient read failure: nothing staged, the file reported unreadable
 			return hostfiles.SyncStats{Unreadable: []string{"a.txt"}}, nil
 		}
 		return prev(ctx, p, dir, skip)
-	}
-	t.Cleanup(func() { syncFilesAt = prev })
+	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go f.Run(ctx)
+	goTracked(func() { f.Run(ctx) })
 	waitFor(t, "a.txt published by a later snapshot", func() bool {
 		m, _, err := hostfiles.Load(context.Background(), b.FilesStore, b.filesPrefix(rt.Host))
 		return err == nil && m.Entries["a.txt"].Object != ""
@@ -269,17 +268,16 @@ func TestPlatformPublishesDuringASnapshot(t *testing.T) {
 	blocked, unblock := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	prev := syncFilesAt
-	syncFilesAt = func(ctx context.Context, p *hostfiles.Publisher, dir *os.File, skip func(string, bool) bool) (hostfiles.SyncStats, error) {
+	setKnob(t, &syncFilesAt, func(ctx context.Context, p *hostfiles.Publisher, dir *os.File, skip func(string, bool) bool) (hostfiles.SyncStats, error) {
 		if skip != nil && !skip("a.txt", false) { // the snapshot's read (the platform pass syncs no tree)
 			once.Do(func() { close(blocked) })
 			<-unblock
 		}
 		return prev(ctx, p, dir, skip)
-	}
-	t.Cleanup(func() { syncFilesAt = prev })
+	})
 	ctx, cancel := context.WithCancel(context.Background())
 	ran := make(chan struct{})
-	go func() { defer close(ran); f.Run(ctx) }()
+	goTracked(func() { defer close(ran); f.Run(ctx) })
 	select {
 	case <-blocked:
 	case <-time.After(2 * time.Second):

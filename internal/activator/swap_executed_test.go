@@ -285,8 +285,7 @@ func TestReplaceWorkerLearnsItsRespawnsExecutionWhenItsCallerLeaves(t *testing.T
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.bound > 0 {
-				defer func(d time.Duration) { respawnJoinBound = d }(respawnJoinBound)
-				respawnJoinBound = tc.bound
+				setKnob(t, &respawnJoinBound, tc.bound)
 			}
 			shrinkFirstWake(t, 55*time.Second, 25*time.Second, 100*time.Millisecond)
 			a, b, _, _, _ := stagedActivator(t)
@@ -312,10 +311,10 @@ func TestReplaceWorkerLearnsItsRespawnsExecutionWhenItsCallerLeaves(t *testing.T
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			out := make(chan SwapResult, 1)
-			go func() {
+			goTracked(func() {
 				out <- a.ReplaceWorker(ctx, workerAttempt(CauseRelease, ModeHold, fakeIdentity("v2")), nil,
 					func(string) uint64 { return rev.Load() })
-			}()
+			})
 			select {
 			case <-entered:
 			case <-time.After(5 * time.Second):

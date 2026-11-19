@@ -50,7 +50,7 @@ func TestAFirstWakeEndedAfterItsExecReportsThatItRan(t *testing.T) {
 			<-ctx.Done()
 			return ctx.Err()
 		}
-		go a.beginRequest(context.Background(), testRoute(host)) //nolint:errcheck
+		goTracked(func() { _, _ = a.beginRequest(context.Background(), testRoute(host)) })
 		if !refuse {
 			<-entered
 		} else {

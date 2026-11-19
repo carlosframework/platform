@@ -99,7 +99,7 @@ func sockGenActivator(t *testing.T, on bool) (*Service, registry.Route) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, &sockGenBackend{fakeBackend: &fakeBackend{}, t: t, dir: dir}, reg)
+	a := newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, &sockGenBackend{fakeBackend: &fakeBackend{}, t: t, dir: dir}, reg)
 	rt := testRoute("link.example.com")
 	rt.Socket = filepath.Join(dir, "c.sock")
 	return a, rt

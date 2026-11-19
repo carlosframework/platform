@@ -12,10 +12,8 @@ import (
 )
 
 func TestStartupWaitUsesWakeTimeoutResponse(t *testing.T) {
-	old := wakeWaitBound
-	wakeWaitBound = 20 * time.Millisecond
-	t.Cleanup(func() { wakeWaitBound = old })
-	a := New(Config{}, &fakeBackend{}, nil)
+	setKnob(t, &wakeWaitBound, 20*time.Millisecond)
+	a := newTrackedService(t, Config{}, &fakeBackend{}, nil)
 	a.Startup = make(chan struct{})
 	defer a.lifeStop()
 	rt := registry.Route{Host: "shop.example.com", Kind: "instance", Hibernate: true}
@@ -30,10 +28,8 @@ func TestStartupWaitUsesWakeTimeoutResponse(t *testing.T) {
 }
 
 func TestStartupBlocksWorkerAndSidecarAdmission(t *testing.T) {
-	old := wakeWaitBound
-	wakeWaitBound = 20 * time.Millisecond
-	t.Cleanup(func() { wakeWaitBound = old })
-	a := New(Config{}, &fakeBackend{}, nil)
+	setKnob(t, &wakeWaitBound, 20*time.Millisecond)
+	a := newTrackedService(t, Config{}, &fakeBackend{}, nil)
 	a.Startup = make(chan struct{})
 	defer a.lifeStop()
 	rt := registry.Route{Host: "shop.example.com", Kind: "instance", Hibernate: true}
@@ -56,7 +52,7 @@ func TestStartupBlocksWorkerAndSidecarAdmission(t *testing.T) {
 func TestStartupShutdownAnswersServiceUnavailable(t *testing.T) {
 	for _, ready := range []bool{false, true} {
 		t.Run(map[bool]string{false: "held", true: "released"}[ready], func(t *testing.T) {
-			a := New(Config{}, &fakeBackend{}, nil)
+			a := newTrackedService(t, Config{}, &fakeBackend{}, nil)
 			started := make(chan struct{})
 			a.Startup = started
 			if ready {
@@ -93,7 +89,7 @@ func (s startupRoutes) Get(host string) (*registry.Route, error) {
 func TestStartupHeldRequestRefusesStaleUpstream(t *testing.T) {
 	t.Parallel()
 	for _, moved := range []bool{false, true} {
-		a := New(Config{}, &fakeBackend{}, nil)
+		a := newTrackedService(t, Config{}, &fakeBackend{}, nil)
 		ready := make(chan struct{})
 		a.Startup = ready
 		rt := registry.Route{Host: "shop.example.com", Kind: "instance", Hibernate: true, Socket: "/run/carlos/shop.example.com.sock"}
@@ -131,7 +127,7 @@ func TestStartupHeldRequestRefusesStaleUpstream(t *testing.T) {
 // startup is still checked; one long after it is not.
 func TestStartupClosedNearStartupRefusesStaleUpstream(t *testing.T) {
 	for _, late := range []bool{false, true} {
-		a := New(Config{}, &fakeBackend{}, nil)
+		a := newTrackedService(t, Config{}, &fakeBackend{}, nil)
 		ready := make(chan struct{})
 		close(ready)
 		a.Startup = ready
