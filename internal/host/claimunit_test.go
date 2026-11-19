@@ -294,7 +294,7 @@ func TestClaimBadUnitSettingsStillRepairSystemUnits(t *testing.T) {
 }
 
 func TestPlan14RootRetryUnitDirectoryScope(t *testing.T) {
-	raw := []byte("[Service]\nReadWritePaths=/run/carlos-control /run/systemd/system\nRestrictAddressFamilies=AF_UNIX AF_NETLINK\nMemoryMax=64M\n")
+	raw := []byte("[Service]\nReadWritePaths=/run/carlos-control /run/systemd/system\nRestrictAddressFamilies=AF_UNIX AF_NETLINK\n" + claimControlMemoryMax)
 	legacy := claimUnitContent(claimControlUnit, raw, claimUnitSettings{enabled: true, data: "/data", opt: "/opt/carlos"})
 	if bytes.Contains(legacy, []byte(rootRetryProjection)) {
 		t.Fatal("no-census unit received E3 write access")
@@ -368,5 +368,152 @@ func TestClaimUnitSettingsSandboxOnlyForBuildWorker(t *testing.T) {
 				t.Fatal("invalid sandbox changed claim rendering")
 			}
 		})
+	}
+}
+
+// #1291: registry-read children share the control unit's cgroup, so the
+// shipped unit's ceiling is 256M, not 64M.
+func TestClaimUnitShippedControlMemoryMax(t *testing.T) {
+	raw, err := unitsFS.ReadFile("units/" + claimControlUnit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(line, "MemoryMax=") {
+			got = append(got, line)
+		}
+	}
+	if !reflect.DeepEqual(got, []string{"MemoryMax=256M"}) {
+		t.Fatalf("control unit memory lines = %q, want exactly MemoryMax=256M", got)
+	}
+}
+
+// Every line claimUnitContent keys a replacement on must be in the shipped
+// unit exactly once: bytes.Replace skips a missing line silently, which would
+// drop a build worker's 1 GiB cap or claim mode's write paths unnoticed.
+func TestClaimUnitAnchorsMatchShippedUnit(t *testing.T) {
+	raw, err := unitsFS.ReadFile("units/" + claimControlUnit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, anchor := range []string{"[Service]\n", claimControlUnset, "ReadWritePaths=/run/carlos-control /run/systemd/system\n", "RestrictAddressFamilies=AF_UNIX AF_NETLINK\n", claimControlMemoryMax} {
+		if n := bytes.Count(raw, []byte("\n"+anchor)); n != 1 {
+			t.Errorf("shipped control unit has %d copies of %q, want 1", n, anchor)
+		}
+	}
+}
+
+// Each memory replacement must land on the shipped unit, not just on a
+// fixture: a demo build worker keeps its 1 GiB cap and GOMEMLIMIT, and claim
+// mode keeps its GOMEMLIMIT.
+func TestClaimUnitMemoryReplacementsApplyToShippedUnit(t *testing.T) {
+	raw, err := unitsFS.ReadFile("units/" + claimControlUnit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := claimUnitSettings{demo: demo.Config{Account: "shop", Fleet: "demo", Domain: "example.com", BuildWorker: true, BuildConcurrency: 1}}
+	box := claimUnitSettings{demo: demo.Config{Account: "shop", Fleet: "demo", Domain: "example.com"}}
+	claims := claimUnitSettings{enabled: true, data: "/data", opt: "/opt/carlos"}
+	for _, tc := range []struct {
+		name string
+		cfg  claimUnitSettings
+		want []string
+	}{
+		{"off", claimUnitSettings{}, []string{"MemoryMax=256M"}},
+		{"demo box", box, []string{"MemoryMax=256M"}},
+		{"build worker", worker, []string{"MemoryMax=1073741824", "Environment=GOMEMLIMIT=768MiB"}},
+		{"claims", claims, []string{"MemoryMax=256M", "Environment=GOMEMLIMIT=192MiB"}},
+	} {
+		var lines []string
+		for _, line := range strings.Split(string(claimUnitContent(claimControlUnit, raw, tc.cfg)), "\n") {
+			if strings.HasPrefix(line, "MemoryMax=") || strings.HasPrefix(line, "Environment=GOMEMLIMIT=") {
+				lines = append(lines, line)
+			}
+		}
+		if !reflect.DeepEqual(lines, tc.want) {
+			t.Errorf("%s: memory lines = %q, want %q", tc.name, lines, tc.want)
+		}
+	}
+	got := string(claimUnitContent(claimControlUnit, raw, claims))
+	for _, want := range []string{"\nRestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6\n", "\nReadWritePaths=/run/carlos-control /run/carlos /var/lib/carlos-claims "} {
+		if !strings.Contains(got, want) {
+			t.Errorf("claim mode lacks %q", want)
+		}
+	}
+}
+
+// claimControlMemoryComment is the comment #1291 added above the memory
+// line; it and 64M are the only differences from v0.40.1's control unit.
+const claimControlMemoryComment = "# Registry-read children share this cgroup, about 10-17 MB each, so 256M\n# covers roughly twelve concurrent starts (#1291). A ceiling, not a reservation.\n"
+
+// legacyControlTemplate returns v0.40.1's control unit (origin/main 40d7a9cf),
+// rebuilt from the shipped one by undoing exactly the #1291 change.
+func legacyControlTemplate(t *testing.T) (shipped, legacy []byte) {
+	t.Helper()
+	shipped, err := unitsFS.ReadFile("units/" + claimControlUnit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := claimControlMemoryComment + "MemoryMax=256M\n"
+	if bytes.Count(shipped, []byte(current)) != 1 {
+		t.Fatal("shipped control unit no longer carries the #1291 memory block; update this fixture")
+	}
+	return shipped, bytes.Replace(shipped, []byte(current), []byte("MemoryMax=64M\n"), 1)
+}
+
+func claimUnitMemoryModes() map[string]claimUnitSettings {
+	return map[string]claimUnitSettings{
+		"off":          {},
+		"demo box":     {demo: demo.Config{Account: "shop", Fleet: "demo", Domain: "example.com"}},
+		"build worker": {demo: demo.Config{Account: "shop", Fleet: "demo", Domain: "example.com", BuildWorker: true, BuildConcurrency: 1}},
+		"claims":       {enabled: true, data: "/data", opt: "/opt/carlos"},
+	}
+}
+
+// Rollback direction (#1291 R1): system apply renders the candidate's staged
+// template with the installed binary's renderer, so this renderer can meet
+// v0.40.1's 64M template. Claims and the build worker must render exactly
+// what they do from this build's template; off and demo box keep the old
+// template's own 64M.
+func TestClaimUnitRendererAcceptsLegacyMemoryTemplate(t *testing.T) {
+	shipped, legacy := legacyControlTemplate(t)
+	for name, cfg := range claimUnitMemoryModes() {
+		want := strings.Replace(string(claimUnitContent(claimControlUnit, shipped, cfg)), claimControlMemoryComment, "", 1)
+		if !cfg.enabled && !cfg.demo.BuildWorker {
+			want = strings.Replace(want, "\nMemoryMax=256M\n", "\nMemoryMax=64M\n", 1)
+		}
+		if got := string(claimUnitContent(claimControlUnit, legacy, cfg)); got != want {
+			t.Errorf("%s: legacy template rendered\n%s\nwant\n%s", name, got, want)
+		}
+	}
+}
+
+// Upgrade direction (#1291 R1): a v0.40.1 updater renders this build's
+// template with its own renderer, which looks only for 64M. Claims and the
+// build worker come out wrong for a while; the new binary's adopt pass must
+// then see the installed unit as stale so it rewrites and restarts control.
+func TestClaimUnitLegacyRendererUpgradeHealsAtAdopt(t *testing.T) {
+	shipped, _ := legacyControlTemplate(t)
+	lines := claimControlMemoryLines
+	t.Cleanup(func() { claimControlMemoryLines = lines })
+	transient := map[string][]byte{}
+	claimControlMemoryLines = []string{"MemoryMax=64M\n"} // v0.40.1's single anchor
+	for name, cfg := range claimUnitMemoryModes() {
+		transient[name] = claimUnitContent(claimControlUnit, shipped, cfg)
+	}
+	claimControlMemoryLines = lines
+	for name, cfg := range claimUnitMemoryModes() {
+		wrong := cfg.enabled || cfg.demo.BuildWorker
+		got := string(transient[name])
+		if wrong && (strings.Contains(got, "GOMEMLIMIT=") || !strings.Contains(got, "\nMemoryMax=256M\n")) {
+			t.Errorf("%s: legacy renderer did not leave the 256M line unreplaced:\n%s", name, got)
+		}
+		if stale := claimControlStale(transient[name], nil, shipped, cfg, nil); stale != wrong {
+			t.Errorf("%s: adopt pass stale = %v, want %v", name, stale, wrong)
+		}
+		if claimControlStale(claimUnitContent(claimControlUnit, shipped, cfg), nil, shipped, cfg, nil) {
+			t.Errorf("%s: a current render is stale", name)
+		}
 	}
 }

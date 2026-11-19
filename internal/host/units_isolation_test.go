@@ -336,7 +336,7 @@ func TestControlUnitsShape(t *testing.T) {
 	}
 	u := readUnit(t, "carlos-instance-control.service")
 	for _, want := range []string{"ExecStart=/opt/carlos/carlos instance-control", "Requires=carlos-instance-control.socket",
-		"data-instances.mount", "ProtectSystem=strict", "ReadWritePaths=/run/carlos-control /run/systemd/system", "RestrictAddressFamilies=AF_UNIX", "MemoryMax=64M"} {
+		"data-instances.mount", "ProtectSystem=strict", "ReadWritePaths=/run/carlos-control /run/systemd/system", "RestrictAddressFamilies=AF_UNIX", "MemoryMax=256M"} {
 		if !strings.Contains(u, want) {
 			t.Errorf("control service lacks %q", want)
 		}

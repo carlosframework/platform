@@ -244,8 +244,9 @@ func TestPlan9Fix1QuiesceChecksEdgeBeforeMasking(t *testing.T) {
 	}
 }
 
-// M6: the root unit gets memory for the journal service, migration and fence
-// pass only when the claim flag renders it; flag-off bytes are unchanged.
+// M6: the root unit gets a GOMEMLIMIT under its 256M cap (#1291) for the
+// journal service, migration and fence pass only when the claim flag renders
+// it; flag-off bytes are unchanged.
 func TestPlan9Fix1ClaimControlUnitMemory(t *testing.T) {
 	raw, err := os.ReadFile("units/carlos-instance-control.service")
 	if err != nil {
@@ -255,7 +256,7 @@ func TestPlan9Fix1ClaimControlUnitMemory(t *testing.T) {
 		t.Fatal("flag-off unit changed")
 	}
 	got := string(claimUnitContent(claimControlUnit, raw, claimUnitSettings{enabled: true, data: "/data", opt: "/opt/carlos"}))
-	if strings.Contains(got, "MemoryMax=64M") || !strings.Contains(got, "MemoryMax=256M") || !strings.Contains(got, "GOMEMLIMIT=") {
+	if strings.Count(got, "\nMemoryMax=") != 1 || !strings.Contains(got, "\nMemoryMax=256M\nEnvironment=GOMEMLIMIT=192MiB\n") {
 		t.Fatalf("flag-on root unit memory not raised:\n%s", got)
 	}
 }

@@ -25,6 +25,29 @@ const claimControlEnvironment = "EnvironmentFile=-/etc/carlos/host.env\n"
 const claimControlMarker = "# Carlos claim/demo control rendering\n"
 const claimControlUnset = "UnsetEnvironment=CARLOS_HOST_CLAIM\n"
 
+// claimControlMemoryMax is the shipped control unit's memory line (#1291).
+// The demo build worker and claim mode replace it; TestClaimUnitAnchors*
+// fails if the unit's line and this constant ever drift apart.
+const claimControlMemoryMax = "MemoryMax=256M\n"
+
+// claimControlMemoryLines are the memory lines the renderer replaces: this
+// build's and v0.40.1's 64M. system apply renders the candidate's staged
+// template with the installed binary's renderer, so a rollback hands this
+// renderer the 64M template. On upgrade an older updater looks only for
+// 64M and leaves 256M as is (claims lose GOMEMLIMIT, a build worker its
+// 1 GiB): transient, as the new binary's adopt pass (ensureSystemUnits)
+// re-renders, sees the difference and rewrites and restarts control (#1291).
+var claimControlMemoryLines = []string{claimControlMemoryMax, "MemoryMax=64M\n"}
+
+func replaceClaimControlMemory(content []byte, with string) []byte {
+	for _, line := range claimControlMemoryLines {
+		if bytes.Contains(content, []byte(line)) {
+			return bytes.Replace(content, []byte(line), []byte(with), 1)
+		}
+	}
+	return content
+}
+
 // Older rendered units have state directories but no explicit marker.
 func claimControlRendered(content []byte) bool {
 	lines := append([]byte("\n"), content...)
@@ -163,7 +186,7 @@ func claimUnitContent(name string, content []byte, cfg claimUnitSettings) []byte
 			content = bytes.Replace(content, []byte("[Service]\n"), []byte("[Service]\nReadWritePaths=/data /run/carlos/instances /opt/carlos/live /opt/carlos/versions /var/lib/carlos-release/private\n"), 1)
 			if cfg.demo.BuildWorker {
 				content = bytes.Replace(content, []byte("[Service]\n"), []byte("[Service]\nStateDirectory=carlos-demo-builds\nStateDirectoryMode=0700\nReadWritePaths=/var/lib/carlos-demo-builds\n"), 1)
-				content = bytes.Replace(content, []byte("MemoryMax=64M\n"), []byte("MemoryMax=1073741824\nEnvironment=GOMEMLIMIT=768MiB\n"), 1)
+				content = replaceClaimControlMemory(content, "MemoryMax=1073741824\nEnvironment=GOMEMLIMIT=768MiB\n")
 			}
 			return content
 		}
@@ -189,9 +212,9 @@ func claimUnitContent(name string, content []byte, cfg claimUnitSettings) []byte
 	content = bytes.Replace(content, []byte("RestrictAddressFamilies=AF_UNIX AF_NETLINK\n"), []byte("RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6\n"), 1)
 	// Claim mode adds the root journal service, the offline legacy migration
 	// (up to 16 MiB of decoded, validated and re-marshalled rows) and the AWS
-	// fence pass to this process. 64M leaves no headroom over the Go runtime
-	// and SQLite caches; GOMEMLIMIT makes the collector work before the cap.
-	return bytes.Replace(content, []byte("MemoryMax=64M\n"), []byte("MemoryMax=256M\nEnvironment=GOMEMLIMIT=192MiB\n"), 1)
+	// fence pass to this process. GOMEMLIMIT makes the collector work before
+	// the 256M cap.
+	return replaceClaimControlMemory(content, claimControlMemoryMax+"Environment=GOMEMLIMIT=192MiB\n")
 }
 
 func claimControlChanged(before, after []byte) bool {

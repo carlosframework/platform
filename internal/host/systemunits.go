@@ -207,7 +207,7 @@ func ensureSystemUnitsWithGuard(etcDir, lockPath string, systemctl, probe func(a
 		logf("adopt: instance-control unit: %v", err)
 		return
 	}
-	controlChanged := settingsErr == nil && (claimSettings.enabled || claimSettings.demo.BoxMode() || claimControlRendered(installed)) && (err != nil || !bytes.Equal(installed, claimUnitContent(claimControlUnit, control, claimSettings)))
+	controlChanged := claimControlStale(installed, err, control, claimSettings, settingsErr)
 	// The demo build budget slice is rendered from host.env too: the build
 	// concurrency and the effective exec sandbox size it. A host.env change
 	// alone (a box switched to gVisor) touches no other unit, so without this
@@ -302,6 +302,15 @@ func ensureSystemUnitsWithGuard(etcDir, lockPath string, systemctl, probe func(a
 		}
 	}
 	logf("adopt: self-update units installed and armed")
+}
+
+// claimControlStale reports whether the adopt pass must rewrite the
+// installed control unit: it is claim- or demo-rendered (or should be) and
+// differs from what this binary renders from its own template, or is
+// missing. This is what heals an older updater's render of a newer
+// template (#1291).
+func claimControlStale(installed []byte, installedErr error, control []byte, settings claimUnitSettings, settingsErr error) bool {
+	return settingsErr == nil && (settings.enabled || settings.demo.BoxMode() || claimControlRendered(installed)) && (installedErr != nil || !bytes.Equal(installed, claimUnitContent(claimControlUnit, control, settings)))
 }
 
 // parseIsEnabled maps `systemctl is-enabled`'s vocabulary onto "armed for

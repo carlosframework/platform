@@ -60,4 +60,6 @@ ProtectKernelLogs=yes
 # ProtectKernelModules=: the kernel's helper loads them outside this unit.
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
 MemoryDenyWriteExecute=yes
-MemoryMax=64M
+# Registry-read children share this cgroup, about 10-17 MB each, so 256M
+# covers roughly twelve concurrent starts (#1291). A ceiling, not a reservation.
+MemoryMax=256M
