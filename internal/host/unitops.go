@@ -52,20 +52,23 @@ func productionUnitOps(envDir string) *appconfig.UnitOps {
 // (installNamedUnitsLocked). A pass and an install therefore never
 // interleave: the pass's snapshot is the file for the whole pass. envDir
 // is where the lock lives (appconfig.DefaultEnvDir in production); dst is
-// the declaration path.
-func InstallNamedUnits(envDir, dst string, raw []byte) error {
+// the declaration path. unguarded is consoleGuardHost's: non-empty when
+// the box's guard could not apply and the install went ahead, so the
+// caller can say why.
+func InstallNamedUnits(envDir, dst string, raw []byte) (unguarded string, err error) {
 	if err := validateForInstall(raw); err != nil {
-		return err
+		return "", err
 	}
 	unlock, err := lockConfigSync(envDir + "/.sync")
 	if err != nil {
-		return fmt.Errorf("config-sync lock: %w", err)
+		return "", fmt.Errorf("config-sync lock: %w", err)
 	}
 	defer unlock()
-	if err := checkInstallGuard(release.OptDir(), raw); err != nil {
-		return err
+	unguarded, err = checkInstallGuard(release.OptDir(), raw)
+	if err != nil {
+		return "", err
 	}
-	return installNamedUnitsLocked(dst, raw)
+	return unguarded, installNamedUnitsLocked(dst, raw)
 }
 
 // validateForInstall: both readers of the declaration file must accept
@@ -87,16 +90,17 @@ func ValidateNamedUnitsDeclaration(raw []byte) error { return validateForInstall
 // checkInstallGuard is the box's console guard rule for an install of raw
 // (already validated). The guarded host comes from the marker itself
 // (consoleGuardHost), so it is found whether or not any file names it.
-func checkInstallGuard(optDir string, raw []byte) error {
+// unguarded is consoleGuardHost's reason when the box can hold no guard.
+func checkInstallGuard(optDir string, raw []byte) (unguarded string, err error) {
 	entries, err := namedunits.Decode(raw)
 	if err != nil {
-		return err
+		return "", err
 	}
-	host, guarded, err := consoleGuardHost(optDir)
+	host, guarded, unguarded, err := consoleGuardHost(optDir)
 	if err != nil {
-		return fmt.Errorf("console guard marker: %w", err)
+		return "", fmt.Errorf("console guard marker: %w", err)
 	}
-	return checkGuardRule(entries, host, guarded)
+	return unguarded, checkGuardRule(entries, host, guarded)
 }
 
 // installNamedUnitsLocked writes raw to dst atomically: a temp file in the
@@ -151,42 +155,77 @@ func guardNames(marker []byte, optDir, host string) bool {
 	return string(marker) == release.LiveLink(optDir, host)
 }
 
-// openConsoleGuardMarker is the trusted opener consoleGuardHost reads the
-// marker with; a variable so tests can anchor the trust checks at a
-// directory they own.
-var openConsoleGuardMarker = rootstate.OpenTrustedFile
+// openConsoleGuardDir is the trusted walk consoleGuardHost opens the
+// marker's directory with (rootstate.OpenTrustedDir: every directory from
+// / root-owned, not group- or other-writable, r-x for both); a variable so
+// tests can anchor the walk at a directory they own. The marker itself is
+// opened in it with rootstate.OpenTrustedFileIn.
+var openConsoleGuardDir = rootstate.OpenTrustedDir
+
+// consoleGuardUntrustedChain is consoleGuardHost's unguarded reason for a
+// box whose directory chain to the marker fails the trust walk.
+const consoleGuardUntrustedChain = "console guard not readable here, so treated as unguarded"
 
 // consoleGuardHost is for the install callers only; proofnamed.go keeps its
 // own read, its error handling and its binding evidence. A trusted read of
-// the marker: absent is ok=false with no error; any other failure (a
-// symlink, a wrong owner, a group-writable file or directory, a marker
-// over rootstate.MaxRecord) is err, and the caller refuses the install.
+// the marker in two steps, so an untrusted directory chain is told apart
+// from an untrusted marker:
+//
+//   - the directory walk to <opt>/system/guard: absent anywhere is
+//     ok=false with no error; refused by the trust checks (os.ErrPermission:
+//     a directory not root-owned, group- or other-writable, or not r-x for
+//     group and others) is ok=false with no error and unguarded set to
+//     consoleGuardUntrustedChain (Paul's ruling, 2026-11-19). Such a box
+//     can hold no guard root honours: proofnamed.go reads the same chain
+//     with the same rules and refuses there too. The guard rule only keeps
+//     a declaration consistent with what the release path accepts; it
+//     grants no authority, and the declaration's content comes only from
+//     the operator's parameter or local file, so a box agent that breaks
+//     the chain changes nothing root installs. Any other walk failure is
+//     err.
+//   - the marker in that trusted directory: absent is ok=false with no
+//     error; any other failure (a symlink, a wrong owner, a group-writable
+//     file, a second link, a marker over rootstate.MaxRecord) is err, and
+//     the caller refuses the install.
+//
 // Present, the marker's bytes are the guarded host's LiveLink
 // (<opt>/live/<host>), and the host is its base name: only when the marker
 // sits in the live directory, the base is a valid host and guardNames
 // agrees. A marker that names no valid host is untrusted, so err.
-func consoleGuardHost(optDir string) (host string, ok bool, err error) {
-	f, err := openConsoleGuardMarker(consoleReadyMarker(optDir))
+func consoleGuardHost(optDir string) (host string, ok bool, unguarded string, err error) {
+	path := consoleReadyMarker(optDir)
+	dir, err := openConsoleGuardDir(filepath.Dir(path))
 	if errors.Is(err, os.ErrNotExist) {
-		return "", false, nil
+		return "", false, "", nil
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return "", false, consoleGuardUntrustedChain, nil
 	}
 	if err != nil {
-		return "", false, err
+		return "", false, "", err
+	}
+	defer dir.Close()
+	f, err := rootstate.OpenTrustedFileIn(dir, filepath.Base(path))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", false, "", nil
+	}
+	if err != nil {
+		return "", false, "", err
 	}
 	defer f.Close()
 	marker, err := io.ReadAll(io.LimitReader(f, rootstate.MaxRecord+1))
 	if err != nil {
-		return "", false, err
+		return "", false, "", err
 	}
 	if len(marker) > rootstate.MaxRecord {
-		return "", false, os.ErrPermission
+		return "", false, "", os.ErrPermission
 	}
-	path := string(marker)
-	base := filepath.Base(path)
-	if filepath.Dir(path) != filepath.Dir(release.LiveLink(optDir, "x")) || !controlname.ValidHostShape(base) || !guardNames(marker, optDir, base) {
-		return "", false, fmt.Errorf("%w: %q names no host under %s", os.ErrPermission, path, filepath.Dir(release.LiveLink(optDir, "x")))
+	named := string(marker)
+	base := filepath.Base(named)
+	if filepath.Dir(named) != filepath.Dir(release.LiveLink(optDir, "x")) || !controlname.ValidHostShape(base) || !guardNames(marker, optDir, base) {
+		return "", false, "", fmt.Errorf("%w: %q names no host under %s", os.ErrPermission, named, filepath.Dir(release.LiveLink(optDir, "x")))
 	}
-	return base, true, nil
+	return base, true, "", nil
 }
 
 // checkGuardRule: on a guarded box the guarded host's entry, when the file
@@ -223,8 +262,13 @@ func RunSystemNamedUnitsInstall(args []string) {
 	if err != nil {
 		log.Fatalf("carlos system named-units install: %v", err)
 	}
-	if err := InstallNamedUnits(appconfig.DefaultEnvDir, appconfig.DefaultNamedUnitsPath, raw); err != nil {
+	unguarded, err := InstallNamedUnits(appconfig.DefaultEnvDir, appconfig.DefaultNamedUnitsPath, raw)
+	if err != nil {
 		log.Fatalf("carlos system named-units install: %v", err)
+	}
+	if unguarded != "" {
+		fmt.Printf("installed %s (%s)\n", appconfig.DefaultNamedUnitsPath, unguarded)
+		return
 	}
 	fmt.Printf("installed %s\n", appconfig.DefaultNamedUnitsPath)
 }

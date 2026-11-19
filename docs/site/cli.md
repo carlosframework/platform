@@ -3351,16 +3351,18 @@ exist, the installed file stays as it is.
 
 `carlos system named-units put` checks a declaration file, then writes
 it to the box's parameter with your AWS profile. You need
-`ssm:PutParameter` on that path. You do not need root. A file that would
-fail on the box is refused before anything is written. `--aws-region`
-must be the box's region; without it, your profile's region is used.
+`ssm:PutParameter` on that path. You do not need root. `put` checks
+only the file's format and fields. The box checks the console-guard rule
+separately. `--aws-region` must be the box's region; without it, your
+profile's region is used.
 
 ```sh
 carlos system named-units put --instance i-0abc1234def567890 --aws-region eu-west-1 named-units.json
 ```
 
-The box installs it on its next config pass (any config write to an app
-on that box starts one) or within the hour. To clear a box's units,
+The box installs it on its next config pass, within the hour. A config
+write starts an earlier pass only when the app you write to runs as a
+named unit on that box. To clear a box's units,
 put `{"schema":1,"units":[]}`. Deleting the parameter does not clear
 them: the box keeps the file it has.
 

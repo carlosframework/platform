@@ -1,9 +1,11 @@
 package host
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/release"
@@ -11,9 +13,9 @@ import (
 )
 
 // consoleGuardAt points the install path at a fresh opt directory and
-// reads the marker with the trusted opener anchored there, so the real
-// symlink, owner and mode checks run without root. Not parallel: it sets
-// CARLOS_OPT_DIR and the opener variable.
+// walks to the marker's directory with the trusted walk anchored there, so
+// the real symlink, owner and mode checks run without root. Not parallel:
+// it sets CARLOS_OPT_DIR and the walk variable.
 func consoleGuardAt(t *testing.T) string {
 	t.Helper()
 	opt := t.TempDir()
@@ -23,9 +25,9 @@ func consoleGuardAt(t *testing.T) string {
 		t.Fatal(err)
 	}
 	t.Setenv("CARLOS_OPT_DIR", opt)
-	prior := openConsoleGuardMarker
-	openConsoleGuardMarker = func(path string) (*os.File, error) { return rootstate.OpenTrustedFileFrom(opt, path) }
-	t.Cleanup(func() { openConsoleGuardMarker = prior })
+	prior := openConsoleGuardDir
+	openConsoleGuardDir = func(dir string) (*os.File, error) { return rootstate.OpenTrustedDirFrom(opt, dir) }
+	t.Cleanup(func() { openConsoleGuardDir = prior })
 	return opt
 }
 
@@ -52,17 +54,17 @@ func writeConsoleGuardMarker(t *testing.T, opt string, body []byte) string {
 func TestConsoleGuardHostRefusesUntrustedMarker(t *testing.T) {
 	t.Run("absent", func(t *testing.T) {
 		opt := consoleGuardAt(t)
-		host, ok, err := consoleGuardHost(opt)
-		if err != nil || ok || host != "" {
-			t.Fatalf("absent marker: %q %v %v", host, ok, err)
+		host, ok, unguarded, err := consoleGuardHost(opt)
+		if err != nil || ok || host != "" || unguarded != "" {
+			t.Fatalf("absent marker: %q %v %q %v", host, ok, unguarded, err)
 		}
 	})
 	t.Run("names a host", func(t *testing.T) {
 		opt := consoleGuardAt(t)
 		writeConsoleGuardMarker(t, opt, []byte(release.LiveLink(opt, "b.example.com")))
-		host, ok, err := consoleGuardHost(opt)
-		if err != nil || !ok || host != "b.example.com" {
-			t.Fatalf("matching marker: %q %v %v", host, ok, err)
+		host, ok, unguarded, err := consoleGuardHost(opt)
+		if err != nil || !ok || host != "b.example.com" || unguarded != "" {
+			t.Fatalf("matching marker: %q %v %q %v", host, ok, unguarded, err)
 		}
 	})
 	// A marker that names no valid host under <opt>/live is untrusted: the
@@ -76,9 +78,9 @@ func TestConsoleGuardHostRefusesUntrustedMarker(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			opt := consoleGuardAt(t)
 			writeConsoleGuardMarker(t, opt, []byte(body(opt)))
-			host, ok, err := consoleGuardHost(opt)
-			if err == nil || errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("marker %q read as %q ok=%v err=%v; want a refusing error", body(opt), host, ok, err)
+			host, ok, unguarded, err := consoleGuardHost(opt)
+			if err == nil || errors.Is(err, os.ErrNotExist) || unguarded != "" {
+				t.Fatalf("marker %q read as %q ok=%v unguarded=%q err=%v; want a refusing error", body(opt), host, ok, unguarded, err)
 			}
 		})
 	}
@@ -87,12 +89,14 @@ func TestConsoleGuardHostRefusesUntrustedMarker(t *testing.T) {
 		body := []byte(release.LiveLink(opt, "b.example.com"))
 		body = append(body, make([]byte, rootstate.MaxRecord)...)
 		writeConsoleGuardMarker(t, opt, body)
-		host, ok, err := consoleGuardHost(opt)
-		if err == nil || errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("an oversized marker read as %q ok=%v err=%v; want a refusing error", host, ok, err)
+		host, ok, unguarded, err := consoleGuardHost(opt)
+		if err == nil || errors.Is(err, os.ErrNotExist) || unguarded != "" {
+			t.Fatalf("an oversized marker read as %q ok=%v unguarded=%q err=%v; want a refusing error", host, ok, unguarded, err)
 		}
 	})
-	for _, attack := range []string{"symlink", "group-writable", "hard link", "group-writable directory"} {
+	// A group-writable guard directory is part of the chain: see
+	// TestConsoleGuardHostUntrustedChainIsUnguarded.
+	for _, attack := range []string{"symlink", "group-writable", "hard link"} {
 		t.Run(attack, func(t *testing.T) {
 			opt := consoleGuardAt(t)
 			body := []byte(release.LiveLink(opt, "a.example.com"))
@@ -117,14 +121,10 @@ func TestConsoleGuardHostRefusesUntrustedMarker(t *testing.T) {
 				if err := os.Link(marker, filepath.Join(opt, "second-name")); err != nil {
 					t.Fatal(err)
 				}
-			case "group-writable directory":
-				if err := os.Chmod(filepath.Dir(marker), 0o775); err != nil {
-					t.Fatal(err)
-				}
 			}
-			host, ok, err := consoleGuardHost(opt)
-			if err == nil || errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("an untrusted marker read as %q ok=%v err=%v; want a refusing error", host, ok, err)
+			host, ok, unguarded, err := consoleGuardHost(opt)
+			if err == nil || errors.Is(err, os.ErrNotExist) || unguarded != "" {
+				t.Fatalf("an untrusted marker read as %q ok=%v unguarded=%q err=%v; want a refusing error", host, ok, unguarded, err)
 			}
 		})
 	}
@@ -148,7 +148,7 @@ func TestInstallNamedUnitsKeepsTheConsoleGuard(t *testing.T) {
 	}
 	refused := func(t *testing.T, dir, dst string, raw []byte) {
 		t.Helper()
-		if err := InstallNamedUnits(dir, dst, raw); err == nil {
+		if _, err := InstallNamedUnits(dir, dst, raw); err == nil {
 			t.Fatal("install succeeded")
 		}
 		if _, err := os.Stat(dst); !os.IsNotExist(err) {
@@ -166,7 +166,7 @@ func TestInstallNamedUnitsKeepsTheConsoleGuard(t *testing.T) {
 		writeConsoleGuardMarker(t, opt, []byte(release.LiveLink(opt, "a.example.com")))
 		dir := t.TempDir()
 		dst := filepath.Join(dir, "named-units.json")
-		if err := InstallNamedUnits(dir, dst, file(consoleA, shopB)); err != nil {
+		if _, err := InstallNamedUnits(dir, dst, file(consoleA, shopB)); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -178,7 +178,7 @@ func TestInstallNamedUnitsKeepsTheConsoleGuard(t *testing.T) {
 		if err := os.WriteFile(dst, file(consoleA), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := InstallNamedUnits(dir, dst, file(shopB)); err != nil {
+		if _, err := InstallNamedUnits(dir, dst, file(shopB)); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -187,7 +187,7 @@ func TestInstallNamedUnitsKeepsTheConsoleGuard(t *testing.T) {
 		writeConsoleGuardMarker(t, opt, []byte(release.LiveLink(opt, "c.example.com")))
 		dir := t.TempDir()
 		dst := filepath.Join(dir, "named-units.json")
-		if err := InstallNamedUnits(dir, dst, file(shopB)); err != nil {
+		if _, err := InstallNamedUnits(dir, dst, file(shopB)); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -206,4 +206,124 @@ func TestInstallNamedUnitsKeepsTheConsoleGuard(t *testing.T) {
 		dir := t.TempDir()
 		refused(t, dir, filepath.Join(dir, "named-units.json"), file(consoleA, shopB))
 	})
+}
+
+// breakGuardChain makes one directory on the walk to the marker fail the
+// trust checks the way a box agent's /opt/carlos does in production (a
+// test can't chown, so a group-writable or others-unreadable mode stands
+// in for the wrong owner: the walk refuses all three alike).
+func breakGuardChain(t *testing.T, opt, where string) {
+	t.Helper()
+	dir, mode := opt, os.FileMode(0o775)
+	switch where {
+	case "opt group-writable":
+	case "system group-writable":
+		dir = filepath.Join(opt, "system")
+	case "system unreadable by others":
+		dir, mode = filepath.Join(opt, "system"), 0o750
+	case "guard group-writable":
+		dir = filepath.Join(opt, "system", "guard")
+	default:
+		t.Fatalf("unknown chain break %q", where)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+var guardChainBreaks = []string{"opt group-writable", "system group-writable", "system unreadable by others", "guard group-writable"}
+
+// Paul's ruling of 2026-11-19: a box whose directory chain to the marker
+// is not root-trusted can't hold a guard root honours (the release path
+// reads the same chain with the same rules), so the install treats it as
+// unguarded rather than refusing every declaration.
+func TestConsoleGuardHostUntrustedChainIsUnguarded(t *testing.T) {
+	for _, where := range guardChainBreaks {
+		for _, marker := range []bool{false, true} {
+			name := where + ", no marker"
+			if marker {
+				name = where + ", marker present"
+			}
+			t.Run(name, func(t *testing.T) {
+				opt := consoleGuardAt(t)
+				if marker {
+					writeConsoleGuardMarker(t, opt, []byte(release.LiveLink(opt, "a.example.com")))
+				}
+				breakGuardChain(t, opt, where)
+				host, ok, unguarded, err := consoleGuardHost(opt)
+				if err != nil || ok || host != "" || unguarded != consoleGuardUntrustedChain {
+					t.Fatalf("untrusted chain: %q ok=%v unguarded=%q err=%v; want unguarded", host, ok, unguarded, err)
+				}
+			})
+		}
+	}
+	t.Run("trusted chain, no marker", func(t *testing.T) {
+		opt := consoleGuardAt(t)
+		if err := os.MkdirAll(filepath.Join(opt, "system", "guard"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range []string{filepath.Join(opt, "system"), filepath.Join(opt, "system", "guard")} {
+			if err := os.Chmod(p, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		host, ok, unguarded, err := consoleGuardHost(opt)
+		if err != nil || ok || host != "" || unguarded != "" {
+			t.Fatalf("absent marker in a trusted guard dir: %q ok=%v unguarded=%q err=%v", host, ok, unguarded, err)
+		}
+	})
+}
+
+// On a box whose chain is untrusted the install goes ahead: the empty
+// declaration dennis refused on 2026-11-19, and even a file the marker
+// would refuse, since nothing on that box can honour the marker.
+func TestInstallNamedUnitsUntrustedGuardChain(t *testing.T) {
+	for _, raw := range []string{
+		`{"schema":1,"units":[]}`,
+		`{"schema":1,"units":[{"host":"a.example.com","app":"shop","unit":"shop.service","addr":"127.0.0.1:1","health":{"path":"/"}}]}`,
+	} {
+		t.Run(raw, func(t *testing.T) {
+			opt := consoleGuardAt(t)
+			writeConsoleGuardMarker(t, opt, []byte(release.LiveLink(opt, "a.example.com")))
+			breakGuardChain(t, opt, "opt group-writable")
+			dir := t.TempDir()
+			dst := filepath.Join(dir, "named-units.json")
+			unguarded, err := InstallNamedUnits(dir, dst, []byte(raw))
+			if err != nil {
+				t.Fatalf("install on an untrusted chain: %v", err)
+			}
+			if unguarded != consoleGuardUntrustedChain {
+				t.Fatalf("unguarded = %q, want the untrusted-chain reason", unguarded)
+			}
+			if got, err := os.ReadFile(dst); err != nil || string(got) != raw {
+				t.Fatalf("installed = %q, %v", got, err)
+			}
+		})
+	}
+}
+
+// The fetch step with the production guard read on an untrusted chain:
+// the empty declaration installs, and the record says why the guard was
+// not applied.
+func TestNamedUnitsFetchUntrustedGuardChainInstalls(t *testing.T) {
+	opt := consoleGuardAt(t)
+	breakGuardChain(t, opt, "system group-writable")
+	x := newFetchFixture(t)
+	x.store.raw = declFile()
+	f := x.fetch()
+	f.guardHost = func() (string, bool, string, error) { return consoleGuardHost(opt) }
+	st := f.run(context.Background())
+	wantOutcome(t, st, "installed")
+	if st.Reason != consoleGuardUntrustedChain {
+		t.Fatalf("Reason = %q, want the untrusted-chain reason", st.Reason)
+	}
+	if line := namedUnitsLogLine(st); !strings.Contains(line, consoleGuardUntrustedChain) {
+		t.Fatalf("journal line %q does not say why the guard was not applied", line)
+	}
+	if got, err := os.ReadFile(x.dst); err != nil || string(got) != string(declFile()) {
+		t.Fatalf("file = %q, %v", got, err)
+	}
 }

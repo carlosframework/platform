@@ -96,7 +96,7 @@ func (x *fetchFixture) fetch() namedUnitsFetch {
 			x.asked = append(x.asked, host)
 			return x.inUse[host], x.inUseErr
 		},
-		guardHost: func() (string, bool, error) { return x.guard, x.guard != "", x.guardErr },
+		guardHost: func() (string, bool, string, error) { return x.guard, x.guard != "", "", x.guardErr },
 		now:       func() time.Time { return fetchClock },
 	}
 }

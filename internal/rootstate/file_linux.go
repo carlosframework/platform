@@ -30,6 +30,39 @@ func OpenTrustedFile(path string) (*os.File, error) {
 	return f, nil
 }
 
+// OpenTrustedDir is OpenTrustedFile's directory walk on its own: Open's
+// public walk from / with every component root-owned, writable by neither
+// group nor others, and r-x for both. The returned descriptor is path's,
+// for OpenTrustedFileIn. A caller that must tell an untrusted chain
+// (os.ErrPermission) from an untrusted file walks first with this.
+func OpenTrustedDir(path string) (*os.File, error) {
+	s, err := Open(path, false, true)
+	if err != nil {
+		return nil, err
+	}
+	return s.(*directory).file, nil
+}
+
+// OpenTrustedFileIn opens name in dir, a descriptor OpenTrustedDir or
+// OpenTrustedDirFrom returned, with OpenTrustedFile's checks on the file:
+// no symlink, a regular file with one link owned by dir's owner (root for
+// OpenTrustedDir) and writable by neither group nor others.
+func OpenTrustedFileIn(dir *os.File, name string) (*os.File, error) {
+	var st unix.Stat_t
+	if err := unix.Fstat(int(dir.Fd()), &st); err != nil {
+		return nil, err
+	}
+	f, err := safefile.OpenFileAt(int(dir.Fd()), name, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	if err := trusted(int(f.Fd()), st.Uid, unix.S_IFREG); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
 // OpenTrustedDirFrom is Open's walk from anchor to dir, trusting the
 // ANCHOR's owner: every component below the anchor is opened by directory
 // descriptor with O_NOFOLLOW, and each, the anchor included, must be a

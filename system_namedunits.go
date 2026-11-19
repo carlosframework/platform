@@ -43,7 +43,7 @@ const namedUnitsUsage = `usage: carlos system named-units install <file>
 
 // namedUnitsPickup is the line put prints after a write: when the box
 // takes the value.
-const namedUnitsPickup = "The box installs it on its next config pass (any config write to an app on that box starts one) or within the hour."
+const namedUnitsPickup = "The box installs it on its next config pass, within the hour. A config write starts an earlier pass only when the app you write to runs as a named unit on that box."
 
 // namedUnitsOutcomeText says what each outcome in root's record means.
 var namedUnitsOutcomeText = map[string]string{

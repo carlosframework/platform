@@ -69,8 +69,9 @@ type namedUnitsFetch struct {
 	// inUse is declarationBindingInUse, bound to the box's stores.
 	inUse func(host string) (bool, error)
 	// guardHost is consoleGuardHost(release.OptDir()); an error refuses
-	// the value (invalid).
-	guardHost func() (host string, ok bool, err error)
+	// the value (invalid). unguarded, when set, is the record's Reason for
+	// a value installed or unchanged on a box that can hold no guard.
+	guardHost func() (host string, ok bool, unguarded string, err error)
 	now       func() time.Time
 }
 
@@ -134,10 +135,12 @@ func (f namedUnitsFetch) read(ctx context.Context, region, iid string) ([]byte, 
 // flock: the box's guard rule (its read under the same lock as the write),
 // the current file, the hold, and the write.
 func (f namedUnitsFetch) installLocked(st status.NamedUnitsStatus, raw []byte, entries []namedunits.Entry) status.NamedUnitsStatus {
-	guarded, armed, err := f.guardHost()
+	guarded, armed, unguarded, err := f.guardHost()
 	if err != nil {
 		return f.settle(st, namedUnitsInvalid, fmt.Sprintf("console guard marker: %v", err))
 	}
+	// Held, failed and invalid outcomes set their own Reason over this.
+	st.Reason = unguarded
 	if err := checkGuardRule(entries, guarded, armed); err != nil {
 		return f.settle(st, namedUnitsInvalid, err.Error())
 	}
@@ -238,7 +241,7 @@ func productionNamedUnitsFetch() namedUnitsFetch {
 		inUse: func(host string) (bool, error) {
 			return productionDeclarationBindingInUse(host, time.Now())
 		},
-		guardHost: func() (string, bool, error) { return consoleGuardHost(release.OptDir()) },
+		guardHost: func() (string, bool, string, error) { return consoleGuardHost(release.OptDir()) },
 		now:       time.Now,
 	}
 }
@@ -352,15 +355,24 @@ func namedUnitsLogLine(st status.NamedUnitsStatus) string {
 		}
 		return fmt.Sprintf("named-units: unreadable: %s; the installed declarations stand", st.Reason)
 	case namedUnitsInstalled:
-		return fmt.Sprintf("named-units: installed %s version %d from %s (sha256 %s)", appconfig.DefaultNamedUnitsPath, st.Version, st.Parameter, st.Digest)
+		return fmt.Sprintf("named-units: installed %s version %d from %s (sha256 %s)", appconfig.DefaultNamedUnitsPath, st.Version, st.Parameter, st.Digest) + reasonSuffix(st.Reason)
 	case namedUnitsNotFound:
 		return fmt.Sprintf("named-units: no parameter %s; the installed declarations stand", st.Parameter)
 	case namedUnitsUnchanged:
-		return fmt.Sprintf("named-units: %s version %d unchanged", st.Parameter, st.Version)
+		return fmt.Sprintf("named-units: %s version %d unchanged", st.Parameter, st.Version) + reasonSuffix(st.Reason)
 	default:
 		if st.Parameter != "" {
 			return fmt.Sprintf("named-units: %s version %d %s: %s", st.Parameter, st.Version, st.Outcome, st.Reason)
 		}
 		return fmt.Sprintf("named-units: %s: %s", st.Outcome, st.Reason)
 	}
+}
+
+// reasonSuffix is an installed or unchanged line's note (the unguarded
+// reason), "" when there is none.
+func reasonSuffix(reason string) string {
+	if reason == "" {
+		return ""
+	}
+	return "; " + reason
 }

@@ -128,7 +128,7 @@ func TestNamedUnitsPutPrintsPathVersionAndPickup(t *testing.T) {
 		"/carlos/host/named-units/" + testIID,
 		"version 3",
 		"eu-west-1",
-		"box installs it on its next config pass (any config write to an app on that box starts one) or within the hour",
+		"box installs it on its next config pass, within the hour. A config write starts an earlier pass only when the app you write to runs as a named unit on that box",
 		"carlos system named-units show --instance " + testIID,
 	} {
 		if !strings.Contains(s, want) {

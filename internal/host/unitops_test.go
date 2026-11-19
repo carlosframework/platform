@@ -80,7 +80,7 @@ func TestInstallNamedUnitsWaitsForTheConfigSyncLock(t *testing.T) {
 	dir := t.TempDir()
 	dst := filepath.Join(dir, "named-units.json")
 	body := []byte(`{"schema":1,"units":[{"host":"relay.example.com","account":"bab","app":"relay","unit":"relay.service","addr":"127.0.0.1:8451","health":{"path":"/ready"}}]}`)
-	if err := InstallNamedUnits(dir, dst, []byte(`{"schema":1,"units":[]}garbage`)); err == nil {
+	if _, err := InstallNamedUnits(dir, dst, []byte(`{"schema":1,"units":[]}garbage`)); err == nil {
 		t.Fatal("an invalid file was installed")
 	}
 	if err := appconfig.ValidateDeclarations(body); err != nil {
@@ -91,7 +91,7 @@ func TestInstallNamedUnitsWaitsForTheConfigSyncLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
-	go func() { done <- InstallNamedUnits(dir, dst, body) }()
+	go func() { _, err := InstallNamedUnits(dir, dst, body); done <- err }()
 	select {
 	case err := <-done:
 		t.Fatalf("install finished while the pass held the lock: %v", err)
@@ -133,7 +133,7 @@ func TestInstallNamedUnitsRefusesWhatTheReleasePathRefuses(t *testing.T) {
 			noConsoleGuard(t)
 			dir := t.TempDir()
 			dst := filepath.Join(dir, "named-units.json")
-			if err := InstallNamedUnits(dir, dst, []byte(body)); err == nil {
+			if _, err := InstallNamedUnits(dir, dst, []byte(body)); err == nil {
 				t.Fatal("installed a file the release path refuses")
 			}
 			if _, err := os.Stat(dst); !os.IsNotExist(err) {
@@ -143,14 +143,14 @@ func TestInstallNamedUnitsRefusesWhatTheReleasePathRefuses(t *testing.T) {
 	}
 }
 
-// noConsoleGuard makes the box's console-guard marker absent for one test,
-// so an install never reads the machine's real /opt/carlos. The opener is
-// a package variable: tests using it must not run in parallel.
+// noConsoleGuard makes the box's console-guard directory absent for one
+// test, so an install never reads the machine's real /opt/carlos. The
+// walk is a package variable: tests using it must not run in parallel.
 func noConsoleGuard(t *testing.T) {
 	t.Helper()
-	prior := openConsoleGuardMarker
-	openConsoleGuardMarker = func(string) (*os.File, error) { return nil, os.ErrNotExist }
-	t.Cleanup(func() { openConsoleGuardMarker = prior })
+	prior := openConsoleGuardDir
+	openConsoleGuardDir = func(string) (*os.File, error) { return nil, os.ErrNotExist }
+	t.Cleanup(func() { openConsoleGuardDir = prior })
 }
 
 func TestCheckGuardRuleRefusesNonConsoleForGuardedHost(t *testing.T) {
