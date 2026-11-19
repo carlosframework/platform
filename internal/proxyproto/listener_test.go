@@ -319,7 +319,10 @@ func TestTrustedUnusableSourceClosed(t *testing.T) {
 	}
 }
 
-func TestTrustedHeaderTimeout(t *testing.T) {
+// TestTrustedIdleBeforeHeader: a trusted connection that sends nothing (an
+// NLB connection whose client never sent a byte) closes at the deadline and
+// counts as idle, not as a timeout.
+func TestTrustedIdleBeforeHeader(t *testing.T) {
 	l := listen(t, Config{Trusted: loopback, HeaderTimeout: 50 * time.Millisecond})
 	client, c := pair(t, l)
 
@@ -327,8 +330,42 @@ func TestTrustedHeaderTimeout(t *testing.T) {
 		t.Fatalf("State = %v, want failed", s)
 	}
 	expectClosed(t, client)
-	if n := l.Counters().Timeout; n != 1 {
-		t.Fatalf("Timeout = %d, want 1", n)
+	cn := l.Counters()
+	if cn.Idle != 1 || cn.Timeout != 0 || cn.Malformed != 0 {
+		t.Fatalf("Idle = %d, Timeout = %d, Malformed = %d, want 1, 0 and 0", cn.Idle, cn.Timeout, cn.Malformed)
+	}
+}
+
+// TestTrustedHeaderTimeoutPartialSignature: a few signature bytes, then
+// silence. A started header is a timeout, never idle.
+func TestTrustedHeaderTimeoutPartialSignature(t *testing.T) {
+	l := listen(t, Config{Trusted: loopback, HeaderTimeout: 50 * time.Millisecond})
+	client, c := pair(t, l)
+	write(t, client, proxyHeader("203.0.113.7:51000")[:3])
+
+	if s := stateWithin(t, c, time.Second); s != StateFailed {
+		t.Fatalf("State = %v, want failed", s)
+	}
+	expectClosed(t, client)
+	cn := l.Counters()
+	if cn.Timeout != 1 || cn.Idle != 0 {
+		t.Fatalf("Timeout = %d, Idle = %d, want 1 and 0", cn.Timeout, cn.Idle)
+	}
+}
+
+// TestUntrustedSilentIsNotIdle: idle counts trusted connections only; an
+// untrusted one has no header deadline and is left to the server.
+func TestUntrustedSilentIsNotIdle(t *testing.T) {
+	l := listen(t, Config{HeaderTimeout: 50 * time.Millisecond})
+	_, c := pair(t, l)
+	c.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	buf := make([]byte, 1)
+	if _, err := c.Read(buf); err == nil {
+		t.Fatal("Read returned no error on a silent connection")
+	}
+	cn := l.Counters()
+	if cn.Idle != 0 || cn.Timeout != 0 {
+		t.Fatalf("Idle = %d, Timeout = %d, want 0 and 0", cn.Idle, cn.Timeout)
 	}
 }
 
@@ -343,8 +380,8 @@ func TestTrustedHeaderTimeoutPartial(t *testing.T) {
 	}
 	expectClosed(t, client)
 	cn := l.Counters()
-	if cn.Timeout != 1 || cn.Malformed != 0 {
-		t.Fatalf("Timeout = %d, Malformed = %d, want 1 and 0", cn.Timeout, cn.Malformed)
+	if cn.Timeout != 1 || cn.Malformed != 0 || cn.Idle != 0 {
+		t.Fatalf("Timeout = %d, Malformed = %d, Idle = %d, want 1, 0 and 0", cn.Timeout, cn.Malformed, cn.Idle)
 	}
 }
 

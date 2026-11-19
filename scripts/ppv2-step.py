@@ -112,7 +112,14 @@ TFVARS_KEY = {'preserve_client_ip': 'ppv2_preserve_client_ip', 'proxy_protocol_v
 LOCK_FILE = '.ppv2-step.lock'
 COUNTERS = ('proxied', 'no_client', 'no_client_refused', 'ignored', 'ignored_private',
             'marker_trusted', 'malformed', 'timeout')
+# idle: trusted connections that sent no byte before the header deadline. The
+# NLB sends its header with the client's first bytes, so a browser preconnect
+# that never sends a request lands here. Ordinary traffic, never in STILL; an
+# edge from before the counter does not report it, so it is optional, but a
+# line has it everywhere or nowhere.
+OPTIONAL = ('idle',)
 # Counters that must not move from the apply's baseline until convergence.
+# timeout is a header started and not finished, never an idle connection.
 STILL = ('malformed', 'timeout', 'ignored_private', 'marker_trusted', 'no_client_refused')
 PROBE_EXPECT = {'A': 's1', 'B': 's2', 'R': 's1'}
 TRUST_STATUS = '/opt/carlos/carlos system edge trust-status'
@@ -292,8 +299,14 @@ def plan_refusal(plan, address, attribute, before, after):
     return None
 
 
-def counts_ok(counters, nodes):
-    if not isinstance(counters, dict) or set(counters) != set(COUNTERS):
+def counter_keys(status):
+    """The counters a status line carries: COUNTERS, plus idle when the edge reports it."""
+    counters = status.get('counters') if isinstance(status, dict) else None
+    return COUNTERS + OPTIONAL if isinstance(counters, dict) and 'idle' in counters else COUNTERS
+
+
+def counts_ok(counters, nodes, keys=COUNTERS):
+    if not isinstance(counters, dict) or set(counters) != set(keys):
         return False
     if not all(type(v) is int and v >= 0 for v in counters.values()):
         return False
@@ -315,7 +328,8 @@ def parse_trust(text):
         return None
     if not isinstance(doc['armed'], bool) or not isinstance(doc['barrier'], bool):
         return None
-    if not counts_ok(doc['counters'], doc['proxied_by_node']):
+    keys = counter_keys(doc)
+    if not counts_ok(doc['counters'], doc['proxied_by_node'], keys):
         return None
     instance, listeners = doc['edge_instance'], doc['by_listener']
     if not isinstance(instance, str) or not isinstance(listeners, dict):
@@ -326,11 +340,11 @@ def parse_trust(text):
         return None
     for port in LISTENERS:
         l = listeners[port]
-        if not isinstance(l, dict) or set(l) != set(COUNTERS) | {'proxied_by_node'}:
+        if not isinstance(l, dict) or set(l) != set(keys) | {'proxied_by_node'}:
             return None
-        if not counts_ok({c: l[c] for c in COUNTERS}, l['proxied_by_node']):
+        if not counts_ok({c: l[c] for c in keys}, l['proxied_by_node'], keys):
             return None
-    if any(doc['counters'][c] != sum(listeners[p][c] for p in LISTENERS) for c in COUNTERS):
+    if any(doc['counters'][c] != sum(listeners[p][c] for p in LISTENERS) for c in keys):
         return None
     nodes = set(doc['proxied_by_node']).union(*(listeners[p]['proxied_by_node'] for p in LISTENERS))
     if any(doc['proxied_by_node'].get(n, 0) != sum(listeners[p]['proxied_by_node'].get(n, 0) for p in LISTENERS)
@@ -748,6 +762,11 @@ def collect_baseline(cloud, step, targets):
             # barrier: it is the way forward again after an S3 incident (spec 6.5).
             if status['barrier'] and step.attribute == 'preserve_client_ip':
                 raise Refused(f'the trust barrier is up on {iid}; no B step while it is up (spec 4.7)')
+            # An edge from before the idle counter counts an idle preconnect as
+            # timeout, which a B step must keep still: it could never converge.
+            if step.attribute == 'preserve_client_ip' and 'idle' not in status['counters']:
+                raise Refused(f'{iid} does not report the idle counter: its edge predates it and would count '
+                              'idle connections as timeout; roll it to a release with idle before a B step')
     return baseline_at, baseline
 
 
@@ -1318,10 +1337,11 @@ def continuous_reasons(times, start, end, gap, what, start_label):
 def counts_of(status):
     """Every count in a status line that only rises while one edge runs: the
     sums, each listener's, and each node's proxied count, sum and per listener."""
-    out = {(None, c): status['counters'][c] for c in COUNTERS}
+    keys = counter_keys(status)
+    out = {(None, c): status['counters'][c] for c in keys}
     out.update({(None, 'node ' + n): v for n, v in status['proxied_by_node'].items()})
     for port, listener in (status.get('by_listener') or {}).items():
-        out.update({(port, c): listener[c] for c in COUNTERS})
+        out.update({(port, c): listener[c] for c in keys})
         out.update({(port, 'node ' + n): v for n, v in listener['proxied_by_node'].items()})
     return out
 

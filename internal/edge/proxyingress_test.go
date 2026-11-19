@@ -751,7 +751,7 @@ func TestProxyJournalLines(t *testing.T) {
 	pe := newProxyEdge(t, e, proxyOpts{})
 	var prev proxyproto.Counters
 	lines := e.proxyJournalLines(&prev)
-	want := "edge: proxy protocol: proxied=0 no_client=0 no_client_refused=0 ignored=0 ignored_private=0 marker_trusted=0 malformed=0 timeout=0 proxied_by_node=127.0.0.1:0 barrier=down"
+	want := "edge: proxy protocol: proxied=0 no_client=0 no_client_refused=0 ignored=0 ignored_private=0 marker_trusted=0 malformed=0 timeout=0 idle=0 proxied_by_node=127.0.0.1:0 barrier=down"
 	if len(lines) != 1 || lines[0] != want {
 		t.Fatalf("quiet minute: %q", lines)
 	}

@@ -106,10 +106,10 @@ func TestDrainCallTrustRefusesIncomplete(t *testing.T) {
 	go srv.Serve(l)
 	t.Cleanup(func() { srv.Close() })
 	call := socketDrainCall(newDrainClient(path))
-	const counters = `{"proxied":0,"no_client":0,"no_client_refused":0,"ignored":0,"ignored_private":0,"marker_trusted":0,"malformed":0,"timeout":0}`
-	const zeroListener = `{"proxied":0,"no_client":0,"no_client_refused":0,"ignored":0,"ignored_private":0,"marker_trusted":0,"malformed":0,"timeout":0,"proxied_by_node":{}}`
-	const oneListener = `{"proxied":1,"no_client":0,"no_client_refused":0,"ignored":0,"ignored_private":0,"marker_trusted":0,"malformed":0,"timeout":0,"proxied_by_node":{"172.31.29.110":1}}`
-	const one = `{"proxied":1,"no_client":0,"no_client_refused":0,"ignored":0,"ignored_private":0,"marker_trusted":0,"malformed":0,"timeout":0}`
+	const counters = `{"proxied":0,"no_client":0,"no_client_refused":0,"ignored":0,"ignored_private":0,"marker_trusted":0,"malformed":0,"timeout":0,"idle":0}`
+	const zeroListener = `{"proxied":0,"no_client":0,"no_client_refused":0,"ignored":0,"ignored_private":0,"marker_trusted":0,"malformed":0,"timeout":0,"idle":0,"proxied_by_node":{}}`
+	const oneListener = `{"proxied":1,"no_client":0,"no_client_refused":0,"ignored":0,"ignored_private":0,"marker_trusted":0,"malformed":0,"timeout":0,"idle":0,"proxied_by_node":{"172.31.29.110":1}}`
+	const one = `{"proxied":1,"no_client":0,"no_client_refused":0,"ignored":0,"ignored_private":0,"marker_trusted":0,"malformed":0,"timeout":0,"idle":0}`
 	const inst = `"edge_instance":"` + fakeEdgeInstance + `"`
 	listeners := `"by_listener":{"80":` + zeroListener + `,"443":` + zeroListener + `}`
 	status := func(fields ...string) string {

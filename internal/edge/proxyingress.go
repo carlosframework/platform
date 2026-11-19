@@ -340,6 +340,7 @@ func SumProxyCounters(listeners map[string]proxyproto.Counters) proxyproto.Count
 		sum.MarkerTrusted += c.MarkerTrusted
 		sum.Malformed += c.Malformed
 		sum.Timeout += c.Timeout
+		sum.Idle += c.Idle
 		for a, n := range c.ProxiedByNode {
 			sum.ProxiedByNode[a] += n
 		}
@@ -413,8 +414,8 @@ func (e *Edge) proxyJournalLines(prev *proxyproto.Counters) []string {
 	for _, a := range p.trusted {
 		nodes = append(nodes, fmt.Sprintf("%s:%d", a, c.ProxiedByNode[a]))
 	}
-	lines := []string{fmt.Sprintf("edge: proxy protocol: proxied=%d no_client=%d no_client_refused=%d ignored=%d ignored_private=%d marker_trusted=%d malformed=%d timeout=%d proxied_by_node=%s barrier=%s",
-		c.Proxied, c.NoClient, c.NoClientRefused, c.Ignored, c.IgnoredPrivate, c.MarkerTrusted, c.Malformed, c.Timeout,
+	lines := []string{fmt.Sprintf("edge: proxy protocol: proxied=%d no_client=%d no_client_refused=%d ignored=%d ignored_private=%d marker_trusted=%d malformed=%d timeout=%d idle=%d proxied_by_node=%s barrier=%s",
+		c.Proxied, c.NoClient, c.NoClientRefused, c.Ignored, c.IgnoredPrivate, c.MarkerTrusted, c.Malformed, c.Timeout, c.Idle,
 		strings.Join(nodes, ","), barrierWord(p.barrier.Load()))}
 	refused := c.NoClientRefused - prev.NoClientRefused
 	private := c.IgnoredPrivate - prev.IgnoredPrivate

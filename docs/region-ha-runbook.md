@@ -422,6 +422,8 @@ Exit codes: 0 done or passed, 1 refused or failed, 2 invalid arguments, 130 inte
 
 A B step converges only on its own port's traffic: every node's `proxied` count must rise on that listener (`by_listener` in trust-status). After B80, `:80` traffic does not count for B443.
 
+A B step takes about 70 s to reach every node, and the probe cannot tell S1 from S2, so probes started at once can pass while most of their connections still arrive in S1. Then a target may show no `proxied` rise from one node, and the step fails with "proxied on :<port> from node <address> did not rise". That is not a fault: run `reverify` for the step with fresh probes. On dev IE on 2026-11-17 both B80 and B443 passed this way on their first reverify.
+
 A restart of any target's edge during the window fails the step. The tool sees it as a new `edge_instance` in trust-status, or as any counter lower than at the poll before. Counters start from zero after a restart, so the window cannot prove what happened in between. Run `reverify` once the box is back.
 
 If the run is interrupted, or a convergence fails, or one `aws` call is slow enough to leave more than 15 s between health observations, the window fails. Use `reverify`, not `converge`. It opens a fresh window for a step already made (A steps cannot be undone) with new probes and new record paths:
@@ -438,7 +440,7 @@ python3 scripts/ppv2-step.py reverify --root <tofu root> --nlb-arn <nlb> \
 
 B steps refuse while any barrier is up. A steps, R steps and `reverify` of an A step do not.
 
-Watch item for the dev window: if the NLB sends its PROXY header only with the client's first bytes, an idle connection (a browser preconnect that never sends a request) reaches the 10 s header deadline and moves `timeout`. `timeout` must not move during a step, so B steps would never converge. Row 2 of the dev witness shows which way the NLB behaves. If `timeout` moves on idle preconnects, stop and report before B80.
+The NLB sends its PROXY header with the client's first bytes, not when the connection opens (seen on dev IE on 2026-11-17). So in S2 a connection whose client never sends anything, such as a browser preconnect, is closed at the 10 s header deadline, just as an idle direct connection is closed by the server's own 10 s header timeout. The edge counts these as `idle`, not `timeout`. `idle` is ordinary traffic and may rise during any step; `timeout` counts only a header that started and did not finish, and must not move. An edge from before the `idle` counter counts these as `timeout` instead, so run B steps only once every target reports `idle`.
 
 ### Rollback
 
@@ -462,7 +464,7 @@ Run this if the trust-violation alarm fires, or the probe or a target's counters
 7. Continue with the B steps, in a window.
 8. Report to 8a3d302 with the alarm, the counters and the barrier's close counts.
 
-To read a target at any time, `carlos system edge trust-status` prints one JSON line with `armed`, `barrier`, `edge_instance` (a random id the edge sets when it starts), the counters and `proxied_by_node` for both listeners together, and `by_listener` with each listener's own, under `"80"` and `"443"`. The three verbs exit 0 on success, 1 when refused or failed, 2 for bad arguments or a box not armed.
+To read a target at any time, `carlos system edge trust-status` prints one JSON line with `armed`, `barrier`, `edge_instance` (a random id the edge sets when it starts), the counters (`proxied`, `no_client`, `no_client_refused`, `ignored`, `ignored_private`, `marker_trusted`, `malformed`, `timeout` and `idle`) and `proxied_by_node` for both listeners together, and `by_listener` with each listener's own, under `"80"` and `"443"`. The three verbs exit 0 on success, 1 when refused or failed, 2 for bad arguments or a box not armed.
 
 Notes from the reviews:
 

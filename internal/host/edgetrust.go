@@ -111,6 +111,10 @@ type trustCounters struct {
 	MarkerTrusted   uint64 `json:"marker_trusted"`
 	Malformed       uint64 `json:"malformed"`
 	Timeout         uint64 `json:"timeout"`
+	// Idle is nil when the running edge predates the counter: trust-status
+	// then prints no "idle", so a reader (ppv2-step.py refuses B steps on
+	// such a target) sees what the edge reports, not what this binary knows.
+	Idle *uint64 `json:"idle,omitempty"`
 }
 
 // trustStatus is GET /v1/edge/trust and trust-status's line. Counters and
@@ -182,6 +186,10 @@ type trustCountersWire struct {
 	MarkerTrusted   *uint64 `json:"marker_trusted,omitempty"`
 	Malformed       *uint64 `json:"malformed,omitempty"`
 	Timeout         *uint64 `json:"timeout,omitempty"`
+	// Idle is the one counter that may be absent: an edge from before it
+	// existed (still running while a newer binary asks during an update)
+	// does not send it. It reads as zero; it is no trust evidence.
+	Idle *uint64 `json:"idle,omitempty"`
 }
 
 // counters is c with every counter present, ok false when one is absent.
@@ -194,10 +202,15 @@ func (c *trustCountersWire) counters() (trustCounters, bool) {
 			return trustCounters{}, false
 		}
 	}
-	return trustCounters{
+	out := trustCounters{
 		Proxied: *c.Proxied, NoClient: *c.NoClient, NoClientRefused: *c.NoClientRefused, Ignored: *c.Ignored,
 		IgnoredPrivate: *c.IgnoredPrivate, MarkerTrusted: *c.MarkerTrusted, Malformed: *c.Malformed, Timeout: *c.Timeout,
-	}, true
+	}
+	if c.Idle != nil {
+		idle := *c.Idle
+		out.Idle = &idle
+	}
+	return out, true
 }
 
 // add is c plus d, counter by counter.
@@ -205,8 +218,47 @@ func (c trustCounters) add(d trustCounters) trustCounters {
 	return trustCounters{
 		Proxied: c.Proxied + d.Proxied, NoClient: c.NoClient + d.NoClient, NoClientRefused: c.NoClientRefused + d.NoClientRefused,
 		Ignored: c.Ignored + d.Ignored, IgnoredPrivate: c.IgnoredPrivate + d.IgnoredPrivate, MarkerTrusted: c.MarkerTrusted + d.MarkerTrusted,
-		Malformed: c.Malformed + d.Malformed, Timeout: c.Timeout + d.Timeout,
+		Malformed: c.Malformed + d.Malformed, Timeout: c.Timeout + d.Timeout, Idle: addIdle(c.Idle, d.Idle),
 	}
+}
+
+// addIdle sums two idle counts, nil when both are absent. Callers check
+// presence is consistent first (idleConsistent).
+func addIdle(a, b *uint64) *uint64 {
+	if a == nil && b == nil {
+		return nil
+	}
+	var v uint64
+	if a != nil {
+		v += *a
+	}
+	if b != nil {
+		v += *b
+	}
+	return &v
+}
+
+// equal is c == d by value, idle's presence included.
+func (c trustCounters) equal(d trustCounters) bool {
+	ci, di := c.Idle, d.Idle
+	c.Idle, d.Idle = nil, nil
+	if c != d || (ci == nil) != (di == nil) {
+		return false
+	}
+	return ci == nil || *ci == *di
+}
+
+// idleConsistent: an answer carries idle in its counters and in every
+// listener, or nowhere (an edge from before the counter). Anything else is
+// not one edge's snapshot.
+func (t *trustResult) idleConsistent() bool {
+	present := t.Counters != nil && t.Counters.Idle != nil
+	for _, l := range t.ByListener {
+		if l != nil && (l.Idle != nil) != present {
+			return false
+		}
+	}
+	return true
 }
 
 // statusShape is whether a status answer's instance and per-listener
@@ -221,7 +273,7 @@ func (t *trustResult) statusShape(armed bool, total trustCounters) bool {
 	if !armed {
 		return *t.EdgeInstance == "" && len(t.ByListener) == 0
 	}
-	if *t.EdgeInstance == "" || len(t.ByListener) != len(trustListeners) {
+	if *t.EdgeInstance == "" || len(t.ByListener) != len(trustListeners) || !t.idleConsistent() {
 		return false
 	}
 	var sum trustCounters
@@ -240,7 +292,7 @@ func (t *trustResult) statusShape(armed bool, total trustCounters) bool {
 			byNode[a] += n
 		}
 	}
-	if sum != total || len(byNode) != len(t.ProxiedByNode) {
+	if !sum.equal(total) || len(byNode) != len(t.ProxiedByNode) {
 		return false
 	}
 	for a, n := range byNode {
@@ -328,7 +380,7 @@ func trustCountersOf(c proxyproto.Counters) trustCounters {
 	return trustCounters{
 		Proxied: c.Proxied, NoClient: c.NoClient, NoClientRefused: c.NoClientRefused,
 		Ignored: c.Ignored, IgnoredPrivate: c.IgnoredPrivate, MarkerTrusted: c.MarkerTrusted,
-		Malformed: c.Malformed, Timeout: c.Timeout,
+		Malformed: c.Malformed, Timeout: c.Timeout, Idle: &c.Idle,
 	}
 }
 
@@ -348,6 +400,7 @@ func trustStatusOf(e trustEdge) trustStatus {
 		ByListener: map[string]trustListener{}}
 	if !armed {
 		s.EdgeInstance = ""
+		s.Counters = trustCountersOf(proxyproto.Counters{})
 		s.ProxiedByNode = map[string]uint64{}
 		return s
 	}

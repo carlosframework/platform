@@ -28,8 +28,15 @@ type Counters struct {
 	// Malformed: headers refused (bad header, or an unusable source on a
 	// trusted connection).
 	Malformed uint64
-	// Timeout: headers not complete by their deadline.
+	// Timeout: trusted connections that started a header (sent at least
+	// one byte) but did not complete it by the deadline.
 	Timeout uint64
+	// Idle: trusted connections that sent no byte at all before the header
+	// deadline. A load balancer sends its PROXY header with the client's
+	// first bytes, so an idle client connection (a browser preconnect) is
+	// closed here, exactly as ReadHeaderTimeout closes an idle direct one.
+	// Counted apart from Timeout because it is ordinary traffic, not a fault.
+	Idle uint64
 	// ProxiedByNode splits Proxied by the trusted peer address.
 	ProxiedByNode map[netip.Addr]uint64
 }
@@ -43,6 +50,7 @@ type counters struct {
 	markerTrusted   atomic.Uint64
 	malformed       atomic.Uint64
 	timeout         atomic.Uint64
+	idle            atomic.Uint64
 
 	mu     sync.Mutex
 	byNode map[netip.Addr]uint64
@@ -68,6 +76,7 @@ func (c *counters) snapshot() Counters {
 		MarkerTrusted:   c.markerTrusted.Load(),
 		Malformed:       c.malformed.Load(),
 		Timeout:         c.timeout.Load(),
+		Idle:            c.idle.Load(),
 	}
 	c.mu.Lock()
 	s.ProxiedByNode = make(map[netip.Addr]uint64, len(c.byNode))

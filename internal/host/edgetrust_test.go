@@ -131,17 +131,17 @@ func trustCountersFixture() map[string]proxyproto.Counters {
 }
 
 const trustStatusFixtureJSON = `{"armed":true,"barrier":false,"edge_instance":"0123456789abcdef0123456789abcdef",` +
-	`"counters":{"proxied":10,"no_client":2,"no_client_refused":1,"ignored":3,"ignored_private":4,"marker_trusted":5,"malformed":6,"timeout":7},` +
+	`"counters":{"proxied":10,"no_client":2,"no_client_refused":1,"ignored":3,"ignored_private":4,"marker_trusted":5,"malformed":6,"timeout":7,"idle":0},` +
 	`"proxied_by_node":{"172.31.11.189":4,"172.31.29.110":6},` +
-	`"by_listener":{"443":{"proxied":7,"no_client":0,"no_client_refused":1,"ignored":2,"ignored_private":0,"marker_trusted":5,"malformed":4,"timeout":4,"proxied_by_node":{"172.31.11.189":3,"172.31.29.110":4}},` +
-	`"80":{"proxied":3,"no_client":2,"no_client_refused":0,"ignored":1,"ignored_private":4,"marker_trusted":0,"malformed":2,"timeout":3,"proxied_by_node":{"172.31.11.189":1,"172.31.29.110":2}}}}`
+	`"by_listener":{"443":{"proxied":7,"no_client":0,"no_client_refused":1,"ignored":2,"ignored_private":0,"marker_trusted":5,"malformed":4,"timeout":4,"idle":0,"proxied_by_node":{"172.31.11.189":3,"172.31.29.110":4}},` +
+	`"80":{"proxied":3,"no_client":2,"no_client_refused":0,"ignored":1,"ignored_private":4,"marker_trusted":0,"malformed":2,"timeout":3,"idle":0,"proxied_by_node":{"172.31.11.189":1,"172.31.29.110":2}}}}`
 
 // unarmedStatusJSON is an unarmed edge's status line.
-const unarmedStatusJSON = `{"armed":false,"barrier":false,"edge_instance":"","counters":{"proxied":0,"no_client":0,"no_client_refused":0,"ignored":0,"ignored_private":0,"marker_trusted":0,"malformed":0,"timeout":0},"proxied_by_node":{},"by_listener":{}}`
+const unarmedStatusJSON = `{"armed":false,"barrier":false,"edge_instance":"","counters":{"proxied":0,"no_client":0,"no_client_refused":0,"ignored":0,"ignored_private":0,"marker_trusted":0,"malformed":0,"timeout":0,"idle":0},"proxied_by_node":{},"by_listener":{}}`
 
 // zeroStatusJSON is an armed edge's status line with nothing counted.
-const zeroStatusJSON = `{"armed":true,"barrier":false,"edge_instance":"0123456789abcdef0123456789abcdef","counters":{"proxied":0,"no_client":0,"no_client_refused":0,"ignored":0,"ignored_private":0,"marker_trusted":0,"malformed":0,"timeout":0},"proxied_by_node":{},` +
-	`"by_listener":{"443":{"proxied":0,"no_client":0,"no_client_refused":0,"ignored":0,"ignored_private":0,"marker_trusted":0,"malformed":0,"timeout":0,"proxied_by_node":{}},"80":{"proxied":0,"no_client":0,"no_client_refused":0,"ignored":0,"ignored_private":0,"marker_trusted":0,"malformed":0,"timeout":0,"proxied_by_node":{}}}}`
+const zeroStatusJSON = `{"armed":true,"barrier":false,"edge_instance":"0123456789abcdef0123456789abcdef","counters":{"proxied":0,"no_client":0,"no_client_refused":0,"ignored":0,"ignored_private":0,"marker_trusted":0,"malformed":0,"timeout":0,"idle":0},"proxied_by_node":{},` +
+	`"by_listener":{"443":{"proxied":0,"no_client":0,"no_client_refused":0,"ignored":0,"ignored_private":0,"marker_trusted":0,"malformed":0,"timeout":0,"idle":0,"proxied_by_node":{}},"80":{"proxied":0,"no_client":0,"no_client_refused":0,"ignored":0,"ignored_private":0,"marker_trusted":0,"malformed":0,"timeout":0,"idle":0,"proxied_by_node":{}}}}`
 
 func serveTrust(t *testing.T, h http.Handler, method, target string) (int, string) {
 	t.Helper()
@@ -495,6 +495,15 @@ func TestEdgeTrustVerbAnswers(t *testing.T) {
 		{"status, a counter missing", drainCallResult{V: 1, Trust: &trustResult{Armed: &armed, Barrier: &down, Counters: &trustCountersWire{Proxied: new(uint64)}, ProxiedByNode: map[string]uint64{}}}, nil, "", 0, []string{"trust-status"}, 1, "", "edge: the agent answered nothing usable\n"},
 		{"barrier, no closed", drainCallResult{V: 1, Trust: &trustResult{Barrier: &up}}, nil, "", 0, []string{"trust-barrier"}, 1, "", "edge: the agent answered nothing usable\n"},
 		{"status", drainCallResult{V: 1, Trust: status}, nil, "", 0, []string{"trust-status"}, 0, zeroStatusJSON + "\n", ""},
+		// An older edge sends no idle; the line printed for ppv2-step.py must
+		// not invent one (it refuses B steps on such a target).
+		{"status, older edge", drainCallResult{V: 1, Trust: withoutIdle(zeroStatusWire(true))}, nil, "", 0, []string{"trust-status"}, 0,
+			strings.ReplaceAll(zeroStatusJSON, `,"idle":0`, "") + "\n", ""},
+		{"status, idle in some places only", drainCallResult{V: 1, Trust: func() *trustResult {
+			t := zeroStatusWire(true)
+			t.ByListener["80"].Idle = nil
+			return t
+		}()}, nil, "", 0, []string{"trust-status"}, 1, "", "edge: the agent answered nothing usable\n"},
 		{"status unarmed", drainCallResult{V: 1, Trust: unarmedStatus}, nil, "", 0, []string{"trust-status"}, 2, unarmedStatusJSON + "\n",
 			"edge: this box is not armed for PROXY protocol\n"},
 		{"barrier unarmed", drainCallResult{V: 1, Trust: &trustResult{Armed: &notArmed, Barrier: &down}}, nil, "", 0, []string{"trust-barrier"}, 2, "", "edge: this box is not armed for PROXY protocol\n"},
@@ -551,5 +560,76 @@ func zeroStatusWire(armed bool) *trustResult {
 // zeroCountersWire is a status answer's counters, every one present.
 func zeroCountersWire() *trustCountersWire {
 	z := func() *uint64 { return new(uint64) }
-	return &trustCountersWire{Proxied: z(), NoClient: z(), NoClientRefused: z(), Ignored: z(), IgnoredPrivate: z(), MarkerTrusted: z(), Malformed: z(), Timeout: z()}
+	return &trustCountersWire{Proxied: z(), NoClient: z(), NoClientRefused: z(), Ignored: z(), IgnoredPrivate: z(), MarkerTrusted: z(), Malformed: z(), Timeout: z(), Idle: z()}
+}
+
+// withoutIdle is t as an edge from before the idle counter answers it.
+func withoutIdle(t *trustResult) *trustResult {
+	t.Counters.Idle = nil
+	for _, l := range t.ByListener {
+		l.Idle = nil
+	}
+	return t
+}
+
+// TestTrustStatusIdleOptional: an edge from before the idle counter (still
+// running while a newer binary asks during an update) sends no "idle"; its
+// status is accepted and printed without idle, so a reader sees what the
+// edge reports. Idle is in every place or none; every other counter stays
+// required.
+func TestTrustStatusIdleOptional(t *testing.T) {
+	old := strings.ReplaceAll(trustStatusFixtureJSON, `,"idle":0`, "")
+	if strings.Contains(old, "idle") {
+		t.Fatal("fixture still names idle")
+	}
+	var r trustResult
+	if err := json.Unmarshal([]byte(old), &r); err != nil {
+		t.Fatal(err)
+	}
+	if a, err := validTrust("trust-status", &r); err != nil || a != trustAnswerStatus {
+		t.Fatalf("old edge status: answer %v, err %v; want accepted", a, err)
+	}
+	if line := trustStatusLine(&r); line.Counters.Idle != nil || line.ByListener["80"].Idle != nil || line.Counters.Timeout != 7 {
+		t.Fatalf("old edge status line counters = %+v", line.Counters)
+	}
+	if b, err := json.Marshal(trustStatusLine(&r)); err != nil || strings.Contains(string(b), "idle") {
+		t.Fatalf("old edge status line prints idle: %s %v", b, err)
+	}
+
+	withIdle := strings.Replace(strings.Replace(strings.Replace(trustStatusFixtureJSON,
+		`"timeout":7,"idle":0`, `"timeout":7,"idle":5`, 1),
+		`"timeout":4,"idle":0`, `"timeout":4,"idle":2`, 1),
+		`"timeout":3,"idle":0`, `"timeout":3,"idle":3`, 1)
+	var n trustResult
+	if err := json.Unmarshal([]byte(withIdle), &n); err != nil {
+		t.Fatal(err)
+	}
+	if a, err := validTrust("trust-status", &n); err != nil || a != trustAnswerStatus {
+		t.Fatalf("status with idle: answer %v, err %v; want accepted", a, err)
+	}
+	if line := trustStatusLine(&n); line.Counters.Idle == nil || *line.Counters.Idle != 5 || *line.ByListener["80"].Idle != 3 {
+		t.Fatalf("status with idle counters = %+v", line.Counters)
+	}
+	for _, mixed := range []string{
+		strings.Replace(withIdle, `"timeout":3,"idle":3`, `"timeout":3`, 1),                                      // a listener without it
+		strings.Replace(strings.Replace(withIdle, `"timeout":7,"idle":5`, `"timeout":7`, 1), `,"idle":2`, ``, 1), // the total without it
+		strings.Replace(trustStatusFixtureJSON, `"timeout":7,"idle":0`, `"timeout":7`, 1),                        // zeros, total missing
+	} {
+		var x trustResult
+		if err := json.Unmarshal([]byte(mixed), &x); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := validTrust("trust-status", &x); err == nil {
+			t.Fatalf("idle present in some places only accepted: %s", mixed)
+		}
+	}
+
+	noTimeout := strings.Replace(trustStatusFixtureJSON, `"timeout":7,`, "", 1)
+	var m trustResult
+	if err := json.Unmarshal([]byte(noTimeout), &m); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := validTrust("trust-status", &m); err == nil {
+		t.Fatal("status without timeout accepted; only idle may be absent")
+	}
 }

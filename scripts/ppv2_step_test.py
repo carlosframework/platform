@@ -1758,6 +1758,78 @@ class ListenerAndRestartTests(ConvergeTests):
                    'proxied_by_node': {}, 'by_listener': {}}
         self.assertIsNotNone(gate.parse_trust(json.dumps(unarmed)))
 
+    @staticmethod
+    def with_idle(status, on80=0, on443=0):
+        d = copy.deepcopy(status)
+        d['by_listener']['80']['idle'] = on80
+        d['by_listener']['443']['idle'] = on443
+        d['counters']['idle'] = on80 + on443
+        return d
+
+    def test_status_line_idle_optional(self):
+        """An edge with the idle counter reports it everywhere; one from before
+        it reports it nowhere. Both parse; a line with it in some places only,
+        or whose listeners do not sum to it, does not."""
+        good = trust('after_a')
+        self.assertIsNotNone(gate.parse_trust(json.dumps(good)))
+        self.assertIsNotNone(gate.parse_trust(json.dumps(self.with_idle(good, 3, 4))))
+        for mutate in (lambda d: d['by_listener']['80'].pop('idle'),
+                       lambda d: d['counters'].pop('idle'),
+                       lambda d: d['counters'].update(idle=8),
+                       lambda d: d['by_listener']['443'].update(idle=-1)):
+            d = self.with_idle(good, 3, 4)
+            mutate(d)
+            self.assertIsNone(gate.parse_trust(json.dumps(d)))
+
+    def test_idle_moving_is_not_a_finding(self):
+        """Idle preconnects in S2 (the NLB sends its header with the client's
+        first bytes) move idle, never timeout; idle is not in STILL, so a B step
+        still converges. timeout, a header started and not finished, still fails it."""
+        self.assertNotIn('idle', gate.STILL)
+        self.assertIn('timeout', gate.STILL)
+        base = self.with_idle(trust('after_a'))
+        moved = self.with_idle(trust('after_a'), on80=8)
+        self.assertEqual([], gate.trust_findings(moved, base, None, TARGETS[0], 'B80'))
+        timed_out = copy.deepcopy(base)
+        timed_out['by_listener']['80']['timeout'] += 1
+        timed_out['counters']['timeout'] += 1
+        reasons = gate.trust_findings(timed_out, base, None, TARGETS[0], 'B80')
+        self.assertTrue(any('timeout' in r for r in reasons), reasons)
+
+    @staticmethod
+    def without_idle(status):
+        d = copy.deepcopy(status)
+        d['counters'].pop('idle', None)
+        for listener in d['by_listener'].values():
+            listener.pop('idle', None)
+        return d
+
+    def test_old_edge_line_parses_and_refuses_b_steps(self):
+        """An edge from before the idle counter: its line parses, an A step may
+        run on it, a B step (forward or its reverify baseline) is refused before
+        anything changes, and a reverse step is not."""
+        old = self.without_idle(trust('after_a'))
+        self.assertIsNotNone(gate.parse_trust(json.dumps(old)))
+
+        class Clock:
+            @staticmethod
+            def time():
+                return 1794900000.0
+
+        class Cloud:
+            clock = Clock()
+
+            @staticmethod
+            def trust(targets):
+                return {iid: copy.deepcopy(old) for iid in targets}
+
+        gate.collect_baseline(Cloud(), gate.STEPS['A443'], TARGETS)
+        gate.collect_baseline(Cloud(), gate.STEPS['R80'], TARGETS)
+        for step in ('B80', 'B443'):
+            with self.assertRaises(gate.Refused) as caught:
+                gate.collect_baseline(Cloud(), gate.STEPS[step], TARGETS)
+            self.assertIn('does not report the idle counter', str(caught.exception))
+
 
 class SyncTfvarsTests(Harness):
     """W13: after the incident's direct preservation-on command, sync-tfvars

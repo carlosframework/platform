@@ -251,7 +251,12 @@ func (c *Conn) parse() State {
 	if !full {
 		if c.trusted && !mismatched(sig[:n]) {
 			// The read failed (err is set) before the stream could be
-			// told apart from a header: a trusted connection closes.
+			// told apart from a header: a trusted connection closes. With
+			// no byte at all by the deadline it was idle (the NLB sends its
+			// header with the client's first bytes), not a broken header.
+			if n == 0 && isTimeout(err) && !c.sentAnything() {
+				return c.failIdle(err)
+			}
 			return c.fail(err)
 		}
 		// Not a header (or, untrusted, a read error before it could be
@@ -343,6 +348,32 @@ func (c *Conn) fail(cause error) State {
 	case errors.Is(cause, ErrMalformed):
 		c.l.c.malformed.Add(1)
 	}
+	return c.close(cause)
+}
+
+// sentAnything reports whether the peer had sent a byte that the header
+// read never saw: a read whose deadline had already passed when the parse
+// began (it starts on the first Read, not at accept) fails without reading.
+// It peeks without a deadline (queuedBytes), so scheduling delay cannot make
+// queued bytes look absent, and when it cannot tell it answers true: such a
+// connection counts as timeout, never idle.
+func (c *Conn) sentAnything() bool {
+	// The header deadline has passed; RawConn.Read would refuse before the
+	// peek. The connection is closed right after, and endHeaderDeadline
+	// restores the caller's deadline in any case.
+	c.inner.SetReadDeadline(time.Time{})
+	queued, known := queuedBytes(c.inner)
+	return queued || !known
+}
+
+// failIdle closes a trusted connection that sent nothing before its header
+// deadline and counts it as idle, not as a timeout.
+func (c *Conn) failIdle(cause error) State {
+	c.l.c.idle.Add(1)
+	return c.close(cause)
+}
+
+func (c *Conn) close(cause error) State {
 	c.failErr = fmt.Errorf("proxyproto: connection closed: %w", cause)
 	c.closeInner()
 	return StateFailed

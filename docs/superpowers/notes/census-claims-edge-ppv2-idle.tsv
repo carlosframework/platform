@@ -1,0 +1,2 @@
+internal/proxyproto/conn.go:Conn.parse	A trusted connection whose header read times out with no byte read, and sentAnything finds no byte either, closes and counts idle instead of timeout. Same close, same state (failed); no new read beyond sentAnything. Edge (uid carlos), not root.
+internal/proxyproto/peek_unix.go:queuedBytes	New. One recv(MSG_PEEK|MSG_DONTWAIT) of one byte on the already accepted socket through syscall.RawConn, never waiting; consumes nothing. No file, no path, nothing run; known=false on any unexpected error. Edge (uid carlos), not root.
