@@ -98,9 +98,23 @@ func ParseNotes(body string) *Notes {
 		}
 	}
 	if headerLineRe.MatchString(first) && strings.Contains(body, "\n- **") {
-		return parseBullets(lines)
+		if n := parseBullets(lines); !hasEmptySection(n) {
+			return n
+		}
+		// A section with a title and no bullets held prose (v0.34.0 to
+		// v0.34.4 wrote features that way), which the bullets form has
+		// nowhere to put. Keep the body whole rather than drop it.
 	}
 	return &Notes{Form: "markdown", MD: parseMarkdown(lines)}
+}
+
+func hasEmptySection(n *Notes) bool {
+	for _, s := range n.Sections {
+		if len(s.Bullets) == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func boilerplate(l string) bool {

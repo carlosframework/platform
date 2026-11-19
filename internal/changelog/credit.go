@@ -42,6 +42,9 @@ func ParseIdentity(name, email string, people People) (person, agent string, ski
 		return "", "", true, nil
 	case "noreply@anthropic.com":
 		return "", "claude", false, nil
+	case "noreply@openai.com":
+		// Codex's co-author trailer, whatever model it names.
+		return "", "codex", false, nil
 	}
 	if i := strings.Index(email, "~"); i > 0 {
 		agent = agentName(email[:i])

@@ -98,6 +98,31 @@ func TestParseNotesMarkdown(t *testing.T) {
 	}
 }
 
+// v0.34.0-v0.34.4 headed sections with bold titles and wrote prose under
+// them, with bullets only for operators. The bullets form would keep the
+// titles and drop the prose, so a body with a titled section that has no
+// bullets is kept whole as markdown instead.
+func TestParseNotesProseSectionsKeptWhole(t *testing.T) {
+	body := "carlos v0.34.0 (platform 9b8b2c50, 2026-11-03)\n\n" +
+		"**Stateless apps (preview, dev)**\n\n`carlos ship --stateless` ships a release that keeps no local database.\n\n" +
+		"**For operators**\n\n- **Region HA:** a surviving box takes over.\n\n" +
+		"Verify a download against `SHA256SUMS.txt`.\n"
+	n := ParseNotes(body)
+	if n.Form != "markdown" || len(n.Sections) != 0 {
+		t.Fatalf("notes = %+v, want the markdown form", n)
+	}
+	for _, want := range []string{"**Stateless apps (preview, dev)**", "keeps no local database", "- **Region HA:**"} {
+		if !strings.Contains(n.MD, want) {
+			t.Errorf("markdown lacks %q:\n%s", want, n.MD)
+		}
+	}
+	for _, gone := range []string{"carlos v0.34.0 (platform", "Verify a download"} {
+		if strings.Contains(n.MD, gone) {
+			t.Errorf("markdown kept %q:\n%s", gone, n.MD)
+		}
+	}
+}
+
 func TestParseNotesOneParagraph(t *testing.T) {
 	n := ParseNotes("First tagged release of `carlos`. Built from carlosframework/platform @ v0.1.0.\n")
 	if n.Form != "markdown" || !strings.HasPrefix(n.MD, "First tagged release") {

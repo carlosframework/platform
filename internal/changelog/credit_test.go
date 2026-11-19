@@ -26,6 +26,7 @@ func TestParseIdentity(t *testing.T) {
 		{"claude-code~bill@keymail.dev", "claude-code~bill@keymail.dev", "Bill Horsman", "claude", false},
 		{"codex", "codex~paul@keymail.dev", "Paul Campbell", "codex", false},
 		{"Claude Opus 5.5", "noreply@anthropic.com", "", "claude", false},
+		{"Astra (gpt-6-astra) via Codex", "noreply@openai.com", "", "codex", false},
 		{"Claude", "someone@example.com", "", "claude", false},
 		{"Codex", "codex@example.com", "", "codex", false},
 		{"Paul Campbell", "Paul@Tito.io", "Paul Campbell", "", false},
