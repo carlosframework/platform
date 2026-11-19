@@ -575,7 +575,15 @@ func TestAppRegionBrowserRefusesAnAppReplacedMidRequest(t *testing.T) {
 		}
 		done <- res
 	}()
-	go pw.Write([]byte("csrf="))
+	// The body's first part is written here, not from a goroutine: the
+	// handler's first Read signals before any byte need arrive, so a
+	// goroutine's write could lose the pipe to the token's write below and
+	// send "<token>&region=uk" with no csrf field (a true 403). A pipe
+	// write returns once the client has taken every byte, so "csrf=" is in
+	// the body before the rest can be.
+	if _, err := pw.Write([]byte("csrf=")); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case <-reading:
 	case <-time.After(10 * time.Second):
