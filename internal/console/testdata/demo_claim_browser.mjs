@@ -22,12 +22,15 @@ const chrome = spawn(binary, ['--headless', '--no-sandbox', '--disable-gpu',
   '--user-data-dir=' + profile], {stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
 let sequence = 0, buffered = '', session;
 const pending = new Map();
+// Every document the tab's main frame commits, in order (fragment excluded).
+const commits = [];
 chrome.stdio[4].on('data', bytes => {
   buffered += bytes.toString();
   let end;
   while ((end = buffered.indexOf('\0')) !== -1) {
     const message = JSON.parse(buffered.slice(0, end));
     buffered = buffered.slice(end + 1);
+    if (message.method === 'Page.frameNavigated' && message.sessionId === session && !message.params.frame.parentId) commits.push(message.params.frame.url);
     const resolve = pending.get(message.id);
     if (resolve) { pending.delete(message.id); resolve(message); }
   }
@@ -52,6 +55,24 @@ async function until(expression) {
   }
   throw Error('browser_condition_timeout: ' + await evaluate('JSON.stringify({text:document.body.innerText,email:document.getElementById("email")?.value,focus:document.activeElement.tagName,valid:document.querySelector("form")?.checkValidity()})'));
 }
+// Page.navigate and Page.reload both answer before their navigation
+// commits (Chromium 151, measured 2026-11-19), the token shell replaces
+// itself with /demo/claim once its exchange lands, and a submitted form
+// posts after the page's 650 ms hold. A command that reaches the outgoing
+// document as the next one commits fails with -32000 "Inspected target
+// navigated or closed", and a condition polled too soon can pass on the
+// outgoing page. So a step that navigates waits, sending nothing, until
+// the main frame has committed exactly the documents it expects, and only
+// then polls the page.
+async function committed(since, urls) {
+  for (let i = 0; i < 150 && commits.length - since < urls.length; i++) await new Promise(resolve => setTimeout(resolve, 100));
+  assert.deepEqual(commits.slice(since), urls);
+}
+async function navigate(url, urls = [url]) {
+  const since = commits.length;
+  await call('Page.navigate', {url});
+  await committed(since, urls);
+}
 async function key(key, code, number) {
   await call('Input.dispatchKeyEvent', {type:key === 'Enter' ? 'keyDown' : 'rawKeyDown', key, code, windowsVirtualKeyCode:number, ...(key === 'Enter' ? {text:'\r', unmodifiedText:'\r'} : {})});
   await call('Input.dispatchKeyEvent', {type:'keyUp', key, code, windowsVirtualKeyCode:number});
@@ -65,7 +86,10 @@ try {
   if (target.startsWith('[')) {
     await runUX(JSON.parse(target));
   } else {
-  await call('Page.navigate', {url:target});
+  // The fragment is the token: a refused one stays on the shell, an accepted
+  // one replaces the shell with /demo/claim.
+  const page = target.split('#')[0];
+  await navigate(target, expectedError ? [page] : [page, page]);
   if (expectedError) {
     await until('location.hash === "" && document.getElementById("claim-error")?.hidden === false');
     assert.equal(await evaluate('document.getElementById("claim-error").textContent'), expectedError);
@@ -89,7 +113,11 @@ try {
   await call('Input.insertText', {text:'shop@example.com'});
   await key('Tab','Tab',9);
   assert.equal(await evaluate('document.activeElement.tagName'), 'BUTTON');
+  // Each address posts to /demo/claim/prove, which sends the browser back
+  // to /demo/claim.
+  let since = commits.length;
   await key('Enter','Enter',13);
+  await committed(since, [page]);
   await until('!!document.getElementById("code")');
   assert.equal(await evaluate('document.querySelector("label[for=code]") !== null'), true);
   await captureClaim(call, evaluate, screenshots, 'code', [390, 1280]);
@@ -98,7 +126,9 @@ try {
   await evaluate('document.querySelector(".claim-email-change summary").click(); document.getElementById("email").focus()');
   await call('Input.insertText', {text:'another@example.com'});
   await key('Tab','Tab',9);
+  since = commits.length;
   await key('Enter','Enter',13);
+  await committed(since, [page]);
   await until('!!document.getElementById("code") && !document.querySelector(".claim-email-change").open');
   assert.deepEqual(await evaluate('window.claimCSPViolations'), []);
   await evaluate('document.getElementById("code").focus()');
@@ -106,7 +136,12 @@ try {
   assert.equal(await evaluate('document.getElementById("code").form.checkValidity()'), true);
   await key('Tab','Tab',9);
   assert.equal(await evaluate('document.activeElement.textContent'), 'Confirm');
-  await evaluate(`document.getElementById('code').form.addEventListener('submit', event => {
+  // The page cancels the submit event and posts the form itself after its
+  // 650 ms hold, through HTMLFormElement.prototype.submit, so the listener's
+  // preventDefault alone does not stop that post. Stub it: the reads below
+  // must not race a navigation to the code's result.
+  await evaluate(`HTMLFormElement.prototype.submit = function() {};
+  document.getElementById('code').form.addEventListener('submit', event => {
     event.preventDefault();
     const form = event.target;
     window.claimCodeSubmission = {
@@ -145,11 +180,13 @@ async function runUX(scenes) {
     if (scene.Session) cookies.push({name:'carlos_console_session',value:scene.Session,url:origin,path:'/',httpOnly:true});
     await call('Network.setCookies',{cookies});
     if (scene.Name === 'missing') await call('Network.setBlockedURLs',{urls:['*demo_claim.js*']});
-    await call('Page.navigate',{url:scene.URL});
+    // Each scene is a fresh /demo/claim (on its own server); a scene's
+    // fragment is a refused token, so the shell stays put.
+    await navigate(scene.URL,[origin+'/demo/claim']);
     await until('document.readyState === "complete" && !!document.getElementById("claim")');
     assert.equal(await evaluate('document.getElementById("claim").dataset.state'),scene.State,scene.Name);
     if (scene.Name === 'motion') {
-      await checkClaimMotion(call, evaluate, until, screenshots, scene.URL, scene);
+      await checkClaimMotion(call, evaluate, until, navigate, screenshots, scene.URL, scene);
       process.stdout.write('live progress: centred rings/dots/ticks, spin, flowing path, calm breathe, zero CSP violations; '+(scene.Widths ?? [390,1280]).join('/')+' '+(scene.Themes ?? ['light','dark']).join('/')+' passed\n');
       continue;
     }
@@ -181,7 +218,9 @@ async function runUX(scenes) {
       }
       assert.equal(await evaluate('window.claimBlankFrames'),0,'blank progress frame');
       await captureClaim(call,evaluate,screenshots,'live-done',[390,1280]);
+      const since = commits.length;
       await call('Page.reload');
+      await committed(since,[origin+'/demo/claim']);
       await until('document.readyState === "complete" && document.getElementById("claim")?.dataset.state === "claimed"');
       assert.equal(await evaluate('document.getElementById("claim").classList.contains("is-celebrating")'),false);
       assert.equal(await evaluate('document.querySelector(".claim-command")?.open ?? false'),false);
@@ -218,7 +257,7 @@ async function liveMotion(scene) {
   for (const width of scene.Widths ?? [390,1280]) for (const theme of scene.Themes ?? ['light','dark']) for (const motion of ['no-preference','reduce']) {
     await call('Emulation.setDeviceMetricsOverride',{width,height:900,deviceScaleFactor:1,mobile:false});
     await call('Emulation.setEmulatedMedia',{features:[{name:'prefers-color-scheme',value:theme},{name:'prefers-reduced-motion',value:motion}]});
-    await call('Page.navigate',{url:scene.URL+'?replay=1'});
+    await navigate(scene.URL+'?replay=1');
     await until('document.readyState === "complete" && document.getElementById("claim")?.dataset.state === "claiming"');
     await until('document.getElementById("claim")?.dataset.state === "claimed"');
     assert.equal(await evaluate('document.getElementById("claim").classList.contains("is-celebrating")'),true);
@@ -237,7 +276,10 @@ async function liveMotion(scene) {
       await writeFile(screenshots+'/reveal-'+motion+'-'+theme+'-'+width+'.png',Buffer.from(shot.data,'base64'));
     }
     assert.deepEqual(await evaluate('window.claimCSPViolations'),[]);
+    // The page replaced ?replay=1 with /demo/claim, so that is what reloads.
+    const since = commits.length;
     await call('Page.reload');
+    await committed(since,[new URL(scene.URL).origin+'/demo/claim']);
     await until('document.readyState === "complete" && document.getElementById("claim")?.dataset.state === "claimed"');
     assert.equal(await evaluate('document.getElementById("claim").classList.contains("is-celebrating")'),false);
     assert.equal(await evaluate('document.getAnimations().length'),0);

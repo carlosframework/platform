@@ -46,8 +46,9 @@ const motionState = `(() => {
 })()`;
 
 // only.Widths and only.Themes narrow the run to some of the variants, so the
-// Go side can split them across tests; absent, every variant runs.
-export async function checkClaimMotion(call, evaluate, until, screenshots, url, only = {}) {
+// Go side can split them across tests; absent, every variant runs. navigate
+// loads a page and returns once that document has committed.
+export async function checkClaimMotion(call, evaluate, until, navigate, screenshots, url, only = {}) {
   // Change the fixture's operation, then let the real status endpoint and page
   // script advance the UI. Never manufacture the state attributes in the test.
   const phase = async value => {
@@ -55,13 +56,13 @@ export async function checkClaimMotion(call, evaluate, until, screenshots, url, 
     assert.equal(response.status, 204);
   };
   for (const width of only.Widths ?? [390,1280]) for (const theme of only.Themes ?? ['light','dark']) for (const motion of ['no-preference','reduce']) {
-    await call('Page.navigate', {url:'about:blank'});
+    await navigate('about:blank');
     await phase('future-phase');
     await call('Emulation.setDeviceMetricsOverride', {width,height:900,deviceScaleFactor:1,mobile:false});
     await call('Emulation.setEmulatedMedia', {features:[
       {name:'prefers-color-scheme',value:theme}, {name:'prefers-reduced-motion',value:motion}
     ]});
-    await call('Page.navigate', {url});
+    await navigate(url);
     await until('document.readyState === "complete" && document.getElementById("claim-progress")?.dataset.stage === "0"');
     assert.equal(await evaluate('document.querySelectorAll(".claim-steps [aria-current]").length'), 0);
     let baseline;

@@ -12,6 +12,8 @@ let sequence = 0, buffered = '', session;
 const pending = new Map();
 let security = [], statusRequests = 0;
 const submissions = [];
+// Every document the tab's main frame commits, in order (fragment excluded).
+const commits = [];
 
 chrome.stdio[4].on('data', bytes => {
   buffered += bytes.toString();
@@ -19,6 +21,7 @@ chrome.stdio[4].on('data', bytes => {
   while ((end = buffered.indexOf('\0')) !== -1) {
     const message = JSON.parse(buffered.slice(0, end));
     buffered = buffered.slice(end + 1);
+    if (message.method === 'Page.frameNavigated' && message.sessionId === session && !message.params.frame.parentId) commits.push(message.params.frame.url);
     if (message.method === 'Network.requestWillBeSent' && new URL(message.params.request.url).pathname === '/demo/claim/status') statusRequests++;
     if (message.method === 'Log.entryAdded' && message.params.entry.source === 'security') security.push(message.params.entry.text);
     if (message.method === 'Runtime.bindingCalled' && message.params.name === 'claimSubmitted') submissions.push(JSON.parse(message.params.payload));
@@ -45,6 +48,23 @@ async function until(expression) {
     await new Promise(resolve => setTimeout(resolve, 100));
   }
   throw Error('browser_condition_timeout: ' + await evaluate('JSON.stringify({text:document.body.innerText,email:document.getElementById("email")?.value,focus:document.activeElement.tagName,valid:document.querySelector("form")?.checkValidity()})'));
+}
+// Page.navigate answers before its navigation commits (Chromium 151,
+// measured 2026-11-19), most steps here move between /demo/claim pages that
+// meet the same condition, and a submitted choice posts after the page's
+// 650 ms hold. A command that reaches the outgoing document as the next one
+// commits fails with -32000 "Inspected target navigated or closed", and a
+// condition polled too soon can pass on the outgoing page. So a step that
+// navigates waits, sending nothing, until the main frame has committed
+// exactly the documents it expects, and only then polls the page.
+async function committed(since, urls) {
+  for (let i = 0; i < 150 && commits.length - since < urls.length; i++) await new Promise(resolve => setTimeout(resolve, 100));
+  assert.deepEqual(commits.slice(since), urls);
+}
+async function navigate(url, urls = [url]) {
+  const since = commits.length;
+  await call('Page.navigate', {url});
+  await committed(since, urls);
 }
 async function key(key, code, number) {
   await call('Input.dispatchKeyEvent', {type:key === 'Enter' ? 'keyDown' : 'rawKeyDown', key, code, windowsVirtualKeyCode:number, ...(key === 'Enter' ? {text:'\r', unmodifiedText:'\r'} : {})});
@@ -89,14 +109,14 @@ try {
     {name:'carlos_console_session',value:single.session,url:single.target,path:'/',httpOnly:true,sameSite:'Lax'},
     {name:'carlos_demo_claim_flow',value:single.cookie,url:single.target,path:'/demo/claim',httpOnly:true,secure:true,sameSite:'Lax'}
   ]});
-  await call('Page.navigate',{url:single.target+'/demo/claim'});
+  await navigate(single.target+'/demo/claim');
   await until('document.readyState === "complete" && !!document.querySelector("#claim input[type=hidden][name=accountId]")');
   assert.equal(await evaluate('document.querySelectorAll("#claim input[type=radio]").length'),0);
   assert.equal(await evaluate('document.querySelector("#claim button[type=submit]").textContent'),'Keep in shop');
   assert.equal(await evaluate('document.querySelector(".claim-single").innerText.includes("Has room")'),true);
   assert.equal(await evaluate('document.querySelector(".claim-single").innerText.includes("apps and instances")'),false);
   await capture('one');
-  await call('Page.navigate',{url:single.target+'/demo/claim?long=1'});
+  await navigate(single.target+'/demo/claim?long=1');
   await until('document.readyState === "complete" && document.querySelectorAll(".claim-card").length === 2');
   assert.equal(await evaluate('document.querySelector(".claim-card .claim-row-name").textContent.length > 100'), true);
   assert.equal(await evaluate('document.querySelector(".claim-address .claim-old").textContent.length > 100'), true);
@@ -106,7 +126,7 @@ try {
     {name:'carlos_console_session',value:single.capacitySession,url:single.capacityTarget,path:'/',httpOnly:true,sameSite:'Lax'},
     {name:'carlos_demo_claim_flow',value:single.capacityCookie,url:single.capacityTarget,path:'/demo/claim',httpOnly:true,secure:true,sameSite:'Lax'}
   ]});
-  await call('Page.navigate',{url:single.capacityTarget+'/demo/claim'});
+  await navigate(single.capacityTarget+'/demo/claim');
   await until('document.readyState === "complete" && document.querySelectorAll(".claim-card").length === 2');
   const capacityCards = await evaluate('Array.from(document.querySelectorAll(".claim-card"), card => ({text:card.innerText,disabled:card.querySelector("input").disabled}))');
   assert(capacityCards.every(card=>card.disabled));
@@ -119,7 +139,7 @@ try {
     {name:'carlos_console_session',value:single.pickerSession,url:single.pickerTarget,path:'/',httpOnly:true,sameSite:'Lax'},
     {name:'carlos_demo_claim_flow',value:single.pickerCookie,url:single.pickerTarget,path:'/demo/claim',httpOnly:true,secure:true,sameSite:'Lax'}
   ]});
-  await call('Page.navigate',{url:single.pickerTarget+'/demo/claim'});
+  await navigate(single.pickerTarget+'/demo/claim');
   await until('document.readyState === "complete" && document.querySelectorAll(".claim-card").length === 30');
   assert.equal(await evaluate('document.body.innerText.includes("2305843009213693951") || !!document.querySelector("meter")'), false, 'sentinel or meter shown');
   assert.equal(await evaluate('document.querySelector(".claim-search").hidden'), false, 'script did not reveal the search box');
@@ -155,22 +175,25 @@ try {
     {name:'carlos_demo_claim_flow',value:flowCookie,url:target,path:'/demo/claim',httpOnly:true,secure:true,sameSite:'Lax'}
   ]});
   await call('Network.setBlockedURLs', {urls:['*demo_claim.js*']});
-  await call('Page.navigate', {url:target+'/demo/claim'});
+  await navigate(target+'/demo/claim');
   await until('document.readyState === "complete" && !!document.querySelector("input[type=radio][name=accountId]")');
   assert.equal(await evaluate('document.querySelector("button[type=submit]").disabled'),false,'script failure disabled the manual fallback');
   assert.equal(await evaluate('document.querySelector("form").getBoundingClientRect().height > 0'),true,'script failure hid the form');
   assert.equal(await evaluate('document.querySelector("#claim form").checkValidity()'),false,'native required radio missing');
   await call('Network.setBlockedURLs', {urls:[]});
-  await call('Page.navigate', {url:target+'/demo/claim?csp=before'});
+  await navigate(target+'/demo/claim?csp=before');
   await until('document.readyState === "complete" && !!document.querySelector("input[type=radio][name=accountId]")');
+  const blocked = commits.length;
   await evaluate(`document.querySelector('input[value='+${JSON.stringify(account)}+']').click(); document.querySelector('form[action="/demo/claim/select"]').requestSubmit()`);
   for (let i=0; i<50 && !security.some(s=>s.includes('form-action')); i++) await new Promise(r=>setTimeout(r,100));
   assert(security.some(s=>s.includes('form-action')), 'Chromium did not reproduce redirect CSP block: '+JSON.stringify(security));
+  // The blocked post commits nothing: this is still the ?csp=before page.
+  assert.deepEqual(commits.slice(blocked), [], 'the blocked post committed a document');
   assert.equal(await evaluate('location.origin'), target);
   process.stdout.write('before: Chromium blocked the cross-port Keymail redirect\n');
   security = [];
   submissions.length = 0;
-  await call('Page.navigate', {url:target+'/demo/claim'});
+  await navigate(target+'/demo/claim');
   await until('document.readyState === "complete" && !!document.querySelector("input[type=radio][name=accountId]")');
   assert.equal(await evaluate('document.querySelector("#claim button[type=submit]").disabled'),true);
   assert.equal(await evaluate('document.querySelector("#claim button[type=submit]").textContent'),'Choose an account');
@@ -191,13 +214,23 @@ try {
   assert.equal(await evaluate('document.querySelector(".claim-card:last-of-type input").disabled'),true,'the view-only account must sort last');
   assert.equal(await evaluate('!!document.querySelector(".claim-search")'),false,'three accounts need no search box');
   await capture('many');
-  await evaluate(`const form = document.querySelector('form[action="/demo/claim/select"]'); form.addEventListener('submit', event => event.preventDefault(), {once:true}); form.requestSubmit(); document.querySelector('#claim input[type=radio]:not(:disabled)').click()`);
+  // The page cancels the submit event and posts the form itself after its
+  // 650 ms hold, through HTMLFormElement.prototype.submit, so the listener's
+  // preventDefault alone does not stop that post. Stub it: this submission
+  // must not choose the account, nor race the check and navigation below.
+  await evaluate(`HTMLFormElement.prototype.submit = function() {}; const form = document.querySelector('form[action="/demo/claim/select"]'); form.addEventListener('submit', event => event.preventDefault(), {once:true}); form.requestSubmit(); document.querySelector('#claim input[type=radio]:not(:disabled)').click()`);
   assert.equal(await evaluate('document.querySelector("#claim button[type=submit]").disabled'),true,'radio change re-enabled submitted button');
-  await call('Page.navigate', {url:target+'/demo/claim'});
+  await navigate(target+'/demo/claim');
   await until('document.readyState === "complete" && !!document.querySelector("input[type=radio][name=accountId]")');
   await evaluate(`document.querySelector('input[value='+${JSON.stringify(account)}+']').click()`);
   submissions.length = 0;
+  // The choice posts after the page's hold, and fresh auth sends it through
+  // Keymail and the step-up callback, all redirects, back to /demo/claim:
+  // the resumed first paint, which posts the same account itself after the
+  // hold and lands on /demo/claim again, the progress view.
+  const chosen = commits.length;
   await evaluate(`const button = document.querySelector('form[action="/demo/claim/select"] button'); button.click(); button.click()`);
+  await committed(chosen, [target+'/demo/claim', target+'/demo/claim']);
   await until(`!!document.querySelector("p[role=status]") && !document.querySelector('form[action="/demo/claim/select"]')`);
   assert.equal(await evaluate('location.pathname'),'/demo/claim');
   assert.equal(await evaluate('location.hash'),'');
@@ -239,13 +272,13 @@ try {
   await call('Page.removeScriptToEvaluateOnNewDocument', {identifier:clipboardStub.identifier});
   const noClipboard = await call('Page.addScriptToEvaluateOnNewDocument', {source:
     "Object.defineProperty(navigator, 'clipboard', {value:undefined})"});
-  await call('Page.navigate', {url:target+'/demo/claim'});
+  await navigate(target+'/demo/claim');
   await until('document.readyState === "complete" && !!document.querySelector("[data-copy-target=claim-cli-command]")');
   assert.equal(await evaluate('document.querySelector("[data-copy-target=claim-cli-command]").getBoundingClientRect().height'), 0);
   assert.equal(await evaluate('document.getElementById("claim-cli-command").textContent'), "carlos auth login --console '"+target+"'");
   await call('Page.removeScriptToEvaluateOnNewDocument', {identifier:noClipboard.identifier});
   await call('Network.setBlockedURLs', {urls:['*demo_claim.js*']});
-  await call('Page.navigate', {url:target+'/demo/claim'});
+  await navigate(target+'/demo/claim');
   await until('document.readyState === "complete" && !!document.querySelector("[data-copy-target=claim-cli-command]")');
   assert.equal(await evaluate('document.querySelector("[data-copy-target=claim-cli-command]").getBoundingClientRect().height'), 0);
   assert.equal(await evaluate('document.getElementById("claim-cli-command").textContent'), "carlos auth login --console '"+target+"'");
@@ -255,7 +288,7 @@ try {
   const requestsAtDone=statusRequests;
   await new Promise(r=>setTimeout(r,3500));
   assert.equal(statusRequests,requestsAtDone,'done kept polling');
-  await call('Page.navigate',{url:target+'/demo/claim?testProgress=fail'});
+  await navigate(target+'/demo/claim?testProgress=fail');
   await until('!!document.getElementById("claim-progress")');
   const beforeFailure=statusRequests;
   await until('document.getElementById("claim-reload")?.hidden === false');
@@ -266,11 +299,11 @@ try {
   await new Promise(r=>setTimeout(r,3500));
   assert.equal(statusRequests-beforeFailure,3,'failure fallback kept polling');
   await call('Network.setBlockedURLs',{urls:['*demo_claim.js*']});
-  await call('Page.navigate',{url:target+'/demo/claim'});
+  await navigate(target+'/demo/claim');
   await until('document.readyState === "complete" && !!document.getElementById("claim-reload")');
   assert.equal(await evaluate('document.getElementById("claim-reload").getBoundingClientRect().height > 0'),true,'no-script reload link hidden');
   await call('Network.setBlockedURLs',{urls:[]});
-  await call('Page.navigate',{url:target+'/demo/claim?testProgress=abort'});
+  await navigate(target+'/demo/claim?testProgress=abort');
   await until('!!document.getElementById("claim-progress")');
   const beforeAbort=statusRequests;
   await until('document.getElementById("claim-status")?.textContent === document.getElementById("claim-progress")?.dataset.aborted');
@@ -279,7 +312,7 @@ try {
   await new Promise(r=>setTimeout(r,3500));
   assert.equal(statusRequests-beforeAbort,1,'aborted kept polling');
   assert.equal(security.length,0,JSON.stringify(security));
-  await call('Page.navigate',{url:target+'/demo/claim?testProgress=stopping'});
+  await navigate(target+'/demo/claim?testProgress=stopping');
   await until('document.querySelector("li[aria-current=step]")?.dataset.step === "2"');
   await until('document.getElementById("claim-status")?.textContent === document.getElementById("claim-progress")?.dataset.stopping');
   assert.equal(await evaluate('document.querySelectorAll("[aria-current=step]").length'),0);
@@ -287,7 +320,7 @@ try {
   assert.equal(await evaluate('!!document.querySelector(".claim-steps .is-failed")'),true);
   await capture('stopping-live');
   await until('document.getElementById("claim-status")?.textContent === document.getElementById("claim-progress")?.dataset.aborted');
-  await call('Page.navigate',{url:target+'/demo/claim?testProgress=unknown'});
+  await navigate(target+'/demo/claim?testProgress=unknown');
   await until('!!document.getElementById("claim-progress") && document.querySelectorAll("[aria-current=step]").length === 0');
   const unknownPolls = statusRequests;
   await new Promise(r=>setTimeout(r,6500));
@@ -297,7 +330,7 @@ try {
   process.stdout.write('fallback: stopped after three failures, retained no-script reload, stopped on abort; no CSP violations\n');
   // A long "Starting your app": the bar sits inside the step's band and
   // never goes back, and the step's detail rotates through reassurance.
-  await call('Page.navigate',{url:target+'/demo/claim?testProgress=starting'});
+  await navigate(target+'/demo/claim?testProgress=starting');
   await until('document.querySelector("li[aria-current=step]")?.dataset.step === "2"');
   const original = await evaluate('document.querySelector("li[aria-current=step] .claim-step-detail").textContent');
   const bar = 'Number(document.querySelector(".claim-bar").getAttribute("aria-valuenow"))';
@@ -310,7 +343,7 @@ try {
   assert.equal(await evaluate('document.getElementById("claim-stuck").hidden'),true,'stuck before the deadline');
   await capture('starting-hint');
   // Past the server's deadline plus grace, still reporting progress: stuck.
-  await call('Page.navigate',{url:target+'/demo/claim?testProgress=stuck'});
+  await navigate(target+'/demo/claim?testProgress=stuck');
   await until('!!document.getElementById("claim-progress")');
   assert.equal(await evaluate('document.getElementById("claim-stuck").hidden'),true,'stuck before polling');
   await until('document.getElementById("claim-stuck")?.hidden === false');
@@ -325,7 +358,7 @@ try {
   // Past the irreversible commit the rollback deadline does not apply: an
   // overdue committed claim says it is the person's and still finishing,
   // never that it will be undone.
-  await call('Page.navigate',{url:target+'/demo/claim?testProgress=committed'});
+  await navigate(target+'/demo/claim?testProgress=committed');
   await until('!!document.getElementById("claim-progress")?.dataset.committedFor');
   const committedPolls = statusRequests;
   await until('document.getElementById("claim-finishing")?.hidden === false');
