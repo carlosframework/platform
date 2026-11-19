@@ -1,0 +1,135 @@
+# gitleaks' default rules, less the values this repository commits on
+# purpose. `make gitleaks` (.amadan/ci.d/80-gitleaks) scans the tracked files
+# with it, through scripts/gitleaks-gate.
+#
+# Every allowance here names exact values, anchored, so a value that merely
+# contains one is still found. Where a value only belongs in some files, the
+# allowance is scoped to them (condition AND: a path and a value), so the
+# same value anywhere else still fails the gate.
+#
+# Some files are NOT SCANNED AT ALL: the census test files that pin sha256
+# digests of source, and the design checklist,
+# implementation/always-awake-consumers.json, which pins one per file in
+# source_hashes. They hold content digests, not secrets, but gitleaks'
+# generic rule reads a digest as a key and no allowance can tell the two
+# apart. So scripts/gitleaks-gate leaves those files out whole, each named
+# by its exact path in scripts/gitleaks-gate/notscanned.go (no globs, no
+# directories), and a credential committed in one of them is not found.
+#
+# Nothing is allowed by fingerprint or by comment: the gate refuses a tracked
+# .gitleaksignore and scans with --ignore-gitleaks-allow.
+#
+# AN ALLOWANCE WITH `paths` MUST NAME `targetRules`. In `gitleaks dir`
+# (v8.30.1), a global allowance's paths skip the whole file before it is
+# read, whatever its condition says: an AND of a path and a value allowed
+# every secret in every file the path matched. One with targetRules is
+# moved onto those rules, where the AND holds and the rest of the file is
+# still scanned.
+#
+# A new finding is fixed, not allowed, unless it is a value that has to be
+# committed. Then add it here, in the group that fits, with its reason.
+[extend]
+useDefault = true
+
+# Fake credentials typed into tests, each recognisable as one: a counting
+# run (0123456789abcdef), a word (SecretValue, SENTINEL, nope), a test's
+# own label. The Stripe keys exist to test that the console tells a live
+# key from a test key and a restricted key from a secret one, so they must
+# keep Stripe's prefixes. Three are 64-hex values: 9f86d081... is
+# sha256("test"), fd61a03a... a second stand-in for an HMAC, and
+# c7aff5eb... the callback signature key derived from the golden vector's
+# fixed master, "master-fixed-for-the-vector". Test files only: the same
+# value in production code is still found.
+[[allowlists]]
+description = "fake credentials in tests"
+targetRules = ["generic-api-key", "stripe-access-token"]
+condition = "AND"
+paths = ['''_test\.go$''']
+regexes = [
+  '''^rk_test_51SecretValue$''',
+  '''^rk_live_51SecretValue$''',
+  '''^sk_test_51SecretValue$''',
+  '''^rk_live_51AbCdEfGhIjKlMnOpQrStUv$''',
+  '''^tok-flagship-2$''',
+  '''^tok-second-64hex$''',
+  '''^tok_SECRET_123$''',
+  '''^tok-0123456789abcdef0123456789abcdef$''',
+  '''^SES_SECRET=s3kr1t$''',
+  '''^SECRET-SENTINEL-7f3a$''',
+  '''^cdk1\.bab\.titogo\.0123456789abcdef\.$''',
+  '''^cdk1\.bae\.titogo\.nope$''',
+  '''^carlos-0123456789abcdef0123456789abcdef-1$''',
+  '''^0123456789abcdef0123456789abcdef$''',
+  '''^0123456789abcdefghij0123456789abcdefghijkl$''',
+  '''^3f9a0c1d2e4b5a6978877665544332211$''',
+  '''^AbCd12_EfGh34_IjKl56_MnOp78$''',
+  '''^ba9876543210$''',
+  '''^PLAN14_E45_CONTAINED$''',
+  '''^apps/bab/other/instances/$''',
+  '''^9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08$''',
+  '''^fd61a03af4f77d870fc21e05e7e80678095c92d808cfb3b5c279ee04c74aca13$''',
+  '''^c7aff5eb65835639b68c63a226767768ac2049fe0b57ab83844691ae5cca1d17$''',
+]
+
+# The fake instance key the instance-key tests and their plans share
+# (note its tail, ...bC6dF5gH0iJ1kA=: typed, not generated). Allowed in
+# tests and docs alike, because the plans quote the tests.
+[[allowlists]]
+description = "fake instance key shared by tests and plans"
+regexes = ['''^q\+/Zk3vJ0aW1Yx9sR7tUe2oPl4mN8bC6dF5gH0iJ1kA=$''']
+
+# RFC 6455's sample Sec-WebSocket-Key ("the sample nonce", base64), the
+# one every WebSocket handshake test and its spec quotes. A nonce is not a
+# secret even when it is not the RFC's.
+[[allowlists]]
+description = "RFC 6455 sample WebSocket key"
+regexes = ['''^dGhlIHNhbXBsZSBub25jZQ==$''']
+
+# Committed fixtures. configseal_vectors.json is the cross-language
+# vector set sealed by configseal.js and opened by Go; its key is a
+# throwaway minted for the vectors and protects nothing (the file says so,
+# in the key's own name). lookup.json is a recorded registrar response
+# with its domain auth code replaced by a counting run. Each value in its
+# own file only.
+[[allowlists]]
+description = "configseal test-only vector key"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^internal/console/testdata/configseal_vectors\.json$''']
+regexes = ['''^xKbVxY32zPtWRkhfwugpfIdsamLLebvaWKnV9WLWQ48=$''']
+
+[[allowlists]]
+description = "registrar fixture's placeholder auth code"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^internal/registrar/openprovider/testdata/lookup\.json$''']
+regexes = ['''^1a2b3c4d5e6f$''']
+
+# The password 30-minio-contract gives a user of the MinIO it starts on
+# loopback for one job and then deletes; the plan that wrote the step
+# quotes it.
+[[allowlists]]
+description = "throwaway MinIO user in the contract step"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = [
+  '''^\.amadan/ci\.d/30-minio-contract$''',
+  '''^docs/superpowers/plans/2026-10-22-db-region-forward-plan-2-query\.md$''',
+]
+regexes = ['''^dbfukboxsecret1$''']
+
+# Not values at all: generic-api-key matching the word after "key" in code
+# comments and prose (a function name, a header, a review's heading, a
+# CLI flag in a list of flags, an env line in a README), and a bucket name
+# whose number is an AWS account ID, which identifies and does not
+# authenticate.
+[[allowlists]]
+description = "prose and code the generic rule reads as a key"
+regexes = [
+  '''^ed25519\.Verify$''',
+  '''^if-none-match=$''',
+  '''^retry/duplicate$''',
+  '''^CARLOS_REGION=ie$''',
+  '''^--enable-primary-ipv6$''',
+  '''^carlos-flagship-271376211898$''',
+]

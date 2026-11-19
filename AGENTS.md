@@ -304,6 +304,17 @@ anything.
   `captureLogBuffer`), never a plain `bytes.Buffer`, and a goroutine a
   test starts ends before the test does. `internal/activator` and
   `internal/lease` are out for now (`.amadan/README.md` says why).
+- `80-gitleaks` runs `make gitleaks` (v8.30.1, pinned) over the tracked
+  files through `scripts/gitleaks-gate`, which first proves that planted
+  keys are still reported. A real finding is removed, and rotated if it
+  was ever live. A fake a test needs is allowed by exact value in
+  `.gitleaks.toml`, scoped to its files; `gitleaks:allow` comments and
+  `.gitleaksignore` do not work here. The census test files and the design
+  checklist that `scripts/gitleaks-gate/notscanned.go` names by exact path
+  are not scanned at all: they hold sha256 digests of source, not secrets,
+  and a key committed in one would not be found. A new census file that
+  turns the step red with digest findings is added there by its exact
+  path. `.amadan/README.md` has the details.
 - `20-cross@5` adds `GOOS=darwin`/`windows`/`linux-arm64` compiles, one
   per shard. **The gate is not Linux-only**: `internal/host` is linked
   into the CLI, which people run on Macs, so a Linux-only type assumption

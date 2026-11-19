@@ -7,7 +7,7 @@ LDFLAGS := -s -w -X github.com/carlosframework/platform/internal/version.Build=$
 GOOS ?=
 GOARCH ?=
 
-.PHONY: test build build-console fmt staticcheck govulncheck race census-card census-propose code-health code-health-record console-mockup-kit parity-doc
+.PHONY: test build build-console fmt staticcheck govulncheck gitleaks race census-card census-propose code-health code-health-record console-mockup-kit parity-doc
 
 # The build gate: vet, format, tests. `.amadan/ci.d/10-gate` runs this same
 # target, so what CI checks and what you check are one definition.
@@ -98,6 +98,25 @@ govulncheck:
 	go run $(GOVULNCHECK) -format json ./... >"$$dir/platform.json" && \
 	(cd launchctx && go run $(GOVULNCHECK) -format json ./...) >"$$dir/launchctx.json" && \
 	go run ./scripts/govulncheck-gate -exceptions .amadan/govulncheck-exceptions.tsv "$$dir/platform.json" "$$dir/launchctx.json"
+
+# Secrets committed to the tracked files, as CI checks them
+# (.amadan/ci.d/80-gitleaks): gitleaks, pinned, with its default rules less
+# the exact values .gitleaks.toml allows. Not part of `make test`, like
+# staticcheck, and fetched at a pinned version for the same reason (no tool
+# line in go.mod).
+#
+# Installed once and handed to scripts/gitleaks-gate, because the gate runs
+# it many times: it plants keys and proves they are reported, then scans the
+# tracked files as they are now, uncommitted edits included. Untracked files
+# are not scanned, nor are the digest files scripts/gitleaks-gate/notscanned.go
+# names by exact path. The tree, not the history: what a branch adds is found in
+# the run that adds it, and old values already in every clone would hold
+# every branch red. The `&&` matters: no binary, no pass.
+GITLEAKS_VERSION := v8.30.1
+gitleaks:
+	@dir=$$(mktemp -d) || exit 1; trap 'rm -rf "$$dir"' EXIT; \
+	GOBIN="$$dir" go install github.com/zricethezav/gitleaks/v8@$(GITLEAKS_VERSION) && \
+	go run ./scripts/gitleaks-gate -gitleaks "$$dir/gitleaks" -version $(GITLEAKS_VERSION) -config .gitleaks.toml
 
 # The race detector over the packages with real concurrency, as CI runs it
 # (.amadan/ci.d/70-race). Not part of `make test`: -race compiles every

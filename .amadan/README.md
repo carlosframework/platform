@@ -33,10 +33,10 @@ no longer exists.
 | `minio-contract` | `30-minio-contract` | MinIO on loopback, no container |
 | `gofmt` | `10-gate` | repo-wide, via `make test` — see below |
 
-Six checks have no ancestor; the deleted workflow never ran them. The
+Seven checks have no ancestor; the deleted workflow never ran them. The
 first three were added on 2026-11-16 after a code audit found the gate
-could not see them, and the code-health ratchet's two and the race
-detector on 2026-11-17.
+could not see them, the code-health ratchet's two and the race detector
+on 2026-11-17, and gitleaks on 2026-11-18.
 
 | added | here | |
 |---|---|---|
@@ -46,6 +46,7 @@ detector on 2026-11-17.
 | code-health gate | `60-code-health` | `make code-health`: the code against `.amadan/code-health.tsv`, scanned with type information; see below |
 | code-health record | `61-code-health-record` | the record against the merge base's copy; see below |
 | race detector | `70-race` | `make race`: `go test -race` over the edge, rootaws and systemd packages and host's loop and lease tests, sharded like the gate; see below |
+| `gitleaks` | `80-gitleaks` | `make gitleaks`: v8.30.1 over the tracked files, after proving that planted keys are still reported; see below |
 
 ## `govulncheck`: what turns it red
 
@@ -146,6 +147,56 @@ step with that bump.
 
 `-race` needs cgo, so the target sets `CGO_ENABLED=1`, and the runner
 needs a C compiler.
+
+## `gitleaks`: what turns it red
+
+`80-gitleaks` runs `make gitleaks`, which installs gitleaks v8.30.1 and
+hands it to `scripts/gitleaks-gate`. The gate scans the tracked files as
+they are in the working tree, not the history. Untracked files are left
+out. The step fails when:
+
+- gitleaks reports anything that `.gitleaks.toml` does not allow by exact
+  value;
+- a planted key goes unreported, or a file is left out that
+  `notscanned.go` does not name (the self-test, below);
+- `scripts/gitleaks-gate/notscanned.go` names a path git does not track;
+- gitleaks is missing or is not the pinned version, its config does not
+  load, its report cannot be read, or the scan misses the key the gate
+  plants beside the tracked files;
+- a `.gitleaksignore` is tracked. Allowances are made by value, in
+  `.gitleaks.toml`, and `gitleaks:allow` comments are ignored.
+
+**Some files are not scanned at all.** Census test files pin a sha256
+digest of each unit's source, and `implementation/always-awake-consumers.json`
+pins one per file in `source_hashes`. Those are content digests, not
+secrets, but gitleaks' generic rule reads a digest as a key, and nothing in
+a 64-character hex value tells the two apart. So the gate leaves those files
+out whole. `scripts/gitleaks-gate/notscanned.go` names each one by its
+exact repository path: no globs, no directories, only the 26 files gitleaks
+flags today. A credential committed in one of them is not found. A file
+renamed away from its entry is scanned under its new name, and an entry
+for a path git does not track fails the step.
+
+If a new census layer turns the step red, check that every finding in it is
+a digest, then add the file's exact path to `notscanned.go`.
+
+**The self-test runs first, on every scan.** It plants keys generated at
+run time in ordinary source and in an allowed fixture, and scans each case
+with gitleaks' default rules alone as well, so a case the rules would never
+flag fails instead of passing for free. Then it builds a small git
+repository and scans it the way the real scan does: a tracked file named
+`gitleaks-gate-sentinel.env` (the gate's own planted key once used that
+name) must be reported, every file `notscanned.go` names must be left out,
+and the same key under a near miss of each name must be reported. It also
+checks that a broken config, a missing binary and a stale list entry fail
+the scan.
+
+The gate's own planted key goes in a file with a new random name on each
+run, created only if nothing is there, so it can never replace a tracked
+file.
+
+The log names the file and line of a finding and never its value. It needs
+the Go module proxy, to fetch gitleaks.
 
 ## `gofmt`: ported by widening it, not by reproducing it
 

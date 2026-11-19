@@ -1,0 +1,32 @@
+#!/bin/sh
+# Secrets committed to the tracked files: gitleaks v8.30.1, pinned, with its
+# default rules. `make gitleaks` is the one definition; this step only runs
+# it, so a developer gets the same answer with the same command.
+#
+# Its own step, not part of `make test`, for staticcheck's reasons: a red
+# here is a finding, not a failed test, and `make test` stays no slower.
+#
+# The tree, not the history: what a branch adds is found in the run that
+# adds it, and old values already in every clone would hold every branch red.
+#
+# Not scanned at all: the census test files and the design checklist that
+# scripts/gitleaks-gate/notscanned.go names by exact path. They hold sha256
+# digests of source, not secrets, and a key committed in one is not found.
+#
+# Red means one of:
+#   - a value gitleaks takes for a secret. Remove it, and rotate it if it was
+#     ever real. A fake a test needs is allowed by exact value in
+#     .gitleaks.toml, with its reason;
+#   - the self-test: a planted key went unreported, or a file other than the
+#     ones notscanned.go names was left out (scripts/gitleaks-gate/selftest.go);
+#   - notscanned.go names a path git does not track;
+#   - a scan that could not run: no binary, the wrong version, a config that
+#     does not load. None of these passes.
+#
+# The log names the file and line of a finding, never its value.
+#
+# Network: the Go module proxy, to fetch gitleaks, as every step already uses.
+set -eu
+. .amadan/go-toolchain.sh
+
+make gitleaks
