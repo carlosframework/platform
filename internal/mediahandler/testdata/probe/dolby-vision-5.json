@@ -1,0 +1,29 @@
+{
+    "programs": [],
+    "stream_groups": [],
+    "streams": [
+        {
+            "index": 0,
+            "codec_name": "hevc",
+            "codec_type": "video",
+            "width": 1920,
+            "height": 1080,
+            "r_frame_rate": "24000/1001",
+            "avg_frame_rate": "24000/1001",
+            "duration": "20.020000",
+            "disposition": {
+                "attached_pic": 0
+            },
+            "tags": {},
+            "side_data_list": [
+                {
+                    "side_data_type": "DOVI configuration record",
+                    "dv_profile": 5
+                }
+            ]
+        }
+    ],
+    "format": {
+        "duration": "20.020000"
+    }
+}

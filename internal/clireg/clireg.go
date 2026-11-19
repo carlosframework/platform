@@ -58,6 +58,10 @@ type Node struct {
 	// are the remaining arguments; consumed is every word the walk
 	// dropped, transparent words included.
 	Fallback func(args, consumed []string)
+	// FallbackErr is Fallback for a branch whose fallback can fail: its
+	// error goes where a leaf's would (OnError, else DispatchErr's
+	// result). At most one of Fallback and FallbackErr is set.
+	FallbackErr func(args, consumed []string) error
 	// OnError handles a non-nil error from a leaf at or below this node.
 	// The nearest one on the path is called, with the leaf's canonical
 	// path.

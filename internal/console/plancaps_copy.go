@@ -20,6 +20,10 @@ var capCopy = map[string]string{
 	"cli.cap.always_on":          "on shared boxes apps sleep when idle, so sidecars cannot be set to stay awake. place the app on your own boxes (a fleet) to keep them running, or remove hibernate: false",
 	"cli.cap.schedule":           "on shared boxes this plan runs schedules at most every %d minutes. choose a longer interval, place the app on your own boxes (a fleet), or move to a plan that allows more",
 	"cli.cap.pdf_renders":        "this account has rendered %d PDFs this month, twice its monthly limit of %d. rendering starts again on the 1st of the UTC month, or move to a larger plan",
+	// Media conversion: the media conversion copy deck
+	// (docs/superpowers/notes/media-conversion-copy-deck.md), approved
+	// 2026-11-17.
+	"cli.cap.media_minutes": "this account has used %d media minutes this month, twice its monthly limit of %d. new conversions start again on the 1st of the UTC month. to convert sooner, buy a media pack or move to a larger plan",
 	// Plans 6b: the member cap (Free's 3 people since #1033). Approved by
 	// Paul, 2026-11-14 (#1057, copy review, no edits).
 	"browser.cap.members":      "This plan has room for %d people. Move to a paid plan to add more.",
@@ -39,10 +43,13 @@ var planNoticeCopy = map[string]string{
 	"cli.pdf_refused":      "this account has used twice its PDF allowance this month. new PDFs are refused until the 1st of the UTC month, or until it moves to a larger plan",
 	"cli.pdf_over":         "this account is over its PDF allowance: %s. at twice the allowance, new PDFs are refused until %s. move to a larger plan for more",
 	"banner.pdf_over":      "This account is over its PDF allowance: %s. At twice the allowance, new PDFs are refused until %s. Move to a larger plan for more.",
+	"cli.media_over":       "this account is over its media allowance: %s. at twice the allowance, new conversions are refused until %s. buy a media pack or move to a larger plan for more",  // the media conversion copy deck, approved 2026-11-17
+	"banner.media_over":    "This account is over its media allowance: %s. At twice the allowance, new conversions are refused until %s. Buy a media pack or move to a larger plan for more.", // the media conversion copy deck, approved 2026-11-17
 	"usage.running_things": "%d of %d apps and instances",
 	"usage.storage":        "%s of %s object storage",
 	"usage.email":          "%d of %d emails today",
 	"usage.pdf":            "%d of %d PDFs this month",
+	"usage.media":          "%s of %s media minutes this month", // the media conversion copy deck, approved 2026-11-17
 	"usage.bandwidth":      "%s of %s bandwidth this month",
 	"usage.awake_hours":    "%d of %d awake hours this month",
 	"banner.warn":          "This account has used %s. If it goes over, nothing changes during the grace period.",
@@ -53,11 +60,15 @@ var planNoticeCopy = map[string]string{
 	"email.intro":          "Account %s is near or over its plan limits:",
 	"email.warn":           "- %s.",
 	"email.over":           "- %s, over the limit. Nothing changes until %s.",
+	"email.media_over":     "- This account is over its media allowance: %s. At twice the allowance, new conversions are refused until %s. Buy a media pack or move to a larger plan for more.",                  // the media conversion copy deck, pending a Luna pass
+	"email.media_refused":  "- This account has used twice its media allowance this month. New conversions are refused until the 1st of the UTC month, or until it buys a media pack or moves to a larger plan.", // the media conversion copy deck, pending a Luna pass
 	"email.ways_out":       "To stay within the plan, buy a pack, move to a bigger plan, or clean up.\n\nAccount settings:\n%s",
 	// Plans 4b: an after-grace stage in force. Approved by delegation (Luna,
 	// docs/superpowers/specs/LUNA-COPY-RESULT-PLANS-4B.md).
 	"banner.email_paused":   "Email is paused until midnight UTC: this account sent %s.",
 	"banner.pdf_refused":    "This account has used twice its PDF allowance this month. New PDFs are refused until the 1st of the UTC month, or until it moves to a larger plan.",
+	"banner.media_refused":  "This account has used twice its media allowance this month. New conversions are refused until the 1st of the UTC month, or until it buys a media pack or moves to a larger plan.", // the media conversion copy deck, approved 2026-11-17
+	"cli.media_refused":     "this account has used twice its media allowance this month. new conversions are refused until the 1st of the UTC month, or until it buys a media pack or moves to a larger plan",  // the media conversion copy deck, approved 2026-11-17
 	"cli.email_paused":      "email is paused until midnight utc: this account sent %s",
 	"banner.storage_denied": "New uploads to this account's storage are refused: %s. Downloads and deletes still work.",
 	"cli.storage_denied":    "new uploads to this account's storage are refused: %s. downloads and deletes still work",

@@ -1,0 +1,30 @@
+Where each fixture comes from (plan 3 Task 5, fix round 1).
+
+The directory keeps its first name; since fix 1 the meter is ebur128,
+not loudnorm. Each file is the whole stderr of the loudness pass
+(measureArgs: -loglevel info, aformat to the layout at 48 kHz in planar
+float, then ebur128=peak=true:framelog=quiet into the null muxer) of
+Debian 13's ffmpeg 7.1.5 (7.1.5-0+deb13u1, amd64, unpacked without
+root: plan 3 Task 3 fix 1), with the test's scratch path replaced by
+/scratch. The sources are 48 kHz mono FLAC made by the same ffmpeg from
+aevalsrc; loudnessSources in loudness_linux_test.go holds the
+expressions, and
+
+  CARLOS_MEDIA_REGEN_FIXTURES=1 go test ./internal/mediahandler/ \
+    -run TestRegenerateLoudnormFixtures
+
+rewrites both (the 0x… addresses in the log prefixes change each run).
+
+peaky-forged-tags.stderr  "peaky": 0.02·sin(2π·440t), with
+                          0.7·sin(2π·1000t) added from 3 s to 3.05 s,
+                          20 s; tagged with a title (TITLE-SECRET-7)
+                          and a comment whose lines forge an ebur128
+                          summary (I -5.0, Peak -60.0). ffmpeg prints
+                          the tags indented, every line of each.
+silence.stderr            "silence": aevalsrc=0, 6 s, no tags. I -70.0
+                          (the gate), Peak -inf.
+
+The real summary in peaky-forged-tags.stderr reads I -31.0 LUFS and
+true peak -2.9 dBFS (gain min(-16 + 31.0, -2 - (-2.9 + 0.05)) = +0.85,
+the ceiling's); TestParseMeterTail holds parseMeter to those numbers and
+not the forged ones.

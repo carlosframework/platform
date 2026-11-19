@@ -1,0 +1,37 @@
+{
+  "carlos_media_engine": "{\"account_id\":\"123456789012\",\"cluster\":\"arn:aws:ecs:eu-west-1:123456789012:cluster/carlos-test-media\",\"conversion_role\":\"arn:aws:iam::123456789012:role/carlos-test-media-conversion\",\"image\":{\"built_at\":\"2026-11-18T00:00:00Z\",\"digest\":\"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"ffmpeg\":\"7:7.1.5-0+deb13u1\"},\"region\":\"eu-west-1\",\"results_bucket\":\"carlos-test-deployment\",\"security_group\":\"sg-0123456789abcdef0\",\"store_prefix\":\"carlos-test-store-\",\"subnets\":[\"subnet-0123456789abcdef0\",\"subnet-0123456789abcdef0\"],\"task_definitions\":{\"audio-aac/long\":\"arn:aws:ecs:eu-west-1:123456789012:task-definition/carlos-test-media-video-720p-short:7\",\"audio-aac/short\":\"arn:aws:ecs:eu-west-1:123456789012:task-definition/carlos-test-media-video-720p-short:7\",\"video-720p/long\":\"arn:aws:ecs:eu-west-1:123456789012:task-definition/carlos-test-media-video-720p-short:7\",\"video-720p/short\":\"arn:aws:ecs:eu-west-1:123456789012:task-definition/carlos-test-media-video-720p-short:7\"},\"v\":1}",
+  "task_definitions": {
+    "audio-aac/long": {
+      "arn": "arn:aws:ecs:eu-west-1:123456789012:task-definition/carlos-test-media-video-720p-short:7",
+      "family": "carlos-test-media-audio-aac-long",
+      "task_role_arn": "",
+      "pid_mode": "",
+      "cpu_architecture": "ARM64",
+      "container_definitions": "[{\"command\":[\"deadline\"],\"cpu\":64,\"entryPoint\":[\"/usr/local/bin/carlos-media\"],\"essential\":true,\"image\":\"123456789012.dkr.ecr.eu-west-1.amazonaws.com/carlos-test-media@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"linuxParameters\":{\"capabilities\":{\"drop\":[\"ALL\"]}},\"memory\":64,\"name\":\"deadline\",\"readonlyRootFilesystem\":true,\"stopTimeout\":30,\"user\":\"65534:65534\"},{\"command\":[\"codec\"],\"cpu\":1984,\"dependsOn\":[{\"condition\":\"START\",\"containerName\":\"deadline\"}],\"entryPoint\":[\"/usr/local/bin/carlos-media\"],\"environment\":[{\"name\":\"TMPDIR\",\"value\":\"/scratch/tmp\"}],\"essential\":true,\"image\":\"123456789012.dkr.ecr.eu-west-1.amazonaws.com/carlos-test-media@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"linuxParameters\":{\"capabilities\":{\"drop\":[\"ALL\"]}},\"logConfiguration\":{\"logDriver\":\"awslogs\",\"options\":{\"awslogs-group\":\"/carlos/carlos-test-media/engine\",\"awslogs-region\":\"eu-west-1\",\"awslogs-stream-prefix\":\"media\"}},\"memory\":4032,\"mountPoints\":[{\"containerPath\":\"/scratch\",\"readOnly\":false,\"sourceVolume\":\"scratch\"}],\"name\":\"codec\",\"readonlyRootFilesystem\":true,\"stopTimeout\":30,\"user\":\"65534:65534\"}]"
+    },
+    "audio-aac/short": {
+      "arn": "arn:aws:ecs:eu-west-1:123456789012:task-definition/carlos-test-media-video-720p-short:7",
+      "family": "carlos-test-media-audio-aac-short",
+      "task_role_arn": "",
+      "pid_mode": "",
+      "cpu_architecture": "ARM64",
+      "container_definitions": "[{\"command\":[\"deadline\"],\"cpu\":64,\"entryPoint\":[\"/usr/local/bin/carlos-media\"],\"essential\":true,\"image\":\"123456789012.dkr.ecr.eu-west-1.amazonaws.com/carlos-test-media@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"linuxParameters\":{\"capabilities\":{\"drop\":[\"ALL\"]}},\"memory\":64,\"name\":\"deadline\",\"readonlyRootFilesystem\":true,\"stopTimeout\":30,\"user\":\"65534:65534\"},{\"command\":[\"codec\"],\"cpu\":960,\"dependsOn\":[{\"condition\":\"START\",\"containerName\":\"deadline\"}],\"entryPoint\":[\"/usr/local/bin/carlos-media\"],\"environment\":[{\"name\":\"TMPDIR\",\"value\":\"/scratch/tmp\"}],\"essential\":true,\"image\":\"123456789012.dkr.ecr.eu-west-1.amazonaws.com/carlos-test-media@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"linuxParameters\":{\"capabilities\":{\"drop\":[\"ALL\"]}},\"logConfiguration\":{\"logDriver\":\"awslogs\",\"options\":{\"awslogs-group\":\"/carlos/carlos-test-media/engine\",\"awslogs-region\":\"eu-west-1\",\"awslogs-stream-prefix\":\"media\"}},\"memory\":1984,\"mountPoints\":[{\"containerPath\":\"/scratch\",\"readOnly\":false,\"sourceVolume\":\"scratch\"}],\"name\":\"codec\",\"readonlyRootFilesystem\":true,\"stopTimeout\":30,\"user\":\"65534:65534\"}]"
+    },
+    "video-720p/long": {
+      "arn": "arn:aws:ecs:eu-west-1:123456789012:task-definition/carlos-test-media-video-720p-short:7",
+      "family": "carlos-test-media-video-720p-long",
+      "task_role_arn": "",
+      "pid_mode": "",
+      "cpu_architecture": "ARM64",
+      "container_definitions": "[{\"command\":[\"deadline\"],\"cpu\":64,\"entryPoint\":[\"/usr/local/bin/carlos-media\"],\"essential\":true,\"image\":\"123456789012.dkr.ecr.eu-west-1.amazonaws.com/carlos-test-media@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"linuxParameters\":{\"capabilities\":{\"drop\":[\"ALL\"]}},\"memory\":64,\"name\":\"deadline\",\"readonlyRootFilesystem\":true,\"stopTimeout\":30,\"user\":\"65534:65534\"},{\"command\":[\"codec\"],\"cpu\":16320,\"dependsOn\":[{\"condition\":\"START\",\"containerName\":\"deadline\"}],\"entryPoint\":[\"/usr/local/bin/carlos-media\"],\"environment\":[{\"name\":\"TMPDIR\",\"value\":\"/scratch/tmp\"}],\"essential\":true,\"image\":\"123456789012.dkr.ecr.eu-west-1.amazonaws.com/carlos-test-media@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"linuxParameters\":{\"capabilities\":{\"drop\":[\"ALL\"]}},\"logConfiguration\":{\"logDriver\":\"awslogs\",\"options\":{\"awslogs-group\":\"/carlos/carlos-test-media/engine\",\"awslogs-region\":\"eu-west-1\",\"awslogs-stream-prefix\":\"media\"}},\"memory\":32704,\"mountPoints\":[{\"containerPath\":\"/scratch\",\"readOnly\":false,\"sourceVolume\":\"scratch\"}],\"name\":\"codec\",\"readonlyRootFilesystem\":true,\"stopTimeout\":30,\"user\":\"65534:65534\"}]"
+    },
+    "video-720p/short": {
+      "arn": "arn:aws:ecs:eu-west-1:123456789012:task-definition/carlos-test-media-video-720p-short:7",
+      "family": "carlos-test-media-video-720p-short",
+      "task_role_arn": "",
+      "pid_mode": "",
+      "cpu_architecture": "ARM64",
+      "container_definitions": "[{\"command\":[\"deadline\"],\"cpu\":64,\"entryPoint\":[\"/usr/local/bin/carlos-media\"],\"essential\":true,\"image\":\"123456789012.dkr.ecr.eu-west-1.amazonaws.com/carlos-test-media@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"linuxParameters\":{\"capabilities\":{\"drop\":[\"ALL\"]}},\"memory\":64,\"name\":\"deadline\",\"readonlyRootFilesystem\":true,\"stopTimeout\":30,\"user\":\"65534:65534\"},{\"command\":[\"codec\"],\"cpu\":4032,\"dependsOn\":[{\"condition\":\"START\",\"containerName\":\"deadline\"}],\"entryPoint\":[\"/usr/local/bin/carlos-media\"],\"environment\":[{\"name\":\"TMPDIR\",\"value\":\"/scratch/tmp\"}],\"essential\":true,\"image\":\"123456789012.dkr.ecr.eu-west-1.amazonaws.com/carlos-test-media@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"linuxParameters\":{\"capabilities\":{\"drop\":[\"ALL\"]}},\"logConfiguration\":{\"logDriver\":\"awslogs\",\"options\":{\"awslogs-group\":\"/carlos/carlos-test-media/engine\",\"awslogs-region\":\"eu-west-1\",\"awslogs-stream-prefix\":\"media\"}},\"memory\":8128,\"mountPoints\":[{\"containerPath\":\"/scratch\",\"readOnly\":false,\"sourceVolume\":\"scratch\"}],\"name\":\"codec\",\"readonlyRootFilesystem\":true,\"stopTimeout\":30,\"user\":\"65534:65534\"}]"
+    }
+  }
+}

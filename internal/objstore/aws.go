@@ -183,6 +183,16 @@ type policyDocument struct {
 // rewrite, not a regression: PutUserPolicy overwrites wholesale and is
 // idempotent, so the cost is one extra IAM call per re-walk.
 //
+// s3:AbortMultipartUpload and s3:ListMultipartUploadParts are in the object
+// Allow for every store (media conversion spec §5.6): an app's server that
+// starts a multipart upload for a browser must be able to list the parts it
+// has and abandon an upload it gives up on. Creating and completing one, and
+// uploading each part, are authorised as s3:PutObject, so the two Denys below
+// (the tag-key one and, past the storage grace, the write deny) cover them
+// as they cover a simple PUT. Neither new action writes object data or tags.
+// `carlos store uploads enable` re-runs the grant so a store granted before
+// this change gets them; any other re-walk does too.
+//
 // The deny is weaker than AWS's own tag-based access control example, which
 // denies reads UNLESS an object is tagged clean and so blocks unscanned
 // objects too. This one blocks only known-infected objects; unscanned ones
@@ -196,6 +206,7 @@ func storePolicyJSON(bucketARN string, deny *DenyTag, denyWrites bool) string {
 			{Effect: "Allow", Action: []string{"s3:ListBucket"}, Resource: bucketARN},
 			{Effect: "Allow", Action: []string{
 				"s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:GetObjectTagging",
+				"s3:AbortMultipartUpload", "s3:ListMultipartUploadParts",
 			}, Resource: bucketARN + "/*"},
 		},
 	}

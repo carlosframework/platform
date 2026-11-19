@@ -289,6 +289,50 @@ func (s *Server) handleAPISystemPDFGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// handleAPISystemMediaGet answers `carlos system media status` (spec §5.5,
+// §9): whether the conversion engine is set up and in which region, the
+// image it runs and that image's age in days (null when its build date is
+// missing or unreadable, which with an engine configured fails the
+// "image" check), each class's revision check, the queue, the running
+// tasks and the last 24 hours' results. A person on either operator list
+// reads it; it writes nothing.
+func (s *Server) handleAPISystemMediaGet(w http.ResponseWriter, r *http.Request) {
+	if !s.apiSystemStatusReader(w, r, mediaText("system_media.forbidden")) {
+		return
+	}
+	now := s.now()
+	sum, err := s.mediaJobs().Summary(r.Context(), now)
+	if err != nil {
+		log.Printf("console: system media summary: %v", err)
+		jsonError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	img := s.mediaCfg().MediaImage
+	checks := s.mediaChecks(r.Context())
+	var ageDays any // null when the build date is unknown, never 0
+	if days, ok := mediaImageAgeDays(img.BuiltAt, now); ok {
+		ageDays = days
+	} else if s.mediaCfg().MediaEngine != nil {
+		checks[mediaImageCheck] = mediaNoBuildDate
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"configured": s.mediaConfigured(),
+		"region":     s.mediaCfg().MediaRegion,
+		"image": map[string]any{
+			"digest":   img.Digest,
+			"built_at": img.BuiltAt,
+			"ffmpeg":   img.FFmpeg,
+			"age_days": ageDays,
+		},
+		"checks":             checks,
+		"queued":             sum.Queued,
+		"running":            sum.Running,
+		"done_24h":           sum.Done24h,
+		"failed_24h":         sum.Failed24h,
+		"failed_by_code_24h": sum.FailedByCode,
+	})
+}
+
 func systemPDFEngineStatus(ctx context.Context, addr string) (string, error) {
 	engine, err := url.Parse(addr)
 	if err != nil || engine.Scheme != "http" || engine.Hostname() == "" {

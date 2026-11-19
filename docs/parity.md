@@ -12,10 +12,10 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 |---|---:|
 | both | 44 |
 | partial | 9 |
-| gap | 65 |
-| cli-only | 17 |
+| gap | 66 |
+| cli-only | 18 |
 | console-only | 17 |
-| Total | 152 |
+| Total | 154 |
 
 ## account
 
@@ -58,6 +58,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | apps-production | console-only |  | `POST /a/{sqid}/apps/{app}/production` |  | Turning the production flag on or off needs a passkey. |
 | apps-star | console-only |  | `POST /a/{sqid}/apps/{app}/star` |  | A browser list preference. |
 | apps-account-review | console-only |  | `GET /a/{sqid}/apps/{app}/account-review` |  | A page that explains an account mismatch to the person in the browser. |
+| media-convert | cli-only | `media convert`<br>`media status` |  |  | Apps call the conversion door; the CLI is how a person tries it. |
 
 ## billing
 
@@ -230,6 +231,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | store-apply | both | `store apply` | `GET /a/{sqid}/settings`<br>`POST /a/{sqid}/store/apply` |  |  |
 | store-rotate | gap | `store rotate` |  | [wp-email-storage](#wp-email-storage) |  |
 | store-scan | gap | `store scan request`<br>`store scan status`<br>`store scan grant`<br>`store scan revoke`<br>`store scan sweep`<br>`store scan enforce`<br>`store scan rotate-webhook-key` |  | [wp-email-storage](#wp-email-storage) |  |
+| store-uploads | gap | `store uploads enable`<br>`store uploads status`<br>`store uploads disable` |  | [wp-email-storage](#wp-email-storage) |  |
 | store-destroy | console-only |  | `POST /a/{sqid}/apps/{app}/store/destroy` |  | Needs a passkey. |
 
 ## team
@@ -317,6 +319,7 @@ Discussion #737.
 - `store-create` (storage), CLI has `store create`
 - `store-rotate` (storage), CLI has `store rotate`
 - `store-scan` (storage), CLI has `store scan request`, `store scan status`, `store scan grant`, `store scan revoke`, `store scan sweep`, `store scan enforce`, `store scan rotate-webhook-key`
+- `store-uploads` (storage), CLI has `store uploads enable`, `store uploads status`, `store uploads disable`
 - `email-enable` (email), CLI has `email enable`
 - `email-domains` (email), CLI has `email domains add`, `email domains rm`
 - `email-test` (email), CLI has `email test`
@@ -418,6 +421,7 @@ Discussion #742.
 | op-system-update | operator | `system update`<br>`system status`<br>`system rollback`<br>`system cancel-activation` |  | Platform self-update. |
 | op-system-antivirus | operator | `system antivirus status`<br>`system antivirus enable`<br>`system antivirus disable`<br>`system antivirus rotate-webhook-key` |  | Deployment-wide scanning. |
 | op-system-pdf | operator | `system pdf status` |  | The PDF service. |
+| op-system-media | operator | `system media status` |  | The media conversion engine. |
 | op-system-layout | operator | `system layout status`<br>`system layout migrate`<br>`system layout revert` |  | Instance layout; the Architecture page reads it. |
 | op-system-geoip | operator | `system geoip publish`<br>`system geoip status`<br>`system geoip off` |  | The platform GeoIP database. |
 | op-system-cutovers | operator | `system seeds-floor publish`<br>`system legacy-routes assign`<br>`system lifetimes cutover`<br>`system hosts-used status` |  | One-off cutovers and floors. |

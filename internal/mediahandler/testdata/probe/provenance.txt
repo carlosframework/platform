@@ -1,0 +1,52 @@
+Where each fixture comes from (plan 3 Task 3, fix round 1).
+
+Made by Debian 13's ffmpeg 7.1.5 from lavfi test patterns and answered
+by its ffprobe, with probe's own arguments (-show_entries probeEntries,
+so no tags); the recipes are in realffmpeg_test.go, and
+CARLOS_MEDIA_REGEN_FIXTURES=1 go test -run TestRegenerateProbeFixtures
+rewrites them:
+
+iphone-hevc-hlg-portrait.json   HEVC 10-bit HLG, display matrix -90, AAC
+vfr-screen-recording.json       H.264, r_frame_rate 120/1, average 30.5
+chrome-webm-opus.json           Opus WebM written to a pipe: no duration
+chrome-webm-opus.packets.csv    its packet pass (the last packet carries
+                                side data: a third, empty field)
+av-no-duration.json             VP8 1 s + Opus 3 s Matroska to a pipe
+av-no-duration.packets.csv      its packet pass over the audio
+mp3-cover-art.json              MP3 with a JPEG attached picture
+m4a-cover-art.json              AAC M4A with a JPEG attached picture
+mka-cover-art.json              FLAC Matroska with a JPEG attachment
+h264-subtitle.json              H.264 + AAC + mov_text subtitles
+h264-4k60.json                  3840x2160 at 60 fps, AAC
+h264-120fps.json                320x180 at 120 fps
+wav-mono.json                   PCM s16le mono
+aac-6ch.json                    AAC 5.1
+
+The first four stand in for Paul's files until plan 1's spike saves
+those (their tags removed).
+
+Hand-written, in the same shape, because ffmpeg cannot make them:
+
+dolby-vision-8-4.json           Dolby Vision 8.4 configuration record
+dolby-vision-5.json             Dolby Vision 5 configuration record
+bomb-30000.json                 a 30000x30000 header
+lying-10h.json                  a 10 h header over a 4 s stream
+
+Hand-written for Run's fake scenarios ok-video and ok-audio (plan 3
+Task 6), in the same shape: the sources of testdata/fmp4's video.mp4
+(fixture-av: H.264 160x90 30 fps, AAC stereo) and audio.mp4
+(fixture-audio, answered as the AAC it was encoded to), each said to
+last exactly the 9 s grant those files were encoded under. The files
+themselves run past it (9.0667 s and 9.0213 s), which is what the
+handler's clamp to the grant (spec A2, preflight F15) is tested with:
+
+ok-av.json                      H.264 160x90 + AAC stereo, 9.000 s
+ok-audio.json                   AAC stereo, 9.000 s
+
+Recorded for the hostile-input corpus (plan 3 Task 7): the real
+ffprobe 7.1.5's answer, with probe's own arguments, for
+testdata/corpus/dref-alis-etc-passwd.mp4 (see the corpus's
+provenance.txt); its tags objects are empty:
+
+dref-alis.json                  H.264 160x90 + AAC mono, both tracks
+                                naming /etc/passwd as their data

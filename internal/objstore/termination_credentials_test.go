@@ -22,7 +22,7 @@ func TestTerminationProofCredentials(t *testing.T) {
 		if err := json.Unmarshal([]byte(storePolicyJSON("arn:aws:s3:::tenant-store", nil, deny)), &p); err != nil {
 			t.Fatal(err)
 		}
-		for _, op := range []string{"s3:PutObject", "s3:GetObject", "s3:DeleteObject", "s3:PutObjectTagging"} {
+		for _, op := range []string{"s3:PutObject", "s3:GetObject", "s3:DeleteObject", "s3:PutObjectTagging", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"} {
 			allowed := false
 			for _, s := range p.Statement {
 				if s.Effect != "Allow" {
@@ -153,7 +153,7 @@ func boundaryResources(t *testing.T, tf, open string) []string {
 // that no store, app or fleet credential reaches the termination proof.
 var terminationBoundaryWant = map[string]string{
 	"store boundary policy":                     "0fd3b69dba6c26c85fc98947db4ecc879d13a39aba7eee318029a743d75b1c18",
-	"store boundary statements":                 "f4f29e497fbd5afa34d88dfd94692f480efa733c927698c9d6148c7b5fdff2c9",
+	"store boundary statements":                 "3a34ff61746c2d6438a3e902c36c32dc33740b1f82b13cae35bb7ec43ca0f2bc",
 	"fleet boundary statements":                 "9f1f81aaff4e195096dae1b1c086d180071d43c76ef8750b684ea88da862b4c5",
 	"fleet bucket local":                        "2825c8094b6fb80aa0a25683134a22a5efb59a1a02227f528dba9a9ecdb15197",
 	"fleet object locals":                       "db659c3347257caaec610263af06c2126ce8a9b3e96f7c4e88ede9518a2ec6c7",

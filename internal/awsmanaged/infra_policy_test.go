@@ -482,6 +482,7 @@ func TestManagedFleetRenderedPolicyIsolation(t *testing.T) {
 	t.Run("app store inline policy carries no fleet power", func(t *testing.T) {
 		p := objstore.NewMemProvisioner("eu-west-1")
 		const appBucket = "arn:aws:s3:::carlos-store-test-0123"
+		storeMultipart := map[string]bool{"s3:AbortMultipartUpload": true, "s3:ListMultipartUploadParts": true}
 		for i, v := range []struct {
 			deny       *objstore.DenyTag
 			denyWrites bool
@@ -510,6 +511,16 @@ func TestManagedFleetRenderedPolicyIsolation(t *testing.T) {
 					continue
 				}
 				for _, act := range st.Action {
+					// The store's own multipart cleanup (media conversion spec
+					// §5.6) is the one multipart power an app holds: abandon an
+					// upload and list its parts, on its own bucket's objects
+					// only. Listing every upload in a bucket stays a fleet power.
+					if storeMultipart[act] {
+						if !slices.Equal(st.Resource, infraValues{appBucket + "/*"}) {
+							t.Errorf("app policy allows %s on %v, want only %s/*", act, st.Resource, appBucket)
+						}
+						continue
+					}
 					if strings.Contains(act, "Version") || strings.Contains(act, "Multipart") || strings.ContainsAny(act, "*?") {
 						t.Errorf("app policy allows %s", act)
 					}

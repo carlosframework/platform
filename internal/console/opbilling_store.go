@@ -32,7 +32,7 @@ func (s *Store) BillingFunnel(now time.Time) (signedUp, withApp, active30 int, e
 }
 
 // NearestCaps is, per account, the cap closest to its limit at now. The
-// contract: only the five labelled caps (usageCaps, the caps the usage
+// contract: only the six labelled caps (usageCaps, the caps the usage
 // summary names and that have approved labels); only rows of the current
 // period (Period == capPeriod(cap, now), as the usage summary counts them);
 // among rows with cap_limit > 0, the highest used / cap_limit; ties go to

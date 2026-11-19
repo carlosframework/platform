@@ -212,7 +212,13 @@ type billingFixture struct {
 // price map and a Fake provider.
 func testBillingConfig(t *testing.T, cat *plans.Catalog) (*BillingConfig, *billingtest.Fake) {
 	t.Helper()
-	book, err := plans.LoadPriceBook("../plans/testdata/example-pricebook.json", cat)
+	return testBillingConfigFrom(t, cat, "../plans/testdata/example-pricebook.json")
+}
+
+// testBillingConfigFrom is testBillingConfig with the price book at path.
+func testBillingConfigFrom(t *testing.T, cat *plans.Catalog, path string) (*BillingConfig, *billingtest.Fake) {
+	t.Helper()
+	book, err := plans.LoadPriceBook(path, cat)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -10,6 +10,7 @@
   "email_per_day": 2305843009213693951,
   "bandwidth_bytes_month": 2305843009213693951,
   "pdf_renders_month": 2305843009213693951,
+  "media_minutes_month": 2305843009213693951,
   "custom_domains": true,
   "fleets": true,
   "min_schedule_seconds": 1,

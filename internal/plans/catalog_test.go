@@ -408,3 +408,125 @@ func TestDisplayName(t *testing.T) {
 		t.Errorf("no catalog: %q", got)
 	}
 }
+
+// mediaCatalogPath is the example catalog with the media allowance plan 3
+// proposes (spec §7.3, decision 6): Free 30, Personal 600, Community 1,200
+// and Business 12,000 media minutes a month, and a media pack of 1,000
+// minutes on every paid plan. mediaBookPath prices the pack at the
+// provisional USD 1200 / EUR 1000 / GBP 900 cents.
+const (
+	mediaCatalogPath = "testdata/media-catalog.json"
+	mediaBookPath    = "testdata/media-pricebook.json"
+)
+
+func TestLimitsMediaMinutesMonth(t *testing.T) {
+	l := Limits{MediaMinutesMonth: 600}
+	b, err := json.Marshal(l)
+	if err != nil || string(b) != `{"media_minutes_month":600}` {
+		t.Fatalf("marshal = %s, %v", b, err)
+	}
+	var got Limits
+	if err := json.Unmarshal(b, &got); err != nil || got.MediaMinutesMonth != 600 {
+		t.Fatalf("round trip = %+v, %v", got, err)
+	}
+	if b, _ := json.Marshal(Limits{}); string(b) != `{}` {
+		t.Fatalf("unset media minutes marshal as %s", b)
+	}
+	if err := (Limits{MediaMinutesMonth: -1}).nonNegative(); err == nil {
+		t.Fatal("negative media limit accepted")
+	}
+	for _, n := range []int{50, 6000} {
+		if got := l.generous(Limits{MediaMinutesMonth: n}).MediaMinutesMonth; got != max(600, n) {
+			t.Fatalf("generous = %d", got)
+		}
+	}
+	if got := (Limits{MediaMinutesMonth: 1000, PDFRendersMonth: 5}).additive(); got != (Limits{MediaMinutesMonth: 1000}) {
+		t.Fatalf("additive = %+v", got)
+	}
+
+	c, err := LoadCatalog(mediaCatalogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadPriceBook(mediaBookPath, c); err != nil {
+		t.Fatalf("media price book: %v", err)
+	}
+	for plan, want := range map[string]int{"free": 30, "personal": 600, "community": 1200, "business": 12000} {
+		got, err := c.Effective(plan, nil, nil)
+		if err != nil || got.MediaMinutesMonth != want {
+			t.Errorf("%s = %d, %v; want %d", plan, got.MediaMinutesMonth, err, want)
+		}
+	}
+	// A pack adds 1,000 per unit, up to the ceiling.
+	for _, tc := range []struct{ qty, ceiling, want int }{{1, 0, 1600}, {3, 0, 3600}, {20, 0, 20600}, {3, 2500, 2500}, {1, 2500, 1600}} {
+		c, _ := LoadCatalog(mediaCatalogPath)
+		c.Ceilings.MediaMinutesMonth = tc.ceiling
+		got, err := c.Effective("personal", map[string]int{"media": tc.qty}, nil)
+		if err != nil || got.MediaMinutesMonth != tc.want {
+			t.Errorf("personal + %d media packs under ceiling %d = %d, %v; want %d", tc.qty, tc.ceiling, got.MediaMinutesMonth, err, tc.want)
+		}
+	}
+	if _, err := c.Effective("personal", map[string]int{"media": 21}, nil); !errors.Is(err, ErrPackQuantity) {
+		t.Errorf("21 media packs: %v", err)
+	}
+	if _, err := c.Effective("free", map[string]int{"media": 1}, nil); !errors.Is(err, ErrPackNotOffered) {
+		t.Errorf("media pack on free: %v", err)
+	}
+	// Zero is no limit, and a pack does not turn it into 1,000.
+	p := c.Plans["personal"]
+	p.Limits.MediaMinutesMonth = 0
+	c.Plans["personal"] = p
+	if got, err := c.Effective("personal", map[string]int{"media": 2}, nil); err != nil || got.MediaMinutesMonth != 0 {
+		t.Errorf("unlimited plan with packs = %d, %v; want 0", got.MediaMinutesMonth, err)
+	}
+	// A sponsored figure is the more generous one, unclamped; a smaller one
+	// or a sponsored zero (unset) keeps the plan's.
+	c, _ = LoadCatalog(mediaCatalogPath)
+	c.Ceilings.MediaMinutesMonth = 700
+	for sponsored, want := range map[int]int{5000: 5000, 10: 30, 0: 30} {
+		if got, _ := c.Effective("free", nil, &Limits{MediaMinutesMonth: sponsored}); got.MediaMinutesMonth != want {
+			t.Errorf("free sponsored %d = %d, want %d", sponsored, got.MediaMinutesMonth, want)
+		}
+	}
+	// An unlimited plan stays unlimited under a finite sponsored figure,
+	// with or without a pack (Astra T6 P2 1).
+	p = c.Plans["personal"]
+	p.Limits.MediaMinutesMonth = 0
+	c.Plans["personal"] = p
+	for _, packs := range []map[string]int{nil, {"media": 1}} {
+		if got, err := c.Effective("personal", packs, &Limits{MediaMinutesMonth: 600}); err != nil || got.MediaMinutesMonth != 0 {
+			t.Errorf("unlimited plan, packs %v, sponsored 600 = %d, %v; want 0 (no limit)", packs, got.MediaMinutesMonth, err)
+		}
+	}
+	if got := (Limits{}).generous(Limits{MediaMinutesMonth: 600}).MediaMinutesMonth; got != 0 {
+		t.Errorf("generous(0, 600) = %d, want 0", got)
+	}
+}
+
+// TestCatalogValidationMediaPack: a pack may add media minutes (pre-flight
+// F8), and still nothing outside the additive fields; a negative media
+// figure is refused on a plan or a pack.
+func TestCatalogValidationMediaPack(t *testing.T) {
+	b, err := os.ReadFile(mediaCatalogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := string(b)
+	if _, err := ParseCatalog(b); err != nil {
+		t.Fatalf("media pack refused: %v", err)
+	}
+	for name, body := range map[string]string{
+		"pack adds PDFs": strings.Replace(base, `{"media_minutes_month": 1000}`, `{"media_minutes_month": 1000, "pdf_renders_month": 10}`, 1),
+		"negative pack":  strings.Replace(base, `{"media_minutes_month": 1000}`, `{"media_minutes_month": -1000}`, 1),
+		"negative plan":  strings.Replace(base, `"media_minutes_month": 30,`, `"media_minutes_month": -30,`, 1),
+	} {
+		if body == base {
+			t.Fatalf("%s: fixture line moved", name)
+		}
+		if _, err := ParseCatalog([]byte(body)); err == nil {
+			t.Errorf("%s: accepted", name)
+		} else if name == "pack adds PDFs" && !strings.Contains(err.Error(), "bandwidth_bytes_month or media_minutes_month") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

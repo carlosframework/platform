@@ -988,6 +988,12 @@ var routeDecls = []routeDecl{
 	{Pattern: "POST /api/cli/apps/{account}/{app}/store/grant", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIStoreGrant},
 	{Pattern: "POST /api/cli/apps/{account}/{app}/store/rotate", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIStoreRotate},
 	{Pattern: "POST /api/cli/apps/{account}/{app}/store/rotate/finish", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIStoreRotateFinish},
+	// Browser uploads (apistoreuploads.go, media conversion spec §5.6): a
+	// member verb that writes the platform's CORS and multipart-cleanup rules
+	// onto the store's bucket, never over a rule the platform did not write.
+	// Admin, as every member store verb; refused on a host-claim console.
+	{Pattern: "POST /api/cli/apps/{account}/{app}/store/uploads", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIStoreUploadsSet},
+	{Pattern: "GET /api/cli/apps/{account}/{app}/store/uploads", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIStoreUploadsGet},
 	// Account-level storage entitlement doors are person-only. Applying speaks
 	// for an account owner; approvals spend deployment money and deliberately
 	// resolve their target without requiring operator membership in it.
@@ -1035,6 +1041,12 @@ var routeDecls = []routeDecl{
 	// an app asking about its own object.
 	{Pattern: "GET /api/cli/apps/{account}/{app}/store/scan/object", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Service), Handler: (*Server).handleAPIScanObject},
 	{Pattern: "POST /api/cli/apps/{account}/{app}/pdf/{route...}", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Service), Handler: (*Server).handleAPIPDF},
+	// The media conversion door (media conversion spec §5.2): an app asks
+	// for one of its own store's objects to be converted, and reads the job
+	// back. Service, as PDF and scan/object: work inside the app's own
+	// store, which a person or the app's credential may ask for alike.
+	{Pattern: "POST /api/cli/apps/{account}/{app}/media/conversions", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Service), Handler: (*Server).handleAPIMediaSubmit},
+	{Pattern: "GET /api/cli/apps/{account}/{app}/media/conversions/{id}", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Service), Handler: (*Server).handleAPIMediaGet},
 	// The relay family (internal/console/apirelay.go, relay spec §5): the
 	// platform STUN/TURN relay's app-facing doors. enable/status/disable are
 	// the member's own verbs — declaring, inspecting and ending the app's own
@@ -1091,6 +1103,7 @@ var routeDecls = []routeDecl{
 	{Pattern: "POST /api/cli/system/layout", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemLayoutSet},
 	{Pattern: "GET /api/cli/system/antivirus", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemAntivirusGet},
 	{Pattern: "GET /api/cli/system/pdf", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemPDFGet},
+	{Pattern: "GET /api/cli/system/media", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemMediaGet},
 	{Pattern: "POST /api/cli/system/antivirus", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemAntivirusSet},
 	{Pattern: "POST /api/cli/system/antivirus/rotate-webhook-key", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemWebhookRotate},
 	// Platform GeoIP (geoip spec §4.2): apiSystemRoller, like the update

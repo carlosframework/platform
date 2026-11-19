@@ -1,0 +1,37 @@
+The hostile-input corpus (plan 3 Task 7; spec §9). Each file goes
+through Run in TestCorpusEndsInNamedErrors (a fake answering as the real
+ffprobe and ffmpeg do) and TestRealCorpusEndsInNamedErrors (Debian 13's
+ffmpeg 7.1.5, skipped without it), under both presets, and must end in a
+named error with no request but the source's GET and the result's PUT.
+
+playlist-metadata.m3u8   an HLS playlist naming http://169.254.169.254/
+playlist-local-file.m3u8 an HLS playlist naming file:///etc/passwd
+concat-list.ffconcat     an ffconcat list naming both
+empty.bin                0 bytes
+random-4k.bin            4,096 bytes from Python's random.Random(20261118),
+                         drawn again until no sniffed magic is at its start
+page.html                an HTML page whose tags name both addresses
+archive.zip              a ZIP (Python zipfile) holding a file named clip.mp4
+    All of the above: unsupported_container, from sniff; ffprobe and
+    ffmpeg never start.
+
+truncated.mp4            the first 12,000 bytes of a 26,716-byte MP4
+                         (ffmpeg -f lavfi testsrc=size=160x90:rate=10:d=2
+                         and sine=d=2, libx264 ultrafast, aac 32k), whose
+                         moov comes after the mdat, so it is cut off.
+    ffprobe: "moov atom not found", exit 1 (the fake "fail"): unreadable.
+
+dref-alis-etc-passwd.mp4 that whole MP4 with each track's dref rewritten
+                         to one Mac alias ('alis') entry whose absolute
+                         path (type 2) is /etc/passwd: what ffmpeg's mov
+                         demuxer would open as the track's data with
+                         enable_drefs on. A 'url ' entry with a location
+                         is not enough: ffmpeg ignores those and reads
+                         the samples from the file itself.
+    With -enable_drefs 0 ffprobe skips the external tracks and still
+    lists both streams (testdata/probe/dref-alis.json, its answer to
+    probe's arguments); video-720p's encode then finds no packet ("Cannot
+    determine format of input 0:0 after EOF", exit 183, the fake
+    "dref-alis"): unreadable. Under audio-aac the real loudness pass
+    measures nothing (-70 LUFS), the encode writes no sample, and the job
+    is unreadable too; the fake fails that pass instead, with the same end.

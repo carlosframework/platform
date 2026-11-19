@@ -236,6 +236,7 @@ var claimSQLTables = map[string]claimSQLTable{
 	"mail_hour_sends":       {Sqid: "account", App: "app"},
 	"mail_events":           {Sqid: "account", App: "app"},
 	"pdf_renders":           {Sqid: "account", App: "app"},
+	"media_jobs":            {Sqid: "account", App: "app", Refuse: "media conversion requires claims mode off"}, // internal/mediajobs; the door refuses first (spec §11 A1)
 	"mail_event_hooks":      {Sqid: "account", App: "app"},
 	"mail_event_deliveries": {Sqid: "account", App: "app"},
 	// Pending lifetimes (lifetimes_store.go): intents on a claims-off host's

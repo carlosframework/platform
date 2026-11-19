@@ -127,6 +127,8 @@ store-status	storage	both	store status	GET /a/{sqid}/apps/{app}/settings/{sectio
 store-apply	storage	both	store apply	GET /a/{sqid}/settings ; POST /a/{sqid}/store/apply			
 store-rotate	storage	gap	store rotate		wp-email-storage		
 store-scan	storage	gap	store scan request ; store scan status ; store scan grant ; store scan revoke ; store scan sweep ; store scan enforce ; store scan rotate-webhook-key		wp-email-storage		
+store-uploads	storage	gap	store uploads enable ; store uploads status ; store uploads disable		wp-email-storage		
+media-convert	apps	cli-only	media convert ; media status				Apps call the conversion door; the CLI is how a person tries it.
 store-destroy	storage	console-only		POST /a/{sqid}/apps/{app}/store/destroy			Needs a passkey.
 
 # email
@@ -216,6 +218,7 @@ op-host-resolve	operator	operator	ops host resolve				Host-claim resolution for 
 op-system-update	operator	operator	system update ; system status ; system rollback ; system cancel-activation				Platform self-update.
 op-system-antivirus	operator	operator	system antivirus status ; system antivirus enable ; system antivirus disable ; system antivirus rotate-webhook-key				Deployment-wide scanning.
 op-system-pdf	operator	operator	system pdf status				The PDF service.
+op-system-media	operator	operator	system media status				The media conversion engine.
 op-system-layout	operator	operator	system layout status ; system layout migrate ; system layout revert				Instance layout; the Architecture page reads it.
 op-system-geoip	operator	operator	system geoip publish ; system geoip status ; system geoip off				The platform GeoIP database.
 op-system-cutovers	operator	operator	system seeds-floor publish ; system legacy-routes assign ; system lifetimes cutover ; system hosts-used status				One-off cutovers and floors.

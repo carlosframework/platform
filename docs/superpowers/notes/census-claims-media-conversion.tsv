@@ -1,0 +1,117 @@
+# Census claims for media conversion, plan 2 (console side), branch media-conversion. <file>:<unit> TAB <what changed>.
+# No census unit changes: make census-card lists no unit, only envelopes re-pinned (`.`, internal/objstore,
+# internal/plans, and since Task 12b internal/clireg), which census-propose takes without a claim (a claim for an envelope is refused as "not a change
+# the census sees"). What changed in each, kept here for the reviewer. No new root read in any of them.
+# internal/media, internal/mediajobs and internal/storecfg are new and outside the root binary (go list -deps . for
+# linux amd64 and arm64 names none of them); only the console imports them.
+#
+# `.` (root CLI): client-side commands only, each one HTTPS round trip to the console through the existing
+# apiSession (getJSON/postJSON), with output printed from the reply. No file, process, environment variable, path or
+# root-owned state is read; nothing runs as root.
+# media_cli.go (new): `carlos media convert|status` (POST/GET .../media/conversions[/<id>], --wait polls the same GET
+# and stops on Ctrl-C) and `carlos system media status` (GET /api/cli/system/media); cleanControl strips control
+# characters from the console's text before printing.
+# store_uploads.go (new): `carlos store uploads enable|status|disable` (POST/GET .../store/uploads), API mode only via
+# requireStoreAPISession; app names checked with validAppName.
+# apimode.go: apiUploadsReply and storeUploadsCall/storeUploadsSet/storeUploadsStatus, the uploads door's client.
+# commands.go: registers mediaCommand(). system.go: registers systemMediaCommand() and one usage line.
+# store.go: storeUsage turns from const to var to append the uploads usage row; storeCommand registers
+# storeUploadsCommand().
+#
+# internal/objstore: no new read; root reads nothing new.
+# aws.go storePolicyJSON: the store user's object Allow gains s3:AbortMultipartUpload and s3:ListMultipartUploadParts
+# on <bucket>/*. Neither writes object data or tags; multipart create, upload-part and complete are s3:PutObject and
+# stay under the existing tag-key Deny and the storage-grace write Deny. The app's credential, not root, holds it.
+# objstore.go Record: an additive optional field `conversion` (Conversion{Incarnation, VerifiedAt, Uploads{Origins,
+# CORSHash, LifecycleHash, At, By}}), written only by the console. release.PurgeApp's local struct ignores it
+# (TestPurgeGuardIgnoresConversionBlock), as it ignores `scanning`.
+# walk.go: new claimRawConvergePolicyIn/ConvergePolicyIn: under the existing app mutation, reads the store record
+# (GetIn, as every walk does), refuses an unprovisioned store or a grant/provisioned bucket mismatch, and rewrites the
+# user's inline policy through the existing EnsureUser with the same inputs the grant walk uses. Never mints or reaps
+# a key, never writes the record or delivered config, never creates a bucket. Only caller: the console's
+# `store uploads enable` door.
+#
+# internal/plans catalog.go: Limits gains MediaMinutesMonth (json media_minutes_month, 0 is no limit), carried
+# through validate (packs may add it), nonNegative, additive, Effective (a pack never turns no-limit into a limit),
+# the ceilings clamp and generous. Pure arithmetic over the catalog already loaded; no I/O.
+#
+# Task 12b (code-health ratchet, no new root read in any of these):
+# `.` main.go: main has one os.Exit, at its end, for a nonzero code; runCommandLine walks the tree with
+# clireg.DispatchErr and maps a returned error through cliExitCode (commands.go): an errExit's code silently,
+# anything else log.Print and 1, the same output log.Fatal gave. Success returns from main as before, after the
+# update hint. Every recorded golden case keeps its exit code and output.
+# commands.go: rawErr (a leaf whose handler returns its error), errExit/exitCode, cliExitCode. Pure control flow.
+# media_cli.go, store_uploads.go: the media, store uploads and system media verbs return errors (and exitCode(1|2)
+# after printing usage, or for --wait on a failed job) instead of log.Fatal/os.Exit; the same messages and codes.
+# media_api.go (new): the uploads and media API client moved unchanged out of apimode.go and media_cli.go.
+# internal/clireg: DispatchErr (Dispatch returning an unhandled leaf error instead of panicking; Dispatch is
+# DispatchErr plus the same panic), Node.FallbackErr (a fallback whose error is routed like a leaf's), and
+# Validate's matching check. The walk and matching are unchanged. No I/O.
+#
+# Plan 3 Task 7 (preflight F28): scripts/media-endpoint-drill.sh is new. F28 expected every .sh to be a census unit,
+# but the census does not scan scripts/ (census_scope_fixture_test.go pins scripts/tool.sh:external as not scanned,
+# AGENTS.md "What is in scope": scripts/ is out), and `make census-card` with this file stays clean after the script
+# is added, so it takes no claim line (one would be "not a change the census sees"). For the reviewer: it is an
+# operator drill script run from docs-t1 with the operator's own AWS profiles; root never runs, installs or reads it.
+# Its fixture root scripts/media-endpoint-drill/*.tf is outside infra/ for the same reason (fix round 2).
+#
+# Plan 3 Task 9: no census unit changes and no new root read. make census-card lists no unit; only the `.` envelope is
+# re-pinned, because the envelope pins go.mod and go.sum. go.mod gains one requirement,
+# github.com/aws/aws-sdk-go-v2/service/ecs v1.91.0, and go.sum its two hashes. The module is linked only by
+# internal/mediaaws, which is new and outside the root binary: go list -deps . for linux amd64 and arm64 names none of
+# internal/media, internal/mediajobs, internal/mediaaws, internal/mediahandler, internal/storecfg or service/ecs.
+# internal/mediahandler/transfers.go (new) is outside the root binary for the same reason.
+#
+# Merge of origin/main at fcadb1c0 (2026-11-18): re-proposed on main's newest overlay. Still no unit. Main's own changes
+# to `.` are carried by main's overlays; this overlay re-pins the merged envelope and adds no new root read.
+# Merge of origin/main at ed6ae029 (2026-11-19, Task 14): re-proposed on main's newest overlay (flake-lease-teardown,
+# seal 5d4a5eea). make census-card lists the same 17 infra units claimed below and the same envelopes; no claim added.
+# The only change to the overlay is the `.` envelope's re-pin (main's staticcheck SA1012/SA1019, edge PPv2, lease and
+# registry changes, carried by main's overlays). Every unit row and every other envelope is byte for byte as before.
+# Merge of origin/main at 976f6452 (2026-11-19, Task 14, landed during the first): re-proposed on ha-generations
+# (seal 5bf2d007). Same 17 units and envelopes, no claim added; again only the `.` envelope re-pinned (main's region HA
+# storage generations, carried by its own overlay).
+# Merge of origin/main at c0df6a51 (2026-11-19, final merge before the squash): re-proposed on
+# instance-control-memory-1291 (seal 70ca2598). Same 17 units and envelopes, no claim added; only the `.` envelope
+# re-pinned. Besides main's own `.` changes (named units from a parameter, carried by its overlays), the merge
+# resolves main.go and commands.go: main's runCommand, commandFailed, exitError and exitStatus are kept whole, and
+# the branch's Task 12b errExit and cliExitCode are retired. exitCode now returns main's exitError; the media,
+# system media and store uploads nodes gain OnError failedAsIs (commands.go), which hands the error to the root's
+# commandFailed as an exitError so it prints as before, with no "carlos <words>:" prefix. Same messages and exit
+# codes (golden corpus re-recorded: every case equals one parent's line or differs only by the merged system
+# usage). clireg.DispatchErr and FallbackErr stay: main.go does not name DispatchErr; Dispatch calls it, and it
+# invokes FallbackErr. Pure control flow; no new root read. Astra approved this `.` re-pin on #280.
+# Merge of origin/main at 23fd0124 (changelog through v0.40.1 only): re-proposed; the overlay, chain and seal
+# (4568bc8a) are byte for byte unchanged, so nothing is re-pinned and no review is owed.
+#
+# Plan 3 Tasks 11 and 12 (infra): tofu configuration and mock-provider tests only, run on an operator's or developer's
+# machine with the operator's AWS credentials; no box unit, user_data or binary reads any of these files; no root read
+# is added. Spec docs/superpowers/specs/2026-11-16-video-conversion-design.md §5 and §11 A3/A4.
+infra/modules/region-host/main.tf:external	store_conversion (bool, default false) adds the customer-managed policy host_store_conversion attached to the host role: nine bucket-configuration actions (Get/PutBucketCORS, Get/PutLifecycleConfiguration, Get/PutBucketTagging, GetBucketPolicy, GetEncryptionConfiguration, GetBucketVersioning) on arn:aws:s3:::<store_bucket_prefix>* only, with an explicit Deny of the three writes on the deployment and data buckets; preconditions refuse it unless the prefix is a dedicated literal lower-case prefix ending in -store-, no deployment, data or sibling staging bucket starts with it, and it does not overlap a configured fleet prefix whatever managed_fleets_enabled says. The store user boundary gains s3:AbortMultipartUpload and s3:ListMultipartUploadParts only when the switch is on (off renders byte for byte as before). host_analytics_prune moves from inline to a customer-managed attached policy with identical statements and switch. Default plans no change apart from that policy's type.
+infra/modules/region-host/managed_fleets.tf:external	the console's managed fleet grant becomes a customer-managed attached policy with identical statements; a temporary input managed_fleets_inline_retired (default false) keeps the old inline copy beside it so the first apply only adds, and true removes the copy; a grant over 6,144 characters stays inline-only and is refused only on retirement; the inline-total precondition now counts every inline policy the module puts on the role, the inline copy included while it exists. No new action, resource or principal.
+infra/modules/region-host/tests/analytics_prune.tftest.hcl:external	mock-plan assertions follow host_analytics_prune to its managed policy and attachment; same grant pinned; no apply, no AWS access.
+infra/modules/region-host/tests/managed_fleets/managed_fleets.tftest.hcl:external	mock-plan runs for the managed fleet policy and attachment, the two-apply retirement, the 6,144 refusal on retirement, three regions accepted inline-only, the complete console role's inline total with conversion on, and the conversion prefix refusals with fleets on and off; no apply, no AWS access.
+infra/modules/region-host/variables.tf:external	two variables: store_conversion (bool, default false) and managed_fleets_inline_retired (bool, default false, temporary); operator Terraform input only; no box runtime read. Copy pass 5 changes only the two descriptions' text.
+infra/modules/region-host/tests/store_conversion.tftest.hcl:external	new mock-plan test: store_conversion off creates nothing and leaves the boundary byte for byte; on grants exactly nine actions on the store prefix, adds the two multipart actions to the boundary, denies the writes on the deployment and data buckets, and refuses broad, overlapping or empty prefixes; no apply, no AWS access.
+infra/modules/media-engine/main.tf:external	new module (Task 11): locals and the region precondition (region == store_region); the ECR repository (immutable tags, scan on push); the repository policy, created only by the drill input and granting pull to one operator-chosen foreign drill user, with a precondition refusing a principal in this module's own account; the engine log group. tofu only, operator machine; nothing on a box reads it.
+infra/modules/media-engine/network.tf:external	new: a VPC with two private subnets, no internet gateway, NAT or default route; a tasks security group with no ingress and HTTPS egress only to the S3 prefix list and the endpoints; S3 gateway and ECR/logs interface endpoints with principal-scoped policies; a Route 53 Resolver DNS firewall allowing only the S3, ECR and logs names (TRUST_REDIRECTION_DOMAIN on that ALLOW only) and blocking the rest with NXDOMAIN, fail-closed; the drill input changes only the four endpoint policies and the repository policy.
+infra/modules/media-engine/iam.tf:external	new: task execution role (ECR pull and the log group only); conversion role trusted only by the console role, Allow GetObject on store objects and PutObject on derived/ and media-results/, Deny GetObject on infected objects and any PutObject setting carlos-scan tags, 1 h sessions; the console role's customer-managed policy: AssumeRole on the conversion role, RunTask on this engine's task definitions in its cluster, Describe/Stop/List tasks in the cluster, DescribeTaskDefinition, PassRole of the execution role to ecs-tasks, ListBucket on the deployment bucket.
+infra/modules/media-engine/ecs.tf:external	new: Fargate-only cluster and four task definitions (deadline + codec containers, entryPoint /usr/local/bin/carlos-media, read-only root, user 65534, caps dropped, no task role, image by digest) created only once image_digest is set, with skip_destroy so a rollout keeps the revisions a running console uses.
+infra/modules/media-engine/reaper.tf:external	new: a Python 3.13 Lambda on a 1-minute EventBridge rule that stops this cluster's tasks older than reaper_max_age_minutes; its role can only list, describe and stop tasks in this cluster and log to its own group.
+infra/modules/media-engine/reaper/reaper.py:external	new Lambda handler: lists RUNNING tasks in CLUSTER, describes them in batches, stops those older than MAX_AGE_MINUTES; reads no other input; runs in AWS, not on a box.
+infra/modules/media-engine/reaper/reaper_test.py:external	new stdlib unittest with a stub ECS client; no AWS access.
+infra/modules/media-engine/outputs.tf:external	new: carlos_media_engine (JSON of the mediaaws Config, empty until a digest exists), repository URL, cluster ARN, conversion role ARN; the operator copies carlos_media_engine into CARLOS_MEDIA_ENGINE on the console.
+infra/modules/media-engine/variables.tf:external	new: operator inputs (name, regions, store prefix, deployment bucket, console role, image digest and metadata, VPC CIDR, logs, reaper age, task classes, drill object default null whose ARN pattern admits only an IAM user named carlos-media-drill-<16 hex>; the same-account refusal is main.tf's precondition).
+infra/modules/media-engine/versions.tf:external	new: OpenTofu, AWS provider and archive provider version constraints.
+infra/modules/media-engine/tests/media_engine.tftest.hcl:external	new OpenTofu tests (24 runs: 9 plan and 15 apply, all against mock_provider aws, so no AWS access): task definitions pass the gate's shape, endpoint, role, console, reaper and DNS policies exact, no default route, drill states, output parses. The archive provider is real and writes the reaper's ZIP to a local path during the test.
+#
+# Branch review round 1 (P1-B): no census unit changes and no new root read. make census-card lists no unit; only the
+# `.` envelope is re-pinned, because the envelope pins go.mod and go.sum. go.mod gains one requirement,
+# golang.org/x/crypto/x509roots/fallback v0.0.0-20260209214922-2f26647a795e (Mozilla's TLS roots, with no
+# dependencies of its own), and go.sum its two hashes. Only cmd/carlos-media imports it, the engine image's binary,
+# outside the root binary: go list -deps . for linux amd64 and arm64 names neither it nor any media package.
+#
+# Copy pass 5 (Luna, 2026-11-19): the descriptions of store_conversion and managed_fleets_inline_retired in
+# infra/modules/region-host/variables.tf now name the managed_fleet_bucket_prefix overlap, the inline-copy prerequisite
+# and the 6,144-character fit, which the module's validations already enforce. No type, default, validation or
+# resource changes; no root read is added. Only that unit's body and the region-host envelope are re-pinned.

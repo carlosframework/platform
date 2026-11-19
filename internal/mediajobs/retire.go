@@ -1,0 +1,146 @@
+package mediajobs
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+
+	"github.com/carlosframework/platform/internal/media"
+)
+
+// scopeWhere selects a scope's rows: the account's, and with an app named
+// only that app's.
+const scopeWhere = `account = ? AND (? = '' OR app = ?)`
+
+func (s Scope) args(extra ...any) []any {
+	return append(extra, s.Account, s.App, s.App)
+}
+
+// Retire retires the scope's rows for a teardown and stops their tasks;
+// pending is the scope's rows whose task is not yet confirmed stopped. The
+// caller holds the store walk lock and tears down only when pending is 0.
+//
+// It runs in two phases, so a teardown refused while tasks stop hides as
+// little as it can (plan 2 Task 7 fix round 1):
+//
+//  1. Every call: in one transaction each non-terminal row of the scope
+//     (queued or running) gets retired_at, and a queued one becomes failed
+//     retired, settled and uncharged. Then, outside it, every retired row
+//     of the scope with an ARN and a live task is stopped; it settles on a
+//     later Track. With a nil engine nothing is stopped and the count is
+//     still answered.
+//  2. Only when pending is 0, counted in the same transaction that marks
+//     them: the scope's terminal rows (done or failed) get retired_at too,
+//     immediately before the teardown. While pending is above 0 they are
+//     left as they are, so a refused teardown keeps its done jobs visible
+//     and repeatable. A teardown that then fails leaves them retired, the
+//     store keeping its incarnation: pre-flight F3's case.
+func (j *Jobs) Retire(ctx context.Context, s Scope, now time.Time) (pending int, err error) {
+	if s.Account == "" {
+		return 0, errors.New("mediajobs: retire needs an account")
+	}
+	ms := stamp(now)
+	err = j.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE media_jobs SET retired_at = ?, state = 'failed', error = ?,
+			settled = 1, charged_ms = 0, cleanup_due = 0, ended_at = ?
+			WHERE `+scopeWhere+` AND retired_at = 0 AND state = 'queued'`, s.args(ms, media.CodeRetired, ms)...); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE media_jobs SET retired_at = ?
+			WHERE `+scopeWhere+` AND retired_at = 0 AND state = 'running'`, s.args(ms)...)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	if j.d.Engine != nil {
+		live, err := queryJobs(ctx, j.db, `SELECT `+jobColumns+` FROM media_jobs
+			WHERE `+scopeWhere+` AND retired_at > 0 AND task_stopped = 0 AND task_arn != '' `+rowOrder, s.args()...)
+		if err != nil {
+			return 0, err
+		}
+		for _, r := range live {
+			if err := j.d.Engine.Stop(ctx, r.TaskARN, "media job retired"); err != nil {
+				j.logf("retire: stop %s of %s: %v", r.TaskARN, keyOf(r), err)
+			}
+		}
+	}
+	err = j.inTx(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM media_jobs WHERE `+scopeWhere+` AND task_stopped = 0`, s.args()...).Scan(&pending); err != nil {
+			return err
+		}
+		if pending > 0 {
+			return nil
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE media_jobs SET retired_at = ? WHERE `+scopeWhere+` AND retired_at = 0`, s.args(ms)...)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	return pending, nil
+}
+
+// Cleanup deletes the result objects, and the outputs of rows that did not
+// end done, of rows whose cleanup is due: cleanup_due in (0, now] and the
+// task confirmed stopped, settled rows included. A row whose deletes fail
+// keeps its cleanup_due for the next pass.
+func (j *Jobs) Cleanup(ctx context.Context, now time.Time) error {
+	if j.d.Grants == nil {
+		return nil
+	}
+	ms := now.UnixMilli()
+	rows, err := queryJobs(ctx, j.db, `SELECT `+jobColumns+` FROM media_jobs
+		WHERE cleanup_due > 0 AND cleanup_due <= ? AND task_stopped = 1 `+rowOrder, ms)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, r := range rows {
+		k := keyOf(r)
+		if r.Execution != "" {
+			if err := j.d.Grants.DeleteResult(ctx, r.Execution); err != nil {
+				j.logf("cleanup %s: result: %v", k, err)
+				continue
+			}
+			if r.State != stateDone {
+				prefix := media.OutputPrefix(r.Key, r.ETag, r.Preset, r.Execution)
+				var keys []string
+				for _, n := range media.OutputNames(r.Preset) {
+					keys = append(keys, prefix+n)
+				}
+				if err := j.d.Grants.DeleteOutputs(ctx, r.Bucket, keys); err != nil {
+					j.logf("cleanup %s: outputs: %v", k, err)
+					continue
+				}
+			}
+		}
+		errs = append(errs, j.inTx(ctx, func(tx *sql.Tx) error {
+			ok, err := guarded(ctx, tx, `UPDATE media_jobs SET cleanup_due = 0
+				WHERE `+keyWhere+` AND cleanup_due > 0 AND cleanup_due <= ? AND task_stopped = 1`, append(k.args(), ms)...)
+			if err == nil && !ok {
+				j.logf("cleanup %s: dropped", k)
+			}
+			return err
+		}))
+	}
+	return errors.Join(errs...)
+}
+
+// Prune deletes settled, stopped, cleaned rows that are retired or failed,
+// FailedRetention after they ended. done rows of a live store are kept.
+func (j *Jobs) Prune(ctx context.Context, now time.Time) error {
+	return j.inTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `DELETE FROM media_jobs
+			WHERE settled = 1 AND task_stopped = 1 AND cleanup_due = 0 AND (retired_at > 0 OR state = 'failed')
+			AND ended_at < ?`, now.Add(-media.FailedRetention).UnixMilli())
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			j.logf("pruned %d rows", n)
+		}
+		return nil
+	})
+}

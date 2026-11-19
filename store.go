@@ -46,7 +46,7 @@ import (
 	"github.com/carlosframework/platform/internal/objstore"
 )
 
-const storeUsage = `usage: carlos store <create|status|apply|approvals|approve|decline|grant|rotate|scan> [flags]
+var storeUsage = `usage: carlos store <create|status|apply|approvals|approve|decline|grant|rotate|scan|uploads> [flags]
 
 
   create --app <a> [--env-prefix <PREFIX>] [--environment <e>]
@@ -86,6 +86,7 @@ const storeUsage = `usage: carlos store <create|status|apply|approvals|approve|d
                           the sub-verbs. A clean result on a client-encrypted
                           store means nothing, and the CLI says so rather
                           than claiming coverage it cannot have.
+` + storeUploadsText("cli.uploads.store_usage") + `
 
   --account <sqid|name>   account the app belongs to (default: your only
                          account, or the configured/chosen one) —
@@ -124,6 +125,7 @@ func storeCommand() *clireg.Node {
 			raw("approve", op, runStoreApprove),
 			raw("decline", op, runStoreDecline),
 			storeScanCommand(),
+			storeUploadsCommand(),
 		},
 		Fallback: func(args, consumed []string) {
 			fmt.Fprint(os.Stderr, storeUsage)

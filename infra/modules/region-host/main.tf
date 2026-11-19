@@ -459,10 +459,16 @@ resource "aws_iam_role_policy" "host_costexplorer" {
 # bucket grants above are untouched. The deployment bucket's own box-evidence Deny
 # (deployment-buckets/main.tf, BoxRecordsAreNeverDeleted) covers control/
 # only and still wins over any Allow.
-resource "aws_iam_role_policy" "host_analytics_prune" {
+#
+# A customer-managed policy, because the console role's inline policies are
+# close to IAM's 10,240-character total (managed_fleets.tf counts them). An
+# apply that moves an existing role from the inline policy to this one can
+# leave a moment without the grant. A prune pass caught in it reports a missing
+# permission, falls back to current-key deletes of the same expired files, and
+# the next day's pass removes the versions left behind.
+resource "aws_iam_policy" "host_analytics_prune" {
   count = var.enable_analytics_version_prune ? 1 : 0
   name  = "${var.iam_name}-analytics-prune"
-  role  = aws_iam_role.host.id
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
@@ -481,6 +487,12 @@ resource "aws_iam_role_policy" "host_analytics_prune" {
       },
     ]
   })
+}
+
+resource "aws_iam_role_policy_attachment" "host_analytics_prune" {
+  count      = var.enable_analytics_version_prune ? 1 : 0
+  role       = aws_iam_role.host.name
+  policy_arn = aws_iam_policy.host_analytics_prune[0].arn
 }
 
 # The agent's memwatch duty (internal/host/memwatch.go) publishes
@@ -805,6 +817,14 @@ data "aws_caller_identity" "current" {}
 # at creation: IAM cannot change a policy's description in place, so a change
 # would replace a policy every existing user is bound to. An existing store
 # boundary keeps its text; one first created for managed fleets says so.
+#
+# store_conversion adds the two multipart actions objstore's inline policy
+# already asks for, so an app's server can list and abandon a browser upload.
+# With the switch off the document renders exactly as it did before. Neither
+# action reaches the termination proofs in the data bucket, even under a
+# prefix that matches that bucket: a store user's inline policy names its one
+# bucket, and both actions act only on an upload in progress, never on a
+# finished object.
 locals {
   store_boundary_statements = [
     {
@@ -813,8 +833,11 @@ locals {
       Resource = "arn:aws:s3:::${var.store_bucket_prefix}*"
     },
     {
-      Effect   = "Allow"
-      Action   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+      Effect = "Allow"
+      Action = concat(
+        ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+        var.store_conversion ? ["s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"] : [],
+      )
       Resource = "arn:aws:s3:::${var.store_bucket_prefix}*/*"
     },
   ]
@@ -979,6 +1002,112 @@ resource "aws_iam_role_policy" "host_store_scan" {
       error_message = "store_scanning needs store_bucket_prefix: with no prefix there are no object stores on this deployment to scan, and the grant would name every bucket in the account."
     }
   }
+}
+
+# ---- media conversion and browser uploads (opt-in) --------------------------
+#
+# Exactly the calls internal/mediaaws's bucket settings adapter makes, by the
+# action IAM authorises each one with:
+#
+#   GetBucketPolicy                  s3:GetBucketPolicy
+#   GetBucketEncryption              s3:GetEncryptionConfiguration
+#   GetBucketVersioning              s3:GetBucketVersioning
+#   GetBucketCors                    s3:GetBucketCORS
+#   PutBucketCors, DeleteBucketCors  s3:PutBucketCORS
+#   GetBucketLifecycleConfiguration  s3:GetLifecycleConfiguration
+#   PutBucketLifecycleConfiguration,
+#   DeleteBucketLifecycle            s3:PutLifecycleConfiguration
+#   GetBucketTagging                 s3:GetBucketTagging
+#   PutBucketTagging                 s3:PutBucketTagging
+#
+# HeadBucket (s3:ListBucket) and GetBucketLocation are already in host_store,
+# which exists whenever this policy can.
+#
+# A lifecycle write replaces the whole configuration, so this grant must never
+# match platform storage. No root can list every bucket a broad prefix such as
+# "carlos-" would match (other regions' data buckets, tofu state), so a broad
+# prefix is refused outright: the switch needs a dedicated one ending in
+# -store-, and none of the buckets this module knows may start with it.
+#
+# The Deny is defence in depth behind that refusal. Bucket-level writes only,
+# and nothing on this role sets these on those buckets. An empty ARN is left
+# out, and with no bucket to name the statement is too: IAM refuses an empty
+# Resource.
+#
+# A customer-managed policy, because the console role's inline policies are
+# close to IAM's 10,240-character total (managed_fleets.tf counts them).
+locals {
+  store_conversion_denied_buckets = compact([var.deployment_bucket_arn, var.data_bucket_arn])
+}
+
+resource "aws_iam_policy" "host_store_conversion" {
+  count = var.store_conversion ? 1 : 0
+  name  = "${var.iam_name}-store-conversion"
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = concat(
+      [
+        {
+          Effect = "Allow"
+          Action = [
+            "s3:GetBucketPolicy",
+            "s3:GetEncryptionConfiguration",
+            "s3:GetBucketVersioning",
+            "s3:GetBucketCORS",
+            "s3:PutBucketCORS",
+            "s3:GetLifecycleConfiguration",
+            "s3:PutLifecycleConfiguration",
+            "s3:GetBucketTagging",
+            "s3:PutBucketTagging",
+          ]
+          Resource = "arn:aws:s3:::${var.store_bucket_prefix}*"
+        },
+      ],
+      length(local.store_conversion_denied_buckets) == 0 ? [] : [
+        {
+          Effect   = "Deny"
+          Action   = ["s3:PutBucketCORS", "s3:PutLifecycleConfiguration", "s3:PutBucketTagging"]
+          Resource = local.store_conversion_denied_buckets
+        },
+      ],
+    )
+  })
+  lifecycle {
+    precondition {
+      condition     = var.store_bucket_prefix != ""
+      error_message = "store_conversion needs store_bucket_prefix: with no prefix there are no object stores on this deployment to convert, and the grant would name every bucket in the account."
+    }
+    precondition {
+      condition     = var.store_bucket_prefix == "" || can(regex("^[a-z0-9][a-z0-9-]*-store-$", var.store_bucket_prefix))
+      error_message = "store_conversion needs a dedicated store_bucket_prefix: lower-case letters, digits and hyphens, ending in -store-, such as carlos-store-. A broader prefix such as carlos- can match the platform's own buckets, and this grant can replace the CORS, lifecycle and tag settings of every bucket it matches."
+    }
+    precondition {
+      condition = var.store_bucket_prefix == "" || !anytrue([
+        for arn in concat(local.store_conversion_denied_buckets, var.sibling_staging_arns) :
+        startswith(replace(arn, "/^arn:[^:]*:s3:::/", ""), var.store_bucket_prefix)
+      ])
+      error_message = "store_conversion refuses a store_bucket_prefix that matches the deployment, data or sibling staging buckets, because this grant can replace the CORS, lifecycle and tag settings of every bucket it matches. Choose a prefix none of those bucket names start with."
+    }
+    # Whatever managed_fleets_enabled says: switching the fleet grant off
+    # leaves the fleet buckets it made.
+    precondition {
+      condition = var.store_bucket_prefix == "" || var.managed_fleet_bucket_prefix == "" || !(
+        startswith(var.store_bucket_prefix, var.managed_fleet_bucket_prefix) ||
+        startswith(var.managed_fleet_bucket_prefix, var.store_bucket_prefix)
+      )
+      error_message = "store_conversion refuses a store_bucket_prefix that overlaps managed_fleet_bucket_prefix, even with managed fleets off, because fleet buckets outlive the switch and this grant can replace the CORS, lifecycle and tag settings of every bucket it matches. Choose prefixes where neither starts with the other."
+    }
+    precondition {
+      condition     = !var.managed_fleets_enabled || var.managed_fleets_inline_retired
+      error_message = "store_conversion with managed fleets on needs managed_fleets_inline_retired = true, so the inline copy of the managed fleet grant stops taking up the console role's limited inline policy space. Apply once with it false to attach the managed copy, then set it true and apply again."
+    }
+  }
+}
+
+resource "aws_iam_role_policy_attachment" "host_store_conversion" {
+  count      = var.store_conversion ? 1 : 0
+  role       = aws_iam_role.host.name
+  policy_arn = aws_iam_policy.host_store_conversion[0].arn
 }
 
 # --- Termination evidence (region HA spec 1 §5.9) ---------------------------

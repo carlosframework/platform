@@ -1,0 +1,47 @@
+{
+    "programs": [],
+    "stream_groups": [],
+    "streams": [
+        {
+            "index": 0,
+            "codec_name": "hevc",
+            "codec_type": "video",
+            "width": 3840,
+            "height": 2160,
+            "r_frame_rate": "60/1",
+            "avg_frame_rate": "60/1",
+            "color_transfer": "arib-std-b67",
+            "duration": "8.000000",
+            "disposition": {
+                "attached_pic": 0
+            },
+            "tags": {},
+            "side_data_list": [
+                {
+                    "side_data_type": "DOVI configuration record",
+                    "dv_profile": 8
+                },
+                {
+                    "side_data_type": "Display Matrix",
+                    "rotation": -90
+                }
+            ]
+        },
+        {
+            "index": 1,
+            "codec_name": "aac",
+            "codec_type": "audio",
+            "r_frame_rate": "0/0",
+            "avg_frame_rate": "0/0",
+            "channels": 2,
+            "duration": "7.989000",
+            "disposition": {
+                "attached_pic": 0
+            },
+            "tags": {}
+        }
+    ],
+    "format": {
+        "duration": "8.000000"
+    }
+}

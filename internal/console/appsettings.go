@@ -1626,6 +1626,21 @@ func (s *Server) handleStoreDestroy(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFreshAuth(w, r, addr, raw) {
 		return
 	}
+	// The store's media jobs are retired first, under the walk lock taken
+	// above and after every refusal a person can answer, so a mistyped word
+	// retires nothing; while one of their tasks can still write, the store
+	// stands (media conversion spec §5.3, I7). Outside claimAppMutation's
+	// closure (pre-flight F24): no transaction is open, and the engine
+	// stops are network calls.
+	if refusal, err := s.mediaStoreRetire(ctx, acct.Sqid, app, env); err != nil {
+		log.Printf("console: store destroy %s/%s%s: retire media jobs: %v", acct.Sqid, app, storeEnvSuffix(env), err)
+		fail("Could not destroy “" + app + "”'s object store — it is still there; try again once the " +
+			"backend is reachable.")
+		return
+	} else if refusal != "" {
+		fail(refusal)
+		return
+	}
 	// R3 (review follow-up): this door tears down ONLY the object store.
 	// It used to also tear down the app's email estate — the SES identity,
 	// the IAM principal, delivered credentials, published DNS and,

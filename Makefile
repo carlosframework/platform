@@ -7,7 +7,7 @@ LDFLAGS := -s -w -X github.com/carlosframework/platform/internal/version.Build=$
 GOOS ?=
 GOARCH ?=
 
-.PHONY: test build build-console fmt staticcheck govulncheck gitleaks race census-card census-propose code-health code-health-record console-mockup-kit parity-doc
+.PHONY: test build build-console fmt staticcheck govulncheck gitleaks race census-card census-propose code-health code-health-record console-mockup-kit parity-doc media-image media-image-binary media-image-lock
 
 # The build gate: vet, format, tests. `.amadan/ci.d/10-gate` runs this same
 # target, so what CI checks and what you check are one definition.
@@ -28,6 +28,31 @@ build:
 build-console:
 	@test -n "$(COMMIT)" || { echo "build-console: git can't say which commit this is, so the console couldn't name it. Build from a git checkout." >&2; exit 1; }
 	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) go build -trimpath -ldflags "$(LDFLAGS)" -o console ./cmd/console
+
+# The media engine's arm64 image (deploy/media-image/README.md). The image's
+# time is the commit's and its build id is cut from the full commit hash, so
+# a commit builds the same image on any machine, whatever core.abbrev says.
+# Go is the release pin; mediaimage refuses any other.
+MEDIA_IMAGE_LOCK := deploy/media-image/debs.lock
+MEDIA_IMAGE_KEYRING := deploy/media-image/debian-archive-keyring.gpg
+MEDIA_IMAGE_BINARY ?= dist/carlos-media
+MEDIA_IMAGE_GO = $(shell sed -n 's/^GOTOOLCHAIN=\(go[0-9.]*\).*/\1/p' .amadan/go-toolchain.sh)
+MEDIA_IMAGE_LDFLAGS = -s -w -X github.com/carlosframework/platform/internal/version.Build=$(shell git rev-parse HEAD | cut -c1-12) -X github.com/carlosframework/platform/internal/version.Commit=$(shell git rev-parse HEAD)
+MEDIA_IMAGE_CACHE ?= dist/media-image-cache
+MEDIA_IMAGE_CREATED ?= $(shell TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ)
+MEDIA_IMAGE_SNAPSHOT ?= $(shell date -u +%Y%m%dT000000Z)
+MEDIA_IMAGE_BASE ?= $(shell sed -n 's/^\# base //p' $(MEDIA_IMAGE_LOCK))
+
+media-image-binary:
+	GOTOOLCHAIN=$(MEDIA_IMAGE_GO) CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags "$(MEDIA_IMAGE_LDFLAGS)" -o $(MEDIA_IMAGE_BINARY) ./cmd/carlos-media
+
+media-image: media-image-binary
+	GOTOOLCHAIN=$(MEDIA_IMAGE_GO) GOOS= GOARCH= go run ./cmd/mediaimage build --lock $(MEDIA_IMAGE_LOCK) --binary $(MEDIA_IMAGE_BINARY) --created $(MEDIA_IMAGE_CREATED) --cache $(MEDIA_IMAGE_CACHE) --out dist/media-image
+
+# Pins the newest packages at today's snapshot, on the base the lock already
+# names. MEDIA_IMAGE_BASE=docker.io/library/debian@sha256:... moves the base.
+media-image-lock:
+	GOTOOLCHAIN=$(MEDIA_IMAGE_GO) GOOS= GOARCH= go run ./cmd/mediaimage lock --snapshot $(MEDIA_IMAGE_SNAPSHOT) --base $(MEDIA_IMAGE_BASE) --keyring $(MEDIA_IMAGE_KEYRING) --cache $(MEDIA_IMAGE_CACHE) --out $(MEDIA_IMAGE_LOCK)
 
 fmt:
 	gofmt -w .

@@ -1138,7 +1138,7 @@ func TestEveryAppDeleteRespectsLinked(t *testing.T) {
 		real := linkRegistryOf(t, fx)
 		spy := &revokeSpy{consoleRegistry: real, st: fx.st, acct: id}
 		fx.srv.linkRegistry = func() (consoleRegistry, error) { return spy, nil }
-		if _, err := materializeAccounts(context.Background(), fx.rel, fx.st, fx.srv.unlinkAccountLinks); err != nil {
+		if _, err := materializeAccounts(context.Background(), fx.rel, fx.st, fx.srv.unlinkAccountLinks, fx.srv.media); err != nil {
 			t.Fatal(err)
 		}
 		if len(spy.accountLive) != 1 || !spy.accountLive[0] {

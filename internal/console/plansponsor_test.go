@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -131,6 +132,10 @@ func TestSponsorUnlimitedOverflowsNothing(t *testing.T) {
 		}
 		if p.Limits.RateBurst == 0 {
 			want.RateBurst = got.RateBurst
+		}
+		// So does media minutes at zero, no limit (generousRate).
+		if p.Limits.MediaMinutesMonth == 0 {
+			want.MediaMinutesMonth = 0
 		}
 		if got != want {
 			t.Errorf("%s: effective %+v, want %+v", name, got, want)
@@ -378,6 +383,15 @@ func TestBillingShowsTheSponsorshipAsUnlimited(t *testing.T) {
 	want := []string{"Unlimited apps and instances", "Unlimited disk per app", "Unlimited PDFs a month", "Custom domains"}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("includes = %q, want %q", got, want)
+	}
+	// A plan with a media limit (Free's 30) shows the sponsorship's as
+	// Unlimited; one with none (the example catalog) has nothing to show.
+	ml, err := mediaSponsorCatalog(t, sponsorCutoffAt).Effective("free", nil, &sponsored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inc := planIncludes(ml, 0); !slices.ContainsFunc(inc, func(i billingInclude) bool { return i.Text == "Unlimited media minutes a month" }) {
+		t.Fatalf("media includes = %+v", inc)
 	}
 	if u := useOfLimit(map[capID]int64{capRunningThings: 4}, capRunningThings, int64(l.RunningThings)); u == nil || u.Text != "You use 4" {
 		t.Fatalf("use = %+v", u)

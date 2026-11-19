@@ -544,6 +544,96 @@ if ! grep -q '^--- PASS: TestDBForwardMinio (' "$out4"; then
 	exit 1
 fi
 
+# The media transfers (media conversion plan 3, Task 9): the handler's own
+# download and upload on presigned URLs rebuilt from the compact payload,
+# with temporary credentials from this server's STS, because a presigned
+# transfer must carry a session token. The user may do anything in the two
+# buckets; each session the test assumes is narrowed by its session policy.
+# media-transfers-absent is never created: MinIO authorises a delete before
+# it looks for the bucket, so the user is allowed that one delete and the
+# test can see NoSuchBucket rather than a denial.
+"$mc" --quiet mb local/media-transfers local/media-transfer-results
+cat >"$rundir/media-transfers.json" <<'EOF'
+{"Version": "2012-10-17", "Statement": [
+  {"Effect": "Allow", "Action": ["s3:*"], "Resource": [
+    "arn:aws:s3:::media-transfers", "arn:aws:s3:::media-transfers/*",
+    "arn:aws:s3:::media-transfer-results", "arn:aws:s3:::media-transfer-results/*"
+  ]},
+  {"Effect": "Allow", "Action": ["s3:DeleteObject"], "Resource": ["arn:aws:s3:::media-transfers-absent/*"]}
+]}
+EOF
+"$mc" --quiet admin policy create local media-transfers "$rundir/media-transfers.json"
+"$mc" --quiet admin user add local mediatransfers mediatransferssecret1
+"$mc" --quiet admin policy attach local media-transfers --user mediatransfers
+
+out_media=$rundir/test-media-transfers.log
+set +e
+CARLOS_MINIO_TEST=1 \
+	MINIO_ENDPOINT="http://127.0.0.1:$port" \
+	MEDIA_MINIO_KEY=mediatransfers \
+	MEDIA_MINIO_SECRET=mediatransferssecret1 \
+	MEDIA_MINIO_BUCKET=media-transfers \
+	MEDIA_MINIO_RESULTS=media-transfer-results \
+	MEDIA_MINIO_ABSENT_BUCKET=media-transfers-absent \
+	go test ./internal/mediaaws/ -run 'TestMediaTransfersMinio' -count=1 -v >"$out_media" 2>&1
+test_status=$?
+set -e
+cat "$out_media"
+if [ "$test_status" -ne 0 ]; then
+	exit "$test_status"
+fi
+if ! grep -q '^--- PASS: TestMediaTransfersMinio (' "$out_media"; then
+	echo >&2
+	echo "the media transfers test did not PASS: it was skipped, filtered out, or renamed." >&2
+	echo "It skips unless CARLOS_MINIO_TEST=1. Check the env block above and that" >&2
+	echo "TestMediaTransfersMinio still exists in internal/mediaaws." >&2
+	exit 1
+fi
+
+# A whole media job on the local runner (media conversion plan 3, Task 13):
+# mediajobs with internal/medialocal as its engine, the real carlos-media
+# (built by the test, on a fake ffmpeg) as the codec, and mediaaws's grants
+# on temporary credentials from this server's STS, as above. The user gets
+# what the console and the narrowed sessions need and no more: list, read,
+# write and delete objects in its own store and results buckets.
+"$mc" --quiet mb local/media-local-store local/media-local-results
+cat >"$rundir/media-local.json" <<'EOF'
+{"Version": "2012-10-17", "Statement": [
+  {"Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": [
+    "arn:aws:s3:::media-local-store", "arn:aws:s3:::media-local-results"
+  ]},
+  {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], "Resource": [
+    "arn:aws:s3:::media-local-store/*", "arn:aws:s3:::media-local-results/*"
+  ]}
+]}
+EOF
+"$mc" --quiet admin policy create local media-local "$rundir/media-local.json"
+"$mc" --quiet admin user add local medialocal medialocalsecret1
+"$mc" --quiet admin policy attach local media-local --user medialocal
+
+out_local=$rundir/test-media-local.log
+set +e
+CARLOS_MINIO_TEST=1 \
+	MINIO_ENDPOINT="http://127.0.0.1:$port" \
+	MEDIA_LOCAL_KEY=medialocal \
+	MEDIA_LOCAL_SECRET=medialocalsecret1 \
+	MEDIA_LOCAL_BUCKET=media-local-store \
+	MEDIA_LOCAL_RESULTS=media-local-results \
+	go test ./internal/medialocal/ -run 'TestLocalEndToEndMinio' -count=1 -v >"$out_local" 2>&1
+test_status=$?
+set -e
+cat "$out_local"
+if [ "$test_status" -ne 0 ]; then
+	exit "$test_status"
+fi
+if ! grep -q '^--- PASS: TestLocalEndToEndMinio (' "$out_local"; then
+	echo >&2
+	echo "the local runner's MinIO test did not PASS: it was skipped, filtered out, or renamed." >&2
+	echo "It skips unless CARLOS_MINIO_TEST=1. Check the env block above and that" >&2
+	echo "TestLocalEndToEndMinio still exists in internal/medialocal." >&2
+	exit 1
+fi
+
 # The planned handover witnesses (region HA §25.10, held-requests Task 8):
 # two real activators and three real edges in one process, the HA lease,
 # litestream replication and the files store against this MinIO, as the

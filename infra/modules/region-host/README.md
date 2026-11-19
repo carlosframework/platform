@@ -106,6 +106,25 @@ looks exactly like a deploy that did nothing.
 
 `store_scanning = true` lets this host's role read and tag objects under `store_bucket_prefix` (`s3:GetObject`, `s3:GetObjectTagging` and `s3:PutObjectTagging`), which is what the console's virus scanner needs. It is off by default, so a deployment that has not switched scanning on plans no change and its console still never reads tenant data. Set it on the console's box only, and only on a deployment that runs a [scanner-host](../scanner-host/README.md). It requires `store_bucket_prefix`.
 
+## Media conversion and browser uploads
+
+`store_conversion = true` lets this host’s role check the buckets under `store_bucket_prefix` before media conversion uses them, and set them up for browser uploads. The role can read each bucket’s policy, encryption and versioning, and read and change its CORS rules, lifecycle rules and tags. Store users can also list the parts of their multipart uploads and abort those uploads. It is off by default, so a deployment that has not switched it on plans no change. Set it on the console’s box only, along with `CARLOS_STORE_CONVERSION=1` on the console.
+
+The switch needs a `store_bucket_prefix` used only for stores: lower-case letters, digits and hyphens, ending in `-store-`, such as `carlos-store-`. The plan fails on a broader prefix such as `carlos-`, because this grant can replace the settings of every bucket the prefix matches. It also fails if the name of the deployment bucket, the data bucket or a sibling staging bucket starts with the prefix, or if the prefix and `managed_fleet_bucket_prefix` overlap. That last check applies even with managed fleets off, because fleet buckets stay after the switch is turned off. With managed fleets on, the switch also needs `managed_fleets_inline_retired = true` (see below).
+
+The grant is a customer-managed policy attached to the role, so it does not count toward IAM’s 10,240-character limit on the role’s inline policies.
+
+## Moving the managed fleet grant
+
+The managed fleet grant is a customer-managed policy attached to the console’s role, so it does not count toward IAM’s 10,240-character limit on the role’s inline policies. A role set up by an earlier release holds it as an inline policy. To move it without a moment where the role lacks the grant, apply twice:
+
+1. Upgrade and apply with `managed_fleets_inline_retired` left at `false`. If the grant fits IAM’s 6,144-character customer-managed policy limit, the role keeps its inline copy and gains the managed one. If it does not fit, the module keeps the inline copy and refuses step 2 until the grant fits.
+2. Set `managed_fleets_inline_retired = true` and apply again. The inline copy goes.
+
+`store_conversion` with managed fleets on is refused until step 2. `managed_fleets_inline_retired` is temporary, and goes once every root has set it.
+
+A customer-managed policy holds at most 6,144 characters, which is about two managed regions. With more, the module keeps the inline copy only, as before this change, and refuses `managed_fleets_inline_retired = true` (and so `store_conversion` with managed fleets on) until the grant fits. The plan also fails if this module’s inline policies on the role pass 10,240 characters. It cannot see inline policies your root adds to the same role, so if you add any, check the role’s total yourself.
+
 ## Checking it worked
 
 ```sh

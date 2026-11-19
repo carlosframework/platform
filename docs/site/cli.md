@@ -2197,6 +2197,16 @@ receives the same 404 as everyone else. `approvals`, `approve` and `decline`
 require both the fleet-operator role and that allowlist entry, but the operator
 does not need membership in the account being reviewed.
 
+#### carlos store uploads
+
+```sh
+carlos store uploads enable --app shop
+carlos store uploads status --app shop
+carlos store uploads disable --app shop
+```
+
+Lets browsers on the origins you name upload large files in parts straight to the app's store. With no --origin, it uses and prints the app's hostnames today. disable removes the rules again.
+
 #### carlos store scan
 
 Virus scanning over the objects in an app's store. **Off by default and
@@ -2316,6 +2326,26 @@ carlos store scan rotate-webhook-key --app hello
 ```
 
 This changes only `hello`. A scan grant can also deliver a callback secret. Delivering changed config restarts affected apps.
+
+### carlos media
+
+Convert an object from a terminal and follow the job. Apps call the same API with a Service token. See the Media conversion page.
+
+#### carlos media convert
+
+```sh
+carlos media convert uploads/a1b2.mov --app shop --wait
+```
+
+Starts converting one object, or shows the existing job when that object was already sent with the same preset and class. With --wait it follows the job until it is done or failed.
+
+#### carlos media status
+
+```sh
+carlos media status 5e0b7a9c1d3f5b7d9e1a3c5e7f9b1d03 --app shop
+```
+
+Shows a conversion's state, its output files once it is done, and why it failed if it did.
 
 ### carlos relay
 
@@ -3408,6 +3438,14 @@ carlos system pdf status
 ```
 
 System operators (`CARLOS_SYSTEM_OPERATORS`) and store operators (`CARLOS_STORE_OPERATORS`) can run this read-only command.
+
+#### carlos system media status
+
+```sh
+carlos system media status
+```
+
+System operators (`CARLOS_SYSTEM_OPERATORS`) and store operators (`CARLOS_STORE_OPERATORS`) can run this read-only command. It shows whether the conversion engine is set up, how old its image is, whether each kind of job passes the engine's safety checks, and the queue.
 
 #### Deployment-wide object scanning
 

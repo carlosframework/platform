@@ -26,7 +26,8 @@ import (
 func demoTestServer(t *testing.T) *Server {
 	t.Helper()
 	st, _ := demoTestStore(t)
-	s := &Server{store: st, cfg: demoTestDeploymentConfig(t), mux: http.NewServeMux()}
+	s := &Server{store: st, cfg: demoTestDeploymentConfig(t), mux: http.NewServeMux(), storeWalks: newStoreWalkLocks()}
+	s.media = s.newMediaJobs() // the demo purges retire media jobs (mediaPurgeRetire)
 	demoTestWorker(t, s)
 	s.registerDecls(func(d routeDecl) bool { return d.Gate == gateDemo })
 	return s

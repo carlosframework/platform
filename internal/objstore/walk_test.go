@@ -1579,3 +1579,53 @@ func TestGrantRefusesRetryAgainstAnotherProvision(t *testing.T) {
 		t.Fatalf("the competing grant was clobbered: %+v, %v", stored.Provisioned, err)
 	}
 }
+
+// ConvergePolicyIn is the grant walk's policy step alone: the user's policy
+// is rewritten from the record, and no key, no delivered variable and no
+// byte of the record moves, even where the full walk would repair (here: a
+// delivered variable is missing, so Grant would reap and mint).
+func TestConvergePolicyInWritesThePolicyOnly(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	_, pub := testSealKeypair(t)
+	p := NewMemProvisioner("eu-west-1")
+	if _, err := ConvergePolicyIn(ctx, s, p, "bab", "titogo", ""); !errors.Is(err, ErrNotProvisioned) {
+		t.Fatalf("no store: %v, want ErrNotProvisioned", err)
+	}
+	rotateFixture(t, s, pub, p)
+	if _, err := appconfig.Apply(ctx, s, "bab", "titogo", nil, []string{"TITO_S3_BUCKET"}); err != nil {
+		t.Fatal(err)
+	}
+	user := UserName("bab", "titogo")
+	u := p.Users[user]
+	u.Policy = "stale"
+	p.Users[user] = u
+	keys := len(p.Users[user].Keys)
+	before, etag, _ := s.Get(ctx, Key("bab", "titogo"))
+	cfgBefore, cfgEtag, _ := s.Get(ctx, appconfig.Key("bab", "titogo"))
+
+	if _, err := ConvergePolicyIn(ctx, s, p, "bab", "titogo", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.PolicyFor(user); !strings.Contains(got, "s3:AbortMultipartUpload") {
+		t.Fatalf("policy = %q", got)
+	}
+	if len(p.Users[user].Keys) != keys {
+		t.Fatalf("keys %d -> %d", keys, len(p.Users[user].Keys))
+	}
+	after, etag2, _ := s.Get(ctx, Key("bab", "titogo"))
+	cfgAfter, cfgEtag2, _ := s.Get(ctx, appconfig.Key("bab", "titogo"))
+	if string(before) != string(after) || etag != etag2 || string(cfgBefore) != string(cfgAfter) || cfgEtag != cfgEtag2 {
+		t.Fatal("convergence wrote the record or the config")
+	}
+	// The write deny and the enforcement deny follow the record, as in the walk.
+	if _, err := SetWritesDenied(ctx, s, "bab", "titogo", "", &WritesDenied{Reason: "plan storage", At: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ConvergePolicyIn(ctx, s, p, "bab", "titogo", ""); err != nil {
+		t.Fatal(err)
+	}
+	if writeDenyOf(t, p.PolicyFor(user)) == nil {
+		t.Fatalf("write deny not converged:\n%s", p.PolicyFor(user))
+	}
+}

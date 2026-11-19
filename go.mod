@@ -11,6 +11,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/cloudwatch v1.68.0
 	github.com/aws/aws-sdk-go-v2/service/costexplorer v1.67.5
 	github.com/aws/aws-sdk-go-v2/service/ec2 v1.324.0
+	github.com/aws/aws-sdk-go-v2/service/ecs v1.91.0
 	github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2 v1.59.0
 	github.com/aws/aws-sdk-go-v2/service/iam v1.58.2
 	github.com/aws/aws-sdk-go-v2/service/resourcegroupstaggingapi v1.37.0
@@ -28,6 +29,7 @@ require (
 	github.com/pion/turn/v4 v4.1.4
 	github.com/superfly/ltx v0.5.1
 	golang.org/x/crypto v0.58.0
+	golang.org/x/crypto/x509roots/fallback v0.0.0-20260209214922-2f26647a795e
 	golang.org/x/net v0.62.0
 	golang.org/x/sys v0.49.0
 	modernc.org/sqlite v1.55.0

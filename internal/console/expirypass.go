@@ -243,13 +243,30 @@ func (s *Server) purgeOne(ctx context.Context, r AppRow, now time.Time, ev evide
 		s.audit(acct, r.App, expiryActor, "purge-refused", "did not delete "+r.App+": it has email set up. Delete it from the Trash page")
 		return
 	}
-	s.noteRecordDeletion(r.Sqid, r.App, time.Now()) // the canary-retire guard's evidence, first
-	if lifetimesUnit(ctx) {
-		// Every lifetime of the app retired first, under the lock this
-		// pass holds (lifetimes_purge.go).
-		err = s.purgeAppWithLifetimes(ctx, r.Sqid, r.App, time.Unix(life.PurgeFor, 0), now)
-	} else {
-		err = release.PurgeAppIfTrashedAt(ctx, s.cfg.Releases, s.cfg.ReleasePub, r.Sqid, r.App, time.Unix(life.PurgeFor, 0), now)
+	// The purge's own guards first, at the marker clock this decision was
+	// made about: a purge they refuse (store estate, a production flag, a
+	// restore since) retires no media job. Then the app's media jobs,
+	// before any purge step: while a task is still stopping this pass
+	// leaves the app and a later one purges it (media conversion spec
+	// §5.3). Both purges below run the guards again.
+	err = release.PurgeAppGuards(ctx, s.cfg.Releases, s.cfg.ReleasePub, r.Sqid, r.App, time.Unix(life.PurgeFor, 0), now)
+	if err == nil {
+		if refusal, err := s.mediaPurgeRetire(ctx, r.Sqid, r.App); err != nil {
+			log.Printf("console: expiry pass: retire the media jobs of %s/%s: %v; not purging", r.Sqid, r.App, err)
+			jobFailed(ctx, fmt.Errorf("expiry pass: retire the media jobs of %s/%s: %w", r.Sqid, r.App, err))
+			return
+		} else if refusal != "" {
+			log.Printf("console: expiry pass: %s/%s: %s Not purging it this pass.", r.Sqid, r.App, refusal)
+			return
+		}
+		s.noteRecordDeletion(r.Sqid, r.App, time.Now()) // the canary-retire guard's evidence, first
+		if lifetimesUnit(ctx) {
+			// Every lifetime of the app retired first, under the lock this
+			// pass holds (lifetimes_purge.go).
+			err = s.purgeAppWithLifetimes(ctx, r.Sqid, r.App, time.Unix(life.PurgeFor, 0), now)
+		} else {
+			err = release.PurgeAppIfTrashedAt(ctx, s.cfg.Releases, s.cfg.ReleasePub, r.Sqid, r.App, time.Unix(life.PurgeFor, 0), now)
+		}
 	}
 	switch {
 	case err == nil:

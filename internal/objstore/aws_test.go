@@ -555,12 +555,15 @@ func assertStorePolicyDocument(t *testing.T, doc, bucketARN string) {
 	// own object. s3:PutObjectTagging is deliberately absent and must stay
 	// absent — but absence alone was never the whole property, and believing
 	// it was left the x-amz-tagging upload route open. storePolicyJSON's
-	// comment has the story; the Denys are what actually close it.
+	// comment has the story; the Denys are what actually close it. The two
+	// multipart actions (media conversion spec §5.6) let an app list and
+	// abandon a browser's multipart upload; neither writes data or tags.
 	wantActions := map[string]bool{
 		"s3:GetObject": true, "s3:PutObject": true, "s3:DeleteObject": true,
-		"s3:GetObjectTagging": true,
+		"s3:GetObjectTagging":     true,
+		"s3:AbortMultipartUpload": true, "s3:ListMultipartUploadParts": true,
 	}
-	if objects.Effect != "Allow" || len(objects.Action) != 4 || objects.Resource != bucketARN+"/*" {
+	if objects.Effect != "Allow" || len(objects.Action) != len(wantActions) || objects.Resource != bucketARN+"/*" {
 		t.Fatalf("object statement = %+v", objects)
 	}
 	for _, a := range objects.Action {
@@ -639,5 +642,80 @@ func TestEnsureUserOmitsAnEmptyBoundary(t *testing.T) {
 	}
 	if sent {
 		t.Fatal("PermissionsBoundary was set from an empty boundary; want the field omitted")
+	}
+}
+
+// TestStorePolicyGrantsMultipartCleanup: browser uploads (media conversion
+// spec §5.6) need an app's server to list an upload's parts and abandon an
+// upload, so every store's object Allow carries both actions, on the
+// bucket's objects only. Nothing else moves: the bucket Allow, the two
+// anti-forgery Denys, the enforcement Deny and the write deny are exactly
+// what they were.
+func TestStorePolicyGrantsMultipartCleanup(t *testing.T) {
+	const arn = "arn:aws:s3:::b"
+	for _, tc := range []struct {
+		deny       *DenyTag
+		denyWrites bool
+	}{{nil, false}, {&DenyTag{Key: TagVerdict, Value: string(VerdictInfected)}, false}, {nil, true},
+		{&DenyTag{Key: TagVerdict, Value: string(VerdictInfected)}, true}} {
+		doc := storePolicyJSON(arn, tc.deny, tc.denyWrites)
+		var parsed policyDocument
+		if err := json.Unmarshal([]byte(doc), &parsed); err != nil {
+			t.Fatalf("not valid JSON: %v\n%s", err, doc)
+		}
+		var objectAllow []string
+		for _, st := range parsed.Statement {
+			for _, a := range st.Action {
+				if a != "s3:AbortMultipartUpload" && a != "s3:ListMultipartUploadParts" {
+					continue
+				}
+				if st.Effect != "Allow" || st.Resource != arn+"/*" {
+					t.Fatalf("%s granted outside the object Allow: %+v\n%s", a, st, doc)
+				}
+			}
+			if st.Effect == "Allow" && st.Resource == arn+"/*" {
+				objectAllow = st.Action
+			}
+		}
+		want := []string{"s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:GetObjectTagging",
+			"s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"}
+		if len(objectAllow) != len(want) {
+			t.Fatalf("object Allow = %v, want %v", objectAllow, want)
+		}
+		for i := range want {
+			if objectAllow[i] != want[i] {
+				t.Fatalf("object Allow = %v, want %v", objectAllow, want)
+			}
+		}
+		if got := parsed.Statement[0]; got.Effect != "Allow" || got.Resource != arn || len(got.Action) != 1 || got.Action[0] != "s3:ListBucket" {
+			t.Fatalf("bucket Allow changed: %+v", got)
+		}
+		// The Denys are unchanged: the same statements, byte for byte, as a
+		// policy built without the two actions would hold.
+		var denys []policyStatement
+		for _, st := range parsed.Statement {
+			if st.Effect == "Deny" {
+				denys = append(denys, st)
+			}
+		}
+		wantDenys := 2
+		if tc.deny != nil {
+			wantDenys++
+		}
+		if tc.denyWrites {
+			wantDenys++
+		}
+		if len(denys) != wantDenys || len(parsed.Statement) != 2+wantDenys {
+			t.Fatalf("statements changed: %d Denys of %d statements\n%s", len(denys), len(parsed.Statement), doc)
+		}
+		got, _ := json.Marshal(denys[:2])
+		if string(got) != `[{"Effect":"Deny","Action":["s3:PutObjectTagging","s3:DeleteObjectTagging","s3:PutObjectVersionTagging","s3:DeleteObjectVersionTagging"],"Resource":"arn:aws:s3:::b/*"},`+
+			`{"Effect":"Deny","Action":["s3:PutObject"],"Resource":"arn:aws:s3:::b/*","Condition":{"ForAnyValue:StringEquals":{"s3:RequestObjectTagKeys":["carlos-scan","carlos-scan-version","carlos-scan-at"]}}}]` {
+			t.Fatalf("anti-forgery Denys changed:\n%s", got)
+		}
+		assertNoPutObjectTagging(t, doc)
+		if tc.denyWrites && writeDenyOf(t, doc) == nil {
+			t.Fatalf("write deny lost:\n%s", doc)
+		}
 	}
 }

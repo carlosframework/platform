@@ -328,6 +328,13 @@ func (s *Server) retireDemoLocked(ctx context.Context, d DemoRow, now time.Time,
 	if err = release.PurgeAppGuards(ctx, s.cfg.Releases, s.cfg.ReleasePub, d.AccountSqid, d.App, at, now); err != nil {
 		return err
 	}
+	// The demo app's media jobs, before its content goes: while a task is
+	// still stopping this run stops here and a later one resumes.
+	if refusal, err := s.mediaPurgeRetire(ctx, d.AccountSqid, d.App); err != nil {
+		return err
+	} else if refusal != "" {
+		return errors.New(refusal)
+	}
 	if !r.Purging {
 		// Keep the matching marker until SQL records successful content removal.
 		// No absence-based inference is needed if final row deletion then fails.

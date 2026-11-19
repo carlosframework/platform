@@ -1,5 +1,5 @@
 # Plan-time tests for the console's analytics version-prune grant
-# (aws_iam_role_policy.host_analytics_prune). mock_provider means no AWS
+# (aws_iam_policy.host_analytics_prune). mock_provider means no AWS
 # account and no credentials: these assert what the module WOULD create.
 mock_provider "aws" {}
 
@@ -20,6 +20,11 @@ override_resource {
   values = { arn = "arn:aws:sqs:eu-west-1:123456789012:carlos-test-host-terminations" }
 }
 
+override_resource {
+  target = aws_iam_policy.host_analytics_prune
+  values = { arn = "arn:aws:iam::123456789012:policy/carlos-test-host-analytics-prune" }
+}
+
 variables {
   name                  = "carlos-test-ie"
   sg_description        = "carlos test host"
@@ -35,8 +40,12 @@ variables {
 run "off_by_default" {
   command = plan
   assert {
-    condition     = length(aws_iam_role_policy.host_analytics_prune) == 0
+    condition     = length(aws_iam_policy.host_analytics_prune) == 0
     error_message = "enable_analytics_version_prune defaults to false and must create no policy"
+  }
+  assert {
+    condition     = length(aws_iam_role_policy_attachment.host_analytics_prune) == 0
+    error_message = "enable_analytics_version_prune defaults to false and must attach no policy"
   }
   # Off, the host's bucket policy still grants no version action on the
   # deployment bucket at all.
@@ -56,18 +65,26 @@ run "on_grants_exactly_the_analytics_day_versions" {
     enable_analytics_version_prune = true
   }
   assert {
-    condition     = length(aws_iam_role_policy.host_analytics_prune) == 1
+    condition     = length(aws_iam_policy.host_analytics_prune) == 1
     error_message = "enable_analytics_version_prune = true must create one policy"
   }
   assert {
-    condition     = aws_iam_role_policy.host_analytics_prune[0].name == "carlos-test-host-analytics-prune"
+    condition     = aws_iam_policy.host_analytics_prune[*].name == ["carlos-test-host-analytics-prune"]
     error_message = "the policy is named <iam_name>-analytics-prune"
+  }
+  assert {
+    condition     = aws_iam_role_policy_attachment.host_analytics_prune[*].role == ["carlos-test-host"]
+    error_message = "the policy is attached to this host's role"
+  }
+  assert {
+    condition     = aws_iam_role_policy_attachment.host_analytics_prune[*].policy_arn == ["arn:aws:iam::123456789012:policy/carlos-test-host-analytics-prune"]
+    error_message = "the attachment names the analytics prune policy"
   }
   # The whole policy, literally: version listing on the deployment bucket
   # held to s3:prefix apps/*, version deletion on exactly the analytics day
   # file pattern, and nothing else.
   assert {
-    condition = jsonencode(jsondecode(aws_iam_role_policy.host_analytics_prune[0].policy).Statement) == jsonencode([
+    condition = jsonencode(flatten([for p in aws_iam_policy.host_analytics_prune : jsondecode(p.policy).Statement])) == jsonencode([
       {
         Action    = ["s3:ListBucketVersions"]
         Condition = { StringLike = { "s3:prefix" = "apps/*" } }
@@ -87,7 +104,7 @@ run "on_grants_exactly_the_analytics_day_versions" {
   # Nothing in it reaches the data bucket.
   assert {
     condition = alltrue([
-      for s in jsondecode(aws_iam_role_policy.host_analytics_prune[0].policy).Statement :
+      for s in flatten([for p in aws_iam_policy.host_analytics_prune : jsondecode(p.policy).Statement]) :
       alltrue([for r in flatten([s.Resource]) : !startswith(r, "arn:aws:s3:::carlos-test-ie")])
     ])
     error_message = "the prune grant must not name the data bucket"

@@ -731,6 +731,9 @@ func planIncludes(l plans.Limits, maxMembers int) []billingInclude {
 	if l.PDFRendersMonth > 0 {
 		add(fmt.Sprintf(billingCopy["limit.pdf"], billingCount(int64(l.PDFRendersMonth))))
 	}
+	if l.MediaMinutesMonth > 0 {
+		add(fmt.Sprintf(billingCopy["limit.media"], billingCount(int64(l.MediaMinutesMonth))))
+	}
 	if l.EmailPerHour > 0 {
 		add(fmt.Sprintf(freeStorageCopy["billing.limit.email_hour"], billingCount(int64(l.EmailPerHour))))
 	}
@@ -764,6 +767,9 @@ func packAdds(a plans.Limits) string {
 	}
 	if a.BandwidthBytesMonth > 0 {
 		parts = append(parts, fmt.Sprintf(billingCopy["limit.bandwidth"], billingBytes(a.BandwidthBytesMonth)))
+	}
+	if a.MediaMinutesMonth > 0 {
+		parts = append(parts, fmt.Sprintf(billingCopy["limit.media"], billingCount(int64(a.MediaMinutesMonth))))
 	}
 	if len(parts) == 0 {
 		return ""

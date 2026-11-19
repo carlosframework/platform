@@ -51,6 +51,7 @@ type Limits struct {
 	EmailPerHour        int   `json:"email_per_hour,omitempty"`
 	BandwidthBytesMonth int64 `json:"bandwidth_bytes_month,omitempty"`
 	PDFRendersMonth     int   `json:"pdf_renders_month,omitempty"`
+	MediaMinutesMonth   int   `json:"media_minutes_month,omitempty"` // per UTC month: a video minute is 1, an audio minute 0.1 (internal/mediajobs); 0 is no limit
 	CustomDomains       bool  `json:"custom_domains,omitempty"`
 	Fleets              bool  `json:"fleets,omitempty"`
 	MinScheduleSeconds  int   `json:"min_schedule_seconds,omitempty"`
@@ -318,7 +319,7 @@ func (c *Catalog) validate() error {
 			return fmt.Errorf("pack %q: %w", name, err)
 		}
 		if pk.Adds != pk.Adds.additive() {
-			return fmt.Errorf("pack %q may only add running_things, disk_bytes, storage_bytes, email_per_day or bandwidth_bytes_month", name)
+			return fmt.Errorf("pack %q may only add running_things, disk_bytes, storage_bytes, email_per_day, bandwidth_bytes_month or media_minutes_month", name)
 		}
 	}
 	return nil
@@ -361,7 +362,7 @@ func (c *Catalog) CeilingsFor(plan string) Limits {
 func (l Limits) nonNegative() error {
 	if l.RunningThings < 0 || l.SidecarsPerApp < 0 || l.IdleSeconds < 0 || l.AwakeHoursMonth < 0 ||
 		l.DiskBytes < 0 || l.StorageBytes < 0 || l.EmailPerDay < 0 || l.EmailPerHour < 0 || l.BandwidthBytesMonth < 0 ||
-		l.MinScheduleSeconds < 0 || l.HistoryDays < 0 || l.PDFRendersMonth < 0 ||
+		l.MinScheduleSeconds < 0 || l.HistoryDays < 0 || l.PDFRendersMonth < 0 || l.MediaMinutesMonth < 0 ||
 		l.RateClientShare < 0 || l.RatePerSecond < 0 || l.RateBurst < 0 {
 		return errors.New("limits may not be negative")
 	}
@@ -388,6 +389,7 @@ func (l Limits) additive() Limits {
 		StorageBytes:        l.StorageBytes,
 		EmailPerDay:         l.EmailPerDay,
 		BandwidthBytesMonth: l.BandwidthBytesMonth,
+		MediaMinutesMonth:   l.MediaMinutesMonth,
 	}
 }
 
@@ -427,6 +429,11 @@ func (c *Catalog) Effective(plan string, packs map[string]int, sponsored *Limits
 		l.StorageBytes = addPack(l.StorageBytes, qty, pk.Adds.StorageBytes, &fits)
 		l.EmailPerDay = addPack(l.EmailPerDay, qty, pk.Adds.EmailPerDay, &fits)
 		l.BandwidthBytesMonth = addPack(l.BandwidthBytesMonth, qty, pk.Adds.BandwidthBytesMonth, &fits)
+		// Zero media minutes is no limit: a pack leaves that as it is,
+		// rather than buying the account a smaller allowance.
+		if l.MediaMinutesMonth > 0 {
+			l.MediaMinutesMonth = addPack(l.MediaMinutesMonth, qty, pk.Adds.MediaMinutesMonth, &fits)
+		}
 		if !fits {
 			return Limits{}, fmt.Errorf("%w: %q overflows", ErrPackQuantity, name)
 		}
@@ -437,6 +444,7 @@ func (c *Catalog) Effective(plan string, packs map[string]int, sponsored *Limits
 	l.EmailPerDay = clamp(l.EmailPerDay, ce.EmailPerDay)
 	l.BandwidthBytesMonth = clamp(l.BandwidthBytesMonth, ce.BandwidthBytesMonth)
 	l.PDFRendersMonth = clamp(l.PDFRendersMonth, ce.PDFRendersMonth)
+	l.MediaMinutesMonth = clamp(l.MediaMinutesMonth, ce.MediaMinutesMonth)
 	l.IdleSeconds = clamp(l.IdleSeconds, ce.IdleSeconds)
 	l.RateClientShare = clampRate(l.RateClientShare, ce.RateClientShare)
 	l.RatePerSecond = clampRate(l.RatePerSecond, ce.RatePerSecond)
@@ -479,6 +487,9 @@ func (l Limits) generous(o Limits) Limits {
 	l.EmailPerHour = generousRate(l.EmailPerHour, o.EmailPerHour)
 	l.BandwidthBytesMonth = max(l.BandwidthBytesMonth, o.BandwidthBytesMonth)
 	l.PDFRendersMonth = max(l.PDFRendersMonth, o.PDFRendersMonth)
+	// Zero media minutes on the plan side is no limit (generousRate's
+	// rule), as Effective's pack path keeps it.
+	l.MediaMinutesMonth = generousRate(l.MediaMinutesMonth, o.MediaMinutesMonth)
 	l.HistoryDays = max(l.HistoryDays, o.HistoryDays)
 	l.RateClientShare = generousRate(l.RateClientShare, o.RateClientShare)
 	l.RatePerSecond = generousRate(l.RatePerSecond, o.RatePerSecond)

@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/carlosframework/platform/internal/mediajobs"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	_ "modernc.org/sqlite"
@@ -165,7 +166,10 @@ func (s *Store) Close() error {
 // in the ALTER list, whose "duplicate column" error is swallowed so the list
 // stays idempotent.
 func (s *Store) migrate() error {
-	for _, stmt := range []string{
+	// The media conversion job table (internal/mediajobs owns its shape)
+	// is created last, beside pdf_renders as the other per-request metered
+	// work.
+	for _, stmt := range append([]string{
 		`CREATE TABLE IF NOT EXISTS analytics_prune_state (
  id INTEGER PRIMARY KEY CHECK(id = 1),
  last_started INTEGER,
@@ -547,7 +551,7 @@ func (s *Store) migrate() error {
   state       TEXT,
   created_at  INTEGER
 );`,
-	} {
+	}, mediajobs.Schema...) {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return err
 		}

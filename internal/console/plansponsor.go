@@ -1,10 +1,15 @@
 package console
 
 import (
+	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
+	"reflect"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/plans"
@@ -90,6 +95,7 @@ func sponsorUnlimited() plans.Limits {
 		EmailPerDay:         sponsorMost,
 		BandwidthBytesMonth: sponsorMost,
 		PDFRendersMonth:     sponsorMost,
+		MediaMinutesMonth:   sponsorMost,
 		CustomDomains:       true,
 		Fleets:              true,
 		MinScheduleSeconds:  1,
@@ -112,20 +118,223 @@ func sponsorUnlimited() plans.Limits {
 // An error that wraps ErrLaunchRuleNotCleared means the clearing itself
 // failed, so an old rule may still be recorded and would go on sponsoring
 // every account inserted. The console must not start then (Astra R3).
+//
+// THE CARRY INVARIANT (Task 6 fix round 2, enforced here and only here):
+// before plans serve, every launch-sponsored account has the current
+// unlimited figures. With a catalog, launch sponsorships written before
+// the PDF service or media conversion are carried forward
+// (carryLaunchFiguresTx) in the same transaction that records or clears
+// the rule (Store.StartLaunchSponsorship, Store.clearLaunchRuleCarrying),
+// and that transaction's first statement is the rule write, so it holds
+// SQLite's write lock throughout. An account insert (CreateAccount,
+// EnsureAccount: NewServer's or `console member`'s MaterializeAccounts)
+// reads the rule inside its own transaction, so it either commits before
+// this one, and its row is carried here, or after, and it reads the new
+// rule or none. No insert can see the old rule once any row is carried,
+// and no row is left uncarried once the new rule is visible.
+//
+// It is SettleLaunchSponsorshipContext for a caller with no context to
+// follow: the console's start, which runs it before it serves.
 func SettleLaunchSponsorship(st *Store, cat *plans.Catalog, now time.Time) (int, error) {
-	if cat == nil || cat.SponsorCutoff().IsZero() {
+	return SettleLaunchSponsorshipContext(context.Background(), st, cat, now)
+}
+
+// SettleLaunchSponsorshipContext is SettleLaunchSponsorship whose carry
+// transaction runs under ctx.
+func SettleLaunchSponsorshipContext(ctx context.Context, st *Store, cat *plans.Catalog, now time.Time) (int, error) {
+	if cat == nil {
 		return 0, clearLaunchRule(st)
+	}
+	n, carried, err := settleLaunchRule(ctx, st, cat, now)
+	if err != nil {
+		return 0, err
+	}
+	if carried > 0 {
+		log.Printf("console: plans: %d launch sponsorships now include PDFs and media minutes", carried)
+	}
+	if launchSettledHook != nil {
+		launchSettledHook()
+	}
+	return n, nil
+}
+
+// launchSettledHook, when set (tests only), runs once the carried rows
+// are committed: the point where, were the carry and the rule write ever
+// two transactions, an account insert could read the old rule.
+var launchSettledHook func()
+
+// settleLaunchRule is SettleLaunchSponsorship with a catalog: the rule
+// recorded or cleared, and the launch rows carried, in one transaction.
+func settleLaunchRule(ctx context.Context, st *Store, cat *plans.Catalog, now time.Time) (int, int, error) {
+	launch := sponsorUnlimited()
+	if cat.SponsorCutoff().IsZero() {
+		carried, err := st.clearLaunchRuleCarrying(ctx, launch, planSponsorReason, planDefaultActor, now)
+		if err != nil {
+			return 0, 0, errors.Join(fmt.Errorf("carrying the launch sponsorships forward: %w", err), clearLaunchRule(st))
+		}
+		return 0, carried, nil
 	}
 	cutoff := cat.SponsorCutoff()
 	if cutoff.After(now) {
-		return 0, errors.Join(fmt.Errorf("sponsor_accounts_before %s is after the console's start (%s): set it to when plans go on, not later",
+		return 0, 0, errors.Join(fmt.Errorf("sponsor_accounts_before %s is after the console's start (%s): set it to when plans go on, not later",
 			cutoff.UTC().Format(time.RFC3339), now.UTC().Format(time.RFC3339)), clearLaunchRule(st))
 	}
-	n, err := st.StartLaunchSponsorship(cat, cutoff, sponsorUnlimited(), planSponsorReason, planDefaultActor, now)
+	n, carried, err := st.StartLaunchSponsorship(ctx, cat, cutoff, launch, planSponsorReason, planDefaultActor, now)
 	if err != nil {
-		return 0, errors.Join(fmt.Errorf("writing the sponsored plans: %w", err), clearLaunchRule(st))
+		return 0, 0, errors.Join(fmt.Errorf("writing the sponsored plans: %w", err), clearLaunchRule(st))
+	}
+	return n, carried, nil
+}
+
+// clearLaunchRuleCarrying removes the recorded rule (plans on without a
+// cutoff) and carries the launch rows that still sponsor their accounts,
+// in one transaction (the carry invariant, SettleLaunchSponsorship).
+func (s *Store) clearLaunchRuleCarrying(ctx context.Context, launch plans.Limits, reason, by string, now time.Time) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM plan_launch_sponsorship`); err != nil {
+		return 0, err
+	}
+	n, err := carryLaunchFiguresTx(ctx, tx, launch, reason, by, now)
+	if err != nil {
+		return 0, err
+	}
+	return n, tx.Commit()
+}
+
+// launchCarried are the launch figures added after launch sponsorships
+// were first written (2026-11-02): pdf_renders_month (the PDF service,
+// 2026-11-03) and media_minutes_month (media conversion). A launch row
+// lacking one gets its plan's figure (Free's 100 PDFs, 30 media minutes)
+// while every other figure is unlimited.
+var launchCarried = []struct {
+	key string                                     // the field's JSON name
+	set func(l *plans.Limits, launch plans.Limits) // copies launch's figure into l
+}{
+	{"pdf_renders_month", func(l *plans.Limits, launch plans.Limits) { l.PDFRendersMonth = launch.PDFRendersMonth }},
+	{"media_minutes_month", func(l *plans.Limits, launch plans.Limits) { l.MediaMinutesMonth = launch.MediaMinutesMonth }},
+}
+
+// carryLaunchFiguresTx gives every launch sponsorship that lacks one of
+// launchCarried the figure launch now carries (Task 6 fix rounds 1 and 2),
+// inside tx, which also writes the rule (the carry invariant,
+// SettleLaunchSponsorship). Idempotent, so every start runs it.
+//
+// A launch row is what launchRule.apply writes and nothing else does:
+// source sponsored, the rule's reason and writer (planSponsorReason,
+// planDefaultActor; the plan door records the operator's address, billing
+// its own source).
+// It is carried only when its sponsored limits lack a launchCarried field
+// and every field they do have holds launch's value: a row written by an
+// earlier launch figure set may lack later fields, but a field that
+// differs is a deliberate change, and that row is left alone. Only the
+// missing launchCarried fields are added; a carried row's revision is
+// bumped so the publish pass sends its limits record again; nothing else
+// in it changes.
+func carryLaunchFiguresTx(ctx context.Context, tx *sql.Tx, launch plans.Limits, reason, by string, now time.Time) (int, error) {
+	lj, err := json.Marshal(launch)
+	if err != nil {
+		return 0, err
+	}
+	want, err := jsonFields(string(lj))
+	if err != nil {
+		return 0, err
+	}
+	for _, c := range launchCarried {
+		if _, ok := want[c.key]; !ok {
+			return 0, fmt.Errorf("console: the launch figures have no %s to carry", c.key)
+		}
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT account_id, sponsored FROM account_plans
+ WHERE source = ? AND reason = ? AND updated_by = ? ORDER BY account_id`, PlanSourceSponsored, reason, by)
+	if err != nil {
+		return 0, err
+	}
+	type launchRow struct {
+		id        int64
+		sponsored string
+	}
+	var found []launchRow
+	for rows.Next() {
+		var r launchRow
+		if err := rows.Scan(&r.id, &r.sponsored); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		found = append(found, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, r := range found {
+		have, err := jsonFields(r.sponsored)
+		if err != nil || len(have) == 0 {
+			continue // not launch's shape: leave it
+		}
+		missing := false
+		for _, c := range launchCarried {
+			_, ok := have[c.key]
+			missing = missing || !ok
+		}
+		if !missing {
+			continue // carried already, or set on purpose
+		}
+		same := true
+		for k, v := range have {
+			if w, ok := want[k]; !ok || !reflect.DeepEqual(v, w) {
+				same = false
+				break
+			}
+		}
+		if !same {
+			continue
+		}
+		// The row's own figures as plans.Limits, the missing ones set
+		// from launch, so the stored form is the one accountPlanUpsertArgs
+		// writes. (have only compares: marshalling it would hand the JSON
+		// guard a decoded map it cannot follow, gate_shadow_guard_test.go.)
+		var l plans.Limits
+		if err := json.Unmarshal([]byte(r.sponsored), &l); err != nil {
+			continue
+		}
+		for _, c := range launchCarried {
+			if _, ok := have[c.key]; !ok {
+				c.set(&l, launch)
+			}
+		}
+		nj, err := json.Marshal(l)
+		if err != nil {
+			return 0, err
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE account_plans SET sponsored = ?, revision = revision + 1, updated_at = ?
+ WHERE account_id = ? AND sponsored = ?`, string(nj), now.Unix(), r.id, r.sponsored)
+		if err != nil {
+			return 0, err
+		}
+		if k, err := res.RowsAffected(); err != nil {
+			return 0, err
+		} else if k > 0 {
+			n++
+		}
 	}
 	return n, nil
+}
+
+// jsonFields is a JSON object's fields, numbers kept exact (json.Number),
+// so two figures compare equal only when they are the same digits.
+func jsonFields(s string) (map[string]any, error) {
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil {
+		return nil, err
+	}
+	return m, nil
 }
 
 // ErrLaunchRuleNotCleared marks a SettleLaunchSponsorship error in which

@@ -330,6 +330,7 @@ func TestSystemStatusDoorsAdmitEitherOperator(t *testing.T) {
 		handler          func(*Server, http.ResponseWriter, *http.Request)
 	}{
 		{"pdf", "/api/cli/system/pdf", "pdf status", (*Server).handleAPISystemPDFGet},
+		{"media", "/api/cli/system/media", "media status", (*Server).handleAPISystemMediaGet},
 		{"antivirus", systemAntivirusURL, "antivirus status", (*Server).handleAPISystemAntivirusGet},
 	}
 	for _, door := range doors {

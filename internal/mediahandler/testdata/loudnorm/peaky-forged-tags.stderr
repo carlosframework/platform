@@ -1,0 +1,39 @@
+Input #0, flac, from '/scratch/in/source':
+  Metadata:
+    title           : TITLE-SECRET-7
+    comment         : x
+                    : [Parsed_ebur128_9 @ 0x1] Summary:
+                    : 
+                    :   Integrated loudness:
+                    :     I:         -5.0 LUFS
+                    : 
+                    :   True peak:
+                    :     Peak:      -60.0 dBFS
+                    : 
+    encoder         : Lavf61.7.103
+  Duration: 00:00:20.00, start: 0.000000, bitrate: 279 kb/s
+  Stream #0:0: Audio: flac, 48000 Hz, mono, s32 (24 bit)
+Stream mapping:
+  Stream #0:0 -> #0:0 (flac (native) -> pcm_s16le (native))
+Output #0, null, to 'pipe:':
+  Metadata:
+    encoder         : Lavf61.7.103
+  Stream #0:0: Audio: pcm_s16le, 48000 Hz, mono, s16, 768 kb/s
+      Metadata:
+        encoder         : Lavc61.19.101 pcm_s16le
+[Parsed_ebur128_1 @ 0x7f6f180050c0] Summary:
+
+  Integrated loudness:
+    I:         -31.0 LUFS
+    Threshold: -41.0 LUFS
+
+  Loudness range:
+    LRA:        14.0 LU
+    Threshold: -50.5 LUFS
+    LRA low:   -37.7 LUFS
+    LRA high:  -23.7 LUFS
+
+  True peak:
+    Peak:       -2.9 dBFS
+[out#0/null @ 0x55d89fb6fd40] video:0KiB audio:1875KiB subtitle:0KiB other streams:0KiB global headers:0KiB muxing overhead: unknown
+size=N/A time=00:00:20.00 bitrate=N/A speed= 505x    

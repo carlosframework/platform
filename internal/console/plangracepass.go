@@ -326,13 +326,16 @@ func planNoticeText(n planNotice, surface string) string {
 		return fmt.Sprintf(planNoticeCopy[surface+".lapse_grace"], use, n.GraceEnds.UTC().Format("2 January 2006"))
 	}
 	if f, ok := planNoticeCopy[surface+"."+n.Stage]; ok && n.Stage != "" {
-		if n.Stage == "pdf_refused" {
+		if n.Stage == "pdf_refused" || n.Stage == "media_refused" {
 			return f
 		}
 		return fmt.Sprintf(f, use)
 	}
 	if n.Level.over() {
 		if f, ok := planNoticeCopy[surface+".pdf_over"]; ok && n.Cap == capPDF {
+			return fmt.Sprintf(f, use, n.GraceEnds.UTC().Format("2 January 2006"))
+		}
+		if f, ok := planNoticeCopy[surface+".media_over"]; ok && n.Cap == capMedia {
 			return fmt.Sprintf(f, use, n.GraceEnds.UTC().Format("2 January 2006"))
 		}
 		return fmt.Sprintf(planNoticeCopy[surface+".over"], use, n.GraceEnds.UTC().Format("2 January 2006"))
@@ -347,6 +350,9 @@ func usagePhrase(n planNotice) string {
 		return fmt.Sprintf(f, humanGB(n.Used), humanGB(n.Limit))
 	case capCustomDomains:
 		return fmt.Sprintf(f, n.Used)
+	case capMedia:
+		// The deck groups the digits: plan values reach 12,000.
+		return fmt.Sprintf(f, billingCount(n.Used), billingCount(n.Limit))
 	}
 	return fmt.Sprintf(f, n.Used, n.Limit)
 }
@@ -481,6 +487,8 @@ func (s *Server) planStage(ctx context.Context, acct *Account, now time.Time) fu
 		switch {
 		case st.Cap == capPDF && st.Period == capPeriod(capPDF, now) && l.PDFRendersMonth > 0 && st.Used/2 >= int64(l.PDFRendersMonth):
 			return "pdf_refused"
+		case st.Cap == capMedia && st.Period == capPeriod(capMedia, now) && l.MediaMinutesMonth > 0 && st.Used/2 >= int64(l.MediaMinutesMonth):
+			return "media_refused"
 		case st.Cap == capEmail && pauseAt > 0 && st.Used >= pauseAt:
 			return "email_paused"
 		case st.Cap == capStorage && storageDenyDue(st, now):

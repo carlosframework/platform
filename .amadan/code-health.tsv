@@ -1624,9 +1624,6 @@ db-no-context	internal/console	(*Store).Snooze	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).Snoozed	console.sqlHandle.QueryRow	1
 db-no-context	internal/console	(*Store).StallRestoreCheck	(*sql.Tx).QueryRow	1
 db-no-context	internal/console	(*Store).StallRestoreCheck	console.sqlHandle.Begin	1
-db-no-context	internal/console	(*Store).StartLaunchSponsorship	(*sql.Tx).Exec	1
-db-no-context	internal/console	(*Store).StartLaunchSponsorship	(*sql.Tx).Query	1
-db-no-context	internal/console	(*Store).StartLaunchSponsorship	console.sqlHandle.Begin	1
 db-no-context	internal/console	(*Store).StashPendingAction	console.sqlHandle.Exec	2
 db-no-context	internal/console	(*Store).TakeConfirmation	(*sql.Tx).Exec	1
 db-no-context	internal/console	(*Store).TakeConfirmation	(*sql.Tx).QueryRow	1
@@ -2185,7 +2182,7 @@ host-context	internal/host	withEffectiveMovesFloorLock	context.Background	2
 func-lines	.	TestFleetAppServesThroughTheHub	-	408
 func-lines	.	runDeploy	-	329
 func-lines	.	runRoute	-	519
-func-lines	cmd/console	serve	-	370
+func-lines	cmd/console	serve	-	367
 func-lines	internal/activator	(*Service).doWakeOnce	-	567
 func-lines	internal/analytics	Prune	-	343
 func-lines	internal/appconfig	SyncExecWithCallbacks	-	320

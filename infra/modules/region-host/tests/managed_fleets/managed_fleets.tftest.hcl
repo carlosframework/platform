@@ -45,6 +45,21 @@ override_resource {
   values = { arn = "arn:aws:iam::123456789012:policy/carlos-test-host-store-boundary" }
 }
 
+override_resource {
+  target = aws_iam_policy.host_managed_fleets
+  values = { arn = "arn:aws:iam::123456789012:policy/carlos-test-host-managed-fleets" }
+}
+
+override_resource {
+  target = aws_iam_policy.host_analytics_prune
+  values = { arn = "arn:aws:iam::123456789012:policy/carlos-test-host-analytics-prune" }
+}
+
+override_resource {
+  target = aws_iam_policy.host_store_conversion
+  values = { arn = "arn:aws:iam::123456789012:policy/carlos-test-host-store-conversion" }
+}
+
 variables {
   name                  = "carlos-test-ie"
   sg_description        = "carlos test host"
@@ -81,6 +96,10 @@ run "off_by_default" {
   assert {
     condition     = length(aws_iam_role_policy.host_managed_fleets) == 0
     error_message = "managed_fleets_enabled defaults to false and must create no grant"
+  }
+  assert {
+    condition     = length(aws_iam_policy.host_managed_fleets) == 0 && length(aws_iam_role_policy_attachment.host_managed_fleets) == 0
+    error_message = "managed_fleets_enabled defaults to false and must create or attach no managed grant"
   }
   assert {
     condition     = length(aws_iam_policy.store_user_boundary) == 0
@@ -148,12 +167,29 @@ run "managed_only" {
     managed_fleets_enabled = true
   }
   assert {
-    condition     = length(aws_iam_role_policy.host_managed_fleets) == 1 && aws_iam_role_policy.host_managed_fleets[0].name == "carlos-test-host-managed-fleets"
+    condition     = aws_iam_role_policy.host_managed_fleets[*].name == ["carlos-test-host-managed-fleets"]
     error_message = "one grant, named <iam_name>-managed-fleets"
   }
   assert {
-    condition     = jsondecode(aws_iam_role_policy.host_managed_fleets[0].policy) == jsondecode(file("../../../internal/awsmanaged/testdata/managed-console-policy.json"))
+    condition     = [for p in aws_iam_policy.host_managed_fleets : jsondecode(p.policy)] == [jsondecode(file("../../../internal/awsmanaged/testdata/managed-console-policy.json"))]
     error_message = "the console grant differs from internal/awsmanaged/testdata/managed-console-policy.json"
+  }
+  # Before the inline copy is retired, the managed copy is attached beside it
+  # with the same text, so the first apply after upgrading only adds.
+  assert {
+    condition     = length(aws_iam_policy.host_managed_fleets) == 1 && aws_iam_policy.host_managed_fleets[*].policy == aws_iam_role_policy.host_managed_fleets[*].policy
+    error_message = "the managed copy must hold exactly the inline copy's statements"
+  }
+  assert {
+    condition     = aws_iam_policy.host_managed_fleets[*].name == ["carlos-test-host-managed-fleets"]
+    error_message = "the managed copy is named <iam_name>-managed-fleets"
+  }
+  assert {
+    condition = (
+      aws_iam_role_policy_attachment.host_managed_fleets[*].role == ["carlos-test-host"] &&
+      aws_iam_role_policy_attachment.host_managed_fleets[*].policy_arn == ["arn:aws:iam::123456789012:policy/carlos-test-host-managed-fleets"]
+    )
+    error_message = "the managed copy is attached to this host's role"
   }
   assert {
     condition     = length(aws_iam_policy.store_user_boundary) == 1 && jsondecode(aws_iam_policy.store_user_boundary[0].policy) == jsondecode(file("../../../internal/awsmanaged/testdata/managed-boundary-policy.json"))
@@ -172,7 +208,7 @@ run "managed_only" {
   }
   assert {
     condition = alltrue([
-      for doc in [aws_iam_role_policy.host_managed_fleets[0].policy, aws_iam_policy.store_user_boundary[0].policy] :
+      for doc in concat(aws_iam_policy.host_managed_fleets[*].policy, [aws_iam_policy.store_user_boundary[0].policy]) :
       alltrue([for st in jsondecode(doc).Statement : alltrue([
         for r in flatten([st.Resource]) : !contains(["arn:aws:s3:::*", "arn:aws:s3:::*/*"], r)
       ])])
@@ -181,7 +217,7 @@ run "managed_only" {
   }
   assert {
     condition = alltrue([
-      for st in jsondecode(aws_iam_role_policy.host_managed_fleets[0].policy).Statement :
+      for st in flatten([for p in aws_iam_policy.host_managed_fleets : jsondecode(p.policy).Statement]) :
       st.Sid == "ReadManagedRegions" if contains(flatten([st.Resource]), "*")
     ])
     error_message = "only the region-bound Describe statement may name Resource *"
@@ -206,7 +242,7 @@ run "enabled_shape" {
   # nonempty fleet, label and operation tags, and no other tag key.
   assert {
     condition = alltrue([
-      for st in jsondecode(aws_iam_role_policy.host_managed_fleets[0].policy).Statement :
+      for st in flatten([for p in aws_iam_policy.host_managed_fleets : jsondecode(p.policy).Statement]) :
       st.Condition.StringEquals["aws:RequestTag/carlos:deployment"] == "production" &&
       st.Condition.StringLike == {
         "aws:RequestTag/carlos:fleet"     = "?*"
@@ -222,7 +258,7 @@ run "enabled_shape" {
   # on the two resource types the launch tags.
   assert {
     condition = alltrue([
-      for st in jsondecode(aws_iam_role_policy.host_managed_fleets[0].policy).Statement :
+      for st in flatten([for p in aws_iam_policy.host_managed_fleets : jsondecode(p.policy).Statement]) :
       st.Condition.StringEquals["ec2:CreateAction"] == "RunInstances" &&
       alltrue([for r in st.Resource : can(regex("^arn:aws:ec2:[a-z0-9-]+:123456789012:(instance|volume)/\\*$", r))])
       if contains(st.Action, "ec2:CreateTags")
@@ -233,7 +269,7 @@ run "enabled_shape" {
   # identity tags present.
   assert {
     condition = alltrue([
-      for st in jsondecode(aws_iam_role_policy.host_managed_fleets[0].policy).Statement :
+      for st in flatten([for p in aws_iam_policy.host_managed_fleets : jsondecode(p.policy).Statement]) :
       st.Condition.StringEquals == { "aws:ResourceTag/carlos:deployment" = "production" } &&
       st.Condition.Null == {
         "aws:ResourceTag/carlos:deployment" = "false"
@@ -249,7 +285,7 @@ run "enabled_shape" {
   # (group.tf group_tags). It must lack a tag both actions require.
   assert {
     condition = alltrue([
-      for st in jsondecode(aws_iam_role_policy.host_managed_fleets[0].policy).Statement :
+      for st in flatten([for p in aws_iam_policy.host_managed_fleets : jsondecode(p.policy).Statement]) :
       !alltrue([for k, v in st.Condition.Null : contains(["carlos:deployment", "carlos:region"], trimprefix(k, "aws:ResourceTag/"))])
       if contains(st.Action, "ec2:TerminateInstances")
     ])
@@ -259,7 +295,7 @@ run "enabled_shape" {
   # RunInstances resource types that supports them.
   assert {
     condition = alltrue([
-      for st in jsondecode(aws_iam_role_policy.host_managed_fleets[0].policy).Statement :
+      for st in flatten([for p in aws_iam_policy.host_managed_fleets : jsondecode(p.policy).Statement]) :
       st.Condition.StringEquals["ec2:MetadataHttpTokens"] == "required" &&
       st.Condition.NumericEquals["ec2:MetadataHttpPutResponseHopLimit"] == "1" &&
       st.Condition.Null["ec2:InstanceProfile"] == "true" &&
@@ -270,7 +306,7 @@ run "enabled_shape" {
   }
   assert {
     condition = alltrue([
-      for st in jsondecode(aws_iam_role_policy.host_managed_fleets[0].policy).Statement :
+      for st in flatten([for p in aws_iam_policy.host_managed_fleets : jsondecode(p.policy).Statement]) :
       !anytrue([for k in keys(try(st.Condition, {})) : true])
       if contains(st.Action, "ec2:RunInstances") && anytrue([for r in st.Resource : can(regex(":(image|subnet|security-group)/", r))])
     ])
@@ -278,7 +314,7 @@ run "enabled_shape" {
   }
   assert {
     condition = alltrue(flatten([
-      for st in jsondecode(aws_iam_role_policy.host_managed_fleets[0].policy).Statement : [
+      for st in flatten([for p in aws_iam_policy.host_managed_fleets : jsondecode(p.policy).Statement]) : [
         for a in st.Action :
         !can(regex("^(iam:(CreateRole|PassRole|AttachUserPolicy|AttachRolePolicy|PutRolePolicy|PutUserPermissionsBoundary|DeleteUserPermissionsBoundary|UpdateUser|DeleteUserPolicy|CreatePolicyVersion|SetDefaultPolicyVersion|AddUserToGroup|CreateLoginProfile|UpdateLoginProfile|CreateInstanceProfile|AddRoleToInstanceProfile)|ssm:.*|ssmmessages:.*|ec2messages:.*|ec2:(DeleteTags|AssociateIamInstanceProfile|ReplaceIamInstanceProfileAssociation|ModifyInstanceAttribute|CreateSecurityGroup|AuthorizeSecurityGroupIngress|CreateSubnet|CreateVpc|CreateKeyPair|ImportKeyPair)|s3:(DeleteBucket|PutBucketPolicy|PutBucketTagging|DeleteObjectVersion|ListBucketMultipartUploads))$", a)) && !strcontains(a, "*")
       ]
@@ -287,7 +323,7 @@ run "enabled_shape" {
   }
   assert {
     condition = anytrue([
-      for st in jsondecode(aws_iam_role_policy.host_managed_fleets[0].policy).Statement :
+      for st in flatten([for p in aws_iam_policy.host_managed_fleets : jsondecode(p.policy).Statement]) :
       st.Effect == "Allow" && contains(st.Action, "s3:CreateBucket") && contains(st.Action, "s3:TagResource") && st.Resource == ["arn:aws:s3:::carlos-fleet-*"]
     ])
     error_message = "creating a tagged bucket needs s3:TagResource beside s3:CreateBucket, on the managed prefix"
@@ -297,7 +333,7 @@ run "enabled_shape" {
   # delete: the inventory reads and lease release depend on those.
   assert {
     condition = anytrue([
-      for st in jsondecode(aws_iam_role_policy.host_managed_fleets[0].policy).Statement :
+      for st in flatten([for p in aws_iam_policy.host_managed_fleets : jsondecode(p.policy).Statement]) :
       st.Effect == "Deny" &&
       toset(st.Action) == toset(["s3:CreateBucket", "s3:TagResource", "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutBucketPublicAccessBlock", "s3:PutLifecycleConfiguration"]) &&
       toset(st.Resource) == toset(["arn:aws:s3:::carlos-test-platform", "arn:aws:s3:::carlos-test-ie"])
@@ -306,7 +342,7 @@ run "enabled_shape" {
   }
   assert {
     condition = alltrue([
-      for st in jsondecode(aws_iam_role_policy.host_managed_fleets[0].policy).Statement :
+      for st in flatten([for p in aws_iam_policy.host_managed_fleets : jsondecode(p.policy).Statement]) :
       !anytrue([for a in st.Action : startswith(a, "s3:Get") || startswith(a, "s3:List") || startswith(a, "s3:DeleteObject")])
       if st.Effect == "Deny"
     ])
@@ -321,7 +357,7 @@ run "existing_user_boundary" {
   }
   assert {
     condition = alltrue([
-      for st in jsondecode(aws_iam_role_policy.host_managed_fleets[0].policy).Statement :
+      for st in flatten([for p in aws_iam_policy.host_managed_fleets : jsondecode(p.policy).Statement]) :
       st.Condition == { StringEquals = { "iam:PermissionsBoundary" = "arn:aws:iam::123456789012:policy/carlos-test-host-store-boundary" } } &&
       st.Resource == ["arn:aws:iam::123456789012:user/carlos-managed-fleet/*"]
       if contains(st.Action, "iam:CreateUser") || contains(st.Action, "iam:PutUserPolicy")
@@ -330,7 +366,7 @@ run "existing_user_boundary" {
   }
   assert {
     condition = alltrue([
-      for st in jsondecode(aws_iam_role_policy.host_managed_fleets[0].policy).Statement :
+      for st in flatten([for p in aws_iam_policy.host_managed_fleets : jsondecode(p.policy).Statement]) :
       st.Resource == ["arn:aws:iam::123456789012:user/carlos-managed-fleet/*"]
       if anytrue([for a in st.Action : startswith(a, "iam:")])
     ])
@@ -427,38 +463,432 @@ run "policy_union" {
         aws_iam_role_policy.host_release_key_deny[0].policy, aws_iam_role_policy.host_store[0].policy,
         aws_iam_role_policy.host_console_mail[0].policy, aws_iam_role_policy.host_store_scan[0].policy,
         aws_iam_role_policy.host_terminations.policy, aws_iam_role_policy.alert_publish[0].policy,
-        aws_iam_role_policy.host_managed_fleets[0].policy,
       ] : length(doc)
-    ]) <= 10240
+      ]) + sum(concat([0], [
+        for doc in aws_iam_role_policy.host_managed_fleets[*].policy : length(doc)
+    ])) <= 10240
     error_message = "the host role's inline policies together exceed IAM's 10,240-character limit"
   }
 }
 
-# The same console with four managed regions is over IAM's inline total: the
-# plan refuses rather than an apply failing half-way.
-run "role_inline_limit" {
+# The managed fleet grant grows with each managed region. Past IAM's 6,144
+# characters for a customer-managed policy, retiring the inline copy is
+# refused at plan rather than an apply failing half-way. The size check is the
+# only precondition on aws_iam_policy.host_managed_fleets, so this pins the
+# refusal to it.
+run "managed_fleet_policy_size_limit" {
   command = plan
   variables {
-    managed_fleets_enabled = true
+    managed_fleets_enabled        = true
+    managed_fleets_inline_retired = true
     managed_fleets_regions = {
-      for i, r in ["eu-west-1", "eu-central-1", "us-east-1", "us-west-2"] : r => {
+      for i, r in ["eu-west-1", "eu-central-1", "us-east-1"] : r => {
         image           = "ami-0123456789abcdef${i}"
         subnets         = ["subnet-0123456789abcde${i}0", "subnet-0123456789abcde${i}1"]
         security_groups = ["sg-0123456789abcde${i}0"]
         instance_types  = ["t4g.small", "t4g.medium"]
       }
     }
-    store_bucket_prefix   = "carlos-store-test-"
-    store_scanning        = true
-    enable_cost_explorer  = true
-    console_mail_from     = "noreply@example.com"
-    console_mail_region   = "eu-west-1"
-    route53_zone_ids      = ["Z0123456789ABCDEFGHIJ"]
-    steering_zone_ids     = ["Z0123456789ABCDEFGHIJ"]
-    steering_record_names = ["*.example.com"]
-    alerts_email          = "ops@example.com"
+  }
+  expect_failures = [aws_iam_policy.host_managed_fleets]
+}
+
+# Upgrading without conversion keeps every fleet configuration that planned
+# before: a grant too long for a managed policy stays inline only, with no
+# managed copy, while the inline copy is not retired.
+run "three_regions_without_retirement_keep_the_inline_copy" {
+  command = plan
+  variables {
+    managed_fleets_enabled = true
+    managed_fleets_regions = {
+      for i, r in ["eu-west-1", "eu-central-1", "us-east-1"] : r => {
+        image           = "ami-0123456789abcdef${i}"
+        subnets         = ["subnet-0123456789abcde${i}0", "subnet-0123456789abcde${i}1"]
+        security_groups = ["sg-0123456789abcde${i}0"]
+        instance_types  = ["t4g.small", "t4g.medium"]
+      }
+    }
+  }
+  assert {
+    condition     = length(aws_iam_role_policy.host_managed_fleets) == 1
+    error_message = "a grant too long for a managed policy keeps its inline copy"
+  }
+  assert {
+    condition     = length(aws_iam_policy.host_managed_fleets) == 0 && length(aws_iam_role_policy_attachment.host_managed_fleets) == 0
+    error_message = "a grant too long for a managed policy gets no managed copy until it fits"
+  }
+}
+
+# On that inline-only path the role's inline total is checked as before this
+# change.
+run "inline_only_role_inline_limit" {
+  command = plan
+  variables {
+    managed_fleets_enabled = true
+    managed_fleets_regions = {
+      for i, r in ["eu-west-1", "eu-central-1", "us-east-1"] : r => {
+        image           = "ami-0123456789abcdef${i}"
+        subnets         = ["subnet-0123456789abcde${i}0", "subnet-0123456789abcde${i}1"]
+        security_groups = ["sg-0123456789abcde${i}0"]
+        instance_types  = ["t4g.small", "t4g.medium"]
+      }
+    }
+    store_bucket_prefix            = "carlos-store-"
+    store_scanning                 = true
+    enable_cost_explorer           = true
+    enable_analytics_version_prune = true
+    console_mail_from              = "noreply@example.com"
+    console_mail_region            = "eu-west-1"
+    route53_zone_ids               = ["Z0123456789ABCDEFGHIJ"]
+    steering_zone_ids              = ["Z0123456789ABCDEFGHIJ"]
+    steering_record_names          = ["*.example.com"]
+    alerts_email                   = "ops@example.com"
   }
   expect_failures = [aws_iam_role_policy.host_managed_fleets]
+}
+
+# Two regions fit a managed policy, so they take the two-apply path.
+run "two_regions_first_apply_adds_the_managed_copy" {
+  command = plan
+  variables {
+    managed_fleets_enabled = true
+    managed_fleets_regions = {
+      for i, r in ["eu-west-1", "us-east-1"] : r => {
+        image           = "ami-0123456789abcdef${i}"
+        subnets         = ["subnet-0123456789abcde${i}0", "subnet-0123456789abcde${i}1"]
+        security_groups = ["sg-0123456789abcde${i}0"]
+        instance_types  = ["t4g.small", "t4g.medium"]
+      }
+    }
+  }
+  assert {
+    condition = (
+      length(aws_iam_role_policy.host_managed_fleets) == 1 &&
+      length(aws_iam_role_policy_attachment.host_managed_fleets) == 1 &&
+      aws_iam_policy.host_managed_fleets[*].policy == aws_iam_role_policy.host_managed_fleets[*].policy
+    )
+    error_message = "with two regions the first apply keeps the inline copy and attaches the same text as a managed policy"
+  }
+}
+
+run "two_regions_second_apply_retires_the_inline_copy" {
+  command = plan
+  variables {
+    managed_fleets_enabled        = true
+    managed_fleets_inline_retired = true
+    managed_fleets_regions = {
+      for i, r in ["eu-west-1", "us-east-1"] : r => {
+        image           = "ami-0123456789abcdef${i}"
+        subnets         = ["subnet-0123456789abcde${i}0", "subnet-0123456789abcde${i}1"]
+        security_groups = ["sg-0123456789abcde${i}0"]
+        instance_types  = ["t4g.small", "t4g.medium"]
+      }
+    }
+  }
+  assert {
+    condition     = length(aws_iam_role_policy.host_managed_fleets) == 0 && length(aws_iam_policy.host_managed_fleets) == 1 && length(aws_iam_role_policy_attachment.host_managed_fleets) == 1
+    error_message = "with two regions the second apply leaves only the attached managed copy"
+  }
+}
+
+# Extra policy text, here many sibling staging buckets in the bucket grant,
+# takes the role's inline policies over IAM's 10,240-character total, and the
+# plan refuses.
+run "role_inline_limit" {
+  command = plan
+  variables {
+    managed_fleets_enabled        = true
+    managed_fleets_inline_retired = true
+    managed_fleets_regions = {
+      "eu-west-1" = {
+        image           = "ami-0123456789abcdef0"
+        subnets         = ["subnet-0123456789abcdef0", "subnet-0123456789abcdef1"]
+        security_groups = ["sg-0123456789abcdef0"]
+        instance_types  = ["t4g.small", "t4g.medium"]
+      }
+    }
+    store_bucket_prefix            = "carlos-store-"
+    store_scanning                 = true
+    store_conversion               = true
+    enable_cost_explorer           = true
+    enable_analytics_version_prune = true
+    console_mail_from              = "noreply@example.com"
+    console_mail_region            = "eu-west-1"
+    route53_zone_ids               = ["Z0123456789ABCDEFGHIJ"]
+    steering_zone_ids              = ["Z0123456789ABCDEFGHIJ"]
+    steering_record_names          = ["*.example.com"]
+    alerts_email                   = "ops@example.com"
+    ingress_target_group_arns      = ["arn:aws:elasticloadbalancing:eu-west-1:123456789012:targetgroup/carlos-test/0123456789abcdef"]
+    sibling_staging_arns           = [for i in range(17) : "arn:aws:s3:::carlos-test-sibling-${i}"]
+  }
+  expect_failures = [aws_iam_role_policy_attachment.host_managed_fleets]
+}
+
+# The first apply after upgrading: the inline copy is still there, and the
+# module's total counts it.
+run "complete_console_role_counts_the_inline_copy" {
+  command = plan
+  variables {
+    managed_fleets_enabled = true
+    managed_fleets_regions = {
+      "eu-west-1" = {
+        image           = "ami-0123456789abcdef0"
+        subnets         = ["subnet-0123456789abcdef0", "subnet-0123456789abcdef1"]
+        security_groups = ["sg-0123456789abcdef0"]
+        instance_types  = ["t4g.small", "t4g.medium"]
+      }
+    }
+    store_bucket_prefix            = "carlos-store-"
+    store_scanning                 = true
+    enable_cost_explorer           = true
+    enable_analytics_version_prune = true
+    console_mail_from              = "noreply@example.com"
+    console_mail_region            = "eu-west-1"
+    route53_zone_ids               = ["Z0123456789ABCDEFGHIJ"]
+    steering_zone_ids              = ["Z0123456789ABCDEFGHIJ"]
+    steering_record_names          = ["*.example.com"]
+    alerts_email                   = "ops@example.com"
+    ingress_target_group_arns      = ["arn:aws:elasticloadbalancing:eu-west-1:123456789012:targetgroup/carlos-test/0123456789abcdef"]
+  }
+  assert {
+    condition = sum([for doc in local.host_inline_policies : length(doc)]) == sum([
+      for doc in [
+        aws_iam_role_policy.host_buckets.policy, aws_iam_role_policy.host_route53[0].policy,
+        aws_iam_role_policy.host_ingress_drain[0].policy, aws_iam_role_policy.host_steering[0].policy,
+        aws_iam_role_policy.host_costexplorer[0].policy,
+        aws_iam_role_policy.host_metrics.policy, aws_iam_role_policy.host_ssm_parameter_scope[0].policy,
+        aws_iam_role_policy.host_release_key_deny[0].policy, aws_iam_role_policy.host_store[0].policy,
+        aws_iam_role_policy.host_console_mail[0].policy, aws_iam_role_policy.host_store_scan[0].policy,
+        aws_iam_role_policy.host_terminations.policy, aws_iam_role_policy.alert_publish[0].policy,
+      ] : length(doc)
+      ]) + sum(concat([0], [
+        for doc in aws_iam_role_policy.host_managed_fleets[*].policy : length(doc)
+    ]))
+    error_message = "while the inline copy of the managed fleet grant exists, the module's total must count it"
+  }
+}
+
+# Conversion with fleets on needs the inline copy retired first.
+run "conversion_with_fleets_needs_the_inline_copy_retired" {
+  command = plan
+  variables {
+    managed_fleets_enabled = true
+    managed_fleets_regions = {
+      "eu-west-1" = {
+        image           = "ami-0123456789abcdef0"
+        subnets         = ["subnet-0123456789abcdef0", "subnet-0123456789abcdef1"]
+        security_groups = ["sg-0123456789abcdef0"]
+        instance_types  = ["t4g.small", "t4g.medium"]
+      }
+    }
+    store_bucket_prefix = "carlos-store-"
+    store_conversion    = true
+  }
+  expect_failures = [aws_iam_policy.host_store_conversion]
+}
+
+# The second apply: the inline copy goes and the attached managed copy stays.
+run "retiring_the_inline_copy" {
+  command = plan
+  variables {
+    managed_fleets_enabled        = true
+    managed_fleets_inline_retired = true
+  }
+  assert {
+    condition     = length(aws_iam_role_policy.host_managed_fleets) == 0
+    error_message = "managed_fleets_inline_retired = true removes the inline copy"
+  }
+  assert {
+    condition = (
+      [for p in aws_iam_policy.host_managed_fleets : jsondecode(p.policy)] == [jsondecode(file("../../../internal/awsmanaged/testdata/managed-console-policy.json"))] &&
+      aws_iam_role_policy_attachment.host_managed_fleets[*].policy_arn == ["arn:aws:iam::123456789012:policy/carlos-test-host-managed-fleets"]
+    )
+    error_message = "the attached managed copy still grants exactly the fixture"
+  }
+}
+
+# The complete console: every grant this role can carry in fixed mode, media
+# conversion included. It must fit IAM's quotas, and the module's own count
+# must agree with this list of every inline policy on the role.
+run "complete_console_role_fits_iam_quotas" {
+  command = plan
+  variables {
+    managed_fleets_inline_retired = true
+    managed_fleets_enabled        = true
+    managed_fleets_regions = {
+      "eu-west-1" = {
+        image           = "ami-0123456789abcdef0"
+        subnets         = ["subnet-0123456789abcdef0", "subnet-0123456789abcdef1"]
+        security_groups = ["sg-0123456789abcdef0"]
+        instance_types  = ["t4g.small", "t4g.medium"]
+      }
+    }
+    store_bucket_prefix            = "carlos-store-"
+    store_scanning                 = true
+    store_conversion               = true
+    enable_cost_explorer           = true
+    enable_analytics_version_prune = true
+    console_mail_from              = "noreply@example.com"
+    console_mail_region            = "eu-west-1"
+    route53_zone_ids               = ["Z0123456789ABCDEFGHIJ"]
+    steering_zone_ids              = ["Z0123456789ABCDEFGHIJ"]
+    steering_record_names          = ["*.example.com"]
+    alerts_email                   = "ops@example.com"
+    ingress_target_group_arns      = ["arn:aws:elasticloadbalancing:eu-west-1:123456789012:targetgroup/carlos-test/0123456789abcdef"]
+  }
+  assert {
+    condition = sum([
+      for doc in [
+        aws_iam_role_policy.host_buckets.policy, aws_iam_role_policy.host_route53[0].policy,
+        aws_iam_role_policy.host_ingress_drain[0].policy, aws_iam_role_policy.host_steering[0].policy,
+        aws_iam_role_policy.host_costexplorer[0].policy,
+        aws_iam_role_policy.host_metrics.policy, aws_iam_role_policy.host_ssm_parameter_scope[0].policy,
+        aws_iam_role_policy.host_release_key_deny[0].policy, aws_iam_role_policy.host_store[0].policy,
+        aws_iam_role_policy.host_console_mail[0].policy, aws_iam_role_policy.host_store_scan[0].policy,
+        aws_iam_role_policy.host_terminations.policy, aws_iam_role_policy.alert_publish[0].policy,
+      ] : length(doc)
+    ]) < 10240
+    error_message = "the complete console role's inline policies must total under IAM's 10,240 characters"
+  }
+  assert {
+    condition = sum([for doc in local.host_inline_policies : length(doc)]) == sum([
+      for doc in [
+        aws_iam_role_policy.host_buckets.policy, aws_iam_role_policy.host_route53[0].policy,
+        aws_iam_role_policy.host_ingress_drain[0].policy, aws_iam_role_policy.host_steering[0].policy,
+        aws_iam_role_policy.host_costexplorer[0].policy,
+        aws_iam_role_policy.host_metrics.policy, aws_iam_role_policy.host_ssm_parameter_scope[0].policy,
+        aws_iam_role_policy.host_release_key_deny[0].policy, aws_iam_role_policy.host_store[0].policy,
+        aws_iam_role_policy.host_console_mail[0].policy, aws_iam_role_policy.host_store_scan[0].policy,
+        aws_iam_role_policy.host_terminations.policy, aws_iam_role_policy.alert_publish[0].policy,
+      ] : length(doc)
+    ])
+    error_message = "the module's inline total must count every inline policy on the role, and no managed policy"
+  }
+  assert {
+    condition     = length(aws_iam_role_policy.host_managed_fleets) == 0 && length(aws_iam_role_policy_attachment.host_managed_fleets) == 1
+    error_message = "with the inline copy retired only the attached managed copy grants managed fleets"
+  }
+  # IAM caps a customer-managed policy at 6,144 characters.
+  assert {
+    condition = alltrue([
+      for doc in concat(aws_iam_policy.host_managed_fleets[*].policy, aws_iam_policy.host_store_conversion[*].policy, aws_iam_policy.host_analytics_prune[*].policy, aws_iam_policy.store_user_boundary[*].policy) : length(doc) < 6144
+    ]) && length(aws_iam_policy.host_managed_fleets) == 1 && length(aws_iam_policy.host_store_conversion) == 1 && length(aws_iam_policy.host_analytics_prune) == 1 && length(aws_iam_policy.store_user_boundary) == 1
+    error_message = "each customer-managed policy must fit IAM's 6,144-character limit"
+  }
+}
+
+# Fleet users share the boundary. The conversion switch adds the two multipart
+# actions to the store's object statement and leaves the fleet statements alone.
+run "store_conversion_leaves_the_fleet_boundary_alone" {
+  command = plan
+  variables {
+    managed_fleets_inline_retired = true
+    managed_fleets_enabled        = true
+    managed_fleets_regions = {
+      "eu-west-1" = {
+        image           = "ami-0123456789abcdef0"
+        subnets         = ["subnet-0123456789abcdef0", "subnet-0123456789abcdef1"]
+        security_groups = ["sg-0123456789abcdef0"]
+        instance_types  = ["t4g.small", "t4g.medium"]
+      }
+    }
+    store_bucket_prefix = "carlos-test-store-"
+    store_conversion    = true
+  }
+  assert {
+    condition = jsondecode(aws_iam_policy.store_user_boundary[0].policy).Statement == concat(
+      [
+        { Effect = "Allow", Action = ["s3:ListBucket", "s3:GetBucketLocation"], Resource = "arn:aws:s3:::carlos-test-store-*" },
+        { Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"], Resource = "arn:aws:s3:::carlos-test-store-*/*" },
+      ],
+      jsondecode(file("../../../internal/awsmanaged/testdata/managed-boundary-policy.json")).Statement,
+    )
+    error_message = "with both features on the boundary is the store statements with multipart, followed by the unchanged fleet fixture"
+  }
+}
+
+# The conversion prefix rules hold with managed fleets on. The fleet prefix here
+# leaves carlos- free, so only the conversion rule can refuse it.
+run "conversion_refuses_a_broad_prefix_with_fleets_on" {
+  command = plan
+  variables {
+    managed_fleets_inline_retired = true
+    managed_fleets_enabled        = true
+    managed_fleet_bucket_prefix   = "fleets-test-"
+    managed_fleets_regions = {
+      "eu-west-1" = {
+        image           = "ami-0123456789abcdef0"
+        subnets         = ["subnet-0123456789abcdef0", "subnet-0123456789abcdef1"]
+        security_groups = ["sg-0123456789abcdef0"]
+        instance_types  = ["t4g.small", "t4g.medium"]
+      }
+    }
+    store_bucket_prefix = "carlos-"
+    store_conversion    = true
+  }
+  expect_failures = [aws_iam_policy.host_store_conversion]
+}
+
+# carlos- also matches this suite's deployment buckets, so the overlap rule can
+# refuse it alone. This prefix matches none of them: only the format rule can.
+run "conversion_refuses_a_prefix_not_ending_in_store_with_fleets_on" {
+  command = plan
+  variables {
+    managed_fleets_inline_retired = true
+    managed_fleets_enabled        = true
+    managed_fleets_regions = {
+      "eu-west-1" = {
+        image           = "ami-0123456789abcdef0"
+        subnets         = ["subnet-0123456789abcdef0", "subnet-0123456789abcdef1"]
+        security_groups = ["sg-0123456789abcdef0"]
+        instance_types  = ["t4g.small", "t4g.medium"]
+      }
+    }
+    store_bucket_prefix = "carlos-media-"
+    store_conversion    = true
+  }
+  expect_failures = [aws_iam_policy.host_store_conversion]
+}
+
+run "conversion_refuses_a_deployment_bucket_under_the_prefix_with_fleets_on" {
+  command = plan
+  variables {
+    managed_fleets_inline_retired = true
+    managed_fleets_enabled        = true
+    managed_fleets_regions = {
+      "eu-west-1" = {
+        image           = "ami-0123456789abcdef0"
+        subnets         = ["subnet-0123456789abcdef0", "subnet-0123456789abcdef1"]
+        security_groups = ["sg-0123456789abcdef0"]
+        instance_types  = ["t4g.small", "t4g.medium"]
+      }
+    }
+    store_bucket_prefix   = "carlos-store-"
+    deployment_bucket_arn = "arn:aws:s3:::carlos-store-platform"
+    store_conversion      = true
+  }
+  expect_failures = [aws_iam_policy.host_store_conversion]
+}
+
+run "conversion_off_accepts_a_broad_prefix_with_fleets_on" {
+  command = plan
+  variables {
+    managed_fleets_enabled      = true
+    managed_fleet_bucket_prefix = "fleets-test-"
+    managed_fleets_regions = {
+      "eu-west-1" = {
+        image           = "ami-0123456789abcdef0"
+        subnets         = ["subnet-0123456789abcdef0", "subnet-0123456789abcdef1"]
+        security_groups = ["sg-0123456789abcdef0"]
+        instance_types  = ["t4g.small", "t4g.medium"]
+      }
+    }
+    store_bucket_prefix = "carlos-"
+  }
+  assert {
+    condition     = length(aws_iam_policy.host_store_conversion) == 0 && length(aws_iam_role_policy.host_store) == 1
+    error_message = "with the switch off a broad prefix plans as it did before, fleets on"
+  }
 }
 
 # ---- refused configurations: each fails the plan before any resource ----

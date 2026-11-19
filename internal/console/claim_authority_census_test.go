@@ -27,6 +27,11 @@ import (
 // and uploads to the durable operation's exact snapshot key. No request path
 // selects this file. TestDemoClaimFreshSeed and the snapshot refusal tests
 // cover this boundary; the open adds no root or bucket-constructor authority.
+// callerAccount (cmd/console/media.go) builds an STS client for one
+// GetCallerIdentity at boot and reads no app state. realMediaClients builds
+// the S3 client behind Config.StoreBuckets, which reads and sets store bucket
+// settings. Its only callers are the media and store uploads doors and the
+// media pass, and all of them refuse on a host-claim console.
 func claimAuthoritySites(t *testing.T) []string {
 	t.Helper()
 	selected := map[string]bool{

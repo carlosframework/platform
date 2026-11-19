@@ -1,0 +1,30 @@
+{
+    "programs": [
+
+    ],
+    "stream_groups": [
+
+    ],
+    "streams": [
+        {
+            "index": 0,
+            "codec_name": "h264",
+            "codec_type": "video",
+            "width": 320,
+            "height": 180,
+            "sample_aspect_ratio": "1:1",
+            "r_frame_rate": "120/1",
+            "avg_frame_rate": "120/1",
+            "duration": "1.000000",
+            "disposition": {
+                "attached_pic": 0
+            },
+            "tags": {
+
+            }
+        }
+    ],
+    "format": {
+        "duration": "1.000000"
+    }
+}

@@ -161,6 +161,8 @@ link unpublish	operator	-	-	-	-	-
 links ls	customer	-	-	-	-	-
 logs	customer	-	-	-	-	-
 mailer serve	box-local	-	-	-	-	-
+media convert	customer	-	-	-	-	-
+media status	customer	-	-	-	-	-
 move	customer	-	-	-	-	-
 move abort	customer	-	-	-	-	-
 move cut	customer	-	-	-	-	-
@@ -251,6 +253,9 @@ store scan rotate-webhook-key	customer	-	-	-	-	-
 store scan status	customer	-	-	-	-	-
 store scan sweep	customer	-	-	-	-	-
 store status	customer	-	-	-	-	-
+store uploads disable	customer	-	-	-	-	-
+store uploads enable	customer	-	-	-	-	-
+store uploads status	customer	-	-	-	-	-
 system antivirus disable	operator	-	-	-	-	-
 system antivirus enable	operator	-	-	-	-	-
 system antivirus rotate-webhook-key	operator	-	-	-	-	-
@@ -307,6 +312,7 @@ system legacy-routes assign	operator	-	-	-	-	-
 system lifetimes cutover	operator	-	-	-	-	-
 system managed-fleets set	operator	-	-	-	-	-
 system managed-fleets show	operator	-	-	-	-	-
+system media status	operator	-	-	-	-	-
 system named-units install	box-local	-	-	-	-	-
 system named-units put	operator	-	-	-	-	-
 system named-units show	operator	-	-	-	-	-

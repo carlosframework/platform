@@ -184,6 +184,19 @@ func (s *Server) deleteAccountNow(w http.ResponseWriter, r *http.Request, addr s
 	if s.deletionRefused(w, r, acct) {
 		return false
 	}
+	// Every media job of the account is retired before anything is marked,
+	// whatever app it belonged to, and while one of their tasks can still
+	// write the deletion is refused with nothing deleted (media conversion
+	// spec §5.3; pre-flight F2, F23).
+	if refusal, err := s.mediaAccountRetire(r.Context(), acct.Sqid); err != nil || refusal != "" {
+		if err != nil {
+			log.Printf("console: delete account %s: retire media jobs: %v", acct.Sqid, err)
+			refusal = "Could not delete this account." // deletionAdvice's own sentence for any other error
+		}
+		s.setFlash(w, "err", refusal)
+		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
+		return false
+	}
 	// The bucket first, and the deletion is abandoned if it will not take.
 	//
 	// This console's rows are not where account identity lives — every console
@@ -878,11 +891,22 @@ func (s *Server) purgeOneStore(ctx context.Context, acct *Account, app, env, add
 		log.Printf("console: purge store read %s/%s%s: %v", acct.Sqid, app, storeEnvSuffix(env), rerr)
 		return "Could not read “" + app + "”'s object-store record — nothing was deleted; try again."
 	}
-	if rec == nil || (rec.Provisioned == nil && rec.Grant == nil) {
-		return ""
-	}
-	if s.cfg.StoreProvisioner == nil {
+	estate := rec != nil && (rec.Provisioned != nil || rec.Grant != nil)
+	if estate && s.cfg.StoreProvisioner == nil {
 		return "“" + app + "” has a provisioned object store, and this console has no storage backend configured (CARLOS_STORE_BACKEND) — it cannot be deleted here until the store is torn down."
+	}
+	// The app is going, so its media jobs are retired under this lock even
+	// when it has no store left to tear down, and while one of their tasks
+	// can still write the purge stops here (media conversion spec §5.3).
+	// After the refusals above, which no wait would change.
+	if refusal, err := s.mediaStoreRetire(ctx, acct.Sqid, app, env); err != nil {
+		log.Printf("console: purge store %s/%s%s: retire media jobs: %v", acct.Sqid, app, storeEnvSuffix(env), err)
+		return "Could not tear down “" + app + "”'s object store — nothing was deleted; try again."
+	} else if refusal != "" {
+		return refusal
+	}
+	if !estate {
+		return ""
 	}
 	// The walk gets its own ceiling rather than the request's open-ended
 	// context: a teardown is many round trips (EmptyBucket is paginated), and

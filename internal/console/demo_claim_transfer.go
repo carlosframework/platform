@@ -926,6 +926,17 @@ func (s *Server) finishDemoClaimAbort(ctx context.Context, op claimOp) error {
 	if err := release.TrashApp(ctx, s.cfg.Releases, op.Target.Sqid, op.Target.App, "demo-claim", at); err != nil {
 		return err
 	}
+	// The purge's guards, then the target app's media jobs, before its
+	// content goes (media conversion spec §5.3): a purge the guards refuse
+	// retires nothing, and a later run resumes while a task stops.
+	if err := release.PurgeAppGuards(ctx, s.cfg.Releases, s.cfg.ReleasePub, op.Target.Sqid, op.Target.App, at, time.Now()); err != nil {
+		return err
+	}
+	if refusal, err := s.mediaPurgeRetire(ctx, op.Target.Sqid, op.Target.App); err != nil {
+		return err
+	} else if refusal != "" {
+		return errors.New(refusal)
+	}
 	if err := release.PurgeAppExcept(ctx, s.cfg.Releases, s.cfg.ReleasePub, op.Target.Sqid, op.Target.App, at, time.Now(), func(key string) bool { return provision.IsRecordKey(key) }); err != nil {
 		return err
 	}

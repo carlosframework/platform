@@ -123,6 +123,7 @@ var billingCopy = map[string]string{
 	"limit.email":      "%s emails a day",
 	"limit.pdf":        "%s PDFs a month",
 	"limit.bandwidth":  "%s bandwidth a month",
+	"limit.media":      "%s media minutes a month", // the media conversion copy deck, approved 2026-11-17
 	"limit.domains":    "Custom domains",
 	"limit.members":    "Up to %d people", // approved by Paul, 2026-11-14 (#1057)
 	"limit.unlimited":  "Unlimited",       // in place of a number at the launch sponsorship's figure (plansponsor.go); DRAFT 2026-10-31
@@ -161,6 +162,7 @@ var billingCopy = map[string]string{
 	"usage.of_today":        "%s of %s used today",
 	"usage.of_month":        "%s of %s used this month",
 	"usage.pdf":             "%d of %d PDFs this month",
+	"usage.media":           "%s of %s media minutes this month", // the media conversion copy deck, approved 2026-11-17
 	"usage.unknown":         "Usage not known yet",
 	"usage.disk":            "Up to %s per app",
 	"usage.you_use":         "You use %s",
@@ -169,5 +171,6 @@ var billingCopy = map[string]string{
 	"usage.label.storage":   "Object storage",
 	"usage.label.email":     "Email",
 	"usage.label.pdf":       "PDFs",
+	"usage.label.media":     "Media minutes", // the media conversion copy deck, approved 2026-11-17
 	"usage.label.bandwidth": "Bandwidth",
 }

@@ -48,6 +48,13 @@
 // member's own verb and destroy is the account owner's browser ceremony;
 // it is read whether or not a backend is configured.
 //
+// Media conversion is off unless CARLOS_MEDIA_ENGINE is set to the
+// media-engine module's output, which needs CARLOS_STORE_CONVERSION=1 and a
+// store backend in the engine's region, account and bucket prefix, with no
+// CARLOS_STORE_ENDPOINT.
+// CARLOS_STORE_CONVERSION=1 alone turns on browser uploads. CARLOS_MEDIA_LIMITS
+// overrides the engine's limits. See media.go.
+//
 // CARLOS_TEMPORARY_APPS=1 turns on temporary apps (carlos deploy
 // --temporary); off by default, see the temporary static sites rollout.
 //
@@ -147,7 +154,6 @@ import (
 	"log"
 	"math/rand/v2"
 	"net"
-	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -327,6 +333,25 @@ func migrateApp(args []string) {
 	fmt.Printf("moved %s to %s (%s)\n", *app, *to, dst.Name)
 }
 
+// startStoreObjectPasses starts, through serve's startClaimWorker (so on
+// the stop's worker context), the claim workers that work on objects in
+// apps' stores.
+func startStoreObjectPasses(startClaimWorker func(name string)) {
+	// The object-storage scan pass advances each opted-in store's coverage
+	// (internal/console/scanpass.go). It returns immediately when no engine
+	// is configured, which is every deployment that has not opted in.
+	startClaimWorker("StartScanPass")
+	// The on-demand drain, on its own clock (spec §7.2). Separate goroutine
+	// from the sweep above and not a phase inside it: a queue phase behind a
+	// sequential per-app budget would starve for as long as the sweep takes.
+	startClaimWorker("StartScanDrain")
+	// The media conversion pass (internal/console/mediapass.go): recover,
+	// track, dispatch, clean up and prune media_jobs every 5 seconds. It
+	// returns immediately with no media engine configured, and on a
+	// host-claim console.
+	startClaimWorker("StartMediaPass")
+}
+
 func serve() {
 	// The serve lock (servelock_*.go), held for the life of the process:
 	// the offline hosts-used verbs need the console stopped, and refuse
@@ -389,14 +414,13 @@ func serve() {
 	rec := new(perf.Recorder)
 	storeProvisioner, storeDeployment := storeBackend(rec)
 	storeScanner, seedAntivirus := storeScannerFor(storeDeployment)
-	pdfLimits, err := console.ParsePDFLimits(os.Getenv("CARLOS_PDF_LIMITS"))
+	pdfLimits, pdfAddr, err := pdfSettings(os.Getenv)
 	if err != nil {
 		log.Fatalf("console: %v", err)
 	}
-	pdfAddr, err := pdfEngine(os.Getenv)
-	if err != nil {
-		log.Fatalf("console: %v", err)
-	}
+	// Media conversion (media.go): off with its settings unset, and a wrong
+	// setting stops the boot here.
+	mediaCfg := mediaConfig(storeDeployment, rec)
 	catalog, err := planCatalog()
 	if err != nil {
 		// A broken catalog must never quietly mean "no limits".
@@ -599,6 +623,7 @@ func serve() {
 		StoreScanner:              storeScanner,
 		PDFEngine:                 pdfAddr,
 		PDFLimits:                 pdfLimits,
+		MediaConfig:               mediaCfg,
 		ScanSeedFromDeprecatedEnv: seedAntivirus,
 		ScanBudget:                envDuration("CARLOS_STORE_SCAN_BUDGET", time.Minute),
 		ScanInterval:              envDuration("CARLOS_STORE_SCAN_INTERVAL", 24*time.Hour),
@@ -849,15 +874,9 @@ func serve() {
 	// /fleet/architecture (internal/console/infrapass.go). Same placement
 	// rule as the economics pass: started here, never in NewServer.
 	startClaimWorker("StartInfraPass")
-	// The object-storage scan pass advances each opted-in store's coverage
-	// (internal/console/scanpass.go). Same placement rule again: started
-	// here, never in NewServer. It returns immediately when no engine is
-	// configured, which is every deployment that has not opted in.
-	startClaimWorker("StartScanPass")
-	// The on-demand drain, on its own clock (spec §7.2). Separate goroutine
-	// from the sweep above and not a phase inside it: a queue phase behind a
-	// sequential per-app budget would starve for as long as the sweep takes.
-	startClaimWorker("StartScanDrain")
+	// The store object passes: scanning and media conversion. Same
+	// placement rule again: started here, never in NewServer.
+	startStoreObjectPasses(startClaimWorker)
 	// The temporary-app expiry pass (internal/console/expirypass.go). Same
 	// placement rule as every pass above: started here, never in NewServer.
 	startClaimWorker("StartExpiryPass")
@@ -2207,18 +2226,6 @@ func planCatalog() (*plans.Catalog, error) {
 // regionIngress validates the complete DNS list before NewServer or a listener.
 func regionIngress(getenv func(string) string) ([]string, error) {
 	return console.ParseRegionIngress(getenv("CONSOLE_REGION_INGRESS"))
-}
-
-func pdfEngine(getenv func(string) string) (string, error) {
-	addr := strings.TrimSpace(getenv("CARLOS_PDF_ADDR"))
-	if addr == "" {
-		return "", nil
-	}
-	u, err := url.Parse(addr)
-	if err != nil || u.Scheme != "http" || u.Hostname() == "" {
-		return "", fmt.Errorf("CARLOS_PDF_ADDR must be an http:// URL with a host")
-	}
-	return addr, nil
 }
 
 // startHACapacity keeps observation independent of claim-worker activation.

@@ -372,6 +372,7 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /api/cli/system/managed-fleets":    claimAPIRead(nil, "/api/cli/system/managed-fleets", `"enabled":false`),
 	"route GET /api/cli/system/antivirus":         claimAPIRead(nil, "/api/cli/system/antivirus", `"wired":true`),
 	"route GET /api/cli/system/pdf":               claimAPIRead(nil, "/api/cli/system/pdf", `"configured":false`, `"rendered_24h":0`, `"refused_24h":0`, `"failed_24h":0`),
+	"route GET /api/cli/system/media":             claimAPIRead(nil, "/api/cli/system/media", `"configured":false`, `"checks":{}`, `"done_24h":0`, `"failed_24h":0`),
 	"route GET /api/cli/system/backups":           claimAPIRead(nil, "/api/cli/system/backups", `"loaded":false`, `"regions":[`),
 	"route GET /api/cli/system/geoip": func() claimProbe {
 		p := claimAPIRead(claimWorldGeoip, "/api/cli/system/geoip", `"pointer"`, "GeoIP2-City")

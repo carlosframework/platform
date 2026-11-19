@@ -38,7 +38,11 @@ useDefault = true
 # keep Stripe's prefixes. Three are 64-hex values: 9f86d081... is
 # sha256("test"), fd61a03a... a second stand-in for an HMAC, and
 # c7aff5eb... the callback signature key derived from the golden vector's
-# fixed master, "master-fixed-for-the-vector". Test files only: the same
+# fixed master, "master-fixed-for-the-vector". The media conversion tests
+# add three: a secret key in the shape of AWS's documented example
+# (...bPxRfiCYSECRETKEY), a session token that is the prefix every STS token
+# shares plus "+ab/cd==", and a multipart ETag ("<md5>-12"), which names
+# an object's bytes and authenticates nothing. Test files only: the same
 # value in production code is still found.
 [[allowlists]]
 description = "fake credentials in tests"
@@ -69,7 +73,19 @@ regexes = [
   '''^9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08$''',
   '''^fd61a03af4f77d870fc21e05e7e80678095c92d808cfb3b5c279ee04c74aca13$''',
   '''^c7aff5eb65835639b68c63a226767768ac2049fe0b57ab83844691ae5cca1d17$''',
+  '''^wJalrXUtnFEMI/K7MDENG/bPxRfiCYSECRETKEY$''',
+  '''^IQoJb3JpZ2luX2Vj\+ab/cd==$''',
+  '''^9b2cf535f27731c974343645a3985328-12$''',
 ]
+
+# The media endpoint drill's Python test fakes ECR's authorization token:
+# base64 of "AWS:fake-registry-password". That file only.
+[[allowlists]]
+description = "media endpoint drill test's fake registry token"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^scripts/media_endpoint_drill_test\.py$''']
+regexes = ['''^QVdTOmZha2UtcmVnaXN0cnktcGFzc3dvcmQ=$''']
 
 # The fake instance key the instance-key tests and their plans share
 # (note its tail, ...bC6dF5gH0iJ1kA=: typed, not generated). Allowed in
@@ -120,7 +136,8 @@ regexes = ['''^dbfukboxsecret1$''']
 
 # Not values at all: generic-api-key matching the word after "key" in code
 # comments and prose (a function name, a header, a review's heading, a
-# CLI flag in a list of flags, an env line in a README), and a bucket name
+# CLI flag in a list of flags, an env line in a README, a struct field a
+# test assigns), and a bucket name
 # whose number is an AWS account ID, which identifies and does not
 # authenticate.
 [[allowlists]]
@@ -132,4 +149,5 @@ regexes = [
   '''^CARLOS_REGION=ie$''',
   '''^--enable-primary-ipv6$''',
   '''^carlos-flagship-271376211898$''',
+  '''^env2\.imdsURL$''',
 ]

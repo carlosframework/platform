@@ -1351,6 +1351,8 @@ from private networks:
 
 For most apps, the [platform PDF service](docs/site/pdfs.md) is simpler than running your own engine with `doc_engine`.
 
+For video and audio, [media conversion](docs/site/media-conversion.md) runs in the region of the app's store, and a store in a region with no conversion engine is refused rather than converted elsewhere.
+
 `command`, `daemon`, `children`, `runtime_dir` and `data` are self-service —
 they shape only the app's own sandbox and materialize from the manifest
 alone. `ports`, `host_role` and `doc_engine` are operator-consented: declaring

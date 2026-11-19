@@ -240,7 +240,7 @@ func TestExpiryPassAgainstTheWrongBucket(t *testing.T) {
 			release.TrashApp(ctx, wrong, fx.sqid, "someone-else", "paul@keymail.dev", now)
 		}
 		fx.srv.cfg.Releases = wrong
-		materializeQuietly(ctx, wrong, fx.st, nil)
+		materializeQuietly(ctx, wrong, fx.st, nil, nil)
 		for i := 0; i < 3; i++ {
 			fx.srv.expiryPass(ctx, now.Add(time.Duration(i)*5*time.Minute))
 		}

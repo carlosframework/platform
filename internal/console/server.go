@@ -812,6 +812,9 @@ type Config struct {
 	// PDFEngine is the Gotenberg base URL; empty disables the PDF door.
 	PDFEngine string
 	PDFLimits PDFLimits
+	// MediaConfig is media conversion's and browser uploads' configuration
+	// (mediawire.go).
+	MediaConfig
 	// ScanSeedFromDeprecatedEnv says the retired CARLOS_STORE_SCANNER supplied
 	// this deployment's clamd address. The first scan-pass tick then seeds
 	// system/antivirus.json enabled, once, carrying forward an intent the
@@ -1067,6 +1070,10 @@ type Server struct {
 	pdfLimiter         *pdfLimiter
 	recordPDF          func(context.Context, pdfRenderRow)
 	purchaseWake       chan struct{}
+
+	// mediaRuntime is the media job table, the door's limiter and their
+	// test seams (mediawire.go).
+	mediaRuntime
 
 	// manifestSeen is the sqids whose accounts/<sqid>/account.json this
 	// process has seen exist (read, or written by the backfill), so an app
@@ -1952,11 +1959,8 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		return nil, err
 	}
 	st.managedRegistry = managedRegistryPath(cfg.Registry)
-	if cfg.PDFLimits == (pdfLimits{}) {
-		cfg.PDFLimits, _ = parsePDFLimits("")
-	}
-	if cfg.PDFLimits.PerAccountInflight <= 0 || cfg.PDFLimits.PerMinute <= 0 || cfg.PDFLimits.Burst <= 0 || cfg.PDFLimits.TotalInflight <= 0 {
-		return nil, errors.New("CARLOS_PDF_LIMITS must contain four positive integers")
+	if err := cfg.settleMeteredLimits(); err != nil {
+		return nil, err
 	}
 	if cfg.Billing != nil && cfg.PlanCatalog == nil {
 		return nil, errors.New("billing needs a plan catalog (CARLOS_PLAN_CATALOG)")
@@ -2050,6 +2054,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		billing:     newBillingRuntime(cfg.Billing),
 		seen:        map[string]time.Time{},
 	}
+	s.initMedia()
 	if capacity, err := parseHACapacityConfig(cfg.HACapacityConfig, cfg.HARegions, cfg.HomeRegion); err != nil {
 		s.haScopeInvalid = len(cfg.HARegions) > 0
 		// The restricted set is unknown, so the pool gate fails closed for
@@ -2128,9 +2133,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// first admitted iteration of the lifetimes cutover watch, so no listing
 	// runs before the admission gate has a state (lifetimes_cutover.go).
 	if cfg.HostClaim {
-		materializeQuietly(context.Background(), cfg.Releases, st, s.unlinkAccountLinks, cfg.HostClaim)
+		materializeQuietly(context.Background(), cfg.Releases, st, s.unlinkAccountLinks, s.media, cfg.HostClaim)
 	} else {
-		if _, err := materializeAccounts(context.Background(), cfg.Releases, st, s.unlinkAccountLinks); err != nil {
+		if _, err := materializeAccounts(context.Background(), cfg.Releases, st, s.unlinkAccountLinks, s.media); err != nil {
 			log.Printf("console: could not materialize accounts from the bucket: %v", err)
 		}
 		s.judge = provision.NewLifetimeJudge()

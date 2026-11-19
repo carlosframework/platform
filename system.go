@@ -86,6 +86,7 @@ func systemCommand() *clireg.Node {
 			raw("apply", box, host.RunSystemApply),
 			systemAntivirusCommand(),
 			systemPDFCommand(),
+			systemMediaCommand(),
 			systemLayoutCommand(),
 			systemGeoipCommand(),
 			systemOneVerbCommand("seeds-floor", "publish", runSystemSeedsFloorPublish),
@@ -217,6 +218,7 @@ func systemUsage() {
        carlos system managed-fleets <show|set --file f.json>
        carlos system antivirus <status|enable|disable|rotate-webhook-key> [flags]
        carlos system pdf status
+       carlos system media status
        carlos system geoip <publish|status|off> [flags]
        carlos system seeds-floor publish --min-release <release>
        carlos system legacy-routes assign --name <name> --to <account>/<app>

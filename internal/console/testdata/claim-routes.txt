@@ -111,6 +111,7 @@ route GET /api/cli/apps/{account}/{app}/instances/{host}/updates
 route GET /api/cli/apps/{account}/{app}/ledgers
 route GET /api/cli/apps/{account}/{app}/ledgers/{ledger}/head
 route GET /api/cli/apps/{account}/{app}/logs
+route GET /api/cli/apps/{account}/{app}/media/conversions/{id}
 route GET /api/cli/apps/{account}/{app}/pending
 route GET /api/cli/apps/{account}/{app}/pipeline
 route GET /api/cli/apps/{account}/{app}/policy
@@ -128,6 +129,7 @@ route GET /api/cli/apps/{account}/{app}/source
 route GET /api/cli/apps/{account}/{app}/store
 route GET /api/cli/apps/{account}/{app}/store/scan
 route GET /api/cli/apps/{account}/{app}/store/scan/object
+route GET /api/cli/apps/{account}/{app}/store/uploads
 route GET /api/cli/apps/{account}/{app}/tags
 route GET /api/cli/apps/{account}/{app}/tags/{version}
 route GET /api/cli/apps/{account}/{app}/telemetry
@@ -150,6 +152,7 @@ route GET /api/cli/system/hosts-used/status
 route GET /api/cli/system/jobs/{id}
 route GET /api/cli/system/layout
 route GET /api/cli/system/managed-fleets
+route GET /api/cli/system/media
 route GET /api/cli/system/pdf
 route GET /api/cli/system/pointer-digests
 route GET /api/cli/system/status
@@ -316,6 +319,7 @@ route POST /api/cli/apps/{account}/{app}/keep
 route POST /api/cli/apps/{account}/{app}/ledgers/publish
 route POST /api/cli/apps/{account}/{app}/ledgers/{ledger}/append
 route POST /api/cli/apps/{account}/{app}/ledgers/{ledger}/blobs
+route POST /api/cli/apps/{account}/{app}/media/conversions
 route POST /api/cli/apps/{account}/{app}/pdf/{route...}
 route POST /api/cli/apps/{account}/{app}/place
 route POST /api/cli/apps/{account}/{app}/promote
@@ -347,6 +351,7 @@ route POST /api/cli/apps/{account}/{app}/store/scan/grant
 route POST /api/cli/apps/{account}/{app}/store/scan/object
 route POST /api/cli/apps/{account}/{app}/store/scan/revoke
 route POST /api/cli/apps/{account}/{app}/store/scan/sweep
+route POST /api/cli/apps/{account}/{app}/store/uploads
 route POST /api/cli/apps/{account}/{app}/ttl
 route POST /api/cli/billing/house
 route POST /api/cli/billing/problems/{id}/close
@@ -445,6 +450,7 @@ worker StartPlanGracePass
 worker StartPlanLimitsPass
 worker StartRelay
 worker StartRunSweep
+worker StartMediaPass
 worker StartScanDrain
 worker StartScanPass
 worker StartSeedsPass

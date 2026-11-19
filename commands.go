@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -38,6 +39,30 @@ func commandRoot() *clireg.Node {
 // takes them: the shape of every leaf in this step.
 func raw(name string, aud clireg.Audience, f func([]string)) *clireg.Node {
 	return &clireg.Node{Name: name, Audience: aud, Run: clireg.RawArgs(f)}
+}
+
+// rawErr is raw for a handler that returns its error rather than exiting
+// (AGENTS.md, "Writing Go here"): main prints it and picks the exit code
+// (exitStatus).
+func rawErr(name string, aud clireg.Audience, f func([]string) error) *clireg.Node {
+	return &clireg.Node{Name: name, Audience: aud, Run: clireg.RawArgsErr(f)}
+}
+
+// exitCode is the error a command returns to end with code and no
+// further message: its failure is shown in full already (its usage, or a
+// failed job's state).
+func exitCode(code int) error { return &exitError{code: code} }
+
+// failedAsIs is the OnError of a branch whose errors carry their own words
+// (carlos media, store uploads): an exitError keeps its code, and any
+// other error prints as it is, with no "carlos <words>:" before it, exit 1.
+// It hands the error on to the root's commandFailed.
+func failedAsIs(path []string, err error) {
+	var ee *exitError
+	if !errors.As(err, &ee) {
+		err = &exitError{code: 1, err: err}
+	}
+	commandFailed(path, err)
 }
 
 // noHint marks n as one of the words the update hint stays out of: box,
@@ -128,6 +153,7 @@ func buildCommandRoot() *clireg.Node {
 		scheduleCommand(),
 		economicsCommand(),
 		storeCommand(),
+		mediaCommand(),
 		relayCommand(),
 		mailerCommand(),
 		emailCommand(),

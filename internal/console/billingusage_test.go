@@ -375,3 +375,67 @@ func TestBillingPageUsagePDF(t *testing.T) {
 		})
 	}
 }
+
+// TestBillingPageUsageMedia: media minutes beside their limit, digits
+// grouped as the deck asks (pre-flight F10), warned from 80%. With no
+// media pack row (a member's view, or a plan without the pack) the summary
+// lists them; an owner's media pack row carries them instead, once.
+func TestBillingPageUsageMedia(t *testing.T) {
+	for _, paid := range []bool{false, true} {
+		name := "buy"
+		if paid {
+			name = "paid"
+		}
+		t.Run(name, func(t *testing.T) {
+			pf := newBillingPageFixture(t)
+			pf.srv.cfg.PlanCatalog = mediaLimitCatalog(t, 600)
+			if paid {
+				pf.payFor(t, "personal", map[string]int{"email": 1}, nil)
+			}
+			now := time.Now().UTC()
+			putCapRows(t, pf, usageRow(capMedia, 540, now), usageRow(capEmail, 10, now))
+			_, body := pf.page(t, "")
+			for _, want := range []string{"<dt>Media minutes</dt>", "600 media minutes a month",
+				`<dd class="use use-warn">540 of 600 media minutes this month</dd>`} {
+				if !strings.Contains(body, want) {
+					t.Errorf("page missing %q", want)
+				}
+			}
+			putCapRows(t, pf, usageRow(capMedia, 540, now.AddDate(0, -1, 0)))
+			_, body = pf.page(t, "")
+			if strings.Contains(body, "540 of 600 media minutes this month") {
+				t.Error("stale media count displayed")
+			}
+		})
+	}
+	for _, tc := range []struct {
+		plan  string
+		packs map[string]int
+		used  int64
+		use   string
+	}{
+		{"personal", map[string]int{"media": 1}, 540, `<span class="small use">540 of 1,600 media minutes this month</span>`},
+		{"business", nil, 9600, `<span class="small use use-warn">9,600 of 12,000 media minutes this month</span>`},
+	} {
+		t.Run("pack/"+tc.plan, func(t *testing.T) {
+			pf := newBillingPageFixture(t)
+			cat := mediaPlanCatalog(t)
+			cfg, _ := testBillingConfigFrom(t, cat, mediaBookFixture)
+			cfg.Provider = pf.srv.cfg.Billing.Provider
+			pf.srv.cfg.PlanCatalog, pf.srv.cfg.Billing, pf.srv.billing = cat, cfg, newBillingRuntime(cfg)
+			pf.srv.billing.ready.Store(true)
+			pf.payFor(t, tc.plan, tc.packs, func(b *billingAccount) { b.Book = cfg.Book.Version })
+			putCapRows(t, pf, usageRow(capMedia, tc.used, time.Now().UTC()))
+			_, body := pf.page(t, "")
+			row := changeRow(t, body, "media")
+			for _, want := range []string{"Adds 1,000 media minutes a month", tc.use} {
+				if !strings.Contains(row, want) {
+					t.Errorf("media pack row missing %q:\n%s", want, row)
+				}
+			}
+			if strings.Contains(body, "<dt>Media minutes</dt>") {
+				t.Error("the summary repeats what the media pack row shows")
+			}
+		})
+	}
+}

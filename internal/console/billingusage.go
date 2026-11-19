@@ -21,12 +21,12 @@ import (
 // Disk is a per-app limit nothing measures centrally: its limit alone.
 
 // usageCaps are the caps the page shows, in order.
-var usageCaps = []capID{capRunningThings, capStorage, capEmail, capBandwidth, capPDF}
+var usageCaps = []capID{capRunningThings, capStorage, capEmail, capBandwidth, capPDF, capMedia}
 
 // usageCapLabels is each of usageCaps' label key in billingCopy: the usage
 // summary's rows and the billing overview's nearest limit.
 var usageCapLabels = map[capID]string{capRunningThings: "usage.label.running", capStorage: "usage.label.storage",
-	capEmail: "usage.label.email", capBandwidth: "usage.label.bandwidth", capPDF: "usage.label.pdf"}
+	capEmail: "usage.label.email", capBandwidth: "usage.label.bandwidth", capPDF: "usage.label.pdf", capMedia: "usage.label.media"}
 
 // billingUse is a use beside a limit as the page shows it. Level is ""
 // below 80% of the limit, "warn" from 80% up to it, "over" past it.
@@ -86,6 +86,8 @@ func capLimit(l plans.Limits, c capID) int64 {
 		return l.BandwidthBytesMonth
 	case capPDF:
 		return int64(l.PDFRendersMonth)
+	case capMedia:
+		return int64(l.MediaMinutesMonth)
 	}
 	return 0
 }
@@ -136,17 +138,28 @@ func useOfLimit(used map[capID]int64, c capID, limit int64) *billingUse {
 	if c == capPDF {
 		return &billingUse{Text: fmt.Sprintf(billingCopy["usage.pdf"], n, limit), Level: useLevel(c, n, limit)}
 	}
+	if c == capMedia {
+		return &billingUse{Text: fmt.Sprintf(billingCopy["usage.media"], billingCount(n), billingCount(limit)), Level: useLevel(c, n, limit)}
+	}
 	return &billingUse{Text: fmt.Sprintf(billingCopy[key], capAmount(c, n), capAmount(c, limit)), Level: useLevel(c, n, limit)}
+}
+
+// packCap is the measured cap a pack raises, "" for none.
+func packCap(adds plans.Limits) capID {
+	for _, c := range usageCaps {
+		if capLimit(adds, c) > 0 {
+			return c
+		}
+	}
+	return ""
 }
 
 // packUse is a pack row's use: of the limit the pack raises, at the
 // account's limits today, or disk's limit alone; nil when the pack raises
 // nothing the page measures.
 func packUse(used map[capID]int64, adds, limits plans.Limits) *billingUse {
-	for _, c := range usageCaps {
-		if capLimit(adds, c) > 0 {
-			return useOfLimit(used, c, capLimit(limits, c))
-		}
+	if c := packCap(adds); c != "" {
+		return useOfLimit(used, c, capLimit(limits, c))
 	}
 	if adds.DiskBytes > 0 && limits.DiskBytes > 0 {
 		return &billingUse{Text: fmt.Sprintf(billingCopy["usage.disk"], billingBytes(limits.DiskBytes))}
@@ -164,10 +177,13 @@ func addUsage(v *billingView, cat *plans.Catalog, rows []capState, now time.Time
 	}
 	u := &billingUsageView{AsOf: fmt.Sprintf(billingCopy["usage.as_of"], oldest.UTC().Format("2006-01-02 15:04 UTC"))}
 	inPacks := false
+	carried := map[capID]bool{}
 	packs := func(ps []billingPackInput) {
 		for i := range ps {
-			if ps[i].Use = packUse(used, cat.Packs[ps[i].Name].Adds, *v.limits); ps[i].Use != nil {
+			adds := cat.Packs[ps[i].Name].Adds
+			if ps[i].Use = packUse(used, adds, *v.limits); ps[i].Use != nil {
 				inPacks = true
+				carried[packCap(adds)] = true
 			}
 		}
 	}
@@ -192,21 +208,20 @@ func addUsage(v *billingView, cat *plans.Catalog, rows []capState, now time.Time
 	if v.Change != nil {
 		packs(v.Change.Packs)
 	}
-	if !inPacks || v.limits.PDFRendersMonth > 0 {
-		// No pack row carries it (a member, or no packs to change): the
-		// summary lists it instead.
-		for _, c := range usageCaps {
-			// PDFs have no pack row, so their usage always belongs in the summary.
-			if inPacks && c != capPDF {
-				continue
-			}
-			if use := useOfLimit(used, c, capLimit(*v.limits, c)); use != nil {
-				u.Rows = append(u.Rows, billingUsageRow{Label: billingCopy[usageCapLabels[c]], Use: use})
-			}
+	// No pack row carries it (a member, or no packs to change): the
+	// summary lists it instead. PDFs have no pack row, so their usage
+	// always belongs in the summary, and media minutes do whenever no
+	// media pack row shows them (a plan that offers no media pack).
+	for _, c := range usageCaps {
+		if inPacks && c != capPDF && (c != capMedia || carried[capMedia]) {
+			continue
 		}
-		if len(u.Rows) == 0 {
-			return
+		if use := useOfLimit(used, c, capLimit(*v.limits, c)); use != nil {
+			u.Rows = append(u.Rows, billingUsageRow{Label: billingCopy[usageCapLabels[c]], Use: use})
 		}
+	}
+	if !inPacks && len(u.Rows) == 0 {
+		return
 	}
 	v.Usage = u
 }

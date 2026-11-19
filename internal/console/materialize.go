@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/mediajobs"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -39,7 +40,7 @@ import (
 // unreachable bucket must never be what stops an operator removing a
 // membership, which is the emergency this whole verb family exists for.
 func MaterializeAccounts(ctx context.Context, s release.Store, st *Store) (int, error) {
-	return materializeAccounts(ctx, s, st, nil)
+	return materializeAccounts(ctx, s, st, nil, nil)
 }
 
 // materializeAccounts is MaterializeAccounts with unlinkFirst, when not nil,
@@ -47,8 +48,10 @@ func MaterializeAccounts(ctx context.Context, s release.Store, st *Store) (int, 
 // console's Server.unlinkAccountLinks), so its linked apps leave by the
 // unlink path. Without it (the box-side member verb) ReapAccount still
 // revokes the links' rows, and the running console's linkSyncPass finishes
-// them.
-func materializeAccounts(ctx context.Context, s release.Store, st *Store, unlinkFirst func(context.Context, int64)) (int, error) {
+// them. jobs is the console's media job table, whose jobs of a reaped
+// account are retired after the reap (retireReapedMedia); nil retires them
+// with no engine.
+func materializeAccounts(ctx context.Context, s release.Store, st *Store, unlinkFirst func(context.Context, int64), jobs *mediajobs.Jobs) (int, error) {
 	if s == nil {
 		return 0, nil
 	}
@@ -132,9 +135,14 @@ func materializeAccounts(ctx context.Context, s release.Store, st *Store, unlink
 			}
 			if err := st.ReapAccount(a.ID, time.Now()); err != nil {
 				log.Printf("console: reap deleted account %s: %v", sqid, err)
-			} else {
-				log.Printf("console: reaped account %s (%s) — its manifest is tombstoned", sqid, a.Name)
+				continue
 			}
+			log.Printf("console: reaped account %s (%s) — its manifest is tombstoned", sqid, a.Name)
+			// Its media jobs go with it: none may dispatch for an account
+			// that is gone, and a running task is stopped (Task 7 fix
+			// round 1). Best effort, after the reap: nothing is left to
+			// refuse.
+			retireReapedMedia(ctx, st, jobs, sqid)
 			continue
 
 		case a != nil:
@@ -461,8 +469,8 @@ func MaterializeApps(ctx context.Context, s release.Store, st *Store, claimEnabl
 // up if we can, log and carry on if we cannot. Separated from
 // MaterializeAccounts so the failure policy lives in ONE place rather than
 // being re-decided by the server, the member verb and whatever comes next.
-func materializeQuietly(ctx context.Context, s release.Store, st *Store, unlinkFirst func(context.Context, int64), claimEnabled ...bool) {
-	if _, err := materializeAccounts(ctx, s, st, unlinkFirst); err != nil {
+func materializeQuietly(ctx context.Context, s release.Store, st *Store, unlinkFirst func(context.Context, int64), jobs *mediajobs.Jobs, claimEnabled ...bool) {
+	if _, err := materializeAccounts(ctx, s, st, unlinkFirst, jobs); err != nil {
 		log.Printf("console: could not materialize accounts from the bucket: %v", err)
 	}
 	// After accounts, always: a reaped account's app rows are gone with it, so

@@ -284,30 +284,86 @@ locals {
     Version   = "2012-10-17"
     Statement = local.managed_console_statements
   })
-  # Every other inline policy this role can carry in fixed mode. IAM caps
-  # their total at 10,240 characters without whitespace (jsonencode writes
-  # none), and the console host already carries most of them.
-  host_inline_policies = concat(
+  # Every inline policy this module puts on the role, the fleet grant's inline
+  # copy apart. IAM caps their total at 10,240 characters without whitespace
+  # (jsonencode writes none), and the console host already carries most of
+  # them. A new inline policy on this role belongs here; customer-managed
+  # policies do not count toward the total.
+  host_inline_policies_other = concat(
     [aws_iam_role_policy.host_buckets.policy, aws_iam_role_policy.host_metrics.policy, aws_iam_role_policy.host_terminations.policy],
-    aws_iam_role_policy.host_route53[*].policy, aws_iam_role_policy.host_steering[*].policy,
-    aws_iam_role_policy.host_costexplorer[*].policy, aws_iam_role_policy.host_ssm_parameter_scope[*].policy,
+    aws_iam_role_policy.host_route53[*].policy, aws_iam_role_policy.host_ingress_drain[*].policy,
+    aws_iam_role_policy.host_steering[*].policy, aws_iam_role_policy.host_costexplorer[*].policy,
+    aws_iam_role_policy.host_ssm_parameter_scope[*].policy,
     aws_iam_role_policy.host_release_key_deny[*].policy, aws_iam_role_policy.host_store[*].policy,
     aws_iam_role_policy.host_console_mail[*].policy, aws_iam_role_policy.host_store_scan[*].policy,
-    aws_iam_role_policy.alert_publish[*].policy,
+    aws_iam_role_policy.alert_publish[*].policy, aws_iam_role_policy.group[*].policy,
   )
+  # All of them, the inline fleet copy included while it exists.
+  host_inline_policies = concat(local.host_inline_policies_other, aws_iam_role_policy.host_managed_fleets[*].policy)
 }
 
-resource "aws_iam_role_policy" "host_managed_fleets" {
-  count  = var.managed_fleets_enabled ? 1 : 0
+# The console grant is a customer-managed policy attached to the role, so it
+# stays outside the role's inline total; it grows with each managed region.
+#
+# Moving it must not leave a live role without the grant, so the move takes
+# two applies. While managed_fleets_inline_retired is false the module keeps
+# the old inline copy and attaches the managed one beside it, so the first
+# apply only adds. Setting it true removes the inline copy. The inline total
+# counts that copy while it exists.
+#
+# A grant too long for a managed policy (more regions than about two) works as
+# it did before this change while the input is false: inline copy only, no
+# managed copy. It is refused only once the inline copy would be retired.
+locals {
+  managed_fleets_policy_fits = length(local.managed_console_policy) <= 6144
+  host_managed_fleets_copy   = var.managed_fleets_enabled && (local.managed_fleets_policy_fits || var.managed_fleets_inline_retired)
+}
+
+resource "aws_iam_policy" "host_managed_fleets" {
+  count  = local.host_managed_fleets_copy ? 1 : 0
   name   = "${var.iam_name}-managed-fleets"
-  role   = aws_iam_role.host.id
   policy = local.managed_console_policy
   lifecycle {
     # Fail the plan, not the middle of an apply. Unknown lengths (a policy
     # naming a resource this apply creates) are checked at apply instead.
+    # The only check on this resource, so a test can pin a refusal to it.
     precondition {
-      condition     = sum(concat([length(local.managed_console_policy)], [for p in local.host_inline_policies : length(p)])) <= 10240
-      error_message = "With the managed fleet grant this host role's inline policies exceed IAM's 10,240-character total. Name fewer managed fleet regions, subnets or security groups, or turn off a grant this host does not need."
+      condition     = local.managed_fleets_policy_fits
+      error_message = "The managed fleet grant has too many regions for a customer-managed policy (6,144 characters), so its inline copy cannot be retired yet. Set managed_fleets_inline_retired back to false, or name fewer managed fleet regions, subnets or security groups."
+    }
+  }
+}
+
+resource "aws_iam_role_policy_attachment" "host_managed_fleets" {
+  count      = local.host_managed_fleets_copy ? 1 : 0
+  role       = aws_iam_role.host.name
+  policy_arn = aws_iam_policy.host_managed_fleets[0].arn
+  lifecycle {
+    # Once the inline copy is retired the total is checked here; before
+    # that, on the inline copy. Only this module's inline policies: a root
+    # that puts its own inline policy on this role must check the role's
+    # total itself.
+    precondition {
+      condition     = !var.managed_fleets_inline_retired || sum([for p in local.host_inline_policies : length(p)]) <= 10240
+      error_message = "This host role's inline policies exceed IAM's 10,240-character total. Turn off a grant this host does not need."
+    }
+  }
+}
+
+# The inline copy, kept until managed_fleets_inline_retired. Temporary: it
+# and the variable go once every root has retired it.
+resource "aws_iam_role_policy" "host_managed_fleets" {
+  count  = var.managed_fleets_enabled && !var.managed_fleets_inline_retired ? 1 : 0
+  name   = "${var.iam_name}-managed-fleets"
+  role   = aws_iam_role.host.id
+  policy = local.managed_console_policy
+  lifecycle {
+    # The check this grant carried before it moved: fail the plan, not the
+    # middle of an apply. It counts its own text and every other inline
+    # policy, the same total as local.host_inline_policies.
+    precondition {
+      condition     = sum(concat([length(local.managed_console_policy)], [for p in local.host_inline_policies_other : length(p)])) <= 10240
+      error_message = "With the managed fleet grant this host role's inline policies exceed IAM's 10,240-character total. Name fewer managed fleet regions, subnets or security groups, turn off a grant this host does not need, or retire the inline copy (managed_fleets_inline_retired)."
     }
   }
 }

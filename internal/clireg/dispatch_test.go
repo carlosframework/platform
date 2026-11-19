@@ -2,6 +2,7 @@ package clireg
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -270,6 +271,63 @@ func TestDispatchErrorWithoutOnErrorPanics(t *testing.T) {
 		}
 	}()
 	Dispatch(root, []string{"auth", "login"})
+}
+
+// TestDispatchErrReturnsUnhandled: DispatchErr returns, with the path, the
+// error a leaf or a FallbackErr returned when no OnError on the path takes
+// it, and nil when one does or nothing failed.
+func TestDispatchErrReturnsUnhandled(t *testing.T) {
+	boom := errors.New("e")
+	var handledBy []string
+	root := &Node{
+		Name:     "carlos",
+		Fallback: func(_, _ []string) {},
+		Children: []*Node{{
+			Name:        "media",
+			FallbackErr: func(args, _ []string) error { return fmt.Errorf("usage %q: %w", args, boom) },
+			Children: []*Node{
+				{Name: "convert", Audience: Customer, Run: func(*Invocation) error { return boom }},
+				{Name: "status", Audience: Customer, Run: func(*Invocation) error { return nil }},
+			},
+		}, {
+			Name:        "auth",
+			OnError:     func(path []string, err error) { handledBy = append(handledBy, strings.Join(path, " ")) },
+			FallbackErr: func(_, _ []string) error { return boom },
+			Children:    []*Node{{Name: "login", Audience: Customer, Run: func(*Invocation) error { return boom }}},
+		}},
+	}
+	if errs := Validate(root); len(errs) != 0 {
+		t.Fatalf("a branch with only FallbackErr does not validate: %v", errs)
+	}
+	for _, tc := range []struct {
+		args []string
+		want error
+		last string
+	}{
+		{[]string{"media", "convert"}, boom, "convert"},
+		{[]string{"media", "status"}, nil, "status"},
+		{[]string{"media", "nope"}, boom, "media"},
+		{[]string{"auth", "login"}, nil, "login"},
+		{[]string{"auth"}, nil, "auth"},
+	} {
+		path, err := DispatchErr(root, tc.args)
+		if !errors.Is(err, tc.want) || (tc.want == nil && err != nil) {
+			t.Errorf("DispatchErr(%q) = %v, want %v", tc.args, err, tc.want)
+		}
+		if got := path[len(path)-1].Name; got != tc.last {
+			t.Errorf("DispatchErr(%q) path ends at %q, want %q", tc.args, got, tc.last)
+		}
+	}
+	if want := []string{"auth login", "auth"}; !reflect.DeepEqual(handledBy, want) {
+		t.Errorf("auth's OnError saw %q, want %q", handledBy, want)
+	}
+	// Dispatch keeps its contract: an unhandled FallbackErr error panics.
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("Dispatch did not panic on an unhandled FallbackErr error")
+		}
+	}()
+	Dispatch(root, []string{"media"})
 }
 
 func TestRawArgs(t *testing.T) {

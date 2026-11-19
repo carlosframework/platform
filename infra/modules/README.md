@@ -137,6 +137,12 @@ Port 3310 is open only while a self-test has passed against the clamd process ru
 
 Outputs: `clamd_addr` (set as the console's `CARLOS_CLAMD_ADDR`), `stream_max_bytes` (set as `CARLOS_CLAMD_MAX_BYTES`), `instance_id`, `security_group_id`.
 
+## media-engine
+
+Media conversion: one Fargate task per conversion, in a private VPC with no route to the internet. The module creates the image repository, the network and its endpoints, a DNS firewall, the IAM roles, a task definition for each preset and class, and a reaper for tasks left running too long. Apply it once to create the repository, push the image, then apply again with the image's `digest`, `built_at` and `ffmpeg` values from `image.json`. The module's `README.md` has the steps and the checks to pass before turning conversion on.
+
+Outputs: `carlos_media_engine` (set as the console's `CARLOS_MEDIA_ENGINE`), `repository_url`, `cluster_arn`, `conversion_role_arn`.
+
 ## region-remote-host
 
 What an off-cloud CARLOS host needs from AWS when there is no EC2

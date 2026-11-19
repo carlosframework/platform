@@ -306,6 +306,7 @@ var jobLabels = map[string]string{
 	"StartInfraPass":                "Architecture",
 	"StartScanPass":                 "Virus scan",
 	"StartScanDrain":                "Scan queue",
+	"StartMediaPass":                mediaCopy["jobs.label.media_pass"],
 	"StartExpiryPass":               "Temporary app expiry",
 	"StartPlanLimitsPass":           "Plan limits",
 	"StartPlanGracePass":            "Plan grace",

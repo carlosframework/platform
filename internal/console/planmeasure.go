@@ -63,6 +63,13 @@ func (s *Server) measureCaps(ctx context.Context, acct *Account, l *plans.Limits
 		n, err := s.store.AccountPDFRenders(ctx, acct.Sqid, pdfMonthStart(now))
 		put(capPDF, n, int64(l.PDFRendersMonth), err)
 	}
+	if l.MediaMinutesMonth > 0 {
+		// The door's figure (mediaFairUse): settled charges in the UTC
+		// month each job ended, so a job that ends after midnight on the
+		// last day counts in the month it ended.
+		n, err := s.mediaJobs().ChargedMinutes(ctx, acct.Sqid, pdfMonthStart(now))
+		put(capMedia, n, int64(l.MediaMinutesMonth), err)
+	}
 	return got, errs
 }
 

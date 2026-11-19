@@ -307,7 +307,7 @@ var planExemptSites = []string{
 	// EffectiveLimitsContext, which asks.
 	"EnsureDefaultPlans", "publishAccountLimits", "EffectiveLimitsContext",
 	// Caps and lifecycle (req 2).
-	"checkMemberCap", "pdfPlanCheck", "lapseEligible", "planBanner", "writePlanWarnings",
+	"checkMemberCap", "pdfPlanCheck", "mediaAllowance", "lapseEligible", "planBanner", "writePlanWarnings",
 	"transitionAccountPlan",
 	// Free accounts (req 3).
 	"checkNewFreeAccount",

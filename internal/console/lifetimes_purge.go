@@ -241,11 +241,27 @@ func (s *Server) sweepTrashedApp(ctx context.Context, a release.TrashedApp, now 
 		s.lifetimeLogHourly("trash-sweep "+a.Account+"/"+a.App, "console: trash sweep: %s/%s has email estate; not purging it. Delete it from the Trash page", a.Account, a.App)
 		return
 	}
-	if lifetimesUnit(ctx) {
-		err = s.purgeAppWithLifetimes(ctx, a.Account, a.App, tomb.DeletedAt, now)
-	} else {
-		s.noteRecordDeletion(a.Account, a.App, time.Now()) // the canary-retire guard's evidence, first (#415)
-		err = release.PurgeAppIfTrashedAt(ctx, s.cfg.Releases, s.cfg.ReleasePub, a.Account, a.App, tomb.DeletedAt, now)
+	// The purge's own guards first, at the marker's clock: a purge they
+	// refuse (store estate, a production flag) retires no media job. Then
+	// the app's media jobs, before any purge step: while a task is still
+	// stopping the sweep leaves the app for a later run (media conversion
+	// spec §5.3). Both purges below run the guards again.
+	err = release.PurgeAppGuards(ctx, s.cfg.Releases, s.cfg.ReleasePub, a.Account, a.App, tomb.DeletedAt, now)
+	if err == nil {
+		if refusal, err := s.mediaPurgeRetire(ctx, a.Account, a.App); err != nil {
+			log.Printf("console: trash sweep: retire the media jobs of %s/%s: %v; not purging", a.Account, a.App, err)
+			jobFailed(ctx, fmt.Errorf("trash sweep: retire the media jobs of %s/%s: %w", a.Account, a.App, err))
+			return
+		} else if refusal != "" {
+			s.lifetimeLogHourly("trash-sweep "+a.Account+"/"+a.App, "console: trash sweep: %s/%s: %s Not purging it this run.", a.Account, a.App, refusal)
+			return
+		}
+		if lifetimesUnit(ctx) {
+			err = s.purgeAppWithLifetimes(ctx, a.Account, a.App, tomb.DeletedAt, now)
+		} else {
+			s.noteRecordDeletion(a.Account, a.App, time.Now()) // the canary-retire guard's evidence, first (#415)
+			err = release.PurgeAppIfTrashedAt(ctx, s.cfg.Releases, s.cfg.ReleasePub, a.Account, a.App, tomb.DeletedAt, now)
+		}
 	}
 	if err != nil {
 		log.Printf("console: trash sweep: purge %s/%s: %v", a.Account, a.App, err)

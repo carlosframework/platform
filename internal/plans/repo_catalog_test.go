@@ -143,6 +143,9 @@ func TestNewFieldsKeepOldIDs(t *testing.T) {
 		if p.KeptStorage != nil || p.Limits.EmailPerHour != 0 || p.Limits.StorageScanRequired {
 			t.Fatal("example catalog grew a #1076 field")
 		}
+		if p.Limits.MediaMinutesMonth != 0 {
+			t.Fatal("example catalog grew media_minutes_month")
+		}
 	}
 }
 

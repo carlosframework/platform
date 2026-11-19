@@ -16,13 +16,14 @@ const (
 	capEmail         capID = "email"          // sends, per UTC day
 	capBandwidth     capID = "bandwidth"      // bytes, per UTC month
 	capPDF           capID = "pdf"            // renders, per UTC month
+	capMedia         capID = "media"          // allowance minutes charged, per UTC month (internal/mediajobs)
 	capAwakeHours    capID = "awake_hours"    // hours, per UTC month
 	capSidecars      capID = "sidecars"       // workers beyond the per-app cap, summed; lapse only
 	capCustomDomains capID = "custom_domains" // custom domains on a plan without them; lapse only
 )
 
 // capOrder is the order caps are listed in, everywhere.
-var capOrder = []capID{capRunningThings, capStorage, capEmail, capBandwidth, capPDF, capAwakeHours, capSidecars, capCustomDomains}
+var capOrder = []capID{capRunningThings, capStorage, capEmail, capBandwidth, capPDF, capMedia, capAwakeHours, capSidecars, capCustomDomains}
 
 // leftoverCap names the caps only a lapse measures (plans 4d): what an
 // account kept from a plan it no longer has. Their level is ok (nothing
@@ -63,27 +64,28 @@ func capPeriod(c capID, now time.Time) string {
 	switch c {
 	case capEmail:
 		return now.UTC().Format("2006-01-02")
-	case capBandwidth, capPDF, capAwakeHours:
+	case capBandwidth, capPDF, capMedia, capAwakeHours:
 		return now.UTC().Format("2006-01")
 	}
 	return ""
 }
 
-// hasCeiling: email, bandwidth, PDFs and awake hours give grace "up to 2x"
-// (spec §6), so 2x is a level of its own. Counts and sizes do not.
+// hasCeiling: email, bandwidth, PDFs, media minutes and awake hours give
+// grace "up to 2x" (spec §6), so 2x is a level of its own. Counts and sizes
+// do not.
 func hasCeiling(c capID) bool {
-	return c == capEmail || c == capBandwidth || c == capPDF || c == capAwakeHours
+	return c == capEmail || c == capBandwidth || c == capPDF || c == capMedia || c == capAwakeHours
 }
 
 // graceEnd is when grace started at first runs out (spec §6): 7 days for
 // counts and sizes, the rest of the UTC day for email, the rest of the
-// UTC month for bandwidth, PDFs and awake hours.
+// UTC month for bandwidth, PDFs, media minutes and awake hours.
 func graceEnd(c capID, first time.Time) time.Time {
 	u := first.UTC()
 	switch c {
 	case capEmail:
 		return time.Date(u.Year(), u.Month(), u.Day()+1, 0, 0, 0, 0, time.UTC)
-	case capBandwidth, capPDF, capAwakeHours:
+	case capBandwidth, capPDF, capMedia, capAwakeHours:
 		return time.Date(u.Year(), u.Month()+1, 1, 0, 0, 0, 0, time.UTC)
 	}
 	return u.Add(7 * 24 * time.Hour)

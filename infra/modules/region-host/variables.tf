@@ -300,6 +300,12 @@ variable "store_scanning" {
   default     = false
 }
 
+variable "store_conversion" {
+  description = "Let this host's role check and set the bucket settings media conversion and browser uploads rely on, for buckets under store_bucket_prefix, and let store users list and abort their multipart uploads. Off by default: the role gets no new grant and the store user boundary does not change. Set it only on the box that runs the console, together with CARLOS_STORE_CONVERSION=1 on the console. Requires a dedicated store_bucket_prefix ending in -store-, such as carlos-store-, that none of the deployment, data or sibling staging buckets start with and that does not overlap managed_fleet_bucket_prefix. With managed fleets on, managed_fleets_inline_retired must be true."
+  type        = bool
+  default     = false
+}
+
 variable "relay" {
   description = "Open the platform STUN/TURN relay's ports (udp+tcp 3478, udp 49152-65535). Off by default; a box also needs /etc/carlos/relay-masters before the unit starts."
   type        = bool
@@ -493,6 +499,13 @@ variable "managed_fleets_regions" {
     )
     error_message = "A subnet or security group belongs to one region, so the same ID cannot appear under two regions in managed_fleets_regions."
   }
+}
+
+variable "managed_fleets_inline_retired" {
+  description = "Temporary, for moving the managed fleet grant to a customer-managed policy without a gap. Leave it false for the first apply after upgrading: the role keeps its inline copy and gains the managed one when the grant fits IAM's 6,144-character customer-managed policy limit. If the grant is too large, the module keeps the inline copy and refuses setting it true until the grant fits. Then set it true and apply again to remove the inline copy. store_conversion with managed fleets on requires it to be true. This variable goes once every root has set it."
+  type        = bool
+  default     = false
+  nullable    = false
 }
 
 variable "managed_fleet_bucket_prefix" {

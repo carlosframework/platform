@@ -404,6 +404,45 @@ func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Depl
 	return rec, nil
 }
 
+// claimRawConvergePolicyIn rewrites the store user's inline policy from the
+// current record, and does nothing else (ErrNotProvisioned for a store the
+// walk never provisioned): step 2 of the grant walk alone. It
+// runs EnsureUser exactly as the walk does (the user, if somehow absent, is
+// created again under the boundary; the policy is recomputed from the
+// record's Scanning.Enforce and WritesDenied and written wholesale), with
+// the bucket the grant chose. It never reaps or mints a key, never touches
+// delivered config, never writes the record (so no seed mark moves), and
+// never creates a bucket. That makes it the convergence for a door that
+// needs the policy current and must leave a member's live credential
+// alone, whatever state the delivery is in (`carlos store uploads enable`:
+// the multipart actions storePolicyJSON grants every store).
+func claimRawConvergePolicyIn(ctx context.Context, s release.Store, p Provisioner, acct, app, env string) (*Record, error) {
+	rec, _, err := GetIn(ctx, s, acct, app, env)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil || rec.Grant == nil || rec.Provisioned == nil {
+		return nil, ErrNotProvisioned
+	}
+	bucket := rec.Grant.Bucket
+	if bucket == "" || bucket != rec.Provisioned.Bucket || !ValidBucketName(bucket) {
+		return nil, fmt.Errorf("objstore: store %s/%s names bucket %q in its grant and %q as provisioned; run the grant to repair it",
+			acct, app, rec.Grant.Bucket, rec.Provisioned.Bucket)
+	}
+	user := UserNameIn(acct, app, env)
+	if !ValidUserName(user) {
+		return nil, fmt.Errorf("objstore: IAM user name %q is %d characters, over AWS's %d", user, len(user), MaxIAMUserName)
+	}
+	var deny *DenyTag
+	if rec.Scanning != nil {
+		deny = rec.Scanning.Enforce
+	}
+	if _, err := p.EnsureUser(ctx, user, UserPath, "arn:aws:s3:::"+bucket, deny, rec.WritesDenied != nil); err != nil {
+		return nil, fmt.Errorf("objstore: ensure user %s: %w", user, err)
+	}
+	return rec, nil
+}
+
 // Rotate mints a fresh key, delivers it, and leaves the OLD key active (§8).
 // That overlap is the whole point: adoption swaps a symlink, it does not
 // restart processes, so at the instant the new credentials land there are
@@ -943,6 +982,16 @@ func GrantIn(ctx context.Context, s release.Store, p Provisioner, d Deployment, 
 func GrantInFor(ctx context.Context, s release.Store, p Provisioner, d Deployment, seal appconfig.Sealer, acct, app, env, actor, source, adoptBucket, seed string, now time.Time) (claimResult0 *Record, claimResult1 error) {
 	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "objstore.GrantIn", func(claimContext context.Context) error {
 		claimResult0, claimResult1 = claimRawGrantIn(claimContext, s, p, d, seal, acct, app, env, actor, source, adoptBucket, seed, now)
+		return claimResult1
+	})
+	return
+}
+
+// ConvergePolicyIn is claimRawConvergePolicyIn inside the app mutation, as
+// every walk is.
+func ConvergePolicyIn(ctx context.Context, s release.Store, p Provisioner, acct, app, env string) (claimResult0 *Record, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "objstore.ConvergePolicyIn", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawConvergePolicyIn(claimContext, s, p, acct, app, env)
 		return claimResult1
 	})
 	return

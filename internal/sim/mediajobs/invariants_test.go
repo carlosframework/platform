@@ -1,0 +1,535 @@
+package mediajobs
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"time"
+
+	"github.com/carlosframework/platform/internal/media"
+)
+
+// The invariants, verbatim from spec §5.3 and plan 2 Task 1:
+//
+//   - I1. Discoverable. Every job that is not terminal and settled is a
+//     queued or running row, and the pass finds work only by querying
+//     rows. Checked: such a row's state is queued or running, and every
+//     task ECS shows running belongs to a row with that execution and
+//     task_stopped 0, and no execution is Run more than GrantMintSlack
+//     after its row's dispatch (a stalled launch the row's recovery and
+//     cleanup bounds no longer cover).
+//   - I2. Charged exactly once. settled goes from false to true in the
+//     transaction that writes charged_ms and the terminal state, and
+//     nothing writes charged_ms afterwards. Checked: settled exactly when
+//     terminal; no charge on an unsettled row; a settled row's state,
+//     charged_ms, source_ms and error never change.
+//   - I3. Never undercharged. charged_ms is at least the time ECS reports
+//     the task ran, or the row's full bound when ECS cannot say. Amended
+//     by A5: this holds for a row whose task was observed (it settled
+//     with a task ARN), checked against the last record ECS showed for
+//     the execution, kept after it expires, and with none the full bound.
+//     A row engine_lost with an ARN is charged exactly its full bound, as
+//     before; one with none is charged 0. A row is never settled without
+//     an ARN after the job table was shown its task (an ARN from Run, or
+//     ListByStartedBy found it). A row that gives its execution up
+//     uncharged (back to queued) had no task of it that ran (branch
+//     review round 1, P2-1).
+//   - I4. Obligations retained. A row that is unsettled, has cleanup_due
+//     set, or has task_stopped false is never deleted.
+//   - I5. One execution. A done row's outputs are the keys of its own
+//     execution_id, and no other execution ever held a request for them.
+//     Checked also: they were never deleted, and no execution's outputs
+//     are granted more than GrantMintSlack after its row's dispatch (a PUT
+//     could then land after the row's cleanup deleted the outputs).
+//   - I6. Capacity. The number of rows with a dispatched execution and
+//     task_stopped false never exceeds the dispatch cap, whatever their
+//     state or retirement: per class, deployment-wide and per account.
+//   - I7. Store lifetime. No row is admitted, dispatched or committed
+//     against a store incarnation other than its own, and a store is not
+//     destroyed while one of its rows has task_stopped false.
+//   - I8. Allowance. For every account with a limit, charged plus
+//     reserved this UTC month never exceeds twice the limit, in units,
+//     with a done row charged w × source_ms. Every settled row's charge
+//     is at least 0 and at most its reservation, and no execution is
+//     dispatched or run on a revision the fake engine marks misconfigured.
+//   - I9. No release while a task might exist (whole-branch review round
+//     2, A5). A row frees its place (task_stopped false to true) only when
+//     ECS's record shows its task stopped, or no Run of its execution
+//     could have made a task (none was made, or it was definitively
+//     rejected), or it settles engine_lost past its bound; it goes back to
+//     queued only on the first two. Each execution is Run at most once.
+//
+// Two progress checks run around each cleanup and prune action, since a
+// nil error is not proof of work (a Cleanup whose UPDATE matched nothing
+// passed every invariant above):
+//
+//   - P1. Cleanup progress. With deletes that succeed, every row whose
+//     cleanup was due (cleanup_due in (0, now], task_stopped) has
+//     cleanup_due 0 after Cleanup, its result object is gone, and its
+//     three outputs are gone unless it is done.
+//   - P2. Prune progress. Every row Prune may delete (settled, stopped,
+//     cleaned, retired or failed, ended FailedRetention ago) is gone after
+//     it, and every other row is still there.
+//
+// MODEL is the simulation's own consistency; ERR an error the job table
+// answered that the fakes did not cause.
+
+// row is one media_jobs row as raw SQL reads it.
+type row struct {
+	Account, App, Incarnation, JobID, Key, ETag string
+	Bytes                                       int64
+	Preset, Class, Bucket, State                string
+	SubmittedAt                                 int64
+	Execution, TaskARN                          string
+	DispatchedAt, GrantedS, DeadlineS           int64
+	TaskStopped                                 bool
+	StartFailures                               int
+	ChargedMS                                   int64
+	Settled                                     bool
+	SourceMS                                    int64
+	Result, Error                               string
+	CleanupDue, RetiredAt, EndedAt              int64
+}
+
+const rowColumns = `account, app, incarnation, job_id, key, etag, bytes, preset, class, bucket, state, submitted_at,
+	execution_id, task_arn, dispatched_at, granted_s, deadline_s, task_stopped, start_failures, charged_ms,
+	settled, source_ms, result, error, cleanup_due, retired_at, ended_at`
+
+func (r row) id() string {
+	return r.Account + "/" + r.App + "/" + r.Incarnation + "/" + r.JobID
+}
+
+func (r row) app() appRef { return appRef{r.Account, r.App} }
+
+func (r row) terminal() bool { return r.State == "done" || r.State == "failed" }
+
+// readRows reads every row, ordered by its key.
+func (w *world) readRows() []row {
+	rs, err := w.db.Query(`SELECT ` + rowColumns + ` FROM media_jobs ORDER BY account, app, incarnation, job_id`)
+	if err != nil {
+		w.fail("MODEL", "read rows: %v", err)
+		return nil
+	}
+	defer rs.Close()
+	var out []row
+	for rs.Next() {
+		var r row
+		if err := rs.Scan(&r.Account, &r.App, &r.Incarnation, &r.JobID, &r.Key, &r.ETag, &r.Bytes, &r.Preset, &r.Class, &r.Bucket, &r.State, &r.SubmittedAt,
+			&r.Execution, &r.TaskARN, &r.DispatchedAt, &r.GrantedS, &r.DeadlineS, &r.TaskStopped, &r.StartFailures, &r.ChargedMS,
+			&r.Settled, &r.SourceMS, &r.Result, &r.Error, &r.CleanupDue, &r.RetiredAt, &r.EndedAt); err != nil {
+			w.fail("MODEL", "scan row: %v", err)
+			return nil
+		}
+		out = append(out, r)
+	}
+	if err := rs.Err(); err != nil {
+		w.fail("MODEL", "read rows: %v", err)
+	}
+	return out
+}
+
+// insertRow writes a row directly (the checker's witnesses and fixtures).
+func (w *world) insertRow(r row) {
+	_, err := w.db.Exec(`INSERT INTO media_jobs (`+rowColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		r.Account, r.App, r.Incarnation, r.JobID, r.Key, r.ETag, r.Bytes, r.Preset, r.Class, r.Bucket, r.State, r.SubmittedAt,
+		r.Execution, r.TaskARN, r.DispatchedAt, r.GrantedS, r.DeadlineS, r.TaskStopped, r.StartFailures, r.ChargedMS,
+		r.Settled, r.SourceMS, r.Result, r.Error, r.CleanupDue, r.RetiredAt, r.EndedAt)
+	if err != nil {
+		panic(fmt.Sprintf("insert row: %v", err))
+	}
+}
+
+// reservation is what a dispatched row may cost at most, in units:
+// w × max(granted_s, deadline_s + stop grace), in milliseconds.
+func reservation(r row) int64 {
+	if r.Execution == "" {
+		return 0
+	}
+	ms := r.GrantedS * 1000
+	if b := (r.DeadlineS + int64(media.StopGrace/time.Second)) * 1000; b > ms {
+		ms = b
+	}
+	return media.WeightTenths(r.Preset) * ms
+}
+
+// charge is a settled row's charge in units: w × source_ms for done,
+// w × charged_ms otherwise.
+func charge(r row) int64 {
+	ms := r.ChargedMS
+	if r.State == "done" {
+		ms = r.SourceMS
+	}
+	if ms > math.MaxInt64/10 {
+		return math.MaxInt64 // never wraps to a small figure
+	}
+	return media.WeightTenths(r.Preset) * ms
+}
+
+// satAdd adds without wrapping past math.MaxInt64.
+func satAdd(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+func monthStart(t time.Time) time.Time {
+	t = t.UTC()
+	return time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, time.UTC)
+}
+
+// check evaluates I1 to I9 and keeps the snapshot the cross-step checks
+// (I2, I4, and I7's transitions) compare against.
+func check(w *world) {
+	rows := w.readRows()
+	cur := map[string]row{}
+	for _, r := range rows {
+		cur[r.id()] = r
+	}
+	byExec := map[string]row{}
+	for _, r := range rows {
+		if r.Execution != "" {
+			byExec[r.Execution] = r
+		}
+	}
+	tasks := w.engine.Tasks()
+	for _, t := range tasks {
+		w.ecs[t.StartedBy] = t
+	}
+
+	// I1.
+	for _, r := range rows {
+		if !(r.terminal() && r.Settled) && r.State != "queued" && r.State != "running" {
+			w.fail("I1", "row %s is %q, settled %v: not terminal and settled, yet neither queued nor running", shortID(r.JobID), r.State, r.Settled)
+		}
+	}
+	for _, t := range tasks {
+		if t.Stopped {
+			continue
+		}
+		if r, ok := byExec[t.StartedBy]; !ok || r.TaskStopped {
+			w.fail("I1", "task %s runs, and no row with task_stopped 0 holds its execution", t.ARN)
+		}
+	}
+
+	// I2.
+	for _, r := range rows {
+		if r.Settled != r.terminal() {
+			w.fail("I2", "row %s is %q with settled %v", shortID(r.JobID), r.State, r.Settled)
+		}
+		if !r.Settled && r.ChargedMS != 0 {
+			w.fail("I2", "row %s is charged %d ms before it settled", shortID(r.JobID), r.ChargedMS)
+		}
+	}
+	for id, p := range w.prev {
+		if !p.Settled {
+			continue
+		}
+		if r, ok := cur[id]; ok && (!r.Settled || r.State != p.State || r.ChargedMS != p.ChargedMS || r.SourceMS != p.SourceMS || r.Error != p.Error) {
+			w.fail("I2", "settled row %s changed: %s %d ms (source %d, %q) became %s %d ms (source %d, %q), settled %v",
+				shortID(p.JobID), p.State, p.ChargedMS, p.SourceMS, p.Error, r.State, r.ChargedMS, r.SourceMS, r.Error, r.Settled)
+		}
+	}
+
+	// I3.
+	for _, r := range rows {
+		if !r.Settled || !r.terminal() || r.Execution == "" {
+			continue
+		}
+		t, seen := w.ecs[r.Execution]
+		bound := (r.DeadlineS + int64(media.StopGrace/time.Second)) * 1000
+		if p, had := w.prev[r.id()]; had && !p.Settled && r.Error == media.CodeEngineLost {
+			if r.TaskARN == "" {
+				w.events["engine-lost-unobserved"]++
+			} else {
+				w.events["engine-lost-observed"]++
+			}
+		}
+		switch {
+		case seen && !t.Stopped:
+			w.fail("I3", "row %s settled at %d ms while its task %s still runs", shortID(r.JobID), r.ChargedMS, t.ARN)
+		case r.TaskARN == "" && w.observed[r.Execution]:
+			w.fail("I3", "row %s settled %s with no ARN, though the job table was shown its task", shortID(r.JobID), r.State)
+		case r.TaskARN == "" && r.Error == media.CodeEngineLost && r.ChargedMS != 0:
+			w.fail("I3", "row %s is engine_lost with no task observed, charged %d ms, want 0", shortID(r.JobID), r.ChargedMS)
+		case r.TaskARN == "":
+			// No task observed: nothing to charge. A task that ran unseen
+			// by every recovery read is the one undercharge A5 accepts.
+		case r.Error == media.CodeEngineLost && r.ChargedMS != bound:
+			w.fail("I3", "row %s is engine_lost with its task observed, charged %d ms, want its full bound %d ms", shortID(r.JobID), r.ChargedMS, bound)
+		case seen && !t.StartedAt.IsZero():
+			if ran := t.StoppedAt.Sub(t.StartedAt).Milliseconds(); r.ChargedMS < ran {
+				w.fail("I3", "row %s charged %d ms, ECS reports %d ms", shortID(r.JobID), r.ChargedMS, ran)
+			}
+		case !seen:
+			if r.ChargedMS < bound {
+				w.fail("I3", "row %s charged %d ms, ECS cannot say, full bound %d ms", shortID(r.JobID), r.ChargedMS, bound)
+			}
+		}
+	}
+
+	// I3, never started: a row that gives its execution up and goes back
+	// to queued (a launch rejected or cancelled, or a task that never
+	// started) is charged nothing, so no task of that execution may ever
+	// have run.
+	for id, p := range w.prev {
+		r, ok := cur[id]
+		if !ok || p.Execution == "" || p.Settled || r.Execution == p.Execution {
+			continue
+		}
+		if t, seen := w.ecs[p.Execution]; seen && !t.StartedAt.IsZero() {
+			w.fail("I3", "row %s gave up execution %s uncharged, though its task %s ran", shortID(p.JobID), shortID(p.Execution), t.ARN)
+		}
+	}
+
+	// I9.
+	for id, p := range w.prev {
+		r, ok := cur[id]
+		if !ok || p.Execution == "" || p.TaskStopped || !r.TaskStopped {
+			continue
+		}
+		t, seen := w.ecs[p.Execution]
+		stopped := seen && t.Stopped
+		noTask := !w.mayExist[p.Execution]
+		lost := r.Error == media.CodeEngineLost && w.now.After(lostBound(p))
+		// lost is a failed row, so a row back to queued needs stopped or
+		// noTask.
+		if !stopped && !noTask && !lost {
+			w.fail("I9", "row %s freed its place (%s %q) while a task of execution %s might exist, before its bound", shortID(p.JobID), r.State, r.Error, shortID(p.Execution))
+		}
+		if r.State == "queued" {
+			w.events["requeued"]++
+		}
+	}
+	runs := map[string]int{}
+	for _, r := range w.runs {
+		if runs[r.Execution]++; runs[r.Execution] == 2 {
+			w.fail("I9", "execution %s was Run more than once", shortID(r.Execution))
+		}
+	}
+
+	// I4.
+	for id, p := range w.prev {
+		if _, ok := cur[id]; ok {
+			continue
+		}
+		if !p.Settled || p.CleanupDue != 0 || !p.TaskStopped {
+			w.fail("I4", "row %s was deleted while settled %v, cleanup_due %d, task_stopped %v", shortID(p.JobID), p.Settled, p.CleanupDue, p.TaskStopped)
+		}
+	}
+
+	// I5.
+	deleted := map[string]bool{}
+	for _, k := range w.grants.Deleted {
+		deleted[k] = true
+	}
+	for _, r := range rows {
+		if r.State != "done" {
+			continue
+		}
+		var res media.Result
+		if err := json.Unmarshal([]byte(r.Result), &res); err != nil || res.Execution != r.Execution {
+			w.fail("I5", "done row %s has no result of its own execution (%v)", shortID(r.JobID), err)
+			continue
+		}
+		names := map[string]bool{}
+		for _, o := range res.Outputs {
+			names[o.Name] = true
+		}
+		for _, n := range media.OutputNames(r.Preset) {
+			if !names[n] {
+				w.fail("I5", "done row %s lacks output %s", shortID(r.JobID), n)
+				continue
+			}
+			k := r.Bucket + "/" + media.OutputPrefix(r.Key, r.ETag, r.Preset, r.Execution) + n
+			if g := w.grants.Granted[k]; len(g) != 1 || g[0] != r.Execution {
+				w.fail("I5", "done row %s output %s was granted to %d executions", shortID(r.JobID), n, len(g))
+			}
+			if deleted[k] {
+				w.fail("I5", "done row %s output %s was deleted", shortID(r.JobID), n)
+			}
+		}
+	}
+
+	// I6.
+	deployment := map[string]int{}
+	account := map[string]int{}
+	for _, r := range rows {
+		if r.Execution != "" && !r.TaskStopped {
+			deployment[r.Class]++
+			account[r.Account+"/"+r.Class]++
+		}
+	}
+	caps := map[string][2]int{media.ClassShort: {w.limits.Short, w.limits.AccountShort}, media.ClassLong: {w.limits.Long, w.limits.AccountLong}}
+	for _, class := range []string{media.ClassShort, media.ClassLong} {
+		if n := deployment[class]; n > caps[class][0] {
+			w.fail("I6", "%d %s rows hold places, cap %d", n, class, caps[class][0])
+		}
+		for _, a := range accounts {
+			if n := account[a+"/"+class]; n > caps[class][1] {
+				w.fail("I6", "%s holds %d %s places, cap %d", a, n, class, caps[class][1])
+			}
+		}
+	}
+
+	// I7.
+	store := func(r row) (string, bool) {
+		rec := w.stores.recs[r.app()]
+		if rec == nil || !rec.Exists {
+			return "", false
+		}
+		return rec.Incarnation, true
+	}
+	for _, r := range rows {
+		inc, ok := store(r)
+		if !r.TaskStopped && (!ok || inc != r.Incarnation) {
+			w.fail("I7", "row %s's task may still run, and its store incarnation is gone", shortID(r.JobID))
+		}
+		p, had := w.prev[r.id()]
+		var what string
+		switch {
+		case !had:
+			what = "admitted"
+		case r.State == "running" && r.Execution != "" && r.Execution != p.Execution:
+			what = "dispatched"
+		case r.State == "done" && p.State != "done":
+			what = "committed"
+		}
+		if what != "" && (!ok || inc != r.Incarnation) {
+			w.fail("I7", "row %s was %s against an incarnation that is not its store's", shortID(r.JobID), what)
+		}
+		if what == "dispatched" {
+			if err := w.engine.CheckRevision(ctx, media.ClassKey{Preset: r.Preset, Class: r.Class}); err != nil {
+				w.fail("I8", "row %s was dispatched while its class's revision is refused: %v", shortID(r.JobID), err)
+			}
+		}
+	}
+	for _, d := range w.destroyed {
+		if d.Live > 0 {
+			w.fail("I7", "store %s (%s) was destroyed with %d rows whose task may still run", d.App, shortID(d.Incarnation), d.Live)
+		}
+	}
+	w.destroyed = nil
+
+	// I8.
+	month := monthStart(w.now)
+	next := month.AddDate(0, 1, 0)
+	used := map[string]int64{}
+	for _, r := range rows {
+		switch {
+		case r.Settled && r.EndedAt >= month.UnixMilli() && r.EndedAt < next.UnixMilli():
+			used[r.Account] = satAdd(used[r.Account], charge(r))
+		case !r.Settled && r.State == "running":
+			used[r.Account] = satAdd(used[r.Account], reservation(r))
+		}
+		if r.Settled {
+			if c, res := charge(r), reservation(r); c < 0 || c > res {
+				w.fail("I8", "row %s %s is charged %d units, reservation %d", shortID(r.JobID), r.State, c, res)
+			}
+		}
+	}
+	for _, a := range accounts {
+		if limit := w.allowance[a]; limit > 0 {
+			if most := 2 * limit * 600000; used[a] > most {
+				w.fail("I8", "%s has %d units charged and reserved in %s, twice its limit is %d", a, used[a], month.Format("2006-01"), most)
+			}
+		}
+	}
+	for i := range w.runs {
+		if r := &w.runs[i]; !r.Checked {
+			r.Checked = true
+			if r.Misconfigured != "" {
+				w.fail("I8", "an execution of %s was run on a revision refused for %s", r.Class, r.Misconfigured)
+			}
+			if row, ok := byExec[r.Execution]; ok && r.At.Sub(time.UnixMilli(row.DispatchedAt)) > media.GrantMintSlack {
+				w.fail("I1", "row %s's execution was run %s after its dispatch, past the %s the pass's bounds allow", shortID(row.JobID), r.At.Sub(time.UnixMilli(row.DispatchedAt)), media.GrantMintSlack)
+			}
+		}
+	}
+	for i := range w.grantLog {
+		if g := &w.grantLog[i]; !g.Checked {
+			g.Checked = true
+			if row, ok := byExec[g.Execution]; ok && g.At.Sub(time.UnixMilli(row.DispatchedAt)) > media.GrantMintSlack {
+				w.fail("I5", "row %s's outputs were granted %s after its dispatch, so a PUT could land after its cleanup", shortID(row.JobID), g.At.Sub(time.UnixMilli(row.DispatchedAt)))
+			}
+		}
+	}
+
+	w.prev = cur
+}
+
+// cleanupDue reports whether a row's cleanup is due at now (P1).
+func cleanupDue(r row, now time.Time) bool {
+	return r.CleanupDue > 0 && r.CleanupDue <= now.UnixMilli() && r.TaskStopped
+}
+
+// pruneDue reports whether Prune may delete a row at now (P2), from the
+// spec's rule, not the job table's query.
+func pruneDue(r row, now time.Time) bool {
+	return r.Settled && r.TaskStopped && r.CleanupDue == 0 && (r.RetiredAt > 0 || r.State == "failed") &&
+		r.EndedAt < now.Add(-media.FailedRetention).UnixMilli()
+}
+
+// checkCleanup runs cleanup (the job table's, or a witness's stand-in) and
+// checks P1 against the rows as they were before it. The fake's deletes
+// never fail, so every due row must be cleaned.
+func (w *world) checkCleanup(cleanup func() error) error {
+	before := w.readRows()
+	if err := cleanup(); err != nil {
+		return err
+	}
+	after := map[string]row{}
+	for _, r := range w.readRows() {
+		after[r.id()] = r
+	}
+	for _, b := range before {
+		if !cleanupDue(b, w.now) {
+			continue
+		}
+		a, ok := after[b.id()]
+		if !ok {
+			w.fail("P1", "cleanup deleted row %s", shortID(b.JobID))
+			continue
+		}
+		if a.CleanupDue != 0 {
+			w.fail("P1", "row %s's cleanup was due and is still due after Cleanup", shortID(b.JobID))
+		}
+		if b.Execution == "" {
+			continue
+		}
+		if _, ok := w.grants.Results[b.Execution]; ok {
+			w.fail("P1", "row %s's result object survived its cleanup", shortID(b.JobID))
+		}
+		if b.State == "done" {
+			continue
+		}
+		prefix := b.Bucket + "/" + media.OutputPrefix(b.Key, b.ETag, b.Preset, b.Execution)
+		for _, n := range media.OutputNames(b.Preset) {
+			if _, ok := w.grants.Objects[prefix+n]; ok {
+				w.fail("P1", "%s row %s's output %s survived its cleanup", b.State, shortID(b.JobID), n)
+			}
+		}
+	}
+	return nil
+}
+
+// checkPrune runs prune and checks P2 against the rows before it.
+func (w *world) checkPrune(prune func() error) error {
+	before := w.readRows()
+	if err := prune(); err != nil {
+		return err
+	}
+	after := map[string]bool{}
+	for _, r := range w.readRows() {
+		after[r.id()] = true
+	}
+	for _, b := range before {
+		switch due := pruneDue(b, w.now); {
+		case due && after[b.id()]:
+			w.fail("P2", "row %s (%s, ended %s) may be pruned and was kept", shortID(b.JobID), b.State, time.UnixMilli(b.EndedAt).UTC().Format(time.RFC3339))
+		case !due && !after[b.id()]:
+			w.fail("P2", "row %s (%s) was pruned though the rule keeps it", shortID(b.JobID), b.State)
+		}
+	}
+	return nil
+}

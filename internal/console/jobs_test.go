@@ -73,6 +73,7 @@ var jobPassFuncs = map[string][]string{
 	"FleetRelabel":                  {"fleetRelabelPass", "relabelFleet", "writeRelabels"},
 	"ManagedFleets":                 {"managedFleetsPass", "stepManagedBox", "cleanupManagedBox"},
 	"LinkSync":                      {"linkSyncPass", "syncLinkChannel"},
+	"StartMediaPass":                {"mediaPass"},
 }
 
 // TestJobRegistryRecordsRuns pins the registry's bookkeeping (not

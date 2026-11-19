@@ -8,6 +8,7 @@ import (
 func TestValidate(t *testing.T) {
 	run := func(*Invocation) error { return nil }
 	fb := func(_, _ []string) {}
+	fbErr := func(_, _ []string) error { return nil }
 	leaf := func(name string, aliases ...string) *Node {
 		return &Node{Name: name, Aliases: aliases, Run: run, Audience: Customer}
 	}
@@ -63,6 +64,8 @@ func TestValidate(t *testing.T) {
 			"system router: "},
 		{"root with no fallback", &Node{Name: "carlos", Children: []*Node{leaf("x")}},
 			"<root>: "},
+		{"Fallback and FallbackErr both set", under(&Node{Name: "media", Children: []*Node{leaf("convert")}, Fallback: fb, FallbackErr: fbErr}),
+			"media: "},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

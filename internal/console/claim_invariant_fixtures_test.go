@@ -927,6 +927,7 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/system/jobs/{id}":                    claimRead("reads a system update job"),
 	"route GET /api/cli/system/layout":                       claimRead("reads the deployment layout intent"),
 	"route GET /api/cli/system/pdf":                          claimRead("reads PDF engine health, version and render counts; writes nothing"),
+	"route GET /api/cli/system/media":                        claimRead("reads the media engine's revision checks and the media_jobs counts; writes nothing"),
 	"route GET /api/cli/system/pointer-digests":              claimRead("operator report of each account's pointer digest marker and the channels whose head has no digest; writes nothing"),
 	"route GET /api/cli/system/status":                       claimRead("reads platform release status"),
 	"route GET /api/cli/system/backups":                      claimRead("the operator restore tests page as JSON: instance records, status objects and the restore-test reader's records; writes nothing"),
@@ -2272,6 +2273,30 @@ var claimFixtures = map[string]claimFixture{
 		setup: func(t *testing.T, cx *claimCase) { cx.scanGranted(t) },
 		do:    claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/store/scan/sweep", `{}`),
 	}},
+	// Media conversion (spec §11 A1): both doors refuse on a host-claim
+	// console after apiAccountApp, before the store record or a row.
+	"route POST /api/cli/apps/{account}/{app}/media/conversions": {refused: &claimRefusalFixture{
+		apps: claimRefs("bab/shop"), setup: claimEnrollShop,
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/shop/media/conversions", `{"key":"uploads/a1b2.mov"}`),
+		status: http.StatusServiceUnavailable, msg: mediaText("media.claims_console"),
+	}},
+	"route GET /api/cli/apps/{account}/{app}/media/conversions/{id}": {refused: &claimRefusalFixture{
+		apps: claimRefs("bab/shop"), setup: claimEnrollShop,
+		do:     claimRefusedAPI(http.MethodGet, "/api/cli/apps/bab/shop/media/conversions/0123456789abcdef0123456789abcdef", ""),
+		status: http.StatusServiceUnavailable, msg: mediaText("media.claims_console"),
+	}},
+	// Browser uploads (spec §11 A1): both doors refuse on a host-claim
+	// console after apiAccountApp, before the store record or the bucket.
+	"route POST /api/cli/apps/{account}/{app}/store/uploads": {refused: &claimRefusalFixture{
+		apps: claimRefs("bab/shop"), setup: claimEnrollShop,
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/shop/store/uploads", `{"enabled":true,"origins":["https://shop.example.com"]}`),
+		status: http.StatusServiceUnavailable, msg: mediaText("media.claims_console"),
+	}},
+	"route GET /api/cli/apps/{account}/{app}/store/uploads": {refused: &claimRefusalFixture{
+		apps: claimRefs("bab/shop"), setup: claimEnrollShop,
+		do:     claimRefusedAPI(http.MethodGet, "/api/cli/apps/bab/shop/store/uploads", ""),
+		status: http.StatusServiceUnavailable, msg: mediaText("media.claims_console"),
+	}},
 	"route POST /api/cli/apps/{account}/{app}/pdf/{route...}": {door: &claimDoor{
 		apps: claimRefs("bab/shop"),
 		setup: func(t *testing.T, cx *claimCase) {
@@ -2488,6 +2513,7 @@ var claimFixtures = map[string]claimFixture{
 	"worker LinkSync":                      claimNonApp("writes linked deployments' channels in the hub registry from the console's links rows, and records the sync on those rows; names no app"),
 	"worker PublishMovesConsole":           claimNonApp("the moves console record (control/moves-console.json): the platform's moves protocol and key fingerprint; no app, and nothing with the moves switch off and no secrets key"),
 	"worker ReportApexSquats":              claimRead("logs apex squats found in the registry; writes nothing"),
+	"worker StartMediaPass":                claimRead("off on a host-claim console: media conversion refuses claims mode and the worker returns at once"),
 	"worker StartRunSweep":                 claimRead("off on a host-claim console, where every run route refuses: it logs that and writes nothing"),
 	"worker StartSeedsPass":                claimRead("off on a host-claim console, where every seed door and finishSeed refuse: it logs that and writes nothing"),
 	"worker StartLifetimesCutoverWatch":    claimRead("off on a host-claim console, where lifetimes are not for it: it logs that and reads nothing"),

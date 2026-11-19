@@ -105,6 +105,14 @@ var goldenExtras = []goldenExtra{
 	{Argv: []string{"system", "guard-exec", "zz"}, Note: "release key unset"},
 	{Argv: []string{"system", "guard-exec", "zz"}, Env: map[string]string{"CARLOS_RELEASE_PUBKEY": "ebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ="}, Note: "release key set"},
 	{Argv: []string{"system", "apply", "--recover", "-h"}},
+	// Media conversion plan 2: one refusal per new verb, each before any
+	// console is asked. convert and uploads enable refuse a bad app name
+	// (the returned error, exit 1); status and system media status refuse a
+	// missing or extra argument (the usage, exit 2).
+	{Argv: []string{"media", "convert", "uploads/a.mov", "--app", "Bad_Name"}},
+	{Argv: []string{"media", "status", "--app", "shop"}},
+	{Argv: []string{"system", "media", "status", "zz"}},
+	{Argv: []string{"store", "uploads", "enable", "--app", "Bad_Name"}},
 }
 
 // goldenExtraCases turns goldenExtras into cases.

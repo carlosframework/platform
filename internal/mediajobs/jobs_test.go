@@ -1,0 +1,1803 @@
+package mediajobs
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/carlosframework/platform/internal/media"
+	"github.com/carlosframework/platform/internal/media/mediatest"
+)
+
+var (
+	tctx      = context.Background()
+	dbSeq     atomic.Int64
+	testStart = time.Date(2026, 11, 16, 10, 0, 0, 0, time.UTC)
+	video     = media.PresetVideo720p
+	audio     = media.PresetAudioAAC
+)
+
+// testStores is a StoreGuard with a real mutex per app: a Lock of a held
+// app fails the test (one goroutine would deadlock in production).
+type testStores struct {
+	t    *testing.T
+	mu   map[string]*sync.Mutex
+	recs map[string]*StoreFacts
+}
+
+func (s *testStores) Lock(account, app string) func() {
+	m := s.mu[account+"/"+app]
+	if m == nil {
+		m = &sync.Mutex{}
+		s.mu[account+"/"+app] = m
+	}
+	if !m.TryLock() {
+		s.t.Errorf("the store walk lock of %s/%s is taken while held", account, app)
+		return func() {}
+	}
+	return m.Unlock
+}
+
+func (s *testStores) Current(_ context.Context, account, app string) (StoreFacts, error) {
+	r := s.recs[account+"/"+app]
+	if r == nil || !r.Exists {
+		return StoreFacts{}, nil
+	}
+	return *r, nil
+}
+
+type harness struct {
+	t      *testing.T
+	now    time.Time
+	db     *sql.DB
+	eng    *mediatest.FakeEngine
+	gr     *mediatest.FakeGrants
+	stores *testStores
+	allow  map[string]int64
+	limits media.Limits
+	jobs   *Jobs
+}
+
+// newHarness is the job table over a one-connection in-memory database,
+// as the console's: a query that bypassed its transaction would deadlock.
+func newHarness(t *testing.T, limits string, allow map[string]int64) *harness {
+	t.Helper()
+	l, err := media.ParseLimits(limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", fmt.Sprintf("file:mediajobs%d?mode=memory&cache=shared", dbSeq.Add(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { db.Close() })
+	for _, stmt := range Schema {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if allow == nil {
+		allow = map[string]int64{}
+	}
+	h := &harness{t: t, now: testStart, db: db, allow: allow, limits: l}
+	clock := func() time.Time { return h.now }
+	h.eng = mediatest.NewFakeEngine(clock)
+	h.gr = mediatest.NewFakeGrants(clock)
+	h.stores = &testStores{t: t, mu: map[string]*sync.Mutex{}, recs: map[string]*StoreFacts{}}
+	for _, a := range []string{"acct1", "acct2"} {
+		for _, app := range []string{"shop", "blog"} {
+			h.stores.recs[a+"/"+app] = &StoreFacts{Exists: true, Incarnation: "inc-" + a + "-" + app, Bucket: "carlos-" + a + "-" + app, Region: "eu-west-1"}
+		}
+	}
+	h.restart()
+	return h
+}
+
+// restart is a console restart: a new Jobs on the same database.
+func (h *harness) restart() {
+	h.jobs = New(h.db, Deps{
+		Engine: h.eng, Grants: h.gr, Stores: h.stores,
+		Allowance: func(_ context.Context, account string) (int64, error) { return h.allow[account], nil },
+		Limits:    h.limits,
+		Logf:      func(f string, a ...any) { h.t.Logf(f, a...) },
+	})
+}
+
+func (h *harness) store(account, app string) *StoreFacts { return h.stores.recs[account+"/"+app] }
+
+// submit puts a source of size bytes and submits it as the door does,
+// then moves the clock a second on so submissions are ordered.
+func (h *harness) submit(account, app, key, preset, class string, size int64) Job {
+	h.t.Helper()
+	s := h.store(account, app)
+	etag := fmt.Sprintf("%032x", len(key)*7919+int(size%7919))
+	h.gr.Objects[s.Bucket+"/"+key] = mediatest.Object{Size: size, ETag: etag}
+	job, created, err := h.jobs.Submit(tctx, SubmitRequest{
+		Account: account, App: app, Incarnation: s.Incarnation, Bucket: s.Bucket,
+		Key: key, ETag: etag, Preset: preset, Class: media.PickClass(preset, class, size), Bytes: size, Now: h.now,
+	})
+	if err != nil || !created {
+		h.t.Fatalf("submit %s: created %v, %v", key, created, err)
+	}
+	h.now = h.now.Add(time.Second)
+	return job
+}
+
+func (h *harness) dispatch(class string) *Launch {
+	h.t.Helper()
+	l, err := h.jobs.DispatchNext(tctx, class, h.now)
+	if err != nil {
+		h.t.Fatalf("dispatch %s: %v", class, err)
+	}
+	return l
+}
+
+func (h *harness) mustDispatch(class string) *Launch {
+	h.t.Helper()
+	l := h.dispatch(class)
+	if l == nil {
+		h.t.Fatalf("dispatch %s: nothing", class)
+	}
+	return l
+}
+
+func (h *harness) launch(l *Launch) {
+	h.t.Helper()
+	if err := h.jobs.Launch(tctx, l, h.now); err != nil {
+		h.t.Fatalf("launch: %v", err)
+	}
+}
+
+// row reads a job's row, retired or not.
+func (h *harness) row(j Job) Job {
+	h.t.Helper()
+	rows, err := queryJobs(tctx, h.db, `SELECT `+jobColumns+` FROM media_jobs WHERE account = ? AND app = ? AND incarnation = ? AND job_id = ?`, j.Account, j.App, j.Incarnation, j.ID)
+	if err != nil || len(rows) != 1 {
+		h.t.Fatalf("row %s: %d rows, %v", j.ID, len(rows), err)
+	}
+	return rows[0]
+}
+
+func (h *harness) task(r Job) media.Task {
+	h.t.Helper()
+	t, ok, err := h.eng.ListByStartedBy(tctx, r.Execution)
+	if err != nil || !ok {
+		h.t.Fatalf("no task for %s: %v", r.Execution, err)
+	}
+	return t
+}
+
+// run dispatches and launches the class's next row and starts its task;
+// it must be job's.
+func (h *harness) run(job Job) (Job, media.Task) {
+	h.t.Helper()
+	l := h.mustDispatch(job.Class)
+	if l.job.ID != job.ID {
+		h.t.Fatalf("dispatched %s, want %s", l.job.ID, job.ID)
+	}
+	h.launch(l)
+	r := h.row(job)
+	t := h.task(r)
+	if err := h.eng.Start(t.ARN, h.now); err != nil {
+		h.t.Fatal(err)
+	}
+	return r, t
+}
+
+// codecSucceeds writes the three outputs and a success result.
+func (h *harness) codecSucceeds(r Job, durationMS int64) {
+	prefix := media.OutputPrefix(r.Key, r.ETag, r.Preset, r.Execution)
+	res := media.Result{V: media.ResultVersion, Execution: r.Execution, Source: &media.SourceFacts{DurationMS: durationMS}, FFmpeg: "7.1.1"}
+	for i, n := range media.OutputNames(r.Preset) {
+		size, etag := int64(1000+i), fmt.Sprintf("%032x", i+1)
+		h.gr.Objects[r.Bucket+"/"+prefix+n] = mediatest.Object{Size: size, ETag: etag}
+		res.Outputs = append(res.Outputs, media.OutputFact{Name: n, Bytes: size, ETag: etag, ContentType: media.ContentType(n)})
+	}
+	b, _ := json.Marshal(res)
+	h.gr.Results[r.Execution] = b
+}
+
+func (h *harness) finish(t media.Task, exit int) {
+	h.t.Helper()
+	if err := h.eng.Finish(t.ARN, h.now, exit); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func (h *harness) track() {
+	h.t.Helper()
+	if err := h.jobs.Track(tctx, h.now); err != nil {
+		h.t.Fatalf("track: %v", err)
+	}
+}
+
+func (h *harness) recover() {
+	h.t.Helper()
+	if err := h.jobs.Recover(tctx, h.now); err != nil {
+		h.t.Fatalf("recover: %v", err)
+	}
+}
+
+func (h *harness) cleanup() {
+	h.t.Helper()
+	if err := h.jobs.Cleanup(tctx, h.now); err != nil {
+		h.t.Fatalf("cleanup: %v", err)
+	}
+}
+
+func (h *harness) usage(account string, month time.Time) Usage {
+	h.t.Helper()
+	u, err := h.jobs.Usage(tctx, account, month)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return u
+}
+
+func (h *harness) live(class string) int {
+	h.t.Helper()
+	var n int
+	if err := h.db.QueryRow(liveSQL, class).Scan(&n); err != nil {
+		h.t.Fatal(err)
+	}
+	return n
+}
+
+// insert writes a row directly, for history the test needs.
+func (h *harness) insert(j Job) {
+	h.t.Helper()
+	ms := func(t time.Time) int64 {
+		if t.IsZero() {
+			return 0
+		}
+		return t.UnixMilli()
+	}
+	b := func(v bool) int {
+		if v {
+			return 1
+		}
+		return 0
+	}
+	if _, err := h.db.Exec(`INSERT INTO media_jobs (`+jobColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		j.Account, j.App, j.Incarnation, j.ID, j.Key, j.ETag, j.Bytes, j.Preset, j.Class, j.Bucket, j.State, ms(j.SubmittedAt),
+		j.Execution, j.TaskARN, ms(j.DispatchedAt), j.GrantedS, j.DeadlineS, b(j.TaskStopped), j.StartFailures, j.ChargedMS,
+		b(j.Settled), j.SourceMS, "", j.ErrorCode, ms(j.CleanupDue), ms(j.RetiredAt), ms(j.EndedAt)); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// history is a settled failed row of the account charged chargedMS this
+// month, in app blog.
+func (h *harness) history(account, id, preset, class string, chargedMS int64) Job {
+	s := h.store(account, "blog")
+	j := Job{Account: account, App: "blog", Incarnation: s.Incarnation, ID: id, Key: "uploads/" + id, ETag: "e", Bytes: 1, Preset: preset, Class: class,
+		Bucket: s.Bucket, State: stateFailed, ErrorCode: media.CodeEngineFailed, SubmittedAt: h.now, Execution: strings.Repeat("f", 31) + id[:1],
+		DispatchedAt: h.now, GrantedS: 600, DeadlineS: 900, TaskStopped: true, ChargedMS: chargedMS, Settled: true, EndedAt: h.now}
+	h.insert(j)
+	return j
+}
+
+func wantState(t *testing.T, r Job, state, code string, chargedMS int64) {
+	t.Helper()
+	if r.State != state || r.ErrorCode != code || r.ChargedMS != chargedMS {
+		t.Fatalf("row is %s %q charged %d ms, want %s %q charged %d ms", r.State, r.ErrorCode, r.ChargedMS, state, code, chargedMS)
+	}
+	if (state == stateDone || state == stateFailed) && (!r.Settled || !r.TaskStopped) {
+		t.Fatalf("%s row settled %v, task_stopped %v", state, r.Settled, r.TaskStopped)
+	}
+}
+
+func TestSubmitIsIdempotent(t *testing.T) {
+	h := newHarness(t, "", nil)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	s := h.store("acct1", "shop")
+	b, created, err := h.jobs.Submit(tctx, SubmitRequest{Account: "acct1", App: "shop", Incarnation: s.Incarnation, Bucket: s.Bucket,
+		Key: a.Key, ETag: a.ETag, Preset: video, Class: a.Class, Bytes: a.Bytes, Now: h.now.Add(time.Minute)})
+	if err != nil || created || b.ID != a.ID || b.State != stateQueued || !b.SubmittedAt.Equal(a.SubmittedAt) {
+		t.Fatalf("second submit: %+v created %v %v", b, created, err)
+	}
+	if a.ID != media.JobID(a.Key, a.ETag, video, media.ClassShort) {
+		t.Fatalf("job id %s", a.ID)
+	}
+	active, queued, err := h.jobs.Counts(tctx, "acct1")
+	if err != nil || active != 1 || queued != 1 {
+		t.Fatalf("counts %d %d %v", active, queued, err)
+	}
+	if got, ok, err := h.jobs.Lookup(tctx, "acct1", "shop", s.Incarnation, a.ID); err != nil || !ok || got.ID != a.ID {
+		t.Fatalf("lookup %v %v", ok, err)
+	}
+}
+
+// TestSubmitOnARetiredRow (pre-flight F3): retire ran, the store kept its
+// incarnation; the same job answers ErrRetired and Lookup hides it.
+func TestSubmitOnARetiredRow(t *testing.T) {
+	h := newHarness(t, "", nil)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	if n, err := h.jobs.Retire(tctx, Scope{"acct1", "shop"}, h.now); err != nil || n != 0 {
+		t.Fatalf("retire: %d %v", n, err)
+	}
+	wantState(t, h.row(a), stateFailed, media.CodeRetired, 0)
+	s := h.store("acct1", "shop")
+	_, _, err := h.jobs.Submit(tctx, SubmitRequest{Account: "acct1", App: "shop", Incarnation: s.Incarnation, Bucket: s.Bucket,
+		Key: a.Key, ETag: a.ETag, Preset: video, Class: a.Class, Bytes: a.Bytes, Now: h.now})
+	if !errors.Is(err, ErrRetired) {
+		t.Fatalf("submit on a retired row: %v", err)
+	}
+	if _, ok, err := h.jobs.Lookup(tctx, "acct1", "shop", s.Incarnation, a.ID); err != nil || ok {
+		t.Fatalf("lookup found a retired row: %v %v", ok, err)
+	}
+}
+
+// submitReq is the request h.submit makes, without the harness's checks.
+func (h *harness) submitReq(account, app, key string, size int64) SubmitRequest {
+	s := h.store(account, app)
+	etag := fmt.Sprintf("%032x", len(key)*7919+int(size%7919))
+	h.gr.Objects[s.Bucket+"/"+key] = mediatest.Object{Size: size, ETag: etag}
+	return SubmitRequest{Account: account, App: app, Incarnation: s.Incarnation, Bucket: s.Bucket,
+		Key: key, ETag: etag, Preset: video, Class: media.ClassShort, Bytes: size, Now: h.now}
+}
+
+// TestSubmitHoldsTheAccountLimit (Astra P1, fix round 1): with one place
+// left for the account, submissions for two of its apps both reach Submit
+// (each door's own count saw the place); exactly one is admitted, and an
+// existing job is still answered at the limit.
+func TestSubmitHoldsTheAccountLimit(t *testing.T) {
+	h := newHarness(t, "account_active=2", nil)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	shop, blog := h.submitReq("acct1", "shop", "uploads/b.mov", 10<<20), h.submitReq("acct1", "blog", "uploads/c.mov", 10<<20)
+	if active, _, err := h.jobs.Counts(tctx, "acct1"); err != nil || active != 1 {
+		t.Fatalf("counts %d %v", active, err)
+	}
+	if _, created, err := h.jobs.Submit(tctx, blog); err != nil || !created {
+		t.Fatalf("blog: created %v, %v", created, err)
+	}
+	if _, _, err := h.jobs.Submit(tctx, shop); !errors.Is(err, ErrAccountBusy) {
+		t.Fatalf("shop past the limit: %v, want ErrAccountBusy", err)
+	}
+	if active, _, err := h.jobs.Counts(tctx, "acct1"); err != nil || active != 2 {
+		t.Fatalf("counts %d %v, want 2", active, err)
+	}
+	again, created, err := h.jobs.Submit(tctx, h.submitReq("acct1", "shop", a.Key, a.Bytes))
+	if err != nil || created || again.ID != a.ID {
+		t.Fatalf("an existing job at the limit: %+v %v %v", again, created, err)
+	}
+	// Another account is not held by acct1's limit.
+	if _, created, err := h.jobs.Submit(tctx, h.submitReq("acct2", "shop", "uploads/d.mov", 10<<20)); err != nil || !created {
+		t.Fatalf("acct2: %v %v", created, err)
+	}
+}
+
+// TestSubmitHoldsTheQueueLimit: with one place left in the deployment's
+// queue, submissions from two accounts: exactly one is admitted.
+func TestSubmitHoldsTheQueueLimit(t *testing.T) {
+	h := newHarness(t, "queue=2", nil)
+	h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	one, two := h.submitReq("acct1", "blog", "uploads/b.mov", 10<<20), h.submitReq("acct2", "shop", "uploads/c.mov", 10<<20)
+	if _, created, err := h.jobs.Submit(tctx, two); err != nil || !created {
+		t.Fatalf("acct2: created %v, %v", created, err)
+	}
+	if _, _, err := h.jobs.Submit(tctx, one); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("acct1 past the queue: %v, want ErrQueueFull", err)
+	}
+	if _, queued, err := h.jobs.Counts(tctx, "acct1"); err != nil || queued != 2 {
+		t.Fatalf("queued %d %v, want 2", queued, err)
+	}
+}
+
+// TestSubmittedIsTheRepeatCandidate: the door's pre-HEAD candidate is a
+// live row of the incarnation for the key and preset; long asks for long.
+func TestSubmittedIsTheRepeatCandidate(t *testing.T) {
+	h := newHarness(t, "", nil)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	inc := h.store("acct1", "shop").Incarnation
+	for _, c := range []struct {
+		app, inc, key, preset, class string
+		want                         bool
+	}{
+		{"shop", inc, a.Key, video, "", true},
+		{"shop", inc, a.Key, video, media.ClassShort, true},
+		{"shop", inc, a.Key, video, media.ClassLong, false},
+		{"shop", inc, a.Key, media.PresetAudioAAC, "", false},
+		{"shop", inc, "uploads/other.mov", video, "", false},
+		{"shop", "inc-other", a.Key, video, "", false},
+		{"blog", inc, a.Key, video, "", false},
+	} {
+		if got, err := h.jobs.Submitted(tctx, "acct1", c.app, c.inc, c.key, c.preset, c.class); err != nil || got != c.want {
+			t.Errorf("%+v: %v %v", c, got, err)
+		}
+	}
+	if _, err := h.jobs.Retire(tctx, Scope{"acct1", "shop"}, h.now); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := h.jobs.Submitted(tctx, "acct1", "shop", inc, a.Key, video, ""); err != nil || got {
+		t.Fatalf("a retired row is a candidate: %v %v", got, err)
+	}
+}
+
+// TestRetireAccountWide (pre-flight F2): App "" is every app of the
+// account and nothing of another account.
+func TestRetireAccountWide(t *testing.T) {
+	h := newHarness(t, "", nil)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	b := h.submit("acct1", "blog", "uploads/b.mov", video, "", 10<<20)
+	c := h.submit("acct2", "shop", "uploads/c.mov", video, "", 10<<20)
+	r, task := h.run(a)
+	n, err := h.jobs.Retire(tctx, Scope{Account: "acct1"}, h.now)
+	if err != nil || n != 1 {
+		t.Fatalf("retire: pending %d, %v", n, err)
+	}
+	if got := h.task(r); !got.Stopped {
+		t.Fatalf("task %s not stopped", task.ARN)
+	}
+	if r := h.row(a); r.RetiredAt.IsZero() || r.State != stateRunning {
+		t.Fatalf("running row after retire: %+v", r)
+	}
+	wantState(t, h.row(b), stateFailed, media.CodeRetired, 0)
+	if r := h.row(c); r.State != stateQueued || !r.RetiredAt.IsZero() {
+		t.Fatalf("another account's row: %+v", r)
+	}
+	if _, err := h.jobs.Retire(tctx, Scope{}, h.now); err == nil {
+		t.Fatal("retire with no account")
+	}
+	h.track()
+	wantState(t, h.row(a), stateFailed, media.CodeRetired, 0)
+	if n, _ := h.jobs.Retire(tctx, Scope{Account: "acct1"}, h.now); n != 0 {
+		t.Fatalf("pending %d after the stop was confirmed", n)
+	}
+}
+
+// TestRetireIsTwoPhase (Task 7 fix round 1): while a task of the scope is
+// still stopping, Retire retires only the non-terminal rows; the done and
+// failed rows stay visible. The call that finds nothing pending retires
+// them too, in the transaction that counted.
+func TestRetireIsTwoPhase(t *testing.T) {
+	h := newHarness(t, "", nil)
+	s := h.store("acct1", "shop")
+	done := Job{Account: "acct1", App: "shop", Incarnation: s.Incarnation, ID: strings.Repeat("d", 32), Key: "uploads/d.mov", ETag: "e",
+		Bytes: 1, Preset: video, Class: media.ClassShort, Bucket: s.Bucket, State: stateDone, SubmittedAt: h.now,
+		Execution: strings.Repeat("d", 32), DispatchedAt: h.now, GrantedS: 600, DeadlineS: 900, TaskStopped: true, Settled: true,
+		ChargedMS: 1000, SourceMS: 1000, EndedAt: h.now}
+	h.insert(done)
+	failed := h.history("acct1", strings.Repeat("f", 32), video, media.ClassShort, 500)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	q := h.submit("acct1", "shop", "uploads/q.mov", video, "", 10<<20)
+	_, task := h.run(a)
+
+	n, err := h.jobs.Retire(tctx, Scope{Account: "acct1"}, h.now)
+	if err != nil || n != 1 {
+		t.Fatalf("retire: pending %d, %v", n, err)
+	}
+	if r := h.row(a); r.RetiredAt.IsZero() {
+		t.Fatal("the running row was not retired")
+	}
+	wantState(t, h.row(q), stateFailed, media.CodeRetired, 0)
+	for _, j := range []Job{done, failed} {
+		if r := h.row(j); !r.RetiredAt.IsZero() {
+			t.Fatalf("terminal row %s retired while a task is stopping: %+v", j.ID, r)
+		}
+	}
+	if _, ok, err := h.jobs.Lookup(tctx, "acct1", "shop", s.Incarnation, done.ID); err != nil || !ok {
+		t.Fatalf("the done job is hidden while the teardown waits: %v %v", ok, err)
+	}
+
+	h.now = h.now.Add(time.Minute)
+	h.finish(task, 0)
+	h.track()
+	if n, err := h.jobs.Retire(tctx, Scope{Account: "acct1"}, h.now); err != nil || n != 0 {
+		t.Fatalf("retire after the stop: pending %d, %v", n, err)
+	}
+	for _, j := range []Job{done, failed, a, q} {
+		if r := h.row(j); r.RetiredAt.IsZero() {
+			t.Fatalf("row %s not retired once nothing was pending: %+v", j.ID, r)
+		}
+	}
+	if _, ok, err := h.jobs.Lookup(tctx, "acct1", "shop", s.Incarnation, done.ID); err != nil || ok {
+		t.Fatalf("the done job is still visible after the last retire: %v %v", ok, err)
+	}
+}
+
+// TestPassRetiresGoneAccounts (Task 7 fix round 2): a reaped account's
+// retire left its done row unretired while a task stopped. The pass
+// retires the rest once nothing of the account is pending, asking about
+// only the accounts its query picks, and the rows then prune.
+func TestPassRetiresGoneAccounts(t *testing.T) {
+	h := newHarness(t, "", nil)
+	var asked []string
+	h.jobs.d.AccountGone = func(_ context.Context, a string) (bool, error) {
+		asked = append(asked, a)
+		return a == "acct1", nil
+	}
+	s := h.store("acct1", "shop")
+	done := Job{Account: "acct1", App: "shop", Incarnation: s.Incarnation, ID: strings.Repeat("d", 32), Key: "uploads/d.mov", ETag: "e",
+		Bytes: 1, Preset: video, Class: media.ClassShort, Bucket: s.Bucket, State: stateDone, SubmittedAt: h.now,
+		Execution: strings.Repeat("d", 32), DispatchedAt: h.now, GrantedS: 600, DeadlineS: 900, TaskStopped: true, Settled: true,
+		ChargedMS: 1000, SourceMS: 1000, EndedAt: h.now}
+	h.insert(done)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	h.run(a)
+	// A live account with a retired row and an unretired one: never retired
+	// by the pass.
+	live := h.history("acct2", strings.Repeat("c", 32), video, media.ClassShort, 100)
+	b := h.submit("acct2", "shop", "uploads/b.mov", video, "", 10<<20)
+	if _, err := h.jobs.Retire(tctx, Scope{"acct2", "shop"}, h.now); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := h.jobs.Retire(tctx, Scope{Account: "acct1"}, h.now); err != nil || n != 1 {
+		t.Fatalf("the reap's retire: pending %d, %v", n, err)
+	}
+
+	if err := h.jobs.retireGone(tctx, h.now); err != nil {
+		t.Fatal(err)
+	}
+	if r := h.row(done); !r.RetiredAt.IsZero() {
+		t.Fatal("retired while the account's task was still stopping")
+	}
+	h.now = h.now.Add(time.Minute)
+	if err := h.jobs.Pass(tctx, h.now); err != nil {
+		t.Fatal(err)
+	}
+	for _, j := range []Job{done, a} {
+		if r := h.row(j); r.RetiredAt.IsZero() || !r.TaskStopped || !r.Settled {
+			t.Fatalf("row %s after the pass: %+v", j.ID, r)
+		}
+	}
+	if r := h.row(live); !r.RetiredAt.IsZero() {
+		t.Fatalf("a live account's row was retired: %+v", r)
+	}
+	if r := h.row(b); r.RetiredAt.IsZero() {
+		t.Fatal("fixture: acct2's queued row was not retired")
+	}
+	for _, x := range asked {
+		if x != "acct1" && x != "acct2" {
+			t.Fatalf("asked about %s", x)
+		}
+	}
+
+	h.now = h.now.Add(media.FailedRetention + time.Hour)
+	if err := h.jobs.Pass(tctx, h.now); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := h.db.QueryRow(`SELECT COUNT(*) FROM media_jobs WHERE account = 'acct1'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("%d rows of the gone account left after their prune time", n)
+	}
+}
+
+// TestDispatchFitsTheReservation (pre-flight F19: two long places per
+// account, so only the allowance holds the second row).
+func TestDispatchFitsTheReservation(t *testing.T) {
+	h := newHarness(t, "account_long=2,long=2", map[string]int64{"acct1": 30})
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, media.ClassLong, 2<<30)
+	b := h.submit("acct1", "shop", "uploads/b.mov", video, media.ClassLong, 2<<30)
+	l := h.mustDispatch(media.ClassLong)
+	if l.job.ID != a.ID || l.job.GrantedS != 3600 || l.job.DeadlineS != 3000 || l.grantedBy != grantedByAllowance {
+		t.Fatalf("first: granted %d deadline %d by %s", l.job.GrantedS, l.job.DeadlineS, l.grantedBy)
+	}
+	if u := h.usage("acct1", h.now); u.Reserved != 10*3600*1000 || u.Charged != 0 {
+		t.Fatalf("usage %+v, want 60 minutes reserved", u)
+	}
+	h.launch(l)
+	ra := h.row(a)
+	task := h.task(ra)
+	if err := h.eng.Start(task.ARN, h.now); err != nil {
+		t.Fatal(err)
+	}
+	if h.dispatch(media.ClassLong) != nil || h.row(b).State != stateQueued {
+		t.Fatal("the second long video dispatched with R = 0")
+	}
+	h.now = h.now.Add(5 * time.Minute)
+	h.finish(task, media.ExitFailed)
+	h.track()
+	wantState(t, h.row(a), stateFailed, media.CodeEngineFailed, (5 * time.Minute).Milliseconds())
+	if u := h.usage("acct1", h.now); u.Charged != 10*300*1000 || u.Reserved != 0 {
+		t.Fatalf("usage %+v", u)
+	}
+	l = h.mustDispatch(media.ClassLong)
+	if l.job.ID != b.ID || l.job.GrantedS != 3300 || l.job.DeadlineS != 3000 {
+		t.Fatalf("second: granted %d deadline %d", l.job.GrantedS, l.job.DeadlineS)
+	}
+	h.launch(l)
+	req := h.eng.Requests(h.row(b).Execution)
+	var p media.Payload
+	if len(req) != 1 || json.Unmarshal(req[0].Payload, &p) != nil || p.Limits.GrantedMS != 3300000 || p.Limits.GrantedBy != grantedByAllowance || req[0].DeadlineS != 3000 {
+		t.Fatalf("payload limits %+v", p.Limits)
+	}
+	if p.Limits.MaxMS != h.limits.VideoMax.Milliseconds() || p.Limits.MaxHiMS != h.limits.VideoMaxHi.Milliseconds() || p.Limits.SourceBytes != h.limits.VideoBytes || p.Limits.OutputBytes != media.MaxPutBytes {
+		t.Fatalf("payload limits %+v", p.Limits)
+	}
+	if err := p.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if req[0].EphemeralGiB != media.EphemeralGiB(2<<30) || p.Expiry != req[0].GrantExpiry.Unix() {
+		t.Fatalf("run request %+v", req[0])
+	}
+}
+
+func TestDispatchUnderThreeMinutes(t *testing.T) {
+	t.Run("nothing running fails allowance_exceeded", func(t *testing.T) {
+		h := newHarness(t, "account_long=2,long=2", map[string]int64{"acct1": 30})
+		h.history("acct1", "h1", video, media.ClassShort, (58 * time.Minute).Milliseconds()) // R = 2 min
+		a := h.submit("acct1", "shop", "uploads/a.mov", video, media.ClassLong, 2<<30)
+		if h.dispatch(media.ClassLong) != nil {
+			t.Fatal("dispatched with 2 minutes left")
+		}
+		r := h.row(a)
+		wantState(t, r, stateFailed, media.CodeAllowanceExceeded, 0)
+		if r.Execution != "" || !r.CleanupDue.IsZero() || r.EndedAt.IsZero() {
+			t.Fatalf("row %+v", r)
+		}
+		if len(h.eng.Executions()) != 0 {
+			t.Fatal("a Run")
+		}
+	})
+	t.Run("another execution running waits", func(t *testing.T) {
+		h := newHarness(t, "account_long=2,long=2", map[string]int64{"acct1": 30})
+		h.history("acct1", "h1", video, media.ClassShort, (50 * time.Minute).Milliseconds())
+		s := h.store("acct1", "blog")
+		h.insert(Job{Account: "acct1", App: "blog", Incarnation: s.Incarnation, ID: "r1", Key: "uploads/r1", ETag: "e", Bytes: 1, Preset: video, Class: media.ClassLong,
+			Bucket: s.Bucket, State: stateRunning, SubmittedAt: h.now, Execution: strings.Repeat("a", 32), DispatchedAt: h.now, GrantedS: 480, DeadlineS: 450}) // 8 min reserved
+		if u := h.usage("acct1", h.now); 2*30*unitsPerMinute-u.Charged-u.Reserved != 2*unitsPerMinute {
+			t.Fatalf("usage %+v, want R = 2 minutes", u)
+		}
+		a := h.submit("acct1", "shop", "uploads/a.mov", video, media.ClassLong, 2<<30)
+		if h.dispatch(media.ClassLong) != nil {
+			t.Fatal("dispatched with 2 minutes left")
+		}
+		if r := h.row(a); r.State != stateQueued || r.Settled || r.Execution != "" {
+			t.Fatalf("row %+v, want queued", r)
+		}
+	})
+}
+
+// TestClassesDispatchSeparately (spec §9): both long places taken and the
+// account's own long row waiting, its short row dispatches at once.
+func TestClassesDispatchSeparately(t *testing.T) {
+	h := newHarness(t, "", nil)
+	x := h.submit("acct2", "shop", "uploads/x.mov", video, media.ClassLong, 2<<30)
+	y := h.submit("acct1", "blog", "uploads/y.mov", video, media.ClassLong, 2<<30)
+	h.run(x)
+	h.run(y)
+	waiting := h.submit("acct1", "shop", "uploads/long.mov", video, media.ClassLong, 2<<30)
+	short := h.submit("acct1", "shop", "uploads/short.mov", video, "", 10<<20)
+	if h.dispatch(media.ClassLong) != nil {
+		t.Fatal("a third long place")
+	}
+	if l := h.mustDispatch(media.ClassShort); l.job.ID != short.ID {
+		t.Fatalf("dispatched %s", l.job.ID)
+	}
+	if h.row(waiting).State != stateQueued {
+		t.Fatal("the long row moved")
+	}
+}
+
+// TestDispatchServesTheLeastRecentAccount: the account served least
+// recently first, then the oldest submission.
+func TestDispatchServesTheLeastRecentAccount(t *testing.T) {
+	h := newHarness(t, "account_short=6", nil)
+	var a []Job
+	for i := 0; i < 3; i++ {
+		a = append(a, h.submit("acct1", "shop", fmt.Sprintf("uploads/a%d.mov", i), video, "", 10<<20))
+		h.now = h.now.Add(time.Second)
+	}
+	b := h.submit("acct2", "shop", "uploads/b.mov", video, "", 10<<20)
+	var order []string
+	for i := 0; i < 4; i++ {
+		l := h.mustDispatch(media.ClassShort)
+		order = append(order, l.job.ID)
+		h.now = h.now.Add(time.Second)
+	}
+	want := []string{a[0].ID, b.ID, a[1].ID, a[2].ID}
+	for i := range want {
+		if order[i] != want[i] {
+			t.Fatalf("dispatch order %v, want %v", order, want)
+		}
+	}
+}
+
+// TestCapacityHeldUntilStopped: a retired running row keeps its place
+// until Describe reports the task stopped.
+func TestCapacityHeldUntilStopped(t *testing.T) {
+	h := newHarness(t, "short=1", nil)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	b := h.submit("acct2", "shop", "uploads/b.mov", video, "", 10<<20)
+	h.run(a)
+	h.now = h.now.Add(time.Minute)
+	if n, err := h.jobs.Retire(tctx, Scope{"acct1", "shop"}, h.now); err != nil || n != 1 {
+		t.Fatalf("retire: %d %v", n, err)
+	}
+	if h.dispatch(media.ClassShort) != nil {
+		t.Fatal("dispatched before the stop was confirmed")
+	}
+	h.track()
+	wantState(t, h.row(a), stateFailed, media.CodeRetired, time.Minute.Milliseconds())
+	if l := h.mustDispatch(media.ClassShort); l.job.ID != b.ID {
+		t.Fatal("the other row did not dispatch")
+	}
+}
+
+func TestLaunchRejectedThenUnavailable(t *testing.T) {
+	h := newHarness(t, "", nil)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	h.eng.Script(mediatest.RunRejectedFinal)
+	h.launch(h.mustDispatch(media.ClassShort))
+	r := h.row(a)
+	wantState(t, r, stateFailed, media.CodeEngineUnavailable, 0)
+	if r.StartFailures != 1 || !r.CleanupDue.IsZero() {
+		t.Fatalf("row %+v", r)
+	}
+
+	b := h.submit("acct1", "shop", "uploads/b.mov", video, "", 10<<20)
+	h.eng.Script(mediatest.RunRejectedRetryable, mediatest.RunRejectedRetryable)
+	h.launch(h.mustDispatch(media.ClassShort))
+	r = h.row(b)
+	if r.State != stateQueued || r.StartFailures != 1 || !r.TaskStopped || r.Settled || r.ChargedMS != 0 || r.Execution != "" {
+		t.Fatalf("after one retryable rejection: %+v", r)
+	}
+	if h.live(media.ClassShort) != 0 {
+		t.Fatal("the rejection kept its place")
+	}
+	h.launch(h.mustDispatch(media.ClassShort))
+	r = h.row(b)
+	wantState(t, r, stateFailed, media.CodeEngineUnavailable, 0)
+	if r.StartFailures != 2 {
+		t.Fatalf("start_failures %d", r.StartFailures)
+	}
+}
+
+// TestNeverStartedRetriesOnce: ECS stops the task with no start time.
+func TestNeverStartedRetriesOnce(t *testing.T) {
+	h := newHarness(t, "", nil)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	h.launch(h.mustDispatch(media.ClassShort))
+	first := h.row(a)
+	if err := h.eng.FailStart(h.task(first).ARN, h.now); err != nil {
+		t.Fatal(err)
+	}
+	h.track()
+	r := h.row(a)
+	if r.State != stateQueued || r.StartFailures != 1 || r.ChargedMS != 0 || r.Settled || !r.TaskStopped {
+		t.Fatalf("after one start failure: %+v", r)
+	}
+	h.launch(h.mustDispatch(media.ClassShort))
+	second := h.row(a)
+	if second.Execution == first.Execution || second.Execution == "" {
+		t.Fatal("the retry reused the execution")
+	}
+	if err := h.eng.FailStart(h.task(second).ARN, h.now); err != nil {
+		t.Fatal(err)
+	}
+	h.track()
+	r = h.row(a)
+	wantState(t, r, stateFailed, media.CodeEngineUnavailable, 0)
+	if r.StartFailures != 2 || !r.CleanupDue.IsZero() {
+		t.Fatalf("row %+v", r)
+	}
+}
+
+func TestAmbiguousLaunchRecovers(t *testing.T) {
+	h := newHarness(t, "", nil)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	h.eng.Script(mediatest.RunAmbiguousCreated)
+	err := h.jobs.Launch(tctx, h.mustDispatch(media.ClassShort), h.now)
+	if err == nil || errors.Is(err, ErrLaunchStale) {
+		t.Fatalf("ambiguous launch answered %v", err)
+	}
+	r := h.row(a)
+	if r.State != stateRunning || r.TaskARN != "" || r.TaskStopped {
+		t.Fatalf("row %+v", r)
+	}
+	task := h.task(r)
+	h.track() // no ARN: Track does not see it
+	h.recover()
+	r = h.row(a)
+	if r.TaskARN != task.ARN || r.State != stateRunning {
+		t.Fatalf("recovered row %+v", r)
+	}
+	if err := h.eng.Start(task.ARN, h.now); err != nil {
+		t.Fatal(err)
+	}
+	h.now = h.now.Add(3 * time.Minute)
+	h.codecSucceeds(r, 60000)
+	h.finish(task, media.ExitDone)
+	h.recover()
+	h.track()
+	wantState(t, h.row(a), stateDone, "", (3 * time.Minute).Milliseconds())
+	if n := len(h.eng.Requests(r.Execution)); n != 1 {
+		t.Fatalf("%d Runs", n)
+	}
+}
+
+// TestUnknownChargesOnlyAnObservedTask (amendment A5): past its bound a
+// row the engine has no record of fails engine_lost. With an ARN, a task
+// was observed and the row is charged its full bound, as before; with
+// none, no task was ever observed and it is charged nothing. Both are
+// cleaned once the grant can no longer be used.
+func TestUnknownChargesOnlyAnObservedTask(t *testing.T) {
+	h := newHarness(t, "account_short=3", nil)
+	// Ambiguous, never created: recovery finds nothing.
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	b := h.submit("acct1", "shop", "uploads/b.mov", video, "", 10<<20)
+	h.eng.Script(mediatest.RunAmbiguousNotCreated)
+	_ = h.jobs.Launch(tctx, h.mustDispatch(media.ClassShort), h.now)
+	// Launched; the task stops and its record expires before any Track.
+	rb, task := h.run(b)
+	h.now = h.now.Add(2 * time.Minute)
+	h.finish(task, media.ExitFailed)
+	if err := h.eng.Expire(task.ARN); err != nil {
+		t.Fatal(err)
+	}
+	ra := h.row(a)
+	bound := ra.DispatchedAt.Add(time.Duration(ra.DeadlineS)*time.Second + media.StopGrace + media.EngineRecordRetention)
+	h.now = bound
+	h.recover()
+	h.track()
+	if h.row(a).State != stateRunning || h.row(b).State != stateRunning {
+		t.Fatal("settled before the retention bound passed")
+	}
+	h.now = bound.Add(time.Second)
+	h.recover()
+	h.track()
+	if rb.TaskARN == "" {
+		t.Fatal("b had no ARN")
+	}
+	for _, c := range []struct {
+		r      Job
+		charge int64
+	}{{h.row(a), 0}, {h.row(b), (rb.DeadlineS + 30) * 1000}} {
+		wantState(t, c.r, stateFailed, media.CodeEngineLost, c.charge)
+		if want := c.r.DispatchedAt.Add(media.GrantLifetime + media.GrantMintSlack); !c.r.CleanupDue.Equal(want) {
+			t.Fatalf("cleanup_due %s, want %s", c.r.CleanupDue, want)
+		}
+	}
+}
+
+// TestEmptyListsNeverReleaseARow (amendment A5): recovery never takes an
+// empty answer from ECS's lists as proof that no task ran. A row whose
+// launch was ambiguous keeps its execution, its place and its reservation
+// through every empty read, however late, until its engine_lost bound;
+// a task ECS creates or lists late is then found and tracked as usual.
+func TestEmptyListsNeverReleaseARow(t *testing.T) {
+	// holding reads a's row after a recovery at d after its dispatch and
+	// requires it unchanged: running, same execution, no ARN, its place
+	// and its reservation held.
+	holding := func(t *testing.T, h *harness, r Job, d time.Duration) {
+		t.Helper()
+		h.now = r.DispatchedAt.Add(d)
+		h.recover()
+		h.track()
+		got := h.row(r)
+		if got.State != stateRunning || got.Execution != r.Execution || got.TaskARN != "" || got.TaskStopped || got.Settled || got.StartFailures != 0 {
+			t.Fatalf("%s after dispatch: %+v", d, got)
+		}
+		if n := h.live(media.ClassShort); n != 1 {
+			t.Fatalf("%s after dispatch: %d places held, want 1", d, n)
+		}
+		if u := h.usage("acct1", r.DispatchedAt); u.Reserved == 0 {
+			t.Fatalf("%s after dispatch: nothing reserved", d)
+		}
+	}
+
+	t.Run("never created", func(t *testing.T) {
+		h := newHarness(t, "short=1", nil)
+		a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+		b := h.submit("acct1", "shop", "uploads/b.mov", video, "", 10<<20)
+		h.eng.Script(mediatest.RunAmbiguousNotCreated)
+		if err := h.jobs.Launch(tctx, h.mustDispatch(media.ClassShort), h.now); err == nil {
+			t.Fatal("an ambiguous launch answered nil")
+		}
+		r := h.row(a)
+		bound := time.Duration(r.DeadlineS)*time.Second + media.StopGrace + media.EngineRecordRetention
+		// Round 1's window (6 to 60 minutes) and beyond, to the bound.
+		for _, d := range []time.Duration{time.Minute, 6 * time.Minute, 30 * time.Minute, time.Hour, time.Hour + time.Second, bound} {
+			holding(t, h, r, d)
+			if l := h.dispatch(media.ClassShort); l != nil {
+				t.Fatalf("%s after dispatch: b dispatched into a's place", d)
+			}
+		}
+		// Past the bound: engine_lost, uncharged, as no task was observed.
+		h.now = r.DispatchedAt.Add(bound + time.Second)
+		h.recover()
+		got := h.row(a)
+		wantState(t, got, stateFailed, media.CodeEngineLost, 0)
+		if got.Execution != r.Execution {
+			t.Fatalf("execution %q, want %q", got.Execution, r.Execution)
+		}
+		// Its cleanup still deletes what a task of the execution might
+		// have written under its prefix.
+		prefix := r.Bucket + "/" + media.OutputPrefix(r.Key, r.ETag, r.Preset, r.Execution)
+		for _, n := range media.OutputNames(video) {
+			h.gr.Objects[prefix+n] = mediatest.Object{Size: 1, ETag: strings.Repeat("0", 32)}
+		}
+		h.now = got.CleanupDue
+		h.cleanup()
+		for _, n := range media.OutputNames(video) {
+			if _, ok := h.gr.Objects[prefix+n]; ok {
+				t.Fatalf("output %s under the lost execution kept", n)
+			}
+		}
+		// The place is free: b dispatches.
+		h.launch(h.mustDispatch(media.ClassShort))
+		if rb := h.row(b); rb.State != stateRunning || rb.TaskARN == "" {
+			t.Fatalf("b: %+v", rb)
+		}
+	})
+
+	t.Run("created late, listed late", func(t *testing.T) {
+		h := newHarness(t, "short=1", nil)
+		a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+		h.eng.SetLag(mediatest.Lag{Create: 10 * time.Minute, Hidden: 15 * time.Minute})
+		h.eng.Script(mediatest.RunAmbiguousCreatedLate)
+		if err := h.jobs.Launch(tctx, h.mustDispatch(media.ClassShort), h.now); err == nil {
+			t.Fatal("an ambiguous launch answered nil")
+		}
+		r := h.row(a)
+		// Inside round 1's window, before the task exists and while ECS
+		// does not list it.
+		holding(t, h, r, 6*time.Minute)
+		holding(t, h, r, 20*time.Minute)
+		if n := len(h.eng.Tasks()); n != 1 {
+			t.Fatalf("%d tasks exist 20 minutes on, want 1", n)
+		}
+		h.now = r.DispatchedAt.Add(25 * time.Minute)
+		h.recover()
+		task := h.eng.Tasks()[0]
+		got := h.row(a)
+		if got.TaskARN != task.ARN || got.Execution != r.Execution || got.TaskStopped {
+			t.Fatalf("once listed: %+v, task %s", got, task.ARN)
+		}
+		if err := h.eng.Start(task.ARN, h.now); err != nil {
+			t.Fatal(err)
+		}
+		h.now = h.now.Add(2 * time.Minute)
+		h.finish(task, media.ExitFailed)
+		h.track()
+		wantState(t, h.row(a), stateFailed, media.CodeEngineFailed, (2 * time.Minute).Milliseconds())
+		if n := len(h.eng.Requests(r.Execution)); n != 1 {
+			t.Fatalf("%d Runs for the execution", n)
+		}
+	})
+}
+
+// cancellingGrants cancels the launch's context, as a shutdown does, and
+// answers its error.
+type cancellingGrants struct {
+	*mediatest.FakeGrants
+	cancel context.CancelFunc
+}
+
+func (g cancellingGrants) Grant(ctx context.Context, _ media.GrantRequest) (media.Transfers, time.Time, error) {
+	g.cancel()
+	return media.Transfers{}, time.Time{}, ctx.Err()
+}
+
+// grantThenCancel mints the grant, then cancels the launch's context: a
+// shutdown between the grant and RunTask.
+type grantThenCancel struct {
+	*mediatest.FakeGrants
+	cancel context.CancelFunc
+}
+
+func (g grantThenCancel) Grant(ctx context.Context, r media.GrantRequest) (media.Transfers, time.Time, error) {
+	defer g.cancel()
+	return g.FakeGrants.Grant(ctx, r)
+}
+
+// cancellingEngine cancels the launch's context and refuses the Run.
+type cancellingEngine struct {
+	*mediatest.FakeEngine
+	cancel context.CancelFunc
+}
+
+func (e cancellingEngine) Run(context.Context, media.RunRequest) (string, error) {
+	e.cancel()
+	return "", &media.Rejected{Retryable: true, Reason: "RESOURCE:CPU"}
+}
+
+// TestLaunchReleasesWhenThePassIsCancelled (branch review round 1, P2-1;
+// round 2, P3-4): a shutdown that cancels the pass while it launches a
+// row whose grant failed, or before its Run, or whose Run was refused,
+// still releases the row: it goes back to queued with its place freed,
+// never left running with no task. Only the refusal counts a strike: a
+// cancelled grant, or a Run never made, leaves start_failures as it was,
+// so even a row with a strike already goes back to queued.
+func TestLaunchReleasesWhenThePassIsCancelled(t *testing.T) {
+	for _, c := range []struct {
+		where        string
+		struck       bool // the row already has a strike from an earlier dispatch
+		wantFailures int
+	}{
+		{"grant", false, 0},
+		{"grant after a strike", true, 1},
+		{"before run", false, 0},
+		{"before run after a strike", true, 1},
+		{"run", false, 1},
+	} {
+		t.Run(c.where, func(t *testing.T) {
+			h := newHarness(t, "", nil)
+			a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+			if c.struck {
+				h.eng.Script(mediatest.RunRejectedRetryable)
+				h.launch(h.mustDispatch(media.ClassShort))
+				if r := h.row(a); r.State != stateQueued || r.StartFailures != 1 {
+					t.Fatalf("after the first strike: %+v", r)
+				}
+			}
+			ctx, cancel := context.WithCancel(tctx)
+			defer cancel()
+			deps := Deps{Engine: h.eng, Grants: h.gr, Stores: h.stores, Limits: h.limits,
+				Logf: func(f string, a ...any) { t.Logf(f, a...) }}
+			switch {
+			case strings.HasPrefix(c.where, "grant"):
+				deps.Grants = cancellingGrants{FakeGrants: h.gr, cancel: cancel}
+			case strings.HasPrefix(c.where, "before run"):
+				deps.Grants = grantThenCancel{FakeGrants: h.gr, cancel: cancel}
+			default:
+				deps.Engine = cancellingEngine{FakeEngine: h.eng, cancel: cancel}
+			}
+			h.jobs = New(h.db, deps)
+			l := h.mustDispatch(media.ClassShort)
+			x := h.row(a).Execution
+			if err := h.jobs.Launch(ctx, l, h.now); err != nil {
+				t.Fatalf("launch: %v", err)
+			}
+			got := h.row(a)
+			if got.State != stateQueued || !got.TaskStopped || got.StartFailures != c.wantFailures || got.ChargedMS != 0 || got.Execution != "" {
+				t.Fatalf("after a cancelled launch: %+v, want start_failures %d", got, c.wantFailures)
+			}
+			// cancellingEngine answers Run itself; in every other case the
+			// fake engine must never have been asked.
+			if n := len(h.eng.Requests(x)); n != 0 {
+				t.Fatalf("%d Runs for a cancelled launch", n)
+			}
+		})
+	}
+}
+
+// TestRetiredRowNeverCommitsDone: exit 0 with a valid result, retired
+// before Track: failed retired, charged ECS's time, outputs cleaned.
+func TestRetiredRowNeverCommitsDone(t *testing.T) {
+	h := newHarness(t, "", nil)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	r, task := h.run(a)
+	h.now = h.now.Add(4 * time.Minute)
+	h.codecSucceeds(r, 120000)
+	h.finish(task, media.ExitDone)
+	if n, err := h.jobs.Retire(tctx, Scope{"acct1", "shop"}, h.now); err != nil || n != 1 {
+		t.Fatalf("retire %d %v", n, err)
+	}
+	h.track()
+	wantState(t, h.row(a), stateFailed, media.CodeRetired, (4 * time.Minute).Milliseconds())
+	h.cleanup()
+	prefix := media.OutputPrefix(r.Key, r.ETag, r.Preset, r.Execution)
+	for _, n := range media.OutputNames(video) {
+		if _, ok := h.gr.Objects[r.Bucket+"/"+prefix+n]; ok {
+			t.Fatalf("output %s kept", n)
+		}
+	}
+}
+
+// TestResultForAnotherExecutionDropped: a result object naming another
+// execution is invalid output, and a transition carrying an old
+// execution id matches nothing.
+func TestResultForAnotherExecutionDropped(t *testing.T) {
+	h := newHarness(t, "", nil)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	r, task := h.run(a)
+	h.now = h.now.Add(2 * time.Minute)
+	h.codecSucceeds(r, 60000)
+	var res media.Result
+	_ = json.Unmarshal(h.gr.Results[r.Execution], &res)
+	res.Execution = strings.Repeat("0", 32)
+	h.gr.Results[r.Execution], _ = json.Marshal(res)
+	h.finish(task, media.ExitDone)
+	h.track()
+	wantState(t, h.row(a), stateFailed, media.CodeEngineFailed, (2 * time.Minute).Milliseconds())
+
+	b := h.submit("acct1", "shop", "uploads/b.mov", video, "", 10<<20)
+	h.eng.Script(mediatest.RunRejectedRetryable)
+	h.launch(h.mustDispatch(media.ClassShort))
+	h.launch(h.mustDispatch(media.ClassShort))
+	cur := h.row(b)
+	old := keyOf(cur)
+	old.execution = strings.Repeat("1", 32)
+	if err := h.jobs.commitDone(tctx, old, 1000, 1000, "{}", stamp(h.now), h.now); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.jobs.failStop(tctx, old, media.CodeEngineFailed, 1000, "", stamp(h.now), h.now); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.row(b); got.State != stateRunning || got.Settled || got.Execution != cur.Execution {
+		t.Fatalf("an old execution's transition changed the row: %+v", got)
+	}
+}
+
+func TestOutputSizeMismatchFails(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		mutate func(h *harness, k string)
+	}{
+		{"size", func(h *harness, k string) { o := h.gr.Objects[k]; o.Size++; h.gr.Objects[k] = o }},
+		{"etag", func(h *harness, k string) {
+			o := h.gr.Objects[k]
+			o.ETag = strings.Repeat("f", 32)
+			h.gr.Objects[k] = o
+		}},
+		{"missing", func(h *harness, k string) { delete(h.gr.Objects, k) }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t, "", nil)
+			a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+			r, task := h.run(a)
+			h.now = h.now.Add(3 * time.Minute)
+			h.codecSucceeds(r, 60000)
+			c.mutate(h, r.Bucket+"/"+media.OutputPrefix(r.Key, r.ETag, r.Preset, r.Execution)+"poster.jpg")
+			h.finish(task, media.ExitDone)
+			h.track()
+			wantState(t, h.row(a), stateFailed, media.CodeEngineFailed, (3 * time.Minute).Milliseconds())
+		})
+	}
+}
+
+func TestCleanupSkipsDoneOutputs(t *testing.T) {
+	h := newHarness(t, "", nil)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	r, task := h.run(a)
+	h.now = h.now.Add(3 * time.Minute)
+	h.codecSucceeds(r, 60000)
+	h.finish(task, media.ExitDone)
+	h.track()
+	done := h.row(a)
+	wantState(t, done, stateDone, "", (3 * time.Minute).Milliseconds())
+	if done.Result == nil || done.Result.Execution != r.Execution || done.SourceMS != 60000 {
+		t.Fatalf("done row %+v", done)
+	}
+	h.cleanup()
+	if got := h.row(a); !got.CleanupDue.IsZero() {
+		t.Fatal("cleanup_due kept")
+	}
+	if _, ok := h.gr.Results[r.Execution]; ok {
+		t.Fatal("result object kept")
+	}
+	prefix := media.OutputPrefix(r.Key, r.ETag, r.Preset, r.Execution)
+	for _, n := range media.OutputNames(video) {
+		if _, ok := h.gr.Objects[r.Bucket+"/"+prefix+n]; !ok {
+			t.Fatalf("done output %s deleted", n)
+		}
+	}
+	if len(h.gr.Deleted) != 1 {
+		t.Fatalf("deleted %v", h.gr.Deleted)
+	}
+}
+
+// TestCleanupOfSettledRows (F7): done and failed settled rows are cleaned,
+// each of the right objects; a row whose task may still run, or whose
+// cleanup is not yet due, is not.
+func TestCleanupOfSettledRows(t *testing.T) {
+	h := newHarness(t, "account_short=3", nil)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	b := h.submit("acct1", "shop", "uploads/b.mov", audio, "", 10<<20)
+	ra, ta := h.run(a)
+	rb, tb := h.run(b)
+	h.now = h.now.Add(2 * time.Minute)
+	h.codecSucceeds(ra, 60000)
+	h.finish(ta, media.ExitDone)
+	h.codecSucceeds(rb, 60000)
+	h.finish(tb, media.ExitFailed) // exit 1 with a success result: engine_failed
+	s := h.store("acct1", "shop")
+	h.insert(Job{Account: "acct1", App: "shop", Incarnation: s.Incarnation, ID: "live", Key: "k", ETag: "e", Bytes: 1, Preset: video, Class: media.ClassShort,
+		Bucket: s.Bucket, State: stateRunning, SubmittedAt: h.now, Execution: strings.Repeat("c", 32), TaskARN: "arn:none", DispatchedAt: h.now, GrantedS: 600, DeadlineS: 900,
+		CleanupDue: h.now})
+	h.insert(Job{Account: "acct1", App: "shop", Incarnation: s.Incarnation, ID: "later", Key: "k2", ETag: "e", Bytes: 1, Preset: video, Class: media.ClassShort,
+		Bucket: s.Bucket, State: stateFailed, ErrorCode: media.CodeEngineLost, SubmittedAt: h.now, Execution: strings.Repeat("d", 32), DispatchedAt: h.now, GrantedS: 600, DeadlineS: 900,
+		TaskStopped: true, Settled: true, ChargedMS: 930000, EndedAt: h.now, CleanupDue: h.now.Add(time.Hour)})
+	h.track()
+	wantState(t, h.row(b), stateFailed, media.CodeEngineFailed, (2 * time.Minute).Milliseconds())
+	h.gr.Deleted = nil
+	h.cleanup()
+	for _, j := range []Job{a, b} {
+		if r := h.row(j); !r.CleanupDue.IsZero() {
+			t.Fatalf("%s cleanup_due kept", r.State)
+		}
+	}
+	deleted := strings.Join(h.gr.Deleted, "\n")
+	pa := ra.Bucket + "/" + media.OutputPrefix(ra.Key, ra.ETag, ra.Preset, ra.Execution)
+	pb := rb.Bucket + "/" + media.OutputPrefix(rb.Key, rb.ETag, rb.Preset, rb.Execution)
+	if strings.Contains(deleted, pa) || !strings.Contains(deleted, media.ResultKey(ra.Execution)) {
+		t.Fatalf("done row's deletes: %s", deleted)
+	}
+	for _, n := range media.OutputNames(audio) {
+		if !strings.Contains(deleted, pb+n) {
+			t.Fatalf("failed row's %s kept: %s", n, deleted)
+		}
+	}
+	if !strings.Contains(deleted, media.ResultKey(rb.Execution)) || strings.Contains(deleted, strings.Repeat("c", 32)) || strings.Contains(deleted, strings.Repeat("d", 32)) {
+		t.Fatalf("deletes: %s", deleted)
+	}
+	h.now = h.now.Add(time.Hour)
+	h.cleanup()
+	if !strings.Contains(strings.Join(h.gr.Deleted, "\n"), strings.Repeat("d", 32)) {
+		t.Fatal("the due engine_lost row was not cleaned")
+	}
+}
+
+// TestPruneKeepsObligations: only settled, stopped, cleaned rows that are
+// retired or failed and ended FailedRetention ago are deleted.
+func TestPruneKeepsObligations(t *testing.T) {
+	h := newHarness(t, "", nil)
+	s := h.store("acct1", "shop")
+	old := h.now.Add(-media.FailedRetention - time.Hour)
+	base := Job{Account: "acct1", App: "shop", Incarnation: s.Incarnation, Key: "k", ETag: "e", Bytes: 1, Preset: video, Class: media.ClassShort,
+		Bucket: s.Bucket, SubmittedAt: old, Execution: strings.Repeat("e", 32), DispatchedAt: old, GrantedS: 600, DeadlineS: 900, EndedAt: old}
+	rows := map[string]struct {
+		mutate func(j *Job)
+		gone   bool
+	}{
+		"failed":       {func(j *Job) { j.State, j.Settled, j.TaskStopped = stateFailed, true, true }, true},
+		"retired done": {func(j *Job) { j.State, j.Settled, j.TaskStopped, j.RetiredAt = stateDone, true, true, old }, true},
+		"done":         {func(j *Job) { j.State, j.Settled, j.TaskStopped = stateDone, true, true }, false},
+		"cleanup due":  {func(j *Job) { j.State, j.Settled, j.TaskStopped, j.CleanupDue = stateFailed, true, true, old }, false},
+		"task may run": {func(j *Job) { j.State, j.Settled, j.TaskStopped = stateFailed, true, false }, false},
+		"unsettled":    {func(j *Job) { j.State, j.RetiredAt, j.EndedAt = stateRunning, old, time.Time{} }, false},
+		"failed recently": {func(j *Job) {
+			j.State, j.Settled, j.TaskStopped, j.EndedAt = stateFailed, true, true, h.now.Add(-time.Hour)
+		}, false},
+	}
+	for name, c := range rows {
+		j := base
+		j.ID = name
+		c.mutate(&j)
+		h.insert(j)
+	}
+	if err := h.jobs.Prune(tctx, h.now); err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range rows {
+		var n int
+		if err := h.db.QueryRow(`SELECT COUNT(*) FROM media_jobs WHERE job_id = ?`, name).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if (n == 0) != c.gone {
+			t.Errorf("%s: %d rows left, want gone %v", name, n, c.gone)
+		}
+	}
+}
+
+// TestChargeLandsInTheMonthItEnded (Review Focus 4).
+func TestChargeLandsInTheMonthItEnded(t *testing.T) {
+	h := newHarness(t, "", nil)
+	h.now = time.Date(2026, 11, 30, 23, 58, 0, 0, time.UTC)
+	nov, dec := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	r, task := h.run(a)
+	reserved := int64(10 * 930 * 1000) // max(600, 900 + 30) s
+	if u := h.usage("acct1", nov); u.Reserved != reserved || u.Charged != 0 {
+		t.Fatalf("November while running: %+v", u)
+	}
+	h.now = time.Date(2026, 12, 1, 0, 1, 0, 0, time.UTC)
+	if u := h.usage("acct1", dec); u.Reserved != reserved || u.Charged != 0 {
+		t.Fatalf("December while running: %+v", u)
+	}
+	h.now = time.Date(2026, 12, 1, 0, 3, 0, 0, time.UTC)
+	h.codecSucceeds(r, 120000)
+	h.finish(task, media.ExitDone)
+	h.track()
+	if u := h.usage("acct1", nov); u != (Usage{}) {
+		t.Fatalf("November after the finish: %+v", u)
+	}
+	if u := h.usage("acct1", dec); u.Charged != 10*120000 || u.Reserved != 0 {
+		t.Fatalf("December after the finish: %+v", u)
+	}
+	if m, err := h.jobs.ChargedMinutes(tctx, "acct1", dec); err != nil || m != 2 {
+		t.Fatalf("charged minutes %d %v", m, err)
+	}
+	if m, _ := h.jobs.ChargedMinutes(tctx, "acct1", nov); m != 0 {
+		t.Fatalf("November charged minutes %d", m)
+	}
+}
+
+// TestWritesDeniedBetweenSubmitAndDispatch (Review Focus 5).
+func TestWritesDeniedBetweenSubmitAndDispatch(t *testing.T) {
+	h := newHarness(t, "", nil)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	h.store("acct1", "shop").WritesDenied = true
+	if h.dispatch(media.ClassShort) != nil {
+		t.Fatal("dispatched to a write-denied store")
+	}
+	wantState(t, h.row(a), stateFailed, media.CodeStoreWritesDenied, 0)
+	if len(h.eng.Executions()) != 0 {
+		t.Fatal("a Run")
+	}
+
+	h.store("acct1", "shop").WritesDenied = false
+	b := h.submit("acct1", "shop", "uploads/b.mov", video, "", 10<<20)
+	r, task := h.run(b)
+	h.store("acct1", "shop").WritesDenied = true
+	h.now = h.now.Add(3 * time.Minute)
+	h.codecSucceeds(r, 60000)
+	h.finish(task, media.ExitDone)
+	h.track()
+	wantState(t, h.row(b), stateDone, "", (3 * time.Minute).Milliseconds())
+}
+
+// TestStoreChangedAtDispatch: a store gone, or another incarnation, fails
+// the queued row store_changed, uncharged.
+func TestStoreChangedAtDispatch(t *testing.T) {
+	h := newHarness(t, "", nil)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	b := h.submit("acct1", "blog", "uploads/b.mov", video, "", 10<<20)
+	h.store("acct1", "shop").Incarnation = "inc-new"
+	h.store("acct1", "blog").Exists = false
+	if h.dispatch(media.ClassShort) != nil {
+		t.Fatal("dispatched")
+	}
+	wantState(t, h.row(a), stateFailed, media.CodeStoreChanged, 0)
+	wantState(t, h.row(b), stateFailed, media.CodeStoreChanged, 0)
+}
+
+func TestAudioWeighsATenth(t *testing.T) {
+	h := newHarness(t, "", nil)
+	a := h.submit("acct1", "shop", "uploads/a.m4a", audio, "", 10<<20)
+	r, task := h.run(a)
+	h.now = h.now.Add(3 * time.Minute)
+	h.codecSucceeds(r, (60 * time.Minute).Milliseconds())
+	h.finish(task, media.ExitDone)
+	h.track()
+	wantState(t, h.row(a), stateDone, "", (3 * time.Minute).Milliseconds())
+	if m, err := h.jobs.ChargedMinutes(tctx, "acct1", h.now); err != nil || m != 6 {
+		t.Fatalf("charged %d minutes, want 6 (%v)", m, err)
+	}
+	b := h.submit("acct1", "shop", "uploads/b.m4a", audio, media.ClassLong, 1<<30)
+	h.run(b)
+	if u := h.usage("acct1", h.now); u.Reserved != 28800*1000 || u.Reserved/unitsPerMinute != 48 {
+		t.Fatalf("long audio reserves %d units, want 48 minutes", u.Reserved)
+	}
+}
+
+// TestDoneChargedByDuration (F6, A2).
+func TestDoneChargedByDuration(t *testing.T) {
+	h := newHarness(t, "account_short=3", nil)
+	cases := []struct {
+		key      string
+		duration int64
+		state    string
+		code     string
+	}{
+		{"uploads/a.mov", (2 * time.Minute).Milliseconds(), stateDone, ""},
+		{"uploads/b.mov", 600*1000 + 1, stateFailed, media.CodeEngineFailed},
+		{"uploads/c.mov", 600 * 1000, stateDone, ""},
+	}
+	var jobs, rows []Job
+	var tasks []media.Task
+	for _, c := range cases {
+		jobs = append(jobs, h.submit("acct1", "shop", c.key, video, "", 10<<20))
+	}
+	for _, j := range jobs {
+		r, task := h.run(j)
+		rows, tasks = append(rows, r), append(tasks, task)
+	}
+	h.now = h.now.Add(9 * time.Minute)
+	for i, c := range cases {
+		h.codecSucceeds(rows[i], c.duration)
+		h.finish(tasks[i], media.ExitDone)
+	}
+	h.track()
+	runtime := (9 * time.Minute).Milliseconds()
+	var want int64
+	for i, c := range cases {
+		r := h.row(rows[i])
+		wantState(t, r, c.state, c.code, runtime)
+		if c.state == stateDone {
+			if r.SourceMS != c.duration {
+				t.Fatalf("%s source_ms %d", c.key, r.SourceMS)
+			}
+			want += 10 * c.duration
+		} else {
+			want += 10 * runtime
+		}
+	}
+	if u := h.usage("acct1", h.now); u.Charged != want {
+		t.Fatalf("charged %d units, want %d", u.Charged, want)
+	}
+}
+
+// TestDispatchRefusesUnsafeRevision (F5).
+func TestDispatchRefusesUnsafeRevision(t *testing.T) {
+	h := newHarness(t, "", nil)
+	v := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	h.eng.Misconfigure(media.ClassKey{Preset: video, Class: media.ClassShort}, "depends_on")
+	h.restart()
+	if h.dispatch(media.ClassShort) != nil {
+		t.Fatal("dispatched on a refused revision")
+	}
+	if r := h.row(v); r.State != stateQueued || r.Execution != "" || r.GrantedS != 0 || len(h.eng.Executions()) != 0 {
+		t.Fatalf("row %+v", r)
+	}
+	if u := h.usage("acct1", h.now); u.Reserved != 0 {
+		t.Fatal("reserved")
+	}
+	au := h.submit("acct1", "shop", "uploads/a.m4a", audio, "", 10<<20)
+	if l := h.mustDispatch(media.ClassShort); l.job.ID != au.ID {
+		t.Fatal("the audio row did not dispatch")
+	}
+	h.eng.Misconfigure(media.ClassKey{Preset: video, Class: media.ClassShort}, "")
+	if l := h.mustDispatch(media.ClassShort); l.job.ID != v.ID {
+		t.Fatal("the video row did not dispatch on a sound revision")
+	}
+}
+
+// TestOversizedResultSettles (F15).
+func TestOversizedResultSettles(t *testing.T) {
+	h := newHarness(t, "", nil)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	r, task := h.run(a)
+	h.now = h.now.Add(4 * time.Minute)
+	h.codecSucceeds(r, 60000)
+	h.gr.ResultTooLarge[r.Execution] = true
+	h.finish(task, media.ExitDone)
+	h.track()
+	wantState(t, h.row(a), stateFailed, media.CodeEngineFailed, (4 * time.Minute).Milliseconds())
+	if h.live(media.ClassShort) != 0 {
+		t.Fatal("capacity held")
+	}
+	delete(h.gr.ResultTooLarge, r.Execution)
+	h.cleanup()
+	if _, ok := h.gr.Results[r.Execution]; ok {
+		t.Fatal("result kept")
+	}
+	prefix := media.OutputPrefix(r.Key, r.ETag, r.Preset, r.Execution)
+	for _, n := range media.OutputNames(video) {
+		if _, ok := h.gr.Objects[r.Bucket+"/"+prefix+n]; ok {
+			t.Fatalf("output %s kept", n)
+		}
+	}
+}
+
+// TestRetiredBetweenValidationAndCommit (F7).
+func TestRetiredBetweenValidationAndCommit(t *testing.T) {
+	h := newHarness(t, "", nil)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	r, task := h.run(a)
+	h.now = h.now.Add(5 * time.Minute)
+	h.codecSucceeds(r, 60000)
+	h.finish(task, media.ExitDone)
+	called := false
+	beforeSuccessCommit = func() {
+		called = true
+		unlock := h.stores.Lock("acct1", "shop")
+		defer unlock()
+		if _, err := h.jobs.Retire(tctx, Scope{"acct1", "shop"}, h.now); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { beforeSuccessCommit = nil })
+	h.track()
+	if !called {
+		t.Fatal("the hook did not run")
+	}
+	got := h.row(a)
+	wantState(t, got, stateFailed, media.CodeRetired, (5 * time.Minute).Milliseconds())
+	if got.Result != nil || got.SourceMS != 0 || got.CleanupDue.IsZero() {
+		t.Fatalf("row %+v", got)
+	}
+}
+
+// TestLaunchStaleIsRefused: a launch past GrantMintSlack, or whose grant
+// outlives the cleanup bound, mints nothing usable and starts nothing.
+func TestLaunchStaleIsRefused(t *testing.T) {
+	h := newHarness(t, "", nil)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	l := h.mustDispatch(media.ClassShort)
+	h.now = h.now.Add(media.GrantMintSlack + time.Millisecond)
+	if err := h.jobs.Launch(tctx, l, h.now); !errors.Is(err, ErrLaunchStale) {
+		t.Fatalf("stale launch: %v", err)
+	}
+	if len(h.eng.Executions()) != 0 || len(h.gr.Granted) != 0 {
+		t.Fatal("a stale launch made a Grant or a Run")
+	}
+	r := h.row(a)
+	if r.State != stateQueued || r.StartFailures != 1 || r.Settled || r.ChargedMS != 0 {
+		t.Fatalf("row %+v", r)
+	}
+
+	// The launch is on time by the pass's clock, but the grant would
+	// expire after the cleanup bound.
+	l = h.mustDispatch(media.ClassShort)
+	h.gr.Now = func() time.Time { return h.now.Add(media.GrantMintSlack + time.Second) }
+	if err := h.jobs.Launch(tctx, l, h.now); !errors.Is(err, ErrLaunchStale) {
+		t.Fatalf("late grant: %v", err)
+	}
+	if len(h.eng.Executions()) != 0 {
+		t.Fatal("a Run with a grant past the cleanup bound")
+	}
+	wantState(t, h.row(a), stateFailed, media.CodeEngineUnavailable, 0)
+}
+
+func TestSummary(t *testing.T) {
+	h := newHarness(t, "", nil)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	h.submit("acct1", "shop", "uploads/b.mov", video, media.ClassLong, 10<<20)
+	h.submit("acct2", "shop", "uploads/c.mov", video, "", 10<<20)
+	h.history("acct2", "h1", video, media.ClassShort, 1000)
+	h.run(a)
+	s, err := h.jobs.Summary(tctx, h.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Queued[media.ClassShort] != 1 || s.Queued[media.ClassLong] != 1 || s.Running[media.ClassShort] != 1 || s.Running[media.ClassLong] != 0 ||
+		s.Done24h != 0 || s.Failed24h != 1 || s.FailedByCode[media.CodeEngineFailed] != 1 {
+		t.Fatalf("summary %+v", s)
+	}
+	if s, _ := h.jobs.Summary(tctx, h.now.Add(25*time.Hour)); s.Failed24h != 0 {
+		t.Fatalf("a failure older than 24 hours counted: %+v", s)
+	}
+}
+
+// TestPassRunsTheLifecycle: one Pass dispatches and launches, a later one
+// settles and cleans.
+func TestPassRunsTheLifecycle(t *testing.T) {
+	h := newHarness(t, "", nil)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	if err := h.jobs.Pass(tctx, h.now); err != nil {
+		t.Fatal(err)
+	}
+	r := h.row(a)
+	task := h.task(r)
+	if r.TaskARN != task.ARN {
+		t.Fatalf("row %+v", r)
+	}
+	if err := h.eng.Start(task.ARN, h.now); err != nil {
+		t.Fatal(err)
+	}
+	h.now = h.now.Add(2 * time.Minute)
+	h.codecSucceeds(r, 60000)
+	h.finish(task, media.ExitDone)
+	if err := h.jobs.Pass(tctx, h.now); err != nil {
+		t.Fatal(err)
+	}
+	got := h.row(a)
+	wantState(t, got, stateDone, "", (2 * time.Minute).Milliseconds())
+	if !got.CleanupDue.IsZero() {
+		t.Fatal("not cleaned in the same pass")
+	}
+	if _, ok := h.gr.Results[r.Execution]; ok {
+		t.Fatal("result kept")
+	}
+}
+
+// TestDelayedTrackingAcrossMonthEnd (Astra P2): a task that stopped on
+// 30 November and is first tracked on 1 December, after a restart, is
+// charged to November, the month ECS says it stopped in; its cleanup is
+// due from the observation.
+func TestDelayedTrackingAcrossMonthEnd(t *testing.T) {
+	nov, dec := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	stop := time.Date(2026, 11, 30, 23, 57, 0, 0, time.UTC)
+	seen := time.Date(2026, 12, 1, 0, 1, 0, 0, time.UTC)
+	for _, c := range []struct {
+		name   string
+		exit   int
+		state  string
+		code   string
+		charge int64 // units
+	}{
+		{"success", media.ExitDone, stateDone, "", 10 * 60000},
+		{"failure", media.ExitFailed, stateFailed, media.CodeEngineFailed, 10 * (5 * time.Minute).Milliseconds()},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t, "", nil)
+			h.now = stop.Add(-5*time.Minute - time.Second)
+			a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+			r, task := h.run(a)
+			h.now = stop
+			if c.exit == media.ExitDone {
+				h.codecSucceeds(r, 60000)
+			}
+			h.finish(task, c.exit)
+			h.now = seen
+			h.restart()
+			h.track()
+			got := h.row(a)
+			wantState(t, got, c.state, c.code, (5 * time.Minute).Milliseconds())
+			if !got.EndedAt.Equal(stop) || !got.CleanupDue.Equal(seen) {
+				t.Fatalf("ended_at %s, cleanup_due %s; want ECS's stop %s and the observation %s", got.EndedAt, got.CleanupDue, stop, seen)
+			}
+			if u := h.usage("acct1", nov); u.Charged != c.charge || u.Reserved != 0 {
+				t.Fatalf("November: %+v, want %d units charged", u, c.charge)
+			}
+			if u := h.usage("acct1", dec); u != (Usage{}) {
+				t.Fatalf("December: %+v, want nothing", u)
+			}
+		})
+	}
+}
+
+// TestEndedAtFallback: with no usable stop time from ECS, a settlement
+// ends at the observation time; a stop time after it defers settlement.
+func TestEndedAtFallback(t *testing.T) {
+	now := testStart
+	start := now.Add(-10 * time.Minute)
+	for _, c := range []struct {
+		name string
+		t    media.Task
+		want time.Time
+		ok   bool
+	}{
+		{"stop time", media.Task{StartedAt: start, StoppedAt: now.Add(-time.Minute)}, now.Add(-time.Minute), true},
+		{"stop time equal to now", media.Task{StartedAt: start, StoppedAt: now}, now, true},
+		{"no stop time", media.Task{StartedAt: start}, now, true},
+		{"stop before start", media.Task{StartedAt: start, StoppedAt: start.Add(-time.Second)}, now, true},
+		{"stop after now", media.Task{StartedAt: start, StoppedAt: now.Add(time.Second)}, time.Time{}, false},
+	} {
+		got, ok := endedAt(c.t, now)
+		if ok != c.ok || ok && got != c.want.UnixMilli() {
+			t.Errorf("%s: ended %s ok %v, want %s ok %v", c.name, time.UnixMilli(got).UTC(), ok, c.want, c.ok)
+		}
+	}
+}
+
+// TestStopAfterThePassBeganWaits (Astra P2, round 2): a pass that began at
+// 23:59:59 on 30 November sees a task ECS stopped at 00:00:01 on 1
+// December. It does not settle it, so the reservation is held; the next
+// pass settles it at the stop time, in December.
+func TestStopAfterThePassBeganWaits(t *testing.T) {
+	nov, dec := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	passStart := time.Date(2026, 11, 30, 23, 59, 59, 0, time.UTC)
+	stop := time.Date(2026, 12, 1, 0, 0, 1, 0, time.UTC)
+	for _, c := range []struct {
+		name   string
+		exit   int
+		state  string
+		code   string
+		charge int64 // units
+	}{
+		{"success", media.ExitDone, stateDone, "", 10 * 60000},
+		{"failure", media.ExitFailed, stateFailed, media.CodeEngineFailed, 10 * (5 * time.Minute).Milliseconds()},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t, "", nil)
+			h.now = stop.Add(-5*time.Minute - time.Second)
+			a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+			r, task := h.run(a)
+			h.now = stop
+			if c.exit == media.ExitDone {
+				h.codecSucceeds(r, 60000)
+			}
+			h.finish(task, c.exit)
+			if err := h.jobs.Pass(tctx, passStart); err != nil {
+				t.Fatal(err)
+			}
+			got := h.row(a)
+			if got.State != stateRunning || got.Settled || got.TaskStopped || got.ChargedMS != 0 {
+				t.Fatalf("after the pass that began before the stop: %+v", got)
+			}
+			if u := h.usage("acct1", nov); u.Charged != 0 || u.Reserved != 10*930*1000 {
+				t.Fatalf("November after the first pass: %+v, want the reservation held", u)
+			}
+			if h.live(media.ClassShort) != 1 {
+				t.Fatal("the place was released before the row settled")
+			}
+			h.now = stop.Add(media.PassEvery)
+			if err := h.jobs.Pass(tctx, h.now); err != nil {
+				t.Fatal(err)
+			}
+			got = h.row(a)
+			wantState(t, got, c.state, c.code, (5 * time.Minute).Milliseconds())
+			if !got.EndedAt.Equal(stop) {
+				t.Fatalf("ended_at %s, want ECS's stop %s", got.EndedAt, stop)
+			}
+			if u := h.usage("acct1", dec); u.Charged != c.charge || u.Reserved != 0 {
+				t.Fatalf("December: %+v, want %d units charged", u, c.charge)
+			}
+			if u := h.usage("acct1", nov); u != (Usage{}) {
+				t.Fatalf("November: %+v, want nothing", u)
+			}
+		})
+	}
+}
+
+// TestOutputSwappedAfterALostAnswerFails (plan 3 Task 6 fix 1, Astra
+// P1): the codec's first PUT committed and its answer was lost; the
+// app's own credentials then put other bytes of the same length at the
+// key, and the codec's retry met 412. The codec reports the MD5 of what
+// it sent; the object's HEAD answers the replacement's ETag; Track takes
+// nothing from HEAD and fails the job engine_failed.
+func TestOutputSwappedAfterALostAnswerFails(t *testing.T) {
+	h := newHarness(t, "", nil)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	r, task := h.run(a)
+	h.now = h.now.Add(2 * time.Minute)
+	h.codecSucceeds(r, 60000)
+	k := r.Bucket + "/" + media.OutputPrefix(r.Key, r.ETag, r.Preset, r.Execution) + "video.mp4"
+	o := h.gr.Objects[k]
+	o.ETag = fmt.Sprintf("%032x", 0xbad) // same size, other bytes
+	h.gr.Objects[k] = o
+	h.finish(task, media.ExitDone)
+	h.track()
+	got := h.row(a)
+	wantState(t, got, stateFailed, media.CodeEngineFailed, (2 * time.Minute).Milliseconds())
+	if got.Result != nil {
+		t.Fatalf("a failed row stored a result: %+v", got.Result)
+	}
+}
+
+// TestOutputWithNoETagFails: a result reporting an output with no ETag,
+// which the console used to fill from HEAD, is invalid output:
+// ParseResult refuses it and the job fails engine_failed.
+func TestOutputWithNoETagFails(t *testing.T) {
+	h := newHarness(t, "", nil)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	r, task := h.run(a)
+	h.now = h.now.Add(2 * time.Minute)
+	h.codecSucceeds(r, 60000)
+	var res media.Result
+	if err := json.Unmarshal(h.gr.Results[r.Execution], &res); err != nil {
+		t.Fatal(err)
+	}
+	res.Outputs[0].ETag = ""
+	h.gr.Results[r.Execution], _ = json.Marshal(res)
+	h.finish(task, media.ExitDone)
+	h.track()
+	wantState(t, h.row(a), stateFailed, media.CodeEngineFailed, (2 * time.Minute).Milliseconds())
+}
+
+// TestOutputHeadDeniedWaits (controller ruling): a HEAD answering
+// ErrDenied is like any other HEAD error: the row is left for the next
+// pass, nothing deleted, and settles by the normal path once HEAD works.
+func TestOutputHeadDeniedWaits(t *testing.T) {
+	h := newHarness(t, "", nil)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	r, task := h.run(a)
+	h.now = h.now.Add(3 * time.Minute)
+	h.codecSucceeds(r, 60000)
+	k := r.Bucket + "/" + media.OutputPrefix(r.Key, r.ETag, r.Preset, r.Execution) + "poster.jpg"
+	o := h.gr.Objects[k]
+	o.Infected = true
+	h.gr.Objects[k] = o
+	h.finish(task, media.ExitDone)
+	h.track()
+	h.cleanup()
+	if got := h.row(a); got.State != stateRunning || got.TaskStopped || got.Settled || len(h.gr.Deleted) != 0 {
+		t.Fatalf("after a denied HEAD: %+v, deleted %v", got, h.gr.Deleted)
+	}
+	o.Infected = false
+	h.gr.Objects[k] = o
+	h.now = h.now.Add(time.Minute)
+	h.track()
+	wantState(t, h.row(a), stateDone, "", (3 * time.Minute).Milliseconds())
+}
+
+// TestPassStopsTheClassAfterAFailedLaunch (Fable): a launch that does not
+// leave its row running ends the class's dispatch for the pass, so a
+// brief RunTask throttle does not take both strikes from every queued
+// row in one pass.
+func TestPassStopsTheClassAfterAFailedLaunch(t *testing.T) {
+	h := newHarness(t, "", nil)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	b := h.submit("acct1", "shop", "uploads/b.mov", video, "", 10<<20)
+	h.eng.Script(mediatest.RunRejectedRetryable, mediatest.RunRejectedRetryable)
+	if err := h.jobs.Pass(tctx, h.now); err != nil {
+		t.Fatal(err)
+	}
+	ra, rb := h.row(a), h.row(b)
+	if ra.State != stateQueued || ra.StartFailures != 1 || ra.Settled {
+		t.Fatalf("first row after one pass: %+v", ra)
+	}
+	if rb.State != stateQueued || rb.StartFailures != 0 || rb.Execution != "" || !rb.DispatchedAt.IsZero() {
+		t.Fatalf("second row after one pass: %+v", rb)
+	}
+	if n := len(h.eng.Executions()); n != 1 {
+		t.Fatalf("%d Runs in one pass, want 1", n)
+	}
+}

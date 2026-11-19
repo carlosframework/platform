@@ -8,12 +8,14 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/objstore"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -274,6 +276,55 @@ func (p *scanDeliveryPool) post(ctx context.Context, job scanDeliveryJob, target
 	return retry, nil
 }
 
+// readyPlatformRoute is the one filter for "a platform-assigned name of this
+// app that serves now": a ready route of ref's account and app that the
+// platform named (not a custom domain), and neither a canary nor a sidecar.
+// The scan callback's host and the browser uploads' default origins both
+// pick from it (plan 2 pre-flight F25), so the two cannot drift.
+func readyPlatformRoute(rt registry.Route, ref objstore.AppRef) bool {
+	return rt.App == ref.App && release.RouteAccount(rt) == ref.Account && rt.Status == "ready" &&
+		rt.Platform && !rt.Canary && !rt.IsSidecar()
+}
+
+// readyPlatformRoutes is every route of the registry readyPlatformRoute
+// admits for ref; none when this console has no registry.
+func (s *Server) readyPlatformRoutes(ref objstore.AppRef) ([]registry.Route, error) {
+	if s.cfg.Registry == "" {
+		return nil, nil
+	}
+	reg, err := openRegistry(s.cfg.Registry)
+	if err != nil {
+		return nil, err
+	}
+	routes, err := reg.List()
+	if err != nil {
+		return nil, err
+	}
+	out := routes[:0]
+	for _, rt := range routes {
+		if readyPlatformRoute(rt, ref) {
+			out = append(out, rt)
+		}
+	}
+	return out, nil
+}
+
+// appReadyPlatformHosts is every host readyPlatformRoute admits for ref,
+// sorted and without repeats: the origins `carlos store uploads enable`
+// uses when it is given none (media conversion spec §5.6).
+func (s *Server) appReadyPlatformHosts(ref objstore.AppRef) ([]string, error) {
+	routes, err := s.readyPlatformRoutes(ref)
+	if err != nil {
+		return nil, err
+	}
+	hosts := make([]string, 0, len(routes))
+	for _, rt := range routes {
+		hosts = append(hosts, rt.Host)
+	}
+	slices.Sort(hosts)
+	return slices.Compact(hosts), nil
+}
+
 // scanCallbackHost returns only a platform-assigned name that exists in the
 // registry: the canonical app.account.apps-domain when it is a ready platform
 // route, otherwise the lexicographically first ready platform route of the app.
@@ -281,21 +332,13 @@ func (s *Server) scanCallbackHost(ref objstore.AppRef) (string, error) {
 	if s.cfg.AppsDomain == "" || s.cfg.Registry == "" {
 		return "", nil
 	}
-	reg, err := openRegistry(s.cfg.Registry)
-	if err != nil {
-		return "", err
-	}
-	routes, err := reg.List()
+	routes, err := s.readyPlatformRoutes(ref)
 	if err != nil {
 		return "", err
 	}
 	canonical := ref.App + "." + ref.Account + "." + strings.TrimPrefix(s.cfg.AppsDomain, ".")
 	best := ""
 	for _, rt := range routes {
-		if rt.App != ref.App || release.RouteAccount(rt) != ref.Account || rt.Status != "ready" ||
-			!rt.Platform || rt.Canary || rt.IsSidecar() {
-			continue
-		}
 		if rt.Host == canonical {
 			return canonical, nil
 		}

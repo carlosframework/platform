@@ -141,7 +141,8 @@ type ScanBlock struct {
 //
 // `scanning` is such an additive change: release's local struct ignores keys
 // it has never heard of, which TestPurgeGuardIgnoresScanningBlock asserts
-// directly. That freedom does NOT extend to `grant` and `provisioned`.
+// directly; `conversion` is another (TestPurgeGuardIgnoresConversionBlock).
+// That freedom does NOT extend to `grant` and `provisioned`.
 type Record struct {
 	Schema int    `json:"schema"`
 	App    string `json:"app"`
@@ -167,6 +168,38 @@ type Record struct {
 	// lets a regrant that failed after the record changed be retried
 	// (Astra plans-4b finding 1).
 	WritesDenyApplied *bool `json:"writes_deny_applied,omitempty"`
+	// Conversion records that the store's bucket passed the media
+	// conversion check (spec §5.2, amendment A3) and which incarnation of
+	// the store that made it. Absent until the console first verifies the
+	// bucket. Additive, like Scanning: release.PurgeApp's local struct
+	// ignores it (TestPurgeGuardIgnoresConversionBlock).
+	Conversion *Conversion `json:"conversion,omitempty"`
+}
+
+// Conversion is the console's record of a store's verification for media
+// conversion and browser uploads.
+//
+// Incarnation is random, minted at a verification, and also written onto
+// the bucket itself as a tag (storecfg.IncarnationTag). The record alone
+// proves nothing: the console trusts it only while the bucket's tag reads
+// back the same value, so a bucket made again under the same name, which
+// carries no tag, is verified afresh and never inherits an old store's
+// media jobs, whatever state this record was left in.
+type Conversion struct {
+	Incarnation string     `json:"incarnation"`
+	VerifiedAt  *time.Time `json:"verified_at,omitempty"`
+	Uploads     *Uploads   `json:"uploads,omitempty"`
+}
+
+// Uploads records the CORS and lifecycle configuration the platform wrote
+// for browser uploads (spec §5.6), by hash, so a later check can tell the
+// platform's own rules from anyone else's.
+type Uploads struct {
+	Origins       []string  `json:"origins"`
+	CORSHash      string    `json:"cors_hash"`
+	LifecycleHash string    `json:"lifecycle_hash"`
+	At            time.Time `json:"at"`
+	By            string    `json:"by"`
 }
 
 // WritesDenied says why a store refuses uploads, and since when.

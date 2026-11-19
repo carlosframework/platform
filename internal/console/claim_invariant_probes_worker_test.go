@@ -21,6 +21,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostfloor"
 	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/infraview"
+	"github.com/carlosframework/platform/internal/media/mediatest"
 	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/plans"
@@ -87,6 +88,10 @@ var claimWorkerProbes = map[string]claimProbe{
 	"worker StartLifetimesCutoverWatch":    claimLogWorkerProbe("StartLifetimesCutoverWatch", nil, "lifetimes cutover watch", "host-claim console"),
 	"worker StartLifetimeRecoveryPass":     claimLogWorkerProbe("StartLifetimeRecoveryPass", nil, "lifetime recovery pass", "host-claim console"),
 	"worker StartIncarnationMigrationPass": claimLogWorkerProbe("StartIncarnationMigrationPass", nil, "incarnation migration pass", "host-claim console"),
+	"worker StartMediaPass": claimLogWorkerProbe("StartMediaPass", func(t *testing.T, cx *claimCase) {
+		// With an engine, so the worker reaches its host-claim refusal.
+		cx.srv.cfg.MediaEngine = mediatest.NewFakeEngine(time.Now)
+	}, "media pass", "host-claim console"),
 	"worker LogPlacementDiscrepancies": claimLogWorkerProbe("LogPlacementDiscrepancies", claimRegionalApp,
 		msgPlacementDiscrepancy("drift.go.tito.io", "blog", "uk")),
 

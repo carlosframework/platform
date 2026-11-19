@@ -14,18 +14,29 @@ import "fmt"
 // DefaultOn admits the case, with every remaining argument unchanged;
 // otherwise Fallback(args, consumed) runs.
 //
-// A leaf's Run gets the remaining arguments unchanged. If it returns an
-// error, the nearest OnError on the path (leaf first) handles it; with
-// none, Dispatch panics.
+// A leaf's Run gets the remaining arguments unchanged. If it, or a
+// branch's FallbackErr, returns an error, the nearest OnError on the path
+// (leaf first) handles it; with none, Dispatch panics.
 func Dispatch(root *Node, args []string) []*Node {
+	path, err := DispatchErr(root, args)
+	if err != nil {
+		panic(fmt.Sprintf("clireg: %s returned an error and no OnError handles it: %v", idOrRoot(path), err))
+	}
+	return path
+}
+
+// DispatchErr is Dispatch for a caller that ends the process itself: an
+// error from a leaf or a FallbackErr that no OnError on the path handles
+// is returned with the path, rather than a panic. main maps it to an exit
+// code, so a command returns its error instead of exiting.
+func DispatchErr(root *Node, args []string) ([]*Node, error) {
 	path := []*Node{root}
 	var words, consumed []string
 	n := root
 	dropped := map[*Node]bool{} // transparent children dropped at n
 	for {
 		if n.isLeaf() && !n.isBranch() {
-			runLeaf(path, words, args)
-			return path
+			return path, runLeaf(path, words, args)
 		}
 		if len(args) > 0 {
 			if c := matchChild(n, args[0], false, nil); c != nil {
@@ -47,22 +58,23 @@ func Dispatch(root *Node, args []string) []*Node {
 		if (n.DefaultLeaf != nil || n.Default != "") && n.admits(args) {
 			if n.DefaultLeaf != nil {
 				path = append(path, n.DefaultLeaf)
-				runLeaf(path, words, args)
-				return path
+				return path, runLeaf(path, words, args)
 			}
 			c := n.child(n.Default)
 			if c == nil {
 				panic(fmt.Sprintf("clireg: %s: Default %q names no child", idOrRoot(path), n.Default))
 			}
 			path = append(path, c)
-			runLeaf(path, append(words, c.Name), args)
-			return path
+			return path, runLeaf(path, append(words, c.Name), args)
+		}
+		if n.FallbackErr != nil {
+			return path, handled(path, words, n.FallbackErr(args, append([]string{}, consumed...)))
 		}
 		if n.Fallback == nil {
 			panic(fmt.Sprintf("clireg: %s: no child, default or Fallback for %q", idOrRoot(path), args))
 		}
 		n.Fallback(args, append([]string{}, consumed...))
-		return path
+		return path, nil
 	}
 }
 
@@ -81,8 +93,8 @@ func matchChild(n *Node, word string, transparent bool, skip map[*Node]bool) *No
 }
 
 // runLeaf runs the last node on path with args, routing an error to the
-// nearest OnError.
-func runLeaf(path []*Node, words, args []string) {
+// nearest OnError; an error none handles is returned.
+func runLeaf(path []*Node, words, args []string) error {
 	leaf := path[len(path)-1]
 	if leaf.Run == nil || leaf.isBranch() {
 		panic(fmt.Sprintf("clireg: %s: not a leaf", idOrRoot(path)))
@@ -93,17 +105,25 @@ func runLeaf(path []*Node, words, args []string) {
 	if args == nil {
 		args = []string{}
 	}
-	err := leaf.Run(&Invocation{Path: words, Raw: args})
+	return handled(path, words, leaf.Run(&Invocation{Path: words, Raw: args}))
+}
+
+// handled gives err to the nearest OnError on path (last node first) and
+// returns nil, or returns err when no node on path has one.
+func handled(path []*Node, words []string, err error) error {
 	if err == nil {
-		return
+		return nil
+	}
+	if words == nil {
+		words = []string{}
 	}
 	for i := len(path) - 1; i >= 0; i-- {
 		if h := path[i].OnError; h != nil {
 			h(append([]string{}, words...), err)
-			return
+			return nil
 		}
 	}
-	panic(fmt.Sprintf("clireg: %s returned an error and no OnError handles it: %v", idOrRoot(path), err))
+	return err
 }
 
 func idOrRoot(path []*Node) string {

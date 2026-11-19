@@ -174,6 +174,16 @@ func (s *Server) finishSeedStore(ctx context.Context, sqid, app, host, seedID, e
 	if s.cfg.StoreProvisioner == nil {
 		return fmt.Errorf("finish seed %s of %s: this console has no storage backend to tear its store down with", seedID, host)
 	}
+	// The store's media jobs first, under this lock: while one of their
+	// tasks can still write, the store stands and the finish answers the
+	// deck's sentence; the next finish resumes (media conversion spec
+	// §5.3). A seed's store is a config environment's, which carries no
+	// media jobs, so this answers "" at once unless env is the app's own.
+	if refusal, err := s.mediaStoreRetire(ctx, sqid, app, env); err != nil {
+		return fmt.Errorf("finish seed %s of %s: retire the media jobs of its store: %w", seedID, host, err)
+	} else if refusal != "" {
+		return errors.New(refusal)
+	}
 	tctx, cancel := context.WithTimeout(ctx, storeTeardownTimeout)
 	defer cancel()
 	if err := objstore.TeardownIn(tctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreScanner, sqid, app, env); err != nil {

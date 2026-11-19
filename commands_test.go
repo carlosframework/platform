@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"log"
 	"slices"
 	"sort"
 	"strings"
@@ -16,6 +19,38 @@ import (
 func TestCommandTreeIsValid(t *testing.T) {
 	for _, err := range clireg.Validate(commandRoot()) {
 		t.Error(err)
+	}
+}
+
+// TestFailedAsIsKeepsItsWords: an error from carlos media or store
+// uploads, which carries its own words, prints as it is (no "carlos
+// <words>:" before it) and exits 1; exitCode's error prints nothing and
+// keeps its code.
+func TestFailedAsIsKeepsItsWords(t *testing.T) {
+	var buf bytes.Buffer
+	out, flags := log.Writer(), log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	t.Cleanup(func() {
+		log.SetOutput(out)
+		log.SetFlags(flags)
+		failed.path, failed.err = nil, nil
+	})
+	path := []string{"store", "uploads", "enable"}
+	for _, c := range []struct {
+		err  error
+		code int
+		out  string
+	}{
+		{errors.New("store uploads enable: no such app"), 1, "store uploads enable: no such app\n"},
+		{exitCode(2), 2, ""},
+		{exitCode(1), 1, ""},
+	} {
+		buf.Reset()
+		failedAsIs(path, c.err)
+		if got := exitStatus(failed.path, failed.err); got != c.code || buf.String() != c.out {
+			t.Errorf("%v: exit %d, printed %q; want exit %d, %q", c.err, got, buf.String(), c.code, c.out)
+		}
 	}
 }
 
@@ -45,6 +80,8 @@ func TestTopLevelWordsUnchanged(t *testing.T) {
 		"canary",
 		// The box-local mailer (platform mail submission, Task 3).
 		"mailer",
+		// Media conversion (plan 2, Task 10).
+		"media",
 	}
 	var got []string
 	for _, c := range commandRoot().Children {
@@ -58,9 +95,9 @@ func TestTopLevelWordsUnchanged(t *testing.T) {
 	}
 }
 
-// inertTree copies n with every Run and Fallback replaced by one that does
-// nothing, so a test can ask Dispatch which path a command line takes
-// without running it.
+// inertTree copies n with every Run, Fallback and FallbackErr replaced by
+// one that does nothing, so a test can ask Dispatch which path a command
+// line takes without running it.
 func inertTree(n *clireg.Node) *clireg.Node {
 	if n == nil {
 		return nil
@@ -71,6 +108,9 @@ func inertTree(n *clireg.Node) *clireg.Node {
 	}
 	if c.Fallback != nil {
 		c.Fallback = func(args, consumed []string) {}
+	}
+	if c.FallbackErr != nil {
+		c.FallbackErr = func(args, consumed []string) error { return nil }
 	}
 	c.Children = nil
 	for _, ch := range n.Children {

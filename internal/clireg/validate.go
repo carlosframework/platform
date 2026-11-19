@@ -66,7 +66,10 @@ func (v *validator) branch(n *Node, id string) {
 	if hasDefault && n.DefaultOn == 0 {
 		v.fail(id, "a default with an empty DefaultOn")
 	}
-	if n.Fallback == nil {
+	if n.Fallback != nil && n.FallbackErr != nil {
+		v.fail(id, "Fallback and FallbackErr both set")
+	}
+	if n.Fallback == nil && n.FallbackErr == nil {
 		all := OnAbsent | OnFlag | OnWord
 		switch {
 		case !hasDefault:

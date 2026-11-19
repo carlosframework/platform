@@ -95,6 +95,24 @@ type claimRefusalFixture struct {
 // answers on a console with host claims or Phase 1 moves on (offlineGate).
 const claimOfflineMoveUnsupportedMsg = "offline moves are not available while host claims or Phase 1 moves are on"
 
+// claimUnsupportedStatus names the one unsupported refusal that answers other
+// than 409, by its message, with the status its own spec gives it: media
+// conversion's host-claim refusal, 503 claims_console (media conversion spec
+// §11 A1 and its copy deck). Any other message still needs the 409.
+var claimUnsupportedStatus = map[string]int{
+	mediaText("media.claims_console"): http.StatusServiceUnavailable,
+}
+
+// claimRefusalStatus is the one status a refusal with msg may answer: 409,
+// or the status claimUnsupportedStatus names for msg.
+func claimRefusalStatus(msg string) int {
+	want := http.StatusConflict
+	if s, ok := claimUnsupportedStatus[msg]; ok {
+		want = s
+	}
+	return want
+}
+
 // claimUnsupported is the closed list of operations an enabled console
 // refuses on purpose, keyed by the exact message production answers. Only
 // these may be a refused fixture; every other app mutator is a door that
@@ -112,6 +130,9 @@ var claimUnsupported = map[string]string{
 	claimRefusalText(errClaimAliasDetachUnsupported): "removing an alias-only marker needs its own conditional effect operation; " +
 		"a first-route detach retires its record and is a door",
 	claimRefusalText(errClaimAliasCapabilitiesUnsupported): "wildcard and catch-all claims are written only by the legacy capability path",
+	mediaText("media.claims_console"): "media conversion writes media_jobs, which the claim gate refuses outright (Refuse), and reads and tags the app's " +
+		"store bucket; spec §11 A1 leaves host-claim consoles out until the claims cleanup, so both media doors refuse 503 claims_console " +
+		"after apiAccountApp and before they read the store record or write anything",
 	claimRenameUnsupportedMsg: "rename rewrites the app's identity (SQL rows, prefixes, admission key); " +
 		"no operation gates the old and new names together, so every rename is refused",
 	claimTransferUnsupportedMsg: "account transfer rewrites the app's identity under another account; " +
@@ -208,6 +229,10 @@ var claimWriterReasons = map[string]string{
 	"sql/demo_jobs":            "anonymous demo build work refuses claims mode; TestDemoSQLClaimsRefuseBuildState proves every write is denied even with an app permit",
 	"sql/demo_job_outbox":      "anonymous demo dispatch refuses claims mode; TestDemoSQLClaimsRefuseBuildState proves every write is denied even with an app permit",
 	"bucket/PutFrom":           "the only console streaming caller is geoippublish.go, which writes deployment GeoIP blobs, not app state; app-prefixed fallback writes are checked by Put and the streaming new-door witness",
+
+	"sql/media_jobs": "media conversion refuses claims mode (spec §11 A1): both media doors answer 503 claims_console before any row, " +
+		"StartMediaPass returns at once on a host-claim console, and the claim gate refuses every media_jobs write (Refuse); " +
+		"TestMediaJobsClaimSQLRefused proves writes are denied even with an app permit",
 
 	"bucket/Delete": "the data boundary never sends an unconditional delete: Delete reads the exact revision, " +
 		"authorizes it and issues DeleteIfMatch, which bucket/DeleteIfMatch counts",
@@ -468,9 +493,10 @@ func claimFixtureCensus(entries []claimEntry, fixtures map[string]claimFixture) 
 			switch {
 			case len(r.apps) == 0 || r.do == nil:
 				problems = append(problems, fmt.Sprintf("claim fixture %s is a refusal with no affected app or no request", key))
-			case r.status != http.StatusConflict:
+			case r.status != claimRefusalStatus(r.msg):
 				problems = append(problems, fmt.Sprintf("claim fixture %s is a refusal answering %d: only the explicit 409 of an intentionally "+
-					"unsupported operation can be one (never 401, 403, 404 or a generic error)", key, r.status))
+					"unsupported operation, or the status claimUnsupportedStatus names for its message, can be one "+
+					"(never 401, 403, 404 or a generic error)", key, r.status))
 			case strings.TrimSpace(claimUnsupported[r.msg]) == "":
 				problems = append(problems, fmt.Sprintf("claim fixture %s is a refusal with message %q, which is not an intentionally "+
 					"unsupported operation in claimUnsupported: make it a door", key, r.msg))
@@ -1033,6 +1059,10 @@ func TestClaimConsoleMutationInvariantWitnesses(t *testing.T) {
 		}{
 			"401":         {claimRefusalFixture{apps: claimWitnessApps, do: do, status: http.StatusUnauthorized, msg: claimMoveUnsupportedMsg}, "answering 401"},
 			"404":         {claimRefusalFixture{apps: claimWitnessApps, do: do, status: http.StatusNotFound, msg: claimMoveUnsupportedMsg}, "answering 404"},
+			"503":         {claimRefusalFixture{apps: claimWitnessApps, do: do, status: http.StatusServiceUnavailable, msg: claimMoveUnsupportedMsg}, "answering 503"},
+			"no status":   {claimRefusalFixture{apps: claimWitnessApps, do: do, msg: claimMoveUnsupportedMsg}, "answering 0"},
+			"media 409":   {claimRefusalFixture{apps: claimWitnessApps, do: do, status: http.StatusConflict, msg: mediaText("media.claims_console")}, "answering 409"},
+			"media none":  {claimRefusalFixture{apps: claimWitnessApps, do: do, msg: mediaText("media.claims_console")}, "answering 0"},
 			"generic 409": {claimRefusalFixture{apps: claimWitnessApps, do: do, status: http.StatusConflict, msg: claimRetireBusyMsg}, "not an intentionally unsupported operation"},
 			"no request":  {claimRefusalFixture{apps: claimWitnessApps, status: http.StatusConflict, msg: claimMoveUnsupportedMsg}, "no affected app or no request"},
 		} {
