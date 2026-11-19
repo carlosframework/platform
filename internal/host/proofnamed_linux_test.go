@@ -207,3 +207,48 @@ func TestPlan14NamedUnitsWithoutDeploymentRecord(t *testing.T) {
 		})
 	}
 }
+
+// proofnamed keeps its own read of the console guard marker: the marker's
+// file identity feeds the binding source, so a marker replaced by a new
+// inode with the same bytes still changes the revision (Astra plan R2 #1).
+func TestProofNamedMarkerNewInodeChangesBindingSource(t *testing.T) {
+	opt, units := t.TempDir(), t.TempDir()
+	const host = "console.example.com"
+	s := &proofBindingSource{store: release.NewDirStore(t.TempDir()), namedPath: filepath.Join(t.TempDir(), "named-units.json"), optDir: opt, openFile: os.Open, unitDirs: []string{units}}
+	live := release.LiveLink(opt, host)
+	marker := filepath.Join(opt, "system", "guard", "console-ready.json")
+	dropin := filepath.Join(units, "console.service.d", "90-host-floor.conf")
+	for path, body := range map[string]string{marker: live, dropin: hostfloor.ConsoleGuardDropIn(live)} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, err := s.record(t.Context(), host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !before.local || before.record.Unit != "console.service" || before.execPath != "/opt/carlos/system/guard/carlos" {
+		t.Fatalf("the marker did not guard the host: %+v", before)
+	}
+	again, err := s.record(t.Context(), host)
+	if err != nil || again.revision != before.revision {
+		t.Fatalf("an unchanged marker changed the revision: %v", err)
+	}
+	tmp := marker + ".new"
+	if err := os.WriteFile(tmp, []byte(live), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, marker); err != nil {
+		t.Fatal(err)
+	}
+	after, err := s.record(t.Context(), host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.revision == before.revision {
+		t.Fatal("a marker with the same bytes on a new inode left the binding source unchanged")
+	}
+}

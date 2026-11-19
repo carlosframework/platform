@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -28,16 +29,76 @@ func main() {
 	// than at a few hundred call sites. Off unless stderr is a terminal, so
 	// journald and CI logs see exactly what they saw before.
 	log.SetOutput(newErrorWriter(os.Stderr))
+	code := 2
 	if len(os.Args) < 2 {
 		usage(os.Stderr)
-		os.Exit(2)
+	} else if code = runCommand(os.Args[1:]); code == 0 {
+		return
 	}
-	path := clireg.Dispatch(commandRoot(), os.Args[1:])
-	// After a verb that ran to success: the once-a-day newer-release hint
-	// (#161). Verbs that fail never reach here (log.Fatal exits), so a
-	// broken command is never followed by an upsell. Paths through a
-	// NoUpdateHint node skip it (maybeUpdateHint).
+	os.Exit(code)
+}
+
+// runCommand walks the command tree with args and returns main's exit
+// status. After a verb that ran to success it is 0, following the
+// once-a-day newer-release hint (#161). A verb that fails never gets the
+// hint, so a broken command is never followed by an upsell: most exit
+// through log.Fatal before Dispatch returns, and one that returns its
+// error (commandFailed) ends with exitStatus's. Paths through a
+// NoUpdateHint node skip the hint (maybeUpdateHint).
+func runCommand(args []string) int {
+	path := clireg.Dispatch(commandRoot(), args)
+	if failed.err != nil {
+		return exitStatus(failed.path, failed.err)
+	}
 	maybeUpdateHint(path)
+	return 0
+}
+
+// failed is the error a command handed to commandFailed, with the words
+// it ran under; runCommand ends the binary with it.
+var failed struct {
+	path []string
+	err  error
+}
+
+// commandFailed is the command tree root's OnError: the error path for
+// commands that return their errors rather than exit (the code-health
+// rule, AGENTS.md "Writing Go here"). It keeps the error for runCommand.
+// A branch's Fallback, which returns nothing, may call it too.
+func commandFailed(path []string, err error) {
+	failed.path, failed.err = path, err
+}
+
+// exitError ends the binary with its code, printing err as log.Print
+// would, or nothing for a nil err: for an error whose text is its own
+// (a usage), or one the command has already printed.
+type exitError struct {
+	code int
+	err  error
+}
+
+func (e *exitError) Error() string {
+	if e.err == nil {
+		return fmt.Sprintf("exit status %d", e.code)
+	}
+	return e.err.Error()
+}
+
+func (e *exitError) Unwrap() error { return e.err }
+
+// exitStatus prints a failed command's error and returns its exit status:
+// an exitError's own code, or 1 after "carlos <words>: <err>", which is
+// what log.Fatalf with that text prints.
+func exitStatus(path []string, err error) int {
+	var ee *exitError
+	if errors.As(err, &ee) {
+		if ee.err != nil {
+			log.Print(ee.err)
+		}
+		return ee.code
+	}
+	log.Printf("carlos %s: %v", strings.Join(path, " "), err)
+	return 1
 }
 
 // usage prints the top-level command list, grouped by the role you are in

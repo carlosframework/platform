@@ -3342,15 +3342,48 @@ The member command remains `carlos ops host resolve`.
 
 #### carlos system named-units
 
-`carlos system named-units install <file>` installs the box's declaration
-of named units, `/etc/carlos/named-units.json`, from `<file>`. It runs as
-root only. It checks the file first (schema 1, one JSON document, one line
-per host and per unit, as shown under `carlos route`), then replaces the
-live file in one step while holding the lock the config pass holds, so a
-pass never sees half a change. Provisioning writes the file before the
-agent starts, or runs this command; editing the file by hand while carlos
-runs is not supported, and a pass that sees the file change under it does
-nothing and says so.
+A fixed box's named-unit file, `/etc/carlos/named-units.json`, can come
+from an SSM parameter for that box, so you can change it from your own
+machine. Root reads `/carlos/host/named-units/<instance-id>` in the
+box's own AWS region on every config pass. It installs a value only if
+it passes the same checks as a local install. If the parameter does not
+exist, the installed file stays as it is.
+
+`carlos system named-units put` checks a declaration file, then writes
+it to the box's parameter with your AWS profile. You need
+`ssm:PutParameter` on that path. You do not need root. A file that would
+fail on the box is refused before anything is written. `--aws-region`
+must be the box's region; without it, your profile's region is used.
+
+```sh
+carlos system named-units put --instance i-0abc1234def567890 --aws-region eu-west-1 named-units.json
+```
+
+The box installs it on its next config pass (any config write to an app
+on that box starts one) or within the hour. To clear a box's units,
+put `{"schema":1,"units":[]}`. Deleting the parameter does not clear
+them: the box keeps the file it has.
+
+`carlos system named-units show` prints the stored value and its
+version, then what the box last reported in its heartbeat: the version
+it read, what it did with that version, and each unit's delivery state.
+The box report comes through the console, so you need to be logged in as
+a system operator. Without a console, `show` still prints the parameter
+and says why the box report is missing. It also says when the box reads
+another region, or has not yet taken the stored version.
+
+```sh
+carlos system named-units show --instance i-0abc1234def567890 --aws-region eu-west-1
+```
+
+`carlos system named-units install <file>` installs the file on the box
+directly. Use it for boxes set up without a parameter, and during
+provisioning. It runs as root only. It checks the file first (schema 1,
+one JSON document, one line per host and per unit, as shown under
+`carlos route`), then replaces the live file in one step while holding
+the lock the config pass holds, so a pass never sees half a change.
+Editing the file by hand while carlos runs is not supported, and a pass
+that sees the file change under it does nothing and says so.
 
 ```sh
 carlos system named-units install /root/named-units.json

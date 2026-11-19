@@ -223,6 +223,7 @@ op-system-roles	operator	operator	system box role ; system group role				Box and
 op-system-group-roll	operator	operator	system group plan ; system group status ; system group roll ; system group resume ; system group rollback ; system group return ; system group abandon ; system group close-lost ; system group replace ; system group remove ; system group cancel-drain ; system group probe start ; system group probe resume ; system group probe status ; system group probe abandon ; system group probe close-lost				Group maintenance from an operator machine.
 op-system-demos	operator	operator	system demos status ; system demos serving ; system demos takedown ; system demos takedown-status ; system demos reports ; system demos reports resolve				Demo serving, takedowns and reports.
 op-system-managed-fleets	operator	operator	system managed-fleets show ; system managed-fleets set				The managed-fleet catalog.
+op-system-named-units	operator	operator	system named-units put ; system named-units show				A fixed box's named-unit declarations, through its parameter.
 op-link	operator	operator	link create ; link status ; link publish ; link unpublish ; link rotate ; link remove				Operator only: a link speaks for the whole deployment, so its doors need a system operator (apiSystemRoller).
 
 # box
@@ -235,7 +236,7 @@ release-keygen	box	box-local	release-keygen				Mints signing keys; the private k
 proof	box	box-local	proof keygen ; proof get ; proof put ; proof history				Dev proofs a box needs to adopt.
 relay-box	box	box-local	relay serve ; relay keygen				Runs the relay, or mints a region master key.
 mailer-serve	box	box-local	mailer serve				Runs the box-local mailer; the unit's entry point.
-system-box	box	box-local	system apply ; system files ; system guard-arm ; system guard-exec ; system floor-allows-prev ; system exec-sandbox-allows-prev ; system runsc-ensure ; system install-channel ; system host-env ; system named-units ; system db-worker ; system journal-migrate ; system group-maintenance ; system edge trust-barrier ; system edge trust-resume ; system edge trust-status ; system proxy-allows-prev ; system generations-allows-prev ; system box publish-record				Root oneshots and units on a box.
+system-box	box	box-local	system apply ; system files ; system guard-arm ; system guard-exec ; system floor-allows-prev ; system exec-sandbox-allows-prev ; system runsc-ensure ; system install-channel ; system host-env ; system named-units install ; system db-worker ; system journal-migrate ; system group-maintenance ; system edge trust-barrier ; system edge trust-resume ; system edge trust-status ; system proxy-allows-prev ; system generations-allows-prev ; system box publish-record				Root oneshots and units on a box.
 status-dry-run	box	box-local	status [--dry-run]				A leak check against a fixture fleet, run locally.
 devbox-serve	box	box-local	devbox serve				The devbox service under systemd.
 

@@ -167,3 +167,19 @@ func (p *ssmParams) groupByPath(ctx context.Context, prefix string) (map[string]
 		token = page.NextToken
 	}
 }
+
+// OpenNamedUnitsStore opens SSM in awsRegion ("" is the SDK's default) for a
+// box's named-units parameter. Root gets the IMDS chain; an operator gets
+// their own profile (rootaws).
+func OpenNamedUnitsStore(ctx context.Context, awsRegion string) (NamedUnitsStore, error) {
+	var opts []func(*config.LoadOptions) error
+	if awsRegion != "" {
+		opts = append(opts, config.WithRegion(awsRegion))
+	}
+	cfg, err := rootaws.LoadDefaultConfig(ctx, opts...)
+	if err != nil {
+		return nil, err
+	}
+	client := ssm.NewFromConfig(cfg)
+	return &ssmNamedUnits{region: cfg.Region, get: client.GetParameter, put: client.PutParameter}, nil
+}

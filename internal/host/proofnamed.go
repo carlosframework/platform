@@ -1,7 +1,6 @@
 package host
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -12,8 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/carlosframework/platform/internal/controlname"
 	"github.com/carlosframework/platform/internal/hostfloor"
+	"github.com/carlosframework/platform/internal/namedunits"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/rootstate"
@@ -21,14 +20,7 @@ import (
 
 const rootNamedUnits = "/etc/carlos/named-units.json"
 
-type namedUnit struct {
-	Host    string            `json:"host"`
-	Account string            `json:"account,omitempty"`
-	App     string            `json:"app"`
-	Unit    string            `json:"unit"`
-	Addr    string            `json:"addr"`
-	Health  *provision.Health `json:"health"`
-}
+type namedUnit = namedunits.Entry
 
 type proofRecord struct {
 	record                  *provision.Record
@@ -99,19 +91,11 @@ func (s *proofBindingSource) record(ctx context.Context, host string) (proofReco
 	}
 	raw, err := add(s.namedPath)
 	if err == nil {
-		var list struct {
-			Schema int         `json:"schema"`
-			Units  []namedUnit `json:"units"`
-		}
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		dec.DisallowUnknownFields()
-		if dec.Decode(&list) != nil || dec.Decode(new(any)) != io.EOF || list.Schema != 1 {
+		units, err := namedunits.Decode(raw)
+		if err != nil {
 			return proofRecord{}, os.ErrPermission
 		}
-		for _, u := range list.Units {
-			if !controlname.ValidHostShape(u.Host) || !release.ValidApp(u.App) || (u.Account != "" && !release.ValidAccount(u.Account)) {
-				return proofRecord{}, os.ErrPermission
-			}
+		for _, u := range units {
 			if u.Host == host {
 				if selected != nil {
 					return proofRecord{}, os.ErrPermission
@@ -123,12 +107,11 @@ func (s *proofBindingSource) record(ctx context.Context, host string) (proofReco
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return proofRecord{}, err
 	}
-	marker := filepath.Join(s.optDir, "system", "guard", "console-ready.json")
-	console, consoleErr := add(marker)
+	console, consoleErr := add(consoleReadyMarker(s.optDir))
 	if consoleErr != nil && !errors.Is(consoleErr, os.ErrNotExist) {
 		return proofRecord{}, consoleErr
 	}
-	guarded := consoleErr == nil && string(console) == release.LiveLink(s.optDir, host)
+	guarded := consoleErr == nil && guardNames(console, s.optDir, host)
 	execPath := release.LiveLink(s.optDir, host)
 	if guarded {
 		dropin := filepath.Join(s.unitDirs[0], "console.service.d", "90-host-floor.conf")

@@ -229,7 +229,8 @@ func SyncWithCallbacks(ctx context.Context, reg *registry.Registry, s release.St
 	// (unsupported) abandons the pass.
 	if ops != nil && plan.decls != nil {
 		if err := plan.decls.tripwire(ops); err != nil {
-			fmt.Printf("  config sync: %v\n", err)
+			plan.outcomes.abandon(say("config sync", "%v", err))
+			plan.outcomes.emit()
 			return nil
 		}
 	}
@@ -247,13 +248,13 @@ func SyncWithCallbacks(ctx context.Context, reg *registry.Registry, s release.St
 	// two routes can have two separately corrupt overlay objects, each
 	// wrong for its own reason — so that case is never folded in here; see
 	// the errors.As branch below.
-	said := map[appKey]bool{}
+	said := map[appKey]string{} // the line printed, the reason each route's outcome carries
 	for _, rt := range routes {
 		if !(syncable(rt) || Stamped(rt)) {
 			continue
 		}
 		if reason, refused := declaredRefusal[rt.Host]; refused {
-			fmt.Printf("  %s: delivery blocked: %s\n", rt.Host, reason)
+			plan.outcomes.refuse(rt.Host, say(rt.Host, "delivery blocked: %s", reason))
 			continue
 		}
 		if declarationsUnknown && !stampedForDelivery(rt) {
@@ -269,7 +270,7 @@ func SyncWithCallbacks(ctx context.Context, reg *registry.Registry, s release.St
 			if env == "" {
 				env = "default"
 			}
-			fmt.Printf("  %s: config unresolved (environment %q), env file left as-is: %v\n", rt.Host, env, r.err)
+			plan.outcomes.refuse(rt.Host, say(rt.Host, "config unresolved (environment %q), env file left as-is: %v", env, r.err))
 			continue
 		}
 		// The instance overlay wins per key over the group's merge, and is
@@ -310,15 +311,15 @@ func SyncWithCallbacks(ctx context.Context, reg *registry.Registry, s release.St
 					// the same reason; a line each would bury the cause under
 					// its own repetitions on a box with many routes.
 					ak := appKey{k.acct, k.app}
-					if !said[ak] {
-						said[ak] = true
+					if _, done := said[ak]; !done {
 						// rt.Host anchors the line to a real route (the
 						// first one this pass happened to reach), so an
 						// operator scanning the log has something to grep
 						// for; every other route of this app is silently
 						// covered by the same line.
-						fmt.Printf("  %s/%s: instance config unresolved (seen at %s), env files left as-is: %v\n", k.acct, k.app, rt.Host, err)
+						said[ak] = say(k.acct+"/"+k.app, "instance config unresolved (seen at %s), env files left as-is: %v", rt.Host, err)
 					}
+					plan.outcomes.refuse(rt.Host, said[ak])
 				} else {
 					// A per-host Get or parse failure, unlike the listing
 					// above, is specific to THIS route: the listing already
@@ -327,14 +328,18 @@ func SyncWithCallbacks(ctx context.Context, reg *registry.Registry, s release.St
 					// failure of its own for a different reason. Folding this
 					// into the app-level line would leave that route's stale
 					// credential file invisible, so it is reported every time.
-					fmt.Printf("  %s: instance config unresolved, env file left as-is: %v\n", rt.Host, err)
+					plan.outcomes.refuse(rt.Host, say(rt.Host, "instance config unresolved, env file left as-is: %v", err))
 				}
 				continue
 			}
 		}
 		m := r.m
 		if m == nil && inst == nil {
-			continue // never configured at all: this file is not ours to touch
+			// Never configured at all: this file is not ours to touch, and
+			// nothing is printed. A declared unit is not delivered to, so
+			// its outcome says why (no line carries this reason).
+			plan.outcomes.refuse(rt.Host, fmt.Sprintf("no config is set for %s/%s, so there is nothing to deliver", k.acct, k.app))
+			continue
 		}
 		// An overlay with no group base behind it is a wholesale replacement,
 		// not an overlay. it is the same state a bound route with no default
@@ -359,12 +364,12 @@ func SyncWithCallbacks(ctx context.Context, reg *registry.Registry, s release.St
 				continue
 			}
 			if reason, bad := plan.refused[rt.Host]; bad {
-				fmt.Printf("  %s: delivery blocked: %s\n", rt.Host, reason)
+				plan.outcomes.refuse(rt.Host, say(rt.Host, "delivery blocked: %s", reason))
 				continue
 			}
 			unit := plan.unitOf[rt.Host]
 			if unit == "" {
-				fmt.Printf("  %s: stamped but planned no unit; skipped\n", rt.Host)
+				plan.outcomes.refuse(rt.Host, say(rt.Host, "stamped but planned no unit; skipped"))
 				continue
 			}
 			work[unit] = prepareStamped(rt, unit, m, defaultMissing, priv, envDir, ops, plan)
@@ -383,12 +388,15 @@ func SyncWithCallbacks(ctx context.Context, reg *registry.Registry, s release.St
 			continue
 		}
 		if err := syncHostClaimed(ctx, selected[rt.Host], rt, m, defaultMissing, priv, envDir, restart, instETag, ack, callbacks); err != nil && hostWrites.Enabled {
+			plan.outcomes.abandon(err.Error())
+			plan.outcomes.emit()
 			return err
 		}
 	}
 	if ops != nil {
 		reapDropIns(plan, ops)
 		applyStamped(envDir, ops, plan, work)
+		plan.outcomes.emit()
 	}
 	// An empty route list is never authority to delete anything:
 	// registry.Open silently creates an empty database when handed a wrong
@@ -668,19 +676,25 @@ type hostRender struct {
 // refusal and decides what else must happen before the env file lands
 // (spec §3.2 step 1, codex R2-2).
 func prepareHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.PrivateKey, envDir string) (*hostRender, error) {
+	hr, _, err := prepareHostSaying(rt, m, defaultMissing, priv, envDir)
+	return hr, err
+}
+
+// prepareHostSaying is prepareHost with the line it printed: with a nil
+// render, refusal is that line's text after the host, the reason the
+// stamped path's outcome carries (UnitOps.Outcome).
+func prepareHostSaying(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.PrivateKey, envDir string) (hr *hostRender, refusal string, err error) {
 	// The host is joined into a root-written path; a registry row carrying
 	// a separator must never place a file outside envDir. Same trust level
 	// as release's live/<host> symlinks, but this one is one line to pin.
 	if rt.Host == "" || rt.Host == "." || rt.Host == ".." || rt.Host != filepath.Base(rt.Host) {
-		fmt.Printf("  %q: not a bare hostname, refusing to derive an env file path from it\n", rt.Host)
-		return nil, nil
+		return nil, say(fmt.Sprintf("%q", rt.Host), "not a bare hostname, refusing to derive an env file path from it"), nil
 	}
 	path := filepath.Join(envDir, rt.Host+".env")
 	cur, err := os.ReadFile(path)
 	existed := err == nil
 	if err != nil && !os.IsNotExist(err) {
-		fmt.Printf("  %s: read %s: %v\n", rt.Host, path, err)
-		return nil, err
+		return nil, say(rt.Host, "read %s: %v", path, err), err
 	}
 	// The same protection an UNBOUND route gets from Sync's "no manifest
 	// object at all ⇒ leave the file alone" skip, applied to the DEFAULT half
@@ -727,23 +741,20 @@ func prepareHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh
 			// Unparseable content has unknown keys, so nothing here can prove
 			// the render drops none of them. Assume the worst — this guard's
 			// whole job is to be wrong in the safe direction.
-			fmt.Printf("  %s: %s has no default config bundle, so the merged view is %s ALONE — "+
+			return nil, say(rt.Host, "%s has no default config bundle, so the merged view is %s ALONE — "+
 				"refusing to replace %s, which this pass cannot parse as KEY=value and so cannot prove is safe to overwrite; "+
-				"import its config (`carlos env set --app %s KEY=value ...`) or remove the file\n",
-				rt.Host, rt.App, alone, path, rt.App)
-			return nil, nil
+				"import its config (`carlos env set --app %s KEY=value ...`) or remove the file",
+				rt.App, alone, path, rt.App), nil
 		case len(lost) > 0:
-			fmt.Printf("  %s: %s has no default config bundle, so the merged view is %s ALONE — "+
+			return nil, say(rt.Host, "%s has no default config bundle, so the merged view is %s ALONE — "+
 				"refusing to drop %d var(s) already in %s (%s); import them (`carlos env set --app %s KEY=value ...`) "+
-				"and this route converges on the next pass, or remove the file if it is dead\n",
-				rt.Host, rt.App, alone, len(lost), path, strings.Join(lost, ", "), rt.App)
-			return nil, nil
+				"and this route converges on the next pass, or remove the file if it is dead",
+				rt.App, alone, len(lost), path, strings.Join(lost, ", "), rt.App), nil
 		}
 	}
 	rendered, err := RenderEnv(m, priv, routeBinding(rt))
 	if err != nil {
-		fmt.Printf("  %s: render config: %v\n", rt.Host, err)
-		return nil, err
+		return nil, say(rt.Host, "render config: %v", err), err
 	}
 	// Spec §7.3: deliver CARLOS_PURGE=header to unit tenants the same way
 	// the exec backend already does for exec-backed ones (withoutVars /
@@ -765,7 +776,7 @@ func prepareHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh
 	// var itself is the payload, so the one-time fleet-wide restart is the
 	// feature landing, not a side effect of it.
 	rendered = applyAgentVars(rendered)
-	return &hostRender{path: path, rendered: rendered, cur: cur, existed: existed}, nil
+	return &hostRender{path: path, rendered: rendered, cur: cur, existed: existed}, "", nil
 }
 
 // commitHost writes rendered to path atomically, the stamped path's write
@@ -773,17 +784,22 @@ func prepareHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh
 // selected into one. False means the write failed and was printed; the
 // file on disk is whatever it was.
 func commitHost(host, path string, rendered []byte) bool {
+	return commitHostSaying(host, path, rendered) == ""
+}
+
+// commitHostSaying is commitHost with the line it printed on a failure,
+// after the host ("" when the file landed): the stamped path's outcome
+// reason (UnitOps.Outcome).
+func commitHostSaying(host, path string, rendered []byte) string {
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, rendered, 0o600); err != nil {
-		fmt.Printf("  %s: write %s: %v\n", host, path, err)
-		return false
+		return say(host, "write %s: %v", path, err)
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		os.Remove(tmp) // don't leave rendered secrets behind
-		fmt.Printf("  %s: rename %s: %v\n", host, path, err)
-		return false
+		return say(host, "rename %s: %v", path, err)
 	}
-	return true
+	return ""
 }
 
 // finishHost is the restart-and-ack half of syncHostClaimed, after the

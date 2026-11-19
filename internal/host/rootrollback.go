@@ -73,6 +73,49 @@ func readRollbackAttempt(s rootstate.Store, host string) (rollbackAttempt, error
 	return a, nil
 }
 
+// declarationBindingInUse: the release path may still compare the
+// declaration file's identity for host, so root must not replace the file
+// yet (Astra plan R1 #1). True when host's attempt journal exists and
+// either
+//
+//   - it is unsettled and now is not after Deadline+rollbackMargin (the
+//     window captureRollback and loadRollback honour), or
+//   - it carries a history attempt that recoverRootRestarts would still
+//     settle through settleHistory, which binds the host again: the history
+//     still holds exactly *a.History as pending (the Pending comparison
+//     settleHistory makes), the attempt is not independent (settleHistory
+//     never consults Pending for those), and it is not a failed or
+//     recovering attempt that was never verified (resumeHistoryRestart
+//     returns at once for those). Settled or not: an unsettled one past
+//     its deadline is settled by loadRollback and then reaches the same
+//     settleHistory.
+//
+// history may be nil (no history store on the box: nothing pending). No
+// side effects beyond Pending's own recommit of the record's exact bytes.
+func declarationBindingInUse(s rootstate.Store, history *release.RootHistory, host string, now time.Time) (bool, error) {
+	a, err := readRollbackAttempt(s, host)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !a.Settled && !now.After(a.Deadline.Add(rollbackMargin)) {
+		return true, nil
+	}
+	if a.History == nil || a.Independent || ((a.Failed || a.Recovering) && !a.Verified) || history == nil {
+		return false, nil
+	}
+	pending, err := history.Pending(a.HistoryBinding)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return pending != nil && *pending == *a.History, nil
+}
+
 func settleRollbackAttempt(s rootstate.Store, a rollbackAttempt) error {
 	if !a.Settled {
 		a.Settled = true

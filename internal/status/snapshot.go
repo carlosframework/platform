@@ -237,6 +237,9 @@ type Probes struct {
 	// cannot take part in an offline move or cannot say. Private Metrics
 	// only: it names hosts.
 	OfflineMove *OfflineMoveFacts
+	// NamedUnits is root's last named-units record, read by the agent from
+	// the public root store; nil when root has written none.
+	NamedUnits *NamedUnitsStatus
 }
 
 // OfflineMoveFacts is what a box that can take part in an offline move
@@ -396,6 +399,36 @@ type ConfigRefusal struct {
 	Since  time.Time `json:"since"`
 	Last   time.Time `json:"last"`
 	Count  int       `json:"count"`
+}
+
+// NamedUnitsStatus is root's record of its last named-units step: which
+// parameter it read, at what version, what it did with the value
+// (Outcome: installed, unchanged, not-found, unreadable, invalid, held,
+// skipped or failed) and why, the sha256 of the declaration file as it
+// stood afterwards, and each declared unit's delivery state from the last
+// config pass. It only reports; nothing reads it as authority.
+//
+// PRIVATE, like everything under Box.Metrics: it names hosts and units.
+type NamedUnitsStatus struct {
+	Parameter  string              `json:"parameter,omitempty"`
+	InstanceID string              `json:"instance_id,omitempty"`
+	Region     string              `json:"region,omitempty"`
+	Version    int64               `json:"version,omitempty"`
+	Outcome    string              `json:"outcome"`
+	Reason     string              `json:"reason,omitempty"`
+	Digest     string              `json:"digest,omitempty"` // sha256 hex of the installed file
+	At         time.Time           `json:"at"`
+	Units      []NamedUnitDelivery `json:"units,omitempty"`
+}
+
+// NamedUnitDelivery is one declared unit's config delivery on the last
+// pass: State "delivered", "refused" with the Reason the pass printed, or
+// "no-route" when no registry row selects the declared host.
+type NamedUnitDelivery struct {
+	Host   string `json:"host"`
+	Unit   string `json:"unit"`
+	State  string `json:"state"` // "delivered" | "refused" | "no-route" (appconfig.Outcome*)
+	Reason string `json:"reason,omitempty"`
 }
 
 // ReleaseRefusal is a build this box rolled back because its unit did not
@@ -823,6 +856,10 @@ type BoxMetrics struct {
 	// like RouteVersions. Omitted on a box that cannot take part in an
 	// offline move.
 	OfflineMove *OfflineMoveFacts `json:"offline_move,omitempty"`
+	// NamedUnits is root's record of its last named-units step (Probes.NamedUnits),
+	// carried in the heartbeat the agent already publishes. Omitted when root
+	// has written none.
+	NamedUnits *NamedUnitsStatus `json:"named_units,omitempty"`
 }
 
 // UpdateSettingsProtocol is the BoxMetrics.UpdateSettings a binary reports
@@ -1265,7 +1302,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		len(routeDBBytes) > 0 || p.Layout != nil || len(p.ConfigRefusals) > 0 || len(p.ReleaseRefusals) > 0 || len(p.ProofWaits) > 0 || p.Rollout != nil || p.ConfigGuard != "" ||
 		p.Alerts != nil || p.GeoIP != nil || p.HeldStreams != nil || len(p.BuildStates) > 0 || p.BuildStatesErr != "" ||
 		p.DemoClaimSeedReady || p.DemoMovedReady || p.UpdateSettings != 0 || len(p.Updates) > 0 || len(p.Egress) > 0 || p.SizeCommittedMiB != nil ||
-		p.MailerArmed || p.OfflineMove != nil {
+		p.MailerArmed || p.OfflineMove != nil || p.NamedUnits != nil {
 		var capabilities []string
 		if p.DemoClaimSeedReady {
 			capabilities = append(capabilities, seeds.DemoClaimCapability)
@@ -1325,6 +1362,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 			SizeCommittedMiB: p.SizeCommittedMiB,
 			MailerArmed:      p.MailerArmed,
 			OfflineMove:      p.OfflineMove,
+			NamedUnits:       p.NamedUnits,
 		}
 	}
 

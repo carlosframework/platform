@@ -1087,9 +1087,17 @@ func (s *Server) handleAPISystemStatus(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	rows := make([]map[string]any, 0, len(boxes))
 	for _, b := range boxes {
+		// instance_id, heartbeat_at and named_units are what carlos system
+		// named-units show reads: it finds a box by its EC2 instance ID and
+		// prints root's last named-units record beside the heartbeat's age.
 		row := map[string]any{"label": b.Label, "region": b.Region, "stale": status.BoxStale(b, now, status.SnapshotPeriod),
-			"platform": "", "channel": "", "release": "", "target": "", "system": nil}
+			"platform": "", "channel": "", "release": "", "target": "", "system": nil,
+			"instance_id": "", "heartbeat_at": b.GeneratedAt, "named_units": nil}
 		if b.Metrics != nil {
+			row["instance_id"] = b.Metrics.InstanceID
+			if b.Metrics.NamedUnits != nil {
+				row["named_units"] = b.Metrics.NamedUnits
+			}
 			ch := b.Metrics.SystemChannel
 			if ch == "" {
 				ch = release.RungStable

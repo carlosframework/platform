@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/namedunits"
+	"github.com/carlosframework/platform/internal/provision"
 )
 
 func TestParseSystemctlShowBatched(t *testing.T) {
@@ -74,6 +76,7 @@ func TestProductionUnitOpsDeclarationIsTheReleasePathsFile(t *testing.T) {
 // an install blocks until the pass releases it; it validates before it
 // takes the lock, and the file lands atomically at 0644.
 func TestInstallNamedUnitsWaitsForTheConfigSyncLock(t *testing.T) {
+	noConsoleGuard(t)
 	dir := t.TempDir()
 	dst := filepath.Join(dir, "named-units.json")
 	body := []byte(`{"schema":1,"units":[{"host":"relay.example.com","account":"bab","app":"relay","unit":"relay.service","addr":"127.0.0.1:8451","health":{"path":"/ready"}}]}`)
@@ -115,5 +118,66 @@ func TestInstallNamedUnitsWaitsForTheConfigSyncLock(t *testing.T) {
 	}
 	if _, err := os.Stat(dst + ".tmp"); !os.IsNotExist(err) {
 		t.Fatal("temp file left behind")
+	}
+}
+
+// The installer refuses what the release path's strict reading refuses:
+// appconfig alone tolerates an unknown field and an entry without addr,
+// and a file root then installed would cost the host its proof binding.
+func TestInstallNamedUnitsRefusesWhatTheReleasePathRefuses(t *testing.T) {
+	for name, body := range map[string]string{
+		"unknown field": `{"schema":1,"units":[{"host":"a.example.com","app":"shop","unit":"shop.service","addr":"127.0.0.1:1","health":{"path":"/"},"extra":1}]}`,
+		"no addr":       `{"schema":1,"units":[{"host":"a.example.com","app":"shop","unit":"shop.service","health":{"path":"/"}}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			noConsoleGuard(t)
+			dir := t.TempDir()
+			dst := filepath.Join(dir, "named-units.json")
+			if err := InstallNamedUnits(dir, dst, []byte(body)); err == nil {
+				t.Fatal("installed a file the release path refuses")
+			}
+			if _, err := os.Stat(dst); !os.IsNotExist(err) {
+				t.Fatalf("dst exists after a refused install: %v", err)
+			}
+		})
+	}
+}
+
+// noConsoleGuard makes the box's console-guard marker absent for one test,
+// so an install never reads the machine's real /opt/carlos. The opener is
+// a package variable: tests using it must not run in parallel.
+func noConsoleGuard(t *testing.T) {
+	t.Helper()
+	prior := openConsoleGuardMarker
+	openConsoleGuardMarker = func(string) (*os.File, error) { return nil, os.ErrNotExist }
+	t.Cleanup(func() { openConsoleGuardMarker = prior })
+}
+
+func TestCheckGuardRuleRefusesNonConsoleForGuardedHost(t *testing.T) {
+	shopA := namedunits.Entry{Host: "a.example.com", App: "shop", Unit: "shop.service", Addr: "127.0.0.1:1", Health: &provision.Health{Path: "/"}}
+	consoleA := namedunits.Entry{Host: "a.example.com", App: "console", Unit: "console.service", Addr: "127.0.0.1:8090", Health: &provision.Health{Path: "/healthz"}}
+	shopB := namedunits.Entry{Host: "b.example.com", App: "shop", Unit: "shop-b.service", Addr: "127.0.0.1:2", Health: &provision.Health{Path: "/"}}
+	if err := checkGuardRule([]namedunits.Entry{shopA, shopB}, "a.example.com", true); err == nil {
+		t.Fatal("the guarded host was mapped to a non-console unit")
+	}
+	if err := checkGuardRule([]namedunits.Entry{consoleA, shopB}, "a.example.com", true); err != nil {
+		t.Fatalf("the guarded host as console: %v", err)
+	}
+	accounted := consoleA
+	accounted.Account = "bab"
+	if err := checkGuardRule([]namedunits.Entry{accounted}, "a.example.com", true); err == nil {
+		t.Fatal("the guarded console entry carried an account")
+	}
+	otherApp := consoleA
+	otherApp.App = "shop"
+	if err := checkGuardRule([]namedunits.Entry{otherApp}, "a.example.com", true); err == nil {
+		t.Fatal("console.service under another app passed for the guarded host")
+	}
+	// Other hosts are not the guard's business, and an unguarded box has no rule.
+	if err := checkGuardRule([]namedunits.Entry{shopB}, "a.example.com", true); err != nil {
+		t.Fatalf("guarded host absent: %v", err)
+	}
+	if err := checkGuardRule([]namedunits.Entry{shopA, shopB}, "", false); err != nil {
+		t.Fatalf("unguarded box: %v", err)
 	}
 }

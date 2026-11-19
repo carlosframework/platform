@@ -179,6 +179,9 @@ func buildCommandRoot() *clireg.Node {
 			usage(os.Stderr)
 			os.Exit(2)
 		},
+		// A leaf's error that no nearer OnError takes: main prints it and
+		// exits (runCommand).
+		OnError: commandFailed,
 	}
 }
 

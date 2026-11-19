@@ -769,3 +769,52 @@ func TestSystemStatusHidesDetachedFleetBoxes(t *testing.T) {
 		t.Fatalf("rows = %v, want the platform's gone and the reactivated fleet box gone", got)
 	}
 }
+
+// TestAPISystemStatusRowsCarryInstanceAndNamedUnits: each box row names the
+// EC2 instance it runs on, when it last sent a heartbeat, and root's last
+// named-units record, so carlos system named-units show can match a box by
+// instance ID. A box that reports neither has empty fields, not missing ones.
+func TestAPISystemStatusRowsCarryInstanceAndNamedUnits(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-named-units")
+	at := time.Now().UTC().Truncate(time.Second)
+	rec := &status.NamedUnitsStatus{
+		Parameter: "/carlos/host/named-units/i-0abc1234def567890", InstanceID: "i-0abc1234def567890",
+		Region: "eu-west-2", Version: 3, Outcome: "installed", At: at,
+		Units: []status.NamedUnitDelivery{{Host: "shop.example.com", Unit: "shop.service", State: "delivered"}},
+	}
+	b := status.CollectBox(nil, status.Probes{Release: "v0.25.0", Platform: "linux-arm64", InstanceID: "i-0abc1234def567890", NamedUnits: rec}, at)
+	b.Label = "ie"
+	if err := status.WriteBox(context.Background(), fx.rel, b); err != nil {
+		t.Fatal(err)
+	}
+	seedBox(t, fx, "plain", "linux-arm64", "stable", "v0.25.0")
+
+	st, out := getJSON(t, fx.ts.URL+"/api/cli/system/status", owner)
+	if st != http.StatusOK {
+		t.Fatalf("status = %d %v", st, out)
+	}
+	rows := map[string]map[string]any{}
+	for _, r := range out["boxes"].([]any) {
+		row := r.(map[string]any)
+		rows[row["label"].(string)] = row
+	}
+	ie := rows["ie"]
+	if ie["instance_id"] != "i-0abc1234def567890" {
+		t.Errorf("instance_id = %v", ie["instance_id"])
+	}
+	if hb, _ := ie["heartbeat_at"].(string); hb != at.Format(time.RFC3339) {
+		t.Errorf("heartbeat_at = %v, want %s", ie["heartbeat_at"], at.Format(time.RFC3339))
+	}
+	nu, ok := ie["named_units"].(map[string]any)
+	if !ok {
+		t.Fatalf("named_units = %v", ie["named_units"])
+	}
+	if nu["outcome"] != "installed" || nu["region"] != "eu-west-2" || nu["version"] != float64(3) || len(nu["units"].([]any)) != 1 {
+		t.Errorf("named_units = %v", nu)
+	}
+	plain := rows["plain"]
+	if plain["instance_id"] != "" || plain["named_units"] != nil {
+		t.Errorf("plain row = %v, want instance_id \"\" and named_units null", plain)
+	}
+}

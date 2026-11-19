@@ -20,6 +20,7 @@ import (
 	"github.com/carlosframework/platform/internal/host"
 	"github.com/carlosframework/platform/internal/hostenv"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // carlos system: what is not an app (spec §0, the console-as-an-app
@@ -45,8 +46,9 @@ const systemComponentRouter = "router"
 // case list and runSystem's arms used to hold in two places (registry spec
 // A6). `router` is transparent: `carlos system router <verb>` is `carlos
 // system <verb>`, the component dropped once. The box plumbing dispatchers
-// (guard-exec, group-maintenance, files, host-env, named-units) stay one
-// leaf each with all their arguments (spec A0).
+// (guard-exec, group-maintenance, files, host-env) stay one leaf each with
+// all their arguments (spec A0). named-units is a family: root's install
+// and the operator's put and show.
 func systemCommand() *clireg.Node {
 	const (
 		op  = clireg.Operator
@@ -96,7 +98,7 @@ func systemCommand() *clireg.Node {
 			raw("install-channel", box, host.RunSystemInstallChannel),
 			// host.env from and into the deployment's parameters (§5 step 2).
 			raw("host-env", box, hostenv.RunSystemHostEnv),
-			raw("named-units", box, host.RunSystemNamedUnits),
+			systemNamedUnitsCommand(),
 			// The db-read worker (db region forward spec §8.3): systemd starts
 			// it per connection to carlos-dbread.socket. Never run by hand.
 			raw("db-worker", box, dbreads.RunWorker),
@@ -221,6 +223,7 @@ func systemUsage() {
        carlos system lifetimes cutover [--no-wait]
        carlos system hosts-used status
        carlos system named-units install <file>
+       carlos system named-units <put|show> --instance <id> [flags]
        carlos system box role <box> <default|legacy|platform>
        carlos system box publish-record
        carlos system group role <region> <default|legacy>
@@ -263,6 +266,12 @@ A box a region's group launches (region HA):
   host-env write   build host.env from the deployment's parameters (root)
   host-env seed    copy a box's host.env into the deployment's parameters
   install-channel  install the release this box's channel names (root)
+
+A fixed box's named units (see carlos system named-units help):
+
+  named-units install  install a declaration file on the box (root)
+  named-units put      write a box's declarations to its parameter
+  named-units show     the box's parameter and its last report
 
 Deployment-wide settings (CARLOS_STORE_OPERATORS):
 
@@ -335,6 +344,11 @@ type systemBoxRow struct {
 	Target   string          `json:"target"`
 	System   *systemStateRow `json:"system"`
 	Stale    bool            `json:"stale"`
+	// InstanceID, HeartbeatAt and NamedUnits are what carlos system
+	// named-units show reads. A console from before them leaves them zero.
+	InstanceID  string                   `json:"instance_id"`
+	HeartbeatAt time.Time                `json:"heartbeat_at"`
+	NamedUnits  *status.NamedUnitsStatus `json:"named_units"`
 }
 
 // systemStatusResponse is the whole picture in one read. Partial says the box

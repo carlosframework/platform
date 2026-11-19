@@ -307,7 +307,9 @@ system legacy-routes assign	operator	-	-	-	-	-
 system lifetimes cutover	operator	-	-	-	-	-
 system managed-fleets set	operator	-	-	-	-	-
 system managed-fleets show	operator	-	-	-	-	-
-system named-units	box-local	-	-	-	-	-
+system named-units install	box-local	-	-	-	-	-
+system named-units put	operator	-	-	-	-	-
+system named-units show	operator	-	-	-	-	-
 system pdf status	operator	-	-	-	-	-
 system proxy-allows-prev	box-local	-	-	-	-	-
 system rollback	operator	-	-	-	-	-

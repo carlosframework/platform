@@ -30,6 +30,7 @@ var notScanned = []string{
 	"internal/provision/instance_egress_sizes_census_test.go",
 	"internal/provision/instance_restore_658_census_test.go",
 	"internal/provision/linked_deployments_slice1_census_test.go",
+	"internal/provision/named_units_param_114_census_test.go",
 	"internal/provision/nearest_region_a_census_test.go",
 	"internal/provision/nearest_region_b_census_test.go",
 	"internal/provision/operator_pages_census_test.go",

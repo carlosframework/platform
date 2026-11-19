@@ -61,6 +61,20 @@ type UnitOps struct {
 	// Restart is `systemctl restart <unit>` — restart, not try-restart:
 	// a marked unit owes a restart even when it is inactive.
 	Restart func(unit string) error
+	// Outcome, when set, is called exactly once per declared host per pass,
+	// after planning AND application finish, with the host's FINAL state:
+	// "delivered" (config current, whether or not anything changed or
+	// restarted), "refused" with the same reason the pass prints (the last
+	// refusal wins over an earlier success), or "no-route" (declared, but
+	// no stamped registry row selects it this pass). An unresolvable
+	// config is "refused". Implementation: accumulate a map keyed by host
+	// during the pass, emit once at the end. (Astra plan R1 #3.)
+	//
+	// The reason is the line the pass printed for the host after its
+	// "  <host>: " prefix (or the unit's, or "config sync: ", where that
+	// is the line's prefix). Declared hosts are the declaration snapshot
+	// the pass loaded; with none loaded, nothing is reported.
+	Outcome func(host, unit, state, reason string)
 }
 
 // stampedPlan is what the pass decided about the stamped routes on this
@@ -84,6 +98,101 @@ type stampedPlan struct {
 	// still loads that host's env file (census R3-E1): such a file is
 	// neither rewritten by another row nor reaped while the drop-in stands.
 	referenced map[string]string
+	// outcomes accumulates each declared host's state for UnitOps.Outcome;
+	// nil when there is no hook or no declaration snapshot.
+	outcomes *unitOutcomes
+}
+
+// The states UnitOps.Outcome reports.
+const (
+	OutcomeDelivered = "delivered"
+	OutcomeRefused   = "refused"
+	OutcomeNoRoute   = "no-route"
+)
+
+// unitOutcomes is one pass's per-declared-host state (UnitOps.Outcome),
+// recorded at the pass's own print sites and emitted once at the end. A
+// refusal always replaces what was recorded before it; a delivery never
+// replaces a refusal. A declared host with nothing recorded is no-route.
+// Every method is safe on nil.
+type unitOutcomes struct {
+	decls   *declarations
+	emitTo  func(host, unit, state, reason string)
+	final   map[string]unitOutcome
+	routed  map[string]bool // hosts a registry row this pass selects
+	emitted bool
+}
+
+type unitOutcome struct{ state, reason string }
+
+func newUnitOutcomes(ops *UnitOps, decls *declarations, routes []registry.Route) *unitOutcomes {
+	if ops == nil || ops.Outcome == nil || decls == nil {
+		return nil
+	}
+	o := &unitOutcomes{decls: decls, emitTo: ops.Outcome, final: map[string]unitOutcome{}, routed: map[string]bool{}}
+	for _, rt := range routes {
+		if syncable(rt) || Stamped(rt) {
+			o.routed[rt.Host] = true
+		}
+	}
+	return o
+}
+
+func (o *unitOutcomes) refuse(host, reason string) {
+	if o == nil {
+		return
+	}
+	o.final[host] = unitOutcome{OutcomeRefused, reason}
+}
+
+func (o *unitOutcomes) deliver(host string) {
+	if o == nil || o.final[host].state == OutcomeRefused {
+		return
+	}
+	o.final[host] = unitOutcome{state: OutcomeDelivered}
+}
+
+// abandon is a pass that stops before its end (the tripwire, an error):
+// every declared host a row selects and nothing refused yet is refused
+// with reason, since whatever was prepared for it was never applied.
+func (o *unitOutcomes) abandon(reason string) {
+	if o == nil {
+		return
+	}
+	for host := range o.decls.byHost {
+		if o.routed[host] && o.final[host].state != OutcomeRefused {
+			o.refuse(host, reason)
+		}
+	}
+}
+
+// emit calls the hook once per declared host, in host order, and only
+// the first time it is called in a pass.
+func (o *unitOutcomes) emit() {
+	if o == nil || o.emitted {
+		return
+	}
+	o.emitted = true
+	hosts := make([]string, 0, len(o.decls.byHost))
+	for host := range o.decls.byHost {
+		hosts = append(hosts, host)
+	}
+	sort.Strings(hosts)
+	for _, host := range hosts {
+		got, ok := o.final[host]
+		if !ok {
+			got = unitOutcome{state: OutcomeNoRoute}
+		}
+		o.emitTo(host, o.decls.byHost[host].Unit, got.state, got.reason)
+	}
+}
+
+// say prints one line of the pass, "  <prefix>: <msg>", and returns msg:
+// the reason an outcome carries is the text the pass printed.
+func say(prefix, format string, args ...any) string {
+	msg := fmt.Sprintf(format, args...)
+	fmt.Printf("  %s: %s\n", prefix, msg)
+	return msg
 }
 
 // declaredHostRefusal is invariant A at the dispatch (round 3 P1-1, census
@@ -127,6 +236,7 @@ func planStamped(routes []registry.Route, envDir string, ops *UnitOps) stampedPl
 	p := stampedPlan{unitOf: map[string]string{}, refused: map[string]string{}, probe: map[string]UnitState{}}
 	decls, declErr := loadDeclarations(ops)
 	p.decls = decls
+	p.outcomes = newUnitOutcomes(ops, decls, routes)
 	if decls != nil {
 		p.referenced = referencedEnvHosts(ops, envDir)
 	}
@@ -261,11 +371,12 @@ func prepareStamped(rt registry.Route, unit string, m *Manifest, defaultMissing 
 		return w
 	}
 	if _, err := plan.decls.DeclaredBinding(rt); err != nil || rt.Unit != unit {
-		fmt.Printf("  %s: delivery blocked: not declared: %v\n", rt.Host, err)
+		plan.outcomes.refuse(rt.Host, say(rt.Host, "delivery blocked: not declared: %v", err))
 		return w
 	}
-	hr, _ := prepareHost(rt, m, defaultMissing, priv, envDir)
+	hr, refusal, _ := prepareHostSaying(rt, m, defaultMissing, priv, envDir)
 	if hr == nil {
+		plan.outcomes.refuse(rt.Host, refusal)
 		return w
 	}
 	path, rendered, cur, existed := hr.path, hr.rendered, hr.cur, hr.existed
@@ -273,7 +384,7 @@ func prepareStamped(rt registry.Route, unit string, m *Manifest, defaultMissing 
 	// (review round 1 P1-2): refused for a stamped route at render, by
 	// name, before either layer is compared.
 	if name := carriageReturnVar(rendered); name != "" {
-		fmt.Printf("  %s: delivery blocked: the value of %s contains a carriage return, which systemd reads as a line break; set it without one and the route converges on the next pass\n", rt.Host, name)
+		plan.outcomes.refuse(rt.Host, say(rt.Host, "delivery blocked: the value of %s contains a carriage return, which systemd reads as a line break; set it without one and the route converges on the next pass", name))
 		return w
 	}
 	// One owner per variable (§4.1): a name stated by both the base file
@@ -282,26 +393,26 @@ func prepareStamped(rt registry.Route, unit string, m *Manifest, defaultMissing 
 	base := baseEnvPath(ops.BaseEnvDir, unit)
 	baseNames, err := envFileNames(ops, base)
 	if err != nil {
-		fmt.Printf("  %s: delivery blocked: %s: %v; the base file must be root's, plain NAME=value lines, and readable without following a link\n", rt.Host, base, err)
+		plan.outcomes.refuse(rt.Host, say(rt.Host, "delivery blocked: %s: %v; the base file must be root's, plain NAME=value lines, and readable without following a link", base, err))
 		return w
 	}
 	if both := overlappingNames(baseNames, rendered); len(both) > 0 {
-		fmt.Printf("  %s: delivery blocked: %s and the route's config both set %s; one layer owns each variable. Remove the name from one of them and the route converges on the next pass\n",
-			rt.Host, base, strings.Join(both, ", "))
+		plan.outcomes.refuse(rt.Host, say(rt.Host, "delivery blocked: %s and the route's config both set %s; one layer owns each variable. Remove the name from one of them and the route converges on the next pass",
+			base, strings.Join(both, ", ")))
 		return w
 	}
 	if err := ensureDropInDir(ops, unit); err != nil {
-		fmt.Printf("  %s: delivery blocked: drop-in directory for %s: %v\n", rt.Host, unit, err)
+		plan.outcomes.refuse(rt.Host, say(rt.Host, "delivery blocked: drop-in directory for %s: %v", unit, err))
 		return w
 	}
 	curDrop, dropExists, marked, err := readDropIn(ops, unit)
 	if err != nil {
-		fmt.Printf("  %s: delivery blocked: read drop-in for %s: %v\n", rt.Host, unit, err)
+		plan.outcomes.refuse(rt.Host, say(rt.Host, "delivery blocked: read drop-in for %s: %v", unit, err))
 		return w
 	}
 	if dropExists && !marked {
-		fmt.Printf("  %s: %s holds a %s that is %v; delivery is blocked until it is moved\n",
-			rt.Host, dropInDir(ops.DropInRoot, unit), DropInFile, errNotOurs)
+		plan.outcomes.refuse(rt.Host, say(rt.Host, "%s holds a %s that is %v; delivery is blocked until it is moved",
+			dropInDir(ops.DropInRoot, unit), DropInFile, errNotOurs))
 		return w
 	}
 	wantDrop := renderDropIn(envDir, ops.BaseEnvDir, unit, rt.Host)
@@ -309,18 +420,22 @@ func prepareStamped(rt registry.Route, unit string, m *Manifest, defaultMissing 
 	dropChanged := !(dropExists && bytes.Equal(curDrop, wantDrop))
 	if !envChanged && !dropChanged {
 		w.ok = true
+		plan.outcomes.deliver(rt.Host)
 		return w
 	}
 	if err := writePending(ops.DropInRoot, unit); err != nil {
-		fmt.Printf("  %s: record pending restart for %s: %v (nothing written)\n", rt.Host, unit, err)
+		plan.outcomes.refuse(rt.Host, say(rt.Host, "record pending restart for %s: %v (nothing written)", unit, err))
 		return w
 	}
-	if envChanged && !commitHost(rt.Host, path, rendered) {
-		return w
+	if envChanged {
+		if failed := commitHostSaying(rt.Host, path, rendered); failed != "" {
+			plan.outcomes.refuse(rt.Host, failed)
+			return w
+		}
 	}
 	if dropChanged {
 		if err := writeDropIn(ops.DropInRoot, unit, wantDrop); err != nil {
-			fmt.Printf("  %s: write drop-in for %s: %v\n", rt.Host, unit, err)
+			plan.outcomes.refuse(rt.Host, say(rt.Host, "write drop-in for %s: %v", unit, err))
 			return w
 		}
 		fmt.Printf("  %s: drop-in written for %s\n", rt.Host, unit)
@@ -329,6 +444,7 @@ func prepareStamped(rt registry.Route, unit string, m *Manifest, defaultMissing 
 		fmt.Printf("  %s: config updated for %s\n", rt.Host, unit)
 	}
 	w.ok = true
+	plan.outcomes.deliver(rt.Host)
 	return w
 }
 
@@ -398,21 +514,33 @@ func applyStamped(envDir string, ops *UnitOps, plan stampedPlan, work map[string
 		fmt.Printf("  %s\n", line)
 	}
 	pending := listPending(ops.DropInRoot)
-	if len(pending) > 0 {
-		if err := ops.Reload(); err != nil {
-			for _, unit := range pending {
-				fmt.Printf("  %s: daemon-reload failed (%v); reload and restart still owed\n", unit, err)
-			}
-			return
-		}
-	}
 	marked := map[string]bool{}
 	for _, unit := range pending {
 		marked[unit] = true
+	}
+	if len(pending) > 0 {
+		if err := ops.Reload(); err != nil {
+			for _, unit := range pending {
+				msg := say(unit, "daemon-reload failed (%v); reload and restart still owed", err)
+				if w, prepared := work[unit]; prepared && w.ok {
+					plan.outcomes.refuse(w.host, msg)
+				}
+			}
+			// The unmarked units still end on their planning probes, so a
+			// drifted one is never reported delivered; this exit has never
+			// printed drift, and still does not.
+			refuseDrifted(envDir, ops, plan, work, marked, false)
+			return
+		}
+	}
+	for _, unit := range pending {
 		w, prepared := work[unit]
 		_, exists, isMarked, err := readDropIn(ops, unit)
 		if err != nil {
-			fmt.Printf("  %s: read drop-in: %v; restart still owed\n", unit, err)
+			msg := say(unit, "read drop-in: %v; restart still owed", err)
+			if prepared && w.ok {
+				plan.outcomes.refuse(w.host, msg)
+			}
 			continue
 		}
 		switch {
@@ -435,17 +563,17 @@ func applyStamped(envDir string, ops *UnitOps, plan stampedPlan, work map[string
 		}
 		states, err := ops.Probe([]string{unit})
 		if err != nil {
-			fmt.Printf("  %s: post-reload probe failed (%v); restart still owed\n", unit, err)
+			plan.outcomes.refuse(w.host, say(unit, "post-reload probe failed (%v); restart still owed", err))
 			continue
 		}
 		if st, ok := states[unit]; !ok || st.LoadState != "loaded" {
-			fmt.Printf("  %s: %s is not loaded after reload (%s); restart still owed\n", w.host, unit, st.LoadState)
+			plan.outcomes.refuse(w.host, say(w.host, "%s is not loaded after reload (%s); restart still owed", unit, st.LoadState))
 			continue
 		}
 		base, want := baseEnvPath(ops.BaseEnvDir, unit), filepath.Join(envDir, w.host+".env")
 		if !envFilesMatch(states[unit].EnvFiles, base, want) {
-			fmt.Printf("  %s: delivery blocked: %s reads %v after reload, want exactly [%s %s]; a later drop-in owns the EnvironmentFile list\n",
-				w.host, unit, states[unit].EnvFiles, base, want)
+			plan.outcomes.refuse(w.host, say(w.host, "delivery blocked: %s reads %v after reload, want exactly [%s %s]; a later drop-in owns the EnvironmentFile list",
+				unit, states[unit].EnvFiles, base, want))
 			continue
 		}
 		// The decider, again, before the restart (invariant A).
@@ -453,22 +581,31 @@ func applyStamped(envDir string, ops *UnitOps, plan stampedPlan, work map[string
 			continue
 		}
 		if _, err := plan.decls.DeclaredBinding(w.rt); err != nil {
-			fmt.Printf("  %s: restart of %s refused: not declared: %v\n", w.host, unit, err)
+			plan.outcomes.refuse(w.host, say(w.host, "restart of %s refused: not declared: %v", unit, err))
 			continue
 		}
 		if err := ops.Restart(unit); err != nil {
-			fmt.Printf("  %s: config updated but restart of %s failed: %v; restart still owed\n", w.host, unit, err)
+			plan.outcomes.refuse(w.host, say(w.host, "config updated but restart of %s failed: %v; restart still owed", unit, err))
 			continue
 		}
+		// A marker that cannot be cleared after the restart costs one more
+		// restart next pass; the unit runs this config now, so the host
+		// stays delivered.
 		if err := removePending(ops.DropInRoot, unit); err != nil {
 			fmt.Printf("  %s: clear pending marker for %s: %v\n", w.host, unit, err)
 			continue
 		}
 		fmt.Printf("  %s: config updated, %s restarted\n", w.host, unit)
+		plan.outcomes.deliver(w.host)
 	}
-	// Drift (step 7): an unmarked, delivered unit whose pre-mutation probe
-	// shows anything but carlos's file is running what the operator
-	// configured. Say so every pass; never fight it.
+	refuseDrifted(envDir, ops, plan, work, marked, true)
+}
+
+// refuseDrifted is drift (step 7): an unmarked, delivered unit whose
+// pre-mutation probe shows anything but carlos's file is running what the
+// operator configured. Its host is refused, and with report the pass says
+// so, every pass; it never fights it.
+func refuseDrifted(envDir string, ops *UnitOps, plan stampedPlan, work map[string]unitWork, marked map[string]bool, report bool) {
 	units := make([]string, 0, len(work))
 	for unit := range work {
 		units = append(units, unit)
@@ -481,8 +618,12 @@ func applyStamped(envDir string, ops *UnitOps, plan stampedPlan, work map[string
 		}
 		base, want := baseEnvPath(ops.BaseEnvDir, unit), filepath.Join(envDir, w.host+".env")
 		if st, ok := plan.probe[unit]; ok && !envFilesMatch(st.EnvFiles, base, want) {
-			fmt.Printf("  %s: delivery blocked: %s reads %v, want exactly [%s %s]; a later drop-in owns the EnvironmentFile list\n",
-				w.host, unit, st.EnvFiles, base, want)
+			const format = "delivery blocked: %s reads %v, want exactly [%s %s]; a later drop-in owns the EnvironmentFile list"
+			msg := fmt.Sprintf(format, unit, st.EnvFiles, base, want)
+			if report {
+				msg = say(w.host, format, unit, st.EnvFiles, base, want)
+			}
+			plan.outcomes.refuse(w.host, msg)
 		}
 	}
 }

@@ -1,0 +1,16 @@
+At `5c09514b`, all six R1 findings are addressed in the revised plan:
+
+- **R1 #1, P1 — Closed:** pending history completion holds replacement regardless of `Settled` or deadline ([plan:242](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/named-units-param-114/docs/superpowers/plans/2026-11-19-named-units-from-parameters.md:242)).
+- **R1 #2, P1 — Closed:** affected hosts include the guarded console, even with no declaration file ([plan:275](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/named-units-param-114/docs/superpowers/plans/2026-11-19-named-units-from-parameters.md:275)).
+- **R1 #3, P2 — Closed:** outcomes accumulate per host and emit once after application, with explicit coverage for unchanged delivery, later refusal, missing routes and unresolved config ([plan:323](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/named-units-param-114/docs/superpowers/plans/2026-11-19-named-units-from-parameters.md:323)).
+- **R1 #4, P2 — Closed:** both installation paths apply the guard rule ([plan:147](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/named-units-param-114/docs/superpowers/plans/2026-11-19-named-units-from-parameters.md:147)). The proposed extraction introduces the separate issue below.
+- **R1 #5, P2 — Closed:** the fetch result is written before public-key parsing ([plan:283](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/named-units-param-114/docs/superpowers/plans/2026-11-19-named-units-from-parameters.md:283)).
+- **R1 #6, P2 — Closed:** separate command nodes, audiences, parity rows and checks are specified ([plan:375](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/named-units-param-114/docs/superpowers/plans/2026-11-19-named-units-from-parameters.md:375)).
+
+1. **P1 — The new guard-reader extraction loses required release-proof information.**  
+   **Invariant:** guard reads must fail closed and remain part of the release binding.  
+   **Evidence:** [plan:151](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/named-units-param-114/docs/superpowers/plans/2026-11-19-named-units-from-parameters.md:151) specifies a shared reader returning only `(host, ok)` and directs `proofnamed.go` to use it. The existing [proofnamed.go:126](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/named-units-param-114/internal/host/proofnamed.go:126) propagates every marker-read error except absence. Its `add(marker)` also incorporates the marker’s bytes and identity into the source hash and file evidence ([proofnamed.go:83](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/named-units-param-114/internal/host/proofnamed.go:83)).  
+   **Failure:** the proposed return contract cannot distinguish an absent guard from an unreadable or untrusted marker, or carry its binding evidence. Replacing the existing read with this helper can turn a refusal into an unguarded declaration resolution and stop marker replacement from invalidating recorded proofs.  
+   **Smallest fix:** share only the matching logic over already-read bytes. Retain `add(marker)` and its error handling in `proofnamed.go`; installation callers perform their own trusted read and propagate failures. Add tests for an untrusted marker and replacement with identical bytes but a different identity.
+
+NOT READY

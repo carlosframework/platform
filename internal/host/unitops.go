@@ -7,13 +7,19 @@ package host
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/controlname"
+	"github.com/carlosframework/platform/internal/namedunits"
+	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/rootstate"
 	"github.com/carlosframework/platform/internal/systemd"
 )
 
@@ -38,16 +44,17 @@ func productionUnitOps(envDir string) *appconfig.UnitOps {
 }
 
 // InstallNamedUnits is the one carlos writer of the declaration file
-// (Paul's ruling of 2026-10-28, serialisation): it validates raw with the
-// decoder the pass reads with, takes the same config-sync flock SyncUnits
-// holds for a whole pass, and replaces the file atomically: a temp file
-// in the same directory, mode 0644 (root-owned, since the verb runs as
-// root), fsync, rename, fsync of the directory. A pass and an install
-// therefore never interleave: the pass's snapshot is the file for the
-// whole pass. envDir is where the lock lives (appconfig.DefaultEnvDir in
-// production); dst is the declaration path.
+// (Paul's ruling of 2026-10-28, serialisation). It refuses raw unless both
+// readers accept it (validateForInstall); then it takes the same
+// config-sync flock SyncUnits holds for a whole pass, and under it refuses
+// raw on a box whose console guard names a host unless that host stays
+// console's (checkInstallGuard), and replaces the file atomically
+// (installNamedUnitsLocked). A pass and an install therefore never
+// interleave: the pass's snapshot is the file for the whole pass. envDir
+// is where the lock lives (appconfig.DefaultEnvDir in production); dst is
+// the declaration path.
 func InstallNamedUnits(envDir, dst string, raw []byte) error {
-	if err := appconfig.ValidateDeclarations(raw); err != nil {
+	if err := validateForInstall(raw); err != nil {
 		return err
 	}
 	unlock, err := lockConfigSync(envDir + "/.sync")
@@ -55,6 +62,48 @@ func InstallNamedUnits(envDir, dst string, raw []byte) error {
 		return fmt.Errorf("config-sync lock: %w", err)
 	}
 	defer unlock()
+	if err := checkInstallGuard(release.OptDir(), raw); err != nil {
+		return err
+	}
+	return installNamedUnitsLocked(dst, raw)
+}
+
+// validateForInstall: both readers of the declaration file must accept
+// raw, config delivery's (appconfig) and the release path's strict one
+// (namedunits). The operator's off-box put runs this alone; the guard
+// rule needs the box.
+func validateForInstall(raw []byte) error {
+	if err := appconfig.ValidateDeclarations(raw); err != nil {
+		return err
+	}
+	return namedunits.ValidateStrict(raw)
+}
+
+// ValidateNamedUnitsDeclaration is validateForInstall for callers off the
+// box: carlos system named-units put runs it before it writes the
+// parameter. It never applies the console guard rule, which needs the box.
+func ValidateNamedUnitsDeclaration(raw []byte) error { return validateForInstall(raw) }
+
+// checkInstallGuard is the box's console guard rule for an install of raw
+// (already validated). The guarded host comes from the marker itself
+// (consoleGuardHost), so it is found whether or not any file names it.
+func checkInstallGuard(optDir string, raw []byte) error {
+	entries, err := namedunits.Decode(raw)
+	if err != nil {
+		return err
+	}
+	host, guarded, err := consoleGuardHost(optDir)
+	if err != nil {
+		return fmt.Errorf("console guard marker: %w", err)
+	}
+	return checkGuardRule(entries, host, guarded)
+}
+
+// installNamedUnitsLocked writes raw to dst atomically: a temp file in the
+// same directory, mode 0644 (root-owned, since the verb runs as root),
+// fsync, rename, fsync of the directory. The caller holds the config-sync
+// lock and has validated raw.
+func installNamedUnitsLocked(dst string, raw []byte) error {
 	tmp := dst + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -90,18 +139,87 @@ func InstallNamedUnits(envDir, dst string, raw []byte) error {
 	return dir.Sync()
 }
 
-// RunSystemNamedUnits is `carlos system named-units install <file>`: the
-// root-only verb that installs a validated declaration file under the
-// config-sync lock. Provisioning writes the file before the agent starts,
-// or runs this verb; a hand edit while carlos runs is unsupported.
-func RunSystemNamedUnits(args []string) {
-	if len(args) != 2 || args[0] != "install" {
+// consoleReadyMarker is the console guard's marker: its bytes are the
+// LiveLink of the host the guard serves console for.
+func consoleReadyMarker(optDir string) string {
+	return filepath.Join(optDir, "system", "guard", "console-ready.json")
+}
+
+// guardNames is the pure match proofnamed.go does over marker bytes it has
+// already read: the marker names host when it is host's LiveLink.
+func guardNames(marker []byte, optDir, host string) bool {
+	return string(marker) == release.LiveLink(optDir, host)
+}
+
+// openConsoleGuardMarker is the trusted opener consoleGuardHost reads the
+// marker with; a variable so tests can anchor the trust checks at a
+// directory they own.
+var openConsoleGuardMarker = rootstate.OpenTrustedFile
+
+// consoleGuardHost is for the install callers only; proofnamed.go keeps its
+// own read, its error handling and its binding evidence. A trusted read of
+// the marker: absent is ok=false with no error; any other failure (a
+// symlink, a wrong owner, a group-writable file or directory, a marker
+// over rootstate.MaxRecord) is err, and the caller refuses the install.
+// Present, the marker's bytes are the guarded host's LiveLink
+// (<opt>/live/<host>), and the host is its base name: only when the marker
+// sits in the live directory, the base is a valid host and guardNames
+// agrees. A marker that names no valid host is untrusted, so err.
+func consoleGuardHost(optDir string) (host string, ok bool, err error) {
+	f, err := openConsoleGuardMarker(consoleReadyMarker(optDir))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	defer f.Close()
+	marker, err := io.ReadAll(io.LimitReader(f, rootstate.MaxRecord+1))
+	if err != nil {
+		return "", false, err
+	}
+	if len(marker) > rootstate.MaxRecord {
+		return "", false, os.ErrPermission
+	}
+	path := string(marker)
+	base := filepath.Base(path)
+	if filepath.Dir(path) != filepath.Dir(release.LiveLink(optDir, "x")) || !controlname.ValidHostShape(base) || !guardNames(marker, optDir, base) {
+		return "", false, fmt.Errorf("%w: %q names no host under %s", os.ErrPermission, path, filepath.Dir(release.LiveLink(optDir, "x")))
+	}
+	return base, true, nil
+}
+
+// checkGuardRule: on a guarded box the guarded host's entry, when the file
+// has one, must be console's own (proofnamed.go refuses anything else).
+func checkGuardRule(entries []namedunits.Entry, guardHost string, guarded bool) error {
+	if !guarded {
+		return nil
+	}
+	for _, u := range entries {
+		if u.Host != guardHost {
+			continue
+		}
+		if u.Unit != "console.service" || u.App != "console" || u.Account != "" {
+			return fmt.Errorf("named units: host %s is the console guard's host and must be app console, unit console.service, no account", u.Host)
+		}
+	}
+	return nil
+}
+
+// RunSystemNamedUnitsInstall is `carlos system named-units install <file>`
+// (args is what follows install): the root-only verb that installs a
+// validated declaration file under the config-sync lock. Provisioning
+// writes the file before the agent starts, or runs this verb; a hand edit
+// while carlos runs is unsupported. The operator's off-box verbs, put and
+// show, write and read the box's parameter instead (system_namedunits.go).
+func RunSystemNamedUnitsInstall(args []string) {
+	if len(args) != 1 || strings.HasPrefix(args[0], "-") {
 		log.Fatal("usage: carlos system named-units install <file>")
 	}
 	if os.Geteuid() != 0 {
 		log.Fatal("carlos system named-units install: must run as root")
 	}
-	raw, err := os.ReadFile(args[1])
+	raw, err := os.ReadFile(args[0])
 	if err != nil {
 		log.Fatalf("carlos system named-units install: %v", err)
 	}

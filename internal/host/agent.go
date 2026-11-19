@@ -5302,6 +5302,10 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 		// move. Private Metrics only: hosts.
 		p.OfflineMove = offlineMoveFactsProbe(routes)
 
+		// Root's named-units record, read from its public store; nil when
+		// absent or unreadable. No bucket request.
+		p.NamedUnits = namedUnitsStatusProbe()
+
 		// A fleet box (CARLOS_FLEET set) never gets here as a contender: it
 		// self-reports only, never attempting the election at all — no
 		// lease.Acquire call, no BuildFleet, no PublishFleet. See
@@ -6155,6 +6159,14 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 		}))
 		return nil
 	}
+	// The named-units step (#114 follow-up): install this box's declaration
+	// parameter as the file SyncUnits and the release path read, under the
+	// config-sync flock, on full and config-only passes alike. Here, outside
+	// the CARLOS_SECRETS_KEY branch below, because the release path reads
+	// the same file on a box without the key; and its record is written
+	// before the release key parse, which can end the pass, so an install
+	// is never left unreported. Never fatal.
+	namedUnits := runNamedUnitsStep(ctx)
 	// Parsed here, before config sync, exactly as the full pass always has
 	// (a box with an unusable release key must die before it converges
 	// anything), but SKIPPED entirely for -config-only: that mode never
@@ -6172,14 +6184,12 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 	// runs before release adoption so a newly adopted route's very first
 	// start already sees its env file, and a pass carrying both a release
 	// and a config change never starts the new binary against stale config.
-	if raw := os.Getenv("CARLOS_SECRETS_KEY"); raw != "" {
-		secretsPriv, err := appconfig.ParsePrivateKey(raw, "CARLOS_SECRETS_KEY")
-		if err != nil {
-			log.Printf("adopt: config sync disabled: %v", err)
-		} else if err := appconfig.SyncUnits(ctx, reg, store, secretsPriv, appconfig.DefaultEnvDir, restart, configAckRootFunc(ctx, store), productionUnitOps(appconfig.DefaultEnvDir), claims.Writes); err != nil {
-			log.Printf("adopt: config sync: %v", err)
-		}
-	}
+	// The named-units record is written again after it, with each
+	// declared unit's outcome; a pass that skips config sync for want of
+	// a usable key leaves the step's record as it is.
+	adoptConfigSync(os.Getenv("CARLOS_SECRETS_KEY"), namedUnits, productionUnitOps(appconfig.DefaultEnvDir), func(secretsPriv *ecdh.PrivateKey, ops *appconfig.UnitOps) error {
+		return appconfig.SyncUnits(ctx, reg, store, secretsPriv, appconfig.DefaultEnvDir, restart, configAckRootFunc(ctx, store), ops, claims.Writes)
+	}, writeNamedUnitsStatus)
 	if *configOnly {
 		// Everything below is release adoption and its reporting — the half
 		// carlos-config-sync.service must never reach, however often a

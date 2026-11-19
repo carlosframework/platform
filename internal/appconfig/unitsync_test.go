@@ -1626,3 +1626,263 @@ func TestSyncUnitsRefusesAnOrdinaryRowWhoseHostIsDeclared(t *testing.T) {
 		t.Fatalf("the ordinary writer wrote a declared host: restarts=%d", hostRestarts)
 	}
 }
+
+// outcomeCall is one call of UnitOps.Outcome.
+type outcomeCall struct{ host, unit, state, reason string }
+
+// syncWithOutcomes runs one pass with an Outcome hook and returns what it
+// printed and every call the hook received, in order.
+func syncWithOutcomes(t *testing.T, ctx context.Context, reg *registry.Registry, s release.Store, priv *ecdh.PrivateKey, envDir string, f *fakeUnits) (string, []outcomeCall) {
+	t.Helper()
+	var calls []outcomeCall
+	ops := f.ops()
+	ops.Outcome = func(host, unit, state, reason string) {
+		calls = append(calls, outcomeCall{host, unit, state, reason})
+	}
+	out := captureStdout(t, func() {
+		if err := SyncUnits(ctx, reg, s, priv, envDir, noHostRestart(t), nil, ops); err != nil {
+			t.Fatalf("SyncUnits: %v", err)
+		}
+	})
+	return out, calls
+}
+
+// outcomeFor is the one call for host, failing if there is not exactly one.
+func outcomeFor(t *testing.T, calls []outcomeCall, host string) outcomeCall {
+	t.Helper()
+	var got []outcomeCall
+	for _, c := range calls {
+		if c.host == host {
+			got = append(got, c)
+		}
+	}
+	if len(got) != 1 {
+		t.Fatalf("%s: %d Outcome calls, want exactly one: %+v", host, len(got), calls)
+	}
+	return got[0]
+}
+
+// printedReason: a refusal's reason is the text the pass printed for the
+// host, the line after its "  <host>: " prefix.
+func printedReason(t *testing.T, out string, c outcomeCall) {
+	t.Helper()
+	if c.reason == "" || !strings.Contains(out, "  "+c.host+": "+c.reason+"\n") {
+		t.Fatalf("%s: reason %q is not a line the pass printed:\n%s", c.host, c.reason, out)
+	}
+}
+
+func TestSyncUnitsReportsOneOutcomePerDeclaredHost(t *testing.T) {
+	ctx, s, reg, envDir, priv := unitKit(t)
+	f := newFakeUnits(t)
+	f.loaded("relay.service", envDir, "relay.example.com")
+	f.states["console.service"] = UnitState{ID: "console.service", LoadState: "loaded",
+		EnvFiles: []string{"/etc/console/hand.env", filepath.Join(envDir, "console.example.com.env")}}
+	stampDeclared(t, f, reg, "relay.example.com", "relay.service", nil)
+	stampDeclared(t, f, reg, "console.example.com", "console.service", nil)
+
+	out, calls := syncWithOutcomes(t, ctx, reg, s, priv, envDir, f)
+	if len(calls) != 2 {
+		t.Fatalf("Outcome calls = %+v, want exactly two", calls)
+	}
+	if c := outcomeFor(t, calls, "relay.example.com"); c.unit != "relay.service" || c.state != "delivered" || c.reason != "" {
+		t.Fatalf("relay: %+v, want delivered on relay.service with no reason", c)
+	}
+	c := outcomeFor(t, calls, "console.example.com")
+	if c.unit != "console.service" || c.state != "refused" || !strings.Contains(c.reason, "/etc/console/hand.env") {
+		t.Fatalf("console: %+v, want refused on console.service naming the unmanaged file", c)
+	}
+	printedReason(t, out, c)
+}
+
+func TestSyncUnitsOutcomeUnchangedIsDelivered(t *testing.T) {
+	ctx, s, reg, envDir, priv := unitKit(t)
+	f := newFakeUnits(t)
+	f.loaded("relay.service", envDir, "relay.example.com")
+	stampDeclared(t, f, reg, "relay.example.com", "relay.service", nil)
+	syncOnce(t, ctx, reg, s, priv, envDir, f)
+	f.restarted, f.reloads = nil, 0
+
+	_, calls := syncWithOutcomes(t, ctx, reg, s, priv, envDir, f)
+	if f.reloads != 0 || len(f.restarted) != 0 {
+		t.Fatalf("second pass changed something: reloads=%d restarted=%v", f.reloads, f.restarted)
+	}
+	if len(calls) != 1 || calls[0] != (outcomeCall{"relay.example.com", "relay.service", "delivered", ""}) {
+		t.Fatalf("Outcome calls = %+v, want one delivered", calls)
+	}
+}
+
+func TestSyncUnitsOutcomeLaterRefusalWins(t *testing.T) {
+	ctx, s, reg, envDir, priv := unitKit(t)
+	f := newFakeUnits(t)
+	f.loaded("relay.service", envDir, "relay.example.com")
+	stampDeclared(t, f, reg, "relay.example.com", "relay.service", nil)
+	syncOnce(t, ctx, reg, s, priv, envDir, f)
+	// The write succeeds (a config change), then the post-reload check
+	// finds a legacy file ahead of carlos's two.
+	f.states["relay.service"] = UnitState{ID: "relay.service", LoadState: "loaded",
+		EnvFiles: []string{"/data/relay.example.com.config.env", baseEnvPath(f.base, "relay.service"), filepath.Join(envDir, "relay.example.com.env")}}
+	if err := SetEnv(ctx, s, "bab", "relay", map[string]string{"LOG_LEVEL": "info"}); err != nil {
+		t.Fatal(err)
+	}
+	out, calls := syncWithOutcomes(t, ctx, reg, s, priv, envDir, f)
+	if !strings.Contains(out, "relay.example.com: config updated for relay.service") {
+		t.Fatalf("the write did not succeed first:\n%s", out)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("Outcome calls = %+v, want exactly one", calls)
+	}
+	c := calls[0]
+	if c.state != "refused" || !strings.Contains(c.reason, "/data/relay.example.com.config.env") {
+		t.Fatalf("%+v, want refused naming the list the unit reads", c)
+	}
+	printedReason(t, out, c)
+}
+
+// TestSyncUnitsOutcomeReloadFailureStillRefusesDrift: a failed reload ends
+// the apply phase early, and an unchanged unit whose planning probe shows
+// drift is still refused, not left delivered (branch review R1 P2). The
+// printed output is as before: that exit never printed drift.
+func TestSyncUnitsOutcomeReloadFailureStillRefusesDrift(t *testing.T) {
+	ctx, s, reg, envDir, priv := unitKit(t)
+	f := newFakeUnits(t)
+	f.loaded("relay.service", envDir, "relay.example.com")
+	f.loaded("b.service", envDir, "b.example.com")
+	stampDeclared(t, f, reg, "relay.example.com", "relay.service", nil)
+	stampDeclared(t, f, reg, "b.example.com", "b.service", nil)
+	syncOnce(t, ctx, reg, s, priv, envDir, f) // both delivered, markers cleared
+	f.restarted = nil
+
+	// A needs a reload (its env file is gone, so it is rewritten), and the
+	// reload fails. B's files are unchanged, but a later drop-in has taken
+	// its EnvironmentFile list.
+	if err := os.Remove(filepath.Join(envDir, "relay.example.com.env")); err != nil {
+		t.Fatal(err)
+	}
+	f.reloadErr = errors.New("busy")
+	f.states["b.service"] = UnitState{ID: "b.service", LoadState: "loaded", EnvFiles: []string{"/etc/other.env"}}
+
+	out, calls := syncWithOutcomes(t, ctx, reg, s, priv, envDir, f)
+	if len(calls) != 2 {
+		t.Fatalf("Outcome calls = %+v, want exactly two", calls)
+	}
+	a := outcomeFor(t, calls, "relay.example.com")
+	if a.state != "refused" || !strings.Contains(a.reason, "daemon-reload failed") {
+		t.Fatalf("A: %+v, want refused for the failed reload", a)
+	}
+	b := outcomeFor(t, calls, "b.example.com")
+	if b.unit != "b.service" || b.state != "refused" || !strings.Contains(b.reason, "/etc/other.env") {
+		t.Fatalf("B: %+v, want refused on b.service naming the list it reads", b)
+	}
+	if strings.Contains(out, "/etc/other.env") {
+		t.Fatalf("the reload-failure exit printed drift:\n%s", out)
+	}
+	if len(f.restarted) != 0 || !hasPending(f.root, "relay.service") {
+		t.Fatalf("restarted=%v pending=%v, want no restart and A's marker kept", f.restarted, hasPending(f.root, "relay.service"))
+	}
+}
+
+func TestSyncUnitsOutcomeNoRouteAndUnresolved(t *testing.T) {
+	ctx, s, reg, envDir, priv := unitKit(t)
+	f := newFakeUnits(t)
+	f.loaded("bound.service", envDir, "bound.example.com")
+	stampDeclared(t, f, reg, "bound.example.com", "bound.service", func(r *registry.Route) { r.Environment = "missing" })
+	// Declared, with no registry row at all.
+	f.declared = append(f.declared, Declaration{Host: "gone.example.com", Account: "bab", App: "relay", Unit: "gone.service"})
+	// Declared, with a row no stamped selection reaches (not ready).
+	f.declared = append(f.declared, Declaration{Host: "wait.example.com", Account: "bab", App: "relay", Unit: "wait.service"})
+	f.declare(t, f.declared...)
+	upsertStamped(t, reg, "wait.example.com", "wait.service", func(r *registry.Route) { r.Status = "provisioning" })
+
+	out, calls := syncWithOutcomes(t, ctx, reg, s, priv, envDir, f)
+	if len(calls) != 3 {
+		t.Fatalf("Outcome calls = %+v, want one per declared host", calls)
+	}
+	for _, host := range []string{"gone.example.com", "wait.example.com"} {
+		if c := outcomeFor(t, calls, host); c.state != "no-route" || c.reason != "" || c.unit != strings.TrimSuffix(host, ".example.com")+".service" {
+			t.Fatalf("%s: %+v, want no-route on its declared unit", host, c)
+		}
+	}
+	c := outcomeFor(t, calls, "bound.example.com")
+	if c.state != "refused" || !strings.Contains(c.reason, "config unresolved") {
+		t.Fatalf("bound: %+v, want refused as unresolved", c)
+	}
+	printedReason(t, out, c)
+}
+
+// A stamped, declared route whose app has no config at all writes nothing
+// (the file is not ours to touch); it is refused, not delivered.
+func TestSyncUnitsOutcomeNeverConfiguredIsRefused(t *testing.T) {
+	ctx, s, reg, envDir, priv := unitKit(t)
+	f := newFakeUnits(t)
+	f.loaded("quiet.service", envDir, "quiet.example.com")
+	upsertStamped(t, reg, "quiet.example.com", "quiet.service", func(r *registry.Route) { r.App = "quiet" })
+	f.declare(t, Declaration{Host: "quiet.example.com", Account: "bab", App: "quiet", Unit: "quiet.service"})
+
+	_, calls := syncWithOutcomes(t, ctx, reg, s, priv, envDir, f)
+	if len(calls) != 1 || calls[0].state != "refused" || !strings.Contains(calls[0].reason, "bab/quiet") {
+		t.Fatalf("Outcome calls = %+v, want one refused naming bab/quiet", calls)
+	}
+	if _, err := os.Stat(filepath.Join(envDir, "quiet.example.com.env")); !os.IsNotExist(err) {
+		t.Fatal("a never-configured route must get no env file")
+	}
+}
+
+// The tripwire abandons the pass before any mutation: every declared host
+// is refused with the reason printed.
+func TestSyncUnitsOutcomeTripwireRefusesEveryDeclaredHost(t *testing.T) {
+	ctx, s, reg, envDir, priv := unitKit(t)
+	f := newFakeUnits(t)
+	f.loaded("relay.service", envDir, "relay.example.com")
+	stampDeclared(t, f, reg, "relay.example.com", "relay.service", nil)
+	f.onProbe = func(call int) {
+		if call == 1 {
+			f.declare(t, Declaration{Host: "relay.example.com", Account: "bab", App: "relay", Unit: "other.service"})
+		}
+	}
+	out, calls := syncWithOutcomes(t, ctx, reg, s, priv, envDir, f)
+	if len(calls) != 1 || calls[0].state != "refused" || !strings.Contains(calls[0].reason, "changed during this pass") {
+		t.Fatalf("Outcome calls = %+v, want one refused with the tripwire's reason", calls)
+	}
+	if !strings.Contains(out, "  config sync: "+calls[0].reason+"\n") {
+		t.Fatalf("reason %q is not the printed tripwire line:\n%s", calls[0].reason, out)
+	}
+}
+
+// With the declaration file unreadable no host is known to be declared,
+// so nothing is reported; with no lock, nothing was planned.
+func TestSyncUnitsOutcomeNothingWithoutDeclarationsOrLock(t *testing.T) {
+	ctx, s, reg, envDir, priv := unitKit(t)
+	f := newFakeUnits(t)
+	f.loaded("relay.service", envDir, "relay.example.com")
+	stampDeclared(t, f, reg, "relay.example.com", "relay.service", nil)
+	f.declRaw(t, "not json")
+	if _, calls := syncWithOutcomes(t, ctx, reg, s, priv, envDir, f); len(calls) != 0 {
+		t.Fatalf("unreadable declarations: Outcome calls = %+v, want none", calls)
+	}
+	f.declare(t, f.declared...)
+	f.lockErr = errors.New("held elsewhere")
+	if _, calls := syncWithOutcomes(t, ctx, reg, s, priv, envDir, f); len(calls) != 0 {
+		t.Fatalf("no lock: Outcome calls = %+v, want none", calls)
+	}
+}
+
+func TestSyncUnitsOutcomeNilIsSafe(t *testing.T) {
+	ctx, s, reg, envDir, priv := unitKit(t)
+	f := newFakeUnits(t)
+	f.loaded("relay.service", envDir, "relay.example.com")
+	f.states["console.service"] = UnitState{ID: "console.service", LoadState: "loaded", EnvFiles: []string{"/etc/console/hand.env"}}
+	stampDeclared(t, f, reg, "relay.example.com", "relay.service", nil)
+	stampDeclared(t, f, reg, "console.example.com", "console.service", nil)
+	f.declared = append(f.declared, Declaration{Host: "gone.example.com", Account: "bab", App: "relay", Unit: "gone.service"})
+	f.declare(t, f.declared...)
+	if f.ops().Outcome != nil {
+		t.Fatal("the fake's ops must leave Outcome nil for this test")
+	}
+	syncOnce(t, ctx, reg, s, priv, envDir, f)
+	if len(f.restarted) != 1 || f.restarted[0] != "relay.service" || hasPending(f.root, "relay.service") {
+		t.Fatalf("restarted=%v pending=%v, want relay.service delivered as before", f.restarted, hasPending(f.root, "relay.service"))
+	}
+	if _, err := os.Stat(filepath.Join(envDir, "console.example.com.env")); !os.IsNotExist(err) {
+		t.Fatal("the refused route must get no env file")
+	}
+}
