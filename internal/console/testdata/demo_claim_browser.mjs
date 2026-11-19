@@ -4,15 +4,41 @@ import {writeFile} from 'node:fs/promises';
 import {captureClaim, watchClaimCSP} from './demo_claim_layout.mjs';
 import {checkClaimMotion} from './demo_claim_motion.mjs';
 
-// The page holds each stage, and a working button, for 650 ms by its own
-// timers. Chromium runs timers in whole milliseconds and coarsens
-// performance.now() (about 0.1 ms, with jitter), so a hold the page kept
-// can measure a little under 650 here: 649.8 ms on CI, and 648.5 ms on a
-// loaded CI worker later the same day (2026-11-11, #897). Ten milliseconds
-// of slack absorbs that. A page that skipped its hold would still come up
-// hundreds of milliseconds short, and one that shortened it noticeably
-// still fails.
-const heldAtLeast = 640;
+// The page holds each stage, and a working button, at least 650 ms by its
+// own timers. Each stage's hold is checked on the page's own clock: the page
+// records the reading its hold counted from and the reading as the next
+// state showed (data-stage-held). Timing the stages from a MutationObserver
+// here measured when the observer ran, which a loaded CI worker delays by an
+// arbitrary amount: 649.8 ms and 648.5 ms (2026-11-11, #897), then 638.9 ms
+// against 10 ms of slack (2026-11-19). What remains is the page's own
+// rounding: setTimeout drops the fraction of the delay the page asks for
+// (under 1 ms), and Chromium coarsens performance.now() to 100 µs with
+// jitter, under 0.1 ms on each of the two readings that do not cancel out.
+// The working button's hold is a whole 650 ms timer, bracketed by readings
+// taken before the submit and in it, so the same bound holds there.
+const minimum = 650;
+const heldAtLeast = minimum - 1 - 0.2;
+
+// assertHeld checks the page showed stages 1 to 4 in order and held each of
+// the first three for the minimum by its own clock. Each hold must start in
+// its own stage, at or after the previous stage ended: a hold counted from
+// an earlier stage's start (a reset of since lost) would pass on duration
+// alone while the later stages flashed by.
+async function assertHeld() {
+  const stages = await evaluate('window.claimStages');
+  const holds = await evaluate('window.claimHolds');
+  const report = JSON.stringify({stages, holds});
+  let previous;
+  for (const stage of [1,2,3]) {
+    const at = stages.indexOf(stage);
+    assert(at >= 0 && stages[at+1] === stage+1, report);
+    const hold = holds.find(row => row.stage === stage);
+    assert(hold && Number.isFinite(hold.held), report);
+    assert(hold.held >= heldAtLeast, report);
+    if (previous) assert(hold.from >= previous.to, report);
+    previous = hold;
+  }
+}
 
 const [binary, profile, target, screenshots, expectedError] = process.argv.slice(2);
 const chrome = spawn(binary, ['--headless', '--no-sandbox', '--disable-gpu',
@@ -209,13 +235,7 @@ async function runUX(scenes) {
     }
     if (scene.Name === 'fast') {
       await until('document.getElementById("claim").dataset.state === "claimed"');
-      const stages = await evaluate('window.claimStageTimes');
-      for (const stage of [1,2,3]) {
-        const a = stages.find(row => row.stage === stage);
-        const b = stages.find(row => row.stage === stage+1);
-        assert(a && b,JSON.stringify(stages));
-        assert(b.time-a.time >= heldAtLeast,JSON.stringify(stages));
-      }
+      await assertHeld();
       assert.equal(await evaluate('window.claimBlankFrames'),0,'blank progress frame');
       await captureClaim(call,evaluate,screenshots,'live-done',[390,1280]);
       const since = commits.length;
@@ -267,8 +287,7 @@ async function liveMotion(scene) {
     } else {
       assert.equal(await evaluate(`document.getAnimations().some(a=>a.animationName==='claim-burst')`),true);
     }
-    const stages = await evaluate('window.claimStageTimes');
-    for (const n of [1,2,3]) assert(stages.find(s=>s.stage===n+1).time-stages.find(s=>s.stage===n).time>=heldAtLeast,JSON.stringify(stages));
+    await assertHeld();
     assert.equal(await evaluate('window.claimBlankFrames'),0);
     await new Promise(resolve=>setTimeout(resolve,450));
     if (screenshots) {

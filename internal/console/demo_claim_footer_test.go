@@ -19,14 +19,14 @@ import (
 const demoClaimFooterBaseStyleHash = "'sha256-VcClWuJxRJ9RoxIxo86MojoN2XfkXt2ui8g5v8Qpc30='"
 
 var demoClaimFooterBaseDigests = map[string]string{
-	"template-zero":    "c911c3466bc78c136ee04bbccf0a8e08b876ad30ff783ecbead9aa2fc3270bbc",
-	"template-missing": "3e7b0a796e966c26d30161b698c23a220e0414bd4e95df3088cdf476313d98cd",
-	"template-error":   "a49ba730c659ba4cdecbf32c30595a015a6589b9d00e0d235cd1bbac959e6b9f",
-	"template-claimed": "5f9c597911627798e931e7ed590aca67271e3ca214e40aa27aeb567c7943e103",
-	"template-proof":   "0fcad79d49b5de2b052a2832fc3b3f938d23294cb26353143817aeb1466a6ccd",
-	"error-page":       "faeda6bf43481d6e3d0e1d487cf9730bad83621cdfca4e79a01eb958bb1dc191",
-	"get-claim":        "506513ae098ebcbeb629cf3ee2aa53912177fc4ea21b48ad29afec68ffc80bc5",
-	"get-kept":         "26a877042107a98b471e8d1369dedd09045c9374b9eda652a1a902cbbc16d6b9",
+	"template-zero":    "dad989489605277fa8543db00448b4a0b98fa7a633b1968fb1f0e983a237d756",
+	"template-missing": "775cadb69c8800dc0275f152998b609a30ffe06607f4a5c7d0f52c2bdb19f58b",
+	"template-error":   "3e59c3e8fc3620f919567b3e5b5d6298d6dcdf14f9add0b6ad10dae5db374ba1",
+	"template-claimed": "4ae3de201cc7ddd5573299120bc50f56ff0e5f08d33fe6a2bba2ae3a624a3fd9",
+	"template-proof":   "fedb090b5ae89fa05314c5f4b117db88b67af238f4f0bd131baa2e01246ca701",
+	"error-page":       "dba2b0c8f67b50dcd28b9b58d5e935d7fd7e2a4b8bf850ea9ca35ef561810701",
+	"get-claim":        "db110cba19b057e2560040958f9cf879f114b9abfd53c735dce3b10bfd562d68",
+	"get-kept":         "93089f76857c98c80b1c6ba4e12e1af546403bf6690da61ef264a5d52649716c",
 }
 
 const (

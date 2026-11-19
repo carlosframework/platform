@@ -67,34 +67,30 @@ export async function captureClaim(call, evaluate, screenshots, state, widths = 
 
 export const watchClaimCSP = `
   window.claimCSPViolations = [];
-  window.claimStageTimes = [];
+  window.claimStages = [];
+  window.claimHolds = [];
   window.claimBlankFrames = 0;
   document.addEventListener('DOMContentLoaded', () => {
     const claim = document.getElementById('claim');
     const progress = document.getElementById('claim-progress');
     if (!progress) return;
-    let last;
+    // The order of the stages shown, not their timing: an observer runs
+    // some time after the page changed, later the more loaded the machine,
+    // so holds timed here came up short on CI (demo_claim_browser.mjs).
     const record = () => {
       const stage = claim.dataset.state === 'claimed' ? 4 : Number(progress.dataset.stage);
-      if (stage === last) return;
-      // The first stage is timed from when the document finished parsing
-      // (domInteractive), which is always before the page's script starts
-      // its own 650 ms clock. This event can fire after the page has
-      // already painted and started that clock, and the first-paint entry
-      // may not be posted yet, so timing from here, or from first paint
-      // when it is missing, shorted the stage (644.9 ms and 648.4 ms on CI,
-      // 2026-11-10/11).
-      let time = performance.now();
-      if (last === undefined) {
-        const nav = performance.getEntriesByType('navigation')[0];
-        const paint = performance.getEntriesByName('first-contentful-paint')[0];
-        time = Math.min(time, nav?.domInteractive || time, paint?.startTime ?? time);
-      }
-      window.claimStageTimes.push({stage,time});
-      last = stage;
+      if (stage !== window.claimStages.at(-1)) window.claimStages.push(stage);
     };
     record();
     new MutationObserver(record).observe(claim,{attributes:true,subtree:true,attributeFilter:['data-stage','data-state']});
+    // Each hold as the page timed it (data-stage-held, demo_claim.js): the
+    // stage left, the clock reading its hold counted from, and the reading
+    // as the next state showed. The page writes it once per change, at
+    // least a hold apart, so each write gets its own callback.
+    new MutationObserver(() => {
+      const [stage, from, to] = progress.dataset.stageHeld.split(' ').map(Number);
+      window.claimHolds.push({stage, from, to, held:to-from});
+    }).observe(progress,{attributes:true,attributeFilter:['data-stage-held']});
     const frame = () => {
       const finished = document.getElementById('claim-finished');
       if (progress.getBoundingClientRect().height === 0 && (!finished || finished.getBoundingClientRect().height === 0)) window.claimBlankFrames++;

@@ -152,6 +152,10 @@
     let stage = Number(progress.dataset.stage), since = performance.now(), failures = 0;
     const setStatus = text => { if (status.textContent !== text) status.textContent = text; };
     const hold = async () => { await wait(Math.max(0, minimum - (performance.now() - since))); };
+    // Records the stage being left, the clock reading its hold counted from
+    // and now, the moment the next state shows. Only the browser tests read
+    // it: they check the hold on the page's own clock.
+    const held = () => { progress.dataset.stageHeld = `${stage} ${since} ${performance.now()}`; };
 
     // Reassurance while the server works. The bar is honest: each stage owns
     // a band ending at the next stage's mark, and within it the bar eases
@@ -239,6 +243,7 @@
     timers.push(setInterval(draw, 500), setInterval(rotate, 4500));
 
     const setStage = async n => {
+      held();
       stage = n;
       entered = performance.now();
       shown = Math.max(shown, marks[Math.min(n, 3)]);
@@ -283,6 +288,7 @@
       for (const text of claim.querySelectorAll(".claim-open-address")) text.textContent = url.origin;
       const address = claim.querySelector(".claim-address .claim-new");
       if (address) address.textContent = url.host;
+      held();
       settle();
       heading.textContent = claim.dataset.completeHeading;
       claim.dataset.state = "claimed";
@@ -307,6 +313,7 @@
             (result.committed !== undefined && typeof result.committed !== "boolean")) throw new Error();
         if (result.state === "stopping" || result.state === "aborted") {
           await hold();
+          held();
           settle();
           progress.querySelector(".claim-bar")?.remove();
           elapsed?.remove();
