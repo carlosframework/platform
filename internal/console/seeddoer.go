@@ -27,6 +27,10 @@ import (
 // A failed bucket read is returned as the error it is.
 func replicaDoer(rd replicaReader) dbdoor.Doer {
 	return func(ctx context.Context, tail string, h http.Header) (*http.Response, error) {
+		// rd is one resolved generation already, so the bound door's
+		// query (gen, at) has nothing left to choose: it is ignored, as
+		// the door's router would ignore it, and the listing names none.
+		tail, _, _ = strings.Cut(tail, "?")
 		rest, ok := strings.CutPrefix(tail, "/ltx/")
 		if !ok {
 			return doerResponse(http.StatusNotFound, nil), nil

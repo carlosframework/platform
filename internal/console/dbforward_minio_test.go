@@ -169,9 +169,9 @@ func TestDBForwardMinio(t *testing.T) {
 	deploy := store(consoleKey, consoleSecret, "dbf-deploy")
 	fx := newConsoleFixtureOn(t, true, strictStore{Store: deploy, t: t})
 	fx.srv.cfg.DBForward, fx.srv.cfg.Region, fx.srv.cfg.HibernateBucket = true, "ie", "dbf-data-ie"
-	fx.srv.dbReplica = func(_ context.Context, prefix string) (replicaReader, error) {
+	fx.srv.dbReplica = rootReplica(func(_ context.Context, prefix string) (replicaReader, error) {
 		return replica(consoleKey, consoleSecret, "dbf-data-ie", prefix), nil // the only data bucket this console has
-	}
+	})
 	if _, err := fx.st.CreateAppIn(OpsAccountID, "shop", "paul@keymail.dev", time.Now()); err != nil {
 		t.Fatal(err)
 	}

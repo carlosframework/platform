@@ -1,0 +1,9 @@
+package ops
+
+import lss3 "github.com/benbjohnson/litestream/s3"
+
+func reader(bucket, loc string) *lss3.ReplicaClient {
+	c := new(lss3.ReplicaClient)
+	c.Bucket, c.Path = bucket, loc
+	return c
+}

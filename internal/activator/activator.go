@@ -2609,7 +2609,7 @@ type wokenInstance struct {
 // fixed at entry construction, before the wake goroutine starts, so reading
 // them here without a.mu is safe by construction.
 func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, error) {
-	w, err := a.doWakeOnce(ctx, e)
+	w, err := a.doWakeRetryingTake(ctx, e)
 	var change *wakeModeChange
 	if !errors.As(err, &change) || w == nil {
 		return w, err

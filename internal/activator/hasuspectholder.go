@@ -30,6 +30,10 @@ type suspectHolderState struct {
 	hosts map[string]suspectHolder
 	paged map[string]time.Time
 	now   func() time.Time
+	// genPaged is when each host's refused generation take last paged
+	// (pageGenerationRefusal): at most once an hour per host, its own
+	// limit, apart from paged's per-instance one.
+	genPaged map[string]time.Time
 }
 
 func (s *suspectHolderState) clock() time.Time {
@@ -171,3 +175,43 @@ const suspectHolderSubject = "Instance %s is holding hosts it does not serve."
 const suspectHolderBody = "Instance %s has an expired lease. EC2 has not confirmed that this instance terminated. The leases for these hosts expired at least 10 minutes ago: %s. If the instance is in an Auto Scaling group, terminate it in that group. If it is a fixed box, check its access to S3 and its agent first. This page repeats every hour while takeover remains refused. (ha_suspect_holder)"
 const suspectHolderSameBoxSubject = "Box %s cannot recover hosts after a restart."
 const suspectHolderSameBoxBody = "This box could not prove that its earlier processes for these hosts have stopped: %s. Their leases expired at least 10 minutes ago. No other box may take them without proof. If this box is in an Auto Scaling group, terminate it in that group. If it is a fixed box, check the agent's startup sweep and cgroup delegation. This page repeats every hour while takeover remains refused. (ha_suspect_holder_same_box)"
+
+// generationRefusalEvery is how often one host's refused generation take
+// pages at most.
+const generationRefusalEvery = time.Hour
+
+// pageGenerationRefusal pages, at warning level through the suspect-holder
+// pager's sink (Page), that host's wake was refused because its
+// generation take could not be proved correct (reason: a
+// lease.StartRefusal reason, or lock_not_generations): at most once an
+// hour per host. Nil Page: nothing.
+func (b *ExecBackend) pageGenerationRefusal(host, reason string) {
+	if b.Page == nil {
+		return
+	}
+	s := &b.suspectHolders
+	now := s.clock()
+	s.mu.Lock()
+	for h, last := range s.genPaged {
+		if now.Sub(last) >= generationRefusalEvery {
+			delete(s.genPaged, h)
+		}
+	}
+	if _, already := s.genPaged[host]; already {
+		s.mu.Unlock()
+		return
+	}
+	if s.genPaged == nil {
+		s.genPaged = make(map[string]time.Time)
+	}
+	s.genPaged[host] = now
+	s.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := b.Page(ctx, alerting.LevelWarning, fmt.Sprintf(generationRefusedSubject, host), fmt.Sprintf(generationRefusedBody, host, reason)); err != nil {
+		log.Printf("ha_generation_refused host=%s page failed: %v", host, err)
+	}
+}
+
+const generationRefusedSubject = "Host %s cannot wake: its replica history was refused."
+const generationRefusedBody = "Host %s was refused at wake because its replica could not be carried into a new storage generation (reason: %s). No box serves it until an operator restores it by hand. Nothing was copied and head.json is unchanged. This page repeats every hour while its wakes are refused. (ha_generation_refused reason=%[2]s)"

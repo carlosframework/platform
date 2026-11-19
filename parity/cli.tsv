@@ -175,6 +175,9 @@ move offline start	customer	-	-	-	-	-
 move offline status	customer	-	-	-	-	-
 move resolve	customer	-	-	-	-	-
 move status	customer	-	-	-	-	-
+ops ha-generations list	box-local	-	-	-	-	-
+ops ha-generations point	box-local	-	-	-	-	-
+ops ha-generations verify	box-local	-	-	-	-	-
 ops hibernate-verify	box-local	-	-	-	-	-
 ops host resolve	operator	-	-	-	-	-
 ops litestream	box-local	-	-	-	-	-
@@ -269,6 +272,7 @@ system edge trust-status	box-local	-	-	-	-	-
 system exec-sandbox-allows-prev	box-local	-	-	-	-	-
 system files	box-local	-	-	-	-	-
 system floor-allows-prev	box-local	-	-	-	-	-
+system generations-allows-prev	box-local	-	-	-	-	-
 system geoip off	operator	-	-	-	-	-
 system geoip publish	operator	-	-	-	-	-
 system geoip status	operator	-	-	-	-	-

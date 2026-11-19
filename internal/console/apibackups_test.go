@@ -72,12 +72,13 @@ func TestAPIInstanceBackupsKeySets(t *testing.T) {
 	here := fx.srv.cfg.Region // dbTestHost's record is homed here
 	const untimed = "untimed.go.tito.io"
 	onDisk := fx.srv.dbReplica
-	fx.srv.dbReplica = func(ctx context.Context, prefix string) (replicaReader, error) {
+	fx.srv.dbReplica = rootReplica(func(ctx context.Context, prefix string) (replicaReader, error) {
 		if prefix == "instances/"+untimed {
 			return &untimedReplica{listedReplica{n: 2, at: time.Date(2026, 11, 11, 9, 0, 0, 0, time.UTC)}}, nil
 		}
-		return onDisk(ctx, prefix)
-	}
+		res, err := onDisk(ctx, prefix, "", time.Time{})
+		return res.Client, err
+	})
 	for _, rec := range []provision.Record{
 		{Host: untimed, Region: here},
 		{Host: "born-ha.go.tito.io", Region: here, HA: true},

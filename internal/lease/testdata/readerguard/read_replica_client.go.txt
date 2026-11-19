@@ -1,0 +1,14 @@
+package ops
+
+import (
+	"context"
+
+	l "github.com/carlosframework/platform/internal/lease"
+)
+
+var open = l.ReadReplicaClient
+
+func reader(ctx context.Context, bucket, loc string) error {
+	_, err := l.ReadReplicaClient(ctx, bucket, loc, "")
+	return err
+}

@@ -306,6 +306,7 @@ func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, 
 			return nil
 		},
 		LiftFence:    svc.LiftFence,
+		HasHead:      lease.HasHead,
 		SetStatus:    reg.SetStatus,
 		CarryRequest: carry,
 		OwnsRoute: func(host string) bool {
@@ -753,7 +754,14 @@ type moveCfg struct {
 	// safe. The cut deletes the warm cache, so it must first prove the own
 	// replica really carries the tail. Nil skips (tests without S3).
 	Checkpoint func(ctx context.Context, dbPath string) error
-	Now        func() time.Time
+	// HasHead answers whether a host's replica location has head.json, a
+	// storage-generations host (lease.HasHead, wired by armMovesPass). The
+	// legacy round, the offline stage round and the seal refuse such a
+	// host with lease.ErrGenerationsMove before they list, copy, tombstone
+	// or delete anything (spec 2026-11-12 region HA storage generations
+	// §6.3). Nil skips (tests without S3).
+	HasHead func(ctx context.Context, bucket, loc, region string) (bool, error)
+	Now     func() time.Time
 	// ReadyDelta is the readiness bar (#175): a preparing round whose
 	// lease.MirrorRound.DeltaBytes (bytes copied plus bytes deferred) is at
 	// most this promotes the move to ready. Zero means zero bytes moved: a
@@ -1517,6 +1525,17 @@ func legacyMoveRound(ctx context.Context, s release.Store, w *movesWorker, rec p
 	// written but never read back.
 	receipts := lease.Receipts{Bucket: cfg.OwnBucket, Key: activator.MoveReceiptsKey(rec.Host)}
 
+	// A storage-generations host is not moved in v1 (spec 2026-11-12 §6.3):
+	// refused before a round lists or copies anything and before the cut
+	// quiesces the host. Abort is not refused: it deletes only the staged
+	// copy and clears the move, the way out of a move refused here.
+	switch rec.Move.State {
+	case provision.MovePreparing, provision.MoveReady, provision.MoveCutting:
+		if err := cfg.refuseGenerationsMove(ctx, cfg.OwnBucket, srcPrefix, cfg.OwnBucketRegion); err != nil {
+			return err
+		}
+	}
+
 	switch rec.Move.State {
 	case provision.MovePreparing, provision.MoveReady:
 		m, err := mirror()
@@ -1659,6 +1678,24 @@ func legacyMoveRound(ctx context.Context, s release.Store, w *movesWorker, rec p
 		nudgeSerial(ctx, s)
 		log.Printf("moves: %s: cut complete — now homed in %s (route retires on the next reconcile pass)", rec.Host, rec.Move.To)
 		return nil
+	}
+	return nil
+}
+
+// refuseGenerationsMove is nil only when HasHead answers that loc has no
+// head.json (or HasHead is nil). A head.json refuses the step with an error
+// wrapping lease.ErrGenerationsMove; an answer HasHead could not give
+// refuses it with that error, never goes on.
+func (c moveCfg) refuseGenerationsMove(ctx context.Context, bucket, loc, region string) error {
+	if c.HasHead == nil {
+		return nil
+	}
+	has, err := c.HasHead(ctx, bucket, loc, region)
+	if err != nil {
+		return err
+	}
+	if has {
+		return fmt.Errorf("%s/%s: %w", bucket, loc, lease.ErrGenerationsMove)
 	}
 	return nil
 }

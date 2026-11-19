@@ -104,7 +104,11 @@ class PoolReadinessTests(unittest.TestCase):
                  "marker_unclean": ("not_ready", "marker_unclean"),
                  "held": ("unknown", "awake"),
                  "expired": ("not_ready", "lock_expired_unreleased"),
-                 "no_iid": ("not_ready", "lock_old_format")}
+                 "no_iid": ("not_ready", "lock_old_format"),
+                 # Storage generations: the same classes in the new formats.
+                 "marker_clean_gen": ("ready", None),
+                 "marker_unclean_gen": ("not_ready", "marker_unclean"),
+                 "held_gen": ("unknown", "awake")}
         self.assertEqual(set(cases), set(FIXTURE["locks"]))
         for name, (verdict, code) in cases.items():
             with self.subTest(name=name):
@@ -120,6 +124,17 @@ class PoolReadinessTests(unittest.TestCase):
                     self.assertIsNone(rows[0]["lock"]["expires_at"])
                 if code:
                     self.assertIn(code, self.codes(rows[0]))
+
+    def test_malformed_generations_fields_are_invalid(self):
+        clean, gen, held = (FIXTURE["locks"][n] for n in ("marker_clean", "marker_clean_gen", "held_gen"))
+        for lock in (dict(gen, carlos_release=clean["carlos_release"]),  # both records
+                     dict(gen, carlos_release_g=None),
+                     dict(held, carlos_release_g=None),
+                     dict(held, carlos_generation=""),
+                     dict(held, carlos_generation=None),
+                     dict(held, carlos_generation=9)):
+            with self.subTest(lock=lock):
+                self.assertEqual(readiness.classify_lock(json.dumps(lock).encode(), NOW)["state"], "lock_invalid")
 
     def test_never_woken_is_not_ready(self):
         self.fake.host(lock="absent", replica=False)

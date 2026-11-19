@@ -32,6 +32,32 @@ import (
 //     finalization has given each one a confirmation and a fault-free wake
 //     (finalTakeovers). With no live box, I5 does not apply to that host.
 //
+// Storage generations restate I1's write half and add five invariants for
+// a host in generations mode (generations_test.go; spec 2026-11-12 §2,
+// §4, §5.3, §7, §8). Every take there starts its own generation, so a
+// late write of an earlier holder is no longer a second writer of the
+// successor's history: it lands in the earlier holder's generation. With
+// the switch at `fast`, a generations lock is taken before its expiry on
+// a termination or emptiness proof, and I1's state half (one running
+// unit) is what keeps that take honest: a pre-expiry take without the
+// proof runs beside a live owner. For a lock that is not a generations
+// lock every statement above is unchanged (an expired lease of another
+// box is never taken on expiry alone, nor a terminated owner's before its
+// expiry: a late write there is I1's).
+//   - G1, own prefix: every replica write into a generation comes from
+//     the process whose take created it.
+//   - I1g: no late write ever lands in the generation head.json names
+//     while the lock's holder replicates into it (nor, for the files
+//     manifest, once the holder serves: its fence came first), and no
+//     restore reads two generations or a retired one.
+//   - G2, one authority: while a holder that switched holds the lock,
+//     head.json names the generation it replicates into.
+//   - I2g, the bound: a switch never starts its generation below the TXID
+//     a clean release recorded (min_txid carries it across the releases
+//     of takes that never switched).
+//   - R8, retirement: no pass deletes a generation head.json names or a
+//     take builds or serves.
+//
 // MODEL is the model's own consistency: a lock that does not decode.
 
 // fail records a violation of invariant inv, once per invariant id.
@@ -77,6 +103,21 @@ func (w *world) check() {
 			w.fail("I1", "%s runs %d units at once: %s (lock %s)", h, len(where), strings.Join(where, ", "), w.lockString(h))
 		}
 	}
+	w.checkGenHeads()
+}
+
+// checkGenHeads is G2: a holder that switched, while it holds the lock,
+// replicates into the generation head.json names.
+func (w *world) checkGenHeads() {
+	for _, h := range w.hosts {
+		b, e := w.lockHolder(h)
+		if e == nil || !e.Switched || e.ReplGen == "" {
+			continue
+		}
+		if p := w.s3[h]; p.Head == nil && e.ReplGen != rootGen || p.Head != nil && p.Head.Gen != e.ReplGen {
+			w.fail("G2", "%s: box%d holds the lock and serves from %s, but %s (lock %s)", h, b.ID, e.ReplGen, w.headString(h), w.lockString(h))
+		}
+	}
 }
 
 // checkHolder is I1's write half: what is about to be written to h's
@@ -97,6 +138,14 @@ func (w *world) checkServe(b *box, h string) {
 		w.fail("A1", "tenant served before group admission")
 	}
 	l, p := b.Local[h], w.s3[h]
+	if e := b.Entries[h]; e != nil && e.GenName != "" {
+		txid, ver, _ := w.genState(h, e.ReplGen)
+		if l.TXID != txid || l.Ver != ver || l.Files != p.Files {
+			w.fail("I2", "box%d serves %s from txid %d (content %d, files %+v), but %s holds txid %d (content %d) and the manifest %+v (lock %s)",
+				b.ID, h, l.TXID, l.Ver, l.Files, e.ReplGen, txid, ver, p.Files, w.lockString(h))
+		}
+		return
+	}
 	if l.TXID != p.MaxTXID || l.Ver != p.HeadVer || l.Files != p.Files {
 		w.fail("I2", "box%d serves %s from txid %d (content %d, files %+v), but S3 holds txid %d (content %d, files %+v) (lock %s)",
 			b.ID, h, l.TXID, l.Ver, l.Files, p.MaxTXID, p.HeadVer, p.Files, w.lockString(h))

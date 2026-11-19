@@ -158,6 +158,14 @@ var text = map[string]string{
 	"help_group":             "Attended maintenance of one member of a region's Auto Scaling group: roll it to a new release, replace it, or remove it, one transaction at a time. Run it from the deployment's operator account.",
 	"help_probe":             "The Standby observation probe: park an unchanged member and return it to record that the group has no return hook.",
 	"docs_cli_system_group":  "#### carlos system group: maintain one group member\n\nAttended maintenance of one member of a region's Auto Scaling group. It replaces\n`scripts/region-group-roll.py`. Run it from the deployment's operator account on\nthe operator machine named in the card. Never run it as root or on a box. It\nneeds the AWS profile named in the group config and the Session Manager plugin\non PATH. Every command takes flags only. `--config` names the group config file.\n\n```sh\ncarlos system group plan --config ie.json --member i-0abc --to-sha256 <sha>\ncarlos system group roll --config ie.json --member i-0abc --to-sha256 <sha>\ncarlos system group replace --config ie.json --member i-0abc\ncarlos system group remove --config ie.json --member i-0abc\ncarlos system group resume --config ie.json --transaction <id>\ncarlos system group status --config ie.json --transaction <id>\ncarlos system group cancel-drain --config ie.json --member i-0abc --transaction <id>\ncarlos system group probe start --config ie.json --member i-0abc\n```\n\nOne transaction runs per group at a time. A replace or remove drains the member\nfirst, so its hosts move to other members before the member stops. If a step\ncannot be proved, the command stops and keeps the transaction for `resume`. It\nnever guesses. `plan` changes nothing. `status` reads the saved transaction\nwithout contacting AWS.",
+
+	// The enforced generations floor (Task 13, 2026-11-17). Copy approved by
+	// delegated Luna pass, 2026-11-19.
+	"floor_generations":              "The generations floor is not met. If the group changed before this check, the transaction stays open: review any replacement already in service before continuing.",
+	"floor_generations_box":          "Box {box} does not publish replica-generations-1",
+	"floor_generations_version":      "The roll's release {release} is below generations_floor",
+	"floor_generations_template":     "The pinned launch template boots release {release}, below generations_floor",
+	"floor_generations_template_sha": "The pinned launch template boots artifact {sha}, release {release}, below generations_floor",
 }
 
 var placeholder = regexp.MustCompile(`\{([a-z_]+)\}`)

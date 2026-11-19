@@ -20,13 +20,13 @@ import (
 
 	"github.com/aws/smithy-go"
 	lsfile "github.com/benbjohnson/litestream/file"
-	lss3 "github.com/benbjohnson/litestream/s3"
 	"github.com/superfly/ltx"
 
 	"github.com/carlosframework/platform/internal/dbdoor"
 	"github.com/carlosframework/platform/internal/dbdoor/dbdoortest"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/replicagen"
 	"github.com/carlosframework/platform/internal/svcrole"
 )
 
@@ -154,10 +154,10 @@ func dbFixture(t *testing.T) *dbFx {
 	fx.srv.cfg.HibernateBucket = "data-test"
 	fx.srv.cfg.HibernatePrefix = "instances"
 	opens := new(atomic.Int32)
-	fx.srv.dbReplica = func(_ context.Context, prefix string) (replicaReader, error) {
+	fx.srv.dbReplica = rootReplica(func(_ context.Context, prefix string) (replicaReader, error) {
 		opens.Add(1)
 		return lsfile.NewReplicaClient(filepath.Join(root, prefix)), nil
-	}
+	})
 	putDBRecord(t, fx, provision.Record{Host: dbTestHost})
 	return &dbFx{consoleFixture: fx, member: member, root: root, opens: opens}
 }
@@ -450,9 +450,9 @@ func TestAPIDBWithoutADataBucketIs503(t *testing.T) {
 // bucket name, never reaches the caller.
 func TestAPIDBAccessDeniedIsTheResidencyRefusal(t *testing.T) {
 	fx := dbFixture(t)
-	fx.srv.dbReplica = func(context.Context, string) (replicaReader, error) {
+	fx.srv.dbReplica = rootReplica(func(context.Context, string) (replicaReader, error) {
 		return deniedReplica{}, nil
-	}
+	})
 	for _, p := range []string{
 		dbdoor.ListPath("bab", "titogo", dbTestHost, 0),
 		dbdoor.GetPath("bab", "titogo", dbTestHost, 0, 1, 1),
@@ -496,31 +496,151 @@ func TestAPIDBGetIsAudited(t *testing.T) {
 	t.Fatalf("no db-read audit row naming %s and txid %d: %+v", dbTestHost, f.MaxTXID, evs)
 }
 
+// cachedClient is s's production reader for prefix, unbound: the client
+// the resolution binds.
+func cachedClient(s *Server, ctx context.Context, prefix string) (replicaReader, error) {
+	r, err := s.cachedReadReplica(ctx, prefix, "", time.Time{})
+	if err != nil {
+		return nil, err
+	}
+	return r.Client, nil
+}
+
 // One replica client per prefix: a restore's dozens of requests share one
 // transport rather than paying a handshake each. And the production reader
-// carries the configured bucket and the resolved prefix, nothing a request
-// supplied.
+// is the resolver's (no head.json: the root) on the configured bucket at
+// the resolved prefix, nothing a request supplied.
 func TestCachedReadReplicaIsOnePerPrefix(t *testing.T) {
-	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
 	s := &Server{}
-	s.cfg.HibernateBucket = "data-ie"
-	s.cfg.HibernateRegion = "eu-west-1"
+	b := useFakeDataBucket(t, s, ltxKey("instances/a.example.com", 0))
 	ctx := context.Background()
-	a1, err := s.cachedReadReplica(ctx, "instances/a.example.com")
+	a1, err := cachedClient(s, ctx, "instances/a.example.com")
 	if err != nil {
 		t.Fatal(err)
 	}
-	a2, _ := s.cachedReadReplica(ctx, "instances/a.example.com")
-	b, _ := s.cachedReadReplica(ctx, "instances/b.example.com")
+	a2, _ := cachedClient(s, ctx, "instances/a.example.com")
+	bc, _ := cachedClient(s, ctx, "instances/b.example.com")
 	if a1 != a2 {
 		t.Error("the same prefix built two clients")
 	}
-	if a1 == b {
+	if a1 == bc {
 		t.Error("two prefixes shared one client")
 	}
-	c, ok := a1.(*lss3.ReplicaClient)
-	if !ok || c.Bucket != "data-ie" || c.Path != "instances/a.example.com" || c.Region != "eu-west-1" {
-		t.Fatalf("client = %#v, want the configured bucket, region and the resolved prefix", a1)
+	if found, err := anyLTXFile(ctx, a1, 0); err != nil || !found {
+		t.Fatalf("a's client lists %v, %v; want a's level-0 file", found, err)
+	}
+	if found, err := anyLTXFile(ctx, bc, 0); err != nil || found {
+		t.Fatalf("b's client lists %v, %v; want nothing", found, err)
+	}
+	if got := b.listed(); len(got) != 2 || got[0] != "instances/a.example.com/0000/" || got[1] != "instances/b.example.com/0000/" {
+		t.Fatalf("listed %q, want each prefix's own level 0", got)
+	}
+}
+
+// Task 6 R1 finding 3: a miss resolves outside the cache's lock. While one
+// prefix's head.json read is stalled, a cached prefix answers at once, an
+// uncached one resolves, a second miss on the stalled prefix shares its one
+// read and gives up with its own ctx, and the stalled read, released, is
+// cached for everyone: a read bound to its generation reads no head.
+func TestCachedReadReplicaStalledMissBlocksNoOtherPrefix(t *testing.T) {
+	s := &Server{}
+	data := &fakeDataBucket{keys: []string{ltxKey("instances/slow.example.com", 0)}}
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	var mu sync.Mutex
+	slowHeads := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/instances/slow.example.com/head.json") {
+			mu.Lock()
+			slowHeads++
+			mu.Unlock()
+			once.Do(func() { close(entered) })
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		data.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("CARLOS_S3_ENDPOINT", srv.URL)
+	t.Setenv("AWS_ACCESS_KEY_ID", "test-key")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
+	t.Setenv("AWS_SESSION_TOKEN", "")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	s.cfg.HibernateBucket = "data-test"
+	s.cfg.HibernateRegion = "us-east-1"
+	ctx := context.Background()
+
+	cached, err := cachedClient(s, ctx, "instances/a.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	type answer struct {
+		rd  replicaReader
+		err error
+	}
+	slow := make(chan answer, 1)
+	go func() {
+		rd, err := cachedClient(s, ctx, "instances/slow.example.com")
+		slow <- answer{rd, err}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the slow prefix never read head.json")
+	}
+
+	within := func(name string, f func()) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() { f(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s waited on the stalled resolution", name)
+		}
+	}
+	within("a cached prefix", func() {
+		if rd, err := cachedClient(s, ctx, "instances/a.example.com"); err != nil || rd != cached {
+			t.Errorf("cached prefix = %v, %v; want the cached client", rd, err)
+		}
+	})
+	within("an uncached prefix", func() {
+		if _, err := cachedClient(s, ctx, "instances/b.example.com"); err != nil {
+			t.Errorf("uncached prefix: %v", err)
+		}
+	})
+	within("a second miss with its own deadline", func() {
+		wctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		defer cancel()
+		if _, err := cachedClient(s, wctx, "instances/slow.example.com"); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("a waiter past its deadline = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	close(release)
+	var got answer
+	select {
+	case got = <-slow:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the released resolution never answered")
+	}
+	if got.err != nil {
+		t.Fatal(got.err)
+	}
+	if found, err := anyLTXFile(ctx, got.rd, 0); err != nil || !found {
+		t.Fatalf("the slow prefix's client lists %v, %v", found, err)
+	}
+	// Bound to the generation it resolved, the next read reads no head.
+	if r, err := s.cachedReadReplica(ctx, "instances/slow.example.com", replicagen.Root, time.Time{}); err != nil || r.Client != got.rd {
+		t.Fatalf("after the release: %v, %v; want the one cached client", r.Client, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if slowHeads != 1 {
+		t.Fatalf("%d head.json reads of the slow prefix, want one shared by every miss", slowHeads)
 	}
 }
 
@@ -649,10 +769,10 @@ func (zeros) Read(p []byte) (int, error) { clear(p); return len(p), nil }
 
 func (fx *dbFx) stall(endless bool) *stallReplica {
 	sr := &stallReplica{endless: endless, opened: make(chan struct{}, 16)}
-	fx.srv.dbReplica = func(_ context.Context, prefix string) (replicaReader, error) {
+	fx.srv.dbReplica = rootReplica(func(_ context.Context, prefix string) (replicaReader, error) {
 		sr.replicaReader = lsfile.NewReplicaClient(filepath.Join(fx.root, prefix))
 		return sr, nil
-	}
+	})
 	return sr
 }
 

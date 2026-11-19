@@ -34,7 +34,7 @@ func (h *Held) BindGeneration(prefix string, check func(context.Context) error) 
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.busy || h.spent || h.generationPrefix != "" {
+	if h.busy || h.spent || h.generationPrefix != "" || h.take != nil {
 		return ErrGenerationBinding
 	}
 	client := h.replicaClient
@@ -68,7 +68,7 @@ func (h *Held) BindRoot(check func(context.Context) error) error {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.busy || h.spent || h.generationPrefix != "" {
+	if h.busy || h.spent || h.generationPrefix != "" || h.take != nil {
 		return ErrGenerationBinding
 	}
 	client := h.replicaClient
@@ -87,9 +87,16 @@ func (h *Held) BindRoot(check func(context.Context) error) error {
 	return nil
 }
 
+// generationClient confines a replica client to one generation and checks
+// its authority before every request. A claim binding (BindGeneration,
+// BindRoot) refuses retention and bounds each request; a take's writer
+// (writer, newGenerationWriter in gentake.go) lets retention delete inside
+// its generation and leaves request time to Litestream, as the unconfined
+// writer always has.
 type generationClient struct {
 	client litestream.ReplicaClient
 	check  func(context.Context) error
+	writer bool
 }
 
 func (c *generationClient) Type() string             { return c.client.Type() }
@@ -110,7 +117,12 @@ func (c *generationClient) bounded(ctx context.Context) (context.Context, contex
 	if ctx == nil {
 		return nil, nil, ErrGenerationBinding
 	}
-	ctx, cancel := context.WithTimeout(ctx, generationRequestLimit)
+	var cancel context.CancelFunc
+	if c.writer {
+		ctx, cancel = context.WithCancel(ctx)
+	} else {
+		ctx, cancel = context.WithTimeout(ctx, generationRequestLimit)
+	}
 	if err := c.check(ctx); err != nil {
 		cancel()
 		return nil, nil, err
@@ -178,8 +190,18 @@ func (c *generationClient) DeleteLTXFiles(ctx context.Context, files []*ltx.File
 			return ErrGenerationBinding
 		}
 	}
-	// FileInfo has no VersionID. Only the park engine may retire exact versions.
-	return ErrGenerationRetention
+	if !c.writer {
+		// FileInfo has no VersionID. Only the park engine may retire exact versions.
+		return ErrGenerationRetention
+	}
+	// A take's writer: the inner client's Path is the generation's, so
+	// every key retention deletes is inside it (§5.1).
+	ctx, cancel, err := c.bounded(ctx)
+	if err != nil {
+		return err
+	}
+	defer cancel()
+	return c.client.DeleteLTXFiles(ctx, files)
 }
 func (c *generationClient) DeleteAll(context.Context) error {
 	return fmt.Errorf("%w: DeleteAll refused", ErrGenerationBinding)

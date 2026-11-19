@@ -284,9 +284,19 @@ func TestHALostLeaseRecoversOnlyAfterFreshAcquireRestart(t *testing.T) {
 }
 
 func TestHALostLeaseRecoversOnlyAfterFreshAcquireForeignLease(t *testing.T) {
+	lostForeignLease(t, func(t *testing.T, expires time.Time) []byte { return leaseBody(t, heldByB, expires) })
+}
+
+// Storage generations: a foreign holder's generations lock (carlos_generation)
+// is foreign exactly as its ordinary lock is.
+func TestHALostLeaseRecoversOnlyAfterFreshAcquireForeignGenerationsLease(t *testing.T) {
+	lostForeignLease(t, func(t *testing.T, expires time.Time) []byte { return formatHeld(t, true, heldByB, expires) })
+}
+
+func lostForeignLease(t *testing.T, foreign func(t *testing.T, expires time.Time) []byte) {
 	s, e, r := lostTestEntry(t)
 	finishLostTestEntry(t, s, e, r)
-	putLockFor(t, s.b, s.rt, leaseBody(t, heldByB, time.Now().Add(-time.Minute)))
+	putLockFor(t, s.b, s.rt, foreign(t, time.Now().Add(-time.Minute)))
 	clk := &fakeClock{t: time.Now()}
 	s.a.now = clk.now
 	before := len(lockWriteLogOf(s))
@@ -305,7 +315,7 @@ func TestHALostLeaseRecoversOnlyAfterFreshAcquireForeignLease(t *testing.T) {
 	}
 	// A live foreign holder permits forwarding, without opening local service.
 	clk.advance(11 * time.Second)
-	putLockFor(t, s.b, s.rt, leaseBody(t, heldByB, time.Now().Add(time.Minute)))
+	putLockFor(t, s.b, s.rt, foreign(t, time.Now().Add(time.Minute)))
 	s.a.retryHALostHost(s.rt)
 	s.a.haLoss.joined.Wait()
 	assertLossLatched(t, s)
@@ -314,7 +324,7 @@ func TestHALostLeaseRecoversOnlyAfterFreshAcquireForeignLease(t *testing.T) {
 	}
 	assertLostResponse(t, s)
 	clk.advance(11 * time.Second)
-	putLockFor(t, s.b, s.rt, leaseBody(t, heldByB, time.Now().Add(-time.Minute)))
+	putLockFor(t, s.b, s.rt, foreign(t, time.Now().Add(-time.Minute)))
 	s.a.retryHALostHost(s.rt)
 	s.a.haLoss.joined.Wait()
 	if d, ok := s.a.ForwardTargetFromMemory(s.rt, nil); !ok || !d.Unavailable {
@@ -434,7 +444,7 @@ func TestHALostLeaseRecoveryAcquireBudget(t *testing.T) {
 	finishLostTestEntry(t, s, e, r)
 	old := acquireHALease
 	called := false
-	acquireHALease = func(ctx context.Context, bucket, prefix, region string, base hafresh.Marker, p hafresh.Proofs) (*lease.Held, error) {
+	acquireHALease = func(ctx context.Context, bucket, prefix, region string, base hafresh.Marker, p hafresh.Proofs, opts lease.AcquireOptions) (*lease.Held, error) {
 		called = true
 		deadline, ok := ctx.Deadline()
 		if !ok || time.Until(deadline) > 2*time.Second {
@@ -500,7 +510,7 @@ func TestHALostRecoveryShutdownDoesNotWaitForWake(t *testing.T) {
 	finishLostTestEntry(t, s, e, r)
 	entered, unblock := make(chan struct{}), make(chan struct{})
 	old := acquireHALease
-	acquireHALease = func(ctx context.Context, bucket, prefix, region string, base hafresh.Marker, p hafresh.Proofs) (*lease.Held, error) {
+	acquireHALease = func(ctx context.Context, bucket, prefix, region string, base hafresh.Marker, p hafresh.Proofs, opts lease.AcquireOptions) (*lease.Held, error) {
 		close(entered)
 		<-unblock
 		return nil, context.Canceled

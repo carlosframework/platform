@@ -576,4 +576,56 @@ for name in TestHeldHandoverTwoBoxMinio TestHeldHandoverLostLeaseMinio; do
 	fi
 done
 
+# The storage generations take (spec 2026-11-12 §4, §8; plan Task 11):
+# CopyObject by version id with If-None-Match: * on the destination,
+# head.json's If-Match 412 on a stale ETag, a held late write landing in
+# the earlier holder's generation, retirement judging every age by the
+# store's Date with the box's clock two days ahead (Task 11c), and, as a
+# provider contract only, the store's refusal of a request signed more
+# than 15 minutes off. The
+# take copies exact object versions, so it needs a versioned bucket of its
+# own; the user may read versions (the copies) and delete versions (the
+# test's cleanup). Same rule as above: the test skips without
+# CARLOS_MINIO_TEST, so the parent's and every subtest's PASS line must
+# appear.
+"$mc" --quiet mb local/gen-take
+"$mc" --quiet version enable local/gen-take
+cat >"$rundir/gen-take.json" <<'EOF'
+{"Version": "2012-10-17", "Statement": [
+  {"Effect": "Allow", "Action": ["s3:ListBucket", "s3:ListBucketVersions"], "Resource": ["arn:aws:s3:::gen-take"]},
+  {"Effect": "Allow", "Action": ["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion"], "Resource": ["arn:aws:s3:::gen-take/*"]}
+]}
+EOF
+"$mc" --quiet admin policy create local gen-take "$rundir/gen-take.json"
+"$mc" --quiet admin user add local gentake gentakesecret1
+"$mc" --quiet admin policy attach local gen-take --user gentake
+
+out6=$rundir/test-gentake.log
+set +e
+CARLOS_MINIO_TEST=1 \
+	MINIO_ENDPOINT="http://127.0.0.1:$port" \
+	MINIO_GEN_BUCKET=gen-take \
+	MINIO_GEN_KEY=gentake \
+	MINIO_GEN_SECRET=gentakesecret1 \
+	go test ./internal/lease/ -run '^TestGenerationTakeMinio$' -count=1 -v >"$out6" 2>&1
+test_status=$?
+set -e
+cat "$out6"
+if [ "$test_status" -ne 0 ]; then
+	exit "$test_status"
+fi
+if ! grep -q '^--- PASS: TestGenerationTakeMinio (' "$out6"; then
+	echo >&2
+	echo "the generation take test did not PASS: it was skipped, filtered out, or renamed." >&2
+	echo "It skips unless CARLOS_MINIO_TEST=1. Check the env block above and that" >&2
+	echo "TestGenerationTakeMinio still exists in internal/lease." >&2
+	exit 1
+fi
+for sub in take switch-412 copy-version store-time skew; do
+	if ! grep -q "^    --- PASS: TestGenerationTakeMinio/$sub (" "$out6"; then
+		echo "the generation take subtest $sub did not PASS: skipped, filtered out, or renamed" >&2
+		exit 1
+	fi
+done
+
 echo "minio contract: PASS"

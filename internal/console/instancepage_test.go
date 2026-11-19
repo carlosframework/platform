@@ -303,12 +303,12 @@ func backupsPageFixtureWith(t *testing.T, o consoleFixtureOptions, replicas map[
 	c := signInPaul(t, fx)
 	fx.srv.cfg.HibernateBucket = "data-test"
 	fx.srv.cfg.HibernatePrefix = "instances"
-	fx.srv.dbReplica = func(_ context.Context, prefix string) (replicaReader, error) {
+	fx.srv.dbReplica = rootReplica(func(_ context.Context, prefix string) (replicaReader, error) {
 		if rd, ok := replicas[prefix]; ok {
 			return rd, nil
 		}
 		return nil, errors.New("no such replica")
-	}
+	})
 	return fx, c
 }
 
@@ -536,7 +536,7 @@ func TestBackupsSectionTimes(t *testing.T) {
 func TestInstancePageBackupsKnownGaps(t *testing.T) {
 	no := false
 	fx, c := backupsPageFixture(t, nil)
-	fx.srv.dbReplica = func(_ context.Context, prefix string) (replicaReader, error) {
+	fx.srv.dbReplica = rootReplica(func(_ context.Context, prefix string) (replicaReader, error) {
 		switch prefix {
 		case "instances/empty.carlosapp.dev":
 			return emptyReplica{}, nil
@@ -544,7 +544,7 @@ func TestInstancePageBackupsKnownGaps(t *testing.T) {
 			return backupsFailReplica{err: context.DeadlineExceeded}, nil
 		}
 		return backupsFailReplica{err: errors.New("listing failed")}, nil
-	}
+	})
 	for _, rec := range []provision.Record{
 		{Host: "awake.carlosapp.dev", Hibernate: &no},
 		{Host: "addr.carlosapp.dev", Addr: "127.0.0.1:9000"},

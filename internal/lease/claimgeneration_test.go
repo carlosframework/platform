@@ -13,6 +13,8 @@ import (
 	"github.com/benbjohnson/litestream"
 	lss3 "github.com/benbjohnson/litestream/s3"
 	"github.com/superfly/ltx"
+
+	"github.com/carlosframework/platform/internal/replicagen"
 )
 
 type generationFake struct {
@@ -247,5 +249,89 @@ func TestBindRootChecksEveryRequest(t *testing.T) {
 	}
 	if err := (&Held{leaser: leaser}).BindRoot(nil); err != ErrGenerationBinding {
 		t.Fatalf("nil check=%v", err)
+	}
+}
+
+// §5.1: a take's writer is built only over Litestream's S3 client at
+// exactly replicagen.ClientPath(loc, gen) in the lease's bucket. Any other
+// client (the root, another generation, the slash-terminated prefix,
+// another bucket or location, a non-S3 client) is refused.
+func TestGenerationWriterRefusesForeignPath(t *testing.T) {
+	const loc = "instances/w.example.com"
+	gen := replicagen.Name(7)
+	healthy := func() error { return nil }
+	at := func(bucket, path string) *lss3.ReplicaClient {
+		c := lss3.NewReplicaClient()
+		c.Bucket, c.Path = bucket, path
+		return c
+	}
+	w, err := newGenerationWriter(at("data", replicagen.ClientPath(loc, gen)), "data", loc, gen, healthy)
+	if err != nil || !w.writer {
+		t.Fatalf("the generation's own client: %v", err)
+	}
+	for name, c := range map[string]litestream.ReplicaClient{
+		"the root":                    at("data", loc),
+		"another generation":          at("data", replicagen.ClientPath(loc, replicagen.Name(6))),
+		"the slash-terminated prefix": at("data", replicagen.Prefix(loc, gen)),
+		"another bucket":              at("other", replicagen.ClientPath(loc, gen)),
+		"another location":            at("data", replicagen.ClientPath("instances/x.example.com", gen)),
+		"not the S3 client":           &generationFake{},
+	} {
+		if _, err := newGenerationWriter(c, "data", loc, gen, healthy); !errors.Is(err, ErrGenerationBinding) {
+			t.Errorf("%s: %v, want refused", name, err)
+		}
+	}
+	for name, g := range map[string]string{"the root generation": replicagen.Root, "a claim name": "g-x", "empty": ""} {
+		if _, err := newGenerationWriter(at("data", replicagen.ClientPath(loc, g)), "data", loc, g, healthy); !errors.Is(err, ErrGenerationBinding) {
+			t.Errorf("%s: %v, want refused", name, err)
+		}
+	}
+	if _, err := newGenerationWriter(at("data", replicagen.ClientPath(loc, gen)), "data", loc, gen, nil); !errors.Is(err, ErrGenerationBinding) {
+		t.Errorf("no health check: %v, want refused", err)
+	}
+}
+
+// §5.1: the writer forwards retention's deletes (a claim binding refuses
+// them), still refuses DeleteAll, and checks the lease before every
+// request: once it fails, nothing reaches the inner client.
+func TestGenerationWriterChecksEveryRequestAndKeepsRetention(t *testing.T) {
+	f := &generationFake{}
+	var health error
+	c := &generationClient{client: f, check: func(context.Context) error { return health }, writer: true}
+	files := []*ltx.FileInfo{{Level: 0, MinTXID: 1, MaxTXID: 1}, {Level: 1, MinTXID: 1, MaxTXID: 2}}
+	if err := c.DeleteLTXFiles(t.Context(), files); err != nil || f.calls != 1 {
+		t.Fatalf("retention delete: %v (calls %d)", err, f.calls)
+	}
+	if err := c.DeleteLTXFiles(t.Context(), []*ltx.FileInfo{{Level: 0, MinTXID: 2, MaxTXID: 1}}); !errors.Is(err, ErrGenerationBinding) {
+		t.Fatalf("a delete of bad coordinates: %v", err)
+	}
+	if err := c.DeleteAll(t.Context()); !errors.Is(err, ErrGenerationBinding) {
+		t.Fatalf("DeleteAll: %v", err)
+	}
+	if _, err := c.WriteLTXFile(t.Context(), 0, 3, 3, bytes.NewReader(nil)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.ctx.Deadline(); ok {
+		t.Fatal("the writer bounded a request: Litestream's own uploads have no deadline")
+	}
+	calls := f.calls
+	health = errors.New("lease lost")
+	if _, err := c.WriteLTXFile(t.Context(), 0, 4, 4, bytes.NewReader(nil)); !errors.Is(err, health) {
+		t.Errorf("write: %v", err)
+	}
+	if _, err := c.LTXFiles(t.Context(), 0, 0, false); !errors.Is(err, health) {
+		t.Errorf("list: %v", err)
+	}
+	if _, err := c.OpenLTXFile(t.Context(), 0, 1, 1, 0, 0); !errors.Is(err, health) {
+		t.Errorf("open: %v", err)
+	}
+	if err := c.DeleteLTXFiles(t.Context(), files); !errors.Is(err, health) {
+		t.Errorf("delete: %v", err)
+	}
+	if err := c.Init(t.Context()); !errors.Is(err, health) {
+		t.Errorf("init: %v", err)
+	}
+	if f.calls != calls {
+		t.Fatalf("%d requests reached the client after the lease was lost", f.calls-calls)
 	}
 }

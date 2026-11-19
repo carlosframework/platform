@@ -172,6 +172,40 @@ func hap2Refusal(t *testing.T, tr *hap2Transport, status int, out string, wantSt
 	}
 }
 
+// importBeginRail checks the data reads of a refused import begin. The
+// create door retains main's leftover rail before dispatch to import; the
+// regional refusal adds no reads of its own. Each prefix's replica is
+// resolved first: one head.json read (absent here: the root layout), then
+// its levels; then one bounded listing of instances/<host>/g- for an
+// abandoned generation.
+func importBeginRail(t *testing.T, tr *hap2Transport) {
+	t.Helper()
+	var got, want []string
+	for _, a := range tr.all() {
+		if a.bucket != "data-test" {
+			continue
+		}
+		if a.method == http.MethodGet && strings.HasSuffix(a.key, "/head.json") {
+			got = append(got, "head "+a.key)
+			continue
+		}
+		if a.method != http.MethodGet || a.query.Get("list-type") != "2" {
+			t.Errorf("import begin data request: %+v", a)
+		}
+		got = append(got, a.query.Get("prefix"))
+	}
+	for _, prefix := range []string{"instances/", "moves/"} {
+		want = append(want, "head "+prefix+importHost+"/head.json")
+		for level := 0; level < 10; level++ {
+			want = append(want, fmt.Sprintf("%s%s/%04x/", prefix, importHost, level))
+		}
+	}
+	want = append(want, "instances/"+importHost+"/g-")
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("import begin retained rail = %v, want %v", got, want)
+	}
+}
+
 func TestHAP2ProductionDoors(t *testing.T) {
 	t.Run("ingress", func(t *testing.T) {
 		w := newRegionalWorld(t, "hap2-ingress")
@@ -428,26 +462,7 @@ func TestHAP2ProductionDoors(t *testing.T) {
 			raw, _ := json.Marshal(out)
 			hap2Refusal(t, tr, code, string(raw), 409, haImportC2)
 			if door == "begin" {
-				// The create door retains main's leftover rail before dispatch
-				// to import. The regional refusal adds no reads of its own.
-				var got, want []string
-				for _, a := range tr.all() {
-					if a.bucket != "data-test" {
-						continue
-					}
-					if a.method != http.MethodGet || a.query.Get("list-type") != "2" {
-						t.Errorf("import begin data request: %+v", a)
-					}
-					got = append(got, a.query.Get("prefix"))
-				}
-				for _, prefix := range []string{"instances/", "moves/"} {
-					for level := 0; level < 10; level++ {
-						want = append(want, fmt.Sprintf("%s%s/%04x/", prefix, importHost, level))
-					}
-				}
-				if !reflect.DeepEqual(got, want) {
-					t.Errorf("import begin retained rail = %v, want %v", got, want)
-				}
+				importBeginRail(t, tr)
 			} else {
 				tr.noData(t)
 			}
@@ -472,7 +487,7 @@ func TestHAP2ProductionDoors(t *testing.T) {
 			t.Errorf("rootfs exclusion = %+v", rec)
 		}
 		for _, a := range tr.all() {
-			if a.bucket == "data-test" && a.query.Get("max-keys") == "1" {
+			if a.bucket == "data-test" && a.query.Get("max-keys") == "1" && a.query.Get("prefix") == "instances/"+rootfsShopHost+"/" {
 				t.Error("rootfs entered HA prefix proof")
 			}
 		}
@@ -594,7 +609,7 @@ func TestHAP2RequestBudget(t *testing.T) {
 					}
 				}
 			}
-			var got []string
+			var got, heads []string
 			existence, dataGets, writes, beforeProof := 0, 0, 0, 0
 			dataStarted := false
 			recordKey := provision.RecordKey("bab", "titogo", host)
@@ -614,6 +629,10 @@ func TestHAP2RequestBudget(t *testing.T) {
 				if a.bucket != "data-test" {
 					continue
 				}
+				if a.method == "GET" && strings.HasSuffix(a.key, "/head.json") {
+					heads = append(heads, a.key) // the replica resolver's one read per prefix
+					continue
+				}
 				if a.method != "GET" || a.query.Get("list-type") != "2" {
 					dataGets++
 					continue
@@ -625,6 +644,9 @@ func TestHAP2RequestBudget(t *testing.T) {
 				}
 				if a.query.Get("prefix") == "instances/"+host+"/" && a.query.Get("max-keys") != "1" {
 					t.Errorf("unbounded proof: %+v", a)
+				}
+				if strings.HasSuffix(a.query.Get("prefix"), "/g-") && a.query.Get("max-keys") != "1" {
+					t.Errorf("unbounded generations probe: %+v", a)
 				}
 			}
 			var want []string
@@ -642,8 +664,22 @@ func TestHAP2RequestBudget(t *testing.T) {
 			for level := 0; level < levels; level++ {
 				want = append(want, fmt.Sprintf("moves/%s/%04x/", host, level))
 			}
+			if mode == "legacy" {
+				// One bounded listing for an abandoned generation.
+				want = append(want, "instances/"+host+"/g-")
+			}
 			if !reflect.DeepEqual(got, want) || dataGets != 0 {
 				t.Errorf("data HTTP attempts=%v + %d non-LIST; want %v", got, dataGets, want)
+			}
+			var wantHeads []string
+			if mode == "legacy" {
+				wantHeads = append(wantHeads, "instances/"+host+"/head.json")
+			}
+			if levels > 0 {
+				wantHeads = append(wantHeads, "moves/"+host+"/head.json")
+			}
+			if !reflect.DeepEqual(heads, wantHeads) {
+				t.Errorf("head.json reads=%v, want one per resolved prefix %v", heads, wantHeads)
 			}
 			// On refusal the reused existence read is exactly one; successful writes
 			// may reread the record under the existing writer's locks.

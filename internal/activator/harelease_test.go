@@ -323,7 +323,8 @@ func (s *haSvc) peer(t *testing.T) *haSvc {
 // F5): every background job the agent owns is stopped and joined (the
 // service lifetime's work, each entry's files publisher, and each
 // replica's renewer and replication, by lease's Abandon: no final sync, no
-// marker, no delete), and nothing else changes. The fixture's unit, its
+// marker, no delete; and each generation retirement, joined), and nothing
+// else changes. The fixture's unit, its
 // serving socket and the lock survive, as they outlive a crash.
 // Idempotent.
 func (s *haSvc) abandon() {
@@ -358,6 +359,10 @@ func (s *haSvc) abandon() {
 			cancel()
 		}
 	}
+	// A generation retirement still running (startRetirement) is the
+	// agent's own background work too: joined before the test goes on, and
+	// so before its cleanup restores the environment or closes the bucket.
+	s.b.retiring.Wait()
 }
 
 func (s *haSvc) lockKey() string { return lockKeyOf(s.b, s.rt) }
@@ -835,9 +840,10 @@ func TestFinalSyncBudgetStartsAfterTheFilesPublish(t *testing.T) {
 
 // §18's budget, through whole wakes: a first wake is GET, LIST and PUT on
 // the lock and nothing of the files; a kept copy's wake is GET and PUT on
-// the lock and nothing else (its publisher continues from the manifest
-// its release record keeps); a restore reads the manifest once, the read
-// its publisher then continues from.
+// the lock and one GET of head.json (region HA storage generations §9,
+// switch off: none there), and nothing else (its publisher continues from
+// the manifest its release record keeps); a restore reads the manifest
+// once, the read its publisher then continues from.
 func TestHAWakeRequestCounts(t *testing.T) {
 	s := haService(t, "shop.example.com")
 	lock := s.lockKey()
@@ -864,7 +870,7 @@ func TestHAWakeRequestCounts(t *testing.T) {
 	writeFiles(t, s.b, s.rt, map[string]string{"a.txt": "app"})
 	s.stopForTest(e)
 	e, reqs = wake()
-	if want := []string{"GET " + lock, "PUT " + lock}; restoreCalls(s.b) != 0 || strings.Join(reqs, ",") != strings.Join(want, ",") {
+	if want := []string{"GET " + lock, "PUT " + lock, "GET " + s.headKey()}; restoreCalls(s.b) != 0 || strings.Join(reqs, ",") != strings.Join(want, ",") {
 		t.Fatalf("a kept wake made %v (%d restores), want %v", reqs, restoreCalls(s.b), want)
 	}
 	s.stopForTest(e)
@@ -899,6 +905,13 @@ func (s *haSvc) wakePathRequests(reqs []string) []string {
 	for _, r := range reqs {
 		if level, ok := strings.CutPrefix(r, "LIST "+prefix); ok && isReplicaLevelDir(level) {
 			continue
+		}
+		// The same listing under a storage generation (g-N/NNNN/): the
+		// replicator of a generations wake writes there.
+		if rel, ok := strings.CutPrefix(r, "LIST "+prefix+"g-"); ok {
+			if _, level, ok := strings.Cut(rel, "/"); ok && isReplicaLevelDir(level) {
+				continue
+			}
 		}
 		out = append(out, r)
 	}

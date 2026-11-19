@@ -77,6 +77,13 @@ type Manifest struct {
 	// format before this) carries none, and a reader falls back to the
 	// admitted chain alone. Additive: every other field is as before.
 	Origins []string `json:"origins,omitempty"`
+	// LockGeneration is the lock generation of the HA take that fenced
+	// the manifest last (FenceManifest, region HA storage generations
+	// §7): the successor stamps it before it serves, so a predecessor's
+	// late compare-and-swap fails its condition. A publisher continuing
+	// from the fenced manifest carries it forward. Additive: 0 (absent) on
+	// a manifest no take has fenced.
+	LockGeneration int64 `json:"lock_generation,omitempty"`
 }
 
 func ManifestKey(prefix string) string { return prefix + "manifest.json" }

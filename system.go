@@ -62,6 +62,9 @@ func systemCommand() *clireg.Node {
 			// The recovery unit's PROXY protocol gate on carlos.prev (edge
 			// PPv2 spec §7.3); root's, not for operators.
 			raw("proxy-allows-prev", box, host.RunSystemProxyAllowsPrev),
+			// The recovery unit's storage generations floor gate on
+			// carlos.prev; root's, not for operators.
+			raw("generations-allows-prev", box, host.RunSystemGenerationsAllowsPrev),
 			raw("group-maintenance", box, func(args []string) {
 				os.Exit(host.RunGroupMaintenance(args, os.Stdin, os.Stdout, os.Stderr))
 			}),

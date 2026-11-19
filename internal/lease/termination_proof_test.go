@@ -146,7 +146,7 @@ func TestTerminationProofAcquireOnly(t *testing.T) {
 			body, _ := json.Marshal(hafresh.Lock{Generation: 1, Owner: owner, ExpiresAt: expiry})
 			fx.PutLock("instances/shop", body)
 			fallback := 0
-			p := hafresh.Proofs{LocalEligible: func() bool { return true }, OwnerTerminated: func(iid string) (bool, error) { fallback++; return iid == "i-1123456789abcdef0", nil }}
+			p := hafresh.Proofs{GenerationsEligible: true, LocalEligible: func() bool { return true }, OwnerTerminated: func(iid string) (bool, error) { fallback++; return iid == "i-1123456789abcdef0", nil }}
 			ctx := WithTerminationProof(context.Background(), adapter)
 			if mode == "equality" || mode == "unbound equality" {
 				v, err := readView(ctx, client, fx.Bucket, "instances/shop/lock.json")
@@ -244,7 +244,7 @@ func TestTerminationProofRequestBudget(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := 0; i < 20; i++ {
 		wg.Go(func() {
-			held, err := AcquireHA(ctx, fx.Bucket, fmt.Sprintf("instances/shop-%d", i), me.Region, hafresh.Marker{Lifetime: "life"}, hafresh.Proofs{LocalEligible: func() bool { return true }})
+			held, err := AcquireHA(ctx, fx.Bucket, fmt.Sprintf("instances/shop-%d", i), me.Region, hafresh.Marker{Lifetime: "life"}, hafresh.Proofs{GenerationsEligible: true, LocalEligible: func() bool { return true }})
 			if held != nil {
 				_ = held.Release(context.Background())
 			}
@@ -281,7 +281,7 @@ func TestTerminationProofRequestBudget(t *testing.T) {
 	}
 	seconds.Store(10)
 	for i := 0; i < 20; i++ {
-		held, err := AcquireHA(ctx, fx.Bucket, fmt.Sprintf("instances/shop-%d", i), me.Region, hafresh.Marker{Lifetime: "life"}, hafresh.Proofs{LocalEligible: func() bool { return true }})
+		held, err := AcquireHA(ctx, fx.Bucket, fmt.Sprintf("instances/shop-%d", i), me.Region, hafresh.Marker{Lifetime: "life"}, hafresh.Proofs{GenerationsEligible: true, LocalEligible: func() bool { return true }})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -323,7 +323,7 @@ func TestRequestConfirmationEnqueuesFromAcquire(t *testing.T) {
 		t.Fatal(err)
 	}
 	view := hafresh.View{Lock: hafresh.Lock{Owner: hafresh.OwnerFor(hafresh.Self{Ref: "departed", IID: "i-1123456789abcdef0"}, 1, true), ExpiresAt: time.Now().Add(-time.Hour)}}
-	p := bindTerminationProof(WithTerminationProof(t.Context(), adapter), client, fx.Bucket, "instances/shop", me.Region, hafresh.Marker{Lifetime: "life"}, me, view, hafresh.Proofs{LocalEligible: func() bool { return true }})
+	p := bindTerminationProof(WithTerminationProof(t.Context(), adapter), client, fx.Bucket, "instances/shop", me.Region, hafresh.Marker{Lifetime: "life"}, me, view, hafresh.Proofs{GenerationsEligible: true, LocalEligible: func() bool { return true }})
 	if yes, err := p.OwnerTerminated("i-1123456789abcdef0"); yes || err == nil || notified != 1 {
 		t.Fatalf("journal failure yes=%v err=%v notifications=%d", yes, err, notified)
 	}

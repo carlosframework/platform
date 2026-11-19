@@ -1,0 +1,21 @@
+package lease
+
+import (
+	"context"
+
+	"github.com/benbjohnson/litestream"
+)
+
+var verifyReplicaClient = func(ctx context.Context, bucket, prefix, region string) (litestream.ReplicaClient, error) {
+	return newReplicaClient(bucket, prefix, region)
+}
+
+func HasReplica(ctx context.Context, bucket, prefix, region string) (bool, error) {
+	_, err := newReplicaClient(bucket, prefix, region)
+	return false, err
+}
+
+func Restore(ctx context.Context, dbPath, bucket, prefix, region string) (bool, error) {
+	_, err := newReplicaClientForUID(bucket, prefix, region, 0, nil)
+	return false, err
+}

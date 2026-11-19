@@ -365,6 +365,12 @@ func (w *movesWorker) offlineTakeSeal(ctx context.Context, s release.Store, rec 
 	if err != nil {
 		return seal, err
 	}
+	// A storage-generations host is not moved in v1 (spec 2026-11-12
+	// §6.3): refused before the replica is listed or checkpointed and so
+	// before the tombstone.
+	if err := cfg.refuseGenerationsMove(ctx, bucket, loc, region); err != nil {
+		return seal, err
+	}
 	srcPrefix := loc + "/"
 	dstPrefix := activator.MovesPrefix(host)
 	dbPath := rt.DBPath

@@ -62,6 +62,10 @@ func TestPoolWithdrawalFreshProcess(t *testing.T) {
 		"missing-record", "malformed-record", "unclean", "wrong-box", "wrong-iid", "wrong-lifetime", "no-files", "wrong-version",
 		"owed", "store-unopened", "never-held-store-unopened", "unswept", "no-sweep", "populated", "flat-populated", "cgroup-error",
 		"never-held", "never-held-absent", "never-held-self", "never-held-released", "never-held-owed", "never-held-db", "never-held-acquired", "never-held-unswept",
+		// Storage generations: the same proofs over a generations marker
+		// (carlos_release_g, owner ;gen=1). The local record never carries
+		// the format.
+		"own-clean-gen", "own-clean-mismatch-gen", "own-clean-wrong-owner-gen", "successor-released-gen", "never-held-released-gen",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestPoolWithdrawalFreshProcess$", "-test.count=1", "-test.timeout=30s")
@@ -76,6 +80,7 @@ func TestPoolWithdrawalFreshProcess(t *testing.T) {
 }
 
 func withdrawalFreshProcess(t *testing.T, mode, seed string) {
+	mode, gen := strings.CutSuffix(mode, "-gen")
 	own := strings.HasPrefix(mode, "own-clean")
 	if own {
 		mode = strings.TrimPrefix(mode, "own-clean-")
@@ -145,7 +150,7 @@ func withdrawalFreshProcess(t *testing.T, mode, seed string) {
 		t.Fatal(err)
 	}
 	if mode == "successor-released" || mode == "never-held-released" {
-		body, err = hafresh.MarkerBody(1, hafresh.Marker{V: 1, Box: owner.Ref, IID: owner.IID, Lifetime: row.WakeIncarnation, Clean: true})
+		body, err = hafresh.MarkerBody(1, hafresh.Marker{V: 1, Box: owner.Ref, IID: owner.IID, Lifetime: row.WakeIncarnation, Clean: true, Gen: gen})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -162,6 +167,7 @@ func withdrawalFreshProcess(t *testing.T, mode, seed string) {
 		if mode == "mismatch" {
 			rec.Marker.TXID++
 		}
+		rec.Marker.Gen = gen
 		body, err = hafresh.MarkerBody(1, rec.Marker)
 		if err != nil {
 			t.Fatal(err)

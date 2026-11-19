@@ -147,22 +147,36 @@ func TestVerifyHibernatingReplansAMissingObject(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			fx := newDrillFx(t, host)
 			client := &missingClient{ReplicaClient: lsfile.NewReplicaClient(fx.replica), gone: c.gone}
-			plans := 0
+			opens, plans := 0, 0
 			swap(t, &openReplica, func(context.Context, string, string, string) (dbdoor.ReplicaReader, error) {
-				plans++
-				return client, nil
+				opens++
+				return planCounter{ReplicaReader: client, plans: &plans}, nil
 			})
 			swap(t, &verifyAt, lease.VerifyReaderAt) // the production restore, over the planner's listing
 			v := fx.run(context.Background(), fx.drill(), fx.routes(host), nil)[host]
 			if v.Result != c.result || v.Reason != c.reason {
 				t.Fatalf("verdict %s/%s, want %s/%s (%+v)", v.Result, v.Reason, c.result, c.reason, v)
 			}
-			if plans != 2 {
-				t.Fatalf("planned %d times, want once and one replan", plans)
+			if plans != 2 || opens != 1 {
+				t.Fatalf("planned %d times over %d resolutions, want once and one replan over one (G4)", plans, opens)
 			}
 			fx.scratchEmpty()
 		})
 	}
+}
+
+// planCounter counts plans: each plan lists the snapshot level of the
+// replica once (dbdoor.PlanListed's listing keeps what it listed).
+type planCounter struct {
+	dbdoor.ReplicaReader
+	plans *int
+}
+
+func (c planCounter) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+	if level == litestream.SnapshotLevel {
+		*c.plans++
+	}
+	return c.ReplicaReader.LTXFiles(ctx, level, seek, useMetadata)
 }
 
 // corruptReplica writes a one-file replica in dir: an LTX snapshot (TXID

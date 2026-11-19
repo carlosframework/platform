@@ -110,3 +110,37 @@ func TestLockFixtureMatchingFaultAndLateAck(t *testing.T) {
 		t.Fatalf("after-write hook: %d, write visible %v", st, visible)
 	}
 }
+
+// Every object lists as its one current version, and a copy names the
+// source's current version: a storage-generations take's listing and
+// copies run against the fixture.
+func TestLockFixtureListsVersionsAndCopies(t *testing.T) {
+	f := NewLockFixture(t)
+	f.PutObject("p/0000/a.ltx", []byte("one"))
+	f.PutObject("p/0000/b.ltx", []byte("two"))
+	f.PutObject("q/x", []byte("other"))
+	st, body, _ := do(t, f, "GET", "/locks?versions&prefix=p/", nil, "")
+	if st != 200 || !strings.Contains(body, "<ListVersionsResult") || strings.Count(body, "<Version>") != 2 || strings.Contains(body, "q/x") || !strings.Contains(body, "<IsLatest>true</IsLatest>") {
+		t.Fatalf("list versions %d %s", st, body)
+	}
+	if st, body, _ := do(t, f, "GET", "/locks?versions&prefix=p/&max-keys=1", nil, ""); st != 200 || strings.Count(body, "<Version>") != 1 || !strings.Contains(body, "<IsTruncated>true</IsTruncated>") || !strings.Contains(body, "<NextKeyMarker>p/0000/a.ltx</NextKeyMarker>") {
+		t.Fatalf("a page %d %s", st, body)
+	}
+	if st, body, _ := do(t, f, "GET", "/locks?versions&prefix=p/&key-marker=p/0000/a.ltx", nil, ""); st != 200 || !strings.Contains(body, "p/0000/b.ltx") || strings.Contains(body, "p/0000/a.ltx</Key>") {
+		t.Fatalf("the next page %d %s", st, body)
+	}
+	v := f.objects["p/0000/a.ltx"].version
+	if st, _, _ := do(t, f, "PUT", "/locks/g/0000/a.ltx", map[string]string{"x-amz-copy-source": "locks/p/0000/a.ltx?versionId=v0"}, ""); st != 404 {
+		t.Fatalf("a copy of a version that is not current: %d", st)
+	}
+	if st, _, _ := do(t, f, "PUT", "/locks/g/0000/a.ltx", map[string]string{"x-amz-copy-source": "locks/p/0000/a.ltx?versionId=" + v, "If-None-Match": "*"}, ""); st != 200 || string(f.objects["g/0000/a.ltx"].body) != "one" {
+		t.Fatalf("copy %d", st)
+	}
+	if st, _, _ := do(t, f, "PUT", "/locks/g/0000/a.ltx", map[string]string{"x-amz-copy-source": "locks/p/0000/b.ltx?versionId=" + f.objects["p/0000/b.ltx"].version, "If-None-Match": "*"}, ""); st != 412 || string(f.objects["g/0000/a.ltx"].body) != "one" {
+		t.Fatalf("a create-only copy over a present key: %d", st)
+	}
+	reqs := strings.Join(f.Requests(), ",")
+	if !strings.Contains(reqs, "LISTV p/") || !strings.Contains(reqs, "COPY g/0000/a.ltx") {
+		t.Fatalf("request log %s", reqs)
+	}
+}

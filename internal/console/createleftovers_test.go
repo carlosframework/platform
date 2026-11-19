@@ -60,10 +60,10 @@ func leftoverFixture(t *testing.T, code string) *leftoverFx {
 	fx.srv.cfg.HibernatePrefix = "instances"
 	fx.srv.cfg.Region = "ie"
 	opens := new(atomic.Int32)
-	fx.srv.dbReplica = func(_ context.Context, prefix string) (replicaReader, error) {
+	fx.srv.dbReplica = rootReplica(func(_ context.Context, prefix string) (replicaReader, error) {
 		opens.Add(1)
 		return lsfile.NewReplicaClient(filepath.Join(root, prefix)), nil
-	}
+	})
 	return &leftoverFx{consoleFixture: fx, token: token, root: root, opens: opens}
 }
 
@@ -260,7 +260,7 @@ func TestCreateRefusesWhenTheCheckFails(t *testing.T) {
 		for seam, open := range seams {
 			t.Run(d.name+"/"+seam, func(t *testing.T) {
 				fx := leftoverFixture(t, "code-left-fail-"+d.name+"-"+seam)
-				fx.srv.dbReplica = open
+				fx.srv.dbReplica = rootReplica(open)
 				status, _, out := rawReq(t, http.MethodPost, d.url(fx.consoleFixture), fx.token, d.body)
 				if status != http.StatusServiceUnavailable || !strings.Contains(out, "could not check whether") {
 					t.Fatalf("create = %d %s, want the 503 that refuses on uncertainty", status, out)
@@ -291,10 +291,10 @@ func TestCreateValidatesBeforeTheCheck(t *testing.T) {
 		t.Run(c.door+" "+c.body, func(t *testing.T) {
 			fx := leftoverFixture(t, "code-left-order")
 			fx.srv.cfg.Region = c.consoleRegion
-			fx.srv.dbReplica = func(context.Context, string) (replicaReader, error) {
+			fx.srv.dbReplica = rootReplica(func(context.Context, string) (replicaReader, error) {
 				fx.opens.Add(1)
 				return failingReplica{}, nil
-			}
+			})
 			u := fx.ts.URL + "/api/cli/apps/bab/titogo/" + c.url
 			status, _, out := rawReq(t, http.MethodPost, u, fx.token, c.body)
 			if status != http.StatusBadRequest {
@@ -363,8 +363,8 @@ func TestLeftoverCheckResidency(t *testing.T) {
 // ---- review round 1 (Astra, 6cc86d34) -----------------------------------------
 
 // fakeDataBucket is a ListObjectsV2 endpoint with real S3 prefix semantics,
-// for the PRODUCTION replica client (lease.ReadReplicaClient through
-// cachedReadReplica). The file replica the other tests use joins paths with
+// for the PRODUCTION replica client (lease.ResolveReplica through
+// cachedReadReplica), which reads head.json first and finds none. The file replica the other tests use joins paths with
 // filepath.Join, which forgives a doubled slash that S3 does not; this is
 // where the exact keys the box writes, and the exact prefixes the console
 // lists, meet.
@@ -376,6 +376,13 @@ type fakeDataBucket struct {
 
 func (b *fakeDataBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/head.json") {
+		// The replica resolver's one read: no host here has head.json.
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `<Error><Code>NoSuchKey</Code><Message>no such key</Message></Error>`)
+		return
+	}
 	if r.Method != http.MethodGet || q.Get("list-type") != "2" {
 		http.Error(w, "the leftover check only lists", http.StatusMethodNotAllowed)
 		return
@@ -458,6 +465,9 @@ func TestLeftoverCheckListsTheExactS3Prefixes(t *testing.T) {
 			want = append(want, fmt.Sprintf("%s/%04x/", root, level))
 		}
 	}
+	// Then the one bounded probe for an abandoned generation, on the
+	// replica's own bucket.
+	want = append(want, "instances/app.example.com/g-")
 	if got := b.listed(); strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("listed prefixes:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
@@ -570,9 +580,9 @@ func TestCreateWritesUnderAFreshDeadlineAfterTheCheck(t *testing.T) {
 		t.Run(d.name, func(t *testing.T) {
 			fx := leftoverFixture(t, "code-left-deadline-"+d.name)
 			last := new(atomic.Int64)
-			fx.srv.dbReplica = func(_ context.Context, prefix string) (replicaReader, error) {
+			fx.srv.dbReplica = rootReplica(func(_ context.Context, prefix string) (replicaReader, error) {
 				return slowReplica{lsfile.NewReplicaClient(filepath.Join(fx.root, prefix)), 5 * time.Millisecond, last}, nil
-			}
+			})
 			st := &writeDeadlineStore{Store: fx.srv.cfg.Releases, key: d.recordKey()}
 			fx.srv.cfg.Releases = st
 			status, _, out := rawReq(t, http.MethodPost, d.url(fx.consoleFixture), fx.token, d.body)
@@ -606,7 +616,7 @@ func TestCreateRetryOfAnExistingRecordIsTheOrdinaryDuplicate(t *testing.T) {
 				if seam == "replica" {
 					fx.leaveReplica(t, d.host)
 				} else {
-					fx.srv.dbReplica = func(context.Context, string) (replicaReader, error) { return failingReplica{}, nil }
+					fx.srv.dbReplica = rootReplica(func(context.Context, string) (replicaReader, error) { return failingReplica{}, nil })
 				}
 				before, _, err := fx.rel.Get(context.Background(), d.recordKey())
 				if err != nil {

@@ -136,8 +136,16 @@ const assignmentMaxAge = 15 * time.Minute
 // The seams the tests drive; production points them at the hibernate
 // bucket and the box's own disk.
 var (
+	// openReplica resolves the host's replica (lease.ResolveReplica: the
+	// generation its head.json names, or the root without one) and hands
+	// back that one generation's reader, so a drill plans and restores
+	// inside it alone (spec 2026-11-12 §6.1, G4).
 	openReplica = func(ctx context.Context, bucket, prefix, region string) (dbdoor.ReplicaReader, error) {
-		return lease.ReadReplicaClient(ctx, bucket, prefix, region)
+		r, err := lease.ResolveReplica(ctx, bucket, prefix, region)
+		if err != nil {
+			return nil, err
+		}
+		return r.Client, nil
 	}
 	// verifyAt restores the planned position through the planner's own
 	// listing (member backups 2a, R2): it holds a reader that can only list
@@ -666,9 +674,16 @@ func bracketReason(code string) string {
 // error the drill does not recognise. An error once ctx has ended is the
 // run's, and the caller abandons the host.
 func (d Drill) restore(ctx context.Context, prefix, dir string) restoreResult {
+	// One resolution for the whole restore (spec 2026-11-12 G4): the re-plan
+	// after a compaction reads the generation the first plan did, even if
+	// head.json has moved on since.
+	rd, err := openReplica(ctx, d.Cfg.Bucket, prefix, d.Cfg.Region)
+	if err != nil {
+		return restoreResult{kind: restoreUnavailable, err: fmt.Errorf("plan: %w", err)}
+	}
 	var last restoreResult
 	for attempt := 0; attempt < 2; attempt++ {
-		plan, listed, err := d.plan(ctx, prefix)
+		plan, listed, err := d.plan(ctx, rd)
 		switch {
 		case errors.Is(err, dbdoor.ErrNothingReplicated):
 			return restoreResult{kind: restoreNothing, err: err}
@@ -736,12 +751,9 @@ func storageError(err error) bool {
 // plan plans the newest copy and returns the listing it planned from, the
 // only reader the restore is given: each level is listed once per attempt,
 // and a file compacted away since answers os.ErrNotExist, which plans
-// again.
-func (d Drill) plan(ctx context.Context, prefix string) (dbdoor.RestorePlan, dbdoor.ReplicaReader, error) {
-	rd, err := openReplica(ctx, d.Cfg.Bucket, prefix, d.Cfg.Region)
-	if err != nil {
-		return dbdoor.RestorePlan{}, nil, err
-	}
+// again. rd is the restore's one resolution (openReplica), so every plan
+// and restore of a host reads one generation.
+func (d Drill) plan(ctx context.Context, rd dbdoor.ReplicaReader) (dbdoor.RestorePlan, dbdoor.ReplicaReader, error) {
 	return dbdoor.PlanListed(ctx, rd)
 }
 

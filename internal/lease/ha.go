@@ -45,7 +45,9 @@ var ErrNoSelf = errors.New("lease: this box's identity (reference, instance id, 
 //  3. A marker, this box's expired lock with Proofs.SameBoxEmpty, or
 //     another box's expired lock with Proofs.OwnerTerminated: a take,
 //     If-Match the ETag classified, generation+1, the HA owner. The log
-//     names the rule that won.
+//     names the rule that won. With Proofs.GenerationsFast and a
+//     generations lock, an unsettled marker is taken at once and an
+//     unexpired owner on the same live proofs (hafresh.DecideAcquire).
 //  4. Held: *HeldError. Refused: *RefusedError. Nothing written.
 //  5. A lost condition re-reads and reclassifies, at most three rounds.
 //
@@ -62,17 +64,40 @@ func AcquireHA(ctx context.Context, bucket, prefix, region string, base hafresh.
 	return acquireHATTL(ctx, bucket, prefix, region, base, p, LeaseTTL)
 }
 
+// AcquireOptions are an HA acquire's switches.
+//
+// GenerationsOn is the box's storage-generations switch
+// (CARLOS_HA_GENERATIONS on or fast): the take writes a generations lock
+// (carlos_generation) over any lock. Off, the take still writes one over a
+// generations lock: the mode is sticky (classifyAndTake), so off never
+// turns a generations host back. Only a box whose proofs say it is
+// eligible (hafresh.Proofs.GenerationsEligible, Option A) takes a
+// generations lock at all: without that, DecideAcquire refuses every
+// one, and GenerationsOn is ignored, so an ineligible box never writes
+// one either.
+type AcquireOptions struct {
+	GenerationsOn bool
+}
+
 // AcquireHAForDuty adds a refusal callback to each classified CAS round.
-// A nil callback retains ordinary acquire authority.
-func AcquireHAForDuty(ctx context.Context, bucket, prefix, region string, base hafresh.Marker, p hafresh.Proofs, allow func(hafresh.View) error) (*Held, error) {
-	return acquireHARestricted(ctx, bucket, prefix, region, base, p, LeaseTTL, allow)
+// A nil callback retains ordinary acquire authority. opts are the
+// acquire's switches (AcquireOptions); none is every switch off.
+func AcquireHAForDuty(ctx context.Context, bucket, prefix, region string, base hafresh.Marker, p hafresh.Proofs, allow func(hafresh.View) error, opts ...AcquireOptions) (*Held, error) {
+	var o AcquireOptions
+	for _, x := range opts {
+		o.GenerationsOn = o.GenerationsOn || x.GenerationsOn
+	}
+	return acquireHARestricted(ctx, bucket, prefix, region, base, p, LeaseTTL, allow, o)
 }
 
 func acquireHATTL(ctx context.Context, bucket, prefix, region string, base hafresh.Marker, p hafresh.Proofs, ttl time.Duration) (*Held, error) {
-	return acquireHARestricted(ctx, bucket, prefix, region, base, p, ttl, nil)
+	return acquireHARestricted(ctx, bucket, prefix, region, base, p, ttl, nil, AcquireOptions{})
 }
 
-func acquireHARestricted(ctx context.Context, bucket, prefix, region string, base hafresh.Marker, p hafresh.Proofs, ttl time.Duration, allow func(hafresh.View) error) (*Held, error) {
+func acquireHARestricted(ctx context.Context, bucket, prefix, region string, base hafresh.Marker, p hafresh.Proofs, ttl time.Duration, allow func(hafresh.View) error, opts AcquireOptions) (*Held, error) {
+	if !p.GenerationsEligible {
+		opts.GenerationsOn = false // Option A: an ineligible box writes no generations lock
+	}
 	if p.LocalEligible == nil || !p.LocalEligible() {
 		return nil, &RefusedError{Reason: hafresh.ReasonPoolIneligible}
 	}
@@ -108,7 +133,8 @@ func acquireHARestricted(ctx context.Context, bucket, prefix, region string, bas
 	leaser.Owner = hafresh.OwnerFor(me, os.Getpid(), true) // renewals keep it
 	// won is the last round's decision: the one whose write landed.
 	var won hafresh.Decision
-	lease, view, started, err := classifyAndTake(ctx, client, bucket, key, leaser.Owner, ttl, func(v hafresh.View) error {
+	var acquired storeClock // the winning write's Date: the holder's store clock starts there
+	lease, genName, view, started, err := classifyAndTake(ctx, client, bucket, key, leaser.Owner, ttl, opts.GenerationsOn, &acquired, func(v hafresh.View) error {
 		if p.LocalEligible == nil || !p.LocalEligible() {
 			return &RefusedError{Reason: hafresh.ReasonPoolIneligible}
 		}
@@ -118,7 +144,7 @@ func acquireHARestricted(ctx context.Context, bucket, prefix, region string, bas
 			}
 		}
 		proofs := bindTerminationProof(ctx, client, bucket, loc, region, base, me, v, p)
-		d := hafresh.DecideAcquire(v, me, time.Now(), ttl, proofs)
+		d := hafresh.DecideAcquire(v, me, boxNow(), ttl, proofs)
 		won = d
 		if p.ObserveRefusal != nil && (d.Action == hafresh.ActRefuse || d.Action == hafresh.ActHeld) {
 			p.ObserveRefusal(v, d)
@@ -152,18 +178,25 @@ func acquireHARestricted(ctx context.Context, bucket, prefix, region string, bas
 		base.IID = me.IID
 	}
 	base.V = 1
-	rn := startRenewer(client, leaser, lease, started, marginForTTL(ttl))
+	rn := startRenewerGen(client, leaser, lease, genName, lockBound(view, genName), started, marginForTTL(ttl))
+	rn.clock.adopt(&acquired)
 	if err := rn.Err(); err != nil {
 		// A late acknowledgement: the lock is ours, the deadline is not.
 		// Let it go through the marker, on its own budget.
 		cur := rn.stop()
 		relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		// Nothing replicated under it: the marker is settled.
-		return nil, errors.Join(fmt.Errorf("acquire HA lease: %w", err), releaseWithMarker(relCtx, leaser, region, cur, uncleanMarker(base, 0, true)))
+		// Nothing replicated under it: the marker is settled. A generations
+		// lock's take never ran, so the bound it would have enforced is
+		// carried forward (hafresh.Marker.MinTXID).
+		m := uncleanMarker(base, 0, true)
+		if genName != "" {
+			m.MinTXID = view.TakeBound()
+		}
+		return nil, errors.Join(fmt.Errorf("acquire HA lease: %w", err), releaseWithMarker(relCtx, rn, region, cur, m))
 	}
 	log.Printf("lease: %s: HA lease acquired in %s (%s)", prefix, time.Since(began).Round(time.Millisecond), takeWord(won, view))
-	return &Held{leaser: leaser, region: region, rn: rn, ha: true, view: view, base: base}, nil
+	return &Held{leaser: leaser, region: region, rn: rn, ha: true, view: view, base: base, lockGen: lease.Generation}, nil
 }
 
 // takeWord names the rule that won the take, d, for the acquire's log:

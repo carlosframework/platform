@@ -15,6 +15,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/dbdoor"
+	"github.com/carlosframework/platform/internal/lease"
 )
 
 // serve runs one read this agent owns, inside the owner's deadline, and
@@ -97,6 +98,9 @@ func (a *Agent) read(ctx context.Context, req Request) Result {
 		return Result{State: StateFailed, Code: CodeInterrupted}
 	}
 	at, _ := req.AtTime()
+	// The read's one binding (spec 2026-11-12 G4): the first attempt
+	// resolves the replica, and the retry reads that same generation.
+	var bound readBinding
 	for attempt := 0; attempt < 2; attempt++ {
 		if attempt > 0 {
 			// The first attempt's worker may still be stopping: keep its
@@ -106,7 +110,7 @@ func (a *Agent) read(ctx context.Context, req Request) Result {
 				return a.ended(pub, req.ID, StateFailed, CodeInterrupted, Summary{}, 0)
 			}
 		}
-		if res, retry := a.attempt(ctx, req, pub, at); !retry {
+		if res, retry := a.attempt(ctx, req, pub, at, &bound); !retry {
 			return res
 		}
 	}
@@ -135,6 +139,14 @@ func (a *Agent) afterCheckB(ctx context.Context, req Request, pub *ecdh.PublicKe
 	return a.ended(pub, req.ID, StateFailed, code, s, 0), false
 }
 
+// readBinding is the generation one read resolved, kept across its
+// attempts.
+type readBinding struct {
+	prefix string
+	res    lease.Resolved
+	ok     bool
+}
+
 // settlePoll is how often a retry rereads the unit listing while it waits.
 var settlePoll = 200 * time.Millisecond
 
@@ -142,7 +154,7 @@ var settlePoll = 200 * time.Millisecond
 // planned file into a worker that restores and checks it, check B after the
 // last byte has left the bucket, and only then run. No output exists before
 // check B passes. retry is true when a planned file vanished or changed.
-func (a *Agent) attempt(ctx context.Context, req Request, pub *ecdh.PublicKey, at time.Time) (Result, bool) {
+func (a *Agent) attempt(ctx context.Context, req Request, pub *ecdh.PublicKey, at time.Time, bound *readBinding) (Result, bool) {
 	fail := func(code string, s Summary) (Result, bool) {
 		return a.ended(pub, req.ID, StateFailed, code, s, 0), false
 	}
@@ -163,11 +175,25 @@ func (a *Agent) attempt(ctx context.Context, req Request, pub *ecdh.PublicKey, a
 	if code != "" {
 		return refuse(code)
 	}
-	rd, err := a.cfg.OpenReplica(pctx, activator.HibernatePrefix(a.cfg.HibernatePrefix, rec.Host))
-	if err != nil {
-		a.logf("dbreads: %s: open the replica: %v", req.ID, err)
-		return fail(CodeInterrupted, Summary{})
+	// One resolution per read: the first attempt binds the generation, and
+	// its plan, every download and the retry's re-plan read it alone. Check
+	// A above still runs on every attempt.
+	prefix := activator.HibernatePrefix(a.cfg.HibernatePrefix, rec.Host)
+	if !bound.ok || bound.prefix != prefix {
+		res, err := a.cfg.OpenReplica(pctx, prefix, at)
+		var gone *lease.BeforeHistoryError
+		switch {
+		case errors.As(err, &gone):
+			return failB(CodeHistoryGone, Summary{Oldest: gone.Oldest})
+		case errors.Is(err, lease.ErrBeforeHistory):
+			return failB(CodeHistoryGone, Summary{})
+		case err != nil:
+			a.logf("dbreads: %s: open the replica: %v", req.ID, err)
+			return fail(CodeInterrupted, Summary{})
+		}
+		*bound = readBinding{prefix: prefix, res: res, ok: true}
 	}
+	var rd dbdoor.ReplicaReader = bound.res.Client
 	plan, err := dbdoor.PlanFrom(pctx, rd, at)
 	var before *dbdoor.BeforeHistoryError
 	switch {

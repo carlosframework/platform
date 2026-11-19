@@ -54,6 +54,19 @@ const floorPopulation = "all-files-v1"
 // pointers contradict) journals floor-error, says each error and refuses
 // with floor_error. It never falls back to DR-4. A chosen rule journals
 // floor and says the rule and each reason.
+//
+// generations_floor, when set, is a hard gate (ruling A, 2026-11-17):
+// the floor release is the first release that refuses a generations lock
+// (slice 0, v0.39.0). A replace whose pinned template boots a release
+// below it, a roll to a release below it, or any present edges file whose
+// capabilities lack replica-generations-1 (whatever the kind), or a
+// declared fixed box with no edges file (floor_fixed_missing), refuses
+// with floor_generations, never DR-4: a box below it would take a
+// generations lock as an ordinary HA lock and restore stale root data.
+// So does a generations_floor without ha_floor, data_bucket and
+// data_prefix, which the floor is read with. The findings journal
+// floor-error among its errors and are said; the floor-error and floor
+// rows carry generations_floor. Unset, nothing changes.
 func (e *Engine) Floor(ctx context.Context, kind, version string) (rule string, err error) {
 	// reasons are definite findings below the floor, so DR-4 applies.
 	// errs mean the floor could not be read: refuse, never fall back.
@@ -63,8 +76,18 @@ func (e *Engine) Floor(ctx context.Context, kind, version string) (rule string, 
 	if e.c.HAFloor != nil {
 		haFloor = *e.c.HAFloor
 	}
+	// gens are findings below generations_floor: refuse, never DR-4.
+	gens := []any{}
+	genFloor, generations := "", e.c.GenerationsFloor != nil
+	if generations {
+		genFloor = *e.c.GenerationsFloor
+	}
+	belowGenerations := func(version string) bool { return generations && belowFloor(version, genFloor) }
 	if e.c.HAFloor == nil || e.c.DataPrefix == nil || e.c.DataBucket == nil {
 		reasons = append(reasons, Text("floor_config"))
+		if generations {
+			gens = append(gens, Text("floor_config"))
+		}
 	} else {
 		floor := *e.c.HAFloor
 		err := func() error {
@@ -106,12 +129,22 @@ func (e *Engine) Floor(ctx context.Context, kind, version string) (rule string, 
 				if handover, ok := edges["ha_handover"].(int64); !ok || handover != 1 {
 					reasons = append(reasons, Text("floor_box", "box", m[1]))
 				}
+				if generations && !hasCapability(edges, capReplicaGenerations1) {
+					gens = append(gens, Text("floor_generations_box", "box", m[1]))
+				}
 			}
 			// A declared fixed box with no file may still serve and
-			// forward (its first PUT failed): DR-4, naming it.
+			// forward (its first PUT failed): DR-4, naming it. While
+			// generations_floor is set it is also a generations refusal:
+			// with no file, its release and capabilities are unknown, and
+			// a box below the floor would take a generations lock as an
+			// ordinary HA lock.
 			for _, box := range e.c.FixedBoxes {
 				if !filed[box] {
 					reasons = append(reasons, Text("floor_fixed_missing", "box", box))
+					if generations {
+						gens = append(gens, Text("floor_fixed_missing", "box", box))
+					}
 				}
 			}
 			if kind == "replace" {
@@ -133,12 +166,20 @@ func (e *Engine) Floor(ctx context.Context, kind, version string) (rule string, 
 						if belowFloor(mapped, floor) {
 							reasons = append(reasons, Text("floor_template_sha", "sha", rel, "release", mapped))
 						}
+						if belowGenerations(mapped) {
+							gens = append(gens, Text("floor_generations_template_sha", "sha", rel, "release", mapped))
+						}
 					}
 				case !releaseVersion.MatchString(rel):
 					// A suffixed release cannot be compared.
 					errs = append(errs, Text("floor_template", "release", rel))
-				case belowFloor(rel, floor):
-					reasons = append(reasons, Text("floor_template", "release", rel))
+				default:
+					if belowFloor(rel, floor) {
+						reasons = append(reasons, Text("floor_template", "release", rel))
+					}
+					if belowGenerations(rel) {
+						gens = append(gens, Text("floor_generations_template", "release", rel))
+					}
 				}
 			}
 			compare := kind == "roll"
@@ -161,8 +202,13 @@ func (e *Engine) Floor(ctx context.Context, kind, version string) (rule string, 
 			if compare {
 				if !releaseVersion.MatchString(version) {
 					errs = append(errs, Text("floor_version", "release", version))
-				} else if belowFloor(version, floor) {
-					reasons = append(reasons, Text("floor_version", "release", version))
+				} else {
+					if belowFloor(version, floor) {
+						reasons = append(reasons, Text("floor_version", "release", version))
+					}
+					if belowGenerations(version) {
+						gens = append(gens, Text("floor_generations_version", "release", version))
+					}
 				}
 			}
 			return nil
@@ -173,6 +219,9 @@ func (e *Engine) Floor(ctx context.Context, kind, version string) (rule string, 
 			}
 			errs = append(errs, reasonOf(err))
 		}
+	}
+	if len(gens) > 0 {
+		return "", e.generationsRefusal(append(errs, gens...), reasons)
 	}
 	if len(errs) > 0 {
 		if _, err := e.event("floor-error", map[string]any{"errors": errs, "reasons": reasons}); err != nil {
@@ -187,8 +236,12 @@ func (e *Engine) Floor(ctx context.Context, kind, version string) (rule string, 
 	if len(reasons) > 0 {
 		rule = "dr4"
 	}
-	if _, err := e.event("floor", map[string]any{"rule": rule, "reasons": reasons, "live": live, "population": floorPopulation,
-		"ha_floor": haFloor, "releases": releases}); err != nil {
+	row := map[string]any{"rule": rule, "reasons": reasons, "live": live, "population": floorPopulation,
+		"ha_floor": haFloor, "releases": releases}
+	if generations {
+		row["generations_floor"] = genFloor
+	}
+	if _, err := e.event("floor", row); err != nil {
 		return "", err
 	}
 	if rule == "drain" {
@@ -200,6 +253,106 @@ func (e *Engine) Floor(ctx context.Context, kind, version string) (rule string, 
 		e.say("floor", reason.(string))
 	}
 	return rule, nil
+}
+
+// capReplicaGenerations1 is the capability every box that reads and
+// writes storage generations publishes (internal/host's edges file).
+const capReplicaGenerations1 = "replica-generations-1"
+
+// hasCapability: the edges file's capabilities is a list naming name.
+func hasCapability(edges map[string]any, name string) bool {
+	list, _ := edges["capabilities"].([]any)
+	for _, c := range list {
+		if c == name {
+			return true
+		}
+	}
+	return false
+}
+
+// generationsRefusal journals a floor-error row naming generations_floor
+// (errs holds the findings below it and any read errors), says each
+// error, and returns the floor_generations refusal: a box below the
+// generations floor must never serve the group, so no rule applies.
+func (e *Engine) generationsRefusal(errs, reasons []any) error {
+	if _, err := e.event("floor-error", map[string]any{"errors": errs, "reasons": reasons,
+		"generations_floor": *e.c.GenerationsFloor}); err != nil {
+		return err
+	}
+	for _, reason := range errs {
+		e.say("floor", reason.(string))
+	}
+	return refuse("floor_generations")
+}
+
+// generationsStop is generationsRefusal as the generations-floor stop,
+// which the return and watch loops return at once instead of waiting it
+// out as a dropped readiness. A journal failure is returned as itself.
+func (e *Engine) generationsStop(errs []any) error {
+	err := e.generationsRefusal(errs, []any{})
+	var r Refusal
+	if errors.As(err, &r) {
+		return stop{kind: "generations-floor", r: r}
+	}
+	return err
+}
+
+// generationsAdmitted is the admission half of the generations floor
+// (ruling A): while generations_floor is set, a member is accepted into
+// service (a rolled or returning member before ExitStandby, a replacement
+// before it is admitted) only when its fresh admission evidence, the
+// edges file readiness read, publishes replica-generations-1. Otherwise
+// it is the generations-floor stop naming the box: the member stays out
+// of the transaction's return and the transaction stays open.
+func (e *Engine) generationsAdmitted(r readiness) error {
+	if e.c.GenerationsFloor == nil || e.probe || hasCapability(r.Edges, capReplicaGenerations1) {
+		return nil
+	}
+	box, _ := r.Status["box_ref"].(string)
+	return e.generationsStop([]any{Text("floor_generations_box", "box", box)})
+}
+
+// generationsOnResume re-reads the generations floor's population on
+// resume (ruling A): a floor row proves the population as it was, not as
+// it is. While generations_floor is set and the transaction has a floor
+// row and is not done, every present edges file must still publish
+// replica-generations-1, before any further step, whatever phase the
+// member is in. A missing capability or a listing or file that cannot be
+// read refuses with floor_generations and journals floor-error. Without
+// a floor row the floor itself runs next and reads everything.
+func (e *Engine) generationsOnResume(ctx context.Context) error {
+	if e.c.GenerationsFloor == nil || e.probe || !e.has("floor", nil) || e.has("done", nil) {
+		return nil
+	}
+	errs, gens := []any{}, []any{}
+	keys, err := e.edgesList(ctx)
+	if err != nil {
+		if !refusalOrUncertain(err) {
+			return err
+		}
+		errs = append(errs, reasonOf(err))
+	}
+	for _, key := range keys {
+		m := EdgesKey.FindStringSubmatch(key)
+		if m == nil {
+			continue
+		}
+		v, err := e.edgesKey(ctx, key)
+		if err != nil {
+			if !refusalOrUncertain(err) {
+				return err
+			}
+			errs = append(errs, Text("floor_unreadable", "key", key))
+			continue
+		}
+		if edges, _ := v.(map[string]any); !hasCapability(edges, capReplicaGenerations1) {
+			gens = append(gens, Text("floor_generations_box", "box", m[1]))
+		}
+	}
+	if len(errs) == 0 && len(gens) == 0 {
+		return nil
+	}
+	return e.generationsRefusal(append(errs, gens...), []any{})
 }
 
 // rollRelease is the roll --to-sha256 mapping (§9): the release the

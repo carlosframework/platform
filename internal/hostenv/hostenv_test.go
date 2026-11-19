@@ -807,3 +807,71 @@ func TestHostEnvAllowsMailRegion(t *testing.T) {
 		t.Fatalf("AssembleGroup dropped them: %v", gg)
 	}
 }
+
+// The region HA storage generations switch (spec 2026-11-12 §9) is set
+// per group by the release manager through the region's parameters. It
+// passes write, seed and group assembly as exactly "", "0", "off", "on"
+// or "fast"; anything else is refused by all three with ErrValue naming
+// the variable, never the value.
+func TestGenerationsSwitchHostEnv(t *testing.T) {
+	const key = "CARLOS_HA_GENERATIONS"
+	if !Allowed(key) {
+		t.Fatalf("%s is not in the host.env allowlist", key)
+	}
+	for _, c := range []struct {
+		value string
+		valid bool
+	}{
+		{"", true}, {"0", true}, {"off", true}, {"on", true}, {"fast", true},
+		{"1", false}, {"ON", false}, {"true", false}, {" on", false}, {"fastest", false},
+	} {
+		t.Run(fmt.Sprintf("%q", c.value), func(t *testing.T) {
+			refused := func(what string, err error) {
+				t.Helper()
+				if c.valid && err != nil {
+					t.Fatalf("%s %q: %v", what, c.value, err)
+				}
+				if !c.valid && (!errors.Is(err, ErrValue) || !strings.Contains(err.Error(), key) || (c.value != "" && strings.Contains(err.Error(), ": "+c.value))) {
+					t.Fatalf("%s %q: %v, want ErrValue naming %s only", what, c.value, err, key)
+				}
+			}
+			env := today()
+			if c.value != "" {
+				env[key] = c.value
+			}
+			shared, regional := Split(env)
+			got, err := Assemble(shared, regional)
+			refused("Assemble", err)
+			if c.valid && got[key] != c.value {
+				t.Fatalf("Assemble gave %q", got[key])
+			}
+			p := &fakeParams{vals: map[string]string{}}
+			_, err = Seed(t.Context(), p, "shop", "ie", env)
+			refused("Seed", err)
+			if c.valid && c.value != "" {
+				if p.vals["/carlos/shop/ie/"+key] != c.value {
+					t.Fatalf("seed put %v", p.vals)
+				}
+				body, err := Fetch(t.Context(), p, "shop", "ie")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if back, err := Parse(body); err != nil || back[key] != c.value {
+					t.Fatalf("round trip gave %q, %v", back[key], err)
+				}
+			}
+			if !c.valid && len(p.vals) != 0 {
+				t.Fatalf("a refused seed wrote %v", p.vals)
+			}
+			gc, genv := groupEnvFixture()
+			if c.value != "" {
+				genv[key] = c.value
+			}
+			gotGroup, err := AssembleGroup(nil, genv, gc, "queue")
+			refused("AssembleGroup", err)
+			if c.valid && gotGroup[key] != c.value {
+				t.Fatalf("AssembleGroup gave %q", gotGroup[key])
+			}
+		})
+	}
+}

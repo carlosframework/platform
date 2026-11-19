@@ -425,3 +425,21 @@ func TestHasAtomicConditionalPut(t *testing.T) {
 		}
 	}
 }
+
+// PutAt (StoreTimer) is Put plus the store's time of the write: DirStore
+// reports its Clock, or none without one; a failed write reports none.
+func TestDirStorePutAt(t *testing.T) {
+	d := NewDirStore(t.TempDir())
+	if _, at, err := d.PutAt(context.Background(), "a/head.json", []byte("1"), ""); err != nil || !at.IsZero() {
+		t.Fatalf("no clock: %v %v, want the zero time", at, err)
+	}
+	want := time.Date(2026, 11, 19, 12, 0, 0, 0, time.UTC)
+	d.Clock = func() time.Time { return want }
+	etag, at, err := d.PutAt(context.Background(), "b/head.json", []byte("1"), "")
+	if err != nil || !at.Equal(want) || etag == "" {
+		t.Fatalf("with a clock: %q %v %v, want %v", etag, at, err, want)
+	}
+	if _, at, err := d.PutAt(context.Background(), "b/head.json", []byte("2"), "stale"); err == nil || !at.IsZero() {
+		t.Fatalf("a lost condition: %v %v, want an error and no time", at, err)
+	}
+}

@@ -22,6 +22,7 @@ import (
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/lease/leasetest"
 	locktest "github.com/carlosframework/platform/internal/lease/locktest"
+	"github.com/carlosframework/platform/internal/replicagen"
 )
 
 // boxB makes this process box b, the successor in these tests.
@@ -30,7 +31,7 @@ func boxB() {
 }
 
 func acquireAsB(fx *locktest.LockFixture, prefix string, ttl time.Duration) (*lease.Held, error) {
-	return lease.AcquireHATTL(ctx, fx.Bucket, prefix, "", hafresh.Marker{V: 1, Lifetime: "L1"}, hafresh.Proofs{LocalEligible: func() bool { return true }}, ttl)
+	return lease.AcquireHATTL(ctx, fx.Bucket, prefix, "", hafresh.Marker{V: 1, Lifetime: "L1"}, hafresh.Proofs{GenerationsEligible: true, LocalEligible: func() bool { return true }}, ttl)
 }
 
 // The containment (2026-11-12) leaves the fast handovers alone: a clean
@@ -180,7 +181,7 @@ func TestUnsettledMarkerIsHeldForALeaseTerm(t *testing.T) {
 			boxB()
 		}
 		before := len(writes(fx))
-		_, err := lease.AcquireHATTL(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1, Lifetime: "L1"}, hafresh.Proofs{LocalEligible: func() bool { return true }}, ttl)
+		_, err := lease.AcquireHATTL(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1, Lifetime: "L1"}, hafresh.Proofs{GenerationsEligible: true, LocalEligible: func() bool { return true }}, ttl)
 		var he *lease.HeldError
 		if !errors.As(err, &he) || he.Owner != v.Lock.Owner || !he.ExpiresAt.Equal(opens) {
 			t.Fatalf("%s before the term: %v (want held by %q until %v)", who, err, v.Lock.Owner, opens)
@@ -212,6 +213,10 @@ func TestUnsettledMarkerIsHeldForALeaseTerm(t *testing.T) {
 // inside it (the partition heals), B restores it, and B's history
 // continues after it: nothing of B's is replaced. A write later than a
 // whole lease term is the residual risk storage generations close.
+//
+// The lock here is an ordinary one (no generations), so B waits even with
+// the switch's `fast` set: the slice-4 rows are for generations locks
+// only (TestUnsettledGenMarkerTakenAtOnce).
 func TestUnsettledMarkerKeepsALateWriteOutOfTheSuccessorsHistory(t *testing.T) {
 	const (
 		bucket = "data"
@@ -264,7 +269,7 @@ func TestUnsettledMarkerKeepsALateWriteOutOfTheSuccessorsHistory(t *testing.T) {
 	t.Setenv("AWS_CONFIG_FILE", filepath.Join(t.TempDir(), "absent"))
 	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "absent"))
 	t.Setenv("CARLOS_S3_ENDPOINT", srv.URL)
-	eligible := hafresh.Proofs{LocalEligible: func() bool { return true }}
+	eligible := hafresh.Proofs{GenerationsEligible: true, LocalEligible: func() bool { return true }, GenerationsFast: true}
 	acquire := func() (*lease.Held, error) {
 		return lease.AcquireHATTL(ctx, bucket, prefix, region, hafresh.Marker{V: 1, Lifetime: "L1"}, eligible, ttl)
 	}
@@ -368,6 +373,53 @@ func TestUnsettledMarkerKeepsALateWriteOutOfTheSuccessorsHistory(t *testing.T) {
 			t.Errorf("restore after B: %s %d, want %d", where, got, want)
 		}
 	}
+}
+
+// The same late write over a generations lock, with the switch's `fast`
+// (spec 2026-11-12 §5.3, §12 first item): no wait. A's final sync times
+// out with its upload at the server, unanswered, and its unclean marker
+// goes through. Without `fast` B is held until the marker opens, as
+// today. With it B takes at once, into a new generation copied from A's
+// at P; A's held upload lands afterwards, in A's generation. B's restore,
+// a resolution inside B's tenure, B's compaction and a restore through
+// head.json never see "a-only".
+func TestUnsettledGenMarkerTakenAtOnce(t *testing.T) {
+	const ttl = time.Hour // the wait without fast would outlast the test
+	haBox(t)
+	fx := newGenFixture(t)
+	lw := newLateWrites(t, fx)
+	a, aPath, aGen := genHolderA(t, fx, ttl)
+
+	// A's next transaction reaches the server unanswered; its release's
+	// final sync times out, and the marker goes through (lock.json is not
+	// partitioned).
+	lw.partition(replicagen.Prefix(fx.loc, aGen))
+	witnessExec(t, aPath, `INSERT INTO t (body) VALUES ('a-only')`)
+	closeCtx, cancel := context.WithTimeout(ctx, time.Second)
+	_ = a.Close(closeCtx)
+	cancel()
+	if len(lw.heldKeys()) == 0 {
+		t.Fatal("fixture: no write of A's reached the server")
+	}
+	v := fx.lockView(t)
+	m := v.Lock.Release
+	if m == nil || !m.Gen || m.Clean || m.Settled || m.Finalized || m.At.IsZero() {
+		t.Fatalf("A's marker %+v: want a generations marker, unclean and unsettled, with its time", m)
+	}
+
+	boxB()
+	fx.setPhase("b-held")
+	eligible := func() bool { return true }
+	requireHeldNothingWritten(t, fx, lw, ttl, hafresh.Proofs{GenerationsEligible: true, LocalEligible: eligible}, m.At.Add(ttl), "B without fast")
+
+	bHeld, err := acquireB(fx, ttl, hafresh.Proofs{GenerationsEligible: true, LocalEligible: eligible, GenerationsFast: true})
+	if err != nil {
+		t.Fatalf("B with fast: %v", err)
+	}
+	if !time.Now().Before(m.At.Add(ttl)) {
+		t.Fatal("fixture: A's marker opened before B's take")
+	}
+	successorOverLateWrite(t, fx, lw, bHeld, aGen, func() {})
 }
 
 func witnessExec(t *testing.T, path string, qs ...string) {

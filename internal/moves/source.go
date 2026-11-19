@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/replicagen"
 	"github.com/superfly/ltx"
 )
 
@@ -23,17 +24,15 @@ import (
 // finding 4). A generation of "" or hostclaim.RootGeneration is the root
 // layout: the level directories sit directly under the location.
 //
-// The generation prefix rule has twins: hostbox.GenerationPrefix (which
-// refuses the root generation and a holder with no session, so a source
-// copy cannot use it) and genselect's unexported prefix and coordinates.
-// The three change together.
+// The prefix is replicagen.Prefix, the rule hostbox.GenerationPrefix
+// (which refuses the root generation and a holder with no session, so a
+// source copy cannot use it) and genselect's prefix also use.
 func ReplicaSource(h hostclaim.Holder) (prefix string, keep func(rel string) bool) {
-	base := strings.TrimSuffix(h.Location, "/") + "/"
-	prefix = base
+	name := replicagen.Root
 	if g := h.Generation; g != "" && g != hostclaim.RootGeneration {
-		prefix = base + "g-" + g + "/"
+		name = replicagen.ClaimName(g)
 	}
-	return prefix, levelFile
+	return replicagen.Prefix(strings.TrimSuffix(h.Location, "/"), name), levelFile
 }
 
 // levelFile is ReplicaSource's keep: exactly two path parts, a level

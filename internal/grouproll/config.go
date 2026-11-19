@@ -32,6 +32,16 @@ type Config struct {
 	DataBucket *string `json:"data_bucket,omitempty"`
 	DataPrefix *string `json:"data_prefix,omitempty"`
 
+	// GenerationsFloor is the enforced floor of region HA storage
+	// generations (spec 2026-11-12 §9; ruling A, 2026-11-17). Unlike
+	// ha_floor it is a hard gate: while it is set, Floor and the roll's
+	// prepare refuse (floor_generations, never DR-4) a roll or replacement
+	// to a release below it, and Floor refuses while any edges file lacks
+	// replica-generations-1. The floor release is the first release that
+	// refuses a generations lock (slice 0, v0.39.0). nil is unset: today's
+	// behaviour.
+	GenerationsFloor *string `json:"generations_floor,omitempty"`
+
 	// SHA-pinned release mapping (§25.9). ReleasePublicKey keeps the
 	// config's text, surrounding space included, as the script does.
 	ReleasePublicKey *string  `json:"release_public_key,omitempty"`
@@ -72,7 +82,7 @@ var (
 var requiredKeys = []string{"deployment", "account", "region", "group", "group_arn", "hook",
 	"target_groups", "bucket", "document", "state_dir", "profile", "min_release"}
 
-var optionalKeys = []string{"ha_floor", "data_prefix", "data_bucket",
+var optionalKeys = []string{"ha_floor", "generations_floor", "data_prefix", "data_bucket",
 	"release_public_key", "release_channels", "release_platform", "fixed_boxes", "no_fixed_boxes"}
 
 // boxRef is a box reference as an edges key names it (EdgesKey).
@@ -177,6 +187,9 @@ func ValidateConfig(v any) (Config, error) {
 	if out.HAFloor, ok = optional("ha_floor", releaseVersion.MatchString); !ok {
 		return Config{}, invalid
 	}
+	if out.GenerationsFloor, ok = optional("generations_floor", releaseVersion.MatchString); !ok {
+		return Config{}, invalid
+	}
 	if out.DataBucket, ok = optional("data_bucket", Bucket.MatchString); !ok {
 		return Config{}, invalid
 	}
@@ -274,7 +287,7 @@ func (c Config) Map() map[string]any {
 		"profile": c.Profile, "min_release": c.MinRelease,
 	}
 	for k, p := range map[string]*string{
-		"ha_floor": c.HAFloor, "data_bucket": c.DataBucket, "data_prefix": c.DataPrefix,
+		"ha_floor": c.HAFloor, "generations_floor": c.GenerationsFloor, "data_bucket": c.DataBucket, "data_prefix": c.DataPrefix,
 		"release_public_key": c.ReleasePublicKey, "release_platform": c.ReleasePlatform,
 	} {
 		if p != nil {

@@ -3,6 +3,7 @@ package lease
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -266,4 +267,75 @@ func TestRenewAttemptUsesEarlierSafeUntil(t *testing.T) {
 	if _, err := rn.SafeUntil(); err == nil {
 		t.Error("expired handle retained SafeUntil")
 	}
+}
+
+// Task 11b, R1: the first renewal of a generations lock carries its take
+// bound (carlos_min_txid), even one that lands before the renewer's
+// constructor returns. The seam holds the constructor until the renew
+// loop's first write has landed, so a bound set after the workers start
+// would be missing from it.
+func TestRenewerFirstRenewalCarriesTheBound(t *testing.T) {
+	const ttl = 300 * time.Millisecond // a renewal every 100ms
+	backend := &lockStore{}
+	client := landedPuts{backend, make(chan struct{}, 1)}
+	leaser := lss3.NewLeaser()
+	leaser.SetClient(client)
+	leaser.TTL = ttl
+	lock, err := leaser.AcquireLease(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend.mu.Lock()
+	acquired := backend.puts
+	backend.mu.Unlock()
+	var first []byte
+	renewerStarted = func(*renewer) {
+		timeout := time.After(5 * time.Second)
+		for {
+			backend.mu.Lock()
+			if backend.puts > acquired {
+				first = append([]byte(nil), backend.body...)
+				backend.mu.Unlock()
+				return
+			}
+			backend.mu.Unlock()
+			select {
+			case <-client.landed:
+			case <-timeout:
+				return
+			}
+		}
+	}
+	t.Cleanup(func() { renewerStarted = nil })
+	rn := startRenewerGen(client, leaser, lock, "g-00000000000000000002", 77, time.Now(), marginForTTL(ttl))
+	renewerStarted = nil
+	t.Cleanup(func() {
+		if err := leaser.ReleaseLease(context.Background(), rn.stop()); err != nil {
+			t.Error(err)
+		}
+	})
+	if first == nil {
+		t.Fatal("fixture: no renewal landed while the constructor ran")
+	}
+	if !strings.Contains(string(first), `"carlos_min_txid":77`) || !strings.Contains(string(first), `"carlos_generation":"g-00000000000000000002"`) {
+		t.Fatalf("the first renewal wrote %s, want carlos_generation and carlos_min_txid 77", first)
+	}
+}
+
+// landedPuts is a lockStore that says on landed (without blocking) each
+// time a PUT has been applied.
+type landedPuts struct {
+	*lockStore
+	landed chan struct{}
+}
+
+func (s landedPuts) PutObject(ctx context.Context, p *s3.PutObjectInput, opts ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+	out, err := s.lockStore.PutObject(ctx, p, opts...)
+	if err == nil {
+		select {
+		case s.landed <- struct{}{}:
+		default:
+		}
+	}
+	return out, err
 }

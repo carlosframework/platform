@@ -3851,6 +3851,25 @@ the deployment bucket so you can read it off-box.
 carlos ops restore-verify
 ```
 
+`ha-generations` recovers a region HA host whose wake was refused
+(`ha_generation_refused`). Run it on a box as the carlos user. `list <host>`
+shows the host's head.json, each storage generation with its newest L0
+transaction, and its lock. `verify <host> --gen <g-N>` restores one
+generation into a temporary file, integrity-checks it and removes the file.
+Both only read. `point <host> --gen <g-N> --accept-loss-after <txid>` points
+the host at a generation head.json names or keeps in its history, and
+permanently gives up every transaction after `<txid>`, which must be that
+generation's newest L0 transaction. It runs the same verify first. Without
+`--yes` it is a dry run: it prints what is lost and the two documents it
+would write, head.json and then lock.json, and writes nothing. With `--yes`
+it writes head.json first. If lock.json then changed before its own write,
+point says that head.json was written and lock.json was not; run `list`
+again, then point again.
+
+```sh
+carlos ops ha-generations point shop.example.com --gen g-00000000000000000005 --accept-loss-after 120
+```
+
 ## Everything else
 
 `carlos help` belongs to all three roles above.

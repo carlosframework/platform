@@ -1,0 +1,9 @@
+package console
+
+import ls "github.com/benbjohnson/litestream/s3"
+
+func reader(bucket, loc string) *ls.ReplicaClient {
+	c := ls.NewReplicaClient()
+	c.Bucket, c.Path = bucket, loc
+	return c
+}

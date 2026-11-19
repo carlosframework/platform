@@ -53,6 +53,7 @@ func Commands() []*clireg.Node {
 		leaf("litestream", runLitestream),
 		leaf("restore-verify", runRestoreVerify),
 		leaf("hibernate-verify", runHibernateVerify),
+		haGenerationsCommand(),
 	}
 }
 
@@ -90,6 +91,13 @@ func usage() {
                              replication the activator owns under its lease.
                              Publishes a per-host verdict to the deployment
                              bucket so the result is readable off-box.
+  carlos ops ha-generations list|verify|point <host>
+                             recover a region HA host whose wake was
+                             refused (ha_generation_refused): list its
+                             storage generations, verify one, or point the
+                             host at one. point permanently gives up every
+                             transaction after the one you name and writes
+                             nothing without --yes.
 
 No verb for your task? Extend ops in a small PR — never a hand-run sequence
 reconstructed from docs.

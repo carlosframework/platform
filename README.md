@@ -341,6 +341,17 @@ own rollback: it stops new non-home regions and keeps existing ones in force.
 
 The first release that understands app regions is v0.23.0.
 
+**Storage generations rollback floor.** Before the first group in a
+deployment switches on region HA storage generations
+(`CARLOS_HA_GENERATIONS`), the console must be at the release that
+carries them or later. Never roll the console back below that release
+while any host has `head.json`: an older console reads the host's root
+folder, so its database door, backups, seed copies and drills return stale
+data with no error for up to 7 days, and report no replica once the root
+folder is deleted. Name the same release in the console roll recipe in
+carloku-infrastructure. The runbook's Storage generations section
+(docs/region-ha-runbook.md) has the rest of the floor.
+
 **The hostname history.** Once app regions are on, a hostname that has
 held an app's data is never given to a new instance again, in any region.
 Its old data may still sit in a bucket or on a box, and a new instance with

@@ -67,11 +67,31 @@ type prefix struct {
 	Gen     int
 	Files   files
 	Planted bool
+
+	// Storage generations (generations_test.go): GenMode is the switch,
+	// on (fast) for every box; Head is head.json (nil: absent, the root
+	// layout); Gens the g-* generations. The root layout's own LTX files
+	// are Chain above, the generation @root, until RootRetired.
+	GenMode     bool
+	Head        *headObj
+	Gens        map[string]*generation
+	RootRetired bool
 }
 
 // empty is lease.PrefixEmpty: nothing at all stored under the prefix but
-// lock.json (one LIST, max-keys 1).
-func (p *prefix) empty() bool { return len(p.Chain) == 0 && p.Gen == 0 && !p.Planted }
+// lock.json (one LIST, max-keys 1): no root LTX file, manifest, head.json
+// or generation object.
+func (p *prefix) empty() bool {
+	if len(p.Chain) != 0 || p.Gen != 0 || p.Planted || p.Head != nil {
+		return false
+	}
+	for _, g := range p.Gens {
+		if len(g.Objs) > 0 {
+			return false
+		}
+	}
+	return true
+}
 
 // localCopy is one box's local state of a host: the database file's
 // identity, its WAL, its position and content, the files tree, and the
@@ -136,6 +156,7 @@ type publisher struct {
 	Last     files
 	Inflight *snapshot
 	Broken   bool
+	GenHost  bool // a generations holder's: I1g's manifest half applies
 }
 
 // entry is an awake host in an agent's memory: the lease it holds (ETag,
@@ -143,6 +164,12 @@ type publisher struct {
 // uploaded position and the files publisher. Releasing is set once the
 // sleep has stopped the main unit, while the release waits for the host's
 // slice to read empty.
+//
+// A generations lock's entry also carries GenName (the lock's
+// carlos_generation, g-N), its take (Take), whether the take has switched
+// head.json (Switched: only then does it serve and replicate), and the
+// generation it replicates into (ReplGen: g-N, or G under the
+// gen-new-prefix mutation).
 type entry struct {
 	Host      string
 	HA        bool
@@ -153,7 +180,16 @@ type entry struct {
 	Uploaded  uint64
 	Pub       *publisher
 	Releasing *sleepOpts
+	GenName   string
+	ReplGen   string
+	Take      *genTake
+	Switched  bool
+	MinTXID   uint64 // the held lock's carlos_min_txid: the take's bound, until it switches
 }
+
+// taking reports whether e is a generations take that has not switched:
+// it holds the lease and neither serves nor replicates.
+func (e *entry) taking() bool { return e.Take != nil && !e.Switched }
 
 // obligation is an owed marker write: Body to the host's lock.json,
 // If-Match ETag.
@@ -211,6 +247,7 @@ type box struct {
 	Disk         map[string]*obligation
 	Pending      map[string]*pending
 	Strays       []*publisher
+	Retire       []*retirePass
 }
 
 type world struct {
@@ -240,6 +277,13 @@ type world struct {
 	// the confirmer (ownerTerminated), which the rules change.
 	terminated map[string]int
 	visibleAt  map[string]int
+
+	// genFlip is the step each host's generations switch turns on, for the
+	// hosts migrated mid-walk; cleanBound is I2g's oracle, the TXID of the
+	// last clean release a take of a generations host must reach (cleared
+	// by a switch).
+	genFlip    map[string]int
+	cleanBound map[string]uint64
 
 	// late are the uploads dead agent processes had in flight, each landing
 	// at its step (lateUpload).
@@ -297,7 +341,20 @@ func newWorld(seed int64, verbose bool) *world {
 			}
 		}
 	}
-	w.logf("world seed %d: %d boxes, hosts %v, stale negative entries %s, terminations %v", seed, n, w.hosts, w.staleString(), w.terminations)
+	// Storage generations: a third of the hosts stay off, a third are born
+	// generations, a third turn on mid-walk (the migration from @root).
+	var gens []string
+	for _, h := range w.hosts {
+		switch w.rng.Intn(3) {
+		case 1:
+			w.genOn(h)
+			gens = append(gens, h)
+		case 2:
+			w.genFlip[h] = 50 + w.rng.Intn(chaosSteps-50)
+			gens = append(gens, fmt.Sprintf("%s@%d", h, w.genFlip[h]))
+		}
+	}
+	w.logf("world seed %d: %d boxes, hosts %v, stale negative entries %s, terminations %v, generations %v", seed, n, w.hosts, w.staleString(), w.terminations, gens)
 	return w
 }
 
@@ -316,6 +373,8 @@ func newWorldN(seed int64, rng *rand.Rand, n int, hosts []string) *world {
 
 		terminated: map[string]int{},
 		visibleAt:  map[string]int{},
+		genFlip:    map[string]int{},
+		cleanBound: map[string]uint64{},
 	}
 	for _, h := range hosts {
 		w.s3[h] = &prefix{}
@@ -429,7 +488,14 @@ func (w *world) deleteLock(h, etag string) bool {
 // leaseBody is the lock.json a take or a renewal writes (litestream.Lease's
 // JSON: generation, expires_at, owner).
 func (w *world) leaseBody(gen int64, owner string, expires time.Time) []byte {
-	b, err := json.Marshal(hafresh.Lock{Generation: gen, ExpiresAt: expires, Owner: owner})
+	return w.leaseBodyG(gen, owner, expires, "", 0)
+}
+
+// leaseBodyG is leaseBody for a storage-generations lock: carlos_generation
+// genName ("" writes none) and carlos_min_txid minTXID, the take's bound
+// (0 writes none).
+func (w *world) leaseBodyG(gen int64, owner string, expires time.Time, genName string, minTXID uint64) []byte {
+	b, err := json.Marshal(hafresh.Lock{Generation: gen, ExpiresAt: expires, Owner: owner, GenName: genName, MinTXID: minTXID})
 	if err != nil {
 		panic(err)
 	}
@@ -442,9 +508,9 @@ func (w *world) lockString(h string) string {
 	case v.Absent:
 		return "absent"
 	case v.Lock.Release != nil:
-		return fmt.Sprintf("marker{box %s clean %v txid %d gen %d}", v.Lock.Release.Box, v.Lock.Release.Clean, v.Lock.Release.TXID, v.Lock.Generation)
+		return fmt.Sprintf("marker{box %s clean %v txid %d gen %d g %v min %d}", v.Lock.Release.Box, v.Lock.Release.Clean, v.Lock.Release.TXID, v.Lock.Generation, v.Lock.Release.Gen, v.Lock.Release.MinTXID)
 	}
-	return fmt.Sprintf("lease{%s gen %d expires %s %s}", v.Lock.Owner, v.Lock.Generation, v.Lock.ExpiresAt.Sub(epoch), v.ETag)
+	return fmt.Sprintf("lease{%s gen %d %s min %d expires %s %s}", v.Lock.Owner, v.Lock.Generation, v.Lock.GenName, v.Lock.MinTXID, v.Lock.ExpiresAt.Sub(epoch), v.ETag)
 }
 
 // ---- EC2 ----
@@ -554,12 +620,18 @@ func (w *world) tick() {
 		if b.Agent != agentUp {
 			continue
 		}
+		w.tickTakes(b)
+		w.tickRetire(b)
 		for _, h := range w.hosts {
 			if e := b.Entries[h]; e != nil && e.Releasing != nil {
 				w.tryRelease(b, h)
 			}
 			e := b.Entries[h]
 			if e == nil {
+				continue
+			}
+			if e.taking() {
+				w.renew(b, h)
 				continue
 			}
 			if e.Pub != nil {
@@ -585,6 +657,11 @@ func (w *world) tick() {
 // invariants.
 func (w *world) doStep() {
 	w.step++
+	for _, h := range w.hosts {
+		if at, ok := w.genFlip[h]; ok && at == w.step {
+			w.genOn(h)
+		}
+	}
 	w.tick()
 	a := w.pick()
 	if a != nil {

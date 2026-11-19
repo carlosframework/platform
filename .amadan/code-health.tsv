@@ -1242,6 +1242,7 @@ sleep	internal/lease_test	TestUnsettledMarkerKeepsALateWriteOutOfTheSuccessorsHi
 sleep	internal/lease_test	TestWriteFenceFiresAfterAnEarlierLoss	time.Sleep	1
 sleep	internal/lease_test	TestWriteFenceReleaseKeepsItsDeadlineBehindAHungUpload	time.Sleep	2
 sleep	internal/lease_test	TestWriteFenceTripsWithFailingUploads	time.Sleep	1
+sleep	internal/lease_test	awaitOpenPasses	time.Sleep	1	# raised: replaces 4 generations-test sleeps; litestream retries its Open compaction pass on a fixed 1 s timer and signals neither pass
 sleep	internal/lease_test	delayPutAck	time.Sleep	1
 sleep	internal/mailer	TestMailerConcurrencyLimit	time.Sleep	1
 sleep	internal/mailer	TestMailerPerSenderInFlight	time.Sleep	2
@@ -2072,6 +2073,7 @@ host-context	internal/host	RunSystemApply	context.Background	1
 host-context	internal/host	RunSystemBoxPublishRecord	context.Background	1
 host-context	internal/host	RunSystemEdge	context.Background	1
 host-context	internal/host	RunSystemFiles	context.Background	1
+host-context	internal/host	RunSystemGenerationsAllowsPrev	context.Background	1	# raised: the recovery unit's generations floor gate, proxy-allows-prev's shape (a box verb entry with no caller context)
 host-context	internal/host	RunSystemGuardArm	context.Background	3
 host-context	internal/host	RunSystemGuardExec	context.Background	2
 host-context	internal/host	RunSystemInstallChannel	context.Background	1

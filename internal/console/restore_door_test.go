@@ -41,9 +41,9 @@ func doorOver(t *testing.T, p *proofFx) *doorFx {
 	root := t.TempDir()
 	srv := p.fx.srv
 	srv.cfg.HibernatePrefix = "instances"
-	srv.dbReplica = func(_ context.Context, prefix string) (replicaReader, error) {
+	srv.dbReplica = rootReplica(func(_ context.Context, prefix string) (replicaReader, error) {
 		return lsfile.NewReplicaClient(filepath.Join(root, prefix)), nil
-	}
+	})
 	return &doorFx{proofFx: p, root: root}
 }
 

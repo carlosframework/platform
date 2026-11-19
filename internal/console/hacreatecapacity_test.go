@@ -106,9 +106,9 @@ func capacityFixture(t *testing.T, mode string) capacityDoorFixture {
 	f.fx.srv.cfg.SeedData = release.NewDirStore(t.TempDir())
 	f.fx.srv.cfg.HibernateBucket = "test-data"
 	root := t.TempDir()
-	f.fx.srv.dbReplica = func(_ context.Context, prefix string) (replicaReader, error) {
+	f.fx.srv.dbReplica = rootReplica(func(_ context.Context, prefix string) (replicaReader, error) {
 		return lsfile.NewReplicaClient(filepath.Join(root, prefix)), nil
-	}
+	})
 	m := titoManifest()
 	m.Pool = ""
 	m.Regions = nil

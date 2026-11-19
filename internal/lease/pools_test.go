@@ -31,7 +31,7 @@ func TestAcquireHAPoolEligibility(t *testing.T) {
 				fx.PutLock("instances/h", leaseBody(hafresh.OwnerFor(hafresh.Self{Ref: "b", IID: "i-b"}, 1, true), expires))
 			}
 			calls := 0
-			p := hafresh.Proofs{SameBoxEmpty: func() (bool, error) { calls++; return true, nil }, OwnerTerminated: func(string) (bool, error) { calls++; return true, nil }}
+			p := hafresh.Proofs{GenerationsEligible: true, SameBoxEmpty: func() (bool, error) { calls++; return true, nil }, OwnerTerminated: func(string) (bool, error) { calls++; return true, nil }}
 			h, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{}, p)
 			if h != nil {
 				h.Release(ctx)
@@ -59,7 +59,7 @@ func TestPoolWithdrawalBetweenCASRounds(t *testing.T) {
 			eligible = false
 		}
 	})
-	p := hafresh.Proofs{LocalEligible: func() bool { return eligible }}
+	p := hafresh.Proofs{GenerationsEligible: true, LocalEligible: func() bool { return eligible }}
 	h, err := lease.AcquireHAForDuty(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{}, p, func(hafresh.View) error { allows++; return nil })
 	if h != nil {
 		h.Release(ctx)
@@ -75,7 +75,7 @@ func TestPoolRefusalLeavesOwedReleaseForRetry(t *testing.T) {
 	now := time.Now()
 	t.Cleanup(lease.SetOwedClockForTest(func() time.Time { return now }))
 	fx := locktest.NewLockFixture(t)
-	h, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{}, hafresh.Proofs{LocalEligible: func() bool { return true }})
+	h, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{}, hafresh.Proofs{GenerationsEligible: true, LocalEligible: func() bool { return true }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +87,7 @@ func TestPoolRefusalLeavesOwedReleaseForRetry(t *testing.T) {
 		t.Fatal("missing obligation")
 	}
 	before := len(fx.Requests())
-	_, err = lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{}, hafresh.Proofs{LocalEligible: func() bool { return false }})
+	_, err = lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{}, hafresh.Proofs{GenerationsEligible: true, LocalEligible: func() bool { return false }})
 	var refused *lease.RefusedError
 	if !errors.As(err, &refused) || refused.Reason != hafresh.ReasonPoolIneligible || len(fx.Requests()) != before || len(lease.PendingObligations()) != 1 {
 		t.Fatalf("err=%v requests=%v", err, fx.Requests()[before:])

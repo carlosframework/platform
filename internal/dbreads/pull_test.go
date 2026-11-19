@@ -16,6 +16,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/dbdoor"
 	"github.com/carlosframework/platform/internal/dbdoor/dbdoortest"
+	"github.com/carlosframework/platform/internal/lease"
 )
 
 // sendPullPlan sends a pull header and the planned files; it returns the
@@ -241,7 +242,7 @@ func TestPullTooLargeAndNoChunkBeforeCheckB(t *testing.T) {
 	hook := &stageHook{ReplicaReader: lsfile.NewReplicaClient(fx2.replica), stage: "after the last byte",
 		lastSpan: dbdoor.Span(last.MinTXID, last.MaxTXID), change: func() { r := fx2.record(); r.Region = "ie"; fx2.putRecord(r) }}
 	b, w := fx2.agent("uk-1", func(c *AgentConfig, _ *inProcWorkers) {
-		c.OpenReplica = func(context.Context, string) (dbdoor.ReplicaReader, error) { return hook, nil }
+		c.OpenReplica = func(context.Context, string, time.Time) (lease.Resolved, error) { return resolvedRoot(hook), nil }
 	})
 	req2 := fx2.pullRequest("")
 	fx2.submit(req2)

@@ -523,12 +523,18 @@ func TestSuspectWindowSharesRevalidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Storage generations: the same release, and a held lock, in the
+	// generations formats end the backoff exactly as the ordinary ones do.
+	releasedGen := genView(t, formatMarker(t, true, hafresh.Marker{V: 1, Box: "b", IID: "i-b", Clean: true}))
+	heldGen := genView(t, formatHeld(t, true, heldByB, time.Now().Add(time.Hour)))
 	for _, tc := range []struct {
 		name string
 		read holderRead
 		free bool
 	}{
 		{"released", holderRead{View: &released}, true},
+		{"released, generations marker", holderRead{View: &releasedGen}, true},
+		{"held, generations lock", holderRead{Ref: "b", View: &heldGen}, false},
 		{"absent", holderRead{View: &hafresh.View{Absent: true}}, true},
 		{"held", holderRead{Ref: "b", View: &hafresh.View{Lock: hafresh.Lock{ExpiresAt: time.Now().Add(time.Hour)}}}, false},
 		{"different holder", holderRead{Ref: "c", View: &hafresh.View{Lock: hafresh.Lock{ExpiresAt: time.Now().Add(time.Hour)}}}, false},

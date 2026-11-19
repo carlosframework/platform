@@ -13,14 +13,21 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"net"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/benbjohnson/litestream"
+	"github.com/superfly/ltx"
+
 	"github.com/carlosframework/platform/internal/dbdoor"
 	"github.com/carlosframework/platform/internal/dbreads"
+	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/replicagen"
 )
 
 type Options struct {
@@ -29,8 +36,10 @@ type Options struct {
 	Box             string
 	Pub             ed25519.PublicKey
 	HibernatePrefix string
-	OpenReplica     func(ctx context.Context, prefix string) (dbdoor.ReplicaReader, error)
-	MaxRestored     int64
+	// OpenReplica opens a root-layout replica at prefix: the box reads it
+	// as a resolution of the root generation, at any time.
+	OpenReplica func(ctx context.Context, prefix string) (dbdoor.ReplicaReader, error)
+	MaxRestored int64
 	// Worker's Scratch, Exit and Self are filled in when empty.
 	Worker dbreads.WorkerOptions
 }
@@ -60,7 +69,7 @@ func Start(t testing.TB, o Options) *Box {
 	}
 	b.Agent = dbreads.NewAgent(dbreads.AgentConfig{
 		Store: o.Store, Region: o.Region, Box: o.Box, Boot: "boot-" + o.Box, Pub: o.Pub,
-		HibernatePrefix: o.HibernatePrefix, OpenReplica: o.OpenReplica,
+		HibernatePrefix: o.HibernatePrefix, OpenReplica: rootResolver(o.OpenReplica),
 		DialWorker: b.dial, Units: b.units,
 		Free:        func() (uint64, uint64, error) { return 100 << 30, 200 << 30, nil },
 		MaxRestored: o.MaxRestored, Jitter: func() time.Duration { return 0 }, Logf: t.Logf,
@@ -157,3 +166,36 @@ func Answer(t testing.TB, store release.Store, id string, priv *ecdh.PrivateKey,
 	}
 	return out.Bytes(), s, r
 }
+
+// rootResolver is open as the agent's resolver: every read binds the
+// root generation of the replica open returns.
+func rootResolver(open func(ctx context.Context, prefix string) (dbdoor.ReplicaReader, error)) func(context.Context, string, time.Time) (lease.Resolved, error) {
+	if open == nil {
+		return nil
+	}
+	return func(ctx context.Context, prefix string, _ time.Time) (lease.Resolved, error) {
+		rd, err := open(ctx, prefix)
+		if err != nil {
+			return lease.Resolved{}, err
+		}
+		if c, ok := rd.(litestream.ReplicaClient); ok {
+			return lease.Resolved{Generation: replicagen.Root, Client: c}, nil
+		}
+		return lease.Resolved{Generation: replicagen.Root, Client: readerClient{rd}}, nil
+	}
+}
+
+// readerClient is a list-and-open reader as a full client; its writes
+// have no body.
+type readerClient struct{ dbdoor.ReplicaReader }
+
+func (readerClient) Type() string               { return "dbreadstest" }
+func (readerClient) Init(context.Context) error { return nil }
+func (readerClient) SetLogger(*slog.Logger)     {}
+func (readerClient) WriteLTXFile(context.Context, int, ltx.TXID, ltx.TXID, io.Reader) (*ltx.FileInfo, error) {
+	return nil, lease.ErrReadOnlyReplica
+}
+func (readerClient) DeleteLTXFiles(context.Context, []*ltx.FileInfo) error {
+	return lease.ErrReadOnlyReplica
+}
+func (readerClient) DeleteAll(context.Context) error { return lease.ErrReadOnlyReplica }

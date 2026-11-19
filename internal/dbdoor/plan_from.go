@@ -15,8 +15,8 @@ import (
 )
 
 // ReplicaReader is the read half of a litestream replica client: the two
-// methods a door or a planner may hold. A *lss3.ReplicaClient from
-// lease.ReadReplicaClient is one; so is a file replica client.
+// methods a door or a planner may hold. The read-only client
+// lease.ResolveReplica binds is one; so is a file replica client.
 type ReplicaReader interface {
 	LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error)
 	OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error)

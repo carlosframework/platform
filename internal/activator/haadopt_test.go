@@ -7,6 +7,7 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -135,6 +136,51 @@ func TestHAAdoptAuthority(t *testing.T) {
 		})
 	}
 }
+
+// The adoption acquire marks the host adoption-held for the same-box fast
+// row (sameBoxEmptyLive) and clears it once its release succeeds; a
+// release that fails leaves it marked, since the lock may still be this
+// process's until it expires.
+func TestHAAdoptMarksTheHostAdoptionHeld(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		fail bool
+	}{{"released", false}, {"release failed", true}} {
+		t.Run(c.name, func(t *testing.T) {
+			s, req := haAdoptionFixture(t)
+			ctx := context.Background()
+			if c.fail {
+				s.fx.FailNextMatching("PUT", 503, func(k string, b []byte) bool { return strings.Contains(string(b), "carlos_release") })
+			}
+			// The release's marker write on lock.json comes while the
+			// adoption still holds the lock.
+			var mu sync.Mutex
+			during := false
+			s.fx.BeforeWrite(func(method, key string) {
+				if strings.HasSuffix(key, "/lock.json") && s.b.sameBox.isAdoptionHeld(s.rt.Host) {
+					mu.Lock()
+					during = true
+					mu.Unlock()
+				}
+			})
+			got, err := s.a.AdoptHost(ctx, s.rt, req)
+			if c.fail != (got == Deferred) {
+				t.Fatalf("adopt %v %v", got, err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			// A failed release's marker PUT is refused before the write
+			// hook runs; the mark left set below shows it there.
+			if !during && !c.fail {
+				t.Fatal("the host was not adoption-held while the adoption held the lock")
+			}
+			if after := s.b.sameBox.isAdoptionHeld(s.rt.Host); after != c.fail {
+				t.Fatalf("adoption-held after the adoption: %v, want %v", after, c.fail)
+			}
+		})
+	}
+}
+
 func TestHAAdoptReplay(t *testing.T) {
 	s, req := haAdoptionFixture(t)
 	ctx := context.Background()

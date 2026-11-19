@@ -1343,6 +1343,38 @@ func TestEdgesFileSecretsKeyFingerprint(t *testing.T) {
 	}
 }
 
+// replica-generations-1 (region HA storage generations, §9): every box at
+// this release publishes it, whatever its switches, so the gate can see
+// that a pool is ready before generations are turned on for it.
+func TestEdgesFilePublishesGenerationsCapability(t *testing.T) {
+	for _, env := range []map[string]string{
+		{},
+		{"CARLOS_REGION_HA": "1"},
+		{"CARLOS_HA_GENERATIONS": "on"},
+		{"CARLOS_HA_GENERATIONS": "0", "CARLOS_REGION_HA": "0"},
+	} {
+		caps := edgesFileCapabilities(func(k string) string { return env[k] })
+		if n := slices.Index(caps, "replica-generations-1"); n < 0 || slices.Index(caps[n+1:], "replica-generations-1") >= 0 {
+			t.Fatalf("%v: capabilities %v, want replica-generations-1 once", env, caps)
+		}
+	}
+	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+	seedRoute(t, reg, "app.example.com")
+	ident := edgesFile{Box: "annie", BoxID: "annie", Capabilities: edgesFileCapabilities(func(string) string { return "" })}
+	var last []byte
+	if err := edgesFileWrite(context.Background(), s, reg, ident, "203.0.113.10", &last, false); err != nil {
+		t.Fatal(err)
+	}
+	body, _, err := s.Get(context.Background(), edgesFileKey("annie"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f edgesfile.PlacementView
+	if err := json.Unmarshal(body, &f); err != nil || !slices.Contains(f.Capabilities, "replica-generations-1") {
+		t.Fatalf("published capabilities %v (%v)", f.Capabilities, err)
+	}
+}
+
 func TestEdgesFileCapabilityFollowsTheFlag(t *testing.T) {
 	env := func(v string) func(string) string {
 		return func(k string) string {
@@ -1352,14 +1384,15 @@ func TestEdgesFileCapabilityFollowsTheFlag(t *testing.T) {
 			return ""
 		}
 	}
-	// lifetimes-1 is the lifetimes cutover's box floor, published always.
-	if got := edgesFileCapabilities(env("")); !slices.Equal(got, []string{"lifetimes-1", "names-2"}) {
+	// lifetimes-1 is the lifetimes cutover's box floor, published always,
+	// as is replica-generations-1, the storage generations floor.
+	if got := edgesFileCapabilities(env("")); !slices.Equal(got, []string{"lifetimes-1", "replica-generations-1", "names-2"}) {
 		t.Fatalf("unset: %v", got)
 	}
-	if got := edgesFileCapabilities(env("1")); !slices.Equal(got, []string{"lifetimes-1", "region-ha-1", "names-2"}) {
+	if got := edgesFileCapabilities(env("1")); !slices.Equal(got, []string{"lifetimes-1", "replica-generations-1", "region-ha-1", "names-2"}) {
 		t.Fatalf("set: %v", got)
 	}
-	if got := edgesFileCapabilities(env("0")); !slices.Equal(got, []string{"lifetimes-1", "names-2"}) {
+	if got := edgesFileCapabilities(env("0")); !slices.Equal(got, []string{"lifetimes-1", "replica-generations-1", "names-2"}) {
 		t.Fatalf("\"0\" is off: %v", got)
 	}
 }
@@ -1383,8 +1416,8 @@ func TestEdgesFilePublishesTheLifetimesFloor(t *testing.T) {
 		t.Fatal(err)
 	}
 	var f edgesfile.PlacementView
-	if err := json.Unmarshal(b1, &f); err != nil || !slices.Equal(f.Capabilities, []string{capLifetimes1, edgesfile.NamesCapability}) {
-		t.Fatalf("capabilities = %v (%v), want [lifetimes-1 names-2]", f.Capabilities, err)
+	if err := json.Unmarshal(b1, &f); err != nil || !slices.Equal(f.Capabilities, []string{capLifetimes1, capReplicaGenerations1, edgesfile.NamesCapability}) {
+		t.Fatalf("capabilities = %v (%v), want [lifetimes-1 replica-generations-1 names-2]", f.Capabilities, err)
 	}
 	if err := edgesFileWrite(context.Background(), s, reg, ident, "203.0.113.10", &last, false); err != nil {
 		t.Fatal(err)

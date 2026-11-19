@@ -238,10 +238,10 @@ func TestBackupsForReadsPositionAndHistory(t *testing.T) {
 
 func TestBackupsForNotShownNeverReadsBucket(t *testing.T) {
 	fx := dbFixture(t)
-	fx.srv.dbReplica = func(context.Context, string) (replicaReader, error) {
+	fx.srv.dbReplica = rootReplica(func(context.Context, string) (replicaReader, error) {
 		t.Error("dbReplica called for a record the door does not read")
 		return nil, errors.New("no")
-	}
+	})
 	for _, row := range backupsRows() {
 		if row.class == backupReplicated {
 			continue
@@ -295,10 +295,10 @@ func TestBackupsForHostClaimReadsNothing(t *testing.T) {
 	fx := dbFixture(t)
 	fx.replicate(t, dbTestHost, 1)
 	fx.srv.cfg.HostClaim = true
-	fx.srv.dbReplica = func(context.Context, string) (replicaReader, error) {
+	fx.srv.dbReplica = rootReplica(func(context.Context, string) (replicaReader, error) {
 		t.Error("dbReplica called with host claims on")
 		return nil, errors.New("no")
-	}
+	})
 	v := fx.srv.backupsFor(t.Context(), provision.Record{Host: dbTestHost, Region: fx.srv.cfg.Region, Hibernate: backupsYes()})
 	if v.Class != backupNotShown || v.Reason != "unavailable" || v.CopiedTo != nil {
 		t.Fatalf("view = %+v, want not_shown/unavailable", v)
@@ -371,7 +371,7 @@ func TestBackupsForBounds(t *testing.T) {
 		return provision.Record{Host: slug + ".go.tito.io", Hibernate: backupsYes()}
 	}
 	serve := func(fx *dbFx, m map[string]replicaReader, opens *atomic.Int32) {
-		fx.srv.dbReplica = func(_ context.Context, prefix string) (replicaReader, error) {
+		fx.srv.dbReplica = rootReplica(func(_ context.Context, prefix string) (replicaReader, error) {
 			opens.Add(1)
 			rd, ok := m[prefix]
 			if !ok {
@@ -379,7 +379,7 @@ func TestBackupsForBounds(t *testing.T) {
 				return nil, errors.New("unexpected prefix")
 			}
 			return rd, nil
-		}
+		})
 	}
 
 	t.Run("file cap", func(t *testing.T) {
@@ -418,11 +418,11 @@ func TestBackupsForBounds(t *testing.T) {
 		fx := dbFixture(t)
 		fx.srv.backups.deadline = 50 * time.Millisecond
 		opens := new(atomic.Int32)
-		fx.srv.dbReplica = func(ctx context.Context, _ string) (replicaReader, error) {
+		fx.srv.dbReplica = rootReplica(func(ctx context.Context, _ string) (replicaReader, error) {
 			opens.Add(1)
 			<-ctx.Done()
 			return nil, ctx.Err()
-		}
+		})
 		v := fx.srv.backupsFor(t.Context(), rec("setup"))
 		if v.Class != backupNotShown || v.Reason != "too_large_to_plan" {
 			t.Fatalf("setup past the deadline = %+v, want not_shown/too_large_to_plan", v)
@@ -484,10 +484,10 @@ func TestBackupsForBounds(t *testing.T) {
 	t.Run("a failed read is unavailable and not kept", func(t *testing.T) {
 		fx := dbFixture(t)
 		opens := new(atomic.Int32)
-		fx.srv.dbReplica = func(context.Context, string) (replicaReader, error) {
+		fx.srv.dbReplica = rootReplica(func(context.Context, string) (replicaReader, error) {
 			opens.Add(1)
 			return nil, errors.New("s3: something broke")
-		}
+		})
 		for i := 1; i <= 2; i++ {
 			v := fx.srv.backupsFor(t.Context(), rec("broken"))
 			if v.Class != backupNotShown || v.Reason != "unavailable" {

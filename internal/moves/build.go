@@ -68,9 +68,8 @@ type BuildIntent struct {
 
 // GenerationPrefix is `<location>/g-<op>/`: the prepared generation a move
 // (or a relocation) installs under a holder's location. The location is
-// normalised with TrimSuffix(location, "/") + "/" through ReplicaSource,
-// whose rule this shares with hostbox.GenerationPrefix and genselect's
-// prefix; the four change together (G24, I73).
+// normalised through ReplicaSource, whose rule is replicagen.Prefix, the
+// one hostbox.GenerationPrefix and genselect's prefix also use (G24, I73).
 func GenerationPrefix(location, op string) string {
 	prefix, _ := ReplicaSource(hostclaim.Holder{Location: location, Generation: op})
 	return prefix

@@ -10,6 +10,7 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 
 	"github.com/carlosframework/platform/internal/hafresh"
+	"github.com/carlosframework/platform/internal/replicagen"
 )
 
 // ---- the acquire (lease.AcquireHA, classifyAndTake; Tasks 6 and 9) ----
@@ -41,15 +42,28 @@ func (w *world) decideAcquire(b *box, h string, v hafresh.View) hafresh.Decision
 		proof = func() (bool, error) { return true, nil }
 	}
 	if !on("takeover-before-expiry") && !v.Absent && v.Lock.Release == nil && !w.now().After(v.Lock.ExpiresAt) {
+		o, ok := hafresh.ParseOwner(v.Lock.Owner)
+		if v.Generations() && ok && o.IID != "" {
+			// A generations lock under fast: a caller that takes the
+			// unexpired lock without the termination or emptiness proof the
+			// fast rows require.
+			return hafresh.Decision{Action: hafresh.ActTake, Reason: "unexpired, unproven"}
+		}
 		// A caller that asks EC2 first and treats a confirmed termination
 		// as the lease's end: it hands the table an expiry in the past.
-		if o, ok := hafresh.ParseOwner(v.Lock.Owner); ok && o.IID != "" && o.IID != b.Self.IID {
+		if ok && o.IID != "" && o.IID != b.Self.IID {
 			if gone, err := w.ownerTerminated(o.IID); err == nil && gone {
 				v.Lock.ExpiresAt = w.now().Add(-tick)
 			}
 		}
 	}
-	d := hafresh.DecideAcquire(v, b.Self, w.now(), ttlTicks*tick, hafresh.Proofs{LocalEligible: func() bool { return true }, SameBoxEmpty: proof, OwnerTerminated: w.ownerTerminated})
+	// Every box is a group member eligible for generations locks (Option A:
+	// GenerationsEligible); a fixed box's refusal is hafresh's own test.
+	// GenerationsFast is every box's switch, `fast`: it changes the table
+	// only for a generations lock (View.Generations), which a host in
+	// generations mode writes (take). For any other lock the table is the
+	// one above it, whatever the flag says.
+	d := hafresh.DecideAcquire(v, b.Self, w.now(), ttlTicks*tick, hafresh.Proofs{LocalEligible: func() bool { return true }, SameBoxEmpty: proof, OwnerTerminated: w.ownerTerminated, GenerationsEligible: true, GenerationsFast: true})
 	if !on("expiry-authorizes") && d.Action == hafresh.ActRefuse && d.Reason == hafresh.ReasonOtherExpired {
 		d = hafresh.Decision{Action: hafresh.ActTake, Reason: "expired"}
 	}
@@ -75,17 +89,28 @@ func (w *world) classify(b *box, h string, v hafresh.View) string {
 }
 
 // take writes the next lease over v, conditional on it, owned by b's agent
-// process: generation 1 over an absent lock, v's plus one otherwise.
+// process: generation 1 over an absent lock, v's plus one otherwise. An HA
+// take writes a generations lock (carlos_generation g-N) when the host's
+// switch is on, or over a generations lock (the mode is sticky).
 func (w *world) take(b *box, h string, v hafresh.View, ha bool) *entry {
 	gen := int64(1)
 	if !v.Absent {
 		gen = v.Lock.Generation + 1
 	}
+	name, bound := "", uint64(0)
+	if ha && (w.s3[h].GenMode || v.Generations()) {
+		name = replicagen.Name(gen)
+		if on("gen-held-bound") {
+			// The take's bound, in the held lock (carlos_min_txid): a
+			// marker's, or the one a dead holder's lock already carried.
+			bound = v.TakeBound()
+		}
+	}
 	expires := w.now().Add(ttlTicks * tick)
-	if !w.putLock(h, w.leaseBody(gen, hafresh.OwnerFor(b.Self, b.PID, ha), expires), v) {
+	if !w.putLock(h, w.leaseBodyG(gen, hafresh.OwnerFor(b.Self, b.PID, ha), expires, name, bound), v) {
 		return nil
 	}
-	return &entry{Host: h, HA: ha, ETag: w.s3[h].ETag, Gen: gen, Expires: expires, View: v}
+	return &entry{Host: h, HA: ha, ETag: w.s3[h].ETag, Gen: gen, Expires: expires, View: v, GenName: name, MinTXID: bound}
 }
 
 // acquireHA is the classify-and-take loop, at most three rounds. pre is a
@@ -148,6 +173,14 @@ type wakeOpts struct {
 	// and before the restore read or touched the local copy. The lock is
 	// left as this box's lease, with no release marker.
 	CrashBeforeRestore bool
+
+	// A generations take: TakeDelay pauses it after its restore, its fence
+	// and switch running that many ticks later (0: at once); RetireDelay is
+	// when its retirement pass runs after the switch (0: the next tick);
+	// Retried marks the one retry after a lost fence or switch.
+	TakeDelay   int
+	RetireDelay int
+	Retried     bool
 }
 
 // wake is a request's wake of h at b, which has no entry for it. pre is a
@@ -222,6 +255,9 @@ func (w *world) wake(b *box, h string, o wakeOpts, pre *pending) string {
 		w.releaseUnclean(b, h, e, 0, true, o.MarkerFails)
 		return "late ack"
 	}
+	if e.GenName != "" {
+		return w.wakeGen(b, h, e, o)
+	}
 	l := w.local(b, h)
 	if e.View.Absent {
 		// A first wake: the prefix was proven empty, so boot fresh.
@@ -245,14 +281,7 @@ func (w *world) wake(b *box, h string, o wakeOpts, pre *pending) string {
 		w.logf("box%d: %s: keep=%v (%s)", b.ID, h, keep, reason)
 	}
 	w.startWake(b, h, e, l)
-	if o.FailAfterRepl {
-		w.event("failed-after-replication")
-		w.tenantWrite(b, h, false)
-		w.sync(b, h, false)
-		w.closeHA(b, h, o.MarkerFails, o.Straggler)
-		return "failed after replication"
-	}
-	return "served"
+	return w.afterServe(b, h, o)
 }
 
 func viewWord(v hafresh.View) string {
@@ -303,7 +332,11 @@ func (w *world) startWake(b *box, h string, e *entry, l *localCopy) {
 	b.Units[h] = append(b.Units[h], &unit{Running: true})
 	e.Uploaded = l.TXID
 	pub := &publisher{Box: b.ID, PID: b.PID, Host: h, Gen: p.Gen, Last: p.Files}
-	if l.Record != nil {
+	if e.GenName != "" {
+		// The files fence's write is the publisher's baseline, over the
+		// tree the take kept or restored.
+		pub.Last, pub.GenHost = l.Files, true
+	} else if l.Record != nil {
 		// A keep: a restore or a fresh boot removed the record. The
 		// publisher continues from the manifest the record names.
 		pub.Gen, pub.Last = genSeq(l.Record.Marker.FilesGen), l.Files
@@ -401,7 +434,11 @@ func (w *world) checkpoint(l *localCopy) {
 func (w *world) sync(b *box, h string, ckpt bool) {
 	e, l := b.Entries[h], b.Local[h]
 	if l.TXID > e.Uploaded {
-		w.replicaWrite(b, b.PID, h, l.TXID, l.Ver)
+		if e.GenName != "" {
+			w.genWrite(b, b.PID, h, e.ReplGen, e.Uploaded+1, l.TXID, l.Ver, fmt.Sprintf("replica write txid %d", l.TXID))
+		} else {
+			w.replicaWrite(b, b.PID, h, l.TXID, l.Ver)
+		}
 		e.Uploaded = l.TXID
 	}
 	if ckpt && !l.WALEmpty {
@@ -434,7 +471,11 @@ func (w *world) manifestWrite(b *box, pub *publisher, f files) bool {
 		w.logf("box%d: %s: the manifest was superseded; the publisher stops", b.ID, pub.Host)
 		return false
 	}
-	w.checkHolder(b, pub.PID, pub.Host, fmt.Sprintf("manifest commit gen %d", p.Gen+1))
+	if pub.GenHost {
+		w.checkGenManifest(b, pub)
+	} else {
+		w.checkHolder(b, pub.PID, pub.Host, fmt.Sprintf("manifest commit gen %d", p.Gen+1))
+	}
 	p.Gen++
 	p.Files = f
 	pub.Gen, pub.Last = p.Gen, f
@@ -497,7 +538,11 @@ func (w *world) renew(b *box, h string) {
 		return
 	}
 	expires := w.now().Add(ttlTicks * tick)
-	if !w.putLock(h, w.leaseBody(e.Gen, hafresh.OwnerFor(b.Self, b.PID, e.HA), expires), hafresh.View{ETag: e.ETag}) {
+	bound := e.MinTXID
+	if e.Switched {
+		bound = 0 // the first renewal after the switch drops it
+	}
+	if !w.putLock(h, w.leaseBodyG(e.Gen, hafresh.OwnerFor(b.Self, b.PID, e.HA), expires, e.GenName, bound), hafresh.View{ETag: e.ETag}) {
 		w.event("lease-lost")
 		w.logf("box%d: %s: the renewal lost its condition; the lease is lost and the host stops", b.ID, h)
 		w.stopMain(b, h)
@@ -567,7 +612,7 @@ func (w *world) tryRelease(b *box, h string) {
 		return
 	}
 	l := b.Local[h]
-	base := hafresh.Marker{V: 1, Box: b.Self.Ref, IID: b.Self.IID, Lifetime: w.lifetime(h), At: w.now()}
+	base := hafresh.Marker{V: 1, Box: b.Self.Ref, IID: b.Self.IID, Lifetime: w.lifetime(h), At: w.now(), Gen: e.GenName != ""}
 	if !on("marker-before-final") {
 		m := base
 		m.TXID, m.FilesGen, m.Clean = e.Uploaded, w.gen(e.Pub.Gen), true
@@ -639,6 +684,7 @@ func (w *world) writeRecord(l *localCopy, m hafresh.Marker) {
 // If-Match its ETag. A failure is an obligation, persisted before the
 // error returns; a 412 means the lease is no longer ours.
 func (w *world) putMarker(b *box, h string, e *entry, m hafresh.Marker, fails bool) {
+	m.Gen = e.GenName != ""
 	body, err := hafresh.MarkerBody(e.Gen, m)
 	if err != nil {
 		w.fail("MODEL", "MarkerBody: %v", err)
@@ -664,7 +710,11 @@ func (w *world) putMarker(b *box, h string, e *entry, m hafresh.Marker, fails bo
 	} else {
 		w.event("marker-unclean")
 	}
-	w.logf("box%d: %s: released with a marker (clean %v, txid %d, files %s)", b.ID, h, m.Clean, m.TXID, m.FilesGen)
+	w.markerLanded(h, m)
+	w.logf("box%d: %s: released with a marker (clean %v, txid %d, files %s, min_txid %d)", b.ID, h, m.Clean, m.TXID, m.FilesGen, m.MinTXID)
+	if m.Clean && e.ReplGen != "" && !w.scripted && w.fault(20) {
+		w.hideNewest(h, e.ReplGen, 1+w.rng.Intn(4))
+	}
 }
 
 // releaseUnclean is every release but the clean one: the acquire's cleanup
@@ -678,7 +728,7 @@ func (w *world) releaseUnclean(b *box, h string, e *entry, txid uint64, settled,
 		w.logf("box%d: %s: released by deleting the lock", b.ID, h)
 		return
 	}
-	m := hafresh.Marker{V: 1, Box: b.Self.Ref, IID: b.Self.IID, Lifetime: w.lifetime(h), TXID: txid, At: w.now(), Settled: settled}
+	m := hafresh.Marker{V: 1, Box: b.Self.Ref, IID: b.Self.IID, Lifetime: w.lifetime(h), TXID: txid, At: w.now(), Settled: settled, MinTXID: w.preSwitchBound(e)}
 	w.putMarker(b, h, e, m, markerFails)
 }
 
@@ -727,6 +777,9 @@ func (w *world) retryObligation(b *box, ob *obligation, fails bool) bool {
 	delete(b.Owed, ob.Host)
 	delete(b.Disk, ob.Host)
 	if w.putLock(ob.Host, ob.Body, hafresh.View{ETag: ob.ETag}) {
+		if v := w.view(ob.Host); v.Lock.Release != nil {
+			w.markerLanded(ob.Host, *v.Lock.Release)
+		}
 		w.event("obligation-discharged")
 		w.logf("box%d: %s: the owed marker is written", b.ID, ob.Host)
 	} else {
@@ -767,6 +820,7 @@ func (w *world) die(b *box) {
 	b.Pending = map[string]*pending{}
 	b.Owed = map[string]*obligation{}
 	b.Strays = nil
+	b.Retire = nil
 	b.AcquiredHere = map[string]bool{}
 	b.Swept = false
 }
@@ -793,16 +847,22 @@ func (w *world) terminate(b *box) {
 
 // lateWrite is an upload a dead agent process sent before it died: a
 // replica upload (TXID, Ver), or a files manifest commit (Pub, Files). It
-// lands at step At, under the dead process's pid.
+// lands at step At, under the dead process's pid. A generations holder's
+// replica upload is tagged with the generation it was sent to (Gen) and
+// the first TXID it covers (Min); a generations take that died with its
+// switch in flight sends head.json's PUT (Switch).
 type lateWrite struct {
-	Box   *box
-	PID   int
-	Host  string
-	At    int
-	TXID  uint64
-	Ver   int
-	Pub   *publisher
-	Files files
+	Box    *box
+	PID    int
+	Host   string
+	At     int
+	TXID   uint64
+	Ver    int
+	Pub    *publisher
+	Files  files
+	Gen    string
+	Min    uint64
+	Switch *genTake
 }
 
 // inFlight is what b's dying agent process had sent and not seen settle:
@@ -820,6 +880,14 @@ func (w *world) inFlight(b *box) {
 	for _, h := range w.hosts {
 		e, l := b.Entries[h], b.Local[h]
 		if e == nil || stepOf(e.Expires) <= w.step {
+			continue
+		}
+		if e.taking() {
+			// A take between its restore and its switch: nothing
+			// replicated, but its fence and switch may be in flight.
+			if w.pct(50) {
+				w.inFlightSwitch(b, h, w.landing(e))
+			}
 			continue
 		}
 		if l != nil && (l.TXID > e.Uploaded || e.Releasing == nil) && w.pct(50) {
@@ -858,6 +926,9 @@ func (w *world) lateUpload(b *box, h string, replica bool, at int) {
 	if replica {
 		l := b.Local[h]
 		lw.TXID, lw.Ver = l.TXID, l.Ver
+		if e := b.Entries[h]; e != nil && e.GenName != "" {
+			lw.Gen, lw.Min = e.ReplGen, e.Uploaded+1
+		}
 		what = fmt.Sprintf("replica upload txid %d", l.TXID)
 	} else {
 		pub := b.Entries[h].Pub
@@ -878,9 +949,14 @@ func (w *world) landLate() {
 			continue
 		}
 		w.logf("box%d: %s: an upload sent by the dead pid %d lands", lw.Box.ID, lw.Host, lw.PID)
-		if lw.Pub != nil {
+		switch {
+		case lw.Switch != nil:
+			w.landSwitch(lw)
+		case lw.Pub != nil:
 			w.manifestWrite(lw.Box, lw.Pub, lw.Files)
-		} else {
+		case lw.Gen != "":
+			w.genWrite(lw.Box, lw.PID, lw.Host, lw.Gen, lw.Min, lw.TXID, lw.Ver, fmt.Sprintf("replica upload txid %d", lw.TXID))
+		default:
 			w.replicaWrite(lw.Box, lw.PID, lw.Host, lw.TXID, lw.Ver)
 		}
 	}
@@ -945,6 +1021,10 @@ func (w *world) randomWakeOpts() wakeOpts {
 	}
 	o.SettleFails = w.fault(30)
 	o.MarkerFails = w.fault(15)
+	if w.fault(30) {
+		o.TakeDelay = 1 + w.rng.Intn(8)
+	}
+	o.RetireDelay = 1 + w.rng.Intn(3)
 	return o
 }
 
@@ -997,7 +1077,7 @@ func init() {
 				return false
 			}
 			if e := b.Entries[h]; e != nil {
-				if e.Releasing != nil {
+				if e.Releasing != nil || e.taking() {
 					return false
 				}
 				w.tenantWrite(b, h, w.pct(40))
@@ -1054,7 +1134,7 @@ func init() {
 			b, h := w.randomBox(), w.randomHost()
 			o := w.randomSleepOpts()
 			e := b.Entries[h]
-			if b.Agent != agentUp || e == nil || e.Releasing != nil {
+			if b.Agent != agentUp || e == nil || e.Releasing != nil || e.taking() {
 				return false
 			}
 			w.sleep(b, h, o)

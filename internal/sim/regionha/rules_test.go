@@ -109,7 +109,29 @@ var allRules = []string{
 	"failed-wake-before-slice-empty", // cleanupFailedWake and the reaper hold an HA release until the host's slice reads empty (haHostEmpty, final review F1)
 
 	// takeover of a terminated box's hosts (P1b-1, N-HA9)
-	"takeover-unconfirmed",   // Proofs.OwnerTerminated: true only once EC2 shows the owner terminated, never for a box alive or hung
-	"takeover-before-expiry", // the takeover row needs the lock expired too: an upload the dead process sent lands within its lease (N-HA9)
-	"no-takeover",            // a survivor of the pool takes a terminated owner's expired lock: the host comes back
+	"takeover-unconfirmed", // Proofs.OwnerTerminated: true only once EC2 shows the owner terminated, never for a box alive or hung
+	// takeover-before-expiry: a lock that is not a generations lock is taken
+	// only once expired, on a termination proof too (an upload the dead
+	// process sent lands within its lease, N-HA9); a generations lock under
+	// fast is taken before its expiry only on a termination or emptiness
+	// proof (storage generations §5.3: the late upload lands in the dead
+	// holder's own generation). expiry-authorizes is unchanged by fast: an
+	// expired lease of another box is never taken on expiry alone, a
+	// generations lock's included.
+	"takeover-before-expiry",
+	"no-takeover", // a survivor of the pool takes a terminated owner's expired lock: the host comes back
+
+	// storage generations (spec 2026-11-12 §4, §5, §7, §8; generations_test.go)
+	"gen-new-prefix",           // take step 2: every take starts its own generation g-N and replicates only there, never into G (G1)
+	"gen-copy",                 // take steps 3-4: the start is a copy of G's planned objects into g-N, never a reference to G (G3, G5)
+	"gen-switch-if-match",      // step 5: head.json's switch is conditional on the ETag step 1 read (G2)
+	"gen-switch-412-abandons",  // step 5, 412: the take abandons (a settled release with its bound, one retry) and never serves g-N
+	"gen-confined-writer",      // §5.1: every write, a late one included, lands in its writer's own generation, never where head.json points
+	"gen-files-fence",          // §7: the take fences the files manifest before its switch; a lost fence fails the wake
+	"gen-min-txid",             // release: a release before the switch carries the take's bound as min_txid
+	"gen-held-bound",           // Task 11b: a held generations lock carries its take's bound (carlos_min_txid) until the switch
+	"gen-retire-keeps-history", // §8: retirement keeps head's generation, predecessor and every history entry
+	"gen-retire-below-mine",    // §8: only generations below the holder's lock generation are retired
+	"gen-retire-abandoned-age", // §8: an abandoned generation is retired only when every object is over a day old
+	"gen-retire-checks-lease",  // §8: the pass checks the holder's lease before each generation
 }

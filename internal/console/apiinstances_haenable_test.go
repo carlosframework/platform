@@ -52,9 +52,9 @@ func haEnableWorld(t *testing.T, region string, tweak func(*Config)) *haPoolWorl
 		t.Fatal(err)
 	}
 	reject, root := w.srv.dbReplica, t.TempDir()
-	w.srv.dbReplica = func(_ context.Context, prefix string) (replicaReader, error) {
+	w.srv.dbReplica = rootReplica(func(_ context.Context, prefix string) (replicaReader, error) {
 		return lsfile.NewReplicaClient(filepath.Join(root, prefix)), nil
-	}
+	})
 	if code, res := w.enable(t, "plainapp", `{}`); code != http.StatusOK || res["pool"] != "" || res["regions"] != nil {
 		t.Fatalf("world control: plain enable = %d %v, want 200 with no pool or regions", code, res)
 	}

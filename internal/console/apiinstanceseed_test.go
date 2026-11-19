@@ -78,9 +78,9 @@ func newFromFixture(t *testing.T, txns int) fromFixture {
 	}
 	fx.srv.seedScratch = newSeedScratch(scratch, func(string) (int64, error) { return 64 << 30, nil })
 	root := t.TempDir()
-	fx.srv.dbReplica = func(_ context.Context, prefix string) (replicaReader, error) {
+	fx.srv.dbReplica = rootReplica(func(_ context.Context, prefix string) (replicaReader, error) {
 		return lsfile.NewReplicaClient(filepath.Join(root, prefix)), nil
-	}
+	})
 	f := fromFixture{fx: fx, fake: fake, token: token, data: data, url: instancesURL(fx, "bab", fromApp), root: root, txns: txns}
 	f.addSource(t, provision.Record{Host: fromSource, Slug: "main"}, txns)
 	publishSeedsFloorFx(t, fx, "v0.27.0")

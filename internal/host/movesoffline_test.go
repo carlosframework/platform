@@ -965,7 +965,7 @@ func TestOfflineCapabilityAndAnIncapableBox(t *testing.T) {
 	if armedOfflineCapable() {
 		t.Fatal("capable with no worker armed")
 	}
-	if got := withOfflineCapability(edgesFileCapabilities(env()), armedOfflineCapable()); !slices.Equal(got, []string{capLifetimes1, "names-2"}) {
+	if got := withOfflineCapability(edgesFileCapabilities(env()), armedOfflineCapable()); !slices.Equal(got, []string{capLifetimes1, capReplicaGenerations1, "names-2"}) {
 		t.Fatalf("no worker armed: %v", got)
 	}
 	wdCap := newOffWorld(t)
@@ -974,11 +974,11 @@ func TestOfflineCapabilityAndAnIncapableBox(t *testing.T) {
 	if !armedOfflineCapable() {
 		t.Fatal("a capable armed worker does not publish")
 	}
-	if got := withOfflineCapability(edgesFileCapabilities(env()), armedOfflineCapable()); !slices.Equal(got, []string{capLifetimes1, "names-2", capOfflineMove1, capOfflineStage1}) {
+	if got := withOfflineCapability(edgesFileCapabilities(env()), armedOfflineCapable()); !slices.Equal(got, []string{capLifetimes1, capReplicaGenerations1, "names-2", capOfflineMove1, capOfflineStage1}) {
 		t.Fatalf("capable box: %v", got)
 	}
 	base := edgesFileCapabilities(env("CARLOS_REGION_HA", "1"))
-	if got := withOfflineCapability(base, true); !slices.Equal(got, []string{capLifetimes1, capRegionHA1, "names-2", capOfflineMove1, capOfflineStage1}) || !slices.Equal(base, []string{capLifetimes1, capRegionHA1, "names-2"}) {
+	if got := withOfflineCapability(base, true); !slices.Equal(got, []string{capLifetimes1, capReplicaGenerations1, capRegionHA1, "names-2", capOfflineMove1, capOfflineStage1}) || !slices.Equal(base, []string{capLifetimes1, capReplicaGenerations1, capRegionHA1, "names-2"}) {
 		t.Fatalf("region HA too: %v (base %v)", got, base)
 	}
 	for _, kv := range [][]string{
@@ -1169,11 +1169,11 @@ func TestOfflineDormantIsMain(t *testing.T) {
 	if json.Unmarshal(b1, &m1) != nil || json.Unmarshal(b2, &m2) != nil {
 		t.Fatal("edges files do not parse")
 	}
-	if caps, _ := m2["capabilities"].([]any); len(caps) != 4 || caps[0] != capLifetimes1 || caps[1] != "names-2" || caps[2] != capOfflineMove1 || caps[3] != capOfflineStage1 {
+	if caps, _ := m2["capabilities"].([]any); len(caps) != 5 || caps[0] != capLifetimes1 || caps[1] != capReplicaGenerations1 || caps[2] != "names-2" || caps[3] != capOfflineMove1 || caps[4] != capOfflineStage1 {
 		t.Fatalf("capabilities: %v", m2["capabilities"])
 	}
-	// The plain file carries the lifetimes floor alone.
-	if caps, _ := m1["capabilities"].([]any); len(caps) != 2 || caps[0] != capLifetimes1 || caps[1] != "names-2" {
+	// The plain file carries the lifetimes and generations floors alone.
+	if caps, _ := m1["capabilities"].([]any); len(caps) != 3 || caps[0] != capLifetimes1 || caps[1] != capReplicaGenerations1 || caps[2] != "names-2" {
 		t.Fatalf("fixture: the plain file's capabilities are %v", m1["capabilities"])
 	}
 	delete(m1, "capabilities")

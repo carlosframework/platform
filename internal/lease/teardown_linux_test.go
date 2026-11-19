@@ -244,7 +244,7 @@ func TestTeardownReleasesACancelledSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s3, err := lease.ReadReplicaClient(ctx, fx.Bucket, prefix, "us-east-1")
+	s3, err := lease.NewReplicaClientForTest(fx.Bucket, prefix, "us-east-1")
 	if err != nil {
 		t.Fatal(err)
 	}

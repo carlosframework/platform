@@ -140,7 +140,7 @@ func haBackendEmptyIndex(t *testing.T, host string) (*ExecBackend, registry.Rout
 		}
 		return RecordFactsOf(rec)
 	}
-	old := restoreReplica
+	old, oldRoot := restoreReplica, restoreRootReplica
 	restoreReplica = func(_ context.Context, dbPath, _, _, _ string) (bool, error) {
 		h.mu.Lock()
 		h.restores++
@@ -150,7 +150,9 @@ func haBackendEmptyIndex(t *testing.T, host string) (*ExecBackend, registry.Rout
 		}
 		return true, writeMinimalSQLite(dbPath)
 	}
-	t.Cleanup(func() { restoreReplica = old })
+	// restoreHA's root restore (no second head.json read) counts the same.
+	restoreRootReplica = restoreReplica
+	t.Cleanup(func() { restoreReplica, restoreRootReplica = old, oldRoot })
 	haFixtures.Store(b, h)
 	t.Cleanup(func() { haFixtures.Delete(b) })
 	return b, rt

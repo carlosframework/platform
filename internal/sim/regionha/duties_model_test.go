@@ -323,7 +323,9 @@ func (d *dutyWorld) adopt(b *dutyBox, s *dutyScan, hi int) bool {
 	if !on("take-before-expiry") || !on("proof-before-expiry") {
 		now = v.Lock.ExpiresAt.Add(time.Nanosecond)
 	}
-	p := hafresh.Proofs{LocalEligible: func() bool { return true }, OwnerTerminated: func(iid string) (bool, error) {
+	// GenerationsFast: inert until the model writes generations locks (Task 11).
+	// GenerationsEligible: every adopter is a group member (Option A).
+	p := hafresh.Proofs{LocalEligible: func() bool { return true }, GenerationsEligible: true, GenerationsFast: true, OwnerTerminated: func(iid string) (bool, error) {
 		if !b.proofs[s.dead] {
 			d.proofReads++
 			if !d.storeDown && d.proofs[s.dead] {

@@ -142,7 +142,7 @@ func (w *movesWorker) offlineStageRound(ctx context.Context, s release.Store, re
 	if tgt.DataBucket != m.StageBucket || tgt.DataBucketRegion != m.StageRegion {
 		return stageProgress{}, fmt.Errorf("the target now publishes %s (%s), not the staging bucket %s (%s) the stage fixed", tgt.DataBucket, tgt.DataBucketRegion, m.StageBucket, m.StageRegion)
 	}
-	bucket, loc, _, err := cfg.tombstoneAt(host)
+	bucket, loc, region, err := cfg.tombstoneAt(host)
 	if err != nil {
 		return stageProgress{}, err
 	}
@@ -153,6 +153,11 @@ func (w *movesWorker) offlineStageRound(ctx context.Context, s release.Store, re
 	// (the stage door refuses it first).
 	if m.StageBucket == bucket {
 		return stageProgress{}, fmt.Errorf("the staging bucket is this box's own bucket %s; a staged copy there would replace the serving replica on its next wake", bucket)
+	}
+	// A storage-generations host is not moved in v1 (spec 2026-11-12
+	// §6.3): refused before the round lists or copies anything.
+	if err := cfg.refuseGenerationsMove(ctx, bucket, loc, region); err != nil {
+		return stageProgress{}, err
 	}
 	mirror, err := w.offlineMirror(ctx, m.StageRegion)
 	if err != nil {

@@ -1229,9 +1229,10 @@ type Server struct {
 	// load failure, logged) verifies nothing.
 	boxCerts map[string]*x509.Certificate
 	// dbReplica opens the read side of one instance's replica for the
-	// `carlos db` door (apidb.go). NewServer points it at a small cache of
-	// lease.ReadReplicaClient values; tests point it at a file replica.
-	dbReplica func(ctx context.Context, prefix string) (replicaReader, error)
+	// `carlos db` door (apidb.go): bound to gen when it is set, else the
+	// generation head.json names (at at, when set). NewServer points it at
+	// cachedReadReplica; tests point it at a file replica.
+	dbReplica func(ctx context.Context, prefix, gen string, at time.Time) (lease.Resolved, error)
 	// replicaHealth reads the hub's live copy table (replicaview.go). nil is
 	// the agent's private snapshot socket; tests set a fixed table.
 	replicaHealth func(ctx context.Context) (map[string]replicas.Snapshot, error)

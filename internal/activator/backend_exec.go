@@ -135,6 +135,11 @@ type ExecBackend struct {
 	// vouches for what it restored. Nil = the fallback does not exist,
 	// byte-identical to the pre-move behaviour.
 	Mirror lease.MirrorStore
+	// HasHead answers whether a host's location has head.json, a
+	// storage-generations host: the staging fallback refuses to promote
+	// over one (spec 2026-11-12 region HA storage generations §6.3). Nil
+	// is lease.HasHead; tests set a fake.
+	HasHead func(ctx context.Context, bucket, loc, region string) (bool, error)
 	// Phase1, set by the agent from moves.Enabled, retires the staging
 	// fallback above: Restore never promotes a moves/<host>/ tree, because
 	// under Phase 1 the staged copy is the target's to read through the
@@ -477,6 +482,9 @@ type ExecBackend struct {
 	suspectHolders suspectHolderState
 	// haWakes is each host's last Acquire classification (hawake.go).
 	haWakes haWakes
+	// retiring counts the generation retirements running in the
+	// background (startRetirement, hawake.go); tests wait on it.
+	retiring sync.WaitGroup
 	// entryFiles is the Service's lookup of an awake entry's files
 	// publisher (hasecrets.go), installed by New. Nil: none.
 	entryFiles func(host string) *hostFiles
@@ -939,6 +947,11 @@ type execLease struct {
 	rep     atomic.Pointer[lease.Replicator]
 	localMu sync.Mutex
 	local   bool
+	// replicating, when set (an HA lease, hawake.go), runs once after the
+	// first Replicate that succeeds, with its replicator: it starts the
+	// take's retirement in the background (startRetirement).
+	replicating     func(*lease.Replicator)
+	replicatingOnce sync.Once
 }
 
 func (l *execLease) Replicate(ctx context.Context, dbPath string, syncInterval time.Duration) (Rep, error) {
@@ -955,6 +968,9 @@ func (l *execLease) Replicate(ctx context.Context, dbPath string, syncInterval t
 		return nil, err
 	}
 	l.rep.Store(rep)
+	if l.replicating != nil {
+		l.replicatingOnce.Do(func() { l.replicating(rep) })
+	}
 	return rep, nil
 }
 
@@ -1040,7 +1056,7 @@ func (b *ExecBackend) restorePlain(ctx context.Context, rt registry.Route) (bool
 	if s, ha, err := b.haRestore(ctx, rt); err != nil {
 		return false, err
 	} else if ha {
-		return b.restoreHA(ctx, rt, s.view, s.view.Absent)
+		return b.restoreHAWake(ctx, rt, s)
 	}
 	host, dbPath := rt.Host, b.pathsFor(rt).dbPath
 	// A failed seed whose processes were not proven gone left its database
@@ -1175,6 +1191,11 @@ func (b *ExecBackend) restorePlain(ctx context.Context, rt registry.Route) (bool
 // restoreReplica is lease.Restore behind a package var so the fresh-detection
 // matrix (replica present / absent / unreachable) is testable without S3.
 var restoreReplica = lease.Restore
+
+// restoreRootReplica is lease.RestoreRoot behind a package var: restoreHA's
+// restore from the root layout once its own head.json read found none, so
+// a non-generations HA wake reads head.json once.
+var restoreRootReplica = lease.RestoreRoot
 
 // Seed runs the route's first-boot initialization, once, before the instance
 // has ever been spawned (doWake calls it only when Restore reported fresh).
@@ -4273,6 +4294,25 @@ func (b *ExecBackend) promoteStagedReplica(ctx context.Context, host string) (ma
 	}
 	if len(staged) == 0 {
 		return nil, nil
+	}
+	// A storage-generations host is not moved in v1 (spec 2026-11-12
+	// §6.3): no staged copy is promoted over a location with head.json,
+	// nor one that carries head.json (a generations host's replica, staged
+	// by a source that did not refuse). Asked only once something is
+	// staged, so a plain wake pays no request for it; an answer HasHead
+	// could not give fails the wake, never goes on.
+	if _, ok := staged[MovesPrefix(host)+"head.json"]; ok {
+		return nil, fmt.Errorf("%s/%s: %w", b.Cfg.Bucket, MovesPrefix(host), lease.ErrGenerationsMove)
+	}
+	hasHead := b.HasHead
+	if hasHead == nil {
+		hasHead = lease.HasHead
+	}
+	own := b.Cfg.hibernatePrefix(host)
+	if has, err := hasHead(ctx, b.Cfg.Bucket, own, b.Cfg.Region); err != nil {
+		return nil, err
+	} else if has {
+		return nil, fmt.Errorf("%s/%s: %w", b.Cfg.Bucket, own, lease.ErrGenerationsMove)
 	}
 	log.Printf("activator: %s: promoting %d staged object(s) from %s (residence move landing)", host, len(staged), MovesPrefix(host))
 	// No receipts: a staged object is the source box's single-part copy,

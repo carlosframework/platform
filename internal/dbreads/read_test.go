@@ -21,6 +21,7 @@ import (
 	"github.com/superfly/ltx"
 
 	"github.com/carlosframework/platform/internal/dbdoor"
+	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -82,7 +83,7 @@ func TestReadRePlansOnceThenSaysChangedTwice(t *testing.T) {
 		fx := newFixture(t, 2)
 		v := &vanishing{ReplicaReader: lsfile.NewReplicaClient(fx.replica), times: c.times}
 		a, _ := fx.agent("uk-1", func(cfg *AgentConfig, _ *inProcWorkers) {
-			cfg.OpenReplica = func(context.Context, string) (dbdoor.ReplicaReader, error) { return v, nil }
+			cfg.OpenReplica = func(context.Context, string, time.Time) (lease.Resolved, error) { return resolvedRoot(v), nil }
 		})
 		req := fx.request("SELECT count(*) FROM t", "")
 		_, _, r := serveOne(t, a, fx, req)
@@ -106,7 +107,7 @@ func TestRetryWaitsForTheFirstWorkerToStop(t *testing.T) {
 	fx := newFixture(t, 2)
 	v := &vanishing{ReplicaReader: lsfile.NewReplicaClient(fx.replica), times: 1}
 	a, w := fx.agent("uk-1", func(c *AgentConfig, w *inProcWorkers) {
-		c.OpenReplica = func(context.Context, string) (dbdoor.ReplicaReader, error) { return v, nil }
+		c.OpenReplica = func(context.Context, string, time.Time) (lease.Resolved, error) { return resolvedRoot(v), nil }
 		c.Free = func() (uint64, uint64, error) { return 12 << 30, 20 << 30, nil }
 		w.linger = 300 * time.Millisecond
 	})
@@ -215,7 +216,7 @@ func TestRecordChangeAtEveryStageWritesNoChunk(t *testing.T) {
 				hook := &stageHook{ReplicaReader: lsfile.NewReplicaClient(fx.replica), stage: stage,
 					lastSpan: dbdoor.Span(last.MinTXID, last.MaxTXID), change: func() { c.change(fx) }}
 				a, _ := fx.agent("uk-1", func(cfg *AgentConfig, _ *inProcWorkers) {
-					cfg.OpenReplica = func(context.Context, string) (dbdoor.ReplicaReader, error) { return hook, nil }
+					cfg.OpenReplica = func(context.Context, string, time.Time) (lease.Resolved, error) { return resolvedRoot(hook), nil }
 				})
 				req := fx.request("SELECT count(*) FROM t", "")
 				if stage == "before the pick" {
@@ -471,7 +472,7 @@ func TestReplicaDetailWaitsForCheckB(t *testing.T) {
 				rd = &vanishThenChange{ReplicaReader: &vanishing{ReplicaReader: lsfile.NewReplicaClient(fx.replica), times: c.vanish}, at: 2, change: func() { recreate(fx) }}
 			}
 			a, _ := fx.agent("uk-1", func(cfg *AgentConfig, w *inProcWorkers) {
-				cfg.OpenReplica = func(context.Context, string) (dbdoor.ReplicaReader, error) { return rd, nil }
+				cfg.OpenReplica = func(context.Context, string, time.Time) (lease.Resolved, error) { return resolvedRoot(rd), nil }
 				if c.mut != nil {
 					c.mut(cfg, w)
 				}

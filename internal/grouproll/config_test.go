@@ -247,3 +247,40 @@ func TestLoadConfig(t *testing.T) {
 		t.Errorf("missing: %v, want record", err)
 	}
 }
+
+// generations_floor is an optional release, decoded and validated as
+// ha_floor is; Map carries it so the begin row records it. The floor
+// judges it against ha_floor, data_bucket and data_prefix.
+func TestConfigGenerationsFloor(t *testing.T) {
+	for name, c := range map[string]map[string]any{
+		"held":            with(heldConfig(), "generations_floor", "v0.39.0"),
+		"v-less":          with(heldConfig(), "generations_floor", "0.39.0"),
+		"without ha keys": with(baseConfig(), "generations_floor", "v0.39.0"),
+	} {
+		got, err := ValidateConfig(c)
+		if err != nil {
+			t.Fatalf("%s: refused: %v", name, err)
+		}
+		if got.GenerationsFloor == nil || *got.GenerationsFloor != c["generations_floor"] {
+			t.Fatalf("%s: GenerationsFloor = %v", name, got.GenerationsFloor)
+		}
+		if !reflect.DeepEqual(got.Map(), normalizeForTest(t, c)) {
+			t.Fatalf("%s: Map() = %#v, want %#v", name, got.Map(), c)
+		}
+	}
+	if got, err := ValidateConfig(heldConfig()); err != nil || got.GenerationsFloor != nil {
+		t.Fatalf("absent: %v, %v", got.GenerationsFloor, err)
+	}
+	for name, c := range map[string]map[string]any{
+		"next":       with(heldConfig(), "generations_floor", "next"),
+		"pre":        with(heldConfig(), "generations_floor", "v0.39.0-rc1"),
+		"short":      with(heldConfig(), "generations_floor", "v0.39"),
+		"empty":      with(heldConfig(), "generations_floor", ""),
+		"not string": with(heldConfig(), "generations_floor", int64(1)),
+		"null":       with(heldConfig(), "generations_floor", nil),
+	} {
+		if _, err := ValidateConfig(c); refusalKey(err) != "config_invalid" {
+			t.Errorf("%s: %v, want config_invalid", name, err)
+		}
+	}
+}

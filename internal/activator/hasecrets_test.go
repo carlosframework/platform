@@ -538,3 +538,146 @@ func TestHALaunchEnvIsTheAcknowledgedOne(t *testing.T) {
 		t.Fatalf("the launch was handed %q / %q, not the acknowledged t1 / k1", got["CARLOS_ADMIN_TOKEN"], got[InstanceKeyVar])
 	}
 }
+
+// The HA mint guard and the storage generations files fence (Task 5 fix
+// round 1). A placeholder a fence created over an empty tree (seq 0, no
+// entry, platform item or origin) is no manifest: the mint goes ahead,
+// also after a second take re-stamps it, on the store path and the wake
+// publisher's path alike. Any manifest a publisher ever committed to
+// refuses, fenced or not.
+func TestHAMintGuardFencePlaceholder(t *testing.T) {
+	ctx := context.Background()
+	// verdicts is the guard's answer on the store path, then on the path
+	// of a wake publisher staged on the stored manifest.
+	verdicts := func(t *testing.T, b *ExecBackend, rt registry.Route) [2]error {
+		t.Helper()
+		var out [2]error
+		out[0] = b.haMintGuard(ctx, rt)("CARLOS_ADMIN_TOKEN")
+		pub, err := hostfiles.Open(ctx, b.FilesStore, b.filesPrefix(rt.Host))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.stageWakeFiles(rt, pub.Baseline())
+		if _, ok := b.wakeFiles(rt.Host); !ok {
+			t.Fatal("no wake publisher staged")
+		}
+		out[1] = b.haMintGuard(ctx, rt)("CARLOS_ADMIN_TOKEN")
+		b.haWakes.takeFiles(rt.Host)
+		return out
+	}
+	fence := func(t *testing.T, b *ExecBackend, rt registry.Route, gen int64) {
+		t.Helper()
+		pub, err := hostfiles.Open(ctx, b.FilesStore, b.filesPrefix(rt.Host))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := hostfiles.FenceManifest(ctx, b.FilesStore, b.filesPrefix(rt.Host), pub.Baseline(), gen); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refuses := func(t *testing.T, v [2]error) {
+		t.Helper()
+		for i, err := range v {
+			if !errors.Is(err, ErrInstanceKeyDeferred) {
+				t.Fatalf("path %d: %v, want ErrInstanceKeyDeferred", i, err)
+			}
+		}
+	}
+
+	t.Run("fence placeholder mints, re-stamped too, then a lost env refuses", func(t *testing.T) {
+		b, rt := haLaunchBackend(t, "shop.example.com")
+		fence(t, b, rt, 3)
+		if v := verdicts(t, b, rt); v[0] != nil || v[1] != nil {
+			t.Fatalf("placeholder: %v", v)
+		}
+		fence(t, b, rt, 4) // a second take, before any publish
+		if v := verdicts(t, b, rt); v[0] != nil || v[1] != nil {
+			t.Fatalf("re-stamped placeholder: %v", v)
+		}
+		if err := b.launchForTest(rt); err != nil {
+			t.Fatalf("first launch over the placeholder: %v", err)
+		}
+		if env := platformEnv(t, b, rt); !strings.Contains(env, "CARLOS_ADMIN_TOKEN=") || !strings.Contains(env, InstanceKeyVar+"=") {
+			t.Fatalf("the minted pair was not published: %q", env)
+		}
+		writeEnv(t, b, rt, "") // the env is lost after the acknowledged publish
+		if err := b.launchForTest(rt); !errors.Is(err, ErrInstanceKeyDeferred) || envFileHas(t, b, rt, "CARLOS_ADMIN_TOKEN") {
+			t.Fatalf("launch after a lost env: %v", err)
+		}
+		fence(t, b, rt, 5)
+		refuses(t, verdicts(t, b, rt))
+	})
+
+	t.Run("a real manifest, fenced, refuses", func(t *testing.T) {
+		b, rt := haLaunchBackend(t, "shop.example.com")
+		publishSealedEnv(t, b, rt, "CARLOS_ADMIN_TOKEN=t1\n"+InstanceKeyVar+"=k1\n")
+		fence(t, b, rt, 6)
+		refuses(t, verdicts(t, b, rt))
+	})
+
+	t.Run("seq above 0 with its platform emptied, fenced, refuses", func(t *testing.T) {
+		b, rt := haLaunchBackend(t, "shop.example.com")
+		pub, err := hostfiles.Open(ctx, b.FilesStore, b.filesPrefix(rt.Host))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := pub.StagePlatform(ctx, "item", []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pub.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := pub.StagePlatformDelete("item"); err != nil {
+			t.Fatal(err)
+		}
+		if seq, err := pub.Commit(ctx); err != nil || seq == 0 {
+			t.Fatalf("commit %d %v", seq, err)
+		}
+		if m, _, _ := hostfiles.Load(ctx, b.FilesStore, b.filesPrefix(rt.Host)); len(m.Platform) != 0 || len(m.Entries) != 0 || m.Seq == 0 {
+			t.Fatalf("fixture: %+v", m)
+		}
+		fence(t, b, rt, 7)
+		refuses(t, verdicts(t, b, rt))
+	})
+
+	t.Run("an origins-only manifest, fenced, refuses", func(t *testing.T) {
+		b, rt := haLaunchBackend(t, "shop.example.com")
+		pub, err := hostfiles.Open(ctx, b.FilesStore, b.filesPrefix(rt.Host))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub.SetOrigins([]string{b.filesPrefix(rt.Host)})
+		if seq, err := pub.Commit(ctx); err != nil || seq != 0 {
+			t.Fatalf("commit %d %v", seq, err)
+		}
+		fence(t, b, rt, 8)
+		refuses(t, verdicts(t, b, rt))
+	})
+
+	// A stored body without a version, or with a null one, is not this
+	// binary's manifest: it never reads as the placeholder (the guard
+	// fills no default version in).
+	for name, body := range map[string]string{
+		"no version":   `{"lock_generation":9}`,
+		"null version": `{"v":null,"seq":0,"entries":{},"platform":{},"lock_generation":9}`,
+		"version 1":    `{"v":1,"seq":0,"entries":{},"platform":{},"lock_generation":9}`,
+	} {
+		t.Run("a stamp with "+name+" refuses", func(t *testing.T) {
+			b, rt := haLaunchBackend(t, "shop.example.com")
+			if _, err := b.FilesStore.Put(ctx, hostfiles.ManifestKey(b.filesPrefix(rt.Host)), []byte(body), ""); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.haMintGuard(ctx, rt)("CARLOS_ADMIN_TOKEN"); !errors.Is(err, ErrInstanceKeyDeferred) {
+				t.Fatalf("store path: %v, want ErrInstanceKeyDeferred", err)
+			}
+		})
+	}
+
+	t.Run("a crafted stamp on a published seq refuses", func(t *testing.T) {
+		b, rt := haLaunchBackend(t, "shop.example.com")
+		if _, err := b.FilesStore.Put(ctx, hostfiles.ManifestKey(b.filesPrefix(rt.Host)), []byte(`{"v":2,"seq":12,"entries":{},"platform":{},"lock_generation":9}`), ""); err != nil {
+			t.Fatal(err)
+		}
+		refuses(t, verdicts(t, b, rt))
+	})
+}

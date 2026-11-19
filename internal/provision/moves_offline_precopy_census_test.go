@@ -25,7 +25,8 @@ package provision
 var movesOfflinePrecopyWriteCensusOverlay = []censusEntry{
 	{"internal/console/authcli.go", "Server.registerCLIRoutes", "key-site", "lit:instances,lit:sidecars", "a0aff01b7e2f4bb6fd23e8b54d41d90f1cd4171822f9defb9bd16cb2a08e2e87"},
 	{"internal/lease/mirror.go", "MirrorPrefixKeep", "versioned-transport", "sel:CopyVersioned", "dff4d03fa4e56219c5a3e08862f24ad2a6bce7a7e0df806571fa52e8fb29fb19"},
-	{"internal/host/movesoffline_seal.go", "movesWorker.offlineTakeSeal", "nonrecord", "sel:Put", "f606873fb09e8644d449a36ae64cecbb84b2f83791d4ebec4cb491d3d3f7cdaa"},
+	// Storage generations Task 7 (4b523588): adds a refusal of hosts with head.json before copying; same writes, class and kinds.
+	{"internal/host/movesoffline_seal.go", "movesWorker.offlineTakeSeal", "nonrecord", "sel:Put", "f6eb0f4f2e8cdb74e8fd2ce1d00481055937743637cf0b1a69ef276308c91a7f"},
 }
 
 // movesOfflinePrecopyWriteCensusInventory is design-plans-and-caps' inventory

@@ -187,8 +187,11 @@ func (a *Service) poolWithdrawalProof(ctx context.Context, b *ExecBackend, job *
 			if rerr != nil || view.Absent || m.FilesGen == "" || !m.Clean || m.V != 1 || m.Box != self.Ref || m.IID != self.IID || m.Lifetime != life {
 				return pending("release", rerr)
 			}
-			if view.Lock.Release != nil && *view.Lock.Release == m {
-				if view.Lock.Owner != hafresh.MarkerOwner(m) {
+			// The local record never carries the marker's format (Gen): a
+			// generations host's marker is the same release (SameRecord),
+			// owned by its own format's owner.
+			if released := view.Lock.Release; released != nil && released.SameRecord(m) {
+				if view.Lock.Owner != hafresh.MarkerOwner(*released) {
 					return pending("release")
 				}
 			} else {

@@ -37,7 +37,9 @@ func TestLargeManifestReleaseThenKeep(t *testing.T) {
 		t.Fatal(err)
 	}
 	reqs := s.wakePathRequests(s.fx.Requests()[n:])
-	if restoreCalls(s.b) != 0 || strings.Join(reqs, ",") != "GET "+lock+",PUT "+lock {
+	// The lock's GET and PUT, and head.json's one GET (none there: the
+	// switch is off, region HA storage generations §9).
+	if restoreCalls(s.b) != 0 || strings.Join(reqs, ",") != "GET "+lock+",PUT "+lock+",GET "+s.headKey() {
 		t.Fatalf("a kept wake with a large manifest made %v (%d restores)", reqs, restoreCalls(s.b))
 	}
 }

@@ -49,6 +49,39 @@ type Proofs struct {
 	OwnerTerminated func(iid string) (bool, error)
 	// ObserveRefusal receives the classified view after an acquire round refuses.
 	ObserveRefusal func(View, Decision)
+	// GenerationsEligible is whether this box takes a storage-generations
+	// lock at all (Option A, 8a3d302 for Paul, 2026-11-19): only a group
+	// member whose switch is on or fast. False, the default, refuses every
+	// generations lock (View.Generations), held, expired or a release
+	// marker, before any other row, the way a slice-0 box refuses one: a
+	// fixed box or a box with the switch off never takes or writes one,
+	// so it never runs a generations host and an activation below the
+	// floor there cannot meet one.
+	GenerationsEligible bool
+	// GenerationsFast is the box switch's `fast` (CARLOS_HA_GENERATIONS,
+	// storage generations spec §5.3, slice 4). It changes the table only
+	// for a generations lock (View.Generations): see DecideAcquire.
+	GenerationsFast bool
+	// LiveOwnerTerminated and LiveSameBoxEmpty are the proofs the `fast`
+	// rows ask about an UNEXPIRED generations lock; nil falls back to
+	// OwnerTerminated and SameBoxEmpty. A refused proof there is no
+	// failure (the owner stays held until its expiry, as without the
+	// flag), so a caller wires these without the alarms it raises when
+	// an expired lock's proof is refused.
+	LiveOwnerTerminated func(iid string) (bool, error)
+	LiveSameBoxEmpty    func() (bool, error)
+}
+
+// live is p with the live proofs, where set, in place of the ordinary
+// ones: what the `fast` rows ask about an unexpired lock.
+func (p Proofs) live() Proofs {
+	if p.LiveOwnerTerminated != nil {
+		p.OwnerTerminated = p.LiveOwnerTerminated
+	}
+	if p.LiveSameBoxEmpty != nil {
+		p.SameBoxEmpty = p.LiveSameBoxEmpty
+	}
+	return p
 }
 
 // Refusal reasons, matched by callers and tests.
@@ -65,11 +98,18 @@ const (
 	// ReasonUnknownField refuses a lock carrying a carlos_ field this
 	// binary does not know (View.Unknown): a later release wrote it.
 	ReasonUnknownField = "unknown lock field"
+	// ReasonGenerationsIneligible refuses a storage-generations lock on a
+	// box that does not take them (Proofs.GenerationsEligible false).
+	ReasonGenerationsIneligible = "generations lock on a box that takes none (a fixed box, or the switch off)"
 )
 
 // DecideAcquire is the HA acquire's one table (I1), for HA hosts only.
 // term is the lease term (lease.LeaseTTL in production):
 //
+//   - a storage-generations lock (View.Generations) on a box that is not
+//     eligible for them (Proofs.GenerationsEligible false: a fixed box,
+//     or a group member with the switch off): refuse, whatever else the
+//     lock says (Option A);
 //   - absent: create (the caller still proves the prefix empty);
 //   - present, carrying a carlos_ field this binary does not know
 //     (View.Unknown): refuse, whatever else the lock says. A later release
@@ -91,6 +131,26 @@ const (
 //     Expiry alone never hands an HA lock to another box, and a
 //     terminated owner's lock is not taken before it expires (N-HA9);
 //   - expired, owned by a box with no instance id: refuse.
+//
+// With p.GenerationsFast (the switch's `fast`) and a generations lock
+// (View.Generations), three rows change (spec §5.3, slice 4). Every take
+// of such a lock starts its own generation, so a late write of an earlier
+// holder lands in that holder's generation, which the successor has
+// copied from and no longer reads as current; the waits that kept such a
+// write out of the successor's history have nothing left to guard:
+//
+//   - an unsettled release marker is taken at once (no rev 6.7 wait);
+//   - an unexpired owner of another box's non-empty instance id is taken
+//     when the cloud confirms that instance terminated (N-HA9's expiry
+//     clause goes; the proof stays);
+//   - an unexpired owner of this box's non-empty instance id is taken
+//     with the same-box emptiness proof (the proof stays).
+//
+// These two rows ask p's live proofs (LiveOwnerTerminated,
+// LiveSameBoxEmpty) where set. A missing, false or failed proof leaves an
+// unexpired owner held until its expiry, as without the flag. Every other row, and every row of a
+// lock that is not a generations lock, is the table above, whatever the
+// flag says.
 func DecideAcquire(v View, self Self, now time.Time, term time.Duration, p Proofs) Decision {
 	if p.LocalEligible == nil || !p.LocalEligible() {
 		return Decision{Action: ActRefuse, Reason: ReasonPoolIneligible}
@@ -98,14 +158,18 @@ func DecideAcquire(v View, self Self, now time.Time, term time.Duration, p Proof
 	if len(v.Unknown) > 0 {
 		return Decision{Action: ActRefuse, Reason: ReasonUnknownField}
 	}
+	if v.Generations() && !p.GenerationsEligible {
+		return Decision{Action: ActRefuse, Reason: ReasonGenerationsIneligible}
+	}
 	if v.Absent {
 		return Decision{Action: ActCreate, Reason: ReasonAbsent}
 	}
 	if !v.HAOn() {
 		return Decision{Action: ActRefuse, Reason: ReasonLeftoverLock}
 	}
+	fast := p.GenerationsFast && v.Generations()
 	if m := v.Lock.Release; m != nil {
-		if opens := MarkerOpensAt(*m, term); !opens.IsZero() && !now.After(opens) {
+		if opens := MarkerOpensAt(*m, term); !fast && !opens.IsZero() && !now.After(opens) {
 			return Decision{Action: ActHeld, Reason: v.Lock.Owner, Until: opens}
 		}
 		return Decision{Action: ActTake, Reason: ReasonMarker}
@@ -116,14 +180,31 @@ func DecideAcquire(v View, self Self, now time.Time, term time.Duration, p Proof
 		return Decision{Action: ActRefuse, Reason: ReasonBadMarker}
 	}
 	if !now.After(v.Lock.ExpiresAt) {
+		if fast && o.IID != "" {
+			var d Decision
+			if o.IID != self.IID {
+				d = decideOtherBox(o, p.live())
+			} else {
+				d = decideSameBox(p.live())
+			}
+			if d.Action == ActTake {
+				return d
+			}
+		}
 		return Decision{Action: ActHeld, Reason: v.Lock.Owner, Until: v.Lock.ExpiresAt}
 	}
 	if o.IID == "" {
 		return Decision{Action: ActRefuse, Reason: ReasonOtherExpired}
 	}
 	if o.IID != self.IID {
-		return decideOtherExpired(o, p)
+		return decideOtherBox(o, p)
 	}
+	return decideSameBox(p)
+}
+
+// decideSameBox is the row for a lock of this box's non-empty instance
+// id: taken only on the emptiness proof.
+func decideSameBox(p Proofs) Decision {
 	if p.SameBoxEmpty == nil {
 		return Decision{Action: ActRefuse, Reason: ReasonSameBoxUnsure}
 	}
@@ -137,9 +218,11 @@ func DecideAcquire(v View, self Self, now time.Time, term time.Duration, p Proof
 	return Decision{Action: ActTake, Reason: ReasonSameBox}
 }
 
-// decideOtherExpired is the row for an expired lock of another box's
-// non-empty instance id.
-func decideOtherExpired(o Owner, p Proofs) Decision {
+// decideOtherBox is the row for a lock of another box's non-empty
+// instance id: taken only on the termination proof. The refusal reasons
+// name an expired lease, the only one refused (an unexpired owner whose
+// proof fails is held instead).
+func decideOtherBox(o Owner, p Proofs) Decision {
 	if p.OwnerTerminated == nil {
 		return Decision{Action: ActRefuse, Reason: ReasonOtherExpired}
 	}

@@ -76,9 +76,9 @@ func claimTransferFixtureBefore(t *testing.T, before func(*Server, DemoRow, demo
 	s.demoJobs.peers["box"].ready.MovedCapability = democlaim.MovedCapability
 	dataRoot := t.TempDir()
 	s.cfg.SeedData = release.NewDirStore(dataRoot)
-	s.dbReplica = func(_ context.Context, prefix string) (replicaReader, error) {
+	s.dbReplica = rootReplica(func(_ context.Context, prefix string) (replicaReader, error) {
 		return lsfile.NewReplicaClient(filepath.Join(dataRoot, prefix)), nil
-	}
+	})
 	s.cfg.HibernateBucket = "test-data"
 	s.cfg.HibernatePrefix = "instances"
 	s.seedScratch = newSeedScratch(t.TempDir(), func(string) (int64, error) { return 4 << 30, nil })

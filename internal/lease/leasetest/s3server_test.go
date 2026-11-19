@@ -419,3 +419,75 @@ func TestS3ServerListObjectsV2PaginatesTheSDK(t *testing.T) {
 		}
 	}
 }
+
+// DeleteObjects on a versioned bucket: a bare key gets a delete marker
+// (Deleted, DeleteMarker, its version id) and its versions stay; a key
+// with a VersionId loses that version only. Quiet reports errors only.
+func TestS3ServerDeleteObjects(t *testing.T) {
+	for _, quiet := range []bool{false, true} {
+		t.Run(fmt.Sprintf("quiet=%v", quiet), func(t *testing.T) {
+			m := NewVersionedBucket()
+			m.AddBucket("data")
+			h, _ := NewS3Server(m)
+			v1 := m.Put("data", "g/0000/a.ltx", []byte("a1"))
+			m.Put("data", "g/0000/a.ltx", []byte("a2"))
+			m.Put("data", "g/0000/b.ltx", []byte("b"))
+			m.FailOn = func(op, key string) error {
+				if op == "delete" && key == "g/0000/fail.ltx" {
+					return errors.New("injected")
+				}
+				return nil
+			}
+			body := fmt.Sprintf(`<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Object><Key>g/0000/b.ltx</Key></Object>`+
+				`<Object><Key>g/0000/a.ltx</Key><VersionId>%s</VersionId></Object><Object><Key>g/0000/fail.ltx</Key></Object><Quiet>%v</Quiet></Delete>`, v1, quiet)
+			rec := do(t, h, http.MethodPost, "/data?delete", body, nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("DeleteObjects: %d %s", rec.Code, rec.Body)
+			}
+			var res struct {
+				Deleted []struct {
+					Key, VersionId        string
+					DeleteMarker          bool
+					DeleteMarkerVersionId string
+				}
+				Error []struct{ Key, Code string }
+			}
+			if err := xml.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+				t.Fatalf("%v: %s", err, rec.Body)
+			}
+			if len(res.Error) != 1 || res.Error[0].Key != "g/0000/fail.ltx" || res.Error[0].Code != "InternalError" {
+				t.Fatalf("errors %+v", res.Error)
+			}
+			if quiet && len(res.Deleted) != 0 {
+				t.Fatalf("quiet answered deletions: %+v", res.Deleted)
+			}
+			if !quiet {
+				if len(res.Deleted) != 2 || res.Deleted[0].Key != "g/0000/b.ltx" || !res.Deleted[0].DeleteMarker || res.Deleted[0].DeleteMarkerVersionId == "" ||
+					res.Deleted[1].Key != "g/0000/a.ltx" || res.Deleted[1].VersionId != v1 || res.Deleted[1].DeleteMarker {
+					t.Fatalf("deleted %+v", res.Deleted)
+				}
+			}
+			if _, ok := m.Current("data", "g/0000/b.ltx"); ok {
+				t.Fatal("b is still current after a bare delete")
+			}
+			if got, _ := m.Current("data", "g/0000/a.ltx"); string(got) != "a2" {
+				t.Fatalf("a's current %q after deleting its old version", got)
+			}
+			if _, err := m.GetVersion(context.Background(), "data", "g/0000/a.ltx", v1); !errors.Is(err, lease.ErrMirrorNotFound) {
+				t.Fatalf("a's deleted version: %v", err)
+			}
+			vs, _ := m.ListVersions(context.Background(), "data", "g/0000/b.ltx")
+			if len(vs) != 2 || !vs[0].DeleteMarker || vs[1].DeleteMarker {
+				t.Fatalf("b's versions %+v: want a marker over the object", vs)
+			}
+		})
+	}
+	m := NewVersionedBucket()
+	m.AddBucket("data")
+	h, _ := NewS3Server(m)
+	for _, body := range []string{"not xml", "<Delete></Delete>"} {
+		if rec := do(t, h, http.MethodPost, "/data?delete", body, nil); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "MalformedXML") {
+			t.Fatalf("%q: %d %s", body, rec.Code, rec.Body)
+		}
+	}
+}

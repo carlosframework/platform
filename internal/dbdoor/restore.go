@@ -148,7 +148,19 @@ func RestoreAsOf(ctx context.Context, c *Client, parent string, at time.Time) (*
 // (RestoreToTarget) or an as-of time (RestoreAsOf). Neither is the newest
 // copy. Each keeps its own refusal: a target no chain ends at is
 // ErrHistoryGone, and a time before the kept history is ErrBeforeHistory.
+//
+// Against a console with generations the read is bound to one (spec
+// 2026-11-12 §6.1): the first listing resolves it (for at, the one
+// current then) and every later request names it, so the copy never mixes
+// generations, whatever head.json does meanwhile. The retry below covers
+// the one case binding cannot: the bound generation retired under the
+// read (ErrGenerationGone). That attempt restarts unbound, then binds
+// what head.json names now.
 func restoreAt(ctx context.Context, c *Client, parent string, target uint64, at time.Time) (*Restored, error) {
+	// An unbound as-of listing asks for the generation current at the
+	// whole second restoreOnce reads files to, so the generation chosen
+	// and the files read in it answer the same time.
+	c.gen.setAt(at.Truncate(time.Second))
 	dir, err := os.MkdirTemp(parent, "carlos-db-")
 	if err != nil {
 		return nil, err
@@ -178,8 +190,29 @@ func restoreAt(ctx context.Context, c *Client, parent string, target uint64, at 
 			}
 			return nil, ErrCheckFailed
 		}
+		gone := c.gen.takeGone() || errors.Is(err, ErrGenerationGone)
 		vanished := errors.Is(err, os.ErrNotExist) || rec.sawVanish()
-		if attempt == 0 && vanished && ctx.Err() == nil {
+		// A bound read that found no plan may be reading a generation
+		// retired part way through its listings (an empty snapshot level,
+		// a compacted file gone, L0 still there): no download failed, so
+		// nothing said so. Ask before reporting "nothing to restore".
+		if !gone && !vanished && ctx.Err() == nil && noPlan(err) {
+			switch cerr := c.checkBinding(ctx); {
+			case errors.Is(cerr, ErrGenerationGone):
+				c.gen.takeGone()
+				gone, err = true, cerr
+			case cerr != nil:
+				os.RemoveAll(dir)
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
+				return nil, fmt.Errorf("dbdoor: could not check the replica generation the read is bound to: %w", cerr)
+			}
+		}
+		if attempt == 0 && (vanished || gone) && ctx.Err() == nil {
+			if gone {
+				c.gen.unbind()
+			}
 			continue
 		}
 		os.RemoveAll(dir)
@@ -189,6 +222,12 @@ func restoreAt(ctx context.Context, c *Client, parent string, target uint64, at 
 			return nil, cerr
 		}
 		switch {
+		case gone:
+			// Retired under both attempts: the replica changed twice.
+			if !errors.Is(err, ErrGenerationGone) {
+				err = fmt.Errorf("%w: %w", ErrGenerationGone, err)
+			}
+			return nil, fmt.Errorf("%w: %w", os.ErrNotExist, err)
 		case errors.Is(err, ErrNoTimes):
 			return nil, ErrNoTimes
 		case errors.Is(err, litestream.ErrNoSnapshots) || errors.Is(err, litestream.ErrTxNotAvailable):
@@ -225,6 +264,12 @@ func restoreAt(ctx context.Context, c *Client, parent string, target uint64, at 
 	}
 	txid, at := rec.newest()
 	return &Restored{Path: out, Dir: dir, TXID: txid, At: at}, nil
+}
+
+// noPlan is litestream finding no restore plan: nothing replicated, or no
+// chain reaching the target or time.
+func noPlan(err error) bool {
+	return errors.Is(err, litestream.ErrNoSnapshots) || errors.Is(err, litestream.ErrTxNotAvailable)
 }
 
 func restoreOnce(ctx context.Context, client litestream.ReplicaClient, out string, target uint64, at time.Time) error {
@@ -514,6 +559,9 @@ const dbDownloadBackoffMax = 8 * time.Second
 // or briefly unavailable (429, 502, 503, 504), or no answer at all (a
 // transport error). Any other refusal from the door is final.
 func transientOpen(err error) bool {
+	if errors.Is(err, ErrGenerationGone) || errors.Is(err, ErrGenerationChanged) {
+		return false
+	}
 	var door *DoorError
 	if errors.As(err, &door) {
 		switch door.Status {

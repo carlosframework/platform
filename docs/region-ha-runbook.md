@@ -325,11 +325,82 @@ If the box role itself must read it, widen `ssm_parameter_arn` to include that o
 
 When a box lets a host go without a clean release, after the host's database had started replicating, no box can wake the host again until 15 minutes after that release. Requests to the host get 503 with a `Retry-After` that counts down to that time.
 
+When the boxes in a group have `CARLOS_HA_GENERATIONS` set to `fast`, a host in storage-generations mode is woken at once after an unclean release instead of waiting 15 minutes; the folder design makes the wait unnecessary. See [Storage generations](#storage-generations).
+
 This happens when the release's final sync fails or times out, when the write fence stops an instance during a storage outage, or when the upload of the host's files fails or runs out of time. The wait gives any upload the old box still had in flight time to land before another box starts writing the same data.
 
-The host's lock reads `released/v1;…`, its `carlos_release` has `"clean": false` and neither `"settled": true` nor `"finalized": true`, and the journal of the box trying to wake it says `LEASE HELD` by that `released/v1` owner.
+The host's lock reads `released/v1;…`, its `carlos_release` field, or `carlos_release_g` on a host with storage generations, has `"clean": false` and neither `"settled": true` nor `"finalized": true`, and the journal of the box trying to wake it says `LEASE HELD` by that `released/v1` owner.
 
 Nothing: the host wakes on the next request after the 15 minutes. Do not edit or delete the lock to hurry it, because that is exactly the race the wait prevents. If a host waits like this after every sleep, its release keeps failing at the same step. The old box's journal has the release error, starting `files:` or `final sync:`, which says which step failed and why.
+
+## Storage generations
+
+A holder is the box currently serving the host. A host with storage generations keeps each holder's copy of its database in its own folder, `instances/<host>/g-<number>/`. The file `instances/<host>/head.json` names the folder in use. A late upload from a box that lost the host stays in that box's folder and is not read.
+
+### Switching it on
+
+Set `CARLOS_HA_GENERATIONS` in the group's host.env, one group at a time. For group members, set the regional SSM parameter `/carlos/<env>/<region>/CARLOS_HA_GENERATIONS`. Building host.env refuses any value but `0`, `off`, `on` or `fast`.
+
+- `on`: Each wake copies the previous holder's data into a new folder before serving the host. Existing waits stay as they are.
+- `fast`: The same, and a host whose holder released uncleanly or was terminated wakes as soon as [the termination is proven](superpowers/specs/2026-10-26-region-ha-without-claims-design.md#92-confirmation) instead of waiting 15 minutes.
+
+Turn on `on` first and run the drills before `fast`.
+
+Only group members serve hosts with storage generations. A box takes such a host's lock only when it is a member of the region's group (its host.env has `CARLOS_BOX_REFERENCE=group`) and its switch is `on` or `fast`. A fixed box, or a member with the switch off, refuses the host's lock with `generations lock on a box that takes none (a fixed box, or the switch off)` and answers the request as unavailable. Requests are served only when they reach an eligible member through the region's ingress or placement; the dev drill confirms this for `hapair`. Fixed boxes still serve ordinary HA hosts as before. On dev, the fixed boxes in pool `hapair`, sophie and leo, will never serve hosts with storage generations.
+
+Set `CARLOS_HA_GENERATIONS` to `on` on the region's fixed boxes too, in their own host.env. They still refuse hosts with storage generations, but the setting arms their [floor](#the-floor-nothing-below-vg), so they cannot be rolled back to a release below vG that would take such a lock.
+
+Never turn the switch off on a group's members once a host has `head.json`. A member with the switch off refuses those hosts as a fixed box does, so with every member off they cannot wake anywhere.
+
+Before the first group in a deployment is switched on, the console must be at vG or later (see [the floor](#the-floor-nothing-below-vg)). Never roll the console back below vG while any host has `head.json`. An older console reads the host's root folder, not the folder `head.json` names. Its database door, backups, seed copies and drills then return stale data with no error for up to 7 days, and report no replica once the root folder is deleted.
+
+### The floor: nothing below vG
+
+vG is the release that carries storage generations, the first whose `carlos version --json` reports `replica-generations-1`. A box older than vG would read a generations host's lock as an ordinary lock and serve stale data.
+
+Before switching a group on, set its `generations_floor` to vG. The group roll refuses any member below that release and any member that does not report `replica-generations-1`. It also refuses while a declared fixed box has no edges file, because that box's release is unknown. Do not lower or remove the floor while any host in the group has `head.json`.
+
+The box enforces it too. A box whose host.env sets `CARLOS_HA_GENERATIONS` to anything but `0` or `off` refuses to activate a binary that does not report `replica-generations-1` in `carlos version --json`, and keeps the running binary. This covers an update, a rollback, `install-channel` and boot recovery, on fixed boxes and group members alike. The recovery unit makes the same check with `carlos system generations-allows-prev /opt/carlos/carlos.prev` (exit 0 allowed or not armed, 1 refused, 2 bad arguments). The refusal reads:
+
+```text
+this box serves region HA storage generations (CARLOS_HA_GENERATIONS is or was on); <binary> does not, so it cannot run here. Roll forward, or to a build at or above the first one with replica-generations-1.
+```
+
+The refusal stays after the switch is removed. When a root process on the box first sees the switch on, it writes `/etc/carlos/ha-generations-floor`, and the box keeps refusing while that file exists. The adopt pass, which runs at boot and every hour, writes it, and so does any update or recovery. Do not delete the file while any host the box serves has `head.json`.
+
+On a box with the guard armed, the guard binary `/opt/carlos/system/guard/carlos` is not refreshed by updates, and a guard binary older than vG recovers without this check. Before switching such a box on, check that both `/opt/carlos/carlos` and `/opt/carlos/carlos.prev` report `replica-generations-1`, as for [PROXY protocol](#the-floor-nothing-below-vn-on-an-nlb-target).
+
+### A wake refused with ha_generation_refused
+
+The box refused to start the host. The journal line names the reason:
+
+- `clean_marker_above_l0` and `no_plan_to_l0` mean the previous holder's data does not reach the last safe point recorded for its release.
+- `no_l0` and `empty_plan_with_data` mean the previous holder's copy holds no usable starting point.
+- `file_over_5gib` means one file is too large to copy.
+- `head_missing` means generation folders exist but `head.json` does not.
+- `lock_not_generations` means a box that takes no generations locks (a fixed box, or a member with the switch off) met an ordinary lock on a host that has `head.json`. No box at vG or later writes an ordinary lock over a generations lock, so a binary below the floor took that lock, or someone edited it by hand.
+
+L0 is the newest level of the host's database copy, where each uploaded change lands first. The host stays down and pages once an hour. Do not edit `head.json` or the lock to get past it.
+
+To restore the host, choose a folder to restart it from and point the host at it with `carlos ops ha-generations`. Run each step on a box as the carlos user.
+
+1. List the host's folders with `carlos ops ha-generations list <host>`. It shows the folder `head.json` names, the folders in its history, each folder's newest L0 transaction and the lock. Choose the folder `head.json` names or one marked `(in history)`. Point refuses any other folder.
+2. Check that folder with `carlos ops ha-generations verify <host> --gen <g-N>`. It restores the folder into a temporary file, checks it and removes the file.
+3. Do a dry run with `carlos ops ha-generations point <host> --gen <g-N> --accept-loss-after <txid>`, where `<txid>` is the folder's newest L0 transaction from `list`. It writes nothing. It prints the two files it would write and one sentence that says what is lost. Read that sentence.
+4. Run the same command again with `--yes`. Pointing at the folder `head.json` names keeps the host's data up to `<txid>` and permanently gives up every transaction after it. Pointing at a folder from the history permanently gives up every change written after that folder stopped being current, whatever the transaction numbers: they cannot be compared between folders. Point writes `head.json`, then the lock. If it says that `head.json` was written and the lock was not, run `list` again, then point again.
+5. Wake the host by sending it a request.
+
+A host refused with `head_missing` has no `head.json`, and `carlos ops` has no recovery for it yet: point refuses it.
+
+A host refused with `lock_not_generations` had its lock taken by a binary below the floor, or edited by hand. Point does not fix it. The host's next wake on a group member with the switch on takes it in generations mode and copies from the folder `head.json` names. Changes the binary below the floor wrote are then not served, and the box later deletes them with the root folder. To find them, list the host's root layout, the files under `instances/<host>/` outside its `g-<number>/` folders, and look for LTX files written after `created_by.at` in `head.json`. If you find any, copy them somewhere safe and ask what to do with them. Then find the box below the floor and roll it forward.
+
+### Old folders and the clock
+
+After each successful wake, the box deletes folders older than the 7-day restore window plus an hour. It also deletes folders that no `head.json` ever named once they are a day old. Age comes from the storage service's own clock, never the box's. A box with a wrong clock therefore cannot delete data still inside the window. If the storage service returns no time on the lock writes, the wake fails its switch: nothing is deleted, and the host is not served by that wake. If only the switch write returns no time, the box skips deleting and logs `ha_generation_retire_failed`.
+
+### Moves
+
+Moves of a host with `head.json` are refused for now, before anything is copied. The follow-up is discussion #1253.
 
 ## Install chrony on a fixed box
 

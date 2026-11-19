@@ -2,7 +2,10 @@
 // bucket of plain (unversioned) objects, served path-style over HTTP on
 // 127.0.0.1, with ETags, conditional PUT and DELETE (If-Match,
 // If-None-Match: *), ListObjectsV2, a request log, fault injection and a
-// hook before each write.
+// hook before each write. Each object also carries the id of its one
+// version, so a storage-generations take runs against it through the
+// production clients: ListObjectVersions lists every object as its only,
+// current version, and CopyObject copies the current version it names.
 //
 // It imports nothing from the platform, so package lease's own tests, as
 // well as anyone else's, can use it without an import cycle (leasetest
@@ -14,6 +17,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
+	"html"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -33,6 +37,7 @@ type object struct {
 	body     []byte
 	etag     string // quoted, as S3 sends it
 	modified time.Time
+	version  string // a new id at every write; no older version is kept
 }
 
 // LockFixture is the endpoint and its state. Its methods are safe to call
@@ -53,6 +58,7 @@ type LockFixture struct {
 	// its prefix.
 	replicaFaults map[int]string
 	nextFault     int
+	versions      int // the last version id handed out
 }
 
 // matchFault fails the next request of verb whose key and body match.
@@ -112,6 +118,18 @@ func (f *LockFixture) LockBody(prefix string) []byte {
 	return append([]byte(nil), o.body...)
 }
 
+// Object is key's body as stored now, without a request; false when there
+// is none.
+func (f *LockFixture) Object(key string) ([]byte, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	o, ok := f.objects[key]
+	if !ok {
+		return nil, false
+	}
+	return append([]byte(nil), o.body...), true
+}
+
 // LockOwner is the "owner" field of prefix's lock.json, "" when there is
 // no lock or it is not JSON.
 func (f *LockFixture) LockOwner(prefix string) string {
@@ -123,7 +141,8 @@ func (f *LockFixture) LockOwner(prefix string) string {
 }
 
 // Requests is every request served, in order: "GET key", "HEAD key",
-// "PUT key", "DELETE key" or "LIST prefix". A request a fault failed is
+// "PUT key", "DELETE key", "LIST prefix", "LISTV prefix" (a
+// ListObjectVersions) or "COPY key" (a CopyObject, its destination). A request a fault failed is
 // listed too. The SDK retries 5xx answers by itself, so a retried request
 // appears once per attempt.
 func (f *LockFixture) Requests() []string {
@@ -132,8 +151,8 @@ func (f *LockFixture) Requests() []string {
 	return append([]string(nil), f.log...)
 }
 
-// FailNext fails the next request of verb ("GET", "HEAD", "PUT", "DELETE"
-// or "LIST") with status, before it touches any object.
+// FailNext fails the next request of verb ("GET", "HEAD", "PUT", "DELETE",
+// "LIST", "LISTV" or "COPY") with status, before it touches any object.
 func (f *LockFixture) FailNext(verb string, status int) { f.FailNth(verb, 1, status) }
 
 // FailNth fails the n-th request of verb from now (n from 1) with status.
@@ -210,7 +229,9 @@ func (f *LockFixture) replicaFaultLocked(key string) bool {
 
 func (f *LockFixture) storeLocked(key string, body []byte) object {
 	sum := md5.Sum(body)
-	o := object{body: append([]byte(nil), body...), etag: `"` + hex.EncodeToString(sum[:]) + `"`, modified: time.Now().UTC()}
+	f.versions++
+	o := object{body: append([]byte(nil), body...), etag: `"` + hex.EncodeToString(sum[:]) + `"`, modified: time.Now().UTC(),
+		version: "v" + strconv.Itoa(f.versions)}
 	f.objects[key] = o
 	return o
 }
@@ -253,6 +274,12 @@ func (f *LockFixture) serve(w http.ResponseWriter, r *http.Request) {
 	verb, subject := r.Method, key
 	if r.Method == http.MethodGet && key == "" {
 		verb, subject = "LIST", q.Get("prefix")
+		if q.Has("versions") {
+			verb = "LISTV"
+		}
+	}
+	if r.Method == http.MethodPut && r.Header.Get("x-amz-copy-source") != "" {
+		verb = "COPY"
 	}
 	var body []byte
 	if r.Method == http.MethodPut {
@@ -305,11 +332,20 @@ func (f *LockFixture) serve(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case verb == "LIST":
 		f.listLocked(w, q)
+	case verb == "LISTV":
+		f.listVersionsLocked(w, q)
+	case verb == "COPY" && key != "":
+		f.copyLocked(w, r, key, exists)
 	case (r.Method == http.MethodGet || r.Method == http.MethodHead) && key != "":
 		if !exists {
 			s3error(w, http.StatusNotFound, "NoSuchKey")
 			return
 		}
+		if v := q.Get("versionId"); v != "" && v != cur.version {
+			s3error(w, http.StatusNotFound, "NoSuchVersion")
+			return
+		}
+		w.Header().Set("x-amz-version-id", cur.version)
 		w.Header().Set("ETag", cur.etag)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Last-Modified", cur.modified.Format(http.TimeFormat))
@@ -337,6 +373,7 @@ func (f *LockFixture) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		o := f.storeLocked(key, body)
 		w.Header().Set("ETag", o.etag)
+		w.Header().Set("x-amz-version-id", o.version)
 	case r.Method == http.MethodDelete && key != "":
 		if m := r.Header.Get("If-Match"); m != "" {
 			if !exists {
@@ -429,6 +466,103 @@ func (f *LockFixture) listLocked(w http.ResponseWriter, q url.Values) {
 		res.Contents = append(res.Contents, listContents{Key: k, LastModified: o.modified.Format(time.RFC3339), ETag: o.etag, Size: len(o.body)})
 	}
 	res.KeyCount = len(res.Contents) + len(res.CommonPrefixes)
+	w.Header().Set("Content-Type", "application/xml")
+	io.WriteString(w, xml.Header)
+	xml.NewEncoder(w).Encode(res)
+}
+
+// copyLocked is CopyObject onto key (present or not): the source is
+// "<bucket>/<key>[?versionId=<id>]", which must name the source's current
+// version (no other is kept); If-None-Match: * refuses a present
+// destination. The caller holds f.mu.
+func (f *LockFixture) copyLocked(w http.ResponseWriter, r *http.Request, key string, exists bool) {
+	src := strings.TrimPrefix(r.Header.Get("x-amz-copy-source"), "/")
+	srcPath, rawQ, _ := strings.Cut(src, "?")
+	sq, err := url.ParseQuery(rawQ)
+	if err != nil {
+		s3error(w, http.StatusBadRequest, "InvalidArgument")
+		return
+	}
+	unesc, err := url.PathUnescape(srcPath)
+	if err != nil {
+		s3error(w, http.StatusBadRequest, "InvalidArgument")
+		return
+	}
+	sb, sk, _ := strings.Cut(unesc, "/")
+	from, ok := f.objects[sk]
+	if sb != f.Bucket || !ok {
+		s3error(w, http.StatusNotFound, "NoSuchKey")
+		return
+	}
+	if v := sq.Get("versionId"); v != "" && v != from.version {
+		s3error(w, http.StatusNotFound, "NoSuchVersion")
+		return
+	}
+	if r.Header.Get("If-None-Match") == "*" && exists {
+		s3error(w, http.StatusPreconditionFailed, "PreconditionFailed")
+		return
+	}
+	o := f.storeLocked(key, from.body)
+	w.Header().Set("x-amz-version-id", o.version)
+	w.Header().Set("Content-Type", "application/xml")
+	io.WriteString(w, "<CopyObjectResult><ETag>"+html.EscapeString(o.etag)+"</ETag><LastModified>"+o.modified.Format(time.RFC3339)+"</LastModified></CopyObjectResult>")
+}
+
+type listVersion struct {
+	XMLName      xml.Name `xml:"Version"`
+	Key          string
+	VersionId    string
+	IsLatest     bool
+	LastModified string
+	ETag         string
+	Size         int
+}
+
+type listVersionsResult struct {
+	XMLName             xml.Name `xml:"ListVersionsResult"`
+	Name                string
+	Prefix              string
+	KeyMarker           string
+	NextKeyMarker       string `xml:",omitempty"`
+	NextVersionIdMarker string `xml:",omitempty"`
+	MaxKeys             int
+	IsTruncated         bool
+	Versions            []listVersion
+}
+
+// listVersionsLocked is ListObjectVersions: every object under prefix as
+// its one, current version, in key order, at most max-keys (default 1000)
+// a page, resuming after key-marker. The caller holds f.mu.
+func (f *LockFixture) listVersionsLocked(w http.ResponseWriter, q url.Values) {
+	prefix := q.Get("prefix")
+	max := 1000
+	if s := q.Get("max-keys"); s != "" {
+		n, err := strconv.Atoi(s)
+		if err != nil || n <= 0 {
+			s3error(w, http.StatusBadRequest, "InvalidArgument")
+			return
+		}
+		max = n
+	}
+	after := q.Get("key-marker")
+	var keys []string
+	for k := range f.objects {
+		if strings.HasPrefix(k, prefix) && k > after {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	res := listVersionsResult{Name: f.Bucket, Prefix: prefix, KeyMarker: after, MaxKeys: max}
+	if len(keys) > max {
+		keys, res.IsTruncated = keys[:max], true
+		res.NextKeyMarker = keys[max-1]
+		res.NextVersionIdMarker = f.objects[keys[max-1]].version
+	}
+	for _, k := range keys {
+		o := f.objects[k]
+		res.Versions = append(res.Versions, listVersion{Key: k, VersionId: o.version, IsLatest: true,
+			LastModified: o.modified.Format(time.RFC3339), ETag: o.etag, Size: len(o.body)})
+	}
 	w.Header().Set("Content-Type", "application/xml")
 	io.WriteString(w, xml.Header)
 	xml.NewEncoder(w).Encode(res)

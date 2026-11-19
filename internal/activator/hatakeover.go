@@ -19,7 +19,11 @@ import (
 // that box's instance is confirmed terminated: hafresh.DecideAcquire asks
 // hafresh.Proofs.OwnerTerminated, which is ownerTerminated, only for an
 // expired lock of another box's non-empty instance id, so an unexpired
-// lock is held without asking (N-HA9). The answer is EC2's, in this box's
+// lock is held without asking (N-HA9). With the switch's `fast` (storage
+// generations slice 4) it also asks, through ownerTerminatedLive, about
+// an unexpired generations lock, and takes it on the proof; a refused
+// proof leaves that lock held until its expiry, with no alarm, exactly
+// as without the flag. The answer is EC2's, in this box's
 // own account and region (termfence.Confirmer): a stopped, running or
 // unknown instance, another account or region, or a describe that failed,
 // refuses the wake and nothing is written. The host then stays down until
@@ -37,6 +41,32 @@ func (b *ExecBackend) ownerTerminated(ctx context.Context, rt registry.Route) fu
 		b.reportTakeover(ctx, rt, iid, gone, err)
 		return gone, err
 	}
+}
+
+// ownerTerminatedLive is the takeover proof the `fast` rows ask about an
+// unexpired generations lock (hafresh.Proofs.LiveOwnerTerminated): nil
+// when OwnerTerminated is not wired. A live holder is no failure: a
+// refused proof leaves the lock held, as without the flag, and raises no
+// alarm (reportLiveTakeover).
+func (b *ExecBackend) ownerTerminatedLive(ctx context.Context, rt registry.Route) func(iid string) (bool, error) {
+	if b.OwnerTerminated == nil {
+		return nil
+	}
+	return func(iid string) (bool, error) {
+		gone, err := b.OwnerTerminated(ctx, iid)
+		b.reportLiveTakeover(rt, iid, gone, err)
+		return gone, err
+	}
+}
+
+// reportLiveTakeover logs a confirmed takeover of an unexpired
+// generations lock; a refused proof logs nothing (the wake is held).
+func (b *ExecBackend) reportLiveTakeover(rt registry.Route, iid string, gone bool, err error) {
+	if !gone || err != nil {
+		return
+	}
+	b.suspectHolders.clear(rt.Host)
+	log.Printf("activator: %s: the holder %s is terminated (EC2); taking the host over before its lease expires (storage generations, fast)", rt.Host, iid)
 }
 
 func (b *ExecBackend) reportTakeover(ctx context.Context, rt registry.Route, iid string, gone bool, err error) {

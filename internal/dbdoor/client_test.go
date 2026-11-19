@@ -83,6 +83,9 @@ func (d *testDoor) do(ctx context.Context, tail string, h http.Header) (*http.Re
 }
 
 func (d *testDoor) serve(ctx context.Context, w http.ResponseWriter, tail string, h http.Header) {
+	// A console before generations routes on the path and ignores the
+	// query, as an HTTP server does (an as-of listing sends at).
+	tail, _, _ = strings.Cut(tail, "?")
 	parts := strings.Split(strings.TrimPrefix(tail, "/ltx/"), "/")
 	level, err := strconv.Atoi(parts[0])
 	if err != nil {

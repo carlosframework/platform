@@ -31,11 +31,11 @@ func TestDutyAcquireRestrictionOnly(t *testing.T) {
 			}
 			denied := errors.New("duty-denied")
 			calls := 0
-			_, err := lease.AcquireHAForDuty(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{}, hafresh.Proofs{LocalEligible: func() bool { return true }}, func(hafresh.View) error { calls++; return denied })
+			_, err := lease.AcquireHAForDuty(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{}, hafresh.Proofs{GenerationsEligible: true, LocalEligible: func() bool { return true }}, func(hafresh.View) error { calls++; return denied })
 			if !errors.Is(err, denied) || calls != 1 || len(writes(fx)) != 0 {
 				t.Fatalf("err=%v calls=%d writes=%v", err, calls, writes(fx))
 			}
-			h, err := lease.AcquireHAForDuty(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{}, hafresh.Proofs{LocalEligible: func() bool { return true }}, func(hafresh.View) error { return nil })
+			h, err := lease.AcquireHAForDuty(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{}, hafresh.Proofs{GenerationsEligible: true, LocalEligible: func() bool { return true }}, func(hafresh.View) error { return nil })
 			if state == "absent" || state == "marker" {
 				if err != nil {
 					t.Fatal(err)
@@ -63,7 +63,7 @@ func TestDutyAcquireRestrictionOnly(t *testing.T) {
 			}
 		})
 		calls := 0
-		_, err := lease.AcquireHAForDuty(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{}, hafresh.Proofs{LocalEligible: func() bool { return true }}, func(v hafresh.View) error {
+		_, err := lease.AcquireHAForDuty(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{}, hafresh.Proofs{GenerationsEligible: true, LocalEligible: func() bool { return true }}, func(v hafresh.View) error {
 			calls++
 			if v.Lock.Generation != int64(calls+3) {
 				t.Errorf("stale view %+v", v)
@@ -90,7 +90,7 @@ func TestDutyAcquireRestrictionOnlyReclassifiedPeer(t *testing.T) {
 	})
 	denied := errors.New("peer duty refused")
 	calls, proofs := 0, 0
-	h, err := lease.AcquireHAForDuty(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{}, hafresh.Proofs{LocalEligible: func() bool { return true }, OwnerTerminated: func(string) (bool, error) { proofs++; return true, nil }}, func(v hafresh.View) error {
+	h, err := lease.AcquireHAForDuty(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{}, hafresh.Proofs{GenerationsEligible: true, LocalEligible: func() bool { return true }, OwnerTerminated: func(string) (bool, error) { proofs++; return true, nil }}, func(v hafresh.View) error {
 		calls++
 		if calls == 1 && v.Lock.Release != nil && v.Lock.Release.Box == "a" {
 			return nil

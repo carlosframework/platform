@@ -156,8 +156,18 @@ def classify_lock(body, now):
         if (not isinstance(owner, str) or type(generation) is not int
                 or not -(2 ** 63) <= generation < 2 ** 63):
             raise ValueError()
-        release = lock.get("carlos_release")
-        if release is not None or owner.startswith("released/v1;"):
+        # Storage generations: a held lock may carry carlos_generation, and
+        # a release marker keeps its record in carlos_release_g instead of
+        # carlos_release (owner ending ;gen=1). A generations field that
+        # cannot be read is invalid, never absent, as hafresh.DecodeLock.
+        if "carlos_generation" in lock and (not isinstance(lock["carlos_generation"], str)
+                                            or not lock["carlos_generation"]):
+            raise ValueError()
+        gen = "carlos_release_g" in lock
+        if gen and "carlos_release" in lock:
+            raise ValueError()
+        release = lock.get("carlos_release_g" if gen else "carlos_release")
+        if gen or release is not None or owner.startswith("released/v1;"):
             if (not isinstance(release, dict) or type(release.get("v")) is not int
                     or release["v"] != 1 or type(release.get("clean")) is not bool):
                 raise ValueError()

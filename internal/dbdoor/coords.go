@@ -44,9 +44,51 @@ type LTXFile struct {
 // ListResponse contains one ordered level, or a complete restore plan with
 // its root first. Clients retain a complete plan across level requests.
 type ListResponse struct {
-	Protocol int       `json:"protocol,omitempty"`
-	Plan     bool      `json:"plan,omitempty"`
-	Files    []LTXFile `json:"files"`
+	Protocol int  `json:"protocol,omitempty"`
+	Plan     bool `json:"plan,omitempty"`
+	// Generation is the replica generation the listing read (spec
+	// 2026-11-12 §6.1): "@root" for the root layout, else a head.json
+	// name. A client binds the first one it is given and sends it with
+	// every later request (GenParam). A console from before generations
+	// names none, and the client then stays unbound.
+	Generation string    `json:"generation,omitempty"`
+	Files      []LTXFile `json:"files"`
+}
+
+// GenParam, AtParam and CheckParam are the bound door's query parameters
+// (spec 2026-11-12 §6.1, §6.2). gen names the generation a read is bound
+// to, on a list or a GET; at (RFC 3339) is the time an unbound as-of
+// listing resolves its generation for. A bound request sends gen alone,
+// except a bound listing with check=1, which first asks whether the
+// generation is still current or in head.json's history: 410
+// generation_gone when it is not. The client asks it before it reports
+// that a bound read found nothing to restore.
+const (
+	GenParam   = "gen"
+	AtParam    = "at"
+	CheckParam = "check"
+)
+
+// GenerationBody is the door's answer about a generation, additive to
+// the {"error"} body every CLI reads (ForwardBody's shape):
+//
+//   - 409 with Generation: an unbound read of a host with head.json. Error
+//     is the sentence an old CLI prints; a new client binds Generation and
+//     lists again.
+//   - 410 with GenerationGone: the bound generation was retired. The
+//     door says so where it looks: an empty bound listing of the snapshot
+//     level or level 0, a bound GET of a missing file, and a check=1
+//     listing. The client restarts its read once, unbound
+//     (ErrGenerationGone).
+//   - 410 with Oldest: an as-of listing earlier than every generation the
+//     replica keeps (a *BeforeHistoryError).
+//
+// Only a client that sends gen or at is ever answered 410.
+type GenerationBody struct {
+	Error          string     `json:"error,omitempty"`
+	Generation     string     `json:"generation,omitempty"`
+	GenerationGone string     `json:"generation_gone,omitempty"`
+	Oldest         *time.Time `json:"oldest,omitempty"`
 }
 
 // Base is the door's root for one instance: everything below it is a

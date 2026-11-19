@@ -216,6 +216,10 @@ func TestEveryActionFires(t *testing.T) {
 		"marker-clean", "marker-unclean", "marker-owed", "obligation-discharged",
 		"release-held", "failed-wake-held", "ha-lock-on-legacy-path", "hang-resumed", "manifest-committed",
 		"terminate", "takeover", "late-upload", "confirm-error", "placed-request",
+		// storage generations (generations_test.go)
+		"gen-switch-on", "gen-first", "gen-take", "gen-from-root", "gen-switch", "gen-take-paused",
+		"gen-listing-gap", "gen-refused", "gen-retired-left", "gen-retired-root", "gen-retired-abandoned",
+		"gen-kept-young", "gen-retire-stopped", "gen-bound-held",
 	} {
 		if events[e] == 0 {
 			t.Errorf("no %s over 200 seeds", e)

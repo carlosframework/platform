@@ -33,8 +33,10 @@ import (
 	"github.com/carlosframework/platform/internal/dbdoor/dbdoortest"
 	"github.com/carlosframework/platform/internal/dbreads"
 	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/replicagen"
 )
 
 const (
@@ -623,8 +625,8 @@ func TestRootDBReadPayload(t *testing.T) {
 	a := dbreads.NewAgent(dbreads.AgentConfig{
 		Store: store, Region: "uk", Box: "runner", Boot: newBootID(), Pub: ed25519.PublicKey(pubRaw),
 		HibernatePrefix: "instances",
-		OpenReplica: func(_ context.Context, prefix string) (dbdoor.ReplicaReader, error) {
-			return lsfile.NewReplicaClient(filepath.Join(dir, "replica", prefix)), nil
+		OpenReplica: func(_ context.Context, prefix string, _ time.Time) (lease.Resolved, error) {
+			return lease.Resolved{Generation: replicagen.Root, Client: lsfile.NewReplicaClient(filepath.Join(dir, "replica", prefix))}, nil
 		},
 		DialWorker: dialDBReadWorker, Units: dbReadUnits, Free: varTmpFree, Logf: t.Logf,
 	})

@@ -150,9 +150,11 @@ func TestExecSandboxRecoveryUnit(t *testing.T) {
 		t.Fatalf("bad recovery command %s", command)
 	}
 	// Preserve the old expression byte for byte except for the one gate
-	// and, after it, the PROXY protocol gate (TestRecoverUnitGatesPrev).
+	// and, after it, the PROXY protocol gate (TestRecoverUnitGatesPrev) and
+	// the storage generations floor gate
+	// (TestRecoverUnitGatesPrevOnGenerations).
 	original := `if [ -x /opt/carlos/system/guard/carlos ] && { [ -e /var/lib/carlos-claims/authority/exec/census.json ] || [ -L /var/lib/carlos-claims/authority/exec/census.json ] || [ -e /opt/carlos/system/guard/moves ] || [ -L /opt/carlos/system/guard/moves ]; }; then exec /opt/carlos/system/guard/carlos system guard-exec recover; fi; if [ -f /opt/carlos/system/router/journal.json ] && [ -x /opt/carlos/carlos.prev ] && [ ! -L /data/.moves/floor.min-release ] && { [ ! -e /data/.moves/floor.min-release ] || [ -f /data/.moves/floor.min-release ]; } && { ! [ -s /data/.moves/floor.min-release ] || /opt/carlos/carlos.prev system floor-allows-prev /data/.moves/floor.min-release /opt/carlos/carlos.prev.allowed; } && [ ! -L /data/.moves/seeds-floor.min-release ] && { [ ! -e /data/.moves/seeds-floor.min-release ] || [ -f /data/.moves/seeds-floor.min-release ]; } && { ! [ -s /data/.moves/seeds-floor.min-release ] || /opt/carlos/carlos.prev system floor-allows-prev /data/.moves/seeds-floor.min-release /opt/carlos/carlos.prev.seeds-allowed; }; then exec /opt/carlos/carlos.prev system apply --recover; fi; exec /opt/carlos/carlos system apply --recover`
-	if strings.Replace(strings.Replace(command, gate+proxyRecoveryGate, gate, 1), gate, "", 1) != original {
+	if strings.Replace(strings.Replace(command, gate+proxyRecoveryGate+generationsRecoveryGate, gate, 1), gate, "", 1) != original {
 		t.Fatal("recovery changed outside gate")
 	}
 	for _, gateBody := range []string{"exit 1\n", "missing"} {

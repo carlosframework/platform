@@ -67,9 +67,9 @@ func TestDemoClaimReservationBornHA(t *testing.T) {
 				t.Fatal(err)
 			}
 			root := t.TempDir()
-			s.dbReplica = func(_ context.Context, prefix string) (replicaReader, error) {
+			s.dbReplica = rootReplica(func(_ context.Context, prefix string) (replicaReader, error) {
 				return lsfile.NewReplicaClient(filepath.Join(root, prefix)), nil
-			}
+			})
 			rec, err := s.createDemoClaimSeed(t.Context(), op)
 			if err != nil {
 				t.Fatal(err)

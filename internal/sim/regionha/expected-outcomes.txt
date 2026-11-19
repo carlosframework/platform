@@ -5,6 +5,18 @@
 # by the random sweep only at N seeds or more; below N its miss is
 # expected.
 #
-# No rule is listed: every rule in rules_test.go is caught alone, by the
-# random sweep and by its own witness (TestWitnessRulesKnown requires one
-# witness per rule).
+# Every rule not listed below is caught alone, by the random sweep or by
+# its own witness (TestWitnessRulesKnown requires one witness per rule).
+#
+# The three guards of a storage-generations retirement pass (lease
+# RetireGenerations) are defence in depth against a stale pass: a pass
+# that runs after its holder let go. The lease check stops such a pass; a
+# generation at or above the holder's lock generation is never a
+# candidate; an abandoned generation goes only when every object is over
+# a day old. Any one of them alone keeps every generation a later
+# head.json names or a take builds (wGenRetireStale holds under every
+# proper subset), so each alone is missed; the three together are caught
+# by that witness (run: mutate.sh BIN N gen-retire-checks-lease,gen-retire-below-mine,gen-retire-abandoned-age).
+gen-retire-checks-lease missed
+gen-retire-below-mine missed
+gen-retire-abandoned-age missed

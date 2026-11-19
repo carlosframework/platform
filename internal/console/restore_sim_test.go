@@ -179,9 +179,9 @@ func newSimWorld(t *testing.T, lifetimesOn, qData bool) *simWorld {
 	srv.cfg.SeedData, srv.cfg.HibernateBucket, srv.cfg.HomeRegion = w.data, "data-test", "ie"
 	root := t.TempDir()
 	srv.cfg.HibernatePrefix = "instances"
-	srv.dbReplica = func(_ context.Context, prefix string) (replicaReader, error) {
+	srv.dbReplica = rootReplica(func(_ context.Context, prefix string) (replicaReader, error) {
 		return lsfile.NewReplicaClient(filepath.Join(root, prefix)), nil
-	}
+	})
 	if mode, err := srv.hostsMode(ctx); err != nil || mode != provision.HostsModeIncomplete {
 		t.Fatalf("fixture: mode %q %v, want incomplete", mode, err)
 	}

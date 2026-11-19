@@ -76,12 +76,16 @@ func RunSystemGuardExec(args []string) {
 			journal:   rootFloorJournalPresent,
 			withFloor: withRootFloorGuardCandidate,
 			prevAllowed: func(ctx context.Context, prev string) error {
-				return proxyPrevAllowed(ctx, prev, productionProxyArmed, func(ctx context.Context, name string, args ...string) ([]byte, error) {
+				run := func(ctx context.Context, name string, args ...string) ([]byte, error) {
 					ctx, cancel := context.WithTimeout(ctx, systemVersionWait)
 					defer cancel()
 					out, err := d.Run(ctx, name, platform, args...)
 					return []byte(out), err
-				})
+				}
+				if err := proxyPrevAllowed(ctx, prev, productionProxyArmed, run); err != nil {
+					return err
+				}
+				return generationsPrevAllowed(ctx, prev, productionGenerationsArmed, run)
 			},
 			exec: func(path string, args []string) error { return d.Exec(path, platform, args, os.Environ(), "router") },
 			logf: log.Printf,
@@ -116,8 +120,9 @@ type guardExecRouterBox struct {
 	// checked open, for the floor judge.
 	journal   func(opt string) (bool, error)
 	withFloor func(ctx context.Context, opt string, id rootFloorIdentity, journal bool, prevAllowed func(context.Context, string) error, effect func(string) error) error
-	// prevAllowed is the PROXY protocol activation guard on carlos.prev
-	// (proxyPrevAllowed): nil, or the refusal.
+	// prevAllowed is the activation guards on carlos.prev: PROXY
+	// protocol's (proxyPrevAllowed), then the storage generations floor's
+	// (generationsPrevAllowed): nil, or the first refusal.
 	prevAllowed func(ctx context.Context, prev string) error
 	exec        func(path string, args []string) error
 	logf        func(string, ...any)

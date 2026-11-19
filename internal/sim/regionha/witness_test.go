@@ -124,6 +124,37 @@ var witnesses = []witness{
 		"A is terminated with a replica upload in flight that lands at TTL - 2; B's wake right after visibility is held; a take before expiry lets A's upload land under B's lease", wTakeoverBeforeExpiry},
 	{"no-takeover", "no-takeover", "I5",
 		"r2.2: A is terminated while it holds the host, and no request comes until the finalization; a survivor that never takes over leaves the host down", wNoTakeover},
+
+	// storage generations (generations_test.go), and the two acquire rules
+	// restated for a generations lock under fast
+	{"expiry-authorizes", "expiry-authorizes", "I1",
+		"generations, fast: A hangs past the TTL, alive; B's wake over A's expired generations lock is refused as without fast; taken on expiry, B runs beside the hung box's unit", wGenHangPastTTL},
+	{"takeover-before-expiry", "takeover-before-expiry", "I1",
+		"generations, fast: A serves, alive; B's wake over A's unexpired generations lock is held, no proof; taken without one, B runs beside A", wGenTakeoverNeedsProof},
+	{"gen-new-prefix", "gen-new-prefix", "G1",
+		"A is terminated with an upload in flight; B takes at once on the proof (fast) and writes; a take that reuses A's generation writes into it, where A's upload lands", wGenLateWrite},
+	{"gen-confined-writer", "gen-confined-writer", "I1g",
+		"A is terminated with an upload in flight; B takes at once on the proof (fast), switches and writes; A's upload lands in A's generation, or (unconfined) in B's, which head.json names", wGenLateWrite},
+	{"gen-copy", "gen-copy", "I1g",
+		"A releases clean; B's take copies A's generation into its own and restores it; a start that refers to A's objects makes B's restore read two generations", wGenCopy},
+	{"gen-switch-if-match", "gen-switch-if-match", "G2",
+		"A's take pauses before its switch and the agent dies with the switch in flight; the restarted agent takes again (emptiness proof, fast), switches and serves; the late switch gets 412, or, unconditional, moves head.json back under the server", wGenSwitchIfMatch},
+	{"gen-switch-412-abandons", "gen-switch-412-abandons", "G2",
+		"A dies with its take's switch in flight; the restarted agent's take pauses; the late switch lands first, so the new switch gets 412: it abandons and retries, or (mutated) serves a generation head.json does not name", wGenSwitch412},
+	{"gen-files-fence", "gen-files-fence", "I1g",
+		"A is terminated with a files snapshot commit in flight; B takes at once on the proof (fast) and serves; A's commit lands after B's fence and fails its condition, or (no fence) lands under the server", wGenFilesFence},
+	{"gen-min-txid", "gen-min-txid", "I2g",
+		"A releases clean at txid 2 and its file is missing from the listing; B's take is refused and releases with min_txid 2; C over B's settled marker is refused too until the file is listed; without min_txid C starts at txid 1", wGenMinTXID},
+	{"gen-held-bound", "gen-held-bound", "I2g",
+		"A releases clean at txid 2 and its file is missing from the listing; B's take crashes before its restore, leaving its held lock; B, restarted, takes its own lock on the emptiness proof (fast) and is refused by the bound that lock carries; without it B starts at txid 1", wGenHeldBound},
+	{"gen-retire-keeps-history", "gen-retire-keeps-history", "R8",
+		"A releases clean and a day passes; B copies A's generation and switches; B's retirement pass keeps its predecessor, or (mutated) deletes the generation head.json names as predecessor and history", wGenRetireHistory},
+	{"gen-retire-checks-lease", "gen-retire-checks-lease,gen-retire-below-mine,gen-retire-abandoned-age", "R8",
+		"A switches lock 2, then lets go before its retirement pass runs, and B's take copies into g-3 and pauses; A's stale passes (lock 1's and lock 2's) delete a generation head.json names or B builds only with all three guards gone: the lease check, below-mine and the abandoned age each keep it alone", wGenRetireStale},
+	{"gen-retire-below-mine", "gen-retire-checks-lease,gen-retire-below-mine,gen-retire-abandoned-age", "R8",
+		"the stale retirement pass (as gen-retire-checks-lease)", wGenRetireStale},
+	{"gen-retire-abandoned-age", "gen-retire-checks-lease,gen-retire-below-mine,gen-retire-abandoned-age", "R8",
+		"the stale retirement pass (as gen-retire-checks-lease)", wGenRetireStale},
 }
 
 // TestWitnesses is the deterministic half of the mutation evidence.

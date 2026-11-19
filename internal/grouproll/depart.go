@@ -1077,6 +1077,8 @@ func (e *Engine) departWatch(ctx context.Context) error {
 				switch {
 				case err == nil:
 					replacement = fresh[0]
+				case isStop(err, "generations-floor"):
+					return err
 				case refusalOrUncertain(err):
 					ready = false
 				default:
@@ -1157,7 +1159,8 @@ func (e *Engine) restoreAnswered(op string, n int) bool {
 }
 
 // admitReplacement: the replacement is online, ready, and at the floor
-// too (§25.9: it publishes ha_take 1).
+// too (§25.9: it publishes ha_take 1), and, while generations_floor is
+// set, publishes replica-generations-1 (generationsAdmitted).
 func (e *Engine) admitReplacement(ctx context.Context, iid string, start int64) error {
 	on, err := e.online(ctx, iid)
 	if err != nil {
@@ -1172,6 +1175,9 @@ func (e *Engine) admitReplacement(ctx context.Context, iid string, start int64) 
 	}
 	if take, ok := r.Edges["ha_take"].(int64); !ok || take != 1 {
 		return refuse("admission")
+	}
+	if err := e.generationsAdmitted(r); err != nil {
+		return err
 	}
 	_, err = e.event("replacement-admitted", map[string]any{"iid": iid, "seconds": seconds(ms(e.clock()) - start)})
 	return err

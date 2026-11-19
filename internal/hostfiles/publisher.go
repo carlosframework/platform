@@ -178,6 +178,60 @@ func OpenBaseline(s release.Store, prefix string, b Baseline) (*Publisher, error
 	return &Publisher{s: s, prefix: prefix, man: Manifest{V: ManifestVersion, Entries: map[string]Entry{}, Platform: map[string]Entry{}}}, nil
 }
 
+// FenceManifest is the files fence of an HA take (region HA storage
+// generations §7), made before the wake serves. With a manifest (b.Found)
+// it rewrites b's manifest unchanged but for lock_generation = lockGen,
+// If-Match b.ETag: every other field, unknown ones included, is kept
+// byte for byte. With none it creates an empty manifest stamped with
+// lockGen, If-None-Match: *. Either way a predecessor's late write, made
+// against the manifest it last saw (or create-only, when it saw none),
+// then fails its condition. A lost race is release.ErrCASConflict and
+// writes nothing. The result is the fence's own write as a Baseline: the
+// wake's publisher continues from it (OpenBaseline), with no read.
+func FenceManifest(ctx context.Context, s release.Store, prefix string, b Baseline, lockGen int64) (Baseline, error) {
+	if s == nil {
+		return Baseline{}, errors.New("hostfiles: fence: no store")
+	}
+	if err := checkPrefix(prefix); err != nil {
+		return Baseline{}, err
+	}
+	if lockGen <= 0 {
+		return Baseline{}, fmt.Errorf("hostfiles: fence %s: lock generation %d", prefix, lockGen)
+	}
+	var body []byte
+	if b.Found {
+		if b.ETag == "" {
+			return Baseline{}, fmt.Errorf("hostfiles: fence %s: a manifest without its token", prefix)
+		}
+		if _, err := decode(prefix, b.Body); err != nil {
+			return Baseline{}, fmt.Errorf("hostfiles: fence: %w", err)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(b.Body, &fields); err != nil {
+			return Baseline{}, fmt.Errorf("hostfiles: fence %s: %w", prefix, err)
+		}
+		stamp, err := json.Marshal(lockGen)
+		if err != nil {
+			return Baseline{}, err
+		}
+		fields["lock_generation"] = stamp
+		if body, err = json.Marshal(fields); err != nil {
+			return Baseline{}, fmt.Errorf("hostfiles: fence %s: %w", prefix, err)
+		}
+	} else {
+		var err error
+		body, err = json.Marshal(Manifest{V: ManifestVersion, Entries: map[string]Entry{}, Platform: map[string]Entry{}, LockGeneration: lockGen})
+		if err != nil {
+			return Baseline{}, err
+		}
+	}
+	etag, err := s.Put(ctx, ManifestKey(prefix), body, b.ETag) // "" when absent: create-only
+	if err != nil {
+		return Baseline{}, fmt.Errorf("hostfiles: fence %s: %w", ManifestKey(prefix), err)
+	}
+	return Baseline{Found: true, Body: body, ETag: etag}, nil
+}
+
 // Baseline is the manifest last committed (or opened on), as OpenBaseline
 // takes it: Found false while there is none.
 func (p *Publisher) Baseline() Baseline {
@@ -187,6 +241,58 @@ func (p *Publisher) Baseline() Baseline {
 		return Baseline{}
 	}
 	return Baseline{Found: true, Body: append([]byte(nil), p.committedBody...), ETag: p.etag}
+}
+
+// BaselineGen is the revision a publisher opened on b would name
+// (OpenBaseline, then Gen), with no publisher: "<seq>:<sha256 of b's
+// exact bytes>", or "0:" for no manifest. It refuses what OpenBaseline
+// refuses: a bad prefix, a found baseline with no token, bytes that do
+// not decode, and a manifest past the path cap. It reads nothing, stages
+// nothing and opens nothing a caller could continue, so a raw secret
+// item in b is not its concern: a wake that continues from b opens its
+// own publisher.
+func BaselineGen(prefix string, b Baseline) (string, error) {
+	if err := checkPrefix(prefix); err != nil {
+		return "", err
+	}
+	if !b.Found {
+		return "0:", nil
+	}
+	if b.ETag == "" {
+		return "", fmt.Errorf("hostfiles: open %s at its read bytes: no token", prefix)
+	}
+	m, err := decode(prefix, b.Body)
+	if err != nil {
+		return "", err
+	}
+	if err := manifestWithinCap(m); err != nil {
+		return "", fmt.Errorf("hostfiles: open %s: the manifest cannot be continued, an operator must replace it: %w", prefix, err)
+	}
+	return fmt.Sprintf("%d:%s", m.Seq, sum(b.Body)), nil
+}
+
+// ReadBaseline is the manifest at prefix as it is now (one GET), as Open
+// would take it and Baseline return it, with no publisher: Found false
+// when there is none. It refuses what Open refuses. Like BaselineGen it
+// is for a caller that only compares or fences the manifest.
+func ReadBaseline(ctx context.Context, s release.Store, prefix string) (Baseline, error) {
+	if s == nil {
+		return Baseline{}, errors.New("hostfiles: open: no store")
+	}
+	if err := checkPrefix(prefix); err != nil {
+		return Baseline{}, err
+	}
+	m, raw, etag, found, err := loadRaw(ctx, s, prefix)
+	if err != nil {
+		return Baseline{}, err
+	}
+	if err := manifestWithinCap(m); err != nil {
+		return Baseline{}, fmt.Errorf("hostfiles: open %s: the manifest cannot be continued, an operator must replace it: %w", prefix, err)
+	}
+	if !found {
+		return Baseline{}, nil
+	}
+	return Baseline{Found: true, Body: append([]byte(nil), raw...), ETag: etag}, nil
 }
 
 func sum(body []byte) string {

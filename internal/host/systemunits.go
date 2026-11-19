@@ -59,6 +59,10 @@ var systemUnitFiles = []string{"carlos-runsc.service", instancectl.UnitPrefixGVi
 // failure to report, and probe asks the two QUESTIONS, where non-zero is
 // half the answer (see the block below).
 func ensureSystemUnits(etcDir, lockPath string, systemctl, probe func(args ...string) (string, error), logf func(string, ...any)) {
+	// The storage generations floor is sticky (genfloor.go): an adopt pass
+	// that runs with the switch on (its unit loads host.env) records it,
+	// so the activation guards stay armed once the switch is removed.
+	noteGenerationsSwitch(etcDir, os.Getenv, logf)
 	a := &systemApplier{etcDir: etcDir, optDir: filepath.Dir(filepath.Dir(filepath.Dir(lockPath))), ops: productionSysOps()}
 	ensureSystemUnitsWithGuard(etcDir, lockPath, systemctl, probe, logf, a)
 }

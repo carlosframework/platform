@@ -283,13 +283,13 @@ func (s *Server) beginFrom(w http.ResponseWriter, r *http.Request, c seedCreate,
 		jsonError(w, http.StatusConflict, "a copy stays in its source's region. To run it elsewhere, create it here and then run carlos move.")
 		return nil
 	}
-	rd, err := s.dbReplica(ctx, src.prefix)
+	res, err := s.dbReplica(ctx, src.prefix, "", time.Time{})
 	if err != nil {
 		log.Printf("console: from %s: replica client: %v", source, err)
 		jsonError(w, http.StatusBadGateway, failed)
 		return nil
 	}
-	client := dbdoor.NewClient(replicaDoer(rd))
+	client := dbdoor.NewClient(replicaDoer(res.Client))
 	planCtx, planCancel := context.WithTimeout(ctx, instanceStoreTimeout)
 	plan, err := planRestore(planCtx, client, from.TXID)
 	planCancel()

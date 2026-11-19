@@ -24,6 +24,12 @@ import (
 // crash), and only on proof that nothing of the host still runs here:
 // hafresh.Proofs.SameBoxEmpty, which is sameBoxEmpty.
 //
+// The exception is a generations lock under the switch's `fast` (storage
+// generations slice 4): there the same proof (sameBoxEmptyLive, which also
+// refuses a host a departure adoption of this process holds) takes the
+// lock before it expires, and the other box's takeover needs only the
+// termination proof. Without the proof such a lock is held until expiry.
+//
 // The proof is root's existing stop-and-prove for nested units; P1a adds
 // none. sameBoxEmpty answers true only when all of these hold:
 //
@@ -72,6 +78,28 @@ func (b *ExecBackend) sameBoxEmpty(ctx context.Context, rt registry.Route) func(
 			return false, err
 		}
 		log.Printf("activator: %s: same-box recovery: the startup sweep proved every unit stopped and the host's slice reads empty", rt.Host)
+		return true, nil
+	}
+}
+
+// sameBoxEmptyLive is the emptiness proof the `fast` rows ask about an
+// unexpired generations lock of this box (hafresh.Proofs.LiveSameBoxEmpty):
+// the same proof, but a refusal raises no alarm, since the lock is then
+// held until its expiry as without the flag.
+//
+// It also refuses a host a departure adoption of this process holds
+// (sameBoxState.adoptionHeld): that acquire never marks acquiredHere, and
+// before the lock expires nothing else tells its lock from a previous
+// process's.
+func (b *ExecBackend) sameBoxEmptyLive(rt registry.Route) func() (bool, error) {
+	return func() (bool, error) {
+		if b.sameBox.isAdoptionHeld(rt.Host) {
+			return false, errors.New("a departure adoption of this agent process holds the host")
+		}
+		if err := b.sameBoxProven(rt); err != nil {
+			return false, err
+		}
+		log.Printf("activator: %s: same-box recovery before the lease expires (storage generations, fast): the startup sweep proved every unit stopped and the host's slice reads empty", rt.Host)
 		return true, nil
 	}
 }
@@ -127,9 +155,36 @@ const sameBoxAlarmEvery = time.Minute
 type sameBoxState struct {
 	mu       sync.Mutex
 	acquired map[string]bool
-	alarmed  map[string]time.Time
+	// adoptionHeld is the hosts whose lock a departure adoption of this
+	// process holds (haadopt.go): marked once its acquire succeeds,
+	// cleared once its release succeeds. Only the `fast` same-box row
+	// reads it (sameBoxEmptyLive): the adoption acquire never marks
+	// acquiredHere, and an expired lock's recovery is left as it was.
+	adoptionHeld map[string]bool
+	alarmed      map[string]time.Time
 	// flatEvents reads a host's flat cgroup. Nil: under Cgroups' root.
 	flatEvents func(host string) (exists, populated bool, err error)
+}
+
+func (s *sameBoxState) markAdoptionHeld(host string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.adoptionHeld == nil {
+		s.adoptionHeld = map[string]bool{}
+	}
+	s.adoptionHeld[host] = true
+}
+
+func (s *sameBoxState) clearAdoptionHeld(host string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.adoptionHeld, host)
+}
+
+func (s *sameBoxState) isAdoptionHeld(host string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.adoptionHeld[host]
 }
 
 func (s *sameBoxState) markAcquired(host string) {

@@ -43,17 +43,25 @@ func (e *proxyFeatureRefusal) Error() string {
 // (versionCommand's DefaultOn), which is not JSON, so it has no feature; a
 // run that fails has none either.
 func binaryHasFeature(ctx context.Context, run func(ctx context.Context, binary string, args ...string) ([]byte, error), binary, feature string) bool {
+	features, ok := binaryFeatures(ctx, run, binary)
+	return ok && slices.Contains(features, feature)
+}
+
+// binaryFeatures is binaryHasFeature's one run: the features binary
+// reports, and false when the run fails or its output is not one JSON
+// object.
+func binaryFeatures(ctx context.Context, run func(ctx context.Context, binary string, args ...string) ([]byte, error), binary string) ([]string, bool) {
 	out, err := run(ctx, binary, "version", "--json")
 	if err != nil {
-		return false
+		return nil, false
 	}
 	var v struct {
 		Features []string `json:"features"`
 	}
 	if err := json.Unmarshal(bytes.TrimSpace(out), &v); err != nil {
-		return false
+		return nil, false
 	}
-	return slices.Contains(v.Features, feature)
+	return v.Features, true
 }
 
 // proxyKeySet is the guard's own reading of CARLOS_INGRESS_PROXY_SOURCES:
@@ -121,10 +129,34 @@ func (a *systemApplier) proxyArmedHere() bool {
 	return proxyGuardArmed(a.proxyEnv, read)
 }
 
-// requireFeatures is the activation guard for binary: nil on a box not
-// armed for PROXY protocol, without running anything; otherwise nil only
-// when binary reports ingress-proxy-v2, asked the way the box runs every
-// binary it activates (guardRun, bounded by systemVersionWait). The
+// requiredFeatures is what this box asks of every binary it activates, in
+// order: ingress-proxy-v2 when it is armed for PROXY protocol, then
+// replica-generations-1 when its storage generations floor is armed
+// (genfloor.go). Empty, the guards do not apply.
+func (a *systemApplier) requiredFeatures() []string {
+	var required []string
+	if a.proxyArmedHere() {
+		required = append(required, ingressProxyFeature)
+	}
+	if a.generationsArmedHere() {
+		required = append(required, generationsFeature)
+	}
+	return required
+}
+
+// featureRefusal is the refusal of binary for lacking feature.
+func featureRefusal(feature, binary string) error {
+	if feature == generationsFeature {
+		return &generationsFeatureRefusal{binary: binary}
+	}
+	return &proxyFeatureRefusal{binary: binary}
+}
+
+// requireFeatures is the activation guard for binary: nil on a box where
+// no guard is armed (requiredFeatures), without running anything;
+// otherwise nil only when binary reports every required feature, asked
+// the way the box runs every binary it activates (guardRun, bounded by
+// systemVersionWait), and the refusal for the first it lacks. The
 // exec-sandbox rule comes first, so a binary it refuses is never run.
 func (a *systemApplier) requireFeatures(ctx context.Context, binary string) error {
 	_, err := a.featureDigest(ctx, binary)
@@ -132,16 +164,17 @@ func (a *systemApplier) requireFeatures(ctx context.Context, binary string) erro
 }
 
 // featureDigest is requireFeatures that also returns the "sha256:<hex>" of
-// the bytes it found the feature in ("" when the box is not armed). The
+// the bytes it found the features in ("" when the box is not armed). The
 // file is hashed before and after the run, and must not change between.
 func (a *systemApplier) featureDigest(ctx context.Context, binary string) (string, error) {
-	if !a.proxyArmedHere() {
+	required := a.requiredFeatures()
+	if len(required) == 0 {
 		return "", nil
 	}
 	if err := a.sandboxAllows(binary); err != nil {
 		return "", err
 	}
-	refused := &proxyFeatureRefusal{binary: binary}
+	refused := featureRefusal(required[0], binary)
 	before, err := fileSHA256(binary)
 	if err != nil {
 		return "", refused
@@ -150,8 +183,11 @@ func (a *systemApplier) featureDigest(ctx context.Context, binary string) (strin
 		out, err := a.guardRun(ctx, systemVersionWait, name, args...)
 		return []byte(out), err
 	}
-	if !binaryHasFeature(ctx, run, binary, ingressProxyFeature) {
-		return "", refused
+	features, ok := binaryFeatures(ctx, run, binary)
+	for _, feature := range required {
+		if !ok || !slices.Contains(features, feature) {
+			return "", featureRefusal(feature, binary)
+		}
 	}
 	if after, err := fileSHA256(binary); err != nil || after != before {
 		return "", refused
@@ -172,17 +208,18 @@ func (a *systemApplier) requirePrevFeatures(ctx context.Context) error {
 	return nil
 }
 
-// restoreCopyAllowed is the guard's last word on the restore copy, just
-// before its rename: on an armed box the copy must be byte for byte the
+// restoreCopyAllowed is the guards' last word on the restore copy, just
+// before its rename: on a box with either guard armed the copy must be byte for byte the
 // carlos.prev requirePrevFeatures passed in this run. The copy is never run
 // itself: the box's rules run carlos.prev under its own name (a certified
 // predecessor below a raised moves floor, say), and its identical copy
 // carries that verdict rather than being judged again under another name.
 func (a *systemApplier) restoreCopyAllowed(restore string) error {
-	if !a.proxyArmedHere() {
+	required := a.requiredFeatures()
+	if len(required) == 0 {
 		return nil
 	}
-	refused := &proxyFeatureRefusal{binary: restore}
+	refused := featureRefusal(required[0], restore)
 	if a.proxyPrevDigest == "" {
 		return refused
 	}

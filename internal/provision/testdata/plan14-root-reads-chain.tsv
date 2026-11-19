@@ -253,3 +253,4 @@ plan14-root-reads-staticcheck-sa1019.tsv	f9be26c06eb1c844b91a75f65faa51997048cb2
 plan14-root-reads-small-fixes-1246-1248.tsv	c6d366dcf2211b714977b7a69180289555b362dfe5f36a5780af90b5ece82998
 plan14-root-reads-edge-ppv2-idle.tsv	5d4a5eea79394145fdd59aa5eb87115cc1ee396e02e0ab4b21decd2b3a10e3b4
 plan14-root-reads-flake-lease-teardown.tsv	5d4a5eea79394145fdd59aa5eb87115cc1ee396e02e0ab4b21decd2b3a10e3b4
+plan14-root-reads-ha-generations.tsv	5bf2d00767807be812b004a474352ec184788be3ce65607a45c37b04956714a2

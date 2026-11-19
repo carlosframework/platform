@@ -20,9 +20,22 @@ import (
 
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/registry"
 )
+
+func testExecBackend(t *testing.T) *ExecBackend {
+	t.Helper()
+	return &ExecBackend{
+		ServedPools: func() edgesfile.PoolEvidence { return edgesfile.PoolEvidence(`[""]`) },
+		Cfg:         Config{Bucket: "test-bucket", Idle: time.Minute},
+		OptDir:      t.TempDir(),
+		DataDir:     t.TempDir(),
+		// The root layout: nil would be lease.HasHead, a real S3 GET.
+		HasHead: func(context.Context, string, string, string) (bool, error) { return false, nil },
+	}
+}
 
 // TestExecBackendTierSeam: a nil Tier means the default tier, and a set
 // Tier is consulted with the route. The cgroup manager is nil here (no

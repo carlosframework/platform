@@ -2,10 +2,13 @@ package lease
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/benbjohnson/litestream"
+
+	"github.com/carlosframework/platform/internal/hafresh"
 )
 
 // NewVersionedS3WithClients is the test-only constructor: tests bind
@@ -23,6 +26,11 @@ var (
 	// a path, with a guard that fires only on a real bug.
 	WaitDescriptorsForTest = waitDescriptors
 )
+
+// AcquireHAOptsForTest is acquireHATTL with the acquire's switches.
+func AcquireHAOptsForTest(ctx context.Context, bucket, prefix, region string, base hafresh.Marker, p hafresh.Proofs, ttl time.Duration, opts AcquireOptions) (*Held, error) {
+	return acquireHARestricted(ctx, bucket, prefix, region, base, p, ttl, nil, opts)
+}
 
 // ResetForTest is a fresh process's lease state: no self, no obligation
 // store, nothing pending.
@@ -101,4 +109,65 @@ func SetFenceTripHooksForTest(entry, marked func()) func() {
 	prevEntry, prevMarked := fenceTripEntryHook, fenceTripMarkedHook
 	fenceTripEntryHook, fenceTripMarkedHook = entry, marked
 	return func() { fenceTripEntryHook, fenceTripMarkedHook = prevEntry, prevMarked }
+}
+
+// PoisonForTest poisons h, as a failed checkpoint does.
+func PoisonForTest(h *Held, err error) {
+	h.mu.Lock()
+	h.poison = err
+	h.mu.Unlock()
+}
+
+// LoseHeldLeaseForTest latches h's renewer as lost, as a failed renewal
+// does (LoseLeaseForTest is the Replicator's).
+func LoseHeldLeaseForTest(h *Held) {
+	h.rn.mu.Lock()
+	h.rn.loseLocked(errors.New("lease: lost (test)"))
+	h.rn.mu.Unlock()
+}
+
+// CompactForTest compacts r's database into level, through its replica.
+func CompactForTest(r *Replicator, level int) error {
+	_, err := r.db.Compact(context.Background(), level)
+	return err
+}
+
+// EnforceL0RetentionForTest runs litestream's L0 retention on r's
+// database with a retention of a nanosecond: every L0 file at or below
+// the newest L1 TXID is expired (the newest L0 file is kept).
+func EnforceL0RetentionForTest(r *Replicator) error {
+	r.db.L0Retention = time.Nanosecond
+	return r.db.EnforceL0RetentionByTime(context.Background())
+}
+
+// RetentionEnabledForTest reports whether r's store deletes remotely.
+func RetentionEnabledForTest(r *Replicator) bool { return r.db.RetentionEnabled }
+
+// SwitchedTakeForTest gives h a take of its lock's generation that has
+// switched, without any storage request: for tests of the lock and its
+// markers that replicate a generations Held through the local-replica
+// seam (SetReplicaClientForTest).
+func SwitchedTakeForTest(h *Held) {
+	h.mu.Lock()
+	h.take = &Take{Generation: h.rn.genName, h: h, loc: h.leaser.Path, state: takeSwitched}
+	h.mu.Unlock()
+}
+
+// AbandonHeldForTest is a crash of h's process: its renewer stops and
+// nothing is released, so the lock stays h's held lock until it expires.
+func AbandonHeldForTest(h *Held) { h.rn.stop() }
+
+// SetBoxNowForTest moves the box's wall clock (boxNow) for a test: the
+// acquire table and release markers read it; retirement must not.
+func SetBoxNowForTest(now func() time.Time) (restore func()) {
+	saved := boxNow
+	boxNow = now
+	return func() { boxNow = saved }
+}
+
+// NewReplicaClientForTest builds the writable S3 replica client at prefix
+// that Held.newStore builds, for tests that wrap it. Production readers
+// resolve through ResolveReplica (the G4 guard covers non-test files only).
+func NewReplicaClientForTest(bucket, prefix, region string) (litestream.ReplicaClient, error) {
+	return newReplicaClient(bucket, prefix, region)
 }

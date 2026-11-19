@@ -219,11 +219,19 @@ const capRegionHA1 = "region-ha-1"
 // refuses while any edges file lacks it.
 const capLifetimes1 = "lifetimes-1"
 
-// edgesFileCapabilities publishes lifetimes-1 always, and region-ha-1 only
-// when CARLOS_REGION_HA is set to something other than "" or "0".
-// Worker capabilities are added per pass after their readers arm.
+// capReplicaGenerations1 is the floor of region HA storage generations
+// (spec 2026-11-12 §9): a box at this release reads and writes head.json
+// generations and runs the take on every wake of a generations lock. It is
+// published always, whatever CARLOS_HA_GENERATIONS says: the gate turns
+// generations on for a pool only when every box serving it publishes it.
+const capReplicaGenerations1 = "replica-generations-1"
+
+// edgesFileCapabilities publishes lifetimes-1 and replica-generations-1
+// always, and region-ha-1 only when CARLOS_REGION_HA is set to something
+// other than "" or "0". Worker capabilities are added per pass after their
+// readers arm.
 func edgesFileCapabilities(getenv func(string) string) []string {
-	caps := []string{capLifetimes1}
+	caps := []string{capLifetimes1, capReplicaGenerations1}
 	if regionHAEnabled(getenv) {
 		caps = append(caps, capRegionHA1)
 	}

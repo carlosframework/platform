@@ -251,24 +251,35 @@ func TestTombstoneAndAcquireAgreeOnFree(t *testing.T) {
 
 // Slice 0 (storage generations spec §9): Tombstone takes an expired lock
 // over, so it refuses one carrying a carlos_ field this binary does not
-// know (a storage-generations lock or release marker), and writes nothing.
+// know (a later release's lock), and writes nothing. It refuses a
+// storage-generations lock or release marker too, which it does know
+// (ErrGenerationsLock).
 func TestTombstoneRefusesUnknownField(t *testing.T) {
-	for _, field := range []string{"carlos_generation", "carlos_release_g"} {
+	expired := time.Now().Add(-time.Hour).UTC()
+	for _, c := range []struct {
+		field string
+		value any
+		want  error
+	}{
+		{"carlos_future", "x", lease.ErrUnknownLockField},
+		{"carlos_generation", "g-00000000000000000003", lease.ErrGenerationsLock},
+		{"carlos_release_g", map[string]any{"v": 1, "box": "b", "iid": "i-b", "clean": true}, lease.ErrGenerationsLock},
+	} {
 		s := tombFixture(t)
-		body, err := json.Marshal(map[string]any{"generation": 3, "expires_at": time.Now().Add(-time.Hour).UTC(), "owner": "box/v1;ref=b;iid=i-b;pid=7;ha=1", field: "g-00000000000000000003"})
+		body, err := json.Marshal(map[string]any{"generation": 3, "expires_at": expired, "owner": "box/v1;ref=b;iid=i-b;pid=7;ha=1", c.field: c.value})
 		if err != nil {
 			t.Fatal(err)
 		}
 		s.Put("data", tombLoc+"/lock.json", body)
 		err = lease.Tombstone(context.Background(), "data", tombLoc, tombRegion, tombMove, time.Hour)
-		if !errors.Is(err, lease.ErrUnknownLockField) || !strings.Contains(err.Error(), field) {
-			t.Fatalf("%s: Tombstone = %v, want ErrUnknownLockField naming the field", field, err)
+		if !errors.Is(err, c.want) || (c.want == lease.ErrUnknownLockField && !strings.Contains(err.Error(), c.field)) {
+			t.Fatalf("%s: Tombstone = %v, want %v", c.field, err, c.want)
 		}
 		if _, after, _ := s.lock(t, tombLoc); !bytes.Equal(after, body) {
-			t.Fatalf("%s: lock.json changed: %s", field, after)
+			t.Fatalf("%s: lock.json changed: %s", c.field, after)
 		}
 		if s.writeCount() != 0 {
-			t.Fatalf("%s: Tombstone wrote %v", field, s.methods())
+			t.Fatalf("%s: Tombstone wrote %v", c.field, s.methods())
 		}
 	}
 }
@@ -277,11 +288,18 @@ func TestTombstoneRefusesUnknownField(t *testing.T) {
 // storage-generations release marker before its write lands, either just
 // after the read it checked (where litestream's AcquireLease read again and
 // took the marker over) or just before the PUT. The write is conditional on
-// the exact version it checked, so it loses; the read-back names the
-// unknown field, and the marker stands.
+// the exact version it checked, so it loses; the read-back refuses the
+// generations marker (or a later release's marker, by its unknown field),
+// and the marker stands.
 func TestTombstoneRefusesUnknownFieldWrittenBeforeItsWrite(t *testing.T) {
+	for field, want := range map[string]error{"carlos_release_g": lease.ErrGenerationsLock, "carlos_future": lease.ErrUnknownLockField} {
+		t.Run(field, func(t *testing.T) { tombstoneLosesToMarker(t, field, want) })
+	}
+}
+
+func tombstoneLosesToMarker(t *testing.T, field string, want error) {
 	marker, err := json.Marshal(map[string]any{"generation": 4, "expires_at": time.Unix(0, 0).UTC(), "owner": "released/v1;ref=b;iid=i-b;gen=1",
-		"carlos_release_g": map[string]any{"v": 1, "box": "b", "iid": "i-b", "clean": true}})
+		field: map[string]any{"v": 1, "box": "b", "iid": "i-b", "clean": true}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,8 +318,8 @@ func TestTombstoneRefusesUnknownFieldWrittenBeforeItsWrite(t *testing.T) {
 				setup(s, t)
 				arm(s, func() { s.Put("data", tombLoc+"/lock.json", marker) })
 				err := lease.Tombstone(context.Background(), "data", tombLoc, tombRegion, tombMove, time.Hour)
-				if !errors.Is(err, lease.ErrUnknownLockField) || !strings.Contains(err.Error(), "carlos_release_g") {
-					t.Fatalf("Tombstone = %v, want ErrUnknownLockField naming carlos_release_g", err)
+				if !errors.Is(err, want) {
+					t.Fatalf("Tombstone = %v, want %v", err, want)
 				}
 				if _, now, _ := s.lock(t, tombLoc); !bytes.Equal(now, marker) {
 					t.Fatalf("the marker was overwritten: %s", now)

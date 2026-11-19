@@ -25,14 +25,18 @@ package console
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/dbdoor"
+	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // leftoverCheckApplies reports whether a record homed in region, in pool,
@@ -58,7 +62,7 @@ func (s *Server) leftoverCheckApplies(region, pool string) bool {
 // as "empty": the caller refuses on uncertainty.
 //
 // The listing goes through s.dbReplica, the db door's cached
-// lease.ReadReplicaClient seam, so the reader here and the writer on the box
+// lease.ResolveReplica seam, so the reader here and the writer on the box
 // cannot disagree about the bucket's endpoint, region or layout.
 //
 // Neither prefix may end in "/". litestream's S3 client lists
@@ -69,30 +73,87 @@ func (s *Server) leftoverCheckApplies(region, pool string) bool {
 // S3 client.) The slash litestream adds is also what keeps app.example.co
 // from seeing app.example.com's files.
 func (s *Server) hostHoldsReplicaData(ctx context.Context, host string) (bool, error) {
-	return s.replicaPrefixesHoldData(ctx,
-		activator.HibernatePrefix(s.cfg.HibernatePrefix, host),
-		strings.TrimSuffix(activator.MovesPrefix(host), "/"),
-	)
+	loc := activator.HibernatePrefix(s.cfg.HibernatePrefix, host)
+	held, res, err := s.prefixHoldsData(ctx, loc)
+	if held || err != nil {
+		return held, err
+	}
+	if held, err := s.replicaPrefixesHoldData(ctx, strings.TrimSuffix(activator.MovesPrefix(host), "/")); held || err != nil {
+		return held, err
+	}
+	// Only the instance prefix can hold generations: a move of a
+	// generations host is refused (spec §6.3), so its staging has none.
+	return s.prefixHoldsGenerations(ctx, loc, res.Client)
 }
 
 // replicaPrefixesHoldData keeps one level walker for HA and legacy callers.
 func (s *Server) replicaPrefixesHoldData(ctx context.Context, prefixes ...string) (bool, error) {
 	for _, prefix := range prefixes {
-		rd, err := s.dbReplica(ctx, prefix)
-		if err != nil {
-			return false, fmt.Errorf("replica client for %s: %w", prefix, err)
-		}
-		for level := 0; level <= dbdoor.MaxLevel; level++ {
-			found, err := anyLTXFile(ctx, rd, level)
-			if err != nil {
-				return false, fmt.Errorf("list %s level %d: %w", prefix, level, err)
-			}
-			if found {
-				return true, nil
-			}
+		if held, _, err := s.prefixHoldsData(ctx, prefix); held || err != nil {
+			return held, err
 		}
 	}
 	return false, nil
+}
+
+// prefixHoldsData resolves prefix and walks its levels. A prefix whose
+// resolution found head.json (spec 2026-11-12 §3) holds data whatever
+// its root levels say: that read is the resolution's own, so the answer
+// costs no request.
+func (s *Server) prefixHoldsData(ctx context.Context, prefix string) (bool, lease.Resolved, error) {
+	res, err := s.dbReplica(ctx, prefix, "", time.Time{})
+	if err != nil {
+		return false, res, fmt.Errorf("replica client for %s: %w", prefix, err)
+	}
+	if res.HeadFound {
+		return true, res, nil
+	}
+	for level := 0; level <= dbdoor.MaxLevel; level++ {
+		found, err := anyLTXFile(ctx, res.Client, level)
+		if err != nil {
+			return false, res, fmt.Errorf("list %s level %d: %w", prefix, level, err)
+		}
+		if found {
+			return true, res, nil
+		}
+	}
+	return false, res, nil
+}
+
+// generationsProber is a replica reader that answers the generations
+// probe itself: a test's file replica. The resolver's S3 clients do not,
+// and are probed through their bucket.
+type generationsProber interface {
+	holdsGenerations(ctx context.Context) (bool, error)
+}
+
+// prefixHoldsGenerations reports whether prefix holds any object under a
+// g-* name: a generation no head.json names (a take whose head write
+// lost, or a whole-prefix delete that stopped part way) is still a
+// deleted instance's database. One bounded LIST (max-keys 1) of
+// <prefix>/g- on the replica's own bucket, through the store the resolver
+// reads head.json with (lease.NewFilesStore). It fails closed: a probe
+// that cannot run is an error, and the rail refuses.
+func (s *Server) prefixHoldsGenerations(ctx context.Context, prefix string, rd replicaReader) (bool, error) {
+	if p, ok := rd.(generationsProber); ok {
+		return p.holdsGenerations(ctx)
+	}
+	if s.cfg.HibernateBucket == "" {
+		return false, errors.New("no data bucket to list generations in")
+	}
+	st, err := lease.NewFilesStore(ctx, s.cfg.HibernateBucket, s.cfg.HibernateRegion)
+	if err != nil {
+		return false, fmt.Errorf("generations store for %s: %w", prefix, err)
+	}
+	pages, ok := st.(release.PageLister)
+	if !ok {
+		return false, errors.New("the generations store has no bounded listing")
+	}
+	keys, err := pages.ListPage(ctx, prefix+"/g-", "", 1)
+	if err != nil {
+		return false, fmt.Errorf("list %s generations: %w", prefix, err)
+	}
+	return len(keys) > 0, nil
 }
 
 // anyLTXFile reports whether one level lists at least one file.

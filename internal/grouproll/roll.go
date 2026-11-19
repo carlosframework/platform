@@ -30,7 +30,7 @@ var departKinds = map[string]bool{"replace": true, "remove": true}
 // stop is one of the script's Refusal subclasses: a refusal that also
 // says how the transaction stopped. The operator sees the refusal's text.
 type stop struct {
-	kind string // failed-probe, divergence-held, drain-failed, drain-moving, lock-refused
+	kind string // failed-probe, divergence-held, drain-failed, drain-moving, lock-refused, generations-floor
 	r    Refusal
 }
 
@@ -168,6 +168,9 @@ func (e *Engine) Resume(ctx context.Context, tx string) error {
 		return err
 	}
 	defer e.close()
+	if err := e.generationsOnResume(ctx); err != nil {
+		return err
+	}
 	return e.resume(ctx)
 }
 
@@ -940,6 +943,13 @@ func (e *Engine) prepare(ctx context.Context) error {
 	if !releaseVersion.MatchString(version) {
 		return refuse("release_version")
 	}
+	// The enforced generations floor refuses here, before min_release (a
+	// release below both is a generations refusal) and before any group
+	// write; the floor step checks the release the signed pointers map
+	// the artifact to again.
+	if g := e.c.GenerationsFloor; g != nil && belowFloor(version, *g) {
+		return e.generationsRefusal([]any{Text("floor_generations_version", "release", version)}, []any{})
+	}
 	if belowFloor(version, e.c.MinRelease) {
 		return refuse("release_floor")
 	}
@@ -1254,7 +1264,7 @@ func (e *Engine) returnMember(ctx context.Context) error {
 			case "observe-ready":
 				r, err := e.returnReadiness(ctx, iid, group)
 				if err != nil {
-					if isStop(err, "drain-moving") || !refusalOrUncertain(err) {
+					if isStop(err, "drain-moving") || isStop(err, "generations-floor") || !refusalOrUncertain(err) {
 						return err
 					}
 					o.readiness = "dropped"
@@ -1351,7 +1361,7 @@ func (e *Engine) returnMember(ctx context.Context) error {
 		case err == nil:
 		case errors.As(err, &done):
 			return done.err
-		case isStop(err, "drain-moving"):
+		case isStop(err, "drain-moving"), isStop(err, "generations-floor"):
 			return err
 		case refusalOrUncertain(err):
 			opErr = err
@@ -1378,6 +1388,9 @@ func (errFinished) Error() string { return "finished" }
 func (e *Engine) returnReadiness(ctx context.Context, iid string, group *snapshotView) (*readiness, error) {
 	r, err := e.readinessFor(ctx, iid, !e.has("returned", nil))
 	if err != nil {
+		return nil, err
+	}
+	if err := e.generationsAdmitted(r); err != nil {
 		return nil, err
 	}
 	if intent, ok := e.last("exit-intent", nil); ok && (group == nil || group.View.Members[iid].Phase != Parked) {

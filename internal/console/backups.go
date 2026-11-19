@@ -289,7 +289,7 @@ func (s *Server) readBackups(ctx context.Context, rec provision.Record) (v backu
 		log.Printf("console: backups %s: resolve: %v", rec.Host, err)
 		return notShown(backupReasonUnavailable), false
 	}
-	rd, err := s.dbReplica(ctx, prefix)
+	res, err := s.dbReplica(ctx, prefix, "", time.Time{})
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		// The deadline is the read's whole budget, setup included.
@@ -298,7 +298,7 @@ func (s *Server) readBackups(ctx context.Context, rec provision.Record) (v backu
 		log.Printf("console: backups %s: replica client: %v", rec.Host, err)
 		return notShown(backupReasonUnavailable), false
 	}
-	plan, from, known, err := dbdoor.PositionAndHistory(ctx, rd, backupsMaxFiles)
+	plan, from, known, err := dbdoor.PositionAndHistory(ctx, res.Client, backupsMaxFiles)
 	switch {
 	case errors.Is(err, dbdoor.ErrNothingReplicated):
 		return notShown(backupReasonNothing), false

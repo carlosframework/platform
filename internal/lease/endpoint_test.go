@@ -288,10 +288,18 @@ func TestRestoreCreatesTheOutputPathsParentDirectory(t *testing.T) {
 	fakeCreds(t)
 	// Every listing this exercises, the v0.3.x/LTX format comparison and
 	// the LTX restore plan itself, is a ListObjectsV2 call; answering all
-	// of them with an empty bucket makes Restore take the "no replica"
-	// path, the one every fresh nested row actually takes on its first wake.
+	// of them with an empty bucket (and the resolver's head.json read as
+	// absent) makes Restore take the "no replica" path, the one every fresh
+	// nested row actually takes on its first wake.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/xml")
+		if strings.TrimPrefix(r.URL.Path, "/test-bucket/") != "" && r.URL.Path != "/test-bucket" {
+			// An object read: the resolver's head.json, which this
+			// host has never had.
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `<Error><Code>NoSuchKey</Code><Message>no such key</Message></Error>`)
+			return
+		}
 		fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?>
 <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>b</Name><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>`)
 	}))
@@ -316,17 +324,32 @@ func TestRestoreCreatesTheOutputPathsParentDirectory(t *testing.T) {
 	}
 }
 
-// ReadReplicaClient is the db door's reader (spec 2026-09-02 §6). It must
+// boundS3 is the litestream S3 client under a resolved root binding.
+func boundS3(t *testing.T, r Resolved) *lss3.ReplicaClient {
+	t.Helper()
+	ro, ok := r.Client.(readOnlyReplicaV3)
+	if !ok {
+		t.Fatalf("client %T, want the root's read-only client", r.Client)
+	}
+	c, ok := ro.v3.(*lss3.ReplicaClient)
+	if !ok {
+		t.Fatalf("inner client %T", ro.v3)
+	}
+	return c
+}
+
+// A resolved replica is the db door's reader (spec 2026-09-02 §6). It must
 // carry the coordinates it was given and sign for the region lease.Restore
 // would: an explicit region wins, and an empty one falls to the same chain
 // resolution the writer uses — the endpoint override's non-AWS default when
-// nothing else answers.
-func TestReadReplicaClientCarriesBucketPrefixRegion(t *testing.T) {
+// nothing else answers. BindReplica builds it without a head read.
+func TestBindReplicaCarriesBucketPrefixRegion(t *testing.T) {
 	fakeCreds(t)
-	c, err := ReadReplicaClient(context.Background(), "data-bucket", "instances/a.example.com", "eu-west-1")
+	r, err := BindReplica(context.Background(), "data-bucket", "instances/a.example.com", "eu-west-1", "@root")
 	if err != nil {
 		t.Fatal(err)
 	}
+	c := boundS3(t, r)
 	if c.Bucket != "data-bucket" {
 		t.Errorf("Bucket = %q, want data-bucket", c.Bucket)
 	}
@@ -336,15 +359,28 @@ func TestReadReplicaClientCarriesBucketPrefixRegion(t *testing.T) {
 	if c.Region != "eu-west-1" {
 		t.Errorf("Region = %q, want eu-west-1", c.Region)
 	}
-}
-
-func TestReadReplicaClientResolvesAnEmptyRegionLikeRestore(t *testing.T) {
-	fakeCreds(t)
-	t.Setenv("CARLOS_S3_ENDPOINT", "http://127.0.0.1:1")
-	c, err := ReadReplicaClient(context.Background(), "data-bucket", "instances/a.example.com", "")
+	g, err := BindReplica(context.Background(), "data-bucket", "instances/a.example.com", "eu-west-1", "g-00000000000000000042")
 	if err != nil {
 		t.Fatal(err)
 	}
+	ro, ok := g.Client.(readOnlyReplica) // a generation never reads v0.3 backups
+	if !ok {
+		t.Fatalf("generation client %T, want the read-only client without v0.3", g.Client)
+	}
+	gc, ok := ro.c.(*lss3.ReplicaClient)
+	if !ok || gc.Path != "instances/a.example.com/g-00000000000000000042" {
+		t.Errorf("generation client %#v, want Path instances/a.example.com/g-00000000000000000042", g.Client)
+	}
+}
+
+func TestBindReplicaResolvesAnEmptyRegionLikeRestore(t *testing.T) {
+	fakeCreds(t)
+	t.Setenv("CARLOS_S3_ENDPOINT", "http://127.0.0.1:1")
+	r, err := BindReplica(context.Background(), "data-bucket", "instances/a.example.com", "", "@root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := boundS3(t, r)
 	if c.Region != lss3.DefaultRegion {
 		t.Errorf("Region = %q, want litestream's non-AWS default %q (the writer's resolution)", c.Region, lss3.DefaultRegion)
 	}

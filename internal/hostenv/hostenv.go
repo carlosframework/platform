@@ -97,6 +97,7 @@ var Optional = []string{
 	"CARLOS_EDGE_RECORDS",
 	"CARLOS_GROUP_ADMISSION",
 	"CARLOS_HA_FIXED_BOX_IDENTITIES",
+	"CARLOS_HA_GENERATIONS",
 	"CARLOS_HIBERNATE_IDLE",
 	"CARLOS_HIBERNATE_PREFIX",
 	"CARLOS_HOST_CLAIM_RETIRED_LOCATIONS",
@@ -248,6 +249,9 @@ func Assemble(shared, regional map[string]string) (map[string]string, error) {
 	if err := validateProxySources(env); err != nil {
 		return nil, err
 	}
+	if err := validateGenerationsSwitch(env); err != nil {
+		return nil, err
+	}
 	return env, nil
 }
 
@@ -334,6 +338,24 @@ func ParseProxySources(value string) ([]netip.Addr, error) {
 		out = append(out, addr)
 	}
 	return out, nil
+}
+
+// generationsSwitch is the box's region HA storage generations switch,
+// set per group by the release manager at switch-on.
+const generationsSwitch = "CARLOS_HA_GENERATIONS"
+
+// validateGenerationsSwitch refuses, at write, seed and group assembly, a
+// CARLOS_HA_GENERATIONS other than exactly "" (or absent), "0", "off",
+// "on" or "fast", with ErrValue naming the variable only. The agent turns
+// generations on only for "on" and "fast"; its activation floor arms on
+// anything but empty, "0" or "off", so a mistyped value never reaches a
+// box.
+func validateGenerationsSwitch(env map[string]string) error {
+	switch env[generationsSwitch] {
+	case "", "0", "off", "on", "fast":
+		return nil
+	}
+	return fmt.Errorf("%w: %s", ErrValue, generationsSwitch)
 }
 
 // validateProxySources refuses, at write and seed, a
@@ -527,6 +549,9 @@ func Seed(ctx context.Context, p Params, deployment, region string, env map[stri
 		return Seeded{}, err
 	}
 	if err := validateProxySources(env); err != nil {
+		return Seeded{}, err
+	}
+	if err := validateGenerationsSwitch(env); err != nil {
 		return Seeded{}, err
 	}
 	shared, regional := Split(env)

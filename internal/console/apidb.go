@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/aws/smithy-go"
+	"github.com/benbjohnson/litestream"
 	"github.com/superfly/ltx"
 
 	"github.com/carlosframework/platform/internal/activator"
@@ -35,6 +36,7 @@ import (
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/replicagen"
 )
 
 var (
@@ -101,15 +103,73 @@ type dbRequest struct {
 	host   string
 	prefix string
 	rd     replicaReader
+	// gen is the replica generation rd reads (spec 2026-11-12 §6.1): the
+	// one the request was bound to, else the one it resolved.
+	gen string
+}
+
+// dbBinding is the bound door's request (spec 2026-11-12 §6.1, §6.2):
+// the generation a read is bound to, or for an unbound as-of listing the
+// time to resolve one for. Both zero is an unbound read of the current
+// generation.
+type dbBinding struct {
+	gen string
+	at  time.Time
+	// check asks, on a bound listing, whether gen is still current or in
+	// head.json's history before listing it (dbdoor.CheckParam).
+	check bool
+}
+
+// dbNeedsNewerCLI is the 409 for an unbound read of a host whose replica
+// has generations: an old CLI, which cannot bind one, would mix them
+// across a switch, so it is refused (ruling B). %s is the host. Approved
+// in copy review (Task 8, 2026-11-17).
+const dbNeedsNewerCLI = "This version of carlos cannot safely read %s's data. Run carlos update, then run carlos db pull or carlos db query again."
+
+// parseDBBinding reads gen (strict: replicagen.Valid) and, when list, at
+// (RFC 3339) and check (1, with gen). Anything else is a 400 before any
+// read, and ok=false means it has been written. A GET ignores at and
+// check: only a listing resolves or checks.
+func parseDBBinding(w http.ResponseWriter, r *http.Request, list bool) (dbBinding, bool) {
+	q := r.URL.Query()
+	var b dbBinding
+	if q.Has(dbdoor.GenParam) {
+		b.gen = q.Get(dbdoor.GenParam)
+		if !replicagen.Valid(b.gen) {
+			jsonError(w, http.StatusBadRequest, "invalid generation")
+			return dbBinding{}, false
+		}
+	}
+	if list && q.Has(dbdoor.AtParam) {
+		at, err := time.Parse(time.RFC3339Nano, q.Get(dbdoor.AtParam))
+		if err != nil {
+			jsonError(w, http.StatusBadRequest, "invalid time")
+			return dbBinding{}, false
+		}
+		if b.gen == "" {
+			b.at = at
+		}
+	}
+	if list && q.Has(dbdoor.CheckParam) {
+		if q.Get(dbdoor.CheckParam) != "1" || b.gen == "" {
+			jsonError(w, http.StatusBadRequest, "invalid generation")
+			return dbBinding{}, false
+		}
+		b.check = true
+	}
+	return b, true
 }
 
 // dbGate is the door's whole gate, in the repo's order: principal (cliRoute
 // has already refused every service credential at the zero Set) ->
 // membership (byte-identical 404) -> budget (429) -> configuration (503) ->
 // the record (404 when absent) -> the class rail and residency (409), none
-// of which touches the bucket -> the replica client. ok=false means a
-// response has been written.
-func (s *Server) dbGate(w http.ResponseWriter, r *http.Request) (dbRequest, bool) {
+// of which touches the bucket -> the replica client, bound to sel's
+// generation or resolved (spec 2026-11-12 §6.1). An unbound read of a host
+// with head.json is refused with 409 before any replica read, naming the
+// generation a new CLI binds; a root-layout host keeps today's unbound
+// protocol. ok=false means a response has been written.
+func (s *Server) dbGate(w http.ResponseWriter, r *http.Request, sel dbBinding) (dbRequest, bool) {
 	// Belt to cliRoute's braces: the zero Set already stops every service
 	// principal before this runs, so this line is only reached by a request
 	// that did not come through cliRoute at all.
@@ -168,13 +228,22 @@ func (s *Server) dbGate(w http.ResponseWriter, r *http.Request) (dbRequest, bool
 	if s.cfg.HostClaim {
 		return dbRequest{claim: src.claim, acct: acct, actor: actor, app: app, host: host, prefix: src.prefix}, true
 	}
-	rd, err := s.dbReplica(ctx, src.prefix)
-	if err != nil {
+	res, err := s.dbReplica(ctx, src.prefix, sel.gen, sel.at)
+	var before *lease.BeforeHistoryError
+	switch {
+	case errors.As(err, &before):
+		oldest := before.Oldest.UTC()
+		writeJSON(w, http.StatusGone, dbdoor.GenerationBody{Oldest: &oldest})
+		return dbRequest{}, false
+	case err != nil:
 		log.Printf("console: api db %s/%s/%s: replica client: %v", acct.Sqid, app, host, err)
 		jsonError(w, http.StatusBadGateway, "could not read the replica. Try again.")
 		return dbRequest{}, false
+	case sel.gen == "" && res.HeadFound:
+		writeJSON(w, http.StatusConflict, dbdoor.GenerationBody{Error: fmt.Sprintf(dbNeedsNewerCLI, host), Generation: res.Generation})
+		return dbRequest{}, false
 	}
-	return dbRequest{acct: acct, actor: actor, app: app, host: host, prefix: src.prefix, rd: rd}, true
+	return dbRequest{acct: acct, actor: actor, app: app, host: host, prefix: src.prefix, rd: res.Client, gen: res.Generation}, true
 }
 
 var (
@@ -304,7 +373,11 @@ func (s *Server) handleAPIDBList(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	g, ok := s.dbGate(w, r)
+	sel, ok := parseDBBinding(w, r, true)
+	if !ok {
+		return
+	}
+	g, ok := s.dbGate(w, r, sel)
 	if !ok {
 		return
 	}
@@ -318,12 +391,65 @@ func (s *Server) handleAPIDBList(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, out)
 		return
 	}
+	if sel.check && s.dbAnswerGone(w, r.Context(), g) {
+		return
+	}
 	out, err := listReplicaLevel(r.Context(), g.rd, level)
 	if err != nil {
 		s.dbStoreFailure(w, g, fmt.Sprintf("list level %d", level), err)
 		return
 	}
+	// A retired generation lists empty. Litestream lists the snapshot
+	// level first and level 0 last in every plan, so asking head.json when
+	// one of those two is empty catches a whole retirement; one that lands
+	// part way through a plan leaves the plan without a chain, and the
+	// client asks (check=1) before it reports that. Levels 1 to 8, often
+	// empty, cost no head read.
+	if !sel.check && sel.gen != "" && len(out.Files) == 0 && (level == litestream.SnapshotLevel || level == 0) && s.dbAnswerGone(w, r.Context(), g) {
+		return
+	}
+	out.Generation = g.gen
 	writeJSON(w, http.StatusOK, out)
+}
+
+// dbAnswerGone answers 410 generation_gone when g's bound generation was
+// retired, and 502 when head.json cannot be read to say: uncertainty is
+// never "not gone". ok=true means it has answered.
+func (s *Server) dbAnswerGone(w http.ResponseWriter, ctx context.Context, g dbRequest) bool {
+	gone, err := s.dbGenerationGone(ctx, g)
+	switch {
+	case err != nil:
+		log.Printf("console: api db %s/%s/%s: is generation %s retired: %v", g.acct.Sqid, g.app, g.host, g.gen, err)
+		jsonError(w, http.StatusBadGateway, "could not read the replica. Try again.")
+		return true
+	case gone:
+		writeJSON(w, http.StatusGone, dbdoor.GenerationBody{GenerationGone: g.gen})
+		return true
+	}
+	return false
+}
+
+// dbGenerationGone reports whether g's bound generation was retired:
+// neither head.json nor its history names it (spec 2026-11-12 §8), or,
+// with no head.json, it is not the root. One head.json read, whose
+// failure is returned.
+func (s *Server) dbGenerationGone(ctx context.Context, g dbRequest) (bool, error) {
+	res, err := s.dbReplica(ctx, g.prefix, "", time.Time{})
+	if err != nil {
+		return false, err
+	}
+	if !res.HeadFound {
+		return g.gen != replicagen.Root, nil
+	}
+	if res.Head.Generation == g.gen {
+		return false, nil
+	}
+	for _, e := range res.Head.History {
+		if e.Generation == g.gen {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // listReplicaLevel lists one level of rd in the door's wire shape, ordered
@@ -351,7 +477,11 @@ func (s *Server) handleAPIDBGet(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	g, ok := s.dbGate(w, r)
+	sel, ok := parseDBBinding(w, r, false)
+	if !ok {
+		return
+	}
+	g, ok := s.dbGate(w, r, sel)
 	if !ok {
 		return
 	}
@@ -393,6 +523,9 @@ func (s *Server) handleAPIDBGet(w http.ResponseWriter, r *http.Request) {
 	defer watchdog.Stop()
 	rc, err := g.rd.OpenLTXFile(ctx, level, ltx.TXID(minTXID), ltx.TXID(maxTXID), offset, size)
 	if errors.Is(err, os.ErrNotExist) {
+		if pinned == nil && sel.gen != "" && s.dbAnswerGone(w, ctx, g) {
+			return
+		}
 		http.NotFound(w, r)
 		return
 	}
@@ -480,35 +613,124 @@ func dbStream(w io.Writer, rw *http.ResponseController, rc io.Reader, watchdog *
 
 // dbReplicaCacheMax bounds the replica-client cache. Each client owns an
 // HTTP transport, so one per request would cost a TLS handshake per file and
-// leave an idle connection behind each; one per prefix lets a restore's
+// leave an idle connection behind each; one per generation lets a restore's
 // dozens of requests share one. Over the bound the map is dropped
 // wholesale, the rateLimiter's rule: forgetting clients costs a handshake,
 // a walk would cost a lock held across every door.
 const dbReplicaCacheMax = 64
 
+// dbReplicaResolveLimit bounds one resolution (its head.json read, or a
+// bind's client). It runs detached from the caller that started it, so a
+// caller giving up cannot fail the others waiting on the same flight.
+const dbReplicaResolveLimit = 30 * time.Second
+
 type dbReplicaCache struct {
-	mu      sync.Mutex
-	clients map[string]replicaReader
+	mu sync.Mutex
+	// clients holds one read-only client per generation, keyed
+	// prefix+"\x00"+generation (spec 2026-11-12 §6.1). A generation is
+	// never rewritten by a later holder, so its client never goes stale.
+	clients map[string]litestream.ReplicaClient
+	// flights are the resolutions in progress: every miss on one key waits
+	// on its one flight rather than reading head.json again.
+	flights map[string]*dbReplicaFlight
 }
 
-// cachedReadReplica is the production dbReplica: lease.ReadReplicaClient on
-// the configured bucket, one per prefix.
-func (s *Server) cachedReadReplica(ctx context.Context, prefix string) (replicaReader, error) {
+// dbReplicaFlight is one resolution in progress; done closes once res and
+// err are set.
+type dbReplicaFlight struct {
+	done chan struct{}
+	res  lease.Resolved
+	err  error
+}
+
+// cachedReadReplica is the production dbReplica, on the configured
+// bucket:
+//
+//   - gen set: lease.BindReplica, which reads no head.json, so a bound
+//     read (the CLI's every request after its first listing) costs no
+//     request beyond its own.
+//   - gen unset: lease.ResolveReplicaAt (at zero: the current generation),
+//     one head.json GET per call. The head is read every time, never
+//     cached, because it is how a read learns where the replica is now.
+//
+// Either way the client is the generation's one cached client. The
+// cache's lock is held only to look up and insert: a resolution runs
+// outside it, so a slow read on one prefix never holds up another, cached
+// or not. Concurrent misses on one key share a single resolution, and
+// each waiter stops waiting when its own ctx ends.
+func (s *Server) cachedReadReplica(ctx context.Context, prefix, gen string, at time.Time) (lease.Resolved, error) {
+	c := &s.dbClients
+	if gen != "" {
+		if !replicagen.Valid(gen) {
+			return lease.Resolved{}, fmt.Errorf("db: %q is not a replica generation", gen)
+		}
+		c.mu.Lock()
+		rc, ok := c.clients[prefix+"\x00"+gen]
+		c.mu.Unlock()
+		if ok {
+			return lease.Resolved{Generation: gen, Client: rc}, nil
+		}
+		return s.dbReplicaFlight(ctx, "bind\x00"+prefix+"\x00"+gen, func(ctx context.Context) (lease.Resolved, error) {
+			return lease.BindReplica(ctx, s.cfg.HibernateBucket, prefix, s.cfg.HibernateRegion, gen)
+		}, prefix)
+	}
+	stamp := ""
+	if !at.IsZero() {
+		stamp = at.UTC().Format(time.RFC3339Nano)
+	}
+	return s.dbReplicaFlight(ctx, "resolve\x00"+prefix+"\x00"+stamp, func(ctx context.Context) (lease.Resolved, error) {
+		return lease.ResolveReplicaAt(ctx, s.cfg.HibernateBucket, prefix, s.cfg.HibernateRegion, at)
+	}, prefix)
+}
+
+// dbReplicaFlight joins key's flight, starting it with resolve when there
+// is none, and waits for it or for ctx.
+func (s *Server) dbReplicaFlight(ctx context.Context, key string, resolve func(context.Context) (lease.Resolved, error), prefix string) (lease.Resolved, error) {
 	c := &s.dbClients
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if rd, ok := c.clients[prefix]; ok {
-		return rd, nil
+	f, ok := c.flights[key]
+	if !ok {
+		f = &dbReplicaFlight{done: make(chan struct{})}
+		if c.flights == nil {
+			c.flights = map[string]*dbReplicaFlight{}
+		}
+		c.flights[key] = f
+		go s.runReplicaFlight(context.WithoutCancel(ctx), key, prefix, resolve, f)
 	}
-	rc, err := lease.ReadReplicaClient(ctx, s.cfg.HibernateBucket, prefix, s.cfg.HibernateRegion)
-	if err != nil {
-		return nil, err
+	c.mu.Unlock()
+	select {
+	case <-f.done:
+		return f.res, f.err
+	case <-ctx.Done():
+		return lease.Resolved{}, ctx.Err()
 	}
-	if c.clients == nil || len(c.clients) >= dbReplicaCacheMax {
-		c.clients = make(map[string]replicaReader, 8)
+}
+
+// runReplicaFlight runs f's resolution and publishes it to every waiter.
+// On success the generation's cached client, when there is one, replaces
+// the one just built, so a generation keeps one client (and transport);
+// otherwise the new one is cached.
+func (s *Server) runReplicaFlight(ctx context.Context, key, prefix string, resolve func(context.Context) (lease.Resolved, error), f *dbReplicaFlight) {
+	ctx, cancel := context.WithTimeout(ctx, dbReplicaResolveLimit)
+	defer cancel()
+	res, err := resolve(ctx)
+	c := &s.dbClients
+	c.mu.Lock()
+	delete(c.flights, key)
+	if err == nil {
+		gkey := prefix + "\x00" + res.Generation
+		if rc, ok := c.clients[gkey]; ok {
+			res.Client = rc
+		} else {
+			if c.clients == nil || len(c.clients) >= dbReplicaCacheMax {
+				c.clients = make(map[string]litestream.ReplicaClient, 8)
+			}
+			c.clients[gkey] = res.Client
+		}
 	}
-	c.clients[prefix] = rc
-	return rc, nil
+	c.mu.Unlock()
+	f.res, f.err = res, err
+	close(f.done)
 }
 
 // The db door's stream bounds. The per-minute token budget bounds how many

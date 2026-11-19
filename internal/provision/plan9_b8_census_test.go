@@ -805,7 +805,8 @@ var plan9B8CensusInventory = []censusEntry{
 	{"internal/host/movesmeasure.go", "measureS3", "nonrecord", "sel:Put", "3ae9fc093b453e19a5b19be0929533b30a0e2a3e998ba8dc766f41287db2caca"},
 	// settings-4: added step 3b, cfg.CarryRequest into build-state.json at the
 	// hibernate prefix in OwnBucket (buildStates.write); record writes are still SetRecordMove only.
-	{"internal/host/movespass.go", "legacyMoveRound", "record-writer", "key:SetRecordMove", "ea9e188a104cfd4a69193e8be67b8c64ebb82478a69580104f8e46d8cf1f9663"},
+	// Storage generations Task 7 (4b523588): adds a refusal of hosts with head.json before copying; same writes, class and kinds.
+	{"internal/host/movespass.go", "legacyMoveRound", "record-writer", "key:SetRecordMove", "f40ac781b0392fcf98a920a78ae0b3884d422ba55e030496b6a90c370a5b9e28"},
 	{"internal/host/movesphase1.go", "writeMoveLedger", "nonrecord", "sel:Put", "597a70ac06ceb4e9eb52bb9f61b28a4937e703fa4a0916f64bd95d9594f0556e"},
 	// settings-4: added the build-state lane (mirrorBuildState: holder location's
 	// build-state.json to the move lane's state/ prefix in the data bucket); no record key.
@@ -860,6 +861,8 @@ var plan9B8CensusInventory = []censusEntry{
 	{"internal/hostfiles/contract.go", "CopyManifest", "nonrecord", "sel:Put", "9754b113ca2cad5e267402a44ac25de778e332d0c87027767f9a7daa4937d9fd"},
 	{"internal/hostfiles/publisher.go", "Publisher.put", "nonrecord", "sel:Put", "4bf1d0c4ab995f4e5afa8d7675cbd00446da006a82a659764f8013c011f9efaa"},
 	{"internal/hostfiles/publisher.go", "Publisher.Commit", "nonrecord", "sel:Put", "ac478b1481392013e39f50d6650f049e625992de313cd4ba593909b9e3e14a10"}, // reviewed 2026-10-12: adds the 4095-byte path-cap refusal (400a3302) before the same manifest Put; class unchanged
+	// Storage generations (§7): the HA take's files fence rewrites the host's files manifest (instances/<host>/files/0/manifest.json) stamped with the lock generation, If-Match or create-only; never a record.
+	{"internal/hostfiles/publisher.go", "FenceManifest", "nonrecord", "sel:Put", "e3b6e9c5c6dfe141344117f54235457e60b9d01ce051364821e6336b43d373d6"},
 	// prepared.go (moves Task 6, C8): the create-only prepared manifest and its
 	// sequence-0 objects under a generation's files prefix; never a record.
 	{"internal/hostfiles/prepared.go", "Prepared.Commit", "nonrecord", "sel:Put", "375def2559531419376e77104d3b86c318a0b6181055947aa6d57e68b53061de"},
@@ -926,6 +929,10 @@ var plan9B8CensusInventory = []censusEntry{
 	{"internal/lease/mirror.go", "MirrorPrefixKeep", "versioned-transport", "sel:CopyVersioned", "8a58fdbc7ff769ee235834dc3dba09271cfd52024778189ee1cd2bc957cc5541"},
 	{"internal/lease/mirror.go", "receiptLedger.save", "versioned-transport", "sel:Put", "9ccc7f0b3f6b836de3cd4e5d609130126ce3ae9a4b1dcfb94a19dae33d81656f"},
 	{"internal/lease/mirror.go", "s3Mirror.Put", "versioned-transport", "def:Put", "c57f634a2acd76e578e92b60aae22f89aff38fe3c74a99f92ca80fe94ce4de50"},
+	// Storage generations: server-side copies of exact object versions of the host's replica into instances/<host>/g-<N>/; same transport as MirrorPrefixKeep.
+	{"internal/lease/genstart.go", "CopyStart", "versioned-transport", "sel:CopyVersion", "8d7f9fe119f62e866fa55514007b54aa1ca774651578ead55c6b4ab42a27c8c5"},
+	// Storage generations: conditional write of instances/<host>/head.json (the generation head, not a deployment record), returning the store's Date.
+	{"internal/lease/head.go", "PutHeadAt", "nonrecord", "sel:Put", "b08e6a3e34eb37b64d42c8276533b61b0be463fa0de815767dc4f0719db9ffc5"},
 	{"internal/lease/staging.go", "type StagingWriter", "reference", "id:CopyVersionedAt,id:PutIfAbsentVersionedAt", "69da8042e79db6c0aff7c0f80b3ca45f1308ac6484124da15ec9afb56bfa6c01"},
 	{"internal/lease/staging.go", "StagingMirror.CopyVersionedAt", "versioned-transport", "def:CopyVersionedAt", "57c4bf86ffd632cb92d8583afaf011987df415927c6959cb9eba651cd9242c78"},
 	{"internal/lease/staging.go", "StagingMirror.PutIfAbsentVersionedAt", "versioned-transport", "def:PutIfAbsentVersionedAt", "8d2c41d739e4dba9500c6024f0a280e8d1d95f847739206e8b73c370517502f4"},
@@ -935,6 +942,7 @@ var plan9B8CensusInventory = []censusEntry{
 	{"internal/lease/leasetest/bucket.go", "VersionedBucket.Put", "testsupport", "def:Put", "3c43a27aa85614e017e3594651c9a96378cfbaab7eb9c9547fb8888586c20f10"},
 	{"internal/lease/leasetest/bucket.go", "VersionedBucket.CopyVersion", "testsupport", "def:CopyVersion", "db31daeb0a938d214e42bbeb2377a03e856a05b589beb53d1db3f349b3e0ac96"},
 	{"internal/lease/leasetest/bucket.go", "VersionedBucket.PutIfAbsent", "testsupport", "def:PutIfAbsent", "bc77cff80b5a36ffadff0a3ee058daa14d0041672c10f845deaf9a729a1061cb"},
+	{"internal/lease/leasetest/filereplica.go", "VersionedBucket.PutFileReplica", "testsupport", "sel:Put", "07212a7644d5f13e08fdbd7dfb5cd7c7f46220af855f4297c12a837810b63115"},
 	{"internal/lease/leasetest/contract.go", "RunVersionedStoreContract", "testsupport", "sel:CopyVersion,sel:Put,sel:PutIfAbsent", "4dd3215813c8136f197b2abe1dbca0372930494ed7582bea9c5470cfc97e2064"},
 	{"internal/ledger/append.go", "claimRawAppend", "nonrecord", "sel:Put", "df8964d0eaa3c10dfb67a8f45014482f27c19b36c618b5cbe6152e7cca73a54a"},
 	{"internal/ledger/blob.go", "claimRawPutBlob", "nonrecord", "sel:Put", "13ab752b369f7d5337bed20f49b968d2bdf962e50c2f2b41b82b7de1eed35f42"},
@@ -1076,6 +1084,7 @@ var plan9B8CensusInventory = []censusEntry{
 	{"internal/release/store.go", "type PutStreamer", "reference", "id:PutFrom", "1e9ac4fc57072be0ed7e8d16b29f3bc588cb1462157bb352861bf072aa81e133"},
 	{"internal/release/store.go", "PutObjectFrom", "record-transport", "def:PutObjectFrom,sel:Put,sel:PutFrom", "30dd21f424804c0252b9303a9a96393042651d6fa53ece25ba6cc1af9feff00c"},
 	{"internal/release/store.go", "DirStore.Put", "record-transport", "def:Put", "cbf55e314641c00cc0dd0b8afd2d3ef975958065d3574247b5c7b294d3152e10"},
+	{"internal/release/store.go", "DirStore.PutAt", "record-transport", "sel:Put", "8087690a68be59ee2dd6ec2e8e64e17cc7cc52ab102a1dd176b988ea5426f4b8"},
 	{"internal/release/store.go", "DirStore.PutFrom", "record-transport", "def:PutFrom", "83c432216ce25b6966d0a51be28f1f2fb1a11624ec1abfaf196d612ffb09047b"},
 	{"internal/release/store.go", "S3Store.Put", "record-transport", "def:Put", "43f9b7beec0d1ef16645473a574082a8fce1526d809536f7b7a48253d3c7b6b0"},
 	{"internal/release/store.go", "S3Store.PutFrom", "record-transport", "def:PutFrom", "46f0fc7ca6ce297a121386c78ba9ae2662687253c08a6cda490a63b9054abdce"},

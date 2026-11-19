@@ -36,6 +36,28 @@ type VersionedBucket struct {
 	PageSize           int                        // listing page size; default 1000
 	FailListAfterPages int                        // fail a listing once this many pages have been served; 0 never
 	FailOn             func(op, key string) error // op: list|get|copy|delete|put
+
+	// Date is the store's clock as NewS3Server reports it in every
+	// response's Date header: nil leaves net/http's own (the real time); a
+	// zero result sends no Date header at all. Now is the bucket's own
+	// clock, the one LastModified comes from (b.Date = b.Now keeps the
+	// two in step).
+	Date func() time.Time
+}
+
+// Now is the bucket's clock: the LastModified its next write is a second
+// past.
+func (f *VersionedBucket) Now() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.clock
+}
+
+// Advance moves the bucket's clock d ahead.
+func (f *VersionedBucket) Advance(d time.Duration) {
+	f.mu.Lock()
+	f.clock = f.clock.Add(d)
+	f.mu.Unlock()
 }
 
 func NewVersionedBucket() *VersionedBucket {

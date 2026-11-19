@@ -180,10 +180,10 @@ func haPoolWorldNew(t *testing.T, region, pool string, tweak func(*Config)) *haP
 	}
 	fx.srv.haCapacity.Store(w.observer)
 	fx.srv.LoadRegionNames(context.Background())
-	fx.srv.dbReplica = func(context.Context, string) (replicaReader, error) {
+	fx.srv.dbReplica = rootReplica(func(context.Context, string) (replicaReader, error) {
 		t.Error("scoped proof opened the home LTX reader")
 		return nil, errors.New("unexpected home read")
-	}
+	})
 	w.track()
 	return w
 }
@@ -554,9 +554,9 @@ func TestHAPoolMixedStorage(t *testing.T) {
 		w.edge(t, "mismatch", func(m map[string]any) { m["data_bucket"] = "other-data" })
 		w.refresh()
 		root := t.TempDir()
-		w.srv.dbReplica = func(_ context.Context, p string) (replicaReader, error) {
+		w.srv.dbReplica = rootReplica(func(_ context.Context, p string) (replicaReader, error) {
 			return lsfile.NewReplicaClient(filepath.Join(root, p)), nil
-		}
+		})
 		code, _, out := w.post(t, false, w.body(false))
 		if code != 201 {
 			t.Fatalf("unscoped=%d %s", code, out)
@@ -572,9 +572,9 @@ func TestHAPoolTransfersRemainRegional(t *testing.T) {
 		t.Run(from, func(t *testing.T) {
 			w := haPoolWorldNew(t, "us", "", nil)
 			root := t.TempDir()
-			w.srv.dbReplica = func(_ context.Context, p string) (replicaReader, error) {
+			w.srv.dbReplica = rootReplica(func(_ context.Context, p string) (replicaReader, error) {
 				return lsfile.NewReplicaClient(filepath.Join(root, p)), nil
-			}
+			})
 			if err := w.st.SetOperator("alice@keymail.dev", true); err != nil {
 				t.Fatal(err)
 			}

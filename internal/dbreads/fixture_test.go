@@ -20,8 +20,8 @@ import (
 
 	lsfile "github.com/benbjohnson/litestream/file"
 
-	"github.com/carlosframework/platform/internal/dbdoor"
 	"github.com/carlosframework/platform/internal/dbdoor/dbdoortest"
+	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -232,11 +232,11 @@ func (fx *fixture) agent(box string, mut ...func(*AgentConfig, *inProcWorkers)) 
 	w := &inProcWorkers{t: fx.t}
 	cfg := AgentConfig{
 		Store: fx.store, Region: "uk", Box: box, Boot: "boot-" + box, Pub: fx.rootPub, HibernatePrefix: "instances",
-		OpenReplica: func(_ context.Context, prefix string) (dbdoor.ReplicaReader, error) {
+		OpenReplica: func(_ context.Context, prefix string, _ time.Time) (lease.Resolved, error) {
 			if prefix != "instances/"+fxHost {
 				fx.t.Errorf("the agent asked for prefix %q", prefix)
 			}
-			return lsfile.NewReplicaClient(fx.replica), nil
+			return resolvedRoot(lsfile.NewReplicaClient(fx.replica)), nil
 		},
 		Units: w.units, Free: plentyFree, Logf: fx.t.Logf,
 		Jitter: func() time.Duration { return 0 },

@@ -1,6 +1,6 @@
 // End-to-end acceptance for `carlos db` (spec 2026-09-02): a REAL
 // console.Server whose door reads a fake S3 holding a real litestream
-// replica, through the production replica client (lease.ReadReplicaClient
+// replica, through the production replica client (lease.ResolveReplica
 // with CARLOS_S3_ENDPOINT), a device-flow login, then the real runDB verbs
 // driven in-process. The member's whole path, with no box access and no
 // AWS credentials of their own. TestE2ELogsThroughConsole's shape.
@@ -275,6 +275,9 @@ func TestE2EDBThroughConsole(t *testing.T) {
 		t.Fatal("the door never read the bucket")
 	}
 	for _, k := range fake.keys {
+		if k == "instances/"+host+"/head.json" {
+			continue // the resolver's one read (none here: the root layout)
+		}
 		if !strings.HasPrefix(k, "instances/"+host+"/") || !strings.HasSuffix(k, ".ltx") {
 			t.Errorf("the door asked the bucket for %q", k)
 		}

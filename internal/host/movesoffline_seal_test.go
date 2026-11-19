@@ -111,6 +111,8 @@ func (sw *sealWorld) arm(b *offBox) {
 	c.Mirror = func(ctx context.Context, dst string) (lease.MirrorStore, error) {
 		return lease.NewS3Mirror(ctx, sealIERegion, dst)
 	}
+	// armMovesPass's head.json question (spec §6.3).
+	c.HasHead = lease.HasHead
 	// armMovesPass's Checkpoint, as it is wired there.
 	c.Checkpoint = func(ctx context.Context, dbPath string) error {
 		host := strings.TrimSuffix(filepath.Base(dbPath), ".db")

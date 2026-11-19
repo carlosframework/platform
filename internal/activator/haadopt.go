@@ -304,13 +304,20 @@ func (a *Service) AdoptHost(ctx context.Context, rt registry.Route, req Adoption
 		}
 	}
 	// Persist the expected generation before the conditional write. Recovery of
-	// this process's held lock still waits for expiry and SameBoxEmpty.
+	// this process's held lock waits for expiry and SameBoxEmpty; a wake under
+	// the switch's `fast` reads the adoption-held mark below instead and holds
+	// the unexpired lock (sameBoxEmptyLive), since this acquire never marks
+	// acquiredHere.
 	expected := view.Lock.Generation + 1
 	if err = phase("acquiring", expected, nil); err != nil {
 		return Deferred, err
 	}
 	ctx = context.WithValue(ctx, adoptionCauseKey{}, req.Ref)
-	proofs := hafresh.Proofs{LocalEligible: func() bool { return b.poolEligible(rt) }, SameBoxEmpty: b.sameBoxEmpty(ctx, rt), OwnerTerminated: b.ownerTerminated(ctx, rt)}
+	// No GenerationsFast: adoption keeps today's table under `fast` (safe,
+	// only slower). A box that takes no generations lock (Option A:
+	// generationsEligible) refuses to adopt one.
+	eligible, _ := generationsEligible(haGetenv)
+	proofs := hafresh.Proofs{LocalEligible: func() bool { return b.poolEligible(rt) }, SameBoxEmpty: b.sameBoxEmpty(ctx, rt), OwnerTerminated: b.ownerTerminated(ctx, rt), GenerationsEligible: eligible}
 	if b.TerminationProofs != nil {
 		adapter := *b.TerminationProofs
 		adapter.Observe = func(iid string, gone bool, err error) { b.reportTakeover(ctx, rt, iid, gone, err) }
@@ -331,12 +338,22 @@ func (a *Service) AdoptHost(ctx context.Context, rt registry.Route, req Adoption
 	if err != nil {
 		return Deferred, err
 	}
+	// Adoption-held until a release succeeds: a failed one may leave the
+	// lock this process's until it expires.
+	b.sameBox.markAdoptionHeld(rt.Host)
+	release := func(ctx context.Context) error {
+		err := held.Release(ctx)
+		if err == nil {
+			b.sameBox.clearAdoptionHeld(rt.Host)
+		}
+		return err
+	}
 	released := false
 	defer func() {
 		if !released {
 			releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			_ = held.Release(releaseCtx)
+			_ = release(releaseCtx)
 		}
 	}()
 	if err = phase("acquired", expected, nil); err != nil {
@@ -365,7 +382,7 @@ func (a *Service) AdoptHost(ctx context.Context, rt registry.Route, req Adoption
 		return Deferred, err
 	}
 	released = true
-	if err = held.Release(ctx); err != nil {
+	if err = release(ctx); err != nil {
 		return Deferred, err
 	}
 	view, err = read()

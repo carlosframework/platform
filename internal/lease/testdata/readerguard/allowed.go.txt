@@ -1,0 +1,20 @@
+package lease
+
+import lss3 "github.com/benbjohnson/litestream/s3"
+
+func (h *Held) BindGeneration(prefix string) error {
+	_, err := newReplicaClient(h.bucket, prefix, h.region)
+	return err
+}
+
+func (h *Held) BindRoot() error {
+	_, err := newReplicaClient(h.bucket, h.base, h.region)
+	return err
+}
+
+func (h *Held) newStore() error {
+	_, err := newReplicaClient(h.bucket, h.base, h.region)
+	return err
+}
+
+func leaser() (*lss3.Leaser, *lss3.Leaser) { return lss3.NewLeaser(), &lss3.Leaser{} }

@@ -11,9 +11,9 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
-	"github.com/carlosframework/platform/internal/dbdoor"
 	"github.com/carlosframework/platform/internal/dbreads"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/lease"
@@ -151,8 +151,8 @@ func armDBReads(hib activator.Config) {
 	a := dbreads.NewAgent(dbreads.AgentConfig{
 		Store: store, Region: env.region, Box: BoxLabel(), Boot: newBootID(), Pub: env.pub,
 		HibernatePrefix: hib.Prefix,
-		OpenReplica: func(ctx context.Context, prefix string) (dbdoor.ReplicaReader, error) {
-			return lease.ReadReplicaClient(ctx, hib.Bucket, prefix, hib.Region)
+		OpenReplica: func(ctx context.Context, prefix string, at time.Time) (lease.Resolved, error) {
+			return lease.ResolveReplicaAt(ctx, hib.Bucket, prefix, hib.Region, at)
 		},
 		DialWorker: dialDBReadWorker, Units: dbReadUnits, Free: varTmpFree,
 		MaxRestored: env.maxRestored, MaxPull: env.maxPull, Logf: log.Printf, Draining: dbReadsDraining.Load,

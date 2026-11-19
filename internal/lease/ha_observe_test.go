@@ -50,9 +50,10 @@ func TestAcquireHAObserveRefusal(t *testing.T) {
 				return false, nil
 			}
 			p := hafresh.Proofs{
-				LocalEligible:   func() bool { return mode != "pool" },
-				SameBoxEmpty:    proof,
-				OwnerTerminated: func(string) (bool, error) { return proof() },
+				GenerationsEligible: true,
+				LocalEligible:       func() bool { return mode != "pool" },
+				SameBoxEmpty:        proof,
+				OwnerTerminated:     func(string) (bool, error) { return proof() },
 				ObserveRefusal: func(v hafresh.View, d hafresh.Decision) {
 					calls++
 					if d != want || !reflect.DeepEqual(v.Lock, expected.Lock) || v.ETag == "" || v.Absent {

@@ -31,14 +31,15 @@ var restoreForVerify = func(ctx context.Context, out, bucket, prefix, region str
 
 // verifyReplicaClient is the replica client a verify restore reads, behind
 // a package var so tests can hand it a litestream file replica and still
-// run the real pinned restore, check and sweep. Built as Restore builds its
-// own: the same region resolution, the same endpoint override.
+// run the real pinned restore, check and sweep. Resolved as Restore
+// resolves its own (ResolveReplica): the generation head.json names, or
+// the root when there is none.
 var verifyReplicaClient = func(ctx context.Context, bucket, prefix, region string) (litestream.ReplicaClient, error) {
-	region, err := resolveRegion(ctx, region)
+	r, err := ResolveReplica(ctx, bucket, prefix, region)
 	if err != nil {
 		return nil, err
 	}
-	return newReplicaClient(bucket, prefix, region)
+	return r.Client, nil
 }
 
 // restoreRecorded is restoreFrom for a verify restore, which must tell the
@@ -216,7 +217,9 @@ func VerifyReplica(ctx context.Context, bucket, prefix, region, dir string) (uin
 	return VerifyReplicaAt(ctx, bucket, prefix, region, dir, 0)
 }
 
-// VerifyReplicaAt restores s3://bucket/prefix exactly through transaction
+// VerifyReplicaAt restores the replica of the host at s3://bucket/prefix
+// (the generation its head.json names, or the root without one:
+// ResolveReplica) exactly through transaction
 // txid (zero is the newest copy) into a throwaway file under dir and proves
 // it opens clean, then deletes it. Pinning is what lets a drill that planned
 // a restore record the position it actually tested. With no target it
@@ -398,20 +401,23 @@ func ChangeCounter(path string) (uint32, error) {
 	return binary.BigEndian.Uint32(header[24:28]), nil
 }
 
-// HasReplica reports whether s3://bucket/prefix holds any LTX file at any
-// level: the seed fallback's "has this host a replica of its own" (seeded
-// instances spec §3.4 step 1). A listing error is returned, never read as
-// "no replica".
+// HasReplica reports whether the host at s3://bucket/prefix has a replica
+// of its own: the seed fallback's question (seeded instances spec §3.4
+// step 1). A host with head.json has one, whatever its current generation
+// holds (spec 2026-11-12 §6.1): an empty first generation is a host that
+// has started, and an empty later one is a fault to report, never a host
+// to seed over. Without head.json, the root layout decides: any LTX file
+// at any level. A head or listing error is returned, never read as "no
+// replica".
 func HasReplica(ctx context.Context, bucket, prefix, region string) (bool, error) {
-	region, err := resolveRegion(ctx, region)
+	r, err := ResolveReplica(ctx, bucket, prefix, region)
 	if err != nil {
 		return false, err
 	}
-	client, err := newReplicaClient(bucket, prefix, region)
-	if err != nil {
-		return false, err
+	if r.HeadFound {
+		return true, nil
 	}
-	return hasReplicaIn(ctx, client)
+	return hasReplicaIn(ctx, r.Client)
 }
 
 // ltxLister is the one replica-client method HasReplica needs.

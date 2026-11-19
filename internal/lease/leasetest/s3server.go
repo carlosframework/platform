@@ -58,7 +58,7 @@ func s3errMsg(w http.ResponseWriter, status int, code, msg string) {
 	io.WriteString(w, "<Error><Code>"+code+"</Code><Message>"+msg+"</Message></Error>")
 }
 
-// readValidatedBody reads a PUT's body and checks it as real S3 does: its
+// readValidatedBody reads a PUT's (or POST's) body and checks it as real S3 does: its
 // length must equal the declared Content-Length (when one is declared), and,
 // when x-amz-content-sha256 is a hex digest, its sha256 must equal it. Any
 // other value of that header (UNSIGNED-PAYLOAD, a streaming marker) or none
@@ -107,7 +107,7 @@ func writeErr(w http.ResponseWriter, err error) {
 }
 
 // NewS3Server speaks the subset of the S3 wire protocol VersionedStore uses,
-// and ListObjectsV2 (serveListV2), path-style, over f, holding f.mu for each request. The second result
+// ListObjectsV2 (serveListV2) and DeleteObjects (serveDeleteObjects), path-style, over f, holding f.mu for each request. The second result
 // counts requests served. With serves non-empty, the endpoint answers only
 // for those request buckets (a regional endpoint); any other bucket gets
 // 301 PermanentRedirect, as S3 answers a wrong-region request. A copy's
@@ -120,6 +120,13 @@ func NewS3Server(f *VersionedBucket, serves ...string) (http.Handler, func() int
 	}
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n.Add(1)
+		if f.Date != nil {
+			if at := f.Date(); at.IsZero() {
+				w.Header()["Date"] = nil // net/http adds none either
+			} else {
+				w.Header().Set("Date", at.UTC().Format(http.TimeFormat))
+			}
+		}
 		bucket, rawKey, _ := strings.Cut(strings.TrimPrefix(r.URL.EscapedPath(), "/"), "/")
 		key, err := url.PathUnescape(rawKey)
 		if err != nil {
@@ -132,7 +139,7 @@ func NewS3Server(f *VersionedBucket, serves ...string) (http.Handler, func() int
 			return
 		}
 		var body []byte
-		if r.Method == http.MethodPut { // every PUT, a copy included, is validated before it is applied
+		if r.Method == http.MethodPut || r.Method == http.MethodPost { // every PUT, a copy included, and every DeleteObjects body is validated before it is applied
 			var ok bool
 			if body, ok = readValidatedBody(w, r); !ok {
 				return
@@ -191,6 +198,8 @@ func NewS3Server(f *VersionedBucket, serves ...string) (http.Handler, func() int
 				w.WriteHeader(http.StatusPartialContent)
 			}
 			w.Write(body)
+		case r.Method == http.MethodPost && key == "" && q.Has("delete"):
+			f.serveDeleteObjects(w, bucket, body)
 		case r.Method == http.MethodPut && r.Header.Get("x-amz-copy-source") != "":
 			f.serveCopy(w, r, bucket, key)
 		case r.Method == http.MethodPut:
@@ -459,4 +468,82 @@ func (f *VersionedBucket) serveCopy(w http.ResponseWriter, r *http.Request, buck
 	w.Header().Set("x-amz-version-id", id)
 	w.Header().Set("Content-Type", "application/xml")
 	io.WriteString(w, `<CopyObjectResult><ETag>"`+etag+`"</ETag><LastModified>2026-10-05T00:00:00Z</LastModified></CopyObjectResult>`)
+}
+
+type deleteRequest struct {
+	XMLName xml.Name `xml:"Delete"`
+	Quiet   bool
+	Objects []struct {
+		Key       string
+		VersionId string
+	} `xml:"Object"`
+}
+
+type xmlDeleted struct {
+	XMLName               xml.Name `xml:"Deleted"`
+	Key                   string
+	VersionId             string `xml:",omitempty"`
+	DeleteMarker          bool   `xml:",omitempty"`
+	DeleteMarkerVersionId string `xml:",omitempty"`
+}
+
+type xmlDeleteError struct {
+	XMLName   xml.Name `xml:"Error"`
+	Key       string
+	VersionId string `xml:",omitempty"`
+	Code      string
+	Message   string
+}
+
+type deleteResult struct {
+	XMLName xml.Name `xml:"DeleteResult"`
+	Entries []any
+}
+
+// maxDeleteObjects is S3's limit on the keys of one DeleteObjects request.
+const maxDeleteObjects = 1000
+
+// serveDeleteObjects is DeleteObjects (POST /bucket?delete), as S3 answers
+// it on a versioned bucket. Each object is deleted on its own: a bare key
+// adds a delete marker and removes nothing (Deleted with DeleteMarker and
+// its DeleteMarkerVersionId; a key with no object gets a marker too, as
+// S3 does), a key with a VersionId removes that exact version (Deleted
+// with the VersionId, and DeleteMarker when the version was one). A
+// failed object (FailOn "delete") is an Error entry and the rest still
+// go. Quiet answers with the errors only. A body that is not a Delete,
+// names no object or more than 1000 is 400 MalformedXML, nothing deleted.
+func (f *VersionedBucket) serveDeleteObjects(w http.ResponseWriter, bucket string, body []byte) {
+	var req deleteRequest
+	if err := xml.Unmarshal(body, &req); err != nil || len(req.Objects) == 0 || len(req.Objects) > maxDeleteObjects {
+		s3errMsg(w, http.StatusBadRequest, "MalformedXML", "The XML you provided was not well-formed or did not validate against our published schema.")
+		return
+	}
+	var res deleteResult
+	for _, o := range req.Objects {
+		if o.VersionId == "" {
+			id, err := f.bareDeleteLocked(bucket, o.Key)
+			if err != nil {
+				res.Entries = append(res.Entries, xmlDeleteError{Key: o.Key, Code: "InternalError", Message: err.Error()})
+				continue
+			}
+			if !req.Quiet {
+				res.Entries = append(res.Entries, xmlDeleted{Key: o.Key, DeleteMarker: true, DeleteMarkerVersionId: id})
+			}
+			continue
+		}
+		v, found := f.find(bucket, o.Key, o.VersionId)
+		if err := f.deleteLocked(bucket, o.Key, o.VersionId); err != nil {
+			res.Entries = append(res.Entries, xmlDeleteError{Key: o.Key, VersionId: o.VersionId, Code: "InternalError", Message: err.Error()})
+			continue
+		}
+		if !req.Quiet {
+			d := xmlDeleted{Key: o.Key, VersionId: o.VersionId}
+			if found && v.deleteMarker {
+				d.DeleteMarker, d.DeleteMarkerVersionId = true, o.VersionId
+			}
+			res.Entries = append(res.Entries, d)
+		}
+	}
+	w.Header().Set("Content-Type", "application/xml")
+	xml.NewEncoder(w).Encode(res)
 }

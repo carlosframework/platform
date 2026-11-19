@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/benbjohnson/litestream"
@@ -96,6 +97,20 @@ type renewer struct {
 	ctx    context.Context
 	client lss3.S3API // the leaser's own client: renewals write through renewLease
 	leaser *lss3.Leaser
+	// genName is the held lock's carlos_generation, "" for none: what the
+	// take wrote, which every renewal writes again and every release
+	// turns into the marker's format (releaseWithMarker). Set at start,
+	// never changed.
+	genName string
+	// minTXID is the held lock's carlos_min_txid, the take's bound, which
+	// every renewal writes again until the take switches (clearMinTXID):
+	// from then on the generation starts at or above it, and the next
+	// renewal leaves it out.
+	minTXID atomic.Uint64
+	// clock is the holder's store clock: the Date of its latest lock write
+	// (the acquire's, adopted, then each renewal's). Storage generations
+	// take every retirement time from it, never the box's clock.
+	clock  storeClock
 	mu     sync.Mutex
 	lease  *litestream.Lease
 	err    error
@@ -122,15 +137,42 @@ const pauseSamples = 6
 
 // startRenewer renews lease through client, the S3 client leaser was given.
 func startRenewer(client lss3.S3API, leaser *lss3.Leaser, lease *litestream.Lease, started time.Time, margin time.Duration) *renewer {
-	return startRenewerPause(client, leaser, lease, started, margin, pauseLimitFor(leaser.TTL), nil)
+	return startRenewerGen(client, leaser, lease, "", 0, started, margin)
 }
+
+// startRenewerGen is startRenewer for a lock the take wrote with
+// carlos_generation genName ("" for none) and carlos_min_txid minTXID (0
+// for none): its renewals keep both, minTXID until clearMinTXID.
+func startRenewerGen(client lss3.S3API, leaser *lss3.Leaser, lease *litestream.Lease, genName string, minTXID uint64, started time.Time, margin time.Duration) *renewer {
+	return newRenewer(client, leaser, lease, genName, minTXID, started, margin, pauseLimitFor(leaser.TTL), nil)
+}
+
+// clearMinTXID drops carlos_min_txid from the renewals after this one: the
+// take switched, so its generation starts at or above the bound.
+func (rn *renewer) clearMinTXID() { rn.minTXID.Store(0) }
 
 // startRenewerPause is startRenewer with the pause limit given (0 = off).
 func startRenewerPause(client lss3.S3API, leaser *lss3.Leaser, lease *litestream.Lease, started time.Time, margin, pause time.Duration, beforeWrite func()) *renewer {
+	return newRenewer(client, leaser, lease, "", 0, started, margin, pause, beforeWrite)
+}
+
+// renewerStarted, when set, runs in newRenewer once both workers have
+// started and before it returns (a test seam for a renewal landing then;
+// nil in production).
+var renewerStarted func(*renewer)
+
+// newRenewer starts rn's workers. Everything a renewal writes (genName,
+// minTXID) is set before either starts: the first renewal can come before
+// this returns.
+func newRenewer(client lss3.S3API, leaser *lss3.Leaser, lease *litestream.Lease, genName string, minTXID uint64, started time.Time, margin, pause time.Duration, beforeWrite func()) *renewer {
 	ctx, cancel := context.WithCancel(context.Background())
-	rn := &renewer{ctx: ctx, client: client, leaser: leaser, beforeWrite: beforeWrite, lease: lease, until: started.Add(leaser.TTL - margin), margin: margin, pause: pause, seen: time.Now(), cancel: cancel, done: make(chan struct{}), watchDone: make(chan struct{}), changed: make(chan struct{}, 1), lost: make(chan struct{})}
+	rn := &renewer{ctx: ctx, client: client, leaser: leaser, genName: genName, beforeWrite: beforeWrite, lease: lease, until: started.Add(leaser.TTL - margin), margin: margin, pause: pause, seen: time.Now(), cancel: cancel, done: make(chan struct{}), watchDone: make(chan struct{}), changed: make(chan struct{}, 1), lost: make(chan struct{})}
+	rn.minTXID.Store(minTXID)
 	go rn.watch(ctx)
 	go rn.renew(ctx)
+	if renewerStarted != nil {
+		renewerStarted(rn)
+	}
 	return rn
 }
 
@@ -261,7 +303,7 @@ func (rn *renewer) renew(ctx context.Context) {
 				rn.cancel()
 				return
 			}
-			renewed, err := renewLease(attemptCtx, rn.client, rn.leaser, cur, started.Add(rn.leaser.TTL))
+			renewed, err := renewLease(attemptCtx, rn.client, rn.leaser, cur, rn.genName, rn.minTXID.Load(), started.Add(rn.leaser.TTL), &rn.clock)
 			attemptErr := attemptCtx.Err()
 			cancel()
 			rn.mu.Lock()

@@ -229,7 +229,7 @@ func TestRootRenewalAgainstRealS3(t *testing.T) {
 	h.rn.stop()
 	etag1, _ = read()
 	stale := &litestream.Lease{Generation: l0.Generation, ETag: etag0, Owner: l0.Owner}
-	if _, err := renewLease(ctx, h.rn.client, h.leaser, stale, time.Now().Add(ttl)); !errors.Is(err, litestream.ErrLeaseNotHeld) {
+	if _, err := renewLease(ctx, h.rn.client, h.leaser, stale, "", 0, time.Now().Add(ttl), nil); !errors.Is(err, litestream.ErrLeaseNotHeld) {
 		t.Fatalf("a renewal on a stale ETag: %v, want ErrLeaseNotHeld", err)
 	}
 	if e, _ := read(); e != etag1 {

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
@@ -441,6 +442,11 @@ type DirStore struct {
 	root        string
 	mu          sync.Mutex
 	changeIndex bool // EnableChangeIndex: bump control/changes.json after each mutation
+
+	// Clock, when set, is the store's own time PutAt reports (a test's
+	// controlled clock, standing in for S3's Date header); nil reports
+	// none.
+	Clock func() time.Time
 }
 
 func NewDirStore(root string) *DirStore { return &DirStore{root: root} }
@@ -525,6 +531,16 @@ func (d *DirStore) Put(ctx context.Context, key string, body []byte, ifMatch str
 		d.bump(ctx, key)
 	}
 	return etag, err
+}
+
+// PutAt is Put, also returning the store's time of the write (StoreTimer):
+// Clock's, or the zero time when Clock is nil.
+func (d *DirStore) PutAt(ctx context.Context, key string, body []byte, ifMatch string) (string, time.Time, error) {
+	etag, err := d.Put(ctx, key, body, ifMatch)
+	if err != nil || d.Clock == nil {
+		return etag, time.Time{}, err
+	}
+	return etag, d.Clock().UTC(), nil
 }
 
 func (d *DirStore) putRaw(_ context.Context, key string, body []byte, ifMatch string) (string, error) {
@@ -1043,7 +1059,43 @@ func (s *S3Store) Put(ctx context.Context, key string, body []byte, ifMatch stri
 	return etag, err
 }
 
+// StoreTimer is a Store whose writes also report the store's own time of
+// the write: S3's Date response header. A caller that must not trust its
+// own clock (storage generations retirement) asks for it; the Store
+// interface every other caller uses is unchanged.
+type StoreTimer interface {
+	// PutAt is Put, plus the store's time of the write: the zero time when
+	// the store gave none (no Date header, or one that does not parse).
+	PutAt(ctx context.Context, key string, body []byte, ifMatch string) (etag string, at time.Time, err error)
+}
+
+var (
+	_ StoreTimer = (*S3Store)(nil)
+	_ StoreTimer = (*DirStore)(nil)
+)
+
+// PutAt is Put, also returning the response's Date header as the SDK
+// recorded it (awsmiddleware.GetServerTime): the zero time when absent or
+// unparseable.
+func (s *S3Store) PutAt(ctx context.Context, key string, body []byte, ifMatch string) (string, time.Time, error) {
+	out, err := s.putOut(ctx, key, body, ifMatch)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	s.bump(ctx, key)
+	at, _ := awsmiddleware.GetServerTime(out.ResultMetadata)
+	return aws.ToString(out.ETag), at.UTC(), nil
+}
+
 func (s *S3Store) putRaw(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	out, err := s.putOut(ctx, key, body, ifMatch)
+	if err != nil {
+		return "", err
+	}
+	return aws.ToString(out.ETag), nil
+}
+
+func (s *S3Store) putOut(ctx context.Context, key string, body []byte, ifMatch string) (*awss3.PutObjectOutput, error) {
 	in := &awss3.PutObjectInput{
 		Bucket:        &s.Bucket,
 		Key:           &key,
@@ -1068,11 +1120,11 @@ func (s *S3Store) putRaw(ctx context.Context, key string, body []byte, ifMatch s
 		// purpose: on a create-only write (IfNoneMatch:*) a 404 is not an
 		// expected answer at all and must not be masked into a conflict.
 		if s3CASConflict(err) || (ifMatch != "" && s3NotFound(err)) {
-			return "", fmt.Errorf("s3store: %s: %w", key, ErrCASConflict)
+			return nil, fmt.Errorf("s3store: %s: %w", key, ErrCASConflict)
 		}
-		return "", err
+		return nil, err
 	}
-	return aws.ToString(out.ETag), nil
+	return out, nil
 }
 
 // PutFrom is Put with a streamed, seekable body and an explicit length.

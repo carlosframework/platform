@@ -463,7 +463,7 @@ func TestHACreateMoveStagingBudget(t *testing.T) {
 	for _, seam := range []string{"client", "list", "iterator"} {
 		t.Run(seam, func(t *testing.T) {
 			fx := haCreateHome(t)
-			fx.srv.dbReplica = func(_ context.Context, p string) (replicaReader, error) {
+			fx.srv.dbReplica = rootReplica(func(_ context.Context, p string) (replicaReader, error) {
 				if p != "moves/acme.go.tito.io" {
 					t.Errorf("unexpected replica prefix %q", p)
 				}
@@ -475,7 +475,7 @@ func TestHACreateMoveStagingBudget(t *testing.T) {
 				default:
 					return pagingFailReplica{}, nil
 				}
-			}
+			})
 			control, data := haCreateTrack(fx)
 			code, _, out := haCreatePost(t, fx, leftoverDoors[0].body)
 			if code != 503 || errorText(out) != "could not check this instance's data in ie. nothing was created. try again. persistent failures may require an operator to check data access for this region." {
@@ -552,9 +552,9 @@ func haEmptyHomeData(t *testing.T, s *Server) {
 	s.cfg.HibernateBucket = "data-test"
 	s.cfg.SeedData = release.NewDirStore(t.TempDir())
 	root := t.TempDir()
-	s.dbReplica = func(_ context.Context, p string) (replicaReader, error) {
+	s.dbReplica = rootReplica(func(_ context.Context, p string) (replicaReader, error) {
 		return lsfile.NewReplicaClient(filepath.Join(root, p)), nil
-	}
+	})
 }
 
 // Exercise the real PageLister, including a truncated result: there is no

@@ -98,9 +98,9 @@ func claimSeedConsole(t *testing.T) (*Server, claimOp) {
 	s.cfg.SeedData = release.NewDirStore(root)
 	s.cfg.HibernateBucket = "data-test"
 	s.cfg.HibernatePrefix = "instances"
-	s.dbReplica = func(_ context.Context, prefix string) (replicaReader, error) {
+	s.dbReplica = rootReplica(func(_ context.Context, prefix string) (replicaReader, error) {
 		return lsfile.NewReplicaClient(filepath.Join(root, prefix)), nil
-	}
+	})
 	return s, op
 }
 func TestDemoClaimFreshSeed(t *testing.T) {

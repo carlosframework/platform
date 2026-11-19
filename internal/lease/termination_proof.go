@@ -19,6 +19,11 @@ type TerminationProofAdapter struct {
 	Resolve   func(context.Context, string, string) (termfence.ProofIdentity, error)
 	Lifetime  func(context.Context, string, string, string) (string, error)
 	Observe   func(string, bool, error)
+	// ObserveLive receives the answers of the proof DecideAcquire asks about
+	// an unexpired generations lock under the switch's `fast`
+	// (hafresh.Proofs.LiveOwnerTerminated); nil observes none. Observe is
+	// never called for them: a live holder is no refused takeover.
+	ObserveLive func(string, bool, error)
 }
 type terminationProofKey struct{}
 
@@ -33,13 +38,31 @@ func bindTerminationProof(ctx context.Context, client *s3.Client, bucket, prefix
 	if !enabled {
 		return p
 	}
-	// The closure belongs to this classification round. DecideAcquire invokes it
-	// only for an expired foreign owner. A CAS retry gets a fresh closure.
-	fallback := p.OwnerTerminated
-	p.OwnerTerminated = func(iid string) (gone bool, result error) {
+	// The closures belong to this classification round. DecideAcquire invokes
+	// OwnerTerminated only for an expired foreign owner, and, under the
+	// switch's `fast`, LiveOwnerTerminated for an unexpired generations
+	// lock's. Each reports to its own observer. A CAS retry gets fresh ones.
+	liveFallback := p.LiveOwnerTerminated
+	if liveFallback == nil {
+		liveFallback = p.OwnerTerminated
+	}
+	var observe, observeLive func(string, bool, error)
+	if adapter != nil {
+		observe, observeLive = adapter.Observe, adapter.ObserveLive
+	}
+	p.OwnerTerminated = boundTerminationProof(ctx, client, bucket, prefix, region, base, self, v, adapter, p.OwnerTerminated, observe)
+	p.LiveOwnerTerminated = boundTerminationProof(ctx, client, bucket, prefix, region, base, self, v, adapter, liveFallback, observeLive)
+	return p
+}
+
+// boundTerminationProof is the adapter's proof for view v, reporting each
+// answer to observe (nil: none) and falling back to fallback for an
+// unbound box record.
+func boundTerminationProof(ctx context.Context, client *s3.Client, bucket, prefix, region string, base hafresh.Marker, self hafresh.Self, v hafresh.View, adapter *TerminationProofAdapter, fallback func(string) (bool, error), observe func(string, bool, error)) func(string) (bool, error) {
+	return func(iid string) (gone bool, result error) {
 		defer func() {
-			if adapter != nil && adapter.Observe != nil {
-				adapter.Observe(iid, gone, result)
+			if observe != nil {
+				observe(iid, gone, result)
 			}
 		}()
 		owner, ok := hafresh.ParseOwner(v.Lock.Owner)
@@ -97,7 +120,6 @@ func bindTerminationProof(ctx context.Context, client *s3.Client, bucket, prefix
 		}
 		return notify()
 	}
-	return p
 }
 
 func TerminationAcquireBindingValid(v hafresh.View, self hafresh.Self, e boxid.Evidence, bucket, proofBucket, region, lifetime, currentLifetime string) bool {

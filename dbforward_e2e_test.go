@@ -162,7 +162,11 @@ func newDBFE2E(t *testing.T, o dbfE2EOptions) *dbfE2E {
 		box := dbreadstest.Start(t, dbreadstest.Options{Store: e.store, Region: "uk", Box: "uk-1", Pub: e.pub,
 			HibernatePrefix: "instances", Worker: o.worker,
 			OpenReplica: func(ctx context.Context, prefix string) (dbdoor.ReplicaReader, error) {
-				return lease.ReadReplicaClient(ctx, "data", prefix, "us-east-1")
+				r, err := lease.ResolveReplica(ctx, "data", prefix, "us-east-1")
+				if err != nil {
+					return nil, err
+				}
+				return r.Client, nil
 			}})
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})

@@ -3,6 +3,7 @@ package activator
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -259,4 +260,188 @@ func TestTakeoverLiveOwnerDiagnostic(t *testing.T) {
 			}
 		}
 	})
+}
+
+// genLeaseBody is owner's held generations lock (carlos_generation set) at
+// generation 9, expiring at expires.
+func genLeaseBody(t *testing.T, owner string, expires time.Time) []byte {
+	t.Helper()
+	body, err := json.Marshal(hafresh.Lock{Generation: 9, ExpiresAt: expires.UTC(), Owner: owner, GenName: "g-00000000000000000009"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+// Under the switch's `fast` (storage generations slice 4) a wake asks the
+// proofs about an UNEXPIRED generations lock too. A live holder is no
+// failure: a refused proof leaves the lock held, exactly as without the
+// flag, with no ALERT and no alarm state. An expired lock's refused proof
+// still alarms, as today; a proven one is taken before its expiry.
+func TestFastLiveHolderRaisesNoAlarm(t *testing.T) {
+	ctx := context.Background()
+	live := func() time.Time { return time.Now().Add(10 * time.Minute) }
+	expired := func() time.Time { return time.Now().Add(-time.Minute) }
+	requireHeldQuiet := func(t *testing.T, b *ExecBackend, rt registry.Route, body []byte, logs *syncBuffer, owner string) {
+		t.Helper()
+		_, err := b.Acquire(ctx, rt)
+		var held *errLeaseHeld
+		if !errors.As(err, &held) || held.holder != owner {
+			t.Fatalf("a live generations holder: %v, want held by %s", err, owner)
+		}
+		if strings.Contains(logs.String(), "activator: ALERT") {
+			t.Fatalf("a live holder raised an ALERT:\n%s", logs)
+		}
+		b.takeover.mu.Lock()
+		b.sameBox.mu.Lock()
+		alarms := len(b.takeover.alarmed) + len(b.sameBox.alarmed)
+		b.sameBox.mu.Unlock()
+		b.takeover.mu.Unlock()
+		if alarms != 0 {
+			t.Fatalf("a live holder left %d alarm entries", alarms)
+		}
+		if lockWrites(t, b, rt) != 0 || !bytes.Equal(lockBodyOf(b, rt), body) {
+			t.Fatal("the held wake wrote the lock")
+		}
+	}
+	t.Run("other box, not terminated, live", func(t *testing.T) {
+		generationsBox(t, "fast")
+		logs := captureLog(t)
+		oracle := &terminatedOracle{}
+		b, rt := haBackend(t, "shop.example.com")
+		b.OwnerTerminated = oracle.terminated
+		body := genLeaseBody(t, heldByB, live())
+		putLockFor(t, b, rt, body)
+		requireHeldQuiet(t, b, rt, body, logs, heldByB)
+		if got := oracle.calls(); strings.Join(got, ",") != "i-b" {
+			t.Fatalf("OwnerTerminated asked about %v, want [i-b]", got)
+		}
+	})
+	t.Run("other box, not terminated, expired", func(t *testing.T) {
+		generationsBox(t, "fast")
+		logs := captureLog(t)
+		b, rt := haBackend(t, "shop.example.com")
+		b.OwnerTerminated = (&terminatedOracle{}).terminated
+		putLockFor(t, b, rt, genLeaseBody(t, heldByB, expired()))
+		_, err := b.Acquire(ctx, rt)
+		var refused *errLeaseRefused
+		if !errors.As(err, &refused) || !strings.Contains(refused.reason, hafresh.ReasonOtherExpired) {
+			t.Fatalf("an expired, unproven holder: %v", err)
+		}
+		if strings.Count(logs.String(), "activator: ALERT") != 1 {
+			t.Fatalf("an expired holder's refused proof did not ALERT once:\n%s", logs)
+		}
+	})
+	t.Run("other box, terminated, live", func(t *testing.T) {
+		generationsBox(t, "fast")
+		logs := captureLog(t)
+		b, rt := haBackend(t, "shop.example.com")
+		b.OwnerTerminated = (&terminatedOracle{yes: map[string]bool{"i-b": true}}).terminated
+		putLockFor(t, b, rt, genLeaseBody(t, heldByB, live()))
+		l, err := b.Acquire(ctx, rt)
+		if err != nil {
+			t.Fatalf("a live, terminated generations holder was not taken: %v", err)
+		}
+		releaseHALease(t, l)
+		if !strings.Contains(logs.String(), "the holder i-b is terminated (EC2); taking the host over before its lease expires") || strings.Contains(logs.String(), "activator: ALERT") {
+			t.Fatalf("the live takeover's log:\n%s", logs)
+		}
+	})
+	t.Run("other box, proof cache, running, live", func(t *testing.T) {
+		generationsBox(t, "fast")
+		logs := captureLog(t)
+		b, rt := haBackend(t, "shop.example.com")
+		me := hafresh.Self{Ref: "a", IID: "i-0123456789abcdef0", Account: "111122223333", Region: "eu-west-1"}
+		lease.SetSelf(me)
+		b.Cfg.Region = me.Region
+		iid := "i-1123456789abcdef0"
+		signer := boxidtest.NewSigner(t)
+		_, raw := signer.Record(t, "b", me.Account, me.Region, iid)
+		binding, err := termfence.VerifyProofIdentity(boxid.Verifier{Account: me.Account, Certs: signer.Certs()}, raw, boxid.Expect{Box: "b", AWSRegion: me.Region, TofuInstanceID: iid}, b.Cfg.Bucket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		api := &takeoverDiagnosticEC2{state: ec2types.InstanceStateNameRunning}
+		confirmer := &termfence.Confirmer{Self: func() boxid.Cloud {
+			return boxid.Cloud{Provider: "aws", Account: me.Account, Region: me.Region, InstanceID: me.IID}
+		}, API: func(context.Context, string) (termfence.EC2, error) { return api, nil }, Logf: func(string, ...any) {}}
+		b.TerminationProofs = &lease.TerminationProofAdapter{Cache: &termfence.ProofCache{}, Confirmer: confirmer, Resolve: func(context.Context, string, string) (termfence.ProofIdentity, error) { return binding, nil }, Lifetime: func(context.Context, string, string, string) (string, error) { return haFixOf(b).lifetime, nil }}
+		owner := hafresh.OwnerFor(hafresh.Self{Ref: "b", IID: iid}, 7, true)
+		body := genLeaseBody(t, owner, live())
+		putLockFor(t, b, rt, body)
+		requireHeldQuiet(t, b, rt, body, logs, owner)
+		if api.calls != 1 {
+			t.Fatalf("EC2 asked %d times, want 1", api.calls)
+		}
+	})
+	t.Run("same box, unproven, live", func(t *testing.T) {
+		generationsBox(t, "fast")
+		logs := captureLog(t)
+		b, rt := haBackend(t, "shop.example.com") // no startup sweep: no emptiness proof
+		owner := hafresh.OwnerFor(hafresh.Self{Ref: "a", IID: "i-a"}, 7, true)
+		body := genLeaseBody(t, owner, live())
+		putLockFor(t, b, rt, body)
+		requireHeldQuiet(t, b, rt, body, logs, owner)
+	})
+	t.Run("same box, unproven, expired", func(t *testing.T) {
+		generationsBox(t, "fast")
+		logs := captureLog(t)
+		b, rt := haBackend(t, "shop.example.com")
+		putLockFor(t, b, rt, genLeaseBody(t, hafresh.OwnerFor(hafresh.Self{Ref: "a", IID: "i-a"}, 7, true), expired()))
+		_, err := b.Acquire(ctx, rt)
+		var refused *errLeaseRefused
+		if !errors.As(err, &refused) || !strings.Contains(refused.reason, hafresh.ReasonSameBoxUnsure) {
+			t.Fatalf("an expired same-box lock without the proof: %v", err)
+		}
+		if !strings.Contains(logs.String(), "activator: ALERT shop.example.com: same-box recovery refused") {
+			t.Fatalf("an expired same-box refusal did not ALERT:\n%s", logs)
+		}
+	})
+}
+
+// Under `fast`, an unexpired generations lock of this box is taken on the
+// same-box proof only when a previous agent process wrote it. A lock this
+// process holds, by a wake (acquiredHere) or by a departure adoption
+// (whose acquire never marks acquiredHere), is held until its expiry, with
+// no alarm.
+func TestFastSameBoxLiveLockOnlyFromAPreviousProcess(t *testing.T) {
+	ctx := context.Background()
+	mine := hafresh.OwnerFor(hafresh.Self{Ref: "a", IID: "i-a"}, 7, true)
+	for _, c := range []struct {
+		name  string
+		mark  func(b *ExecBackend, host string)
+		taken bool
+	}{
+		{"written by a previous process", func(*ExecBackend, string) {}, true},
+		{"acquired by this process", func(b *ExecBackend, host string) { markAcquiredHere(b, host) }, false},
+		{"held by this process's adoption", func(b *ExecBackend, host string) { b.sameBox.markAdoptionHeld(host) }, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			generationsBox(t, "fast")
+			logs := captureLog(t)
+			b, rt := haBackend(t, "shop.example.com")
+			sameBoxReady(b)
+			c.mark(b, rt.Host)
+			body := genLeaseBody(t, mine, time.Now().Add(10*time.Minute))
+			putLockFor(t, b, rt, body)
+			l, err := b.Acquire(ctx, rt)
+			if c.taken {
+				if err != nil {
+					t.Fatalf("a previous process's live lock was not taken on the proof: %v", err)
+				}
+				releaseHALease(t, l)
+				if !strings.Contains(logs.String(), "same-box recovery before the lease expires") {
+					t.Fatalf("the live same-box take's log:\n%s", logs)
+				}
+				return
+			}
+			var held *errLeaseHeld
+			if !errors.As(err, &held) || held.holder != mine {
+				t.Fatalf("this process's own live lock: %v, want held by %s", err, mine)
+			}
+			if strings.Contains(logs.String(), "activator: ALERT") || lockWrites(t, b, rt) != 0 || !bytes.Equal(lockBodyOf(b, rt), body) {
+				t.Fatalf("the held wake alarmed or wrote:\n%s", logs)
+			}
+		})
+	}
 }

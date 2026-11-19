@@ -48,22 +48,26 @@ func (r *Replicator) snapshotWithin(ctx context.Context) (*ltx.FileInfo, error) 
 
 // releaseWithMarker is the one HA release. lease never deletes an HA lock:
 // it rewrites it as a release marker, MarkerBody(cur.Generation, m), If-Match
-// cur's ETag. The caller has stopped the renewer and passes the lease it
-// returned.
+// cur's ETag. The caller has stopped the renewer rn and passes the lease it
+// returned. The marker's format is the held lock's, whatever m says: a
+// generations marker (m.Gen, carlos_release_g, owner ;gen=1) when the take
+// wrote carlos_generation (rn.genName), an ordinary one otherwise.
 //
 //   - written: nil;
 //   - 412: nil (the lock changed since cur; someone else holds it now);
 //   - anything else: the obligation is persisted (owe) and returned as
 //     *ObligationError.
-func releaseWithMarker(ctx context.Context, leaser *lss3.Leaser, region string, cur *litestream.Lease, m hafresh.Marker) error {
+func releaseWithMarker(ctx context.Context, rn *renewer, region string, cur *litestream.Lease, m hafresh.Marker) error {
 	if cur == nil || cur.ETag == "" {
 		return errors.New("lease: no lease to release")
 	}
+	leaser := rn.leaser
+	m.Gen = rn.genName != ""
 	if m.V == 0 {
 		m.V = 1
 	}
 	if m.At.IsZero() {
-		m.At = time.Now().UTC()
+		m.At = boxNow().UTC()
 	}
 	body, err := hafresh.MarkerBody(cur.Generation, m)
 	if err != nil {
@@ -123,7 +127,7 @@ func conditionFailed(err error) bool {
 // settled says the handle never replicated (hafresh.Marker.Settled).
 func uncleanMarker(base hafresh.Marker, txid uint64, settled bool) hafresh.Marker {
 	m := base
-	m.V, m.TXID, m.FilesGen, m.Clean, m.Settled, m.Finalized, m.At = 1, txid, "", false, settled, false, time.Now().UTC()
+	m.V, m.TXID, m.FilesGen, m.Clean, m.Settled, m.Finalized, m.MinTXID, m.At = 1, txid, "", false, settled, false, 0, boxNow().UTC()
 	return m
 }
 
@@ -179,7 +183,10 @@ func (h *Held) ReleaseMarker(ctx context.Context, m hafresh.Marker) error {
 	m = withBase(h.base, m)
 	m.Clean, m.Finalized = false, false
 	m.Settled = !h.wroteReplica()
-	return releaseWithMarker(ctx, h.leaser, h.region, lease, m)
+	if b := h.preSwitchBound(); b > m.MinTXID {
+		m.MinTXID = b
+	}
+	return releaseWithMarker(ctx, h.rn, h.region, lease, m)
 }
 
 // HA reports whether the replicator holds an HA lease.
@@ -337,7 +344,7 @@ func (r *Replicator) ReleaseMarker(ctx context.Context, m hafresh.Marker) error 
 	if err != nil {
 		m.Clean, m.Finalized = false, false
 	}
-	return releaseWithMarker(ctx, r.leaser, r.region, r.rn.stop(), m)
+	return releaseWithMarker(ctx, r.rn, r.region, r.rn.stop(), m)
 }
 
 // closeHA is Close for an HA replicator: the shared finalization (as
@@ -357,7 +364,7 @@ func (r *Replicator) closeHA(ctx context.Context) error {
 	lease := r.rn.stop()
 	relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return errors.Join(r.storeCloseErr(), releaseWithMarker(relCtx, r.leaser, r.region, lease, uncleanMarker(r.base, txid, false)))
+	return errors.Join(r.storeCloseErr(), releaseWithMarker(relCtx, r.rn, r.region, lease, uncleanMarker(r.base, txid, false)))
 }
 
 func (r *Replicator) storeCloseErr() error {

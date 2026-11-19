@@ -13,6 +13,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/lease"
+	"github.com/carlosframework/platform/internal/replicagen"
 	"github.com/superfly/ltx"
 )
 
@@ -110,18 +111,20 @@ func component(s string) bool {
 	return s != "" && s != "." && s != ".." && !strings.ContainsAny(s, "/\\\x00")
 }
 
-func generation(s string) bool { return component(s) && s != hostclaim.RootGeneration }
+func generation(s string) bool { return replicagen.ValidClaim(s) }
 
 func versionID(s string) bool { return strings.TrimSpace(s) != "" && s != "null" }
 
-// prefix is a generation's prefix under location. Twins of the rule:
-// hostbox.GenerationPrefix and moves.ReplicaSource (whose keep is
-// coordinates' level-file test); the three change together.
+// prefix is a generation's prefix under location, which is
+// slash-terminated (requestLocation's form). The rule is replicagen.Prefix,
+// shared with hostbox.GenerationPrefix and moves.ReplicaSource (whose keep
+// is coordinates' level-file test).
 func prefix(location, gen string) string {
-	if gen == hostclaim.RootGeneration {
-		return location
+	name := replicagen.Root
+	if gen != hostclaim.RootGeneration {
+		name = replicagen.ClaimName(gen)
 	}
-	return location + "g-" + gen + "/"
+	return replicagen.Prefix(strings.TrimSuffix(location, "/"), name)
 }
 
 func coordinates(key, base string) (File, bool) {

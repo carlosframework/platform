@@ -3,7 +3,6 @@ package lease
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -30,9 +29,9 @@ var errLockPresent = errors.New("lease: a lock is present")
 // Any other error is the acquire's.
 func createLease(ctx context.Context, client *awss3.Client, l *lss3.Leaser) (*litestream.Lease, error) {
 	lease := &litestream.Lease{Generation: 1, ExpiresAt: time.Now().Add(l.TTL), Owner: l.Owner}
-	data, err := json.Marshal(lease)
+	data, err := marshalLock(lease, "", 0) // the legacy acquire: never a generations lock
 	if err != nil {
-		return nil, fmt.Errorf("marshal lock file: %w", err)
+		return nil, err
 	}
 	key := lss3.DefaultLeasePath
 	if l.Path != "" {
@@ -60,12 +59,16 @@ func createLease(ctx context.Context, client *awss3.Client, l *lss3.Leaser) (*li
 // renewLease is litestream's RenewLease with the expiry given rather than
 // stamped at the moment of the write: the same JSON, owner, generation and
 // If-Match on cur's ETag, and a lost condition is litestream.ErrLeaseNotHeld
-// as there. The renewer passes its last liveness sample plus the TTL, so a
+// as there. genName is the held lock's carlos_generation (the take's,
+// renewer.genName), written again so a renewal never drops it; "" writes
+// litestream's own body. minTXID is its carlos_min_txid (renewer.minTXID:
+// the take's bound until its switch, then 0), left out when 0. clock, when
+// not nil, records the response's Date. The renewer passes its last liveness sample plus the TTL, so a
 // pause anywhere between that sample and the PUT (or in an SDK retry, which
 // resends this same body) cannot carry a post-resume expiry to S3. G2 drill
 // 2 is the case: an overdue renewal resumed by SIGCONT must not move the
 // lock's expiry past the moment the holder stopped running.
-func renewLease(ctx context.Context, client lss3.S3API, l *lss3.Leaser, cur *litestream.Lease, expires time.Time) (*litestream.Lease, error) {
+func renewLease(ctx context.Context, client lss3.S3API, l *lss3.Leaser, cur *litestream.Lease, genName string, minTXID uint64, expires time.Time, clock *storeClock) (*litestream.Lease, error) {
 	if cur == nil {
 		return nil, lss3.ErrLeaseRequired
 	}
@@ -73,9 +76,9 @@ func renewLease(ctx context.Context, client lss3.S3API, l *lss3.Leaser, cur *lit
 		return nil, lss3.ErrLeaseETagRequired
 	}
 	next := &litestream.Lease{Generation: cur.Generation, ExpiresAt: expires, Owner: l.Owner}
-	data, err := json.Marshal(next)
+	data, err := marshalLock(next, genName, minTXID)
 	if err != nil {
-		return nil, fmt.Errorf("marshal lock file: %w", err)
+		return nil, err
 	}
 	key := lss3.DefaultLeasePath
 	if l.Path != "" {
@@ -96,6 +99,9 @@ func renewLease(ctx context.Context, client lss3.S3API, l *lss3.Leaser, cur *lit
 	}
 	if out.ETag != nil {
 		next.ETag = *out.ETag
+	}
+	if clock != nil {
+		clock.observeMetadata(out.ResultMetadata)
 	}
 	return next, nil
 }

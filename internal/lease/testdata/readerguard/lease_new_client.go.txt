@@ -1,0 +1,9 @@
+package lease
+
+import lss3 "github.com/benbjohnson/litestream/s3"
+
+func restoreClient(bucket, prefix string) *lss3.ReplicaClient {
+	c := lss3.NewReplicaClient()
+	c.Bucket, c.Path = bucket, prefix
+	return c
+}

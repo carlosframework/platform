@@ -1,0 +1,13 @@
+package dbreads
+
+import (
+	"github.com/benbjohnson/litestream"
+	lss3 "github.com/benbjohnson/litestream/s3"
+)
+
+func reader(loc string) (litestream.ReplicaClient, error) {
+	if c, err := litestream.NewReplicaClientFromURL("s3://data/" + loc); err == nil {
+		return c, nil
+	}
+	return lss3.NewReplicaClientFromURL("s3", "data", "/"+loc, nil, nil)
+}

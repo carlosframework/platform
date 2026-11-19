@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -13,12 +14,15 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/hafresh"
+	"github.com/carlosframework/platform/internal/hostenv"
 	"github.com/carlosframework/platform/internal/hostfiles"
 	"github.com/carlosframework/platform/internal/instancefs"
 	"github.com/carlosframework/platform/internal/layout/pubclass"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/replicagen"
 )
 
 // Region HA P1a, the wake (spec §5, §7.3): a host born HA (its record's ha,
@@ -72,10 +76,51 @@ func (l *execLease) SetMonitorInterval(d time.Duration) { l.held.SetMonitorInter
 
 // The lease calls behind seams, so the classification is testable against
 // the lock fixture with a short-circuit where a test needs one.
+// acquireHALease is lease.AcquireHA with the acquire's switches
+// (lease.AcquireOptions): AcquireHAForDuty with no refusal callback.
 var (
 	acquireLegacyLease = lease.Acquire
-	acquireHALease     = lease.AcquireHA
+	acquireHALease     = func(ctx context.Context, bucket, prefix, region string, base hafresh.Marker, p hafresh.Proofs, opts lease.AcquireOptions) (*lease.Held, error) {
+		return lease.AcquireHAForDuty(ctx, bucket, prefix, region, base, p, nil, opts)
+	}
 )
+
+// generationsSwitchEnv is the box's storage-generations switch (region HA
+// storage generations §9): "on" takes every HA wake in generations mode
+// (the acquire table unchanged); "fast" is on plus slice 4's table change.
+// Unset, "0" or any other value is off. Set per group by the release
+// manager, never by default.
+const generationsSwitchEnv = "CARLOS_HA_GENERATIONS"
+
+// haGetenv is the environment the switch is read from, once per wake.
+var haGetenv = os.Getenv
+
+// generationsSwitch parses the switch: on for "on" and "fast", fast for
+// "fast" alone, and both false for anything else.
+func generationsSwitch(getenv func(string) string) (on, fast bool) {
+	switch getenv(generationsSwitchEnv) {
+	case "on":
+		return true, false
+	case "fast":
+		return true, true
+	}
+	return false, false
+}
+
+// generationsEligible is Option A (8a3d302 for Paul, 2026-11-19): only a
+// member of a region's group (host.env's CARLOS_BOX_REFERENCE=group, which
+// only a group member's boot writes) whose switch is on or fast takes a
+// storage-generations lock. A fixed box, or a member with the switch off,
+// refuses every one (hafresh.ReasonGenerationsIneligible), so the wake
+// fails there and a member serves the host. The group's generations_floor
+// lives only in the roll engine's group config, so it is not part of the
+// test here; the runbook requires it before the switch. Read once per wake
+// from getenv, never polled. fast is the switch's fast on an eligible box.
+func generationsEligible(getenv func(string) string) (eligible, fast bool) {
+	on, f := generationsSwitch(getenv)
+	member := strings.TrimSpace(getenv(hostenv.BoxReference)) == hostenv.GroupReference
+	return on && member, f && on && member
+}
 
 // haLegacyRoute reports a route that is legacy before any record lookup
 // (r3.4): an unstamped sidecar, a route the provision pass did not mint,
@@ -177,11 +222,15 @@ func refusedUncontained(err error) error {
 
 // haWake is what Acquire classified for a host, for the Restore after it
 // (and the spawns under that lease): whether it took the HA path, the view
-// it classified before its take, and the host's lifetime entry.
+// it classified before its take, the host's lifetime entry, and the HA
+// lease it holds (nil off the HA path), whose lock is in storage
+// generations mode when its GenName is set: the Restore runs the take on
+// it (restoreHAGenerations).
 type haWake struct {
 	ha    bool
 	view  hafresh.View
 	entry provision.LifetimeEntry
+	held  *lease.Held
 }
 
 // haWakes holds each host's last Acquire classification, and the
@@ -406,34 +455,54 @@ func (b *ExecBackend) acquireClassified(ctx context.Context, rt registry.Route) 
 		}
 	}
 
+	// The Live proofs are what the `fast` rows ask about an unexpired
+	// generations lock: the same proofs without the refusal alarms, which
+	// stay for expired locks only (a live holder is held, as without fast).
 	proofs := hafresh.Proofs{
-		LocalEligible:   func() bool { return b.poolEligible(rt) },
-		SameBoxEmpty:    b.sameBoxEmpty(ctx, rt),
-		OwnerTerminated: b.ownerTerminated(ctx, rt),
-		ObserveRefusal:  b.observeHARefusal(ctx, rt),
+		LocalEligible:       func() bool { return b.poolEligible(rt) },
+		SameBoxEmpty:        b.sameBoxEmpty(ctx, rt),
+		OwnerTerminated:     b.ownerTerminated(ctx, rt),
+		LiveSameBoxEmpty:    b.sameBoxEmptyLive(rt),
+		LiveOwnerTerminated: b.ownerTerminatedLive(ctx, rt),
+		ObserveRefusal:      b.observeHARefusal(ctx, rt),
 	}
 	if b.TerminationProofs != nil {
 		adapter := *b.TerminationProofs
 		adapter.Observe = func(iid string, gone bool, err error) { b.reportTakeover(ctx, rt, iid, gone, err) }
+		adapter.ObserveLive = func(iid string, gone bool, err error) { b.reportLiveTakeover(rt, iid, gone, err) }
 		if b.OwnerTerminated != nil {
-			proofs.OwnerTerminated = func(iid string) (bool, error) { return b.OwnerTerminated(ctx, iid) }
+			plain := func(iid string) (bool, error) { return b.OwnerTerminated(ctx, iid) }
+			proofs.OwnerTerminated, proofs.LiveOwnerTerminated = plain, plain
 		}
 		ctx = lease.WithTerminationProof(ctx, &adapter)
 	}
+	// The switch and the box's group membership, read once for this wake
+	// (generationsEligible, Option A). Eligible, the take writes a
+	// generations lock over any lock, and the Restore takes a generation
+	// on it. Not eligible (a fixed box, or the switch off), the acquire
+	// table refuses every generations lock and the take writes none. fast
+	// (slice 4) lets the table take a generations lock without the marker
+	// wait or the owner's expiry, on the same proofs
+	// (hafresh.DecideAcquire); any other lock is decided as without it.
+	eligible, fast := generationsEligible(haGetenv)
+	proofs.GenerationsEligible = eligible
+	proofs.GenerationsFast = fast
+	opts := lease.AcquireOptions{GenerationsOn: eligible}
 	var held *lease.Held
 	if duty, ok := ctx.Value(dutyContextKey{}).(dutyRestriction); ok {
-		held, err = lease.AcquireHAForDuty(ctx, b.Cfg.Bucket, prefix, b.Cfg.Region, hafresh.Marker{Lifetime: entry.ID}, proofs, duty.allow)
+		held, err = lease.AcquireHAForDuty(ctx, b.Cfg.Bucket, prefix, b.Cfg.Region, hafresh.Marker{Lifetime: entry.ID}, proofs, duty.allow, opts)
 	} else {
-		held, err = acquireHALease(ctx, b.Cfg.Bucket, prefix, b.Cfg.Region, hafresh.Marker{Lifetime: entry.ID}, proofs)
+		held, err = acquireHALease(ctx, b.Cfg.Bucket, prefix, b.Cfg.Region, hafresh.Marker{Lifetime: entry.ID}, proofs, opts)
 	}
 	if err != nil {
 		return nil, leaseError(err)
 	}
-	b.haWakes.set(host, haWake{ha: true, view: held.View(), entry: entry})
+	b.haWakes.set(host, haWake{ha: true, view: held.View(), entry: entry, held: held})
 	if note, ok := ctx.Value(dutyAcquiredKey{}).(func(context.Context, registry.Route, hafresh.Marker)); ok {
 		note(ctx, rt, hafresh.Marker{Lifetime: entry.ID})
 	}
-	return &execLease{held: held, defaultDB: b.pathsFor(rt).dbPath}, nil
+	return &execLease{held: held, defaultDB: b.pathsFor(rt).dbPath,
+		replicating: func(rep *lease.Replicator) { b.startRetirement(host, held, rep) }}, nil
 }
 
 // haAcquired reports whether host's last Acquire took the HA path, and
@@ -499,28 +568,53 @@ func (b *ExecBackend) haRestore(ctx context.Context, rt registry.Route) (haWake,
 	return haWake{}, false, nil
 }
 
-// restoreHA is an HA host's restore, in place of restorePlain (and never
-// the staging fallback). first, an absent lock, is a first wake: the
-// prefix was proven empty by the acquire, so the local copy is set aside
-// and the wake is fresh, with an empty tree. Otherwise the local copy is
-// kept only on proof (hafresh.DecideKeep over v, the view the acquire
-// classified); anything else sets it aside and restores the database and
-// the files into a clean tree. A local state that cannot be read restores.
-// Every error fails the wake, and fresh is false on every error path.
-func (b *ExecBackend) restoreHA(ctx context.Context, rt registry.Route, v hafresh.View, first bool) (fresh bool, err error) {
-	host := rt.Host
+// restoreHAWake is an HA host's restore for the wake w recorded: the
+// generation take when its lock is in storage generations mode
+// (restoreHAGenerations), and otherwise restoreHA.
+func (b *ExecBackend) restoreHAWake(ctx context.Context, rt registry.Route, w haWake) (bool, error) {
+	if w.held != nil && w.held.GenName() != "" {
+		return b.restoreHAGenerations(ctx, rt, w)
+	}
+	return b.restoreHA(ctx, rt, w.view, w.view.Absent)
+}
+
+// haRestorePrelude is what every HA restore does first: the containment
+// admission, an earlier seed whose processes were not proven gone
+// answered (as restorePlain does), and a database a foreign seed left
+// purged: neither is a copy this box released.
+func (b *ExecBackend) haRestorePrelude(ctx context.Context, rt registry.Route) error {
 	if err := b.haContained(rt); err != nil {
-		return false, refusedUncontained(err)
+		return refusedUncontained(err)
 	}
 	p := b.pathsFor(rt)
-	// An earlier seed whose processes were not proven gone is answered
-	// first, as restorePlain does, and a database a foreign seed left is
-	// purged: neither is a copy this box released.
 	if err := b.settleSeedObligation(ctx, rt, p.dbPath); err != nil {
+		return err
+	}
+	return reconcileSeedMarker(rt, p.dbPath)
+}
+
+// restoreHA is an HA host's restore when its lock is not in storage
+// generations mode, in place of restorePlain (and never the staging
+// fallback). first, an absent lock, is a first wake: the prefix was
+// proven empty by the acquire, so the local copy is set aside and the
+// wake is fresh, with an empty tree. Otherwise head.json is read once: a
+// host that has one is only ever taken in generations mode, so its wake
+// is refused (lock_not_generations, paged); with none, the local copy is
+// kept only on proof (hafresh.DecideKeep over v, the view the acquire
+// classified), and anything else sets it aside and restores the database
+// and the files into a clean tree. A local state that cannot be read
+// restores. Every error fails the wake, and fresh is false on every error
+// path.
+func (b *ExecBackend) restoreHA(ctx context.Context, rt registry.Route, v hafresh.View, first bool) (fresh bool, err error) {
+	host := rt.Host
+	if err := b.haRestorePrelude(ctx, rt); err != nil {
 		return false, err
 	}
-	if err := reconcileSeedMarker(rt, p.dbPath); err != nil {
-		return false, err
+	p := b.pathsFor(rt)
+	if !first {
+		if err := b.refuseHeadWithoutGenerations(ctx, rt); err != nil {
+			return false, err
+		}
 	}
 	if first {
 		if err := b.setAside(p, host); err != nil {
@@ -550,22 +644,16 @@ func (b *ExecBackend) restoreHA(ctx context.Context, rt registry.Route, v hafres
 	if err := b.setAside(p, host); err != nil {
 		return false, fmt.Errorf("%s: set aside the local copy: %w", host, err)
 	}
-	restored, err := restoreReplica(ctx, p.dbPath, b.Cfg.Bucket, b.Cfg.hibernatePrefix(host), b.Cfg.Region)
+	// From the root, without reading head.json again: this wake read it
+	// above (refuseHeadWithoutGenerations) and found none, and none can
+	// appear while it holds the lock. One head.json GET per wake.
+	restored, err := restoreRootReplica(ctx, p.dbPath, b.Cfg.Bucket, b.Cfg.hibernatePrefix(host), b.Cfg.Region)
 	if err != nil {
 		return false, err
 	}
 	if restored {
-		if err := lease.CheckDB(p.dbPath); err != nil {
-			// The same rule as restorePlain: a corrupt restore never serves
-			// and never boots fresh. It is quarantined (one, the newest),
-			// or removed if it cannot be, and the next wake restores again.
-			dbDir, dbName := filepath.Dir(p.dbPath), filepath.Base(p.dbPath)
-			if qerr := errors.Join(removeIfThere(dbDir, dbName+quarantineSuffix), renameIfThere(dbDir, dbName, dbName+quarantineSuffix)); qerr != nil {
-				_ = removeIfThere(dbDir, dbName)
-			}
-			_ = removeIfThere(dbDir, dbName+"-wal")
-			_ = removeIfThere(dbDir, dbName+"-shm")
-			return false, fmt.Errorf("restored replica for %s is corrupt: %w", host, err)
+		if err := checkRestoredDB(p, host); err != nil {
+			return false, err
 		}
 	}
 	if err := b.restoreFilesClean(ctx, rt); err != nil {
@@ -573,6 +661,277 @@ func (b *ExecBackend) restoreHA(ctx context.Context, rt registry.Route, v hafres
 	}
 	log.Printf("activator: %s: restored (%s)", host, reason)
 	return !restored, nil
+}
+
+// checkRestoredDB is restorePlain's rule for a restored database: a
+// corrupt restore never serves and never boots fresh. It is quarantined
+// (one, the newest), or removed if it cannot be, and the next wake
+// restores again.
+func checkRestoredDB(p instancePaths, host string) error {
+	err := lease.CheckDB(p.dbPath)
+	if err == nil {
+		return nil
+	}
+	dbDir, dbName := filepath.Dir(p.dbPath), filepath.Base(p.dbPath)
+	if qerr := errors.Join(removeIfThere(dbDir, dbName+quarantineSuffix), renameIfThere(dbDir, dbName, dbName+quarantineSuffix)); qerr != nil {
+		_ = removeIfThere(dbDir, dbName)
+	}
+	_ = removeIfThere(dbDir, dbName+"-wal")
+	_ = removeIfThere(dbDir, dbName+"-shm")
+	return fmt.Errorf("restored replica for %s is corrupt: %w", host, err)
+}
+
+// newTakeStore is the hibernate bucket by exact object version, for a
+// generation take's listing and copies (lease.NewVersionedS3): a seam so
+// a test can count or fail them.
+var newTakeStore = func(ctx context.Context, bucket, region string) (lease.VersionedStore, error) {
+	return lease.NewVersionedS3(ctx, map[string]string{bucket: region})
+}
+
+// errFilesFenced is a files fence whose conditional write lost (spec §7):
+// the manifest changed since this wake read it (a predecessor's late
+// commit). The wake fails as on a moved head.json, and retries once.
+var errFilesFenced = errors.New("the files manifest changed under the generation take's fence")
+
+// takeRaced reports a wake that failed because its generation take lost a
+// conditional write, head.json's switch (lease.ErrHeadMoved) or the files
+// fence (errFilesFenced): doWake retries it once (retryTake).
+func takeRaced(err error) bool {
+	return errors.Is(err, lease.ErrHeadMoved) || errors.Is(err, errFilesFenced)
+}
+
+// lockNotGenerations is the refusal of a wake whose lock is not in
+// storage generations mode over a host that has head.json.
+const lockNotGenerations = "lock_not_generations"
+
+// refuseHeadWithoutGenerations is a non-generations wake's one added
+// request (spec §9): head.json, read once through the files store (the
+// hibernate bucket). None: nil, and today's wake goes on unchanged. One:
+// the host is only ever taken in generations mode, so the wake is refused
+// and paged. A read that fails fails the wake.
+func (b *ExecBackend) refuseHeadWithoutGenerations(ctx context.Context, rt registry.Route) error {
+	if b.FilesStore == nil {
+		return errors.New("no files store configured: head.json cannot be read")
+	}
+	_, _, found, err := lease.ReadHead(ctx, b.FilesStore, b.Cfg.hibernatePrefix(rt.Host))
+	if err != nil {
+		return fmt.Errorf("%s: %w", rt.Host, err)
+	}
+	if found {
+		return b.refuseGeneration(rt.Host, lockNotGenerations, errors.New("head.json exists and the lock is not a storage generations lock"))
+	}
+	return nil
+}
+
+// refuseGeneration fails a wake whose generation take is refused (a
+// *lease.StartRefusal's reason, or lockNotGenerations): it is logged as
+// ha_generation_refused, paged (pageGenerationRefusal), and answered as a
+// refused lease, since the condition outlives the request.
+func (b *ExecBackend) refuseGeneration(host, reason string, cause error) error {
+	log.Printf("ha_generation_refused host=%s reason=%s: %v", host, reason, cause)
+	b.pageGenerationRefusal(host, reason)
+	return &errLeaseRefused{reason: "ha_generation_refused reason=" + reason}
+}
+
+// restoreHAGenerations is the restore of an HA wake whose lock is in
+// storage generations mode (spec §4, §7), all of it before the spawn:
+//
+//  1. The take (lease.Held.StartGeneration): a first wake creates head.json
+//     for an empty g-N; any other copies the predecessor's start into g-N.
+//     A *lease.StartRefusal refuses the wake and pages.
+//  2. The keep rule: the local copy is kept only when hafresh.DecideKeep
+//     keeps it and the take started exactly at the marker's TXID; the take
+//     runs either way. Otherwise the copy is set aside and g-N restored
+//     (lease.RestoreTake, checked as restorePlain checks), and the files
+//     restored into a clean tree.
+//  3. The files fence (hostfiles.FenceManifest) with this lock's
+//     generation: the publisher continues from its write. A first wake
+//     fences an empty manifest.
+//  4. The switch of head.json to g-N.
+//
+// A lost condition at 3 or 4 fails the wake (takeRaced); the lease goes
+// back settled, since nothing replicated, and doWake retries once.
+func (b *ExecBackend) restoreHAGenerations(ctx context.Context, rt registry.Route, w haWake) (fresh bool, err error) {
+	host := rt.Host
+	if err := b.haRestorePrelude(ctx, rt); err != nil {
+		return false, err
+	}
+	if b.FilesStore == nil {
+		return false, errors.New("no files store configured")
+	}
+	p := b.pathsFor(rt)
+	v := w.view
+	first := v.Absent
+	lifetime, err := b.haLifetime(ctx, rt)
+	if err != nil {
+		return false, err
+	}
+	opt := lease.TakeOptions{First: first, Self: b.self(), Lifetime: lifetime}
+	// A clean marker's TXID, the bound a failed take before this one
+	// carried forward (min_txid), or the bound a take that died before its
+	// switch left in its held lock (carlos_min_txid); the lease raises it
+	// to the same.
+	opt.CleanTXID = v.TakeBound()
+	var vs lease.VersionedStore
+	if !first {
+		if vs, err = newTakeStore(ctx, b.Cfg.Bucket, b.Cfg.Region); err != nil {
+			return false, fmt.Errorf("%s: take a generation: %w", host, err)
+		}
+	}
+	take, err := w.held.StartGeneration(ctx, b.FilesStore, vs, opt)
+	if err != nil {
+		var sr *lease.StartRefusal
+		if errors.As(err, &sr) {
+			return false, b.refuseGeneration(host, sr.Reason, err)
+		}
+		return false, fmt.Errorf("%s: take a generation: %w", host, err)
+	}
+
+	var base hostfiles.Baseline
+	keep, restored, reason := false, false, hafresh.KeepNoMarker
+	switch {
+	case first:
+		if err := b.setAside(p, host); err != nil {
+			return false, fmt.Errorf("%s: set aside the local copy: %w", host, err)
+		}
+		// The acquire proved the prefix empty, so there is no manifest.
+	default:
+		now, rerr := readLocalNow(p, host)
+		reason = "local-unreadable"
+		if rerr == nil {
+			keep, reason = hafresh.DecideKeep(v, b.self(), lifetime, now)
+		} else {
+			log.Printf("activator: %s: %v", host, rerr)
+		}
+		// The local copy is the marker holder's: it may stand for the
+		// replica only when the take copied from the generation that
+		// holder wrote, g-<its lock generation> (or the root layout, with
+		// no head.json). An operator's point (carlos ops ha-generations)
+		// can name another generation that reached the same TXID with
+		// different contents (Task 14 R1).
+		if read := take.HeadGeneration(); keep && read != replicagen.Root && read != replicagen.Name(v.Lock.Generation) {
+			keep, reason = false, fmt.Sprintf("head %s, marker holder's %s", read, replicagen.Name(v.Lock.Generation))
+		}
+		if keep && take.StartTXID != v.Lock.Release.TXID {
+			keep, reason = false, fmt.Sprintf("take-txid %d, marker %d", take.StartTXID, v.Lock.Release.TXID)
+		}
+		if keep {
+			if base, err = b.keptBaseline(ctx, rt, v.Lock.Release.FilesGen); err != nil {
+				return false, fmt.Errorf("%s: files: %w", host, err)
+			}
+			break
+		}
+		if err := b.setAside(p, host); err != nil {
+			return false, fmt.Errorf("%s: set aside the local copy: %w", host, err)
+		}
+		if restored, err = lease.RestoreTake(ctx, p.dbPath, take); err != nil {
+			return false, fmt.Errorf("%s: restore %s: %w", host, take.Generation, err)
+		}
+		if restored {
+			if err := checkRestoredDB(p, host); err != nil {
+				return false, err
+			}
+		}
+		if err := b.restoreFilesCleanRead(ctx, rt, func(read hostfiles.Baseline) { base = read }); err != nil {
+			return false, fmt.Errorf("%s: restore files: %w", host, err)
+		}
+	}
+	fenced, err := hostfiles.FenceManifest(ctx, b.FilesStore, b.filesPrefix(host), base, w.held.LockGeneration())
+	if errors.Is(err, release.ErrCASConflict) {
+		return false, fmt.Errorf("%s: %w: %w", host, errFilesFenced, err)
+	}
+	if err != nil {
+		return false, fmt.Errorf("%s: files fence: %w", host, err)
+	}
+	if err := take.Switch(ctx); err != nil {
+		return false, fmt.Errorf("%s: switch head.json to %s: %w", host, take.Generation, err)
+	}
+	b.stageWakeFiles(rt, fenced)
+	switch {
+	case first:
+		log.Printf("activator: %s: restored (%s): first wake, the prefix proven empty, booting fresh in %s", host, hafresh.KeepNoMarker, take.Generation)
+		return true, nil
+	case keep:
+		log.Printf("activator: %s: kept local, replicating to %s from TXID %d", host, take.Generation, take.StartTXID)
+		return false, nil
+	}
+	log.Printf("activator: %s: restored (%s) from %s into %s at TXID %d", host, reason, take.Predecessor, take.Generation, take.StartTXID)
+	return !restored, nil
+}
+
+// retireTimeout bounds one retirement pass (spec §8): it runs in the
+// background, so a slow bucket costs storage for a while, never a wake.
+const retireTimeout = 2 * time.Minute
+
+// startRetirement runs one retirement pass (lease.Held.Retire, spec §8)
+// for the take on held, in the background, once its replicator is
+// running: the generations its switch dropped from head.json's history,
+// abandoned g-* prefixes over a day old, and the root layout's LTX files
+// once @root has left history. A held that is not a storage generations
+// lock does nothing. The pass checks the lease through rep (Replicate
+// spent held) before each generation, has its own two-minute bound, and
+// a failure is logged as ha_generation_retire_failed and never fails the
+// wake: the next take retries what is left.
+func (b *ExecBackend) startRetirement(host string, held *lease.Held, rep *lease.Replicator) {
+	if held == nil || rep == nil || held.GenName() == "" {
+		return
+	}
+	b.retiring.Add(1)
+	go func() {
+		defer b.retiring.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), retireTimeout)
+		defer cancel()
+		stats, err := b.retire(ctx, held, rep)
+		if errors.Is(err, lease.ErrNoStoreTime) {
+			// The switch's store gave no Date: retirement has no store
+			// time to judge by, and never takes the box's instead.
+			log.Printf("ha_generation_retire_failed host=%s reason=no_store_time: %v", host, err)
+			return
+		}
+		if err != nil {
+			log.Printf("ha_generation_retire_failed host=%s retired=%v objects=%d: %v", host, stats.Retired, stats.Objects, err)
+			return
+		}
+		if len(stats.Retired) > 0 || len(stats.Young) > 0 {
+			log.Printf("activator: %s: retired generations %v (%d objects); kept abandoned under a day old %v", host, stats.Retired, stats.Objects, stats.Young)
+		}
+	}()
+}
+
+// retire is startRetirement's pass over the hibernate bucket: head.json's
+// store (FilesStore) and the bucket by version (newTakeStore).
+func (b *ExecBackend) retire(ctx context.Context, held *lease.Held, rep *lease.Replicator) (lease.RetireStats, error) {
+	if b.FilesStore == nil {
+		return lease.RetireStats{}, errors.New("no files store configured")
+	}
+	vs, err := newTakeStore(ctx, b.Cfg.Bucket, b.Cfg.Region)
+	if err != nil {
+		return lease.RetireStats{}, err
+	}
+	return held.Retire(ctx, b.FilesStore, vs, rep.Err)
+}
+
+// keptBaseline is the manifest a kept generations wake fences: the one
+// its release kept beside the local record when that is the revision the
+// marker names (gen; no request), else the manifest as it is now (one
+// GET), as the entry's open would read it for a kept wake.
+func (b *ExecBackend) keptBaseline(ctx context.Context, rt registry.Route, gen string) (hostfiles.Baseline, error) {
+	prefix := b.filesPrefix(rt.Host)
+	base, err := readFilesBaseline(b.pathsFor(rt))
+	if err == nil {
+		// Compared, never continued: the wake's own publisher opens on
+		// the fence's result (stageKeptFiles), so no publisher is opened
+		// here (the publication guard's raw-secret rule).
+		var have string
+		if have, err = hostfiles.BaselineGen(prefix, base); err == nil {
+			if have == gen {
+				return base, nil
+			}
+			err = fmt.Errorf("revision %s, the marker names %s", have, gen)
+		}
+	}
+	log.Printf("activator: %s: files: the kept manifest is not the marker's (%v); reading it again", rt.Host, err)
+	return hostfiles.ReadBaseline(ctx, b.FilesStore, prefix)
 }
 
 // haLifetime is the host's lifetime ID for the keep decision: the one its
@@ -730,6 +1089,16 @@ func sealedShadow(host string) hostfiles.Shadowed {
 // live: the first sealed commit tombstoned it (DropRawSecrets), so a key
 // deleted since is never resurrected.
 func (b *ExecBackend) restoreFilesClean(ctx context.Context, rt registry.Route) error {
+	// The manifest just read is the one this wake's publisher continues.
+	return b.restoreFilesCleanRead(ctx, rt, func(base hostfiles.Baseline) { b.stageWakeFiles(rt, base) })
+}
+
+// restoreFilesCleanRead is restoreFilesClean that hands the manifest it
+// read (Found false for none) to read, once it is read and before any of
+// it is restored, in place of staging the wake's publisher on it: a
+// generations wake fences it first, and its publisher continues from the
+// fence's write.
+func (b *ExecBackend) restoreFilesCleanRead(ctx context.Context, rt registry.Route, read func(hostfiles.Baseline)) error {
 	host := rt.Host
 	if b.FilesStore == nil {
 		return errors.New("no files store configured")
@@ -756,8 +1125,7 @@ func (b *ExecBackend) restoreFilesClean(ctx context.Context, rt registry.Route) 
 	if err != nil {
 		return err
 	}
-	// The manifest just read is the one this wake's publisher continues.
-	b.stageWakeFiles(rt, base)
+	read(base)
 	if len(st.Skipped) > 0 {
 		log.Printf("activator: %s: %d file(s) the manifest holds as unpublished were not restored: %s", host, len(st.Skipped), strings.Join(st.Skipped, ", "))
 	}

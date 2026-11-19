@@ -34,6 +34,7 @@ type Doer func(ctx context.Context, tail string, header http.Header) (*http.Resp
 // litestream.ReplicaClientV3, or Restore would take the v0.3 path.
 type Client struct {
 	handles dbHandleState
+	gen     genBinding
 	do      Doer
 	logger  *slog.Logger
 }
@@ -42,6 +43,15 @@ type Client struct {
 func NewClient(do Doer) *Client {
 	return &Client{do: do, logger: slog.Default()}
 }
+
+// ErrGenerationGone: the generation a read is bound to was retired under
+// it (spec 2026-11-12 §8). The restore restarts once, unbound.
+var ErrGenerationGone = errors.New("dbdoor: the replica generation this read is bound to is gone")
+
+// ErrGenerationChanged: a listing named a generation other than the one
+// the read is bound to. A bound read never mixes generations, so this is
+// refused rather than followed.
+var ErrGenerationChanged = errors.New("dbdoor: the replica's listing named another generation")
 
 // errReadOnly is not a guard that can be switched off: these three methods
 // have no other body. The two-replicators hazard internal/caps and
@@ -62,6 +72,9 @@ type DoorError struct {
 	// forward spec §5.5): the instance is readable through the forwarded
 	// read in Forward.Region. nil for every other refusal.
 	Forward *Forward
+	// generation is the 409's generation to bind (GenerationBody); the
+	// client follows it once, on an unbound listing.
+	generation string
 }
 
 func (e *DoorError) Error() string {
@@ -98,19 +111,38 @@ func (c *Client) LTXFiles(ctx context.Context, level int, seek ltx.TXID, _ bool)
 }
 
 func (c *Client) listFiles(ctx context.Context, level int) ([]LTXFile, error) {
-	res, err := c.do(ctx, ListTail(level), http.Header{})
-	if err != nil {
-		return nil, err
+	for followed := false; ; followed = true {
+		gen, query := c.gen.listQuery()
+		res, err := c.do(ctx, ListTail(level)+query, http.Header{})
+		if err != nil {
+			return nil, err
+		}
+		if res.StatusCode != http.StatusOK {
+			err := c.refusal(res)
+			res.Body.Close()
+			// An unbound listing of a host with head.json is refused with
+			// the generation to bind (GenerationBody): bind it and list
+			// again, once.
+			var door *DoorError
+			if !followed && gen == "" && errors.As(err, &door) && door.Status == http.StatusConflict && door.generation != "" {
+				if err := c.gen.bind(door.generation); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			return nil, err
+		}
+		var list ListResponse
+		err = json.NewDecoder(io.LimitReader(res.Body, 16<<20)).Decode(&list)
+		res.Body.Close()
+		if err != nil {
+			return nil, fmt.Errorf("dbdoor: unreadable listing for level %d: %w", level, err)
+		}
+		if err := c.gen.named(gen, list.Generation); err != nil {
+			return nil, err
+		}
+		return c.rememberFiles(level, list)
 	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return nil, doorError(res)
-	}
-	var list ListResponse
-	if err := json.NewDecoder(io.LimitReader(res.Body, 16<<20)).Decode(&list); err != nil {
-		return nil, fmt.Errorf("dbdoor: unreadable listing for level %d: %w", level, err)
-	}
-	return c.rememberFiles(level, list)
 }
 
 func fileIterator(files []LTXFile, level int, seek ltx.TXID) ltx.FileIterator {
@@ -140,7 +172,7 @@ func (c *Client) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID lt
 		h.Set(HandleHeader, handle)
 	}
 	h.Set("Range", RangeHeader(offset, size))
-	res, err := c.do(ctx, GetTail(level, uint64(minTXID), uint64(maxTXID)), h)
+	res, err := c.do(ctx, GetTail(level, uint64(minTXID), uint64(maxTXID))+c.gen.getQuery(), h)
 	if err != nil {
 		return nil, err
 	}
@@ -156,7 +188,7 @@ func (c *Client) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID lt
 		return nil, fmt.Errorf("dbdoor: level %d %s: %w", level, Span(uint64(minTXID), uint64(maxTXID)), os.ErrNotExist)
 	default:
 		defer res.Body.Close()
-		return nil, doorError(res)
+		return nil, c.refusal(res)
 	}
 }
 
@@ -179,12 +211,16 @@ func doorError(res *http.Response) error {
 		Region     string   `json:"region"`
 		RegionName string   `json:"region_name"`
 		ForwardOps []string `json:"forward_ops"`
+		Generation string   `json:"generation"`
 	}
 	e := &DoorError{Status: res.StatusCode}
 	if json.Unmarshal(raw, &body) == nil {
 		e.Message = strings.TrimSpace(body.Error)
 		if res.StatusCode == http.StatusConflict && body.Forward == 1 && forwardRegion.MatchString(body.Region) {
 			e.Forward = &Forward{Region: body.Region, RegionName: body.RegionName, Ops: body.ForwardOps}
+		}
+		if res.StatusCode == http.StatusConflict {
+			e.generation = body.Generation
 		}
 	}
 	// Seconds only (the door never sends a date), capped so a hostile or

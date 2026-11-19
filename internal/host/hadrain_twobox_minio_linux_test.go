@@ -1053,6 +1053,8 @@ func dwSummary(lines []string) map[string]int {
 		switch {
 		case strings.HasSuffix(p, "/lock.json"):
 			kind += " lock"
+		case strings.HasSuffix(p, "/head.json"):
+			kind += " head"
 		case strings.Contains(p, "/files/"):
 			kind += " files"
 		case strings.HasPrefix(p, "control/edges/"):
@@ -1246,13 +1248,16 @@ func TestHeldHandoverTwoBoxMinio(t *testing.T) {
 	// for the host moved, the marker PUT and the successor's acquire
 	// (GET and PUT), plus at most one coalesced lock read for a
 	// redirect; the worker's marker PUT; the plain host's legacy release
-	// (a DELETE); and the restore's reads,
+	// (a DELETE); the successor's one head.json GET (storage generations
+	// spec §9: a wake whose lock is not in generations mode reads head.json
+	// once to refuse a generations host, and its root restore does not
+	// read it again); and the restore's reads,
 	// which the host's next wake would make anyway. Nothing else polls.
 	s3Sum, storeSum := dwSummary(s3Drain), dwSummary(storeDrain)
 	if storeSum["PUT edges"] != 2 || storeSum["LIST edges"] != 4 || storeSum["GET edges"] > 16 || len(storeDrain) != storeSum["PUT edges"]+storeSum["LIST edges"]+storeSum["GET edges"] {
 		t.Fatalf("deployment store calls during the drain: %v", storeDrain)
 	}
-	if s3Sum["PUT lock"] != 3 || s3Sum["GET lock"] > 3 || s3Sum["DELETE lock"] != 1 || s3Sum["PUT files"] != 0 || s3Sum["other"]+s3Sum["GET other"]+s3Sum["PUT other"]+s3Sum["LIST other"] != 0 {
+	if s3Sum["PUT lock"] != 3 || s3Sum["GET lock"] > 3 || s3Sum["DELETE lock"] != 1 || s3Sum["PUT files"] != 0 || s3Sum["GET head"] != 1 || s3Sum["PUT head"]+s3Sum["LIST head"] != 0 || s3Sum["other"]+s3Sum["GET other"]+s3Sum["PUT other"]+s3Sum["LIST other"] != 0 {
 		t.Fatalf("S3 calls during the drain: %s\n%s", dwSorted(s3Sum), strings.Join(s3Drain, "\n"))
 	}
 

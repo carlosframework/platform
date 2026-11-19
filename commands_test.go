@@ -134,7 +134,7 @@ func TestVersionJSONHasFeatures(t *testing.T) {
 			t.Errorf("carlos version %v printed %q, want %q", args, got, bare)
 		}
 	}
-	want := `{"version":"` + version.Build + `","features":["ingress-proxy-v2"]}` + "\n"
+	want := `{"version":"` + version.Build + `","features":["ingress-proxy-v2","replica-generations-1"]}` + "\n"
 	for _, flag := range []string{"--json", "-json"} {
 		got := run(flag)
 		if got != want {

@@ -1,0 +1,7 @@
+package host
+
+import "github.com/benbjohnson/litestream/s3"
+
+func reader(bucket, loc string) (*s3.ReplicaClient, s3.ReplicaClient) {
+	return &s3.ReplicaClient{Bucket: bucket, Path: loc}, s3.ReplicaClient{}
+}

@@ -236,17 +236,58 @@ func (b *ExecBackend) haPublisherNow(host string) *hostFiles {
 	return nil
 }
 
-// haManifestFound reports whether rt's files manifest exists: from the
-// publisher this wake already holds, else by one read.
+// haManifestFound reports whether rt's files manifest exists, from the
+// publisher this wake already holds, else by one read, both decoded the
+// same way: into a zero manifest, so a body without a version (or with a
+// null one) reads as version 0 and is never the placeholder (no default
+// is filled in, unlike baselineManifest's). One manifest answers false as
+// no manifest does: the
+// placeholder a storage generations files fence creates over an empty
+// tree (fencePlaceholder; region HA storage generations §7,
+// hostfiles.FenceManifest). Its seq is 0, so no publisher ever committed
+// to it (every stage and delete takes a sequence number, and a fence
+// keeps the seq it found), and no launch was ever handed a secret beside
+// it.
+//
+// A writer of the bucket can make a manifest look like that placeholder
+// by overwriting it, and so make the next wake mint a new pair. That is
+// no new power: such a writer is a box of the deployment, which already
+// holds the secrets key and can publish a sealed env of its choosing,
+// and the overwritten manifest stays in the bucket's versions.
 func (b *ExecBackend) haManifestFound(ctx context.Context, rt registry.Route) (bool, error) {
+	var base hostfiles.Baseline
 	if f := b.haPublisherNow(rt.Host); f != nil {
-		return f.pub.Baseline().Found, nil
+		base = f.pub.Baseline()
+	} else {
+		if b.FilesStore == nil {
+			return false, errors.New("no files store configured")
+		}
+		body, etag, err := b.FilesStore.Get(ctx, hostfiles.ManifestKey(b.filesPrefix(rt.Host)))
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+		case err != nil:
+			return false, err
+		default:
+			base = hostfiles.Baseline{Found: true, Body: body, ETag: etag}
+		}
 	}
-	if b.FilesStore == nil {
-		return false, errors.New("no files store configured")
+	if !base.Found {
+		return false, nil
 	}
-	_, found, err := hostfiles.Load(ctx, b.FilesStore, b.filesPrefix(rt.Host))
-	return found, err
+	var m hostfiles.Manifest
+	if err := json.Unmarshal(base.Body, &m); err != nil {
+		return false, fmt.Errorf("the files manifest: %w", err)
+	}
+	return !fencePlaceholder(m), nil
+}
+
+// fencePlaceholder reports the manifest a files fence's create writes
+// over an empty tree, and a later fence's re-stamp of it: this binary's
+// version, a lock generation, seq 0, and no entry, platform item or
+// origin.
+func fencePlaceholder(m hostfiles.Manifest) bool {
+	return m.V == hostfiles.ManifestVersion && m.LockGeneration > 0 && m.Seq == 0 &&
+		len(m.Entries) == 0 && len(m.Platform) == 0 && len(m.Origins) == 0
 }
 
 // haSecretsReady is the step between an HA host's ensure calls and its

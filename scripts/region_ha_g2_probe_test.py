@@ -236,7 +236,10 @@ class ProbeTests(unittest.TestCase):
     def test_shared_lock_classifier_and_schema(self):
         expected = {'absent': 'lock_absent', 'legacy': 'lock_old_format',
                     'marker_clean': 'marker_clean', 'marker_unclean': 'marker_unclean',
-                    'held': 'awake', 'expired': 'lock_expired_unreleased', 'no_iid': 'lock_old_format'}
+                    'held': 'awake', 'expired': 'lock_expired_unreleased', 'no_iid': 'lock_old_format',
+                    # Storage generations: the same classes in the new formats.
+                    'marker_clean_gen': 'marker_clean', 'marker_unclean_gen': 'marker_unclean',
+                    'held_gen': 'awake'}
         self.assertEqual(set(expected), set(FIXTURES['locks']))
         for name, state in expected.items():
             value = FIXTURES['locks'][name]
@@ -244,10 +247,11 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(result['state'], state, name)
             self.assertEqual(result['generation'], None if value is None else value['generation'])
             self.assertEqual(result['expires_at'], None if value is None else value['expires_at'])
-            if name in ('held', 'expired', 'marker_clean', 'marker_unclean'):
+            if name in ('held', 'expired', 'marker_clean', 'marker_unclean', 'marker_clean_gen', 'marker_unclean_gen', 'held_gen'):
                 self.assertEqual(result['iid'], 'i-0123456789abcdef0')
                 self.assertEqual(result['ref'], 'fixture-box')
-            self.assertEqual(result['marker'], {'marker_clean': 'clean', 'marker_unclean': 'unclean'}.get(name, 'absent'))
+            self.assertEqual(result['marker'], {'marker_clean': 'clean', 'marker_unclean': 'unclean',
+                                                'marker_clean_gen': 'clean', 'marker_unclean_gen': 'unclean'}.get(name, 'absent'))
         aws = probe.AWSRunner('example', 'eu-west-1', runner=self.fake)
         row = probe.lock_record('example.com', 'example-data', 'instances', aws=aws, clock=self.clock)
         self.assertEqual(set(row), KEYS | {'state', 'generation', 'expires_at', 'iid', 'ref', 'marker'})
@@ -533,6 +537,27 @@ class ProbeTests(unittest.TestCase):
         summary.add(dict(kind='skipped', stream='get', fixture='example.com', entry='nlb-a', slot=3))
         item = summary.metrics(summary.rows['example.com', 'nlb-a', 'get'])
         self.assertEqual(item, dict(expected=7, recorded=5, skipped=[3], missing=[2], longest=5))
+
+    def test_malformed_generations_fields_are_invalid(self):
+        clean, gen, held = (FIXTURES['locks'][n] for n in ('marker_clean', 'marker_clean_gen', 'held_gen'))
+        for lock in (dict(gen, carlos_release=clean['carlos_release']),  # both records
+                     dict(gen, carlos_release_g=None),
+                     dict(held, carlos_release_g=None),
+                     dict(held, carlos_generation=''),
+                     dict(held, carlos_generation=None),
+                     dict(held, carlos_generation=9)):
+            with self.subTest(lock=lock):
+                row = probe.classify_lock(json.dumps(lock), NOW)
+                self.assertEqual(row['state'], 'lock_invalid')
+                self.assertIsNone(row['marker'])
+
+    def test_released_generations_marker_without_iid_keeps_ref(self):
+        lock = dict(FIXTURES['locks']['marker_clean_gen'])
+        lock['owner'] = 'released/v1;ref=fixture-box;gen=1'
+        row = probe.classify_lock(json.dumps(lock), NOW)
+        self.assertEqual(row['state'], 'marker_clean')
+        self.assertEqual(row['ref'], 'fixture-box')
+        self.assertIsNone(row['iid'])
 
     def test_released_marker_without_iid_keeps_ref(self):
         lock = dict(FIXTURES['locks']['marker_clean'])

@@ -26,6 +26,7 @@ import (
 	lss3 "github.com/benbjohnson/litestream/s3"
 
 	"github.com/carlosframework/platform/internal/hafresh"
+	"github.com/carlosframework/platform/internal/replicagen"
 )
 
 // LeaseTTL is deliberately long — 30× litestream's 30s default. Renewal runs
@@ -149,6 +150,10 @@ type Held struct {
 	poison           error
 	replicaClient    litestream.ReplicaClient // private local-replica test seam
 	generationPrefix string
+	// take is the handle's storage-generations take (StartGeneration):
+	// once set, a store writes only through its generation writer, and
+	// only after its Switch. Guarded by mu.
+	take *Take
 	// owed is the lease record a failed Release could not delete (#292).
 	// Release spends the handle either way; RetryRelease re-issues the
 	// same conditional delete until it lands or the lease is no longer
@@ -161,6 +166,8 @@ type Held struct {
 	ha   bool
 	view hafresh.View
 	base hafresh.Marker
+	// lockGen is the lock generation the take wrote (LockGeneration).
+	lockGen int64
 	// monitor is the DB monitor interval Replicate's store runs at; 0
 	// keeps dbMonitorInterval. Guarded by mu.
 	monitor time.Duration
@@ -254,8 +261,17 @@ func AcquireAs(ctx context.Context, bucket, prefix, region string, ttl time.Dura
 	// lock's own read and conditional write.
 	log.Printf("lease: %s: acquired in %s (client %s, lock read and write %s)", prefix,
 		time.Since(began).Round(time.Millisecond), built.Sub(began).Round(time.Millisecond), time.Since(started).Round(time.Millisecond))
-	return &Held{leaser: leaser, region: region, rn: rn}, nil
+	return &Held{leaser: leaser, region: region, rn: rn, lockGen: lease.Generation}, nil
 }
+
+// LockGeneration is the lock generation the take wrote: the classified
+// generation plus one, or 1 on a first wake. Renewals keep it.
+func (h *Held) LockGeneration() int64 { return h.lockGen }
+
+// GenName is the held lock's carlos_generation, replicagen.Name of
+// LockGeneration on a storage-generations host, "" otherwise. Renewals keep
+// it, and the handle's releases write the generations marker format.
+func (h *Held) GenName() string { return h.rn.genName }
 
 // Err refuses a spent or failed handle as well as lost ownership.
 func (h *Held) Err() error {
@@ -334,7 +350,9 @@ func (h *Held) Release(ctx context.Context) error {
 		return nil
 	}
 	if h.ha {
-		return releaseWithMarker(ctx, h.leaser, h.region, lease, uncleanMarker(h.base, 0, !h.wroteReplica()))
+		m := uncleanMarker(h.base, 0, !h.wroteReplica())
+		m.MinTXID = h.preSwitchBound()
+		return releaseWithMarker(ctx, h.rn, h.region, lease, m)
 	}
 	err := h.leaser.ReleaseLease(ctx, lease)
 	if err != nil && !releaseSettled(err) {
@@ -458,6 +476,13 @@ func (h *Held) Replicate(ctx context.Context, dbPath string, syncInterval time.D
 }
 
 func (h *Held) newStore(dbPath string, syncInterval time.Duration) (*litestream.Store, *litestream.DB, error) {
+	// A take's handle writes only into its switched generation (§5.1);
+	// refused before anything is built, so a refusal leaves the handle's
+	// releases settled.
+	takeClient, err := h.takeWriter()
+	if err != nil {
+		return nil, nil, err
+	}
 	db := litestream.NewDB(dbPath)
 	// Preserve the activator namespace: sharing the default metadata directory
 	// with another replicator corrupts shadow state even across sequential runs.
@@ -470,8 +495,10 @@ func (h *Held) newStore(dbPath string, syncInterval time.Duration) (*litestream.
 	}
 	h.mu.Unlock()
 	client := h.replicaClient
+	if takeClient != nil {
+		client = takeClient
+	}
 	if client == nil {
-		var err error
 		client, err = newReplicaClient(h.leaser.Bucket, h.leaser.Path, h.region)
 		if err != nil {
 			return nil, nil, err
@@ -489,6 +516,8 @@ func (h *Held) newStore(dbPath string, syncInterval time.Duration) (*litestream.
 	}
 	store.SnapshotInterval = SnapshotInterval
 	store.SnapshotRetention = SnapshotRetention
+	// A claim binding keeps retention off; a take's generation writer
+	// (generationPrefix unset) keeps it on: its deletes stay inside g-N.
 	if h.generationPrefix != "" {
 		// NewStore resets the DB flag. Set all three store/DB/compactor flags
 		// afterward, before Open starts any monitor or compaction work.
@@ -982,24 +1011,41 @@ func SetShutdownSyncTimeoutForTest(d time.Duration) (restore func()) {
 
 // Restore pulls the newest replicated state of s3://bucket/prefix into
 // dbPath via litestream's restore API — the cold-wake path when the local DB
-// is missing. Returns restored=false with a nil error when the prefix holds
-// no backup at all (a brand-new instance that has never replicated boots
-// fresh instead). The caller must hold the prefix's lease: restoring outside
-// it could resurrect a stale copy that later shadows the true holder's newer
-// state.
+// is missing. prefix is the instance's location: the replica is the
+// generation its head.json names, or the root layout when it has none
+// (ResolveReplica, spec 2026-11-12 §6.1). Returns restored=false with a
+// nil error when that replica holds no backup at all (a brand-new instance
+// that has never replicated boots fresh instead). The caller must hold the
+// prefix's lease: restoring outside it could resurrect a stale copy that
+// later shadows the true holder's newer state.
 func Restore(ctx context.Context, dbPath, bucket, prefix, region string) (bool, error) {
-	// Resolved the same way the leaser's client resolves it — a restore that
-	// signed for a different region than the lease guarding it would be a
-	// silent split against a store that checks.
-	region, err := resolveRegion(ctx, region)
+	// The resolver signs for the region the leaser's client resolves — a
+	// restore that signed for a different region than the lease guarding it
+	// would be a silent split against a store that checks.
+	r, err := ResolveReplica(ctx, bucket, prefix, region)
 	if err != nil {
 		return false, err
 	}
-	client, err := newReplicaClient(bucket, prefix, region)
-	if err != nil {
-		return false, err
-	}
+	return restoreResolved(ctx, r, dbPath)
+}
 
+// RestoreRoot is Restore from the root layout, without reading head.json:
+// for a caller that holds prefix's lease and has itself just read
+// head.json and found none (an HA wake whose lock is not in generations
+// mode, refuseHeadWithoutGenerations), so a switch-off HA wake reads
+// head.json once, not twice (storage generations request budget). None
+// can appear meanwhile: only a generations take writes head.json, and it
+// needs the lock the caller holds.
+func RestoreRoot(ctx context.Context, dbPath, bucket, prefix, region string) (bool, error) {
+	r, err := BindReplica(ctx, bucket, prefix, region, replicagen.Root)
+	if err != nil {
+		return false, err
+	}
+	return restoreResolved(ctx, r, dbPath)
+}
+
+// restoreResolved is Restore's tail over a resolved or bound replica.
+func restoreResolved(ctx context.Context, r Resolved, dbPath string) (bool, error) {
 	// A nested row's instance directory may not exist yet the first time it
 	// wakes: the directory is created by the spawn path (isolated-exec
 	// design §3.1), which runs AFTER this restore. Without this, a fresh
@@ -1009,5 +1055,5 @@ func Restore(ctx context.Context, dbPath, bucket, prefix, region string) (bool, 
 		return false, fmt.Errorf("create %s: %w", filepath.Dir(dbPath), err)
 	}
 
-	return restoreFrom(ctx, client, dbPath, 0)
+	return restoreFrom(ctx, r.Client, dbPath, 0)
 }

@@ -16,7 +16,7 @@ import (
 
 	mrand "math/rand/v2"
 
-	"github.com/carlosframework/platform/internal/dbdoor"
+	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -31,9 +31,12 @@ type AgentConfig struct {
 	Boot            string            // this agent process's id
 	Pub             ed25519.PublicKey // CARLOS_RELEASE_PUBKEY
 	HibernatePrefix string            // CARLOS_HIBERNATE_PREFIX
-	// OpenReplica opens the read side of this box's own region bucket at a
-	// prefix the agent derived (lease.ReadReplicaClient in production).
-	OpenReplica func(ctx context.Context, prefix string) (dbdoor.ReplicaReader, error)
+	// OpenReplica resolves the replica of the instance at a prefix the
+	// agent derived, in this box's own region bucket, as it was at at (zero
+	// is the current one), and binds that one generation for the whole
+	// attempt (lease.ResolveReplicaAt in production; spec 2026-11-12 §6.1,
+	// §6.2). A time before every kept generation is lease.ErrBeforeHistory.
+	OpenReplica func(ctx context.Context, prefix string, at time.Time) (lease.Resolved, error)
 	// DialWorker connects to carlos-dbread.socket.
 	DialWorker func(ctx context.Context) (net.Conn, error)
 	// Units counts carlos-dbread@ units active, activating or deactivating.

@@ -745,3 +745,409 @@ func TestRollRelease(t *testing.T) {
 		t.Fatalf("err = %v, want release_mismatch", err)
 	}
 }
+
+// The enforced generations floor (Task 13; ruling A, 2026-11-17): while
+// generations_floor is set, a candidate release below it, or a present
+// edges file without replica-generations-1, refuses the transaction with
+// floor_generations and journals floor-error. It is never DR-4, so a
+// lock-free member is refused too.
+
+const generationsCap = "replica-generations-1"
+
+// newGenerationsHarness is newFloorHarness with generations_floor v0.39.0,
+// every box publishing replica-generations-1, and the template pinned at
+// v0.39.0: a floor every check meets.
+func newGenerationsHarness(t *testing.T, withKey bool) *harness {
+	t.Helper()
+	h := newFloorHarness(t, withKey)
+	floor := "v0.39.0"
+	h.c.GenerationsFloor = &floor
+	h.f.c = h.c
+	h.f.templateRelease = "v0.39.0"
+	h.capabilities(func(string) []any { return []any{"lifetimes-1", generationsCap} })
+	return h
+}
+
+// capabilities sets each edges file's capabilities by box ref (nil leaves
+// the key out).
+func (h *harness) capabilities(caps func(box string) []any) {
+	h.f.wrap = func(op string, args map[string]any, r any, err error) (any, error) {
+		e, ok := r.(map[string]any)
+		if op != "edges" || err != nil || !ok {
+			return r, err
+		}
+		box, _ := args["box_ref"].(string)
+		if c := caps(box); c != nil {
+			e["capabilities"] = c
+		} else {
+			delete(e, "capabilities")
+		}
+		return e, nil
+	}
+}
+
+// generationsRefused: Floor refused with floor_generations, said reason,
+// journaled it among the floor-error row's errors, and chose no rule.
+func (h *harness) generationsRefused(t *testing.T, r floorRun, reason string) {
+	t.Helper()
+	var ref Refusal
+	if !errors.As(r.err, &ref) || ref.Key != "floor_generations" || r.rule != "" {
+		t.Fatalf("Floor = %q, %v; want the floor_generations refusal", r.rule, r.err)
+	}
+	out := h.out.String()
+	if strings.Contains(out, Text("rule_dr4")) || strings.Contains(out, Text("rule_drain")) {
+		t.Fatalf("a rule was said: %q", out)
+	}
+	if !strings.Contains(out, Text("line", "phase", "floor", "detail", reason)) {
+		t.Fatalf("output %q lacks %q", out, reason)
+	}
+	if r.row(t, "floor") != nil {
+		t.Fatal("a floor row was journaled")
+	}
+	row := r.row(t, "floor-error")
+	if row == nil || !containsValue(row["errors"], reason) || row["generations_floor"] != *h.c.GenerationsFloor {
+		t.Fatalf("floor-error row = %v, want %q among its errors", row, reason)
+	}
+	if _, ok := row["reasons"].([]any); !ok {
+		t.Fatalf("floor-error row has no reasons list: %v", row)
+	}
+}
+
+func TestFloorRefusesBelowGenerationsFloor(t *testing.T) {
+	// A roll to a release at or above ha_floor but below generations_floor.
+	h := newGenerationsHarness(t, false)
+	h.generationsRefused(t, h.floor("roll", "v0.38.0"), Text("floor_generations_version", "release", "v0.38.0"))
+	// Below both floors: today's DR-4, now refused.
+	h = newGenerationsHarness(t, false)
+	h.generationsRefused(t, h.floor("roll", "v0.34.0"), Text("floor_generations_version", "release", "v0.34.0"))
+	// The release the signed pointers map the roll's SHA to.
+	h = newGenerationsHarness(t, true)
+	h.rollPointer(t, "v0.38.0")
+	h.generationsRefused(t, h.floor("roll", "v0.38.0"), Text("floor_generations_version", "release", "v0.38.0"))
+	// A replacement boots the pinned template's release.
+	h = newGenerationsHarness(t, false)
+	h.f.templateRelease = "v0.38.0"
+	h.generationsRefused(t, h.floor("replace", ""), Text("floor_generations_template", "release", "v0.38.0"))
+	h = newGenerationsHarness(t, true)
+	h.f.templateRelease = floorCurrent // v0.35.1
+	h.generationsRefused(t, h.floor("replace", ""),
+		Text("floor_generations_template_sha", "sha", floorCurrent, "release", "v0.35.1"))
+	// generations_floor needs the floor config it is read with.
+	h = newGenerationsHarness(t, false)
+	h.c.HAFloor = nil
+	h.f.c = h.c
+	h.generationsRefused(t, h.floor("remove", ""), Text("floor_config"))
+	if len(h.f.ops()) != 0 {
+		t.Fatalf("calls %v without a floor config", h.f.ops())
+	}
+	// At the floor, every box capable: the floor drains and records it.
+	h = newGenerationsHarness(t, false)
+	row := h.drained(t, h.floor("roll", "v0.39.0"))
+	if row["generations_floor"] != "v0.39.0" {
+		t.Fatalf("floor row generations_floor = %v", row["generations_floor"])
+	}
+	h = newGenerationsHarness(t, false)
+	h.drained(t, h.floor("replace", ""))
+}
+
+// A lock-free member's roll to a release below generations_floor stops
+// at prepare, before any group write, and never reaches DR-4.
+func TestRollRefusesBelowGenerationsFloor(t *testing.T) {
+	h := newHarnessWith(t, stateRoot(t), 2, func(c *Config) {
+		floor := "v0.39.0"
+		c.GenerationsFloor = &floor
+	})
+	h.f.version = "v0.38.0"
+	if err := h.runRoll(); refusalKey(err) != "floor_generations" {
+		t.Fatalf("roll = %v", err)
+	}
+	if !reflect.DeepEqual(h.f.writes, []string{"prepare"}) {
+		t.Fatalf("writes %v", h.f.writes)
+	}
+	reason := Text("floor_generations_version", "release", "v0.38.0")
+	row, _ := h.txJournal(h.onlyTx()).Last("floor-error", nil)
+	if row == nil || !containsValue(row["errors"], reason) || row["generations_floor"] != "v0.39.0" {
+		t.Fatalf("floor-error row = %v", row)
+	}
+	if !strings.Contains(h.out.String(), reason) || strings.Contains(h.out.String(), Text("rule_dr4")) {
+		t.Fatalf("output %q", h.out.String())
+	}
+}
+
+func TestFloorRefusesMemberWithoutGenerationsCapability(t *testing.T) {
+	for name, caps := range map[string][]any{
+		"other capabilities": {"lifetimes-1", "region-ha-1"},
+		"no capabilities":    nil,
+		"empty list":         {},
+	} {
+		for _, box := range []string{ref(fakePeer), ref(fakeIID), "adi"} {
+			for _, kind := range []string{"replace", "remove", "roll"} {
+				t.Run(name+"/"+box+"/"+kind, func(t *testing.T) {
+					h := newGenerationsHarness(t, false)
+					h.capabilities(func(b string) []any {
+						if b == box {
+							return caps
+						}
+						return []any{generationsCap}
+					})
+					h.generationsRefused(t, h.floor(kind, "v0.39.0"), Text("floor_generations_box", "box", box))
+				})
+			}
+		}
+	}
+	// A capabilities value that is not a list of strings lacks it.
+	h := newGenerationsHarness(t, false)
+	h.f.wrap = func(op string, args map[string]any, r any, err error) (any, error) {
+		if e, ok := r.(map[string]any); ok && op == "edges" && args["box_ref"] == "adi" {
+			e["capabilities"] = generationsCap
+		}
+		return r, err
+	}
+	h.generationsRefused(t, h.floor("replace", ""), Text("floor_generations_box", "box", "adi"))
+	// A box below both floors (no ha_handover, no capability) is refused,
+	// not DR-4.
+	h = newGenerationsHarness(t, false)
+	h.f.haHandover[ref(fakePeer)] = nil
+	h.capabilities(func(b string) []any {
+		if b == ref(fakePeer) {
+			return nil
+		}
+		return []any{generationsCap}
+	})
+	r := h.floor("replace", "")
+	h.generationsRefused(t, r, Text("floor_generations_box", "box", ref(fakePeer)))
+	if !containsValue(r.row(t, "floor-error")["reasons"], Text("floor_box", "box", ref(fakePeer))) {
+		t.Fatalf("floor-error reasons = %v", r.row(t, "floor-error")["reasons"])
+	}
+}
+
+// A declared fixed box with no edges file is a generations refusal while
+// generations_floor is set (Fable branch review P2-3): its release and
+// capabilities are unknown, so it is refused, never DR-4 only. The DR-4
+// reason stays among the row's reasons.
+func TestFloorGenerationsRefusesDeclaredFixedBoxWithoutAFile(t *testing.T) {
+	for _, kind := range []string{"replace", "remove", "roll"} {
+		t.Run(kind, func(t *testing.T) {
+			h := newGenerationsHarness(t, false)
+			h.c.FixedBoxes = []string{"adi", "tito"}
+			h.f.c = h.c
+			reason := Text("floor_fixed_missing", "box", "tito")
+			r := h.floor(kind, "v0.39.0")
+			h.generationsRefused(t, r, reason)
+			if !containsValue(r.row(t, "floor-error")["reasons"], reason) {
+				t.Fatalf("floor-error reasons = %v", r.row(t, "floor-error")["reasons"])
+			}
+		})
+	}
+	// Unset, the same box is DR-4 as before (TestFloorDeclaredFixedBoxWithoutAFile).
+	h := newFloorHarness(t, false)
+	h.c.FixedBoxes = []string{"adi", "tito"}
+	h.refused(t, h.floor("replace", ""), Text("floor_fixed_missing", "box", "tito"))
+}
+
+// Unset, the generations floor reads nothing new and records nothing:
+// boxes without replica-generations-1 still drain.
+func TestFloorGenerationsFloorUnset(t *testing.T) {
+	h := newFloorHarness(t, false)
+	r := h.floor("roll", "v0.35.0")
+	row := h.drained(t, r)
+	if _, ok := row["generations_floor"]; ok {
+		t.Fatalf("floor row = %v, want no generations_floor", row)
+	}
+	h = newFloorHarness(t, false)
+	h.f.templateRelease = "v0.34.9"
+	r = h.floor("replace", "")
+	h.refused(t, r, Text("floor_template", "release", "v0.34.9"))
+	if _, ok := r.row(t, "floor")["generations_floor"]; ok {
+		t.Fatal("a DR-4 floor row names generations_floor")
+	}
+}
+
+// Fix round 1 (Astra R1): the generations floor at admission, on resume,
+// and before min_release.
+
+// newGenerationsHeldHarness is newHeldHarness with generations_floor at
+// the held release, every box publishing replica-generations-1 unless
+// lacks says otherwise for its box ref.
+func newGenerationsHeldHarness(t *testing.T, lacks func(box string) bool) *harness {
+	t.Helper()
+	h := newHeldHarness(t, 2, func(c *Config) {
+		floor := "v0.35.0"
+		c.GenerationsFloor = &floor
+	})
+	h.capabilities(func(box string) []any {
+		if lacks != nil && lacks(box) {
+			return []any{"lifetimes-1"}
+		}
+		return []any{"lifetimes-1", generationsCap}
+	})
+	return h
+}
+
+// mustGenerationsRow: transaction tx's journal has a floor-error row
+// naming generations_floor with reason among its errors.
+func (h *harness) mustGenerationsRow(t *testing.T, tx, reason string) {
+	t.Helper()
+	row, _ := h.txJournal(tx).Last("floor-error", nil)
+	if row == nil || !containsValue(row["errors"], reason) || row["generations_floor"] == nil {
+		t.Fatalf("floor-error row = %v, want %q", row, reason)
+	}
+	if !strings.Contains(h.out.String(), Text("line", "phase", "floor", "detail", reason)) {
+		t.Fatalf("output %q lacks %q", h.out.String(), reason)
+	}
+}
+
+// A rolled member whose new binary's fresh edges file lacks the
+// capability is refused before ExitStandby; rollback still returns it.
+func TestRollRefusesRolledMemberWithoutGenerationsCapability(t *testing.T) {
+	var h *harness
+	h = newGenerationsHeldHarness(t, func(box string) bool {
+		return box == ref(fakeIID) && h.f.boxes[fakeIID]["binary_sha256"] == newSHA
+	})
+	if err := h.heldRoll(); refusalKey(err) != "floor_generations" {
+		t.Fatalf("roll = %v\n%s", err, h.out.String())
+	}
+	if countOf(h.f.writes, "apply") != 1 || countOf(h.f.writes, "exit") != 0 {
+		t.Fatalf("writes %v", h.f.writes)
+	}
+	if h.f.states[fakeIID] != "Standby" || h.activeTx() != "t6-roll" {
+		t.Fatalf("state %s active %q", h.f.states[fakeIID], h.activeTx())
+	}
+	h.mustGenerationsRow(t, "t6-roll", Text("floor_generations_box", "box", ref(fakeIID)))
+	if _, ok := h.txJournal("t6-roll").Last("exit-intent", nil); ok {
+		t.Fatal("an exit intent was journaled")
+	}
+	// resume refuses again; rollback restores the capable old binary.
+	if err := h.resume(); refusalKey(err) != "floor_generations" || countOf(h.f.writes, "exit") != 0 {
+		t.Fatalf("resume = %v, writes %v", err, h.f.writes)
+	}
+	if err := h.rollbackMember(); err != nil {
+		t.Fatalf("rollback: %v\n%s", err, h.out.String())
+	}
+	if h.f.states[fakeIID] != "InService" || h.f.boxes[fakeIID]["binary_sha256"] != oldSHA || h.activeTx() != "" {
+		t.Fatalf("state %s binary %v active %q", h.f.states[fakeIID], h.f.boxes[fakeIID]["binary_sha256"], h.activeTx())
+	}
+}
+
+// A replacement whose fresh edges file lacks the capability is never
+// admitted; the transaction stays open.
+func TestDepartRefusesReplacementWithoutGenerationsCapability(t *testing.T) {
+	h := newGenerationsHeldHarness(t, func(box string) bool { return box == ref(replacementIID) })
+	if err := h.depart("replace", heldTx); refusalKey(err) != "floor_generations" {
+		t.Fatalf("depart = %v\n%s", err, h.out.String())
+	}
+	if _, ok := h.txJournal(heldTx).Last("replacement-admitted", nil); ok {
+		t.Fatal("the replacement was admitted")
+	}
+	if h.activeTx() != heldTx {
+		t.Fatalf("active %q", h.activeTx())
+	}
+	h.mustGenerationsRow(t, heldTx, Text("floor_generations_box", "box", ref(replacementIID)))
+	if err := h.resume(); refusalKey(err) != "floor_generations" {
+		t.Fatalf("resume = %v", err)
+	}
+}
+
+// Unset, a replacement and a rolled member without the capability are
+// admitted as today.
+func TestGenerationsFloorUnsetAdmitsWithoutCapability(t *testing.T) {
+	h := newHeldHarness(t, 2, nil)
+	if err := h.heldRoll(); err != nil {
+		t.Fatalf("roll: %v", err)
+	}
+	h = newHeldHarness(t, 2, nil)
+	if err := h.depart("replace", heldTx); err != nil {
+		t.Fatalf("replace: %v", err)
+	}
+}
+
+// Resume re-reads the population after a floor row: a fixed forwarder
+// that stopped publishing the capability, or an edges file that cannot be
+// read, refuses before any further write, from Standby too.
+func TestResumeRechecksGenerationsFloor(t *testing.T) {
+	type cut struct {
+		name string
+		run  func(h *harness) error
+		at   int // the write the process dies after
+	}
+	cuts := []cut{
+		{"roll after enter", func(h *harness) error { return h.heldRoll() }, 3},
+		{"roll after minimum", func(h *harness) error { return h.heldRoll() }, 2},
+		{"replace after enter", func(h *harness) error { return h.depart("replace", heldTx) }, 2},
+	}
+	for _, c := range cuts {
+		for _, change := range []string{"capability", "unreadable", "listing"} {
+			t.Run(c.name+"/"+change, func(t *testing.T) {
+				lost := false
+				h := newGenerationsHeldHarness(t, func(box string) bool { return lost && box == "adi" })
+				h.f.fault, h.f.faultAt = "death", c.at
+				if !expectDeath(t, func() { c.run(h) }) {
+					t.Fatal("no death")
+				}
+				tx := h.activeTx()
+				if _, ok := h.txJournal(tx).Last("floor", nil); !ok {
+					t.Fatal("no floor row before the cut")
+				}
+				writes := append([]string(nil), h.f.writes...)
+				state := h.f.states[fakeIID]
+				reason := Text("floor_generations_box", "box", "adi")
+				switch change {
+				case "capability":
+					lost = true
+				case "unreadable", "listing":
+					caps := h.f.wrap
+					h.f.wrap = func(op string, args map[string]any, r any, err error) (any, error) {
+						if change == "unreadable" && op == "edges" && args["box_ref"] == "adi" {
+							return nil, Uncertain{Key: "api"}
+						}
+						return caps(op, args, r, err)
+					}
+					h.f.before = func(op string, args map[string]any) error {
+						if change == "listing" && op == "edges_list" {
+							return Uncertain{Key: "api"}
+						}
+						return nil
+					}
+					reason = Text("floor_unreadable", "key", "control/edges/adi.json")
+					if change == "listing" {
+						reason = Text("api")
+					}
+				}
+				if err := h.resume(); refusalKey(err) != "floor_generations" {
+					t.Fatalf("resume = %v\n%s", err, h.out.String())
+				}
+				if !reflect.DeepEqual(h.f.writes, writes) || h.f.states[fakeIID] != state || h.activeTx() != tx {
+					t.Fatalf("writes %v (were %v) state %s (was %s)", h.f.writes, writes, h.f.states[fakeIID], state)
+				}
+				h.mustGenerationsRow(t, tx, reason)
+			})
+		}
+	}
+	// With the population capable again, resume finishes the roll.
+	lost := false
+	h := newGenerationsHeldHarness(t, func(box string) bool { return lost && box == "adi" })
+	h.f.fault, h.f.faultAt = "death", 3
+	if !expectDeath(t, func() { h.heldRoll() }) {
+		t.Fatal("no death")
+	}
+	if err := h.resume(); err != nil || h.activeTx() != "" || h.f.states[fakeIID] != "InService" {
+		t.Fatalf("resume = %v active %q state %s", err, h.activeTx(), h.f.states[fakeIID])
+	}
+}
+
+// A candidate below both generations_floor and min_release is the
+// generations refusal, with its floor-error row.
+func TestRollBelowGenerationsFloorAndMinRelease(t *testing.T) {
+	h := newHarnessWith(t, stateRoot(t), 2, func(c *Config) {
+		floor := "v0.39.0"
+		c.GenerationsFloor = &floor
+	})
+	h.f.version = "v0.33.0" // below min_release v0.34.0 too
+	if err := h.runRoll(); refusalKey(err) != "floor_generations" {
+		t.Fatalf("roll = %v", err)
+	}
+	if !reflect.DeepEqual(h.f.writes, []string{"prepare"}) {
+		t.Fatalf("writes %v", h.f.writes)
+	}
+	h.mustGenerationsRow(t, h.onlyTx(), Text("floor_generations_version", "release", "v0.33.0"))
+}

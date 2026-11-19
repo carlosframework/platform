@@ -17,6 +17,7 @@ import (
 	lss3 "github.com/benbjohnson/litestream/s3"
 
 	"github.com/carlosframework/platform/internal/hafresh"
+	"github.com/carlosframework/platform/internal/replicagen"
 )
 
 // HALockError is the legacy acquire's answer for an HA-format lock (a
@@ -65,7 +66,9 @@ func takeLegacy(ctx context.Context, client lss3.S3API, l *lss3.Leaser, self haf
 	if l.Path != "" {
 		key = l.Path + "/" + lss3.DefaultLeasePath
 	}
-	lease, _, _, err := classifyAndTake(ctx, client, l.Bucket, key, l.Owner, l.TTL, func(v hafresh.View) error {
+	// The legacy acquire never switches generations on, and it refuses
+	// every generations lock (HA-format) before a take could keep it.
+	lease, _, _, _, err := classifyAndTake(ctx, client, l.Bucket, key, l.Owner, l.TTL, false, nil, func(v hafresh.View) error {
 		if v.Absent {
 			return nil
 		}
@@ -97,38 +100,95 @@ func takeLegacy(ctx context.Context, client lss3.S3API, l *lss3.Leaser, self haf
 // generation plus one otherwise, owned by owner, expiring ttl after the
 // write was sent. started is when the winning write was sent: the safe
 // deadline counts from it, never from its acknowledgement.
-func classifyAndTake(ctx context.Context, client lss3.S3API, bucket, key, owner string, ttl time.Duration, decide func(hafresh.View) error) (lease *litestream.Lease, view hafresh.View, started time.Time, err error) {
+//
+// Storage generations (spec §9) are sticky, and decided in each round from
+// the view that round classified: the written lock carries
+// carlos_generation, replicagen.Name of its own generation, when that view
+// is a generations lock (View.Generations) or generationsOn (the box's
+// switch). Off, over an ordinary lock, the write is today's. genName is
+// the winning write's carlos_generation, "" for none.
+//
+// A generations lock's write also carries its take's bound as
+// carlos_min_txid (lockBound: the round's view's TakeBound), so the bound
+// a clean release set survives a holder that dies at any point before its
+// switch: the next take over that held lock reads it there. clock, when
+// not nil, records the winning write's Date (the holder's store clock).
+func classifyAndTake(ctx context.Context, client lss3.S3API, bucket, key, owner string, ttl time.Duration, generationsOn bool, clock *storeClock, decide func(hafresh.View) error) (lease *litestream.Lease, genName string, view hafresh.View, started time.Time, err error) {
 	for round := 0; round < takeRounds; round++ {
 		view, err = readView(ctx, client, bucket, key)
 		if err != nil {
-			return nil, view, time.Time{}, err
+			return nil, "", view, time.Time{}, err
 		}
 		if err := decide(view); err != nil {
-			return nil, view, time.Time{}, err
+			return nil, "", view, time.Time{}, err
 		}
 		next := &litestream.Lease{Generation: 1, Owner: owner}
 		if !view.Absent {
 			next.Generation = view.Lock.Generation + 1
 		}
+		genName = ""
+		if view.Generations() || generationsOn {
+			genName = replicagen.Name(next.Generation)
+		}
 		started = time.Now()
 		next.ExpiresAt = started.Add(ttl)
-		etag, err := putLock(ctx, client, bucket, key, next, view)
+		etag, err := putLock(ctx, client, bucket, key, next, genName, lockBound(view, genName), view, clock)
 		if err != nil {
 			if preconditionFailed(err) || (!view.Absent && lockAbsent(err)) {
 				continue
 			}
-			return nil, view, time.Time{}, err
+			return nil, "", view, time.Time{}, err
 		}
 		next.ETag = etag
-		return next, view, started, nil
+		return next, genName, view, started, nil
 	}
-	return nil, view, time.Time{}, fmt.Errorf("%w (%d rounds)", errLockContended, takeRounds)
+	return nil, "", view, time.Time{}, fmt.Errorf("%w (%d rounds)", errLockContended, takeRounds)
+}
+
+// lockBody is every held lock.json this package writes (the takes,
+// createLease, the renewals, Tombstone): litestream's lease fields in
+// litestream's order and encoding, then carlos_generation and
+// carlos_min_txid, each left out when unset. Without them the bytes are
+// litestream.Lease's.
+type lockBody struct {
+	Generation int64     `json:"generation"`
+	ExpiresAt  time.Time `json:"expires_at"`
+	Owner      string    `json:"owner,omitempty"`
+	GenName    string    `json:"carlos_generation,omitempty"`
+	MinTXID    uint64    `json:"carlos_min_txid,omitempty"`
+}
+
+// lockBound is the carlos_min_txid a take over view writes: for a
+// generations lock (genName set), the view's take bound
+// (hafresh.View.TakeBound: a marker's, or the bound a held lock already
+// carried); 0 for any other lock.
+func lockBound(view hafresh.View, genName string) uint64 {
+	if genName == "" {
+		return 0
+	}
+	return view.TakeBound()
+}
+
+// marshalLock is l's lock.json body, carrying genName as carlos_generation
+// when it is not "" and minTXID as carlos_min_txid when it is not 0.
+func marshalLock(l *litestream.Lease, genName string, minTXID uint64) ([]byte, error) {
+	data, err := json.Marshal(lockBody{Generation: l.Generation, ExpiresAt: l.ExpiresAt, Owner: l.Owner, GenName: genName, MinTXID: minTXID})
+	if err != nil {
+		return nil, fmt.Errorf("marshal lock file: %w", err)
+	}
+	return data, nil
 }
 
 // readView reads key with the ETag it was read at. Only S3's explicit
 // NoSuchKey is absence (lockAbsent); an unreadable or oversized body, a
 // lock with no expiry, or an answer with no ETag is an error.
 func readView(ctx context.Context, client lss3.S3API, bucket, key string) (hafresh.View, error) {
+	return readViewClock(ctx, client, bucket, key, nil)
+}
+
+// readViewClock is readView that, when clock is not nil, records the
+// response's Date (the store's time of the read) in clock.
+func readViewClock(ctx context.Context, client lss3.S3API, bucket, key string, clock *storeClock) (hafresh.View, error) {
 	out, err := client.GetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
 	if err != nil {
 		if lockAbsent(err) {
@@ -151,15 +211,20 @@ func readView(ctx context.Context, client lss3.S3API, bucket, key string) (hafre
 	if err != nil {
 		return hafresh.View{}, fmt.Errorf("lease: %s: %w", key, err)
 	}
+	if clock != nil {
+		clock.observeMetadata(out.ResultMetadata)
+	}
 	return v, nil
 }
 
-// putLock writes next at key, conditional on the view it was decided
-// from, and returns the new ETag.
-func putLock(ctx context.Context, client lss3.S3API, bucket, key string, next *litestream.Lease, v hafresh.View) (string, error) {
-	data, err := json.Marshal(next)
+// putLock writes next at key, carrying genName as carlos_generation and
+// minTXID as carlos_min_txid (marshalLock), conditional on the view it was
+// decided from, and returns the new ETag. clock, when not nil, records the
+// response's Date.
+func putLock(ctx context.Context, client lss3.S3API, bucket, key string, next *litestream.Lease, genName string, minTXID uint64, v hafresh.View, clock *storeClock) (string, error) {
+	data, err := marshalLock(next, genName, minTXID)
 	if err != nil {
-		return "", fmt.Errorf("marshal lock file: %w", err)
+		return "", err
 	}
 	in := &awss3.PutObjectInput{
 		Bucket:      aws.String(bucket),
@@ -178,6 +243,9 @@ func putLock(ctx context.Context, client lss3.S3API, bucket, key string, next *l
 	}
 	if out.ETag == nil || *out.ETag == "" {
 		return "", fmt.Errorf("lease: the write of %s came back without an ETag", key)
+	}
+	if clock != nil {
+		clock.observeMetadata(out.ResultMetadata)
 	}
 	return *out.ETag, nil
 }

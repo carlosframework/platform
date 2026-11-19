@@ -18,7 +18,7 @@ func TestAcquireHAPoolEligibility(t *testing.T) {
 		"unexpired":          {Lock: Lock{Owner: OwnerFor(me, 1, true), ExpiresAt: now.Add(time.Hour)}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			p := Proofs{SameBoxEmpty: func() (bool, error) { t.Error("emptiness proof called"); return true, nil }, OwnerTerminated: func(string) (bool, error) { t.Error("termination proof called"); return true, nil }}
+			p := Proofs{GenerationsEligible: true, SameBoxEmpty: func() (bool, error) { t.Error("emptiness proof called"); return true, nil }, OwnerTerminated: func(string) (bool, error) { t.Error("termination proof called"); return true, nil }}
 			for _, eligible := range []func() bool{nil, func() bool { return false }} {
 				p.LocalEligible = eligible
 				d := DecideAcquire(v, me, now, 15*time.Minute, p)

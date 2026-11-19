@@ -904,7 +904,7 @@ func TestUnreplicatedTailSurvives(t *testing.T) {
 // fleet row with a set-aside copy (or a moved record) and nothing to
 // restore, refuses with ErrNothingToRestore and places nothing.
 func TestEveryFreshBootPathConsultsTheRule(t *testing.T) {
-	sinks := map[string]bool{"restoreReplica": true, "placeSeed": true, "seedPlacedAt": true}
+	sinks := map[string]bool{"restoreReplica": true, "restoreRootReplica": true, "placeSeed": true, "seedPlacedAt": true}
 	exempt := map[string]string{
 		"restoreHA": "an HA host restores by the HA rules (hawake.go), unchanged",
 	}
