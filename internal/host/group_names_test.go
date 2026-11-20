@@ -522,7 +522,12 @@ var groupNameProducerInventory = map[string]string{
 	// of the same host; a failed read is logged and bound next pass). The
 	// binding's host, fleet and boxes are the record's and row's as
 	// before; no name is derived, minted or published; same class.
-	"../provision/reconcile.go:Reconcile": "4890bce3357e26a3ab40fd7a642a60df275a2c5c14cc4adc2099cf860074f2ee",
+	// Fleet seeded create slice 1 (#1139, Task 4): the per-record seed
+	// dispatch asks abortRetiresRow(rec) instead of comparing the seed's
+	// kind to KindReplica, so an aborted file seed's row is retired as a
+	// --from seed's; a seed-kind dispatch only, no name derived, minted or
+	// published, no name-class consequence.
+	"../provision/reconcile.go:Reconcile": "510fc591695fed9b12aaf5d3da28411c29ad1f748851279acd9f88a5234384e5",
 	// Resident replicas use nested local paths; exact-route names and owners do not change.
 	"../provision/reconcile.go:RouteFor":                  "f42827f4faca3572837e627a694c72928048e245573c50a75c357a44be28bb8d",
 	"../provision/reconcile.go:mintHeld":                  "9fe4ad876c727af36cc06bd0105baf344748c61e6f21ced48e5288a323851344",

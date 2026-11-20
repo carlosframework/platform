@@ -47,7 +47,7 @@ func (s *Server) demoClaimSeedGates(ctx context.Context, region string) demoClai
 	if s.cfg.Releases == nil {
 		return gates
 	}
-	gates.check("seed-region", s.seedRegionReadyForEdges(ctx, region, false, demoClaimEdge) == nil)
+	gates.check("seed-region", s.seedRegionReadyForEdges(ctx, region, false, nil, demoClaimEdge) == nil)
 	floor, err := seeds.ReadFloor(ctx, s.cfg.Releases)
 	gates.check("seed-floor", err == nil && floor != nil && floor.Min >= seeds.DemoClaimProtocol)
 	if floor != nil {

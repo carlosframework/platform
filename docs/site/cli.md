@@ -1400,6 +1400,12 @@ carlos instances create --app shop --host canary.example.com --from www.example.
 carlos instances create --app shop --host canary.example.com --from www.example.com --at 4211
 ```
 
+To start a new instance from a SQLite database file you already have, add --seed-file. The file can be up to 4 GiB. The CLI uploads it, the console checks that it is a sound database, and the new instance starts from it the first time it wakes. This is for an app that runs in a region. You can't combine it with --from, and the new instance is an ordinary one, so --kind, --addr and --role don't apply. If the upload or the check fails, nothing is created, and the hostname is free again once its box has cleaned up.
+
+```sh
+carlos instances create --app shop --host new.example.com --seed-file shop.db
+```
+
 carlos instances import moves an instance the platform never ran onto the platform. Stop the old process, take a consistent snapshot of its database (VACUUM INTO works), and run the import with the address of the route it replaces. The console checks the file, the box swaps the route on its next pass, and from then until you commit, the host answers only requests that carry the verify token. With --verify, the CLI requests that path with the token and commits on a 2xx or aborts otherwise. Without it, the CLI prints the token and the two commands to finish by hand. Aborting puts the old route back exactly as it was.
 
 ```sh
@@ -3640,7 +3646,7 @@ Ops account owners and `CARLOS_SYSTEM_OPERATORS`.
 
 #### The seeds floor
 
-carlos system seeds-floor publish sets the first release whose boxes can place a seed. Publish it once every box runs that release. Each box arms it within the hour, and from then on a box never recovers to an older build. Until every box in a region has armed it, carlos instances create --from and carlos instances import refuse there.
+carlos system seeds-floor publish sets the first release whose boxes can place a seed. Publish it once every box runs that release. Each box arms it within the hour, and from then on a box never recovers to an older build. Until every box in a region has armed it, carlos instances create --from, carlos instances create --seed-file and carlos instances import refuse there.
 
 ```sh
 carlos system seeds-floor publish --min-release v0.27.0

@@ -40,13 +40,19 @@ func TestEveryInstanceRecordCreatorIsUnderTheAccountLock(t *testing.T) {
 			server + "publishDemo": 2, // account lock before either withDemoLocked step
 		},
 		server + "createSeedRecord": {
-			server + "beginFrom":   1,
-			server + "beginImport": 1,
+			server + "beginFrom":     1,
+			server + "beginImport":   1,
+			server + "beginFileSeed": 1,
 		},
-		server + "beginFrom":    {server + "createFrom": 1},
-		server + "beginImport":  {server + "createImport": 1},
-		server + "createFrom":   {server + "handleAPIInstanceCreate": 1},
-		server + "createImport": {server + "handleAPIInstanceCreate": 1},
+		server + "beginFrom":     {server + "createFrom": 1},
+		server + "beginImport":   {server + "createImport": 1},
+		server + "beginFileSeed": {server + "createFileSeed": 1},
+		// A file seed's begin rides the import door: createImport hands a
+		// kind "file" body to createFileSeed, under the same account lock
+		// the create door holds for an import.
+		server + "createFileSeed": {server + "createImport": 1},
+		server + "createFrom":     {server + "handleAPIInstanceCreate": 1},
+		server + "createImport":   {server + "handleAPIInstanceCreate": 1},
 		server + "createRecordWithLifetime": {
 			server + "handleAPIInstanceCreate": 1,
 			server + "createSeedRecord":        1,
@@ -93,6 +99,7 @@ var unguardedReplicaValue = p.CreateRecordReplica
 var unguardedSeedValue = (*Server).createSeedRecord
 var unguardedFromValue = (*Server).beginFrom
 var unguardedImportValue = (*Server).beginImport
+var unguardedFileSeedValue = (*Server).beginFileSeed
 var unguardedCopiesFinishValue = (*Server).finishCopiesClaimCreate
 `)}}
 	pkgs, err := packages.Load(cfg, "./...")
@@ -163,6 +170,7 @@ var unguardedCopiesFinishValue = (*Server).finishCopiesClaimCreate
 		"package level -> " + server + "createSeedRecord",
 		"package level -> " + server + "beginFrom",
 		"package level -> " + server + "beginImport",
+		"package level -> " + server + "beginFileSeed",
 		"package level -> " + server + "finishCopiesClaimCreate",
 	}
 	slices.Sort(negative)

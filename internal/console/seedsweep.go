@@ -32,7 +32,8 @@ const (
 	// queues behind holders of up to storeTeardownTimeout each, this
 	// sweep's own finishes among them. A copy that overruns the hour that
 	// way is aborted by a CAS with one winner: the user retries, and no
-	// data is lost.
+	// data is lost. A file seed's reservation has its own, longer TTL
+	// (seedFileReserveTTL): its upload door's budget is past this hour.
 	seedReserveTTL = time.Hour
 	// seedImportTTL is how long an import may wait for its upload, or for
 	// the app to say its process is stopped.
@@ -87,8 +88,9 @@ func (s *Server) seedsIteration(ctx context.Context) {
 }
 
 // seedStale reports a seed stuck where no box moves it: a --from seed
-// reserving for over seedReserveTTL, or an import waiting for its upload or
-// its stop for over seedImportTTL. Both times are a console's: At is
+// reserving for over seedReserveTTL, a file seed reserving (waiting for its
+// upload) for over seedFileReserveTTL (fleet seeded create design §3.3),
+// or an import waiting for its upload or its stop for over seedImportTTL. Both times are a console's: At is
 // stamped by the console whose door reserved or began the seed, now is the
 // sweeping console's. With one console per deployment they are one clock;
 // with more (region HA) their skew comes off the reservation's margin of
@@ -103,6 +105,8 @@ func seedStale(seed *provision.SeedSource, now time.Time) bool {
 		return false
 	case seed.Kind == seeds.KindReplica && seed.State == seeds.StateReserving:
 		return now.Sub(seed.At) > seedReserveTTL
+	case seed.Kind == seeds.KindFile && seed.State == seeds.StateReserving:
+		return now.Sub(seed.At) > seedFileReserveTTL
 	case seed.Import() && (seed.State == seeds.StateAwaitingUpload || seed.State == seeds.StateUploaded):
 		return now.Sub(seed.At) > seedImportTTL
 	}

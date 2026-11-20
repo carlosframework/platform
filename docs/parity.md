@@ -154,7 +154,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 |---|---|---|---|---|---|
 | instances-list | both | `instances list` | `GET /a/{sqid}/apps/{app}/instances`<br>`GET /a/{sqid}/apps/{app}/instances/{host}` |  |  |
 | instances-enable | gap | `instances enable` |  | [wp-instances](#wp-instances) |  |
-| instances-create | gap | `instances create [host, channel, environment, region, role, --from, --at, --restore]` |  | [wp-instances](#wp-instances) | The empty Running page prints the CLI command. |
+| instances-create | gap | `instances create [host, channel, environment, region, role, --from, --seed-file, --at, --restore]` |  | [wp-instances](#wp-instances) | The empty Running page prints the CLI command. |
 | instances-delete | gap | `instances delete` |  | [wp-instances](#wp-instances) |  |
 | instances-set-channel | gap | `instances set-channel` |  | [wp-instances](#wp-instances) |  |
 | instances-set-environment | gap | `instances set-environment` |  | [wp-instances](#wp-instances) |  |
@@ -277,7 +277,7 @@ Discussion #734.
 
 - `canary-rm` (releases), CLI has `canary rm`
 - `instances-enable` (instances), CLI has `instances enable`
-- `instances-create` (instances), CLI has `instances create [host, channel, environment, region, role, --from, --at, --restore]`
+- `instances-create` (instances), CLI has `instances create [host, channel, environment, region, role, --from, --seed-file, --at, --restore]`
 - `instances-delete` (instances), CLI has `instances delete`
 - `instances-set-channel` (instances), CLI has `instances set-channel`
 - `instances-set-environment` (instances), CLI has `instances set-environment`

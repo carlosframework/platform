@@ -223,6 +223,15 @@ func retireAbortedSeedRow(ctx context.Context, reg *registry.Registry, cfg Recon
 	log.Printf("provision: removed %s route %s (its seed %s was aborted); the next pass rolls it back", rt.Kind, rt.Host, rec.Seed.ID)
 }
 
+// abortRetiresRow reports whether an aborted seed of this record may have
+// minted a row and a local database on this box: a --from seed and a file
+// seed are placed from a snapshot the way a replica is, so both go through
+// row retirement and the marker-decided purge. An import's row is the
+// instance it replaces and is never retired here.
+func abortRetiresRow(rec Record) bool {
+	return rec.Seed.Kind == seeds.KindReplica || rec.Seed.Kind == seeds.KindFile
+}
+
 // finishAbortedSeed is §3.2's no-journal path for an aborted seed: remove
 // a --from seed's local database (purgeAbortedFromLocal), delete this
 // seed's snapshot (only this seed's id, codex R4-1), then CAS the record to
@@ -237,7 +246,7 @@ func finishAbortedSeed(ctx context.Context, s release.Store, reg *registry.Regis
 		log.Printf("provision: dry-run: would finish aborted seed %s of %s", rec.Seed.ID, rec.Host)
 		return
 	}
-	if rec.Seed.Kind == seeds.KindReplica && !purgeAbortedFromLocal(ctx, reg, cfg, rec) {
+	if abortRetiresRow(rec) && !purgeAbortedFromLocal(ctx, reg, cfg, rec) {
 		return
 	}
 	if err := seeds.Check(rec.Host, rec.Seed.ID); err != nil {

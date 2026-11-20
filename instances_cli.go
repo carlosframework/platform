@@ -332,6 +332,7 @@ func runInstancesCreate(args []string) {
 	role := fs.String("role", "", "instance role (default: the serving home); \"replica\" provisions a second instance of the account holding a one-way mirror of it, selling near the buyer — needs --region naming the replica's placement")
 	from := fs.String("from", "", "copy this instance's database into the new one. The source must be an instance of the same app, in this console's region")
 	at := fs.Int64("at", 0, "with --from, the transaction id to copy at (default: the latest)")
+	seedFile := fs.String("seed-file", "", cliSeedFileCopyFlag)
 	replicas := fs.String("replicas", "", "comma-separated placement codes the account's replicas live in (the HOME record's opt-in; e.g. ie,uk) — this instance's own replica must be --role replica with --region")
 	restore := fs.Bool("restore", false, "bring back a deleted instance on this host with the data it kept: the same app's plain instance, created and deleted after restore was available")
 	fs.Usage = flagUsage(fs, instancesRecordsUsage)
@@ -343,14 +344,14 @@ func runInstancesCreate(args []string) {
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
 	addrs := parseAddrList(*addr, set["addr"])
 	probe := parseProbeFlags(*healthPath, *healthStatus, set["health-path"], set["health-status"])
-	if *restore && (*from != "" || *kind != "" || set["addr"] || *role != "") {
-		log.Fatalf("instances create: %s", "a restore is a plain instance. Drop --from, --kind, --addr and --role.")
+	if *restore && (*from != "" || *seedFile != "" || *kind != "" || set["addr"] || *role != "") {
+		log.Fatalf("instances create: %s", restoreRefusal(*seedFile))
 	}
 	if set["at"] && (*at <= 0 || *from == "") {
 		log.Fatalf("instances create: %s", "at must be a transaction id, a whole number above 0")
 	}
-	if *from != "" && (*kind != "" || set["addr"] || *role != "" || *replicas != "") {
-		log.Fatalf("instances create: %s", "a seeded instance is an ordinary instance. Drop --kind, --addr and --role.")
+	if msg := seededFlagsRefusal(*from, *seedFile, *kind, set["addr"], *role, *replicas); msg != "" {
+		log.Fatalf("instances create: %s", msg)
 	}
 	sess := requireAPISession("create", *consoleFlag)
 	printUsing(stdout, sess)
@@ -360,9 +361,9 @@ func runInstancesCreate(args []string) {
 	if merr != nil {
 		log.Fatalf("instances create: %v", merr)
 	}
-	if *from != "" {
-		if err := sess.runSeededCreate(context.Background(), stdout, acct, app2, strings.TrimSpace(*host), strings.TrimSpace(*region),
-			strings.TrimSpace(*channel), strings.TrimSpace(*environment), strings.TrimSpace(*from), uint64(*at), message); err != nil {
+	if *from != "" || *seedFile != "" {
+		if err := sess.runSeededAny(context.Background(), stdout, acct, app2, strings.TrimSpace(*host), strings.TrimSpace(*region),
+			strings.TrimSpace(*channel), strings.TrimSpace(*environment), strings.TrimSpace(*from), *seedFile, uint64(*at), message); err != nil {
 			log.Fatalf("instances create: %v", err)
 		}
 		return
@@ -823,11 +824,11 @@ func runInstancesDelete(args []string) {
 	if merr != nil {
 		log.Fatalf("instances delete: %v", merr)
 	}
-	if err := sess.instanceDelete(context.Background(), acct, app2, strings.TrimSpace(*host), message); err != nil {
+	pending, err := sess.instanceDeleteAnswer(context.Background(), acct, app2, strings.TrimSpace(*host), message)
+	if err != nil {
 		log.Fatalf("instances delete: %v", err)
 	}
-	fmt.Fprintf(stdout, "%s %s — its route retires on the next reconcile pass; parked data stays\n",
-		colorFor(stdout).ok("deleted instance"), *host)
+	printInstanceDeleted(stdout, *host, pending)
 }
 
 // runInstancesSetUpstreams is `carlos instances set-upstreams` — the CLI

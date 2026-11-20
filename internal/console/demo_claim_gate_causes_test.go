@@ -99,7 +99,7 @@ func TestDemoClaimReadinessSeedRefusalCauses(t *testing.T) {
 			s, _, _ := claimTestServer(t)
 			claimActivationFixture(t, s)
 			tc.change(t, s)
-			if s.seedRegionReadyForEdges(t.Context(), s.cfg.Region, false, demoClaimEdge) == nil {
+			if s.seedRegionReadyForEdges(t.Context(), s.cfg.Region, false, nil, demoClaimEdge) == nil {
 				t.Fatal("fixture did not reach an existing seed refusal")
 			}
 			var output bytes.Buffer
@@ -198,7 +198,7 @@ func TestDemoClaimSeedCauseChecksPreserveAcceptance(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if ref := s.seedRegionReadyForEdges(t.Context(), s.cfg.Region, false, demoClaimEdge); ref != nil {
+			if ref := s.seedRegionReadyForEdges(t.Context(), s.cfg.Region, false, nil, demoClaimEdge); ref != nil {
 				t.Fatalf("existing refusal: %+v", ref)
 			}
 			if gates := s.demoClaimSeedGates(t.Context(), s.cfg.Region); len(gates) != 0 {

@@ -27,6 +27,7 @@ const (
 	DemoClaimProtocol   = 2
 	KindReplica         = "replica" // --from: a sibling's replica
 	KindImport          = "import"  // an uploaded snapshot
+	KindFile            = "file"    // an uploaded file, --from's states (fleet seeded create design §3.2)
 )
 
 // The states of spec §3.2.

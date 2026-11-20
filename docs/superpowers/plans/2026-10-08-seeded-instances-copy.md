@@ -93,7 +93,7 @@ Columns: id, file, text, status.
 | id | file | text | status |
 |---|---|---|---|
 | SD-N48 | internal/console/apiinstanceimport.go | bytes must be more than 0 and at most 4 GiB | approved |
-| SD-N49 | internal/console/apiinstanceimport.go | sha256 must be 64 lowercase hex characters | approved |
+| SD-N49 | internal/console/seedfile.go | sha256 must be 64 lowercase hex characters | approved |
 | SD-N50 | internal/console/apiinstanceimport.go | replaces must name the address the import takes over, as host:port | approved |
 | SD-N51 | internal/console/apiinstanceimport.go | the upload does not match the length and sha256 this import began with, so it was not kept. | approved |
 | SD-N52 | internal/console/apiinstanceimport.go | the upload is not a database that passes an integrity check, so it was not kept. | approved |
@@ -167,7 +167,7 @@ Columns: id, file, text, status.
 | SD-N109 | system_legacy_routes.go | the account and app they belong to, as <account>/<app> | approved |
 | SD-N110 | docs/site/cli.md | carlos system legacy-routes assign says which account and app the routes an operator filed by hand belong to. A route added with carlos add in direct mode is filed under the operator account, so its app name alone does not say whose it is. An import takes over such a route only when an assignment maps its name to the importing app. A name has one assignment, and it cannot change while an import under it is in progress, from when its old process is marked stopped until it is committed or aborted. | approved |
 | SD-N116 | internal/console/apilegacyroutes.go | could not save the legacy route assignment. Try again. | approved |
-| SD-N111 | docs/site/cli.md | carlos system seeds-floor publish sets the first release whose boxes can place a seed. Publish it once every box runs that release. Each box arms it within the hour, and from then on a box never recovers to an older build. Until every box in a region has armed it, carlos instances create --from and carlos instances import refuse there. | approved |
+| SD-N111 | docs/site/cli.md | carlos system seeds-floor publish sets the first release whose boxes can place a seed. Publish it once every box runs that release. Each box arms it within the hour, and from then on a box never recovers to an older build. Until every box in a region has armed it, carlos instances create --from, carlos instances create --seed-file and carlos instances import refuse there. | approved |
 | SD-N117 | internal/console/apiinstanceimport.go | a create takes from or import, not both. | approved |
 | SD-N118 | internal/console/apiinstanceimport.go | an import runs in this console's region, <console-region>. To run <host> elsewhere, import it here, commit it, and then run carlos move. | approved |
 | SD-N119 | internal/console/apiinstanceseed.go | <host> is app <label>'s platform apex. That app was created while this instance was being written, so the instance was not kept. | approved |

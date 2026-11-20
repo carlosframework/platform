@@ -29,7 +29,6 @@ import (
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
-	"github.com/carlosframework/platform/internal/seeds"
 )
 
 // ReconcileConfig is everything one pass reads its world through — the same
@@ -1960,7 +1959,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				// A --from seed this box minted is still running: its row
 				// goes first, and a later pass that finds no row rolls the
 				// seed back (seedreconcile.go).
-				if ok && rec.Seed.Kind == seeds.KindReplica {
+				if ok && abortRetiresRow(rec) {
 					retireAbortedSeedRow(ctx, reg, cfg, rec, existing)
 					continue
 				}

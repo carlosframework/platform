@@ -33,12 +33,23 @@ import (
 // box whose own local floor is unreadable publishes "" for its floor, and
 // must never be read as ready.
 func (s *Server) seedRegionReady(ctx context.Context, region string, oneBox bool) *doorRefusal {
-	return s.seedRegionReadyForEdges(ctx, region, oneBox, nil)
+	return s.seedRegionReadyForEdges(ctx, region, oneBox, nil, nil)
+}
+
+// seedProtocolRule is what a seed door newer than the first ones asks of
+// the floor and the boxes: the published floor's Min must reach min, else
+// the floor predates the door and belowFloor is the 409's sentence; and
+// every box must report at least min. The first doors pass nil and keep
+// seeds.RequiredProtocol.
+type seedProtocolRule struct {
+	min        int
+	belowFloor string
 }
 
 // Demo claims only use shared-pool edges. Other seed operations pass nil and
 // retain the region-wide checks, including layout and host-claim readiness.
-func (s *Server) seedRegionReadyForEdges(ctx context.Context, region string, oneBox bool, include func(edgesFilePlacementView) bool) *doorRefusal {
+// rule is a newer door's protocol (seedProtocolRule), nil for the first.
+func (s *Server) seedRegionReadyForEdges(ctx context.Context, region string, oneBox bool, rule *seedProtocolRule, include func(edgesFilePlacementView) bool) *doorRefusal {
 	region = s.homeRegionIn(region)
 	if s.cfg.HostClaim {
 		return seedClaimConsoleRefusal()
@@ -60,6 +71,12 @@ func (s *Server) seedRegionReadyForEdges(ctx context.Context, region string, one
 		return &doorRefusal{Status: http.StatusConflict, Msg: "This deployment has no seeds floor yet. An operator publishes it with carlos system seeds-floor publish."}
 	}
 	minProtocol := max(seeds.RequiredProtocol, floor.Min)
+	if rule != nil {
+		if floor.Min < rule.min {
+			return &doorRefusal{Status: http.StatusConflict, Msg: rule.belowFloor}
+		}
+		minProtocol = max(minProtocol, rule.min)
+	}
 	name := s.homeRegionOut(region)
 	if name == "" {
 		name = "the home region"

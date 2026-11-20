@@ -180,3 +180,20 @@ func TestClosedGateIsTheRegistrysClosedGate(t *testing.T) {
 		t.Fatalf("seeds.ClosedGate = %q, registry.ImportGateClosed = %q", ClosedGate, registry.ImportGateClosed)
 	}
 }
+
+func TestKindFileIsNotAKnownImport(t *testing.T) {
+	if KindFile != "file" {
+		t.Fatalf("KindFile = %q", KindFile)
+	}
+	for _, k := range []string{KindReplica, KindImport, KindDemoClaim} {
+		if k == KindFile {
+			t.Errorf("KindFile collides with %q", k)
+		}
+	}
+	id, _ := NewID()
+	r := RowSeed{ID: id, Kind: KindFile, SHA256: strings.Repeat("a", 64), Bytes: 1, State: StateReady}
+	got, err := ParseRowSeed(r.Encode())
+	if err != nil || got == nil || *got != r {
+		t.Fatalf("round trip = %+v, %v", got, err)
+	}
+}

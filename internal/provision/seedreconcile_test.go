@@ -556,3 +556,90 @@ func TestRelabelledSeedIsNotAdopted(t *testing.T) {
 		}
 	})
 }
+
+// Fleet seeded create (task 4): an aborted file seed rolls back as a --from
+// seed does. The row this box minted goes first, and the seed stays aborted
+// on that pass.
+func TestAbortedFileSeedRowRetiredFirst(t *testing.T) {
+	s, sqid := setup(t)
+	data := dirStore(t)
+	rec := seededRecord(t, s, sqid, seeds.KindFile, seeds.StateReady)
+	snap := seeds.SnapshotKey(rec.Host, rec.Seed.ID)
+	if _, err := data.Put(ctx, snap, []byte("db"), ""); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	if err := Reconcile(ctx, s, reg, nestedSeedCfg(data)); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reg, rec.Host)
+	if _, err := SetRecordSeed(ctx, s, rec.Account, rec.App, rec.Host, SeedAbort(rec.Seed.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reconcile(ctx, s, reg, nestedSeedCfg(data)); err != nil {
+		t.Fatal(err)
+	}
+	if rt, _ := reg.Get(rec.Host); rt != nil {
+		t.Fatalf("the aborted file seed's row is still up: %+v", rt)
+	}
+	requireSeedState(t, s, rec, seeds.StateAborted)
+	if _, _, err := data.Get(ctx, snap); err != nil {
+		t.Fatalf("the snapshot went with the row: %v", err)
+	}
+	if err := Reconcile(ctx, s, reg, nestedSeedCfg(data)); err != nil {
+		t.Fatal(err)
+	}
+	requireSeedState(t, s, rec, seeds.StateRolledBack)
+	if _, _, err := data.Get(ctx, snap); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("snapshot after the rollback: %v, want it deleted", err)
+	}
+}
+
+// With no row, the marker decides what happens to the local file, as for
+// --from: this seed's marker purges it, another seed's leaves it, and the
+// seed rolls back either way.
+func TestAbortedFileSeedPurgesItsMarkedLocal(t *testing.T) {
+	other, _ := seeds.NewID()
+	for _, c := range []struct {
+		name    string
+		marker  string
+		removed bool
+		steps   []string
+	}{
+		{name: "this seed", marker: "this", removed: true,
+			steps: []string{"read-marker", "fence", "read-marker", "remove-local", "lift"}},
+		{name: "another seed", marker: other, steps: []string{"read-marker"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, sqid := setup(t)
+			data := dirStore(t)
+			rec := seededRecord(t, s, sqid, seeds.KindFile, seeds.StateAborted)
+			snap := seeds.SnapshotKey(rec.Host, rec.Seed.ID)
+			if _, err := data.Put(ctx, snap, []byte("db"), ""); err != nil {
+				t.Fatal(err)
+			}
+			box := newDiskBox(t, s, rec)
+			box.proceed = true
+			cfg := diskSeedCfg(t, data, box)
+			db := NestedDBPath(cfg.DataDir, rec.Host)
+			if c.marker == "this" {
+				placeLocal(t, db, rec.Seed.ID)
+			} else {
+				placeLocal(t, db, c.marker)
+			}
+			if err := Reconcile(ctx, s, regWith(t), cfg); err != nil {
+				t.Fatal(err)
+			}
+			requireSeedState(t, s, rec, seeds.StateRolledBack)
+			if !reflect.DeepEqual(box.steps, c.steps) {
+				t.Fatalf("steps = %q, want %q", box.steps, c.steps)
+			}
+			if _, err := os.Lstat(db); errors.Is(err, os.ErrNotExist) != c.removed {
+				t.Fatalf("database at %s: %v; want removed %v", db, err, c.removed)
+			}
+			if _, _, err := data.Get(ctx, snap); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("snapshot: %v; want it deleted", err)
+			}
+		})
+	}
+}

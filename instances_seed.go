@@ -34,6 +34,9 @@ func seedCell(r apiInstanceRecord) string {
 	if s.Kind == "demo-claim" {
 		return s.Kind + " " + s.State
 	}
+	if cell, ok := fileSeedCell(s); ok {
+		return cell
+	}
 	switch s.State {
 	case "reserving":
 		return fmt.Sprintf("copying from %s", s.From)

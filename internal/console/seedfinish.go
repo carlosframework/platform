@@ -121,7 +121,9 @@ func (s *Server) finishSeedOnce(ctx context.Context, sqid, app, host, seedID str
 	if err := s.cfg.SeedData.Delete(ctx, seeds.SnapshotKey(host, seedID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("delete the snapshot of seed %s of %s: %w", seedID, host, err)
 	}
-	if rec.Seed.Kind == seeds.KindReplica || rec.Seed.DemoClaim() {
+	// A file seed places as a --from seed does, so its rollback may leave a
+	// replica too.
+	if rec.Seed.Kind == seeds.KindReplica || rec.Seed.Kind == seeds.KindFile || rec.Seed.DemoClaim() {
 		var gone bool
 		if etag, gone, err = s.deleteSeedReplica(ctx, rec, etag); err != nil {
 			return err

@@ -498,6 +498,7 @@ var copyInventory = map[string]map[string]int{
 		// write entry points pinned below.
 		"(*internal/console.Server).admitDBRead":                    1,
 		"(*internal/console.Server).applyUpdates":                   2,
+		"(*internal/console.Server).beginFileSeed":                  1,
 		"(*internal/console.Server).beginFrom":                      1,
 		"(*internal/console.Server).beginImport":                    1,
 		"(*internal/console.Server).createRecordWithLifetimeLocked": 1,

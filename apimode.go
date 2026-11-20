@@ -4472,19 +4472,6 @@ func (s *apiSession) telemetryGet(ctx context.Context, a apiAcct, app string) (t
 	return st, nil
 }
 
-// instanceDelete retires one instance record. Idempotent server-side (the
-// caller's goal is "not there"), so a 200 is the only success shape.
-func (s *apiSession) instanceDelete(ctx context.Context, a apiAcct, app, host string, messages ...string) error {
-	status, body, err := s.deleteJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)), messages...)
-	if err != nil {
-		return err
-	}
-	if status != http.StatusOK {
-		return apiErrorFromBody(status, body)
-	}
-	return nil
-}
-
 // instanceGet reads ONE instance record (GET …/instances/{host}). found is
 // false only on a 404, the console's answer for a host with no record; any
 // other failure is an error, never "absent" (canary --region relies on

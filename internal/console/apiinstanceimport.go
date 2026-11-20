@@ -38,6 +38,11 @@ type seedImportReq struct {
 	SHA256   string `json:"sha256"`
 	Bytes    int64  `json:"bytes"`
 	Replaces string `json:"replaces"`
+	// Kind is "" for an import and seeds.KindFile for a file seed (fleet
+	// seeded create, Decision D2): the begin rides this object so that an
+	// old console, which drops the field, refuses the body on its missing
+	// replaces before writing anything.
+	Kind string `json:"kind,omitempty"`
 }
 
 // importFailed is the import door's retry sentence (SD-N67).
@@ -71,14 +76,10 @@ func seedOneDoorRefusal(from, imp bool) *doorRefusal {
 // limit, the hash's spelling, and replaces as host:port with a port in
 // 1 to 65535.
 func importShapeRefusal(imp seedImportReq) *doorRefusal {
-	switch {
-	case imp.Bytes <= 0:
-		return &doorRefusal{Status: http.StatusBadRequest, Msg: importSizeRule}
-	case imp.Bytes > seedMaxBytes:
-		return &doorRefusal{Status: http.StatusRequestEntityTooLarge, Msg: importSizeRule}
-	case !sha256Hex.MatchString(imp.SHA256):
-		return &doorRefusal{Status: http.StatusBadRequest, Msg: "sha256 must be 64 lowercase hex characters"}
-	case !validReplaces(imp.Replaces):
+	if ref := seedSizeHashRefusal(imp); ref != nil {
+		return ref
+	}
+	if !validReplaces(imp.Replaces) {
 		return &doorRefusal{Status: http.StatusBadRequest, Msg: "replaces must name the address the import takes over, as host:port"}
 	}
 	return nil
@@ -97,7 +98,19 @@ func validReplaces(addr string) bool {
 // until the door is done, so that a begin which fails after writing its
 // record has rolled that record back and finished it (freeing the host)
 // before the refusal reaches the caller (preflight M2).
+//
+// A body whose kind is "file" is a file seed's begin (seedfile.go), and
+// any other kind is refused before anything is written.
 func (s *Server) createImport(w http.ResponseWriter, r *http.Request, c seedCreate, imp seedImportReq) {
+	switch imp.Kind {
+	case "":
+	case seeds.KindFile:
+		s.createFileSeed(w, r, c, imp)
+		return
+	default:
+		jsonError(w, http.StatusBadRequest, fileSeedKindCopy)
+		return
+	}
 	held := &heldResponse{header: w.Header()}
 	s.beginImport(held, r, c, imp)
 	held.flush(w, importFailed)
@@ -119,8 +132,7 @@ func (s *Server) beginImport(w http.ResponseWriter, r *http.Request, c seedCreat
 	if s.refuseHAImport(w, &c.rec) {
 		return
 	}
-	if s.cfg.SeedData == nil || s.cfg.HibernateBucket == "" {
-		ref := seedNoDataRefusal()
+	if ref := s.seedStorageRefusal(seeds.KindImport, c.rec.Region); ref != nil {
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
@@ -284,7 +296,7 @@ var (
 	// checkSeedDBConsole is the upload's integrity check (spec §5.2 step 3).
 	checkSeedDBConsole = lease.CheckDBContext
 	// importCheckDeadline bounds that check.
-	importCheckDeadline = 30 * time.Minute
+	importCheckDeadline = importCheckBudget
 	// importSpoolHook, when set, sees the spool once the body is read and
 	// before it is checked or removed.
 	importSpoolHook func(path string)
@@ -292,6 +304,11 @@ var (
 	// the record and before its reservation.
 	importReserveHook func(host string)
 )
+
+// importCheckBudget is the upload's integrity check's deadline, a constant
+// so that seedFileReserveTTL can be derived from it; importCheckDeadline is
+// its test seam.
+const importCheckBudget = 30 * time.Minute
 
 // importUploadReadDeadline is how long the upload's body may take to
 // arrive: up to 4 GiB, past the server's ReadTimeout. It covers the body
@@ -301,8 +318,9 @@ const importUploadReadDeadline = 60 * time.Minute
 // importGate is every import call's gate: the instance gate (cliRoute has
 // already applied the instance role), the claim console's refusal, the
 // host, the record, that the record is an import (SD-N59), and that it is
-// the import the caller names (SD-N60).
-func (s *Server) importGate(w http.ResponseWriter, r *http.Request) (principal string, acct *Account, app, host string, rec *provision.Record, ok bool) {
+// the import the caller names (SD-N60). upload is the PUT's: it alone
+// also takes a file seed, which has no stopped, commit or abort.
+func (s *Server) importGate(w http.ResponseWriter, r *http.Request, upload bool) (principal string, acct *Account, app, host string, rec *provision.Record, ok bool) {
 	principal, acct, app, ok = s.instanceGate(w, r)
 	if !ok {
 		return "", nil, "", "", nil, false
@@ -338,7 +356,7 @@ func (s *Server) importGate(w http.ResponseWriter, r *http.Request) (principal s
 		jsonError(w, ref.Status, ref.Msg)
 		return "", nil, "", "", nil, false
 	}
-	if !rec.Seed.Import() {
+	if !rec.Seed.Import() && !(upload && seedTakesUpload(rec.Seed)) {
 		ref := notAnImportRefusal(host)
 		jsonError(w, ref.Status, ref.Msg)
 		return "", nil, "", "", nil, false
@@ -368,6 +386,7 @@ type importUpload struct {
 	acct          *Account
 	app, host, by string
 	id            string
+	kind          string // the seed's: seeds.KindImport or seeds.KindFile
 	dir, spool    string
 	release       func()
 	// unit is the request's admitted unit, handed over before the
@@ -387,13 +406,13 @@ type importUpload struct {
 // for a 30-minute check and a 4 GiB put. The caller follows the record
 // until it is uploaded, or aborted with the reason in Seed.Reason.
 func (s *Server) handleAPIImportUpload(w http.ResponseWriter, r *http.Request) {
-	principal, acct, app, host, rec, ok := s.importGate(w, r)
+	principal, acct, app, host, rec, ok := s.importGate(w, r, true)
 	if !ok {
 		return
 	}
 	ctx := r.Context()
 	seed := rec.Seed
-	if s.refuseHAImport(w, rec) {
+	if s.refuseHASeed(w, rec, seed.Kind) {
 		return
 	}
 	if ref := staleUploadRefusal(host, rec, seed.ID); ref != nil {
@@ -407,13 +426,12 @@ func (s *Server) handleAPIImportUpload(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, importFailed)
 		return
 	}
-	if s.cfg.SeedData == nil || s.cfg.HibernateBucket == "" {
-		ref := seedNoDataRefusal()
+	if ref := s.seedStorageRefusal(seed.Kind, rec.Region); ref != nil {
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
 	checks, cancel := context.WithTimeout(ctx, instanceStoreTimeout)
-	ref := s.seedRegionReady(checks, rec.Region, true)
+	ref := s.seedUploadReady(checks, rec)
 	cancel()
 	if ref != nil {
 		jsonError(w, ref.Status, ref.Msg)
@@ -463,14 +481,14 @@ func (s *Server) handleAPIImportUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	spool := filepath.Join(dir, host+".db")
-	if !s.spoolImport(w, r, spool, seed) {
+	if !s.spoolImport(w, r, spool, seed, acct.Sqid, app) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]string{"state": "checking"})
 	handedOver = true
 	s.seedCopies.Add(1)
 	go s.runImportUpload(&importUpload{ctx: context.WithoutCancel(ctx), acct: acct, app: app, host: host, by: principal,
-		id: seed.ID, dir: dir, spool: spool, release: releaseScratch, unit: detachUnit(ctx)})
+		id: seed.ID, kind: seed.Kind, dir: dir, spool: spool, release: releaseScratch, unit: detachUnit(ctx)})
 }
 
 // readImportRecord reads host's record under instanceStoreTimeout.
@@ -481,10 +499,20 @@ func (s *Server) readImportRecord(ctx context.Context, sqid, app, host string) (
 	return rec, err
 }
 
-// awaitingUpload reports whether rec's seed is the import id, still
-// waiting for its upload.
+// awaitingUpload reports whether rec's seed is seed id, still waiting for
+// its upload: an import awaiting-upload, or a file seed still reserving.
 func awaitingUpload(rec *provision.Record, id string) bool {
-	return rec.Seed.Import() && rec.Seed.ID == id && rec.Seed.State == seeds.StateAwaitingUpload
+	seed := rec.Seed
+	if seed == nil || seed.ID != id {
+		return false
+	}
+	switch seed.Kind {
+	case seeds.KindImport:
+		return seed.State == seeds.StateAwaitingUpload
+	case seeds.KindFile:
+		return seed.State == seeds.StateReserving
+	}
+	return false
 }
 
 // notAnImportRefusal is SD-N59.
@@ -499,7 +527,7 @@ func staleUploadRefusal(host string, rec *provision.Record, id string) *doorRefu
 	switch {
 	case awaitingUpload(rec, id):
 		return nil
-	case !rec.Seed.Import():
+	case !seedTakesUpload(rec.Seed):
 		return notAnImportRefusal(host)
 	}
 	return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("%s is %s. It takes an upload only while it waits for one.", host, rec.Seed.State)}
@@ -508,8 +536,10 @@ func staleUploadRefusal(host string, rec *provision.Record, id string) *doorRefu
 // spoolImport reads the body into spool, never more than the declared
 // length and one byte, hashing as it writes, and reports whether it
 // matches begin's length and sha256. It has answered w when it reports
-// false.
-func (s *Server) spoolImport(w http.ResponseWriter, r *http.Request, spool string, seed *provision.SeedSource) bool {
+// false. A file seed whose upload does not match is aborted before the
+// answer (Paul, 2026-11-20): an import waits for the right file, a file
+// seed does not.
+func (s *Server) spoolImport(w http.ResponseWriter, r *http.Request, spool string, seed *provision.SeedSource, sqid, app string) bool {
 	host := r.PathValue("host")
 	// The server's ReadTimeout would cut a large body; this read gets an
 	// hour. Go drops the deadline once the body has been read.
@@ -542,6 +572,11 @@ func (s *Server) spoolImport(w http.ResponseWriter, r *http.Request, spool strin
 		jsonError(w, http.StatusBadGateway, importFailed)
 		return false
 	case tooLong != nil || n != seed.Bytes || hex.EncodeToString(h.Sum(nil)) != seed.SHA256:
+		if seed.Kind == seeds.KindFile {
+			s.abortFileSeed(r.Context(), sqid, app, host, seed.ID, fileSeedMismatchCopy, "mismatched upload")
+			jsonError(w, http.StatusUnprocessableEntity, fileSeedMismatchCopy)
+			return false
+		}
 		jsonError(w, http.StatusUnprocessableEntity, "the upload does not match the length and sha256 this import began with, so it was not kept.")
 		return false
 	}
@@ -553,9 +588,10 @@ func (s *Server) spoolImport(w http.ResponseWriter, r *http.Request, spool strin
 // the request, which has been answered. A failure moves the record to
 // aborted with the sentence the door would have answered in Seed.Reason
 // (SD-N52, SD-N61 or SD-N67), but only while the record still waits for
-// this upload (SeedAbortUploadBecause): an import that has moved on, by
-// another upload, an abort or a delete, is never touched, and neither is
-// a snapshot already at its key (fix round 1). On every exit it removes
+// this upload (SeedAbortUploadBecause, or SeedAbortFileUploadBecause for a
+// file seed, whose upload lands as ready rather than uploaded): an import
+// that has moved on, by another upload, an abort or a delete, is never
+// touched, and neither is a snapshot already at its key (fix round 1). On every exit it removes
 // the spool's directory and then releases the reservation, as runFrom
 // does.
 //
@@ -570,10 +606,16 @@ func (s *Server) runImportUpload(j *importUpload) {
 	defer j.release()
 	ctx := j.ctx
 	sqid, app, host := j.acct.Sqid, j.app, j.host
+	// A file seed has --from's states: its abort is only while it is
+	// reserving, and its upload publishes it ready (seedfile.go).
+	abortStep, landed := provision.SeedAbortUploadBecause, provision.SeedUploaded
+	if j.kind == seeds.KindFile {
+		abortStep, landed = provision.SeedAbortFileUploadBecause, provision.SeedPublishFile
+	}
 	abort := func(reason, why string) {
 		bg, cancel := context.WithTimeout(ctx, instanceStoreTimeout)
 		defer cancel()
-		_, err := provision.SetRecordSeed(bg, s.cfg.Releases, sqid, app, host, provision.SeedAbortUploadBecause(j.id, reason))
+		_, err := provision.SetRecordSeed(bg, s.cfg.Releases, sqid, app, host, abortStep(j.id, reason))
 		switch {
 		case errors.Is(err, provision.ErrSeedConflict), errors.Is(err, os.ErrNotExist):
 			log.Printf("console: import %s: seed %s moved on before its upload's %s was recorded; not aborted: %v", host, j.id, why, err)
@@ -639,7 +681,7 @@ func (s *Server) runImportUpload(j *importUpload) {
 	}
 	pctx, pcancel := context.WithTimeout(ctx, instanceStoreTimeout)
 	defer pcancel()
-	_, err = provision.SetRecordSeed(pctx, s.cfg.Releases, sqid, app, host, provision.SeedUploaded(j.id))
+	_, err = provision.SetRecordSeed(pctx, s.cfg.Releases, sqid, app, host, landed(j.id))
 	switch {
 	case errors.Is(err, provision.ErrSeedConflict), errors.Is(err, os.ErrNotExist):
 		log.Printf("console: import %s: seed %s moved on before it was marked uploaded; not aborted: %v", host, j.id, err)
@@ -647,6 +689,13 @@ func (s *Server) runImportUpload(j *importUpload) {
 	case err != nil:
 		log.Printf("console: import %s: record uploaded: %v", host, err)
 		abort(importFailed, "the record write")
+		return
+	}
+	if j.kind == seeds.KindFile {
+		s.auditActivity(j.acct, app, j.by, Activity{Action: "seed-file-uploaded", TargetType: "instance", Target: host,
+			Detail: fmt.Sprintf(fileSeedUploadedAudit, host)})
+		// Ready is the box's cue to place it: tell the boxes now.
+		s.bumpSerial(pctx)
 		return
 	}
 	s.auditActivity(j.acct, app, j.by, Activity{Action: "import-uploaded", TargetType: "instance", Target: host,
@@ -716,7 +765,7 @@ func (s *Server) importTransitionFailure(w http.ResponseWriter, app, host string
 // races an abort, a delete or a second stopped changes nothing but its own
 // answer; the check below only picks the sentence.
 func (s *Server) handleAPIImportStopped(w http.ResponseWriter, r *http.Request) {
-	principal, acct, app, host, rec, ok := s.importGate(w, r)
+	principal, acct, app, host, rec, ok := s.importGate(w, r, false)
 	if !ok {
 		return
 	}
@@ -764,7 +813,7 @@ func (s *Server) handleAPIImportStopped(w http.ResponseWriter, r *http.Request) 
 // edge checks on the app's own requests (spec §5.5), and this door never
 // sees it. Committed already answers 200, so a retried commit is safe.
 func (s *Server) handleAPIImportCommit(w http.ResponseWriter, r *http.Request) {
-	principal, acct, app, host, rec, ok := s.importGate(w, r)
+	principal, acct, app, host, rec, ok := s.importGate(w, r, false)
 	if !ok {
 		return
 	}
@@ -877,7 +926,7 @@ func (s *Server) readDeletedRecord(ctx context.Context, sqid, app, host string) 
 // is left to the next abort or the sweep. An abort that loses its race
 // re-reads once and answers by what won.
 func (s *Server) handleAPIImportAbort(w http.ResponseWriter, r *http.Request) {
-	principal, acct, app, host, rec, ok := s.importGate(w, r)
+	principal, acct, app, host, rec, ok := s.importGate(w, r, false)
 	if !ok {
 		return
 	}
@@ -948,8 +997,11 @@ func (s *Server) abortAnswered(w http.ResponseWriter, r *http.Request, sqid, app
 //     snapshot under seeds/<host>/<id>/, then the record).
 //   - rolled-back: finished here.
 //   - any other uncommitted state: 409, abort the import instead (SD-N57).
-//   - committed, a --from seed, an unseeded record, or a record that will
-//     not decode: the ordinary delete, conditional on the etag read here
+//   - a file seed reserving, aborted or rolled-back: aborted (or left
+//     aborting) and answered 202 with FS-13, or finished once rolled back
+//     (fileSeedDeleteRule); the box's rollback and the finish free it.
+//   - committed, a --from seed, any other file seed, an unseeded record,
+//     or a record that will not decode: the ordinary delete, conditional on the etag read here
 //     (deleteRead), answered as finished.
 //   - no record at all: finished, with nothing deleted (final review F7),
 //     except on a claim console, where the claim's retirement answers.
@@ -1008,6 +1060,12 @@ func (s *Server) importDeleteRule(w http.ResponseWriter, r *http.Request, acct *
 		// Stale under its slot, or corrupt: no import this console can
 		// finish; the ordinary delete, bound to this read.
 		rec = nil
+	}
+	// A file seed not yet ready is aborted, waited for or finished, never
+	// deleted outright (seedfile.go); a ready or placed one takes the
+	// ordinary delete, as --from's does.
+	if rec != nil && fileSeedUnreadied(rec.Seed) {
+		return s.fileSeedDeleteRule(w, r, acct, app, host, rec.Seed, again)
 	}
 	if rec == nil || !rec.Seed.Import() || rec.Seed.State == seeds.StateCommitted {
 		return s.deleteRead(w, r, acct, app, host, etag, again)

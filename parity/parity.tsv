@@ -64,7 +64,7 @@ features-set	config	gap	features set		wp-settings		The Features section prints t
 # instances
 instances-list	instances	both	instances list	GET /a/{sqid}/apps/{app}/instances ; GET /a/{sqid}/apps/{app}/instances/{host}			
 instances-enable	instances	gap	instances enable		wp-instances		
-instances-create	instances	gap	instances create [host, channel, environment, region, role, --from, --at, --restore]		wp-instances		The empty Running page prints the CLI command.
+instances-create	instances	gap	instances create [host, channel, environment, region, role, --from, --seed-file, --at, --restore]		wp-instances		The empty Running page prints the CLI command.
 instances-delete	instances	gap	instances delete		wp-instances		
 instances-set-channel	instances	gap	instances set-channel		wp-instances		
 instances-set-environment	instances	gap	instances set-environment		wp-instances		

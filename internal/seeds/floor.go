@@ -25,7 +25,14 @@ import (
 // to 1. Raising it opens nothing alone: a door opens only once an
 // operator publishes the seeds floor (spec §10 step 2).
 // 2 adds fresh demo-claim seeds. The ordinary doors still accept protocol 1.
-const ProtocolVersion = 2
+//
+// 3 adds file seeds: a box that places, and rolls back, a region file seed.
+const ProtocolVersion = 3
+
+// FileSeedProtocol is the protocol a region file seed needs of every box in
+// its region (fleet seeded create plan D1). A fleet file seed needs a higher
+// one, added with the fleet release.
+const FileSeedProtocol = 3
 
 // RequiredProtocol is what the console requires every box in the region to
 // report before it writes any seed state (spec §3.3).

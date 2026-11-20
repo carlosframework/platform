@@ -2219,7 +2219,7 @@ func-lines	internal/registry	(*Registry).haJournal	-	358
 func-lines	internal/release	PassFilter	-	399
 func-lines	internal/release	adoptHost	-	494
 func-lines	internal/team	TestFixture	-	421
-file-lines	.	apimode.go	-	4194
+file-lines	.	apimode.go	-	4184
 file-lines	.	apimode_test.go	-	3530	# raised: fdc912b (batch 2, #1123) landed before the ratchet; tests for the system update refusals
 file-lines	internal/activator	activator.go	-	3783	# raised: #1290 step 2c, the call to protectBeforeStart (its body and interface live in replicatebeforestart.go)
 file-lines	internal/activator	activator_test.go	-	5471

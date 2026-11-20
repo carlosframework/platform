@@ -2520,11 +2520,11 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	}
 	if seeded && s.haRegion(region) {
 		c := seedCreate{rec: rec, placed: placed, m: m, app: app}
-		if ref := seedPlacementRefusal(c); ref != nil {
+		if ref := seedDoorPlacementRefusal(c, req.Import); ref != nil {
 			jsonError(w, ref.Status, ref.Msg)
 			return
 		}
-		if req.Import != nil && s.refuseHAImport(w, &rec) {
+		if req.Import != nil && s.refuseHASeed(w, &rec, req.Import.Kind) {
 			return
 		}
 	}

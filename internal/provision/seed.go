@@ -61,15 +61,15 @@ func (s *SeedSource) Abandoned() bool {
 //     door's import rule can remove;
 //   - aborted, rolled-back: its rollback or its finish is still owed.
 //
-// Finished, and the only two: a --from seed at placed and an import at
-// committed. Any other kind and state is unfinished, including a state or a
+// Finished, and the only two shapes: a --from or file seed at placed and an
+// import at committed. Any other kind and state is unfinished, including a state or a
 // kind this build does not know and a pairing no door writes (a committed
 // --from seed).
 func (s *SeedSource) Unfinished() bool {
 	if s == nil {
 		return false
 	}
-	finished := (s.Kind == seeds.KindReplica && s.State == seeds.StatePlaced) ||
+	finished := ((s.Kind == seeds.KindReplica || s.Kind == seeds.KindFile) && s.State == seeds.StatePlaced) ||
 		((s.Import() || s.DemoClaim()) && s.State == seeds.StateCommitted)
 	return !finished
 }
@@ -166,6 +166,39 @@ func SeedPublishReplica(id, txid, sha string, bytes int64) func(*Record) error {
 	return seedStep(id, seeds.KindReplica, []string{seeds.StateReserving}, seeds.StateReady, func(s *SeedSource) {
 		s.TXID, s.SHA256, s.Bytes = txid, sha, bytes
 	})
+}
+
+// SeedPublishFile is the upload's last step for a file seed: reserving to
+// ready. The sha256 and length were set at begin and checked by the upload.
+func SeedPublishFile(id string) func(*Record) error {
+	return seedStep(id, seeds.KindFile, []string{seeds.StateReserving}, seeds.StateReady, nil)
+}
+
+// SeedAbortFileUploadBecause is SeedAbortUploadBecause for a file seed: only
+// while it is still reserving.
+func SeedAbortFileUploadBecause(id, reason string) func(*Record) error {
+	abort := SeedAbortBecause(id, reason)
+	return func(rec *Record) error {
+		if err := seedIn(rec, id, seeds.KindFile, seeds.StateReserving); err != nil {
+			return err
+		}
+		return abort(rec)
+	}
+}
+
+// SeedFail is a box's terminal placement failure (design §3.6): a file seed
+// from ready to aborted, with Reason. Never an import (SeedRefuse is
+// unchanged). It also accepts an aborted file seed and sets only Reason
+// (Decision D6), so a rollback that finds a copy can say so.
+func SeedFail(id, reason string) func(*Record) error {
+	return func(rec *Record) error {
+		if err := seedIn(rec, id, seeds.KindFile, seeds.StateReady, seeds.StateAborted); err != nil {
+			return err
+		}
+		rec.Seed.State = seeds.StateAborted
+		rec.Seed.Reason = reason
+		return nil
+	}
 }
 
 // SeedUploaded is the upload's last step (spec §5.2 step 5).
