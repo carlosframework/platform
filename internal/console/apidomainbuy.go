@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"os"
 	"time"
@@ -40,13 +41,25 @@ func (s *Server) checkDomainBuy(ctx context.Context, acct *Account, name, countr
 		return domainreg.Quote{}, &doorRefusal{Status: http.StatusUnprocessableEntity, Msg: domainBuyCopy["contactError"]}
 	}
 	if country == "" {
-		c, _, err := s.store.DomainContact(acct.ID)
-		if err != nil {
-			return domainreg.Quote{}, domainBuyUnavailable()
-		}
-		country = c.Country
+		country = s.defaultQuoteCountry(acct)
 	}
 	return s.admitDomainBuy(ctx, acct, name, country)
+}
+
+// defaultQuoteCountry is the country a quote assumes when the request names
+// none: the most recently used saved contact's, else "" (the catalog's
+// default currency). A failed read is "" too: the quote is only a default,
+// and the purchase confirms the price again under the billing hold.
+func (s *Server) defaultQuoteCountry(acct *Account) string {
+	contacts, err := s.store.SavedContacts(context.Background(), acct.ID)
+	if err != nil {
+		log.Printf("console: domain quote %s: saved contacts: %v", acct.Sqid, err)
+		return ""
+	}
+	if len(contacts) == 0 {
+		return ""
+	}
+	return contacts[0].Contact.Country
 }
 
 func (s *Server) liveDomainPurchaseRefusal(ctx context.Context, name string) *doorRefusal {
@@ -88,33 +101,44 @@ func (s *Server) handleAPIDomainPurchase(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var in struct {
-		Name     string             `json:"name"`
-		App      string             `json:"app"`
-		Contact  *registrar.Contact `json:"contact"`
-		Currency string             `json:"currency"`
-		Price    int64              `json:"price"`
+		Name      string             `json:"name"`
+		App       string             `json:"app"`
+		NotYet    bool               `json:"not_yet"`
+		Contact   *registrar.Contact `json:"contact"`
+		ContactID string             `json:"contact_id"`
+		Currency  string             `json:"currency"`
+		Price     int64              `json:"price"`
 	}
 	if !readJSONStrictLimit(w, r, &in, 16<<10) {
+		return
+	}
+	// An unpointed domain is never a silent default (§11.4): no app needs
+	// not_yet, and not_yet takes no app. Refused before anything is read.
+	if (in.App == "") != in.NotYet {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": domainAPICopy.ChooseApp, "code": "app"})
 		return
 	}
 	if ref := s.customDomainRefusal(acct, in.Name); ref != nil {
 		writeDoorRefusalJSON(w, r, ref)
 		return
 	}
-	var c registrar.Contact
-	if in.Contact != nil {
-		c = *in.Contact
-	} else {
-		var err error
-		c, _, err = s.store.DomainContact(acct.ID)
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	// A request names a saved contact (contact_id), a new one, or neither:
+	// then it buys with the most recently used saved contact, and with none
+	// saved the contact refusal asks for one. Both is the contact refusal.
+	sel := purchaseContactSelection{ID: in.ContactID, New: in.Contact}
+	if in.Contact == nil && in.ContactID == "" {
+		contacts, err := s.store.SavedContacts(ctx, acct.ID)
 		if err != nil {
 			writeDoorRefusalJSON(w, r, domainBuyUnavailable())
 			return
 		}
+		if len(contacts) > 0 {
+			sel.ID = contacts[0].ID
+		}
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-	defer cancel()
-	p, checkout, changed, ref := s.startDomainPurchase(ctx, acct, in.App, in.Name, c, addr, domainreg.Quote{Currency: in.Currency, Price: in.Price})
+	p, checkout, changed, ref := s.startDomainPurchase(ctx, acct, in.App, in.Name, sel, addr, domainreg.Quote{Currency: in.Currency, Price: in.Price})
 	if changed != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": ref.Msg, "code": "price_changed", "domain": changed.Domain, "currency": changed.Currency, "price": changed.Price, "available": true})
 		return
@@ -137,6 +161,10 @@ type domainPurchaseReply struct {
 	State       PurchaseState `json:"state"`
 	Reason      string        `json:"reason"`
 	DomainState string        `json:"domain_state"`
+	// Pointed is false for a purchase with no app: bought with Not yet, or
+	// one whose app went away (Unpointing, then Reason "app_gone"). Its
+	// domain_state stays empty, so a waiting caller ends at done.
+	Pointed bool `json:"pointed"`
 }
 
 func (s *Server) purchaseForAccount(w http.ResponseWriter, r *http.Request, acct *Account, app string) *DomainPurchase {
@@ -153,7 +181,7 @@ func (s *Server) purchaseForAccount(w http.ResponseWriter, r *http.Request, acct
 }
 func (s *Server) writeDomainPurchaseStatus(w http.ResponseWriter, r *http.Request, acct *Account, p *DomainPurchase) {
 	s.nudgePurchase(p.ID)
-	out := domainPurchaseReply{ID: p.ID, Domain: p.Domain, App: p.App, State: p.State, Reason: p.Reason}
+	out := domainPurchaseReply{ID: p.ID, Domain: p.Domain, App: p.App, State: p.State, Reason: p.Reason, Pointed: !purchaseNoApp(p)}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
 	out.DomainState = s.purchaseDomainState(ctx, acct, p)
@@ -180,4 +208,222 @@ func (s *Server) handleAPIDomainPurchaseStatus(w http.ResponseWriter, r *http.Re
 		return
 	}
 	s.writeDomainPurchaseStatus(w, r, acct, p)
+}
+
+// domainListAPIGate is the account list's gate (Plan 2a): a person who is
+// any member of the account, under the domains rate ceiling. It does not
+// need domainBuyReady: a domain registered elsewhere needs nothing bought.
+func (s *Server) domainListAPIGate(w http.ResponseWriter, r *http.Request) (string, *Account, bool) {
+	if !s.apiPerson(w, r) {
+		return "", nil, false
+	}
+	addr, acct, ok := s.apiAccount(w, r)
+	if !ok {
+		return "", nil, false
+	}
+	role, err := s.store.RoleContext(r.Context(), acct.ID, addr)
+	if err != nil || role == "" {
+		http.NotFound(w, r)
+		return "", nil, false
+	}
+	p, _ := principalFrom(r.Context())
+	if !s.allowDomains(p, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, domainBuyCopy["rate"])
+		return "", nil, false
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	return role, acct, true
+}
+
+type apiDomainAddress struct {
+	Host    string `json:"host"`
+	App     string `json:"app"`
+	InTrash bool   `json:"in_trash"`
+	State   string `json:"state"`
+}
+
+type apiDomainPurchaseRef struct {
+	ID    string        `json:"id,omitempty"` // owners only: the status door is theirs
+	State PurchaseState `json:"state"`
+}
+
+type apiAccountDomain struct {
+	Domain    string                `json:"domain"`
+	Bought    bool                  `json:"bought"`
+	Expires   *time.Time            `json:"expires,omitempty"`
+	Purchase  *apiDomainPurchaseRef `json:"purchase,omitempty"`
+	Addresses []apiDomainAddress    `json:"addresses"`
+}
+
+// handleAPIAccountDomains is GET /api/cli/accounts/{account}/domains: the
+// Domains page's cards (accountDomains) for `carlos domains list`.
+func (s *Server) handleAPIAccountDomains(w http.ResponseWriter, r *http.Request) {
+	role, acct, ok := s.domainListAPIGate(w, r)
+	if !ok {
+		return
+	}
+	cards, err := s.accountDomains(r.Context(), acct)
+	if err != nil {
+		log.Printf("console: api domains %s: %v", acct.Sqid, err)
+		jsonError(w, http.StatusServiceUnavailable, domainAPICopy.Unread)
+		return
+	}
+	out := make([]apiAccountDomain, 0, len(cards))
+	for _, c := range cards {
+		d := apiAccountDomain{Domain: c.Domain, Addresses: make([]apiDomainAddress, 0, len(c.Addresses))}
+		if c.Registration != nil {
+			d.Bought = true
+			expires := c.Registration.Expires.UTC()
+			d.Expires = &expires
+		}
+		if c.Purchase != nil {
+			d.Purchase = &apiDomainPurchaseRef{State: c.Purchase.State}
+			if role == RoleOwner {
+				d.Purchase.ID = c.Purchase.ID
+			}
+		}
+		for _, a := range c.Addresses {
+			d.Addresses = append(d.Addresses, apiDomainAddress{Host: a.Host, App: a.App, InTrash: a.AppInTrash, State: a.State})
+		}
+		out = append(out, d)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"domains": out})
+}
+
+// ---- saved contacts (Plan 2a): the owner's ----
+
+// domainContactsAPIGate is the saved-contact doors' gate, the API twin of
+// the browser's contactsGate: a person (the bearer credential stands in
+// for the browser's CSRF check), the owner (anyone else gets the neutral
+// 404) and the domains rate ceiling. Saved contacts are personal data, so
+// it does not need domainBuyReady: they stay listable and removable while
+// buying is off. The routes keep gateNoHostClaim, as the browser's do.
+func (s *Server) domainContactsAPIGate(w http.ResponseWriter, r *http.Request) (*Account, bool) {
+	if !s.apiPerson(w, r) {
+		return nil, false
+	}
+	addr, acct, ok := s.apiAccount(w, r)
+	if !ok {
+		return nil, false
+	}
+	role, err := s.store.RoleContext(r.Context(), acct.ID, addr)
+	if err != nil || role != RoleOwner {
+		http.NotFound(w, r)
+		return nil, false
+	}
+	p, _ := principalFrom(r.Context())
+	if !s.allowDomains(p, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, domainBuyCopy["rate"])
+		return nil, false
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	return acct, true
+}
+
+type apiSavedContact struct {
+	ID       string            `json:"id"`
+	Contact  registrar.Contact `json:"contact"`
+	LastUsed *time.Time        `json:"last_used,omitempty"`
+}
+
+func apiSavedContactOf(c SavedContact) apiSavedContact {
+	out := apiSavedContact{ID: c.ID, Contact: c.Contact}
+	if !c.LastUsed.IsZero() {
+		lu := c.LastUsed.UTC()
+		out.LastUsed = &lu
+	}
+	return out
+}
+
+func writeContactRefusal(w http.ResponseWriter) {
+	writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": domainBuyCopy["contactError"], "code": "contact"})
+}
+
+// handleAPIDomainContacts is GET .../domains/contacts: most recently used
+// first, the order a purchase with no contact picks from.
+func (s *Server) handleAPIDomainContacts(w http.ResponseWriter, r *http.Request) {
+	acct, ok := s.domainContactsAPIGate(w, r)
+	if !ok {
+		return
+	}
+	contacts, err := s.store.SavedContacts(r.Context(), acct.ID)
+	if err != nil {
+		log.Printf("console: api saved contacts %s: %v", acct.Sqid, err)
+		writeDoorRefusalJSON(w, r, domainBuyUnavailable())
+		return
+	}
+	out := make([]apiSavedContact, 0, len(contacts))
+	for _, c := range contacts {
+		out = append(out, apiSavedContactOf(c))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"contacts": out})
+}
+
+func (s *Server) handleAPIDomainContactAdd(w http.ResponseWriter, r *http.Request) {
+	acct, ok := s.domainContactsAPIGate(w, r)
+	if !ok {
+		return
+	}
+	var c registrar.Contact
+	if !readJSONStrictLimit(w, r, &c, 16<<10) {
+		return
+	}
+	if c.Validate() != nil {
+		writeContactRefusal(w)
+		return
+	}
+	sc, err := s.store.AddSavedContact(r.Context(), acct.ID, c, time.Now())
+	if err != nil {
+		log.Printf("console: api add saved contact %s: %v", acct.Sqid, err)
+		writeDoorRefusalJSON(w, r, domainBuyUnavailable())
+		return
+	}
+	writeJSON(w, http.StatusOK, apiSavedContactOf(sc))
+}
+
+// handleAPIDomainContactEdit is PUT .../domains/contacts/{id}. The store
+// bumps the version and clears the registrar handle; purchases already
+// started keep their frozen copy.
+func (s *Server) handleAPIDomainContactEdit(w http.ResponseWriter, r *http.Request) {
+	acct, ok := s.domainContactsAPIGate(w, r)
+	if !ok {
+		return
+	}
+	var c registrar.Contact
+	if !readJSONStrictLimit(w, r, &c, 16<<10) {
+		return
+	}
+	if c.Validate() != nil {
+		writeContactRefusal(w)
+		return
+	}
+	id := r.PathValue("id")
+	err := s.store.EditSavedContact(r.Context(), acct.ID, id, c)
+	switch {
+	case errors.Is(err, ErrSavedContactNotFound):
+		http.NotFound(w, r)
+	case err != nil:
+		log.Printf("console: api edit saved contact %s: %v", acct.Sqid, err)
+		writeDoorRefusalJSON(w, r, domainBuyUnavailable())
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{"id": id, "contact": c})
+	}
+}
+
+func (s *Server) handleAPIDomainContactRemove(w http.ResponseWriter, r *http.Request) {
+	acct, ok := s.domainContactsAPIGate(w, r)
+	if !ok {
+		return
+	}
+	id := r.PathValue("id")
+	err := s.store.RemoveSavedContact(r.Context(), acct.ID, id)
+	switch {
+	case errors.Is(err, ErrSavedContactNotFound):
+		http.NotFound(w, r)
+	case err != nil:
+		log.Printf("console: api remove saved contact %s: %v", acct.Sqid, err)
+		writeDoorRefusalJSON(w, r, domainBuyUnavailable())
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{"id": id, "removed": true})
+	}
 }

@@ -2395,7 +2395,7 @@ type page struct {
 	AccountReview AccountReview
 	MismatchCopy  MismatchCopy
 
-	ActiveNav string // account nav section this page sits in: "apps" | "fleet" | "team" | "billing" | "settings"
+	ActiveNav string // account nav section this page sits in: "apps" | "domains" | "fleet" | "team" | "billing" | "settings"
 
 	ActiveTab string // app pages: "overview" | "releases" | "instances" | "activity" | "settings"
 	AppName   string // app pages: the {app} segment, for the tab bar and eyebrow
@@ -2777,9 +2777,9 @@ type page struct {
 	Confirm *ConfirmView
 
 	// App Settings (appsettings.go): what the tab knows beyond the AppView.
-	Settings      *SettingsView
-	DomainBuy     *domainBuyView
-	DomainBuyCopy map[string]string
+	Settings *SettingsView
+	// The buy flow and the Domains pages (accountdomainspage.go).
+	domainPageFields
 
 	// /a/{sqid}/fleets/{fleet} (Task 9): the owner's own remote boxes,
 	// joined to their heartbeats, and the account's apps placed on this

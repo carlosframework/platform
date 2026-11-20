@@ -168,9 +168,10 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	s.deleteAccountNow(w, r, addr, acct)
 }
 
-// deletionRefused re-checks the refusals that DeleteAccount enforces, before
-// the bucket is touched, and answers whether it refused (the response is
-// written). They are cheap, and getting them in the wrong order is
+// deletionRefused re-checks the refusals that DeleteAccount enforces (the ops
+// account, apps, domains, platform links), before the bucket is touched, and
+// answers whether it refused (the response is written). They are cheap, and
+// getting them in the wrong order is
 // expensive: tombstoning an account the store then refuses to delete would
 // leave a live account marked retired, which the next reconcile pass would
 // act on by dropping its registry row.
@@ -214,6 +215,22 @@ func (s *Server) deletionRefused(w http.ResponseWriter, r *http.Request, acct *A
 			s.setFlash(w, "err", "Could not check whether this account still holds apps. Nothing was deleted.")
 		} else {
 			s.setFlash(w, "err", deletionAdvice(fmt.Errorf("console: still holds %d app(s)", n)))
+		}
+		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
+		return true
+	}
+	// A registered domain, or a purchase still under way, is the
+	// customer's: the account is refused, naming them, until each is
+	// transferred out or released (spec §4.3). From deleteAccountNow this
+	// runs under the billing hold retireForDeletion took, the hold every
+	// purchase is created under (it refuses a retiring account), so no
+	// purchase can start between this check and the deletion.
+	if doms, err := s.store.DomainObligations(r.Context(), acct.ID); err != nil || len(doms) > 0 {
+		if err != nil {
+			log.Printf("console: domain obligations of %s: %v", acct.Sqid, err)
+			s.setFlash(w, "err", accountDomainsCopy.Unreadable)
+		} else {
+			s.setFlash(w, "err", accountDomainsRefusal(doms))
 		}
 		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
 		return true
@@ -781,6 +798,9 @@ func transferAdvice(err error, target string) string {
 }
 
 func deletionAdvice(err error) string {
+	if errors.Is(err, errAccountHoldsDomains) {
+		return accountDomainsCopy.Count
+	}
 	if strings.Contains(err.Error(), "still holds") {
 		return "This account still holds apps. Move or retire them first — deleting an account " +
 			"never deletes an app."
@@ -795,6 +815,10 @@ func deletionAdvice(err error) string {
 // deletionAdvice matches it with errors.Is: matching "ops" in the message
 // also matched any store error that happened to contain those letters.
 var errOpsAccountUndeletable = errors.New("console: the ops account cannot be deleted")
+
+// errAccountHoldsDomains is DeleteAccount's refusal of an account holding a
+// registered domain or a purchase still under way (spec §4.3).
+var errAccountHoldsDomains = errors.New("console: the account holds domains")
 
 // ---- store ------------------------------------------------------------------
 
@@ -838,7 +862,9 @@ func (s *Store) TransferOwnership(accountID int64, from, to string, now time.Tim
 // DeleteAccount retires an account that owns nothing. It refuses the ops
 // account (id 1 is the platform's own) and refuses while any app is still
 // homed here — an account row is cheap to delete and an app's objects, routes
-// and domains are not, so the two are never destroyed by one click.
+// and domains are not, so the two are never destroyed by one click. It
+// refuses too while the account holds a registered domain or a purchase
+// still under way (errAccountHoldsDomains, spec §4.3).
 //
 // The accounts ROW is MARKED (deleted_at set), never removed — this is the
 // console's own path, and the identical resurrection hole the spec's §8
@@ -867,12 +893,21 @@ func (s *Store) DeleteAccount(accountID int64, now time.Time) error {
 		return err
 	}
 	defer tx.Rollback()
-	var apps int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM apps WHERE account_id = ?`, accountID).Scan(&apps); err != nil {
+	// What the account still holds, in one read inside the transaction
+	// (deletionRefused asked first): its apps, and its domains, a
+	// registration or a live purchase each (DomainObligations' set).
+	var apps, doms int
+	if err := tx.QueryRow(`SELECT (SELECT COUNT(*) FROM apps WHERE account_id = ?),
+ (SELECT COUNT(*) FROM (SELECT domain FROM domain_registrations WHERE account_id = ?
+ UNION SELECT domain FROM domain_purchases WHERE account_id = ? AND `+liveDomainPurchaseSQL+`))`,
+		accountID, accountID, accountID).Scan(&apps, &doms); err != nil {
 		return err
 	}
 	if apps > 0 {
 		return fmt.Errorf("console: this account still holds %d app(s)", apps)
+	}
+	if doms > 0 {
+		return fmt.Errorf("console: this account has %d domain(s) registered or being bought: %w", doms, errAccountHoldsDomains)
 	}
 	// A platform account is never deleted while it has a live customer or a
 	// promised one (a pending mint): either would be left linked to nothing.
@@ -902,6 +937,11 @@ func (s *Store) DeleteAccount(accountID int64, now time.Time) error {
 		`DELETE FROM getting_started_marks WHERE account_id = ?`,
 		`DELETE FROM memberships WHERE account_id = ?`,
 		`DELETE FROM invites WHERE account_id = ?`,
+		// Domain contacts are personal data nothing reads once the account
+		// is gone; its registrations (none, checked above) keep their own
+		// registrant copy.
+		`DELETE FROM domain_saved_contacts WHERE account_id = ?`,
+		`DELETE FROM domain_contacts WHERE account_id = ?`,
 	} {
 		if _, err := tx.Exec(stmt, accountID); err != nil {
 			return err

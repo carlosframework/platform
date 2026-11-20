@@ -495,6 +495,8 @@ func perfTargets(fx *consoleFixture) map[string][]perfTarget {
 		"GET /a/{sqid}/{$}":                         ok(fx.path("/")),
 		"GET /a/{sqid}/index":                       ok(fx.path("/index")),
 		"GET /a/{sqid}/apps/new":                    ok(fx.path("/apps/new")),
+		"GET /a/{sqid}/domains":                     ok(fx.path("/domains")),
+		"GET /a/{sqid}/domains/{domain}":            ok(fx.path("/domains/example.com")),
 		"GET /a/{sqid}/fleet":                       ok(fx.path("/fleet")),
 		"GET /a/{sqid}/fleet/byo":                   ok(fx.path("/fleet/byo")),
 		"GET /a/{sqid}/fleets/{fleet}":              ok(fx.path("/fleets/fleet-a")),
@@ -522,11 +524,19 @@ func perfTargets(fx *consoleFixture) map[string][]perfTarget {
 	for _, p := range []string{"/fleet/billing", "/fleet/billing/accounts", "/fleet/billing/payments"} {
 		m[p] = []perfTarget{{Path: p, Expect: http.StatusNotFound}}
 	}
-	// The walk also leaves domain buying unconfigured. All three pages
-	// answer domainBuyBrowserGate's 404 before any purchase or provider read.
+	// The walk also leaves domain buying unconfigured. The account's three
+	// pages answer domainBuyAccountGate's 404 before any purchase or
+	// provider read. The old app-scoped pages only redirect: the buy page
+	// at once, a purchase after reading it (an unknown one is the 404).
 	for _, p := range []string{"buy", "purchases/{id}", "purchases/{id}/status"} {
+		m["GET /a/{sqid}/domains/"+p] = []perfTarget{{
+			Path: fx.path("/domains/" + strings.ReplaceAll(p, "{id}", "dp_0000000000000001")), Expect: http.StatusNotFound}}
+		want := http.StatusNotFound
+		if p == "buy" {
+			want = http.StatusSeeOther
+		}
 		m["GET /a/{sqid}/apps/{app}/domains/"+p] = []perfTarget{{
-			Path: app + "/domains/" + strings.ReplaceAll(p, "{id}", "dp_0000000000000001"), Expect: http.StatusNotFound}}
+			Path: app + "/domains/" + strings.ReplaceAll(p, "{id}", "dp_0000000000000001"), Expect: want}}
 	}
 	for _, tab := range []string{"account-review", "activity", "analytics", "availability", "errors",
 		"instances", "logs", "logs/data", "protection", "protection/data", "settings"} {

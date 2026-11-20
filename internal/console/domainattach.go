@@ -402,12 +402,11 @@ func (s *Server) detachDomain(ctx context.Context, acct *Account, app, host, pri
 	if msg, status := s.controlPlaneRefusal(acct, app, "detached"); msg != "" {
 		return &doorRefusal{Status: status, Msg: msg}
 	}
-	notAttached := &doorRefusal{Status: http.StatusNotFound, Msg: "not attached to this app"}
 	// A host that is not even a hostname cannot be a claim key: refuse it
 	// here rather than handing it to a store as a key segment.
 	host, ok := domains.NormalizeAliasHost(host)
 	if !ok {
-		return notAttached
+		return domainNotAttached()
 	}
 	// A platform hostname's claim is the operator's to release (#209).
 	// Decided from the name alone, before the claim is read, so it says
@@ -420,12 +419,29 @@ func (s *Server) detachDomain(ctx context.Context, acct *Account, app, host, pri
 	if s.domainHostPolicy(namespaceView{}, host, acct.Sqid) == hostPlatform && !s.platformOperator(principal) {
 		return &doorRefusal{Status: http.StatusForbidden, Msg: platformOperatorMsg}
 	}
+	return s.releaseDomainHost(ctx, acct, app, host, principal)
+}
+
+func domainNotAttached() *doorRefusal {
+	return &doorRefusal{Status: http.StatusNotFound, Msg: "not attached to this app"}
+}
+
+// releaseDomainHost is detach's removal, after detach's own door checks: it
+// reads host's claim and, only when it is acct's app's, removes the
+// first-route record behind it (if any) and then the claim, announcing the
+// change. Anything else (no claim, another account's or another app's) is
+// the 404 refusal, with nothing touched. A finished purchase whose app has
+// gone releases its hosts through it too (finishPurchaseUnpointed), and so
+// does pointing a bought domain over a purged app's claim
+// (takeOverPurgedClaim). host is already normalized.
+func (s *Server) releaseDomainHost(ctx context.Context, acct *Account, app, host, principal string) *doorRefusal {
 	if lifetimesUnit(ctx) {
 		// Admitted on: the claim read, the record and the claim release
 		// run inside the app lock and the hostname exclusion, the same two
 		// every attach of the hostname holds from its claim to its record.
 		defer s.lockAppHost(acct.Sqid, app, host)()
 	}
+	notAttached := domainNotAttached()
 	claim, err := domains.GetClaim(ctx, s.cfg.Releases, host)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -438,7 +454,8 @@ func (s *Server) detachDomain(ctx context.Context, acct *Account, app, host, pri
 	if claim.Account != acct.Sqid || claim.App != app {
 		return notAttached
 	}
-	if claim.Route == "" && lifetimesUnit(ctx) {
+	firstRoute := claim.Route == ""
+	if firstRoute && lifetimesUnit(ctx) {
 		// First-route, admitted on: the record retires through its
 		// tombstone inside the two locks held above, before the claim.
 		ref, err := s.detachRetireLocked(ctx, acct.Sqid, app, host)
@@ -450,7 +467,7 @@ func (s *Server) detachDomain(ctx context.Context, acct *Account, app, host, pri
 		if ref != nil {
 			return ref
 		}
-	} else if claim.Route == "" {
+	} else if firstRoute {
 		// First-route: the record goes before the claim, the mirror of
 		// attach. A record left behind by a released claim would keep a
 		// route alive for a host anyone may now claim.

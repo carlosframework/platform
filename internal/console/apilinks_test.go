@@ -487,7 +487,13 @@ func TestLinkedPolicyCoversEveryAppRoute(t *testing.T) {
 var linkedBodyAppDoors = map[string]string{
 	// Guarded with linkedRefusalFor.
 	"POST /api/cli/accounts/{account}/domains/purchases": "startDomainPurchase refuses a linked app with LD-C12 before any billing; the completion's attachDomain refuses it too",
-	"POST /a/{sqid}/fleets/{fleet}/place":                "placeAppTarget refuses a linked app with LD-C11",
+	"POST /a/{sqid}/domains/buy":                         "startDomainPurchase refuses a linked app with LD-C12 before any billing; the completion's attachDomain refuses it too",
+	// Cannot act on a linked app: the app only preselects step 2, whose
+	// choices are domainActionApps (no linked app); the purchase door
+	// above guards whatever is posted.
+	"GET /a/{sqid}/domains/buy":           "the app only preselects step 2, which never offers a linked app; nothing is written",
+	"POST /a/{sqid}/domains/buy/check":    "the app only travels on to step 2's preselection; the search writes nothing",
+	"POST /a/{sqid}/fleets/{fleet}/place": "placeAppTarget refuses a linked app with LD-C11",
 	// Cannot act on a linked app.
 	"POST /a/{sqid}/trash/restore":         "acts only on a trashed row; linked rows are never trashed",
 	"POST /a/{sqid}/trash/delete":          "acts only on a trashed row; linked rows are never trashed",
@@ -666,6 +672,14 @@ var linkedAllowAnswers = map[string]int{
 	// row, so they stay editable; each redirects back with its flash.
 	"POST /a/{sqid}/apps/{app}/analytics/setting":  http.StatusSeeOther,
 	"POST /a/{sqid}/apps/{app}/protection/setting": http.StatusSeeOther,
+	// The old app-scoped buy routes only redirect to the account's: the
+	// buy page and its stale posts at once; a purchase URL after reading
+	// the purchase, which the walk's placeholder ID is not.
+	"GET /a/{sqid}/apps/{app}/domains/buy":                   http.StatusSeeOther,
+	"POST /a/{sqid}/apps/{app}/domains/check":                http.StatusSeeOther,
+	"POST /a/{sqid}/apps/{app}/domains/buy":                  http.StatusSeeOther,
+	"GET /a/{sqid}/apps/{app}/domains/purchases/{id}":        http.StatusNotFound,
+	"GET /a/{sqid}/apps/{app}/domains/purchases/{id}/status": http.StatusNotFound,
 }
 
 // linkedAllowForm and linkedAllowQuery are the fields an allowed door needs

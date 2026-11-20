@@ -412,6 +412,24 @@
   .envvar-panel { padding: 0 0.9rem 0.6rem; }
   .envvar-panel .settings-row { margin: 0; }
   .envvar-panel input[type=text], .envvar-panel input[type=password] { flex: 1; min-width: 8rem; }
+
+  .domain-head { flex-wrap: wrap; row-gap: 0.2rem; background-color: var(--panel-cool); border-bottom: 1px solid var(--rule); }
+  .domain-head .envvar-name { font-weight: 600; }
+  .domain-head .envvar-value { flex: 1 1 14rem; white-space: normal; }
+  .domain-head .chip { margin: 0; }
+
+  .contact-pick .envvar-row { align-items: center; cursor: pointer; }
+  .contact-pick input { margin: 0; accent-color: var(--accent); }
+  .contact-find { margin: 0 0 0.6rem; width: 100%; max-width: 24rem; box-sizing: border-box; }
+  .newcontact { display: none; }
+  form:has(#contact-new:checked) .newcontact { display: block; }
+  .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: 0.75rem 1rem; margin: 0.25rem 0 1rem; }
+  .fields p { margin: 0; }
+  .fields label { display: block; font-size: 0.9rem; font-weight: 600; margin: 0 0 0.25rem; }
+  .fields :is(input, select) { width: 100%; box-sizing: border-box; }
+
+  .addr-rows .envvar > summary, .addr-rows .envvar-row { flex-wrap: wrap; row-gap: 0.3rem; }
+  .addr-rows .envvar-value { flex: 1 0 auto; }
   .envhead { margin: 1.75rem 0 0.15rem; }
   .envhead + .small { margin: 0 0 0.6rem; }
   .addvar { margin: 0.6rem 0 0.25rem; }
@@ -493,6 +511,8 @@
   }
   .tile-value { font-size: 1.6rem; font-weight: 600; margin: 0; }
   .tile-detail { color: var(--muted); font-size: 0.8rem; margin: 0.25rem 0 0; }
+
+  .tile-warn .tile-value { color: var(--warn, #a6790f); }
 
   .chip {
     display: inline-block; font-family: var(--mono); font-size: 0.78rem; font-weight: 500;
@@ -1169,6 +1189,7 @@
   <div class="mobile-back"><a href="/a/shop/index#nav-apps" rel="up">shop</a></div>
   <nav>
     <span class="account-links"><a href="/a/shop/" aria-current="page">Apps</a>
+    <a href="/a/shop/domains">Domains</a>
     <a href="/a/shop/fleet">Fleet</a>
     <a href="/a/shop/team">Team</a>
     <a href="/a/shop/settings">Settings</a>

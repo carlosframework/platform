@@ -320,7 +320,7 @@ func TestDomainsBuyDoorErrors(t *testing.T) {
 				case "check":
 					_, err = s.postDomainCheck(context.Background(), apiAcct{Seg: "bab"}, "shop.com", "")
 				case "purchase":
-					_, err = s.postDomainPurchase(context.Background(), apiAcct{Seg: "bab"}, "shop.com", "shop", nil, domainQuoteResp{Currency: "eur", Price: 1299})
+					_, err = s.postDomainPurchase(context.Background(), apiAcct{Seg: "bab"}, domainPurchaseReq{Name: "shop.com", App: "shop"}, domainQuoteResp{Currency: "eur", Price: 1299})
 				case "status":
 					_, err = s.getDomainPurchase(context.Background(), apiAcct{Seg: "bab"}, "p1")
 				}
@@ -362,7 +362,7 @@ func TestDomainsBuyAPIExactAccountAndEscapedID(t *testing.T) {
 			case "check":
 				_, err = s.postDomainCheck(context.Background(), a, "shop.com", "")
 			case "purchase":
-				_, err = s.postDomainPurchase(context.Background(), a, "shop.com", "shop", nil, domainQuoteResp{Currency: "eur", Price: 1299})
+				_, err = s.postDomainPurchase(context.Background(), a, domainPurchaseReq{Name: "shop.com", App: "shop"}, domainQuoteResp{Currency: "eur", Price: 1299})
 			case "status":
 				_, err = s.getDomainPurchase(context.Background(), a, "p/1")
 			}
@@ -664,5 +664,199 @@ func TestDomainsBuyContactFileCountryWithYes(t *testing.T) {
 				t.Fatalf("checks=%d purchases=%d output=%s", checks, purchases, out)
 			}
 		})
+	}
+}
+
+// ---- Plan 2a Task 10: --app or --not-yet, saved contacts, ending at done ----
+
+const savedContactsJSON = `{"contacts":[
+ {"id":"dc_recent","contact":{"first_name":"Ada","last_name":"Lovelace","email":"ada@example.com","phone_country_code":"44","phone":"2071234567","street":"Example Road","city":"London","postal_code":"N1 1AA","country":"GB"}},
+ {"id":"dc_older","contact":{"first_name":"Jane","last_name":"Buyer","email":"buyer@example.test","phone_country_code":"353","phone":"871234567","street":"Main Street","city":"Dublin","postal_code":"D01 A123","country":"IE"}}]}`
+
+func TestDomainsBuyNeedsAppOrNotYet(t *testing.T) {
+	for name, args := range map[string][]string{
+		"neither":       {},
+		"both":          {"--app", "shop", "--not-yet"},
+		"contacts both": {"--app", "shop", "--contact", "dc_recent", "--contact-file", "contact.json"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var requests atomic.Int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				http.Error(w, "unexpected request", http.StatusInternalServerError)
+			}))
+			defer ts.Close()
+			scratch := t.TempDir()
+			creds := filepath.Join(scratch, "credentials")
+			writeTestCredential(t, creds, ts.URL)
+			argv := append([]string{"domains", "buy", "shop.com", "--account", "bab", "--console", ts.URL, "--yes"}, args...)
+			cmd := exec.Command(buildCarlos(t), argv...)
+			cmd.Dir = scratch
+			cmd.Env = carlosTestEnv(t, "CARLOS_CREDENTIALS="+creds, "CARLOS_DEPLOYMENT_BUCKET=", "CARLOS_DEPLOYMENT_DIR=", "CARLOS_CONFIG=")
+			out, err := cmd.CombinedOutput()
+			if err == nil || requests.Load() != 0 || !strings.Contains(string(out), "buy needs --app or --not-yet") {
+				t.Fatalf("requests=%d err=%v output=%s", requests.Load(), err, out)
+			}
+		})
+	}
+}
+
+// contactsBuyServer serves the saved contacts, the check (recording its
+// country) and the purchase (recording its body).
+func contactsBuyServer(t *testing.T, country *string, purchase *map[string]json.RawMessage) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET "+buyTestPath+"/contacts", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, savedContactsJSON)
+	})
+	mux.HandleFunc("POST "+buyTestPath+"/check", func(w http.ResponseWriter, r *http.Request) {
+		var in struct{ Name, Country string }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			t.Error(err)
+		}
+		*country = in.Country
+		fmt.Fprint(w, `{"domain":"shop.com","available":true,"price":1299,"currency":"eur"}`)
+	})
+	mux.HandleFunc("POST "+buyTestPath+"/purchases", func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(purchase); err != nil {
+			t.Error(err)
+		}
+		fmt.Fprint(w, `{"id":"p1","state":"awaiting_payment","checkout_url":"https://checkout.example/p1"}`)
+	})
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+// TestDomainsBuyUsesLastContactAndNamesIt: with no contact flag the most
+// recently used saved contact is bought with, named in the confirm line
+// and sent by id; --contact picks another; an unknown id buys nothing.
+func TestDomainsBuyUsesLastContactAndNamesIt(t *testing.T) {
+	for _, tc := range []struct{ name, flag, wantID, wantName, wantCountry string }{
+		{"last used", "", "dc_recent", "Ada Lovelace", "GB"},
+		{"--contact", "dc_older", "dc_older", "Jane Buyer", "IE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var country string
+			var purchase map[string]json.RawMessage
+			ts := contactsBuyServer(t, &country, &purchase)
+			var out bytes.Buffer
+			o := buyTestOptions(&out)
+			o.yes, o.terminal, o.noWait, o.contactID = false, true, true, tc.flag
+			o.in = strings.NewReader("y\n")
+			if err := domainsBuy(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "shop.com", "shop", o); err != nil {
+				t.Fatalf("%v\n%s", err, &out)
+			}
+			confirm := ""
+			for _, line := range strings.Split(out.String(), "\n") {
+				if strings.Contains(line, "[y/N]") {
+					confirm = line
+				}
+			}
+			if !strings.Contains(confirm, tc.wantName) {
+				t.Fatalf("confirm line %q does not name %s:\n%s", confirm, tc.wantName, &out)
+			}
+			if country != tc.wantCountry {
+				t.Fatalf("check country %q, want %q", country, tc.wantCountry)
+			}
+			var id string
+			json.Unmarshal(purchase["contact_id"], &id)
+			if _, sent := purchase["contact"]; sent || id != tc.wantID {
+				t.Fatalf("purchase body %v", purchase)
+			}
+		})
+	}
+	t.Run("unknown id", func(t *testing.T) {
+		var country string
+		var purchase map[string]json.RawMessage
+		ts := contactsBuyServer(t, &country, &purchase)
+		var out bytes.Buffer
+		o := buyTestOptions(&out)
+		o.contactID = "dc_nope"
+		err := domainsBuy(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "shop.com", "shop", o)
+		if err == nil || !strings.Contains(err.Error(), "dc_nope") || purchase != nil {
+			t.Fatalf("err=%v purchase=%v", err, purchase)
+		}
+	})
+	t.Run("with --yes", func(t *testing.T) {
+		var country string
+		var purchase map[string]json.RawMessage
+		ts := contactsBuyServer(t, &country, &purchase)
+		var out bytes.Buffer
+		o := buyTestOptions(&out)
+		o.noWait = true
+		if err := domainsBuy(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "shop.com", "shop", o); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), "Ada Lovelace") {
+			t.Fatalf("--yes does not name the contact:\n%s", &out)
+		}
+	})
+}
+
+// notPointedServer buys with no contacts saved and answers every status
+// poll with done, pointed false.
+func notPointedServer(t *testing.T, reason string, purchase *map[string]json.RawMessage, polls *int) *httptest.Server {
+	t.Helper()
+	return buyTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(purchase); err != nil {
+			t.Error(err)
+		}
+		fmt.Fprint(w, `{"id":"p1","state":"awaiting_payment","checkout_url":"https://checkout.example/p1"}`)
+	}, func(w http.ResponseWriter, r *http.Request) {
+		*polls++
+		json.NewEncoder(w).Encode(map[string]any{"id": "p1", "domain": "shop.com", "app": "", "state": "done", "reason": reason, "domain_state": "", "pointed": false})
+	})
+}
+
+func TestDomainsBuyNotYetEndsAtDone(t *testing.T) {
+	var purchase map[string]json.RawMessage
+	polls := 0
+	ts := notPointedServer(t, "", &purchase, &polls)
+	var out bytes.Buffer
+	o := buyTestOptions(&out)
+	o.notYet = true
+	start := o.now()
+	if err := domainsBuy(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "shop.com", "", o); err != nil {
+		t.Fatalf("%v\n%s", err, &out)
+	}
+	var app string
+	var notYet bool
+	json.Unmarshal(purchase["app"], &app)
+	json.Unmarshal(purchase["not_yet"], &notYet)
+	if app != "" || !notYet {
+		t.Fatalf("purchase body %v", purchase)
+	}
+	if polls != 1 || o.now().Sub(start) != domainBuyPollInterval {
+		t.Fatalf("polls=%d waited=%v: done with pointed false must end at once", polls, o.now().Sub(start))
+	}
+	got := out.String()
+	for _, want := range []string{"done", "not pointed at an app", "carlos domains point shop.com --app"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("output missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "domain: ") || strings.Contains(got, "background") {
+		t.Fatalf("waited for a domain state:\n%s", got)
+	}
+}
+
+func TestDomainsBuyAppGoneEndsAtDoneAndSaysSo(t *testing.T) {
+	var purchase map[string]json.RawMessage
+	polls := 0
+	ts := notPointedServer(t, "app_gone", &purchase, &polls)
+	var out bytes.Buffer
+	o := buyTestOptions(&out)
+	if err := domainsBuy(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "shop.com", "shop", o); err != nil {
+		t.Fatalf("%v\n%s", err, &out)
+	}
+	if polls != 1 {
+		t.Fatalf("polls=%d", polls)
+	}
+	got := out.String()
+	for _, want := range []string{"shop went away", "not pointed at an app", "carlos domains point shop.com --app"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("output missing %q:\n%s", want, got)
+		}
 	}
 }

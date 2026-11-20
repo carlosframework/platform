@@ -37,9 +37,6 @@ route GET /a/{sqid}/apps/{app}/analytics
 route GET /a/{sqid}/apps/{app}/analytics/live
 route GET /a/{sqid}/apps/{app}/availability
 route GET /a/{sqid}/apps/{app}/deployments
-route GET /a/{sqid}/apps/{app}/domains/buy
-route GET /a/{sqid}/apps/{app}/domains/purchases/{id}
-route GET /a/{sqid}/apps/{app}/domains/purchases/{id}/status
 route GET /a/{sqid}/apps/{app}/errors
 route GET /a/{sqid}/apps/{app}/index
 route GET /a/{sqid}/apps/{app}/instances
@@ -57,6 +54,8 @@ route GET /a/{sqid}/apps/{app}/source
 route GET /a/{sqid}/billing
 route GET /a/{sqid}/billing/continue
 route GET /a/{sqid}/billing/done
+route GET /a/{sqid}/domains
+route GET /a/{sqid}/domains/{domain}
 route GET /a/{sqid}/fleet
 route GET /a/{sqid}/fleet/byo
 route GET /a/{sqid}/fleets/{fleet}
@@ -74,7 +73,7 @@ route GET /alerts/snooze/{token}
 route GET /alerts/unsubscribe/{token}
 route GET /api/box/interactive/{id}
 route GET /api/box/runs/{id}
-route GET /api/cli/accounts/{account}/domains/purchases/{id}
+route GET /api/cli/accounts/{account}/domains
 route GET /api/cli/accounts/{account}/plan
 route GET /api/cli/accounts/{account}/platform
 route GET /api/cli/platform/{account}/customers
@@ -204,8 +203,6 @@ route POST /a/{sqid}/apps/{app}/control-plane/clear
 route POST /a/{sqid}/apps/{app}/control-plane/set
 route POST /a/{sqid}/apps/{app}/delete
 route POST /a/{sqid}/apps/{app}/domains/attach
-route POST /a/{sqid}/apps/{app}/domains/buy
-route POST /a/{sqid}/apps/{app}/domains/check
 route POST /a/{sqid}/apps/{app}/domains/detach
 route POST /a/{sqid}/apps/{app}/errors/level
 route POST /a/{sqid}/apps/{app}/extend
@@ -233,7 +230,6 @@ route POST /a/{sqid}/apps/{app}/settings/environments
 route POST /a/{sqid}/apps/{app}/star
 route POST /a/{sqid}/apps/{app}/store/destroy
 route POST /a/{sqid}/apps/{app}/swap
-route POST /a/{sqid}/billing/card
 route POST /a/{sqid}/billing/change
 route POST /a/{sqid}/billing/checkout
 route POST /a/{sqid}/billing/confirm
@@ -265,8 +261,6 @@ route POST /accounts/new
 route POST /alerts/confirm/{token}
 route POST /alerts/snooze/{token}
 route POST /alerts/unsubscribe/{token}
-route POST /api/cli/accounts/{account}/domains/check
-route POST /api/cli/accounts/{account}/domains/purchases
 route POST /api/cli/accounts/{account}/plan
 route POST /api/cli/accounts/{account}/platform/revoke
 route POST /api/cli/platform/{account}/customers

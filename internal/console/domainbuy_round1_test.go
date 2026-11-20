@@ -17,7 +17,7 @@ import (
 func TestPurchaseCheckUsesSavedCountry(t *testing.T) {
 	f := newPurchaseFixture(t)
 	firstPurchaseAccount(t, f)
-	if err := f.st.SetDomainContact(f.acct.ID, purchaseContact(), ""); err != nil {
+	if err := f.addContact(purchaseContact()); err != nil {
 		t.Fatal(err)
 	}
 	tok := buyToken(t, f)
@@ -65,7 +65,7 @@ func TestPurchaseConfirmedPriceMismatch(t *testing.T) {
 			f := newPurchaseFixture(t)
 			firstPurchaseAccount(t, f)
 			f.reg.BalanceMoney.Minor = 0 // A changed price must refuse before balance alerts or billing.
-			if err := f.st.SetDomainContact(f.acct.ID, purchaseContact(), ""); err != nil {
+			if err := f.addContact(purchaseContact()); err != nil {
 				t.Fatal(err)
 			}
 			status, body := buyRequest(t, f, "POST", buyAPIPath(f)+"/purchases", buyToken(t, f), `{"name":"shop.com","app":"kass",`+fields+`}`)
@@ -102,15 +102,14 @@ func assertNoPurchaseEffects(t *testing.T, f *purchaseFixture) {
 func TestBrowserBuyConfirmedPrice(t *testing.T) {
 	f := newPurchaseFixture(t)
 	firstPurchaseAccount(t, f)
-	if err := f.st.SetDomainContact(f.acct.ID, purchaseContact(), ""); err != nil {
+	if err := f.addContact(purchaseContact()); err != nil {
 		t.Fatal(err)
 	}
 	c := newBrowser(t)
 	f.setUser("owner" + f.acct.Sqid + "@example.com")
 	signUp(t, f.consoleFixture, c, "price-browser")
-	base := f.ts.URL + "/a/" + f.acct.Sqid + "/apps/kass/domains"
 	values := url.Values{"csrf": {sessionToken(t, f.consoleFixture, c)}, "name": {"shop.com"}}
-	status, _, body := postForm(t, c, base+"/check", values)
+	status, body := f.browserQuote(t, c, values)
 	if status != 200 || !strings.Contains(body, `name="currency" value="eur"`) || !strings.Contains(body, `name="price" value="1600"`) {
 		t.Fatalf("confirm: %d %s", status, body)
 	}
@@ -121,14 +120,14 @@ func TestBrowserBuyConfirmedPrice(t *testing.T) {
 	}
 	values.Set("currency", "eur")
 	values.Set("price", "1600")
-	status, _, body = postForm(t, c, base+"/buy", values)
-	if status != 409 || !strings.Contains(body, `name="currency" value="gbp"`) || !strings.Contains(body, `name="price" value="1700"`) || !strings.Contains(body, `name="Country" value="GB"`) {
+	status, _, body = f.browserBuyDoor(t, c, "buy", values)
+	if status != 409 || !strings.Contains(body, `name="currency" value="gbp"`) || !strings.Contains(body, `name="price" value="1700"`) || !strings.Contains(body, `<option value="GB" selected>`) {
 		t.Fatalf("new confirmation: %d %s", status, body)
 	}
 	assertNoPurchaseEffects(t, f)
 	values.Set("currency", "gbp")
 	values.Set("price", "1700")
-	status, loc, _ := postForm(t, c, base+"/buy", values)
+	status, loc, _ := f.browserBuyDoor(t, c, "buy", values)
 	if status != 303 || !strings.HasPrefix(loc, "https://checkout.example.test/") {
 		t.Fatalf("confirmed: %d %s", status, loc)
 	}
@@ -228,7 +227,7 @@ func (r currencyChangeRegistrar) Check(ctx context.Context, name string) (regist
 func TestPurchaseConfirmsCurrencyUnderBillingHold(t *testing.T) {
 	f := newPurchaseFixture(t)
 	firstPurchaseAccount(t, f)
-	if err := f.st.SetDomainContact(f.acct.ID, purchaseContact(), ""); err != nil {
+	if err := f.addContact(purchaseContact()); err != nil {
 		t.Fatal(err)
 	}
 	f.srv.cfg.Registrar = currencyChangeRegistrar{f.reg, func() {
@@ -265,7 +264,7 @@ func TestPurchaseCheckDefaultAndFixedCurrency(t *testing.T) {
 				if err := f.st.SetBillingCustomer(f.acct.ID, "cus_fixed", time.Now(), "usd"); err != nil {
 					t.Fatal(err)
 				}
-				if err := f.st.SetDomainContact(f.acct.ID, purchaseContact(), ""); err != nil {
+				if err := f.addContact(purchaseContact()); err != nil {
 					t.Fatal(err)
 				}
 			}

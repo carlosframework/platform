@@ -117,7 +117,7 @@ func TestBuyAdmissionNeutralityGuard(t *testing.T) {
 								for _, field := range buyContactFields(purchaseContact()) {
 									values.Set(field.Name, field.Value)
 								}
-								status, _, body = postForm(t, browser, f.ts.URL+"/a/"+f.acct.Sqid+"/apps/kass/domains/"+path, values)
+								status, _, body = f.browserBuyDoor(t, browser, path, values)
 							}
 							if status != tc.status || !strings.Contains(body, wantMessage) {
 								t.Errorf("%s/%s/%s: status %d, want %d and message %q", transport, door, name, status, tc.status, wantMessage)
@@ -182,7 +182,7 @@ func TestBuyAdmissionSharesCheckBudget(t *testing.T) {
 			for _, field := range buyContactFields(purchaseContact()) {
 				values.Set(field.Name, field.Value)
 			}
-			status, _, _ = postForm(t, browser, f.ts.URL+"/a/"+f.acct.Sqid+"/apps/kass/domains/"+door, values)
+			status, _, _ = f.browserBuyDoor(t, browser, door, values)
 		}
 		want := 409
 		if i >= domainCheckAccountBudget {
@@ -234,7 +234,7 @@ func TestBuyAdmissionCatalogRefusals(t *testing.T) {
 						if path == "purchases" {
 							path = "buy"
 						}
-						status, _, body = postForm(t, browser, f.ts.URL+"/a/"+f.acct.Sqid+"/apps/kass/domains/"+path, values)
+						status, _, body = f.browserBuyDoor(t, browser, path, values)
 					}
 					if status != tc.status || !strings.Contains(body, domainBuyCopy[tc.key]) {
 						t.Errorf("%s/%s: status %d, want %d and %q", transport, door, status, tc.status, domainBuyCopy[tc.key])

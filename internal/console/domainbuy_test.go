@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/billing"
-	"github.com/carlosframework/platform/internal/billing/billingtest"
 	"github.com/carlosframework/platform/internal/domainreg"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/registrar"
@@ -485,39 +484,6 @@ func TestPurchaseSameStateCASRejectsStaleRetry(t *testing.T) {
 	}
 }
 
-func TestPurchaseClaimGateBlocksZoneEffects(t *testing.T) {
-	cx := newClaimCase(t)
-	setupClaimPurchase(t, cx)
-	p, err := cx.st.DomainPurchase("dp_claim_purchase")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cx.srv.movePurchase(context.Background(), p, PurchaseAuthorised, nil); err != nil {
-		t.Fatal(err)
-	}
-	zone := cx.srv.cfg.ZoneHost.(*zonehosttest.Fake)
-	restore := cx.foreign(t, claimAppRef{Account: "bab", App: "kass"})
-	defer restore()
-	if err := cx.srv.advancePurchase(context.Background(), p.ID); err == nil {
-		t.Fatal("foreign operation allowed purchase")
-	}
-	if len(zone.Calls) != 0 {
-		t.Fatalf("foreign operation reached zone host: %v", zone.Calls)
-	}
-}
-
-func TestPurchaseClaimWorkerWritesThroughPermit(t *testing.T) {
-	cx := newClaimCase(t)
-	setupClaimPurchase(t, cx)
-	if err := cx.srv.domainPurchasePass(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	p, err := cx.st.DomainPurchase("dp_claim_purchase")
-	if err != nil || p.State != PurchaseExpired {
-		t.Fatalf("pass: %+v %v", p, err)
-	}
-}
-
 func TestPurchaseExistingFlowContinuesWithBuyDoorDisabled(t *testing.T) {
 	f := newPurchaseFixture(t)
 	p := f.start(t)
@@ -647,51 +613,6 @@ func TestPurchaseAttachRefusalAlertsAfterTen(t *testing.T) {
 	}
 }
 
-func TestPurchaseHappyPathWithClaimSQLGate(t *testing.T) {
-	cx := newClaimCase(t)
-	cx.claimedRoute(t)
-	cx.settleRegistrations(t, "bab", "titogo")
-	fake := enableBilling(t, cx.srv)
-	acct, err := cx.st.AccountByID(OpsAccountID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cx.st.SetBillingCustomer(acct.ID, "cus_1", time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	bf := &billingFixture{consoleFixture: cx.consoleFixture, fake: fake, acct: acct}
-	bf.put(bf.personalSub("sub_1", "active", nil))
-	if err := bf.srv.syncSubscription(context.Background(), "sub_1", time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	reg := registrartest.New()
-	reg.BalanceMoney = registrar.Money{Currency: "usd", Minor: 100000}
-	reg.Available["shop.com"] = registrar.Availability{Available: true, Cost: registrar.Money{Currency: "usd", Minor: 900}}
-	zone := zonehosttest.New("ns1.carloku.test", "ns2.carloku.test")
-	cx.srv.cfg.Registrar = reg
-	cx.srv.cfg.ZoneHost = zone
-	cx.srv.cfg.EdgeIPs = []string{"192.0.2.10"}
-	cx.srv.cfg.DomainCatalog = &domainreg.Catalog{Version: "test", DailyCap: 3, TLDs: map[string]domainreg.TLD{"com": {Register: map[string]int64{"usd": 1500}, MaxCost: registrar.Money{Currency: "usd", Minor: 1000}}}}
-	cx.srv.billing.ready.Store(true)
-	f := &purchaseFixture{billingFixture: bf, reg: reg, zone: zone}
-	p, _, ref := startQuotedPurchase(f.srv, context.Background(), acct, "titogo", "shop.com", purchaseContact(), "buyer@example.test")
-	if ref != nil || p == nil {
-		t.Fatalf("start: %+v", ref)
-	}
-	resumed, checkout, duplicate := startQuotedPurchase(f.srv, context.Background(), acct, "titogo", "shop.com", purchaseContact(), "buyer@example.test")
-	if duplicate != nil || resumed == nil || resumed.ID != p.ID || checkout == "" || f.sent(billing.PreparedPaymentCheckout) != 1 {
-		t.Fatalf("resume: %+v %q %+v", resumed, checkout, duplicate)
-	}
-	f.authorise(t, p)
-	f.until(t, p.ID, PurchaseDone)
-	for _, host := range []string{p.Domain, "www." + p.Domain} {
-		claim, err := domains.GetClaim(context.Background(), cx.rel, host)
-		if err != nil || claim.Account != acct.Sqid || claim.App != "titogo" {
-			t.Fatalf("claim: %+v %v", claim, err)
-		}
-	}
-}
-
 func TestPurchaseCheckoutUsesQuoteAndPurchaseReturnPage(t *testing.T) {
 	f := newPurchaseFixture(t)
 	p := f.start(t)
@@ -705,7 +626,7 @@ func TestPurchaseCheckoutUsesQuoteAndPurchaseReturnPage(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := body.Request
-	back := f.srv.cfg.Origin + domainPurchaseURL(f.acct.Sqid, "kass", p.ID)
+	back := f.srv.cfg.Origin + domainPurchaseURL(f.acct.Sqid, p.ID)
 	if r.Reference != p.ID || r.Amount != 1500 || r.Currency != "usd" || r.Customer != "cus_1" || r.SuccessURL != back || r.CancelURL != back || r.Description != p.Domain || f.fake.Sent[0].Key != p.ID || r.ExpiresAt.Sub(p.CreatedAt) != time.Hour {
 		t.Fatal("checkout did not preserve the quote, expiry, purchase identity and return page")
 	}
@@ -721,10 +642,14 @@ func TestPurchaseResumesContactSnapshotBeforeCheckout(t *testing.T) {
 	if err := f.st.CreateDomainPurchase(p); err != nil {
 		t.Fatal(err)
 	}
-	f.advance(t, p.ID)
-	contact, stored, err := f.st.DomainContact(f.acct.ID)
-	if err != nil || stored != handle || contact != purchaseContact() {
-		t.Fatalf("contact snapshot was not saved: handle=%q error=%v", stored, err)
+	calls := purchaseCalls(f.reg.Calls, "contact:")
+	p2 := f.advance(t, p.ID)
+	if p2.OwnerHandle != handle || p2.CheckoutSession == "" || purchaseCalls(f.reg.Calls, "contact:") != calls {
+		t.Fatalf("resumed purchase: handle=%q session=%q calls=%v", p2.OwnerHandle, p2.CheckoutSession, f.reg.Calls)
+	}
+	// Legacy purchases no longer write the account's single contact row.
+	if contact, stored, err := f.st.DomainContact(f.acct.ID); err != nil || stored != "" || contact != (registrar.Contact{}) {
+		t.Fatalf("legacy contact row written: %+v %q %v", contact, stored, err)
 	}
 }
 
@@ -917,92 +842,14 @@ func TestLostCheckoutCreateAdoptsListedSession(t *testing.T) {
 	f.until(t, p.ID, PurchaseDone)
 }
 
-type purchaseCountingStore struct {
-	*claimCountingStore
-	operations int
-	before     func(context.Context) error
-}
-
-func (s *purchaseCountingStore) RunAppMutation(ctx context.Context, account, app, action string, fn func(context.Context) error) error {
-	s.operations++
-	return s.Store.(interface {
-		RunAppMutation(context.Context, string, string, string, func(context.Context) error) error
-	}).RunAppMutation(ctx, account, app, action, func(ctx context.Context) error {
-		if s.before != nil {
-			if err := s.before(ctx); err != nil {
-				return err
-			}
-		}
-		return fn(ctx)
-	})
-}
-
-func TestPollStepsTakeNoAppOperation(t *testing.T) {
-	cx := newClaimCase(t)
-	setupClaimPurchase(t, cx)
-	// No transition on this pass: a live, open payment session is just a poll.
-	fake := cx.srv.billing.cfg.Provider
-	prepared, err := fake.PreparePaymentCheckout(billing.PaymentCheckoutRequest{AccountSqid: "bab", Customer: "cus_1", Currency: "usd", Amount: 1500, Description: "shop.com", Reference: "dp_claim_purchase", SuccessURL: "https://example.test/ok", CancelURL: "https://example.test/back", ExpiresAt: time.Now().Add(time.Hour), Key: "dp_claim_purchase"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err := fake.Send(context.Background(), prepared)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p, err := cx.st.DomainPurchase("dp_claim_purchase")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cx.srv.movePurchase(context.Background(), p, p.State, func(p *DomainPurchase) {
-		p.CheckoutSession = result.Payment.SessionID
-		p.CheckoutExpires = time.Now().Add(time.Hour)
-	}); err != nil {
-		t.Fatal(err)
-	}
-	counter := &purchaseCountingStore{claimCountingStore: &claimCountingStore{Store: cx.srv.cfg.Releases}}
-	cx.srv.cfg.Releases = counter
-	billingFake := fake.(*billingtest.Fake)
-	reads := billingFake.CallsBy["PaymentCheckout"]
-	err = cx.srv.domainPurchasePass(context.Background())
-	if billingFake.CallsBy["PaymentCheckout"] != reads+1 {
-		t.Fatal("open poll must make exactly one Stripe session read")
-	}
-	if err != nil || counter.operations != 0 || counter.calls.Load() != 0 {
-		t.Fatalf("pass=%v operations=%d store calls=%d", err, counter.operations, counter.calls.Load())
-	}
-}
-
-func TestPurchaseRereadsJournalInsideOperation(t *testing.T) {
-	cx := newClaimCase(t)
-	setupClaimPurchase(t, cx)
-	p, err := cx.st.DomainPurchase("dp_claim_purchase")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cx.srv.movePurchase(context.Background(), p, PurchaseAuthorised, nil); err != nil {
-		t.Fatal(err)
-	}
-	counter := &purchaseCountingStore{claimCountingStore: &claimCountingStore{Store: cx.srv.cfg.Releases}}
-	counter.before = func(ctx context.Context) error {
-		return cx.srv.movePurchase(ctx, p, PurchaseFailed, nil)
-	}
-	cx.srv.cfg.Releases = counter
-	if err := cx.srv.advancePurchase(context.Background(), p.ID); err != nil {
-		t.Fatal(err)
-	}
-	zone := cx.srv.cfg.ZoneHost.(*zonehosttest.Fake)
-	if len(zone.Calls) != 0 {
-		t.Fatalf("stale worker made zone effects: %v", zone.Calls)
-	}
-	fresh, err := cx.st.DomainPurchase(p.ID)
-	if err != nil || fresh.State != PurchaseFailed {
-		t.Fatalf("purchase=%+v error=%v", fresh, err)
-	}
-}
-
 func startQuotedPurchase(s *Server, ctx context.Context, acct *Account, app, name string, c registrar.Contact, principal string) (*DomainPurchase, string, *doorRefusal) {
-	currency, _ := s.billing.cfg.Book.ChooseCurrency("", c.Country)
+	return startQuotedSelection(s, ctx, acct, app, name, purchaseContactSelection{New: &c}, c.Country, principal)
+}
+
+// startQuotedSelection starts a purchase at the quote the account would be
+// shown for country.
+func startQuotedSelection(s *Server, ctx context.Context, acct *Account, app, name string, sel purchaseContactSelection, country, principal string) (*DomainPurchase, string, *doorRefusal) {
+	currency, _ := s.billing.cfg.Book.ChooseCurrency("", country)
 	if b, _ := s.store.BillingAccount(acct.ID); b != nil && b.Currency != "" {
 		currency = b.Currency
 	}
@@ -1010,6 +857,6 @@ func startQuotedPurchase(s *Server, ctx context.Context, acct *Account, app, nam
 	if own, _ := s.ownLiveDomainPurchase(ctx, acct.ID, name); own != nil {
 		q.Currency, q.Price = own.Currency, own.Amount
 	}
-	p, link, _, ref := s.startDomainPurchase(ctx, acct, app, name, c, principal, q)
+	p, link, _, ref := s.startDomainPurchase(ctx, acct, app, name, sel, principal, q)
 	return p, link, ref
 }

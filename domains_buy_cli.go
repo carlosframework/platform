@@ -33,10 +33,12 @@ func runDomainBuyVerb(args []string, buy bool) {
 	acctRaw := fs.String("account", "", domainsBuyCopy["accountFlag"])
 	acctID := fs.String("account-id", "", domainsBuyCopy["accountIDFlag"])
 	console := consoleOption(fs, domainsBuyCopy["consoleFlag"])
-	var app, contactFile, country string
-	var yes, noWait bool
+	var app, contactFile, contactID, country string
+	var yes, noWait, notYet bool
 	if buy {
 		fs.StringVar(&app, "app", "", domainsBuyCopy["appFlag"])
+		fs.BoolVar(&notYet, "not-yet", false, domainsAccountCopy["notYetFlag"])
+		fs.StringVar(&contactID, "contact", "", domainsAccountCopy["contactFlag"])
 		fs.StringVar(&contactFile, "contact-file", "", domainsBuyCopy["contactFileFlag"])
 		fs.BoolVar(&yes, "yes", false, domainsBuyCopy["yesFlag"])
 		fs.BoolVar(&noWait, "no-wait", false, domainsBuyCopy["noWaitFlag"])
@@ -48,7 +50,10 @@ func runDomainBuyVerb(args []string, buy bool) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" || (buy && strings.TrimSpace(app) == "") {
+	app, contactID = strings.TrimSpace(app), strings.TrimSpace(contactID)
+	// An unpointed domain is never a silent default: exactly one of --app
+	// and --not-yet, and at most one way to name the contact.
+	if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" || (buy && (app == "") == !notYet) || (contactID != "" && contactFile != "") {
 		log.Fatal(usage)
 	}
 	fs.Visit(func(f *flag.Flag) {
@@ -67,8 +72,8 @@ func runDomainBuyVerb(args []string, buy bool) {
 	acct := resolvedAccount(sess, acctRaw, acctID)
 	ctx := context.Background()
 	if buy {
-		err = domainsBuy(ctx, sess, acct, strings.TrimSpace(pos[0]), strings.TrimSpace(app), domainBuyOptions{
-			yes: yes, noWait: noWait, contactFile: contactFile,
+		err = domainsBuy(ctx, sess, acct, strings.TrimSpace(pos[0]), app, domainBuyOptions{
+			yes: yes, noWait: noWait, notYet: notYet, contactFile: contactFile, contactID: contactID,
 			in: os.Stdin, out: stdout, terminal: isatty.IsTerminal(os.Stdin.Fd()),
 			now: time.Now, wait: waitDomainBuy,
 		})
@@ -97,9 +102,24 @@ func domainsCheck(ctx context.Context, s *apiSession, acct apiAcct, name, countr
 	return nil
 }
 
+// domainPurchaseReq is a purchase's body: App, or NotYet with no app; at
+// most one of Contact and ContactID (neither buys with the last used).
+type domainPurchaseReq struct {
+	Name      string             `json:"name"`
+	App       string             `json:"app"`
+	NotYet    bool               `json:"not_yet,omitempty"`
+	Contact   *registrar.Contact `json:"contact,omitempty"`
+	ContactID string             `json:"contact_id,omitempty"`
+	Currency  string             `json:"currency"`
+	Price     int64              `json:"price"`
+}
+
 type domainBuyOptions struct {
 	yes, noWait, terminal bool
-	contactFile           string
+	notYet                bool   // buy for no app; app is ""
+	contactFile           string // a new contact, from a file
+	contactID             string // a saved contact; "" with no file is the last used
+	name, app             string // set by domainsBuy for the waiting messages
 	in                    io.Reader
 	out                   io.Writer
 	now                   func() time.Time
@@ -107,17 +127,27 @@ type domainBuyOptions struct {
 }
 
 func domainsBuy(ctx context.Context, s *apiSession, acct apiAcct, name, app string, o domainBuyOptions) error {
+	o.name, o.app = name, app
 	var contact *registrar.Contact
+	var saved *apiSavedContact
 	if o.contactFile != "" {
 		var err error
-		contact, err = readDomainContact(o.contactFile)
+		contact, err = readContactFile(o.contactFile, buyContactFileErrors)
 		if err != nil {
+			return err
+		}
+	} else {
+		var err error
+		if saved, err = pickSavedContact(ctx, s, acct, o.contactID); err != nil {
 			return err
 		}
 	}
 	country := ""
-	if contact != nil {
+	switch {
+	case contact != nil:
 		country = contact.Country
+	case saved != nil:
+		country = saved.Contact.Country
 	}
 	q, err := s.postDomainCheck(ctx, acct, name, country)
 	if err != nil {
@@ -128,11 +158,18 @@ func domainsBuy(ctx context.Context, s *apiSession, acct apiAcct, name, app stri
 		return errors.New(domainsBuyCopy["unavailable"])
 	}
 	input := bufio.NewScanner(o.in)
+	if o.yes && saved != nil {
+		fmt.Fprintf(o.out, domainsAccountCopy["contactUsed"], savedContactLabel(saved.Contact))
+	}
 	if !o.yes {
 		if !o.terminal {
 			return errors.New(domainsBuyCopy["confirmNonTTY"])
 		}
-		answer, err := domainBuyAnswer(input, o.out, domainsBuyCopy["confirm"])
+		prompt := domainsBuyCopy["confirm"]
+		if saved != nil {
+			prompt = fmt.Sprintf(domainsAccountCopy["confirmContact"], savedContactLabel(saved.Contact))
+		}
+		answer, err := domainBuyAnswer(input, o.out, prompt)
 		if err != nil {
 			return err
 		}
@@ -144,7 +181,11 @@ func domainsBuy(ctx context.Context, s *apiSession, acct apiAcct, name, app stri
 	var p domainPurchaseResp
 	contactRetried, priceRetried := false, false
 	for {
-		p, err = s.postDomainPurchase(ctx, acct, name, app, contact, q)
+		req := domainPurchaseReq{Name: name, App: app, NotYet: o.notYet, Contact: contact}
+		if contact == nil && saved != nil {
+			req.ContactID = saved.ID
+		}
+		p, err = s.postDomainPurchase(ctx, acct, req, q)
 		var contactErr *domainContactError
 		var priceErr *domainPriceChangedError
 		if errors.As(err, &contactErr) && !contactRetried {
@@ -197,30 +238,40 @@ func domainsBuy(ctx context.Context, s *apiSession, acct apiAcct, name, app stri
 	return waitDomainPurchase(ctx, s, acct, p, o)
 }
 
-func readDomainContact(path string) (*registrar.Contact, error) {
+// contactFileErrors are the errors readContactFile words by the flag that
+// named the file: buy's --contact-file, or contacts' --file.
+type contactFileErrors struct{ read, json, size string }
+
+var (
+	buyContactFileErrors      = contactFileErrors{domainsBuyCopy["contactFile"], domainsBuyCopy["contactJSON"], domainsBuyCopy["contactSize"]}
+	contactsContactFileErrors = contactFileErrors{domainsAccountCopy["fileRead"], domainsAccountCopy["fileJSON"], domainsAccountCopy["fileSize"]}
+)
+
+// readContactFile reads one contact JSON object from path.
+func readContactFile(path string, words contactFileErrors) (*registrar.Contact, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf(domainsBuyCopy["contactFile"], err)
+		return nil, fmt.Errorf(words.read, err)
 	}
 	defer f.Close()
 	data, err := io.ReadAll(io.LimitReader(f, (16<<10)+1))
 	if err != nil {
-		return nil, fmt.Errorf(domainsBuyCopy["contactFile"], err)
+		return nil, fmt.Errorf(words.read, err)
 	}
 	if len(data) > 16<<10 {
-		return nil, errors.New(domainsBuyCopy["contactSize"])
+		return nil, errors.New(words.size)
 	}
 	dec := json.NewDecoder(strings.NewReader(string(data)))
 	dec.DisallowUnknownFields()
 	var contact *registrar.Contact
 	if err := dec.Decode(&contact); err != nil {
-		return nil, fmt.Errorf(domainsBuyCopy["contactFile"], err)
+		return nil, fmt.Errorf(words.read, err)
 	}
 	if contact == nil {
-		return nil, errors.New(domainsBuyCopy["contactJSON"])
+		return nil, errors.New(words.json)
 	}
 	if err := dec.Decode(new(any)); err != io.EOF {
-		return nil, errors.New(domainsBuyCopy["contactJSON"])
+		return nil, errors.New(words.json)
 	}
 	return contact, nil
 }
@@ -289,6 +340,12 @@ func waitDomainPurchase(ctx context.Context, s *apiSession, acct apiAcct, p doma
 		case "expired", "unpaid":
 			return errors.New(domainsBuyCopy[p.State])
 		case "done":
+			// No app (Not yet, or the app went away): nothing will serve
+			// it, so there is no domain state to wait for.
+			if p.Pointed != nil && !*p.Pointed {
+				printDomainUnpointed(o.out, p, o)
+				return nil
+			}
 			if doneAt.IsZero() {
 				doneAt = o.now()
 			}
@@ -339,4 +396,18 @@ func waitDomainPurchase(ctx context.Context, s *apiSession, acct apiAcct, p doma
 			return err
 		}
 	}
+}
+
+// printDomainUnpointed is the end of a purchase that finished pointed at no
+// app: bought with --not-yet, or its app went away first (app_gone).
+func printDomainUnpointed(out io.Writer, p domainPurchaseResp, o domainBuyOptions) {
+	domain := p.Domain
+	if domain == "" {
+		domain = o.name
+	}
+	if p.Reason == "app_gone" && o.app != "" {
+		fmt.Fprintln(out, fmt.Sprintf(domainsAccountCopy["appGone"], o.app, domain, domain))
+		return
+	}
+	fmt.Fprintln(out, fmt.Sprintf(domainsAccountCopy["notPointed"], domain, domain))
 }

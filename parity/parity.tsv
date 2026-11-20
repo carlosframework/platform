@@ -81,10 +81,14 @@ restart	instances	partial	restart	POST /a/{sqid}/apps/{app}/restart ; POST /a/{s
 move	instances	gap	move ; move status ; move cut ; move abort ; move resolve [--retry] ; move offline stage ; move offline start ; move offline seal ; move offline flip ; move offline open ; move offline finish ; move offline abort ; move offline status ; move offline run		wp-instances		Region moves; the instance page shows only that a move is running.
 
 # domains
-domains-list	domains	both	domains list	GET /a/{sqid}/apps/{app}/settings/{section}			
+domains-list	domains	both	domains list [--app]	GET /a/{sqid}/apps/{app}/settings/{section}			
+domains-account	domains	both	domains list [--all]	GET /a/{sqid}/domains			The account's domains, bought here and registered elsewhere, each with its addresses; list shows them too when no app resolves.
+domains-account-page	domains	console-only		GET /a/{sqid}/domains/{domain}			One domain's addresses, expiry and the records to set; the CLI list shows the addresses and expiry, and domains list --app the records.
 domains-attach	domains	both	domains attach ; domains detach	POST /a/{sqid}/apps/{app}/domains/attach ; POST /a/{sqid}/apps/{app}/domains/detach			
 domains-verify	domains	partial	domains verify	POST /a/{sqid}/apps/{app}/domains/attach			There is no Verify button; attaching again verifies.
-domains-buy	domains	both	domains check ; domains buy	GET /a/{sqid}/apps/{app}/domains/buy ; POST /a/{sqid}/apps/{app}/domains/check ; POST /a/{sqid}/apps/{app}/domains/buy ; GET /a/{sqid}/apps/{app}/domains/purchases/{id} ; GET /a/{sqid}/apps/{app}/domains/purchases/{id}/status			
+domains-buy	domains	both	domains check ; domains buy	GET /a/{sqid}/domains/buy ; POST /a/{sqid}/domains/buy/check ; POST /a/{sqid}/domains/buy ; GET /a/{sqid}/domains/purchases/{id} ; GET /a/{sqid}/domains/purchases/{id}/status ; GET /a/{sqid}/apps/{app}/domains/buy ; POST /a/{sqid}/apps/{app}/domains/check ; POST /a/{sqid}/apps/{app}/domains/buy ; GET /a/{sqid}/apps/{app}/domains/purchases/{id} ; GET /a/{sqid}/apps/{app}/domains/purchases/{id}/status			The app-scoped routes only redirect to the account's.
+domains-contacts	domains	both	domains contacts list ; domains contacts add ; domains contacts edit ; domains contacts remove	POST /a/{sqid}/domains/contacts ; POST /a/{sqid}/domains/contacts/{id} ; POST /a/{sqid}/domains/contacts/{id}/remove			Saved contacts are added, edited and removed on the Domains page and with domains contacts; a purchase with no contact named uses the most recently used one.
+domains-point	domains	both	domains point	POST /a/{sqid}/apps/{app}/domains/point			
 domains-paths	domains	gap	domains paths		wp-settings		
 domains-placements	domains	gap	domains placements		wp-settings		
 gate	domains	both	gate set ; gate clear ; gate list	POST /a/{sqid}/apps/{app}/gate ; GET /a/{sqid}/apps/{app}/settings/{section}			

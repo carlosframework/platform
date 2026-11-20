@@ -1744,10 +1744,32 @@ The REGION column names where each route or box runs, such as London (UK).
 ```sh
 carlos domains check shop.example
 carlos domains buy shop.example --app shop
+carlos domains buy shop.example --not-yet
+carlos domains point shop.example --app shop
+carlos domains list --all
 ```
 
-Attaches a customer's own hostname to one of the app's routes, detaches it,
-or lists what is claimed.
+`buy` needs either `--app` to point the new domain at an app or
+`--not-yet` to buy it without pointing it anywhere. Use `point` later to
+set up the domain and its `www` for the app. Only account owners can buy,
+point domains or use saved contacts.
+
+A domain is registered to a contact you save once and reuse. Editing a saved
+contact changes future purchases only. With no contact flag, `buy` uses the
+one you used last and names it before you confirm. `--contact <id>` picks
+another, and `--contact-file contact.json` uses new details and saves them.
+`carlos domains contacts` lists the saved contacts, and
+`contacts add --file`, `contacts edit <id> --file` and
+`contacts remove <id>` change them.
+
+`carlos domains list --all` shows every domain the account uses, whether
+bought here, still being bought or registered elsewhere, with each address
+under its domain. Any member of the account can run it. Without `--all`,
+`list` shows one app’s hostnames, as below: the app you name with `--app`,
+else your configured app or the account’s only app. When there is no app
+to show, it lists every domain, as `--all` does.
+
+Attaches your hostname to one of the app’s routes, or detaches it.
 
 ```sh
 carlos domains attach --app hello www.example.com
@@ -1757,11 +1779,12 @@ New creates in an HA region need a box with room. A 503 response tells you to re
 
 Named-pool creates need a serving box that reports membership of the requested pool. Older boxes do not report this evidence. If no box confirms capacity and evidence is missing, the create returns 503 because capacity is unknown. Nothing is created. Shared-pool creates use the existing shared-pool reports.
 
-`--route` picks which route to point at, and you can leave it off when the app
-has exactly one instance record. The `list` verb joins the claims to the
-fleet's own readings sweep, so DNS state, certificate expiry and delegation
-are readable without leaving the terminal. The hostname comes live on the
-box owning its route at its next domains pass, certificate and all.
+`--route` picks which route to point at, and you can leave it off when the
+app has exactly one instance record. `list --app` combines the app’s
+hostname claims with the fleet’s own readings for DNS state, certificate
+expiry and delegation, so you can read them without leaving the terminal.
+The hostname comes live on the box owning its route at its next domains
+pass, certificate and all.
 
 On a deployment that sets `CONSOLE_DOMAIN_PROOF=true`, a hostname is not
 served until you prove you control it. `attach` reserves the name and prints

@@ -10,12 +10,12 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 
 | Status | Rows |
 |---|---:|
-| both | 44 |
+| both | 47 |
 | partial | 9 |
 | gap | 67 |
 | cli-only | 19 |
-| console-only | 17 |
-| Total | 156 |
+| console-only | 18 |
+| Total | 160 |
 
 ## account
 
@@ -103,10 +103,14 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 
 | Row | Status | CLI | Console | Package | Note |
 |---|---|---|---|---|---|
-| domains-list | both | `domains list` | `GET /a/{sqid}/apps/{app}/settings/{section}` |  |  |
+| domains-list | both | `domains list [--app]` | `GET /a/{sqid}/apps/{app}/settings/{section}` |  |  |
+| domains-account | both | `domains list [--all]` | `GET /a/{sqid}/domains` |  | The account's domains, bought here and registered elsewhere, each with its addresses; list shows them too when no app resolves. |
+| domains-account-page | console-only |  | `GET /a/{sqid}/domains/{domain}` |  | One domain's addresses, expiry and the records to set; the CLI list shows the addresses and expiry, and domains list --app the records. |
 | domains-attach | both | `domains attach`<br>`domains detach` | `POST /a/{sqid}/apps/{app}/domains/attach`<br>`POST /a/{sqid}/apps/{app}/domains/detach` |  |  |
 | domains-verify | partial | `domains verify` | `POST /a/{sqid}/apps/{app}/domains/attach` |  | There is no Verify button; attaching again verifies. |
-| domains-buy | both | `domains check`<br>`domains buy` | `GET /a/{sqid}/apps/{app}/domains/buy`<br>`POST /a/{sqid}/apps/{app}/domains/check`<br>`POST /a/{sqid}/apps/{app}/domains/buy`<br>`GET /a/{sqid}/apps/{app}/domains/purchases/{id}`<br>`GET /a/{sqid}/apps/{app}/domains/purchases/{id}/status` |  |  |
+| domains-buy | both | `domains check`<br>`domains buy` | `GET /a/{sqid}/domains/buy`<br>`POST /a/{sqid}/domains/buy/check`<br>`POST /a/{sqid}/domains/buy`<br>`GET /a/{sqid}/domains/purchases/{id}`<br>`GET /a/{sqid}/domains/purchases/{id}/status`<br>`GET /a/{sqid}/apps/{app}/domains/buy`<br>`POST /a/{sqid}/apps/{app}/domains/check`<br>`POST /a/{sqid}/apps/{app}/domains/buy`<br>`GET /a/{sqid}/apps/{app}/domains/purchases/{id}`<br>`GET /a/{sqid}/apps/{app}/domains/purchases/{id}/status` |  | The app-scoped routes only redirect to the account's. |
+| domains-contacts | both | `domains contacts list`<br>`domains contacts add`<br>`domains contacts edit`<br>`domains contacts remove` | `POST /a/{sqid}/domains/contacts`<br>`POST /a/{sqid}/domains/contacts/{id}`<br>`POST /a/{sqid}/domains/contacts/{id}/remove` |  | Saved contacts are added, edited and removed on the Domains page and with domains contacts; a purchase with no contact named uses the most recently used one. |
+| domains-point | both | `domains point` | `POST /a/{sqid}/apps/{app}/domains/point` |  |  |
 | domains-paths | gap | `domains paths` |  | [wp-settings](#wp-settings) |  |
 | domains-placements | gap | `domains placements` |  | [wp-settings](#wp-settings) |  |
 | gate | both | `gate set`<br>`gate clear`<br>`gate list` | `POST /a/{sqid}/apps/{app}/gate`<br>`GET /a/{sqid}/apps/{app}/settings/{section}` |  |  |

@@ -247,7 +247,7 @@ var claimSQLTables = map[string]claimSQLTable{
 	"app_policy_revisions":  {Account: "account_id", App: "app"}, // apppolicy_store.go; the purge never writes it (revisions only rise)
 	"plan_lapse_items":      {Account: "account_id", App: "app"},
 	"pending_changes":       {Account: "account_id", App: "app"},
-	"domain_purchases":      {Account: "account_id", App: "app"},
+	"domain_purchases":      {Account: "account_id", App: "app", FreeWhenNoApp: true}, // "Not yet" purchases carry app ''
 	"pending_confirms":      {Account: "account_id", App: "app", Via: &claimSQLVia{Parent: "pending_changes", ChildCol: "change_id", ParentCol: "id"}},
 	"mail_counts":           {Sqid: "account", App: "app"},
 	"mail_sender_counts":    {Sqid: "account", App: "app"},
@@ -297,8 +297,10 @@ var claimSQLTables = map[string]claimSQLTable{
 	"platform_grants":        {NonApp: "an account's platform grant and its generation, keyed by account; names no app"},
 	"platform_pending_mints": {NonApp: "customer account creates a platform has been promised, keyed by mint id and platform sqid; names no app"},
 
-	"domain_contacts":      {NonApp: "registrant contact details and handle, keyed by account; names no app"},
-	"domain_registrations": {NonApp: "domain ownership and renewal records, keyed by domain and account; names no app"},
+	"domain_contacts":       {NonApp: "registrant contact details and handle, keyed by account; names no app"},
+	"domain_registrations":  {NonApp: "domain ownership and renewal records, keyed by domain and account; names no app"},
+	"domain_saved_contacts": {NonApp: "saved registrant contacts and handles, keyed by account; names no app"},
+	"domain_meta":           {NonApp: "domain migration bookkeeping, keyed by name; names no account or app"},
 
 	// Plans 6b's billing tables.
 	"billing_checkout_intents": {NonApp: "an account's Checkout intent and its prepared provider requests, keyed by account; names no app"},

@@ -1,0 +1,73 @@
+{{define "account_domain"}}{{template "top" .}}
+{{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
+{{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
+{{$c := .DomainsCopy}}{{$v := .DomainPage}}{{$d := $v.Card}}
+<div class="pagehead">
+  <p class="eyebrow">{{$v.Eyebrow}}</p>
+  <h1>{{$d.Domain}}</h1>
+</div>
+<p class="chips">{{if $d.Bought}}<span class="chip chip-canary">{{$c.BoughtHere}}</span>{{else if $d.Buying}}<span class="chip chip-canary">{{$c.Buying}}</span>{{else}}<span class="chip chip-env">{{$c.Elsewhere}}</span>{{end}}{{if and $d.Unpointed (not $d.Buying)}}<span class="chip chip-env">{{$c.NotPointed}}</span>{{end}}</p>
+{{if $d.Buying}}<p class="small">{{$d.PurchaseStatus}}{{with $d.PurchaseHref}} <a href="{{.}}">{{$c.FollowPurchase}}</a>{{end}}</p>{{end}}
+
+{{template "domain_tiles" $v.Tiles}}
+
+{{if $d.Addresses}}
+<h2>{{$c.Addresses}}</h2>
+<div class="tablewrap">
+  <ul class="envvars addr-rows">
+    {{range $d.Addresses}}{{if .DetachAction}}<li><details class="envvar"><summary><code class="envvar-name">{{.Host}}</code>{{template "domain_address_value" .}}<span class="envvar-edit"><span class="envvar-when-closed">{{$c.Detach}}</span><span class="envvar-when-open">{{$c.Close}}</span></span></summary>
+      <form class="envvar-panel settings-row" method="post" action="{{.DetachAction}}">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="host" value="{{.Host}}">
+        <label class="visually-hidden" for="detach-{{.Host}}">{{.DetachLabel}}</label>
+        <input type="text" id="detach-{{.Host}}" name="confirm" placeholder="{{.DetachPlaceholder}}" autocomplete="off" required>
+        <button type="submit" class="btn-sm btn-danger">{{$c.Detach}}</button>
+      </form>
+    </details></li>{{else}}<li><div class="envvar-row"><code class="envvar-name">{{.Host}}</code>{{template "domain_address_value" .}}</div></li>{{end}}{{end}}
+  </ul>
+</div>
+{{if $v.MoveHint}}<p class="small">{{$c.MoveHint}}</p>{{end}}
+{{end}}
+
+{{if $v.PointApps}}
+<h2 id="point">{{$v.PointTitle}}</h2>
+<form method="post" action="{{(index $v.PointApps 0).Action}}" class="settings-row">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <input type="hidden" name="domain" value="{{$d.Domain}}">
+  <span class="small">{{$c.PointTo}}</span>
+  {{range $v.PointApps}}<button type="submit" class="btn-sm btn-secondary" formaction="{{.Action}}" aria-label="{{.Label}}" data-busy>{{.App}}</button>{{end}}
+</form>
+<p class="small">{{$v.PointNote}}</p>
+{{end}}
+
+{{if $d.Bought}}{{with $v.Registrant}}
+<h2>{{$c.RegisteredTo}}</h2>
+<dl class="instance-facts">
+  {{range .}}<dt>{{.Label}}</dt><dd>{{.Value}}</dd>
+  {{end}}
+</dl>
+{{end}}{{end}}
+
+{{if $v.Managed}}
+<h2>{{$c.DNS}}</h2>
+<p class="small">{{$c.DNSManaged}}</p>
+{{end}}
+
+{{if or $v.Records $v.Guidance}}
+<h2>{{$c.RecordsToSet}}</h2>
+<p class="small">{{$v.RecordsNote}}</p>
+{{if $v.Records}}
+<div class="tablewrap">
+<table>
+  <tr><th>{{$c.RecordName}}</th><th>{{$c.RecordType}}</th><th>{{$c.RecordValue}}</th></tr>
+  {{range $v.Records}}<tr>
+    <td>{{if .Or}}<span class="small">{{$c.Or}}</span> {{end}}<code>{{.Name}}</code></td>
+    <td>{{.Type}}</td>
+    <td><code>{{.Value}}</code></td>
+  </tr>{{end}}
+</table>
+</div>
+{{end}}
+{{range $v.Guidance}}<p class="small">{{.}}</p>{{end}}
+{{end}}
+{{template "bottom" .}}{{end}}

@@ -3,8 +3,10 @@ package console
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
+	"strings"
 
 	"github.com/carlosframework/platform/internal/domainreg"
 	"github.com/carlosframework/platform/internal/domains"
@@ -116,4 +118,33 @@ func (s *Server) domainBuyRegistrarRefusal(ctx context.Context, acct *Account, n
 		s.purchaseRefusalAlert(ctx, acct, name, "registrar-setup", err.Error())
 	}
 	return domainBuyErrorRefusal(err)
+}
+
+// accountDomainsCopy is account deletion's refusal while the account holds
+// registered domains or a purchase still under way (Plan 2a Task 6).
+// Approved by delegation (Luna), 2026-11-19:
+// docs/superpowers/specs/LUNA-COPY-RESULT-DOMAINS-2A.md. Named takes the
+// domains, comma separated; Count is the store's own re-check, which knows
+// only how many.
+var accountDomainsCopy = struct{ Named, Count, Unreadable string }{
+	Named:      "This account can’t be deleted while it holds domains it registered or is buying: %s.",
+	Count:      "This account can’t be deleted while it holds domains it registered or is buying.",
+	Unreadable: "Could not check whether this account holds domains. Nothing was deleted.",
+}
+
+// accountDomainsRefusal is the deletion refusal naming domains.
+func accountDomainsRefusal(domains []string) string {
+	return fmt.Sprintf(accountDomainsCopy.Named, strings.Join(domains, ", "))
+}
+
+// domainPointCopy is the point door's (Plan 2a Task 7). Approved by
+// delegation (Luna), 2026-11-19:
+// docs/superpowers/specs/LUNA-COPY-RESULT-DOMAINS-2A.md. Pointed and
+// Waiting take {domain} and {app}; Waiting opens as the attach door's
+// pending notice does.
+var domainPointCopy = struct{ Pointed, Waiting, Buying, Unavailable string }{
+	Pointed:     "{domain} now points at {app}.",
+	Waiting:     "Saved {domain} for {app}, but it is not live yet. Its DNS records can take a few minutes to show. Point it again when they do to finish.",
+	Buying:      "this domain is still being bought. point it once the purchase has finished",
+	Unavailable: "could not point this domain right now. try again in a minute",
 }

@@ -215,7 +215,7 @@ func TestCheckLimiterPerAccountAndDeployment(t *testing.T) {
 	browser := newBrowser(t)
 	f.setUser("owner" + f.acct.Sqid + "@example.com")
 	signUp(t, f.consoleFixture, browser, "limited")
-	status, _, body = postForm(t, browser, f.ts.URL+"/a/"+f.acct.Sqid+"/apps/kass/domains/check", map[string][]string{"csrf": {sessionToken(t, f.consoleFixture, browser)}, "name": {"shop.com"}})
+	status, _, body = f.browserBuyDoor(t, browser, "check", map[string][]string{"csrf": {sessionToken(t, f.consoleFixture, browser)}, "name": {"shop.com"}})
 	if status != 429 || !strings.Contains(body, domainBuyCopy["rate"]) {
 		t.Errorf("browser budget: %d %s", status, body)
 	}

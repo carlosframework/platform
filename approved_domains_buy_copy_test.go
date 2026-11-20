@@ -54,9 +54,11 @@ func TestApprovedDomainsBuyCopy(t *testing.T) {
 		// approved by delegation (reviewer, 2026-11-03)
 		{"cli.countryFlag", "domains_buy_copy.go", "country for the price check when no billing currency is set (two letters)"},
 		{"cli.countryInvalid", "domains_buy_copy.go", "--country must be two letters a-z"},
-		{"cli.help", "domains_buy_copy.go", "  check <name> [--country <cc>] [flags]\n                  check availability and the price for one year\n  buy <name> --app <a> [--contact-file contact.json] [--yes] [--no-wait] [flags]\n                  buy a domain and wait for it to serve the app\n\n"},
+		// cli.help and cli.buyUsage: re-approved by delegation (Luna),
+		// 2026-11-19, with the controller's ruling (the --app form names
+		// --contact <id>; the --not-yet form shares the entry). Pinned in
+		// approved_account_domains_copy_test.go.
 		{"cli.checkUsage", "domains_buy_copy.go", "usage: carlos domains check <name> [--country <cc>] [--account <a>] [--account-id <id>] [--console <origin>]\n"},
-		{"cli.buyUsage", "domains_buy_copy.go", "usage: carlos domains buy <name> --app <a> [--contact-file contact.json] [--yes] [--no-wait] [--account <a>] [--account-id <id>] [--console <origin>]\n"},
 		{"cli.appFlag", "domains_buy_copy.go", "app the domain will serve"},
 		{"cli.accountFlag", "domains_buy_copy.go", "account (sqid or name)"},
 		{"cli.accountIDFlag", "domains_buy_copy.go", "account sqid, matched as a sqid only"},

@@ -1507,6 +1507,28 @@ func (s *Server) domainItem(ctx context.Context, c domains.Claim, readings map[s
 	}
 	item.State, item.Reason, item.Detail = claimState(c, reading, seen, warm, now)
 	item.Verified = !c.Pending
+	var regionalDetail string
+	item.Guidance, regionalDetail, item.Records, item.CNAMETarget = s.claimDNSAdvice(ctx, c, item.DNSStatus, targets)
+	if c.Regional() {
+		item.Detail = regionalDetail
+	}
+	if delegation {
+		if s.delegationCNAMEDelegated(ctx, c.Host) {
+			item.DelegationStatus = "delegated"
+		} else {
+			item.DelegationStatus = "missing"
+		}
+	}
+	return item
+}
+
+// claimDNSAdvice is what a claim's member is told to create in DNS, as a
+// sentence and as the same advice in records, for a claim whose DNS answer
+// is dnsStatus (an alias reading's DNSStatus; "" when none). The domains
+// list (domainItem) and a domain's own page (domainRecordsToSet) both read
+// it, so they never tell a member two different things. regionalDetail is
+// a regional claim's state detail, "" otherwise.
+func (s *Server) claimDNSAdvice(ctx context.Context, c domains.Claim, dnsStatus string, targets DNSTargets) (guidance, regionalDetail string, records []dnsRecord, cname string) {
 	// "unresolved" means the lookup FAILED (our resolver, not the customer's
 	// record) — pointing them at "create this record" guidance would blame
 	// them for our outage. Only "" (no answer yet) and "elsewhere" (a real,
@@ -1517,34 +1539,26 @@ func (s *Server) domainItem(ctx context.Context, c domains.Claim, readings map[s
 		// gives: the single-edge advice and its records would send every
 		// region's visitors to every edge. A wildcard's delegation CNAME is
 		// not a pointing record, and stays: without it the delegation check
-		// below can say "missing" with nothing to create.
-		item.Guidance, item.Detail = s.configuredRegionalGuidance(ctx, c)
-		item.Records = delegationRecords(c.Host, c.Wildcard, s.delegationZone)
-	case item.DNSStatus != "pointing" && item.DNSStatus != "unresolved":
-		item.Guidance = domainGuidance(c.Host, targets)
+		// can say "missing" with nothing to create.
+		guidance, regionalDetail = s.configuredRegionalGuidance(ctx, c)
+		records = delegationRecords(c.Host, c.Wildcard, s.delegationZone)
+	case dnsStatus != "pointing" && dnsStatus != "unresolved":
+		guidance = domainGuidance(c.Host, targets)
 		// The structured form of the SAME advice, emitted under exactly the
 		// same condition so the two can never disagree about whether there is
 		// anything for the member to do.
-		item.Records = domainRecords(c.Host, targets, c.Wildcard, s.delegationZone)
-		item.CNAMETarget = cnameTarget(c.Host, targets)
+		records = domainRecords(c.Host, targets, c.Wildcard, s.delegationZone)
+		cname = cnameTarget(c.Host, targets)
 	}
 	if c.Pending {
 		// The proof record, in BOTH forms, under the same lockstep rule as
 		// the pointing advice above: a member reading the sentence and an
 		// app reading the records must be told to create the same thing.
 		v := s.domainChallenge(c.Host, c.Account)
-		item.Guidance = verifyGuidance(v) + " " + item.Guidance
-		item.Guidance = strings.TrimSpace(item.Guidance)
-		item.Records = append(item.Records, v)
+		guidance = strings.TrimSpace(verifyGuidance(v) + " " + guidance)
+		records = append(records, v)
 	}
-	if delegation {
-		if s.delegationCNAMEDelegated(ctx, c.Host) {
-			item.DelegationStatus = "delegated"
-		} else {
-			item.DelegationStatus = "missing"
-		}
-	}
-	return item
+	return guidance, regionalDetail, records, cname
 }
 
 // handleAPIDomainGet answers ONE hostname — the per-host read (#299 §2e).

@@ -1,0 +1,101 @@
+{{define "domain_tiles"}}{{if .}}<section class="tiles stat-tiles" aria-label="{{(index . 0).Label}}">
+  {{range .}}<div class="tile{{if .Warn}} tile-warn{{end}}">
+    <h2>{{.Label}}</h2>
+    <p class="tile-value">{{if .ValueISO}}<time datetime="{{.ValueISO}}">{{.Value}}</time>{{else}}{{.Value}}{{end}}</p>
+    {{with .Detail}}<p class="tile-detail">{{.}}</p>{{end}}
+  </div>{{end}}
+</section>{{end}}{{end}}
+
+{{define "domain_address_value"}}<span class="envvar-value"><a href="{{.AppHref}}">{{.App}}</a> <span class="chip {{.ChipClass}}">{{.Chip}}</span></span>{{end}}
+
+{{define "account_domains"}}{{template "top" .}}
+{{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
+{{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
+{{$c := .DomainsCopy}}{{$v := .AccountDomains}}
+<div class="pagehead">
+  <p class="eyebrow">{{$v.Eyebrow}}</p>
+  <h1>{{$c.Title}}</h1>
+</div>
+
+{{template "domain_tiles" $v.Tiles}}
+
+{{if $v.Cards}}
+<div class="sectionhead">
+  <h2>{{$v.Count}}</h2>
+  {{with $v.BuyHref}}<div class="listctl"><a class="btn btn-sm" href="{{.}}">{{$c.Buy}}</a></div>{{end}}
+</div>
+
+{{range $v.Cards}}
+<section class="tablewrap" aria-label="{{.Domain}}">
+  <div class="envvar-row domain-head"><a class="envvar-name" href="{{.Href}}">{{.Domain}}</a>
+    {{if .Bought}}<span class="chip chip-canary">{{$c.BoughtHere}}</span>{{else if .Buying}}<span class="chip chip-canary">{{$c.Buying}}</span>{{else}}<span class="chip chip-env">{{$c.Elsewhere}}</span>{{end}}
+    {{if .Bought}}<span class="envvar-value small">{{$c.ExpiresLine}} <time datetime="{{.ExpiresISO}}">{{.ExpiresText}}</time>{{with .Price}} · {{$c.NextYearLine}} {{.}}{{end}}</span>{{end}}
+  </div>
+  <ul class="envvars outcomes">
+    {{if .Buying}}<li><div class="envvar-row"><span class="envvar-name small">{{.PurchaseStatus}}</span>{{with .PurchaseHref}}<span class="envvar-value"><a href="{{.}}">{{$c.FollowPurchase}}</a></span>{{end}}</div></li>{{end}}
+    {{range .Addresses}}<li><div class="envvar-row"><code class="envvar-name">{{.Host}}</code>{{template "domain_address_value" .}}</div></li>{{end}}
+    {{if and .Unpointed (not .Buying)}}<li><div class="envvar-row"><span class="envvar-name small">{{$c.NotPointed}}</span>{{with .PointHref}}<span class="envvar-value"><a class="btn btn-sm btn-secondary" href="{{.}}">{{$c.PointAtApp}}</a></span>{{end}}</div></li>{{end}}
+  </ul>
+</section>
+{{end}}
+{{else}}
+<div class="sectionhead">
+  <h2>{{$c.EmptyTitle}}</h2>
+  {{with $v.BuyHref}}<div class="listctl"><a class="btn btn-sm" href="{{.}}">{{$c.Buy}}</a></div>{{end}}
+</div>
+{{if $v.CanAdd}}<p class="small">{{if $v.BuyHref}}{{$c.EmptyLede}}{{else}}{{$c.EmptyLedeAdd}}{{end}}</p>{{end}}
+{{end}}
+
+{{if $v.CanAdd}}
+<div class="tablewrap">
+  <ul class="envvars">
+    <li><details class="envvar" id="add"><summary><span class="envvar-name">{{$c.AddOwn}}</span><span class="envvar-value"></span><span class="envvar-edit"><span class="envvar-when-closed">{{$c.Add}}</span><span class="envvar-when-open">{{$c.Close}}</span></span></summary>
+      {{if $v.AttachApps}}
+      <form class="envvar-panel" method="post" action="{{(index $v.AttachApps 0).Action}}">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <div class="settings-row">
+          <label for="add-host">{{$c.AddHost}}</label>
+          <input type="text" id="add-host" name="host" placeholder="{{$c.AddHostPlaceholder}}" autocomplete="off" required>
+        </div>
+        <div class="settings-row">
+          <span class="small">{{$c.AttachTo}}</span>
+          {{range $v.AttachApps}}<button type="submit" class="btn-sm btn-secondary" formaction="{{.Action}}" aria-label="{{.Label}}">{{.App}}</button>{{end}}
+        </div>
+      </form>
+      {{else}}<p class="envvar-panel small">{{$c.NoApps}}</p>{{end}}
+    </details></li>
+  </ul>
+</div>
+{{end}}
+
+{{if $v.ShowContacts}}
+<div class="sectionhead" id="contacts">
+  <h2>{{$c.Contacts}}</h2>
+</div>
+{{$b := $.AccountBuyCopy}}
+{{if $v.Contacts}}<p class="small">{{$c.ContactsNote}}</p>{{else}}<p class="small">{{$c.ContactsEmpty}}</p>{{end}}
+{{if or $v.Contacts $v.ContactsAction}}
+<div class="tablewrap">
+  <ul class="envvars">
+    {{range $v.Contacts}}{{if .Action}}<li><details class="envvar"><summary><span class="envvar-name">{{.Name}}</span><span class="envvar-value small">{{.Detail}}</span><span class="envvar-edit"><span class="envvar-when-closed">{{$b.Edit}}</span><span class="envvar-when-open">{{$c.Close}}</span></span></summary>
+      <form class="envvar-panel" method="post" action="{{.Action}}">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        {{template "contact_fields" .Fields}}
+        <div class="settings-row">
+          <button type="submit" class="btn-sm" data-busy>{{$b.Save}}</button>
+          <button type="submit" class="linkish danger" formaction="{{.RemoveAction}}" formnovalidate>{{$b.Remove}}</button>
+        </div>
+      </form>
+    </details></li>{{else}}<li><div class="envvar-row"><span class="envvar-name">{{.Name}}</span><span class="envvar-value small">{{.Detail}}</span></div></li>{{end}}
+    {{end}}{{with $v.ContactsAction}}<li><details class="envvar"><summary><span class="envvar-name">{{$b.AddContact}}</span><span class="envvar-value"></span><span class="envvar-edit"><span class="envvar-when-closed">{{$c.Add}}</span><span class="envvar-when-open">{{$c.Close}}</span></span></summary>
+      <form class="envvar-panel" method="post" action="{{.}}">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        {{template "contact_fields" $v.AddFields}}
+        <div class="settings-row"><button type="submit" class="btn-sm" data-busy>{{$b.SaveContact}}</button></div>
+      </form>
+    </details></li>{{end}}
+  </ul>
+</div>
+{{end}}
+{{end}}
+{{template "bottom" .}}{{end}}

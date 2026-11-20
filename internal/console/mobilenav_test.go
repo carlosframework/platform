@@ -109,6 +109,7 @@ func TestAccountIndex(t *testing.T) {
 	}
 	want := []indexRow{
 		{"apps", navPath("/"), "Apps"},
+		{"domains", navPath("/domains"), "Domains"},
 		{"fleet", navPath("/fleet"), "Fleet"},
 		{"team", navPath("/team"), "Team"},
 		{"settings", navPath("/settings"), "Settings"},
@@ -138,7 +139,7 @@ func TestAccountIndex(t *testing.T) {
 
 	enableBilling(t, fx.srv)
 	_, _, body = get(t, c, fx.u("/index"))
-	want = append(want[:3:3], indexRow{"billing", navPath("/billing"), billingCopy["page.title"]}, want[3])
+	want = append(want[:4:4], indexRow{"billing", navPath("/billing"), billingCopy["page.title"]}, want[4])
 	if got := indexRows(t, body); !equalRows(got, want) {
 		t.Errorf("account index with billing on = %v, want %v", got, want)
 	}

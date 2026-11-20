@@ -32,7 +32,7 @@ func TestPurchaseCheckCountry(t *testing.T) {
 				if tc.saved != "" {
 					c := purchaseContact()
 					c.Country = tc.saved
-					if err := f.st.SetDomainContact(f.acct.ID, c, ""); err != nil {
+					if err := f.addContact(c); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -45,11 +45,11 @@ func TestPurchaseCheckCountry(t *testing.T) {
 					c := newBrowser(t)
 					f.setUser("owner" + f.acct.Sqid + "@example.com")
 					signUp(t, f.consoleFixture, c, "country-browser")
-					status, _, body := postForm(t, c, f.ts.URL+"/a/"+f.acct.Sqid+"/apps/kass/domains/check", url.Values{"csrf": {sessionToken(t, f.consoleFixture, c)}, "name": {"shop.com"}, "country": {tc.country}})
+					status, body := f.browserQuote(t, c, url.Values{"csrf": {sessionToken(t, f.consoleFixture, c)}, "name": {"shop.com"}, "country": {tc.country}})
 					if status != 200 || !strings.Contains(body, `name="currency" value="`+tc.currency+`"`) || !strings.Contains(body, fmt.Sprintf(`name="price" value="%d"`, tc.price)) {
 						t.Fatalf("check: %d %s", status, body)
 					}
-					if tc.country != "" && !strings.Contains(body, `name="Country" value="`+tc.country+`"`) {
+					if tc.country != "" && !strings.Contains(body, `<option value="`+tc.country+`" selected>`) {
 						t.Fatal("confirmation contact lost requested country")
 					}
 				} else {
@@ -85,7 +85,7 @@ func TestPurchaseCheckCountryValidation(t *testing.T) {
 			c := newBrowser(t)
 			f.setUser("owner" + f.acct.Sqid + "@example.com")
 			signUp(t, f.consoleFixture, c, "invalid-country")
-			status, _, body = postForm(t, c, f.ts.URL+"/a/"+f.acct.Sqid+"/apps/kass/domains/check", url.Values{"csrf": {sessionToken(t, f.consoleFixture, c)}, "name": {"shop.com"}, "country": {country}})
+			status, _, body = f.browserBuyDoor(t, c, "check", url.Values{"csrf": {sessionToken(t, f.consoleFixture, c)}, "name": {"shop.com"}, "country": {country}})
 			if status != 422 || !strings.Contains(body, domainBuyCopy["contactError"]) {
 				t.Fatalf("browser: %d %s", status, body)
 			}

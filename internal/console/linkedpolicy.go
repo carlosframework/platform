@@ -70,14 +70,21 @@ var linkedPolicies = map[string]linkedPolicy{
 	"GET /api/cli/apps/{account}/{app}/analytics": linkedAllow,
 	"GET /api/cli/apps/{account}/{app}/geo":       linkedAllow,
 
+	// Plan 1's app-scoped buy routes only redirect to the account's
+	// (appdomainbuy.go): they depend on membership and a purchase's
+	// account alone, never on the app's state, so a Checkout return lands
+	// even when the name now belongs to a linked app. The account's doors
+	// they lead to refuse a linked app themselves (startDomainPurchase).
+	"GET /a/{sqid}/apps/{app}/domains/buy":                   linkedAllow,
+	"POST /a/{sqid}/apps/{app}/domains/check":                linkedAllow,
+	"POST /a/{sqid}/apps/{app}/domains/buy":                  linkedAllow,
+	"GET /a/{sqid}/apps/{app}/domains/purchases/{id}":        linkedAllow,
+	"GET /a/{sqid}/apps/{app}/domains/purchases/{id}/status": linkedAllow,
+
 	// Custom domains, slice 1: refused with their own sentence (LD-C12).
-	"GET /a/{sqid}/apps/{app}/domains/buy":                        linkedRefuseDomains,
-	"POST /a/{sqid}/apps/{app}/domains/check":                     linkedRefuseDomains,
-	"POST /a/{sqid}/apps/{app}/domains/buy":                       linkedRefuseDomains,
-	"GET /a/{sqid}/apps/{app}/domains/purchases/{id}":             linkedRefuseDomains,
-	"GET /a/{sqid}/apps/{app}/domains/purchases/{id}/status":      linkedRefuseDomains,
 	"POST /a/{sqid}/apps/{app}/domains/attach":                    linkedRefuseDomains,
 	"POST /a/{sqid}/apps/{app}/domains/detach":                    linkedRefuseDomains,
+	"POST /a/{sqid}/apps/{app}/domains/point":                     linkedRefuseDomains,
 	"GET /api/cli/apps/{account}/{app}/domains":                   linkedRefuseDomains,
 	"GET /api/cli/apps/{account}/{app}/domains/{host}":            linkedRefuseDomains,
 	"GET /api/cli/apps/{account}/{app}/domains/{host}/placements": linkedRefuseDomains,
@@ -85,6 +92,7 @@ var linkedPolicies = map[string]linkedPolicy{
 	"POST /api/cli/apps/{account}/{app}/domains":                  linkedRefuseDomains,
 	"DELETE /api/cli/apps/{account}/{app}/domains/{host}":         linkedRefuseDomains,
 	"PUT /api/cli/apps/{account}/{app}/domains/{host}/paths":      linkedRefuseDomains,
+	"POST /api/cli/apps/{account}/{app}/domains/point":            linkedRefuseDomains,
 
 	// The browser's app doors that act on what lives at home.
 	"GET /a/{sqid}/apps/{app}/source":                            linkedRefuse,

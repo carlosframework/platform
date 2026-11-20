@@ -574,6 +574,27 @@ Renewal, Registered to or Transfer out.
   the registration it becomes are stored per account, not in an app's
   database, so renewals, the reconcile and transfer out read one list. The
   storage mechanism is the builder's.
+- **Storage as built (builder's note, Plan 2a):** purchases and
+  registrations already live in console.db keyed by account
+  (`domain_purchases`, `domain_registrations`), so the move is a no-op:
+  existing purchase rows keep their ID, state and URL. A "Not yet"
+  purchase stores app `''`; under the HostClaim gate `domain_purchases`
+  is `FreeWhenNoApp`, like user CLI tokens. Saved contacts live in
+  `domain_saved_contacts`, keyed by account. A purchase is bound to one
+  frozen contact (R12): at start it copies the saved contact's Contact,
+  Version and Handle into its details, and later steps read only the
+  frozen copy. A saved contact's handle is never passed to the
+  registrar's ensure-contact call again. An edit bumps Version and clears
+  the handle; a minted handle is written back only when Version still
+  matches and the handle is still empty. Each registration stores its
+  registrant (the purchase's frozen contact), which no contact edit
+  changes. One-time backfills: Plan 1's single contact per account
+  becomes a saved contact with the same handle (once, recorded in
+  `domain_meta`, so a contact removed later never returns), and each
+  registration without a registrant takes the contact of the newest
+  purchase for the same account and domain. Existing purchases are not
+  rewritten: one with no saved-contact ID keeps using its own frozen
+  contact and handle.
 - **Migration:** every existing purchase record (dev witnesses, and any
   flagship purchase made before this ships) moves to the account store
   once, idempotently, keeping its ID and state. The purchase card URLs keep
@@ -584,6 +605,12 @@ Renewal, Registered to or Transfer out.
   when the app is purged they detach and the domain shows as not pointed
   at an app (my call, builder check C2). Deleting the account is still
   refused while it holds registrations (§4.3).
+- **Purge as built (Paul's ruling, 2026-11-19):** a purge leaves the
+  app's addresses claimed. They stay claimed until the owner points the
+  domain again: pointing a bought domain at an app first releases each
+  apex or www claim of this account whose app no longer exists (not live,
+  not in Trash), then attaches. A claim of an app that still exists, or of
+  another account, is left to the attach refusal.
 - **The chosen app goes away mid-purchase:** payment and registration are
   never held up by an app's lifecycle. The purchase finishes as a "Not
   yet" purchase: captured and recorded, nothing attached, and the purchase

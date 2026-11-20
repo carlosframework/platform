@@ -21,7 +21,7 @@ import (
 	"github.com/carlosframework/platform/internal/clireg"
 )
 
-const domainsUsage = `usage: carlos domains <check|buy|attach|verify|detach|list|paths|placements> [flags]
+const domainsUsage = `usage: carlos domains <check|buy|attach|verify|detach|list|point|contacts|paths|placements> [flags]
 
 ` + domainsBuyHelp + `  attach --app <a> [--route <r>] [--wildcard] [--catchall] [--platform] [flags] <hostname>
                   claim a customer's hostname for the app, pointed at
@@ -46,10 +46,7 @@ const domainsUsage = `usage: carlos domains <check|buy|attach|verify|detach|list
                   the app's first route, when the app follows several.
   detach --app <a> [flags] <hostname>
                   release a hostname claim
-  list   --app <a> [flags]
-                  this app's hostname claims, joined to the fleet's own
-                  readings sweep (DNS/CERT-EXPIRES/WILDCARD/CATCHALL/DELEGATION)
-  paths  --app <a> [flags] <hostname>
+` + domainsAccountHelp + `  paths  --app <a> [flags] <hostname>
                   the leading path segments this hostname's traffic is split
                   by, as PUBLISHED. Read-only: the platform that owns the
                   hostname republishes the whole map, so there is no verb
@@ -82,9 +79,6 @@ const domainsVerifyUsage = `usage: carlos domains verify --app <a> [--channel <c
 const domainsDetachUsage = `usage: carlos domains detach --app <a> [--account <a>] [--account-id <id>] [--console <origin>] <hostname>
 `
 
-const domainsListUsage = `usage: carlos domains list --app <a> [--account <a>] [--account-id <id>] [--console <origin>]
-`
-
 const domainsPathsUsage = `usage: carlos domains paths --app <a> [--account <a>] [--account-id <id>] [--console <origin>] <hostname>
 `
 
@@ -111,13 +105,26 @@ func domainsCommand() *clireg.Node {
 			raw("verify", cust, runDomainsVerify),
 			raw("detach", cust, runDomainsDetach),
 			raw("list", cust, runDomainsList),
+			{Name: "point", Audience: cust, Run: clireg.RawArgsErr(runDomainsPoint)},
+			domainsContactsCommand(),
 			raw("paths", cust, runDomainsPaths),
 			raw("placements", cust, runDomainsPlacements),
 		},
 		Fallback: func(args, consumed []string) {
-			log.Fatal(domainsUsage)
+			domainsExit(errors.New(domainsUsage))
 		},
+		// The verbs that return their errors (point, contacts) end here.
+		OnError: func(path []string, err error) { domainsExit(err) },
 	}
+}
+
+// domainsExit is the family's one way out: the error (or usage) on stderr
+// and exit 1. -h has printed its usage already and exits 0.
+func domainsExit(err error) {
+	if errors.Is(err, flag.ErrHelp) {
+		return
+	}
+	log.Fatal(err)
 }
 
 func runDomainsAttach(args []string) {
@@ -341,6 +348,7 @@ func runDomainsDetach(args []string) {
 func runDomainsList(args []string) {
 	fs := flag.NewFlagSet("domains list", flag.ExitOnError)
 	app := appFlag(fs, "app whose hostname claims to list")
+	all := fs.Bool("all", false, domainsAccountCopy["allFlag"])
 	consoleFlag := consoleOption(fs, "console to list through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
@@ -349,11 +357,42 @@ func runDomainsList(args []string) {
 	sess := requireAPISession("list", *consoleFlag)
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
-	app2 := resolvedApp(sess, acct, *app, domainsListUsage)
-	recs, err := sess.domainList(context.Background(), acct, app2)
-	if err != nil {
+	if err := domainsList(context.Background(), sess, acct, strings.TrimSpace(*app), *all); err != nil {
 		log.Fatalf("domains list: %v", err)
 	}
+}
+
+// domainsList is `domains list`. An omitted --app resolves as it always
+// has (the configured app, else the account's only app, else the chooser
+// or the naming refusal), and that app's claims are listed. When no app
+// resolves (the account has none, or the console cannot say), or with
+// --all, it is the account's domains (Plan 2a): one block per domain, its
+// addresses indented.
+func domainsList(ctx context.Context, sess *apiSession, acct apiAcct, app string, all bool) error {
+	if all && app != "" {
+		return errors.New(domainsListUsage)
+	}
+	if !all && app == "" {
+		var err error
+		app, err = sess.defaultApp(ctx, acct, true)
+		var none *noAppsError
+		if err != nil && !errors.As(err, &none) {
+			return err
+		}
+	}
+	if app == "" {
+		return domainsAccountList(ctx, sess, acct, stdout)
+	}
+	recs, err := sess.domainList(ctx, acct, app)
+	if err != nil {
+		return err
+	}
+	printDomainClaims(recs)
+	return nil
+}
+
+// printDomainClaims is `domains list --app`'s table.
+func printDomainClaims(recs []apiDomainRecord) {
 	w := newTable(stdout)
 	// WILDCARD/CATCHALL print "yes" or "" (the route table's --hibernate/HIB
 	// convention, cli.go), never "no" — a blank cell reads as "not set"

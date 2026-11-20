@@ -14,6 +14,17 @@ import (
 	"github.com/carlosframework/platform/internal/zonehost/route53zones"
 )
 
+// domainBuyingHostClaimNotice is the one boot line saying why domain
+// buying is off on a console whose domain backends are configured (the
+// only caller is domainBackends' success path): the console runs no
+// purchase path with host claims on.
+func domainBuyingHostClaimNotice(hostClaim bool) (string, bool) {
+	if !hostClaim {
+		return "", false
+	}
+	return "console: domain buying is off; CARLOS_HOST_CLAIM is on", true
+}
+
 // domainBackends leaves buying off until every required setting is present.
 // Catalog errors stop startup; adapter errors leave buying off.
 // Errors name the setting or adapter, never configuration values
@@ -83,6 +94,9 @@ func domainBackends(
 	var apex zonehost.ApexSource
 	if cfg.SteeringHost != "" {
 		apex = z.Steered()
+	}
+	if msg, off := domainBuyingHostClaimNotice(hostClaimEnabled(getenv)); off {
+		log.Print(msg)
 	}
 	return r, z, apex, catalog, nil
 }

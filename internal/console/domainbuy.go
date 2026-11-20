@@ -23,8 +23,11 @@ func (s *Server) domainBuyReady() bool {
 	return s.domainPurchaseReady() && s.cfg.DomainCatalog != nil && s.cfg.DomainCatalog.DailyCap > 0
 }
 
+// domainPurchaseReady is false on a host-claim console: no purchase path
+// runs under the armed gate, so buying is off there (CARLOS_HOST_CLAIM is
+// shelved and off on every deployment that sells domains).
 func (s *Server) domainPurchaseReady() bool {
-	return s.cfg.Registrar != nil && s.cfg.ZoneHost != nil && s.cfg.Releases != nil && s.billing != nil && s.billing.ready.Load()
+	return !s.cfg.HostClaim && s.cfg.Registrar != nil && s.cfg.ZoneHost != nil && s.cfg.Releases != nil && s.billing != nil && s.billing.ready.Load()
 }
 
 func domainBuyUnavailable() *doorRefusal {
@@ -131,10 +134,45 @@ func (s *Server) admitDomainBuy(ctx context.Context, acct *Account, name string,
 	return q, nil
 }
 
+// purchaseContactSelection is the registrant a purchase starts with: a saved
+// contact of the account, or a new one the purchase saves. Exactly one is
+// set.
+type purchaseContactSelection struct {
+	ID  string             // a saved contact of the account
+	New *registrar.Contact // or a new one, saved by the purchase
+}
+
+// domainPurchaseBeforeInsert, when set, runs under the billing hold just
+// before a start re-reads the account and inserts its purchase. A TEST SEAM.
+var domainPurchaseBeforeInsert func(ctx context.Context, s *Server, acct *Account)
+
+// purchaseContactFor reads the selected contact. ok is false when the
+// selection names both or neither, or a saved contact that is missing or
+// another account's; the caller answers that with the contact refusal.
+func (s *Server) purchaseContactFor(ctx context.Context, acct *Account, sel purchaseContactSelection) (c registrar.Contact, saved *SavedContact, ok bool, err error) {
+	if (sel.ID == "") == (sel.New == nil) {
+		return registrar.Contact{}, nil, false, nil
+	}
+	if sel.New != nil {
+		return *sel.New, nil, true, nil
+	}
+	saved, err = s.store.SavedContact(ctx, acct.ID, sel.ID)
+	if err != nil || saved == nil {
+		return registrar.Contact{}, nil, false, err
+	}
+	return saved.Contact, saved, true, nil
+}
+
 // A non-nil third result supplies the replacement quote for confirmation.
-func (s *Server) startDomainPurchase(ctx context.Context, acct *Account, app, name string, c registrar.Contact, principal string, confirmed domainreg.Quote) (*DomainPurchase, string, *domainreg.Quote, *doorRefusal) {
+// app "" is "Not yet" (§11.4): the purchase registers the domain and points
+// it at nothing.
+func (s *Server) startDomainPurchase(ctx context.Context, acct *Account, app, name string, contact purchaseContactSelection, principal string, confirmed domainreg.Quote) (*DomainPurchase, string, *domainreg.Quote, *doorRefusal) {
 	// Serialize starts so a concurrent buyer resumes the winning checkout.
 	defer s.planLock(acct)()
+	c, saved, contactOK, err := s.purchaseContactFor(ctx, acct, contact)
+	if err != nil {
+		return nil, "", nil, domainBuyUnavailable()
+	}
 	q, ref := s.admitDomainBuy(ctx, acct, name, c.Country)
 	if ref != nil {
 		return nil, "", nil, ref
@@ -152,20 +190,22 @@ func (s *Server) startDomainPurchase(ctx context.Context, acct *Account, app, na
 		return p, link, nil, ref
 	}
 
-	exists, err := s.store.HasAppIn(acct.ID, app)
-	if err != nil {
-		return nil, "", nil, domainBuyUnavailable()
+	if app != "" {
+		exists, err := s.store.HasAppInContext(ctx, acct.ID, app)
+		if err != nil {
+			return nil, "", nil, domainBuyUnavailable()
+		}
+		if !exists {
+			return nil, "", nil, &doorRefusal{Status: http.StatusNotFound}
+		}
+		// The app comes from the request body, so no route policy saw it: a
+		// linked app takes no custom domain (LD-C12), refused before any
+		// billing.
+		if ref := s.linkedRefusalFor(ctx, acct, app, linkedRefuseDomains); ref != nil {
+			return nil, "", nil, ref
+		}
 	}
-	if !exists {
-		return nil, "", nil, &doorRefusal{Status: http.StatusNotFound}
-	}
-	// The app comes from the request body, so no route policy saw it: a
-	// linked app takes no custom domain (LD-C12), refused before any
-	// billing.
-	if ref := s.linkedRefusalFor(ctx, acct, app, linkedRefuseDomains); ref != nil {
-		return nil, "", nil, ref
-	}
-	if err := c.Validate(); err != nil {
+	if !contactOK || c.Validate() != nil {
 		return nil, "", nil, &doorRefusal{Status: http.StatusUnprocessableEntity, Msg: domainBuyCopy["contactError"]}
 	}
 	h, release, err := s.holdBilling(acct)
@@ -211,16 +251,13 @@ func (s *Server) startDomainPurchase(ctx context.Context, acct *Account, app, na
 		return nil, "", nil, domainBuyUnavailable()
 	}
 	_, err = s.paymentCustomerLocked(h, s.billingClock(ctx), acct, c.Country, c.PostalCode, true)
-	release()
 	if err != nil {
+		release()
 		log.Printf("console: domain buy billing %s: %v", acct.Sqid, err)
 		return nil, "", nil, domainBuyStateRefusal("billingSetup", http.StatusServiceUnavailable)
 	}
-	now := time.Now().UTC()
-	p := DomainPurchase{ID: newDomainPurchaseID(), AccountID: acct.ID, Domain: q.Domain, App: app, Currency: q.Currency, Amount: q.Price,
-		State: PurchaseAwaitingPayment, CheckoutExpires: now.Add(time.Hour), CreatedAt: now, UpdatedAt: now,
-		purchaseDetails: purchaseDetails{Principal: principal, Contact: c}}
-	err = s.store.withAutoAppSQL(ctx, acct.ID, app, "sql.CreateDomainPurchase", func(st *Store) error { return st.CreateDomainPurchase(p) })
+	p, err := s.insertDomainPurchaseLocked(ctx, acct, app, principal, q, c, saved)
+	release()
 	if errors.Is(err, ErrDomainPurchaseLive) {
 		own, readErr := s.ownLiveDomainPurchase(ctx, acct.ID, name)
 		if readErr != nil {
@@ -239,9 +276,83 @@ func (s *Server) startDomainPurchase(ctx context.Context, acct *Account, app, na
 	if err != nil {
 		return nil, "", nil, domainBuyUnavailable()
 	}
-	purchase, link, ref := s.resumeDomainPurchase(ctx, &p)
+	purchase, link, ref := s.resumeDomainPurchase(ctx, p)
 	return purchase, link, nil, ref
 }
+
+// insertDomainPurchaseLocked writes the purchase row under the account's
+// billing hold, which account deletion holds from retireForDeletion through
+// DeleteAccount: the account is re-read here, and a start for an account
+// that is gone or being deleted writes nothing. So a purchase row either
+// exists before deletion checks for one, or is never written.
+//
+// The purchase freezes its contact (R12): a new contact is saved first
+// (unless an equal one is already saved, which is used instead) and the
+// purchase takes that copy; a saved one is copied with its version and,
+// when it has one, its registrar handle. Later steps read only the copy.
+func (s *Server) insertDomainPurchaseLocked(ctx context.Context, acct *Account, app, principal string, q domainreg.Quote, c registrar.Contact, saved *SavedContact) (*DomainPurchase, error) {
+	if domainPurchaseBeforeInsert != nil {
+		domainPurchaseBeforeInsert(ctx, s, acct)
+	}
+	now := time.Now().UTC()
+	fresh, err := s.store.AccountByID(acct.ID)
+	if err != nil {
+		return nil, err
+	}
+	if fresh == nil {
+		return nil, errAccountGoneOrRetiring
+	}
+	retiring, err := s.store.BillingRetiring(acct.ID, now)
+	if err != nil {
+		return nil, err
+	}
+	if retiring {
+		return nil, errAccountGoneOrRetiring
+	}
+	details := purchaseDetails{Principal: principal, Contact: c}
+	added := false
+	if saved == nil {
+		// A new contact equal, field for field, to a saved one is that one:
+		// the purchase freezes its version and handle instead of saving a
+		// duplicate.
+		contacts, err := s.store.SavedContacts(ctx, acct.ID)
+		if err != nil {
+			return nil, err
+		}
+		for i := range contacts {
+			if contacts[i].Contact == c {
+				saved = &contacts[i]
+				break
+			}
+		}
+	}
+	if saved == nil {
+		sc, err := s.store.AddSavedContact(ctx, acct.ID, c, now)
+		if err != nil {
+			return nil, err
+		}
+		saved, added = &sc, true
+	}
+	details.ContactID, details.ContactVersion, details.OwnerHandle = saved.ID, saved.Version, saved.RegistrarHandle
+	p := DomainPurchase{ID: newDomainPurchaseID(), AccountID: acct.ID, Domain: q.Domain, App: app, Currency: q.Currency, Amount: q.Price,
+		State: PurchaseAwaitingPayment, CheckoutExpires: now.Add(time.Hour), CreatedAt: now, UpdatedAt: now,
+		purchaseDetails: details}
+	err = s.store.withAutoAppSQL(ctx, acct.ID, app, "sql.CreateDomainPurchase", func(st *Store) error { return st.CreateDomainPurchase(p) })
+	if err != nil && added {
+		// The contact was saved for this purchase only; nothing refers to it.
+		if rmErr := s.store.RemoveSavedContact(ctx, acct.ID, saved.ID); rmErr != nil {
+			log.Printf("console: domain buy %s: removing an unused contact: %v", acct.Sqid, rmErr)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+// errAccountGoneOrRetiring refuses a start whose account was deleted, or
+// marked for deletion, before the start held the billing hold.
+var errAccountGoneOrRetiring = errors.New("console: domain buy: the account is gone or being deleted")
 
 // linkedDomainBuyRefusal is the 409 for a linked account, naming the
 // platform that runs it (its sqid when this console has no live row for
@@ -370,11 +481,10 @@ func (s *Server) purchaseCheckoutStep(ctx context.Context, p *DomainPurchase) (s
 		return "", s.movePurchase(ctx, p, PurchaseExpired, nil)
 	}
 	if p.OwnerHandle == "" {
-		_, existing, err := s.store.DomainContact(p.AccountID)
-		if err != nil {
-			return "", err
-		}
-		handle, err := s.cfg.Registrar.EnsureContact(ctx, existing, p.Contact)
+		// The purchase's frozen copy gets a handle of its own (R12): no
+		// stored handle, the saved contact's or the old account row's, is
+		// ever passed to the registrar to be updated in place.
+		handle, err := s.cfg.Registrar.EnsureContact(ctx, "", p.Contact)
 		if err != nil {
 			if errors.Is(err, registrar.ErrRefused) || errors.Is(err, registrar.ErrSetup) {
 				return "", errors.Join(err, s.movePurchase(ctx, p, PurchaseFailed, func(p *DomainPurchase) { p.Reason = "contact" }))
@@ -387,11 +497,17 @@ func (s *Server) purchaseCheckoutStep(ctx context.Context, p *DomainPurchase) (s
 		if err := s.movePurchase(ctx, p, p.State, func(p *DomainPurchase) { p.OwnerHandle = handle }); err != nil {
 			return "", err
 		}
+		if p.ContactID != "" {
+			// Kept only while the saved contact is still the version this
+			// purchase froze and has no handle; false means it was edited
+			// (or removed) meanwhile, which is fine.
+			if _, err := s.store.SetSavedContactHandle(ctx, p.AccountID, p.ContactID, p.ContactVersion, handle); err != nil {
+				log.Printf("console: purchase %s: saving the contact handle: %v", p.ID, err)
+				jobFailed(ctx, err)
+			}
+		}
 	}
 	if p.CheckoutPrepared == nil {
-		if err := s.store.SetDomainContact(p.AccountID, p.Contact, p.OwnerHandle); err != nil {
-			return "", err
-		}
 		acct, err := s.store.AccountByID(p.AccountID)
 		if err != nil {
 			return "", err
@@ -406,7 +522,7 @@ func (s *Server) purchaseCheckoutStep(ctx context.Context, p *DomainPurchase) (s
 		if b == nil {
 			return "", sql.ErrNoRows
 		}
-		back := s.cfg.Origin + domainPurchaseURL(acct.Sqid, p.App, p.ID)
+		back := s.cfg.Origin + domainPurchaseURL(acct.Sqid, p.ID)
 		prepared, err := provider.PreparePaymentCheckout(billing.PaymentCheckoutRequest{AccountSqid: acct.Sqid, Customer: b.Customer, Currency: p.Currency, Amount: p.Amount,
 			Description: p.Domain, Reference: p.ID, SuccessURL: back, CancelURL: back, ExpiresAt: p.CheckoutExpires, Key: p.ID})
 		if err != nil {
@@ -433,19 +549,21 @@ func (s *Server) purchaseCheckoutStep(ctx context.Context, p *DomainPurchase) (s
 	if err := s.movePurchase(ctx, p, p.State, func(p *DomainPurchase) { p.CheckoutSession = info.SessionID }); err != nil {
 		return "", err
 	}
+	if p.ContactID != "" {
+		if err := s.store.TouchSavedContact(ctx, p.AccountID, p.ContactID, time.Now()); err != nil {
+			log.Printf("console: purchase %s: marking the contact used: %v", p.ID, err)
+			jobFailed(ctx, err)
+		}
+	}
 	return info.URL, nil
 }
 
+// purchaseMutation re-reads the purchase and runs call only when its state
+// and revision are still the snapshot's. A purchase for an app runs it
+// inside the app's mutation; one with no app has no app to hold.
 func (s *Server) purchaseMutation(ctx context.Context, p *DomainPurchase, call func(context.Context) error) error {
-	acct, err := s.store.AccountByID(p.AccountID)
-	if err != nil {
-		return err
-	}
-	if acct == nil {
-		return sql.ErrNoRows
-	}
 	var stepErr error
-	err = s.claimAppMutation(ctx, acct, p.App, "domain-purchase", func(ctx context.Context) error {
+	step := func(ctx context.Context) error {
 		fresh, err := s.store.DomainPurchase(p.ID)
 		if err != nil {
 			return err
@@ -457,7 +575,19 @@ func (s *Server) purchaseMutation(ctx context.Context, p *DomainPurchase, call f
 		// The journal owns retries after provider errors, including lost responses.
 		stepErr = call(ctx)
 		return nil
-	})
+	}
+	if p.App == "" {
+		err := step(ctx)
+		return errors.Join(err, stepErr)
+	}
+	acct, err := s.store.AccountByID(p.AccountID)
+	if err != nil {
+		return err
+	}
+	if acct == nil {
+		return sql.ErrNoRows
+	}
+	err = s.claimAppMutation(ctx, acct, p.App, "domain-purchase", step)
 	return errors.Join(err, stepErr)
 }
 
@@ -544,20 +674,9 @@ func (s *Server) advancePurchaseEffects(ctx context.Context, acct *Account, p *D
 			return err
 		}
 
-		source := s.cfg.DomainApex
-		if source == nil {
-			source = zonehost.StaticApex(s.dnsTargets(ctx).EdgeIPs)
-		}
-		apex, err := source.ApexTargets(ctx)
+		m, err := s.purchaseManagedSet(ctx, p)
 		if err != nil {
 			return err
-		}
-		m := zonehost.ManagedSet{Apex: apex, WWW: true}
-		if s.cfg.DomainProof {
-			for _, host := range []string{p.Domain, "www." + p.Domain} {
-				txt := s.domainChallenge(host, acct.Sqid)
-				m.TXT = append(m.TXT, zonehost.TXT{Name: txt.Name, Value: txt.Value})
-			}
 		}
 		if err := s.cfg.ZoneHost.SetManaged(ctx, z, m); err != nil {
 			return err
@@ -602,31 +721,136 @@ func (s *Server) advancePurchaseEffects(ctx context.Context, acct *Account, p *D
 		}
 		return billing.ErrIndeterminate
 	case PurchaseCaptured:
-		// Reserve this revision before either attach; capacity refusals do not count as attempts.
-		if err := s.movePurchase(ctx, p, p.State, nil); err != nil {
-			return err
-		}
-		for _, host := range []string{p.Domain, "www." + p.Domain} {
-			_, ref := s.attachDomain(ctx, acct, p.App, host, "", "", p.Principal)
-			if ref != nil {
-				capacityRefused := ref.haCapacityRetryAfter > 0
-				if err := s.movePurchase(ctx, p, p.State, func(p *DomainPurchase) {
-					p.Reason = ref.Msg
-					if !capacityRefused {
-						p.Attempts++
-					}
-				}); err != nil {
-					return err
-				}
-				if !capacityRefused && p.Attempts == 10 {
-					s.purchaseAlert(ctx, acct, p.Domain, p.ID, p.Reason)
-				}
-				return nil
-			}
-		}
-		return s.movePurchase(ctx, p, PurchaseDone, func(p *DomainPurchase) { p.Reason = ""; p.Attempts++ })
+		return s.capturedPurchase(ctx, acct, p)
 	}
 	return nil
+}
+
+// purchaseManagedSet is the zone's managed records for the purchase: none
+// for a purchase with no app (an unpointed zone), otherwise the canonical
+// pointed set, with the apex and www proofs when DomainProof is on. A
+// failed apex read is an error, never the empty set.
+func (s *Server) purchaseManagedSet(ctx context.Context, p *DomainPurchase) (zonehost.ManagedSet, error) {
+	if p.App == "" {
+		return zonehost.ManagedSet{}, nil
+	}
+	sqid := ""
+	if s.cfg.DomainProof {
+		acct, err := s.store.AccountByID(p.AccountID)
+		if err != nil {
+			return zonehost.ManagedSet{}, err
+		}
+		if acct == nil {
+			return zonehost.ManagedSet{}, sql.ErrNoRows
+		}
+		sqid = acct.Sqid
+	}
+	return s.pointedManagedSet(ctx, p.Domain, sqid)
+}
+
+// pointedManagedSet is the canonical pointed set for domain: the apex
+// targets (the steering source, or the edge addresses without one), www,
+// and, when DomainProof is on, the apex and www proofs for the account
+// sqid. Shared by the purchase engine and the point door (domainpoint.go).
+func (s *Server) pointedManagedSet(ctx context.Context, domain, sqid string) (zonehost.ManagedSet, error) {
+	source := s.cfg.DomainApex
+	if source == nil {
+		source = zonehost.StaticApex(s.dnsTargets(ctx).EdgeIPs)
+	}
+	apex, err := source.ApexTargets(ctx)
+	if err != nil {
+		return zonehost.ManagedSet{}, err
+	}
+	var proof func(host string) zonehost.TXT
+	if s.cfg.DomainProof {
+		proof = func(host string) zonehost.TXT {
+			txt := s.domainChallenge(host, sqid)
+			return zonehost.TXT{Name: txt.Name, Value: txt.Value}
+		}
+	}
+	return zonehost.ManagedFor(domain, apex, proof), nil
+}
+
+// capturedPurchase finishes a paid purchase. With no app it is done. With
+// an app it attaches the apex and www to it; when the app has been purged
+// or put in Trash since, it marks the purchase Unpointing and finishes
+// unpointed instead, on this pass or a later one.
+func (s *Server) capturedPurchase(ctx context.Context, acct *Account, p *DomainPurchase) error {
+	if p.App == "" {
+		return s.movePurchase(ctx, p, PurchaseDone, func(p *DomainPurchase) { p.Reason = "" })
+	}
+	// Reserve this revision before any attach or release; capacity refusals do not count as attempts.
+	if err := s.movePurchase(ctx, p, p.State, nil); err != nil {
+		return err
+	}
+	if p.Unpointing {
+		return s.finishPurchaseUnpointed(ctx, acct, p)
+	}
+	present, err := s.store.HasAppInContext(ctx, acct.ID, p.App)
+	if err != nil {
+		return err
+	}
+	if !present {
+		// Durable before the first release: a pass that stops midway (a
+		// lost DNS answer, a crash) is finished by the next, whatever the
+		// app has done meanwhile.
+		if err := s.movePurchase(ctx, p, p.State, func(p *DomainPurchase) { p.Unpointing = true }); err != nil {
+			return err
+		}
+		return s.finishPurchaseUnpointed(ctx, acct, p)
+	}
+	for _, host := range []string{p.Domain, "www." + p.Domain} {
+		_, ref := s.attachDomain(ctx, acct, p.App, host, "", "", p.Principal)
+		if ref != nil {
+			capacityRefused := ref.haCapacityRetryAfter > 0
+			if err := s.movePurchase(ctx, p, p.State, func(p *DomainPurchase) {
+				p.Reason = ref.Msg
+				if !capacityRefused {
+					p.Attempts++
+				}
+			}); err != nil {
+				return err
+			}
+			if !capacityRefused && p.Attempts == 10 {
+				s.purchaseAlert(ctx, acct, p.Domain, p.ID, p.Reason)
+			}
+			return nil
+		}
+	}
+	return s.movePurchase(ctx, p, PurchaseDone, func(p *DomainPurchase) { p.Reason = ""; p.Attempts++ })
+}
+
+// finishPurchaseUnpointed finishes a paid purchase whose app is gone
+// (purged, or in Trash: attaching to it would serve nothing). It first
+// releases whatever an earlier pass attached to the app, the apex and www
+// claims and any first-route record behind them, through detach's own
+// removal, which never touches another holder's claim. Then it unpoints the
+// zone and finishes with no app. Any failure leaves the purchase captured
+// for the next pass; a failed release counts as an attempt, as a failed
+// attach does, and the tenth pages the operator. Buying is off under host
+// claims, so this never runs against an armed gate.
+func (s *Server) finishPurchaseUnpointed(ctx context.Context, acct *Account, p *DomainPurchase) error {
+	for _, host := range []string{p.Domain, "www." + p.Domain} {
+		ref := s.releaseDomainHost(ctx, acct, p.App, host, p.Principal)
+		if ref == nil || ref.Status == http.StatusNotFound {
+			continue
+		}
+		failed := fmt.Errorf("console: purchase %s: releasing %s from %s: %d %s", p.ID, host, p.App, ref.Status, ref.Msg)
+		if err := s.movePurchase(ctx, p, p.State, func(p *DomainPurchase) {
+			p.Reason = "release_failed"
+			p.Attempts++
+		}); err != nil {
+			return errors.Join(failed, err)
+		}
+		if p.Attempts == 10 {
+			s.purchaseAlert(ctx, acct, p.Domain, p.ID, "release of "+host+" from "+p.App+" failed: "+ref.Msg)
+		}
+		return failed
+	}
+	if err := s.cfg.ZoneHost.SetManaged(ctx, zonehost.Zone{ID: p.ZoneID, Domain: p.Domain}, zonehost.ManagedSet{}); err != nil {
+		return err
+	}
+	return s.movePurchase(ctx, p, PurchaseDone, func(p *DomainPurchase) { p.App = ""; p.Reason = "app_gone" })
 }
 
 func (s *Server) reconcileRegisteringPurchase(ctx context.Context, acct *Account, p *DomainPurchase) error {
@@ -761,12 +985,21 @@ func (s *Server) registeredPurchase(ctx context.Context, p *DomainPurchase, r re
 		return registrar.ErrIndeterminate
 	}
 	// Insert before advancing; after a crash the matching row is the same registration.
-	err := s.store.AddDomainRegistration(DomainRegistration{Domain: p.Domain, AccountID: p.AccountID, RegistrarID: r.RegistrarID, ZoneID: p.ZoneID, Expires: r.Expires, AutoRenew: true})
+	// The registrant is the purchase's frozen contact, never the saved one.
+	err := s.store.AddDomainRegistration(DomainRegistration{Domain: p.Domain, AccountID: p.AccountID, RegistrarID: r.RegistrarID, ZoneID: p.ZoneID, Expires: r.Expires, AutoRenew: true, Registrant: p.Contact})
 	if err != nil {
 		var account int64
 		var registrarID, zoneID string
-		readErr := s.store.db.QueryRow(`SELECT account_id,registrar_id,zone_id FROM domain_registrations WHERE domain=?`, p.Domain).Scan(&account, &registrarID, &zoneID)
+		readErr := s.store.db.QueryRowContext(ctx, `SELECT account_id,registrar_id,zone_id FROM domain_registrations WHERE domain=?`, p.Domain).Scan(&account, &registrarID, &zoneID)
 		if readErr != nil || account != p.AccountID || registrarID != r.RegistrarID || zoneID != p.ZoneID {
+			return err
+		}
+		// The row an earlier attempt wrote may predate registrants.
+		registrant, jsonErr := registrantJSON(p.Contact)
+		if jsonErr != nil {
+			return jsonErr
+		}
+		if _, err := s.store.db.ExecContext(ctx, `UPDATE domain_registrations SET registrant=? WHERE domain=? AND account_id=? AND registrant='{}'`, registrant, p.Domain, p.AccountID); err != nil {
 			return err
 		}
 	}
@@ -837,6 +1070,10 @@ func (s *Server) nudgePurchase(id string) {
 }
 
 func (s *Server) StartDomainPurchasePass(ctx context.Context) {
+	if s.cfg.HostClaim {
+		log.Printf("console: domain purchase pass: off on a host-claim console, where buying domains is off")
+		return
+	}
 	if s.cfg.Registrar == nil || s.cfg.ZoneHost == nil || s.billing == nil {
 		return
 	}

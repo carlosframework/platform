@@ -266,6 +266,7 @@ func (h *Host) SetManaged(ctx context.Context, z zonehost.Zone, m zonehost.Manag
 			changes = append(changes, r53types.Change{Action: r53types.ChangeActionDelete, ResourceRecordSet: &r})
 		}
 	}
+	aliasesFirst(changes)
 	for _, r := range desired {
 		changes = append(changes, r53types.Change{Action: r53types.ChangeActionUpsert, ResourceRecordSet: &r})
 	}
@@ -273,6 +274,11 @@ func (h *Host) SetManaged(ctx context.Context, z zonehost.Zone, m zonehost.Manag
 }
 func managedRecords(z zonehost.Zone, m zonehost.ManagedSet) []r53types.ResourceRecordSet {
 	var records []r53types.ResourceRecordSet
+	if len(m.Apex) == 0 {
+		// Unpointed: Validate allows no www or TXT here, so nothing is wanted
+		// and SetManaged deletes every owned set.
+		return nil
+	}
 	if m.Apex[0].Region == "" {
 		r := r53types.ResourceRecordSet{Name: aws.String(fqdn(z.Domain)), Type: r53types.RRTypeA, TTL: aws.Int64(300)}
 		for _, a := range m.Apex {
@@ -305,6 +311,20 @@ func managedRecords(z zonehost.Zone, m zonehost.ManagedSet) []r53types.ResourceR
 	return records
 }
 
+// aliasesFirst orders deletes so every alias record goes before the
+// records it may target (the www alias before the apex A sets), keeping
+// the listing's order otherwise. Route 53 applies a batch as one change,
+// so this is hardening, not a known rejection.
+func aliasesFirst(deletes []r53types.Change) {
+	plain := func(c r53types.Change) int {
+		if c.ResourceRecordSet.AliasTarget != nil {
+			return 0
+		}
+		return 1
+	}
+	slices.SortStableFunc(deletes, func(a, b r53types.Change) int { return plain(a) - plain(b) })
+}
+
 // DeleteZone destroys all contents, including customer and email records.
 // Only the zone's own SOA and NS remain for DeleteHostedZone to remove.
 func (h *Host) DeleteZone(ctx context.Context, z zonehost.Zone) error {
@@ -322,6 +342,7 @@ func (h *Host) DeleteZone(ctx context.Context, z zonehost.Zone) error {
 		}
 		changes = append(changes, r53types.Change{Action: r53types.ChangeActionDelete, ResourceRecordSet: &r})
 	}
+	aliasesFirst(changes)
 	// Keep teardown batches within the API's 1,000 resource-record limit.
 	for len(changes) > 0 {
 		end, count := 0, 0
@@ -380,6 +401,10 @@ func (s steered) ApexTargets(ctx context.Context) ([]zonehost.ApexTarget, error)
 			return nil, fmt.Errorf("route53zones: steering A set must contain one address")
 		}
 		targets = append(targets, zonehost.ApexTarget{IP: aws.ToString(r.ResourceRecords[0].Value), Region: string(r.Region), SetID: aws.ToString(r.SetIdentifier), HealthCheckID: aws.ToString(r.HealthCheckId)})
+	}
+	// An empty set is valid (unpointed) but never a steering answer.
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("route53zones: steering host has no A records")
 	}
 	if err := (zonehost.ManagedSet{Apex: targets}).Validate(); err != nil {
 		return nil, fmt.Errorf("route53zones: invalid steering targets: %w", err)

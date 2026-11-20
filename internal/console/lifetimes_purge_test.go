@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
@@ -450,5 +453,147 @@ func TestMaterializationHoldsTheAppLock(t *testing.T) {
 		if life, _ := l.fx.st.AppLife(OpsAccountID, ltApp); life == nil || !life.Trashed() {
 			t.Fatalf("row = %+v, want it still in the trash", life)
 		}
+	})
+}
+
+// ---- the purge keeps the app's custom-domain claims ---------------------------
+
+// putPurgeClaim writes host's claim for sqid/app straight into the bucket: an
+// alias of route r, or (catchall) an instance catch-all "*.<parent>".
+func putPurgeClaim(t *testing.T, s release.Store, sqid, app, host string, catchall bool) {
+	t.Helper()
+	c := domains.Claim{Schema: 1, Host: host, Account: sqid, App: app, Route: "r." + app,
+		CreatedAt: time.Now().UTC().Format(time.RFC3339)}
+	if catchall {
+		c.Route, c.Instances = "", true
+	}
+	b, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(context.Background(), domains.ClaimKey(host), b, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// claimHeld reports whether host's claim is still in the bucket.
+func claimHeld(t *testing.T, s release.Store, host string) bool {
+	t.Helper()
+	_, err := domains.GetClaim(context.Background(), s, host)
+	if errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return true
+}
+
+// wantClaimsKept: each host is still claimed by sqid/app. A purge leaves
+// every claim where it was (Paul's ruling 2026-11-19, spec §11.7): the
+// owner takes a purged app's addresses over by pointing the domain again.
+func wantClaimsKept(t *testing.T, s release.Store, sqid, app string, hosts ...string) {
+	t.Helper()
+	for _, host := range hosts {
+		c, err := domains.GetClaim(context.Background(), s, host)
+		if err != nil {
+			t.Errorf("%s: %v; the purge must keep the claim", host, err)
+			continue
+		}
+		if c.Account != sqid || c.App != app {
+			t.Errorf("%s is claimed by %s/%s, want %s/%s", host, c.Account, c.App, sqid, app)
+		}
+	}
+}
+
+// TestPurgeKeepsDomainClaims: every purge branch (lifetimes on, and with
+// lifetimes off the purge door, the hourly trash sweep, the expiry pass's
+// early purge, and demo retirement) finishes the purge and leaves the app's
+// custom-domain claims in place.
+func TestPurgeKeepsDomainClaims(t *testing.T) {
+	ctx := context.Background()
+	t.Run("lifetimes on", func(t *testing.T) {
+		l := newLtOn(t)
+		l.fx.srv.cfg.AppsDomain = "oncarlos.test"
+		l.mustCreate(t, ltOne)
+		putPurgeClaim(t, l.fx.rel, "bab", ltApp, "shop.example", false)
+		putPurgeClaim(t, l.fx.rel, "bab", ltApp, "www.shop.example", false)
+		putPurgeClaim(t, l.fx.rel, "bab", ltApp, "*.shop.example", true)
+		trashShop(t, l)
+		if err := purgeCore(t, l.fx.srv, onCtx(t, l.fx.srv), time.Time{}); err != nil {
+			t.Fatalf("purge = %v", err)
+		}
+		if tomb, err := release.ReadAppTombstone(ctx, l.fx.rel, "bab", ltApp); err != nil || tomb != nil {
+			t.Fatalf("marker = %+v %v, want gone", tomb, err)
+		}
+		wantClaimsKept(t, l.fx.rel, "bab", ltApp, "shop.example", "www.shop.example", "*.shop.example")
+	})
+	setup := func(t *testing.T, fx *consoleFixture, app string) {
+		t.Helper()
+		fx.srv.cfg.AppsDomain = "oncarlos.test"
+		putPurgeClaim(t, fx.rel, fx.sqid, app, "shop.example", false)
+		putPurgeClaim(t, fx.rel, fx.sqid, app, "www.shop.example", false)
+	}
+	check := func(t *testing.T, fx *consoleFixture, app string) {
+		t.Helper()
+		if markerOf(t, fx, app) != nil {
+			t.Fatal("the marker is still there: the purge did not finish")
+		}
+		if lifeOf(t, fx, app) != nil {
+			t.Fatal("the row is still there: the purge did not finish")
+		}
+		wantClaimsKept(t, fx.rel, fx.sqid, app, "shop.example", "www.shop.example")
+	}
+	t.Run("the purge door", func(t *testing.T) {
+		fx, c, csrf := trashPageFixture(t)
+		setup(t, fx, "kass")
+		status, _, body := postGated(t, fx, c, fx.u("/trash/delete"), url.Values{"csrf": {csrf}, "app": {"kass"}, "confirm": {"kass"}})
+		if status != http.StatusSeeOther {
+			t.Fatalf("purge = %d:\n%s", status, body)
+		}
+		check(t, fx, "kass")
+	})
+	t.Run("the hourly trash sweep", func(t *testing.T) {
+		fx := newConsoleFixture(t)
+		trashKass(t, fx, "paul@keymail.dev", time.Now().Add(-31*24*time.Hour))
+		setup(t, fx, "kass")
+		fx.srv.trashSweep(ctx, time.Now())
+		check(t, fx, "kass")
+	})
+	t.Run("the expiry pass", func(t *testing.T) {
+		fx := newConsoleFixture(t)
+		now := time.Now().Truncate(time.Second)
+		trashedTemp(t, fx, "tmp-a", now.Add(-72*time.Hour))
+		setup(t, fx, "tmp-a")
+		fx.srv.expiryPass(ctx, now)
+		check(t, fx, "tmp-a")
+	})
+	t.Run("demo retirement", func(t *testing.T) {
+		s, d, _, _ := demoPublishFixture(t)
+		putPurgeClaim(t, s.cfg.Releases, d.AccountSqid, d.App, "shop.example", false)
+		putPurgeClaim(t, s.cfg.Releases, d.AccountSqid, d.App, "www.shop.example", false)
+		now := time.Now()
+		retire := func(at time.Time) {
+			t.Helper()
+			unlock := s.lockApp(d.AccountSqid, d.App)
+			err := s.retireDemoLocked(t.Context(), d, at, "operator")
+			unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		retire(now)
+		r, err := s.demoRetirement(t.Context(), d.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = s.completeDemoRetirement(t.Context(), d.Fleet+"/"+d.AssignedBox, r.Wire); err != nil {
+			t.Fatal(err)
+		}
+		retire(now.Add(time.Second))
+		if got, err := s.store.demoByID(t.Context(), d.ID); err != nil || got.PurgedAt == 0 {
+			t.Fatalf("demo %+v %v: want it purged", got, err)
+		}
+		wantClaimsKept(t, s.cfg.Releases, d.AccountSqid, d.App, "shop.example", "www.shop.example")
 	})
 }

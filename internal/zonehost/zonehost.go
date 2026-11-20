@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/domains"
@@ -12,6 +13,10 @@ import (
 
 type ApexTarget struct{ IP, Region, SetID, HealthCheckID string }
 type TXT struct{ Name, Value string }
+
+// ManagedSet is every record the platform owns in a bought domain's zone.
+// The empty set is an unpointed zone: it exists, but nothing in it points
+// anywhere. A pointed zone is always built by ManagedFor.
 type ManagedSet struct {
 	Apex []ApexTarget
 	WWW  bool
@@ -27,6 +32,7 @@ type Host interface {
 	DeleteZone(ctx context.Context, z Zone) error
 	// SetManaged replaces apex A, www A and the apex/www challenge TXT sets.
 	// All other name+type pairs belong to other writers and are left alone.
+	// The empty ManagedSet deletes exactly those managed sets (unpointing).
 	SetManaged(ctx context.Context, z Zone, m ManagedSet) error
 	Nameservers() []string
 }
@@ -47,9 +53,26 @@ func (s staticApex) ApexTargets(ctx context.Context) ([]ApexTarget, error) {
 	return append([]ApexTarget(nil), s...), ctx.Err()
 }
 
+// ManagedFor is the one canonical set for a pointed zone: the apex targets,
+// www, and, when proof is non-nil, the proof TXT for the apex and for www.
+// Every writer of a pointed zone uses it, so every write is the same set and
+// rewriting it is a no-op. It names nothing beyond the apex and www.
+func ManagedFor(domain string, apex []ApexTarget, proof func(host string) TXT) ManagedSet {
+	m := ManagedSet{Apex: slices.Clone(apex), WWW: true}
+	if proof != nil {
+		m.TXT = []TXT{proof(domain), proof("www." + domain)}
+	}
+	return m
+}
+
+// Validate accepts the empty set (an unpointed zone) or a set with at least
+// one apex target. www and proof records never stand without an apex.
 func (m ManagedSet) Validate() error {
 	if len(m.Apex) == 0 {
-		return fmt.Errorf("zonehost: at least one apex target is required")
+		if m.WWW || len(m.TXT) > 0 {
+			return fmt.Errorf("zonehost: www and TXT records require an apex target")
+		}
+		return nil
 	}
 	latency := m.Apex[0].Region != ""
 	ids := map[string]bool{}

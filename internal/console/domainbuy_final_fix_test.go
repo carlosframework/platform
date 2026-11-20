@@ -117,26 +117,26 @@ func TestCheckoutCancelPageOffersContinue(t *testing.T) {
 	if err := json.Unmarshal(p.CheckoutPrepared.Body, &request); err != nil {
 		t.Fatal(err)
 	}
-	back := f.srv.cfg.Origin + domainPurchaseURL(f.acct.Sqid, p.App, p.ID)
+	back := f.srv.cfg.Origin + domainPurchaseURL(f.acct.Sqid, p.ID)
 	if request.Request.CancelURL != back {
 		t.Fatalf("cancel URL: %v", request)
 	}
-	status, _, body := get(t, c, f.ts.URL+domainPurchaseURL(f.acct.Sqid, p.App, p.ID))
+	status, _, body := get(t, c, f.ts.URL+domainPurchaseURL(f.acct.Sqid, p.ID))
 	if status != 200 || !strings.Contains(body, `href="`+info.URL+`"`) || !strings.Contains(body, ">Continue to payment</a>") {
 		t.Fatalf("missing continue link: status=%d", status)
 	}
 	values := url.Values{"csrf": {sessionToken(t, f.consoleFixture, c)}, "name": {"shop.com"}, "currency": {"usd"}, "price": {"1500"}}
-	status, loc, _ := postForm(t, c, f.ts.URL+"/a/"+f.acct.Sqid+"/apps/kass/domains/buy", values)
+	status, loc, _ := f.browserBuyDoor(t, c, "buy", values)
 	if status != 303 || loc != info.URL {
 		t.Fatalf("browser resume: %d %s", status, loc)
 	}
 	f.authorise(t, p)
-	status, _, body = get(t, c, f.ts.URL+domainPurchaseURL(f.acct.Sqid, p.App, p.ID))
+	status, _, body = get(t, c, f.ts.URL+domainPurchaseURL(f.acct.Sqid, p.ID))
 	if status != 200 || strings.Contains(body, `href="`+info.URL+`"`) {
 		t.Fatal("closed checkout still offered")
 	}
-	status, loc, _ = postForm(t, c, f.ts.URL+"/a/"+f.acct.Sqid+"/apps/kass/domains/buy", values)
-	if status != 303 || loc != domainPurchaseURL(f.acct.Sqid, p.App, p.ID) {
+	status, loc, _ = f.browserBuyDoor(t, c, "buy", values)
+	if status != 303 || loc != domainPurchaseURL(f.acct.Sqid, p.ID) {
 		t.Fatalf("active purchase resume: %d %s", status, loc)
 	}
 }

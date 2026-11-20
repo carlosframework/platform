@@ -36,7 +36,7 @@ func TestDomainPurchaseCardSteps(t *testing.T) {
 		{PurchaseUnpaid, StateLive, "unpaid", [4]string{}},
 	} {
 		t.Run(string(tc.state)+"/"+tc.domainState, func(t *testing.T) {
-			got := purchaseCard(&DomainPurchase{State: tc.state}, tc.domainState).Stage
+			got := purchaseCard(&DomainPurchase{App: "kass", State: tc.state}, tc.domainState).Stage
 			if got.Kind != tc.kind || got.Steps != tc.steps {
 				t.Fatalf("stage = %+v, want %s %v", got, tc.kind, tc.steps)
 			}
@@ -48,9 +48,9 @@ func purchaseCardHTML(t *testing.T, f *purchaseFixture, p *DomainPurchase, domai
 	t.Helper()
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/", nil)
-	f.srv.renderDomainBuy(w, r, "buyer@example.test", "csrf-test", f.acct, p.App, &domainBuyView{
+	f.srv.renderPurchaseCard(w, r, "buyer@example.test", "csrf-test", f.acct, &domainBuyView{
 		Purchase: p, DomainState: domainState, CheckoutURL: checkout,
-		PollURL: domainPurchaseURL(f.acct.Sqid, p.App, p.ID) + "/status",
+		PollURL: domainPurchaseURL(f.acct.Sqid, p.ID) + "/status",
 	})
 	if w.Code != http.StatusOK {
 		t.Fatalf("render: %d %s", w.Code, w.Body.String())
@@ -246,7 +246,7 @@ func TestDomainPurchasePageRendersLiveBeforePolling(t *testing.T) {
 	c := newBrowser(t)
 	f.setUser("owner" + f.acct.Sqid + "@example.com")
 	signUp(t, f.consoleFixture, c, "live-browser")
-	path := f.ts.URL + domainPurchaseURL(f.acct.Sqid, p.App, p.ID)
+	path := f.ts.URL + domainPurchaseURL(f.acct.Sqid, p.ID)
 	code, _, body := get(t, c, path)
 	if code != http.StatusOK || purchaseText(purchaseElement(t, body, "purchase-title")) != "Setting up shop.com" {
 		t.Fatal("done without live domain should still show setup")
@@ -278,11 +278,16 @@ func TestDomainPurchaseCardPolling(t *testing.T) {
 	}
 	f := newPurchaseFixture(t)
 	fixtures := map[string]any{"copy": domainBuyCopy}
-	for _, state := range []PurchaseState{PurchaseRegistering, PurchaseAwaitingPayment, "live", PurchaseFailed, PurchaseExpired, PurchaseUnpaid} {
+	// The last fixture is a freshly rendered no-app card, for the open
+	// card that switches to no app to match.
+	for _, state := range []PurchaseState{PurchaseRegistering, PurchaseAwaitingPayment, "live", PurchaseFailed, PurchaseExpired, PurchaseUnpaid, "noapp_captured"} {
 		p := &DomainPurchase{ID: "dp_card", Domain: "shop.com", App: "kass", State: state}
 		domainState := ""
 		if state == "live" {
 			p.State, domainState = PurchaseDone, StateLive
+		}
+		if state == "noapp_captured" {
+			p.State, p.App = PurchaseCaptured, ""
 		}
 		body := purchaseCardHTML(t, f, p, domainState, "https://checkout.example.test/pay")
 		start := strings.Index(body, "(function () {")
@@ -294,6 +299,7 @@ func TestDomainPurchaseCardPolling(t *testing.T) {
 		}
 		fixtures[string(state)] = map[string]any{
 			"script": body[start : start+end], "elements": elements,
+			"rows":     purchaseStepRows(body),
 			"response": map[string]string{"state": string(p.State), "domain_state": domainState},
 		}
 	}
@@ -308,4 +314,11 @@ func TestDomainPurchaseCardPolling(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("polling regression: %v\n%s", err, out)
 	}
+}
+
+// purchaseStepRows is how many steps the card's list renders.
+func purchaseStepRows(body string) int {
+	_, list, _ := strings.Cut(body, `id="purchase-steps"`)
+	list, _, _ = strings.Cut(list, "</ol>")
+	return strings.Count(list, "<li ")
 }

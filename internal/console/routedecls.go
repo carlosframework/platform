@@ -189,6 +189,26 @@ var routeDecls = []routeDecl{
 	// account-by-session, so a link a teammate opens lands where you meant.
 	{Pattern: "GET /a/{sqid}/{$}", Handler: (*Server).handleAccountHome},
 	{Pattern: "GET /a/{sqid}/index", Handler: (*Server).handleAccountIndex},
+	// The account's domains (accountdomainspage.go, Plan 2a): member reads,
+	// not gated on buying, since a domain registered elsewhere needs nothing
+	// configured.
+	{Pattern: "GET /a/{sqid}/domains", Handler: (*Server).handleAccountDomains},
+	{Pattern: "GET /a/{sqid}/domains/{domain}", Handler: (*Server).handleAccountDomain},
+	// Buying at the account (accountdomainbuy.go, Plan 2a Task 9): the
+	// three-step page, its search and its purchase, the purchase card
+	// Checkout returns to and its poll, and the saved contacts' forms.
+	// Owner sessions, CSRF on every post; a member, a stranger and another
+	// account's purchase or contact get the same 404. Go's mux prefers
+	// these literals over {domain} above. Not registered on a host-claim
+	// console, where buying is off.
+	{Pattern: "GET /a/{sqid}/domains/buy", Gate: gateNoHostClaim, Handler: (*Server).handleAccountDomainBuy},
+	{Pattern: "POST /a/{sqid}/domains/buy/check", Gate: gateNoHostClaim, Handler: (*Server).handleAccountDomainBuyCheck},
+	{Pattern: "POST /a/{sqid}/domains/buy", Gate: gateNoHostClaim, Handler: (*Server).handleAccountDomainBuyPay},
+	{Pattern: "GET /a/{sqid}/domains/purchases/{id}", Gate: gateNoHostClaim, Handler: (*Server).handleAccountDomainPurchase},
+	{Pattern: "GET /a/{sqid}/domains/purchases/{id}/status", Gate: gateNoHostClaim, Handler: (*Server).handleAccountDomainPurchaseStatus},
+	{Pattern: "POST /a/{sqid}/domains/contacts", Gate: gateNoHostClaim, Handler: (*Server).handleDomainContactAdd},
+	{Pattern: "POST /a/{sqid}/domains/contacts/{id}", Gate: gateNoHostClaim, Handler: (*Server).handleDomainContactEdit},
+	{Pattern: "POST /a/{sqid}/domains/contacts/{id}/remove", Gate: gateNoHostClaim, Handler: (*Server).handleDomainContactRemove},
 	{Pattern: "GET /a/{sqid}/fleet", Handler: (*Server).handleAccountFleetTab},
 	{Pattern: "GET /a/{sqid}/fleet/byo", Handler: (*Server).handleFleetBYO},
 	{Pattern: "GET /a/{sqid}/team", Handler: (*Server).handleTeam},
@@ -214,7 +234,8 @@ var routeDecls = []routeDecl{
 	// Plans 6b: an owner's way to the provider's locked portal for cards
 	// and invoices (billingportal.go). 404 with billing off.
 	{Pattern: "POST /a/{sqid}/billing/portal", Handler: (*Server).handleBillingPortal},
-	{Pattern: "POST /a/{sqid}/billing/card", Handler: (*Server).handleBillingCard},
+	// The card setup is for buying domains, so it goes where buying goes.
+	{Pattern: "POST /a/{sqid}/billing/card", Gate: gateNoHostClaim, Handler: (*Server).handleBillingCard},
 	// The billing page (billingpage.go): member-readable, its forms the
 	// owner's. 404 with billing off.
 	{Pattern: "GET /a/{sqid}/billing", Handler: (*Server).handleBilling},
@@ -321,16 +342,24 @@ var routeDecls = []routeDecl{
 	// (controlplane.go).
 	{Pattern: "POST /a/{sqid}/apps/{app}/control-plane/clear", Handler: (*Server).handleAppControlPlaneClear},
 	{Pattern: "POST /a/{sqid}/apps/{app}/control-plane/set", Handler: (*Server).handleAppControlPlaneSet},
-	// Domain purchases: owner sessions, with CSRF on both form posts.
-	{Pattern: "GET /a/{sqid}/apps/{app}/domains/buy", Handler: (*Server).handleAppDomainBuyForm},
-	{Pattern: "POST /a/{sqid}/apps/{app}/domains/check", Handler: (*Server).handleAppDomainBuyCheck},
-	{Pattern: "POST /a/{sqid}/apps/{app}/domains/buy", Handler: (*Server).handleAppDomainBuy},
-	{Pattern: "GET /a/{sqid}/apps/{app}/domains/purchases/{id}", Handler: (*Server).handleAppDomainPurchase},
-	{Pattern: "GET /a/{sqid}/apps/{app}/domains/purchases/{id}/status", Handler: (*Server).handleAppDomainPurchaseStatus},
+	// Plan 1's app-scoped buy routes, kept for open pages, stale forms and
+	// Checkouts prepared before buying moved to the account: they only
+	// redirect there (appdomainbuy.go), checking membership and a
+	// purchase's account, never that the app still exists. The two posts
+	// (CSRF checked) start nothing. Not registered on a host-claim console,
+	// where buying is off.
+	{Pattern: "GET /a/{sqid}/apps/{app}/domains/buy", Gate: gateNoHostClaim, Handler: (*Server).handleAppDomainBuyRedirect},
+	{Pattern: "POST /a/{sqid}/apps/{app}/domains/check", Gate: gateNoHostClaim, Handler: (*Server).handleAppDomainBuyRedirect},
+	{Pattern: "POST /a/{sqid}/apps/{app}/domains/buy", Gate: gateNoHostClaim, Handler: (*Server).handleAppDomainBuyRedirect},
+	{Pattern: "GET /a/{sqid}/apps/{app}/domains/purchases/{id}", Gate: gateNoHostClaim, Handler: (*Server).handleAppDomainPurchaseRedirect},
+	{Pattern: "GET /a/{sqid}/apps/{app}/domains/purchases/{id}/status", Gate: gateNoHostClaim, Handler: (*Server).handleAppDomainPurchaseRedirect},
 	// Custom domain attach/detach (appdomains.go, #82): owner-only, no
 	// passkey step-up (spec §6) — detach's guard is the typed-host confirm.
 	{Pattern: "POST /a/{sqid}/apps/{app}/domains/attach", Handler: (*Server).handleAppDomainAttach},
 	{Pattern: "POST /a/{sqid}/apps/{app}/domains/detach", Handler: (*Server).handleAppDomainDetach},
+	// Pointing a bought domain at an app (domainpoint.go): the attach door's
+	// gate plus domainBuyReady, so not registered where buying is off.
+	{Pattern: "POST /a/{sqid}/apps/{app}/domains/point", Gate: gateNoHostClaim, Handler: (*Server).handleAppDomainPoint},
 
 	// Customer fleets (Task 9): the owner's own remote boxes and what's
 	// placed on them — member-readable, owner-gated for rotate/detach
@@ -839,9 +868,23 @@ var routeDecls = []routeDecl{
 	// a team credential (no team set here) cannot reach it either.
 	{Pattern: "PUT /api/cli/apps/{account}/{app}/domains/{host}/placements", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainPlacementsPut},
 	{Pattern: "POST /api/cli/apps/{account}/{app}/domains", Kind: kindCLIScoped, Allow: svcrole.Allow(svcrole.Publish, svcrole.Instance), Target: scopeDomainBody, Handler: (*Server).handleAPIDomainAttach},
-	{Pattern: "POST /api/cli/accounts/{account}/domains/check", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainCheck},
-	{Pattern: "POST /api/cli/accounts/{account}/domains/purchases", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainPurchase},
-	{Pattern: "GET /api/cli/accounts/{account}/domains/purchases/{id}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainPurchaseStatus},
+	// The account's domains (apidomainbuy.go, Plan 2a): a person who is any
+	// member, not gated on buying, since a domain registered elsewhere needs
+	// nothing bought. Every door below it is the owner's and not
+	// registered on a host-claim console: the saved contacts behind
+	// domainContactsAPIGate (no domainBuyReady, as the browser's contact
+	// doors), the rest behind domainBuyAPIGate.
+	{Pattern: "GET /api/cli/accounts/{account}/domains", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIAccountDomains},
+	{Pattern: "GET /api/cli/accounts/{account}/domains/contacts", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainContacts},
+	{Pattern: "POST /api/cli/accounts/{account}/domains/contacts", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainContactAdd},
+	{Pattern: "PUT /api/cli/accounts/{account}/domains/contacts/{id}", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainContactEdit},
+	{Pattern: "DELETE /api/cli/accounts/{account}/domains/contacts/{id}", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainContactRemove},
+	{Pattern: "POST /api/cli/accounts/{account}/domains/check", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainCheck},
+	{Pattern: "POST /api/cli/accounts/{account}/domains/purchases", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainPurchase},
+	{Pattern: "GET /api/cli/accounts/{account}/domains/purchases/{id}", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainPurchaseStatus},
+	// The point door's CLI twin (domainpoint.go): a person and the owner
+	// only, unlike the attach API it sits beside, so no service role.
+	{Pattern: "POST /api/cli/apps/{account}/{app}/domains/point", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainPoint},
 	{Pattern: "DELETE /api/cli/apps/{account}/{app}/domains/{host}", Kind: kindCLIScoped, Allow: svcrole.Allow(svcrole.Publish, svcrole.Instance), Target: scopeDomainHost, Handler: (*Server).handleAPIDomainDetach},
 	// The prefix-map publish (path-based routing): replace the WHOLE map of
 	// leading path segments a claimed hostname splits its traffic by. The

@@ -292,6 +292,63 @@ func TestSetManagedOwnership(t *testing.T) {
 		}
 	}
 }
+func TestSetManagedEmptyDeletesApexWWWAndProofs(t *testing.T) {
+	for _, m := range []zonehost.ManagedSet{latency(), plain()} {
+		h, f, z := fixture()
+		ctx := context.Background()
+		// The zone's own SOA and NS, as they are before anything is set.
+		soa, ns := f.records[0], f.records[1]
+		mx := rr("shop.example.", r53types.RRTypeMx, "10 mail.example.")
+		other := rr("verify.shop.example.", r53types.RRTypeTxt, `"customer"`)
+		f.records = append(f.records, mx, other)
+		f.pageSize = 1
+		proof := func(host string) zonehost.TXT {
+			return zonehost.TXT{Name: "_carlos-challenge." + host, Value: "proof " + host}
+		}
+		if err := h.SetManaged(ctx, z, zonehost.ManagedFor(z.Domain, m.Apex, proof)); err != nil {
+			t.Fatal(err)
+		}
+		before := len(f.records)
+		if err := h.SetManaged(ctx, z, zonehost.ManagedSet{}); err != nil {
+			t.Fatalf("empty set: %v", err)
+		}
+		last := f.batches[len(f.batches)-1]
+		for _, c := range last {
+			if c.Action != r53types.ChangeActionDelete {
+				t.Fatalf("empty set wrote %#v", c)
+			}
+		}
+		// apex A sets (one plain or one per latency target), www alias, two proofs
+		apexSets := len(m.Apex)
+		if m.Apex[0].Region == "" {
+			apexSets = 1
+		}
+		if len(last) != apexSets+3 || len(f.records) != before-len(last) {
+			t.Fatalf("deleted %d of %d records: %#v", len(last), before, last)
+		}
+		aliasDeletesFirst(t, last)
+		want := []r53types.ResourceRecordSet{soa, ns, mx, other}
+		if len(f.records) != 4 {
+			t.Fatalf("records left = %#v", f.records)
+		}
+		for _, r := range want {
+			found := false
+			for _, got := range f.records {
+				if reflect.DeepEqual(r, got) {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("unrelated record changed: %#v", r)
+			}
+		}
+		// Unpointing an unpointed zone writes nothing.
+		batches := len(f.batches)
+		if err := h.SetManaged(ctx, z, zonehost.ManagedSet{}); err != nil || len(f.batches) != batches {
+			t.Fatalf("second empty set: %v, batches %d -> %d", err, batches, len(f.batches))
+		}
+	}
+}
 func TestSetManagedSwitchesRouting(t *testing.T) {
 	h, f, z := fixture()
 	ctx := context.Background()
@@ -330,6 +387,45 @@ func TestDeleteZoneRemovesEverythingButOwnSOANS(t *testing.T) {
 	}
 	if len(f.records) != 2 || f.records[0].Type != r53types.RRTypeSoa || f.records[1].Type != r53types.RRTypeNs || !reflect.DeepEqual(f.deleted, []string{z.ID}) {
 		t.Fatalf("teardown: records %v, deleted %v", f.records, f.deleted)
+	}
+}
+
+// aliasDeletesFirst fails unless every alias delete in batch comes before
+// every other delete, and at least one alias is deleted: a www alias goes
+// before the apex sets it targets.
+func aliasDeletesFirst(t *testing.T, batch []r53types.Change) {
+	t.Helper()
+	aliases, plainSeen := 0, false
+	for i, c := range batch {
+		if c.Action != r53types.ChangeActionDelete {
+			continue
+		}
+		if c.ResourceRecordSet.AliasTarget == nil {
+			plainSeen = true
+			continue
+		}
+		aliases++
+		if plainSeen {
+			t.Fatalf("alias delete %d (%s) after a non-alias delete: %#v", i, aws.ToString(c.ResourceRecordSet.Name), batch)
+		}
+	}
+	if aliases == 0 {
+		t.Fatalf("no alias delete in %#v", batch)
+	}
+}
+func TestDeleteZoneDeletesAliasesFirst(t *testing.T) {
+	h, f, z := fixture()
+	ctx := context.Background()
+	if err := h.SetManaged(ctx, z, zonehost.ManagedFor(z.Domain, plain().Apex, nil)); err != nil {
+		t.Fatal(err)
+	}
+	f.records = append(f.records, rr("shop.example.", r53types.RRTypeMx, "10 mail.example."))
+	if err := h.DeleteZone(ctx, z); err != nil {
+		t.Fatal(err)
+	}
+	aliasDeletesFirst(t, f.batches[len(f.batches)-1])
+	if len(f.records) != 2 {
+		t.Fatalf("records left = %#v", f.records)
 	}
 }
 func TestDeleteZoneNotFoundAndFailures(t *testing.T) {

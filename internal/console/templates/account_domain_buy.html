@@ -1,0 +1,104 @@
+{{define "contact_fields"}}<div class="fields">
+  {{range .}}{{$f := .}}<p><label for="{{.ID}}">{{.Label}}</label>{{if .Options}}<select id="{{.ID}}" name="{{.Name}}" autocomplete="{{.Autocomplete}}" {{if .Required}}required{{end}}>
+    <option value="">{{$f.Choose}}</option>{{range .Options}}<option value="{{.Code}}"{{if .Selected}} selected{{end}}>{{.Name}}</option>{{end}}
+  </select>{{else}}<input type="{{.Type}}" id="{{.ID}}" name="{{.Name}}" value="{{.Value}}" autocomplete="{{.Autocomplete}}" {{if eq .Type "tel"}}inputmode="tel" {{end}}{{if .Required}}required{{end}}>{{end}}</p>
+  {{end}}
+</div>{{end}}
+
+{{define "account_domain_buy"}}{{template "top" .}}
+{{$c := .AccountBuyCopy}}{{$v := .AccountBuy}}
+<div class="pagehead">
+  <p class="eyebrow">{{$v.Eyebrow}}</p>
+  <h1>{{.DomainBuyCopy.title}}</h1>
+</div>
+<p class="chips" aria-label="{{$c.Steps}}">{{range $v.Chips}}<span class="chip {{if .Current}}chip-canary{{else}}chip-env{{end}}"{{if .Current}} aria-current="step"{{end}}>{{if .Done}}{{icon "check"}}{{else}}{{.N}} {{end}}{{.Label}}</span>{{end}}</p>
+{{with $v.Alert}}<p class="banner error" role="alert">{{.}}</p>{{end}}
+
+{{if eq $v.Step "name"}}
+<form class="signin" method="post" action="{{$v.Base}}/check">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  {{with $v.App}}<input type="hidden" name="app" value="{{.}}">{{end}}
+  <label for="buy-name">{{.DomainBuyCopy.name}}</label>
+  <input id="buy-name" type="text" name="name" value="{{$v.Name}}" placeholder="example.com" autocomplete="off" autocapitalize="none" spellcheck="false" required autofocus>
+  {{if $v.AskCountry}}
+  <label for="buy-country">{{$c.Country}}</label>
+  <select id="buy-country" name="country" autocomplete="country" required>
+    <option value="">{{$c.Choose}}</option>{{range $v.Countries}}<option value="{{.Code}}"{{if .Selected}} selected{{end}}>{{.Name}}</option>{{end}}
+  </select>
+  {{else if $v.Country}}<input type="hidden" name="country" value="{{$v.Country}}">{{end}}
+  <button type="submit" class="btn-secondary" data-busy>{{.DomainBuyCopy.check}}</button>
+</form>
+
+{{else if eq $v.Step "app"}}
+<p><code>{{$v.Name}}</code> · {{$v.PerYear}}</p>
+<form method="get" action="{{$v.Base}}">
+  <input type="hidden" name="step" value="pay">
+  <input type="hidden" name="name" value="{{$v.Name}}">
+  {{with $v.Country}}<input type="hidden" name="country" value="{{.}}">{{end}}
+  <div class="plan-cards" role="radiogroup" aria-label="{{$c.PointAt}}">
+    {{range $v.Apps}}<div class="plan-card"><label><input type="radio" name="choice" value="app:{{.App}}"{{if .Checked}} checked{{end}} required><span class="plan-name">{{.App}}</span></label></div>
+    {{end}}<div class="plan-card"><label><input type="radio" name="choice" value="notyet"{{if $v.NotYetPicked}} checked{{end}} required><span class="plan-name">{{$c.NotYet}}</span></label><p class="small">{{$c.NotYetNote}}</p></div>
+  </div>
+  <p class="small">{{$v.PointNote}}</p>
+  <div class="settings-row">
+    <a class="btn btn-secondary" href="{{$v.Back}}">{{$c.Back}}</a>
+    <button type="submit">{{$c.Next}}</button>
+  </div>
+</form>
+
+{{else}}
+<section class="tiles" aria-label="{{if $v.NotYet}}{{$c.OrderNotYet}}{{else}}{{$c.Order}}{{end}}">
+  {{range $v.Tiles}}<div class="tile">
+    <h2>{{.Label}}</h2>
+    <p class="tile-value">{{.Value}}</p>
+    <p class="tile-detail">{{.Detail}}</p>
+  </div>{{end}}
+</section>
+
+<form method="post" action="{{$v.Base}}">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <input type="hidden" name="name" value="{{$v.Name}}">
+  {{if $v.NotYet}}<input type="hidden" name="notyet" value="1">{{else}}<input type="hidden" name="app" value="{{$v.App}}">{{end}}
+  {{with $v.Country}}<input type="hidden" name="country" value="{{.}}">{{end}}
+  <input type="hidden" name="currency" value="{{$v.Quote.Currency}}">
+  <input type="hidden" name="price" value="{{$v.Quote.Price}}">
+  <h2>{{.DomainsCopy.RegisteredTo}}</h2>
+  <p class="small">{{$c.RegisteredNote}}</p>
+  {{if $v.Contacts}}
+  {{if $v.Filter}}<label class="visually-hidden" for="contact-find">{{$c.FindContact}}</label>
+  <input type="search" id="contact-find" class="contact-find" placeholder="{{$c.FindContact}}" autocomplete="off">{{end}}
+  <div class="tablewrap">
+    <ul class="envvars contact-pick" id="contact-pick">
+      {{range $v.Contacts}}<li><label class="envvar-row"><input type="radio" name="contact" value="{{.ID}}"{{if .Checked}} checked{{end}}><span class="envvar-name">{{.Name}}</span><span class="envvar-value small">{{.Detail}}</span></label></li>
+      {{end}}<li><label class="envvar-row"><input type="radio" name="contact" value="new" id="contact-new"{{if $v.NewPicked}} checked{{end}}><span class="envvar-name">{{$c.AddContact}}</span></label></li>
+    </ul>
+  </div>
+  <div class="newcontact">
+    {{template "contact_fields" $v.NewFields}}
+    <p class="small">{{$c.SavedForNext}}</p>
+  </div>
+  {{else}}
+  <input type="hidden" name="contact" value="new">
+  {{template "contact_fields" $v.NewFields}}
+  <p class="small">{{$c.SavedForNext}}</p>
+  {{end}}
+  <div class="settings-row">
+    <a class="btn btn-secondary" href="{{$v.Back}}">{{$c.Back}}</a>
+    <button type="submit" data-busy>{{$c.Pay}}</button>
+  </div>
+</form>
+{{if $v.Filter}}<script>
+(function () {
+ const find = document.getElementById('contact-find');
+ const rows = document.querySelectorAll('#contact-pick li');
+ find.addEventListener('input', () => {
+  const q = find.value.trim().toLowerCase();
+  rows.forEach(row => {
+   const isNew = row.querySelector('#contact-new');
+   row.hidden = !isNew && q !== '' && !row.textContent.toLowerCase().includes(q);
+  });
+ });
+})();
+</script>{{end}}
+{{end}}
+{{template "bottom" .}}{{end}}

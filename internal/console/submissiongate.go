@@ -92,6 +92,12 @@ var submissionUngatedServeDoors = map[string]string{
 		"no process, so no build it serves can send mail",
 	"POST /api/cli/apps/{account}/{app}/domains": "a first route it declares is Kind static, which runs " +
 		"no process, so no build it serves can send mail",
+	// Pointing a bought domain (domainpoint.go) attaches its apex and www
+	// through attachDomain, the attach doors' own core.
+	"POST /a/{sqid}/apps/{app}/domains/point": "reaches the writers only through attachDomain, as the attach " +
+		"door does: a first route it declares is Kind static, which runs no process, so no build it serves can send mail",
+	"POST /api/cli/apps/{account}/{app}/domains/point": "reaches the writers only through attachDomain, as the attach " +
+		"door does: a first route it declares is Kind static, which runs no process, so no build it serves can send mail",
 	"POST /api/cli/apps/{account}/{app}/platform-host": "it builds the create body itself with Kind static " +
 		"and refuses a channel whose head is not a static site, so the route it mints runs no process and " +
 		"no build it serves can send mail; its write is the instance-create handler's, which still calls " +

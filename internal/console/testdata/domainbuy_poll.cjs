@@ -13,9 +13,10 @@ function harness(name) {
     get textContent() { return this.text; },
     set textContent(text) { writes.push([id, text]); this.text = text; }
   }]));
-  elements['purchase-steps'].querySelectorAll = () => Array.from({ length: 4 }, () => ({
-    dataset: {}, setAttribute() {}, removeAttribute() {}
+  const rows = Array.from({ length: fixture.rows }, () => ({
+    dataset: {}, hidden: false, setAttribute() {}, removeAttribute() {}
   }));
+  elements['purchase-steps'].querySelectorAll = () => rows;
   vm.runInNewContext(fixture.script, {
     document: { getElementById: id => elements[id] || null },
     Date: { now: () => now },
@@ -27,7 +28,7 @@ function harness(name) {
     }
   });
   return {
-    elements, timers, writes,
+    elements, timers, writes, rows,
     get calls() { return calls; },
     async settle() { await new Promise(resolve => setImmediate(resolve)); },
     async advance(time, next = response) {
@@ -121,5 +122,22 @@ for (const state of ['failed', 'expired', 'unpaid']) {
     await h.advance(3000, { state });
     assert.equal(h.elements['purchase-status'].textContent, fixtures[state].elements['purchase-title'].text);
     assert.equal(h.timers.length, 0);
+  });
+}
+
+for (const response of [
+  { state: 'captured', app: '', pointed: false, domain_state: '' },
+  { state: 'captured', app: 'kass', pointed: false, domain_state: '' }
+]) {
+  test(`an open card switching to no app (${JSON.stringify(response)}) drops the app-only steps`, async () => {
+    const h = harness('registering');
+    await h.settle();
+    assert.equal(h.rows.length, 4);
+    await h.advance(3000, response);
+    const fresh = fixtures.noapp_captured;
+    assert.equal(h.rows.filter(row => !row.hidden).length, fresh.rows, 'visible steps match a fresh no-app card');
+    assert.deepEqual(h.rows.map(row => row.hidden), [false, false, true, true]);
+    assert.equal(h.elements['purchase-title'].textContent, fresh.elements['purchase-title'].text);
+    assert.equal(h.elements['purchase-lede'].textContent, fresh.elements['purchase-lede'].text);
   });
 }

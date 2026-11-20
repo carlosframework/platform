@@ -231,6 +231,7 @@ var claimWriterReasons = map[string]string{
 	"sql/demo_apps":            "anonymous demo admission refuses claims mode; TestDemoSQLClaimsRefuseBuildState proves every write is denied even with an app permit",
 	"sql/demo_jobs":            "anonymous demo build work refuses claims mode; TestDemoSQLClaimsRefuseBuildState proves every write is denied even with an app permit",
 	"sql/demo_job_outbox":      "anonymous demo dispatch refuses claims mode; TestDemoSQLClaimsRefuseBuildState proves every write is denied even with an app permit",
+	"sql/domain_purchases":     "buying domains is off on a host-claim console: the buy doors are not registered and the purchase pass returns at once; TestBuyDoorsAbsentOnHostClaimConsole proves a live purchase is never advanced",
 	"bucket/PutFrom":           "the only console streaming caller is geoippublish.go, which writes deployment GeoIP blobs, not app state; app-prefixed fallback writes are checked by Put and the streaming new-door witness",
 
 	"sql/media_jobs": "media conversion refuses claims mode (spec §11 A1): both media doors answer 503 claims_console before any row, " +

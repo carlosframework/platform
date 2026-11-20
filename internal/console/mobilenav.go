@@ -40,6 +40,7 @@ func (p page) AccountLinks() []navLink {
 	}
 	links := []navLink{
 		{Key: "apps", Label: "Apps", Href: p.Nav + "/"},
+		{Key: "domains", Label: domainsPageCopy.Title, Href: p.Nav + "/domains"},
 		{Key: "fleet", Label: "Fleet", Href: p.Nav + "/fleet"},
 		{Key: "team", Label: "Team", Href: p.Nav + "/team"},
 	}

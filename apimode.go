@@ -43,7 +43,6 @@ import (
 	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/ratelimit"
-	"github.com/carlosframework/platform/internal/registrar"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/replicas"
 	"github.com/carlosframework/platform/internal/schedule"
@@ -4969,6 +4968,7 @@ type domainPurchaseResp struct {
 	State       string `json:"state"`
 	Reason      string `json:"reason"`
 	DomainState string `json:"domain_state"`
+	Pointed     *bool  `json:"pointed"` // nil from a console that predates it
 }
 
 type domainContactError struct{ error }
@@ -5008,15 +5008,10 @@ func (s *apiSession) postDomainCheck(ctx context.Context, acct apiAcct, name, co
 	return out, nil
 }
 
-func (s *apiSession) postDomainPurchase(ctx context.Context, acct apiAcct, name, app string, contact *registrar.Contact, confirmed domainQuoteResp) (domainPurchaseResp, error) {
+func (s *apiSession) postDomainPurchase(ctx context.Context, acct apiAcct, in domainPurchaseReq, confirmed domainQuoteResp) (domainPurchaseResp, error) {
 	var out domainPurchaseResp
-	status, body, err := s.postJSON(ctx, domainBuyAPIPath(acct, "/purchases"), struct {
-		Name     string             `json:"name"`
-		App      string             `json:"app"`
-		Contact  *registrar.Contact `json:"contact,omitempty"`
-		Currency string             `json:"currency"`
-		Price    int64              `json:"price"`
-	}{name, app, contact, confirmed.Currency, confirmed.Price})
+	in.Currency, in.Price = confirmed.Currency, confirmed.Price
+	status, body, err := s.postJSON(ctx, domainBuyAPIPath(acct, "/purchases"), in)
 	if err != nil {
 		return out, err
 	}

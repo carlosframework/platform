@@ -846,6 +846,8 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /a/{sqid}/apps/{app}/settings/{section}":             claimRead("renders one app settings section"),
 	"route GET /a/{sqid}/apps/{app}/settings/index":                 claimRead("renders the app's settings sections as a phone index; reads only the gate"),
 	"route GET /a/{sqid}/billing":                                   claimRead("renders the billing page (plans 6b) from stored billing facts, the plan row and the member count; no provider request; names no app"),
+	"route GET /a/{sqid}/domains":                                   claimRead("renders the account's domains from its registrations, purchases and claims; writes nothing"),
+	"route GET /a/{sqid}/domains/{domain}":                          claimRead("renders one of the account's domains; writes nothing"),
 	"route GET /a/{sqid}/fleet":                                     claimRead("renders the account's fleet tab"),
 	"route GET /a/{sqid}/fleet/byo":                                 claimRead("renders bring-your-own-box instructions"),
 	"route GET /a/{sqid}/fleets/{fleet}":                            claimRead("renders one fleet's boxes and placements"),
@@ -918,6 +920,7 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/status/layout":                       claimRead("operator layout view"),
 	"route GET /api/cli/store/approvals":                     claimRead("operator entitlement queue"),
 	"route GET /api/cli/accounts/{account}/plan":             claimRead("operator view of an account's plan and limits"),
+	"route GET /api/cli/accounts/{account}/domains":          claimRead("lists the account's domains from its registrations, purchases and claims; writes nothing"),
 	"route GET /api/cli/accounts/{account}/platform":         claimRead("operator view of an account's platform grant and customer count; names no app"),
 	"route GET /api/cli/billing/problems":                    claimRead("operator view of billing problems; names no app"),
 	"route GET /api/cli/billing/revenue":                     claimRead("operator view of billing revenue; names no app"),
@@ -1526,7 +1529,6 @@ var claimFixtures = map[string]claimFixture{
 	"route POST /billing/webhook": claimNonApp("re-reads a billing subscription and writes the account's plan row, billing state and billing problems; names no app"),
 	// Plans 6b: the locked portal opens a provider portal session for the
 	// account's customer and writes nothing locally.
-	"route POST /a/{sqid}/billing/card":   claimNonApp("creates or reuses the account billing customer and opens a card setup session; writes only account billing state and names no app"),
 	"route POST /a/{sqid}/billing/portal": claimNonApp("opens a provider portal session for the account's customer and redirects the owner to it, writing nothing locally; names no app"),
 	// Plans 6b: an owner's Confirm now finishes an outstanding billing
 	// operation under the account's billing hold and refreshes the
@@ -2579,39 +2581,9 @@ var claimFixtures = map[string]claimFixture{
 		},
 		do: claimWorker("StartDoorKeyResign"),
 	}},
-	"route POST /api/cli/accounts/{account}/domains/check":         claimRead("checks availability and price without reserving or buying"),
-	"route GET /api/cli/accounts/{account}/domains/purchases/{id}": claimRead("reads an owned purchase and wakes the worker without taking an app operation"),
-	"route GET /a/{sqid}/apps/{app}/domains/buy":                   claimRead("renders the owner's domain search form"),
-	"route POST /a/{sqid}/apps/{app}/domains/check":                claimRead("quotes a domain and reads the account's stored contact"),
-	"route GET /a/{sqid}/apps/{app}/domains/purchases/{id}":        claimRead("renders an owned purchase's progress page"),
-	"route GET /a/{sqid}/apps/{app}/domains/purchases/{id}/status": claimRead("reads purchase progress through the session gate"),
-	"route POST /api/cli/accounts/{account}/domains/purchases": {door: &claimDoor{
-		apps: claimRefs("bab/kass"), setup: setupClaimBuyDoors,
-		do: claimAPI(http.MethodPost, "/api/cli/accounts/bab/domains/purchases", buyBody()), check: claimBuyCheck,
-	}},
-	"route POST /a/{sqid}/apps/{app}/domains/buy": {door: &claimDoor{
-		apps: claimRefs("bab/kass"), setup: setupClaimBuyDoors, do: claimBuyForm, check: claimBuyCheck,
-	}},
-
-	"worker StartDomainPurchasePass": {door: &claimDoor{
-		apps:  claimRefs("bab/kass"),
-		setup: setupClaimPurchase,
-		do:    claimWorker("StartDomainPurchasePass"),
-		check: func(t *testing.T, cx *claimCase, open bool) string {
-			p, err := cx.st.DomainPurchase("dp_claim_purchase")
-			if err != nil || p == nil {
-				return fmt.Sprintf("purchase: %+v %v", p, err)
-			}
-			want := PurchaseAwaitingPayment
-			if open {
-				want = PurchaseExpired
-			}
-			if p.State != want {
-				return fmt.Sprintf("purchase state %s, want %s", p.State, want)
-			}
-			return ""
-		},
-	}},
+	// The domain buy doors are not registered on a host-claim console
+	// (gateNoHostClaim): buying is off there.
+	"worker StartDomainPurchasePass": claimRead("off on a host-claim console, where buying domains is off: it logs that and reads and writes nothing"),
 	"worker StartExpiryPass": {door: &claimDoor{
 		apps: claimRefs("bab/tmp-claim-expiry"),
 		setup: func(t *testing.T, cx *claimCase) {

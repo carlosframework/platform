@@ -224,3 +224,12 @@ func TestDomainBackendsRejectsInvalidNameservers(t *testing.T) {
 		})
 	}
 }
+
+func TestDomainBuyingOffNoticeNamesHostClaim(t *testing.T) {
+	if msg, off := domainBuyingHostClaimNotice(true); !off || !strings.Contains(msg, "CARLOS_HOST_CLAIM") {
+		t.Errorf("host claims on: %q %v", msg, off)
+	}
+	if msg, off := domainBuyingHostClaimNotice(false); off {
+		t.Errorf("host claims off: %q", msg)
+	}
+}

@@ -25,6 +25,7 @@ var notScanned = []string{
 	"internal/provision/claim_empty_cohort_fix1_census_test.go",
 	"internal/provision/console_remote_instances_census_test.go",
 	"internal/provision/demo_census_test.go",
+	"internal/provision/domains_plan_2a_census_test.go",
 	"internal/provision/edge_asset_cache_1_census_test.go",
 	"internal/provision/fleet_public_routes_census_test.go",
 	"internal/provision/instance_egress_sizes_census_test.go",

@@ -68,10 +68,15 @@ devbox unshare	customer	-	-	-	-	-
 domains attach	customer	-	-	-	-	-
 domains buy	customer	-	-	-	-	-
 domains check	customer	-	-	-	-	-
+domains contacts add	customer	-	-	-	-	-
+domains contacts edit	customer	-	-	-	-	-
+domains contacts list	customer	-	-	-	-	-
+domains contacts remove	customer	-	-	-	-	-
 domains detach	customer	-	-	-	-	-
 domains list	customer	-	-	-	-	-
 domains paths	customer	-	-	-	-	-
 domains placements	customer	-	-	-	-	-
+domains point	customer	-	-	-	-	-
 domains verify	customer	-	-	-	-	-
 economics backhaul	operator	-	-	-	-	-
 economics bill	operator	-	-	-	-	-

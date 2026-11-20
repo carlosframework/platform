@@ -25,13 +25,14 @@
  }
  @keyframes purchase-spin { to { transform: rotate(360deg); } }
 </style>
-<section id="purchase-card" class="purchase-card{{if eq .Card.Stage.Kind "live"}} done{{end}}" aria-labelledby="purchase-title">
+{{$done := or (eq .Card.Stage.Kind "live") (eq .Card.Stage.Kind "ready")}}
+<section id="purchase-card" class="purchase-card{{if $done}} done{{end}}" aria-labelledby="purchase-title">
  <span id="purchase-status" class="visually-hidden" role="status" aria-live="polite">{{.Card.Status}}</span>
  <div id="purchase-progress">
-  <span id="purchase-mark" class="done-mark" aria-hidden="true" {{if ne .Card.Stage.Kind "live"}}hidden{{end}}>{{icon "check"}}</span>
+  <span id="purchase-mark" class="done-mark" aria-hidden="true" {{if not $done}}hidden{{end}}>{{icon "check"}}</span>
   <h2 id="purchase-title">{{.Card.Title}}</h2>
   <p id="purchase-lede" class="done-lede">{{.Card.Lede}}</p>
-  <ol id="purchase-steps" class="purchase-steps" {{if ne .Card.Stage.Kind "progress"}}hidden{{end}}>
+  <ol id="purchase-steps" class="purchase-steps" {{if not .Card.Stepped}}hidden{{end}}>
    {{range $i, $label := .Card.StepLabels}}<li data-state="{{index $.DomainBuy.Card.Stage.Steps $i}}" {{if eq (index $.DomainBuy.Card.Stage.Steps $i) "active"}}aria-current="step"{{end}}><span class="purchase-step-mark" aria-hidden="true">{{icon "check"}}</span><span>{{$label}}</span></li>{{end}}
   </ol>
   <p id="purchase-error" class="purchase-error" hidden></p>
@@ -39,37 +40,45 @@
  <div class="done-actions">
   {{if .CheckoutURL}}<a id="purchase-continue" class="btn" href="{{.CheckoutURL}}" {{if ne .Card.Stage.Kind "awaiting"}}hidden{{end}}>{{$.DomainBuyCopy.continuePayment}}</a>{{end}}
   <a id="purchase-visit" class="btn" href="https://{{.Purchase.Domain}}" target="_blank" rel="noopener" {{if ne .Card.Stage.Kind "live"}}hidden{{end}}>{{.Card.Visit}}</a>
-  <a class="btn btn-secondary" href="{{.Back}}">{{$.DomainBuyCopy.back}}</a>
+  <a id="purchase-point" class="btn" href="{{.Point}}" {{if ne .Card.Stage.Kind "ready"}}hidden{{end}}>{{.PointLabel}}</a>
+  <a id="purchase-back" class="btn btn-secondary" href="{{.Back}}">{{$.DomainBuyCopy.back}}</a>
  </div>
  <p class="purchase-ownership">{{$.DomainBuyCopy.cardOwnership}}</p>
 </section>
 <script>
 (function () {
- const endpoint = {{.PollURL}}, copy = {{$.DomainBuyCopy}}, stages = {{.Stages}};
+ const endpoint = {{.PollURL}}, copy = {{.CardCopy}}, stagesApp = {{.Stages}}, stagesNoApp = {{.StagesNoApp}};
+ let noApp = {{.NoApp}};
  const domain = {{.Purchase.Domain}}, app = {{.Purchase.App}};
  const card = document.getElementById('purchase-card');
  const title = document.getElementById('purchase-title'), lede = document.getElementById('purchase-lede');
  const steps = document.getElementById('purchase-steps'), rows = steps.querySelectorAll('li');
  const mark = document.getElementById('purchase-mark'), error = document.getElementById('purchase-error');
  const payment = document.getElementById('purchase-continue'), visit = document.getElementById('purchase-visit');
+ const point = document.getElementById('purchase-point');
  const status = document.getElementById('purchase-status'), labels = {{.Card.StepLabels}};
  const started = Date.now();
  let state = {{.Purchase.State}}, domainState = {{.DomainState}};
- let rendered = state + ':' + domainState + ':false';
+ let rendered = state + ':' + domainState + ':false:' + noApp;
  const fill = text => text.replace(/\{(domain|app)\}/g, (_, key) => key === 'domain' ? domain : app);
- const terminal = () => ['failed', 'expired', 'unpaid'].includes(state) || (state === 'done' && domainState === 'live');
+ const stageNow = () => (noApp ? stagesNoApp : stagesApp)[state === 'done' && domainState === 'live' ? 'live' : state];
+ const terminal = () => ['failed', 'expired', 'unpaid', 'live', 'ready'].includes(stageNow().Kind);
  function update() {
-  const stage = stages[state === 'done' && domainState === 'live' ? 'live' : state];
-  const slow = stage.Kind === 'progress' && Date.now() - started >= 600000;
-  const key = state + ':' + domainState + ':' + slow;
+  const stage = stageNow(), stepped = ['progress', 'progressNoApp', 'readying'].includes(stage.Kind);
+  const slow = stage.Steps.includes('active') && Date.now() - started >= 600000;
+  const key = state + ':' + domainState + ':' + slow + ':' + noApp;
   if (key === rendered) return;
   rendered = key;
-  card.classList.toggle('done', stage.Kind === 'live');
-  mark.hidden = stage.Kind !== 'live';
+  const done = stage.Kind === 'live' || stage.Kind === 'ready';
+  card.classList.toggle('done', done);
+  mark.hidden = !done;
   title.textContent = fill(copy[stage.Kind + 'Title']);
   lede.textContent = fill(copy[slow ? 'slowLede' : stage.Kind + 'Lede']);
-  steps.hidden = stage.Kind !== 'progress';
+  steps.hidden = !stepped;
   rows.forEach((row, i) => {
+   // A step the stage has no state for is the app's (DNS, HTTPS): hidden
+   // once the card has no app, as a freshly drawn no-app card lacks it.
+   row.hidden = !stage.Steps[i];
    row.dataset.state = stage.Steps[i];
    if (stage.Steps[i] === 'active') row.setAttribute('aria-current', 'step');
    else row.removeAttribute('aria-current');
@@ -77,7 +86,9 @@
   if (payment) payment.hidden = stage.Kind !== 'awaiting';
   visit.hidden = stage.Kind !== 'live';
   visit.textContent = fill(copy.visit);
-  const announcement = stage.Kind === 'progress' ? labels[stage.Steps.indexOf('active')] : title.textContent;
+  if (point) point.hidden = stage.Kind !== 'ready';
+  const active = stage.Steps.indexOf('active');
+  const announcement = active >= 0 ? labels[active] : title.textContent;
   if (status.textContent !== announcement) status.textContent = announcement;
  }
  async function poll() {
@@ -86,9 +97,10 @@
    const response = await fetch(endpoint, {credentials: 'same-origin', cache: 'no-store'});
    if (!response.ok) throw new Error();
    const purchase = await response.json();
-   if (!Object.prototype.hasOwnProperty.call(stages, purchase.state)) throw new Error();
+   if (!Object.prototype.hasOwnProperty.call(stagesApp, purchase.state)) throw new Error();
    state = purchase.state;
    domainState = purchase.domain_state || '';
+   if (purchase.app === '' || purchase.pointed === false) noApp = true;
    error.hidden = true;
    update();
    if (terminal()) return;
@@ -106,35 +118,6 @@
  if (!terminal()) poll();
 })();
 </script>
-{{else if .Quote}}
-{{if .PriceChanged}}<p role="alert">{{$.DomainBuyCopy.priceChanged}}</p>{{end}}
-<p>{{$.DomainBuyCopy.name}}: <strong>{{.Quote.Domain}}</strong></p>
-<p>{{$.DomainBuyCopy.quote}}: {{.Price}}</p>
-<p class="small">{{$.DomainBuyCopy.paymentDetails}}</p>
-<h2>{{$.DomainBuyCopy.contact}}</h2>
-<p>{{$.DomainBuyCopy.ownership}}</p>
-<p>{{$.DomainBuyCopy.timing}}</p>
-<form method="post" action="{{.Base}}/buy">
- <input type="hidden" name="csrf" value="{{$.CSRF}}">
- <input type="hidden" name="name" value="{{.Quote.Domain}}">
- <input type="hidden" name="currency" value="{{.Quote.Currency}}">
- <input type="hidden" name="price" value="{{.Quote.Price}}">
- {{range .Fields}}
- <p><label for="buy-{{.Name}}">{{.Label}}</label>
- <input id="buy-{{.Name}}" name="{{.Name}}" value="{{.Value}}" {{if .Required}}required{{end}}></p>
- {{end}}
- <button type="submit">{{$.DomainBuyCopy.pay}}</button>
-</form>
-{{else}}
-<form method="post" action="{{.Base}}/check" class="settings-row">
- <input type="hidden" name="csrf" value="{{$.CSRF}}">
- <label for="buy-name">{{$.DomainBuyCopy.name}}</label>
- <input id="buy-name" name="name" required>
- <label for="buy-country">{{$.DomainBuyCopy.Country}}</label>
- <input id="buy-country" name="country" maxlength="2" pattern="[A-Z]{2}">
- <button type="submit">{{$.DomainBuyCopy.check}}</button>
-</form>
 {{end}}
-{{if not .Purchase}}<p><a href="{{.Back}}">{{$.DomainBuyCopy.back}}</a></p>{{end}}
 {{end}}
 {{template "bottom" .}}{{end}}

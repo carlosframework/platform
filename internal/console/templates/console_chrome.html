@@ -274,6 +274,30 @@
   .envvar-panel { padding: 0 0.9rem 0.6rem; }
   .envvar-panel .settings-row { margin: 0; }
   .envvar-panel input[type=text], .envvar-panel input[type=password] { flex: 1; min-width: 8rem; }
+  /* The Domains page (account_domains.html): a domain card's header row,
+     its name in bold, the expiry line wrapping under it on a phone. */
+  .domain-head { flex-wrap: wrap; row-gap: 0.2rem; background-color: var(--panel-cool); border-bottom: 1px solid var(--rule); }
+  .domain-head .envvar-name { font-weight: 600; }
+  .domain-head .envvar-value { flex: 1 1 14rem; white-space: normal; }
+  .domain-head .chip { margin: 0; }
+  /* Buying a domain and saved contacts (account_domain_buy.html,
+     account_domains.html): radio rows on the variable-row list, the filter
+     above a long one, a contact's fields as a wrapping grid of labelled
+     inputs, and the new contact's fields, shown only once "Add a new
+     contact" is chosen (no script needed). */
+  .contact-pick .envvar-row { align-items: center; cursor: pointer; }
+  .contact-pick input { margin: 0; accent-color: var(--accent); }
+  .contact-find { margin: 0 0 0.6rem; width: 100%; max-width: 24rem; box-sizing: border-box; }
+  .newcontact { display: none; }
+  form:has(#contact-new:checked) .newcontact { display: block; }
+  .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: 0.75rem 1rem; margin: 0.25rem 0 1rem; }
+  .fields p { margin: 0; }
+  .fields label { display: block; font-size: 0.9rem; font-weight: 600; margin: 0 0 0.25rem; }
+  .fields :is(input, select) { width: 100%; box-sizing: border-box; }
+  /* Address rows wrap on a phone, so the app and its state chip are never
+     cut off. */
+  .addr-rows .envvar > summary, .addr-rows .envvar-row { flex-wrap: wrap; row-gap: 0.3rem; }
+  .addr-rows .envvar-value { flex: 1 0 auto; }
   .envhead { margin: 1.75rem 0 0.15rem; }
   .envhead + .small { margin: 0 0 0.6rem; }
   .addvar { margin: 0.6rem 0 0.25rem; }

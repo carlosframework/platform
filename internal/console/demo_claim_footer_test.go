@@ -13,20 +13,21 @@ import (
 
 // The digests are the claim page with no footer, retaken when the page itself,
 // its script or the console chrome's CSS changes (the script tag carries the
-// asset hash; last: the .tile-warn rule member backups 2b added to the
+// asset hash; last: the Domains page and buy-flow rules (.domain-head,
+// .contact-pick, .fields, .addr-rows) domain registration 2a added to the
 // chrome). With neither item configured (or both invalid) the page is these
 // exact bytes.
-const demoClaimFooterBaseStyleHash = "'sha256-VcClWuJxRJ9RoxIxo86MojoN2XfkXt2ui8g5v8Qpc30='"
+const demoClaimFooterBaseStyleHash = "'sha256-59KdIK903iFOBYHjuIwQ7lOEogg6MRvpcx5s76IULto='"
 
 var demoClaimFooterBaseDigests = map[string]string{
-	"template-zero":    "dad989489605277fa8543db00448b4a0b98fa7a633b1968fb1f0e983a237d756",
-	"template-missing": "775cadb69c8800dc0275f152998b609a30ffe06607f4a5c7d0f52c2bdb19f58b",
-	"template-error":   "3e59c3e8fc3620f919567b3e5b5d6298d6dcdf14f9add0b6ad10dae5db374ba1",
-	"template-claimed": "4ae3de201cc7ddd5573299120bc50f56ff0e5f08d33fe6a2bba2ae3a624a3fd9",
-	"template-proof":   "fedb090b5ae89fa05314c5f4b117db88b67af238f4f0bd131baa2e01246ca701",
-	"error-page":       "dba2b0c8f67b50dcd28b9b58d5e935d7fd7e2a4b8bf850ea9ca35ef561810701",
-	"get-claim":        "db110cba19b057e2560040958f9cf879f114b9abfd53c735dce3b10bfd562d68",
-	"get-kept":         "93089f76857c98c80b1c6ba4e12e1af546403bf6690da61ef264a5d52649716c",
+	"template-zero":    "e5d5fe4dbb66b93ec4f6bebe53a914125f36c0bd96b426ad5bcdbaae8b7cac31",
+	"template-missing": "131f0790886a1ffb85000699831eb7cecae673e167357a9df879612b7404263e",
+	"template-error":   "adc9807c014d76095d9c171266e1debf87dc8898ac6708f4001c92dc250e61e2",
+	"template-claimed": "5b7ce95e678beceea1664f2af6d6849a7c6d2020569eeb2109ee5c241b2f3232",
+	"template-proof":   "fdb72bc06aaba6b504659b4d319c690a548f0024f211d82777e32661a4fe8794",
+	"error-page":       "5f7f42801154e11e129e6844a91b9334f55c258ecfe2f9a519515589a2ebc190",
+	"get-claim":        "75d60affd6aa529083f27c8cf1b130825dcf907aaec13d3a8665cf6c02cbb4c5",
+	"get-kept":         "153f9a48fa7afd5d45ce2fc65a9fcf5f12868b6e5063abdd34b4a52f0b3f5466",
 }
 
 const (
