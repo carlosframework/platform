@@ -28,8 +28,10 @@ import (
 // HeldConfig holds the held-stream bounds and timings. It is exported so
 // tests in other packages can shorten it (SetHeldConfig).
 type HeldConfig struct {
-	// PerHost and PerBox cap the streams held at once (§3.6).
-	PerHost, PerBox int
+	// PerHost and PerBox cap the streams held at once (§3.6). PerChannel
+	// caps, within PerBox, the streams held for requests a tunnel or link
+	// channel delivered, all channels together.
+	PerHost, PerBox, PerChannel int
 	// MaxHold recycles a browser connection; Commit is how long the browser
 	// may wait for a first response; LegHeader bounds a leg's response
 	// headers; WriteDeadline bounds one downstream write; Tick is the
@@ -43,8 +45,14 @@ type HeldConfig struct {
 	ShortLegsToClose int
 }
 
-// DefaultHeldConfig is the spec's values.
-var DefaultHeldConfig = HeldConfig{64, 4096, time.Hour, 2 * time.Second, 10 * time.Second, 10 * time.Second, 25 * time.Second, time.Second, 30 * time.Second, 30 * time.Second, 5}
+// DefaultHeldConfig is the spec's values. PerBox is this box's own, from its
+// memory and open-file limit (heldbudget.go).
+var DefaultHeldConfig = HeldConfig{
+	PerHost: heldPerHost, PerBox: heldPerBox(heldBoxLimits()), PerChannel: heldPerChannel,
+	MaxHold: time.Hour, Commit: 2 * time.Second, LegHeader: 10 * time.Second, WriteDeadline: 10 * time.Second, Tick: 25 * time.Second,
+	ReopenSpacing: time.Second, ShortLeg: 30 * time.Second, BackoffCap: 30 * time.Second,
+	ShortLegsToClose: 5,
+}
 
 // SetHeldConfig replaces the held set with an empty one using c. Call it
 // before serving: streams held by the old set are not moved.
@@ -82,6 +90,8 @@ type heldSet struct {
 	mu     sync.Mutex
 	byHost map[string]map[*heldStream]struct{}
 	total  int
+	// channel is how many of total a tunnel or link channel delivered.
+	channel int
 	// Counters (spec §3.9), under mu.
 	everHeld bool
 	resumes  int64
@@ -103,6 +113,7 @@ type heldSet struct {
 // goroutines send its task.
 type heldStream struct {
 	host      string
+	channel   bool          // a tunnel or link channel delivered it (PerChannel)
 	wakeC     chan struct{} // buffered 1; a full buffer drops the signal
 	closeC    chan struct{} // closed once by closeHost
 	closeOnce sync.Once
@@ -112,16 +123,19 @@ func newHeldSet(cfg HeldConfig) *heldSet {
 	return &heldSet{cfg: cfg, byHost: make(map[string]map[*heldStream]struct{})}
 }
 
-// register adds a stream for host, or returns nil over a cap.
-func (s *heldSet) register(host string) *heldStream {
+// register adds a stream for host, or returns nil over a cap. channel says
+// a tunnel or link channel delivered the request: such a stream keeps one of
+// its channel's HTTP/2 streams open for its life, so they have their own cap
+// (§3.6).
+func (s *heldSet) register(host string, channel bool) *heldStream {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.everHeld = true
-	if s.total >= s.cfg.PerBox || len(s.byHost[host]) >= s.cfg.PerHost {
+	if s.total >= s.cfg.PerBox || len(s.byHost[host]) >= s.cfg.PerHost || channel && s.channel >= s.cfg.PerChannel {
 		s.overCap++
 		return nil
 	}
-	st := &heldStream{host: host, wakeC: make(chan struct{}, 1), closeC: make(chan struct{})}
+	st := &heldStream{host: host, channel: channel, wakeC: make(chan struct{}, 1), closeC: make(chan struct{})}
 	m := s.byHost[host]
 	if m == nil {
 		m = make(map[*heldStream]struct{})
@@ -129,6 +143,9 @@ func (s *heldSet) register(host string) *heldStream {
 	}
 	m[st] = struct{}{}
 	s.total++
+	if channel {
+		s.channel++
+	}
 	return st
 }
 
@@ -213,6 +230,9 @@ func (s *heldSet) finish(st *heldStream, r heldCloseReason) {
 		if _, ok := m[st]; ok {
 			delete(m, st)
 			s.total--
+			if st.channel {
+				s.channel--
+			}
 		}
 		if len(m) == 0 {
 			delete(s.byHost, st.host)
@@ -318,7 +338,7 @@ func (e *Edge) serveHeld(w http.ResponseWriter, r *http.Request, rt registry.Rou
 		if s.beforeRegister != nil {
 			s.beforeRegister()
 		}
-		st = s.register(rt.Host)
+		st = s.register(rt.Host, fromTunnel(r.Context()) || linkedRequest(r.Context()))
 	}
 	if st == nil {
 		d := DefaultHeldConfig.WriteDeadline

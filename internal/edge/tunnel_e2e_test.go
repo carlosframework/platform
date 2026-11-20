@@ -322,6 +322,87 @@ func TestTunnelForwardsHoldMarkerAndSkipsCache(t *testing.T) {
 	}
 }
 
+// TestTunnelHeldStreamsCappedPerChannel: a held stream the tunnel delivered
+// keeps one of the channel's HTTP/2 streams for its life, so the box holds
+// at most PerChannel of them (edge-held streams spec §3.6) and answers the
+// next with the over-cap retry, through the real hub and tunnel client loop.
+func TestTunnelHeldStreamsCappedPerChannel(t *testing.T) {
+	const host = "shop.example.com"
+	reg := tunnelRoute(t, registry.Route{
+		Host: host, Kind: "instance", Status: "ready", Tunnel: "pi-box", Hibernate: true,
+	})
+	hubEdge, err := New(reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(hubEdge)
+	defer srv.Close()
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := NewTunnelHub(u.Hostname(), map[string]string{"pi-box": "sekrit"})
+	hubEdge.EnableTunnels(hub)
+	if err := hubEdge.Reload(); err != nil {
+		t.Fatal(err)
+	}
+
+	boxReg := openReg(t)
+	if err := boxReg.Upsert(registry.Route{Host: host, Kind: "instance", Addr: "127.0.0.1:1", Status: "ready", App: "web", Hibernate: true}); err != nil {
+		t.Fatal(err)
+	}
+	act := &scriptActivator{}
+	act.asleep.Store(true)
+	boxEdge, err := New(boxReg, act)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(boxEdge.probers.Stop)
+	cfg := heldTestConfig()
+	cfg.MaxHold = 30 * time.Second
+	cfg.PerChannel = 1
+	boxEdge.SetHeldConfig(cfg)
+	stop := startFakeRemoteHost(t, srv.URL, "pi-box", "sekrit", boxEdge)
+	defer stop()
+	waitForTunnelState(t, hub, "pi-box", "connected", e2eReconnectBound)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	open := func() *http.Response {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/live?carlos_hold=1", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = host
+		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Set("Accept-Encoding", "identity")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("held request through tunnel: %v", err)
+		}
+		t.Cleanup(func() { resp.Body.Close() })
+		return resp
+	}
+	first := open()
+	if got, _ := readFor(first.Body, 300*time.Millisecond); first.StatusCode != http.StatusOK || !strings.Contains(got, ": ping\n") {
+		t.Fatalf("first: status %d body %q, want the box's held stream", first.StatusCode, got)
+	}
+	// The retry answer ends its response, so the read ends with io.EOF; a
+	// held stream would still be open when the bound passes.
+	second := open()
+	body, err := readFor(second.Body, 5*time.Second)
+	if err != io.EOF || second.StatusCode != http.StatusOK || body != "retry: 30000\n\n" {
+		t.Fatalf("second: status %d body %q err %v, want the over-cap retry, then the end", second.StatusCode, body, err)
+	}
+	if st := boxEdge.HeldStreamStats(); st.Held != 1 || st.OverCap != 1 {
+		t.Fatalf("box held-stream stats %+v, want 1 held and 1 over a cap", st)
+	}
+	if n := act.admits.Load(); n != 0 {
+		t.Fatalf("box activator admitted %d legs for an asleep host", n)
+	}
+}
+
 // TestTunnelMarkedResponseNeverStored: the storage half of §7's hub cache
 // bypass (whole-branch fix P2-4). The box answers a marked request with a
 // finite, explicitly cacheable response, which the hub would store for an

@@ -1,7 +1,8 @@
 # Edge-held event streams — design
 
 Discussion: carlos/platform #432 (feature request from Rastrillo, with the
-amendment in post 835). Status: draft, rev 3, 2026-10-28.
+amendment in post 835). Status: rev 4, 2026-11-20 (rev 3, 2026-10-28, shipped
+as #432; rev 4 raises the caps in §3.6, branch `edge-held-cap`).
 
 Review history: round 1 (Astra, `CODEX-FINDINGS-edge-held-streams.md`):
 NOT READY, 4 P1 and 6 P2. All ten are accepted in rev 2 and marked
@@ -311,7 +312,52 @@ waits through it.
 
 ### 3.6 Bounds
 
-- **Per host:** 64 held streams. **Per box:** 4,096.
+- **Per host:** 1,000 held streams (rev 4; 64 before). A live event with
+  more than 64 viewers on one app left the rest on a page that never
+  updated. 1,000 is what Rastrillo's live hub serves per process
+  (`live.Config.MaxStreams`), and an app left at systemd's default soft
+  limit of 1,024 open files cannot take many more, so holding more would
+  only queue legs the app refuses.
+- **Per box:** sized from the box when the edge starts (rev 4; 4,096
+  before, fixed). Measured 2026-11-20 over TLS and HTTP/2, one connection
+  per browser, a held stream costs the edge about 95 KiB and one open file
+  while its host sleeps, and 232 KiB and two open files (the leg's
+  socket) with its leg open: three goroutines asleep, seven awake. The
+  cap is as many streams as fit in an eighth of the box's memory at
+  256 KiB each, never fewer than the per-host cap (so every box can hold
+  one full host), and never more than the open-file limit allows at two
+  each after a reserve of 8,192 for everything else the edge does. By the
+  memory the kernel reports (a little under the instance size) that is
+  1,000 on a 1 or 2 GiB box, about 2,000 at 4 GiB and about 8,000 at
+  16 GiB. The edge's unit sets no `LimitNOFILE`, so it runs near systemd's
+  hard limit (524,288 on current boxes; Go raises the soft limit to just
+  under it),
+  and memory is the bound that matters. The old fixed 4,096 could take
+  930 MiB with every leg open, nearly half a 2 GiB box.
+- **Per channel:** 64 held streams, all hosts together, for requests a
+  tunnel or link channel delivered (fleet boxes, linked deployments;
+  rev 4). Each keeps one HTTP/2 stream of its channel open for its life,
+  and a channel serves 250 streams at once for every request the hub
+  sends (`tunnelclient.DefaultLimits`). With the hub's 128 upgrades
+  (`tunnelUpgradeCap`) that leaves 58 for plain requests; a plain request
+  that finds none waits for one, so without this cap one busy page could
+  stall every app on the box. Past it, the same retry answer as any cap.
+- **Not proxied past a cap (rev 4, weighed and kept).** Proxying a stream
+  as an ordinary request when the host is awake and the cap is full was
+  considered for busy events. It is not done: a proxied stream is
+  activity, so after the event every tab left open past the cap keeps the
+  instance awake until the plan's awake ceiling, which is the bill this
+  design exists to stop; it costs the edge the same memory and files as a
+  held stream while counting against no cap, so the box bound would no
+  longer bound anything; and it holds up a stop (G5). The anti-goal stands.
+  Raising the caps to what the box can afford gives the same viewers the
+  same stream without any of that.
+- **Hops are not raised (rev 4).** A held stream that reaches its holder
+  through another box's edge (in-region HA forward, cross-region
+  backhaul) still takes one of the hop's 64 slots toward that box for its
+  life (`backhaulMaxInflight`), shared by every app there, and past it gets
+  a 503. In a region HA pool that is the binding limit for viewers who
+  land on a box other than the holder. See the follow-ups note.
 - **Maximum hold:** 1 hour per browser connection, then the edge closes it
   (at an event boundary). The browser reconnects and is held again; the
   bound is a recycle, not a cut-off, and it limits how stale a held

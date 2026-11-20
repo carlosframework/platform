@@ -28,7 +28,7 @@ const heldTestHost = "shop.example.com"
 // their own.
 func heldTestConfig() HeldConfig {
 	return HeldConfig{
-		PerHost: 64, PerBox: 4096,
+		PerHost: 64, PerBox: 4096, PerChannel: 64,
 		MaxHold: 2 * time.Second, Commit: time.Minute, LegHeader: time.Second,
 		// The brief's 30 ms write deadline is set only by the tests about
 		// deadlines; elsewhere a starved test process must not turn a slow
@@ -684,9 +684,92 @@ func TestHeldConfigOnNew(t *testing.T) {
 	if e.held == nil || e.held.cfg != heldTestConfig() {
 		t.Fatal("SetHeldConfig did not replace the held set")
 	}
-	if DefaultHeldConfig.MaxHold != time.Hour || DefaultHeldConfig.Tick != 25*time.Second || DefaultHeldConfig.PerHost != 64 ||
-		DefaultHeldConfig.PerBox != 4096 || DefaultHeldConfig.ShortLegsToClose != 5 {
+	if DefaultHeldConfig.MaxHold != time.Hour || DefaultHeldConfig.Tick != 25*time.Second || DefaultHeldConfig.PerHost != 1000 ||
+		DefaultHeldConfig.PerBox != heldPerBox(heldBoxLimits()) || DefaultHeldConfig.PerChannel != 64 || DefaultHeldConfig.ShortLegsToClose != 5 {
 		t.Fatalf("DefaultHeldConfig %+v", DefaultHeldConfig)
+	}
+}
+
+// PerBox is sized from the box (§3.6): an eighth of its memory at 256 KiB a
+// stream, never under PerHost, and never more than its open files allow
+// after the reserve, two a stream. Zero means unknown.
+func TestHeldPerBox(t *testing.T) {
+	const gib = 1 << 30
+	for _, c := range []struct {
+		mem, nofile uint64
+		want        int
+	}{
+		{0, 0, 1000},                // nothing known: one full host
+		{1 * gib, 524288, 1000},     // the floor
+		{1900 << 20, 524288, 1000},  // a 2 GiB box's MemTotal: the floor
+		{2 * gib, 524288, 1024},     // memory decides
+		{3 * gib, 524288, 1536},     // memory decides
+		{16 * gib, 524288, 8192},    // memory decides
+		{64 * gib, 0, 32768},        // no file limit known
+		{16 * gib, 10192, 1000},     // files decide: (10192-8192)/2
+		{16 * gib, 9192, 500},       // files decide, below the floor
+		{16 * gib, 8192, 0},         // nothing past the reserve
+		{0, 1024, 0},                // nothing past the reserve
+		{1 << 62, 1 << 62, 1 << 30}, // clamped to an int on every platform
+	} {
+		if got := heldPerBox(c.mem, c.nofile); got != c.want {
+			t.Errorf("heldPerBox(%d, %d) = %d, want %d", c.mem, c.nofile, got, c.want)
+		}
+	}
+}
+
+// The production per-host cap (§3.6): heldPerHost streams for one host, then
+// the over-cap answer; another host still has room until PerBox.
+func TestHeldSetDefaultCaps(t *testing.T) {
+	cfg := DefaultHeldConfig
+	cfg.PerBox = heldPerHost + 1 // this machine's PerBox is not the subject
+	s := newHeldSet(cfg)
+	for i := range heldPerHost {
+		if s.register("a.example.com", false) == nil {
+			t.Fatalf("stream %d refused under the per-host cap", i+1)
+		}
+	}
+	if s.register("a.example.com", false) != nil {
+		t.Fatalf("stream %d admitted over the per-host cap", heldPerHost+1)
+	}
+	if s.register("b.example.com", false) == nil {
+		t.Fatal("another host refused under the box cap")
+	}
+	if s.register("c.example.com", false) != nil {
+		t.Fatal("admitted over the box cap")
+	}
+	if st, _ := s.stats(); st.Held != heldPerHost+1 || st.Hosts["a.example.com"] != heldPerHost || st.OverCap != 2 {
+		t.Fatalf("stats %+v", st)
+	}
+}
+
+// Streams a tunnel or link channel delivered stop at PerChannel, all hosts
+// together, whatever room PerHost and PerBox leave; streams the box's own
+// listener took are not counted against it; a finished channel stream gives
+// its place back.
+func TestHeldSetPerChannel(t *testing.T) {
+	cfg := heldTestConfig()
+	cfg.PerChannel = 2
+	s := newHeldSet(cfg)
+	first := s.register("a.example.com", true)
+	if first == nil || s.register("b.example.com", true) == nil {
+		t.Fatal("channel stream refused under PerChannel")
+	}
+	if s.register("c.example.com", true) != nil {
+		t.Fatal("channel stream admitted over PerChannel")
+	}
+	if s.register("c.example.com", false) == nil {
+		t.Fatal("a direct stream was refused by the channel cap")
+	}
+	s.finish(first, heldCloseClientGone)
+	if s.register("c.example.com", true) == nil {
+		t.Fatal("a finished channel stream did not give its place back")
+	}
+	if s.register("d.example.com", true) != nil {
+		t.Fatal("channel stream admitted over PerChannel after the swap")
+	}
+	if st, _ := s.stats(); st.Held != 3 || st.OverCap != 2 {
+		t.Fatalf("stats %+v, want 3 held and 2 over a cap", st)
 	}
 }
 

@@ -589,6 +589,72 @@ func TestHeldE2ESleepFastDrain(t *testing.T) {
 	}
 }
 
+// heldLoadStreams is the load witness's browsers on one host: well past the
+// old per-host cap of 64.
+const heldLoadStreams = 200
+
+// The cap (§3.6, rev 4): one host holds far more than 64 streams on the
+// production caps. heldLoadStreams browsers connect to one asleep host; every
+// one is held by the edge, none is refused, and nothing wakes. A plain
+// request wakes the host: every stream opens its leg on the one child and
+// every browser gets the next event. The streams are still not activity:
+// the instance sleeps again under all of them, and they stay open.
+//
+// The idle window is long enough that the host cannot sleep while a loaded
+// machine is still opening legs; once every browser has its event, the
+// plans idle hook (SetIdleFor, which can only shorten it) lets the next
+// sweep put it to sleep.
+func TestHeldE2EManyStreamsOneHost(t *testing.T) {
+	h := newHeldE2E(t, heldE2EOpts{idle: 5 * time.Minute})
+	if h.cfg.PerHost != edge.DefaultHeldConfig.PerHost || h.cfg.PerHost < heldLoadStreams {
+		t.Fatalf("PerHost %d: the witness runs the production cap, at least %d", h.cfg.PerHost, heldLoadStreams)
+	}
+	if h.cfg.PerBox < heldLoadStreams {
+		t.Fatalf("PerBox %d on this machine (its memory or open-file limit), want at least %d", h.cfg.PerBox, heldLoadStreams)
+	}
+	bs := make([]*sseBrowser, heldLoadStreams)
+	cs := make([]*sseConn, heldLoadStreams)
+	for i := range bs {
+		bs[i] = newBrowser(t, h.front.URL, heldPath)
+		cs[i] = bs[i].connect()
+		if cs[i].resp.StatusCode != http.StatusOK || cs[i].ended() {
+			t.Fatalf("browser %d: status %d, ended %v body %q, want a held stream", i+1, cs[i].resp.StatusCode, cs[i].ended(), cs[i].body)
+		}
+	}
+	if st := h.e.HeldStreamStats(); st.Held != heldLoadStreams || st.Hosts[e2eHost] != heldLoadStreams || st.OverCap != 0 {
+		t.Fatalf("held-stream stats %+v, want all %d held for %s and none over a cap", st, heldLoadStreams, e2eHost)
+	}
+	if n := len(h.starts()); n != 0 || !h.asleep() {
+		t.Fatalf("%d child starts with only held streams open, want none", n)
+	}
+
+	pid := h.wake()
+	h.appendEvent("e1")
+	for i, b := range bs {
+		waitE2E(t, 30*time.Second, fmt.Sprintf("browser %d's event", i+1), func() bool { return b.eventCount() >= 1 })
+		ev, _, _ := b.snapshot()
+		wantEvents(t, ev, 1)
+	}
+	if legs := h.liveReqs(pid); len(legs) != heldLoadStreams {
+		t.Fatalf("%d legs on the woken child, want one per stream, %d", len(legs), heldLoadStreams)
+	}
+
+	h.a.SetIdleFor(func(registry.Route) time.Duration { return time.Millisecond })
+	waitE2E(t, 30*time.Second, "the instance to sleep under the open streams", h.asleep)
+	h.shutdownOf(pid, 10*time.Second)
+	for i, c := range cs {
+		if c.ended() {
+			t.Fatalf("browser %d's stream ended with the instance's sleep", i+1)
+		}
+	}
+	if st := h.e.HeldStreamStats(); st.Held != heldLoadStreams || st.OverCap != 0 {
+		t.Fatalf("held-stream stats after the sleep %+v, want all %d still held", st, heldLoadStreams)
+	}
+	if n := len(h.starts()); n != 1 {
+		t.Fatalf("%d child starts, want 1 (the plain wake)", n)
+	}
+}
+
 // Case 4: events 1-2 relayed; the instance sleeps; a plain request wakes it
 // and the test appends event 3. The stream resumes on the new process with
 // Last-Event-ID 2, and the browser receives event 3 next, with no duplicate.
