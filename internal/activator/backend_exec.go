@@ -952,6 +952,27 @@ type execLease struct {
 	// take's retirement in the background (startRetirement).
 	replicating     func(*lease.Replicator)
 	replicatingOnce sync.Once
+	// protected is the start protection ProtectStart took (lease
+	// ProtectStart): Replicate takes it over, and a lease given back
+	// without replicating drops it.
+	protected atomic.Pointer[lease.Protection]
+}
+
+// ProtectStart is startProtector: the database is protected (continuity
+// decided, a continuous one pinned) before anything that can write it
+// starts. An error means nothing may start.
+func (l *execLease) ProtectStart(dbPath string) error {
+	if dbPath == "" {
+		dbPath = l.defaultDB
+	}
+	p, err := lease.ProtectStart(dbPath)
+	if err != nil {
+		return err
+	}
+	if old := l.protected.Swap(p); old != nil && old != p {
+		old.Drop()
+	}
+	return nil
 }
 
 func (l *execLease) Replicate(ctx context.Context, dbPath string, syncInterval time.Duration) (Rep, error) {
@@ -1004,7 +1025,10 @@ var (
 	_ interface{ SyncAndWait(context.Context) error }                                      = (*lease.Replicator)(nil)
 )
 
-func (l *execLease) Release(ctx context.Context) error { return l.held.Release(ctx) }
+func (l *execLease) Release(ctx context.Context) error {
+	l.protected.Load().Drop()
+	return l.held.Release(ctx)
+}
 
 // RetryRelease is releaseRetrier: the held lease's conditional retry of a
 // release that failed (#292).

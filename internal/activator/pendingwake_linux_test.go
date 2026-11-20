@@ -1610,8 +1610,13 @@ func TestFleetStopOfANeverCreatedDatabaseFinishes(t *testing.T) {
 // before the wake) stays pending, the lease held and renewing.
 func TestFleetStopOfAnUnsyncedDatabaseStaysPending(t *testing.T) {
 	r := newCheckpointRig(t, registry.PlacementTarget("pi"))
-	t.Cleanup(r.fx.FailReplicaPuts(r.prefix))
+	// The bucket refuses writes once the wake is up: a wake whose first
+	// image cannot be uploaded does not serve at all (replicate before
+	// start, #1290). The row written after it is what the bucket never
+	// receives.
 	e := r.wake(t)
+	t.Cleanup(r.fx.FailReplicaPuts(r.prefix))
+	appendRow(t, r.rt.DBPath)
 	stopped := r.stop(e)
 	select {
 	case <-r.kept:
@@ -1853,14 +1858,18 @@ func (r *checkpointRig) assertHealedRelease(t *testing.T, rep signalRep, heal fu
 // reaper releases it once the checkpoint is proven.
 func TestFailedFleetWakeKeepsAnUnprovenCheckpoint(t *testing.T) {
 	r := newCheckpointRig(t, registry.PlacementTarget("pi"))
-	heal := r.fx.FailReplicaPuts(r.prefix)
-	t.Cleanup(heal)
+	// The bucket refuses writes from just after the replica started: a
+	// replica whose first image cannot be uploaded never starts at all
+	// (replicate before start, #1290).
+	heal := func() {}
+	t.Cleanup(func() { heal() })
 	var rep signalRep
 	r.a.retainDB = func(ctx context.Context, rt registry.Route, l Lease) (Rep, error) {
 		got, err := retainDatabase(ctx, rt, l)
 		if err != nil {
 			return got, err
 		}
+		heal = r.fx.FailReplicaPuts(r.prefix)
 		rep = signalRep{Replicator: got.(*lease.Replicator), closed: make(chan error, 8)}
 		appendRow(t, rt.DBPath) // the boot's write
 		return rep, errors.New("the wake failed after its replica started")

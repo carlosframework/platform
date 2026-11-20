@@ -142,6 +142,13 @@ func TestPoolWithdrawalRequiresCompleteProof(t *testing.T) {
 				s.a.mu.Unlock()
 			case "failed-publication":
 				s.a.stopFiles(e)
+				// A change the stopped publisher never published, so the
+				// release's final files publish has a PUT to fail. Without
+				// it the test leaned on the publisher not having finished
+				// its first publish yet, which a fast box (and a wake that
+				// now does its replica work before it returns, #1290)
+				// does not give.
+				writeFiles(t, s.b, s.rt, map[string]string{"withdrawal.txt": "unpublished"})
 				s.fx.FailNextMatching("PUT", 403, func(k string, _ []byte) bool { return strings.Contains(k, "/files/") })
 			case "restart", "restart-dirty":
 				s = s.restart(t)

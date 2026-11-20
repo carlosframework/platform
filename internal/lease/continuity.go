@@ -1,0 +1,584 @@
+package lease
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/benbjohnson/litestream"
+	"github.com/superfly/ltx"
+)
+
+// Replicate before start (docs/superpowers/specs/2026-11-19-replicate-
+// before-start.md, discussion #1290). The invariant: a replica either
+// continues, without a gap, the WAL its last clean close left, or starts
+// from a full snapshot of the live file, and a wake does not serve until
+// one of the two is true.
+//
+// The clean record says which. A close whose final sync and store close
+// succeeded writes it. Every start of replication deletes it first, so a
+// crash, a lost meta directory, a restore, a process that wrote while
+// nothing replicated, or a repair that failed all leave no record that
+// matches, and the next start takes a full image.
+//
+// The record lives in the agent's own directory (SetContinuityDir), keyed
+// by the database path, never beside the database: the app can write
+// everything in its instance directory, and a record it could rewrite
+// would let it vouch for a gap. With no directory set, nothing is ever
+// recorded or trusted, so every start takes a full image.
+//
+// The start pin keeps a continuous database continuous across a process
+// start. While a SQLite reader is held, the WAL can restart at most once
+// and no frame written after the reader began can be backfilled, so
+// whatever the process writes stays in the WAL until litestream reads it.
+
+// metaPathOf is the replicator's litestream meta directory for dbPath (the
+// activator namespace newStore sets).
+func metaPathOf(dbPath string) string {
+	return filepath.Join(filepath.Dir(dbPath), ".activator-"+filepath.Base(dbPath)+"-litestream")
+}
+
+var continuityDir struct {
+	sync.Mutex
+	dir string
+}
+
+// SetContinuityDir is where this process keeps clean records: a directory
+// of the agent's own, outside every instance's tree. Created 0700.
+func SetContinuityDir(dir string) error {
+	if dir == "" {
+		return errors.New("lease: an empty continuity directory")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("lease: continuity directory: %w", err)
+	}
+	continuityDir.Lock()
+	continuityDir.dir = dir
+	continuityDir.Unlock()
+	return nil
+}
+
+// recordPath is dbPath's clean record: a name derived from the cleaned
+// absolute path, in the continuity directory. ok is false with no
+// directory set.
+func recordPath(dbPath string) (dir, path string, ok bool) {
+	continuityDir.Lock()
+	dir = continuityDir.dir
+	continuityDir.Unlock()
+	if dir == "" {
+		return "", "", false
+	}
+	abs, err := filepath.Abs(dbPath)
+	if err != nil {
+		return "", "", false
+	}
+	sum := sha256.Sum256([]byte(filepath.Clean(abs)))
+	return dir, filepath.Join(dir, hex.EncodeToString(sum[:16])+".json"), true
+}
+
+// cleanRecord is the state a clean close left: the database it is for,
+// the newest local L0 file, and the database and WAL exactly as they were.
+type cleanRecord struct {
+	V       int    `json:"v"`
+	DB      string `json:"db"`
+	TXID    uint64 `json:"txid"`
+	DBSize  int64  `json:"db_size"`
+	DBMod   int64  `json:"db_mtime_ns"`
+	WALSize int64  `json:"wal_size"`
+	WALMod  int64  `json:"wal_mtime_ns"`
+}
+
+// currentState is the record the files would make now. ok is false when
+// the database or the local L0 history cannot be read: nothing to prove
+// continuity with.
+func currentState(dbPath string) (cleanRecord, bool) {
+	fi, err := os.Stat(dbPath)
+	if err != nil {
+		return cleanRecord{}, false
+	}
+	rec := cleanRecord{V: 2, DB: filepath.Clean(dbPath), DBSize: fi.Size(), DBMod: fi.ModTime().UnixNano(), WALSize: -1}
+	switch wi, err := os.Stat(dbPath + "-wal"); {
+	case err == nil:
+		rec.WALSize, rec.WALMod = wi.Size(), wi.ModTime().UnixNano()
+	case !errors.Is(err, os.ErrNotExist):
+		return cleanRecord{}, false
+	}
+	ents, err := os.ReadDir(filepath.Join(metaPathOf(dbPath), "ltx", "0"))
+	if err != nil {
+		return cleanRecord{}, false
+	}
+	for _, e := range ents {
+		if _, hi, err := ltx.ParseFilename(e.Name()); err == nil && uint64(hi) > rec.TXID {
+			rec.TXID = uint64(hi)
+		}
+	}
+	return rec, rec.TXID != 0
+}
+
+// isContinuous reports whether the files are exactly as a clean close left
+// them. The record must be a regular file (never a link), for this
+// database; anything unreadable is not proof.
+func isContinuous(dbPath string) bool {
+	_, path, ok := recordPath(dbPath)
+	if !ok {
+		return false
+	}
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	var rec cleanRecord
+	if json.Unmarshal(raw, &rec) != nil || rec.V != 2 {
+		return false
+	}
+	now, ok := currentState(dbPath)
+	return ok && now == rec
+}
+
+// recordClean writes the clean record for dbPath's files as they are now.
+// Called only after a final sync and a store close that both succeeded.
+// The temporary file is a fresh one (O_EXCL), and the rename replaces
+// whatever is at the record's name rather than following it.
+func recordClean(dbPath string) error {
+	dir, path, ok := recordPath(dbPath)
+	if !ok {
+		return nil
+	}
+	rec, ok := currentState(dbPath)
+	if !ok {
+		return nil // nothing to vouch for: the next start takes a full image
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".clean-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if _, err = f.Write(raw); err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return syncDir(dir)
+}
+
+// clearClean deletes the clean record, durably, before replication of
+// dbPath starts.
+func clearClean(dbPath string) error {
+	dir, path, ok := recordPath(dbPath)
+	if !ok {
+		return nil
+	}
+	err := os.Remove(path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil:
+		return err
+	}
+	return syncDir(dir)
+}
+
+// Protection is one database's start: whether it was continuous, and the
+// pin that keeps it so until Replicate's litestream holds its own lock.
+type Protection struct {
+	path       string
+	continuous bool
+	db         *sql.DB
+	tx         *sql.Tx
+}
+
+// Continuous reports whether the database was exactly as its last clean
+// close left it, and is pinned.
+func (p *Protection) Continuous() bool { return p != nil && p.continuous }
+
+// Release drops the pin. Safe on nil and more than once.
+func (p *Protection) Release() {
+	if p == nil {
+		return
+	}
+	if p.tx != nil {
+		_ = p.tx.Rollback()
+		p.tx = nil
+	}
+	if p.db != nil {
+		_ = p.db.Close()
+		p.db = nil
+	}
+}
+
+var starts = struct {
+	sync.Mutex
+	m map[string]*Protection
+}{m: map[string]*Protection{}}
+
+// ProtectStart runs before anything that can write dbPath starts. It
+// pins the database, decides continuity under the pin, and deletes the
+// clean record. Replicate (or Checkpoint) of the same path takes the pin
+// over. An error means the start must not happen.
+func ProtectStart(dbPath string) (*Protection, error) {
+	ReleaseStart(dbPath)
+	p, err := protect(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	starts.Lock()
+	starts.m[dbPath] = p
+	starts.Unlock()
+	return p, nil
+}
+
+// protect pins dbPath first and only then compares the files with the
+// clean record, so a process already running cannot write between the
+// decision and the pin: anything it wrote before shows in the files, and
+// anything after stays in the WAL. A database that cannot be pinned is not
+// continuous. The record is deleted before protect returns.
+func protect(dbPath string) (*Protection, error) {
+	p := &Protection{path: dbPath}
+	pinned, err := p.pin()
+	if err != nil {
+		return nil, fmt.Errorf("lease: pin %s: %w", dbPath, err)
+	}
+	p.continuous = pinned && isContinuous(dbPath)
+	if err := clearClean(dbPath); err != nil {
+		p.Release()
+		return nil, fmt.Errorf("lease: clear the clean record of %s: %w", dbPath, err)
+	}
+	return p, nil
+}
+
+// Drop releases p if it is still the pending protection of its path (a
+// start that will not reach Replicate). A later start's protection of the
+// same path is left alone.
+func (p *Protection) Drop() {
+	if p == nil {
+		return
+	}
+	starts.Lock()
+	if starts.m[p.path] == p {
+		delete(starts.m, p.path)
+	}
+	starts.Unlock()
+	p.Release()
+}
+
+// ReleaseStart drops dbPath's pending protection, if any: a start that
+// will not reach Replicate.
+func ReleaseStart(dbPath string) {
+	takeStart(dbPath).Release()
+}
+
+func takeStart(dbPath string) *Protection {
+	starts.Lock()
+	defer starts.Unlock()
+	p := starts.m[dbPath]
+	delete(starts.m, dbPath)
+	return p
+}
+
+// pin opens a read transaction on a WAL-mode database whose WAL and
+// shared-memory files already exist (a clean close leaves both). It
+// creates nothing and changes no mode: anything else is not pinned, and
+// Replicate snapshots instead.
+func (p *Protection) pin() (bool, error) {
+	for _, f := range []string{p.path + "-wal", p.path + "-shm"} {
+		if _, err := os.Stat(f); err != nil {
+			return false, nil
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), pinTimeout)
+	defer cancel()
+	db, err := sql.Open("sqlite", "file:"+p.path+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		return false, err
+	}
+	db.SetMaxOpenConns(1)
+	var mode string
+	if err := db.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&mode); err != nil {
+		db.Close()
+		return false, err
+	}
+	if mode != "wal" {
+		db.Close()
+		return false, nil
+	}
+	// The transaction outlives ctx: it is held until Release, so it is
+	// begun on a context that does not end.
+	tx, err := db.BeginTx(context.WithoutCancel(ctx), nil)
+	if err != nil {
+		db.Close()
+		return false, err
+	}
+	var n int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master`).Scan(&n); err != nil {
+		_ = tx.Rollback()
+		db.Close()
+		return false, err
+	}
+	p.db, p.tx = db, tx
+	return true, nil
+}
+
+// pinTimeout bounds opening the pin: a database it cannot read within it
+// is an error, and the start does not happen.
+const pinTimeout = 30 * time.Second
+
+// beginContinuity is where Replicate and Checkpoint decide: the pin a
+// ProtectStart left, or, with none, a pin taken now (protect), held by the
+// caller through its first sync. A database that cannot be pinned is not
+// continuous. The clean record is gone either way once it returns.
+func beginContinuity(dbPath string) (*Protection, bool, error) {
+	defer continuityDecided()
+	if p := takeStart(dbPath); p != nil {
+		return p, p.continuous, nil
+	}
+	p, err := protect(dbPath)
+	if err != nil {
+		if cerr := clearClean(dbPath); cerr != nil {
+			return nil, false, fmt.Errorf("lease: clear the clean record of %s: %w", dbPath, cerr)
+		}
+		log.Printf("lease: %s: %v (the start takes a full image)", dbPath, err)
+		return nil, false, nil
+	}
+	return p, p.continuous, nil
+}
+
+// continuityDecided runs as beginContinuity returns: a test's window to
+// write the database between the decision and the replication start.
+var continuityDecided = func() {}
+
+// firstSyncTimeout bounds the forced first sync that takes litestream's
+// read lock. A full image's upload, litestream's or a snapshot, gets
+// gapSnapshotTimeout plus the time the database's size takes at
+// gapSnapshotMinRate bytes a second, so a large database stays wakeable.
+// Any of them failing fails the start.
+var (
+	firstSyncTimeout         = 30 * time.Second
+	gapSnapshotTimeout       = 2 * time.Minute
+	gapSnapshotMinRate int64 = 1 << 20
+	firstSyncRetryBase       = 100 * time.Millisecond
+)
+
+// imageBudget is the time a full image of path's database may take.
+func imageBudget(path string) time.Duration {
+	d := gapSnapshotTimeout
+	if fi, err := os.Stat(path); err == nil && gapSnapshotMinRate > 0 {
+		d += time.Duration(float64(fi.Size()) / float64(gapSnapshotMinRate) * float64(time.Second))
+	}
+	return d
+}
+
+// firstSync is litestream's first sync, which takes its read lock and
+// reads the replica's position. A continuous, pinned start retries a
+// failure until firstSyncTimeout: a replica listing that fails once must
+// not fail a wake whose WAL the pin holds anyway. An unproven start does
+// not wait.
+func firstSync(ctx context.Context, db *litestream.DB, continuous bool) error {
+	sctx, cancel := context.WithTimeout(ctx, firstSyncTimeout)
+	defer cancel()
+	wait := firstSyncRetryBase
+	for {
+		err := db.Sync(sctx)
+		if err == nil && db.PageSize() == 0 {
+			err = errors.New("the database did not initialize")
+		}
+		if err == nil || !continuous {
+			return err
+		}
+		select {
+		case <-sctx.Done():
+			return errors.Join(err, sctx.Err())
+		case <-time.After(wait):
+		}
+		wait = min(wait*2, 2*time.Second)
+	}
+}
+
+// startProtected is the first sync of a replication start, and, when
+// continuity is not proven, the full image the replica restarts from. It
+// returns once litestream holds its read lock and the replica either
+// continues or holds that image, uploaded, or with the error that means
+// the start must not serve.
+//
+// The image is litestream's own when its first sync was a full one (a
+// first replication, or a WAL it could see was truncated or removed): the
+// replica sync that uploads it must succeed before this returns.
+// Otherwise a snapshot of the live file is written to the replica now.
+func startProtected(ctx context.Context, db *litestream.DB, continuous bool) error {
+	if _, err := os.Stat(db.Path()); errors.Is(err, os.ErrNotExist) {
+		// A first start whose process has not created its file: nothing
+		// to lose. Local state was reset, so litestream's first sync of
+		// the file is a full image.
+		return nil
+	}
+	before := newestLocalL0(db)
+	if err := firstSync(ctx, db, continuous); err != nil {
+		return fmt.Errorf("lease: first sync of %s: %w", db.Path(), err)
+	}
+	if continuous {
+		return nil
+	}
+	sctx, cancel := context.WithTimeout(ctx, imageBudget(db.Path()))
+	defer cancel()
+	if path, ok := firstLocalL0After(db, before); ok && fullImage(path) {
+		pos, err := db.Pos()
+		if err == nil {
+			err = awaitUploaded(sctx, db, pos.TXID)
+		}
+		if err != nil {
+			return fmt.Errorf("lease: upload of %s's full image: %w", db.Path(), err)
+		}
+		return nil
+	}
+	pos, err := db.Pos()
+	if err != nil {
+		return fmt.Errorf("lease: position of %s: %w", db.Path(), err)
+	}
+	info, err := writeSnapshot(sctx, db)
+	if err != nil {
+		// litestream's own snapshot monitor runs at Open and, when a
+		// snapshot is due, writes the same file at the same moment.
+		// Either copy will do if it reaches this position.
+		have, lerr := db.Replica.MaxLTXFileInfo(sctx, litestream.SnapshotLevel)
+		if lerr != nil || have.MinTXID != 1 || have.MaxTXID < pos.TXID {
+			return fmt.Errorf("lease: snapshot of %s (continuity not proven): %w", db.Path(), err)
+		}
+		info = &have
+	}
+	log.Printf("lease: %s: continuity with the last clean close not proven; snapshot 1-%s written before serving", db.Path(), info.MaxTXID)
+	return nil
+}
+
+// awaitUploaded waits until the replica's position reaches txid. Where
+// the replica's own monitor uploads (it holds the replica's lock while it
+// does), this watches rather than syncing a second time: a hung upload
+// ends at ctx, and the caller's store close cancels it.
+func awaitUploaded(ctx context.Context, db *litestream.DB, txid ltx.TXID) error {
+	if !db.Replica.MonitorEnabled {
+		// A one-shot store (a checkpoint) has no monitor to wait for:
+		// nothing else holds the replica's lock, so sync it here.
+		if err := db.Replica.Sync(ctx); err != nil {
+			return err
+		}
+	}
+	for {
+		if db.Replica.Pos().TXID >= txid {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("the replica is at %s, the image at %s: %w", db.Replica.Pos().TXID, txid, ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// newestLocalL0 is the highest TXID among the local L0 files (0: none).
+func newestLocalL0(db *litestream.DB) ltx.TXID {
+	ents, _ := os.ReadDir(db.LTXLevelDir(0))
+	var hi ltx.TXID
+	for _, e := range ents {
+		if _, max, err := ltx.ParseFilename(e.Name()); err == nil && max > hi {
+			hi = max
+		}
+	}
+	return hi
+}
+
+// firstLocalL0After is the oldest local L0 file starting after txid: the
+// first file this start's sync wrote.
+func firstLocalL0After(db *litestream.DB, txid ltx.TXID) (string, bool) {
+	ents, err := os.ReadDir(db.LTXLevelDir(0))
+	if err != nil {
+		return "", false
+	}
+	var lo, hi ltx.TXID
+	for _, e := range ents {
+		min, max, err := ltx.ParseFilename(e.Name())
+		if err != nil || min <= txid {
+			continue
+		}
+		if lo == 0 || min < lo {
+			lo, hi = min, max
+		}
+	}
+	if lo == 0 {
+		return "", false
+	}
+	return db.LTXPath(0, lo, hi), true
+}
+
+// fullImage reports whether the LTX file at path holds every page of its
+// database, 1 to its commit less SQLite's lock page: what litestream
+// writes when it snapshots. An incremental file stops being contiguous at
+// its first unchanged page, so this reads only that far. Anything
+// unreadable is not a full image.
+func fullImage(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	dec := ltx.NewDecoder(f)
+	if err := dec.DecodeHeader(); err != nil {
+		return false
+	}
+	h := dec.Header()
+	lock := ltx.LockPgno(h.PageSize)
+	buf := make([]byte, h.PageSize)
+	want := uint32(1)
+	for {
+		if want == lock {
+			want++
+		}
+		var ph ltx.PageHeader
+		if err := dec.DecodePage(&ph, buf); err == io.EOF {
+			break
+		} else if err != nil || ph.Pgno != want {
+			return false
+		}
+		want++
+	}
+	if want == lock {
+		want++
+	}
+	return h.Commit > 0 && want > h.Commit
+}
+
+// writeSnapshot is litestream's DB.Snapshot, closing its reader on every
+// outcome (snapshotWithin says why).
+func writeSnapshot(ctx context.Context, db *litestream.DB) (*ltx.FileInfo, error) {
+	pos, rd, err := db.SnapshotReader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if c, ok := rd.(io.Closer); ok {
+		defer c.Close()
+	}
+	return db.Replica.Client.WriteLTXFile(ctx, litestream.SnapshotLevel, 1, pos.TXID, rd)
+}

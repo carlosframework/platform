@@ -723,7 +723,13 @@ func TestGenerationWriterRunsRetention(t *testing.T) {
 		if _, ok := fx.m.Current(fx.bucket, k); ok {
 			t.Errorf("%s: retention's delete left it current", k)
 		}
-		if !strings.HasPrefix(k, replicagen.Prefix(fx.loc, tk.Generation)+"0000/") {
+		// Snapshot retention may run in the same window: Replicate's
+		// first sync (replicate before start, #1290) readies the store
+		// before the snapshot level's first pass, which now runs here
+		// rather than a second later. Its deletes are inside the
+		// generation too.
+		g := replicagen.Prefix(fx.loc, tk.Generation)
+		if !strings.HasPrefix(k, g+"0000/") && !strings.HasPrefix(k, g+"0009/") {
 			t.Errorf("%s: L0 retention deleted outside L0", k)
 		}
 	}

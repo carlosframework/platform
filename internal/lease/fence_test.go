@@ -86,6 +86,10 @@ func (c *failingReplica) DeleteAll(ctx context.Context) error {
 // finalization's calls.
 type hangingReplica struct {
 	failingReplica
+	// open passes writes straight through while set: Replicate's first
+	// image must upload before it returns (replicate before start,
+	// #1290), so a rig opens the replica for the start and closes it after.
+	open      atomic.Bool
 	entered   chan struct{}
 	enterOnce sync.Once
 	cancelled atomic.Int32 // hung writes whose context ended
@@ -96,6 +100,15 @@ type hangingReplica struct {
 
 func newHangingReplica(t *testing.T) *hangingReplica {
 	return &hangingReplica{failingReplica: *newFailingReplica(t), entered: make(chan struct{})}
+}
+
+// started is fencedReplicator over c, with c open for the start only.
+func (c *hangingReplica) started(t *testing.T, h *lease.Held) *fenceRig {
+	t.Helper()
+	c.open.Store(true)
+	g := fencedReplicator(t, h, c)
+	c.open.Store(false)
+	return g
 }
 
 func (c *hangingReplica) rec(e string) {
@@ -127,6 +140,9 @@ func (c *hangingReplica) OpenLTXFile(ctx context.Context, level int, minTXID, ma
 }
 
 func (c *hangingReplica) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+	if c.open.Load() {
+		return c.failingReplica.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+	}
 	c.count(ctx)
 	c.rec("replica write")
 	if !lease.FinalizingForTest(ctx) {
@@ -333,7 +349,7 @@ func TestWriteFenceFiresAfterAnEarlierLoss(t *testing.T) {
 	fx := leasetest.NewLockFixture(t)
 	c := newHangingReplica(t)
 	h := haHeldTTL(t, fx, "instances/f", 3*time.Second)
-	g := fencedReplicator(t, h, c)
+	g := c.started(t, h)
 	addRows(t, g.path, 3)
 	g.capture(t)
 	waitClosed(t, c.entered, 10*time.Second, "the replica upload")
@@ -418,6 +434,10 @@ func TestWriteFenceNoDatabaseNeverTrips(t *testing.T) {
 			t.Fatalf("WAL not frameless: %v %v", fi, err)
 		}
 		g := fencedReplicatorAt(t, haHeld(t, fx, "instances/f"), lsfile.NewReplicaClient(t.TempDir()), path)
+		// Replicate's first sync (replicate before start, #1290) writes
+		// litestream's own first frame and captures it; the rig's
+		// one-hour monitor would ship it much later, so ship it here.
+		g.syncAndWait(t)
 		g.steps(t, 0, 59, nil)
 	})
 }
@@ -443,10 +463,13 @@ func TestWriteFenceUncapturedAtFirstLook(t *testing.T) {
 	haBox(t)
 	fx := leasetest.NewLockFixture(t)
 	c := newFailingReplica(t)
-	c.down.Store(true)
 	path := tempDB(t)
 	holdOpen(t, path)
+	// The replica goes down once Replicate has started: its first sync
+	// (replicate before start, #1290) needs it, and a start that cannot
+	// reach it does not serve.
 	g := fencedReplicatorAt(t, haHeld(t, fx, "instances/f"), c, path)
+	c.down.Store(true)
 	t.Cleanup(func() { c.down.Store(false) }) // before the rig's Close
 	addRows(t, path, 3)
 	if fi, err := os.Stat(path + "-wal"); err != nil || fi.Size() <= 32 {
@@ -535,7 +558,7 @@ func TestWriteFenceReleaseKeepsItsDeadlineBehindAHungUpload(t *testing.T) {
 	t.Cleanup(lease.SetOwedClockForTest(func() time.Time { return now }))
 	fx := leasetest.NewLockFixture(t)
 	c := newHangingReplica(t)
-	g := fencedReplicator(t, haHeld(t, fx, "instances/f"), c)
+	g := c.started(t, haHeld(t, fx, "instances/f"))
 	addRows(t, g.path, 5)
 	g.capture(t)
 	waitClosed(t, c.entered, 10*time.Second, "the replica upload")

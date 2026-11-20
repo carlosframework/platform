@@ -260,3 +260,6 @@ plan14-root-reads-named-units-guard-fix.tsv	aa2c0729fe761d6438d2e8b9ef4ef2c1a206
 plan14-root-reads-instance-control-memory-1291.tsv	70ca25987f5a18849d7ae880e30628a47475375d6dde2409a505232d78abb872
 plan14-root-reads-media-conversion.tsv	4568bc8acc3ee632d7637cb27ca6838c735128f4a40de21f26b7070ebb156723
 plan14-root-reads-design-platform-accounts.tsv	4568bc8acc3ee632d7637cb27ca6838c735128f4a40de21f26b7070ebb156723
+plan14-root-reads-replica-wake-gap.tsv	837b586c0aa17936bc64201245a86c3fd66c58e7f1257436b31c75ac001ac00c
+plan14-root-reads-replica-wake-gap-r3.tsv	460c6557a81afc8e5a73db79b8673a7495f84c67a0457e69a0e8443f17a265e7
+plan14-root-reads-replica-wake-gap-ch.tsv	6c3e03c493dbca78fc128355f071caa2b2d5f22674b98994cd85a0cf63d40ca8

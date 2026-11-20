@@ -613,6 +613,12 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		if err := lease.SetObligationDir(filepath.Join(dd, ".ha-owed")); err != nil {
 			log.Printf("agent: region HA: obligation store: %v (every HA wake on this box refuses until it opens)", err)
 		}
+		// Replicate before start (#1290): clean records live in the agent's
+		// own directory, outside every instance's tree. Without it nothing
+		// is trusted and every start takes a full image.
+		if err := lease.SetContinuityDir(filepath.Join(dd, ".continuity")); err != nil {
+			log.Printf("agent: continuity records: %v (every start takes a full image)", err)
+		}
 		if logSink != nil { // a typed-nil in the interface would NOT be nil
 			eb.Logs = logSink
 		}

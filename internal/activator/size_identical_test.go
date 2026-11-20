@@ -264,6 +264,7 @@ func TestNoSizeColumnSwapIsMains(t *testing.T) {
 		// 953b9fda: the fixture's wake, then the swap's events.
 		want := []string{
 			"restore",
+			"protect", // replicate before start (#1290)
 			"start:instance",
 			"raise:1073741824+536870912",
 			"startGen:" + f.staged,
@@ -290,6 +291,7 @@ func TestNoSizeColumnSwapIsMains(t *testing.T) {
 		// 953b9fda: the fixture's wake, then the failed swap's events.
 		want := []string{
 			"restore",
+			"protect", // replicate before start (#1290)
 			"start:instance",
 			"raise:1073741824+536870912",
 			"startGen:" + f.staged,

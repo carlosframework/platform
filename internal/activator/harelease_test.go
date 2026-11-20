@@ -124,6 +124,9 @@ type haSvc struct {
 
 func haService(t *testing.T, host string) *haSvc {
 	t.Helper()
+	// The store's background passes off (lease.SetStoreMonitorsOffForTest):
+	// they would race the request counts and the teardown below.
+	t.Cleanup(lease.SetStoreMonitorsOffForTest())
 	b, rt := haBackend(t, host)
 	h := haFixOf(b)
 	// A short run directory, so the unix sockets beneath it fit whatever
@@ -846,16 +849,37 @@ func TestHAWakeRequestCounts(t *testing.T) {
 	s := haService(t, "shop.example.com")
 	lock := s.lockKey()
 	manifest := hostfiles.ManifestKey(s.b.filesPrefix(s.rt.Host))
-	wake := func() (*actEntry, []string) {
+	l0 := "PUT " + s.b.Cfg.hibernatePrefix(s.rt.Host) + "/0000/"
+	wake := func() (*actEntry, []string, []string) {
 		t.Helper()
 		n := len(s.fx.Requests())
 		e, err := s.wakeForTest(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
-		return e, s.wakePathRequests(s.fx.Requests()[n:])
+		// The wake's full image (replicate before start, #1290): an HA
+		// release truncates the WAL, so every wake starts the replica
+		// from an image and waits for its upload. Counted on its own.
+		// The store's own background passes (compactions into levels
+		// 1-8, snapshots at 9, retention's deletes) run whenever their
+		// timers fire and race the wake, so they are set aside by
+		// level; level 0 is the wake's alone.
+		var images, rest []string
+		for _, r := range s.wakeRequests(s.fx.Requests()[n:], true) {
+			switch {
+			case strings.HasPrefix(r, l0):
+				images = append(images, r)
+			case s.storeMonitorRequest(r):
+			default:
+				rest = append(rest, r)
+			}
+		}
+		return e, rest, images
 	}
-	e, reqs := wake()
+	e, reqs, images := wake()
+	if len(images) != 1 {
+		t.Fatalf("a first wake uploaded %v, want exactly one image", images)
+	}
 	// A first wake: the lock's three, then the launch's publish of its
 	// minted secrets (Task 11): the sealed env, the sealed cutover marker
 	// (durability 3a) and the wake state objects, and the first manifest,
@@ -867,13 +891,13 @@ func TestHAWakeRequestCounts(t *testing.T) {
 	}
 	writeFiles(t, s.b, s.rt, map[string]string{"a.txt": "app"})
 	s.stopForTest(e)
-	e, reqs = wake()
-	if want := []string{"GET " + lock, "PUT " + lock, "GET " + s.headKey()}; restoreCalls(s.b) != 0 || strings.Join(reqs, ",") != strings.Join(want, ",") {
-		t.Fatalf("a kept wake made %v (%d restores), want %v", reqs, restoreCalls(s.b), want)
+	e, reqs, images = wake()
+	if want := []string{"GET " + lock, "PUT " + lock, "GET " + s.headKey()}; restoreCalls(s.b) != 0 || strings.Join(reqs, ",") != strings.Join(want, ",") || len(images) != 1 {
+		t.Fatalf("a kept wake made %v and uploaded %v (%d restores), want %v and exactly one image", reqs, images, restoreCalls(s.b), want)
 	}
 	s.stopForTest(e)
 	writeFiles(t, s.b, s.rt, map[string]string{"a.txt": "changed after the release"}) // the keep proof fails
-	e, reqs = wake()
+	e, reqs, _ = wake()
 	manifestReads := 0
 	for _, r := range reqs {
 		if r == "GET "+manifest {
@@ -898,11 +922,37 @@ func TestHAWakeRequestCounts(t *testing.T) {
 // 2026-10-27). They are replication's requests, not the wake's, and
 // counting them made the wake's budget depend on the scheduler.
 func (s *haSvc) wakePathRequests(reqs []string) []string {
+	return s.wakeRequests(reqs, false)
+}
+
+// wakeRequests is wakePathRequests, keeping litestream's level 0-8 PUTs
+// when data is set.
+func (s *haSvc) wakeRequests(reqs []string, data bool) []string {
 	prefix := s.b.Cfg.hibernatePrefix(s.rt.Host) + "/"
 	var out []string
 	for _, r := range reqs {
 		if level, ok := strings.CutPrefix(r, "LIST "+prefix); ok && isReplicaLevelDir(level) {
 			continue
+		}
+		// litestream's own level 0-8 files: the full image a wake now
+		// uploads before it serves when continuity is not proven (an HA
+		// release truncates the WAL; replicate before start, #1290), and
+		// compactions the store, ready earlier, finishes inside the wake.
+		// They were the same requests a moment later. Snapshots (level 9)
+		// still count.
+		if rel, ok := strings.CutPrefix(r, "PUT "+prefix); ok && !data && replicaDataFile(rel) {
+			continue
+		}
+		// The store's own background passes (compaction reads and writes
+		// of levels 1-9, retention's deletes) run on their timers and,
+		// with the store ready inside the wake (#1290), can land in it.
+		if !data && s.storeMonitorRequest(r) {
+			continue
+		}
+		if rel, ok := strings.CutPrefix(r, "PUT "+prefix+"g-"); ok && !data {
+			if _, file, ok := strings.Cut(rel, "/"); ok && replicaDataFile(file) {
+				continue
+			}
 		}
 		// The same listing under a storage generation (g-N/NNNN/): the
 		// replicator of a generations wake writes there.
@@ -914,6 +964,44 @@ func (s *haSvc) wakePathRequests(reqs []string) []string {
 		out = append(out, r)
 	}
 	return out
+}
+
+// storeMonitorRequest reports whether r is the replica store's own
+// background work on this host's prefix (the root layout or a storage
+// generation): a read or write of a level
+// 1-9 file (compaction and snapshot passes), or any delete of a level file
+// (retention).
+func (s *haSvc) storeMonitorRequest(r string) bool {
+	method, key, ok := strings.Cut(r, " ")
+	if !ok {
+		return false
+	}
+	rel, ok := strings.CutPrefix(key, s.b.Cfg.hibernatePrefix(s.rt.Host)+"/")
+	if !ok {
+		return false
+	}
+	if g, ok := strings.CutPrefix(rel, "g-"); ok {
+		// The same files under a storage generation (g-N/NNNN/...).
+		if _, rel, ok = strings.Cut(g, "/"); !ok {
+			return false
+		}
+	}
+	if len(rel) <= 5 || !isReplicaLevelDir(rel[:5]) || !strings.HasSuffix(rel, ".ltx") {
+		return false
+	}
+	switch method {
+	case "DELETE":
+		return true
+	case "GET", "PUT":
+		return rel[:4] != "0000"
+	}
+	return false
+}
+
+// replicaDataFile reports whether rel is a litestream file of levels 0-8
+// ("NNNN/<min>-<max>.ltx"), not a snapshot.
+func replicaDataFile(rel string) bool {
+	return len(rel) > 5 && isReplicaLevelDir(rel[:5]) && rel[:4] <= "0008" && strings.HasSuffix(rel, ".ltx")
 }
 
 // isReplicaLevelDir reports whether rel is one of litestream's level

@@ -584,24 +584,47 @@ func TestCloseProvenReleasesANeverCreatedDatabase(t *testing.T) {
 func TestCloseProvenEmptyNeedsBothHalves(t *testing.T) {
 	// The cleanup's abandonment tries its failing final sync once.
 	t.Cleanup(lease.SetShutdownSyncTimeoutForTest(0))
-	t.Run("database exists, bucket empty", func(t *testing.T) {
+	t.Run("database exists, bucket refuses its writes", func(t *testing.T) {
 		fx := leasetest.NewLockFixture(t)
 		prefix := "instances/unsynced.example.com"
-		t.Cleanup(fx.FailReplicaPuts(prefix))
 		h, err := lease.Acquire(ctx, fx.Bucket, prefix, "")
 		if err != nil {
 			t.Fatal(err)
 		}
-		r, err := h.Replicate(ctx, tempDB(t), 0)
+		path := tempDB(t)
+		// The bucket takes the start's first image (replicate before
+		// start, #1290), then refuses: the write after it cannot sync.
+		r, err := h.Replicate(ctx, path, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { r.Abandon(ctx) })
+		t.Cleanup(fx.FailReplicaPuts(prefix))
+		addRows(t, path, 3)
 		if err := r.CloseProven(ctx); !errors.Is(err, lease.ErrCheckpointUnproven) {
 			t.Fatalf("CloseProven over an existing database that cannot sync = %v, want ErrCheckpointUnproven", err)
 		}
 		if fx.LockBody(prefix) == nil {
 			t.Fatal("the lease was released over an unproven checkpoint")
+		}
+	})
+	t.Run("database exists, bucket refuses the first image", func(t *testing.T) {
+		fx := leasetest.NewLockFixture(t)
+		prefix := "instances/unstarted.example.com"
+		t.Cleanup(fx.FailReplicaPuts(prefix))
+		h, err := lease.Acquire(ctx, fx.Bucket, prefix, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Replicate before start (#1290): a first image the bucket cannot
+		// receive fails the start itself, so this never reaches a close.
+		lease.SetImageBudgetForTest(t, time.Second)
+		if r, err := h.Replicate(ctx, tempDB(t), 0); err == nil {
+			r.Abandon(ctx)
+			t.Fatal("Replicate started over an existing database the bucket cannot receive")
+		}
+		if fx.LockBody(prefix) == nil {
+			t.Fatal("the lease was released over an unproven start")
 		}
 	})
 	t.Run("database missing, bucket holds a backup", func(t *testing.T) {

@@ -171,3 +171,23 @@ func SetBoxNowForTest(now func() time.Time) (restore func()) {
 func NewReplicaClientForTest(bucket, prefix, region string) (litestream.ReplicaClient, error) {
 	return newReplicaClient(bucket, prefix, region)
 }
+
+// setContinuityDirForTest sets the continuity directory without creating
+// it; "" is none.
+func setContinuityDirForTest(dir string) {
+	continuityDir.Lock()
+	continuityDir.dir = dir
+	continuityDir.Unlock()
+}
+
+// SetContinuityDirForTest is setContinuityDirForTest for the external
+// tests.
+var SetContinuityDirForTest = setContinuityDirForTest
+
+// SetImageBudgetForTest bounds a full image's upload at d, whatever the
+// database's size, for the test.
+func SetImageBudgetForTest(t interface{ Cleanup(func()) }, d time.Duration) {
+	prev, prevRate := gapSnapshotTimeout, gapSnapshotMinRate
+	gapSnapshotTimeout, gapSnapshotMinRate = d, 1<<40
+	t.Cleanup(func() { gapSnapshotTimeout, gapSnapshotMinRate = prev, prevRate })
+}

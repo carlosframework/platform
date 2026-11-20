@@ -455,10 +455,28 @@ func (h *Held) Replicate(ctx context.Context, dbPath string, syncInterval time.D
 		gate = newFenceGate(db.Replica.Client)
 		db.Replica.Client = gate
 	}
+	// Replicate before start (continuity.go): the pin a ProtectStart left,
+	// or the files' own state, decides whether the replica can continue.
+	pin, continuous, err := beginContinuity(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	defer pin.Release()
+	if _, serr := os.Stat(dbPath); errors.Is(serr, os.ErrNotExist) {
+		// A first start: no history of this file can be continued.
+		if err := db.ResetLocalState(opCtx); err != nil {
+			return nil, err
+		}
+	}
 	if err := store.Open(opCtx); err != nil {
 		cancel()
 		closeErr := store.Close(opCtx)
 		return nil, errors.Join(fmt.Errorf("open litestream store: %w", err), closeErr)
+	}
+	if err := startProtected(opCtx, db, continuous); err != nil {
+		cancel()
+		closeErr := store.Close(opCtx)
+		return nil, errors.Join(err, closeErr)
 	}
 	if err := h.rn.Err(); err != nil {
 		cancel()
@@ -486,7 +504,7 @@ func (h *Held) newStore(dbPath string, syncInterval time.Duration) (*litestream.
 	db := litestream.NewDB(dbPath)
 	// Preserve the activator namespace: sharing the default metadata directory
 	// with another replicator corrupts shadow state even across sequential runs.
-	db.SetMetaPath(filepath.Join(filepath.Dir(dbPath), ".activator-"+filepath.Base(dbPath)+"-litestream"))
+	db.SetMetaPath(metaPathOf(dbPath))
 	db.MonitorInterval = dbMonitorInterval
 	h.mu.Lock()
 	h.stored = true
@@ -527,6 +545,12 @@ func (h *Held) newStore(dbPath string, syncInterval time.Duration) (*litestream.
 	h.mu.Lock()
 	oneShot := h.oneShot
 	h.mu.Unlock()
+	if storeMonitorsOff.Load() > 0 {
+		// SetStoreMonitorsOffForTest: no background compaction, snapshot
+		// or retention pass.
+		store.CompactionMonitorEnabled = false
+		store.L0RetentionCheckInterval = 0
+	}
 	if oneShot {
 		// A checkpoint writes its L0 sync and nothing else. Each monitor
 		// runs one pass at store.Open, concurrently with the sync, and
@@ -780,6 +804,13 @@ func (r *Replicator) teardownAndRelease(ctx context.Context) error {
 	}
 	err := r.store.Close(ctx)
 	r.closeDone()
+	if err == nil {
+		// The final sync and the close succeeded: the files as they are
+		// now are what the replica holds (continuity.go).
+		if rerr := recordClean(r.db.Path()); rerr != nil {
+			log.Printf("lease: %s: clean record: %v (the next start snapshots)", r.db.Path(), rerr)
+		}
+	}
 
 	lease := r.rn.stop()
 	if lease != nil {
@@ -1007,6 +1038,24 @@ func init() { shutdownSyncTimeout.Store(int64(litestream.DefaultShutdownSyncTime
 func SetShutdownSyncTimeoutForTest(d time.Duration) (restore func()) {
 	prev := shutdownSyncTimeout.Swap(int64(d))
 	return func() { shutdownSyncTimeout.Store(prev) }
+}
+
+// storeMonitorsOff counts the callers that turned off the background
+// passes of stores created from now on (SetStoreMonitorsOffForTest).
+var storeMonitorsOff atomic.Int32
+
+// SetStoreMonitorsOffForTest turns off the background compaction,
+// snapshot and L0 retention passes of the stores of replicators created
+// from now on, until every caller has run its restore. A test seam: with
+// the store ready inside a wake (replicate before start, #1290), those
+// passes can run while a test counts the wake's requests or tears its
+// replicator down, and litestream v0.5.14 lets a store close while its
+// own snapshot is still reading the database (a race the race detector
+// reports). Process-global, counted, so parallel callers nest.
+func SetStoreMonitorsOffForTest() (restore func()) {
+	storeMonitorsOff.Add(1)
+	var once sync.Once
+	return func() { once.Do(func() { storeMonitorsOff.Add(-1) }) }
 }
 
 // Restore pulls the newest replicated state of s3://bucket/prefix into

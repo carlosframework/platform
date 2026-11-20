@@ -3200,6 +3200,12 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (*wokenInstance, 
 		ctx = withStorageMode(ctx, rt, id, false, digest)
 	}
 
+	// 2c. Replicate before start (#1290): nothing that can write the
+	// database starts before it is protected (protectBeforeStart).
+	if err := a.protectBeforeStart(ctx, rt, lease, w); err != nil {
+		return w, err
+	}
+
 	// 3. First-boot seed, strictly between the restore and the spawn — so it
 	// runs before Start's first health probe, and a brand-new instance is born
 	// seeded rather than briefly serving an empty database. fresh is the
@@ -3236,8 +3242,9 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (*wokenInstance, 
 
 	// 4. Spawn before replication starts: a fresh instance creates its own DB
 	// on boot, so waiting for the socket guarantees the file exists for
-	// litestream to open. Writes that land in the gap are picked up by the
-	// replica's first sync.
+	// litestream to open. Writes that land before replication are kept in
+	// the WAL by step 2c's pin, or covered by the snapshot Replicate takes
+	// when continuity was not proven.
 	//
 	// Both doors are TIMED, because this is the half an app CANNOT see.
 	// Backend.Start execs the binary and waits until its socket accepts, so it

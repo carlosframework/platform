@@ -3,6 +3,7 @@ package lease
 import (
 	"context"
 	"errors"
+	"log"
 	"time"
 )
 
@@ -37,15 +38,31 @@ func (h *Held) Checkpoint(ctx context.Context, dbPath string) (receipt Checkpoin
 	store.CompactionMonitorEnabled = false
 	store.L0RetentionCheckInterval = 0
 	store.SetRetentionEnabled(false)
+	// Replicate before start (continuity.go): a checkpoint that cannot
+	// prove the files continue the replica's last clean close snapshots
+	// before its receipt.
+	pin, continuous, err := beginContinuity(dbPath)
+	if err != nil {
+		return receipt, err
+	}
+	defer pin.Release()
 	openErr := store.Open(opCtx)
 	var syncErr error
 	if openErr == nil {
-		syncErr = db.SyncAndWait(opCtx)
+		syncErr = startProtected(opCtx, db, continuous)
+		if syncErr == nil {
+			syncErr = db.SyncAndWait(opCtx)
+		}
 	}
 	if openErr != nil || syncErr != nil {
 		cancel()
 	}
 	closeErr := store.Close(opCtx)
+	if openErr == nil && syncErr == nil && closeErr == nil {
+		if rerr := recordClean(dbPath); rerr != nil {
+			log.Printf("lease: %s: clean record: %v (the next start snapshots)", dbPath, rerr)
+		}
+	}
 	until, healthErr := h.rn.SafeUntil()
 	err = errors.Join(openErr, syncErr, closeErr, healthErr, opCtx.Err())
 	if err != nil {

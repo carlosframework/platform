@@ -5,7 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
+	"log"
 	"net/http"
 	"time"
 
@@ -36,14 +36,7 @@ func (r *Replicator) snapshotWithin(ctx context.Context) (*ltx.FileInfo, error) 
 		ctx, cancel = context.WithTimeout(ctx, time.Until(d)/2)
 		defer cancel()
 	}
-	pos, rd, err := r.db.SnapshotReader(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if c, ok := rd.(io.Closer); ok {
-		defer c.Close()
-	}
-	return r.db.Replica.Client.WriteLTXFile(ctx, litestream.SnapshotLevel, 1, pos.TXID, rd)
+	return writeSnapshot(ctx, r.db)
 }
 
 // releaseWithMarker is the one HA release. lease never deletes an HA lock:
@@ -293,6 +286,11 @@ func (r *Replicator) finalize(ctx context.Context, sync, snapshot bool) (uint64,
 		}
 	}
 	r.closeErr = r.store.Close(ctx)
+	if sync && syncErr == nil && r.closeErr == nil {
+		if rerr := recordClean(r.db.Path()); rerr != nil {
+			log.Printf("lease: %s: clean record: %v (the next start snapshots)", r.db.Path(), rerr)
+		}
+	}
 	r.finishTXID = uint64(r.db.Replica.Pos().TXID)
 	r.finishErr = errors.Join(syncErr, r.closeErr, r.rn.Err(), r.decideFinal())
 	if r.snapErr == nil && snapTXID != r.finishTXID {
