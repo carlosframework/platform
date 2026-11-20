@@ -179,7 +179,9 @@ func (s *Store) PurgeClaimAppRow(ctx context.Context, accountID int64, app, appI
 	if err = forgetMailApp(ctx, tx, sqid, app); err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, `DELETE FROM cli_tokens WHERE kind IN (?,?) AND account_id=? AND app=?`, cliKindApp, cliKindService, accountID, app); err != nil {
+	// App, service and per-customer platform credentials alike: a later
+	// app of this name must not inherit any of them (store.go forgetAppTx).
+	if _, err = tx.ExecContext(ctx, `DELETE FROM cli_tokens WHERE kind IN (?,?,?) AND account_id=? AND app=?`, cliKindApp, cliKindService, cliKindPlatform, accountID, app); err != nil {
 		return err
 	}
 	if err = revokeClaimDoorKeys(tx, accountID, app); err != nil {

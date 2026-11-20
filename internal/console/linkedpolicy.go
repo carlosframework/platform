@@ -184,6 +184,7 @@ var linkedPolicies = map[string]linkedPolicy{
 	"PUT /api/cli/apps/{account}/{app}/telemetry":                             linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/telemetry":                             linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/instances":                            linkedRefuse,
+	"POST /api/cli/apps/{account}/{app}/platform-host":                        linkedRefuse, // the create above, with its body built by the door
 	"GET /api/cli/apps/{account}/{app}/instances/{host}":                      linkedRefuse,
 	"PATCH /api/cli/apps/{account}/{app}/instances/{host}":                    linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/assets/purge":                         linkedRefuse,

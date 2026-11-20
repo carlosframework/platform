@@ -83,6 +83,14 @@ import (
 // at a binary of its choosing, which is not a wider version of any workload's
 // authority — it is the end of the boundary the roles are drawn inside. One
 // substring covers all eight doors, and no role may ever reach any of them.
+//
+// The one exception to "a credential never mints a credential" is not in
+// mintDoors on purpose: the platform door POST
+// /api/cli/platform/{account}/customers/{customer}/credentials, which only
+// the platform role reaches (AGENTS.md, "Rules this repo has paid for",
+// names it and its limits). Its pin is
+// TestCustomerCredentialNeverReachesPersonOrMintDoors: what it mints reaches
+// none of these doors, nor itself.
 var (
 	mintDoors   = []string{"/instance-token", "/door-keys", "/api/cli/services/", "/email/credentials"}
 	fleetDoors  = []string{"/api/cli/fleets/"}
@@ -132,7 +140,8 @@ var closedDoors = []string{
 	// operator-only. It closes the console to legacy record work.
 	"POST /api/cli/system/lifetimes/cutover",
 	// A credential may never mint a credential, including itself. This is
-	// the escalation cut of spec §3.
+	// the escalation cut of spec §3 (the one exception and its limits:
+	// AGENTS.md, "Rules this repo has paid for").
 	"POST /api/cli/apps/{account}/{app}/instance-token",
 	// Door keys (#175 P7) are credentials too: minting one is the same cut,
 	// and listing and revoking them are closed with it, as the services
@@ -241,6 +250,10 @@ var closedDoors = []string{
 	"POST /api/cli/accounts/{account}/domains/purchases",
 	"GET /api/cli/accounts/{account}/plan",
 	"POST /api/cli/accounts/{account}/plan",
+	// Granting platform status is an operator's act; no credential reaches it.
+	"GET /api/cli/accounts/{account}/platform",
+	"PUT /api/cli/accounts/{account}/platform",
+	"POST /api/cli/accounts/{account}/platform/revoke",
 	// An account's subdomain, and the inventory of labels no account
 	// holds, are a platform operator's (account subdomains spec §4.3): a
 	// person, never a machine credential. The handler admits
@@ -1759,8 +1772,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 104 {
-		t.Errorf("walked %d closed doors, want all %d (and 104 today: three domain purchase doors, two managed admission doors, the fleet show door, two managed configuration doors, three environment ownership doors, instance-token, three door-key doors, the routes door, the regional placements write, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, seven fleets, the instance label door, the fleet secrets key door, the two person link doors (list and unlink), the six home link doors, four services, two email credentials, email pause, the build probe, the swap policy, the copy count, the interactive setting, the interactive session door, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, eleven system doors, three deployment-wide antivirus, the PDF status door, the media status door, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, two billing problem doors, the billing revenue and payments doors, the billing house door, three account subdomain doors, the subdomain inventory, and the claimed source door)",
+	if seen != len(closedDoors) || seen != 107 {
+		t.Errorf("walked %d closed doors, want all %d (and 107 today: three domain purchase doors, two managed admission doors, the fleet show door, two managed configuration doors, three environment ownership doors, instance-token, three door-key doors, the routes door, the regional placements write, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, seven fleets, the instance label door, the fleet secrets key door, the two person link doors (list and unlink), the six home link doors, four services, two email credentials, email pause, the build probe, the swap policy, the copy count, the interactive setting, the interactive session door, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, eleven system doors, three deployment-wide antivirus, the PDF status door, the media status door, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, three platform grant doors, two billing problem doors, the billing revenue and payments doors, the billing house door, three account subdomain doors, the subdomain inventory, and the claimed source door)",
 			seen, len(closedDoors))
 	}
 }

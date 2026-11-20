@@ -1188,6 +1188,72 @@ var claimNonAppProbes = map[string]claimProbe{
 	},
 
 	// ---- the platform system doors ----
+	"route PUT /api/cli/accounts/{account}/platform": {
+		setup: func(t *testing.T, cx *claimCase) { cx.secondAccount(t) },
+		do:    claimAPIReply(http.MethodPut, "/api/cli/accounts/"+claimSecondSqid+"/platform", `{"max_customers":5,"reason":"census"}`),
+		body:  []string{`"state":"active"`},
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			if g, err := cx.st.PlatformGrant(context.Background(), 2); err != nil || g == nil ||
+				g.State != PlatformGrantActive || g.MaxCustomers != 5 || g.Reason != "census" {
+				return fmt.Sprintf("the second account has no census grant: %+v %v", g, err)
+			}
+			return ""
+		},
+	},
+	"route POST /api/cli/accounts/{account}/platform/revoke": {
+		setup: claimPlatformGranted,
+		do:    claimAPIReply(http.MethodPost, "/api/cli/accounts/"+claimSecondSqid+"/platform/revoke", `{"reason":"census"}`),
+		body:  []string{`"state":"revoked"`, `"credentials_ended":0`},
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			if g, err := cx.st.PlatformGrant(context.Background(), 2); err != nil || g == nil ||
+				g.State != PlatformGrantRevoked || g.Generation != 2 || g.RevokeReason != "census" {
+				return fmt.Sprintf("the second account's grant is not revoked: %+v %v", g, err)
+			}
+			return ""
+		},
+	},
+	"route POST /api/cli/platform/{account}/customers": {
+		setup: func(t *testing.T, cx *claimCase) {
+			claimPlatformGranted(t, cx)
+			// The bucket knows the second account, so the mint takes the
+			// next free id rather than the platform's own.
+			if err := WriteAccountManifest(context.Background(), cx.srv.cfg.Releases, 2, claimSecondSqid, "second", time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		},
+		do:     claimAPIReply(http.MethodPost, "/api/cli/platform/"+claimSecondSqid+"/customers", `{"name":"census","ref":"census"}`),
+		status: http.StatusCreated,
+		body:   []string{`"created":true`, `"ref":"census"`},
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			ctx := context.Background()
+			c, err := cx.st.LinkedCustomerByRef(ctx, claimSecondSqid, "census")
+			if err != nil || c == nil || c.Name != "census" {
+				return fmt.Sprintf("the second account has no census customer: %+v %v", c, err)
+			}
+			if p, err := cx.st.PendingPlatformMints(ctx, claimSecondSqid); err != nil || len(p) != 0 {
+				return fmt.Sprintf("the census create left pending mints %+v %v", p, err)
+			}
+			return ""
+		},
+	},
+	"route PATCH /api/cli/platform/{account}/customers/{customer}": {
+		setup: func(t *testing.T, cx *claimCase) {
+			claimPlatformCustomer(t, cx)
+			// The customer's manifest, which a rename rewrites first.
+			if err := WriteAccountManifest(context.Background(), cx.srv.cfg.Releases, 40, claimCustomerSqid, "census", time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		},
+		do:   claimAPIReply(http.MethodPatch, "/api/cli/platform/"+claimSecondSqid+"/customers/"+claimCustomerSqid, `{"name":"census-2"}`),
+		body: []string{`"name":"census-2"`},
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			c, err := cx.st.LinkedCustomer(context.Background(), claimSecondSqid, claimCustomerSqid)
+			if err != nil || c == nil || c.Name != "census-2" {
+				return fmt.Sprintf("the census customer was not renamed: %+v %v", c, err)
+			}
+			return ""
+		},
+	},
 	"route PUT /api/cli/system/managed-fleets": {
 		do:   claimAPIReply(http.MethodPut, "/api/cli/system/managed-fleets", `{"enabled":false,"ceiling":3}`),
 		body: []string{`"ceiling":3`},
@@ -1573,5 +1639,39 @@ func claimGettingStartedProbe(action string, kv []string, mark gsMark, want bool
 			}
 			return ""
 		},
+	}
+}
+
+// claimPlatformCustomer stages the second account as a platform with one
+// customer account, ref census, for the platform doors' read probes.
+func claimPlatformCustomer(t *testing.T, cx *claimCase) {
+	t.Helper()
+	claimPlatformGranted(t, cx)
+	if err := cx.st.CreateLinkedAccount(context.Background(), NewLinkedAccount{ID: 40, Sqid: claimCustomerSqid,
+		Name: "census", Platform: claimSecondSqid, Ref: "census", MintID: strings.Repeat("c0", 16),
+		By: claimFxOwner}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// claimPlatformCustomerBab links bab, which holds titogo, to the granted
+// second account as its customer, for the per-customer credential door.
+func claimPlatformCustomerBab(t *testing.T, cx *claimCase) {
+	t.Helper()
+	claimPlatformGranted(t, cx)
+	if _, err := cx.st.db.ExecContext(context.Background(), `UPDATE accounts SET platform = ?, platform_ref = 'census'
+ WHERE sqid = 'bab'`, claimSecondSqid); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// claimPlatformGranted stages the second account with an active platform
+// grant, for the grant door's read and revoke probes.
+func claimPlatformGranted(t *testing.T, cx *claimCase) {
+	t.Helper()
+	cx.secondAccount(t)
+	if err := cx.st.PutPlatformGrant(context.Background(), PlatformGrant{AccountID: 2, MaxCustomers: 5,
+		Reason: "census", GrantedBy: claimFxOwner}, time.Now()); err != nil {
+		t.Fatal(err)
 	}
 }

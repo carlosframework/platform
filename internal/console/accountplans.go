@@ -20,6 +20,9 @@ const (
 	PlanSourceOperator  = "operator"
 	PlanSourceSponsored = "sponsored"
 	PlanSourceBilling   = "billing"
+	// PlanSourcePlatform is a customer account's plan, set by its platform
+	// account (platform_store.go) from the plans the platform was granted.
+	PlanSourcePlatform = "platform"
 )
 
 // ErrAccountGone refuses a plan write for an account that does not exist or

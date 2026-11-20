@@ -192,6 +192,8 @@ func printAccountPlan(w io.Writer, r accountPlanReply) {
 		fmt.Fprintf(w, cliPlanCopySourceSponsored+"\n", r.UpdatedBy, r.Reason)
 	case "billing":
 		fmt.Fprintln(w, cliPlanCopySourceBilling)
+	case "platform":
+		fmt.Fprintf(w, cliPlanCopySourcePlatform+"\n", r.Reason)
 	default:
 		fmt.Fprintln(w, cliPlanCopySourceDefault)
 	}

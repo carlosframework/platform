@@ -97,6 +97,16 @@ var planNoticeCopy = map[string]string{
 	"cli.lapse_off":        "turned off because this account's plan no longer covers them: %s. settings and data are kept. covered things come back within a few minutes. only owners can choose what stays",
 	"email.lapse_off":      "- Turned off: %s. Settings and data are kept. Covered things come back within a few minutes.",
 	"email.lapse_off_list": "Turned off: %s.\n\nChoose what stays for apps, instances and workers:\n%s",
+	// Platform accounts slice 1 (plan "Copy table"; approved, Luna pass +
+	// Paul 2026-11-19): a customer account's notices go to its platform's
+	// owners, who manage it with carlos platform, not in the customer's
+	// settings. Its lapse_grace line is email.lapse_grace without the keep
+	// page's promise ("unless you choose what stays"): they cannot open it.
+	"email.platform.subject":        "[carlos] Customer account %s (%s): plan usage",
+	"email.platform.intro":          "Customer account %s (%s), run by %s, is near or over its plan limits:",
+	"email.platform.lapse_grace":    "- %s. On %s, anything not covered is turned off. Apps, instances and workers go newest first. Custom domains are all turned off when the plan does not include them. Settings and data are kept.",
+	"email.platform.lapse_off_list": "Turned off: %s.",
+	"email.platform.ways_out":       "To stay within the plan, move the account to a bigger plan or clean it up.\n\nSee its usage:\n  carlos platform customers show --platform %s --customer %s\n\nChange its plan:\n  carlos platform customers update --platform %s --customer %s --plan <plan>",
 }
 
 // planKeepCopy holds the keep page's words (plans 4d): where an owner of a

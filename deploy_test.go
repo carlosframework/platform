@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1838,6 +1839,93 @@ func TestMintPlatformHostForbiddenIsNotUnavailable(t *testing.T) {
 	_, err := mintPlatformHost(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "mysite", "edge")
 	if err == nil || enableUnavailable(err) {
 		t.Fatalf("err = %v, want an unclassified failure", err)
+	}
+}
+
+// A service credential meets the manifest door's 403 (it is person-only),
+// and the mint falls back to the platform-host door: the same record and
+// the same "minted" line, with nothing but the channel and the message sent.
+func TestMintPlatformHostFallsBackForAServiceCredential(t *testing.T) {
+	var sent map[string]any
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/apps/bab/mysite/instances-manifest"):
+			w.WriteHeader(http.StatusForbidden)
+			io.WriteString(w, `{"error":"this credential holds role \"publish\"; this door needs one of []"}`)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/apps/bab/mysite/platform-host"):
+			if err := json.NewDecoder(r.Body).Decode(&sent); err != nil {
+				t.Errorf("decode platform-host: %v", err)
+			}
+			w.WriteHeader(http.StatusCreated)
+			io.WriteString(w, `{"host":"mysite.bab.oncarlos.test","kind":"static","channel":"edge"}`)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusTeapot)
+		}
+	}))
+	defer ts.Close()
+
+	out := captureStdout(t)
+	rec, err := mintPlatformHost(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "mysite", "edge", "publish the new site")
+	if err != nil {
+		t.Fatalf("mintPlatformHost: %v", err)
+	}
+	if rec.Host != "mysite.bab.oncarlos.test" || rec.Kind != "static" || rec.Channel != "edge" {
+		t.Fatalf("record = %+v, want the platform-host door's", rec)
+	}
+	if want := map[string]any{"channel": "edge", "message": "publish the new site"}; !reflect.DeepEqual(sent, want) {
+		t.Fatalf("platform-host body = %#v, want %#v", sent, want)
+	}
+	if got := out.String(); got != "minted mysite.bab.oncarlos.test (static, channel edge)\n" {
+		t.Fatalf("stdout = %q, want the minted line", got)
+	}
+}
+
+// A console from before the platform-host door answers it 404: the
+// manifest door's 403 is the refusal that stands, unchanged.
+func TestMintPlatformHostOnAnOlderConsole(t *testing.T) {
+	const refusal = `this credential holds role "publish"; this door needs one of []`
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/instances-manifest"):
+			w.WriteHeader(http.StatusForbidden)
+			json.NewEncoder(w).Encode(map[string]string{"error": refusal})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	_, err := mintPlatformHost(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "mysite", "edge")
+	var denied *enableError
+	if !errors.As(err, &denied) || denied.status != http.StatusForbidden || err.Error() != refusal {
+		t.Fatalf("err = %v, want the manifest door's 403 %q", err, refusal)
+	}
+}
+
+// A customer account at its running-things cap is refused by the create
+// behind platform-host with a 409. That is a real refusal, not "this
+// deployment has no platform host": the deploy must stop on the cap's own
+// sentence, not fall back to the no-static-host refusal (Fable r1 on Task 12).
+func TestMintPlatformHostCapRefusalIsNotUnavailable(t *testing.T) {
+	const capMsg = "this account has 3 apps and instances running, the most its plan allows"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/instances-manifest"):
+			w.WriteHeader(http.StatusForbidden)
+			io.WriteString(w, `{"error":"this credential holds role \"publish\"; this door needs one of []"}`)
+		case strings.HasSuffix(r.URL.Path, "/platform-host"):
+			w.WriteHeader(http.StatusConflict)
+			json.NewEncoder(w).Encode(map[string]string{"error": capMsg, "code": "cap"})
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer ts.Close()
+
+	_, err := mintPlatformHost(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "mysite", "edge")
+	if err == nil || enableUnavailable(err) || err.Error() != capMsg {
+		t.Fatalf("err = %v (unavailable %v), want the cap's own refusal %q, never classified unavailable", err, enableUnavailable(err), capMsg)
 	}
 }
 

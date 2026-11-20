@@ -199,6 +199,9 @@ type claimDoor struct {
 	// rejected probe (bad session, CSRF or id) leaves the world unchanged, so
 	// it fails the open check however it answered.
 	check func(t *testing.T, cx *claimCase, open bool) string
+	// opts, when set, configure the door's console beyond the world's
+	// defaults (a home region, for a create that names no region).
+	opts []func(*Config)
 }
 
 // claimWindow is what one measured request left behind.
@@ -515,7 +518,7 @@ func claimFixtureCensus(entries []claimEntry, fixtures map[string]claimFixture) 
 // writers the open run reached.
 func runClaimDoor(t *testing.T, d *claimDoor, opts ...func(*Config)) ([]string, []string) {
 	t.Helper()
-	cx := newClaimCaseWith(t, opts...)
+	cx := newClaimCaseWith(t, append(slices.Clone(opts), d.opts...)...)
 	if d.setup != nil {
 		d.setup(t, cx)
 	}

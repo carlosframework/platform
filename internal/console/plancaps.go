@@ -170,8 +170,9 @@ func (s *Server) checkSidecars(ctx context.Context, acct *Account, app string) e
 // Owning the exempt account (planExempt) is not owning a free one, and its
 // owners have no allowance at all (opsOwner): the platform owner makes
 // accounts for the platform's own sites. Those accounts still start on the
-// default plan. Both doors that create an account (the CLI's and the
-// browser's) come here.
+// default plan. Owning a linked account is not owning a free one either:
+// its plan is its platform's (platform accounts spec §8). Both doors that
+// create an account (the CLI's and the browser's) come here.
 func (s *Server) checkNewFreeAccount(addr string) error {
 	cat := s.cfg.PlanCatalog
 	if cat == nil || cat.FreeAccountsPerPerson <= 0 || s.opsOwner(addr) {
@@ -187,6 +188,14 @@ func (s *Server) checkNewFreeAccount(addr string) error {
 	free := 0
 	for _, a := range accts {
 		if a.Role != RoleOwner || s.store.planExempt(a.ID) {
+			continue
+		}
+		// No context reaches here (both create doors call with addr alone).
+		platform, _, err := s.store.AccountPlatform(context.Background(), a.ID)
+		if err != nil {
+			return err
+		}
+		if platform != "" {
 			continue
 		}
 		plan := cat.DefaultPlan

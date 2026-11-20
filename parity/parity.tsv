@@ -203,6 +203,7 @@ op-store-approvals	operator	operator	store approvals ; store approve ; store dec
 op-store-grant	operator	operator	store grant				A per-app storage override; no ops page.
 op-economics	operator	operator	economics bill ; economics backhaul	GET /fleet/economics ; /fleet/economics/bill ; /api/economics/bill ; /api/economics/backhaul ; /fleet/economics/scenarios			The bill and backhaul inputs; the CLI posts to the /api/economics doors.
 op-accounts-plan	operator	operator	accounts plan	GET /fleet/economics/accounts ; /fleet/economics/tier			The console sets the pool tier only.
+op-accounts-platform	operator	operator	accounts platform				The operator account pages show grants in slice 3.
 op-accounts-migrate	operator	operator	accounts migrate				A one-off migration of an app's objects.
 op-accounts-subdomain	operator	operator	accounts subdomain set ; accounts subdomain remove ; accounts subdomain show ; accounts subdomain inventory				Platform operators only. The account settings page shows the subdomain, read-only.
 op-billing	operator	operator	billing problems ; billing close ; billing house				Billing problems and house accounts.
@@ -255,6 +256,8 @@ demo-box	demo	demo		POST /api/box/demo-retirements/ack ; GET /api/box/demo-build
 demo-report	demo	demo		GET /demo/report ; POST /demo/report			The public form to report a demo.
 
 # platform
+platform-customers-list	platform	gap	platform customers list ; platform customers show		wp-platform-customers		
+platform-customers-manage	platform	cli-only	platform customers create ; platform customers update ; platform credentials mint				A platform's own servers act through the API and CLI; v1 has no pages that act in a customer account.
 static	platform	asset		GET /static/{hash}/{file...}			Hashed static files for the pages.
 healthz	platform	internal		GET /healthz			Health check for the load balancer.
 alert-signing-key	platform	internal		GET /alerts/signing-key			The public key alert webhook receivers fetch.

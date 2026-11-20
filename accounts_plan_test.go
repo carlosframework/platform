@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -93,6 +94,25 @@ func TestAccountsPlanShowAndSet(t *testing.T) {
 	if got.Plan != "personal" || got.Reason != "existing" || got.Packs["apps"] != 2 ||
 		got.Sponsored == nil || got.Sponsored.RunningThings != 40 {
 		t.Fatalf("request %+v", got)
+	}
+}
+
+// TestAccountsPlanPrintsThePlatformSource: a customer account's plan row
+// (source platform) names its platform account through the row's reason.
+func TestAccountsPlanPrintsThePlatformSource(t *testing.T) {
+	reply := accountPlanReply{
+		Account: "bdf", Plan: "free", Source: "platform", Reason: "platform bcd", UpdatedBy: "service:bcd/cms",
+		Revision: 1, PublishedRevision: 1, Limits: &plans.Limits{RunningThings: 3},
+	}
+	ts, _, _ := planServer(t, reply)
+	var out bytes.Buffer
+	if err := runAccountsPlanWithSession(context.Background(), newTestSession(ts.URL), []string{"--account", "bdf"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(out.String(), "\n")
+	want := fmt.Sprintf(cliPlanCopySourcePlatform, "platform bcd")
+	if len(lines) < 2 || lines[1] != want {
+		t.Fatalf("source line %q, want %q:\n%s", lines[min(1, len(lines)-1)], want, out.String())
 	}
 }
 

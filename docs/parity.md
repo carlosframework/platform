@@ -12,10 +12,10 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 |---|---:|
 | both | 44 |
 | partial | 9 |
-| gap | 66 |
-| cli-only | 18 |
+| gap | 67 |
+| cli-only | 19 |
 | console-only | 17 |
-| Total | 154 |
+| Total | 156 |
 
 ## account
 
@@ -182,6 +182,13 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | explain | gap | `explain` |  | [wp-settings](#wp-settings) |  |
 | account-error-level | gap |  | `POST /a/{sqid}/errors/level` | [wp-cli-verbs](#wp-cli-verbs) | The account default error level. |
 | account-analytics | gap |  | `POST /a/{sqid}/analytics/setting` | [wp-cli-verbs](#wp-cli-verbs) | The account default for analytics. |
+
+## platform
+
+| Row | Status | CLI | Console | Package | Note |
+|---|---|---|---|---|---|
+| platform-customers-list | gap | `platform customers list`<br>`platform customers show` |  | [wp-platform-customers](#wp-platform-customers) |  |
+| platform-customers-manage | cli-only | `platform customers create`<br>`platform customers update`<br>`platform credentials mint` |  |  | A platform's own servers act through the API and CLI; v1 has no pages that act in a customer account. |
 
 ## relay
 
@@ -387,6 +394,14 @@ Discussion #742.
 
 - `instances-import` (data), CLI has `instances import`, `instances import commit`, `instances import abort`
 
+<a id="wp-platform-customers"></a>
+
+### wp-platform-customers: The platform account's Customers section (platform accounts slice 3)
+
+Discussion #1289.
+
+- `platform-customers-list` (platform), CLI has `platform customers list`, `platform customers show`
+
 ## Outside customer parity
 
 ### operator
@@ -406,6 +421,7 @@ Discussion #742.
 | op-store-grant | operator | `store grant` |  | A per-app storage override; no ops page. |
 | op-economics | operator | `economics bill`<br>`economics backhaul` | `GET /fleet/economics`<br>`/fleet/economics/bill`<br>`/api/economics/bill`<br>`/api/economics/backhaul`<br>`/fleet/economics/scenarios` | The bill and backhaul inputs; the CLI posts to the /api/economics doors. |
 | op-accounts-plan | operator | `accounts plan` | `GET /fleet/economics/accounts`<br>`/fleet/economics/tier` | The console sets the pool tier only. |
+| op-accounts-platform | operator | `accounts platform` |  | The operator account pages show grants in slice 3. |
 | op-accounts-migrate | operator | `accounts migrate` |  | A one-off migration of an app's objects. |
 | op-accounts-subdomain | operator | `accounts subdomain set`<br>`accounts subdomain remove`<br>`accounts subdomain show`<br>`accounts subdomain inventory` |  | Platform operators only. The account settings page shows the subdomain, read-only. |
 | op-billing | operator | `billing problems`<br>`billing close`<br>`billing house` |  | Billing problems and house accounts. |

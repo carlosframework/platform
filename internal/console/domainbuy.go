@@ -36,7 +36,13 @@ func domainBuyUnavailable() *doorRefusal {
 // Other holders may only produce the neutral refusal:
 // name-only refusals and the shared budget come first, then registrar availability,
 // then the claim/live checks, and finally premium and price checks.
+// Before all of them, a linked account is refused (platform accounts spec
+// §8): buying creates a payment customer, and a linked account never gets
+// one. Every caller has already answered 404 when buying is off.
 func (s *Server) admitDomainBuy(ctx context.Context, acct *Account, name string, country ...string) (domainreg.Quote, *doorRefusal) {
+	if ref := s.linkedDomainBuyRefusal(ctx, acct); ref != nil {
+		return domainreg.Quote{}, ref
+	}
 	if !s.domainBuyReady() {
 		return domainreg.Quote{}, &doorRefusal{Status: http.StatusNotFound}
 	}
@@ -235,6 +241,25 @@ func (s *Server) startDomainPurchase(ctx context.Context, acct *Account, app, na
 	}
 	purchase, link, ref := s.resumeDomainPurchase(ctx, &p)
 	return purchase, link, nil, ref
+}
+
+// linkedDomainBuyRefusal is the 409 for a linked account, naming the
+// platform that runs it (its sqid when this console has no live row for
+// it), or nil for an account that is not linked.
+func (s *Server) linkedDomainBuyRefusal(ctx context.Context, acct *Account) *doorRefusal {
+	platform, err := s.linkedPlatform(ctx, acct)
+	if err != nil {
+		log.Printf("console: domain purchase: account=%s platform link: %v", acct.Sqid, err)
+		return domainBuyUnavailable()
+	}
+	if platform == nil {
+		return nil
+	}
+	name := platform.Name
+	if name == "" {
+		name = platform.Sqid
+	}
+	return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(domainBuyCopy["platform"], name)}
 }
 
 func (s *Server) ownLiveDomainPurchase(ctx context.Context, account int64, name string) (*DomainPurchase, error) {

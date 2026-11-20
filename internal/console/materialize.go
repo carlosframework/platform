@@ -148,7 +148,8 @@ func materializeAccounts(ctx context.Context, s release.Store, st *Store, unlink
 		case a != nil:
 			// Known and live: settled. INSERT-only, and — the security
 			// boundary — owner adoption is never revisited for an account the
-			// console has seen before.
+			// console has seen before. Nor is the platform link: a manifest
+			// that gains one after birth links nothing.
 			continue
 
 		case m.Deleted():
@@ -168,7 +169,26 @@ func materializeAccounts(ctx context.Context, s release.Store, st *Store, unlink
 		if created.IsZero() {
 			created = time.Now()
 		}
-		added, err := st.EnsureAccount(m.ID, m.Sqid, m.Name, created)
+		// A customer account's platform link is adopted here and only here,
+		// under the same check MintLinkedAccount applies before it writes,
+		// plus the one only the account knows: it is not its own platform. A
+		// link that fails is dropped, not the account. No minter writes such
+		// a manifest, so it fails CLOSED: the row is born unlinked and
+		// ownerless (an owner it names is not adopted either), which is
+		// unreachable, the safe side.
+		link := m.Platform != ""
+		rejectedLink := false
+		if link && (!domains.ValidPlatformLink(m.Platform, m.PlatformMint) || m.Platform == m.Sqid) {
+			log.Printf("console: %s names platform %q with mint id %q, which is not a link it can have; "+
+				"materializing the account unlinked and without an owner", key, m.Platform, m.PlatformMint)
+			link, rejectedLink = false, true
+		}
+		var added bool
+		if link {
+			added, err = st.EnsureLinkedAccount(m.ID, m.Sqid, m.Name, m.Platform, m.PlatformRef, m.PlatformMint, created)
+		} else {
+			added, err = st.EnsureAccount(m.ID, m.Sqid, m.Name, created)
+		}
 		if err != nil {
 			return n, err
 		}
@@ -187,8 +207,8 @@ func materializeAccounts(ctx context.Context, s release.Store, st *Store, unlink
 		// leave behind. Only on the FIRST materialization, and only for an
 		// address the sign-in form would accept: a typo'd owner is a grant
 		// nobody could ever claim, and inventing it would just be a stranded
-		// row with a confusing name on it.
-		if m.Owner != "" {
+		// row with a confusing name on it. Never for a refused link (above).
+		if m.Owner != "" && !rejectedLink {
 			if !ValidAddress(m.Owner) {
 				log.Printf("console: account %s names owner %q, which is not a keymail address — "+
 					"nobody could sign in as it, so no membership was created. Fix it with: "+
@@ -203,8 +223,11 @@ func materializeAccounts(ctx context.Context, s release.Store, st *Store, unlink
 		}
 		log.Printf("console: materialized account %s (%s) from the bucket", m.Sqid, m.Name)
 		n++
-		// ONLY here — on the pass that created the row, never on a later one.
-		materializeOwner(st, key, m, created)
+		// ONLY here — on the pass that created the row, never on a later one,
+		// and never for a refused link.
+		if !rejectedLink {
+			materializeOwner(st, key, m, created)
+		}
 	}
 	return n, nil
 }
@@ -246,6 +269,11 @@ func materializeAccounts(ctx context.Context, s release.Store, st *Store, unlink
 // -add <address> <sqid> -role owner` is, and it is box-side for exactly this
 // reason. The same applies to an account that materialized ownerless from a
 // pre-`owner` manifest — it stays ownerless until an operator says otherwise.
+//
+// The platform link (platform, platform_ref, platform_mint) follows the same
+// rule for the same reason: it is adopted on the pass that creates the row and
+// never after, so rewriting a live account's manifest cannot hand it to a
+// platform.
 //
 // Identity and authority stay SEPARATE decisions, which is why this runs after
 // the account row rather than inside EnsureAccount: a manifest with an owner

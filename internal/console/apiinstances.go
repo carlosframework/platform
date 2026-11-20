@@ -164,6 +164,12 @@ func (s *Server) instanceManifest(ctx context.Context, w http.ResponseWriter, ac
 	case err == nil:
 		return m, true
 	case errors.Is(err, os.ErrNotExist):
+		// The platform-host door's default manifest (apiplatformhost.go):
+		// admission for this one request, never written, and only for the
+		// app incarnation it was read from. Read here and nowhere else.
+		if d, ok := ctx.Value(defaultManifestKey{}).(defaultManifest); ok {
+			return s.admitDefaultManifest(ctx, w, acct, app, d)
+		}
 		// Membership (or binding) is already proven, so this may name its
 		// cause and the operator act that fixes it.
 		jsonError(w, http.StatusConflict,
@@ -3801,7 +3807,11 @@ func (s *Server) instancesDomain(acct *Account) (string, *doorRefusal) {
 }
 
 // readEnableManifest is the enable door's read, under beginCopiesMutation's
-// lock: app's manifest and the etag the write is guarded by. An absent
+// lock: app's manifest and the etag the write is guarded by. The
+// platform-host door (apiplatformhost.go) also calls it, with no lock and
+// for the read alone: its result is bound to the incarnation the door's
+// gate captured first, and instanceManifest uses it only while the app is
+// still that incarnation (admitDefaultManifest). An absent
 // manifest is the FIRST create (created true): a new one under domain. A
 // manifest under any other domain is refused. haManifestBinding then binds
 // (first create) or checks (update) a born-HA app's Pool and Regions.

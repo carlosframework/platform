@@ -125,7 +125,23 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
 		return
 	}
+	// The platform lifecycle lock (Astra r1-3, r2-1), for every account,
+	// held to the end of the request: on both paths below the re-run of
+	// deletionRefused, the tombstone and DeleteAccount happen while
+	// customer creation (which takes the same lock) cannot run, so no
+	// customer, pending or live, appears between the last check and the
+	// tombstone. A create that was waiting re-reads the platform afterwards
+	// and finds it gone. Keyed by the account being deleted, so unrelated
+	// deletions never contend.
+	defer s.lockPlatformLifecycle(acct.Sqid)()
 	if s.billing != nil {
+		// LOCK ORDER (applocks.go): platform lifecycle, then account/plan,
+		// then the billing hold. This branch takes lifecycle (above), then
+		// the billing hold (retireForDeletion), and no account/plan lock:
+		// deleteAccountNow and its callees take none, so a domain purchase
+		// holding the account lock and waiting on billing cannot deadlock
+		// with it (Astra r3-2).
+		//
 		// Billing's retirement gate (plans 6b) stands in for the step-up
 		// gate: it runs before the sign-in is asked for, so a refusal never
 		// costs one, and again on the replay. On success the billing hold is
@@ -152,17 +168,45 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	s.deleteAccountNow(w, r, addr, acct)
 }
 
-// deletionRefused re-checks both refusals that DeleteAccount enforces, before
+// deletionRefused re-checks the refusals that DeleteAccount enforces, before
 // the bucket is touched, and answers whether it refused (the response is
 // written). They are cheap, and getting them in the wrong order is
 // expensive: tombstoning an account the store then refuses to delete would
 // leave a live account marked retired, which the next reconcile pass would
 // act on by dropping its registry row.
+//
+// A linked account is refused (decision D11): until slice 2's leave, its
+// end is its platform's door. A platform account with customers, live or
+// promised (LinkedCustomerCount counts pending mints), is refused too; the
+// caller holds the platform lifecycle lock, so none can appear after this
+// check.
 func (s *Server) deletionRefused(w http.ResponseWriter, r *http.Request, acct *Account) bool {
-	if acct.ID == OpsAccountID {
-		s.setFlash(w, "err", deletionAdvice(errOpsAccountUndeletable))
+	refuse := func(msg string) bool {
+		s.setFlash(w, "err", msg)
 		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
 		return true
+	}
+	if acct.ID == OpsAccountID {
+		return refuse(deletionAdvice(errOpsAccountUndeletable))
+	}
+	ctx := r.Context()
+	platform, err := s.linkedPlatform(ctx, acct)
+	if err != nil {
+		log.Printf("console: delete %s: read its platform link: %v", acct.Sqid, err)
+		return refuse(deletionAdvice(err))
+	}
+	if platform != nil {
+		name := platform.Name
+		if name == "" {
+			name = platform.Sqid // a platform this console has no live row for
+		}
+		return refuse(fmt.Sprintf(platformCopy["delete.linked"], name))
+	}
+	if n, err := s.store.LinkedCustomerCount(ctx, acct.Sqid); err != nil {
+		log.Printf("console: delete %s: count customer accounts: %v", acct.Sqid, err)
+		return refuse(deletionAdvice(err))
+	} else if n > 0 {
+		return refuse(platformCopy["delete.platform_has_customers"])
 	}
 	if n, err := s.store.AppCount(acct.ID); err != nil || n > 0 {
 		if err != nil {
@@ -180,7 +224,14 @@ func (s *Server) deletionRefused(w http.ResponseWriter, r *http.Request, acct *A
 // deleteAccountNow is the deletion itself, after every gate: the refusals
 // again, the bucket's tombstone, then the rows. It answers whether the
 // account was deleted; either way the response is written.
+//
+// It takes no lock: its caller holds the platform lifecycle lock and, with
+// billing on, the billing hold, and an account/plan lock taken here would
+// invert the order (applocks.go; Astra r3-2).
 func (s *Server) deleteAccountNow(w http.ResponseWriter, r *http.Request, addr string, acct *Account) bool {
+	if s.deleteNowEnter != nil {
+		s.deleteNowEnter()
+	}
 	if s.deletionRefused(w, r, acct) {
 		return false
 	}
@@ -196,6 +247,9 @@ func (s *Server) deleteAccountNow(w http.ResponseWriter, r *http.Request, addr s
 		s.setFlash(w, "err", refusal)
 		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
 		return false
+	}
+	if s.deleteBeforeTombstone != nil {
+		s.deleteBeforeTombstone()
 	}
 	// The bucket first, and the deletion is abandoned if it will not take.
 	//
@@ -798,6 +852,10 @@ func (s *Store) TransferOwnership(accountID int64, from, to string, now time.Tim
 // "never seen", which is the only way materialization's birth-only adoption
 // rule stays safe. An account id is spent once; there is no un-deleting one.
 //
+// A platform account with a live customer account or a pending mint is
+// refused with ErrPlatformHasCustomers (platform_store.go). A customer
+// account takes its own unfinished pending mint with it.
+//
 // Audit rows are deliberately left behind: they are the record of what was
 // done, and a deletion is not a reason to lose it.
 func (s *Store) DeleteAccount(accountID int64, now time.Time) error {
@@ -815,6 +873,29 @@ func (s *Store) DeleteAccount(accountID int64, now time.Time) error {
 	}
 	if apps > 0 {
 		return fmt.Errorf("console: this account still holds %d app(s)", apps)
+	}
+	// A platform account is never deleted while it has a live customer or a
+	// promised one (a pending mint): either would be left linked to nothing.
+	// DeleteAccount takes no ctx; the new queries use the Context form anyway.
+	ctx := context.Background()
+	var customers int
+	if err := tx.QueryRowContext(ctx, `SELECT
+ (SELECT COUNT(*) FROM accounts c JOIN accounts p ON c.platform = p.sqid
+   WHERE p.id = ? AND p.sqid != '' AND c.deleted_at = 0)
+ + (SELECT COUNT(*) FROM platform_pending_mints m JOIN accounts p ON m.platform = p.sqid
+   WHERE p.id = ? AND p.sqid != '')`, accountID, accountID).Scan(&customers); err != nil {
+		return err
+	}
+	if customers > 0 {
+		return ErrPlatformHasCustomers
+	}
+	// A customer materialized from a pending mint that was never finished
+	// takes the mint with it, so the promise cannot outlive the account and
+	// hold its platform's capacity and ref for ever.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM platform_pending_mints WHERE EXISTS
+ (SELECT 1 FROM accounts a WHERE a.id = ? AND a.platform != '' AND a.platform_mint != ''
+   AND a.platform = platform_pending_mints.platform AND a.platform_mint = platform_pending_mints.mint_id)`, accountID); err != nil {
+		return err
 	}
 	for _, stmt := range []string{
 		`DELETE FROM app_stars WHERE account_id = ?`,

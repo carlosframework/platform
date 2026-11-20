@@ -1083,17 +1083,36 @@ var errNoStaticHost = errors.New("no static host")
 // stays right regardless: this caller has already resolved the channel it is
 // about to promote to, and a record minted on a different one would serve
 // something else.
+//
+// A service credential meets the manifest door's 403 (that door is
+// person-only), and takes the platform-host door instead (platform accounts
+// spec §6.3): the same record, with no manifest written. A console that
+// predates that door answers it 404, and the 403 stands.
 func mintPlatformHost(ctx context.Context, sess *apiSession, acct apiAcct, app, channel string, messages ...string) (apiInstanceRecord, error) {
 	m, err := sess.instancesEnable(ctx, acct, app, nil, nil, nil)
-	if err != nil {
+	var rec apiInstanceRecord
+	var denied *enableError
+	switch {
+	case errors.As(err, &denied) && denied.status == http.StatusForbidden:
+		var hostErr error
+		rec, hostErr = sess.platformHost(ctx, acct, app, channel, firstMutationMessage(messages))
+		var missing *enableError
+		if errors.As(hostErr, &missing) && missing.status == http.StatusNotFound {
+			return apiInstanceRecord{}, err
+		}
+		if hostErr != nil {
+			return apiInstanceRecord{}, hostErr
+		}
+	case err != nil:
 		return apiInstanceRecord{}, err
-	}
-	// No environment: the app's apex serves its default config bundle, which
-	// is exactly right — this is the app's primary host, the one every other
-	// bundle's origin values are written to name.
-	rec, err := sess.instanceCreate(ctx, acct, app, app+"."+m.Domain, "", channel, "static", "", nil, nil, nil, firstMutationMessage(messages))
-	if err != nil {
-		return apiInstanceRecord{}, err
+	default:
+		// No environment: the app's apex serves its default config bundle,
+		// which is exactly right — this is the app's primary host, the one
+		// every other bundle's origin values are written to name.
+		rec, err = sess.instanceCreate(ctx, acct, app, app+"."+m.Domain, "", channel, "static", "", nil, nil, nil, firstMutationMessage(messages))
+		if err != nil {
+			return apiInstanceRecord{}, err
+		}
 	}
 	fmt.Fprintf(stdout, "%s %s (static, channel %s)\n",
 		colorFor(stdout).ok("minted"), rec.Host, rec.Channel)

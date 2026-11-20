@@ -25,6 +25,13 @@ package console
 // refused by the permit table's CHECK and matches no trigger branch. Tables
 // whose rows cannot be bound to one account (owners) refuse every write.
 //
+// One UPDATE needs no permit at all: a table's RevokeFree revoke. On a row
+// whose RevokeScope column is not 0, the RevokeFree column may rise from 0
+// to a positive value with every other column unchanged (cli_tokens: a
+// per-customer platform credential's revoked_at). A revoke only takes
+// authority away. It covers no DELETE: a permit-less DELETE of such a row
+// is refused like any other.
+//
 // Permits are only ever written by Store.withClaimSQL, on a connection it
 // holds exclusively, and only after the caller's check callback has accepted
 // the scope. Only local checks run before each write and commit; remote
@@ -161,6 +168,18 @@ type claimSQLTable struct {
 	// in an UPDATE of the retired incarnation's rows; "" means none.
 	PurgeMonotone string
 
+	// RevokeFree is the one column an UPDATE may raise from 0 to a positive
+	// value with no permit, every other column unchanged, on a row whose
+	// RevokeScope column is not 0. A revoke only takes authority away, and
+	// the rows it covers are revoked by a sweep that holds no app
+	// incarnation to bind a permit to (cli_tokens: a platform grant's
+	// revoke, which must end every per-customer credential, app-bound ones
+	// included, in the transaction that ends the grant's generation; and a
+	// platform credential's own revoke or rotate, which ends what it
+	// minted). Lowering it, or changing anything else, still needs a permit.
+	RevokeFree  string
+	RevokeScope string
+
 	// Labels lists columns whose names look like app references but are not
 	// one: a label the table's own rows carry, never a scope. The census skips
 	// them for this table only, and honours the field on a gated table only
@@ -222,7 +241,7 @@ var claimSQLTables = map[string]claimSQLTable{
 	// are refused outright; enabled access follows account membership.
 	"owners":                {App: "app", Refuse: "legacy per-app grants name no account"},
 	"audit":                 {Account: "account_id", App: "app"},
-	"cli_tokens":            {Account: "account_id", App: "app", FreeWhenNoApp: true}, // user tokens carry app ''
+	"cli_tokens":            {Account: "account_id", App: "app", FreeWhenNoApp: true, RevokeFree: "revoked_at", RevokeScope: "platform_account_id"}, // user tokens carry app ''; a per-customer platform credential is revoked with no permit
 	"door_keys":             {Account: "account_id", App: "app", PurgeMonotone: "revoked_at"},
 	"door_key_revisions":    {Account: "account_id", App: "app", PurgeMonotone: "revision"},
 	"app_policy_revisions":  {Account: "account_id", App: "app"}, // apppolicy_store.go; the purge never writes it (revisions only rise)
@@ -274,6 +293,9 @@ var claimSQLTables = map[string]claimSQLTable{
 	"claim_sql_receipts":  {NonApp: "private SQL effect receipts and fences"},
 	"email_challenges":    {NonApp: "emailed sign-in and step-up links and codes in flight, keyed by id hash; carries no app column"},
 	"pending_actions":     {NonApp: "replay-by-token actions, keyed by token hash; carries no app column and re-enters the ordinary handlers"},
+
+	"platform_grants":        {NonApp: "an account's platform grant and its generation, keyed by account; names no app"},
+	"platform_pending_mints": {NonApp: "customer account creates a platform has been promised, keyed by mint id and platform sqid; names no app"},
 
 	"domain_contacts":      {NonApp: "registrant contact details and handle, keyed by account; names no app"},
 	"domain_registrations": {NonApp: "domain ownership and renewal records, keyed by domain and account; names no app"},
@@ -549,6 +571,12 @@ func claimSQLCensus(db *sql.DB, tables map[string]claimSQLTable) (map[string]cla
 		if c := spec.PurgeMonotone; c != "" && (!cols[name][c] || c == spec.Account || c == spec.Sqid || c == spec.App || c == spec.AppID || spec.Via != nil) {
 			bad("table %q: PurgeMonotone column %q is missing or a scope column", name, c)
 		}
+		if c, sc := spec.RevokeFree, spec.RevokeScope; c != "" || sc != "" {
+			scopeCol := func(x string) bool { return x == spec.Account || x == spec.Sqid || x == spec.App || x == spec.AppID }
+			if c == "" || sc == "" || c == sc || !cols[name][c] || !cols[name][sc] || scopeCol(c) || scopeCol(sc) || spec.Via != nil || spec.Refuse != "" {
+				bad("table %q: RevokeFree %q and RevokeScope %q must both be present, distinct, not scope columns, on a direct unrefused table", name, c, sc)
+			}
+		}
 	}
 	if len(problems) > 0 {
 		return nil, fmt.Errorf("%w: %s", ErrClaimSQLCensus, strings.Join(problems, "; "))
@@ -649,7 +677,8 @@ const claimDenyMessage = "claim: app write not permitted"
 //	INSERT  an effect permit covers NEW
 //	UPDATE  effect permits cover OLD and NEW; or one terminal permit covers
 //	        OLD and NEW with the same app_id and only its columns change; or
-//	        one purge permit covers both and only PurgeMonotone rises
+//	        one purge permit covers both and only PurgeMonotone rises; or,
+//	        with no permit, a RevokeFree revoke of a RevokeScope row
 //	DELETE  an effect permit covers OLD, or a purge permit's retired rows do
 func claimTriggerSQL(name string, t claimSQLTable, hasApps bool) []string {
 	on := " ON " + claimQ(name) + " BEGIN SELECT RAISE(ABORT, '" + claimDenyMessage + "') WHERE "
@@ -679,6 +708,10 @@ func claimTriggerSQL(name string, t claimSQLTable, hasApps bool) []string {
 			rises := claimTrue("NEW." + claimQ(c) + " > OLD." + claimQ(c))
 			update = append(update, "("+both+" AND "+rises+" AND "+t.unchanged(c)+")")
 		}
+	}
+	if c := t.RevokeFree; c != "" {
+		revokes := claimTrue("OLD." + claimQ(t.RevokeScope) + " != 0 AND OLD." + claimQ(c) + " = 0 AND NEW." + claimQ(c) + " > 0")
+		update = append(update, "("+revokes+" AND "+t.unchanged(c)+")")
 	}
 	return []string{
 		mk("insert", "NOT "+t.effect("NEW")),

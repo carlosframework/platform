@@ -40,6 +40,11 @@ var errPlanExempt = errors.New("console: " + planCopyExempt)
 // errBillingExempt refuses a billing door for the exempt account.
 var errBillingExempt = billingRefusal{Key: "notice.exempt"}
 
+// errBillingPlatform refuses billing for a linked account (platform
+// accounts spec §8): its plan is its platform's, and it never gets a
+// payment customer (holdBilling).
+var errBillingPlatform = billingRefusal{Key: "notice.platform_generic"}
+
 // settlePlanExempt is the one place that clears what a plan left on the
 // exempt account before it was exempt. It runs once per console start,
 // from the first limits pass, and is done only when both steps succeeded;

@@ -2,6 +2,7 @@ package svcrole
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -33,10 +34,12 @@ func TestAdminPermitsEveryNonEmptySet(t *testing.T) {
 			t.Errorf("Allow(%v).Permits(Admin) = false; want true", s.Roles())
 		}
 	}
-	// Admin is the union of every role EXCEPT Run, so an Allow set never
-	// carries Run on Admin's account either.
-	if Allow(Publish).Permits(Run) {
-		t.Error("Allow(Publish).Permits(Run) = true; want false")
+	// Admin is the union of every role EXCEPT Run, Team and Platform, so an
+	// Allow set never carries them on Admin's account either.
+	for _, r := range []Role{Run, Team, Platform} {
+		if Allow(Publish).Permits(r) || Allow(Admin).Permits(r) {
+			t.Errorf("an Allow set permits %q; want false", r)
+		}
 	}
 }
 
@@ -302,5 +305,60 @@ func TestScopedIsAllowPlusTeam(t *testing.T) {
 	Scoped(in)
 	if in.Permits(Team) {
 		t.Error("Scoped edited its argument")
+	}
+}
+
+// The platform role (spec 2026-11-19-platform-accounts-design.md): in the
+// catalogue, outside Admin's union, refused by Allow, and admitted only by a
+// door registered through Exactly(Platform).
+func TestPlatformIsInTheCatalogueAndOutsideAdminsUnion(t *testing.T) {
+	got, ok := Parse("platform")
+	if !ok || got != Platform {
+		t.Fatalf(`Parse("platform") = %q, %v; want %q, true`, got, ok, Platform)
+	}
+	if !slices.Contains(All(), Platform) {
+		t.Errorf("All() = %v; want it to contain platform", All())
+	}
+	if all := All(); all[len(all)-1] != Admin {
+		t.Errorf("All() = %v; want admin last", all)
+	}
+	if Exactly(Platform).Permits(Admin) {
+		t.Error("Exactly(Platform).Permits(Admin) = true; want false")
+	}
+	if Allow(Publish).Permits(Platform) {
+		t.Error("Allow(Publish).Permits(Platform) = true; want false")
+	}
+}
+
+func TestAllowRefusesPlatform(t *testing.T) {
+	// Every Allow set carries Admin, so Allow(Platform) would hand Admin a
+	// platform door. Both the bare and the mixed form must panic, and name
+	// Exactly.
+	for _, roles := range [][]Role{{Platform}, {Publish, Platform}, {Platform, Operate}} {
+		func() {
+			defer func() {
+				got := recover()
+				if got == nil {
+					t.Errorf("Allow(%v) did not panic", roles)
+					return
+				}
+				if msg, _ := got.(string); !strings.Contains(msg, "Exactly(Platform)") {
+					t.Errorf("Allow(%v) panic = %v; want it to say to use Exactly(Platform)", roles, got)
+				}
+			}()
+			Allow(roles...)
+		}()
+	}
+}
+
+func TestExactlyPlatformAdmitsOnlyPlatform(t *testing.T) {
+	s := Exactly(Platform)
+	for _, r := range All() {
+		if got, want := s.Permits(r), r == Platform; got != want {
+			t.Errorf("Exactly(Platform).Permits(%q) = %v; want %v", r, got, want)
+		}
+	}
+	if got := s.Roles(); !reflect.DeepEqual(got, []Role{Platform}) {
+		t.Errorf("Exactly(Platform).Roles() = %v; want [platform]", got)
 	}
 }

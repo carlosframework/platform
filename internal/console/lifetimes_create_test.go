@@ -2323,15 +2323,25 @@ func TestDispatchFollowsTheUnit(t *testing.T) {
 
 // ---- the lock order -------------------------------------------------------------
 
-// lockChecker sees every app and hostname lock through lifetimeLockHook and
-// records an inversion (an app lock waited for under a hostname lock) or a
-// hostname lock waited for under another.
+// lockChecker sees every lock through lifetimeLockHook and records an
+// inversion: any lock waited for under a hostname lock, or a lock earlier in
+// hostLockRank waited for under a later one (an account lock under an app
+// lock, say).
 type lockChecker struct {
 	mu   sync.Mutex
 	held map[string][]string // goroutine -> held locks, in order
-	seq  []string            // every lock as it is held: "<goroutine> app|host <key>"
+	seq  []string            // every lock as it is held: "<goroutine> <kind> <key>"
 	errs []string
 }
+
+// hostLockRank is the documented order down to the hostname: platform
+// lifecycle, then account/plan (lockPlatformLifecycle, lockAccount), then
+// the app lock, then the hostname (lockApp, withHostname). Nothing may wait
+// for a lock of a lower rank while it holds one of a higher rank. (lockRank,
+// TestLockOrderLifecycleAccountBilling's, is the order down to billing.)
+var hostLockRank = map[string]int{"platform": 0, "account": 1, "app": 2, "host": 3}
+
+func lockKind(lock string) string { return strings.SplitN(lock, " ", 2)[0] }
 
 func ltGoroutine() string {
 	var buf [64]byte
@@ -2350,7 +2360,9 @@ func installLockChecker(t *testing.T) *lockChecker {
 		switch event {
 		case lockWaiting:
 			for _, h := range c.held[g] {
-				if strings.HasPrefix(h, "host ") {
+				hr, hok := hostLockRank[lockKind(h)]
+				wr, wok := hostLockRank[kind]
+				if strings.HasPrefix(h, "host ") || (hok && wok && hr > wr) {
 					c.errs = append(c.errs, fmt.Sprintf("%s waited for while %s is held", lock, h))
 				}
 			}
@@ -2372,7 +2384,8 @@ func installLockChecker(t *testing.T) *lockChecker {
 	return c
 }
 
-// order is the locks taken by the goroutine that took first, in order.
+// taken is every lock held whose "<kind> <key>" starts with prefix, in
+// the order they were taken.
 func (c *lockChecker) taken(prefix string) []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -2381,6 +2394,19 @@ func (c *lockChecker) taken(prefix string) []string {
 		f := strings.SplitN(s, " ", 2)
 		if strings.HasPrefix(f[1], prefix) {
 			out = append(out, f[1])
+		}
+	}
+	return out
+}
+
+// appAndHost is the app and hostname locks taken, in order. A capped door
+// takes the account lock (planLock) before the app lock, as hostLockRank
+// allows; check catches it taken out of order.
+func (c *lockChecker) appAndHost() []string {
+	var out []string
+	for _, l := range c.taken("") {
+		if k := lockKind(l); k == "app" || k == "host" {
+			out = append(out, l)
 		}
 	}
 	return out
@@ -2407,7 +2433,7 @@ func TestLockOrderIsRespected(t *testing.T) {
 			t.Fatalf("--from create = %d %v", code, out)
 		}
 		f.fx.srv.seedCopies.Wait()
-		if got := c.taken(""); len(got) < 2 || got[0] != "app bab/"+fromApp || got[1] != "host "+host {
+		if got := c.appAndHost(); len(got) < 2 || got[0] != "app bab/"+fromApp || got[1] != "host "+host {
 			t.Fatalf("the --from create took %v, want the app lock then the hostname", got)
 		}
 		code, out := beginImport(t, f, importHost, importSHA, 4096)
@@ -2426,7 +2452,7 @@ func testLockOrderOfTheDoors(t *testing.T) {
 	if code, body := l.create(t, ltOne); code != http.StatusCreated {
 		t.Fatalf("create = %d %s", code, body)
 	}
-	if got := c.taken(""); len(got) < 2 || got[0] != "app bab/shop" || got[1] != "host "+ltOne {
+	if got := c.appAndHost(); len(got) < 2 || got[0] != "app bab/shop" || got[1] != "host "+ltOne {
 		t.Fatalf("the create took %v, want the app lock then the hostname", got)
 	}
 	// A create under shop retiring web's orphan slot takes no lock of web.

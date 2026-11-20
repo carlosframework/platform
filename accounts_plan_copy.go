@@ -19,6 +19,8 @@ const (
 	cliPlanCopySourceOperator  = "set by %s: %s"
 	cliPlanCopySourceSponsored = "sponsored by %s: %s"
 	cliPlanCopySourceBilling   = "set by its subscription"
+	// Platform accounts slice 1 (plan "Copy table", pending copy review).
+	cliPlanCopySourcePlatform  = "set by its platform account: %s"
 	cliPlanCopyUnpublished     = "the boxes do not have this change yet. it is retried every minute"
 	cliPlanCopyLimitsHeading   = "limits"
 	cliPlanCopyLimitRunning    = "apps and instances"

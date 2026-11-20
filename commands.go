@@ -179,6 +179,7 @@ func buildCommandRoot() *clireg.Node {
 		linkCommand(),
 		linksCommand(),
 		servicesCommand(),
+		platformCommand(),
 		envCommand(),
 		secretsCommand(),
 		noHint(raw("release-keygen", box, runKeygen)),

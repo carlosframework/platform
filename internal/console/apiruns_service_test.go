@@ -144,7 +144,13 @@ func TestRunRoleMatrix(t *testing.T) {
 		if r == svcrole.Team {
 			scope = "alta"
 		}
-		tok, err := fx.st.NewServicePrincipalWithScopeContext(context.Background(), OpsAccountID, "role-"+string(r), app, r, rungs, nil, scope, "paul@keymail.dev", time.Now())
+		var tok string
+		var err error
+		if r == svcrole.Platform {
+			tok = platformRoleToken(t, fx.st, "role-platform") // never app-bound, never ops's
+		} else {
+			tok, err = fx.st.NewServicePrincipalWithScopeContext(context.Background(), OpsAccountID, "role-"+string(r), app, r, rungs, nil, scope, "paul@keymail.dev", time.Now())
+		}
 		if err != nil {
 			t.Fatalf("mint %s: %v", r, err)
 		}

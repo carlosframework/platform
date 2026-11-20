@@ -53,6 +53,17 @@ type AccountManifest struct {
 	// would materialize a membership the real session can never match.
 	Owner string `json:"owner,omitempty"`
 
+	// Platform is the sqid of the platform account that created this customer
+	// account; PlatformRef is the platform's own reference for the customer;
+	// PlatformMint is the console's pending-mint id (32 lowercase hex) the
+	// account was minted under, which is what makes MintLinkedAccount
+	// idempotent. All three are written once, in the create-only mint, and
+	// are ADDITIVE and omitempty: an unlinked manifest marshals byte for byte
+	// as it did before they existed, and an old body parses with no link.
+	Platform     string `json:"platform,omitempty"`
+	PlatformRef  string `json:"platform_ref,omitempty"`
+	PlatformMint string `json:"platform_mint,omitempty"`
+
 	// DeletedAt marks a retired account. The manifest is TOMBSTONED rather than
 	// removed, and the difference is the whole point: deleting the object would
 	// free the id for reuse (NextAccountID takes one past the highest id any
@@ -139,9 +150,32 @@ const mintAttempts = 5
 // answer, a restart changes nothing, and once a later id is minted the
 // skipped one sits below the highest claim, where nothing allocates.
 func NextAccountID(ctx context.Context, s release.Store) (int64, error) {
+	manifests, err := scanManifests(ctx, s)
+	if err != nil {
+		return 0, err
+	}
+	return nextID(manifests), nil
+}
+
+// nextID is NextAccountID's answer over an already-scanned bucket.
+func nextID(manifests []AccountManifest) int64 {
+	max := int64(ReservedAccountID)
+	for _, m := range manifests {
+		if m.ID > max {
+			max = m.ID
+		}
+	}
+	return skipReservedIDs(max + 1)
+}
+
+// scanManifests reads every account manifest body in the bucket, tombstones
+// included. An unparseable body is left out (it claims no id we can honour);
+// an unreadable one fails the scan, because an id we cannot see is an id we
+// must not reuse.
+func scanManifests(ctx context.Context, s release.Store) ([]AccountManifest, error) {
 	keys, err := s.List(ctx, "accounts/")
 	if err != nil {
-		return 0, fmt.Errorf("domains: list accounts: %w", err)
+		return nil, fmt.Errorf("domains: list accounts: %w", err)
 	}
 	var manifests []string
 	for _, key := range keys {
@@ -154,7 +188,7 @@ func NextAccountID(ctx context.Context, s release.Store) (int64, error) {
 	// another they took about 25 ms each, so a deployment with a hundred
 	// accounts made every new person's first sign-in wait nearly three
 	// seconds (2026-11-07).
-	ids := make([]int64, len(manifests))
+	bodies := make([]*AccountManifest, len(manifests))
 	errs := make([]error, len(manifests))
 	sem := make(chan struct{}, nextIDReaders)
 	var wg sync.WaitGroup
@@ -176,23 +210,23 @@ func NextAccountID(ctx context.Context, s release.Store) (int64, error) {
 			if err := json.Unmarshal(body, &m); err != nil {
 				return // unparseable: claims no id we can honour
 			}
-			ids[i] = m.ID
+			bodies[i] = &m
 		}()
 	}
 	wg.Wait()
-	max := int64(ReservedAccountID)
+	out := make([]AccountManifest, 0, len(manifests))
 	for i := range manifests {
 		if errs[i] != nil {
-			return 0, errs[i]
+			return nil, errs[i]
 		}
-		if ids[i] > max {
-			max = ids[i]
+		if bodies[i] != nil {
+			out = append(out, *bodies[i])
 		}
 	}
-	return skipReservedIDs(max + 1), nil
+	return out, nil
 }
 
-// nextIDReaders is how many account manifests NextAccountID reads at once.
+// nextIDReaders is how many account manifests scanManifests reads at once.
 const nextIDReaders = 16
 
 // MintAccount allocates the next free account id and publishes its manifest,
@@ -221,31 +255,155 @@ func MintAccount(ctx context.Context, s release.Store, name, owner string, creat
 	if owner != "" && !ValidAddress(owner) {
 		return 0, "", fmt.Errorf("domains: %q is not a keymail address — expected <user>@<host>, e.g. paul@keymail.dev", owner)
 	}
+	id, sqid, _, err := mint(ctx, s, AccountManifest{Name: name, Owner: owner}, created, nil, nil)
+	return id, sqid, err
+}
+
+// ErrBadPlatformLink refuses a link MintLinkedAccount could never honour: a
+// platform that is not an account sqid, the ops account as a platform, or a
+// mint id that is not 32 lowercase hex.
+var ErrBadPlatformLink = errors.New("domains: bad platform link")
+
+// MintLinkedAccount mints a customer account linked to the platform account
+// platformSqid: MintAccount's create-only write, with no owner and the link
+// (Platform, PlatformRef, PlatformMint) in the same object, so the account
+// never exists without it.
+//
+// It is IDEMPOTENT on mintID. The scan that picks the next id already reads
+// every manifest body, and if a live one carries this platform and this mint
+// id it is returned with existing == true and nothing is written. A retry
+// after a failed or ambiguous Put, or after a failure further on in the
+// caller, therefore finds the account its first attempt made instead of
+// minting a second. A tombstoned manifest is not a match: that account is
+// gone, and the caller is asking for a live one.
+//
+// The link is checked before the first listing, so a refused mint writes
+// nothing. The ref is the console's to validate, not this function's.
+func MintLinkedAccount(ctx context.Context, s release.Store, name, platformSqid, ref, mintID string, created time.Time) (id int64, sqid string, existing bool, err error) {
+	return MintLinkedAccountIfFree(ctx, s, name, platformSqid, ref, mintID, created, nil)
+}
+
+// MintLinkedAccountIfFree is MintLinkedAccount that asks free about the id
+// it is about to write, before every create-only write. A non-nil error
+// from free is returned as it is and nothing is written. The console uses it
+// to refuse an id its own database already holds for an account the bucket
+// has no manifest for: writing there would put a second identity on that
+// id. A manifest found by its mint id is returned without asking, since
+// nothing is written for it. A nil free asks nothing.
+func MintLinkedAccountIfFree(ctx context.Context, s release.Store, name, platformSqid, ref, mintID string, created time.Time,
+	free func(id int64) error) (id int64, sqid string, existing bool, err error) {
+	if !ValidPlatformLink(platformSqid, mintID) {
+		return 0, "", false, fmt.Errorf("%w: platform %q, mint id %q", ErrBadPlatformLink, platformSqid, mintID)
+	}
+	template := AccountManifest{Name: name, Platform: platformSqid, PlatformRef: ref, PlatformMint: mintID}
+	return mint(ctx, s, template, created, func(m AccountManifest) bool {
+		return !m.Deleted() && m.Platform == platformSqid && m.PlatformMint == mintID
+	}, free)
+}
+
+// ValidPlatformLink is the one check on a customer account's link, shared by
+// MintLinkedAccount (before it writes) and console materialization (before it
+// adopts a manifest's link at birth): the platform is an account sqid and not
+// the ops account's, and the mint id is 32 lowercase hex. Whether the platform
+// is the linked account itself is the caller's to ask: only it knows the sqid.
+func ValidPlatformLink(platformSqid, mintID string) bool {
+	return ValidSqid(platformSqid) && platformSqid != Sqid(ReservedAccountID) && validMintID(mintID)
+}
+
+// validMintID reports whether id is 32 lowercase hex digits, the shape the
+// console's pending-mint ids take (16 random bytes, hex encoded).
+func validMintID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// mint is the create-only allocation loop MintAccount and MintLinkedAccount
+// share. Each attempt scans the bucket once; a manifest match accepts is
+// returned as it stands with existing == true, otherwise template is written
+// create-only at the next free id with its ID, Sqid and CreatedAt filled in.
+// A nil match never matches. free, when not nil, is asked about each id
+// before its write; its error ends the mint with nothing written.
+func mint(ctx context.Context, s release.Store, template AccountManifest, created time.Time, match func(AccountManifest) bool,
+	free func(id int64) error) (int64, string, bool, error) {
 	for attempt := 0; attempt < mintAttempts; attempt++ {
-		id, err := NextAccountID(ctx, s)
+		manifests, err := scanManifests(ctx, s)
 		if err != nil {
-			return 0, "", err
+			return 0, "", false, err
+		}
+		if match != nil {
+			for _, m := range manifests {
+				if match(m) {
+					return m.ID, m.Sqid, true, nil
+				}
+			}
+		}
+		id := nextID(manifests)
+		if free != nil {
+			if err := free(id); err != nil {
+				return 0, "", false, err
+			}
 		}
 		sqid := Sqid(id)
-		body, err := json.Marshal(AccountManifest{
-			ID: id, Sqid: sqid, Name: name, CreatedAt: created.UTC(), Owner: owner,
-		})
+		m := template
+		m.ID, m.Sqid, m.CreatedAt = id, sqid, created.UTC()
+		body, err := json.Marshal(m)
 		if err != nil {
-			return 0, "", err
+			return 0, "", false, err
 		}
 		_, err = s.Put(ctx, AccountManifestKey(sqid), body, "")
 		if err == nil {
-			return id, sqid, nil
+			return id, sqid, false, nil
 		}
 		if !errors.Is(err, release.ErrCASConflict) {
-			return 0, "", fmt.Errorf("domains: write account manifest: %w", err)
+			return 0, "", false, fmt.Errorf("domains: write account manifest: %w", err)
 		}
 		// Somebody else took this id between our listing and our write. Re-list
 		// and try the next one.
 	}
-	return 0, "", fmt.Errorf("domains: could not mint an account id in %d attempts — "+
+	return 0, "", false, fmt.Errorf("domains: could not mint an account id in %d attempts — "+
 		"another minter keeps taking the next free id, or the deployment bucket is rejecting "+
 		"create-only writes", mintAttempts)
+}
+
+// RenameAccountManifest sets the name in an account's manifest and keeps
+// every other field. CAS overwrite with one retry, the same shape as
+// TombstoneAccount. A missing manifest is an error wrapping os.ErrNotExist.
+func RenameAccountManifest(ctx context.Context, s release.Store, sqid, name string) error {
+	key := AccountManifestKey(sqid)
+	rename := func() error {
+		body, etag, err := s.Get(ctx, key)
+		if err != nil {
+			return fmt.Errorf("domains: read %s: %w", key, err)
+		}
+		var m AccountManifest
+		if err := json.Unmarshal(body, &m); err != nil {
+			return fmt.Errorf("domains: parse %s: %w", key, err)
+		}
+		if m.Name == name {
+			return nil // nothing to change, so nothing to write
+		}
+		m.Name = name
+		out, err := json.Marshal(m)
+		if err != nil {
+			return err
+		}
+		_, err = s.Put(ctx, key, out, etag)
+		return err
+	}
+	if err := rename(); errors.Is(err, release.ErrCASConflict) {
+		return rename() // one retry on a lost race; a second loss surfaces
+	} else if err != nil {
+		return err
+	}
+	return nil
 }
 
 // TombstoneAccount retires an account in the bucket — the control plane, and

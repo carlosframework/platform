@@ -218,7 +218,9 @@ func noticeDue(st capState, now time.Time, stage string, lastOff time.Time) bool
 
 // notifyPlanOwners sends one email per owner listing every cap that is
 // due. Marks are set, and notice recorded, only when at least one owner's
-// delivery was accepted; otherwise the next pass tries again.
+// delivery was accepted; otherwise the next pass tries again. A linked
+// account's owners are its platform's (planNoticeRecipients), so their
+// notice counts for afterGraceDue as an owner's does.
 func (s *Server) notifyPlanOwners(ctx context.Context, acct *Account, states []capState, now time.Time) error {
 	stage := s.planStage(ctx, acct, now)
 	lastOff := s.lapseLastOff(acct)
@@ -235,22 +237,24 @@ func (s *Server) notifyPlanOwners(ctx context.Context, acct *Account, states []c
 	if len(due) == 0 || (s.consoleMail == nil && s.sendFederated == nil) {
 		return nil
 	}
-	members, err := s.store.Members(acct.ID)
-	if err != nil {
+	owners, platform, err := s.planNoticeRecipients(ctx, acct)
+	if err != nil || len(owners) == 0 {
 		return err
 	}
-	subject, body := s.planNoticeEmail(acct, due, stage)
+	var subject, body string
+	if platform != nil {
+		subject, body = s.platformPlanNoticeEmail(acct, platform, due, stage)
+	} else {
+		subject, body = s.planNoticeEmail(acct, due, stage)
+	}
 	delivered := false
-	for _, m := range members {
-		if m.Role != RoleOwner {
-			continue
-		}
+	for _, to := range owners {
 		dctx, cancel := context.WithTimeout(ctx, planNoticeDeliveryTimeout)
-		_, err := s.deliver(dctx, m.Name, subject, body, planNoticeDeliveryTimeout*4/5)
+		_, err := s.deliver(dctx, to, subject, body, planNoticeDeliveryTimeout*4/5)
 		cancel()
 		if err != nil {
-			log.Printf("console: plan grace %s: notice to %s: %v", acct.Sqid, m.Name, err)
-			jobFailed(ctx, fmt.Errorf("plan grace %s: notice to %s: %w", acct.Sqid, m.Name, err))
+			log.Printf("console: plan grace %s: notice to %s: %v", acct.Sqid, to, err)
+			jobFailed(ctx, fmt.Errorf("plan grace %s: notice to %s: %w", acct.Sqid, to, err))
 			continue
 		}
 		delivered = true
@@ -382,7 +386,7 @@ func (s *Server) planBanner(ctx context.Context, acct *Account, role string, now
 	for _, n := range planNoticesOf(states, now, s.planStage(ctx, acct, now)) {
 		lines = append(lines, planNoticeText(n, "banner"))
 	}
-	if role != RoleOwner || len(lines) == 0 {
+	if role != RoleOwner || len(lines) == 0 || !s.ownerNoticeCounts(ctx, acct) {
 		return lines, nil
 	}
 	return lines, shownStates(states, now)
@@ -444,7 +448,7 @@ func (s *Server) writePlanWarnings(w http.ResponseWriter, r *http.Request, p Pri
 		w.Header().Add(planWarningHeader, planNoticeText(n, "cli"))
 	}
 	seen := shownStates(states, now)
-	if len(seen) == 0 || p.Kind != PrincipalUser || !s.isOwner(acct, p.Address) {
+	if len(seen) == 0 || p.Kind != PrincipalUser || !s.isOwner(acct, p.Address) || !s.ownerNoticeCounts(r.Context(), acct) {
 		return
 	}
 	if err := s.store.RecordCapNotice(r.Context(), acct.ID, seen, now); err != nil {

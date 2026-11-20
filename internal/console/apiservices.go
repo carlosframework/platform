@@ -267,19 +267,24 @@ func (s *Server) handleAPIServiceCreate(w http.ResponseWriter, r *http.Request) 
 					"and an account-wide one would reach every app in the account")
 			return
 		}
-		var ue *UnknownRungError
+		if msg, ok := rungMintRefusal(err); ok {
+			jsonError(w, http.StatusBadRequest, msg)
+			return
+		}
 		switch {
+		case errors.Is(err, ErrAppScopedPlatform):
+			jsonError(w, http.StatusBadRequest, platformCopy["svc.platform_app"])
+			return
+		case errors.Is(err, ErrNotPlatform):
+			// The grant is the operator's, so the account's state, not the
+			// request, is what stands in the way.
+			jsonError(w, http.StatusConflict, platformCopy["svc.not_platform"])
+			return
 		case errors.Is(err, ErrAccountScopedDeploy):
 			jsonError(w, http.StatusBadRequest, "a deploy credential must name one app (--app)")
 			return
 		case errors.Is(err, ErrDeployNeedsRungs):
 			jsonError(w, http.StatusBadRequest, "a deploy credential must name its rungs (--rungs): canary, edge or beta")
-			return
-		case errors.Is(err, ErrStableNotDelegable):
-			jsonError(w, http.StatusBadRequest, "stable cannot be delegated: moving it needs a passkey in the console")
-			return
-		case errors.As(err, &ue):
-			jsonError(w, http.StatusBadRequest, fmt.Sprintf("unknown rung %q: one of canary, edge, beta", ue.Rung))
 			return
 		case errors.Is(err, ErrRungsNeedDeploy):
 			jsonError(w, http.StatusBadRequest, "only a deploy credential takes rungs")
@@ -366,6 +371,21 @@ func teamMintFlagHint(err error) string {
 		return " (--scope)"
 	}
 	return ""
+}
+
+// rungMintRefusal is the words for a deploy credential's rung refusals,
+// shared by the services door and the platform's per-customer credential
+// door (apiplatformcredentials.go), so one rule reads the same at both
+// mint doors. ok is false for an error that is not one of them.
+func rungMintRefusal(err error) (msg string, ok bool) {
+	var ue *UnknownRungError
+	switch {
+	case errors.Is(err, ErrStableNotDelegable):
+		return "stable cannot be delegated: moving it needs a passkey in the console", true
+	case errors.As(err, &ue):
+		return fmt.Sprintf("unknown rung %q: one of canary, edge, beta", ue.Rung), true
+	}
+	return "", false
 }
 
 // runMintRefusal is the words for a run credential's mint refusals, shared

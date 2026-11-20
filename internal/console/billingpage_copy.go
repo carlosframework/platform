@@ -173,4 +173,9 @@ var billingCopy = map[string]string{
 	"usage.label.pdf":       "PDFs",
 	"usage.label.media":     "Media minutes", // the media conversion copy deck, approved 2026-11-17
 	"usage.label.bandwidth": "Bandwidth",
+
+	// Platform accounts slice 1 (plan "Copy table", pending copy review): a
+	// linked account's plan is its platform's, so it has nothing to buy.
+	"notice.platform":         "Your plan is managed by %s.",
+	"notice.platform_generic": "This account’s plan is managed by the platform account that runs it.",
 }

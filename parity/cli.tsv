@@ -13,6 +13,7 @@ accounts create	customer	-	-	-	-	-
 accounts list	customer	-	-	-	-	-
 accounts migrate	operator	-	-	-	-	-
 accounts plan	operator	-	-	-	-	-
+accounts platform	operator	-	-	-	-	-
 accounts subdomain inventory	operator	-	-	-	-	-
 accounts subdomain remove	operator	-	-	-	-	-
 accounts subdomain set	operator	-	-	-	-	-
@@ -189,6 +190,11 @@ pipeline init	customer	-	-	-	-	-
 pipeline remove	customer	-	-	-	-	-
 pipeline set	customer	-	-	-	-	-
 pipeline show	customer	-	-	-	-	-
+platform credentials mint	customer	-	-	-	-	-
+platform customers create	customer	-	-	-	-	-
+platform customers list	customer	-	-	-	-	-
+platform customers show	customer	-	-	-	-	-
+platform customers update	customer	-	-	-	-	-
 promote	customer	-	-	-	-	-
 proof get	box-local	-	-	-	-	-
 proof history	box-local	-	-	-	-	-

@@ -610,7 +610,17 @@ var routeDecls = []routeDecl{
 	// while the handler refuses is a registration that lies. As at the mint
 	// door, the ANSWER a credential gets here moves from 401 to 403.
 	{Pattern: "PUT /api/cli/apps/{account}/{app}/instances-manifest", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInstanceEnable},
-	{Pattern: "GET /api/cli/apps/{account}/{app}/instances", Kind: kindCLIScoped, Allow: svcrole.Allow(svcrole.Instance, svcrole.Deploy), Target: scopeList, Handler: (*Server).handleAPIInstanceList},
+	// Publish reads the records of an app it already deploys and manages
+	// hostnames for: `carlos deploy` lists them before anything else
+	// (platform accounts spec §6.3).
+	{Pattern: "GET /api/cli/apps/{account}/{app}/instances", Kind: kindCLIScoped, Allow: svcrole.Allow(svcrole.Instance, svcrole.Deploy, svcrole.Publish), Target: scopeList, Handler: (*Server).handleAPIInstanceList},
+	// A static app's first host for a Publish credential (apiplatformhost.go,
+	// platform accounts spec §6.3): the host `carlos deploy --kind static`
+	// mints for a person through the manifest door above, which stays shut
+	// to every role. Narrow: the caller names a channel and a message, and
+	// the door writes nothing itself; the create handler below does every
+	// write, after its own refusals.
+	{Pattern: "POST /api/cli/apps/{account}/{app}/platform-host", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Publish), Handler: (*Server).handleAPIPlatformHost},
 	// The armed-regions answer for consumer pickers (issue #346) — the
 	// same gate and role as the list beside it; see handleAPIRegions.
 	{Pattern: "GET /api/cli/apps/{account}/{app}/regions", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Instance, svcrole.Deploy), Handler: (*Server).handleAPIRegions},
@@ -760,7 +770,8 @@ var routeDecls = []routeDecl{
 	// door's whole gate once, then the read inside the same request.
 	{Pattern: "POST /api/cli/apps/{account}/{app}/db/{host}/reads", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDBRead},
 	// The zero Set, deliberately: a credential may never mint a credential,
-	// including itself. This is the escalation cut (spec §3). It takes no
+	// including itself (the one exception and its limits: AGENTS.md, "Rules
+	// this repo has paid for"). This is the escalation cut (spec §3). It takes no
 	// authority away — handleAPIInstanceToken gates on apiAccountApp, which
 	// has never been able to see a non-person at all — it moves the refusal
 	// out to the wrapper, where it is structural, and changes the ANSWER a
@@ -932,7 +943,9 @@ var routeDecls = []routeDecl{
 	// The service-credential API (apiservices.go, issue #220) — the
 	// principal that is not an address. Every door here takes the ZERO role
 	// set: a credential may never mint, rotate or revoke a credential,
-	// including itself, which is what keeps a publish credential from
+	// including itself (the one exception, the platform door's per-customer
+	// mint, and its limits: AGENTS.md, "Rules this repo has paid for"),
+	// which is what keeps a publish credential from
 	// quietly becoming an admin one. Owner-gated inside, because minting is
 	// an authority grant that outlives its minter.
 	//
@@ -944,6 +957,29 @@ var routeDecls = []routeDecl{
 	{Pattern: "GET /api/cli/services/{account}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIServiceList},
 	{Pattern: "POST /api/cli/services/{account}/{name}/rotate", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIServiceRotate},
 	{Pattern: "POST /api/cli/services/{account}/{name}/revoke", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIServiceRevoke},
+	// The platform doors (apiplatformcustomers.go, platform accounts spec
+	// §6.1): a platform account creates, lists, shows and updates its
+	// customer accounts. Exactly(Platform): the platform credential is the only
+	// service credential that reaches them, and Admin is out on purpose (an
+	// administrator of an account is not its platform). A person reaches
+	// them too, and platformGate admits an owner only. The segment is
+	// {account}, not the spec's {platform}, so apiPrincipalAccount binds it
+	// unchanged (decision D1).
+	{Pattern: "POST /api/cli/platform/{account}/customers", Kind: kindCLI, Allow: svcrole.Exactly(svcrole.Platform), Handler: (*Server).handlePlatformCustomerCreate},
+	{Pattern: "GET /api/cli/platform/{account}/customers", Kind: kindCLI, Allow: svcrole.Exactly(svcrole.Platform), Handler: (*Server).handlePlatformCustomerList},
+	{Pattern: "GET /api/cli/platform/{account}/customers/{customer}", Kind: kindCLI, Allow: svcrole.Exactly(svcrole.Platform), Handler: (*Server).handlePlatformCustomerShow},
+	{Pattern: "PATCH /api/cli/platform/{account}/customers/{customer}", Kind: kindCLI, Allow: svcrole.Exactly(svcrole.Platform), Handler: (*Server).handlePlatformCustomerUpdate},
+	// A per-customer credential (apiplatformcredentials.go, platform
+	// accounts spec §6.2): a credential mint reached by a credential, the
+	// one exception to "a credential may never mint a credential" (AGENTS.md,
+	// "Rules this repo has paid for"). What it mints is bounded, though not
+	// narrower than its minter: it can create apps and deploy in that
+	// account, which the platform role cannot. Its bounds: one
+	// customer account linked to this platform; Publish on it, or Deploy on
+	// one of its apps; at most 24 hours; refused on every request once the
+	// link or the grant generation ends; and its roles reach no mint door,
+	// this one included (TestCustomerCredentialNeverReachesPersonOrMintDoors).
+	{Pattern: "POST /api/cli/platform/{account}/customers/{customer}/credentials", Kind: kindCLI, Allow: svcrole.Exactly(svcrole.Platform), Handler: (*Server).handlePlatformCredentialMint},
 	// Placement lives under the apps family, not fleets: its subject is an
 	// APP, and a target fleet name is only ever the request body's data.
 	{Pattern: "POST /api/cli/apps/{account}/{app}/place", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIPlace},
@@ -1001,6 +1037,13 @@ var routeDecls = []routeDecl{
 	{Pattern: "POST /api/cli/accounts/{account}/store/approve", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIStoreApprove},
 	{Pattern: "GET /api/cli/accounts/{account}/plan", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIAccountPlanGet},
 	{Pattern: "POST /api/cli/accounts/{account}/plan", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIAccountPlanSet},
+	// The platform grant (apiplatformgrant.go, platform accounts spec §5.1):
+	// a fleet operator, as a person, shows, grants and revokes an account's
+	// platform status. Closed to every service credential, the platform
+	// credential and Admin included; the handler admits operators only.
+	{Pattern: "GET /api/cli/accounts/{account}/platform", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIPlatformGrantGet},
+	{Pattern: "PUT /api/cli/accounts/{account}/platform", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIPlatformGrantPut},
+	{Pattern: "POST /api/cli/accounts/{account}/platform/revoke", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIPlatformGrantRevoke},
 	// Account subdomains (apisubdomain.go, spec §4.3): a platform operator,
 	// as a person, sets, shows and removes an account's subdomain, and
 	// lists the hosts under labels no account holds. Closed to every

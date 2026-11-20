@@ -159,7 +159,10 @@ func (s *Server) haCreateChoice(p Principal, acct *Account, app, raw, place stri
 // beginCopiesMutation, which holds the app lock and pins the incarnation,
 // so it is the row of the app this request resolved: a trashed-and-recreated
 // name reads its own row, and a plain app reborn under an HA app's name
-// inherits nothing.
+// inherits nothing. The platform-host door reads it with no lock; there the
+// row may belong to a newer incarnation than the door admitted, and
+// admitDefaultManifest refuses the create that would use it (the window is
+// accepted, not locked: Astra r1 on Task 12).
 //
 // A legacy app (no ha_pool on its row: every app before G6, the canaries
 // included) is untouched on create and update: nil, before anything else.

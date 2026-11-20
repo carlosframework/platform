@@ -53,12 +53,26 @@ func (l *keyedLocks) lock(key string) func() {
 	}
 }
 
-// lockAccount serialises counting temporary apps against creating or
-// restoring one, which is what makes the cap exact (spec §3, §6).
+// lockAccount is the per-account lock: a count and the write it bounds run
+// under it, so a cap is exact. It began with the temporary-app cap
+// (/new-temporary and restoreApp, spec §3, §6); planLock's capped doors,
+// store and mail doors and a platform's customer rename take it too.
 //
-// LOCK ORDER: account before app, never the other way round. Only
-// /new-temporary and restoreApp take this lock.
-func (s *Server) lockAccount(sqid string) func() { return s.acctLocks.lock(sqid) }
+// LOCK ORDER: account before app, never the other way round. It sits
+// between the platform lifecycle lock and the billing hold
+// (lockPlatformLifecycle).
+//
+// It emits lockEvent("account", sqid, ...) like lockApp, so a test can
+// watch the order (platform accounts plan, Task 9).
+func (s *Server) lockAccount(sqid string) func() {
+	lockEvent("account", sqid, lockWaiting)
+	unlock := s.acctLocks.lock(sqid)
+	lockEvent("account", sqid, lockHeld)
+	return func() {
+		lockEvent("account", sqid, lockReleased)
+		unlock()
+	}
+}
 
 // lockApp is the per-app mutex every lifecycle transition takes: keep, ttl,
 // restore, trash, the purge door and each step of the expiry pass (spec §5).
@@ -72,6 +86,32 @@ func (s *Server) lockApp(sqid, app string) func() {
 	lockEvent("app", key, lockHeld)
 	return func() {
 		lockEvent("app", key, lockReleased)
+		unlock()
+	}
+}
+
+// lockPlatformLifecycle is the platform lifecycle lock (platform accounts,
+// Astra r1-3, r2-1), keyed by the platform account's sqid. Customer
+// creation takes it from its re-read of the platform to its 201, finishing
+// a platform's pending mints runs under it, and account deletion
+// (handleDeleteAccount) takes it for the account being deleted, so no
+// customer, pending or live, can appear between a deletion's last check and
+// its tombstone. Nothing else takes it, and it is not re-entrant.
+//
+// LOCK ORDER (Astra r2-1): platform lifecycle, then account/plan
+// (lockAccount, planLock), then the billing hold (holdBilling). Never take
+// a lock earlier in this list while holding a later one. Deletion takes
+// lifecycle, then billing (retireForDeletion), and no account/plan lock:
+// deleteAccountNow and its callees take none. A domain purchase
+// (startDomainPurchase) takes account/plan, then billing, and never
+// lifecycle. Customer creation takes lifecycle only.
+// TestLockOrderLifecycleAccountBilling watches it.
+func (s *Server) lockPlatformLifecycle(sqid string) func() {
+	lockEvent("platform", sqid, lockWaiting)
+	unlock := s.platformLocks.lock(sqid)
+	lockEvent("platform", sqid, lockHeld)
+	return func() {
+		lockEvent("platform", sqid, lockReleased)
 		unlock()
 	}
 }

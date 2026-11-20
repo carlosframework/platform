@@ -668,6 +668,9 @@ func (cx *claimCase) offlineMove(t *testing.T, state string) {
 // claimSecondSqid is the second account the account-move door moves into.
 var claimSecondSqid = domains.Sqid(2)
 
+// claimCustomerSqid is the census customer claimPlatformCustomer stages.
+var claimCustomerSqid = domains.Sqid(40)
+
 func (cx *claimCase) secondAccount(t *testing.T) {
 	t.Helper()
 	if err := cx.st.CreateAccount(2, claimSecondSqid, "second", claimFxOwner, time.Now()); err != nil {
@@ -915,6 +918,7 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/status/layout":                       claimRead("operator layout view"),
 	"route GET /api/cli/store/approvals":                     claimRead("operator entitlement queue"),
 	"route GET /api/cli/accounts/{account}/plan":             claimRead("operator view of an account's plan and limits"),
+	"route GET /api/cli/accounts/{account}/platform":         claimRead("operator view of an account's platform grant and customer count; names no app"),
 	"route GET /api/cli/billing/problems":                    claimRead("operator view of billing problems; names no app"),
 	"route GET /api/cli/billing/revenue":                     claimRead("operator view of billing revenue; names no app"),
 	"route GET /api/cli/billing/payments":                    claimRead("operator view of billing payments; names no app"),
@@ -989,6 +993,11 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /static/{hash}/{file...}":    claimRead("public design-system file from the binary; reads nothing"),
 	"route GET /upgrade":                    claimRead("the pricing page's upgrade entry (plans 6b): redirects to the billing page of the account the caller owns, or the front door; writes nothing"),
 	"route GET /{$}":                        claimRead("the front door: redirects or renders sign-in"),
+
+	// The platform doors' reads (apiplatformcustomers.go): a platform's
+	// customer accounts, their plans and usage; names no app.
+	"route GET /api/cli/platform/{account}/customers":            claimRead("a platform's view of its customer accounts with their plans and usage; names no app"),
+	"route GET /api/cli/platform/{account}/customers/{customer}": claimRead("a platform's view of one customer account with its plan and usage; names no app"),
 
 	// The page and the plain-text key both make the webhook signing key on
 	// first use (a keys row, as the first webhook send would): deployment
@@ -1545,6 +1554,10 @@ var claimFixtures = map[string]claimFixture{
 	"route POST /api/cli/accounts/{account}/store/apply":                claimNonApp("applies for the account's storage entitlement"),
 	"route POST /api/cli/accounts/{account}/store/approve":              claimNonApp("operator approves an account's storage entitlement"),
 	"route POST /api/cli/accounts/{account}/plan":                       claimNonApp("operator sets an account's plan, packs and sponsored limits; names no app"),
+	"route PUT /api/cli/accounts/{account}/platform":                    claimNonApp("operator grants or changes an account's platform grant, writing the grant row; names no app"),
+	"route POST /api/cli/accounts/{account}/platform/revoke":            claimNonApp("operator revokes an account's platform grant, ending its generation and its platform credentials; names no app"),
+	"route POST /api/cli/platform/{account}/customers":                  claimNonApp("a platform creates a customer account: its pending mint, its manifest, and its account and plan rows; names no app"),
+	"route PATCH /api/cli/platform/{account}/customers/{customer}":      claimNonApp("a platform renames a customer account or changes its plan: its manifest, its account row and its plan row; names no app"),
 	"route POST /api/cli/billing/house":                                 claimNonApp("operator marks or clears an account's house flag, the account whose checkout carries the house coupon, writing the flag row; names no app"),
 	"route POST /api/cli/billing/problems/{id}/close":                   claimNonApp("operator closes a billing problem with a note after a fresh provider read; names no app"),
 	"route POST /api/cli/accounts/{account}/store/decline":              claimNonApp("operator declines an account's storage entitlement"),
@@ -1640,6 +1653,16 @@ var claimFixtures = map[string]claimFixture{
 	"route POST /api/cli/services/{account}": {door: &claimDoor{
 		apps: claimRefs("bab/titogo"),
 		do:   claimAPI(http.MethodPost, "/api/cli/services/bab", `{"name":"svc-cli","role":"publish","app":"titogo"}`),
+	}},
+	// A platform's per-customer credential (apiplatformcredentials.go): a
+	// Deploy credential names the customer's app, and its row is written
+	// under that app's permit. bab is linked to the granted second account
+	// as its customer; the owner of both mints it.
+	"route POST /api/cli/platform/{account}/customers/{customer}/credentials": {door: &claimDoor{
+		apps:  claimRefs("bab/titogo"),
+		setup: claimPlatformCustomerBab,
+		do: claimAPI(http.MethodPost, "/api/cli/platform/"+claimSecondSqid+"/customers/bab/credentials",
+			`{"role":"deploy","app":"titogo","rungs":["edge"]}`),
 	}},
 	"route POST /api/cli/services/{account}/{name}/revoke": {door: &claimDoor{
 		apps:  claimRefs("bab/titogo"),
@@ -1780,6 +1803,17 @@ var claimFixtures = map[string]claimFixture{
 		apps:  claimRefs("bab/titogo"),
 		setup: func(t *testing.T, cx *claimCase) { cx.instanceWorld(t) },
 		do:    claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances", `{"host":"acme.go.tito.io","region":"ie"}`),
+	}},
+	// The platform-host door (apiplatformhost.go) is the create door with a
+	// body it builds itself: titogo has no instances manifest here, so the
+	// create runs on the door's in-memory default and claims titogo's
+	// static platform host under the create's own admission. The body names
+	// no region, so the record is the home region's: the console is given
+	// one, as a claim console in production has.
+	"route POST /api/cli/apps/{account}/{app}/platform-host": {door: &claimDoor{
+		apps: claimRefs("bab/titogo"),
+		do:   claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/platform-host", `{"channel":"site"}`),
+		opts: []func(*Config){func(c *Config) { c.HomeRegion = "ie" }},
 	}},
 	"route POST /api/cli/apps/{account}/{app}/instances/{host}/channel": {door: &claimDoor{
 		apps: claimRefs("bab/titogo"),

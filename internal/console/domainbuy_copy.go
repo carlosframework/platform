@@ -21,6 +21,8 @@ var domainBuyCopy = map[string]string{
 	// Approved by delegation (Luna), 2026-11-03: domain registration Plan 2, slice 1.
 	"billingSetup": "we could not set up billing for your account. try again later",
 	"currency":     "we could not find a price for this domain in your account currency",
+	// Platform accounts slice 1 (plan "Copy table", pending copy review).
+	"platform": "buying a domain isn’t available on an account run by %s. attach a domain registered elsewhere instead",
 
 	"title":            "Buy a domain",
 	"name":             "Domain",

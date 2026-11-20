@@ -211,6 +211,7 @@ Your deployment — stand up and administer boxes, routes and accounts
                    rotate | revoke, owner-only and closed to service
                    credentials themselves — secrets print exactly once, and
                    a compromised one needs revoke, not rotate
+  platform        `+cliPlatformCopyHelpLine+`
   add             route a hostname on this box to an app
   remove          drop one of this box's routes
   route           repoint a route's channel or config environment, grant or

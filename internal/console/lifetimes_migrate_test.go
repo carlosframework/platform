@@ -961,7 +961,7 @@ func TestMigrationTakesTheAppLockThenTheHostname(t *testing.T) {
 	if !l.fx.srv.incarnationMigrationIteration(context.Background()) {
 		t.Fatal("the migration pass did not run with lifetimes on")
 	}
-	if got := c.taken(""); len(got) < 2 || got[0] != "app bab/"+ltApp || got[1] != "host "+ltOne {
+	if got := c.appAndHost(); len(got) < 2 || got[0] != "app bab/"+ltApp || got[1] != "host "+ltOne {
 		t.Fatalf("the pass took %v, want the app lock then the hostname", got)
 	}
 	oneMig(t, l.fx.st, ltOne, lifetimeCommitted)

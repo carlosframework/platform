@@ -21,6 +21,7 @@ package console
 import (
 	"context"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -84,6 +85,13 @@ type Principal struct {
 	// LinkID is a link principal's link (AccountID is its account). ""
 	// for every other kind.
 	LinkID string
+	// PlatformAccountID, Platform and PlatformGeneration are a platform
+	// credential's platform: its account id and sqid, and the grant
+	// generation it was minted in, which CLIPrincipal found live (Astra
+	// r1-2). Zero for every other credential.
+	PlatformAccountID  int64
+	Platform           string
+	PlatformGeneration int64
 }
 
 // ErrServiceNameTaken is returned by NewServicePrincipal when the account
@@ -115,11 +123,12 @@ func (s *Store) CLIPrincipalContext(ctx context.Context, rawToken string, now ti
 	}
 	hash := hashToken(rawToken)
 	var storedHash, addr, kind, app, role, name, rungs, credID, commands, teamScope string
-	var accountID, expires, revoked int64
+	var accountID, expires, revoked, platformAccountID, platformGeneration int64
 	err := s.db.QueryRowContext(ctx, `SELECT token_hash, address, kind, account_id, app, role, name, expires_at, revoked_at, rungs,
-credential_id, commands, scope
+credential_id, commands, scope, platform_account_id, platform_generation
 FROM cli_tokens WHERE token_hash = ?`, hash).
-		Scan(&storedHash, &addr, &kind, &accountID, &app, &role, &name, &expires, &revoked, &rungs, &credID, &commands, &teamScope)
+		Scan(&storedHash, &addr, &kind, &accountID, &app, &role, &name, &expires, &revoked, &rungs, &credID, &commands, &teamScope,
+			&platformAccountID, &platformGeneration)
 	if err != nil {
 		return Principal{}, false
 	}
@@ -145,11 +154,30 @@ FROM cli_tokens WHERE token_hash = ?`, hash).
 	// expiry rule. A kind that never expires is a decision each minter
 	// makes; inheriting it by accident would turn any user row that ever
 	// carried 0 into an immortal credential.
-	if kind == cliKindUser {
+	//
+	// For a per-customer platform credential (kind platform), 0 is refused
+	// too: it is always minted with an expiry, and a row without one is not
+	// a row this console wrote, never one that lives forever.
+	switch kind {
+	case cliKindUser:
 		if now.Unix() > expires {
 			return Principal{}, false
 		}
-	} else if !(expires == 0 || now.Unix() <= expires) {
+	case cliKindPlatform:
+		if expires == 0 || now.Unix() > expires {
+			return Principal{}, false
+		}
+	default:
+		if !(expires == 0 || now.Unix() <= expires) {
+			return Principal{}, false
+		}
+	}
+	// Only a platform credential and a per-customer credential carry a
+	// platform: on any other row the columns are a row this console did not
+	// write, and reading past them would let a row claim a platform's
+	// authority by a column nothing checks.
+	isPlatformRow := (kind == cliKindService && role == string(svcrole.Platform)) || kind == cliKindPlatform
+	if !isPlatformRow && (platformAccountID != 0 || platformGeneration != 0) {
 		return Principal{}, false
 	}
 	var p Principal
@@ -210,6 +238,27 @@ FROM cli_tokens WHERE token_hash = ?`, hash).
 		}
 		p = Principal{Kind: PrincipalService, Address: addr, AccountID: accountID, App: app, Role: r, Name: name, Rungs: scope,
 			CredentialID: credID, Commands: granted, Scope: teamScope}
+		// A platform credential is its own account's, bound to no app,
+		// and works only while the grant generation it was minted in is
+		// the live one (Astra r1-2). The generation, not the revoke
+		// sweep, is the authority, and not the grant's state alone: a
+		// deleted platform's grant row can still read active.
+		if r == svcrole.Platform {
+			if app != "" || platformAccountID != accountID || platformGeneration == 0 {
+				return Principal{}, false
+			}
+			sqid, live := s.PlatformGenerationLive(ctx, s.db, platformAccountID, platformGeneration)
+			if !live {
+				return Principal{}, false
+			}
+			p.PlatformAccountID, p.Platform, p.PlatformGeneration = platformAccountID, sqid, platformGeneration
+		}
+	case cliKindPlatform:
+		var ok bool
+		if p, ok = s.platformCustomerPrincipal(ctx, addr, accountID, app, role, name, rungs, credID, commands, teamScope,
+			platformAccountID, platformGeneration); !ok {
+			return Principal{}, false
+		}
 	case cliKindLink:
 		// A link credential is its link's current credential or nothing:
 		// the links row must be live, in the same account, and hold this
@@ -234,6 +283,10 @@ FROM cli_tokens WHERE token_hash = ?`, hash).
 // its own sentinel because the mint doors match sentinels rather than strings,
 // and a scope refusal is the caller's to fix while a busy database is not.
 var ErrAccountScopedService = errors.New("console: a service-role credential must be bound to one app")
+
+// ErrAppScopedPlatform is a platform credential minted with an app. It
+// speaks for the whole platform account and is never bound to one app.
+var ErrAppScopedPlatform = errors.New("console: a platform credential is never bound to an app")
 
 // ErrAccountScopedDeploy is a deploy credential minted without an app.
 var ErrAccountScopedDeploy = errors.New("console: a deploy credential must be bound to one app")
@@ -373,6 +426,13 @@ func (s *Store) claimRawNewServicePrincipalScoped(accountID int64, name, app str
 	if role == svcrole.Service && app == "" {
 		return "", ErrAccountScopedService
 	}
+	// A platform credential is the platform account's, never one app's.
+	// An app-bound one would also be a row the revoke sweep cannot clear
+	// under the armed claim gate: the gate's permit-free revoke covers rows
+	// with a platform_account_id, and an app-bound row needs a permit.
+	if role == svcrole.Platform && app != "" {
+		return "", ErrAppScopedPlatform
+	}
 	canon, err := canonicalRungs(rungs)
 	if err != nil {
 		return "", err
@@ -426,16 +486,35 @@ func (s *Store) claimRawNewServicePrincipalScoped(accountID int64, name, app str
 	if count > 0 {
 		return "", ErrServiceNameTaken
 	}
+	// A platform credential holds the platform account's grant, so the
+	// grant is read in this transaction and the row records the generation
+	// it was minted in: a revoke after this commit ends that generation,
+	// and with it the credential (Astra r1-2). The account must be live:
+	// a deleted platform's grant row can still read active. This function
+	// takes no ctx (pre-flight C11).
+	var platformAccountID, platformGeneration int64
+	if role == svcrole.Platform {
+		err := tx.QueryRowContext(context.Background(), `SELECT g.generation FROM platform_grants g
+ JOIN accounts a ON a.id = g.account_id WHERE g.account_id = ? AND g.state = ? AND a.deleted_at = 0`,
+			accountID, PlatformGrantActive).Scan(&platformGeneration)
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", ErrNotPlatform
+		}
+		if err != nil {
+			return "", err
+		}
+		platformAccountID = accountID
+	}
 	raw, err := randomToken()
 	if err != nil {
 		return "", err
 	}
 	if _, err := tx.Exec(`INSERT INTO cli_tokens
 (token_hash, address, label, remote_addr, created_at, rotated_at, expires_at, kind, account_id, app, role, name, rungs,
-credential_id, commands, scope)
-VALUES (?, ?, '', '', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+credential_id, commands, scope, platform_account_id, platform_generation)
+VALUES (?, ?, '', '', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		hashToken(raw), mintedBy, now.Unix(), now.Unix(), cliKindService, accountID, app, string(role), name, canon,
-		credID, cmds, scope); err != nil {
+		credID, cmds, scope, platformAccountID, platformGeneration); err != nil {
 		return "", err
 	}
 	if err := tx.Commit(); err != nil {
@@ -488,18 +567,11 @@ func (s *Store) RotateServicePrincipal(accountID int64, name string, now time.Ti
 	if err != nil {
 		return "", err
 	}
-	res, err := s.db.Exec(`UPDATE cli_tokens SET token_hash = ?, rotated_at = ?, last_used = 0
-WHERE kind = ? AND account_id = ? AND name = ? AND name != '' AND revoked_at = 0`,
+	err = s.retireServiceCredential(accountID, now, `UPDATE cli_tokens SET token_hash = ?, rotated_at = ?, last_used = 0
+WHERE kind = ? AND account_id = ? AND name = ? AND name != '' AND revoked_at = 0 RETURNING kind, role, name`,
 		hashToken(raw), now.Unix(), cliKindService, accountID, name)
 	if err != nil {
 		return "", err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return "", err
-	}
-	if n == 0 {
-		return "", ErrNoServicePrincipal
 	}
 	return raw, nil
 }
@@ -515,20 +587,57 @@ WHERE kind = ? AND account_id = ? AND name = ? AND name != '' AND revoked_at = 0
 // exactly that reason. The same name != "" guard applies here, for
 // the same reason RotateServicePrincipal needs it.
 func (s *Store) RevokeServicePrincipal(accountID int64, name string, now time.Time) error {
-	res, err := s.db.Exec(`UPDATE cli_tokens SET revoked_at = ?
-WHERE kind = ? AND account_id = ? AND name = ? AND name != '' AND revoked_at = 0`,
+	return s.retireServiceCredential(accountID, now, `UPDATE cli_tokens SET revoked_at = ?
+WHERE kind = ? AND account_id = ? AND name = ? AND name != '' AND revoked_at = 0 RETURNING kind, role, name`,
 		now.Unix(), cliKindService, accountID, name)
+}
+
+// retireServiceCredential runs a rotate's or a revoke's UPDATE of one
+// credential (update, ending RETURNING kind, role, name) and, in the same
+// transaction, when that credential is a platform credential, ends every
+// per-customer credential it minted (endPlatformMintsTx): a platform owner
+// rotating or revoking a leaked platform secret also ends what the secret
+// minted (final review, Fable I2). Nothing matched is ErrNoServicePrincipal.
+// The callers take no ctx (pre-flight C11).
+func (s *Store) retireServiceCredential(accountID int64, now time.Time, update string, args ...any) error {
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n == 0 {
+	defer tx.Rollback()
+	var kind, role, name string
+	err = tx.QueryRowContext(ctx, update, args...).Scan(&kind, &role, &name)
+	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNoServicePrincipal
 	}
-	return nil
+	if err != nil {
+		return err
+	}
+	if kind == cliKindService && role == string(svcrole.Platform) && name != "" {
+		if err := endPlatformMintsTx(ctx, tx, accountID, name, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// endPlatformMintsTx revokes, in tx, every live per-customer credential
+// (kind platform) that the platform credential named name on the platform
+// account accountID minted. Such a row records its platform
+// (platform_account_id), its minter's name, and its minter's actor as its
+// address: service:<platform sqid>/<name> (auditActor). The name is unique
+// among an account's live service credentials, so it is that credential,
+// and an earlier one of the same name ended its own at its revoke. A
+// person's mints carry the person's address and are not touched. Revoking
+// only raises revoked_at, which the claim gate allows without a permit on a
+// platform row (store_gate.go RevokeFree).
+func endPlatformMintsTx(ctx context.Context, tx *sql.Tx, accountID int64, name string, now time.Time) error {
+	_, err := tx.ExecContext(ctx, `UPDATE cli_tokens SET revoked_at = ?
+ WHERE kind = ? AND platform_account_id = ? AND name = ? AND revoked_at = 0
+  AND address = 'service:' || (SELECT sqid FROM accounts WHERE id = ?) || '/' || name`,
+		now.Unix(), cliKindPlatform, accountID, name, accountID)
+	return err
 }
 
 // RevokeAccountToken soft-revokes one credential by its listing id (the
@@ -560,19 +669,9 @@ func (s *Store) RevokeAccountToken(accountID int64, id string, now time.Time) er
 	}
 	// A link credential is bound to an account too, and is excluded: only
 	// rotate and unlink end one, because only they also end its channel.
-	res, err := s.db.Exec(`UPDATE cli_tokens SET revoked_at = ?
-WHERE token_hash = ? AND account_id = ? AND revoked_at = 0 AND kind != ?`, now.Unix(), id, accountID, cliKindLink)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return ErrNoServicePrincipal
-	}
-	return nil
+	return s.retireServiceCredential(accountID, now, `UPDATE cli_tokens SET revoked_at = ?
+WHERE token_hash = ? AND account_id = ? AND revoked_at = 0 AND kind != ? RETURNING kind, role, name`,
+		now.Unix(), id, accountID, cliKindLink)
 }
 
 // ---- rate limits keyed on the principal (Task 5, issue #220 consequence 1)

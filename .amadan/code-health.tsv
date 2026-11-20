@@ -99,6 +99,7 @@ fatal	.	offerCreateApp	log.Fatal	2
 fatal	.	offerCreateApp	log.Fatalf	2
 fatal	.	openStore	log.Fatal	2
 fatal	.	pipelineSignedInSession	log.Fatal	2
+fatal	.	platformCommand	os.Exit	1	# raised: carlos platform (platform accounts slice 1, Task 11) is a new branch; its leaves return errors, and this is the one exit for its usage and their errors, as accountsCommand has
 fatal	.	pointerRebinder	log.Fatalf	2
 fatal	.	printListingJSON	log.Fatal	1
 fatal	.	proofCommand	log.Fatal	1
@@ -1449,8 +1450,6 @@ db-no-context	internal/console	(*Store).EndBillingDiscovery	(*sql.Tx).Exec	2
 db-no-context	internal/console	(*Store).EndBillingDiscovery	console.sqlHandle.Begin	1
 db-no-context	internal/console	(*Store).EndBillingDiscovery	console.sqlHandle.QueryRow	1
 db-no-context	internal/console	(*Store).EndBillingRetirement	console.sqlHandle.Exec	1
-db-no-context	internal/console	(*Store).EnsureAccount	(*sql.Tx).Exec	1
-db-no-context	internal/console	(*Store).EnsureAccount	console.sqlHandle.Begin	1
 db-no-context	internal/console	(*Store).EnsureDefaultPlans	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).EnsureUser	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).FinishOutbox	(*sql.Tx).Exec	1
@@ -1534,7 +1533,6 @@ db-no-context	internal/console	(*Store).PeoplePage	console.sqlHandle.QueryRow	2
 db-no-context	internal/console	(*Store).PersonWouldBeNew	console.sqlHandle.QueryRow	1
 db-no-context	internal/console	(*Store).PlansToPublish	console.sqlHandle.Query	1
 db-no-context	internal/console	(*Store).PurchasesToday	console.sqlHandle.QueryRow	1
-db-no-context	internal/console	(*Store).PurgeCLIAuth	console.sqlHandle.Exec	2
 db-no-context	internal/console	(*Store).PurgeDueApps	console.sqlHandle.Query	1
 db-no-context	internal/console	(*Store).PurgeExpired	console.sqlHandle.Exec	3
 db-no-context	internal/console	(*Store).PurgeMoveLogIncarnation	console.sqlHandle.Exec	1
@@ -1572,16 +1570,13 @@ db-no-context	internal/console	(*Store).RestoringAppsIn	console.sqlHandle.Query	
 db-no-context	internal/console	(*Store).ResumeAlertConnector	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).RetryMoveLog	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).Revoke	console.sqlHandle.Exec	1
-db-no-context	internal/console	(*Store).RevokeAccountToken	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).RevokeInvite	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).RevokeLink	(*sql.Tx).Exec	2
 db-no-context	internal/console	(*Store).RevokeLink	(*sql.Tx).QueryRow	1
 db-no-context	internal/console	(*Store).RevokeLink	console.sqlHandle.Begin	1
-db-no-context	internal/console	(*Store).RevokeServicePrincipal	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).RotateLinkToken	(*sql.Tx).Exec	3
 db-no-context	internal/console	(*Store).RotateLinkToken	(*sql.Tx).QueryRow	1
 db-no-context	internal/console	(*Store).RotateLinkToken	console.sqlHandle.Begin	1
-db-no-context	internal/console	(*Store).RotateServicePrincipal	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).SaveBillingSync	(*sql.Tx).Exec	2
 db-no-context	internal/console	(*Store).SaveBillingSync	console.sqlHandle.Begin	1
 db-no-context	internal/console	(*Store).SealedAlertTargets	console.sqlHandle.Query	1
@@ -2188,7 +2183,7 @@ func-lines	internal/analytics	Prune	-	343
 func-lines	internal/appconfig	SyncExecWithCallbacks	-	320
 func-lines	internal/console	(*Server).handleAPIInstanceCreate	-	769
 func-lines	internal/console	(*Server).handleAPIShip	-	378
-func-lines	internal/console	(*Store).migrate	-	389
+func-lines	internal/console	(*Store).migrate	-	335
 func-lines	internal/console	TestDemoProtectionsSourceToLimitAndTakedown	-	412
 func-lines	internal/console	TestDemoSourceToLiveAndUpdate	-	383
 func-lines	internal/console	TestHAP2ProductionDoors	-	321
@@ -2229,7 +2224,7 @@ file-lines	.	apimode.go	-	4199
 file-lines	.	apimode_test.go	-	3530	# raised: fdc912b (batch 2, #1123) landed before the ratchet; tests for the system update refusals
 file-lines	internal/activator	activator.go	-	3780	# raised: two test-only fields, the lease work counter and the lease watch stop, that tests use to end lease watches before restoring settings
 file-lines	internal/activator	activator_test.go	-	5481
-file-lines	internal/console	server.go	-	4219
+file-lines	internal/console	server.go	-	4220	# raised: platform accounts pre-flight C1, the one line embedding platformSeams in Server
 file-lines	internal/host	agent.go	-	3214
 file-lines	internal/provision	reconcile_test.go	-	3094
 file-lines	internal/registry	registry_test.go	-	3261

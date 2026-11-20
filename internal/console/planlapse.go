@@ -81,25 +81,35 @@ func paidFall(cat *plans.Catalog, oldPlan string, oldPacks map[string]int, plan 
 func (s *Server) applyAccountPlan(ctx context.Context, acct *Account, plan string, packs map[string]int,
 	source string, sponsored *plans.Limits, reason, by string, now time.Time) error {
 	return s.transitionAccountPlan(ctx, acct, now, func(old *AccountPlanRow) (bool, error) {
-		// The fall is judged before the write, while the old row is the
-		// one the store holds.
-		fell := s.lapseStarted(old, plan, packs, sponsored)
-		if _, err := s.store.SetAccountPlan(acct.ID, plan, packs, source, sponsored, reason, by, now); err != nil {
-			return false, err
+		return s.writePlanChange(acct, old, plan, packs, source, sponsored, reason, by, now)
+	})
+}
+
+// writePlanChange is a plan change's write inside transitionAccountPlan,
+// shared by the operator's (applyAccountPlan) and a platform's
+// (applyPlatformPlan): it writes the plan and, when the change is a fall
+// from a paid assignment, marks the lapse and restarts the lapse caps'
+// grace. It reports whether it wrote the plan row.
+func (s *Server) writePlanChange(acct *Account, old *AccountPlanRow, plan string, packs map[string]int,
+	source string, sponsored *plans.Limits, reason, by string, now time.Time) (bool, error) {
+	// The fall is judged before the write, while the old row is the one the
+	// store holds.
+	fell := s.lapseStarted(old, plan, packs, sponsored)
+	if _, err := s.store.SetAccountPlan(acct.ID, plan, packs, source, sponsored, reason, by, now); err != nil {
+		return false, err
+	}
+	if fell {
+		if err := s.store.MarkLapse(acct.ID, now); err != nil {
+			return true, err
 		}
-		if fell {
-			if err := s.store.MarkLapse(acct.ID, now); err != nil {
+		// Each fall gets its own grace: the lapse caps' clocks start afresh.
+		for _, c := range lapseCaps {
+			if err := s.store.DeleteCapState(acct.ID, c); err != nil {
 				return true, err
 			}
-			// Each fall gets its own grace: the lapse caps' clocks start afresh.
-			for _, c := range lapseCaps {
-				if err := s.store.DeleteCapState(acct.ID, c); err != nil {
-					return true, err
-				}
-			}
 		}
-		return true, nil
-	})
+	}
+	return true, nil
 }
 
 // applyBillingPlan is billing's plan change (plans 6a, Astra finding 5),

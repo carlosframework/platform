@@ -30,7 +30,7 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-const accountsUsage = `usage: carlos accounts <create|list|migrate|plan|subdomain>
+const accountsUsage = `usage: carlos accounts <create|list|migrate|plan|platform|subdomain>
 
   create --name <name>            mint an account: the next free id, its
                                  frozen sqid, and the bucket manifest every
@@ -60,6 +60,14 @@ const accountsUsage = `usage: carlos accounts <create|list|migrate|plan|subdomai
                                  they are more generous than the plan's
        [--reason <text>]          why the plan is changing
        [--console <url>]          which logged-in console to use
+  platform --account <sqid>       ` + cliPlatformCopyUsage + `
+         [--grant]                ` + cliPlatformCopyFlagGrant + `
+         [--max-customers <n>]    ` + cliPlatformCopyFlagMaxCustomers + `
+         [--plans <a,b>]          ` + cliPlatformCopyFlagPlans + `
+         [--default-plan <plan>]  ` + cliPlatformCopyFlagDefaultPlan + `
+         [--revoke]               ` + cliPlatformCopyFlagRevoke + `
+         [--reason <text>]        ` + cliPlatformCopyFlagReason + `
+         [--console <url>]        which logged-in console to use
   subdomain <set|remove|show|inventory>
                                  ` + cliSubdomainCopyShort + `
 
@@ -77,9 +85,12 @@ no-op, first.
 
 // accountsCommand is `carlos accounts`: its sub-verbs, and accountsUsage
 // (stderr, exit 1) bare or for any other word. plan maps its own errors
-// (runAccountsPlan), so the branch has no OnError.
+// (runAccountsPlan). platform returns its errors, and OnError prints one
+// as "accounts platform: <error>" (stderr, exit 1). The usage and the
+// error end at the branch's one exit.
 func accountsCommand() *clireg.Node {
 	const cust, op = clireg.Customer, clireg.Operator
+	exit := func() { os.Exit(1) }
 	return &clireg.Node{
 		Name:     "accounts",
 		Audience: cust,
@@ -88,11 +99,16 @@ func accountsCommand() *clireg.Node {
 			raw("list", cust, runAccountsList),
 			raw("migrate", op, runAccountsMigrate),
 			raw("plan", op, runAccountsPlan),
+			{Name: "platform", Audience: op, Run: clireg.RawArgsErr(runAccountsPlatform)},
 			accountsSubdomainCommand(),
 		},
 		Fallback: func(args, consumed []string) {
 			fmt.Fprint(os.Stderr, accountsUsage)
-			os.Exit(1)
+			exit()
+		},
+		OnError: func(path []string, err error) {
+			log.Printf("%s: %v", strings.Join(path, " "), err)
+			exit()
 		},
 	}
 }

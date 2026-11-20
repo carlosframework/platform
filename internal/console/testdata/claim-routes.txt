@@ -76,6 +76,9 @@ route GET /api/box/interactive/{id}
 route GET /api/box/runs/{id}
 route GET /api/cli/accounts/{account}/domains/purchases/{id}
 route GET /api/cli/accounts/{account}/plan
+route GET /api/cli/accounts/{account}/platform
+route GET /api/cli/platform/{account}/customers
+route GET /api/cli/platform/{account}/customers/{customer}
 route GET /api/cli/accounts/{account}/subdomain
 route GET /api/cli/apps
 route GET /api/cli/apps/{account}/list
@@ -190,6 +193,7 @@ route GET /static/{hash}/{file...}
 route GET /upgrade
 route GET /{$}
 route PATCH /api/cli/apps/{account}/{app}/instances/{host}
+route PATCH /api/cli/platform/{account}/customers/{customer}
 route POST /a/{sqid}/analytics/setting
 route POST /a/{sqid}/apps/new
 route POST /a/{sqid}/apps/new/region
@@ -264,6 +268,9 @@ route POST /alerts/unsubscribe/{token}
 route POST /api/cli/accounts/{account}/domains/check
 route POST /api/cli/accounts/{account}/domains/purchases
 route POST /api/cli/accounts/{account}/plan
+route POST /api/cli/accounts/{account}/platform/revoke
+route POST /api/cli/platform/{account}/customers
+route POST /api/cli/platform/{account}/customers/{customer}/credentials
 route POST /api/cli/accounts/{account}/store/apply
 route POST /api/cli/accounts/{account}/store/approve
 route POST /api/cli/accounts/{account}/store/decline
@@ -322,6 +329,7 @@ route POST /api/cli/apps/{account}/{app}/ledgers/{ledger}/blobs
 route POST /api/cli/apps/{account}/{app}/media/conversions
 route POST /api/cli/apps/{account}/{app}/pdf/{route...}
 route POST /api/cli/apps/{account}/{app}/place
+route POST /api/cli/apps/{account}/{app}/platform-host
 route POST /api/cli/apps/{account}/{app}/promote
 route POST /api/cli/apps/{account}/{app}/regions/guess
 route POST /api/cli/apps/{account}/{app}/relay
@@ -403,6 +411,7 @@ route POST /auth/signout
 route POST /billing/webhook
 route POST /fleet/store/{account}/{decision}
 route POST /invite/{token}
+route PUT /api/cli/accounts/{account}/platform
 route PUT /api/cli/apps/{account}/{app}/config
 route PUT /api/cli/apps/{account}/{app}/copies
 route PUT /api/cli/apps/{account}/{app}/domains/{host}/paths

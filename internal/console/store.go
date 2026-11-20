@@ -720,81 +720,63 @@ func (s *Store) migrate() error {
 	if err := s.backfillAppLifetimes(); err != nil {
 		return err
 	}
-	// CLI identity's own tables (authstore.go), kept out of the list above so
-	// the feature is one file to read and one file to remove.
-	if err := s.migrateCLIAuth(); err != nil {
-		return err
+	return s.migrateFeatures()
+}
+
+// migrateFeatures runs each feature's own migration, in this order, after
+// the shared tables above: the features' tables and columns kept out of
+// migrate's lists so each feature is one file to read and one file to remove.
+func (s *Store) migrateFeatures() error {
+	for _, step := range []func() error{
+		// CLI identity's own tables (authstore.go), kept out of the list above so
+		// the feature is one file to read and one file to remove.
+		s.migrateCLIAuth,
+		// Linked deployments' own table (links_store.go), for the same reason.
+		s.migrateLinks,
+		// The apps row's HA pool (store_hapool.go), for the same reason; an
+		// ALTER after migrateAppsKey, like migrateLinks' linked_link_id.
+		s.migrateAppHAPool,
+		// Passkey step-up's own tables (stepup.go), for the same reason.
+		s.migrateStepUp,
+		// Email sign-in's challenge table (emailsignin_store.go), for the same reason.
+		s.migrateEmailSignin,
+		// Pending-change quorum's own tables (pending.go), for the same reason.
+		s.migratePendingChanges,
+		// Door keys' own tables (doorkeys_store.go), for the same reason.
+		s.migrateDoorKeys,
+		// Plans 4a's cap state (plangrace_store.go), for the same reason.
+		s.migratePlanGrace,
+		// The app policy's revision and recorded content (apppolicy_store.go),
+		// for the same reason.
+		s.migrateAppPolicy,
+		// Plans 4d's lapse items (planlapse_store.go), for the same reason.
+		s.migratePlanLapse,
+		// The app list's personal stars (applist.go), for the same reason.
+		s.migrateAppStars,
+		// The Getting started checklist's personal marks (gettingstarted_store.go).
+		s.migrateGettingStarted,
+		// Plans 6b's seat count on the plan row (planmembers.go).
+		s.migratePlanSeats,
+		// Plans 6a's billing state (billingstore.go), for the same reason.
+		s.migrateBilling,
+		// The operator pages' column and indexes (opstore.go), for the same reason.
+		s.migrateOperatorPages,
+		// Managed fleet reservations are separate from app and billing state.
+		s.migrateManaged,
+		// The alert engine's tables (alertstore.go), for the same reason.
+		s.migrateAlerts,
+		s.migrateDemo,
+		s.migrateDomains,
+		// Platform grants, pending customer mints and customer links
+		// (platform_store.go). Last: it alters accounts and cli_tokens, which
+		// migrate and migrateCLIAuth create.
+		s.migratePlatformAccounts,
+	} {
+		if err := step(); err != nil {
+			return err
+		}
 	}
-	// Linked deployments' own table (links_store.go), for the same reason.
-	if err := s.migrateLinks(); err != nil {
-		return err
-	}
-	// The apps row's HA pool (store_hapool.go), for the same reason; an
-	// ALTER after migrateAppsKey, like migrateLinks' linked_link_id.
-	if err := s.migrateAppHAPool(); err != nil {
-		return err
-	}
-	// Passkey step-up's own tables (stepup.go), for the same reason.
-	if err := s.migrateStepUp(); err != nil {
-		return err
-	}
-	// Email sign-in's challenge table (emailsignin_store.go), for the same reason.
-	if err := s.migrateEmailSignin(); err != nil {
-		return err
-	}
-	// Pending-change quorum's own tables (pending.go), for the same reason.
-	if err := s.migratePendingChanges(); err != nil {
-		return err
-	}
-	// Door keys' own tables (doorkeys_store.go), for the same reason.
-	if err := s.migrateDoorKeys(); err != nil {
-		return err
-	}
-	// Plans 4a's cap state (plangrace_store.go), for the same reason.
-	if err := s.migratePlanGrace(); err != nil {
-		return err
-	}
-	// The app policy's revision and recorded content (apppolicy_store.go),
-	// for the same reason.
-	if err := s.migrateAppPolicy(); err != nil {
-		return err
-	}
-	// Plans 4d's lapse items (planlapse_store.go), for the same reason.
-	if err := s.migratePlanLapse(); err != nil {
-		return err
-	}
-	// The app list's personal stars (applist.go), for the same reason.
-	if err := s.migrateAppStars(); err != nil {
-		return err
-	}
-	// The Getting started checklist's personal marks (gettingstarted_store.go).
-	if err := s.migrateGettingStarted(); err != nil {
-		return err
-	}
-	// Plans 6b's seat count on the plan row (planmembers.go).
-	if err := s.migratePlanSeats(); err != nil {
-		return err
-	}
-	// Plans 6a's billing state (billingstore.go), for the same reason.
-	if err := s.migrateBilling(); err != nil {
-		return err
-	}
-	// The operator pages' column and indexes (opstore.go), for the same reason.
-	if err := s.migrateOperatorPages(); err != nil {
-		return err
-	}
-	// Managed fleet reservations are separate from app and billing state.
-	if err := s.migrateManaged(); err != nil {
-		return err
-	}
-	// The alert engine's tables (alertstore.go), for the same reason.
-	if err := s.migrateAlerts(); err != nil {
-		return err
-	}
-	if err := s.migrateDemo(); err != nil {
-		return err
-	}
-	return s.migrateDomains()
+	return nil
 }
 
 // migratePlanSeats adds account_plans.seats (plans 6b): the paid seat count
@@ -1287,13 +1269,42 @@ func (s *Store) CreateAccount(id int64, sqid, name, ownerAddress string, now tim
 // by whichever process, is never visible without the sponsored row it is
 // owed.
 func (s *Store) EnsureAccount(id int64, sqid, name string, created time.Time) (added bool, err error) {
-	tx, err := s.db.Begin()
+	return s.ensureAccount(id, sqid, name, accountLink{}, created)
+}
+
+// accountLink is a customer account's link to its platform account
+// (platform_store.go): the platform's sqid, the platform's reference for
+// the customer, and the pending mint the account was born from. The zero
+// value is an ordinary, unlinked account.
+type accountLink struct{ platform, ref, mint string }
+
+// ensureAccount is EnsureAccount and EnsureLinkedAccount: one INSERT OR
+// IGNORE in a transaction. A linked birth whose ref a live customer of the
+// same platform already holds is born with no ref, so the unique index
+// (accounts_platform_ref) can never turn a birth into an ignored insert.
+// An unlinked birth gets the launch sponsorship's rule; a linked one does
+// not, because a customer's plan is its platform's (decision D9).
+func (s *Store) ensureAccount(id int64, sqid, name string, link accountLink, created time.Time) (bool, error) {
+	// Materialization, its one caller, runs at start with no request ctx.
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec(`INSERT OR IGNORE INTO accounts (id, sqid, name, created_at) VALUES (?, ?, ?, ?)`,
-		id, sqid, name, created.Unix())
+	if link.platform != "" && link.ref != "" {
+		var held int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM accounts
+ WHERE platform = ? AND platform_ref = ? AND deleted_at = 0`, link.platform, link.ref).Scan(&held); err != nil {
+			return false, err
+		}
+		if held > 0 {
+			link.ref = ""
+		}
+	}
+	res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO accounts
+ (id, sqid, name, created_at, platform, platform_ref, platform_mint) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		id, sqid, name, created.Unix(), link.platform, link.ref, link.mint)
 	if err != nil {
 		return false, err
 	}
@@ -1301,8 +1312,10 @@ func (s *Store) EnsureAccount(id int64, sqid, name string, created time.Time) (a
 	if err != nil || n == 0 {
 		return false, err
 	}
-	if err := s.sponsorOnInsertTx(tx, id, created); err != nil {
-		return false, err
+	if link.platform == "" {
+		if err := s.sponsorOnInsertTx(tx, id, created); err != nil {
+			return false, err
+		}
 	}
 	return true, tx.Commit()
 }
@@ -2309,15 +2322,16 @@ func forgetAppTx(ctx context.Context, tx *sql.Tx, accountID int64, app string) e
 		return err
 	}
 	// The same for the app's credentials (discussion #219, item 1). App
-	// tokens of both kinds are bound (account, name), so a later app of
-	// this name would inherit them unminted; they are DELETED rather than
-	// revoked, because RenameAppIn and MoveApp refuse a name that still
-	// carries any such row, revoked or not. Door keys are revoked rather
+	// tokens of both kinds, and a platform's per-customer Deploy
+	// credentials (kind platform), are bound (account, name), so a later
+	// app of this name would inherit them unminted; they are DELETED rather
+	// than revoked, because RenameAppIn and MoveApp refuse a name that still
+	// carries any app or service row, revoked or not. Door keys are revoked rather
 	// than deleted: the revision has to keep climbing past what boxes
 	// already admitted, and the re-sign pass publishes the now-empty
 	// record (apidoorkeys.go).
-	if _, err := tx.ExecContext(ctx, `DELETE FROM cli_tokens WHERE kind IN (?, ?) AND account_id = ? AND app = ?`,
-		cliKindApp, cliKindService, accountID, app); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM cli_tokens WHERE kind IN (?, ?, ?) AND account_id = ? AND app = ?`,
+		cliKindApp, cliKindService, cliKindPlatform, accountID, app); err != nil {
 		return err
 	}
 	if err := revokeAllDoorKeys(tx, accountID, app); err != nil {
@@ -2638,6 +2652,9 @@ LIMIT 1`, cliKindService, to, cliKindService, from, app).Scan(&collidingName)
 		to, cliKindApp, cliKindService, from, app); err != nil {
 		return err
 	}
+	if err := revokeCustomerCredentialsAt(tx, time.Now(), appNameKey{from, app}, appNameKey{to, app}); err != nil {
+		return err
+	}
 	// Door keys cannot follow the app: each key names its account's sqid
 	// (doorkey.Token), and the edge admits it only for routes of that account,
 	// so the moved app's processes need new keys either way. What the move
@@ -2764,6 +2781,9 @@ func (s *Store) renameAppIn(accountID int64, from, to string, undo bool) error {
 	}
 	if _, err := tx.Exec(`UPDATE cli_tokens SET app = ? WHERE kind IN (?, ?) AND account_id = ? AND app = ?`,
 		to, cliKindApp, cliKindService, accountID, from); err != nil {
+		return err
+	}
+	if err := revokeCustomerCredentialsAt(tx, time.Now(), appNameKey{accountID, from}, appNameKey{accountID, to}); err != nil {
 		return err
 	}
 	var sqid string

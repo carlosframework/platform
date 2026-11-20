@@ -28,6 +28,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -386,12 +387,17 @@ func newCredentialID() (string, error) {
 // that is not an address (see svcprincipal.go). cliKindLink is a linked
 // deployment's credential (links_store.go): bound to one account and one
 // link (its name column is the link ID), minted only by link approval,
-// never expiring, ended only by rotate and unlink.
+// never expiring, ended only by rotate and unlink. cliKindPlatform is a
+// per-customer credential (platform_credentials.go): bound to one customer
+// account, minted only by the platform door, always expiring, and live only
+// while its link to the platform and the grant generation it was minted in
+// are.
 const (
-	cliKindUser    = ""
-	cliKindApp     = "app"
-	cliKindService = "service"
-	cliKindLink    = "link"
+	cliKindUser     = ""
+	cliKindApp      = "app"
+	cliKindService  = "service"
+	cliKindLink     = "link"
+	cliKindPlatform = "platform"
 )
 
 // cliPurposeLink is a login request's purpose when a home deployment asks
@@ -508,14 +514,27 @@ func (s *Store) PurgeCLIAuth(now time.Time) {
 	if !lastCLIPurge.CompareAndSwap(last, now.Unix()) {
 		return // another request is doing it
 	}
-	s.db.Exec(`DELETE FROM cli_auth_requests WHERE expires_at < ?`, now.Unix())
+	// No ctx: the login path and PurgeExpired call this as housekeeping.
+	ctx := context.Background()
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM cli_auth_requests WHERE expires_at < ?`, now.Unix()); err != nil {
+		log.Printf("console: purge expired login requests: %v", err)
+	}
 	// expires_at = 0 means "never" (app tokens, see NewAppToken) and must be
 	// excluded from a sweep that compares against the clock — 0 is less than
 	// every now, so an unguarded sweep would delete exactly the credentials
 	// that are supposed to outlive it. A link credential is excluded by kind
 	// as well as by its 0: only rotate and unlink end one, because only they
 	// also end its channel.
-	s.db.Exec(`DELETE FROM cli_tokens WHERE expires_at != 0 AND expires_at < ? AND kind != ?`, now.Unix(), cliKindLink)
+	//
+	// An app-bound per-customer credential (kind platform, an app) is left
+	// out too. This DELETE holds no permit, and under the armed claim gate
+	// one such row would abort the whole statement, so nothing expired
+	// would be purged again. An expired one already resolves to nothing,
+	// and app purge deletes it with its app.
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM cli_tokens WHERE expires_at != 0 AND expires_at < ? AND kind != ?
+ AND NOT (kind = ? AND app != '')`, now.Unix(), cliKindLink, cliKindPlatform); err != nil {
+		log.Printf("console: purge expired tokens: %v", err)
+	}
 }
 
 // CLIAuthByUserCode resolves a typed code to the request it names, for the
@@ -850,8 +869,11 @@ func scanCLITokenRows(rows *sql.Rows) ([]CLIToken, error) {
 //
 // A link credential is not listed: its address is the person who approved
 // the link, but it does not speak as them, and it is managed (rotated,
-// unlinked) on the account, never revoked from a person's settings. It is
-// CLITokensContext for callers with no request to follow.
+// unlinked) on the account, never revoked from a person's settings. A
+// per-customer platform credential is not listed either, for the same
+// reason: its address is whoever minted it, but it is the customer
+// account's credential, not a terminal of theirs. It is CLITokensContext
+// for callers with no request to follow.
 func (s *Store) CLITokens(address string) ([]CLIToken, error) {
 	return s.CLITokensContext(context.Background(), address)
 }
@@ -861,7 +883,8 @@ func (s *Store) CLITokens(address string) ([]CLIToken, error) {
 func (s *Store) CLITokensContext(ctx context.Context, address string) ([]CLIToken, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT token_hash, address, label, remote_addr, kind, account_id, app,
 role, name, created_at, expires_at, last_used, revoked_at, rotated_at, rungs, commands, scope
-FROM cli_tokens WHERE address = ? AND revoked_at = 0 AND kind != ? ORDER BY created_at DESC, token_hash`, address, cliKindLink)
+FROM cli_tokens WHERE address = ? AND revoked_at = 0 AND kind NOT IN (?, ?) ORDER BY created_at DESC, token_hash`,
+		address, cliKindLink, cliKindPlatform)
 	if err != nil {
 		return nil, err
 	}

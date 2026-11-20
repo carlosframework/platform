@@ -486,6 +486,7 @@ var linkWalkFill = map[string]string{
 	"address":     "paul@keymail.dev",
 	"box":         "box1",
 	"code":        "WXYZ-4823",
+	"customer":    "bcd",
 	"decision":    "approve",
 	"domain":      "example.com",
 	"file...":     "app.css",
@@ -779,7 +780,12 @@ func TestLinkDoorsRefuseEveryOtherBearer(t *testing.T) {
 	}
 	// A service credential of every role, app-bound and (where the role
 	// may be) account-wide; a role whose credential needs more than a role
-	// (a deploy's rungs, a team's scope) is minted with it.
+	// (a deploy's rungs, a team's scope) is minted with it. A platform
+	// credential needs a grant and is never app-bound.
+	if err := fx.st.PutPlatformGrant(context.Background(), PlatformGrant{AccountID: acct.ID, MaxCustomers: 1,
+		Reason: "walk", GrantedBy: "ops@keymail.dev"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
 	for _, role := range svcrole.All() {
 		for _, app := range []string{"kass", ""} {
 			var rungs []string
@@ -795,6 +801,10 @@ func TestLinkDoorsRefuseEveryOtherBearer(t *testing.T) {
 					continue
 				}
 				scope = "alta"
+			case svcrole.Platform:
+				if app != "" {
+					continue
+				}
 			}
 			raw, err := fx.st.NewServicePrincipalWithScopeContext(context.Background(), acct.ID, "walk-"+string(role)+"-"+app, app, role, rungs, commands, scope, "paul@keymail.dev", time.Now())
 			if err != nil {

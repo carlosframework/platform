@@ -10,3 +10,4 @@ wp-fleets-relay	Fleets and relay self-serve in the console	739
 wp-db-run	Database query and pull, non-interactive run, and door keys in the console	740
 wp-terminal	A browser terminal for run -it and console	741
 wp-import	Instance import through the console	742
+wp-platform-customers	The platform account's Customers section (platform accounts slice 3)	1289

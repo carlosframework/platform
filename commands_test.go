@@ -80,6 +80,9 @@ func TestTopLevelWordsUnchanged(t *testing.T) {
 		"canary",
 		// The box-local mailer (platform mail submission, Task 3).
 		"mailer",
+		// A platform account's customer accounts (platform accounts slice
+		// 1, Task 11).
+		"platform",
 		// Media conversion (plan 2, Task 10).
 		"media",
 	}

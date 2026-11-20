@@ -92,6 +92,10 @@ var submissionUngatedServeDoors = map[string]string{
 		"no process, so no build it serves can send mail",
 	"POST /api/cli/apps/{account}/{app}/domains": "a first route it declares is Kind static, which runs " +
 		"no process, so no build it serves can send mail",
+	"POST /api/cli/apps/{account}/{app}/platform-host": "it builds the create body itself with Kind static " +
+		"and refuses a channel whose head is not a static site, so the route it mints runs no process and " +
+		"no build it serves can send mail; its write is the instance-create handler's, which still calls " +
+		"judgeServing under the app lock, and that judgement passes a static record (servingRecord)",
 }
 
 // Not serve doors, and so in neither list (the guard finds none of them

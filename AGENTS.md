@@ -599,6 +599,19 @@ unchanged.
   comparison spelled `"ETag"` matches nothing. Ordering is load-bearing too:
   recorder ABOVE the compressor (cache stores identity), usage counter BELOW it
   (tenants are billed for wire bytes), wrap site AFTER the upgrade branch.
+- **A credential never mints a credential, with one exception.** The
+  services, instance-token, door-key and email-credential doors are closed to
+  every role (`closedDoors`, `mintDoors` in
+  `internal/console/svcroutes_test.go`), so no credential can mint, rotate or
+  revoke one. The one exception is the platform door
+  `POST /api/cli/platform/{account}/customers/{customer}/credentials`
+  (platform accounts spec §6.2, accepted by Paul 2026-11-19). Its limits:
+  only the `platform` role reaches it; what it mints is bound to one customer
+  account linked to that platform; it lives at most 24 hours; the minted
+  credential (role Publish or Deploy, kind `platform`) can never reach any
+  mint door; and it is checked against the platform's grant generation on
+  every request, so revoking the grant ends it. Widening any of these needs
+  Paul.
 - **Console security gates are ordered**: session → CSRF → owner (byte-identical
   404) → `requireFreshAuth` LAST. A non-member must never get a redirect that
   confirms an account exists.

@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"fmt"
+	"log"
 	"net/http"
 	"time"
 
@@ -72,7 +73,9 @@ func (r billingRefusal) Error() string { return "billing: refused: " + r.Key }
 // place the exempt ops account (planExempt) is refused billing: for it the
 // answer is errBillingExempt, no lock and a release that does nothing, so
 // no billing work (a door, a pass, a webhook sync, an invite's seat) can
-// act on it. Every function that acts on billing state takes the hold
+// act on it. A linked account (platform accounts spec §8) is refused the
+// same way with errBillingPlatform, so none of them can give it a payment
+// customer. Every function that acts on billing state takes the hold
 // (TestBillingLockedHelpersNeverLock, TestBillingHoldMintedOnlyByHoldBilling).
 //
 //	h, release, err := s.holdBilling(acct)
@@ -82,15 +85,33 @@ func (s *Server) holdBilling(acct *Account) (billingHold, func(), error) {
 	if s.store.planExempt(acct.ID) {
 		return billingHold{}, func() {}, errBillingExempt
 	}
-	release := s.billing.locks.lock(acct.Sqid)
+	// No context reaches here: holdBilling's callers pass the account alone.
+	platform, _, err := s.store.AccountPlatform(context.Background(), acct.ID)
+	if err != nil {
+		return billingHold{}, func() {}, err
+	}
+	if platform != "" {
+		return billingHold{}, func() {}, errBillingPlatform
+	}
+	// The lock-order events (lockEvent, lifetimes.go): the hold is last in
+	// the order platform lifecycle, account/plan, billing (applocks.go).
+	lockEvent("billing", acct.Sqid, lockWaiting)
+	unlock := s.billing.locks.lock(acct.Sqid)
+	lockEvent("billing", acct.Sqid, lockHeld)
+	release := func() {
+		lockEvent("billing", acct.Sqid, lockReleased)
+		unlock()
+	}
 	return billingHold{sqid: acct.Sqid}, release, nil
 }
 
 // billingOwner is every billing door's entry (the routes under
 // /a/{sqid}/billing/, TestBillingDoorsEnterThroughBillingOwner): billing
 // off answers 404, then the owner gate, then the exempt ops account
-// (planExempt) goes back to its billing page with notice.exempt, before
-// any billing state is read or any form is looked at.
+// (planExempt) goes back to its billing page with notice.exempt, and a
+// linked account to its billing page with notice.platform naming the
+// platform that runs it (platform accounts spec §8), before any billing
+// state is read or any form is looked at.
 func (s *Server) billingOwner(w http.ResponseWriter, r *http.Request) (addr, raw string, acct *Account, ok bool) {
 	if s.billing == nil {
 		http.NotFound(w, r)
@@ -102,6 +123,23 @@ func (s *Server) billingOwner(w http.ResponseWriter, r *http.Request) (addr, raw
 	}
 	if s.store.planExempt(acct.ID) {
 		s.setFlash(w, "err", billingCopy[errBillingExempt.Key])
+		http.Redirect(w, r, billingPagePath(acct.Sqid), http.StatusSeeOther)
+		return "", "", nil, false
+	}
+	platform, err := s.linkedPlatform(r.Context(), acct)
+	if err != nil {
+		log.Printf("console: billing %s: platform link: %v", acct.Sqid, err)
+		s.setFlash(w, "err", billingCopy["change.failed"])
+		http.Redirect(w, r, billingPagePath(acct.Sqid), http.StatusSeeOther)
+		return "", "", nil, false
+	}
+	if platform != nil {
+		// A link to a platform with no live row here has no name to show.
+		notice := billingCopy[errBillingPlatform.Key]
+		if platform.Name != "" {
+			notice = fmt.Sprintf(billingCopy["notice.platform"], platform.Name)
+		}
+		s.setFlash(w, "err", notice)
 		http.Redirect(w, r, billingPagePath(acct.Sqid), http.StatusSeeOther)
 		return "", "", nil, false
 	}

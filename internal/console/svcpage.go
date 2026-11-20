@@ -183,7 +183,12 @@ func (s *Server) servicePane(p *page, acct *Account) {
 	} else {
 		p.Services = rows
 	}
+	// Not the platform role: platform access is API and CLI only (spec
+	// §2), and a platform credential is minted with carlos services.
 	for _, role := range svcrole.All() {
+		if role == svcrole.Platform {
+			continue
+		}
 		p.ServiceRoles = append(p.ServiceRoles, string(role))
 	}
 	p.ServiceRungs = deployRungs

@@ -1026,6 +1026,7 @@ type Config struct {
 
 // Server is the console's http.Handler.
 type Server struct {
+	platformSeams // platform accounts' lifecycle lock and test seams (platform_seams.go)
 	// mailCallerGaps holds caller-class sends not yet recorded (apisubmission.go).
 	mailCallerGaps mailCallerGapSet
 	// submissionSwitchHook, when set (tests only), is called by the email

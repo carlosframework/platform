@@ -1,0 +1,5 @@
+# Census overlay design-platform-accounts, written by census-propose (#369). census-ruling-design-platform-accounts, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-design-platform-accounts.md.
+# 0 body, 0 sites, 3 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	.	e02c312394bcb8f0c6cbae72847927ac0f8d4cf76b059516dfb437155a803327
+@coverage	internal/domains	7a54788493b1f0c89412d24604eaec2b5dee6d9ce078717cb9301e4468efab90
+@coverage	internal/svcrole	5d5177f2446a75afb22c4fe4f8c75464b5c433af928ad1c96fa7a160e2a01bb9

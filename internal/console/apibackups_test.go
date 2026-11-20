@@ -203,7 +203,12 @@ func TestAPIInstanceBackupsRoles(t *testing.T) {
 		if role == svcrole.Deploy || role == svcrole.Operate || role == svcrole.Admin {
 			continue
 		}
-		tok := backupsToken(t, fx.st, OpsAccountID, "no-"+string(role), "titogo", role)
+		var tok string
+		if role == svcrole.Platform {
+			tok = platformRoleToken(t, fx.st, "no-platform") // never app-bound, never ops's
+		} else {
+			tok = backupsToken(t, fx.st, OpsAccountID, "no-"+string(role), "titogo", role)
+		}
 		status, h, body := rawReq(t, http.MethodGet, u, tok, "")
 		want := `{"error":"this credential holds role \"` + string(role) + `\"; this door needs one of [admin deploy operate]"}` + "\n"
 		if status != http.StatusForbidden || h.Get("Content-Type") != "application/json" || body != want {

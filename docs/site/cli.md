@@ -2658,6 +2658,65 @@ carlos accounts plan --account bac --set free --sponsored limits.json --reason "
 
 Without `--set` it prints the plan, who set it and why, and every limit the account has. With `--set` it changes the plan and prints the result. `--reason` is required for a change. `--pack` can be repeated. `--sponsored` names a JSON file of limits; each one replaces the plan's limit where it is more generous.
 
+### carlos accounts platform
+
+Shows an account’s platform grant, or changes it. A platform account can create customer accounts and deploy into them for its own customers. It is a deployment-operator command.
+
+```sh
+carlos accounts platform --account bcd
+carlos accounts platform --account bcd --grant --max-customers 50 --plans free,personal --default-plan free --reason "agreed by email"
+carlos accounts platform --account bcd --revoke --reason "contract ended"
+```
+
+Turning platform access off stops the platform’s credentials at once. Its customers’ sites keep serving.
+
+#### A customer create that stays pending
+
+When a platform creates a customer account, the console first records a promise for the account. The promise holds the customer’s ref and a place in `--max-customers`. The console then writes the account to the deployment bucket and records it in the database. If the bucket and database disagree, the console stops the create and keeps the promise. Nothing else is written until an operator repairs the mismatch.
+
+While a promise is held, the console logs this line for every request from the platform:
+
+```text
+console: platform <platform>: pending customer create <mint id> held for account <id>: <reason>; repair the bucket or console
+```
+
+Only that platform’s create requests are affected. It can still list customers, update them and use its credentials. A create for the held ref fails. If the reason is `is in this console with no manifest in the bucket`, every create on that platform fails because the bucket gives each new create the same id. The promise counts towards `--max-customers` until it is repaired.
+
+Read the promise and account from the console’s database first:
+
+```text
+SELECT mint_id, platform, ref, name FROM platform_pending_mints WHERE mint_id = '<mint id>';
+SELECT id, sqid, name, created_at, platform, platform_ref, platform_mint, deleted_at FROM accounts WHERE id = <id>;
+```
+
+The account’s manifest is `accounts/<sqid>/account.json` in the deployment bucket.
+
+**The account has no manifest, or the create’s manifest is at its id.** The reason is `is in this console with no manifest in the bucket` or `is another account in this console`. Check that the manifest is missing, or that its `platform_mint` is the mint id and the account row’s `platform_mint` is not the mint id. Then restore the account’s manifest. Write `accounts/<sqid>/account.json` from the row: `id`, `sqid`, `name` and `created_at` as an RFC 3339 UTC time. Add `platform`, `platform_ref` and `platform_mint` when the row has them. Add `deleted_at` as an RFC 3339 UTC time when the row’s value is not 0.
+
+If the row has no `platform`, also add `owner`, using the account’s first owner from the console’s memberships table. Find it with this query:
+
+```text
+SELECT address FROM memberships WHERE account_id = <id> AND role = 'owner' ORDER BY added_at, address LIMIT 1;
+```
+
+If the query returns no address, stop and escalate. Do not write the manifest. A rebuilt console would give the account no owner. For an account with a `platform`, leave `owner` out. It has no owner until someone claims it.
+
+This replaces the create’s manifest if one is present. The platform’s next request creates the customer with a new id.
+
+**Another live customer holds the ref.** The reason starts with `holds ref` or `would take ref`. Check which account holds it:
+
+```text
+SELECT id, sqid, name, platform_mint FROM accounts WHERE platform = '<platform>' AND platform_ref = '<ref>' AND deleted_at = 0;
+```
+
+If it is the customer the platform intended, the promise is stale. Search the bucket’s account manifests for `"platform_mint":"<mint id>"`. If one has that value, add `deleted_at` with the current UTC time. Do not delete the manifest: an account id is never given out twice. Then remove the promise:
+
+```text
+DELETE FROM platform_pending_mints WHERE mint_id = '<mint id>';
+```
+
+After the repair, the log line stops, and `carlos platform customers list --platform <platform>` shows the expected count.
+
 ### carlos accounts subdomain
 
 Assigns a readable name to an account's app addresses, so `shop.bdq.oncarlos.com` also works as `shop.harbour.oncarlos.com`. Only platform operators can use it.
@@ -2901,6 +2960,33 @@ without the `CARLOS_SERVICE_TOKEN=` the human output puts in front of it:
 carlos services create --role publish --app hello --json ci-shipper \
   | jq -r .secret | carlos secrets set --app hello CARLOS_SERVICE_TOKEN -
 ```
+
+### carlos platform
+
+Runs customer accounts from a platform account: `customers` creates and manages them, and `credentials` mints a credential for deploying into one.
+
+#### carlos platform customers
+
+Creates and manages the customer accounts a platform account runs. Each customer account is a full account of its own, with nobody signed in to it.
+
+```sh
+carlos platform customers create --platform bcd --name shop --ref 4812
+carlos platform customers list --platform bcd
+carlos platform customers show --platform bcd --ref 4812
+carlos platform customers update --platform bcd --customer bdf --plan personal
+```
+
+`--ref` is your own id for the customer. Creating again with the same ref returns the same account. Without `--ref`, a create retried after a timeout can make a second account, so pass `--ref` when your server retries.
+
+#### carlos platform credentials
+
+Mints a short-lived credential for one customer account, for deploying into it.
+
+```sh
+carlos platform credentials mint --platform bcd --customer bdf --json
+```
+
+It lasts an hour unless you pass `--ttl`, up to 24 hours. It works only in that one account. It stops working when the platform’s access is turned off, or when the platform credential that minted it is revoked or rotated. Use it as `CARLOS_SERVICE_TOKEN`.
 
 ### carlos add
 

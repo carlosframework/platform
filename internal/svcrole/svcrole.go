@@ -71,16 +71,25 @@ const (
 	// plain registration can admit it and Admin's union never carries it
 	// (implementation/team-scoped-credentials.md §2).
 	Team Role = "team"
-	// Admin is the union of every role except Run and Team, plus ledgers,
-	// store and place. It is NOT "everything harmless": store grant mints a
-	// path-scoped IAM user, which is a real handover. Run is reachable only
-	// through Exactly, and Team only through Scoped, so an Admin principal
-	// cannot start a run or act inside a team's scope by being Admin.
+	// Platform is a platform account's credential: it creates customer
+	// accounts linked to its platform account and mints short-lived
+	// credentials for them. It is deliberately outside the union Admin
+	// stands for: Admin service credentials do not reach platform doors.
+	// Allow refuses it (it panics), because every Allow set carries Admin;
+	// a door admits it only by being registered through Exactly(Platform)
+	// (spec 2026-11-19-platform-accounts-design.md).
+	Platform Role = "platform"
+	// Admin is the union of every role except Run, Team and Platform, plus
+	// ledgers, store and place. It is NOT "everything harmless": store grant
+	// mints a path-scoped IAM user, which is a real handover. Run and
+	// Platform are reachable only through Exactly, and Team only through
+	// Scoped, so an Admin principal cannot start a run, act for a platform
+	// account, or act inside a team's scope by being Admin.
 	Admin Role = "admin"
 )
 
 // catalogue is the whole vocabulary, in the order All returns it.
-var catalogue = []Role{Publish, Deploy, Instance, Operate, Service, Run, Team, Admin}
+var catalogue = []Role{Publish, Deploy, Instance, Operate, Service, Run, Team, Platform, Admin}
 
 // All returns the catalogue. The slice is copied so a caller cannot edit the
 // vocabulary by writing through it.
@@ -145,6 +154,12 @@ func Allow(roles ...Role) Set {
 			// to prevent. Fail loud at registration, like a typo.
 			panic("svcrole: Allow called with the run role, which Admin must not reach; use Exactly(Run)")
 		}
+		if r == Platform {
+			// Same cut as Run's: Allow(Platform) would let an administrator
+			// through a platform door, and Admin service credentials must
+			// not reach those.
+			panic("svcrole: Allow called with the platform role, which Admin must not reach; use Exactly(Platform)")
+		}
 		if r == Team {
 			// A team door is a scoped door: the console's cliScopedRoute
 			// is the only registration that may admit Team, because it is
@@ -160,8 +175,8 @@ func Allow(roles ...Role) Set {
 }
 
 // Exactly builds the Set for a door that admits ONLY the roles listed. Unlike
-// Allow it does not add Admin: this is how a role outside Admin's union (Run)
-// is granted to a door, and how a door says "no administrator either".
+// Allow it does not add Admin: this is how a role outside Admin's union (Run,
+// Platform) is granted to a door, and how a door says "no administrator either".
 //
 // Like Allow, it panics on an unparseable role, for the same reason: a
 // dropped role would be a door silently narrowed. Called with no arguments it

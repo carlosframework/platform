@@ -123,6 +123,14 @@ func auditActor(p Principal, acct *Account) string {
 		// A linked deployment, never the person who approved the link.
 		return "link:" + acct.Sqid + "/" + p.LinkID
 	}
+	if p.Platform != "" && p.Role != svcrole.Platform {
+		// A per-customer credential (kind platform): its platform and the
+		// handle of whoever minted it, so a customer's history names the
+		// platform that acted (platform accounts spec §6.2). The platform
+		// credential itself carries a platform too, and stays service:
+		// below, on its own account.
+		return "platform:" + p.Platform + "/" + p.Name
+	}
 	if p.Name == "" {
 		// A legacy kind='app' row has no name; keep the string the audit
 		// trail has always written for it, so old rows and new rows about
@@ -339,7 +347,9 @@ func (s *Server) apiAccount(w http.ResponseWriter, r *http.Request) (string, *Ac
 // a service whether the path it named is its own.
 //
 // It is the INNER of two walls at the doors whose subject is a human act:
-// minting a credential (a credential may never mint a credential) and
+// minting a credential (a credential may never mint a credential; the one
+// exception and its limits are in AGENTS.md, "Rules this repo has paid
+// for") and
 // enabling instances (the manifest is standing policy about what may be
 // brought into existence). Both are registered with the zero Set, so no role
 // reaches either — and THAT registration is the load-bearing wall. The role
