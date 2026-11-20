@@ -240,6 +240,24 @@ type Probes struct {
 	// NamedUnits is root's last named-units record, read by the agent from
 	// the public root store; nil when root has written none.
 	NamedUnits *NamedUnitsStatus
+	// SeedsFloor is the box's seeds protocol floor as it advertises it in
+	// the edges file, so the console can read the same facts for a fleet
+	// (seeded-create D3). nil when the box did not say.
+	SeedsFloor *SeedsFloorReport
+}
+
+// SeedsFloorReport is the seven facts the console's region seeds check reads
+// (internal/console/seedfloor.go), carried in the heartbeat so the fleet
+// check can apply the same rule. Written by host.seedsFloorFields, the same
+// code that fills the edges file.
+type SeedsFloorReport struct {
+	Protocol             int    `json:"protocol"`                   // the build's seeds.ProtocolVersion
+	MinRelease           string `json:"min_release,omitempty"`      // armed floor; "" = none armed
+	PrevAllowedFor       string `json:"prev_allowed_for,omitempty"` // carlos.prev's verdict
+	FloorState           string `json:"floor_state,omitempty"`      // root floor guard
+	FloorGeneration      uint64 `json:"floor_generation,omitempty"`
+	MovesFloorState      string `json:"moves_floor_state,omitempty"`
+	MovesFloorGeneration uint64 `json:"moves_floor_generation,omitempty"`
 }
 
 // OfflineMoveFacts is what a box that can take part in an offline move
@@ -860,6 +878,9 @@ type BoxMetrics struct {
 	// carried in the heartbeat the agent already publishes. Omitted when root
 	// has written none.
 	NamedUnits *NamedUnitsStatus `json:"named_units,omitempty"`
+	// SeedsFloor is Probes.SeedsFloor: the seeds protocol floor facts a
+	// fleet's seed door reads. Omitted when the box did not say.
+	SeedsFloor *SeedsFloorReport `json:"seeds_floor,omitempty"`
 }
 
 // UpdateSettingsProtocol is the BoxMetrics.UpdateSettings a binary reports
@@ -1302,7 +1323,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		len(routeDBBytes) > 0 || p.Layout != nil || len(p.ConfigRefusals) > 0 || len(p.ReleaseRefusals) > 0 || len(p.ProofWaits) > 0 || p.Rollout != nil || p.ConfigGuard != "" ||
 		p.Alerts != nil || p.GeoIP != nil || p.HeldStreams != nil || len(p.BuildStates) > 0 || p.BuildStatesErr != "" ||
 		p.DemoClaimSeedReady || p.DemoMovedReady || p.UpdateSettings != 0 || len(p.Updates) > 0 || len(p.Egress) > 0 || p.SizeCommittedMiB != nil ||
-		p.MailerArmed || p.OfflineMove != nil || p.NamedUnits != nil {
+		p.MailerArmed || p.OfflineMove != nil || p.NamedUnits != nil || p.SeedsFloor != nil {
 		var capabilities []string
 		if p.DemoClaimSeedReady {
 			capabilities = append(capabilities, seeds.DemoClaimCapability)
@@ -1363,6 +1384,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 			MailerArmed:      p.MailerArmed,
 			OfflineMove:      p.OfflineMove,
 			NamedUnits:       p.NamedUnits,
+			SeedsFloor:       p.SeedsFloor,
 		}
 	}
 

@@ -25,7 +25,7 @@ func TestWiredRollbackReadsAndRemovesTheLocalSeed(t *testing.T) {
 		t.Fatal(err)
 	}
 	db := filepath.Join(dir, "shop-1.example.com.db")
-	gone := []string{db, db + "-wal", db + "-shm", db + activator.SeedMarkerSuffix, filepath.Join(dir, ".seed-sd_x.tmp")}
+	gone := []string{db, db + "-wal", db + "-shm", db + activator.SeedMarkerSuffix, filepath.Join(dir, ".seed-shop-1.example.com.db-sd_x.tmp")}
 	for _, p := range gone {
 		body := "data"
 		if p == db+activator.SeedMarkerSuffix {

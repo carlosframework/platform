@@ -27,12 +27,19 @@ import (
 // 2 adds fresh demo-claim seeds. The ordinary doors still accept protocol 1.
 //
 // 3 adds file seeds: a box that places, and rolls back, a region file seed.
-const ProtocolVersion = 3
+//
+// 4 adds fleet file seeds: a box that places, and rolls back, a file seed on
+// a customer fleet (fleet seeded create design §3.4).
+const ProtocolVersion = 4
 
 // FileSeedProtocol is the protocol a region file seed needs of every box in
 // its region (fleet seeded create plan D1). A fleet file seed needs a higher
 // one, added with the fleet release.
 const FileSeedProtocol = 3
+
+// FleetFileSeedProtocol is what a fleet file seed needs of every box in the
+// fleet (plan D1).
+const FleetFileSeedProtocol = 4
 
 // RequiredProtocol is what the console requires every box in the region to
 // report before it writes any seed state (spec §3.3).

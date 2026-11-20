@@ -138,3 +138,56 @@ func ParseSnapshotKey(key string) (host, id string, ok bool) {
 	}
 	return parts[0], parts[1], true
 }
+
+// fleetPrefix is apps/<sqid>/<app>/seeds/ for valid parts, else "". It uses
+// controlname directly (release.ValidAccount and ValidApp delegate to it), as
+// release imports a great deal this package should not.
+func fleetPrefix(sqid, app string) string {
+	if !controlname.ValidAccount(sqid) || !controlname.ValidApp(app) {
+		return ""
+	}
+	return "apps/" + sqid + "/" + app + "/seeds/"
+}
+
+// FleetSnapshotsPrefix is one app's fleet seeds: apps/<sqid>/<app>/seeds/
+// (the sweep's listing). Bad parts yield seeds/!invalid/, which names nothing.
+func FleetSnapshotsPrefix(sqid, app string) string {
+	if p := fleetPrefix(sqid, app); p != "" {
+		return p
+	}
+	return HostPrefix("")
+}
+
+// FleetSnapshotPrefix is one fleet file seed's prefix in the deployment
+// bucket: apps/<sqid>/<app>/seeds/<host>/<id>/. Inputs that fail
+// ValidAccount, ValidApp or Check yield seeds/!invalid/invalid/, as
+// SnapshotPrefix does, so no key built here leaves the seed's own prefix.
+func FleetSnapshotPrefix(sqid, app, host, id string) string {
+	p := fleetPrefix(sqid, app)
+	if p == "" || Check(host, id) != nil {
+		return SnapshotPrefix("", "")
+	}
+	return p + host + "/" + id + "/"
+}
+
+// FleetSnapshotKey is one fleet seed's snapshot under FleetSnapshotPrefix.
+func FleetSnapshotKey(sqid, app, host, id string) string {
+	return FleetSnapshotPrefix(sqid, app, host, id) + snapshotName
+}
+
+// ParseFleetSnapshotKey is FleetSnapshotKey's inverse. Anything else does
+// not parse.
+func ParseFleetSnapshotKey(key string) (sqid, app, host, id string, ok bool) {
+	rest, found := strings.CutPrefix(key, "apps/")
+	if !found {
+		return "", "", "", "", false
+	}
+	parts := strings.Split(rest, "/")
+	if len(parts) != 6 || parts[2] != "seeds" || parts[5] != snapshotName {
+		return "", "", "", "", false
+	}
+	if fleetPrefix(parts[0], parts[1]) == "" || Check(parts[3], parts[4]) != nil {
+		return "", "", "", "", false
+	}
+	return parts[0], parts[1], parts[3], parts[4], true
+}

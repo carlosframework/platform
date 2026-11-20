@@ -219,7 +219,7 @@ func TestStoreSeedObjectsOpensTheSnapshotKey(t *testing.T) {
 	if _, err := data.Put(ctx, seeds.SnapshotKey("shop-1.example.com", id), []byte("db-bytes"), ""); err != nil {
 		t.Fatal(err)
 	}
-	rc, err := storeSeedObjects{data}.Open(ctx, "shop-1.example.com", id)
+	rc, err := storeSeedObjects{data}.Open(ctx, "", "", "shop-1.example.com", id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +228,7 @@ func TestStoreSeedObjectsOpensTheSnapshotKey(t *testing.T) {
 	if string(b) != "db-bytes" {
 		t.Fatalf("read %q", b)
 	}
-	if _, err := (storeSeedObjects{data}).Open(ctx, "shop-1.example.com", "../x"); err == nil {
+	if _, err := (storeSeedObjects{data}).Open(ctx, "", "", "shop-1.example.com", "../x"); err == nil {
 		t.Fatal("a malformed id opened something")
 	}
 }

@@ -87,7 +87,7 @@ func TestAnAbortedImportsKeyDoesNotOutliveItsRollback(t *testing.T) {
 	if err := RetireSeedKey(rt.DBPath, rt.Host, before); err != nil {
 		t.Fatalf("RetireSeedKey: %v", err)
 	}
-	if err := PurgeSeedLocal(rt.DBPath); err != nil {
+	if err := PurgeSeedLocal(filepath.Dir(rt.DBPath), rt.DBPath, LayoutNested); err != nil {
 		t.Fatal(err)
 	}
 	for _, n := range []string{rt.Host + ".env", rt.Host + instancekey.AdoptionSuffix} {
@@ -156,7 +156,7 @@ func TestRetireSeedKeyLeavesWhatPredatesTheImport(t *testing.T) {
 		if err := RetireSeedKey(rt.DBPath, rt.Host, before); err != nil {
 			t.Fatal(err)
 		}
-		if err := PurgeSeedLocal(rt.DBPath); err != nil {
+		if err := PurgeSeedLocal(filepath.Dir(rt.DBPath), rt.DBPath, LayoutNested); err != nil {
 			t.Fatal(err)
 		}
 		if got, err := os.ReadFile(envPath); err != nil || string(got) != string(predating) {

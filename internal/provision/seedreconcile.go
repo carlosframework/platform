@@ -69,6 +69,11 @@ type SeedHooks struct {
 	// It never removes a key or a line that predates the import, and it is
 	// not part of RemoveLocal. Nothing there is not an error.
 	RetireKey func(dbPath, host, envBefore string) error
+
+	// Fleet is a customer-fleet box's file seed hooks (fleet seeded create
+	// design §3.6, seedfleet.go). Nil off a fleet. Nil on a fleet: no file
+	// seed is minted there, and an aborted one keeps its hostname.
+	Fleet *FleetSeedHooks
 }
 
 type seedVerdict int
@@ -148,8 +153,8 @@ func seedAction(rec Record, row *registry.Route, cfg ReconcileConfig, nested fun
 			log.Printf("provision: %s: not minting a seeded instance: its record does not describe a hibernating instance", rec.Host)
 			return seedSkip
 		}
-		if ok, err := nested(); err != nil || !ok {
-			log.Printf("provision: %s: not minting a seeded instance: this box does not mint nested (%v)", rec.Host, err)
+		if why := seedMintRefusal(rec, cfg, nested); why != "" {
+			log.Printf("provision: %s: not minting a seeded instance: %s", rec.Host, why)
 			return seedSkip
 		}
 		return seedOrdinary
@@ -241,9 +246,18 @@ func abortRetiresRow(rec Record) bool {
 // A host or id that fails seeds.Check names no snapshot (no valid key
 // could hold one), so nothing is deleted and the record is still rolled
 // back.
+//
+// A file seed on a customer-fleet box takes none of that path: its abort is
+// finished by rollbackFleetFileSeed alone (fleet seeded create design §3.6).
 func finishAbortedSeed(ctx context.Context, s release.Store, reg *registry.Registry, cfg ReconcileConfig, rec Record) {
 	if cfg.DryRun {
 		log.Printf("provision: dry-run: would finish aborted seed %s of %s", rec.Seed.ID, rec.Host)
+		return
+	}
+	// On a customer-fleet box a file seed's hostname is released by one
+	// function and by nothing below: no snapshot delete, no record write.
+	if fleetFileSeed(cfg, rec) {
+		rollbackFleetFileSeed(ctx, reg, cfg, rec)
 		return
 	}
 	if abortRetiresRow(rec) && !purgeAbortedFromLocal(ctx, reg, cfg, rec) {

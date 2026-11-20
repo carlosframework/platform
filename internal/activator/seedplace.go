@@ -16,14 +16,18 @@ import (
 	"github.com/carlosframework/platform/internal/instancefs"
 	"github.com/carlosframework/platform/internal/layout/pubclass"
 	"github.com/carlosframework/platform/internal/lease"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/seeds"
 )
 
-// SeedObjects reads a seed's snapshot, seeds/<host>/<id>/snapshot.db, from
-// this box's own region data bucket.
+// SeedObjects reads a seed's snapshot. A region box reads
+// seeds/<host>/<id>/snapshot.db from its own region data bucket and ignores
+// the account and app. A customer-fleet box reads the seed file's key under
+// apps/<account>/<app>/ through the store door (fleet seeded create design
+// §3.3, §3.5).
 type SeedObjects interface {
-	Open(ctx context.Context, host, id string) (io.ReadCloser, error)
+	Open(ctx context.Context, acct, app, host, id string) (io.ReadCloser, error)
 }
 
 // SeedMarkerSuffix names the installation evidence beside a placed
@@ -47,17 +51,31 @@ var (
 type SeedPlacementError struct {
 	Sentence string
 	Err      error
+	// code is set on a failure no retry can fix: the reason a fleet box
+	// reports for a seed file (reportSeedFailure). "" is retried.
+	code string
 }
 
 func (e *SeedPlacementError) Error() string { return e.Sentence }
 func (e *SeedPlacementError) Unwrap() error { return e.Err }
 
 func seedMismatch(host string) error {
-	return &SeedPlacementError{Sentence: fmt.Sprintf("%s could not start from its seed: the snapshot's length or sha256 does not match its record.", host)}
+	return &SeedPlacementError{Sentence: fmt.Sprintf("%s could not start from its seed: the snapshot's length or sha256 does not match its record.", host),
+		code: provision.SeedCodeMismatch}
 }
 
+// seedNotDB is a snapshot the integrity check did not pass. The sentence is
+// the same whatever the cause, as it always was. The code, which makes a
+// fleet box report the seed as failed for good, is set only when the check
+// gave a verdict on the contents (lease.CheckSaysDamaged). A check that
+// could not run to an answer (I/O, permissions, a busy database) carries no
+// code: the wake fails and the next one checks again.
 func seedNotDB(host string, err error) error {
-	return &SeedPlacementError{Sentence: fmt.Sprintf("%s could not start from its seed: the snapshot is not a database that passes an integrity check.", host), Err: err}
+	e := &SeedPlacementError{Sentence: fmt.Sprintf("%s could not start from its seed: the snapshot is not a database that passes an integrity check.", host), Err: err}
+	if lease.CheckSaysDamaged(err) {
+		e.code = provision.SeedCodeNotADatabase
+	}
+	return e
 }
 
 func seedUnread(host string, err error) error {
@@ -98,7 +116,11 @@ func seedRestores(src *seeds.RowSeed) bool {
 // instancefs, so no symlink there is followed.
 func (b *ExecBackend) seededRestore(ctx context.Context, rt registry.Route, src *seeds.RowSeed) (bool, error) {
 	host := rt.Host
+	// fleet: a file seed this customer-fleet box has still to place, which
+	// has rules of its own (seedfleet.go).
+	fleet := b.fleetFileSeed(src)
 	fail := func(err error) (bool, error) {
+		b.reportSeedFailure(ctx, rt, src, err)
 		var spe *SeedPlacementError
 		if errors.As(err, &spe) && spe.Err != nil {
 			log.Printf("activator: %s: seed %s: %v: %v", host, src.ID, err, spe.Err)
@@ -130,8 +152,11 @@ func (b *ExecBackend) seededRestore(ctx context.Context, rt registry.Route, src 
 	// marker is written to name the seed (final review carry item): the
 	// rollback's missing-row purge and an aborted seed's local purge decide
 	// by the marker, and a database with none is left in place.
+	//
+	// An unplaced fleet file seed never reads staging (R3-2): its restore
+	// runs with staging promotion off.
 	restoreOwn := func() (bool, error) {
-		fresh, err := b.restorePlain(ctx, rt)
+		fresh, err := b.restorePlainStaging(ctx, rt, !fleet)
 		if err != nil {
 			return false, err
 		}
@@ -157,6 +182,12 @@ func (b *ExecBackend) seededRestore(ctx context.Context, rt registry.Route, src 
 		return fail(seedRefusedClaim(host))
 	}
 	paths := b.pathsFor(rt)
+	// Nested only, for every seed on every box, a customer fleet's
+	// included (design §2 ruling 3 as changed after Task 10's review round
+	// 3): in a flat directory every other app on the box can replace what
+	// a cleanup is working on. A nested instance is confined by its mount
+	// namespace, which narrows that; what is left is the limit written on
+	// provision.rollbackFleetFileSeed.
 	if paths.layout != LayoutNested {
 		return fail(seedRefusedFlat(host))
 	}
@@ -167,6 +198,14 @@ func (b *ExecBackend) seededRestore(ctx context.Context, rt registry.Route, src 
 		return fail(seedPlaceFailed(host, err))
 	}
 
+	// A fleet file seed is refused while anything is staged for its host,
+	// before the replica question (R3-2).
+	if fleet {
+		if err := b.fleetSeedStagingRefusal(ctx, host); err != nil {
+			return fail(err)
+		}
+	}
+
 	// Step 1: a replica of its own means this host was placed already. A
 	// listing that cannot tell fails the wake: read as "no replica", it
 	// would place the snapshot over a lineage that exists.
@@ -175,6 +214,26 @@ func (b *ExecBackend) seededRestore(ctx context.Context, rt registry.Route, src 
 		return fail(fmt.Errorf("seed fallback for %s: cannot tell whether it has a replica of its own: %w", host, err))
 	}
 	if has {
+		// On a fleet the replica is this seed's only when this seed's own
+		// placement, the database with its marker, is still at the row's
+		// path (R2-2, fleetSeedNotOwn). Without, nothing is restored.
+		//
+		// That is a decision to keep a local copy, so it is made under the
+		// start rule like the one further down: an earlier seed command's
+		// obligation is answered first, and a labelled row's copy that is
+		// not kept under its current assignment is set aside before it can
+		// count as proof. restoreOwn then asks startAllowed for the copy.
+		if fleet {
+			if err := b.settleSeedObligation(ctx, rt, paths.dbPath); err != nil {
+				return fail(err)
+			}
+			if err := b.reconcileAssignment(rt, paths.dbPath); err != nil {
+				return fail(err)
+			}
+			if placed, err := seedPlacedAt(dir, base, src.ID); err != nil || !placed {
+				return fail(fleetSeedNotOwn(host, paths.dbPath, err))
+			}
+		}
 		if _, err := restoreOwn(); err != nil {
 			return false, err
 		}
@@ -240,10 +299,10 @@ func (b *ExecBackend) seededRestore(ctx context.Context, rt registry.Route, src 
 	// Anything else is purged before the fetch: another seed's database,
 	// one with no marker, their WAL and SHM, the marker, litestream's
 	// metadata, and an earlier fetch's leftovers.
-	if err := purgeSeedTarget(dir, base); err != nil {
+	if err := purgeSeedTarget(dir, base, paths.layout == LayoutNested); err != nil {
 		return fail(seedPlaceFailed(host, err))
 	}
-	if err := b.placeSeed(ctx, host, src, dir, base); err != nil {
+	if err := b.placeSeed(ctx, rt, src, dir, base); err != nil {
 		return fail(err)
 	}
 	// The placed snapshot is this assignment's copy now (startrule.go).
@@ -270,7 +329,7 @@ func (b *ExecBackend) seededRestore(ctx context.Context, rt registry.Route, src 
 //
 // A relative path is no seeded path (seeded rows are always given the
 // nested, absolute one), so it is left to the restore as before.
-func reconcileSeedMarker(rt registry.Route, dbPath string) error {
+func reconcileSeedMarker(rt registry.Route, dbPath string, layout Layout) error {
 	if !filepath.IsAbs(dbPath) {
 		return nil
 	}
@@ -287,7 +346,7 @@ func reconcileSeedMarker(rt registry.Route, dbPath string) error {
 	if err != nil {
 		return err
 	}
-	if err := purgeSeedTarget(dir, base); err != nil {
+	if err := purgeSeedTarget(dir, base, layout == LayoutNested); err != nil {
 		return fmt.Errorf("restore %s: purge what seed %s left at %s: %w", rt.Host, marker, dbPath, err)
 	}
 	log.Printf("activator: %s: %s held seed %s's marker, not this route's (seed %q): purged before the restore", rt.Host, dbPath, marker, own)
@@ -325,8 +384,11 @@ func notAPlacedFile(err error) bool {
 }
 
 // seedTempName is where a seed's snapshot is fetched to, in the instance
-// directory. The id is a seed id (seeds.Check), one clean path element.
-func seedTempName(id string) string { return ".seed-" + id + ".tmp" }
+// directory. base is the database's file name (<host>.db) and id a seed id
+// (seeds.Check), so the name is one clean path element. It carries base
+// because a flat fleet directory holds many instances: a purge for one must
+// not remove another's fetch in flight (fleet seeded create plan Task 9).
+func seedTempName(base, id string) string { return ".seed-" + base + "-" + id + ".tmp" }
 
 // PurgeSeedLocal removes an instance's local database at dbPath and
 // everything beside it that could stand in for one (purgeSeedTarget): the
@@ -335,15 +397,45 @@ func seedTempName(id string) string { return ".seed-" + id + ".tmp" }
 // rollback's local removal (seeded-instances spec §5.6 step 3), run after
 // the host is fenced and stopped. A directory that is not there holds
 // nothing, so a second run, or one for an instance never woken, is done.
-func PurgeSeedLocal(dbPath string) error {
+//
+// layout is the instance's: only a nested directory holds a single instance,
+// so only there may a purge remove an old-style ".seed-sd_*.tmp" name,
+// which says no instance.
+//
+// The purge and its proof are instancefs.PurgeProven's: the directory and
+// an ancestor are opened once, with no symlink followed, and held; the
+// listing, the removals and the check that nothing is left go through
+// those descriptors; and nil means the path still names the directory that
+// was purged. "Not there" is decided beneath the ancestor's descriptor. The
+// ancestor is dataDir, the box's data directory, for a database beneath it
+// (every flat and nested row), so a nested directory never made on a flat
+// box is simply absent. For any other path it is the directory's parent,
+// which must then exist.
+func PurgeSeedLocal(dataDir, dbPath string, layout Layout) error {
 	dir, base, err := splitDBPath(dbPath)
 	if err != nil {
 		return err
 	}
-	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
-		return nil
+	root, rel := filepath.Dir(dir), filepath.Base(dir)
+	if r, err := filepath.Rel(dataDir, dir); dataDir != "" && err == nil && filepath.IsLocal(r) {
+		root, rel = dataDir, r
 	}
-	return purgeSeedTarget(dir, base)
+	return instancefs.PurgeProven(root, rel, provision.SeedLocalName(base, layout == LayoutNested))
+}
+
+// PurgeSeedLocalFor is PurgeSeedLocal for rt's database. Whether the
+// directory is a nested one, which holds a single instance and so may lose
+// its old-style temp names, is decided by the path's shape: rt.DBPath is
+// the host's nested database path. Not by classifying the row: the
+// rollbacks hand this a route they built from a path, with no socket,
+// which classifies as neither flat nor nested, and their leftover
+// ".seed-sd_*.tmp" files would then never be removed.
+func (b *ExecBackend) PurgeSeedLocalFor(rt registry.Route) error {
+	layout := LayoutForeign
+	if rt.DBPath == provision.NestedDBPath(b.DataDir, rt.Host) {
+		layout = LayoutNested
+	}
+	return PurgeSeedLocal(b.DataDir, rt.DBPath, layout)
 }
 
 // ReadSeedMarker is the seed id the <db>.seed marker beside dbPath names,
@@ -383,26 +475,14 @@ func splitDBPath(dbPath string) (dir, base string, err error) {
 }
 
 // purgeSeedTarget removes everything at and beside dir/base that could
-// stand in for a seed's database: what PurgeLocalDBArtifacts removes in its
-// full form, the marker, and any seed temp file, through instancefs.
-func purgeSeedTarget(dir, base string) error {
-	names := []string{base, base + "-wal", base + "-shm", base + SeedMarkerSuffix,
-		base + "-litestream", ".activator-" + base + "-litestream"}
-	ents, err := os.ReadDir(dir)
-	if err != nil {
-		return err
-	}
-	for _, e := range ents {
-		if n := e.Name(); strings.HasPrefix(n, ".seed-sd_") && strings.Contains(n, ".tmp") {
-			names = append(names, n)
-		}
-	}
-	for _, n := range names {
-		if err := instancefs.RemoveAllBeneath(dir, n); err != nil {
-			return err
-		}
-	}
-	return nil
+// stand in for a seed's database (provision.SeedLocalName: what
+// PurgeLocalDBArtifacts removes in its full form, the marker, and any seed
+// temp file of this database, any seed id), and proves it gone, through
+// instancefs.PurgeProven on dir's own held descriptor. legacyTemps also
+// removes the old-style ".seed-sd_*.tmp" names, which name no instance; the
+// caller passes it only for a nested directory, which holds one.
+func purgeSeedTarget(dir, base string, legacyTemps bool) error {
+	return instancefs.PurgeProven(dir, ".", provision.SeedLocalName(base, legacyTemps))
 }
 
 // placeSeed fetches and checks the snapshot, then writes the marker and
@@ -417,14 +497,15 @@ func purgeSeedTarget(dir, base string) error {
 // entry renamed onto dir/base must still be it. Anything else is refused,
 // and a refusal after the rename removes the marker and the database, so no
 // unchecked file is ever kept as this seed.
-func (b *ExecBackend) placeSeed(ctx context.Context, host string, src *seeds.RowSeed, dir, base string) error {
-	tmp := seedTempName(src.ID)
+func (b *ExecBackend) placeSeed(ctx context.Context, rt registry.Route, src *seeds.RowSeed, dir, base string) error {
+	host := rt.Host
+	tmp := seedTempName(base, src.ID)
 	defer func() {
 		for _, n := range []string{tmp, tmp + "-wal", tmp + "-shm"} {
 			_ = instancefs.RemoveAllBeneath(dir, n)
 		}
 	}()
-	wrote, err := b.fetchSeed(ctx, host, src, dir, tmp)
+	wrote, err := b.fetchSeed(ctx, rt, src, dir, tmp)
 	if err != nil {
 		return err
 	}
@@ -489,8 +570,9 @@ func sameFileAt(dir, name string, want os.FileInfo) error {
 // sha256 against the row as it writes, and returns the identity of the file
 // it wrote. It reads at most one byte more than the row records, so an
 // oversized object is refused without being read.
-func (b *ExecBackend) fetchSeed(ctx context.Context, host string, src *seeds.RowSeed, dir, tmp string) (os.FileInfo, error) {
-	rc, err := b.Seeds.Open(ctx, host, src.ID)
+func (b *ExecBackend) fetchSeed(ctx context.Context, rt registry.Route, src *seeds.RowSeed, dir, tmp string) (os.FileInfo, error) {
+	host := rt.Host
+	rc, err := b.Seeds.Open(ctx, rt.Account, rt.App, host, src.ID)
 	if err != nil {
 		return nil, seedUnread(host, err)
 	}

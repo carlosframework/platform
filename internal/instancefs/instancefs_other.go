@@ -88,3 +88,10 @@ func RemoveAllBeneath(dir, name string) error {
 	}
 	return errors.ErrUnsupported
 }
+
+func PurgeProven(root, rel string, match func(name string) bool) error {
+	if _, err := cleanRel(rel); err != nil {
+		return err
+	}
+	return errors.ErrUnsupported
+}

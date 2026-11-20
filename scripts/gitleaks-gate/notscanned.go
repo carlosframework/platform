@@ -29,6 +29,7 @@ var notScanned = []string{
 	"internal/provision/edge_asset_cache_1_census_test.go",
 	"internal/provision/fleet_public_routes_census_test.go",
 	"internal/provision/fleet_seeded_create_1_census_test.go",
+	"internal/provision/fleet_seeded_create_2_census_test.go",
 	"internal/provision/instance_egress_sizes_census_test.go",
 	"internal/provision/instance_restore_658_census_test.go",
 	"internal/provision/linked_deployments_slice1_census_test.go",

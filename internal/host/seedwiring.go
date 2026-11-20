@@ -19,12 +19,16 @@ import (
 	"github.com/carlosframework/platform/internal/seeds"
 )
 
-// storeSeedObjects reads seed snapshots from this box's data bucket.
+// storeSeedObjects reads seed snapshots from this box's data bucket. A
+// customer-fleet box reads them from the deployment store instead
+// (fleetSeedObjects).
 type storeSeedObjects struct{ s release.Store }
 
 // Open streams seeds/<host>/<id>/snapshot.db. A store that cannot stream is
-// refused rather than read whole: a seed can be gigabytes.
-func (o storeSeedObjects) Open(ctx context.Context, host, id string) (io.ReadCloser, error) {
+// refused rather than read whole: a seed can be gigabytes. The account and
+// app are a fleet reader's (activator.SeedObjects): a region snapshot's key
+// has neither.
+func (o storeSeedObjects) Open(ctx context.Context, _, _, host, id string) (io.ReadCloser, error) {
 	if err := seeds.Check(host, id); err != nil {
 		return nil, fmt.Errorf("seed %q of %s: %w", id, host, err)
 	}
@@ -125,6 +129,9 @@ type seedBox struct {
 	// Judge is the box's lifetime judge, for the placed callback
 	// (seedPlacedHook). Nil on a claims-on box.
 	Judge *provision.LifetimeJudge
+	// Getenv is where the box's fleet identity and tunnel are read from
+	// (fleetSeedWiring). Nil: the process's environment.
+	Getenv func(string) string
 }
 
 // wireSeedPlacement arms seeded instances on this box (seeded-instances
@@ -146,8 +153,24 @@ type seedBox struct {
 // box.NextFenceGen must never repeat one across a restart
 // (fenceGenerations). The hooks set no clock: the swap and the rollback
 // read the pass's own (ReconcileConfig.Now).
+//
+// A customer-fleet box (CARLOS_FLEET resolves) reads its snapshots and
+// reports its seeds' progress through the console instead (fleet seeded
+// create design §3.5, armFleetSeeds). CustomerFleet is set, like the claim
+// flag, before anything that can fail. A box on a fleet that cannot reach
+// the console's seeds door places no seed.
 func wireSeedPlacement(eb *activator.ExecBackend, claimArmed bool, openData, openDeploy func() (release.Store, error), box seedBox) {
 	eb.ClaimArmed = claimArmed
+	door, onFleet, err := fleetSeedWiring(seedGetenv(box))
+	// A fleet box is a fleet box whether or not its door wired: the fleet
+	// rules (no staging, the marker rule) must hold either way, and with no
+	// reader the placement then fails at "no seed reader". Cleared, a box
+	// that only lost its door would place and restore by the region rules.
+	eb.CustomerFleet = onFleet
+	if err != nil {
+		log.Printf("agent: seed files: %v (no seed can be placed on this fleet box)", err)
+		return
+	}
 	data, err := openData()
 	if err != nil {
 		log.Printf("agent: seed reader: %v (no seed can be placed on this box)", err)
@@ -173,12 +196,15 @@ func wireSeedPlacement(eb *activator.ExecBackend, claimArmed bool, openData, ope
 			fence := box.Fence
 			h.FenceForRollback = fenceForRollback(fence, box.Swept)
 			h.LiftFence = func(host string, gen uint64) { fence.LiftFence(host, gen) }
-			h.RemoveLocal = func(rt registry.Route) error { return activator.PurgeSeedLocal(rt.DBPath) }
+			h.RemoveLocal = func(rt registry.Route) error { return eb.PurgeSeedLocalFor(rt) }
 			h.LocalSeedID = activator.ReadSeedMarker
 			h.RetireKey = activator.RetireSeedKey
 			h.DeleteReplica = deleteReplica(data, box.Prefix)
 			h.NextFenceGen = box.NextFenceGen
 		}
+	}
+	if onFleet {
+		armFleetSeeds(eb, h, door, deploy, data, box.Prefix)
 	}
 	armSeedHooks(h)
 }

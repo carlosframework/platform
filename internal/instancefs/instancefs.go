@@ -44,6 +44,25 @@ var ErrNotRegular = errors.New("instancefs: not a regular file")
 // directory: never evidence that the name is absent.
 var ErrDirUnopened = errors.New("instancefs: the directory could not be opened")
 
+// ErrNotProven is returned by PurgeProven when its removals ran and it
+// still cannot say the storage it opened is empty of what it was asked to
+// remove and is what the path names: something is left, or a directory was
+// replaced, removed or created while it worked.
+var ErrNotProven = errors.New("instancefs: the purge is not proven")
+
+// purgeHook is PurgeProven's test seam: called with "listed" after the
+// directory is listed and before anything is removed, and with "removed"
+// after the removals and before the proof.
+var purgeHook = func(stage string) {}
+
+// SetPurgeHookForTest sets PurgeProven's seam for a test in another package
+// (the fleet rollback's guard tests swap a directory between the stages).
+func SetPurgeHookForTest(hook func(stage string)) (restore func()) {
+	prev := purgeHook
+	purgeHook = hook
+	return func() { purgeHook = prev }
+}
+
 // ErrNotDir is returned when OpenDirBeneath resolves to anything other
 // than a directory: a file, or a FIFO, which it never waits on.
 var ErrNotDir = errors.New("instancefs: not a directory")

@@ -4,9 +4,14 @@ package activator
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/carlosframework/platform/internal/instancefs"
+	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 // PurgeSeedLocal is the import rollback's local removal (preflight M12):
@@ -38,7 +43,7 @@ func TestPurgeSeedLocalRemovesTheDatabaseAndEverythingThatStandsInForIt(t *testi
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ {
-		if err := PurgeSeedLocal(db); err != nil {
+		if err := PurgeSeedLocal(filepath.Dir(db), db, LayoutNested); err != nil {
 			t.Fatalf("run %d: %v", i, err)
 		}
 	}
@@ -50,11 +55,46 @@ func TestPurgeSeedLocalRemovesTheDatabaseAndEverythingThatStandsInForIt(t *testi
 	if _, err := os.Stat(kept); err != nil {
 		t.Fatalf("an unrelated file went: %v", err)
 	}
-	if err := PurgeSeedLocal(filepath.Join(t.TempDir(), "missing", "a.shop.example.com.db")); err != nil {
+	box := t.TempDir()
+	if err := PurgeSeedLocal(box, filepath.Join(box, "missing", "a.shop.example.com.db"), LayoutNested); err != nil {
 		t.Fatalf("a missing directory: %v", err)
 	}
+	// A database outside the data directory is purged from its own
+	// directory, as before.
+	out := filepath.Join(t.TempDir(), "o", "a.shop.example.com.db")
+	os.MkdirAll(filepath.Dir(out), 0o700)
+	os.WriteFile(out, []byte("data"), 0o600)
+	if err := PurgeSeedLocal(box, out, LayoutNested); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(out); !os.IsNotExist(err) {
+		t.Fatalf("a database outside the data directory survived: %v", err)
+	}
+	// A data directory that is not there is an error, not "nothing to purge".
+	if err := PurgeSeedLocal(filepath.Join(box, "gone"), filepath.Join(box, "gone", "a.shop.example.com.db"), LayoutNested); err == nil {
+		t.Fatal("a missing data directory: no error")
+	}
+	// A component swapped for a link to an empty directory is refused, and
+	// the data it hid is not reported purged.
+	real := filepath.Join(box, "instances", "x")
+	if err := os.MkdirAll(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hidden := filepath.Join(real, "a.shop.example.com.db")
+	if err := os.WriteFile(hidden, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(box, "instances"), filepath.Join(box, "instances.real")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), filepath.Join(box, "instances")); err != nil {
+		t.Fatal(err)
+	}
+	if err := PurgeSeedLocal(box, hidden, LayoutNested); !errors.Is(err, instancefs.ErrSymlink) {
+		t.Fatalf("a swapped component: %v, want ErrSymlink", err)
+	}
 	for _, bad := range []string{"a.shop.example.com.db", "/data/instances/x/../a.db", "/data/instances/x/"} {
-		if err := PurgeSeedLocal(bad); err == nil {
+		if err := PurgeSeedLocal("/data", bad, LayoutNested); err == nil {
 			t.Errorf("%q: no error", bad)
 		}
 	}
@@ -75,7 +115,7 @@ func TestPurgeSeedLocalNeverFollowsASymlink(t *testing.T) {
 	if err := os.Symlink(target, db); err != nil {
 		t.Fatal(err)
 	}
-	if err := PurgeSeedLocal(db); err != nil {
+	if err := PurgeSeedLocal(filepath.Dir(db), db, LayoutNested); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(db); !os.IsNotExist(err) {
@@ -103,7 +143,7 @@ func TestAPlainWakeAfterPurgeSeedLocalFindsNoDatabase(t *testing.T) {
 			}
 		}
 		if purge {
-			if err := PurgeSeedLocal(rt.DBPath); err != nil {
+			if err := PurgeSeedLocal(filepath.Dir(rt.DBPath), rt.DBPath, LayoutNested); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -170,5 +210,53 @@ func TestReadSeedMarker(t *testing.T) {
 	}
 	if _, err := ReadSeedMarker("relative.db"); err == nil {
 		t.Fatal("a relative path read")
+	}
+}
+
+// Slice 2 review P2-2: the rollbacks hand PurgeSeedLocalFor a route built
+// from a path, with no socket, which classifies as neither flat nor nested.
+// The nested directory is known by the path's shape, so an old-style
+// ".seed-sd_*.tmp" leftover there still goes, as it did before the temp
+// names carried their database. In the flat directory, which every
+// instance shares, an old-style name is left: it may be another's.
+func TestPurgeSeedLocalForASynthesizedRoute(t *testing.T) {
+	b, rt := nestedBackend(t, &fakeControl{}, &fakeUnit{})
+	host := rt.Host
+	const legacy = ".seed-sd_aaaaaaaaaaaaaaaaaaaaaaaaaa.tmp"
+	for _, c := range []struct {
+		name string
+		db   string
+		gone bool
+	}{
+		{"the nested path", provision.NestedDBPath(b.DataDir, host), true},
+		{"the flat path", provision.DefaultDBPath(b.DataDir, host), false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := filepath.Dir(c.db)
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			own := filepath.Join(dir, ".seed-"+filepath.Base(c.db)+"-sd_bbbbbbbbbbbbbbbbbbbbbbbbbb.tmp")
+			for _, p := range []string{c.db, c.db + SeedMarkerSuffix, own, filepath.Join(dir, legacy)} {
+				if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			synth := registry.Route{Host: host, Kind: "instance", DBPath: c.db} // as the rollbacks build it
+			if l, _ := b.Layout(synth); l == LayoutNested || l == LayoutFlat {
+				t.Fatalf("the synthesized route classifies as %v; the test proves nothing", l)
+			}
+			if err := b.PurgeSeedLocalFor(synth); err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range []string{c.db, c.db + SeedMarkerSuffix, own} {
+				if _, err := os.Lstat(p); !os.IsNotExist(err) {
+					t.Errorf("%s survived", p)
+				}
+			}
+			if _, err := os.Lstat(filepath.Join(dir, legacy)); os.IsNotExist(err) != c.gone {
+				t.Errorf("the old-style temp: gone %v, want %v", os.IsNotExist(err), c.gone)
+			}
+		})
 	}
 }

@@ -490,3 +490,21 @@ func TestCollectBoxCarriesOfflineMoveFacts(t *testing.T) {
 		t.Fatalf("no facts and nothing else known must mean no metrics block: %+v", b.Metrics)
 	}
 }
+
+// TestCollectBoxCarriesSeedsFloor: the seeds-floor block reaches the private
+// Metrics block, counts as something known, and a box without it publishes
+// what it did before.
+func TestCollectBoxCarriesSeedsFloor(t *testing.T) {
+	want := SeedsFloorReport{Protocol: 4, MinRelease: "v1.2.3", PrevAllowedFor: "v1.2.3", FloorState: "accepted", FloorGeneration: 7, MovesFloorState: "accepted", MovesFloorGeneration: 3}
+	b := CollectBox(nil, Probes{MachineID: "m", SeedsFloor: &want}, time.Now())
+	if b.Metrics == nil || b.Metrics.SeedsFloor == nil || *b.Metrics.SeedsFloor != want {
+		t.Fatalf("Metrics = %+v", b.Metrics)
+	}
+	raw, _ := json.Marshal(b.Metrics)
+	if !strings.Contains(string(raw), `"seeds_floor":{"protocol":4,"min_release":"v1.2.3"`) {
+		t.Fatalf("wire = %s", raw)
+	}
+	if b := CollectBox(nil, Probes{MachineID: "m"}, time.Now()); b.Metrics != nil {
+		t.Fatalf("an all-unknown probe attached Metrics: %+v", b.Metrics)
+	}
+}

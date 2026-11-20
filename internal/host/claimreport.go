@@ -12,6 +12,10 @@ import (
 )
 
 func claimReport(p *status.Probes) {
+	// First, ahead of the early returns below: a box with no host-claim
+	// floor still reports its seeds floor (seeded-create Task 11). The call
+	// lives here so agent.go, at its line ceiling, does not grow.
+	fillSeedsFloorProbe(p)
 	d, err := floorDisk(release.OptDir())
 	if err != nil {
 		return

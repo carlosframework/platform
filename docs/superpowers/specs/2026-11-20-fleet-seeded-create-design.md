@@ -40,11 +40,20 @@ MB at most) on a machine the platform never ran.
    (`internal/edge/storedoor.go:688`, `aclRead`). The platform holds a
    copy of the account's database until placement, then deletes it. It
    already holds one for every import upload; this only moves where.
-3. **Flat layout is allowed on a customer fleet.** The seeds spec rules
-   flat boxes out because a seeded instance there "would be one uid among
-   every tenant" (§6.3). Every box of a customer fleet runs only the fleet
-   owner's apps, so there is one tenant. Boxes with claim control armed are
-   still refused, as in §3.4.
+3. **Flat layout is refused for fleet file seeds** (Paul, 2026-11-20,
+   after Task 10 review round 3; this replaces the ruling first accepted,
+   "flat layout is allowed on a customer fleet"). A fleet file seed is
+   created, minted and placed only on a box that runs its instances
+   nested. The first ruling reasoned that a customer fleet has one tenant,
+   so the seeds spec's objection to flat boxes ("one uid among every
+   tenant", §6.3) did not apply. That holds for confidentiality. It does
+   not hold for the cleanup proof of §3.6: on a flat box every app writes
+   to one shared data directory as one uid, so another of the fleet
+   owner's apps can replace what a cleanup is working on, and the proof
+   cannot be made (§11). Nested-only narrows that exposure; it does not
+   remove it, and what is left is an accepted limit (§3.6, "What the proof
+   assumes"). Boxes with claim control armed are still refused,
+   as in §3.4.
 4. **A fleet box records seed progress through the console.** The store
    door refuses a fleet box's writes to `apps/<sqid>/<app>/instances/*`
    (`storedoor.go:807-832`), and the box's seed transitions write exactly
@@ -154,12 +163,20 @@ single box (a `FleetBox` label, or the fleet's sole active box).
 The fleet box handles a `file` seed as a region box handles a `--from`
 seed (§3.4's plain path), with these changes.
 
-0. **Layout (ruling 3, R1-1).** The two flat refusals
-   (`provision/seedreconcile.go:151`, `activator/seedplace.go:160`) admit a
-   flat box when it is a customer-fleet box (`CARLOS_FLEET` set). Claim
-   control and any layout other than flat or nested still refuse. On a
-   flat box instances share one data directory (`activator/paths.go:41`),
-   so:
+0. **Layout (ruling 3 as changed, R1-1, §11).** The two flat refusals
+   (`provision/seedreconcile.go:151`, `activator/seedplace.go:160`) stay as
+   they are for a fleet file seed: nested only, as for every other seed.
+   A flat fleet box mints no row for one (the pass logs "this box does not
+   mint nested") and a wake of one fails with the seeds spec's sentence
+   ("… this box does not run instances nested."). Neither is reported to
+   the console: the seed stays `ready`, and the console refuses a fleet
+   with a flat box before it creates anything (§3.4). Claim control and
+   any layout other than nested still refuse.
+
+   The rest of this item was written for the flat admission and is kept.
+   It is harmless on a nested box, and it guards a box whose layout
+   changed between placement and rollback. On a flat box instances share
+   one data directory (`activator/paths.go:41`), so:
    - **Seed temp files carry their instance's database name**:
      `.seed-<base>-<id>.tmp…`, where `<base>` is the database's file name.
    - **`purgeSeedTarget` removes only its own instance's temp files**
@@ -169,7 +186,8 @@ seed (§3.4's plain path), with these changes.
      delete another instance's placement in progress.
    - **Rollback uses the row's own database path**, not `NestedDBPath`
      (`provision/seedreconcile.go:291`).
-   - A test places two seeds at once on one flat directory.
+   - ~~A test places two seeds at once on one flat directory.~~ Replaced:
+     a test that a flat fleet box refuses a file seed and mints nothing.
 
 1. **Reading the snapshot.** `SeedObjects.Open` takes the account and app
    as well as host and id, and a fleet box's implementation streams the key
@@ -222,6 +240,40 @@ cannot be proved, the record stays `aborted` and holds the hostname until
 the proof can be made. It is enforced in one place, the box's rollback of
 an aborted file seed, and the door's `rolledback` operation is the only
 way it is reported.
+
+**What the proof assumes (threat model), and its accepted limit (Paul,
+2026-11-20, after Task 10 review round 4).** What separates a seed's data
+from the rest of the box is not a uid. Every instance on a box runs as the
+same user, nested ones too (`carlos-instance@.service`, `User=carlos`). A
+nested instance is kept to its own directory by its unit's mount namespace,
+and the rollback's fence is for one host: it stops that host and nothing
+else. So during the cleanup other processes of that uid can be running on
+the box and able to reach the seed's storage:
+
+- a flat app still awake on a box that is partly migrated
+  (`internal/layout/pass.go:390` defers moving an awake host), which runs
+  in no such namespace;
+- the layout pass itself, which with a flat intent moves a host's files, an
+  interrupted placement's database included, back into the shared flat
+  directory (`internal/layout/plan.go:186`, `pass.go:397`).
+
+Nested-only placement (§2 ruling 3) and the descriptor-holding purge
+(`instancefs.PurgeProven`) narrow this. They do not close it. The limit:
+
+- The cleanup proof trusts every process on the fleet's own boxes not to
+  move seed data aside while the cleanup runs.
+- On a customer fleet all such processes are the fleet owner's own: their
+  apps, on their boxes. Root and the box agent are trusted, and are the
+  ones making the proof.
+- If one does, the hostname can be freed while the abandoned bytes stay
+  orphaned on that box. They are never restored: a later placement purges
+  only its own names and reads only its own snapshot, and the replica side
+  still requires the marker. They are never visible to another account.
+
+The rollback still purges and proves both local locations, and its purge
+holds its directories open and checks their identity. Those are defence in
+depth and guard a layout change. The invariant of this section is as
+strong as the trust above, and no stronger.
 
 **Abandonment.** A seed is `aborted` by `SeedFail`, by the console's
 deadline sweep (a `file` seed in `reserving` past `seedFileReserveTTL`,
@@ -419,3 +471,40 @@ review (stopping rule 3), and its brief names R3-1 and R3-2.
 | R3-1 P1 `HasReplica` is not an emptiness proof | Fixed: exhaustive paginated listing of both restore-capable prefixes, fail closed, §3.6 step 3; orphaned-generation test, §5 |
 | R3-2 P1 staging can restore unrelated data | Fixed: staging refused and promotion off for an unplaced fleet file seed; staging in the rollback listing, §3.6; staging tests, §5 |
 | R3-3 P2 snapshot retention vs the sweep | Fixed by matching the sweep: the snapshot goes on abandonment, the record holds the hostname, §4; sweep test, §5 |
+
+## 11. Task 10 review dispositions
+
+Task 10 (placement and rollback on a fleet box) had its own review, by
+Codex, as §10 required. Four rounds, each NOT READY; the fourth ended in
+an accepted limit.
+
+| Round | Finding | Disposition |
+|---|---|---|
+| 1 | P1 a transient integrity-check failure aborts a valid seed | Fixed: `not-a-database` is reported only for a verdict on the contents (`lease.CheckSaysDamaged`); a check that could not run is retried |
+| 1 | P1 the cleanup proof follows symlinked directory components | Fixed: the scan opens with no symlink followed, from descriptors |
+| 2 | P1 the cleanup does not keep directory identity across list, remove and proof | Stopping rule 2 (same family twice). Paul chose "state the invariant, enforce it in one place, guard test": one function owns each location and holds its directories (`instancefs.PurgeProven`) |
+| 3 | P1 a failed purge forgets the original storage, so the next pass proves an empty replacement | Not fixed in code: covered by the limit accepted in round 4, below |
+| 3 | P1 recursive removal stats a child and then opens it separately, so a swapped child is removed in place of the original | Not fixed in code: covered by the limit accepted in round 4, below |
+
+Round 3's two findings and round 2's share one cause: a writer with the
+same uid as the data, active during the cleanup. On a flat box that
+writer exists by design, since every app shares one data directory and
+one uid. **Paul chose (2026-11-20) to refuse flat boxes** for fleet file
+seeds (§2 ruling 3, §3.5 item 0) instead of chasing each interleaving.
+
+**Round 4** (on the nested-only change): NOT READY, one P1. Nested-only
+does not establish exclusive access, and the threat model written for
+round 3 was wrong to claim distinct uids. Nested instances also run as
+`User=carlos`, separated only by mount namespaces. Two paths were named:
+the **mixed-layout** path, where a flat app still awake on a partly
+migrated box (`internal/layout/pass.go:390`) shares the uid and can reach
+the seed's storage; and the **reversion** path, where the layout pass moves
+an interrupted placement's database back into the shared flat directory
+(`internal/layout/plan.go:186`, `pass.go:397`).
+
+| Round | Finding | Disposition |
+|---|---|---|
+| 4 | P1 nested-only does not give the cleanup exclusive access (mixed layout, reversion) | **Accepted as a known limit (Paul, 2026-11-20). No further code.** Nested-only and `PurgeProven` stay. The threat model is rewritten around namespace isolation and the host-specific fence, with the limit stated: §3.6, "What the proof assumes" |
+
+The work rounds 1 and 2 added stays: the per-instance temp names, the
+descriptor-holding purge and the both-locations proof.

@@ -590,7 +590,7 @@ func (b *ExecBackend) haRestorePrelude(ctx context.Context, rt registry.Route) e
 	if err := b.settleSeedObligation(ctx, rt, p.dbPath); err != nil {
 		return err
 	}
-	return reconcileSeedMarker(rt, p.dbPath)
+	return reconcileSeedMarker(rt, p.dbPath, p.layout)
 }
 
 // restoreHA is an HA host's restore when its lock is not in storage

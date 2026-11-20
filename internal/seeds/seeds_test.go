@@ -197,3 +197,61 @@ func TestKindFileIsNotAKnownImport(t *testing.T) {
 		t.Fatalf("round trip = %+v, %v", got, err)
 	}
 }
+
+func TestFleetSnapshotKeyShape(t *testing.T) {
+	id, _ := NewID()
+	base := "apps/acct/shop/seeds/canary.shop.example.com/" + id + "/"
+	if got := FleetSnapshotPrefix("acct", "shop", "canary.shop.example.com", id); got != base {
+		t.Fatalf("prefix = %q", got)
+	}
+	if got := FleetSnapshotKey("acct", "shop", "canary.shop.example.com", id); got != base+"snapshot.db" {
+		t.Fatalf("key = %q", got)
+	}
+	if got := FleetSnapshotsPrefix("acct", "shop"); got != "apps/acct/shop/seeds/" {
+		t.Fatalf("seeds prefix = %q", got)
+	}
+}
+
+func TestFleetSnapshotKeyRefusesBadParts(t *testing.T) {
+	id, _ := NewID()
+	for _, c := range [][4]string{
+		{"../x", "shop", "a.example.com", id},
+		{"ABC", "shop", "a.example.com", id},
+		{"acct", "", "a.example.com", id},
+		{"acct", "shop", "../x", id},
+		{"acct", "shop", "a.example.com", "nope"},
+	} {
+		got := FleetSnapshotPrefix(c[0], c[1], c[2], c[3])
+		if got != "seeds/!invalid/invalid/" {
+			t.Errorf("prefix%v = %q, want the invalid prefix", c, got)
+		}
+		if k := FleetSnapshotKey(c[0], c[1], c[2], c[3]); !strings.HasPrefix(k, "seeds/!invalid/") {
+			t.Errorf("key%v = %q", c, k)
+		}
+	}
+	if got := FleetSnapshotsPrefix("ABC", "shop"); got != "seeds/!invalid/" {
+		t.Errorf("seeds prefix = %q", got)
+	}
+}
+
+func TestParseFleetSnapshotKeyRoundTrip(t *testing.T) {
+	id, _ := NewID()
+	key := FleetSnapshotKey("acct", "shop", "a.example.com", id)
+	sqid, app, host, got, ok := ParseFleetSnapshotKey(key)
+	if !ok || sqid != "acct" || app != "shop" || host != "a.example.com" || got != id {
+		t.Fatalf("parse = %q %q %q %q %v", sqid, app, host, got, ok)
+	}
+	for _, bad := range []string{
+		"apps/acct/shop/seeds/a.example.com/" + id + "/other.db",
+		"apps/acct/shop/seeds/a.example.com/" + id + "/x/snapshot.db",
+		"apps/acct/shop/seeds/a.example.com/nope/snapshot.db",
+		"apps/ABC/shop/seeds/a.example.com/" + id + "/snapshot.db",
+		"apps/acct/shop/other/a.example.com/" + id + "/snapshot.db",
+		"seeds/a.example.com/" + id + "/snapshot.db",
+		"",
+	} {
+		if _, _, _, _, ok := ParseFleetSnapshotKey(bad); ok {
+			t.Errorf("parsed %q", bad)
+		}
+	}
+}

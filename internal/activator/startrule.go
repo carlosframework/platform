@@ -160,7 +160,7 @@ func localCopyNames(dir, base string) (present []string, data bool, err error) {
 		return nil, false, err
 	}
 	for _, e := range ents {
-		if n := e.Name(); strings.HasPrefix(n, ".seed-sd_") && strings.Contains(n, ".tmp") {
+		if n := e.Name(); (strings.HasPrefix(n, ".seed-sd_") || strings.HasPrefix(n, ".seed-"+base+"-sd_")) && strings.Contains(n, ".tmp") {
 			names = append(names, n)
 		}
 	}

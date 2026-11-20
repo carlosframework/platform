@@ -22,6 +22,8 @@ Plan round 2 (`CODEX-FINDINGS-fleet-seeded-create-plan-R2.md`): NOT READY, 2 P1,
 
 Plan round 3 (`CODEX-FINDINGS-fleet-seeded-create-plan-R3.md`): NOT READY, 1 P1 and 1 P2, both fixed here. R3-1: `seedFleetReady` refuses a claim-enabled console first (Task 16, `TestFileSeedFleetClaimConsoleRefuses`); the reviewer named this a refuse-up-front case matching the plan's declared scope. R3-2 (P2): `seedsFloorFields` takes the box identity and moves context (Task 11, two tests). A fourth round needs Paul's go.
 
+Task 10's own review (Codex, three rounds; design §11): round 1 fixed a transient check failure reported as terminal and a path-based cleanup scan; round 2 put purge and proof in one function that holds its directories (`instancefs.PurgeProven`); round 3 found two more in the same family, all needing a same-uid writer during cleanup. Paul chose (2026-11-20) to **refuse flat boxes for fleet file seeds** (Decision D13). This revision changes Review Focus 4, Task 9's flat test, Task 10 rule 1 and its tests, Task 16's readiness rule and FS-26. Round 4 (on that change): NOT READY, one P1: nested-only does not give the cleanup exclusive access, because nested instances also run as `User=carlos`, separated only by mount namespaces. It named the mixed-layout path (a flat app still awake on a partly migrated box, `internal/layout/pass.go:390`) and the reversion path (the layout pass moving an interrupted placement's database back into the shared flat directory, `plan.go:186`, `pass.go:397`). **Paul accepted this as a known limit (2026-11-20), with no further code.** Nested-only and `PurgeProven` stay, and the threat model is rewritten to say what is trusted (design §3.6 and §11, the comment on `rollbackFleetFileSeed`). FS-26's new text is approved.
+
 Earlier: no plan review before round 1. The design's round history carries into every brief written from this plan (stopping rule 1). Three design rounds: R1 (6 findings), R2 (abandonment family, cut (a)), R3 (R3-1 exhaustive listing, R3-2 staging, R3-3 sweep). The plan review starts at round 1 and has the usual three-round budget.
 
 ## Global Constraints
@@ -45,7 +47,7 @@ Earlier: no plan review before round 1. The design's round history carries into 
 1. **The interrupted placement (R2-2, deterministic).** The replica uploads, the `placed` report fails, and the member deletes. The rollback purges local data, finds the replica, reports nothing, and the hostname stays held. Empty the fake fleet bucket's prefix and the next pass reports `rolledback`. A second seed at that hostname places its own snapshot (Task 11, `TestFleetFileSeedInterruptedPlacementHoldsHostname`).
 2. **An orphaned generation (R3-1).** `head.json` is gone but generation objects remain, so `lease.HasReplica` says false. The rollback must still report nothing (Task 11, `TestFleetFileSeedRollbackOrphanedGenerationHolds`).
 3. **Staging under a matching marker (R3-2).** A retry with this seed's marker and objects under `moves/<host>/` reports `failed`. It never promotes or restores them (Task 10, `TestFleetFileSeedRetryRefusesStaging`, `TestFleetFileSeedRestoreOwnNeverPromotesStaging`).
-4. **Two seeds placing at once in one flat directory.** Neither purge touches the other's temp file (Task 9, `TestFlatFleetTwoSeedsPlaceConcurrently`).
+4. **A flat fleet box takes no file seed** (Decision D13). Nothing is minted, fetched, listed or reported there (Task 10, `TestFlatFleetBoxRefusesFileSeed`, `TestFleetFileSeedMintLayout`). A purge still touches only its own instance's temp files (Task 9, `TestPurgeSeedTargetRemovesOnlyOwnInstanceTemps`).
 5. **A box that is not the owner.** Its `placed` from another fleet, another box, or naming another seed id changes nothing and answers 409 or the byte-identical 404 (Task 15, `TestFleetSeedDoorRefusals`).
 6. **A fleet with one box below the floor, or missing the new heartbeat block.** The door refuses and names the box (Task 14, `TestSeedFleetReadyNamesBoxes`).
 
@@ -124,7 +126,7 @@ instances create: fleet main has more than one active box. A seeded instance nee
 instances create: could not confirm every box in fleet main. Try again in a minute.
 instances create: the platform on box-2 in fleet main is below the seeds floor. Update it, then try again.
 instances create: claim control is on for box-2 in fleet main. Seeded instances are not supported there yet.
-instances create: the layout of box-2 in fleet main is neither nested nor flat. Seed files need one of those.
+instances create: box-2 in fleet main keeps all its instances in one shared directory. A seed file needs a box that keeps each instance in its own.
 instances create: This deployment’s seeds floor does not allow seed files yet. An operator publishes it again with carlos system seeds-floor publish.
 instances create: This console runs with claim control on. Seeded instances are not supported here yet.
 
@@ -434,8 +436,8 @@ func ParseFleetSnapshotKey(key string) (sqid, app, host, id string, ok bool)
 - [ ] **Step 1: Failing tests**
   - `TestPurgeSeedTargetRemovesOnlyOwnInstanceTemps`: a flat directory with `.seed-a.example.com.db-sd_x.tmp`, `.seed-b.example.com.db-sd_y.tmp` and a legacy `.seed-sd_z.tmp`. Purging `a.example.com.db` removes only the first. With the nested flag the legacy name goes too.
   - `TestPurgeSeedTargetRemovesEarlierSeedsLeftover`: an earlier aborted seed id's temp for the same base is removed.
-  - `TestFlatFleetTwoSeedsPlaceConcurrently`: two `placeSeed` calls on one directory for two hosts, with a fake `SeedObjects` that blocks each fetch until both have started. Both place, and neither temp is removed by the other.
-- [ ] **Step 2:** `go test ./internal/activator -run 'TestPurgeSeedTarget|TestFlatFleetTwoSeeds' -count=1`. Expect FAIL.
+  - ~~`TestFlatFleetTwoSeedsPlaceConcurrently`~~: removed by Decision D13 (a flat fleet box places no file seed). Its replacement is Task 10's `TestFlatFleetBoxRefusesFileSeed`.
+- [ ] **Step 2:** `go test ./internal/activator -run 'TestPurgeSeedTarget' -count=1`. Expect FAIL.
 - [ ] **Step 3:** Implement. Then run step 2 and `go test ./internal/activator -run 'TestSeed|TestPlaceSeed|TestReconcileSeedMarker' -count=1`: PASS.
 - [ ] **Step 4:** Commit: `activator: seed temp files carry their instance's database name`.
 
@@ -486,7 +488,8 @@ func rollbackFleetFileSeed(ctx context.Context, reg *registry.Registry, cfg Reco
 
 The rules, each a numbered test below:
 
-1. **Layout** (design §3.5 item 0). `seedAction` (`seedreconcile.go:151`) mints a `ready` file seed on a box whose `cfg.Region` is a fleet placement (`registry.FleetPlacement`) when the box is flat. `seededRestore` (`seedplace.go:160`) admits `LayoutFlat` when `b.CustomerFleet`. Claim control still refuses, and `LayoutForeign` still refuses.
+1. **Layout** (design §3.5 item 0, Decision D13). Nested only. `seedAction` (`seedreconcile.go:151`) and `seededRestore` (`seedplace.go:160`) refuse a flat box for a fleet file seed exactly as for every other seed: no row is minted (the pass logs "this box does not mint nested") and a wake fails with the existing sentence "… this box does not run instances nested." Neither is reported to the door, so the seed stays `ready`. A fleet box also mints a file seed only when it has the fleet hooks. Claim control still refuses, and `LayoutForeign` still refuses.
+   **Threat model and accepted limit** (design §3.6, and the comment on `rollbackFleetFileSeed`; Paul, 2026-11-20, after review round 4): instances share one uid, nested ones too, and are separated by mount namespaces; the fence stops one host. So the cleanup proof trusts every process on the fleet's own boxes, all of them the fleet owner's, not to move seed data aside during cleanup. If one does, the hostname can be freed while the bytes stay orphaned on that box: never restored, never visible to another account.
 2. **Reading.** `fetchSeed` calls `b.Seeds.Open(ctx, rt.Account, rt.App, host, id)`.
 3. **Staging (R3-2).** For an unplaced fleet file seed (the kind is `file`, the state is not `placed`, and the box is on a customer fleet), `seededRestore` first lists `MovesPrefix(host)` through `b.Mirror`. If anything is there, it reports `copy-exists` through `OnSeedFailed` and fails the wake with FS-40. A listing error fails the wake and reports nothing (Decision D7). This runs before step 1's replica question.
 4. **Admission (R2-2).** When `hasOwnReplica` is true for such a seed, `ReadSeedMarker(dbPath)` must name `src.ID`. If it does not, or it cannot be read, report `copy-exists`, fail the wake, and restore nothing. If it does, `restoreOwn` runs through `restorePlain` with staging promotion off.
@@ -513,7 +516,8 @@ The rules, each a numbered test below:
   - `TestFleetFileSeedRetryRefusesStaging`: a matching marker and objects under `moves/<host>/`. It reports `copy-exists`, and `promoteStagedReplica` and the restore are never called.
   - `TestFleetFileSeedRestoreOwnNeverPromotesStaging`: a matching marker, an empty staging listing that then changes under the restore. `restorePlain` runs with staging off, and the mirror's `List` is called only by admission.
   - `TestFleetFileSeedStagingListErrorReportsNothing`.
-  - `TestFlatFleetBoxAdmitsFileSeed` and `TestFlatNonFleetBoxStillRefuses`.
+  - `TestFlatFleetBoxRefusesFileSeed` (a flat fleet box: the flat refusal, nothing fetched, listed or reported; a nested one places) and `TestFlatNonFleetBoxStillRefuses`. In provision, `TestFleetFileSeedMintLayout`: a flat fleet box mints nothing and leaves the record `ready`.
+  - Review rounds 1 and 2: `TestFleetFileSeedCheckCouldNotRunReportsNothing`; `TestFleetFileSeedRollbackSwappedDirectoryHolds` and `TestFleetFileSeedRollbackHoldsItsDirectories` (provision), `TestPurgeProvenRefusesASymlinkedComponent` and `TestPurgeProvenHoldsItsDirectories` (instancefs). The swap tests stay as defence in depth.
 - [ ] **Step 2: Failing tests** (provision, with fake hooks and a temp registry):
   - `TestFleetFileSeedRollbackReportsRolledBackWhenEmpty`: fence, purge, two listings, then one `rolledback` report. No record write and no snapshot delete.
   - `TestFleetFileSeedRollbackListingErrorReportsNothing`: an error on the replica prefix, then the same on staging. Each reports nothing.
@@ -710,7 +714,7 @@ Under `withRecordLock`, `fleetSeedRecord` runs again, and then:
 // floor.Min); MinRelease == floor.MinRelease; PrevRelease "none" or
 // PrevAllowedFor == floor.MinRelease; the root rule of seedfloor.go:86
 // (else FS-23, 409, boxes named); no HostClaimEnabled (FS-24); Layout.Mode
-// nested or flat (FS-26). Ownership: the record must be ownable by one box
+// nested (FS-26; a flat box is refused, Decision D13). Ownership: the record must be ownable by one box
 // (design §3.4). The seed door runs before fleet labelling
 // (apiinstances.go:2545 vs :2569), so a file seed's record is created
 // unlabelled, and the fleet must have exactly one active box (FS-21;
@@ -741,7 +745,7 @@ func (s *Server) seedFleetReady(ctx context.Context, fleet string) *doorRefusal
 - [ ] **Step 1: Failing tests:**
   - `TestFileSeedBeginFleetWritesDeploymentKey`: begin and upload. The record is `ready`, and the snapshot is at `apps/<sqid>/<app>/seeds/<host>/<id>/snapshot.db` in the deployment bucket. Nothing is in the data bucket. A region app is unchanged (Task 5's test still passes).
   - `TestFileSeedFleetClaimConsoleRefuses` (plan R3-1): a claim-enabled console and an otherwise-ready, claims-disabled one-box fleet. Begin and PUT both refuse with the claim sentence, and no record or snapshot is written.
-  - `TestSeedFleetReadyNamesBoxes`: one box missing `seeds_floor`, then one at protocol 3. Each is refused with the box named. `TestSeedFleetReadyStaleHeartbeat` is a 503. `TestSeedFleetReadyRefusesTwoActiveBoxes`, `TestSeedFleetReadyRefusesClaimControl`, `TestSeedFleetReadyAdmitsFlat`.
+  - `TestSeedFleetReadyNamesBoxes`: one box missing `seeds_floor`, then one at protocol 3. Each is refused with the box named. A box whose `Layout.Mode` is flat, or anything but nested, is refused with FS-26 and named (Decision D13). `TestSeedFleetReadyStaleHeartbeat` is a 503. `TestSeedFleetReadyRefusesTwoActiveBoxes`, `TestSeedFleetReadyRefusesClaimControl`, `TestSeedFleetReadyAdmitsFlat`.
   - `TestFromOnFleetStillRefuses` (kept).
   - `TestSeedsPassDeletesAbortedFleetFileSnapshotKeepsRecord` (R3-3), `TestSeedsPassDeletesAbortedFleetFileSnapshotInTrashedApp` (plan R1-4), `TestSeedsPassAbortsStuckFleetFileReservation`, `TestSeedsPassDeletesOrphanFleetSnapshotAfterAnHour`, `TestSeedsPassFleetHalfRunsWithoutSeedData`.
   - `TestFleetFileSeedNoOwnerNeverFinished`: an aborted fleet file seed whose fleet has no active box. Sweeps and finishes leave the record alone, and the hostname stays held.
@@ -839,7 +843,7 @@ House rules applied: no em dashes; curly apostrophes; placeholders in their orde
 | FS-23 | the platform on %s in fleet %s is below the seeds floor. Update it, then try again. | %s in fleet %s are below the seeds floor. Update the platform on those boxes, then try again. | approved (Paul, 2026-11-20) |
 | FS-24 | claim control is on for %s in fleet %s. Seeded instances are not supported there yet. | %s in fleet %s run with claim control on. Seeded instances are not supported there yet. | approved (Paul, 2026-11-20) |
 | FS-25 | This deployment’s seeds floor does not allow seed files yet. An operator publishes it again with carlos system seeds-floor publish. | This deployment’s seeds floor predates seed files. An operator publishes it again with carlos system seeds-floor publish. | approved (Paul, 2026-11-20) (capital T, as SD-N3) |
-| FS-26 | the layout of %s in fleet %s is neither nested nor flat. Seed files need one of those. | %s in fleet %s run instances in a layout seeds do not support. | approved (Paul, 2026-11-20) |
+| FS-26 | %s in fleet %s keeps all its instances in one shared directory. A seed file needs a box that keeps each instance in its own. | the layout of %s in fleet %s is neither nested nor flat. Seed files need one of those. | approved (Paul, 2026-11-20) (redrafted for Decision D13, nested only; shown for any box whose layout is not nested) |
 | FS-27 | the seed file on the box did not match the upload | the file on the box did not match its upload, so it was not used | approved (Paul, 2026-11-20) (Seed.Reason) |
 | FS-28 | the seed file on the box failed its integrity check | the file is not a database that passes an integrity check, so it was not used | approved (Paul, 2026-11-20) (Seed.Reason) |
 | FS-29 | a copy of data already exists for this hostname | same | approved (Paul, 2026-11-20) (Seed.Reason; design §3.6's words) |
@@ -890,6 +894,8 @@ House rules applied: no em dashes; curly apostrophes; placeholders in their orde
   - **The bucket is not named.** The console knows the bucket the fleet was created against (`registry.Fleet.Bucket`, `internal/registry/fleets.go:41`, from `carlos fleets create --bucket`). But the box writes to its own `CARLOS_HIBERNATE_BUCKET` (`internal/host/agent.go:885`, `seedDataOpener(cfg.Bucket, …)`), and nothing checks the two match. The sentence says "the fleet’s storage", which is true either way.
   - Reporting the prefix itself through the heartbeat was the alternative. It would be box-supplied text a member reads, which D4 rules out.
 
+- **D13. Fleet file seeds need a nested box** (Paul, 2026-11-20, after Task 10 review round 3; it replaces design ruling 3 as first accepted). Three review rounds found cleanup-identity failures that all need a same-uid writer during cleanup, which a flat box has by design. A nested instance is confined to its own directory by its mount namespace and is stopped under the fence, which narrows the exposure without removing it; what is left is the limit Paul accepted after round 4 (design §3.6). So the box never mints or places a fleet file seed flat, and the console refuses a fleet with a box that is not nested (Task 16, FS-26). The per-instance temp names (Task 9), `instancefs.PurgeProven` and the both-locations proof (D5) stay: harmless, and they guard a layout change. Eleven's fleet `eleven` must run nested before slice 4.
+
 ## Design gaps found while planning
 
 - **G1. Fleet seed records are created unlabelled.** The create door hands every seed over before fleet labelling: `unlockFleet` and the handover at `internal/console/apiinstances.go:2545-2557` come before `fleetCreateLabel` at `:2569`. A box treats an unlabelled fleet record as its own (`internal/provision/reconcile.go:553`). On a fleet with two or more active boxes, every box would mint and place the seed, and no box would own it at the door. The plan refuses those fleets (D8). The alternative is to label at begin, which takes the fleet lock during begin; begin is quick for a file seed, because the upload is a separate call. Paul's call. Eleven's fleet must have one active box, or wait for that ruling.
@@ -908,6 +914,8 @@ House rules applied: no em dashes; curly apostrophes; placeholders in their orde
 ## Follow-ups (outside this branch)
 
 - **P3:** SD-N2, SD-N6 and SD-N7 say "<boxes> in <region> are …", which is wrong for one box. Give them the singular-correct wording FS-23, FS-24 and FS-26 use (Paul, 2026-11-20). It changes approved seeds copy, so it goes through the copy review on its own branch.
+
+- **P3 (slice 2 review, P3-2):** a held hostname is re-proved on every reconcile pass, with no backoff. While a copy stays in the fleet's storage the box fences the host, purges and lists both prefixes, and reports `failed` with `copy-in-storage` again each pass, until the fleet owner clears the prefix. It is correct and idempotent, and it costs two bucket listings and a door call per pass per held seed. Back it off (remember the last answer and re-ask on a longer interval), or have the door say "already known". Not fixed in slice 2.
 
 ## Out of scope
 

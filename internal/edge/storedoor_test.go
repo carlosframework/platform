@@ -26,6 +26,7 @@ import (
 	"github.com/carlosframework/platform/internal/plans"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/seeds"
 	"time"
 )
 
@@ -1500,4 +1501,181 @@ func TestStoreDoorReturnsOwnNamespaceClaim(t *testing.T) {
 	if got.Code != http.StatusNotFound || got.Body.String() != want.Body.String() || fmt.Sprint(got.Header()) != fmt.Sprint(want.Header()) {
 		t.Fatalf("bcd's fleet reading bdq's namespace claim = %d %q; want the same 404 an absent claim gets", got.Code, got.Body.String())
 	}
+}
+
+// TestStoreDoorGrantsSeedsFloorReadOnly: a fleet box reads the seeds floor
+// (fleet seeded create design §3.4) so the agent and root can arm it. The
+// grant is one exact key, read only: never a prefix of control/, never a
+// listing, never a write.
+func TestStoreDoorGrantsSeedsFloorReadOnly(t *testing.T) {
+	if seeds.FloorKey != "control/seeds-protocol.json" {
+		t.Fatalf("seeds.FloorKey = %q: the grant below is for control/seeds-protocol.json", seeds.FloorKey)
+	}
+	for _, c := range []struct {
+		key  string
+		op   aclOp
+		want bool
+	}{
+		{seeds.FloorKey, opRead, true},
+		{seeds.FloorKey, opWrite, false},
+		{seeds.FloorKey, opDelete, false},
+		{"control/seeds-protocol.jsonx", opRead, false},
+		{"control/seeds-protocol.json/x", opRead, false},
+		{"control/seeds-protocol.jso", opRead, false},
+		{"control/seeds-protocol", opRead, false},
+		{"control/seeds-protocol.json.bak", opRead, false},
+		{"Control/seeds-protocol.json", opRead, false},
+		{"control/x/../seeds-protocol.json", opRead, false},
+		{"control/moves-protocol.json", opRead, false},
+		{"control/moves-protocol-auth.json", opRead, false},
+		{"control/", opRead, false},
+		{"control", opRead, false},
+	} {
+		if got := aclAllows(c.key, c.op); got != c.want {
+			t.Errorf("%s %q = %v, want %v", c.op, c.key, got, c.want)
+		}
+	}
+	if aclRead("", testFleet, seeds.FloorKey) || aclRead(testSqid, "", seeds.FloorKey) {
+		t.Error("the seeds floor was readable without both identities")
+	}
+	for _, prefix := range []string{"control", "control/", "control/seeds-protocol.json", "control/seeds"} {
+		if _, ok := aclListScope(testSqid, testFleet, prefix); ok {
+			t.Errorf("listing allowed for %q", prefix)
+		}
+		if aclDir(testSqid, testFleet, prefix) {
+			t.Errorf("directory visible: %q", prefix)
+		}
+	}
+
+	// On the wire: the GET serves the floor; a write and a delete leave it
+	// as it was, and a listing of control/ is refused.
+	d, store := newTestDoor(t)
+	const floor = `{"min":4,"min_release":"v1.2.3"}`
+	seedObject(t, store, seeds.FloorKey, floor)
+	if w := doorDo(d, "GET", "/store/o/"+seeds.FloorKey, "", nil); w.Code != http.StatusOK || w.Body.String() != floor {
+		t.Fatalf("GET the seeds floor = %d %q, want 200 and the floor", w.Code, w.Body.String())
+	}
+	if w := doorDo(d, "PUT", "/store/o/"+seeds.FloorKey, `{"min":0}`, map[string]string{"If-None-Match": "*"}); w.Code != http.StatusNotFound {
+		t.Errorf("PUT the seeds floor = %d, want 404", w.Code)
+	}
+	if w := doorDo(d, "DELETE", "/store/o/"+seeds.FloorKey, "", nil); w.Code != http.StatusNotFound {
+		t.Errorf("DELETE the seeds floor = %d, want 404", w.Code)
+	}
+	if body, _, err := store.Get(context.Background(), seeds.FloorKey); err != nil || string(body) != floor {
+		t.Fatalf("the floor after a refused write and delete = %q, %v", body, err)
+	}
+	for _, target := range []string{"/store/list?prefix=control/", "/store/dirs?prefix=control/", "/store/list?prefix=control/seeds-protocol.json"} {
+		if w := doorDo(d, "GET", target, "", nil); w.Code != http.StatusNotFound {
+			t.Errorf("GET %s = %d, want 404", target, w.Code)
+		}
+	}
+}
+
+// TestStoreDoorSeedsFloorGrantIsTheOnlyNewControlRead pins the exact
+// control/ keys a fleet box may read, against every control/ key the
+// platform's own source names. A grant stated as "everything else under
+// control/ stays closed" is an absence; this looks for the second door
+// (AGENTS.md, "a rule stated as an absence"). The seeds floor is the one
+// key the fleet seeded create added. Every other literal, used as a key or
+// as a prefix of one, must stay unreadable, apart from the shapes granted
+// before it (the system pointers and the box's own app policy).
+func TestStoreDoorSeedsFloorGrantIsTheOnlyNewControlRead(t *testing.T) {
+	exact := map[string]bool{
+		"control/serial":          true,
+		release.LayoutIntentKey(): true,
+		plans.MarkerKey():         true,
+		seeds.FloorKey:            true,
+	}
+	keys := controlLiteralKeys(t)
+	if len(keys) < 20 || !slices.Contains(keys, seeds.FloorKey) {
+		t.Fatalf("found %d control/ keys in the source, without the seeds floor: the walk is broken", len(keys))
+	}
+	for _, key := range keys {
+		want := exact[key] || systemReadKey(key) || appPolicyRead(testSqid, key)
+		if got := aclAllows(key, opRead); got != want {
+			t.Errorf("read %q = %v, want %v", key, got, want)
+		}
+		if aclAllows(key, opWrite) {
+			t.Errorf("write allowed for %q", key)
+		}
+	}
+	// Another account's estate stays closed, the fleet seed snapshot shape
+	// among it; the box's own fleet snapshot is its own apps/<sqid>/.
+	const host, id = "shop-1.example.com", "sd_abcdefghijklmnopqrstuvwxyz"
+	for _, c := range []struct {
+		key  string
+		want bool
+	}{
+		{"apps/" + testSqid + "/shop/seeds/" + host + "/" + id + "/snapshot.db", true},
+		{"apps/zz99/shop/seeds/" + host + "/" + id + "/snapshot.db", false},
+		{"apps/" + testSqid + "x/shop/seeds/" + host + "/" + id + "/snapshot.db", false},
+		{"apps/zz99/shop/instances/" + host + ".json", false},
+		{"seeds/" + host + "/" + id + "/snapshot.db", false},
+	} {
+		if got := aclAllows(c.key, opRead); got != c.want {
+			t.Errorf("read %q = %v, want %v", c.key, got, c.want)
+		}
+	}
+	if _, ok := aclListScope(testSqid, testFleet, "apps/zz99/"); ok {
+		t.Error("another account's apps/ listable")
+	}
+}
+
+// controlLiteralKeys is every string literal under control/ in the module's
+// non-test Go source, as a key, and as a prefix with a file under it.
+// Format verbs and placeholders become one plain segment.
+func controlLiteralKeys(t *testing.T) []string {
+	t.Helper()
+	root := filepath.Join("..", "..")
+	var keys []string
+	seen := map[string]bool{}
+	add := func(k string) {
+		if !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
+		}
+	}
+	plain := strings.NewReplacer("%s", "x", "%d", "1", "<", "", ">", "", " ", "")
+	err := filepath.WalkDir(root, func(p string, e os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if e.IsDir() {
+			if n := e.Name(); p != root && (strings.HasPrefix(n, ".") || n == "vendor" || n == "node_modules" || n == "testdata") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
+			return nil
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), p, nil, parser.SkipObjectResolution)
+		if err != nil {
+			return err
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			lit, ok := n.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			s := strings.Trim(lit.Value, "`\"")
+			if !strings.HasPrefix(s, "control/") {
+				return true
+			}
+			s = plain.Replace(s)
+			if strings.HasSuffix(s, "/") {
+				add(s + "x.json")
+				add(s + "x/y.json")
+			} else {
+				add(s)
+				add(s + "/x.json")
+			}
+			return true
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return keys
 }

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/netip"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -128,4 +129,15 @@ func (e *Edge) serveReplicaConsole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	console.ServeHTTP(w, e.withForwardKey(r))
+}
+
+// boxConsolePath: the box doors the hub hands to the local console, POST
+// only, with a clean path and no raw path: /api/fleet/replicas/ and
+// /api/fleet/seeds/ (the seeds door, a box's placed and failed reports).
+func boxConsolePath(r *http.Request) bool {
+	p := r.URL.Path
+	if r.Method != http.MethodPost || r.URL.RawPath != "" || path.Clean(p) != p {
+		return false
+	}
+	return strings.HasPrefix(p, "/api/fleet/replicas/") || strings.HasPrefix(p, "/api/fleet/seeds/")
 }

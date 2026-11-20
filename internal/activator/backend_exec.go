@@ -326,6 +326,15 @@ type ExecBackend struct {
 	// OnSeedPlaced records a seed placed (Task 4): the record's CAS to
 	// placed, then the snapshot's delete. Nil: not recorded here.
 	OnSeedPlaced func(ctx context.Context, account, app, host, id string) error
+	// CustomerFleet is a box of a customer fleet (CARLOS_FLEET resolves).
+	// It places a file seed by the fleet rules (seedfleet.go), on a nested
+	// row only, like every seed.
+	CustomerFleet bool
+	// OnSeedFailed reports a fleet file seed's terminal failure (fleet
+	// seeded create design §3.6) with a reason code: "mismatch",
+	// "not-a-database" or "copy-exists". Nil off a fleet: the wake fails
+	// and logs, as before.
+	OnSeedFailed func(ctx context.Context, acct, app, host, id, code string) error
 	// OnDemoClaimSeedWake rechecks the durable claim after taking the lease,
 	// before restore or exec. A stale row cannot restart an aborted target.
 	OnDemoClaimSeedWake func(context.Context, registry.Route, *seeds.RowSeed) error
@@ -1075,6 +1084,14 @@ func (b *ExecBackend) Restore(ctx context.Context, rt registry.Route) (bool, err
 // then the staging fallback, then the host's own replica, and fresh only
 // when there is none of the three.
 func (b *ExecBackend) restorePlain(ctx context.Context, rt registry.Route) (bool, error) {
+	return b.restorePlainStaging(ctx, rt, true)
+}
+
+// restorePlainStaging is restorePlain's body, with the staging fallback on
+// or off. Off is for a fleet file seed's retry alone, which
+// never reads staging (fleet seeded create design §3.6, R3-2): the restore
+// then reads the host's own prefix and nothing else.
+func (b *ExecBackend) restorePlainStaging(ctx context.Context, rt registry.Route, staging bool) (bool, error) {
 	// An HA host restores by the HA rules (hawake.go), never through the
 	// warm cache or the staging fallback below.
 	if s, ha, err := b.haRestore(ctx, rt); err != nil {
@@ -1097,7 +1114,7 @@ func (b *ExecBackend) restorePlain(ctx context.Context, rt registry.Route) (bool
 	if err := b.reconcileAssignment(rt, dbPath); err != nil {
 		return false, err
 	}
-	if err := reconcileSeedMarker(rt, dbPath); err != nil {
+	if err := reconcileSeedMarker(rt, dbPath, b.pathsFor(rt).layout); err != nil {
 		return false, err
 	}
 	if _, err := os.Stat(dbPath); err == nil {
@@ -1128,7 +1145,7 @@ func (b *ExecBackend) restorePlain(ctx context.Context, rt registry.Route) (bool
 	// earlier stay on this box (the legacy cut does not delete the own
 	// prefix it leaves behind), and the promotion's mirror replaces it.
 	var promoted map[string]lease.MirrorObject
-	if b.Mirror != nil && !b.Phase1 {
+	if staging && b.Mirror != nil && !b.Phase1 {
 		var err error
 		if promoted, err = b.promoteStagedReplica(ctx, host); err != nil {
 			// HARD failure, same rule as restoreReplica's own error paths

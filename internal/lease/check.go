@@ -202,6 +202,17 @@ func sqliteSaysDamaged(err error) bool {
 	return false
 }
 
+// CheckSaysDamaged reports whether err, a CheckDB or CheckDBContext error,
+// is a verdict on the file's contents: it carries ErrCheckFailed, or it is
+// SQLite's own SQLITE_CORRUPT or SQLITE_NOTADB from any statement of the
+// check, the first PRAGMA included (which CheckDBContext returns unmarked).
+// Every other error (the open, I/O, a full disk, permissions, a busy or
+// cancelled statement) says nothing about the contents, and a caller that
+// can retry should.
+func CheckSaysDamaged(err error) bool {
+	return errors.Is(err, ErrCheckFailed) || sqliteSaysDamaged(err)
+}
+
 // damagedIf marks err as damage (ErrCheckFailed) when damaged is true.
 func damagedIf(damaged bool, err error) error {
 	if damaged {

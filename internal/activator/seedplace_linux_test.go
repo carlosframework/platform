@@ -25,13 +25,16 @@ type fakeSeedObjects struct {
 	body  map[string][]byte // id -> snapshot
 	err   error
 	opens int
-	read  int64 // bytes the fallback pulled from the object
+	// opened is every Open, as account/app/host/id.
+	opened []string
+	read   int64 // bytes the fallback pulled from the object
 	// midway, when set, fails the read after the first 100 bytes.
 	midway error
 }
 
-func (f *fakeSeedObjects) Open(_ context.Context, host, id string) (io.ReadCloser, error) {
+func (f *fakeSeedObjects) Open(_ context.Context, acct, app, host, id string) (io.ReadCloser, error) {
 	f.opens++
+	f.opened = append(f.opened, acct+"/"+app+"/"+host+"/"+id)
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -525,7 +528,7 @@ func TestSeededRestoreRefusesASwappedTempFile(t *testing.T) {
 				t.Fatal(err)
 			}
 			swap := func() {
-				tmp := filepath.Join(dir, ".seed-"+id+".tmp")
+				tmp := filepath.Join(dir, seedTempName(filepath.Base(rt.DBPath), id))
 				os.Remove(tmp)
 				os.Symlink(other, tmp)
 			}
@@ -884,7 +887,7 @@ func TestPlainWakeOverAMarkerOnlyLeftoverKeepsTheReplacementsData(t *testing.T) 
 		t.Fatal(err)
 	}
 	a, _ := seeds.NewID()
-	tmp := filepath.Join(dir, seedTempName(a))
+	tmp := filepath.Join(dir, seedTempName(filepath.Base(rt.DBPath), a))
 	for p, body := range map[string]string{rt.DBPath + SeedMarkerSuffix: a + "\n", tmp: "half a fetch"} {
 		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
@@ -1027,5 +1030,57 @@ func TestASeededRowMintsItsOwnInstanceKeyAtLaunch(t *testing.T) {
 	first := launch()
 	if again := launch(); again != first {
 		t.Fatal("a second launch changed the seeded instance's key")
+	}
+}
+
+// A flat directory holds many instances, so a purge for one removes only the
+// temp files whose names carry its own database name (fleet seeded create
+// plan Task 9). The old ".seed-sd_*" names say no instance and go only from
+// a nested directory, which holds one.
+func TestPurgeSeedTargetRemovesOnlyOwnInstanceTemps(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		dir := t.TempDir()
+		a, b, z := ".seed-a.example.com.db-sd_x.tmp", ".seed-b.example.com.db-sd_y.tmp", ".seed-sd_z.tmp"
+		for _, n := range []string{a, b, z, "a.example.com.db"} {
+			if err := os.WriteFile(filepath.Join(dir, n), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := purgeSeedTarget(dir, "a.example.com.db", legacy); err != nil {
+			t.Fatal(err)
+		}
+		gone := func(n string) bool { _, err := os.Lstat(filepath.Join(dir, n)); return os.IsNotExist(err) }
+		if !gone(a) || !gone("a.example.com.db") {
+			t.Errorf("legacy=%v: the instance's own temp or database survived", legacy)
+		}
+		if gone(b) {
+			t.Errorf("legacy=%v: another instance's temp was removed", legacy)
+		}
+		if gone(z) != legacy {
+			t.Errorf("legacy=%v: the old-style temp's removal = %v", legacy, gone(z))
+		}
+	}
+}
+
+func TestPurgeSeedTargetRemovesEarlierSeedsLeftover(t *testing.T) {
+	dir := t.TempDir()
+	first, _ := seeds.NewID()
+	second, _ := seeds.NewID()
+	var names []string
+	for _, id := range []string{first, second} {
+		names = append(names, seedTempName("a.example.com.db", id), seedTempName("a.example.com.db", id)+"-wal")
+	}
+	for _, n := range names {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := purgeSeedTarget(dir, "a.example.com.db", false); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range names {
+		if _, err := os.Lstat(filepath.Join(dir, n)); !os.IsNotExist(err) {
+			t.Errorf("%s survived", n)
+		}
 	}
 }

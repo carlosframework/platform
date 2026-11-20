@@ -42,6 +42,7 @@ import (
 	"github.com/carlosframework/platform/internal/plans"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/seeds"
 )
 
 const (
@@ -685,12 +686,21 @@ func canonicalPrefix(raw string) (string, bool) {
 // the one 404 carrying storeAbsentHeader: a box that read a refusal as
 // absence would drop the app's policy, so it must be able to tell the two
 // apart, and it may already read the key, so the mark is no oracle.
+//
+// The seeds floor (seeds.FloorKey, fleet seeded create design §3.4) is
+// granted because a fleet box must arm it before it can place a seed file:
+// the agent syncs it to the box (syncLocalSeedsFloor), and root reads it
+// for its floor guard (rootseedsfloor.go). It is one deployment-wide control object, the
+// operator's protocol number and minimum release, with no account data in
+// it. The grant is that one exact key, never a prefix of control/: listing
+// is not granted (aclDir and aclListScope are unchanged), and write stays
+// console-only: aclWrite never answers true for it.
 func aclRead(sqid, fleet, key string) bool {
 	if sqid == "" || fleet == "" {
 		return false
 	}
 	switch key {
-	case "control/serial", "bootstrap/carlos", release.LayoutIntentKey(), plans.MarkerKey():
+	case "control/serial", "bootstrap/carlos", release.LayoutIntentKey(), plans.MarkerKey(), seeds.FloorKey:
 		return true
 	}
 	if systemReadKey(key) || promotionRecordRead(sqid, key) || appPolicyRead(sqid, key) {

@@ -961,8 +961,10 @@ func TestEveryFreshBootPathConsultsTheRule(t *testing.T) {
 			}
 		}
 	}
-	// The guard must be looking at the real call sites.
-	for _, name := range []string{"restorePlain", "seededRestore"} {
+	// The guard must be looking at the real call sites. The plain restore's
+	// body is restorePlainStaging (restorePlain is its one-line wrapper,
+	// staging on), so that is where its sink is.
+	for _, name := range []string{"restorePlainStaging", "seededRestore"} {
 		if _, ok := sinkFuncs[name]; !ok {
 			t.Fatalf("the guard found no fresh-boot sink in %s: the sink names moved (%v)", name, sinkFuncs)
 		}
