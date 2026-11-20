@@ -1,8 +1,14 @@
 package console
 
+import (
+	"slices"
+	"sync"
+	"time"
+)
+
 // platformSeams is the platform accounts plan's one addition to Server
-// (pre-flight C1): the platform lifecycle lock's table and the plan's test
-// seams, embedded in Server with a single line. Later tasks of the plan add
+// (pre-flight C1): the platform lifecycle lock's table, the held-promise
+// backoff and the plan's test seams, embedded in Server with a single line. Later tasks of the plan add
 // their seams here; nothing else of the plan becomes a Server field. Every
 // field's zero value is ready, so &Server{} literals in tests stay safe.
 //
@@ -42,6 +48,115 @@ type platformSeams struct {
 	// manifest and the HA row), just before it hands the request to the
 	// create handler, with no lock held: a test may recreate the app there.
 	platformHostBeforeCreate func()
+	// platformClock, when set (tests only), is the clock the held-promise
+	// backoff reads (platformNow); nil is time.Now.
+	platformClock func() time.Time
+	// mintBackoff is the held-promise backoff (finishPlatformMintPaced):
+	// a pending mint found held is not tried again, and its operator line
+	// not logged again, until its entry's time. Keyed by mint id, guarded
+	// by mintBackoffMu; nil until the first held promise.
+	mintBackoffMu sync.Mutex
+	mintBackoff   map[string]mintBackoffEntry
+	// mintPruneEnter, when set (tests only), is the first statement of
+	// pruneMintBackoff, after its caller read the pending mints: a test may
+	// pause the prune there.
+	mintPruneEnter func()
+}
+
+// platformMintHeldRetry is how long a held pending mint is left alone
+// before the next platform request tries it again. Each try scans every
+// account manifest in the bucket and logs the operator's line.
+const platformMintHeldRetry = 5 * time.Minute
+
+// mintBackoffEntry is one held pending mint: its platform, and when it is
+// tried again.
+type mintBackoffEntry struct {
+	platform string
+	until    time.Time
+}
+
+// platformNow is the held-promise backoff's clock.
+func (s *platformSeams) platformNow() time.Time {
+	if s.platformClock != nil {
+		return s.platformClock()
+	}
+	return time.Now()
+}
+
+// mintBackedOff reports whether the pending mint was found held less than
+// platformMintHeldRetry ago. An entry whose time has come is dropped: it
+// would mean the same as no entry.
+func (s *platformSeams) mintBackedOff(mintID string) bool {
+	s.mintBackoffMu.Lock()
+	defer s.mintBackoffMu.Unlock()
+	e, ok := s.mintBackoff[mintID]
+	if !ok {
+		return false
+	}
+	if s.platformNow().Before(e.until) {
+		return true
+	}
+	delete(s.mintBackoff, mintID)
+	return false
+}
+
+// backOffMint records the pending mint as held, to be tried again after
+// platformMintHeldRetry. It also drops every entry whose time has come, so
+// the map holds only promises found held in the last window.
+func (s *platformSeams) backOffMint(platform, mintID string) {
+	s.mintBackoffMu.Lock()
+	defer s.mintBackoffMu.Unlock()
+	now := s.platformNow()
+	for id, e := range s.mintBackoff {
+		if !now.Before(e.until) {
+			delete(s.mintBackoff, id)
+		}
+	}
+	if s.mintBackoff == nil {
+		s.mintBackoff = map[string]mintBackoffEntry{}
+	}
+	s.mintBackoff[mintID] = mintBackoffEntry{platform: platform, until: now.Add(platformMintHeldRetry)}
+}
+
+// forgetMint drops the pending mint's backoff entry, if it has one.
+func (s *platformSeams) forgetMint(mintID string) {
+	s.mintBackoffMu.Lock()
+	defer s.mintBackoffMu.Unlock()
+	delete(s.mintBackoff, mintID)
+}
+
+// mintBackoffFor reports whether any of the platform's held promises has a
+// backoff entry.
+func (s *platformSeams) mintBackoffFor(platform string) bool {
+	s.mintBackoffMu.Lock()
+	defer s.mintBackoffMu.Unlock()
+	for _, e := range s.mintBackoff {
+		if e.platform == platform {
+			return true
+		}
+	}
+	return false
+}
+
+// pruneMintBackoff drops the platform's entries for promises no longer
+// pending (finished, or removed by an operator). pending is every pending
+// mint of the platform, read under the platform lifecycle lock, which the
+// caller still holds: every backoff is set under that lock, so a list read
+// outside it could be older than an entry and erase it.
+func (s *platformSeams) pruneMintBackoff(platform string, pending []PendingMint) {
+	if s.mintPruneEnter != nil {
+		s.mintPruneEnter()
+	}
+	s.mintBackoffMu.Lock()
+	defer s.mintBackoffMu.Unlock()
+	for id, e := range s.mintBackoff {
+		if e.platform != platform {
+			continue
+		}
+		if !slices.ContainsFunc(pending, func(m PendingMint) bool { return m.MintID == id }) {
+			delete(s.mintBackoff, id)
+		}
+	}
 }
 
 // platformStep runs the platformMintStep seam, if one is set.

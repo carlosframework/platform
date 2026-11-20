@@ -527,13 +527,26 @@ func (s *Store) PurgeCLIAuth(now time.Time) {
 	// also end its channel.
 	//
 	// An app-bound per-customer credential (kind platform, an app) is left
-	// out too. This DELETE holds no permit, and under the armed claim gate
-	// one such row would abort the whole statement, so nothing expired
-	// would be purged again. An expired one already resolves to nothing,
-	// and app purge deletes it with its app.
+	// out of this statement and swept by the next one. This DELETE holds no
+	// permit, and under the armed claim gate one such row would abort the
+	// whole statement, so nothing expired would be purged again.
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM cli_tokens WHERE expires_at != 0 AND expires_at < ? AND kind != ?
  AND NOT (kind = ? AND app != '')`, now.Unix(), cliKindLink, cliKindPlatform); err != nil {
 		log.Printf("console: purge expired tokens: %v", err)
+	}
+	// Expired app-bound per-customer credentials, in a statement of their
+	// own so a failure here never stops the ordinary purge above. Under the
+	// armed claim gate they stay: a DELETE of an app-bound row needs that
+	// app's host-claim permit (withAutoAppSQL, a bucket admission per app),
+	// which housekeeping on the login path does not take. There an expired
+	// one already resolves to nothing, and app purge deletes it with its
+	// app. Everywhere else they are swept with the rest.
+	if s.claimGated() {
+		return
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM cli_tokens WHERE expires_at != 0 AND expires_at < ? AND kind = ? AND app != ''`,
+		now.Unix(), cliKindPlatform); err != nil {
+		log.Printf("console: purge expired app-bound platform credentials: %v", err)
 	}
 }
 

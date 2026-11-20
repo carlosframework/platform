@@ -214,7 +214,12 @@ func (s *Server) platformFinishPending(w http.ResponseWriter, r *http.Request, c
 	ctx := r.Context()
 	acct := c.Platform
 	pending, err := s.store.PendingPlatformMints(ctx, acct.Sqid)
-	if err == nil && len(pending) > 0 {
+	// With nothing pending but a held promise still backed off (an operator
+	// removed it), finishPendingMints drops its entry: it re-reads the
+	// pending mints under the lock, as every backoff is set under it. This
+	// snapshot, read outside the lock, may be stale and must never prune
+	// (Astra, follow-ups review): it could erase a backoff set since.
+	if err == nil && (len(pending) > 0 || s.mintBackoffFor(acct.Sqid)) {
 		unlock := s.lockPlatformLifecycle(acct.Sqid)
 		err = s.finishPendingMints(ctx, acct)
 		unlock()
@@ -479,9 +484,13 @@ func (s *Server) handlePlatformCustomerCreate(w http.ResponseWriter, r *http.Req
 			if m.Ref != req.Ref {
 				continue
 			}
-			if _, err := s.finishPlatformMint(ctx, platform, m); err != nil && !errors.Is(err, errPlatformMintEnded) {
-				log.Printf("console: platform %s: create customer for ref %q refused: its pending create %s "+
-					"did not finish: %v", platform.Sqid, req.Ref, m.MintID, err)
+			if _, err := s.finishPlatformMintPaced(ctx, platform, m); err != nil && !errors.Is(err, errPlatformMintEnded) {
+				// Inside a held promise's backoff window the refusal is not
+				// logged again: it was logged with the try that held it.
+				if !errors.Is(err, errMintBackedOff) {
+					log.Printf("console: platform %s: create customer for ref %q refused: its pending create %s "+
+						"did not finish: %v", platform.Sqid, req.Ref, m.MintID, err)
+				}
 				s.platformDoorFailed(w, c)
 				return
 			}
@@ -544,7 +553,7 @@ func (s *Server) handlePlatformCustomerCreate(w http.ResponseWriter, r *http.Req
 	}
 
 	// Step 7.
-	cust, err := s.finishPlatformMint(ctx, platform, m)
+	cust, err := s.finishPlatformMintPaced(ctx, platform, m)
 	if err != nil {
 		if errors.Is(err, errMintNotWritten) {
 			// Refused before anything named it in the bucket: this
@@ -552,6 +561,8 @@ func (s *Server) handlePlatformCustomerCreate(w http.ResponseWriter, r *http.Req
 			// leaves nothing behind and holds no slot.
 			if uerr := s.store.unreservePlatformMint(ctx, platform.Sqid, m.MintID); uerr != nil {
 				log.Printf("console: platform %s: create customer: withdraw pending create %s: %v", platform.Sqid, m.MintID, uerr)
+			} else {
+				s.forgetMint(m.MintID)
 			}
 		}
 		s.platformDoorFailed(w, c)
@@ -630,19 +641,50 @@ const platformMintHeldOtherID = "is another account in this console, and the man
 // that ended without an account (errPlatformMintEnded) is past, and a held
 // one (errPlatformMintHeld, its operator line already logged) is passed
 // over: one bad record must not stop the platform's other writes (Task 8
-// fix round 2). Any other failure stops it, and is returned (Astra r1-1).
+// fix round 2). A held one is tried at most once per platformMintHeldRetry
+// (finishPlatformMintPaced). Any other failure stops it, and is returned
+// (Astra r1-1).
 func (s *Server) finishPendingMints(ctx context.Context, platform *Account) error {
 	pending, err := s.store.PendingPlatformMints(ctx, platform.Sqid)
 	if err != nil {
 		return err
 	}
+	s.pruneMintBackoff(platform.Sqid, pending)
 	for _, m := range pending {
-		if _, err := s.finishPlatformMint(ctx, platform, m); err != nil &&
+		if _, err := s.finishPlatformMintPaced(ctx, platform, m); err != nil &&
 			!errors.Is(err, errPlatformMintEnded) && !errors.Is(err, errPlatformMintHeld) {
 			return err
 		}
 	}
 	return nil
+}
+
+// errMintBackedOff marks an errPlatformMintHeld answered from the backoff,
+// without a try: nothing was read or logged, and its caller logs nothing
+// either.
+var errMintBackedOff = errors.New("console: the held pending customer create was not tried again yet")
+
+// finishPlatformMintPaced is finishPlatformMint for the platform's
+// requests, paced for a held promise. Trying one again scans every account
+// manifest in the bucket and logs the operator's line, and nothing changes
+// until an operator repairs it, so once a mint is found held it is not tried
+// again for platformMintHeldRetry: within that window it answers
+// errPlatformMintHeld (and errMintBackedOff) at once, touching neither the
+// bucket nor the log. The
+// promise is untouched, so it still counts against capacity and holds its
+// ref, and a create for that ref is still refused. The first request after
+// the window tries it again, finishing it if it was repaired. The caller
+// holds the platform lifecycle lock.
+func (s *Server) finishPlatformMintPaced(ctx context.Context, platform *Account, m PendingMint) (*Account, error) {
+	if s.mintBackedOff(m.MintID) {
+		return nil, fmt.Errorf("%w (%w): mint %s: found held less than %s ago", errPlatformMintHeld, errMintBackedOff,
+			m.MintID, platformMintHeldRetry)
+	}
+	cust, err := s.finishPlatformMint(ctx, platform, m)
+	if errors.Is(err, errPlatformMintHeld) {
+		s.backOffMint(platform.Sqid, m.MintID)
+	}
+	return cust, err
 }
 
 // finishPlatformMint finishes one pending mint, or refuses to and leaves it

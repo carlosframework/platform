@@ -2697,7 +2697,7 @@ Turning platform access off stops the platform’s credentials at once. Its cust
 
 When a platform creates a customer account, the console first records a promise for the account. The promise holds the customer’s ref and a place in `--max-customers`. The console then writes the account to the deployment bucket and records it in the database. If the bucket and database disagree, the console stops the create and keeps the promise. Nothing else is written until an operator repairs the mismatch.
 
-While a promise is held, the console logs this line for every request from the platform:
+While a promise is held, the console logs this line at most once every 5 minutes, when the platform makes a request:
 
 ```text
 console: platform <platform>: pending customer create <mint id> held for account <id>: <reason>; repair the bucket or console
@@ -2724,7 +2724,7 @@ SELECT address FROM memberships WHERE account_id = <id> AND role = 'owner' ORDER
 
 If the query returns no address, stop and escalate. Do not write the manifest. A rebuilt console would give the account no owner. For an account with a `platform`, leave `owner` out. It has no owner until someone claims it.
 
-This replaces the create’s manifest if one is present. The platform’s next request creates the customer with a new id.
+This replaces the create’s manifest if one is present. After the repair, the console retries the create when the platform next requests it, with a delay of up to 5 minutes, and creates the customer with a new id.
 
 **Another live customer holds the ref.** The reason starts with `holds ref` or `would take ref`. Check which account holds it:
 
@@ -2738,7 +2738,7 @@ If it is the customer the platform intended, the promise is stale. Search the bu
 DELETE FROM platform_pending_mints WHERE mint_id = '<mint id>';
 ```
 
-After the repair, the log line stops, and `carlos platform customers list --platform <platform>` shows the expected count.
+After the repair, the console retries the create on a platform request, with a delay of up to 5 minutes; once it succeeds, the log line stops and `carlos platform customers list --platform <platform>` shows the expected count.
 
 ### carlos accounts subdomain
 

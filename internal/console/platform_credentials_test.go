@@ -1025,7 +1025,7 @@ func TestCustomerCredentialUnderTheGateIsSweptByARevoke(t *testing.T) {
 // review, Fable I1): the expired-token sweep holds no permit. Under the
 // armed claim gate an expired app-bound per-customer credential is left to
 // app purge, and the sweep still purges an ordinary expired token instead
-// of aborting on that row.
+// of aborting on that row. Neither of the sweep's statements fails.
 func TestExpiredTokenSweepUnderTheGateGoesOnPastACustomerCredential(t *testing.T) {
 	s, _, _ := sqlIngestFixture(t)
 	ctx := context.Background()
@@ -1054,7 +1054,11 @@ func TestExpiredTokenSweepUnderTheGateGoesOnPastACustomerCredential(t *testing.T
 
 	lastCLIPurge.Store(0)
 	defer lastCLIPurge.Store(0)
+	logs := captureLog(t)
 	s.PurgeCLIAuth(later)
+	if strings.Contains(logs.String(), "console: purge") {
+		t.Fatalf("the sweep logged a failure under the gate:\n%s", logs)
+	}
 
 	rows := func(raw string) int {
 		var n int
@@ -1071,6 +1075,46 @@ func TestExpiredTokenSweepUnderTheGateGoesOnPastACustomerCredential(t *testing.T
 	}
 	if pr, ok := s.CLIPrincipal(deploy, later); ok {
 		t.Fatalf("expired customer credential resolved to %+v", pr)
+	}
+}
+
+// TestExpiredTokenSweepTakesAppBoundCustomerCredentials: on a console
+// without the claim gate the sweep deletes an expired app-bound
+// per-customer credential with the rest, and keeps one still in date.
+func TestExpiredTokenSweepTakesAppBoundCustomerCredentials(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	p := mustAccount(t, s, "bcd")
+	gen := grantPlatformGen(t, s, p.ID)
+	reserveMint(t, s, "bcd", "aa11", "4812")
+	c := customerOf("bcd", "bdf", "4812", "aa11")
+	if err := s.CreateLinkedAccount(ctx, c, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	later := now.Add(CLITokenTTL + time.Hour)
+	expired, live := now.Add(time.Hour).Unix(), later.Add(time.Hour).Unix()
+	insertTokenRow(t, s, "deploy-expired", cliKindPlatform, c.ID, "blog", string(svcrole.Deploy), expired, p.ID, gen)
+	insertTokenRow(t, s, "deploy-live", cliKindPlatform, c.ID, "blog", string(svcrole.Deploy), live, p.ID, gen)
+	insertTokenRow(t, s, "publish-expired", cliKindPlatform, c.ID, "", string(svcrole.Publish), expired, p.ID, gen)
+	user := mintUserToken(t, s, "paul@keymail.dev", now)
+
+	lastCLIPurge.Store(0)
+	defer lastCLIPurge.Store(0)
+	logs := captureLog(t)
+	s.PurgeCLIAuth(later)
+	if strings.Contains(logs.String(), "console: purge") {
+		t.Fatalf("the sweep logged a failure:\n%s", logs)
+	}
+
+	for raw, want := range map[string]int{"deploy-expired": 0, "deploy-live": 1, "publish-expired": 0, user: 0} {
+		var n int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM cli_tokens WHERE token_hash = ?`, hashToken(raw)).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != want {
+			t.Errorf("rows for %s after the sweep = %d, want %d", raw, n, want)
+		}
 	}
 }
 
