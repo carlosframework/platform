@@ -110,7 +110,7 @@ func TestVideoArgsSDRLandscape(t *testing.T) {
 		"-map", "0:0", "-map", "0:1",
 		"-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1", "-t", "61.500",
 		"-vf", "scale=1280:720:flags=bicubic,setsar=1,format=yuv420p,tpad=stop_mode=clone:stop=-1,trim=end=60.000",
-		"-c:v", "libx264", "-profile:v", "high", "-preset", "veryfast", "-crf", "23",
+		"-c:v", "libx264", "-profile:v", "high", "-preset", "medium", "-crf", "23",
 		"-maxrate", "2500k", "-bufsize", "5000k", "-pix_fmt", "yuv420p", "-fpsmax", "30",
 		"-force_key_frames", "expr:gte(t,n_forced*2)", "-sc_threshold", "0",
 		"-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "48000", "-af", "aresample=async=1:first_pts=0,apad=whole_dur=60.000",

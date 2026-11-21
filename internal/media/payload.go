@@ -98,13 +98,25 @@ func SplitPresigned(raw string) (base, shared, rest string, err error) {
 }
 
 // JobLimits are the limits the codec enforces on one execution.
+//
+// MaxHDRMS is the maximum for an HDR video source up to 1080p
+// (Limits.MaxHDR); 0, as an older console sends it, means MaxMS. The codec
+// holds it to MaxMS either way.
+//
+// Above1080pNeedsLong is set on a video class that does not take a source
+// above 1080p (ClassSpec.TakesAbove1080p false: the short video class).
+// The codec then answers needs_long_class for such a source, after the
+// duration maximum and before the granted duration (spec §11 A7). It is
+// omitted when false, so a payload without it reads as before.
 type JobLimits struct {
-	SourceBytes int64  `json:"b"`
-	GrantedMS   int64  `json:"g"`
-	GrantedBy   string `json:"gb"` // "class" | "allowance"
-	MaxMS       int64  `json:"d"`
-	MaxHiMS     int64  `json:"dh"` // video sources above 1080p; 0 for audio
-	OutputBytes int64  `json:"o"`
+	SourceBytes         int64  `json:"b"`
+	GrantedMS           int64  `json:"g"`
+	GrantedBy           string `json:"gb"` // "class" | "allowance"
+	MaxMS               int64  `json:"d"`
+	MaxHDRMS            int64  `json:"dr,omitempty"` // HDR video sources up to 1080p; 0 for audio
+	MaxHiMS             int64  `json:"dh"`           // video sources above 1080p; 0 for audio
+	OutputBytes         int64  `json:"o"`
+	Above1080pNeedsLong bool   `json:"hl,omitempty"`
 }
 
 // Payload is the codec's whole input, one environment variable

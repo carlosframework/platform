@@ -3,6 +3,7 @@ package mediajobs
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/media"
@@ -12,26 +13,47 @@ import (
 // 60,000 ms at weight 10 tenths.
 const unitsPerMinute = 600000
 
-// weightSQL is the preset's weight in tenths (media.WeightTenths) as an
-// SQL expression over the row.
-var weightSQL = fmt.Sprintf(`(CASE preset WHEN '%s' THEN %d WHEN '%s' THEN %d ELSE 0 END)`,
-	media.PresetVideo720p, media.WeightTenths(media.PresetVideo720p),
-	media.PresetAudioAAC, media.WeightTenths(media.PresetAudioAAC))
+// chargeWeightSQL is a settled row's weight in tenths: the weight_tenths
+// its settlement wrote (media.ChargeWeightTenths), or, on a row settled
+// before that column existed (0), its preset's weight then, at or below
+// 1080p.
+var chargeWeightSQL = fmt.Sprintf(`(CASE WHEN weight_tenths > 0 THEN weight_tenths
+	ELSE (CASE preset WHEN '%s' THEN %d WHEN '%s' THEN %d ELSE 0 END) END)`,
+	media.PresetVideo720p, media.WeightTenths(media.PresetVideo720p, false),
+	media.PresetAudioAAC, media.WeightTenths(media.PresetAudioAAC, false))
+
+// reserveWeightSQL is a running row's weight in tenths, by its class
+// (media.ReserveWeightTenths): the long video class at the weight above
+// 1080p, since nothing is known of the picture before the probe.
+var reserveWeightSQL = func() string {
+	b := strings.Builder{}
+	b.WriteString(`(CASE`)
+	for _, p := range []string{media.PresetVideo720p, media.PresetAudioAAC} {
+		for _, c := range []string{media.ClassShort, media.ClassLong} {
+			fmt.Fprintf(&b, ` WHEN preset = '%s' AND class = '%s' THEN %d`, p, c, media.ReserveWeightTenths(media.ClassKey{Preset: p, Class: c}))
+		}
+	}
+	b.WriteString(` ELSE 0 END)`)
+	return b.String()
+}()
 
 // stopGraceS is the stop grace in whole seconds.
 const stopGraceS = int64(media.StopGrace / time.Second)
 
 // usageSQL is an account's units in the month [?, ?): charged is every
 // settled row that ended in it, a done row by w × source_ms and any other
-// by w × charged_ms; reserved is every running unsettled row's
-// w × max(granted_s, deadline_s + stop grace) in milliseconds, whatever
-// month it was dispatched in.
+// by w × charged_ms, w its charge weight; reserved is every running
+// unsettled row's w × max(granted_s, deadline_s + stop grace) in
+// milliseconds, w its class's reservation weight, whatever month it was
+// dispatched in. A charge weight is never above its class's reservation
+// weight (media.ChargeWeightTenths), so settling never adds to what a
+// running row held.
 var usageSQL = fmt.Sprintf(`SELECT
 	COALESCE(SUM(CASE WHEN settled = 1 AND ended_at >= ? AND ended_at < ?
 		THEN %[1]s * (CASE WHEN state = 'done' THEN source_ms ELSE charged_ms END) ELSE 0 END), 0),
 	COALESCE(SUM(CASE WHEN settled = 0 AND state = 'running' AND execution_id != ''
-		THEN %[1]s * MAX(granted_s, deadline_s + %[2]d) * 1000 ELSE 0 END), 0)
-	FROM media_jobs WHERE account = ?`, weightSQL, stopGraceS)
+		THEN %[2]s * MAX(granted_s, deadline_s + %[3]d) * 1000 ELSE 0 END), 0)
+	FROM media_jobs WHERE account = ?`, chargeWeightSQL, reserveWeightSQL, stopGraceS)
 
 // monthOf is the UTC month that holds t, as its first instant.
 func monthOf(t time.Time) time.Time {

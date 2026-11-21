@@ -1,0 +1,11 @@
+| key | new | why |
+|---|---|---|
+| `media.job.needs_long_class_hi` | `the video is above 1080p, which only the long class converts. submit the same request again with "class": "long"` | “Larger” could describe file size. Gives the exact retry action. |
+| `docs.media.limits.4` | `\| \`video-720p\` \| sources up to 1 GiB \| 10 minutes at or below 1080p \| 15 minutes \| 50 minutes \|` | Matches the A7 condition precisely. |
+| `docs.media.allowance.2` | `Your deployment can give your account a monthly allowance of media minutes, shared by its apps. Where billing is on, the account's Billing page shows the allowance and how much you've used. A minute of video up to 1080p counts as 1 media minute, a minute of video above 1080p counts as 2, and a minute of audio counts as 0.1, so 10 minutes of audio is 1 media minute.` | Makes the 1-minute video weight's resolution boundary explicit. |
+| `docs.media.allowance.3` | `A done job is charged for the length of its source: 1 media minute per minute for video up to 1080p, 2 for video above 1080p, and 0.1 for audio. A failed job is charged for the engine time it used at the same weights. If the engine loses the task record, it is charged the full reserved time. A job that never starts is uncharged. While a job runs, the most it could cost is held against the allowance. A long video job is held at 2 media minutes per minute because nothing is known of the picture until the engine reads the file.` | Fixes the incomplete final sentence and states all charge weights and failure cases. |
+| `docs.plans.media.allowance` | `Set \`media_minutes_month\` to give your account a monthly allowance of media minutes for [media conversion](/docs/media-conversion), shared by its apps. A minute of video up to 1080p counts as 1, a minute of video above 1080p as 2, and a minute of audio as 0.1. A value of 0 means no monthly limit. As a starting point: 30 on a free plan, 600 on a personal plan, 1,200 on a community plan and 12,000 on a business plan, with a pack that adds 1,000. With no catalog, \`account_minutes\` in \`CARLOS_MEDIA_LIMITS\` sets one allowance for every account.` | Makes the resolution boundary explicit while preserving the operator-facing shorthand. |
+
+## Flags
+
+none

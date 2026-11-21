@@ -290,6 +290,61 @@ func TestCheckTable(t *testing.T) {
 		{"audio has no hi maximum", audio, func(f *probeFacts, l *media.JobLimits) {
 			f.Width, f.Height, f.DurationMS = 3840, 2160, l.MaxMS
 		}, ""},
+		// The short video class takes nothing above 1080p (spec §11 A7).
+		{"short class: above 1080p needs the long class", video, func(f *probeFacts, l *media.JobLimits) {
+			l.Above1080pNeedsLong = true
+			f.Width, f.Height = 3840, 2160
+		}, media.CodeNeedsLongClass},
+		{"short class: 1920x1081 needs the long class", video, func(f *probeFacts, l *media.JobLimits) {
+			l.Above1080pNeedsLong = true
+			f.Width, f.Height = 1920, 1081
+		}, media.CodeNeedsLongClass},
+		{"short class: 1080p converts", video, func(_ *probeFacts, l *media.JobLimits) { l.Above1080pNeedsLong = true }, ""},
+		{"short class: 1080p portrait converts", video, func(f *probeFacts, l *media.JobLimits) {
+			l.Above1080pNeedsLong = true
+			f.Width, f.Height = 1080, 1920
+		}, ""},
+		{"short class: over the hi maximum is too long first", video, func(f *probeFacts, l *media.JobLimits) {
+			l.Above1080pNeedsLong = true
+			f.Width, f.Height, f.DurationMS = 3840, 2160, l.MaxHiMS+1
+		}, media.CodeSourceTooLong},
+		{"long class: above 1080p converts", video, func(f *probeFacts, _ *media.JobLimits) { f.Width, f.Height = 3840, 2160 }, ""},
+		{"audio ignores the short-class rule", audio, func(f *probeFacts, l *media.JobLimits) {
+			l.Above1080pNeedsLong = true
+			f.Width, f.Height = 3840, 2160
+		}, ""},
+		// HDR up to 1080p has its own maximum (spec §11 A7).
+		{"hdr 1080p over the hdr maximum", video, func(f *probeFacts, l *media.JobLimits) {
+			l.MaxHDRMS = 4500000
+			f.HDR, f.DurationMS = true, 4500001
+		}, media.CodeSourceTooLong},
+		{"hdr 1080p at the hdr maximum", video, func(f *probeFacts, l *media.JobLimits) {
+			l.MaxHDRMS = 4500000
+			f.HDR, f.DurationMS = true, 4500000
+		}, ""},
+		{"sdr 1080p past the hdr maximum", video, func(f *probeFacts, l *media.JobLimits) {
+			l.MaxHDRMS = 4500000
+			f.DurationMS = 4500001
+		}, ""},
+		{"hdr above 1080p uses the hi maximum", video, func(f *probeFacts, l *media.JobLimits) {
+			l.MaxHDRMS = 4500000
+			f.HDR, f.Width, f.Height, f.DurationMS = true, 3840, 2160, l.MaxHiMS+1
+		}, media.CodeSourceTooLong},
+		{"hdr above 1080p at the hi maximum", video, func(f *probeFacts, l *media.JobLimits) {
+			l.MaxHDRMS = 4500000
+			f.HDR, f.Width, f.Height, f.DurationMS = true, 3840, 2160, l.MaxHiMS
+		}, ""},
+		{"no hdr maximum in the payload is the maximum", video, func(f *probeFacts, l *media.JobLimits) {
+			f.HDR, f.DurationMS = true, l.MaxMS
+		}, ""},
+		{"hdr maximum over the maximum is held to it", video, func(f *probeFacts, l *media.JobLimits) {
+			l.MaxHDRMS = l.MaxMS + 60000
+			f.HDR, f.DurationMS = true, l.MaxMS+1
+		}, media.CodeSourceTooLong},
+		{"audio has no hdr maximum", audio, func(f *probeFacts, l *media.JobLimits) {
+			l.MaxHDRMS = 60000
+			f.HDR, f.DurationMS = true, 60001
+		}, ""},
 		{"over the class grant", video, func(f *probeFacts, l *media.JobLimits) { l.GrantedMS = 600000; f.DurationMS = 600001 }, media.CodeNeedsLongClass},
 		{"at the class grant", video, func(f *probeFacts, l *media.JobLimits) { l.GrantedMS = 600000; f.DurationMS = 600000 }, ""},
 		{"over the allowance", audio, func(f *probeFacts, l *media.JobLimits) {
@@ -361,7 +416,7 @@ func TestCheckOrder(t *testing.T) {
 		// Every check fails: no audio stream, wrong codecs, too big,
 		// too fast, too long for everything, Dolby Vision 5.
 		return probeFacts{VideoIndex: -1, AudioIndex: 2, Width: 30000, Height: 30000, FPS: 240, VideoCodec: "mpeg4", AudioCodec: "ac3", DurationMS: 99999999, DolbyVisionProfile: 5, HDR: true},
-			media.JobLimits{GrantedMS: 600000, GrantedBy: grantedByClass, MaxMS: 7200000, MaxHiMS: 1800000}
+			media.JobLimits{GrantedMS: 600000, GrantedBy: grantedByClass, MaxMS: 7200000, MaxHiMS: 1800000, Above1080pNeedsLong: true}
 	}
 	old := refuseDolbyVision5
 	refuseDolbyVision5 = true
@@ -376,6 +431,7 @@ func TestCheckOrder(t *testing.T) {
 		{media.CodeSourceDimensions, func(f *probeFacts, _ *media.JobLimits) { f.Width, f.Height = 3840, 2160 }},
 		{media.CodeSourceFrameRate, func(f *probeFacts, _ *media.JobLimits) { f.FPS = 30 }},
 		{media.CodeSourceTooLong, func(f *probeFacts, _ *media.JobLimits) { f.DurationMS = 1800000 }},
+		{media.CodeNeedsLongClass, func(_ *probeFacts, l *media.JobLimits) { l.Above1080pNeedsLong = false }},
 		{media.CodeNeedsLongClass, func(f *probeFacts, _ *media.JobLimits) { f.DurationMS = 600000 }},
 		{media.CodeUnsupportedHDR, func(f *probeFacts, _ *media.JobLimits) { f.DolbyVisionProfile = 8 }},
 		{"", nil},
@@ -817,5 +873,35 @@ func TestCodecWhitelistMatchesTheChecks(t *testing.T) {
 	}
 	if _, err := os.Stat("testdata/probe/provenance.txt"); err != nil {
 		t.Errorf("the fixtures' provenance is not recorded: %v", err)
+	}
+}
+
+// TestSourceFactsNameHDR (spec §11 A7): the result's source facts say
+// whether the video is HDR, on a refusal and on a success, so the console
+// can name the HDR maximum; an SDR video and an audio job say nothing.
+func TestSourceFactsNameHDR(t *testing.T) {
+	hdr := goodVideo()
+	hdr.HDR, hdr.VideoCodec = true, "hevc"
+	if s := errorFacts(hdr, media.PresetVideo720p); s == nil || !s.HDR {
+		t.Errorf("errorFacts of an HDR video: %+v", s)
+	}
+	if s := sourceFacts(hdr, media.PresetVideo720p, 1000); !s.HDR {
+		t.Errorf("sourceFacts of an HDR video: %+v", s)
+	}
+	if s := sourceFacts(goodVideo(), media.PresetVideo720p, 1000); s.HDR {
+		t.Errorf("sourceFacts of an SDR video: %+v", s)
+	}
+	if s := sourceFacts(hdr, media.PresetAudioAAC, 1000); s.HDR {
+		t.Errorf("sourceFacts of an audio job: %+v", s)
+	}
+	// The probe JSON of an HLG 1080p source over the HDR maximum, through
+	// the handler's own failure construction.
+	probe := []byte(`{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","width":1920,"height":1080,` +
+		`"avg_frame_rate":"30/1","r_frame_rate":"30/1","color_transfer":"arib-std-b67"}],"format":{"duration":"4800.000000"}}`)
+	l := limitsFor(media.PresetVideo720p)
+	l.MaxHDRMS = 4500000
+	r, refused := ProbeFailure(testExec, media.PresetVideo720p, l, probe)
+	if !refused || r.Error != media.CodeSourceTooLong || r.Source == nil || !r.Source.HDR {
+		t.Fatalf("ProbeFailure = %+v, %v", r, refused)
 	}
 }

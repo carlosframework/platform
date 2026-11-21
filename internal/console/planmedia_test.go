@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
@@ -608,5 +609,35 @@ func TestLaunchCarriedKeysMatchTheirFields(t *testing.T) {
 		if _, ok := m[c.key]; !ok || len(m) != 1 {
 			t.Errorf("%s sets %s", c.key, b)
 		}
+	}
+}
+
+// TestMediaCapsCountAbove1080pTwice (Paul's option A, 2026-11-20; spec
+// §11 A7): the cap measure and the door read one weighted figure, so 10
+// minutes of 4K count 20 media minutes, and an account with a limit of
+// 10 is refused at the door with plan_limit on the weighted figure.
+func TestMediaCapsCountAbove1080pTwice(t *testing.T) {
+	fx := newConsoleFixture(t)
+	acct := planAccount(t, fx, 501)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	if _, err := fx.st.db.Exec(`INSERT INTO media_jobs
+		(account, app, incarnation, job_id, key, etag, bytes, preset, class, bucket, state, submitted_at,
+		 execution_id, settled, source_ms, charged_ms, ended_at, weight_tenths)
+		VALUES (?, 'shop', 'inc', '4k', 'uploads/a.mov', 'e', 1, 'video-720p', 'long', 'b', 'done', ?, 'x', 1, ?, 1, ?, 20)`,
+		acct.Sqid, now.Add(-time.Hour).UnixMilli(), 10*videoMinute, now.Add(-time.Minute).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	got, errs := fx.srv.measureCaps(ctx, acct, &plans.Limits{MediaMinutesMonth: 10}, now)
+	if len(errs) != 0 || got[capMedia] != (capMeasure{Used: 20, Limit: 10}) {
+		t.Fatalf("measure = %v, %v", got, errs)
+	}
+	fx.srv.cfg.PlanCatalog = mediaLimitCatalog(t, 10)
+	ref, err := fx.srv.mediaFairUse(ctx, acct, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ref == nil || ref.Status != http.StatusPaymentRequired || ref.Code != "plan_limit" || ref.Msg != capMessage("cli.cap.media_minutes", 20, 10) {
+		t.Fatalf("door = %+v, want 402 plan_limit at 20 of 10", ref)
 	}
 }

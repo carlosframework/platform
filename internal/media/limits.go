@@ -10,21 +10,27 @@ import (
 // Limits are a deployment's media settings (CARLOS_MEDIA_LIMITS): the
 // per-file maximums (spec §7.1), the per-account allowance used when there
 // is no plan catalog (§7.3), and the fair-use figures (§7.2).
+//
+// VideoMaxHDR is the maximum for an HDR video source up to 1080p, held to
+// VideoMax (MaxHDR): the spike converted 1080p HDR at 2.71 times real
+// time on the long class, against 5.85 for SDR, so two hours of it do not
+// fit the class's 40-minute budget (spec §11 A7).
 type Limits struct {
-	VideoMax, VideoMaxHi, AudioMax time.Duration
-	VideoBytes, AudioBytes         int64
-	AccountMinutes                 int64
-	Short, Long                    int
-	AccountShort, AccountLong      int
-	AccountActive                  int
-	PerMinute, Burst               int
-	Queue                          int
+	VideoMax, VideoMaxHDR, VideoMaxHi, AudioMax time.Duration
+	VideoBytes, AudioBytes                      int64
+	AccountMinutes                              int64
+	Short, Long                                 int
+	AccountShort, AccountLong                   int
+	AccountActive                               int
+	PerMinute, Burst                            int
+	Queue                                       int
 }
 
 // DefaultLimits is what ParseLimits("") gives.
 func DefaultLimits() Limits {
 	return Limits{
 		VideoMax:       2 * time.Hour,
+		VideoMaxHDR:    75 * time.Minute,
 		VideoMaxHi:     30 * time.Minute,
 		VideoBytes:     40 << 30,
 		AudioMax:       8 * time.Hour,
@@ -52,9 +58,10 @@ func ParseLimits(v string) (Limits, error) {
 		return l, nil
 	}
 	durations := map[string]*time.Duration{
-		"video_max":    &l.VideoMax,
-		"video_max_hi": &l.VideoMaxHi,
-		"audio_max":    &l.AudioMax,
+		"video_max":     &l.VideoMax,
+		"video_max_hdr": &l.VideoMaxHDR,
+		"video_max_hi":  &l.VideoMaxHi,
+		"audio_max":     &l.AudioMax,
 	}
 	sizes := map[string]*int64{
 		"video_bytes": &l.VideoBytes,
@@ -144,14 +151,25 @@ func (l Limits) MaxBytes(preset string) int64 {
 	return 0
 }
 
+// MaxHDR is the maximum for an HDR video source up to 1080p: VideoMaxHDR,
+// held to VideoMax.
+func (l Limits) MaxHDR() time.Duration {
+	return min(l.VideoMaxHDR, l.VideoMax)
+}
+
 // MaxDuration is the longest source the preset converts: for video,
-// VideoMaxHi when the source is above 1080p (Above1080p), else VideoMax;
-// for audio, AudioMax. It fills the deck's media.job.source_too_long.
-func (l Limits) MaxDuration(preset string, width, height int) time.Duration {
+// VideoMaxHi when the source is above 1080p (Above1080p), whatever its
+// transfer; else MaxHDR for an HDR source; else VideoMax. For audio,
+// AudioMax. It fills the deck's media.job.source_too_long and
+// source_too_long_hdr.
+func (l Limits) MaxDuration(preset string, width, height int, hdr bool) time.Duration {
 	switch preset {
 	case PresetVideo720p:
 		if Above1080p(width, height) {
 			return l.VideoMaxHi
+		}
+		if hdr {
+			return l.MaxHDR()
 		}
 		return l.VideoMax
 	case PresetAudioAAC:

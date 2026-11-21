@@ -233,12 +233,12 @@ func failureResult(execution, code string, facts *media.SourceFacts) media.Resul
 
 // sourceFacts are the result's source facts: the converted duration
 // (spec A2: what the job is charged for, at most the grant), the
-// source's stored dimensions and video codec (video-720p), and its
-// audio codec when it has audio.
+// source's stored dimensions, video codec and whether it is HDR
+// (video-720p), and its audio codec when it has audio.
 func sourceFacts(f probeFacts, preset string, durationMS int64) *media.SourceFacts {
 	s := &media.SourceFacts{DurationMS: durationMS}
 	if preset == media.PresetVideo720p && f.VideoIndex >= 0 {
-		s.Width, s.Height, s.VideoCodec = f.Width, f.Height, f.VideoCodec
+		s.Width, s.Height, s.VideoCodec, s.HDR = f.Width, f.Height, f.VideoCodec, f.HDR
 	}
 	if f.AudioIndex >= 0 {
 		s.AudioCodec = f.AudioCodec

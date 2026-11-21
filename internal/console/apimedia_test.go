@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -643,6 +644,43 @@ func TestGetFailedMessageComesFromTheDeck(t *testing.T) {
 	if r := f.get(sub.job.ID); r.job.Error == nil ||
 		r.job.Error.Message != "the file is longer than 10 minutes, the most the short class converts. submit it again in the long class" {
 		t.Fatalf("needs_long_class: %s", r.raw)
+	}
+	// An HDR source up to 1080p over its own maximum (spec §11 A7): the
+	// handler's failure result for an 80-minute HLG 1080p source, named
+	// with the HDR maximum, not the SDR one.
+	hdrProbe := []byte(`{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","width":1920,"height":1080,` +
+		`"avg_frame_rate":"30/1","r_frame_rate":"30/1","color_transfer":"arib-std-b67"}],"format":{"duration":"4800.000000"}}`)
+	hdrLong, refused := mediahandler.ProbeFailure("0123456789abcdef0123456789abcdef", media.PresetVideo720p, media.JobLimits{
+		SourceBytes: l.VideoBytes, GrantedMS: l.VideoMax.Milliseconds(), GrantedBy: "class",
+		MaxMS: l.VideoMax.Milliseconds(), MaxHDRMS: l.MaxHDR().Milliseconds(), MaxHiMS: l.VideoMaxHi.Milliseconds(), OutputBytes: media.MaxPutBytes,
+	}, hdrProbe)
+	if !refused || hdrLong.Error != media.CodeSourceTooLong {
+		t.Fatalf("the handler's probe check answered %+v, refused %v", hdrLong, refused)
+	}
+	fail("source_too_long", hdrLong)
+	if tmpl := mediaCopy["media.job.source_too_long_hdr"]; tmpl == "" {
+		t.Fatal("the deck has no media.job.source_too_long_hdr row")
+	} else if r := f.get(sub.job.ID); r.job.Error == nil || r.job.Error.Message != fmt.Sprintf(tmpl, "75 minutes") {
+		t.Fatalf("source_too_long for HDR: %s", r.raw)
+	}
+	// A short-class job whose source is above 1080p (spec §11 A7): the
+	// handler's own failure result for a 30-second 2160p source, and the
+	// deck's row that names the picture size, not a length.
+	hiProbe := []byte(`{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","width":3840,"height":2160,` +
+		`"avg_frame_rate":"30/1","r_frame_rate":"30/1"}],"format":{"duration":"30.000000"}}`)
+	hi, refused := mediahandler.ProbeFailure("0123456789abcdef0123456789abcdef", media.PresetVideo720p, media.JobLimits{
+		SourceBytes: l.VideoBytes, GrantedMS: (10 * time.Minute).Milliseconds(), GrantedBy: "class",
+		MaxMS: l.VideoMax.Milliseconds(), MaxHiMS: l.VideoMaxHi.Milliseconds(), OutputBytes: media.MaxPutBytes,
+		Above1080pNeedsLong: true,
+	}, hiProbe)
+	if !refused || hi.Error != media.CodeNeedsLongClass {
+		t.Fatalf("the handler's probe check answered %+v, refused %v", hi, refused)
+	}
+	fail("needs_long_class", hi)
+	if want := mediaCopy["media.job.needs_long_class_hi"]; want == "" {
+		t.Fatal("the deck has no media.job.needs_long_class_hi row")
+	} else if r := f.get(sub.job.ID); r.job.Error == nil || r.job.Error.Message != want {
+		t.Fatalf("needs_long_class above 1080p: %s", r.raw)
 	}
 }
 

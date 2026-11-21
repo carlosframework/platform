@@ -62,6 +62,8 @@ var eventFloors = map[string]int{
 	"destroy":                     90,
 	"destroy-refused":             25,
 	"recreated":                   100,
+	"charged-above-1080p":         1,
+	"above-1080p-on-short":        2,
 }
 
 // checkFloors fails the sweep of n seeds when a claimed event fell short

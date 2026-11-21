@@ -115,7 +115,7 @@ type SubmitRequest struct {
 // Job is one row of media_jobs.
 type Job struct {
 	Account, App, Incarnation, ID, Key, ETag, Preset, Class, Bucket, State, Execution, TaskARN, ErrorCode string
-	Bytes, GrantedS, DeadlineS, ChargedMS, SourceMS                                                       int64
+	Bytes, GrantedS, DeadlineS, ChargedMS, SourceMS, WeightTenths                                         int64
 	StartFailures                                                                                         int
 	TaskStopped, Settled                                                                                  bool
 	Result                                                                                                *media.Result
@@ -155,7 +155,7 @@ const (
 // jobColumns is every column, in scanJob's order.
 const jobColumns = `account, app, incarnation, job_id, key, etag, bytes, preset, class, bucket, state, submitted_at,
 	execution_id, task_arn, dispatched_at, granted_s, deadline_s, task_stopped, start_failures, charged_ms,
-	settled, source_ms, result, error, cleanup_due, retired_at, ended_at`
+	settled, source_ms, result, error, cleanup_due, retired_at, ended_at, weight_tenths`
 
 // rowOrder is the stable order of every scan: the primary key. Never the
 // execution id (random) and never a map's iteration.
@@ -177,7 +177,7 @@ func scanJob(s scanner) (Job, error) {
 	var result string
 	if err := s.Scan(&j.Account, &j.App, &j.Incarnation, &j.ID, &j.Key, &j.ETag, &j.Bytes, &j.Preset, &j.Class, &j.Bucket, &j.State, &submitted,
 		&j.Execution, &j.TaskARN, &dispatched, &j.GrantedS, &j.DeadlineS, &stopped, &j.StartFailures, &j.ChargedMS,
-		&settled, &j.SourceMS, &result, &j.ErrorCode, &cleanup, &retired, &ended); err != nil {
+		&settled, &j.SourceMS, &result, &j.ErrorCode, &cleanup, &retired, &ended, &j.WeightTenths); err != nil {
 		return Job{}, err
 	}
 	j.TaskStopped, j.Settled = stopped != 0, settled != 0

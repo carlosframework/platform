@@ -564,6 +564,97 @@ func TestWitnessTwentyMinutesLeft(t *testing.T) {
 	}
 }
 
+// TestWitnessAbove1080pWeighsTwice (spec §11 A7, Paul's option A): an
+// account with a limit of 30 (R = 60 minutes) runs a long video, which
+// reserves at weight 2 and so is granted 30 minutes; its codec reports 30
+// minutes of 4K, charged 60, exactly twice the limit and never past it. A
+// short video whose codec ignores Above1080pNeedsLong and reports 4K is
+// charged at weight 1, its reservation's.
+func TestWitnessAbove1080pWeighsTwice(t *testing.T) {
+	w := newWitness(t, "", map[string]int64{"acct1": 30})
+	w.object(shop, "uploads/clip-1.mov", 2<<30)
+	job, task := w.runJob(t, shop, "uploads/clip-1.mov", video, "")
+	r := w.rowOf(t, shop, job.ID)
+	if r.Class != media.ClassLong || r.GrantedS != 1800 || r.DeadlineS != 1770 || reservation(r) != 60*600000 {
+		t.Fatalf("long video: class %s, granted %d s, deadline %d s, reserved %d", r.Class, r.GrantedS, r.DeadlineS, reservation(r))
+	}
+	_, p, _ := w.lastRequest(r.Execution)
+	if p.Limits.Above1080pNeedsLong || p.Limits.GrantedMS != 1800000 {
+		t.Fatalf("long payload limits %+v", p.Limits)
+	}
+	w.now = w.now.Add(25 * time.Minute)
+	w.codecSucceedsAs(r.Execution, (30 * time.Minute).Milliseconds(), 0, sourcePicture{3840, 2160, true})
+	w.finish(t, task, media.ExitDone)
+	w.track(t)
+	r = w.rowOf(t, shop, job.ID)
+	if r.State != "done" || r.WeightTenths != 20 || charge(r) != 60*600000 {
+		t.Fatalf("4K done: %s weight %d charge %d", r.State, r.WeightTenths, charge(r))
+	}
+	if m, err := w.jobs.ChargedMinutes(ctx, "acct1", w.now); err != nil || m != 60 {
+		t.Fatalf("charged %d minutes, want 60 (%v)", m, err)
+	}
+
+	other := appRef{"acct2", "shop"}
+	w.object(other, "uploads/clip-2.mov", 10<<20)
+	sj, st := w.runJob(t, other, "uploads/clip-2.mov", video, "")
+	sr := w.rowOf(t, other, sj.ID)
+	if _, p, _ := w.lastRequest(sr.Execution); sr.Class != media.ClassShort || !p.Limits.Above1080pNeedsLong {
+		t.Fatalf("short payload limits %+v (class %s)", p.Limits, sr.Class)
+	}
+	w.now = w.now.Add(5 * time.Minute)
+	w.codecSucceedsAs(sr.Execution, (4 * time.Minute).Milliseconds(), 0, sourcePicture{2160, 3840, false})
+	w.finish(t, st, media.ExitDone)
+	w.track(t)
+	if sr = w.rowOf(t, other, sj.ID); sr.State != "done" || sr.WeightTenths != 10 || charge(sr) > reservation(sr) {
+		t.Fatalf("short 4K: %s weight %d charge %d reservation %d", sr.State, sr.WeightTenths, charge(sr), reservation(sr))
+	}
+}
+
+// TestWitnessRetiredBeforeAndAfterTheRead (spec §11 A7; Astra round 1,
+// P2-1): a long 4K video whose app is retired after the job table read its
+// result settles failed retired at weight 2, the weight of the facts it
+// read (commitDone's retired fallback); one retired before the read
+// settles at weight 1, as no facts were read.
+func TestWitnessRetiredBeforeAndAfterTheRead(t *testing.T) {
+	w := newWitness(t, "", nil)
+	four := sourcePicture{3840, 2160, true}
+
+	w.object(shop, "uploads/clip-1.mov", 2<<30)
+	after, task := w.runJob(t, shop, "uploads/clip-1.mov", video, "")
+	ra := w.rowOf(t, shop, after.ID)
+	w.now = w.now.Add(5 * time.Minute)
+	w.codecSucceedsAs(ra.Execution, (5 * time.Minute).Milliseconds(), 0, four)
+	w.finish(t, task, media.ExitDone)
+	w.retireOnRead = ra.Execution
+	w.track(t)
+	if w.retireOnRead != "" {
+		t.Fatal("the result was never read")
+	}
+	ra = w.rowOf(t, shop, after.ID)
+	wantRow(t, ra, "failed", media.CodeRetired, (5 * time.Minute).Milliseconds())
+	if ra.WeightTenths != 20 {
+		t.Fatalf("retired after the read: weight %d, want 20", ra.WeightTenths)
+	}
+
+	blog := appRef{"acct1", "blog"}
+	w.object(blog, "uploads/clip-2.mov", 2<<30)
+	before, task2 := w.runJob(t, blog, "uploads/clip-2.mov", video, "")
+	rb := w.rowOf(t, blog, before.ID)
+	w.now = w.now.Add(5 * time.Minute)
+	w.codecSucceedsAs(rb.Execution, (5 * time.Minute).Milliseconds(), 0, four)
+	w.finish(t, task2, media.ExitDone)
+	if _, err := w.jobs.Retire(ctx, mj.Scope{Account: blog.Account, App: blog.App}, w.now); err != nil {
+		t.Fatal(err)
+	}
+	w.clean(t)
+	w.track(t)
+	rb = w.rowOf(t, blog, before.ID)
+	wantRow(t, rb, "failed", media.CodeRetired, (5 * time.Minute).Milliseconds())
+	if rb.WeightTenths != 10 {
+		t.Fatalf("retired before the read: weight %d, want 10", rb.WeightTenths)
+	}
+}
+
 // TestWitnessHostileResults (spec §11 A2): durations outside 0 to the
 // grant fail engine_failed charged ECS's runtime; 0 and 1 ms commit done,
 // charged by duration, with charged_ms still ECS's 9-minute runtime.
@@ -841,6 +932,22 @@ func TestCheckerCatchesEachInvariant(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
+		{"I3", "a long video settled at weight 1 after reading a 4K result", func(t *testing.T, f fixture) {
+			x := settledFailed(f, media.ClassLong, 10)
+			f.w.reported[x.Execution], f.w.hi[x.Execution], f.w.readNow[x.Execution] = true, true, true
+			f.w.insertRow(x)
+		}},
+		{"I8", "a short video settled at weight 2", func(t *testing.T, f fixture) {
+			x := settledFailed(f, media.ClassShort, 20)
+			f.w.reported[x.Execution], f.w.hi[x.Execution], f.w.readNow[x.Execution] = true, true, true
+			f.w.insertRow(x)
+		}},
+		{"I8", "a long video settled at weight 2 with no report above 1080p", func(t *testing.T, f fixture) {
+			f.w.insertRow(settledFailed(f, media.ClassLong, 20))
+		}},
+		{"I2", "a settled row's stored weight rewritten, its charge the same", func(t *testing.T, f fixture) {
+			f.w.exec(t, `UPDATE media_jobs SET weight_tenths = 10 WHERE job_id = ?`, f.d.JobID)
+		}},
 		{"I8", "an execution run on a refused revision", func(t *testing.T, f fixture) {
 			k := media.ClassKey{Preset: audio, Class: media.ClassShort}
 			f.w.engine.Misconfigure(k, "depends_on")
@@ -864,6 +971,19 @@ func TestCheckerCatchesEachInvariant(t *testing.T) {
 			}
 		})
 	}
+}
+
+// settledFailed is a video row of class that failed engine_failed and
+// settled at weight, charged 1 s, with no task ever observed (so I3's
+// charge checks pass and only the weight is in question).
+func settledFailed(f fixture, class string, weight int64) row {
+	x := f.q
+	x.Key, x.Class = "uploads/clip-5.mov", class
+	x.JobID = media.JobID(x.Key, x.ETag, video, class)
+	x.State, x.Error, x.Execution = "failed", media.CodeEngineFailed, strings.Repeat("6", 32)
+	x.GrantedS, x.DeadlineS, x.ChargedMS, x.Settled, x.TaskStopped = 600, 900, 1000, true, true
+	x.EndedAt, x.WeightTenths = f.w.now.UnixMilli(), weight
+	return x
 }
 
 func (w *world) exec(t *testing.T, q string, args ...any) {

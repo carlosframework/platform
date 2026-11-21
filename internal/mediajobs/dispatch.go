@@ -182,7 +182,10 @@ func (j *Jobs) fit(k media.ClassKey, u Usage, limit int64) (grantedS, deadlineS 
 	deadlineMS := deadline.Milliseconds()
 	by = grantedByClass
 	if limit > 0 && limit <= math.MaxInt64/(4*unitsPerMinute) {
-		w := media.WeightTenths(k.Preset)
+		// The reservation's weight (spec §11 A7): the long video class's
+		// source may be above 1080p, so its grant and deadline fit the
+		// allowance at weight 2.
+		w := media.ReserveWeightTenths(k)
 		if w <= 0 {
 			return 0, 0, "", fmt.Errorf("mediajobs: preset %s has no weight", k.Preset)
 		}
@@ -361,9 +364,11 @@ func (j *Jobs) launch(ctx context.Context, l *Launch, now time.Time) (started bo
 		}
 		return false, ErrLaunchStale
 	}
-	maxMS, maxHiMS := j.d.Limits.AudioMax.Milliseconds(), int64(0)
+	maxMS, maxHDRMS, maxHiMS, hiNeedsLong := j.d.Limits.AudioMax.Milliseconds(), int64(0), int64(0), false
 	if job.Preset == media.PresetVideo720p {
-		maxMS, maxHiMS = j.d.Limits.VideoMax.Milliseconds(), j.d.Limits.VideoMaxHi.Milliseconds()
+		maxMS, maxHDRMS, maxHiMS = j.d.Limits.VideoMax.Milliseconds(), j.d.Limits.MaxHDR().Milliseconds(), j.d.Limits.VideoMaxHi.Milliseconds()
+		spec, _ := media.Class(media.ClassKey{Preset: job.Preset, Class: job.Class})
+		hiNeedsLong = !spec.TakesAbove1080p
 	}
 	p := media.Payload{
 		V: media.PayloadVersion, Execution: job.Execution, Preset: job.Preset,
@@ -372,8 +377,11 @@ func (j *Jobs) launch(ctx context.Context, l *Launch, now time.Time) (started bo
 			GrantedMS:   job.GrantedS * 1000,
 			GrantedBy:   l.grantedBy,
 			MaxMS:       maxMS,
+			MaxHDRMS:    maxHDRMS,
 			MaxHiMS:     maxHiMS,
 			OutputBytes: media.MaxPutBytes,
+			// The short video class takes nothing above 1080p (A7).
+			Above1080pNeedsLong: hiNeedsLong,
 		},
 		Expiry:    expiry.Unix(),
 		Transfers: transfers,

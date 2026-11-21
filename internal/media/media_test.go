@@ -115,14 +115,17 @@ func TestClassTable(t *testing.T) {
 		key               ClassKey
 		cpu, mem          int
 		deadline, granted time.Duration
+		hi                bool
 	}{
-		{ClassKey{PresetVideo720p, ClassShort}, 4096, 8192, 15 * time.Minute, 10 * time.Minute},
-		{ClassKey{PresetVideo720p, ClassLong}, 16384, 32768, 50 * time.Minute, 2 * time.Hour},
-		{ClassKey{PresetAudioAAC, ClassShort}, 1024, 2048, 10 * time.Minute, 2 * time.Hour},
-		{ClassKey{PresetAudioAAC, ClassLong}, 2048, 4096, 50 * time.Minute, 8 * time.Hour},
+		// Above 1080p converts on the long video class only (spec §11 A7):
+		// at 4 vCPU 4K HDR ran at 0.27 times real time.
+		{ClassKey{PresetVideo720p, ClassShort}, 4096, 8192, 15 * time.Minute, 10 * time.Minute, false},
+		{ClassKey{PresetVideo720p, ClassLong}, 16384, 32768, 50 * time.Minute, 2 * time.Hour, true},
+		{ClassKey{PresetAudioAAC, ClassShort}, 1024, 2048, 10 * time.Minute, 2 * time.Hour, false},
+		{ClassKey{PresetAudioAAC, ClassLong}, 2048, 4096, 50 * time.Minute, 8 * time.Hour, false},
 	} {
 		s, ok := Class(c.key)
-		if !ok || s.Key != c.key || s.CPU != c.cpu || s.MemoryMiB != c.mem || s.Deadline != c.deadline {
+		if !ok || s.Key != c.key || s.CPU != c.cpu || s.MemoryMiB != c.mem || s.Deadline != c.deadline || s.TakesAbove1080p != c.hi {
 			t.Errorf("Class(%s) = %+v, %v", c.key, s, ok)
 		}
 		if s.Deadline > MaxDeadline {
@@ -141,8 +144,20 @@ func TestClassTable(t *testing.T) {
 }
 
 func TestPresetFacts(t *testing.T) {
-	if WeightTenths(PresetVideo720p) != 10 || WeightTenths(PresetAudioAAC) != 1 || WeightTenths("x") != 0 {
-		t.Error("weights are not 10 and 1")
+	// Paul's option A, 2026-11-20 (spec §11 A7): a minute of video above
+	// 1080p counts twice.
+	for _, c := range []struct {
+		preset string
+		hi     bool
+		want   int64
+	}{
+		{PresetVideo720p, false, 10}, {PresetVideo720p, true, 20},
+		{PresetAudioAAC, false, 1}, {PresetAudioAAC, true, 1},
+		{"x", false, 0}, {"x", true, 0},
+	} {
+		if got := WeightTenths(c.preset, c.hi); got != c.want {
+			t.Errorf("WeightTenths(%s, above 1080p %v) = %d, want %d", c.preset, c.hi, got, c.want)
+		}
 	}
 	if got := OutputNames(PresetVideo720p); !reflect.DeepEqual(got, []string{"video.mp4", "video.m3u8", "poster.jpg"}) {
 		t.Errorf("video outputs %v", got)
@@ -167,7 +182,7 @@ func TestParseLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := Limits{
-		VideoMax: 2 * time.Hour, VideoMaxHi: 30 * time.Minute, VideoBytes: 40 << 30,
+		VideoMax: 2 * time.Hour, VideoMaxHDR: 75 * time.Minute, VideoMaxHi: 30 * time.Minute, VideoBytes: 40 << 30,
 		AudioMax: 8 * time.Hour, AudioBytes: 10 << 30, AccountMinutes: 0,
 		Short: 6, Long: 2, AccountShort: 2, AccountLong: 1, AccountActive: 20,
 		PerMinute: 30, Burst: 10, Queue: 200,
@@ -184,15 +199,15 @@ func TestParseLimits(t *testing.T) {
 	if two != w2 {
 		t.Fatalf("overrides = %+v, want %+v", two, w2)
 	}
-	all, err := ParseLimits("video_max=90m, video_max_hi=20m,video_bytes=512MiB,audio_max=4h,audio_bytes=1048576,account_minutes=600,short=4,long=1,account_short=3,account_long=2,account_active=5,per_minute=6,burst=2,queue=50")
+	all, err := ParseLimits("video_max=90m, video_max_hdr=45m, video_max_hi=20m,video_bytes=512MiB,audio_max=4h,audio_bytes=1048576,account_minutes=600,short=4,long=1,account_short=3,account_long=2,account_active=5,per_minute=6,burst=2,queue=50")
 	if err != nil {
 		t.Fatal(err)
 	}
-	wAll := Limits{VideoMax: 90 * time.Minute, VideoMaxHi: 20 * time.Minute, VideoBytes: 512 << 20, AudioMax: 4 * time.Hour, AudioBytes: 1 << 20, AccountMinutes: 600, Short: 4, Long: 1, AccountShort: 3, AccountLong: 2, AccountActive: 5, PerMinute: 6, Burst: 2, Queue: 50}
+	wAll := Limits{VideoMax: 90 * time.Minute, VideoMaxHDR: 45 * time.Minute, VideoMaxHi: 20 * time.Minute, VideoBytes: 512 << 20, AudioMax: 4 * time.Hour, AudioBytes: 1 << 20, AccountMinutes: 600, Short: 4, Long: 1, AccountShort: 3, AccountLong: 2, AccountActive: 5, PerMinute: 6, Burst: 2, Queue: 50}
 	if all != wAll {
 		t.Fatalf("every key = %+v, want %+v", all, wAll)
 	}
-	for _, bad := range []string{"bogus=1", "short=0", "video_max=1h,video_max=2h", "video_bytes=-1", "account_minutes=-1", "video_max=0s", "video_max", "queue=x", "audio_bytes=3TiB"} {
+	for _, bad := range []string{"bogus=1", "short=0", "video_max=1h,video_max=2h", "video_max_hdr=0s", "video_bytes=-1", "account_minutes=-1", "video_max=0s", "video_max", "queue=x", "audio_bytes=3TiB"} {
 		if _, err := ParseLimits(bad); err == nil {
 			t.Errorf("ParseLimits(%q) = nil error", bad)
 		}
@@ -205,23 +220,43 @@ func TestParseLimits(t *testing.T) {
 	}
 }
 
+// TestMaxDuration: 2 hours for SDR up to 1080p, 75 minutes for HDR up to
+// 1080p (the spike's 1080p HDR ran at 2.71 times real time on the long
+// class, spec §11 A7), 30 minutes above 1080p whatever the transfer.
 func TestMaxDuration(t *testing.T) {
 	l := DefaultLimits()
 	for _, c := range []struct {
 		preset string
 		w, h   int
+		hdr    bool
 		want   time.Duration
 	}{
-		{PresetVideo720p, 1920, 1080, 2 * time.Hour},
-		{PresetVideo720p, 1080, 1920, 2 * time.Hour},
-		{PresetVideo720p, 2560, 1440, 30 * time.Minute},
-		{PresetVideo720p, 1440, 2560, 30 * time.Minute},
-		{PresetVideo720p, 1921, 800, 30 * time.Minute},
-		{PresetAudioAAC, 0, 0, 8 * time.Hour},
+		{PresetVideo720p, 1920, 1080, false, 2 * time.Hour},
+		{PresetVideo720p, 1080, 1920, false, 2 * time.Hour},
+		{PresetVideo720p, 1920, 1080, true, 75 * time.Minute},
+		{PresetVideo720p, 1080, 1920, true, 75 * time.Minute},
+		{PresetVideo720p, 2560, 1440, false, 30 * time.Minute},
+		{PresetVideo720p, 1440, 2560, false, 30 * time.Minute},
+		{PresetVideo720p, 3840, 2160, true, 30 * time.Minute},
+		{PresetVideo720p, 1921, 800, false, 30 * time.Minute},
+		{PresetAudioAAC, 0, 0, false, 8 * time.Hour},
+		{PresetAudioAAC, 0, 0, true, 8 * time.Hour},
 	} {
-		if got := l.MaxDuration(c.preset, c.w, c.h); got != c.want {
-			t.Errorf("MaxDuration(%s, %dx%d) = %s, want %s", c.preset, c.w, c.h, got, c.want)
+		if got := l.MaxDuration(c.preset, c.w, c.h, c.hdr); got != c.want {
+			t.Errorf("MaxDuration(%s, %dx%d, hdr %v) = %s, want %s", c.preset, c.w, c.h, c.hdr, got, c.want)
 		}
+	}
+	// An HDR maximum over the SDR one is held to it.
+	short := l
+	short.VideoMax = time.Hour
+	if got := short.MaxDuration(PresetVideo720p, 1920, 1080, true); got != time.Hour {
+		t.Errorf("HDR maximum with video_max=1h: %s, want 1h", got)
+	}
+	if got := short.MaxHDR(); got != time.Hour {
+		t.Errorf("MaxHDR with video_max=1h: %s, want 1h", got)
+	}
+	if got := l.MaxHDR(); got != 75*time.Minute {
+		t.Errorf("MaxHDR: %s, want 75m", got)
 	}
 }
 
@@ -457,5 +492,39 @@ func TestParseResult(t *testing.T) {
 	atLimit = append(atLimit, []byte(strings.Repeat(" ", MaxResultBytes-len(atLimit)))...)
 	if _, err := ParseResult(atLimit, x, PresetVideo720p); err != nil {
 		t.Errorf("a result of exactly %d bytes: %v", MaxResultBytes, err)
+	}
+}
+
+// TestReserveAndChargeWeights: a class reserves at the most any source it
+// converts can weigh, which is the higher weight only on the long video
+// class (the short one refuses a source above 1080p before encoding); a
+// settled row is charged at its source's weight, never above its class's
+// reservation weight, so the charge never outgrows the reservation.
+func TestReserveAndChargeWeights(t *testing.T) {
+	for _, c := range []struct {
+		key                       ClassKey
+		reserve, charge, chargeHi int64
+	}{
+		{ClassKey{PresetVideo720p, ClassShort}, 10, 10, 10},
+		{ClassKey{PresetVideo720p, ClassLong}, 20, 10, 20},
+		{ClassKey{PresetAudioAAC, ClassShort}, 1, 1, 1},
+		{ClassKey{PresetAudioAAC, ClassLong}, 1, 1, 1},
+		{ClassKey{PresetVideo720p, "medium"}, 0, 0, 0},
+		{ClassKey{"x", ClassLong}, 0, 0, 0},
+	} {
+		if got := ReserveWeightTenths(c.key); got != c.reserve {
+			t.Errorf("ReserveWeightTenths(%s) = %d, want %d", c.key, got, c.reserve)
+		}
+		if got := ChargeWeightTenths(c.key, false); got != c.charge {
+			t.Errorf("ChargeWeightTenths(%s, 1080p) = %d, want %d", c.key, got, c.charge)
+		}
+		if got := ChargeWeightTenths(c.key, true); got != c.chargeHi {
+			t.Errorf("ChargeWeightTenths(%s, above 1080p) = %d, want %d", c.key, got, c.chargeHi)
+		}
+		for _, hi := range []bool{false, true} {
+			if ChargeWeightTenths(c.key, hi) > ReserveWeightTenths(c.key) {
+				t.Errorf("%s charges above its reservation weight (above 1080p %v)", c.key, hi)
+			}
+		}
 	}
 }

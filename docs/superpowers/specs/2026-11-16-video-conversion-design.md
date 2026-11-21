@@ -617,6 +617,7 @@ checks, exiting before any encoding:
 | a side over 4096, or more pixels than 3840x2160 | `source_dimensions` |
 | over 60 frames a second | `source_frame_rate` |
 | longer than the preset's maximum duration (§7.1) | `source_too_long` |
+| short video class: a source above 1080p, whatever its length (§11 A7) | `needs_long_class` |
 | short class: longer than the class's granted duration (§7.1). The message says to resubmit with `"class": "long"` | `needs_long_class` |
 | longer than the allowance granted to this job (§7.3) | `allowance_exceeded` |
 | probe fails or exceeds 60 s | `unreadable` |
@@ -664,16 +665,18 @@ about the source but its size **(astra R6-4)**.
 | `audio-aac` | short | source up to 256 MiB, class not given | 1 vCPU, 2 GB | 10 min | 2 hours |
 | `audio-aac` | long | larger source, or `"class": "long"` | 2 vCPU, 4 GB | 50 min | the audio maximum |
 
-A short job whose source turns out longer than its granted duration exits at
+A short job whose source turns out longer than its granted duration, or a
+short video job whose source is above 1080p (§11 A7), exits at
 the probe with `needs_long_class`, and the app submits it again with
 `"class": "long"`: a new job, since requeue was cut. Ephemeral storage is 20
 GiB, or the source size plus 8 GiB when that is more.
 
-**Provisional maximums (estimates; the spike sets the final values).**
+**Maximums (the spike's values, §11 A7; estimates before it).**
 
 | | `video-720p` | `audio-aac` |
 |---|---|---|
 | Duration, sources up to 1080p | 2 hours | 8 hours |
+| Duration, HDR sources up to 1080p (A7) | 75 minutes | |
 | Duration, sources above 1080p | 30 minutes | |
 | Source size | 40 GiB | 10 GiB |
 | Dimensions, frame rate | 3840x2160, 60 | |
@@ -710,7 +713,9 @@ uses one per-account figure from `CARLOS_MEDIA_LIMITS` in its place.
 
 **What is charged.** Every figure is in allowance minutes and is a query over
 `media_jobs`. `w` is the preset's weight: `video-720p` 1, `audio-aac` 0.1
-**(paul R-A, decision 7)**.
+**(paul R-A, decision 7)**. Since §11 A7, video above 1080p weighs 2: a
+settled row is charged at the weight its probe measured, and a running long
+video row is reserved at 2.
 
 - A `done` job: `w` times its source duration.
 - Any other settled execution: `w` times its engine time. `charged_ms` is
@@ -745,7 +750,8 @@ Outputs count as the tenant's storage (roadmap ruling 6).
 
 ### 7.4 Cost and the spike
 
-All figures here are **estimates** until the spike reports.
+All figures here are **estimates** from before the spike. Its measured
+values are in §11 A7 and the spike report.
 
 - **Time.** A task takes 30 to 60 seconds to start. A three-minute 1080p30
   phone clip then converts in 30 to 90 seconds on 4 vCPUs. On 16 vCPUs,
@@ -1000,6 +1006,77 @@ the outputs. Store destroy gains the refusal of §5.3.
   tracked again without a restart. Settings errors still stop the boot. A
   settings error found only on a retry, once the console is already up,
   leaves conversion off and is logged once.
+- **A7, spike values and above-1080p minutes** (spike 2026-11-20; Paul
+  chose option A). The dev spike measured the engine on Fargate arm64:
+  `docs/superpowers/reviews/2026-11-16-media-conversion-spike.md`, its
+  "Values for plans 2 and 3" table and its "Spec amendments" 1 to 3.
+  Where these values differ from §6, §7.1, §7.3, §7.4 or decision 6, they
+  override them.
+  - **Preset.** x264 encodes at `medium`, the slowest preset that runs at
+    least 3 times real time on long-class 1080p (`veryfast` 10.35,
+    `faster` 5.65, `medium` 5.85). The CRF stays 23.
+  - **HDR maximum.** 1080p HDR converts at 2.71 times real time on the
+    long class, against 5.85 for SDR. The plan's rule (the class's 40
+    minutes less a 31.7 s start and a 40 GiB download at 95.3 MB/s, times
+    the speed) gives 86.6 minutes, so HDR video up to 1080p converts up to
+    75 minutes (`video_max_hdr`, held to `video_max`). SDR up to 1080p
+    keeps 2 hours, and above 1080p keeps 30 minutes whatever the
+    transfer. The probe already tells HDR from `color_transfer` and Dolby
+    Vision side data. The result's source facts now carry `hdr`, so the
+    console's `source_too_long` message names the HDR maximum.
+  - **Short-class ceiling.** At 4 vCPU the short video class converts 4K
+    HDR at 0.27 times real time and 4K SDR at 0.71, so not even 5 minutes
+    of 4K HDR fits its budget. Only the long video class takes a source
+    above 1080p. On the short class the codec answers `needs_long_class`
+    for one, after `source_too_long` and before the granted duration,
+    through the payload's `Above1080pNeedsLong`, and the console's message
+    names the picture size rather than a length. Up to 1080p the short
+    class still converts 10 minutes.
+  - **Weights (Paul's option A, 2026-11-20).** A minute of video above
+    1080p counts twice against the allowance: video up to 1080p 1, above
+    1080p 2, audio 0.1 (in tenths 10, 20 and 1). One minute of 4K HDR costs
+    about 1 cent of engine time (0.98 cents on the long class at `medium`,
+    1.07 on the short), against decision 6's 0.6. 1080p SDR costs about
+    0.2 cents, 1080p HDR 0.27 to 0.43, 4K SDR 0.36 to 0.46. The weight
+    applies everywhere the allowance is read:
+    - **Charge.** A settled row is charged at the weight of the source
+      its probe measured, from the dimensions in a result the console
+      parsed, and stores it as `weight_tenths` in the transaction that
+      settles it. Above 1080p counts only on the long video class. A row
+      that settles with no source facts read (no result, retired before
+      its result was read, or `engine_lost`) is charged at the weight up
+      to 1080p.
+    - **Reservation.** Before the probe nothing is known of the picture,
+      so a long video row is reserved, and its grant and deadline fitted,
+      at weight 2; a short video row at 1, as it never converts a source
+      above 1080p; audio at 0.1. A charge weight is never above its
+      class's reservation weight, so §7.3's bound still holds: a row's
+      reservation is the most it can cost. Near twice its limit, an
+      account's long video job is therefore granted half the minutes it
+      would get at weight 1.
+    - **Door and metering.** The 402 at twice the limit, the hourly cap
+      measure, the billing page and the notices all read the same
+      weighted figure.
+    - **Residual, as A2.** A tenant who compromises the codec in its own
+      job can report its source as 1080p or less and pay weight 1 for that
+      job. It gains nothing else, and every other bound holds.
+  - **Mixed versions.** The payload gains `hl` and `dr` and the result
+    gains `hdr`, and both sides decode strictly, so an older image
+    refuses a newer console's video payloads and an older console
+    refuses a newer image's HDR results. No deployment runs the engine
+    yet; console and image are rolled together from the release that
+    carries A7 (plan 3: every release builds the image), and a newer
+    console reads an older image's results.
+  - **Unchanged by the spike:** `video_bytes` 40 GiB, `video_max_hi` 30
+    minutes, `audio_max` 8 hours, `audio_bytes` 10 GiB, the class rows,
+    `codecHeadroomDB` 0.5, `refuseDolbyVision5` false (no profile 5 sample
+    was supplied), `EngineRecordRetention` 1 hour, `MaxOverrideBytes`
+    8,192.
+  - **Still open from the report:** the HDR colours and the playback
+    matrix wait on Paul's Safari checks. ECS records a task STOPPED 23 to
+    35 s after its last container dies, so a charge read from `stoppedAt`
+    can pass a row's full bound by that much; that is plan 2's to settle,
+    not this amendment's.
 
 ## 12. Decisions for Paul
 

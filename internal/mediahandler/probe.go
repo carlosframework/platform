@@ -77,8 +77,8 @@ const grantedByClass = "class"
 
 // refuseDolbyVision5 is the spike's ruling (plan 1): true refuses Dolby
 // Vision profile 5 as unsupported_hdr; false decodes it as HEVC and
-// tone-maps it. Provisional: false until the spike report says
-// otherwise. A variable so the test can set it.
+// tone-maps it. False: the spike had no profile 5 sample to test (its
+// report; spec §11 A7). A variable so the test can set it.
 var refuseDolbyVision5 = false
 
 // maxDurationMS is where a parsed duration saturates: far over every
@@ -537,11 +537,14 @@ func allDigits(s string) bool {
 //     media.MaxDimensions: source_dimensions (no positive size:
 //     unreadable);
 //  5. (video-720p) over media.MaxFPS: source_frame_rate;
-//  6. longer than MaxHiMS (video above 1080p, media.Above1080p) or
-//     MaxMS: source_too_long (no positive duration: unreadable);
-//  7. longer than GrantedMS: needs_long_class when the class granted
+//  6. longer than MaxHiMS (video above 1080p, media.Above1080p), else
+//     MaxHDRMS (an HDR video; 0 is MaxMS, and it is held to MaxMS),
+//     else MaxMS: source_too_long (no positive duration: unreadable);
+//  7. (video-720p) above 1080p when Above1080pNeedsLong (the short
+//     class, spec §11 A7): needs_long_class;
+//  8. longer than GrantedMS: needs_long_class when the class granted
 //     it, else allowance_exceeded;
-//  8. Dolby Vision profile 5, only when refuseDolbyVision5:
+//  9. Dolby Vision profile 5, only when refuseDolbyVision5:
 //     unsupported_hdr.
 //
 // An unknown preset is engine_failed: the payload was validated.
@@ -574,12 +577,19 @@ func check(f probeFacts, preset string, l media.JobLimits) error {
 	if f.DurationMS <= 0 {
 		return jobError{media.CodeUnreadable}
 	}
+	hi := video && media.Above1080p(f.Width, f.Height)
 	maxMS := l.MaxMS
-	if video && media.Above1080p(f.Width, f.Height) {
+	switch {
+	case hi:
 		maxMS = l.MaxHiMS
+	case video && f.HDR && l.MaxHDRMS > 0:
+		maxMS = min(l.MaxHDRMS, l.MaxMS)
 	}
 	if f.DurationMS > maxMS {
 		return jobError{media.CodeSourceTooLong}
+	}
+	if hi && l.Above1080pNeedsLong {
+		return jobError{media.CodeNeedsLongClass}
 	}
 	if f.DurationMS > l.GrantedMS {
 		if l.GrantedBy == grantedByClass {

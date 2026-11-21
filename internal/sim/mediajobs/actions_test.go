@@ -350,14 +350,15 @@ func actFinishDone(w *world) bool {
 		kind += "+oversized"
 		w.events["oversized-result"]++
 	}
-	if !w.codecSucceeds(t.StartedBy, d, pad) {
+	pic := pictures[w.rng.Intn(len(pictures))]
+	if !w.codecSucceedsAs(t.StartedBy, d, pad, pic) {
 		return false
 	}
 	if err := w.engine.Finish(t.ARN, w.now, media.ExitDone); err != nil {
 		w.fail("MODEL", "finish %s: %v", t.ARN, err)
 		return false
 	}
-	w.logf("engine finish %s exit 0, duration %d ms (%s)", t.ARN, d, kind)
+	w.logf("engine finish %s exit 0, duration %d ms, %dx%d (%s)", t.ARN, d, pic.Width, pic.Height, kind)
 	return true
 }
 
@@ -373,7 +374,13 @@ func actFinishError(w *world) bool {
 	}
 	sort.Strings(codes)
 	code := codes[w.rng.Intn(len(codes))]
-	w.codecFails(t.StartedBy, code)
+	// Half the failures carry the probe's facts, as a refusal after the
+	// probe does.
+	var pic *sourcePicture
+	if w.rng.Intn(2) == 0 {
+		pic = &pictures[w.rng.Intn(len(pictures))]
+	}
+	w.codecFails(t.StartedBy, code, pic)
 	if err := w.engine.Finish(t.ARN, w.now, media.ExitFailed); err != nil {
 		w.fail("MODEL", "finish %s: %v", t.ARN, err)
 		return false

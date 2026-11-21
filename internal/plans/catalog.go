@@ -51,7 +51,7 @@ type Limits struct {
 	EmailPerHour        int   `json:"email_per_hour,omitempty"`
 	BandwidthBytesMonth int64 `json:"bandwidth_bytes_month,omitempty"`
 	PDFRendersMonth     int   `json:"pdf_renders_month,omitempty"`
-	MediaMinutesMonth   int   `json:"media_minutes_month,omitempty"` // per UTC month: a video minute is 1, an audio minute 0.1 (internal/mediajobs); 0 is no limit
+	MediaMinutesMonth   int   `json:"media_minutes_month,omitempty"` // per UTC month: a video minute is 1, above 1080p 2, an audio minute 0.1 (internal/mediajobs); 0 is no limit
 	CustomDomains       bool  `json:"custom_domains,omitempty"`
 	Fleets              bool  `json:"fleets,omitempty"`
 	MinScheduleSeconds  int   `json:"min_schedule_seconds,omitempty"`

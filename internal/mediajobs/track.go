@@ -120,7 +120,7 @@ func (j *Jobs) trackOne(ctx context.Context, r Job, t media.Task, now time.Time)
 	}
 	ran := runtimeMS(r, t)
 	if retired {
-		return j.failStop(ctx, k, media.CodeRetired, ran, "", ended, now)
+		return j.failStop(ctx, k, media.CodeRetired, ran, "", chargeWeight(r, nil), ended, now)
 	}
 	// The result object is read on every stop with a start time: a failed
 	// stop takes its error from it when there is one (pre-flight F17).
@@ -139,6 +139,14 @@ func (j *Jobs) trackOne(ctx context.Context, r Job, t media.Task, now time.Time)
 			parsed = true
 		}
 	}
+	// The charge weight comes from the probe's dimensions in a result
+	// that parsed, whatever the outcome; with none it is the class's
+	// weight at or below 1080p (spec §11 A7).
+	var facts *media.SourceFacts
+	if parsed {
+		facts = res.Source
+	}
+	weight := chargeWeight(r, facts)
 	exit0 := t.CodecExit != nil && *t.CodecExit == media.ExitDone
 	if exit0 && !(parsed && res.Error != "") {
 		code := ""
@@ -158,7 +166,7 @@ func (j *Jobs) trackOne(ctx context.Context, r Job, t media.Task, now time.Time)
 			}
 		}
 		if code != "" {
-			return j.failStop(ctx, k, code, ran, "", ended, now)
+			return j.failStop(ctx, k, code, ran, "", weight, ended, now)
 		}
 		// The stored result is the validated one, re-encoded, not the
 		// bytes as read.
@@ -169,13 +177,23 @@ func (j *Jobs) trackOne(ctx context.Context, r Job, t media.Task, now time.Time)
 		if beforeSuccessCommit != nil {
 			beforeSuccessCommit()
 		}
-		return j.commitDone(ctx, k, ran, res.Source.DurationMS, string(validated), ended, now)
+		return j.commitDone(ctx, k, ran, res.Source.DurationMS, string(validated), weight, ended, now)
 	}
 	resultErr, stored := "", ""
 	if parsed && res.Error != "" {
 		resultErr, stored = res.Error, string(raw)
 	}
-	return j.failStop(ctx, k, media.ClassifyStop(resultErr, t.CodecExit, t.DeadlineExit), ran, stored, ended, now)
+	return j.failStop(ctx, k, media.ClassifyStop(resultErr, t.CodecExit, t.DeadlineExit), ran, stored, weight, ended, now)
+}
+
+// chargeWeight is the weight a settled row is charged at
+// (media.ChargeWeightTenths): above 1080p when the probe's facts say so,
+// on a class that takes such a source; otherwise, facts or none, the
+// weight at or below 1080p. It is never above the row's reservation
+// weight.
+func chargeWeight(r Job, s *media.SourceFacts) int64 {
+	hi := r.Preset == media.PresetVideo720p && s != nil && media.Above1080p(s.Width, s.Height)
+	return media.ChargeWeightTenths(media.ClassKey{Preset: r.Preset, Class: r.Class}, hi)
 }
 
 // checkOutputs HEADs each output the result reports: absent, a size other
@@ -214,19 +232,20 @@ func (j *Jobs) checkOutputs(ctx context.Context, r Job, res media.Result) (code 
 // commitDone is "stopped, success". When its guard matches nothing
 // because the row was retired meanwhile, "stopped, failure" runs in the
 // same transaction with retired: a retired row never commits done.
-// ended is endedAt's; cleanup is due at now, the observation.
-func (j *Jobs) commitDone(ctx context.Context, k key, chargedMS, sourceMS int64, result string, ended int64, now time.Time) error {
+// ended is endedAt's; cleanup is due at now, the observation. weight is
+// chargeWeight's, written with the charge.
+func (j *Jobs) commitDone(ctx context.Context, k key, chargedMS, sourceMS int64, result string, weight, ended int64, now time.Time) error {
 	due := stamp(now)
 	return j.inTx(ctx, func(tx *sql.Tx) error {
 		ok, err := guarded(ctx, tx, `UPDATE media_jobs SET state = 'done', error = '', charged_ms = ?, source_ms = ?, result = ?,
-			settled = 1, task_stopped = 1, cleanup_due = ?, ended_at = ?
-			WHERE `+keyWhere+liveGuard+` AND retired_at = 0`, k.args(chargedMS, sourceMS, result, due, ended)...)
+			settled = 1, task_stopped = 1, cleanup_due = ?, ended_at = ?, weight_tenths = ?
+			WHERE `+keyWhere+liveGuard+` AND retired_at = 0`, k.args(chargedMS, sourceMS, result, due, ended, weight)...)
 		if err != nil || ok {
 			return err
 		}
 		ok, err = guarded(ctx, tx, `UPDATE media_jobs SET state = 'failed', error = ?, charged_ms = ?, source_ms = 0, result = '',
-			settled = 1, task_stopped = 1, cleanup_due = ?, ended_at = ?
-			WHERE `+keyWhere+liveGuard+` AND retired_at > 0`, k.args(media.CodeRetired, chargedMS, due, ended)...)
+			settled = 1, task_stopped = 1, cleanup_due = ?, ended_at = ?, weight_tenths = ?
+			WHERE `+keyWhere+liveGuard+` AND retired_at > 0`, k.args(media.CodeRetired, chargedMS, due, ended, weight)...)
 		if err != nil {
 			return err
 		}
@@ -240,14 +259,15 @@ func (j *Jobs) commitDone(ctx context.Context, k key, chargedMS, sourceMS int64,
 }
 
 // failStop is "stopped, failure": failed with code, charged ECS's
-// runtime, settled, stopped, ended at ended (endedAt's), cleanup due now.
-// result is the result object when the code came from it, else "".
-func (j *Jobs) failStop(ctx context.Context, k key, code string, chargedMS int64, result string, ended int64, now time.Time) error {
+// runtime at weight (chargeWeight's), settled, stopped, ended at ended
+// (endedAt's), cleanup due now. result is the result object when the
+// code came from it, else "".
+func (j *Jobs) failStop(ctx context.Context, k key, code string, chargedMS int64, result string, weight, ended int64, now time.Time) error {
 	due := stamp(now)
 	return j.inTx(ctx, func(tx *sql.Tx) error {
 		ok, err := guarded(ctx, tx, `UPDATE media_jobs SET state = 'failed', error = ?, charged_ms = ?, source_ms = 0, result = ?,
-			settled = 1, task_stopped = 1, cleanup_due = ?, ended_at = ?
-			WHERE `+keyWhere+liveGuard, k.args(code, chargedMS, result, due, ended)...)
+			settled = 1, task_stopped = 1, cleanup_due = ?, ended_at = ?, weight_tenths = ?
+			WHERE `+keyWhere+liveGuard, k.args(code, chargedMS, result, due, ended, weight)...)
 		if err == nil && !ok {
 			j.logf("failed %s %s: dropped, the row is no longer live", k, code)
 		}
@@ -269,7 +289,8 @@ func (j *Jobs) failStop(ctx context.Context, k key, code string, chargedMS int64
 // is charged its full bound, as ECS can no longer say how long the task
 // ran; with none it is charged nothing. The test is in the UPDATE itself,
 // so it reads the row as it settles. ECS has no stop time to give, so
-// ended_at is endedAt's fallback, the observation time now.
+// ended_at is endedAt's fallback, the observation time now. No result is
+// read, so the weight is the class's at or below 1080p (chargeWeight).
 func (j *Jobs) lostAfterRetention(ctx context.Context, r Job, now time.Time) error {
 	bound := r.DispatchedAt.Add(time.Duration(r.DeadlineS)*time.Second + media.StopGrace + media.EngineRecordRetention)
 	if !now.After(bound) {
@@ -280,8 +301,8 @@ func (j *Jobs) lostAfterRetention(ctx context.Context, r Job, now time.Time) err
 	return j.inTx(ctx, func(tx *sql.Tx) error {
 		ok, err := guarded(ctx, tx, `UPDATE media_jobs SET state = 'failed', error = ?,
 			charged_ms = CASE WHEN task_arn = '' THEN 0 ELSE ? END, source_ms = 0, result = '',
-			settled = 1, task_stopped = 1, cleanup_due = ?, ended_at = ?
-			WHERE `+keyWhere+liveGuard, k.args(media.CodeEngineLost, (r.DeadlineS+stopGraceS)*1000, cleanup, stamp(now))...)
+			settled = 1, task_stopped = 1, cleanup_due = ?, ended_at = ?, weight_tenths = ?
+			WHERE `+keyWhere+liveGuard, k.args(media.CodeEngineLost, (r.DeadlineS+stopGraceS)*1000, cleanup, stamp(now), chargeWeight(r, nil))...)
 		if err == nil && !ok {
 			j.logf("lost %s: dropped, the row is no longer live", k)
 		}

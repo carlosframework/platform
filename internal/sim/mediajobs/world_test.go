@@ -205,6 +205,28 @@ func (g *recGrants) Grant(c context.Context, r media.GrantRequest) (media.Transf
 	return tr, exp, err
 }
 
+// ReadResult notes each result the job table read whole (the settlement
+// that follows takes its weight from it, spec §11 A7) and, when the world
+// asks, retires the execution's app right after the read, before the
+// settlement commits.
+func (g *recGrants) ReadResult(c context.Context, execution string) ([]byte, error) {
+	b, err := g.FakeGrants.ReadResult(c, execution)
+	if err == nil {
+		g.w.readNow[execution] = true
+	}
+	if g.w.retireOnRead != "" && g.w.retireOnRead == execution {
+		g.w.retireOnRead = ""
+		for _, r := range g.w.readRows() {
+			if r.Execution == execution {
+				if _, rerr := g.w.jobs.Retire(c, mj.Scope{Account: r.Account, App: r.App}, g.w.now); rerr != nil {
+					g.w.fail("MODEL", "retire on read: %v", rerr)
+				}
+			}
+		}
+	}
+	return b, err
+}
+
 // destroyEvent is a store destroy (or app purge) the world carried out:
 // Live is the store's rows with task_stopped 0 at that moment.
 type destroyEvent struct {
@@ -239,11 +261,17 @@ type world struct {
 	runs      []runRecord
 	grantLog  []grantRecord
 	recGrants *recGrants
-	mayExist  map[string]bool       // executions with a Run not definitively rejected: a task may exist, or appear later
-	observed  map[string]bool       // executions whose task the job table was shown: an ARN from Run, or ListByStartedBy found it
-	ecs       map[string]media.Task // the last record ECS showed for each execution, kept after it expires
-	prev      map[string]row        // the rows at the last check, by rowKey
-	destroyed []destroyEvent
+	mayExist  map[string]bool // executions with a Run not definitively rejected: a task may exist, or appear later
+	observed  map[string]bool // executions whose task the job table was shown: an ARN from Run, or ListByStartedBy found it
+	reported  map[string]bool // executions whose codec wrote a result that parses, with source facts
+	hi        map[string]bool // of those, the ones whose facts are above 1080p (spec §11 A7)
+	readNow   map[string]bool // executions whose result the job table read since the last check
+	readAtEnd map[string]bool // executions whose row settled in a check step whose reads included its result
+
+	retireOnRead string                // recGrants retires this execution's app once its result has been read (a teardown racing the settlement)
+	ecs          map[string]media.Task // the last record ECS showed for each execution, kept after it expires
+	prev         map[string]row        // the rows at the last check, by rowKey
+	destroyed    []destroyEvent
 
 	trace      []string
 	violations []string
@@ -268,7 +296,9 @@ func buildWorld(seed int64, rng *rand.Rand, verbose bool, limits media.Limits, a
 		seed: seed, rng: rng, verbose: verbose, now: simStart,
 		limits: limits, allowance: allow,
 		keys: map[appRef][]string{}, purging: map[appRef]bool{},
-		mayExist: map[string]bool{}, observed: map[string]bool{}, ecs: map[string]media.Task{}, prev: map[string]row{},
+		mayExist: map[string]bool{}, observed: map[string]bool{}, reported: map[string]bool{}, hi: map[string]bool{},
+		readNow: map[string]bool{}, readAtEnd: map[string]bool{},
+		ecs: map[string]media.Task{}, prev: map[string]row{},
 		stats: map[string]int{}, done: map[string]int{}, events: map[string]int{},
 	}
 	db, err := sql.Open("sqlite", fmt.Sprintf("file:mediasim%d?mode=memory&cache=shared", seed))
@@ -421,8 +451,38 @@ func outputKeys(p media.Payload) (bucket, prefix string, err error) {
 
 // codecSucceeds plays the codec's success: the three outputs uploaded
 // under the payload's prefix and the result object written. pad makes the
-// result that many bytes longer (over 64 KiB is refused at ReadResult).
+// result that many bytes longer (over 64 KiB is refused at ReadResult). A
+// video source is 1920x1080 SDR.
 func (w *world) codecSucceeds(execution string, durationMS int64, pad int) bool {
+	return w.codecSucceedsAs(execution, durationMS, pad, sourcePicture{1920, 1080, false})
+}
+
+// sourcePicture is a video source's stored size and transfer, as a
+// result's facts report them.
+type sourcePicture struct {
+	Width, Height int
+	HDR           bool
+}
+
+// pictures are the video sources the sweep's codec reports: 1080p either
+// way up, HDR or not, and 4K either way up (spec §11 A7: above 1080p
+// counts twice). A short-class row reporting 4K is a codec that ignored
+// its payload's Above1080pNeedsLong: the charge must still not pass the
+// row's reservation.
+var pictures = []sourcePicture{
+	{1920, 1080, false}, {1080, 1920, true}, {1280, 720, false},
+	{3840, 2160, true}, {2160, 3840, false}, {2560, 1440, false},
+}
+
+// recordFacts notes what a result the job table will parse says of its
+// source: whether it has facts, and whether they are above 1080p.
+func (w *world) recordFacts(execution, preset string, pic *sourcePicture) {
+	w.reported[execution] = pic != nil
+	w.hi[execution] = pic != nil && preset == media.PresetVideo720p && media.Above1080p(pic.Width, pic.Height)
+}
+
+// codecSucceedsAs is codecSucceeds for a video source of pic.
+func (w *world) codecSucceedsAs(execution string, durationMS int64, pad int, pic sourcePicture) bool {
 	_, p, ok := w.lastRequest(execution)
 	if !ok {
 		return false
@@ -438,9 +498,15 @@ func (w *world) codecSucceeds(execution string, durationMS int64, pad int) bool 
 		FFmpeg: "7.1.1" + strings.Repeat(" ", pad),
 	}
 	if p.Preset == media.PresetVideo720p {
-		res.Source.Width, res.Source.Height, res.Source.VideoCodec, res.Source.AudioCodec = 1920, 1080, "h264", "aac"
+		res.Source.Width, res.Source.Height, res.Source.HDR = pic.Width, pic.Height, pic.HDR
+		res.Source.VideoCodec, res.Source.AudioCodec = "h264", "aac"
 	} else {
 		res.Source.AudioCodec = "opus"
+	}
+	if pad == 0 {
+		w.recordFacts(execution, p.Preset, &pic)
+	} else {
+		w.recordFacts(execution, p.Preset, nil) // refused at ReadResult or ParseResult
 	}
 	for _, name := range media.OutputNames(p.Preset) {
 		size := 1 + int64(w.rng.Intn(1<<20))
@@ -453,10 +519,23 @@ func (w *world) codecSucceeds(execution string, durationMS int64, pad int) bool 
 	return true
 }
 
-// codecFails writes a result object naming a handler error.
-func (w *world) codecFails(execution, code string) {
-	b, _ := json.Marshal(media.Result{V: media.ResultVersion, Execution: execution, Error: code})
+// codecFails writes a result object naming a handler error, with the
+// probe's facts for a video of pic when pic is not nil (the probe ran).
+func (w *world) codecFails(execution, code string, pic *sourcePicture) {
+	res := media.Result{V: media.ResultVersion, Execution: execution, Error: code}
+	preset := ""
+	if _, p, ok := w.lastRequest(execution); ok {
+		preset = p.Preset
+	}
+	if pic != nil {
+		res.Source = &media.SourceFacts{DurationMS: 60000, Width: pic.Width, Height: pic.Height, HDR: pic.HDR, VideoCodec: "hevc"}
+		if preset != media.PresetVideo720p {
+			res.Source = &media.SourceFacts{DurationMS: 60000, AudioCodec: "opus"}
+		}
+	}
+	b, _ := json.Marshal(res)
 	w.grants.Results[execution] = b
+	w.recordFacts(execution, preset, pic)
 }
 
 // tasksBy sorts the fake's tasks into pending, running and stopped.

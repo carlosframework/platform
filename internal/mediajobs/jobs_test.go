@@ -196,8 +196,13 @@ func (h *harness) run(job Job) (Job, media.Task) {
 
 // codecSucceeds writes the three outputs and a success result.
 func (h *harness) codecSucceeds(r Job, durationMS int64) {
+	h.codecSucceedsAt(r, durationMS, 0, 0)
+}
+
+// codecSucceedsAt is codecSucceeds for a source of width x height.
+func (h *harness) codecSucceedsAt(r Job, durationMS int64, width, height int) {
 	prefix := media.OutputPrefix(r.Key, r.ETag, r.Preset, r.Execution)
-	res := media.Result{V: media.ResultVersion, Execution: r.Execution, Source: &media.SourceFacts{DurationMS: durationMS}, FFmpeg: "7.1.1"}
+	res := media.Result{V: media.ResultVersion, Execution: r.Execution, Source: &media.SourceFacts{DurationMS: durationMS, Width: width, Height: height}, FFmpeg: "7.1.1"}
 	for i, n := range media.OutputNames(r.Preset) {
 		size, etag := int64(1000+i), fmt.Sprintf("%032x", i+1)
 		h.gr.Objects[r.Bucket+"/"+prefix+n] = mediatest.Object{Size: size, ETag: etag}
@@ -268,10 +273,10 @@ func (h *harness) insert(j Job) {
 		}
 		return 0
 	}
-	if _, err := h.db.Exec(`INSERT INTO media_jobs (`+jobColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	if _, err := h.db.Exec(`INSERT INTO media_jobs (`+jobColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		j.Account, j.App, j.Incarnation, j.ID, j.Key, j.ETag, j.Bytes, j.Preset, j.Class, j.Bucket, j.State, ms(j.SubmittedAt),
 		j.Execution, j.TaskARN, ms(j.DispatchedAt), j.GrantedS, j.DeadlineS, b(j.TaskStopped), j.StartFailures, j.ChargedMS,
-		b(j.Settled), j.SourceMS, "", j.ErrorCode, ms(j.CleanupDue), ms(j.RetiredAt), ms(j.EndedAt)); err != nil {
+		b(j.Settled), j.SourceMS, "", j.ErrorCode, ms(j.CleanupDue), ms(j.RetiredAt), ms(j.EndedAt), j.WeightTenths); err != nil {
 		h.t.Fatal(err)
 	}
 }
@@ -582,11 +587,13 @@ func TestDispatchFitsTheReservation(t *testing.T) {
 	h := newHarness(t, "account_long=2,long=2", map[string]int64{"acct1": 30})
 	a := h.submit("acct1", "shop", "uploads/a.mov", video, media.ClassLong, 2<<30)
 	b := h.submit("acct1", "shop", "uploads/b.mov", video, media.ClassLong, 2<<30)
+	// A long video reserves at the weight above 1080p, 2 (spec §11 A7):
+	// R = 60 minutes covers 30 of it.
 	l := h.mustDispatch(media.ClassLong)
-	if l.job.ID != a.ID || l.job.GrantedS != 3600 || l.job.DeadlineS != 3000 || l.grantedBy != grantedByAllowance {
+	if l.job.ID != a.ID || l.job.GrantedS != 1800 || l.job.DeadlineS != 1770 || l.grantedBy != grantedByAllowance {
 		t.Fatalf("first: granted %d deadline %d by %s", l.job.GrantedS, l.job.DeadlineS, l.grantedBy)
 	}
-	if u := h.usage("acct1", h.now); u.Reserved != 10*3600*1000 || u.Charged != 0 {
+	if u := h.usage("acct1", h.now); u.Reserved != 20*1800*1000 || u.Charged != 0 {
 		t.Fatalf("usage %+v, want 60 minutes reserved", u)
 	}
 	h.launch(l)
@@ -605,17 +612,20 @@ func TestDispatchFitsTheReservation(t *testing.T) {
 	if u := h.usage("acct1", h.now); u.Charged != 10*300*1000 || u.Reserved != 0 {
 		t.Fatalf("usage %+v", u)
 	}
+	// The failure had no source facts, so it was charged at weight 1: 5
+	// minutes, leaving R = 55 minutes, 27.5 at weight 2.
 	l = h.mustDispatch(media.ClassLong)
-	if l.job.ID != b.ID || l.job.GrantedS != 3300 || l.job.DeadlineS != 3000 {
+	if l.job.ID != b.ID || l.job.GrantedS != 1650 || l.job.DeadlineS != 1620 {
 		t.Fatalf("second: granted %d deadline %d", l.job.GrantedS, l.job.DeadlineS)
 	}
 	h.launch(l)
 	req := h.eng.Requests(h.row(b).Execution)
 	var p media.Payload
-	if len(req) != 1 || json.Unmarshal(req[0].Payload, &p) != nil || p.Limits.GrantedMS != 3300000 || p.Limits.GrantedBy != grantedByAllowance || req[0].DeadlineS != 3000 {
+	if len(req) != 1 || json.Unmarshal(req[0].Payload, &p) != nil || p.Limits.GrantedMS != 1650000 || p.Limits.GrantedBy != grantedByAllowance || req[0].DeadlineS != 1620 {
 		t.Fatalf("payload limits %+v", p.Limits)
 	}
-	if p.Limits.MaxMS != h.limits.VideoMax.Milliseconds() || p.Limits.MaxHiMS != h.limits.VideoMaxHi.Milliseconds() || p.Limits.SourceBytes != h.limits.VideoBytes || p.Limits.OutputBytes != media.MaxPutBytes {
+	if p.Limits.MaxMS != h.limits.VideoMax.Milliseconds() || p.Limits.MaxHiMS != h.limits.VideoMaxHi.Milliseconds() || p.Limits.SourceBytes != h.limits.VideoBytes || p.Limits.OutputBytes != media.MaxPutBytes ||
+		p.Limits.MaxHDRMS != (75*time.Minute).Milliseconds() {
 		t.Fatalf("payload limits %+v", p.Limits)
 	}
 	if err := p.Validate(); err != nil {
@@ -648,7 +658,7 @@ func TestDispatchUnderThreeMinutes(t *testing.T) {
 		h.history("acct1", "h1", video, media.ClassShort, (50 * time.Minute).Milliseconds())
 		s := h.store("acct1", "blog")
 		h.insert(Job{Account: "acct1", App: "blog", Incarnation: s.Incarnation, ID: "r1", Key: "uploads/r1", ETag: "e", Bytes: 1, Preset: video, Class: media.ClassLong,
-			Bucket: s.Bucket, State: stateRunning, SubmittedAt: h.now, Execution: strings.Repeat("a", 32), DispatchedAt: h.now, GrantedS: 480, DeadlineS: 450}) // 8 min reserved
+			Bucket: s.Bucket, State: stateRunning, SubmittedAt: h.now, Execution: strings.Repeat("a", 32), DispatchedAt: h.now, GrantedS: 240, DeadlineS: 210}) // 8 min reserved at weight 2
 		if u := h.usage("acct1", h.now); 2*30*unitsPerMinute-u.Charged-u.Reserved != 2*unitsPerMinute {
 			t.Fatalf("usage %+v, want R = 2 minutes", u)
 		}
@@ -1113,10 +1123,10 @@ func TestResultForAnotherExecutionDropped(t *testing.T) {
 	cur := h.row(b)
 	old := keyOf(cur)
 	old.execution = strings.Repeat("1", 32)
-	if err := h.jobs.commitDone(tctx, old, 1000, 1000, "{}", stamp(h.now), h.now); err != nil {
+	if err := h.jobs.commitDone(tctx, old, 1000, 1000, "{}", 10, stamp(h.now), h.now); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.jobs.failStop(tctx, old, media.CodeEngineFailed, 1000, "", stamp(h.now), h.now); err != nil {
+	if err := h.jobs.failStop(tctx, old, media.CodeEngineFailed, 1000, "", 10, stamp(h.now), h.now); err != nil {
 		t.Fatal(err)
 	}
 	if got := h.row(b); got.State != stateRunning || got.Settled || got.Execution != cur.Execution {
@@ -1799,5 +1809,172 @@ func TestPassStopsTheClassAfterAFailedLaunch(t *testing.T) {
 	}
 	if n := len(h.eng.Executions()); n != 1 {
 		t.Fatalf("%d Runs in one pass, want 1", n)
+	}
+}
+
+// TestShortVideoRefusesAbove1080p (spec §11 A7): the short video class's
+// payload asks the codec to refuse a source above 1080p with
+// needs_long_class; the long video class and both audio classes do not.
+func TestShortVideoRefusesAbove1080p(t *testing.T) {
+	h := newHarness(t, "account_short=4,account_long=4,long=4", nil)
+	for _, c := range []struct {
+		key, preset, class string
+		size               int64
+		want               bool
+	}{
+		{"uploads/short.mov", video, "", 10 << 20, true},
+		{"uploads/long.mov", video, media.ClassLong, 10 << 20, false},
+		{"uploads/short.m4a", audio, "", 10 << 20, false},
+		{"uploads/long.m4a", audio, media.ClassLong, 10 << 20, false},
+	} {
+		j := h.submit("acct1", "shop", c.key, c.preset, c.class, c.size)
+		r, _ := h.run(j)
+		req := h.eng.Requests(r.Execution)
+		var p media.Payload
+		if len(req) != 1 || json.Unmarshal(req[0].Payload, &p) != nil {
+			t.Fatalf("%s: no payload", c.key)
+		}
+		if c.preset == audio && p.Limits.MaxHDRMS != 0 {
+			t.Errorf("%s: an audio payload carries an HDR maximum %d", c.key, p.Limits.MaxHDRMS)
+		}
+		if p.Limits.Above1080pNeedsLong != c.want {
+			t.Errorf("%s (%s): Above1080pNeedsLong %v, want %v", c.key, r.Class, p.Limits.Above1080pNeedsLong, c.want)
+		}
+	}
+}
+
+// TestAbove1080pCountsTwice (Paul's option A, 2026-11-20; spec §11 A7):
+// a settled row is charged at its source's weight from the probe's
+// dimensions, stored on the row; above 1080p counts twice on the long
+// video class, at most the class's reservation weight elsewhere, and a
+// row with no source facts is charged at weight 1.
+func TestAbove1080pCountsTwice(t *testing.T) {
+	h := newHarness(t, "account_short=4,account_long=4,long=4", nil)
+	minute := time.Minute.Milliseconds()
+	type step struct {
+		key, class   string
+		w, hgt       int
+		durationMS   int64
+		exit         int
+		state, code  string
+		weight       int64
+		chargedUnits int64
+	}
+	runtime := 5 * minute
+	for _, c := range []step{
+		// Done: w x source duration.
+		{"uploads/4k.mov", media.ClassLong, 3840, 2160, 20 * minute, media.ExitDone, stateDone, "", 20, 20 * 20 * minute},
+		{"uploads/portrait-4k.mov", media.ClassLong, 2160, 3840, 3 * minute, media.ExitDone, stateDone, "", 20, 20 * 3 * minute},
+		{"uploads/1080p-long.mov", media.ClassLong, 1920, 1080, 20 * minute, media.ExitDone, stateDone, "", 10, 10 * 20 * minute},
+		// A short row reports a source above 1080p only from a codec that
+		// ignored its payload: still weight 1, its reservation's.
+		{"uploads/short-4k.mov", "", 3840, 2160, 2 * minute, media.ExitDone, stateDone, "", 10, 10 * 2 * minute},
+		// Failed with no result: no facts, weight 1 x engine time.
+		{"uploads/lost-facts.mov", media.ClassLong, 0, 0, 0, media.ExitFailed, stateFailed, media.CodeEngineFailed, 10, 10 * runtime},
+	} {
+		j := h.submit("acct1", "shop", c.key, video, c.class, 10<<20)
+		r, task := h.run(j)
+		h.now = h.now.Add(time.Duration(runtime) * time.Millisecond)
+		if c.exit == media.ExitDone {
+			h.codecSucceedsAt(r, c.durationMS, c.w, c.hgt)
+		}
+		h.finish(task, c.exit)
+		h.track()
+		got := h.row(j)
+		wantState(t, got, c.state, c.code, runtime)
+		if got.WeightTenths != c.weight {
+			t.Errorf("%s: weight %d, want %d", c.key, got.WeightTenths, c.weight)
+		}
+	}
+	// A failure whose result carries the probe's facts: a long 4K source
+	// refused at the probe is charged twice its engine time.
+	j := h.submit("acct1", "shop", "uploads/4k-refused.mov", video, media.ClassLong, 10<<20)
+	r, task := h.run(j)
+	h.now = h.now.Add(time.Duration(runtime) * time.Millisecond)
+	b, _ := json.Marshal(media.Result{V: media.ResultVersion, Execution: r.Execution, Error: media.CodeSourceTooLong,
+		Source: &media.SourceFacts{DurationMS: 40 * minute, Width: 3840, Height: 2160, VideoCodec: "hevc"}})
+	h.gr.Results[r.Execution] = b
+	h.finish(task, media.ExitFailed)
+	h.track()
+	got := h.row(j)
+	wantState(t, got, stateFailed, media.CodeSourceTooLong, runtime)
+	if got.WeightTenths != 20 {
+		t.Errorf("refused 4K: weight %d, want 20", got.WeightTenths)
+	}
+	// In allowance minutes: 2 x 20 + 2 x 3 + 20 + 2 + 5 + 2 x 5 = 83.
+	want := (20*20 + 20*3 + 10*20 + 10*2 + 10*5 + 20*5) * minute
+	if u := h.usage("acct1", h.now); u.Charged != want || u.Reserved != 0 {
+		t.Fatalf("usage %+v, want %d charged", u, want)
+	}
+	if m, err := h.jobs.ChargedMinutes(tctx, "acct1", h.now); err != nil || m != 83 {
+		t.Fatalf("charged %d minutes, want 83 (%v)", m, err)
+	}
+}
+
+// TestLongVideoReservesTwice: before the probe nothing says whether a
+// long video is above 1080p, so it reserves at weight 2; a short video,
+// which never converts one, and audio keep their weights.
+func TestLongVideoReservesTwice(t *testing.T) {
+	h := newHarness(t, "account_short=4,account_long=4,long=4", nil)
+	stop := media.StopGrace.Milliseconds()
+	for _, c := range []struct {
+		key, preset, class string
+		want               int64
+	}{
+		{"uploads/long.mov", video, media.ClassLong, 20 * (2 * time.Hour).Milliseconds()},
+		{"uploads/short.mov", video, "", 10 * ((15 * time.Minute).Milliseconds() + stop)},
+		{"uploads/long.m4a", audio, media.ClassLong, 1 * (8 * time.Hour).Milliseconds()},
+	} {
+		before := h.usage("acct1", h.now).Reserved
+		j := h.submit("acct1", "shop", c.key, c.preset, c.class, 10<<20)
+		h.run(j)
+		if got := h.usage("acct1", h.now).Reserved - before; got != c.want {
+			t.Errorf("%s reserves %d units, want %d", c.key, got, c.want)
+		}
+	}
+}
+
+// TestLegacyRowsKeepTheirWeight: a table made before weight_tenths gains
+// it through Migrations, and a row settled before then (weight 0) is
+// charged at its preset's weight, as it was.
+func TestLegacyRowsKeepTheirWeight(t *testing.T) {
+	db, err := sql.Open("sqlite", fmt.Sprintf("file:mediajobs%d?mode=memory&cache=shared", dbSeq.Add(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { db.Close() })
+	legacy := strings.Replace(Schema[0], "ended_at INTEGER NOT NULL DEFAULT 0,\n  weight_tenths INTEGER NOT NULL DEFAULT 0,", "ended_at INTEGER NOT NULL DEFAULT 0,", 1)
+	if legacy == Schema[0] {
+		t.Fatal("the legacy table still has weight_tenths: the test no longer models the old schema")
+	}
+	if _, err := db.Exec(legacy); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO media_jobs (account, app, incarnation, job_id, key, etag, bytes, preset, class, bucket, state,
+		submitted_at, execution_id, settled, source_ms, charged_ms, ended_at, task_stopped) VALUES
+		('acct1', 'shop', 'i', 'v', 'k', 'e', 1, ?, 'long', 'b', 'done', 1, 'x', 1, 60000, 1, ?, 1),
+		('acct1', 'shop', 'i', 'a', 'k', 'e', 1, ?, 'long', 'b', 'failed', 1, 'y', 1, 0, 600000, ?, 1)`,
+		video, testStart.UnixMilli(), audio, testStart.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range append(append([]string{}, Schema...), Migrations...) {
+		if _, err := db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	// Again, as every console start runs them: a duplicate column only.
+	for _, stmt := range Migrations {
+		if _, err := db.Exec(stmt); err == nil || !strings.Contains(err.Error(), "duplicate column") {
+			t.Fatalf("a second run of %s: %v", stmt, err)
+		}
+	}
+	j := New(db, Deps{})
+	u, err := j.Usage(tctx, "acct1", testStart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := int64(10*60000 + 1*600000); u.Charged != want {
+		t.Fatalf("legacy rows charged %d units, want %d", u.Charged, want)
 	}
 }

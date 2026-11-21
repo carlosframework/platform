@@ -36,19 +36,24 @@ func (k ClassKey) String() string { return k.Preset + "/" + k.Class }
 // PickUpTo is the largest source the short class takes when no class is
 // asked for (0 on a long row: any size). CPU is in ECS CPU units (1024 per
 // vCPU) and MemoryMiB in MiB, as RunTask's overrides take them. Granted 0
-// means the preset maximum (Limits.Granted).
+// means the preset maximum (Limits.Granted). TakesAbove1080p is whether
+// the class converts a video source above 1080p (Above1080p): only the
+// long video class does; on the short one the codec answers
+// needs_long_class (spec §11 A7: at 4 vCPU the spike converted 4K HDR at
+// 0.27 times real time). Audio rows never meet one and leave it false.
 type ClassSpec struct {
-	Key       ClassKey
-	PickUpTo  int64
-	CPU       int
-	MemoryMiB int
-	Deadline  time.Duration
-	Granted   time.Duration
+	Key             ClassKey
+	PickUpTo        int64
+	CPU             int
+	MemoryMiB       int
+	Deadline        time.Duration
+	Granted         time.Duration
+	TakesAbove1080p bool
 }
 
 var classes = map[ClassKey]ClassSpec{
 	{PresetVideo720p, ClassShort}: {Key: ClassKey{PresetVideo720p, ClassShort}, PickUpTo: 1 << 30, CPU: 4 * 1024, MemoryMiB: 8 * 1024, Deadline: 15 * time.Minute, Granted: 10 * time.Minute},
-	{PresetVideo720p, ClassLong}:  {Key: ClassKey{PresetVideo720p, ClassLong}, CPU: 16 * 1024, MemoryMiB: 32 * 1024, Deadline: 50 * time.Minute},
+	{PresetVideo720p, ClassLong}:  {Key: ClassKey{PresetVideo720p, ClassLong}, CPU: 16 * 1024, MemoryMiB: 32 * 1024, Deadline: 50 * time.Minute, TakesAbove1080p: true},
 	{PresetAudioAAC, ClassShort}:  {Key: ClassKey{PresetAudioAAC, ClassShort}, PickUpTo: 256 << 20, CPU: 1 * 1024, MemoryMiB: 2 * 1024, Deadline: 10 * time.Minute, Granted: 2 * time.Hour},
 	{PresetAudioAAC, ClassLong}:   {Key: ClassKey{PresetAudioAAC, ClassLong}, CPU: 2 * 1024, MemoryMiB: 4 * 1024, Deadline: 50 * time.Minute},
 }
@@ -74,17 +79,47 @@ func PickClass(preset, requested string, bytes int64) string {
 	return ClassShort
 }
 
-// WeightTenths is the preset's allowance weight in tenths: video 10, audio
-// 1, so units = milliseconds × weight-tenths are always integers. An
-// unknown preset weighs 0.
-func WeightTenths(preset string) int64 {
+// WeightTenths is a source's allowance weight in tenths: video 10, video
+// above 1080p 20 (Paul's option A, 2026-11-20: such a minute counts
+// twice; spec §11 A7), audio 1, so units = milliseconds × weight-tenths
+// are always integers. An unknown preset weighs 0.
+func WeightTenths(preset string, above1080p bool) int64 {
 	switch preset {
 	case PresetVideo720p:
+		if above1080p {
+			return 20
+		}
 		return 10
 	case PresetAudioAAC:
 		return 1
 	}
 	return 0
+}
+
+// ReserveWeightTenths is the weight a dispatched row of the class is
+// reserved at: the most any source the class converts can weigh. Nothing
+// is known of the source's picture before the probe, so the long video
+// class reserves at the weight above 1080p; the short one never converts
+// such a source (TakesAbove1080p) and reserves at video's. 0 for an
+// unknown class.
+func ReserveWeightTenths(k ClassKey) int64 {
+	c, ok := classes[k]
+	if !ok {
+		return 0
+	}
+	return WeightTenths(k.Preset, c.TakesAbove1080p)
+}
+
+// ChargeWeightTenths is the weight a settled row of the class is charged
+// at, from the probe's dimensions: above1080p counts only on a class that
+// takes such a source, so the charge weight is never above
+// ReserveWeightTenths(k). 0 for an unknown class.
+func ChargeWeightTenths(k ClassKey, above1080p bool) int64 {
+	c, ok := classes[k]
+	if !ok {
+		return 0
+	}
+	return WeightTenths(k.Preset, above1080p && c.TakesAbove1080p)
 }
 
 // OutputNames are the preset's three output files, in payload order; nil
@@ -192,9 +227,9 @@ const (
 	ScratchHeadroom       = 8 << 30
 )
 
-// The source maximums the probe enforces (spec §7.1, provisional). The
-// deck's media.job.source_dimensions and source_frame_rate messages are
-// filled from MaxDimensions and MaxFPS.
+// The source maximums the probe enforces (spec §7.1; the spike kept them,
+// §11 A7). The deck's media.job.source_dimensions and source_frame_rate
+// messages are filled from MaxDimensions and MaxFPS.
 const (
 	MaxDimensions = "3840x2160"
 	MaxSide       = 4096

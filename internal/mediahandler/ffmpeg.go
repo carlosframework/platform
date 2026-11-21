@@ -13,10 +13,13 @@ import (
 	"github.com/carlosframework/platform/internal/media"
 )
 
-// The encoder settings plan 1's spike settles (provisional until its
-// report: plan 3 Task 4).
+// The encoder settings. x264Preset is the slowest preset that runs at
+// least 3 times real time on long-class 1080p (plan 1 Task 5 Step 2):
+// the spike measured veryfast 10.35, faster 5.65 and medium 5.85 times
+// real time there, so medium (spike report, "Values for plans 2 and 3";
+// spec §11 A7). x264CRF is the spike's unchanged 23.
 const (
-	x264Preset = "veryfast"
+	x264Preset = "medium"
 	x264CRF    = 23
 )
 

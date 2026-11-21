@@ -212,7 +212,7 @@ func (s *Server) mediaAccountGone(ctx context.Context, account string) (bool, er
 // limit). media.ParseLimits gives only such limits; this holds for a
 // Config built any other way.
 func validMediaLimits(l media.Limits) error {
-	ok := l.VideoMax > 0 && l.VideoMaxHi > 0 && l.AudioMax > 0 && l.VideoBytes > 0 && l.AudioBytes > 0 &&
+	ok := l.VideoMax > 0 && l.VideoMaxHDR > 0 && l.VideoMaxHi > 0 && l.AudioMax > 0 && l.VideoBytes > 0 && l.AudioBytes > 0 &&
 		l.AccountMinutes >= 0 && l.Short > 0 && l.Long > 0 && l.AccountShort > 0 && l.AccountLong > 0 &&
 		l.AccountActive > 0 && l.PerMinute > 0 && l.Burst > 0 && l.Queue > 0
 	if !ok {

@@ -2,7 +2,12 @@ package mediajobs
 
 // Schema creates the media_jobs table: one row per job, changed only in
 // transactions (spec §5.3). Times are Unix milliseconds; task_stopped
-// starts 1 so a queued row never counts toward capacity.
+// starts 1 so a queued row never counts toward capacity. weight_tenths is
+// the weight a settled row was charged at (media.ChargeWeightTenths, spec
+// §11 A7), written in the transaction that settles a charged row; 0 on an
+// unsettled row, on one settled with no charge, and on a row settled
+// before the column existed, which is charged at its preset's weight
+// (metering.go).
 var Schema = []string{
 	`CREATE TABLE IF NOT EXISTS media_jobs (
   account TEXT NOT NULL, app TEXT NOT NULL, incarnation TEXT NOT NULL, job_id TEXT NOT NULL,
@@ -16,8 +21,16 @@ var Schema = []string{
   result TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
   cleanup_due INTEGER NOT NULL DEFAULT 0, retired_at INTEGER NOT NULL DEFAULT 0,
   ended_at INTEGER NOT NULL DEFAULT 0,
+  weight_tenths INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (account, app, incarnation, job_id))`,
 	`CREATE INDEX IF NOT EXISTS media_jobs_live ON media_jobs (task_stopped, state)`,
 	`CREATE INDEX IF NOT EXISTS media_jobs_by_account ON media_jobs (account, ended_at)`,
 	`CREATE INDEX IF NOT EXISTS media_jobs_queue ON media_jobs (state, class, submitted_at)`,
+}
+
+// Migrations bring a media_jobs table made by an earlier Schema up to
+// this one: additive columns, each failing with "duplicate column" once
+// it is there, which the caller ignores (the console's additive list).
+var Migrations = []string{
+	`ALTER TABLE media_jobs ADD COLUMN weight_tenths INTEGER NOT NULL DEFAULT 0`,
 }

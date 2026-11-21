@@ -557,8 +557,8 @@ func (s *Store) migrate() error {
 		}
 	}
 	// Additive column changes land here, forgiving "duplicate column" so
-	// re-running is always safe.
-	for _, stmt := range []string{
+	// re-running is always safe. The media job table's own come first.
+	for _, stmt := range append(append([]string{}, mediajobs.Migrations...), []string{
 		`ALTER TABLE users ADD COLUMN operator INTEGER NOT NULL DEFAULT 0;`,
 		// Pending lifetimes (lifetimes_store.go, merge review 5): the record
 		// key of a stale body under the replaced slot's previous owner, which
@@ -695,7 +695,7 @@ func (s *Store) migrate() error {
 		`ALTER TABLE invites ADD COLUMN seat_authorised_by TEXT NOT NULL DEFAULT '';`,
 		`ALTER TABLE invites ADD COLUMN seat_authorised_at INTEGER NOT NULL DEFAULT 0;`,
 		`ALTER TABLE invites ADD COLUMN seat_consumed_at INTEGER NOT NULL DEFAULT 0;`,
-	} {
+	}...) {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
 		}

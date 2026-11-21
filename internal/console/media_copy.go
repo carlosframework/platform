@@ -66,7 +66,9 @@ var mediaCopy = map[string]string{
 	"media.job.source_dimensions":       "the video is larger than %s",
 	"media.job.source_frame_rate":       "the video has more than %d frames a second",
 	"media.job.source_too_long":         "the file is longer than %s, the maximum for this preset",
+	"media.job.source_too_long_hdr":     "the HDR video is longer than %s, the maximum for HDR video up to 1080p",
 	"media.job.needs_long_class":        "the file is longer than %s, the most the short class converts. submit it again in the long class",
+	"media.job.needs_long_class_hi":     `the video is above 1080p, which only the long class converts. submit the same request again with "class": "long"`,
 	"media.job.allowance_exceeded":      "this account's media allowance for the month does not cover this file. buy a media pack or move to a larger plan to convert it",
 	"media.job.unreadable":              "the file could not be read. it may be damaged or cut short",
 	"media.job.output_too_large":        "a converted file would be over 5 GB, the maximum for one output",
@@ -147,15 +149,34 @@ func mediaJobMessage(j mediajobs.Job, l media.Limits) string {
 	case media.CodeSourceFrameRate:
 		return mediaText(key, media.MaxFPS)
 	case media.CodeSourceTooLong:
-		w, h := 0, 0
-		if j.Result != nil && j.Result.Source != nil {
-			w, h = j.Result.Source.Width, j.Result.Source.Height
+		w, h, hdr := 0, 0, false
+		if s := jobSource(j); s != nil {
+			w, h, hdr = s.Width, s.Height, s.HDR
 		}
-		return mediaText(key, mediaDuration(l.MaxDuration(j.Preset, w, h)))
+		if j.Preset == media.PresetVideo720p && hdr && !media.Above1080p(w, h) {
+			// HDR up to 1080p has its own maximum (spec §11 A7).
+			key = "media.job.source_too_long_hdr"
+		}
+		return mediaText(key, mediaDuration(l.MaxDuration(j.Preset, w, h, hdr)))
 	case media.CodeNeedsLongClass:
+		// The short video class refuses a source above 1080p whatever
+		// its length (spec §11 A7); the result's facts say which.
+		if s := jobSource(j); j.Preset == media.PresetVideo720p && s != nil && media.Above1080p(s.Width, s.Height) {
+			return mediaText("media.job.needs_long_class_hi")
+		}
 		return mediaText(key, mediaDuration(l.Granted(media.ClassKey{Preset: j.Preset, Class: media.ClassShort})))
 	case media.CodeSourceTooLarge:
 		return mediaText(key, billingBytes(j.Bytes), j.Preset, billingBytes(l.MaxBytes(j.Preset)))
 	}
 	return mediaText(key)
+}
+
+// jobSource is the source facts a job's stored result carries: the
+// probe's, on a done job or a failure the probe refused; nil when there
+// are none.
+func jobSource(j mediajobs.Job) *media.SourceFacts {
+	if j.Result == nil {
+		return nil
+	}
+	return j.Result.Source
 }

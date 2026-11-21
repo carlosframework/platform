@@ -22,7 +22,7 @@ import (
 //     transaction that writes charged_ms and the terminal state, and
 //     nothing writes charged_ms afterwards. Checked: settled exactly when
 //     terminal; no charge on an unsettled row; a settled row's state,
-//     charged_ms, source_ms and error never change.
+//     charged_ms, source_ms, error and weight_tenths never change.
 //   - I3. Never undercharged. charged_ms is at least the time ECS reports
 //     the task ran, or the row's full bound when ECS cannot say. Amended
 //     by A5: this holds for a row whose task was observed (it settled
@@ -52,6 +52,22 @@ import (
 //     with a done row charged w × source_ms. Every settled row's charge
 //     is at least 0 and at most its reservation, and no execution is
 //     dispatched or run on a revision the fake engine marks misconfigured.
+//     The weights are spec §11 A7's (Paul's option A, 2026-11-20), stated
+//     here from the spec and not from the job table: a running row is
+//     reserved at its class's weight, 2 for a long video (its source may
+//     be above 1080p), 1 for a short video (which never converts one) and
+//     0.1 for audio; a settled row is charged at the weight its row
+//     stores, which is never above that reservation weight and is 2 only
+//     on a long video whose codec reported a source above 1080p.
+//   - I3 (weight). A charged row settles at weight 2 exactly when it is a
+//     long video and the job table read, in the step it settled, a result
+//     whose source facts its codec wrote above 1080p. Any other charged
+//     row settles at its preset's weight at or below 1080p: one that
+//     settled without reading a result (retired before the read,
+//     engine_lost), one whose result had no facts or did not parse, and
+//     every short video. The read is recorded by recGrants.ReadResult, so
+//     a row retired after its result was read (commitDone's retired
+//     fallback) is held to weight 2 and one retired before it to 1.
 //   - I9. No release while a task might exist (whole-branch review round
 //     2, A5). A row frees its place (task_stopped false to true) only when
 //     ECS's record shows its task stopped, or no Run of its execution
@@ -89,11 +105,12 @@ type row struct {
 	SourceMS                                    int64
 	Result, Error                               string
 	CleanupDue, RetiredAt, EndedAt              int64
+	WeightTenths                                int64
 }
 
 const rowColumns = `account, app, incarnation, job_id, key, etag, bytes, preset, class, bucket, state, submitted_at,
 	execution_id, task_arn, dispatched_at, granted_s, deadline_s, task_stopped, start_failures, charged_ms,
-	settled, source_ms, result, error, cleanup_due, retired_at, ended_at`
+	settled, source_ms, result, error, cleanup_due, retired_at, ended_at, weight_tenths`
 
 func (r row) id() string {
 	return r.Account + "/" + r.App + "/" + r.Incarnation + "/" + r.JobID
@@ -116,7 +133,7 @@ func (w *world) readRows() []row {
 		var r row
 		if err := rs.Scan(&r.Account, &r.App, &r.Incarnation, &r.JobID, &r.Key, &r.ETag, &r.Bytes, &r.Preset, &r.Class, &r.Bucket, &r.State, &r.SubmittedAt,
 			&r.Execution, &r.TaskARN, &r.DispatchedAt, &r.GrantedS, &r.DeadlineS, &r.TaskStopped, &r.StartFailures, &r.ChargedMS,
-			&r.Settled, &r.SourceMS, &r.Result, &r.Error, &r.CleanupDue, &r.RetiredAt, &r.EndedAt); err != nil {
+			&r.Settled, &r.SourceMS, &r.Result, &r.Error, &r.CleanupDue, &r.RetiredAt, &r.EndedAt, &r.WeightTenths); err != nil {
 			w.fail("MODEL", "scan row: %v", err)
 			return nil
 		}
@@ -130,17 +147,47 @@ func (w *world) readRows() []row {
 
 // insertRow writes a row directly (the checker's witnesses and fixtures).
 func (w *world) insertRow(r row) {
-	_, err := w.db.Exec(`INSERT INTO media_jobs (`+rowColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	_, err := w.db.Exec(`INSERT INTO media_jobs (`+rowColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.Account, r.App, r.Incarnation, r.JobID, r.Key, r.ETag, r.Bytes, r.Preset, r.Class, r.Bucket, r.State, r.SubmittedAt,
 		r.Execution, r.TaskARN, r.DispatchedAt, r.GrantedS, r.DeadlineS, r.TaskStopped, r.StartFailures, r.ChargedMS,
-		r.Settled, r.SourceMS, r.Result, r.Error, r.CleanupDue, r.RetiredAt, r.EndedAt)
+		r.Settled, r.SourceMS, r.Result, r.Error, r.CleanupDue, r.RetiredAt, r.EndedAt, r.WeightTenths)
 	if err != nil {
 		panic(fmt.Sprintf("insert row: %v", err))
 	}
 }
 
+// The weights in tenths, from spec §7.3 and §11 A7, written out here so
+// the checker does not take them from the code it checks.
+const (
+	simVideoWeight   = 10 // a video minute at or below 1080p
+	simVideoHiWeight = 20 // a video minute above 1080p (Paul's option A)
+	simAudioWeight   = 1  // an audio minute
+)
+
+// baseWeight is a preset's weight at or below 1080p.
+func baseWeight(preset string) int64 {
+	switch preset {
+	case media.PresetVideo720p:
+		return simVideoWeight
+	case media.PresetAudioAAC:
+		return simAudioWeight
+	}
+	return 0
+}
+
+// reserveWeight is the weight a running row is reserved at: the most its
+// class can charge. Only the long video class converts a source above
+// 1080p.
+func reserveWeight(r row) int64 {
+	if r.Preset == media.PresetVideo720p && r.Class == media.ClassLong {
+		return simVideoHiWeight
+	}
+	return baseWeight(r.Preset)
+}
+
 // reservation is what a dispatched row may cost at most, in units:
-// w × max(granted_s, deadline_s + stop grace), in milliseconds.
+// w × max(granted_s, deadline_s + stop grace), in milliseconds, w its
+// reservation weight.
 func reservation(r row) int64 {
 	if r.Execution == "" {
 		return 0
@@ -149,20 +196,30 @@ func reservation(r row) int64 {
 	if b := (r.DeadlineS + int64(media.StopGrace/time.Second)) * 1000; b > ms {
 		ms = b
 	}
-	return media.WeightTenths(r.Preset) * ms
+	return reserveWeight(r) * ms
+}
+
+// chargedWeight is the weight a settled row's charge is read at: the
+// weight it stores, or its preset's base weight for a row that stores
+// none (settled before the column, or charged nothing).
+func chargedWeight(r row) int64 {
+	if r.WeightTenths > 0 {
+		return r.WeightTenths
+	}
+	return baseWeight(r.Preset)
 }
 
 // charge is a settled row's charge in units: w × source_ms for done,
-// w × charged_ms otherwise.
+// w × charged_ms otherwise, w its charged weight.
 func charge(r row) int64 {
 	ms := r.ChargedMS
 	if r.State == "done" {
 		ms = r.SourceMS
 	}
-	if ms > math.MaxInt64/10 {
+	if ms > math.MaxInt64/simVideoHiWeight {
 		return math.MaxInt64 // never wraps to a small figure
 	}
-	return media.WeightTenths(r.Preset) * ms
+	return chargedWeight(r) * ms
 }
 
 // satAdd adds without wrapping past math.MaxInt64.
@@ -225,9 +282,9 @@ func check(w *world) {
 		if !p.Settled {
 			continue
 		}
-		if r, ok := cur[id]; ok && (!r.Settled || r.State != p.State || r.ChargedMS != p.ChargedMS || r.SourceMS != p.SourceMS || r.Error != p.Error) {
-			w.fail("I2", "settled row %s changed: %s %d ms (source %d, %q) became %s %d ms (source %d, %q), settled %v",
-				shortID(p.JobID), p.State, p.ChargedMS, p.SourceMS, p.Error, r.State, r.ChargedMS, r.SourceMS, r.Error, r.Settled)
+		if r, ok := cur[id]; ok && (!r.Settled || r.State != p.State || r.ChargedMS != p.ChargedMS || r.SourceMS != p.SourceMS || r.Error != p.Error || r.WeightTenths != p.WeightTenths) {
+			w.fail("I2", "settled row %s changed: %s %d ms (source %d, %q, weight %d) became %s %d ms (source %d, %q, weight %d), settled %v",
+				shortID(p.JobID), p.State, p.ChargedMS, p.SourceMS, p.Error, p.WeightTenths, r.State, r.ChargedMS, r.SourceMS, r.Error, r.WeightTenths, r.Settled)
 		}
 	}
 
@@ -305,6 +362,44 @@ func check(w *world) {
 	for _, r := range w.runs {
 		if runs[r.Execution]++; runs[r.Execution] == 2 {
 			w.fail("I9", "execution %s was Run more than once", shortID(r.Execution))
+		}
+	}
+
+	// I3 (weight) and I8 (weight): the weight a charged row settles at.
+	// A row first seen settled takes the reads of this step as the ones
+	// its settlement made.
+	for _, r := range rows {
+		if !r.Settled || r.Execution == "" {
+			continue
+		}
+		if p, had := w.prev[r.id()]; !had || !p.Settled {
+			w.readAtEnd[r.Execution] = w.readNow[r.Execution]
+		}
+		if r.State != "done" && r.ChargedMS == 0 {
+			continue
+		}
+		longVideo := r.Preset == media.PresetVideo720p && r.Class == media.ClassLong
+		reportedHi := w.reported[r.Execution] && w.hi[r.Execution]
+		want := baseWeight(r.Preset)
+		if longVideo && reportedHi && w.readAtEnd[r.Execution] {
+			want = simVideoHiWeight
+		}
+		got := chargedWeight(r)
+		switch {
+		case got > reserveWeight(r):
+			w.fail("I8", "row %s %s is charged at weight %d, over its class's reservation weight %d", shortID(r.JobID), r.State, got, reserveWeight(r))
+		case got == simVideoHiWeight && !(longVideo && reportedHi):
+			w.fail("I8", "row %s %s is charged at weight %d, and no long-class result reported a source above 1080p", shortID(r.JobID), r.State, got)
+		case got != want:
+			w.fail("I3", "row %s %s %q is charged at weight %d, want %d from the result its settlement read", shortID(r.JobID), r.State, r.Error, got, want)
+		}
+		if p, had := w.prev[r.id()]; had && !p.Settled {
+			switch {
+			case got == simVideoHiWeight:
+				w.events["charged-above-1080p"]++
+			case reportedHi && !longVideo:
+				w.events["above-1080p-on-short"]++
+			}
 		}
 	}
 
@@ -456,6 +551,7 @@ func check(w *world) {
 	}
 
 	w.prev = cur
+	w.readNow = map[string]bool{}
 }
 
 // cleanupDue reports whether a row's cleanup is due at now (P1).

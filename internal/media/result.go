@@ -12,13 +12,15 @@ import (
 // ResultVersion is the result object's schema version.
 const ResultVersion = 1
 
-// SourceFacts are what the codec's probe found.
+// SourceFacts are what the codec's probe found. HDR is set for an HDR
+// video source (spec §11 A7: the console names its maximum from it).
 type SourceFacts struct {
 	DurationMS int64  `json:"duration_ms"`
 	Width      int    `json:"width,omitempty"`
 	Height     int    `json:"height,omitempty"`
 	VideoCodec string `json:"video_codec,omitempty"`
 	AudioCodec string `json:"audio_codec,omitempty"`
+	HDR        bool   `json:"hdr,omitempty"`
 }
 
 // OutputFact is one uploaded output.

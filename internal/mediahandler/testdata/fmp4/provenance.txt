@@ -30,6 +30,15 @@ audio.mp4                     recipe fixture-audio: 10 s 44.1 kHz stereo
                               -of csv=p=0 (the file's end, its latest track's)
 args.txt                      the exact ffmpeg arguments of each
 
+These files were encoded at x264's veryfast preset, the code's preset
+when the spike made them. The spike then set x264Preset to medium (its
+Task 5 Step 2; spec §11 A7). They were not made again for that: no
+ffmpeg 7.1.5 run was at hand, and nothing readFMP4 reads depends on the
+preset (TestMuxerArgsMatchTheFixtures' fixturePreset says why). That
+test accepts veryfast as the fixtures' -preset and compares every other
+argument exactly. The next regeneration writes medium and the exception
+can go.
+
 Each file is ftyp, moov, then three moof/mdat pairs (4 s, 4 s, 1 s), no
 free and no mfra box.
 
