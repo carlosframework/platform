@@ -129,11 +129,12 @@ func groupGuardBinary(t *testing.T, name string) string {
 	return ""
 }
 
+// TestRegionGroupUserDataOpenTofu renders the group user data with tofu
+// itself. CI's gate puts the pinned tofu on PATH (.amadan/opentofu.sh), so
+// there a missing tofu fails; elsewhere it skips, and the pure-Go
+// TestRegionGroupUserDataSize still holds the 13107 B cap.
 func TestRegionGroupUserDataOpenTofu(t *testing.T) {
-	tofu, err := exec.LookPath("tofu")
-	if err != nil {
-		t.Skipf("OpenTofu witness unavailable: %v; the pure-Go TestRegionGroupUserDataSize guard still enforces the 13107 B cap in CI; run locally with tofu on PATH: go test ./internal/provision -run '^TestRegionGroupUserDataOpenTofu$' -count=1 -v", err)
-	}
+	tofu := groupGuardBinary(t, "tofu")
 	config := groupDevConfig(t)
 	for key, value := range config {
 		config[key] = "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"

@@ -280,6 +280,17 @@ anything.
 - **GitHub follows amadan.** If GitHub's `main` is behind amadan's after a
   merge, fast-forward it from amadan; never the other way round, and
   never with anything that is not already on amadan's `main`.
+- **The OpenTofu module tests run in CI**, beside `make test` in
+  `10-gate` (`make tofu-test` locally): every `*.tftest.hcl` under
+  `infra/`, mock providers only, AWS credentials unset. A new module or
+  test directory is found by walking the tree. tofu (1.13.9) and the AWS
+  and archive providers are pinned by sha256 and come from our CI mirror,
+  never a public registry; `.amadan/opentofu.sh`'s header has the pins
+  and the rules. OpenTofu before 1.13 cannot load region-host's tests
+  (instance keys in `override_data` targets), so a local 1.12 `tofu test`
+  there fails to load, not to pass. With tofu on PATH in CI, Go tests
+  that shell out to it fail rather than skip when it is missing
+  (`groupGuardBinary`).
 - `40-staticcheck` runs `make staticcheck` (v0.8.2, pinned): the `SA`
   bug checks, with the families still off listed in `staticcheck.conf`.
   It is green only with no output at all, and it is not part of

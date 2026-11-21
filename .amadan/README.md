@@ -33,10 +33,11 @@ no longer exists.
 | `minio-contract` | `30-minio-contract` | MinIO on loopback, no container |
 | `gofmt` | `10-gate` | repo-wide, via `make test` — see below |
 
-Seven checks have no ancestor; the deleted workflow never ran them. The
+Eight checks have no ancestor; the deleted workflow never ran them. The
 first three were added on 2026-11-16 after a code audit found the gate
 could not see them, the code-health ratchet's two and the race detector
-on 2026-11-17, and gitleaks on 2026-11-18.
+on 2026-11-17, gitleaks on 2026-11-18, and the OpenTofu module tests on
+2026-11-19.
 
 | added | here | |
 |---|---|---|
@@ -47,6 +48,7 @@ on 2026-11-17, and gitleaks on 2026-11-18.
 | code-health record | `61-code-health-record` | the record against the merge base's copy; see below |
 | race detector | `70-race` | `make race`: `go test -race` over the edge, activator, rootaws and systemd packages and host's loop and lease tests, sharded like the gate; see below |
 | `gitleaks` | `80-gitleaks` | `make gitleaks`: v8.30.1 over the tracked files, after proving that planted keys are still reported; see below |
+| OpenTofu module tests | `10-gate` | `.amadan/opentofu.sh`: every `*.tftest.hcl` under `infra/` with pinned tofu 1.13.9 and providers from the CI mirror, beside `make test`; see below |
 
 ## `govulncheck`: what turns it red
 
@@ -192,6 +194,28 @@ file.
 
 The log names the file and line of a finding and never its value. It needs
 the Go module proxy, to fetch gitleaks.
+
+## OpenTofu: what runs, and why inside the gate
+
+`.amadan/opentofu.sh` runs every `*.tftest.hcl` under `infra/`, found by
+walking the tree: a test file's module is the nearest directory above it
+with a `.tf` file, and a test directory other than `tests` is passed as
+`-test-directory`. Each file runs as its own `tofu test -filter`, eight
+at a time. A file passes only with its own `... pass` line and
+`Success! N passed, 0 failed.` for some N above zero, so a filter that
+matches nothing, or a run skipped after a failure, fails the step.
+
+It runs inside `10-gate`, not as a step of its own, because amadan runs
+steps one after another: a separate step would add its whole duration to
+every run, while beside `make test` (which waits more than it computes)
+it adds only the install, a few seconds on a warm cache.
+
+tofu and the providers come from the bucket `30-minio-contract` uses,
+under `opentofu/`, pinned by sha256 and cached in
+`.amadan-cache/opentofu-<arch>/`. The CLI config it writes names one
+filesystem mirror and no direct installation, so a run cannot reach a
+public registry. The tests use mock providers, with the AWS credential
+variables unset and the shared config files pointed at `/dev/null`.
 
 ## `gofmt`: ported by widening it, not by reproducing it
 

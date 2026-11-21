@@ -1,0 +1,3 @@
+# Census claims for ci-opentofu-tests (census-ruling-ci-opentofu-tests, Astra approved at 4d35fbab, #280).
+# Merge re-pin 2026-11-21: merged origin/main c9dc5b8e; took main's chain and re-ran census-propose. Same unit and envelope as approved; only the seal moved (now chained after fleet-restart-wake).
+infra/modules/region-host/tests/mailer_group.tftest.hcl:external	Test-only: the data.aws_ami.group override no longer sets most_recent, a configuration argument (group.tf sets it false) that OpenTofu 1.13 refuses to override in a test ("Non-computed field most_recent is not allowed to be overridden"). The override keeps root_device_type, root_device_name and architecture; the module, its AMI lookup and every assertion are unchanged. No read added.

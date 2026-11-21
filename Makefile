@@ -7,7 +7,7 @@ LDFLAGS := -s -w -X github.com/carlosframework/platform/internal/version.Build=$
 GOOS ?=
 GOARCH ?=
 
-.PHONY: test build build-console fmt staticcheck govulncheck gitleaks race census-card census-propose code-health code-health-record console-mockup-kit parity-doc media-image media-image-binary media-image-lock
+.PHONY: test build build-console fmt staticcheck govulncheck gitleaks race tofu-test census-card census-propose code-health code-health-record console-mockup-kit parity-doc media-image media-image-binary media-image-lock
 
 # The build gate: vet, format, tests. `.amadan/ci.d/10-gate` runs this same
 # target, so what CI checks and what you check are one definition.
@@ -152,6 +152,15 @@ gitleaks:
 # RACE_ONLY narrows one). Needs cgo and a C compiler.
 race:
 	GATE_RACE=1 .amadan/test-gate.sh
+
+# The OpenTofu module tests, as CI runs them beside `make test` in
+# .amadan/ci.d/10-gate: every *.tftest.hcl under infra/, with the pinned
+# tofu and providers from the CI mirror and no AWS credentials. The
+# header of .amadan/opentofu.sh says what runs and what turns it red.
+# The tofu on your PATH is not used: OpenTofu before 1.13 cannot load
+# region-host's tests.
+tofu-test:
+	.amadan/opentofu.sh
 
 # Regenerates docs/console-mockup-kit/shell.html: a signed-in console page
 # from the real templates with every stylesheet inlined and an empty

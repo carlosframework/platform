@@ -135,14 +135,14 @@ func TestModuleOutputParses(t *testing.T) {
 	}
 }
 
-// renderModule runs the module's test suite and keeps what its output_parses
-// run applied. A failing suite fails the test.
-func renderModule(t *testing.T, tofu string) moduleRender {
+// renderModule runs the test suite of the module at dir and keeps what its
+// output_parses run applied. A failing suite fails the test.
+func renderModule(t *testing.T, tofu, dir string) moduleRender {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, tofu, "test", "-json", "-verbose", "-no-color")
-	cmd.Dir = moduleDir
+	cmd.Dir = dir
 	// The suite uses a mock provider; no credential is ever needed.
 	for _, kv := range os.Environ() {
 		if !strings.HasPrefix(kv, "AWS_") {
@@ -235,18 +235,39 @@ func renderFromState(raw json.RawMessage) (moduleRender, error) {
 }
 
 // TestModuleRenderIsCurrent runs the module's OpenTofu suite and compares its
-// render with the checked-in file. It skips without OpenTofu, and CI's runner
-// has none. So CI does not notice a module change that leaves the file stale,
-// and the network and IAM assertions run only through a local tofu test.
+// render with the checked-in file. CI's gate puts the pinned tofu on PATH and
+// TF_CLI_CONFIG_FILE at the pinned provider mirror (.amadan/opentofu.sh), so
+// there a missing tofu, or a copy of the module that will not initialise,
+// fails; elsewhere either skips.
+//
+// The suite runs in a copy of the module, never in infra/: tofu init writes a
+// lock file and .terraform beside the module, and reaper.tf's archive_file
+// writes its zip under path.root, while internal/provision's census, running
+// in the same `make test`, reads every file under infra/.
 func TestModuleRenderIsCurrent(t *testing.T) {
+	inCI := os.Getenv("CI") != "" || os.Getenv("AMADAN_CI") != ""
 	tofu, err := exec.LookPath("tofu")
 	if err != nil {
+		if inCI {
+			t.Fatalf("tofu is required in CI: %v", err)
+		}
 		t.Skipf("OpenTofu is not installed: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(moduleDir, ".terraform", "providers")); err != nil {
-		t.Skip("the module is not initialised: run tofu init -backend=false in infra/modules/media-engine")
+	if inCI && os.Getenv("TF_CLI_CONFIG_FILE") == "" {
+		t.Fatal("TF_CLI_CONFIG_FILE is unset in CI: the gate points it at the pinned provider mirror, and without it tofu init would reach a public registry")
 	}
-	got := renderModule(t, tofu)
+	dir := copyModule(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	initCmd := exec.CommandContext(ctx, tofu, "init", "-backend=false", "-input=false", "-no-color")
+	initCmd.Dir = dir
+	if output, err := initCmd.CombinedOutput(); err != nil {
+		if inCI {
+			t.Fatalf("tofu init of a copy of the module: %v\n%s", err, tail(output))
+		}
+		t.Skipf("tofu init of a copy of the module failed (no network, or no provider mirror in TF_CLI_CONFIG_FILE; make tofu-test runs every module pinned): %v\n%s", err, tail(output))
+	}
+	got := renderModule(t, tofu, dir)
 	b, err := json.MarshalIndent(got, "", "  ")
 	if err != nil {
 		t.Fatal(err)
@@ -264,6 +285,39 @@ func TestModuleRenderIsCurrent(t *testing.T) {
 	if !bytes.Equal(b, want) {
 		t.Fatalf("%s is stale: rerun this test with %s=1\n%s", renderedModule, updateRender, b)
 	}
+}
+
+// copyModule copies the module's regular files, less any .terraform directory
+// or lock file a local init left there, to a temporary directory.
+func copyModule(t *testing.T) string {
+	t.Helper()
+	dst := filepath.Join(t.TempDir(), "media-engine")
+	err := filepath.WalkDir(moduleDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(moduleDir, p)
+		if err != nil {
+			return err
+		}
+		switch {
+		case d.IsDir() && d.Name() == ".terraform":
+			return fs.SkipDir
+		case d.IsDir():
+			return os.MkdirAll(filepath.Join(dst, rel), 0o755)
+		case d.Name() == ".terraform.lock.hcl" || !d.Type().IsRegular():
+			return nil
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(dst, rel), b, 0o644)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dst
 }
 
 // TestReaperPythonGuards runs the reaper's unit tests, so CI runs them too. It

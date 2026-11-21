@@ -11,7 +11,7 @@ override_data {
 }
 override_data {
   target = data.aws_ami.group
-  values = { root_device_type = "ebs", root_device_name = "/dev/xvda", most_recent = false, architecture = "arm64" }
+  values = { root_device_type = "ebs", root_device_name = "/dev/xvda", architecture = "arm64" }
 }
 override_data {
   target = data.aws_partition.current
