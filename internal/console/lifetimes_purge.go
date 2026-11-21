@@ -241,6 +241,15 @@ func (s *Server) sweepTrashedApp(ctx context.Context, a release.TrashedApp, now 
 		s.lifetimeLogHourly("trash-sweep "+a.Account+"/"+a.App, "console: trash sweep: %s/%s has email estate; not purging it. Delete it from the Trash page", a.Account, a.App)
 		return
 	}
+	// A fleet file seed still holding a hostname (plan R1-1): not purged
+	// until its box has proved it clean (FS-35 in the log).
+	if msg, err := s.fleetSeedPurgeRefusal(ctx, a.Account, a.App); err != nil {
+		s.lifetimeLogHourly("trash-sweep "+a.Account+"/"+a.App, "console: trash sweep: %s/%s: fleet seeds: %v; not purging", a.Account, a.App, err)
+		return
+	} else if msg != "" {
+		s.lifetimeLogHourly("trash-sweep "+a.Account+"/"+a.App, "console: trash sweep: %s/%s: %s", a.Account, a.App, msg)
+		return
+	}
 	// The purge's own guards first, at the marker's clock: a purge they
 	// refuse (store estate, a production flag) retires no media job. Then
 	// the app's media jobs, before any purge step: while a task is still

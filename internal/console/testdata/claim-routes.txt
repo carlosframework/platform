@@ -388,6 +388,9 @@ route POST /api/fleet/enrol
 route POST /api/fleet/replicas/{account}/{app}/{host}/coordinator
 route POST /api/fleet/replicas/{account}/{app}/{host}/release
 route POST /api/fleet/replicas/{account}/{app}/{host}/deploy
+route POST /api/fleet/seeds/{account}/{app}/{host}/placed
+route POST /api/fleet/seeds/{account}/{app}/{host}/failed
+route POST /api/fleet/seeds/{account}/{app}/{host}/rolledback
 route POST /api/link/publications
 route POST /api/link/rotate
 route POST /api/ses/events

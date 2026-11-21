@@ -698,6 +698,9 @@ var linkedWalkBoxDoors = map[string]bool{
 	"POST /api/fleet/replicas/{account}/{app}/{host}/coordinator": true,
 	"POST /api/fleet/replicas/{account}/{app}/{host}/release":     true,
 	"POST /api/fleet/replicas/{account}/{app}/{host}/deploy":      true,
+	"POST /api/fleet/seeds/{account}/{app}/{host}/placed":         true,
+	"POST /api/fleet/seeds/{account}/{app}/{host}/failed":         true,
+	"POST /api/fleet/seeds/{account}/{app}/{host}/rolledback":     true,
 }
 
 // worldSnapshot is what a refused request must not change: every console

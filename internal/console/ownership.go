@@ -544,6 +544,19 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 		fail(purgeAdvice(err, app))
 		return
 	}
+	// A fleet file seed's hostname is released only once its box has proved
+	// nothing of it is left (fleet seeded create design §3.6, plan R1-1):
+	// the purge would retire its record without that proof. Asked before
+	// any teardown below, and refused (FS-35) while one holds a hostname,
+	// or when the records cannot be read whole.
+	if msg, err := s.fleetSeedPurgeRefusal(r.Context(), acct.Sqid, app); err != nil {
+		log.Printf("console: purge %s/%s: fleet seeds: %v", acct.Sqid, app, err)
+		fail(purgeAdvice(err, app))
+		return
+	} else if msg != "" {
+		fail(msg)
+		return
+	}
 	if s.cfg.HostClaim {
 		if s.cfg.ClaimPurge == nil {
 			s.renderDoorRefusal(w, r, claimResponseRefusal(hostops.ErrContract))
@@ -715,7 +728,12 @@ func (s *Server) trashFailure(w http.ResponseWriter, r *http.Request, acct *Acco
 // same sentence the CLI's 409 gives (apicli.go), so an operator who meets both
 // doors hears one instruction rather than two.
 func purgeAdvice(err error, app string) string {
+	var held *fleetSeedHoldError
 	switch {
+	case errors.As(err, &held):
+		// The hold's backstop in the retirement primitive (the purge
+		// entrances ask unfinishedFleetFileSeeds first): FS-35.
+		return fmt.Sprintf(fileSeedPurgeHeldCopy, app, held.Host)
 	case errors.Is(err, release.ErrNotTrashed):
 		return "“" + app + "” is not in the trash, so nothing was deleted. It may have been " +
 			"restored, or already deleted, since this page was loaded."

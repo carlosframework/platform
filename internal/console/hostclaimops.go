@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"log"
+	"os"
 	"time"
 
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 func (s *Server) retireHostRecord(ctx context.Context, ref provision.RetireRef) error {
@@ -19,6 +21,12 @@ func (s *Server) retireHostRecord(ctx context.Context, ref provision.RetireRef) 
 	// deletes a record does the same.
 	s.noteRecordDeletion(ref.Account, ref.App, time.Now())
 	if s.cfg.HostClaim {
+		// The claim chain does not ask the fleet seed hold (fleetSeedHold).
+		// That is safe only because a claim console never admits a seed:
+		// every seed door refuses it (seedClaimConsoleRefusal, and
+		// seedFleetReady asks first), so no fleet file seed's record is
+		// ever retired here. A claim console that admits seeds must add
+		// the hold to this branch first.
 		return s.retireClaimHostRecord(ctx, ref)
 	}
 	if ref.Family == "instance" && lifetimesUnit(ctx) {
@@ -30,7 +38,42 @@ func (s *Server) retireHostRecord(ctx context.Context, ref provision.RetireRef) 
 	if s.cfg.HostClaimOps != nil {
 		claims = s.cfg.HostClaimOps
 	}
+	if ref.Family == "instance" {
+		return s.retireLegacyInstanceRecord(ctx, ref)
+	}
 	return provision.RetireRecord(ctx, s.cfg.Releases, ref, provision.RetireOptions{HostClaim: s.cfg.HostClaim, Claims: claims})
+}
+
+// retireLegacyInstanceRecord is a claims-off instance retirement with
+// lifetimes off: the fleet seed hold (fleetSeedHold, Task 16 review P1-1)
+// asked of the record as it reads now, and the delete bound to that read
+// (review round 2, P2-A). With lifetimes off no lock orders it against a
+// create (the create door holds only the account lock, and a detach none),
+// so an unconditional delete could remove a fleet file seed written at the
+// host after the hold was asked. release.DeleteIfMatch on the read's etag
+// deletes only the body the hold saw: a record written since answers
+// release.ErrCASConflict, which every caller's failure branch answers as
+// "try again", and the next try asks the hold of it. An absent key is
+// done, as lifetimes on answers it. A body whose region and seed cannot be
+// read is refused (fleetSeedHoldRaw fails closed, slice 3 review P3-1).
+func (s *Server) retireLegacyInstanceRecord(ctx context.Context, ref provision.RetireRef) error {
+	// The read is the judged reader's (observeRecord): with lifetimes off it
+	// is the plain read, with the stored bytes and their etag.
+	obs := s.observeRecord(ctx, ref.Account, ref.App, ref.Host)
+	switch {
+	case obs.Verdict == provision.LifetimeUnreadable:
+		return obs.Err
+	case !obs.Present:
+		return nil
+	}
+	if err := fleetSeedHoldRaw(ref.Host, obs.Raw); err != nil {
+		return err
+	}
+	key := provision.RecordKey(ref.Account, ref.App, ref.Host)
+	if err := release.DeleteIfMatch(ctx, s.cfg.Releases, key, obs.ETag); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 func (s *Server) adoptHostRecord(ctx context.Context, key string) (hostclaim.Observed, error) {
 	if !s.cfg.HostClaim || s.cfg.HostClaimOps == nil {

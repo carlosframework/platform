@@ -69,11 +69,17 @@ func (s *Server) StartSeedsPass(ctx context.Context) {
 		log.Printf("console: seeds pass: off on a host-claim console, where every seed door refuses")
 		return
 	}
-	if s.cfg.Releases == nil || s.cfg.SeedData == nil {
+	// The region half needs the data bucket; the fleet half (fleet file
+	// seeds, slice 3) needs only the deployment bucket, so a console with
+	// no data bucket still sweeps its fleets' seeds.
+	if s.cfg.Releases == nil {
 		return
 	}
-	if _, ok := s.cfg.SeedData.(release.ModLister); !ok {
+	if _, ok := s.cfg.SeedData.(release.ModLister); s.cfg.SeedData != nil && !ok {
 		log.Printf("console: seeds pass: the data bucket cannot list last-modified times, so this sweep deletes no unreferenced snapshot")
+	}
+	if _, ok := s.cfg.Releases.(release.ModLister); !ok {
+		log.Printf("console: seeds pass: the deployment bucket cannot list last-modified times, so this sweep deletes no fleet seed's snapshot")
 	}
 	lifetimesWorker(ctx, seedsPassInterval, s.seedsIteration)
 }
@@ -115,10 +121,12 @@ func seedStale(seed *provision.SeedSource, now time.Time) bool {
 
 // seedsPass is one sweep. In order:
 //
-//  1. The snapshots under seeds/, with their last-modified times. Listed
-//     first: every door writes its record before its snapshot (spec §4
-//     step 7, §5.1), so a snapshot in this listing whose seed is live has
-//     its record in the next one. A seed begun after this listing has no
+//  1. The snapshots under seeds/ in the data bucket, and every fleet file
+//     seed's under apps/<sqid>/<app>/seeds/ in the deployment bucket
+//     (fleetSeedSnapshots), with their last-modified times. Listed first:
+//     every door writes its record before its snapshot (spec §4 step 7,
+//     §5.1), so a snapshot in this listing whose seed is live has its
+//     record in the next one. A seed begun after this listing has no
 //     snapshot in it, so nothing below can reach it.
 //  2. Every record, strictly: from the bucket, or, with the record view
 //     armed and step 1 empty (so nothing can be deleted), from the view.
@@ -134,8 +142,12 @@ func seedStale(seed *provision.SeedSource, now time.Time) bool {
 //     seed's own once its CAS has landed.
 //  6. Each rolled-back seed finished (finishSeed re-reads its record).
 //
-// Every delete names one exact seeds/<host>/<id>/snapshot.db, so it never
-// reaches another seed's.
+// Every delete names one exact seeds/<host>/<id>/snapshot.db, or one
+// fleet seed's apps/<sqid>/<app>/seeds/<host>/<id>/snapshot.db, so it never
+// reaches another seed's. A fleet file seed is never rolled back here:
+// step 4 aborts a stuck one and step 5 deletes its snapshot (R3-3), and the
+// record stays, holding the hostname, until its box reports rolledback to
+// the fleet seeds door.
 //
 // The pass is bounded by seedsPassTimeout. Cutting it anywhere is safe and
 // the next pass resumes: a listing cut short is an error, so nothing is
@@ -145,7 +157,7 @@ func seedStale(seed *provision.SeedSource, now time.Time) bool {
 // a finish cut short leaves its record rolled-back, and every finish step
 // is idempotent.
 func (s *Server) seedsPass(ctx context.Context, now time.Time) {
-	if s.cfg.HostClaim || s.cfg.Releases == nil || s.cfg.SeedData == nil {
+	if s.cfg.HostClaim || s.cfg.Releases == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, seedsPassTimeout)
@@ -155,16 +167,36 @@ func (s *Server) seedsPass(ctx context.Context, now time.Time) {
 			log.Printf("console: seeds pass: cut short: %v (the next pass resumes)", ctx.Err())
 		}
 	}()
-	var snaps []release.KeyMod
-	ml, walk := s.cfg.SeedData.(release.ModLister)
-	if walk {
-		var err error
-		if snaps, err = ml.ListMod(ctx, seeds.Prefix); err != nil {
-			log.Printf("console: seeds pass: list snapshots: %v (nothing swept this pass)", err)
-			jobFailed(ctx, fmt.Errorf("seeds pass: list snapshots: %w (nothing swept this pass)", err))
-			return
+	var snaps []seedSnapshot
+	// The two halves are independent: a console with no data bucket runs the
+	// fleet half alone (Task 16 review P3-1), and a listing that fails costs
+	// only its own half this pass (Task 16 review P2-1, slice 3 review
+	// P2-2). With the region half off, no region snapshot is decided on,
+	// and steps 4 and 6 leave region seeds alone: their abandonment and
+	// finish need that bucket and that listing.
+	regionHalf := s.cfg.SeedData != nil
+	if ml, walk := s.cfg.SeedData.(release.ModLister); regionHalf && walk {
+		listed, err := ml.ListMod(ctx, seeds.Prefix)
+		if err != nil {
+			log.Printf("console: seeds pass: list snapshots: %v (no region seed swept this pass)", err)
+			jobFailed(ctx, fmt.Errorf("seeds pass: list snapshots: %w (no region seed swept this pass)", err))
+			regionHalf = false
+			listed = nil
+		}
+		for _, o := range listed {
+			if host, id, ok := seeds.ParseSnapshotKey(o.Key); ok {
+				snaps = append(snaps, seedSnapshot{store: s.cfg.SeedData, key: o.Key, mod: o.Mod, host: host, id: id})
+			}
 		}
 	}
+	fleet, fleetApps, err := s.fleetSeedSnapshots(ctx)
+	fleetListed := err == nil
+	if err != nil && !errors.Is(err, errNoFleetListing) {
+		log.Printf("console: seeds pass: list fleet seed snapshots: %v (no fleet seed's snapshot swept this pass)", err)
+		jobFailed(ctx, fmt.Errorf("seeds pass: list fleet seed snapshots: %w (no fleet seed's snapshot swept this pass)", err))
+		fleet = nil
+	}
+	snaps = append(snaps, fleet...)
 	if seedsPassBetweenListings != nil {
 		seedsPassBetweenListings()
 	}
@@ -207,23 +239,43 @@ func (s *Server) seedsPass(ctx context.Context, now time.Time) {
 		return true
 	}
 
-	// Step 3: the decisions.
-	var condemned []string
-	waiting := map[[2]string]string{} // host, id -> key: deleted only if this pass abandons the seed
+	// Step 3: the decisions. A fleet snapshot's key names its account and
+	// app, so only that app's record of the host names it.
+	var condemned []seedSnapshot
+	waiting := map[[2]string]seedSnapshot{} // host, id -> snapshot: deleted only if this pass abandons the seed
 	for _, o := range snaps {
-		host, id, ok := seeds.ParseSnapshotKey(o.Key)
-		if !ok || held(host) {
+		if held(o.host) {
 			continue
 		}
 		var rec *provision.Record
-		if rs := byHost[host]; len(rs) == 1 {
+		if rs := byHost[o.host]; len(rs) == 1 && (o.acct == "" || rs[0].Account == o.acct && rs[0].App == o.app) {
 			rec = &rs[0]
 		}
-		switch snapshotDecision(rec, id, now, o.Mod) {
+		switch snapshotDecision(rec, o.id, now, o.mod) {
 		case snapshotDelete:
-			condemned = append(condemned, o.Key)
+			condemned = append(condemned, o)
 		case snapshotIfAbandoned:
-			waiting[[2]string{host, id}] = o.Key
+			waiting[[2]string{o.host, o.id}] = o
+		}
+	}
+
+	// Step 3, by record (slice 3 review P3-2): a placed or aborted fleet
+	// file seed's record names its own snapshot's exact key, so that key is
+	// deleted even when the listing above did not reach it (the app is no
+	// longer placed on that fleet, or no longer on any). Only for an app the
+	// listing did not cover, and only after a listing that did not fail, so
+	// a pass never re-deletes what it listed or guesses on a partial one.
+	if fleetListed {
+		for i := range recs {
+			rec := &recs[i]
+			if !seedOnFleet(rec) || fleetApps[rec.Account+"/"+rec.App] || held(rec.Host) ||
+				seeds.Check(rec.Host, rec.Seed.ID) != nil ||
+				(rec.Seed.State != seeds.StatePlaced && rec.Seed.State != seeds.StateAborted) {
+				continue
+			}
+			condemned = append(condemned, seedSnapshot{store: s.cfg.Releases,
+				key:  seeds.FleetSnapshotKey(rec.Account, rec.App, rec.Host, rec.Seed.ID),
+				acct: rec.Account, app: rec.App, host: rec.Host, id: rec.Seed.ID})
 		}
 	}
 
@@ -232,28 +284,30 @@ func (s *Server) seedsPass(ctx context.Context, now time.Time) {
 		if ctx.Err() != nil {
 			return
 		}
-		if !seedStale(rec.Seed, now) || held(rec.Host) {
+		if !seedStale(rec.Seed, now) || held(rec.Host) || !regionHalf && !seedOnFleet(&rec) {
 			continue
 		}
 		if s.abandonSeed(ctx, rec) {
-			if key, ok := waiting[[2]string{rec.Host, rec.Seed.ID}]; ok {
-				condemned = append(condemned, key)
+			if o, ok := waiting[[2]string{rec.Host, rec.Seed.ID}]; ok {
+				condemned = append(condemned, o)
 			}
 		}
 	}
 
 	// Step 5: the snapshot deletes.
-	sort.Strings(condemned)
-	for _, key := range condemned {
+	sort.Slice(condemned, func(i, j int) bool { return condemned[i].key < condemned[j].key })
+	for _, o := range condemned {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := s.cfg.SeedData.Delete(ctx, key); err != nil && !errors.Is(err, os.ErrNotExist) {
-			log.Printf("console: seeds pass: delete %s: %v", key, err)
-			jobFailed(ctx, fmt.Errorf("seeds pass: delete %s: %w", key, err))
+		if err := o.store.Delete(ctx, o.key); errors.Is(err, os.ErrNotExist) {
+			continue // gone already (a by-record key, or another pass)
+		} else if err != nil {
+			log.Printf("console: seeds pass: delete %s: %v", o.key, err)
+			jobFailed(ctx, fmt.Errorf("seeds pass: delete %s: %w", o.key, err))
 			continue
 		}
-		log.Printf("console: seeds pass: deleted %s", key)
+		log.Printf("console: seeds pass: deleted %s", o.key)
 	}
 
 	// Step 6: the finishes.
@@ -261,7 +315,7 @@ func (s *Server) seedsPass(ctx context.Context, now time.Time) {
 		if ctx.Err() != nil {
 			return
 		}
-		if rec.Seed == nil || rec.Seed.State != seeds.StateRolledBack || held(rec.Host) {
+		if rec.Seed == nil || rec.Seed.State != seeds.StateRolledBack || held(rec.Host) || !regionHalf && !seedOnFleet(&rec) {
 			continue
 		}
 		if err := s.finishSeed(ctx, rec.Account, rec.App, rec.Host, rec.Seed.ID); err != nil {
@@ -269,6 +323,83 @@ func (s *Server) seedsPass(ctx context.Context, now time.Time) {
 			jobFailed(ctx, fmt.Errorf("seeds pass: finish seed %s of %s: %w", rec.Seed.ID, rec.Host, err))
 		}
 	}
+}
+
+// seedSnapshot is one listed snapshot: the store it is in, its key and
+// last-modified time, and what its key names. acct and app are set only for
+// a fleet seed's, whose key names them.
+type seedSnapshot struct {
+	store     release.Store
+	key       string
+	mod       time.Time
+	acct, app string
+	host, id  string
+}
+
+// errNoFleetListing is fleetSeedSnapshots on a deployment bucket that
+// cannot list last-modified times: no fleet half this pass, and nothing to
+// report each pass (StartSeedsPass logged it once).
+var errNoFleetListing = errors.New("console: the deployment bucket cannot list last-modified times")
+
+// fleetSeedSnapshots lists every fleet file seed's snapshot in the
+// deployment bucket: for each customer fleet, each app of its owning
+// account placed on it, trashed apps included (plan R1-4: a trashed app's
+// abandoned seed still has its snapshot to go), under
+// seeds.FleetSnapshotsPrefix. A key that does not parse as that app's is
+// skipped. Any error is the whole listing's: the pass decides nothing on a
+// partial set. A deployment bucket that cannot list last-modified times
+// answers errNoFleetListing, so nothing of the fleet half is deleted. It
+// also answers the "<sqid>/<app>" of every app it listed, so the pass can
+// condemn by record only what the listing did not cover.
+func (s *Server) fleetSeedSnapshots(ctx context.Context) ([]seedSnapshot, map[string]bool, error) {
+	listed := map[string]bool{} // "<sqid>/<app>" for every app listed
+	ml, ok := s.cfg.Releases.(release.ModLister)
+	if !ok {
+		return nil, nil, errNoFleetListing
+	}
+	reg, err := openRegistry(s.cfg.Registry)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open the registry: %w", err)
+	}
+	owners, err := reg.FleetOwners()
+	if err != nil {
+		return nil, nil, fmt.Errorf("list the fleets: %w", err)
+	}
+	fleets := make([]string, 0, len(owners))
+	for f := range owners {
+		fleets = append(fleets, f)
+	}
+	sort.Strings(fleets)
+	var out []seedSnapshot
+	for _, fleet := range fleets {
+		sqid := owners[fleet]
+		acct, err := s.store.AccountBySqid(sqid)
+		if err != nil {
+			return nil, nil, fmt.Errorf("fleet %s: account %s: %w", fleet, sqid, err)
+		}
+		if acct == nil {
+			continue // an account this console does not hold: no app of it to list
+		}
+		apps, err := s.fleetPlacedAppsIn(acct, fleet, true)
+		if err != nil {
+			return nil, nil, fmt.Errorf("fleet %s: its apps: %w", fleet, err)
+		}
+		for _, app := range apps {
+			objs, err := ml.ListMod(ctx, seeds.FleetSnapshotsPrefix(sqid, app))
+			if err != nil {
+				return nil, nil, fmt.Errorf("fleet %s: %s/%s: %w", fleet, sqid, app, err)
+			}
+			listed[sqid+"/"+app] = true
+			for _, o := range objs {
+				a, ap, host, id, ok := seeds.ParseFleetSnapshotKey(o.Key)
+				if !ok || a != sqid || ap != app {
+					continue
+				}
+				out = append(out, seedSnapshot{store: s.cfg.Releases, key: o.Key, mod: o.Mod, acct: a, app: ap, host: host, id: id})
+			}
+		}
+	}
+	return out, listed, nil
 }
 
 type snapshotVerdict int

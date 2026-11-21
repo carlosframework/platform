@@ -465,6 +465,13 @@ var routeDecls = []routeDecl{
 	{Pattern: "POST /api/fleet/replicas/{account}/{app}/{host}/coordinator", Handler: (*Server).handleReplicaCoordinator},
 	{Pattern: "POST /api/fleet/replicas/{account}/{app}/{host}/release", Handler: (*Server).handleReplicaRelease},
 	{Pattern: "POST /api/fleet/replicas/{account}/{app}/{host}/deploy", Handler: (*Server).handleReplicaDeploy},
+	// The fleet seeds door (apifleetseeds.go, fleet seeded create design
+	// §3.5): a customer-fleet box reports its file seed's placement,
+	// failure and rollback, authenticated as the replica doors are. Every
+	// refusal of the caller is the same 404.
+	{Pattern: "POST /api/fleet/seeds/{account}/{app}/{host}/placed", Handler: (*Server).handleFleetSeedPlaced},
+	{Pattern: "POST /api/fleet/seeds/{account}/{app}/{host}/failed", Handler: (*Server).handleFleetSeedFailed},
+	{Pattern: "POST /api/fleet/seeds/{account}/{app}/{host}/rolledback", Handler: (*Server).handleFleetSeedRolledBack},
 	{Pattern: "POST /auth/cli/start", Handler: (*Server).handleCLIStart},
 	{Pattern: "POST /auth/cli/poll", Handler: (*Server).handleCLIPoll},
 	{Pattern: "GET /auth/cli", Handler: (*Server).handleCLIApprovePage},

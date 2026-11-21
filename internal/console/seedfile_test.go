@@ -139,6 +139,7 @@ func TestFileSeedUploadMismatchAborts(t *testing.T) {
 		mk   func(*testing.T) fromFixture
 	}{
 		{"region", newFileSeedFixture},
+		{"fleet", newFleetFileFixture},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			f := row.mk(t)
@@ -154,6 +155,7 @@ func TestFileSeedUploadMismatchAborts(t *testing.T) {
 			}
 			requireFileState(t, rec, begun.Seed.ID, seeds.StateAborted, fileSeedMismatchCopy)
 			f.requireNothingUploaded(t)
+			f.requireNoFleetSnapshot(t)
 			f.requireClean(t)
 			// The right file now is refused: the seed has gone.
 			if code, out := uploadImport(t, f, fileHost, body); code != http.StatusConflict ||
@@ -196,7 +198,8 @@ func TestFileSeedRefusesPool(t *testing.T) {
 }
 
 // fleetSeedCreate posts body for shop on a fleet-placed world and requires
-// the --from and import placement refusal, with nothing written.
+// the --from and import placement refusal, with nothing written. A file
+// seed is admitted on a fleet since slice 3 (seedfilefleet_test.go).
 func fleetSeedCreate(t *testing.T, body string) {
 	t.Helper()
 	fx, token, reg := d1World(t, "code-fs-fleet", "pi-1")
@@ -209,10 +212,6 @@ func fleetSeedCreate(t *testing.T, body string) {
 	if boxRow(t, reg, "pi-1").LabelledAt != 0 {
 		t.Fatal("a seeded create marked a box")
 	}
-}
-
-func TestFileSeedRefusesFleetUntilSlice3(t *testing.T) {
-	fleetSeedCreate(t, fileSeedBody("b.example.com", importSHA, 10))
 }
 
 func TestFromOnFleetStillRefuses(t *testing.T) {

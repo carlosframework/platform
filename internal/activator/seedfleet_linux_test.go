@@ -738,7 +738,7 @@ func TestFleetFileSeedInterruptedPlacementHoldsHostname(t *testing.T) {
 		case provision.FleetSeedPlaced:
 			return placedErr
 		case provision.FleetSeedFailed:
-			_, err := provision.SetRecordSeed(ctx, store, a, app, h, provision.SeedFail(id, code))
+			_, err := provision.SetRecordSeed(ctx, store, a, app, h, provision.SeedFail(id, code, held))
 			return err
 		}
 		return nil

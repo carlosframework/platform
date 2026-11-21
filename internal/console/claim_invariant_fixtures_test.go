@@ -747,6 +747,11 @@ var claimFixtures = map[string]claimFixture{
 	"route POST /api/fleet/replicas/{account}/{app}/{host}/coordinator": {door: claimReplicaDoor("coordinator")},
 	"route POST /api/fleet/replicas/{account}/{app}/{host}/release":     {door: claimReplicaDoor("release")},
 	"route POST /api/fleet/replicas/{account}/{app}/{host}/deploy":      {door: claimReplicaDoor("deploy")},
+	// The fleet seeds door (apifleetseeds.go): refused on a host-claim
+	// console, which admits no seed (claim_invariant_seeds_test.go).
+	"route POST /api/fleet/seeds/{account}/{app}/{host}/placed":     {refused: claimSeedsDoorRefusal("placed")},
+	"route POST /api/fleet/seeds/{account}/{app}/{host}/failed":     {refused: claimSeedsDoorRefusal("failed")},
+	"route POST /api/fleet/seeds/{account}/{app}/{host}/rolledback": {refused: claimSeedsDoorRefusal("rolledback")},
 	"route GET /accounts": claimRead("renders only the signed-in person’s account memberships"),
 	// ---- methodless routes (the handler checks r.Method itself) ----
 	"route /api/economics/backhaul":     claimRead("operator backhaul report (GET only) computed from the economics view; writes nothing"),

@@ -311,7 +311,7 @@ func TestSeedTransitionTable(t *testing.T) {
 			{seeds.KindFile, seeds.StateReady}:     seeds.StatePlaced,
 			{seeds.KindImport, seeds.StateSwapped}: seeds.StatePlaced}},
 		"publish file": {SeedPublishFile, map[cell]string{{seeds.KindFile, seeds.StateReserving}: seeds.StateReady}},
-		"fail": {func(id string) func(*Record) error { return SeedFail(id, "x") }, map[cell]string{
+		"fail": {func(id string) func(*Record) error { return SeedFail(id, "x", "") }, map[cell]string{
 			{seeds.KindFile, seeds.StateReady}:   seeds.StateAborted,
 			{seeds.KindFile, seeds.StateAborted}: seeds.StateAborted}},
 		"abort file upload": {func(id string) func(*Record) error { return SeedAbortFileUploadBecause(id, "no") },
@@ -767,22 +767,36 @@ func TestUnfinishedFilePlacedIsFinished(t *testing.T) {
 func TestSeedFailFileOnly(t *testing.T) {
 	seed := testSeed(t, seeds.KindFile, seeds.StateReady)
 	rec := Record{Seed: seed}
-	if err := SeedFail(seed.ID, "placing-failed")(&rec); err != nil || rec.Seed.State != seeds.StateAborted || rec.Seed.Reason != "placing-failed" {
+	if err := SeedFail(seed.ID, "placing-failed", "")(&rec); err != nil || rec.Seed.State != seeds.StateAborted || rec.Seed.Reason != "placing-failed" || rec.Seed.Held != "" {
 		t.Fatalf("ready: %v %+v", err, rec.Seed)
 	}
-	if err := SeedFail(seed.ID, "copy-in-storage")(&rec); err != nil || rec.Seed.State != seeds.StateAborted || rec.Seed.Reason != "copy-in-storage" {
+	// An aborted file seed keeps its state and takes the new Reason and
+	// Held (decisions D6, D12).
+	if err := SeedFail(seed.ID, "copy-in-storage", SeedHeldBoth)(&rec); err != nil || rec.Seed.State != seeds.StateAborted || rec.Seed.Reason != "copy-in-storage" || rec.Seed.Held != SeedHeldBoth {
 		t.Fatalf("aborted: %v %+v", err, rec.Seed)
+	}
+	// Held is set, or cleared, on every call.
+	if err := SeedFail(seed.ID, "copy-in-storage", SeedHeldReplica)(&rec); err != nil || rec.Seed.Held != SeedHeldReplica {
+		t.Fatalf("held replica: %v %+v", err, rec.Seed)
+	}
+	if err := SeedFail(seed.ID, "not-kept", "")(&rec); err != nil || rec.Seed.Held != "" || rec.Seed.Reason != "not-kept" {
+		t.Fatalf("held cleared: %v %+v", err, rec.Seed)
+	}
+	// A held outside the four values is refused, and changes nothing.
+	before := *rec.Seed
+	if err := SeedFail(seed.ID, "copy-in-storage", "elsewhere")(&rec); err == nil || *rec.Seed != before {
+		t.Fatalf("held elsewhere: %v %+v", err, rec.Seed)
 	}
 	for _, c := range []struct{ kind, state string }{
 		{seeds.KindImport, seeds.StateReady}, {seeds.KindImport, seeds.StateAborted},
 		{seeds.KindFile, seeds.StateReserving}, {seeds.KindFile, seeds.StatePlaced},
 	} {
 		other := testSeed(t, c.kind, c.state)
-		if err := SeedFail(other.ID, "x")(&Record{Seed: other}); !errors.Is(err, ErrSeedConflict) {
+		if err := SeedFail(other.ID, "x", "")(&Record{Seed: other}); !errors.Is(err, ErrSeedConflict) {
 			t.Errorf("%s %s: %v", c.kind, c.state, err)
 		}
 	}
-	if err := SeedFail("sd_other", "x")(&Record{Seed: testSeed(t, seeds.KindFile, seeds.StateReady)}); !errors.Is(err, ErrSeedConflict) {
+	if err := SeedFail("sd_other", "x", "")(&Record{Seed: testSeed(t, seeds.KindFile, seeds.StateReady)}); !errors.Is(err, ErrSeedConflict) {
 		t.Errorf("another id: %v", err)
 	}
 }

@@ -325,6 +325,15 @@ func (s *Server) retireDemoLocked(ctx context.Context, d DemoRow, now time.Time,
 	} else if estate {
 		return demo.ErrPolicy
 	}
+	// The fleet seed hold's purge check, as every purge entrance asks it
+	// (fleetSeedPurgeRefusal). A demo app cannot hold a fleet file seed
+	// today (a file seed's begin refuses a demo record, seedPlacementRefusal),
+	// so this never refuses; it is asked so the rule has no exception.
+	if msg, err := s.fleetSeedPurgeRefusal(ctx, d.AccountSqid, d.App); err != nil {
+		return err
+	} else if msg != "" {
+		return errors.New(msg)
+	}
 	if err = release.PurgeAppGuards(ctx, s.cfg.Releases, s.cfg.ReleasePub, d.AccountSqid, d.App, at, now); err != nil {
 		return err
 	}

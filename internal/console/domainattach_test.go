@@ -108,6 +108,14 @@ func (o *opStore) Delete(ctx context.Context, key string) error {
 	return o.Store.Delete(ctx, key)
 }
 
+// DeleteIfMatch logs a conditional delete as a delete and passes it to the
+// store below: the legacy retire binds its delete to the read it asked the
+// fleet seed hold of (hostclaimops.go).
+func (o *opStore) DeleteIfMatch(ctx context.Context, key, etag string) error {
+	o.ops = append(o.ops, "delete "+key)
+	return release.DeleteIfMatch(ctx, o.Store, key, etag)
+}
+
 // opIndex is where an op appears in the log, or -1.
 func (o *opStore) opIndex(op string) int {
 	for i, got := range o.ops {

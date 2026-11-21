@@ -1787,6 +1787,16 @@ func (s *Server) handleAPITrashApp(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	// A fleet file seed its box has not proved gone (fleetSeedTrashRefusal):
+	// refused before the marker, so nothing changes.
+	if msg, err := s.fleetSeedTrashRefusal(ctx, acct.Sqid, app); err != nil {
+		log.Printf("console: api trash %s/%s: fleet seeds: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not write the trash marker — nothing was deleted; try again")
+		return
+	} else if msg != "" {
+		jsonError(w, http.StatusConflict, msg)
+		return
+	}
 	now := time.Now()
 	if err := release.TrashApp(ctx, s.cfg.Releases, acct.Sqid, app, addr, now); err != nil {
 		log.Printf("console: api trash %s/%s: %v", acct.Sqid, app, err)

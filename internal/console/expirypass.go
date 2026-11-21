@@ -184,6 +184,16 @@ func (s *Server) expireOne(ctx context.Context, r AppRow, now time.Time, ev evid
 		s.audit(acct, r.App, expiryActor, "expire-refused", "did not move "+r.App+" to the trash: it is marked as the control plane")
 		return
 	}
+	// A fleet file seed its box has not proved gone (fleetSeedTrashRefusal):
+	// not trashed this pass; the next asks again.
+	if msg, err := s.fleetSeedTrashRefusal(ctx, r.Sqid, r.App); err != nil || msg != "" {
+		if err != nil {
+			msg = err.Error()
+			jobFailed(ctx, fmt.Errorf("expiry pass: %s/%s: fleet seeds: %w; not trashing", r.Sqid, r.App, err))
+		}
+		log.Printf("console: expiry pass: %s/%s: %s Not moving it to the trash this pass.", r.Sqid, r.App, msg)
+		return
+	}
 	if err := release.TrashApp(ctx, s.cfg.Releases, r.Sqid, r.App, expiryActor, now); err != nil {
 		log.Printf("console: expiry pass: trash %s/%s: %v", r.Sqid, r.App, err)
 		jobFailed(ctx, fmt.Errorf("expiry pass: trash %s/%s: %w", r.Sqid, r.App, err))
@@ -241,6 +251,16 @@ func (s *Server) purgeOne(ctx context.Context, r AppRow, now time.Time, ev evide
 	case estate:
 		log.Printf("console: expiry pass: %s/%s has email estate; not purging it", r.Sqid, r.App)
 		s.audit(acct, r.App, expiryActor, "purge-refused", "did not delete "+r.App+": it has email set up. Delete it from the Trash page")
+		return
+	}
+	// A fleet file seed still holding a hostname (plan R1-1): not purged
+	// until its box has proved it clean. The next pass asks again.
+	if msg, err := s.fleetSeedPurgeRefusal(ctx, r.Sqid, r.App); err != nil || msg != "" {
+		if err != nil {
+			msg = err.Error()
+			jobFailed(ctx, fmt.Errorf("expiry pass: %s/%s: fleet seeds: %w; not purging", r.Sqid, r.App, err))
+		}
+		log.Printf("console: expiry pass: %s/%s: %s Not purging it this pass.", r.Sqid, r.App, msg)
 		return
 	}
 	// The purge's own guards first, at the marker clock this decision was

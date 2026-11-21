@@ -2248,7 +2248,9 @@ func TestDispatchFollowsTheUnit(t *testing.T) {
 	l.fx.srv.cfg.Releases = bucket
 	createGate, createHook := pauseNth(t, "put", recKey(ltApp, ltOne), 1)
 	deleteGate, deleteHook := pauseNth(t, "delete-if-match", recKey(ltApp, ltOld), 1) // deleteRead's conditional delete
-	detachGate, detachHook := pauseNth(t, "delete", recKey(ltApp, ltDomain), 1)
+	// The legacy detach's delete is bound to its read (the fleet seed hold,
+	// retireLegacyInstanceRecord), so it is a conditional delete too.
+	detachGate, detachHook := pauseNth(t, "delete-if-match", recKey(ltApp, ltDomain), 1)
 	bucket.setHook(chain(createHook, deleteHook, detachHook))
 	// Three units admitted before the marker, each held inside its door.
 	answers := make(chan string, 3)

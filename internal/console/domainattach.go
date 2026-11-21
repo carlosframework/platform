@@ -472,6 +472,9 @@ func (s *Server) releaseDomainHost(ctx context.Context, acct *Account, app, host
 		// attach. A record left behind by a released claim would keep a
 		// route alive for a host anyone may now claim.
 		if err := s.retireInstanceRecord(ctx, acct.Sqid, app, host, "domain-detach", claim.RecordIncarnation, retireAny); err != nil {
+			if ref, ok := fleetSeedHoldRefusal(err); ok {
+				return ref
+			}
 			// The record's delete operation is durable and still running
 			// (or another operation holds the app): the hostname stays
 			// claimed until a later detach finds the record gone.
@@ -520,6 +523,9 @@ func (s *Server) detachRetireLocked(ctx context.Context, sqid, app, host string)
 	err := s.retireRecordWithLifetimeLocked(ctx, sqid, app, host, retireAny)
 	if err == nil {
 		return nil, nil
+	}
+	if ref, ok := fleetSeedHoldRefusal(err); ok {
+		return ref, nil
 	}
 	// Settling and pending both leave the route's removal to finish first:
 	// a later detach finds the record gone and releases the claim.

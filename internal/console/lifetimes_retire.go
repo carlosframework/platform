@@ -125,6 +125,16 @@ func (s *Server) retireRecordWithLifetimeLocked(ctx context.Context, acct, app, 
 		owned && slot.Incarnation == expect.Incarnation):
 		return nil
 	}
+	// The fleet seed hold (Task 16 review P1-1): a fleet file seed whose box
+	// has not proved it gone is never retired, whichever entrance asked.
+	// Read under both locks, before anything is persisted.
+	// Asked of the stored body, not obs.Rec: a stale or corrupt body has
+	// no Rec, and is held all the same (fleetSeedHoldRaw).
+	if obs.Present {
+		if err := fleetSeedHoldRaw(host, obs.Raw); err != nil {
+			return err
+		}
+	}
 	liveOwned := owned && slot.State == provision.SlotLive
 	switch {
 	case !obs.Present && slot == nil: // (a)

@@ -54,21 +54,9 @@ func (s *Server) seedRegionReadyForEdges(ctx context.Context, region string, one
 	if s.cfg.HostClaim {
 		return seedClaimConsoleRefusal()
 	}
-	floor, err := seeds.ReadFloor(ctx, s.cfg.Releases)
-	if err == nil && floor != nil {
-		// A floor PublishFloor would never write (a hand-edited or
-		// truncated object) is as good as unreadable: an empty min_release
-		// would match every box that could not read its own floor.
-		if ok, perr := seeds.ReleaseAtOrAbove(floor.MinRelease, floor.MinRelease); !ok || perr != nil {
-			err = fmt.Errorf("published floor has no usable min_release %q", floor.MinRelease)
-		}
-	}
-	if err != nil {
-		log.Printf("console: seeds floor: %v", err)
-		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: "could not read the seeds floor. Try again."}
-	}
-	if floor == nil {
-		return &doorRefusal{Status: http.StatusConflict, Msg: "This deployment has no seeds floor yet. An operator publishes it with carlos system seeds-floor publish."}
+	floor, ref := s.publishedSeedsFloor(ctx)
+	if ref != nil {
+		return ref
 	}
 	minProtocol := max(seeds.RequiredProtocol, floor.Min)
 	if rule != nil {
@@ -173,6 +161,28 @@ func (s *Server) seedRegionReadyForEdges(ctx context.Context, region string, one
 		return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("%s in %s run with claim control on. Seeded instances are not supported there yet.", boxList(claimed), name)}
 	}
 	return nil
+}
+
+// publishedSeedsFloor reads the published seeds floor for a seed door's
+// readiness check: the floor, or the refusal when it is absent or not
+// usable. A floor PublishFloor would never write (a hand-edited or
+// truncated object) is as good as unreadable: an empty min_release would
+// match every box that could not read its own floor.
+func (s *Server) publishedSeedsFloor(ctx context.Context) (*seeds.Floor, *doorRefusal) {
+	floor, err := seeds.ReadFloor(ctx, s.cfg.Releases)
+	if err == nil && floor != nil {
+		if ok, perr := seeds.ReleaseAtOrAbove(floor.MinRelease, floor.MinRelease); !ok || perr != nil {
+			err = fmt.Errorf("published floor has no usable min_release %q", floor.MinRelease)
+		}
+	}
+	if err != nil {
+		log.Printf("console: seeds floor: %v", err)
+		return nil, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: "could not read the seeds floor. Try again."}
+	}
+	if floor == nil {
+		return nil, &doorRefusal{Status: http.StatusConflict, Msg: "This deployment has no seeds floor yet. An operator publishes it with carlos system seeds-floor publish."}
+	}
+	return floor, nil
 }
 
 // seedClaimConsoleRefusal is the seed doors' answer on a console with claim

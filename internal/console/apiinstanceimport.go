@@ -387,8 +387,12 @@ type importUpload struct {
 	app, host, by string
 	id            string
 	kind          string // the seed's: seeds.KindImport or seeds.KindFile
-	dir, spool    string
-	release       func()
+	// store and key are where the snapshot goes (seedSnapshotTarget),
+	// decided from the record before the hand-over.
+	store      release.Store
+	key        string
+	dir, spool string
+	release    func()
 	// unit is the request's admitted unit, handed over before the
 	// goroutine starts: the job ends it after its last write
 	// (lifetimes_cutover.go).
@@ -487,8 +491,9 @@ func (s *Server) handleAPIImportUpload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]string{"state": "checking"})
 	handedOver = true
 	s.seedCopies.Add(1)
+	store, key := s.seedSnapshotTarget(rec)
 	go s.runImportUpload(&importUpload{ctx: context.WithoutCancel(ctx), acct: acct, app: app, host: host, by: principal,
-		id: seed.ID, kind: seed.Kind, dir: dir, spool: spool, release: releaseScratch, unit: detachUnit(ctx)})
+		id: seed.ID, kind: seed.Kind, store: store, key: key, dir: dir, spool: spool, release: releaseScratch, unit: detachUnit(ctx)})
 }
 
 // readImportRecord reads host's record under instanceStoreTimeout.
@@ -666,7 +671,7 @@ func (s *Server) runImportUpload(j *importUpload) {
 		return
 	}
 	uctx, ucancel := context.WithTimeout(ctx, seedUploadDeadline)
-	err = putSnapshot(uctx, s.cfg.SeedData, j.spool, seeds.SnapshotKey(host, j.id))
+	err = putSnapshot(uctx, j.store, j.spool, j.key)
 	ucancel()
 	if errors.Is(err, release.ErrCASConflict) {
 		// Another writer put this seed's snapshot first, and owns the
@@ -999,7 +1004,10 @@ func (s *Server) abortAnswered(w http.ResponseWriter, r *http.Request, sqid, app
 //   - any other uncommitted state: 409, abort the import instead (SD-N57).
 //   - a file seed reserving, aborted or rolled-back: aborted (or left
 //     aborting) and answered 202 with FS-13, or finished once rolled back
-//     (fileSeedDeleteRule); the box's rollback and the finish free it.
+//     (fileSeedDeleteRule); the box's rollback and the finish free it. On
+//     a customer fleet a ready one is aborted too, and an aborted one is
+//     refused (409 FS-33 or FS-34) until its box proves it clean (plan
+//     D9, R1-5).
 //   - committed, a --from seed, any other file seed, an unseeded record,
 //     or a record that will not decode: the ordinary delete, conditional on the etag read here
 //     (deleteRead), answered as finished.
@@ -1064,8 +1072,8 @@ func (s *Server) importDeleteRule(w http.ResponseWriter, r *http.Request, acct *
 	// A file seed not yet ready is aborted, waited for or finished, never
 	// deleted outright (seedfile.go); a ready or placed one takes the
 	// ordinary delete, as --from's does.
-	if rec != nil && fileSeedUnreadied(rec.Seed) {
-		return s.fileSeedDeleteRule(w, r, acct, app, host, rec.Seed, again)
+	if rec != nil && fileSeedUnreadied(rec) {
+		return s.fileSeedDeleteRule(w, r, acct, app, host, rec, again)
 	}
 	if rec == nil || !rec.Seed.Import() || rec.Seed.State == seeds.StateCommitted {
 		return s.deleteRead(w, r, acct, app, host, etag, again)
@@ -1128,6 +1136,10 @@ func (s *Server) importDeleteRule(w http.ResponseWriter, r *http.Request, acct *
 // refusal (settling, refused, pending) as itself, anything else main's
 // delete sentence.
 func (s *Server) deleteRefused(w http.ResponseWriter, sqid, app, host string, err error) (answered, finished bool) {
+	if ref, ok := fleetSeedHoldRefusal(err); ok {
+		jsonError(w, ref.Status, ref.Msg)
+		return true, false
+	}
 	if ref, ok := lifetimeRetireRefusal(err, msgLifetimeSettling, msgLifetimeDeletePending, http.StatusBadGateway); ok {
 		if !errors.Is(err, errLifetimeSettling) {
 			log.Printf("console: api instances delete %s/%s/%s: %v", sqid, app, host, err)

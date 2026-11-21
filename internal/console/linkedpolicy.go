@@ -302,6 +302,9 @@ var linkedPolicies = map[string]linkedPolicy{
 	"POST /api/fleet/replicas/{account}/{app}/{host}/coordinator": linkedRefuse,
 	"POST /api/fleet/replicas/{account}/{app}/{host}/release":     linkedRefuse,
 	"POST /api/fleet/replicas/{account}/{app}/{host}/deploy":      linkedRefuse,
+	"POST /api/fleet/seeds/{account}/{app}/{host}/placed":         linkedRefuse,
+	"POST /api/fleet/seeds/{account}/{app}/{host}/failed":         linkedRefuse,
+	"POST /api/fleet/seeds/{account}/{app}/{host}/rolledback":     linkedRefuse,
 }
 
 // refuseLinkedJSON answers an API door's linked refusal, if any, and

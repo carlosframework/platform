@@ -854,6 +854,7 @@ House rules applied: no em dashes; curly apostrophes; placeholders in their orde
 | FS-37 | (FS-34's location, `held` staging) moves/%s/ | new | approved (Paul, 2026-11-20) (Decision D12) |
 | FS-38 | (FS-34's location, `held` both: FS-36, then FS-37) %s and %s | new | approved (Paul, 2026-11-20) (Decision D12) |
 | FS-35 | %s can’t be deleted permanently until its fleet box has cleaned up %s. | %s can’t be purged yet: %s still hold their hostnames until their fleet box has cleaned up. | approved (Paul, 2026-11-20) (the Trash page's "Delete now", and the trash sweep's log) |
+| FS-39 | %s can’t be moved to the trash until its fleet box has cleaned up %s. Delete each with carlos instances delete, then try again. | new | approved (Paul, 2026-11-20) (slice 3 review P2-1: the trash doors' 409 and the expiry pass's log while an app holds an unfinished fleet file seed; %s is the app, then the hosts) |
 | FS-41 | kind must be file, or left out for an import | new | approved (Paul, 2026-11-20) (an import object whose kind is neither absent nor `file`; 400, as the sibling shape sentences SD-N48 and the sha256 rule; only a hand-written API call reaches it) |
 | FS-42 | began seeding %s from a file (%s, %d bytes) | new | approved (Paul, 2026-11-20) (the begin's `instance-seed` activity row: host, first 12 of the sha256, length; as the import's "began an import of …") |
 | FS-43 | uploaded the seed file for %s | new | approved (Paul, 2026-11-20) (the upload's `seed-file-uploaded` activity row; as the import's "uploaded the snapshot for %s") |

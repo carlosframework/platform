@@ -52,6 +52,22 @@ func (h *hookStore) Put(ctx context.Context, key string, body []byte, ifMatch st
 	return h.Store.Put(ctx, key, body, ifMatch)
 }
 
+// DeleteIfMatch is Delete's hooks and failures for the conditional delete
+// (the delete door's deleteRead, and the claims-off legacy retire, bound to
+// the read the fleet seed hold was asked of), passed to the store below.
+func (h *hookStore) DeleteIfMatch(ctx context.Context, key, etag string) error {
+	if h.onDelete != nil {
+		h.onDelete(key)
+	}
+	if h.fails(h.failDelete, key) {
+		return errors.New("hookStore: delete refused")
+	}
+	h.mu.Lock()
+	h.deletes = append(h.deletes, key)
+	h.mu.Unlock()
+	return release.DeleteIfMatch(ctx, h.Store, key, etag)
+}
+
 func (h *hookStore) Delete(ctx context.Context, key string) error {
 	if h.onDelete != nil {
 		h.onDelete(key)

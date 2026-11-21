@@ -14,17 +14,23 @@ import (
 // SeedSource is a record's seed (seeded-instances spec §3.2). The run series
 // declared its Kind and State; those keep their json tags.
 type SeedSource struct {
-	ClaimID string    `json:"claim_id,omitempty"`
-	ID      string    `json:"id"`             // random, minted with the seed; never reused
-	Kind    string    `json:"kind"`           // seeds.KindReplica | seeds.KindImport | seeds.KindDemoClaim
-	From    string    `json:"from,omitempty"` // replica: the source host
-	TXID    string    `json:"txid,omitempty"` // replica: the TXID actually restored
-	SHA256  string    `json:"sha256"`         // of snapshot.db
-	Bytes   int64     `json:"bytes"`
-	State   string    `json:"state"`            // seeds.State*
-	Reason  string    `json:"reason,omitempty"` // set with refused, and with aborted when the abort names why
-	By      string    `json:"by"`               // the caller
-	At      time.Time `json:"at"`
+	ClaimID string `json:"claim_id,omitempty"`
+	ID      string `json:"id"`             // random, minted with the seed; never reused
+	Kind    string `json:"kind"`           // seeds.KindReplica | seeds.KindImport | seeds.KindDemoClaim
+	From    string `json:"from,omitempty"` // replica: the source host
+	TXID    string `json:"txid,omitempty"` // replica: the TXID actually restored
+	SHA256  string `json:"sha256"`         // of snapshot.db
+	Bytes   int64  `json:"bytes"`
+	State   string `json:"state"`            // seeds.State*
+	Reason  string `json:"reason,omitempty"` // set with refused, and with aborted when the abort names why
+	// Held is where a fleet file seed's copy still is, when its box could
+	// not prove it gone (decision D12): SeedHeldReplica, SeedHeldStaging
+	// or SeedHeldBoth, set only beside the copy-in-storage reason. The
+	// console builds the location a member reads from it and the host,
+	// never from text a box sent.
+	Held string    `json:"held,omitempty"`
+	By   string    `json:"by"` // the caller
+	At   time.Time `json:"at"`
 	// Replaces is import-only. VerifyHash also gates a fresh demo claim.
 	Replaces   string `json:"replaces,omitempty"`    // the addr the swap replaces
 	VerifyHash string `json:"verify_hash,omitempty"` // sha256 of the verify token (§5.4)
@@ -188,15 +194,25 @@ func SeedAbortFileUploadBecause(id, reason string) func(*Record) error {
 
 // SeedFail is a box's terminal placement failure (design §3.6): a file seed
 // from ready to aborted, with Reason. Never an import (SeedRefuse is
-// unchanged). It also accepts an aborted file seed and sets only Reason
-// (Decision D6), so a rollback that finds a copy can say so.
-func SeedFail(id, reason string) func(*Record) error {
+// unchanged). It also accepts an aborted file seed and sets only Reason and
+// Held (Decision D6), so a rollback that finds a copy can say so. held is
+// "", "replica", "staging" or "both" (Decision D12): which of the host's
+// two storage locations still holds a copy. It is set, or cleared, on every
+// call; only copy-in-storage passes a non-empty one. Any other held is
+// refused and changes nothing.
+func SeedFail(id, reason, held string) func(*Record) error {
 	return func(rec *Record) error {
+		switch held {
+		case "", SeedHeldReplica, SeedHeldStaging, SeedHeldBoth:
+		default:
+			return fmt.Errorf("provision: seed %s: held %q is not a place", id, held)
+		}
 		if err := seedIn(rec, id, seeds.KindFile, seeds.StateReady, seeds.StateAborted); err != nil {
 			return err
 		}
 		rec.Seed.State = seeds.StateAborted
 		rec.Seed.Reason = reason
+		rec.Seed.Held = held
 		return nil
 	}
 }

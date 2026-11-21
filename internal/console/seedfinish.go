@@ -33,7 +33,9 @@ import (
 //     when no other instance names that environment (M10), read strictly:
 //     a record of the app that will not decode counts as one (Plan 8 M7).
 //     A store with another seed, or none, is never touched.
-//  2. The seed's snapshot, seeds/<host>/<id>/snapshot.db.
+//  2. The seed's snapshot, seeds/<host>/<id>/snapshot.db; for a fleet file
+//     seed, apps/<sqid>/<app>/seeds/<host>/<id>/snapshot.db in the
+//     deployment bucket (seedSnapshotTarget), which needs no data bucket.
 //  3. For a --from seed, every key under the host's replica prefix in the
 //     data bucket (M11). It is this seed's: the record is create-only and
 //     the create door's leftover-replica rail refused the host if anything
@@ -109,21 +111,27 @@ func (s *Server) finishSeedOnce(ctx context.Context, sqid, app, host, seedID str
 		}
 		ctx = withDemoClaimOperation(ctx, op.ID)
 	}
+	// A fleet file seed's snapshot is in the deployment bucket, and its
+	// replica is the fleet's own, which this console never deletes: its
+	// box proved it gone before it reported rolledback (design §3.6).
+	onFleet := seedOnFleet(rec)
+	snapshots, snapshot := s.seedSnapshotTarget(rec)
 	// Checked before anything is destroyed: without it the store would be
 	// torn down and every later finish fail with the record holding the
 	// host.
-	if s.cfg.SeedData == nil {
+	if snapshots == nil {
 		return fmt.Errorf("finish seed %s of %s: this console has no data bucket to delete its snapshot from", seedID, host)
 	}
 	if err := s.finishSeedStore(ctx, sqid, app, host, seedID, rec.Environment); err != nil {
 		return err
 	}
-	if err := s.cfg.SeedData.Delete(ctx, seeds.SnapshotKey(host, seedID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := snapshots.Delete(ctx, snapshot); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("delete the snapshot of seed %s of %s: %w", seedID, host, err)
 	}
-	// A file seed places as a --from seed does, so its rollback may leave a
-	// replica too.
-	if rec.Seed.Kind == seeds.KindReplica || rec.Seed.Kind == seeds.KindFile || rec.Seed.DemoClaim() {
+	// A region file seed places as a --from seed does, so its rollback may
+	// leave a replica too. A fleet one's replica is never this console's
+	// (deleteSeedReplica would refuse it anyway, leftoverCheckApplies).
+	if !onFleet && (rec.Seed.Kind == seeds.KindReplica || rec.Seed.Kind == seeds.KindFile || rec.Seed.DemoClaim()) {
 		var gone bool
 		if etag, gone, err = s.deleteSeedReplica(ctx, rec, etag); err != nil {
 			return err

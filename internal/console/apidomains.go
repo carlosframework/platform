@@ -1261,6 +1261,10 @@ func (s *Server) handleAPIDomainDetach(w http.ResponseWriter, r *http.Request) {
 		}
 	} else if err == nil && cur.Account == acct.Sqid && cur.App == app && cur.Route == "" {
 		if err := s.retireInstanceRecord(ctx, acct.Sqid, app, host, principal, cur.RecordIncarnation, retireAny); err != nil {
+			if ref, ok := fleetSeedHoldRefusal(err); ok {
+				jsonError(w, ref.Status, ref.Msg)
+				return
+			}
 			if accepted, ok := claimRetireAcceptedOf(err); ok {
 				s.audit(acct, app, principal, "domain-detach", "detach of hostname "+host+" accepted, operation "+accepted.operation+" (cli)")
 				s.bumpSerial(ctx)

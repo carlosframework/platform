@@ -1450,6 +1450,16 @@ func (s *Server) handleAppDelete(w http.ResponseWriter, r *http.Request) {
 		back("err", app+" is marked as production, so deleting is refused. Turn the safety delay off first (owner + passkey, on the Releases page; it takes effect after ~72h), then try again.")
 		return
 	}
+	// A fleet file seed its box has not proved gone (fleetSeedTrashRefusal):
+	// refused before the marker, so nothing changes.
+	if msg, err := s.fleetSeedTrashRefusal(ctx, acct.Sqid, app); err != nil {
+		log.Printf("console: trash %s/%s: fleet seeds: %v", acct.Sqid, app, err)
+		back("err", "Could not confirm the trash marker. Nothing was changed. Try again.")
+		return
+	} else if msg != "" {
+		back("err", msg)
+		return
+	}
 	now := time.Now()
 	if err := release.TrashApp(ctx, s.cfg.Releases, acct.Sqid, app, addr, now); err != nil {
 		log.Printf("console: trash %s/%s: %v", acct.Sqid, app, err)
