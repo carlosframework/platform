@@ -357,3 +357,31 @@ func seedSentinel(e *Edge) {
 		TTL:        time.Minute,
 	})
 }
+
+// A devbox preview's security headers (discussion 1323) reach the browser
+// through the real edge, on the page and on a HEAD of it.
+func TestStaticHeadersSecurityHeadersServed(t *testing.T) {
+	files := staticHeadersTree()
+	files[headersFile] = "/*\n" +
+		"  Content-Security-Policy: default-src 'none'; style-src 'self'; frame-ancestors https://equipo.example\n" +
+		"  X-Content-Type-Options: nosniff\n" +
+		"  Referrer-Policy: no-referrer\n" +
+		"  X-DNS-Prefetch-Control: off\n"
+	srv, _ := headersEdge(t, files)
+	for _, method := range []string{"GET", "HEAD"} {
+		resp, _ := staticDo(t, srv, method, "/", nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s / = %d, want 200", method, resp.StatusCode)
+		}
+		for name, want := range map[string]string{
+			"Content-Security-Policy": "default-src 'none'; style-src 'self'; frame-ancestors https://equipo.example",
+			"X-Content-Type-Options":  "nosniff",
+			"Referrer-Policy":         "no-referrer",
+			"X-Dns-Prefetch-Control":  "off",
+		} {
+			if got := resp.Header.Values(name); len(got) != 1 || got[0] != want {
+				t.Errorf("%s /: %s = %q, want %q", method, name, got, want)
+			}
+		}
+	}
+}

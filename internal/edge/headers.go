@@ -66,6 +66,13 @@ var headerChecks = map[string]func(value string) error{
 	"Access-Control-Expose-Headers": checkNameList,
 	"Cross-Origin-Resource-Policy":  checkResourcePolicy,
 	"Timing-Allow-Origin":           checkWildcard,
+	// The security headers a page sets for itself (discussion 1323). Each
+	// value is the same for every visitor on a path, so none changes what
+	// the shared response cache may store.
+	"Content-Security-Policy": checkContentSecurityPolicy,
+	"X-Content-Type-Options":  checkNosniff,
+	"Referrer-Policy":         checkReferrerPolicy,
+	"X-Dns-Prefetch-Control":  checkOnOff,
 }
 
 // parseHeaders parses a _headers file. It returns the rules it could use and
@@ -308,4 +315,87 @@ func checkResourcePolicy(v string) error {
 		return nil
 	}
 	return fmt.Errorf("want same-origin, same-site or cross-origin, not %q", v)
+}
+
+// checkContentSecurityPolicy: one or more policies separated by commas, each
+// a list of directives separated by semicolons. A directive is a name of
+// letters, digits and hyphens, then its sources. A trailing semicolon is
+// allowed, as browsers allow it; a policy with no directive is not. Sources
+// are not checked: the value is already visible ASCII, and a browser ignores
+// a source it does not understand.
+func checkContentSecurityPolicy(v string) error {
+	for _, policy := range strings.Split(v, ",") {
+		directives := 0
+		for _, d := range strings.Split(policy, ";") {
+			d = strings.Trim(d, " \t")
+			if d == "" {
+				continue
+			}
+			name, _, _ := strings.Cut(d, " ")
+			if !isDirectiveName(name) {
+				return fmt.Errorf("want directives separated by semicolons, such as \"default-src 'self'\"; %q is not a directive name", name)
+			}
+			directives++
+		}
+		if directives == 0 {
+			return fmt.Errorf("want directives separated by semicolons, such as \"default-src 'self'\", not %q", v)
+		}
+	}
+	return nil
+}
+
+// isDirectiveName reports whether s is a CSP directive name: letters, digits
+// and hyphens (CSP3, section 2.2.1).
+func isDirectiveName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// checkNosniff: the one value X-Content-Type-Options has.
+func checkNosniff(v string) error {
+	if !strings.EqualFold(v, "nosniff") {
+		return fmt.Errorf("want nosniff only, not %q", v)
+	}
+	return nil
+}
+
+// referrerPolicies are the policies Referrer-Policy names.
+var referrerPolicies = []string{
+	"no-referrer", "no-referrer-when-downgrade", "origin", "origin-when-cross-origin",
+	"same-origin", "strict-origin", "strict-origin-when-cross-origin", "unsafe-url",
+}
+
+// checkReferrerPolicy: a comma-separated list of policies, the last one a
+// browser knows taking effect, so older browsers can be given a fallback.
+func checkReferrerPolicy(v string) error {
+	for _, p := range strings.Split(v, ",") {
+		p = strings.Trim(p, " \t")
+		known := false
+		for _, rp := range referrerPolicies {
+			if strings.EqualFold(p, rp) {
+				known = true
+				break
+			}
+		}
+		if !known {
+			return fmt.Errorf("want a referrer policy such as no-referrer or strict-origin-when-cross-origin, not %q", p)
+		}
+	}
+	return nil
+}
+
+// checkOnOff: on or off, as X-DNS-Prefetch-Control takes.
+func checkOnOff(v string) error {
+	if !strings.EqualFold(v, "on") && !strings.EqualFold(v, "off") {
+		return fmt.Errorf("want on or off, not %q", v)
+	}
+	return nil
 }

@@ -1,6 +1,6 @@
 # Static sites: response headers by path (`_headers`)
 
-Status: draft rev 3, 2026-10-29 (rev 2: builder check, two minor points in 3.4 and 4.3; rev 3: Astra R1, findings marked **(R1-n)**; rev 4: Astra R2 READY AFTER FIXES, its three P2s marked **(R2-n)**. Review closed: no further rounds). Discussions #195 (item 2) and #450.
+Status: draft rev 3, 2026-10-29 (rev 2: builder check, two minor points in 3.4 and 4.3; rev 3: Astra R1, findings marked **(R1-n)**; rev 4: Astra R2 READY AFTER FIXES, its three P2s marked **(R2-n)**. Review closed: no further rounds; 2026-11-21: four security headers added to 3.2 for Equipo's devbox previews, discussion 1323). Discussions #195 (item 2) and #450.
 Branch `static-headers`. Review budget: at most three Astra rounds; the
 review stops at the first round with no P1 (AGENTS.md, "Stopping rules").
 
@@ -75,6 +75,8 @@ One feature answers both discussions: #195 item 2 is a `Cache-Control` rule,
   through the edge's shared response cache (section 4.4).
 - No header the platform owns (`X-Carlos-*`, `Set-Cookie`, `Content-*`,
   hop-by-hop headers, `ETag`, `Location`, `Vary`) can be set.
+  `Content-Security-Policy` is the page's own policy, not content metadata,
+  and is the one `Content-*` name allowed (3.2).
 
 ## 3. The file
 
@@ -116,6 +118,10 @@ Version 1 allows these, and refuses every other name at ship:
 | `Access-Control-Expose-Headers` | a comma-separated list of header names |
 | `Cross-Origin-Resource-Policy` | `same-origin`, `same-site` or `cross-origin` |
 | `Timing-Allow-Origin` | `*` |
+| `Content-Security-Policy` | policies separated by `,`, each directives separated by `;`; a directive name is letters, digits and `-` (added 2026-11-21, discussion 1323) |
+| `X-Content-Type-Options` | `nosniff` (added 2026-11-21) |
+| `Referrer-Policy` | a comma-separated list of the eight standard policies (added 2026-11-21) |
+| `X-DNS-Prefetch-Control` | `on` or `off` (added 2026-11-21) |
 
 `Access-Control-Allow-Origin` is `*` only because any other value is either
 one fixed origin (rarely what a CDN wants) or a list, which needs the edge to
@@ -124,7 +130,10 @@ response sharable (`assetAdmit`, `internal/edge/assetadmit.go`, already
 treats `*` as shareable and anything else as not). `Cross-Origin-Resource-Policy`
 and `Timing-Allow-Origin` are on the list because a CDN's users need them: a
 page with `Cross-Origin-Embedder-Policy: require-corp` cannot load a
-cross-origin file without CORP. Widening the list later is additive.
+cross-origin file without CORP. Widening the list later is additive. The four
+security headers were added for Equipo's devbox previews (discussion 1323):
+each value is fixed per path, the same for every visitor, so none affects
+what the shared cache may store (4.4).
 
 The refusal names the header and says it is not supported yet, so the next
 asker files a discussion rather than shipping around it.

@@ -541,6 +541,10 @@ These headers can be set:
 | `Access-Control-Expose-Headers` | a list of header names |
 | `Cross-Origin-Resource-Policy` | `same-origin`, `same-site` or `cross-origin` |
 | `Timing-Allow-Origin` | `*` |
+| `Content-Security-Policy` | a policy, such as `default-src 'self'` |
+| `X-Content-Type-Options` | `nosniff` |
+| `Referrer-Policy` | one or more policies, such as `no-referrer` |
+| `X-DNS-Prefetch-Control` | `on` or `off` |
 
 `carlos ship` and `carlos deploy` refuse a `_headers` file with a line they
 cannot use, and name the line. Any other header is refused too. A file can

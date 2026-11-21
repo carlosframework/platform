@@ -248,3 +248,65 @@ func TestPackDirRefusesABadHeadersFile(t *testing.T) {
 		t.Fatalf("PackDir with a nested _headers: %v", err)
 	}
 }
+
+// Equipo's devbox previews ship these four on every path (discussion 1323).
+func TestParseHeadersSecurityHeaders(t *testing.T) {
+	file := "/*\n" +
+		"  Content-Security-Policy: default-src 'none'; connect-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; media-src 'self'; form-action 'none'; frame-src 'none'; base-uri 'none'; object-src 'none'; frame-ancestors https://equipo.example\n" +
+		"  X-Content-Type-Options: nosniff\n" +
+		"  Referrer-Policy: no-referrer\n" +
+		"  X-DNS-Prefetch-Control: off\n"
+	hs, err := parseHeaders([]byte(file))
+	if err != nil {
+		t.Fatalf("parseHeaders: %v", err)
+	}
+	got := hs.lookup("a.example", "/index.html")
+	for name, want := range map[string]string{
+		"Content-Security-Policy": "default-src 'none'; connect-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; media-src 'self'; form-action 'none'; frame-src 'none'; base-uri 'none'; object-src 'none'; frame-ancestors https://equipo.example",
+		"X-Content-Type-Options":  "nosniff",
+		"Referrer-Policy":         "no-referrer",
+		"X-Dns-Prefetch-Control":  "off",
+	} {
+		if got.Get(name) != want {
+			t.Errorf("%s = %q, want %q", name, got.Get(name), want)
+		}
+	}
+}
+
+func TestParseHeadersSecurityHeaderValues(t *testing.T) {
+	for _, tc := range []struct {
+		name, value string
+		ok          bool
+	}{
+		{"Content-Security-Policy", "default-src 'self'", true},
+		{"Content-Security-Policy", "default-src 'self';", true},
+		{"Content-Security-Policy", "upgrade-insecure-requests; default-src https: 'nonce-abc+/='", true},
+		{"Content-Security-Policy", "default-src 'self', frame-ancestors 'none'", true},
+		{"Content-Security-Policy", "Default-Src 'self'", true},
+		{"Content-Security-Policy", ";", false},
+		{"Content-Security-Policy", "default-src 'self',", false},
+		{"Content-Security-Policy", "'self' default-src", false},
+		{"Content-Security-Policy", "default_src 'self'", false},
+		{"X-Content-Type-Options", "nosniff", true},
+		{"X-Content-Type-Options", "NoSniff", true},
+		{"X-Content-Type-Options", "sniff", false},
+		{"Referrer-Policy", "no-referrer", true},
+		{"Referrer-Policy", "no-referrer, strict-origin-when-cross-origin", true},
+		{"Referrer-Policy", "unsafe-url", true},
+		{"Referrer-Policy", "never", false},
+		{"Referrer-Policy", "no-referrer,", false},
+		{"X-DNS-Prefetch-Control", "off", true},
+		{"X-DNS-Prefetch-Control", "on", true},
+		{"X-DNS-Prefetch-Control", "no", false},
+	} {
+		t.Run(tc.name+"/"+tc.value, func(t *testing.T) {
+			_, err := parseHeaders([]byte("/a\n  " + tc.name + ": " + tc.value + "\n"))
+			if tc.ok && err != nil {
+				t.Fatalf("refused: %v", err)
+			}
+			if !tc.ok && (err == nil || strings.Contains(err.Error(), "not supported yet")) {
+				t.Fatalf("err = %v, want the value refused", err)
+			}
+		})
+	}
+}

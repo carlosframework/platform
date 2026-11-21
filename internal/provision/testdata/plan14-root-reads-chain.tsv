@@ -273,3 +273,4 @@ plan14-root-reads-ci-opentofu-tests.tsv	57ba3cadaf39de336f9a077d59a80148012e6d20
 plan14-root-reads-media-spike-fixes.tsv	194e88ad9cd7413c93b1181c0ac1e962107039ad84525e065893a8c14cdb3138
 plan14-root-reads-media-spike-values.tsv	194e88ad9cd7413c93b1181c0ac1e962107039ad84525e065893a8c14cdb3138
 plan14-root-reads-path-routes-across-boxes.tsv	f959a3626e83650aaad1880eecc3feddebdbd78474937f4c619df658eb46a1d6
+plan14-root-reads-headers-security-allowlist.tsv	f959a3626e83650aaad1880eecc3feddebdbd78474937f4c619df658eb46a1d6
