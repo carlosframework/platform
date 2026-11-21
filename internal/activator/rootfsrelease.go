@@ -270,7 +270,7 @@ func classifyRelease(err error, recordOpen bool) releaseOutcome {
 	case errors.As(err, &rerr):
 		return releaseFailed
 	case errors.Is(err, errSwapLeaseLost), errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded),
-		errors.Is(err, ErrFenced), errors.Is(err, errReleaseVanished), errors.Is(err, errReleaseNoExit):
+		fenceRefusal(err), errors.Is(err, errReleaseVanished), errors.Is(err, errReleaseNoExit):
 		return releaseCancelled
 	case errors.Is(err, errRootfsRefused), errors.Is(err, errStagedBuildNotPublished), errors.As(err, &refused):
 		return releaseRefused

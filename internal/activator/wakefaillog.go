@@ -18,6 +18,17 @@ const wakeFailureLogEvery = time.Minute
 // again or stay in the registry (Astra R1 2).
 const wakeFailureForget = 10 * wakeFailureLogEvery
 
+// wakeNotes are the journal's notes of failed and refused wakes, by host,
+// under Service.wakeFailMu: wakeFailLogged is the rate limit on failed
+// wakes (logWakeFailure); heldSeen is the last failed wake held by a
+// release attempt with no backoff (noteHeldWake, #511 F11); fenceSeen is
+// the last replica fence refusal said (noteReplicaFence).
+type wakeNotes struct {
+	wakeFailLogged map[string]*wakeFailNote
+	heldSeen       map[string]heldSeen
+	fenceSeen      map[string]heldSeen
+}
+
 // wakeFailNote is one host's last journalled failure and the failures
 // since that were not logged.
 type wakeFailNote struct {
@@ -81,13 +92,42 @@ func (a *Service) logWakeFailure(host string, err error) {
 	log.Printf("activator: %s: wake failed: %v", host, err)
 }
 
-// clearWakeFailure forgets host's failure and held notes after a wake
-// that worked, so its next failure is logged at once.
+// clearWakeFailure forgets host's failure, held and fence notes after a
+// wake that worked, so its next failure or refusal is logged at once.
 func (a *Service) clearWakeFailure(host string) {
 	a.wakeFailMu.Lock()
 	delete(a.wakeFailLogged, host)
 	delete(a.heldSeen, host)
+	delete(a.fenceSeen, host)
 	a.wakeFailMu.Unlock()
+}
+
+// noteReplicaFence journals a wake the replica record observation refused
+// (replicaFenceRefusal) once per change of its text for the host, as the
+// rootfs admission's refusals are (noteRootfsRefusal): an always-on
+// instance is tried again every resident tick while it lasts, and a
+// request storm meets it too. It is not a failed wake, so it has no
+// "wake failed" line and no member event. A note no wake has met for
+// wakeFailureForget is dropped.
+func (a *Service) noteReplicaFence(host string, err error) {
+	msg := err.Error()
+	now := a.now()
+	a.wakeFailMu.Lock()
+	for h, s := range a.fenceSeen {
+		if now.Sub(s.at) >= wakeFailureForget {
+			delete(a.fenceSeen, h)
+		}
+	}
+	if a.fenceSeen == nil {
+		a.fenceSeen = map[string]heldSeen{}
+	}
+	last, seen := a.fenceSeen[host]
+	a.fenceSeen[host] = heldSeen{note: heldNote{class: msg}, at: now}
+	a.wakeFailMu.Unlock()
+	if seen && last.note.class == msg {
+		return
+	}
+	log.Printf("activator: %s: not started, refused: %v; tried again on the next tick, said again only when it changes", host, err)
 }
 
 // attemptError is a stateless preparation's failure with the release
@@ -146,14 +186,21 @@ func heldBy(err error) (heldNote, bool) {
 // (#511 F11): an always-on start held by one attempt is retried every
 // tick with no backoff, so its journal line and member event are written
 // for the first wake of each (attempt, class) on a host and not for the
-// repeats. It returns whether the caller still reports err: false only
-// for a repeat. Any other failure forgets the host's note, as a wake that
-// worked does (clearWakeFailure), so a later hold is said again. A note
-// no wake has met for wakeFailureForget is dropped.
+// repeats. It returns whether the caller still reports err: false for a
+// repeat, and for a replica fence refusal (replicaFenceRefusal), which it
+// journals itself once per change (noteReplicaFence) and which is never a
+// member event. Any other failure forgets the host's note, as a wake that
+// worked does (clearWakeFailure), so a later hold is said again; anything
+// but a replica fence refusal forgets that note too. A note no wake has
+// met for wakeFailureForget is dropped.
 func (a *Service) noteHeldWake(host string, err error) bool {
 	n, held := heldBy(err)
+	fence := !held && replicaFenceRefusal(err)
 	now := a.now()
 	a.wakeFailMu.Lock()
+	if !fence {
+		delete(a.fenceSeen, host)
+	}
 	for h, s := range a.heldSeen {
 		if now.Sub(s.at) >= wakeFailureForget {
 			delete(a.heldSeen, h)
@@ -162,6 +209,10 @@ func (a *Service) noteHeldWake(host string, err error) bool {
 	if !held {
 		delete(a.heldSeen, host)
 		a.wakeFailMu.Unlock()
+		if fence {
+			a.noteReplicaFence(host, err)
+			return false
+		}
 		return true
 	}
 	last, seen := a.heldSeen[host]

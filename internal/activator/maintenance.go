@@ -10,6 +10,7 @@ import (
 	"github.com/carlosframework/platform/internal/controlname"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/replicas"
 )
 
 var (
@@ -19,6 +20,29 @@ var (
 	ErrStopUnproven      = errors.New("activator: stop evidence unavailable")
 	ErrFenceHeld         = errors.New("activator: another maintenance fence is held")
 )
+
+// fenceRefusal reports whether err is a fence refusal: the activator's own
+// ErrFenced, or replicas.ErrFenced, bare or wrapped. The replica record
+// observation answers replicas.ErrFenced when it cannot vouch for a
+// stateless launch (an agent's lifetime index miss, a coordinator that
+// refuses the term). Nothing of the build ran, so every classifier reads
+// it as it reads the activator's fence: never the build's failure, and an
+// always-on instance is tried again on the next resident tick, not after a
+// backoff (fleet restart wake, 2026-11-21).
+func fenceRefusal(err error) bool {
+	return errors.Is(err, ErrFenced) || errors.Is(err, replicas.ErrFenced)
+}
+
+// replicaFenceRefusal reports whether err is the replica record
+// observation's refusal (replicas.ErrFenced) and not the activator's own
+// fence: a wake it ends is journalled once per change of its text
+// (noteReplicaFence), with no member event. A wait for the instance's
+// shared secrets (errStatelessSecretsWaiting) that wraps one is not: the
+// member is told of that wait, and of its end past the bound (R21b), as
+// before (fleet restart wake, review round 1 P2-2).
+func replicaFenceRefusal(err error) bool {
+	return errors.Is(err, replicas.ErrFenced) && !errors.Is(err, ErrFenced) && !errors.Is(err, errStatelessSecretsWaiting)
+}
 
 // StopEvidence records local process and replica closure. It grants no lease,
 // cgroup, database or resume authority.

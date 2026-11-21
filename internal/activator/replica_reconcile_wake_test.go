@@ -147,7 +147,7 @@ func TestReplicaReconcileMemberWakeVerifiesGeneration(t *testing.T) {
 				selection, err := release.CanonicalRuntimeSelection(ctx, store, rt.Account, rt.App, id.Version, id.StagedPath, rt.Stateless)
 				return selection.Stateless, selection.ManifestDigest, err
 			}
-			r.a.cfg.ReplicaRecord = func(rt registry.Route) (RecordFacts, error) {
+			r.a.cfg.ReplicaRecord = func(_ context.Context, rt registry.Route) (RecordFacts, error) {
 				current, ok := index.ReplicaRecord(rt.Host)
 				if !ok {
 					return RecordFacts{}, ErrFenced

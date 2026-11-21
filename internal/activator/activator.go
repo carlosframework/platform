@@ -118,7 +118,11 @@ type Config struct {
 	// and only the row and the index say a host is HA.
 	Record func(ctx context.Context, rt registry.Route) (RecordFacts, error)
 	// ReplicaRecord supplies observations from the existing reconcile pass.
-	ReplicaRecord func(rt registry.Route) (RecordFacts, error)
+	// ctx is the wake's: the host may read the record on an index miss
+	// (replicaRecordFacts), bounded by the wake. An error refuses the
+	// launch; the exec gate's own fresh record read (Record, through
+	// statelessFinalRecord) still decides every launch it allows.
+	ReplicaRecord func(ctx context.Context, rt registry.Route) (RecordFacts, error)
 	// Self is this box's lease identity, asked at each HA wake (so an
 	// instance id that arrives late is picked up), for the keep decision.
 	// Nil: lease.CurrentSelf, the identity every lock this box writes names.
@@ -1562,13 +1566,10 @@ type Service struct {
 	rootfsGateMu      sync.Mutex
 	rootfsGateRuns    map[string]*rootfsGateRun
 	rootfsRefusedSeen map[string]string
-	// wakeFailMu guards wakeFailLogged, the journal's rate limit on failed
-	// wakes per host (logWakeFailure). A leaf lock, like rootfsGateMu.
-	// heldSeen, under the same lock, is each host's last failed wake held
-	// by a release attempt with no backoff (noteHeldWake, #511 F11).
-	wakeFailMu     sync.Mutex
-	wakeFailLogged map[string]*wakeFailNote
-	heldSeen       map[string]heldSeen
+	// wakeFailMu guards wakeNotes (wakefaillog.go), the journal's notes of
+	// failed and refused wakes per host. A leaf lock, like rootfsGateMu.
+	wakeFailMu sync.Mutex
+	wakeNotes
 	// Residency (Plan 3 Task 8, rootfs_service.go). residentLister is the
 	// DueStore read as a ResidentLister at New (nil: no residents).
 	// residents is each listed resident's backoff and reservation, by host;
@@ -2275,7 +2276,9 @@ func (a *Service) wake(e *actEntry) {
 			a.noteRootfsRefusal(e.route, err)
 		} else if !said {
 			// The same held release attempt as this host's last failed
-			// wake, with the same class: said once already (#511 F11).
+			// wake, with the same class: said once already (#511 F11). Or
+			// a replica fence refusal, journalled by noteReplicaFence and
+			// never a member event.
 		} else if msg, ok := a.wakeFailureEvent(e, err); ok && !errors.Is(err, ErrDutyDeferred) {
 			emitEvent(a.Logs, e.route, "error", msg)
 		}
@@ -6964,7 +6967,7 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 		if err := a.BeginSidecarRequest(r.Context(), rt); err != nil {
 			// A forwarded request's answer says none (haforward.go).
 			noteNoHolder(w, r, rt, err)
-			if errors.Is(err, ErrFenced) {
+			if fenceRefusal(err) {
 				maintenanceResponse(w, r)
 				return true
 			}
@@ -7096,7 +7099,7 @@ func (a *Service) serveWakeError(w http.ResponseWriter, r *http.Request, rt regi
 	var backoff *errResidentBackoff
 	var leaseRefused *errLeaseRefused
 	switch {
-	case errors.Is(err, ErrFenced):
+	case fenceRefusal(err):
 		maintenanceResponse(w, r)
 	case errors.As(err, &backoff):
 		// A resident inside its backoff (Plan 3 Task 8): the tick starts it

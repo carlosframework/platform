@@ -148,7 +148,7 @@ func TestReplicaRetryKeepsPerBoxBaseline(t *testing.T) {
 				})
 				t.Run("final launch gate", func(t *testing.T) {
 					r := newReplicaSetRig(t, "b", state)
-					facts, err := r.a.cfg.ReplicaRecord(r.rt)
+					facts, err := r.a.cfg.ReplicaRecord(context.Background(), r.rt)
 					if err != nil {
 						t.Fatal(err)
 					}

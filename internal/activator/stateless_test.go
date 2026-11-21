@@ -88,7 +88,7 @@ func TestStatelessCurrentRequiresFreshEvidence(t *testing.T) {
 	a := &Service{Routes: startupRoutes{rt.Host: rt}}
 	reads := 0
 	a.cfg.Record = func(context.Context, registry.Route) (RecordFacts, error) { reads++; return facts, nil }
-	a.cfg.ReplicaRecord = func(registry.Route) (RecordFacts, error) { return facts, nil }
+	a.cfg.ReplicaRecord = func(context.Context, registry.Route) (RecordFacts, error) { return facts, nil }
 	id := release.StagedIdentity{Version: "v1"}
 	ctx, err := a.statelessObservation(context.Background(), rt, id, "canonical")
 	if err != nil {
@@ -155,12 +155,14 @@ func wireStatelessRig(r *wakeRelRig) *replicaReleaseStore {
 	r.a.StorageDeclaration = func(context.Context, registry.Route, release.StagedIdentity) (bool, string, error) {
 		return true, "canonical", nil
 	}
-	r.a.cfg.ReplicaRecord = func(registry.Route) (RecordFacts, error) {
+	r.a.cfg.ReplicaRecord = func(context.Context, registry.Route) (RecordFacts, error) {
 		facts, err := RecordFactsOf(provision.Record{Account: r.rt.Account, App: r.rt.App, Host: r.rt.Host, CreatedAt: time.Unix(1, 0)})
 		facts.ReplicaDeploy = store.snapshot()
 		return facts, err
 	}
-	r.a.cfg.Record = func(_ context.Context, rt registry.Route) (RecordFacts, error) { return r.a.cfg.ReplicaRecord(rt) }
+	r.a.cfg.Record = func(ctx context.Context, rt registry.Route) (RecordFacts, error) {
+		return r.a.cfg.ReplicaRecord(ctx, rt)
+	}
 	return store
 }
 
@@ -756,7 +758,7 @@ func TestStatelessObservedUnknownReleaseIsHeld(t *testing.T) {
 	if err := waitErr(t, r.wake(r.a)); err != nil {
 		t.Fatal(err)
 	}
-	facts, err := r.a.cfg.ReplicaRecord(r.rt)
+	facts, err := r.a.cfg.ReplicaRecord(context.Background(), r.rt)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -73,8 +73,10 @@ func newReplicaSetRigOn(t *testing.T, label string, shared *replicaReleaseStore,
 		current := record()
 		return &current, nil
 	}}
-	r.a.cfg.ReplicaRecord = func(registry.Route) (RecordFacts, error) { return RecordFactsOf(record()) }
-	r.a.cfg.Record = func(_ context.Context, rt registry.Route) (RecordFacts, error) { return r.a.cfg.ReplicaRecord(rt) }
+	r.a.cfg.ReplicaRecord = func(context.Context, registry.Route) (RecordFacts, error) { return RecordFactsOf(record()) }
+	r.a.cfg.Record = func(ctx context.Context, rt registry.Route) (RecordFacts, error) {
+		return r.a.cfg.ReplicaRecord(ctx, rt)
+	}
 	if d := state(inc); d != nil {
 		store.d = d
 		r.a.SetReplicaDeploy(r.rt.Host, *d, label)

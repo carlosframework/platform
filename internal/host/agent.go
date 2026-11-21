@@ -512,7 +512,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// lifetime index miss, and the box identity the keep decision
 		// compares, set before the backend copies cfg.
 		cfg.Record = haRecordFacts(openDeployStore, boxJudge)
-		cfg.ReplicaRecord = replicaRecordFacts(boxLifetimes)
+		cfg.ReplicaRecord = replicaRecordFacts(boxLifetimes, cfg.Record)
 		cfg.Self = lease.CurrentSelf
 		// Exec children and carlos-app@ unit tenants share one state machine;
 		// the split backend dispatches per route on Backing. Note the arming
@@ -4354,13 +4354,13 @@ func haRecordFacts(open func(context.Context) (release.Store, error), judge *pro
 	}
 }
 
-func replicaRecordFacts(index *provision.LifetimeIndex) func(registry.Route) (activator.RecordFacts, error) {
-	return func(rt registry.Route) (activator.RecordFacts, error) {
-		rec, ok := index.ReplicaRecord(rt.Host)
-		if !ok || rec.Account != release.RouteAccount(rt) || rec.App != rt.App {
-			return activator.RecordFacts{}, replicas.ErrFenced
-		}
-		return activator.RecordFactsOf(rec)
+// replicaRecordFacts is activator.Config.ReplicaRecord on this box: the
+// box's lifetime index, and live (Record) on an index miss, paced per host
+// while it finds nothing (replicaRecordObservation, replicarecord.go).
+func replicaRecordFacts(index *provision.LifetimeIndex, live func(context.Context, registry.Route) (activator.RecordFacts, error)) func(context.Context, registry.Route) (activator.RecordFacts, error) {
+	memo := &replicaMissMemo{}
+	return func(ctx context.Context, rt registry.Route) (activator.RecordFacts, error) {
+		return replicaRecordObservation(ctx, index, live, memo, rt)
 	}
 }
 

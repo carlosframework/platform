@@ -321,7 +321,7 @@ func (a *Service) statelessObservation(ctx context.Context, rt registry.Route, i
 	if a.cfg.ReplicaRecord == nil {
 		return ctx, ErrFenced
 	}
-	facts, err := a.cfg.ReplicaRecord(rt)
+	facts, err := a.cfg.ReplicaRecord(ctx, rt)
 	if err != nil {
 		return ctx, err
 	}

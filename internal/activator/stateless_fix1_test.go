@@ -295,7 +295,7 @@ func TestStatelessFinalRecordRunsAfterPendingWrite(t *testing.T) {
 				t.Fatal(err)
 			}
 			a := &Service{Routes: startupRoutes{rt.Host: rt}}
-			a.cfg.ReplicaRecord = func(registry.Route) (RecordFacts, error) { return facts, nil }
+			a.cfg.ReplicaRecord = func(context.Context, registry.Route) (RecordFacts, error) { return facts, nil }
 			wrote, reads := false, 0
 			a.cfg.Record = func(context.Context, registry.Route) (RecordFacts, error) {
 				reads++

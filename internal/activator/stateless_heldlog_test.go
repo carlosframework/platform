@@ -1,6 +1,7 @@
 package activator
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -36,7 +37,7 @@ func TestReplicaHeldAttemptLogsOncePerChange(t *testing.T) {
 	r.setPlan(WakePlan{Boot: r.next, Mode: ModeOverlap, FirstWake: true, Token: 1})
 	r.a.residentLister = residentRows{r.routes}
 	r.a.residentJitter = func() float64 { return 0 }
-	facts, err := r.a.cfg.ReplicaRecord(r.rt)
+	facts, err := r.a.cfg.ReplicaRecord(context.Background(), r.rt)
 	if err != nil {
 		t.Fatal(err)
 	}

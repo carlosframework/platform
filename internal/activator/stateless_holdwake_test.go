@@ -32,7 +32,7 @@ func TestStatelessHoldWakeRebasesPreparation(t *testing.T) {
 		t.Helper()
 		a := &Service{Routes: startupRoutes{began.Host: began}}
 		t.Cleanup(func() { waitBackground(t, a) })
-		a.cfg.ReplicaRecord = func(registry.Route) (RecordFacts, error) { return facts, nil }
+		a.cfg.ReplicaRecord = func(context.Context, registry.Route) (RecordFacts, error) { return facts, nil }
 		observed, err := a.statelessObservation(context.Background(), began, id, "canonical")
 		if err != nil {
 			t.Fatal(err)

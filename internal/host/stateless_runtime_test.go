@@ -94,31 +94,32 @@ func TestStatelessStorageDeclarationRetriesOpeningStore(t *testing.T) {
 
 func TestStatelessPreparationUsesReconcileObservation(t *testing.T) {
 	index := &provision.LifetimeIndex{}
-	read := replicaRecordFacts(index)
+	read := replicaRecordFacts(index, nil)
+	ctx := context.Background()
 	rt := registry.Route{Account: "bab", App: "shop", Host: "shop.example.com"}
-	if _, err := read(rt); err == nil {
+	if _, err := read(ctx, rt); err == nil {
 		t.Fatal("missing reconcile observation accepted")
 	}
 	rec := provision.Record{Account: rt.Account, App: rt.App, Host: rt.Host, CreatedAt: time.Unix(1, 0), ReplicaDeploy: &replicas.Deploy{ID: "deploy", Phase: "released", Swap: replicas.Swap{Order: []string{"a"}}}}
 	index.Merge(map[string]provision.Record{rt.Host: rec})
 	rec.ReplicaDeploy.Phase = "failed"
 	rec.ReplicaDeploy.Swap.Order[0] = "changed"
-	first, err := read(rt)
+	first, err := read(ctx, rt)
 	if err != nil || first.ReplicaDeploy.Phase != "released" || first.ReplicaDeploy.Swap.Order[0] != "a" {
 		t.Fatalf("observation=%+v err=%v", first, err)
 	}
 	first.ReplicaDeploy.Phase = "unknown"
-	second, err := read(rt)
+	second, err := read(ctx, rt)
 	if err != nil || second.ReplicaDeploy.Phase != "released" {
 		t.Fatalf("caller changed shared observation: %+v %v", second, err)
 	}
 	wrong := rt
 	wrong.App = "other"
-	if _, err := read(wrong); err == nil {
+	if _, err := read(ctx, wrong); err == nil {
 		t.Fatal("wrong app accepted")
 	}
 	index.Replace(nil)
-	if _, err := read(rt); err == nil {
+	if _, err := read(ctx, rt); err == nil {
 		t.Fatal("removed observation retained")
 	}
 }

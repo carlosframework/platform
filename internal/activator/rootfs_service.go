@@ -464,7 +464,8 @@ func retryAfterSeconds(d time.Duration) int {
 
 // residentFailure reports whether a resident's failed wake counts toward its
 // backoff. Never for an ownership end or a refusal (INV-4): a fence
-// (ErrFenced), the agent shutting down, a cancelled wake, anything verdictOf
+// (ErrFenced, or the replica record observation's replicas.ErrFenced:
+// fenceRefusal), the agent shutting down, a cancelled wake, anything verdictOf
 // reads as gateNoOwnership or superseded (every rootfs refusal, a lost
 // lease), another generation operation in flight (errSwapBusy), or a host
 // latched by an unproven earlier wake (errWakeUnproven, which holds the host
@@ -489,7 +490,7 @@ func residentFailure(err error) bool {
 		return false
 	case isReleaseResult(err):
 		return classifyRelease(err, false) == releaseFailed
-	case errors.Is(err, ErrFenced), errors.Is(err, errShuttingDown), errors.Is(err, context.Canceled),
+	case fenceRefusal(err), errors.Is(err, errShuttingDown), errors.Is(err, context.Canceled),
 		errors.Is(err, errSwapBusy), errors.Is(err, errWakeUnproven), errors.Is(err, errBuildNotInstalled):
 		return false
 	}

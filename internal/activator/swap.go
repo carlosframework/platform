@@ -167,7 +167,7 @@ func classifyStep(lifecycle context.Context, err error) stepOutcome {
 	case err == nil:
 		return stepOK
 	case lifecycle != nil && lifecycle.Err() != nil,
-		errors.Is(err, context.Canceled), errors.Is(err, errSwapStopped), errors.Is(err, ErrFenced):
+		errors.Is(err, context.Canceled), errors.Is(err, errSwapStopped), fenceRefusal(err):
 		return stepCancelled
 	case verdictOf(err) != gateProceed:
 		// The attempt gate's own refusal, wherever it surfaced: at Step 3a,
@@ -268,6 +268,11 @@ const (
 // so it is never the build's failure, and a resident's backoff does not
 // grow.
 //
+// A fence is NoOwnership whichever fence it is (fenceRefusal): the
+// activator's own ErrFenced, or the replica record observation's
+// replicas.ErrFenced (a stateless launch its record could not vouch for),
+// bare or wrapped. Nothing of the build ran under either.
+//
 // errSwapStopped (the barrier's cancel, from memberCurrentLocked) is
 // NoOwnership too: the entry is stopping, so nothing may spawn for it.
 // classifyStep reads it as stepCancelled before it asks this.
@@ -278,7 +283,7 @@ func verdictOf(err error) gateVerdict {
 	case errors.Is(err, errSwapSuperseded):
 		return gateSuperseded
 	case errors.Is(err, errSwapNotAwake), errors.Is(err, errSwapLeaseLost), errors.Is(err, errSwapFenced),
-		errors.Is(err, errSwapShutdown), errors.Is(err, errSwapStopped), errors.Is(err, ErrFenced),
+		errors.Is(err, errSwapShutdown), errors.Is(err, errSwapStopped), fenceRefusal(err),
 		errors.Is(err, hostguard.ErrStampMismatch), errors.Is(err, hostguard.ErrFenced),
 		errors.Is(err, hostguard.ErrInactive), errors.Is(err, hostguard.ErrRetiredStamp),
 		errors.Is(err, hostguard.ErrOldStamp), errors.Is(err, hostguard.ErrClaimIncarnation),

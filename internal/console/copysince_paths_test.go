@@ -530,7 +530,7 @@ var copyInventory = map[string]map[string]int{
 		"internal/console.decideMoveRecovery":                       1,
 		"internal/console.targetFenceStep":                          1,
 		"internal/host.observedMove":                                1,
-		"internal/host.replicaRecordFacts":                          1,
+		"internal/host.replicaRecordObservation":                    1,
 		"internal/provision.Reconcile":                              2,
 		"internal/provision.SeedPublishDemoClaim":                   1,
 		"internal/provision.importRow":                              1,

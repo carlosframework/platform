@@ -120,7 +120,7 @@ func statefulToStatelessSwitch(t *testing.T, fail bool) {
 		index.Replace(map[string]provision.Record{rec.Host: *cur})
 	}
 	reconcile()
-	cfg := activator.Config{Bucket: "test", Idle: time.Hour, Record: facts, ReplicaRecord: replicaRecordFacts(index)}
+	cfg := activator.Config{Bucket: "test", Idle: time.Hour, Record: facts, ReplicaRecord: replicaRecordFacts(index, facts)}
 	eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, Cfg: cfg, DataDir: dir, OptDir: opt, RunDirOverride: filepath.Join(dir, "run"), Control: &rootfsWireControl{}, NestedOK: func() error { return nil }, RootfsOK: func(context.Context) error { return nil }, RootfsPlacement: func(context.Context, registry.Route) error { return nil }}
 	be := switchBackend{&failedReleaseBackend{plannedBackend: &plannedBackend{socket: healthySocket(t)}, failedReleaseGates: failedReleaseGates{eb}}}
 	rt := registry.Route{Host: rec.Host, Account: rec.Account, App: rec.App, Kind: "instance", Status: "ready", Channel: rec.Channel, Runtime: rec.Runtime, CreatedAt: rec.CreatedAt.Unix(), Version: "A", DBPath: provision.NestedDBPath(dir, rec.Host), Socket: filepath.Join(eb.RunDirOverride, "instances", provision.InstanceID(rec.Host), "app.sock")}
