@@ -100,7 +100,7 @@ func (e *Edge) serveReplicaConsole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var console http.Handler
-	for host, up := range *e.upstreams.Load() {
+	for host, up := range e.table().hosts {
 		rt := up.route
 		if host != rt.Host || up.alias || up.regional != 0 || up.viaTunnel || rt.Account != "" || rt.App != "console" || rt.Unit != "console.service" || rt.ActivatorOwned() {
 			continue

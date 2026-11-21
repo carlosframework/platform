@@ -1853,7 +1853,7 @@ db-no-context	internal/registry	(*Registry).DemoMoved	(*sql.DB).QueryRow	1
 db-no-context	internal/registry	(*Registry).DueInstances	(*sql.DB).Query	1
 db-no-context	internal/registry	(*Registry).EarliestTimers	(*sql.DB).Query	1
 db-no-context	internal/registry	(*Registry).Fingerprint	(*sql.DB).Exec	1
-db-no-context	internal/registry	(*Registry).Fingerprint	(*sql.DB).Query	9
+db-no-context	internal/registry	(*Registry).Fingerprint	(*sql.DB).Query	8
 db-no-context	internal/registry	(*Registry).Fingerprint	(*sql.DB).QueryRow	1
 db-no-context	internal/registry	(*Registry).FireTimerNow	(*sql.DB).Exec	1
 db-no-context	internal/registry	(*Registry).FireTimerNowRegistration	(*sql.DB).Exec	1
@@ -2186,8 +2186,7 @@ func-lines	internal/console	(*Store).migrate	-	335
 func-lines	internal/console	TestDemoProtectionsSourceToLimitAndTakedown	-	412
 func-lines	internal/console	TestDemoSourceToLiveAndUpdate	-	383
 func-lines	internal/console	TestHAP2ProductionDoors	-	304
-func-lines	internal/domains	ReconcileAliasesReport	-	364
-func-lines	internal/edge	(*Edge).ServeHTTP	-	421
+func-lines	internal/edge	(*Edge).ServeHTTP	-	384
 func-lines	internal/edge	TestDemoAPIAliasBoundary	-	360
 func-lines	internal/edge	TestRegionalNameNeverLeavesItsRegion	-	330
 func-lines	internal/edge	TestTunnelWebSocketEndToEnd	-	327
@@ -2214,7 +2213,7 @@ func-lines	internal/hostbox	ColdHandover.Run	-	310
 func-lines	internal/objstore	TestDeliveredContractMinio	-	325
 func-lines	internal/provision	Reconcile	-	811
 func-lines	internal/provision	rootReadArchivedChain	-	400
-func-lines	internal/registry	(*Registry).dispatchRemote	-	361
+func-lines	internal/registry	(*Registry).dispatchRemote	-	357
 func-lines	internal/registry	(*Registry).haJournal	-	358
 func-lines	internal/release	PassFilter	-	399
 func-lines	internal/release	adoptHost	-	494
@@ -2227,4 +2226,4 @@ file-lines	internal/console	server.go	-	4219	# raised: platform accounts pre-fli
 file-lines	internal/host	agent.go	-	3214
 file-lines	internal/provision	reconcile_test.go	-	3094
 file-lines	internal/registry	registry_test.go	-	3261
-release-importers	internal/release	-	-	65
+release-importers	internal/release	-	-	66	# raised: scripts/pathmapcheck reads claims and edges files from the store (#186 pre-roll check)

@@ -74,7 +74,7 @@ func demoTrafficFixture(t *testing.T, handler http.Handler) (*Edge, registry.Rou
 	e.gzipOn = false
 
 	m := map[string]upstream{host: {route: rt, proxy: handler}}
-	e.upstreams.Store(&m)
+	e.storeHosts(m)
 	c := &demoTestCounter{caps: demo.TrafficCaps{Requests: 2000, BodyBytes: 200000000}}
 	e.SetDemoTraffic(c, func(registry.Route, time.Time) bool { return true })
 	return e, rt, c
@@ -588,7 +588,7 @@ func TestDemoTrafficCancelOnlyRevokedLifetime(t *testing.T) {
 	other.Socket = provision.NestedSocket(other.Host)
 	routes := e.current()
 	routes[other.Host] = upstream{route: other, proxy: routes[rt.Host].proxy}
-	e.upstreams.Store(&routes)
+	e.storeHosts(routes)
 	var done sync.WaitGroup
 	run := func(host string) context.Context {
 		done.Add(1)

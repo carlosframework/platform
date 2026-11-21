@@ -119,6 +119,7 @@ var unresolvedRouteSQL = map[string]unresolvedSQL{
 	"forward.go:PutForward":                  {true, "putForwardSQL, the forward row's own writer (an exception), built once from ForwardForbidden"},
 	"homelink.go:migrateHomeLink":            {false, "ALTER TABLE home_link ADD COLUMN unlink_pending|rotate_pending: a schema migration of the home_link table, writes no row"},
 	"links.go:activeLinkMap":                 {false, "SELECT link_id, token_hash|account FROM link_channels WHERE status = 'active', from LinkChannelAuth and LinkOwners: a read of link_channels"},
+	"pathsgen.go:ApplyPaths":                 {false, "INSERT INTO route_paths ... ON CONFLICT(host, prefix) DO UPDATE and DELETE FROM route_paths WHERE (host, prefix) IN (VALUES ...), each with groupPlaceholders rows per chunk in one transaction: writes route_paths only, never routes"},
 }
 
 // sqlMethods are the database calls whose argument at the index is SQL.

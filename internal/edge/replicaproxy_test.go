@@ -201,7 +201,7 @@ func replicaUpgradeAdmission(h *TunnelHub, rt registry.Route) upgradeAdmission {
 	ten := tenancy{Arm: ArmForward, Account: rt.Account, App: rt.App, Fleet: "pi"}
 	e := &Edge{}
 	ups := map[string]upstream{rt.Host: {route: rt, tenancy: ten}}
-	e.upstreams.Store(&ups)
+	e.storeHosts(ups)
 	h.edge = e
 	return upgradeAdmission{Host: rt.Host, Path: "/socket", Tenancy: ten}
 }
@@ -315,7 +315,7 @@ func TestReplicaClientResponseMeteredOnce(t *testing.T) {
 	e := edgeWithBackend(t, http.NotFoundHandler())
 	// Fixture-only installation; Reload and FleetArmVerdict belong to Task 3.
 	ups := map[string]upstream{rt.Host: {route: rt, proxy: replicaProxy(rt.Host, "pi", p, h), viaTunnel: true}}
-	e.upstreams.Store(&ups)
+	e.storeHosts(ups)
 	meter := NewUsageMeter()
 	e.EnableUsage(meter)
 	records := &memRecorder{}

@@ -85,8 +85,10 @@ func tunnelLoginScene(t *testing.T, frontGate bool) (srv *httptest.Server, front
 	reg := openReg(t)
 	for _, rt := range []registry.Route{
 		{Host: tlFront, Kind: "instance", Status: "ready", Tunnel: "t1", Account: fwdOwner, App: "front"},
-		{Host: tlTarget, Kind: "service", Status: "ready", Addr: target.Listener.Addr().String(), Gate: targetHash},
-		{Host: tlDocs, Kind: "service", Status: "ready", Addr: docs.Listener.Addr().String()},
+		// The targets are the front's account's: a prefix never selects a
+		// route in another account (pathMatch's same-box guard).
+		{Host: tlTarget, Kind: "service", Status: "ready", Addr: target.Listener.Addr().String(), Gate: targetHash, Account: fwdOwner, App: "target"},
+		{Host: tlDocs, Kind: "service", Status: "ready", Addr: docs.Listener.Addr().String(), Account: fwdOwner, App: "docs"},
 	} {
 		if err := reg.Upsert(rt); err != nil {
 			t.Fatal(err)

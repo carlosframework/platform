@@ -156,7 +156,7 @@ func (e *Edge) serveDemoAPIAlias(w http.ResponseWriter, r *http.Request, host st
 	r.URL.Host = console
 	// Load exactly once: endpoint, identity, version and admission settings
 	// must all describe the same reload snapshot. Never use a wildcard/path.
-	up, local := (*e.upstreams.Load())[console]
+	up, local := e.table().hosts[console]
 	if local {
 		if !demoAPIConsoleEligible(console, up) || up.demoAPIProxy == nil {
 			demoAPIUnavailable(dw)

@@ -100,6 +100,8 @@ type remoteRequest struct {
 	RDs               []RegionalDomain
 	Names             map[string]string // SetAccountNamespaces
 	P                 RoutePath
+	PathUpserts       []RoutePath // ApplyPaths
+	PathDeletes       [][2]string // ApplyPaths
 	Prefix            string
 	Path              string
 	Rows              []Timer
@@ -161,6 +163,8 @@ type remoteResponse struct {
 	Wildcards  []WildcardDomain
 	Regional   []RegionalDomain
 	Paths      []RoutePath
+	PathGens   [2]PathsGen // ApplyPaths: the generation before and after
+	PathGen    PathsGen    // PathsGeneration
 	Timers     []Timer
 	Number     int
 	Times      map[string]int64
@@ -488,12 +492,8 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 		out.StringMap, err = r.ListAccountNamespaces()
 	case "SetAccountNamespaces":
 		err = r.SetAccountNamespaces(q.Names)
-	case "ListPaths":
-		out.Paths, err = r.ListPaths()
-	case "UpsertPath":
-		err = r.UpsertPath(q.P)
-	case "DeletePath":
-		err = r.DeletePath(q.Host, q.Prefix)
+	case "ListPaths", "UpsertPath", "DeletePath", "ApplyPaths", "PathsGeneration":
+		err = r.dispatchRemotePaths(q, &out)
 	case "Fingerprint":
 		out.Text, err = r.Fingerprint()
 	case "SnapshotFingerprint":

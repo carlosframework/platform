@@ -214,7 +214,10 @@ type assetInputs struct {
 	byHost map[string]registry.Route
 	// aliasOf maps each exact alias name (never "*.") to its primary.
 	aliasOf map[string]string
-	// pathHosts holds every hostname with a route_paths row.
+	// pathHosts holds every hostname with a route_paths row. Since path
+	// routes across boxes (#186) every box holds the rows of every
+	// path-routed host, served here or not, so the refusal below is the same
+	// answer on every box.
 	pathHosts map[string]bool
 	// owners is servedOwners over the served rows.
 	owners map[string]*hostOwner

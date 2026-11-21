@@ -463,11 +463,16 @@ func printDomainClaims(recs []apiDomainRecord) {
 // path segments its traffic is split by, and the route each is served by.
 //
 // This is desired state, and the distinction from `carlos routes` is the whole
-// reason the verb exists. `carlos routes` prints the route_paths rows a box
-// derived, and the reconcile pass silently drops any entry whose target is not
-// a route of the same account on that box. So a prefix that appears HERE and
-// not there is a flip the platform published and the deployment refused —
-// which is the state an operator debugs, and which no other surface shows. The
+// reason the verb exists. `carlos routes` prints the route_paths rows the
+// console's box derived. Since path routes across boxes (#186, spec
+// 2026-11-19 §5.1) every box derives a row for every prefix of every
+// path-routed host, whether or not it serves the host or the target, except
+// that the reconcile pass drops an entry whose target IS a route on that box
+// but is not ready or belongs to another account. So a prefix that appears
+// HERE and not there is a flip the platform published and the box refused —
+// which is the state an operator debugs, and which no other surface shows. A
+// row whose target lives on another box is not proof that it serves: the
+// edge checks the target's published eligibility on each request (§5.3). The
 // footer says so rather than leaving the reader to know it.
 //
 // READ-ONLY, and there is deliberately no sibling that writes: the platform
@@ -512,7 +517,7 @@ func runDomainsPaths(args []string) {
 		fmt.Fprintf(w, "/%s\t%s\n", p, paths[p])
 	}
 	w.Flush()
-	mutedf(stdout, "(published desired state; \"carlos routes --app %s\" shows which of these a box is actually serving)", app2)
+	mutedf(stdout, "(published desired state; \"carlos routes --app %s\" shows which of these a box accepted)", app2)
 }
 
 // runDomainsPlacements prints one hostname's placements (#447): per region,

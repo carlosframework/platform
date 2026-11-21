@@ -202,10 +202,13 @@ func (s *Server) handleAPIRoutes(w http.ResponseWriter, r *http.Request) {
 	} else {
 		for _, p := range all {
 			// The host filter is what keeps this from listing a prefix whose
-			// hostname is not in the answer above: the reconcile pass only
-			// derives a row when the claim's host is a local route of the
-			// same app and account, so in practice every row passes — but a
-			// listing must not depend on another package's invariant.
+			// hostname is not in the answer above: the reconcile pass derives
+			// every path-routed host's rows on every box (path routes across
+			// boxes, spec §5.1), including hosts this console's box does not
+			// serve, so a row's host need not be a route here. Those rows
+			// carry the caller's own stamps, so the tenancy compare
+			// passes them and only this filter keeps them out
+			// (TestRoutesListingOmitsOrphanPathRows).
 			// release.RouteAccount, matching the routes filter above rather
 			// than comparing the column raw. The warning there applies here
 			// word for word: a second, private notion of "whose row is this"

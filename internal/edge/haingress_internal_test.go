@@ -326,7 +326,7 @@ func TestPoolGateCannotFallBackLocal(t *testing.T) {
 				up.platformAlias = true
 			}
 			w := httptest.NewRecorder()
-			handled := x.a.edge.routeHAIngress(w, httptest.NewRequest(http.MethodGet, "https://"+fwHost+"/", nil), fwHost, up, true)
+			handled := x.a.edge.routeHAIngress(w, httptest.NewRequest(http.MethodGet, "https://"+fwHost+"/", nil), fwHost, fwHost, up, true)
 			if handled != (kind == "managed") {
 				t.Fatalf("handled=%v status=%d", handled, w.Code)
 			}
@@ -358,7 +358,7 @@ func TestHAIngressZeroProjectionPreservesUnmanagedUpstream(t *testing.T) {
 				up.platformAlias = true
 			}
 			w := httptest.NewRecorder()
-			handled := x.a.edge.routeHAIngress(w, httptest.NewRequest(http.MethodGet, "https://"+fwHost+"/", nil), fwHost, up, true)
+			handled := x.a.edge.routeHAIngress(w, httptest.NewRequest(http.MethodGet, "https://"+fwHost+"/", nil), fwHost, fwHost, up, true)
 			if handled != (kind == "managed") {
 				t.Fatalf("handled=%v status=%d", handled, w.Code)
 			}

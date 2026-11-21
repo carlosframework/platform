@@ -86,7 +86,7 @@ type nameAges struct {
 	now func() time.Time
 
 	mu    sync.Mutex
-	own   *map[string]upstream
+	own   *routeTable
 	homes *homeSnapshot
 	first map[string]time.Time
 }
@@ -120,7 +120,7 @@ func (a *nameAges) wait(e *Edge, host string) time.Duration {
 // rebuild re-reads both name sets when either has changed. Called with a.mu
 // held.
 func (a *nameAges) rebuild(e *Edge, baseline bool) {
-	own := e.upstreams.Load()
+	own := e.table()
 	var snap *homeSnapshot
 	if hm := e.homes.Load(); hm != nil {
 		snap = hm.snapshot()
@@ -149,7 +149,7 @@ func (a *nameAges) rebuild(e *Edge, baseline bool) {
 		}
 	}
 	if own != nil {
-		for h := range *own {
+		for h := range own.hosts {
 			note(h, baseline)
 		}
 	}

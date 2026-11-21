@@ -8,6 +8,10 @@
     "role": "home",
     "platform": true,
     "account": "abc",
-    "app": "shop"
+    "app": "shop",
+    "route_account": "abc",
+    "route_app": "shop",
+    "path_front": true,
+    "path_target": true
   }
 }

@@ -242,6 +242,15 @@ type edgesHostView struct {
 	// (#724). Absent reads as pointing: edgesfile.DNSPointing is its only
 	// reader, and holds the compatibility rule.
 	DNSPointing *bool `json:"dns_pointing,omitempty"`
+	// RouteAccount, RouteApp, PathFront and PathTarget are the publisher's
+	// exact route row's own owner and path marks (#186, spec §5.1), on a
+	// real route row only. Absent reads as empty and false: an older
+	// publisher's routes are never path targets. Read only through
+	// exactPathRoute.
+	RouteAccount string `json:"route_account,omitempty"`
+	RouteApp     string `json:"route_app,omitempty"`
+	PathFront    bool   `json:"path_front,omitempty"`
+	PathTarget   bool   `json:"path_target,omitempty"`
 }
 
 // edgesAssetsView is the wire shape of the assets block: path prefixes, the
@@ -288,6 +297,11 @@ type homeEntry struct {
 	// merged across entries; it points into the parsed file and is never
 	// written after the fold.
 	assets *edgesAssetsView
+	// routeAccount, routeApp, pathFront and pathTarget are the dial
+	// winner's route owner and path marks (edgesHostView), travelling with
+	// it like account and app, never merged across entries.
+	routeAccount, routeApp string
+	pathFront, pathTarget  bool
 }
 
 // homeSnapshot is one poll's result, swapped in whole and immutable once
@@ -344,6 +358,11 @@ type homeMap struct {
 	// because their filters are opposites: hostsWake ignores exactly the
 	// unclassed rows a custom domain arrives as.
 	servedWake func()
+	// upgradeWake re-checks the edge's open upgrades (Edge.sweepUpgrades,
+	// set by newHomeMap before the first refresh and never after): run when
+	// a refresh changed an input of their ownership re-check (the
+	// snapshot's, or the mesh keys; upgradetriggers.go).
+	upgradeWake func()
 	// partialPolls counts polls that could not read (or parse) every object,
 	// for the first-and-every-tenth log cadence.
 	partialPolls int
@@ -438,6 +457,7 @@ func (e *Edge) newHomeMap() *homeMap {
 	m.departureTick = e.departureTick
 	m.peerDrained = e.runPeerDrained
 	m.peerUndrained = e.runPeerUndrained
+	m.upgradeWake = e.sweepUpgrades
 	return m
 }
 
@@ -459,6 +479,9 @@ func (e *Edge) ArmHomeMap() (run func(stop <-chan struct{})) {
 	}
 	cancel()
 	e.homes.Store(hm)
+	// The installed map is an input of every open upgrade's re-check
+	// (upgradetriggers.go).
+	e.sweepUpgrades()
 	return hm.run
 }
 
@@ -667,6 +690,9 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 	// parse is retried on the next poll, as it always was.
 	m.lastHosts, m.hostsAge = m.clock(), jitteredBackstop()
 	m.actedGen, m.actedOK = gen, genOK && failed == 0
+	if ownershipInputsChanged(prev, snap, m.self) {
+		m.wakeUpgrades()
+	}
 	if wake != nil && !samePlatformSet(prev.hosts, snap.hosts) {
 		// The deployment's platform name set moved: a wildcard parent may
 		// have appeared for an account homed elsewhere (#300). Off this
@@ -1047,7 +1073,8 @@ func foldHomes(files map[string]edgesFileView, self string, privateDial bool) (m
 				entries[host] = map[string]homeEntry{}
 			}
 			entries[host][k] = homeEntry{eip: addr, box: f.Box, alias: h.Alias, account: h.Account, app: h.App, stamp: h.Stamp,
-				incarnation: h.Incarnation, servingSeq: h.ServingSeq, targetHost: h.TargetHost, assets: h.Assets}
+				incarnation: h.Incarnation, servingSeq: h.ServingSeq, targetHost: h.TargetHost, assets: h.Assets,
+				routeAccount: h.RouteAccount, routeApp: h.RouteApp, pathFront: h.PathFront, pathTarget: h.PathTarget}
 			merged := hosts[host]
 			merged.platform = merged.platform || (h.Platform && !h.Alias && !h.Wildcard)
 			merged.wildcard = merged.wildcard || h.Wildcard
@@ -1256,8 +1283,7 @@ func (m *homeMap) resolveName(host string, local []edgesfile.NameClaim, exact bo
 	if m != nil && m.self != "" {
 		snap := m.snapshot()
 		hosts = snap.hosts
-		own := snap.files[edgesfile.Key(m.self)]
-		if len(own.BoxRole) > 0 || len(own.Admitted) > 0 || len(own.Drained) > 0 {
+		if snap.ownAdmissionAware(m.self) {
 			local = slices.Clone(local)
 			for i := range local {
 				local[i].AdmissionAware = true
@@ -1410,8 +1436,12 @@ func (m *homeMap) refreshKeys(ctx context.Context) error {
 		return err
 	}
 	m.keyMu.Lock()
+	changed := meshKeysChanged(m.keyCurrent, m.keyNext, current, next)
 	m.keyCurrent, m.keyNext = current, next
 	m.keyMu.Unlock()
+	if changed {
+		m.wakeUpgrades()
+	}
 	return nil
 }
 

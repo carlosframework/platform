@@ -375,6 +375,14 @@ elsewhere" because the remedies differ. Making cross-box path targets actually
 work needs a backhaul equivalent for path targets, which is a design change,
 not a fix. See §11.
 
+> **Lifted (2026-11-20, #186).** The design change this paragraph asks for is
+> `2026-11-19-path-routes-across-boxes-design.md`. Every box now derives a
+> path-routed host's rows, a front box hops a request to a target homed on
+> another box, and a box serving a target whose front it does not serve
+> selects it locally. A local target keeps every check above. The new spec
+> has the eligibility rules (§5.1, §5.3), the one-hop rule (§5.4) and the
+> rollout ordering (§8).
+
 **Attribution: a path hit returns the TARGET's upstream entry wholesale.**
 Everything downstream that reads the resolved entry reads the target's route,
 not the requested hostname's. Four consequences, three of them correct by
@@ -578,6 +586,13 @@ any of it.
   observed. Before any real flip: confirm the hostname's route and every
   target route are homed on the same box, and decide whether making it work
   across boxes is wanted (a design change, not a fix).
+
+  **Resolved (2026-11-20, #186):** wanted, and designed and built in
+  `2026-11-19-path-routes-across-boxes-design.md`. A target on another box
+  is reached by one hop from the front's box. Before the release that
+  carries it rolls, `scripts/pathmapcheck` lists every published map whose
+  target is homed on another box than its front
+  (`docs/superpowers/runbooks/path-routes-across-boxes-rollout.md`).
 
 **Resolved: a path-routed app purging its own cache.** Shipped as a known gap
 and closed straight after, once it became clear the platform might carry more

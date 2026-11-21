@@ -85,6 +85,11 @@ func TestPurgeHostOverrideAllowedFromAPathRoutedHost(t *testing.T) {
 // Both accounts must be valid sqids (^[a-z]{3,16}$) or release.RouteAccount
 // folds them both onto the built-in ops account and the test asserts a
 // boundary it never crossed.
+//
+// Selection refuses such a target too (the same-box guard: ti.to/paulca is
+// answered by ti.to's own route, TestSelectCase1OtherAccountRefused), so the
+// write arrives on the target's OWN host, where its route serves it: the
+// purge check is pinned on its own, whatever selection does.
 func TestPurgeHostOverrideFromPathRoutedHostStillNeedsTheAccount(t *testing.T) {
 	e := purgePathEdge(t,
 		route("ti.to", "classic", "tenanta"),
@@ -98,7 +103,7 @@ func TestPurgeHostOverrideFromPathRoutedHostStillNeedsTheAccount(t *testing.T) {
 	seed(t, e.cache, "ti.to", "/paulca/events/42", "", "stale")
 
 	rec := httptest.NewRecorder()
-	e.ServeHTTP(rec, httptest.NewRequest("POST", "http://ti.to/paulca/admin", nil))
+	e.ServeHTTP(rec, httptest.NewRequest("POST", "http://go.tito.example/paulca/admin", nil))
 
 	if !cached(e.cache, "ti.to", "/paulca/events/42", "") {
 		t.Fatal("a path row pointing across ACCOUNTS let the target purge the front host's cache")

@@ -61,7 +61,7 @@ func mint(e *Edge, host string) {
 		next[h] = u
 	}
 	next[host] = upstream{}
-	e.upstreams.Store(&next)
+	e.storeHosts(next)
 }
 
 func TestHostPolicyHoldsANameItHasJustMinted(t *testing.T) {
@@ -173,7 +173,7 @@ func TestHostPolicyHoldsANameThatReturns(t *testing.T) {
 		t.Fatalf("baseline name: %v", err)
 	}
 	gone := map[string]upstream{"old.test": {}}
-	e.upstreams.Store(&gone)
+	e.storeHosts(gone)
 	if err := pol(context.Background(), "old.test"); err != nil { // rebuild without mover
 		t.Fatalf("old.test: %v", err)
 	}

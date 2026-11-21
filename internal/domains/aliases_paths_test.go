@@ -108,11 +108,12 @@ func TestReconcileRefusesCrossTenantTarget(t *testing.T) {
 	}
 }
 
-// TestReconcileSkipsUnknownTarget: a target that is not a local route yields
-// no row, so the prefix falls through to the host's own route. That is the
-// correct failure direction for a migration — a missing Go route serves
-// classic rather than 404ing.
-func TestReconcileSkipsUnknownTarget(t *testing.T) {
+// TestReconcileDerivesNonLocalTarget: a target that is not a route on this
+// box still derives its row (spec §5.1). The target may be homed on another
+// box, and the edge checks it at request time (§5.3): a target that turns out
+// to exist nowhere, or not to be eligible, falls through to the host's own
+// route there, the same failure direction as before.
+func TestReconcileDerivesNonLocalTarget(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())
 	reg := aliasRegWith(t)
@@ -126,30 +127,98 @@ func TestReconcileSkipsUnknownTarget(t *testing.T) {
 	if err := ReconcileAliases(ctx, s, reg, aliasNow(), nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if got := pathsByPrefix(t, reg, "ti.to"); len(got) != 0 {
-		t.Fatalf("route_paths = %v, want no row for a target that is not a local route", got)
+	if got := pathsByPrefix(t, reg, "ti.to"); len(got) != 1 || got["paulca"] != "not-deployed-here.example" {
+		t.Fatalf("route_paths = %v, want paulca -> not-deployed-here.example", got)
 	}
 }
 
-// TestReconcileSkipsWhenClaimHostIsNotALocalRoute: the prefix map belongs to
-// the hostname's own route. If that route lives on another box, this box
-// derives nothing — the same per-box rule the alias half already follows.
-func TestReconcileSkipsWhenClaimHostIsNotALocalRoute(t *testing.T) {
+// TestReconcileDerivesRowsForNonLocalHost: every box derives the rows for
+// every path-routed host, not only the box serving the host (spec §5.1), so
+// a request for the host on any box can select its prefix. The rows carry
+// the claim's account and app; the host's route owner is checked at request
+// time (§5.3). A local target in the same claim still passes today's checks.
+func TestReconcileDerivesRowsForNonLocalHost(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())
 	reg := aliasRegWith(t)
-	addRoute(t, reg, "go.tito.io", "tito", "classic")
+	addRoute(t, reg, "go.tito.io", "tito", "go")
 	putClaim(t, s, Claim{
 		Host: "ti.to", Account: "tito", App: "classic", Route: "ti.to",
 		CreatedAt: "2026-09-03T00:00:00Z",
-		Paths:     map[string]string{"paulca": "go.tito.io"},
+		Paths:     map[string]string{"paulca": "go.tito.io", "bigcorp": "elsewhere.example"},
 	})
 
 	if err := ReconcileAliases(ctx, s, reg, aliasNow(), nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if got := pathsByPrefix(t, reg, "ti.to"); len(got) != 0 {
-		t.Fatalf("route_paths = %v, want nothing — ti.to is not a route on this box", got)
+	rows, err := reg.ListPaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"bigcorp": "elsewhere.example", "paulca": "go.tito.io"}
+	if len(rows) != len(want) {
+		t.Fatalf("route_paths = %+v, want %v on ti.to", rows, want)
+	}
+	for _, p := range rows {
+		if p.Host != "ti.to" || want[p.Prefix] != p.Target || p.Account != "tito" || p.App != "classic" {
+			t.Fatalf("route_paths row %+v, want host ti.to, %v, account tito, app classic", p, want)
+		}
+	}
+}
+
+// TestReconcileNonLocalHostKeepsLocalTargetChecks: deriving for a host this
+// box does not serve does not relax the checks on a target it does serve. A
+// local target of another account is refused and a local target that is not
+// ready derives nothing, exactly as for a local host.
+func TestReconcileNonLocalHostKeepsLocalTargetChecks(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	reg := aliasRegWith(t)
+	addRoute(t, reg, "victim.example", "someone-else", "their-app")
+	if err := reg.Upsert(registry.Route{
+		Host: "go.tito.io", App: "go", Account: "tito", Kind: "instance", Status: "provisioning",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	putClaim(t, s, Claim{
+		Host: "ti.to", Account: "tito", App: "classic", Route: "ti.to",
+		CreatedAt: "2026-09-03T00:00:00Z",
+		Paths:     map[string]string{"evil": "victim.example", "paulca": "go.tito.io", "acme": "elsewhere.example"},
+	})
+
+	if err := ReconcileAliases(ctx, s, reg, aliasNow(), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := pathsByPrefix(t, reg, "ti.to"); len(got) != 1 || got["acme"] != "elsewhere.example" {
+		t.Fatalf("route_paths = %v, want only acme -> elsewhere.example: a local target keeps its account and readiness checks", got)
+	}
+}
+
+// TestReconcileKeepsLocalServiceTarget: the local target checks are today's,
+// kind-blind ones, not registry.PathTarget's. A ready same-account route of
+// any kind, a service included, keeps its row (global constraints: two
+// eligibility rules, never mixed).
+func TestReconcileKeepsLocalServiceTarget(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	reg := aliasRegWith(t)
+	addRoute(t, reg, "ti.to", "tito", "classic")
+	if err := reg.Upsert(registry.Route{
+		Host: "api.tito.io", App: "api", Account: "tito", Kind: "service", Status: "ready",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	putClaim(t, s, Claim{
+		Host: "ti.to", Account: "tito", App: "classic", Route: "ti.to",
+		CreatedAt: "2026-09-03T00:00:00Z",
+		Paths:     map[string]string{"api": "api.tito.io"},
+	})
+
+	if err := ReconcileAliases(ctx, s, reg, aliasNow(), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := pathsByPrefix(t, reg, "ti.to"); got["api"] != "api.tito.io" {
+		t.Fatalf("route_paths = %v, want api -> api.tito.io: a ready local service target keeps working", got)
 	}
 }
 
@@ -196,6 +265,51 @@ func TestReconcileCapsPathRows(t *testing.T) {
 	}
 }
 
+// TestReconcileCapIdenticalForNonLocalHost: every box now derives every
+// host's rows, so every box must truncate an over-cap map to the SAME
+// subset whether or not it serves the host or the targets. A box serving
+// both and a box serving neither derive identical rows.
+func TestReconcileCapIdenticalForNonLocalHost(t *testing.T) {
+	ctx := context.Background()
+	big := make(map[string]string, MaxPathsPerClaim+10)
+	for i := 0; i < MaxPathsPerClaim+10; i++ {
+		big["acct"+strconv.Itoa(i)] = "go.tito.io"
+	}
+	derive := func(local bool) []registry.RoutePath {
+		s := release.NewDirStore(t.TempDir())
+		reg := aliasRegWith(t)
+		if local {
+			addRoute(t, reg, "ti.to", "tito", "classic")
+			addRoute(t, reg, "go.tito.io", "tito", "go")
+		}
+		putClaim(t, s, Claim{
+			Host: "ti.to", Account: "tito", App: "classic", Route: "ti.to",
+			CreatedAt: "2026-09-03T00:00:00Z",
+			Paths:     big,
+		})
+		if err := ReconcileAliases(ctx, s, reg, aliasNow(), nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := reg.ListPaths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rows
+	}
+	local, remote := derive(true), derive(false)
+	if len(remote) != MaxPathsPerClaim {
+		t.Fatalf("box serving neither end derived %d rows, want the cap of %d", len(remote), MaxPathsPerClaim)
+	}
+	if len(local) != len(remote) {
+		t.Fatalf("box serving both ends derived %d rows, box serving neither %d: every box must truncate identically", len(local), len(remote))
+	}
+	for i := range local {
+		if local[i] != remote[i] {
+			t.Fatalf("row %d differs: serving box %+v, other box %+v; every box must truncate identically", i, local[i], remote[i])
+		}
+	}
+}
+
 // TestReconcileSkipsUnreadyTarget: a target route that exists on this box but
 // is not ready yet contributes no row (design spec §4, "a target that is not
 // a local READY route contributes no row"). The edge filters unready routes
@@ -227,25 +341,33 @@ func TestReconcileSkipsUnreadyTarget(t *testing.T) {
 	}
 }
 
-// TestReconcileLogsUnresolvedTargetsOncePerHost is the critical-silence fix.
-// A target homed on ANOTHER BOX is the likeliest real-world refusal in this
-// feature — `ti.to` and `go.tito.io` are two very different apps — and it
-// used to be the ONLY refusal in the path block that said nothing at all, so
-// a migration could be published, accepted, and never route, forever, with
-// no signal. It must log; and because this pass runs every ~2s against a map
-// that may hold 10k entries, it must log ONE line per host per pass.
+// TestReconcileLogsUnresolvedTargetsOncePerHost: a prefix whose target is a
+// local route that is not ready yet serves the host's own route, silently,
+// so it must log; and because this pass runs every ~2s against a map that
+// may hold 10k entries, it must log ONE line per host per pass. A target
+// that is not local is no longer unresolved here (spec §5.1): it derives its
+// row and the edge checks it, so it is neither counted nor named, and the
+// old "must be homed on the SAME box" advice is gone.
 func TestReconcileLogsUnresolvedTargetsOncePerHost(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())
 	reg := aliasRegWith(t)
 	addRoute(t, reg, "ti.to", "tito", "classic")
+	for _, h := range []string{"go.tito.io", "beta.tito.io"} {
+		if err := reg.Upsert(registry.Route{
+			Host: h, App: "go", Account: "tito", Kind: "instance", Status: "provisioning",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	putClaim(t, s, Claim{
 		Host: "ti.to", Account: "tito", App: "classic", Route: "ti.to",
 		CreatedAt: "2026-09-03T00:00:00Z",
 		Paths: map[string]string{
-			"paulca":  "elsewhere.example",
-			"bigcorp": "elsewhere.example",
-			"acme":    "also-elsewhere.example",
+			"paulca":  "go.tito.io",
+			"bigcorp": "go.tito.io",
+			"acme":    "beta.tito.io",
+			"remote":  "elsewhere.example",
 		},
 	})
 
@@ -259,13 +381,20 @@ func TestReconcileLogsUnresolvedTargetsOncePerHost(t *testing.T) {
 	log.SetOutput(old)
 
 	out := buf.String()
-	if n := strings.Count(out, "name no local ready route"); n != 1 {
+	if n := strings.Count(out, "name a local route that is not ready"); n != 1 {
 		t.Fatalf("logged the unresolved-target line %d times, want exactly one per host per pass:\n%s", n, out)
 	}
-	for _, want := range []string{"ti.to", "3 prefix(es)", "elsewhere.example", "homed on another box"} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("unresolved-target log is missing %q:\n%s", want, out)
+	want := "domains: paths on ti.to: 3 prefix(es) name a local route that is not ready (e.g. beta.tito.io, go.tito.io). Those prefixes serve ti.to's own route."
+	if !strings.Contains(out, want) {
+		t.Fatalf("unresolved-target log, want the line %q:\n%s", want, out)
+	}
+	for _, gone := range []string{"elsewhere.example", "SAME box", "homed on another box"} {
+		if strings.Contains(out, gone) {
+			t.Fatalf("unresolved-target log still carries %q:\n%s", gone, out)
 		}
+	}
+	if got := pathsByPrefix(t, reg, "ti.to"); len(got) != 1 || got["remote"] != "elsewhere.example" {
+		t.Fatalf("route_paths = %v, want only remote -> elsewhere.example", got)
 	}
 }
 
@@ -344,5 +473,143 @@ func TestReconcilePathsRefusesASidecarAsATarget(t *testing.T) {
 	}
 	if !strings.Contains(logged.String(), "sidecar") {
 		t.Fatalf("the refusal must name its reason, got: %s", logged.String())
+	}
+}
+
+// TestReconcileRefusesPathsOnAnotherTenantsLocalHost: where this box serves
+// the claim's host, the host route's tenancy must match the claim, account
+// and app both, or the claim derives no row at all. Deriving on every box
+// does not relax this check where the host is local.
+func TestReconcileRefusesPathsOnAnotherTenantsLocalHost(t *testing.T) {
+	for name, owner := range map[string][2]string{
+		"account mismatch": {"someone-else", "classic"},
+		"app mismatch":     {"tito", "other-app"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			s := release.NewDirStore(t.TempDir())
+			reg := aliasRegWith(t)
+			addRoute(t, reg, "ti.to", owner[0], owner[1])
+			addRoute(t, reg, "go.tito.io", "tito", "go")
+			putClaim(t, s, Claim{
+				Host: "ti.to", Account: "tito", App: "classic", Route: "ti.to",
+				CreatedAt: "2026-09-03T00:00:00Z",
+				Paths:     map[string]string{"paulca": "go.tito.io", "acme": "elsewhere.example"},
+			})
+			if err := ReconcileAliases(ctx, s, reg, aliasNow(), nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := reg.ListPaths()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 0 {
+				t.Fatalf("route_paths = %+v, want none: ti.to here is %s/%s's route, the claim says tito/classic", rows, owner[0], owner[1])
+			}
+		})
+	}
+}
+
+// TestReconcileAggregatesPathRefusalLogs: every box runs the prefix loop for
+// every path claim, and a tenant chooses what its map holds, so a refusal
+// logged per prefix would let one tenant write 10,000 lines every ~2 s on
+// every box. Each refusal reason logs one line per host per pass, with a
+// count and a few examples.
+func TestReconcileAggregatesPathRefusalLogs(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	reg := aliasRegWith(t)
+	addRoute(t, reg, "ti.to", "tito", "classic")
+	addRoute(t, reg, "victim-0.example", "someone-else", "their-app")
+	addRoute(t, reg, "victim-1.example", "someone-else", "their-app")
+	paths := map[string]string{}
+	for i := 0; i < 50; i++ {
+		n := strconv.Itoa(i)
+		paths["side"+n] = "bot" + n + ".eleven.tito.sidecar.internal"
+		paths["evil"+n] = "victim-" + strconv.Itoa(i%2) + ".example"
+		paths["bad/"+n] = "go.tito.io"
+	}
+	putClaim(t, s, Claim{
+		Host: "ti.to", Account: "tito", App: "classic", Route: "ti.to",
+		CreatedAt: "2026-09-03T00:00:00Z",
+		Paths:     paths,
+	})
+
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	if err := ReconcileAliases(ctx, s, reg, aliasNow(), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	log.SetOutput(os.Stderr)
+
+	out := buf.String()
+	for _, reason := range []string{
+		"domains: paths on ti.to: 50 prefix(es) refused: target is under the reserved sidecar suffix",
+		"domains: paths on ti.to: 50 prefix(es) refused: target is another account's route here",
+		"domains: paths on ti.to: 50 prefix(es) refused: not a bare path segment",
+	} {
+		if n := strings.Count(out, reason); n != 1 {
+			t.Fatalf("logged %q %d times, want exactly once per host per pass:\n%s", reason, n, out)
+		}
+	}
+	// No per-prefix line ("domains: path ti.to/<prefix> ..."), and no
+	// other path line: three in all.
+	if n := strings.Count(out, "domains: path"); n != 3 {
+		t.Fatalf("the pass logged %d path lines, want 3, one per refusal reason:\n%s", n, out)
+	}
+	if got := pathsByPrefix(t, reg, "ti.to"); len(got) != 0 {
+		t.Fatalf("route_paths = %v, want none", got)
+	}
+}
+
+// TestReconcileKeepsPathRowsOfAnUnreadClaim: a claim the listing shows but
+// whose body this pass could not read keeps its route_paths rows as they
+// are, and the pass is incomplete, as regional_domains rows and wildcard
+// parents are kept. Every box holds every host's rows, so dropping them on
+// one failed read and adding them back on the next would churn up to 10,000
+// rows on every box. Once the claim reads again, the rows converge on it.
+func TestReconcileKeepsPathRowsOfAnUnreadClaim(t *testing.T) {
+	for name, unreadable := range map[string]func(*release.DirStore) release.Store{
+		"read error": func(d *release.DirStore) release.Store { return unreadableKeyStore{d, ClaimKey("ti.to")} },
+		"not found":  func(d *release.DirStore) release.Store { return notFoundKeyStore{d, ClaimKey("ti.to")} },
+	} {
+		for leg, cache := range map[string]*ClaimCache{"uncached": nil, "cached": {}} {
+			t.Run(name+" "+leg, func(t *testing.T) {
+				dir := release.NewDirStore(t.TempDir())
+				unread := unreadable(dir)
+				putClaim(t, dir, Claim{
+					Host: "ti.to", Account: "tito", App: "classic", Route: "ti.to",
+					CreatedAt: "2026-09-03T00:00:00Z",
+					Paths:     map[string]string{"paulca": "go.tito.io", "bigcorp": "go.tito.io"},
+				})
+				reg := aliasRegWith(t)
+				if rep := regionalPass(t, dir, reg, "", cache); !rep.Complete {
+					t.Fatal("setup pass incomplete")
+				}
+				want := map[string]string{"paulca": "go.tito.io", "bigcorp": "go.tito.io"}
+				if got := pathsByPrefix(t, reg, "ti.to"); len(got) != 2 || got["paulca"] != want["paulca"] || got["bigcorp"] != want["bigcorp"] {
+					t.Fatalf("route_paths = %v, want %v", got, want)
+				}
+				// The republished map drops bigcorp; a pass that read it
+				// would delete that row.
+				if _, err := SetClaimPaths(context.Background(), dir, "ti.to", "tito", "classic",
+					map[string]string{"paulca": "go.tito.io"}); err != nil {
+					t.Fatal(err)
+				}
+				if rep := regionalPass(t, unread, reg, "", cache); rep.Complete {
+					t.Fatal("a pass that kept an unread claim's path rows reported complete")
+				}
+				if got := pathsByPrefix(t, reg, "ti.to"); len(got) != 2 || got["paulca"] != want["paulca"] || got["bigcorp"] != want["bigcorp"] {
+					t.Fatalf("route_paths after the unread pass = %v, want %v kept as they were", got, want)
+				}
+				if rep := regionalPass(t, dir, reg, "", cache); !rep.Complete {
+					t.Fatal("the pass that read the claim again reported incomplete")
+				}
+				if got := pathsByPrefix(t, reg, "ti.to"); len(got) != 1 || got["paulca"] != "go.tito.io" {
+					t.Fatalf("route_paths after the claim read again = %v, want only paulca -> go.tito.io", got)
+				}
+			})
+		}
 	}
 }

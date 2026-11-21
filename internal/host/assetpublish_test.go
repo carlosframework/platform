@@ -1267,10 +1267,17 @@ func TestAuthorityTable(t *testing.T) {
 			b.failDelete("wildcard_domains", "host = 'wild.example.com'")
 			b.unclaim("wild.example.com")
 		}},
+		// The pass writes only the path rows that differ (spec §6: an
+		// unchanged republish writes none), so the fault is held over a
+		// map that needs a row written, as the delete case below is.
 		{"path upsert failing", func(b *authorityBox) {
 			pathRoutes(b)
 			pathClaim(b, map[string]string{"api": "api.example.com"})
-		}, func(b *authorityBox) { b.failUpsert("route_paths", "host = 'blog.example.com'") }},
+		}, func(b *authorityBox) {
+			b.failUpsert("route_paths", "host = 'blog.example.com'")
+			b.unclaim("blog.example.com")
+			pathClaim(b, map[string]string{"api": "api.example.com", "docs": "api.example.com"})
+		}},
 		{"path delete failing", func(b *authorityBox) {
 			pathRoutes(b)
 			pathClaim(b, map[string]string{"api": "api.example.com"})

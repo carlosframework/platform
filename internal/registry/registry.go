@@ -894,6 +894,11 @@ CREATE TABLE IF NOT EXISTS route_paths (
 );`); err != nil {
 		return err
 	}
+	// Its generation counter and triggers (pathsgen.go), with the table.
+	// No caller context: migrate runs inside Open, which takes none.
+	if err := migratePathsGen(context.Background(), r.sql); err != nil {
+		return err
+	}
 	if _, err := r.sql.Exec(`CREATE TABLE IF NOT EXISTS timers (
   host        TEXT NOT NULL,
   name        TEXT NOT NULL,
@@ -3940,12 +3945,7 @@ func (r *Registry) UpsertPath(p RoutePath) error {
 		return err
 	}
 
-	_, err := r.sql.Exec(`
-INSERT INTO route_paths (host, prefix, target, account, app)
-VALUES (?, ?, ?, ?, ?)
-ON CONFLICT(host, prefix) DO UPDATE SET
-  target=excluded.target, account=excluded.account, app=excluded.app`,
-		p.Host, p.Prefix, p.Target, p.Account, p.App)
+	_, err := r.sql.Exec(upsertPathSQL, p.Host, p.Prefix, p.Target, p.Account, p.App)
 	return err
 }
 
@@ -3958,7 +3958,7 @@ func (r *Registry) DeletePath(host, prefix string) error {
 		return err
 	}
 
-	_, err := r.sql.Exec(`DELETE FROM route_paths WHERE host = ? AND prefix = ?`, host, prefix)
+	_, err := r.sql.Exec(deletePathSQL, host, prefix)
 	return err
 }
 
@@ -4307,25 +4307,12 @@ FROM fleet_boxes ORDER BY fleet, label`)
 
 	// route_paths: which prefix on which hostname reaches which route is a
 	// routing decision in exactly the sense route_aliases' alias/host is, so
-	// it hashes here or a flip never reaches the live map. All five columns
-	// hash — unlike route_aliases there is no box-stamped, cadence-driven
-	// column on this table to exclude, so there is nothing here that could
-	// force a pointless fleet-wide reload.
-	fmt.Fprint(h, "\x1droute_paths\x1e")
-	prows, err := db.Query(`SELECT host, prefix, target, account, app
-FROM route_paths ORDER BY host, prefix`)
-	if err != nil {
-		return "", err
-	}
-	defer prows.Close()
-	for prows.Next() {
-		var host, prefix, target, account, app string
-		if err := prows.Scan(&host, &prefix, &target, &account, &app); err != nil {
-			return "", err
-		}
-		fmt.Fprintf(h, "%s\x1f%s\x1f%s\x1f%s\x1f%s\x1e", host, prefix, target, account, app)
-	}
-	if err := prows.Err(); err != nil {
+	// it hashes here or a flip never reaches the live map. The section is
+	// hashRoutePaths (pathsgen.go): the table's generation, which every row
+	// insert, update and delete moves, and its row count, not the rows
+	// themselves, so a 100,000-row table costs this poll two small reads
+	// (spec §6).
+	if err := hashRoutePaths(context.Background(), db, h); err != nil {
 		return "", err
 	}
 

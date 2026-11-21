@@ -220,7 +220,8 @@ func (e *Edge) pagesOptedIn(up upstream) bool {
 //   - no plan throttle is active for the account, as the installed hook
 //     says, whether or not this request was let through (R3-9);
 //   - neither host's own entry nor the route's primary has path rows, and
-//     the request was not dispatched by path to another route (P1-6);
+//     the request was not dispatched by path to another route (P1-6),
+//     here or for a front this box does not serve (#186 case 3, up.front);
 //   - the serving app's build's asset declarations are known and path is
 //     not under one of them (P2-9): those paths are the asset cache's. The
 //     app is the route's own account and app (pageScopeOf), so a policy
@@ -232,7 +233,7 @@ func (e *Edge) pageRouteEligible(host, path string, up upstream) (inputs string,
 	}
 	rt := up.route
 	m := e.current()
-	if !pageServedHere(m, rt) || up.viaTunnel {
+	if !pageServedHere(m, rt) || up.viaTunnel || up.front != nil {
 		return "", false
 	}
 	if f := e.planThrottle.Load(); f != nil {
@@ -530,11 +531,10 @@ func (ps *pageServe) end() {
 // or the row while the response was written is seen.
 func (ps *pageServe) stillCurrent() bool {
 	e := ps.e
-	sel, ok := e.selectUpstream(ps.r, ps.host, ps.r.URL.Path)
+	cur, ok := e.selectUpstream(ps.r, ps.host, ps.r.URL.Path).sameBox()
 	if !ok {
 		return false
 	}
-	cur := *sel
 	if cur.route.Host != ps.up.route.Host || pageScopeOf(cur) != ps.scope {
 		return false
 	}

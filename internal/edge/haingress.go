@@ -43,12 +43,23 @@ func (e *Edge) localPoolEligible(rt registry.Route) bool {
 
 // routeHAIngress runs after region admission and before any miss or alias
 // backhaul. Name authority selects the primary; metadata never becomes an upstream.
-func (e *Edge) routeHAIngress(w http.ResponseWriter, r *http.Request, host string, up upstream, local bool) bool {
-	rt, known := e.ingressRoute(host)
+//
+// host is the request's own name: the wire Host every forward and handover
+// carries and signs (moveGate, frontForwardHAIngress). routeName is the name
+// whose route every HA decision here is judged under (path routes, spec
+// §5.7): the HA ingress projection, the name resolution and its local claim,
+// and the blocked set. It is host, except when a front route's prefix on
+// host selected a local target (requestSelection.haRouteName), when it is
+// the target's route host. A selected up is always the target route's own entry, never an alias
+// (selectedEntry resolves a platform-alias target to its instance), so its
+// claim class and the platform-alias exemptions below are exactly those of a
+// request naming routeName.
+func (e *Edge) routeHAIngress(w http.ResponseWriter, r *http.Request, host, routeName string, up upstream, local bool) bool {
+	rt, known := e.ingressRoute(routeName)
 	var claims []edgesfile.NameClaim
 	if local {
-		name := host
-		if !e.servesExactly(host) {
+		name := routeName
+		if !e.servesExactly(routeName) {
 			name = up.route.Host
 		}
 		class := edgesfile.NameRoute
@@ -59,11 +70,11 @@ func (e *Edge) routeHAIngress(w http.ResponseWriter, r *http.Request, host strin
 		}
 		claims = append(claims, edgesfile.NameClaim{Name: name, Class: class, TargetHost: target, Account: registry.EffectiveAccount(up.route.Account), App: up.route.App, Incarnation: up.route.Incarnation, ServingSeq: up.route.ServingSeq, Stamp: int64(up.route.ClaimStamp), Local: true, Eligible: true})
 	}
-	resolved := e.homes.Load().resolveName(host, claims, false)
-	name := host
-	if !known && resolved.Authority.Name != host {
-		if i := strings.IndexByte(host, '.'); i > 0 {
-			name = "*" + host[i:]
+	resolved := e.homes.Load().resolveName(routeName, claims, false)
+	name := routeName
+	if !known && resolved.Authority.Name != routeName {
+		if i := strings.IndexByte(routeName, '.'); i > 0 {
+			name = "*" + routeName[i:]
 			rt, known = e.ingressRoute(name)
 		}
 	}
@@ -75,7 +86,7 @@ func (e *Edge) routeHAIngress(w http.ResponseWriter, r *http.Request, host strin
 			class, target = edgesfile.NameAlias, rt.Host
 		}
 		claims = append(claims, edgesfile.NameClaim{Name: name, Class: class, TargetHost: target, Account: rt.Account, App: rt.App, Incarnation: rt.Incarnation, ServingSeq: rt.ServingSeq, Local: true, Eligible: true})
-		resolved = e.homes.Load().resolveName(host, claims, false)
+		resolved = e.homes.Load().resolveName(routeName, claims, false)
 	}
 	if !known && resolved.State != edgesfile.NameAbsent {
 		primary := resolved.Authority.Name
@@ -104,7 +115,7 @@ func (e *Edge) routeHAIngress(w http.ResponseWriter, r *http.Request, host strin
 		HAUnavailableResponse(w, r)
 		return true
 	}
-	if blocked := e.haIngressBlocked.Load(); blocked != nil && ((*blocked)[host] || (*blocked)[rt.Host]) {
+	if blocked := e.haIngressBlocked.Load(); blocked != nil && ((*blocked)[routeName] || (*blocked)[rt.Host]) {
 		HAUnavailableResponse(w, r)
 		return true
 	}

@@ -123,6 +123,19 @@ type edgeHost struct {
 	// reader takes absent as pointing (edgesfile.DNSPointing). Additive
 	// (omitempty on the pointer, so false is written and nil is not).
 	DNSPointing *bool `json:"dns_pointing,omitempty"`
+	// RouteAccount and RouteApp are this exact route row's own account
+	// (release.RouteAccount) and app, and PathFront and PathTarget the
+	// shared predicates' answers for it (registry.PathFront, PathTarget):
+	// whose route the name is, and whether it may front or be the target
+	// of a path route across boxes (#186, spec §5.1). Unlike Account/App
+	// (the door's owner, folded over every route under the name) they
+	// describe the row alone. Published only on a real route row, never on
+	// an alias, platform alias or "*." row. Additive (omitempty): absent
+	// reads as empty and false.
+	RouteAccount string `json:"route_account,omitempty"`
+	RouteApp     string `json:"route_app,omitempty"`
+	PathFront    bool   `json:"path_front,omitempty"`
+	PathTarget   bool   `json:"path_target,omitempty"`
 }
 
 // dnsPointingMark is a published name's dns_pointing mark. A name under the
@@ -706,7 +719,8 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		if r.IsSidecar() {
 			continue
 		}
-		if _, alias := platformSources[r.Host]; !alias && !r.IsForward() && !pools.Serves(r.Pool) {
+		_, platformAlias := platformSources[r.Host]
+		if !platformAlias && !r.IsForward() && !pools.Serves(r.Pool) {
 			continue
 		}
 		if withheld[r.Host] {
@@ -743,6 +757,12 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 			// The row's lifetime pair (self-serve moves plan 1, design
 			// §6.4): the edge orders two unstamped entries by it.
 			h.Incarnation, h.ServingSeq = r.Incarnation, r.ServingSeq
+		}
+		// The route's own owner and path marks (#186), on an exact route row
+		// only: an alias is never a path front or target across boxes.
+		if !platformAlias && !strings.HasPrefix(r.Host, "*.") {
+			h.RouteAccount, h.RouteApp = release.RouteAccount(r), r.App
+			h.PathFront, h.PathTarget = registry.PathFront(r), registry.PathTarget(r)
 		}
 		hosts[r.Host] = h
 	}

@@ -260,7 +260,7 @@ func TestGroupNameClassCensus(t *testing.T) {
 	}{
 		{registry.Route{}, "DemoID DemoHost DemoLifetime DemoExpiresAt ClaimOwnership WakeIncarnation Host Slug Kind Socket Addr Addrs Health Status HoldOp Incarnation ServingSeq SeedSource ImportGate AssetsOff AssetGen PagesOff LastError Stateless FleetBoxes Copies ReplicaRevision ReplicaIncarnation DBPath Version PrevVersion GoodVersion GoodDigest GoodDemand ServingVersion App Pool Region Channel Environment Tunnel FleetBox FleetLabel Assigned Moved Caps Hibernate HA Runtime Gate RateLimit Canary Replication NextDue StatusNamed Backing Unit Platform Provisioned Seed Args IdleSeconds MaxRunSeconds DNSStatus DNSCheckedAt CertExpiresAt Account Steering UpdateSettings EgressAllow Size PolicyExpiresAt BuildState Replicas Replica CreatedAt"},
 		{provision.Record{}, "DemoClaim Demo ReplicaAssignment Coordinator ReplicaDeploy RecordSeq Acquisition Maintenance Schema Host Slug App Account Pool Region Channel CreatedAt CreatedBy FleetBox FleetBoxAt FleetBoxMoved HA Move LastMove RegionChangedAt ActiveRun Interactive RunKeys Seed Kind Addr Unit Hibernate Runtime Environment StatusNamed Addrs Health Steering Assets AssetGen Pages Gate Incarnation IncarnationMigrating MoveSeq Retired RateLimit Role Replicas Updates Major Pin InstallRequest"},
-		{edgeHost{}, "Role Platform Alias Replica Wildcard Account App Stamp Incarnation ServingSeq TargetHost Assets DNSPointing"},
+		{edgeHost{}, "Role Platform Alias Replica Wildcard Account App Stamp Incarnation ServingSeq TargetHost Assets DNSPointing RouteAccount RouteApp PathFront PathTarget"},
 		{domains.Claim{}, "Acquisition RecordIncarnation OwnershipState Schema Host Account App Route CreatedAt CreatedBy Wildcard Catchall Paths Instances AccountNamespace RetiredAt Revision Placements Pending PendingUntil"},
 		{registry.RouteAlias{}, "Alias Host Account App DNSStatus DNSCheckedAt CertExpiresAt CreatedAt"},
 		{registry.RoutePath{}, "Host Prefix Target Account App"},
@@ -457,6 +457,28 @@ func (p *haIngressProjection) publishAliases(names map[string]Route) { p.aliases
 //     guarded move last changed the record's region. No producer reads it
 //     for a name; it derives, publishes or renames nothing.
 //
+// Path routes across boxes (#186) keeps the existing name classes:
+//   - derivePaths, split out of ReconcileAliasesReport, derives route_paths
+//     rows on every box for every path-routed claim host, served here or
+//     not; a non-local target derives its row too and is checked at request
+//     time. The rows are keyed by the claim's own exact host and name an
+//     exact target host: no alias, catch-all or new name is minted. The
+//     sidecar-suffix refusals, the local tenancy checks and the cap stand.
+//   - ReconcileAliasesReport writes those rows through writePaths; a host
+//     whose claim it listed but could not read keeps its rows and leaves
+//     the pass incomplete, as regional_domains does. No name class changes.
+//   - edgesFileWriteClaims publishes route_account, route_app, path_front and
+//     path_target (edgeHost RouteAccount, RouteApp, PathFront, PathTarget)
+//     on exact route rows only, never on an alias, platform alias or "*."
+//     row: the row's own owner and path eligibility. The hosts it publishes
+//     and their classes are unchanged.
+//   - Reload keeps route_paths rows whose host this box does not serve as a
+//     remote path map (buildRemotePaths) beside the hosts map, in one
+//     published snapshot. It is keyed by a claim's own exact host, skips
+//     forward, regional, held, refused and demo-reserved names, and adds no
+//     entry to the hosts map: no name is published, derived or made locally
+//     served; a selection through it is checked at request time (§5.3).
+//
 // TestHAIngressNamesWithoutLocalRow, TestHAIngressAliasBinding and
 // TestHAIngressStartupNames exercise these existing name classes end to end.
 var groupNameProducerInventory = map[string]string{
@@ -466,9 +488,14 @@ var groupNameProducerInventory = map[string]string{
 	"haingress.go:*haIngressProjection.publish":         "060b22fd87d0a20f7d3c4b58838139f9b2b86d9da19d7d31dc29152eb31e9132",
 	"haingress.go:*haIngressProjection.publishAliases":  "c577688de88de5f13faf189eff94e291075bafb52ca653c70c7b897749ca3482",
 
-	"../provision/haingress.go:HAIngressRoutesFromRecords":  "731822d67daf83884aa037e2a42e0dd3358edc9a31cecba45a609672a88dc7c3",
-	"../provision/demo_claim_seed.go:abortDemoClaimSeed":    "e010b4e6b026a0744b7eacf6ffdb09647de6e1541e33ce73e71e7c99964a9f7a",
-	"../domains/aliases.go:ReconcileAliasesReport":          "2c195eb766d74ad44a53f360eb54348bd2ffaa8aaf0199c143450c711745f0e0",
+	"../provision/haingress.go:HAIngressRoutesFromRecords": "731822d67daf83884aa037e2a42e0dd3358edc9a31cecba45a609672a88dc7c3",
+	"../provision/demo_claim_seed.go:abortDemoClaimSeed":   "e010b4e6b026a0744b7eacf6ffdb09647de6e1541e33ce73e71e7c99964a9f7a",
+	// Path routes across boxes (#186): paths derived by derivePaths on every
+	// box, written by writePaths; an unread claim's rows are kept (above).
+	"../domains/aliases.go:ReconcileAliasesReport": "1d4e6fce767e9b72eabad602db74d895c344b61ba23ded81022fab8e51ffd01f",
+	// Path routes across boxes (#186): route_paths rows for every path-routed
+	// claim host, local or not, keyed by its exact host; no new name class.
+	"../domains/aliases.go:derivePaths":                     "b8ee17573968b7e38090747092e26cfb365aa7c91dcc6a6de122e6c1706bd37f",
 	"../domains/aliases.go:deriveInstanceAliases":           "8393d746112286a43f77877067c1d4eaf8035e588c02acad71364b58e93f9a9c",
 	"../domains/namespacealiases.go:deriveNamespaceAliases": "b4066d58cc5618c1323dadfc885d940143ba3abbcee0287df9639578e45fb67d",
 	"../domains/namespacealiases.go:repairNamespaceStatus":  "1b9bae5baa6aeb724e484f17edaaafecc1df9d249f7c8723e9581be83b0536c0",
@@ -509,7 +536,11 @@ var groupNameProducerInventory = map[string]string{
 	// name; no name class. Review round 1: an activator-owned replica row's
 	// app socket proxy also gets that memory's retiring check, which only
 	// ends a dial hold and refuses; no name class.
-	"../edge/edge.go:*Edge.Reload": "4561f79487091772ee752716d12a37c553611c30d2175634e61c1ef0b55f4b53",
+	// Path routes across boxes (#186): rows for hosts this box does not
+	// serve build the remote path map (buildRemotePaths), published with
+	// the hosts map as one routeTable; no entry is added to the hosts map,
+	// no name is derived or published; no name class (see above).
+	"../edge/edge.go:*Edge.Reload": "ee8af16c5b4f89e6c41312796e76c4769118e68bc219b2ad77aa77007388b81b",
 	// Edge page cache slice 1: routeScope builds an in-memory upstream only to
 	// read the route's page scope (account, app, primary host). It publishes,
 	// registers and routes no name; no name class.
@@ -542,7 +573,7 @@ var groupNameProducerInventory = map[string]string{
 	"claimunit_binding.go:claimUnitShape.route":                 "f38fd6e10aba680354ee908c255fd34e731fe2d1a22fffd41ac449e8b763dd2c",
 	"claimunit_policy.go:claimUnitShapeCheck":                   "45f16830e5ed834995ca573a710f1e390a504b7eb78c3c0465ac70e7f306e50c",
 	"claimunit_policy.go:rootClaimRestartShape":                 "1d0370516c32482b1784f4bd4ab0deb042c31120d81f4dc8c417f52b24ef76ac",
-	"edgesfile.go:edgesFileWriteClaims":                         "8d9cde73780773694f5ac0ad0da697dbc738b37c6479f9919a25415f6e5eac8e", // held floor capability: constant ha_handover=1 on every pass; linked deployments: link forward rows published as exact forward names; no name or class derivation
+	"edgesfile.go:edgesFileWriteClaims":                         "f11d942ae79fac583a351f446f03004496343a787b6719a4f9204e1f0c256788", // held floor capability: constant ha_handover=1 on every pass; linked deployments: link forward rows published as exact forward names; path routes across boxes (#186): route owner and path_front/path_target on exact route rows only; no name or class derivation
 	"movesheldenv.go:composeHeldEnv":                            "17ad3714758d1c07a71375734c125496855a16ca800eb814bde58283d3a5318b",
 	"movesheldrelease_root.go:heldReleaseRoute":                 "10bf824edc963319a38a47b91877b865977b1dc4a27c6e7680c46704289a7df7",
 	"movesstage.go:heldReleasePublished":                        "edad51c04a01657b77a9fc469404db5fde51cff1f2c61e243d6a717fb6224e85",

@@ -111,7 +111,7 @@ func TestWarmSetReadsPublicationNotTheRouteTable(t *testing.T) {
 	e, m, s := publishedEdge(t, `{"published.customer.test":{"role":"home","alias":true,"dns_pointing":true}}`)
 	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"elsewhere.customer.test":{"role":"home","alias":true,"dns_pointing":true}}}`)
 	refreshHomeMap(t, m)
-	e.upstreams.Store(&map[string]upstream{
+	e.storeHosts(map[string]upstream{
 		"published.customer.test":  {},
 		"fresh.customer.test":      {alias: true}, // attached, not yet published
 		"firstroute.customer.test": {},            // a custom route, likewise
@@ -122,12 +122,12 @@ func TestWarmSetReadsPublicationNotTheRouteTable(t *testing.T) {
 	}
 
 	bare := &Edge{}
-	bare.upstreams.Store(&map[string]upstream{"www.customer.test": {}})
+	bare.storeHosts(map[string]upstream{"www.customer.test": {}})
 	if got := bare.warmSet("oncarlos.test", nil); len(got) != 0 {
 		t.Fatalf("an edge with no home map warmed %v from its route table", got)
 	}
 	unlabelled := &Edge{}
-	unlabelled.upstreams.Store(&map[string]upstream{"www.customer.test": {}})
+	unlabelled.storeHosts(map[string]upstream{"www.customer.test": {}})
 	um := newHomeMap(s, "")
 	refreshHomeMap(t, um)
 	unlabelled.homes.Store(um)
@@ -237,7 +237,7 @@ func (f *issuerWarmFixture) totalLookups() int {
 func TestIssuerWarmDoesNotLookUpAnUnpublishedAlias(t *testing.T) {
 	const alias = "shop.example.com"
 	f := newIssuerWarmFixture(t, `{"app.acct.oncarlos.test":{"role":"home","platform":true}}`)
-	f.e.upstreams.Store(&map[string]upstream{
+	f.e.storeHosts(map[string]upstream{
 		"app.acct.oncarlos.test": {},
 		alias:                    {alias: true},
 	})
@@ -267,7 +267,7 @@ func TestIssuerWarmDoesNotLookUpAnUnpublishedAlias(t *testing.T) {
 func TestIssuerWarmWaitsForACustomRouteToPoint(t *testing.T) {
 	const own, remote = "shop.example.com", "store.example.net"
 	f := newIssuerWarmFixture(t, `{"`+own+`":{"role":"home","platform":false,"dns_pointing":false}}`)
-	f.e.upstreams.Store(&map[string]upstream{own: {}})
+	f.e.storeHosts(map[string]upstream{own: {}})
 	f.publish(t, "betty", `{"`+remote+`":{"role":"home","platform":false,"dns_pointing":false}}`)
 	f.w.pass()
 	f.w.pass()

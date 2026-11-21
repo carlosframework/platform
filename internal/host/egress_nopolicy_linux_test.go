@@ -96,8 +96,8 @@ const mainNoPolicySnapshot = `{
 
 // mainNoPolicyEdges is control/edges/quiet-harbour.json as main's
 // edgesFileWriteClaims wrote it for noPolicyBoxRows, with %s for its
-// generation.
-const mainNoPolicyEdges = `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"moves_protocol":0,"seeds_protocol":0,"generation":"%s","hosts":{"console.example.com":{"role":"home","platform":false,"account":"abc","app":"console"},"files.example.com":{"role":"home","platform":false,"account":"abc","app":"files"},"old.example.com":{"role":"home","platform":false,"account":"zzz","app":"blog"},"shop-a-long-name-for-an-instance.example.com":{"role":"home","platform":false,"account":"abc","app":"shop"},"shop-a.example.com":{"role":"home","platform":false,"account":"abc","app":"shop"}}}`
+// generation, and each route row's #186 route owner and path marks.
+const mainNoPolicyEdges = `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"moves_protocol":0,"seeds_protocol":0,"generation":"%s","hosts":{"console.example.com":{"role":"home","platform":false,"account":"abc","app":"console","route_account":"abc","route_app":"console","path_front":true,"path_target":true},"files.example.com":{"role":"home","platform":false,"account":"abc","app":"files","route_account":"abc","route_app":"files","path_front":true,"path_target":true},"old.example.com":{"role":"home","platform":false,"account":"zzz","app":"blog","route_account":"zzz","route_app":"blog","path_front":true,"path_target":true},"shop-a-long-name-for-an-instance.example.com":{"role":"home","platform":false,"account":"abc","app":"shop","route_account":"abc","route_app":"shop","path_front":true,"path_target":true},"shop-a.example.com":{"role":"home","platform":false,"account":"abc","app":"shop","route_account":"abc","route_app":"shop","path_front":true,"path_target":true}}}`
 
 // The store requests main made for them: the snapshot's write, the edges
 // file's first pass, and its second, unchanged pass.

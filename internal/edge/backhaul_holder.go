@@ -201,11 +201,15 @@ func (t backhaulHolderTransport) RoundTrip(r *http.Request) (*http.Response, err
 // with a body is never copied here, never marked, and streams as it
 // always has; it gets today's answer from a draining box (§25.8). whole
 // is the (empty) copy on the second attempt.
-func (e *Edge) backhaulAttempt(w http.ResponseWriter, r *http.Request, host, dial, box string, key []byte, owner backhaulOwner, whole *wholeBody) {
+//
+// wireHost is what the hop is signed for and sent as (hopTo); routeHost is
+// the route it is for, and keys every holder, alternative and handover
+// decision (backhaulRouteTo). They are one name except on a path hop.
+func (e *Edge) backhaulAttempt(w http.ResponseWriter, r *http.Request, wireHost, routeHost, dial, box string, key []byte, owner backhaulOwner, whole *wholeBody) {
 	n, ok := nextForwardAttempt(r)
 	if !ok {
 		// I4: never a third attempt.
-		e.logThrottled("backhaul-error "+box, fmt.Sprintf("backhaul %s to %s: no attempt left", host, box))
+		e.logThrottled("backhaul-error "+box, fmt.Sprintf("backhaul %s to %s: no attempt left", hopName(wireHost, routeHost), box))
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
@@ -247,7 +251,7 @@ func (e *Edge) backhaulAttempt(w http.ResponseWriter, r *http.Request, host, dia
 		}
 		ref := resp.Header.Get(holderHeader)
 		if ref != box {
-			e.dropBackhaulHolder(host, box, "holder refusal", owner)
+			e.dropBackhaulHolder(routeHost, box, "holder refusal", owner)
 		}
 		if handover != "" {
 			// §25.5: followed only on a marked first attempt (H2, H3), to a
@@ -262,12 +266,12 @@ func (e *Edge) backhaulAttempt(w http.ResponseWriter, r *http.Request, host, dia
 				return nil
 			}
 			now := time.Now()
-			addr, ok := e.homes.Load().handoverAlternative(host, hRef, box, owner, now)
+			addr, ok := e.homes.Load().handoverAlternative(routeHost, hRef, box, owner, now)
 			if !ok {
 				return nil
 			}
-			if e.backhaulHolders.remember(host, hRef, owner, now) {
-				e.logThrottled("backhaul-holder-learn "+hRef, fmt.Sprintf("backhaul holder learned for %s: %s", host, hRef))
+			if e.backhaulHolders.remember(routeHost, hRef, owner, now) {
+				e.logThrottled("backhaul-holder-learn "+hRef, fmt.Sprintf("backhaul holder learned for %s: %s", routeHost, hRef))
 			}
 			nextDial, nextRef, nextReason = addr, hRef, "handover"
 			return errBackhaulHolder
@@ -280,8 +284,8 @@ func (e *Edge) backhaulAttempt(w http.ResponseWriter, r *http.Request, host, dia
 		if !ok {
 			return nil
 		}
-		if e.backhaulHolders.remember(host, ref, owner, now) {
-			e.logThrottled("backhaul-holder-learn "+ref, fmt.Sprintf("backhaul holder learned for %s: %s", host, ref))
+		if e.backhaulHolders.remember(routeHost, ref, owner, now) {
+			e.logThrottled("backhaul-holder-learn "+ref, fmt.Sprintf("backhaul holder learned for %s: %s", routeHost, ref))
 		}
 		// HTTP/2 supplies a body object even when the request has no body.
 		noBody := r.ContentLength == 0 && len(r.TransferEncoding) == 0
@@ -297,18 +301,18 @@ func (e *Edge) backhaulAttempt(w http.ResponseWriter, r *http.Request, host, dia
 		}
 		var dialErr *forwardConnectError
 		if !connected.Load() && (connectFailed.Load() || errors.As(err, &dialErr)) && r.Context().Err() == nil {
-			e.dropBackhaulHolder(host, box, "connect failure", owner)
+			e.dropBackhaulHolder(routeHost, box, "connect failure", owner)
 			m := e.homes.Load()
 			now := time.Now()
 			m.markBackhaulSuspect(box, now)
 			if retry {
-				if addr, ref, ok := m.backhaulAlternative(host, box, owner, now); ok {
+				if addr, ref, ok := m.backhaulAlternative(routeHost, box, owner, now); ok {
 					nextDial, nextRef, nextReason = addr, ref, "connect fallback"
 					return
 				}
 			}
 		}
-		e.logThrottled("backhaul-error "+box, fmt.Sprintf("backhaul %s to %s (%s): %v", host, box, dial, err))
+		e.logThrottled("backhaul-error "+box, fmt.Sprintf("backhaul %s to %s (%s): %v", hopName(wireHost, routeHost), box, dial, err))
 		w.WriteHeader(http.StatusBadGateway)
 	}
 	// A streamed body is watched for its end: an upstream that answers
@@ -322,17 +326,17 @@ func (e *Edge) backhaulAttempt(w http.ResponseWriter, r *http.Request, host, dia
 			onResponse = func(resp *http.Response) { closeAfterEarlyAnswer(w, r, streamed, resp) }
 		}
 	}
-	e.hopTo(w, r, host, dial, box, key, "backhaul", tr, onError, onResponse)
+	e.hopTo(w, r, wireHost, dial, box, key, "backhaul", tr, onError, onResponse)
 	finishEarlyAnswer(w, streamed)
 	// The refused hop releases its capacity slot before the holder starts a
 	// response that may stream or remain upgraded indefinitely.
 	if nextRef != "" {
-		e.logThrottled("backhaul-retry "+nextRef, fmt.Sprintf("backhaul %s for %s: %s to %s", nextReason, host, box, nextRef))
+		e.logThrottled("backhaul-retry "+nextRef, fmt.Sprintf("backhaul %s for %s: %s to %s", nextReason, hopName(wireHost, routeHost), box, nextRef))
 		// First attempt plus one retry, at most two attempts total. A connect
 		// fallback, a §6.5 holder follow and a handover follow spend the
 		// same budget (nextForwardAttempt). Start with the original context
 		// so trace callbacks cannot accumulate; a marked bodyless request
 		// goes again unmarked.
-		e.backhaulAttempt(w, original, host, nextDial, nextRef, key, owner, whole)
+		e.backhaulAttempt(w, original, wireHost, routeHost, nextDial, nextRef, key, owner, whole)
 	}
 }

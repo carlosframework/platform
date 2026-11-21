@@ -503,7 +503,7 @@ func ReconcileAliasesReport(ctx context.Context, s release.Store, reg *registry.
 	}
 	desired := map[string]bool{}
 	desiredWild := map[string]registry.WildcardDomain{}
-	desiredPaths := map[string]registry.RoutePath{} // key: host + "\x00" + prefix
+	desiredPaths := newPathSet()
 	desiredRegional := map[string]registry.RegionalDomain{}
 	boxRegion := ""
 	if rep != nil {
@@ -602,142 +602,14 @@ func ReconcileAliasesReport(ctx context.Context, s release.Store, reg *registry.
 			}
 		}
 
-		// Path derivation (prefix routing). A claim's Paths map splits its own
-		// hostname's traffic by leading URL segment; each entry names the
-		// hostname of the route that serves that segment.
-		//
-		// Gated on the claim's host being a LOCAL route whose tenancy matches
-		// the claim — the same per-box rule the alias half above follows, and
-		// for the same reason: the prefix map belongs to that route, so a box
-		// that does not serve the route derives nothing.
-		//
-		// The TARGET is resolved through the same local byHost, which makes
-		// co-location a hard constraint of the feature: a prefix's target
-		// route must be homed on the same box as the hostname's own route.
-		// There is no backhaul equivalent for a path target — backhaul fires
-		// on a host miss, and the host resolves fine here — so a target on
-		// another box derives no row anywhere at all. See the unresolved log
-		// below, and design spec §6.
-		//
+		// Path derivation (prefix routing), on every box (derivePaths).
 		// Ordered BEFORE the wildcard section on purpose: Paths is a third
 		// claim capability independent of Wildcard (claims.go's comment on
 		// the field), and the wildcard section below `continue`s for every
 		// non-Wildcard claim — placed after that, a Paths-only claim would
 		// never reach this block.
 		if len(c.Paths) > 0 {
-			hostRt, ok := byHost[c.Host]
-			if strings.HasSuffix(c.Host, sidecarSuffix) {
-				// The alias half's refusal, for the table path-based
-				// routing added afterwards. A route_paths row keyed on a
-				// reserved-suffix hostname is the same mistake in a
-				// different table: it inserts a sidecar's name into the
-				// edge's routing map, and edge.go's Kind check never sees
-				// it because the row it reads is a path row, not a
-				// Kind=="sidecar" route.
-				log.Printf("domains: paths on %s refused: reserved sidecar suffix", c.Host)
-			} else if !ok {
-				// The hostname's own route is not on this box; another box
-				// derives these rows.
-			} else if hostRt.App != c.App || release.RouteAccount(hostRt) != c.Account {
-				log.Printf("domains: paths on %s refused: route belongs to %s/%s, claim says %s/%s",
-					c.Host, release.RouteAccount(hostRt), hostRt.App, c.Account, c.App)
-			} else {
-				// Sorted so the cap below truncates DETERMINISTICALLY: every
-				// box must derive the identical subset, or the same URL would
-				// resolve differently depending on which edge answered.
-				prefixes := make([]string, 0, len(c.Paths))
-				for p := range c.Paths {
-					prefixes = append(prefixes, p)
-				}
-				sort.Strings(prefixes)
-				if len(prefixes) > MaxPathsPerClaim {
-					log.Printf("domains: paths on %s: %d prefixes exceeds the cap of %d, dropping %d in sorted order",
-						c.Host, len(prefixes), MaxPathsPerClaim, len(prefixes)-MaxPathsPerClaim)
-					prefixes = prefixes[:MaxPathsPerClaim]
-				}
-				// Unresolved targets are counted and named ONCE per host per
-				// pass, not logged per prefix: this pass runs every ~2s on
-				// every box, and a 10k-entry map whose targets are all
-				// elsewhere would otherwise write 10k lines every two
-				// seconds. The count is the operator's signal; the first few
-				// names are enough to identify which map is wrong.
-				unresolved := 0
-				var unresolvedEg []string
-				for _, prefix := range prefixes {
-					target := c.Paths[prefix]
-					if !validPathPrefix(prefix) {
-						log.Printf("domains: path %s/%s refused: not a bare path segment", c.Host, prefix)
-						continue
-					}
-					if strings.HasSuffix(target, sidecarSuffix) {
-						// The sharper half of the same refusal, and the one
-						// the account check above cannot make: a sidecar is
-						// the claim's OWN account's, so pointing a prefix at
-						// it passes every tenancy rule this block has. It
-						// must still be refused, because the target is the
-						// one field here that becomes a proxied upstream —
-						// this is the door through which an account could
-						// dial its own undialable member.
-						log.Printf("domains: path %s/%s refused: target %s is under the reserved sidecar suffix — nothing routes to a sidecar",
-							c.Host, prefix, target)
-						continue
-					}
-					tgtRt, ok := byHost[target]
-					// The authorization rule this feature adds: a prefix must
-					// never point another tenant's traffic at your backend.
-					// Account only — an account routing between its own apps
-					// (classic and Go ARE two apps) is the whole use case.
-					// Checked before readiness so a cross-tenant target is
-					// named as cross-tenant rather than swept into the
-					// unresolved count below.
-					if ok && release.RouteAccount(tgtRt) != c.Account {
-						log.Printf("domains: path %s/%s refused: target %s belongs to %s, claim says %s",
-							c.Host, prefix, target, release.RouteAccount(tgtRt), c.Account)
-						continue
-					}
-					if !ok || tgtRt.Status != "ready" {
-						// The target is not a local READY route, which has
-						// three distinct causes with three different
-						// remedies, and the log below cannot tell them apart
-						// from here:
-						//
-						//  1. The target route does not exist anywhere — a
-						//     typo in the published map, or a route deleted
-						//     out from under it. Remedy: fix the map, or
-						//     re-create the route.
-						//  2. The target exists but is HOMED ON ANOTHER BOX.
-						//     byHost holds this box's routes only, and there
-						//     is no backhaul equivalent for a path target
-						//     (backhaul fires on a HOST miss), so nothing
-						//     derives the row anywhere. Remedy: co-locate —
-						//     a prefix's target must be homed on the same box
-						//     as the hostname's own route (design spec §6).
-						//  3. The target is local but not ready yet — a
-						//     route mid-provision. Self-resolving; the row
-						//     appears on the pass after it goes ready.
-						//
-						// No row either way, so the prefix falls through to
-						// the host's own route — the right failure direction
-						// for a migration: a missing destination serves the
-						// ORIGIN, never a 404. Silent traffic is the danger
-						// here, not broken traffic, which is why this is
-						// logged at all.
-						unresolved++
-						if len(unresolvedEg) < 3 && !slices.Contains(unresolvedEg, target) {
-							unresolvedEg = append(unresolvedEg, target)
-						}
-						continue
-					}
-					desiredPaths[c.Host+"\x00"+prefix] = registry.RoutePath{
-						Host: c.Host, Prefix: prefix, Target: target,
-						Account: c.Account, App: c.App,
-					}
-				}
-				if unresolved > 0 {
-					log.Printf("domains: paths on %s: %d prefix(es) name no local ready route (e.g. %s) — the target is missing, or it is homed on another box; a path target must be homed on the SAME box as %s. Those prefixes serve %s's own route.",
-						c.Host, unresolved, strings.Join(unresolvedEg, ", "), c.Host, c.Host)
-				}
-			}
+			derivePaths(c, byHost, desiredPaths)
 		}
 
 		// Wildcard/catch-all derivation. A claim with Catchall but not
@@ -959,33 +831,29 @@ func ReconcileAliasesReport(ctx context.Context, s release.Store, reg *registry.
 	// prefix removed from a republished map disappears here with no delete
 	// verb anywhere. That is exactly how a per-account rollback reaches the
 	// edge.
-	existingPaths, err := reg.ListPaths()
+	//
+	// The same one exception as regional_domains above: a host whose claim
+	// the listing shows but whose body this pass did not read keeps its
+	// rows as they are, and the pass is incomplete. Every box holds every
+	// path-routed host's rows, so dropping them on one failed read and
+	// adding them back on the next would churn the whole map on every box.
+	pathsIncomplete, err := writePaths(reg, desiredPaths, noRemoval, unread)
 	if err != nil {
 		return err
 	}
-	for _, p := range desiredPaths {
-		if err := reg.UpsertPath(p); err != nil {
-			log.Printf("domains: upsert path %s/%s: %v", p.Host, p.Prefix, err)
-			incomplete = true
-		}
-	}
-	for _, p := range existingPaths {
-		if _, ok := desiredPaths[p.Host+"\x00"+p.Prefix]; !ok {
-			if noRemoval {
-				incomplete = true // left for the next ordinary pass
-				continue
-			}
-			if err := reg.DeletePath(p.Host, p.Prefix); err != nil {
-				log.Printf("domains: remove path %s/%s: %v", p.Host, p.Prefix, err)
-				incomplete = true
-			}
-		}
+	if pathsIncomplete {
+		incomplete = true
 	}
 	if rep != nil {
 		rep.Complete = !incomplete
 	}
 	return nil
 }
+
+// upsertPathHook, when set, is called for each route_paths row the reconcile
+// pass is about to upsert (writePaths, pathwrite.go). nil in production; the
+// cost tests count writes with it.
+var upsertPathHook func(registry.RoutePath)
 
 // deriveRegional adds a regional claim's desired regional_domains rows (#447,
 // spec §7.2) for a box in boxRegion: the claim's host and, with Wildcard and
@@ -1138,3 +1006,144 @@ func deriveHAIngressAliases(c Claim, local map[string]registry.Route, deployment
 		add("*." + c.Host)
 	}
 }
+
+// derivePaths adds a claim's route_paths rows to desired. A claim's Paths
+// map splits its own hostname's traffic by leading URL segment; each entry
+// names the hostname of the route that serves that segment.
+//
+// Every box derives every path-routed host's rows (spec §5.1), so a request
+// for the host on any box can select a prefix whose target is homed on any
+// box. Each end is checked here only where this box can see it:
+//
+//   - The host: if it is a local route, its tenancy must match the claim,
+//     the same rule the alias half follows. If it is not, the rows are
+//     still derived; the host's route owner is checked at request time
+//     (§5.3).
+//   - A target: if it is a local route, today's checks stand: another
+//     account's route is refused, and one that is not ready derives
+//     nothing. Any kind passes, a service included; registry.PathTarget is
+//     the cross-box rule and is never applied here (global constraints:
+//     two eligibility rules, never mixed). A target that is not local
+//     derives its row, and the edge checks it at request time (§5.3).
+//
+// The sidecar-suffix refusals and the cap stand on both kinds of box.
+func derivePaths(c Claim, byHost map[string]registry.Route, desired *pathSet) {
+	if strings.HasSuffix(c.Host, sidecarSuffix) {
+		// The alias half's refusal, for the table path-based
+		// routing added afterwards. A route_paths row keyed on a
+		// reserved-suffix hostname is the same mistake in a
+		// different table: it inserts a sidecar's name into the
+		// edge's routing map, and edge.go's Kind check never sees
+		// it because the row it reads is a path row, not a
+		// Kind=="sidecar" route.
+		log.Printf("domains: paths on %s refused: reserved sidecar suffix", c.Host)
+		return
+	}
+	if hostRt, ok := byHost[c.Host]; ok && (hostRt.App != c.App || release.RouteAccount(hostRt) != c.Account) {
+		log.Printf("domains: paths on %s refused: route belongs to %s/%s, claim says %s/%s",
+			c.Host, release.RouteAccount(hostRt), hostRt.App, c.Account, c.App)
+		return
+	}
+	// Sorted so the cap below truncates DETERMINISTICALLY: every box
+	// derives this host's rows, and every box must derive the identical
+	// subset, or the same URL would resolve differently depending on which
+	// edge answered.
+	prefixes := make([]string, 0, len(c.Paths))
+	for p := range c.Paths {
+		prefixes = append(prefixes, p)
+	}
+	sort.Strings(prefixes)
+	if len(prefixes) > MaxPathsPerClaim {
+		log.Printf("domains: paths on %s: %d prefixes exceeds the cap of %d, dropping %d in sorted order",
+			c.Host, len(prefixes), MaxPathsPerClaim, len(prefixes)-MaxPathsPerClaim)
+		prefixes = prefixes[:MaxPathsPerClaim]
+	}
+	// Refusals and unresolved targets are counted and named ONCE per host
+	// per reason per pass, never logged per prefix: this pass runs every
+	// ~2s on every box for every path claim, and the claim's tenant chooses
+	// what its map holds, so a per-prefix line would let one tenant write
+	// 10k lines every two seconds on every box. The count is the operator's
+	// signal; the first few names are enough to identify which map is
+	// wrong.
+	var badPrefix, sidecar, foreign, unready pathTally
+	for _, prefix := range prefixes {
+		target := c.Paths[prefix]
+		if !validPathPrefix(prefix) {
+			badPrefix.add(prefix)
+			continue
+		}
+		if strings.HasSuffix(target, sidecarSuffix) {
+			// The sharper half of the same refusal, and the one the
+			// account check below cannot make: a sidecar is the claim's
+			// OWN account's, so pointing a prefix at it passes every
+			// tenancy rule this function has. It must still be refused,
+			// because the target is the one field here that becomes a
+			// proxied upstream — this is the door through which an
+			// account could dial its own undialable member. Refused by
+			// name, so a box that does not hold the sidecar refuses it
+			// too.
+			sidecar.add(target)
+			continue
+		}
+		if tgtRt, local := byHost[target]; local {
+			// The authorization rule this feature adds: a prefix must
+			// never point another tenant's traffic at your backend.
+			// Account only — an account routing between its own apps
+			// (classic and Go ARE two apps) is the whole use case.
+			// Checked before readiness so a cross-tenant target is named
+			// as cross-tenant rather than swept into the unresolved count
+			// below.
+			if release.RouteAccount(tgtRt) != c.Account {
+				foreign.add(target + " (" + release.RouteAccount(tgtRt) + ")")
+				continue
+			}
+			if tgtRt.Status != "ready" {
+				// A local route mid-provision. Self-resolving: the row
+				// appears on the pass after it goes ready. Until then the
+				// prefix falls through to the host's own route — the right
+				// failure direction for a migration: a missing destination
+				// serves the ORIGIN, never a 404. Silent traffic is the
+				// danger here, not broken traffic, which is why this is
+				// logged at all.
+				unready.add(target)
+				continue
+			}
+		}
+		desired.add(registry.RoutePath{
+			Host: c.Host, Prefix: prefix, Target: target,
+			Account: c.Account, App: c.App,
+		})
+	}
+	if badPrefix.n > 0 {
+		log.Printf("domains: paths on %s: %d prefix(es) refused: not a bare path segment (e.g. %s)",
+			c.Host, badPrefix.n, badPrefix.examples())
+	}
+	if sidecar.n > 0 {
+		log.Printf("domains: paths on %s: %d prefix(es) refused: target is under the reserved sidecar suffix, and nothing routes to a sidecar (e.g. %s)",
+			c.Host, sidecar.n, sidecar.examples())
+	}
+	if foreign.n > 0 {
+		log.Printf("domains: paths on %s: %d prefix(es) refused: target is another account's route here, claim says %s (e.g. %s)",
+			c.Host, foreign.n, c.Account, foreign.examples())
+	}
+	if unready.n > 0 {
+		log.Printf("domains: paths on %s: %d prefix(es) name a local route that is not ready (e.g. %s). Those prefixes serve %s's own route.",
+			c.Host, unready.n, unready.examples(), c.Host)
+	}
+}
+
+// pathTally counts one reason derivePaths skipped a claim's prefixes and
+// keeps the first three distinct names it was given, for one log line.
+type pathTally struct {
+	n  int
+	eg []string
+}
+
+func (t *pathTally) add(name string) {
+	t.n++
+	if len(t.eg) < 3 && !slices.Contains(t.eg, name) {
+		t.eg = append(t.eg, name)
+	}
+}
+
+func (t *pathTally) examples() string { return strings.Join(t.eg, ", ") }

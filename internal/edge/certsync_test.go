@@ -290,7 +290,7 @@ func testIssuerEdge(hosts ...string) *Edge {
 	for _, h := range hosts {
 		m[h] = upstream{}
 	}
-	e.upstreams.Store(&m)
+	e.storeHosts(m)
 	return e
 }
 

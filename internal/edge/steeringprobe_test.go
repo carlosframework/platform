@@ -155,7 +155,7 @@ func TestSteeringArmsTheAppsDomainWildcardParent(t *testing.T) {
 	t.Setenv("CARLOS_DNSIMPLE_TOKEN", "tok")
 
 	e := &Edge{}
-	e.upstreams.Store(&map[string]upstream{})
+	e.storeHosts(map[string]upstream{})
 	w := newWildcardFromEnv(e, cache)
 	if w == nil {
 		t.Fatal("want a manager")

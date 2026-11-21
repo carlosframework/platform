@@ -304,7 +304,7 @@ func (e *Edge) forwardHAFollow(w http.ResponseWriter, r *http.Request, host stri
 	if next.here {
 		return ForwardResult{Outcome: ForwardNotInView, Ref: next.ref, Gen: d.Gen, Kind: d.Kind, PeerGen: d.PeerGen}, true
 	}
-	e.logThrottled("forward-handover "+next.ref, fmt.Sprintf("forward %s: %s handed the request over to %s; sending it there", host, d.Ref, next.ref))
+	e.logThrottled("forward-handover "+next.ref, fmt.Sprintf("forward %s: %s handed the request over to %s; sending it there", hopName(host, rt.Host), d.Ref, next.ref))
 	second := &forwardAttempt{rt: rt, orig: at.orig, whole: at.whole}
 	return e.forwardHANoted(w, r, host, rt, fw, ForwardDecision{Ref: next.ref, Kind: Holder}, second), false
 }
@@ -352,6 +352,12 @@ func (e *Edge) forwardHA(w http.ResponseWriter, r *http.Request, host string, d 
 // included, is relayed as today, without the handover header.
 func (e *Edge) forwardHAObserved(w http.ResponseWriter, r *http.Request, host string, d ForwardDecision, note func(ForwardResult), at *forwardAttempt) ForwardResult {
 	ref := d.Ref
+	// name is how the log lines below name what the forward carries: the
+	// wire host, and the route too when they differ (a path hop, hopName).
+	name := host
+	if at != nil {
+		name = hopName(host, at.rt.Host)
+	}
 	res := ForwardResult{Outcome: ForwardNotInView, Ref: ref, Gen: d.Gen, Kind: d.Kind, PeerGen: d.PeerGen}
 	m := e.homes.Load()
 	if m == nil || hopVerified(r.Context()) {
@@ -363,7 +369,7 @@ func (e *Edge) forwardHAObserved(w http.ResponseWriter, r *http.Request, host st
 	}
 	key := signingKey(m.meshKeys())
 	if len(key) == 0 {
-		e.logThrottled("forward-no-mesh-key", fmt.Sprintf("%s is held on %s but no mesh key is mirrored; serving here", host, ref))
+		e.logThrottled("forward-no-mesh-key", fmt.Sprintf("%s is held on %s but no mesh key is mirrored; serving here", name, ref))
 		return res
 	}
 	res.Outcome = ForwardDone
@@ -389,7 +395,7 @@ func (e *Edge) forwardHAObserved(w http.ResponseWriter, r *http.Request, host st
 				if r.Context().Err() != nil {
 					res.Outcome = ForwardCanceled
 				}
-				e.logThrottled("forward-error "+ref, fmt.Sprintf("forward %s → %s: reading the request body: %v", host, ref, err))
+				e.logThrottled("forward-error "+ref, fmt.Sprintf("forward %s → %s: reading the request body: %v", name, ref, err))
 				w.WriteHeader(http.StatusBadGateway)
 				return res
 			}
@@ -428,18 +434,18 @@ func (e *Edge) forwardHAObserved(w http.ResponseWriter, r *http.Request, host st
 		}
 		var connect *forwardConnectError
 		if errors.Is(err, errForwardDialQueued) && r.Context().Err() == nil {
-			e.logThrottled("forward-queued "+ref, fmt.Sprintf("forward %s → %s (%s): %v; answering 503 + Retry-After: 10", host, ref, dial, err))
+			e.logThrottled("forward-queued "+ref, fmt.Sprintf("forward %s → %s (%s): %v; answering 503 + Retry-After: 10", name, ref, dial, err))
 			answerHolderUnreachable(w, r)
 			return
 		}
 		if errors.As(err, &connect) && r.Context().Err() == nil {
-			e.logThrottled("forward-unreachable "+ref, fmt.Sprintf("forward %s → %s (%s): %v; answering 503 + Retry-After: 10", host, ref, dial, err))
+			e.logThrottled("forward-unreachable "+ref, fmt.Sprintf("forward %s → %s (%s): %v; answering 503 + Retry-After: 10", name, ref, dial, err))
 			res.Outcome = ForwardUnreachable
 			answerHolderUnreachable(w, r)
 			return
 		}
 		// After connecting, or the client left: backhaul's bad gateway.
-		e.logThrottled("forward-error "+ref, fmt.Sprintf("forward %s → %s (%s): %v", host, ref, dial, err))
+		e.logThrottled("forward-error "+ref, fmt.Sprintf("forward %s → %s (%s): %v", name, ref, dial, err))
 		w.WriteHeader(http.StatusBadGateway)
 	}
 	// A body that is not copied streams as today, watched for its end

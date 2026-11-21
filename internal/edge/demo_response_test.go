@@ -138,11 +138,11 @@ func TestDemoPolicyEveryExit(t *testing.T) {
 		names, routes := e.demoNames.Load(), e.upstreams.Load()
 		t.Cleanup(func() { e.demoNames.Store(names); e.upstreams.Store(routes) })
 		e.demoNames.Store(&map[string]bool{})
-		e.upstreams.Store(&map[string]upstream{})
+		e.storeHosts(map[string]upstream{})
 		published := false
 		ctx := &demoPublishContext{Context: context.Background(), publish: func() {
 			published = true
-			e.upstreams.Store(&map[string]upstream{bad.Host: {route: bad, proxy: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			e.storeHosts(map[string]upstream{bad.Host: {route: bad, proxy: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 				t.Error("post-lookup demo dispatched")
 			})}})
 		}}

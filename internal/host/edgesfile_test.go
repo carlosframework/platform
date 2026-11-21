@@ -327,7 +327,7 @@ func TestEdgesFileRawWireBodyMatchesSchema(t *testing.T) {
 	}
 
 	want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"named_pools":[],"burst_notices":true,"ha_handover":1,"capabilities":["names-2"],"moves_protocol":0,"seeds_protocol":0,"addrs":null,"generation":"` +
-		probe.Generation + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
+		probe.Generation + `","hosts":{"app.example.com":{"role":"home","platform":false,"route_account":"bab"}}}`
 	if string(got) != want {
 		t.Fatalf("raw wire body =\n%s\nwant\n%s", got, want)
 	}
@@ -370,7 +370,7 @@ func TestEdgesFileRawWireBodyRegionField(t *testing.T) {
 		}
 		gen := genOf(t, got)
 		want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"named_pools":[],"burst_notices":true,"ha_handover":1,"capabilities":["names-2"],"moves_protocol":0,"seeds_protocol":0,"addrs":null,"generation":"` +
-			gen + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
+			gen + `","hosts":{"app.example.com":{"role":"home","platform":false,"route_account":"bab"}}}`
 		if string(got) != want {
 			t.Fatalf("raw wire body (region unset) =\n%s\nwant\n%s", got, want)
 		}
@@ -389,7 +389,7 @@ func TestEdgesFileRawWireBodyRegionField(t *testing.T) {
 		}
 		gen := genOf(t, got)
 		want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-1","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"named_pools":[],"burst_notices":true,"ha_handover":1,"capabilities":["names-2"],"moves_protocol":0,"seeds_protocol":0,"addrs":null,"generation":"` +
-			gen + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
+			gen + `","hosts":{"app.example.com":{"role":"home","platform":false,"route_account":"bab"}}}`
 		if string(got) != want {
 			t.Fatalf("raw wire body (region set) =\n%s\nwant\n%s", got, want)
 		}
@@ -672,7 +672,7 @@ func TestEdgesFileMarksPlatformRows(t *testing.T) {
 	}
 	// The mark is always written, so a keyless host object can only mean a
 	// pre-mark publisher.
-	if !strings.Contains(string(body), `"stray.acct.apps.test":{"role":"home","platform":false}`) {
+	if !strings.Contains(string(body), `"stray.acct.apps.test":{"role":"home","platform":false,`) {
 		t.Errorf("mark not emitted for an unclassed row: %s", body)
 	}
 }
@@ -941,7 +941,7 @@ func TestEdgesFileRawWireBodyPlacementField(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-2","placement":"uk","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"named_pools":[],"burst_notices":true,"ha_handover":1,"capabilities":["names-2"],"moves_protocol":0,"seeds_protocol":0,"addrs":null,"generation":"` +
-		probe.Generation + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
+		probe.Generation + `","hosts":{"app.example.com":{"role":"home","platform":false,"route_account":"bab"}}}`
 	if string(got) != want {
 		t.Fatalf("raw wire body (placement set) =\n%s\nwant\n%s", got, want)
 	}
@@ -1857,7 +1857,7 @@ func TestEdgesFileAddrsEmptyAndUnreadable(t *testing.T) {
 		return strings.Replace(string(body), probe.Generation, "GEN", 1)
 	}
 	const head = `{"v":1,"box":"%s","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"named_pools":[],"burst_notices":true,"ha_handover":1,"capabilities":["names-2"],"moves_protocol":0,"seeds_protocol":0,`
-	const tail = `,"generation":"GEN","hosts":{"app.example.com":{"role":"home","platform":false}}}`
+	const tail = `,"generation":"GEN","hosts":{"app.example.com":{"role":"home","platform":false,"route_account":"bab"}}}`
 
 	r := &addrsReader{}
 	r.set(nil, "127.0.0.0/8", "127.0.0.1/32", "::1/128")
@@ -2025,7 +2025,7 @@ func TestEdgesFilePublishesThePairAndTargetHost(t *testing.T) {
 	if h := wantEntry(t, "the cert-only parent", hosts, "*.certonly.example.net", 0, 0, ""); h.Role != "wildcard" {
 		t.Errorf("cert-only entry = %+v, want role wildcard", h)
 	}
-	for _, s := range []string{`"incarnation":2,"serving_seq":3}`, `"incarnation":2,"serving_seq":3,"target_host":"shop.example.com"}`} {
+	for _, s := range []string{`"incarnation":2,"serving_seq":3,"route_account":`, `"incarnation":2,"serving_seq":3,"target_host":"shop.example.com"}`} {
 		if !bytes.Contains(body, []byte(s)) {
 			t.Errorf("raw body lacks %s:\n%s", s, body)
 		}

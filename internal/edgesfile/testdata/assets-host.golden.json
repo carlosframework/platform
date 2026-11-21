@@ -8,5 +8,9 @@
     "gen": "0123456789abcdef",
     "at": 1792832400,
     "primary": "shop.example.com"
-  }
+  },
+  "route_account": "abc",
+  "route_app": "shop",
+  "path_front": true,
+  "path_target": true
 }

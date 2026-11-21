@@ -31,7 +31,7 @@ func demoTestProxy(t *testing.T, target string) *httputil.ReverseProxy {
 }
 func demoSetProxy(e *Edge, rt registry.Route, handler http.Handler) {
 	m := map[string]upstream{rt.Host: {route: rt, proxy: handler}}
-	e.upstreams.Store(&m)
+	e.storeHosts(m)
 }
 func demoDo(t *testing.T, base, host, method, path, encoding string) (*http.Response, []byte) {
 	t.Helper()

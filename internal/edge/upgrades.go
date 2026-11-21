@@ -7,8 +7,10 @@ package edge
 //
 // The lock rules (§4.6.1): openUpgrades.mu is never held together with
 // TunnelHub.mu or e.upgradesMu, and nothing runs under it but map
-// operations and lookupUpstreamPath, which is lock-free over the atomically
-// loaded map. A release closes streams, so it never runs under the lock.
+// operations and upgradeSelection, which reads the atomically loaded
+// routing table and takes only leaf locks (the home map's snapshot read
+// lock, the log throttle). A release closes streams, so it never runs under
+// the lock.
 
 import (
 	"context"
@@ -114,6 +116,9 @@ type upgradeReservation struct {
 	path string
 	ten  tenancy
 	tc   *tunnelConn
+	// sel is the admitting request's context: the sweep selects host and
+	// path again as that request was selected (upgradeSelection).
+	sel context.Context
 
 	cancel context.CancelFunc // the stream's context
 	once   sync.Once
@@ -195,8 +200,10 @@ func (o *openUpgrades) remove(r *upgradeReservation) {
 
 // reserveUpgrade takes a reservation for an admitted upgrade on channel
 // connection tc, or refuses it. Under the registry's lock, the current map
-// must still serve a's host and path for a's tenancy (else errTenancyStale)
-// and tc must have fewer than capN upgrades open (else errTunnelBusy).
+// must still serve a's host and path for a's tenancy (else errTenancyStale),
+// selected as the inbound request was (upgradeSelection: a case 3 path
+// target keeps its upgrade while its front holds), and tc must have fewer
+// than capN upgrades open (else errTunnelBusy).
 // Nothing is held after a refusal.
 //
 // It returns the reservation and the stream's context, which release
@@ -209,7 +216,7 @@ func (e *Edge) reserveUpgrade(inbound context.Context, a upgradeAdmission, tc *t
 		o.beforeReserve()
 	}
 	o.mu.Lock()
-	up, ok := e.lookupUpstreamPath(a.Host, a.Path)
+	up, ok := e.upgradeSelection(inbound, a.Host, a.Path)
 	if !ok || a.Tenancy.Arm == ArmNone || up.tenancy != a.Tenancy {
 		o.mu.Unlock()
 		return nil, nil, errTenancyStale
@@ -219,7 +226,7 @@ func (e *Edge) reserveUpgrade(inbound context.Context, a upgradeAdmission, tc *t
 		return nil, nil, errTunnelBusy
 	}
 	ctx, cancel := context.WithCancel(inbound)
-	r := &upgradeReservation{reg: o, host: a.Host, path: a.Path, ten: a.Tenancy, tc: tc, cancel: cancel}
+	r := &upgradeReservation{reg: o, host: a.Host, path: a.Path, ten: a.Tenancy, tc: tc, sel: inbound, cancel: cancel}
 	if o.byHost == nil {
 		o.byHost = make(map[string]map[*upgradeReservation]struct{})
 	}
@@ -249,8 +256,9 @@ func (e *Edge) reserveUpgrade(inbound context.Context, a upgradeAdmission, tc *t
 }
 
 // sweepUpgrades closes every open upgrade the current map no longer serves
-// for the tenancy it was admitted under (spec §4.6.1): its host and path no
-// longer resolve, or resolve to an upstream with another tenancy. Reload
+// for the tenancy it was admitted under (spec §4.6.1): its host and path,
+// selected as the admitting request was (upgradeSelection), no longer
+// resolve, or resolve to an upstream with another tenancy. Reload
 // calls it right after its swap, under reloadMu, so it judges against the
 // map that Reload published.
 //
@@ -265,7 +273,7 @@ func (e *Edge) sweepUpgrades() {
 	o.mu.Lock()
 	for host, set := range o.byHost {
 		for r := range set {
-			if up, ok := e.lookupUpstreamPath(r.host, r.path); ok && up.tenancy == r.ten {
+			if up, ok := e.upgradeSelection(r.sel, r.host, r.path); ok && up.tenancy == r.ten {
 				continue
 			}
 			delete(set, r)

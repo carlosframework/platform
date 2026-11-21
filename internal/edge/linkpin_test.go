@@ -26,13 +26,35 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 )
 
-// The functions besides selectUpstream allowed to call lookupUpstream or
-// lookupUpstreamPath, and why none of them selects where a request goes.
+// The functions allowed to call lookupUpstream or lookupUpstreamPath, and
+// why none of them selects where a request goes. selectUpstream calls
+// neither: it selects through pathMatch (selectionEntrySites).
+// lookupUpstreamPath is a test helper now (pathselect_test.go), so no
+// production function may call it.
 var lookupNonRequestSites = map[string]string{
 	"httpFallbackHandler": "the :80 listener asks only whether this box serves a hostname before redirecting it to https; it never dispatches",
 	"demoTrafficAllowed":  "re-reads the row of a demo route already selected, by that route's own host",
-	"reserveUpgrade":      "the hub's re-check that an admitted tunnel upgrade's host still maps to its tenancy",
-	"sweepUpgrades":       "the reload sweep that closes tunnel upgrades whose host no longer maps to their tenancy",
+}
+
+// The selection functions (pathselect.go, path routes across boxes #186)
+// and the only functions that may call each. Exact: a caller missing here
+// fails, and so does an entry that no longer calls.
+var selectionEntrySites = map[string]map[string]string{
+	"pathMatch": {
+		"selectUpstream": "THE selection: the pinned branch first, then pathMatch on the local map",
+	},
+	"selectAcross": {
+		"selectUpstream": "cases 2 and 3 run only inside the one selection, after the pinned branch and pathMatch, where the arrived-hop rule is settled",
+	},
+	"selectFromServedFront": {
+		"selectAcross": "case 2, after the door check and pathMatch's same-box refusal",
+	},
+	"selectForUnservedFront": {
+		"selectAcross": "case 3, after the door and door-hop checks, with the remote map selectAcross read",
+	},
+	"unservedFrontTarget": {
+		"selectForUnservedFront": "case 3's eligibility of a target served here",
+	},
 }
 
 // The other ways to read the routing map by host, and where each may be
@@ -42,7 +64,7 @@ var mapReadSites = map[string]map[string]string{
 	// lookupIn(m, host): the host half of the lookup, wildcard fallback
 	// included.
 	"lookupIn": {
-		"lookupDemoAware":      "the lookup primitive itself, under lookupUpstream and lookupUpstreamPath",
+		"lookupDemoAware":      "the lookup primitive itself, under lookupUpstream and pathMatch",
 		"importGateAdmit":      "reads the request host's own row only to refuse an import-gated front host; it can only refuse, never pick an upstream",
 		"instanceHostsIn":      "the page cache's purge expansion over hosts an app's response named; a linked request never records a page",
 		"pageRouteEligible":    "the page cache's eligibility of the upstream already selected; never reached by a linked request",
@@ -52,8 +74,8 @@ var mapReadSites = map[string]map[string]string{
 	},
 	// lookupDemoAware(m, host): the demo zone's exact-only lookup.
 	"lookupDemoAware": {
-		"lookupUpstream":     "the lookup primitive",
-		"lookupUpstreamPath": "the lookup primitive",
+		"lookupUpstream": "the lookup primitive",
+		"pathMatch":      "the host half of the selection's local match, so the demo namespace rules hold for every request",
 	},
 	// e.current()[host]: the exact map entry.
 	"current()[]": {
@@ -62,16 +84,29 @@ var mapReadSites = map[string]map[string]string{
 		"pinnedUpstream": "the pin's own exact entry, reached only from selectUpstream",
 		"takeHost":       "the HA take control path, an edge-owned handler a linked request never reaches",
 	},
+	// routeTable.remote: the remote path map (pathremote.go), read or set.
+	// The purge owner check for a front this box does not serve
+	// (purgeOwnsIn, resolvePurgeOwnersIn) joins when it reads the map.
+	"routeTable.remote": {
+		"selectAcross":   "case 3 of the one selection, reached only from selectUpstream",
+		"selectUpstream": "THE selection: whether a host it answers only through a catch-all has a remote map, so case 3 runs for it",
+		"Reload":         "the one publisher of the table (TestReloadIsTheOnlyPublisher) sets it beside hosts",
+	},
 }
 
+// TestSelectUpstreamIsTheOnlySite: selectUpstream is the one function that
+// chooses a request's upstream. The scan pins who calls each lookup and
+// selection function and who reads the routing map by host or its remote
+// map, against the exact lists above.
 func TestSelectUpstreamIsTheOnlySite(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
 	}
 	fset := token.NewFileSet()
-	callers := map[string][]string{}          // enclosing function -> positions
-	reads := map[string]map[string][]string{} // kind -> enclosing function -> positions
+	callers := map[string][]string{}            // enclosing function -> positions
+	entries := map[string]map[string][]string{} // selection function -> enclosing function -> positions
+	reads := map[string]map[string][]string{}   // kind -> enclosing function -> positions
 	note := func(kind, fn string, pos token.Pos) {
 		if reads[kind] == nil {
 			reads[kind] = map[string][]string{}
@@ -100,6 +135,20 @@ func TestSelectUpstreamIsTheOnlySite(t *testing.T) {
 				switch x := n.(type) {
 				case *ast.SelectorExpr:
 					ident = x.Sel
+					if x.Sel.Name == "remote" {
+						note("routeTable.remote", fn.Name.Name, x.Pos())
+					}
+				case *ast.CompositeLit:
+					if typ, ok := x.Type.(*ast.Ident); ok && typ.Name == "routeTable" {
+						for _, elt := range x.Elts {
+							if kv, ok := elt.(*ast.KeyValueExpr); ok {
+								if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "remote" {
+									note("routeTable.remote", fn.Name.Name, kv.Pos())
+								}
+							}
+						}
+					}
+					return true
 				case *ast.Ident:
 					ident = x
 				case *ast.IndexExpr:
@@ -117,6 +166,10 @@ func TestSelectUpstreamIsTheOnlySite(t *testing.T) {
 					callers[fn.Name.Name] = append(callers[fn.Name.Name], fset.Position(ident.Pos()).String())
 				case "lookupIn", "lookupDemoAware":
 					note(ident.Name, fn.Name.Name, ident.Pos())
+				case "pathMatch", "selectAcross", "selectFromServedFront", "selectForUnservedFront", "unservedFrontTarget":
+					if ident == n {
+						entries[ident.Name] = appendSite(entries[ident.Name], fn.Name.Name, fset.Position(ident.Pos()).String())
+					}
 				}
 				return true
 			})
@@ -128,7 +181,8 @@ func TestSelectUpstreamIsTheOnlySite(t *testing.T) {
 				ast.Inspect(gd, func(n ast.Node) bool {
 					if id, ok := n.(*ast.Ident); ok {
 						switch id.Name {
-						case "lookupUpstream", "lookupUpstreamPath", "lookupIn", "lookupDemoAware":
+						case "lookupUpstream", "lookupUpstreamPath", "lookupIn", "lookupDemoAware",
+							"pathMatch", "selectAcross", "selectFromServedFront", "selectForUnservedFront", "unservedFrontTarget":
 							t.Errorf("%s: %s referenced outside a function", fset.Position(id.Pos()), id.Name)
 						}
 					}
@@ -137,8 +191,8 @@ func TestSelectUpstreamIsTheOnlySite(t *testing.T) {
 			}
 		}
 	}
-	if len(callers["selectUpstream"]) == 0 {
-		t.Fatal("selectUpstream does not call lookupUpstreamPath: the scan has nothing to anchor on")
+	if len(entries["pathMatch"]["selectUpstream"]) == 0 {
+		t.Fatal("selectUpstream does not call pathMatch: the scan has nothing to anchor on")
 	}
 	var names []string
 	for fn := range callers {
@@ -146,9 +200,6 @@ func TestSelectUpstreamIsTheOnlySite(t *testing.T) {
 	}
 	sort.Strings(names)
 	for _, fn := range names {
-		if fn == "selectUpstream" {
-			continue
-		}
 		if _, ok := lookupNonRequestSites[fn]; !ok {
 			t.Errorf("%s calls lookupUpstream/lookupUpstreamPath at %v: a request must select its upstream through selectUpstream, so a link pin is honoured", fn, callers[fn])
 		}
@@ -156,6 +207,18 @@ func TestSelectUpstreamIsTheOnlySite(t *testing.T) {
 	for fn := range lookupNonRequestSites {
 		if len(callers[fn]) == 0 {
 			t.Errorf("lookupNonRequestSites lists %s, which no longer calls a lookup: drop it", fn)
+		}
+	}
+	for name, allowed := range selectionEntrySites {
+		for fn, at := range entries[name] {
+			if _, ok := allowed[fn]; !ok {
+				t.Errorf("%s calls %s at %v: a request's upstream is chosen only by selectUpstream", fn, name, at)
+			}
+		}
+		for fn := range allowed {
+			if len(entries[name][fn]) == 0 {
+				t.Errorf("selectionEntrySites[%s] lists %s, which no longer calls it: drop it", name, fn)
+			}
 		}
 	}
 	for kind, allowed := range mapReadSites {
@@ -170,6 +233,15 @@ func TestSelectUpstreamIsTheOnlySite(t *testing.T) {
 			}
 		}
 	}
+}
+
+// appendSite records one position of a call made from fn.
+func appendSite(m map[string][]string, fn, at string) map[string][]string {
+	if m == nil {
+		m = map[string][]string{}
+	}
+	m[fn] = append(m[fn], at)
+	return m
 }
 
 // linkedGet serves GET path on e as a link channel would deliver it, pinned

@@ -370,7 +370,7 @@ func TestWrappedGetCertificateFallsThrough(t *testing.T) {
 
 func TestNewWildcardFromEnv(t *testing.T) {
 	e := &Edge{}
-	e.upstreams.Store(&map[string]upstream{})
+	e.storeHosts(map[string]upstream{})
 	cache := autocert.DirCache(t.TempDir())
 
 	t.Setenv("CARLOS_WILDCARD_DOMAINS", "")
@@ -425,7 +425,7 @@ func TestOnReloadHookFires(t *testing.T) {
 // bound, pinned below.
 func TestCurrentHostsPlatformOnly(t *testing.T) {
 	e := &Edge{}
-	e.upstreams.Store(&map[string]upstream{
+	e.storeHosts(map[string]upstream{
 		"app.acct.oncarlos.com":   {route: registry.Route{Host: "app.acct.oncarlos.com", Platform: true}},
 		"review.bcd.oncarlos.com": {route: registry.Route{Host: "review.bcd.oncarlos.com", Provisioned: true}},
 		"story.example.com":       {route: registry.Route{Host: "story.example.com", Provisioned: true}},

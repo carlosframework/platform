@@ -4,7 +4,7 @@ package edge
 // never served from, or backhauled to, another region. The domains pass
 // writes one regional_domains row per regional claim on every box, naming
 // this box's bound target or none; Reload turns each row into a serve or a
-// deny entry; and regionalGate, called straight after lookupUpstreamPath in
+// deny entry; and regionalGate, called straight after selectUpstream in
 // ServeHTTP, refuses every hop and every deny before any arm that leaves the
 // box (the exact-home backhaul, the far asset catch, the door's Owner dial
 // and the miss arm's backhaul).

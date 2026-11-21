@@ -155,7 +155,15 @@ func TestReloadIsTheOnlyPublisher(t *testing.T) {
 	}
 	only("e.upstreams.Store", stores, 1)
 	only("SetDynamicAuth or SetLinkAuth", dynAuth, 0)
-	only("sweepUpgrades", sweeps, 1)
+	// The sweep's other triggers (ArmHomeMap's, and the home map's wake
+	// through the hook newHomeMap sets) are TestUpgradeInputsHaveSweepTriggers'.
+	var reloadSweeps []site
+	for _, s := range sweeps {
+		if s.fn != "(*Edge).ArmHomeMap" {
+			reloadSweeps = append(reloadSweeps, s)
+		}
+	}
+	only("sweepUpgrades", reloadSweeps, 1)
 	only("reloadMu", reloadMu, 0)
 	if t.Failed() {
 		return

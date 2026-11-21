@@ -251,7 +251,7 @@ func TestReplicaDeadCopyRetriedOnSurvivor(t *testing.T) {
 			}
 		}
 		ups := map[string]upstream{rt.Host: {route: rt, proxy: proxy, viaTunnel: true}}
-		e.upstreams.Store(&ups)
+		e.storeHosts(ups)
 		records := &memRecorder{}
 		e.EnableRequestRecords(records)
 		var body io.Reader
