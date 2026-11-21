@@ -302,7 +302,7 @@ A release-specific note goes here when a release changes something an
 operator needs to check or act on before rolling it. Read the note for
 the release you are about to roll.
 
-**Binary size (#275).** The linux/arm64 platform binary doubled to 77.7 MB in earlier builds because SDK clients were kept whole by the linker. This release is 45.7 MB again, so boxes download about 32 MB less. CI now fails a build over 52 MB.
+**Binary size (#275).** The linux/arm64 platform binary doubled to 77.7 MB in earlier builds because SDK clients were kept whole by the linker. That release was 45.7 MB again, so boxes downloaded about 32 MB less. CI fails a linux/arm64 build over a ceiling, 52 MB at first and 70 MB since 2026-11-14 (v0.41.0 is 65.5 MB). `.amadan/ci.d/20-cross` holds the number and says why each raise was made.
 
 **Pointer digests (#253): writers before readers.** Once a box has verified a channel pointer that carries manifest digests, it refuses pointers for that channel without them. So digests are turned on in order. First upgrade every writer: every console, and every CLI or deploy script that promotes, rolls back or fast-tracks. Then run `carlos channels digests on`. Then watch `carlos channels digests`: a channel marked as written by an old writer means one is still in use. Rolling a writer back below this release stops it writing pointers boxes accept; `carlos channels digests off` suspends digests while it is fixed, but does not clear the boxes that have already seen them. When `carlos channels digests` lists nothing, set `CARLOS_REQUIRE_POINTER_DIGEST=on` in every box's host.env, so a new box refuses old pointers too.
 
@@ -626,6 +626,17 @@ This release adds the app policy (#328, #329). A system operator can let an app'
 - under host claims root writes no allow, and `carlos status --layout` says `not yet supported under claims`. switching claims on resets every allow granted before, and restarts the running units of each host that held one. an allow is honoured only on a box where every row is nested; otherwise `box not wholly nested` names the first row that is not.
 - the console re-checks live allows against the boxes' addresses when a box's address list changes (with `CARLOS_CHANGE_INDEX=read`, and not under host claims), and otherwise every 30 to 33 minutes. it alerts through `CARLOS_ALERT_WEBHOOK` or `CARLOS_ALERT_SNS_TOPIC_ARN`, at most once a day per app and address. with neither set it only logs.
 - memory never changes on a running instance. a larger size's memory applies at the instance's next start or deploy, and a smaller size waits for a cold start. cpu and io change at once. a size above standard is refused when a box the app can run on reports no memory total, or when it is more than a quarter of the smallest such box's memory.
+
+### Seed files and the seeds floor (v0.41.0, 2026-11-21)
+
+This release adds `carlos instances create --seed-file` (#1139), for apps in a region and for apps on a customer fleet. It raises the seeds protocol to 4, and a seeds floor published from this release's console asks protocol 4 of every box in the deployment, for every seed door.
+
+- roll boxes first, everywhere: every region and every customer fleet. each box's `carlos.prev` must be on this release or later too. a box judges `carlos.prev` against the floor's minimum release, and one whose `carlos.prev` is older counts as below the floor.
+- then roll the console, then run `carlos system seeds-floor publish --min-release v0.41.0`. until the floor is published, `--seed-file` is refused, and the old floor keeps `--from`, imports and demo claims working as before.
+- the publish raises the floor to minimum 4 for the whole deployment. from then on the console refuses `carlos instances create --from`, `carlos instances import` and demo claims in any region that has a box below it, until that box rolls. this replaces the minimum 2 in the anonymous demo note below: the same door now publishes 4.
+- a seed file on a customer fleet needs the fleet's one active box on this release, with a fresh heartbeat, keeping each instance in its own directory (the nested layout). a fleet with more than one active box refuses it. the store door now lets a fleet box read `control/seeds-protocol.json`, so it can arm the floor.
+- held event streams: one host can now hold 1,000 streams on a box, up from 64. the box's total comes from its memory instead of a fixed 4,096: about 1,000 on a 1 or 2 GiB box, 2,000 at 4 GiB, 4,000 at 8 GiB, never more than its open-file limit allows. streams that arrive through a fleet or link channel are capped at 64 in all.
+- platform accounts need nothing: a held customer create is retried at most once every 5 minutes, and expired app-bound customer credentials are swept except under `CARLOS_HOST_CLAIM`.
 
 <!-- DEMO-OPERATOR-DOCS: approved by delegation, Luna copy pass, 2026-11-03 (R22). -->
 ### Anonymous demo apps in development
