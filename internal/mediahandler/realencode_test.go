@@ -75,19 +75,6 @@ func init() {
 	}
 }
 
-// fmp4Fixture is one testdata/fmp4 file: its source recipe and the
-// grant it was encoded under.
-type fmp4Fixture struct {
-	file, recipe string
-	grantedMS    int64
-}
-
-var fmp4Fixtures = []fmp4Fixture{
-	{"video.mp4", "fixture-av", 9000},
-	{"video-noaudio.mp4", "fixture-video", 9000},
-	{"audio.mp4", "fixture-audio", 9000},
-}
-
 // realEncode makes name's source, probes and checks it under preset with
 // grantedMS, and runs the preset's encode (video: video and poster;
 // audio: audio, no gain). It answers the facts and the payload.
@@ -179,15 +166,6 @@ func TestRegenerateFMP4Fixtures(t *testing.T) {
 	if err := os.WriteFile(filepath.Join("testdata", "fmp4", "args.txt"), args.Bytes(), 0o644); err != nil {
 		t.Fatal(err)
 	}
-}
-
-// scrubScratch writes the scratch directory as <scratch>.
-func scrubScratch(cfg Config, args []string) []string {
-	out := make([]string, len(args))
-	for i, a := range args {
-		out[i] = strings.ReplaceAll(a, cfg.Scratch, "<scratch>")
-	}
-	return out
 }
 
 // runFFmpegOut runs the real ffmpeg with args split on spaces, its

@@ -193,9 +193,19 @@ run "task_definitions_pass_the_gate" {
   }
   assert {
     condition = alltrue(flatten([for td in aws_ecs_task_definition.engine : [for c in jsondecode(td.container_definitions) :
-      jsonencode(c.linuxParameters.capabilities) == jsonencode({ drop = ["ALL"] })
+      jsonencode(c.linuxParameters.capabilities) == jsonencode({ add = [], drop = ["ALL"] })
     ]]))
     error_message = "every capability dropped and none added"
+  }
+  assert {
+    # ECS answers each of these lists, empty when a definition leaves it out.
+    # A definition that omits one differs from what ECS holds, and the plan
+    # after every apply replaces all four (the media spike, 2026-11-20).
+    condition = alltrue(flatten([for td in aws_ecs_task_definition.engine : [for c in jsondecode(td.container_definitions) :
+      can(length(c.environment)) && can(length(c.mountPoints)) && can(length(c.portMappings))
+      && can(length(c.systemControls)) && can(length(c.volumesFrom)) && can(length(c.linuxParameters.capabilities.add))
+    ]]))
+    error_message = "every list ECS fills in is written out, so the definition is in ECS's form and a second plan changes nothing"
   }
   assert {
     condition = alltrue(flatten([for td in aws_ecs_task_definition.engine : [for c in jsondecode(td.container_definitions) :
@@ -211,9 +221,9 @@ run "task_definitions_pass_the_gate" {
   }
   assert {
     condition = alltrue(flatten([for td in aws_ecs_task_definition.engine : [for c in jsondecode(td.container_definitions) :
-      !can(c.restartPolicy) && !can(c.volumesFrom)
+      !can(c.restartPolicy) && length(c.volumesFrom) == 0 && length(c.portMappings) == 0 && length(c.systemControls) == 0
     ]]))
-    error_message = "no restart policy and no volumesFrom"
+    error_message = "no restart policy, volumesFrom, port mapping or system control"
   }
   assert {
     condition = alltrue([for td in aws_ecs_task_definition.engine :
@@ -224,7 +234,7 @@ run "task_definitions_pass_the_gate" {
   }
   assert {
     condition = alltrue([for td in aws_ecs_task_definition.engine :
-      !can(jsondecode(td.container_definitions)[0].mountPoints)
+      length(jsondecode(td.container_definitions)[0].mountPoints) == 0
       && jsonencode([for m in jsondecode(td.container_definitions)[1].mountPoints : [m.sourceVolume, m.containerPath]]) == jsonencode([["scratch", "/scratch"]])
     ])
     error_message = "scratch is mounted in codec only"
@@ -232,7 +242,7 @@ run "task_definitions_pass_the_gate" {
   assert {
     condition = alltrue([for td in aws_ecs_task_definition.engine :
       jsonencode(jsondecode(td.container_definitions)[1].environment) == jsonencode([{ name = "TMPDIR", value = "/scratch/tmp" }])
-      && !can(jsondecode(td.container_definitions)[0].environment)
+      && length(jsondecode(td.container_definitions)[0].environment) == 0
     ])
     error_message = "codec alone gets TMPDIR"
   }
@@ -430,13 +440,20 @@ run "dns_firewall_allows_three_services_and_blocks_the_rest" {
   command = apply
   assert {
     condition = jsonencode(sort(tolist(aws_route53_resolver_firewall_domain_list.allowed.domains))) == jsonencode(sort([
-      "s3.eu-west-1.amazonaws.com",
-      "*.s3.eu-west-1.amazonaws.com",
-      "api.ecr.eu-west-1.amazonaws.com",
-      "*.dkr.ecr.eu-west-1.amazonaws.com",
-      "logs.eu-west-1.amazonaws.com",
+      "s3.eu-west-1.amazonaws.com.",
+      "*.s3.eu-west-1.amazonaws.com.",
+      "api.ecr.eu-west-1.amazonaws.com.",
+      "*.dkr.ecr.eu-west-1.amazonaws.com.",
+      "logs.eu-west-1.amazonaws.com.",
     ]))
     error_message = "the allow list is S3, the registry and logs in this region"
+  }
+  assert {
+    condition = alltrue([for d in concat(
+      tolist(aws_route53_resolver_firewall_domain_list.allowed.domains),
+      tolist(aws_route53_resolver_firewall_domain_list.everything.domains),
+    ) : endswith(d, ".")])
+    error_message = "names fully qualified, as DNS Firewall lists them, or every plan rewrites both lists"
   }
   assert {
     condition = (
@@ -460,7 +477,7 @@ run "dns_firewall_allows_three_services_and_blocks_the_rest" {
       && aws_route53_resolver_firewall_rule.block.action == "BLOCK"
       && aws_route53_resolver_firewall_rule.block.block_response == "NXDOMAIN"
       && aws_route53_resolver_firewall_rule.block.firewall_domain_list_id == aws_route53_resolver_firewall_domain_list.everything.id
-      && jsonencode(tolist(aws_route53_resolver_firewall_domain_list.everything.domains)) == jsonencode(["*"])
+      && jsonencode(tolist(aws_route53_resolver_firewall_domain_list.everything.domains)) == jsonencode(["*."])
     )
     error_message = "every other name answers NXDOMAIN"
   }

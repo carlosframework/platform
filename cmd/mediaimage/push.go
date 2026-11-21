@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -174,7 +175,26 @@ func send(ctx context.Context, reg *registry, method, target, contentType string
 	return read(resp)
 }
 
+// Every status this file accepts is the one the OCI Distribution
+// Specification v1.1.0 (spec.md, "Endpoints" table, end-2 to end-7) gives
+// for that step, and nothing wider:
+//
+//   - end-3, GET a manifest ("Pulling manifests"): 200, or 404 when absent;
+//   - end-2, HEAD a blob ("Checking if content exists in the registry"):
+//     200, or 404 when absent;
+//   - end-4a, POST to open an upload ("Pushing a blob monolithically", "POST
+//     then PUT"): 202 with a Location;
+//   - end-5, PATCH the bytes ("Pushing a blob in chunks"): 202 with a
+//     Location, and 201 as well, because Amazon ECR answers 201 there (see
+//     uploadBlob);
+//   - end-6, PUT to close the upload with the digest: 201;
+//   - end-7, PUT a manifest ("Pushing Manifests"): 201.
+//
+// Any other answer is an error, so a registry that did something else is
+// never taken for one that stored the image.
+
 // fetchManifest returns the manifest a reference names, nil when absent.
+// OCI distribution spec v1.1.0, end-3 ("Pulling manifests"): 200 or 404.
 func fetchManifest(ctx context.Context, reg *registry, ref string) ([]byte, error) {
 	var data []byte
 	err := send(ctx, reg, http.MethodGet, reg.url("manifests/"+ref), "", nil, 0, func(resp *http.Response) error {
@@ -191,10 +211,10 @@ func fetchManifest(ctx context.Context, reg *registry, ref string) ([]byte, erro
 	return data, err
 }
 
-// expect turns any other status into an error.
-func expect(op string, want int) func(*http.Response) error {
+// expect turns any status but the ones wanted into an error.
+func expect(op string, want ...int) func(*http.Response) error {
 	return func(resp *http.Response) error {
-		if resp.StatusCode != want {
+		if !slices.Contains(want, resp.StatusCode) {
 			return &statusError{Op: op, Code: resp.StatusCode}
 		}
 		return nil
@@ -202,9 +222,11 @@ func expect(op string, want int) func(*http.Response) error {
 }
 
 // uploadBlob sends one blob the registry does not hold yet: open a session,
-// send the bytes in one PATCH, close it with the digest.
+// send the bytes in one PATCH, close it with the digest. The statuses are
+// the OCI distribution spec v1.1.0's for each step (see above fetchManifest).
 func uploadBlob(ctx context.Context, reg *registry, layout string, blob ociDescriptor) error {
 	present := false
+	// end-2, "Checking if content exists in the registry": 200 or 404.
 	err := send(ctx, reg, http.MethodHead, reg.url("blobs/"+blob.Digest), "", nil, 0, func(resp *http.Response) error {
 		switch resp.StatusCode {
 		case http.StatusOK:
@@ -234,11 +256,14 @@ func uploadBlob(ctx context.Context, reg *registry, layout string, blob ociDescr
 		}
 		return loc.String(), nil
 	}
+	// end-4a, "POST then PUT": opening a session MUST answer 202 Accepted
+	// with a Location. 201 is only for a POST that carries the digest
+	// (end-4b) or a mount (end-11), and this POST is neither.
 	start := reg.url("blobs/uploads/")
 	location := ""
 	err = send(ctx, reg, http.MethodPost, start, "", nil, 0, func(resp *http.Response) error {
-		if resp.StatusCode != http.StatusAccepted {
-			return &statusError{Op: "start upload", Code: resp.StatusCode}
+		if err := expect("start upload", http.StatusAccepted)(resp); err != nil {
+			return err
 		}
 		var err error
 		location, err = next(start, resp)
@@ -253,10 +278,16 @@ func uploadBlob(ctx context.Context, reg *registry, layout string, blob ociDescr
 		return err
 	}
 	defer f.Close()
+	// end-5, "Pushing a blob in chunks": the spec says a PATCH MUST answer
+	// 202 Accepted with a Location. Amazon ECR answers 201 Created, with a
+	// Location and a Range (the media spike reproduced it with curl on
+	// 2026-11-20), and a push that refused it could never reach ECR. Other
+	// registry clients accept 201 here for the same reason. Either answer
+	// leaves the session open, so both go on to the closing PUT.
 	current := location
 	err = send(ctx, reg, http.MethodPatch, current, "application/octet-stream", f, blob.Size, func(resp *http.Response) error {
-		if resp.StatusCode != http.StatusAccepted {
-			return &statusError{Op: "upload", Code: resp.StatusCode}
+		if err := expect("upload", http.StatusAccepted, http.StatusCreated)(resp); err != nil {
+			return err
 		}
 		var err error
 		location, err = next(current, resp)
@@ -273,10 +304,13 @@ func uploadBlob(ctx context.Context, reg *registry, layout string, blob ociDescr
 	q := final.Query()
 	q.Set("digest", blob.Digest)
 	final.RawQuery = q.Encode()
+	// end-6, "POST then PUT": closing the session with the digest MUST
+	// answer 201 Created.
 	return send(ctx, reg, http.MethodPut, final.String(), "application/octet-stream", nil, 0, expect("finish upload", http.StatusCreated))
 }
 
-// putManifest writes the manifest under the tag.
+// putManifest writes the manifest under the tag. OCI distribution spec
+// v1.1.0, end-7 ("Pushing Manifests"): 201 Created.
 func putManifest(ctx context.Context, reg *registry, tag string, manifest []byte) error {
 	return send(ctx, reg, http.MethodPut, reg.url("manifests/"+tag), mediaTypeOCIManifest, bytes.NewReader(manifest), int64(len(manifest)), expect("write manifest", http.StatusCreated))
 }

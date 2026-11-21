@@ -17,6 +17,15 @@ locals {
 
   # What both containers share. internal/media/gate.go refuses a revision that
   # differs from this, so a change here must satisfy CheckTaskDefinition.
+  #
+  # Written in the form ECS answers it, or every plan replaces all four
+  # definitions and every apply registers four new revisions (the media
+  # spike, 2026-11-20). ECS fills in an empty list for each list below that a
+  # definition leaves out. The AWS provider treats a missing top-level list
+  # and an empty one as the same, but not capabilities.add, so an absent `add`
+  # never matches ECS's `"add": []`. The empty lists are written out all the
+  # same, so the render is what ECS holds and
+  # TestModuleRendersWhatECSAnswers can compare the two whole.
   engine_container = {
     image                  = local.engine_image
     essential              = true
@@ -24,7 +33,12 @@ locals {
     user                   = "65534:65534"
     readonlyRootFilesystem = true
     stopTimeout            = 30
-    linuxParameters        = { capabilities = { drop = ["ALL"] } }
+    linuxParameters        = { capabilities = { add = [], drop = ["ALL"] } }
+    environment            = []
+    mountPoints            = []
+    portMappings           = []
+    systemControls         = []
+    volumesFrom            = []
   }
 
   codec_logs = var.logs ? {

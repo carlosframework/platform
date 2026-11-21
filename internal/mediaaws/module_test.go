@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -117,6 +119,52 @@ func TestModuleGateWitnessRefusesABrokenDefinition(t *testing.T) {
 		var refused *media.Misconfigured
 		if err := media.CheckTaskDefinition(taskDefinition(td)); !errors.As(err, &refused) {
 			t.Errorf("%s: gate answered %v, want a refusal", name, err)
+		}
+	}
+}
+
+// ecsFilledLists are the lists ECS answers for every container, empty when
+// the registered definition left them out. The media spike saw each of them
+// in the plan after every apply (2026-11-20).
+var ecsFilledLists = []string{"environment", "mountPoints", "portMappings", "systemControls", "volumesFrom"}
+
+// ecsAnswer is a container definition as DescribeTaskDefinition would answer
+// it: the same, with an empty list wherever ECS fills one in.
+func ecsAnswer(container map[string]any) map[string]any {
+	out := maps.Clone(container)
+	for _, key := range ecsFilledLists {
+		if _, ok := out[key]; !ok {
+			out[key] = []any{}
+		}
+	}
+	lp, _ := out["linuxParameters"].(map[string]any)
+	caps, _ := lp["capabilities"].(map[string]any)
+	if _, ok := caps["add"]; caps != nil && !ok {
+		lp, caps = maps.Clone(lp), maps.Clone(caps)
+		caps["add"] = []any{}
+		lp["capabilities"] = caps
+		out["linuxParameters"] = lp
+	}
+	return out
+}
+
+// TestModuleRendersWhatECSAnswers: the module's container definitions are
+// what ECS hands back, so the plan after an apply changes nothing. The AWS
+// provider compares an absent capabilities.add with ECS's empty one as a
+// difference, and every plan replaced all four definitions and registered
+// four new revisions (the media spike, 2026-11-20).
+func TestModuleRendersWhatECSAnswers(t *testing.T) {
+	for class, rendered := range readModuleRender(t).TaskDefinitions {
+		var containers []map[string]any
+		if err := json.Unmarshal([]byte(rendered.ContainerDefinitions), &containers); err != nil {
+			t.Fatalf("%s: %v", class, err)
+		}
+		for _, c := range containers {
+			if want := ecsAnswer(c); !reflect.DeepEqual(c, want) {
+				got, _ := json.Marshal(c)
+				answer, _ := json.Marshal(want)
+				t.Errorf("%s %v: ECS would answer\n%s\nfor the module's\n%s", class, c["name"], answer, got)
+			}
 		}
 	}
 }

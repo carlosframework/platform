@@ -1,9 +1,10 @@
 Where each fixture comes from (plan 3 Task 4; remade in fix round 1,
 when the video encode gained setsar=1 and, with audio, the tpad/trim
-and apad padding).
+and apad padding; replaced on 2026-11-20 by plan 1's spike regeneration).
 
-Made by Debian 13's ffmpeg 7.1.5 (7:7.1.5-0+deb13u1, amd64, unpacked
-without root on docs-t1) with this package's own videoArgs and
+Made by Debian 13's ffmpeg 7.1.5 (7:7.1.5-0+deb13u1, arm64, in the real
+media image at f359ec13, on the spike's arm64 builder; the spike report's
+"Task 3: stand-up and fixtures") with this package's own videoArgs and
 audioArgs: TestRegenerateFMP4Fixtures in realencode_test.go encodes each
 recipe under a 9 s grant through runChild, exactly as the handler does,
 and writes args.txt (the version line, then each file's exact
@@ -32,12 +33,12 @@ args.txt                      the exact ffmpeg arguments of each
 Each file is ftyp, moov, then three moof/mdat pairs (4 s, 4 s, 1 s), no
 free and no mfra box.
 
-Provisional: plan 1's spike makes the same files with the same arguments
-on arm64 (docs/superpowers/reviews/media-spike-fixtures/fmp4/); when its
-report lands, these are replaced by its files and args.txt by its
-recorded muxer flags, and TestReadFMP4Fixtures and
-TestMuxerArgsMatchTheFixtures rerun against them. The box sequence and
-the muxer flags are not expected to depend on the architecture (the mov
-muxer is the same C code), but the encoded bytes, and so the offsets,
-may differ: x264's and the AAC encoder's output is not promised to be
-identical across CPU feature sets.
+The earlier amd64 files (made on docs-t1) were replaced because their
+args.txt predated the audio filter's sample_fmts=fltp, and a check of the
+muxer flags alone did not notice. TestMuxerArgsMatchTheFixtures now
+compares every argument, so a change to videoArgs or audioArgs fails it
+until these files are made again. Against the amd64 files, the spike's
+have the same box sequence, durations and packet timing; packet sizes and
+so the offsets differ, since x264's and the AAC encoder's output is not
+promised to be identical across CPU feature sets. Either architecture
+will do for a remake; arm64 is the engine's.

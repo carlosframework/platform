@@ -677,7 +677,15 @@ type fakeRegistry struct {
 	failDigest bool                      // a manifest read by digest answers 500
 	redirect   string                    // every POST, PATCH and PUT is sent here instead
 	location   func(stage string) string // replaces an upload's Location
-	srv        *httptest.Server
+	// ecr answers a blob PATCH the way Amazon ECR does: 201 Created with a
+	// Location and a Range, where the OCI spec says 202 (media spike,
+	// 2026-11-20).
+	ecr bool
+	// status replaces the success code of a stage: "start" (POST), "data"
+	// (PATCH), "finish" (blob PUT) or "manifest" (manifest PUT). The stage
+	// still does its work, so only the client's reading of it is tested.
+	status map[string]int
+	srv    *httptest.Server
 }
 
 func newFakeRegistry(t *testing.T) *fakeRegistry {
@@ -711,19 +719,30 @@ func (r *fakeRegistry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			w.Header().Set("Location", r.location(stage))
 		}
 	}
+	answer := func(stage string, normal int) {
+		if code, ok := r.status[stage]; ok {
+			normal = code
+		}
+		w.WriteHeader(normal)
+	}
 	path := strings.TrimPrefix(req.URL.Path, "/v2/engine/")
 	switch {
 	case strings.HasPrefix(path, "blobs/uploads/") && req.Method == http.MethodPost:
 		id := strconv.Itoa(len(r.uploads) + 1)
 		r.uploads[id] = nil
 		locate("start", "/v2/engine/blobs/uploads/"+id+"?state=s")
-		w.WriteHeader(http.StatusAccepted)
+		answer("start", http.StatusAccepted)
 	case strings.HasPrefix(path, "blobs/uploads/") && req.Method == http.MethodPatch:
 		id := strings.TrimPrefix(path, "blobs/uploads/")
 		body, _ := io.ReadAll(req.Body)
 		r.uploads[id] = append(r.uploads[id], body...)
 		locate("data", "/v2/engine/blobs/uploads/"+id+"?state=t")
-		w.WriteHeader(http.StatusAccepted)
+		if r.ecr {
+			w.Header().Set("Range", fmt.Sprintf("0-%d", len(r.uploads[id])-1))
+			answer("data", http.StatusCreated)
+			return
+		}
+		answer("data", http.StatusAccepted)
 	case strings.HasPrefix(path, "blobs/uploads/") && req.Method == http.MethodPut:
 		id := strings.TrimPrefix(path, "blobs/uploads/")
 		digest := req.URL.Query().Get("digest")
@@ -732,7 +751,7 @@ func (r *fakeRegistry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		r.blobs[digest] = r.uploads[id]
-		w.WriteHeader(http.StatusCreated)
+		answer("finish", http.StatusCreated)
 	case strings.HasPrefix(path, "blobs/"):
 		data, ok := r.blobs[strings.TrimPrefix(path, "blobs/")]
 		if !ok {
@@ -750,7 +769,7 @@ func (r *fakeRegistry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		r.manifests[ref] = body
 		r.manifests["sha256:"+digestOf(body)] = body
 		w.Header().Set("Docker-Content-Digest", "sha256:"+digestOf(body))
-		w.WriteHeader(http.StatusCreated)
+		answer("manifest", http.StatusCreated)
 	case strings.HasPrefix(path, "manifests/sha256:") && r.failDigest:
 		w.WriteHeader(http.StatusInternalServerError)
 	case strings.HasPrefix(path, "manifests/"):
@@ -1924,6 +1943,71 @@ func TestPushUnderTheReleaseTag(t *testing.T) {
 	}
 	if len(reg.puts) != 1 {
 		t.Fatalf("a repeat push wrote the tag again: %v", reg.puts)
+	}
+}
+
+// TestPushToECR: Amazon ECR answers a blob PATCH with 201 Created, a
+// Location and a Range, where the OCI spec says 202. The media spike's
+// first push failed on it ("upload: HTTP 201").
+func TestPushToECR(t *testing.T) {
+	f := newFixture(t)
+	info := f.build(t)
+	reg := newFakeRegistry(t)
+	reg.password = "s3cret"
+	reg.ecr = true
+
+	digest, err := pushImage(t.Context(), pushOptionsFor(reg, f.out, "v0.40.0"))
+	if err != nil {
+		t.Fatalf("push to an ECR-shaped registry: %v", err)
+	}
+	if digest != info.Digest {
+		t.Fatalf("push printed %s, the build made %s", digest, info.Digest)
+	}
+	m, _ := readLayout(t, f.out)
+	for _, d := range append([]ociDescriptor{m.Config}, m.Layers...) {
+		want, err := os.ReadFile(blobPath(f.out, d.Digest))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(reg.blobs[d.Digest], want) {
+			t.Fatalf("blob %s did not arrive intact", d.Digest)
+		}
+	}
+	if !slices.Equal(reg.puts, []string{"v0.40.0"}) {
+		t.Fatalf("manifest pushed as %v, want only the release tag", reg.puts)
+	}
+}
+
+// TestPushRefusesAnswersTheSpecDoesNotGive: each step accepts the OCI
+// distribution spec's status for it (and ECR's 201 on PATCH) and nothing
+// else. A success code from the wrong step is still a failure.
+func TestPushRefusesAnswersTheSpecDoesNotGive(t *testing.T) {
+	f := newFixture(t)
+	f.build(t)
+	for _, c := range []struct {
+		stage string
+		code  int
+	}{
+		{"start", http.StatusOK},
+		{"start", http.StatusCreated},
+		{"start", http.StatusNoContent},
+		{"data", http.StatusOK},
+		{"data", http.StatusNoContent},
+		{"finish", http.StatusOK},
+		{"finish", http.StatusAccepted},
+		{"finish", http.StatusNoContent},
+		{"manifest", http.StatusOK},
+		{"manifest", http.StatusAccepted},
+	} {
+		t.Run(fmt.Sprintf("%s %d", c.stage, c.code), func(t *testing.T) {
+			reg := newFakeRegistry(t)
+			reg.status = map[string]int{c.stage: c.code}
+			_, err := pushImage(t.Context(), pushOptionsFor(reg, f.out, "v0.40.0"))
+			var status *statusError
+			if !errors.As(err, &status) || status.Code != c.code {
+				t.Fatalf("push = %v, want HTTP %d refused", err, c.code)
+			}
+		})
 	}
 }
 

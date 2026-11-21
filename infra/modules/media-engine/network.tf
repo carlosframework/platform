@@ -209,20 +209,27 @@ resource "aws_vpc_endpoint_policy" "logs" {
 
 # A security group cannot stop queries to the VPC resolver, so this does:
 # the services' names resolve and every other name does not exist.
+#
+# The names are fully qualified, with the trailing dot, because DNS Firewall
+# adds one to every name it stores and lists them that way, and the AWS
+# provider compares them as written (terraform-provider-aws issue 23543; its
+# own acceptance test writes fully qualified names). Without the dot every
+# plan updated both lists in place (the media spike, 2026-11-20), the one-name
+# `everything` list included, so it was the names' form, not their order.
 resource "aws_route53_resolver_firewall_domain_list" "allowed" {
   name = "${var.name}-allowed"
   domains = [
-    "s3.${var.region}.amazonaws.com",
-    "*.s3.${var.region}.amazonaws.com",
-    "api.ecr.${var.region}.amazonaws.com",
-    "*.dkr.ecr.${var.region}.amazonaws.com",
-    "logs.${var.region}.amazonaws.com",
+    "s3.${var.region}.amazonaws.com.",
+    "*.s3.${var.region}.amazonaws.com.",
+    "api.ecr.${var.region}.amazonaws.com.",
+    "*.dkr.ecr.${var.region}.amazonaws.com.",
+    "logs.${var.region}.amazonaws.com.",
   ]
 }
 
 resource "aws_route53_resolver_firewall_domain_list" "everything" {
   name    = "${var.name}-everything"
-  domains = ["*"]
+  domains = ["*."]
 }
 
 resource "aws_route53_resolver_firewall_rule_group" "engine" {

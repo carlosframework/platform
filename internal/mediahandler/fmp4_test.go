@@ -22,8 +22,30 @@ import (
 // args.txt is each one's exact arguments), each beside the real
 // ffprobe's packets for it (stream_index,dts_time,duration_time,size,pos:
 // ffprobe's own order).
-// They stand in for plan 1's spike fixtures until its report
-// (testdata/fmp4/provenance.txt). Nothing here is hand-built.
+// They are plan 1's spike regeneration, made on arm64 in the real media
+// image (testdata/fmp4/provenance.txt). Nothing here is hand-built.
+
+// fmp4Fixture is one testdata/fmp4 file: its source recipe and the
+// grant it was encoded under.
+type fmp4Fixture struct {
+	file, recipe string
+	grantedMS    int64
+}
+
+var fmp4Fixtures = []fmp4Fixture{
+	{"video.mp4", "fixture-av", 9000},
+	{"video-noaudio.mp4", "fixture-video", 9000},
+	{"audio.mp4", "fixture-audio", 9000},
+}
+
+// scrubScratch writes the scratch directory as <scratch>.
+func scrubScratch(cfg Config, args []string) []string {
+	out := make([]string, len(args))
+	for i, a := range args {
+		out[i] = strings.ReplaceAll(a, cfg.Scratch, "<scratch>")
+	}
+	return out
+}
 
 // argsLine is one line of testdata/fmp4/args.txt: a fixture and the
 // exact ffmpeg arguments that made it.
@@ -217,28 +239,50 @@ func TestReadFMP4Fixtures(t *testing.T) {
 	}
 }
 
-// TestMuxerArgsMatchTheFixtures: the muxer settings this package builds
-// today are the ones that made testdata/fmp4 (args.txt), so the
-// fixtures readFMP4 is tested against are what the encodes write.
-// Until plan 1's report records its own, args.txt is the record.
+// TestMuxerArgsMatchTheFixtures: the arguments this package builds today
+// for each fixture's source are, every one of them, the ones that made
+// testdata/fmp4 (args.txt), so the fixtures readFMP4 is tested against
+// are what the encodes write. The muxer flags alone are not enough: the
+// audio filter gained sample_fmts=fltp while args.txt still read the
+// older filter, and a muxer-only check passed (media spike, 2026-11-20).
+// A change to videoArgs or audioArgs fails here until the fixtures are
+// regenerated (TestRegenerateFMP4Fixtures).
 func TestMuxerArgsMatchTheFixtures(t *testing.T) {
-	muxer := func(args []string) map[string]string {
-		m := map[string]string{}
-		for i, a := range args[:len(args)-1] {
-			switch a {
-			case "-f", "-movflags", "-min_frag_duration", "-frag_duration":
-				m[a] = args[i+1] // the last -f is the muxer's
-			}
-		}
-		return m
-	}
 	cfg := Config{Scratch: "/scratch"}
-	f := goodVideo()
-	p := media.Payload{Preset: media.PresetVideo720p, Limits: limitsFor(media.PresetVideo720p)}
-	built := map[string]map[string]string{
-		"video.mp4":         muxer(videoArgs(cfg, f, p, "mov")),
-		"video-noaudio.mp4": muxer(videoArgs(cfg, probeFacts{VideoIndex: 0, AudioIndex: -1, Width: 160, Height: 90}, p, "mov")),
-		"audio.mp4":         muxer(audioArgs(cfg, f, p, "wav", 0)),
+	// Each recipe's source as the real probe answers it, under the 9 s
+	// grant TestRegenerateFMP4Fixtures encodes with (realencode_test.go).
+	av := probeFacts{VideoIndex: 0, AudioIndex: 1, Width: 160, Height: 90, SARNum: 1, SARDen: 1, FPS: 30,
+		VideoCodec: "h264", AudioCodec: "aac", Channels: 2, DurationMS: 9000}
+	videoOnly := probeFacts{VideoIndex: 0, AudioIndex: -1, Width: 160, Height: 90, SARNum: 1, SARDen: 1, FPS: 30,
+		VideoCodec: "h264", DurationMS: 9000}
+	audio := probeFacts{VideoIndex: -1, AudioIndex: 0, AudioCodec: "pcm_s16le", Channels: 2, DurationMS: 9000}
+	payload := func(preset string, grantedMS int64) media.Payload {
+		l := limitsFor(preset)
+		l.GrantedMS = grantedMS
+		return media.Payload{Preset: preset, Limits: l}
+	}
+	// The recipes' demuxer and preset (realencode_test.go's recipes, which
+	// only Linux builds).
+	sources := map[string]struct {
+		facts           probeFacts
+		demuxer, preset string
+	}{
+		"fixture-av":    {av, "mov", media.PresetVideo720p},
+		"fixture-video": {videoOnly, "mov", media.PresetVideo720p},
+		"fixture-audio": {audio, "wav", media.PresetAudioAAC},
+	}
+	built := map[string][]string{}
+	for _, fx := range fmp4Fixtures {
+		src, ok := sources[fx.recipe]
+		if !ok {
+			t.Fatalf("no source for %s's recipe %s", fx.file, fx.recipe)
+		}
+		p := payload(src.preset, fx.grantedMS)
+		if src.preset == media.PresetVideo720p {
+			built[fx.file] = scrubScratch(cfg, videoArgs(cfg, src.facts, p, src.demuxer))
+		} else {
+			built[fx.file] = scrubScratch(cfg, audioArgs(cfg, src.facts, p, src.demuxer, 0))
+		}
 	}
 	lines := strings.Split(strings.TrimSpace(string(readFixture(t, "args.txt"))), "\n")
 	seen := 0
@@ -258,25 +302,13 @@ func TestMuxerArgsMatchTheFixtures(t *testing.T) {
 			t.Fatalf("args.txt names %s", a.File)
 		}
 		seen++
-		if got := muxer(a.Args); !mapsEqual(got, want) {
-			t.Errorf("%s was made with %v; the encode builds %v", a.File, got, want)
+		if !slices.Equal(a.Args, want) {
+			t.Errorf("%s was made with\n%q\nthe encode builds\n%q\nregenerate testdata/fmp4 (provenance.txt)", a.File, a.Args, want)
 		}
 	}
 	if seen != len(built) {
 		t.Errorf("args.txt records %d fixtures, want %d", seen, len(built))
 	}
-}
-
-func mapsEqual(a, b map[string]string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, v := range a {
-		if b[k] != v {
-			return false
-		}
-	}
-	return true
 }
 
 // TestReadFMP4Refuses: one change at a time to a real file, each one
