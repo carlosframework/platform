@@ -211,9 +211,10 @@ type clientAddrKey struct{}
 
 // WithClientAddr marks ctx's request as one from the visitor at addr,
 // whatever its RemoteAddr says, for the attempt limiter. The edge sets it
-// only for a request a linked deployment's hub delivered (linked
-// deployments spec §6.2), whose RemoteAddr is the tunnel's, shared by every
-// visitor: addr is the client address the hub observed.
+// only for a request a hub delivered over a tunnel, a linked deployment's
+// included (linked deployments spec §6.2, #1348), whose RemoteAddr is the
+// tunnel's, shared by every visitor: addr is the client address the hub
+// observed.
 func WithClientAddr(ctx context.Context, addr string) context.Context {
 	return context.WithValue(ctx, clientAddrKey{}, addr)
 }

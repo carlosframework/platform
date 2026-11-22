@@ -471,15 +471,29 @@ func TestLinkPinForwardedFallback(t *testing.T) {
 	}
 	wrong := url.Values{"password": {"nope-nope-nope"}, "next": {"/"}}.Encode()
 	login := func(chain string) int { return serve("POST", gate.LoginPath, chain, wrong).Code }
-	// Ten malformed or missing chains from one peer share the peer's bucket.
-	bad := []string{"198.51.100.7, invalid", "", "-", "x", "invalid, 198.51.100.8"}
-	for i := 0; i < 10; i++ {
-		if code := login(bad[i%len(bad)]); code != http.StatusUnauthorized {
-			t.Fatalf("attempt %d: %d, want 401", i+1, code)
-		}
+	// Eleven malformed or missing chains from one peer share the peer's
+	// bucket of ten: exactly one is refused. They run at once: the bucket
+	// refills a token every six seconds, and eleven bcrypts in a row under
+	// -race take long enough to refill one (#1348). The bucket is spent
+	// before bcrypt runs, so concurrent attempts reach it together.
+	bad := []string{"198.51.100.7, invalid", "", "-", "x", "invalid, 198.51.100.8", "198.51.100.7, also-invalid"}
+	codes := make(chan int, 11)
+	var wg sync.WaitGroup
+	for i := 0; i < 11; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			codes <- login(bad[i%len(bad)])
+		}()
 	}
-	if code := login("198.51.100.7, also-invalid"); code != http.StatusTooManyRequests {
-		t.Fatalf("an 11th malformed attempt from the peer: %d, want 429 (the peer's bucket)", code)
+	wg.Wait()
+	close(codes)
+	count := map[int]int{}
+	for c := range codes {
+		count[c]++
+	}
+	if count[http.StatusUnauthorized] != 10 || count[http.StatusTooManyRequests] != 1 {
+		t.Fatalf("eleven malformed attempts from the peer answered %v, want ten 401s and one 429 (the peer's bucket)", count)
 	}
 	if code := login("198.51.100.9"); code != http.StatusUnauthorized {
 		t.Fatalf("a well-formed visitor through the same peer: %d, want its own 401", code)

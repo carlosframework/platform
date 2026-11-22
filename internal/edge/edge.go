@@ -1937,7 +1937,7 @@ func linkedRequest(ctx context.Context) bool {
 //     Host and X-Forwarded-Host want.PublicHost with X-Forwarded-Proto
 //     https (linkedBackend, setForwarded).
 //   - The visitor: when the hub's X-Forwarded-For is well formed
-//     (linkVisitor: every entry an IP), the chain goes to the app
+//     (hubVisitor: every entry an IP), the chain goes to the app
 //     (setForwarded) and the gate's attempt limiter keys on its last entry,
 //     the client the hub observed (gate.WithClientAddr), not on the
 //     tunnel's address every visitor shares. A malformed or missing header
@@ -1953,7 +1953,7 @@ func linkedRequest(ctx context.Context) bool {
 // the request.
 func (e *Edge) ServeLinked(w http.ResponseWriter, r *http.Request, want LinkedTarget) {
 	ctx := gate.WithPublicHost(withLinkPin(r.Context(), want), want.PublicHost)
-	if visitor, _, ok := linkVisitor(r.Header); ok {
+	if visitor, _, ok := hubVisitor(r.Header); ok {
 		ctx = gate.WithClientAddr(ctx, visitor)
 	}
 	r = r.WithContext(ctx)
@@ -1961,16 +1961,38 @@ func (e *Edge) ServeLinked(w http.ResponseWriter, r *http.Request, want LinkedTa
 	e.ServeHTTP(w, r)
 }
 
-// linkVisitor is a linked request's visitor: the last X-Forwarded-For entry,
-// the client address the hub observed and appended (the hub never passes a
-// client's own X-Forwarded-For on), and the whole chain, normalized. Only a
-// linked request is read this way (ServeLinked, setForwarded): on every
-// other ingress the header is the client's to forge. It accepts the header
+// acceptIngress is ServeHTTP's hop acceptance and its tunnel visitor. A
+// linked request (pinned) is never a hop: its hop vocabulary is dropped
+// unread, as acceptHop drops a client's. Any other request goes through
+// acceptHop. Then a request a tunnel delivered is keyed by the gate's
+// attempt limiter on the client the hub observed, not on the tunnel's
+// address every visitor shares (#1348), as ServeLinked keys a linked one.
+func (e *Edge) acceptIngress(r *http.Request, host string, pinned bool) (*http.Request, bool) {
+	if pinned {
+		dropHopHeaders(r)
+		return r, false
+	}
+	r, hopped := e.acceptHop(r, host)
+	if fromTunnel(r.Context()) {
+		if visitor, _, ok := hubVisitor(r.Header); ok {
+			r = r.WithContext(gate.WithClientAddr(r.Context(), visitor))
+		}
+	}
+	return r, hopped
+}
+
+// hubVisitor is the visitor of a request a hub delivered over a tunnel, a
+// linked one included: the last X-Forwarded-For entry, the client address
+// the hub observed (the hub writes the chain itself in tunnelRewrite and
+// never passes a client's own X-Forwarded-For on), and the whole chain,
+// normalized. Only a tunnelled request is read this way (ServeLinked,
+// ServeHTTP's gate key, setForwarded; #1348): on every other ingress the
+// header is the client's to forge. It accepts the header
 // only when every entry, on every line, is an IP address; anything else
 // (no header, an empty one, an empty or malformed entry anywhere) is false,
 // and the request keeps the connection peer as its client, as any request
 // does.
-func linkVisitor(h http.Header) (visitor, chain string, ok bool) {
+func hubVisitor(h http.Header) (visitor, chain string, ok bool) {
 	lines := h.Values("X-Forwarded-For")
 	if len(lines) == 0 {
 		return "", "", false
@@ -2255,14 +2277,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		demoHopPresent = len(markers) != 0 || len(proofs) != 0
 		demoHopWellFormed = !demoHopPresent || (len(markers) == 1 && markers[0] == "1" && len(proofs) == 1 && proofs[0] != "")
 	}
-	// A linked request is never a hop: its hop vocabulary is dropped
-	// unread, as acceptHop drops a client's.
-	hopped := false
-	if pinned {
-		dropHopHeaders(r)
-	} else {
-		r, hopped = e.acceptHop(r, host)
-	}
+	r, hopped := e.acceptIngress(r, host, pinned)
 	// A probe-burst notice from another edge (burst_notice.go) is answered
 	// here, ahead of every route, so it never reaches a tenant's app. Only a
 	// POST to its path carrying its header is one: anything else, that path

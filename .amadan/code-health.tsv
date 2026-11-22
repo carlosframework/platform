@@ -2186,7 +2186,7 @@ func-lines	internal/console	(*Store).migrate	-	335
 func-lines	internal/console	TestDemoProtectionsSourceToLimitAndTakedown	-	412
 func-lines	internal/console	TestDemoSourceToLiveAndUpdate	-	383
 func-lines	internal/console	TestHAP2ProductionDoors	-	304
-func-lines	internal/edge	(*Edge).ServeHTTP	-	384
+func-lines	internal/edge	(*Edge).ServeHTTP	-	379
 func-lines	internal/edge	TestDemoAPIAliasBoundary	-	360
 func-lines	internal/edge	TestRegionalNameNeverLeavesItsRegion	-	330
 func-lines	internal/edge	TestTunnelWebSocketEndToEnd	-	327

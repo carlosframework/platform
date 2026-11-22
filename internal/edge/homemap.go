@@ -1719,12 +1719,12 @@ func setForwarded(pr *httputil.ProxyRequest) {
 	// A linked request (ServeLinked) reaches its app as the visitor sent it
 	// to the serving side: the public host (linkedBackend has already made
 	// it pr.In.Host, so Host and the proof agree) over https, and, when
-	// linkVisitor accepts it, the hub's X-Forwarded-For chain (normalized),
+	// hubVisitor accepts it, the hub's X-Forwarded-For chain (normalized),
 	// whose last entry is the client the hub observed. A chain it refuses
 	// never reaches the app: SetXForwarded's value, the connection peer,
 	// stays. It is never a door call or a hop.
 	if want, pinned := linkPinFrom(pr.In.Context()); pinned {
-		if _, chain, ok := linkVisitor(pr.In.Header); ok {
+		if _, chain, ok := hubVisitor(pr.In.Header); ok {
 			pr.Out.Header.Set("X-Forwarded-For", chain)
 		}
 		pr.Out.Header.Set("X-Forwarded-Host", want.PublicHost)
@@ -1737,6 +1737,18 @@ func setForwarded(pr *httputil.ProxyRequest) {
 	// which would have arrived over TLS.
 	if _, ok := doorCallerFrom(pr.In.Context()); ok {
 		pr.Out.Header.Set("X-Forwarded-Proto", "https")
+		return
+	}
+	// A request a tunnel delivered (#1348) came from the hub this box
+	// dialled, whose own setForwarded wrote the chain (tunnelRewrite): its
+	// last entry is the client the hub observed, and the tunnel's peer, the
+	// hub, is nobody's client. So the app gets the hub's chain, as a linked
+	// request's app does, when hubVisitor accepts it; a chain it refuses
+	// leaves SetXForwarded's value, the peer. Upgrades ride this proxy too.
+	if fromTunnel(pr.In.Context()) {
+		if _, chain, ok := hubVisitor(pr.In.Header); ok {
+			pr.Out.Header.Set("X-Forwarded-For", chain)
+		}
 		return
 	}
 	if !hopVerified(pr.In.Context()) {
