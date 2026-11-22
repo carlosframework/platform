@@ -214,11 +214,15 @@ func (s *Server) retireDemoLocked(ctx context.Context, d DemoRow, now time.Time,
 			return err
 		}
 		if reason != "claimed" {
-			if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO demo_spent_tokens(hash,reason,spent_at) SELECT claim_token_hash,?,? FROM demo_apps WHERE demo_id=? AND state='anonymous' AND claim_token_hash IS NOT NULL`, reason, now.Unix(), d.ID); err != nil {
+			if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO demo_spent_tokens(hash,reason,spent_at,kind) SELECT claim_token_hash,?,?,CASE claim_code_minted WHEN 1 THEN 'update' ELSE 'token' END FROM demo_apps WHERE demo_id=? AND state='anonymous' AND claim_token_hash IS NOT NULL`, reason, now.Unix(), d.ID); err != nil {
+				return err
+			}
+			if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO demo_spent_tokens(hash,reason,spent_at,kind) SELECT claim_code_hash,?,?,'code' FROM demo_apps WHERE demo_id=? AND state='anonymous' AND claim_code_hash IS NOT NULL`, reason, now.Unix(), d.ID); err != nil {
 				return err
 			}
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE demo_apps SET state='retiring',generation=generation+1,claim_token_hash=NULL,active_job_id='' WHERE demo_id=? AND state='anonymous'`, d.ID); err != nil {
+		// The claim code dies with the update bearer, whatever the reason.
+		if _, err = tx.ExecContext(ctx, `UPDATE demo_apps SET state='retiring',generation=generation+1,claim_token_hash=NULL,claim_code_hash=NULL,active_job_id='' WHERE demo_id=? AND state='anonymous'`, d.ID); err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE demo_jobs SET state='failed',publish_stage='retired' WHERE demo_id=?`, d.ID); err != nil {

@@ -333,12 +333,18 @@ func TestDemoJobAdmissionWiring(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
 		t.Fatal(err)
 	}
-	if response.ClaimToken == "" || response.ClaimAvailable || response.ClaimURL != s.cfg.Origin+"/demo/claim#"+response.ClaimToken {
+	// claimToken is the update bearer; claimUrl's fragment is a separate
+	// claim code for the same demo.
+	code, linked := strings.CutPrefix(response.ClaimURL, s.cfg.Origin+"/demo/claim#")
+	if response.ClaimToken == "" || response.ClaimAvailable || !linked || code == "" || code == response.ClaimToken {
 		t.Fatal("create credential response")
 	}
-	d, err := s.store.LookupDemoToken(t.Context(), response.ClaimToken)
+	d, err := s.store.LookupDemoUpdate(t.Context(), response.ClaimToken)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if claimed, err := s.store.LookupDemoClaim(t.Context(), code); err != nil || claimed.ID != d.ID {
+		t.Fatalf("claim code does not resolve to the created demo: %v", err)
 	}
 	life, _ := s.store.AppLife(d.AccountID, d.App)
 	j, err := s.readDemoJob(t.Context(), response.JobID)
@@ -368,7 +374,7 @@ func TestDemoJobAdmissionWiring(t *testing.T) {
 	if w.Code != 202 || strings.Contains(w.Body.String(), "claimToken") {
 		t.Fatalf("update: %d %s", w.Code, w.Body.String())
 	}
-	next, err := s.store.LookupDemoToken(t.Context(), response.ClaimToken)
+	next, err := s.store.LookupDemoUpdate(t.Context(), response.ClaimToken)
 	if err != nil || next.Generation != 2 || next.ActiveJobID == d.ActiveJobID || next.AssignedBox != d.AssignedBox {
 		t.Fatalf("generation: %+v %v", next, err)
 	}
@@ -1305,7 +1311,9 @@ func TestDemoAnonymousWireContract(t *testing.T) {
 					token, _ = got["claimToken"].(string)
 					firstName = d.Name
 					firstExpiry = got["expiresAt"].(float64)
-					if token == "" || got["claimAvailable"] != false || got["claimUrl"] != s.cfg.Origin+"/demo/claim#"+token {
+					link, _ := got["claimUrl"].(string)
+					code, ok := strings.CutPrefix(link, s.cfg.Origin+"/demo/claim#")
+					if token == "" || got["claimAvailable"] != false || !ok || code == "" || code == token {
 						t.Fatalf("claim reply: %v", got)
 					}
 				} else if got["name"] != firstName || got["expiresAt"] != firstExpiry {

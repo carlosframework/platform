@@ -328,7 +328,7 @@ func TestDemoClaimKeptOperationIsolation(t *testing.T) {
 	if _, err := s.store.ReserveDemo(t.Context(), in); err != nil {
 		t.Fatal(err)
 	}
-	f, flow2 := claimProved(t, s, in.Identity.Token, op.Person)
+	f, flow2 := claimProved(t, s, in.ClaimCode, op.Person)
 	w := claimPost(s, "/api/demo/claims/select", map[string]string{"flowToken": flow2, "accountId": op.Target.Sqid})
 	// Mixed numeric fields require extracting the URL separately.
 	var response struct {

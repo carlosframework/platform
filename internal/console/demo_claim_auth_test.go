@@ -16,7 +16,16 @@ import (
 	"time"
 )
 
+// claimTestServer returns the demo's claim code: the credential its claim
+// link carries. claimTestDemo also returns the admission, whose
+// Identity.Token is the update bearer.
 func claimTestServer(t *testing.T) (*Server, *fakeConsoleMail, string) {
+	t.Helper()
+	s, m, in := claimTestDemo(t)
+	return s, m, in.ClaimCode
+}
+
+func claimTestDemo(t *testing.T) (*Server, *fakeConsoleMail, DemoAdmission) {
 	t.Helper()
 	s := demoTestServer(t)
 	s.demoClaimTestEnabled = true
@@ -35,7 +44,7 @@ func claimTestServer(t *testing.T) (*Server, *fakeConsoleMail, string) {
 	if _, err := s.store.ReserveDemo(t.Context(), in); err != nil {
 		t.Fatal(err)
 	}
-	return s, m, in.Identity.Token
+	return s, m, in
 }
 
 func claimPost(s *Server, path string, fields map[string]string) *httptest.ResponseRecorder {
@@ -112,7 +121,7 @@ func TestDemoClaimProofBinding(t *testing.T) {
 					if _, err := s.store.ReserveDemo(t.Context(), in); err != nil {
 						t.Fatal(err)
 					}
-					otherToken = in.Identity.Token
+					otherToken = in.ClaimCode
 				}
 				target, _ = claimStart(t, s, otherToken, "shop@example.com", "")
 			case "signinCode", "stepupCode":
@@ -168,7 +177,7 @@ func TestDemoClaimProofBinding(t *testing.T) {
 	})
 	t.Run("resendBindingAndExpiry", func(t *testing.T) {
 		s, m, token := claimTestServer(t)
-		d, err := s.store.LookupDemoToken(t.Context(), token)
+		d, err := s.store.LookupDemoClaim(t.Context(), token)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -190,7 +199,7 @@ func TestDemoClaimProofBinding(t *testing.T) {
 		if _, err = s.store.ReserveDemo(t.Context(), in); err != nil {
 			t.Fatal(err)
 		}
-		for _, v := range []struct{ token, email string }{{in.Identity.Token, "shop@example.com"}, {token, "other@example.com"}} {
+		for _, v := range []struct{ token, email string }{{in.ClaimCode, "shop@example.com"}, {token, "other@example.com"}} {
 			_, r := claimStart(t, s, v.token, v.email, flow)
 			if r.Code == 202 {
 				t.Fatal("flow rebound")

@@ -131,7 +131,7 @@ func (s *Server) handleDemoClaimStart(w http.ResponseWriter, r *http.Request) {
 	if !s.demoClaimGate(w, r) {
 		return
 	}
-	fields, ok := demoClaimJSON(w, r, "claimToken", "email", "flowToken")
+	fields, ok := demoClaimJSON(w, r, "claimCode", "claimToken", "email", "flowToken")
 	if !ok {
 		return
 	}
@@ -140,7 +140,18 @@ func (s *Server) handleDemoClaimStart(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, 400, demoClaimBadRequest)
 		return
 	}
-	d, err := s.store.LookupDemoToken(r.Context(), fields["claimToken"])
+	// claimCode is the claim link's fragment. claimToken is the older name for
+	// the same field and carries the same value; send exactly one of them.
+	// Neither accepts the update bearer, except from a demo created before
+	// claim codes, whose link still carries it.
+	credential, named := fields["claimCode"]
+	if legacy, both := fields["claimToken"]; both == named {
+		jsonError(w, 400, demoClaimBadRequest)
+		return
+	} else if !named {
+		credential = legacy
+	}
+	d, err := s.store.LookupDemoClaim(r.Context(), credential)
 	if err != nil {
 		if errors.Is(err, ErrDemoToken) {
 			demoTokenError(w, err)
@@ -163,7 +174,7 @@ func (s *Server) handleDemoClaimStart(w http.ResponseWriter, r *http.Request) {
 	}
 	underCap := s.limits.submit(ip)
 	if s.keymailAddress(r.Context(), address, underCap) {
-		demoClaimReply(w, 200, map[string]any{"state": "browser_required", "claimUrl": s.cfg.Origin + "/demo/claim#" + fields["claimToken"]})
+		demoClaimReply(w, 200, map[string]any{"state": "browser_required", "claimUrl": s.cfg.Origin + "/demo/claim#" + credential})
 		return
 	}
 	if !s.mailReady(r.Context()) {

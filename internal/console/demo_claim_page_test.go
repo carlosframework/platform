@@ -236,7 +236,7 @@ func TestDemoClaimBrowserNextDemo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if w := b.post("/demo/claim/intent", url.Values{"claimToken": {in.Identity.Token}}); w.Code != 303 {
+	if w := b.post("/demo/claim/intent", url.Values{"claimToken": {in.ClaimCode}}); w.Code != 303 {
 		t.Fatalf("next intent: %d %s", w.Code, w.Body)
 	}
 	if b.cookie == old.cookie {

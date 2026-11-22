@@ -48,7 +48,11 @@ func demoTestAdmission(t *testing.T, cfg demo.Config) DemoAdmission {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return DemoAdmission{Identity: id, AccountID: 42, AccountSqid: "shop", Host: id.Name + "." + cfg.Domain, Fleet: cfg.Fleet, IP: "192.0.2.1", Now: time.Now(), Config: cfg, SourceSHA256: sha256.Sum256([]byte("archive")), Client: strings.Repeat("x", 120)}
+	code, err := randomToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return DemoAdmission{Identity: id, ClaimCode: code, AccountID: 42, AccountSqid: "shop", Host: id.Name + "." + cfg.Domain, Fleet: cfg.Fleet, IP: "192.0.2.1", Now: time.Now(), Config: cfg, SourceSHA256: sha256.Sum256([]byte("archive")), Client: strings.Repeat("x", 120)}
 }
 func TestDemoAdmissionDurableAndAtomic(t *testing.T) {
 	t.Run("ceiling", func(t *testing.T) {
@@ -162,7 +166,7 @@ func TestDemoIdentityStored(t *testing.T) {
 	if string(stored) != string(hash[:]) || string(stored) == in.Identity.Token {
 		t.Fatal("persistedToken != SHA256(rawToken)")
 	}
-	got, err := st.LookupDemoToken(t.Context(), in.Identity.Token)
+	got, err := st.LookupDemoUpdate(t.Context(), in.Identity.Token)
 	if err != nil || got.ID != row.ID {
 		t.Fatalf("lookup: %+v %v", got, err)
 	}
@@ -196,7 +200,7 @@ func TestDemoUpdateAuthorityStore(t *testing.T) {
 	if life.ExpiresAt != in.Now.Add(24*time.Hour).Unix() {
 		t.Fatal("update extended expiry")
 	}
-	if _, err := st.LookupDemoToken(t.Context(), "bad"); !errors.Is(err, ErrDemoToken) {
+	if _, err := st.LookupDemoUpdate(t.Context(), "bad"); !errors.Is(err, ErrDemoToken) {
 		t.Fatalf("invalid token: %v", err)
 	}
 	if _, err := st.db.Exec(`UPDATE demo_apps SET update_attempts=0, active_job_id='job' WHERE demo_id=?`, row.ID); err != nil {
@@ -217,7 +221,7 @@ func TestDemoUpdateAuthorityStore(t *testing.T) {
 		t.Fatalf("lock callback: %v", err)
 	}
 	st.db.Exec(`UPDATE apps SET expires_at=? WHERE demo_id=?`, time.Now().Add(-time.Second).Unix(), row.ID)
-	if _, err := st.LookupDemoToken(t.Context(), in.Identity.Token); !errors.Is(err, ErrDemoToken) {
+	if _, err := st.LookupDemoUpdate(t.Context(), in.Identity.Token); !errors.Is(err, ErrDemoToken) {
 		t.Fatalf("expired token: %v", err)
 	}
 }

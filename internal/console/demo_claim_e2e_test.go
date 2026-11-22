@@ -70,7 +70,7 @@ func claimE2ESource(t *testing.T) (*Server, string, DemoRow) {
 		return lsfile.NewReplicaClient(filepath.Join(dataRoot, prefix)), nil
 	})
 	s.seedScratch = newSeedScratch(t.TempDir(), func(string) (int64, error) { return 4 << 30, nil })
-	return s, in.Identity.Token, d
+	return s, in.ClaimCode, d
 }
 
 // The fake builder returns workstation-built bytes through the existing result
@@ -294,7 +294,7 @@ func TestDemoClaimEmailToPermanent(t *testing.T) {
 			if err != nil || life.ExpiresAt != 0 {
 				t.Fatal("not permanent", err)
 			}
-			if _, err = s.store.LookupDemoToken(t.Context(), token); !errors.Is(err, ErrDemoToken) {
+			if _, err = s.store.LookupDemoClaim(t.Context(), token); !errors.Is(err, ErrDemoToken) {
 				t.Fatal("claim token lives", err)
 			}
 			acct, err := s.store.AccountByID(op.Target.AccountID)
@@ -377,7 +377,7 @@ func TestDemoClaimFailureKeepsDemo(t *testing.T) {
 				return
 			}
 			s, m, token := claimTestServer(t)
-			d, err := s.store.LookupDemoToken(t.Context(), token)
+			d, err := s.store.LookupDemoClaim(t.Context(), token)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -416,7 +416,7 @@ func TestDemoClaimFailureKeepsDemo(t *testing.T) {
 			if err != nil || after.ExpiresAt != before.ExpiresAt {
 				t.Fatal("TTL reset", err)
 			}
-			if _, err = s.store.LookupDemoToken(t.Context(), token); err != nil {
+			if _, err = s.store.LookupDemoClaim(t.Context(), token); err != nil {
 				t.Fatal("source token lost", err)
 			}
 		})

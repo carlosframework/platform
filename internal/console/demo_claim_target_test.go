@@ -17,7 +17,7 @@ import (
 
 func claimProved(t *testing.T, s *Server, token, person string) (claimFlow, string) {
 	t.Helper()
-	d, err := s.store.LookupDemoToken(t.Context(), token)
+	d, err := s.store.LookupDemoClaim(t.Context(), token)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +184,7 @@ func TestDemoClaimReservation(t *testing.T) {
 			s, _, token := claimTestServer(t)
 			f, raw := claimProved(t, s, token, "shop@example.com")
 			a := claimAccount(t, s, 501, f.Person, role)
-			d, err := s.store.LookupDemoToken(t.Context(), token)
+			d, err := s.store.LookupDemoClaim(t.Context(), token)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -216,7 +216,7 @@ func TestDemoClaimReservation(t *testing.T) {
 			if w.Code != 202 || !strings.Contains(w.Body.String(), `"phase":"reserved"`) {
 				t.Fatalf("status: %d %s", w.Code, w.Body)
 			}
-			if _, err := s.store.LookupDemoToken(t.Context(), token); err != nil {
+			if _, err := s.store.LookupDemoClaim(t.Context(), token); err != nil {
 				t.Fatalf("source token: %v", err)
 			}
 		})
@@ -232,7 +232,7 @@ func TestDemoClaimReservation(t *testing.T) {
 		if _, err := s.reserveDemoClaim(t.Context(), f, a, regionReq{explicit: "uk", hasExplicit: true}); err == nil {
 			t.Fatal("cross-region accepted")
 		}
-		if _, err := s.store.LookupDemoToken(t.Context(), token); err != nil {
+		if _, err := s.store.LookupDemoClaim(t.Context(), token); err != nil {
 			t.Fatal(err)
 		}
 		if n, err := s.runningThings(t.Context(), a); err != nil || n != 0 {
@@ -475,7 +475,7 @@ func TestDemoClaimReservationStalePolicy(t *testing.T) {
 	s, _, token := claimTestServer(t)
 	f, _ := claimProved(t, s, token, "shop@example.com")
 	a := claimAccount(t, s, 501, f.Person, RoleOwner)
-	d, err := s.store.LookupDemoToken(t.Context(), token)
+	d, err := s.store.LookupDemoClaim(t.Context(), token)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -507,7 +507,7 @@ func TestDemoClaimReservationFlowErasure(t *testing.T) {
 	if _, err := s.store.ReserveDemo(t.Context(), in); err != nil {
 		t.Fatal(err)
 	}
-	g, otherRaw := claimProved(t, s, in.Identity.Token, f.Person)
+	g, otherRaw := claimProved(t, s, in.ClaimCode, f.Person)
 	if _, err := s.reserveDemoClaim(t.Context(), g, a, regionReq{}); err != nil {
 		t.Fatal(err)
 	}

@@ -376,7 +376,9 @@ func (s *Server) handleDemoClaimBrowserIntent(w http.ResponseWriter, r *http.Req
 	if !s.demoClaimBrowserGate(w, r) {
 		return
 	}
-	d, err := s.store.LookupDemoToken(r.Context(), r.PostForm.Get("claimToken"))
+	// The form field keeps its name; it carries the claim link's fragment, a
+	// claim code (or, for a demo created before claim codes, the old token).
+	d, err := s.store.LookupDemoClaim(r.Context(), r.PostForm.Get("claimToken"))
 	if err != nil {
 		if errors.Is(err, ErrDemoToken) {
 			reason, _ := demoTokenRefusal(err)

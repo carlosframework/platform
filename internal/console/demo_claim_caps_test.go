@@ -58,7 +58,7 @@ func TestDemoClaimReservationCaps(t *testing.T) {
 				if !isPlanCap(err) {
 					t.Fatalf("cap: %v", err)
 				}
-				if _, err := s.store.LookupDemoToken(t.Context(), token); err != nil {
+				if _, err := s.store.LookupDemoClaim(t.Context(), token); err != nil {
 					t.Fatal(err)
 				}
 				return
@@ -105,7 +105,7 @@ func TestDemoClaimAccountsFreeAccountAllowance(t *testing.T) {
 	if err != nil || len(accounts) != 1 {
 		t.Fatalf("extra allowance: %v %v", accounts, err)
 	}
-	if _, err := s.store.LookupDemoToken(t.Context(), token); err != nil {
+	if _, err := s.store.LookupDemoClaim(t.Context(), token); err != nil {
 		t.Fatal("selection refusal consumed source", err)
 	}
 }

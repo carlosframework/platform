@@ -189,7 +189,7 @@ func TestDemoClaimSelectStepUpWrongDemo(t *testing.T) {
 				}
 				staleNonce = b.nonce
 			}
-			if w := b.post("/demo/claim/intent", url.Values{"claimToken": {inB.Identity.Token}}); w.Code != 303 {
+			if w := b.post("/demo/claim/intent", url.Values{"claimToken": {inB.ClaimCode}}); w.Code != 303 {
 				t.Fatalf("demo B intent: %d %s", w.Code, w.Body)
 			}
 			if !afterMarker {
@@ -204,7 +204,7 @@ func TestDemoClaimSelectStepUpWrongDemo(t *testing.T) {
 				t.Fatal(err)
 			}
 			flow, err := s.store.demoClaimFlowByHash(t.Context(), hash, time.Now())
-			demoB, lookupErr := s.store.LookupDemoToken(t.Context(), inB.Identity.Token)
+			demoB, lookupErr := s.store.LookupDemoUpdate(t.Context(), inB.Identity.Token)
 			if err != nil || lookupErr != nil || flow.DemoID != demoB.ID || b.nonce == staleNonce {
 				t.Fatalf("manual form is not bound to demo B: %+v %v %v", flow, err, lookupErr)
 			}

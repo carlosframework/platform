@@ -32,7 +32,7 @@ func TestDemoClaimChoiceRendering(t *testing.T) {
 				claimAccount(t, s, int64(501+i), "shop@example.com", RoleOwner)
 			}
 			s.cfg.AppsDomain = "apps.example.com"
-			d, err := s.store.LookupDemoToken(t.Context(), token)
+			d, err := s.store.LookupDemoClaim(t.Context(), token)
 			if err != nil {
 				t.Fatal(err)
 			}

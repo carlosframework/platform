@@ -51,8 +51,13 @@ func TestDemoPublicAPIOrigin(t *testing.T) {
 				if len(got) != 7 || job == "" || got["statusUrl"] != want+"/api/demo/jobs/"+job {
 					t.Error("wrong status URL or response shape")
 				}
-				if token == "" || got["claimUrl"] != s.cfg.Origin+"/demo/claim#"+token {
+				link, _ := got["claimUrl"].(string)
+				code, ok := strings.CutPrefix(link, s.cfg.Origin+"/demo/claim#")
+				if token == "" || !ok || code == token {
 					t.Error("browser claim origin or fragment changed")
+				}
+				if _, err := s.store.LookupDemoClaim(t.Context(), code); err != nil {
+					t.Errorf("claim link fragment is not the claim code: %v", err)
 				}
 			})
 		}

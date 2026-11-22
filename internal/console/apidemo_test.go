@@ -107,7 +107,7 @@ func TestDemoUpdateAuthority(t *testing.T) {
 	if w.Code != 400 {
 		t.Fatalf("update %d %s", w.Code, w.Body.String())
 	}
-	got, err := s.store.LookupDemoToken(t.Context(), in.Identity.Token)
+	got, err := s.store.LookupDemoUpdate(t.Context(), in.Identity.Token)
 	if err != nil || got.ID != row.ID || got.UpdateAttempts != 1 {
 		t.Fatalf("update: %+v %v", got, err)
 	}

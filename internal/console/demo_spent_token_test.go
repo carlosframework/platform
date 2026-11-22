@@ -20,8 +20,12 @@ import (
 func TestDemoSpentTokenSurfaces(t *testing.T) {
 	for _, state := range []string{"expired", "expired-live", "kept", "taken-down", "invalid", "malformed"} {
 		t.Run(state, func(t *testing.T) {
-			s, m, token := claimTestServer(t)
-			d, err := s.store.LookupDemoToken(t.Context(), token)
+			// token is the claim code (the claim link's fragment); bearer is
+			// the update bearer. Each surface sees only its own credential's
+			// spent reason; the other credential reads as plainly invalid.
+			s, m, in := claimTestDemo(t)
+			token, bearer := in.ClaimCode, in.Identity.Token
+			d, err := s.store.LookupDemoClaim(t.Context(), token)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -65,38 +69,58 @@ func TestDemoSpentTokenSurfaces(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "kept":
-				if _, err := s.store.db.Exec(`INSERT INTO demo_spent_tokens(hash,reason,spent_at) SELECT claim_token_hash,'kept',? FROM demo_apps WHERE demo_id=?`, time.Now().Unix(), d.ID); err != nil {
-					t.Fatal(err)
+				for _, q := range []string{
+					`INSERT INTO demo_spent_tokens(hash,reason,spent_at,kind) SELECT claim_token_hash,'kept',?,'update' FROM demo_apps WHERE demo_id=?`,
+					`INSERT INTO demo_spent_tokens(hash,reason,spent_at,kind) SELECT claim_code_hash,'kept',?,'code' FROM demo_apps WHERE demo_id=?`,
+				} {
+					if _, err := s.store.db.Exec(q, time.Now().Unix(), d.ID); err != nil {
+						t.Fatal(err)
+					}
 				}
-				if _, err := s.store.db.Exec(`UPDATE demo_apps SET claim_token_hash=NULL WHERE demo_id=?`, d.ID); err != nil {
+				if _, err := s.store.db.Exec(`UPDATE demo_apps SET claim_token_hash=NULL,claim_code_hash=NULL WHERE demo_id=?`, d.ID); err != nil {
 					t.Fatal(err)
 				}
 			case "invalid":
-				if token[0] == 'A' {
-					token = "B" + token[1:]
-				} else {
-					token = "A" + token[1:]
+				flip := func(v string) string {
+					if v[0] == 'A' {
+						return "B" + v[1:]
+					}
+					return "A" + v[1:]
 				}
+				token, bearer = flip(token), flip(bearer)
 			case "malformed":
 				reason = "invalid"
 				token += "="
+				bearer += "="
 			}
-			row, err := s.store.LookupDemoToken(t.Context(), token)
 			typed := map[string]error{"expired": ErrDemoExpired, "kept": ErrDemoKept, "taken-down": ErrDemoTakenDown, "invalid": ErrDemoToken}
-			if !errors.Is(err, typed[reason]) {
-				t.Errorf("wrong typed error: %v", err)
+			for _, l := range []struct {
+				name   string
+				lookup func(context.Context, string) (DemoRow, error)
+				own    string
+				other  string
+			}{{"claim", s.store.LookupDemoClaim, token, bearer}, {"update", s.store.LookupDemoUpdate, bearer, token}} {
+				row, err := l.lookup(t.Context(), l.own)
+				if !errors.Is(err, typed[reason]) {
+					t.Errorf("%s: wrong typed error: %v", l.name, err)
+				}
+				if !errors.Is(err, ErrDemoToken) || row != (DemoRow{}) {
+					t.Fatalf("%s lookup authorized: %+v %v", l.name, row, err)
+				}
+				// The other door's credential, spent or not, explains nothing.
+				row, err = l.lookup(t.Context(), l.other)
+				if err != ErrDemoToken || row != (DemoRow{}) {
+					t.Fatalf("%s lookup of the other credential: %+v %v", l.name, row, err)
+				}
 			}
-			if !errors.Is(err, ErrDemoToken) || row != (DemoRow{}) {
-				t.Fatalf("lookup authorized: %+v %v", row, err)
-			}
-			check := func(surface string, w *httptest.ResponseRecorder) {
+			check := func(surface string, w *httptest.ResponseRecorder, reason string) {
 				t.Helper()
 				var got map[string]string
 				if w.Code != 401 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got["reason"] != reason {
 					t.Errorf("%s: %d %s; want %s", surface, w.Code, w.Body, reason)
 					return
 				}
-				if surface == "intent" {
+				if strings.HasPrefix(surface, "intent") {
 					if len(got) != 1 {
 						t.Errorf("intent exposed more than reason: %v", got)
 					}
@@ -109,10 +133,15 @@ func TestDemoSpentTokenSurfaces(t *testing.T) {
 			}
 			b := &claimBrowser{t: t, s: s}
 			b.request("GET", "/demo/claim", nil)
-			check("intent", b.post("/demo/claim/intent", url.Values{"claimToken": {token}}))
+			check("intent", b.post("/demo/claim/intent", url.Values{"claimToken": {token}}), reason)
 			_, w = claimStart(t, s, token, "other@example.com", "")
-			check("start", w)
-			check("update", demoRequest(s, "Bearer "+token, "192.0.2.10").ResponseRecorder)
+			check("start", w, reason)
+			check("update", demoRequest(s, "Bearer "+bearer, "192.0.2.10").ResponseRecorder, reason)
+			b.request("GET", "/demo/claim", nil)
+			check("intent with bearer", b.post("/demo/claim/intent", url.Values{"claimToken": {bearer}}), "invalid")
+			_, w = claimStart(t, s, bearer, "other@example.com", "")
+			check("start with bearer", w, "invalid")
+			check("update with code", demoRequest(s, "Bearer "+token, "192.0.2.10").ResponseRecorder, "invalid")
 			if state != "invalid" && state != "malformed" {
 				if w := claimVerify(s, flow, code); w.Code < 400 {
 					t.Fatalf("old flow verified: %d", w.Code)
@@ -151,22 +180,25 @@ func TestDemoSpentTokenClearingPaths(t *testing.T) {
 		t.Run(reason, func(t *testing.T) {
 			var s *Server
 			var d DemoRow
-			var token string
+			var token, code string
 			if reason == "claimed" {
 				server, op, data := claimTransferFixture(t)
 				s = server
 				d, _ = s.store.demoByID(t.Context(), op.DemoID)
 				token, _ = randomToken()
-				raw, _ := base64.RawURLEncoding.DecodeString(token)
-				hash := sha256.Sum256(raw)
-				if _, err := s.store.db.Exec(`UPDATE demo_apps SET claim_token_hash=? WHERE demo_id=?`, hash[:], d.ID); err != nil {
+				code, _ = randomToken()
+				hash, _ := demoSecretHash(token)
+				codeHash, _ := demoSecretHash(code)
+				if _, err := s.store.db.Exec(`UPDATE demo_apps SET claim_token_hash=?,claim_code_hash=? WHERE demo_id=? AND claim_code_minted=1`, hash[:], codeHash[:], d.ID); err != nil {
 					t.Fatal(err)
 				}
 				claimToVerify(t, s, op, data)
 				claimAdvance(t, s, op)
 			} else {
-				s, _, token = claimTestServer(t)
-				d, _ = s.store.LookupDemoToken(t.Context(), token)
+				var in DemoAdmission
+				s, _, in = claimTestDemo(t)
+				token, code = in.Identity.Token, in.ClaimCode
+				d, _ = s.store.LookupDemoUpdate(t.Context(), token)
 				now := time.Now()
 				if reason == "expired" {
 					now = time.Unix(d.CreatedAt+86400, 0)
@@ -177,18 +209,26 @@ func TestDemoSpentTokenClearingPaths(t *testing.T) {
 			}
 			raw, _ := base64.RawURLEncoding.DecodeString(token)
 			hash := sha256.Sum256(raw)
+			codeHash, _ := demoSecretHash(code)
 			check := func() {
 				t.Helper()
-				var live, spent []byte
-				if err := s.store.db.QueryRow(`SELECT claim_token_hash,(SELECT hash FROM demo_spent_tokens WHERE hash=?) FROM demo_apps WHERE demo_id=?`, hash[:], d.ID).Scan(&live, &spent); err != nil {
+				var live, liveCode, spent, spentCode []byte
+				var kind, codeKind string
+				if err := s.store.db.QueryRow(`SELECT claim_token_hash,claim_code_hash,(SELECT hash FROM demo_spent_tokens WHERE hash=?),(SELECT kind FROM demo_spent_tokens WHERE hash=?),(SELECT hash FROM demo_spent_tokens WHERE hash=?),(SELECT kind FROM demo_spent_tokens WHERE hash=?) FROM demo_apps WHERE demo_id=?`, hash[:], hash[:], codeHash[:], codeHash[:], d.ID).Scan(&live, &liveCode, &spent, &kind, &spentCode, &codeKind); err != nil {
 					t.Fatal(err)
 				}
-				if len(live) != 0 || !bytes.Equal(spent, hash[:]) {
-					t.Fatal("spent hash lost or live token retained")
+				if len(live) != 0 || !bytes.Equal(spent, hash[:]) || kind != "update" {
+					t.Fatalf("spent hash lost or live token retained (kind %q)", kind)
+				}
+				if len(liveCode) != 0 || !bytes.Equal(spentCode, codeHash[:]) || codeKind != "code" {
+					t.Fatalf("spent claim code lost or live code retained (kind %q)", codeKind)
 				}
 				want := map[string]error{"expired": ErrDemoExpired, "operator": ErrDemoTakenDown, "claimed": ErrDemoKept}[reason]
-				if _, err := s.store.LookupDemoToken(t.Context(), token); !errors.Is(err, want) || !errors.Is(err, ErrDemoToken) {
+				if _, err := s.store.LookupDemoUpdate(t.Context(), token); !errors.Is(err, want) || !errors.Is(err, ErrDemoToken) {
 					t.Fatalf("spent token reason lost: %v", err)
+				}
+				if _, err := s.store.LookupDemoClaim(t.Context(), code); !errors.Is(err, want) || !errors.Is(err, ErrDemoToken) {
+					t.Fatalf("spent claim code reason lost: %v", err)
 				}
 			}
 			check()
@@ -216,8 +256,11 @@ func TestDemoSpentTokenClearingPaths(t *testing.T) {
 			if err := s.store.WipeDemoAbuse(t.Context(), future); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.store.LookupDemoToken(t.Context(), token); !errors.Is(err, map[string]error{"expired": ErrDemoExpired, "operator": ErrDemoTakenDown, "claimed": ErrDemoKept}[reason]) {
+			if _, err := s.store.LookupDemoUpdate(t.Context(), token); !errors.Is(err, map[string]error{"expired": ErrDemoExpired, "operator": ErrDemoTakenDown, "claimed": ErrDemoKept}[reason]) {
 				t.Fatalf("spent token reason lost after demo wipe: %v", err)
+			}
+			if _, err := s.store.LookupDemoClaim(t.Context(), code); !errors.Is(err, map[string]error{"expired": ErrDemoExpired, "operator": ErrDemoTakenDown, "claimed": ErrDemoKept}[reason]) {
+				t.Fatalf("spent claim code reason lost after demo wipe: %v", err)
 			}
 			if _, err := s.store.demoByID(t.Context(), d.ID); !errors.Is(err, sql.ErrNoRows) {
 				t.Fatalf("purged demo row retained: %v", err)
@@ -255,7 +298,7 @@ func TestDemoSpentTokenMigration(t *testing.T) {
 	if !bytes.Equal(live, in.Identity.TokenHash[:]) || spent != 0 {
 		t.Fatal("migration changed live credential")
 	}
-	if _, err := st.LookupDemoToken(t.Context(), in.Identity.Token); err != nil {
+	if _, err := st.LookupDemoUpdate(t.Context(), in.Identity.Token); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -270,7 +313,7 @@ func TestDemoSpentTokenBrowserHeadless(t *testing.T) {
 		t.Skip("no installed node")
 	}
 	s, _, token := claimTestServer(t)
-	d, err := s.store.LookupDemoToken(t.Context(), token)
+	d, err := s.store.LookupDemoClaim(t.Context(), token)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,7 +342,7 @@ func TestDemoSpentTokenBrowserHeadless(t *testing.T) {
 
 func TestDemoSpentTokenDecode(t *testing.T) {
 	s, _, token := claimTestServer(t)
-	d, err := s.store.LookupDemoToken(t.Context(), token)
+	d, err := s.store.LookupDemoClaim(t.Context(), token)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -309,9 +352,11 @@ func TestDemoSpentTokenDecode(t *testing.T) {
 	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 	noncanonical := token[:42] + string(alphabet[strings.IndexByte(alphabet, token[42])|1])
 	for _, bad := range []string{"", token + "=", token[:42], "!" + token[1:], noncanonical, base64.RawURLEncoding.EncodeToString(make([]byte, 33)), d.ID, d.Name, d.Host} {
-		row, err := s.store.LookupDemoToken(t.Context(), bad)
-		if err != ErrDemoToken || row != (DemoRow{}) {
-			t.Errorf("malformed or non-token lookup: %+v %v", row, err)
+		for _, lookup := range []func(context.Context, string) (DemoRow, error){s.store.LookupDemoClaim, s.store.LookupDemoUpdate} {
+			row, err := lookup(t.Context(), bad)
+			if err != ErrDemoToken || row != (DemoRow{}) {
+				t.Errorf("malformed or non-token lookup: %+v %v", row, err)
+			}
 		}
 	}
 }
@@ -334,7 +379,7 @@ func TestDemoSpentTokenAtomicClearing(t *testing.T) {
 			} else {
 				server, _, token := claimTestServer(t)
 				s = server
-				d, _ = s.store.LookupDemoToken(t.Context(), token)
+				d, _ = s.store.LookupDemoClaim(t.Context(), token)
 				if _, err := s.store.db.Exec(`CREATE TRIGGER fail_after_spend BEFORE UPDATE ON demo_serving BEGIN SELECT RAISE(ABORT,'injected'); END`); err != nil {
 					t.Fatal(err)
 				}
@@ -344,19 +389,22 @@ func TestDemoSpentTokenAtomicClearing(t *testing.T) {
 				}
 				clear = func() error { return s.retireDemoLocked(t.Context(), d, now, reason) }
 			}
-			var before []byte
-			if err := s.store.db.QueryRow(`SELECT claim_token_hash FROM demo_apps WHERE demo_id=?`, d.ID).Scan(&before); err != nil {
+			var before, beforeCode []byte
+			if err := s.store.db.QueryRow(`SELECT claim_token_hash,claim_code_hash FROM demo_apps WHERE demo_id=?`, d.ID).Scan(&before, &beforeCode); err != nil {
 				t.Fatal(err)
+			}
+			if len(beforeCode) != 32 {
+				t.Fatal("fixture demo has no claim code")
 			}
 			if err := clear(); err == nil {
 				t.Fatal("missing injected failure")
 			}
-			var live []byte
+			var live, liveCode []byte
 			var spent, receipts int
-			if err := s.store.db.QueryRow(`SELECT claim_token_hash,(SELECT count(*) FROM demo_spent_tokens),(SELECT count(*) FROM demo_claim_commits WHERE demo_id=d.demo_id) FROM demo_apps d WHERE demo_id=?`, d.ID).Scan(&live, &spent, &receipts); err != nil {
+			if err := s.store.db.QueryRow(`SELECT claim_token_hash,claim_code_hash,(SELECT count(*) FROM demo_spent_tokens),(SELECT count(*) FROM demo_claim_commits WHERE demo_id=d.demo_id) FROM demo_apps d WHERE demo_id=?`, d.ID).Scan(&live, &liveCode, &spent, &receipts); err != nil {
 				t.Fatal(err)
 			}
-			if !bytes.Equal(live, before) || spent != 0 || receipts != 0 {
+			if !bytes.Equal(live, before) || !bytes.Equal(liveCode, beforeCode) || spent != 0 || receipts != 0 {
 				t.Fatal("partial credential spend survived rollback")
 			}
 		})
@@ -388,7 +436,7 @@ func TestDemoSpentTokenRetention(t *testing.T) {
 			if err := st.WipeDemoAbuse(t.Context(), now); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := st.LookupDemoToken(t.Context(), token); err != tc.want {
+			if _, err := st.LookupDemoUpdate(t.Context(), token); err != tc.want {
 				t.Fatalf("lookup: %v; want %v", err, tc.want)
 			}
 			var n int

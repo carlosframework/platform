@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -51,7 +52,10 @@ type DemoAdmission struct {
 	Config                       demo.Config
 	SourceSHA256                 [32]byte
 	Client                       string
-	job                          func(context.Context, *sql.Tx, DemoRow, AppLife) error
+	// ClaimCode is the raw claim code claimUrl carries. It can only start a
+	// claim; Identity.Token stays the update bearer. Only its hash is stored.
+	ClaimCode string `json:"-"`
+	job       func(context.Context, *sql.Tx, DemoRow, AppLife) error
 }
 
 func (s *Store) migrateDemo() error {
@@ -87,6 +91,9 @@ CREATE TABLE IF NOT EXISTS demo_retirements(demo_id TEXT PRIMARY KEY, wire BLOB 
 	if err != nil {
 		return err
 	}
+	if err := s.migrateDemoClaimCode(); err != nil {
+		return err
+	}
 	if err := s.migrateDemoServing(); err != nil {
 		return err
 	}
@@ -103,6 +110,28 @@ CREATE TABLE IF NOT EXISTS demo_retirements(demo_id TEXT PRIMARY KEY, wire BLOB 
 		return err
 	}
 	return s.migrateDemoJobs()
+}
+
+// migrateDemoClaimCode only adds columns (and a partial unique index on the
+// new hash). A row created before the claim code existed keeps
+// claim_code_minted=0 and NULL claim_code_hash: its claim link still carries
+// the update bearer, and LookupDemoClaim accepts that bearer for it alone.
+// demo_spent_tokens.kind says which door a spent hash used to open: 'token'
+// is the old dual-purpose bearer (every row before this column), 'update' a
+// bearer whose demo had a separate claim code, 'code' that claim code.
+func (s *Store) migrateDemoClaimCode() error {
+	ctx := context.Background()
+	for _, stmt := range []string{
+		`ALTER TABLE demo_apps ADD COLUMN claim_code_hash BLOB CHECK(claim_code_hash IS NULL OR length(claim_code_hash)=32)`,
+		`ALTER TABLE demo_apps ADD COLUMN claim_code_minted INTEGER NOT NULL DEFAULT 0 CHECK(claim_code_minted IN (0,1))`,
+		`ALTER TABLE demo_spent_tokens ADD COLUMN kind TEXT NOT NULL DEFAULT 'token' CHECK(kind IN ('token','update','code'))`,
+	} {
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return err
+		}
+	}
+	_, err := s.db.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS demo_apps_claim_code ON demo_apps(claim_code_hash) WHERE claim_code_hash IS NOT NULL`)
+	return err
 }
 
 // demoTx takes SQLite's writer lock before any admission reads. It serialises
@@ -226,6 +255,10 @@ func (s *Store) ReserveDemo(ctx context.Context, in DemoAdmission) (DemoRow, err
 		return zero, ErrDemoToken
 	}
 	hash := sha256.Sum256(raw)
+	codeHash, ok := demoSecretHash(in.ClaimCode)
+	if !ok || subtle.ConstantTimeCompare(codeHash[:], hash[:]) == 1 {
+		return zero, demo.ErrConfig
+	}
 	id, err := base64.RawURLEncoding.Strict().DecodeString(in.Identity.ID)
 	if err != nil || len(id) != 16 || !c.Enabled || !c.EdgeProtections || c.Validate() != nil || in.AccountID == OpsAccountID || in.AccountSqid != c.Account || in.Fleet != c.Fleet || in.Host != in.Identity.Name+"."+c.Domain || !demo.ValidPublicName(in.Identity.Name) || in.Identity.App != demo.AppPrefix+in.Identity.Name || subtle.ConstantTimeCompare(hash[:], in.Identity.TokenHash[:]) != 1 || in.Now.IsZero() {
 		return zero, demo.ErrConfig
@@ -278,7 +311,7 @@ func (s *Store) ReserveDemo(ctx context.Context, in DemoAdmission) (DemoRow, err
 	if len(client) > 100 {
 		client = strings.ToValidUTF8(client[:100], "")
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO demo_apps(demo_id,account_id,account_sqid,app,name,host,fleet,claim_token_hash,created_at,creating_ip,source_sha256,client) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, in.Identity.ID, in.AccountID, in.AccountSqid, in.Identity.App, in.Identity.Name, in.Host, in.Fleet, hash[:], in.Now.Unix(), ip, in.SourceSHA256[:], client)
+	_, err = tx.ExecContext(ctx, `INSERT INTO demo_apps(demo_id,account_id,account_sqid,app,name,host,fleet,claim_token_hash,claim_code_hash,claim_code_minted,created_at,creating_ip,source_sha256,client) VALUES(?,?,?,?,?,?,?,?,?,1,?,?,?,?)`, in.Identity.ID, in.AccountID, in.AccountSqid, in.Identity.App, in.Identity.Name, in.Host, in.Fleet, hash[:], codeHash[:], in.Now.Unix(), ip, in.SourceSHA256[:], client)
 	if err != nil {
 		return zero, err
 	}
@@ -328,17 +361,29 @@ func (s *Store) demoByID(ctx context.Context, id string) (DemoRow, error) {
 	return scanDemo(s.db.QueryRowContext(ctx, `SELECT `+demoCols+` FROM demo_apps WHERE demo_id=?`, id))
 }
 
-func (s *Store) LookupDemoToken(ctx context.Context, token string) (DemoRow, error) {
-	raw, err := base64.RawURLEncoding.Strict().DecodeString(token)
+// demoSecretHash decodes a 32-byte base64url secret (update bearer or claim
+// code) and returns the SHA-256 the store keeps. The raw value is never stored.
+func demoSecretHash(secret string) ([32]byte, bool) {
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(secret)
 	if err != nil || len(raw) != 32 {
+		return [32]byte{}, false
+	}
+	return sha256.Sum256(raw), true
+}
+
+// LookupDemoUpdate resolves the update bearer (the create response's
+// claimToken). A claim code is never in claim_token_hash, so it cannot update;
+// a spent claim code explains nothing here either.
+func (s *Store) LookupDemoUpdate(ctx context.Context, token string) (DemoRow, error) {
+	hash, ok := demoSecretHash(token)
+	if !ok {
 		return DemoRow{}, ErrDemoToken
 	}
-	hash := sha256.Sum256(raw)
 	var id string
 	var stored []byte
-	err = s.db.QueryRowContext(ctx, `SELECT demo_id,claim_token_hash FROM demo_apps WHERE claim_token_hash=?`, hash[:]).Scan(&id, &stored)
+	err := s.db.QueryRowContext(ctx, `SELECT demo_id,claim_token_hash FROM demo_apps WHERE claim_token_hash=?`, hash[:]).Scan(&id, &stored)
 	if errors.Is(err, sql.ErrNoRows) {
-		return DemoRow{}, s.spentDemoTokenError(ctx, hash[:])
+		return DemoRow{}, s.spentDemoTokenError(ctx, hash[:], "token", "update")
 	}
 	if err != nil {
 		return DemoRow{}, err
@@ -346,6 +391,38 @@ func (s *Store) LookupDemoToken(ctx context.Context, token string) (DemoRow, err
 	if subtle.ConstantTimeCompare(hash[:], stored) != 1 {
 		return DemoRow{}, ErrDemoToken
 	}
+	return s.liveDemo(ctx, id)
+}
+
+// LookupDemoClaim resolves the credential a claim link carries. A demo minted
+// with a claim code accepts only that code, and only while its update bearer
+// is unspent, so the code dies exactly when the bearer does. A demo created
+// before claim codes existed (claim_code_minted=0) has the update bearer in its
+// link, and only such a row accepts the bearer here.
+func (s *Store) LookupDemoClaim(ctx context.Context, credential string) (DemoRow, error) {
+	hash, ok := demoSecretHash(credential)
+	if !ok {
+		return DemoRow{}, ErrDemoToken
+	}
+	var id string
+	var stored []byte
+	err := s.db.QueryRowContext(ctx, `SELECT demo_id,claim_code_hash FROM demo_apps WHERE claim_code_hash=? AND claim_code_minted=1 AND claim_token_hash IS NOT NULL`, hash[:]).Scan(&id, &stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = s.db.QueryRowContext(ctx, `SELECT demo_id,claim_token_hash FROM demo_apps WHERE claim_token_hash=? AND claim_code_minted=0 AND claim_code_hash IS NULL`, hash[:]).Scan(&id, &stored)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return DemoRow{}, s.spentDemoTokenError(ctx, hash[:], "token", "code")
+	}
+	if err != nil {
+		return DemoRow{}, err
+	}
+	if subtle.ConstantTimeCompare(hash[:], stored) != 1 {
+		return DemoRow{}, ErrDemoToken
+	}
+	return s.liveDemo(ctx, id)
+}
+
+func (s *Store) liveDemo(ctx context.Context, id string) (DemoRow, error) {
 	row, err := s.demoByID(ctx, id)
 	if err != nil {
 		return DemoRow{}, err
@@ -364,17 +441,20 @@ func (s *Store) LookupDemoToken(ctx context.Context, token string) (DemoRow, err
 }
 
 // Spent hashes explain a refusal only; this path never returns a demo row.
-func (s *Store) spentDemoTokenError(ctx context.Context, hash []byte) error {
+// kinds limits the explanation to the credentials the caller's door accepts,
+// so a spent claim code reads as invalid at update and a spent update bearer
+// reads as invalid at claim.
+func (s *Store) spentDemoTokenError(ctx context.Context, hash []byte, kinds ...string) error {
 	var stored []byte
-	var reason string
-	err := s.db.QueryRowContext(ctx, `SELECT hash,reason FROM demo_spent_tokens WHERE hash=?`, hash).Scan(&stored, &reason)
+	var reason, kind string
+	err := s.db.QueryRowContext(ctx, `SELECT hash,reason,kind FROM demo_spent_tokens WHERE hash=?`, hash).Scan(&stored, &reason, &kind)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrDemoToken
 	}
 	if err != nil {
 		return err
 	}
-	if subtle.ConstantTimeCompare(hash, stored) != 1 {
+	if subtle.ConstantTimeCompare(hash, stored) != 1 || !slices.Contains(kinds, kind) {
 		return ErrDemoToken
 	}
 	switch reason {

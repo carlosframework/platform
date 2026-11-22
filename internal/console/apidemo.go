@@ -354,7 +354,8 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 			demoError(w, ErrDemoToken)
 			return
 		}
-		row, lookupErr := s.store.LookupDemoToken(r.Context(), parts[1])
+		// Only the update bearer passes here; a claim code is refused.
+		row, lookupErr := s.store.LookupDemoUpdate(r.Context(), parts[1])
 		if lookupErr != nil {
 			demoTokenError(w, lookupErr)
 			return
@@ -461,15 +462,23 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 	}
 	var row DemoRow
 	var identity demo.Identity
+	var claimCode string
 	if update == nil {
 		sum := sha256.Sum256(src.Archive)
 		in := DemoAdmission{Config: s.cfg.Demo, IP: clientIP(), Now: time.Now(), SourceSHA256: sum, Client: r.Header.Get("X-Carlos-Client")}
+		// The claim link carries its own code, so handing the person that
+		// link never shows them, or the agent's transcript, the update bearer.
+		if in.ClaimCode, err = randomToken(); err != nil {
+			demoError(w, err)
+			return
+		}
 		in.job = func(ctx context.Context, tx *sql.Tx, d DemoRow, life AppLife) error {
 			expiresAt = life.ExpiresAt
 			_, err := s.insertDemoJob(ctx, tx, d, life, src)
 			return err
 		}
 		row, identity, err = s.reserveFreshDemo(r.Context(), in)
+		claimCode = in.ClaimCode
 	} else {
 		row = *update
 	}
@@ -489,7 +498,7 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 	if update == nil {
 		response["claimAvailable"] = s.demoClaimEnabled()
 		response["claimToken"] = identity.Token
-		response["claimUrl"] = strings.TrimRight(s.cfg.Origin, "/") + "/demo/claim#" + identity.Token
+		response["claimUrl"] = strings.TrimRight(s.cfg.Origin, "/") + "/demo/claim#" + claimCode
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)
