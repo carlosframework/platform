@@ -5135,6 +5135,13 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 		warm := e.newIssuerWarm(appsDomain, parents, perHostCert, warmResolver, edgeIPs, store)
 		go warm.run()
 		log.Printf("edge: cert warm on (%s pass) — custom domains are ordered and renewed proactively, not on first handshake", warmInterval)
+		// Certificates before DNS moves (precert.go, #1293): attached names
+		// in the operator's CARLOS_DNS01_ZONES are issued over DNS-01 from
+		// the claim, before they point here. nil = not configured.
+		if p := e.newPreIssuerFromEnv(certCache, mirror, wm); p != nil {
+			go p.run()
+			log.Printf("edge: certificates before DNS moves on for %v (DNS-01, %s pass, issuer only)", p.zones, preIssueInterval)
+		}
 	}
 	tlsCfg.GetCertificate = getCert
 	if mirror != nil {

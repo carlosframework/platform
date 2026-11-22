@@ -767,9 +767,13 @@ var plan9B8CensusInventory = []censusEntry{
 	// Calls the in-memory edge Cache.Put, not a deployment store writer.
 	{"internal/edge/edge.go", "Edge.maybeStore", "nonrecord", "sel:Put", "89231cd6ebfa293c307f502a7bf7236373199489e6846e0c3b8ccf281594b9ab"},
 	{"internal/edge/mesh.go", "mintMeshKey", "nonrecord", "sel:Put", "bfb55866660051d4c55b2a1be96e7f997c76042119a8f57472fbc41908a2dcc0"},
+	// #1293: writes a pre-issued per-host certificate to the cert cache (local acme dir, then control/certs/<host>); no record.
+	{"internal/edge/precert.go", "preIssuer.issue", "nonrecord", "sel:Put", "281db1f336345758dc4846d0da9392b60ec850e3c67a88a643ca5295cb444bda"},
 	{"internal/edge/storedoor.go", "storeDoor.serveObject", "record-transport", "sel:Put", "95fef5f91ed7a5f07a3818b1a55baded4209e97d43d48ba21cb69be3d2c7299d"},
-	{"internal/edge/wildcard.go", "wildcardManager.obtain", "nonrecord", "sel:Put", "752840841afb596cba318e5c7ece964c5146a7a24edde91f9c9dc0024753dc3b"},
-	{"internal/edge/wildcard.go", "wildcardManager.accountKey", "nonrecord", "sel:Put", "77f7da94e302045eff8cbbb1be311bdcbaf75cc4cdd8f794d474e508fbf35a51"},
+	// #1293: the CA conversation moved to dns01Order; obtain still writes only the wildcard PEM to the cert cache.
+	{"internal/edge/wildcard.go", "wildcardManager.obtain", "nonrecord", "sel:Put", "314c68830f5f5ea7393b2c09d390b868bcecf92a63e3eb66067b5335ac74e97e"},
+	// #1293: wildcardManager.accountKey's load-or-mint, moved here unchanged and serialized; writes the DNS-01 ACME account key to the cert cache.
+	{"internal/edge/wildcard.go", "dns01AccountKey", "nonrecord", "sel:Put", "86ce92c43ab7581764bfb5db91239b3ecb40388ac6e6c14b41a40a1242ecc50d"},
 	{"internal/fleetapi/fleetapi.go", "store.Put", "record-transport", "def:Put", "68f7424cbbaf8fffde48429ae29198cf6e4fcf768c512657b305224febc11186"},
 	{"internal/genselect/select.go", "requestLocation", "key-site", "lit:instances", "12ef5b8f94be7575ec7ab5f169736320ee6938440387fe5ea99b96f2a528cca0"},
 	{"internal/host/bootstrap.go", "const tmpfilesConf", "key-site", "lit:instances", "71d83f240cb1c3ab6f9dd2954b1f3e93b90133362ec12193746f60e75aeced7d"},

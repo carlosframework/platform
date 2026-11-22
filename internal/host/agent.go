@@ -139,6 +139,12 @@
 //   - CARLOS_ACME_DELEGATION_ZONE — our own zone that delegated wildcard
 //     parents' challenge TXTs publish into (spec §4); unset or an invalid
 //     shape = delegation off, per-host and direct DNS-01 continue
+//   - CARLOS_DNS01_ZONES — comma list of zones the DNS-01 backend writes
+//     (tito: tito.io) whose attached hostnames the issuer certifies over
+//     DNS-01 from the claim, before their DNS points here (edge precert.go,
+//     #1293); unset = off, custom domains wait for HTTP-01 as before
+//   - CARLOS_DNS01_ACCOUNTS — comma list of account sqids whose claims may
+//     use CARLOS_DNS01_ZONES; required with it (no account = off)
 //   - PLATFORM_EDGE_IPS — comma-separated edge IPs custom-domain DNS checks
 //     compare against. Default: this box's public IPv4 from IMDS
 //     (best-effort). It is no longer the WHOLE comparison set: each pass

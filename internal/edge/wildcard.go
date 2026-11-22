@@ -691,58 +691,10 @@ const noZoneRetry = 12 * time.Hour
 // obtain runs one full ACME DNS-01 issuance for *.parent and swaps the
 // result in.
 func (w *wildcardManager) obtain(ctx context.Context, parent string) error {
-	// Before the CA hears anything: can the provider publish the challenge
-	// at all? A parent whose zone lives elsewhere (per-account platform
-	// parents on a deployment whose apps domain is not in the provider's
-	// account, the case that found this) would otherwise place an order
-	// every hour, fail at present, and deactivate it again — no harm to the
-	// rate limits, since the authorization is deactivated and never
-	// validated, but a pointless round trip to the CA and a journal line per
-	// parent per hour. The lookup is the one present would make first.
-	if zc, ok := w.dns.(zoneChecker); ok {
-		if err := zc.checkZone(ctx, w.challengeFQDN(parent)); err != nil {
-			return fmt.Errorf("cannot publish the DNS-01 challenge: %w", err)
-		}
-	}
-	acctKey, err := w.accountKey(ctx)
-	if err != nil {
-		return fmt.Errorf("account key: %v", err)
-	}
-	client := &acme.Client{Key: acctKey, DirectoryURL: w.directory}
-	if _, err := client.Register(ctx, &acme.Account{}, acme.AcceptTOS); err != nil && err != acme.ErrAccountAlreadyExists {
-		return fmt.Errorf("acme register: %v", err)
-	}
-
-	order, err := client.AuthorizeOrder(ctx, []acme.AuthzID{{Type: "dns", Value: "*." + parent}})
-	if err != nil {
-		return fmt.Errorf("authorize order: %v", err)
-	}
-	for _, zurl := range order.AuthzURLs {
-		if err := w.solveDNS01(ctx, client, parent, zurl); err != nil {
-			return err
-		}
-	}
-
-	certKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	cert, certKey, err := dns01Order(ctx, w.cache, w.directory, w.dns, "*."+parent, w.challengeFQDN(parent), "wildcard *."+parent)
 	if err != nil {
 		return err
 	}
-	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
-		Subject:  pkix.Name{CommonName: "*." + parent},
-		DNSNames: []string{"*." + parent},
-	}, certKey)
-	if err != nil {
-		return fmt.Errorf("csr: %v", err)
-	}
-	ders, _, err := client.CreateOrderCert(ctx, order.FinalizeURL, csr, true)
-	if err != nil {
-		return fmt.Errorf("finalize: %v", err)
-	}
-	leaf, err := x509.ParseCertificate(ders[0])
-	if err != nil {
-		return fmt.Errorf("parse issued cert: %v", err)
-	}
-	cert := &tls.Certificate{Certificate: ders, PrivateKey: certKey, Leaf: leaf}
 	// Paranoia: never store what certFor would refuse to serve.
 	if !coversParent(cert, parent) {
 		return fmt.Errorf("issued cert does not cover *.%s", parent)
@@ -760,9 +712,77 @@ func (w *wildcardManager) obtain(ctx context.Context, parent string) error {
 	return nil
 }
 
-// solveDNS01 answers one authorization: publish the challenge TXT record,
-// wait for the CA to see it, and always clean the record up afterwards.
-func (w *wildcardManager) solveDNS01(ctx context.Context, client *acme.Client, parent, authzURL string) (retErr error) {
+// dns01Order runs one ACME order for a single identifier over DNS-01 and
+// returns the issued chain with its fresh key. It is the CA conversation and
+// nothing else: the caller decides what the result must cover and where it
+// is kept. Two callers share it, and with it the deployment's one DNS-01 ACME
+// account: the wildcard manager above (identifier "*.<parent>") and the
+// pre-issuer (precert.go, an exact hostname). label names the work in log
+// lines ("wildcard *.<parent>", "pre-issue <host>").
+func dns01Order(ctx context.Context, cache autocert.Cache, directory string, dns dnsProvider, identifier, challengeFQDN, label string) (*tls.Certificate, *ecdsa.PrivateKey, error) {
+	// Before the CA hears anything: can the provider publish the challenge
+	// at all? A parent whose zone lives elsewhere (per-account platform
+	// parents on a deployment whose apps domain is not in the provider's
+	// account, the case that found this) would otherwise place an order
+	// every hour, fail at present, and deactivate it again — no harm to the
+	// rate limits, since the authorization is deactivated and never
+	// validated, but a pointless round trip to the CA and a journal line per
+	// parent per hour. The lookup is the one present would make first.
+	if zc, ok := dns.(zoneChecker); ok {
+		if err := zc.checkZone(ctx, challengeFQDN); err != nil {
+			return nil, nil, fmt.Errorf("cannot publish the DNS-01 challenge: %w", err)
+		}
+	}
+	acctKey, err := dns01AccountKey(ctx, cache)
+	if err != nil {
+		return nil, nil, fmt.Errorf("account key: %v", err)
+	}
+	client := &acme.Client{Key: acctKey, DirectoryURL: directory}
+	if _, err := client.Register(ctx, &acme.Account{}, acme.AcceptTOS); err != nil && err != acme.ErrAccountAlreadyExists {
+		return nil, nil, fmt.Errorf("acme register: %v", err)
+	}
+
+	order, err := client.AuthorizeOrder(ctx, []acme.AuthzID{{Type: "dns", Value: identifier}})
+	if err != nil {
+		return nil, nil, fmt.Errorf("authorize order: %v", err)
+	}
+	for _, zurl := range order.AuthzURLs {
+		if err := solveDNS01(ctx, client, dns, label, challengeFQDN, zurl); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	certKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, err
+	}
+	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject:  pkix.Name{CommonName: identifier},
+		DNSNames: []string{identifier},
+	}, certKey)
+	if err != nil {
+		return nil, nil, fmt.Errorf("csr: %v", err)
+	}
+	ders, _, err := client.CreateOrderCert(ctx, order.FinalizeURL, csr, true)
+	if err != nil {
+		return nil, nil, fmt.Errorf("finalize: %v", err)
+	}
+	leaf, err := x509.ParseCertificate(ders[0])
+	if err != nil {
+		return nil, nil, fmt.Errorf("parse issued cert: %v", err)
+	}
+	return &tls.Certificate{Certificate: ders, PrivateKey: certKey, Leaf: leaf}, certKey, nil
+}
+
+// dns01TXTWait is waitForTXT, held in a variable so a test whose challenge
+// records live in a fake provider (and so never reach a real resolver) need
+// not sit out its minute.
+var dns01TXTWait = waitForTXT
+
+// solveDNS01 answers one authorization: publish the challenge TXT record at
+// challengeFQDN, wait for the CA to see it, and always clean the record up
+// afterwards.
+func solveDNS01(ctx context.Context, client *acme.Client, dns dnsProvider, label, challengeFQDN, authzURL string) (retErr error) {
 	authz, err := client.GetAuthorization(ctx, authzURL)
 	if err != nil {
 		return fmt.Errorf("get authorization: %v", err)
@@ -780,7 +800,7 @@ func (w *wildcardManager) solveDNS01(ctx context.Context, client *acme.Client, p
 		dctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if err := client.RevokeAuthorization(dctx, authz.URI); err != nil {
-			log.Printf("edge: wildcard *.%s: deactivate abandoned authorization: %v", parent, err)
+			log.Printf("edge: %s: deactivate abandoned authorization: %v", label, err)
 		}
 	}()
 	var chal *acme.Challenge
@@ -798,8 +818,17 @@ func (w *wildcardManager) solveDNS01(ctx context.Context, client *acme.Client, p
 		return err
 	}
 
-	challengeFQDN := w.challengeFQDN(parent)
-	cleanup, err := w.dns.present(ctx, challengeFQDN, txt)
+	// One order per challenge name at a time, from publication to cleanup:
+	// an apex pre-issue (precert.go) and the wildcard for the same parent
+	// both answer at _acme-challenge.<parent>, and a provider that replaces
+	// the record set (Route 53's UPSERT) would let one order overwrite the
+	// other's value before the CA looks.
+	unlock, err := lockChallenge(ctx, challengeFQDN)
+	if err != nil {
+		return fmt.Errorf("wait for another order's challenge at %s: %v", challengeFQDN, err)
+	}
+	defer unlock()
+	cleanup, err := dns.present(ctx, challengeFQDN, txt)
 	if err != nil {
 		return fmt.Errorf("publish challenge TXT: %v", err)
 	}
@@ -809,14 +838,14 @@ func (w *wildcardManager) solveDNS01(ctx context.Context, client *acme.Client, p
 		cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if err := cleanup(cctx); err != nil {
-			log.Printf("edge: wildcard *.%s: cleanup of challenge TXT failed: %v", parent, err)
+			log.Printf("edge: %s: cleanup of challenge TXT failed: %v", label, err)
 		}
 	}()
 
 	// Best-effort: give the record a moment to reach the authoritative NS
 	// before telling the CA to look. Proceed on timeout — the CA does its own
 	// retries, and a hard failure just comes back through the retry loop.
-	waitForTXT(ctx, challengeFQDN, txt, time.Minute)
+	dns01TXTWait(ctx, challengeFQDN, txt, time.Minute)
 
 	if _, err := client.Accept(ctx, chal); err != nil {
 		return fmt.Errorf("accept challenge: %v", err)
@@ -827,14 +856,46 @@ func (w *wildcardManager) solveDNS01(ctx context.Context, client *acme.Client, p
 	return nil
 }
 
+// challengeLocks holds one single-slot channel per challenge FQDN: the lock
+// solveDNS01 takes around a challenge's whole life (see there). Keyed by
+// name, so it grows with the names this process has ever answered for,
+// which is bounded by the deployment's parents and pre-issued hosts.
+var challengeLocks sync.Map
+
+// lockChallenge takes fqdn's challenge lock, or gives up when ctx ends.
+func lockChallenge(ctx context.Context, fqdn string) (unlock func(), err error) {
+	v, _ := challengeLocks.LoadOrStore(fqdn, make(chan struct{}, 1))
+	slot := v.(chan struct{})
+	select {
+	case slot <- struct{}{}:
+		return func() { <-slot }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // wildcardAccountKeyName is the ACME account key's cache key — Eleven's file
-// name, for the same no-migration reason as wildcardPEMKey.
+// name, for the same no-migration reason as wildcardPEMKey. Every DNS-01
+// order in the deployment, wildcard or pre-issued host, runs under it.
 const wildcardAccountKeyName = "wildcard-account.key"
 
 // accountKey loads (or mints) the ACME account key. Separate from autocert's
 // account on purpose: this flow manages its own registration lifecycle.
 func (w *wildcardManager) accountKey(ctx context.Context) (*ecdsa.PrivateKey, error) {
-	raw, err := w.cache.Get(ctx, wildcardAccountKeyName)
+	return dns01AccountKey(ctx, w.cache)
+}
+
+// dns01AccountMu serializes the load-or-mint below. The wildcard manager and
+// the pre-issuer order on separate goroutines over one cache, and two first
+// orders racing a miss would each mint and register an account, the second
+// Put orphaning the first's registration.
+var dns01AccountMu sync.Mutex
+
+// dns01AccountKey loads (or mints) the DNS-01 ACME account key held in cache.
+func dns01AccountKey(ctx context.Context, cache autocert.Cache) (*ecdsa.PrivateKey, error) {
+	dns01AccountMu.Lock()
+	defer dns01AccountMu.Unlock()
+	raw, err := cache.Get(ctx, wildcardAccountKeyName)
 	if err == nil {
 		block, _ := pem.Decode(raw)
 		if block == nil {
@@ -859,7 +920,7 @@ func (w *wildcardManager) accountKey(ctx context.Context) (*ecdsa.PrivateKey, er
 	// Crash-safety (temp + rename, 0600) is the cache backend's contract —
 	// the dir backend inherits it from autocert.DirCache.
 	raw = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})
-	if err := w.cache.Put(ctx, wildcardAccountKeyName, raw); err != nil {
+	if err := cache.Put(ctx, wildcardAccountKeyName, raw); err != nil {
 		return nil, err
 	}
 	return key, nil

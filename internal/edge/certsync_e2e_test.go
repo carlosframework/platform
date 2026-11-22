@@ -110,6 +110,12 @@ type fakeACME struct {
 	// handlers run on the server's goroutines and, for deactivatePendingAuthz,
 	// can outlive the test.
 	faults []string
+	// dns01TXT, when set, switches the CA to offering ONLY a dns-01
+	// challenge (precert_test.go): validation reads the TXT records at
+	// _acme-challenge.<identifier, "*." stripped> through it and wants the
+	// RFC 8555 §8.4 digest of the key authorization among them. Set before
+	// the first order; read without the lock.
+	dns01TXT func(name string) []string
 }
 
 type fakeACMEOrder struct {
@@ -776,12 +782,16 @@ func (ca *fakeACME) serveAuthorization(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no such authz", http.StatusNotFound)
 		return
 	}
+	chalType := "http-01"
+	if ca.dns01TXT != nil {
+		chalType = "dns-01"
+	}
 	ca.mu.Lock()
 	body := map[string]any{
 		"identifier": map[string]string{"type": "dns", "value": o.domain},
 		"status":     o.authz,
 		"challenges": []map[string]string{{
-			"type":   "http-01",
+			"type":   chalType,
 			"url":    ca.url("/chal/" + id),
 			"token":  o.token,
 			"status": o.authz,
@@ -805,6 +815,11 @@ func (ca *fakeACME) serveChallengeAccept(w http.ResponseWriter, r *http.Request)
 	ca.mu.Lock()
 	base, thumb, domain, token := ca.validateVia, ca.thumb, o.domain, o.token
 	ca.mu.Unlock()
+
+	if ca.dns01TXT != nil {
+		ca.validateDNS01(w, id, o, domain, token, thumb)
+		return
+	}
 
 	url := base + acmeChallengePrefix + token
 	got, ferr := ca.fetchChallenge(url, domain)
