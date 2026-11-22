@@ -254,8 +254,9 @@ type analyticsWindow struct {
 	// side that can be opened (dayNeighbours).
 	Date, Prev, Next string
 	// PagesMore and ReferersMore are the rows past the tab's first 25,
-	// shown in full by the pages view (Sections) or counted.
-	PagesMore, ReferersMore int
+	// shown in full by the pages view (Sections) or counted. int64, as
+	// the count template func takes nothing else.
+	PagesMore, ReferersMore int64
 	PagesTotal              int64 // pages counted, not the overflow row
 	// Browsers and Devices are page views by browser family and device
 	// class; Bots is bot requests by name (internal/analytics agents.go).
