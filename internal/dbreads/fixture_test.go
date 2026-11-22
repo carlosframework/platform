@@ -47,6 +47,11 @@ type inProcWorkers struct {
 	failStart atomic.Bool
 	// sent is the type of every frame the agent wrote, in order.
 	sent []byte
+	// running counts the in-process workers still serving: the agent's
+	// Wait ends with the read, while a worker (its own unit in
+	// production) may still be clearing its scratch, so the test waits
+	// for them before its temporary directories go.
+	running sync.WaitGroup
 }
 
 // frameTap records the first byte of each Write the agent makes: one frame
@@ -78,10 +83,14 @@ func (w *inProcWorkers) dial(context.Context) (net.Conn, error) {
 	w.mu.Unlock()
 	w.dials.Add(1)
 	w.live.Add(1)
+	// Registered after any TempDir below, so it runs before their removal.
+	defer w.t.Cleanup(w.waitRunning)
+	w.running.Add(1)
 	if w.failStart.Load() {
 		// The socket accepted and the service died: the plan's header is
 		// read by nobody useful, and the connection drops.
 		go func() {
+			defer w.running.Done()
 			readFrame(workerEnd)
 			workerEnd.Close()
 			time.Sleep(w.linger)
@@ -100,12 +109,24 @@ func (w *inProcWorkers) dial(context.Context) (net.Conn, error) {
 		opt.Self = func() HelloReply { return HelloReply{V: ProtocolVersion, Interfaces: []string{"lo"}} }
 	}
 	go func() {
+		defer w.running.Done()
 		ServeWorker(workerEnd, opt)
 		workerEnd.Close()
 		time.Sleep(w.linger)
 		w.live.Add(-1)
 	}()
 	return frameTap{Conn: agentEnd, w: w}, nil
+}
+
+// waitRunning waits, bounded, for every in-process worker to return.
+func (w *inProcWorkers) waitRunning() {
+	done := make(chan struct{})
+	go func() { w.running.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		w.t.Error("an in-process worker was still serving 30 s after the test")
+	}
 }
 
 func (w *inProcWorkers) units(context.Context) (int, error) { return int(w.live.Load()), nil }
