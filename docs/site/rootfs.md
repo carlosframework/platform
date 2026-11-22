@@ -45,6 +45,8 @@ Every process of the instance gets the same environment: web, the workers and re
 
 - CARLOS_HOST, CARLOS_REGION, CARLOS_CONTROL_SOCKET and CARLOS_PURGE mean what they mean for a binary instance, as [What an instance is started with](/docs/cli#what-an-instance-is-started-with) says.
 
+- CARLOS_MEMORY_MIB is the memory limit, in MiB, that web and each worker start with. For example, it is 2048 at the xlarge size. Use it to choose how many processes to start, such as Puma workers. Release, carlos run and consoles do not get this variable.
+
 - HOME is /tmp unless the image or the app sets it.
 
 ## Health

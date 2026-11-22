@@ -88,7 +88,7 @@ func TestRootfsWebLaunchCarriesTheContract(t *testing.T) {
 	// The whole list, so a variable that starts reaching the web process
 	// is a visible change here. CARLOS_PURGE is the agent's (no cache on
 	// this backend: removed, the tenant's value with it).
-	wantKeys := []string{"CARLOS_ADMIN_TOKEN", "CARLOS_CONTROL_SOCKET", "CARLOS_DB", "CARLOS_HOST", "CARLOS_INSTANCE_KEY", "CARLOS_REGION", "CARLOS_SOCKET", "SHOP_MODE"}
+	wantKeys := []string{"CARLOS_ADMIN_TOKEN", "CARLOS_CONTROL_SOCKET", "CARLOS_DB", "CARLOS_HOST", "CARLOS_INSTANCE_KEY", "CARLOS_MEMORY_MIB", "CARLOS_REGION", "CARLOS_SOCKET", "SHOP_MODE"}
 	if got := sortedKeys(env); !slices.Equal(got, wantKeys) {
 		t.Errorf("launch variables %v, want %v", got, wantKeys)
 	}

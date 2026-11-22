@@ -1211,8 +1211,9 @@ var rootfsLaunchRows = map[string]func(t *testing.T) (instancectl.Launch, map[st
 		l := readLaunchNamed(t, b, rt, instancectl.GenLaunchFileName(7))
 		// What startRootfs composed: the file environment the generation
 		// launched with (its handle keeps it), the agent-owned variables,
-		// then the socket and the database.
-		vars := rootfsVars(b.agentOwnedVars(rt, sock+".control", p.(*unitProc).LaunchEnv(), true), sock, b.pathsFor(rt).dbPath)
+		// then the socket and the database, and the memory limit root was
+		// asked for (#892 S1).
+		vars := withMemoryVar(rootfsVars(b.agentOwnedVars(rt, sock+".control", p.(*unitProc).LaunchEnv(), true), sock, b.pathsFor(rt).dbPath), webMemoryMaxAsked(t, ctl))
 		if vars["SHOP_MODE"] != "live" {
 			t.Fatalf("the instance's file did not reach the composed variables: %v", vars)
 		}

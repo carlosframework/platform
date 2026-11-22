@@ -367,7 +367,8 @@ func (b *ExecBackend) spawnRootfs(ctx context.Context, rt registry.Route, sock s
 			_ = os.Remove(filepath.Join(p.dataDir, instancectl.GenLaunchFileName(gen)))
 		}
 	}
-	childVars := storageVars(rt, rootfsVars(b.agentOwnedVars(rt, sock+".control", fileEnv, ctl != nil), sock, p.dbPath))
+	// memoryVar is tier, the limit root is asked for below (#892 S1).
+	childVars := withMemoryVar(storageVars(rt, rootfsVars(b.agentOwnedVars(rt, sock+".control", fileEnv, ctl != nil), sock, p.dbPath)), tier.MemoryMax)
 	b.warnUndeclaredMailBuild(rt, id.Version)
 	steps.mark(time.Now(), "prepare ("+prep.String()+")")
 	if err := b.writeRootfsLaunchFor(p, instancectl.RoleRun, gen, rt.Host, release.ProcessWeb, rootfsLaunchEnv(childVars)); err != nil {
