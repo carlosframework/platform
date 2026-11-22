@@ -62,6 +62,10 @@ type fleetView struct {
 	ReplicaManifests                       map[string]*release.Manifest
 	ReplicaCounts                          map[AppRef]int
 	ReplicaSizes                           map[string]string
+	// DestRefused is the boxes appDestinationRefusal refuses for the one
+	// app being placed (#892 S2 P7: replica placement and the copies door
+	// set it on their own copy of the view); nil refuses none.
+	DestRefused map[string]bool
 }
 
 // fleetBoxView is one active box of the fleet (registry status "active"),
@@ -84,6 +88,11 @@ type fleetBoxView struct {
 	// apply restores carlos.prev. An unknown prev and a missing
 	// apply_finished are neither.
 	RollbackAtReplicaFloor bool
+	// AtFleetSizesFloor and RollbackAtFleetSizesFloor are the same pair at
+	// release.FleetSizesFloor (#892 S2 P3), judged exactly as the replica
+	// pair: the heartbeat's release at the floor; its prev_release at the
+	// floor or "none", or its last apply finished.
+	AtFleetSizesFloor, RollbackAtFleetSizesFloor bool
 }
 
 // fleetBoxViewOf is an active registry box before its heartbeat is read.
@@ -120,6 +129,8 @@ func joinBeats(boxes []fleetBoxView, hbs []status.Box, now time.Time) (unheard b
 			}
 			boxes[i].AtReplicaFloor = atReplicaFloor(b.Metrics.Release)
 			boxes[i].RollbackAtReplicaFloor = b.Metrics.PrevRelease == "none" || atReplicaFloor(b.Metrics.PrevRelease) || b.Metrics.ApplyFinished
+			boxes[i].AtFleetSizesFloor = atFleetSizesFloor(b.Metrics.Release)
+			boxes[i].RollbackAtFleetSizesFloor = fleetSizesRollbackAtFloor(b.Metrics)
 		}
 	}
 	return unheard
@@ -149,7 +160,7 @@ func (v fleetView) labelActive() bool {
 // ties broken by label. "" when there is none. It asks nothing of the other
 // boxes, so a survivor is chosen whatever state its siblings are in.
 func (v fleetView) chooseDestination(rootfs bool, exclude string) string {
-	return v.chooseMoveDestination(rootfs, false, exclude)
+	return v.chooseMoveDestination(rootfs, false, exclude, nil)
 }
 
 // chooseMoveDestination is chooseDestination for a record a label is acted
@@ -157,11 +168,13 @@ func (v fleetView) chooseDestination(rootfs bool, exclude string) string {
 // release is stateless (movableVerified) also needs a box at the stateless
 // runtime floor (release.StatelessRuntimeFloor), above the label floor, as
 // one-copy placement asks (replicaCandidates): a box below it cannot run
-// the release (M1 review Astra P1-1).
-func (v fleetView) chooseMoveDestination(rootfs, stateless bool, exclude string) string {
+// the release (M1 review Astra P1-1). refused is the boxes the record's
+// app may not be put on (appDestinationsRefused, #892 S2 P7), skipped like
+// any other unfit box; nil refuses none.
+func (v fleetView) chooseMoveDestination(rootfs, stateless bool, exclude string, refused map[string]bool) string {
 	best, bestLoad := "", 0
 	for _, b := range v.Boxes {
-		if b.Label == exclude || !b.destinationFor(rootfs) || (stateless && !atStatelessRuntimeFloor(b.Release)) {
+		if b.Label == exclude || refused[b.Label] || !b.destinationFor(rootfs) || (stateless && !atStatelessRuntimeFloor(b.Release)) {
 			continue
 		}
 		load := v.Load[b.Label]

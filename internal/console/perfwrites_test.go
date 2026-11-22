@@ -337,10 +337,11 @@ type perfWriteLimit struct {
 // cannot be made to serve a build that does not declare --mail submit.
 // One object, one GET (the gate reads it as the agent does, never the
 // legacy email.json fallback); every timing budget is unchanged.
+// Instance create 54 -> 55: +1 (#892 S2): create reads the app's published policy so a fleet size in the bucket alone is never missed (Astra final re-review P1); one GET per create, not per box or request.
 func perfWriteLimits() map[string]perfWriteLimit {
 	return map[string]perfWriteLimit{
 		"ship":                   {Calls: 32, Budget: perfWriteBudget},
-		"instance create":        {Calls: 54, Budget: 700 * time.Millisecond, Over: "24 requests one after another: the manifest, the host holder (record then slot), the channel head (pointer then manifest), the plan cap's listings, then under the record lock the regional recheck's claim read (#447), the app's tombstone, this key's record and slot, every other app's, three writes in the lifetime protocol's order, the change index and the serial"},
+		"instance create":        {Calls: 55, Budget: 700 * time.Millisecond, Over: "24 requests one after another: the manifest, the host holder (record then slot), the channel head (pointer then manifest), the plan cap's listings, then under the record lock the regional recheck's claim read (#447), the app's tombstone, this key's record and slot, every other app's, three writes in the lifetime protocol's order, the change index and the serial"},
 		"app create":             {Calls: 50, Budget: perfWriteBudget},
 		"promote":                {Calls: 20, Budget: 600 * time.Millisecond, Over: "the signed promote's own reads and writes, one after another, inside release.PromoteOnLadder: on flagship 470 ms before this branch, one read fewer after it"},
 		"config put":             {Calls: 10, Budget: perfWriteBudget},
@@ -439,8 +440,9 @@ func perfClaimInstanceCreate(t *testing.T) {
 		}
 		requests := recorder.all()
 		most = max(most, len(requests))
-		if len(requests) > 108 {
-			t.Errorf("claim create #%d: %d S3 requests, budget 108", n, len(requests))
+		// +1 (#892 S2): create reads the app's published policy so a fleet size in the bucket alone is never missed (Astra final re-review P1); one GET per create, not per box or request.
+		if len(requests) > 109 {
+			t.Errorf("claim create #%d: %d S3 requests, budget 109", n, len(requests))
 		}
 		configReads := 0
 		for _, q := range requests {

@@ -474,8 +474,18 @@ func TestSizeTableIsTheSpecsBytes(t *testing.T) {
 		"standard": {536870912, 483183819, 429496728, Shares{CPUWeight: 100, CPUQuotaPercent: 100, IOWeight: 100}},
 		"large":    {1073741824, 966367638, 858993456, Shares{CPUWeight: 100, CPUQuotaPercent: 200, IOWeight: 100}},
 		"xlarge":   {2147483648, 1932735276, 1717986912, Shares{CPUWeight: 200, CPUQuotaPercent: 400, IOWeight: 200}},
+		"4g":       {4294967296, 3865470561, 3435973832, Shares{CPUWeight: 200, CPUQuotaPercent: 800, IOWeight: 200}},
+		"6g":       {6442450944, 5798205846, 5153960752, Shares{CPUWeight: 200, CPUQuotaPercent: 1200, IOWeight: 200}},
+		"8g":       {8589934592, 7730941131, 6871947672, Shares{CPUWeight: 200, CPUQuotaPercent: 1600, IOWeight: 200}},
+		"12g":      {12884901888, 11596411692, 10307921504, Shares{CPUWeight: 200, CPUQuotaPercent: 2400, IOWeight: 200}},
+		"16g":      {17179869184, 15461882262, 13743895344, Shares{CPUWeight: 200, CPUQuotaPercent: 3200, IOWeight: 200}},
+		"24g":      {25769803776, 23192823393, 20615843016, Shares{CPUWeight: 200, CPUQuotaPercent: 4800, IOWeight: 200}},
+		"32g":      {34359738368, 30923764524, 27487790688, Shares{CPUWeight: 200, CPUQuotaPercent: 6400, IOWeight: 200}},
+		"48g":      {51539607552, 46385646795, 41231686040, Shares{CPUWeight: 200, CPUQuotaPercent: 9600, IOWeight: 200}},
+		"96g":      {103079215104, 92771293590, 82463372080, Shares{CPUWeight: 200, CPUQuotaPercent: 19200, IOWeight: 200}},
+		"192g":     {206158430208, 185542587180, 164926744160, Shares{CPUWeight: 200, CPUQuotaPercent: 38400, IOWeight: 200}},
 	}
-	order := []string{"small", "standard", "large", "xlarge"}
+	order := []string{"small", "standard", "large", "xlarge", "4g", "6g", "8g", "12g", "16g", "24g", "32g", "48g", "96g", "192g"}
 	if len(Sizes) != len(order) {
 		t.Fatalf("Sizes has %d rows, want %d", len(Sizes), len(order))
 	}

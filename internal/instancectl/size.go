@@ -71,6 +71,11 @@ func (s *Server) handleSize(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "size "+strconv.Quote(q.Get("size"))+" is not a platform size", http.StatusBadRequest)
 		return
 	}
+	// A fleet size's shares only where this box runs that size (#892 S2).
+	if err := s.tierAllowed(size.Limit); err != nil {
+		http.Error(w, "size "+strconv.Quote(q.Get("size"))+": "+err.Error(), http.StatusBadRequest)
+		return
+	}
 	if s.DemoBox {
 		size, _ = cgroup.SizeByName("small")
 	}
@@ -113,7 +118,8 @@ func (s *Server) writeSizeReadBack(ctx context.Context, w http.ResponseWriter, h
 
 // parseSizeShow reads systemctl show's answer for the slice.
 // CPUQuotaPerSecUSec is mapped back to a size's percent through
-// cpuQuotaShown (500ms, 1s, 2s, 4s are 50, 100, 200, 400); any other
+// cpuQuotaShown (500ms, 1s, 2s, 4s are 50, 100, 200, 400; 1min 4s is
+// 32g's 6400); any other
 // value, infinity included, is 0. MemoryMax=infinity is 0.
 func parseSizeShow(slice string) SizeReadBack {
 	sl := parseShow(slice)

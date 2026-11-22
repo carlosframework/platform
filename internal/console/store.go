@@ -3511,6 +3511,13 @@ func (s *Store) SetAppPlacementContext(claimContext context.Context, accountID i
 // itself. ok is one row written.
 func (s *Store) SetAppPlacementIfContext(ctx context.Context, accountID int64, app string, inc AppIncarnation, target string) (ok bool, err error) {
 	defer s.lockAppNames(appNameKey{accountID, app})()
+	return s.setAppPlacementIfNameLocked(ctx, accountID, app, inc, target)
+}
+
+// setAppPlacementIfNameLocked is SetAppPlacementIfContext for a caller that
+// already holds the name's lock (the place door, which holds it from its
+// fleet-size destination check through its record walk, #892 S2).
+func (s *Store) setAppPlacementIfNameLocked(ctx context.Context, accountID int64, app string, inc AppIncarnation, target string) (ok bool, err error) {
 	cur, live, err := s.AppIncarnationContext(ctx, accountID, app)
 	if err != nil || !live || cur != inc {
 		return false, err

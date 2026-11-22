@@ -439,3 +439,9 @@ func RecordLayoutIntent(ctx context.Context, s Store, mode, box string, force bo
 // Reserved first releases for stateless runtime and fleet replicas.
 const StatelessRuntimeFloor = "v0.34.0"
 const StatelessReplicasFloor = "v0.35.0"
+
+// FleetSizesFloor is the first release that knows the fleet sizes 4g to
+// 192g (#892 S2, plan ruling P3). A box below it rejects a whole app
+// policy that names one, so the console allows a fleet size only while it
+// and every box that can host the app are at it.
+const FleetSizesFloor = "v0.43.0"

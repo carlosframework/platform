@@ -209,6 +209,7 @@ type relabel struct {
 // (D2); a manifest that cannot be verified leaves its record, and a write
 // that fails is logged and the others still run.
 func (s *Server) relabelFleet(ctx context.Context, fleet string, v fleetView, now time.Time) (moved int, err error) {
+	ctx = withAppPolicyMemo(ctx) // each app's policy read once a pass (#892 S2 P7)
 	if box, rel := v.labelsPausedBy(); box != "" {
 		log.Printf("console: ERROR fleet %s: box %s reports release %s, below the label floor %s: relabelling is paused until it is updated",
 			fleet, box, releaseOrUnknown(rel), release.FleetBoxLabelFloor)
@@ -243,7 +244,8 @@ func (s *Server) relabelFleet(ctx context.Context, fleet string, v fleetView, no
 			log.Printf("console: fleet relabel %s: %s on %s (%s) is not a record the platform can move; left", fleet, rec.Host, rec.FleetBox, reason)
 			continue
 		}
-		to := v.chooseMoveDestination(rec.Runtime == provision.RuntimeRootfsV1, stateless, rec.FleetBox)
+		refused := s.recordDestinationsRefused(ctx, rec, fleet, v.Boxes)
+		to := v.chooseMoveDestination(rec.Runtime == provision.RuntimeRootfsV1, stateless, rec.FleetBox, refused)
 		if to == "" {
 			log.Printf("console: fleet relabel %s: %s on %s (%s) has no box to move to; left", fleet, rec.Host, rec.FleetBox, reason)
 			continue
@@ -468,6 +470,7 @@ func (e *fleetPausedError) Error() string { return msgLabelsPaused(e.fleet, e.bo
 // every record of a draining box; so is one whose write failed, which is
 // err.
 func (s *Server) drainBox(ctx context.Context, fleet, label string) (stuck []string, err error) {
+	ctx = withAppPolicyMemo(ctx) // each app's policy read once a drain (#892 S2 P7)
 	if s.cfg.HostClaim {
 		return nil, errFleetDrainHostClaim
 	}
@@ -554,7 +557,7 @@ func (s *Server) drainBox(ctx context.Context, fleet, label string) (stuck []str
 			// test reads nothing; the stateless one below needs the
 			// manifest and is asked only of a trashed app's record.
 			rootfs := rec.Runtime == provision.RuntimeRootfsV1
-			if v.chooseMoveDestination(rootfs, false, label) == "" {
+			if v.chooseMoveDestination(rootfs, false, label, nil) == "" {
 				strand[rec.App] = true
 				continue
 			}
@@ -588,7 +591,7 @@ func (s *Server) drainBox(ctx context.Context, fleet, label string) (stuck []str
 				strand[rec.App] = true
 				continue
 			}
-			if !ok || v.chooseMoveDestination(rootfs, stateless, label) == "" {
+			if !ok || v.chooseMoveDestination(rootfs, stateless, label, s.recordDestinationsRefused(ctx, rec, fleet, v.Boxes)) == "" {
 				strand[rec.App] = true
 				continue
 			}
@@ -607,7 +610,7 @@ func (s *Server) drainBox(ctx context.Context, fleet, label string) (stuck []str
 			strand[rec.App] = true
 			continue
 		}
-		to := v.chooseMoveDestination(rec.Runtime == provision.RuntimeRootfsV1, stateless, label)
+		to := v.chooseMoveDestination(rec.Runtime == provision.RuntimeRootfsV1, stateless, label, s.recordDestinationsRefused(ctx, rec, fleet, v.Boxes))
 		if to == "" {
 			strand[rec.App] = true
 			continue

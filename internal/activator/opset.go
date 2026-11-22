@@ -59,6 +59,11 @@ type genMember struct {
 	// since a retained child may still run those bytes; leaveSet publishes
 	// again once it has left.
 	build release.StagedIdentity
+	// reserve is the fleet-size overlap reservation this generation holds
+	// (#892 S2, fleetreserve.go): a successor's from its admission, moved to
+	// the retiring member at promotion. leaveSet releases it once the
+	// member's termination is proven; nil holds none.
+	reserve *fleetToken
 }
 
 // straySidecar is a legacy sidecar whose termination is unproven, with the
@@ -548,7 +553,12 @@ func (a *Service) leaveSet(e *actEntry, m *genMember) {
 	if e.ops.members[m.gen.N] == m {
 		delete(e.ops.members, m.gen.N)
 	}
+	// Its termination is proven: a fleet-size overlap's reservation it
+	// holds goes back to the box (#892 S2). The only release after a spawn.
+	tok := m.reserve
+	m.reserve = nil
 	a.mu.Unlock()
+	tok.release()
 	close(m.done)
 	if _, listed := a.genIdentity(m.gen); listed || m.build != (release.StagedIdentity{}) {
 		// Its child is proven gone: its build is no longer referenced.

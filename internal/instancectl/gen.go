@@ -348,18 +348,43 @@ func sliceAtTier(sl map[string]string, tier cgroup.Limit) bool {
 }
 
 // cpuQuotaShown is CPUQuota=<pct>% as systemctl show prints its
-// CPUQuotaPerSecUSec (systemd 257): 500ms, 1s, 1.500000s. A format this
-// gets wrong only costs the set-property call it would have saved.
+// CPUQuotaPerSecUSec (systemd 257, format_timespan with accuracy 0): the
+// largest unit first, parts joined by a space, and dot notation (six
+// digits for seconds) only for a value under a minute: 500ms, 1s,
+// 1.500000s, 48s, 1min 4s, 6min 24s, 1h 1min 4s. A format this gets wrong
+// costs the set-property call it would have saved and, for /size, a
+// read-back the activator retries.
 func cpuQuotaShown(pct int) string {
 	usec := int64(pct) * 10000
-	switch {
-	case usec%1_000_000 == 0:
-		return strconv.FormatInt(usec/1_000_000, 10) + "s"
-	case usec < 1_000_000:
-		return strconv.FormatInt(usec/1000, 10) + "ms"
-	default:
-		return strconv.FormatFloat(float64(usec)/1e6, 'f', 6, 64) + "s"
+	if usec <= 0 {
+		return "0"
 	}
+	var parts []string
+	for _, u := range []struct {
+		suffix string
+		usec   int64
+	}{{"h", 3600_000_000}, {"min", 60_000_000}, {"s", 1_000_000}, {"ms", 1000}, {"us", 1}} {
+		if usec <= 0 {
+			break
+		}
+		if usec < u.usec {
+			continue
+		}
+		a, b := usec/u.usec, usec%u.usec
+		if usec < 60_000_000 && b > 0 {
+			digits := 0
+			for c := u.usec; c > 1; c /= 10 {
+				digits++
+			}
+			if digits > 0 {
+				parts = append(parts, fmt.Sprintf("%d.%0*d%s", a, digits, b, u.suffix))
+				break
+			}
+		}
+		parts = append(parts, strconv.FormatInt(a, 10)+u.suffix)
+		usec = b
+	}
+	return strings.Join(parts, " ")
 }
 
 // startGen is /start with a generation. The host slice is the parent (spec
@@ -771,6 +796,12 @@ func (s *Server) handleParent(w http.ResponseWriter, r *http.Request) {
 	n, err := strconv.ParseInt(q.Get("memory_max"), 10, 64)
 	if err != nil || !cgroup.ValidParentLimit(cgroup.Limit{MemoryMax: n}) {
 		http.Error(w, "memory_max "+strconv.Quote(q.Get("memory_max"))+" is not one tier or two", http.StatusBadRequest)
+		return
+	}
+	// A parent only a fleet size makes valid needs this box's fleet gate,
+	// the whole overlap within its budget (#892 S2, ruling P4).
+	if err := s.Fleet.ParentAllowed(cgroup.Limit{MemoryMax: n}, s.gvisorUnits()); err != nil {
+		http.Error(w, "memory_max "+strconv.Quote(q.Get("memory_max"))+": "+err.Error(), http.StatusBadRequest)
 		return
 	}
 	if s.DemoBox {

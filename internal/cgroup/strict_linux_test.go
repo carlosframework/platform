@@ -121,9 +121,21 @@ func TestPrepareStrictTakesEverySize(t *testing.T) {
 		"PrepareStrict":       func(l Limit) (*Prepared, error) { return m.PrepareStrict("x.example", l) },
 		"PrepareStrictParent": func(l Limit) (*Prepared, error) { return m.PrepareStrictParent("x.example", l) },
 	}
+	big := &Manager{root: "/sys/fs/cgroup", fleet: FleetGate{Fleet: true, MemTotal: func() (int64, error) { return 256 << 30, nil }}}
 	for name, prepare := range prepares {
 		for _, size := range Sizes {
 			p, e := prepare(size.Limit)
+			if FleetSize(size.Name) {
+				// The zero gate takes no fleet size (#892 S2).
+				if p != nil || !errors.Is(e, ErrStrictRefused) {
+					t.Errorf("%s(%s) under the zero gate = %v, %v; want ErrStrictRefused", name, size.Name, p, e)
+				}
+				if name == "PrepareStrict" {
+					p, e = big.PrepareStrict("x.example", size.Limit)
+				} else {
+					p, e = big.PrepareStrictParent("x.example", size.Limit)
+				}
+			}
 			if p != nil || errors.Is(e, ErrStrictRefused) || !errors.Is(e, ErrStrictUnsupported) {
 				t.Errorf("%s(%s) = %v, %v; want the runtime check's ErrStrictUnsupported", name, size.Name, p, e)
 			}

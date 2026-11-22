@@ -24,7 +24,9 @@ import (
 // the agent does not know to be capped, and never writes into the maps it
 // is handed.
 func TestWithGoMemLimit(t *testing.T) {
-	want := map[string]string{"small": "214748360", "standard": "429496728", "large": "858993456", "xlarge": "1717986912"}
+	want := map[string]string{"small": "214748360", "standard": "429496728", "large": "858993456", "xlarge": "1717986912",
+		// #892 S2's fleet sizes.
+		"4g": "3435973832", "6g": "5153960752", "8g": "6871947672", "12g": "10307921504", "16g": "13743895344", "24g": "20615843016", "32g": "27487790688", "48g": "41231686040", "96g": "82463372080", "192g": "164926744160"}
 	for _, s := range cgroup.Sizes {
 		child := map[string]string{"CARLOS_HOST": "h.example.com"}
 		got := withGoMemLimit(child, map[string]string{"APP": "1"}, s.Limit)

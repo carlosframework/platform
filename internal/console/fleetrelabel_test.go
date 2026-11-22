@@ -656,7 +656,7 @@ func TestDrainRacingARestoreLeavesTheInstanceOnTheSurvivor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if to := v.chooseMoveDestination(r.Runtime == provision.RuntimeRootfsV1, stateless, "pi-1"); to != "pi-2" {
+	if to := v.chooseMoveDestination(r.Runtime == provision.RuntimeRootfsV1, stateless, "pi-1", nil); to != "pi-2" {
 		t.Fatalf("the restored instance's survivor = %q; want pi-2, able to run it (stateless %v): %+v", to, stateless, v.Boxes)
 	}
 }

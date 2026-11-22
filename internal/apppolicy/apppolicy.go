@@ -33,7 +33,7 @@ const Prefix = release.AppPolicyPrefix
 // import internal/cgroup, whose tests reach apppolicy through hostbox and
 // provision (an import cycle in test). TestSizeNamesAreCgroupSizes holds the
 // two equal.
-var sizeNames = []string{"small", "standard", "large", "xlarge"}
+var sizeNames = []string{"small", "standard", "large", "xlarge", "4g", "6g", "8g", "12g", "16g", "24g", "32g", "48g", "96g", "192g"}
 
 // validSize is whether name is one of sizeNames, matched exactly.
 func validSize(name string) bool {

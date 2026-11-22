@@ -169,7 +169,7 @@ pins one per file in `source_hashes`. Those are content digests, not
 secrets, but gitleaks' generic rule reads a digest as a key, and nothing in
 a 64-character hex value tells the two apart. So the gate leaves those files
 out whole. `scripts/gitleaks-gate/notscanned.go` names each one by its
-exact repository path: no globs, no directories, only the 26 files gitleaks
+exact repository path: no globs, no directories, only the 32 files gitleaks
 flags today. A credential committed in one of them is not found. A file
 renamed away from its entry is scanned under its new name, and an entry
 for a path git does not track fails the step.

@@ -60,11 +60,12 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-// Door copy (approved by delegation, Luna pass 2026-10-26; deck copy-instance-policy-plan1.md).
+// Door copy (approved by delegation, Luna pass 2026-10-26; deck copy-instance-policy-plan1.md;
+// the two size lists are PS-2-C09 and PS-2-C13 of the S2 deck).
 const (
 	policyNothingMsg       = "nothing to set: send egress_allow, default_size or size"
-	policyDefaultSizeMsg   = "default_size must be small, standard, large or xlarge, or empty for the build's size"
-	policySizeMsg          = "size must be small, standard, large, xlarge or default"
+	policyDefaultSizeMsg   = "default_size must be small, standard, large, xlarge, one of 4g, 6g, 8g, 12g, 16g, 24g, 32g, 48g, 96g or 192g, or empty for the build's size"
+	policySizeMsg          = "size must be small, standard, large, xlarge, one of 4g, 6g, 8g, 12g, 16g, 24g, 32g, 48g, 96g or 192g, or default"
 	policyNoInstanceMsg    = "no instance %s in this app"
 	policyPreconditionMsg  = "send If-Match with the policy's etag, or If-None-Match: * when there is none"
 	policyChangedMsg       = "the policy changed since it was read. read it again and retry"
@@ -106,6 +107,10 @@ type policyReply struct {
 	// Committed (PUT only) is each box's committed figure after a size
 	// change (policysize.go): information, never a gate.
 	Committed []sizeCommittedBox `json:"committed,omitempty"`
+	// Warnings (PUT only) is PS-2-C03 for each fleet box whose sizes may
+	// add up to more than its budget after a fleet size change
+	// (fleetSizeWarnings, #892 S2 P8): information, never a gate.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // policyLock is the app's policy mutex, the store's (Store.AppPolicyLock), so
@@ -503,6 +508,11 @@ func (s *Server) handleAPIPolicyPut(w http.ResponseWriter, r *http.Request) {
 	if s.policyBeforeLock != nil {
 		s.policyBeforeLock(acct.Sqid, app)
 	}
+	// The place door holds this same lock from its fleet-size destination
+	// check through its record walk (#892 S2 P7), so a size check here and
+	// a move there never both pass on each other's old state. LOCK ORDER
+	// (fleets.go placeAppTarget): the app lock, when taken, comes before
+	// this one; this door takes no app lock.
 	mu := s.policyLock(acct.ID, app)
 	mu.Lock()
 	defer mu.Unlock()
@@ -531,10 +541,21 @@ func (s *Server) handleAPIPolicyPut(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.HostClaim {
 		pol.AppID = cur
 	}
-	committed, ref := s.policySizeCheck(ctx, acct, app, old, pol, req)
+	// A fleet size needs FleetSizesFloor on every channel the app's boxes
+	// follow (#892 S2 P3, R11): replicaFloorMu from the size check's
+	// barrier through the publication, so a system publication below the
+	// floor and this size never both pass. LOCK ORDER: after this app's
+	// name lock (above), as the copies and place doors take it.
+	if policyChecksFleetSize(old, pol, req) {
+		defer s.lockFleetSizes()()
+	}
+	committed, warnings, ref := s.policySizeCheck(ctx, acct, app, old, pol, req)
 	if ref != nil {
 		jsonError(w, ref.Status, ref.Msg)
 		return
+	}
+	if s.replicaFloorHooks.policyAfterSizeCheck != nil {
+		s.replicaFloorHooks.policyAfterSizeCheck(acct.Sqid, app)
 	}
 	notChecked := []string{}
 	if req.EgressAllow != nil {
@@ -590,6 +611,7 @@ func (s *Server) handleAPIPolicyPut(w http.ResponseWriter, r *http.Request) {
 	s.bumpSerial(ctx)
 	reply.NotChecked = notChecked
 	reply.Committed = committed
+	reply.Warnings = warnings
 	w.Header().Set("ETag", reply.ETag)
 	writeJSON(w, http.StatusOK, reply)
 }

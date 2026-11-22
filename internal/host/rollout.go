@@ -386,6 +386,9 @@ func armRollout(ctx context.Context, getenv func(string) string, svc *activator.
 		return nil
 	}
 	svc.ReplicaDeployID = book.ReplicaDeployID
+	// The label a refused fleet-size overlap names (PS-2-C05, #892 S2):
+	// the same one the rollout's own events use.
+	svc.BoxLabel = rolloutBox(svc)
 	svc.MarkReplicaRelease, svc.ReplicaReleaseMark = book.MarkReplicaRelease, book.ReplicaReleaseMark
 	m := rollout.NewManager(ctx, rollout.Deps{
 		Act: svc, Routes: reg, Book: book, OptDir: release.OptDir(), DataDir: dd, Box: rolloutBox(svc),

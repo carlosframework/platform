@@ -44,9 +44,21 @@ const (
 )
 
 func atReplicaFloor(build string) bool {
+	return atReleaseFloor(build, release.StatelessReplicasFloor)
+}
+
+// atFleetSizesFloor: build is a release at release.FleetSizesFloor or
+// later (#892 S2 P3).
+func atFleetSizesFloor(build string) bool {
+	return atReleaseFloor(build, release.FleetSizesFloor)
+}
+
+// atReleaseFloor: build is a release at floor or later. A build that is
+// not a release version is below every floor.
+func atReleaseFloor(build, floor string) bool {
 	v, ok := release.ParseReleaseVersion(build)
-	floor, valid := release.ParseReleaseVersion(release.StatelessReplicasFloor)
-	return ok && valid && v.Compare(floor) >= 0
+	f, valid := release.ParseReleaseVersion(floor)
+	return ok && valid && v.Compare(f) >= 0
 }
 
 // replicasActive is count admission's floor: the console and every box of
@@ -131,9 +143,14 @@ func (s *Server) handleAPICopies(w http.ResponseWriter, r *http.Request) {
 			// both pass.
 			defer s.lockReplicaFloor()()
 		}
+		// One read of the app's policy for every fleet-size gate below.
+		ctx = withAppPolicyMemo(ctx)
 		ref = s.copiesRefusal(ctx, acct, app, *req.Copies, nil)
 		if ref == nil && *req.Copies > 1 {
-			ref = s.replicaPolicyBarrier(ctx, acct, app)
+			ref = s.replicaPolicyBarrier(ctx, acct, app, release.StatelessReplicasFloor)
+		}
+		if ref == nil && *req.Copies > 1 {
+			ref = s.copiesFleetSizesBarrier(ctx, acct, app)
 		}
 		if ref == nil && *req.Copies > 1 {
 			ref = s.copiesBaselineRefusal(ctx, acct, app)
@@ -329,7 +346,7 @@ func (s *Server) copiesRefusal(ctx context.Context, acct *Account, app string, n
 	// The serving-box check applies only when the count is raised (round
 	// 2): lowering it never needs a box to take a copy.
 	raising := n > appconfig.CopiesOf(&cfg.manifest)
-	if ref := s.copiesSizeRefusal(ctx, acct, app, v, n, recs, rootfs, raising); ref != nil {
+	if ref := s.copiesSizeRefusal(ctx, acct, app, fleet, v, n, recs, rootfs, raising); ref != nil {
 		return ref
 	}
 	// Reuse the heartbeat read already memoized by loadFleetView. Only this
@@ -412,12 +429,32 @@ func (s *Server) copiesRefusal(ctx context.Context, acct *Account, app string, n
 // boxes are eligible for some live instance at its effective size
 // (apppolicy.Policy.SizeFor, standard when none), by placement's own
 // predicate (replicaCandidates). An app with no live instance yet is
-// judged at its default size. A policy that cannot be read refuses.
-func (s *Server) copiesSizeRefusal(ctx context.Context, acct *Account, app string, v fleetView, n int, recs []provision.Record, rootfs, raising bool) *doorRefusal {
+// judged at its default size. A policy that cannot be read refuses. A box
+// the app's destination gate refuses (appDestinationRefusal, #892 S2 P7:
+// the app's largest fleet size) is not eligible either. fleet is the
+// fleet, one acct owns, that v views.
+func (s *Server) copiesSizeRefusal(ctx context.Context, acct *Account, app, fleet string, v fleetView, n int, recs []provision.Record, rootfs, raising bool) *doorRefusal {
 	policy, _, err := apppolicy.Get(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, time.Now())
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: copiesUnread}
 	}
+	gate := withAppPolicyMemo(ctx)
+	_, fleetSized, ref := s.appFleetSizeOf(gate, acct, app)
+	if ref != nil {
+		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: copiesUnread}
+	}
+	// A fleet size needs every box of the fleet, each a possible
+	// destination, and the console at FleetSizesFloor (#892 S2 P3).
+	if fleetSized {
+		boxes := make([]sizeBox, 0, len(v.Boxes))
+		for _, b := range v.Boxes {
+			boxes = append(boxes, b.sizeBox(fleet))
+		}
+		if ref := s.fleetSizesFloorRefusal(boxes); ref != nil {
+			return ref
+		}
+	}
+	v.DestRefused = s.appDestinationsRefused(gate, acct, app, fleet, v.Boxes)
 	live := make([]provision.Record, 0, len(recs))
 	for _, rec := range recs {
 		if !rec.Retired {
@@ -429,7 +466,7 @@ func (s *Server) copiesSizeRefusal(ctx context.Context, acct *Account, app strin
 		if rootfs {
 			runtime = provision.RuntimeRootfsV1
 		}
-		live = append(live, provision.Record{Runtime: runtime})
+		live = append(live, provision.Record{Account: acct.Sqid, App: app, Runtime: runtime})
 	}
 	for _, rec := range live {
 		size := replicaSizeName(policy.SizeFor(rec.Host, rec.CreatedAt))

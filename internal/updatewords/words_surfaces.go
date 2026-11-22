@@ -28,7 +28,7 @@ func init() {
 			Context: "Two entries added to the list of verbs printed by carlos instances with no verb, after retry."},
 		Draft{ID: "settings.cli.instances-usage-para", Text: "set changes how one instance takes new builds: --updates auto or manual,\n--channel (the app's pipeline rules apply), --major to stay on one major\nversion of stable, and --pin to run exactly one build. An empty value clears\na setting, so the app's default applies again. update asks the instance's\nbox to install the newest build it considers ready, even with manual\nupdates; --fast-track skips the safety delay and needs an account owner.",
 			Context: "Paragraph added to the carlos instances usage text, after the paragraph about retry."},
-		Draft{ID: "settings.cli.set-usage", Text: "usage: carlos instances set <host> [--app <a>] [--updates auto|manual] [--channel <c>] [--major <n>] [--pin <build>] [--size small|standard|large|xlarge|default] (an empty value clears an update setting)",
+		Draft{ID: "settings.cli.set-usage", Text: "usage: carlos instances set <host> [--app <a>] [--updates auto|manual] [--channel <c>] [--major <n>] [--pin <build>] [--size small|standard|large|xlarge|4g|6g|8g|12g|16g|24g|32g|48g|96g|192g|default] (an empty value clears an update setting)",
 			Context: "Usage line for carlos instances set."},
 		Draft{ID: "settings.cli.set-done", Text: "%s: updates %s, channel %s, major %s, pin %s",
 			Context: "Printed after a change. Host, then each setting as it now stands (none where unset)."},

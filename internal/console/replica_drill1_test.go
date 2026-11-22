@@ -77,7 +77,7 @@ func smallBoxBeat(t *testing.T, fx *consoleFixture, box string) {
 	}
 	total := int64(1858) << 20
 	hosts := map[string]status.HostRollout{host: {Account: fx.sqid, App: "shop", Serving: ver, Installed: ver, Awake: true}}
-	b := status.Box{Label: box, GeneratedAt: time.Now(), Metrics: &status.BoxMetrics{Release: release.StatelessReplicasFloor, PrevRelease: "none", RootfsReady: true, MemTotalBytes: &total, Rollout: &status.RolloutReport{Hosts: hosts}}}
+	b := status.Box{Label: box, GeneratedAt: time.Now(), Metrics: &status.BoxMetrics{Release: release.FleetSizesFloor, PrevRelease: "none", RootfsReady: true, MemTotalBytes: &total, Rollout: &status.RolloutReport{Hosts: hosts}}}
 	if err := status.WriteBox(context.Background(), release.NewPrefixStore(fx.rel, "fleets/pi/"), b); err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +149,7 @@ func sizedBeat(t *testing.T, fx *consoleFixture, box string, mib int64) {
 		hosts["b.example.com"] = status.HostRollout{Account: fx.sqid, App: "shop", Serving: "v2", Installed: "v2", Awake: true}
 	}
 	total := mib << 20
-	b := status.Box{Label: box, GeneratedAt: time.Now(), Metrics: &status.BoxMetrics{Release: release.StatelessReplicasFloor, PrevRelease: "none", RootfsReady: true, MemTotalBytes: &total, Rollout: &status.RolloutReport{Hosts: hosts}}}
+	b := status.Box{Label: box, GeneratedAt: time.Now(), Metrics: &status.BoxMetrics{Release: release.FleetSizesFloor, PrevRelease: "none", RootfsReady: true, MemTotalBytes: &total, Rollout: &status.RolloutReport{Hosts: hosts}}}
 	if err := status.WriteBox(context.Background(), release.NewPrefixStore(fx.rel, "fleets/pi/"), b); err != nil {
 		t.Fatal(err)
 	}

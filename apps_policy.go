@@ -34,16 +34,16 @@ import (
 // Copy (approved by delegation, Luna pass 2026-10-26; deck copy-instance-policy-plan1.md).
 const (
 	appsSetFlagEgress    = `private addresses or ranges every instance of the app may reach, comma-separated, never a port. a range is no wider than /16 (IPv4) or /48 (IPv6). pass the whole list; "" clears it. system operators only`
-	appsSetFlagSize      = "the size the app's instances run at: small, standard, large or xlarge. default uses the build's size. system operators only"
-	instancesSetFlagSize = "this instance's size: small, standard, large or xlarge. default follows the app's size. system operators only"
+	appsSetFlagSize      = "the size the app's instances run at: small, standard, large or xlarge, or 4g, 6g, 8g, 12g, 16g, 24g, 32g, 48g, 96g or 192g on your own fleet. default uses the build's size. system operators only"
+	instancesSetFlagSize = "this instance's size: small, standard, large or xlarge, or 4g, 6g, 8g, 12g, 16g, 24g, 32g, 48g, 96g or 192g on your own fleet. default follows the app's size. system operators only"
 	appsSetPolicyUsage   = `Only system operators may pass --egress-allow or --size. A change reaches
 the app's boxes within seconds on a box following the deployment's change index, or within about 33 minutes on another box.
 --egress-allow takes at most 8 entries. A range must start at its first address, so
 10.0.64.5/20 is refused; write 10.0.64.0/20. Ranges need v0.43.0 or later on
 every box, and a box refuses a range that holds one of its own addresses.`
 	appsSetBadEgress        = "apps set: --egress-allow: %v"
-	appsSetBadSize          = "apps set: --size is small, standard, large, xlarge or default, not %q"
-	instancesSetBadSize     = "instances set: --size is small, standard, large, xlarge or default, not %q"
+	appsSetBadSize          = "apps set: --size is small, standard, large, xlarge, one of 4g, 6g, 8g, 12g, 16g, 24g, 32g, 48g, 96g or 192g, or default, not %q"
+	instancesSetBadSize     = "instances set: --size is small, standard, large, xlarge, one of 4g, 6g, 8g, 12g, 16g, 24g, 32g, 48g, 96g or 192g, or default, not %q"
 	appsPolicyOldConsole    = "not found: either %s is not an app in this account, you are not a system operator, or this console predates app policies (deploy a console built from current main)"
 	appsPolicyChanged       = "the policy changed while this ran. run it again"
 	appsSetEgressDone       = "egress allow for %s set to %s"
@@ -96,6 +96,9 @@ type apiAppPolicy struct {
 	// Committed is each checked box's memory figures after a size change
 	// (#329); absent when nothing changed a size, or from an older console.
 	Committed []sizeCommittedBox `json:"committed,omitempty"`
+	// Warnings is the console's own text for a size change that may not fit
+	// (PS-2-C03); printed as it comes, PUT only.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // sizeCommittedBox is one box in the reply's committed list (the console's
@@ -121,6 +124,14 @@ const sizeTakesEffectLine = "the new memory size applies at the next start. a la
 func printSizeCommitted(w io.Writer, boxes []sizeCommittedBox) {
 	for _, b := range boxes {
 		fmt.Fprintf(w, sizeCommittedLine+"\n", b.Box, b.CommittedMiB, b.TotalMiB, b.FreeMiB)
+	}
+}
+
+// printPolicyWarnings prints each warning the console composed, one per line,
+// as it is.
+func printPolicyWarnings(w io.Writer, warnings []string) {
+	for _, s := range warnings {
+		fmt.Fprintln(w, s)
 	}
 }
 
@@ -287,6 +298,7 @@ func appsSetPolicyRun(ctx context.Context, sess *apiSession, acct apiAcct, app s
 			fmt.Fprintf(stdout, appsSetSizeDone+"\n", app, got.Policy.DefaultSize)
 		}
 		printSizeCommitted(stdout, got.Committed)
+		printPolicyWarnings(stdout, got.Warnings)
 		fmt.Fprintln(stdout, sizeTakesEffectLine)
 	}
 	return nil
@@ -306,6 +318,7 @@ func instancesSetSizeRun(ctx context.Context, sess *apiSession, acct apiAcct, ap
 		fmt.Fprintf(stdout, instancesSetSizeDefault+"\n", host)
 	}
 	printSizeCommitted(stdout, got.Committed)
+	printPolicyWarnings(stdout, got.Warnings)
 	fmt.Fprintln(stdout, sizeTakesEffectLine)
 	return nil
 }

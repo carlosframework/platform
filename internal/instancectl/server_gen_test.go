@@ -900,7 +900,13 @@ func TestGenStartSetsTheTierWhenTheSliceDiffers(t *testing.T) {
 }
 
 func TestCPUQuotaShowsAsSystemdShowsIt(t *testing.T) {
-	for pct, want := range map[int]string{50: "500ms", 100: "1s", 150: "1.500000s", 200: "2s", 250: "2.500000s"} {
+	// systemd 257 prints CPUQuotaPerSecUSec with format_timespan(..., 0):
+	// largest unit first, space-separated, dot notation only under a
+	// minute. Every fleet row (#892 S2) is here as a literal.
+	for pct, want := range map[int]string{50: "500ms", 100: "1s", 150: "1.500000s", 200: "2s", 250: "2.500000s",
+		400: "4s", 800: "8s", 1200: "12s", 1600: "16s", 2400: "24s", 3200: "32s", 4800: "48s",
+		6000: "1min", 6150: "1min 1.500000s", 6400: "1min 4s", 9600: "1min 36s", 19200: "3min 12s", 38400: "6min 24s",
+		360000: "1h", 366400: "1h 1min 4s"} {
 		if got := cpuQuotaShown(pct); got != want {
 			t.Errorf("cpuQuotaShown(%d) = %q, want %q (systemd 257)", pct, got, want)
 		}

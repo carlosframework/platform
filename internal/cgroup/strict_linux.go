@@ -50,6 +50,9 @@ type strictPreparedState struct {
 	// generation child's own.
 	genParent bool
 	tier      Limit
+	// fleet is the Manager's fleet gate, which PrepareGen and
+	// SetParentLimit judge a generation parent's limits by.
+	fleet FleetGate
 }
 
 func strictOpen(dir *os.File, name string, flags int) (*os.File, error) {
@@ -201,8 +204,9 @@ func (m *Manager) StrictPreflight() error {
 }
 
 // PrepareStrict never uses accounting's fallback. Only a size's own limit is
-// accepted (one row of the size table, never a sum); a zero or missing limit
-// cannot create an uncapped command.
+// accepted (one row of the size table, never a sum; a fleet size only
+// through the Manager's FleetGate); a zero or missing limit cannot create
+// an uncapped command.
 func (m *Manager) PrepareStrict(host string, limit Limit) (*Prepared, error) {
 	return m.prepareStrict(host, limit, false)
 }
@@ -214,14 +218,14 @@ func (m *Manager) prepareStrict(host string, limit Limit, genParent bool) (out *
 	if m == nil || m.root == "" {
 		return nil, ErrStrictUnsupported
 	}
-	if _, ok := SizeOf(limit); !controlname.ValidHostShape(host) || !ok {
+	if !controlname.ValidHostShape(host) || m.fleet.GenAllowed(limit, false) != nil {
 		return nil, ErrStrictRefused
 	}
 	root, e := m.strictRoot()
 	if e != nil {
 		return nil, e
 	}
-	p := &Prepared{strictPreparedState: &strictPreparedState{root: root, host: host, limits: map[string]*os.File{}, start: func(cmd *exec.Cmd) error { return cmd.Start() }}}
+	p := &Prepared{strictPreparedState: &strictPreparedState{root: root, host: host, limits: map[string]*os.File{}, start: func(cmd *exec.Cmd) error { return cmd.Start() }, fleet: m.fleet}}
 	reserved := false
 	defer func() {
 		if err != nil {

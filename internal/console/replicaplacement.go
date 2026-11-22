@@ -180,7 +180,10 @@ func replicaCandidates(rec provision.Record, v fleetView, n int, sizeName string
 		if n == 1 {
 			eligible = atStatelessRuntimeFloor(b.Release) && b.destinationFor(rec.Runtime == provision.RuntimeRootfsV1)
 		}
-		eligible = eligible && sizeRefusal([]sizeBox{{Box: b.Label, TotalMiB: b.TotalMiB}}, true, size) == nil
+		// The one fit predicate (sizeFits) at the instance's own size, and
+		// the app's destination gate (DestRefused, #892 S2 P7). The size is
+		// never lowered to fit.
+		eligible = eligible && sizeFits(b.TotalMiB, size) && !v.DestRefused[b.Label]
 		candidates = append(candidates, replicas.Candidate{Label: b.Label, Load: v.Load[b.Label], Eligible: eligible})
 	}
 	return candidates, nil
@@ -640,6 +643,7 @@ func (s *Server) reconcileReplicaApp(ctx context.Context, fleet string, app AppR
 	}
 	var errs []error
 	changed := false
+	destJudged := false
 	for _, i := range indices {
 		rec := v.Records[i]
 		if !needs[i] || (n == 1 && rec.ReplicaAssignment == nil) {
@@ -655,6 +659,13 @@ func (s *Server) reconcileReplicaApp(ctx context.Context, fleet string, app AppR
 		v.ReplicaManifests[key] = m
 		if policy != nil {
 			v.ReplicaSizes[key] = policy.SizeFor(rec.Host, rec.CreatedAt)
+		}
+		if !destJudged {
+			// Every box of the fleet, judged once for the app (P7), from the
+			// policy apppolicy.Get above read and the recorded row: no
+			// second store request.
+			v.DestRefused = s.appDestinationsRefused(s.withAppPolicyPublished(ctx, acct, app.App, policy), acct, app.App, fleet, v.Boxes)
+			destJudged = true
 		}
 		action, err := s.replicaAction(rec, v, n)
 		if err == nil {

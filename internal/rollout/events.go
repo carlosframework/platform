@@ -25,6 +25,9 @@ const (
 	EvFallbackServed EventCode = "fallback.served"
 	EvConfigPending  EventCode = "config.pending"
 	EvStagingRefused EventCode = "staging.refused"
+	// EvSwapNoRoom: an overlap to a fleet size was refused for want of
+	// memory on the box (#892 S2); its text is PS-2-C05.
+	EvSwapNoRoom EventCode = "swap.no_room"
 )
 
 // reasonWord reads the platform's words, not the names between them: a

@@ -159,7 +159,7 @@ func (m *Manager) PrepareStrictParent(host string, tier Limit) (*Prepared, error
 // and memory.oom.group=1 (spec §7.3). tier is this generation's own and may
 // differ from the incumbent's when a release changes tier.
 func (p *Prepared) PrepareGen(n uint64, tier Limit) (out *Prepared, err error) {
-	if _, ok := SizeOf(tier); p == nil || p.strictPreparedState == nil || n == 0 || !ok {
+	if p == nil || p.strictPreparedState == nil || n == 0 || p.fleet.GenAllowed(tier, false) != nil {
 		return nil, ErrStrictRefused
 	}
 	p.mu.Lock()
@@ -213,7 +213,7 @@ func (p *Prepared) PrepareGen(n uint64, tier Limit) (out *Prepared, err error) {
 // failure leaves the record matching the kernel. A limit someone else set
 // is refused, not overwritten.
 func (p *Prepared) SetParentLimit(l Limit) error {
-	if p == nil || p.strictPreparedState == nil || !ValidParentLimit(l) {
+	if p == nil || p.strictPreparedState == nil || p.fleet.ParentAllowed(l, false) != nil {
 		return ErrStrictRefused
 	}
 	p.mu.Lock()

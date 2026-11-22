@@ -1414,6 +1414,8 @@ type Service struct {
 	// (every labelled wake refused). Set before Start, like Routes.
 	Fleet FleetWake
 
+	fleetSizeService // #892 S2: BoxLabel and the overlap reservation (fleetreserve.go)
+
 	// Logs, when non-nil, receives member-visible platform events (wake
 	// outcomes, restart bounces) for `carlos logs` — set before Start, like
 	// the backend's own Logs field. Nil (every test, a box without the

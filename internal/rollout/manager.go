@@ -121,6 +121,10 @@ type Manager struct {
 	d        Deps
 	ctx      context.Context
 	policies *policyCache
+	// afterDone is a test seam, nil in production: called with the host
+	// as the very last step of every scheduler.done, after its events
+	// and its OnChange. Set before the first attempt runs.
+	afterDone func(host string)
 
 	mu          sync.Mutex
 	apps        map[appKey]*scheduler

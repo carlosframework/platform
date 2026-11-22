@@ -381,14 +381,17 @@ func (f *fakeRoutes) get(host string) registry.Route {
 type eventLog struct {
 	mu    sync.Mutex
 	lines []string
+	// levels is each line's level, by index (lines keeps its old shape).
+	levels []string
 }
 
 func (e *eventLog) App(string, string, string, string) {}
 
-func (e *eventLog) Event(_, _, host, _, msg string) {
+func (e *eventLog) Event(_, _, host, level, msg string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.lines = append(e.lines, host+": "+msg)
+	e.levels = append(e.levels, level)
 }
 
 func (e *eventLog) has(substr string) bool {

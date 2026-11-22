@@ -93,8 +93,13 @@ type hostSlot struct {
 	notBefore   time.Time // a staging refusal's wait (spec §4.2)
 
 	consoleUnreachableRev uint64
-	running               *dispatch
-	buildRev              uint64 // newest(host): moved only by a change of desired build
+	// noRoomShown is the fleet-size overlap refusal (PS-2-C05) last shown
+	// on the instance's events; "" once an attempt ends any other way. The
+	// event is emitted only when the reason is new, so a box that stays
+	// short does not repeat it on every retry (#892 S2).
+	noRoomShown string
+	running     *dispatch
+	buildRev    uint64 // newest(host): moved only by a change of desired build
 	// forceBuilds are `carlos instances retry`'s canary entitlements, one per
 	// retried build: each lets the adoption onto its build through a halt,
 	// as a canary. Each is its build's, whatever the slot wants when the

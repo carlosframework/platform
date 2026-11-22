@@ -52,6 +52,9 @@ type sizeBox struct {
 	TotalMiB    int64
 	fleet       string
 	report      *status.Box
+	// atFleetFloor: the box's heartbeat says it can read a fleet size
+	// (fleetSizesBoxAtFloor; #892 S2 P3).
+	atFleetFloor bool
 }
 
 // sizeCommittedBox is one box's committed figure for the door's reply:
@@ -93,28 +96,37 @@ type sizeCommittedBox struct {
 // or a fleet's roster could not be read, or an edges file could not be read
 // or parsed. A failed listing of the status reports or of control/edges/ is
 // the error, and no boxes.
-func (s *Server) sizeBoxes(ctx context.Context, acct *Account, recs []provision.Record, defaultPool *string, appFleet string) (boxes []sizeBox, complete bool, err error) {
+//
+// fleetOnly (#892 S2, the fleet sizes' first condition) reports that every
+// box recs can be placed on is a box of a fleet the account owns: every
+// record (or, with none, the app) is placed on a fleet, every such fleet
+// is one of the account's, and no record routes to an address the
+// platform does not run (Addr, Addrs).
+func (s *Server) sizeBoxes(ctx context.Context, acct *Account, recs []provision.Record, defaultPool *string, appFleet string) (boxes []sizeBox, complete, fleetOnly bool, err error) {
 	if s.cfg.Releases == nil {
-		return nil, false, errors.New("no deployment bucket")
+		return nil, false, false, errors.New("no deployment bucket")
 	}
 	placed := map[string]bool{}
 	var platformRecs []provision.Record
+	external := false
 	for _, r := range recs {
 		if f, ok := registry.FleetPlacement(r.Region); ok {
 			placed[f] = true
 		} else {
 			platformRecs = append(platformRecs, r)
 		}
+		external = external || r.Addr != "" || len(r.Addrs) > 0
 	}
 	if len(recs) == 0 && appFleet != "" {
 		placed[appFleet] = true
 	}
-	fleetOnly := len(placed) > 0 && len(platformRecs) == 0
+	fleetOnly = len(placed) > 0 && len(platformRecs) == 0
+	onlyPlaced := fleetOnly
 	complete = true
-	if !fleetOnly {
+	if !onlyPlaced {
 		boxes, complete, err = s.sizePlatformBoxes(ctx, platformRecs, defaultPool)
 		if err != nil {
-			return nil, false, err
+			return nil, false, false, err
 		}
 	}
 
@@ -125,7 +137,7 @@ func (s *Server) sizeBoxes(ctx context.Context, acct *Account, recs []provision.
 	}
 	found := map[string]bool{}
 	for _, f := range fleets {
-		if f.Account != acct.Sqid || (fleetOnly && !placed[f.Name]) {
+		if f.Account != acct.Sqid || (onlyPlaced && !placed[f.Name]) {
 			continue
 		}
 		found[f.Name] = true
@@ -159,6 +171,7 @@ func (s *Server) sizeBoxes(ctx context.Context, acct *Account, recs []provision.
 			sb := sizeBox{Box: fb.Label, fleet: f.Name, report: fleetReports[fb.Label]}
 			if sb.report != nil {
 				sb.Region = sb.report.Region
+				sb.atFleetFloor = fleetSizesBoxAtFloor(sb.report.Metrics)
 			}
 			boxes = append(boxes, sb)
 		}
@@ -167,8 +180,10 @@ func (s *Server) sizeBoxes(ctx context.Context, acct *Account, recs []provision.
 		if !found[f] && err == nil {
 			s.policyLogf("console: size check: placed fleet %s is not one of the account's fleets", f)
 			complete = false
+			fleetOnly = false
 		}
 	}
+	fleetOnly = fleetOnly && !external
 	// A box with no total in an edges file falls back to its own status
 	// report's memory total, when the report is fresh (ruling, Task 9
 	// review): fleet boxes publish no edges file, so this is their total.
@@ -183,7 +198,7 @@ func (s *Server) sizeBoxes(ctx context.Context, acct *Account, recs []provision.
 		}
 	}
 	slices.SortStableFunc(boxes, func(a, b sizeBox) int { return strings.Compare(a.Box, b.Box) })
-	return boxes, complete, nil
+	return boxes, complete, fleetOnly, nil
 }
 
 // sizePlatformBoxes is sizeBoxes's platform half: the eligible platform
@@ -236,7 +251,7 @@ func (s *Server) sizePlatformBoxes(ctx context.Context, recs []provision.Record,
 			}
 		}
 		seen[b.Label] = true
-		boxes = append(boxes, sizeBox{Box: b.Label, Region: b.Region, TotalMiB: f.total, report: &reports[i]})
+		boxes = append(boxes, sizeBox{Box: b.Label, Region: b.Region, TotalMiB: f.total, report: &reports[i], atFleetFloor: fleetSizesBoxAtFloor(b.Metrics)})
 	}
 	return boxes, complete, nil
 }
@@ -308,11 +323,20 @@ func (e sizeEdges) servesAny(hosts map[string]bool) bool {
 // any size: 409 (string 1) when the size's MemoryMax is more than a quarter
 // of the smallest known total, naming that box. small and standard are
 // never refused for an unknown total or an incomplete read.
+//
+// A fleet size is judged by fleetSizeRefusal instead (#892 S2): the quarter
+// rule never applies to it.
 func (s *Server) sizeCapacityCheck(ctx context.Context, acct *Account, recs []provision.Record, size cgroup.Size, defaultPool *string, appFleet string) ([]sizeBox, *doorRefusal) {
-	boxes, complete, err := s.sizeBoxes(ctx, acct, recs, defaultPool, appFleet)
+	boxes, complete, fleetOnly, err := s.sizeBoxes(ctx, acct, recs, defaultPool, appFleet)
 	if err != nil {
 		s.policyLogf("console: size check: %v", err)
 		complete = false
+	}
+	if cgroup.FleetSize(size.Name) {
+		if ref := fleetSizeRefusal(boxes, complete, fleetOnly, size); ref != nil {
+			return boxes, ref
+		}
+		return boxes, s.fleetSizesFloorRefusal(boxes)
 	}
 	return boxes, sizeRefusal(boxes, complete, size)
 }
@@ -336,7 +360,7 @@ func sizeRefusal(boxes []sizeBox, complete bool, size cgroup.Size) *doorRefusal 
 			smallest = b
 		}
 	}
-	if smallest != nil && size.Limit.MemoryMax>>20 > smallest.TotalMiB/4 {
+	if smallest != nil && !sizeFits(smallest.TotalMiB, size) {
 		return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(sizeQuarterMsg, size.Name, smallest.Box, smallest.TotalMiB)}
 	}
 	return nil
@@ -375,36 +399,42 @@ func sizeCommitted(boxes []sizeBox) []sizeCommittedBox {
 // set or replaced on a host, checked against that host's record. Clearing a
 // size, re-sending the one in force and an egress-only change read nothing.
 // On success it answers each checked box's committed figure.
-func (s *Server) policySizeCheck(ctx context.Context, acct *Account, app string, old, next apppolicy.Policy, req policyPutReq) ([]sizeCommittedBox, *doorRefusal) {
-	type check struct {
-		size cgroup.Size
-		host string // "" is the whole app
-	}
-	var checks []check
-	if req.DefaultSize != nil && next.DefaultSize != "" && next.DefaultSize != old.DefaultSize {
-		if sz, ok := cgroup.SizeByName(next.DefaultSize); ok {
-			checks = append(checks, check{size: sz})
-		}
-	}
-	if req.Size != nil && req.Size.Value != policySizeValueDefault {
-		host := strings.ToLower(req.Size.Host)
-		o, had := old.Sizes[host]
-		n, has := next.Sizes[host]
-		if has && (!had || o.Size != n.Size || !o.CreatedAt.Equal(n.CreatedAt)) {
-			if sz, ok := cgroup.SizeByName(n.Size); ok {
-				checks = append(checks, check{size: sz, host: host})
-			}
-		}
-	}
+//
+// A change to a fleet size (#892 S2) is checked app-wide instead, whichever
+// instance's size changes: the largest fleet size of next (appFleetSize)
+// against every possible destination of every record of the app
+// (fleetSizeRefusal), and it answers PS-2-C03 warnings (fleetSizeWarnings,
+// P8), never a refusal.
+//
+// The fleet-size branch also passes the FleetSizesFloor barrier
+// (replicaPolicyBarrier). Its caller holds replicaFloorMu (lockFleetSizes)
+// whenever policyChecksFleetSize says a fleet size is checked, from here
+// through the publication.
+func (s *Server) policySizeCheck(ctx context.Context, acct *Account, app string, old, next apppolicy.Policy, req policyPutReq) ([]sizeCommittedBox, []string, *doorRefusal) {
+	checks := policySizeChecks(old, next, req)
 	if len(checks) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	var checked []sizeBox
+	var warnings []string
 	seen := map[[2]string]bool{}
+	fleetChecked := false
 	for _, c := range checks {
+		if cgroup.FleetSize(c.size.Name) {
+			if fleetChecked {
+				continue
+			}
+			fleetChecked = true
+			// The whole app, at its largest fleet size, which is at least
+			// this one.
+			c = policySizeCheckItem{size: c.size}
+			if fs, ok := appFleetSize(next); ok {
+				c.size = fs
+			}
+		}
 		recs, ok := s.policySizeRecords(ctx, acct, app, c.host)
 		if !ok && sizeAboveStandard(c.size) {
-			return nil, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: sizeUnreadMsg}
+			return nil, nil, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: sizeUnreadMsg}
 		}
 		// Only a complete empty record set may use the app's default pool.
 		// Unread records or manifests retain the conservative all-box check.
@@ -419,7 +449,7 @@ func (s *Server) policySizeCheck(ctx context.Context, acct *Account, app string,
 				appFleet, _ = registry.FleetPlacement(placement)
 			case sizeAboveStandard(c.size):
 				s.policyLogf("console: size check %s/%s: placement: %v", acct.Sqid, app, err)
-				return nil, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: sizeUnreadMsg}
+				return nil, nil, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: sizeUnreadMsg}
 			}
 		}
 		if ok && len(recs) == 0 && appFleet == "" {
@@ -431,12 +461,21 @@ func (s *Server) policySizeCheck(ctx context.Context, acct *Account, app string,
 				pool := ""
 				defaultPool = &pool
 			case sizeAboveStandard(c.size):
-				return nil, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: sizeUnreadMsg}
+				return nil, nil, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: sizeUnreadMsg}
 			}
 		}
 		boxes, ref := s.sizeCapacityCheck(ctx, acct, recs, c.size, defaultPool, appFleet)
 		if ref != nil {
-			return nil, ref
+			return nil, nil, ref
+		}
+		if cgroup.FleetSize(c.size.Name) {
+			if ref := s.replicaPolicyBarrier(ctx, acct, app, release.FleetSizesFloor); ref != nil {
+				return nil, nil, ref
+			}
+			if hook := s.replicaFloorHooks.sizeLocked; hook != nil {
+				hook()
+			}
+			warnings = append(warnings, fleetSizeWarnings(boxes, recs, next)...)
 		}
 		for _, b := range boxes {
 			if k := [2]string{b.fleet, b.Box}; !seen[k] {
@@ -446,7 +485,49 @@ func (s *Server) policySizeCheck(ctx context.Context, acct *Account, app string,
 		}
 	}
 	slices.SortStableFunc(checked, func(a, b sizeBox) int { return strings.Compare(a.Box, b.Box) })
-	return sizeCommitted(checked), nil
+	return sizeCommitted(checked), warnings, nil
+}
+
+// policySizeCheckItem is one size policySizeCheck judges: for host, or
+// for the whole app when host is "".
+type policySizeCheckItem struct {
+	size cgroup.Size
+	host string
+}
+
+// policySizeChecks is the sizes a PUT changes: a default_size set to a
+// size other than the stored one, and a size override set or replaced on
+// a host. Clearing a size, re-sending the one in force and an egress-only
+// change give none.
+func policySizeChecks(old, next apppolicy.Policy, req policyPutReq) []policySizeCheckItem {
+	var checks []policySizeCheckItem
+	if req.DefaultSize != nil && next.DefaultSize != "" && next.DefaultSize != old.DefaultSize {
+		if sz, ok := cgroup.SizeByName(next.DefaultSize); ok {
+			checks = append(checks, policySizeCheckItem{size: sz})
+		}
+	}
+	if req.Size != nil && req.Size.Value != policySizeValueDefault {
+		host := strings.ToLower(req.Size.Host)
+		o, had := old.Sizes[host]
+		n, has := next.Sizes[host]
+		if has && (!had || o.Size != n.Size || !o.CreatedAt.Equal(n.CreatedAt)) {
+			if sz, ok := cgroup.SizeByName(n.Size); ok {
+				checks = append(checks, policySizeCheckItem{size: sz, host: host})
+			}
+		}
+	}
+	return checks
+}
+
+// policyChecksFleetSize: policySizeCheck will judge a fleet size for this
+// PUT, so its caller takes replicaFloorMu first (#892 S2 P3, R11).
+func policyChecksFleetSize(old, next apppolicy.Policy, req policyPutReq) bool {
+	for _, c := range policySizeChecks(old, next, req) {
+		if cgroup.FleetSize(c.size.Name) {
+			return true
+		}
+	}
+	return false
 }
 
 // policySizeRecords is the records a size check covers: host's own, or

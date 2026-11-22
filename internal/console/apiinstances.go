@@ -2634,7 +2634,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 			jsonError(w, ref.Status, ref.Msg)
 			return
 		}
-		if err := s.copiesCreateCheck(createContext, &rec); err != nil {
+		if err := s.copiesCreateCheckHolding(createContext, &rec, &createUnlock); err != nil {
 			var selection *statelessSelectionError
 			if errors.As(err, &selection) {
 				writeDoorRefusal(w, selection.ref)

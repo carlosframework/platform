@@ -498,3 +498,36 @@ func TestSizeChangePrintsCommitted(t *testing.T) {
 		t.Fatalf("instances set: stdout = %q, want %q", out.String(), want)
 	}
 }
+
+// A reply's warnings print as the console wrote them, one per line, after
+// the committed lines, from both verbs; a reply with none prints none.
+func TestSizeChangePrintsWarnings(t *testing.T) {
+	out := captureStdout(t)
+	const warn = "annie: sizes add up to more than the box can give"
+	line := "annie: 2304 MiB committed to awake instances, of 3884 MiB. 1200 MiB free\n"
+	body := `"committed":[{"box":"annie","committed_mib":2304,"total_mib":3884,"free_mib":1200}],"warnings":["` + warn + `"]`
+
+	c := &policyConsole{getBody: `{"policy":{"v":1},"etag":""}`,
+		putBody: `{"policy":{"v":1,"default_size":"8g"},"etag":"e1",` + body + `}`}
+	change, err := policyChangeFor(t, "--size", "8g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := appsSetRun(context.Background(), c.session(t), apiAcct{Seg: "bab"}, "shop", nil, nil, change, nil); err != nil {
+		t.Fatal(err)
+	}
+	if want := fmt.Sprintf(appsSetSizeDone+"\n", "shop", "8g") + line + warn + "\n" + sizeTakesEffectLine + "\n"; out.String() != want {
+		t.Fatalf("apps set: stdout = %q, want %q", out.String(), want)
+	}
+
+	out.Reset()
+	c = &policyConsole{getBody: `{"policy":{"v":1},"etag":"e1"}`,
+		putBody: `{"policy":{"v":1,"sizes":{"shop-a.example.com":{"size":"8g","created_at":"2026-10-21T00:00:00Z"}}},"etag":"e2",` + body + `}`}
+	size := "8g"
+	if err := instancesSetRun(context.Background(), c.session(t), apiAcct{Seg: "bab"}, "shop", "shop-a.example.com", nil, nil, &size); err != nil {
+		t.Fatal(err)
+	}
+	if want := fmt.Sprintf(instancesSetSizeDone+"\n", "shop-a.example.com", "8g") + line + warn + "\n" + sizeTakesEffectLine + "\n"; out.String() != want {
+		t.Fatalf("instances set: stdout = %q, want %q", out.String(), want)
+	}
+}

@@ -62,12 +62,21 @@ func TestPrepareGenWritesTheFullTier(t *testing.T) {
 	}
 }
 
-// TestPrepareGenWritesEverySize: each of the four sizes is a generation's
-// own limit, written in full; a sum of two (768 MiB) is a parent's limit
-// only, never a generation's.
+// TestPrepareGenWritesEverySize: each size is a generation's own limit,
+// written in full (a fleet size only through a fleet gate with the budget,
+// #892 S2); a sum of two (768 MiB) is a parent's limit only, never a
+// generation's.
 func TestPrepareGenWritesEverySize(t *testing.T) {
 	for _, size := range Sizes {
 		p := genParentFixture(t)
+		if FleetSize(size.Name) {
+			makeGenFixture(t, p, 1, "populated 0\n")
+			if child, err := p.PrepareGen(1, size.Limit); child != nil || !errors.Is(err, ErrStrictRefused) {
+				t.Fatalf("%s under the zero gate: %v, %v; want ErrStrictRefused", size.Name, child, err)
+			}
+			p = genParentFixture(t)
+			p.fleet = FleetGate{Fleet: true, MemTotal: func() (int64, error) { return 256 << 30, nil }}
+		}
 		d := makeGenFixture(t, p, 1, "populated 0\n")
 		child, err := p.PrepareGen(1, size.Limit)
 		if err != nil {
@@ -180,6 +189,28 @@ func TestSetParentLimitAcceptsATierChange(t *testing.T) {
 	}
 	if err := p.SetParentLimit(Limit{MemoryMax: 64 << 20}); !errors.Is(err, ErrStrictRefused) {
 		t.Fatalf("a limit that is no tier sum: %v", err)
+	}
+}
+
+// TestSetParentLimitFleetOverlapNeedsTheGate: a parent only a fleet size
+// makes valid (4g + xlarge) is refused under the zero gate and set under a
+// fleet gate whose budget holds it (#892 S2, ruling P4).
+func TestSetParentLimitFleetOverlapNeedsTheGate(t *testing.T) {
+	six := Limit{MemoryMax: 6 << 30}
+	p := genParentFixture(t)
+	if err := p.SetParentLimit(six); !errors.Is(err, ErrStrictRefused) {
+		t.Fatalf("6 GiB under the zero gate: %v", err)
+	}
+	p.fleet = FleetGate{Fleet: true, MemTotal: func() (int64, error) { return (7 << 30) - 1, nil }}
+	if err := p.SetParentLimit(six); !errors.Is(err, ErrStrictRefused) {
+		t.Fatalf("6 GiB over a box of 7 GiB less a byte: %v", err)
+	}
+	p.fleet.MemTotal = func() (int64, error) { return 8 << 30, nil }
+	if err := p.SetParentLimit(six); err != nil {
+		t.Fatalf("6 GiB within an 8 GiB box's budget: %v", err)
+	}
+	if got := readFixture(t, filepath.Join(p.dir.Name(), "memory.max")); got != strconv.FormatInt(6<<30, 10) {
+		t.Fatalf("parent memory.max = %q", got)
 	}
 }
 

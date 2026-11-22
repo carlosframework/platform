@@ -229,6 +229,11 @@ type Manager struct {
 	// and in tests, where the window exposes no exempt leaf and the fallback
 	// keeps its Ruling 2 behaviour.
 	fencedSpawn bool
+	// fleet is the strict validators' fleet-size gate (#892 S2): set in the
+	// production setup() when CARLOS_FLEET names this box's fleet, with the
+	// box's MemTotal. The zero gate (every other box, a test, SetupAt)
+	// takes the shared sizes alone.
+	fleet FleetGate
 	// leftover is the hosts whose per-host dir sweepStale could not remove
 	// at setup: something a previous agent started may still be alive in
 	// it. unswept says setup did not sweep at all (a retaining setup) or
@@ -312,6 +317,12 @@ func setup(logf func(string, ...any), retain bool) *Manager {
 	if os.Getenv("CARLOS_IMDS_FLAT_FENCE") != "" {
 		m.fencedSpawn = true
 		logf("agent: flat-tier IMDS fence active — a flat start the shim cannot place fails closed (H1-M4)")
+	}
+	// A fleet box's agent may run fleet sizes in its strict groups, within
+	// the box's budget (#892 S2): the same signal and the same MemTotal
+	// root's instance control judges by.
+	if os.Getenv("CARLOS_FLEET") != "" {
+		m.fleet = FleetGate{Fleet: true, MemTotal: func() (int64, error) { return ReadMemTotal("/proc/meminfo") }}
 	}
 	logf("agent: exec-child accounting armed (delegated subtree %s)", m.Root())
 	return m

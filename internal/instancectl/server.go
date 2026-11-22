@@ -148,6 +148,11 @@ type Server struct {
 	// EdgeFenceOff is host.env's CARLOS_EDGE_FENCE=off: the full deny,
 	// whatever the box's addresses.
 	EdgeFenceOff bool
+	// Fleet is root's fleet-size gate (#892 S2): host.env's CARLOS_FLEET
+	// (FleetEnv) and the box's MemTotal. Every tier, parent and live size
+	// that only a fleet size makes valid passes it; the zero gate (a
+	// shared box) takes small..xlarge and today's parents alone.
+	Fleet cgroup.FleetGate
 	// DenyEvery is denyLoop's cadence: how often the box's addresses are
 	// re-read for a change, so a new one is denied to every nested unit
 	// (#367; 10 s in production). Zero runs no loop.
@@ -372,6 +377,7 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 		LocalAddrs:        func() ([]netip.Prefix, error) { return localPrefixes(fibTriePath, ifInet6Path) },
 		NFT:               edgefence.Exec,
 		EdgeFenceOff:      os.Getenv(EdgeFenceEnv) == "off",
+		Fleet:             productionFleetGate(os.Getenv),
 		DenyEvery:         10 * time.Second,
 		DataRoot:          "/data/instances",
 		Statfs:            statfsBytes,
@@ -798,6 +804,8 @@ func parseQuery(host string, q url.Values, v verbShape) (request, error) {
 		if err != nil {
 			return request{}, fmt.Errorf("memory_max %q is not a number", q.Get("memory_max"))
 		}
+		// Any row here; a fleet row is the fleet gate's to judge
+		// (parseTierRequest, setTier).
 		if _, ok := cgroup.SizeOf(cgroup.Limit{MemoryMax: n}); !ok {
 			return request{}, fmt.Errorf("memory_max %d is not a platform tier", n)
 		}
@@ -859,6 +867,9 @@ func (s *Server) setTier(ctx context.Context, host string, tier cgroup.Limit) er
 		small, _ := cgroup.SizeByName("small")
 		tier = small.Limit
 	}
+	if err := s.tierAllowed(tier); err != nil {
+		return err
+	}
 	family := execsandbox.FamilySystemd
 	if s.effectiveSandbox() == execsandbox.EffectiveGVisor {
 		family = execsandbox.FamilyGVisor
@@ -904,7 +915,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
-	req, err := parseRequest(r, verbShape{roles: []Role{RoleRun, RoleSidecar, RoleWorker}, tier: true, gen: true, exe: true, rootfs: true, worker: true})
+	req, err := s.parseTierRequest(r, verbShape{roles: []Role{RoleRun, RoleSidecar, RoleWorker}, tier: true, gen: true, exe: true, rootfs: true, worker: true})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -1101,7 +1112,7 @@ func (s *Server) handleSeed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	req, err := parseRequest(r, verbShape{tier: true, exe: true, seed: true})
+	req, err := s.parseTierRequest(r, verbShape{tier: true, exe: true, seed: true})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return

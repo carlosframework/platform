@@ -530,13 +530,14 @@ func TestFleetFloorListErrorRefuses(t *testing.T) {
 		t.Fatalf("the pointer moved to %s", v)
 	}
 	// Moves that pass on the version alone read no fleets. Below the
-	// stateless replicas floor that judge lists them too (replicafloor.go),
-	// so these targets are at or above both floors.
-	if _, err := s.systemFloorGate(t.Context(), "router", "canary", release.StatelessReplicasFloor, false, false, false); err != nil {
+	// stateless replicas floor or the fleet sizes floor that judge lists
+	// them too (replicafloor.go), so these targets are at or above every
+	// floor, release.FleetSizesFloor the highest.
+	if _, err := s.systemFloorGate(t.Context(), "router", "canary", release.FleetSizesFloor, false, false, false); err != nil {
 		t.Fatalf("a first publication at the floor = %v", err)
 	}
 	unreserved(t, d)
-	if p, err := s.promoteHostUpdate(t.Context(), fpRelease(target, "v0.35.1"), "router", "stable", release.SystemPromoteOptions{}); err != nil || p.Current.Version != "v0.35.1" {
+	if p, err := s.promoteHostUpdate(t.Context(), fpRelease(target, "v0.43.1"), "router", "stable", release.SystemPromoteOptions{}); err != nil || p.Current.Version != "v0.43.1" {
 		t.Fatalf("a promotion above the floor = %+v, %v", p, err)
 	}
 }

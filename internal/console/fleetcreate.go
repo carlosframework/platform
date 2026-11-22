@@ -136,7 +136,7 @@ func (s *Server) fleetCreateLabel(ctx context.Context, reg consoleRegistry, flee
 		}
 		return unavailable
 	}
-	box := v.chooseMoveDestination(rec.Runtime == provision.RuntimeRootfsV1, m != nil && m.Stateless, "")
+	box := v.chooseMoveDestination(rec.Runtime == provision.RuntimeRootfsV1, m != nil && m.Stateless, "", nil)
 	if box == "" {
 		log.Printf("%s: no box can take it; refused", tag)
 		return unavailable

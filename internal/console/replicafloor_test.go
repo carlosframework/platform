@@ -502,7 +502,7 @@ func TestReplicaFloorCreateFailsClosedOnUnreadableCount(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/", nil)
 	fx.srv.captureCopiesAdmission(r, acct, "shop")
 	rec := provision.Record{Schema: 1, Account: fx.sqid, App: "shop", Host: "d.example.com", Slug: "d", Region: "fleet/pi", Channel: "edge", Hibernate: new(bool)}
-	err = fx.srv.copiesCreateCheck(withWriteMemo(r.Context()), &rec)
+	_, err = fx.srv.copiesCreateCheck(withWriteMemo(r.Context()), &rec)
 	var selection *statelessSelectionError
 	if !errors.As(err, &selection) || selection.ref.Status != http.StatusServiceUnavailable {
 		t.Fatalf("always-on create over an unreadable count = %v", err)

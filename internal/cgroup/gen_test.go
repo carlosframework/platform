@@ -92,11 +92,17 @@ func TestOverlapAndValidParentLimits(t *testing.T) {
 	}
 	for max, want := range map[int64]bool{
 		512 << 20: true, 1 << 30: true, 1536 << 20: true, 2 << 30: true,
-		0: false, 64 << 20: false, 6 << 30: false,
+		0: false, 64 << 20: false, 4864 << 20: false,
 	} {
 		if got := ValidParentLimit(Limit{MemoryMax: max}); got != want {
 			t.Errorf("ValidParentLimit(%d) = %v, want %v", max, got, want)
 		}
+	}
+	// 6 GiB is 4g+xlarge: a parent only a fleet size makes valid (#892
+	// S2), so not one of the shared set.
+	if !ValidParentLimit(Limit{MemoryMax: 6 << 30}) || ValidSharedParentLimit(Limit{MemoryMax: 6 << 30}) {
+		t.Errorf("6 GiB: ValidParentLimit %v, ValidSharedParentLimit %v; want true, false",
+			ValidParentLimit(Limit{MemoryMax: 6 << 30}), ValidSharedParentLimit(Limit{MemoryMax: 6 << 30}))
 	}
 }
 
@@ -108,9 +114,21 @@ func TestValidParentLimitIsOneSizeOrTwo(t *testing.T) {
 			t.Errorf("ValidParentLimit(%d MiB) = false, want true", mib)
 		}
 	}
-	for _, max := range []int64{0, 7, 384 << 20, 3584 << 20, 6144 << 20} {
+	for _, max := range []int64{0, 7, 384 << 20, 3584 << 20, 4864 << 20} {
 		if ValidParentLimit(Limit{MemoryMax: max}) {
 			t.Errorf("ValidParentLimit(%d) = true, want false", max)
+		}
+	}
+	// The shared set is exactly the list above (#892 S2): 6 GiB and up
+	// need a fleet size.
+	for _, mib := range []int64{256, 512, 768, 1024, 1280, 1536, 2048, 2304, 2560, 3072, 4096} {
+		if !ValidSharedParentLimit(Limit{MemoryMax: mib << 20}) {
+			t.Errorf("ValidSharedParentLimit(%d MiB) = false, want true", mib)
+		}
+	}
+	for _, max := range []int64{0, 7, 384 << 20, 3584 << 20, 5120 << 20, 6144 << 20, 8192 << 20} {
+		if ValidSharedParentLimit(Limit{MemoryMax: max}) {
+			t.Errorf("ValidSharedParentLimit(%d) = true, want false", max)
 		}
 	}
 }

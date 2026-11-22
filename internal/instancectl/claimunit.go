@@ -67,8 +67,10 @@ var (
 // code calls it by.
 func ClaimUnitControlGroup(host string) string { return RunUnitControlGroup(host) }
 
+// claimTier takes a shared size only: claims are shelved and take no
+// fleet size (#892 S2, ruling P6).
 func claimTier(n int64) (cgroup.Limit, bool) {
-	if _, ok := cgroup.SizeOf(cgroup.Limit{MemoryMax: n}); !ok {
+	if _, ok := cgroup.SharedSizeOf(cgroup.Limit{MemoryMax: n}); !ok {
 		return cgroup.Limit{}, false
 	}
 	return cgroup.Limit{MemoryMax: n}, true

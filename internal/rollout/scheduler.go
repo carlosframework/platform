@@ -252,6 +252,9 @@ func movesBuild(c activator.Cause) bool {
 // swap mode, "" when no Swap ran.
 func (s *scheduler) done(d dispatch, res activator.SwapResult, mode activator.SwapMode) {
 	m := s.m
+	if m.afterDone != nil {
+		defer m.afterDone(d.ID.Host) // registered first, so it runs last
+	}
 	if res.Mode != "" {
 		// The mode the attempt actually ran in: an overlap attempt on a
 		// foreign-layout row runs as a hold (spec §2.9), and a failed hold
@@ -368,6 +371,18 @@ func (s *scheduler) done(d dispatch, res activator.SwapResult, mode activator.Sw
 		s.q.rearmRetry(d)
 	}
 	h := s.q.hosts[d.ID.Host]
+	// A refused fleet-size overlap (#892 S2): its reason, PS-2-C05, goes on
+	// the instance's events once per run of refusals (noRoomShown).
+	noRoom := res.Outcome == activator.SwapAbandoned && errors.Is(res.Err, activator.ErrFleetOverlapRefused)
+	showNoRoom := noRoom
+	if h != nil {
+		if noRoom {
+			showNoRoom = h.noRoomShown != res.Reason
+			h.noRoomShown = res.Reason
+		} else {
+			h.noRoomShown = ""
+		}
+	}
 	if h != nil && h.buildRev == d.SchedRev {
 		h.consoleUnreachableRev = 0
 		if res.Outcome == activator.SwapAbandoned && errors.Is(res.Err, replicas.ErrConsoleUnreachable) {
@@ -450,6 +465,11 @@ func (s *scheduler) done(d dispatch, res activator.SwapResult, mode activator.Sw
 			return
 		}
 		m.d.Logf("rollout: %s: %s attempt onto %s abandoned: %s", d.ID.Host, d.ID.Cause, d.ID.Build, res.Reason)
+		if showNoRoom {
+			// res.Reason is PS-2-C05 itself (the activator's
+			// fleetNoRoomError), approved copy naming only this box.
+			m.emit(rt, EvSwapNoRoom, "warn", res.Reason)
+		}
 	}
 }
 

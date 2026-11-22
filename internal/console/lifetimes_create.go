@@ -84,9 +84,11 @@ func (s *Server) createRecordWithLifetimeLocked(ctx context.Context, rec provisi
 	if err != nil {
 		return nil, err
 	}
-	if err := s.copiesCreateCheck(ctx, &rec); err != nil {
+	unlockFloor, err := s.copiesCreateCheck(ctx, &rec)
+	if err != nil {
 		return nil, err
 	}
+	defer unlockFloor()
 	// The serving judgement (ruled 2026-11-14), under the app lock the
 	// caller holds, before the write.
 	if ref := s.judgeServing(ctx, rec.Account, rec.App, servingChange{record: &rec}); ref != nil {

@@ -130,7 +130,10 @@
     {
       "id": "settings.cli.set-usage",
       "file": "internal/updatewords/words_surfaces.go",
-      "text": "usage: carlos instances set <host> [--app <a>] [--updates auto|manual] [--channel <c>] [--major <n>] [--pin <build>] [--size small|standard|large|xlarge|default] (an empty value clears an update setting)"
+      "text": "usage: carlos instances set <host> [--app <a>] [--updates auto|manual] [--channel <c>] [--major <n>] [--pin <build>] [--size small|standard|large|xlarge|4g|6g|8g|12g|16g|24g|32g|48g|96g|192g|default] (an empty value clears an update setting)",
+      "replaced_on": "2026-11-22",
+      "replaced_by": "replaced by the controller as a usage synopsis (#892 S2): the ten fleet size names listed before default; not new prose",
+      "previous_text": "usage: carlos instances set <host> [--app <a>] [--updates auto|manual] [--channel <c>] [--major <n>] [--pin <build>] [--size small|standard|large|xlarge|default] (an empty value clears an update setting)"
     },
     {
       "id": "settings.cli.update-done",

@@ -160,8 +160,10 @@ func claimLaunchAuthority(c *hostclaim.Claim, t hostguard.FenceTarget, box strin
 	return nil
 }
 
+// claimLaunchTier takes a shared size only: claims take no fleet size
+// (#892 S2, ruling P6).
 func claimLaunchTier(n int64) bool {
-	_, ok := cgroup.SizeOf(cgroup.Limit{MemoryMax: n})
+	_, ok := cgroup.SharedSizeOf(cgroup.Limit{MemoryMax: n})
 	return ok
 }
 

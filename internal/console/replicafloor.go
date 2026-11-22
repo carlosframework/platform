@@ -40,6 +40,16 @@ import (
 // replicaFloorMu, then regionalMu; the copies door takes replicaFloorMu
 // after its app lock and takes neither of the others.
 //
+// Fleet sizes (#892 S2 P3) share the mutex and the judge. A system
+// publication below release.FleetSizesFloor is refused (PS-2-C15) while an
+// app uses a fleet size on a fleet with a box that follows the channel.
+// The policy door (a fleet size changing) and placement (an app with a
+// fleet size moving to a fleet) take replicaFloorMu (lockFleetSizes)
+// after the app's name lock, and hold it from their FleetSizesFloor
+// barrier through their write; the copies door runs that barrier too,
+// under the mutex it already holds. Whole order: account, app (lockApp),
+// the app's name lock, fleetFloorMu, replicaFloorMu, regionalMu.
+//
 // The box itself has no backstop (R16): a manual root downgrade on a box
 // with copies is not prevented, and the docs say so.
 
@@ -49,6 +59,9 @@ const consoleReplicaFloorRefusal = "copies above 1 are in use, so the platform c
 // copiesChannelBelow (SR-4-C62) takes the release, its channel, the
 // floor and the floor.
 const copiesChannelBelow = "this deployment is on %s in its %s channel, below %s. copies above 1 wait until every channel is on %s or later. try again after the next deployment update"
+
+// consoleFleetSizesFloorRefusal (PS-2-C15) takes the floor.
+const consoleFleetSizesFloorRefusal = "sizes from 4g up are in use, so the platform cannot move below %s. set those apps and instances to xlarge or smaller first"
 
 // copiesNoBaseline (SR-4-C61; R13).
 const copiesNoBaseline = "every instance needs one successful deploy of a stateless release before it can run more than one copy. deploy once, then set copies"
@@ -73,8 +86,17 @@ func (e replicaFloorError) Unwrap() error { return errReplicaFloorPromotion }
 // after every earlier judgment and before replicaFloorMu is taken; locked
 // runs under it after the judgment and before the publication;
 // copiesBeforeLock runs in the copies door just before it takes the mutex.
+// sizeBeforeLock and sizeLocked are the fleet-size doors' pair (#892 S2):
+// just before they take the mutex, and under it after their barrier.
 type replicaFloorHooks struct {
 	beforeLock, locked, copiesBeforeLock func()
+	sizeBeforeLock, sizeLocked           func()
+	// policyAfterSizeCheck, placeNameLocked and placeAfterCheck are the
+	// policy/placement interleavings (#892 S2 P7): after the policy
+	// door's size check, under its lock; after the place door takes the
+	// app's name lock; after its fleet-size destination check, under that
+	// lock.
+	policyAfterSizeCheck, placeNameLocked, placeAfterCheck func(sqid, app string)
 }
 
 // replicaFloorJudge refuses moving channel from cur (nil: a first
@@ -92,8 +114,13 @@ type replicaFloorHooks struct {
 // Every read here bypasses the request's write memo (withoutReqMemo,
 // #511 final wave item 6): the judgment under replicaFloorMu binds, so it
 // must see a copies config written after the early judgment read it.
+//
+// The fleet-sizes floor (#892 S2 P3, R6 bullet 2) is judged here too, the
+// same way: a target below release.FleetSizesFloor is refused (PS-2-C15)
+// while an app uses a fleet size (fleetSizeAppsInUse) on a fleet with a
+// box that follows channel.
 func (s *Server) replicaFloorJudge(ctx context.Context, channel string, cur *release.SystemPointer, target string) error {
-	if atReplicaFloor(target) || (cur != nil && cur.Current.Version == target) {
+	if (atReplicaFloor(target) && atFleetSizesFloor(target)) || (cur != nil && cur.Current.Version == target) {
 		return nil
 	}
 	_, fleets, err := s.systemFleets()
@@ -104,23 +131,45 @@ func (s *Server) replicaFloorJudge(ctx context.Context, channel string, cur *rel
 		return nil
 	}
 	ctx = withoutReqMemo(ctx)
-	apps, err := s.replicaAppsInUse(ctx, fleets)
-	if err != nil {
-		return fmt.Errorf("stateless replicas floor: cannot read the copy inventory: %w", err)
-	}
 	followed := map[string]map[string]bool{}
-	for _, app := range apps {
-		for _, fleet := range app.fleets {
-			chs, ok := followed[fleet]
-			if !ok {
-				if chs, err = s.replicaFleetChannels(ctx, fleet); err != nil {
-					return fmt.Errorf("stateless replicas floor: cannot read the system channels of fleet %s: %w", fleet, err)
+	// follows reports whether a box of one of apps' fleets follows channel.
+	follows := func(apps []replicaInUse, what string) (bool, error) {
+		for _, app := range apps {
+			for _, fleet := range app.fleets {
+				chs, ok := followed[fleet]
+				if !ok {
+					if chs, err = s.replicaFleetChannels(ctx, fleet); err != nil {
+						return false, fmt.Errorf("%s: cannot read the system channels of fleet %s: %w", what, fleet, err)
+					}
+					followed[fleet] = chs
 				}
-				followed[fleet] = chs
+				if chs[channel] {
+					return true, nil
+				}
 			}
-			if chs[channel] {
-				return replicaFloorError{msg: fmt.Sprintf(consoleReplicaFloorRefusal, release.StatelessReplicasFloor)}
-			}
+		}
+		return false, nil
+	}
+	if !atReplicaFloor(target) {
+		apps, err := s.replicaAppsInUse(ctx, fleets)
+		if err != nil {
+			return fmt.Errorf("stateless replicas floor: cannot read the copy inventory: %w", err)
+		}
+		if hit, err := follows(apps, "stateless replicas floor"); err != nil {
+			return err
+		} else if hit {
+			return replicaFloorError{msg: fmt.Sprintf(consoleReplicaFloorRefusal, release.StatelessReplicasFloor)}
+		}
+	}
+	if !atFleetSizesFloor(target) {
+		apps, err := s.fleetSizeAppsInUse(ctx, fleets)
+		if err != nil {
+			return fmt.Errorf("fleet sizes floor: cannot read the size inventory: %w", err)
+		}
+		if hit, err := follows(apps, "fleet sizes floor"); err != nil {
+			return err
+		} else if hit {
+			return replicaFloorError{msg: fmt.Sprintf(consoleFleetSizesFloorRefusal, release.FleetSizesFloor)}
 		}
 	}
 	return nil
@@ -323,6 +372,17 @@ func (s *Server) replicaFloorPublish(ctx context.Context, channel string, curren
 	return publish()
 }
 
+// lockFleetSizes takes replicaFloorMu for a fleet-size door (the policy
+// door and placement, #892 S2), after the app's name lock, and returns its
+// release.
+func (s *Server) lockFleetSizes() func() {
+	if hook := s.replicaFloorHooks.sizeBeforeLock; hook != nil {
+		hook()
+	}
+	s.replicaFloorMu.Lock()
+	return s.replicaFloorMu.Unlock
+}
+
 // lockReplicaFloor takes replicaFloorMu for the copies door, after its
 // app lock, and returns its release.
 func (s *Server) lockReplicaFloor() func() {
@@ -346,7 +406,15 @@ func (s *Server) lockReplicaFloor() func() {
 // is judged under the same mutex with these copies visible. A channel no
 // box of the fleet follows is never read: it can neither satisfy nor
 // block the barrier.
-func (s *Server) replicaPolicyBarrier(ctx context.Context, acct *Account, app string) *doorRefusal {
+//
+// floor is the release the channels must be at: StatelessReplicasFloor
+// for the copies door, as above; FleetSizesFloor for a fleet size (#892
+// S2 P3), whose boxes are every possible destination of every record of
+// the app (fleetSizesPolicyBarrier).
+func (s *Server) replicaPolicyBarrier(ctx context.Context, acct *Account, app string, floor string) *doorRefusal {
+	if floor == release.FleetSizesFloor {
+		return s.fleetSizesPolicyBarrier(ctx, acct, app)
+	}
 	unread := &doorRefusal{Status: http.StatusServiceUnavailable, Msg: copiesUnread}
 	if s.store == nil {
 		return unread
@@ -378,8 +446,7 @@ func (s *Server) replicaPolicyBarrier(ctx context.Context, acct *Account, app st
 			log.Printf("console: copies barrier: system pointer %s: %v", ch, err)
 			return unread
 		}
-		if !atReplicaFloor(p.Current.Version) {
-			floor := release.StatelessReplicasFloor
+		if !atReleaseFloor(p.Current.Version, floor) {
 			return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(copiesChannelBelow, p.Current.Version, ch, floor, floor)}
 		}
 	}

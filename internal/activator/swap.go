@@ -717,6 +717,31 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 	m.gen.Tier = succTier
 	a.mu.Unlock()
 
+	// Step 1b (#892 S2): a successor at a fleet size reserves its full
+	// memory limit on the box first, under the box's one reservation lock.
+	// With no room, or an unreadable MemAvailable, nothing is raised or
+	// spawned and the old build keeps serving (PS-2-C05). The token is the
+	// member's from here (fleetreserve.go): released at once only by a
+	// failure below that ran nothing, otherwise in leaveSet once the
+	// member, or the retiring member it moves to, is proven gone.
+	tok, err := a.reserveFleetOverlap(at.Host, succTier)
+	if err != nil {
+		a.dropMember(e, m)
+		return abandon(err)
+	}
+	a.mu.Lock()
+	m.reserve = tok
+	a.mu.Unlock()
+	// releaseUnrun releases the reservation of an attempt that ran nothing:
+	// only before the spawn is called.
+	releaseUnrun := func() {
+		a.mu.Lock()
+		t := m.reserve
+		m.reserve = nil
+		a.mu.Unlock()
+		t.release()
+	}
+
 	// Step 2: the parent raise, before the successor spawns (spec §7.3).
 	// The parent is marked potentially changed BEFORE the raise is asked: a
 	// raise that wrote memory.max and then failed a later write has changed
@@ -732,6 +757,7 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 			e.ops.raised = false
 			a.mu.Unlock()
 		}
+		releaseUnrun()     // nothing spawned
 		a.dropMember(e, m) // restores a possibly changed parent (leaveSet)
 		return abandon(fmt.Errorf("raise parent limit: %w", err))
 	}
@@ -741,6 +767,7 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 	// it. A failed write abandons the attempt; nothing of it ran, so it is
 	// never a failure of the build.
 	if err := a.publishBeforeExec(); err != nil {
+		releaseUnrun()     // nothing spawned
 		a.dropMember(e, m) // restores the raised parent (leaveSet)
 		return abandon(err)
 	}
@@ -759,6 +786,7 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 		return a.releaseAdmitsSwapLocked(at, m.gen, pass, due)
 	}
 	if err := a.admit(ctx, work, gate); err != nil {
+		releaseUnrun()     // refused (a cancelled context included) before the spawn is called
 		a.dropMember(e, m) // restores the raised parent (leaveSet)
 		return abandon(err)
 	}
@@ -845,7 +873,11 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 		if err := gb.GenSwitched(e.route, m.gen, m.proc); err != nil {
 			return err
 		}
-		retiring = &genMember{gen: e.gen, role: roleRetiring, proc: e.proc, done: make(chan struct{})}
+		// The successor's reservation moves to the retiring member: the
+		// overlap lasts until the old generation is proven gone, and that
+		// member's leaveSet releases it (#892 S2).
+		retiring = &genMember{gen: e.gen, role: roleRetiring, proc: e.proc, done: make(chan struct{}), reserve: m.reserve}
+		m.reserve = nil
 		fence.retire(retiring.gen.N) // its schedule writes are refused from here, for good
 		delete(e.ops.members, m.gen.N)
 		a.addMemberLocked(e, retiring) // swapsim:M2

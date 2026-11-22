@@ -116,10 +116,11 @@ type claimIsolatedLaunch struct {
 }
 
 // claimIsolatedPaths admits only the nested layout's database, directly in
-// the host's instance directory, and a platform tier.
+// the host's instance directory, and a shared platform tier (claims take no
+// fleet size: #892 S2, ruling P6).
 func claimIsolatedPaths(roots map[string]string, host string, in ClaimLaunchInputs) (claimIsolatedLaunch, error) {
 	data := roots["data"]
-	_, sized := cgroup.SizeOf(cgroup.Limit{MemoryMax: in.Limit.MemoryMax})
+	_, sized := cgroup.SharedSizeOf(cgroup.Limit{MemoryMax: in.Limit.MemoryMax})
 	if !filepath.IsAbs(data) || !provision.ValidHostShape(host) || !filepath.IsAbs(in.DBPath) || filepath.Clean(in.DBPath) != in.DBPath || !sized {
 		return claimIsolatedLaunch{}, hostbox.ErrRoleLaunchShape
 	}

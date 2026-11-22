@@ -224,12 +224,71 @@ func (s *Server) copiesRecordRefusal(ctx context.Context, acct *Account, rec pro
 	return s.copiesRefusal(ctx, acct, rec.App, n, target)
 }
 
-func (s *Server) copiesCreateCheck(ctx context.Context, rec *provision.Record) error {
+// copiesCreateCheck is every create door's admission (copiesCreateChecked),
+// plus the FleetSizesFloor barrier for an app with a fleet size created on
+// a fleet (#892 S2 P3, R11, review round 1): replicaFloorMu
+// (lockFleetSizes) is taken after the caller's app, hostname and name
+// locks, the barrier runs over the target fleet's boxes under it, and on
+// success the returned unlock keeps it held until the caller has written
+// the record, so a system publication below the floor and this create
+// never both pass. The caller defers unlock; it is a no-op when nothing was
+// locked, and nothing is held on an error.
+func (s *Server) copiesCreateCheck(ctx context.Context, rec *provision.Record) (unlock func(), err error) {
+	noop := func() {}
+	admitted, ok := ctx.Value(copiesAdmissionKey{}).(copiesAdmission)
+	if !ok {
+		return noop, nil
+	}
+	ctx = withAppPolicyMemo(ctx)
+	acct := &Account{ID: admitted.account, Sqid: rec.Account}
+	unlock = noop
+	_, sized, ref := s.appFleetSizeOf(ctx, acct, rec.App)
+	if ref != nil {
+		return noop, &statelessSelectionError{ref}
+	}
+	if _, toFleet := registry.FleetPlacement(rec.Region); sized && toFleet {
+		unlock = s.lockFleetSizes()
+	}
+	if err := s.copiesCreateChecked(ctx, rec); err != nil {
+		unlock()
+		return noop, err
+	}
+	if ref := s.appTargetFloorBarrier(ctx, acct, rec.App, rec.Region); ref != nil {
+		unlock()
+		return noop, &statelessSelectionError{ref}
+	}
+	if hook := s.replicaFloorHooks.sizeLocked; hook != nil && sized {
+		hook()
+	}
+	return unlock, nil
+}
+
+// copiesCreateCheckHolding is copiesCreateCheck for a door that already
+// holds *hold (the host-claim create's copies mutation): on success the
+// barrier's unlock joins it, released before it (the reverse of the order
+// taken); on an error *hold is unchanged.
+func (s *Server) copiesCreateCheckHolding(ctx context.Context, rec *provision.Record, hold *func()) error {
+	unlockFloor, err := s.copiesCreateCheck(ctx, rec)
+	if err != nil {
+		return err
+	}
+	unlockCreate := *hold
+	*hold = func() { unlockFloor(); unlockCreate() }
+	return nil
+}
+
+func (s *Server) copiesCreateChecked(ctx context.Context, rec *provision.Record) error {
 	// Only authenticated create contexts participate; internal recovery keeps
 	// the admission attached to its durable allocation.
 	admitted, ok := ctx.Value(copiesAdmissionKey{}).(copiesAdmission)
 	if !ok {
 		return nil
+	}
+	// Every create door: an app with a fleet size gets a new instance only
+	// where each box it can run on has room for that size (#892 S2 P7,
+	// PS-2-C14), under the app lock the caller holds.
+	if ref := s.appTargetRefusal(ctx, &Account{ID: admitted.account, Sqid: rec.Account}, rec.App, rec.Region); ref != nil {
+		return &statelessSelectionError{ref}
 	}
 	cfg, err := s.copiesDefault(ctx, rec.Account, rec.App)
 	if err == nil && !cfg.explicit {

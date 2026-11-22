@@ -56,7 +56,7 @@ func (s *Server) startOneShot(w http.ResponseWriter, r *http.Request, role Role)
 		http.Error(w, "role "+string(role)+" is not a one-shot role", http.StatusInternalServerError)
 		return
 	}
-	req, err := parseRequest(r, verbShape{tier: true, exe: true, cmd: true, rootfs: true})
+	req, err := s.parseTierRequest(r, verbShape{tier: true, exe: true, cmd: true, rootfs: true})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return

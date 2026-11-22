@@ -700,9 +700,11 @@ func (s *Server) createRecordMarkedLocked(ctx context.Context, rec provision.Rec
 	if err := s.demoRecordReservation(ctx, rec); err != nil {
 		return nil, err
 	}
-	if err := s.copiesCreateCheck(ctx, &rec); err != nil {
+	unlockFloor, err := s.copiesCreateCheck(ctx, &rec)
+	if err != nil {
 		return nil, err
 	}
+	defer unlockFloor()
 	// The serving judgement (ruled 2026-11-14), under the app lock, before
 	// the write: a switched app's instance serves a declared build and
 	// binds an environment holding its From.

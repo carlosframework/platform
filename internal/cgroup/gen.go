@@ -61,13 +61,20 @@ func OverlapLimit(incumbent, successor Limit) Limit {
 // ValidParentLimit reports whether l is a limit a generation parent may
 // carry: one size, or the sum of any two (an overlap across a size
 // change). Strict containment and the root control service accept nothing
-// else.
-func ValidParentLimit(l Limit) bool {
-	for _, a := range Sizes {
+// else, and a limit only a fleet size makes valid only through FleetGate.
+func ValidParentLimit(l Limit) bool { return validParentIn(Sizes, l) }
+
+// ValidSharedParentLimit is ValidParentLimit over the shared sizes alone
+// (small..xlarge): one of them, or the sum of any two. It is the parent
+// set every box takes, unchanged by the fleet sizes.
+func ValidSharedParentLimit(l Limit) bool { return validParentIn(Sizes[:sharedSizes], l) }
+
+func validParentIn(sizes []Size, l Limit) bool {
+	for _, a := range sizes {
 		if l == a.Limit {
 			return true
 		}
-		for _, b := range Sizes {
+		for _, b := range sizes {
 			if l.MemoryMax == a.Limit.MemoryMax+b.Limit.MemoryMax {
 				return true
 			}

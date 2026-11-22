@@ -10,7 +10,7 @@ import (
 // The #892 copy deck (stateless replicas at production scale).
 const statelessScaleCopyDeck = "docs/superpowers/plans/2026-11-11-stateless-replicas-scale-copy.md"
 
-var statelessScaleBuiltCopy = []string{"PS-1-C01"}
+var statelessScaleBuiltCopy = []string{"PS-1-C01", "PS-2-C01", "PS-2-C02", "PS-2-C03", "PS-2-C04", "PS-2-C05", "PS-2-C06", "PS-2-C07", "PS-2-C08", "PS-2-C09", "PS-2-C10", "PS-2-C11", "PS-2-C12", "PS-2-C13", "PS-2-C14", "PS-2-C15"}
 
 func statelessScaleCopyRows(t *testing.T) []copyRow {
 	t.Helper()
@@ -58,5 +58,25 @@ func TestStatelessScaleCopyHasNoEmDash(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "—") {
 		t.Fatal("copy deck contains an em dash")
+	}
+}
+
+// PS-2-C08 also applies to `instances set` with its own prefix.
+func TestStatelessScaleC08AppliesToInstancesSet(t *testing.T) {
+	var c08 string
+	for _, r := range statelessScaleCopyRows(t) {
+		if r.ID == "PS-2-C08" {
+			c08 = r.Text
+		}
+	}
+	const prefix = "apps set: "
+	if !strings.HasPrefix(c08, prefix) {
+		t.Fatalf("PS-2-C08 = %q, want the %q prefix", c08, prefix)
+	}
+	if want := "instances set: " + strings.TrimPrefix(c08, prefix); instancesSetBadSize != want {
+		t.Fatalf("instancesSetBadSize = %q, want %q", instancesSetBadSize, want)
+	}
+	if appsSetBadSize != c08 {
+		t.Fatalf("appsSetBadSize = %q, want %q", appsSetBadSize, c08)
 	}
 }
