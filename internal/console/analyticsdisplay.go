@@ -481,11 +481,11 @@ const topRows = 25
 // and counts the rest (the overflow row included). The overflow row is the
 // last row sortedKV gives, so a cut list never shows "Everything else" for
 // a remainder it is not.
-func capRows(rows []shareRow, n int) ([]shareRow, int) {
+func capRows(rows []shareRow, n int) ([]shareRow, int64) {
 	if len(rows) <= n {
 		return rows, 0
 	}
-	return rows[:n], len(rows) - n
+	return rows[:n], int64(len(rows) - n)
 }
 
 // pageSection is one group of the pages view: the pages under one top

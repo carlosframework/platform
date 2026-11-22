@@ -77,14 +77,17 @@ func sectionNames(secs []pageSection) []string {
 
 // The tab shows 25 pages and a link to all of them; the pages view lists
 // every page by group, with a filter, and its period links keep the view.
-// Named events are gone from the tab.
+// Named events are gone from the tab. Past 25 referrers the tab counts the
+// rest (a page that once failed to render: ReferersMore was an int handed
+// to the int64 count func).
 func TestAnalyticsPagesView(t *testing.T) {
 	fx, _ := instanceFixture(t, "code-analytics-pages")
 	when := seedTime()
 	m := analytics.NewMeter(t.TempDir(), "box1", func() time.Time { return when })
 	for i := 0; i < 30; i++ {
 		m.Observe(analytics.Obs{Acct: release.OpsAccount, App: "titogo", Host: "titogo.example.com", Method: "GET", Status: 200,
-			ContentType: "text/html", Path: fmt.Sprintf("/posts/%d.html", i), UA: "Mozilla/5.0 Safari", ClientIP: fmt.Sprintf("203.0.113.%d", i), When: when})
+			ContentType: "text/html", Path: fmt.Sprintf("/posts/%d.html", i), UA: "Mozilla/5.0 Safari", ClientIP: fmt.Sprintf("203.0.113.%d", i),
+			RefererHost: fmt.Sprintf("ref%d.example.net", i), When: when})
 	}
 	for k, ds := range m.Drain() {
 		for _, d := range ds {
@@ -102,7 +105,13 @@ func TestAnalyticsPagesView(t *testing.T) {
 	c := newBrowser(t)
 	signUp(t, fx, c, "code-analytics-pages-browser")
 
-	_, _, body := get(t, c, fx.u("/apps/titogo/analytics?range=7d"))
+	status, _, body := get(t, c, fx.u("/apps/titogo/analytics?range=7d"))
+	if status != 200 {
+		t.Fatalf("tab = %d: %.300s", status, body)
+	}
+	if !strings.Contains(body, "5 more referrers not shown.") {
+		t.Error("tab does not count the referrers past 25")
+	}
 	if n := strings.Count(body, `<span class="an-key" title="/posts/`); n != topRows {
 		t.Errorf("tab shows %d pages, want %d", n, topRows)
 	}
