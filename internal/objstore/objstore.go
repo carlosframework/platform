@@ -174,6 +174,27 @@ type Record struct {
 	// bucket. Additive, like Scanning: release.PurgeApp's local struct
 	// ignores it (TestPurgeGuardIgnoresConversionBlock).
 	Conversion *Conversion `json:"conversion,omitempty"`
+	// Versioning is what the store's bucket should be: versioned, with
+	// noncurrent versions kept for KeepDays (store versioning spec,
+	// 2026-11-22, §5). Absent means nobody ever asked for it. Once written
+	// it is never removed, and Enabled is always true: versioning cannot be
+	// turned off (ErrVersioningPermanent), because a suspended bucket lets
+	// the app's own writes replace null versions.
+	// Additive, like Scanning and Conversion: release.PurgeApp's local
+	// struct ignores it (TestPurgeGuardIgnoresVersioningBlock).
+	Versioning *Versioning `json:"versioning,omitempty"`
+}
+
+// Versioning is the record's versioning block (store versioning spec §5.1).
+// Enabled is always true in a record any door writes; the walks refuse a
+// block that says false rather than suspend the bucket. KeepDays is how long
+// a version is kept after it stops being current, from MinKeepDays to
+// MaxKeepDays.
+type Versioning struct {
+	Enabled  bool      `json:"enabled"`
+	KeepDays int       `json:"keep_days"`
+	At       time.Time `json:"at"`
+	By       string    `json:"by"`
 }
 
 // Conversion is the console's record of a store's verification for media

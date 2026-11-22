@@ -41,6 +41,8 @@ func (s *Server) mediaStoreEligible(ctx context.Context, acct *Account, app stri
 // first is a network call.
 //
 //   - no record, or no Provisioned block: code no_store.
+//   - a versioning block (store versioning spec §7): code store_unverified,
+//     check versioning, nothing read from the bucket.
 //   - the bucket's incarnation tag is read on every call. A Conversion block
 //     that is verified and whose incarnation equals the tag: eligible, with
 //     nothing else read from the bucket.
@@ -65,6 +67,16 @@ func (s *Server) mediaStoreCheck(ctx context.Context, sqid, app string) (rec *ob
 	}
 	if rec == nil || rec.Provisioned == nil {
 		return rec, mediaCodeNoStore, "", nil
+	}
+	// A store that was ever asked to be versioned is never eligible, even
+	// with a verification on record (store versioning spec §7): conversion
+	// and browser uploads need versioning off and own the bucket's lifecycle
+	// configuration. A fresh verification would refuse its bucket anyway
+	// (storecfg.Verify's versioning check); this also covers a verification
+	// recorded before the block, which the versioning door refuses but a
+	// race could still leave behind.
+	if rec.Versioning != nil {
+		return rec, mediaCodeStoreUnverified, storecfg.CheckVersioning, nil
 	}
 	b := s.mediaCfg().StoreBuckets
 	if b == nil {

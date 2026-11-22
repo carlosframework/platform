@@ -162,7 +162,7 @@ func TestStoragePassSizesAppsAndDegradesStores(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fx.srv.storeSizer = func(ctx context.Context, p *objstore.Provisioned) (int64, error) {
+	fx.srv.storeSizer = func(ctx context.Context, p *objstore.Provisioned, _ bool) (int64, error) {
 		return 0, errors.New("endpoint down")
 	}
 
@@ -215,7 +215,7 @@ func TestStoragePassMarksEmptyStoreProvisioned(t *testing.T) {
 	if _, err := objstore.Put(ctx, fx.rel, fixtureAcct, fixtureApp, rec, ""); err != nil {
 		t.Fatal(err)
 	}
-	fx.srv.storeSizer = func(context.Context, *objstore.Provisioned) (int64, error) {
+	fx.srv.storeSizer = func(context.Context, *objstore.Provisioned, bool) (int64, error) {
 		return 0, nil
 	}
 
@@ -254,7 +254,7 @@ func TestStoragePassMarksUnreachableStoreUnswept(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fx.srv.storeSizer = func(ctx context.Context, p *objstore.Provisioned) (int64, error) {
+	fx.srv.storeSizer = func(ctx context.Context, p *objstore.Provisioned, _ bool) (int64, error) {
 		return 0, errors.New("endpoint down")
 	}
 

@@ -132,6 +132,7 @@ store-apply	storage	both	store apply	GET /a/{sqid}/settings ; POST /a/{sqid}/sto
 store-rotate	storage	gap	store rotate		wp-email-storage		
 store-scan	storage	gap	store scan request ; store scan status ; store scan grant ; store scan revoke ; store scan sweep ; store scan enforce ; store scan rotate-webhook-key		wp-email-storage		
 store-uploads	storage	gap	store uploads enable ; store uploads status ; store uploads disable		wp-email-storage		
+store-versioning	storage	gap	store versioning on ; store versioning status ; store versions ; store restore		wp-email-storage		The console has no versioning page yet; store status shows whether it is on.
 media-convert	apps	cli-only	media convert ; media status				Apps call the conversion door; the CLI is how a person tries it.
 store-destroy	storage	console-only		POST /a/{sqid}/apps/{app}/store/destroy			Needs a passkey.
 

@@ -269,6 +269,11 @@ func (s *Server) storeReply(ctx context.Context, acct *Account, app, env string,
 		// would be a half-truth — but it is nil on every store that never
 		// opted in, which is all of them by default.
 		"scanning": rec.Scanning,
+		// The versioning block as recorded (store versioning spec §10.2),
+		// null when nobody asked for it. Additive, like scanning. What the
+		// bucket actually holds is `carlos store versioning status`'s job,
+		// which reads it; this answer reads no bucket.
+		"versioning": rec.Versioning,
 		// The bucket's size from the daily storage sweep, absent until a
 		// sweep has measured this store. See storeSize.
 		"size": s.storeSize(ctx, acct, app, rec),
@@ -388,9 +393,32 @@ func (s *Server) handleAPIStoreCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		EnvPrefix string `json:"env_prefix"`
+		// Versioning, when present, declares the store versioned from birth
+		// (store versioning spec §6.1): the grant versions its bucket before
+		// it mints the first key. Only for a store not yet granted; an
+		// existing one is turned on with `carlos store versioning on`.
+		Versioning *struct {
+			KeepDays int `json:"keep_days"`
+		} `json:"versioning"`
 	}
 	if !readJSON(w, r, &req) {
 		return
+	}
+	if req.Versioning != nil {
+		if !s.versioningConfiguredOr(w) {
+			return
+		}
+		// Choosing versioning is a person's act at this door too (spec
+		// decision 5, Astra round 1 P2): the route admits an Admin service
+		// credential for an ordinary create, but not for this.
+		if p.Kind != PrincipalUser {
+			jsonErrorCode(w, http.StatusForbidden, versioningCodePersonOnly, versioningText("versioning.person_only"))
+			return
+		}
+		if req.Versioning.KeepDays != 0 && !objstore.ValidKeepDays(req.Versioning.KeepDays) {
+			jsonErrorCode(w, http.StatusBadRequest, versioningCodeBadKeepDays, versioningText("versioning.bad_keep_days"))
+			return
+		}
 	}
 	prefix := strings.TrimSpace(req.EnvPrefix)
 	if prefix == "" {
@@ -464,8 +492,36 @@ func (s *Server) handleAPIStoreCreate(w http.ResponseWriter, r *http.Request) {
 			"store already provisioned — the env prefix is fixed; destroy and re-create to change it")
 		return
 	}
-	if rec.Declared == nil || storeEffectivePrefix(rec) != prefix {
-		rec.Declared = &objstore.Declared{EnvPrefix: prefix, At: time.Now().UTC(), By: addr}
+	// Versioning at create is for a store that has no grant yet: once a
+	// grant exists its bucket may already be holding unversioned data, and
+	// turning it on is the versioning door's, which converges the bucket.
+	wantVersioning := false
+	if req.Versioning != nil {
+		switch {
+		case rec.Grant != nil || rec.Provisioned != nil:
+			jsonErrorCode(w, http.StatusConflict, versioningCodeExisting, versioningText("versioning.create_existing"))
+			return
+		case rec.Conversion != nil:
+			jsonErrorCode(w, http.StatusConflict, versioningCodeInUseByMedia, versioningText("versioning.in_use_by_media"))
+			return
+		}
+		// The setter's retention rule: omitted keeps what the record has,
+		// and a lower value is refused, never applied.
+		days, code, msg := nextKeepDays(rec.Versioning, req.Versioning.KeepDays)
+		if code != "" {
+			jsonErrorCode(w, http.StatusConflict, code, msg)
+			return
+		}
+		if v := rec.Versioning; v == nil || !v.Enabled || v.KeepDays != days {
+			rec.Versioning = &objstore.Versioning{Enabled: true, KeepDays: days, At: time.Now().UTC(), By: addr}
+			wantVersioning = true
+		}
+	}
+	redeclare := rec.Declared == nil || storeEffectivePrefix(rec) != prefix
+	if redeclare || wantVersioning {
+		if redeclare {
+			rec.Declared = &objstore.Declared{EnvPrefix: prefix, At: time.Now().UTC(), By: addr}
+		}
 		if _, err := claimAppCall(s, ctx, acct, app, "store-declare", func(ctx context.Context) (string, error) {
 			return objstore.PutIn(ctx, s.cfg.Releases, acct.Sqid, app, env, rec, etag)
 		}); err != nil {
@@ -484,7 +540,12 @@ func (s *Server) handleAPIStoreCreate(w http.ResponseWriter, r *http.Request) {
 		// Audited, unlike a read: this is the request an operator will act on by
 		// spending money in the deployment's own cloud account, so who asked and
 		// under what prefix has to be visible to anyone reading rows.
-		s.audit(acct, app, addr, "store-create", "declared a store with env prefix "+prefix+storeEnvSuffix(env)+" (cli)")
+		if redeclare {
+			s.audit(acct, app, addr, "store-create", "declared a store with env prefix "+prefix+storeEnvSuffix(env)+" (cli)")
+		}
+		if wantVersioning {
+			s.audit(acct, app, addr, "store-versioning-on", versioningText("audit.versioning_on", storeEnvSuffix(env), rec.Versioning.KeepDays))
+		}
 	}
 	// No bumpSerial: nothing a box reads has changed. See the file comment.
 	out, err := s.storeReply(ctx, acct, app, env, rec)

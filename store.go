@@ -46,10 +46,10 @@ import (
 	"github.com/carlosframework/platform/internal/objstore"
 )
 
-var storeUsage = `usage: carlos store <create|status|apply|approvals|approve|decline|grant|rotate|scan|uploads> [flags]
+var storeUsage = `usage: carlos store <create|status|apply|approvals|approve|decline|grant|rotate|scan|uploads|versioning|versions|restore> [flags]
 
 
-  create --app <a> [--env-prefix <PREFIX>] [--environment <e>]
+  create --app <a> [--env-prefix <PREFIX>] [--environment <e>] [--versioning [--keep-days <n>]]
                           declare that this app wants object storage, under
                           an env prefix (default CARLOS_STORE). For an
                           approved account, this also provisions the store.
@@ -87,6 +87,7 @@ var storeUsage = `usage: carlos store <create|status|apply|approvals|approve|dec
                           store means nothing, and the CLI says so rather
                           than claiming coverage it cannot have.
 ` + storeUploadsText("cli.uploads.store_usage") + `
+` + storeVersioningText("cli.versioning.store_usage") + `
 
   --account <sqid|name>   account the app belongs to (default: your only
                          account, or the configured/chosen one) —
@@ -126,6 +127,9 @@ func storeCommand() *clireg.Node {
 			raw("decline", op, runStoreDecline),
 			storeScanCommand(),
 			storeUploadsCommand(),
+			storeVersioningCommand(),
+			rawErr("versions", cust, runStoreVersions),
+			rawErr("restore", cust, runStoreRestore),
 		},
 		Fallback: func(args, consumed []string) {
 			fmt.Fprint(os.Stderr, storeUsage)
@@ -166,27 +170,32 @@ func runStoreCreate(args []string) {
 	app := appFlag(fs, "app to declare a store for")
 	envPrefix := fs.String("env-prefix", "", "env var prefix to deliver under (default CARLOS_STORE)")
 	environment := storeEnvironmentFlag(fs, "declare a store for this config environment instead of the app itself")
+	versioning := fs.Bool("versioning", false, storeVersioningText("cli.versioning.flag_create"))
+	keepDays := fs.Int("keep-days", 0, storeVersioningText("cli.versioning.flag_create_kd"))
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := consoleOption(fs, "console origin to declare through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
-	usage := "usage: carlos store create --app <a> [--env-prefix <PREFIX>] [--environment <e>] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
+	usage := "usage: carlos store create --app <a> [--env-prefix <PREFIX>] [--environment <e>] [--versioning [--keep-days <n>]] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
 	// Client-side gate before the server's, the same one every write verb in
 	// this file applies: a name the console is certain to refuse should cost
 	// a typo nothing.
-	if name != "" {
-		if err := validAppName(name); err != nil {
-			log.Fatalf("store create: %v", err)
-		}
+	//
+	// --keep-days is checked here too, before any session or default is
+	// resolved (Astra round 2 P2): an explicit value, 0 included, must be 30
+	// to 365, and a bad one must never reach a console.
+	if err := storeCreateFlagsValid(name, flagWasSet(fs, "keep-days"), *keepDays); err != nil {
+		log.Fatalf("store create: %v", err)
 	}
 
 	sess := requireStoreAPISession(*consoleFlag)
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	name = resolvedApp(sess, acct, name, usage)
-	if err := storeCreateAndProvision(context.Background(), sess, acct, name,
-		strings.TrimSpace(*environment), strings.TrimSpace(*envPrefix), stdout); err != nil {
+	if err := storeCreateAndProvisionVersioned(context.Background(), sess, acct, name,
+		strings.TrimSpace(*environment), strings.TrimSpace(*envPrefix),
+		*versioning || flagWasSet(fs, "keep-days"), *keepDays, stdout); err != nil {
 		log.Fatalf("store create: %v", err)
 	}
 }
@@ -226,7 +235,27 @@ func storeEnvMismatch(res apiStoreReply, env string) error {
 }
 
 func storeCreateAndProvision(ctx context.Context, sess *apiSession, acct apiAcct, app, env, envPrefix string, out io.Writer) error {
-	res, err := sess.storeCreate(ctx, acct, app, env, envPrefix)
+	return storeCreateAndProvisionVersioned(ctx, sess, acct, app, env, envPrefix, false, 0, out)
+}
+
+// storeCreateAndProvisionVersioned is storeCreateAndProvision for a store
+// that may be born versioned (store versioning spec §6.1). With versioned,
+// keepDays 0 is the default retention and anything else must be 30 to 365,
+// checked here before any request (Astra round 1 P2: a bad value must never
+// fall back to an unversioned create). The console's answer must then carry
+// an enabled versioning block, or nothing is provisioned (round 1 P1): an
+// older console ignores the field and would make an unversioned store.
+func storeCreateAndProvisionVersioned(ctx context.Context, sess *apiSession, acct apiAcct, app, env, envPrefix string, versioned bool, keepDays int, out io.Writer) error {
+	if versioned && keepDays != 0 && !objstore.ValidKeepDays(keepDays) {
+		return errors.New(storeVersioningText("cli.versioning.bad_keep_days"))
+	}
+	var res apiStoreReply
+	var err error
+	if versioned {
+		res, err = sess.storeCreateVersioned(ctx, acct, app, env, envPrefix, keepDays)
+	} else {
+		res, err = sess.storeCreate(ctx, acct, app, env, envPrefix)
+	}
 	if err != nil {
 		return err
 	}
@@ -234,6 +263,9 @@ func storeCreateAndProvision(ctx context.Context, sess *apiSession, acct apiAcct
 	// if it were the right one.
 	if err := storeEnvMismatch(res, env); err != nil {
 		return err
+	}
+	if versioned && (res.Versioning == nil || !res.Versioning.Enabled) {
+		return errors.New(storeVersioningText("cli.versioning.old_console"))
 	}
 	printStoreCreate(out, res)
 	if res.Backend == "" || !res.mayProvision() {
@@ -641,6 +673,7 @@ func printStoreStatus(w io.Writer, res apiStoreReply) {
 	// "scanning: on" and believe reads were denied when they were only
 	// recorded.
 	printStoreScanLine(w, res)
+	printStoreVersioningLine(w, res.Versioning)
 
 	if len(res.MissingVars) > 0 {
 		// Named as drift, not as a fresh failure: this is the same state a

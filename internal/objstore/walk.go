@@ -54,6 +54,13 @@ type Deployment struct {
 	Region       string
 	Endpoint     string
 	BucketPrefix string
+	// Versioning is CARLOS_STORE_VERSIONING=1: the deployment applied the
+	// region-host module's store_versioning grant, so its console may version
+	// store buckets (store versioning spec §8). The walks do not read it: a
+	// store's own record says whether it is versioned, and a teardown or a
+	// re-walk of a versioned store must work whatever this says now. It
+	// gates only the console's doors that turn versioning on.
+	Versioning bool
 }
 
 // MintedBucket is the name a store gets when the deployment mints one — the
@@ -235,6 +242,16 @@ func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Depl
 	if rec == nil || rec.Declared == nil {
 		return nil, ErrNotDeclared
 	}
+	// A store that asks for versioning on a backend that cannot give it is
+	// refused before anything is claimed, created or minted (store
+	// versioning spec §6.1): its first credential must only ever reach a
+	// versioned bucket. The console's doors refuse this first; this is the
+	// backstop.
+	if rec.Versioning != nil {
+		if _, err := versionerFor(p); err != nil {
+			return nil, err
+		}
+	}
 	// The key this walk started from, for the step-6 retry's guard below. ""
 	// is the ordinary case: a first grant, or a re-run of one that died before
 	// it recorded anything.
@@ -315,6 +332,15 @@ func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Depl
 	if err != nil {
 		return nil, fmt.Errorf("objstore: ensure user %s: %w", user, err)
 	}
+	// 2b. versioning, for a store that already has its bucket. Before the
+	// short-circuit for the policy's reason: versioning is turned on for a
+	// store that already exists, and a healthy re-walk must still converge
+	// it. A store with no bucket yet is versioned at 3b instead.
+	if rec.Versioning != nil && rec.Provisioned != nil {
+		if err := convergeVersioning(ctx, p, bucket, rec.Versioning); err != nil {
+			return nil, err
+		}
+	}
 	// Idempotence short-circuit: "healthy" means the record says provisioned
 	// with THIS deployment's endpoint AND every delivered var is present, of
 	// the right kind, in config.json. Anything less and the walk runs, because
@@ -331,6 +357,15 @@ func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Depl
 	region, err := p.EnsureBucket(ctx, bucket)
 	if err != nil {
 		return nil, fmt.Errorf("objstore: ensure bucket %s: %w", bucket, err)
+	}
+	// 3b. versioning, for a new store: after the bucket exists and BEFORE
+	// any key is minted, so the first credential this store delivers opens
+	// a bucket that is already versioned (spec §6.1). A failure here leaves
+	// a bucket and a grant block and no key, which a re-run repairs.
+	if rec.Versioning != nil && rec.Provisioned == nil {
+		if err := convergeVersioning(ctx, p, bucket, rec.Versioning); err != nil {
+			return nil, err
+		}
 	}
 	// 4. key. Reap first: reaching here means delivery is missing, so any
 	// existing CURRENT key is either undelivered (its secret died with a
@@ -723,7 +758,23 @@ func claimRawTeardownIn(ctx context.Context, s release.Store, p Provisioner, sc 
 		// Empty before delete: a real backend refuses to delete a bucket with
 		// objects in it, and EmptyBucket is paginated and resumable for exactly
 		// the bucket too big to clear in one call.
-		if err := p.EmptyBucket(ctx, bucket); err != nil {
+		//
+		// A store that was ever versioned (it has the block, whatever it says
+		// now) may hold noncurrent versions and delete markers, which S3 also
+		// counts as contents, so it is emptied version by version instead
+		// (store versioning spec §6.2). This is the only path that deletes a
+		// version, and it runs only for the owner's explicit destroy. A
+		// backend that cannot list versions refuses here, with the record
+		// left exactly as found.
+		empty := p.EmptyBucket
+		if rec.Versioning != nil {
+			vr, err := versionerFor(p)
+			if err != nil {
+				return fmt.Errorf("objstore: %s/%s is versioned: %w", acct, app, err)
+			}
+			empty = vr.EmptyVersions
+		}
+		if err := empty(ctx, bucket); err != nil {
 			return fmt.Errorf("objstore: empty bucket %s: %w", bucket, err)
 		}
 		if err := p.DeleteBucket(ctx, bucket); err != nil {

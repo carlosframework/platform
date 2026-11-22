@@ -89,7 +89,7 @@ If the same object was already sent with the same preset and class, `POST` answe
 
 Poll with `GET`. A repeated `POST` also returns the job, but each one makes the console read your store's settings and check the object in your bucket again.
 
-The first time your app uses its store for conversion or browser uploads, the console checks the bucket. It must be named and owned the way this deployment names and owns buckets, be in the store's region, use SSE-S3 encryption, have versioning off, and carry no bucket policy, lifecycle rule or CORS rule the platform didn't write. A store made with `carlos store create` and left alone passes. A store that fails is refused with `store_unverified` and the check it failed, and is checked again on your next request.
+The first time your app uses its store for conversion or browser uploads, the console checks the bucket. It must be named and owned the way this deployment names and owns buckets, be in the store's region, use SSE-S3 encryption, have versioning off, and carry no bucket policy, lifecycle rule or CORS rule the platform didn't write. A store made with `carlos store create` and left alone passes. A store that has ever had [versioning](/docs/cli#carlos-store-versioning) turned on can't use media conversion or browser uploads, and versioning can't be turned off. `carlos store versioning on` refuses a store that already uses either feature. A store that fails is refused with `store_unverified` and the check it failed, and is checked again on your next request.
 
 A console running in host-claim mode doesn't offer conversion or browser uploads. It refuses both with `claims_console`.
 

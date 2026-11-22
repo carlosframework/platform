@@ -303,7 +303,7 @@ func (s *Server) storagePass(ctx context.Context, date string) error {
 					continue
 				}
 				st.StoreProvisioned = true
-				n, serr := s.sizeStore(ctx, rec.Provisioned)
+				n, serr := s.sizeStore(ctx, rec.Provisioned, rec.Versioning != nil)
 				if serr != nil {
 					log.Printf("console: storage pass: store %s/%s%s: %v", acct, app, storeEnvSuffix(env), serr)
 					jobFailed(ctx, fmt.Errorf("storage pass: store %s/%s%s: %w", acct, app, storeEnvSuffix(env), serr))
@@ -1212,12 +1212,60 @@ func (s *Server) upsertBill(ctx context.Context, bill economics.Bill, manualWins
 	return nil
 }
 
-// sizeStore routes through the test seam or the real S3 sizer.
-func (s *Server) sizeStore(ctx context.Context, p *objstore.Provisioned) (int64, error) {
+// sizeStore routes through the test seam or the real S3 sizer. versioned is
+// a store whose record has a versioning block (store versioning spec §6.5):
+// its noncurrent versions are stored bytes too, so it is sized by every
+// version rather than by the current objects alone.
+func (s *Server) sizeStore(ctx context.Context, p *objstore.Provisioned, versioned bool) (int64, error) {
 	if s.storeSizer != nil {
-		return s.storeSizer(ctx, p)
+		return s.storeSizer(ctx, p, versioned)
+	}
+	if versioned {
+		return sizeVersionedStore(ctx, p, s.perf)
 	}
 	return sizeProvisionedStore(ctx, p, s.perf)
+}
+
+// sizeVersionedStore is sizeProvisionedStore for a versioned store: the sum
+// of every version's size, current and noncurrent, from a paginated
+// ListObjectVersions on the console's own credentials (s3:ListBucketVersions,
+// in the switched host_store_versioning grant). Delete markers hold no
+// bytes. Without that grant the listing is refused and the sweep marks the
+// store unswept, which status says, rather than undercounting it.
+func sizeVersionedStore(ctx context.Context, p *objstore.Provisioned, rec *perf.Recorder) (int64, error) {
+	bare, err := objstore.S3ClientFor(ctx, p.Region, p.Endpoint)
+	if err != nil {
+		return 0, err
+	}
+	return sumVersionBytes(ctx, TimeS3Client(bare, rec), p.Bucket)
+}
+
+// sumVersionBytes sums every version's Size in bucket, following the key and
+// version markers. A truncated page with no markers ends the walk, as
+// sizeProvisionedStore's missing continuation token does.
+//
+// It lists through objstore.ListObjectVersionsPage, as every store version
+// listing must: a key XML cannot carry must not break the sweep.
+func sumVersionBytes(ctx context.Context, api objstore.VersionLister, bucket string) (int64, error) {
+	var total int64
+	var keyMarker, versionMarker *string
+	for {
+		out, err := objstore.ListObjectVersionsPage(ctx, api, &awss3.ListObjectVersionsInput{
+			Bucket:          aws.String(bucket),
+			KeyMarker:       keyMarker,
+			VersionIdMarker: versionMarker,
+		})
+		if err != nil {
+			return 0, err
+		}
+		for _, v := range out.Versions {
+			total += aws.ToInt64(v.Size)
+		}
+		if !aws.ToBool(out.IsTruncated) || (out.NextKeyMarker == nil && out.NextVersionIdMarker == nil) {
+			return total, nil
+		}
+		keyMarker, versionMarker = out.NextKeyMarker, out.NextVersionIdMarker
+	}
 }
 
 // sizeProvisionedStore sums a tenant object store's live bytes with a

@@ -540,12 +540,14 @@ func assertStorePolicyDocument(t *testing.T, doc, bucketARN string) {
 	if parsed.Version != "2012-10-17" {
 		t.Fatalf("Version = %q", parsed.Version)
 	}
-	// Two Allows, then the two anti-forgery Denys that every store carries
-	// whether or not enforcement is on. This helper checks the Allow half
-	// exactly; assertNoPutObjectTagging (enforce_test.go) owns the Deny half,
-	// including the x-amz-tagging route that an action-name search cannot see.
-	if len(parsed.Statement) != 4 {
-		t.Fatalf("Statement has %d entries, want 4 (two Allows, two anti-forgery Denys):\n%s", len(parsed.Statement), doc)
+	// Two Allows, then the two anti-forgery Denys and the two history Denys
+	// that every store carries whether or not enforcement or versioning is
+	// on. This helper checks the Allow half exactly; assertNoPutObjectTagging
+	// (enforce_test.go) owns the anti-forgery half, including the
+	// x-amz-tagging route that an action-name search cannot see, and
+	// assertHistoryDenied (versioning_test.go) the history half.
+	if len(parsed.Statement) != 6 {
+		t.Fatalf("Statement has %d entries, want 6 (two Allows, two anti-forgery Denys, two history Denys):\n%s", len(parsed.Statement), doc)
 	}
 	list, objects := parsed.Statement[0], parsed.Statement[1]
 	if list.Effect != "Allow" || len(list.Action) != 1 || list.Action[0] != "s3:ListBucket" || list.Resource != bucketARN {
@@ -572,6 +574,7 @@ func assertStorePolicyDocument(t *testing.T, doc, bucketARN string) {
 		}
 	}
 	assertNoPutObjectTagging(t, doc)
+	assertHistoryDenied(t, doc, bucketARN)
 }
 
 // smithyAPIErrorStub is a minimal smithy.APIError for exercising the code
@@ -698,7 +701,7 @@ func TestStorePolicyGrantsMultipartCleanup(t *testing.T) {
 				denys = append(denys, st)
 			}
 		}
-		wantDenys := 2
+		wantDenys := 4 // the anti-forgery pair and the history pair
 		if tc.deny != nil {
 			wantDenys++
 		}

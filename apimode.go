@@ -2160,7 +2160,8 @@ type apiStoreReply struct {
 	SelfServe bool `json:"self_serve,omitempty"`
 	// Size is the bucket's size from the console's daily storage sweep, nil
 	// before a sweep has measured it (and from an older console).
-	Size *apiStoreSize `json:"size"`
+	Size       *apiStoreSize            `json:"size"`
+	Versioning *apiStoreVersioningBlock `json:"versioning"`
 }
 
 // apiStoreSize mirrors the console's storeSizeReply (internal/console/apistore.go).
@@ -3525,7 +3526,8 @@ type apiInstanceManifest struct {
 	// bound to it (issue #412). Echoed by the door so `carlos instances
 	// enable` can print the policy in force rather than the one just
 	// asked for.
-	PrivateStorage bool `json:"private_storage"`
+	PrivateStorage  bool `json:"private_storage"`
+	StoreVersioning bool `json:"store_versioning"`
 }
 
 // enableError carries the instances-manifest door's STATUS alongside its
@@ -3568,12 +3570,8 @@ func enableUnavailable(err error) bool {
 // pointers for the same reason apiConfigApply's ExecDelivery is: absent
 // means "preserve what the manifest carries", and seed's explicit empty
 // slice means "clear" — three requests the wire must keep apart.
-func (s *apiSession) instancesEnable(ctx context.Context, a apiAcct, app string, channel *string, seed *[]string, privateStorage *bool) (apiInstanceManifest, error) {
-	in := struct {
-		Channel        *string   `json:"channel,omitempty"`
-		Seed           *[]string `json:"seed,omitempty"`
-		PrivateStorage *bool     `json:"private_storage,omitempty"`
-	}{channel, seed, privateStorage}
+func (s *apiSession) instancesEnable(ctx context.Context, a apiAcct, app string, channel *string, seed *[]string, privateStorage, storeVersioning *bool) (apiInstanceManifest, error) {
+	in := instancesEnableBody{channel, seed, privateStorage, storeVersioning}
 	status, body, err := s.putJSON(ctx, apiPath(a, app, "/instances-manifest"), in)
 	if err != nil {
 		return apiInstanceManifest{}, err

@@ -3670,6 +3670,10 @@ func (s *Server) handleAPIInstanceEnable(w http.ResponseWriter, r *http.Request)
 		Channel        *string   `json:"channel"`
 		Seed           *[]string `json:"seed"`
 		PrivateStorage *bool     `json:"private_storage"`
+		// StoreVersioning is a pointer for PrivateStorage's reason: an
+		// enable that does not mention it keeps what the manifest says
+		// (store versioning spec §6.3).
+		StoreVersioning *bool `json:"store_versioning"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -3746,6 +3750,14 @@ func (s *Server) handleAPIInstanceEnable(w http.ResponseWriter, r *http.Request)
 	if req.PrivateStorage != nil {
 		m.PrivateStorage = *req.PrivateStorage
 	}
+	// Turning store versioning on needs a deployment that can version
+	// stores; turning it off is never refused, as with private storage.
+	if req.StoreVersioning != nil && *req.StoreVersioning && !m.StoreVersioning && !s.versioningConfiguredOr(w) {
+		return
+	}
+	if req.StoreVersioning != nil {
+		m.StoreVersioning = *req.StoreVersioning
+	}
 	if req.Channel != nil {
 		if ref := s.judgeServing(ctx, acct.Sqid, app, servingChange{channel: &m.Channel}); ref != nil {
 			jsonError(w, ref.Status, ref.Msg)
@@ -3760,6 +3772,7 @@ func (s *Server) handleAPIInstanceEnable(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"app": app, "domain": m.Domain, "pool": m.Pool, "channel": m.Channel,
 		"regions": m.Regions, "seed": m.Seed, "private_storage": m.PrivateStorage,
+		"store_versioning": m.StoreVersioning,
 	})
 }
 

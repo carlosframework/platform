@@ -306,6 +306,12 @@ variable "store_conversion" {
   default     = false
 }
 
+variable "store_versioning" {
+  description = "Allow this host's role to turn bucket versioning on under store_bucket_prefix, keep old versions with a platform lifecycle rule, list old versions, copy one back for a restore, and delete every version when a versioned store is destroyed. Off by default: the role gets no new permissions. The store user boundary does not change whether this is on or off. Set it only on the box that runs the console, and also set CARLOS_STORE_VERSIONING=1 on the console. Use a dedicated store_bucket_prefix ending in -store-, such as carlos-store-. No deployment, data or sibling staging bucket may start with that prefix, and it must not overlap managed_fleet_bucket_prefix."
+  type        = bool
+  default     = false
+}
+
 variable "relay" {
   description = "Open the platform STUN/TURN relay's ports (udp+tcp 3478, udp 49152-65535). Off by default; a box also needs /etc/carlos/relay-masters before the unit starts."
   type        = bool

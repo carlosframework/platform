@@ -41,8 +41,8 @@ func TestStorePolicyDeniesWritesOnly(t *testing.T) {
 	}
 	var parsed policyDocument
 	json.Unmarshal([]byte(doc), &parsed)
-	if len(parsed.Statement) != 6 {
-		t.Fatalf("want the five statements of a scanning store plus the write deny, got %d:\n%s", len(parsed.Statement), doc)
+	if len(parsed.Statement) != 8 {
+		t.Fatalf("want the seven statements of a scanning store plus the write deny, got %d:\n%s", len(parsed.Statement), doc)
 	}
 }
 

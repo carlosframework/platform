@@ -1524,6 +1524,13 @@ would reach that quota between them.
 `--private-storage=false` turns the policy off. Instances created before it
 keep the bindings and buckets they already have.
 
+Use `--store-versioning` to turn versioning on for every private store made
+from then on. Old versions are kept for 30 days (see
+[carlos store versioning](#carlos-store-versioning)). Each bucket has
+versioning on before the new instance gets a credential. Existing stores keep
+their setting. Use `--store-versioning=false` to turn this policy off for
+stores made later. It changes no existing store.
+
 #### Bringing back a deleted instance
 
 Deleting an instance keeps its database. To bring the instance back with
@@ -2243,6 +2250,61 @@ carlos store uploads disable --app shop
 ```
 
 Lets browsers on the origins you name upload large files in parts straight to the app's store. With no --origin, it uses and prints the app's hostnames today. disable removes the rules again.
+
+#### carlos store versioning
+
+```sh
+carlos store versioning on --app hello
+carlos store versioning status --app hello
+```
+
+Keep old versions so you can undo deletes and overwrites. Keep them for 30 days unless `--keep-days` sets a longer period. Once on, it stays on.
+
+With versioning on, a delete leaves the object's old versions behind. An overwrite keeps the bytes it replaced. Old versions are kept for 30 days by default, counted from when they stopped being current. The platform's lifecycle rule then removes them. Use `--keep-days` to set this period from 30 to 365 days. You can raise it later, but never lower it.
+
+Your app's store credential can't delete an old version, change the lifecycle rule, turn versioning off or write a bucket policy. A bug in your app or a stolen credential can still delete or overwrite objects. You can get them back for as long as their old versions are kept.
+
+There is no `off`. Once versioning is on, the store keeps it until the store is destroyed. You must be signed in as a person to turn versioning on. A service credential can't do it.
+
+Use `status` to read the bucket and check whether its settings match what you asked for:
+
+```text
+versioning  on
+keep        old versions for 30 days
+bucket      in place
+```
+
+To turn versioning on when you create a store, pass `--versioning` and optionally `--keep-days` to `carlos store create`. The bucket has versioning on before the first credential is delivered. For [private storage](#carlos-instances), use `carlos instances enable --store-versioning` to turn versioning on for every private store made after that command. Existing stores keep their setting. To turn it on for an existing private store, run `carlos store versioning on --app <app> --environment <environment>`.
+
+`carlos store status` shows a versioning line for any store that has versioning on.
+
+Old versions count towards the store's size, its usage and its plan's storage limit, just like current objects.
+
+Versioning is available only when the deployment has turned it on. The operator must apply `store_versioning = true` in the `region-host` module and set `CARLOS_STORE_VERSIONING=1` on the console. Versioning requires AWS S3. The console refuses to start if both `CARLOS_STORE_VERSIONING=1` and `CARLOS_STORE_ENDPOINT` are set. A store that has versioning on can't use [media conversion](/docs/media-conversion) or browser uploads.
+
+#### carlos store versions
+
+```sh
+carlos store versions --app hello --key uploads/a1b2.bin
+```
+
+Lists one object's versions, newest first, 100 at a time:
+
+```text
+VERSION                           MODIFIED              SIZE     STATE
+Wq3sVh1Hq2v7m4H0eS0pR8yIEwq0vM8A  2026-11-22 10:04 UTC  -        deleted
+3HL4kqtJlcpXroDTDmJ.rmSpXd3dIbrH  2026-11-21 18:30 UTC  4.0 MiB  old
+```
+
+`deleted` marks a delete. It holds no bytes. When there are more versions, the last line gives the `--after` value for the next page. Run the same command with that value.
+
+#### carlos store restore
+
+```sh
+carlos store restore --app hello --key uploads/a1b2.bin --version 3HL4kqtJlcpXroDTDmJ.rmSpXd3dIbrH
+```
+
+Restore makes an old version current by copying it. The version it replaces is kept like any other. Nothing is deleted. To recover a deleted object, restore the version before the delete. Any kept version can be restored by its id, however many newer versions there are. Restore refuses a delete marker, the version that is already current, or a version larger than 5 GiB (gibibytes). It also refuses a store whose bucket doesn't currently have versioning enabled, and a store that blocks uploads because its plan's storage is full.
 
 #### carlos store scan
 

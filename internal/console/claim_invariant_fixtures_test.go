@@ -2338,6 +2338,28 @@ var claimFixtures = map[string]claimFixture{
 		do:     claimRefusedAPI(http.MethodGet, "/api/cli/apps/bab/shop/store/uploads", ""),
 		status: http.StatusServiceUnavailable, msg: mediaText("media.claims_console"),
 	}},
+	// Store versioning's four doors refuse on a host-claim console
+	// after apiAccountApp, before the store record or the bucket.
+	"route POST /api/cli/apps/{account}/{app}/store/versioning": {refused: &claimRefusalFixture{
+		apps: claimRefs("bab/shop"), setup: claimEnrollShop,
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/shop/store/versioning", `{"enabled":true}`),
+		status: http.StatusConflict, msg: claimStoreVersioningUnsupportedMsg,
+	}},
+	"route GET /api/cli/apps/{account}/{app}/store/versioning": {refused: &claimRefusalFixture{
+		apps: claimRefs("bab/shop"), setup: claimEnrollShop,
+		do:     claimRefusedAPI(http.MethodGet, "/api/cli/apps/bab/shop/store/versioning", ""),
+		status: http.StatusConflict, msg: claimStoreVersioningUnsupportedMsg,
+	}},
+	"route GET /api/cli/apps/{account}/{app}/store/versions": {refused: &claimRefusalFixture{
+		apps: claimRefs("bab/shop"), setup: claimEnrollShop,
+		do:     claimRefusedAPI(http.MethodGet, "/api/cli/apps/bab/shop/store/versions?key=k", ""),
+		status: http.StatusConflict, msg: claimStoreVersioningUnsupportedMsg,
+	}},
+	"route POST /api/cli/apps/{account}/{app}/store/restore": {refused: &claimRefusalFixture{
+		apps: claimRefs("bab/shop"), setup: claimEnrollShop,
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/shop/store/restore", `{"key":"k","version_id":"v"}`),
+		status: http.StatusConflict, msg: claimStoreVersioningUnsupportedMsg,
+	}},
 	"route POST /api/cli/apps/{account}/{app}/pdf/{route...}": {door: &claimDoor{
 		apps: claimRefs("bab/shop"),
 		setup: func(t *testing.T, cx *claimCase) {

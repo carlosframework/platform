@@ -1385,7 +1385,7 @@ type Server struct {
 	// tenant object store: nil means "use the real S3 sizer"
 	// (sizeProvisionedStore, economicspass.go); tests inject a fake so a
 	// sweep can be proven to degrade ("unswept") without live AWS.
-	storeSizer func(ctx context.Context, p *objstore.Provisioned) (int64, error)
+	storeSizer func(ctx context.Context, p *objstore.Provisioned, versioned bool) (int64, error)
 
 	// storeListerFor is the scan pass's test seam for listing a provisioned
 	// bucket, the same shape and for the same reason as storeSizer above: the

@@ -24,10 +24,12 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/objstore"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -308,6 +310,17 @@ func (s *Server) instanceStoreProvisionFor(ctx context.Context, w http.ResponseW
 	declaredTag := ""
 	if redeclare {
 		rec.Declared = &objstore.Declared{EnvPrefix: prefix, At: time.Now().UTC(), By: actor, Seed: seedID}
+		// A store this door declares for the first time is born versioned
+		// when the app's manifest says so (store versioning spec §6.3), so
+		// the grant below versions its bucket before the instance gets a
+		// credential. A store that already holds estate is not touched.
+		if rec.Grant == nil && rec.Provisioned == nil && rec.Versioning == nil {
+			v, ok := s.instanceStoreVersioning(walkCtx, w, acct, app, actor)
+			if !ok {
+				return nil, false, nil
+			}
+			rec.Versioning = v
+		}
 		if declaredTag, err = objstore.PutIn(walkCtx, effectStore, acct.Sqid, app, env, rec, etag); err != nil {
 			if errors.Is(err, release.ErrCASConflict) {
 				jsonError(w, http.StatusConflict,
@@ -369,6 +382,27 @@ func (s *Server) instanceStoreProvisionFor(ctx context.Context, w http.ResponseW
 	s.audit(acct, app, actor, "store-provision",
 		"provisioned "+storeBucketName(out)+" for instance environment "+env+" (instance create)")
 	return out, true, nil
+}
+
+// instanceStoreVersioning is the versioning block a private store is born
+// with: nil unless the app's instances manifest asks for it. A manifest that
+// asks on a deployment that can no longer version stores refuses the create
+// (503) rather than handing out an unversioned store the app was promised
+// would not be; turning the policy off is the way out.
+func (s *Server) instanceStoreVersioning(ctx context.Context, w http.ResponseWriter, acct *Account, app, actor string) (*objstore.Versioning, bool) {
+	m, err := provision.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("console: instance store versioning %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read this app's instances manifest — try again")
+		return nil, false
+	}
+	if m == nil || !m.StoreVersioning {
+		return nil, true
+	}
+	if !s.versioningConfiguredOr(w) {
+		return nil, false
+	}
+	return &objstore.Versioning{Enabled: true, KeepDays: objstore.DefaultKeepDays, At: time.Now().UTC(), By: actor}, true
 }
 
 // instanceStorePreflight is the store plane's gates that write nothing and

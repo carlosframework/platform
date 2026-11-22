@@ -1089,7 +1089,7 @@ var errNoStaticHost = errors.New("no static host")
 // spec §6.3): the same record, with no manifest written. A console that
 // predates that door answers it 404, and the 403 stands.
 func mintPlatformHost(ctx context.Context, sess *apiSession, acct apiAcct, app, channel string, messages ...string) (apiInstanceRecord, error) {
-	m, err := sess.instancesEnable(ctx, acct, app, nil, nil, nil)
+	m, err := sess.instancesEnable(ctx, acct, app, nil, nil, nil, nil)
 	var rec apiInstanceRecord
 	var denied *enableError
 	switch {

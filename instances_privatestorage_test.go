@@ -27,7 +27,7 @@ func TestInstancesEnableSendsPrivateStorageOnlyWhenGiven(t *testing.T) {
 	s := newTestSession(ts.URL)
 	yes, no := true, false
 
-	m, err := s.instancesEnable(context.Background(), apiAcct{Seg: "bah"}, "jam", nil, nil, &yes)
+	m, err := s.instancesEnable(context.Background(), apiAcct{Seg: "bah"}, "jam", nil, nil, &yes, nil)
 	if err != nil {
 		t.Fatalf("instancesEnable: %v", err)
 	}
@@ -42,7 +42,7 @@ func TestInstancesEnableSendsPrivateStorageOnlyWhenGiven(t *testing.T) {
 	}
 
 	gotBody = ""
-	if _, err := s.instancesEnable(context.Background(), apiAcct{Seg: "bah"}, "jam", nil, nil, &no); err != nil {
+	if _, err := s.instancesEnable(context.Background(), apiAcct{Seg: "bah"}, "jam", nil, nil, &no, nil); err != nil {
 		t.Fatalf("instancesEnable (off): %v", err)
 	}
 	if !strings.Contains(gotBody, `"private_storage":false`) {
@@ -50,7 +50,7 @@ func TestInstancesEnableSendsPrivateStorageOnlyWhenGiven(t *testing.T) {
 	}
 
 	gotBody = ""
-	if _, err := s.instancesEnable(context.Background(), apiAcct{Seg: "bah"}, "jam", nil, nil, nil); err != nil {
+	if _, err := s.instancesEnable(context.Background(), apiAcct{Seg: "bah"}, "jam", nil, nil, nil, nil); err != nil {
 		t.Fatalf("instancesEnable (absent): %v", err)
 	}
 	if strings.Contains(gotBody, "private_storage") {

@@ -29,8 +29,9 @@ func TestStorePolicyJSONShapeWithoutDeny(t *testing.T) {
 	// not this store denies reads of infected ones. The old shape asserted
 	// "no Deny at all without enforcement", which was the belief that let the
 	// upload-tagging route stay open.
-	if len(parsed.Statement) != 4 {
-		t.Fatalf("want two Allows and the two anti-forgery Denys, got %d:\n%s",
+	// The two history Denys (store versioning) are unconditional too.
+	if len(parsed.Statement) != 6 {
+		t.Fatalf("want two Allows, the two anti-forgery Denys and the two history Denys, got %d:\n%s",
 			len(parsed.Statement), doc)
 	}
 	if strings.Contains(doc, "s3:ExistingObjectTag") {
@@ -52,10 +53,10 @@ func TestStorePolicyJSONWithDeny(t *testing.T) {
 	if err := json.Unmarshal([]byte(doc), &parsed); err != nil {
 		t.Fatalf("not valid JSON: %v\n%s", err, doc)
 	}
-	if len(parsed.Statement) != 5 {
-		t.Fatalf("want five statements with a deny, got %d:\n%s", len(parsed.Statement), doc)
+	if len(parsed.Statement) != 7 {
+		t.Fatalf("want seven statements with a deny, got %d:\n%s", len(parsed.Statement), doc)
 	}
-	deny := parsed.Statement[4]
+	deny := parsed.Statement[6]
 	if deny.Effect != "Deny" || len(deny.Action) != 1 || deny.Action[0] != "s3:GetObject" {
 		t.Fatalf("deny statement = %+v", deny)
 	}

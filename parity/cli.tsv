@@ -255,6 +255,7 @@ store approve	operator	-	-	-	-	-
 store create	customer	-	-	-	-	-
 store decline	operator	-	-	-	-	-
 store grant	operator	-	-	-	-	-
+store restore	customer	-	-	-	-	-
 store rotate	customer	-	-	-	-	-
 store scan enforce	customer	-	-	-	-	-
 store scan grant	customer	-	-	-	-	-
@@ -267,6 +268,9 @@ store status	customer	-	-	-	-	-
 store uploads disable	customer	-	-	-	-	-
 store uploads enable	customer	-	-	-	-	-
 store uploads status	customer	-	-	-	-	-
+store versioning on	customer	-	-	-	-	-
+store versioning status	customer	-	-	-	-	-
+store versions	customer	-	-	-	-	-
 system antivirus disable	operator	-	-	-	-	-
 system antivirus enable	operator	-	-	-	-	-
 system antivirus rotate-webhook-key	operator	-	-	-	-	-

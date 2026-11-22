@@ -133,6 +133,8 @@ var claimUnsupported = map[string]string{
 	mediaText("media.claims_console"): "media conversion writes media_jobs, which the claim gate refuses outright (Refuse), and reads and tags the app's " +
 		"store bucket; spec §11 A1 leaves host-claim consoles out until the claims cleanup, so both media doors refuse 503 claims_console " +
 		"after apiAccountApp and before they read the store record or write anything",
+	claimStoreVersioningUnsupportedMsg: "store versioning sets the app's store bucket's versioning and lifecycle and copies object versions, " +
+		"which no claim operation covers; all four doors refuse after apiAccountApp and before they read the store record",
 	claimRenameUnsupportedMsg: "rename rewrites the app's identity (SQL rows, prefixes, admission key); " +
 		"no operation gates the old and new names together, so every rename is refused",
 	claimTransferUnsupportedMsg: "account transfer rewrites the app's identity under another account; " +

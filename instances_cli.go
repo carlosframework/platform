@@ -79,6 +79,7 @@ func runInstancesEnable(args []string) {
 	// preserves whatever policy the manifest already carries, and
 	// --private-storage=false turns the policy off.
 	privateStorage := fs.Bool("private-storage", false, "give every instance of this app a config environment and an object store of its own (issue #412); --private-storage=false turns the policy off")
+	storeVersioning := fs.Bool("store-versioning", false, "turn versioning on for every private store made from now on, keeping old versions for 30 days (see carlos store versioning); --store-versioning=false turns this policy off")
 	consoleFlag := consoleOption(fs, "console to enable through (signed-in mode only; default: the only logged-in one)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	fs.Usage = flagUsage(fs, instancesEnableUsage)
@@ -103,9 +104,12 @@ func runInstancesEnable(args []string) {
 		if flagWasSet(fs, "channel") {
 			channelReq = channel
 		}
-		var privateStorageReq *bool
+		var privateStorageReq, storeVersioningReq *bool
 		if flagWasSet(fs, "private-storage") {
 			privateStorageReq = privateStorage
+		}
+		if flagWasSet(fs, "store-versioning") {
+			storeVersioningReq = storeVersioning
 		}
 		var seedReq *[]string
 		if flagWasSet(fs, "seed") {
@@ -121,7 +125,10 @@ func runInstancesEnable(args []string) {
 		printUsing(stdout, sess)
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		app2 := resolvedApp(sess, acct, *app, instancesEnableUsage)
-		m, err := sess.instancesEnable(context.Background(), acct, app2, channelReq, seedReq, privateStorageReq)
+		m, err := sess.instancesEnable(context.Background(), acct, app2, channelReq, seedReq, privateStorageReq, storeVersioningReq)
+		if err == nil {
+			err = storeVersioningEchoed(storeVersioningReq, m)
+		}
 		if err != nil {
 			log.Fatalf("instances enable: %v", err)
 		}
@@ -131,6 +138,9 @@ func runInstancesEnable(args []string) {
 		// the app does, which is the fact the next create will act on.
 		if m.PrivateStorage {
 			mutedf(stdout, "  every instance gets its own config environment and object store\n")
+		}
+		if m.StoreVersioning {
+			mutedf(stdout, "  every new private store keeps old versions for 30 days\n")
 		}
 		mutedf(stdout, "  first instance: carlos instances create --app %s --host <label>.%s\n", m.App, m.Domain)
 		return

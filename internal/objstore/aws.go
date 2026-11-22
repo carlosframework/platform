@@ -49,7 +49,11 @@ type iamAPI interface {
 
 // awsProvisioner implements Provisioner against real AWS S3 + IAM.
 type awsProvisioner struct {
-	s3     s3API
+	s3 s3API
+	// s3v is the same client, seen through the calls store versioning makes
+	// (aws_versioning.go). Nil in a test stub that never versions anything,
+	// which every Versioner method then refuses as unsupported.
+	s3v    s3VersionAPI
 	iam    iamAPI
 	region string
 	// boundary is the permissions-boundary policy ARN stamped on every store
@@ -100,7 +104,7 @@ func NewAWSProvisionerWith(ctx context.Context, region, endpoint, boundary strin
 		return nil, fmt.Errorf("objstore: load aws config: %w", err)
 	}
 	iamClient := iam.NewFromConfig(cfg)
-	return &awsProvisioner{s3: s3Client, iam: iamClient, region: region, boundary: boundary}, nil
+	return &awsProvisioner{s3: s3Client, s3v: s3Client, iam: iamClient, region: region, boundary: boundary}, nil
 }
 
 // S3ClientFor builds a bare *s3.Client the same way NewAWSProvisioner builds
@@ -125,6 +129,35 @@ func S3ClientFor(ctx context.Context, region, endpoint string) (*awss3.Client, e
 }
 
 // ---- policy document --------------------------------------------------
+
+// historyObjectDenies and historyBucketDenies are the store credential's
+// explicit Denies on every action that can destroy an object version, or
+// change the bucket's versioning, lifecycle, policy, lock or replication
+// (store versioning spec §4.1, which lists each route and what closes it).
+// They are in every store user's policy, versioned or not, unconditionally,
+// exactly like the anti-forgery pair below and for the same reason: the
+// property is "this credential cannot destroy history, by any route", not
+// "these actions are absent from the Allow". The permissions boundary
+// allows none of them either; the Deny is what holds on a backend whose
+// policy engine reads an action differently from AWS's, and what
+// TestVersionedContractMinio checks against a real server.
+//
+// DeleteObjects naming a VersionId is authorised per key as
+// s3:DeleteObjectVersion, so the first entry closes both deletes. A
+// same-account bucket policy naming the user is NOT limited by the user's
+// permissions boundary, which is why s3:PutBucketPolicy is here.
+var (
+	historyObjectDenies = []string{
+		"s3:DeleteObjectVersion",
+		"s3:PutObjectRetention", "s3:PutObjectLegalHold", "s3:BypassGovernanceRetention",
+	}
+	historyBucketDenies = []string{
+		"s3:PutBucketVersioning", "s3:PutLifecycleConfiguration",
+		"s3:PutBucketPolicy", "s3:DeleteBucketPolicy",
+		"s3:PutBucketObjectLockConfiguration", "s3:PutReplicationConfiguration",
+		"s3:DeleteBucket",
+	}
+)
 
 type policyStatement struct {
 	Effect   string   `json:"Effect"`
@@ -217,10 +250,10 @@ func storePolicyJSON(bucketARN string, deny *DenyTag, denyWrites bool) string {
 			Effect: "Deny",
 			Action: []string{
 				"s3:PutObjectTagging", "s3:DeleteObjectTagging",
-				// Nothing here ever calls PutBucketVersioning, so these two
-				// are unreachable today. They cost nothing and close the shape
-				// before a bucket is ever versioned — which is the cheap half
-				// of the lesson this policy has already learned once.
+				// A versioned store (store versioning spec) tags versions as
+				// well as objects, and these two are how. They were denied
+				// before any bucket was versioned, which is the cheap half of
+				// the lesson this policy has already learned once.
 				"s3:PutObjectVersionTagging", "s3:DeleteObjectVersionTagging",
 			},
 			Resource: bucketARN + "/*",
@@ -235,6 +268,9 @@ func storePolicyJSON(bucketARN string, deny *DenyTag, denyWrites bool) string {
 				},
 			},
 		},
+		// The history Denys, always: see historyObjectDenies.
+		policyStatement{Effect: "Deny", Action: historyObjectDenies, Resource: bucketARN + "/*"},
+		policyStatement{Effect: "Deny", Action: historyBucketDenies, Resource: bucketARN},
 	)
 	if deny != nil {
 		doc.Statement = append(doc.Statement, policyStatement{

@@ -50,7 +50,7 @@ func TestStoragePassSumsEveryStoreOfAnApp(t *testing.T) {
 	if _, err := objstore.PutIn(ctx, fx.rel, fixtureAcct, fixtureApp, "beta", provisionedRecord("beta-bucket"), ""); err != nil {
 		t.Fatal(err)
 	}
-	fx.srv.storeSizer = func(_ context.Context, p *objstore.Provisioned) (int64, error) {
+	fx.srv.storeSizer = func(_ context.Context, p *objstore.Provisioned, _ bool) (int64, error) {
 		switch p.Bucket {
 		case "app-bucket":
 			return 1000, nil
@@ -89,7 +89,7 @@ func TestStoragePassMarksUnsweptOnAnUnreadableEnvironmentStore(t *testing.T) {
 	if _, err := fx.rel.Put(ctx, objstore.KeyIn(fixtureAcct, fixtureApp, "beta"), []byte("{not valid json"), ""); err != nil {
 		t.Fatal(err)
 	}
-	fx.srv.storeSizer = func(_ context.Context, p *objstore.Provisioned) (int64, error) {
+	fx.srv.storeSizer = func(_ context.Context, p *objstore.Provisioned, _ bool) (int64, error) {
 		return 1000, nil
 	}
 

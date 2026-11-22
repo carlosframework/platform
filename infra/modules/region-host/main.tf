@@ -1110,6 +1110,107 @@ resource "aws_iam_role_policy_attachment" "host_store_conversion" {
   policy_arn = aws_iam_policy.host_store_conversion[0].arn
 }
 
+# ---- store versioning (opt-in) -----------------------------------------------
+#
+# Exactly the calls internal/objstore's Versioner makes for the console
+# (store versioning spec, docs/superpowers/specs/2026-11-22-store-versioning-design.md
+# §8.2), by the action IAM authorises each one with:
+#
+#   GetBucketVersioning               s3:GetBucketVersioning
+#   PutBucketVersioning               s3:PutBucketVersioning
+#   GetBucketLifecycleConfiguration   s3:GetLifecycleConfiguration
+#   PutBucketLifecycleConfiguration   s3:PutLifecycleConfiguration
+#   ListObjectVersions                s3:ListBucketVersions   (sizing sweep, listing, teardown)
+#   DeleteObjects naming a VersionId  s3:DeleteObjectVersion  (teardown of a versioned store only)
+#   CopyObject from a version         s3:GetObjectVersion + s3:PutObject (restore)
+#
+# The store user boundary does NOT change: a store's own credential gets none
+# of these, and its inline policy denies every one that destroys history or
+# changes versioning, lifecycle or the bucket policy (objstore.storePolicyJSON).
+# The console role is the only principal that can delete a version, and it
+# does so only to empty a store its owner destroyed.
+#
+# s3:GetObjectVersion lets this role read tenant bytes, which host_store says
+# it does not do. It is the third such exception, after host_store_scan and
+# conversion's HEAD, it is behind this switch, and the console uses it only
+# as a copy source. A deployment with the switch off keeps host_store's
+# sentence true.
+#
+# A lifecycle or versioning write could damage platform storage, so the
+# bucket-level writes are denied on the deployment and data buckets by name,
+# as host_store_conversion's are. The object-level actions cannot be denied
+# there (this role writes and deletes versions in its own deployment bucket),
+# so the whole grant rests on the same dedicated-prefix preconditions
+# store_conversion uses. Customer-managed, for the same inline-space reason.
+locals {
+  store_versioning_denied_buckets = compact([var.deployment_bucket_arn, var.data_bucket_arn])
+}
+
+resource "aws_iam_policy" "host_store_versioning" {
+  count = var.store_versioning ? 1 : 0
+  name  = "${var.iam_name}-store-versioning"
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = concat(
+      [
+        {
+          Effect = "Allow"
+          Action = [
+            "s3:GetBucketVersioning",
+            "s3:PutBucketVersioning",
+            "s3:GetLifecycleConfiguration",
+            "s3:PutLifecycleConfiguration",
+            "s3:ListBucketVersions",
+          ]
+          Resource = "arn:aws:s3:::${var.store_bucket_prefix}*"
+        },
+        {
+          Effect   = "Allow"
+          Action   = ["s3:DeleteObjectVersion", "s3:GetObjectVersion", "s3:PutObject"]
+          Resource = "arn:aws:s3:::${var.store_bucket_prefix}*/*"
+        },
+      ],
+      length(local.store_versioning_denied_buckets) == 0 ? [] : [
+        {
+          Effect   = "Deny"
+          Action   = ["s3:PutBucketVersioning", "s3:PutLifecycleConfiguration"]
+          Resource = local.store_versioning_denied_buckets
+        },
+      ],
+    )
+  })
+  lifecycle {
+    precondition {
+      condition     = var.store_bucket_prefix != ""
+      error_message = "store_versioning needs store_bucket_prefix: with no prefix there are no object stores on this deployment to version, and the grant would name every bucket in the account."
+    }
+    precondition {
+      condition     = var.store_bucket_prefix == "" || can(regex("^[a-z0-9][a-z0-9-]*-store-$", var.store_bucket_prefix))
+      error_message = "store_versioning needs a dedicated store_bucket_prefix: lower-case letters, digits and hyphens, ending in -store-, such as carlos-store-. A broader prefix such as carlos- can match the platform's own buckets, and this grant can delete object versions and replace the lifecycle of every bucket it matches."
+    }
+    precondition {
+      condition = var.store_bucket_prefix == "" || !anytrue([
+        for arn in concat(local.store_versioning_denied_buckets, var.sibling_staging_arns) :
+        startswith(replace(arn, "/^arn:[^:]*:s3:::/", ""), var.store_bucket_prefix)
+      ])
+      error_message = "store_versioning refuses a store_bucket_prefix that matches the deployment, data or sibling staging buckets, because this grant can delete object versions and replace the lifecycle of every bucket it matches. Choose a prefix none of those bucket names start with."
+    }
+    precondition {
+      condition = var.store_bucket_prefix == "" || var.managed_fleet_bucket_prefix == "" || !(
+        startswith(var.store_bucket_prefix, var.managed_fleet_bucket_prefix) ||
+        startswith(var.managed_fleet_bucket_prefix, var.store_bucket_prefix)
+      )
+      error_message = "store_versioning refuses a store_bucket_prefix that overlaps managed_fleet_bucket_prefix, even with managed fleets off, because fleet buckets outlive the switch and this grant can delete object versions in every bucket it matches. Choose prefixes where neither starts with the other."
+    }
+  }
+}
+
+resource "aws_iam_role_policy_attachment" "host_store_versioning" {
+  count      = var.store_versioning ? 1 : 0
+  role       = aws_iam_role.host.name
+  policy_arn = aws_iam_policy.host_store_versioning[0].arn
+}
+
 # --- Termination evidence (region HA spec 1 §5.9) ---------------------------
 # EC2 tells EventBridge when an instance in this account and region reaches
 # "terminated"; the rule forwards that to a queue the region's boxes read.

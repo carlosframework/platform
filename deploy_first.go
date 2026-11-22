@@ -118,7 +118,7 @@ func createDeployInstance(ctx context.Context, sess *apiSession, acct apiAcct, a
 	if channel == "" {
 		return apiInstanceRecord{}, refuseDeploy(errDeployChannelRequired, deployFirstChannelRequired)
 	}
-	m, err := sess.instancesEnable(ctx, acct, app, nil, nil, nil)
+	m, err := sess.instancesEnable(ctx, acct, app, nil, nil, nil, nil)
 	if err != nil {
 		return apiInstanceRecord{}, err
 	}

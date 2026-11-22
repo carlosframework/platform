@@ -1080,6 +1080,15 @@ var routeDecls = []routeDecl{
 	// Admin, as every member store verb; refused on a host-claim console.
 	{Pattern: "POST /api/cli/apps/{account}/{app}/store/uploads", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIStoreUploadsSet},
 	{Pattern: "GET /api/cli/apps/{account}/{app}/store/uploads", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIStoreUploadsGet},
+	// Store versioning (apistoreversioning.go, store versioning spec §10.2).
+	// Turning it on is a person's act: the zero Set, so an app's own Admin
+	// service credential cannot choose its store's history policy. There is
+	// no off. Status, the version listing and restore take Admin like every
+	// store verb; none of them removes anything.
+	{Pattern: "POST /api/cli/apps/{account}/{app}/store/versioning", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIStoreVersioningSet},
+	{Pattern: "GET /api/cli/apps/{account}/{app}/store/versioning", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIStoreVersioningGet},
+	{Pattern: "GET /api/cli/apps/{account}/{app}/store/versions", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIStoreVersions},
+	{Pattern: "POST /api/cli/apps/{account}/{app}/store/restore", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIStoreRestore},
 	// Account-level storage entitlement doors are person-only. Applying speaks
 	// for an account owner; approvals spend deployment money and deliberately
 	// resolve their target without requiring operator membership in it.

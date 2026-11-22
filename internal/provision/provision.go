@@ -400,6 +400,15 @@ type Manifest struct {
 	// for absence to mean that false does not already mean.
 	PrivateStorage bool `json:"private_storage,omitempty"`
 
+	// StoreVersioning is the app's standing policy that every private store
+	// the create door declares for an instance is born versioned, keeping
+	// old versions for objstore.DefaultKeepDays (store versioning spec
+	// §6.3). Declared by a person at `carlos instances enable
+	// --store-versioning`; read at one door, at create time, for a store it
+	// declares for the first time. A plain bool for PrivateStorage's reason.
+	// Nothing on a box reads it.
+	StoreVersioning bool `json:"store_versioning,omitempty"`
+
 	// Moves is the app's move declaration (move-any-app design §7.3 S1):
 	// the readiness path a probe requests. Absent means "/".
 	Moves *MovesManifest `json:"moves,omitempty"`

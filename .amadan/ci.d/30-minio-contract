@@ -464,6 +464,49 @@ if ! grep -q '^--- PASS: TestS3StoreMinioVersions (' "$out_versions"; then
 	exit 1
 fi
 
+# Store versioning (store versioning spec §4.1, §9.3): a versioned store's
+# credential cannot destroy history by any route. Its own versioned bucket,
+# and a user whose policy is storePolicyJSON's shape for it, the history
+# Denys included. THIS DOCUMENT MUST TRACK storePolicyJSON too, and
+# TestMinioFixtureTracksHistoryDenies fails when its history Denys stop
+# matching. The test uses the root credentials only to read back what the
+# scoped user could not destroy.
+"$mc" --quiet mb local/store-versioned
+"$mc" --quiet version enable local/store-versioned
+cat >"$rundir/store-versioned.json" <<'EOF'
+{"Version": "2012-10-17", "Statement": [
+  {"Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": ["arn:aws:s3:::store-versioned"]},
+  {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:GetObjectTagging"], "Resource": ["arn:aws:s3:::store-versioned/*"]},
+  {"Effect": "Deny", "Action": ["s3:PutObjectTagging", "s3:DeleteObjectTagging", "s3:PutObjectVersionTagging", "s3:DeleteObjectVersionTagging"], "Resource": ["arn:aws:s3:::store-versioned/*"]},
+  {"Effect": "Deny", "Action": ["s3:PutObject"], "Resource": ["arn:aws:s3:::store-versioned/*"],
+   "Condition": {"ForAnyValue:StringEquals": {"s3:RequestObjectTagKeys": ["carlos-scan", "carlos-scan-version", "carlos-scan-at"]}}},
+  {"Effect": "Deny", "Action": ["s3:DeleteObjectVersion", "s3:PutObjectRetention", "s3:PutObjectLegalHold", "s3:BypassGovernanceRetention"], "Resource": ["arn:aws:s3:::store-versioned/*"]},
+  {"Effect": "Deny", "Action": ["s3:PutBucketVersioning", "s3:PutLifecycleConfiguration", "s3:PutBucketPolicy", "s3:DeleteBucketPolicy", "s3:PutBucketObjectLockConfiguration", "s3:PutReplicationConfiguration", "s3:DeleteBucket"], "Resource": ["arn:aws:s3:::store-versioned"]}
+]}
+EOF
+"$mc" --quiet admin policy create local store-versioned "$rundir/store-versioned.json"
+"$mc" --quiet admin user add local storeversioned storeversionedsecret1
+"$mc" --quiet admin policy attach local store-versioned --user storeversioned
+out_store_versions=$rundir/test-store-versions.log
+set +e
+CARLOS_MINIO_TEST=1 \
+	MINIO_ENDPOINT="http://127.0.0.1:$port" \
+	MINIO_VERSIONED_STORE_BUCKET=store-versioned \
+	MINIO_VERSIONED_STORE_KEY=storeversioned \
+	MINIO_VERSIONED_STORE_SECRET=storeversionedsecret1 \
+	MINIO_ROOT_KEY="$root_user" MINIO_ROOT_SECRET="$root_pass" \
+	go test ./internal/objstore/ -run '^TestVersionedContractMinio$' -count=1 -v >"$out_store_versions" 2>&1
+test_status=$?
+set -e
+cat "$out_store_versions"
+if [ "$test_status" -ne 0 ]; then
+	exit "$test_status"
+fi
+if ! grep -q '^--- PASS: TestVersionedContractMinio (' "$out_store_versions"; then
+	echo "the versioned store contract test did not PASS: skipped, filtered out, or renamed" >&2
+	exit 1
+fi
+
 # carlos system group end to end (group roll verb spec §10.5): plan, roll,
 # replace and remove in-process with the fake group and box, every edges
 # file, host lock and router pointer the engine reads served by this

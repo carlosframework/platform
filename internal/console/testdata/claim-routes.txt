@@ -132,6 +132,8 @@ route GET /api/cli/apps/{account}/{app}/store
 route GET /api/cli/apps/{account}/{app}/store/scan
 route GET /api/cli/apps/{account}/{app}/store/scan/object
 route GET /api/cli/apps/{account}/{app}/store/uploads
+route GET /api/cli/apps/{account}/{app}/store/versioning
+route GET /api/cli/apps/{account}/{app}/store/versions
 route GET /api/cli/apps/{account}/{app}/tags
 route GET /api/cli/apps/{account}/{app}/tags/{version}
 route GET /api/cli/apps/{account}/{app}/telemetry
@@ -354,6 +356,8 @@ route POST /api/cli/apps/{account}/{app}/store/scan/object
 route POST /api/cli/apps/{account}/{app}/store/scan/revoke
 route POST /api/cli/apps/{account}/{app}/store/scan/sweep
 route POST /api/cli/apps/{account}/{app}/store/uploads
+route POST /api/cli/apps/{account}/{app}/store/restore
+route POST /api/cli/apps/{account}/{app}/store/versioning
 route POST /api/cli/apps/{account}/{app}/ttl
 route POST /api/cli/billing/house
 route POST /api/cli/billing/problems/{id}/close

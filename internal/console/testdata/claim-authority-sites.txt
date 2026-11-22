@@ -121,6 +121,7 @@ claim_sql_identity_linux.go|sqlPhysicalIdentity|syscall.Open(path, syscall.O_RDO
 claim_sql_receipts.go|FenceSQL|s.FenceSQLOutcome(ctx, sc)
 claim_sql_receipts.go|finishPreparedSQL|s.FenceSQL(proofCtx, p.Receipt())
 economicspass.go|sizeProvisionedStore|objstore.S3ClientFor(ctx, p.Region, p.Endpoint)
+economicspass.go|sizeVersionedStore|objstore.S3ClientFor(ctx, p.Region, p.Endpoint)
 geoippublish.go|Commit|os.Open(st.path)
 hostclaimbackfill.go|RunClaimRecoveryPass|a.Control.RunRecovery(ctx, s.runClaimRecoveryPassBody)
 hostwakereset.go|registerWakeRetryReset|a.Control.RegisterStart(ctx, h.Account, h.App, reg.AppID, id, reg, registeredAt)

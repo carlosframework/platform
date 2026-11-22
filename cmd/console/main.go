@@ -52,6 +52,10 @@
 // media-engine module's output, which needs CARLOS_STORE_CONVERSION=1 and a
 // store backend in the engine's region, account and bucket prefix, with no
 // CARLOS_STORE_ENDPOINT.
+// CARLOS_STORE_VERSIONING=1 lets members version their stores (store
+// versioning spec §8.1); it needs CARLOS_STORE_BACKEND, refuses
+// CARLOS_STORE_ENDPOINT, and is the console's half of the region-host
+// module's store_versioning grant.
 // CARLOS_STORE_CONVERSION=1 alone turns on browser uploads. CARLOS_MEDIA_LIMITS
 // overrides the engine's limits. See media.go.
 //
@@ -1137,6 +1141,12 @@ func appsDomain() string {
 // lives. CARLOS_STORE_ENDPOINT stays optional: an empty endpoint is what
 // "real AWS S3" means (objstore.NewAWSProvisioner).
 func storeBackend(rec *perf.Recorder) (objstore.Provisioner, objstore.Deployment) {
+	// Read first, so a CARLOS_STORE_VERSIONING with no backend is refused
+	// rather than ignored with the rest of an unset store config.
+	versioning, err := storeVersioningOn(os.Getenv)
+	if err != nil {
+		log.Fatalf("console: %v", err)
+	}
 	backend := strings.TrimSpace(os.Getenv("CARLOS_STORE_BACKEND"))
 	if backend == "" {
 		return nil, objstore.Deployment{}
@@ -1179,7 +1189,7 @@ func storeBackend(rec *perf.Recorder) (objstore.Provisioner, objstore.Deployment
 	if err != nil {
 		log.Fatal(err)
 	}
-	return p, objstore.Deployment{Backend: backend, Region: region, Endpoint: endpoint, BucketPrefix: prefix}
+	return p, objstore.Deployment{Backend: backend, Region: region, Endpoint: endpoint, BucketPrefix: prefix, Versioning: versioning}
 }
 
 // storeOperators parses CARLOS_STORE_OPERATORS (comma-separated addresses) —

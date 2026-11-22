@@ -40,6 +40,13 @@ type MemProvisioner struct {
 	// with a secret it cannot deliver (a real backend picks the bytes, so
 	// a walk must not assume they are renderable).
 	MintSecret string
+
+	// Versioning is each bucket's versioning state (memversioning.go), made
+	// on first use. Restores lists every RestoreVersion as
+	// bucket/key@version, in order.
+	Versioning  map[string]*MemBucketVersioning
+	Restores    []string
+	nextVersion int
 }
 
 // NewMemProvisioner returns an empty fake that answers region for every
@@ -167,9 +174,12 @@ func (p *MemProvisioner) EmptyBucket(ctx context.Context, name string) error {
 	if err := p.takeFailure("EmptyBucket"); err != nil {
 		return err
 	}
+	// On a versioned bucket a delete with no version id leaves a delete
+	// marker and every version behind it, as S3 does, so DeleteBucket below
+	// still refuses the bucket.
 	if b, ok := p.Buckets[name]; ok {
 		for k := range b {
-			delete(b, k)
+			p.deleteObjectLocked(name, k)
 		}
 	}
 	return nil
@@ -180,6 +190,14 @@ func (p *MemProvisioner) DeleteBucket(ctx context.Context, name string) error {
 	defer p.mu.Unlock()
 	if err := p.takeFailure("DeleteBucket"); err != nil {
 		return err
+	}
+	if v, ok := p.Versioning[name]; ok {
+		for _, h := range v.History {
+			if len(h) > 0 {
+				return errMemBucketNotEmpty
+			}
+		}
+		delete(p.Versioning, name)
 	}
 	delete(p.Buckets, name)
 	return nil

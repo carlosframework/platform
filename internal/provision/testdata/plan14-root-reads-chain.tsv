@@ -283,3 +283,4 @@ plan14-root-reads-egress-allow-cidr.tsv	9fb6041c2fe2f33edf7cc2a0fb6dc05092015414
 plan14-root-reads-egress-allow-cidr-console.tsv	9fb6041c2fe2f33edf7cc2a0fb6dc05092015414b89cab3610ebcfc04c21d5b0
 plan14-root-reads-ha-departure-evidence.tsv	924ffc4037d32d7b46af1e373bad1476fc7305833fc6c06d50d5c8c3ab5ac177
 plan14-root-reads-stateless-scale-2-fleet-sizes.tsv	00fe607a04674579005013fae1e275cb0434ce54493b1efbe678aed59a12366b
+plan14-root-reads-store-versioning.tsv	841361b89e20c3763149e8784cdebb037dcc4b828b24196a01d3e300ff319661
