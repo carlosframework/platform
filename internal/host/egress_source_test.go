@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -937,5 +938,62 @@ func TestRegistryEgressSourceRefusesFormerDemo(t *testing.T) {
 		if err != nil || pol.Closed != "DEMO-POLICY" || len(pol.Allow) != 0 || reads != 1 {
 			t.Fatalf("policy=%+v err=%v registry reads=%d", pol, err, reads)
 		}
+	}
+}
+
+// TestRegistryPrefixColumnReachesTheSliceExactly is #1357's production
+// wiring: a registry egress column holding a prefix and a single goes
+// through root's real source (registryEgressSource) into root's asserter
+// (newEgressAsserter), which writes exactly those two prefixes, with only
+// systemctl, the box's addresses and the cgroup tree faked.
+func TestRegistryPrefixColumnReachesTheSliceExactly(t *testing.T) {
+	t.Parallel()
+	const host = "shop-a.example.com"
+	reg, dd := egressRegistry(t)
+	clock := &testClock{now: time.Date(2026, 11, 22, 9, 0, 0, 0, time.UTC)}
+	upsertRows(t, reg, nestedRow(dd, host))
+	setAllow(t, reg, host, "10.0.64.0/20 10.0.5.20", unixText(clock.Now().Add(time.Hour)))
+
+	var mu sync.Mutex
+	var sets []string
+	held := ""
+	slice := instancectl.SliceName(host)
+	e := newEgressAsserter(testEgressSource(t, dd, clock.Now), nil)
+	e.Systemctl = func(_ context.Context, args ...string) (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case len(args) == 5 && args[0] == "show" && args[4] == slice:
+			return held + "\n", nil
+		case len(args) == 5 && args[0] == "show":
+			return "\n", nil // the parent holds nothing
+		case len(args) >= 4 && args[0] == "set-property" && args[2] == slice:
+			sets = append(sets, strings.Join(args, " "))
+			held = strings.TrimPrefix(args[len(args)-1], "IPAddressAllow=")
+			return "", nil
+		}
+		return "", errors.New("unexpected call: " + strings.Join(args, " "))
+	}
+	e.LocalAddrs = func() ([]netip.Prefix, error) { return []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}, nil }
+	e.CgroupRoot = t.TempDir()
+	e.Logf = func(string, ...any) {}
+	e.DueDir = ""
+
+	if err := e.Assert(context.Background(), host); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"set-property --runtime " + slice + " IPAddressAllow= IPAddressAllow=10.0.5.20/32 10.0.64.0/20"}
+	if !slices.Equal(sets, want) {
+		t.Fatalf("writes = %q, want %q", sets, want)
+	}
+	if rep := e.Reports()[host]; rep.State != "" || !slices.Equal(rep.Allowed, []string{"10.0.5.20", "10.0.64.0/20"}) {
+		t.Fatalf("report = %+v, want both in force", rep)
+	}
+	// Asserted again: in force as read back, nothing written.
+	if err := e.Assert(context.Background(), host); err != nil {
+		t.Fatal(err)
+	}
+	if len(sets) != 1 {
+		t.Fatalf("writes = %q, want the one write", sets)
 	}
 }

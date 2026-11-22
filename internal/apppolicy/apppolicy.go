@@ -73,10 +73,12 @@ type SizeOverride struct {
 }
 
 // Validate checks the policy's shape: the version, known size names, host
-// keys, and an egress allow already in its stored form (canonical text,
-// strictly ascending, at most egressaddr.MaxAllow). It does not decide
-// whether an address may be granted (the door does, with
-// egressaddr.Normalize) and does not look at the signing fields.
+// keys, and an egress allow already in its stored form (each entry a single
+// address or a prefix in egressaddr.EntryString's text, one
+// egressaddr.AllowedPrefix accepts, strictly ascending in
+// egressaddr.ComparePrefix's order, at most egressaddr.MaxAllow). It does
+// not look at the signing fields. A box whose Validate predates prefixes
+// refuses a policy holding one (#1357), and its reader then fails closed.
 func (p Policy) Validate() error {
 	if p.Demo != nil || p.EgressMode != "" {
 		if p.Demo == nil || p.EgressMode != "deny-all" || p.DefaultSize != "small" || len(p.EgressAllow) != 0 || len(p.Sizes) != 0 {
@@ -109,13 +111,16 @@ func (p Policy) Validate() error {
 	if len(p.EgressAllow) > egressaddr.MaxAllow {
 		return fmt.Errorf("%w: %d egress allows, at most %d", ErrInvalid, len(p.EgressAllow), egressaddr.MaxAllow)
 	}
-	var prev netip.Addr
+	var prev netip.Prefix
 	for i, e := range p.EgressAllow {
-		a, err := egressaddr.Parse(e)
-		if err != nil || a.String() != e {
+		a, err := egressaddr.ParseEntry(e)
+		if err != nil || egressaddr.EntryString(a) != e {
 			return fmt.Errorf("%w: egress allow %q", ErrInvalid, e)
 		}
-		if i > 0 && prev.Compare(a) >= 0 {
+		if err := egressaddr.AllowedPrefix(a); err != nil {
+			return fmt.Errorf("%w: egress allow %v", ErrInvalid, err)
+		}
+		if i > 0 && egressaddr.ComparePrefix(prev, a) >= 0 {
 			return fmt.Errorf("%w: egress allow %q out of order", ErrInvalid, e)
 		}
 		prev = a

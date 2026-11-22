@@ -76,6 +76,9 @@ func TestValidate(t *testing.T) {
 		{V: 1},
 		{V: 1, AppID: "x", EgressAllow: []string{"10.0.5.20", "fd00:5::20"}, DefaultSize: "small",
 			Sizes: map[string]SizeOverride{"shop-a.example.com": {"xlarge", t0}}},
+		// Prefixes in their stored form and decision 6's order: address,
+		// then prefix length, so a prefix sorts before its own first address.
+		{V: 1, EgressAllow: []string{"10.0.5.20", "10.0.64.0/20", "10.0.64.0", "fd00:5::/64", "fd00:5::20"}},
 	} {
 		if err := p.Validate(); err != nil {
 			t.Errorf("Validate(%+v) = %v", p, err)
@@ -99,6 +102,17 @@ func TestValidate(t *testing.T) {
 		"duplicate allows":        {V: 1, EgressAllow: []string{"10.0.5.20", "10.0.5.20"}},
 		"allow with a port":       {V: 1, EgressAllow: []string{"10.0.5.20:80"}},
 		"allow not in canon form": {V: 1, EgressAllow: []string{"::ffff:10.0.5.20"}},
+		"single stored as /32":    {V: 1, EgressAllow: []string{"10.0.5.20/32"}},
+		"single stored as /128":   {V: 1, EgressAllow: []string{"fd00:5::20/128"}},
+		"prefix with host bits":   {V: 1, EgressAllow: []string{"10.0.64.5/20"}},
+		"prefix not canonical":    {V: 1, EgressAllow: []string{"fd00:5:0::/64"}},
+		"prefix with space":       {V: 1, EgressAllow: []string{" 10.0.64.0/20"}},
+		"prefix after its first":  {V: 1, EgressAllow: []string{"10.0.64.0", "10.0.64.0/20"}},
+		"duplicate prefixes":      {V: 1, EgressAllow: []string{"10.0.64.0/20", "10.0.64.0/20"}},
+		"prefix too wide":         {V: 1, EgressAllow: []string{"10.0.0.0/8"}},
+		"prefix public":           {V: 1, EgressAllow: []string{"8.8.8.0/24"}},
+		"prefix holds metadata":   {V: 1, EgressAllow: []string{"fd00:ec2::/48"}},
+		"single public":           {V: 1, EgressAllow: []string{"8.8.8.8"}},
 	} {
 		if err := p.Validate(); !errors.Is(err, ErrInvalid) {
 			t.Errorf("%s: Validate = %v, want ErrInvalid", name, err)

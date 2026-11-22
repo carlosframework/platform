@@ -197,7 +197,7 @@ func egressTargetNetns(t *testing.T) map[string]string {
 // the test's end, tears it down once, last-made first.
 func egressTargetNetnsClosable(t *testing.T) (map[string]string, func()) {
 	t.Helper()
-	return egressTargetNetnsAt(t, egressNetnsTask13)
+	return egressTargetNetnsAt(t, egressNetnsTask13, egressNetnsTask13Addrs)
 }
 
 // egressNetnsNames names a target fixture's namespace and veth pair, so
@@ -210,9 +210,24 @@ type egressNetnsNames struct {
 // egressNetnsTask13 is Task 13's fixture (carlos-egr, carlos-egr1/1n).
 var egressNetnsTask13 = egressNetnsNames{ns: egressNetns, hostLink: egressHostLink, nsLink: egressNsLink}
 
+// egressNetnsAddrs lays out a target fixture's addresses: the box end's
+// IPv4 and IPv6 address (each a host address; box6 "" for none) and the
+// targets inside the namespace, each IPv4 or IPv6.
+type egressNetnsAddrs struct {
+	box4, box6 string
+	targets    []string
+}
+
+// egressNetnsTask13Addrs is the layout Task 13's and Task 14's witnesses
+// use: 10.0.5.1 and fd00:5::1 on the box end, egressTargets inside.
+var egressNetnsTask13Addrs = egressNetnsAddrs{box4: "10.0.5.1", box6: "fd00:5::1", targets: egressTargets}
+
 // egressTargetNetnsAt is egressTargetNetnsClosable with the fixture's
-// names given.
-func egressTargetNetnsAt(t *testing.T, n egressNetnsNames) (map[string]string, func()) {
+// names and addresses given: the box end holds lay.box4 (and lay.box6), with a
+// host route to each target through the veth from the box address of its
+// family; the namespace end holds the targets, with host routes back to
+// the box addresses.
+func egressTargetNetnsAt(t *testing.T, n egressNetnsNames, lay egressNetnsAddrs) (map[string]string, func()) {
 	t.Helper()
 	var steps []func()
 	var once sync.Once
@@ -268,24 +283,41 @@ func egressTargetNetnsAt(t *testing.T, n egressNetnsNames) (map[string]string, f
 			}
 		}
 	})
-	egressIP(t, "addr", "add", "10.0.5.1/32", "dev", n.hostLink)
-	egressIP(t, "-6", "addr", "add", "fd00:5::1/128", "dev", n.hostLink, "nodad")
+	for _, target := range lay.targets {
+		if netip.MustParseAddr(target).Is6() && lay.box6 == "" {
+			t.Fatalf("target %s is IPv6, but the fixture's box end has no IPv6 address", target)
+		}
+	}
+	egressIP(t, "addr", "add", lay.box4+"/32", "dev", n.hostLink)
+	if lay.box6 != "" {
+		egressIP(t, "-6", "addr", "add", lay.box6+"/128", "dev", n.hostLink, "nodad")
+	}
 	egressIP(t, "link", "set", n.hostLink, "up")
-	egressIP(t, "route", "add", "10.0.5.20/32", "dev", n.hostLink, "src", "10.0.5.1")
-	egressIP(t, "route", "add", "10.0.5.21/32", "dev", n.hostLink, "src", "10.0.5.1")
-	egressIP(t, "-6", "route", "add", "fd00:5::20/128", "dev", n.hostLink, "src", "fd00:5::1")
+	for _, target := range lay.targets {
+		if netip.MustParseAddr(target).Is6() {
+			egressIP(t, "-6", "route", "add", target+"/128", "dev", n.hostLink, "src", lay.box6)
+		} else {
+			egressIP(t, "route", "add", target+"/32", "dev", n.hostLink, "src", lay.box4)
+		}
+	}
 
 	in := func(args ...string) { t.Helper(); egressIP(t, append([]string{"-n", n.ns}, args...)...) }
 	in("link", "set", "lo", "up")
-	in("addr", "add", "10.0.5.20/32", "dev", n.nsLink)
-	in("addr", "add", "10.0.5.21/32", "dev", n.nsLink)
-	in("-6", "addr", "add", "fd00:5::20/128", "dev", n.nsLink, "nodad")
+	for _, target := range lay.targets {
+		if netip.MustParseAddr(target).Is6() {
+			in("-6", "addr", "add", target+"/128", "dev", n.nsLink, "nodad")
+		} else {
+			in("addr", "add", target+"/32", "dev", n.nsLink)
+		}
+	}
 	in("link", "set", n.nsLink, "up")
-	in("route", "add", "10.0.5.1/32", "dev", n.nsLink)
-	in("-6", "route", "add", "fd00:5::1/128", "dev", n.nsLink)
+	in("route", "add", lay.box4+"/32", "dev", n.nsLink)
+	if lay.box6 != "" {
+		in("-6", "route", "add", lay.box6+"/128", "dev", n.nsLink)
+	}
 
 	addrs := map[string]string{}
-	for _, a := range egressTargets {
+	for _, a := range lay.targets {
 		ln, err := egressListenIn(nsPath, net.JoinHostPort(a, "0"))
 		if err != nil {
 			t.Fatalf("listen on %s in %s: %v", a, n.ns, err)
@@ -321,7 +353,7 @@ func egressTargetNetnsAt(t *testing.T, n egressNetnsNames) (map[string]string, f
 	if err != nil {
 		t.Fatal("LocalAddresses:", err)
 	}
-	for _, a := range egressTargets {
+	for _, a := range lay.targets {
 		addr := netip.MustParseAddr(a)
 		for _, p := range local {
 			if p.Contains(addr) {
@@ -807,7 +839,7 @@ func newEgressPreClaimBoxWith(t *testing.T, o egressBoxOptions) *egressBox {
 	if o.netns == (egressNetnsNames{}) {
 		b.targets = egressTargetNetns(t)
 	} else {
-		b.targets, _ = egressTargetNetnsAt(t, o.netns)
+		b.targets, _ = egressTargetNetnsAt(t, o.netns, egressNetnsTask13Addrs)
 	}
 
 	// The build: the test binary, as the platform binary the templates

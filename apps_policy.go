@@ -33,11 +33,14 @@ import (
 
 // Copy (approved by delegation, Luna pass 2026-10-26; deck copy-instance-policy-plan1.md).
 const (
-	appsSetFlagEgress    = `private addresses every instance of the app may reach, comma-separated, never a port. pass the whole list; "" clears it. system operators only`
+	appsSetFlagEgress    = `private addresses or ranges every instance of the app may reach, comma-separated, never a port. a range is no wider than /16 (IPv4) or /48 (IPv6). pass the whole list; "" clears it. system operators only`
 	appsSetFlagSize      = "the size the app's instances run at: small, standard, large or xlarge. default uses the build's size. system operators only"
 	instancesSetFlagSize = "this instance's size: small, standard, large or xlarge. default follows the app's size. system operators only"
 	appsSetPolicyUsage   = `Only system operators may pass --egress-allow or --size. A change reaches
-the app's boxes within seconds on a box following the deployment's change index, or within about 33 minutes on another box.`
+the app's boxes within seconds on a box following the deployment's change index, or within about 33 minutes on another box.
+--egress-allow takes at most 8 entries. A range must start at its first address, so
+10.0.64.5/20 is refused; write 10.0.64.0/20. Ranges need v0.43.0 or later on
+every box, and a box refuses a range that holds one of its own addresses.`
 	appsSetBadEgress        = "apps set: --egress-allow: %v"
 	appsSetBadSize          = "apps set: --size is small, standard, large, xlarge or default, not %q"
 	instancesSetBadSize     = "instances set: --size is small, standard, large, xlarge or default, not %q"
@@ -45,7 +48,7 @@ the app's boxes within seconds on a box following the deployment's change index,
 	appsPolicyChanged       = "the policy changed while this ran. run it again"
 	appsSetEgressDone       = "egress allow for %s set to %s"
 	appsSetEgressCleared    = "egress allow for %s cleared"
-	appsSetEgressNotChecked = "not checked against these boxes, which publish no address list: %s"
+	appsSetEgressNotChecked = "not checked against these boxes, which publish no address list (fleet boxes never do): %s. each one still refuses an entry that covers its own address"
 	appsSetSizeDone         = "default size for %s set to %s. instances with their own size are unchanged"
 	appsSetSizeCleared      = "default size for %s set to the build's size. instances with their own size are unchanged"
 	instancesSetSizeDone    = "%s size set to %s"

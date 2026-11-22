@@ -279,3 +279,5 @@ plan14-root-reads-group-revoke-readback-1255.tsv	47ebd73418bcbe1bdf9cf34a2b94e33
 plan14-root-reads-precert-dns01-1293.tsv	b2f039a12bb284c9a36b391339e25e3f77ec94a3d4e38389ec9ef75261d7873f
 plan14-root-reads-fleet-client-address-1348.tsv	9fb6041c2fe2f33edf7cc2a0fb6dc05092015414b89cab3610ebcfc04c21d5b0
 plan14-root-reads-flake-hostexec-renewal.tsv	9fb6041c2fe2f33edf7cc2a0fb6dc05092015414b89cab3610ebcfc04c21d5b0
+plan14-root-reads-egress-allow-cidr.tsv	9fb6041c2fe2f33edf7cc2a0fb6dc05092015414b89cab3610ebcfc04c21d5b0
+plan14-root-reads-egress-allow-cidr-console.tsv	9fb6041c2fe2f33edf7cc2a0fb6dc05092015414b89cab3610ebcfc04c21d5b0

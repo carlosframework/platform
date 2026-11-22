@@ -200,7 +200,7 @@ func TestEgressRefusesEachBadEntryWithItsReason(t *testing.T) {
 	wantCalls(t, ctl.sets(), setCall(egressHost, "10.0.5.20/32", "10.0.5.21/32"))
 	// egressaddr's errors already name the address (C4): carried as-is.
 	want := []string{
-		"127.0.0.1 is a loopback address",
+		"127.0.0.1 is loopback",
 		"8.8.8.8 is a public address and is already reachable. no allow is needed",
 		`"10.0.5.20:5432" has a port. an allow opens an address, never a port`,
 	}
@@ -220,12 +220,116 @@ func TestEgressDropsTheBoxsOwnAddress(t *testing.T) {
 	}
 	rep := mustAssert(t, e, egressHost)
 	wantCalls(t, ctl.sets(), setCall(egressHost, "10.0.5.21/32"))
-	if want := []string{"10.0.5.20: an address of this box (10.0.5.20/32)"}; !reflect.DeepEqual(rep.Refused, want) {
+	if want := []string{"10.0.5.20: this box has an address in 10.0.5.20/32"}; !reflect.DeepEqual(rep.Refused, want) {
 		t.Fatalf("Refused = %q, want %q", rep.Refused, want)
 	}
 	if want := []string{"10.0.5.21"}; !reflect.DeepEqual(rep.Allowed, want) {
 		t.Fatalf("Allowed = %q, want %q", rep.Allowed, want)
 	}
+}
+
+// desired takes a prefix exactly (#1357 decision 7): written as its own
+// prefix, never widened and never masked, refused when it overlaps any of
+// the box's own addresses, a single address as before.
+func TestEgressDesiredTakesPrefixesExactly(t *testing.T) {
+	local := []netip.Prefix{
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("10.0.5.20/32"),
+		netip.MustParsePrefix("10.0.80.7/32"),
+		netip.MustParsePrefix("10.1.0.0/24"),
+		netip.MustParsePrefix("fd00:6::9/128"),
+	}
+	pfx := func(ss ...string) []netip.Prefix {
+		var out []netip.Prefix
+		for _, s := range ss {
+			out = append(out, netip.MustParsePrefix(s))
+		}
+		return out
+	}
+	var nine []string
+	for i := 1; i <= 9; i++ {
+		nine = append(nine, fmt.Sprintf("10.%d.0.0/16", 100+i))
+	}
+	for _, c := range []struct {
+		name    string
+		allow   []string
+		want    []netip.Prefix
+		refused []string
+		tooMany bool
+	}{
+		{name: "a prefix is written as is", allow: []string{"10.0.64.0/20", "10.0.5.21"},
+			want: pfx("10.0.5.21/32", "10.0.64.0/20")},
+		{name: "a prefix and its own first address are two entries", allow: []string{"10.0.64.0", "10.0.64.0/20", "fd00:5::/64"},
+			want: pfx("10.0.64.0/20", "10.0.64.0/32", "fd00:5::/64")},
+		{name: "duplicates collapse by prefix", allow: []string{"10.0.64.0/20", " 10.0.64.0/20", "10.0.5.21", "10.0.5.21/32"},
+			want: pfx("10.0.5.21/32", "10.0.64.0/20")},
+		{name: "a prefix holding a local /32 is refused", allow: []string{"10.0.80.0/20", "10.0.64.0/20"},
+			want:    pfx("10.0.64.0/20"),
+			refused: []string{"10.0.80.0/20: overlaps an address or range of this box (10.0.80.7/32)"}},
+		{name: "a prefix overlapping a local range is refused", allow: []string{"10.1.0.0/16", "fd00:6::/64"},
+			refused: []string{
+				"10.1.0.0/16: overlaps an address or range of this box (10.1.0.0/24)",
+				"fd00:6::/64: overlaps an address or range of this box (fd00:6::9/128)",
+			}},
+		{name: "a single local address keeps its text", allow: []string{"10.0.5.20", "10.1.0.9"},
+			refused: []string{
+				"10.0.5.20: this box has an address in 10.0.5.20/32",
+				"10.1.0.9: this box has an address in 10.1.0.0/24",
+			}},
+		{name: "a host-bits entry is refused, never masked", allow: []string{"10.0.64.5/20"},
+			refused: []string{`"10.0.64.5/20" has host bits set. write it as 10.0.64.0/20`}},
+		{name: "a wide prefix is refused", allow: []string{"10.0.0.0/8"},
+			refused: []string{"10.0.0.0/8 is wider than /16. allow at most a /16"}},
+		{name: "nine prefixes close every one", allow: nine, tooMany: true},
+		{name: "eight prefixes are written", allow: nine[:8],
+			want: pfx("10.101.0.0/16", "10.102.0.0/16", "10.103.0.0/16", "10.104.0.0/16",
+				"10.105.0.0/16", "10.106.0.0/16", "10.107.0.0/16", "10.108.0.0/16")},
+	} {
+		e := newEgressAsserter(newEgressCtl(), nil)
+		e.LocalAddrs = func() ([]netip.Prefix, error) { return local, nil }
+		want, refused, tooMany := e.desired(egressHost, c.allow)
+		if !slices.Equal(want, c.want) {
+			t.Errorf("%s: want = %v, want %v", c.name, want, c.want)
+		}
+		if !slices.Equal(refused, c.refused) {
+			t.Errorf("%s: refused = %q, want %q", c.name, refused, c.refused)
+		}
+		if (tooMany != "") != c.tooMany {
+			t.Errorf("%s: tooMany = %q, want set %v", c.name, tooMany, c.tooMany)
+		}
+	}
+}
+
+// Assert writes a prefix through systemctl as is, and systemd's read-back
+// of it counts as in force: nothing is written again and nothing fails.
+func TestEgressWritesAPrefixAndReadsItBack(t *testing.T) {
+	ctl := newEgressCtl()
+	e := newEgressAsserter(ctl, staticSource(EgressPolicy{Allow: []string{"10.0.64.0/20", "10.0.5.20", "fd00:5::/64"}}, nil))
+	rep := mustAssert(t, e, egressHost)
+	wantCalls(t, ctl.takeCalls(),
+		showCall(egressHost),
+		setCall(egressHost, "10.0.5.20/32", "10.0.64.0/20", "fd00:5::/64"),
+		showCall(egressHost))
+	if want := (EgressReport{Allowed: []string{"10.0.5.20", "10.0.64.0/20", "fd00:5::/64"}}); !reflect.DeepEqual(rep, want) {
+		t.Fatalf("report = %+v, want %+v", rep, want)
+	}
+
+	// systemd's own form of the same allow, in its order: in force.
+	ctl = newEgressCtl()
+	ctl.setHeld(SliceName(egressHost), "10.0.64.0/20 fd00:5::/64 10.0.5.20/32")
+	e = newEgressAsserter(ctl, staticSource(EgressPolicy{Allow: []string{"10.0.5.20", "10.0.64.0/20", "fd00:5::/64"}}, nil))
+	rep = mustAssert(t, e, egressHost)
+	wantCalls(t, ctl.takeCalls(), showCall(egressHost))
+	if rep.State != "" || !reflect.DeepEqual(rep.Allowed, []string{"10.0.5.20", "10.0.64.0/20", "fd00:5::/64"}) {
+		t.Fatalf("report = %+v, want in force with nothing written", rep)
+	}
+
+	// A held prefix that differs from the wanted one is not in force.
+	ctl = newEgressCtl()
+	ctl.setHeld(SliceName(egressHost), "10.0.0.0/16")
+	e = newEgressAsserter(ctl, staticSource(EgressPolicy{Allow: []string{"10.0.64.0/20"}}, nil))
+	mustAssert(t, e, egressHost)
+	wantCalls(t, ctl.sets(), setCall(egressHost, "10.0.64.0/20"))
 }
 
 func TestEgressClosesWhenTheBoxsAddressesCannotBeRead(t *testing.T) {

@@ -630,33 +630,36 @@ func (e *EgressAsserter) Reports() map[string]EgressReport {
 	return out
 }
 
-// desired validates a policy's entries in order: egressaddr.Parse, then
-// egressaddr.Allowed, then not one of the box's own addresses. It returns
-// the full-length prefixes to write, sorted, and a refusal per entry
-// refused. More than egressaddr.MaxAllow accepted closes them all, and
-// tooMany says so. When the box's addresses cannot be read, no entry is
-// accepted: an allow that might name the box itself is never written.
+// desired validates a policy's entries in order: egressaddr.ParseEntry,
+// then egressaddr.AllowedPrefix, then overlapping none of the box's own
+// addresses (#1357: an entry may be a prefix, and IPAddressAllow beats
+// IPAddressDeny, so a prefix holding one cannot be carved out). It returns
+// each entry's own prefix to write, never widened or masked, sorted, and a
+// refusal per entry refused. More than egressaddr.MaxAllow accepted closes
+// them all, and tooMany says so. When the box's addresses cannot be read,
+// no entry is accepted: an allow that might name the box itself is never
+// written.
 func (e *EgressAsserter) desired(host string, allow []string) (want []netip.Prefix, refused []string, tooMany string) {
 	local, lerr := e.localAddrs()
 	if lerr != nil {
 		e.logf("egress: %s: this box's addresses: %v; every entry is closed", host, lerr)
 	}
-	seen := map[netip.Addr]bool{}
+	seen := map[netip.Prefix]bool{}
 	for _, s := range allow {
 		s = strings.TrimSpace(s)
 		if s == "" {
 			continue
 		}
-		a, err := egressaddr.Parse(s)
-		if err == nil && seen[a] {
+		p, err := egressaddr.ParseEntry(s)
+		if err == nil && seen[p] {
 			continue
 		}
 		if err == nil {
-			seen[a] = true
-			err = egressaddr.Allowed(a)
+			seen[p] = true
+			err = egressaddr.AllowedPrefix(p)
 		}
 		if err != nil {
-			// egressaddr's errors already name the address.
+			// egressaddr's errors already name the entry.
 			refused = append(refused, err.Error())
 			continue
 		}
@@ -664,11 +667,15 @@ func (e *EgressAsserter) desired(host string, allow []string) (want []netip.Pref
 			refused = append(refused, s+": this box's addresses could not be read")
 			continue
 		}
-		if lp, ok := isLocal(a, local); ok {
-			refused = append(refused, fmt.Sprintf("%s: an address of this box (%s)", s, lp))
+		if lp, ok := overlapsLocal(p, local); ok {
+			if p.IsSingleIP() {
+				refused = append(refused, fmt.Sprintf("%s: this box has an address in %s", s, lp))
+			} else {
+				refused = append(refused, fmt.Sprintf("%s: overlaps an address or range of this box (%s)", s, lp))
+			}
 			continue
 		}
-		want = append(want, netip.PrefixFrom(a, a.BitLen()))
+		want = append(want, p)
 	}
 	if len(want) > egressaddr.MaxAllow {
 		return nil, refused, fmt.Sprintf("the policy has more than %d addresses (%d); every one is closed", egressaddr.MaxAllow, len(want))
@@ -784,12 +791,9 @@ func prefixesText(ps []netip.Prefix) string {
 	return strings.Join(s, " ")
 }
 
-func comparePrefix(a, b netip.Prefix) int {
-	if c := a.Addr().Compare(b.Addr()); c != 0 {
-		return c
-	}
-	return a.Bits() - b.Bits()
-}
+// comparePrefix is the stored order (egressaddr.ComparePrefix), so root
+// writes and reports an allow in the order the policy holds it.
+func comparePrefix(a, b netip.Prefix) int { return egressaddr.ComparePrefix(a, b) }
 
 func (e *EgressAsserter) readSource(ctx context.Context, host string) (EgressPolicy, error) {
 	if e.Source == nil {

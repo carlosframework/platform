@@ -322,3 +322,14 @@ func TestFleetForwardFloorAllows(t *testing.T) {
 		}
 	}
 }
+
+func TestEgressPrefixFloorIsPinned(t *testing.T) {
+	if EgressPrefixFloor != (SemVer{Major: 0, Minor: 43, Patch: 0}) {
+		t.Fatalf("EgressPrefixFloor = %+v, want v0.43.0 (the first release whose boxes accept egress prefixes)", EgressPrefixFloor)
+	}
+	for v, below := range map[string]bool{"v0.42.1": true, "v0.43.0": false, "v0.43.2": false} {
+		if got := BelowFloor(v, EgressPrefixFloor); got != below {
+			t.Errorf("BelowFloor(%q, EgressPrefixFloor) = %v, want %v", v, got, below)
+		}
+	}
+}

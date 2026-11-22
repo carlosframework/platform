@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"database/sql"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -215,6 +216,16 @@ func TestReconcileVerifiesBeforeConverging(t *testing.T) {
 	other.App = "other"
 	stale := good()
 	stale.SignedAt = fx.now.Add(-apppolicy.Lifetime - time.Minute)
+	// A record the release key did sign, holding an entry this box's
+	// Validate refuses: the old-box path (#1357), where a box whose
+	// Validate predates prefixes reads "10.0.64.0/20" the way this one
+	// reads a host-bits or too-wide prefix. The whole allow closes, the
+	// good single beside it included, and nothing wider is ever written.
+	badEntry := func(entry string) []byte {
+		p := good()
+		p.EgressAllow = []string{"10.0.5.20", entry}
+		return signUnchecked(t, fx.priv, p)
+	}
 
 	for _, c := range []struct {
 		name  string
@@ -225,6 +236,9 @@ func TestReconcileVerifiesBeforeConverging(t *testing.T) {
 		{"another key", sign(otherPriv, grant), "policy unverifiable"},
 		{"another app's record", sign(fx.priv, other), "policy unverifiable"},
 		{"expired", sign(fx.priv, stale), "policy expired"},
+		{"a host-bits prefix", badEntry("10.0.64.5/20"), "policy unverifiable"},
+		{"a too-wide prefix", badEntry("10.0.0.0/8"), "policy unverifiable"},
+		{"a single stored as /32", badEntry("10.0.5.21/32"), "policy unverifiable"},
 	} {
 		converge()
 		fx.putRaw(c.body)
@@ -235,6 +249,13 @@ func TestReconcileVerifiesBeforeConverging(t *testing.T) {
 		}
 		fx.wantState(c.state)
 	}
+
+	// signUnchecked's control: the same signing over a policy this box
+	// accepts converges, so the refusals above are the entry's.
+	fx.putRaw(badEntry("10.0.64.0/20"))
+	fx.run()
+	wantCols(t, fx.row(policyHost), "10.0.5.20 10.0.64.0/20", "large", fx.now.Add(apppolicy.Lifetime).Unix())
+	fx.wantState("")
 
 	// No release key on the box: a valid record cannot be verified.
 	converge()
@@ -609,4 +630,13 @@ func mintOrder(t *testing.T, reg *registry.Registry) []string {
 		t.Fatal(err)
 	}
 	return hosts
+}
+
+// signUnchecked signs p the way apppolicy.Sign does, without Sign's
+// Validate: a record the release key signed whose shape a box refuses.
+func signUnchecked(t *testing.T, priv ed25519.PrivateKey, p apppolicy.Policy) []byte {
+	t.Helper()
+	payload := base64.StdEncoding.EncodeToString(mustJSON(t, p))
+	return mustJSON(t, map[string]string{"payload": payload,
+		"sig": base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte("carlos app-policy v1\n"+payload)))})
 }

@@ -246,6 +246,18 @@ var RootfsLifecycleFloor = SemVer{Major: 0, Minor: 29, Patch: 0}
 // TestTeamEnvironmentFloorIsPinned pins it.
 var TeamEnvironmentFloor = SemVer{Major: 0, Minor: 30, Patch: 0}
 
+// EgressPrefixFloor is the first platform release whose boxes accept an
+// egress allow entry that is a prefix (#1357). An older box reads such a
+// policy as unverifiable and clears the app's whole allow and size override
+// on that box (fail closed, but a regression of the app's other entries).
+// So the console adds a prefix entry only while every fresh box of the
+// deployment runs at or above it (console/egressfleet.go); single
+// addresses, and revokes, are never gated. The latest tag at the time of
+// writing is v0.42.1, so this names the next minor: if the release ships
+// under another number, this moves with it (a floor set too high only
+// refuses prefixes for longer). TestEgressPrefixFloorIsPinned pins it.
+var EgressPrefixFloor = SemVer{Major: 0, Minor: 43, Patch: 0}
+
 // RegionalDomainsFloor is the first platform release that reads a regional
 // custom-domain claim (#447). A box below it skips the claim entirely: a
 // regional claim is stamped schema 2, and every older reader refuses a

@@ -99,7 +99,8 @@ func TestAppsSetPolicyRefusesClientSide(t *testing.T) {
 		want string
 	}{
 		{[]string{"--egress-allow", "10.0.5.20:5432"}, "has a port"},
-		{[]string{"--egress-allow", "10.0.5.0/24"}, "is a range"},
+		{[]string{"--egress-allow", "10.0.64.5/20"}, "has host bits set. write it as 10.0.64.0/20"},
+		{[]string{"--egress-allow", "10.0.0.0/8"}, "is wider than /16"},
 		{[]string{"--egress-allow", "8.8.8.8"}, "already reachable"},
 		{[]string{"--egress-allow", "10.0.5.20,8.8.8.8"}, "already reachable"},
 	}
@@ -287,12 +288,12 @@ func TestAppsShowPrintsThePolicy(t *testing.T) {
 // egress_conflicts, marks nothing.
 func TestAppsShowMarksConflicts(t *testing.T) {
 	out := captureStdout(t)
-	c := &policyConsole{getBody: `{"policy":{"v":1,"egress_allow":["10.0.5.20","fd00:5::20"]},` +
-		`"etag":"e1","not_checked":[],"egress_conflicts":["fd00:5::20","10.0.5.30"]}`}
+	c := &policyConsole{getBody: `{"policy":{"v":1,"egress_allow":["10.0.5.20","10.0.64.0/20","fd00:5::20"]},` +
+		`"etag":"e1","not_checked":[],"egress_conflicts":["fd00:5::20","10.0.5.30","10.0.64.0/20"]}`}
 	if err := appsShowRun(context.Background(), c.session(t), apiAcct{Seg: "bab"}, "shop"); err != nil {
 		t.Fatal(err)
 	}
-	if want := "egress allow   10.0.5.20, !fd00:5::20\ndefault size   the build's size\n"; out.String() != want {
+	if want := "egress allow   10.0.5.20, !10.0.64.0/20, !fd00:5::20\ndefault size   the build's size\n"; out.String() != want {
 		t.Fatalf("stdout = %q, want %q", out.String(), want)
 	}
 
@@ -323,7 +324,7 @@ func TestAppsSetPrintsNotChecked(t *testing.T) {
 	if out.String() != want {
 		t.Fatalf("stdout = %q, want %q", out.String(), want)
 	}
-	if want := "not checked against these boxes, which publish no address list: box-c\n"; !strings.HasSuffix(out.String(), want) {
+	if want := "not checked against these boxes, which publish no address list (fleet boxes never do): box-c. each one still refuses an entry that covers its own address\n"; !strings.HasSuffix(out.String(), want) {
 		t.Fatalf("stdout = %q, want it to end %q", out.String(), want)
 	}
 

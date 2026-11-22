@@ -1,0 +1,5 @@
+# Census overlay egress-allow-cidr, written by census-propose (#369). census-ruling-egress-allow-cidr, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-egress-allow-cidr.md.
+# 0 body, 0 sites, 3 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	internal/apppolicy	3162130ffcbc2153e5c075bb08f7c29384b4bd365569aa1cab69014d9eb4747a
+@coverage	internal/egressaddr	489cfb43f5fc489a0e824081ad5f34cffc2d46b69c76ef7ce85f393541d6d209
+@coverage	internal/instancectl	14cc1cfb38c3e337cc44691bbe2484d137abade42cff654166f5f4d655a5f092

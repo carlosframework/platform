@@ -126,6 +126,17 @@ func isLocal(a netip.Addr, local []netip.Prefix) (netip.Prefix, bool) {
 	return netip.Prefix{}, false
 }
 
+// overlapsLocal names the local prefix p overlaps, if any: for a
+// full-length p, the one holding its address, as isLocal.
+func overlapsLocal(p netip.Prefix, local []netip.Prefix) (netip.Prefix, bool) {
+	for _, l := range local {
+		if l.Overlaps(p) {
+			return l, true
+		}
+	}
+	return netip.Prefix{}, false
+}
+
 // LocalAddresses is everything that routes to this box, read from
 // procfs as the resolver allow reads it: the egress asserter's
 // LocalAddrs, and the agent's list of the box's addresses.

@@ -136,11 +136,13 @@ func grantServer(t *testing.T) (*Server, *edgesCountingStore) {
 	return &Server{cfg: Config{Releases: cs}, policyLog: func(string, ...any) {}}, cs
 }
 
-func addrs(t *testing.T, ss ...string) []netip.Addr {
+// addrs is single addresses as the full-length prefixes grantAdded gives.
+func addrs(t *testing.T, ss ...string) []netip.Prefix {
 	t.Helper()
-	out := make([]netip.Addr, 0, len(ss))
+	out := make([]netip.Prefix, 0, len(ss))
 	for _, s := range ss {
-		out = append(out, netip.MustParseAddr(s))
+		a := netip.MustParseAddr(s)
+		out = append(out, netip.PrefixFrom(a, a.BitLen()))
 	}
 	return out
 }
@@ -974,4 +976,208 @@ func TestEgressReportKeepsAConflictItCannotRead(t *testing.T) {
 	fx.cs.failGetOf(edgesfile.Key("betty"))
 	fx.mustPut(t, "shop", `{"egress_allow":["10.0.5.21"]}`, policyIfMatch(first.ETag))
 	pass("the allow narrowed while betty is unreadable", map[string]string{})
+}
+
+func prefixes(t *testing.T, ss ...string) []netip.Prefix {
+	t.Helper()
+	out := make([]netip.Prefix, 0, len(ss))
+	for _, s := range ss {
+		if !strings.Contains(s, "/") {
+			a := netip.MustParseAddr(s)
+			out = append(out, netip.PrefixFrom(a, a.BitLen()))
+			continue
+		}
+		out = append(out, netip.MustParsePrefix(s))
+	}
+	return out
+}
+
+// setBoxRelease writes a fresh heartbeat for label naming release rel ("" for
+// a heartbeat that names none).
+func setBoxRelease(t *testing.T, s release.Store, label, rel string, at time.Time) {
+	t.Helper()
+	if err := status.WriteBox(context.Background(), s, status.Box{Label: label, GeneratedAt: at, Metrics: &status.BoxMetrics{Release: rel}}); err != nil {
+		t.Fatalf("snapshot %s: %v", label, err)
+	}
+}
+
+// A range that holds a published box address is refused (409), naming the
+// box and the address; a range that holds none goes through. Decision 8.
+func TestEgressGrantRefusesARangeHoldingAFleetAddress(t *testing.T) {
+	t.Parallel()
+	s, cs := grantServer(t)
+	now := time.Now()
+	putEdgesAddrs(t, cs, "annie", []string{"10.0.64.7", "fd00:5::/64"})
+	setBoxRelease(t, cs, "annie", "v0.43.0", now)
+	for _, c := range []struct {
+		add  string
+		want string
+	}{
+		{"10.0.64.0/20", "10.0.64.0/20 overlaps 10.0.64.7, an address or range held by box annie. an egress allow cannot open a box of this fleet"},
+		{"fd00:5::/48", "fd00:5::/48 overlaps fd00:5::/64, an address or range held by box annie. an egress allow cannot open a box of this fleet"},
+	} {
+		nc, ref := s.egressGrantCheck(context.Background(), prefixes(t, c.add))
+		if ref == nil || ref.Status != http.StatusConflict || ref.Msg != c.want {
+			t.Errorf("grant %s = %v %+v, want 409 %q", c.add, nc, ref, c.want)
+		}
+	}
+	nc, ref := s.egressGrantCheck(context.Background(), prefixes(t, "10.0.80.0/20", "fd00:6::/48"))
+	if ref != nil || nc == nil || len(nc) != 0 {
+		t.Fatalf("ranges no box address is in = %#v %+v, want [] and no refusal", nc, ref)
+	}
+}
+
+// Through the door: a range is added only while every fresh box runs
+// EgressPrefixFloor or later (decision 9). A single address is never held
+// up by the floor, nor is a revoke of a range.
+func TestPolicyDoorRangeNeedsTheFloorOnEveryBox(t *testing.T) {
+	t.Parallel()
+	fx := newPolicyFx(t, "code-policy-range-floor")
+	now := time.Now()
+	putEdgesAddrs(t, fx.rel, "annie", []string{"10.0.1.5"})
+	setBoxRelease(t, fx.rel, "annie", "v0.43.0", now)
+	putEdgesAddrs(t, fx.rel, "betty", []string{"10.0.1.6"})
+	setBoxRelease(t, fx.rel, "betty", "v0.42.1", now)
+	putEdgesAddrs(t, fx.rel, "olive", []string{"10.0.1.7"})
+	setBoxRelease(t, fx.rel, "olive", "v0.30.0", now.Add(-24*time.Hour)) // stale: not counted
+
+	st, _, out := fx.put(t, "shop", `{"egress_allow":["10.0.64.0/20"]}`, policyCreate)
+	if want := "box betty reports v0.42.1. allowing a range needs v0.43.0 or later on every box. single addresses are unaffected"; st != http.StatusConflict || errorOf(t, out) != want {
+		t.Fatalf("a range with betty on v0.42.1 = %d %s, want 409 %q", st, out, want)
+	}
+	fx.noObject(t, "shop")
+
+	single := fx.mustPut(t, "shop", `{"egress_allow":["10.0.64.5"]}`, policyCreate)
+
+	setBoxRelease(t, fx.rel, "betty", "v0.43.0", now)
+	ranged := fx.mustPut(t, "shop", `{"egress_allow":["10.0.64.0/20","10.0.64.5"]}`, policyIfMatch(single.ETag))
+	if want := []string{"10.0.64.0/20", "10.0.64.5"}; !slices.Equal(ranged.Policy.EgressAllow, want) {
+		t.Fatalf("allow = %v, want %v", ranged.Policy.EgressAllow, want)
+	}
+
+	setBoxRelease(t, fx.rel, "betty", "", now) // names no release: below
+	if st, _, out := fx.put(t, "shop", `{"egress_allow":["10.0.64.0/20","fd00:5::/64"]}`, policyIfMatch(ranged.ETag)); st != http.StatusConflict ||
+		errorOf(t, out) != "box betty reports no release. allowing a range needs v0.43.0 or later on every box. single addresses are unaffected" {
+		t.Fatalf("a second range with betty naming no release = %d %s, want 409", st, out)
+	}
+	fx.mustPut(t, "shop", `{"egress_allow":["10.0.64.0/20"]}`, policyIfMatch(ranged.ETag))
+}
+
+// A heartbeat read that fails refuses a range with 503: the floor is not
+// passed on what the console could not see.
+func TestEgressGrantRangeFloorUnreadable(t *testing.T) {
+	t.Parallel()
+	s, cs := grantServer(t)
+	putEdgesAddrs(t, cs, "annie", []string{"10.0.1.5"})
+	setBoxRelease(t, cs, "annie", "v0.43.0", time.Now())
+	cs.fail(true)
+	_, ref := s.egressGrantCheck(context.Background(), prefixes(t, "10.0.64.0/20"))
+	if want := "the fleet's list of boxes could not be read. try again in a minute"; ref == nil ||
+		ref.Status != http.StatusServiceUnavailable || ref.Msg != want {
+		t.Fatalf("a range with heartbeats unreadable = %+v, want 503 %q", ref, want)
+	}
+}
+
+// grantAdded works on prefixes: an entry already allowed is not added, and
+// a range and an address inside it are separate entries.
+func TestGrantAddedPrefixes(t *testing.T) {
+	t.Parallel()
+	got, err := grantAdded([]string{"10.0.64.0/20", "10.0.5.20"}, []string{"10.0.64.0/20", "10.0.64.5", "fd00:5::/64"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := prefixes(t, "10.0.64.5", "fd00:5::/64"); !slices.Equal(got, want) {
+		t.Fatalf("added = %v, want %v", got, want)
+	}
+}
+
+// The report checks a range by containment: a box that later takes an
+// address inside an allowed range is found, alerted on, and named by GET
+// (which `apps show` marks with "!").
+func TestEgressReportFlagsARangeHoldingABoxAddress(t *testing.T) {
+	t.Parallel()
+	fx := newReportFx(t, "code-egress-report-range")
+	setBoxRelease(t, fx.cs, "annie", "v0.43.0", time.Now())
+	putEdgesAddrs(t, fx.cs, "annie", []string{"10.0.1.5"})
+	fx.mustPut(t, "shop", `{"egress_allow":["10.0.64.0/20","10.0.5.21"]}`, policyCreate)
+	if !fx.tick(t) {
+		t.Fatal("the first tick with a live allow ran no pass")
+	}
+	if got := fx.srv.egressConflicts(); len(got) != 0 {
+		t.Fatalf("conflicts before a box takes an address = %v", got)
+	}
+	putEdgesAddrs(t, fx.cs, "betty", []string{"10.0.64.9"})
+	if n := fx.ticks(t, reportBackstopTo); n != 1 {
+		t.Fatalf("the backstop ran %d passes, want 1", n)
+	}
+	if got := fx.srv.egressConflicts(); !maps.Equal(got, map[string]string{"10.0.64.0/20": "betty"}) {
+		t.Fatalf("conflicts = %v, want 10.0.64.0/20 on betty", got)
+	}
+	want := "Egress allow 10.0.64.0/20 now holds a fleet box's address.\n" +
+		"App shop in account id " + fx.sqid + " may reach 10.0.64.0/20, and box betty now holds an address in that range. " +
+		"The allow is still in force. Set the whole list again without that range by running carlos apps set shop --egress-allow, or move the address off the box."
+	if got := fx.sent(); len(got) != 1 || got[0] != want {
+		t.Fatalf("pages = %q, want one: %q", got, want)
+	}
+	if g := fx.get(t, "shop"); !slices.Equal(g.EgressConflicts, []string{"10.0.64.0/20"}) {
+		t.Fatalf("GET egress_conflicts = %v, want [10.0.64.0/20]", g.EgressConflicts)
+	}
+}
+
+// carlos status --layout marks a range the report found, in the form the box
+// reports it (the entry's stored form).
+func TestEgressViewMarksARange(t *testing.T) {
+	t.Parallel()
+	e := egressView(status.HostEgress{Allowed: []string{"10.0.5.20", "10.0.64.0/20"}}, true, map[string]string{"10.0.64.0/20": "betty"})
+	if !slices.Equal(e.Conflicts, []string{"10.0.64.0/20"}) {
+		t.Fatalf("conflicts = %v, want [10.0.64.0/20]", e.Conflicts)
+	}
+}
+
+// The floor reads every fleet's heartbeats as well as the platform's: an
+// old box under fleets/<name>/ refuses a range, a detached one does not
+// count, and a fleet heartbeat that cannot be read refuses with 503.
+func TestEgressGrantRangeFloorCountsFleetBoxes(t *testing.T) {
+	t.Parallel()
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	putEdgesAddrs(t, fx.rel, "annie", []string{"10.0.1.5"})
+	setBoxRelease(t, fx.rel, "annie", "v0.43.0", now)
+	reg := openTestReg(t, fx)
+	t.Cleanup(func() { reg.Close() })
+	if _, err := reg.CreateFleet(registry.Fleet{Name: "fx", Account: fx.sqid, Bucket: "fx-data"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, label := range []string{"bx-1", "bx-2"} {
+		if err := reg.AddFleetBox(registry.FleetBox{Fleet: "fx", Label: label, TokenHash: strings.Repeat("a", 64)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fleet := release.NewPrefixStore(fx.rel, "fleets/fx/")
+	setBoxRelease(t, fleet, "bx-1", "v0.43.0", now)
+	setBoxRelease(t, fleet, "bx-2", "v0.42.1", now)
+	ctx := context.Background()
+
+	_, ref := fx.srv.egressGrantCheck(ctx, prefixes(t, "10.0.64.0/20"))
+	if want := "box bx-2 reports v0.42.1. allowing a range needs v0.43.0 or later on every box. single addresses are unaffected"; ref == nil ||
+		ref.Status != http.StatusConflict || ref.Msg != want {
+		t.Fatalf("a range with fleet box bx-2 on v0.42.1 = %+v, want 409 %q", ref, want)
+	}
+
+	if err := reg.SetFleetBoxStatus("fx", "bx-2", "detached"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ref := fx.srv.egressGrantCheck(ctx, prefixes(t, "10.0.64.0/20")); ref != nil {
+		t.Fatalf("a range with old bx-2 detached = %+v, want no refusal", ref)
+	}
+
+	putFixtureObject(t, fleet, "status/boxes/bx-3.json", []byte(`{"label":"bx-3",`))
+	_, ref = fx.srv.egressGrantCheck(ctx, prefixes(t, "10.0.64.0/20"))
+	if want := "the fleet's list of boxes could not be read. try again in a minute"; ref == nil ||
+		ref.Status != http.StatusServiceUnavailable || ref.Msg != want {
+		t.Fatalf("a range with a fleet heartbeat unreadable = %+v, want 503 %q", ref, want)
+	}
+	if _, ref := fx.srv.egressGrantCheck(ctx, prefixes(t, "10.0.64.5")); ref != nil {
+		t.Fatalf("a single address with a fleet heartbeat unreadable = %+v, want no refusal", ref)
+	}
 }
