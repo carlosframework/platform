@@ -423,7 +423,15 @@ func (c *Controller) step(ctx context.Context) error {
 	for _, h := range hints {
 		o, known, e := c.cfg.Identities.Resolve(ctx, "", h.IID)
 		code := "identity_unbound"
-		if e == nil && known {
+		once := false
+		if e == nil && known && (!o.Known || o.PlacementNull) {
+			// The identity is bound but this box never observed the member's
+			// edges record (it was gone before the observation was saved).
+			// Only an observation can change that, so page once, not hourly.
+			// The member is not declared gone here; see ops ha-departures forget.
+			code, once = "evidence_no_observation", true
+			e = errDepartureScope
+		} else if e == nil && known {
 			e = c.enqueue(ctx, o, "")
 			code = "evidence"
 		}
@@ -442,9 +450,24 @@ func (c *Controller) step(ctx context.Context) error {
 			}
 			continue
 		}
-		page, e := c.cfg.Registry.RetryPendingTermination(ctx, h, c.now(), code)
-		if e != nil {
-			return e
+		onceCode := ""
+		var page bool
+		if once {
+			// Only an older registry server's refusal (ErrHAJournal) falls back
+			// to the hourly retry; any other failure must not overwrite a
+			// delivered marker, so it fails the pass.
+			page, e = c.cfg.Registry.RetryPendingTerminationOnce(ctx, h, c.now(), code)
+			switch {
+			case e == nil:
+				onceCode = code
+			case !errors.Is(e, registry.ErrHAJournal):
+				return e
+			}
+		}
+		if onceCode == "" {
+			if page, e = c.cfg.Registry.RetryPendingTermination(ctx, h, c.now(), code); e != nil {
+				return e
+			}
 		}
 		if page {
 			count, e := c.cfg.Registry.PendingTerminationCount(ctx)
@@ -459,6 +482,10 @@ func (c *Controller) step(ctx context.Context) error {
 			if c.cfg.PageIdentity != nil {
 				if e = c.cfg.PageIdentity(ctx, h, code); e != nil {
 					c.logf("ha_departure_page code=failed iid=%s error=%v", h.IID, e)
+				} else if onceCode != "" {
+					if e = c.cfg.Registry.MarkPendingTerminationPaged(ctx, h, onceCode); e != nil {
+						return e
+					}
 				}
 			}
 		}

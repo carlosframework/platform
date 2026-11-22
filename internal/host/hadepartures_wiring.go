@@ -120,9 +120,7 @@ func armHADepartures(ctx context.Context, a departureArm) (*Controller, hadepart
 			return false, err
 		}
 		return release.TrashRetired(ctx, store, provisionTickConfig(a.Getenv).ReleasePub, account, app)
-	}, Invalidate: a.Service.InvalidateDutyHolder, PageIdentity: func(ctx context.Context, h registry.HAPendingTermination, code string) error {
-		return PageOperator(ctx, alerting.LevelWarning, "ha_departure_pending", fmt.Sprintf("code=%s account=%s region=%s iid=%s", code, h.Account, h.Region, h.IID))
-	}, Page: func(ctx context.Context, d registry.HADeparture, hosts []provision.DepartureHost) error {
+	}, Invalidate: a.Service.InvalidateDutyHolder, PageIdentity: pageDeparturePending, Page: func(ctx context.Context, d registry.HADeparture, hosts []provision.DepartureHost) error {
 		messages := []string{fmt.Sprintf("Duties from box %s have not been recovered. The scan will retry automatically. Check the box's wake state before removing its records.", d.Box.Ref)}
 		for _, h := range hosts {
 			if h.Kind != "sidecar" || h.HA {
@@ -244,4 +242,10 @@ func departureInventorySnapshot(inventory *provision.DepartureInventory) provisi
 		}
 	}
 	return s
+}
+
+// pageDeparturePending is the controller's PageIdentity. The page-once path
+// records delivery, so "no sink" must not read as sent (alerting.PageDelivered).
+func pageDeparturePending(ctx context.Context, h registry.HAPendingTermination, code string) error {
+	return alerting.PageDelivered(ctx, alerting.LevelWarning, "ha_departure_pending", fmt.Sprintf("code=%s account=%s region=%s iid=%s", code, h.Account, h.Region, h.IID))
 }

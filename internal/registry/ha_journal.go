@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/hadeparture"
@@ -114,6 +115,37 @@ func (r *Registry) RetryPendingTermination(ctx context.Context, h HAPendingTermi
 	out, err := r.haJournal(ctx, haJournalRequest{Op: "retry_hint", Hint: h, At: at, Code: code})
 	return out.Found, err
 }
+
+// RetryPendingTerminationOnce is RetryPendingTermination for a state that
+// paging again cannot change (a bound identity this box never observed). It
+// claims a page under the global hourly bound unless MarkPendingTerminationPaged
+// already recorded a delivered page for this hint and code. A claimed page
+// that fails or is interrupted before the mark is claimed again later.
+// It is its own op: an older registry server refuses it rather than running
+// the ordinary retry, and the caller falls back to that retry.
+func (r *Registry) RetryPendingTerminationOnce(ctx context.Context, h HAPendingTermination, at time.Time, code string) (bool, error) {
+	out, err := r.haJournal(ctx, haJournalRequest{Op: "retry_hint_once", Hint: h, At: at, Code: code})
+	return out.Found, err
+}
+
+// MarkPendingTerminationPaged records that the page RetryPendingTerminationOnce
+// claimed for code was delivered.
+func (r *Registry) MarkPendingTerminationPaged(ctx context.Context, h HAPendingTermination, code string) error {
+	_, err := r.haJournal(ctx, haJournalRequest{Op: "hint_paged", Hint: h, Code: code})
+	return err
+}
+
+// pagedHintCode is the last_error of a hint whose page-once code was
+// delivered. Ordinary codes never contain a space.
+//
+// Invariant: once a hint's last_error carries the " paged" suffix, no write
+// replaces it; only removing the hint clears it. hintLastError is the one
+// expression every last_error write goes through.
+func pagedHintCode(code string) string { return code + " paged" }
+
+const hintLastError = `last_error=CASE WHEN last_error LIKE '% paged' THEN last_error ELSE ? END`
+
+func hintPaged(lastError string) bool { return strings.HasSuffix(lastError, " paged") }
 
 func (r *Registry) ClaimHAIdentityPage(ctx context.Context, at time.Time) (bool, error) {
 	out, err := r.haJournal(ctx, haJournalRequest{Op: "identity_page", At: at})
@@ -301,10 +333,54 @@ func (r *Registry) haJournal(ctx context.Context, q haJournalRequest) (out haJou
 			}
 			out.Found = n == 1
 		}
-		if _, e = tx.ExecContext(ctx, `UPDATE ha_pending_terminations SET next_attempt=?,last_error=? WHERE account=? AND region=? AND iid=?`, journalTime(q.At.Add(30*time.Second)), q.Code, h.Account, h.Region, h.IID); e != nil {
+		if _, e = tx.ExecContext(ctx, `UPDATE ha_pending_terminations SET next_attempt=?,`+hintLastError+` WHERE account=? AND region=? AND iid=?`, journalTime(q.At.Add(30*time.Second)), q.Code, h.Account, h.Region, h.IID); e != nil {
 			return out, e
 		}
 		err = tx.Commit()
+	case "retry_hint_once":
+		h := q.Hint
+		if q.Code == "" || strings.Contains(q.Code, " ") {
+			return out, ErrHAJournal
+		}
+		tx, e := r.beginClaimTransaction(ctx, true)
+		if e != nil {
+			return out, e
+		}
+		defer tx.Rollback()
+		var last string
+		if e = tx.QueryRowContext(ctx, `SELECT last_error FROM ha_pending_terminations WHERE account=? AND region=? AND iid=?`, h.Account, h.Region, h.IID).Scan(&last); e != nil {
+			if errors.Is(e, sql.ErrNoRows) {
+				return out, nil
+			}
+			return out, e
+		}
+		if !hintPaged(last) {
+			res, e := tx.ExecContext(ctx, `INSERT INTO ha_identity_pages(id,last_page) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET last_page=excluded.last_page WHERE last_page<=?`, journalTime(q.At), journalTime(q.At.Add(-time.Hour)))
+			if e != nil {
+				return out, e
+			}
+			n, e := res.RowsAffected()
+			if e != nil {
+				return out, e
+			}
+			out.Found = n == 1
+			last = q.Code
+		}
+		if out.Found {
+			_, e = tx.ExecContext(ctx, `UPDATE ha_pending_terminations SET next_attempt=?,last_page=?,`+hintLastError+` WHERE account=? AND region=? AND iid=?`, journalTime(q.At.Add(30*time.Second)), journalTime(q.At), last, h.Account, h.Region, h.IID)
+		} else {
+			_, e = tx.ExecContext(ctx, `UPDATE ha_pending_terminations SET next_attempt=?,`+hintLastError+` WHERE account=? AND region=? AND iid=?`, journalTime(q.At.Add(30*time.Second)), last, h.Account, h.Region, h.IID)
+		}
+		if e != nil {
+			return out, e
+		}
+		err = tx.Commit()
+	case "hint_paged":
+		h := q.Hint
+		if q.Code == "" || strings.Contains(q.Code, " ") {
+			return out, ErrHAJournal
+		}
+		_, err = r.sql.ExecContext(ctx, `UPDATE ha_pending_terminations SET `+hintLastError+` WHERE account=? AND region=? AND iid=? AND last_error=?`, pagedHintCode(q.Code), h.Account, h.Region, h.IID, q.Code)
 	case "reobserve":
 		tx, e := r.beginClaimTransaction(ctx, true)
 		if e != nil {

@@ -350,3 +350,120 @@ func TestDepartureIdentitySummaryClaim(t *testing.T) {
 		})
 	}
 }
+
+// The controller falls back to the hourly retry only on ErrHAJournal, the
+// error an older server gives for an op it does not know (and that
+// remoteErrors carries across the registry RPC).
+func TestPendingTerminationOnceRefusalIsErrHAJournal(t *testing.T) {
+	r, _ := adoptRegistry(t)
+	h := HAPendingTermination{Account: "111122223333", Region: "eu-west-1", IID: "i-1123456789abcdef0", ReceivedAt: time.Now()}
+	if _, err := r.haJournal(t.Context(), haJournalRequest{Op: "retry_hint_twice", Hint: h, At: time.Now(), Code: "x"}); !errors.Is(err, ErrHAJournal) {
+		t.Fatal("unknown op", err)
+	}
+}
+
+// Guard for the paged-marker invariant (hintLastError): after a page-once
+// code is delivered and marked, no sequence of journal writes on the hint
+// replaces the marker or claims that page again; only removal clears it.
+// Every sequence of up to two writes from the full op set runs (the property
+// is inductive: each op from each reachable marked state), each step
+// an hour apart so every hourly window is open.
+func TestPendingTerminationPagedMarkerSurvivesEveryOpSequence(t *testing.T) {
+	const once = "evidence_no_observation"
+	h := HAPendingTermination{Account: "111122223333", Region: "eu-west-1", IID: "i-1123456789abcdef0"}
+	type op struct {
+		name string
+		run  func(r *Registry, at time.Time) (paged bool, err error)
+	}
+	retry := func(code string) op {
+		return op{"retry:" + code, func(r *Registry, at time.Time) (bool, error) {
+			_, err := r.RetryPendingTermination(t.Context(), h, at, code)
+			return false, err
+		}}
+	}
+	ops := []op{
+		retry("evidence"), retry("identity_unbound"), retry(once),
+		{"once", func(r *Registry, at time.Time) (bool, error) {
+			return r.RetryPendingTerminationOnce(t.Context(), h, at, once)
+		}},
+		{"once:other", func(r *Registry, at time.Time) (bool, error) {
+			return r.RetryPendingTerminationOnce(t.Context(), h, at, "evidence_other")
+		}},
+		{"mark", func(r *Registry, _ time.Time) (bool, error) {
+			return false, r.MarkPendingTerminationPaged(t.Context(), h, once)
+		}},
+		{"mark:other", func(r *Registry, _ time.Time) (bool, error) {
+			return false, r.MarkPendingTerminationPaged(t.Context(), h, "evidence_other")
+		}},
+		{"park", func(r *Registry, at time.Time) (bool, error) {
+			p := h
+			p.ReceivedAt = at
+			return false, r.ParkTermination(t.Context(), p, "")
+		}},
+		{"remove:old", func(r *Registry, _ time.Time) (bool, error) {
+			p := h
+			p.ReceivedAt = time.Unix(1, 0)
+			return false, r.RemovePendingTermination(t.Context(), p)
+		}},
+	}
+	r, _ := adoptRegistry(t)
+	start := time.Now().Add(-24 * time.Hour)
+	var seq []int
+	var walk func(depth int)
+	sequences := 0
+	walk = func(depth int) {
+		if depth > 0 {
+			sequences++
+			if _, err := r.sql.Exec(`DELETE FROM ha_pending_terminations; DELETE FROM ha_identity_pages`); err != nil {
+				t.Fatal(err)
+			}
+			p := h
+			p.ReceivedAt = start
+			if err := r.ParkTermination(t.Context(), p, ""); err != nil {
+				t.Fatal(err)
+			}
+			if page, err := r.RetryPendingTerminationOnce(t.Context(), h, start, once); err != nil || !page {
+				t.Fatal("setup claim", page, err)
+			}
+			if err := r.MarkPendingTerminationPaged(t.Context(), h, once); err != nil {
+				t.Fatal(err)
+			}
+			at := start
+			var names []string
+			for _, i := range seq {
+				at = at.Add(time.Hour + time.Minute)
+				names = append(names, ops[i].name)
+				paged, err := ops[i].run(r, at)
+				if err != nil {
+					t.Fatalf("%v: %v", names, err)
+				}
+				if paged {
+					t.Fatalf("%v: delivered page claimed again", names)
+				}
+				hints, err := r.PendingTerminations(t.Context(), at.Add(24*time.Hour), 32)
+				if err != nil || len(hints) != 1 || hints[0].LastError != pagedHintCode(once) {
+					t.Fatalf("%v: marker lost: %+v %v", names, hints, err)
+				}
+			}
+		}
+		if depth == 2 {
+			return
+		}
+		for i := range ops {
+			seq = append(seq, i)
+			walk(depth + 1)
+			seq = seq[:len(seq)-1]
+		}
+	}
+	walk(0)
+	if sequences != 9+81 {
+		t.Fatalf("sequences=%d", sequences)
+	}
+	// Removal is the one way out.
+	if err := r.RemovePendingTermination(t.Context(), HAPendingTermination{Account: h.Account, Region: h.Region, IID: h.IID, ReceivedAt: time.Now().Add(48 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if hints, err := r.PendingTerminations(t.Context(), time.Now().Add(72*time.Hour), 32); err != nil || len(hints) != 0 {
+		t.Fatal(hints, err)
+	}
+}

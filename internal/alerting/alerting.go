@@ -187,6 +187,23 @@ func Arm(s *Sinks) {
 	noSinkLogged.Store(false)
 }
 
+// ErrNoSink is PageDelivered's answer when no sink is armed: nothing was
+// delivered, so a caller that records delivery must try again later.
+var ErrNoSink = errors.New("alerting: no sink configured, page not delivered")
+
+// PageDelivered is Page for callers that record a page as delivered: with no
+// armed sink it returns ErrNoSink instead of nil.
+func PageDelivered(ctx context.Context, level, subject, body string) error {
+	armedMu.RLock()
+	s := armed
+	armedMu.RUnlock()
+	if !s.HasWebhook() && !s.HasSNS() {
+		_ = s.Page(ctx, level, subject, body)
+		return ErrNoSink
+	}
+	return s.Page(ctx, level, subject, body)
+}
+
 // Page pages an operator on the armed sinks (Sinks.Page).
 func Page(ctx context.Context, level, subject, body string) error {
 	armedMu.RLock()

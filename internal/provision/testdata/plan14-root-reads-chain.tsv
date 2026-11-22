@@ -281,3 +281,4 @@ plan14-root-reads-fleet-client-address-1348.tsv	9fb6041c2fe2f33edf7cc2a0fb6dc050
 plan14-root-reads-flake-hostexec-renewal.tsv	9fb6041c2fe2f33edf7cc2a0fb6dc05092015414b89cab3610ebcfc04c21d5b0
 plan14-root-reads-egress-allow-cidr.tsv	9fb6041c2fe2f33edf7cc2a0fb6dc05092015414b89cab3610ebcfc04c21d5b0
 plan14-root-reads-egress-allow-cidr-console.tsv	9fb6041c2fe2f33edf7cc2a0fb6dc05092015414b89cab3610ebcfc04c21d5b0
+plan14-root-reads-ha-departure-evidence.tsv	924ffc4037d32d7b46af1e373bad1476fc7305833fc6c06d50d5c8c3ab5ac177

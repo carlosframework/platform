@@ -2214,7 +2214,7 @@ func-lines	internal/objstore	TestDeliveredContractMinio	-	325
 func-lines	internal/provision	Reconcile	-	811
 func-lines	internal/provision	rootReadArchivedChain	-	400
 func-lines	internal/registry	(*Registry).dispatchRemote	-	357
-func-lines	internal/registry	(*Registry).haJournal	-	358
+func-lines	internal/registry	(*Registry).haJournal	-	402	# raised: ha-departure-evidence adds the retry_hint_once and hint_paged ops (page once, keep the delivered marker); splitting the switch would create new root-read census units after the reviewer approved these; split with the next change to this function
 func-lines	internal/release	PassFilter	-	399
 func-lines	internal/release	adoptHost	-	494
 func-lines	internal/team	TestFixture	-	421
