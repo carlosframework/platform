@@ -1019,7 +1019,7 @@ func (e *Engine) mutation(ctx context.Context) error {
 		if _, err := e.box(ctx, iid, "revoke", BoxArgs{}); err != nil {
 			return err
 		}
-		if s, err = e.status(ctx, iid); err != nil {
+		if s, err = e.revokeReadBack(ctx, iid); err != nil {
 			return err
 		}
 		p, _ = s["permit"].(map[string]any)
@@ -1475,7 +1475,7 @@ func (e *Engine) finishReturn(ctx context.Context, ready *readiness) error {
 		if _, err := e.box(ctx, iid, "revoke", BoxArgs{}); err != nil {
 			return err
 		}
-		s, err := e.status(ctx, iid)
+		s, err := e.revokeReadBack(ctx, iid)
 		if err != nil {
 			return err
 		}
@@ -1519,6 +1519,22 @@ func (e *Engine) finishReturn(ctx context.Context, ready *readiness) error {
 	}
 	e.say("done", Text("done"))
 	return nil
+}
+
+// revokeReadBack is the status read that proves a revoke (V21, #1255). A
+// read that is Uncertain (a session cut at its bound, a plugin that did
+// not run) is asked once more: status writes nothing on the box, the
+// first session's error stays journaled (with its terminate, when it was
+// cut at its bound with a known session), and the revoke already
+// answered. Any other failure, and a second Uncertain, stops the
+// verb with the transaction open, as before; resume reads it again.
+func (e *Engine) revokeReadBack(ctx context.Context, iid string) (map[string]any, error) {
+	s, err := e.status(ctx, iid)
+	var u Uncertain
+	if err == nil || !errors.As(err, &u) || ctx.Err() != nil {
+		return s, err
+	}
+	return e.status(ctx, iid)
 }
 
 // abandon is the script's Operator.abandon. Prepare sessions may stage an

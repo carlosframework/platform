@@ -2311,3 +2311,130 @@ func TestRollMutationVerifiesConsumedAction(t *testing.T) {
 		t.Fatal("consumed action not verified")
 	}
 }
+
+// #1255 (V21): the status read that proves a revoke is asked once more
+// when it is Uncertain. One cut read: the roll finishes. Two: the verb
+// stops with the transaction open, as before, and a resume closes it.
+func TestRollRevokeReadBackIsAskedOnceMore(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		cuts int
+	}{{"one cut read finishes", 1}, {"two cut reads stop", 2}} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t, 2)
+			h.f.sessions = func(iid, verb string) []string {
+				if verb == "status" {
+					return []string{"status-session"}
+				}
+				return nil
+			}
+			revoked, cut, afterRevoke := false, 0, 0
+			h.f.wrap = func(op string, args map[string]any, r any, err error) (any, error) {
+				if op != "session" || err != nil {
+					return r, err
+				}
+				switch args["verb"] {
+				case "revoke":
+					revoked = true
+				case "status":
+					if revoked {
+						afterRevoke++
+						if cut < c.cuts {
+							cut++
+							return nil, Uncertain{Key: "remote", Timeout: true}
+						}
+					}
+				}
+				return r, err
+			}
+			err := h.runRoll()
+			tx := h.onlyTx()
+			j := h.txJournal(tx)
+			errs := 0
+			for _, row := range j.Rows() {
+				if row["kind"] == "error" && row["op"] == "session" {
+					errs++
+				}
+			}
+			if errs != c.cuts {
+				t.Fatalf("%d session error rows, want %d", errs, c.cuts)
+			}
+			if n := countOf(h.f.ops(), "terminate_session"); n != c.cuts {
+				t.Fatalf("%d terminate_session calls, want %d: %v", n, c.cuts, h.f.ops())
+			}
+			if c.cuts == 1 {
+				if err != nil {
+					t.Fatalf("roll = %v", err)
+				}
+				if afterRevoke != 2 {
+					t.Fatalf("%d status reads after the revoke, want 2", afterRevoke)
+				}
+				if done, ok := j.Last("done", nil); !ok || done["outcome"] != "returned" {
+					t.Fatalf("done row %v", done)
+				}
+				if h.activeTx() != "" {
+					t.Fatal("the transaction is still open")
+				}
+				mustRetain(t, h)
+				return
+			}
+			if !isUncertain(err) {
+				t.Fatalf("roll = %v, want Uncertain", err)
+			}
+			if afterRevoke != 2 {
+				t.Fatalf("%d status reads after the revoke, want 2 (no third)", afterRevoke)
+			}
+			if _, ok := j.Last("done", nil); ok {
+				t.Fatal("the transaction closed on two cut reads")
+			}
+			if h.activeTx() != tx {
+				t.Fatal("the transaction is not left open")
+			}
+			revokes := countOf(h.f.writes, "revoke")
+			if err := h.resume(); err != nil {
+				t.Fatalf("resume = %v", err)
+			}
+			if countOf(h.f.writes, "revoke") != revokes {
+				t.Fatal("the resume revoked again")
+			}
+			if h.activeTx() != "" {
+				t.Fatal("the resume left the transaction open")
+			}
+			mustRetain(t, h)
+		})
+	}
+}
+
+// #1255 (V21): rollback's revoke of a remaining apply permit is proven by
+// the same read, asked once more when it is cut.
+func TestRollRollbackRevokeReadBackIsAskedOnceMore(t *testing.T) {
+	h := newHarness(t, 2)
+	h.pauseAfterApply()
+	h.f.fault = ""
+	revoked, cut := false, false
+	h.f.wrap = func(op string, args map[string]any, r any, err error) (any, error) {
+		if op != "session" || err != nil {
+			return r, err
+		}
+		switch args["verb"] {
+		case "revoke":
+			revoked = true
+		case "status":
+			if revoked && !cut {
+				cut = true
+				return nil, Uncertain{Key: "remote", Timeout: true}
+			}
+		}
+		return r, err
+	}
+	if err := h.rollbackMember(); err != nil {
+		t.Fatalf("rollback: %v\n%s", err, h.out.String())
+	}
+	if !cut {
+		t.Fatal("no read after the revoke was cut")
+	}
+	if got := h.f.writes[5:9]; !reflect.DeepEqual(got, []string{"revoke", "permit", "rollback", "exit"}) {
+		t.Fatalf("writes %v", h.f.writes)
+	}
+	mustRetain(t, h)
+}

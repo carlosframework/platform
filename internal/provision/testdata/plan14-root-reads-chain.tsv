@@ -275,3 +275,4 @@ plan14-root-reads-media-spike-values.tsv	194e88ad9cd7413c93b1181c0ac1e962107039a
 plan14-root-reads-path-routes-across-boxes.tsv	f959a3626e83650aaad1880eecc3feddebdbd78474937f4c619df658eb46a1d6
 plan14-root-reads-headers-security-allowlist.tsv	f959a3626e83650aaad1880eecc3feddebdbd78474937f4c619df658eb46a1d6
 plan14-root-reads-stateless-scale-1-memory-env.tsv	47ebd73418bcbe1bdf9cf34a2b94e3393a1279aea58f9ee0aca3f0cfe42b9132
+plan14-root-reads-group-revoke-readback-1255.tsv	47ebd73418bcbe1bdf9cf34a2b94e3393a1279aea58f9ee0aca3f0cfe42b9132
