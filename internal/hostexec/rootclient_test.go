@@ -5,6 +5,7 @@ package hostexec
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -136,5 +137,71 @@ func TestPlan14ExecutionClientLostTransitionResponseSettles(t *testing.T) {
 	r, err := b.read(q.Host)
 	if err != nil || r.Status != "settled" || r.Request.Session != q.Session || remote.calls != 2 {
 		t.Fatalf("transition recovery: %+v %v writes=%d", r, err, remote.calls)
+	}
+}
+
+// #1371: a view whose answer arrives after the lease expired leaves the
+// request uncertain. Close must still settle, with the token the view was
+// sent with, rather than replay the view: the broker refuses and denies a
+// view past the cutoff, and the settle would never go out. Deterministic:
+// the view's answer is held on a barrier while the clock passes the TTL.
+// Begin and renew stay replayed (TestPlan14ExecutionClientLostBeginResponseSettles).
+func TestPlan14ExecutionClientSettlesAfterAViewAnsweredPastExpiry(t *testing.T) {
+	b, _, _, clock, q, peer := brokerFixture(t)
+	var hold atomic.Bool
+	answered, release := make(chan struct{}), make(chan struct{})
+	var cleanup atomic.Int32
+	var ops []string
+	var opsMu sync.Mutex
+	c, err := OpenRootClient(t.Context(), RootClientConfig{
+		Binding: Binding{Host: q.Host, Incarnation: q.Incarnation, Op: q.Op, Box: "box", Enrollment: "en", BootID: peer.KernelBootID}, Clock: clock,
+		Observe: func(context.Context) (ExecutionRequest, error) { return q, nil },
+		Call: func(ctx context.Context, q ExecutionRequest) (ExecutionResponse, error) {
+			opsMu.Lock()
+			ops = append(ops, q.Operation)
+			opsMu.Unlock()
+			out, err := b.Execute(ctx, peer, q)
+			if q.Operation == "executionView" && hold.CompareAndSwap(true, false) {
+				close(answered)
+				<-release
+			}
+			return out, err
+		},
+		CloseAdmission: func() {}, Cleanup: func(context.Context) error { cleanup.Add(1); return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close(context.Background()) })
+	hold.Store(true)
+	refreshed := make(chan error, 1)
+	go func() { refreshed <- c.Refresh(t.Context()) }()
+	<-answered
+	clock.advance(TTL)
+	close(release)
+	if err := <-refreshed; !errors.Is(err, ErrLost) {
+		t.Fatalf("a view answered past expiry = %v, want ErrLost", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := c.Close(ctx); err != nil {
+		t.Fatalf("Close = %v; ops %v", err, ops)
+	}
+	if cleanup.Load() != 1 {
+		t.Fatalf("cleanup=%d", cleanup.Load())
+	}
+	opsMu.Lock()
+	defer opsMu.Unlock()
+	views := 0
+	for _, op := range ops {
+		if op == "executionView" {
+			views++
+		}
+	}
+	if views != 1 || ops[len(ops)-1] != "executionSettle" {
+		t.Fatalf("ops %v; want one view (no replay) and a settle last", ops)
+	}
+	if r, err := b.read(q.Host); err != nil || r.Status != "settled" {
+		t.Fatalf("broker record %+v %v; want settled", r, err)
 	}
 }

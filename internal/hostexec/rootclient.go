@@ -272,6 +272,15 @@ func (c *RootClient) close(ctx context.Context) error {
 	c.mu.Lock()
 	q, token, uncertain := c.request, c.state.ControllerID, c.uncertain
 	c.mu.Unlock()
+	// The replay learns the token an uncertain begin or renew may have
+	// changed. A view never changes it (the broker answers a view with the
+	// record's token, and q.Token is the ControllerID it was sent with), so
+	// an uncertain view settles with that token: replaying it after the
+	// lease expired is refused and denied, and the settle would never go
+	// out (#1371).
+	if uncertain && q.Operation == "executionView" && q.Token != "" && q.Token == token {
+		uncertain = false
+	}
 	if uncertain {
 		if !q.Valid() {
 			return ErrLost

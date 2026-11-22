@@ -1,0 +1,3 @@
+# Census overlay flake-hostexec-renewal, written by census-propose (#369). census-ruling-flake-hostexec-renewal, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-flake-hostexec-renewal.md.
+# 0 body, 0 sites, 1 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	internal/hostexec	d8a88303a3559e931c1669cdc792c8bb527798cb9914eb7539d922b5ec03e73a
