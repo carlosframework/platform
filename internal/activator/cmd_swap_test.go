@@ -221,7 +221,11 @@ func TestARetiredRunKeepsItsBuildPinnedUntilItSettles(t *testing.T) {
 	if res.Outcome != SwapDone {
 		t.Fatalf("Swap = %+v", res)
 	}
-	waitFor(t, "the interrupt's failed settle", func() bool { n, _ := cb.unit.stopped(); return n >= 1 })
+	// The count rises as the settle begins; Stop below must not join it.
+	waitFor(t, "the interrupt's failed settle", func() bool {
+		n, _ := cb.unit.stopped()
+		return n >= 1 && h.(*cmdRun).h.settlingDone()
+	})
 	pinned := func() bool { return slices.Contains(readPinPaths(t, path, f.host), f.incumbent.StagedPath) }
 	if err := f.a.persistGenerations(); err != nil {
 		t.Fatal(err)

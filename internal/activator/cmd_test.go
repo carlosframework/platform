@@ -397,11 +397,16 @@ func TestAnUnprovenRunStopKeepsReplicationAndTheLease(t *testing.T) {
 			}
 			a.Bounce(rt.Host)
 			waitFor(t, "the first settle", func() bool { n, _ := cb.unit.stopped(); return n >= 1 })
-			// Every sweep retries, and every retry fails: nothing is given up.
+			// Sweeps retry, and every retry fails: nothing is given up. A
+			// sweep while the last attempt is still settling, or before its
+			// stop is pending, skips it, so each wait sweeps as it polls.
 			for i := 0; i < 3; i++ {
 				before, _ := cb.unit.stopped()
-				a.sweepOnce()
-				waitFor(t, "a retried settle", func() bool { n, _ := cb.unit.stopped(); return n > before })
+				waitFor(t, "a retried settle", func() bool {
+					a.sweepOnce()
+					n, _ := cb.unit.stopped()
+					return n > before
+				})
 				if a.entryCount() != 1 {
 					t.Fatal("the entry went while its run was not proven stopped")
 				}

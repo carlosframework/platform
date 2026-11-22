@@ -1951,6 +1951,10 @@ func TestUnprovenReleaseOnAnAwakeIncumbentIsRetried(t *testing.T) {
 	r.clk.advance(actStopTimeout)
 	r.a.sweepOnce()
 	waitFor(t, "the sweep's retry", func() bool { return len(r.rel.unit.stopTimes()) == n+1 })
+	// The count rises when StopAndSettle begins; the attempt ends (no
+	// settle in flight, lastTry stamped) only after it returns. A sweep
+	// before then is skipped, so the next one waits for the end.
+	waitFor(t, "the sweep's retry to end", op.hold.settlingDone)
 	if !pinned(t, r.a, r.rt.Host, "v2") {
 		t.Fatal("the pin went with the unit unproven")
 	}
@@ -2155,6 +2159,9 @@ func TestShutdownDrainsReleaseOps(t *testing.T) {
 		r.clk.advance(actStopTimeout)
 		done := shutdownIn(r.a, 10*time.Second)
 		waitFor(t, "Shutdown's pass to retry the settle", func() bool { return len(r.rel.unit.stopTimes()) > tries })
+		// The retry's lastTry is stamped when it ends; the clock advances
+		// only after that, or Shutdown's passes stay inside the interval.
+		waitFor(t, "Shutdown's retry to end", r.record().hold.settlingDone)
 		time.Sleep(300 * time.Millisecond)
 		if returned(done) {
 			t.Fatal("Shutdown returned with the record unproven inside its budget")
