@@ -30,9 +30,11 @@ import (
 // zone's own nameservers is the one answer no cache can hold back.
 //
 // The cached resolver is still used, only for names that exist whatever
-// the customer has done yet: the registrable domain's NS set (LookupNS),
-// nameserver host addresses and a CNAME target outside the zone (in
-// practice the deployment's own edge name) (LookupHost). For a new name
+// the customer has done yet: the NS set of the registrable domain's parent
+// zone (its public suffix or TLD), and of the registrable domain itself
+// when the parent gives no delegation (LookupNS), nameserver host
+// addresses and a CNAME target outside the zone (in practice the
+// deployment's own edge name) (LookupHost). For a new name
 // (Resolve) it is never asked about the name or any label between it and
 // the registrable domain; see resolve. A published name (ResolveUpgrade)
 // exists, so that look may ask it about those too.
@@ -359,10 +361,18 @@ func registrableDomain(name string) (string, bool) {
 // registrable domain, without the cached resolver ever hearing about the
 // name or any label between it and the registrable domain:
 //
-//  1. zone = registrableDomain(name). Its NS set comes from the cached
-//     LookupNS: the domain is registered, so the answer is positive and
-//     primes nothing. This is the ONLY cached NS (or any) query on the
-//     name's path.
+//  1. zone = registrableDomain(name). Its servers come from the PARENT
+//     zone's delegation, asked for now (delegation): the cached LookupNS
+//     finds the parent zone (the public suffix, or the closest name above
+//     it with an NS set), one of the parent's servers is verified to hold
+//     it and is asked, non-recursively, for the registrable domain's NS
+//     set, and its referral names the servers. When the parent gives no
+//     usable delegation, the registrable domain's NS set comes from the
+//     cached LookupNS instead, as it did before #1383. The suffix, the
+//     TLD and a registered domain all exist, so these answers are positive
+//     and prime nothing. They are the ONLY cached NS queries on the name's
+//     path, and none is for the name or a label below the registrable
+//     domain.
 //  2. Each of up to freshMaxServers public addresses of the zone's servers
 //     is verified to hold zone (verifyZone: an authoritative SOA owned by
 //     exactly zone) and then asked for name (ask).
@@ -393,6 +403,16 @@ func registrableDomain(name string) (string, bool) {
 // outside this function: section 4's cached look after a second fresh
 // failure in a row and for names past the per-pass budget.
 //
+// Why the parent is asked (#1383): a cached NS set outlives a move of the
+// domain's DNS hosting. The registry delegates to the new host at once,
+// while the box's resolvers go on naming the old host for the old NS set's
+// TTL (two days under .uk), and the old host goes on answering, with
+// authority, the records it had. Read from the cached NS set, a name that
+// points here on the new host is "elsewhere" until that TTL runs out, and
+// for a new name that verdict is final. The parent's delegation is the
+// authority on where the zone lives, and asking the parent's own servers
+// is the one way to read it that no cache can hold back.
+//
 // upgrade is ResolveUpgrade's walk for a published name: the same walk,
 // except that serverAddrs may ask the cache for any nameserver host.
 //
@@ -404,19 +424,34 @@ func registrableDomain(name string) (string, bool) {
 // and then fails the AAAA exchange, the second refers); the zone the walk
 // ends in costs at most 3 + 3 = 6. With 1 + freshMaxZones zones that is
 // 3*5 + 6 = 21 authoritative exchanges. A hint costs what a referral does.
-// Cached: one LookupNS; LookupHost for at most freshMaxNSHosts nameserver
-// hosts per zone, 16 in all (fewer once freshMaxServers IPv4 addresses are
-// found; none for a zone reached by a hint); and one LookupHost per reply
-// that ends in an out-of-zone CNAME target, which a failed lookup repeats
-// on the next server: one in each zone that hands on, two in the last, 5
-// in all. 22 cached calls. The two maxima need different replies from the
-// same servers, so no one lookup reaches both.
+// The parent step adds at most 2 for each of freshMaxServers parent
+// servers (SOA, then NS), 4, so 25 exchanges. Cached: one LookupNS per
+// level of the public suffix (S of them, until one has an NS set; 1 for
+// example.com, 1 or 2 for example.co.uk), one more for the registrable
+// domain when the parent step falls back, and LookupHost for at most
+// freshMaxNSHosts of the parent's nameserver hosts; then LookupHost for at
+// most freshMaxNSHosts nameserver hosts per zone (fewer once
+// freshMaxServers IPv4 addresses are found; none for a zone reached by a
+// hint), and twice that for the registrable domain when the parent's
+// delegation names no address we may dial and the cached NS set is used
+// after it, 20 in all; and one LookupHost per reply that ends in an
+// out-of-zone CNAME target, which a failed lookup repeats on the next
+// server: one in each zone that hands on, two in the last, 5 in all.
+// 30 + S cached calls. The maxima need different replies from the same
+// servers, so no one lookup reaches them all.
+//
+// Time: the parent step runs inside HALF of what is left of Timeout when
+// the walk starts (2 s of the default 4 s for a new name). That is enough
+// for one silent parent server at AttemptTimeout and a referral from the
+// next, and it leaves the other half to the fallback when both are silent.
+// Whatever the parent step does not use goes to the walk.
 //
 // ResolveUpgrade adds nearest's share before the walk: up to freshMaxZones
-// zones at 6 exchanges each, 18, so 39 exchanges; and one LookupNS per
+// zones at 6 exchanges each, 18, so 43 exchanges; and one LookupNS per
 // level of the name below the registrable domain (L of them, the name
 // included; only levels WITH an NS set are capped), plus for each of those
-// zones 4 nameserver hosts and 2 CNAME targets, 18, so 40 + L cached calls.
+// zones 4 nameserver hosts and 2 CNAME targets, 18, so 48 + S + L cached
+// calls.
 //
 // Verification is what makes a referral or an NS set safe to follow: a
 // server only answers once it has shown, with authority, an SOA owned by
@@ -428,16 +463,21 @@ func (r *FreshResolver) resolve(ctx context.Context, name string, upgrade bool) 
 	if !ok {
 		return nil, fmt.Errorf("%w: %s is a public suffix", errNoAuthority, name)
 	}
-	nss, err := r.LookupNS(ctx, zone)
-	if err != nil || len(nss) == 0 {
-		return nil, fmt.Errorf("%w: no NS set for %s", errNoAuthority, zone)
-	}
-	hosts := make([]string, len(nss))
-	for i, ns := range nss {
-		hosts[i] = ns.Host
-	}
 	registrable := zone
-	servers := r.serverAddrs(ctx, name, registrable, zone, hosts, nil, upgrade)
+	servers := r.delegation(ctx, name, registrable, upgrade)
+	if len(servers) == 0 {
+		// No delegation from the parent, or one that names no address we
+		// may dial: the cached NS set, as before #1383.
+		nss, err := r.LookupNS(ctx, zone)
+		if err != nil || len(nss) == 0 {
+			return nil, fmt.Errorf("%w: no NS set for %s", errNoAuthority, zone)
+		}
+		hosts := make([]string, len(nss))
+		for i, ns := range nss {
+			hosts[i] = ns.Host
+		}
+		servers = r.serverAddrs(ctx, name, registrable, zone, hosts, nil, upgrade)
+	}
 	for referrals := 0; ; referrals++ {
 		ips, ref, err := r.askZone(ctx, servers, name, zone)
 		if ref == nil {
@@ -461,6 +501,73 @@ func (r *FreshResolver) resolve(ctx context.Context, name string, upgrade bool) 
 	}
 }
 
+// delegation is step 1 of resolve: the addresses of the registrable
+// domain's servers, from its delegation as its parent zone gives it now
+// (#1383). nil is "no usable delegation, or none of its servers has an
+// address we may dial", and the caller falls back to the cached NS set.
+//
+// The parent zone is the closest name above registrable with an NS set in
+// the cached LookupNS: its public suffix when that is a zone of its own
+// (com; co.uk, which nic.uk serves apart from uk), else the next name up,
+// as far as the TLD (a multi-label suffix that is only a name inside its
+// TLD's zone has no NS set). Up to freshMaxServers of the parent's servers
+// are verified to hold that zone (verifyZone) and asked for registrable's
+// NS set. Only a referral for exactly registrable is taken (referralFrom,
+// with registrable as both the name and the one owner allowed), with glue
+// only for nameservers inside registrable. Everything else is no
+// delegation: a server that fails or does not verify, a truncated reply,
+// an answer with authority (a "no such name", or a server that holds both
+// zones), a referral to anything but registrable.
+//
+// The question is the registrable domain's NS set, not the name's A record
+// (QNAME minimisation, RFC 9156): the registry's servers answer both with
+// the same referral, and need not learn the customer's hostname.
+//
+// The cache hears only about the suffix's levels and the parent's
+// nameserver hosts (a.gtld-servers.net, nsa.nic.uk), which exist whatever
+// the customer has done. The whole step runs inside half of what is left
+// of ctx's deadline, so a silent parent leaves the fallback its time; that
+// includes finding the referred servers' addresses (serverAddrs, which may
+// ask the cache for an out-of-zone nameserver host), so a stalled lookup
+// of one cannot spend the fallback's half either (Astra R1 on #1383).
+func (r *FreshResolver) delegation(ctx context.Context, name, registrable string, upgrade bool) []netip.AddrPort {
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Until(deadline)/2)
+		defer cancel()
+	}
+	var hosts []string
+	parent := registrable
+	for len(hosts) == 0 {
+		i := strings.Index(parent, ".")
+		if i < 0 || ctx.Err() != nil {
+			return nil
+		}
+		parent = parent[i+1:]
+		nss, err := r.LookupNS(ctx, parent)
+		if err != nil {
+			continue
+		}
+		for _, ns := range nss {
+			hosts = append(hosts, ns.Host)
+		}
+	}
+	for _, s := range r.serverAddrs(ctx, name, registrable, parent, hosts, nil, upgrade) {
+		if r.verifyZone(ctx, s, parent) == nil {
+			reply, err := r.query(ctx, s, registrable, dnsmessage.TypeNS)
+			if err == nil && !reply.Truncated && !reply.Authoritative {
+				if ref, err := referralFrom(reply, registrable, parent); err == nil && ref.zone == registrable {
+					return r.serverAddrs(ctx, name, registrable, registrable, ref.hosts, ref.glue, upgrade)
+				}
+			}
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil
+}
+
 // nearest is ResolveUpgrade's first look for a published name. It climbs
 // the name's levels asking the cached LookupNS at each, as main's lookup
 // did: the immediate parent, the name itself (a delegated sub-zone, which
@@ -476,7 +583,8 @@ func (r *FreshResolver) resolve(ctx context.Context, name string, upgrade bool) 
 // The climb stops below the registrable domain, which is left to the
 // top-down walk that follows and starts there: a name directly under it
 // tries only itself here, and an apex nothing at all (its parent would be
-// the TLD, whose servers are never asked). The climb asks the cache about
+// the public suffix, whose servers this climb never asks; the walk's first
+// step asks them for the delegation). The climb asks the cache about
 // the name's own levels, which is why only a name that already exists ever
 // comes here.
 func (r *FreshResolver) nearest(ctx context.Context, name string) ([]string, error) {

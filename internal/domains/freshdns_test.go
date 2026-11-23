@@ -150,7 +150,8 @@ func (w *world) cachedFor(name string) int {
 
 // noCachedBelow is the #724 guard: the cache heard nothing about name or
 // any label between it and registrable, and no NS query went to anything
-// but registrable itself.
+// but registrable itself and the names above it (its public suffix and
+// TLD, where the parent step of #1383 looks for the parent zone).
 func noCachedBelow(t *testing.T, w *world, name, registrable string) {
 	t.Helper()
 	for l := name; l != registrable && strings.Contains(l, "."); l = l[strings.Index(l, ".")+1:] {
@@ -161,8 +162,8 @@ func noCachedBelow(t *testing.T, w *world, name, registrable string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for _, c := range w.cached {
-		if strings.HasPrefix(c, "NS ") && c != "NS "+registrable {
-			t.Fatalf("cached NS query other than for %s: %v", registrable, w.cached)
+		if zone, ok := strings.CutPrefix(c, "NS "); ok && zone != registrable && !strings.HasSuffix(registrable, "."+zone) {
+			t.Fatalf("cached NS query other than for %s and the names above it: %v", registrable, w.cached)
 		}
 	}
 }
@@ -408,8 +409,9 @@ func TestFreshResolverBacksOffAfterAFailure(t *testing.T) {
 }
 
 func TestFreshResolverStopsAtTheTopLevel(t *testing.T) {
-	// The registrable domain has no NS set: an error. Only the registrable
-	// domain is asked for one; never the TLD, never a label below.
+	// The registrable domain has no NS set, and its TLD's nameserver has no
+	// address: an error. The TLD (the parent zone, #1383) and then the
+	// registrable domain are asked for an NS set; never a label below.
 	var asked []string
 	r := &domains.FreshResolver{
 		LookupNS: func(_ context.Context, name string) ([]*net.NS, error) {
@@ -425,8 +427,8 @@ func TestFreshResolverStopsAtTheTopLevel(t *testing.T) {
 	if _, err := r.Resolve("a.b.nowhere.org"); err == nil {
 		t.Fatal("Resolve with no zone succeeded")
 	}
-	if len(asked) != 1 || asked[0] != "nowhere.org" {
-		t.Fatalf("asked for NS sets %v, want only [nowhere.org]", asked)
+	if len(asked) != 2 || asked[0] != "org" || asked[1] != "nowhere.org" {
+		t.Fatalf("asked for NS sets %v, want [org nowhere.org]", asked)
 	}
 }
 
@@ -569,8 +571,10 @@ func TestFreshResolverPrivateAndWildcardSuffixes(t *testing.T) {
 	}
 }
 
-// shop.co.uk is its own registrable domain: it is asked directly, and
-// co.uk never is.
+// shop.co.uk is its own registrable domain: it is asked directly. co.uk
+// and uk are asked only for an NS set, where the parent zone is looked for
+// (#1383); here neither has one, and the cached NS set of shop.co.uk is
+// used.
 func TestFreshResolverNameUnderAnICANNSuffix(t *testing.T) {
 	fa := startAuthority(t, "shop.co.uk", authoritative(aRecord("shop.co.uk.", edgeIP)))
 	w := &world{
@@ -582,8 +586,8 @@ func TestFreshResolverNameUnderAnICANNSuffix(t *testing.T) {
 	if err != nil || len(ips) != 1 || ips[0] != edgeIP {
 		t.Fatalf("Resolve = %v, %v; want [%s]", ips, err, edgeIP)
 	}
-	if w.cachedFor("co.uk") != 0 {
-		t.Fatalf("asked the cache about co.uk: %v", w.cached)
+	if got := strings.Join(w.cached, ","); got != "NS co.uk,NS uk,NS shop.co.uk,HOST ns.provider.net" {
+		t.Fatalf("cached queries = %s, want the suffix's two NS sets, then NS shop.co.uk and HOST ns.provider.net", got)
 	}
 }
 
@@ -940,16 +944,18 @@ func TestFreshResolverUpgradeAsksTheNearestZoneFirst(t *testing.T) {
 }
 
 // The nearest-zone look leaves the registrable domain to the top-down walk
-// (asked once, not twice) and never asks about the TLD.
+// (asked once, not twice) and never asks about the TLD: "NS com" is the
+// walk's own first step, looking for the parent zone (#1383), and comes
+// after the nearest zones.
 func TestFreshResolverUpgradeNearestZones(t *testing.T) {
 	for name, want := range map[string]string{
 		// Directly under the registrable domain: only the name itself is
 		// tried as a nearest zone, then the walk.
-		"shop.example.com": "NS shop.example.com,NS example.com,HOST ns1.example.com",
-		// An apex: the walk alone. Not "NS com".
-		"example.com": "NS example.com,HOST ns1.example.com",
+		"shop.example.com": "NS shop.example.com,NS com,NS example.com,HOST ns1.example.com",
+		// An apex: the walk alone.
+		"example.com": "NS com,NS example.com,HOST ns1.example.com",
 		// Deeper: parent, name, then the walk.
-		"shop.eu.example.com": "NS eu.example.com,NS shop.eu.example.com,NS example.com,HOST ns1.example.com",
+		"shop.eu.example.com": "NS eu.example.com,NS shop.eu.example.com,NS com,NS example.com,HOST ns1.example.com",
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := oneZone(startAuthority(t, "example.com", authoritative(aRecord(name+".", edgeIP))))
@@ -1075,8 +1081,8 @@ func TestFreshResolverNeverLooksUpAnOnPathNameserver(t *testing.T) {
 		if _, err := w.resolver(clock()).Resolve("shop.eu.example.com"); !isNotFoundErr(err) {
 			t.Fatalf("Resolve error = %v, want the authoritative not-found", err)
 		}
-		if got := strings.Join(w.cached, ","); got != "NS example.com,HOST ns.provider.net" {
-			t.Fatalf("cached queries = %s, want only NS example.com and HOST ns.provider.net", got)
+		if got := strings.Join(w.cached, ","); got != "NS com,NS example.com,HOST ns.provider.net" {
+			t.Fatalf("cached queries = %s, want only NS com, NS example.com and HOST ns.provider.net", got)
 		}
 	})
 	t.Run("referral NS set", func(t *testing.T) {
@@ -1096,7 +1102,7 @@ func TestFreshResolverNeverLooksUpAnOnPathNameserver(t *testing.T) {
 		if _, err := w.resolver(clock()).Resolve("shop.b.a.example.com"); !isNotFoundErr(err) {
 			t.Fatalf("Resolve error = %v, want the child's not-found", err)
 		}
-		if got := strings.Join(w.cached, ","); got != "NS example.com,HOST ns1.example.com,HOST ns.provider.net" {
+		if got := strings.Join(w.cached, ","); got != "NS com,NS example.com,HOST ns1.example.com,HOST ns.provider.net" {
 			t.Fatalf("cached queries = %s, want no lookup of a.example.com", got)
 		}
 	})
@@ -1318,7 +1324,7 @@ func TestFreshResolverUpgradeClimbIsBounded(t *testing.T) {
 			got = append(got, c)
 		}
 	}
-	want := "NS a.b.c.d.example.com,NS " + deepName + ",NS b.c.d.example.com,NS c.d.example.com,NS example.com"
+	want := "NS a.b.c.d.example.com,NS " + deepName + ",NS b.c.d.example.com,NS c.d.example.com,NS com,NS example.com"
 	if strings.Join(got, ",") != want {
 		t.Fatalf("cached NS queries = %s, want %s", strings.Join(got, ","), want)
 	}
@@ -1387,7 +1393,7 @@ func TestFreshResolverFollowsACoHostedChildZone(t *testing.T) {
 			if got := fa.queries.Load(); got != tc.queries {
 				t.Fatalf("server got %d queries, want %d", got, tc.queries)
 			}
-			if got := strings.Join(w.cached, ","); got != "NS example.com,HOST ns1.example.com" {
+			if got := strings.Join(w.cached, ","); got != "NS com,NS example.com,HOST ns1.example.com" {
 				t.Fatalf("cached queries = %s; the hint must cost none", got)
 			}
 		})
