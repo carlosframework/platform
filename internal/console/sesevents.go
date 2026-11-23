@@ -125,6 +125,11 @@ import (
 // unauthenticated endpoint is memory exhaustion anyone can trigger.
 const sesEventMaxBody = 256 << 10
 
+// sesTopicValidated opens the plain-text message SES publishes to a topic
+// when an event destination is created on it: "Successfully validated SNS
+// topic for Amazon SES event publishing."
+const sesTopicValidated = "Successfully validated SNS topic for Amazon SES"
+
 // sesCertMaxBody bounds the signing certificate this door fetches (and the
 // SubscribeURL response body it discards). AWS's SNS certificates are a few
 // KB, even bundled with an intermediate; anything vastly larger than that
@@ -394,6 +399,18 @@ func (s *Server) handleSESEvents(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(http.StatusOK)
 	case "Notification":
+		if strings.HasPrefix(strings.TrimSpace(env.Message), sesTopicValidated) {
+			// SES's plain-text test message, sent each time an event
+			// destination is created on this topic — every console start
+			// re-creates its own (EnsureDomain; SES answers "already exists"
+			// and sends it anyway). Not an event: nothing to count. Its
+			// arrival is worth one line, as it proves SES -> SNS -> this
+			// console works. Signed by SNS like everything else here, so
+			// the line is bounded by AWS, not by strangers.
+			log.Printf("console: ses events: SES test message received (message %s); the topic reaches this console", env.MessageID)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		ev, err := mail.ParseEvent([]byte(env.Message))
 		if err != nil {
 			// Logged and dropped, not retried: an unparseable or
