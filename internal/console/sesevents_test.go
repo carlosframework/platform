@@ -321,6 +321,37 @@ func TestSESEventsAnswers200ForUnknownTypes(t *testing.T) {
 	}
 }
 
+// SES publishes a plain-text test message to the topic each time an event
+// destination is created, and the console re-creates its own on every start
+// (the console mailer's EnsureDomain; SES answers "already exists" and sends
+// the message anyway). It is not an SES event and must not read as a fault:
+// it used to log "parse notification: ... invalid character 'S'" on every
+// start. It is a 200, counts nothing, and logs one line saying the topic
+// reaches this console.
+func TestSESEventsTakesTheTopicValidationMessageQuietly(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.MailDeployment.SNSTopicARN = "arn:aws:sns:eu-west-1:1:carlos-mail"
+	fx.srv.snsVerify = func(_ snsEnvelope) error { return nil }
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	resp := sesPost(t, fx, `{"Type":"Notification","MessageId":"m-1","TopicArn":"arn:aws:sns:eu-west-1:1:carlos-mail",`+
+		`"Message":"Successfully validated SNS topic for Amazon SES event publishing.",`+
+		`"SigningCertURL":"https://sns.eu-west-1.amazonaws.com/x.pem","Signature":"x"}`)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 — a non-2xx makes SNS retry", resp.StatusCode)
+	}
+	got := buf.String()
+	if strings.Contains(got, "parse notification") {
+		t.Errorf("the validation message logged as a parse failure:\n%s", got)
+	}
+	if strings.Count(got, "SES test message") != 1 {
+		t.Errorf("want one line naming the SES test message:\n%s", got)
+	}
+}
+
 // TestSESEventsAnswers200ForUnknownTypes above sends a recognised SNS
 // envelope Type ("Notification") whose INNER SES eventType is the unknown
 // part — it never reaches the dispatch switch's default case at all. This
