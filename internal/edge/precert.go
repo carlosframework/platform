@@ -115,7 +115,7 @@ func preIssueDue(leaf *x509.Certificate, now time.Time) bool {
 // lowercased, trailing dot dropped, deduplicated. An entry that is not a
 // hostname is dropped with a log line. nil when nothing valid is listed,
 // which is "off".
-func parseDNS01Zones(raw string) []string {
+func parseDNS01Zones(raw string, warn bool) []string {
 	var out []string
 	for _, z := range strings.Split(raw, ",") {
 		z = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(z)), ".")
@@ -123,7 +123,9 @@ func parseDNS01Zones(raw string) []string {
 			continue
 		}
 		if !provision.ValidHostShape(z) {
-			log.Printf("edge: CARLOS_DNS01_ZONES entry %q is not a zone name, ignored", z)
+			if warn {
+				log.Printf("edge: CARLOS_DNS01_ZONES entry %q is not a zone name, ignored", z)
+			}
 			continue
 		}
 		if !slices.Contains(out, z) {
@@ -136,7 +138,7 @@ func parseDNS01Zones(raw string) []string {
 // parseDNS01Accounts reads CARLOS_DNS01_ACCOUNTS: comma-separated account
 // sqids, as claims record them. An entry that is not a sqid is dropped with a
 // log line. nil when none is valid, which is "off".
-func parseDNS01Accounts(raw string) []string {
+func parseDNS01Accounts(raw string, warn bool) []string {
 	var out []string
 	for _, a := range strings.Split(raw, ",") {
 		a = strings.TrimSpace(a)
@@ -144,7 +146,9 @@ func parseDNS01Accounts(raw string) []string {
 			continue
 		}
 		if !domains.ValidSqid(a) {
-			log.Printf("edge: CARLOS_DNS01_ACCOUNTS entry %q is not an account sqid, ignored", a)
+			if warn {
+				log.Printf("edge: CARLOS_DNS01_ACCOUNTS entry %q is not an account sqid, ignored", a)
+			}
 			continue
 		}
 		if !slices.Contains(out, a) {
@@ -157,9 +161,9 @@ func parseDNS01Accounts(raw string) []string {
 // preIssuer is the pass. Every input is a field so the decisions are
 // testable without an ACME server; newPreIssuerFromEnv wires the real ones.
 type preIssuer struct {
-	zones []string
-	// accounts are the sqids whose claims qualify; nothing else does.
-	accounts []string
+	// scope is the operator's zones and accounts; nothing outside it
+	// qualifies.
+	scope DNS01Scope
 	// cache is the PUBLISHING cache (certsync.go): its Get reads this box's
 	// own disk, its Put writes the disk and then the bucket.
 	cache autocert.Cache
@@ -195,7 +199,7 @@ func newPreIssuer(zones, accounts []string, cache autocert.Cache, store release.
 	claims func(context.Context) ([]domains.Claim, error), published func(string) ([]byte, bool),
 	covered func(string) bool, order func(context.Context, string) (*tls.Certificate, *ecdsa.PrivateKey, error)) *preIssuer {
 	return &preIssuer{
-		zones: zones, accounts: accounts, cache: cache, store: store, issuer: issuer, claims: claims,
+		scope: DNS01Scope{Zones: zones, Accounts: accounts}, cache: cache, store: store, issuer: issuer, claims: claims,
 		published: published, covered: covered, order: order, now: time.Now,
 		nextAttempt: map[string]time.Time{}, tried: map[string]time.Time{}, putAt: map[string]time.Time{},
 	}
@@ -215,11 +219,11 @@ func dns01OrderFunc(cache autocert.Cache, directory string, dns dnsProvider) fun
 // CARLOS_DNS01_ACCOUNTS or no DNS provider to publish through (logged). Called only on a box with a deployment store, so the mirror and
 // the issuer gate exist.
 func (e *Edge) newPreIssuerFromEnv(cache autocert.Cache, mirror *certMirror, wm *wildcardManager) *preIssuer {
-	zones := parseDNS01Zones(os.Getenv("CARLOS_DNS01_ZONES"))
+	zones := parseDNS01Zones(os.Getenv("CARLOS_DNS01_ZONES"), true)
 	if len(zones) == 0 || e.staticStore == nil || mirror == nil {
 		return nil
 	}
-	accounts := parseDNS01Accounts(os.Getenv("CARLOS_DNS01_ACCOUNTS"))
+	accounts := parseDNS01Accounts(os.Getenv("CARLOS_DNS01_ACCOUNTS"), true)
 	if len(accounts) == 0 {
 		log.Printf("edge: CARLOS_DNS01_ZONES is set but CARLOS_DNS01_ACCOUNTS names no account — certificates are not issued before DNS moves")
 		return nil
@@ -247,16 +251,6 @@ func (p *preIssuer) run() {
 	}
 }
 
-// inZone reports whether host is a listed zone or a name under one.
-func (p *preIssuer) inZone(host string) bool {
-	for _, z := range p.zones {
-		if host == z || strings.HasSuffix(host, "."+z) {
-			return true
-		}
-	}
-	return false
-}
-
 // candidates is the sorted set of hostnames the pass looks after.
 func (p *preIssuer) candidates(claims []domains.Claim) []string {
 	var out []string
@@ -265,7 +259,7 @@ func (p *preIssuer) candidates(claims []domains.Claim) []string {
 		switch {
 		case c.Pending, strings.HasPrefix(host, "*."):
 			continue
-		case !p.inZone(host), !slices.Contains(p.accounts, c.Account):
+		case !p.scope.Allows(host, c.Account):
 			continue
 		case p.covered != nil && p.covered(host):
 			continue

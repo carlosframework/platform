@@ -319,6 +319,10 @@ func awakeCount(reg *registry.Registry) int {
 // batch-wide if it ever reached here (plan review catch, 2026-08-23).
 // edgesFileRegion resolves the real thing.
 type edgesFile struct {
+	// AcmeDir is the edge's certificate cache (edgeAcmeDir), where the
+	// writer checks a pre-issued alias's certificate (#1293). Not published.
+	// Empty: no alias is published before it points.
+	AcmeDir             string          `json:"-"`
 	RoleSource          edgesRoleSource `json:"-"`
 	RolePublishRequired bool            `json:"-"`
 	BoxRole             boxroles.Role   `json:"box_role,omitempty"`
@@ -814,7 +818,19 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 	//     tenant an unbounded set of names the shared issuer will order for
 	//     (#277's amplification envelope covers routes, which the platform
 	//     provisions). A name that actually resolves to this deployment is
-	//     the name whose validations must be answerable everywhere;
+	//     the name whose validations must be answerable everywhere.
+	//     One exception (#1293): an alias the operator has authorized for
+	//     DNS-01 (edge.DNS01Scope: CARLOS_DNS01_ZONES for claims of
+	//     CARLOS_DNS01_ACCOUNTS) whose per-host certificate on this box's
+	//     disk would serve right now (domains.UsablePerHostCert: key, name
+	//     and validity checked, not the cert_expires_at stamp) is published
+	//     before it points, marked dns_pointing false. Every edge then
+	//     relays it to this box the moment DNS switches, instead of
+	//     answering "Almost ready" until the next sweep. The false mark
+	//     keeps it out of the issuer's HTTP-01 warm set, and the issuer's
+	//     HostPolicy refuses to order for a name published only this way
+	//     (edge homeMap.AliasNotPointing), so it adds nothing to the
+	//     envelope above; the name is the operator's, not a tenant's;
 	//   - never platform-class: a customer's name derives no wildcard parent;
 	//   - marked alias: the reader lets a real route on another box beat it;
 	//   - no "*.parent" catch-all alias: a remote edge could dial it but has
@@ -847,6 +863,11 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 			resolve[a.Alias] = p
 		}
 	}
+	dns01 := edge.DNS01ScopeFromEnv(os.Getenv)
+	// The edge's certificate cache, from the one derivation the domains
+	// sweep also uses (edgeAcmeDir); empty publishes nothing early.
+	acmeDir := ident.AcmeDir
+	now := time.Now()
 	for _, a := range aliases {
 		if a.Alias == "" || strings.HasPrefix(a.Alias, "*.") {
 			continue
@@ -855,7 +876,9 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		if !served {
 			continue
 		}
-		if a.DNSStatus != "pointing" {
+		pointing := a.DNSStatus == "pointing"
+		preIssued := !pointing && dns01.Allows(a.Alias, a.Account) && domains.UsablePerHostCert(acmeDir, a.Alias, now)
+		if !pointing && !preIssued {
 			// Withheld, and said so ONCE per name per process: an alias
 			// whose DNS resolves to an address outside PLATFORM_EDGE_IPS
 			// (a region EIP missing from that list is the usual cause) is
@@ -881,10 +904,17 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		// off), and names the primary as its target: the edge compares two
 		// aliases' pairs only for one target.
 		p := hosts[primary]
-		// Only a pointing alias reaches here, so its mark is always true.
+		// A pointing alias takes the ordinary mark. A pre-issued one is
+		// always an explicit false, even where dnsPointingMark would leave
+		// the mark off (no apps domain): absent reads as pointing.
+		mark := dnsPointingMark(appsDomain, a.Alias, true)
+		if preIssued {
+			notPointing := false
+			mark = &notPointing
+		}
 		hosts[a.Alias] = edgeHost{Role: "home", Alias: true, Account: acct, App: app, Stamp: p.Stamp,
 			Incarnation: p.Incarnation, ServingSeq: p.ServingSeq, TargetHost: primary,
-			DNSPointing: dnsPointingMark(appsDomain, a.Alias, true)}
+			DNSPointing: mark}
 	}
 
 	// Replica placements (#162): a row minted from a role=replica record —
@@ -1280,7 +1310,7 @@ func edgesFileSecretsFP(getenv func(string) string) string {
 // published at would advance by 20 minutes or more, or the authority clocks
 // first became known). The policy is the edge's too: its settled snapshots,
 // stored by this loop's passes, are what the box's own catch answers from.
-func edgesFileLoop(reg *registry.Registry, lifetimes bool, assets *assetPolicy) {
+func edgesFileLoop(reg *registry.Registry, lifetimes bool, assets *assetPolicy, acmeDir string) {
 	ctx := context.Background()
 	if shouldSkipPublisherElection(os.Getenv) {
 		log.Printf("agent: edges file loop is a platform-box job — skipped on a fleet box")
@@ -1305,6 +1335,7 @@ func edgesFileLoop(reg *registry.Registry, lifetimes bool, assets *assetPolicy) 
 	// reconcile pass scopes by — the two vocabularies travel in one file so
 	// a reader can join them without a second source.
 	ident := edgesFile{
+		AcmeDir:          acmeDir,
 		Box:              box,
 		Region:           region,
 		Placement:        strings.TrimSpace(os.Getenv("CARLOS_REGION")),

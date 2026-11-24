@@ -298,22 +298,22 @@ func TestPreIssueCandidates(t *testing.T) {
 }
 
 func TestDNS01AccountsFromEnv(t *testing.T) {
-	got := parseDNS01Accounts(" abc ,,not a sqid,abc,xyz")
+	got := parseDNS01Accounts(" abc ,,not a sqid,abc,xyz", true)
 	if want := []string{"abc", "xyz"}; !slices.Equal(got, want) {
 		t.Fatalf("parseDNS01Accounts = %v, want %v", got, want)
 	}
-	if parseDNS01Accounts("") != nil {
+	if parseDNS01Accounts("", true) != nil {
 		t.Fatal("unset must be nil: the feature is off")
 	}
 }
 
 func TestDNS01ZonesFromEnv(t *testing.T) {
-	got := parseDNS01Zones(" Example.com. ,,ti.example ,not a zone, example.com,*.wild.test")
+	got := parseDNS01Zones(" Example.com. ,,ti.example ,not a zone, example.com,*.wild.test", true)
 	want := []string{"example.com", "ti.example"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("parseDNS01Zones = %v, want %v", got, want)
 	}
-	if parseDNS01Zones("") != nil {
+	if parseDNS01Zones("", true) != nil {
 		t.Fatal("unset must be nil: the feature is off")
 	}
 }
@@ -605,4 +605,32 @@ func TestSameChallengeNameOrdersDoNotCollide(t *testing.T) {
 		t.Fatalf("wildcard: %v; apex: %v — one order overwrote the other's challenge", werr, aerr)
 	}
 	ca.checkFaults(t)
+}
+
+func TestDNS01ScopeAllows(t *testing.T) {
+	s := DNS01Scope{Zones: []string{"example.com"}, Accounts: []string{"acct"}}
+	for _, c := range []struct {
+		host, account string
+		want          bool
+	}{
+		{"example.com", "acct", true},
+		{"Billing.Example.com.", "acct", true},
+		{"a.b.example.com", "acct", true},
+		{"badexample.com", "acct", false},
+		{"billing.example.com", "other", false},
+		{"billing.example.com", "", false},
+		{"billing.example.org", "acct", false},
+	} {
+		if got := s.Allows(c.host, c.account); got != c.want {
+			t.Errorf("Allows(%q, %q) = %v, want %v", c.host, c.account, got, c.want)
+		}
+	}
+	if (DNS01Scope{}).Allows("example.com", "acct") {
+		t.Error("the zero scope must allow nothing")
+	}
+	env := map[string]string{"CARLOS_DNS01_ZONES": "example.com, bad zone", "CARLOS_DNS01_ACCOUNTS": "acct,not a sqid"}
+	got := DNS01ScopeFromEnv(func(k string) string { return env[k] })
+	if !slices.Equal(got.Zones, []string{"example.com"}) || !slices.Equal(got.Accounts, []string{"acct"}) {
+		t.Errorf("DNS01ScopeFromEnv = %+v", got)
+	}
 }

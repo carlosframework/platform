@@ -104,6 +104,12 @@ func (e *Edge) issuerGate() (context.Context, bool) {
 // never the string, so softening it costs nothing internal.
 var errNotIssuer = errors.New("acme: not available here")
 
+// errAliasNotPointing is issuerHostPolicy's refusal for a remote alias
+// published before its DNS points here (#1293). Generic text for the same
+// reason as errNotIssuer: autocert writes it verbatim to an unauthenticated
+// :80 response.
+var errAliasNotPointing = errors.New("acme: not available here")
+
 // armCertIssuance wires cert DISTRIBUTION and the issuance GATE together,
 // because they are one decision and not two: a box may only be told "you are
 // not the issuer" if some other box's certificates can reach it.
@@ -206,6 +212,15 @@ func (e *Edge) issuerHostPolicyAt(now func() time.Time) autocert.HostPolicy {
 	return func(_ context.Context, host string) error {
 		if !e.deploymentHost(host) {
 			return fmt.Errorf("acme: host %q not in registry", host)
+		}
+		// A name another box publishes only as a pre-issued alias whose DNS
+		// has not moved (#1293) is relayed and served from the mirror, never
+		// ordered: an HTTP-01 order cannot validate yet, and refusing here
+		// also keeps autocert from loading the cached certificate and arming
+		// a renewal timer that bypasses this policy. The pre-issuer renews it
+		// over DNS-01. A name this box serves itself is unaffected.
+		if !e.Allowed(host) && e.homes.Load().AliasNotPointing(host) {
+			return errAliasNotPointing
 		}
 		if _, ok := e.issuerGate(); !ok {
 			return errNotIssuer

@@ -1,6 +1,9 @@
 package edge
 
 import (
+	"context"
+	"errors"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -114,5 +117,56 @@ func TestHomeMapServedHostsPointingOnAnyHomeBox(t *testing.T) {
 	refreshHomeMap(t, m)
 	if got := m.ServedHosts(); len(got) != 1 || got[0] != "shop.example.com" {
 		t.Fatalf("served hosts = %v, want shop.example.com", got)
+	}
+}
+
+// #1293: a home box publishes a pre-issued alias before its DNS points here,
+// marked dns_pointing false. Every other edge must relay it to that box (the
+// whole point) while the cert warm still leaves it alone.
+func TestHomeMapRelaysAnAliasNotPointingYet(t *testing.T) {
+	s := meshTestStore(t)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{
+		"app.acct.apps.test":{"role":"home","platform":true},
+		"billing.example.com":{"role":"home","alias":true,"target_host":"app.acct.apps.test","dns_pointing":false}}}`)
+	m := newHomeMap(s, "annie")
+	refreshHomeMap(t, m)
+	if eip, box, ok := m.Home("billing.example.com"); !ok || box != "betty" || eip != "2.2.2.2" {
+		t.Fatalf("Home(billing.example.com) = %q, %q, %v; want betty's 2.2.2.2", eip, box, ok)
+	}
+	if !m.KnownHost("billing.example.com") {
+		t.Fatal("KnownHost(billing.example.com) = false; a relayed name must be known")
+	}
+	if slices.Contains(m.ServedHosts(), "billing.example.com") {
+		t.Fatal("a name not pointing yet must stay out of the cert warm's set")
+	}
+}
+
+// #1293: the issuer relays and serves a remote pre-issued alias, but never
+// orders for it while it is published only as not pointing: an RSA-only
+// hello or a cache miss must not reach the CA, and refusing in HostPolicy
+// also keeps autocert from arming a renewal timer for it.
+func TestIssuerRefusesOrdersForAnAliasNotPointingYet(t *testing.T) {
+	s := meshTestStore(t)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{
+		"app.acct.apps.test":{"role":"home","platform":true},
+		"billing.example.com":{"role":"home","alias":true,"target_host":"app.acct.apps.test","dns_pointing":false},
+		"live.example.com":{"role":"home","alias":true,"target_host":"app.acct.apps.test","dns_pointing":true},
+		"shop.example.com":{"role":"home","platform":false,"dns_pointing":false}}}`)
+	m := newHomeMap(s, "annie")
+	refreshHomeMap(t, m)
+	e := testIssuerEdge("mine.example.com")
+	e.issuer = func() (context.Context, bool) { return context.Background(), true }
+	e.homes.Store(m)
+	pol := e.issuerHostPolicy()
+	if err := pol(context.Background(), "billing.example.com"); !errors.Is(err, errAliasNotPointing) {
+		t.Fatalf("HostPolicy(billing.example.com) = %v, want errAliasNotPointing", err)
+	}
+	for _, h := range []string{"live.example.com", "shop.example.com", "mine.example.com"} {
+		if err := pol(context.Background(), h); err != nil {
+			t.Errorf("HostPolicy(%s) = %v, want allowed as before", h, err)
+		}
+	}
+	if !m.AliasNotPointing("billing.example.com") || m.AliasNotPointing("shop.example.com") || m.AliasNotPointing("live.example.com") || m.AliasNotPointing("nowhere.example.com") {
+		t.Fatal("AliasNotPointing classified a name wrongly")
 	}
 }

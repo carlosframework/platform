@@ -1153,7 +1153,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		}
 		go retentionLoop(reg, collectBuildStates, boxJudge)
 		go registrySnapshotLoop(reg)
-		go edgesFileLoop(reg, lifetimes, boxAssets)
+		go edgesFileLoop(reg, lifetimes, boxAssets, edgeAcmeDir(os.Getenv, peekAcmeCache(args)))
 		// Region HA enrollment evidence (spec 1 §5.1): once, at start, and only
 		// with CARLOS_REGION_HA on. See boxrecord.go.
 		go boxRecordLoop()
@@ -4083,16 +4083,12 @@ func domainsTickConfig(getenv func(string) string, publicIP string) (domains.Con
 	if len(ips) == 0 && publicIP != "" {
 		ips = []string{publicIP}
 	}
-	dd := getenv("CARLOS_DATA_DIR")
-	if dd == "" {
-		dd = "/data"
-	}
 	cfg := domains.Config{
 		AppsDomain: domain,
 		// The same default the edge's -acme-cache flag carries
 		// (edge.RunWithActivator): $CARLOS_DATA_DIR/acme. domainsLoop
 		// overrides this when the flag was given explicitly.
-		AcmeDir: filepath.Join(dd, "acme"),
+		AcmeDir: edgeAcmeDir(getenv, ""),
 		Now:     time.Now,
 		Resolve: resolveHost,
 	}
@@ -4568,9 +4564,7 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string, hostClaim bool) {
 		log.Printf("agent: domains loop disabled: PLATFORM_APPS_DOMAIN is not set")
 		return
 	}
-	if acmeCacheFlag != "" {
-		cfg.AcmeDir = acmeCacheFlag
-	}
+	cfg.AcmeDir = edgeAcmeDir(os.Getenv, acmeCacheFlag)
 	store, err := openDeployStore(ctx)
 	if err != nil {
 		log.Printf("agent: domains loop disabled: %v", err)

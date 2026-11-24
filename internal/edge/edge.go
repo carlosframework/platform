@@ -5155,7 +5155,7 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 		// the claim, before they point here. nil = not configured.
 		if p := e.newPreIssuerFromEnv(certCache, mirror, wm); p != nil {
 			go p.run()
-			log.Printf("edge: certificates before DNS moves on for %v (DNS-01, %s pass, issuer only)", p.zones, preIssueInterval)
+			log.Printf("edge: certificates before DNS moves on for %v (DNS-01, %s pass, issuer only)", p.scope.Zones, preIssueInterval)
 		}
 	}
 	tlsCfg.GetCertificate = getCert

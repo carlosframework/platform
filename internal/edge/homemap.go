@@ -283,6 +283,9 @@ type homeEntry struct {
 	// point at this deployment (edgesfile.DNSPointing, unioned across home
 	// rows like the classes). ServedHosts lists only such names (#724).
 	pointing bool
+	// nonAlias reports whether any box publishes the name as something other
+	// than an attached alias (a route, a catch-all, a cert-only row).
+	nonAlias bool
 	// account and app are the owner the dial target's box published. They
 	// travel with eip and box and are never merged across entries.
 	account, app string
@@ -1079,6 +1082,7 @@ func foldHomes(files map[string]edgesFileView, self string, privateDial bool) (m
 			merged.platform = merged.platform || (h.Platform && !h.Alias && !h.Wildcard)
 			merged.wildcard = merged.wildcard || h.Wildcard
 			merged.pointing = merged.pointing || (h.Role == edgeRoleHome && edgesfile.DNSPointing(h.DNSPointing))
+			merged.nonAlias = merged.nonAlias || !h.Alias
 			hosts[host] = merged
 		}
 	}
@@ -1095,7 +1099,7 @@ func foldHomes(files map[string]edgesFileView, self string, privateDial bool) (m
 		}
 		h.claims = cs
 		h.routeExists = r.RouteExists
-		h.platform, h.wildcard, h.pointing = classes.platform, classes.wildcard, classes.pointing
+		h.platform, h.wildcard, h.pointing, h.nonAlias = classes.platform, classes.wildcard, classes.pointing, classes.nonAlias
 		hosts[name] = h
 	}
 
@@ -1413,6 +1417,19 @@ func (m *homeMap) AssetsFor(host string, now time.Time) (HostAssets, bool) {
 //
 // Nil-receiver-safe, like Home: the map may not be armed yet (or at all, on a
 // box with no deployment store).
+// AliasNotPointing reports whether host is published only as an attached
+// alias that no box has seen pointing here. Until #1293 an alias was
+// published only once pointing, so this is exactly the shape of a pre-issued
+// alias whose DNS has not moved yet: every edge relays it, and the issuer must
+// not order for it (issuerHostPolicy). Nil-safe.
+func (m *homeMap) AliasNotPointing(host string) bool {
+	if m == nil {
+		return false
+	}
+	h, ok := m.snapshot().hosts[host]
+	return ok && !h.pointing && !h.nonAlias
+}
+
 func (m *homeMap) KnownHost(host string) bool {
 	if m == nil || strings.HasPrefix(host, "*.") {
 		return false

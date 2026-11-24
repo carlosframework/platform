@@ -306,7 +306,7 @@ func TestFleetBoxWritesNoEdgesFile(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		edgesFileLoop(nil, false, nil)
+		edgesFileLoop(nil, false, nil, "")
 	}()
 	select {
 	case <-done:

@@ -285,3 +285,4 @@ plan14-root-reads-ha-departure-evidence.tsv	924ffc4037d32d7b46af1e373bad1476fc73
 plan14-root-reads-stateless-scale-2-fleet-sizes.tsv	00fe607a04674579005013fae1e275cb0434ce54493b1efbe678aed59a12366b
 plan14-root-reads-store-versioning.tsv	841361b89e20c3763149e8784cdebb037dcc4b828b24196a01d3e300ff319661
 plan14-root-reads-parent-delegation-1383.tsv	841361b89e20c3763149e8784cdebb037dcc4b828b24196a01d3e300ff319661
+plan14-root-reads-alias-publish-precert-1293.tsv	c25a6eac6ece70098b052b6451deff684c29ff8cfcd24ba37625f01028dedf88
