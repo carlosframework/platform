@@ -32,6 +32,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/carlosframework/platform/internal/consolefleet"
 	"github.com/carlosframework/platform/internal/democlaim"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -240,6 +241,11 @@ type Probes struct {
 	// NamedUnits is root's last named-units record, read by the agent from
 	// the public root store; nil when root has written none.
 	NamedUnits *NamedUnitsStatus
+	// ConsoleFleet is how this box's edge reaches its console for fleet
+	// boxes' calls (hub console spec §8): root's record, the socket's live
+	// readiness and the edge's last box call. nil on a box with neither a
+	// console nor a box call.
+	ConsoleFleet *ConsoleFleet
 	// SeedsFloor is the box's seeds protocol floor as it advertises it in
 	// the edges file, so the console can read the same facts for a fleet
 	// (seeded-create D3). nil when the box did not say.
@@ -417,6 +423,24 @@ type ConfigRefusal struct {
 	Since  time.Time `json:"since"`
 	Last   time.Time `json:"last"`
 	Count  int       `json:"count"`
+}
+
+// ConsoleFleet is the hub console spec §8's heartbeat block: root's
+// console fleet record (nil when root has written none or it does not
+// decode), whether the console's fleet socket would take a box call now
+// and, if not, why, and the edge's last box call: the source it used
+// (env, socket, route-scan), its result ("ok" or the status code) and
+// when. Source empty: no call since the edge started. It only reports;
+// nothing reads it as authority.
+//
+// PRIVATE, like everything under Box.Metrics.
+type ConsoleFleet struct {
+	Record       *consolefleet.Record `json:"record,omitempty"`
+	SocketReady  bool                 `json:"socket_ready"`
+	SocketReason string               `json:"socket_reason,omitempty"`
+	Source       string               `json:"source,omitempty"`
+	Result       string               `json:"result,omitempty"`
+	At           time.Time            `json:"at,omitzero"`
 }
 
 // NamedUnitsStatus is root's record of its last named-units step: which
@@ -878,6 +902,8 @@ type BoxMetrics struct {
 	// carried in the heartbeat the agent already publishes. Omitted when root
 	// has written none.
 	NamedUnits *NamedUnitsStatus `json:"named_units,omitempty"`
+	// ConsoleFleet is Probes.ConsoleFleet. Omitted when nil.
+	ConsoleFleet *ConsoleFleet `json:"console_fleet,omitempty"`
 	// SeedsFloor is Probes.SeedsFloor: the seeds protocol floor facts a
 	// fleet's seed door reads. Omitted when the box did not say.
 	SeedsFloor *SeedsFloorReport `json:"seeds_floor,omitempty"`
@@ -1323,7 +1349,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		len(routeDBBytes) > 0 || p.Layout != nil || len(p.ConfigRefusals) > 0 || len(p.ReleaseRefusals) > 0 || len(p.ProofWaits) > 0 || p.Rollout != nil || p.ConfigGuard != "" ||
 		p.Alerts != nil || p.GeoIP != nil || p.HeldStreams != nil || len(p.BuildStates) > 0 || p.BuildStatesErr != "" ||
 		p.DemoClaimSeedReady || p.DemoMovedReady || p.UpdateSettings != 0 || len(p.Updates) > 0 || len(p.Egress) > 0 || p.SizeCommittedMiB != nil ||
-		p.MailerArmed || p.OfflineMove != nil || p.NamedUnits != nil || p.SeedsFloor != nil {
+		p.MailerArmed || p.OfflineMove != nil || p.NamedUnits != nil || p.SeedsFloor != nil || p.ConsoleFleet != nil {
 		var capabilities []string
 		if p.DemoClaimSeedReady {
 			capabilities = append(capabilities, seeds.DemoClaimCapability)
@@ -1384,6 +1410,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 			MailerArmed:      p.MailerArmed,
 			OfflineMove:      p.OfflineMove,
 			NamedUnits:       p.NamedUnits,
+			ConsoleFleet:     p.ConsoleFleet,
 			SeedsFloor:       p.SeedsFloor,
 		}
 	}

@@ -351,6 +351,10 @@ type systemBoxRow struct {
 	InstanceID  string                   `json:"instance_id"`
 	HeartbeatAt time.Time                `json:"heartbeat_at"`
 	NamedUnits  *status.NamedUnitsStatus `json:"named_units"`
+	// ConsoleFleet is how the box's edge reaches its console for fleet
+	// boxes' calls (hub console spec §8). nil on a box with neither, or
+	// from a console before the field.
+	ConsoleFleet *status.ConsoleFleet `json:"console_fleet"`
 }
 
 // systemStatusResponse is the whole picture in one read. Partial says the box
@@ -627,6 +631,7 @@ func runSystemStatus(args []string) {
 // console.
 func printSystemStatus(w io.Writer, resp systemStatusResponse, channel string) {
 	c := colorFor(w)
+	now := time.Now()
 	for _, ch := range []string{"canary", "stable"} {
 		if channel != "" && ch != channel {
 			continue
@@ -691,7 +696,34 @@ func printSystemStatus(w io.Writer, resp systemStatusResponse, channel string) {
 			fmt.Fprintf(w, "  %s %s: %s", c.bad(b.System.Outcome), b.System.Version, b.System.Reason)
 		}
 		fmt.Fprintln(w)
+		for _, line := range consoleFleetLines(c, b.ConsoleFleet, now) {
+			fmt.Fprintln(w, line)
+		}
 	}
+}
+
+// consoleFleetLines is a box's console fleet block under its line (hub
+// console spec §8; UX pass in docs/superpowers/notes/copy/
+// hub-console-socket.md): the last box call's result first, then its
+// source and age, and a second line only when the socket is not ready.
+func consoleFleetLines(c colors, f *status.ConsoleFleet, now time.Time) []string {
+	if f == nil {
+		return nil
+	}
+	var lines []string
+	if f.Source == "" {
+		lines = append(lines, "  console  no call yet")
+	} else {
+		result := c.ok(f.Result)
+		if f.Result != "ok" {
+			result = c.bad(f.Result)
+		}
+		lines = append(lines, fmt.Sprintf("  console  %s · %s · %s", result, strings.ReplaceAll(f.Source, "-", " "), agoText(now, f.At)))
+	}
+	if !f.SocketReady {
+		lines = append(lines, "  "+c.warn("socket not ready")+": "+f.SocketReason)
+	}
+	return lines
 }
 
 // ---- carlos system rollback --------------------------------------------

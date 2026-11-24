@@ -818,3 +818,35 @@ func TestAPISystemStatusRowsCarryInstanceAndNamedUnits(t *testing.T) {
 		t.Errorf("plain row = %v, want instance_id \"\" and named_units null", plain)
 	}
 }
+
+// TestAPISystemStatusRowsCarryConsoleFleet: the hub console block (hub
+// console spec §8) reaches each box's row as the heartbeat carried it, and
+// a box without it has a null field, not a missing one.
+func TestAPISystemStatusRowsCarryConsoleFleet(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-console-fleet")
+	at := time.Now().UTC().Truncate(time.Second)
+	cf := &status.ConsoleFleet{SocketReason: "lstat /run/carlos-console: no such file or directory", Source: "env", Result: "ok", At: at}
+	b := status.CollectBox(nil, status.Probes{Release: "v0.25.0", Platform: "linux-arm64", ConsoleFleet: cf}, at)
+	b.Label = "hub"
+	if err := status.WriteBox(context.Background(), fx.rel, b); err != nil {
+		t.Fatal(err)
+	}
+	seedBox(t, fx, "plain", "linux-arm64", "stable", "v0.25.0")
+	st, out := getJSON(t, fx.ts.URL+"/api/cli/system/status", owner)
+	if st != http.StatusOK {
+		t.Fatalf("status = %d %v", st, out)
+	}
+	rows := map[string]map[string]any{}
+	for _, r := range out["boxes"].([]any) {
+		row := r.(map[string]any)
+		rows[row["label"].(string)] = row
+	}
+	got, ok := rows["hub"]["console_fleet"].(map[string]any)
+	if !ok || got["source"] != "env" || got["result"] != "ok" || got["socket_ready"] != false || got["socket_reason"] != cf.SocketReason {
+		t.Fatalf("console_fleet = %v", rows["hub"]["console_fleet"])
+	}
+	if v, present := rows["plain"]["console_fleet"]; !present || v != nil {
+		t.Fatalf("plain row console_fleet = %v (present %v), want null", v, present)
+	}
+}

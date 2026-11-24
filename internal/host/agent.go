@@ -1378,7 +1378,9 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// the loop always sees the CURRENT probe set: Reload replaces probers
 		// behind this handle without the heartbeat needing to be re-wired.
 		setUpstreamSource(e.UpstreamStates)
-		setReplicaSource(e.ReplicaSnapshots)
+		// The replica snapshots, and how the edge reaches the console for
+		// fleet boxes' calls (hub console spec §8), the same way.
+		publishReplicaSources(e)
 		// The GeoIP block for the heartbeat (geoip spec §5.5), the same way.
 		geoIPSource.Store(e.GeoIPState)
 		heldStreamsSource.Store(e.HeldStreamsForStatus)
@@ -5311,6 +5313,10 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 		// Root's named-units record, read from its public store; nil when
 		// absent or unreadable. No bucket request.
 		p.NamedUnits = namedUnitsStatusProbe()
+		// The console fleet block (hub console spec §8): root's record from
+		// its public store, the socket's readiness and the edge's last box
+		// call. No store request.
+		p.ConsoleFleet = consoleFleetProbe()
 
 		// A fleet box (CARLOS_FLEET set) never gets here as a contender: it
 		// self-reports only, never attempting the election at all — no
@@ -6173,6 +6179,13 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 	// before the release key parse, which can end the pass, so an install
 	// is never left unreported. Never fatal.
 	namedUnits := runNamedUnitsStep(ctx)
+	// The console step (hub console spec §4): give console.service the
+	// runtime directory its fleet socket lives in, and record whether the
+	// console holds it alone, the one fact the edge's socket selection reads.
+	// Here for the same reasons as the named-units step: full and
+	// config-only passes alike, before the release key parse can end the
+	// pass. Never fatal.
+	adoptConsoleFleetStep(ctx)
 	// Parsed here, before config sync, exactly as the full pass always has
 	// (a box with an unusable release key must die before it converges
 	// anything), but SKIPPED entirely for -config-only: that mode never

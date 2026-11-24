@@ -48,6 +48,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/apperr"
 	"github.com/carlosframework/platform/internal/cliflag"
+	"github.com/carlosframework/platform/internal/consolefleet"
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/democlaim"
 	"github.com/carlosframework/platform/internal/edgeguard"
@@ -118,9 +119,18 @@ type Edge struct {
 	// replicaConsole forwards fleet replica calls to the operator-configured
 	// console endpoint (replicaConsoleAddrEnv); nil uses the accountless
 	// console.service route. Set before serving.
-	replicaConsole   http.Handler
-	haIngress        atomic.Pointer[haIngressLookup]
-	haIngressBlocked atomic.Pointer[map[string]bool]
+	replicaConsole http.Handler
+	// consoleFleet and consoleFleetProxy are the console's fleet socket
+	// (hub console spec §6), used when replicaConsole is nil and root's
+	// record says the console holds its directory alone. consoleFleetReason
+	// is the last reason it was not used, so each is logged once;
+	// lastReplicaCall is the last box call for the heartbeat.
+	consoleFleet       consoleFleetSource
+	consoleFleetProxy  http.Handler
+	consoleFleetReason atomic.Pointer[string]
+	lastReplicaCall    atomic.Pointer[ReplicaConsoleCall]
+	haIngress          atomic.Pointer[haIngressLookup]
+	haIngressBlocked   atomic.Pointer[map[string]bool]
 	// ReplicaProbe is configured before the first syncReplicaProbes call.
 	// Nil uses the private box landing over the existing tunnel transport.
 	ReplicaProbe  func(context.Context, string, string) (replicas.Copy, error)
@@ -665,6 +675,7 @@ func newEdge(reg *registry.Registry, act Activator, hold localHold) (*Edge, erro
 		held: newHeldSet(DefaultHeldConfig)}
 	e.geo = geo.NewSwappable()
 	e.geoLookup = e.geo.Lookup
+	e.withConsoleFleet(productionConsoleFleet())
 	e.guardMint = e.mintRef
 	// Generations (zero-downtime spec §7.2), before the startup Reload so
 	// its first table build already proxies through them.
@@ -2252,7 +2263,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			e.door.ServeHTTP(w, r)
 			return
 		}
-		if boxConsolePath(r) {
+		if consolefleet.BoxDoor(r) {
 			e.serveReplicaConsole(w, r)
 			return
 		}

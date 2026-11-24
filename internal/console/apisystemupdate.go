@@ -1092,11 +1092,16 @@ func (s *Server) handleAPISystemStatus(w http.ResponseWriter, r *http.Request) {
 		// prints root's last named-units record beside the heartbeat's age.
 		row := map[string]any{"label": b.Label, "region": b.Region, "stale": status.BoxStale(b, now, status.SnapshotPeriod),
 			"platform": "", "channel": "", "release": "", "target": "", "system": nil,
-			"instance_id": "", "heartbeat_at": b.GeneratedAt, "named_units": nil}
+			"instance_id": "", "heartbeat_at": b.GeneratedAt, "named_units": nil, "console_fleet": nil}
 		if b.Metrics != nil {
 			row["instance_id"] = b.Metrics.InstanceID
 			if b.Metrics.NamedUnits != nil {
 				row["named_units"] = b.Metrics.NamedUnits
+			}
+			// How the box's edge reaches its console for fleet boxes'
+			// calls (hub console spec §8); carlos system status prints it.
+			if b.Metrics.ConsoleFleet != nil {
+				row["console_fleet"] = b.Metrics.ConsoleFleet
 			}
 			ch := b.Metrics.SystemChannel
 			if ch == "" {

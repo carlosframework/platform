@@ -984,7 +984,8 @@ func serve() {
 	// line fails its restart — and the adopt pass rolls the symlink back and
 	// starts the previous version, instead of stamping a build that never
 	// served (internal/release/adopt.go).
-	stop.attach(httpSrv)
+	// The fleet socket too, answering only the box doors (fleetsocket.go).
+	attachWithFleetSocket(stop, httpSrv)
 	handOff()
 	if err := NotifyReady(); err != nil {
 		log.Printf("console: notifying systemd of readiness: %v", err)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -56,7 +57,11 @@ const (
 // without waiting for it, but a release request already sent to the store
 // cannot be called back, so the lease may be released anyway.
 type consoleStop struct {
-	srv            *http.Server // nil until serving: a stop before it has no requests to drain
+	srv *http.Server // nil until serving: a stop before it has no requests to drain
+	// also are listeners srv serves beside the main one (the fleet socket):
+	// one Shutdown closes and drains them all, and a failure of one is
+	// logged, never the console's exit.
+	also           []net.Listener
 	reqs           *requests
 	cancelRequests context.CancelFunc
 
@@ -131,6 +136,13 @@ func (p *consoleStop) untilServing(sigs <-chan os.Signal, exit func(int)) (handO
 // cut something (the log names it); 1 after a second signal or when Serve
 // itself failed.
 func (p *consoleStop) serve(ln net.Listener, sigs <-chan os.Signal) int {
+	for _, l := range p.also {
+		go func() {
+			if err := p.srv.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				p.logf("console: %s stopped serving: %v; the main listener carries on", l.Addr(), err)
+			}
+		}()
+	}
 	served := make(chan error, 1)
 	go func() { served <- p.srv.Serve(ln) }()
 	code := 0

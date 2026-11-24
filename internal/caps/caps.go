@@ -94,6 +94,21 @@ var reservedRuntimeDir = map[string]bool{
 	"initctl": true,
 }
 
+// ReservedRuntimeDir is the one decision on which /run directory names no
+// app may own: the reservedRuntimeDir list, systemd's systemd- prefix, and
+// the platform's carlos- prefix (Paul, 2026-11-24; the hub console spec
+// §4a). The platform's own directories live under carlos-: carlos-runsc for
+// gVisor, and carlos-console, where the console binds the socket the edge
+// hands fleet boxes' bearer tokens to. An app holding /run/carlos-console
+// while the console is down could bind that socket itself, so the prefix
+// is closed to every runtime_dir. ValidCapabilities calls this, and ship,
+// adopt, converge and render all go through ValidCapabilities;
+// TestRuntimeDirectoryRenderSites fails if RuntimeDirectory= is spelled
+// anywhere that does not.
+func ReservedRuntimeDir(name string) bool {
+	return reservedRuntimeDir[name] || strings.HasPrefix(name, "systemd-") || strings.HasPrefix(name, "carlos-")
+}
+
 // reservedPort is bound absolutely and is never grantable, typo or not
 // (spec §7): the edge's own ports and the box's SSH.
 var reservedPort = map[int]bool{22: true, 80: true, 443: true}
@@ -352,7 +367,7 @@ func ValidCapabilities(app string, s *Set) error {
 		if !tokenRe.MatchString(s.RuntimeDir) {
 			return fmt.Errorf("capabilities: runtime_dir %q must match ^[a-z][a-z0-9-]{0,31}$", s.RuntimeDir)
 		}
-		if reservedRuntimeDir[s.RuntimeDir] || strings.HasPrefix(s.RuntimeDir, "systemd-") {
+		if ReservedRuntimeDir(s.RuntimeDir) {
 			return fmt.Errorf("capabilities: runtime_dir %q is a reserved name", s.RuntimeDir)
 		}
 	}

@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -808,6 +809,43 @@ func scanClaims(etcDir, exceptHost string) (map[int]string, map[string]string) {
 		}
 	}
 	return ports, dirs
+}
+
+// RuntimeDirClaimant reports whether a capability drop-in on this box
+// claims /run/<name>, and whose: root's console step asks it about
+// carlos-console, which ValidCapabilities now refuses but a drop-in
+// written before the refusal could still hold (converge leaves a refused
+// manifest's drop-ins as they are). It reads the same generated paths
+// scanClaims does, with no host excepted, but fails closed where
+// scanClaims skips: a systemd directory or a drop-in it cannot read is
+// answered as claimed (host "?"), since root cannot show the name is free.
+func RuntimeDirClaimant(etcDir, name string) (host string, ok bool) {
+	ents, err := os.ReadDir(etcDir)
+	if err != nil {
+		return "?", true
+	}
+	for _, e := range ents {
+		if !e.IsDir() {
+			continue
+		}
+		h, kind, isUnit := parseUnitDir(e.Name())
+		if !isUnit || kind != "service" {
+			continue
+		}
+		b, exists, _, err := readDropIn(filepath.Join(etcDir, e.Name(), DropInName))
+		if err != nil {
+			return "?", true
+		}
+		if !exists {
+			continue
+		}
+		for _, line := range strings.Split(string(b), "\n") {
+			if v, found := strings.CutPrefix(line, "RuntimeDirectory="); found && slices.Contains(strings.Fields(v), name) {
+				return h, true
+			}
+		}
+	}
+	return "", false
 }
 
 // listenStreamPort reads the port out of a ListenStream= value. This package
