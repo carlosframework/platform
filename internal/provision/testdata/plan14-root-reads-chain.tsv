@@ -288,3 +288,4 @@ plan14-root-reads-parent-delegation-1383.tsv	841361b89e20c3763149e8784cdebb037dc
 plan14-root-reads-alias-publish-precert-1293.tsv	c25a6eac6ece70098b052b6451deff684c29ff8cfcd24ba37625f01028dedf88
 plan14-root-reads-domain-transfers.tsv	c25a6eac6ece70098b052b6451deff684c29ff8cfcd24ba37625f01028dedf88
 plan14-root-reads-console-addr-from-install.tsv	f273b5cb7bbf37b6dca4bb964a9293cbec15b14c1c0a19b9010c177f20789a86
+plan14-root-reads-instance-ready-before-wake.tsv	aa953b1a43009c8208e44c67f5b8127ae1914b15d8b8822bcf16b19a6abdf121

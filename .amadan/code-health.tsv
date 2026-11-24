@@ -2177,7 +2177,7 @@ func-lines	.	TestFleetAppServesThroughTheHub	-	408
 func-lines	.	runDeploy	-	329
 func-lines	.	runRoute	-	519
 func-lines	cmd/console	serve	-	367
-func-lines	internal/activator	(*Service).doWakeOnce	-	570	# raised: #1290 step 2c, the one call that protects the database before the seed, release commands and the process start (body in replicatebeforestart.go)
+func-lines	internal/activator	(*Service).doWakeOnce	-	571	# raised: step 0.69, the one call that delivers an instance's config before its wake is planned (body in configbeforewake.go); before it, #1290 step 2c
 func-lines	internal/analytics	Prune	-	343
 func-lines	internal/appconfig	SyncExecWithCallbacks	-	320
 func-lines	internal/console	(*Server).handleAPIInstanceCreate	-	769
@@ -2205,7 +2205,7 @@ func-lines	internal/host	plan14RequiredArtifactsRootRunner	-	374
 func-lines	internal/host	plan14TimerIntention	-	315
 func-lines	internal/host	plan14TimerIntention.func1	-	311
 func-lines	internal/host	rootFilesSeedIsolatedWitness	-	308
-func-lines	internal/host	runAgent	-	688	# raised: #1290 sets the agent continuity directory beside the HA obligation store, where every exec-backend store is configured
+func-lines	internal/host	runAgent	-	689	# raised: sets the activator's ConfigBeforeWake beside BeforeExec, where every wake hook is set before Start (body in configbeforewake.go); before it, #1290's continuity directory
 func-lines	internal/host	runFilesSeedPreparationWithLive	-	390
 func-lines	internal/host	runServingParkPeerNamespace	-	538
 func-lines	internal/host	testRootMigrationBootstrap	-	364
@@ -2220,7 +2220,7 @@ func-lines	internal/release	adoptHost	-	494
 func-lines	internal/team	TestFixture	-	421
 file-lines	.	apimode.go	-	4184
 file-lines	.	apimode_test.go	-	3530	# raised: fdc912b (batch 2, #1123) landed before the ratchet; tests for the system update refusals
-file-lines	internal/activator	activator.go	-	3783	# raised: #1290 step 2c, the call to protectBeforeStart (its body and interface live in replicatebeforestart.go)
+file-lines	internal/activator	activator.go	-	3785	# raised: the Service.ConfigBeforeWake field and doWakeOnce's one call to it (the body lives in configbeforewake.go); before it, #1290 step 2c
 file-lines	internal/activator	activator_test.go	-	5471
 file-lines	internal/console	server.go	-	4223	# raised: domain transfers Task 6, Config.LookupNS, LookupDS and DNSServer (the brief puts them on Config) and the transfer engine clock seam on Server
 file-lines	internal/host	agent.go	-	3214

@@ -1618,6 +1618,25 @@ type Service struct {
 	// and fail OPEN, since a read error must not stop legitimate bindings.
 	OnWake func(rt registry.Route)
 
+	// ConfigBeforeWake, when set, is given each wake's route before the
+	// wake is planned, so the agent can put the instance's config file in
+	// place while nothing of the wake has read it: the planner snapshots
+	// the delivered revision (WakePlan.ConfigRev) and the spawn reads the
+	// file, both after this. Without it a new instance's first process
+	// started before config sync had written its file, ran without its
+	// config, and was restarted onto it seconds later. It answers nothing:
+	// a delivery that fails leaves the wake as it was before the hook
+	// existed, and config sync delivers and restarts as it always has. A
+	// hold swap's pinned wake and a fallback's second pass are not asked:
+	// the instance's file was settled before either. Nor is a wake with
+	// host writes on (doClaimWake), which leaves doWakeOnce before this
+	// step: such a box keeps the old first wake. It is never called with
+	// a.mu held, so it may use Service's own locking reads (the agent's
+	// reaches Owns, through the scheduler's ConfigDelivered); it must not
+	// wait on this wake. Set before Start, like OnWake; nil (every unit
+	// test, a box with no config to deliver) asks nothing.
+	ConfigBeforeWake func(ctx context.Context, rt registry.Route)
+
 	// Planner, when set, says which build each wake boots (zero-downtime
 	// spec §8.2). The rollout manager sets it with CARLOS_SWAP=overlap; nil
 	// keeps today's wake from the live link. It is called without a.mu held.
@@ -2845,6 +2864,11 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (*wokenInstance, 
 			}
 		}
 	}
+
+	// 0.69. The instance's config is delivered before anything of this wake
+	// reads it (ConfigBeforeWake): before the planner, whose plan carries
+	// the delivered revision, and so before the lease and the spawn.
+	a.configBeforeWake(ctx, e, rt)
 
 	// 0.7. Which build this wake boots (zero-downtime spec §8.2). A hold
 	// swap's pinned wake (e.pin) already knows; everything else asks the

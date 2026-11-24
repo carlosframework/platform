@@ -771,6 +771,10 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// store that failed to start refuses every spawn (never "run
 		// unrecorded"). Set before Start, like Routes.
 		svc.BeforeExec = sandboxExecGate(sandboxEffective, sandboxErr, reg.Get, eb.ConfigGate, demoPolicyHook(os.Getenv, reg, eb.Control, buildStateHook(bs, bsErr)))
+		// An instance's config file is in place before its wake is planned
+		// (configbeforewake.go), so a new instance's first process is the
+		// configured one. Set before Start, like Routes.
+		svc.ConfigBeforeWake = configBeforeWake(reg, dd, claims.Writes)
 		// The held wake check (settings spec §4.3 rule 3): a held instance
 		// never wakes on an installed build other than its target. The copy
 		// is refreshed before every wake that could be held (wakeTarget), and
@@ -2004,7 +2008,7 @@ func configSyncLoop(reg *registry.Registry, svc *activator.Service, dd string, w
 // next hourly pass. Serializing in-process closes that outright; the root
 // adopt path is a different process writing a different namespace
 // (/etc/carlos/apps) and is not this mutex's problem.
-var configSyncMu sync.Mutex
+var configSyncMu = make(passLock, 1)
 
 // syncExecSerialized is the one way either config loop runs SyncExec — the
 // mutex lives in a shared wrapper, not at the call sites, so a future third
@@ -2020,32 +2024,7 @@ func syncExecSerialized(ctx context.Context, reg *registry.Registry, store relea
 func syncExecSerializedFiltered(ctx context.Context, keep func(registry.Route) bool, reg *registry.Registry, store release.Store, priv *ecdh.PrivateKey, dd string, svc *activator.Service, writes ...hostwrite.Config) error {
 	configSyncMu.Lock()
 	defer configSyncMu.Unlock()
-	pending := map[string]string{}
-	outcomes := map[string]bool{}
-	opts := []appconfig.SyncOption{
-		appconfig.SkipFenced(func(host string) bool { return layout.JournalPresent(dd, host) }),
-		appconfig.WhenInstanceDirAbsent(func(host, dir string) { pending[host] = dir }),
-		appconfig.WithHostOutcome(func(host string, done bool) { outcomes[host] = done }),
-	}
-	if keep != nil {
-		opts = append(opts, appconfig.WithRouteFilter(keep))
-	}
-	for _, cfg := range writes {
-		opts = append(opts, appconfig.WithHostWrite(cfg))
-	}
-	// CARLOS_SWAP=overlap: the scheduler restarts, paced, and acknowledges a
-	// revision once it is active; refusing: no restart. configSyncMu above
-	// is what makes ConfigDelivered serial per host.
-	var err error
-	if cb, ok := rolloutConfigCallbacks(ctx, store, configLegs{awake: managedAwake(svc, reg), restart: bounce(svc)}); ok {
-		err = appconfig.SyncExecWithCallbacks(ctx, reg, store, priv, dd, os.Getenv("PLATFORM_APPS_DOMAIN"), cb, opts...)
-	} else {
-		err = appconfig.SyncExec(ctx, reg, store, priv, dd, bounce(svc), os.Getenv("PLATFORM_APPS_DOMAIN"), configAckFunc(ctx, store, "agent"), opts...)
-	}
-	// A filtered pass names only the routes it kept, so it is never
-	// complete: a host it left out keeps its wait (pendingDirs.record).
-	configDirsPending.record(pending, outcomes, err == nil && keep == nil)
-	return err
+	return syncExecLocked(ctx, ctx, keep, reg, store, priv, dd, configLegs{awake: managedAwake(svc, reg), restart: bounce(svc)}, nil, writes...)
 }
 
 // configDirsPending is what the last config pass could not write because a

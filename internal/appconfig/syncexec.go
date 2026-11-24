@@ -650,7 +650,7 @@ func SyncExecWithCallbacks(ctx context.Context, reg *registry.Registry, s releas
 				hostCallbacks.Delivered = nil
 			}
 		}
-		err := syncExecHostClaimed(ctx, selected[rt.Host], rt, m, Key(k.acct, k.app), priv, dataDir, hostBounce, header, instETag, ack, hostCallbacks)
+		err := syncExecHostMaking(ctx, o.makeDir && !hostWrites.Enabled, selected[rt.Host], rt, m, Key(k.acct, k.app), priv, dataDir, hostBounce, header, instETag, ack, hostCallbacks)
 		// A nested row's bundle lives in its instance directory, which the
 		// activator makes at the first wake. Before then the write cannot
 		// land, so the row is named and the pass goes on to the other
@@ -786,6 +786,7 @@ type syncOptions struct {
 	fenced         func(host string) bool
 	keep           func(rt registry.Route) bool
 	dirAbsent      func(host, dir string)
+	makeDir        bool
 	outcome        func(host string, done bool)
 	hostWrites     hostwrite.Config
 	hostWriteCount int
@@ -814,6 +815,23 @@ func (o *syncOptions) kept(rt registry.Route) bool { return o.keep == nil || o.k
 // (harness Run 9, finding 6).
 func WhenInstanceDirAbsent(dirAbsent func(host, dir string)) SyncOption {
 	return func(o *syncOptions) { o.dirAbsent = dirAbsent }
+}
+
+// MakeInstanceDir makes SyncExec create a nested row's instance directory
+// when the row has a bundle to write and the directory is not there, in
+// place of naming the row and leaving it (WhenInstanceDirAbsent). It is for
+// the pass a wake runs before it plans (the agent's configBeforeWake): that
+// wake's prepare would make the same directory, with the same mode, a
+// moment later, and by then its first process has started without the
+// bundle. The directory is made only when the pass has a file to write: a
+// row with no instance overlay whose bundle renders nothing gets no file
+// and leaves no directory behind. A row that has an instance overlay gets
+// its file even when the render is empty (renderExecConfigBefore's
+// keepAbsent is off for it), so its directory is made for an empty file.
+// Every other pass leaves the directory to the activator, as before. Not
+// under host writes: there the row is named and left, as before.
+func MakeInstanceDir() SyncOption {
+	return func(o *syncOptions) { o.makeDir = true }
 }
 
 func WithHostWrite(cfg hostwrite.Config) SyncOption {
@@ -883,6 +901,15 @@ func execRouteBase(rt registry.Route) bool {
 // shape).
 func execSyncable(rt registry.Route) bool {
 	return execRouteBase(rt) && rt.Socket != ""
+}
+
+// ExecSpawned reports whether rt is a route the activator spawns and this
+// sweep always delivers a config file for: a socket instance or a sidecar
+// (execSyncable, execSidecarCandidate). It is the sweep's own scope, for
+// the agent's pass before a wake (configBeforeWake): a route outside it is
+// never named by a pass, so that pass has nothing to do for it.
+func ExecSpawned(rt registry.Route) bool {
+	return execSyncable(rt) || execSidecarCandidate(rt)
 }
 
 // execAddrCandidate: the TCP-addr exec shape (issue #18) — an
@@ -1382,6 +1409,28 @@ func syncExecHostClaimed(ctx context.Context, work hostwrite.Work, rt registry.R
 		return callbacks.acknowledge(ctx, hostwrite.Selection{Host: rt.Host, Work: work, Identity: id}, a)
 	}
 	return nil
+}
+
+// syncExecHostMaking is syncExecHostClaimed for a pass that may make a
+// nested row's instance directory (MakeInstanceDir; makeDir false is
+// syncExecHostClaimed alone). The wake that runs such a pass is about to
+// make this directory itself, so it is made here, as the activator's
+// prepare makes it (os.MkdirAll, 0700), and the write is tried once more.
+// The absent answer comes back only from the write, before anything is
+// delivered, restarted or acknowledged, so nothing runs twice. A directory
+// that cannot be made leaves the absent answer standing, and the pass names
+// the row and goes on as it does without the option.
+func syncExecHostMaking(ctx context.Context, makeDir bool, work hostwrite.Work, rt registry.Route, m *Manifest, key string, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error, header, instETag string, ack func(ConfigAck), callbacks Callbacks) error {
+	err := syncExecHostClaimed(ctx, work, rt, m, key, priv, dataDir, bounce, header, instETag, ack, callbacks)
+	if !makeDir || !errors.Is(err, errInstanceDirAbsent) {
+		return err
+	}
+	dir := filepath.Dir(ConfigEnvPath(dataDir, rt))
+	if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
+		fmt.Printf("  %s: make instance directory %s: %v\n", rt.Host, dir, mkErr)
+		return err
+	}
+	return syncExecHostClaimed(ctx, work, rt, m, key, priv, dataDir, bounce, header, instETag, ack, callbacks)
 }
 
 // errInstanceDirAbsent is a nested row's write that found no instance

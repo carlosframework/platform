@@ -345,6 +345,39 @@ func TestAWakeActivatesTheConfigItStartedWith(t *testing.T) {
 	}
 }
 
+// Production, 2026-11-24: a new instance's first generation ran without its
+// config and was swapped for a configured one seconds later ("config
+// change"). The agent now delivers the file inside the wake, before the
+// wake is planned (activator.Service.ConfigBeforeWake). The scheduler hears
+// that delivery while the instance is waking, so it queues a config
+// attempt; the plan made right after carries the revision, and the wake's
+// healthy event activates it. Nothing is left pending, so no swap follows.
+func TestAConfigDeliveredBeforeItsWakeIsPlannedLeavesNoAttempt(t *testing.T) {
+	h := newHarness(t, "a")
+	h.pass()
+	h.act.mu.Lock()
+	delete(h.act.gens, "a")
+	h.act.owned["a"] = true // waking: the activator has an entry, nothing serves yet
+	h.act.mu.Unlock()
+	h.m.ConfigDelivered("a", "sha256:c1")
+	if !h.m.Status().Hosts["a"].ConfigPending {
+		t.Fatal("a delivery to a waking instance queued nothing: the test no longer models the wake")
+	}
+	rt := h.rows.get("a")
+	p := h.m.Plan(context.Background(), rt)
+	if p.ConfigRev != "sha256:c1" {
+		t.Fatalf("plan.ConfigRev = %q: the plan made after the delivery does not carry it", p.ConfigRev)
+	}
+	h.m.OnGen(activator.GenEvent{Kind: activator.GenHealthy, Route: rt, Gen: activator.Gen{Build: "v1", Digest: "sha-v1"},
+		Token: p.Token, ConfigRev: p.ConfigRev})
+	if h.m.Status().Hosts["a"].ConfigPending {
+		t.Fatal("the config the wake started with is still pending: a swap would restart the instance onto it")
+	}
+	if calls, _, _ := h.act.snapshot(); len(calls) != 0 {
+		t.Fatalf("attempts %+v: the wake's own config got a restart", calls)
+	}
+}
+
 // Spec §8.1: a sleeping instance needs no config attempt. Its next wake
 // starts with the delivered file, and config sync's ack goes out at
 // delivery, as today, marked Hibernating.
