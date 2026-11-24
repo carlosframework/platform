@@ -7,16 +7,13 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"os"
 	"time"
 
-	"github.com/carlosframework/platform/internal/alerting"
 	"github.com/carlosframework/platform/internal/billing"
 	"github.com/carlosframework/platform/internal/domainreg"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/registrar"
 	"github.com/carlosframework/platform/internal/zonehost"
-	"golang.org/x/net/publicsuffix"
 )
 
 func (s *Server) domainBuyReady() bool {
@@ -43,88 +40,37 @@ func domainBuyUnavailable() *doorRefusal {
 // §8): buying creates a payment customer, and a linked account never gets
 // one. Every caller has already answered 404 when buying is off.
 func (s *Server) admitDomainBuy(ctx context.Context, acct *Account, name string, country ...string) (domainreg.Quote, *doorRefusal) {
-	if ref := s.linkedDomainBuyRefusal(ctx, acct); ref != nil {
+	a, ref := s.admitDomainDoor(ctx, acct, name, PurchaseKindBuy, country...)
+	if ref != nil {
 		return domainreg.Quote{}, ref
 	}
-	if !s.domainBuyReady() {
-		return domainreg.Quote{}, &doorRefusal{Status: http.StatusNotFound}
+	if a.own != nil {
+		return domainreg.Quote{Domain: a.own.Domain, Currency: a.own.Currency, Price: a.own.Amount}, nil
 	}
-	if ref := s.customDomainRefusal(acct, name); ref != nil {
-		if ref.Status == http.StatusConflict {
-			return domainreg.Quote{}, domainBuyStateRefusal("plan", http.StatusConflict)
-		}
-		return domainreg.Quote{}, ref
-	}
-	name, err := domainreg.Normalize(name)
-	if err != nil {
-		return domainreg.Quote{}, domainBuyErrorRefusal(err)
-	}
-	own, err := s.ownLiveDomainPurchase(ctx, acct.ID, name)
-	if err != nil {
-		return domainreg.Quote{}, domainBuyUnavailable()
-	}
-	if own != nil {
-		return domainreg.Quote{Domain: own.Domain, Currency: own.Currency, Price: own.Amount}, nil
-	}
-	b, err := s.store.BillingAccount(acct.ID)
-	if err != nil {
-		return domainreg.Quote{}, domainBuyStateRefusal("billingSetup", http.StatusServiceUnavailable)
-	}
-	currency := ""
-	if b != nil {
-		currency = b.Currency
-	}
-	if currency == "" {
-		location := ""
-		if len(country) > 0 {
-			location = country[0]
-		}
-		currency, err = s.billing.cfg.Book.ChooseCurrency("", location)
-		if err != nil {
-			return domainreg.Quote{}, domainBuyStateRefusal("currency", http.StatusUnprocessableEntity)
-		}
-	}
-	suffix, _ := publicsuffix.PublicSuffix(name)
-	tld, offered := s.cfg.DomainCatalog.TLDs[suffix]
-	if !offered {
+	name, currency, suffix := a.name, a.currency, a.suffix
+	if !a.offered {
 		return domainreg.Quote{}, domainBuyErrorRefusal(domainreg.ErrTLDNotOffered)
 	}
-	if tld.Register[currency] <= 0 {
+	if a.tld.Register[currency] <= 0 {
 		return domainreg.Quote{}, domainBuyStateRefusal("currency", http.StatusUnprocessableEntity)
 	}
 	if !s.domainChecks.allow(acct.ID) {
 		return domainreg.Quote{}, &doorRefusal{Status: http.StatusTooManyRequests, Msg: domainBuyCopy["rate"]}
 	}
-	a, err := s.cfg.Registrar.Check(ctx, name)
+	av, err := s.cfg.Registrar.Check(ctx, name)
 	if err != nil {
 		return domainreg.Quote{}, s.domainBuyRegistrarRefusal(ctx, acct, name, err)
 	}
-	if !a.Available {
+	if !av.Available {
 		return domainreg.Quote{}, claimRefusal(name, domains.ErrHostUnavailable)
 	}
-	for _, host := range []string{name, "www." + name} {
-		if s.domainHostDenied(host, acct.Sqid) {
-			return domainreg.Quote{}, claimRefusal(host, domains.ErrHostUnavailable)
-		}
-		if ref := s.heldElsewhere(ctx, host, acct.Sqid, ""); ref != nil {
-			if ref.Status == http.StatusConflict {
-				log.Printf("console: domain purchase: account=%s domain=%s reason=claim held elsewhere", acct.Sqid, name)
-			}
-			return domainreg.Quote{}, ref
-		}
-		_, err := domains.GetClaim(ctx, s.cfg.Releases, host)
-		if err == nil {
-			log.Printf("console: domain purchase: account=%s domain=%s reason=claim held elsewhere", acct.Sqid, name)
-			return domainreg.Quote{}, claimRefusal(host, domains.ErrHostUnavailable)
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return domainreg.Quote{}, domainBuyUnavailable()
-		}
+	if ref := s.domainHostsRefusal(ctx, acct, name, PurchaseKindBuy); ref != nil {
+		return domainreg.Quote{}, ref
 	}
 	if ref := s.liveDomainPurchaseRefusal(ctx, name); ref != nil {
 		return domainreg.Quote{}, ref
 	}
-	q, err := s.cfg.DomainCatalog.Quote(name, currency, a)
+	q, err := s.cfg.DomainCatalog.Quote(name, currency, av)
 	if errors.Is(err, domainreg.ErrCostAboveCeiling) {
 		s.purchaseRefusalAlert(ctx, acct, name, "cost:"+suffix, "registrar cost above ceiling")
 	}
@@ -178,9 +124,9 @@ func (s *Server) startDomainPurchase(ctx context.Context, acct *Account, app, na
 		return nil, "", nil, ref
 	}
 	name = q.Domain
-	own, err := s.ownLiveDomainPurchase(ctx, acct.ID, name)
-	if err != nil {
-		return nil, "", nil, domainBuyUnavailable()
+	own, ref := s.ownLivePurchaseOfKind(ctx, acct.ID, name, PurchaseKindBuy)
+	if ref != nil {
+		return nil, "", nil, ref
 	}
 	if own != nil {
 		if confirmed.Currency != q.Currency || confirmed.Price != q.Price {
@@ -208,76 +154,9 @@ func (s *Server) startDomainPurchase(ctx context.Context, acct *Account, app, na
 	if !contactOK || c.Validate() != nil {
 		return nil, "", nil, &doorRefusal{Status: http.StatusUnprocessableEntity, Msg: domainBuyCopy["contactError"]}
 	}
-	h, release, err := s.holdBilling(acct)
-	if err != nil {
-		return nil, "", nil, domainBuyStateRefusal("billingSetup", http.StatusServiceUnavailable)
-	}
-	// Choose and confirm under the same hold that creates the customer. A
-	// subscription may have fixed currency since admission read the account.
-	b, err := s.store.BillingAccount(acct.ID)
-	if err != nil {
-		release()
-		return nil, "", nil, domainBuyStateRefusal("billingSetup", http.StatusServiceUnavailable)
-	}
-	if b != nil && b.Currency != "" {
-		q.Currency = b.Currency
-	}
-	q.Price = s.cfg.DomainCatalog.TLDs[q.TLD].Register[q.Currency]
-	if q.Price <= 0 {
-		release()
-		return nil, "", nil, domainBuyStateRefusal("currency", http.StatusUnprocessableEntity)
-	}
-	if confirmed.Currency != q.Currency || confirmed.Price != q.Price {
-		release()
-		return nil, "", &q, domainBuyStateRefusal("priceChanged", http.StatusConflict)
-	}
-	count, err := s.store.PurchasesToday(acct.ID, time.Now())
-	if err != nil {
-		release()
-		return nil, "", nil, domainBuyUnavailable()
-	}
-	if count >= s.cfg.DomainCatalog.DailyCap {
-		release()
-		return nil, "", nil, &doorRefusal{Status: http.StatusTooManyRequests, Msg: domainPurchaseCopy.DailyCap}
-	}
-	balance, err := s.cfg.Registrar.Balance(ctx)
-	if err != nil {
-		release()
-		return nil, "", nil, s.domainBuyRegistrarRefusal(ctx, acct, name, err)
-	}
-	if balance.Currency != q.Cost.Currency || balance.Minor < q.Cost.Minor {
-		s.purchaseRefusalAlert(ctx, acct, name, "balance", "registrar balance")
-		release()
-		return nil, "", nil, domainBuyUnavailable()
-	}
-	_, err = s.paymentCustomerLocked(h, s.billingClock(ctx), acct, c.Country, c.PostalCode, true)
-	if err != nil {
-		release()
-		log.Printf("console: domain buy billing %s: %v", acct.Sqid, err)
-		return nil, "", nil, domainBuyStateRefusal("billingSetup", http.StatusServiceUnavailable)
-	}
-	p, err := s.insertDomainPurchaseLocked(ctx, acct, app, principal, q, c, saved)
-	release()
-	if errors.Is(err, ErrDomainPurchaseLive) {
-		own, readErr := s.ownLiveDomainPurchase(ctx, acct.ID, name)
-		if readErr != nil {
-			return nil, "", nil, domainBuyUnavailable()
-		}
-		if own != nil {
-			if confirmed.Currency != own.Currency || confirmed.Price != own.Amount {
-				changed := domainreg.Quote{Domain: own.Domain, Currency: own.Currency, Price: own.Amount}
-				return nil, "", &changed, domainBuyStateRefusal("priceChanged", http.StatusConflict)
-			}
-			p, link, ref := s.resumeDomainPurchase(ctx, own)
-			return p, link, nil, ref
-		}
-		return nil, "", nil, claimRefusal(name, domains.ErrHostUnavailable)
-	}
-	if err != nil {
-		return nil, "", nil, domainBuyUnavailable()
-	}
-	purchase, link, ref := s.resumeDomainPurchase(ctx, p)
-	return purchase, link, nil, ref
+	tld := q.TLD
+	return s.startPurchaseCheckout(ctx, acct, purchaseStart{Kind: PurchaseKindBuy, App: app, Principal: principal, Confirmed: confirmed,
+		Contact: c, Saved: saved, Price: func(currency string) int64 { return s.cfg.DomainCatalog.TLDs[tld].Register[currency] }}, q)
 }
 
 // insertDomainPurchaseLocked writes the purchase row under the account's
@@ -290,7 +169,8 @@ func (s *Server) startDomainPurchase(ctx context.Context, acct *Account, app, na
 // (unless an equal one is already saved, which is used instead) and the
 // purchase takes that copy; a saved one is copied with its version and,
 // when it has one, its registrar handle. Later steps read only the copy.
-func (s *Server) insertDomainPurchaseLocked(ctx context.Context, acct *Account, app, principal string, q domainreg.Quote, c registrar.Contact, saved *SavedContact) (*DomainPurchase, error) {
+func (s *Server) insertDomainPurchaseLocked(ctx context.Context, acct *Account, ps purchaseStart, q domainreg.Quote) (*DomainPurchase, error) {
+	app, c, saved := ps.App, ps.Contact, ps.Saved
 	if domainPurchaseBeforeInsert != nil {
 		domainPurchaseBeforeInsert(ctx, s, acct)
 	}
@@ -309,7 +189,8 @@ func (s *Server) insertDomainPurchaseLocked(ctx context.Context, acct *Account, 
 	if retiring {
 		return nil, errAccountGoneOrRetiring
 	}
-	details := purchaseDetails{Principal: principal, Contact: c}
+	details := ps.Details
+	details.Principal, details.Contact = ps.Principal, c
 	added := false
 	if saved == nil {
 		// A new contact equal, field for field, to a saved one is that one:
@@ -334,7 +215,7 @@ func (s *Server) insertDomainPurchaseLocked(ctx context.Context, acct *Account, 
 		saved, added = &sc, true
 	}
 	details.ContactID, details.ContactVersion, details.OwnerHandle = saved.ID, saved.Version, saved.RegistrarHandle
-	p := DomainPurchase{ID: newDomainPurchaseID(), AccountID: acct.ID, Domain: q.Domain, App: app, Currency: q.Currency, Amount: q.Price,
+	p := DomainPurchase{ID: newDomainPurchaseID(), Kind: ps.Kind, AccountID: acct.ID, Domain: q.Domain, App: app, Currency: q.Currency, Amount: q.Price,
 		State: PurchaseAwaitingPayment, CheckoutExpires: now.Add(time.Hour), CreatedAt: now, UpdatedAt: now,
 		purchaseDetails: details}
 	err = s.store.withAutoAppSQL(ctx, acct.ID, app, "sql.CreateDomainPurchase", func(st *Store) error { return st.CreateDomainPurchase(p) })
@@ -409,6 +290,17 @@ func (s *Server) resumeDomainPurchase(ctx context.Context, p *DomainPurchase) (*
 }
 
 func (s *Server) movePurchase(ctx context.Context, p *DomainPurchase, to PurchaseState, set func(*DomainPurchase)) error {
+	if purchaseKindOf(p) == PurchaseKindTransfer && to != PurchaseAwaitingPayment && to != PurchaseAuthorised {
+		// The auth code goes in the move that submits, and on every terminal
+		// path before it, whoever makes the move.
+		inner := set
+		set = func(p *DomainPurchase) {
+			if inner != nil {
+				inner(p)
+			}
+			p.AuthCode = ""
+		}
+	}
 	err := s.store.withAutoAppSQL(ctx, p.AccountID, p.App, "sql.AdvanceDomainPurchase", func(st *Store) error { return st.compareDomainPurchase(*p, to, set) })
 	if err != nil {
 		return err
@@ -423,17 +315,27 @@ func (s *Server) movePurchase(ctx context.Context, p *DomainPurchase, to Purchas
 	return nil
 }
 
+// purchaseNow is the clock a purchase's Checkout steps use: the transfer
+// engine's for a transfer (its test seam), time.Now for a buy.
+func (s *Server) purchaseNow(p *DomainPurchase) time.Time {
+	if purchaseKindOf(p) == PurchaseKindTransfer {
+		return s.transferNow()
+	}
+	return time.Now()
+}
+
 func (s *Server) purchaseCheckout(ctx context.Context, p *DomainPurchase) (string, error) {
 	provider := s.billing.cfg.Provider
+	now := s.purchaseNow(p)
 	if p.CheckoutSession != "" {
 		info, err := provider.PaymentCheckout(ctx, p.CheckoutSession)
-		if err != nil || info.Status != "open" || !time.Now().Before(p.CheckoutExpires) {
+		if err != nil || info.Status != "open" || !now.Before(p.CheckoutExpires) {
 			return "", err
 		}
 		return info.URL, nil
 	}
-	if !time.Now().Before(p.CheckoutExpires) && p.CheckoutPrepared != nil {
-		if time.Now().Before(p.CheckoutExpires.Add(time.Hour)) {
+	if !now.Before(p.CheckoutExpires) && p.CheckoutPrepared != nil {
+		if now.Before(p.CheckoutExpires.Add(time.Hour)) {
 			return "", billing.ErrIndeterminate
 		}
 		b, err := s.store.BillingAccount(p.AccountID)
@@ -474,7 +376,7 @@ func (s *Server) purchaseCheckout(ctx context.Context, p *DomainPurchase) (strin
 
 func (s *Server) purchaseCheckoutStep(ctx context.Context, p *DomainPurchase) (string, error) {
 	provider := s.billing.cfg.Provider
-	if !time.Now().Before(p.CheckoutExpires) {
+	if !s.purchaseNow(p).Before(p.CheckoutExpires) {
 		if p.CheckoutPrepared != nil {
 			return "", billing.ErrIndeterminate
 		}
@@ -620,6 +522,10 @@ func (s *Server) advancePurchase(ctx context.Context, id string) error {
 }
 
 func (s *Server) advancePurchaseStep(ctx context.Context, acct *Account, p *DomainPurchase) error {
+	if purchaseKindOf(p) == PurchaseKindTransfer {
+		// A transfer never reaches a buy step: no zone, no registration.
+		return s.advanceTransferStep(ctx, acct, p)
+	}
 	provider := s.billing.cfg.Provider
 	switch p.State {
 	case PurchaseAwaitingPayment:
@@ -981,27 +887,9 @@ func (s *Server) registerPurchase(ctx context.Context, p *DomainPurchase) error 
 }
 
 func (s *Server) registeredPurchase(ctx context.Context, p *DomainPurchase, r registrar.Registered) error {
-	if r.Domain != p.Domain || r.RegistrarID == "" {
-		return registrar.ErrIndeterminate
-	}
 	// Insert before advancing; after a crash the matching row is the same registration.
-	// The registrant is the purchase's frozen contact, never the saved one.
-	err := s.store.AddDomainRegistration(DomainRegistration{Domain: p.Domain, AccountID: p.AccountID, RegistrarID: r.RegistrarID, ZoneID: p.ZoneID, Expires: r.Expires, AutoRenew: true, Registrant: p.Contact})
-	if err != nil {
-		var account int64
-		var registrarID, zoneID string
-		readErr := s.store.db.QueryRowContext(ctx, `SELECT account_id,registrar_id,zone_id FROM domain_registrations WHERE domain=?`, p.Domain).Scan(&account, &registrarID, &zoneID)
-		if readErr != nil || account != p.AccountID || registrarID != r.RegistrarID || zoneID != p.ZoneID {
-			return err
-		}
-		// The row an earlier attempt wrote may predate registrants.
-		registrant, jsonErr := registrantJSON(p.Contact)
-		if jsonErr != nil {
-			return jsonErr
-		}
-		if _, err := s.store.db.ExecContext(ctx, `UPDATE domain_registrations SET registrant=? WHERE domain=? AND account_id=? AND registrant='{}'`, registrant, p.Domain, p.AccountID); err != nil {
-			return err
-		}
+	if err := s.recordPurchaseRegistration(ctx, p, r, p.ZoneID, true); err != nil {
+		return err
 	}
 	return s.movePurchase(ctx, p, PurchaseRegistered, func(p *DomainPurchase) { p.RegistrarID = r.RegistrarID; p.Reason = "" })
 }
@@ -1074,16 +962,26 @@ func (s *Server) StartDomainPurchasePass(ctx context.Context) {
 		log.Printf("console: domain purchase pass: off on a host-claim console, where buying domains is off")
 		return
 	}
-	if s.cfg.Registrar == nil || s.cfg.ZoneHost == nil || s.billing == nil {
-		return
+	// Without purchase configuration nothing is bought, but registrations
+	// already held still get their expiry alerts (console.db only).
+	purchases := s.cfg.Registrar != nil && s.cfg.ZoneHost != nil && s.billing != nil
+	if !purchases {
+		log.Printf("console: domain purchase pass: no registrar, DNS host or billing configured; only expiry alerts run")
 	}
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
+	var expiry domainExpiryDaily
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		_ = s.jobs.Run(ctx, "StartDomainPurchasePass", s.domainPurchasePass)
+		_ = s.jobs.Run(ctx, "StartDomainPurchasePass", func(ctx context.Context) error {
+			var err error
+			if purchases {
+				err = s.domainPurchasePass(ctx)
+			}
+			return errors.Join(err, expiry.pass(ctx, s))
+		})
 		select {
 		case <-ctx.Done():
 			return
@@ -1109,38 +1007,17 @@ func (s *Server) domainPurchasePass(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("purchase %s: %w", p.ID, err))
 		}
 	}
+	if s.domainPurchaseReady() {
+		// Ended transfers that still owe an alert or an owner email.
+		if err := s.transferNoticesPass(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	return errors.Join(errs...)
 }
 
-var pageDomainPurchase = alerting.Page
-
-func (s *Server) purchaseAlert(ctx context.Context, acct *Account, domain, id, reason string) {
-	log.Printf("console: domain purchase: account=%s domain=%s purchase=%s reason=%s", acct.Sqid, domain, id, reason)
-	body := fmt.Sprintf(domainPurchaseCopy.OperatorBody, domain, id, acct.Sqid, reason)
-	if err := pageDomainPurchase(ctx, alerting.LevelWarning, domainPurchaseCopy.OperatorSubject, body); err != nil {
-		log.Printf("console: purchase %s: operator alert: %v", id, err)
-		jobFailed(ctx, err)
-	}
-}
-
 func (s *Server) purchaseOwnerNotice(ctx context.Context, acct *Account, p *DomainPurchase) {
-	members, err := s.store.Members(acct.ID)
-	if err != nil {
-		log.Printf("console: purchase %s: owners: %v", p.ID, err)
-		jobFailed(ctx, err)
-		return
-	}
-	subject := fmt.Sprintf(domainPurchaseCopy.UnpaidSubject, p.Domain)
-	body := domainPurchaseCopy.UnpaidBody
-	for _, member := range members {
-		if member.Role != RoleOwner {
-			continue
-		}
-		if _, err := s.deliver(ctx, member.Name, subject, body, 8*time.Second); err != nil {
-			log.Printf("console: purchase %s: owner notice: %v", p.ID, err)
-			jobFailed(ctx, err)
-		}
-	}
+	s.ownerNotice(ctx, acct, p.ID, fmt.Sprintf(domainPurchaseCopy.UnpaidSubject, p.Domain), domainPurchaseCopy.UnpaidBody)
 }
 
 func (s *Server) purchaseRefusalAlert(ctx context.Context, acct *Account, name, key, reason string) {

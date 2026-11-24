@@ -64,30 +64,42 @@
   <input type="hidden" name="price" value="{{$v.Quote.Price}}">
   <h2>{{.DomainsCopy.RegisteredTo}}</h2>
   <p class="small">{{$c.RegisteredNote}}</p>
-  {{if $v.Contacts}}
-  {{if $v.Filter}}<label class="visually-hidden" for="contact-find">{{$c.FindContact}}</label>
-  <input type="search" id="contact-find" class="contact-find" placeholder="{{$c.FindContact}}" autocomplete="off">{{end}}
-  <div class="tablewrap">
-    <ul class="envvars contact-pick" id="contact-pick">
-      {{range $v.Contacts}}<li><label class="envvar-row"><input type="radio" name="contact" value="{{.ID}}"{{if .Checked}} checked{{end}}><span class="envvar-name">{{.Name}}</span><span class="envvar-value small">{{.Detail}}</span></label></li>
-      {{end}}<li><label class="envvar-row"><input type="radio" name="contact" value="new" id="contact-new"{{if $v.NewPicked}} checked{{end}}><span class="envvar-name">{{$c.AddContact}}</span></label></li>
-    </ul>
-  </div>
-  <div class="newcontact">
-    {{template "contact_fields" $v.NewFields}}
-    <p class="small">{{$c.SavedForNext}}</p>
-  </div>
-  {{else}}
-  <input type="hidden" name="contact" value="new">
-  {{template "contact_fields" $v.NewFields}}
-  <p class="small">{{$c.SavedForNext}}</p>
-  {{end}}
+  {{template "contact_pick" $v.Pick}}
   <div class="settings-row">
     <a class="btn btn-secondary" href="{{$v.Back}}">{{$c.Back}}</a>
     <button type="submit" data-busy>{{$c.Pay}}</button>
   </div>
 </form>
-{{if $v.Filter}}<script>
+{{template "contact_pick_script" $v.Pick}}
+{{end}}
+{{template "bottom" .}}{{end}}
+
+{{/* Registered to, inside a form: the saved contacts (a contactPicker),
+     the most recently used first, and a new contact's fields. The buy
+     page's step 3 and the transfer form. */}}
+{{define "contact_pick"}}{{$c := .Copy}}
+  {{if .Contacts}}
+  {{if .Filter}}<label class="visually-hidden" for="contact-find">{{$c.FindContact}}</label>
+  <input type="search" id="contact-find" class="contact-find" placeholder="{{$c.FindContact}}" autocomplete="off">{{end}}
+  <div class="tablewrap">
+    <ul class="envvars contact-pick" id="contact-pick">
+      {{range .Contacts}}<li><label class="envvar-row"><input type="radio" name="contact" value="{{.ID}}"{{if .Checked}} checked{{end}}><span class="envvar-name">{{.Name}}</span><span class="envvar-value small">{{.Detail}}</span></label></li>
+      {{end}}<li><label class="envvar-row"><input type="radio" name="contact" value="new" id="contact-new"{{if .NewPicked}} checked{{end}}><span class="envvar-name">{{$c.AddContact}}</span></label></li>
+    </ul>
+  </div>
+  <div class="newcontact">
+    {{template "contact_fields" .NewFields}}
+    <p class="small">{{$c.SavedForNext}}</p>
+  </div>
+  {{else}}
+  <input type="hidden" name="contact" value="new">
+  {{template "contact_fields" .NewFields}}
+  <p class="small">{{$c.SavedForNext}}</p>
+  {{end}}
+{{end}}
+
+{{/* The filter over a long contact list, after the form. */}}
+{{define "contact_pick_script"}}{{if .Filter}}<script>
 (function () {
  const find = document.getElementById('contact-find');
  const rows = document.querySelectorAll('#contact-pick li');
@@ -99,6 +111,4 @@
   });
  });
 })();
-</script>{{end}}
-{{end}}
-{{template "bottom" .}}{{end}}
+</script>{{end}}{{end}}

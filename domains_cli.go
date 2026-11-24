@@ -21,9 +21,9 @@ import (
 	"github.com/carlosframework/platform/internal/clireg"
 )
 
-const domainsUsage = `usage: carlos domains <check|buy|attach|verify|detach|list|point|contacts|paths|placements> [flags]
+const domainsUsage = `usage: carlos domains <check|buy|transfer|attach|verify|detach|list|point|contacts|paths|placements> [flags]
 
-` + domainsBuyHelp + `  attach --app <a> [--route <r>] [--wildcard] [--catchall] [--platform] [flags] <hostname>
+` + domainsBuyHelp + domainsTransferHelp + `  attach --app <a> [--route <r>] [--wildcard] [--catchall] [--platform] [flags] <hostname>
                   claim a customer's hostname for the app, pointed at
                   --route (default: the app's single instance record, if it
                   has exactly one — otherwise --route is required).
@@ -101,6 +101,7 @@ func domainsCommand() *clireg.Node {
 		Children: []*clireg.Node{
 			raw("check", cust, runDomainsCheck),
 			raw("buy", cust, runDomainsBuy),
+			{Name: "transfer", Audience: cust, Run: clireg.RawArgsErr(runDomainsTransfer)},
 			raw("attach", cust, runDomainsAttach),
 			raw("verify", cust, runDomainsVerify),
 			raw("detach", cust, runDomainsDetach),

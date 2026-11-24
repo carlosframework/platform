@@ -10,12 +10,12 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 
 | Status | Rows |
 |---|---:|
-| both | 47 |
+| both | 48 |
 | partial | 9 |
 | gap | 68 |
 | cli-only | 19 |
 | console-only | 18 |
-| Total | 161 |
+| Total | 162 |
 
 ## account
 
@@ -110,6 +110,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | domains-verify | partial | `domains verify` | `POST /a/{sqid}/apps/{app}/domains/attach` |  | There is no Verify button; attaching again verifies. |
 | domains-buy | both | `domains check`<br>`domains buy` | `GET /a/{sqid}/domains/buy`<br>`POST /a/{sqid}/domains/buy/check`<br>`POST /a/{sqid}/domains/buy`<br>`GET /a/{sqid}/domains/purchases/{id}`<br>`GET /a/{sqid}/domains/purchases/{id}/status`<br>`GET /a/{sqid}/apps/{app}/domains/buy`<br>`POST /a/{sqid}/apps/{app}/domains/check`<br>`POST /a/{sqid}/apps/{app}/domains/buy`<br>`GET /a/{sqid}/apps/{app}/domains/purchases/{id}`<br>`GET /a/{sqid}/apps/{app}/domains/purchases/{id}/status` |  | The app-scoped routes only redirect to the account's. |
 | domains-contacts | both | `domains contacts list`<br>`domains contacts add`<br>`domains contacts edit`<br>`domains contacts remove` | `POST /a/{sqid}/domains/contacts`<br>`POST /a/{sqid}/domains/contacts/{id}`<br>`POST /a/{sqid}/domains/contacts/{id}/remove` |  | Saved contacts are added, edited and removed on the Domains page and with domains contacts; a purchase with no contact named uses the most recently used one. |
+| domains-transfer | both | `domains transfer` | `GET /a/{sqid}/domains/transfer/{domain}`<br>`POST /a/{sqid}/domains/transfer/{domain}` |  | Moving a domain registered elsewhere here (Move to Carloku): the form and its start, and domains transfer, which moves one by name; the move's card is the purchase card, and the CLI waits on its status. |
 | domains-point | both | `domains point` | `POST /a/{sqid}/apps/{app}/domains/point` |  |  |
 | domains-paths | gap | `domains paths` |  | [wp-settings](#wp-settings) |  |
 | domains-placements | gap | `domains placements` |  | [wp-settings](#wp-settings) |  |

@@ -114,7 +114,9 @@ func normalizePointDomain(domain string) string {
 // pointBoughtDomain points acct's registered domain at app:
 //
 //  1. domain must be one of the account's registrations, else the neutral
-//     not-found refusal, and must have no purchase still in flight.
+//     not-found refusal; must have a zone here (a transferred domain's DNS
+//     is hosted elsewhere: refused before any write, its addresses attach
+//     on the app); and must have no purchase still in flight.
 //     Terminal purchase states never become live again and a registered
 //     domain cannot be bought twice, so this needs no lock shared with the
 //     purchase pass.
@@ -141,6 +143,13 @@ func (s *Server) pointBoughtDomain(ctx context.Context, acct *Account, app, doma
 	}
 	if reg == nil {
 		return false, &doorRefusal{Status: http.StatusNotFound}
+	}
+	if reg.ZoneID == "" {
+		// A transferred domain has no zone here (its DNS is hosted
+		// elsewhere), so there is nothing to point: the attach door is its
+		// way. The registration is the caller's own account's, so saying so
+		// leaks nothing.
+		return false, &doorRefusal{Status: http.StatusUnprocessableEntity, Msg: domainDNSElsewhereCopy.PointRefused}
 	}
 	live, err := s.ownLiveDomainPurchase(ctx, acct.ID, domain)
 	if err != nil {

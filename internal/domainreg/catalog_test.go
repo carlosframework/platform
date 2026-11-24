@@ -142,6 +142,8 @@ func TestLoadCatalogRejectsInvalidConfiguration(t *testing.T) {
 		{"invalid price currency", `"gbp": 1500`, `"GBP": 1500`},
 		{"missing registration prices", `"register": {"gbp": 1000}`, `"register": {}`},
 		{"missing renewal prices", `"renew": {"gbp": 1100}`, `"renew": null`},
+		{"zero transfer price", `"transfer": {"gbp": 1400}`, `"transfer": {"gbp": 0}`},
+		{"invalid transfer currency", `"transfer": {"gbp": 1400}`, `"transfer": {"GBP": 1400}`},
 		{"trailing document", "", ""},
 		{"null catalog", string(data), "null"},
 	} {
@@ -156,6 +158,129 @@ func TestLoadCatalogRejectsInvalidConfiguration(t *testing.T) {
 			}
 			if c, err := LoadCatalog(path); err == nil || c != nil {
 				t.Fatalf("LoadCatalog = %+v, %v; want error and no catalog", c, err)
+			}
+		})
+	}
+}
+
+func transferCheck(domain string, minor int64) registrar.TransferCheck {
+	return registrar.TransferCheck{Domain: domain, Transferable: true, Cost: registrar.Money{Currency: "eur", Minor: minor}}
+}
+
+func TestLoadCatalogAcceptsTransferFields(t *testing.T) {
+	c := testCatalog(t)
+	com, example := c.TLDs["com"], c.TLDs["example"]
+	if !com.Transferable || len(com.Transfer) != 1 || com.Transfer["gbp"] != 1400 {
+		t.Fatalf("com = %+v; want transferable with a gbp transfer price", com)
+	}
+	if example.Transferable || example.Transfer != nil {
+		t.Fatalf("example = %+v; want not transferable and no transfer prices", example)
+	}
+}
+
+func TestQuoteTransferDefaultsToRenewPrice(t *testing.T) {
+	c := testCatalog(t)
+	check := transferCheck("shop.com", 1000)
+	q, err := c.QuoteTransfer("Shop.COM.", "eur", check)
+	want := Quote{Domain: "shop.com", TLD: "com", Currency: "eur", Price: 1900, Cost: check.Cost}
+	if err != nil || q != want {
+		t.Fatalf("QuoteTransfer = %+v, %v; want %+v (renew price, no transfer price in eur)", q, err, want)
+	}
+	tld := c.TLDs["com"]
+	tld.Transfer = nil
+	c.TLDs["com"] = tld
+	q, err = c.QuoteTransfer("shop.com", "gbp", check)
+	want = Quote{Domain: "shop.com", TLD: "com", Currency: "gbp", Price: 1600, Cost: check.Cost}
+	if err != nil || q != want {
+		t.Fatalf("QuoteTransfer without transfer map = %+v, %v; want %+v", q, err, want)
+	}
+	if q, err := c.QuoteTransfer("shop.com", "usd", check); !errors.Is(err, ErrTLDNotOffered) || q != (Quote{}) {
+		t.Fatalf("unpriced currency: QuoteTransfer = %+v, %v; want ErrTLDNotOffered", q, err)
+	}
+}
+
+func TestQuoteTransferUsesTransferPriceWhenSet(t *testing.T) {
+	c := testCatalog(t)
+	check := transferCheck("shop.com", 1200)
+	q, err := c.QuoteTransfer("shop.com", "gbp", check)
+	want := Quote{Domain: "shop.com", TLD: "com", Currency: "gbp", Price: 1400, Cost: check.Cost}
+	if err != nil || q != want {
+		t.Fatalf("QuoteTransfer = %+v, %v; want %+v", q, err, want)
+	}
+}
+
+func TestQuoteTransferRefusesUnmarkedTLD(t *testing.T) {
+	c := testCatalog(t)
+	for _, tt := range []struct {
+		name, domain string
+		want         error
+	}{
+		{"not marked transferable", "shop.example", ErrTLDNotOffered},
+		{"not in catalog", "shop.net", ErrTLDNotOffered},
+		{"not registrable", "www.shop.com", ErrNotRegistrable},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			q, err := c.QuoteTransfer(tt.domain, "gbp", transferCheck(tt.domain, 1000))
+			if !errors.Is(err, tt.want) || q != (Quote{}) {
+				t.Fatalf("QuoteTransfer = %+v, %v; want empty quote, %v", q, err, tt.want)
+			}
+		})
+	}
+	check := transferCheck("shop.com", 1000)
+	check.Premium = true
+	if q, err := c.QuoteTransfer("shop.com", "gbp", check); !errors.Is(err, ErrPremium) || q != (Quote{}) {
+		t.Fatalf("premium: QuoteTransfer = %+v, %v; want ErrPremium", q, err)
+	}
+}
+
+func TestQuoteTransferRefusesLockedWithReason(t *testing.T) {
+	c := testCatalog(t)
+	for _, reason := range []string{"locked", "recent", "expired", "not_registered", "unsupported"} {
+		t.Run(reason, func(t *testing.T) {
+			check := transferCheck("shop.com", 1000)
+			check.Transferable, check.Reason = false, reason
+			q, err := c.QuoteTransfer("shop.com", "gbp", check)
+			if !errors.Is(err, ErrNotTransferable) || !strings.Contains(err.Error(), reason) || q != (Quote{}) {
+				t.Fatalf("QuoteTransfer = %+v, %v; want empty quote, ErrNotTransferable naming %q", q, err, reason)
+			}
+			if errors.Is(err, ErrTLDNotOffered) || errors.Is(err, ErrCostAboveCeiling) {
+				t.Fatalf("QuoteTransfer error %v also matches another refusal", err)
+			}
+		})
+	}
+	check := transferCheck("shop.com", 1000)
+	check.Transferable = false
+	if _, err := c.QuoteTransfer("shop.com", "gbp", check); !errors.Is(err, ErrNotTransferable) {
+		t.Fatalf("no reason: QuoteTransfer error = %v; want ErrNotTransferable", err)
+	}
+}
+
+func TestQuoteTransferCostCeiling(t *testing.T) {
+	c := testCatalog(t)
+	for _, tt := range []struct {
+		name string
+		cost registrar.Money
+		want error
+	}{
+		{"at ceiling", registrar.Money{Currency: "eur", Minor: 1200}, nil},
+		{"zero cost", registrar.Money{Currency: "eur", Minor: 0}, nil},
+		{"above ceiling", registrar.Money{Currency: "eur", Minor: 1201}, ErrCostAboveCeiling},
+		{"different cost currency", registrar.Money{Currency: "usd", Minor: 1000}, ErrCostAboveCeiling},
+		{"missing cost currency", registrar.Money{Currency: "", Minor: 1000}, ErrCostAboveCeiling},
+		{"negative cost", registrar.Money{Currency: "eur", Minor: -1}, ErrCostAboveCeiling},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			check := transferCheck("shop.com", 0)
+			check.Cost = tt.cost
+			q, err := c.QuoteTransfer("shop.com", "gbp", check)
+			if tt.want == nil {
+				if err != nil || q.Price != 1400 || q.Cost != tt.cost {
+					t.Fatalf("QuoteTransfer = %+v, %v; want price 1400 at cost %+v", q, err, tt.cost)
+				}
+				return
+			}
+			if !errors.Is(err, tt.want) || q != (Quote{}) {
+				t.Fatalf("QuoteTransfer = %+v, %v; want empty quote, %v", q, err, tt.want)
 			}
 		})
 	}

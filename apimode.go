@@ -4954,6 +4954,12 @@ type domainPurchaseResp struct {
 	Reason      string `json:"reason"`
 	DomainState string `json:"domain_state"`
 	Pointed     *bool  `json:"pointed"` // nil from a console that predates it
+	Stage       string `json:"stage"`   // a transfer's card stage
+	Money       string `json:"money"`   // a failed transfer's money outcome
+	// Refund is what a failed transfer's refund returned (minor units of
+	// Currency, tax included); 0 from a console that predates it.
+	Refund   int64  `json:"refund"`
+	Currency string `json:"currency"`
 }
 
 type domainContactError struct{ error }
@@ -5001,18 +5007,7 @@ func (s *apiSession) postDomainPurchase(ctx context.Context, acct apiAcct, in do
 		return out, err
 	}
 	if status != http.StatusOK {
-		err := apiErrorFromBody(status, body)
-		var refusal struct {
-			Code string `json:"code"`
-			domainQuoteResp
-		}
-		if status == http.StatusConflict && json.Unmarshal(body, &refusal) == nil && refusal.Code == "price_changed" && refusal.Currency != "" && refusal.Price > 0 {
-			return out, &domainPriceChangedError{err, refusal.domainQuoteResp}
-		}
-		if status == http.StatusUnprocessableEntity && json.Unmarshal(body, &refusal) == nil && refusal.Code == "contact" {
-			return out, &domainContactError{err}
-		}
-		return out, err
+		return out, domainStartError(status, body)
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
 		return out, fmt.Errorf(domainsBuyCopy["unreadablePurchase"], err)

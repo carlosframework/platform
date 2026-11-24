@@ -24,12 +24,17 @@ import (
 
 // apiAccountDomain is one entry of GET /api/cli/accounts/{account}/domains.
 type apiAccountDomain struct {
-	Domain   string     `json:"domain"`
-	Bought   bool       `json:"bought"`
-	Expires  *time.Time `json:"expires"`
-	Purchase *struct {
+	Domain  string     `json:"domain"`
+	Bought  bool       `json:"bought"`
+	Expires *time.Time `json:"expires"`
+	// DNSElsewhere: registered here with its DNS hosted elsewhere (moved in
+	// by a transfer): nothing to point, its addresses are attached instead.
+	// False from a console that predates it.
+	DNSElsewhere bool `json:"dns_elsewhere"`
+	Purchase     *struct {
 		ID    string `json:"id"`
 		State string `json:"state"`
+		Kind  string `json:"kind"` // "transfer" for a move in; "" or "buy" otherwise
 	} `json:"purchase"`
 	Addresses []struct {
 		Host    string `json:"host"`
@@ -177,6 +182,8 @@ func domainsAccountList(ctx context.Context, s *apiSession, acct apiAcct, out io
 	for _, d := range ds {
 		var about string
 		switch {
+		case d.Purchase != nil && d.Purchase.Kind == "transfer":
+			about = fmt.Sprintf(domainsAccountCopy["moving"], d.Purchase.State)
 		case d.Purchase != nil:
 			about = fmt.Sprintf(domainsAccountCopy["buying"], d.Purchase.State)
 		case d.Bought && d.Expires != nil:
@@ -188,7 +195,12 @@ func domainsAccountList(ctx context.Context, s *apiSession, acct apiAcct, out io
 		}
 		fmt.Fprintf(out, "%s  %s\n", d.Domain, about)
 		if len(d.Addresses) == 0 {
-			if d.Bought && d.Purchase == nil {
+			switch {
+			case d.Bought && d.Purchase == nil && d.DNSElsewhere:
+				// Nothing to point: its DNS is elsewhere (domains point
+				// refuses it), so its addresses are attached instead.
+				fmt.Fprintf(out, "  %s\n", fmt.Sprintf(domainsAccountCopy["dnsElsewhere"], d.Domain))
+			case d.Bought && d.Purchase == nil:
 				fmt.Fprintf(out, "  %s\n", fmt.Sprintf(domainsAccountCopy["unpointed"], d.Domain))
 			}
 			continue

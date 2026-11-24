@@ -1,0 +1,11 @@
+{
+    "code": 0,
+    "data":
+    {
+        "auth_code": "Z79sTaH",
+        "expiration_date": "2020-03-31 23:59:59",
+        "renewal_date": "2020-03-29 23:59:59",
+        "status": "REQ"
+    },
+    "desc": ""
+}

@@ -21,6 +21,10 @@
 //     request that first applies after a renewal (ApplyAfterRenewal).
 //   - Renewal across a period boundary with a renewal invoice (Renew).
 //   - Checkout sessions, their completion, expiry and races.
+//   - One-off payments: authorise (CompletePaymentCheckout, with a card
+//     capture deadline CaptureWindow ahead), capture, cancel, and full
+//     refunds whose status a test moves on (NextRefundStatus,
+//     SettleRefund).
 //   - Provider time: every response carries ProviderClock as its Date,
 //     independent of the console's wall clock (SetConsoleClock) and of an
 //     injectable monotonic clock (AdvanceMonotonic).
@@ -142,6 +146,7 @@ type Fake struct {
 	Sessions        map[string]*Session
 	Invoices        map[string]*Invoice
 	paymentSessions map[string]*paymentSession
+	refunds         map[string]*billing.RefundInfo
 
 	// Movements is the provider's balance movements and Charges its
 	// charges with their refunds by charge id (see fake_money.go).
@@ -155,9 +160,10 @@ type Fake struct {
 
 	// CallsBy counts requests by method name: "Subscription",
 	// "CheckoutSubscription", "Check", "Send", "Checkout", "PortalURL",
-	// "ClockProbe", and one per list page under
-	// "LiveSubscriptions", "CustomerCheckouts", "RenewalInvoice" (invoice
-	// pages), "RenewalInvoiceLines" (line pages) and "MoneyMovements".
+	// "ClockProbe", "PaymentCheckout", "Refund", and one per list page
+	// under "LiveSubscriptions", "CustomerCheckouts", "RenewalInvoice"
+	// (invoice pages), "RenewalInvoiceLines" (line pages), "Refunds" and
+	// "MoneyMovements".
 	// "ChargePayments" counts one each. A request that fails
 	// still counts; a CrashBeforeSend does not (nothing was sent).
 	CallsBy map[string]int
@@ -216,6 +222,24 @@ type Fake struct {
 	// in full (applied and stored, if it would be), then return ErrCrash in
 	// place of the answer: the console dies before recording. One-shot.
 	CrashAfterSend bool
+	// NextRefundStatus is the status the next refund create gives its
+	// refund ("" is succeeded, as a card refund usually is at once): set
+	// pending or requires_action, then move it on with SettleRefund.
+	// One-shot.
+	NextRefundStatus string
+	// CaptureWindow is how long an authorisation CompletePaymentCheckout
+	// makes stays capturable (PaymentInfo.CaptureBefore): 0 is seven days,
+	// as for most cards; negative is a provider that does not say.
+	CaptureWindow time.Duration
+	// PaymentTax is the exclusive tax a one-off Checkout created from now
+	// on adds to its total (AmountTotal = Amount + PaymentTax), as automatic
+	// tax does: 0 is none.
+	PaymentTax int64
+	// LapseAuthorisations, when set, makes an uncaptured authorisation
+	// lapse at its CaptureBefore, as a card's does: the PaymentIntent turns
+	// canceled and a capture refuses. Off by default (authorisations never
+	// lapse), so tests that do not ask for it are unchanged.
+	LapseAuthorisations bool
 	// BeforeSend, when set, runs at the start of every Send, outside the
 	// Fake's lock, after CrashBeforeSend is checked: something that happens
 	// at the provider just before the request arrives (a buyer completing a
@@ -288,6 +312,9 @@ func (f *Fake) init() {
 	}
 	if f.paymentSessions == nil {
 		f.paymentSessions = map[string]*paymentSession{}
+	}
+	if f.refunds == nil {
+		f.refunds = map[string]*billing.RefundInfo{}
 	}
 	if f.Invoices == nil {
 		f.Invoices = map[string]*Invoice{}
@@ -434,6 +461,9 @@ func (f *Fake) settle() {
 		if s.Status == "open" && !now.Before(s.Request.ExpiresAt) {
 			s.Status = "expired"
 		}
+		if f.LapseAuthorisations && s.IntentStatus == "requires_capture" && !s.CaptureBefore.IsZero() && !now.Before(s.CaptureBefore) {
+			s.IntentStatus, s.Authorised = "canceled", false
+		}
 	}
 	for id, s := range f.Subs {
 		for i := range s.Items {
@@ -467,6 +497,10 @@ func cloneResult(r billing.Result) billing.Result {
 	if r.Payment != nil {
 		c := *r.Payment
 		r.Payment = &c
+	}
+	if r.Refund != nil {
+		c := *r.Refund
+		r.Refund = &c
 	}
 	if r.Subscription != nil {
 		r.Subscription = snapshot(r.Subscription)
@@ -855,6 +889,8 @@ func pathFor(kind string, body any) string {
 	switch b := body.(type) {
 	case *billing.SetupCheckoutRequest, *paymentCheckoutBody:
 		return "/v1/checkout/sessions"
+	case *refundBody:
+		return "/v1/refunds"
 	case *paymentActionBody:
 		action := "capture"
 		if b.Cancel {
@@ -954,6 +990,8 @@ func decode(p billing.Prepared) (any, error) {
 		body = &paymentCheckoutBody{}
 	case billing.PreparedCapture, billing.PreparedCancelPayment:
 		body = &paymentActionBody{}
+	case billing.PreparedRefund:
+		body = &refundBody{}
 	case billing.PreparedCustomer:
 		body = &customerBody{}
 	case billing.PreparedCheckout:
@@ -1130,7 +1168,7 @@ func (f *Fake) execute(body any) (billing.Result, error) {
 	case *paymentCheckoutBody:
 		id := f.nextID("cs")
 		s := &paymentSession{PaymentInfo: billing.PaymentInfo{SessionID: id, URL: "https://checkout.example.test/c/" + id,
-			Status: "open", Amount: b.Request.Amount, AmountTotal: b.Request.Amount, Currency: b.Request.Currency}, Request: b.Request, Created: f.ProviderClock}
+			Status: "open", Amount: b.Request.Amount, AmountTotal: b.Request.Amount + f.PaymentTax, Currency: b.Request.Currency}, Request: b.Request, Created: f.ProviderClock}
 		f.paymentSessions[id] = s
 		info := s.PaymentInfo
 		return billing.Result{Payment: &info}, nil
@@ -1151,6 +1189,8 @@ func (f *Fake) execute(body any) (billing.Result, error) {
 			return billing.Result{Payment: &info}, nil
 		}
 		return billing.Result{}, billing.ErrRefused
+	case *refundBody:
+		return f.createRefund(b)
 	case *billing.SetupCheckoutRequest:
 		id := f.nextID("cs")
 		info := billing.CheckoutInfo{ID: id, URL: "https://checkout.example.test/c/" + id, Customer: b.Customer, State: billing.CheckoutOpen}
@@ -1173,6 +1213,14 @@ func (f *Fake) execute(body any) (billing.Result, error) {
 		info := s.CheckoutInfo
 		return billing.Result{Checkout: &info}, nil
 	case *expireBody:
+		if ps, ok := f.paymentSessions[b.Session]; ok {
+			// A one-off Checkout: only an open one can be expired.
+			if ps.Status != "open" {
+				return billing.Result{}, fmt.Errorf("%w: only an open session can be expired", billing.ErrRefused)
+			}
+			ps.Status = "expired"
+			return billing.Result{Checkout: &billing.CheckoutInfo{ID: ps.SessionID, Reference: ps.Request.Reference, State: billing.CheckoutExpired, ExpiresAt: ps.Request.ExpiresAt}}, nil
+		}
 		s, ok := f.Sessions[b.Session]
 		if !ok {
 			return billing.Result{}, fmt.Errorf("%w: no such session", billing.ErrRefused)
@@ -1499,7 +1547,7 @@ type paymentActionBody struct {
 }
 
 // PreparePaymentCheckout encodes a one-off payment for later capture using
-// req.Key. It makes no provider call; the fake adds no tax.
+// req.Key. It makes no provider call; the session adds PaymentTax.
 func (f *Fake) PreparePaymentCheckout(req billing.PaymentCheckoutRequest) (billing.Prepared, error) {
 	if req.AccountSqid == "" || req.Customer == "" || req.Currency == "" || req.Amount <= 0 || req.Description == "" || req.Reference == "" || req.SuccessURL == "" || req.CancelURL == "" || req.ExpiresAt.IsZero() {
 		return billing.Prepared{}, billing.ErrRefused
@@ -1528,7 +1576,8 @@ func (f *Fake) PrepareCancelPayment(paymentIntent, key string) (billing.Prepared
 }
 
 // PaymentCheckout reads the session and PaymentIntent status. ErrNotFound if
-// absent. Amount and AmountTotal both equal the requested pre-tax amount.
+// absent. Amount is the requested pre-tax amount; AmountTotal adds the
+// PaymentTax the session was created with.
 func (f *Fake) PaymentCheckout(ctx context.Context, sessionID string) (billing.PaymentInfo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1562,10 +1611,38 @@ func (f *Fake) CompletePaymentCheckout(sessionID string) (string, error) {
 		return "", billing.ErrRefused
 	}
 	s.Status = "complete"
-	s.PaymentIntent = f.nextID("pi")
+	if s.PaymentIntent == "" {
+		s.PaymentIntent = f.nextID("pi")
+	}
 	s.IntentStatus = "requires_capture"
 	s.Authorised = true
+	switch {
+	case f.CaptureWindow == 0:
+		s.CaptureBefore = f.ProviderClock.Add(7 * 24 * time.Hour).UTC()
+	case f.CaptureWindow > 0:
+		s.CaptureBefore = f.ProviderClock.Add(f.CaptureWindow).UTC()
+	}
 	return s.PaymentIntent, nil
+}
+
+// DeclinePaymentCheckout simulates a buyer's card declined in an open
+// session: the session stays open, so the buyer may try again, and its
+// PaymentIntent needs a new payment method. A session that is not open
+// refuses.
+func (f *Fake) DeclinePaymentCheckout(sessionID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.init()
+	f.settle()
+	s, ok := f.paymentSessions[sessionID]
+	if !ok || s.Status != "open" {
+		return billing.ErrRefused
+	}
+	if s.PaymentIntent == "" {
+		s.PaymentIntent = f.nextID("pi")
+	}
+	s.IntentStatus, s.Authorised = "requires_payment_method", false
+	return nil
 }
 
 func (f *Fake) PrepareSetupCheckout(req billing.SetupCheckoutRequest) (billing.Prepared, error) {
@@ -1573,4 +1650,123 @@ func (f *Fake) PrepareSetupCheckout(req billing.SetupCheckoutRequest) (billing.P
 		return billing.Prepared{}, billing.ErrRefused
 	}
 	return prepare(billing.PreparedSetupCheckout, req.Key, &req)
+}
+
+type refundBody struct {
+	Intent   string
+	Purchase string
+	Attempt  int
+}
+
+// PrepareRefund encodes a full refund of a captured PaymentIntent under
+// key, tagged with purchase and attempt. It makes no provider call.
+func (f *Fake) PrepareRefund(paymentIntent, purchase string, attempt int, key string) (billing.Prepared, error) {
+	if paymentIntent == "" || purchase == "" || attempt < 1 {
+		return billing.Prepared{}, billing.ErrRefused
+	}
+	return prepare(billing.PreparedRefund, key, &refundBody{Intent: paymentIntent, Purchase: purchase, Attempt: attempt})
+}
+
+// createRefund refunds a captured intent in full. An intent not captured,
+// or one already refunded (a refund pending, requiring action or
+// succeeded), refuses; after a failed or canceled refund the money is
+// still ours to refund. The refund's status is NextRefundStatus, else
+// succeeded.
+func (f *Fake) createRefund(b *refundBody) (billing.Result, error) {
+	var session *paymentSession
+	for _, s := range f.paymentSessions {
+		if s.PaymentIntent == b.Intent {
+			session = s
+		}
+	}
+	if session == nil || session.IntentStatus != "succeeded" {
+		return billing.Result{}, fmt.Errorf("%w: nothing captured to refund", billing.ErrRefused)
+	}
+	for _, r := range f.refunds {
+		if r.PaymentIntent == b.Intent && !refundReturnsNothing(r.Status) {
+			return billing.Result{}, fmt.Errorf("%w: already refunded", billing.ErrRefused)
+		}
+	}
+	status := f.NextRefundStatus
+	f.NextRefundStatus = ""
+	if status == "" {
+		status = billing.RefundSucceeded
+	}
+	r := &billing.RefundInfo{ID: f.nextID("re"), PaymentIntent: b.Intent, Status: status, Amount: session.AmountTotal,
+		Currency: session.Currency, Purchase: b.Purchase, Attempt: b.Attempt}
+	f.refunds[r.ID] = r
+	info := *r
+	return billing.Result{Refund: &info}, nil
+}
+
+func refundReturnsNothing(status string) bool {
+	return status == billing.RefundFailed || status == billing.RefundCanceled
+}
+
+// SettleRefund is the provider moving a refund that is pending or requires
+// action to status (succeeded, failed, canceled, or the other unsettled
+// status). A refund already settled, or one that does not exist, refuses.
+func (f *Fake) SettleRefund(refundID, status string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.init()
+	r, ok := f.refunds[refundID]
+	if !ok || (r.Status != billing.RefundPending && r.Status != billing.RefundRequiresAction) {
+		return fmt.Errorf("billingtest: refund %s is not pending", refundID)
+	}
+	switch status {
+	case billing.RefundPending, billing.RefundRequiresAction, billing.RefundSucceeded, billing.RefundFailed, billing.RefundCanceled:
+	default:
+		return fmt.Errorf("billingtest: refund status %q", status)
+	}
+	r.Status = status
+	return nil
+}
+
+// Refund reads one refund. ErrNotFound when there is none.
+func (f *Fake) Refund(ctx context.Context, refundID string) (billing.RefundInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.begin("Refund")
+	defer f.end()
+	if f.Err != nil {
+		return billing.RefundInfo{}, f.Err
+	}
+	if f.timedOut() {
+		return billing.RefundInfo{}, billing.ErrNoResponse
+	}
+	f.respond(ctx)
+	r, ok := f.refunds[refundID]
+	if !ok {
+		return billing.RefundInfo{}, billing.ErrNotFound
+	}
+	return *r, nil
+}
+
+// Refunds lists every refund of the PaymentIntent in id (creation) order,
+// paged like the provider's lists. ErrNotFound when no payment has that
+// intent.
+func (f *Fake) Refunds(ctx context.Context, paymentIntent string) ([]billing.RefundInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.init()
+	known := paymentIntent != "" && len(sortedKeys(f.paymentSessions, func(s *paymentSession) bool { return s.PaymentIntent == paymentIntent })) > 0
+	if !known {
+		f.begin("Refunds")
+		defer f.end()
+		if f.Err != nil {
+			return nil, f.Err
+		}
+		if f.timedOut() {
+			return nil, billing.ErrNoResponse
+		}
+		f.respond(ctx)
+		return nil, billing.ErrNotFound
+	}
+	ids := sortedKeys(f.refunds, func(r *billing.RefundInfo) bool { return r.PaymentIntent == paymentIntent })
+	out := []billing.RefundInfo{}
+	if err := f.list(ctx, "Refunds", ids, func(id string) { out = append(out, *f.refunds[id]) }); err != nil {
+		return nil, err
+	}
+	return out, nil
 }

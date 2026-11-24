@@ -784,3 +784,211 @@ func TestDomainPageOffersPointRetryWhenPartialOrPending(t *testing.T) {
 		}
 	}
 }
+
+// adTransferred records domain as moved here by a transfer: registered to
+// acct, with no Carloku zone (its DNS is hosted elsewhere).
+func adTransferred(t *testing.T, fx *consoleFixture, acct *Account, domain string, expires time.Time) {
+	t.Helper()
+	if err := fx.st.AddDomainRegistration(DomainRegistration{Domain: domain, AccountID: acct.ID, RegistrarID: "reg-" + domain,
+		ZoneID: "", Expires: expires, Registrant: purchaseContact()}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// inOrder fails unless every want appears in main, in order.
+func inOrder(t *testing.T, label, main string, want ...string) {
+	t.Helper()
+	at := 0
+	for _, w := range want {
+		i := strings.Index(main[at:], w)
+		if i < 0 {
+			t.Fatalf("%s: after offset %d the page lacks %q:\n%s", label, at, w, main)
+		}
+		at += i + len(w)
+	}
+}
+
+func TestTransferredDomainPageShowsDNSElsewhere(t *testing.T) {
+	f := adPurchaseFixture(t)
+	fx, acct := f.consoleFixture, f.acct
+	fx.srv.cfg.EdgeIPs = []string{"192.0.2.10"}
+	base := "/a/" + acct.Sqid
+	adTransferred(t, fx, acct, "moved.com", time.Now().AddDate(1, 0, 0))
+	adClaim(t, fx, acct, "kass", "docs.moved.com")
+	adTransferred(t, fx, acct, "bare.com", time.Now().AddDate(1, 0, 0))
+	esc := func(s string, kv ...string) string { return html.EscapeString(domainsFill(s, kv...)) }
+	addLink := `href="` + base + `/domains#add">` + domainDNSElsewhereCopy.AddAddress + `</a>`
+
+	owner := adSignIn(t, fx, adOwner(acct))
+	status, body := adGet(t, fx, owner, acct, "/domains/moved.com")
+	if status != http.StatusOK {
+		t.Fatalf("GET moved.com = %d:\n%s", status, body)
+	}
+	main := mainOf(t, body)
+	inOrder(t, "moved.com", main,
+		"<h1>moved.com</h1>",
+		domainsPageCopy.BoughtHere,
+		domainDNSElsewhereCopy.Chip,
+		"<h2>"+domainsPageCopy.TileExpires+"</h2>",
+		"<h2>"+domainsPageCopy.TilePrice+"</h2>",
+		"$18",
+		"<h2>"+domainsPageCopy.Addresses+"</h2>",
+		`<code class="envvar-name">docs.moved.com</code>`,
+		`action="`+base+`/apps/kass/domains/detach"`,
+		addLink,
+		"<h2>"+domainsPageCopy.RegisteredTo+"</h2>",
+		"<dd>Jane Buyer</dd>",
+		"<h2>"+domainsPageCopy.RecordsToSet+"</h2>",
+		esc(domainDNSElsewhereCopy.RecordsNote, "{domain}", "moved.com"),
+	)
+	if !regexp.MustCompile(`<td><code>docs.moved.com</code></td>\s*<td>A</td>\s*<td><code>192.0.2.10</code></td>`).MatchString(main) {
+		t.Errorf("records table lacks docs.moved.com A 192.0.2.10:\n%s", main)
+	}
+	if !strings.Contains(main, esc(domainDNSElsewhereCopy.Line, "{domain}", "moved.com")) {
+		t.Errorf("no DNS hosted elsewhere line:\n%s", main)
+	}
+	banned := []string{`id="point"`, "/domains/point", domainsPageCopy.DNSManaged, domainsPageCopy.MoveHint, domainsPageCopy.NotPointed,
+		esc(domainsPageCopy.RecordsNote, "{domain}", "moved.com"), "/transfer", domainMoveCopy.Move}
+	for _, b := range banned {
+		if strings.Contains(main, b) {
+			t.Errorf("moved.com page shows %q", b)
+		}
+	}
+
+	// No addresses yet: still no Point, and the way in is Add an address.
+	_, body = adGet(t, fx, owner, acct, "/domains/bare.com")
+	main = mainOf(t, body)
+	for _, want := range []string{domainDNSElsewhereCopy.Chip, "<h2>" + domainsPageCopy.Addresses + "</h2>", addLink,
+		esc(domainDNSElsewhereCopy.Line, "{domain}", "bare.com")} {
+		if !strings.Contains(main, want) {
+			t.Errorf("bare.com page lacks %q:\n%s", want, main)
+		}
+	}
+	for _, b := range append(banned, "<h2>"+domainsPageCopy.RecordsToSet+"</h2>") {
+		if strings.Contains(main, b) {
+			t.Errorf("bare.com page shows %q", b)
+		}
+	}
+
+	// Its card on the Domains page: bought, DNS elsewhere, no Point.
+	_, body = adGet(t, fx, owner, acct, "/domains")
+	card := adSection(t, mainOf(t, body), "bare.com")
+	if !strings.Contains(card, domainsPageCopy.BoughtHere) || !strings.Contains(card, domainDNSElsewhereCopy.Chip) {
+		t.Errorf("bare.com card lacks its chips:\n%s", card)
+	}
+	for _, b := range []string{"#point", domainsPageCopy.NotPointed, domainsPageCopy.PointAtApp} {
+		if strings.Contains(card, b) {
+			t.Errorf("bare.com card shows %q:\n%s", b, card)
+		}
+	}
+
+	// A member sees the page and its records, without the owner's forms.
+	member := adMember(t, fx, acct)
+	_, body = adGet(t, fx, member, acct, "/domains/moved.com")
+	main = mainOf(t, body)
+	if !strings.Contains(main, esc(domainDNSElsewhereCopy.Line, "{domain}", "moved.com")) || !strings.Contains(main, "<td><code>docs.moved.com</code></td>") {
+		t.Errorf("member's page lacks the DNS line or records:\n%s", main)
+	}
+	for _, b := range []string{"/domains/detach", domainDNSElsewhereCopy.AddAddress, "/domains/point"} {
+		if strings.Contains(main, b) {
+			t.Errorf("member's moved.com page shows %q", b)
+		}
+	}
+}
+
+func TestElsewhereDomainOffersMoveToCarloku(t *testing.T) {
+	f := adPurchaseFixture(t)
+	fx, acct := f.consoleFixture, f.acct
+	base := "/a/" + acct.Sqid
+	adClaim(t, fx, acct, "kass", "www.example.org")
+	adBought(t, fx, acct, "bought.com", time.Now().AddDate(1, 0, 0))
+	move := `href="` + base + `/domains/transfer/example.org"`
+
+	owner := adSignIn(t, fx, adOwner(acct))
+	_, body := adGet(t, fx, owner, acct, "/domains")
+	main := mainOf(t, body)
+	if card := adSection(t, main, "example.org"); !strings.Contains(card, move) || !strings.Contains(card, domainMoveCopy.Move) {
+		t.Errorf("owner's elsewhere card lacks Move to Carloku:\n%s", card)
+	}
+	if card := adSection(t, main, "bought.com"); strings.Contains(card, "/transfer") {
+		t.Errorf("a bought domain offers a move:\n%s", card)
+	}
+	status, body := adGet(t, fx, owner, acct, "/domains/example.org")
+	if status != http.StatusOK {
+		t.Fatalf("GET example.org = %d:\n%s", status, body)
+	}
+	main = mainOf(t, body)
+	for _, want := range []string{"<h2>" + domainMoveCopy.Title + "</h2>", move, domainMoveCopy.Move, html.EscapeString(domainMoveCopy.Note)} {
+		if !strings.Contains(main, want) {
+			t.Errorf("owner's elsewhere page lacks %q:\n%s", want, main)
+		}
+	}
+	if _, body = adGet(t, fx, owner, acct, "/domains/bought.com"); strings.Contains(mainOf(t, body), "/transfer") {
+		t.Error("a bought domain's page offers a move")
+	}
+
+	member := adMember(t, fx, acct)
+	for _, path := range []string{"/domains", "/domains/example.org"} {
+		_, body := adGet(t, fx, member, acct, path)
+		if main := mainOf(t, body); strings.Contains(main, "/transfer") || strings.Contains(main, domainMoveCopy.Move) {
+			t.Errorf("member's %s offers a move:\n%s", path, main)
+		}
+	}
+
+	// The buy door off: no move either.
+	fx2, acct2 := adFixture(t, consoleFixtureOptions{})
+	adApp(t, fx2, acct2, "a")
+	adClaim(t, fx2, acct2, "a", "www.example.org")
+	if fx2.srv.domainBuyReady() {
+		t.Fatal("buying is configured")
+	}
+	owner2 := adSignIn(t, fx2, adOwner(acct2))
+	for _, path := range []string{"/domains", "/domains/example.org"} {
+		_, body := adGet(t, fx2, owner2, acct2, path)
+		if main := mainOf(t, body); strings.Contains(main, "/transfer") || strings.Contains(main, domainMoveCopy.Move) {
+			t.Errorf("buy door off: %s offers a move:\n%s", path, main)
+		}
+	}
+}
+
+func TestDomainWithLiveTransferLinksItsCard(t *testing.T) {
+	f := adPurchaseFixture(t)
+	fx, acct := f.consoleFixture, f.acct
+	adClaim(t, fx, acct, "kass", "www.example.org")
+	now := time.Now()
+	p := DomainPurchase{ID: newDomainPurchaseID(), Kind: PurchaseKindTransfer, AccountID: acct.ID, Domain: "example.org", Currency: "usd",
+		Amount: 1800, State: PurchaseTransferPending, CheckoutExpires: now.Add(time.Hour), CreatedAt: now, UpdatedAt: now}
+	if err := fx.st.CreateDomainPurchase(p); err != nil {
+		t.Fatal(err)
+	}
+	cardLink := `href="` + domainPurchaseURL(acct.Sqid, p.ID) + `"`
+	moving := `<span class="chip chip-canary">` + domainMoveCopy.Moving + `</span>`
+	status := html.EscapeString(transferCardCopy.StepWaiting)
+
+	owner := adSignIn(t, fx, adOwner(acct))
+	_, body := adGet(t, fx, owner, acct, "/domains")
+	card := adSection(t, mainOf(t, body), "example.org")
+	_, body = adGet(t, fx, owner, acct, "/domains/example.org")
+	page := mainOf(t, body)
+	for label, got := range map[string]string{"card": card, "page": page} {
+		for _, want := range []string{moving, cardLink, domainMoveCopy.SeeMove, status} {
+			if !strings.Contains(got, want) {
+				t.Errorf("owner's %s lacks %q:\n%s", label, want, got)
+			}
+		}
+		for _, b := range []string{"/domains/transfer/", domainMoveCopy.Move, domainsPageCopy.Buying, domainsPageCopy.Elsewhere, domainsPageCopy.FollowPurchase} {
+			if strings.Contains(got, b) {
+				t.Errorf("owner's %s shows %q:\n%s", label, b, got)
+			}
+		}
+	}
+
+	member := adMember(t, fx, acct)
+	for _, path := range []string{"/domains", "/domains/example.org"} {
+		_, body := adGet(t, fx, member, acct, path)
+		main := mainOf(t, body)
+		if !strings.Contains(main, moving) || strings.Contains(main, "/purchases/") || strings.Contains(main, domainMoveCopy.Move) {
+			t.Errorf("member's %s: want Moving here, no card link, no move:\n%s", path, main)
+		}
+	}
+}

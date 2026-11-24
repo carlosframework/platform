@@ -1,0 +1,32 @@
+{
+  "code": 0,
+  "data": {
+    "results": [
+      {
+        "claim_key": "",
+        "domain": "shop.example",
+        "is_premium": false,
+        "premium": {
+          "currency": "USD",
+          "price": {
+            "create": 0
+          }
+        },
+        "price": {
+          "product": {
+            "currency": "USD",
+            "price": 8.06
+          },
+          "reseller": {
+            "currency": "USD",
+            "price": 8.06
+          }
+        },
+        "reason": "Domain exists",
+        "status": "active",
+        "whois": "Domain Name: SHOP.EXAMPLE\nRegistry Domain ID: 1_DOMAIN_EXAMPLE\nRegistrar WHOIS Server: whois.registrar.example\nUpdated Date: 2025-11-01T00:00:00Z\nCreation Date: 2016-12-02T00:00:00Z\nRegistry Expiry Date: 2026-12-02T00:00:00Z\nRegistrar: Example Registrar\nDomain Status: clientTransferProhibited https://icann.org/epp#clientTransferProhibited\nName Server: NS1.DNS.EXAMPLE\nName Server: NS2.DNS.EXAMPLE\nDNSSEC: unsigned\n"
+      }
+    ]
+  },
+  "desc": ""
+}

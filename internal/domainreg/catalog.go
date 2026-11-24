@@ -17,6 +17,12 @@ import (
 type TLD struct {
 	Register map[string]int64 `json:"register"` // currency -> minor units, one year
 	Renew    map[string]int64 `json:"renew"`
+	// Transferable: the operator marks only TLDs whose transfer adds one year
+	// to the existing expiry (§12.6). The recorded expiry is always the
+	// registrar's, never computed from this.
+	Transferable bool `json:"transferable"`
+	// Transfer is optional, one year; a currency missing here uses Renew.
+	Transfer map[string]int64 `json:"transfer"`
 	MaxCost  registrar.Money  `json:"max_cost"`
 }
 
@@ -38,6 +44,7 @@ var (
 	ErrPremium          = errors.New("domainreg: premium domain")
 	ErrNotAvailable     = errors.New("domainreg: domain not available")
 	ErrCostAboveCeiling = errors.New("domainreg: registrar cost exceeds ceiling or cannot be compared")
+	ErrNotTransferable  = errors.New("domainreg: domain cannot be transferred now")
 )
 
 func LoadCatalog(path string) (*Catalog, error) {
@@ -75,14 +82,25 @@ func (c *Catalog) validate() error {
 			if len(prices) == 0 {
 				return fmt.Errorf("TLD %q: %s prices are required", name, kind)
 			}
-			for currency, price := range prices {
-				if !validCurrency(currency) || price <= 0 {
-					return fmt.Errorf("TLD %q: invalid %s price for %q", name, kind, currency)
-				}
+			if currency, ok := validPrices(prices); !ok {
+				return fmt.Errorf("TLD %q: invalid %s price for %q", name, kind, currency)
 			}
+		}
+		if currency, ok := validPrices(tld.Transfer); !ok {
+			return fmt.Errorf("TLD %q: invalid transfer price for %q", name, currency)
 		}
 	}
 	return nil
+}
+
+// validPrices reports false with the first currency whose code or price is invalid.
+func validPrices(prices map[string]int64) (string, bool) {
+	for currency, price := range prices {
+		if !validCurrency(currency) || price <= 0 {
+			return currency, false
+		}
+	}
+	return "", true
 }
 
 func validCurrency(currency string) bool {
@@ -109,14 +127,9 @@ func Normalize(name string) (string, error) {
 }
 
 func (c *Catalog) Quote(domain, currency string, a registrar.Availability) (Quote, error) {
-	domain, err := Normalize(domain)
+	domain, suffix, tld, err := c.lookup(domain)
 	if err != nil {
 		return Quote{}, err
-	}
-	suffix, _ := publicsuffix.PublicSuffix(domain)
-	tld, ok := c.TLDs[suffix]
-	if !ok {
-		return Quote{}, ErrTLDNotOffered
 	}
 	if a.Premium {
 		return Quote{}, ErrPremium
@@ -124,13 +137,60 @@ func (c *Catalog) Quote(domain, currency string, a registrar.Availability) (Quot
 	if !a.Available {
 		return Quote{}, ErrNotAvailable
 	}
-	if !validCurrency(tld.MaxCost.Currency) || a.Cost.Currency != tld.MaxCost.Currency ||
-		a.Cost.Minor < 0 || a.Cost.Minor > tld.MaxCost.Minor {
+	return tld.quote(domain, suffix, currency, a.Cost, tld.Register)
+}
+
+// QuoteTransfer prices a transfer in: one year at the TLD's transfer price
+// in currency, or its renewal price when no transfer price is set. The TLD
+// must be in the catalog and marked transferable; the check must not be
+// premium and must say the domain can move now. The cost ceiling is Quote's.
+func (c *Catalog) QuoteTransfer(domain, currency string, t registrar.TransferCheck) (Quote, error) {
+	domain, suffix, tld, err := c.lookup(domain)
+	if err != nil {
+		return Quote{}, err
+	}
+	if !tld.Transferable {
+		return Quote{}, fmt.Errorf("%w: %s is not transferable", ErrTLDNotOffered, suffix)
+	}
+	if t.Premium {
+		return Quote{}, ErrPremium
+	}
+	if !t.Transferable {
+		if t.Reason == "" {
+			return Quote{}, ErrNotTransferable
+		}
+		return Quote{}, fmt.Errorf("%w: %s", ErrNotTransferable, t.Reason)
+	}
+	prices := tld.Renew
+	if price, ok := tld.Transfer[currency]; ok {
+		prices = map[string]int64{currency: price}
+	}
+	return tld.quote(domain, suffix, currency, t.Cost, prices)
+}
+
+// lookup normalises domain and finds its TLD in the catalog.
+func (c *Catalog) lookup(domain string) (string, string, TLD, error) {
+	domain, err := Normalize(domain)
+	if err != nil {
+		return "", "", TLD{}, err
+	}
+	suffix, _ := publicsuffix.PublicSuffix(domain)
+	tld, ok := c.TLDs[suffix]
+	if !ok {
+		return "", "", TLD{}, ErrTLDNotOffered
+	}
+	return domain, suffix, tld, nil
+}
+
+// quote applies the cost ceiling, then prices one year from prices.
+func (tld TLD) quote(domain, suffix, currency string, cost registrar.Money, prices map[string]int64) (Quote, error) {
+	if !validCurrency(tld.MaxCost.Currency) || cost.Currency != tld.MaxCost.Currency ||
+		cost.Minor < 0 || cost.Minor > tld.MaxCost.Minor {
 		return Quote{}, ErrCostAboveCeiling
 	}
-	price, ok := tld.Register[currency]
+	price, ok := prices[currency]
 	if !ok || price <= 0 {
 		return Quote{}, fmt.Errorf("%w: %s in %q", ErrTLDNotOffered, suffix, currency)
 	}
-	return Quote{Domain: domain, TLD: suffix, Currency: currency, Price: price, Cost: a.Cost}, nil
+	return Quote{Domain: domain, TLD: suffix, Currency: currency, Price: price, Cost: cost}, nil
 }

@@ -102,7 +102,7 @@ func TestApprovedDomainsBuyCopy(t *testing.T) {
 		{"email.owner.unpaidBody", "internal/console/domainbuy_copy.go", "Your domain is registered, but the payment did not go through. We will contact you about paying for it."},
 		{"email.operator.subject", "internal/console/domainbuy_copy.go", "Domain purchase needs attention"},
 		{"email.operator.body", "internal/console/domainbuy_copy.go", "Domain: %s\nPurchase: %s\nAccount: %s\nReason: %s\n"},
-		{"operator.reason.registrar_balance", "internal/console/domainbuy.go", "registrar balance"},
+		{"operator.reason.registrar_balance", "internal/console/domainpurchase_shared.go", "registrar balance"},
 		{"operator.reason.registering", "internal/console/domainbuy.go", "registering"},
 		{"operator.reason.unconfirmed", "internal/console/domainbuy.go", "unconfirmed"},
 		{"operator.reason.unpaid", "internal/console/domainbuy.go", "unpaid"},

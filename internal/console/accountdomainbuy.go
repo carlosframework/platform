@@ -54,12 +54,22 @@ type accountBuyView struct {
 
 	// Step 3.
 	Tiles        []domainTile
-	Contacts     []buyContactChoice
-	NewPicked    bool
-	NewFields    []domainBuyField
-	Filter       bool // a filter over a long contact list
+	Pick         contactPicker
 	PriceChanged bool
 }
+
+// contactPicker is Registered to: the account's saved contacts, the most
+// recently used first, and a new contact's fields. The buy page's step 3
+// and the transfer form draw it with the contact_pick template.
+type contactPicker struct {
+	Contacts  []buyContactChoice
+	NewPicked bool
+	NewFields []domainBuyField
+	Filter    bool // a filter over a long contact list
+}
+
+// Copy is the picker's words, for the template.
+func (contactPicker) Copy() any { return accountBuyCopy }
 
 type buyStepChip struct {
 	N             int
@@ -142,9 +152,9 @@ func (s *Server) buyStepQuote(ctx context.Context, acct *Account, name, country 
 	if err != nil {
 		return domainreg.Quote{}, domainBuyErrorRefusal(err)
 	}
-	own, err := s.ownLiveDomainPurchase(ctx, acct.ID, name)
-	if err != nil {
-		return domainreg.Quote{}, domainBuyUnavailable()
+	own, ref := s.ownLivePurchaseOfKind(ctx, acct.ID, name, PurchaseKindBuy)
+	if ref != nil {
+		return domainreg.Quote{}, ref
 	}
 	if own != nil {
 		return domainreg.Quote{Domain: own.Domain, Currency: own.Currency, Price: own.Amount}, nil
@@ -313,10 +323,24 @@ func (s *Server) buyPayStep(ctx context.Context, acct *Account, q domainreg.Quot
 		points.Value, points.Detail = accountBuyCopy.NotYet, accountBuyCopy.NotYetDetail
 	}
 	v.Tiles = []domainTile{price, points}
-	contacts, err := s.store.SavedContacts(ctx, acct.ID)
+	pick, err := s.contactPicker(ctx, acct, picked, country, "buy-", entered)
 	if err != nil {
 		return nil, err
 	}
+	v.Pick = pick
+	return v, nil
+}
+
+// contactPicker is the account's Registered to picker. picked is the
+// contact chosen ("" for the most recently used, "new" for a new one),
+// entered the new contact's fields as posted (nil for none, which starts
+// them at country). Field IDs start with idPrefix.
+func (s *Server) contactPicker(ctx context.Context, acct *Account, picked, country, idPrefix string, entered *registrar.Contact) (contactPicker, error) {
+	contacts, err := s.store.SavedContacts(ctx, acct.ID)
+	if err != nil {
+		return contactPicker{}, err
+	}
+	var v contactPicker
 	known := false
 	for i, c := range contacts {
 		checked := c.ID == picked || (picked == "" && i == 0)
@@ -332,7 +356,7 @@ func (s *Server) buyPayStep(ctx context.Context, acct *Account, q domainreg.Quot
 	}
 	fields := buyContactFields(contact)
 	for i := range fields {
-		fields[i].ID = "buy-" + fields[i].Name
+		fields[i].ID = idPrefix + fields[i].Name
 		// Hidden behind a saved contact, the fields cannot be required in
 		// HTML; the purchase checks a new contact itself.
 		fields[i].Required = fields[i].Required && len(contacts) == 0
@@ -463,7 +487,9 @@ func (s *Server) handleAccountDomainPurchase(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	var domainState string
-	if p.State == PurchaseDone {
+	// A transfer's card never says whether the domain is live: it points
+	// at no app, and its DNS is hosted elsewhere.
+	if p.State == PurchaseDone && purchaseKindOf(p) == PurchaseKindBuy {
 		ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 		defer cancel()
 		domainState = s.purchaseDomainState(ctx, acct, p)

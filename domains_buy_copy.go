@@ -136,4 +136,74 @@ var domainsAccountCopy = map[string]string{
 	"fileRead":           "read --file: %w",
 	"fileJSON":           "--file must contain one contact JSON object",
 	"fileSize":           "--file is too large (maximum 16 KiB)",
+	// approved by delegation (Luna), 2026-11-22: a transfer in under way,
+	// and a domain moved here whose DNS is hosted elsewhere.
+	// docs/superpowers/specs/LUNA-COPY-RESULT-TRANSFERS-2.md.
+	"moving":       "moving here: %s",
+	"dnsElsewhere": "its DNS is hosted elsewhere, so it cannot be pointed at an app here. attach its addresses to an app with: carlos domains attach --app <app> %s",
+}
+
+// carlos domains transfer (transfers in), approved by delegation (Luna), 2026-11-22:
+// docs/superpowers/specs/LUNA-COPY-RESULT-TRANSFERS-1.md.
+// No registrar or DNS host is named; nothing says the domain renews.
+const domainsTransferHelp = `  transfer <name> --auth-code <code|-> [--contact <id> | --contact-file contact.json] [--yes] [--no-wait] [flags]
+                  move a domain registered elsewhere here. it keeps the
+                  nameservers it uses today, so its DNS and email do not
+                  change. --auth-code - reads the transfer code from stdin.
+                  waits until the move is done or fails. it can take up to
+                  five days, or longer if the registrar does not answer.
+                  owners only
+`
+
+// The usage, approved by delegation (Luna), 2026-11-22: docs/superpowers/specs/LUNA-COPY-RESULT-TRANSFERS-1.md.
+const domainsTransferUsage = "usage: carlos domains transfer <name> --auth-code <code|-> [--contact <id> | --contact-file contact.json] [--yes] [--no-wait] [--account <a>] [--account-id <id>] [--console <origin>]\n"
+
+// The output, prompts and refusals, approved by delegation (Luna), 2026-11-22:
+// docs/superpowers/specs/LUNA-COPY-RESULT-TRANSFERS-1.md.
+var domainsTransferCopy = map[string]string{
+	"authCodeFlag":   "the transfer code from the current registrar, or - to read it from stdin",
+	"yesFlag":        "confirm the transfer without prompting",
+	"codePrompt":     "transfer code: ",
+	"codeEmpty":      "--auth-code - read no transfer code from stdin",
+	"quote":          "%s: %s %s to move it here, adding one year to its expiry\n",
+	"nameservers":    "it keeps its current nameservers: %s\n",
+	"confirm":        "move this domain here? [y/N] ",
+	"confirmContact": "move this domain here, registered to %s? [y/N] ",
+	"confirmChanged": "move this domain at the new price? [y/N] ",
+	"confirmNonTTY":  "use --yes to confirm the transfer when stdin is not a terminal",
+	"cancelled":      "transfer cancelled",
+	"transferID":     "transfer id: %s\n",
+	"state":          "transfer state: %s\n",
+	"stateStage":     "transfer state: %s (%s)\n",
+	"waitingNote":    "waiting for the current registrar to let it go, which can take up to five days or longer if the registrar does not answer. approve the transfer there to finish sooner. you can stop waiting: the move carries on, and carlos domains list --all shows it",
+	"done":           "%s is registered here now. its DNS and email did not change",
+	// failed is the general line, for a console that does not say what
+	// happened to the money; the three after it say it as the card does.
+	"failed":                "transfer failed: %s. the domain stays where it was. the hold on your card is released or your payment is refunded in full",
+	"failedNotCharged":      "transfer failed: %s. the hold on your card has been released. the domain stays where it was, and its DNS and email did not change",
+	"failedRefunded":        "transfer failed: %s. we refunded the %s to your card. it can take a few days to show. the domain stays where it was, and its DNS and email did not change",
+	"failedRefundedOutside": "transfer failed: %s. we refunded the %s in full. the domain stays where it was, and its DNS and email did not change",
+	"expired":               "nothing was charged and nothing was sent",
+	"unpaid":                "the domain has moved here, but the payment did not go through. we will contact you about paying",
+	"unreadableCheck":       "domains transfer: unreadable response: %w",
+	"unreadableStart":       "domains transfer: unreadable response: %w",
+	"redacted":              "[transfer code]",
+	// approved by delegation (Luna), 2026-11-22: the wait gave up
+	// after half an hour of failed status polls. %v is the last failure.
+	// docs/superpowers/specs/LUNA-COPY-RESULT-TRANSFERS-2.md.
+	"pollGaveUp": "could not check on the move (%v). the move carries on. check on it with carlos domains list --all",
+}
+
+// domainsTransferFailureReason is a failed transfer's reason in plain
+// words. An empty or unknown reason gets the generic line. Approved by delegation (Luna), 2026-11-22:
+// docs/superpowers/specs/LUNA-COPY-RESULT-TRANSFERS-1.md.
+var domainsTransferFailureReason = map[string]string{
+	"auth_code":      "the transfer code was wrong or out of date",
+	"rejected":       "the current registrar turned the transfer down",
+	"timeout":        "the current registrar did not answer in time",
+	"locked":         "the domain was still locked at its current registrar",
+	"recent":         "the domain was registered or moved in the last 60 days",
+	"expired":        "the domain had expired too long ago to move",
+	"not_registered": "the domain is not registered",
+	"":               "the transfer did not go through",
 }

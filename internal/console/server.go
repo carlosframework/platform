@@ -790,6 +790,17 @@ type Config struct {
 	// check (#215: domains.ChallengeName). nil means net.DefaultResolver;
 	// tests set it so no attach ever reaches a real resolver.
 	LookupTXT func(ctx context.Context, name string) ([]string, error)
+	// LookupNS reads a domain's nameservers from public DNS for a transfer
+	// in (domaintransfer_start.go). nil means net.DefaultResolver.LookupNS.
+	LookupNS func(ctx context.Context, name string) ([]*net.NS, error)
+	// LookupDS reports whether a domain has a DS record at its parent (a
+	// DNSSEC-signed domain cannot be transferred in yet). nil means
+	// lookupDS against DNSServer (dnsds.go).
+	LookupDS func(ctx context.Context, name string) (bool, error)
+	// DNSServer is the resolver lookupDS asks, host:port; "" means the
+	// first nameserver in /etc/resolv.conf. Tests point it at a local
+	// responder.
+	DNSServer string
 	// StoreProvisioner is the backend the object-storage doors provision
 	// through (issue #55), built at boot from CARLOS_STORE_BACKEND. nil is an
 	// ordinary deployment shape, not a broken one: members may still DECLARE
@@ -1071,6 +1082,7 @@ type Server struct {
 	pdfLimiter         *pdfLimiter
 	recordPDF          func(context.Context, pdfRenderRow)
 	purchaseWake       chan struct{}
+	transferClock      func() time.Time // the transfer engine's clock; nil: time.Now
 
 	// mediaRuntime is the media job table, the door's limiter and their
 	// test seams (mediawire.go).

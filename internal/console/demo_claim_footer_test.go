@@ -13,21 +13,21 @@ import (
 
 // The digests are the claim page with no footer, retaken when the page itself,
 // its script or the console chrome's CSS changes (the script tag carries the
-// asset hash; last: the Domains page and buy-flow rules (.domain-head,
-// .contact-pick, .fields, .addr-rows) domain registration 2a added to the
+// asset hash; last: transfers in added input[type=password] and
+// input[type=tel] to the base field rule and .fields.transfer-code to the
 // chrome). With neither item configured (or both invalid) the page is these
 // exact bytes.
-const demoClaimFooterBaseStyleHash = "'sha256-59KdIK903iFOBYHjuIwQ7lOEogg6MRvpcx5s76IULto='"
+const demoClaimFooterBaseStyleHash = "'sha256-7q3zbfiuptyu4TrodShxHjIorWpZHCDE1Ttybl1oBa0='"
 
 var demoClaimFooterBaseDigests = map[string]string{
-	"template-zero":    "e5d5fe4dbb66b93ec4f6bebe53a914125f36c0bd96b426ad5bcdbaae8b7cac31",
-	"template-missing": "131f0790886a1ffb85000699831eb7cecae673e167357a9df879612b7404263e",
-	"template-error":   "adc9807c014d76095d9c171266e1debf87dc8898ac6708f4001c92dc250e61e2",
-	"template-claimed": "5b7ce95e678beceea1664f2af6d6849a7c6d2020569eeb2109ee5c241b2f3232",
-	"template-proof":   "fdb72bc06aaba6b504659b4d319c690a548f0024f211d82777e32661a4fe8794",
-	"error-page":       "5f7f42801154e11e129e6844a91b9334f55c258ecfe2f9a519515589a2ebc190",
-	"get-claim":        "75d60affd6aa529083f27c8cf1b130825dcf907aaec13d3a8665cf6c02cbb4c5",
-	"get-kept":         "153f9a48fa7afd5d45ce2fc65a9fcf5f12868b6e5063abdd34b4a52f0b3f5466",
+	"template-zero":    "6b418048663c40f00c749a0202a8e3752b6b0fcf820b606ca59fdf8e6253f430",
+	"template-missing": "78679223a3719d79fd0cabc02539a65d47c64e3b149707937ac502461ffa614d",
+	"template-error":   "71583ddb81e8a03df60c344ce5173516af22e643eebd16b0cc3638416604854a",
+	"template-claimed": "272af385f1a1d3b2acf7a870e4cca9babd1ef2925c05a80eb4cac0f11a92fd6a",
+	"template-proof":   "1d0628158086c3e7809e178abe6b0bb967f156941870df3857b4f3d072c9aee4",
+	"error-page":       "a604db285dc57fa714752792c1785d8bf15b74fefb7be04fef7df9defae8874c",
+	"get-claim":        "439774122013c11d9fabd124cba894656bcfbda1d64b0ddf319dc545e91f09a0",
+	"get-kept":         "1001a4196bda860b1dd5e31ae348593d1a0a1935676710197cdbc2c816c59329",
 }
 
 const (

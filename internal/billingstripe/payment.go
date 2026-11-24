@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"time"
 
 	"github.com/carlosframework/platform/internal/billing"
 )
@@ -66,10 +67,36 @@ func (p *Provider) PrepareCancelPayment(paymentIntent, key string) (billing.Prep
 }
 
 type paymentIntent struct {
-	ID       string `json:"id"`
-	Status   string `json:"status"`
-	Amount   *int64 `json:"amount"`
-	Currency string `json:"currency"`
+	ID           string       `json:"id"`
+	Status       string       `json:"status"`
+	Amount       *int64       `json:"amount"`
+	Currency     string       `json:"currency"`
+	LatestCharge idOrExpanded `json:"latest_charge"`
+}
+
+// captureBefore is when the intent's card authorisation lapses: the
+// expanded latest charge's payment_method_details.card.capture_before
+// (unix seconds), in UTC. Zero when the charge is not expanded, is not a
+// card's, or does not say.
+func (pi paymentIntent) captureBefore() (time.Time, error) {
+	if pi.LatestCharge.Object == nil {
+		return time.Time{}, nil
+	}
+	var ch struct {
+		ID                   string `json:"id"`
+		PaymentMethodDetails *struct {
+			Card *struct {
+				CaptureBefore *int64 `json:"capture_before"`
+			} `json:"card"`
+		} `json:"payment_method_details"`
+	}
+	if err := json.Unmarshal(pi.LatestCharge.Object, &ch); err != nil || !validID(ch.ID) {
+		return time.Time{}, &Error{Code: CodeDecodeError}
+	}
+	if ch.PaymentMethodDetails == nil || ch.PaymentMethodDetails.Card == nil || ch.PaymentMethodDetails.Card.CaptureBefore == nil || *ch.PaymentMethodDetails.Card.CaptureBefore <= 0 {
+		return time.Time{}, nil
+	}
+	return time.Unix(*ch.PaymentMethodDetails.Card.CaptureBefore, 0).UTC(), nil
 }
 
 func (pi paymentIntent) valid() bool {
@@ -99,7 +126,8 @@ func paymentSessionInfo(raw json.RawMessage) (billing.PaymentInfo, error) {
 		} `json:"adaptive_pricing"`
 		CurrencyConversion json.RawMessage `json:"currency_conversion"`
 	}
-	if err := json.Unmarshal(raw, &s); err != nil {
+	err := json.Unmarshal(raw, &s)
+	if err != nil {
 		return billing.PaymentInfo{}, &Error{Code: CodeDecodeError}
 	}
 	if !validID(s.ID) || s.Mode != "payment" || s.LiveMode == nil || s.Amount == nil || *s.Amount <= 0 || s.AmountTotal == nil || *s.AmountTotal < *s.Amount || !validCurrency(s.Currency) {
@@ -129,20 +157,24 @@ func paymentSessionInfo(raw json.RawMessage) (billing.PaymentInfo, error) {
 		}
 		info.IntentStatus = pi.Status
 		info.Authorised = s.Status == "complete" && pi.Status == "requires_capture"
+		if info.CaptureBefore, err = pi.captureBefore(); err != nil {
+			return billing.PaymentInfo{}, err
+		}
 	} else if s.Status == "complete" {
 		return billing.PaymentInfo{}, &Error{Code: CodeDecodeError}
 	}
 	return info, nil
 }
 
-// PaymentCheckout reads a session and its expanded PaymentIntent. Status is
-// the session status; IntentStatus is the intent status. ErrNotFound if absent.
+// PaymentCheckout reads a session, its expanded PaymentIntent and the
+// intent's latest charge (for CaptureBefore). Status is the session status;
+// IntentStatus is the intent status. ErrNotFound if absent.
 func (p *Provider) PaymentCheckout(ctx context.Context, sessionID string) (billing.PaymentInfo, error) {
 	if !validID(sessionID) {
 		return billing.PaymentInfo{}, &Error{Code: CodeInvalidID}
 	}
 	var raw json.RawMessage
-	err := p.client.do(ctx, http.MethodGet, "/v1/checkout/sessions/"+sessionID, url.Values{"expand[]": {"payment_intent"}}, "", &raw)
+	err := p.client.do(ctx, http.MethodGet, "/v1/checkout/sessions/"+sessionID, url.Values{"expand[]": {"payment_intent", "payment_intent.latest_charge"}}, "", &raw)
 	if notFound(err) {
 		return billing.PaymentInfo{}, billing.ErrNotFound
 	}

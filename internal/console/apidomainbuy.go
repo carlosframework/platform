@@ -37,13 +37,23 @@ func (s *Server) domainBuyAPIGate(w http.ResponseWriter, r *http.Request) (strin
 }
 
 func (s *Server) checkDomainBuy(ctx context.Context, acct *Account, name, country string) (domainreg.Quote, *doorRefusal) {
+	country, ref := s.quoteCountry(acct, country)
+	if ref != nil {
+		return domainreg.Quote{}, ref
+	}
+	return s.admitDomainBuy(ctx, acct, name, country)
+}
+
+// quoteCountry is the country a check prices for: the request's (two
+// capital letters, else the contact refusal), or defaultQuoteCountry's.
+func (s *Server) quoteCountry(acct *Account, country string) (string, *doorRefusal) {
 	if country != "" && (len(country) != 2 || country[0] < 'A' || country[0] > 'Z' || country[1] < 'A' || country[1] > 'Z') {
-		return domainreg.Quote{}, &doorRefusal{Status: http.StatusUnprocessableEntity, Msg: domainBuyCopy["contactError"]}
+		return "", &doorRefusal{Status: http.StatusUnprocessableEntity, Msg: domainBuyCopy["contactError"]}
 	}
 	if country == "" {
 		country = s.defaultQuoteCountry(acct)
 	}
-	return s.admitDomainBuy(ctx, acct, name, country)
+	return country, nil
 }
 
 // defaultQuoteCountry is the country a quote assumes when the request names
@@ -124,19 +134,10 @@ func (s *Server) handleAPIDomainPurchase(w http.ResponseWriter, r *http.Request)
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	// A request names a saved contact (contact_id), a new one, or neither:
-	// then it buys with the most recently used saved contact, and with none
-	// saved the contact refusal asks for one. Both is the contact refusal.
-	sel := purchaseContactSelection{ID: in.ContactID, New: in.Contact}
-	if in.Contact == nil && in.ContactID == "" {
-		contacts, err := s.store.SavedContacts(ctx, acct.ID)
-		if err != nil {
-			writeDoorRefusalJSON(w, r, domainBuyUnavailable())
-			return
-		}
-		if len(contacts) > 0 {
-			sel.ID = contacts[0].ID
-		}
+	sel, ref := s.apiContactSelection(ctx, acct, in.ContactID, in.Contact, PurchaseKindBuy)
+	if ref != nil {
+		writeDoorRefusalJSON(w, r, ref)
+		return
 	}
 	p, checkout, changed, ref := s.startDomainPurchase(ctx, acct, in.App, in.Name, sel, addr, domainreg.Quote{Currency: in.Currency, Price: in.Price})
 	if changed != nil {
@@ -154,8 +155,126 @@ func (s *Server) handleAPIDomainPurchase(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, 200, map[string]any{"id": p.ID, "checkout_url": checkout, "state": p.State})
 }
 
+// apiContactSelection is who an API start registers the domain to. A
+// request names a saved contact (contact_id), a new one, or neither: then
+// the most recently used saved contact, and with none saved the contact
+// refusal asks for one. Both is the contact refusal.
+func (s *Server) apiContactSelection(ctx context.Context, acct *Account, id string, contact *registrar.Contact, kind PurchaseKind) (purchaseContactSelection, *doorRefusal) {
+	sel := purchaseContactSelection{ID: id, New: contact}
+	if contact != nil || id != "" {
+		return sel, nil
+	}
+	contacts, err := s.store.SavedContacts(ctx, acct.ID)
+	if err != nil {
+		return sel, purchaseUnavailable(kind)
+	}
+	if len(contacts) > 0 {
+		sel.ID = contacts[0].ID
+	}
+	return sel, nil
+}
+
+// handleAPIDomainTransferCheck is POST .../domains/transfers/check
+// {"name","country"}: what moving the domain here would cost and the
+// nameservers it keeps (quoteTransfer), or why it cannot move. country is
+// optional, as the buy check's: it prices for the contact the CLI will
+// use. It writes nothing.
+func (s *Server) handleAPIDomainTransferCheck(w http.ResponseWriter, r *http.Request) {
+	_, acct, ok := s.domainBuyAPIGate(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		Name    string `json:"name"`
+		Country string `json:"country"`
+	}
+	if !readJSONStrictLimit(w, r, &in, 8<<10) {
+		return
+	}
+	country, ref := s.quoteCountry(acct, in.Country)
+	if ref != nil {
+		writeDoorRefusalJSON(w, r, ref)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	tq, ref := s.quoteTransfer(ctx, acct, in.Name, country)
+	if ref != nil {
+		writeDoorRefusalJSON(w, r, ref)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"domain": tq.Quote.Domain, "price": tq.Quote.Price, "currency": tq.Quote.Currency, "nameservers": tq.Nameservers})
+}
+
+// handleAPIDomainTransferStart is POST .../domains/transfers: it starts a
+// transfer in by name (startDomainTransfer, every check again; unlike the
+// browser's door no address need be attached) and answers its Checkout
+// link. The transfer code travels only in this body and is never in an
+// answer or a log line. A refusal the CLI can put right carries a code:
+// auth_code, contact, or price_changed with the price to confirm.
+func (s *Server) handleAPIDomainTransferStart(w http.ResponseWriter, r *http.Request) {
+	addr, acct, ok := s.domainBuyAPIGate(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		Name      string             `json:"name"`
+		AuthCode  string             `json:"auth_code"`
+		Contact   *registrar.Contact `json:"contact"`
+		ContactID string             `json:"contact_id"`
+		Currency  string             `json:"currency"`
+		Price     int64              `json:"price"`
+	}
+	if !readJSONStrictLimit(w, r, &in, 16<<10) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	sel, ref := s.apiContactSelection(ctx, acct, in.ContactID, in.Contact, PurchaseKindTransfer)
+	if ref != nil {
+		writeDoorRefusalJSON(w, r, ref)
+		return
+	}
+	p, checkout, changed, ref := s.startDomainTransfer(ctx, acct, in.Name, in.AuthCode, sel, addr, domainreg.Quote{Currency: in.Currency, Price: in.Price})
+	if changed != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": domainBuyStateRefusal("priceChanged", http.StatusConflict).Msg, "code": "price_changed", "domain": changed.Domain, "currency": changed.Currency, "price": changed.Price})
+		return
+	}
+	if ref != nil {
+		code := ""
+		if ref.Status == http.StatusUnprocessableEntity {
+			switch ref.Msg {
+			case domainBuyCopy["contactError"]:
+				code = "contact"
+			case domainTransferCopy["authCode"]:
+				code = "auth_code"
+			}
+		}
+		if code != "" {
+			writeJSON(w, ref.Status, map[string]string{"error": ref.Msg, "code": code})
+			return
+		}
+		writeDoorRefusalJSON(w, r, ref)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"id": p.ID, "checkout_url": checkout, "state": p.State})
+}
+
 type domainPurchaseReply struct {
-	ID          string        `json:"id"`
+	ID string `json:"id"`
+	// Kind is "buy" or "transfer": a transfer's card draws its own stages.
+	Kind PurchaseKind `json:"kind"`
+	// Stage is a transfer's card stage (transferStageKey): what it has
+	// recorded, which can change within one state. Absent for a purchase.
+	Stage string `json:"stage,omitempty"`
+	// Money is a failed transfer's transferMoneyKey: not_charged, refunded
+	// or refunded_outside. Absent otherwise.
+	Money string `json:"money,omitempty"`
+	// Refund is, beside Money refunded or refunded_outside, what the refund
+	// returned in minor units of Currency: the captured total, tax
+	// included. Absent otherwise.
+	Refund      int64         `json:"refund,omitempty"`
+	Currency    string        `json:"currency,omitempty"`
 	Domain      string        `json:"domain"`
 	App         string        `json:"app"`
 	State       PurchaseState `json:"state"`
@@ -181,7 +300,16 @@ func (s *Server) purchaseForAccount(w http.ResponseWriter, r *http.Request, acct
 }
 func (s *Server) writeDomainPurchaseStatus(w http.ResponseWriter, r *http.Request, acct *Account, p *DomainPurchase) {
 	s.nudgePurchase(p.ID)
-	out := domainPurchaseReply{ID: p.ID, Domain: p.Domain, App: p.App, State: p.State, Reason: p.Reason, Pointed: !purchaseNoApp(p)}
+	out := domainPurchaseReply{ID: p.ID, Kind: purchaseKindOf(p), Domain: p.Domain, App: p.App, State: p.State, Reason: p.Reason, Pointed: !purchaseNoApp(p)}
+	if out.Kind == PurchaseKindTransfer {
+		out.Stage = transferStageKey(p)
+		if p.State == PurchaseFailed {
+			out.Money = transferMoneyKey(p)
+			if out.Money == "refunded" || out.Money == "refunded_outside" {
+				out.Refund, out.Currency = transferRefundAmount(p), p.Currency
+			}
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
 	out.DomainState = s.purchaseDomainState(ctx, acct, p)
@@ -245,14 +373,20 @@ type apiDomainAddress struct {
 type apiDomainPurchaseRef struct {
 	ID    string        `json:"id,omitempty"` // owners only: the status door is theirs
 	State PurchaseState `json:"state"`
+	// Kind is "buy" or "transfer" (a transfer in under way).
+	Kind PurchaseKind `json:"kind"`
 }
 
 type apiAccountDomain struct {
-	Domain    string                `json:"domain"`
-	Bought    bool                  `json:"bought"`
-	Expires   *time.Time            `json:"expires,omitempty"`
-	Purchase  *apiDomainPurchaseRef `json:"purchase,omitempty"`
-	Addresses []apiDomainAddress    `json:"addresses"`
+	Domain  string     `json:"domain"`
+	Bought  bool       `json:"bought"`
+	Expires *time.Time `json:"expires,omitempty"`
+	// DNSElsewhere: registered here with no zone here (moved in by a
+	// transfer), so there is nothing to point; its addresses are attached
+	// to apps instead.
+	DNSElsewhere bool                  `json:"dns_elsewhere,omitempty"`
+	Purchase     *apiDomainPurchaseRef `json:"purchase,omitempty"`
+	Addresses    []apiDomainAddress    `json:"addresses"`
 }
 
 // handleAPIAccountDomains is GET /api/cli/accounts/{account}/domains: the
@@ -275,9 +409,10 @@ func (s *Server) handleAPIAccountDomains(w http.ResponseWriter, r *http.Request)
 			d.Bought = true
 			expires := c.Registration.Expires.UTC()
 			d.Expires = &expires
+			d.DNSElsewhere = c.Registration.ZoneID == ""
 		}
 		if c.Purchase != nil {
-			d.Purchase = &apiDomainPurchaseRef{State: c.Purchase.State}
+			d.Purchase = &apiDomainPurchaseRef{State: c.Purchase.State, Kind: purchaseKindOf(c.Purchase)}
 			if role == RoleOwner {
 				d.Purchase.ID = c.Purchase.ID
 			}

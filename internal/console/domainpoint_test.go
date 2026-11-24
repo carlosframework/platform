@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -626,4 +627,28 @@ func TestPointPendingProofSaysWaiting(t *testing.T) {
 		t.Fatalf("flash once proven %q, want %q", got, want)
 	}
 	f.wantClaimedBy(t, p.Domain, "kass")
+}
+
+// TestPointRefusesDomainWithoutZone: a transferred domain (ZoneID "") has
+// its DNS hosted elsewhere, so Point refuses it before any write: no zone
+// call, no claim, and the refusal says to attach its addresses instead.
+func TestPointRefusesDomainWithoutZone(t *testing.T) {
+	f := newPurchaseFixture(t)
+	if err := f.st.AddDomainRegistration(DomainRegistration{Domain: pointOwnerDomain, AccountID: f.acct.ID, RegistrarID: "reg-shop",
+		ZoneID: "", Expires: time.Now().AddDate(1, 0, 0), Registrant: purchaseContact()}); err != nil {
+		t.Fatal(err)
+	}
+	_, ref := f.srv.pointBoughtDomain(context.Background(), f.acct, "kass", pointOwnerDomain, pointOwner(f))
+	if ref == nil || ref.Status != http.StatusUnprocessableEntity || ref.Msg != domainDNSElsewhereCopy.PointRefused {
+		t.Fatalf("refusal: %+v", ref)
+	}
+	c, csrf := f.ownerBrowser(t)
+	status, _, body := postForm(t, c, f.appURL("kass", "/domains/point"), url.Values{"csrf": {csrf}, "domain": {pointOwnerDomain}})
+	if status != http.StatusUnprocessableEntity || !strings.Contains(body, html.EscapeString(domainDNSElsewhereCopy.PointRefused)) {
+		t.Fatalf("door = %d:\n%s", status, body)
+	}
+	if len(f.zone.Calls) != 0 {
+		t.Fatalf("zone calls (no SetManaged on a domain without a zone): %v", f.zone.Calls)
+	}
+	f.assertNoClaims(t, pointOwnerDomain)
 }

@@ -5,8 +5,10 @@ package console
 // accountDomain (accountdomains.go). Neither needs buying configured: a
 // domain registered elsewhere needs nothing but its addresses. Only the
 // owner's actions that go through buying (Buy a domain, Point at an app,
-// the purchase card, the hint on moving a bought domain) wait on
-// domainBuyReady. Nothing offers a card change beside next year's price
+// the purchase card, the hint on moving a bought domain, Move to Carloku)
+// wait on domainBuyReady. A bought domain with no zone here (a transfer in,
+// spec §12.3) is shown as bought, but with its DNS hosted elsewhere: the
+// records to set there and no Point. Nothing offers a card change beside next year's price
 // until renewals exist (Plan 3). Every form posts
 // to an existing door: an app's attach, detach and point.
 
@@ -29,18 +31,29 @@ import (
 // domainPageFields is what a page carries for domains: Plan 1's buy flow
 // and the account's Domains pages. page embeds it.
 type domainPageFields struct {
-	DomainBuy      *domainBuyView
-	AccountBuy     *accountBuyView
-	DomainBuyCopy  map[string]string
-	AccountDomains *accountDomainsView
-	DomainPage     *domainPageView
+	DomainBuy       *domainBuyView
+	AccountBuy      *accountBuyView
+	AccountTransfer *accountTransferView
+	DomainBuyCopy   map[string]string
+	AccountDomains  *accountDomainsView
+	DomainPage      *domainPageView
 }
+
+// TransferFormCopy is the transfer form's strings.
+func (p page) TransferFormCopy() any { return transferFormCopy }
 
 // DomainsCopy is the Domains pages' strings, for the templates.
 func (p page) DomainsCopy() any { return domainsPageCopy }
 
 // AccountBuyCopy is the account buy page's and saved contacts' strings.
 func (p page) AccountBuyCopy() any { return accountBuyCopy }
+
+// DNSElsewhereCopy is a bought domain with no zone here: its chip and its
+// Add an address link.
+func (p page) DNSElsewhereCopy() any { return domainDNSElsewhereCopy }
+
+// DomainMoveCopy is Move to Carloku and a live transfer's words.
+func (p page) DomainMoveCopy() any { return domainMoveCopy }
 
 // domainAddressView is one address row.
 type domainAddressView struct {
@@ -55,7 +68,9 @@ type domainAddressView struct {
 type domainCardView struct {
 	Domain, Href   string
 	Bought         bool   // registered here
+	DNSElsewhere   bool   // registered here with no zone here (moved in by a transfer): nothing to point
 	Buying         bool   // a purchase not finished yet
+	Moving         bool   // that purchase is a transfer in
 	PurchaseHref   string // its card, for an owner who can open it
 	PurchaseStatus string
 	ExpiresText    string // "" when not bought here
@@ -64,11 +79,13 @@ type domainCardView struct {
 	Price          string // next year's, "" when the catalog has none in the account's currency
 	Addresses      []domainAddressView
 	PointHref      string // the owner's way to the picker, on an unpointed bought domain
+	MoveHref       string // the owner's Move to Carloku, on a domain registered elsewhere with nothing in flight
 	live, total    int    // addresses live, of those on apps not in Trash
 }
 
-// Unpointed is a bought domain with no addresses.
-func (c domainCardView) Unpointed() bool { return c.Bought && len(c.Addresses) == 0 }
+// Unpointed is a bought domain with no addresses that pointing would give
+// some: not one whose DNS is hosted elsewhere.
+func (c domainCardView) Unpointed() bool { return c.Bought && !c.DNSElsewhere && len(c.Addresses) == 0 }
 
 // domainAppAction is one app an owner can send a form to.
 type domainAppAction struct{ App, Action, Label string }
@@ -117,6 +134,11 @@ type domainPageView struct {
 	Records     []domainRecordRow
 	Guidance    []string // a host whose advice has no records to list
 	RecordsNote string
+	// DNSElsewhereLine says a bought domain's DNS is hosted elsewhere, and
+	// AddAddressHref is the owner's way to the attach form for it: Point
+	// is not offered for such a domain (spec §12.3).
+	DNSElsewhereLine string
+	AddAddressHref   string
 }
 
 // domainRecordRow is one record to set at the other registrar. Or marks
@@ -257,7 +279,12 @@ func (s *Server) domainCardFor(acct *Account, c domainCard, currency string, own
 	}
 	if p := c.Purchase; p != nil {
 		v.Buying = true
-		v.PurchaseStatus = purchaseCard(p, "").Status
+		v.Moving = p.Kind == PurchaseKindTransfer
+		if v.Moving {
+			v.PurchaseStatus = transferStatusLine(p)
+		} else {
+			v.PurchaseStatus = purchaseCard(p, "").Status
+		}
 		if owner && ready {
 			v.PurchaseHref = domainPurchaseURL(acct.Sqid, p.ID)
 		}
@@ -266,11 +293,21 @@ func (s *Server) domainCardFor(acct *Account, c domainCard, currency string, own
 		v.expires = r.Expires.UTC()
 		v.ExpiresText, v.ExpiresISO = v.expires.Format("2 Jan 2006"), v.expires.Format("2006-01-02")
 		v.Price = s.domainRenewPrice(c.Domain, currency)
-		if owner && ready && !v.Buying && len(v.Addresses) == 0 {
+		v.DNSElsewhere = r.ZoneID == ""
+		if owner && ready && !v.Buying && !v.DNSElsewhere && len(v.Addresses) == 0 {
 			v.PointHref = v.Href + "#point"
 		}
+	} else if owner && ready && !v.Buying && domainRegistrable(c.Domain) != "" {
+		// Registered elsewhere, nothing in flight: Task 9's transfer form.
+		v.MoveHref = domainTransferURL(acct, c.Domain)
 	}
 	return v
+}
+
+// transferStatusLine is a live transfer's status on its domain's card and
+// page: its purchase card's, from the same stage labels.
+func transferStatusLine(p *DomainPurchase) string {
+	return transferStageStatus(transferStageOf(p))
 }
 
 // detachableApps is the apps whose detach door an owner can use.
@@ -439,6 +476,10 @@ func (s *Server) domainPage(ctx context.Context, acct *Account, owner bool, c do
 	if cv.Price != "" {
 		v.Tiles = append(v.Tiles, domainTile{Label: domainsPageCopy.TilePrice, Value: cv.Price})
 	}
+	if cv.DNSElsewhere {
+		s.domainPageDNSElsewhere(ctx, acct, owner, c, v)
+		return v
+	}
 	// Moving a bought domain is detach, then point: say so beside Detach
 	// where pointing is possible.
 	if owner && ready && !cv.Buying {
@@ -457,18 +498,40 @@ func (s *Server) domainPage(ctx context.Context, acct *Account, owner bool, c do
 		v.PointApps = domainAppActions(acct, []string{app}, "point", domainsPageCopy.PointToApp)
 		v.PointNote = domainsFill(domainPointRetryCopy.Note, "{domain}", c.Domain, "{app}", app)
 	}
-	if rc := c.Registration.Registrant; rc.FirstName != "" || rc.LastName != "" || rc.Email != "" {
-		// The name for everyone; the rest is personal data, owners only, as
-		// saved contacts are (spec §11.5).
-		v.Registrant = []domainTile{{Label: domainsPageCopy.Name, Value: strings.TrimSpace(rc.FirstName + " " + rc.LastName)}}
-		if owner {
-			v.Registrant = append(v.Registrant,
-				domainTile{Label: domainsPageCopy.Email, Value: rc.Email},
-				domainTile{Label: domainsPageCopy.Country, Value: countryName(rc.Country)})
-		}
-	}
+	v.Registrant = domainRegistrant(c.Registration.Registrant, owner)
 	v.Managed = len(cv.Addresses) > 0
 	return v
+}
+
+// domainPageDNSElsewhere fills a bought domain's page whose DNS is hosted
+// elsewhere (a transfer in, spec §12.3): Registered to, the records to set
+// at its DNS host (the registered-elsewhere advice), the line saying where
+// its DNS is, and for owners the way to attach an address. No Point, no
+// pointing retry, no move hint, and nothing says its records are managed.
+func (s *Server) domainPageDNSElsewhere(ctx context.Context, acct *Account, owner bool, c domainCard, v *domainPageView) {
+	v.Registrant = domainRegistrant(c.Registration.Registrant, owner)
+	v.Records, v.Guidance = s.domainRecordsToSet(ctx, c.Addresses)
+	v.RecordsNote = domainsFill(domainDNSElsewhereCopy.RecordsNote, "{domain}", c.Domain)
+	v.DNSElsewhereLine = domainsFill(domainDNSElsewhereCopy.Line, "{domain}", c.Domain)
+	if owner {
+		v.AddAddressHref = domainsBase(acct) + "/domains#add"
+	}
+}
+
+// domainRegistrant is Registered to: the name for everyone; the rest is
+// personal data, owners only, as saved contacts are (spec §11.5). nil when
+// none is recorded.
+func domainRegistrant(rc registrar.Contact, owner bool) []domainTile {
+	if rc.FirstName == "" && rc.LastName == "" && rc.Email == "" {
+		return nil
+	}
+	out := []domainTile{{Label: domainsPageCopy.Name, Value: strings.TrimSpace(rc.FirstName + " " + rc.LastName)}}
+	if owner {
+		out = append(out,
+			domainTile{Label: domainsPageCopy.Email, Value: rc.Email},
+			domainTile{Label: domainsPageCopy.Country, Value: countryName(rc.Country)})
+	}
+	return out
 }
 
 // pointRetryApp is the app a bought domain's pointing is unfinished at, or

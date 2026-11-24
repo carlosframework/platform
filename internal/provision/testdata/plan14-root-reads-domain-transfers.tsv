@@ -1,0 +1,4 @@
+# Census overlay domain-transfers, written by census-propose (#369). census-ruling-domain-transfers, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-domain-transfers.md.
+# 0 body, 0 sites, 2 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	.	e9dca48207c6e88b7757e4524b69ce35cdf0ed40979b64ff16a72d9853684360
+@coverage	internal/registrar	e21ce8885350c0ad730c1a885568f4c07af266a1b4d6b4c50b063df76e666798

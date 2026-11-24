@@ -1,30 +1,9 @@
 {{define "domain_buy"}}{{template "top" .}}
+{{if and .DomainBuy .DomainBuy.Transfer}}{{template "transfer_card" .}}{{else}}
 <h1>{{.DomainBuyCopy.title}}</h1>
 {{with .DomainBuy}}
 {{if .Purchase}}
-<style>
- .purchase-card { box-sizing: border-box; max-width: 36rem; margin: 1.5rem auto 0; padding: 1.8rem 1.8rem 1.4rem; border: 1px solid var(--rst-line); border-radius: 0.875rem; background: var(--accent-soft); color: var(--ink); overflow-wrap: anywhere; }
- .purchase-card [hidden] { display: none !important; }
- .purchase-card h2 { margin: 0 0 0.5rem; font-size: 1.5rem; line-height: 1.2; }
- .purchase-card .done-lede { margin: 0 0 1.2rem; font-size: 1.02rem; }
- .purchase-card .done-mark { width: 3rem; height: 3rem; margin-bottom: 0.8rem; background: var(--rst-tone-positive-bg); color: var(--good); }
- .purchase-card .done-actions { justify-content: flex-start; margin: 1.2rem 0 0; }
- .purchase-card.done .done-actions { justify-content: center; }
- .purchase-card .purchase-ownership, .purchase-card .purchase-error { margin: 0.9rem 0 0; color: var(--muted); font-size: 0.88rem; }
- .purchase-steps { list-style: none; margin: 0 0 1.2rem; padding: 0; display: grid; gap: 0.55rem; text-align: left; }
- .purchase-steps li { display: flex; align-items: center; gap: 0.6rem; }
- .purchase-steps [data-state="pending"] { color: var(--muted); }
- .purchase-step-mark { display: inline-grid; place-items: center; flex: none; width: 1.125rem; height: 1.125rem; color: var(--accent); }
- .purchase-steps [data-state="done"] .purchase-step-mark { color: var(--good); }
- .purchase-step-mark .icon { width: 1.125rem; height: 1.125rem; stroke-width: 2.6; }
- .purchase-steps li:not([data-state="done"]) .icon { display: none; }
- .purchase-steps [data-state="active"] .purchase-step-mark::before { content: ""; width: 1rem; height: 1rem; border: 2px solid var(--rst-line); border-top-color: var(--accent); border-radius: 50%; }
- .purchase-steps [data-state="pending"] .purchase-step-mark::before { content: ""; width: 0.625rem; height: 0.625rem; border: 2px solid var(--rst-line-strong); border-radius: 50%; }
- @media (prefers-reduced-motion: no-preference) {
-  .purchase-steps [data-state="active"] .purchase-step-mark::before { animation: purchase-spin 1s linear infinite; }
- }
- @keyframes purchase-spin { to { transform: rotate(360deg); } }
-</style>
+{{template "purchase_card_style"}}
 {{$done := or (eq .Card.Stage.Kind "live") (eq .Card.Stage.Kind "ready")}}
 <section id="purchase-card" class="purchase-card{{if $done}} done{{end}}" aria-labelledby="purchase-title">
  <span id="purchase-status" class="visually-hidden" role="status" aria-live="polite">{{.Card.Status}}</span>
@@ -120,4 +99,142 @@
 </script>
 {{end}}
 {{end}}
+{{end}}
 {{template "bottom" .}}{{end}}
+
+{{/* The purchase card's rules, shared by a purchase's card and a transfer's. */}}
+{{define "purchase_card_style"}}<style>
+ .purchase-card { box-sizing: border-box; max-width: 36rem; margin: 1.5rem auto 0; padding: 1.8rem 1.8rem 1.4rem; border: 1px solid var(--rst-line); border-radius: 0.875rem; background: var(--accent-soft); color: var(--ink); overflow-wrap: anywhere; }
+ .purchase-card [hidden] { display: none !important; }
+ .purchase-card h2 { margin: 0 0 0.5rem; font-size: 1.5rem; line-height: 1.2; }
+ .purchase-card .done-lede { margin: 0 0 1.2rem; font-size: 1.02rem; }
+ .purchase-card .done-mark { width: 3rem; height: 3rem; margin-bottom: 0.8rem; background: var(--rst-tone-positive-bg); color: var(--good); }
+ .purchase-card .done-actions { justify-content: flex-start; margin: 1.2rem 0 0; }
+ .purchase-card.done .done-actions { justify-content: center; }
+ .purchase-card .purchase-ownership, .purchase-card .purchase-error { margin: 0.9rem 0 0; color: var(--muted); font-size: 0.88rem; }
+ .purchase-card .chips { margin: 0 0 0.8rem; }
+ .purchase-steps { list-style: none; margin: 0 0 1.2rem; padding: 0; display: grid; gap: 0.55rem; text-align: left; }
+ .purchase-steps li { display: flex; align-items: center; gap: 0.6rem; }
+ .purchase-steps [data-state="pending"] { color: var(--muted); }
+ .purchase-step-mark { display: inline-grid; place-items: center; flex: none; width: 1.125rem; height: 1.125rem; color: var(--accent); }
+ .purchase-steps [data-state="done"] .purchase-step-mark { color: var(--good); }
+ .purchase-step-mark .icon { width: 1.125rem; height: 1.125rem; stroke-width: 2.6; }
+ .purchase-steps li:not([data-state="done"]) .icon { display: none; }
+ .purchase-steps [data-state="active"] .purchase-step-mark::before { content: ""; width: 1rem; height: 1rem; border: 2px solid var(--rst-line); border-top-color: var(--accent); border-radius: 50%; }
+ .purchase-steps [data-state="pending"] .purchase-step-mark::before { content: ""; width: 0.625rem; height: 0.625rem; border: 2px solid var(--rst-line-strong); border-radius: 50%; }
+ @media (prefers-reduced-motion: no-preference) {
+  .purchase-steps [data-state="active"] .purchase-step-mark::before { animation: purchase-spin 1s linear infinite; }
+ }
+ @keyframes purchase-spin { to { transform: rotate(360deg); } }
+</style>{{end}}
+
+{{/* A transfer in's card (transferCard): its steps while it moves, then
+     done, or a failure shown as a state beside what happened to the money.
+     The script polls a live transfer's status, moves between the stepped
+     stages in place, and reloads for any other change, which the server
+     draws. It polls every 5 s for ten minutes, then every minute to the
+     hour, then every 5 minutes while the page is visible. When it stops
+     (five errors in a row, or a lapsed session) it says so, with a link
+     to reload. Called with the page. */}}
+{{define "transfer_card"}}{{$b := .DomainBuy}}{{$t := $b.Transfer}}
+<div class="pagehead">
+  <p class="eyebrow">{{$t.Eyebrow}}</p>
+  <h1>{{$t.Heading}}</h1>
+</div>
+{{template "purchase_card_style"}}
+<section id="purchase-card" class="purchase-card{{if $t.Done}} done{{end}}" data-stage="{{$t.Stage}}" aria-labelledby="purchase-title">
+ <span id="purchase-status" class="visually-hidden" role="status" aria-live="polite">{{$t.Status}}</span>
+ <div id="purchase-progress">
+  {{if $t.Done}}<span id="purchase-mark" class="done-mark" aria-hidden="true">{{icon "check"}}</span>{{end}}
+  <h2 id="purchase-title">{{$t.Title}}</h2>
+  {{with $t.Chips}}<p class="chips" id="purchase-chips">{{range .}}<span class="chip {{.Class}}">{{.Label}}</span>{{end}}</p>{{end}}
+  <p id="purchase-lede" class="done-lede">{{$t.Lede}}</p>
+  <ol id="purchase-steps" class="purchase-steps" {{if not $t.Steps}}hidden{{end}}>
+   {{range $t.Steps}}<li data-state="{{.State}}" {{if eq .State "active"}}aria-current="step"{{end}}><span class="purchase-step-mark" aria-hidden="true">{{icon "check"}}</span><span class="purchase-step-label">{{.Label}}</span>{{if .When}} <time datetime="{{.WhenISO}}">{{.When}}</time>{{end}}</li>{{end}}
+  </ol>
+  <p id="purchase-note" class="small" {{if not $t.Note}}hidden{{end}}>{{$t.Note}}</p>
+  <p id="purchase-error" class="purchase-error" hidden></p>
+  {{if $t.Poll}}<p id="purchase-stale" class="purchase-error" role="status" hidden>{{$t.Stale}} <a id="purchase-reload" href="{{$t.Reload.Href}}">{{$t.Reload.Label}}</a></p>{{end}}
+ </div>
+ <div class="done-actions">
+  {{if and $b.CheckoutURL (eq $b.Purchase.State "awaiting_payment")}}<a id="purchase-continue" class="btn" href="{{$b.CheckoutURL}}">{{.DomainBuyCopy.continuePayment}}</a>{{end}}
+  {{with $t.Primary}}<a id="purchase-primary" class="btn" href="{{.Href}}">{{.Label}}</a>{{end}}
+  <a id="purchase-back" class="btn btn-secondary" href="{{$b.Back}}">{{.DomainBuyCopy.back}}</a>
+ </div>
+ {{with $t.Ownership}}<p class="purchase-ownership">{{.}}</p>{{end}}
+</section>
+{{if $t.Poll}}<script>
+(function () {
+ const endpoint = {{$b.PollURL}}, live = {{$t.Live}}, pollError = {{$t.PollError}};
+ const title = document.getElementById('purchase-title'), lede = document.getElementById('purchase-lede');
+ const note = document.getElementById('purchase-note'), error = document.getElementById('purchase-error');
+ const steps = document.getElementById('purchase-steps'), status = document.getElementById('purchase-status');
+ const stale = document.getElementById('purchase-stale');
+ const started = Date.now(), fastFor = 600000, hour = 3600000, slowEvery = 300000, maxFailures = 5;
+ let stage = {{$t.Stage}}, failures = 0, timer = 0, busy = false, stopped = false;
+ // show draws a stepped stage in place. Its steps are always four.
+ function show(s) {
+  title.textContent = s.Title;
+  lede.textContent = s.Lede;
+  note.textContent = s.Note;
+  note.hidden = !s.Note;
+  steps.hidden = false;
+  steps.querySelectorAll('li').forEach((row, i) => {
+   row.dataset.state = s.Steps[i];
+   row.querySelector('.purchase-step-label').textContent = s.Labels[i];
+   if (s.Steps[i] === 'active') row.setAttribute('aria-current', 'step');
+   else row.removeAttribute('aria-current');
+  });
+  if (status.textContent !== s.Status) status.textContent = s.Status;
+ }
+ // slow: past the first hour, when polling waits for the page to be seen.
+ function slow() { return Date.now() - started >= hour; }
+ // stop ends polling for good, saying so.
+ function stop() {
+  stopped = true;
+  clearTimeout(timer);
+  timer = 0;
+  error.hidden = true;
+  stale.hidden = false;
+ }
+ function schedule() {
+  const elapsed = Date.now() - started;
+  const delay = elapsed < fastFor ? 5000 : elapsed < hour ? Math.min(60000, hour - elapsed) : slowEvery;
+  timer = setTimeout(poll, delay);
+ }
+ async function poll() {
+  timer = 0;
+  if (stopped || busy) return;
+  if (slow() && document.visibilityState === 'hidden') return; // resumed when seen
+  busy = true;
+  try {
+   const response = await fetch(endpoint, {credentials: 'same-origin', cache: 'no-store'});
+   // Sent to sign in: the session lapsed, so no poll can succeed.
+   if (response.redirected || response.status === 401 || response.status === 403) { busy = false; stop(); return; }
+   if (!response.ok) throw new Error();
+   const purchase = await response.json();
+   if (purchase.kind !== 'transfer' || typeof purchase.stage !== 'string') throw new Error();
+   failures = 0;
+   error.hidden = true;
+   if (purchase.stage !== stage) {
+    const drawn = Object.prototype.hasOwnProperty.call(live, stage) && steps.querySelectorAll('li').length === 4;
+    if (!drawn || !Object.prototype.hasOwnProperty.call(live, purchase.stage)) { busy = false; location.reload(); return; }
+    stage = purchase.stage;
+    show(live[stage]);
+   }
+  } catch (_) {
+   failures++;
+   if (failures >= maxFailures) { busy = false; stop(); return; }
+   error.textContent = pollError;
+   error.hidden = false;
+  }
+  busy = false;
+  schedule();
+ }
+ document.addEventListener('visibilitychange', function () {
+  if (!stopped && !timer && !busy && slow() && document.visibilityState === 'visible') poll();
+ });
+ poll();
+})();
+</script>{{end}}
+{{end}}

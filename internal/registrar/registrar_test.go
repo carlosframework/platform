@@ -1,12 +1,16 @@
 package registrar_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/registrar"
 	"github.com/carlosframework/platform/internal/registrar/registrartest"
@@ -242,5 +246,172 @@ func TestContactJSONSnakeCase(t *testing.T) {
 	}
 	if !reflect.DeepEqual(gotMap, wantMap) {
 		t.Errorf("wire %s", raw)
+	}
+}
+
+const transferAuthCode = "gX38tslFG2#%F%%1"
+
+func transferRequest() registrar.TransferRequest {
+	return registrar.TransferRequest{
+		Domain: "shop.example", AuthCode: transferAuthCode, OwnerHandle: "contact-1", Key: "purchase-1",
+		Nameservers: []string{"ns1.dns.example", "ns2.dns.example"},
+	}
+}
+
+func TestTransferRequestStringRedactsAuthCode(t *testing.T) {
+	r := transferRequest()
+	for _, got := range []string{
+		fmt.Sprintf("%v %#v %+v", r, r, r),
+		fmt.Sprintf("%s %q %x %d", r, r, r, r),
+		fmt.Sprintf("%v %+v %#v", &r, []registrar.TransferRequest{r}, []registrar.TransferRequest{r}),
+		fmt.Sprintf("%+v %#v", struct{ R registrar.TransferRequest }{r}, struct{ R registrar.TransferRequest }{r}),
+		r.String() + r.GoString(),
+	} {
+		if strings.Contains(got, transferAuthCode) || strings.Contains(got, "gX38") {
+			t.Fatalf("auth code in %q", got)
+		}
+	}
+	if !strings.Contains(r.String(), "shop.example") || !strings.Contains(r.String(), "[redacted]") || r.String() != r.GoString() {
+		t.Fatalf("String=%q GoString=%q", r.String(), r.GoString())
+	}
+	var logs bytes.Buffer
+	slog.New(slog.NewJSONHandler(&logs, nil)).Info("transfer", "request", r)
+	slog.New(slog.NewTextHandler(&logs, nil)).Info("transfer", "request", r)
+	if raw, _ := json.Marshal(r); strings.Contains(string(raw), "gX38") || strings.Contains(logs.String(), "gX38") {
+		t.Fatalf("auth code in JSON or logs: %s %s", raw, logs.String())
+	}
+	if (registrar.TransferRequest{}).String() == r.String() {
+		t.Fatal("empty and set auth codes print the same; redaction hides presence")
+	}
+}
+
+func TestFakeTransferLifecycle(t *testing.T) {
+	ctx := context.Background()
+	f := registrartest.New()
+	clock := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
+	f.Now = func() time.Time { return clock }
+	var provider registrar.Registrar = f
+	check := registrar.TransferCheck{Transferable: true, Cost: registrar.Money{Currency: "eur", Minor: 899}}
+	f.TransferChecks["shop.example"] = check
+	got, err := provider.CheckTransfer(ctx, "shop.example")
+	check.Domain = "shop.example"
+	if err != nil || got != check {
+		t.Fatalf("CheckTransfer = %+v, %v; want %+v", got, err, check)
+	}
+	if got, err := provider.CheckTransfer(ctx, "unscripted.example"); err != nil || got.Transferable || got.Domain != "unscripted.example" || got.Reason == "" {
+		t.Fatalf("unscripted CheckTransfer = %+v, %v", got, err)
+	}
+	if s, err := provider.TransferStatus(ctx, "shop.example", ""); err != nil || s.State != registrar.TransferNone {
+		t.Fatalf("status before request = %+v, %v", s, err)
+	}
+
+	empty := transferRequest()
+	empty.Nameservers = nil
+	if _, err := provider.RequestTransfer(ctx, empty); !errors.Is(err, registrar.ErrRefused) {
+		t.Fatalf("empty nameservers = %v, want ErrRefused", err)
+	}
+	if s, _ := provider.TransferStatus(ctx, "shop.example", ""); s.State != registrar.TransferNone {
+		t.Fatalf("refused request left %+v", s)
+	}
+
+	req := transferRequest()
+	s, err := provider.RequestTransfer(ctx, req)
+	if err != nil || s.State != registrar.TransferPending || s.Ref == "" || !s.Created.Equal(clock) {
+		t.Fatalf("RequestTransfer = %+v, %v", s, err)
+	}
+	ref := s.Ref
+	if f.LastTransfer.AuthCode != transferAuthCode || f.LastTransfer.Key != req.Key {
+		t.Fatalf("fake did not record the request: %v", f.LastTransfer)
+	}
+	req.Nameservers[0] = "changed.example"
+	if f.LastTransfer.Nameservers[0] != "ns1.dns.example" {
+		t.Fatal("recorded request shares the caller's nameservers")
+	}
+	if s, err := provider.TransferStatus(ctx, "shop.example", ""); err != nil || s.State != registrar.TransferPending {
+		t.Fatalf("pending status = %+v, %v", s, err)
+	}
+	expires := time.Date(2027, 12, 2, 0, 0, 0, 0, time.UTC)
+	done := registrar.TransferStatus{State: registrar.TransferCompleted, Registered: registrar.Registered{
+		Domain: "shop.example", RegistrarID: "transfer-1", Expires: expires, Nameservers: []string{"ns1.dns.example", "ns2.dns.example"},
+	}}
+	f.Advance("shop.example", done)
+	done.Ref, done.Created = ref, clock // the same record, moved on
+	if s, err := provider.TransferStatus(ctx, "shop.example", ref); err != nil || !reflect.DeepEqual(s, done) {
+		t.Fatalf("completed status = %+v, %v; want %+v", s, err, done)
+	}
+	if r, found, err := provider.Lookup(ctx, "shop.example"); err != nil || !found || !r.Expires.Equal(expires) {
+		t.Fatalf("completed transfer not in the account: %+v %v %v", r, found, err)
+	}
+
+	// A failed transfer stays failed with its reason.
+	other := transferRequest()
+	other.Domain = "other.example"
+	if _, err := provider.RequestTransfer(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	f.Advance("other.example", registrar.TransferStatus{State: registrar.TransferFailed, Reason: "auth_code"})
+	if s, _ := provider.TransferStatus(ctx, "other.example", ""); s.State != registrar.TransferFailed || s.Reason != "auth_code" {
+		t.Fatalf("failed status = %+v", s)
+	}
+
+	// A scripted refusal: definite, nothing pending, the reason returned.
+	f.Transfers["locked.example"] = registrar.TransferStatus{State: registrar.TransferFailed, Reason: "locked"}
+	locked := transferRequest()
+	locked.Domain = "locked.example"
+	if s, err := provider.RequestTransfer(ctx, locked); !errors.Is(err, registrar.ErrRefused) || s.State != registrar.TransferFailed || s.Reason != "locked" {
+		t.Fatalf("scripted refusal = %+v, %v", s, err)
+	}
+	if s, _ := provider.TransferStatus(ctx, "locked.example", ""); s.State != registrar.TransferNone {
+		t.Fatalf("refusal left %+v", s)
+	}
+	// A retry after a failed transfer is a new record; the old one stays
+	// readable by its ref, the newest answers without one, and a ref of
+	// neither is none.
+	clock = clock.Add(time.Hour)
+	retry := transferRequest()
+	retry.Domain = "other.example"
+	first, _ := provider.TransferStatus(ctx, "other.example", "")
+	again, err := provider.RequestTransfer(ctx, retry)
+	if err != nil || again.Ref == "" || again.Ref == first.Ref || !again.Created.After(first.Created) {
+		t.Fatalf("retry record = %+v, %v (first %+v)", again, err, first)
+	}
+	if s, _ := provider.TransferStatus(ctx, "other.example", ""); s.Ref != again.Ref || s.State != registrar.TransferPending {
+		t.Fatalf("newest = %+v", s)
+	}
+	if s, _ := provider.TransferStatus(ctx, "other.example", first.Ref); s.Ref != first.Ref || s.State != registrar.TransferFailed {
+		t.Fatalf("earlier by ref = %+v", s)
+	}
+	if s, _ := provider.TransferStatus(ctx, "other.example", "no-such-record"); s.State != registrar.TransferNone {
+		t.Fatalf("unknown ref = %+v", s)
+	}
+
+	if strings.Contains(fmt.Sprintf("%v %+v %#v", f, f, f), "gX38") {
+		t.Fatal("fake prints the recorded auth code")
+	}
+
+	// Lost responses: the error is one-shot; RequestApplies says whether the
+	// request still took effect at the registrar.
+	for _, applies := range []bool{false, true} {
+		t.Run(fmt.Sprint("applies=", applies), func(t *testing.T) {
+			f := registrartest.New()
+			f.RequestErr, f.RequestApplies = registrar.ErrIndeterminate, applies
+			if _, err := f.RequestTransfer(ctx, transferRequest()); !errors.Is(err, registrar.ErrIndeterminate) {
+				t.Fatalf("RequestTransfer error = %v", err)
+			}
+			if f.RequestErr != nil {
+				t.Fatal("RequestErr is not one-shot")
+			}
+			want := registrar.TransferNone
+			if applies {
+				want = registrar.TransferPending
+			}
+			if s, err := f.TransferStatus(ctx, "shop.example", ""); err != nil || s.State != want {
+				t.Fatalf("status after lost response = %+v, %v; want %s", s, err, want)
+			}
+			wantCalls := []string{"request-transfer:shop.example", "transfer-status:shop.example"}
+			if !reflect.DeepEqual(f.Calls, wantCalls) {
+				t.Fatalf("Calls = %v, want %v", f.Calls, wantCalls)
+			}
+		})
 	}
 }

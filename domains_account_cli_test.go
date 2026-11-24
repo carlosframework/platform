@@ -336,3 +336,36 @@ func TestDomainsContactsRoundTrip(t *testing.T) {
 		t.Fatalf("missing file: %v", err)
 	}
 }
+
+// TestDomainsListZonelessAndTransfers: a domain moved here with its DNS
+// hosted elsewhere is never offered domains point: the line says to attach
+// its addresses; a transfer under way reads as a move, not a purchase.
+// Ordinary bought and buying entries read as before.
+func TestDomainsListZonelessAndTransfers(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"domains":[
+ {"domain":"moved.com","bought":true,"dns_elsewhere":true,"expires":"2027-11-19T10:00:00Z","addresses":[]},
+ {"domain":"moving.com","bought":false,"purchase":{"id":"t1","state":"transfer_pending","kind":"transfer"},"addresses":[]},
+ {"domain":"new.com","bought":false,"purchase":{"id":"p1","state":"awaiting_payment","kind":"buy"},"addresses":[]},
+ {"domain":"shop.com","bought":true,"expires":"2027-11-19T10:00:00Z","addresses":[]}]}`)
+	}))
+	defer ts.Close()
+	var out bytes.Buffer
+	if err := domainsAccountList(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	for _, want := range []string{
+		"moved.com  " + fmt.Sprintf(domainsAccountCopy["bought"], "2027-11-19") + "\n  " + fmt.Sprintf(domainsAccountCopy["dnsElsewhere"], "moved.com") + "\n",
+		"moving.com  " + fmt.Sprintf(domainsAccountCopy["moving"], "transfer_pending") + "\n",
+		"new.com  " + fmt.Sprintf(domainsAccountCopy["buying"], "awaiting_payment") + "\n",
+		"shop.com  " + fmt.Sprintf(domainsAccountCopy["bought"], "2027-11-19") + "\n  " + fmt.Sprintf(domainsAccountCopy["unpointed"], "shop.com") + "\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Count(got, "domains point") != 1 {
+		t.Fatalf("domains point offered beyond the zoned domain:\n%s", got)
+	}
+}

@@ -1,0 +1,57 @@
+{{define "account_domain_transfer"}}{{template "top" .}}
+{{$c := .TransferFormCopy}}{{$v := .AccountTransfer}}
+<div class="pagehead">
+  <p class="eyebrow">{{$v.Eyebrow}}</p>
+  <h1>{{$v.Title}}</h1>
+  {{if not $v.Refused}}<p class="lede">{{$c.Lede}}</p>{{end}}
+</div>
+{{with $v.Alert}}<p class="banner error" role="alert">{{.}}</p>{{end}}
+
+{{if $v.Refused}}
+{{if $v.Retry}}<form method="get" action="{{$v.Action}}" class="settings-row">
+  <a class="btn btn-secondary" href="{{$v.Back}}">{{$c.Back}}</a>
+  <button type="submit" data-busy>{{$c.CheckAgain}}</button>
+</form>
+{{else}}<div class="settings-row">
+  <a class="btn btn-secondary" href="{{$v.Back}}">{{$c.Back}}</a>
+</div>{{end}}
+
+{{else}}
+<section class="tiles" aria-label="{{$c.Summary}}">
+  {{range $v.Tiles}}<div class="tile">
+    <h2>{{.Label}}</h2>
+    <p class="tile-value">{{.Value}}</p>
+    <p class="tile-detail">{{.Detail}}</p>
+  </div>{{end}}
+</section>
+<p>{{$c.Nameservers}} {{range $v.Nameservers}}{{.Before}}<code>{{.Name}}</code>{{end}}.</p>
+
+{{/* The transfer code travels only in this form's body: a POST, its
+     action without a query, and the field is never filled back in. */}}
+<form method="post" action="{{$v.Action}}">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <input type="hidden" name="currency" value="{{$v.Quote.Currency}}">
+  <input type="hidden" name="price" value="{{$v.Quote.Price}}">
+  <h2>{{$c.BeforeTitle}}</h2>
+  <p class="small">{{$v.BeforeNote}}</p>
+  <ol>
+    <li>{{$c.Unlock}}</li>
+    <li>{{$c.GetCode}}</li>
+  </ol>
+  <div class="fields transfer-code">
+    <p><label for="auth-code">{{$c.AuthCode}}</label><input type="password" id="auth-code" name="auth_code" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="256" required></p>
+  </div>
+
+  <h2>{{.DomainsCopy.RegisteredTo}}</h2>
+  <p class="small">{{$c.RegisteredNote}}</p>
+  {{template "contact_pick" $v.Pick}}
+
+  <div class="settings-row">
+    <a class="btn btn-secondary" href="{{$v.Back}}">{{$c.Back}}</a>
+    <button type="submit" data-busy>{{.AccountBuyCopy.Pay}}</button>
+  </div>
+  <p class="small">{{$c.MoneyBack}}</p>
+</form>
+{{template "contact_pick_script" $v.Pick}}
+{{end}}
+{{template "bottom" .}}{{end}}

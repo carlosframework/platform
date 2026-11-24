@@ -209,6 +209,13 @@ var routeDecls = []routeDecl{
 	{Pattern: "POST /a/{sqid}/domains/contacts", Gate: gateNoHostClaim, Handler: (*Server).handleDomainContactAdd},
 	{Pattern: "POST /a/{sqid}/domains/contacts/{id}", Gate: gateNoHostClaim, Handler: (*Server).handleDomainContactEdit},
 	{Pattern: "POST /a/{sqid}/domains/contacts/{id}/remove", Gate: gateNoHostClaim, Handler: (*Server).handleDomainContactRemove},
+	// Moving a domain registered elsewhere here (accountdomaintransfer.go,
+	// transfers in): the form and its start, behind the buy door's gate;
+	// its card is the purchase card above. Under /domains/transfer/, not
+	// /domains/{domain}/transfer, which the mux refuses beside
+	// /domains/purchases/{id} (both match /domains/purchases/transfer).
+	{Pattern: "GET /a/{sqid}/domains/transfer/{domain}", Gate: gateNoHostClaim, Handler: (*Server).handleAccountDomainTransfer},
+	{Pattern: "POST /a/{sqid}/domains/transfer/{domain}", Gate: gateNoHostClaim, Handler: (*Server).handleAccountDomainTransferStart},
 	{Pattern: "GET /a/{sqid}/fleet", Handler: (*Server).handleAccountFleetTab},
 	{Pattern: "GET /a/{sqid}/fleet/byo", Handler: (*Server).handleFleetBYO},
 	{Pattern: "GET /a/{sqid}/team", Handler: (*Server).handleTeam},
@@ -889,6 +896,11 @@ var routeDecls = []routeDecl{
 	{Pattern: "POST /api/cli/accounts/{account}/domains/check", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainCheck},
 	{Pattern: "POST /api/cli/accounts/{account}/domains/purchases", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainPurchase},
 	{Pattern: "GET /api/cli/accounts/{account}/domains/purchases/{id}", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainPurchaseStatus},
+	// Transfers in (transfers in, Task 10): the check and the start, by
+	// name, behind the same gate; a transfer's status is the purchase
+	// status door above.
+	{Pattern: "POST /api/cli/accounts/{account}/domains/transfers/check", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainTransferCheck},
+	{Pattern: "POST /api/cli/accounts/{account}/domains/transfers", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainTransferStart},
 	// The point door's CLI twin (domainpoint.go): a person and the owner
 	// only, unlike the attach API it sits beside, so no service role.
 	{Pattern: "POST /api/cli/apps/{account}/{app}/domains/point", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainPoint},
@@ -1208,6 +1220,11 @@ var routeDecls = []routeDecl{
 	{Pattern: "GET /api/cli/system/media", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemMediaGet},
 	{Pattern: "POST /api/cli/system/antivirus", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemAntivirusSet},
 	{Pattern: "POST /api/cli/system/antivirus/rotate-webhook-key", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemWebhookRotate},
+	// Resolving a transfer in whose outcome the registrar never made
+	// definite (domaintransfer_resolve.go): apiSystemOperator, a person on
+	// CARLOS_STORE_OPERATORS only. Transfers ride the buy door's switch, so
+	// it is not registered on a host-claim console.
+	{Pattern: "POST /api/cli/system/domains/purchases/{id}/resolve", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPITransferResolve},
 	// Platform GeoIP (geoip spec §4.2): apiSystemRoller, like the update
 	// doors, never CARLOS_STORE_OPERATORS.
 	{Pattern: "PUT /api/cli/system/geoip", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemGeoipPut},

@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -271,6 +273,8 @@ func TestBuyDoorsAbsentOnHostClaimConsole(t *testing.T) {
 	for _, path := range []string{
 		"route POST /api/cli/accounts/{account}/domains/check",
 		"route POST /api/cli/accounts/{account}/domains/purchases",
+		"route POST /api/cli/accounts/{account}/domains/transfers/check",
+		"route POST /api/cli/accounts/{account}/domains/transfers",
 		"route GET /api/cli/accounts/{account}/domains/purchases/{id}",
 		"route GET /api/cli/accounts/{account}/domains/contacts",
 		"route POST /api/cli/accounts/{account}/domains/contacts",
@@ -390,7 +394,7 @@ func TestCheckDoorQuoteAndPurchaseStatusShape(t *testing.T) {
 	if err := json.Unmarshal([]byte(b), &result); err != nil {
 		t.Fatal(err)
 	}
-	if status != 200 || len(result) != 7 || result["state"] != "done" || result["domain_state"] != StateChecking || result["pointed"] != true {
+	if status != 200 || len(result) != 8 || result["kind"] != "buy" || result["state"] != "done" || result["domain_state"] != StateChecking || result["pointed"] != true {
 		t.Fatalf("status %d %s", status, b)
 	}
 }
@@ -762,5 +766,213 @@ func TestDomainsUnreadSplitsBrowserAndAPI(t *testing.T) {
 	status, _, body := get(t, c, f.acctURL("/domains"))
 	if status != http.StatusServiceUnavailable || !strings.Contains(body, domainsPageCopy.Unread) {
 		t.Fatalf("page: %d %s", status, body)
+	}
+}
+
+// ---- transfers in, Task 10: the CLI's transfer doors ----
+
+func transferAPIPath(f *purchaseFixture) string { return buyAPIPath(f) + "/transfers" }
+
+// transferStartBody is a start as the CLI sends it, with a new contact.
+func transferStartBody(t *testing.T, tf *transferFixture, edit func(map[string]any)) string {
+	t.Helper()
+	q := transferQuoteFor(tf.srv, tf.acct)
+	in := map[string]any{"name": "shop.com", "auth_code": testAuthCode, "contact": purchaseContact(), "currency": q.Currency, "price": q.Price}
+	if edit != nil {
+		edit(in)
+	}
+	b, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// TestAPITransferCheckAndStart: the check prices the transfer and names the
+// nameservers it keeps, writing nothing; the start answers the Checkout
+// link, and its status is the purchase status door's, kind transfer. The
+// CLI transfers by name: no address need be attached. A refusal comes with
+// a code the CLI can put right (auth_code, contact, price_changed), another
+// account's claim is the neutral claim refusal, and the transfer code is
+// never in an answer or a log line.
+func TestAPITransferCheckAndStart(t *testing.T) {
+	logs := &lockedBuffer{}
+	log.SetOutput(logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	tf := newTransferFixture(t)
+	f := tf.purchaseFixture
+	tok := buyToken(t, f)
+	var bodies []string
+	call := func(method, path, body string) (int, string) {
+		t.Helper()
+		status, b := buyRequest(t, f, method, path, tok, body)
+		bodies = append(bodies, b)
+		return status, b
+	}
+
+	status, b := call("POST", transferAPIPath(f)+"/check", `{"name":"SHOP.com"}`)
+	var quote struct {
+		Domain      string   `json:"domain"`
+		Price       int64    `json:"price"`
+		Currency    string   `json:"currency"`
+		Nameservers []string `json:"nameservers"`
+	}
+	if err := json.Unmarshal([]byte(b), &quote); err != nil {
+		t.Fatalf("check %d %s: %v", status, b, err)
+	}
+	if status != 200 || quote.Domain != "shop.com" || quote.Price != 1200 || quote.Currency != "usd" ||
+		strings.Join(quote.Nameservers, " ") != "ns1.example-dns.test ns2.example-dns.test" {
+		t.Fatalf("check %d %s", status, b)
+	}
+	if n := tf.purchaseCount(t); n != 0 {
+		t.Fatalf("the check wrote %d purchase(s)", n)
+	}
+	// A refusal before payment, in plain words.
+	tf.reg.TransferChecks["shop.com"] = registrar.TransferCheck{Reason: "locked"}
+	if status, b := call("POST", transferAPIPath(f)+"/check", `{"name":"shop.com"}`); status != 422 || !strings.Contains(b, domainTransferNotNow["locked"]) {
+		t.Fatalf("locked check %d %s", status, b)
+	}
+	tf.reg.TransferChecks["shop.com"] = registrar.TransferCheck{Transferable: true, Cost: registrar.Money{Currency: "usd", Minor: 800}}
+
+	// Another account's claim is the same answer as a domain registered
+	// here: the neutral claim refusal, before any payment.
+	other := planAccount(t, tf.consoleFixture, 502)
+	adApp(t, tf.consoleFixture, other, "theirs")
+	adClaim(t, tf.consoleFixture, other, "theirs", "www.foreign.com")
+	adBought(t, tf.consoleFixture, other, "bought.com", time.Now().AddDate(1, 0, 0))
+	for _, name := range []string{"foreign.com", "bought.com"} {
+		tf.reg.TransferChecks[name] = registrar.TransferCheck{Transferable: true, Cost: registrar.Money{Currency: "usd", Minor: 800}}
+	}
+	sf, bf := call("POST", transferAPIPath(f)+"/check", `{"name":"foreign.com"}`)
+	sb, bb := call("POST", transferAPIPath(f)+"/check", `{"name":"bought.com"}`)
+	if sf != 409 || sf != sb || bf != strings.ReplaceAll(bb, "bought.com", "foreign.com") {
+		t.Fatalf("foreign %d %s, registered here %d %s: want the same neutral refusal", sf, bf, sb, bb)
+	}
+
+	// Refusals the CLI can put right, each with its code; none starts a
+	// purchase.
+	for _, tc := range []struct {
+		label, code string
+		edit        func(map[string]any)
+	}{
+		{"no code", "auth_code", func(in map[string]any) { delete(in, "auth_code") }},
+		{"bad code", "auth_code", func(in map[string]any) { in["auth_code"] = "has space" }},
+		{"bad contact", "contact", func(in map[string]any) { c := purchaseContact(); c.Phone = "not-digits"; in["contact"] = c }},
+		{"both contacts", "contact", func(in map[string]any) { in["contact_id"] = "sc_x" }},
+	} {
+		status, b := call("POST", transferAPIPath(f), transferStartBody(t, tf, tc.edit))
+		if status != 422 || !strings.Contains(b, `"code":"`+tc.code+`"`) {
+			t.Fatalf("%s: %d %s", tc.label, status, b)
+		}
+	}
+	status, b = call("POST", transferAPIPath(f), transferStartBody(t, tf, func(in map[string]any) { in["price"] = 999 }))
+	var changed map[string]any
+	if err := json.Unmarshal([]byte(b), &changed); err != nil {
+		t.Fatal(err)
+	}
+	if status != 409 || changed["code"] != "price_changed" || changed["price"] != float64(1200) || changed["currency"] != "usd" || changed["domain"] != "shop.com" {
+		t.Fatalf("price changed %d %s", status, b)
+	}
+	if n := tf.purchaseCount(t); n != 0 {
+		t.Fatalf("refused starts wrote %d purchase(s)", n)
+	}
+
+	// The start: the Checkout link, and the record keeps the code and the
+	// nameservers.
+	status, b = call("POST", transferAPIPath(f), transferStartBody(t, tf, nil))
+	var started struct {
+		ID          string `json:"id"`
+		CheckoutURL string `json:"checkout_url"`
+		State       string `json:"state"`
+	}
+	if err := json.Unmarshal([]byte(b), &started); err != nil || status != 200 {
+		t.Fatalf("start %d %s %v", status, b, err)
+	}
+	p, err := tf.st.DomainPurchase(started.ID)
+	if err != nil || p == nil {
+		t.Fatalf("purchase %s: %v", started.ID, err)
+	}
+	info, err := tf.fake.PaymentCheckout(context.Background(), p.CheckoutSession)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if started.CheckoutURL != info.URL || started.State != "awaiting_payment" || p.Kind != PurchaseKindTransfer || p.AuthCode != testAuthCode ||
+		strings.Join(p.Nameservers, " ") != "ns1.example-dns.test ns2.example-dns.test" || p.AccountID != tf.acct.ID {
+		t.Fatalf("start %s, purchase %+v", b, p)
+	}
+	// Again: the same transfer resumes, its code not replaced.
+	status, b = call("POST", transferAPIPath(f), transferStartBody(t, tf, func(in map[string]any) { in["auth_code"] = "Other-code-1" }))
+	if status != 200 || !strings.Contains(b, `"id":"`+started.ID+`"`) {
+		t.Fatalf("resume %d %s", status, b)
+	}
+	if p, _ := tf.st.DomainPurchase(started.ID); p.AuthCode != testAuthCode {
+		t.Fatal("a resumed start replaced the code")
+	}
+	if n := tf.purchaseCount(t); n != 1 {
+		t.Fatalf("%d purchases, want 1", n)
+	}
+	// Its status is the purchase status door's.
+	status, b = call("GET", buyAPIPath(f)+"/purchases/"+started.ID, "")
+	if status != 200 || !strings.Contains(b, `"kind":"transfer"`) || !strings.Contains(b, `"state":"awaiting_payment"`) || !strings.Contains(b, `"stage":"awaiting"`) {
+		t.Fatalf("status %d %s", status, b)
+	}
+	for _, b := range bodies {
+		if strings.Contains(b, testAuthCode) {
+			t.Fatalf("an answer carries the transfer code: %s", b)
+		}
+	}
+	if strings.Contains(logs.String(), testAuthCode) {
+		t.Fatalf("transfer code logged:\n%s", logs.String())
+	}
+}
+
+// TestAPITransferOwnerOnlyServiceClosed: the transfer doors are a person's
+// and the owner's (a member and a service credential are refused before
+// any check), closed to every service role, behind the buy door's gate
+// (404 for the owner too with buying off) and not registered on a
+// host-claim console.
+func TestAPITransferOwnerOnlyServiceClosed(t *testing.T) {
+	tf := newTransferFixture(t)
+	f := tf.purchaseFixture
+	if err := f.st.AddMember(f.acct.ID, "member@example.com", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	doors := []struct{ path, body string }{
+		{"/check", `{"name":"shop.com"}`},
+		{"", transferStartBody(t, tf, nil)},
+	}
+	for _, tok := range []string{cliToken(t, f.consoleFixture, "member@example.com", "transfer-member"), serviceToken(t, f.st, f.acct.ID, "transfer-service", "kass", svcrole.Admin)} {
+		for _, d := range doors {
+			status, b := buyRequest(t, f, "POST", transferAPIPath(f)+d.path, tok, d.body)
+			if status != 404 && status != 403 && status != 401 {
+				t.Fatalf("%q: %d %s", d.path, status, b)
+			}
+		}
+	}
+	if len(f.reg.Calls) != 0 || tf.purchaseCount(t) != 0 {
+		t.Fatalf("refused doors reached admission: registrar %v, %d purchase(s)", f.reg.Calls, tf.purchaseCount(t))
+	}
+	tok := buyToken(t, f)
+	f.srv.cfg.DomainCatalog.DailyCap = 0
+	for _, d := range doors {
+		if status, b := buyRequest(t, f, "POST", transferAPIPath(f)+d.path, tok, d.body); status != 404 {
+			t.Fatalf("buying off %q: %d %s", d.path, status, b)
+		}
+	}
+	want := map[string]bool{
+		"POST /api/cli/accounts/{account}/domains/transfers/check": true,
+		"POST /api/cli/accounts/{account}/domains/transfers":       true,
+	}
+	for _, d := range routeDecls {
+		if !want[d.Pattern] {
+			continue
+		}
+		delete(want, d.Pattern)
+		if d.Kind != kindCLI || d.Gate != gateNoHostClaim || !d.Allow.Empty() {
+			t.Errorf("%s: want a CLI door, gateNoHostClaim, closed to every service role", d.Pattern)
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("not declared: %v", want)
 	}
 }

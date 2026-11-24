@@ -1,0 +1,42 @@
+{
+  "code": 0,
+  "data": {
+    "is_premium": false,
+    "is_promotion": false,
+    "membership_price": {
+      "product": {
+        "currency": "USD",
+        "price": 8.06
+      },
+      "reseller": {
+        "currency": "USD",
+        "price": 8.06
+      }
+    },
+    "price": {
+      "product": {
+        "currency": "USD",
+        "price": 8.06
+      },
+      "reseller": {
+        "currency": "EUR",
+        "price": 8.99
+      }
+    },
+    "promotion_data": {
+      "end_date": "1589932800",
+      "start_date": "1582156800"
+    },
+    "tier_price": {
+      "product": {
+        "currency": "USD",
+        "price": 8.06
+      },
+      "reseller": {
+        "currency": "USD",
+        "price": 8.06
+      }
+    }
+  },
+  "desc": ""
+}

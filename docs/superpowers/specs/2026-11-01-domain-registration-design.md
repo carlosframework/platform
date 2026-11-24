@@ -1,6 +1,7 @@
 # Domain registration: buy a domain and have it just work
 
-Status: revision 4, APPROVED by Paul 2026-11-03 ("go ahead"): domains
+Status: revision 5, APPROVED by Paul 2026-11-21 ("Approved"): transfers
+in (§12, R13-R16), builder check T1-T7 folded in (§12.9). Revision 4, APPROVED by Paul 2026-11-03 ("go ahead"): domains
 move to the account level (§11, R9-R12). Revision 3 was APPROVED by Paul 2026-11-01
 ("Go"); Plan 1 built on it (20c867c). Where §11 and an earlier section
 disagree, §11 wins. Builder check round 1 folded in (§10); R8 added.
@@ -650,3 +651,234 @@ without changing what Paul approved:
   now says so (the first draft wrongly said the contact's country decides).
 - C2. App Trash and purge: addresses follow the app until purge (§11.7).
 - C3. App deleted mid-purchase: the purchase finishes unpointed (§11.7).
+
+## 12. Revision 5: transfers in (2026-11-21)
+
+### 12.1 Why
+
+Paul, 2026-11-21, after Plan 2a reached dev: "bring transfers forward so
+that I can get it in to Carloku. I'd prefer that!" The first domain is his
+own rushedsunlight.com, registered at eNom and expiring 2026-12-02. R7 said
+transfers in come later; this revision brings them ahead of Plans 2b
+(reconcile, apex reconverge, alerts) and 3 (renewals).
+
+What rushedsunlight.com uses today (public DNS, 2026-11-21): nameservers at
+DNSimple, Google Workspace mail (MX and SPF), no website. Its DNS does not
+live at the registrar, so moving the registration changes nothing anyone
+sees. That shapes the first slice.
+
+### 12.2 Rulings (Paul, 2026-11-21)
+
+R13. **Registration only.** A transfer moves the registration to Carloku and
+     keeps the domain's nameservers exactly as they are. Moving a domain's
+     DNS into a Carloku zone waits for customer records (Plan 4, §5.3a),
+     because doing it without them would drop the customer's mail and other
+     records.
+R14. **Pay at submit, refund on failure.** The customer pays the transfer
+     price (one year, which the registry adds to the expiry) when they
+     submit. A transfer that fails or is refused is refunded in full,
+     automatically. As built (§12.4, my call, builder check T2): the card is
+     authorised at submit and captured when the registrar accepts the
+     request; a refusal cancels the authorisation, so the customer is never
+     out of pocket for a transfer that does not happen.
+R15. **Entry points:** "Move to Carloku" on a domain's page and on its
+     "Registered elsewhere" card (§11.3, §11.6), and
+     `carlos domains transfer <name> --auth-code <code>`.
+R16. **Order:** transfers in ship before Plans 2b and 3. Renewals (Plan 3)
+     must ship before the first transferred domain needs renewing (a year
+     after its transfer completes); until then the operator is alerted 60
+     days before any registration expires (my call, §12.6).
+
+Non-goals (this revision): moving DNS during a transfer; bulk transfers;
+TLDs not in the operator's catalog; registry-specific transfer schemes that
+need no auth code (for example .uk's tag change); DNSSEC-signed domains
+(refused before payment, §12.3, because keeping their signatures means
+carrying the DNSKEY in the transfer and §2 defers DNSSEC); TLDs whose
+transfer does not add a year to the expiry (§12.6).
+
+Anti-goals:
+- A transfer that changes or breaks the domain's DNS or mail.
+- Money taken for a transfer that never completes and is never refunded.
+- An auth code in a log line, an error, a URL or a stored record after its
+  transfer was submitted.
+- A transferred domain that renews at the registrar on its own (§5.5 still
+  holds: registrar-side auto-renew OFF).
+
+### 12.3 What the customer sees
+
+On a domain's page (registered elsewhere), owners see **Move to Carloku**.
+Starting it from the CLI needs no attached address: any registrable domain
+the customer controls can be transferred by name.
+
+One short form, then a transfer card:
+1. **Before you start**, in the form: unlock the domain at its current
+   registrar and get its transfer code (auth code); the page says both in a
+   line each, without naming registrars.
+2. **The form:** the auth code, "Registered to" (the saved contacts of
+   §11.5, as buying), and the summary: price for the transfer (one year
+   added to the expiry), "Your DNS and email don't change", and the
+   nameservers the domain uses today, read at submit, so the customer sees
+   what will be kept.
+3. **Pay:** the existing payment page.
+4. **The transfer card**, like the purchase card (§11.4): Paid → Sent →
+   Waiting for the current registrar (up to five days; it can be approved
+   sooner at the current registrar, and the card says so) → Done (the
+   domain's card now reads "Bought here" with its new expiry) or Failed
+   (with the reason in plain words, and "Refunded").
+
+After it completes the domain is a bought domain in every way §11 describes,
+except that its DNS is hosted elsewhere: its page shows Addresses, Renewal
+and Registered to, plus the records to set at its DNS host (the registered
+elsewhere guidance), and a line saying its DNS is hosted elsewhere. Point at
+an app (§11.7 as built) is not offered for it; its addresses are attached
+through the ordinary attach door (my call: Point writes a Carloku zone, and
+this domain has none).
+
+Refusals, all before any payment, each with plain copy:
+- the name is not a registrable domain, its TLD is not in the catalog, or
+  it is premium;
+- the domain is already registered with Carloku (this or another account:
+  the neutral refusal);
+- another ACCOUNT holds a claim on the domain or `www` (neutral refusal).
+  Claims held by this account's own apps (live, in Trash or purged) are
+  expected, since a registered-elsewhere domain is usually attached, and
+  the transfer leaves them untouched (builder check T4). This differs from
+  buying, which refuses every existing claim (`admitDomainBuy`);
+- the domain is DNSSEC-signed (a DS record at the parent), with plain copy
+  saying it isn't supported yet (builder check T1);
+- the registrar's transfer check says it cannot be transferred now (locked,
+  within 60 days of a registration or transfer, or expired past the point
+  the registry allows), named plainly where the registrar says why;
+- the same entitlement as buying, as built: the custom-domain entitlement,
+  including sponsored accounts without a subscription
+  (`TestPurchaseWithoutSubscription`), and the daily cap (§11.4) (builder
+  check T7).
+
+These checks are best effort (builder check T5): the registrar's transfer
+check, where `/v1` offers one, plus public DNS. A wrong or stale auth code,
+or a lock the check cannot see, is usually only found by the registrar
+after submit; that ends as Failed, with the authorisation cancelled (or the
+capture refunded if it was already accepted).
+
+### 12.4 How it works
+
+The transfer is a second kind of purchase in the account-level purchase
+store (§11.7), with its own states, reusing Plan 1's machinery where it fits:
+quote, Checkout, the purchase pass, the CAS state moves, the frozen saved
+contact (R12, Plan 2a), the operator alerts.
+
+Sequence:
+1. **Check.** Normalise the name (§5.1); registrar transfer check and price;
+   catalog transfer price and cost ceiling (§6.2; a TLD's transfer price
+   defaults to its renewal price, my call); the refusals above. Read the
+   domain's current nameservers from public DNS and show them.
+2. **Pay** (R14). Checkout as for buying. The charge is captured when the
+   registrar accepts the transfer request (step 3), not when the transfer
+   completes, because completion can take longer than a card authorisation
+   lasts (my call: Plan 1's authorise-then-capture otherwise).
+3. **Submit.** Send the transfer to the registrar with the auth code, the
+   frozen registrant handle, the nameservers read at step 1 (registration
+   only, R13), WHOIS privacy where the TLD allows it, and registrar-side
+   auto-renew OFF (§5.5). A definite refusal: cancel the authorisation,
+   Failed. An ambiguous answer is never read as a failure (§5.1 step 6):
+   reconcile with the transfer status read before capturing or cancelling.
+   Accepted: capture. The auth code is deleted from the purchase record in
+   the same move that records the submit.
+   - **Capture fails after acceptance** (builder check T2): the transfer is
+     still tracked to its end. If it completes, the domain is recorded
+     unpaid as in §5.1 step 7 (bounded loss of one transfer fee, operator
+     alerted, owner emailed a payment link); if it fails, nothing was taken
+     and nothing is refunded. Plan 1's terminal `unpaid` state therefore
+     cannot be reused as-is for an accepted, unfinished transfer.
+   - **Acceptance never confirmed** (builder check T6): while the outcome is
+     unknown the authorisation is neither captured nor cancelled. The
+     operator is alerted at 24 hours unknown and again a day before the
+     authorisation would lapse (card authorisations last about seven days).
+     If it lapses with the transfer still unknown, the purchase stays
+     tracked; a transfer that later completes is recorded unpaid as above.
+     The loss is bounded by one transfer fee, the same trade §5.1 step 6
+     made for registrations. The adapter's status read must tell "pending
+     transfer" apart from "not ours" and "failed", rather than reading every
+     non-active domain as indeterminate as Lookup does today.
+4. **Wait.** The purchase pass asks the registrar for the transfer's status
+   at a slow cadence (my call: every 30 minutes while waiting, one call per
+   pending transfer; the request budget of §7.2 allows it).
+5. **Done.** Record the registration (§11.7 store) with the registrar's
+   expiry, no zone, and the frozen registrant. The domain's card becomes
+   "Bought here".
+6. **Failed** after acceptance (the losing registrar refused, the code was
+   wrong, the registry timed it out): refund the capture in full, record the
+   reason. A refund that fails is retried and alerts the operator; the money
+   rule is that every failed transfer ends refunded.
+
+A transferred domain has no hosted zone. Nothing in Plans 1-2a may assume a
+bought domain has one: Point refuses it (as above), the zone reconverge of
+Plan 2b skips it, and transfer out (Plan 4) exports no zone file for it,
+only the auth code and the unlock.
+
+### 12.5 Provider boundary
+
+- `Registrar` gains a transfer request and a transfer status read (names and
+  shapes the builder's), both provider-neutral; the Openprovider adapter
+  implements them on its `/v1` transfer endpoints (the documented examples
+  are `/v1beta/domains/transfer`; confirm the `/v1` path, §7.1), and the
+  fake gains them with scripted outcomes.
+- Error mapping follows Plan 1: transport errors and 5xx after send are
+  indeterminate; a documented refusal is definite.
+- The auth code is a secret (§7.4): redacted in every `String`/`GoString`,
+  never logged, never in a URL, held in the purchase record only until the
+  submit records.
+
+### 12.6 Money, renewals and operations
+
+- Price: the catalog's transfer price for the TLD in the account's currency
+  (§6.2), one year. Cost ceiling as for buying.
+- Eligibility (builder check T3): a TLD is transferable only when the
+  operator's catalog marks it so, and the operator marks only TLDs whose
+  transfer adds one year to the existing expiry (the generic TLDs such as
+  .com and .net do; some country codes keep or restart the expiry). The
+  recorded expiry is always the registrar's, read when the transfer
+  completes, never computed.
+- Until Plan 3 ships, nothing renews any domain. The operator is alerted 60
+  days before any registration's expiry, bought or transferred (my call), so
+  a domain cannot lapse unnoticed.
+- The registrar balance check and alert (§6.3) cover transfers as purchases.
+- Abuse: the daily cap counts transfers with purchases (my call).
+
+### 12.7 Switch-on and the first transfer
+
+Transfers ride the buy door's switch (`domainBuyReady`; off while
+`CARLOS_HOST_CLAIM` is on). The Openprovider sandbox cannot exercise a real
+transfer, so the witness is the first real one on flagship: rushedsunlight.com,
+Paul's own domain, after the release with his GO. The plan says what is
+witnessed on dev first (the flow up to the registrar call, against the
+fake or the sandbox's transfer check).
+
+### 12.8 Left to the builder
+
+- Storage shape for the transfer kind and its states.
+- The exact registrar calls and field names, after reading the `/v1`
+  reference.
+- The CLI's flags beyond `--auth-code`, and how it waits (as `buy` does).
+- Layout of the form and card, from the mockup kit, with a UX pass
+  (AGENTS.md) before copy review.
+
+### 12.9 Builder check (Astra, revision 5)
+
+Astra read §12 as the builder (findings beside this spec). Seven
+questions, all settled as my calls without changing what Paul approved:
+- T1. DNSSEC-signed domains are refused before payment (§12.2, §12.3).
+  rushedsunlight.com has no DS record.
+- T2. Payment: authorise at submit, capture on registrar acceptance; a
+  capture failure keeps tracking the transfer to its end (§12.2 R14, §12.4).
+- T3. Only catalog TLDs marked transferable, and the operator marks only
+  those whose transfer adds a year (§12.6).
+- T4. This account's own claims are expected and left alone; only another
+  account's claim refuses (§12.3).
+- T5. Pre-submit checks are best effort; a later refusal ends Failed with
+  nothing taken (§12.3).
+- T6. An unconfirmed submit is never settled blind; operator alerts at 24 h
+  and before the authorisation lapses; a late completion is unpaid, bounded
+  by one fee (§12.4).
+- T7. Same entitlement as buying as built, sponsored accounts included
+  (§12.3).

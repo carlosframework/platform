@@ -1,19 +1,19 @@
 {{define "account_domain"}}{{template "top" .}}
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
-{{$c := .DomainsCopy}}{{$v := .DomainPage}}{{$d := $v.Card}}
+{{$c := .DomainsCopy}}{{$e := .DNSElsewhereCopy}}{{$m := .DomainMoveCopy}}{{$v := .DomainPage}}{{$d := $v.Card}}
 <div class="pagehead">
   <p class="eyebrow">{{$v.Eyebrow}}</p>
   <h1>{{$d.Domain}}</h1>
 </div>
-<p class="chips">{{if $d.Bought}}<span class="chip chip-canary">{{$c.BoughtHere}}</span>{{else if $d.Buying}}<span class="chip chip-canary">{{$c.Buying}}</span>{{else}}<span class="chip chip-env">{{$c.Elsewhere}}</span>{{end}}{{if and $d.Unpointed (not $d.Buying)}}<span class="chip chip-env">{{$c.NotPointed}}</span>{{end}}</p>
-{{if $d.Buying}}<p class="small">{{$d.PurchaseStatus}}{{with $d.PurchaseHref}} <a href="{{.}}">{{$c.FollowPurchase}}</a>{{end}}</p>{{end}}
+<p class="chips">{{if $d.Bought}}<span class="chip chip-canary">{{$c.BoughtHere}}</span>{{if $d.DNSElsewhere}}<span class="chip chip-env">{{$e.Chip}}</span>{{end}}{{else if $d.Moving}}<span class="chip chip-canary">{{$m.Moving}}</span>{{else if $d.Buying}}<span class="chip chip-canary">{{$c.Buying}}</span>{{else}}<span class="chip chip-env">{{$c.Elsewhere}}</span>{{end}}{{if and $d.Unpointed (not $d.Buying)}}<span class="chip chip-env">{{$c.NotPointed}}</span>{{end}}</p>
+{{if $d.Buying}}<p class="small">{{$d.PurchaseStatus}}{{with $d.PurchaseHref}} <a href="{{.}}">{{if $d.Moving}}{{$m.SeeMove}}{{else}}{{$c.FollowPurchase}}{{end}}</a>{{end}}</p>{{end}}
 
 {{template "domain_tiles" $v.Tiles}}
 
-{{if $d.Addresses}}
+{{if or $d.Addresses $v.AddAddressHref}}
 <h2>{{$c.Addresses}}</h2>
-<div class="tablewrap">
+{{if $d.Addresses}}<div class="tablewrap">
   <ul class="envvars addr-rows">
     {{range $d.Addresses}}{{if .DetachAction}}<li><details class="envvar"><summary><code class="envvar-name">{{.Host}}</code>{{template "domain_address_value" .}}<span class="envvar-edit"><span class="envvar-when-closed">{{$c.Detach}}</span><span class="envvar-when-open">{{$c.Close}}</span></span></summary>
       <form class="envvar-panel settings-row" method="post" action="{{.DetachAction}}">
@@ -25,7 +25,8 @@
       </form>
     </details></li>{{else}}<li><div class="envvar-row"><code class="envvar-name">{{.Host}}</code>{{template "domain_address_value" .}}</div></li>{{end}}{{end}}
   </ul>
-</div>
+</div>{{end}}
+{{with $v.AddAddressHref}}<p class="small"><a href="{{.}}">{{$e.AddAddress}}</a></p>{{end}}
 {{if $v.MoveHint}}<p class="small">{{$c.MoveHint}}</p>{{end}}
 {{end}}
 
@@ -53,6 +54,11 @@
 <p class="small">{{$c.DNSManaged}}</p>
 {{end}}
 
+{{if and $v.DNSElsewhereLine (not (or $v.Records $v.Guidance))}}
+<h2>{{$c.DNS}}</h2>
+<p class="small">{{$v.DNSElsewhereLine}}</p>
+{{end}}
+
 {{if or $v.Records $v.Guidance}}
 <h2>{{$c.RecordsToSet}}</h2>
 <p class="small">{{$v.RecordsNote}}</p>
@@ -69,5 +75,13 @@
 </div>
 {{end}}
 {{range $v.Guidance}}<p class="small">{{.}}</p>{{end}}
+{{end}}
+
+{{with $d.MoveHref}}
+<div class="sectionhead">
+  <h2>{{$m.Title}}</h2>
+  <div class="listctl"><a class="btn btn-sm btn-secondary" href="{{.}}">{{$m.Move}}</a></div>
+</div>
+<p class="small">{{$m.Note}}</p>
 {{end}}
 {{template "bottom" .}}{{end}}

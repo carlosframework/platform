@@ -1767,6 +1767,7 @@ carlos domains check shop.example
 carlos domains buy shop.example --app shop
 carlos domains buy shop.example --not-yet
 carlos domains point shop.example --app shop
+carlos domains transfer shop.example --auth-code -
 carlos domains list --all
 ```
 
@@ -1782,6 +1783,19 @@ another, and `--contact-file contact.json` uses new details and saves them.
 `carlos domains contacts` lists the saved contacts, and
 `contacts add --file`, `contacts edit <id> --file` and
 `contacts remove <id>` change them.
+
+`transfer` moves a domain registered elsewhere here. Unlock it at its
+current registrar and get its transfer code first. The domain keeps the
+nameservers it uses today, so its DNS and email don’t change, and
+`transfer` shows them with the price before you confirm. Pass the code
+with `--auth-code`, or `--auth-code -` to type it or pipe it in on one line
+of stdin, which keeps it out of your shell history. The code is never
+printed. After checkout, `transfer` waits until the move is done or fails.
+It can take up to five days, or longer if the current registrar does not
+answer. You can stop waiting: the move carries on, and
+`carlos domains list --all` shows it. If the move does not go through, the
+hold is released or your payment is refunded in full. It takes the same
+contact flags as `buy`.
 
 `carlos domains list --all` shows every domain the account uses, whether
 bought here, still being bought or registered elsewhere, with each address

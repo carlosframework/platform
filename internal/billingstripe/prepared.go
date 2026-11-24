@@ -189,7 +189,7 @@ var preparedPathRe = regexp.MustCompile(`^/v1(/[A-Za-z0-9_]+)+$`)
 func (p *Provider) Send(ctx context.Context, prep billing.Prepared) (billing.Result, error) {
 	switch prep.Kind {
 	case billing.PreparedSetupCheckout, billing.PreparedCustomer, billing.PreparedCheckout, billing.PreparedExpire, billing.PreparedChange, billing.PreparedRenewal,
-		billing.PreparedPaymentCheckout, billing.PreparedCapture, billing.PreparedCancelPayment:
+		billing.PreparedPaymentCheckout, billing.PreparedCapture, billing.PreparedCancelPayment, billing.PreparedRefund:
 	default:
 		return billing.Result{}, fmt.Errorf("%w: unknown prepared kind %q, not sent", billing.ErrRefused, prep.Kind)
 	}
@@ -233,6 +233,12 @@ func decodeResult(prep billing.Prepared, raw json.RawMessage, date time.Time, re
 			return err
 		}
 		res.Payment = &info
+	case billing.PreparedRefund:
+		info, err := refundResult(prep, raw)
+		if err != nil {
+			return err
+		}
+		res.Refund = &info
 	case billing.PreparedCustomer:
 		var cus Customer
 		if err := json.Unmarshal(raw, &cus); err != nil {

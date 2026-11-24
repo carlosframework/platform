@@ -7,12 +7,22 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/billing"
 	"github.com/carlosframework/platform/internal/registrar"
+)
+
+// PurchaseKind says whether a purchase registers a new domain or transfers
+// one in. It is fixed when the purchase is created.
+type PurchaseKind string
+
+const (
+	PurchaseKindBuy      PurchaseKind = "buy"
+	PurchaseKindTransfer PurchaseKind = "transfer"
 )
 
 type PurchaseState string
@@ -28,10 +38,19 @@ const (
 	PurchaseFailed          PurchaseState = "failed"
 	PurchaseExpired         PurchaseState = "expired"
 	PurchaseUnpaid          PurchaseState = "unpaid"
+
+	// Transfer states. All three are live: a transfer in any of them holds
+	// its domain and blocks account deletion.
+	PurchaseTransferSubmitting PurchaseState = "transfer_submitting" // sent; outcome may be unknown
+	PurchaseTransferPending    PurchaseState = "transfer_pending"    // accepted by the registrar
+	PurchaseTransferRefunding  PurchaseState = "transfer_refunding"  // failed after capture; refund in flight
 )
 
 var (
 	ErrDomainPurchaseLive = errors.New("console: live domain purchase exists")
+	// errPurchaseUnreadable is a purchase row whose details do not decode,
+	// such as an outcome string this build does not know.
+	errPurchaseUnreadable = errors.New("console: domain purchase details unreadable")
 	ErrPurchaseStateMoved = errors.New("console: domain purchase state moved")
 	// ErrSavedContactNotFound is an edit or removal of a saved contact that
 	// does not exist or belongs to another account.
@@ -58,10 +77,62 @@ type purchaseDetails struct {
 	// cleanup (release the original App's hosts, unpoint the zone, done
 	// with no app), even if the app comes back.
 	Unpointing bool `json:",omitempty"`
+
+	// Transfer-in fields (Kind transfer only).
+	//
+	// AuthCode is a secret: cleared in the move that enters
+	// transfer_submitting and on every pre-submit terminal path, and never
+	// logged. String, GoString and Format redact it.
+	AuthCode    string   `json:",omitempty"`
+	Nameservers []string `json:",omitempty"` // read at check, sent at submit
+	// Facts are the recorded registrar, payment and refund outcomes, and the
+	// only copy of SubmittedAt, CaptureBefore (the provider's authorisation
+	// deadline, or CreatedAt + 6 days when unknown), Alerts (alert kind ->
+	// last sent: 24h-unknown, lapse, weekly-unknown, capture-refused,
+	// refund-failed) and Resolution (the operator-recorded outcome of an
+	// unknown transfer: "failed" or "completed").
+	Facts transferFacts `json:",omitzero"`
+	// NextStatusAt is the next registrar status read: 30 minutes for the
+	// first 7 days after submit, then daily.
+	NextStatusAt time.Time `json:",omitzero"`
+	// ResolvedBy names the operator who recorded Facts.Resolution, and
+	// ResolutionNote is what they wrote.
+	ResolvedBy     string `json:",omitempty"`
+	ResolutionNote string `json:",omitempty"`
+	// RefundedOutsideBy and RefundedOutsideNote: who confirmed the refund
+	// made another way (Facts.RefundedOutside), and what they wrote.
+	RefundedOutsideBy   string `json:",omitempty"`
+	RefundedOutsideNote string `json:",omitempty"`
+	// RefundPrepared is the current refund attempt's create request
+	// (Facts.RefundAttempt), stored before its first send and resent only
+	// verbatim, as CheckoutPrepared is.
+	RefundPrepared *billing.Prepared `json:",omitempty"`
+}
+
+// purchaseDetailsFields is purchaseDetails without its formatting methods,
+// so they can print it without calling themselves.
+type purchaseDetailsFields purchaseDetails
+
+const redactedAuthCode = "[redacted]"
+
+func (d purchaseDetails) redacted() purchaseDetailsFields {
+	if d.AuthCode != "" {
+		d.AuthCode = redactedAuthCode
+	}
+	return purchaseDetailsFields(d)
+}
+
+func (d purchaseDetails) String() string   { return fmt.Sprintf("%+v", d.redacted()) }
+func (d purchaseDetails) GoString() string { return fmt.Sprintf("%#v", d.redacted()) }
+
+// Format redacts AuthCode under every verb, not only those that call String.
+func (d purchaseDetails) Format(f fmt.State, verb rune) {
+	fmt.Fprintf(f, fmt.FormatString(f, verb), d.redacted())
 }
 
 type DomainPurchase struct {
 	purchaseDetails
+	Kind                                                PurchaseKind // "" on create means buy
 	Revision                                            int64
 	ID                                                  string
 	AccountID                                           int64
@@ -74,6 +145,43 @@ type DomainPurchase struct {
 	CheckoutExpires, CreatedAt, UpdatedAt               time.Time
 }
 
+// domainPurchaseFields is a DomainPurchase for printing: its details are a
+// named field, so their redacting Format applies. A field added to
+// DomainPurchase must be added here (TestPurchaseDetailsRedactAuthCode
+// checks).
+type domainPurchaseFields struct {
+	Details                                             purchaseDetails
+	Kind                                                PurchaseKind
+	Revision                                            int64
+	ID                                                  string
+	AccountID                                           int64
+	Domain, App, Currency                               string
+	Amount                                              int64
+	State                                               PurchaseState
+	Reason                                              string
+	CheckoutSession, PaymentIntent, ZoneID, RegistrarID string
+	Attempts                                            int
+	CheckoutExpires, CreatedAt, UpdatedAt               time.Time
+}
+
+func (p DomainPurchase) printable() domainPurchaseFields {
+	return domainPurchaseFields{
+		Details: p.purchaseDetails, Kind: p.Kind, Revision: p.Revision, ID: p.ID, AccountID: p.AccountID,
+		Domain: p.Domain, App: p.App, Currency: p.Currency, Amount: p.Amount, State: p.State, Reason: p.Reason,
+		CheckoutSession: p.CheckoutSession, PaymentIntent: p.PaymentIntent, ZoneID: p.ZoneID, RegistrarID: p.RegistrarID,
+		Attempts: p.Attempts, CheckoutExpires: p.CheckoutExpires, CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt,
+	}
+}
+
+// String, GoString and Format print a purchase with its AuthCode redacted.
+// They are declared here, not only promoted from purchaseDetails, so the
+// purchase's own fields print too.
+func (p DomainPurchase) String() string   { return fmt.Sprintf("%+v", p.printable()) }
+func (p DomainPurchase) GoString() string { return fmt.Sprintf("%#v", p.printable()) }
+func (p DomainPurchase) Format(f fmt.State, verb rune) {
+	fmt.Fprintf(f, fmt.FormatString(f, verb), p.printable())
+}
+
 type DomainRegistration struct {
 	Domain              string
 	AccountID           int64
@@ -84,6 +192,9 @@ type DomainRegistration struct {
 	// Registrant is the purchase's frozen contact; a saved-contact edit
 	// never changes it.
 	Registrant registrar.Contact
+	// ExpiryAlertedAt is when the expiry alert was sent; zero until then.
+	// Only MarkExpiryAlerted sets it.
+	ExpiryAlertedAt time.Time
 }
 
 // SavedContact is one of an account's registrant contacts. Every edit bumps
@@ -158,12 +269,18 @@ CREATE TABLE IF NOT EXISTS domain_meta (
 		`ALTER TABLE domain_purchases ADD COLUMN details TEXT NOT NULL DEFAULT '{}'`,
 		`ALTER TABLE domain_purchases ADD COLUMN revision INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE domain_registrations ADD COLUMN registrant TEXT NOT NULL DEFAULT '{}'`,
+		`ALTER TABLE domain_purchases ADD COLUMN kind TEXT NOT NULL DEFAULT 'buy'`,
+		`ALTER TABLE domain_registrations ADD COLUMN expiry_alerted_at INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE domain_purchases ADD COLUMN notices_owed INTEGER NOT NULL DEFAULT 0`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
 		}
 	}
 	ctx := context.Background() // boot migration: there is no request to inherit
+	if _, err := s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS domain_purchases_notices_owed ON domain_purchases(notices_owed) WHERE notices_owed > 0`); err != nil {
+		return err
+	}
 	if err := s.backfillSavedContacts(ctx); err != nil {
 		return err
 	}
@@ -276,7 +393,7 @@ func newDomainPurchaseID() string {
 }
 
 const domainPurchaseColumns = `id, account_id, domain, app, currency, amount, state, reason,
- checkout_session, payment_intent, zone_id, registrar_id, attempts, checkout_expires, created_at, updated_at, details, revision`
+ checkout_session, payment_intent, zone_id, registrar_id, attempts, checkout_expires, created_at, updated_at, details, revision, kind`
 
 func (s *Store) CreateDomainPurchase(p DomainPurchase) error {
 	if p.ID == "" {
@@ -284,6 +401,13 @@ func (s *Store) CreateDomainPurchase(p DomainPurchase) error {
 	}
 	if p.State == "" {
 		p.State = PurchaseAwaitingPayment
+	}
+	switch p.Kind {
+	case "":
+		p.Kind = PurchaseKindBuy
+	case PurchaseKindBuy, PurchaseKindTransfer:
+	default:
+		return fmt.Errorf("console: unknown domain purchase kind %q", p.Kind)
 	}
 	now := time.Now().UTC()
 	if p.CreatedAt.IsZero() {
@@ -297,11 +421,11 @@ func (s *Store) CreateDomainPurchase(p DomainPurchase) error {
 		return err
 	}
 	res, err := s.db.Exec(`INSERT INTO domain_purchases (`+domainPurchaseColumns+`)
- VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
  ON CONFLICT(domain) WHERE `+liveDomainPurchaseSQL+` DO NOTHING`,
 		p.ID, p.AccountID, p.Domain, p.App, p.Currency, p.Amount, p.State, p.Reason,
 		p.CheckoutSession, p.PaymentIntent, p.ZoneID, p.RegistrarID, p.Attempts,
-		domainUnix(p.CheckoutExpires), p.CreatedAt.Unix(), p.UpdatedAt.Unix(), string(details), p.Revision)
+		domainUnix(p.CheckoutExpires), p.CreatedAt.Unix(), p.UpdatedAt.Unix(), string(details), p.Revision, p.Kind)
 	if err != nil {
 		return err
 	}
@@ -315,17 +439,30 @@ func (s *Store) CreateDomainPurchase(p DomainPurchase) error {
 	return nil
 }
 
+// unreadablePurchaseError is a row whose details did not decode. It is
+// errPurchaseUnreadable under errors.Is and names the row, so a listing can
+// skip it by ID.
+type unreadablePurchaseError struct {
+	ID  string
+	err error
+}
+
+func (e *unreadablePurchaseError) Error() string {
+	return fmt.Sprintf("%v: purchase %s: %v", errPurchaseUnreadable, e.ID, e.err)
+}
+func (e *unreadablePurchaseError) Unwrap() []error { return []error{errPurchaseUnreadable, e.err} }
+
 func scanDomainPurchase(sc interface{ Scan(...any) error }) (*DomainPurchase, error) {
 	var p DomainPurchase
 	var expires, created, updated int64
 	var details string
 	if err := sc.Scan(&p.ID, &p.AccountID, &p.Domain, &p.App, &p.Currency, &p.Amount, &p.State, &p.Reason,
 		&p.CheckoutSession, &p.PaymentIntent, &p.ZoneID, &p.RegistrarID, &p.Attempts,
-		&expires, &created, &updated, &details, &p.Revision); err != nil {
+		&expires, &created, &updated, &details, &p.Revision, &p.Kind); err != nil {
 		return nil, err
 	}
 	if err := json.Unmarshal([]byte(details), &p.purchaseDetails); err != nil {
-		return nil, err
+		return nil, &unreadablePurchaseError{ID: p.ID, err: err}
 	}
 	if expires != 0 {
 		p.CheckoutExpires = time.Unix(expires, 0).UTC()
@@ -353,6 +490,8 @@ func (s *Store) AdvanceDomainPurchase(id string, from, to PurchaseState, set fun
 	return s.compareDomainPurchase(*p, to, set)
 }
 
+// compareDomainPurchase writes every column but kind, which is fixed at
+// create.
 func (s *Store) compareDomainPurchase(before DomainPurchase, to PurchaseState, set func(*DomainPurchase)) error {
 	p := before
 	if set != nil {
@@ -366,10 +505,10 @@ func (s *Store) compareDomainPurchase(before DomainPurchase, to PurchaseState, s
 	res, err := s.db.Exec(`UPDATE domain_purchases SET
  account_id = ?, domain = ?, app = ?, currency = ?, amount = ?, state = ?, reason = ?,
  checkout_session = ?, payment_intent = ?, zone_id = ?, registrar_id = ?, attempts = ?,
- checkout_expires = ?, created_at = ?, updated_at = ?, details = ?, revision = revision + 1 WHERE id = ? AND state = ? AND revision = ?`,
+ checkout_expires = ?, created_at = ?, updated_at = ?, details = ?, notices_owed = ?, revision = revision + 1 WHERE id = ? AND state = ? AND revision = ?`,
 		p.AccountID, p.Domain, p.App, p.Currency, p.Amount, p.State, p.Reason,
 		p.CheckoutSession, p.PaymentIntent, p.ZoneID, p.RegistrarID, p.Attempts,
-		domainUnix(p.CheckoutExpires), p.CreatedAt.Unix(), p.UpdatedAt.Unix(), string(details), before.ID, before.State, before.Revision)
+		domainUnix(p.CheckoutExpires), p.CreatedAt.Unix(), p.UpdatedAt.Unix(), string(details), len(outstandingNotices(p.Facts)), before.ID, before.State, before.Revision)
 	if err != nil {
 		return err
 	}
@@ -383,21 +522,60 @@ func (s *Store) compareDomainPurchase(before DomainPurchase, to PurchaseState, s
 	return nil
 }
 
+// LiveDomainPurchases lists live purchases, oldest first. A row whose
+// details do not decode is logged with its ID and skipped, so one bad row
+// never stops every other purchase; it stays live and keeps its domain.
 func (s *Store) LiveDomainPurchases() ([]DomainPurchase, error) {
 	rows, err := s.db.Query(`SELECT ` + domainPurchaseColumns + ` FROM domain_purchases WHERE ` + liveDomainPurchaseSQL + ` ORDER BY created_at, id`)
 	if err != nil {
 		return nil, err
 	}
+	return scanReadablePurchases(rows)
+}
+
+// scanReadablePurchases reads every row, logging and skipping those whose
+// details do not decode. It closes rows.
+func scanReadablePurchases(rows *sql.Rows) ([]DomainPurchase, error) {
 	defer rows.Close()
 	var out []DomainPurchase
 	for rows.Next() {
 		p, err := scanDomainPurchase(rows)
+		var bad *unreadablePurchaseError
+		if errors.As(err, &bad) {
+			// The decode error names a JSON offset or an unknown outcome
+			// string, never a field's value, so no auth code reaches the log.
+			log.Printf("console: purchase %s has unreadable details, skipped: %v", bad.ID, bad.err)
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, *p)
 	}
 	return out, rows.Err()
+}
+
+// PendingTransfers lists live transfer purchases, oldest first, skipping
+// (and logging) unreadable rows as LiveDomainPurchases does.
+func (s *Store) PendingTransfers(ctx context.Context) ([]DomainPurchase, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+domainPurchaseColumns+` FROM domain_purchases WHERE kind = 'transfer' AND `+liveDomainPurchaseSQL+` ORDER BY created_at, id`)
+	if err != nil {
+		return nil, err
+	}
+	return scanReadablePurchases(rows)
+}
+
+// TransfersOwingNotices lists ended transfer purchases with a notice still
+// owed (an operator alert or owner email the ending made due, not yet
+// delivered), oldest first; live ones are the purchase pass's. Unreadable
+// rows are skipped and logged, as LiveDomainPurchases does.
+func (s *Store) TransfersOwingNotices(ctx context.Context) ([]DomainPurchase, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+domainPurchaseColumns+` FROM domain_purchases
+ WHERE notices_owed > 0 AND kind = 'transfer' AND NOT (`+liveDomainPurchaseSQL+`) ORDER BY updated_at, id`)
+	if err != nil {
+		return nil, err
+	}
+	return scanReadablePurchases(rows)
 }
 
 func (s *Store) PurchasesToday(accountID int64, now time.Time) (int, error) {
@@ -459,13 +637,13 @@ func registrantJSON(c registrar.Contact) (string, error) {
 	return string(b), err
 }
 
-const domainRegistrationColumns = `domain, account_id, registrar_id, zone_id, expires_at, auto_renew, created_at, registrant`
+const domainRegistrationColumns = `domain, account_id, registrar_id, zone_id, expires_at, auto_renew, created_at, registrant, expiry_alerted_at`
 
 func scanDomainRegistration(sc interface{ Scan(...any) error }) (*DomainRegistration, error) {
 	var r DomainRegistration
-	var expires, created int64
+	var expires, created, alerted int64
 	var registrant string
-	if err := sc.Scan(&r.Domain, &r.AccountID, &r.RegistrarID, &r.ZoneID, &expires, &r.AutoRenew, &created, &registrant); err != nil {
+	if err := sc.Scan(&r.Domain, &r.AccountID, &r.RegistrarID, &r.ZoneID, &expires, &r.AutoRenew, &created, &registrant, &alerted); err != nil {
 		return nil, err
 	}
 	if err := json.Unmarshal([]byte(registrant), &r.Registrant); err != nil {
@@ -474,8 +652,39 @@ func scanDomainRegistration(sc interface{ Scan(...any) error }) (*DomainRegistra
 	if expires != 0 {
 		r.Expires = time.Unix(expires, 0).UTC()
 	}
+	if alerted != 0 {
+		r.ExpiryAlertedAt = time.Unix(alerted, 0).UTC()
+	}
 	r.CreatedAt = time.Unix(created, 0).UTC()
 	return &r, nil
+}
+
+// RegistrationsExpiringBefore lists, soonest first, the registrations that
+// expire before t and have had no expiry alert. A registration with no
+// recorded expiry is not listed.
+func (s *Store) RegistrationsExpiringBefore(ctx context.Context, t time.Time) ([]DomainRegistration, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+domainRegistrationColumns+` FROM domain_registrations
+ WHERE expires_at > 0 AND expires_at < ? AND expiry_alerted_at = 0 ORDER BY expires_at, domain`, t.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DomainRegistration
+	for rows.Next() {
+		r, err := scanDomainRegistration(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *r)
+	}
+	return out, rows.Err()
+}
+
+// MarkExpiryAlerted records that domain's expiry alert went out at at. A
+// registration removed meanwhile is not an error.
+func (s *Store) MarkExpiryAlerted(ctx context.Context, domain string, at time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE domain_registrations SET expiry_alerted_at = ? WHERE domain = ?`, at.Unix(), domain)
+	return err
 }
 
 // DomainRegistrations lists an account's registrations by domain.
@@ -523,6 +732,16 @@ func (s *Store) AccountDomainPurchases(ctx context.Context, accountID int64) ([]
 		out = append(out, *p)
 	}
 	return out, rows.Err()
+}
+
+// AccountHasTransferOf reports whether the account has ever started a
+// transfer of domain, live or ended: the browser transfer door serves its
+// Try again even when no address of the domain is attached here.
+func (s *Store) AccountHasTransferOf(ctx context.Context, accountID int64, domain string) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM domain_purchases WHERE account_id = ? AND domain = ? AND kind = 'transfer')`,
+		accountID, domain).Scan(&n)
+	return n == 1, err
 }
 
 // DomainObligations lists, sorted, the domains an account holds a

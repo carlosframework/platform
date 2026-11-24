@@ -11,7 +11,7 @@
 {{define "account_domains"}}{{template "top" .}}
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
-{{$c := .DomainsCopy}}{{$v := .AccountDomains}}
+{{$c := .DomainsCopy}}{{$e := .DNSElsewhereCopy}}{{$m := .DomainMoveCopy}}{{$v := .AccountDomains}}
 <div class="pagehead">
   <p class="eyebrow">{{$v.Eyebrow}}</p>
   <h1>{{$c.Title}}</h1>
@@ -25,14 +25,15 @@
   {{with $v.BuyHref}}<div class="listctl"><a class="btn btn-sm" href="{{.}}">{{$c.Buy}}</a></div>{{end}}
 </div>
 
-{{range $v.Cards}}
+{{range $v.Cards}}{{$card := .}}
 <section class="tablewrap" aria-label="{{.Domain}}">
   <div class="envvar-row domain-head"><a class="envvar-name" href="{{.Href}}">{{.Domain}}</a>
-    {{if .Bought}}<span class="chip chip-canary">{{$c.BoughtHere}}</span>{{else if .Buying}}<span class="chip chip-canary">{{$c.Buying}}</span>{{else}}<span class="chip chip-env">{{$c.Elsewhere}}</span>{{end}}
+    {{if .Bought}}<span class="chip chip-canary">{{$c.BoughtHere}}</span>{{if .DNSElsewhere}}<span class="chip chip-env">{{$e.Chip}}</span>{{end}}{{else if .Moving}}<span class="chip chip-canary">{{$m.Moving}}</span>{{else if .Buying}}<span class="chip chip-canary">{{$c.Buying}}</span>{{else}}<span class="chip chip-env">{{$c.Elsewhere}}</span>{{end}}
     {{if .Bought}}<span class="envvar-value small">{{$c.ExpiresLine}} <time datetime="{{.ExpiresISO}}">{{.ExpiresText}}</time>{{with .Price}} · {{$c.NextYearLine}} {{.}}{{end}}</span>{{end}}
+    {{with .MoveHref}}<span class="envvar-value small"><a href="{{.}}">{{$m.Move}}</a></span>{{end}}
   </div>
   <ul class="envvars outcomes">
-    {{if .Buying}}<li><div class="envvar-row"><span class="envvar-name small">{{.PurchaseStatus}}</span>{{with .PurchaseHref}}<span class="envvar-value"><a href="{{.}}">{{$c.FollowPurchase}}</a></span>{{end}}</div></li>{{end}}
+    {{if .Buying}}<li><div class="envvar-row"><span class="envvar-name small">{{.PurchaseStatus}}</span>{{with .PurchaseHref}}<span class="envvar-value"><a href="{{.}}">{{if $card.Moving}}{{$m.SeeMove}}{{else}}{{$c.FollowPurchase}}{{end}}</a></span>{{end}}</div></li>{{end}}
     {{range .Addresses}}<li><div class="envvar-row"><code class="envvar-name">{{.Host}}</code>{{template "domain_address_value" .}}</div></li>{{end}}
     {{if and .Unpointed (not .Buying)}}<li><div class="envvar-row"><span class="envvar-name small">{{$c.NotPointed}}</span>{{with .PointHref}}<span class="envvar-value"><a class="btn btn-sm btn-secondary" href="{{.}}">{{$c.PointAtApp}}</a></span>{{end}}</div></li>{{end}}
   </ul>

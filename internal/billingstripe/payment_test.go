@@ -329,3 +329,237 @@ func TestPaymentCheckoutNotFound(t *testing.T) {
 		t.Fatalf("missing session: %v", err)
 	}
 }
+
+func refundObjectJSON(id, status string, metadata map[string]string) string {
+	b, _ := json.Marshal(map[string]any{"id": id, "object": "refund", "amount": 1845, "currency": "eur", "payment_intent": "pi_1",
+		"status": status, "metadata": metadata, "charge": "ch_1"})
+	return string(b)
+}
+
+func TestRefundFormAndIdempotency(t *testing.T) {
+	var cap capture
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cap.add(r)
+		fmt.Fprint(w, refundObjectJSON("re_1", "pending", map[string]string{"purchase": "purchase_1", "attempt": "2"}))
+	}))
+	defer srv.Close()
+	p := prepProvider(t, srv.URL, nil)
+	prep, err := p.PrepareRefund("pi_1", "purchase_1", 2, "refund-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cap.count() != 0 {
+		t.Fatal("Prepare made a request")
+	}
+	again, err := p.PrepareRefund("pi_1", "purchase_1", 2, "refund-key")
+	if err != nil || string(again.Body) != string(prep.Body) {
+		t.Fatal("two prepares differ")
+	}
+	got, err := url.ParseQuery(string(prep.Body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := url.Values{"payment_intent": {"pi_1"}, "metadata[purchase]": {"purchase_1"}, "metadata[attempt]": {"2"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("form: %v", got)
+	}
+	if prep.Kind != billing.PreparedRefund || prep.Method != http.MethodPost || prep.Path != "/v1/refunds" || prep.Key != "refund-key" {
+		t.Fatalf("prepared: %s %s %s", prep.Kind, prep.Method, prep.Path)
+	}
+	res, err := p.Send(context.Background(), prep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := cap.last()
+	if sent.method != "POST" || sent.path != "/v1/refunds" || sent.key != "refund-key" || string(sent.body) != string(prep.Body) {
+		t.Fatal("Send changed the request")
+	}
+	wantInfo := billing.RefundInfo{ID: "re_1", PaymentIntent: "pi_1", Status: billing.RefundPending, Amount: 1845, Currency: "eur", Purchase: "purchase_1", Attempt: 2}
+	if res.Refund == nil || *res.Refund != wantInfo || res.Payment != nil {
+		t.Fatalf("refund: %+v", res.Refund)
+	}
+	for _, bad := range []struct {
+		pi, purchase string
+		attempt      int
+		key          string
+	}{
+		{"../bad", "purchase_1", 1, "k"}, {"pi_1", "", 1, "k"}, {"pi_1", "bad\npurchase", 1, "k"},
+		{"pi_1", strings.Repeat("p", 501), 1, "k"}, {"pi_1", "purchase_1", 0, "k"}, {"pi_1", "purchase_1", -1, "k"}, {"pi_1", "purchase_1", 1, ""},
+	} {
+		if _, err := p.PrepareRefund(bad.pi, bad.purchase, bad.attempt, bad.key); err == nil {
+			t.Errorf("invalid refund accepted: %q %q %d %q", bad.pi, bad.purchase, bad.attempt, bad.key)
+		}
+	}
+}
+
+func TestRefundLostAnswerIsIndeterminate(t *testing.T) {
+	t.Run("connection_lost", func(t *testing.T) {
+		var cap capture
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			cap.add(r)
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			conn.Close()
+		}))
+		defer srv.Close()
+		p := prepProvider(t, srv.URL, nil)
+		prep, err := p.PrepareRefund("pi_1", "purchase_1", 1, "refund-key")
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := p.Send(context.Background(), prep)
+		if !errors.Is(err, billing.ErrNoResponse) && !errors.Is(err, billing.ErrIndeterminate) {
+			t.Fatalf("lost answer: %v", err)
+		}
+		if res.Refund != nil || cap.count() != 1 {
+			t.Fatal("lost answer returned success or retried")
+		}
+	})
+	tag := map[string]string{"purchase": "purchase_1", "attempt": "1"}
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   error
+	}{
+		{"server_error", 500, `{}`, billing.ErrIndeterminate},
+		{"in_flight", 409, `{"error":{"code":"idempotency_key_in_use"}}`, billing.ErrInFlight},
+		{"rate_limit", 429, `{}`, billing.ErrNotExecuted},
+		{"refused", 400, `{"error":{"type":"invalid_request_error","code":"charge_already_refunded"}}`, billing.ErrRefused},
+		{"mismatch", 400, `{"error":{"type":"idempotency_error"}}`, billing.ErrIdempotencyMismatch},
+		{"null", 200, `null`, billing.ErrIndeterminate},
+		{"empty", 200, `{}`, billing.ErrIndeterminate},
+		{"malformed", 200, `{"id":`, billing.ErrIndeterminate},
+		{"wrong_intent", 200, strings.Replace(refundObjectJSON("re_1", "succeeded", tag), "pi_1", "pi_other", 1), billing.ErrIndeterminate},
+		{"wrong_purchase", 200, refundObjectJSON("re_1", "succeeded", map[string]string{"purchase": "purchase_2", "attempt": "1"}), billing.ErrIndeterminate},
+		{"wrong_attempt", 200, refundObjectJSON("re_1", "succeeded", map[string]string{"purchase": "purchase_1", "attempt": "2"}), billing.ErrIndeterminate},
+		{"unknown_status", 200, refundObjectJSON("re_1", "settled", tag), billing.ErrIndeterminate},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Date", providerDate.Format(http.TimeFormat))
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			}))
+			defer srv.Close()
+			p := prepProvider(t, srv.URL, nil)
+			prep, err := p.PrepareRefund("pi_1", "purchase_1", 1, "refund-key")
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := p.Send(context.Background(), prep)
+			if !errors.Is(err, tc.want) || res.Refund != nil || !res.ProviderTime.Equal(providerDate) {
+				t.Fatalf("result %+v, error %v", res, err)
+			}
+		})
+	}
+}
+
+func TestRefundReadAndListByPaymentIntent(t *testing.T) {
+	tagged := map[string]string{"purchase": "purchase_1", "attempt": "3"}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("refund read is a %s", r.Method)
+		}
+		switch r.URL.Path {
+		case "/v1/refunds/re_1":
+			fmt.Fprint(w, refundObjectJSON("re_1", "succeeded", tagged))
+		case "/v1/refunds/re_bad":
+			fmt.Fprint(w, refundObjectJSON("re_other", "succeeded", tagged))
+		case "/v1/refunds/re_missing":
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"error":{"code":"resource_missing"}}`)
+		case "/v1/refunds":
+			q := r.URL.Query()
+			switch {
+			case q.Get("payment_intent") == "pi_1" && q.Get("starting_after") == "":
+				fmt.Fprintf(w, `{"has_more":true,"data":[%s,%s]}`, refundObjectJSON("re_2", "failed", tagged),
+					refundObjectJSON("re_3", "pending", map[string]string{"purchase": "purchase_1", "attempt": "x"}))
+			case q.Get("payment_intent") == "pi_1" && q.Get("starting_after") == "re_3":
+				fmt.Fprintf(w, `{"has_more":false,"data":[%s]}`, refundObjectJSON("re_4", "canceled", nil))
+			case q.Get("payment_intent") == "pi_other":
+				fmt.Fprintf(w, `{"has_more":false,"data":[%s]}`, refundObjectJSON("re_5", "succeeded", tagged))
+			default:
+				t.Errorf("unexpected list %s", r.URL.RawQuery)
+			}
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	p := prepProvider(t, srv.URL, nil)
+	ctx := context.Background()
+	got, err := p.Refund(ctx, "re_1")
+	want := billing.RefundInfo{ID: "re_1", PaymentIntent: "pi_1", Status: billing.RefundSucceeded, Amount: 1845, Currency: "eur", Purchase: "purchase_1", Attempt: 3}
+	if err != nil || got != want {
+		t.Fatalf("read: %+v, %v", got, err)
+	}
+	if _, err := p.Refund(ctx, "re_missing"); !errors.Is(err, billing.ErrNotFound) {
+		t.Fatalf("missing refund: %v", err)
+	}
+	if _, err := p.Refund(ctx, "re_bad"); err == nil {
+		t.Fatal("accepted another refund's answer")
+	}
+	if _, err := p.Refund(ctx, "../bad"); err == nil {
+		t.Fatal("invalid refund id accepted")
+	}
+	list, err := p.Refunds(ctx, "pi_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 3 || list[0].ID != "re_2" || list[0].Status != billing.RefundFailed || list[0].Attempt != 3 || list[0].Purchase != "purchase_1" ||
+		list[1].ID != "re_3" || list[1].Status != billing.RefundPending || list[1].Attempt != 0 ||
+		list[2].ID != "re_4" || list[2].Status != billing.RefundCanceled || list[2].Purchase != "" || list[2].Attempt != 0 {
+		t.Fatalf("list: %+v", list)
+	}
+	if _, err := p.Refunds(ctx, "pi_other"); err == nil {
+		t.Fatal("list accepted a refund of another PaymentIntent")
+	}
+	if _, err := p.Refunds(ctx, "../bad"); err == nil {
+		t.Fatal("invalid PaymentIntent accepted")
+	}
+}
+
+func TestPaymentCheckoutReadsCaptureBefore(t *testing.T) {
+	deadline := providerDate.Add(7 * 24 * time.Hour)
+	card := func(details map[string]any) map[string]any {
+		return map[string]any{"id": "ch_1", "payment_method_details": details}
+	}
+	for _, tc := range []struct {
+		name   string
+		charge any
+		want   time.Time
+	}{
+		{"expanded", card(map[string]any{"type": "card", "card": map[string]any{"capture_before": deadline.Unix()}}), deadline},
+		{"no_card", card(map[string]any{"type": "sepa_debit"}), time.Time{}},
+		{"null_capture_before", card(map[string]any{"type": "card", "card": map[string]any{"capture_before": nil}}), time.Time{}},
+		{"unexpanded", "ch_1", time.Time{}},
+		{"no_charge", nil, time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var s map[string]any
+			if err := json.Unmarshal([]byte(paymentSessionJSON("complete", "requires_capture")), &s); err != nil {
+				t.Fatal(err)
+			}
+			s["payment_intent"].(map[string]any)["latest_charge"] = tc.charge
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !reflect.DeepEqual(r.URL.Query()["expand[]"], []string{"payment_intent", "payment_intent.latest_charge"}) {
+					t.Errorf("expand: %v", r.URL.Query()["expand[]"])
+				}
+				json.NewEncoder(w).Encode(s)
+			}))
+			defer srv.Close()
+			p := prepProvider(t, srv.URL, nil)
+			info, err := p.PaymentCheckout(context.Background(), "cs_1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !info.CaptureBefore.Equal(tc.want) || (!tc.want.IsZero() && info.CaptureBefore.Location() != time.UTC) || !info.Authorised {
+				t.Fatalf("capture before %v, want %v", info.CaptureBefore, tc.want)
+			}
+		})
+	}
+}

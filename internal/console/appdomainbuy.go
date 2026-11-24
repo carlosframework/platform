@@ -7,8 +7,11 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 
+	"github.com/carlosframework/platform/internal/plans"
 	"github.com/carlosframework/platform/internal/registrar"
 )
 
@@ -41,6 +44,8 @@ type domainBuyView struct {
 	Stages, StagesNoApp map[PurchaseState]domainPurchaseStage
 	NoApp               bool
 	CardCopy            map[string]string
+	// Transfer is the card of a transfer in; nil for a purchase.
+	Transfer *transferCardView
 }
 
 type domainPurchaseStage struct {
@@ -138,6 +143,287 @@ func purchaseCard(p *DomainPurchase, domainState string) domainPurchaseCard {
 	return card
 }
 
+// ---- the transfer card ---------------------------------------------------------
+//
+// A transfer in draws its own card: four steps while it moves (Paid, Sent,
+// Waiting for the current registrar, Registered here), then done, or a
+// failure shown as a state (Didn't move) beside what happened to the money
+// (Not charged, Refunding, Refunded). The step labels are the one source of
+// a live transfer's status line, here and on its domain's card and page.
+
+// transferStage is how the card draws a transfer at one point of its move.
+type transferStage struct {
+	Kind  string // its key in transferStages
+	Steps [4]string
+}
+
+var transferStages = map[string]transferStage{
+	"awaiting": {Kind: "awaiting"},
+	"sending":  {Kind: "sending", Steps: [4]string{"done", "active", "pending", "pending"}},
+	"waiting":  {Kind: "waiting", Steps: [4]string{"done", "done", "active", "pending"}},
+	// The domain arrived; the capture is under way.
+	"arrived": {Kind: "arrived", Steps: [4]string{"done", "done", "done", "active"}},
+	// Refused or failed before anything was taken; the hold is being released.
+	"releasing": {Kind: "releasing"},
+	"refunding": {Kind: "refunding"},
+	"done":      {Kind: "done"},
+	"failed":    {Kind: "failed"},
+	"expired":   {Kind: "expired"},
+	"unpaid":    {Kind: "unpaid"},
+}
+
+// transferStageKey is the stage p is drawn at. An ended transfer is drawn
+// by its state. A live one is drawn by what it has recorded, not its state
+// alone: a definite refusal or failure stays in its state while the hold is
+// released or the refund made, and an arrival while the payment is taken.
+// A live state with nothing else to go on reads as sent and waiting: the
+// card says nothing it does not know.
+func transferStageKey(p *DomainPurchase) string {
+	switch p.State {
+	case PurchaseDone, PurchaseFailed, PurchaseExpired, PurchaseUnpaid:
+		return string(p.State)
+	case PurchaseAwaitingPayment:
+		return "awaiting"
+	}
+	switch effectiveRegistrar(p.Facts) {
+	case rFailed:
+		if p.Facts.Payment == pCaptured || p.State == PurchaseTransferRefunding {
+			return "refunding"
+		}
+		return "releasing"
+	case rCompleted:
+		return "arrived"
+	case rNotSent:
+		if p.State == PurchaseAuthorised {
+			return "sending"
+		}
+	}
+	if p.State == PurchaseTransferRefunding {
+		return "refunding"
+	}
+	return "waiting"
+}
+
+// transferMoneyKey is what happened to a failed transfer's money, as its
+// card and the status reply word it: refunded another way than to the card,
+// refunded to the card (the payment was taken), else not charged (the hold
+// was released).
+func transferMoneyKey(p *DomainPurchase) string {
+	switch {
+	case p.Facts.RefundedOutside:
+		return "refunded_outside"
+	case p.Facts.Payment == pCaptured:
+		return "refunded"
+	}
+	return "not_charged"
+}
+
+// transferStageOf is p's stage.
+func transferStageOf(p *DomainPurchase) transferStage { return transferStages[transferStageKey(p)] }
+
+// transferStepLabels is a stage's step labels: the second is Sending while
+// it is under way and Sent once done.
+func transferStepLabels(st transferStage) [4]string {
+	c := transferCardCopy
+	labels := [4]string{c.StepPaid, c.StepSending, c.StepWaiting, c.StepRegistered}
+	if st.Steps[1] == "done" {
+		labels[1] = c.StepSent
+	}
+	return labels
+}
+
+// transferStageStatus is a stage's one-line status: its active step's
+// label, or for a live stage without steps its own line; "" for an ended
+// one (the card's title says it).
+func transferStageStatus(st transferStage) string {
+	labels := transferStepLabels(st)
+	for i, step := range st.Steps {
+		if step == "active" {
+			return labels[i]
+		}
+	}
+	switch st.Kind {
+	case "awaiting":
+		return transferCardCopy.StatusAwaiting
+	case "refunding":
+		return transferCardCopy.StatusRefunding
+	case "releasing":
+		return transferCardCopy.StatusReleasing
+	}
+	return ""
+}
+
+// transferSlowAfter is how long after the send the wait reads as taking
+// longer than usual: the five days a registrar has to answer.
+const transferSlowAfter = 5 * 24 * time.Hour
+
+type transferCardView struct {
+	Eyebrow, Heading          string
+	Stage                     string // transferStageKey, which the status poll answers too
+	Title, Lede, Note, Status string
+	Chips                     []transferChip
+	Steps                     []transferStepView // nil when the card has none
+	Done                      bool
+	Primary                   *transferLink
+	Ownership                 string
+	// Poll is a live transfer: the card's script polls its status. Live is
+	// the stages the script moves between in place; any other change
+	// reloads the page, which draws it.
+	Poll      bool
+	Live      map[string]transferLiveStage
+	PollError string
+	// Stale is the notice the script shows when it stops polling (errors in
+	// a row, or a lapsed session), with Reload, a link to this card.
+	Stale  string
+	Reload transferLink
+}
+
+type transferChip struct{ Class, Label string }
+
+type transferStepView struct {
+	State, Label  string
+	When, WhenISO string // the send's day, on the done Sent step
+}
+
+type transferLink struct{ Href, Label string }
+
+// transferLiveStage is a stepped stage as the card's script draws it.
+type transferLiveStage struct {
+	Title, Lede, Note, Status string
+	Steps, Labels             [4]string
+}
+
+// transferLiveStages is every stepped stage, filled for domain.
+func transferLiveStages(domain string) map[string]transferLiveStage {
+	out := map[string]transferLiveStage{}
+	for key, st := range transferStages {
+		if st.Steps[0] == "" {
+			continue
+		}
+		title, lede, note := transferMovingWords(st, false)
+		fill := strings.NewReplacer("{domain}", domain)
+		out[key] = transferLiveStage{Title: fill.Replace(title), Lede: fill.Replace(lede), Note: note,
+			Status: transferStageStatus(st), Steps: st.Steps, Labels: transferStepLabels(st)}
+	}
+	return out
+}
+
+// transferMovingWords is a stepped stage's title, lede and note, unfilled.
+func transferMovingWords(st transferStage, slow bool) (title, lede, note string) {
+	c := transferCardCopy
+	switch {
+	case st.Kind == "sending":
+		return c.MovingTitle, c.SendingLede, ""
+	case st.Kind == "arrived":
+		return c.MovingTitle, c.ArrivedLede, ""
+	case slow:
+		return c.MovingTitle, c.SlowLede, c.SlowNote
+	}
+	return c.MovingTitle, c.WaitingLede, c.WaitingNote
+}
+
+// transferSentWhen is the send's day relative to now: today, yesterday or
+// some days ago, by UTC calendar day.
+func transferSentWhen(sent, now time.Time) string {
+	day := func(t time.Time) time.Time {
+		y, m, d := t.UTC().Date()
+		return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+	}
+	switch days := int(day(now).Sub(day(sent)).Hours() / 24); {
+	case days <= 0:
+		return transferCardCopy.SentToday
+	case days == 1:
+		return transferCardCopy.SentYesterday
+	default:
+		return strings.ReplaceAll(transferCardCopy.SentDaysAgo, "{n}", strconv.Itoa(days))
+	}
+}
+
+// transferRefundAmount is what a refund of p returns, in minor units: the
+// captured total, tax included, or the price on a record from before the
+// total was kept.
+func transferRefundAmount(p *DomainPurchase) int64 {
+	if p.Facts.CapturedTotal > 0 {
+		return p.Facts.CapturedTotal
+	}
+	return p.Amount
+}
+
+// transferCard is p's card at now. The failure's words come from the
+// reason the transfer recorded (an unknown or empty one is the generic
+// line), and the money chip from what the payment last read: captured is
+// refunded (a failure after capture ends only once refunded: to the card,
+// or another way, RefundedOutside, which the card never says where),
+// anything else was never taken.
+func transferCard(acct *Account, p *DomainPurchase, now time.Time) transferCardView {
+	c := transferCardCopy
+	st := transferStageOf(p)
+	amount := plans.FormatMinor(p.Currency, transferRefundAmount(p))
+	fill := strings.NewReplacer("{domain}", p.Domain, "{amount}", amount).Replace
+	v := transferCardView{Eyebrow: domainsFill(domainsPageCopy.PageEyebrow, "{account}", acct.Name), Heading: c.Heading,
+		Stage: st.Kind, PollError: c.PollError}
+	tryAgain := &transferLink{Href: domainTransferURL(acct, p.Domain), Label: c.TryAgain}
+	seeDomain := &transferLink{Href: domainPageURL(acct, p.Domain), Label: fill(c.SeeDomain)}
+	didntMove := transferChip{Class: "chip-expired", Label: c.ChipFailed}
+	notCharged := transferChip{Class: "chip-env", Label: c.ChipNotCharged}
+	reason := p.Facts.RegistrarReason
+	if reason == "" {
+		reason = p.Reason
+	}
+	switch st.Kind {
+	case "awaiting":
+		v.Title, v.Lede = fill(c.AwaitingTitle), fill(c.AwaitingLede)
+	case "sending", "waiting", "arrived":
+		slow := st.Kind == "waiting" && !p.Facts.SubmittedAt.IsZero() && now.Sub(p.Facts.SubmittedAt) >= transferSlowAfter
+		title, lede, note := transferMovingWords(st, slow)
+		v.Title, v.Lede, v.Note = fill(title), fill(lede), note
+		labels := transferStepLabels(st)
+		for i, state := range st.Steps {
+			step := transferStepView{State: state, Label: labels[i]}
+			if i == 1 && state == "done" && !p.Facts.SubmittedAt.IsZero() {
+				step.When, step.WhenISO = transferSentWhen(p.Facts.SubmittedAt, now), p.Facts.SubmittedAt.UTC().Format("2006-01-02")
+			}
+			v.Steps = append(v.Steps, step)
+		}
+	case "releasing":
+		v.Title, v.Lede, v.Note = fill(c.FailedTitle), transferFailureWords(reason), c.ReleasingNote
+		v.Chips = []transferChip{didntMove, notCharged}
+	case "refunding":
+		v.Title, v.Lede, v.Note = fill(c.FailedTitle), transferFailureWords(reason), fill(c.RefundingNote)
+		v.Chips = []transferChip{didntMove, {Class: "chip-env", Label: c.ChipRefunding}}
+	case "done":
+		v.Done, v.Title, v.Lede = true, fill(c.DoneTitle), c.DoneLedeNoDate
+		if r := p.Facts.Completed; r != nil && !r.Expires.IsZero() {
+			v.Lede = domainsFill(c.DoneLede, "{date}", r.Expires.UTC().Format("2 Jan 2006"))
+		}
+		v.Primary, v.Ownership = seeDomain, c.Ownership
+	case "failed":
+		v.Title, v.Lede, v.Note = fill(c.FailedTitle), transferFailureWords(reason), c.NotChargedNote
+		v.Chips = []transferChip{didntMove, notCharged}
+		switch transferMoneyKey(p) {
+		case "refunded_outside":
+			v.Note, v.Chips[1].Label = fill(c.RefundedOutsideNote), c.ChipRefunded
+		case "refunded":
+			v.Note, v.Chips[1].Label = fill(c.RefundedNote), c.ChipRefunded
+		}
+		v.Primary = tryAgain
+	case "expired":
+		v.Title, v.Lede, v.Chips, v.Primary = fill(c.ExpiredTitle), fill(c.ExpiredLede), []transferChip{notCharged}, tryAgain
+	case "unpaid":
+		v.Title, v.Lede, v.Primary = fill(c.UnpaidTitle), c.UnpaidLede, seeDomain
+	}
+	v.Status = transferStageStatus(st)
+	if v.Status == "" {
+		v.Status = v.Title
+	}
+	v.Poll = purchaseLive(p.State)
+	if v.Poll {
+		v.Stale, v.Reload = c.StaleNote, transferLink{Href: domainPurchaseURL(acct.Sqid, p.ID), Label: c.Reload}
+		v.Live = transferLiveStages(p.Domain)
+	}
+	return v
+}
+
 // domainPurchaseURL is a purchase's card, the page Checkout returns to.
 // Checkouts prepared before Plan 2a return to the old app-scoped path,
 // which redirects here (handleAppDomainPurchaseRedirect).
@@ -180,12 +466,18 @@ func contactFromForm(r *http.Request) registrar.Contact {
 		City: r.FormValue("City"), State: r.FormValue("State"), PostalCode: r.FormValue("PostalCode"), Country: r.FormValue("Country")}
 }
 
-// renderPurchaseCard draws a purchase's card on the account's buy page.
+// renderPurchaseCard draws a purchase's card on the account's buy page, or
+// a transfer's card.
 func (s *Server) renderPurchaseCard(w http.ResponseWriter, r *http.Request, addr, raw string, acct *Account, v *domainBuyView) {
 	p := s.accountPage(w, r, addr, raw, acct, RoleOwner)
 	p.Title = domainBuyCopy["title"]
 	p.ActiveNav = "domains"
 	v.Back = domainsBase(acct) + "/domains"
+	if purchaseKindOf(v.Purchase) == PurchaseKindTransfer {
+		card := transferCard(acct, v.Purchase, time.Now())
+		v.Transfer = &card
+		p.Title = card.Heading
+	}
 	v.Point = domainPageURL(acct, v.Purchase.Domain)
 	v.PointLabel = domainsFill(purchaseReadyCopy.OpenDomain, "{domain}", v.Purchase.Domain)
 	v.Card = purchaseCard(v.Purchase, v.DomainState)

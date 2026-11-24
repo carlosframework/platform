@@ -2,6 +2,7 @@ package console
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -641,5 +642,361 @@ func TestAppLessPurchaseRowAllowedByGate(t *testing.T) {
 	requireDenied(t, "app purchase without permit", s.CreateDomainPurchase(withApp))
 	if row, err := s.DomainPurchase(p.ID); err != nil || row == nil || row.App != "" || row.State != PurchaseAuthorised {
 		t.Fatalf("app-less row: %+v, %v", row, err)
+	}
+}
+
+func testTransferPurchase(id, domain string, state PurchaseState) DomainPurchase {
+	t0 := time.Date(2026, 11, 21, 9, 0, 0, 0, time.UTC)
+	return DomainPurchase{ID: id, AccountID: 1, Domain: domain, Kind: PurchaseKindTransfer, State: state, Currency: "eur", Amount: 1200, CreatedAt: t0}
+}
+
+func TestTransferPurchaseRoundTripKindAndDetails(t *testing.T) {
+	ctx := t.Context()
+	s := openTestStore(t)
+	t0 := time.Date(2026, 11, 21, 9, 0, 0, 0, time.UTC)
+	p := testTransferPurchase("dp_0000000000000001", "moving.example", PurchaseTransferSubmitting)
+	p.purchaseDetails = purchaseDetails{
+		AuthCode:     "auth-code-not-yet-cleared",
+		Nameservers:  []string{"ns1.example.net", "ns2.example.net"},
+		NextStatusAt: t0.Add(90 * time.Minute),
+		ResolvedBy:   "operator@example.com",
+		Facts: transferFacts{
+			Registrar: rUnknown, RegistrarReason: "timeout",
+			Completed: &registrar.Registered{Domain: "moving.example", RegistrarID: "r-1", Expires: t0.AddDate(1, 0, 0), Nameservers: []string{"ns1.example.net"}},
+			Payment:   pAuthorised,
+			Refund:    fPending, RefundAttempt: 2, RefundID: "re_1",
+			Resolution:       "completed",
+			CaptureAttempted: true,
+			CheckoutExpires:  t0.Add(time.Hour),
+			Alerts:           map[string]time.Time{"24h-unknown": t0.Add(25 * time.Hour), "lapse": t0.Add(2 * time.Hour)},
+			SubmittedAt:      t0.Add(time.Hour),
+			CaptureBefore:    t0.Add(6 * 24 * time.Hour),
+			Now:              t0.Add(3 * time.Hour), // not persisted
+		},
+	}
+	if err := s.CreateDomainPurchase(p); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.DomainPurchase(p.ID)
+	if err != nil || got == nil {
+		t.Fatalf("read: %v %v", got, err)
+	}
+	want := p
+	want.Facts.Now = time.Time{}
+	want.Revision, want.UpdatedAt = got.Revision, got.UpdatedAt
+	if !reflect.DeepEqual(*got, want) {
+		t.Fatalf("round trip:\n got %+v\nwant %+v", *got, want)
+	}
+	var raw string
+	if err := s.db.QueryRow(`SELECT details FROM domain_purchases WHERE id = ?`, p.ID).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, frag := range []string{`"Registrar":"unknown"`, `"Payment":"authorised"`, `"Refund":"pending"`} {
+		if !regexp.MustCompile(regexp.QuoteMeta(frag)).MatchString(raw) {
+			t.Fatalf("details %s: outcomes are not stable strings (want %s)", raw, frag)
+		}
+	}
+	if regexp.MustCompile(`"Now"`).MatchString(raw) {
+		t.Fatalf("details persist Now: %s", raw)
+	}
+	// One copy only: transferFacts holds these; the details carry none at
+	// the top level.
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &top); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"SubmittedAt", "CaptureBefore", "Alerts", "Resolution"} {
+		if _, ok := top[k]; ok {
+			t.Errorf("details carry a second %s outside Facts: %s", k, raw)
+		}
+	}
+	// An unknown outcome string is an error, never a silent zero (rNotSent
+	// would invite a second send).
+	if _, err := s.db.Exec(`UPDATE domain_purchases SET details = json_set(details, '$.Facts.Registrar', 'renamed') WHERE id = ?`, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DomainPurchase(p.ID); err == nil {
+		t.Fatal("an unknown registrar outcome decoded")
+	}
+	if _, err := s.db.Exec(`UPDATE domain_purchases SET details = ? WHERE id = ?`, raw, p.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Kind is fixed at create; an advance keeps it.
+	if err := s.AdvanceDomainPurchase(p.ID, PurchaseTransferSubmitting, PurchaseTransferPending, func(row *DomainPurchase) {
+		row.Kind = PurchaseKindBuy
+		row.AuthCode = ""
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.DomainPurchase(p.ID); err != nil || got.Kind != PurchaseKindTransfer || got.State != PurchaseTransferPending || got.AuthCode != "" {
+		t.Fatalf("after advance: %+v %v", got, err)
+	}
+
+	// A buy with no kind is a buy; a kind that is neither is refused.
+	buy := DomainPurchase{ID: "dp_0000000000000002", AccountID: 1, Domain: "bought.example", State: PurchaseAwaitingPayment, CreatedAt: t0}
+	if err := s.CreateDomainPurchase(buy); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.DomainPurchase(buy.ID); err != nil || got.Kind != PurchaseKindBuy || got.Nameservers != nil || !reflect.DeepEqual(got.Facts, transferFacts{}) {
+		t.Fatalf("buy: %+v %v", got, err)
+	}
+	if err := s.CreateDomainPurchase(DomainPurchase{ID: "dp_0000000000000003", Domain: "odd.example", Kind: "lease"}); err == nil {
+		t.Fatal("unknown kind accepted")
+	}
+
+	// PendingTransfers: live transfers only, oldest first.
+	for i, q := range []DomainPurchase{
+		testTransferPurchase("dp_0000000000000004", "refunding.example", PurchaseTransferRefunding),
+		testTransferPurchase("dp_0000000000000005", "paying.example", PurchaseAwaitingPayment),
+		testTransferPurchase("dp_0000000000000006", "ended.example", PurchaseFailed),
+	} {
+		q.CreatedAt = t0.Add(time.Duration(i+1) * time.Minute)
+		if err := s.CreateDomainPurchase(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pending, err := s.PendingTransfers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, q := range pending {
+		ids = append(ids, q.ID)
+	}
+	if want := []string{"dp_0000000000000001", "dp_0000000000000004", "dp_0000000000000005"}; !reflect.DeepEqual(ids, want) {
+		t.Fatalf("pending transfers = %v, want %v", ids, want)
+	}
+}
+
+func TestOneLivePurchasePerDomainAcrossKinds(t *testing.T) {
+	for _, live := range []PurchaseState{PurchaseAwaitingPayment, PurchaseTransferSubmitting, PurchaseTransferPending, PurchaseTransferRefunding} {
+		t.Run(string(live), func(t *testing.T) {
+			s := openTestStore(t)
+			transfer := testTransferPurchase("dp_0000000000000001", "shop.example", live)
+			if err := s.CreateDomainPurchase(transfer); err != nil {
+				t.Fatal(err)
+			}
+			buy := DomainPurchase{ID: "dp_0000000000000002", AccountID: 2, Domain: "shop.example", State: PurchaseAwaitingPayment}
+			if err := s.CreateDomainPurchase(buy); !errors.Is(err, ErrDomainPurchaseLive) {
+				t.Fatalf("buy over a live transfer: %v", err)
+			}
+			if err := s.AdvanceDomainPurchase(transfer.ID, live, PurchaseFailed, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.CreateDomainPurchase(buy); err != nil {
+				t.Fatalf("buy after the transfer ended: %v", err)
+			}
+			again := testTransferPurchase("dp_0000000000000003", "shop.example", live)
+			if err := s.CreateDomainPurchase(again); !errors.Is(err, ErrDomainPurchaseLive) {
+				t.Fatalf("transfer over a live buy: %v", err)
+			}
+		})
+	}
+}
+
+func TestDomainObligationsCountsPendingTransfer(t *testing.T) {
+	ctx := t.Context()
+	s := openTestStore(t)
+	const acct = 7 // not the ops account, which is never deletable
+	for i, st := range []PurchaseState{PurchaseTransferSubmitting, PurchaseTransferPending, PurchaseTransferRefunding, PurchaseFailed, PurchaseDone} {
+		p := testTransferPurchase(fmt.Sprintf("dp_%016x", i+1), fmt.Sprintf("t%d.example", i), st)
+		p.AccountID = acct
+		if err := s.CreateDomainPurchase(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.DomainObligations(ctx, acct)
+	if want := []string{"t0.example", "t1.example", "t2.example"}; err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("obligations = %v, %v; want %v", got, err, want)
+	}
+	if err := s.DeleteAccount(acct, time.Now()); !errors.Is(err, errAccountHoldsDomains) {
+		t.Fatalf("deleting an account with a live transfer: %v", err)
+	}
+}
+
+func TestPurchaseDetailsRedactAuthCode(t *testing.T) {
+	const secret = "Zq7-auth-code-secret"
+	p := testTransferPurchase("dp_0000000000000001", "moving.example", PurchaseAwaitingPayment)
+	p.AuthCode = secret
+	p.Nameservers = []string{"ns1.example.net"}
+	d := p.purchaseDetails
+	outputs := map[string]string{}
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%d", "%x"} {
+		outputs[verb+" details"] = fmt.Sprintf(verb, d)
+		outputs[verb+" *details"] = fmt.Sprintf(verb, &d)
+		outputs[verb+" purchase"] = fmt.Sprintf(verb, p)
+		outputs[verb+" *purchase"] = fmt.Sprintf(verb, &p)
+		outputs[verb+" []purchase"] = fmt.Sprintf(verb, []DomainPurchase{p})
+	}
+	outputs["String details"], outputs["GoString details"] = d.String(), d.GoString()
+	outputs["String purchase"], outputs["GoString purchase"] = p.String(), p.GoString()
+	hexSecret := fmt.Sprintf("%x", secret)
+	for name, out := range outputs {
+		if regexp.MustCompile(regexp.QuoteMeta(secret)).MatchString(out) || regexp.MustCompile(hexSecret).MatchString(out) {
+			t.Errorf("%s leaks the auth code: %s", name, out)
+		}
+	}
+	// Redaction keeps everything else readable.
+	plus := fmt.Sprintf("%+v", p)
+	for _, f := range reflect.VisibleFields(reflect.TypeOf(p)) {
+		if f.Anonymous || !f.IsExported() {
+			continue
+		}
+		if !regexp.MustCompile(`\b` + f.Name + `:`).MatchString(plus) {
+			t.Errorf("%%+v of a purchase lost field %s: %s", f.Name, plus)
+		}
+	}
+	for _, want := range []string{"moving.example", "ns1.example.net", "AuthCode:[redacted]"} {
+		if !regexp.MustCompile(regexp.QuoteMeta(want)).MatchString(plus) {
+			t.Errorf("%%+v of a purchase lost %q: %s", want, plus)
+		}
+	}
+	if p.AuthCode != secret {
+		t.Fatal("formatting changed the purchase")
+	}
+	var none DomainPurchase
+	if out := fmt.Sprintf("%+v", none); regexp.MustCompile(`redacted`).MatchString(out) {
+		t.Errorf("an empty auth code reads as redacted: %s", out)
+	}
+}
+
+func TestRegistrationsExpiringBeforeAndMarkAlerted(t *testing.T) {
+	ctx := t.Context()
+	s := openTestStore(t)
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	for _, r := range []DomainRegistration{
+		{Domain: "later.example", AccountID: 1, Expires: t0.Add(48 * time.Hour)},
+		{Domain: "soon.example", AccountID: 1, Expires: t0.Add(-time.Hour)},
+		{Domain: "sooner.example", AccountID: 2, Expires: t0.Add(-48 * time.Hour), ZoneID: ""}, // a transfer: no zone
+		{Domain: "unknown.example", AccountID: 1},                                              // no expiry recorded
+		{Domain: "edge.example", AccountID: 1, Expires: t0},
+	} {
+		if err := s.AddDomainRegistration(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	domains := func() []string {
+		t.Helper()
+		regs, err := s.RegistrationsExpiringBefore(ctx, t0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, r := range regs {
+			if !r.ExpiryAlertedAt.IsZero() {
+				t.Fatalf("an alerted registration listed: %+v", r)
+			}
+			out = append(out, r.Domain)
+		}
+		return out
+	}
+	if got, want := domains(), []string{"sooner.example", "soon.example"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("expiring = %v, want %v", got, want)
+	}
+	at := t0.Add(-30 * time.Minute)
+	if err := s.MarkExpiryAlerted(ctx, "soon.example", at); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := domains(), []string{"sooner.example"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("after alert = %v, want %v", got, want)
+	}
+	if r, err := s.DomainRegistrationFor(ctx, 1, "soon.example"); err != nil || r == nil || !r.ExpiryAlertedAt.Equal(at) {
+		t.Fatalf("alerted registration: %+v %v", r, err)
+	}
+	if err := s.MarkExpiryAlerted(ctx, "missing.example", at); err != nil {
+		t.Fatalf("marking a missing registration: %v", err)
+	}
+}
+
+func TestMigrateAddsKindAndExpiryAlertedIdempotent(t *testing.T) {
+	ctx := t.Context()
+	s := openTestStore(t)
+	// Roll the schema back to before transfers.
+	for _, stmt := range []string{
+		`ALTER TABLE domain_purchases DROP COLUMN kind`,
+		`ALTER TABLE domain_registrations DROP COLUMN expiry_alerted_at`,
+		`INSERT INTO domain_purchases (id, account_id, domain, app, currency, amount, state, created_at, updated_at)
+		 VALUES ('dp_0000000000000001', 1, 'old.example', '', 'eur', 1500, 'registering', 1, 1)`,
+		`INSERT INTO domain_registrations (domain, account_id, registrar_id, zone_id, expires_at, created_at)
+		 VALUES ('old.example', 1, 'r-1', 'zone-1', 1000, 1)`,
+	} {
+		if _, err := s.db.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if err := s.migrateDomains(); err != nil {
+			t.Fatalf("migrate %d: %v", i, err)
+		}
+	}
+	if p, err := s.DomainPurchase("dp_0000000000000001"); err != nil || p == nil || p.Kind != PurchaseKindBuy {
+		t.Fatalf("old purchase: %+v %v", p, err)
+	}
+	if regs, err := s.RegistrationsExpiringBefore(ctx, time.Unix(2000, 0)); err != nil || len(regs) != 1 || regs[0].Domain != "old.example" {
+		t.Fatalf("old registration: %+v %v", regs, err)
+	}
+	if pending, err := s.PendingTransfers(ctx); err != nil || len(pending) != 0 {
+		t.Fatalf("an old buy reads as a transfer: %+v %v", pending, err)
+	}
+}
+
+func TestLivePurchasesSkipUnreadableRowAndListRest(t *testing.T) {
+	ctx := t.Context()
+	s := openTestStore(t)
+	logs := captureLog(t)
+	t0 := time.Date(2026, 11, 21, 9, 0, 0, 0, time.UTC)
+	good := []DomainPurchase{
+		{ID: "dp_0000000000000001", AccountID: 1, Domain: "bought.example", State: PurchaseAwaitingPayment},
+		testTransferPurchase("dp_0000000000000002", "badoutcome.example", PurchaseTransferSubmitting),
+		testTransferPurchase("dp_0000000000000003", "badjson.example", PurchaseTransferPending),
+		testTransferPurchase("dp_0000000000000004", "moving.example", PurchaseTransferPending),
+	}
+	for i, p := range good {
+		p.CreatedAt = t0.Add(time.Duration(i) * time.Minute)
+		p.Facts.Registrar = rUnknown
+		if err := s.CreateDomainPurchase(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, stmt := range []string{
+		`UPDATE domain_purchases SET details = json_set(details, '$.Facts.Registrar', 'renamed') WHERE id = 'dp_0000000000000002'`,
+		`UPDATE domain_purchases SET details = '{not json' WHERE id = 'dp_0000000000000003'`,
+	} {
+		if _, err := s.db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids := func(ps []DomainPurchase) []string {
+		var out []string
+		for _, p := range ps {
+			out = append(out, p.ID)
+		}
+		return out
+	}
+	live, err := s.LiveDomainPurchases()
+	if want := []string{"dp_0000000000000001", "dp_0000000000000004"}; err != nil || !reflect.DeepEqual(ids(live), want) {
+		t.Fatalf("live = %v, %v; want %v", ids(live), err, want)
+	}
+	pending, err := s.PendingTransfers(ctx)
+	if want := []string{"dp_0000000000000004"}; err != nil || !reflect.DeepEqual(ids(pending), want) {
+		t.Fatalf("pending = %v, %v; want %v", ids(pending), err, want)
+	}
+	if pending[0].Facts.Registrar != rUnknown {
+		t.Fatalf("readable transfer: %+v", pending[0])
+	}
+	for _, id := range []string{"dp_0000000000000002", "dp_0000000000000003"} {
+		if !regexp.MustCompile(`purchase ` + id + ` has unreadable details, skipped`).MatchString(logs.String()) {
+			t.Errorf("skip of %s not logged: %q", id, logs.String())
+		}
+		// Never a zero outcome: a single read of the bad row still fails.
+		if p, err := s.DomainPurchase(id); !errors.Is(err, errPurchaseUnreadable) || p != nil {
+			t.Errorf("%s single read: %+v, %v", id, p, err)
+		}
+	}
+	// A skipped row is still live: it still holds its domain.
+	again := DomainPurchase{ID: "dp_0000000000000005", AccountID: 2, Domain: "badoutcome.example"}
+	if err := s.CreateDomainPurchase(again); !errors.Is(err, ErrDomainPurchaseLive) {
+		t.Fatalf("buy over an unreadable live transfer: %v", err)
 	}
 }

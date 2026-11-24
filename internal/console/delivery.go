@@ -16,6 +16,10 @@ const (
 	deliveredEmail   deliveryChannel = "email"
 )
 
+// errNoEmailSender is deliver's answer when the console has no mailer: no
+// retry will reach the address until one is configured.
+var errNoEmailSender = errors.New("console: no email sender is configured")
+
 // domainOf is the lowercased part of addr after its last "@", "" if none.
 func domainOf(addr string) string {
 	i := strings.LastIndex(addr, "@")
@@ -39,6 +43,10 @@ func domainOf(addr string) string {
 // keymailShare bounds Keymail's part of ctx so the mailer keeps the rest.
 // On error the channel is "".
 func (s *Server) deliver(ctx context.Context, to, subject, body string, keymailShare time.Duration) (deliveryChannel, error) {
+	// lookupErr is an unreachable Keymail lookup that fell through to the
+	// mailer: with no mailer it is the answer, so an outage never reads as
+	// errNoEmailSender, which callers may take as permanent.
+	var lookupErr error
 	if s.sendFederated != nil {
 		kctx, cancel := context.WithTimeout(ctx, keymailShare)
 		_, err := s.sendFederated(kctx, to, subject, body)
@@ -60,6 +68,7 @@ func (s *Server) deliver(ctx context.Context, to, subject, body string, keymailS
 				return "", err
 			}
 			log.Printf("console: delivery to %s: keymail lookup unreachable, trying email: %v", to, err)
+			lookupErr = err
 		default:
 			// ErrFederationPriceTooHigh, or a failure after the lookup
 			// said the mailbox exists.
@@ -68,7 +77,10 @@ func (s *Server) deliver(ctx context.Context, to, subject, body string, keymailS
 		}
 	}
 	if s.consoleMail == nil {
-		return "", errors.New("console: no email sender is configured")
+		if lookupErr != nil {
+			return "", lookupErr
+		}
+		return "", errNoEmailSender
 	}
 	if err := s.consoleMail.Send(ctx, to, subject, body); err != nil {
 		log.Printf("console: delivery to %s by email: %v", to, err)

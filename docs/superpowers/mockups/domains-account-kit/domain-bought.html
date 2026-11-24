@@ -1291,6 +1291,65 @@
   <dt>Country</dt><dd>Ireland</dd>
 </dl>
 
+<p class="small mock-state">Mockup: a domain moved here by a transfer (example.org). Its DNS is hosted elsewhere, so there is no Point at an app; addresses attach through Add a domain you own.</p>
+<div class="pagehead">
+  <p class="eyebrow">Domains · shop</p>
+  <h1>example.org</h1>
+</div>
+<p class="chips"><span class="chip chip-canary">Bought here</span><span class="chip chip-env">DNS hosted elsewhere</span></p>
+
+<section class="tiles stat-tiles" aria-label="example.org at a glance">
+  <div class="tile">
+    <h2>Expires</h2>
+    <p class="tile-value"><time datetime="2027-12-02">2 Dec 2027</time></p>
+    <p class="tile-detail">in 53 weeks</p>
+  </div>
+  <div class="tile">
+    <h2>Next year&rsquo;s price</h2>
+    <p class="tile-value">£12</p>
+  </div>
+</section>
+
+<h2>Addresses</h2>
+<div class="tablewrap">
+  <ul class="envvars addr-rows">
+    <li><details class="envvar"><summary><code class="envvar-name">docs.example.org</code><span class="envvar-value"><a href="/a/shop/apps/docs">docs</a> <span class="chip chip-stale">Waiting for DNS</span></span><span class="envvar-edit"><span class="envvar-when-closed">Detach</span><span class="envvar-when-open">Close</span></span></summary>
+      <form class="envvar-panel settings-row" method="post" action="/a/shop/apps/docs/domains/detach">
+        <input type="hidden" name="csrf" value="mockup">
+        <input type="hidden" name="host" value="docs.example.org">
+        <label class="visually-hidden" for="detach-t-docs.example.org">Type docs.example.org to confirm detaching it</label>
+        <input type="text" id="detach-t-docs.example.org" name="confirm" placeholder="type docs.example.org to confirm" autocomplete="off" required>
+        <button type="submit" class="btn-sm btn-danger">Detach</button>
+      </form>
+    </details></li>
+    <li><details class="envvar"><summary><code class="envvar-name">www.example.org</code><span class="envvar-value"><a href="/a/shop/apps/blog">blog</a> <span class="chip chip-health-ok">Live</span></span><span class="envvar-edit"><span class="envvar-when-closed">Detach</span><span class="envvar-when-open">Close</span></span></summary>
+      <form class="envvar-panel settings-row" method="post" action="/a/shop/apps/blog/domains/detach">
+        <input type="hidden" name="csrf" value="mockup">
+        <input type="hidden" name="host" value="www.example.org">
+        <label class="visually-hidden" for="detach-t-www.example.org">Type www.example.org to confirm detaching it</label>
+        <input type="text" id="detach-t-www.example.org" name="confirm" placeholder="type www.example.org to confirm" autocomplete="off" required>
+        <button type="submit" class="btn-sm btn-danger">Detach</button>
+      </form>
+    </details></li>
+  </ul>
+</div>
+
+<h2>Registered to</h2>
+<dl class="instance-facts">
+  <dt>Name</dt><dd>Alex Smith</dd>
+  <dt>Email</dt><dd>you@example.com</dd>
+  <dt>Country</dt><dd>United Kingdom</dd>
+</dl>
+
+<h2>DNS records to set</h2>
+<p class="small">example.org&rsquo;s DNS is hosted elsewhere, not here. Add these records there. Checks run every few minutes.</p>
+<div class="tablewrap">
+<table>
+  <tr><th>Name</th><th>Type</th><th>Value</th></tr>
+  <tr><td><code>docs.example.org</code></td><td>A</td><td><code>203.0.113.10</code></td></tr>
+</table>
+</div>
+
 </main>
 <script>
 

@@ -212,3 +212,38 @@ var purchaseReadyCopy = struct {
 }{
 	OpenDomain: "Open {domain}",
 }
+
+// Copy for transfers in (spec §12.3), approved by delegation (Luna), 2026-11-22:
+// docs/superpowers/specs/LUNA-COPY-RESULT-TRANSFERS-1.md. No
+// registrar or DNS host is named; nothing says the domain renews.
+
+// domainDNSElsewhereCopy is a bought domain with no zone here (moved in by
+// a transfer, its DNS hosted elsewhere): its chip, its DNS line, the note
+// over its records to set (at its DNS host, not where it is registered),
+// the owner's way to attach an address, and Point's refusal (lower case,
+// as the point door's other refusals). {domain} is filled by the page.
+var domainDNSElsewhereCopy = struct {
+	Chip, Line, RecordsNote, AddAddress, PointRefused string
+}{
+	Chip:         "DNS hosted elsewhere",
+	Line:         "{domain}’s DNS is hosted elsewhere, not here.",
+	RecordsNote:  "{domain}’s DNS is hosted elsewhere, not here. Add these records at its DNS host. Checks run every few minutes.",
+	AddAddress:   "Add an address",
+	PointRefused: "this domain’s DNS is hosted elsewhere, so it can’t be pointed at an app here. attach its addresses to the app instead",
+}
+
+// domainMoveCopy is Move to Carloku on a domain registered elsewhere (its
+// page's Registration section and its card's link), and a domain whose
+// transfer is under way (its chip and the link to its card).
+var domainMoveCopy = struct {
+	Title, Move, Note, Moving, SeeMove string
+}{
+	Title:   "Registration",
+	Move:    "Move to Carloku",
+	Note:    "Move the registration here. Its DNS and email don’t change.",
+	Moving:  "Moving here",
+	SeeMove: "See the move",
+}
+
+// A live transfer's one-line status on its domain's card and page is its
+// purchase card's (transferStatusLine), from transferCardCopy.

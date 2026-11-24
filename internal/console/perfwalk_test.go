@@ -7,6 +7,7 @@ import (
 	"html"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -22,12 +23,14 @@ import (
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
+	"golang.org/x/net/dns/dnsmessage"
 
 	"github.com/carlosframework/platform/internal/analytics"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/apperr"
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/certwarm"
+	"github.com/carlosframework/platform/internal/domainreg"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/metrics"
@@ -35,9 +38,13 @@ import (
 	"github.com/carlosframework/platform/internal/perf"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/ratelimit"
+	"github.com/carlosframework/platform/internal/registrar"
+	"github.com/carlosframework/platform/internal/registrar/registrartest"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
+	"github.com/carlosframework/platform/internal/zonehost"
+	"github.com/carlosframework/platform/internal/zonehost/zonehosttest"
 )
 
 // The CI walk (spec Part 2, §2.5 step 2): every HTML screen in the route
@@ -53,6 +60,10 @@ type perfTarget struct {
 	Expect    int
 	Anonymous bool
 	CLI       bool
+	// Arrange, when set, runs before the target's views and returns what
+	// puts the console back after them: configuration only this screen
+	// needs, which would change what the others show.
+	Arrange func(t *testing.T, fx *consoleFixture) (undo func())
 }
 
 // perfScreenTarget is one walked request: its screen, the target and the
@@ -538,6 +549,10 @@ func perfTargets(fx *consoleFixture) map[string][]perfTarget {
 		m["GET /a/{sqid}/apps/{app}/domains/"+p] = []perfTarget{{
 			Path: app + "/domains/" + strings.ReplaceAll(p, "{id}", "dp_0000000000000001"), Expect: want}}
 	}
+	// The transfer form is drawn only with buying on, so its views turn it
+	// on for themselves (perfArrangeTransfer).
+	m["GET /a/{sqid}/domains/transfer/{domain}"] = []perfTarget{{
+		Path: fx.path("/domains/transfer/example.org"), Expect: http.StatusOK, Arrange: perfArrangeTransfer}}
 	for _, tab := range []string{"account-review", "activity", "analytics", "availability", "errors",
 		"instances", "logs", "logs/data", "protection", "protection/data", "settings"} {
 		m["GET /a/{sqid}/apps/{app}/"+tab] = ok(app + "/" + tab)
@@ -579,6 +594,67 @@ func perfTargets(fx *consoleFixture) map[string][]perfTarget {
 		Path: "/api/cli/apps/" + fx.sqid + "/" + perfFlagshipApp + "/instances", Expect: http.StatusOK, CLI: true}}
 	m["GET /api/cli/system/status"] = []perfTarget{{Path: "/api/cli/system/status", Expect: http.StatusOK, CLI: true}}
 	return m
+}
+
+// perfArrangeTransfer turns domain buying on for the transfer form's views
+// only: the walk otherwise leaves it off, so the buy pages answer their
+// gate's 404. A registrar fake whose transfer check passes for
+// example.org, a catalog that moves .org, the account's saved contact, and
+// public DNS faked: LookupNS, and the DS lookup answered by a DNS server on
+// 127.0.0.1. No public network. The returned func puts it all back.
+func perfArrangeTransfer(t *testing.T, fx *consoleFixture) func() {
+	t.Helper()
+	srv := fx.srv
+	acct, err := fx.st.AccountBySqid(fx.sqid)
+	if err != nil || acct == nil {
+		t.Fatalf("perf: account %s: %+v %v", fx.sqid, acct, err)
+	}
+	cfg := srv.cfg
+	was := struct {
+		reg      registrar.Registrar
+		zone     zonehost.Host
+		catalog  *domainreg.Catalog
+		ns       func(context.Context, string) ([]*net.NS, error)
+		ds       func(context.Context, string) (bool, error)
+		resolver string
+		billing  *billingRuntime
+	}{cfg.Registrar, cfg.ZoneHost, cfg.DomainCatalog, cfg.LookupNS, cfg.LookupDS, cfg.DNSServer, srv.billing}
+
+	reg := registrartest.New()
+	reg.TransferChecks["example.org"] = registrar.TransferCheck{Transferable: true, Cost: registrar.Money{Currency: "usd", Minor: 800}}
+	usd := func(n int64) map[string]int64 { return map[string]int64{"usd": n} }
+	srv.cfg.Registrar = reg
+	srv.cfg.ZoneHost = zonehosttest.New("ns1.carloku.test", "ns2.carloku.test", "ns3.carloku.test", "ns4.carloku.test")
+	srv.cfg.DomainCatalog = &domainreg.Catalog{Version: "perf", DailyCap: 3, TLDs: map[string]domainreg.TLD{"org": {
+		Register: usd(1500), Renew: usd(1300), Transfer: usd(1200), Transferable: true, MaxCost: registrar.Money{Currency: "usd", Minor: 1000}}}}
+	srv.cfg.LookupNS = func(context.Context, string) ([]*net.NS, error) {
+		return []*net.NS{{Host: "ns1.example-dns.test."}, {Host: "ns2.example-dns.test."}}, nil
+	}
+	srv.cfg.LookupDS = nil
+	srv.cfg.DNSServer = newDSResponder(t, func(q dnsmessage.Message) []byte { return dsReply(q, dnsmessage.RCodeSuccess, false, nil) }, nil).addr
+	billingCfg, _ := testBillingConfig(t, examplePlanCatalog(t))
+	srv.billing = newBillingRuntime(billingCfg)
+	srv.billing.ready.Store(true)
+	sc, err := fx.st.AddSavedContact(context.Background(), acct.ID, purchaseContact(), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The form serves only a domain on the account's Domains page:
+	// www.example.org attached to kass, registered elsewhere.
+	adClaim(t, fx, acct, "kass", "www.example.org")
+	if !srv.domainBuyReady() {
+		t.Fatal("perf: buying is still off for the transfer form")
+	}
+	return func() {
+		srv.cfg.Registrar, srv.cfg.ZoneHost, srv.cfg.DomainCatalog = was.reg, was.zone, was.catalog
+		srv.cfg.LookupNS, srv.cfg.LookupDS, srv.cfg.DNSServer, srv.billing = was.ns, was.ds, was.resolver, was.billing
+		if err := fx.st.RemoveSavedContact(context.Background(), acct.ID, sc.ID); err != nil {
+			t.Error(err)
+		}
+		if err := fx.rel.Delete(context.Background(), domains.ClaimKey("www.example.org")); err != nil {
+			t.Error(err)
+		}
+	}
 }
 
 // perfOperatorTargets is the operator pages' views that a query selects,
@@ -910,8 +986,22 @@ func TestConsoleScreensMeetTheBudget(t *testing.T) {
 	verdicts := map[string][]string{}
 	var verdictOrder []string
 	var table []string
+	// undo puts back what the last target's Arrange changed, before the
+	// next target and after the last.
+	var undo func()
+	putBack := func() {
+		if undo != nil {
+			undo()
+			undo = nil
+		}
+	}
+	defer putBack()
 	for _, w := range perfWalkTargets(fx) {
+		putBack()
 		tg := w.Target
+		if tg.Arrange != nil {
+			undo = tg.Arrange(t, fx)
+		}
 		label := w.Screen + " " + tg.Path
 		if tg.Anonymous {
 			label += " (signed out)"
@@ -1033,6 +1123,7 @@ func TestConsoleScreensMeetTheBudget(t *testing.T) {
 				label, maxCalls, maxS3, maxHost, allow)
 		}
 	}
+	putBack()
 	for _, screen := range verdictOrder {
 		calls := verdicts[screen+"\x00calls"]
 		callNote := "no remote calls on a repeat view"

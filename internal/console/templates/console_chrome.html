@@ -66,7 +66,7 @@
      should wrap inside the box rather than force the horizontal scrollbar
      every other <pre> on this page gets for a shell command. */
   .changelog { white-space: pre-wrap; }
-  select, input[type=text], input[type=search], input[type=email], input[type=number] {
+  select, input[type=text], input[type=search], input[type=email], input[type=number], input[type=password], input[type=tel] {
     font: inherit; font-family: var(--sans); font-size: 0.9rem; color: var(--ink); background: var(--field);
     border: 1px solid var(--rst-line-strong); border-radius: var(--rst-radius-sm); padding: 0.3rem 0.5rem;
     box-shadow: var(--shadow-inset);
@@ -294,6 +294,9 @@
   .fields p { margin: 0; }
   .fields label { display: block; font-size: 0.9rem; font-weight: 600; margin: 0 0 0.25rem; }
   .fields :is(input, select) { width: 100%; box-sizing: border-box; }
+  /* One labelled field in the .fields style (the transfer code), not
+     stretched across a desktop. */
+  .fields.transfer-code { grid-template-columns: minmax(0, 24rem); }
   /* Address rows wrap on a phone, so the app and its state chip are never
      cut off. */
   .addr-rows .envvar > summary, .addr-rows .envvar-row { flex-wrap: wrap; row-gap: 0.3rem; }

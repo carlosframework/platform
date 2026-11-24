@@ -75,6 +75,8 @@ func (s *Server) handleBillingWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, p := range purchases {
 			if p.CheckoutSession == ev.Object {
+				// Either kind: the nudge only wakes the purchase pass, which
+				// sends a transfer to its own steps (advancePurchaseStep).
 				s.nudgePurchase(p.ID)
 				w.WriteHeader(http.StatusNoContent)
 				return

@@ -2222,7 +2222,7 @@ file-lines	.	apimode.go	-	4184
 file-lines	.	apimode_test.go	-	3530	# raised: fdc912b (batch 2, #1123) landed before the ratchet; tests for the system update refusals
 file-lines	internal/activator	activator.go	-	3783	# raised: #1290 step 2c, the call to protectBeforeStart (its body and interface live in replicatebeforestart.go)
 file-lines	internal/activator	activator_test.go	-	5471
-file-lines	internal/console	server.go	-	4219	# raised: platform accounts pre-flight C1, the one line embedding platformSeams in Server
+file-lines	internal/console	server.go	-	4223	# raised: domain transfers Task 6, Config.LookupNS, LookupDS and DNSServer (the brief puts them on Config) and the transfer engine clock seam on Server
 file-lines	internal/host	agent.go	-	3214
 file-lines	internal/provision	reconcile_test.go	-	3094
 file-lines	internal/registry	registry_test.go	-	3261

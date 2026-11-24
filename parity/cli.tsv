@@ -77,6 +77,7 @@ domains list	customer	-	-	-	-	-
 domains paths	customer	-	-	-	-	-
 domains placements	customer	-	-	-	-	-
 domains point	customer	-	-	-	-	-
+domains transfer	customer	-	-	-	-	-
 domains verify	customer	-	-	-	-	-
 economics backhaul	operator	-	-	-	-	-
 economics bill	operator	-	-	-	-	-

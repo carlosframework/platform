@@ -1194,6 +1194,13 @@
 .addr-rows .envvar > summary { flex-wrap: wrap; row-gap: 0.3rem; }
 /* Mockup-only; part of .addr-rows in console_chrome.html: the app and chip keep their full width. */
 .addr-rows .envvar-value { flex: 1 0 auto; }
+/* Mockup annotation only, not for the console: labels each state when one file shows several. */
+.mock-state { margin: 2.5rem 0 1rem; padding-top: 1rem; border-top: 1px dashed var(--rule); }
+/* Mockup-only; already .domain-head in console_chrome.html (Plan 2a): a domain card's header row. */
+.domain-head { flex-wrap: wrap; row-gap: 0.2rem; background-color: var(--panel-cool); border-bottom: 1px solid var(--rule); }
+.domain-head .envvar-name { font-weight: 600; }
+.domain-head .envvar-value { flex: 1 1 14rem; white-space: normal; }
+.domain-head .chip { margin: 0; }
 </style>
 <div class="pagehead">
   <p class="eyebrow">Domains · shop</p>
@@ -1241,6 +1248,22 @@
   <tr><td><code>docs.example.org</code></td><td>A</td><td><code>203.0.113.10</code></td></tr>
 </table>
 </div>
+
+<!-- Mockup: owners only. Other members see the page without this section. -->
+<div class="sectionhead">
+  <h2>Registration</h2>
+  <a class="btn btn-sm btn-secondary" href="/a/shop/domains/example.org/transfer">Move to Carloku</a>
+</div>
+<p class="small">Move the registration here to keep it with your other domains. Its DNS and email don&rsquo;t change.</p>
+
+<p class="small mock-state">Mockup: the same domain&rsquo;s card on the Domains page, for an owner (new: the Move to Carloku link in its header)</p>
+<section class="tablewrap" aria-label="example.org">
+  <div class="envvar-row domain-head"><a class="envvar-name" href="/a/shop/domains/example.org">example.org</a><span class="chip chip-env">Registered elsewhere</span><span class="envvar-value small"><a href="/a/shop/domains/example.org/transfer">Move to Carloku</a></span></div>
+  <ul class="envvars outcomes">
+    <li><div class="envvar-row"><code class="envvar-name">docs.example.org</code><span class="envvar-value"><a href="/a/shop/apps/docs">docs</a> <span class="chip chip-stale">Waiting for DNS</span></span></div></li>
+    <li><div class="envvar-row"><code class="envvar-name">www.example.org</code><span class="envvar-value"><a href="/a/shop/apps/blog">blog</a> <span class="chip chip-health-ok">Live</span></span></div></li>
+  </ul>
+</section>
 
 </main>
 <script>

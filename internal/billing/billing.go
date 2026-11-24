@@ -190,8 +190,9 @@ func (r PaymentCheckoutRequest) GoString() string { return r.String() }
 
 // PaymentInfo describes a one-off Checkout session or a capture/cancel result.
 // Capture/cancel results contain only PaymentIntent, IntentStatus, AmountTotal
-// and Currency; session fields and Amount are zero because the response has no
-// Checkout session or pre-tax subtotal. A failed read returns a zero PaymentInfo.
+// and Currency; session fields, Amount and CaptureBefore are zero because the
+// response has no Checkout session, pre-tax subtotal or charge. A failed read
+// returns a zero PaymentInfo.
 type PaymentInfo struct {
 	SessionID, URL, PaymentIntent string
 	Status                        string // Checkout session status; empty on capture/cancel results.
@@ -203,6 +204,39 @@ type PaymentInfo struct {
 	// in a zero PaymentInfo.
 	AmountTotal int64
 	Currency    string
+	// CaptureBefore is when an uncaptured authorisation lapses, as the
+	// provider states it for the card (Stripe's capture_before on the
+	// PaymentIntent's latest charge), in UTC. It is zero when the provider
+	// does not say: no charge yet, a payment method that is not a card, or
+	// a capture/cancel result.
+	CaptureBefore time.Time
+}
+
+// The neutral statuses of a refund. Pending and RequiresAction are not yet
+// settled; Succeeded is money returned; Failed and Canceled return nothing
+// and leave the captured money with us.
+const (
+	RefundPending        = "pending"
+	RefundRequiresAction = "requires_action"
+	RefundSucceeded      = "succeeded"
+	RefundFailed         = "failed"
+	RefundCanceled       = "canceled"
+)
+
+// RefundInfo is one refund of a captured PaymentIntent, as a create answer
+// or a read.
+type RefundInfo struct {
+	ID            string
+	PaymentIntent string // the PaymentIntent refunded
+	Status        string // one of the Refund statuses
+	Amount        int64  // positive minor units
+	Currency      string
+	// Purchase and Attempt are the tags PrepareRefund set at create (the
+	// refund's metadata "purchase" and "attempt"). A refund made some other
+	// way carries none: Purchase "" and Attempt 0. Attempt is 0 too when its
+	// tag is not a positive whole number.
+	Purchase string
+	Attempt  int
 }
 
 // CheckoutState is a Checkout session's state.
@@ -233,6 +267,7 @@ const (
 	PreparedPaymentCheckout = "payment_checkout"
 	PreparedCapture         = "capture"
 	PreparedCancelPayment   = "cancel_payment"
+	PreparedRefund          = "refund"
 )
 
 // Prepared is a write exactly as the adapter will send it: opaque to the
@@ -258,6 +293,7 @@ type Result struct {
 	Subscription *Subscription
 	Checkout     *CheckoutInfo // a Checkout create or expiry
 	Payment      *PaymentInfo  // a one-off Checkout create, capture or cancellation
+	Refund       *RefundInfo   // a refund create
 	Customer     string        // a customer create
 	Replayed     bool          // the provider replayed a stored answer (fact 7)
 	ProviderTime time.Time     // the response's Date header; zero when it had none
@@ -340,6 +376,18 @@ type Provider interface {
 	PrepareCapture(paymentIntent, key string) (Prepared, error)
 	// PrepareCancelPayment encodes release of a PaymentIntent's authorisation under key.
 	PrepareCancelPayment(paymentIntent, key string) (Prepared, error)
+	// PrepareRefund encodes a full refund of a captured PaymentIntent under
+	// key, tagged with the purchase and the attempt (1 or more) so a read or
+	// list can tell which attempt made it.
+	PrepareRefund(paymentIntent, purchase string, attempt int, key string) (Prepared, error)
+	// Refund reads one refund, to reconcile one pending or whose create
+	// answer was lost. ErrNotFound when the provider has none.
+	Refund(ctx context.Context, refundID string) (RefundInfo, error)
+	// Refunds is every refund of a PaymentIntent, to find one whose create
+	// answer was lost past the idempotency key's retention. Exhaustive:
+	// ErrIncomplete past MaxListPages pages. ErrNotFound when the provider
+	// has no such PaymentIntent.
+	Refunds(ctx context.Context, paymentIntent string) ([]RefundInfo, error)
 	// Send makes exactly one request: p's bytes under p's key. A nil error
 	// is definite success. Otherwise the error is one of the outcome
 	// classes (ErrPaymentFailed, ErrRefused, ErrNotExecuted, ErrInFlight,

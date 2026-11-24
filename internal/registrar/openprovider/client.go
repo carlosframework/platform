@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"math/big"
 	"net/http"
 	"net/url"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -227,6 +230,7 @@ type domainRecord struct {
 	Domain      domainName   `json:"domain"`
 	Status      string       `json:"status"`
 	Expires     string       `json:"expiration_date"`
+	Created     string       `json:"creation_date"`
 	Nameservers []nameserver `json:"name_servers"`
 	Deleted     bool         `json:"is_deleted"`
 }
@@ -266,28 +270,72 @@ func (c *Client) Register(ctx context.Context, in registrar.Registration) (regis
 }
 
 func (c *Client) Lookup(ctx context.Context, domain string) (registrar.Registered, bool, error) {
+	record, found, err := c.listDomain(ctx, domain)
+	if err != nil || !found {
+		return registrar.Registered{}, false, err
+	}
+	result, err := record.registered()
+	return result, err == nil, err
+}
+
+// listDomain finds the domain in our account, in any status. found is false
+// when the account has no such domain or only a deleted one.
+func (c *Client) listDomain(ctx context.Context, domain string) (domainRecord, bool, error) {
+	records, total, err := c.listDomainRecords(ctx, domain)
+	if err != nil {
+		return domainRecord{}, false, err
+	}
+	if len(records) == 0 && total == 0 {
+		return domainRecord{}, false, nil
+	}
+	if len(records) != 1 {
+		return domainRecord{}, false, errors.New("openprovider: unexpected domain results")
+	}
+	if records[0].Deleted {
+		return domainRecord{}, false, nil
+	}
+	return records[0], true, nil
+}
+
+// listDomainRecords is the records one answer holds for domain, deleted
+// ones included, and the total the answer claims. A record for another
+// name is an error.
+func (c *Client) listDomainRecords(ctx context.Context, domain string) ([]domainRecord, int, error) {
 	var response struct {
 		Results *[]domainRecord `json:"results"`
 		Total   int             `json:"total"`
 	}
 	if err := c.call(ctx, http.MethodGet, "/domains?full_name="+url.QueryEscape(domain), nil, &response); err != nil {
-		return registrar.Registered{}, false, err
+		return nil, 0, err
 	}
 	if response.Results == nil {
-		return registrar.Registered{}, false, errors.New("openprovider: missing domain results")
+		return nil, 0, errors.New("openprovider: missing domain results")
 	}
 	records := *response.Results
-	if len(records) == 0 && response.Total == 0 {
-		return registrar.Registered{}, false, nil
+	for _, r := range records {
+		if r.Domain.Name+"."+r.Domain.Extension != domain {
+			return nil, 0, errors.New("openprovider: unexpected domain results")
+		}
 	}
-	if len(records) != 1 || records[0].Domain.Name+"."+records[0].Domain.Extension != domain {
-		return registrar.Registered{}, false, errors.New("openprovider: unexpected domain results")
+	return records, response.Total, nil
+}
+
+// created is the record's creation_date, read as UTC (the reference gives
+// no zone); zero when absent or unreadable.
+func (r domainRecord) created() time.Time {
+	for _, layout := range []string{time.RFC3339, "2006-01-02 15:04:05"} {
+		if parsed, err := time.Parse(layout, r.Created); err == nil {
+			return parsed.UTC()
+		}
 	}
-	if records[0].Deleted {
-		return registrar.Registered{}, false, nil
+	return time.Time{}
+}
+
+func (r domainRecord) ref() string {
+	if r.ID <= 0 {
+		return ""
 	}
-	result, err := records[0].registered()
-	return result, err == nil, err
+	return strconv.FormatInt(r.ID, 10)
 }
 
 func (r domainRecord) registered() (registrar.Registered, error) {
@@ -354,10 +402,27 @@ type providerError struct {
 	kind         error
 	status, code int
 	message      string
+	// readable: the whole body was read and decoded, with a code, from a
+	// 2xx or 4xx answer. Only then does the code say anything definite.
+	readable bool
 }
 
 func (e *providerError) Error() string {
+	if e.message == "" {
+		return fmt.Sprintf("openprovider: HTTP %d code %d: %v", e.status, e.code, e.kind)
+	}
 	return fmt.Sprintf("openprovider: HTTP %d code %d: %s: %v", e.status, e.code, e.message, e.kind)
+}
+
+// trusted drops provider text from err. Transfer errors carry only our
+// classification and the provider's numeric codes: a description can echo
+// an auth code, and a status read has no code to scrub it with.
+func trusted(err error) error {
+	var answer *providerError
+	if errors.As(err, &answer) {
+		return &providerError{kind: answer.kind, status: answer.status, code: answer.code, readable: answer.readable}
+	}
+	return err
 }
 func (e *providerError) Unwrap() error { return e.kind }
 
@@ -426,11 +491,62 @@ func (c *Client) call(ctx context.Context, method, path string, input, output an
 	return errors.New("openprovider: authentication failed")
 }
 
+// sends reports whether a request can create something at the registrar.
+// Once one is sent, an answer that is not a documented refusal is
+// indeterminate.
+func sends(method, path string) bool {
+	return method == http.MethodPost && (path == "/domains" || path == "/domains/transfer")
+}
+
 func responseError(method, path, message string) error {
-	if method == http.MethodPost && path == "/domains" {
+	if sends(method, path) {
 		return fmt.Errorf("%w: openprovider: %s", registrar.ErrIndeterminate, message)
 	}
 	return fmt.Errorf("openprovider: %s", message)
+}
+
+// refusalKind classifies a provider error answer (HTTP 4xx, or a non-zero
+// code in a 2xx answer). readable: the body was read and decoded whole.
+func refusalKind(method, path string, status, code int, readable bool) error {
+	if method == http.MethodPost && path == "/domains/transfer" {
+		// After a transfer is sent, only a documented refusal in an answer
+		// read whole is definite. Unknown codes (199 "unknown error"
+		// included), 326/514 (which can describe our own transfer) and
+		// unreadable bodies stay indeterminate, whatever the HTTP status.
+		switch {
+		case readable && transferRefusals[code] != "":
+			return registrar.ErrRefused
+		case readable && (code == 309 || code == 19010):
+			return errors.Join(registrar.ErrRefused, registrar.ErrSetup)
+		}
+		return registrar.ErrIndeterminate
+	}
+	if code == 309 || code == 19010 {
+		return errors.Join(registrar.ErrRefused, registrar.ErrSetup)
+	}
+	kind := registrar.ErrRefused
+	if status < 400 && method == http.MethodPost && path == "/domains" && code != 19006 && code != 19007 {
+		// A provider error inside HTTP 200 is not a definite refusal unless
+		// its code documents that nothing was registered.
+		kind = registrar.ErrIndeterminate
+	}
+	if code == 311 {
+		kind = registrar.ErrUnavailable
+	}
+	return kind
+}
+
+// redact removes a secret from provider text in every case and in the
+// escaped forms a provider might echo it in.
+func redact(message, secret string) string {
+	if secret == "" {
+		return message
+	}
+	quoted, _ := json.Marshal(secret)
+	for _, form := range []string{secret, url.QueryEscape(secret), url.PathEscape(secret), html.EscapeString(secret), string(quoted[1 : len(quoted)-1])} {
+		message = regexp.MustCompile("(?i)"+regexp.QuoteMeta(form)).ReplaceAllLiteralString(message, "[redacted]")
+	}
+	return message
 }
 
 func (c *Client) send(ctx context.Context, method, path string, payload []byte, token string) (json.RawMessage, int, error) {
@@ -461,30 +577,285 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 	}
 	message := answer.Description
 	for _, secret := range []string{c.username, c.password, token} {
-		if secret != "" {
-			message = strings.ReplaceAll(message, secret, "[redacted]")
-		}
+		message = redact(message, secret)
 	}
 	if status >= 500 || status < 200 || (status >= 300 && status < 400) {
 		return nil, status, &providerError{kind: responseError(method, path, fmt.Sprintf("HTTP %d", status)), status: status, code: code, message: message}
 	}
 	if status >= 400 || (decodeErr == nil && answer.Code != nil && code != 0) {
-		kind := registrar.ErrRefused
-		if status < 400 && method == http.MethodPost && path == "/domains" && code != 19006 && code != 19007 {
-			// A provider error inside HTTP 200 is not a definite refusal unless
-			// its code documents that nothing was registered.
-			kind = registrar.ErrIndeterminate
-		}
-		if code == 311 {
-			kind = registrar.ErrUnavailable
-		}
-		if code == 309 || code == 19010 {
-			kind = errors.Join(registrar.ErrRefused, registrar.ErrSetup)
-		}
-		return nil, status, &providerError{kind: kind, status: status, code: code, message: message}
+		readable := readErr == nil && len(raw) <= 1<<20 && decodeErr == nil && answer.Code != nil
+		return nil, status, &providerError{kind: refusalKind(method, path, status, code, readable), status: status, code: code, message: message, readable: readable}
 	}
 	if readErr != nil || len(raw) > 1<<20 || decodeErr != nil || answer.Code == nil || len(answer.Data) == 0 || string(answer.Data) == "null" {
 		return nil, status, responseError(method, path, "invalid response")
 	}
 	return answer.Data, status, nil
+}
+
+// transferRefusals are the documented codes (API error catalogue) that
+// refuse a transfer request with nothing pending, and their neutral reasons.
+// Setup codes 309 and 19010 also refuse, with reason "rejected".
+var transferRefusals = map[int]string{
+	317: "auth_code", 318: "auth_code", 352: "auth_code", 358: "auth_code",
+	328: "locked", 369: "locked",
+	19004: "recent",
+	313:   "not_registered",
+	322:   "unsupported", 547: "unsupported",
+	327: "expired", 542: "expired",
+	315: "rejected", 316: "rejected", 19006: "rejected", 19007: "rejected",
+}
+
+// CheckTransfer is best effort. /v1 has no transfer check: the domain
+// check says whether the name is registered and returns its WHOIS text, and
+// the price list gives the transfer price. A lock the WHOIS text does not
+// show is found by the registrar after submit.
+func (c *Client) CheckTransfer(ctx context.Context, domain string) (registrar.TransferCheck, error) {
+	result := registrar.TransferCheck{Domain: domain}
+	d, err := splitDomain(domain)
+	if err != nil {
+		return result, err
+	}
+	request := struct {
+		Domains   []domainName `json:"domains"`
+		WithWhois bool         `json:"with_whois"`
+	}{[]domainName{d}, true}
+	var response struct {
+		Results []struct {
+			Domain  string `json:"domain"`
+			Status  string `json:"status"`
+			Premium bool   `json:"is_premium"`
+			Whois   string `json:"whois"`
+		} `json:"results"`
+	}
+	if err := c.call(ctx, http.MethodPost, "/domains/check", request, &response); err != nil {
+		return result, err
+	}
+	if len(response.Results) != 1 || response.Results[0].Domain != domain || response.Results[0].Status == "" {
+		return result, errors.New("openprovider: invalid availability response")
+	}
+	checked := response.Results[0]
+	result.Premium = checked.Premium
+	switch checked.Status {
+	case "free":
+		result.Reason = "not_registered"
+		return result, nil
+	case "reserved":
+		result.Reason = "unsupported"
+		return result, nil
+	}
+	var price struct {
+		Premium bool `json:"is_premium"`
+		Price   struct {
+			Reseller struct {
+				Currency string      `json:"currency"`
+				Price    json.Number `json:"price"`
+			} `json:"reseller"`
+		} `json:"price"`
+	}
+	query := url.Values{"domain.name": {d.Name}, "domain.extension": {d.Extension}, "operation": {"transfer"}}
+	if err := c.call(ctx, http.MethodGet, "/domains/prices?"+query.Encode(), nil, &price); err != nil {
+		var refusal *providerError
+		if errors.As(err, &refusal) && refusal.readable && refusal.code == 322 {
+			result.Reason = "unsupported"
+			return result, nil
+		}
+		return result, err
+	}
+	result.Premium = result.Premium || price.Premium
+	cost, err := money(price.Price.Reseller.Currency, price.Price.Reseller.Price)
+	if err != nil {
+		return result, err
+	}
+	result.Cost = cost
+	result.Reason = whoisTransferBlock(checked.Whois)
+	result.Transferable = result.Reason == ""
+	return result, nil
+}
+
+// whoisTransferBlock reads EPP statuses from WHOIS text, best effort: only
+// lines whose label names a status count, and text it cannot read blocks
+// nothing.
+func whoisTransferBlock(text string) string {
+	expired := false
+	for _, line := range strings.Split(text, "\n") {
+		label, value, ok := strings.Cut(line, ":")
+		if !ok || !strings.Contains(strings.ToLower(label), "status") {
+			continue
+		}
+		for _, word := range strings.Fields(strings.ToLower(value)) {
+			switch strings.Trim(word, ",;") {
+			case "clienttransferprohibited", "servertransferprohibited":
+				return "locked"
+			case "redemptionperiod", "pendingdelete", "pendingrestore":
+				expired = true
+			}
+		}
+	}
+	if expired {
+		return "expired"
+	}
+	return ""
+}
+
+// RequestTransfer sends the transfer once, keeping the domain's own
+// nameservers (registration only), with auto-renew off and WHOIS privacy
+// on. Openprovider has no idempotency key: in.Key is deliberately unused,
+// and after an indeterminate answer the caller settles by TransferStatus.
+func (c *Client) RequestTransfer(ctx context.Context, in registrar.TransferRequest) (registrar.TransferStatus, error) {
+	refused := registrar.TransferStatus{State: registrar.TransferFailed, Reason: "rejected"}
+	d, err := splitDomain(in.Domain)
+	if err != nil {
+		return refused, err
+	}
+	blank := func(s string) bool { return strings.TrimSpace(s) == "" }
+	if blank(in.AuthCode) || blank(in.OwnerHandle) || len(in.Nameservers) == 0 || slices.ContainsFunc(in.Nameservers, blank) {
+		return refused, fmt.Errorf("%w: incomplete transfer", registrar.ErrRefused)
+	}
+	request := struct {
+		Domain      domainName   `json:"domain"`
+		Period      int          `json:"period"`
+		AuthCode    string       `json:"auth_code"`
+		Autorenew   string       `json:"autorenew"`
+		Owner       string       `json:"owner_handle"`
+		Admin       string       `json:"admin_handle"`
+		Tech        string       `json:"tech_handle"`
+		Billing     string       `json:"billing_handle"`
+		Nameservers []nameserver `json:"name_servers"`
+		Private     bool         `json:"is_private_whois_enabled"`
+	}{Domain: d, Period: 1, AuthCode: in.AuthCode, Autorenew: "off", Owner: in.OwnerHandle, Admin: in.OwnerHandle, Tech: in.OwnerHandle, Billing: in.OwnerHandle, Private: true}
+	for _, name := range in.Nameservers {
+		request.Nameservers = append(request.Nameservers, nameserver{Name: name})
+	}
+	var response struct {
+		ID      int64  `json:"id"`
+		Status  string `json:"status"`
+		Expires string `json:"expiration_date"`
+	}
+	if err := c.call(ctx, http.MethodPost, "/domains/transfer", request, &response); err != nil {
+		err = trusted(err)
+		if !errors.Is(err, registrar.ErrRefused) || errors.Is(err, registrar.ErrIndeterminate) {
+			return registrar.TransferStatus{}, err
+		}
+		var refusal *providerError
+		if errors.As(err, &refusal) && transferRefusals[refusal.code] != "" {
+			refused.Reason = transferRefusals[refusal.code]
+		}
+		return refused, err
+	}
+	// The answer's id is the new transfer record's: later reads name it.
+	ref := domainRecord{ID: response.ID}.ref()
+	switch response.Status {
+	case "REQ":
+		return registrar.TransferStatus{State: registrar.TransferPending, Ref: ref}, nil
+	case "ACT":
+		// A realtime transfer. Without its ID and expiry it is accepted but
+		// not yet readable as a registration: the status read completes it.
+		record := domainRecord{ID: response.ID, Domain: d, Status: response.Status, Expires: response.Expires, Nameservers: request.Nameservers}
+		if registered, err := record.registered(); err == nil {
+			return registrar.TransferStatus{State: registrar.TransferCompleted, Registered: registered, Ref: ref}, nil
+		}
+		return registrar.TransferStatus{State: registrar.TransferPending, Ref: ref}, nil
+	}
+	return registrar.TransferStatus{}, fmt.Errorf("%w: openprovider: unrecognised transfer status", registrar.ErrIndeterminate)
+}
+
+// TransferStatus reads one of the domain's records in our account: the one
+// whose id is ref, or with no ref the newest by creation date (an earlier
+// failed transfer of the same domain keeps its own record). Documented
+// statuses: ACT (active), REQ (requested, awaiting approval), FAI (failed
+// transfer), DEL; the API's domain statistics add PEN (pending) and REJ
+// (rejected). Any answer it cannot read is indeterminate, never a refusal
+// or "none".
+func (c *Client) TransferStatus(ctx context.Context, domain, ref string) (registrar.TransferStatus, error) {
+	records, total, err := c.listDomainRecords(ctx, domain)
+	if err == nil && len(records) != total {
+		// A partial list may leave out the record asked for, or the newest.
+		err = errors.New("openprovider: domain results incomplete")
+	}
+	if err != nil {
+		var answer *providerError
+		if errors.As(err, &answer) && answer.readable && (answer.code == 320 || answer.code == 500) {
+			// 320 "not in your account", 500 "not registered with Openprovider",
+			// from an answer read whole (not a redirect or a 5xx).
+			return registrar.TransferStatus{State: registrar.TransferNone}, nil
+		}
+		// %s, not %w: no refusal kind of the read reaches the caller.
+		return registrar.TransferStatus{}, fmt.Errorf("%w: openprovider: transfer status unreadable: %s", registrar.ErrIndeterminate, trusted(err).Error())
+	}
+	var record *domainRecord
+	for i := range records {
+		r := &records[i]
+		switch {
+		case ref != "":
+			if r.ref() == ref {
+				record = r
+			}
+		case record == nil:
+			record = r
+		default:
+			newest, this := record.created(), r.created()
+			if newest.IsZero() || this.IsZero() {
+				return registrar.TransferStatus{}, fmt.Errorf("%w: openprovider: several records and no creation date", registrar.ErrIndeterminate)
+			}
+			if this.After(newest) {
+				record = r
+			}
+		}
+	}
+	if record == nil || record.Deleted {
+		return registrar.TransferStatus{State: registrar.TransferNone}, nil
+	}
+	return record.transferStatus()
+}
+
+// TransferRecords reads every live record of the name, each as
+// TransferStatus reads one. A partial list, or a record it cannot read, is
+// indeterminate: the caller decides which record is its own, so it needs
+// them all.
+func (c *Client) TransferRecords(ctx context.Context, domain string) ([]registrar.TransferStatus, error) {
+	records, total, err := c.listDomainRecords(ctx, domain)
+	if err == nil && len(records) != total {
+		err = errors.New("openprovider: domain results incomplete")
+	}
+	if err != nil {
+		var answer *providerError
+		if errors.As(err, &answer) && answer.readable && (answer.code == 320 || answer.code == 500) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("%w: openprovider: transfer records unreadable: %s", registrar.ErrIndeterminate, trusted(err).Error())
+	}
+	var out []registrar.TransferStatus
+	for _, r := range records {
+		if r.Deleted {
+			continue
+		}
+		st, err := r.transferStatus()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, st)
+	}
+	return out, nil
+}
+
+// transferStatus reads one record as a transfer's status.
+func (r domainRecord) transferStatus() (registrar.TransferStatus, error) {
+	st := registrar.TransferStatus{Ref: r.ref(), Created: r.created()}
+	switch r.Status {
+	case "REQ", "PEN":
+		st.State = registrar.TransferPending
+	case "FAI":
+		st.State = registrar.TransferFailed
+	case "REJ":
+		st.State, st.Reason = registrar.TransferFailed, "rejected"
+	case "ACT":
+		registered, err := r.registered()
+		if err != nil {
+			return registrar.TransferStatus{}, err
+		}
+		st.State, st.Registered = registrar.TransferCompleted, registered
+	default:
+		return registrar.TransferStatus{}, fmt.Errorf("%w: openprovider: unrecognised domain status", registrar.ErrIndeterminate)
+	}
+	return st, nil
 }

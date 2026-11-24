@@ -2,8 +2,11 @@ package registrar
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"strings"
 	"time"
 )
@@ -55,6 +58,93 @@ type Registrar interface {
 	Register(ctx context.Context, r Registration) (Registered, error)
 	Lookup(ctx context.Context, domain string) (Registered, bool, error) // false: not in our account
 	Balance(ctx context.Context) (Money, error)
+
+	// CheckTransfer is best effort: Transferable may be true for a domain
+	// the registrar later refuses (a lock or code it cannot see from here).
+	CheckTransfer(ctx context.Context, domain string) (TransferCheck, error)
+	// RequestTransfer sends the transfer once. ErrRefused is definite and
+	// nothing is pending: the status is TransferFailed with a Reason.
+	// ErrIndeterminate means it may have been sent; the reply never decides
+	// the outcome, the next TransferStatus does.
+	RequestTransfer(ctx context.Context, r TransferRequest) (TransferStatus, error)
+	// TransferStatus reads one transfer record of domain: the one named ref
+	// (TransferStatus.Ref from RequestTransfer's answer, or an earlier read)
+	// when ref is set, else the domain's newest record. A record that is
+	// not there, or a domain not in our account, is TransferNone; an answer
+	// the adapter cannot read is an error. A domain may have several
+	// records (an earlier failed transfer, then a retry): the caller decides
+	// which is its own by Ref and Created.
+	TransferStatus(ctx context.Context, domain, ref string) (TransferStatus, error)
+	// TransferRecords is every live transfer record of domain in our
+	// account, each read as TransferStatus reads one (with its Ref and
+	// Created), in no promised order. None is an empty list; an answer the
+	// adapter cannot read in full is an error.
+	TransferRecords(ctx context.Context, domain string) ([]TransferStatus, error)
+}
+
+type TransferCheck struct {
+	Domain       string
+	Transferable bool   // false: Reason says why (locked, too recent, ...)
+	Reason       string // provider-neutral code: "locked", "recent", "expired", "not_registered", "unsupported", ""
+	Cost         Money  // the registrar's transfer cost, one year
+	Premium      bool
+}
+
+// TransferRequest carries the auth code, a secret: every way it prints or
+// marshals leaves the code out. Read r.AuthCode directly where it is sent.
+type TransferRequest struct {
+	Domain, AuthCode, OwnerHandle, Key string // Key: idempotency, the purchase ID
+	Nameservers                        []string
+}
+
+func (r TransferRequest) String() string {
+	code := ""
+	if r.AuthCode != "" {
+		code = "[redacted]"
+	}
+	return fmt.Sprintf("registrar.TransferRequest{Domain:%q, AuthCode:%q, OwnerHandle:%q, Key:%q, Nameservers:%q}",
+		r.Domain, code, r.OwnerHandle, r.Key, r.Nameservers)
+}
+
+func (r TransferRequest) GoString() string { return r.String() }
+
+// Format covers every verb, including those (%d, %t, ...) for which fmt
+// would otherwise print the fields without String.
+func (r TransferRequest) Format(f fmt.State, verb rune) { _, _ = io.WriteString(f, r.String()) }
+
+func (r TransferRequest) LogValue() slog.Value { return slog.StringValue(r.String()) }
+
+func (r TransferRequest) MarshalJSON() ([]byte, error) {
+	redacted := r
+	if redacted.AuthCode != "" {
+		redacted.AuthCode = "[redacted]"
+	}
+	type plain TransferRequest // no methods: no recursion into MarshalJSON
+	return json.Marshal(plain(redacted))
+}
+
+type TransferState string
+
+const (
+	TransferPending   TransferState = "pending"   // accepted, waiting on the losing registrar or registry
+	TransferCompleted TransferState = "completed" // the domain is now in our account
+	TransferFailed    TransferState = "failed"    // definite; Reason says why
+	TransferNone      TransferState = "none"      // no transfer for this domain in our account
+)
+
+type TransferStatus struct {
+	State TransferState
+	// Provider-neutral: "auth_code", "rejected", "timeout", "locked", "".
+	// A refusal at submit can also carry a TransferCheck reason ("recent",
+	// "expired", "not_registered", "unsupported"): the same fact, found late.
+	Reason     string
+	Registered Registered // set when State == TransferCompleted (expiry from the registrar)
+	// Ref is the registrar's own identity for this transfer record ("" when
+	// the answer carries none), and Created when the registrar created the
+	// record (zero when it does not say). A retry after an earlier failed
+	// transfer of the same domain makes a new record: these tell them apart.
+	Ref     string
+	Created time.Time
 }
 
 var ErrUnavailable = errors.New("registrar: domain not available")

@@ -5,6 +5,8 @@
     "com": {
       "register": {"gbp": 1500, "eur": 1800},
       "renew": {"gbp": 1600, "eur": 1900},
+      "transferable": true,
+      "transfer": {"gbp": 1400},
       "max_cost": {"currency": "eur", "minor": 1200}
     },
     "example": {

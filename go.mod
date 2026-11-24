@@ -93,6 +93,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/sns v1.43.0
 	github.com/klauspost/compress v1.20.2
 	github.com/oschwald/maxminddb-golang v1.13.1
+	golang.org/x/term v0.47.0
 	golang.org/x/tools v0.51.0
 )
 
