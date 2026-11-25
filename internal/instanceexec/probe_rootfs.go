@@ -33,6 +33,16 @@ type rootfsProbeEnv struct {
 	// mkfile creates path exclusively and removes it again: the write
 	// probe behind root-read-only and tmp-private.
 	mkfile func(path string) error
+	// The netlink scope a rootfs tenant runs under (#1419): scopeNetlink
+	// installs it on the probe itself, netlinkDump is getifaddrs's
+	// RTM_GETLINK and RTM_GETADDR dumps, netlinkOpen opens one netlink
+	// socket of a protocol.
+	scopeNetlink func() error
+	netlinkDump  func() error
+	netlinkOpen  func(proto int) error
+	// netlinkWrite asks rtnetlink for a change that cannot alter the box
+	// (deleting an address that does not exist); it must answer EPERM.
+	netlinkWrite func() error
 }
 
 // The mounts an image root may have (mountsAllowlisted). Every mount
@@ -73,6 +83,9 @@ const inaccessibleDirRoot = "/systemd/inaccessible/dir"
 // cgroup-ro-mount, and root-image with mounts-allowlisted for var-empty.
 func runRootfsChecks(e rootfsProbeEnv) instancectl.ProbeReport {
 	v := &verdicts{}
+	// First, so every line below runs under the scope a tenant gets.
+	scopeErr := e.scopeNetlink()
+	v.pass("netlink-scope", fmt.Sprint(scopeErr), scopeErr == nil)
 	entries, merr := readMountinfo(e.mountinfo)
 
 	// The root is the probe image: a read-only squashfs on a loop device,
@@ -118,7 +131,33 @@ func runRootfsChecks(e rootfsProbeEnv) instancectl.ProbeReport {
 	v.pass("pts-private", d, ok)
 
 	networkAndIPCChecks(e.probeEnv, v.add, v.pass)
+	netlinkChecks(e, v)
 	return v.report()
+}
+
+// netlinkChecks are #1419's lines: getifaddrs's dump works over
+// NETLINK_ROUTE, a change over it is refused, and every other netlink protocol (1 to 31, the kernel's
+// MAX_LINKS) is refused with EAFNOSUPPORT, the scope's answer. A
+// protocol the kernel itself does not know would answer EPROTONOSUPPORT
+// without the scope, so only EAFNOSUPPORT proves it.
+func netlinkChecks(e rootfsProbeEnv, v *verdicts) {
+	err := e.netlinkDump()
+	v.pass("netlink-route", fmt.Sprint(err), err == nil)
+	var bad []string
+	for p := 1; p < 32; p++ {
+		switch err := e.netlinkOpen(p); {
+		case err == nil:
+			bad = append(bad, fmt.Sprintf("protocol %d: opened", p))
+		case !errors.Is(err, syscall.EAFNOSUPPORT):
+			bad = append(bad, fmt.Sprintf("protocol %d: %v", p, err))
+		}
+	}
+	v.pass("netlink-others", strings.Join(bad, "; "), len(bad) == 0)
+	// Route is read-only only while the process has no CAP_NET_ADMIN
+	// (#1419 review, Fable P3-3): a drop-in that handed it back would show
+	// here.
+	werr := e.netlinkWrite()
+	v.pass("netlink-readonly", fmt.Sprintf("RTM_DELADDR: %v, want %v", werr, syscall.EPERM), errors.Is(werr, syscall.EPERM))
 }
 
 // mountEntry is one line of /proc/self/mountinfo: the mount point, the

@@ -50,13 +50,26 @@ func RunExec(args []string) {
 		log.Fatal(err)
 	}
 	if c.rootfs {
-		err = execRootfsLaunch(dataDir(), instancectl.RootfsLaunchPath, c.role, c.inst, c.launcher())
+		err = rootfsStart(ScopeNetlinkRoute, func() error {
+			return execRootfsLaunch(dataDir(), instancectl.RootfsLaunchPath, c.role, c.inst, c.launcher())
+		})
 	} else {
 		err = execLaunch(dataDir(), c.role, c.inst, c.launcher())
 	}
 	if err != nil {
 		log.Fatalf("instance-exec: %v", err)
 	}
+}
+
+// rootfsStart runs scope, then launch: a rootfs tenant starts only with
+// netlink narrowed to NETLINK_ROUTE (#1419), and a scope that cannot be
+// installed refuses the start rather than run the tenant with every
+// netlink protocol the unit's AF_NETLINK would allow.
+func rootfsStart(scope, launch func() error) error {
+	if err := scope(); err != nil {
+		return refused("netlink scope: %v", err)
+	}
+	return launch()
 }
 
 // errUsage is a command line of the wrong shape; the usage is printed.
@@ -98,6 +111,11 @@ func parseExecArgs(args []string) (execCommand, error) {
 	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-exec [--rootfs] <run|seed|sidecar|cmd|worker|tty> <instance-id>")
 	claim := fs.String("claim-reservation", "", "root launch reservation")
 	rootfs := fs.Bool("rootfs", false, "rootfs launch: root's launch file names the command")
+	// Every rootfs launch is scoped whether or not the flag is given; the
+	// rootfs units pass it so that a carlos from before #1419, which does
+	// not know it, refuses to start instead of running a tenant unscoped
+	// under the units' AF_NETLINK.
+	netlinkScope := fs.Bool("netlink-scope", false, "rootfs launch: scope netlink to NETLINK_ROUTE (always on with --rootfs)")
 	sandbox := fs.String("sandbox", "", "guest sandbox mode")
 	_ = fs.Parse(args)
 	if fs.NArg() != 2 {
@@ -110,6 +128,8 @@ func parseExecArgs(args []string) (execCommand, error) {
 		return execCommand{}, fmt.Errorf("instance-exec: role %q is not run, seed, sidecar or cmd", fs.Arg(0))
 	case role == instancectl.RoleWorker && !*rootfs:
 		return execCommand{}, fmt.Errorf("instance-exec: role %q is not run, seed, sidecar or cmd (worker needs --rootfs)", fs.Arg(0))
+	case *netlinkScope && !*rootfs:
+		return execCommand{}, errors.New("instance-exec: --netlink-scope needs --rootfs")
 	}
 	c := execCommand{role: role, inst: fs.Arg(1), rootfs: *rootfs, claim: *claim}
 	var err error

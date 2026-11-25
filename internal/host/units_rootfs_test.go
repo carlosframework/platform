@@ -72,12 +72,14 @@ func TestRootfsNamespaceRestatesTheBinaryBlock(t *testing.T) {
 		"PrivateTmp=yes":           "replaced by a tmpfs on /tmp (probe tmp-private)",
 		"ProtectControlGroups=yes": "replaced by strict (probe cgroup-strict)",
 		"BindReadOnlyPaths=-/run/systemd/resolve/resolv.conf:/etc/resolv.conf": "replaced by root's per-instance copy outside the block (probe dns)",
+		"RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX":                     "AF_NETLINK added for getifaddrs (#1419); instance-exec --rootfs and the rootfs probe narrow it to NETLINK_ROUTE with seccomp (probe netlink-scope, netlink-route, netlink-others)",
 	}
 	added := map[string]bool{
-		"RootImageOptions=ro,nosuid,nodev":                true,
-		"MountAPIVFS=yes":                                 true,
-		"TemporaryFileSystem=/tmp:mode=1777,nosuid,nodev": true,
-		"ProtectControlGroups=strict":                     true,
+		"RootImageOptions=ro,nosuid,nodev":                            true,
+		"MountAPIVFS=yes":                                             true,
+		"TemporaryFileSystem=/tmp:mode=1777,nosuid,nodev":             true,
+		"ProtectControlGroups=strict":                                 true,
+		"RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK": true,
 	}
 	for d := range bin {
 		if rfs[d] {
@@ -221,18 +223,18 @@ func TestRootfsTemplatesPerUnitLines(t *testing.T) {
 		"After=carlos-edge.service data-instances.mount run-carlos-instances.mount run-carlos-logs.mount",
 		"KillMode=mixed", "TimeoutStopSec=20", "TasksMax=256", "OOMScoreAdjust=500", "OOMPolicy=kill", "User=carlos", "Group=carlos"}
 	for name, wants := range map[string][]string{
-		"carlos-instance-rootfs@.service": append([]string{"Type=simple", "ExecStart=/opt/carlos/carlos instance-exec --rootfs run %I", "ExecStopPost=/opt/carlos/carlos instance-exit --rootfs run %I",
+		"carlos-instance-rootfs@.service": append([]string{"Type=simple", "ExecStart=/opt/carlos/carlos instance-exec --rootfs --netlink-scope run %I", "ExecStopPost=/opt/carlos/carlos instance-exit --rootfs run %I",
 			"RootImage=/run/carlos-control/exe/%I/rootfs/run/image",
 			"BindReadOnlyPaths=/run/carlos-control/exe/%I/rootfs/run/launch.json:/opt/carlos/launch.json /run/carlos-control/exe/%I/rootfs/run/resolv.conf:/etc/resolv.conf",
 			"BindPaths=/data/instances/%I /run/carlos/instances/%I", "ReadWritePaths=/data/instances/%I /run/carlos/instances/%I", "WorkingDirectory=/data/instances/%I", "StandardOutput=file:/run/carlos/logs/%I.run.sock",
 			"Slice=carlos-instances-%i.slice", "Restart=no", "SuccessExitStatus=129 130 141 143"}, common...),
-		"carlos-instance-rootfs-gen@.service":    append([]string{"Type=simple", "ExecStart=/opt/carlos/carlos instance-exec --rootfs run %I", "ExecStopPost=/opt/carlos/carlos instance-exit --rootfs run %I", "WorkingDirectory=/data/instances", "SuccessExitStatus=129 130 141 143", "Restart=no"}, common...),
-		"carlos-instance-rootfs-worker@.service": append([]string{"Type=simple", "ExecStart=/opt/carlos/carlos instance-exec --rootfs worker %I", "ExecStopPost=/opt/carlos/carlos instance-exit --rootfs worker %I", "WorkingDirectory=/data/instances", "SuccessExitStatus=129 130 141 143", "Restart=no"}, common...),
+		"carlos-instance-rootfs-gen@.service":    append([]string{"Type=simple", "ExecStart=/opt/carlos/carlos instance-exec --rootfs --netlink-scope run %I", "ExecStopPost=/opt/carlos/carlos instance-exit --rootfs run %I", "WorkingDirectory=/data/instances", "SuccessExitStatus=129 130 141 143", "Restart=no"}, common...),
+		"carlos-instance-rootfs-worker@.service": append([]string{"Type=simple", "ExecStart=/opt/carlos/carlos instance-exec --rootfs --netlink-scope worker %I", "ExecStopPost=/opt/carlos/carlos instance-exit --rootfs worker %I", "WorkingDirectory=/data/instances", "SuccessExitStatus=129 130 141 143", "Restart=no"}, common...),
 		// The command has exactly the instance's reach (C5): the same
 		// slice, whose parent carlos-instances.slice carries the only
 		// box-address fence (#367), the same two directories and the
 		// cmd pair of root's files.
-		"carlos-instance-rootfs-cmd@.service": append([]string{"Type=oneshot", "RemainAfterExit=yes", "TimeoutStartSec=6h5m", "ExecStart=/opt/carlos/carlos instance-exec --rootfs cmd %I", "ExecStopPost=/opt/carlos/carlos instance-exit --rootfs cmd %I",
+		"carlos-instance-rootfs-cmd@.service": append([]string{"Type=oneshot", "RemainAfterExit=yes", "TimeoutStartSec=6h5m", "ExecStart=/opt/carlos/carlos instance-exec --rootfs --netlink-scope cmd %I", "ExecStopPost=/opt/carlos/carlos instance-exit --rootfs cmd %I",
 			"RootImage=/run/carlos-control/exe/%I/rootfs/cmd/image",
 			"BindReadOnlyPaths=/run/carlos-control/exe/%I/rootfs/cmd/launch.json:/opt/carlos/launch.json /run/carlos-control/exe/%I/rootfs/cmd/resolv.conf:/etc/resolv.conf",
 			"BindPaths=/data/instances/%I /run/carlos/instances/%I", "ReadWritePaths=/data/instances/%I /run/carlos/instances/%I", "Slice=carlos-instances-%i.slice",
@@ -240,7 +242,7 @@ func TestRootfsTemplatesPerUnitLines(t *testing.T) {
 		// One interactive session (rootfs Plan 6): the rootfs cmd unit's
 		// reach, stdin from the agent's socket, and the tty set of root's
 		// files.
-		"carlos-instance-rootfs-tty@.service": append([]string{"Type=oneshot", "RemainAfterExit=yes", "TimeoutStartSec=6h5m", "ExecStart=/opt/carlos/carlos instance-exec --rootfs tty %I", "ExecStopPost=/opt/carlos/carlos instance-exit --rootfs tty %I",
+		"carlos-instance-rootfs-tty@.service": append([]string{"Type=oneshot", "RemainAfterExit=yes", "TimeoutStartSec=6h5m", "ExecStart=/opt/carlos/carlos instance-exec --rootfs --netlink-scope tty %I", "ExecStopPost=/opt/carlos/carlos instance-exit --rootfs tty %I",
 			"RootImage=/run/carlos-control/exe/%I/rootfs/tty/image",
 			"BindReadOnlyPaths=/run/carlos-control/exe/%I/rootfs/tty/launch.json:/opt/carlos/launch.json /run/carlos-control/exe/%I/rootfs/tty/resolv.conf:/etc/resolv.conf",
 			"BindPaths=/data/instances/%I /run/carlos/instances/%I", "ReadWritePaths=/data/instances/%I /run/carlos/instances/%I", "Slice=carlos-instances-%i.slice",
@@ -300,11 +302,11 @@ func TestRootfsCmdTemplateEqualsRootfsOutsideTheNamedLines(t *testing.T) {
 	swap := map[string]string{
 		"Description=carlos rootfs instance %I": "Description=carlos rootfs instance %I (cmd)",
 		"Type=simple":                           "Type=oneshot",
-		"ExecStart=/opt/carlos/carlos instance-exec --rootfs run %I":    "ExecStart=/opt/carlos/carlos instance-exec --rootfs cmd %I",
-		"ExecStopPost=/opt/carlos/carlos instance-exit --rootfs run %I": "ExecStopPost=/opt/carlos/carlos instance-exit --rootfs cmd %I",
-		"StandardOutput=file:/run/carlos/logs/%I.run.sock":              "StandardOutput=file:/run/carlos/logs/%I.cmd.sock",
-		"StandardError=inherit":                                         "StandardError=file:/run/carlos/logs/%I.cmd-err.sock",
-		"RootImage=/run/carlos-control/exe/%I/rootfs/run/image":         "RootImage=/run/carlos-control/exe/%I/rootfs/cmd/image",
+		"ExecStart=/opt/carlos/carlos instance-exec --rootfs --netlink-scope run %I": "ExecStart=/opt/carlos/carlos instance-exec --rootfs --netlink-scope cmd %I",
+		"ExecStopPost=/opt/carlos/carlos instance-exit --rootfs run %I":              "ExecStopPost=/opt/carlos/carlos instance-exit --rootfs cmd %I",
+		"StandardOutput=file:/run/carlos/logs/%I.run.sock":                           "StandardOutput=file:/run/carlos/logs/%I.cmd.sock",
+		"StandardError=inherit":                                 "StandardError=file:/run/carlos/logs/%I.cmd-err.sock",
+		"RootImage=/run/carlos-control/exe/%I/rootfs/run/image": "RootImage=/run/carlos-control/exe/%I/rootfs/cmd/image",
 		"BindReadOnlyPaths=/run/carlos-control/exe/%I/rootfs/run/launch.json:/opt/carlos/launch.json /run/carlos-control/exe/%I/rootfs/run/resolv.conf:/etc/resolv.conf": "BindReadOnlyPaths=/run/carlos-control/exe/%I/rootfs/cmd/launch.json:/opt/carlos/launch.json /run/carlos-control/exe/%I/rootfs/cmd/resolv.conf:/etc/resolv.conf",
 	}
 	onlyRun := map[string]bool{"Restart=no": true, "SuccessExitStatus=129 130 141 143": true}
@@ -368,12 +370,12 @@ func TestRootfsCmdTemplateEqualsRootfsOutsideTheNamedLines(t *testing.T) {
 func TestRootfsTTYTemplateEqualsRootfsCmdOutsideTheNamedLines(t *testing.T) {
 	t.Parallel()
 	equalOutsideTheNamedLines(t, "carlos-instance-rootfs-cmd@.service", "carlos-instance-rootfs-tty@.service", map[string][]string{
-		"Description=carlos rootfs instance %I (cmd)":                   {"Description=carlos rootfs instance %I (tty)"},
-		"ExecStart=/opt/carlos/carlos instance-exec --rootfs cmd %I":    {"ExecStart=/opt/carlos/carlos instance-exec --rootfs tty %I"},
-		"ExecStopPost=/opt/carlos/carlos instance-exit --rootfs cmd %I": {"ExecStopPost=/opt/carlos/carlos instance-exit --rootfs tty %I"},
-		"StandardOutput=file:/run/carlos/logs/%I.cmd.sock":              {"StandardInput=file:/run/carlos/logs/%I.tty.sock", "StandardOutput=journal"},
-		"StandardError=file:/run/carlos/logs/%I.cmd-err.sock":           {"StandardError=journal"},
-		"RootImage=/run/carlos-control/exe/%I/rootfs/cmd/image":         {"RootImage=/run/carlos-control/exe/%I/rootfs/tty/image"},
+		"Description=carlos rootfs instance %I (cmd)":                                {"Description=carlos rootfs instance %I (tty)"},
+		"ExecStart=/opt/carlos/carlos instance-exec --rootfs --netlink-scope cmd %I": {"ExecStart=/opt/carlos/carlos instance-exec --rootfs --netlink-scope tty %I"},
+		"ExecStopPost=/opt/carlos/carlos instance-exit --rootfs cmd %I":              {"ExecStopPost=/opt/carlos/carlos instance-exit --rootfs tty %I"},
+		"StandardOutput=file:/run/carlos/logs/%I.cmd.sock":                           {"StandardInput=file:/run/carlos/logs/%I.tty.sock", "StandardOutput=journal"},
+		"StandardError=file:/run/carlos/logs/%I.cmd-err.sock":                        {"StandardError=journal"},
+		"RootImage=/run/carlos-control/exe/%I/rootfs/cmd/image":                      {"RootImage=/run/carlos-control/exe/%I/rootfs/tty/image"},
 		"BindReadOnlyPaths=/run/carlos-control/exe/%I/rootfs/cmd/launch.json:/opt/carlos/launch.json /run/carlos-control/exe/%I/rootfs/cmd/resolv.conf:/etc/resolv.conf": {"BindReadOnlyPaths=/run/carlos-control/exe/%I/rootfs/tty/launch.json:/opt/carlos/launch.json /run/carlos-control/exe/%I/rootfs/tty/resolv.conf:/etc/resolv.conf"},
 	})
 	for _, d := range directives(readUnit(t, "carlos-instance-rootfs-tty@.service")) {

@@ -25,7 +25,10 @@ Type=simple
 # trampoline takes the rootfs launch shape (root's launch file names the
 # command, the tenant's names only the environment; rootfs apps design
 # §5.2), and instance-exit takes the rootfs roles only with it.
-ExecStart=/opt/carlos/carlos instance-exec --rootfs run %I
+# --netlink-scope: the trampoline scopes netlink to NETLINK_ROUTE before the
+# tenant starts (#1419). A carlos from before #1419 does not know the flag
+# and exits at once, so this unit's AF_NETLINK never reaches an unscoped tenant.
+ExecStart=/opt/carlos/carlos instance-exec --rootfs --netlink-scope run %I
 # Runs inside the same namespace, as carlos, after this invocation's
 # processes have been signalled: leaves an ADVISORY exit record in the
 # instance's own run directory (isolated-exec design §6.5). Not "+": the
@@ -209,8 +212,15 @@ PrivatePIDs=yes
 RestrictNamespaces=yes
 NoNewPrivileges=yes
 CapabilityBoundingSet=
-# Kept, unchanged; a unit-file pin.
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# AF_NETLINK is here for getifaddrs (#1419), and only NETLINK_ROUTE of it:
+# instance-exec --rootfs and the rootfs probe install a seccomp filter that
+# answers every other netlink protocol EAFNOSUPPORT (probe netlink-others).
+# Route is read-only here: changing links, addresses or routes takes
+# CAP_NET_ADMIN, and the capability set is empty (probe netlink-readonly).
+# It does let a tenant read and watch the box's links, addresses, routes,
+# neighbours and tc, so the box must never name a network object (an
+# interface, an altname, a tc handle) after a tenant.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 # Abstract unix sockets live in the network namespace, which instances
 # share with the box because they need outbound TCP, and the line above
 # cannot tell them from path sockets (#178). The trampoline scopes them

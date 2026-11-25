@@ -18,5 +18,9 @@ func productionRootfsProbeEnv() rootfsProbeEnv {
 		ownerUID:       func(string) (uint32, error) { return 0, errors.ErrUnsupported },
 		mkfile:         unsupported,
 		selfCgroupFile: "/proc/self/cgroup",
+		scopeNetlink:   ScopeNetlinkRoute,
+		netlinkDump:    func() error { return errors.ErrUnsupported },
+		netlinkOpen:    func(int) error { return errors.ErrUnsupported },
+		netlinkWrite:   func() error { return errors.ErrUnsupported },
 	}
 }

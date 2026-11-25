@@ -27,6 +27,10 @@ func productionRootfsProbeEnv() rootfsProbeEnv {
 		cgroupRoot:     cgroupMountpoint,
 		ownerUID:       lstatUID,
 		mkfile:         createThenRemove,
+		scopeNetlink:   ScopeNetlinkRoute,
+		netlinkDump:    netlinkAddrDump,
+		netlinkOpen:    netlinkSocketOpen,
+		netlinkWrite:   netlinkDeleteRefused,
 	}
 }
 

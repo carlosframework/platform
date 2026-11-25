@@ -301,6 +301,7 @@ From the plan: Placeholders: `<app>` an app; `<fleet>` a fleet name; `<region>` 
 | RFS-4-C55 | docs/site/rootfs.md (fact, R11) | Memory is never writable and executable at once, unless the release is shipped with carlos ship --jit. A JIT compiler needs that: Node, Bun and Deno, the JVM, Ruby's YJIT and PHP's opcache JIT. Ruby, PHP and Python run well without one. | approved |
 | RFS-4-C56 | docs/site/rootfs.md | Network | approved |
 | RFS-4-C57 | docs/site/rootfs.md | An instance can reach public addresses, such as an object store or a managed database's public endpoint. It cannot reach a private address unless a system operator allows it for the app with carlos apps set --egress-allow, and it never reaches the box it runs on or the cloud's metadata service. | approved |
+| RFS-4-C156 | docs/site/rootfs.md (fact, rootfs-netlink-route-1419) | A process can read the box's network setup, such as its interfaces, addresses and routes, but cannot change it. So getifaddrs works, and with it Ruby's Socket.ip_address_list and Resolv and Node's os.networkInterfaces. Go's net.Interfaces works too. Other netlink sockets are refused. | approved |
 | RFS-4-C148 | docs/site/rootfs.md (rails-guide-run-console) | Commands and consoles | approved |
 | RFS-4-C149 | docs/site/rootfs.md (rails-guide-run-console) | carlos run runs a one-off command on an instance: a data fix, a rake task, an artisan or manage.py command. It runs inside the instance's image, in web's working_dir, with web's environment and the same database. Its output comes back to your terminal, and carlos exits with the command's own status. | approved |
 | RFS-4-C150 | docs/site/rootfs.md (rails-guide-run-console) | A command with a slash in it, like bin/rails, is found from web's working_dir. A bare name, like php, is found along the image's PATH. Commands are not run through a shell, so for a pipe or a variable, run sh -c with the line in quotes. | approved |
@@ -610,6 +611,10 @@ RFS-4-C155 (2026-11-22, #1349: carlos ship adds /etc/hosts) was approved
 by a Luna copy pass under Paul's delegation; its revision was applied,
 then ", or a link to one" added when Astra R1 kept a symlinked hosts
 file's target.
+RFS-4-C156 (2026-11-25, #1419: rootfs processes may read NETLINK_ROUTE)
+was reviewed by a Luna pass under Paul's delegation; its revision was
+applied with two facts corrected (getifaddrs lists interfaces and
+addresses, not routes; Go's net.Interfaces does not use getifaddrs).
 
 Recounted from the rows on 2026-10-30 (Plan 6 amendment, Astra R1 P2-7);
 the earlier counts had not followed Plans 1 and 4's later rows.
@@ -617,7 +622,7 @@ the earlier counts had not followed Plans 1 and 4's later rows.
 - Plan 1: 99 live, 0 struck, 99 rows
 - Plan 2: 12 live, 0 struck, 12 rows
 - Plan 3: 32 live, 3 struck, 35 rows
-- Plan 4: 151 live, 3 struck, 154 rows (RFS-4-C100 struck and RFS-4-C148 to C154 added on 2026-11-06; RFS-4-C155 added on 2026-11-22)
+- Plan 4: 152 live, 3 struck, 155 rows (RFS-4-C100 struck and RFS-4-C148 to C154 added on 2026-11-06; RFS-4-C155 added on 2026-11-22; RFS-4-C156 on 2026-11-25)
 - Plan 5: 44 live, 0 struck, 44 rows
 - Plan 6: 75 live, 0 struck, 75 rows (RFS-6-C47 revised and RFS-6-C65 added and approved on 2026-10-30; RFS-6-C66 to C75 added and approved on 2026-10-31)
-- Total: 413 live, 6 struck, 419 rows
+- Total: 414 live, 6 struck, 420 rows

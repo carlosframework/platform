@@ -5,6 +5,7 @@ package instanceexec
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -111,6 +112,17 @@ func goodRootfsEnv(t *testing.T) rootfsProbeEnv {
 		selfCgroupFile: selfCgroup,
 		cgroupRoot:     cg,
 		ownerUID:       func(string) (uint32, error) { return 0, nil },
+		// Scoped to NETLINK_ROUTE (#1419): route opens and dumps, every
+		// other protocol is the filter's EAFNOSUPPORT.
+		scopeNetlink: func() error { return nil },
+		netlinkDump:  func() error { return nil },
+		netlinkWrite: func() error { return syscall.EPERM },
+		netlinkOpen: func(proto int) error {
+			if proto == 0 {
+				return nil
+			}
+			return syscall.EAFNOSUPPORT
+		},
 		// The image is read-only everywhere but the unit's own /tmp.
 		mkfile: func(path string) error {
 			if filepath.Dir(path) != tmp {
@@ -194,7 +206,8 @@ func TestRootfsProbePassesInsideAnImageRoot(t *testing.T) {
 		t.Fatalf("not ready: %+v", r.Lines)
 	}
 	for _, c := range []string{"root-image", "mounts-allowlisted", "data-tree", "run-tree", "opt-own-image", "launch-root-owned", "root-read-only", "tmp-private", "etc-carlos", "control-unreachable", "pid1", "shm-private", "symlink-eloop", "nosymfollow", "imds-v4", "imds-tcp", "cgroup-strict", "pts-private", "dns", "loopback-v4", "private-v4", "box-addr", "mdwe", "syscall-filter",
-		"imds-v6", "resolver-ports", "loopback-v6", "private-v6", "ipc-private", "abstract-unix", "cpu-limits", "io-weight"} {
+		"imds-v6", "resolver-ports", "loopback-v6", "private-v6", "ipc-private", "abstract-unix", "cpu-limits", "io-weight",
+		"netlink-scope", "netlink-route", "netlink-others", "netlink-readonly"} {
 		if v := verdict(r, c); v != "ok" {
 			t.Errorf("%s = %s: %s", c, v, detail(r, c))
 		}
@@ -693,5 +706,52 @@ func TestRootfsOwnCgroup(t *testing.T) {
 	}
 	if _, err := rootfsOwnCgroup(filepath.Join(dir, "missing"), "/sys/fs/cgroup"); err == nil {
 		t.Error("a missing file: no error")
+	}
+}
+
+// #1419: the rootfs probe scopes itself the way instance-exec scopes a
+// tenant, then proves route works and every other netlink protocol is
+// refused by the scope (EAFNOSUPPORT), not merely unknown to the kernel.
+func TestRootfsProbeNetlinkLines(t *testing.T) {
+	cases := []struct {
+		name  string
+		edit  func(*rootfsProbeEnv)
+		check string
+		want  string
+	}{
+		{"scope not installed", func(e *rootfsProbeEnv) { e.scopeNetlink = func() error { return errors.New("seccomp: EINVAL") } }, "netlink-scope", "seccomp: EINVAL"},
+		{"route dump fails", func(e *rootfsProbeEnv) {
+			e.netlinkDump = func() error { return fmt.Errorf("RTM_GETLINK dump: %w", syscall.EAFNOSUPPORT) }
+		}, "netlink-route", "RTM_GETLINK dump: address family not supported"},
+		{"sock_diag opens", func(e *rootfsProbeEnv) {
+			e.netlinkOpen = func(p int) error {
+				if p == 0 || p == unix.NETLINK_SOCK_DIAG {
+					return nil
+				}
+				return syscall.EAFNOSUPPORT
+			}
+		}, "netlink-others", "protocol 4: opened"},
+		{"refused by the kernel, not the scope", func(e *rootfsProbeEnv) {
+			e.netlinkOpen = func(p int) error {
+				if p == 0 {
+					return nil
+				}
+				if p == 30 {
+					return syscall.EPROTONOSUPPORT
+				}
+				return syscall.EAFNOSUPPORT
+			}
+		}, "netlink-others", "protocol 30: protocol not supported"},
+		{"a change is not refused", func(e *rootfsProbeEnv) { e.netlinkWrite = func() error { return syscall.EADDRNOTAVAIL } }, "netlink-readonly", "cannot assign requested address"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := goodRootfsEnv(t)
+			c.edit(&e)
+			r := runRootfsChecks(e)
+			if r.Ready || verdict(r, c.check) != "fail" || !strings.Contains(detail(r, c.check), c.want) {
+				t.Errorf("ready=%v %s=%s %q, want a fail naming %q", r.Ready, c.check, verdict(r, c.check), detail(r, c.check), c.want)
+			}
+		})
 	}
 }

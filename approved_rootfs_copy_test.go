@@ -21,7 +21,7 @@ import (
 const rootfsCopyRecordPath = "docs/superpowers/plans/2026-10-24-rootfs-apps-copy.md"
 
 // Canonical ids only: two digits from C01 to C99, three digits from C100
-// (Plan 4 runs to RFS-4-C146; RFS-4-C147 is the rootfs-default-home follow-up, RFS-4-C155 the /etc/hosts one). No leading zero on a three-digit id, no C00.
+// (Plan 4 runs to RFS-4-C146; RFS-4-C147 is the rootfs-default-home follow-up, RFS-4-C155 the /etc/hosts one, RFS-4-C156 the netlink one). No leading zero on a three-digit id, no C00.
 var rootfsCopyIDPattern = regexp.MustCompile(`^RFS-[1-6]-C(0[1-9]|[1-9][0-9]{1,2})$`)
 
 // rootfsCopyIDs is the deck's inventory, pinned as a literal list in the
@@ -85,7 +85,7 @@ var rootfsCopyIDs = []string{
 	"RFS-4-C45", "RFS-4-C46", "RFS-4-C47", "RFS-4-C147", "RFS-4-C155", "RFS-4-C48",
 	"RFS-4-C49", "RFS-4-C50", "RFS-4-C51", "RFS-4-C52",
 	"RFS-4-C53", "RFS-4-C54", "RFS-4-C55", "RFS-4-C56",
-	"RFS-4-C57", "RFS-4-C58", "RFS-4-C59", "RFS-4-C60",
+	"RFS-4-C57", "RFS-4-C156", "RFS-4-C58", "RFS-4-C59", "RFS-4-C60",
 	"RFS-4-C61", "RFS-4-C62", "RFS-4-C63", "RFS-4-C64",
 	"RFS-4-C65", "RFS-4-C66", "RFS-4-C67", "RFS-4-C68",
 	"RFS-4-C69", "RFS-4-C70", "RFS-4-C71", "RFS-4-C72",
@@ -256,6 +256,8 @@ var rootfsCopyBuilt = []string{
 	"RFS-4-C147",
 	// rootfs-etc-hosts-1349 (2026-11-22): carlos ship adds /etc/hosts (docs/site/rootfs.md)
 	"RFS-4-C155",
+	// rootfs-netlink-route-1419 (2026-11-25): rootfs processes read NETLINK_ROUTE (docs/site/rootfs.md)
+	"RFS-4-C156",
 	// rails-guide-run-console (2026-11-06): Commands and consoles on the
 	// Rootfs page and the Rails guide's pointer; RFS-4-C100 struck
 	"RFS-4-C148", "RFS-4-C149", "RFS-4-C150", "RFS-4-C151", "RFS-4-C152", "RFS-4-C153", "RFS-4-C154",

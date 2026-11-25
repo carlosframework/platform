@@ -39,6 +39,12 @@ func TestInstanceCodeOpensOnlyTheUnitsAddressFamilies(t *testing.T) {
 		"golang.org/x/sys/unix": {},
 	}
 	allowedAF := map[string]bool{"AF_INET": true, "AF_INET6": true, "AF_UNIX": true, "AF_UNSPEC": true}
+	// The one exception (#1419): the rootfs units also allow AF_NETLINK,
+	// narrowed to NETLINK_ROUTE by the seccomp scope this file installs,
+	// and only the rootfs paths (instance-exec --rootfs after the scope,
+	// the rootfs probe) call into it. TestOnlyRootfsPathsReachNetlink
+	// holds that.
+	netlinkFile := map[string]bool{"AF_NETLINK": true, "NetlinkRIB": true}
 
 	var found []string
 	seen := map[string]bool{}
@@ -90,6 +96,9 @@ func TestInstanceCodeOpensOnlyTheUnitsAddressFamilies(t *testing.T) {
 					return true
 				}
 				af := strings.HasPrefix(sel.Sel.Name, "AF_") && !allowedAF[sel.Sel.Name]
+				if filepath.Base(file) == "netlink_route_linux.go" && netlinkFile[sel.Sel.Name] {
+					return true
+				}
 				if names[sel.Sel.Name] || af {
 					found = append(found, strings.TrimPrefix(file, root+string(filepath.Separator))+": "+p+"."+sel.Sel.Name)
 				}
@@ -103,5 +112,31 @@ func TestInstanceCodeOpensOnlyTheUnitsAddressFamilies(t *testing.T) {
 	}
 	if !seen[module+"/internal/instancectl"] {
 		t.Errorf("the walk never reached instancectl: %v", seen)
+	}
+}
+
+// The netlink exception above is safe only while the two functions that
+// open netlink sockets are wired into the rootfs probe and nowhere else: a
+// binary unit still refuses AF_NETLINK, and its probe would fail (#1419).
+func TestOnlyRootfsPathsReachNetlink(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowed := map[string]bool{"netlink_route_linux.go": true, "netlink_route_other.go": true, "probe_rootfs_linux.go": true}
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") || allowed[file] {
+			continue
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), file, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && (id.Name == "netlinkAddrDump" || id.Name == "netlinkSocketOpen" || id.Name == "netlinkDeleteRefused") {
+				t.Errorf("%s names %s; only the rootfs probe's wiring may", file, id.Name)
+			}
+			return true
+		})
 	}
 }
