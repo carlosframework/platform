@@ -2301,7 +2301,7 @@ customer's own hostname is attached to it afterwards. `--route` is required
 on `domains attach` once an app has more than one instance — the console
 refuses to guess which one a hostname belongs to.
 
-`create`, `status`, `grant` and `rotate` all take `--environment`, and each
+`create`, `status`, `grant`, `rotate` and `credential` all take `--environment`, and each
 acts on that store alone. Without it they act on the app's own store, exactly
 as they always have — nothing about an app with no environment stores changes.
 
@@ -2322,6 +2322,32 @@ deployment-operator address on `CARLOS_STORE_OPERATORS`; a non-member still
 receives the same 404 as everyone else. `approvals`, `approve` and `decline`
 require both the fleet-operator role and that allowlist entry, but the operator
 does not need membership in the account being reviewed.
+
+#### carlos store credential
+
+```sh
+carlos store credential --write --prefix recordings/ --ttl 4h --app shop
+carlos store credential --write --prefix recordings/ --ttl 4h --app shop --json
+carlos store credential --revoke --app shop
+```
+
+Prints a temporary credential that can only upload files under one folder of the app's store. Give it to a service that uploads for you, such as a [LiveKit recorder](/docs/live-streams-bring-your-own-livekit), instead of the store's own credential.
+
+A write credential can upload a file under `--prefix`, including in parts, and nothing else. It can't read, list, delete or tag a file, change a bucket setting, or reach any other folder or store. It can replace a file already under its folder, so give each service a folder of its own. `--prefix` ends in `/`, and it can't be `derived/` or a folder under it, where media conversion writes.
+
+`--ttl` is how long it works, from 15 minutes to 24 hours. Pick enough for the longest upload you expect, with some to spare: a recorder that uploads when a 3-hour stream ends needs more than 3 hours.
+
+The answer leads with when the credential expires, then gives the access key, secret, session token, bucket and region. With `--json`, the field names are the ones LiveKit's `S3Upload` takes. An app's server mints one with its Service credential:
+
+```http
+POST /api/cli/apps/{account}/{app}/store/credentials
+Authorization: Bearer <service token>
+{"access": "write", "prefix": "recordings/", "ttl_seconds": 14400}
+```
+
+`--revoke` stops every write credential the store has issued so far. It can take a few minutes to reach every upload, and you can mint a new one a minute or two later. Rotating the store's own credential with `carlos store rotate` doesn't affect write credentials.
+
+Write credentials need AWS S3. Your operator turns them on. This release returns `503` with `write_credentials_not_released`; wait for a later release before using write credentials.
 
 #### carlos store uploads
 

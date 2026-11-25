@@ -3,7 +3,9 @@ package objstore
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
+	"time"
 )
 
 // MemUser is the in-memory fake's view of an IAM principal: its ARN and its
@@ -17,6 +19,15 @@ type MemUser struct {
 	// fake records it on every call too — including for a user that already
 	// exists, which is the only case enforcement is ever turned on for.
 	Policy string
+}
+
+// MemSession is one session MintSession handed out, with the scope it was
+// narrowed by.
+type MemSession struct {
+	User   string
+	Policy string
+	TTL    time.Duration
+	Issued time.Time
 }
 
 // MemProvisioner is an in-memory Provisioner for walk tests: no AWS, no
@@ -47,6 +58,21 @@ type MemProvisioner struct {
 	Versioning  map[string]*MemBucketVersioning
 	Restores    []string
 	nextVersion int
+
+	// Sessions is every session MintSession handed out, in order.
+	// AWSClock, when set, is the backend's clock a session's Issued is
+	// read from, so a test can skew it against the console's.
+	Sessions []MemSession
+	AWSClock func() time.Time
+	// SingleUseKeys counts the access keys MintSession created and deleted
+	// for its STS call, as the AWS adapter does: they never appear in Keys
+	// once MintSession returns. WriterWrites counts EnsureWriter calls.
+	SingleUseKeys int
+	WriterWrites  int
+	// AfterEnsureWriter, when set, runs after each EnsureWriter write, with
+	// the lock released: the seam for a test that races another writer of
+	// the store's state between a write and its validation.
+	AfterEnsureWriter func(name string)
 }
 
 // NewMemProvisioner returns an empty fake that answers region for every
@@ -211,4 +237,62 @@ func (p *MemProvisioner) DeleteUser(ctx context.Context, user string) error {
 	}
 	delete(p.Users, user)
 	return nil
+}
+
+// EnsureWriter creates the writer if absent and records its policy.
+func (p *MemProvisioner) EnsureWriter(ctx context.Context, name, path, policy string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.takeFailure("EnsureWriter"); err != nil {
+		return err
+	}
+	u, ok := p.Users[name]
+	if !ok {
+		u = MemUser{ARN: "arn:mem:iam::user" + path + name, Keys: map[string]string{}}
+	}
+	u.Policy = policy
+	p.Users[name] = u
+	p.WriterWrites++
+	if hook := p.AfterEnsureWriter; hook != nil {
+		p.mu.Unlock()
+		defer p.mu.Lock()
+		hook(name)
+	}
+	return nil
+}
+
+// MintSession is the AWS adapter's shape without AWS: it refuses a user
+// whose policy does not let it call GetFederationToken (IAM would answer
+// AccessDenied), reaps any key the user holds (a crashed mint's), and
+// otherwise records the session and its scope.
+func (p *MemProvisioner) MintSession(ctx context.Context, user, policy string, ttl time.Duration) (Session, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.takeFailure("MintSession"); err != nil {
+		return Session{}, err
+	}
+	u, ok := p.Users[user]
+	if !ok {
+		return Session{}, fmt.Errorf("objstore: mem: no such user %q", user)
+	}
+	if !strings.Contains(u.Policy, `"sts:GetFederationToken"`) {
+		return Session{}, fmt.Errorf("objstore: mem: AccessDenied: %s may not call GetFederationToken", user)
+	}
+	for id := range u.Keys {
+		delete(u.Keys, id)
+	}
+	p.SingleUseKeys++
+	now := time.Now()
+	if p.AWSClock != nil {
+		now = p.AWSClock()
+	}
+	p.Sessions = append(p.Sessions, MemSession{User: user, Policy: policy, TTL: ttl, Issued: now})
+	n := len(p.Sessions)
+	return Session{
+		AccessKeyID:     fmt.Sprintf("MEMSESSION%d", n),
+		SecretAccessKey: fmt.Sprintf("MEMSESSIONSECRET%d", n),
+		SessionToken:    fmt.Sprintf("MEMSESSIONTOKEN%d", n),
+		Issued:          now,
+		Expires:         now.Add(ttl),
+	}, nil
 }

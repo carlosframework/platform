@@ -2354,6 +2354,18 @@ var claimFixtures = map[string]claimFixture{
 		do:     claimRefusedAPI(http.MethodGet, "/api/cli/apps/bab/shop/store/uploads", ""),
 		status: http.StatusServiceUnavailable, msg: mediaText("media.claims_console"),
 	}},
+	// Write credentials: both doors refuse on a host-claim console after
+	// apiAccountApp, before the store record, the writer or STS.
+	"route POST /api/cli/apps/{account}/{app}/store/credentials": {refused: &claimRefusalFixture{
+		apps: claimRefs("bab/shop"), setup: claimEnrollShop,
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/shop/store/credentials", `{"access":"write","prefix":"recordings/","ttl_seconds":3600}`),
+		status: http.StatusServiceUnavailable, msg: mediaText("media.claims_console"),
+	}},
+	"route POST /api/cli/apps/{account}/{app}/store/credentials/revoke": {refused: &claimRefusalFixture{
+		apps: claimRefs("bab/shop"), setup: claimEnrollShop,
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/shop/store/credentials/revoke", ""),
+		status: http.StatusServiceUnavailable, msg: mediaText("media.claims_console"),
+	}},
 	// Store versioning's four doors refuse on a host-claim console
 	// after apiAccountApp, before the store record or the bucket.
 	"route POST /api/cli/apps/{account}/{app}/store/versioning": {refused: &claimRefusalFixture{

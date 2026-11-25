@@ -1733,7 +1733,11 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 
 	// D3's binding check (spec §4.5 check 2): the staged bytes themselves
 	// must be the proven ones, or a build this box has run well.
-	if !cfg.bindProof(ctx, optDir, rt, sel, verdict, cur, now) {
+	//
+	// Before it, the console floor for write credentials (consolefloor.go):
+	// once this deployment has had a store writer, a console build from
+	// before writers is never pointed live.
+	if !consoleFloorAdmits(ctx, s, optDir, rt, ver, newProg) || !cfg.bindProof(ctx, optDir, rt, sel, verdict, cur, now) {
 		return
 	}
 	var historyAttempt string

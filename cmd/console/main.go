@@ -56,6 +56,11 @@
 // versioning spec §8.1); it needs CARLOS_STORE_BACKEND, refuses
 // CARLOS_STORE_ENDPOINT, and is the console's half of the region-host
 // module's store_versioning grant.
+// CARLOS_STORE_WRITE_CREDENTIALS=1 lets apps mint write credentials (store
+// write credential spec, 2026-11-25); it needs CARLOS_STORE_BACKEND, refuses
+// CARLOS_STORE_ENDPOINT, and is the console's half of the region-host
+// module's store_write_credentials grant. This release is phase 1: its doors
+// refuse whatever the variable says.
 // CARLOS_STORE_CONVERSION=1 alone turns on browser uploads. CARLOS_MEDIA_LIMITS
 // overrides the engine's limits. See media.go.
 //
@@ -1146,9 +1151,14 @@ func appsDomain() string {
 // lives. CARLOS_STORE_ENDPOINT stays optional: an empty endpoint is what
 // "real AWS S3" means (objstore.NewAWSProvisioner).
 func storeBackend(rec *perf.Recorder) (objstore.Provisioner, objstore.Deployment) {
+	logConsoleCapabilities()
 	// Read first, so a CARLOS_STORE_VERSIONING with no backend is refused
 	// rather than ignored with the rest of an unset store config.
 	versioning, err := storeVersioningOn(os.Getenv)
+	if err != nil {
+		log.Fatalf("console: %v", err)
+	}
+	writeCredentials, err := storeWriteCredentialsOn(os.Getenv)
 	if err != nil {
 		log.Fatalf("console: %v", err)
 	}
@@ -1194,7 +1204,7 @@ func storeBackend(rec *perf.Recorder) (objstore.Provisioner, objstore.Deployment
 	if err != nil {
 		log.Fatal(err)
 	}
-	return p, objstore.Deployment{Backend: backend, Region: region, Endpoint: endpoint, BucketPrefix: prefix, Versioning: versioning}
+	return p, objstore.Deployment{Backend: backend, Region: region, Endpoint: endpoint, BucketPrefix: prefix, Versioning: versioning, WriteCredentials: writeCredentials}
 }
 
 // loadHostsModeAtStart reads the hostname history's mode once before the

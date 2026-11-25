@@ -312,6 +312,12 @@ variable "store_versioning" {
   default     = false
 }
 
+variable "store_write_credentials" {
+  description = "Let stores issue write credentials: temporary credentials that can only upload under one folder of a store, for a service such as a LiveKit recorder. Adds GetFederationToken for session names under carlos-write- and the two multipart actions to the store user boundary; only a store's writer user, which never holds a lasting key, has an inline policy that uses them. Off by default: the boundary does not change. The console role gets no new permissions either way. Set it only with store_bucket_prefix, together with CARLOS_STORE_WRITE_CREDENTIALS=1 on the console."
+  type        = bool
+  default     = false
+}
+
 variable "relay" {
   description = "Open the platform STUN/TURN relay's ports (udp+tcp 3478, udp 49152-65535). Off by default; a box also needs /etc/carlos/relay-masters before the unit starts."
   type        = bool

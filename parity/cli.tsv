@@ -255,6 +255,7 @@ store apply	customer	-	-	-	-	-
 store approvals	operator	-	-	-	-	-
 store approve	operator	-	-	-	-	-
 store create	customer	-	-	-	-	-
+store credential	customer	-	-	-	-	-
 store decline	operator	-	-	-	-	-
 store grant	operator	-	-	-	-	-
 store restore	customer	-	-	-	-	-

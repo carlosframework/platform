@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/dnsrec"
@@ -809,4 +810,15 @@ func (w claimDNSWriter) DeleteRecord(ctx context.Context, r dnsrec.Record) error
 		return err
 	}
 	return w.raw.DeleteRecord(ctx, r)
+}
+
+// EnsureWriter and MintSession are write credentials
+// (objstore/writecred.go), which a host-claim console never issues: the
+// doors refuse there, and this backend refuses too rather than journal an
+// effect no claim covers.
+func (p claimStoreProvisioner) EnsureWriter(context.Context, string, string, string) error {
+	return objstore.ErrWriteCredentialsUnsupported
+}
+func (p claimStoreProvisioner) MintSession(context.Context, string, string, time.Duration) (objstore.Session, error) {
+	return objstore.Session{}, objstore.ErrWriteCredentialsUnsupported
 }

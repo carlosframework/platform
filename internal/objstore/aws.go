@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
@@ -60,6 +61,13 @@ type awsProvisioner struct {
 	// user this provisioner creates. See EnsureUser for why it is not
 	// optional in any deployment whose console role can reach IAM.
 	boundary string
+	// endpoint is the S3-compatible endpoint the S3 client was built for,
+	// "" for AWS S3. MintSession refuses when it is set.
+	endpoint string
+	// newSTS and sleepFn are test seams for MintSession
+	// (aws_writecred.go); nil means the real STS client and a real wait.
+	newSTS  func(id, secret string) stsAPI
+	sleepFn func(context.Context, time.Duration) error
 }
 
 var _ Provisioner = (*awsProvisioner)(nil)
@@ -104,7 +112,7 @@ func NewAWSProvisionerWith(ctx context.Context, region, endpoint, boundary strin
 		return nil, fmt.Errorf("objstore: load aws config: %w", err)
 	}
 	iamClient := iam.NewFromConfig(cfg)
-	return &awsProvisioner{s3: s3Client, s3v: s3Client, iam: iamClient, region: region, boundary: boundary}, nil
+	return &awsProvisioner{s3: s3Client, s3v: s3Client, iam: iamClient, region: region, boundary: boundary, endpoint: endpoint}, nil
 }
 
 // S3ClientFor builds a bare *s3.Client the same way NewAWSProvisioner builds

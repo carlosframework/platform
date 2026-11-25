@@ -240,6 +240,13 @@ var claimWriterReasons = map[string]string{
 		"StartMediaPass returns at once on a host-claim console, and the claim gate refuses every media_jobs write (Refuse); " +
 		"TestMediaJobsClaimSQLRefused proves writes are denied even with an app permit",
 
+	"objstore.Provisioner/EnsureWriter": `write credentials refuse claims mode: both write-credential doors answer 503 claims_console after apiAccountApp and before any walk (TestStoreCredentialsRefusals/host_claim, and the claim fixtures for both routes), ` +
+		`the claims-mode store provisioners refuse it (claimStoreProvisioner, claimEffectProvisioner and claimPurgeStore return ErrWriteCredentialsUnsupported), ` +
+		`and the grant walk converges a writer only for a store whose write-credentials state object exists, which nothing in claims mode can create`,
+	"objstore.Provisioner/MintSession": `write credentials refuse claims mode: both write-credential doors answer 503 claims_console after apiAccountApp and before any walk (TestStoreCredentialsRefusals/host_claim, and the claim fixtures for both routes), ` +
+		`the claims-mode store provisioners refuse it (claimStoreProvisioner, claimEffectProvisioner and claimPurgeStore return ErrWriteCredentialsUnsupported), ` +
+		`and the grant walk converges a writer only for a store whose write-credentials state object exists, which nothing in claims mode can create`,
+
 	"bucket/Delete": "the data boundary never sends an unconditional delete: Delete reads the exact revision, " +
 		"authorizes it and issues DeleteIfMatch, which bucket/DeleteIfMatch counts",
 	"versioned/PutIfAbsent": "no console door calls it: the console imports neither internal/park nor internal/hostbox, " +

@@ -132,6 +132,7 @@ store-create	storage	gap	store create		wp-email-storage		The Storage section pri
 store-status	storage	both	store status	GET /a/{sqid}/apps/{app}/settings/{section}			
 store-apply	storage	both	store apply	GET /a/{sqid}/settings ; POST /a/{sqid}/store/apply			
 store-rotate	storage	gap	store rotate		wp-email-storage		
+store-credential	storage	gap	store credential		wp-email-storage		
 store-scan	storage	gap	store scan request ; store scan status ; store scan grant ; store scan revoke ; store scan sweep ; store scan enforce ; store scan rotate-webhook-key		wp-email-storage		
 store-uploads	storage	gap	store uploads enable ; store uploads status ; store uploads disable		wp-email-storage		
 store-versioning	storage	gap	store versioning on ; store versioning status ; store versions ; store restore		wp-email-storage		The console has no versioning page yet; store status shows whether it is on.

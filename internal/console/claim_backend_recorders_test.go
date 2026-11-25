@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"encoding/json"
+	"time"
 
 	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/hostops"
@@ -111,6 +112,26 @@ func (w *StoreProvisionerBoundary) DeleteUser(ctx context.Context, user string) 
 		return err
 	}
 	return w.raw.DeleteUser(ctx, user)
+}
+func (w *StoreProvisionerBoundary) EnsureWriter(ctx context.Context, name, path, policy string) error {
+	body, err := json.Marshal(map[string]any{"name": name, "path": path, "policy": policy})
+	if err != nil {
+		return err
+	}
+	if err := w.check(ctx, hostops.MutationTarget{Surface: "objstore.Provisioner", Method: "EnsureWriter", Key: name, After: body}); err != nil {
+		return err
+	}
+	return w.raw.EnsureWriter(ctx, name, path, policy)
+}
+func (w *StoreProvisionerBoundary) MintSession(ctx context.Context, user, policy string, ttl time.Duration) (objstore.Session, error) {
+	body, err := json.Marshal(map[string]any{"user": user, "policy": policy, "ttl": ttl.String()})
+	if err != nil {
+		return objstore.Session{}, err
+	}
+	if err := w.check(ctx, hostops.MutationTarget{Surface: "objstore.Provisioner", Method: "MintSession", Key: user, After: body}); err != nil {
+		return objstore.Session{}, err
+	}
+	return w.raw.MintSession(ctx, user, policy, ttl)
 }
 
 type ScannerBoundary struct {

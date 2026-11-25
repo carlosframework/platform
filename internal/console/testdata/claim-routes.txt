@@ -358,6 +358,8 @@ route POST /api/cli/apps/{account}/{app}/store/scan/object
 route POST /api/cli/apps/{account}/{app}/store/scan/revoke
 route POST /api/cli/apps/{account}/{app}/store/scan/sweep
 route POST /api/cli/apps/{account}/{app}/store/uploads
+route POST /api/cli/apps/{account}/{app}/store/credentials
+route POST /api/cli/apps/{account}/{app}/store/credentials/revoke
 route POST /api/cli/apps/{account}/{app}/store/restore
 route POST /api/cli/apps/{account}/{app}/store/versioning
 route POST /api/cli/apps/{account}/{app}/ttl

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"time"
 
 	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/objstore"
@@ -152,4 +153,15 @@ func claimStoreAdapters(ctx context.Context, store release.Store, p objstore.Pro
 		prov = claimEffectProvisioner{base: p, effects: e}
 	}
 	return claimEffectStore{data: store, effects: e}, prov
+}
+
+// EnsureWriter and MintSession are write credentials
+// (objstore/writecred.go), which a host-claim console never issues: the
+// doors refuse there, and this backend refuses too rather than journal an
+// effect no claim covers.
+func (p claimEffectProvisioner) EnsureWriter(context.Context, string, string, string) error {
+	return objstore.ErrWriteCredentialsUnsupported
+}
+func (p claimEffectProvisioner) MintSession(context.Context, string, string, time.Duration) (objstore.Session, error) {
+	return objstore.Session{}, objstore.ErrWriteCredentialsUnsupported
 }

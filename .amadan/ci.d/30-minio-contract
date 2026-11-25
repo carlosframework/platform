@@ -507,6 +507,47 @@ if ! grep -q '^--- PASS: TestVersionedContractMinio (' "$out_store_versions"; th
 	exit 1
 fi
 
+# Write credentials (store write credential spec §6, §11): a session from
+# this server's STS, signed by a user carrying the writer policy's S3
+# statements, narrowed by the core's own session policy, may only upload
+# under its prefix. THIS DOCUMENT MUST TRACK writerPolicyJSON (the STS
+# statement aside: MinIO user policies carry none), and
+# TestMinioFixtureTracksWriterPolicy fails when it stops matching. The root
+# credentials only seed objects and read back what the session could not
+# write. denied-bucket, from the first fixture, is the other store.
+"$mc" --quiet mb local/wc-bucket
+cat >"$rundir/writer.json" <<'EOF'
+{"Version": "2012-10-17", "Statement": [
+  {"Effect": "Allow", "Action": ["s3:PutObject", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"], "Resource": ["arn:aws:s3:::wc-bucket/*"]},
+  {"Effect": "Deny", "Action": ["s3:PutObjectTagging", "s3:DeleteObjectTagging", "s3:PutObjectVersionTagging", "s3:DeleteObjectVersionTagging"], "Resource": ["arn:aws:s3:::wc-bucket/*"]},
+  {"Effect": "Deny", "Action": ["s3:PutObject"], "Resource": ["arn:aws:s3:::wc-bucket/*"], "Condition": {"ForAnyValue:StringEquals": {"s3:RequestObjectTagKeys": ["carlos-scan", "carlos-scan-version", "carlos-scan-at"]}}},
+  {"Effect": "Deny", "Action": ["s3:DeleteObjectVersion", "s3:PutObjectRetention", "s3:PutObjectLegalHold", "s3:BypassGovernanceRetention"], "Resource": ["arn:aws:s3:::wc-bucket/*"]}
+]}
+EOF
+"$mc" --quiet admin policy create local writer "$rundir/writer.json"
+"$mc" --quiet admin user add local wcwriter wcwritersecret1
+"$mc" --quiet admin policy attach local writer --user wcwriter
+out_wc=$rundir/test-write-credential.log
+set +e
+CARLOS_MINIO_TEST=1 \
+	MINIO_ENDPOINT="http://127.0.0.1:$port" \
+	MINIO_WRITER_BUCKET=wc-bucket \
+	MINIO_DENIED_BUCKET=denied-bucket \
+	MINIO_WRITER_KEY=wcwriter \
+	MINIO_WRITER_SECRET=wcwritersecret1 \
+	MINIO_ROOT_KEY="$root_user" MINIO_ROOT_SECRET="$root_pass" \
+	go test ./internal/objstore/ -run '^TestWriteCredentialContractMinio$' -count=1 -v >"$out_wc" 2>&1
+test_status=$?
+set -e
+cat "$out_wc"
+if [ "$test_status" -ne 0 ]; then
+	exit "$test_status"
+fi
+if ! grep -q '^--- PASS: TestWriteCredentialContractMinio (' "$out_wc"; then
+	echo "the write credential contract test did not PASS: skipped, filtered out, or renamed" >&2
+	exit 1
+fi
+
 # carlos system group end to end (group roll verb spec §10.5): plan, roll,
 # replace and remove in-process with the fake group and box, every edges
 # file, host lock and router pointer the engine reads served by this

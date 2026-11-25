@@ -157,6 +157,10 @@ resource "aws_iam_role" "host" {
       )
       error_message = "group mode requires an explicit VPC and group configuration, scoped SSM and steering, and no fixed subnet, custom user data, relay, or console settings"
     }
+    precondition {
+      condition     = !var.store_write_credentials || var.store_bucket_prefix != ""
+      error_message = "store_write_credentials needs store_bucket_prefix: with no prefix there are no object stores on this deployment to write to, and the grant would name every bucket in the account."
+    }
   }
   name = var.iam_name
   assume_role_policy = jsonencode({
@@ -825,6 +829,15 @@ data "aws_caller_identity" "current" {}
 # prefix that matches that bucket: a store user's inline policy names its one
 # bucket, and both actions act only on an upload in progress, never on a
 # finished object.
+#
+# store_write_credentials adds what a store's writer user needs (store write
+# credential spec, 2026-11-25, §7): the two multipart actions, as
+# store_conversion does, and GetFederationToken for session names under
+# carlos-write- in this account. Every store user and managed fleet user is
+# under this boundary too, but their inline policies grant no STS, so only a
+# writer can mint. With store_conversion off, existing app keys do gain the
+# two multipart actions their inline policy already asks for, on their own
+# bucket. With the switch off the document renders exactly as before.
 locals {
   store_boundary_statements = [
     {
@@ -836,9 +849,18 @@ locals {
       Effect = "Allow"
       Action = concat(
         ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
-        var.store_conversion ? ["s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"] : [],
+        var.store_conversion || var.store_write_credentials ? ["s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"] : [],
       )
       Resource = "arn:aws:s3:::${var.store_bucket_prefix}*/*"
+    },
+  ]
+  # What a store's writer user calls STS with: GetFederationToken for
+  # session names under carlos-write- in this account, nothing in S3.
+  store_writer_boundary_statements = [
+    {
+      Effect   = "Allow"
+      Action   = ["sts:GetFederationToken"]
+      Resource = "arn:aws:sts::${data.aws_caller_identity.current.account_id}:federated-user/carlos-write-*"
     },
   ]
 }
@@ -851,6 +873,7 @@ resource "aws_iam_policy" "store_user_boundary" {
     Version = "2012-10-17"
     Statement = concat(
       [for st in local.store_boundary_statements : st if var.store_bucket_prefix != ""],
+      [for st in local.store_writer_boundary_statements : st if var.store_bucket_prefix != "" && var.store_write_credentials],
       [for st in local.managed_boundary_statements : st if var.managed_fleets_enabled],
     )
   })

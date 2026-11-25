@@ -1,6 +1,9 @@
 package objstore
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // Provisioner is the backend seam (§3): everything the console needs a
 // backend to do, and nothing an app ever calls. Every method is idempotent —
@@ -32,4 +35,13 @@ type Provisioner interface {
 	DeleteBucket(ctx context.Context, name string) error
 	// DeleteUser removes the user's keys and inline policy first.
 	DeleteUser(ctx context.Context, user string) error
+	// EnsureWriter creates the store's writer user (writecred.go) under the
+	// store boundary if absent, and writes its inline policy: an overwrite,
+	// like EnsureUser's.
+	EnsureWriter(ctx context.Context, name, path, policy string) error
+	// MintSession mints a temporary credential for user, narrowed by the
+	// IAM session policy policy, lasting ttl. It never answers a lasting
+	// credential: a backend that cannot narrow a session answers
+	// ErrWriteCredentialsUnsupported. Session.Issued is the backend's clock.
+	MintSession(ctx context.Context, user, policy string, ttl time.Duration) (Session, error)
 }

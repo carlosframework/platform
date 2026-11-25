@@ -273,6 +273,8 @@ var linkedPolicies = map[string]linkedPolicy{
 	"GET /api/cli/apps/{account}/{app}/store/scan/object":                     linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/store/uploads":                        linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/store/uploads":                         linkedRefuse,
+	"POST /api/cli/apps/{account}/{app}/store/credentials":                    linkedRefuse,
+	"POST /api/cli/apps/{account}/{app}/store/credentials/revoke":             linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/store/versioning":                     linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/store/versioning":                      linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/store/versions":                        linkedRefuse,

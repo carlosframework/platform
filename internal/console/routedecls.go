@@ -1104,6 +1104,10 @@ var routeDecls = []routeDecl{
 	// Admin, as every member store verb; refused on a host-claim console.
 	{Pattern: "POST /api/cli/apps/{account}/{app}/store/uploads", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIStoreUploadsSet},
 	{Pattern: "GET /api/cli/apps/{account}/{app}/store/uploads", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIStoreUploadsGet},
+	// Write credentials (apistorecredentials.go): Service as well, because
+	// an app's backend mints one per recording (Paul, 2026-11-25).
+	{Pattern: "POST /api/cli/apps/{account}/{app}/store/credentials", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Service), Handler: (*Server).handleAPIStoreCredentials},
+	{Pattern: "POST /api/cli/apps/{account}/{app}/store/credentials/revoke", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Service), Handler: (*Server).handleAPIStoreCredentialsRevoke},
 	// Store versioning (apistoreversioning.go, store versioning spec §10.2).
 	// Turning it on is a person's act: the zero Set, so an app's own Admin
 	// service credential cannot choose its store's history policy. There is

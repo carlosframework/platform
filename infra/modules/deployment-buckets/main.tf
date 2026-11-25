@@ -237,6 +237,31 @@ resource "aws_s3_bucket_policy" "deployment_box_records" {
         Action    = ["s3:DeleteObject", "s3:DeleteObjectVersion"]
         Resource  = [for p in local.box_evidence_prefixes : "${aws_s3_bucket.deployment.arn}/${p}/*"]
       },
+      # The console floor for store write credentials (store write
+      # credential spec, 2026-11-25, §10): written once, create-only, by a
+      # console's first write-credential mint, and never deleted. An
+      # adopting box refuses a console build from before writers while it
+      # exists, so deleting it would reopen a rollback that leaves writers
+      # behind. Like the box evidence, storage enforces it, against every
+      # principal, so no box credential can remove or replace it.
+      {
+        Sid       = "ConsoleFloorsAreCreateOnly"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:PutObject"
+        Resource  = "${aws_s3_bucket.deployment.arn}/control/console-floors/*"
+        Condition = {
+          Null = { "s3:if-none-match" = "true" }
+          Bool = { "s3:ObjectCreationOperation" = "true" }
+        }
+      },
+      {
+        Sid       = "ConsoleFloorsAreNeverDeleted"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = ["s3:DeleteObject", "s3:DeleteObjectVersion"]
+        Resource  = "${aws_s3_bucket.deployment.arn}/control/console-floors/*"
+      },
       {
         Sid       = "OnlyBoxRolesWriteTerminationFences"
         Effect    = "Deny"

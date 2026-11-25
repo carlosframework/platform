@@ -46,7 +46,7 @@ import (
 	"github.com/carlosframework/platform/internal/objstore"
 )
 
-var storeUsage = `usage: carlos store <create|status|apply|approvals|approve|decline|grant|rotate|scan|uploads|versioning|versions|restore> [flags]
+var storeUsage = `usage: carlos store <create|status|apply|approvals|approve|decline|grant|rotate|credential|scan|uploads|versioning|versions|restore> [flags]
 
 
   create --app <a> [--env-prefix <PREFIX>] [--environment <e>] [--versioning [--keep-days <n>]]
@@ -80,6 +80,7 @@ var storeUsage = `usage: carlos store <create|status|apply|approvals|approve|dec
                           mint a fresh credential, leaving the old one live
                           until --finish deletes it. A member verb: spends
                           nothing new, so there is no operator gate here.
+` + storeCredentialText("store_usage") + `
   scan <sub-verb> --app <a>
                           virus scanning over the store's objects — off by
                           default. Run carlos store scan on its own to list
@@ -121,6 +122,7 @@ func storeCommand() *clireg.Node {
 			raw("status", cust, runStoreStatus),
 			raw("grant", op, runStoreGrant),
 			raw("rotate", cust, runStoreRotate),
+			rawErr("credential", cust, runStoreCredential),
 			raw("apply", cust, runStoreApply),
 			raw("approvals", op, runStoreApprovals),
 			raw("approve", op, runStoreApprove),

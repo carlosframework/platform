@@ -12,10 +12,10 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 |---|---:|
 | both | 48 |
 | partial | 9 |
-| gap | 68 |
+| gap | 69 |
 | cli-only | 20 |
 | console-only | 18 |
-| Total | 163 |
+| Total | 164 |
 
 ## account
 
@@ -243,6 +243,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | store-status | both | `store status` | `GET /a/{sqid}/apps/{app}/settings/{section}` |  |  |
 | store-apply | both | `store apply` | `GET /a/{sqid}/settings`<br>`POST /a/{sqid}/store/apply` |  |  |
 | store-rotate | gap | `store rotate` |  | [wp-email-storage](#wp-email-storage) |  |
+| store-credential | gap | `store credential` |  | [wp-email-storage](#wp-email-storage) |  |
 | store-scan | gap | `store scan request`<br>`store scan status`<br>`store scan grant`<br>`store scan revoke`<br>`store scan sweep`<br>`store scan enforce`<br>`store scan rotate-webhook-key` |  | [wp-email-storage](#wp-email-storage) |  |
 | store-uploads | gap | `store uploads enable`<br>`store uploads status`<br>`store uploads disable` |  | [wp-email-storage](#wp-email-storage) |  |
 | store-versioning | gap | `store versioning on`<br>`store versioning status`<br>`store versions`<br>`store restore` |  | [wp-email-storage](#wp-email-storage) | The console has no versioning page yet; store status shows whether it is on. |
@@ -332,6 +333,7 @@ Discussion #737.
 
 - `store-create` (storage), CLI has `store create`
 - `store-rotate` (storage), CLI has `store rotate`
+- `store-credential` (storage), CLI has `store credential`
 - `store-scan` (storage), CLI has `store scan request`, `store scan status`, `store scan grant`, `store scan revoke`, `store scan sweep`, `store scan enforce`, `store scan rotate-webhook-key`
 - `store-uploads` (storage), CLI has `store uploads enable`, `store uploads status`, `store uploads disable`
 - `store-versioning` (storage), CLI has `store versioning on`, `store versioning status`, `store versions`, `store restore`

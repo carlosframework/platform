@@ -61,6 +61,11 @@ type Deployment struct {
 	// re-walk of a versioned store must work whatever this says now. It
 	// gates only the console's doors that turn versioning on.
 	Versioning bool
+	// WriteCredentials is CARLOS_STORE_WRITE_CREDENTIALS=1: the deployment
+	// applied the region-host module's store_write_credentials grant, so its
+	// console may mint write credentials (writecred.go). Like Versioning,
+	// the walks do not read it; it gates only the console's doors.
+	WriteCredentials bool
 }
 
 // MintedBucket is the name a store gets when the deployment mints one — the
@@ -331,6 +336,16 @@ func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Depl
 	arn, err := p.EnsureUser(ctx, user, UserPath, "arn:aws:s3:::"+bucket, deny, rec.WritesDenied != nil)
 	if err != nil {
 		return nil, fmt.Errorf("objstore: ensure user %s: %w", user, err)
+	}
+	// 2a. the store's writer (writecred.go), if it has one: its policy
+	// carries the storage-grace Deny too, and this walk is how a change to
+	// writes_denied reaches it. A store with no bucket yet has no writer.
+	// A writer this store does not hold the claim for is not this walk's to
+	// touch (claimWriterName); the mint refuses to make one.
+	if rec.Provisioned != nil {
+		if err := claimRawConvergeWriterIn(ctx, s, p, acct, app, env, bucket); err != nil && !errors.Is(err, ErrStoreNameTaken) {
+			return nil, err
+		}
 	}
 	// 2b. versioning, for a store that already has its bucket. Before the
 	// short-circuit for the policy's reason: versioning is turned on for a
@@ -803,6 +818,34 @@ func claimRawTeardownIn(ctx context.Context, s release.Store, p Provisioner, sc 
 	} else if err := p.DeleteUser(ctx, user); err != nil {
 		return fmt.Errorf("objstore: delete user %s: %w", user, err)
 	}
+	// The store's writer (writecred.go), if it has one: the user (with its
+	// policy and any key a crashed mint left) and the name claim, when this
+	// store holds the claim, then the state object that names it. The claim
+	// is checked even with no state object: a first mint takes it before it
+	// writes anything else, and one that failed there leaves only the claim
+	// (Astra code round 2). Each step is idempotent, so a re-run after a
+	// failure between them converges, and the record, read first, still
+	// goes last. A colliding store's writer is that store's to tear down.
+	writer := WriterName(UserNameIn(acct, app, env))
+	held, err := holdsWriterName(ctx, s, acct, app, env)
+	if err != nil {
+		return fmt.Errorf("objstore: writer claim for %s/%s: %w", acct, app, err)
+	}
+	if held {
+		if err := p.DeleteUser(ctx, writer); err != nil {
+			return fmt.Errorf("objstore: delete writer %s: %w", writer, err)
+		}
+		if err := releaseName(ctx, s, userClaimKey(writer), acct, app, env); err != nil {
+			return fmt.Errorf("objstore: release writer claim %s: %w", writer, err)
+		}
+	}
+	if wc, _, err := GetWriteCredentialsIn(ctx, s, acct, app, env); err != nil {
+		return fmt.Errorf("objstore: read write credentials for %s/%s: %w", acct, app, err)
+	} else if wc != nil {
+		if err := s.Delete(ctx, WriteCredentialsKey(acct, app, env)); err != nil {
+			return fmt.Errorf("objstore: delete write credentials state for %s/%s: %w", acct, app, err)
+		}
+	}
 	// The delivered set goes even though the credentials behind it are already
 	// dead: leaving them would hand the app's next render a bucket name and a
 	// key that authenticate against nothing, which is harder to debug than an
@@ -830,8 +873,9 @@ func claimRawTeardownIn(ctx context.Context, s release.Store, p Provisioner, sc 
 	if err := unsetDelivered(ctx, s, acct, app, env, unsets); err != nil {
 		return err
 	}
-	// The scan sidecar, before the record. It is the only other object under
-	// this app's prefix that this package writes, and an orphan left behind
+	// The scan sidecar, before the record. With the write credentials state
+	// above, it is the only other object under this app's prefix that this
+	// package writes, and an orphan left behind
 	// makes the app NAME unusable: the claim gate refuses a name whose prefix
 	// still holds any key, and the box-side auto-purge never reaches it
 	// because the tombstone goes last. Delete is idempotent on an absent key,
