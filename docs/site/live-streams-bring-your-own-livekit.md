@@ -196,7 +196,7 @@ Authorization: Bearer <service token>
 {"key": "recordings/a1b2/stream-a1b2-2026-11-25T101500.mp4", "class": "long"}
 ```
 
-Ask for `"class": "long"` when the recording is longer than 10 minutes. A short job converts up to 10 minutes and reports `needs_long_class` for anything longer. A video track above 1080p also needs the long class. A long job converts up to 2 hours of video up to 1080p. A room composite recording is 720p at 30 frames a second, with Opus sound, unless you ask for other encoding options. Media conversion reads that MP4.
+Ask for `"class": "long"` when the recording is longer than 10 minutes. A short job converts up to 10 minutes and reports `needs_long_class` for anything longer. A video track above 1080p also needs the long class. A long job converts up to 3 hours of SDR video at or below 1080p. LiveKit Cloud limits a room-composite file to 3 hours. A room composite recording is 720p SDR at 30 frames a second, with Opus sound, unless you ask for other encoding options. Media conversion reads that MP4.
 
 Poll the job until it is `done`, save the output keys with the stream, and serve them as the page's [Serving](/docs/media-conversion#serving) section describes: the playlist and the MP4 from your app's own origin, side by side.
 
@@ -232,4 +232,3 @@ The platform bills your account as usual for the instance, the recording's stora
 ## Not yet supported
 
 - **A credential that can only write recordings.** LiveKit needs your store's one credential, which can also read, overwrite and delete every other object in the store. The platform can't yet give an app a narrower credential to hand to a third party.
-- **Converting recordings longer than 2 hours.** LiveKit Cloud limits a room-composite file to 3 hours, and media conversion converts up to 2 hours of video up to 1080p. To keep a longer stream playable, stop the recording and start a new one before it reaches 2 hours. Each part converts on its own.

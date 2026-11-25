@@ -16,6 +16,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/media"
 	"github.com/carlosframework/platform/internal/media/mediatest"
+	"github.com/carlosframework/platform/internal/mediahandler"
 )
 
 var (
@@ -2206,7 +2207,7 @@ func TestLongVideoReservesTwice(t *testing.T) {
 		key, preset, class string
 		want               int64
 	}{
-		{"uploads/long.mov", video, media.ClassLong, 20 * (2 * time.Hour).Milliseconds()},
+		{"uploads/long.mov", video, media.ClassLong, 20 * (3 * time.Hour).Milliseconds()},
 		{"uploads/short.mov", video, "", 10 * ((15 * time.Minute).Milliseconds() + stop)},
 		{"uploads/long.m4a", audio, media.ClassLong, 1 * (8 * time.Hour).Milliseconds()},
 	} {
@@ -2261,5 +2262,120 @@ func TestLegacyRowsKeepTheirWeight(t *testing.T) {
 	}
 	if want := int64(10*60000 + 1*600000); u.Charged != want {
 		t.Fatalf("legacy rows charged %d units, want %d", u.Charged, want)
+	}
+}
+
+// TestThreeHourSDRConverts (spec §11 A9, Paul 2026-11-25: LiveKit Cloud
+// records up to 3 hours a file): with the default limits a long video is
+// granted 3 hours and reserved at weight 2, 360 allowance minutes; its
+// payload names the three maximums; the codec's own probe check, given
+// that payload, converts 3 hours of SDR up to 1080p and refuses 1 ms more,
+// while HDR up to 1080p keeps 75 minutes and above 1080p keeps 30. Done at
+// 3 hours of 1080p, the job is charged 180 minutes at weight 1.
+func TestThreeHourSDRConverts(t *testing.T) {
+	h := newHarness(t, "", nil)
+	j := h.submit("acct1", "shop", "uploads/stream.mp4", video, media.ClassLong, 3<<30)
+	r, task := h.run(j)
+	if r.GrantedS != 3*3600 || r.DeadlineS != 50*60 {
+		t.Fatalf("granted %d s, deadline %d s; want 10800 and 3000", r.GrantedS, r.DeadlineS)
+	}
+	if u := h.usage("acct1", h.now); u.Reserved != 20*(3*time.Hour).Milliseconds() || u.Charged != 0 {
+		t.Fatalf("usage %+v, want 360 minutes reserved", u)
+	}
+	req := h.eng.Requests(r.Execution)
+	var p media.Payload
+	if len(req) != 1 || json.Unmarshal(req[0].Payload, &p) != nil {
+		t.Fatalf("run requests %+v", req)
+	}
+	want := media.JobLimits{SourceBytes: 40 << 30, GrantedMS: 10_800_000, GrantedBy: grantedByClass,
+		MaxMS: 10_800_000, MaxHDRMS: 4_500_000, MaxHiMS: 1_800_000, OutputBytes: media.MaxPutBytes}
+	if p.Limits != want {
+		t.Fatalf("payload limits %+v, want %+v", p.Limits, want)
+	}
+	for _, c := range []struct {
+		name          string
+		width, height int
+		transfer, sec string
+		want          string
+	}{
+		{"3 h of 1080p SDR", 1920, 1080, "bt709", "10800.000000", ""},
+		{"3 h and 1 ms of 1080p SDR", 1920, 1080, "bt709", "10800.001000", media.CodeSourceTooLong},
+		{"3 h of portrait 720p", 720, 1280, "", "10800.000000", ""},
+		{"3 h and 1 ms of portrait 720p", 720, 1280, "", "10800.001000", media.CodeSourceTooLong},
+		{"76 min of 1080p SDR", 1920, 1080, "bt709", "4560.000000", ""},
+		{"75 min of 1080p HLG", 1920, 1080, "arib-std-b67", "4500.000000", ""},
+		{"75 min and 1 ms of 1080p HLG", 1920, 1080, "arib-std-b67", "4500.001000", media.CodeSourceTooLong},
+		{"75 min and 1 ms of 1080p PQ", 1080, 1920, "smpte2084", "4500.001000", media.CodeSourceTooLong},
+		{"30 min of 4K", 3840, 2160, "bt709", "1800.000000", ""},
+		{"30 min and 1 ms of 4K", 3840, 2160, "bt709", "1800.001000", media.CodeSourceTooLong},
+		{"30 min and 1 ms of 1440p", 2560, 1440, "", "1800.001000", media.CodeSourceTooLong},
+	} {
+		probe := fmt.Sprintf(`{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":%d,"height":%d,`+
+			`"avg_frame_rate":"30/1","r_frame_rate":"30/1","color_transfer":%q}],"format":{"duration":%q}}`, c.width, c.height, c.transfer, c.sec)
+		res, refused := mediahandler.ProbeFailure(r.Execution, video, p.Limits, []byte(probe))
+		switch {
+		case c.want == "" && refused:
+			t.Errorf("%s: refused %s, want it to convert", c.name, res.Error)
+		case c.want != "" && (!refused || res.Error != c.want):
+			t.Errorf("%s: refused %v with %q, want %s", c.name, refused, res.Error, c.want)
+		}
+	}
+	h.now = h.now.Add(32 * time.Minute)
+	h.codecSucceedsAt(r, (3 * time.Hour).Milliseconds(), 1920, 1080)
+	h.finish(task, media.ExitDone)
+	h.track()
+	got := h.row(j)
+	if got.State != stateDone || got.SourceMS != 10_800_000 || got.WeightTenths != 10 {
+		t.Fatalf("done row: %s source %d ms weight %d", got.State, got.SourceMS, got.WeightTenths)
+	}
+	if m, err := h.jobs.ChargedMinutes(tctx, "acct1", h.now); err != nil || m != 180 {
+		t.Fatalf("charged %d minutes, want 180 (%v)", m, err)
+	}
+}
+
+// TestThreeHourGrantFitsTwiceTheAllowance (spec §7.3, §11 A7 and A9): a
+// long video reserves at weight 2, so 3 hours need 360 allowance minutes
+// free. An account with a limit of 180 (R = 360) is granted the full 3
+// hours with a reservation of exactly twice its limit, and nothing else of
+// its fits until that settles; at 179 (R = 358) the allowance grants 179
+// minutes, and the codec answers allowance_exceeded for 3 hours of SDR.
+// A 3-hour done job charges 180 minutes, under the door's 402 at twice
+// 180.
+func TestThreeHourGrantFitsTwiceTheAllowance(t *testing.T) {
+	h := newHarness(t, "account_long=2,long=4", map[string]int64{"acct1": 180, "acct2": 179})
+	a := h.submit("acct1", "shop", "uploads/stream-1.mp4", video, media.ClassLong, 3<<30)
+	ra, task := h.run(a)
+	if ra.GrantedS != 10800 || ra.DeadlineS != 3000 {
+		t.Fatalf("limit 180: granted %d s, deadline %d s; want 10800 and 3000", ra.GrantedS, ra.DeadlineS)
+	}
+	if u := h.usage("acct1", h.now); u.Charged+u.Reserved != 2*180*unitsPerMinute {
+		t.Fatalf("limit 180: usage %+v, want exactly twice the limit", u)
+	}
+	b := h.submit("acct1", "shop", "uploads/stream-2.mp4", video, media.ClassLong, 3<<30)
+	if h.dispatch(media.ClassLong) != nil || h.row(b).State != stateQueued {
+		t.Fatal("a second long video dispatched with R = 0")
+	}
+	h.now = h.now.Add(32 * time.Minute)
+	h.codecSucceedsAt(ra, (3 * time.Hour).Milliseconds(), 1920, 1080)
+	h.finish(task, media.ExitDone)
+	h.track()
+	if m, err := h.jobs.ChargedMinutes(tctx, "acct1", h.now); err != nil || m != 180 || m/2 >= 180 {
+		t.Fatalf("limit 180: charged %d minutes, want 180, under the 402 at 360 (%v)", m, err)
+	}
+
+	c := h.submit("acct2", "shop", "uploads/stream-3.mp4", video, media.ClassLong, 3<<30)
+	rc, _ := h.run(c)
+	if rc.GrantedS != 179*60 || rc.DeadlineS != 3000 {
+		t.Fatalf("limit 179: granted %d s, deadline %d s; want 10740 and 3000", rc.GrantedS, rc.DeadlineS)
+	}
+	var p media.Payload
+	if req := h.eng.Requests(rc.Execution); len(req) != 1 || json.Unmarshal(req[0].Payload, &p) != nil ||
+		p.Limits.GrantedMS != 179*60000 || p.Limits.GrantedBy != grantedByAllowance || p.Limits.MaxMS != 10_800_000 {
+		t.Fatalf("limit 179: payload limits %+v", p.Limits)
+	}
+	probe := []byte(`{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080,` +
+		`"avg_frame_rate":"30/1","r_frame_rate":"30/1"}],"format":{"duration":"10800.000000"}}`)
+	if res, refused := mediahandler.ProbeFailure(rc.Execution, video, p.Limits, probe); !refused || res.Error != media.CodeAllowanceExceeded {
+		t.Fatalf("limit 179, 3 h of SDR: refused %v with %q, want allowance_exceeded", refused, res.Error)
 	}
 }

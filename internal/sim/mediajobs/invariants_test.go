@@ -60,6 +60,16 @@ import (
 //     0.1 for audio; a settled row is charged at the weight its row
 //     stores, which is never above that reservation weight and is 2 only
 //     on a long video whose codec reported a source above 1080p.
+//   - I8 (grant, spec §7.3, §11 A2 and A9). Every dispatched row's
+//     granted_s is at most its class's granted figure (the deployment's
+//     video_max or audio_max on a long row) and its deadline_s at most
+//     its class's deadline, so no reservation passes what its class can
+//     cost; a done row's source_ms is at most its granted_s, so its
+//     charge is at most w × granted_s. Every Run that was not rejected
+//     carries the row's grant and the deployment's maximums in its
+//     payload: GrantedMS is granted_s, so the codec converts and reports
+//     no more than was reserved, and MaxMS, MaxHDRMS and MaxHiMS are the
+//     configured duration maximums for the preset.
 //   - I3 (weight). A charged row settles at weight 2 exactly when it is a
 //     long video and the job table read, in the step it settled, a result
 //     whose source facts its codec wrote above 1080p. Any other charged
@@ -542,6 +552,7 @@ func check(w *world) {
 			}
 		}
 	}
+	checkGrants(w, rows)
 	for _, a := range accounts {
 		if limit := w.allowance[a]; limit > 0 {
 			if most := 2 * limit * 600000; used[a] > most {
@@ -554,6 +565,9 @@ func check(w *world) {
 			r.Checked = true
 			if r.Misconfigured != "" {
 				w.fail("I8", "an execution of %s was run on a revision refused for %s", r.Class, r.Misconfigured)
+			}
+			if row, ok := byExec[r.Execution]; ok && !r.Rejected {
+				w.checkPayload(row)
 			}
 			if row, ok := byExec[r.Execution]; ok && r.At.Sub(time.UnixMilli(row.DispatchedAt)) > media.GrantMintSlack {
 				w.fail("I1", "row %s's execution was run %s after its dispatch, past the %s the pass's bounds allow", shortID(row.JobID), r.At.Sub(time.UnixMilli(row.DispatchedAt)), media.GrantMintSlack)
@@ -709,4 +723,48 @@ func (w *world) checkPrune(prune func() error) error {
 		}
 	}
 	return nil
+}
+
+// checkGrants is I8 (grant) over the rows: each dispatched row's grant and
+// deadline within its class's figures, and a done row's source no longer
+// than its grant.
+func checkGrants(w *world, rows []row) {
+	for _, r := range rows {
+		if r.Execution == "" {
+			continue
+		}
+		k := media.ClassKey{Preset: r.Preset, Class: r.Class}
+		spec, ok := media.Class(k)
+		if !ok {
+			w.fail("I8", "row %s was dispatched in class %s, which has no row", shortID(r.JobID), k)
+			continue
+		}
+		if most := w.limits.Granted(k).Milliseconds(); r.GrantedS*1000 > most {
+			w.fail("I8", "row %s %s was granted %d s, over its class's %d ms", shortID(r.JobID), k, r.GrantedS, most)
+		}
+		if most := min(spec.Deadline, media.MaxDeadline).Milliseconds(); r.DeadlineS*1000 > most {
+			w.fail("I8", "row %s %s has a deadline of %d s, over its class's %d ms", shortID(r.JobID), k, r.DeadlineS, most)
+		}
+		if r.State == "done" && r.SourceMS > r.GrantedS*1000 {
+			w.fail("I8", "row %s is done with a %d ms source, longer than its %d s grant", shortID(r.JobID), r.SourceMS, r.GrantedS)
+		}
+	}
+}
+
+// checkPayload is I8 (grant) for one Run: the payload's limits are the
+// row's grant and the deployment's duration maximums for its preset.
+func (w *world) checkPayload(r row) {
+	_, p, ok := w.lastRequest(r.Execution)
+	if !ok {
+		return // lastRequest reported a payload that does not decode
+	}
+	maxMS, hdrMS, hiMS := w.limits.AudioMax.Milliseconds(), int64(0), int64(0)
+	if r.Preset == media.PresetVideo720p {
+		maxMS, hdrMS, hiMS = w.limits.VideoMax.Milliseconds(), w.limits.MaxHDR().Milliseconds(), w.limits.VideoMaxHi.Milliseconds()
+	}
+	l := p.Limits
+	if l.GrantedMS != r.GrantedS*1000 || l.MaxMS != maxMS || l.MaxHDRMS != hdrMS || l.MaxHiMS != hiMS {
+		w.fail("I8", "execution %s's payload grants %d ms with maximums %d, %d and %d ms; its row was granted %d s, and the deployment's maximums are %d, %d and %d ms",
+			shortID(r.Execution), l.GrantedMS, l.MaxMS, l.MaxHDRMS, l.MaxHiMS, r.GrantedS, maxMS, hdrMS, hiMS)
+	}
 }

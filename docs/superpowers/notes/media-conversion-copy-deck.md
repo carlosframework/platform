@@ -514,7 +514,7 @@ row is applied to the page verbatim.
 | `docs.media.limits.5` | \| `audio-aac` \| sources up to 256 MiB \| 2 hours \| 10 minutes \| 50 minutes \| |
 | `docs.media.limits.6` | A video above 1080p converts only in the long class. The short class refuses it with `needs_long_class`, however short it is. A long job converts up to the preset's maximum: | (approved, Luna pass 6)
 | `docs.media.limits.7` | \| \| `video-720p` \| `audio-aac` \| |
-| `docs.media.limits.8` | \| Length, sources up to 1080p \| 2 hours \| 8 hours \| |
+| `docs.media.limits.8` | \| Length, sources up to 1080p \| 3 hours \| 8 hours \| | (approved, Luna pass 7; spec §11 A9, was 2 hours)
 | `docs.media.limits.8a` | \| Length, HDR sources up to 1080p \| 75 minutes \| \| | (approved, Luna pass 6)
 | `docs.media.limits.9` | \| Length, sources above 1080p \| 30 minutes \| \| |
 | `docs.media.limits.10` | \| Source size \| 40 GiB \| 10 GiB \| |
@@ -547,6 +547,19 @@ carries them yet (plan 3 writes it); the pack's price is left out.
 | `docs.plans.media.ceiling` | - **Media minutes.** At twice your account's monthly media allowance, new conversions are refused with `402` until the 1st of the UTC month, or until you buy a media pack or move to a larger plan. This does not wait for notice. Conversions already running finish. |
 | `docs.plans.media.notice` | Apart from the ceilings above (email, storage, bandwidth, PDFs and media minutes at twice their limits), whatever acts after grace starts only once grace has ended and an owner received notice at least 3 days earlier. (only the parenthesis changed) |
 | `docs.readme.media` | For video and audio, [media conversion](docs/site/media-conversion.md) runs in the region of the app's store, and a store in a region with no conversion engine is refused rather than converted elsewhere. (README.md, after the PDF service sentence) |
+
+### LiveKit live streams page (spec §11 A9)
+
+`docs/site/live-streams-bring-your-own-livekit.md`, carried onto this
+branch from `docs-live-byo-livekit` (its own Luna pass:
+`LUNA-DOCS-BRIEF-live-byo-livekit.md`). Only the rows A9 changes are here,
+approved by Luna pass 7 (`LUNA-COPY-BRIEF-media-conversion-7.md`, result
+`LUNA-COPY-RESULT-media-conversion-7.md`), applied verbatim.
+
+| Key | Text |
+|---|---|
+| `docs.livekit.convert.2` | Ask for `"class": "long"` when the recording is longer than 10 minutes. A short job converts up to 10 minutes and reports `needs_long_class` for anything longer. A video track above 1080p also needs the long class. A long job converts up to 3 hours of SDR video at or below 1080p. LiveKit Cloud limits a room-composite file to 3 hours. A room composite recording is 720p SDR at 30 frames a second, with Opus sound, unless you ask for other encoding options. Media conversion reads that MP4. | (approved, Luna pass 7; A9, was "up to 2 hours")
+| `docs.livekit.unsupported.long` | (removed by A9: the "Not yet supported" item "Converting recordings longer than 2 hours", which told streamers to stop and restart a recording before 2 hours) |
 
 ## The engine binary (plan 3)
 

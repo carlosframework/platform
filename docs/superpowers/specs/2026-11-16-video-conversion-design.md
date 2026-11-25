@@ -173,9 +173,9 @@ belong to one execution:
 `<etag>` is the source's ETag without quotes
 (`internal/objstore/clamav.go:517`). Each PUT is create-only (`If-None-Match:
 *`, signed). **Every output stays under the 5 GB a single PUT carries (paul
-R-X):** two hours of video at the bitrate ceiling is about 2.4 GB, and eight
-hours of audio about 0.5 GB; the handler fails `output_too_large` rather than
-exceed it. A later ladder preset is a sibling directory. The app learns the
+R-X):** three hours of video at the bitrate ceiling is about 3.5 GB
+(§11 A9), and eight hours of audio about 0.5 GB; the handler fails
+`output_too_large` rather than exceed it. A later ladder preset is a sibling directory. The app learns the
 keys from the job (§5.2); no platform code reads the tenant's bucket to learn
 what was converted, and there is no `result.json` **(my call under R-C: it
 added a writer and no authority)**.
@@ -671,11 +671,12 @@ the probe with `needs_long_class`, and the app submits it again with
 `"class": "long"`: a new job, since requeue was cut. Ephemeral storage is 20
 GiB, or the source size plus 8 GiB when that is more.
 
-**Maximums (the spike's values, §11 A7; estimates before it).**
+**Maximums (the spike's values, §11 A7, and three hours of SDR, A9;
+estimates before them).**
 
 | | `video-720p` | `audio-aac` |
 |---|---|---|
-| Duration, sources up to 1080p | 2 hours | 8 hours |
+| Duration, sources up to 1080p (video: SDR, A9) | 3 hours | 8 hours |
 | Duration, HDR sources up to 1080p (A7) | 75 minutes | |
 | Duration, sources above 1080p | 30 minutes | |
 | Source size | 40 GiB | 10 GiB |
@@ -1141,6 +1142,111 @@ the outputs. Store destroy gains the refusal of §5.3.
     `checkOutputs`), and no rule of ours reaches. S3 offers no way to
     refuse such a completion; closing it would need a platform rule on
     tenant buckets or a sweep of `derived/`, both outside this amendment.
+- **A9, three hours of SDR video** (Paul, 2026-11-25). LiveKit Cloud
+  records up to 3 hours per file, so `video_max` (SDR sources up to
+  1080p) rises from 2 hours to 3. `video_max_hdr` stays 75 minutes,
+  `video_max_hi` 30 minutes, and the deadline (50 minutes), the grant
+  (one hour, R-K), the classes and `video_bytes` (40 GiB) are unchanged.
+  Where this differs from §5.1, §7.1, A7 or decision 5, it overrides
+  them.
+  - **The fit, by plan 1 Task 5 Step 4's rule.** `D = (40 min - t_start -
+    S/B) x v`, rounded down to 15 minutes, with the spike's `t_start`
+    31.7 s (p95), `B` 95.3 MB/s (p5) and `S` 40 GiB, so the download is
+    450.7 s and 1,917.6 s remain for the encode. The spike has two
+    long-class 1080p SDR runs at `medium`: the 1-hour source at 5.85
+    times real time and the 30 GiB, 1 h 43 min source at 5.42. At 5.85, D
+    is 187.0 minutes, which rounds down to 180: 3 hours fit, with no
+    15-minute step to spare. At 5.42, D is 173.2 minutes, which rounds
+    down to 165: 3 hours do not fit the 40-minute rule, by one step.
+  - **The whole run against the deadline and the grant** (Astra round 1,
+    P2-1 and P2-2). The rule counts only the start, the download and the
+    encode; its 10 minutes below the deadline are the margin for the rest.
+    The whole run, timed from the `deadline` container's start, which the
+    codec's `START` dependency puts first, is: the 450.7 s download, the
+    probe at its own 60 s bound (§6), the encode, the media file's upload
+    at the output ceiling (2,500 kbit/s of video and 128 kbit/s of audio
+    for 3 hours is 3.55 GB, sent at `B`: 37.2 s; the spike sent 1.66 GB
+    in 14.5 s), and 30 s for the poster, the playlist and the three small
+    PUTs (the poster took at most 0.9 s in the spike, and the others are
+    kilobytes). At 5.42 that is 2,570.5 s, or 42.8 minutes; at 5.85, 40.4
+    minutes. The window is the `deadline` container's sleep
+    (`media.DeadlineSleep`): the class's 50 minutes held to `MaxDeadline`,
+    or the grant's expiry less the 30 s stop grace if that comes first.
+    The grant is minted before `RunTask`; with at most 60 s for the
+    presign and `RunTask` calls (their call bounds) and the 31.7 s start,
+    which includes the image pull, the expiry less the grace falls 58.0
+    minutes after the container starts, so the 50-minute deadline is the
+    one that binds. The slower run ends 7.2 minutes inside it, and 44.4
+    minutes after the mint (44.9 with the stop grace) against the one-hour
+    grant. `GrantMintSlack` bounds how long after dispatch the grant may
+    be minted, not the grant's own hour, so it takes nothing from the
+    window. So 3 hours end inside the deadline and the grant on both runs,
+    and inside the plan's 40-minute rule only on the faster one.
+    `TestDefaultMaximumsFitTheLongClass` checks the rule and this window
+    for each default maximum, through `DeadlineSleep` and `MaxDeadline`,
+    and shows that a 40-minute deadline cap or a 42-minute grant would
+    refuse 3 hours.
+  - **The binding term is the 40 GiB size limit.** The download of `S` is
+    7.5 minutes of the 40. At 5.42 the rule reaches 3 hours for sources up
+    to 33.3 GiB (30 GiB in 5 GiB steps), and every 3-hour source smaller
+    than that fits the rule on either run. A 40 GiB, 3-hour source is
+    about 32 Mbit/s, far above a 720p room composite from LiveKit, whose
+    download takes well under a minute. `video_bytes` stays 40 GiB; an
+    operator who wants the rule to hold on the slower run for every
+    admitted source can set it to 30 GiB.
+  - **What a slow host costs.** The spike saw one short-class cell vary
+    by up to 45 % between Fargate hosts, and each long-class cell ran
+    once. By the whole-run estimate above, 3 hours of SDR miss the
+    deadline below about 4.46 times real time with a 40 GiB source, and
+    below about 3.82 with a 4 GB one. These are estimates from one run of
+    each long cell, not measurements. A
+    run that misses it fails `deadline_exceeded` and is charged its
+    engine time, about 50.5 minutes at weight 1, as any overrun is.
+  - **Outputs and storage.** 3 hours at the ceiling is 3.55 GB, under the
+    5 GB of one PUT (`output_too_large` is unchanged); the playlist has
+    about 2,700 entries, far under its 4 MiB bound; ephemeral storage
+    (the source plus 8 GiB, at least 20 GiB) holds the output.
+  - **Billing and the reservation.** A long video row is still reserved
+    at weight 2 before its probe (A7), so a 3-hour grant holds `2 x
+    max(180, 50.5)` = 360 allowance minutes while it runs, where 2 hours
+    held 240. A done 3-hour SDR job up to 1080p is charged 180. The
+    dispatch fit (§7.3) already grants `min(3 h, R/2)` and fits the
+    deadline to `R/2` less the stop grace, so an account needs 360
+    minutes free below twice its limit for the full 3 hours (a limit of
+    180 with nothing used is exactly enough). With less, the allowance
+    grants less and a longer source exits `allowance_exceeded` at the
+    probe, charged the minutes used so far. On the proposed plans, Free
+    (30) is granted at most 30 minutes, as before, and Personal (600)
+    the full 3 hours while 360 of its 1,200 remain. The door's 402 reads
+    settled charges at twice the limit and is unchanged. An `engine_lost`
+    row is still charged its full bound, `deadline_s` plus the stop
+    grace. None of this needs a code change; the simulation's I8 gains
+    grant checks (a row's grant and deadline within its class's figures,
+    a done row's source no longer than its grant, and each Run's payload
+    carrying the row's grant and the deployment's maximums) and a
+    3-hour witness.
+  - **Mixed versions and settings.** The maximum travels in the payload's
+    existing `d` field and the codec enforces whatever it is sent, so no
+    payload version changes: an older image converts 3 hours from a newer
+    console, and an older console keeps sending 2 hours. A deployment
+    that sets `video_max` in `CARLOS_MEDIA_LIMITS` keeps its own value.
+  - **Open: a recording stopped at LiveKit's limit (unverified).** The
+    probe refuses a source 1 ms over the maximum. A room composite that
+    LiveKit ends at its 3-hour limit (`EGRESS_LIMIT_REACHED`) may report a
+    container duration a little over 3 hours, and would then be refused
+    `source_too_long`. One real recording run to the limit settles it.
+    If it runs over, the remedy is a small margin on `video_max` (the
+    unrounded rule at 5.85 allows 187 minutes), which is Paul's call; the
+    LiveKit page does not promise that a file at the limit converts.
+  - **Review.** Astra round 1 of 3 (brief
+    `docs/superpowers/reviews/CODEX-REVIEW-BRIEF-media-three-hour-sdr.md`,
+    findings `CODEX-FINDINGS-media-three-hour-sdr.md` beside it): READY
+    AFTER FIXES, no P1, two P2s in one fault family, the execution
+    window's accounting. P2-1 (the run omitted the probe and the small
+    outputs, and mixed clock origins) and P2-2 (the fit test ignored
+    `MaxDeadline` and the grant's expiry) are fixed above and in the
+    test, without another round (stopping rule 1). It found the census
+    clean and judged the open LiveKit point not blocking.
 
 ## 12. Decisions for Paul
 

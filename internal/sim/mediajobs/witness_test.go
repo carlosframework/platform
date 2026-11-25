@@ -610,6 +610,50 @@ func TestWitnessAbove1080pWeighsTwice(t *testing.T) {
 	}
 }
 
+// TestWitnessThreeHourSDR (spec §11 A9): with the default limits, an
+// account with a limit of 180 (R = 360 minutes) runs a long video, which
+// reserves at weight 2 and so is granted the full 3 hours, exactly twice
+// the limit; its codec reports 3 hours of 1080p SDR, charged 180 at
+// weight 1. A codec reporting 1 ms over its 3-hour grant fails the job,
+// and the charge stays inside the reservation. Every step is checked
+// against I1 to I9, the payload's grant and maximums among them.
+func TestWitnessThreeHourSDR(t *testing.T) {
+	w := newWitness(t, "", map[string]int64{"acct1": 180})
+	w.object(shop, "uploads/stream-1.mp4", 3<<30)
+	job, task := w.runJob(t, shop, "uploads/stream-1.mp4", video, media.ClassLong)
+	r := w.rowOf(t, shop, job.ID)
+	if r.GrantedS != 10800 || r.DeadlineS != 3000 || reservation(r) != 2*180*600000 {
+		t.Fatalf("long video: granted %d s, deadline %d s, reserved %d", r.GrantedS, r.DeadlineS, reservation(r))
+	}
+	if _, p, _ := w.lastRequest(r.Execution); p.Limits.GrantedMS != 10_800_000 || p.Limits.MaxMS != 10_800_000 ||
+		p.Limits.MaxHDRMS != 4_500_000 || p.Limits.MaxHiMS != 1_800_000 {
+		t.Fatalf("payload limits %+v", p.Limits)
+	}
+	w.now = w.now.Add(32 * time.Minute)
+	w.codecSucceedsAs(r.Execution, (3 * time.Hour).Milliseconds(), 0, sourcePicture{1920, 1080, false})
+	w.finish(t, task, media.ExitDone)
+	w.track(t)
+	r = w.rowOf(t, shop, job.ID)
+	if r.State != "done" || r.SourceMS != 10_800_000 || r.WeightTenths != 10 || charge(r) != 180*600000 {
+		t.Fatalf("3 h done: %s source %d weight %d charge %d", r.State, r.SourceMS, r.WeightTenths, charge(r))
+	}
+	if m, err := w.jobs.ChargedMinutes(ctx, "acct1", w.now); err != nil || m != 180 {
+		t.Fatalf("charged %d minutes, want 180 (%v)", m, err)
+	}
+
+	other := appRef{"acct2", "shop"}
+	w.object(other, "uploads/stream-2.mp4", 3<<30)
+	oj, ot := w.runJob(t, other, "uploads/stream-2.mp4", video, media.ClassLong)
+	or := w.rowOf(t, other, oj.ID)
+	w.now = w.now.Add(32 * time.Minute)
+	w.codecSucceedsAs(or.Execution, (3*time.Hour).Milliseconds()+1, 0, sourcePicture{1920, 1080, false})
+	w.finish(t, ot, media.ExitDone)
+	w.track(t)
+	if or = w.rowOf(t, other, oj.ID); or.State != "failed" || or.SourceMS != 0 || charge(or) > reservation(or) {
+		t.Fatalf("1 ms over the grant: %s %q source %d charge %d reservation %d", or.State, or.Error, or.SourceMS, charge(or), reservation(or))
+	}
+}
+
 // TestWitnessRetiredBeforeAndAfterTheRead (spec §11 A7; Astra round 1,
 // P2-1): a long 4K video whose app is retired after the job table read its
 // result settles failed retired at weight 2, the weight of the facts it
@@ -870,7 +914,7 @@ func TestCheckerCatchesEachInvariant(t *testing.T) {
 			f.w.insertRow(x)
 			f.w.engine.SetLag(mediatest.Lag{Create: 5 * time.Minute})
 			f.w.engine.Script(mediatest.RunAmbiguousCreatedLate)
-			if _, err := f.w.rec.Run(ctx, media.RunRequest{Execution: x.Execution, Class: media.ClassKey{Preset: video, Class: media.ClassShort}}); err == nil {
+			if _, err := f.w.rec.Run(ctx, media.RunRequest{Execution: x.Execution, Class: media.ClassKey{Preset: video, Class: media.ClassShort}, Payload: f.w.payloadFor(t, x, nil)}); err == nil {
 				t.Fatal("the scripted ambiguous answer did not happen")
 			}
 			check(f.w)
@@ -914,6 +958,37 @@ func TestCheckerCatchesEachInvariant(t *testing.T) {
 			x.JobID = media.JobID(x.Key, x.ETag, video, media.ClassLong)
 			x.Execution, x.GrantedS, x.DeadlineS = strings.Repeat("8", 32), 7200, 3000
 			f.w.insertRow(x)
+		}},
+		{"I8", "a long video granted past the video maximum", func(t *testing.T, f fixture) {
+			x := f.r
+			x.Class, x.TaskARN, x.Key = media.ClassLong, "", "uploads/clip-6.mov"
+			x.JobID = media.JobID(x.Key, x.ETag, video, media.ClassLong)
+			x.Execution, x.GrantedS, x.DeadlineS = strings.Repeat("9", 32), int64(f.w.limits.VideoMax/time.Second)+1, 3000
+			f.w.insertRow(x)
+		}},
+		{"I8", "a long video with a deadline past its class's", func(t *testing.T, f fixture) {
+			x := f.r
+			x.Class, x.TaskARN, x.Key = media.ClassLong, "", "uploads/clip-6.mov"
+			x.JobID = media.JobID(x.Key, x.ETag, video, media.ClassLong)
+			x.Execution, x.GrantedS, x.DeadlineS = strings.Repeat("9", 32), 600, 3001
+			f.w.insertRow(x)
+		}},
+		{"I8", "a done row with a source longer than its grant", func(t *testing.T, f fixture) {
+			f.w.exec(t, `UPDATE media_jobs SET granted_s = ? WHERE job_id = ?`, f.d.SourceMS/1000-1, f.d.JobID)
+		}},
+		{"I8", "a Run whose payload grants more than its row", func(t *testing.T, f fixture) {
+			b := f.w.payloadFor(t, f.r, func(l *media.JobLimits) { l.GrantedMS++ })
+			f.w.engine.Script(mediatest.RunAmbiguousNotCreated)
+			if _, err := f.w.rec.Run(ctx, media.RunRequest{Execution: f.r.Execution, Class: media.ClassKey{Preset: video, Class: media.ClassShort}, Payload: b}); err == nil {
+				t.Fatal("the scripted transport error did not happen")
+			}
+		}},
+		{"I8", "a Run whose payload names a shorter video maximum", func(t *testing.T, f fixture) {
+			b := f.w.payloadFor(t, f.r, func(l *media.JobLimits) { l.MaxMS -= 60000 })
+			f.w.engine.Script(mediatest.RunAmbiguousNotCreated)
+			if _, err := f.w.rec.Run(ctx, media.RunRequest{Execution: f.r.Execution, Class: media.ClassKey{Preset: video, Class: media.ClassShort}, Payload: b}); err == nil {
+				t.Fatal("the scripted transport error did not happen")
+			}
 		}},
 		{"I1", "an execution Run more than GrantMintSlack after its dispatch", func(t *testing.T, f fixture) {
 			f.w.now = f.w.now.Add(media.GrantMintSlack + time.Second)
@@ -971,6 +1046,25 @@ func TestCheckerCatchesEachInvariant(t *testing.T) {
 			}
 		})
 	}
+}
+
+// payloadFor is a Run payload for row r's execution as the job table
+// writes its limits (I8, grant): r's grant and the deployment's
+// maximums, edited by mutate when it is not nil.
+func (w *world) payloadFor(t *testing.T, r row, mutate func(*media.JobLimits)) []byte {
+	t.Helper()
+	l := media.JobLimits{GrantedMS: r.GrantedS * 1000, MaxMS: w.limits.AudioMax.Milliseconds()}
+	if r.Preset == video {
+		l.MaxMS, l.MaxHDRMS, l.MaxHiMS = w.limits.VideoMax.Milliseconds(), w.limits.MaxHDR().Milliseconds(), w.limits.VideoMaxHi.Milliseconds()
+	}
+	if mutate != nil {
+		mutate(&l)
+	}
+	b, err := json.Marshal(media.Payload{V: media.PayloadVersion, Execution: r.Execution, Preset: r.Preset, Limits: l})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
 
 // settledFailed is a video row of class that failed engine_failed and

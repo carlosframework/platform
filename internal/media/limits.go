@@ -11,6 +11,13 @@ import (
 // per-file maximums (spec §7.1), the per-account allowance used when there
 // is no plan catalog (§7.3), and the fair-use figures (§7.2).
 //
+// VideoMax is 3 hours (spec §11 A9, Paul 2026-11-25), so a LiveKit Cloud
+// recording, up to 3 hours a file, converts in one job: at the spike's
+// 5.85 times real time for 1080p SDR on the long class, 3 hours fit the
+// plan's 40-minute rule with a 40 GiB source, and at its slowest SDR run
+// (5.42) they still end inside the 50-minute deadline.
+// TestDefaultMaximumsFitTheLongClass holds the arithmetic.
+//
 // VideoMaxHDR is the maximum for an HDR video source up to 1080p, held to
 // VideoMax (MaxHDR): the spike converted 1080p HDR at 2.71 times real
 // time on the long class, against 5.85 for SDR, so two hours of it do not
@@ -29,7 +36,7 @@ type Limits struct {
 // DefaultLimits is what ParseLimits("") gives.
 func DefaultLimits() Limits {
 	return Limits{
-		VideoMax:       2 * time.Hour,
+		VideoMax:       3 * time.Hour,
 		VideoMaxHDR:    75 * time.Minute,
 		VideoMaxHi:     30 * time.Minute,
 		VideoBytes:     40 << 30,

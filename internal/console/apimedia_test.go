@@ -640,6 +640,22 @@ func TestGetFailedMessageComesFromTheDeck(t *testing.T) {
 	if r := f.get(sub.job.ID); r.job.Error == nil || r.job.Error.Message != "the file is longer than 30 minutes, the maximum for this preset" {
 		t.Fatalf("source_too_long: %s", r.raw)
 	}
+	// SDR up to 1080p 1 s over its 3-hour maximum (spec §11 A9): the
+	// handler's failure result for a 1080p H.264 source of 3 h 0 min 1 s,
+	// named with the SDR maximum.
+	sdrProbe := []byte(`{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080,` +
+		`"avg_frame_rate":"30/1","r_frame_rate":"30/1","color_transfer":"bt709"}],"format":{"duration":"10801.000000"}}`)
+	sdrLong, refused := mediahandler.ProbeFailure("0123456789abcdef0123456789abcdef", media.PresetVideo720p, media.JobLimits{
+		SourceBytes: l.VideoBytes, GrantedMS: l.VideoMax.Milliseconds(), GrantedBy: "class",
+		MaxMS: l.VideoMax.Milliseconds(), MaxHDRMS: l.MaxHDR().Milliseconds(), MaxHiMS: l.VideoMaxHi.Milliseconds(), OutputBytes: media.MaxPutBytes,
+	}, sdrProbe)
+	if !refused || sdrLong.Error != media.CodeSourceTooLong {
+		t.Fatalf("the handler's probe check answered %+v, refused %v", sdrLong, refused)
+	}
+	fail("source_too_long", sdrLong)
+	if r := f.get(sub.job.ID); r.job.Error == nil || r.job.Error.Message != "the file is longer than 3 hours, the maximum for this preset" {
+		t.Fatalf("source_too_long for SDR: %s", r.raw)
+	}
 	fail("needs_long_class", media.Result{V: 1, Execution: "x", Error: "needs_long_class"})
 	if r := f.get(sub.job.ID); r.job.Error == nil ||
 		r.job.Error.Message != "the file is longer than 10 minutes, the most the short class converts. submit it again in the long class" {
@@ -764,7 +780,7 @@ func TestMediaCopyCoversEveryCode(t *testing.T) {
 			t.Errorf("no phrase for store check %s", c)
 		}
 	}
-	for d, want := range map[time.Duration]string{2 * time.Hour: "2 hours", time.Hour: "1 hour", 30 * time.Minute: "30 minutes",
+	for d, want := range map[time.Duration]string{2 * time.Hour: "2 hours", 3 * time.Hour: "3 hours", time.Hour: "1 hour", 30 * time.Minute: "30 minutes",
 		10 * time.Minute: "10 minutes", 90 * time.Minute: "90 minutes", 45 * time.Second: "45 seconds"} {
 		if got := mediaDuration(d); got != want {
 			t.Errorf("mediaDuration(%s) = %q, want %q", d, got, want)

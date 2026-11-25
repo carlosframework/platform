@@ -120,7 +120,7 @@ func TestClassTable(t *testing.T) {
 		// Above 1080p converts on the long video class only (spec §11 A7):
 		// at 4 vCPU 4K HDR ran at 0.27 times real time.
 		{ClassKey{PresetVideo720p, ClassShort}, 4096, 8192, 15 * time.Minute, 10 * time.Minute, false},
-		{ClassKey{PresetVideo720p, ClassLong}, 16384, 32768, 50 * time.Minute, 2 * time.Hour, true},
+		{ClassKey{PresetVideo720p, ClassLong}, 16384, 32768, 50 * time.Minute, 3 * time.Hour, true},
 		{ClassKey{PresetAudioAAC, ClassShort}, 1024, 2048, 10 * time.Minute, 2 * time.Hour, false},
 		{ClassKey{PresetAudioAAC, ClassLong}, 2048, 4096, 50 * time.Minute, 8 * time.Hour, false},
 	} {
@@ -182,7 +182,7 @@ func TestParseLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := Limits{
-		VideoMax: 2 * time.Hour, VideoMaxHDR: 75 * time.Minute, VideoMaxHi: 30 * time.Minute, VideoBytes: 40 << 30,
+		VideoMax: 3 * time.Hour, VideoMaxHDR: 75 * time.Minute, VideoMaxHi: 30 * time.Minute, VideoBytes: 40 << 30,
 		AudioMax: 8 * time.Hour, AudioBytes: 10 << 30, AccountMinutes: 0,
 		Short: 6, Long: 2, AccountShort: 2, AccountLong: 1, AccountActive: 20,
 		PerMinute: 30, Burst: 10, Queue: 200,
@@ -220,9 +220,11 @@ func TestParseLimits(t *testing.T) {
 	}
 }
 
-// TestMaxDuration: 2 hours for SDR up to 1080p, 75 minutes for HDR up to
-// 1080p (the spike's 1080p HDR ran at 2.71 times real time on the long
-// class, spec §11 A7), 30 minutes above 1080p whatever the transfer.
+// TestMaxDuration: 3 hours for SDR up to 1080p (spec §11 A9, Paul
+// 2026-11-25: a LiveKit Cloud recording is up to 3 hours a file), 75
+// minutes for HDR up to 1080p (the spike's 1080p HDR ran at 2.71 times
+// real time on the long class, spec §11 A7), 30 minutes above 1080p
+// whatever the transfer.
 func TestMaxDuration(t *testing.T) {
 	l := DefaultLimits()
 	for _, c := range []struct {
@@ -231,8 +233,9 @@ func TestMaxDuration(t *testing.T) {
 		hdr    bool
 		want   time.Duration
 	}{
-		{PresetVideo720p, 1920, 1080, false, 2 * time.Hour},
-		{PresetVideo720p, 1080, 1920, false, 2 * time.Hour},
+		{PresetVideo720p, 1920, 1080, false, 3 * time.Hour},
+		{PresetVideo720p, 1080, 1920, false, 3 * time.Hour},
+		{PresetVideo720p, 1280, 720, false, 3 * time.Hour},
 		{PresetVideo720p, 1920, 1080, true, 75 * time.Minute},
 		{PresetVideo720p, 1080, 1920, true, 75 * time.Minute},
 		{PresetVideo720p, 2560, 1440, false, 30 * time.Minute},
@@ -257,6 +260,87 @@ func TestMaxDuration(t *testing.T) {
 	}
 	if got := l.MaxHDR(); got != 75*time.Minute {
 		t.Errorf("MaxHDR: %s, want 75m", got)
+	}
+}
+
+// TestDefaultMaximumsFitTheLongClass (spec §11 A9): each default video
+// maximum against the spike's measurements on the long class at medium
+// (docs/superpowers/reviews/2026-11-16-media-conversion-spike.md, Task 5),
+// so raising one past what the engine converts in its window fails here.
+//
+// First plan 1 Task 5 Step 4's rule, D = (40 min - t_start - S/B) x v
+// rounded down to 15 minutes, with t_start the p95 start (31.7 s), B the
+// p5 download (95.3 MB/s), S the video size maximum and v the cell's
+// speed. At the slower 1080p SDR run, the 30 GiB source at 5.42 times
+// real time, the rule gives 165 minutes, so 3 hours rest on the 1-hour
+// run's 5.85 for the rule (A9).
+//
+// Then the whole run at each cell's slowest speed against the window the
+// engine gives it: the download, the probe at its own 60 s bound (spec
+// §6), the encode, the media file's upload at the output ceiling
+// (2,500 kbit/s of video plus 128 kbit/s of audio, sent at B) and 30 s
+// for the poster, the playlist and the three small PUTs, against the
+// class's deadline held to MaxDeadline and the grant's expiry less the
+// stop grace (DeadlineSleep), with the grant minted 60 s of call bounds
+// and t_start before the deadline container starts.
+func TestDefaultMaximumsFitTheLongClass(t *testing.T) {
+	l := DefaultLimits()
+	const (
+		budget = 40 * time.Minute
+		start  = 31700 * time.Millisecond
+		bps    = 95.3e6 // bytes a second
+		probe  = 60 * time.Second
+		rest   = 30 * time.Second
+		calls  = 60 * time.Second // the presign and RunTask between the mint and the start
+	)
+	secs := func(bytes float64) time.Duration { return time.Duration(bytes / bps * float64(time.Second)) }
+	download := secs(float64(l.VideoBytes))
+	rule := func(v float64) time.Duration {
+		d := time.Duration(float64(budget-start-download) * v)
+		return d - d%(15*time.Minute)
+	}
+	long, _ := Class(ClassKey{PresetVideo720p, ClassLong})
+	window := func(maxDeadline, grant time.Duration) time.Duration {
+		mint := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+		return DeadlineSleep(mint.Add(calls+start), min(long.Deadline, maxDeadline), mint.Add(grant))
+	}
+	required := func(max time.Duration, v float64) time.Duration {
+		out := (2500e3 + 128e3) / 8 * max.Seconds()
+		if out >= MaxPutBytes {
+			t.Errorf("%s at the bitrate ceiling is %.0f bytes, over one PUT's %d", max, out, int64(MaxPutBytes))
+		}
+		return download + probe + time.Duration(float64(max)/v) + secs(out) + rest
+	}
+	for _, c := range []struct {
+		name       string
+		max        time.Duration
+		rule, slow float64
+	}{
+		{"SDR up to 1080p", l.VideoMax, 5.85, 5.42},
+		{"HDR up to 1080p", l.MaxHDR(), 2.71, 2.71},
+		{"above 1080p", l.VideoMaxHi, 1.20, 1.20},
+	} {
+		if got := rule(c.rule); got < c.max {
+			t.Errorf("%s: the plan's rule at %.2f times real time gives %s, under the %s maximum", c.name, c.rule, got, c.max)
+		}
+		if need, w := required(c.max, c.slow), window(MaxDeadline, GrantLifetime); need > w {
+			t.Errorf("%s: %s at %.2f needs %s from the deadline container's start, and the engine allows %s", c.name, c.max, c.slow, need, w)
+		}
+	}
+	// The window check bites: 3 hours of SDR at 5.42 need about 42.8
+	// minutes, so a 40-minute deadline cap, or a grant that expires 42
+	// minutes after its mint, leaves too little.
+	need := required(l.VideoMax, 5.42)
+	for _, c := range []struct {
+		name               string
+		maxDeadline, grant time.Duration
+	}{
+		{"a 40-minute deadline cap", 40 * time.Minute, GrantLifetime},
+		{"a 42-minute grant", MaxDeadline, 42 * time.Minute},
+	} {
+		if w := window(c.maxDeadline, c.grant); need <= w {
+			t.Errorf("%s leaves %s and 3 hours of SDR need %s: the window check cannot fail", c.name, w, need)
+		}
 	}
 }
 
