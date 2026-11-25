@@ -2,6 +2,8 @@ package edge
 
 import (
 	"net/netip"
+	"reflect"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -363,18 +365,23 @@ func TestBurstSingleKeyFloodBounded(t *testing.T) {
 	}
 	b, c := burstTestLimiter()
 	// A flood that never lets 60 land inside a window: one note per 2 s.
-	allocs := testing.AllocsPerRun(1, func() {
+	flood := func() {
 		for i := 0; i < 1_000_000; i++ {
 			b.note("bab/shop", burstClientB)
 			c.advance(2 * time.Second)
 		}
-	})
+	}
+	// The first pass makes the counter and its ring, so it must allocate: a
+	// count of 0 here means the measurement is broken, not the limiter.
+	if warm := allocsUnder(flood); warm == 0 {
+		t.Fatal("the first flood counted no allocations, but it makes the counter and its ring: allocsUnder is not seeing them")
+	}
+	// The second pass reuses the ring, so it allocates nothing per note.
+	// Allow a handful for the runtime.
+	allocs := allocsUnder(flood)
 	if n := b.counterCount(); n != 1 {
 		t.Fatalf("counters = %d, want 1", n)
 	}
-	// AllocsPerRun runs the function once to warm up and once measured; the
-	// ring is made in the first, so the measured pass allocates nothing per
-	// note. Allow a handful for the runtime.
 	if allocs > 10 {
 		t.Fatalf("1,000,000 notes allocated %v times", allocs)
 	}
@@ -385,7 +392,7 @@ func TestBurstSingleKeyFloodBounded(t *testing.T) {
 	// A flood inside a cool-down is a no-op: no counters, no allocation.
 	b2, _ := burstTestLimiter()
 	b2.apply(burstClientA, b2.now().Add(time.Minute))
-	allocs = testing.AllocsPerRun(1, func() {
+	allocs = allocsUnder(func() {
 		for i := 0; i < 1_000_000; i++ {
 			b2.note("bab/shop", burstClientA)
 		}
@@ -393,6 +400,75 @@ func TestBurstSingleKeyFloodBounded(t *testing.T) {
 	if allocs > 10 || b2.counterCount() != 0 {
 		t.Fatalf("notes during a cool-down: %v allocations, %d counters", allocs, b2.counterCount())
 	}
+}
+
+// allocsUnder runs f once and reports the heap allocations made on f's own
+// call stack, leaving out every other goroutine's.
+//
+// testing.AllocsPerRun and runtime.MemStats count the whole process, and
+// goroutines from earlier tests in this package are still running when a
+// test starts. TestHeldDialClientCancelReturnsAtOnce is one: its client
+// gives up after 100 ms, but http.Transport finishes a dial it has started
+// even when the request is cancelled (net/http detaches the dial from the
+// request's context), so the edge's local-dial hold goes on redialling the
+// dead port every 100 ms for the rest of its 2 s. A million notes take long
+// enough for some of those redials to land in a process-wide count: CI saw
+// 21 and 25 allocations against a limit of 10.
+//
+// With MemProfileRate at 1 the heap profile records every allocation with
+// its stack, so the allocations made under allocsMark, and so under f, can be
+// told apart. Both limits err towards counting fewer. The profile keeps 32
+// frames, so an allocation more than about 25 calls below f is missed. Small
+// pointer-free allocations that share one 16-byte block are recorded once
+// per block, so a per-note one would still count tens of thousands over a
+// million notes. A caller should check that a pass it knows allocates gets a
+// count above zero, so a broken measurement cannot pass as a clean one.
+func allocsUnder(f func()) int64 {
+	rate := runtime.MemProfileRate
+	runtime.MemProfileRate = 1
+	defer func() { runtime.MemProfileRate = rate }()
+	before := allocsMarked()
+	allocsMark(f)
+	return allocsMarked() - before
+}
+
+// allocsMark is the frame allocsUnder looks for in each allocation's stack.
+//
+//go:noinline
+func allocsMark(f func()) { f() }
+
+// allocsMarked sums the allocations, over the whole run so far, whose stack
+// passes through allocsMark.
+func allocsMarked() int64 {
+	// MemProfile reports as of the last completed collection; runtime.GC
+	// completes one, so every allocation made before this call is included.
+	runtime.GC()
+	var recs []runtime.MemProfileRecord
+	for n := 64; ; {
+		recs = make([]runtime.MemProfileRecord, n)
+		got, ok := runtime.MemProfile(recs, true)
+		if ok {
+			recs = recs[:got]
+			break
+		}
+		n = got + got/4 // more records than fit: make room and read again
+	}
+	mark := runtime.FuncForPC(reflect.ValueOf(allocsMark).Pointer()).Name()
+	var total int64
+	for i := range recs {
+		frames := runtime.CallersFrames(recs[i].Stack())
+		for {
+			fr, more := frames.Next()
+			if fr.Function == mark {
+				total += recs[i].AllocObjects
+				break
+			}
+			if !more {
+				break
+			}
+		}
+	}
+	return total
 }
 
 func TestBurstRingHoldsAtMost60Timestamps(t *testing.T) {
