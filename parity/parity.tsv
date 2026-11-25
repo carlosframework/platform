@@ -183,6 +183,7 @@ cli-tokens	account	gap		GET /settings ; GET /auth/cli/tokens ; POST /auth/cli/to
 auth-login	account	cli-only	auth login				Signs this terminal in; the browser half is an auth row.
 auth-identity	account	cli-only	auth whoami ; auth logout ; auth default				This terminal's own identity and default console.
 account-delete	account	console-only		POST /a/{sqid}/delete			Deleting an account needs a passkey.
+dpa-accept	account	console-only		GET /a/{sqid}/settings ; GET /a/{sqid}/settings/dpa ; POST /a/{sqid}/dpa/accept			An owner accepts the data processing agreement, and confirms with a passkey.
 plan-keep	account	gap		GET /a/{sqid}/plan/keep ; POST /a/{sqid}/plan/keep	wp-cli-verbs		Choosing which apps to keep when a plan lapses.
 getting-started	account	console-only		POST /a/{sqid}/getting-started/hide ; POST /a/{sqid}/getting-started/show ; POST /a/{sqid}/getting-started/skip ; POST /a/{sqid}/getting-started/done			A checklist in the page.
 nav-index	account	console-only		GET /a/{sqid}/index ; GET /a/{sqid}/apps/{app}/index ; GET /a/{sqid}/apps/{app}/settings/index			Phone navigation pages that list sections.
@@ -205,6 +206,7 @@ op-alerts	operator	operator		GET /fleet/alerts ; GET /fleet/alerts/history ; /fl
 op-alert-links	operator	operator		GET /alerts/confirm/{token} ; POST /alerts/confirm/{token} ; GET /alerts/unsubscribe/{token} ; POST /alerts/unsubscribe/{token} ; GET /alerts/snooze/{token} ; POST /alerts/snooze/{token}			Links in fleet alert emails; the token is the credential.
 op-protection	operator	operator		GET /fleet/protection ; GET /fleet/protection/data			The fleet-wide protection view.
 op-backups	operator	operator		GET /fleet/backups			What the nightly restore tests found, region by region.
+op-legal	operator	operator		GET /fleet/legal ; /fleet/legal/publish ; /fleet/legal/letterhead			Publishing legal documents, the letterhead, and the accounts with a DPA in force.
 op-architecture	operator	operator	status [--instances,--layout]	GET /fleet/boxes ; /fleet/architecture ; /fleet/architecture/refresh			The console shows counts and the map, not one row per instance.
 op-status-live	operator	operator	status [--live]	GET /fleet/boxes			What every box reported.
 op-store-approvals	operator	operator	store approvals ; store approve ; store decline	GET /fleet/store ; POST /fleet/store/{account}/{decision}			Deciding storage applications.

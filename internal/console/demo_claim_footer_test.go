@@ -13,21 +13,20 @@ import (
 
 // The digests are the claim page with no footer, retaken when the page itself,
 // its script or the console chrome's CSS changes (the script tag carries the
-// asset hash; last: transfers in added input[type=password] and
-// input[type=tel] to the base field rule and .fields.transfer-code to the
-// chrome). With neither item configured (or both invalid) the page is these
-// exact bytes.
-const demoClaimFooterBaseStyleHash = "'sha256-7q3zbfiuptyu4TrodShxHjIorWpZHCDE1Ttybl1oBa0='"
+// asset hash; last: DPA acceptance added the .agreement and .dpa-form rules
+// and the record page's print rule to the chrome). With neither item
+// configured (or both invalid) the page is these exact bytes.
+const demoClaimFooterBaseStyleHash = "'sha256-nECyReA/YEKxWdPN2ahtGWIzuoFG22ItWsPKbWJJhoE='"
 
 var demoClaimFooterBaseDigests = map[string]string{
-	"template-zero":    "6b418048663c40f00c749a0202a8e3752b6b0fcf820b606ca59fdf8e6253f430",
-	"template-missing": "78679223a3719d79fd0cabc02539a65d47c64e3b149707937ac502461ffa614d",
-	"template-error":   "71583ddb81e8a03df60c344ce5173516af22e643eebd16b0cc3638416604854a",
-	"template-claimed": "272af385f1a1d3b2acf7a870e4cca9babd1ef2925c05a80eb4cac0f11a92fd6a",
-	"template-proof":   "1d0628158086c3e7809e178abe6b0bb967f156941870df3857b4f3d072c9aee4",
-	"error-page":       "a604db285dc57fa714752792c1785d8bf15b74fefb7be04fef7df9defae8874c",
-	"get-claim":        "439774122013c11d9fabd124cba894656bcfbda1d64b0ddf319dc545e91f09a0",
-	"get-kept":         "1001a4196bda860b1dd5e31ae348593d1a0a1935676710197cdbc2c816c59329",
+	"template-zero":    "57c8ddea0ffdfe22e4a892c83a25b6cb114a7832b62b4d1f74a1663fd5842bb8",
+	"template-missing": "3b9907da0d577be8bea7c92fbac5335d5b6262c15009d29204ad013882591571",
+	"template-error":   "3a1585cf9176d270b121bb0607efcbd16f6358d068b1687317fe5ecacc85898c",
+	"template-claimed": "85c80eeccb1d5a9ac7d5a952967edbe196a939b6002b2c305b7656b008b4634f",
+	"template-proof":   "24a4cf6eed5f9dd6af9c0f90abfbcda215ea7ae4276765b95c52810eb799c50c",
+	"error-page":       "8e07cf83b5ed60c2925d429e59a4e438747087696fd4cb821902c54dcf538145",
+	"get-claim":        "81101275122972f29568e3defd3bf1cbf517041e4c8aeb631f31ee005d11d0eb",
+	"get-kept":         "7864711d49975f2bcc20b4a95d6c774eb3864eecb730b97b75fae9e80029ac3e",
 }
 
 const (

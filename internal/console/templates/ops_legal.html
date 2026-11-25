@@ -1,0 +1,129 @@
+{{/* Legal (/fleet/legal, oplegal.go): the published versions of the
+     legal documents, the form to publish one, the accounts with a DPA in
+     force, and the letterhead. Everything computed in Go arrives in
+     .Legal; every operator-entered string is escaped here. The agreement
+     text itself is never shown on this page. */}}
+{{define "ops_legal"}}{{template "op_top" .}}
+{{template "op_page_header" (opHeader .Title "The agreements customers accept, and the letterhead they're printed on.")}}
+{{template "op_flash" .}}
+{{with .Legal}}
+{{if .NoLetterhead}}
+<div rst-callout rst-tone="warning"><span rst-callout-ic aria-hidden="true">{{icon "triangle-alert"}}</span><div rst-callout-body><p>Customers can't accept a data processing agreement until the letterhead is set.</p></div></div>
+{{end}}
+
+{{if .Docs}}
+<div rst-box-head id="versions"><h2>Published versions</h2></div>
+<div rst-card class="co-table-wrap">
+<table co-table>
+  <tr><th>Document</th><th>Version</th><th>Published</th><th>Applies from</th><th>Fingerprint</th></tr>
+  {{- range .Docs}}
+  <tr><td>{{.Kind}}</td><td><a href="{{.URL}}">{{.Version}}</a></td><td>{{.Published}}</td><td>{{.Applies}}</td><td><code title="{{.SHA256}}">{{.Short}}</code></td></tr>
+  {{- end}}
+</table>
+</div>
+{{end}}
+
+<div rst-box-head id="publish"><h2>Publish a version</h2></div>
+{{with .Publish}}
+<section rst-card co-pad>
+<div co-tabs>{{template "op_seg_tabs" .Tabs}}</div>
+<form method="post" action="/fleet/legal/publish">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <input type="hidden" name="kind" value="{{.Kind}}">
+  {{- /* The mode the form was shown in: a first row's form is refused
+       once another row has landed (legalPublishDecision). */}}
+  <input type="hidden" name="mode" value="{{.Mode}}">
+  {{- if eq .Mode "baseline"}}
+  <p><strong>Record the version already in force</strong></p>
+  <p co-note>Nothing is sent. This records what customers already have, and the date it took effect.</p>
+  {{- end}}
+  <div rst-field>
+    <label rst-field-label for="opl-version">Version</label>
+    <input rst-input type="text" id="opl-version" name="version" value="{{.Draft.Version}}" maxlength="64" required>
+  </div>
+  <div rst-field>
+    <label rst-field-label for="opl-url">Page address</label>
+    <input rst-input type="url" id="opl-url" name="url" value="{{.Draft.URL}}" required>
+  </div>
+  {{- if eq .Kind "dpa"}}
+  <div rst-field>
+    <label rst-field-label for="opl-body-url">Agreement text address</label>
+    <input rst-input type="url" id="opl-body-url" name="body_url" value="{{.Draft.BodyURL}}" required>
+  </div>
+  {{- end}}
+  <div rst-field>
+    <label rst-field-label for="opl-summary">What changed</label>
+    <textarea rst-textarea id="opl-summary" name="summary" rows="3" maxlength="2000" required>{{.Draft.Summary}}</textarea>
+  </div>
+  {{- if or (eq .Mode "baseline") (eq .Mode "later-dpa")}}
+  <div rst-field>
+    <label rst-field-label for="opl-effective">Applies from</label>
+    <input rst-input type="date" id="opl-effective" name="effective" value="{{.Draft.Effective}}"{{if eq .Mode "baseline"}} required{{end}}>
+  </div>
+  {{- end}}
+  {{- if or (eq .Mode "later-dpa") (eq .Mode "later")}}
+  <div rst-field>
+    <label><span><input type="checkbox" name="no_notice" value="on"{{if .Draft.NoNotice}} checked{{end}}> This change doesn't need notice (a typo fix)</span></label>
+  </div>
+  {{- end}}
+  <button rst-btn="primary" type="submit">Publish</button>
+</form>
+</section>
+{{end}}
+
+<div rst-box-head id="accepted"><h2>Accepted agreements</h2></div>
+{{if .Accepted}}
+<div rst-card class="co-table-wrap">
+<table co-table>
+  <tr><th>Account</th><th>Customer</th><th>Country</th><th>Version accepted</th><th>In force</th><th>Accepted by</th><th>When</th></tr>
+  {{- range .Accepted}}
+  <tr><td>{{if .Sqid}}<a href="/fleet/activity?account={{.Sqid}}">{{.Account}}</a>{{else}}{{.Account}}{{end}}</td><td>{{.LegalName}}</td><td>{{.Country}}</td><td>{{.Accepted}}</td><td>{{.InForce}}</td><td>{{template "op_who" .AcceptedBy}}</td><td title="{{fmtTime .When}}">{{ago .When}}</td></tr>
+  {{- end}}
+</table>
+</div>
+{{else}}
+{{template "op_empty" (opEmpty "" "No account has accepted an agreement yet.")}}
+{{end}}
+
+<div rst-box-head id="letterhead"><h2>Letterhead</h2></div>
+{{with .Letterhead}}
+<form rst-card co-pad method="post" action="/fleet/legal/letterhead" enctype="multipart/form-data">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <div rst-field>
+    <label rst-field-label for="opl-logo">Logo (optional)</label>
+    <input type="file" id="opl-logo" name="logo" accept="image/png,image/svg+xml">
+  </div>
+  <div rst-field>
+    <label rst-field-label for="opl-entity">Company name</label>
+    <input rst-input type="text" id="opl-entity" name="entity" value="{{.Entity}}" maxlength="200" required>
+  </div>
+  <div rst-field>
+    <label rst-field-label for="opl-office">Registered office</label>
+    <textarea rst-textarea id="opl-office" name="office" rows="3" maxlength="500" required>{{.Office}}</textarea>
+  </div>
+  <div rst-field>
+    <label rst-field-label for="opl-number">Company number</label>
+    <input rst-input type="text" id="opl-number" name="number" value="{{.Number}}" maxlength="200" required>
+  </div>
+  <div rst-field>
+    <label rst-field-label for="opl-vat">VAT number (optional)</label>
+    <input rst-input type="text" id="opl-vat" name="vat" value="{{.VAT}}" maxlength="200">
+  </div>
+  <div rst-field>
+    <label rst-field-label for="opl-signatory">Signs as</label>
+    <input rst-input type="text" id="opl-signatory" name="signatory" value="{{.Signatory}}" maxlength="200" aria-describedby="opl-signatory-hint" required>
+    <p rst-field-hint id="opl-signatory-hint">For example: For and on behalf of Team Tito Limited</p>
+  </div>
+  <div rst-field>
+    <label rst-field-label for="opl-privacy">Privacy email</label>
+    <input rst-input type="email" id="opl-privacy" name="privacy" value="{{.Privacy}}" required>
+  </div>
+  <div rst-field>
+    <label rst-field-label for="opl-footer">Footer line (optional)</label>
+    <input rst-input type="text" id="opl-footer" name="footer" value="{{.Footer}}" maxlength="500">
+  </div>
+  <button rst-btn="primary" type="submit">Save letterhead</button>
+</form>
+{{end}}
+{{end}}
+{{template "op_bottom" .}}{{end}}

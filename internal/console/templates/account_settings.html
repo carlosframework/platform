@@ -208,7 +208,78 @@ concluding anything.</p>
 JavaScript, no cookie, no stored IP. A visitor is a salted hash that changes every day and cannot be
 joined across days. Whether that needs consent where your visitors are is your call. New accounts
 start with analytics on.</p>
-
+{{end}}
+{{with .DPA}}
+<h2>Data processing agreement</h2>
+{{- if eq .State "none"}}
+<p>No data processing agreement is in force for this account. An owner of the account can accept one here.</p>
+{{- else if eq .State "inforce"}}
+<p>{{.InForceLine}}</p>
+{{- with .Pending}}
+<p class="small">{{$.DPA.PendingLine}} <a href="{{.URL}}">{{$.DPA.PendingLink}}</a>. {{$.DPA.ObjectLine}}</p>
+{{- end}}
+<p><a class="btn btn-secondary" href="{{.RecordURL}}">See the record</a></p>
+{{- else}}
+<p>If your apps keep personal data about people in the EU or UK, the law asks for an agreement between you and us about how we handle it. Read it, then accept it for your company.</p>
+{{- with .ChangedText}}
+<p class="error">{{.}}</p>
+{{- end}}
+<h3>{{.AgreementHeading}}</h3>
+{{/* Who the processor is, from the letterhead the form below binds, and
+     the version's own page and summary. */ -}}
+<p><strong>Processor</strong><br>{{.Processor}}</p>
+{{- with .Doc.Summary}}
+<p class="small">{{.}}</p>
+{{- end}}
+<p class="small"><a href="{{.Doc.URL}}">{{.DocLink}}</a></p>
+{{/* The agreement passed canonicalAgreement at render time (dpapane.go).
+     The newline straight after it is load-bearing: a trailing character
+     reference in the fragment is only harmless before a newline. */ -}}
+<div class="agreement">{{.Body}}
+</div>
+<form class="dpa-form" method="post" action="{{$.Base}}/dpa/accept">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <input type="hidden" name="document_id" value="{{.Doc.ID}}">
+  <input type="hidden" name="sha256" value="{{.Doc.SHA256}}">
+  <input type="hidden" name="letterhead_id" value="{{.Letterhead.ID}}">
+  <h3>Who is accepting it</h3>
+  <p class="small">These details go into the agreement as the customer.</p>
+  <label for="dpa-legal-name">Company's legal name</label>
+  <input type="text" id="dpa-legal-name" name="legal_name" value="{{.Form.LegalName}}" placeholder="Shop Limited" maxlength="200" autocomplete="organization" required{{if index .Errors "legal_name"}} aria-invalid="true" aria-describedby="dpa-legal-name-err"{{end}}>
+  {{- with index .Errors "legal_name"}}
+  <p class="error" id="dpa-legal-name-err">{{.}}</p>
+  {{- end}}
+  <label for="dpa-address">Registered address</label>
+  <textarea id="dpa-address" name="address" rows="3" maxlength="500" required{{if index .Errors "address"}} aria-invalid="true" aria-describedby="dpa-address-err"{{end}}>{{.Form.Address}}</textarea>
+  {{- with index .Errors "address"}}
+  <p class="error" id="dpa-address-err">{{.}}</p>
+  {{- end}}
+  <label for="dpa-country">Country</label>
+  <select id="dpa-country" name="country" required{{if index .Errors "country"}} aria-invalid="true" aria-describedby="dpa-country-err"{{end}}>
+    <option value=""></option>
+    {{- range .Countries}}
+    <option value="{{.Code}}"{{if eq .Code $.DPA.Form.Country}} selected{{end}}>{{.Name}}</option>
+    {{- end}}
+  </select>
+  {{- with index .Errors "country"}}
+  <p class="error" id="dpa-country-err">{{.}}</p>
+  {{- end}}
+  <label for="dpa-signer-name">Your name</label>
+  <input type="text" id="dpa-signer-name" name="signer_name" value="{{.Form.SignerName}}" maxlength="100" autocomplete="name" required{{if index .Errors "signer_name"}} aria-invalid="true" aria-describedby="dpa-signer-name-err"{{end}}>
+  {{- with index .Errors "signer_name"}}
+  <p class="error" id="dpa-signer-name-err">{{.}}</p>
+  {{- end}}
+  <label for="dpa-signer-role">Your role</label>
+  <input type="text" id="dpa-signer-role" name="signer_role" value="{{.Form.SignerRole}}" placeholder="Director" maxlength="100" autocomplete="organization-title" required{{if index .Errors "signer_role"}} aria-invalid="true" aria-describedby="dpa-signer-role-err"{{end}}>
+  {{- with index .Errors "signer_role"}}
+  <p class="error" id="dpa-signer-role-err">{{.}}</p>
+  {{- end}}
+  <button type="submit">Accept the agreement</button>
+  <p class="small">You accept it for the company named above. We'll ask you to confirm it's you first.</p>
+</form>
+{{- end}}
+{{end}}
+{{if .IsOwner}}
 <h2>Delete this account</h2>
 {{if .HasApps}}
 <p class="small">This account has apps, so it can't be deleted. Delete or move the apps first;

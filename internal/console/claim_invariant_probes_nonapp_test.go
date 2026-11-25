@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"github.com/carlosframework/platform/internal/hostactors"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
@@ -395,6 +396,38 @@ var claimNonAppProbes = map[string]claimProbe{
 		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
 			if cx.sqlCount(t, `SELECT COUNT(*) FROM alert_rules WHERE scope = 'fleet' AND rule = 'box_silent' AND enabled = 1 AND threshold = 30`) != 1 {
 				return "box_silent is not on at 30 minutes"
+			}
+			return ""
+		},
+	},
+	// ---- legal documents and the letterhead (oplegal.go) ----
+	"route /fleet/legal/publish": {
+		// The terms' baseline, fetched from a site the legal client trusts.
+		setup: func(t *testing.T, cx *claimCase) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte("census terms"))
+			}))
+			t.Cleanup(srv.Close)
+			cx.srv.legalHTTP = legalTestClient(srv)
+			cx.vars["legalsite"] = srv.URL
+		},
+		do: claimFormReply("/fleet/legal/publish", "kind", "terms", "version", "census", "url", "<legalsite>/terms/",
+			"summary", "census", "effective", "2026-01-01"),
+		status: http.StatusSeeOther, loc: "/fleet/legal",
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			if cx.sqlCount(t, `SELECT COUNT(*) FROM legal_documents WHERE kind = 'terms' AND version = 'census' AND needs_notice = 0`) != 1 {
+				return "no census terms baseline"
+			}
+			return ""
+		},
+	},
+	"route /fleet/legal/letterhead": {
+		do: claimFormReply("/fleet/legal/letterhead", "entity", "Shop Limited", "office", "1 Main Street", "number", "123",
+			"signatory", "For Shop Limited", "privacy", "privacy@example.com"),
+		status: http.StatusSeeOther, loc: "/fleet/legal",
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			if cx.sqlCount(t, `SELECT COUNT(*) FROM letterhead WHERE entity = 'Shop Limited'`) != 1 {
+				return "no census letterhead"
 			}
 			return ""
 		},
@@ -824,6 +857,34 @@ var claimNonAppProbes = map[string]claimProbe{
 			}
 			if acct != nil {
 				return "the account is still live"
+			}
+			return ""
+		},
+	},
+	"route POST /a/{sqid}/dpa/accept": {
+		// A published agreement and a letterhead, the form bound to both.
+		setup: func(t *testing.T, cx *claimCase) {
+			body := "<p>census</p>"
+			eff := time.Now().Add(-time.Hour)
+			doc, err := cx.st.PublishLegalDocument(t.Context(), LegalDocument{Kind: "dpa", Version: "census", URL: "https://example.com/dpa/census/",
+				Body: body, SHA256: "census-digest", Summary: "census", PublishedAt: eff, EffectiveAt: &eff, PublishedBy: claimFxOwner})
+			if err != nil {
+				t.Fatal(err)
+			}
+			lh, err := cx.st.SetLetterhead(t.Context(), Letterhead{Entity: "Example Hosting Limited", RegisteredOffice: "1 Main Street",
+				CompanyNumber: "1", Signatory: "For Example Hosting Limited", PrivacyAddress: "privacy@example.com",
+				CreatedBy: claimFxOwner, CreatedAt: time.Now()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cx.vars["dpadoc"], cx.vars["dpalh"] = strconv.FormatInt(doc, 10), strconv.FormatInt(lh, 10)
+		},
+		do: claimFormReply("/a/bab/dpa/accept", "document_id", "<dpadoc>", "sha256", "census-digest", "letterhead_id", "<dpalh>",
+			"legal_name", "Shop Limited", "address", "1 Main Street", "country", "IE", "signer_name", "Ada", "signer_role", "Director"),
+		status: http.StatusSeeOther, loc: "/a/bab/settings",
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			if cx.sqlCount(t, `SELECT COUNT(*) FROM dpa_acceptances WHERE legal_name = 'Shop Limited' AND ended_at IS NULL AND accepted_by = ?`, claimFxOwner) != 1 {
+				return "no acceptance by the owner was recorded"
 			}
 			return ""
 		},

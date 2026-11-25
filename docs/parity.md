@@ -14,8 +14,8 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | partial | 9 |
 | gap | 69 |
 | cli-only | 20 |
-| console-only | 18 |
-| Total | 164 |
+| console-only | 19 |
+| Total | 165 |
 
 ## account
 
@@ -28,6 +28,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | auth-login | cli-only | `auth login` |  |  | Signs this terminal in; the browser half is an auth row. |
 | auth-identity | cli-only | `auth whoami`<br>`auth logout`<br>`auth default` |  |  | This terminal's own identity and default console. |
 | account-delete | console-only |  | `POST /a/{sqid}/delete` |  | Deleting an account needs a passkey. |
+| dpa-accept | console-only |  | `GET /a/{sqid}/settings`<br>`GET /a/{sqid}/settings/dpa`<br>`POST /a/{sqid}/dpa/accept` |  | An owner accepts the data processing agreement, and confirms with a passkey. |
 | plan-keep | gap |  | `GET /a/{sqid}/plan/keep`<br>`POST /a/{sqid}/plan/keep` | [wp-cli-verbs](#wp-cli-verbs) | Choosing which apps to keep when a plan lapses. |
 | getting-started | console-only |  | `POST /a/{sqid}/getting-started/hide`<br>`POST /a/{sqid}/getting-started/show`<br>`POST /a/{sqid}/getting-started/skip`<br>`POST /a/{sqid}/getting-started/done` |  | A checklist in the page. |
 | nav-index | console-only |  | `GET /a/{sqid}/index`<br>`GET /a/{sqid}/apps/{app}/index`<br>`GET /a/{sqid}/apps/{app}/settings/index` |  | Phone navigation pages that list sections. |
@@ -425,6 +426,7 @@ Discussion #1289.
 | op-alert-links | operator |  | `GET /alerts/confirm/{token}`<br>`POST /alerts/confirm/{token}`<br>`GET /alerts/unsubscribe/{token}`<br>`POST /alerts/unsubscribe/{token}`<br>`GET /alerts/snooze/{token}`<br>`POST /alerts/snooze/{token}` | Links in fleet alert emails; the token is the credential. |
 | op-protection | operator |  | `GET /fleet/protection`<br>`GET /fleet/protection/data` | The fleet-wide protection view. |
 | op-backups | operator |  | `GET /fleet/backups` | What the nightly restore tests found, region by region. |
+| op-legal | operator |  | `GET /fleet/legal`<br>`/fleet/legal/publish`<br>`/fleet/legal/letterhead` | Publishing legal documents, the letterhead, and the accounts with a DPA in force. |
 | op-architecture | operator | `status [--instances,--layout]` | `GET /fleet/boxes`<br>`/fleet/architecture`<br>`/fleet/architecture/refresh` | The console shows counts and the map, not one row per instance. |
 | op-status-live | operator | `status [--live]` | `GET /fleet/boxes` | What every box reported. |
 | op-store-approvals | operator | `store approvals`<br>`store approve`<br>`store decline` | `GET /fleet/store`<br>`POST /fleet/store/{account}/{decision}` | Deciding storage applications. |

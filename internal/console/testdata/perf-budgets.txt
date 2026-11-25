@@ -49,6 +49,8 @@ GET /static/{hash}/{file...} skip: static asset, not a screen; consolePerfSkip l
 /fleet/alerts/connectors/{id}/delete skip: POST-only door; a GET answers 404 on its first line by design (alertpages.go)
 /fleet/alerts/connectors/{id}/test skip: POST-only door; a GET answers 404 on its first line by design (alertpages.go)
 /fleet/alerts/rules/{rule} skip: POST-only door; a GET answers 404 on its first line by design (alertpages.go)
+/fleet/legal/publish skip: POST-only door; a GET answers 404 on its first line by design (oplegal.go)
+/fleet/legal/letterhead skip: POST-only door; a GET answers 404 on its first line by design (oplegal.go)
 GET /alerts/confirm/{token} skip: an alert link's page, opened from a message by whoever holds the link; the walk mints no alert token, and it reads one SQLite row
 GET /alerts/unsubscribe/{token} skip: an alert link's page, opened from a message by whoever holds the link; the walk mints no alert token, and it reads one SQLite row
 GET /alerts/snooze/{token} skip: an alert link's page, opened from a message by whoever holds the link; the walk mints no alert token, and it reads one SQLite row

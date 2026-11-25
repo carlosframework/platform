@@ -233,6 +233,32 @@
   /* Settings: an input-and-button row, and the deletion section's heading
      in the ink that says be careful. */
   .settings-row { display: flex; gap: 0.6rem; flex-wrap: wrap; align-items: center; margin: 0 0 0.75rem; }
+  /* The Data processing agreement section (dpapane.go): the agreement in a
+     bordered box that scrolls, then a form of stacked fields, each label on
+     its own line above a full-width field. The textarea takes the inputs'
+     look, which no global rule gives it. */
+  .agreement {
+    max-height: 28rem; overflow: auto; max-width: 40rem; margin: 0 0 1.25rem; padding: 0.25rem 1rem;
+    border: 1px solid var(--rule); border-radius: var(--rst-radius-sm);
+  }
+  .agreement :is(h2, h3) { margin: 1rem 0 0.5rem; }
+  .dpa-form label { display: block; margin: 1rem 0 0.3rem; font-weight: 600; }
+  .dpa-form :is(input[type=text], textarea, select) { display: block; width: 100%; max-width: 32rem; }
+  .dpa-form textarea {
+    font: inherit; font-family: var(--sans); font-size: 0.9rem; color: var(--ink); background: var(--field);
+    border: 1px solid var(--rst-line-strong); border-radius: var(--rst-radius-sm); padding: 0.3rem 0.5rem;
+    box-shadow: var(--shadow-inset); resize: vertical;
+  }
+  .dpa-form textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  @media (pointer: coarse) { .dpa-form textarea { font-size: max(16px, 1rem); } }
+  .dpa-form .error { margin: 0.3rem 0 0; }
+  .dpa-form button { margin: 1.25rem 0 0.5rem; }
+  /* Printing a record page (dpa_record.html): the console header and the
+     page's buttons stay off the paper. The header is hidden only on a page
+     holding a .dpa-record, so the shared header markup stays as it is. */
+  @media print {
+    .no-print, body:has(.dpa-record) > header { display: none !important; }
+  }
   .settings-layout {
     display: grid; grid-template-columns: minmax(10rem, 13rem) minmax(0, 1fr);
     gap: 2.5rem; align-items: start;

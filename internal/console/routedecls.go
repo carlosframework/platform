@@ -117,6 +117,8 @@ var routeDecls = []routeDecl{
 	{Pattern: "GET /fleet/store", Handler: (*Server).handleStoreApprovalsPage},
 	{Pattern: "POST /fleet/store/{account}/{decision}", Handler: (*Server).handleStoreDecisionPage},
 	{Pattern: "POST /a/{sqid}/store/apply", Handler: (*Server).handleStoreApplyPage},
+	{Pattern: "POST /a/{sqid}/dpa/accept", Handler: (*Server).handleDPAAccept},
+	{Pattern: "GET /a/{sqid}/settings/dpa", Handler: (*Server).handleDPARecord},
 	{Pattern: "GET /fleet/metrics", Handler: (*Server).handleFleetMetrics},
 	// Fleet alerts (alertpages.go): the operator pages, same gate. Their
 	// writes are registered without a method, as the economics doors below
@@ -146,6 +148,12 @@ var routeDecls = []routeDecl{
 	{Pattern: "GET /fleet/protection/data", Handler: (*Server).handleFleetProtectionData},
 	// The operator's restore tests (fleetbackups_page.go), operatorOnly.
 	{Pattern: "GET /fleet/backups", Handler: (*Server).handleFleetBackups},
+	// The operator's legal documents and letterhead (oplegal.go),
+	// operatorOnly. The two writes are registered without a method, as the
+	// alert doors above are: a wrong method answers the unknown route's 404.
+	{Pattern: "GET /fleet/legal", Handler: (*Server).handleOpLegal},
+	{Pattern: "/fleet/legal/publish", Handler: (*Server).handleOpLegalPublish},
+	{Pattern: "/fleet/legal/letterhead", Handler: (*Server).handleOpLegalLetterhead},
 	// The deployment's map (archpage.go), same operatorOnly gate. BOTH are
 	// registered WITHOUT a method prefix, for the reason spelled out below
 	// the economics doors: a "GET /path" pattern answers a POST with 405 +

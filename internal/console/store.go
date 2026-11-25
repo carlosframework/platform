@@ -767,6 +767,8 @@ func (s *Store) migrateFeatures() error {
 		s.migrateAlerts,
 		s.migrateDemo,
 		s.migrateDomains,
+		// Legal documents, letterhead and DPA acceptances (legal_store.go).
+		s.migrateLegal,
 		// Platform grants, pending customer mints and customer links
 		// (platform_store.go). Last: it alters accounts and cli_tokens, which
 		// migrate and migrateCLIAuth create.
@@ -1943,6 +1945,10 @@ func (s *Store) ReapAccount(accountID int64, now time.Time) error {
 	}
 	if _, err := tx.Exec(`UPDATE accounts SET deleted_at = ? WHERE id = ? AND deleted_at = 0`,
 		now.Unix(), accountID); err != nil {
+		return err
+	}
+	// Its live DPA acceptance ends with it (legal_store.go).
+	if err := endDPA(context.Background(), tx, accountID, now); err != nil {
 		return err
 	}
 	return tx.Commit()

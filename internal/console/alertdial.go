@@ -157,8 +157,15 @@ var errRefusedAddr = errors.New("alert dial: address refused")
 // newAlertHTTPClient is the client every Slack and webhook send goes
 // through. Production passes refusedAddr; only a test passes anything else.
 func newAlertHTTPClient(refused func(netip.Addr) bool) *http.Client {
+	return newGuardedHTTPClient(refused, alertSendTimeout)
+}
+
+// newGuardedHTTPClient is the dial-guarded client behind the alert sends and
+// the legal-document fetch: dial-time refusal, no proxy, no redirects, no
+// kept connections, and timeout for the whole exchange.
+func newGuardedHTTPClient(refused func(netip.Addr) bool, timeout time.Duration) *http.Client {
 	dialer := &net.Dialer{
-		Timeout: alertSendTimeout,
+		Timeout: timeout,
 		// Control runs on the address being connected to, after any DNS
 		// answer, so a name that rebinds between save and send is caught.
 		Control: func(network, address string, _ syscall.RawConn) error {
@@ -177,7 +184,7 @@ func newAlertHTTPClient(refused func(netip.Addr) bool) *http.Client {
 		Transport: &http.Transport{
 			Proxy:               nil,
 			DialContext:         dialer.DialContext,
-			TLSHandshakeTimeout: alertSendTimeout,
+			TLSHandshakeTimeout: timeout,
 			ForceAttemptHTTP2:   true,
 			// No idle connection to a host a tenant chose outlives its send,
 			// HTTP/2 included. Alerts are rare; a fresh dial each time also
@@ -186,7 +193,7 @@ func newAlertHTTPClient(refused func(netip.Addr) bool) *http.Client {
 			MaxResponseHeaderBytes: 16 << 10,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		Timeout:       alertSendTimeout,
+		Timeout:       timeout,
 	}
 }
 

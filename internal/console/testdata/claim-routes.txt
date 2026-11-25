@@ -15,6 +15,8 @@ route /fleet/billing/sync/status
 route /fleet/economics/bill
 route /fleet/economics/scenarios
 route /fleet/economics/tier
+route /fleet/legal/letterhead
+route /fleet/legal/publish
 route DELETE /api/cli/accounts/{account}/subdomain
 route DELETE /api/cli/apps/{account}/{app}/domains/{host}
 route DELETE /api/cli/apps/{account}/{app}/email/credentials/{name}
@@ -62,6 +64,7 @@ route GET /a/{sqid}/fleets/{fleet}
 route GET /a/{sqid}/index
 route GET /a/{sqid}/plan/keep
 route GET /a/{sqid}/settings
+route GET /a/{sqid}/settings/dpa
 route GET /a/{sqid}/team
 route GET /a/{sqid}/trash
 route GET /a/{sqid}/{$}
@@ -183,6 +186,7 @@ route GET /fleet/boxes
 route GET /fleet/economics
 route GET /fleet/economics/accounts
 route GET /fleet/index
+route GET /fleet/legal
 route GET /fleet/metrics
 route GET /fleet/people
 route GET /fleet/people/{address}
@@ -240,6 +244,7 @@ route POST /a/{sqid}/billing/confirm
 route POST /a/{sqid}/billing/portal
 route POST /a/{sqid}/billing/renewal
 route POST /a/{sqid}/delete
+route POST /a/{sqid}/dpa/accept
 route POST /a/{sqid}/errors/level
 route POST /a/{sqid}/fleets/{fleet}/detach
 route POST /a/{sqid}/fleets/{fleet}/place

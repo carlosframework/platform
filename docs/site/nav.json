@@ -39,6 +39,11 @@
           "blurb": "Give each customer their own instance, with a hub app for sign-in, shared data, shared keys and reports."
         },
         {
+          "slug": "data-processing",
+          "label": "Data processing agreement",
+          "blurb": "Accept the agreement that covers personal data in your apps, and keep a record of it."
+        },
+        {
           "slug": "pdfs",
           "label": "PDFs",
           "blurb": "Render an invoice, attach it to an email, and use Gotenberg from your app."

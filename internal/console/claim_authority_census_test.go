@@ -38,6 +38,9 @@ import (
 // the S3 client behind Config.StoreBuckets, which reads and sets store bucket
 // settings. Its only callers are the media and store uploads doors and the
 // media pass, and all of them refuse on a host-claim console.
+// legalFoldLogo (oplegal.go) opens only the operator's uploaded letterhead
+// logo from the request's own multipart form and reads at most 200 KB + 1;
+// it is a multipart file, not a store, database or claim.
 func claimAuthoritySites(t *testing.T) []string {
 	t.Helper()
 	selected := map[string]bool{

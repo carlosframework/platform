@@ -512,6 +512,7 @@ func perfTargets(fx *consoleFixture) map[string][]perfTarget {
 		"GET /a/{sqid}/fleet/byo":                   ok(fx.path("/fleet/byo")),
 		"GET /a/{sqid}/fleets/{fleet}":              ok(fx.path("/fleets/fleet-a")),
 		"GET /a/{sqid}/settings":                    ok(fx.path("/settings")),
+		"GET /a/{sqid}/settings/dpa":                ok(fx.path("/settings/dpa")),
 		"GET /a/{sqid}/team":                        ok(fx.path("/team")),
 		"GET /a/{sqid}/trash":                       ok(fx.path("/trash")),
 		"GET /a/{sqid}/apps/{app}":                  ok(app),

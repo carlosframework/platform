@@ -1,0 +1,25 @@
+{{define "dpa_record"}}{{template "top" .}}
+{{with .DPARecord}}<div class="dpa-record">
+<div class="pagehead">
+  <p class="eyebrow">Account · {{$.Account.Name}}</p>
+  <h1>Data processing agreement</h1>
+  <p class="lede">The record of what was accepted, and by whom.</p>
+</div>
+{{if .Live}}<div class="tablewrap">
+<table>
+  <tr><th>Customer</th><td>{{.LegalName}}<br>{{range .AddressLines}}{{.}}<br>{{end}}{{.Country}}</td></tr>
+  <tr><th>Accepted by</th><td>{{.AcceptedBy}}</td></tr>
+  <tr><th>When</th><td>{{.When}}</td></tr>
+  <tr><th>Version accepted</th><td>{{.Version}} (<a href="{{.VersionURL}}">{{.VersionShow}}</a>)</td></tr>
+  <tr><th>Version in force</th><td>{{.InForce}}</td></tr>
+  <tr><th>Fingerprint of the text</th><td><code title="{{.Digest}}">{{.DigestShort}}</code></td></tr>
+  <tr><th>Processor</th><td>{{.Processor}}</td></tr>
+</table>
+</div>
+<p class="small">The fingerprint changes if a single character of the agreement changes, so it proves which text was accepted.</p>
+<p class="no-print"><button type="button" onclick="window.print()">Print this record</button>
+<a class="btn btn-secondary" href="{{.SettingsURL}}">Back to settings</a></p>
+{{else}}<p>No agreement is in force yet. You can accept one in account settings.</p>
+<p class="no-print"><a class="btn btn-secondary" href="{{.SettingsURL}}">Back to settings</a></p>
+{{end}}</div>{{end}}
+{{template "bottom" .}}{{end}}

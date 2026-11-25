@@ -1164,8 +1164,15 @@ type Server struct {
 	// alertTests is each connector's test sends in the last hour.
 	// alertClock is time.Now outside tests, and alertPassBudget 0 (one
 	// drain pass's alertPassBudget) outside tests.
-	alertHTTP       *http.Client
-	alertHTTPOnce   sync.Once
+	alertHTTP     *http.Client
+	alertHTTPOnce sync.Once
+	// legalHTTP fetches the legal documents an operator publishes
+	// (oplegal.go): newLegalHTTPClient, set in NewServer; a test points it
+	// at its own server. dpaAcceptHook, when set (tests only), runs in
+	// handleDPAAccept after its checks and before the acceptance is
+	// recorded (dpapane.go).
+	legalHTTP       *http.Client
+	dpaAcceptHook   func()
 	alertSeal       atomic.Pointer[connectorSeal]
 	alertTests      alertTestWindow
 	alertClock      func() time.Time
@@ -2070,6 +2077,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		perf:        cfg.Perf,
 		billing:     newBillingRuntime(cfg.Billing),
 		seen:        map[string]time.Time{},
+		legalHTTP:   newLegalHTTPClient(),
 	}
 	s.initMedia()
 	if capacity, err := parseHACapacityConfig(cfg.HACapacityConfig, cfg.HARegions, cfg.HomeRegion); err != nil {
@@ -2353,6 +2361,11 @@ type page struct {
 	StoreQueue        *storeQueueView
 	StorePending      *int
 	StoreQueueUnknown bool
+	// DPA is the account settings page's Data processing agreement
+	// section (dpapane.go); nil means no section.
+	DPA *dpaPane
+	// DPARecord is the DPA record page (dparecord.go).
+	DPARecord *dpaRecordView
 
 	// RegionLine is the Instances tab's app-region note (C7 or C8, spec
 	// §10); "" shows nothing. RegionLineWarn marks C8.
@@ -2573,6 +2586,9 @@ type page struct {
 
 	// People is People and accounts' data (/fleet/people, oppeople.go).
 	People *peopleView
+
+	// Legal is the legal page's data (/fleet/legal, oplegal.go).
+	Legal *legalView
 
 	// Feed is Activity's data (/fleet/activity, opactivity.go).
 	Feed *feedView
@@ -4197,40 +4213,10 @@ func (s *Server) handleAccountSettings(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	p := s.accountPage(w, r, addr, raw, acct, role)
-	p.Title = "Account settings"
-	p.ActiveNav = "settings"
-	n, err := s.store.AppCount(acct.ID)
-	if err != nil {
-		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read your apps. Please try again.")
+	p, ok := s.accountSettingsPage(w, r, addr, raw, acct, role)
+	if !ok {
 		return
 	}
-	p.HasApps = n > 0
-	p.AccountStore = s.accountStorePane(r.Context(), acct)
-	// The service-credential pane (svcpage.go), owners only — see page's
-	// Services field for why a member gets no section rather than an empty
-	// one.
-	if role == RoleOwner {
-		s.servicePane(&p, acct)
-	}
-	// The account's own Errors log level: the account's telemetry object,
-	// the key the two account forms write, folded over the defaults. No app
-	// layer is read (an empty app name would name apps/<sqid>//telemetry.json,
-	// which nothing writes). A failed read is said rather than defaulted (see
-	// ErrLevelUnread), and never fails the page. A bucketless console folds
-	// the defaults, as telemetry.Resolve does.
-	if s.cfg.Releases == nil {
-		p.ErrLevelSetting = telemetry.Fold(telemetry.Settings{}, telemetry.Settings{})
-	} else if st, _, err := telemetry.Read(r.Context(), s.cfg.Releases, telemetry.AccountKey(acct.Sqid)); err != nil {
-		log.Printf("console: account telemetry %s: %v", acct.Sqid, err)
-		p.ErrLevelUnread = true
-	} else {
-		p.ErrLevelSetting = telemetry.Fold(st, telemetry.Settings{})
-	}
-	// The analytics switch is the OTHER half of that same resolved object —
-	// one settings file, one read — under the name its own section uses.
-	p.AnalyticsSetting, p.AnalyticsUnread = p.ErrLevelSetting, p.ErrLevelUnread
-	s.accountSubdomainPane(r.Context(), &p, acct)
 	s.render(w, http.StatusOK, "account_settings", p)
 }
 

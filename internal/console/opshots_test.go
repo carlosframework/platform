@@ -40,6 +40,7 @@ var opShotPages = []struct{ name, path string }{
 	{"economics-accounts", "/fleet/economics/accounts"},
 	{"architecture", "/fleet/architecture"},
 	{"backups", "/fleet/backups"},
+	{"legal", "/fleet/legal"},
 }
 
 // opShotsProxy fronts the console for the screenshot browser: every request

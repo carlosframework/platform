@@ -311,6 +311,49 @@ is confirmed in place: the reader types the name, presses the red
 button, then confirms with their passkey (the server checks
 `confirm=<name>`). It does not go through a confirm card.
 
+### A document to read, and a form that accepts it
+
+A long text the reader must read before they accept it (the data
+processing agreement in account settings), in a bordered box that scrolls,
+then a form of several fields stacked one per line: each label above its
+field, fields full width up to 32rem.
+
+```html
+<h3>Data processing agreement, version 1</h3>
+<div class="agreement"><p>The agreement's text, as published.</p>
+</div>
+<form class="dpa-form" method="post" action="/a/shop/dpa/accept">
+  <input type="hidden" name="csrf" value="mockup">
+  <h3>Who is accepting it</h3>
+  <p class="small">These details go into the agreement as the customer.</p>
+  <label for="dpa-legal-name">Company's legal name</label>
+  <input type="text" id="dpa-legal-name" name="legal_name" placeholder="Shop Limited" required>
+  <p class="error" id="dpa-legal-name-err">Fill this in.</p>
+  <label for="dpa-address">Registered address</label>
+  <textarea id="dpa-address" name="address" rows="3" required></textarea>
+  <button type="submit">Accept the agreement</button>
+  <p class="small">You accept it for the company named above.</p>
+</form>
+```
+
+A field's error is a `p.error` straight after the field. Use `.dpa-form`
+only where one form collects several related details at once; a single
+setting is a settings row.
+
+### Keeping chrome off the paper
+
+A page meant to be printed (the data processing agreement record) hides
+what is not the document. Its content sits in a `.dpa-record` wrapper, and
+while that wrapper is on the page, print drops the console header; the
+shared header markup does not change. Any row of buttons or links on the
+page carries `no-print`. Neither changes anything on screen.
+
+```html
+<div class="dpa-record">
+  <p class="no-print"><button type="button" onclick="window.print()">Print this record</button></p>
+</div>
+```
+
 ### Variable rows and the save bar
 
 A list of named values edited in place: one compact row per variable, an

@@ -973,6 +973,10 @@ func (s *Store) DeleteAccount(accountID int64, now time.Time) error {
 	if err := revokeAccountLinksTx(tx, accountID, now); err != nil {
 		return err
 	}
+	// Its live DPA acceptance ends with it (legal_store.go).
+	if err := endDPA(ctx, tx, accountID, now); err != nil {
+		return err
+	}
 	// Anyone whose landing spot was this account gets sent back to the picker
 	// rather than to a 404 they cannot explain.
 	if _, err := tx.Exec(`UPDATE users SET last_account = 0 WHERE last_account = ?`, accountID); err != nil {

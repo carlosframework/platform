@@ -163,3 +163,4 @@ hacapacity_observe.go|Get|os.Open(filepath.Join(s.directory, filepath.FromSlash(
 hacapacity_observe.go|dirPage|os.Open(filepath.Join(s.directory, filepath.FromSlash(prefix)))
 demo_claim_seed.go|publishDemoClaimSeed|os.Open(path)
 managedseed.go|openManagedSeed|o.Open(ctx, key)
+oplegal.go|legalFoldLogo|files[0].Open()

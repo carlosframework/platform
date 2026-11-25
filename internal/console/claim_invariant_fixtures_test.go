@@ -774,6 +774,8 @@ var claimFixtures = map[string]claimFixture{
 	"route /fleet/alerts/connectors/{id}/test": claimNonApp("operator sends a fleet alert connector a test; one that gets through " +
 		"confirms a webhook and lifts a suspension (alert_connectors)"),
 	"route /fleet/alerts/rules/{rule}": claimNonApp("operator sets a fleet alert rule: alert_rules and alert_subscriptions rows"),
+	"route /fleet/legal/publish":       claimNonApp("operator publishes a legal document version: one legal_documents row, fetched from the operator's own site; names no app"),
+	"route /fleet/legal/letterhead":    claimNonApp("operator saves the letterhead: one letterhead row; names no app"),
 
 	// ---- DELETE ----
 	// Alias-only detach is intentionally unsupported (claimUnsupported); the
@@ -858,6 +860,7 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /a/{sqid}/fleets/{fleet}":                            claimRead("renders one fleet's boxes and placements"),
 	"route GET /a/{sqid}/index":                                     claimRead("renders the account's sections as a phone index"),
 	"route GET /a/{sqid}/settings":                                  claimRead("renders account settings"),
+	"route GET /a/{sqid}/settings/dpa":                              claimRead("renders the account's data processing agreement record; writes nothing"),
 	"route GET /a/{sqid}/plan/keep":                                 claimRead("renders the keep page (plans 4d) from the plan row, lapse items and an inventory read; writes nothing"),
 	"route GET /a/{sqid}/team":                                      claimRead("renders members and invites"),
 	"route GET /a/{sqid}/trash":                                     claimRead("lists trashed apps; purge is the trash/delete door"),
@@ -998,6 +1001,7 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /fleet/protection":           claimRead("operator protection page: the edge days of every fleet and the root boxes, read from the bucket; writes nothing"),
 	"route GET /fleet/protection/data":      claimRead("the operator protection page as JSON; writes nothing"),
 	"route GET /fleet/backups":              claimRead("operator restore tests page: instance records, status objects and the restore-test reader's records; writes nothing"),
+	"route GET /fleet/legal":                claimRead("operator legal page: legal documents, the letterhead and live DPA acceptances; SQLite only, writes nothing"),
 	"route GET /fleet/store":                claimRead("operator entitlement queue page"),
 	"route GET /healthz":                    claimRead("answers ok and the build"),
 	"route GET /invite/{token}":             claimRead("shows an invitation; joining is the POST"),
@@ -1126,6 +1130,7 @@ var claimFixtures = map[string]claimFixture{
 	"route POST /a/{sqid}/apps/new/region":       claimRead("answers a region guess as JSON; writes nothing"),
 	"route POST /a/{sqid}/apps/{app}/star":       claimNonApp("the viewer's own bookmark in app_stars, keyed by account, person and app lifetime; reads the app row, writes nothing of the app's"),
 	"route POST /a/{sqid}/delete":                claimNonApp("deletes an account only when it holds no app: AppCount is re-checked before the step-up and DeleteAccount refuses otherwise"),
+	"route POST /a/{sqid}/dpa/accept":            claimNonApp("an owner accepts the data processing agreement: one dpa_acceptances row for the account; names no app"),
 	"route POST /a/{sqid}/errors/level":          claimNonApp("the account-level error log level (telemetry account record)"),
 	"route POST /a/{sqid}/getting-started/done":  claimNonApp("the viewer's own Getting started mark in getting_started_marks, keyed by account and person; touches no app"),
 	"route POST /a/{sqid}/getting-started/hide":  claimNonApp("the viewer's own Getting started mark in getting_started_marks, keyed by account and person; touches no app"),
