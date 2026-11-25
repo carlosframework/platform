@@ -606,18 +606,81 @@ func (g *grants) ReadResult(ctx context.Context, execution string) ([]byte, erro
 	return b, nil
 }
 
-// DeleteResult deletes the result object; absent is success. A deployment
-// bucket that is gone is not: that is a broken deployment, not a clean one.
+// resultDeleteRounds bounds DeleteResult's listings. A result has one
+// version, and a delete marker at most, so the first round deletes them
+// all and the second sees none.
+const resultDeleteRounds = 4
+
+// DeleteResult deletes every version and every delete marker of the result
+// object (spec §5.4, §11 A8); absent is success. A deployment bucket that is
+// gone is not: that is a broken deployment, not a clean one.
+//
+// The deployment bucket is versioned, so a plain delete only puts a marker
+// over the result: the result lives on as a noncurrent version (drills F2),
+// and a create-only PUT succeeds over a marker as over nothing (F1). Each
+// round lists the versions whose key starts with the result's key, deletes
+// by version id those whose key is exactly it, and lists again, until a
+// listing holds none. A key the listing matches only by prefix is another
+// object and is never deleted. The exact key sorts before every longer key
+// it prefixes, so a listing whose first page holds none of its versions
+// means it has none, whatever follows. Keys come back URL encoded, as in
+// listed.
 func (g *grants) DeleteResult(ctx context.Context, execution string) error {
-	_, err := g.console.DeleteObject(ctx, &s3.DeleteObjectInput{
-		Bucket:              aws.String(g.c.ResultsBucket),
-		Key:                 aws.String(media.ResultKey(execution)),
-		ExpectedBucketOwner: aws.String(g.c.AccountID),
-	})
-	if err != nil && !isCode(err, "NoSuchKey") {
-		return opError("s3 DeleteObject", err)
+	if !validExecution(execution) {
+		return &adapterError{op: "s3 DeleteObject", what: "the execution is not 32 hex characters"}
 	}
-	return nil
+	key := media.ResultKey(execution)
+	for range resultDeleteRounds {
+		out, err := g.console.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+			Bucket:              aws.String(g.c.ResultsBucket),
+			Prefix:              aws.String(key),
+			EncodingType:        s3types.EncodingTypeUrl,
+			ExpectedBucketOwner: aws.String(g.c.AccountID),
+		})
+		if err != nil {
+			return opError("s3 ListObjectVersions", err)
+		}
+		var ids []*string
+		match := func(k, id *string) error {
+			name, err := url.QueryUnescape(aws.ToString(k))
+			if err != nil {
+				return &adapterError{op: "s3 ListObjectVersions", what: "a listed key is not URL encoded"}
+			}
+			if name == key {
+				ids = append(ids, id)
+			}
+			return nil
+		}
+		for _, v := range out.Versions {
+			if err := match(v.Key, v.VersionId); err != nil {
+				return err
+			}
+		}
+		for _, m := range out.DeleteMarkers {
+			if err := match(m.Key, m.VersionId); err != nil {
+				return err
+			}
+		}
+		if len(ids) == 0 {
+			return nil
+		}
+		for _, id := range ids {
+			in := &s3.DeleteObjectInput{
+				Bucket:              aws.String(g.c.ResultsBucket),
+				Key:                 aws.String(key),
+				ExpectedBucketOwner: aws.String(g.c.AccountID),
+			}
+			// A store that names no version for an entry keeps one version
+			// of each key: a plain delete removes it.
+			if aws.ToString(id) != "" {
+				in.VersionId = id
+			}
+			if _, err := g.console.DeleteObject(ctx, in); err != nil && !isCode(err, "NoSuchKey") && !isCode(err, "NoSuchVersion") {
+				return opError("s3 DeleteObject", err)
+			}
+		}
+	}
+	return &adapterError{op: "s3 DeleteObject", what: "the result object still has versions after every round"}
 }
 
 // DeleteOutputs deletes outputs with the console's role. An absent key is

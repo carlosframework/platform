@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/media"
@@ -75,6 +76,19 @@ import (
 //     rejected), or it settles engine_lost past its bound; it goes back to
 //     queued only on the first two. Each execution is Run at most once.
 //
+//   - R1. Results never outlive their job (spec §5.3, §5.4, §11 A8; drills
+//     F1). A result object or output the job table's cleanup deleted is
+//     never there again, whatever a leaked transfer of its execution
+//     sends afterwards (the leaked-put action). The fake's PUT is atomic,
+//     checked for expiry and completed at once, so R1 covers requests
+//     begun after cleanup; one begun before the grant bound and completing
+//     after it is A8's stated residual, which this model cannot play.
+//   - R2. Every sent execution keeps a cleanup duty (§11 A8; Astra round 1
+//     P2-3). An execution whose RunTask was called, rejected or not, and
+//     that no row still runs, is either cleaned (its result deleted by the
+//     job table's cleanup) or holds a duty: cleanup_due on the row that
+//     holds it, or prior_cleanup_due on the row that gave it up.
+//
 // Two progress checks run around each cleanup and prune action, since a
 // nil error is not proof of work (a Cleanup whose UPDATE matched nothing
 // passed every invariant above):
@@ -106,11 +120,14 @@ type row struct {
 	Result, Error                               string
 	CleanupDue, RetiredAt, EndedAt              int64
 	WeightTenths                                int64
+	PriorExecution                              string
+	PriorCleanupDue                             int64
 }
 
 const rowColumns = `account, app, incarnation, job_id, key, etag, bytes, preset, class, bucket, state, submitted_at,
 	execution_id, task_arn, dispatched_at, granted_s, deadline_s, task_stopped, start_failures, charged_ms,
-	settled, source_ms, result, error, cleanup_due, retired_at, ended_at, weight_tenths`
+	settled, source_ms, result, error, cleanup_due, retired_at, ended_at, weight_tenths,
+	prior_execution, prior_cleanup_due`
 
 func (r row) id() string {
 	return r.Account + "/" + r.App + "/" + r.Incarnation + "/" + r.JobID
@@ -133,7 +150,8 @@ func (w *world) readRows() []row {
 		var r row
 		if err := rs.Scan(&r.Account, &r.App, &r.Incarnation, &r.JobID, &r.Key, &r.ETag, &r.Bytes, &r.Preset, &r.Class, &r.Bucket, &r.State, &r.SubmittedAt,
 			&r.Execution, &r.TaskARN, &r.DispatchedAt, &r.GrantedS, &r.DeadlineS, &r.TaskStopped, &r.StartFailures, &r.ChargedMS,
-			&r.Settled, &r.SourceMS, &r.Result, &r.Error, &r.CleanupDue, &r.RetiredAt, &r.EndedAt, &r.WeightTenths); err != nil {
+			&r.Settled, &r.SourceMS, &r.Result, &r.Error, &r.CleanupDue, &r.RetiredAt, &r.EndedAt, &r.WeightTenths,
+			&r.PriorExecution, &r.PriorCleanupDue); err != nil {
 			w.fail("MODEL", "scan row: %v", err)
 			return nil
 		}
@@ -147,10 +165,11 @@ func (w *world) readRows() []row {
 
 // insertRow writes a row directly (the checker's witnesses and fixtures).
 func (w *world) insertRow(r row) {
-	_, err := w.db.Exec(`INSERT INTO media_jobs (`+rowColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	_, err := w.db.Exec(`INSERT INTO media_jobs (`+rowColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.Account, r.App, r.Incarnation, r.JobID, r.Key, r.ETag, r.Bytes, r.Preset, r.Class, r.Bucket, r.State, r.SubmittedAt,
 		r.Execution, r.TaskARN, r.DispatchedAt, r.GrantedS, r.DeadlineS, r.TaskStopped, r.StartFailures, r.ChargedMS,
-		r.Settled, r.SourceMS, r.Result, r.Error, r.CleanupDue, r.RetiredAt, r.EndedAt, r.WeightTenths)
+		r.Settled, r.SourceMS, r.Result, r.Error, r.CleanupDue, r.RetiredAt, r.EndedAt, r.WeightTenths,
+		r.PriorExecution, r.PriorCleanupDue)
 	if err != nil {
 		panic(fmt.Sprintf("insert row: %v", err))
 	}
@@ -408,8 +427,8 @@ func check(w *world) {
 		if _, ok := cur[id]; ok {
 			continue
 		}
-		if !p.Settled || p.CleanupDue != 0 || !p.TaskStopped {
-			w.fail("I4", "row %s was deleted while settled %v, cleanup_due %d, task_stopped %v", shortID(p.JobID), p.Settled, p.CleanupDue, p.TaskStopped)
+		if !p.Settled || p.CleanupDue != 0 || p.PriorCleanupDue != 0 || !p.TaskStopped {
+			w.fail("I4", "row %s was deleted while settled %v, cleanup_due %d, prior_cleanup_due %d, task_stopped %v", shortID(p.JobID), p.Settled, p.CleanupDue, p.PriorCleanupDue, p.TaskStopped)
 		}
 	}
 
@@ -550,8 +569,52 @@ func check(w *world) {
 		}
 	}
 
+	checkCleanupDuties(w, rows)
+
 	w.prev = cur
 	w.readNow = map[string]bool{}
+}
+
+// checkCleanupDuties checks R2 and R1 (spec §11 A8).
+func checkCleanupDuties(w *world, rows []row) {
+	// R2, in the order of the grant log: execution ids are random, so a
+	// violation names the row, or the grant's place in the log.
+	for i, g := range w.grantLog {
+		x := g.Execution
+		if len(w.engine.Requests(x)) == 0 || w.cleanedResults[x] {
+			continue
+		}
+		held, duty, name := false, false, fmt.Sprintf("grant %d", i)
+		for _, r := range rows {
+			switch {
+			case r.Execution == x:
+				held, name = true, "row "+shortID(r.JobID)
+				duty = !r.TaskStopped || r.CleanupDue > 0
+			case r.PriorExecution == x:
+				held, name = true, "row "+shortID(r.JobID)
+				duty = r.PriorCleanupDue > 0
+			}
+		}
+		if !held || !duty {
+			w.fail("R2", "%s's execution was sent to RunTask and has no cleanup duty", name)
+		}
+	}
+
+	// R1. Execution ids are random, so a violation names the row.
+	// The objects are the grant's, recorded when it was minted, so the
+	// check holds after a cleanup or a prune has removed every trace of
+	// the execution from the rows.
+	for i, g := range w.grantLog {
+		x := g.Execution
+		if _, ok := w.grants.Results[x]; ok && w.cleanedResults[x] {
+			w.fail("R1", "grant %d's result object is back after its cleanup deleted it", i)
+		}
+		for _, k := range w.outputsOf[x] {
+			if _, ok := w.grants.Objects[k]; ok && w.cleanedOutputs[k] {
+				w.fail("R1", "grant %d's output %s is back after its cleanup deleted it", i, k[strings.LastIndex(k, "/")+1:])
+			}
+		}
+	}
 }
 
 // cleanupDue reports whether a row's cleanup is due at now (P1).
@@ -562,7 +625,7 @@ func cleanupDue(r row, now time.Time) bool {
 // pruneDue reports whether Prune may delete a row at now (P2), from the
 // spec's rule, not the job table's query.
 func pruneDue(r row, now time.Time) bool {
-	return r.Settled && r.TaskStopped && r.CleanupDue == 0 && (r.RetiredAt > 0 || r.State == "failed") &&
+	return r.Settled && r.TaskStopped && r.CleanupDue == 0 && r.PriorCleanupDue == 0 && (r.RetiredAt > 0 || r.State == "failed") &&
 		r.EndedAt < now.Add(-media.FailedRetention).UnixMilli()
 }
 
@@ -603,6 +666,24 @@ func (w *world) checkCleanup(cleanup func() error) error {
 		for _, n := range media.OutputNames(b.Preset) {
 			if _, ok := w.grants.Objects[prefix+n]; ok {
 				w.fail("P1", "%s row %s's output %s survived its cleanup", b.State, shortID(b.JobID), n)
+			}
+		}
+	}
+	// A given-up execution's duty, due before, is done after.
+	for _, b := range before {
+		if b.PriorCleanupDue == 0 || b.PriorCleanupDue > w.now.UnixMilli() {
+			continue
+		}
+		if a, ok := after[b.id()]; ok && (a.PriorCleanupDue != 0 || a.PriorExecution != "") {
+			w.fail("P1", "row %s's given-up execution is still due after Cleanup", shortID(b.JobID))
+		}
+		if _, ok := w.grants.Results[b.PriorExecution]; ok {
+			w.fail("P1", "row %s's given-up execution's result survived its cleanup", shortID(b.JobID))
+		}
+		prefix := b.Bucket + "/" + media.OutputPrefix(b.Key, b.ETag, b.Preset, b.PriorExecution)
+		for _, n := range media.OutputNames(b.Preset) {
+			if _, ok := w.grants.Objects[prefix+n]; ok {
+				w.fail("P1", "row %s's given-up execution's output %s survived its cleanup", shortID(b.JobID), n)
 			}
 		}
 	}

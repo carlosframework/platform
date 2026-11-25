@@ -59,6 +59,9 @@ var actions = []action{
 	{"recover-early", 3, actRecoverEarly},
 	{"recover-at-bound", 2, actRecoverAtBound},
 	{"cleanup", 4, actCleanup},
+	// Beyond the plan's list (spec §11 A8, drills F1): a transfer read
+	// from a stopped task's overrides is used after its job settled.
+	{"leaked-put", 3, actLeakedPut},
 	{"prune", 2, actPrune},
 	{"purge", 1, actPurge},
 	{"destroy", 1, actDestroy},
@@ -639,6 +642,57 @@ func actCleanup(w *world) bool {
 	w.logf("cleanup: %v", err)
 	w.errAccepted("cleanup", err, false)
 	return err == nil
+}
+
+// actLeakedPut sends a create-only PUT, through a transfer of an execution
+// that was sent to RunTask and that no row still runs (a settled row's, or
+// one a row gave up when it went back to queued), of its result object or
+// one of its outputs: what anyone allowed to describe the stopped task, or
+// to read the audit trail, can do until the grant expires (drills F1). The deployment bucket is versioned and a
+// create-only PUT succeeds over a delete marker, which the fake grants
+// model as a deleted object being absent. R1 then holds that nothing the
+// job table's cleanup deleted ever comes back.
+func actLeakedPut(w *world) bool {
+	// The candidates are kept by the grant log, not by the rows, so an
+	// execution stays one after its cleanup has cleared every trace of it
+	// from its row (Astra round 2, P2-1).
+	rows := w.readRows()
+	var sent []int // indexes into grantLog
+	for i, g := range w.grantLog {
+		if len(w.engine.Requests(g.Execution)) == 0 {
+			continue
+		}
+		live := false
+		for _, r := range rows {
+			if r.Execution == g.Execution && !(r.Settled && r.TaskStopped) {
+				live = true
+			}
+		}
+		if !live {
+			sent = append(sent, i)
+		}
+	}
+	if len(sent) == 0 {
+		return false
+	}
+	i := sent[w.rng.Intn(len(sent))]
+	tr := w.transfers[w.grantLog[i].Execution]
+	target, what := tr.Result, "result"
+	if n := w.rng.Intn(len(tr.Outputs) + 1); n < len(tr.Outputs) {
+		target, what = tr.Outputs[n], "output "+tr.Outputs[n].Name
+	}
+	err := w.grants.Put(tr.URL(target), []byte("leaked"))
+	w.logf("leaked put of grant %d's %s: %v", i, what, err)
+	switch {
+	case err == nil:
+		w.events["leaked-put-accepted"]++
+	case errors.Is(err, media.ErrDenied):
+		w.events["leaked-put-expired"]++
+	case errors.Is(err, mediatest.ErrPreconditionFailed):
+	default:
+		w.fail("MODEL", "leaked put: %v", err)
+	}
+	return true
 }
 
 func actPrune(w *world) bool {

@@ -589,6 +589,14 @@ run "console_policy_exact" {
         Sid       = "PassExecutionRole"
       },
       { Action = "s3:ListBucket", Effect = "Allow", Resource = "arn:aws:s3:::carlos-test-deployment", Sid = "ListResults" },
+      {
+        Action    = "s3:ListBucketVersions"
+        Condition = { StringLike = { "s3:prefix" = "media-results/*" } }
+        Effect    = "Allow"
+        Resource  = "arn:aws:s3:::carlos-test-deployment"
+        Sid       = "ListResultVersions"
+      },
+      { Action = "s3:DeleteObjectVersion", Effect = "Allow", Resource = "arn:aws:s3:::carlos-test-deployment/media-results/*", Sid = "DeleteResultVersions" },
     ])
     error_message = "the console's grants, exactly"
   }

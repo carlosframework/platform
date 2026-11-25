@@ -302,6 +302,35 @@ func (j *Jobs) failQueued(ctx context.Context, tx *sql.Tx, k key, code string, n
 	return nil
 }
 
+// grantBound is the moment every transfer of an execution dispatched at
+// dispatched has expired: Launch mints the grant at most
+// media.GrantMintSlack after dispatch and refuses one that expires more
+// than media.GrantLifetime after that. From then on S3 refuses every new
+// request through a transfer of the execution, the result's included, so
+// a cleanup at or after it cannot be undone by a request that begins
+// later (spec §11 A8, drills F1). Before it, a create-only PUT from a
+// leaked transfer succeeds over a deleted result, as over a delete
+// marker. S3 checks a presigned request's expiry when the request begins,
+// so a PUT begun before the bound can still complete after the cleanup:
+// A8's stated residual, which the lifecycle rules catch for a result.
+func grantBound(dispatched time.Time) time.Time {
+	return dispatched.Add(media.GrantLifetime + media.GrantMintSlack)
+}
+
+// grantBoundMS is grantBound's offset from dispatched_at, in the
+// column's milliseconds.
+const grantBoundMS = int64((media.GrantLifetime + media.GrantMintSlack) / time.Millisecond)
+
+// cleanupDueSQL is the cleanup_due of a row whose task stopped: the
+// observation (its first parameter) or the row's grant bound (dispatched_at
+// plus its second, grantBoundMS), whichever is later. Cleanup runs after
+// the task stopped so that the task writes nothing more (spec §5.3), and
+// after the grant bound so that nothing holding its transfers can begin a
+// write afterwards (one begun before may still complete; grantBound):
+// a task's transfers are readable from ECS by any principal that may
+// describe it (spec §5.5), and the deployment bucket is versioned.
+const cleanupDueSQL = `MAX(?, dispatched_at + ?)`
+
 // Launch mints the grant and starts the task of a dispatched row. It
 // refuses a launch more than media.GrantMintSlack after the row's
 // dispatched_at (a console that stalled between DispatchNext and Launch):
@@ -334,10 +363,10 @@ func (j *Jobs) launch(ctx context.Context, l *Launch, now time.Time) (started bo
 	}
 	job := l.job
 	k := keyOf(job)
-	bound := job.DispatchedAt.Add(media.GrantLifetime + media.GrantMintSlack)
+	bound := grantBound(job.DispatchedAt)
 	if now.Sub(job.DispatchedAt) > media.GrantMintSlack {
 		j.logf("launch %s: stale, dispatched %s ago", k, now.Sub(job.DispatchedAt))
-		if err := j.release(ctx, k, true, true, now); err != nil {
+		if err := j.release(ctx, k, true, true, false, now); err != nil {
 			return false, err
 		}
 		return false, ErrLaunchStale
@@ -351,15 +380,15 @@ func (j *Jobs) launch(ctx context.Context, l *Launch, now time.Time) (started bo
 	if err != nil {
 		if ctx.Err() != nil {
 			j.logf("launch %s: grant: %v; the launch was cancelled, back to queued", k, err)
-			return false, j.release(ctx, k, true, false, now)
+			return false, j.release(ctx, k, true, false, false, now)
 		}
 		j.logf("launch %s: grant: %v; rejected, retryable", k, err)
-		return false, j.release(ctx, k, true, true, now)
+		return false, j.release(ctx, k, true, true, false, now)
 	}
 	if expiry.After(bound) {
 		// Run would let a PUT land after the row's cleanup.
 		j.logf("launch %s: the grant expires at %s, after the cleanup bound %s", k, expiry.UTC().Format(time.RFC3339), bound.UTC().Format(time.RFC3339))
-		if err := j.release(ctx, k, true, true, now); err != nil {
+		if err := j.release(ctx, k, true, true, false, now); err != nil {
 			return false, err
 		}
 		return false, ErrLaunchStale
@@ -392,12 +421,12 @@ func (j *Jobs) launch(ctx context.Context, l *Launch, now time.Time) (started bo
 	}
 	if err != nil {
 		j.logf("launch %s: payload: %v; rejected", k, err)
-		return false, j.release(ctx, k, false, true, now)
+		return false, j.release(ctx, k, false, true, false, now)
 	}
 	if err := ctx.Err(); err != nil {
 		// Run is never called, so no task exists.
 		j.logf("launch %s: %v before RunTask; the launch was cancelled, back to queued", k, err)
-		return false, j.release(ctx, k, true, false, now)
+		return false, j.release(ctx, k, true, false, false, now)
 	}
 	arn, err := j.d.Engine.Run(ctx, media.RunRequest{
 		Execution:    job.Execution,
@@ -411,7 +440,9 @@ func (j *Jobs) launch(ctx context.Context, l *Launch, now time.Time) (started bo
 	switch {
 	case errors.As(err, &rej):
 		j.logf("launch %s: %v", k, rej)
-		return false, j.release(ctx, k, rej.Retryable, true, now)
+		// RunTask was called: its request, the transfers among its
+		// overrides, is in the account's audit trail (spec §5.5).
+		return false, j.release(ctx, k, rej.Retryable, true, true, now)
 	case err != nil:
 		return false, fmt.Errorf("mediajobs: launch %s: run, left for recovery: %w", k, err)
 	}
@@ -443,24 +474,39 @@ func (j *Jobs) recordARN(ctx context.Context, k key, arn string) error {
 // running with no task, holding its place and blocking its store's
 // teardown until its engine_lost bound (branch review round 1, P2-1).
 // strike is false when the cause was ctx ending, not the row or the
-// engine.
-func (j *Jobs) release(ctx context.Context, k key, retryable, strike bool, now time.Time) error {
+// engine. sent is true when RunTask was called, so the execution's
+// transfers left the console (neverStarted).
+func (j *Jobs) release(ctx context.Context, k key, retryable, strike, sent bool, now time.Time) error {
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ReleaseTimeout)
 	defer cancel()
-	return j.neverStarted(rctx, k, retryable, strike, now)
+	return j.neverStarted(rctx, k, retryable, strike, sent, now)
 }
 
 // neverStarted is "launch rejected" and "never started" in one
 // transaction: task_stopped, start_failures + 1 when strike, then a
 // retired row fails retired; with no strike, or a retryable cause on the
 // first failure, the row goes back to queued; anything else fails
-// engine_unavailable. All uncharged, nothing to clean.
-func (j *Jobs) neverStarted(ctx context.Context, k key, retryable, strike bool, now time.Time) error {
+// engine_unavailable. All uncharged.
+//
+// sent is true when RunTask was called for the execution: a task was
+// created and never started, or RunTask refused the request. Either way
+// the transfers left the console, in the task's overrides, which any
+// principal that may describe it can read, and in the account's audit
+// trail (spec §5.5), and a create-only PUT through one succeeds until the
+// grant expires. So the execution keeps a cleanup duty at its grant bound
+// (spec §11 A8): a row that fails keeps its execution with cleanup_due at
+// the bound; a row that goes back to queued, and so gives its execution
+// up, keeps the duty in prior_execution and prior_cleanup_due, which
+// Cleanup reads. A row goes back to queued after a strike once at most
+// (its first failure), so it never holds two such duties; a requeue with
+// no strike is never sent. Not sent, nothing was written and nothing is
+// cleaned.
+func (j *Jobs) neverStarted(ctx context.Context, k key, retryable, strike, sent bool, now time.Time) error {
 	return j.inTx(ctx, func(tx *sql.Tx) error {
 		const guard = ` AND state = 'running' AND task_stopped = 0 AND settled = 0`
 		var failures int
-		var retired int64
-		err := tx.QueryRowContext(ctx, `SELECT start_failures, retired_at FROM media_jobs WHERE `+keyWhere+guard, k.args()...).Scan(&failures, &retired)
+		var retired, prior int64
+		err := tx.QueryRowContext(ctx, `SELECT start_failures, retired_at, prior_cleanup_due FROM media_jobs WHERE `+keyWhere+guard, k.args()...).Scan(&failures, &retired, &prior)
 		if errors.Is(err, sql.ErrNoRows) {
 			j.logf("never started %s: dropped, the row is no longer live", k)
 			return nil
@@ -471,20 +517,41 @@ func (j *Jobs) neverStarted(ctx context.Context, k key, retryable, strike bool, 
 		if strike {
 			failures++
 		}
+		// cleanup is the failed row's cleanup_due: its grant bound when
+		// sent, else none.
+		cleanup, bound := `0`, int64(0)
+		if sent {
+			cleanup, bound = `dispatched_at + ?`, grantBoundMS
+		}
+		failArgs := func(code string) []any {
+			if sent {
+				return k.args(code, failures, bound, stamp(now))
+			}
+			return k.args(code, failures, stamp(now))
+		}
 		var ok bool
 		switch {
 		case retired > 0:
 			ok, err = guarded(ctx, tx, `UPDATE media_jobs SET state = 'failed', error = ?, task_stopped = 1, start_failures = ?,
-				settled = 1, charged_ms = 0, cleanup_due = 0, ended_at = ?
-				WHERE `+keyWhere+guard, k.args(media.CodeRetired, failures, stamp(now))...)
+				settled = 1, charged_ms = 0, cleanup_due = `+cleanup+`, ended_at = ?
+				WHERE `+keyWhere+guard, failArgs(media.CodeRetired)...)
 		case !strike || (retryable && failures == 1):
+			if sent && prior > 0 {
+				// By the counting above this cannot happen; refuse rather
+				// than lose the first duty.
+				return fmt.Errorf("mediajobs: never started %s: a second execution to give up with a cleanup duty", k)
+			}
+			// SQLite evaluates every SET expression against the row as it
+			// was, so prior_execution takes the execution being cleared.
 			ok, err = guarded(ctx, tx, `UPDATE media_jobs SET state = 'queued', task_stopped = 1, start_failures = ?,
+				prior_execution = CASE WHEN ? THEN execution_id ELSE prior_execution END,
+				prior_cleanup_due = CASE WHEN ? THEN dispatched_at + ? ELSE prior_cleanup_due END,
 				execution_id = '', task_arn = '', granted_s = 0, deadline_s = 0, error = ''
-				WHERE `+keyWhere+guard, k.args(failures)...)
+				WHERE `+keyWhere+guard, k.args(failures, sent, sent, grantBoundMS)...)
 		default:
 			ok, err = guarded(ctx, tx, `UPDATE media_jobs SET state = 'failed', error = ?, task_stopped = 1, start_failures = ?,
-				settled = 1, charged_ms = 0, cleanup_due = 0, ended_at = ?
-				WHERE `+keyWhere+guard, k.args(media.CodeEngineUnavailable, failures, stamp(now))...)
+				settled = 1, charged_ms = 0, cleanup_due = `+cleanup+`, ended_at = ?
+				WHERE `+keyWhere+guard, failArgs(media.CodeEngineUnavailable)...)
 		}
 		if err == nil && !ok {
 			j.logf("never started %s: dropped", k)

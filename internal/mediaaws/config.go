@@ -167,6 +167,7 @@ type S3API interface {
 	HeadObject(context.Context, *s3.HeadObjectInput, ...func(*s3.Options)) (*s3.HeadObjectOutput, error)
 	GetObject(context.Context, *s3.GetObjectInput, ...func(*s3.Options)) (*s3.GetObjectOutput, error)
 	DeleteObject(context.Context, *s3.DeleteObjectInput, ...func(*s3.Options)) (*s3.DeleteObjectOutput, error)
+	ListObjectVersions(context.Context, *s3.ListObjectVersionsInput, ...func(*s3.Options)) (*s3.ListObjectVersionsOutput, error)
 
 	HeadBucket(context.Context, *s3.HeadBucketInput, ...func(*s3.Options)) (*s3.HeadBucketOutput, error)
 	GetBucketLocation(context.Context, *s3.GetBucketLocationInput, ...func(*s3.Options)) (*s3.GetBucketLocationOutput, error)
@@ -311,6 +312,7 @@ var knownAPICodes = map[string]bool{
 	"NoSuchKey":                    true,
 	"NoSuchLifecycleConfiguration": true,
 	"NoSuchTagSet":                 true,
+	"NoSuchVersion":                true,
 	"ThrottlingException":          true,
 	"TooManyRequestsException":     true,
 	"ServerSideEncryptionConfigurationNotFoundError": true,

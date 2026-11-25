@@ -368,7 +368,15 @@ func TestAppPurgeRetiresQueuedAndRunning(t *testing.T) {
 	if r.cleanup == 0 {
 		t.Fatalf("no cleanup due on the stopped row: %+v", r)
 	}
+	// Cleanup waits until every transfer of the execution has expired
+	// (spec §11 A8): nothing at the stop, everything at cleanup_due.
 	if err := f.srv.media.Cleanup(ctx, f.clock); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.mediaRowOf(runID); r.cleanup == 0 {
+		t.Fatalf("cleaned before the grant expired: %+v", r)
+	}
+	if err := f.srv.media.Cleanup(ctx, time.UnixMilli(r.cleanup)); err != nil {
 		t.Fatal(err)
 	}
 	if r := f.mediaRowOf(runID); r.cleanup != 0 {

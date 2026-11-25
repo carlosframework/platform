@@ -1086,3 +1086,66 @@ func TestProgressChecksCatchNoOps(t *testing.T) {
 		})
 	}
 }
+
+// TestWitnessGivenUpExecutionCleanedOnce (spec §11 A8; Astra round 2,
+// P2-1): a task that never starts sends its row back to queued with its
+// execution's cleanup duty in prior_execution. Cleaned at its grant bound,
+// a leaked PUT through its transfers is refused and R1 holds. A cleanup
+// run early, before the transfers expire, clears every trace of the
+// execution from the row, and a leaked PUT then recreates its objects: R1
+// must still see them, from the grant alone.
+func TestWitnessGivenUpExecutionCleanedOnce(t *testing.T) {
+	for _, early := range []bool{false, true} {
+		name := "at the grant bound"
+		if early {
+			name = "too early"
+		}
+		t.Run(name, func(t *testing.T) {
+			w := newWitness(t, "", nil)
+			w.object(shop, "uploads/clip.mov", 10<<20)
+			job := w.submit(t, shop, "uploads/clip.mov", video, "")
+			w.launch(t, w.mustDispatch(t, job.Class))
+			first := w.rowOf(t, shop, job.ID)
+			x := first.Execution
+			if err := w.engine.FailStart(w.taskOf(t, x).ARN, w.now); err != nil {
+				t.Fatal(err)
+			}
+			w.track(t)
+			r := w.rowOf(t, shop, job.ID)
+			if r.State != "queued" || r.PriorExecution != x || r.PriorCleanupDue == 0 {
+				t.Fatalf("after the start failure: %s, prior %q due %d", r.State, shortID(r.PriorExecution), r.PriorCleanupDue)
+			}
+			if early {
+				// A cleanup that does not wait for the grant.
+				w.exec(t, `UPDATE media_jobs SET prior_cleanup_due = ? WHERE job_id = ?`, w.now.UnixMilli(), job.ID)
+			} else {
+				w.now = time.UnixMilli(r.PriorCleanupDue)
+			}
+			if err := w.jobs.Cleanup(ctx, w.now); err != nil {
+				t.Fatal(err)
+			}
+			if r := w.rowOf(t, shop, job.ID); r.PriorExecution != "" || r.PriorCleanupDue != 0 {
+				t.Fatalf("the duty is still %q due %d", shortID(r.PriorExecution), r.PriorCleanupDue)
+			}
+			tr := w.transfers[x]
+			errResult := w.grants.Put(tr.URL(tr.Result), []byte("leaked"))
+			errOutput := w.grants.Put(tr.URL(tr.Outputs[0]), []byte("leaked"))
+			check(w)
+			if !early {
+				if !errors.Is(errResult, media.ErrDenied) || !errors.Is(errOutput, media.ErrDenied) {
+					t.Fatalf("leaked PUTs after the bound: %v, %v; want refused", errResult, errOutput)
+				}
+				if len(w.violations) != 0 {
+					t.Fatalf("violations %v, want none", w.violations)
+				}
+				return
+			}
+			if errResult != nil || errOutput != nil {
+				t.Fatalf("leaked PUTs inside the grant: %v, %v; want accepted", errResult, errOutput)
+			}
+			if len(w.violations) != 1 || invariantOf(w.violations[0]) != "R1" {
+				t.Fatalf("violations %v, want exactly R1", w.violations)
+			}
+		})
+	}
+}

@@ -106,8 +106,8 @@ var e2eSeq atomic.Int64
 // runEndToEnd submits one video-720p job on s through mediajobs with this
 // runner as its engine, the codec being the real carlos-media on the fake
 // ffmpeg: the job goes to done, its three outputs are in the bucket under
-// its execution's prefix, the result object is deleted by the cleanup,
-// and the execution's scratch is gone.
+// its execution's prefix, the result object is deleted by the cleanup at
+// the grant bound, and the execution's scratch is gone.
 func runEndToEnd(t *testing.T, s e2eStore) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
@@ -191,6 +191,14 @@ func runEndToEnd(t *testing.T, s e2eStore) {
 	slices.Sort(want)
 	if got := s.list(t, prefix); !slices.Equal(got, want) {
 		t.Fatalf("under %s: %v, want %v", prefix, got, want)
+	}
+	// The cleanup waits until every transfer of the execution has expired
+	// (spec §11 A8): the first pass at that bound deletes the result.
+	if _, err := s.grants.ReadResult(ctx, row.Execution); err != nil {
+		t.Fatalf("the result object before the grant bound: %v", err)
+	}
+	if err := jobs.Pass(ctx, row.DispatchedAt.Add(media.GrantLifetime+media.GrantMintSlack)); err != nil {
+		t.Fatalf("the cleaning pass: %v", err)
 	}
 	if _, err := s.grants.ReadResult(ctx, row.Execution); !errors.Is(err, media.ErrNotFound) {
 		t.Fatalf("the result object after the cleanup: %v", err)

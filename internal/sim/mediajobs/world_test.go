@@ -197,6 +197,12 @@ func (g *recGrants) Grant(c context.Context, r media.GrantRequest) (media.Transf
 	tr, exp, err := g.FakeGrants.Grant(c, r)
 	if err == nil {
 		g.w.grantLog = append(g.w.grantLog, grantRecord{Execution: r.Execution, At: g.w.now})
+		g.w.transfers[r.Execution] = tr
+		var keys []string
+		for _, o := range r.Outputs {
+			keys = append(keys, r.Bucket+"/"+r.OutputPrefix+o.Name)
+		}
+		g.w.outputsOf[r.Execution] = keys
 	}
 	if cancel := g.w.cancelAfterGrant; cancel != nil {
 		g.w.cancelAfterGrant = nil
@@ -225,6 +231,27 @@ func (g *recGrants) ReadResult(c context.Context, execution string) ([]byte, err
 		}
 	}
 	return b, err
+}
+
+// DeleteResult notes each result object the job table's cleanup deleted
+// (R1).
+func (g *recGrants) DeleteResult(c context.Context, execution string) error {
+	err := g.FakeGrants.DeleteResult(c, execution)
+	if err == nil {
+		g.w.cleanedResults[execution] = true
+	}
+	return err
+}
+
+// DeleteOutputs notes each output the job table's cleanup deleted (R1).
+func (g *recGrants) DeleteOutputs(c context.Context, bucket string, keys []string) error {
+	err := g.FakeGrants.DeleteOutputs(c, bucket, keys)
+	if err == nil {
+		for _, k := range keys {
+			g.w.cleanedOutputs[bucket+"/"+k] = true
+		}
+	}
+	return err
 }
 
 // destroyEvent is a store destroy (or app purge) the world carried out:
@@ -258,15 +285,22 @@ type world struct {
 	keys    map[appRef][]string
 	purging map[appRef]bool
 
-	runs      []runRecord
-	grantLog  []grantRecord
-	recGrants *recGrants
-	mayExist  map[string]bool // executions with a Run not definitively rejected: a task may exist, or appear later
-	observed  map[string]bool // executions whose task the job table was shown: an ARN from Run, or ListByStartedBy found it
-	reported  map[string]bool // executions whose codec wrote a result that parses, with source facts
-	hi        map[string]bool // of those, the ones whose facts are above 1080p (spec §11 A7)
-	readNow   map[string]bool // executions whose result the job table read since the last check
-	readAtEnd map[string]bool // executions whose row settled in a check step whose reads included its result
+	runs     []runRecord
+	grantLog []grantRecord
+	// transfers are each granted execution's transfers, as its task's
+	// overrides carry them: anyone who may describe the task can read
+	// them, so the leaked-put action uses them (drills F1).
+	transfers      map[string]media.Transfers
+	outputsOf      map[string][]string // each granted execution's outputs, "bucket/key", kept whatever becomes of its row
+	cleanedResults map[string]bool     // executions whose result object the job table's cleanup deleted
+	cleanedOutputs map[string]bool     // "bucket/key" of each output the job table's cleanup deleted
+	recGrants      *recGrants
+	mayExist       map[string]bool // executions with a Run not definitively rejected: a task may exist, or appear later
+	observed       map[string]bool // executions whose task the job table was shown: an ARN from Run, or ListByStartedBy found it
+	reported       map[string]bool // executions whose codec wrote a result that parses, with source facts
+	hi             map[string]bool // of those, the ones whose facts are above 1080p (spec §11 A7)
+	readNow        map[string]bool // executions whose result the job table read since the last check
+	readAtEnd      map[string]bool // executions whose row settled in a check step whose reads included its result
 
 	retireOnRead string                // recGrants retires this execution's app once its result has been read (a teardown racing the settlement)
 	ecs          map[string]media.Task // the last record ECS showed for each execution, kept after it expires
@@ -299,6 +333,7 @@ func buildWorld(seed int64, rng *rand.Rand, verbose bool, limits media.Limits, a
 		mayExist: map[string]bool{}, observed: map[string]bool{}, reported: map[string]bool{}, hi: map[string]bool{},
 		readNow: map[string]bool{}, readAtEnd: map[string]bool{},
 		ecs: map[string]media.Task{}, prev: map[string]row{},
+		transfers: map[string]media.Transfers{}, outputsOf: map[string][]string{}, cleanedResults: map[string]bool{}, cleanedOutputs: map[string]bool{},
 		stats: map[string]int{}, done: map[string]int{}, events: map[string]int{},
 	}
 	db, err := sql.Open("sqlite", fmt.Sprintf("file:mediasim%d?mode=memory&cache=shared", seed))

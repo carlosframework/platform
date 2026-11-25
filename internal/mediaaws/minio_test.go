@@ -15,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 
 	"github.com/carlosframework/platform/internal/media"
@@ -190,13 +191,84 @@ func TestMediaTransfersMinio(t *testing.T) {
 	if err != nil || !bytes.Equal(b, result) {
 		t.Fatalf("ReadResult = %q, %v", b, err)
 	}
+
+	// Drills F1 and F2 on a versioned results bucket, as the deployment
+	// bucket is. The old cleanup, a plain delete, leaves the result as a
+	// noncurrent version under a marker, and the same create-only transfer
+	// then succeeds over the marker.
+	results := c.ResultsBucket
+	resultKey := media.ResultKey(execution)
+	v, err := console.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{Bucket: aws.String(results)})
+	if err != nil || v.Status != s3types.BucketVersioningStatusEnabled {
+		t.Fatalf("the results bucket must be versioned, as the deployment bucket is (30-minio-contract enables it): %v, %v", v, err)
+	}
+	sibling := resultKey + ".kept"
+	if _, err := console.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(results), Key: aws.String(sibling), Body: bytes.NewReader([]byte("x"))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := console.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(results), Key: aws.String(resultKey)}); err != nil {
+		t.Fatalf("the old cleanup's delete: %v", err)
+	}
+	if _, err := g.ReadResult(ctx, execution); !errors.Is(err, media.ErrNotFound) {
+		t.Fatalf("ReadResult under the delete marker: %v", err)
+	}
+	if status := sendTransfer(t, tr, tr.Result, []byte("leaked"), nil); status != http.StatusOK {
+		t.Fatalf("a create-only result PUT over the delete marker = %d, want 200 (F1)", status)
+	}
+	versions := func(key string) (objects, markers int) {
+		t.Helper()
+		out, err := console.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: aws.String(results), Prefix: aws.String(key)})
+		if err != nil {
+			t.Fatalf("ListObjectVersions: %v", err)
+		}
+		for _, o := range out.Versions {
+			if aws.ToString(o.Key) == key {
+				objects++
+			}
+		}
+		for _, m := range out.DeleteMarkers {
+			if aws.ToString(m.Key) == key {
+				markers++
+			}
+		}
+		return objects, markers
+	}
+	if o, m := versions(resultKey); o != 2 || m != 1 {
+		t.Fatalf("after the old cleanup and a leaked PUT: %d versions, %d markers; want 2 and 1", o, m)
+	}
+
+	// DeleteResult removes every version and marker of the one key, and
+	// leaves a key it only prefixes. Absent is success the second time.
 	for range 2 {
 		if err := g.DeleteResult(ctx, execution); err != nil {
 			t.Fatalf("DeleteResult: %v", err)
 		}
 	}
+	if o, m := versions(resultKey); o != 0 || m != 0 {
+		t.Fatalf("after DeleteResult: %d versions, %d markers", o, m)
+	}
+	if o, _ := versions(sibling); o != 1 {
+		t.Fatalf("DeleteResult touched %s", sibling)
+	}
 	if _, err := g.ReadResult(ctx, execution); !errors.Is(err, media.ErrNotFound) {
 		t.Fatalf("ReadResult after the delete: %v", err)
+	}
+	// A transfer still in date can create the key again: that is why the
+	// job table cleans only once the grant has expired (spec §11 A8).
+	if status := sendTransfer(t, tr, tr.Result, []byte("leaked"), nil); status != http.StatusOK {
+		t.Fatalf("a create-only result PUT after every version went = %d, want 200", status)
+	}
+	if err := g.DeleteResult(ctx, execution); err != nil {
+		t.Fatalf("DeleteResult: %v", err)
+	}
+	out, err := console.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: aws.String(results), Prefix: aws.String(sibling)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range out.Versions {
+		if _, err := console.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(results), Key: o.Key, VersionId: o.VersionId}); err != nil {
+			t.Fatalf("remove %s: %v", sibling, err)
+		}
 	}
 
 	// Cleanup through the adapter: absent keys are success the second time.

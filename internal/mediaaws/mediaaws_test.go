@@ -154,6 +154,7 @@ type stubS3 struct {
 	headObject   func(*s3.HeadObjectInput) (*s3.HeadObjectOutput, error)
 	getObject    func(*s3.GetObjectInput) (*s3.GetObjectOutput, error)
 	deleteObject func(*s3.DeleteObjectInput) (*s3.DeleteObjectOutput, error)
+	listVersions func(*s3.ListObjectVersionsInput) (*s3.ListObjectVersionsOutput, error)
 
 	headBucket   func(*s3.HeadBucketInput) (*s3.HeadBucketOutput, error)
 	location     func(*s3.GetBucketLocationInput) (*s3.GetBucketLocationOutput, error)
@@ -199,6 +200,11 @@ func (s *stubS3) GetObject(_ context.Context, in *s3.GetObjectInput, _ ...func(*
 func (s *stubS3) DeleteObject(_ context.Context, in *s3.DeleteObjectInput, _ ...func(*s3.Options)) (*s3.DeleteObjectOutput, error) {
 	s.saw("DeleteObject", in.ExpectedBucketOwner)
 	return s.deleteObject(in)
+}
+
+func (s *stubS3) ListObjectVersions(_ context.Context, in *s3.ListObjectVersionsInput, _ ...func(*s3.Options)) (*s3.ListObjectVersionsOutput, error) {
+	s.saw("ListObjectVersions", in.ExpectedBucketOwner)
+	return s.listVersions(in)
 }
 
 func (s *stubS3) HeadBucket(_ context.Context, in *s3.HeadBucketInput, _ ...func(*s3.Options)) (*s3.HeadBucketOutput, error) {
@@ -1903,14 +1909,11 @@ func TestDeletes(t *testing.T) {
 	}
 	api := &stubS3{deleteObject: ok}
 	g := NewGrants(testConfig(), staticAssume(time.Now()), api)
-	if err := g.DeleteResult(context.Background(), testExec); err != nil {
-		t.Fatal(err)
-	}
 	keys := []string{"derived/a/video.mp4", "derived/a/video.m3u8"}
 	if err := g.DeleteOutputs(context.Background(), testBucket, keys); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{testResults + "/" + media.ResultKey(testExec), testBucket + "/derived/a/video.mp4", testBucket + "/derived/a/video.m3u8"}
+	want := []string{testBucket + "/derived/a/video.mp4", testBucket + "/derived/a/video.m3u8"}
 	if !slices.Equal(deleted, want) {
 		t.Fatalf("deleted %v", deleted)
 	}
@@ -1938,7 +1941,9 @@ func TestDeletes(t *testing.T) {
 		})
 	}
 	t.Run("a result bucket that is gone is not success", func(t *testing.T) {
-		api := &stubS3{deleteObject: func(*s3.DeleteObjectInput) (*s3.DeleteObjectOutput, error) { return nil, &s3types.NoSuchBucket{} }}
+		api := &stubS3{listVersions: func(*s3.ListObjectVersionsInput) (*s3.ListObjectVersionsOutput, error) {
+			return nil, &s3types.NoSuchBucket{}
+		}}
 		if err := NewGrants(testConfig(), staticAssume(time.Now()), api).DeleteResult(context.Background(), testExec); err == nil {
 			t.Fatal("a missing deployment bucket passed as a deleted result")
 		}
@@ -2573,6 +2578,7 @@ func TestAdapterErrorsCarryNoSecrets(t *testing.T) {
 		listObjects:  func(*s3.ListObjectsV2Input) (*s3.ListObjectsV2Output, error) { return nil, leaky },
 		getObject:    func(*s3.GetObjectInput) (*s3.GetObjectOutput, error) { return nil, leaky },
 		deleteObject: func(*s3.DeleteObjectInput) (*s3.DeleteObjectOutput, error) { return nil, leaky },
+		listVersions: func(*s3.ListObjectVersionsInput) (*s3.ListObjectVersionsOutput, error) { return nil, leaky },
 		headBucket:   func(*s3.HeadBucketInput) (*s3.HeadBucketOutput, error) { return nil, leaky },
 		tagging:      func(*s3.GetBucketTaggingInput) (*s3.GetBucketTaggingOutput, error) { return nil, leaky },
 		putTagging:   func(*s3.PutBucketTaggingInput) (*s3.PutBucketTaggingOutput, error) { return nil, leaky },

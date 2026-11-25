@@ -128,8 +128,9 @@ func (f *mediaDoorFixture) codecWrites(r mediaPassRow, failed string) {
 
 // runToStopped submits the test key, and runs the worker through dispatch
 // (pass 1), the task's start (pass 2) and the codec writing what it does
-// and exiting with exit (pass 3).
-func runToStopped(t *testing.T, f *mediaDoorFixture, failed string, exit int) mediaPassRow {
+// and exiting with exit (pass 3), which settles the row. Its cleanup waits
+// for the grant (spec §11 A8): cleanAtGrantBound runs it.
+func runToStopped(t *testing.T, f *mediaDoorFixture, failed string, exit int) (mediaPassRow, *mediaPassWorker) {
 	t.Helper()
 	sub := f.submit(mediaTestKey)
 	if sub.status != http.StatusAccepted || sub.job.State != "queued" {
@@ -152,15 +153,39 @@ func runToStopped(t *testing.T, f *mediaDoorFixture, failed string, exit int) me
 		t.Fatal(err)
 	}
 	w.tick(3, time.Minute)
-	return r
+	return r, w
+}
+
+// cleanAtGrantBound checks that pass 3 settled the row and deleted
+// nothing, then runs pass 4 at the row's grant bound, dispatched_at +
+// GrantLifetime + GrantMintSlack, when every transfer of its execution has
+// expired.
+func cleanAtGrantBound(t *testing.T, f *mediaDoorFixture, w *mediaPassWorker, r mediaPassRow) {
+	t.Helper()
+	var dispatched, cleanup int64
+	if err := f.st.db.QueryRow(`SELECT dispatched_at, cleanup_due FROM media_jobs`).Scan(&dispatched, &cleanup); err != nil {
+		t.Fatal(err)
+	}
+	bound := time.UnixMilli(dispatched).Add(media.GrantLifetime + media.GrantMintSlack)
+	if cleanup != bound.UnixMilli() {
+		t.Fatalf("cleanup_due %d, want the grant bound %d", cleanup, bound.UnixMilli())
+	}
+	if len(f.grants.Deleted) != 0 {
+		t.Fatalf("deleted %q before the grant bound", f.grants.Deleted)
+	}
+	if _, ok := f.grants.Results[r.execution]; !ok {
+		t.Fatal("the result object was deleted before the grant bound")
+	}
+	w.tick(4, bound.Sub(f.clock))
 }
 
 // TestMediaPassRunsTheLifecycle: the worker takes a job the door admitted
-// from queued to done over three passes, keeps the three outputs and
-// deletes the result object.
+// from queued to done over three passes, keeps the three outputs, and
+// deletes the result object in the first pass at the grant bound.
 func TestMediaPassRunsTheLifecycle(t *testing.T) {
 	f := newMediaDoor(t, "code-media-pass-done")
-	r := runToStopped(t, f, "", media.ExitDone)
+	r, w := runToStopped(t, f, "", media.ExitDone)
+	cleanAtGrantBound(t, f, w, r)
 
 	got := f.get(r.id)
 	if got.status != http.StatusOK || got.job.State != "done" || len(got.job.Outputs) != 3 {
@@ -195,11 +220,12 @@ func TestMediaPassRunsTheLifecycle(t *testing.T) {
 }
 
 // TestMediaPassFailedCleansOutputs: a job whose codec fails ends failed
-// with its code, and the cleanup deletes whatever outputs it uploaded as
-// well as the result object.
+// with its code, and the cleanup at the grant bound deletes whatever
+// outputs it uploaded as well as the result object.
 func TestMediaPassFailedCleansOutputs(t *testing.T) {
 	f := newMediaDoor(t, "code-media-pass-failed")
-	r := runToStopped(t, f, media.CodeNoVideo, media.ExitFailed)
+	r, w := runToStopped(t, f, media.CodeNoVideo, media.ExitFailed)
+	cleanAtGrantBound(t, f, w, r)
 
 	got := f.get(r.id)
 	if got.status != http.StatusOK || got.job.State != "failed" || got.job.Error == nil ||

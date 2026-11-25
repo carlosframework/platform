@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/carlosframework/platform/internal/media"
@@ -125,15 +126,74 @@ func (j *Jobs) Cleanup(ctx context.Context, now time.Time) error {
 			return err
 		}))
 	}
+	errs = append(errs, j.cleanupPrior(ctx, ms))
+	return errors.Join(errs...)
+}
+
+// cleanupPrior carries out the due cleanup duties of executions rows gave
+// up when they went back to queued (neverStarted): the result object and
+// the three outputs, as for a row that did not end done. A duty whose
+// deletes fail is kept for the next pass.
+func (j *Jobs) cleanupPrior(ctx context.Context, ms int64) error {
+	rs, err := j.db.QueryContext(ctx, `SELECT account, app, incarnation, job_id, bucket, key, etag, preset, prior_execution
+		FROM media_jobs WHERE prior_cleanup_due > 0 AND prior_cleanup_due <= ? `+rowOrder, ms)
+	if err != nil {
+		return err
+	}
+	type duty struct{ account, app, incarnation, id, bucket, key, etag, preset, execution string }
+	var duties []duty
+	for rs.Next() {
+		var d duty
+		if err := rs.Scan(&d.account, &d.app, &d.incarnation, &d.id, &d.bucket, &d.key, &d.etag, &d.preset, &d.execution); err != nil {
+			rs.Close()
+			return err
+		}
+		duties = append(duties, d)
+	}
+	rs.Close()
+	if err := rs.Err(); err != nil {
+		return err
+	}
+	var errs []error
+	for _, d := range duties {
+		name := key{d.account, d.app, d.incarnation, d.id, d.execution}
+		if d.execution == "" {
+			errs = append(errs, fmt.Errorf("mediajobs: cleanup %s: a prior cleanup duty with no execution", name))
+			continue
+		}
+		if err := j.d.Grants.DeleteResult(ctx, d.execution); err != nil {
+			j.logf("cleanup %s (given up): result: %v", name, err)
+			continue
+		}
+		prefix := media.OutputPrefix(d.key, d.etag, d.preset, d.execution)
+		var keys []string
+		for _, n := range media.OutputNames(d.preset) {
+			keys = append(keys, prefix+n)
+		}
+		if err := j.d.Grants.DeleteOutputs(ctx, d.bucket, keys); err != nil {
+			j.logf("cleanup %s (given up): outputs: %v", name, err)
+			continue
+		}
+		errs = append(errs, j.inTx(ctx, func(tx *sql.Tx) error {
+			ok, err := guarded(ctx, tx, `UPDATE media_jobs SET prior_execution = '', prior_cleanup_due = 0
+				WHERE account = ? AND app = ? AND incarnation = ? AND job_id = ? AND prior_execution = ?
+				AND prior_cleanup_due > 0 AND prior_cleanup_due <= ?`, d.account, d.app, d.incarnation, d.id, d.execution, ms)
+			if err == nil && !ok {
+				j.logf("cleanup %s (given up): dropped", name)
+			}
+			return err
+		}))
+	}
 	return errors.Join(errs...)
 }
 
 // Prune deletes settled, stopped, cleaned rows that are retired or failed,
-// FailedRetention after they ended. done rows of a live store are kept.
+// FailedRetention after they ended; cleaned includes any duty for an
+// execution the row gave up. done rows of a live store are kept.
 func (j *Jobs) Prune(ctx context.Context, now time.Time) error {
 	return j.inTx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `DELETE FROM media_jobs
-			WHERE settled = 1 AND task_stopped = 1 AND cleanup_due = 0 AND (retired_at > 0 OR state = 'failed')
+			WHERE settled = 1 AND task_stopped = 1 AND cleanup_due = 0 AND prior_cleanup_due = 0 AND (retired_at > 0 OR state = 'failed')
 			AND ended_at < ?`, now.Add(-media.FailedRetention).UnixMilli())
 		if err != nil {
 			return err

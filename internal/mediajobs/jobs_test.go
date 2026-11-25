@@ -158,6 +158,19 @@ func (h *harness) launch(l *Launch) {
 	}
 }
 
+// prior is a row's duty for an execution it gave up (neverStarted):
+// the execution and when its cleanup is due, "" and zero for none.
+func (h *harness) prior(j Job) (string, time.Time) {
+	h.t.Helper()
+	var x string
+	var due int64
+	if err := h.db.QueryRowContext(tctx, `SELECT prior_execution, prior_cleanup_due FROM media_jobs WHERE account = ? AND app = ? AND incarnation = ? AND job_id = ?`,
+		j.Account, j.App, j.Incarnation, j.ID).Scan(&x, &due); err != nil {
+		h.t.Fatal(err)
+	}
+	return x, msTime(due)
+}
+
 // row reads a job's row, retired or not.
 func (h *harness) row(j Job) Job {
 	h.t.Helper()
@@ -237,6 +250,15 @@ func (h *harness) cleanup() {
 	h.t.Helper()
 	if err := h.jobs.Cleanup(tctx, h.now); err != nil {
 		h.t.Fatalf("cleanup: %v", err)
+	}
+}
+
+// pastGrant moves the clock to r's grant bound, when every transfer of its
+// execution has expired and its cleanup is due (spec §11 A8), unless the
+// clock is already past it.
+func (h *harness) pastGrant(r Job) {
+	if b := grantBound(r.DispatchedAt); h.now.Before(b) {
+		h.now = b
 	}
 }
 
@@ -745,16 +767,23 @@ func TestLaunchRejectedThenUnavailable(t *testing.T) {
 	h.launch(h.mustDispatch(media.ClassShort))
 	r := h.row(a)
 	wantState(t, r, stateFailed, media.CodeEngineUnavailable, 0)
-	if r.StartFailures != 1 || !r.CleanupDue.IsZero() {
+	// RunTask was called, so the transfers left the console: cleaned at
+	// the grant bound (spec §11 A8).
+	if r.StartFailures != 1 || !r.CleanupDue.Equal(grantBound(r.DispatchedAt)) {
 		t.Fatalf("row %+v", r)
 	}
 
 	b := h.submit("acct1", "shop", "uploads/b.mov", video, "", 10<<20)
 	h.eng.Script(mediatest.RunRejectedRetryable, mediatest.RunRejectedRetryable)
-	h.launch(h.mustDispatch(media.ClassShort))
+	l := h.mustDispatch(media.ClassShort)
+	given := l.job.Execution
+	h.launch(l)
 	r = h.row(b)
 	if r.State != stateQueued || r.StartFailures != 1 || !r.TaskStopped || r.Settled || r.ChargedMS != 0 || r.Execution != "" {
 		t.Fatalf("after one retryable rejection: %+v", r)
+	}
+	if x, due := h.prior(b); x != given || due.IsZero() {
+		t.Fatalf("the given-up execution's duty: %q at %s, want %q", x, due, given)
 	}
 	if h.live(media.ClassShort) != 0 {
 		t.Fatal("the rejection kept its place")
@@ -792,8 +821,11 @@ func TestNeverStartedRetriesOnce(t *testing.T) {
 	h.track()
 	r = h.row(a)
 	wantState(t, r, stateFailed, media.CodeEngineUnavailable, 0)
-	if r.StartFailures != 2 || !r.CleanupDue.IsZero() {
+	if r.StartFailures != 2 || !r.CleanupDue.Equal(grantBound(r.DispatchedAt)) {
 		t.Fatalf("row %+v", r)
+	}
+	if x, due := h.prior(a); x != first.Execution || !due.Equal(grantBound(first.DispatchedAt)) {
+		t.Fatalf("the first execution's duty: %q at %s", x, due)
 	}
 }
 
@@ -1090,6 +1122,7 @@ func TestRetiredRowNeverCommitsDone(t *testing.T) {
 	}
 	h.track()
 	wantState(t, h.row(a), stateFailed, media.CodeRetired, (4 * time.Minute).Milliseconds())
+	h.pastGrant(r)
 	h.cleanup()
 	prefix := media.OutputPrefix(r.Key, r.ETag, r.Preset, r.Execution)
 	for _, n := range media.OutputNames(video) {
@@ -1161,6 +1194,243 @@ func TestOutputSizeMismatchFails(t *testing.T) {
 	}
 }
 
+// leakedTransfers are the transfers of r's execution as its task's
+// overrides carry them, which any principal allowed to describe the task
+// can read (spec §5.5, drills F1).
+func (h *harness) leakedTransfers(r Job) media.Transfers {
+	h.t.Helper()
+	req := h.eng.Requests(r.Execution)
+	var p media.Payload
+	if len(req) != 1 || json.Unmarshal(req[0].Payload, &p) != nil {
+		h.t.Fatalf("no payload for %s", r.Execution)
+	}
+	return p.Transfers
+}
+
+// TestCleanupWaitsForTheGrant (spec §11 A8, drills F1): a row that stops
+// before its grant expires is cleaned at its grant bound, not when the
+// stop is seen. Before the bound a leaked create-only PUT succeeds over a
+// deleted result, as it does over a delete marker, so a cleanup then
+// would not be the end of it; from the bound every new request through a
+// transfer is refused. The fake's PUT is atomic, so this does not play a
+// PUT begun before the bound that completes after it, A8's stated
+// residual. A row seen after its bound is cleaned at once.
+func TestCleanupWaitsForTheGrant(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		exit  int
+		state string
+	}{
+		{"done", media.ExitDone, stateDone},
+		{"failed", media.ExitFailed, stateFailed},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t, "", nil)
+			a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+			r, task := h.run(a)
+			tr := h.leakedTransfers(r)
+			h.now = h.now.Add(3 * time.Minute)
+			h.codecSucceeds(r, 60000)
+			h.finish(task, c.exit)
+			h.track()
+			got := h.row(a)
+			if got.State != c.state || !got.CleanupDue.Equal(grantBound(r.DispatchedAt)) {
+				t.Fatalf("row %s, cleanup due %s; want %s at the grant bound %s", got.State, got.CleanupDue, c.state, grantBound(r.DispatchedAt))
+			}
+			// At the observation nothing is deleted.
+			h.cleanup()
+			if _, ok := h.gr.Results[r.Execution]; !ok || len(h.gr.Deleted) != 0 {
+				t.Fatalf("cleaned before the grant bound: deleted %v", h.gr.Deleted)
+			}
+
+			// Why: the result's transfer is live until the grant expires,
+			// and a create-only PUT succeeds once the result is gone. Had
+			// cleanup deleted it now, every version included, it would be
+			// back.
+			saved := h.gr.Results[r.Execution]
+			delete(h.gr.Results, r.Execution)
+			h.now = h.now.Add(10 * time.Minute)
+			if err := h.gr.Put(tr.URL(tr.Result), []byte("leaked")); err != nil {
+				t.Fatalf("a leaked result PUT inside the grant: %v, want it accepted", err)
+			}
+			if err := h.gr.Put(tr.URL(tr.Result), []byte("again")); !errors.Is(err, mediatest.ErrPreconditionFailed) {
+				t.Fatalf("a second leaked result PUT: %v, want 412", err)
+			}
+			h.gr.Results[r.Execution] = saved
+
+			h.now = grantBound(r.DispatchedAt).Add(-time.Millisecond)
+			h.cleanup()
+			if len(h.gr.Deleted) != 0 {
+				t.Fatalf("cleaned before the grant bound: %v", h.gr.Deleted)
+			}
+			h.now = grantBound(r.DispatchedAt)
+			h.cleanup()
+			if !h.row(a).CleanupDue.IsZero() {
+				t.Fatal("not cleaned at the grant bound")
+			}
+			if _, ok := h.gr.Results[r.Execution]; ok {
+				t.Fatal("result kept")
+			}
+			// From the bound, every new request through a transfer is
+			// refused, so none of them brings anything back.
+			if err := h.gr.Put(tr.URL(tr.Result), []byte("leaked")); !errors.Is(err, media.ErrDenied) {
+				t.Fatalf("a leaked result PUT at the grant bound: %v, want refused", err)
+			}
+			for _, o := range tr.Outputs {
+				err := h.gr.Put(tr.URL(o), []byte("leaked"))
+				if c.state == stateDone && !errors.Is(err, media.ErrDenied) && !errors.Is(err, mediatest.ErrPreconditionFailed) {
+					t.Fatalf("a leaked PUT of done output %s: %v", o.Name, err)
+				}
+				if c.state != stateDone && !errors.Is(err, media.ErrDenied) {
+					t.Fatalf("a leaked PUT of cleaned output %s: %v, want refused", o.Name, err)
+				}
+			}
+			if _, err := h.gr.ReadResult(tctx, r.Execution); !errors.Is(err, media.ErrNotFound) {
+				t.Fatalf("the result after cleanup: %v", err)
+			}
+		})
+	}
+
+	t.Run("seen after the bound, cleaned at once", func(t *testing.T) {
+		h := newHarness(t, "", nil)
+		a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+		r, task := h.run(a)
+		h.now = h.now.Add(3 * time.Minute)
+		h.codecSucceeds(r, 60000)
+		h.finish(task, media.ExitDone)
+		seen := grantBound(r.DispatchedAt).Add(7 * time.Minute)
+		h.now = seen
+		h.track()
+		if got := h.row(a); got.State != stateDone || !got.CleanupDue.Equal(seen) {
+			t.Fatalf("row %s, cleanup due %s; want done at the observation %s", got.State, got.CleanupDue, seen)
+		}
+		h.cleanup()
+		if _, ok := h.gr.Results[r.Execution]; ok {
+			t.Fatal("result kept")
+		}
+	})
+}
+
+// TestGivenUpExecutionsAreCleaned (spec §11 A8, Astra round 1 P2-3): a
+// task created and never started had its transfers in its overrides, so
+// the execution the row gives up when it goes back to queued keeps a
+// cleanup duty at its grant bound, whatever the row does next; and Prune
+// keeps a row until that duty is done.
+func TestGivenUpExecutionsAreCleaned(t *testing.T) {
+	h := newHarness(t, "", nil)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	h.launch(h.mustDispatch(media.ClassShort))
+	first := h.row(a)
+	tr := h.leakedTransfers(first)
+	if err := h.eng.FailStart(h.task(first).ARN, h.now); err != nil {
+		t.Fatal(err)
+	}
+	h.track()
+	if x, due := h.prior(a); x != first.Execution || !due.Equal(grantBound(first.DispatchedAt)) {
+		t.Fatalf("after the start failure the duty is %q at %s", x, due)
+	}
+	// A leaked transfer writes while the grant is live.
+	h.now = h.now.Add(10 * time.Minute)
+	if err := h.gr.Put(tr.URL(tr.Result), []byte("leaked")); err != nil {
+		t.Fatalf("a leaked result PUT: %v", err)
+	}
+	if err := h.gr.Put(tr.URL(tr.Outputs[0]), []byte("leaked")); err != nil {
+		t.Fatalf("a leaked output PUT: %v", err)
+	}
+	// The row runs again under a new execution and ends done.
+	second, task := h.run(a)
+	h.now = h.now.Add(3 * time.Minute)
+	h.codecSucceeds(second, 60000)
+	h.finish(task, media.ExitDone)
+	h.track()
+	wantState(t, h.row(a), stateDone, "", (3 * time.Minute).Milliseconds())
+
+	h.now = grantBound(first.DispatchedAt).Add(-time.Millisecond)
+	h.cleanup()
+	if _, ok := h.gr.Results[first.Execution]; !ok {
+		t.Fatal("the given-up execution was cleaned before its grant bound")
+	}
+	h.now = grantBound(first.DispatchedAt)
+	h.cleanup()
+	if x, due := h.prior(a); x != "" || !due.IsZero() {
+		t.Fatalf("the duty is still %q at %s", x, due)
+	}
+	if _, ok := h.gr.Results[first.Execution]; ok {
+		t.Fatal("the given-up execution's result was kept")
+	}
+	prefix := first.Bucket + "/" + media.OutputPrefix(first.Key, first.ETag, first.Preset, first.Execution)
+	for _, n := range media.OutputNames(video) {
+		if _, ok := h.gr.Objects[prefix+n]; ok {
+			t.Fatalf("the given-up execution's %s was kept", n)
+		}
+	}
+	if err := h.gr.Put(tr.URL(tr.Result), []byte("leaked")); !errors.Is(err, media.ErrDenied) {
+		t.Fatalf("a leaked result PUT after the bound: %v, want refused", err)
+	}
+	// The second execution's own cleanup is its own, at its own bound.
+	if _, ok := h.gr.Results[second.Execution]; !ok {
+		t.Fatal("the second execution's result was deleted with the first's")
+	}
+}
+
+// TestPruneKeepsAGivenUpDuty: a failed row is not pruned while the duty of
+// an execution it gave up is outstanding.
+func TestPruneKeepsAGivenUpDuty(t *testing.T) {
+	h := newHarness(t, "", nil)
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	for range 2 {
+		h.launch(h.mustDispatch(media.ClassShort))
+		if err := h.eng.FailStart(h.task(h.row(a)).ARN, h.now); err != nil {
+			t.Fatal(err)
+		}
+		h.track()
+	}
+	r := h.row(a)
+	wantState(t, r, stateFailed, media.CodeEngineUnavailable, 0)
+	if x, _ := h.prior(a); x == "" || x == r.Execution {
+		t.Fatalf("the first execution's duty is %q", x)
+	}
+	h.now = h.now.Add(media.FailedRetention + 2*time.Hour)
+	// The row's own cleanup done by hand, the given-up duty left.
+	if _, err := h.db.ExecContext(tctx, `UPDATE media_jobs SET cleanup_due = 0`); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.jobs.Prune(tctx, h.now); err != nil {
+		t.Fatal(err)
+	}
+	h.row(a) // still there
+	h.cleanup()
+	if err := h.jobs.Prune(tctx, h.now); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := h.db.QueryRowContext(tctx, `SELECT COUNT(*) FROM media_jobs`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("%d rows after the duty was done, %v", n, err)
+	}
+}
+
+// TestNothingSentNoDuty: a launch that never called RunTask sent no
+// transfer anywhere, so it leaves no cleanup duty.
+func TestNothingSentNoDuty(t *testing.T) {
+	ctx, cancel := context.WithCancel(tctx)
+	defer cancel()
+	h := newHarness(t, "", nil)
+	h.jobs = New(h.db, Deps{
+		Engine: h.eng, Grants: grantThenCancel{FakeGrants: h.gr, cancel: cancel}, Stores: h.stores,
+		Allowance: func(_ context.Context, account string) (int64, error) { return h.allow[account], nil },
+		Limits:    h.limits,
+		Logf:      t.Logf,
+	})
+	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
+	if err := h.jobs.Launch(ctx, h.mustDispatch(media.ClassShort), h.now); err != nil {
+		t.Fatalf("launch: %v", err)
+	}
+	r := h.row(a)
+	if x, due := h.prior(a); r.State != stateQueued || x != "" || !due.IsZero() {
+		t.Fatalf("row %s, duty %q at %s; want queued with none", r.State, x, due)
+	}
+}
+
 func TestCleanupSkipsDoneOutputs(t *testing.T) {
 	h := newHarness(t, "", nil)
 	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
@@ -1174,6 +1444,7 @@ func TestCleanupSkipsDoneOutputs(t *testing.T) {
 	if done.Result == nil || done.Result.Execution != r.Execution || done.SourceMS != 60000 {
 		t.Fatalf("done row %+v", done)
 	}
+	h.pastGrant(r)
 	h.cleanup()
 	if got := h.row(a); !got.CleanupDue.IsZero() {
 		t.Fatal("cleanup_due kept")
@@ -1212,10 +1483,12 @@ func TestCleanupOfSettledRows(t *testing.T) {
 		CleanupDue: h.now})
 	h.insert(Job{Account: "acct1", App: "shop", Incarnation: s.Incarnation, ID: "later", Key: "k2", ETag: "e", Bytes: 1, Preset: video, Class: media.ClassShort,
 		Bucket: s.Bucket, State: stateFailed, ErrorCode: media.CodeEngineLost, SubmittedAt: h.now, Execution: strings.Repeat("d", 32), DispatchedAt: h.now, GrantedS: 600, DeadlineS: 900,
-		TaskStopped: true, Settled: true, ChargedMS: 930000, EndedAt: h.now, CleanupDue: h.now.Add(time.Hour)})
+		TaskStopped: true, Settled: true, ChargedMS: 930000, EndedAt: h.now, CleanupDue: h.now.Add(2 * time.Hour)})
 	h.track()
 	wantState(t, h.row(b), stateFailed, media.CodeEngineFailed, (2 * time.Minute).Milliseconds())
 	h.gr.Deleted = nil
+	h.pastGrant(ra)
+	h.pastGrant(rb)
 	h.cleanup()
 	for _, j := range []Job{a, b} {
 		if r := h.row(j); !r.CleanupDue.IsZero() {
@@ -1463,6 +1736,7 @@ func TestOversizedResultSettles(t *testing.T) {
 		t.Fatal("capacity held")
 	}
 	delete(h.gr.ResultTooLarge, r.Execution)
+	h.pastGrant(r)
 	h.cleanup()
 	if _, ok := h.gr.Results[r.Execution]; ok {
 		t.Fatal("result kept")
@@ -1556,7 +1830,7 @@ func TestSummary(t *testing.T) {
 }
 
 // TestPassRunsTheLifecycle: one Pass dispatches and launches, a later one
-// settles and cleans.
+// settles, and the first Pass at the grant bound cleans.
 func TestPassRunsTheLifecycle(t *testing.T) {
 	h := newHarness(t, "", nil)
 	a := h.submit("acct1", "shop", "uploads/a.mov", video, "", 10<<20)
@@ -1579,8 +1853,15 @@ func TestPassRunsTheLifecycle(t *testing.T) {
 	}
 	got := h.row(a)
 	wantState(t, got, stateDone, "", (2 * time.Minute).Milliseconds())
-	if !got.CleanupDue.IsZero() {
-		t.Fatal("not cleaned in the same pass")
+	if !got.CleanupDue.Equal(grantBound(r.DispatchedAt)) {
+		t.Fatalf("cleanup due %s, want the grant bound %s", got.CleanupDue, grantBound(r.DispatchedAt))
+	}
+	h.pastGrant(r)
+	if err := h.jobs.Pass(tctx, h.now); err != nil {
+		t.Fatal(err)
+	}
+	if !h.row(a).CleanupDue.IsZero() {
+		t.Fatal("not cleaned in the pass at the grant bound")
 	}
 	if _, ok := h.gr.Results[r.Execution]; ok {
 		t.Fatal("result kept")
@@ -1590,7 +1871,7 @@ func TestPassRunsTheLifecycle(t *testing.T) {
 // TestDelayedTrackingAcrossMonthEnd (Astra P2): a task that stopped on
 // 30 November and is first tracked on 1 December, after a restart, is
 // charged to November, the month ECS says it stopped in; its cleanup is
-// due from the observation.
+// due from the observation or the grant bound, whichever is later.
 func TestDelayedTrackingAcrossMonthEnd(t *testing.T) {
 	nov, dec := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	stop := time.Date(2026, 11, 30, 23, 57, 0, 0, time.UTC)
@@ -1620,8 +1901,12 @@ func TestDelayedTrackingAcrossMonthEnd(t *testing.T) {
 			h.track()
 			got := h.row(a)
 			wantState(t, got, c.state, c.code, (5 * time.Minute).Milliseconds())
-			if !got.EndedAt.Equal(stop) || !got.CleanupDue.Equal(seen) {
-				t.Fatalf("ended_at %s, cleanup_due %s; want ECS's stop %s and the observation %s", got.EndedAt, got.CleanupDue, stop, seen)
+			due := seen
+			if b := grantBound(r.DispatchedAt); b.After(due) {
+				due = b
+			}
+			if !got.EndedAt.Equal(stop) || !got.CleanupDue.Equal(due) {
+				t.Fatalf("ended_at %s, cleanup_due %s; want ECS's stop %s and %s", got.EndedAt, got.CleanupDue, stop, due)
 			}
 			if u := h.usage("acct1", nov); u.Charged != c.charge || u.Reserved != 0 {
 				t.Fatalf("November: %+v, want %d units charged", u, c.charge)

@@ -207,30 +207,7 @@ func (g *FakeGrants) Fetch(rawURL string) (media.ObjectHead, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.init()
-	base, query, ok := strings.Cut(rawURL, "?")
-	if !ok {
-		return media.ObjectHead{}, media.ErrDenied
-	}
-	var iss issued
-	found := false
-	for _, i := range g.issued[base] {
-		if sameQuery(query, i.query) && !g.now().After(i.expiry) {
-			iss, found = i, true
-			break
-		}
-	}
-	if !found {
-		return media.ObjectHead{}, media.ErrDenied
-	}
-	u, err := url.Parse(base)
-	if err != nil {
-		return media.ObjectHead{}, err
-	}
-	bucket, ok := strings.CutSuffix(u.Host, ".s3.test")
-	if !ok {
-		return media.ObjectHead{}, media.ErrDenied
-	}
-	key, err := url.PathUnescape(strings.TrimPrefix(u.EscapedPath(), "/"))
+	bucket, key, iss, err := g.resolve(rawURL)
 	if err != nil {
 		return media.ObjectHead{}, err
 	}
@@ -242,6 +219,79 @@ func (g *FakeGrants) Fetch(rawURL string) (media.ObjectHead, error) {
 		return media.ObjectHead{}, errors.New("mediatest: precondition failed")
 	}
 	return h, nil
+}
+
+// resolve finds the transfer a URL built from Grant's transfers names, as
+// Fetch describes: ErrDenied for one never presigned, or expired.
+func (g *FakeGrants) resolve(rawURL string) (bucket, key string, iss issued, err error) {
+	base, query, ok := strings.Cut(rawURL, "?")
+	if !ok {
+		return "", "", issued{}, media.ErrDenied
+	}
+	found := false
+	for _, i := range g.issued[base] {
+		if sameQuery(query, i.query) && !g.now().After(i.expiry) {
+			iss, found = i, true
+			break
+		}
+	}
+	if !found {
+		return "", "", issued{}, media.ErrDenied
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return "", "", issued{}, err
+	}
+	bucket, ok = strings.CutSuffix(u.Host, ".s3.test")
+	if !ok {
+		return "", "", issued{}, media.ErrDenied
+	}
+	key, err = url.PathUnescape(strings.TrimPrefix(u.EscapedPath(), "/"))
+	if err != nil {
+		return "", "", issued{}, err
+	}
+	return bucket, key, iss, nil
+}
+
+// ErrPreconditionFailed is a create-only PUT over an object that exists.
+var ErrPreconditionFailed = errors.New("mediatest: precondition failed")
+
+// Put is a create-only PUT (If-None-Match: *) of body through a URL built
+// from Grant's transfers, as S3 answers it: ErrDenied for a URL never
+// presigned, or expired; ErrPreconditionFailed when the object exists;
+// otherwise the object is written, a result object into Results. An object
+// that was deleted is absent here, as it is in S3 once every version of
+// it is gone; in a versioned bucket a PUT also succeeds over a delete
+// marker, so it is absent to a create-only PUT either way. It is how a test
+// plays a leaked transfer (drills F1).
+func (g *FakeGrants) Put(rawURL string, body []byte) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.init()
+	bucket, key, iss, err := g.resolve(rawURL)
+	if err != nil {
+		return err
+	}
+	if iss.etag != "" {
+		return media.ErrDenied // the source's GET: its signature is for GET
+	}
+	if bucket == g.deploymentBucket() {
+		execution := strings.TrimSuffix(strings.TrimPrefix(key, "media-results/"), ".json")
+		if media.ResultKey(execution) != key {
+			return media.ErrDenied
+		}
+		if _, ok := g.Results[execution]; ok {
+			return ErrPreconditionFailed
+		}
+		g.Results[execution] = append([]byte(nil), body...)
+		return nil
+	}
+	if _, ok := g.Objects[bucket+"/"+key]; ok {
+		return ErrPreconditionFailed
+	}
+	sum := sha256.Sum256(body)
+	g.Objects[bucket+"/"+key] = Object{Size: int64(len(body)), ETag: hex.EncodeToString(sum[:16])}
+	return nil
 }
 
 // sameQuery compares two raw queries as multisets of decoded pairs.

@@ -1077,6 +1077,70 @@ the outputs. Store destroy gains the refusal of §5.3.
     35 s after its last container dies, so a charge read from `stoppedAt`
     can pass a row's full bound by that much; that is plan 2's to settle,
     not this amendment's.
+- **A8, cleanup outlasts the transfers** (dev drills R4, findings F1 and
+  F2: `docs/superpowers/reviews/2026-11-16-media-conversion-dev-drills.md`
+  on branch `media-conversion-dev-drills`). The deployment bucket is
+  versioned. A plain delete of `media-results/<execution>.json` only puts
+  a delete marker on top, so every result lived on as a noncurrent version
+  (F2). A create-only PUT succeeds over a delete marker, so a result
+  transfer read from a stopped task's overrides recreated the object after
+  cleanup, at any size, and nothing removed it (F1). §5.3's "cleanup runs
+  only after the task is confirmed stopped, so nothing is still writing"
+  overlooked the transfers, which outlive the task. The invariant: once
+  the grant bound has passed, no request can begin that creates an
+  execution's result or outputs, and cleanup then deletes every version
+  of them. Four rules override §5.3 and §5.4 where they differ.
+  - **Cleanup waits for the grant.** A row whose task stopped is cleaned
+    at the later of when the stop is seen and its grant bound,
+    `dispatched_at` + `GrantLifetime` + `GrantMintSlack`. Launch already
+    refuses a grant that expires after that bound, so from it every
+    transfer of the execution is refused. `engine_lost` rows already used
+    it. A result or a failed row's outputs therefore stay up to about
+    65 minutes after the job ends. The result PUT's own expiry is not
+    shortened: all five transfers share one `X-Amz-Expires` in the
+    payload, and the codec and the `deadline` container read one expiry,
+    so a separate expiry needs a payload version. It would not close the
+    gap either: a task that ends early would still leave its transfer
+    live until that expiry.
+  - **Every sent execution keeps a cleanup duty.** Once `RunTask` has been
+    called for an execution, its transfers are out of the console: in the
+    task's overrides when a task was created, and in the account's audit
+    trail either way (§5.5). So "never started" and "launch rejected"
+    after `RunTask` no longer mean "nothing to clean". A row that fails
+    keeps its execution with `cleanup_due` at the grant bound. A row that
+    goes back to queued, and so gives the execution up, keeps its duty in
+    two columns, `prior_execution` and `prior_cleanup_due`, which cleanup
+    carries out like a failed row's (the result and the three outputs)
+    and which `Prune` waits for. A row goes back to queued after a strike
+    at most once, so it never holds two such duties. A launch that never
+    called `RunTask` sent nothing and keeps no duty.
+  - **Cleanup deletes every version.** The console lists the result key's
+    versions with the exact key as the prefix, and deletes by version id
+    every version and delete marker whose key is exactly that key. Its
+    role gains `s3:ListBucketVersions` on the deployment bucket, held to
+    `s3:prefix` `media-results/*`, and `s3:DeleteObjectVersion` on
+    `media-results/*` only (`infra/modules/media-engine`, the console's
+    customer-managed policy). Apply that module change before a console
+    with this amendment rolls; until then each due cleanup is refused and
+    retried every pass.
+  - **A lifecycle backstop for results.** The deployment bucket's
+    lifecycle makes every object under `media-results/` eligible for
+    expiration a day after it is written, each noncurrent version a day
+    after it becomes noncurrent, and removes expired delete markers
+    (`infra/modules/deployment-buckets`). S3 rounds eligibility up to the
+    next midnight UTC and removes objects asynchronously after that, so
+    the rules bound nothing to the hour; they make sure a result nothing
+    else removes does not stay for good. The console reads a result only
+    while ECS still has the stopped task's record, well under a day.
+  - **What remains.** S3 checks a presigned request's expiry when the
+    request begins, so a PUT begun just before the grant bound can
+    complete after the cleanup, however long it takes to send. A result
+    it creates is removed by the lifecycle rules. An output it creates
+    stays in the tenant's bucket under that execution's prefix, under
+    `derived/`, where the app's own credentials may write anyway (§5.3,
+    `checkOutputs`), and no rule of ours reaches. S3 offers no way to
+    refuse such a completion; closing it would need a platform rule on
+    tenant buckets or a sweep of `derived/`, both outside this amendment.
 
 ## 12. Decisions for Paul
 

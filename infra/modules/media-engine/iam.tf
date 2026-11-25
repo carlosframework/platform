@@ -155,6 +155,25 @@ resource "aws_iam_policy" "console" {
         Action   = "s3:ListBucket"
         Resource = "arn:aws:s3:::${var.deployment_bucket_name}"
       },
+      {
+        # The deployment bucket is versioned, so a plain delete of a result
+        # leaves it as a noncurrent version under a delete marker (drills
+        # F1, F2). Cleanup lists the one key's versions, with the exact key
+        # as the prefix, and deletes each by version id (spec §11 A8). The
+        # listing is held to media-results/; S3 checks s3:prefix against
+        # the request's prefix, which is the key itself.
+        Sid       = "ListResultVersions"
+        Effect    = "Allow"
+        Action    = "s3:ListBucketVersions"
+        Resource  = "arn:aws:s3:::${var.deployment_bucket_name}"
+        Condition = { StringLike = { "s3:prefix" = "media-results/*" } }
+      },
+      {
+        Sid      = "DeleteResultVersions"
+        Effect   = "Allow"
+        Action   = "s3:DeleteObjectVersion"
+        Resource = local.results_objects
+      },
     ]
   })
 }

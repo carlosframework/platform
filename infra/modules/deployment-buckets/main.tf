@@ -29,8 +29,12 @@ resource "aws_s3_bucket_versioning" "deployment" {
 # or superseded blob under control/geoip/ must not live on as a noncurrent
 # version, because MaxMind's GeoLite EULA requires destroying superseded
 # editions. Forwarded db reads (db region forward spec §5.7, J4): every
-# object under db-reads/ expires. Each rule is scoped to its own prefix;
-# nothing else in this bucket expires.
+# object under db-reads/ expires. Media conversion results (video conversion
+# spec §11 A8): every object under media-results/ expires. Each rule is
+# scoped to its own prefix; nothing else in this bucket expires. This is the
+# bucket's only lifecycle configuration: S3 replaces the whole configuration
+# on every write, so a rule for this bucket joins this resource and never
+# gets one of its own.
 resource "aws_s3_bucket_lifecycle_configuration" "deployment" {
   bucket = aws_s3_bucket.deployment.id
 
@@ -78,6 +82,44 @@ resource "aws_s3_bucket_lifecycle_configuration" "deployment" {
     status = "Enabled"
     filter {
       prefix = "db-reads/"
+    }
+    expiration {
+      expired_object_delete_marker = true
+    }
+  }
+
+  # Media conversion results (video conversion spec §5.4, §11 A8): the
+  # console reads media-results/<execution>.json once, within its job's
+  # grant and ECS's record retention, and its cleanup deletes every version
+  # of it. These rules are the backstop for anything cleanup missed: a
+  # result written for an execution whose row was never cleaned, or one a
+  # cleanup failed to reach. Each object expires a day after it is written,
+  # each noncurrent version a day after it becomes noncurrent, and expired
+  # delete markers go. On for every deployment: nothing but the media
+  # engine writes under this prefix, so where media is off the rules match
+  # nothing, and a switch would only be a way to run media without them.
+  rule {
+    id     = "media-results-expire"
+    status = "Enabled"
+    filter {
+      prefix = "media-results/"
+    }
+    expiration {
+      days = 1
+    }
+    noncurrent_version_expiration {
+      noncurrent_days = 1
+    }
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 1
+    }
+  }
+
+  rule {
+    id     = "media-results-delete-markers"
+    status = "Enabled"
+    filter {
+      prefix = "media-results/"
     }
     expiration {
       expired_object_delete_marker = true

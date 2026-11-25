@@ -596,6 +596,10 @@ fi
 # it looks for the bucket, so the user is allowed that one delete and the
 # test can see NoSuchBucket rather than a denial.
 "$mc" --quiet mb local/media-transfers local/media-transfer-results
+# Versioned, as the deployment bucket the results live in is: the test
+# replays drills F1 and F2 (a delete leaves a marker, a create-only PUT
+# succeeds over it) and checks the cleanup removes every version.
+"$mc" --quiet version enable local/media-transfer-results
 cat >"$rundir/media-transfers.json" <<'EOF'
 {"Version": "2012-10-17", "Statement": [
   {"Effect": "Allow", "Action": ["s3:*"], "Resource": [
@@ -645,9 +649,11 @@ cat >"$rundir/media-local.json" <<'EOF'
   {"Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": [
     "arn:aws:s3:::media-local-store", "arn:aws:s3:::media-local-results"
   ]},
+  {"Effect": "Allow", "Action": ["s3:ListBucketVersions"], "Resource": ["arn:aws:s3:::media-local-results"]},
   {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], "Resource": [
     "arn:aws:s3:::media-local-store/*", "arn:aws:s3:::media-local-results/*"
-  ]}
+  ]},
+  {"Effect": "Allow", "Action": ["s3:DeleteObjectVersion"], "Resource": ["arn:aws:s3:::media-local-results/media-results/*"]}
 ]}
 EOF
 "$mc" --quiet admin policy create local media-local "$rundir/media-local.json"

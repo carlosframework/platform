@@ -111,7 +111,8 @@ func (j *Jobs) trackOne(ctx context.Context, r Job, t media.Task, now time.Time)
 	}
 	k := keyOf(r)
 	if t.StartedAt.IsZero() {
-		return j.neverStarted(ctx, k, true, true, now)
+		// The task was created: its overrides held the transfers.
+		return j.neverStarted(ctx, k, true, true, true, now)
 	}
 	ended, ok := endedAt(t, now)
 	if !ok {
@@ -232,20 +233,21 @@ func (j *Jobs) checkOutputs(ctx context.Context, r Job, res media.Result) (code 
 // commitDone is "stopped, success". When its guard matches nothing
 // because the row was retired meanwhile, "stopped, failure" runs in the
 // same transaction with retired: a retired row never commits done.
-// ended is endedAt's; cleanup is due at now, the observation. weight is
+// ended is endedAt's; cleanup is due at now, the observation, or at the
+// row's grant bound if that is later (cleanupDueSQL). weight is
 // chargeWeight's, written with the charge.
 func (j *Jobs) commitDone(ctx context.Context, k key, chargedMS, sourceMS int64, result string, weight, ended int64, now time.Time) error {
 	due := stamp(now)
 	return j.inTx(ctx, func(tx *sql.Tx) error {
 		ok, err := guarded(ctx, tx, `UPDATE media_jobs SET state = 'done', error = '', charged_ms = ?, source_ms = ?, result = ?,
-			settled = 1, task_stopped = 1, cleanup_due = ?, ended_at = ?, weight_tenths = ?
-			WHERE `+keyWhere+liveGuard+` AND retired_at = 0`, k.args(chargedMS, sourceMS, result, due, ended, weight)...)
+			settled = 1, task_stopped = 1, cleanup_due = `+cleanupDueSQL+`, ended_at = ?, weight_tenths = ?
+			WHERE `+keyWhere+liveGuard+` AND retired_at = 0`, k.args(chargedMS, sourceMS, result, due, grantBoundMS, ended, weight)...)
 		if err != nil || ok {
 			return err
 		}
 		ok, err = guarded(ctx, tx, `UPDATE media_jobs SET state = 'failed', error = ?, charged_ms = ?, source_ms = 0, result = '',
-			settled = 1, task_stopped = 1, cleanup_due = ?, ended_at = ?, weight_tenths = ?
-			WHERE `+keyWhere+liveGuard+` AND retired_at > 0`, k.args(media.CodeRetired, chargedMS, due, ended, weight)...)
+			settled = 1, task_stopped = 1, cleanup_due = `+cleanupDueSQL+`, ended_at = ?, weight_tenths = ?
+			WHERE `+keyWhere+liveGuard+` AND retired_at > 0`, k.args(media.CodeRetired, chargedMS, due, grantBoundMS, ended, weight)...)
 		if err != nil {
 			return err
 		}
@@ -260,14 +262,15 @@ func (j *Jobs) commitDone(ctx context.Context, k key, chargedMS, sourceMS int64,
 
 // failStop is "stopped, failure": failed with code, charged ECS's
 // runtime at weight (chargeWeight's), settled, stopped, ended at ended
-// (endedAt's), cleanup due now. result is the result object when the
-// code came from it, else "".
+// (endedAt's), cleanup due now or at the row's grant bound if that is
+// later (cleanupDueSQL). result is the result object when the code came
+// from it, else "".
 func (j *Jobs) failStop(ctx context.Context, k key, code string, chargedMS int64, result string, weight, ended int64, now time.Time) error {
 	due := stamp(now)
 	return j.inTx(ctx, func(tx *sql.Tx) error {
 		ok, err := guarded(ctx, tx, `UPDATE media_jobs SET state = 'failed', error = ?, charged_ms = ?, source_ms = 0, result = ?,
-			settled = 1, task_stopped = 1, cleanup_due = ?, ended_at = ?, weight_tenths = ?
-			WHERE `+keyWhere+liveGuard, k.args(code, chargedMS, result, due, ended, weight)...)
+			settled = 1, task_stopped = 1, cleanup_due = `+cleanupDueSQL+`, ended_at = ?, weight_tenths = ?
+			WHERE `+keyWhere+liveGuard, k.args(code, chargedMS, result, due, grantBoundMS, ended, weight)...)
 		if err == nil && !ok {
 			j.logf("failed %s %s: dropped, the row is no longer live", k, code)
 		}
@@ -297,7 +300,7 @@ func (j *Jobs) lostAfterRetention(ctx context.Context, r Job, now time.Time) err
 		return nil
 	}
 	k := keyOf(r)
-	cleanup := r.DispatchedAt.Add(media.GrantLifetime + media.GrantMintSlack).UnixMilli()
+	cleanup := grantBound(r.DispatchedAt).UnixMilli()
 	return j.inTx(ctx, func(tx *sql.Tx) error {
 		ok, err := guarded(ctx, tx, `UPDATE media_jobs SET state = 'failed', error = ?,
 			charged_ms = CASE WHEN task_arn = '' THEN 0 ELSE ? END, source_ms = 0, result = '',

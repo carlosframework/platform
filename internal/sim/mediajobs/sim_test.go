@@ -64,6 +64,8 @@ var eventFloors = map[string]int{
 	"recreated":                   100,
 	"charged-above-1080p":         1,
 	"above-1080p-on-short":        2,
+	"leaked-put-accepted":         12,
+	"leaked-put-expired":          150,
 }
 
 // checkFloors fails the sweep of n seeds when a claimed event fell short

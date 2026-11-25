@@ -7,7 +7,10 @@ package mediajobs
 // §11 A7), written in the transaction that settles a charged row; 0 on an
 // unsettled row, on one settled with no charge, and on a row settled
 // before the column existed, which is charged at its preset's weight
-// (metering.go).
+// (metering.go). prior_execution and prior_cleanup_due are the cleanup
+// duty of an execution the row gave up when it went back to queued after
+// its task was asked for and never started (spec §11 A8), empty and 0
+// for none. They are read only by Cleanup and Prune, never by jobColumns.
 var Schema = []string{
 	`CREATE TABLE IF NOT EXISTS media_jobs (
   account TEXT NOT NULL, app TEXT NOT NULL, incarnation TEXT NOT NULL, job_id TEXT NOT NULL,
@@ -22,6 +25,7 @@ var Schema = []string{
   cleanup_due INTEGER NOT NULL DEFAULT 0, retired_at INTEGER NOT NULL DEFAULT 0,
   ended_at INTEGER NOT NULL DEFAULT 0,
   weight_tenths INTEGER NOT NULL DEFAULT 0,
+  prior_execution TEXT NOT NULL DEFAULT '', prior_cleanup_due INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (account, app, incarnation, job_id))`,
 	`CREATE INDEX IF NOT EXISTS media_jobs_live ON media_jobs (task_stopped, state)`,
 	`CREATE INDEX IF NOT EXISTS media_jobs_by_account ON media_jobs (account, ended_at)`,
@@ -33,4 +37,6 @@ var Schema = []string{
 // it is there, which the caller ignores (the console's additive list).
 var Migrations = []string{
 	`ALTER TABLE media_jobs ADD COLUMN weight_tenths INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE media_jobs ADD COLUMN prior_execution TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE media_jobs ADD COLUMN prior_cleanup_due INTEGER NOT NULL DEFAULT 0`,
 }
