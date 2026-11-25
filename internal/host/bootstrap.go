@@ -597,6 +597,22 @@ func bootstrapWithGroup(root string, consumers []string, planJSON, group bool) e
 	if err != nil {
 		return err
 	}
+	// Managed fleets 2b-2 (decisions rule 12): on a managed box this
+	// binary's units are gated, durably and reloaded, before any of their
+	// files is written; a failure writes no unit. On the live root an
+	// identity that fails its checks fails the bootstrap. A staging tree
+	// (-root <dir>, what system apply stages into) is no box: it is gated
+	// only when it holds a valid managed identity of its own. BYO: no-op.
+	if _, managed, idErr := managedIdentityAt(root); live || (managed && idErr == nil) {
+		if _, err := managedGateUnits(root, names, nil, func() error {
+			if !live {
+				return nil
+			}
+			return systemctl("daemon-reload")
+		}); err != nil {
+			return err
+		}
+	}
 	for _, name := range names {
 		if group && groupAutomaticUnit(name) {
 			continue

@@ -3,7 +3,6 @@ package console
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -233,11 +232,11 @@ func TestManagedPublicationRefreshBudget(t *testing.T) {
 		}
 	})
 	t.Run("matching", func(t *testing.T) {
-		s, b, now := readyFixture(t)
+		s, _, now := readyFixture(t)
 		st := countReadiness(s)
 		st.failPut = true
-		b = workerStep(t, s, now)
-		raw, _ := json.Marshal(managedReadyObject{b.Fleet, b.Label, b.ReadyAt, b.OpID})
+		b := workerStep(t, s, now)
+		raw, _ := s.managedReadyWire(b)
 		if _, err := st.Store.Put(context.Background(), managedReadyKey(b), raw, ""); err != nil {
 			t.Fatal(err)
 		}
@@ -335,6 +334,7 @@ func managedNoInventoryPolling(t *testing.T, p *compute.Fake) {
 // is counted on its own box only.
 func TestManaged2B1Budget(t *testing.T) {
 	t.Run("source", func(t *testing.T) {
+		outputs := 0
 		entries, err := os.ReadDir(".")
 		if err != nil {
 			t.Fatal(err)
@@ -347,12 +347,28 @@ func TestManaged2B1Budget(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ast.Inspect(f, func(n ast.Node) bool {
-				if sel, ok := n.(*ast.SelectorExpr); ok && (sel.Sel.Name == "ListDeployment" || sel.Sel.Name == "ConsoleOutput") {
-					t.Errorf("%s calls %s", e.Name(), sel.Sel.Name)
-				}
-				return true
-			})
+			for _, d := range f.Decls {
+				fn, _ := d.(*ast.FuncDecl)
+				ast.Inspect(d, func(n ast.Node) bool {
+					sel, ok := n.(*ast.SelectorExpr)
+					if !ok {
+						return true
+					}
+					// The one console-output read: a box that missed its
+					// readiness deadline, inside cleanup (2b-2 Task 6).
+					if sel.Sel.Name == "ConsoleOutput" && e.Name() == "managedworker.go" && fn != nil && fn.Name.Name == "recordManagedBreadcrumbs" {
+						outputs++
+						return true
+					}
+					if sel.Sel.Name == "ListDeployment" || sel.Sel.Name == "ConsoleOutput" {
+						t.Errorf("%s calls %s", e.Name(), sel.Sel.Name)
+					}
+					return true
+				})
+			}
+		}
+		if outputs != 1 {
+			t.Errorf("console-output call sites: %d, want 1", outputs)
 		}
 	})
 	for _, n := range []int{1, 10, 100} {

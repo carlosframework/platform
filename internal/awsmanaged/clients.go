@@ -1,9 +1,8 @@
 // Package awsmanaged holds the AWS adapters behind the provider-neutral
 // managed-fleet contracts (internal/compute and internal/fleetstore). It is
 // the only managed fleet code that imports the AWS SDK, and it loads
-// credentials only through
-// internal/rootaws. Nothing in production constructs it yet: 2b-2 wires it
-// once the frozen cloud-init replaces today's JSON launch payload.
+// credentials only through internal/rootaws. The console constructs it only
+// when its operator opts in (CARLOS_MANAGED_FLEETS_BACKEND=aws).
 package awsmanaged
 
 import (

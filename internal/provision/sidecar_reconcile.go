@@ -193,6 +193,10 @@ func coSpawnStaged(dataDir, host string) bool {
 //   - the app's sidecars manifest is absent or unreadable (no argv to run,
 //     and no ceilings to stamp).
 func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Registry, cfg ReconcileConfig) error {
+	// A joining managed box owns no sidecar either (ReconcileConfig.Joining).
+	if cfg.joining() {
+		return nil
+	}
 	cfg.withdrawPools(ctx, s, reg, true)
 	if cfg.Now == nil {
 		cfg.Now = time.Now

@@ -10,9 +10,14 @@ import (
 // effect. It says nothing about an earlier dispatch of the same token.
 // ErrLaunchConflict means the client token was already used with other
 // parameters: an instance may exist, so it is ambiguity, never a rejection.
+// ErrLaunchNotSent means the call failed before the launch request was
+// dispatched (a pre-launch read failed, for one): this call launched
+// nothing. Like ErrLaunchRejected it says nothing about an earlier dispatch
+// of the same token.
 var (
 	ErrLaunchRejected   = errors.New("launch rejected")
 	ErrLaunchConflict   = errors.New("launch conflict")
+	ErrLaunchNotSent    = errors.New("launch not sent")
 	ErrIdentityMismatch = errors.New("instance identity mismatch")
 )
 

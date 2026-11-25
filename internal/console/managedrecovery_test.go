@@ -43,6 +43,7 @@ func TestManagedRejectedAfterAmbiguity(t *testing.T) {
 					b.State = "launching"
 					b.LaunchStartedAt = now
 					b.EnrolExpires = now.Add(30 * time.Minute)
+					b.Boot = managedExpectedBoot(s, "v0.34.0", managedTestSeed)
 				})
 				if _, err := s.store.db.Exec(`UPDATE managed_boxes SET launch=CAST(json_remove(launch,'$.readiness_checked_at') AS BLOB)`); err != nil {
 					t.Fatal(err)
@@ -141,6 +142,7 @@ func TestManagedFreshRejectedLaunch(t *testing.T) {
 			b.State = "launching"
 			b.LaunchStartedAt = now
 			b.EnrolExpires = now.Add(30 * time.Minute)
+			b.Boot = managedExpectedBoot(s, "v0.34.0", managedTestSeed)
 		})
 		s = restartManagedWorker(t, s)
 		p.FailLaunch = compute.ErrLaunchRejected

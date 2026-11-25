@@ -62,6 +62,24 @@ type geoipPublishOpts struct {
 	Monotonic   bool
 }
 
+// geoipPass is one synchronous orphan sweep and D1 expiry check. Each is
+// bounded: these hold the publish slot, and a stalled bucket must not leave
+// publish and off answering 409 forever. StartGeoipJobs runs it (server.go).
+func (s *Server) geoipPass(ctx context.Context) {
+	sctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	if err := s.geoip.Sweep(sctx); err != nil {
+		log.Printf("console: geoip sweep: %v", err)
+		jobFailed(ctx, fmt.Errorf("geoip sweep: %w", err))
+	}
+	cancel()
+	ectx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	if _, err := s.geoip.ExpireIfDue(ectx, time.Now()); err != nil {
+		log.Printf("console: geoip expiry check: %v", err)
+		jobFailed(ctx, fmt.Errorf("geoip expiry check: %w", err))
+	}
+	cancel()
+}
+
 // newGeoipPublisher clears tmpRoot (the dedicated geoip-staging directory)
 // before anything can stage into it: a console that crashed mid-upload or
 // mid-job must not leave its 1 GiB behind for good (spec §4.2, codex R6-2).

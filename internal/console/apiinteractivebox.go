@@ -117,20 +117,36 @@ func (s *Server) handleBoxInteractive(w http.ResponseWriter, r *http.Request) {
 // (registry.LinkOfChannel, linked deployments spec §6.2) is refused first,
 // before anything is read: a link credential is never a fleet identity.
 func fleetIdentityOK(reg consoleRegistry, name, token, wantFleet, wantAccount string) bool {
+	ok, err := fleetIdentityCheck(reg, name, token, wantFleet, wantAccount)
+	return ok && err == nil
+}
+
+// fleetIdentityCheck is fleetIdentityOK's predicate with the registry's
+// failures kept apart: (false, nil) is a mismatch, and a non-nil error
+// means the evidence could not be read (FleetOwners or the box listing
+// failed), so nothing was decided. fleetIdentityOK folds both into false.
+// A link's channel name is a mismatch, refused before anything is read.
+func fleetIdentityCheck(reg consoleRegistry, name, token, wantFleet, wantAccount string) (bool, error) {
 	if _, isLink := registry.LinkOfChannel(name); isLink {
-		return false
+		return false, nil
 	}
 	fleet, label, ok := strings.Cut(name, "/")
 	if !ok || fleet != wantFleet || !registry.ValidTunnelName(label) || token == "" || wantAccount == "" {
-		return false
+		return false, nil
 	}
 	owners, err := reg.FleetOwners()
-	if err != nil || owners[wantFleet] != wantAccount {
-		return false
+	if err != nil {
+		return false, err
+	}
+	if owners[wantFleet] != wantAccount {
+		return false, nil
 	}
 	box, err := findFleetBox(reg, fleet, label)
-	if err != nil || box == nil || box.Status != "active" {
-		return false
+	if err != nil {
+		return false, err
 	}
-	return subtle.ConstantTimeCompare([]byte(hashToken(token)), []byte(box.TokenHash)) == 1
+	if box == nil || box.Status != "active" {
+		return false, nil
+	}
+	return subtle.ConstantTimeCompare([]byte(hashToken(token)), []byte(box.TokenHash)) == 1, nil
 }

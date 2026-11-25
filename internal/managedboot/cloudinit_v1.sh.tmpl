@@ -1,0 +1,231 @@
+#!/bin/sh
+# CARLOS managed box first boot, format 1. Every value was allowlisted.
+set -eu
+umask 077
+if [ "${CARLOS_MANAGED_BOOT_BOUNDED:-}" != 1 ]; then
+  export CARLOS_MANAGED_BOOT_BOUNDED=1
+  exec timeout 900 /bin/sh "$0"
+fi
+crumb() { printf 'CARLOS_BOOT:%s\n' "$1"; }
+fail() { printf 'managed boot: %s\n' "$1" >&2; exit 1; }
+trap 'rc=$?; [ "$rc" = 0 ] || crumb bootstrap_failed' EXIT
+trap 'exit 1' HUP INT TERM
+R=${CARLOS_MANAGED_BOOT_ROOT:-}
+B=$R/var/lib/carlos-managed-boot
+ORIGIN={{sq .Origin}}
+export DEBIAN_FRONTEND=noninteractive
+
+# Root-owned real directories only; staging is on the root disk.
+python3 -I - <<'PYDIR'
+import os, stat
+E = os.environ
+R = E.get('CARLOS_MANAGED_BOOT_ROOT', '')
+O = tuple(int(x) for x in E.get('CARLOS_MANAGED_BOOT_OWNER', '0:0').split(':')) if R else (0, 0)
+W = 'var/lib/carlos-managed-boot'
+for path in ('etc/systemd/system/carlos-managed-boot.service.d', 'etc/systemd/system/carlos-edge.service.d', W):
+    fd = os.open(R or '/', os.O_RDONLY | os.O_DIRECTORY)
+    parts = path.split('/')
+    for n, part in enumerate(parts):
+        final = path == W and n == len(parts) - 1
+        mode = 0o700 if final else 0o755
+        made = False
+        try:
+            os.mkdir(part, 0o700, dir_fd=fd)
+            made = True
+        except FileExistsError:
+            pass
+        child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        os.close(fd)
+        fd = child
+        if made:
+            os.fchmod(fd, mode)
+        st = os.fstat(fd)
+        if final:
+            if (st.st_uid, st.st_gid) != O or stat.S_IMODE(st.st_mode) != 0o700:
+                raise SystemExit('managed_boot_directory')
+        elif st.st_uid != O[0] or st.st_mode & 0o022:
+            raise SystemExit('managed_boot_directory')
+    os.close(fd)
+PYDIR
+
+# put PATH MODE: stdin to PATH (under the root prefix), fsynced, renamed.
+P='import os, sys
+p, m = sys.argv[1], int(sys.argv[2], 8)
+d, t = os.path.dirname(p), p + ".tmp"
+try:
+    os.unlink(t)
+except FileNotFoundError:
+    pass
+f = os.open(t, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, m)
+os.fchmod(f, m)
+with os.fdopen(f, "wb") as w:
+    w.write(sys.stdin.buffer.read())
+    w.flush()
+    os.fsync(w.fileno())
+os.replace(t, p)
+f = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+os.fsync(f)
+os.close(f)'
+put() { python3 -I -c "$P" "$R$1" "$2"; }
+
+# Packages come from the HTTPS Debian mirror only.
+C=$(sed -n 's/^VERSION_CODENAME=//p' "$R/etc/os-release")
+case $C in ''|*[!a-z]*) fail 'no distribution codename' ;; esac
+K='[signed-by=/usr/share/keyrings/debian-archive-keyring.gpg]'
+printf 'deb %s https://deb.debian.org/debian %s main\ndeb %s https://deb.debian.org/debian %s-updates main\ndeb %s https://deb.debian.org/debian-security %s-security main\n' "$K" "$C" "$K" "$C" "$K" "$C" | put /var/lib/carlos-managed-boot/sources.list 600
+# aptr: apt-get, tried up to 12 times 10 s apart, failing with apt's own
+# status after the last try. At first boot apt-daily or unattended-upgrades
+# may hold the lists lock (update; DPkg::Lock::Timeout does not cover it)
+# or the dpkg lock (install waits up to 120 s for it on each try).
+aptr() {
+  n=1
+  while :; do
+    r=0
+    apt-get "$@" || r=$?
+    [ "$r" -eq 0 ] && return 0
+    [ "$n" -lt 12 ] || exit "$r"
+    n=$((n+1))
+    sleep 10
+  done
+}
+aptr -q -o Dir::Etc::SourceList="$B/sources.list" -o Dir::Etc::SourceParts=/dev/null update
+aptr -y -q -o DPkg::Lock::Timeout=120 -o Dir::Etc::SourceList="$B/sources.list" -o Dir::Etc::SourceParts=/dev/null install nftables curl ca-certificates python3
+id -u carlos >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin carlos
+U=$(id -u carlos)
+case $U in ''|*[!0-9]*) fail 'no service uid' ;; esac
+
+# Instance metadata: uid 0 and carlos only; forwarded traffic never.
+put /etc/nftables.conf 644 <<NFT
+#!/usr/sbin/nft -f
+table inet carlos_managed_imds
+delete table inet carlos_managed_imds
+table inet carlos_managed_imds {
+ chain output { type filter hook output priority -310; policy accept;
+  meta skuid != { 0, $U } ip daddr 169.254.169.254 reject
+  meta skuid != { 0, $U } ip6 daddr fd00:ec2::254 reject
+ }
+ chain forward { type filter hook forward priority -310; policy accept;
+  ip daddr 169.254.169.254 reject
+  ip6 daddr fd00:ec2::254 reject
+ }
+}
+NFT
+nft -f "$R/etc/nftables.conf"
+systemctl enable nftables.service
+nft list table inet carlos_managed_imds >/dev/null
+
+# The seed check precedes every execution of the seed.
+put /var/lib/carlos-managed-boot/verify.py 600 <<'PYVERIFY'
+import hashlib, os, re, stat, sys
+E = os.environ
+R = E.get('CARLOS_MANAGED_BOOT_ROOT', '')
+O = tuple(int(x) for x in E.get('CARLOS_MANAGED_BOOT_OWNER', '0:0').split(':')) if R else (0, 0)
+W = R + '/var/lib/carlos-managed-boot'
+def regular(path, mode):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        raise SystemExit('managed_boot_file')
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or (st.st_uid, st.st_gid) != O or stat.S_IMODE(st.st_mode) != mode or st.st_nlink != 1:
+        os.close(fd)
+        raise SystemExit('managed_boot_file')
+    return os.fdopen(fd, 'rb')
+if len(sys.argv) != 2 or sys.argv[1] not in ('seed', 'seed.part'):
+    raise SystemExit('managed_boot_usage')
+st = os.lstat(W)
+if not stat.S_ISDIR(st.st_mode) or (st.st_uid, st.st_gid) != O or stat.S_IMODE(st.st_mode) != 0o700:
+    raise SystemExit('managed_boot_directory')
+if os.statvfs(W).f_flag & os.ST_NOEXEC:
+    raise SystemExit('managed_boot_noexec')
+with regular(W + '/seed.sha256', 0o600) as f:
+    want = f.read(65).decode('ascii', 'replace')
+if not re.fullmatch('[0-9a-f]{64}', want):
+    raise SystemExit('managed_boot_digest')
+h = hashlib.sha256()
+with regular(W + '/' + sys.argv[1], 0o700) as f:
+    for chunk in iter(lambda: f.read(1 << 20), b''):
+        h.update(chunk)
+if h.hexdigest() != want:
+    raise SystemExit('managed_boot_digest')
+PYVERIFY
+put /var/lib/carlos-managed-boot/boot-input.json 600 <<'BOOTINPUT'
+{{.BootInput}}
+BOOTINPUT
+put /var/lib/carlos-managed-boot/seed-request.json 600 <<'SEEDREQUEST'
+{{.SeedRequest}}
+SEEDREQUEST
+printf '%s' {{sq .SeedSHA256}} | put /var/lib/carlos-managed-boot/seed.sha256 600
+
+# Fetch the seed. A transport error, a 429 or 5xx, or a body cut short is
+# retried from an empty file; any other refusal (403 included) is final.
+# All attempts end by the earlier of 600 s from now and the token's expiry.
+D=$(( $(date +%s) + 600 ))
+[ "$D" -lt {{sq .Expires}} ] || D={{sq .Expires}}
+fetch() {
+  left=$(( D - $(date +%s) ))
+  [ "$left" -gt 0 ] || return 3
+  [ "$left" -lt 300 ] || left=300
+  rm -f "$B/seed.part"
+  code=$(curl --proto =https --tlsv1.2 -fsS --connect-timeout 10 --max-time "$left" --max-filesize 100663296 -H 'Content-Type: application/json' --data-binary @"$B/seed-request.json" -o "$B/seed.part" -w '%{http_code}' "$ORIGIN/api/fleet/enrol/seed") && return 0
+  case $code in 000|200|429|5??) return 1 ;; esac
+  return 2
+}
+while :; do
+  r=0
+  fetch || r=$?
+  [ "$r" != 0 ] || break
+  [ "$r" != 3 ] || fail 'seed fetch window closed'
+  [ "$r" = 1 ] || fail "seed fetch refused (HTTP $code)"
+  sleep 5
+done
+chmod 0700 "$B/seed.part"
+python3 -I "$B/verify.py" seed.part
+# The verified seed is durable before any unit can depend on it.
+python3 -I -c 'import os, sys
+w = sys.argv[1]
+f = os.open(w + "/seed.part", os.O_RDONLY | os.O_NOFOLLOW)
+os.fsync(f)
+os.close(f)
+os.rename(w + "/seed.part", w + "/seed")
+d = os.open(w, os.O_RDONLY | os.O_DIRECTORY)
+os.fsync(d)
+os.close(d)' "$B"
+# The token's request body is overwritten in place before it is unlinked.
+python3 -I -c 'import os, sys
+f = os.open(sys.argv[1], os.O_WRONLY | os.O_NOFOLLOW)
+os.write(f, bytes(os.fstat(f).st_size))
+os.fsync(f)
+os.close(f)
+os.unlink(sys.argv[1])' "$B/seed-request.json"
+crumb seed_verified
+
+put /etc/systemd/system/carlos-managed-boot.service 644 <<'UNIT'
+[Unit]
+Requires=nftables.service
+After=nftables.service cloud-init.service cloud-init-network.service
+Before=carlos-edge.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -I /var/lib/carlos-managed-boot/verify.py seed
+ExecStart=/var/lib/carlos-managed-boot/seed system managed-boot --input /var/lib/carlos-managed-boot/boot-input.json
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+put /etc/systemd/system/carlos-managed-boot.service.d/10-enrol.conf 644 <<'UNIT'
+[Unit]
+Wants=network-online.target
+After=network-online.target
+UNIT
+put /etc/systemd/system/carlos-edge.service.d/60-managed.conf 644 <<'UNIT'
+[Unit]
+Requires=carlos-managed-boot.service
+After=carlos-managed-boot.service
+UNIT
+systemctl daemon-reload
+systemctl enable carlos-managed-boot.service
+python3 -I "$B/verify.py" seed
+systemctl start --no-block carlos-managed-boot.service

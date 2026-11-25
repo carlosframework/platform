@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
 
 	"github.com/carlosframework/platform/internal/controlname"
 	"github.com/carlosframework/platform/internal/registry"
@@ -106,6 +107,23 @@ func ValidateDeclarations(raw []byte) error {
 	}
 	_, err := parseDeclarations("declarations", raw)
 	return err
+}
+
+// DeclaredUnits is the unit names a declaration file declares, read with
+// the same decoder the pass uses; nil raw (an absent file) declares none.
+// A managed box conditions each of them on root's admission before the
+// file goes live (internal/host ensureManagedUnitDropIns).
+func DeclaredUnits(raw []byte) ([]string, error) {
+	d, err := parseDeclarations("declarations", raw)
+	if err != nil {
+		return nil, err
+	}
+	units := make([]string, 0, len(d.byUnit))
+	for u := range d.byUnit {
+		units = append(units, u)
+	}
+	sort.Strings(units)
+	return units, nil
 }
 
 // parseDeclarations is the one decoder: schema 1, one JSON document with

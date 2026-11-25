@@ -59,6 +59,11 @@ type ReconcileConfig struct {
 	// its label: it admits only unlabelled records. Off a fleet it decides
 	// nothing.
 	FleetBox string
+	// Joining is a managed box's live "root has not admitted me" (managed
+	// fleets 2b-2). While it answers true this box owns no record of any
+	// kind (ownsRecord) and Reconcile returns before it lists, mints or
+	// removes anything. nil is never joining: every BYO box.
+	Joining func() bool
 	// Pools are the pools this box serves. Empty means the shared "" pool
 	// only — NOT "every pool" (poolServed below).
 	Pools []string
@@ -543,6 +548,9 @@ func (cfg ReconcileConfig) inScope(region, pool string, everywhere bool) bool {
 // record this box no longer owns is never minted here and its row is
 // removed, not kept on region alone (rule 9).
 func (cfg ReconcileConfig) ownsRecord(rec Record) bool {
+	if cfg.joining() {
+		return false
+	}
 	if rec.ReplicaAssignment != nil {
 		return rec.Region == cfg.Region && rec.ReplicaAssignment.Contains(cfg.FleetBox)
 	}
@@ -551,6 +559,9 @@ func (cfg ReconcileConfig) ownsRecord(rec Record) bool {
 	}
 	return rec.FleetBox == "" || rec.FleetBox == cfg.FleetBox
 }
+
+// joining is cfg.Joining's answer; nil is never joining.
+func (cfg ReconcileConfig) joining() bool { return cfg.Joining != nil && cfg.Joining() }
 
 // BoxScope is the part of a box's ReconcileConfig that decides which
 // instance records are its own: its region, its pools and, on a fleet, its
@@ -1444,6 +1455,24 @@ func scanInstanceRecords(ctx context.Context, st release.Store, cfg ReconcileCon
 		unread: unread, failedAccts: failedAccts, partial: partial, fleet: fleet, hosts: hosts, unreadHosts: unreadHosts}, nil
 }
 
+// passStart is the start of a Reconcile pass, extracted from Reconcile for
+// the code-health ratchet, order unchanged. On a joining managed box
+// (cfg.Joining, managed fleets 2b-2) it does nothing and answers false:
+// Reconcile then returns before it lists, mints or removes anything.
+// Otherwise it withdraws pools this box no longer serves, adds the demo
+// claim holds and defaults Now, and answers the pass's config and true.
+func (cfg ReconcileConfig) passStart(ctx context.Context, s release.Store, reg *registry.Registry) (ReconcileConfig, bool) {
+	if cfg.joining() {
+		return cfg, false
+	}
+	cfg.withdrawPools(ctx, s, reg, false)
+	cfg = withDemoClaimHolds(cfg)
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	return cfg, true
+}
+
 // Reconcile materializes bucket instance records into registry routes for
 // THIS agent's region and pools: mint on appearance, converge seed, remove
 // on record deletion — removal only for routes this pass (or an earlier one
@@ -1454,10 +1483,10 @@ func scanInstanceRecords(ctx context.Context, st release.Store, cfg ReconcileCon
 // never mass-retire a fleet. Minting is additive and always safe, so it
 // proceeds regardless.
 func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg ReconcileConfig) error {
-	cfg.withdrawPools(ctx, s, reg, false)
-	cfg = withDemoClaimHolds(cfg)
-	if cfg.Now == nil {
-		cfg.Now = time.Now
+	// A joining managed box returns before anything (passStart).
+	cfg, admitted := cfg.passStart(ctx, s, reg)
+	if !admitted {
+		return nil
 	}
 	// A pass with a judge reads and writes records judged and sequenced,
 	// whoever called it; a nil judge leaves ctx as it is.

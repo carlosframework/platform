@@ -2182,6 +2182,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	if cfg.Releases != nil {
 		s.geoip = newGeoipPublisher(cfg.Releases, cfg.GeoipStagingDir)
 	}
+	s.managedExtra = managedExtraFor(s)
 	return s, nil
 }
 
@@ -2251,24 +2252,6 @@ func (s *Server) StartGeoipJobs(ctx context.Context) {
 		case <-t.C:
 		}
 	}
-}
-
-// geoipPass is one synchronous orphan sweep and D1 expiry check. Each is
-// bounded: these hold the publish slot, and a stalled bucket must not leave
-// publish and off answering 409 forever.
-func (s *Server) geoipPass(ctx context.Context) {
-	sctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	if err := s.geoip.Sweep(sctx); err != nil {
-		log.Printf("console: geoip sweep: %v", err)
-		jobFailed(ctx, fmt.Errorf("geoip sweep: %w", err))
-	}
-	cancel()
-	ectx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	if _, err := s.geoip.ExpireIfDue(ectx, time.Now()); err != nil {
-		log.Printf("console: geoip expiry check: %v", err)
-		jobFailed(ctx, fmt.Errorf("geoip expiry check: %w", err))
-	}
-	cancel()
 }
 
 // ServeHTTP checks the host-based redirect BEFORE the mux on purpose: it's

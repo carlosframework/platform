@@ -447,13 +447,46 @@ func TestAWSFleetCredentialsDoubleLostRotation(t *testing.T) {
 	t.Run("missing keep changes nothing", func(t *testing.T) {
 		s, user := preparedStorage(t)
 		orphan := s.iam.addKey(user, iamtypes.StatusTypeActive)
-		if _, err := s.RotateFleetCredentials(ctx, testFleet, "AKIA9999999999999999", []string{"AKIA9999999999999999"}); err == nil {
-			t.Fatal("rotated without the key to keep")
+		_, err := s.RotateFleetCredentials(ctx, testFleet, "AKIA9999999999999999", []string{"AKIA9999999999999999"})
+		// A complete listing proves the keep key absent (2b-1 carry C2): the
+		// console turns exactly this sentinel into needs-operator.
+		if !errors.Is(err, fleetstore.ErrKeepKeyMissing) || errors.Is(err, fleetstore.ErrDeliveredKeyStillLive) {
+			t.Fatalf("missing keep: %v", err)
 		}
+		noLeak(t, err.Error())
 		if s.iam.keyMutations() != 0 {
 			t.Fatal("reaped or minted without the key to keep")
 		}
 		sameKeys(t, s.iam.liveKeys(user), orphan)
+	})
+	t.Run("missing keep on a partial listing is not proven absent", func(t *testing.T) {
+		s, user := preparedStorage(t)
+		s.iam.addKey(user, iamtypes.StatusTypeActive)
+		s.iam.addKey(user, iamtypes.StatusTypeActive)
+		s.iam.before = func(op string, n int) error {
+			if op == "ListAccessKeys" && n == 2 {
+				return apiErr("Throttling")
+			}
+			return nil
+		}
+		_, err := s.RotateFleetCredentials(ctx, testFleet, "AKIA9999999999999999", []string{"AKIA9999999999999999"})
+		if err == nil || errors.Is(err, fleetstore.ErrKeepKeyMissing) {
+			t.Fatalf("partial listing proved absence: %v", err)
+		}
+		if s.iam.keyMutations() != 0 {
+			t.Fatal("mutated keys on a partial inventory")
+		}
+	})
+	t.Run("inactive keep is its own refusal", func(t *testing.T) {
+		s, user := preparedStorage(t)
+		keep := s.iam.addKey(user, iamtypes.StatusTypeInactive)
+		_, err := s.RotateFleetCredentials(ctx, testFleet, keep, []string{keep})
+		if !errors.Is(err, fleetstore.ErrKeepKeyInactive) || errors.Is(err, fleetstore.ErrKeepKeyMissing) {
+			t.Fatalf("inactive keep: %v", err)
+		}
+		if s.iam.keyMutations() != 0 {
+			t.Fatal("mutated keys")
+		}
 	})
 	t.Run("second delivered key still live", func(t *testing.T) {
 		s, user := preparedStorage(t)
@@ -484,11 +517,12 @@ func TestAWSFleetCredentialsDoubleLostRotation(t *testing.T) {
 			t.Fatal("mutated keys")
 		}
 	})
-	// An unusable keep must not hide a live delivered key: only the
-	// sentinel makes the console record needs-operator. Pages hold one key,
-	// so the first order puts the delivered key on page 2.
+	// A missing or deactivated keep key wins over a live delivered key
+	// (2b-2 Task 6 fix round 1, Astra P1-1): deleting the older key cannot
+	// help, so the surfaced reason names the keep key. Pages hold one key,
+	// so the first order puts the keep key on page 2. Nothing is mutated.
 	for _, order := range []string{"inactive keep first", "delivered first"} {
-		t.Run(order+": protected key wins over an inactive keep", func(t *testing.T) {
+		t.Run(order+": an inactive keep wins over a live delivered key", func(t *testing.T) {
 			s, user := preparedStorage(t)
 			var keep, other string
 			if order == "inactive keep first" {
@@ -499,7 +533,7 @@ func TestAWSFleetCredentialsDoubleLostRotation(t *testing.T) {
 				keep = s.iam.addKey(user, iamtypes.StatusTypeInactive)
 			}
 			_, err := s.RotateFleetCredentials(ctx, testFleet, keep, []string{other, keep})
-			if !errors.Is(err, fleetstore.ErrDeliveredKeyStillLive) {
+			if !errors.Is(err, fleetstore.ErrKeepKeyInactive) || errors.Is(err, fleetstore.ErrDeliveredKeyStillLive) {
 				t.Fatalf("got %v", err)
 			}
 			if s.iam.keyMutations() != 0 {
@@ -507,12 +541,16 @@ func TestAWSFleetCredentialsDoubleLostRotation(t *testing.T) {
 			}
 		})
 	}
-	t.Run("protected key wins over a missing keep", func(t *testing.T) {
+	t.Run("a missing keep wins over a live delivered key", func(t *testing.T) {
 		s, user := preparedStorage(t)
 		s.iam.addKey(user, iamtypes.StatusTypeActive) // undelivered
 		other := s.iam.addKey(user, iamtypes.StatusTypeActive)
-		if _, err := s.RotateFleetCredentials(ctx, testFleet, "AKIA9999999999999999", []string{other, "AKIA9999999999999999"}); !errors.Is(err, fleetstore.ErrDeliveredKeyStillLive) {
+		_, err := s.RotateFleetCredentials(ctx, testFleet, "AKIA9999999999999999", []string{other, "AKIA9999999999999999"})
+		if !errors.Is(err, fleetstore.ErrKeepKeyMissing) || errors.Is(err, fleetstore.ErrDeliveredKeyStillLive) {
 			t.Fatalf("got %v", err)
+		}
+		if s.iam.keyMutations() != 0 {
+			t.Fatal("mutated keys")
 		}
 	})
 	t.Run("delivered key gone is no obstacle", func(t *testing.T) {

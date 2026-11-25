@@ -13,13 +13,15 @@ type Fake struct {
 	storage map[string]FleetStorage
 	keys    map[string]map[string]bool
 	latest  map[string]string
-	nextKey uint64
+	// inactive holds "<fleet>/<id>" for keys an operator deactivated.
+	inactive map[string]bool
+	nextKey  uint64
 }
 
 var _ Provisioner = (*Fake)(nil)
 
 func NewFake() *Fake {
-	return &Fake{storage: make(map[string]FleetStorage), keys: make(map[string]map[string]bool), latest: make(map[string]string)}
+	return &Fake{storage: make(map[string]FleetStorage), keys: make(map[string]map[string]bool), latest: make(map[string]string), inactive: make(map[string]bool)}
 }
 func (f *Fake) EnsureFleetStorage(ctx context.Context, fleet, region string) (FleetStorage, error) {
 	f.mu.Lock()
@@ -52,13 +54,17 @@ func (f *Fake) RotateFleetCredentials(ctx context.Context, fleet, keep string, d
 		return Credentials{}, err
 	}
 	keys := f.keys[fleet]
+	// As the AWS adapter: the keep key first, then the delivered keys.
+	if keep != "" && !keys[keep] {
+		return Credentials{}, ErrKeepKeyMissing
+	}
+	if keep != "" && f.inactive[fleet+"/"+keep] {
+		return Credentials{}, ErrKeepKeyInactive
+	}
 	for _, id := range delivered {
 		if id != keep && keys[id] {
 			return Credentials{}, fmt.Errorf("%w: %s", ErrDeliveredKeyStillLive, id)
 		}
-	}
-	if keep != "" && !keys[keep] {
-		return Credentials{}, errors.New("fleet credential to keep not found")
 	}
 	if keys == nil {
 		keys = make(map[string]bool)
@@ -81,6 +87,19 @@ func (f *Fake) DeleteKey(fleet, id string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	delete(f.keys[fleet], id)
+}
+
+// DeactivateKey marks one key inactive, as an operator deactivating it in
+// IAM would; ActivateKey undoes that.
+func (f *Fake) DeactivateKey(fleet, id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.inactive[fleet+"/"+id] = true
+}
+func (f *Fake) ActivateKey(fleet, id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.inactive, fleet+"/"+id)
 }
 
 // KeyLive reports whether the fleet still holds key id.

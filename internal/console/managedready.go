@@ -137,6 +137,12 @@ func (s *Server) observeManagedReadiness(ctx context.Context, b managedBox, now 
 			checks["storage"], checks["router_probe"] = storage, router
 		}
 	}
+	// A box whose fleet secrets key step failed reports the code: storage
+	// fails with its reason whatever the probe says. The heartbeat can only
+	// make storage fail, never pass (ledger ruling C4).
+	if check, failed := managedKeyFailure(beat.ManagedKey); failed {
+		checks["storage"] = check
+	}
 	for key, check := range checks {
 		if key != "owner_record" && check.State != "pass" {
 			return checks, observed, nil

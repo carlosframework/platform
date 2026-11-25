@@ -29,6 +29,7 @@ import (
 	"github.com/carlosframework/platform/internal/demobuild"
 	"github.com/carlosframework/platform/internal/edgefence"
 	"github.com/carlosframework/platform/internal/execsandbox"
+	"github.com/carlosframework/platform/internal/managedboot"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -81,6 +82,15 @@ type Server struct {
 	snapshots      *demoSnapshotSupervisor
 
 	ClaimStop http.Handler
+	// ManagedAdmit is root's verified admission commit of a relayed ready
+	// object (managedboot.CommitAdmission) and ManagedAdmission root's
+	// current answer (managedboot.RootAdmission). While a managed box is
+	// not admitted the workload start routes refuse (managedGate). nil
+	// ManagedAdmission is a service with no managed door: every start
+	// proceeds as on main, and POST /managed-admit is 404 without
+	// ManagedAdmit.
+	ManagedAdmit     func(wire []byte) error
+	ManagedAdmission func() (managed, admitted bool, err error)
 	// ClaimHeldRelease is the moves held-release route's handler (moves
 	// Task 7b), registered only when set: the host sets it with both
 	// CARLOS_HOST_CLAIM and CARLOS_MOVES_PHASE1 on, so with moves off the
@@ -351,7 +361,12 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 			out, err := exec.CommandContext(ctx, args[0], args[1:]...).CombinedOutput()
 			return string(out), err
 		},
-		PeerOK:            productionPeerOK(),
+		PeerOK: productionPeerOK(),
+		// Root's admission authority on a managed box (2b-2): every
+		// production service carries it, claims on or off; on a BYO box
+		// RootAdmission answers admitted and nothing changes.
+		ManagedAdmit:      func(wire []byte) error { return managedboot.CommitAdmission("/", wire) },
+		ManagedAdmission:  func() (bool, bool, error) { return managedboot.RootAdmission("/") },
 		CgroupRoot:        "/sys/fs/cgroup",
 		ProbeOut:          filepath.Join(controlsock.Dir, "probe.out"),
 		FixtureOK:         ProbeFixturesOK,
@@ -615,7 +630,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /egress", s.handleEgress)
 	mux.HandleFunc("GET /egress", s.handleEgressStatus)
 	mux.HandleFunc("GET "+RootfsReadyPath, s.handleReadyRootfs)
-	return s.sandboxHandler(s.demoHandler(mux))
+	mux.HandleFunc("POST "+ManagedAdmitPath, s.handleManagedAdmit)
+	mux.HandleFunc("GET "+ManagedAdmissionPath, s.handleManagedAdmission)
+	return s.managedGate(s.sandboxHandler(s.demoHandler(mux)))
 }
 
 // handleEgress re-asserts one host's slice now (the agent's nudge after

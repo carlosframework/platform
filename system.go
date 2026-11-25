@@ -100,6 +100,10 @@ func systemCommand() *clireg.Node {
 			// host.env from and into the deployment's parameters (§5 step 2).
 			raw("host-env", box, hostenv.RunSystemHostEnv),
 			systemNamedUnitsCommand(),
+			// A managed box's first contact: root, run by
+			// carlos-managed-boot.service on every boot. Not for operators.
+			// The oneshot's own lifetime is the process's: no caller context.
+			raw("managed-boot", box, func(args []string) { host.RunSystemManagedBoot(context.Background(), args) }),
 			// The db-read worker (db region forward spec §8.3): systemd starts
 			// it per connection to carlos-dbread.socket. Never run by hand.
 			raw("db-worker", box, dbreads.RunWorker),

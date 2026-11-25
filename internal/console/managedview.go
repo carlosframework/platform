@@ -5,6 +5,9 @@ import (
 	"database/sql"
 	"log"
 	"net/http"
+	"strings"
+
+	"github.com/carlosframework/platform/internal/managedboot"
 )
 
 type managedCheck struct {
@@ -18,6 +21,9 @@ type fleetShowBox struct {
 	Version   string                  `json:"version"`
 	LastError string                  `json:"last_error"`
 	Checks    map[string]managedCheck `json:"checks"`
+	// Boot explains how far a box that missed its readiness deadline got,
+	// from the last breadcrumb its console output carried. Managed only.
+	Boot string `json:"boot,omitempty"`
 }
 
 type fleetShowPlan struct {
@@ -170,7 +176,42 @@ func (s *Server) managedFleetView(ctx context.Context, account, name string, sel
 		if checks == nil {
 			checks = map[string]managedCheck{}
 		}
-		out.Boxes = append(out.Boxes, fleetShowBox{Label: b.Label, State: state, Version: b.ObservedVersion, LastError: b.LastError, Checks: checks})
+		out.Boxes = append(out.Boxes, fleetShowBox{Label: b.Label, State: state, Version: b.ObservedVersion, LastError: b.LastError, Checks: checks, Boot: managedBootShow(b)})
 	}
 	return out, nil
+}
+
+// managedBootShow is show's sentence for b's last boot breadcrumb, once the
+// one console-output read has happened; "" before that.
+func managedBootShow(b managedBox) string {
+	if !b.BootDiagnosed {
+		return ""
+	}
+	if !b.BootRead {
+		return managedBootUnread
+	}
+	last := b.BootBreadcrumbs
+	if i := strings.LastIndexByte(last, '\n'); i >= 0 {
+		last = last[i+1:]
+	}
+	if text, ok := managedBootText[last]; ok {
+		return text
+	}
+	return managedBootNoProgress
+}
+
+// COPY: boot progress sentences await controller copy review.
+const managedBootNoProgress = "the box left no boot progress on its console" // COPY
+
+// managedBootUnread: the one read failed, or the console stopped before it
+// finished; nothing is claimed about the box's console.
+const managedBootUnread = "the console could not read the box's boot progress" // COPY
+
+var managedBootText = map[string]string{
+	managedboot.CodeSeedVerified:    "the box verified its first binary but did not start enrolling",           // COPY
+	managedboot.CodeEnrolPending:    "the box was still waiting to enrol with the console",                     // COPY
+	managedboot.CodeEnrolFailed:     "the box could not enrol with the console",                                // COPY
+	managedboot.CodeStableVerified:  "the box installed the current release but did not start joining",         // COPY
+	managedboot.CodeJoining:         "the box started joining its fleet but did not pass its readiness checks", // COPY
+	managedboot.CodeBootstrapFailed: "the box's boot setup failed before it could join its fleet",              // COPY
 }

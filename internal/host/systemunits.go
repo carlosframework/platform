@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/carlosframework/platform/internal/demo"
+	"github.com/carlosframework/platform/internal/managedboot"
 )
 
 // systemRecoverUnit is carlos-system-recover.service, spelled out once
@@ -121,6 +122,33 @@ func ensureSystemUnitsWithGuard(etcDir, lockPath string, systemctl, probe func(a
 	}
 	if !early {
 		dirsErr = ensureSandboxDirectories(filepath.Dir(etcDir), a.optDir)
+	}
+
+	// Managed fleets 2b-2 (decisions rule 12): every unit this pass can
+	// publish is gated before anything below writes, reloads, enables or
+	// starts a unit: the admission drop-ins of this binary's whole unit set
+	// and the declared named units, the control service's ReadWritePaths
+	// drop-in, then a reload. Any failure publishes nothing this pass. A
+	// rewritten control drop-in takes effect at the control service's next
+	// start, so it is try-restarted. BYO: no-op.
+	if own, err := unitNames(); err != nil {
+		logf("adopt: system units: %v", err)
+		return
+	} else if _, err := managedGateEtc(etcDir, own, func() error {
+		_, err := systemctl("daemon-reload")
+		return err
+	}); err != nil {
+		logf("adopt: managed admission drop-ins: %v; no unit published this pass", err)
+		return
+	} else if managed, _ := managedEtcRoot(etcDir); managed {
+		// After a successful reload: pay a control restart a rewritten
+		// control drop-in owes, this pass or an earlier one that failed.
+		if err := managedSettleControlRestart(managedRootOf(etcDir), managedUnitUID, func() error {
+			_, err := systemctl("try-restart", managedboot.ControlUnit)
+			return err
+		}); err != nil {
+			logf("adopt: managed admission drop-ins: %v", err)
+		}
 	}
 
 	claimSettings, settingsErr := readClaimUnitSettings(filepath.Join(etcDir, "carlos", "host.env"))

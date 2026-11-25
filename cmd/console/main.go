@@ -161,6 +161,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -171,10 +172,13 @@ import (
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/alerting"
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/awsmanaged"
+	"github.com/carlosframework/platform/internal/compute"
 	"github.com/carlosframework/platform/internal/console"
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/fleetstore"
 	"github.com/carlosframework/platform/internal/geo"
 	"github.com/carlosframework/platform/internal/geoip"
 	"github.com/carlosframework/platform/internal/lease"
@@ -706,6 +710,11 @@ func serve() {
 		cfg.WakeRetryReset = console.NewProductionWakeRetryReset()
 	}
 	cfg.Perf = rec
+	// Managed fleets' cloud providers (2b-2 Task 6): configureManagedFleets.
+	// Opted in but incomplete stops the console here.
+	if err = configureManagedFleets(&cfg); err != nil {
+		log.Fatal(err)
+	}
 	cfg.HADataStores = buildHADataStores(context.Background(), cfg, rec, release.NewS3StoreIn)
 	srv, err := console.NewServer(cfg, st)
 	if err != nil {
@@ -718,13 +727,8 @@ func serve() {
 		log.Print(msg)
 	}
 	// The hostname history's mode, read once before the console serves
-	// (nearest-region never-reuse spec §3a): one GET per start. Bounded, and
-	// a failure is left for the first door that needs it, which refuses.
-	func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		srv.LoadHostsMode(ctx)
-	}()
+	// (loadHostsModeAtStart).
+	loadHostsModeAtStart(srv)
 	capacityCtx, stopCapacity := context.WithCancel(work.ctx)
 	defer stopCapacity()
 	capacityDone := startHACapacity(capacityCtx, srv, cfg)
@@ -1191,6 +1195,194 @@ func storeBackend(rec *perf.Recorder) (objstore.Provisioner, objstore.Deployment
 		log.Fatal(err)
 	}
 	return p, objstore.Deployment{Backend: backend, Region: region, Endpoint: endpoint, BucketPrefix: prefix, Versioning: versioning}
+}
+
+// loadHostsModeAtStart reads the hostname history's mode once before the
+// console serves (nearest-region never-reuse spec §3a): one GET per start.
+// Bounded, and a failure is left for the first door that needs it, which
+// refuses. Extracted from serve for the code-health ratchet.
+func loadHostsModeAtStart(srv *console.Server) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	srv.LoadHostsMode(ctx)
+}
+
+// configureManagedFleets sets cfg's managed fleet providers (2b-2 Task 6),
+// only on an explicit opt-in. Unset leaves both nil and admission answers
+// 503; opted in but incomplete is an error that stops the console, as the
+// app-store backend does. system/managed-fleets.json "enabled" stays the
+// admission switch. Extracted from serve for the code-health ratchet; the
+// errors are serve's fatal lines, word for word.
+func configureManagedFleets(cfg *console.Config) error {
+	var err error
+	if cfg.ManagedCompute, cfg.ManagedStorage, cfg.ManagedDeployment, err = managedProvidersFromEnv(context.Background(), os.Getenv); err != nil {
+		return fmt.Errorf("console: %v", err)
+	}
+	// The parsed Config is what boxes freeze and what signs their ready
+	// records: opted in, both must be there.
+	if cfg.ManagedCompute != nil && (cfg.TunnelHost == "" || len(cfg.Key) != ed25519.PrivateKeySize) {
+		return errors.New("console: managed fleets are opted in, but the console has no fleet hub host or release signing key") // COPY
+	}
+	if cfg.ManagedCompute != nil && !cfg.ReleasePub.Equal(cfg.Key.Public()) {
+		return errors.New("console: managed fleets are opted in, but CARLOS_RELEASE_KEY and CARLOS_RELEASE_PUBKEY are not one key pair") // COPY
+	}
+	return nil
+}
+
+// Managed fleet provider settings. The backend is the opt-in; every other
+// variable is required once it is set.
+var (
+	managedAccountRE = regexp.MustCompile(`^[0-9]{12}$`)
+	managedRegionRE  = regexp.MustCompile(`^[a-z]{2}(-[a-z]+)+-[0-9]{1,2}$`)
+	managedTagRE     = regexp.MustCompile(`^[A-Za-z0-9._:/=+@-]{1,256}$`)
+	managedPrefixRE  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,23}$`)
+	managedPathRE    = regexp.MustCompile(`^/(?:[A-Za-z0-9+=,.@_-]+/)+$`)
+	managedPolicyRE  = regexp.MustCompile(`^arn:aws:iam::([0-9]{12}):policy/(?:[A-Za-z0-9+=,.@_-]+/)*[A-Za-z0-9+=,.@_-]{1,128}$`)
+)
+
+// managedProvidersFromEnv builds the managed fleet compute and storage
+// providers and names the deployment they own. CARLOS_MANAGED_FLEETS_BACKEND
+// unset is nil, nil, "" with no error: managed fleets stay off and admission
+// answers 503. "aws" requires every CARLOS_MANAGED_FLEET_* variable, a hub
+// host (CARLOS_TUNNEL_HOST: boxes freeze it and probes go through it) and
+// CARLOS_RELEASE_KEY (the key that signs each box's ready record); any
+// missing or invalid one is an error naming it. Any other backend is an
+// error: a fake is never substituted. No network call is made here.
+func managedProvidersFromEnv(ctx context.Context, getenv func(string) string) (compute.Provisioner, fleetstore.Provisioner, string, error) {
+	get := func(k string) string { return strings.TrimSpace(getenv(k)) }
+	backend := get("CARLOS_MANAGED_FLEETS_BACKEND")
+	if backend == "" {
+		return nil, nil, "", nil
+	}
+	// COPY: every error below is shown to the operator at console start.
+	if backend != "aws" {
+		return nil, nil, "", fmt.Errorf("CARLOS_MANAGED_FLEETS_BACKEND %q is not a backend this build knows. the only value is \"aws\" (leave it unset to keep managed fleets off)", backend) // COPY
+	}
+	need := func(k, what string) (string, error) {
+		v := get(k)
+		if v == "" {
+			return "", fmt.Errorf("CARLOS_MANAGED_FLEETS_BACKEND is set. also set %s (%s)", k, what) // COPY
+		}
+		return v, nil
+	}
+	deployment, err := need("CARLOS_MANAGED_FLEET_DEPLOYMENT", "the deployment name every managed box is tagged with, such as dev") // COPY
+	if err != nil {
+		return nil, nil, "", err
+	}
+	if !managedTagRE.MatchString(deployment) {
+		return nil, nil, "", errors.New("CARLOS_MANAGED_FLEET_DEPLOYMENT must be letters, digits and . _ : / = + @ - only") // COPY
+	}
+	account, err := need("CARLOS_MANAGED_FLEET_ACCOUNT_ID", "the 12-digit AWS account managed boxes run in") // COPY
+	if err != nil {
+		return nil, nil, "", err
+	}
+	if !managedAccountRE.MatchString(account) {
+		return nil, nil, "", errors.New("CARLOS_MANAGED_FLEET_ACCOUNT_ID must be a 12-digit AWS account ID") // COPY
+	}
+	rawRegions, err := need("CARLOS_MANAGED_FLEET_REGIONS", "the AWS regions managed boxes may run in, comma-separated, such as eu-west-1") // COPY
+	if err != nil {
+		return nil, nil, "", err
+	}
+	var regions []string
+	seen := map[string]bool{}
+	for _, r := range strings.Split(rawRegions, ",") {
+		r = strings.TrimSpace(r)
+		if !managedRegionRE.MatchString(r) || seen[r] {
+			return nil, nil, "", fmt.Errorf("CARLOS_MANAGED_FLEET_REGIONS must list distinct AWS region names, such as eu-west-1; %q is not one", r) // COPY
+		}
+		seen[r] = true
+		regions = append(regions, r)
+	}
+	iamRegion, err := need("CARLOS_MANAGED_FLEET_IAM_REGION", "the region the console calls IAM through, such as us-east-1") // COPY
+	if err != nil {
+		return nil, nil, "", err
+	}
+	if !managedRegionRE.MatchString(iamRegion) {
+		return nil, nil, "", errors.New("CARLOS_MANAGED_FLEET_IAM_REGION must be an AWS region name, such as us-east-1") // COPY
+	}
+	prefix, err := need("CARLOS_MANAGED_FLEET_BUCKET_PREFIX", "the start of every fleet bucket name; the infrastructure module outputs it as managed_fleet_bucket_prefix") // COPY
+	if err != nil {
+		return nil, nil, "", err
+	}
+	if !managedPrefixRE.MatchString(prefix) || strings.HasPrefix(prefix, "xn--") || strings.HasPrefix(prefix, "sthree-") || strings.HasPrefix(prefix, "amzn-s3-demo-") {
+		return nil, nil, "", errors.New("CARLOS_MANAGED_FLEET_BUCKET_PREFIX must be up to 24 lowercase letters, digits or hyphens, starting with a letter or digit, and must not start with xn--, sthree- or amzn-s3-demo-") // COPY
+	}
+	userPath, err := need("CARLOS_MANAGED_FLEET_USER_PATH", "the IAM path fleet users are created under; the infrastructure module outputs it as managed_fleet_user_path") // COPY
+	if err != nil {
+		return nil, nil, "", err
+	}
+	if len(userPath) > 512 || !managedPathRE.MatchString(userPath) {
+		return nil, nil, "", errors.New("CARLOS_MANAGED_FLEET_USER_PATH must be an IAM path below the root, at most 512 characters, such as /carlos-managed-fleet/") // COPY
+	}
+	if strings.HasPrefix(userPath, "/carlos-store/") || strings.HasPrefix("/carlos-store/", userPath) {
+		return nil, nil, "", errors.New("CARLOS_MANAGED_FLEET_USER_PATH must not overlap the object storage user path /carlos-store/") // COPY
+	}
+	boundary, err := need("CARLOS_MANAGED_FLEET_BOUNDARY", "the permissions boundary fleet users are created under; the infrastructure module outputs it as managed_fleet_user_boundary_arn") // COPY
+	if err != nil {
+		return nil, nil, "", err
+	}
+	if m := managedPolicyRE.FindStringSubmatch(boundary); m == nil || m[1] != account {
+		return nil, nil, "", errors.New("CARLOS_MANAGED_FLEET_BOUNDARY must be an IAM policy ARN in the account CARLOS_MANAGED_FLEET_ACCOUNT_ID names") // COPY
+	}
+	// The hub host and the signing key are judged as the console parses
+	// them for its own Config (tunnelHost, ParseSigningKey), not by raw
+	// presence: "." or a URL is no host, and a scoped or malformed key
+	// signs nothing a box accepts.
+	switch host := tunnelHostFrom(getenv); {
+	case host == "":
+		return nil, nil, "", errors.New("CARLOS_MANAGED_FLEETS_BACKEND is set. also set CARLOS_TUNNEL_HOST: managed boxes connect to the fleet hub there, and the console checks them through it") // COPY
+	case !managedHostname(host):
+		return nil, nil, "", errors.New("CARLOS_TUNNEL_HOST must be a bare hostname such as tunnel.example.com, with no scheme, port or path") // COPY
+	}
+	switch raw := getenv("CARLOS_RELEASE_KEY"); {
+	case raw == "":
+		return nil, nil, "", errors.New("CARLOS_MANAGED_FLEETS_BACKEND is set. also set CARLOS_RELEASE_KEY: the console signs each managed box's ready record with it") // COPY
+	case release.IsScopedSeed(raw):
+		return nil, nil, "", errors.New("CARLOS_RELEASE_KEY holds a scoped key. managed boxes accept ready records signed only with the deployment's root key") // COPY
+	default:
+		key, err := release.ParseSigningKey(raw, "CARLOS_RELEASE_KEY")
+		if err != nil {
+			return nil, nil, "", err
+		}
+		// Boxes verify each ready record with the public key frozen from
+		// CARLOS_RELEASE_PUBKEY; a record signed with another key would
+		// never admit a box.
+		pub, err := release.ParsePublicKey(getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
+		if err != nil || !pub.Equal(key.Public()) {
+			return nil, nil, "", errors.New("CARLOS_RELEASE_KEY and CARLOS_RELEASE_PUBKEY are not one key pair. managed boxes verify ready records signed with CARLOS_RELEASE_KEY using CARLOS_RELEASE_PUBKEY") // COPY
+		}
+	}
+	// Both configurations are checked whole before either constructor runs.
+	ccfg := awsmanaged.ComputeConfig{Deployment: deployment, AccountID: account, Regions: regions}
+	scfg := awsmanaged.StorageConfig{Deployment: deployment, AccountID: account, IAMRegion: iamRegion, BucketPrefix: prefix, UserPath: userPath, BoundaryARN: boundary, Regions: regions}
+	if err := awsmanaged.ValidateStorageConfig(scfg); err != nil {
+		return nil, nil, "", fmt.Errorf("the CARLOS_MANAGED_FLEET_* settings are not usable: %w", err) // COPY
+	}
+	c, err := awsmanaged.NewCompute(ctx, ccfg)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("managed fleets: %w", err)
+	}
+	st, err := awsmanaged.NewStorage(ctx, scfg)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("managed fleets: %w", err)
+	}
+	return c, st, deployment, nil
+}
+
+var managedLabelRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// managedHostname is a bare DNS name, as boxes freeze it
+// (managedboot.Frozen's tunnel host rule).
+func managedHostname(h string) bool {
+	if h == "" || len(h) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(h, ".") {
+		if !managedLabelRE.MatchString(label) {
+			return false
+		}
+	}
+	return true
 }
 
 // storeOperators parses CARLOS_STORE_OPERATORS (comma-separated addresses) —
@@ -1673,8 +1865,12 @@ func denyDomains() []string {
 // passing it apart from CONSOLE_DENY_DOMAINS keeps it out of reach of the
 // operator's own --platform door (#209). Env is read at this layer only, as
 // every other console setting is.
-func tunnelHost() string {
-	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(os.Getenv("CARLOS_TUNNEL_HOST"))), ".")
+func tunnelHost() string { return tunnelHostFrom(os.Getenv) }
+
+// tunnelHostFrom is CARLOS_TUNNEL_HOST as the console uses it: trimmed,
+// lower-cased, one trailing dot removed.
+func tunnelHostFrom(getenv func(string) string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(getenv("CARLOS_TUNNEL_HOST"))), ".")
 }
 
 // storeScannerFor builds the object-storage virus-scanning engine from the

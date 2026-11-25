@@ -35,6 +35,38 @@ const msgManagedNeedsOperator = "this fleet needs an operator (needs-operator): 
 
 var errManagedNeedsOperator = errors.New(managedReasonDeliveredKeyLive)
 
+// COPY: the keep-key reason code and refusal await controller review. A
+// complete key listing proved the key boxes use absent (2b-1 carry C2): it
+// was deleted outside the console. Minting a replacement is 2c key
+// replacement, so the fleet waits for an operator rather than holding
+// silently.
+const managedReasonKeepKeyMissing = "fleet_access_key_missing"
+const msgManagedKeepKeyMissing = "this fleet needs an operator (needs-operator): the access key this fleet's boxes use no longer exists in IAM. boxes cannot be added until the fleet is given a new key, which the console cannot do yet"
+
+var errManagedKeepKeyMissing = fmt.Errorf("%w: %s", errManagedNeedsOperator, managedReasonKeepKeyMissing)
+
+// COPY: the deactivated-key reason code and refusal await controller
+// review. A complete listing shows the key boxes use deactivated in IAM
+// (Fable F P2-2). Nothing reactivates or replaces it; reactivating it in
+// IAM lets the next add's rotation clear the state.
+const managedReasonKeepKeyInactive = "fleet_access_key_inactive"
+const msgManagedKeepKeyInactive = "this fleet needs an operator (needs-operator): the access key this fleet's boxes use is deactivated in IAM. an operator must make it active again before boxes can be added"
+
+var errManagedKeepKeyInactive = fmt.Errorf("%w: %s", errManagedNeedsOperator, managedReasonKeepKeyInactive)
+
+// managedNeedsOperatorReason is the reason code and refusal for a
+// needs-operator error; both are the delivered-key ones unless err is the
+// missing keep key.
+func managedNeedsOperatorReason(err error) (reason, msg string) {
+	if errors.Is(err, errManagedKeepKeyMissing) {
+		return managedReasonKeepKeyMissing, msgManagedKeepKeyMissing
+	}
+	if errors.Is(err, errManagedKeepKeyInactive) {
+		return managedReasonKeepKeyInactive, msgManagedKeepKeyInactive
+	}
+	return managedReasonDeliveredKeyLive, msgManagedNeedsOperator
+}
+
 // Caller holds the fleet lock. Holding the history mutex through the CAS
 // makes a local invalidation win regardless of which writer arrives first.
 func (s *Server) admitManagedHistory(ctx context.Context, f registry.Fleet, label string) error {
@@ -324,7 +356,8 @@ func (s *Server) prepareManagedFleet(ctx context.Context, op managedOp, boxes []
 // boxes are released; every other error stays a retryable failure.
 func (s *Server) managedCredentialRefusal(ctx context.Context, op managedOp, err error) error {
 	if errors.Is(err, errManagedNeedsOperator) {
-		if e := s.store.failManagedPreparation(context.WithoutCancel(ctx), op, managedReasonDeliveredKeyLive); e != nil {
+		reason, _ := managedNeedsOperatorReason(err)
+		if e := s.store.failManagedPreparation(context.WithoutCancel(ctx), op, reason); e != nil {
 			return e
 		}
 	}
@@ -393,11 +426,21 @@ func (s *Server) rotateManagedCredentials(ctx context.Context, fleet, account, k
 		return fleetstore.Credentials{}, e
 	}
 	cred, e := s.cfg.ManagedStorage.RotateFleetCredentials(ctx, fleet, keep, delivered)
-	if errors.Is(e, fleetstore.ErrDeliveredKeyStillLive) {
-		if _, e = s.store.db.ExecContext(ctx, `UPDATE managed_fleet_storage SET credential_state=?,credential_reason=? WHERE fleet=? AND account=?`, managedNeedsOperator, managedReasonDeliveredKeyLive, fleet, account); e != nil {
+	var stuck error
+	switch {
+	case errors.Is(e, fleetstore.ErrDeliveredKeyStillLive):
+		stuck = errManagedNeedsOperator
+	case keep != "" && errors.Is(e, fleetstore.ErrKeepKeyMissing):
+		stuck = errManagedKeepKeyMissing
+	case keep != "" && errors.Is(e, fleetstore.ErrKeepKeyInactive):
+		stuck = errManagedKeepKeyInactive
+	}
+	if stuck != nil {
+		reason, _ := managedNeedsOperatorReason(stuck)
+		if _, e = s.store.db.ExecContext(ctx, `UPDATE managed_fleet_storage SET credential_state=?,credential_reason=? WHERE fleet=? AND account=?`, managedNeedsOperator, reason, fleet, account); e != nil {
 			return fleetstore.Credentials{}, e
 		}
-		return fleetstore.Credentials{}, errManagedNeedsOperator
+		return fleetstore.Credentials{}, stuck
 	}
 	if e != nil || cred.ID == "" || len(cred.Secret) == 0 {
 		return fleetstore.Credentials{}, errManagedPreparation
@@ -434,7 +477,8 @@ func (s *Server) managedRecheckCredentials(ctx context.Context, fleet, account s
 	defer cancel()
 	_, e = s.rotateManagedCredentials(call, fleet, account, keep, seal)
 	if errors.Is(e, errManagedNeedsOperator) {
-		return managedRefusal(409, msgManagedNeedsOperator, "")
+		_, msg := managedNeedsOperatorReason(e)
+		return managedRefusal(409, msg, "")
 	}
 	return e
 }

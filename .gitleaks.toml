@@ -42,7 +42,11 @@ useDefault = true
 # add three: a secret key in the shape of AWS's documented example
 # (...bPxRfiCYSECRETKEY), a session token that is the prefix every STS token
 # shares plus "+ab/cd==", and a multipart ETag ("<md5>-12"), which names
-# an object's bytes and authenticates nothing. Test files only: the same
+# an object's bytes and authenticates nothing. Managed fleets 2b-2 adds
+# two: the fake AWS secret its managed-boot tests write and read back
+# (SECRETsentinel..., a sentinel, not a key), and the census test's pinned
+# sha256 digest of Reconcile's record-key site, which names source bytes
+# and authenticates nothing. Test files only: the same
 # value in production code is still found.
 [[allowlists]]
 description = "fake credentials in tests"
@@ -76,6 +80,8 @@ regexes = [
   '''^wJalrXUtnFEMI/K7MDENG/bPxRfiCYSECRETKEY$''',
   '''^IQoJb3JpZ2luX2Vj\+ab/cd==$''',
   '''^9b2cf535f27731c974343645a3985328-12$''',
+  '''^SECRETsentinelSECRETsentinel0123456789ab$''',
+  '''^5937e6f269b3624196cfe5a9341c43c8027d65ccff13bae45d70c271a3133e9c$''',
 ]
 
 # The media endpoint drill's Python test fakes ECR's authorization token:

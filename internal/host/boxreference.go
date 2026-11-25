@@ -31,7 +31,14 @@ import (
 // its status key exactly as before.
 
 // groupReferenced reports whether this box takes its group reference.
+// Once this agent has decided it runs on a managed box (agentManaged),
+// the answer is no for every consumer: a managed box never takes a group
+// reference, so its status, metrics and update legs keep its fleet
+// identity while the refused join keeps workloads closed.
 func groupReferenced(getenv func(string) string) bool {
+	if agentManaged() {
+		return false
+	}
 	return strings.TrimSpace(getenv(hostenv.BoxReference)) == hostenv.GroupReference
 }
 

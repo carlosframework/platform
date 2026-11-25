@@ -22,6 +22,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	lss3 "github.com/benbjohnson/litestream/s3"
 	"github.com/carlosframework/platform/internal/release"
@@ -173,6 +174,36 @@ func NewFilesStore(ctx context.Context, bucket, region string) (release.Store, e
 	client := awss3.NewFromConfig(cfg, s3compat.Options(), func(o *awss3.Options) {
 		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
+	})
+	return &release.S3Store{Client: client, Bucket: bucket}, nil
+}
+
+// NewStaticFilesStore is NewFilesStore signed with exactly the given key
+// pair and nothing else: the config is built here, not loaded, so no
+// environment variable (AWS_ACCESS_KEY_ID or its AWS_ACCESS_KEY alias), no
+// shared file or profile, no web identity and no instance metadata can
+// supply or replace the credentials, and the region is the one given. Each
+// operation is one HTTP request (aws.NopRetryer): a caller that counts its
+// requests, or must know which key a request proved, gets exactly that. A
+// managed box's readiness probe uses it (internal/host's managedProber).
+func NewStaticFilesStore(bucket, region, accessKeyID, secretAccessKey string) (release.Store, error) {
+	if bucket == "" || region == "" || accessKeyID == "" || secretAccessKey == "" {
+		return nil, errors.New("files store: static credentials need a bucket, a region and a key pair")
+	}
+	// The config is built, not loaded, so it takes rootaws's bounded client
+	// explicitly: header waits and body stalls end here as on every root
+	// AWS client (rootaws stall.go).
+	cfg := aws.Config{
+		Region:      region,
+		HTTPClient:  rootaws.BoundedHTTPClient(),
+		Credentials: aws.NewCredentialsCache(credentials.NewStaticCredentialsProvider(accessKeyID, secretAccessKey, "")),
+		Retryer:     func() aws.Retryer { return aws.NopRetryer{} },
+	}
+	client := awss3.NewFromConfig(cfg, s3compat.Options(), func(o *awss3.Options) {
+		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
+		o.Retryer = aws.NopRetryer{}
+		o.RetryMaxAttempts = 0
 	})
 	return &release.S3Store{Client: client, Bucket: bucket}, nil
 }

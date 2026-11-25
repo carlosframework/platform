@@ -36,6 +36,9 @@ func managedPreparationFixture(t *testing.T) (*Server, consoleRegistry) {
 	// the pass time. Clock-sensitive tests install a controlled one.
 	fixed := time.Now()
 	s.managedClock = func() time.Time { return fixed }
+	// Boxes freeze their boot inputs at launch: a signed stable pointer
+	// with a linux-arm64 seed, the release key and both origins.
+	managedBootConfig(t, s)
 	return s, reg
 }
 func setManagedHistory(t *testing.T, s *Server, st provision.HostsState) {

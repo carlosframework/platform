@@ -402,12 +402,12 @@ func TestRunAgentStartupWiring(t *testing.T) {
 				key = types.ExprString(fd.Recv.List[0].Type) + "." + key
 			}
 			switch key {
-			case "runAgent", "startActivator", "recoverLayoutAtStart", "activatorStart.Run", "joinAgentShutdown":
+			case "runAgent", "startActivator", "recoverLayoutAtStart", "activatorStart.Run", "joinAgentShutdown", "agentBootPass":
 				decls[key] = fd
 			}
 		}
 	}
-	for _, key := range []string{"runAgent", "startActivator", "recoverLayoutAtStart", "activatorStart.Run", "joinAgentShutdown"} {
+	for _, key := range []string{"runAgent", "startActivator", "recoverLayoutAtStart", "activatorStart.Run", "joinAgentShutdown", "agentBootPass"} {
 		if decls[key] == nil {
 			t.Fatalf("%s not found in package host", key)
 		}
@@ -600,18 +600,30 @@ func TestRunAgentStartupWiring(t *testing.T) {
 	requireSteps(t, "recoverLayoutAtStart", decls["recoverLayoutAtStart"].Body, "Recover", "RestoreHolds")
 
 	// The worker boot pass waits on the latch or the startup context, then
-	// lists and wakes.
+	// lists and wakes. runAgent reaches it through agentBootPass (the
+	// managed/BYO split, internal/host/managedagent.go), which must run it on
+	// both paths: once on admission for a managed box, directly for BYO.
 	var bootPass *ast.FuncLit
 	ast.Inspect(runAgent, func(n ast.Node) bool {
 		if g, ok := n.(*ast.GoStmt); ok {
-			if fl, ok := g.Call.Fun.(*ast.FuncLit); ok && hasCall(syncCalls(fl.Body), "runWorkerBootPassAfterAdmission") {
+			if fl, ok := g.Call.Fun.(*ast.FuncLit); ok && hasCall(syncCalls(fl.Body), "agentBootPass") {
 				bootPass = fl
 			}
 		}
 		return true
 	})
+	passes := 0
+	ast.Inspect(decls["agentBootPass"].Body, func(n ast.Node) bool {
+		if c, ok := n.(*ast.CallExpr); ok && calleeName(c) == "runWorkerBootPassAfterAdmission" {
+			passes++
+		}
+		return true
+	})
+	if passes != 2 {
+		t.Errorf("agentBootPass: runWorkerBootPassAfterAdmission called %d times, want 2 (managed on admission, BYO directly)", passes)
+	}
 	if bootPass == nil {
-		t.Error("runAgent: no goroutine runs runWorkerBootPassAfterAdmission")
+		t.Error("runAgent: no goroutine runs the worker boot pass (agentBootPass)")
 	} else if !receivesFrom(bootPass.Body, "started") || !hasCall(syncCalls(bootPass.Body), "Done") {
 		t.Error("runAgent: the worker boot pass does not wait on started and startupCtx.Done")
 	}

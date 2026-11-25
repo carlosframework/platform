@@ -227,3 +227,39 @@ func TestFleetsShowCredentialState(t *testing.T) {
 		t.Fatalf("normal fleet render changed:\n%q\nwant\n%q", got, want)
 	}
 }
+
+// TestFleetsShowBootAndKeyMissing: the console's boot sentence for a box
+// that missed its readiness deadline is printed under the box, and a fleet
+// whose current access key is gone prints its own needs-operator line.
+func TestFleetsShowBootAndKeyMissing(t *testing.T) {
+	reply := `{"name":"production","managed":true,"boxes":[{"label":"box-1","state":"terminating","version":"","last_error":"managed_readiness_timeout","checks":{"storage":{"state":"fail","reason":"key"}},"boot":"the box could not enrol with the console"}],"credential_state":"needs-operator","credential_reason":"fleet_access_key_missing"}`
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, reply) }))
+	defer ts.Close()
+	out, err := newTestSession(ts.URL).showFleet(context.Background(), apiAcct{Seg: "chosen"}, "production")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	printFleetShow(&buf, out)
+	got := buf.String()
+	for _, want := range []string{"production\n" + msgFleetKeyMissing + "\n", "  box-1 storage: fail key\n  box-1 boot: the box could not enrol with the console\n"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, msgFleetNeedsOperator) {
+		t.Fatal("the delivered-key line for a missing key")
+	}
+	inactive := strings.Replace(reply, "fleet_access_key_missing", "fleet_access_key_inactive", 1)
+	ts2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, inactive) }))
+	defer ts2.Close()
+	out, err = newTestSession(ts2.URL).showFleet(context.Background(), apiAcct{Seg: "chosen"}, "production")
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf.Reset()
+	printFleetShow(&buf, out)
+	if got = buf.String(); !strings.Contains(got, "production\n"+msgFleetKeyInactive+"\n") || strings.Contains(got, msgFleetNeedsOperator) {
+		t.Fatalf("inactive:\n%s", got)
+	}
+}

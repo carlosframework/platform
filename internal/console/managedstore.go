@@ -18,6 +18,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/compute"
 	"github.com/carlosframework/platform/internal/fleetstore"
+	"github.com/carlosframework/platform/internal/managedboot"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -51,6 +52,18 @@ type managedBox struct {
 	EnrolDrainStart                                                                                               int64     `json:"enrol_drain_start"`
 	ConfigGeneration                                                                                              uint64    `json:"config_generation"`
 	Storage                                                                                                       fleetstore.FleetStorage
+	// Boot is frozen in the reserved-to-launching commit and never changes:
+	// every launch retry renders the same user data from it.
+	Boot managedboot.Frozen `json:"boot"`
+	// BootDiagnosed records, before the call, the one console-output read a
+	// box that missed its readiness deadline gets; BootBreadcrumbs holds the
+	// sanitized breadcrumb codes that read returned (newline-separated,
+	// fixed codes only). Both are set once.
+	// BootRead is set with them when the read itself succeeded, so show can
+	// tell "no progress" from "could not be read".
+	BootDiagnosed   bool   `json:"boot_diagnosed,omitempty"`
+	BootRead        bool   `json:"boot_read,omitempty"`
+	BootBreadcrumbs string `json:"boot_breadcrumbs,omitempty"`
 }
 
 type managedRequest struct {
@@ -409,6 +422,17 @@ func (s *Store) AdvanceManagedBox(ctx context.Context, before, after managedBox)
 	}
 	if before.EnrolDrainStart != 0 && before.EnrolDrainStart != after.EnrolDrainStart {
 		return false, errors.New("managed enrolment drain is immutable")
+	}
+	// Boot is set once, together with the first launch time, and is then
+	// immutable; a box that launched without it never gains one.
+	if !before.Boot.IsZero() && before.Boot != after.Boot {
+		return false, errors.New("managed boot inputs are immutable")
+	}
+	if before.Boot.IsZero() && !after.Boot.IsZero() && (!before.LaunchStartedAt.IsZero() || after.LaunchStartedAt.IsZero() || after.Boot.Validate() != nil) {
+		return false, errors.New("managed boot inputs are frozen only at launch")
+	}
+	if before.BootDiagnosed && !after.BootDiagnosed || before.BootRead && (!after.BootRead || before.BootBreadcrumbs != after.BootBreadcrumbs) || (after.BootRead || after.BootBreadcrumbs != "") && !after.BootDiagnosed || after.BootBreadcrumbs != "" && !after.BootRead {
+		return false, errors.New("managed boot diagnostics are recorded once")
 	}
 	if before.CloudID != "" && before.CloudID != after.CloudID {
 		return false, errors.New("managed cloud identity is immutable")

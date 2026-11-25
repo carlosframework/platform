@@ -27,6 +27,12 @@ import (
 // and uploads to the durable operation's exact snapshot key. No request path
 // selects this file. TestDemoClaimFreshSeed and the snapshot refusal tests
 // cover this boundary; the open adds no root or bucket-constructor authority.
+// openManagedSeed opens, read-only, the one deployment store object a
+// managed box's frozen Boot names (bootstrap/router/<v>/carlos-linux-arm64,
+// allowlisted by managedboot.Frozen.Validate), only for an unused enrolment
+// token inside its launching window. It writes nothing, caps the stream at
+// 96 MiB and adds no root or bucket-constructor authority. TestManagedSeedDoor
+// and TestManagedCloudInitScriptRun cover it.
 // callerAccount (cmd/console/media.go) builds an STS client for one
 // GetCallerIdentity at boot and reads no app state. realMediaClients builds
 // the S3 client behind Config.StoreBuckets, which reads and sets store bucket

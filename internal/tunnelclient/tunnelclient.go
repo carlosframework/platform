@@ -338,6 +338,12 @@ func Dial(ctx context.Context, rawURL, name, token string) (net.Conn, error) {
 // ReplicaProbeHeader marks private hub health requests, never visitor traffic.
 const ReplicaProbeHeader = "X-Carlos-Replica-Probe"
 
+// ManagedProbeHeader marks the hub's readiness probe to a managed box
+// (internal/edge's fleetprobe.go). The hub sends it only on the probe it
+// forwards down the box's own channel and deletes it from every other
+// request; a box believes it only on a request that came over its tunnel.
+const ManagedProbeHeader = "X-Carlos-Managed-Probe"
+
 type tunnelKey struct{}
 
 // FromTunnel reports whether a request was served over a tunnel this client

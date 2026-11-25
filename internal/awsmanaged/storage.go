@@ -122,6 +122,11 @@ func newStorage(cfg StorageConfig, buckets map[string]s3API, users iamAPI) (*Sto
 	return s, nil
 }
 
+// ValidateStorageConfig reports whether cfg is a usable storage (and so
+// compute) configuration, exactly as NewStorage judges it, without loading
+// any client. The console checks it before constructing either adapter.
+func ValidateStorageConfig(cfg StorageConfig) error { return validateStorageConfig(cfg) }
+
 func validateStorageConfig(cfg StorageConfig) error {
 	if err := validateConfig(ComputeConfig{Deployment: cfg.Deployment, AccountID: cfg.AccountID, Regions: cfg.Regions}); err != nil {
 		return err

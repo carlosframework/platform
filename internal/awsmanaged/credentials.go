@@ -251,7 +251,9 @@ func (s *Storage) FleetCredentials(ctx context.Context, fleet string) (fleetstor
 // Under the fleet lock it verifies the user and reads the complete key
 // inventory first. If any delivered key other than keep still exists, in
 // any state, it returns fleetstore.ErrDeliveredKeyStillLive and changes
-// nothing. A nonempty keep must exist and be active. Deletions are
+// nothing. A nonempty keep must exist (else fleetstore.ErrKeepKeyMissing)
+// and be active (else fleetstore.ErrKeepKeyInactive); those two are judged
+// before the delivered keys. Deletions are
 // confirmed by a second complete listing before the one CreateAccessKey,
 // which is sent exactly once: a lost answer leaves an undelivered key the
 // next rotation reaps. The secret is returned only from that mint.
@@ -284,20 +286,25 @@ func (s *Storage) RotateFleetCredentials(ctx context.Context, fleet, keep string
 	if err != nil {
 		return fleetstore.Credentials{}, err
 	}
-	// The whole inventory is scanned for protected keys first, so no other
+	// The keep key is judged first (2b-2 Task 6, C2): when the key boxes use
+	// now is absent or deactivated, deleting an older delivered key cannot
+	// help, so that is the reason surfaced. Both refusals, like the
+	// protected-key one after them, come before any reap or mint.
+	if keep != "" {
+		i := slices.IndexFunc(keys, func(k accessKey) bool { return k.id == keep })
+		if i < 0 {
+			// The listing is complete and succeeded: absence is proven.
+			return fleetstore.Credentials{}, fmt.Errorf("awsmanaged: %w", fleetstore.ErrKeepKeyMissing)
+		}
+		if !keys[i].active {
+			return fleetstore.Credentials{}, fmt.Errorf("awsmanaged: %w", fleetstore.ErrKeepKeyInactive)
+		}
+	}
+	// Then the whole inventory is scanned for protected keys, so no later
 	// refusal can hide the one the console turns into needs-operator.
 	for _, k := range keys {
 		if protected[k.id] {
 			return fleetstore.Credentials{}, fmt.Errorf("awsmanaged: %w", fleetstore.ErrDeliveredKeyStillLive)
-		}
-	}
-	if keep != "" {
-		i := slices.IndexFunc(keys, func(k accessKey) bool { return k.id == keep })
-		if i < 0 {
-			return fleetstore.Credentials{}, drift("key to keep does not exist")
-		}
-		if !keys[i].active {
-			return fleetstore.Credentials{}, drift("key to keep is not active")
 		}
 	}
 	for _, k := range keys {

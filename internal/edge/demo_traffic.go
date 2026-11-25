@@ -149,7 +149,7 @@ func (e *Edge) serveDemoTraffic(dst http.ResponseWriter, r *http.Request, up ups
 	geo := geoip.Capture(r.Header)
 	hopPresent := r.Header.Get(hopHeader) != ""
 	r, hopped := e.acceptHop(r, host)
-	for _, key := range []string{assetAckHeader, assetExpiresHeader, assetFillHeader, tunnelclient.UpgradeHeader, tunnelclient.ReplicaProbeHeader, tunnelclient.LinkAppHeader} {
+	for _, key := range []string{assetAckHeader, assetExpiresHeader, assetFillHeader, tunnelclient.UpgradeHeader, tunnelclient.ReplicaProbeHeader, tunnelclient.LinkAppHeader, tunnelclient.ManagedProbeHeader, fleetProbeChannelHeader} {
 		r.Header.Del(key)
 	}
 	door, isDoor := doorCallerFrom(r.Context())

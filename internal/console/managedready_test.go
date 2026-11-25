@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/compute"
+	"github.com/carlosframework/platform/internal/managedboot"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -30,12 +31,14 @@ func readyFixture(t *testing.T) (*Server, managedBox, time.Time) {
 	if err := reg.AddManagedFleetBox(registry.FleetBox{Fleet: b.Fleet, Label: b.Label, TokenHash: b.EnrolHash}, 123); err != nil {
 		t.Fatal(err)
 	}
-	pub, priv, err := ed25519.GenerateKey(nil)
-	if err != nil {
-		t.Fatal(err)
+	if s.cfg.Key == nil {
+		pub, priv, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.cfg.Key = priv
+		s.cfg.ReleasePub = pub
 	}
-	s.cfg.Key = priv
-	s.cfg.ReleasePub = pub
 	readyStable(t, s, "v0.34.0")
 	readyBeat(t, s, b, status.Box{Label: b.Label, GeneratedAt: now, Metrics: &status.BoxMetrics{Release: "v0.34.0", RootfsReady: true, Tunnel: "connected"}})
 	s.managedExtra = readyExtras{managedCheck{State: "pass"}, managedCheck{State: "pass"}}
@@ -43,10 +46,8 @@ func readyFixture(t *testing.T) (*Server, managedBox, time.Time) {
 }
 func readyStable(t *testing.T, s *Server, v string) {
 	t.Helper()
-	r := release.SystemRelease{Version: v, Source: "release:" + v, ReleaseTag: v, Artifacts: map[string]release.SystemArtifact{"linux-amd64": {Key: release.SystemArtifactKey(v, "linux-amd64"), SHA256: strings.Repeat("a", 64)}}}
-	if _, err := release.PromoteSystem(context.Background(), s.cfg.Releases, release.RootSigner(s.cfg.Key), "router", "stable", r, release.SystemPromoteOptions{}); err != nil {
-		t.Fatal(err)
-	}
+	// Every stable release carries the managed seed's linux-arm64 artifact.
+	managedSeedStable(t, s, v, managedTestSeed)
 }
 func readyBeat(t *testing.T, s *Server, b managedBox, beat status.Box) {
 	t.Helper()
@@ -86,8 +87,9 @@ func TestManagedReadinessSixChecks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var object map[string]any
-	if err = json.Unmarshal(raw, &object); err != nil || len(object) != 4 || object["op"] != b.OpID {
+	// 2b-2: the object is the record signed with the console's release key.
+	object, err := managedboot.VerifyReady(s.cfg.ReleasePub, raw, managedboot.Identity{Fleet: b.Fleet, Label: b.Label, Op: b.OpID})
+	if err != nil || object.Op != b.OpID || !object.ReadyAt.Equal(b.ReadyAt) {
 		t.Fatal(string(raw), err)
 	}
 	reg, _ := openRegistry(s.cfg.Registry)
@@ -402,7 +404,7 @@ func TestManagedReadinessDrainRecovery(t *testing.T) {
 			st.failPut = false
 			at := b.ReadyAt
 			if stage != "before-put" {
-				raw, _ := json.Marshal(managedReadyObject{b.Fleet, b.Label, b.ReadyAt, b.OpID})
+				raw, _ := s.managedReadyWire(b)
 				if _, err := s.cfg.Releases.Put(context.Background(), managedReadyKey(b), raw, ""); err != nil {
 					t.Fatal(err)
 				}
@@ -470,7 +472,7 @@ func TestManagedJoiningPlacement(t *testing.T) {
 	}
 	st.failPut = false
 	// Simulate a crash after ready was persisted, before the conditional clear.
-	raw, _ := json.Marshal(managedReadyObject{b.Fleet, b.Label, b.ReadyAt, b.OpID})
+	raw, _ := s.managedReadyWire(b)
 	s.cfg.Releases.Put(context.Background(), managedReadyKey(b), raw, "")
 	b = workerAdvance(t, s, b, func(b *managedBox) { b.State = "ready" })
 	if _, err := s.drainBox(context.Background(), b.Fleet, b.Label); err != nil {
@@ -544,7 +546,7 @@ func TestManagedDelayedPublicationFreshness(t *testing.T) {
 				s.managedExtra = readyExtras{managedCheck{State: "pass"}, managedCheck{State: "pending"}}
 			case "matching":
 				beat.GeneratedAt = now.Add(-time.Hour)
-				raw, _ := json.Marshal(managedReadyObject{b.Fleet, b.Label, b.ReadyAt, b.OpID})
+				raw, _ := s.managedReadyWire(b)
 				if _, err := st.Store.Put(context.Background(), managedReadyKey(b), raw, ""); err != nil {
 					t.Fatal(err)
 				}
@@ -575,8 +577,8 @@ func TestManagedDelayedPublicationFreshness(t *testing.T) {
 					t.Fatalf("fresh passes did not publish: %d %+v", st.puts, b)
 				}
 				raw, _, err := s.cfg.Releases.Get(context.Background(), managedReadyKey(b))
-				var got managedReadyObject
-				if err != nil || json.Unmarshal(raw, &got) != nil || !got.ReadyAt.Equal(readyAt) || got.Op != b.OpID {
+				got, verr := managedboot.VerifyReady(s.cfg.ReleasePub, raw, managedboot.Identity{Fleet: b.Fleet, Label: b.Label, Op: b.OpID})
+				if err != nil || verr != nil || !got.ReadyAt.Equal(readyAt) || got.Op != b.OpID {
 					t.Fatal("published object", string(raw), err)
 				}
 			case "matching":

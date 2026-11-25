@@ -1,21 +1,22 @@
 package console
 
 import (
-	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"io"
 	"log"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/compute"
+	"github.com/carlosframework/platform/internal/managedboot"
 )
 
 const managedCallTimeout = 30 * time.Second
@@ -284,28 +285,73 @@ func (s *Server) saveManagedBox(ctx context.Context, b, next managedBox, now tim
 	}
 	return nil
 }
+
+// errManagedBootMissing: the box has no frozen boot inputs, so no user
+// data can be rendered for it. errManagedEnrolKeyChanged: the enrolment key
+// no longer derives the box's stored token hash.
+var (
+	errManagedBootMissing     = errors.New("managed_boot_missing")
+	errManagedEnrolKeyChanged = errors.New("enrolment key changed")
+)
+
+// managedLaunchRequest is the box's frozen launch: its spec plus user data
+// rendered from the frozen Boot and the derived one-time token. Retries and
+// recoveries render identical bytes whatever the configuration is now.
 func (s *Server) managedLaunchRequest(b managedBox) (compute.LaunchSpec, error) {
+	if b.Boot.IsZero() {
+		return compute.LaunchSpec{}, errManagedBootMissing
+	}
 	key, _, err := openManagedEnrolKey(s.cfg.AlertSealKeyPath)
 	if err != nil {
-		return compute.LaunchSpec{}, errors.New("enrolment key changed")
+		return compute.LaunchSpec{}, errManagedEnrolKeyChanged
 	}
 	token, hash := deriveManagedEnrolToken(key, b.ClientToken)
 	if hash != b.EnrolHash {
-		return compute.LaunchSpec{}, errors.New("enrolment key changed")
+		return compute.LaunchSpec{}, errManagedEnrolKeyChanged
 	}
-	// This is the provider-neutral bootstrap payload. Task 2b supplies the
-	// platform script; no long-lived credential is included here.
-	data, err := json.Marshal(struct {
-		Fleet, Label, Operation, Token string
-		Expires                        time.Time
-	}{b.Fleet, b.Label, b.OpID, token, b.EnrolExpires})
+	data, err := managedboot.RenderUserData(managedboot.LaunchInput{Frozen: b.Boot, Fleet: b.Fleet, Label: b.Label, Op: b.OpID, Token: token, Expires: b.EnrolExpires.UTC()})
 	if err != nil {
-		return compute.LaunchSpec{}, errManagedWorker
+		return compute.LaunchSpec{}, err
 	}
 	spec := b.Launch
 	spec.SecurityGroups = append([]string(nil), b.Launch.SecurityGroups...)
-	spec.UserData = string(data)
+	spec.UserData = data
 	return spec, nil
+}
+
+// managedLaunchRefusal is the failure reason for a request that cannot be
+// rendered.
+func managedLaunchRefusal(err error) string {
+	switch {
+	case errors.Is(err, errManagedEnrolKeyChanged):
+		return errManagedEnrolKeyChanged.Error()
+	case errors.Is(err, errManagedBootMissing):
+		return errManagedBootMissing.Error()
+	}
+	return "managed_boot_invalid"
+}
+
+// managedBootFrozen is what a box launching in this pass freezes: the
+// verified stable pointer's linux-arm64 artifact (one pointer read per
+// pass, shared with readiness), this console's origins and its release
+// public key. Any missing or invalid part is an error and nothing launches.
+func (s *Server) managedBootFrozen(ctx context.Context) (managedboot.Frozen, error) {
+	p, err := s.managedStable(ctx)
+	if err != nil {
+		return managedboot.Frozen{}, err
+	}
+	if p == nil {
+		return managedboot.Frozen{}, errManagedWorker
+	}
+	a, ok := p.Current.Artifacts[managedboot.SeedArtifactPlatform]
+	if !ok || len(s.cfg.ReleasePub) != ed25519.PublicKeySize {
+		return managedboot.Frozen{}, errManagedWorker
+	}
+	f := managedboot.Frozen{Format: managedboot.FormatV1, ConsoleOrigin: s.cfg.Origin, TunnelHost: s.cfg.TunnelHost, ReleasePubkey: base64.StdEncoding.EncodeToString(s.cfg.ReleasePub), SeedVersion: p.Current.Version, SeedKey: a.Key, SeedSHA256: a.SHA256}
+	if err = f.Validate(); err != nil {
+		return managedboot.Frozen{}, err
+	}
+	return f, nil
 }
 
 // managedHeldLock is the fleet lock a worker step holds. Slow provider and
@@ -409,15 +455,29 @@ func (s *Server) stepManagedBoxHeld(ctx context.Context, b managedBox, now time.
 		if waiting, err := s.managedFleetNeedsOperator(ctx, b); err != nil || waiting {
 			return err
 		}
-		// Validate before recording an attempt: a changed key on a never-launched
-		// reservation is positive evidence that no cloud instance exists.
-		if _, err = s.managedLaunchRequest(b); err != nil {
-			return s.failManagedBoxHeld(ctx, b, "enrolment key changed", now)
+		// The boot inputs are read outside the lock. Until they are
+		// available and valid the box stays reserved under its preparation
+		// deadline, and nothing is dispatched.
+		var frozen managedboot.Frozen
+		var frozenErr error
+		if err = s.managedOutsideLock(ctx, b, func(c context.Context) { frozen, frozenErr = s.managedBootFrozen(c) }); err != nil {
+			return err
+		}
+		if frozenErr != nil {
+			return nil
 		}
 		next := b
 		next.State = "launching"
 		next.LaunchStartedAt = now
 		next.EnrolExpires = now.Add(30 * time.Minute)
+		next.Boot = frozen
+		// Validate before recording an attempt: a changed key on a never-launched
+		// reservation is positive evidence that no cloud instance exists.
+		if _, err = s.managedLaunchRequest(next); err != nil {
+			return s.failManagedBoxHeld(ctx, b, managedLaunchRefusal(err), now)
+		}
+		// Boot is persisted in the same commit as the launch time; the
+		// first dispatch follows only that commit.
 		if err = s.saveManagedBox(ctx, b, next, now); err != nil {
 			return err
 		}
@@ -499,8 +559,20 @@ func (s *Server) findManagedBox(ctx context.Context, b managedBox) ([]compute.In
 // token conflict, leaves quota held for identity-checked cleanup.
 func (s *Server) launchManagedBox(ctx context.Context, b managedBox, now time.Time, firstDispatch bool) error {
 	spec, err := s.managedLaunchRequest(b)
+	if err != nil && firstDispatch {
+		// The request could not even be built (the enrolment key changed
+		// or became unreadable since the launching commit): nothing was
+		// dispatched and nothing came before, so, as for ErrLaunchNotSent,
+		// no instance can exist and the quota is released.
+		next := b
+		next.State = "terminated"
+		next.LastError = managedLaunchRefusal(err)
+		return s.saveManagedBox(ctx, b, next, now)
+	}
 	if err != nil {
-		return s.failManagedBoxHeld(ctx, b, "enrolment key changed", now)
+		// A recovery call: an earlier dispatch may have landed, so the box
+		// fails and quota stays held for identity-checked cleanup.
+		return s.failManagedBoxHeld(ctx, b, managedLaunchRefusal(err), now)
 	}
 	if s.cfg.ManagedCompute == nil {
 		return nil
@@ -517,6 +589,14 @@ func (s *Server) launchManagedBox(ctx context.Context, b managedBox, now time.Ti
 		next := b
 		next.State = "terminated"
 		next.LastError = "managed_launch_rejected"
+		return s.saveManagedBox(ctx, b, next, now)
+	case errors.Is(launchErr, compute.ErrLaunchNotSent) && firstDispatch:
+		// The request was never dispatched and nothing came before it
+		// (2b-1 carry C1): no instance can exist, so the quota is released.
+		// After any possible earlier dispatch it stays ambiguity (below).
+		next := b
+		next.State = "terminated"
+		next.LastError = "managed_launch_not_sent"
 		return s.saveManagedBox(ctx, b, next, now)
 	case errors.Is(launchErr, compute.ErrLaunchRejected):
 		return s.failManagedBoxHeld(ctx, b, "managed_launch_uncertain", now)
@@ -629,6 +709,9 @@ func (s *Server) cleanupManagedBox(ctx context.Context, b managedBox, now time.T
 	if s.cfg.ManagedCompute == nil {
 		return s.managedRetry(ctx, b, "managed_provider_unavailable", now, true)
 	}
+	if b, err = s.recordManagedBreadcrumbs(ctx, b, now); err != nil {
+		return err
+	}
 	var found []compute.Instance
 	var findErr error
 	if err = s.managedOutsideLock(ctx, b, func(c context.Context) { found, findErr = s.findManagedBox(c, b) }); err != nil {
@@ -678,6 +761,22 @@ func (s *Server) cleanupManagedBox(ctx context.Context, b managedBox, now time.T
 	if !managedInstanceMatches(b, a) || (b.CloudID != "" && b.CloudID != a.CloudID) {
 		return s.managedRetry(ctx, b, "managed_identity_mismatch", now, true)
 	}
+	if b.CloudID == "" && a.State != compute.StateTerminated {
+		// Discovered only now (a lost launch reply, say): the identity-checked
+		// ID is recorded first, so the one diagnostic read happens before
+		// any termination intent.
+		next := b
+		next.CloudID = a.CloudID
+		if err = s.saveManagedBox(ctx, b, next, now); err != nil {
+			return err
+		}
+		if b, err = s.loadManagedBox(ctx, b); err != nil {
+			return err
+		}
+		if b, err = s.recordManagedBreadcrumbs(ctx, b, now); err != nil {
+			return err
+		}
+	}
 	next := b
 	next.CloudID = a.CloudID
 	if a.State == compute.StateTerminated {
@@ -720,16 +819,110 @@ func (s *Server) cleanupManagedBox(ctx context.Context, b managedBox, now time.T
 	next.TerminateSentAt = now
 	return s.saveManagedBox(ctx, b, next, now)
 }
+
+// managedBreadcrumbsWanted reports whether b is a launched box that missed
+// its readiness deadline, or used its token without finishing enrolment,
+// and has not had its one console-output read.
+func managedBreadcrumbsWanted(b managedBox) bool {
+	return b.State == "failed" && (b.LastError == "managed_readiness_timeout" || b.LastError == "managed_enrolment_incomplete") && b.CloudID != "" && !b.BootDiagnosed && !b.TerminationConfirmed && b.TerminateAttemptedAt.IsZero()
+}
+
+// recordManagedBreadcrumbs is the only ConsoleOutput call site. Inside the
+// cleanup step, before termination, a box that missed its readiness
+// deadline gets exactly one read: the intent is committed first, so a crash
+// or a failed read never leads to a second one. The call runs outside the
+// fleet lock, and only the fixed breadcrumb codes are kept (the provider
+// already sanitizes; this keeps the console's own copy just as narrow).
+// A successful read sets BootRead, even with no codes; a failed read is
+// logged by class and records nothing more. Cleanup continues either way.
+func (s *Server) recordManagedBreadcrumbs(ctx context.Context, b managedBox, now time.Time) (managedBox, error) {
+	if !managedBreadcrumbsWanted(b) {
+		return b, nil
+	}
+	next := b
+	next.BootDiagnosed = true
+	if err := s.saveManagedBox(ctx, b, next, now); err != nil {
+		return b, err
+	}
+	b, err := s.loadManagedBox(ctx, b)
+	if err != nil {
+		return b, err
+	}
+	var out string
+	var outErr error
+	if err = s.managedOutsideLock(ctx, b, func(c context.Context) { out, outErr = s.cfg.ManagedCompute.ConsoleOutput(c, b.Region, b.CloudID) }); err != nil {
+		return b, err
+	}
+	if outErr != nil {
+		// The class only: provider errors are fixed text, but no console
+		// output ever reaches a log.
+		log.Printf("console: managed box %s/%s: boot progress could not be read (%s)", b.Fleet, b.Label, managedOutputErrClass(outErr))
+		return b, nil
+	}
+	next = b
+	next.BootRead = true
+	next.BootBreadcrumbs = managedBreadcrumbCodes(out)
+	if err = s.saveManagedBox(ctx, b, next, now); err != nil {
+		return b, err
+	}
+	return s.loadManagedBox(ctx, b)
+}
+
+// managedOutputErrClass names a console-output failure without its text.
+func managedOutputErrClass(err error) string {
+	switch {
+	case errors.Is(err, compute.ErrIdentityMismatch):
+		return "identity mismatch"
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return "timed out"
+	}
+	return "provider error"
+}
+
+// managedBreadcrumbLimit matches the provider sanitizer's line bound.
+const managedBreadcrumbLimit = 32
+
+var managedBreadcrumbKnown = map[string]bool{
+	managedboot.CodeSeedVerified: true, managedboot.CodeEnrolPending: true, managedboot.CodeEnrolFailed: true,
+	managedboot.CodeStableVerified: true, managedboot.CodeJoining: true, managedboot.CodeBootstrapFailed: true,
+}
+
+// managedBreadcrumbCodes keeps the last managedBreadcrumbLimit lines of out
+// that are exactly a known code, joined by newlines.
+func managedBreadcrumbCodes(out string) string {
+	var codes []string
+	for _, line := range strings.Split(out, "\n") {
+		if managedBreadcrumbKnown[line] {
+			codes = append(codes, line)
+		}
+	}
+	if len(codes) > managedBreadcrumbLimit {
+		codes = codes[len(codes)-managedBreadcrumbLimit:]
+	}
+	return strings.Join(codes, "\n")
+}
+
 func managedReadyKey(b managedBox) string {
 	return "fleets/" + b.Fleet + "/boxes/" + b.Label + "/ready.json"
 }
 
-type managedReadyObject struct {
-	Fleet   string    `json:"fleet"`
-	Label   string    `json:"label"`
-	ReadyAt time.Time `json:"ready_at"`
-	Op      string    `json:"op"`
+// managedReadyWire is the box's ready object: the record signed with the
+// console's release key (Config.Key), which the box's root verifies with
+// the identity's release key before admitting anything. Deterministic, so
+// a re-issued create-only PUT carries identical bytes.
+func (s *Server) managedReadyWire(b managedBox) ([]byte, error) {
+	return managedboot.SignReady(s.cfg.Key, managedboot.ReadyRecord{Schema: 1, Kind: managedboot.ReadyKind, Fleet: b.Fleet, Label: b.Label, Op: b.OpID, ReadyAt: b.ReadyAt})
 }
+
+// managedReadyMatches reports whether raw is b's own signed ready object.
+func (s *Server) managedReadyMatches(raw []byte, b managedBox) bool {
+	got, err := managedboot.VerifyReady(s.cfg.ReleasePub, raw, managedboot.Identity{Fleet: b.Fleet, Label: b.Label, Op: b.OpID})
+	return err == nil && !b.ReadyAt.IsZero() && got.ReadyAt.Equal(b.ReadyAt)
+}
+
+// managedReadyKeyMissing is the publishing box's reason while the console
+// has no signing key: no ready object can be written, so none is.
+const managedReadyKeyMissing = "waiting for the console's release signing key to publish the ready record" // COPY
 
 // managedPublicationFreshFor is how long completed checks may authorize a
 // first ready-object PUT. Older or missing ReadinessCheckedAt needs a refresh.
@@ -752,7 +945,8 @@ func (s *Server) verifyManagedPublication(ctx context.Context, b managedBox, now
 	if err = s.managedOutsideLock(ctx, b, func(c context.Context) { raw, _, getErr = s.cfg.Releases.Get(c, key) }); err != nil {
 		return err
 	}
-	if errors.Is(getErr, os.ErrNotExist) && !b.ReadyAt.IsZero() && b.ReadyAt.Before(b.LaunchStartedAt.Add(20*time.Minute)) {
+	keyMissing := len(s.cfg.Key) != ed25519.PrivateKeySize
+	if errors.Is(getErr, os.ErrNotExist) && !keyMissing && !b.ReadyAt.IsZero() && b.ReadyAt.Before(b.LaunchStartedAt.Add(20*time.Minute)) {
 		read, published, err := s.managedPublishFresh(ctx, b, now)
 		if err != nil {
 			return err
@@ -775,6 +969,9 @@ func (s *Server) verifyManagedPublication(ctx context.Context, b managedBox, now
 	err = getErr
 	if errors.Is(err, os.ErrNotExist) {
 		if now.Before(b.LaunchStartedAt.Add(20 * time.Minute)) {
+			if keyMissing && b.Checks["recovery"].Reason != managedReadyKeyMissing {
+				return s.managedRetry(ctx, b, managedReadyKeyMissing, now, false)
+			}
 			return nil
 		}
 		next := clearManagedPublicationUncertainty(b)
@@ -786,12 +983,9 @@ func (s *Server) verifyManagedPublication(ctx context.Context, b managedBox, now
 	if err != nil {
 		return s.managedPublicationUncertain(ctx, b, now)
 	}
-	var got managedReadyObject
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	decodeErr := decoder.Decode(&got)
-	var extra any
-	if decodeErr != nil || decoder.Decode(&extra) != io.EOF || got.Fleet != b.Fleet || got.Label != b.Label || got.Op != b.OpID || !got.ReadyAt.Equal(b.ReadyAt) || b.ReadyAt.IsZero() {
+	// Unsigned, foreign-key, other-kind or mismatched: uncertainty, exactly
+	// as a mismatched plain object was (no PUT, no revoke, no terminate).
+	if !s.managedReadyMatches(raw, b) {
 		return s.managedPublicationUncertain(ctx, b, now)
 	}
 	next := clearManagedPublicationUncertainty(b)
@@ -822,7 +1016,10 @@ type managedReadyRead struct {
 // time read inside the observation. A timeout may hide a successful write, so
 // only the following GET decides. published false means no PUT was issued.
 func (s *Server) managedPublishFresh(ctx context.Context, b managedBox, now time.Time) (managedReadyRead, bool, error) {
-	body, err := json.Marshal(managedReadyObject{Fleet: b.Fleet, Label: b.Label, ReadyAt: b.ReadyAt, Op: b.OpID})
+	if len(s.cfg.Key) != ed25519.PrivateKeySize {
+		return managedReadyRead{}, false, nil
+	}
+	body, err := s.managedReadyWire(b)
 	if err != nil {
 		return managedReadyRead{}, false, errManagedWorker
 	}

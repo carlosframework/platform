@@ -107,7 +107,16 @@ func checkInstallGuard(optDir string, raw []byte) (unguarded string, err error) 
 // same directory, mode 0644 (root-owned, since the verb runs as root),
 // fsync, rename, fsync of the directory. The caller holds the config-sync
 // lock and has validated raw.
+//
+// Managed fleets 2b-2: first, on a managed box, each unit raw declares
+// carries the admission condition, durably and reloaded, before the
+// declaration that lets carlos start it exists (decisions rule 12); any
+// failure installs nothing. Here, so both writers of the file (the
+// install verb and root's named-units step) take it. No-op on a BYO box.
 func installNamedUnitsLocked(dst string, raw []byte) error {
+	if err := managedNamedUnitDropIns(raw, daemonReload); err != nil {
+		return fmt.Errorf("managed admission drop-ins: %w", err)
+	}
 	tmp := dst + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {

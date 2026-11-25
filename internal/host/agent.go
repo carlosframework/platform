@@ -204,6 +204,7 @@ import (
 	"github.com/carlosframework/platform/internal/hadeparture"
 	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/hairpin"
+	"github.com/carlosframework/platform/internal/hostenv"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/instancefs"
@@ -251,14 +252,23 @@ func dataDirFrom(getenv func(string) string) string {
 func RunAgent(args []string) {
 	// The instant every startup timing line is measured from (startuptiming.go).
 	markAgentStart(time.Now())
-	groupBoot, err := loadGroupConfiguration(os.Getenv)
+	// The agent process's own lifetime: RunAgent is the process entry and
+	// has no caller context.
+	ctx := context.Background()
+	// Managed fleets 2b-2: the one managed/BYO decision, before any fatal
+	// group preflight (decideAgentStartup). BYO: the group validation and
+	// its fatal exits exactly as before.
+	startup, err := decideAgentStartup(ctx, "/", hostenv.GroupConfigPath, os.Getenv, instancectl.NewClient(controlsock.Path), log.Printf)
 	if err != nil {
 		log.Fatal(err)
 	}
+	armedAgentStartup.Store(&startup)
+	groupBoot := startup.groupBoot
+	entryEnv := os.Getenv
+	if startup.join != nil {
+		entryEnv = managedEntryEnv(os.Getenv)
+	}
 	if groupBoot != nil {
-		if _, _, _, err = groupBootEvidence(*groupBoot); err != nil {
-			log.Fatal(err)
-		}
 		groupRef.Lock()
 		groupRef.ref = groupReferenceOf(groupBoot.Account, groupBoot.InstanceID)
 		groupRef.Unlock()
@@ -272,8 +282,8 @@ func RunAgent(args []string) {
 		}
 		return self
 	}
-	agentEntry(os.Getenv, resolveGroupBoxReference, groupReferenceBackoff, log.Printf, identity, func() {
-		startHASelfRetry(context.Background(), self, os.Getenv, haIMDSClient, time.Minute, lease.SetSelf)
+	agentEntry(entryEnv, resolveGroupBoxReference, groupReferenceBackoff, log.Printf, identity, func() {
+		startHASelfRetry(ctx, self, os.Getenv, haIMDSClient, time.Minute, lease.SetSelf)
 		runAgent(args, productionClaimFactory)
 	})
 }
@@ -285,14 +295,10 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	}
 	agentCtx, cancelAgent := context.WithCancel(context.Background())
 	defer cancelAgent()
-	groupBoot, err := loadGroupConfiguration(os.Getenv)
-	if err != nil {
-		log.Fatal(err)
-	}
-	admission := newFixedAdmission(os.Getenv, lbhealth.Default)
-	if err = configureGroupAdmission(agentCtx, admission, groupBoot); err != nil {
-		log.Fatal(err)
-	}
+	// Managed fleets 2b-2: the managed/BYO decision and this box's tenant
+	// admission (agentAdmissionAtStart, managedagent.go): a managed box's
+	// join, or a BYO box's fixed admission read exactly as on main.
+	join, admission := agentAdmissionAtStart(agentCtx)
 	// A group member's placement withdrawal follows its start fence from
 	// the first publication (region HA §25.15 R3.1): an agent restarted
 	// behind a fence publishes draining until fence-clear, so no peer
@@ -301,6 +307,10 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		boxDrain.setFenceSource(func() bool { return startFenced() })
 	}
 	admissionOption := wireAgentAdmission(admission, nil, nil, nil)
+	if join != nil {
+		armedManagedJoin.Store(join)
+		admissionOption = join.bind(nil, nil)
+	}
 	if admission != nil {
 		armedFixedAdmission.Store(admission)
 		armedBoxRolePublisher.Store(&boxRolePublisher{Source: admission})
@@ -719,13 +729,14 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// (the queue comes from CARLOS_TERMINATION_QUEUE_URL); a rootrunner
 		// build's fixture may supply a queue and a stand-in deployment
 		// bucket name (departure_queue_rootrunner.go).
-		admissionOption = wireAgentAdmission(admission, svc, eb, func() hadeparture.Lifecycle {
+		// A managed box's join replaces it (managedAdmissionOr).
+		admissionOption = managedAdmissionOr(join, svc, eb, wireAgentAdmission(admission, svc, eb, func() hadeparture.Lifecycle {
 			departures, departureLife, err = armHADepartures(agentCtx, departureArm{Admitted: admission.departureAllowed, BeginWork: admission.beginDepartureWork, Getenv: fixtureDepartureGetenv(), Registry: reg, Service: svc, Backend: eb, Confirmer: confirmer, Inventory: boxDepartureInventory, OpenStore: openDeployStore, MakeQueue: fixtureDepartureQueue()})
 			if err != nil {
 				log.Printf("ha_departure_init code=unavailable")
 			}
 			return departureLife
-		})
+		}))
 		armHAPlacement(svc, PageOperator)
 		// Sizes (#329): the provisioning passes' PolicyChanged tells this
 		// Service a row's size column moved, and the status tick reads each
@@ -970,7 +981,8 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			case <-startupCtx.Done():
 				return
 			}
-			runWorkerBootPassAfterAdmission(startupCtx, admission, reg.List, svc.WakeWorker)
+			// A managed box's waits for root's admission (agentBootPass).
+			agentBootPass(startupCtx, join, admission, reg.List, svc.WakeWorker)
 		}()
 	}
 
@@ -1129,7 +1141,8 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		})
 		duties.done("demo worker")
 		go adoptLoop(reg, svc, sd, claims.Writes)
-		go fastConvergeLoop(reg, svc, sd, claims.Writes, serialClaims, bs, boxJudge, claims.Providers.Provision)
+		provisionConfigure := managedJoinProvision(join, claims.Providers.Provision)
+		go fastConvergeLoop(reg, svc, sd, claims.Writes, serialClaims, bs, boxJudge, provisionConfigure)
 		if logSink != nil {
 			go logshipLoop(logSink, status.Label(readMachineID()))
 		}
@@ -1146,7 +1159,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// by CARLOS_HOST_METRICS — one log line and nothing else where unset.
 		go memwatchLoop(edgeProxyCounters(&demoEdge))
 		go domainsLoop(reg, peekAcmeCache(args), claims.Writes.Enabled)
-		go instancesLoop(reg, claims.Writes, bs, boxJudge, claims.Providers.Provision)
+		go instancesLoop(reg, claims.Writes, bs, boxJudge, provisionConfigure)
 		// The deployment-global election, armed BEFORE the loops it gates so a
 		// single-box deployment is holding well before their first tick (a
 		// minute away) — see housekeeper.go. Not a `go` of its own: it publishes
@@ -1295,6 +1308,8 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	if admissionOption != nil {
 		edgeOpts = append(edgeOpts, admissionOption)
 	}
+	// A managed box answers the console's readiness probe (managedprobe.go).
+	edgeOpts = appendManagedProbe(edgeOpts, join)
 	healthCtx, healthCancel := context.WithCancel(context.Background())
 	var healthWG sync.WaitGroup
 	defer func() { healthCancel(); healthWG.Wait() }()
@@ -2024,7 +2039,8 @@ func syncExecSerialized(ctx context.Context, reg *registry.Registry, store relea
 func syncExecSerializedFiltered(ctx context.Context, keep func(registry.Route) bool, reg *registry.Registry, store release.Store, priv *ecdh.PrivateKey, dd string, svc *activator.Service, writes ...hostwrite.Config) error {
 	configSyncMu.Lock()
 	defer configSyncMu.Unlock()
-	return syncExecLocked(ctx, ctx, keep, reg, store, priv, dd, configLegs{awake: managedAwake(svc, reg), restart: bounce(svc)}, nil, writes...)
+	// A joining managed box bounces nothing (managedGateStart).
+	return syncExecLocked(ctx, ctx, keep, reg, store, priv, dd, configLegs{awake: managedAwake(svc, reg), restart: managedGateStart(bounce(svc))}, nil, writes...)
 }
 
 // configDirsPending is what the last config pass could not write because a
@@ -2918,6 +2934,10 @@ type fastDeps struct {
 	// a fresh box comes up is acted on. nil = not armed.
 	restartGain func(ctx context.Context, now time.Time)
 
+	// managedReady is a joining managed box's ready leg (managedJoin.readyLeg),
+	// asked after the serial read on every tick; nil on a BYO box.
+	managedReady func(ctx context.Context, now time.Time, serial int64, serialOK bool)
+
 	// startup times the parts of the first tick after the agent starts
 	// (startuptiming.go); nil on every other tick, where its calls do
 	// nothing.
@@ -3430,6 +3450,13 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 		doc, _, err = release.ReadSerial(ctx, d.store)
 		d.startup.done("serial read")
 	}
+	// Every tick, whatever the serial did: the leg tracks its own last-seen
+	// serial, so the full pass's clamp below never suppresses or repeats
+	// a ready read. It returns at once on an admitted or BYO box. A held
+	// serial is an unread one: only the leg's backstop applies.
+	if d.managedReady != nil {
+		d.managedReady(ctx, now, doc.Serial, !held && err == nil)
+	}
 	switch {
 	case held:
 		// fastBoot's request baselines have not read yet: no seed, no move.
@@ -3782,6 +3809,14 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// sweep instead of the sweep re-cycling the service every tick. The
 	// remaining fields are filled in right below.
 	d := &fastDeps{reg: reg, store: store, pub: pub, optDir: optDir, serialNotify: serialNotify, fullDue: &backstopFullDue}
+	if join := armedManagedJoin.Load(); join != nil {
+		d.managedReady = func(ctx context.Context, now time.Time, serial int64, serialOK bool) {
+			// Root's 200 flipped the box: one full reconcile now.
+			if join.readyLeg(ctx, d.store, now, serial, serialOK) && d.fullDue != nil {
+				d.fullDue.Store(true)
+			}
+		}
+	}
 	if svc != nil {
 		d.coordinator, _ = svc.Coordinator.(interface{ SignalTick() })
 	}
@@ -5383,6 +5418,7 @@ func statusTick(ctx context.Context, s release.Store, reg *registry.Registry, p 
 	if labelOverride != "" {
 		box.Label = labelOverride
 	}
+	box.ManagedKey = managedKeyHeartbeat()
 	if p.NameRegion != "" {
 		box.Name = status.DisplayName(box.Label, p.NameRegion)
 	}
@@ -5521,6 +5557,10 @@ func makeRestartRoute(reg *registry.Registry, tryRestart func(host string), tryR
 // of the code's shape rather than of an argument about systemd exit codes.
 func makeStartRoute(reg *registry.Registry, startUnit func(unit string) error) func(host string) error {
 	return func(host string) error {
+		// A joining managed box starts nothing (managedJoin, second layer).
+		if managedJoiningNow() {
+			return errManagedJoining
+		}
 		rt, err := reg.Get(host)
 		// Left on Hibernate: unit-only (rt.Unit == "" returns first for an
 		// exec row, a resident rootfs instance included).
@@ -6129,6 +6169,11 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 	observer.resolve = restartChecks.resolve
 	settled := observer.recordSettled(release.RootHealthyDir)
 	restart := rootRestartRouteWith(reg, systemdUnits{}, release.OptDir(), os.Getenv, settled, restartChecks)
+	// Managed fleets 2b-2: root's own admission answer, the second layer on
+	// the round-1 start and restart callbacks below. The restart-only pass
+	// and persisted rollback recovery get no wrapper: the systemd condition
+	// on every workload unit covers them (decisions rule 12).
+	managedGate := managedRootGate("/")
 	// The restart-request half, and the ONE place it dispatches from —
 	// including for exec-backed routes, whose children belong to the agent:
 	// rootRestartRoute's try-restart arm reaches a carlos-app@ unit, and an
@@ -6184,8 +6229,9 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 	// and a config change never starts the new binary against stale config.
 	// The named-units record is written again after it, with each
 	// declared unit's outcome; a pass that skips config sync for want of
-	// a usable key leaves the step's record as it is.
-	adoptConfigSync(os.Getenv("CARLOS_SECRETS_KEY"), namedUnits, productionUnitOps(appconfig.DefaultEnvDir), func(secretsPriv *ecdh.PrivateKey, ops *appconfig.UnitOps) error {
+	// a usable key leaves the step's record as it is. A joining managed
+	// box restarts no unit (managedGatedUnitOps).
+	adoptConfigSync(os.Getenv("CARLOS_SECRETS_KEY"), namedUnits, managedGatedUnitOps(managedGate, productionUnitOps(appconfig.DefaultEnvDir)), func(secretsPriv *ecdh.PrivateKey, ops *appconfig.UnitOps) error {
 		return appconfig.SyncUnits(ctx, reg, store, secretsPriv, appconfig.DefaultEnvDir, restart, configAckRootFunc(ctx, store), ops, claims.Writes)
 	}, writeNamedUnitsStatus)
 	if *configOnly {
@@ -6285,14 +6331,15 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 		linkRootHistory(history, restartChecks, release.OptDir(), os.Getenv)
 	}
 	recovery := productionNamedUnitRecovery(store, pub, release.OptDir(), claims.Writes)
+	recovery.gate = managedGate
 	passOpts := []release.PassOption{release.WithRootGenerationPins(generationPins), release.WithCapabilities(productionClaimCapsOps(caps.Ops{}, restartChecks.allowLegacy)), release.BakeDir(dataDir()), release.WithRestartAttemptSettled(restartChecks.finish),
 		release.WithRunningVersion(restartChecks.runningVersion),
 		release.WithSelectedRestarts(
-			rootSelectedRestart(reg, systemdUnits{}, release.OptDir(), os.Getenv, settled, restartChecks, false),
-			rootSelectedRestart(reg, systemdUnits{}, release.OptDir(), os.Getenv, nil, restartChecks, true)),
-		release.WithStartUnit(rootStartRoute(reg, release.OptDir(), restartChecks)), release.WithHostWrites(claims.Writes),
+			managedGateCallback(managedGate, rootSelectedRestart(reg, systemdUnits{}, release.OptDir(), os.Getenv, settled, restartChecks, false)),
+			managedGateCallback(managedGate, rootSelectedRestart(reg, systemdUnits{}, release.OptDir(), os.Getenv, nil, restartChecks, true))),
+		release.WithStartUnit(managedGateErr(managedGate, rootStartRoute(reg, release.OptDir(), restartChecks))), release.WithHostWrites(claims.Writes),
 		release.WithDigestRatchet(pointerRatchet(true, release.OptDir(), dataDir(), os.Getenv)),
-		release.WithRollbackRestart(rollbackUnitRestart(reg, systemdUnits{}, release.OptDir(), os.Getenv, restartChecks)),
+		release.WithRollbackRestart(managedGateErr(managedGate, rollbackUnitRestart(reg, systemdUnits{}, release.OptDir(), os.Getenv, restartChecks))),
 		// D3's gate: a fresh gate per root pass, so the policy file is read
 		// at the start of this pass (BeginPass) like every other. Healthy
 		// history is root-owned; diagnostic refusals still use BakeDir.

@@ -12,6 +12,7 @@ package console
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -274,12 +275,14 @@ func TestFleetSecretsKeyWritesTheOwnerRecordFirst(t *testing.T) {
 	}
 
 	// A failed record write fails the registration, and the registry row
-	// stays keyless.
+	// stays keyless. The write may have landed before it failed, so the
+	// answer says the registration did not finish, never that nothing was
+	// changed (fleetKeyMayHaveWritten).
 	spy.mu.Lock()
 	spy.failPuts = 1
 	spy.mu.Unlock()
 	status, body := putJSON(t, fskURL(fx, fx.sqid, "home"), map[string]string{"pubkey": pub}, token)
-	wantErr := "the key was not recorded for home and nothing was changed. run carlos fleets secrets-key home " + pub + " again"
+	wantErr := "the key registration for home did not finish. run carlos fleets secrets-key home " + pub + " again to complete it"
 	if status != http.StatusBadGateway || body["error"] != wantErr {
 		t.Fatalf("failed record write = %d %v, want 502 %q", status, body, wantErr)
 	}
@@ -908,4 +911,214 @@ func TestFleetKeyReplacementListsOnlyOneInstanceKey(t *testing.T) {
 	if st.pages != 1 {
 		t.Errorf("bounded instance lists = %d, want 1", st.pages)
 	}
+}
+
+// TestFleetSecretsKeyCoreParity: the owner door through the extracted core
+// (registerFleetSecretsKey) keeps its answers, its audit line and its
+// replacement rule on a BYO fleet.
+func TestFleetSecretsKeyCoreParity(t *testing.T) {
+	fx, token, spy := fskFixture(t, "code-fsk-parity")
+	pubA, fpA := fskKey(t)
+	pubB, fpB := fskKey(t)
+	status, body := putJSON(t, fskURL(fx, fx.sqid, "home"), map[string]string{"pubkey": pubA}, token)
+	if status != http.StatusOK || body["fleet"] != "home" || body["fingerprint"] != fpA || body["changed"] != true || len(body) != 4 {
+		t.Fatalf("first key = %d %v, want fleet, fingerprint, changed and stale", status, body)
+	}
+	if _, ok := body["stale"]; !ok {
+		t.Fatalf("no stale report: %v", body)
+	}
+	keyEvents := func() []Event {
+		t.Helper()
+		all, err := fx.st.Events(OpsAccountID, "home", 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []Event
+		for _, e := range all {
+			if e.Action == "fleet-secrets-key" {
+				out = append(out, e)
+			}
+		}
+		return out
+	}
+	if events := keyEvents(); len(events) != 1 || events[0].Address != "paul@keymail.dev" || events[0].Detail != "registered secrets key "+fpA+" for fleet home (cli)" {
+		t.Fatalf("audit = %+v", events)
+	}
+	// The no-op writes and audits nothing.
+	spy.reset()
+	if status, body := putJSON(t, fskURL(fx, fx.sqid, "home"), map[string]string{"pubkey": pubA}, token); status != http.StatusOK || body["changed"] != false {
+		t.Fatalf("same key = %d %v", status, body)
+	}
+	if _, puts := spy.counts(); puts != 0 {
+		t.Fatalf("the no-op made %d puts", puts)
+	}
+	// Replacement with nothing sealed and no instances is still allowed.
+	if status, body := putJSON(t, fskURL(fx, fx.sqid, "home"), map[string]string{"pubkey": pubB}, token); status != http.StatusOK || body["changed"] != true || body["fingerprint"] != fpB {
+		t.Fatalf("replacement = %d %v", status, body)
+	}
+	if events := keyEvents(); len(events) != 2 || events[0].Detail != "registered secrets key "+fpB+" for fleet home (cli)" {
+		t.Fatalf("audit after replacement = %+v", events)
+	}
+	if row := fskFleetRow(t, fx, "home"); row.SecretsKeyFP != fpB || row.SecretsKeySetBy != "paul@keymail.dev" {
+		t.Fatalf("row = %+v", row)
+	}
+	// The core itself: the owner path (initialOnly false) replaces, the
+	// managed path (initialOnly true) on a BYO row changes nothing.
+	acct, err := fx.st.AccountBySqid(fx.sqid)
+	if err != nil || acct == nil {
+		t.Fatal(acct, err)
+	}
+	reg, err := openRegistry(fx.srv.cfg.Registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := appconfig.ParsePublicKey(pubA, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.srv.registerFleetSecretsKey(context.Background(), acct, reg, "home", key, "x", true); err == nil {
+		t.Fatal("the managed path registered on a BYO fleet")
+	}
+	if row := fskFleetRow(t, fx, "home"); row.SecretsKeyFP != fpB {
+		t.Fatalf("the managed path changed a BYO row: %+v", row)
+	}
+}
+
+// TestFleetSecretsKeyOwnerDoorManaged: Paul's rule 10. The owner door
+// refuses a managed fleet, whose first box registers its key, and writes
+// nothing; the core refuses it again under the lock.
+func TestFleetSecretsKeyOwnerDoorManaged(t *testing.T) {
+	fx, token, spy := fskFixture(t, "code-fsk-managed")
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created, err := reg.CreateFleet(registry.Fleet{Managed: true, Name: "drill", Account: fx.sqid, Bucket: "drill-data", CreatedAt: 1761000000}); err != nil || !created {
+		t.Fatalf("seed drill: %v %v", created, err)
+	}
+	pub, fp := fskKey(t)
+	spy.reset()
+	status, body := putJSON(t, fskURL(fx, fx.sqid, "drill"), map[string]string{"pubkey": pub}, token)
+	if status != http.StatusConflict || body["error"] != fleetKeyManagedRefusal("drill") {
+		t.Fatalf("managed fleet = %d %v, want 409 with the managed sentence", status, body)
+	}
+	if row := fskFleetRow(t, fx, "drill"); row.SecretsKeyFP != "" || row.SecretsPub != "" {
+		t.Fatalf("the owner door set a managed fleet's key: %+v", row)
+	}
+	if _, puts := spy.counts(); puts != 0 {
+		t.Fatalf("the refusal made %d puts", puts)
+	}
+	// Even once the first box has registered it, the owner cannot replace
+	// it, nor present it again.
+	if err := reg.SetFleetSecretsKey("drill", pub, fp, "managed-box drill/box-1", 1); err != nil {
+		t.Fatal(err)
+	}
+	other, _ := fskKey(t)
+	for _, key := range []string{pub, other} {
+		if status, body := putJSON(t, fskURL(fx, fx.sqid, "drill"), map[string]string{"pubkey": key}, token); status != http.StatusConflict || body["error"] != fleetKeyManagedRefusal("drill") {
+			t.Fatalf("managed fleet with a key = %d %v", status, body)
+		}
+	}
+	acct, err := fx.st.AccountBySqid(fx.sqid)
+	if err != nil || acct == nil {
+		t.Fatal(acct, err)
+	}
+	key, err := appconfig.ParsePublicKey(other, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.srv.registerFleetSecretsKey(context.Background(), acct, reg, "drill", key, "x", false); !errors.Is(err, errFleetKeyManaged) {
+		t.Fatalf("core on a managed fleet = %v", err)
+	}
+	if row := fskFleetRow(t, fx, "drill"); row.SecretsKeyFP != fp {
+		t.Fatalf("row = %+v", row)
+	}
+}
+
+// TestFleetKeyOutcomeClasses: every error the core returns maps to exactly
+// one class, and an error it does not name may have written.
+func TestFleetKeyOutcomeClasses(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		err  error
+		want fleetKeyClass
+	}{
+		{"success", nil, fleetKeyDone},
+		{"platform key", errFleetKeyPlatformKey, fleetKeyWroteNothing},
+		{"replacement refused", errFleetKeyReplaceRefused, fleetKeyWroteNothing},
+		{"managed fleet", errFleetKeyManaged, fleetKeyWroteNothing},
+		{"sealed apps", &fleetKeySealedApps{Fleet: "home", Apps: []string{"shop"}}, fleetKeyWroteNothing},
+		{"instances", &fleetKeyInstances{Fleet: "home", Apps: []string{"shop"}}, fleetKeyWroteNothing},
+		{"not recorded 500", &fleetKeyNotRecorded{Status: http.StatusInternalServerError}, fleetKeyWroteNothing},
+		{"not recorded 502", &fleetKeyNotRecorded{Status: http.StatusBadGateway}, fleetKeyWroteNothing},
+		{"key in use", errFleetKeyInUse, fleetKeyMayHaveWritten},
+		{"incomplete 502", &fleetKeyIncomplete{Status: http.StatusBadGateway}, fleetKeyMayHaveWritten},
+		{"incomplete 500", &fleetKeyIncomplete{Status: http.StatusInternalServerError}, fleetKeyMayHaveWritten},
+		{"wrapped incomplete", fmt.Errorf("x: %w", &fleetKeyIncomplete{Status: 500}), fleetKeyMayHaveWritten},
+		{"unknown", errors.New("something else"), fleetKeyMayHaveWritten},
+	} {
+		if got := fleetKeyErrClass(c.err); got != c.want {
+			t.Errorf("%s: class %d, want %d", c.name, got, c.want)
+		}
+	}
+}
+
+// TestFleetSecretsKeyOwnerDoorIncomplete: on the owner door, a write that
+// landed before a failure is never answered "nothing was changed": the
+// owner record committed then the registry failed, and the registry
+// committed then its answer was lost. The status and the retry command
+// stay; the retry completes the registration.
+func TestFleetSecretsKeyOwnerDoorIncomplete(t *testing.T) {
+	for _, c := range []struct {
+		name         string
+		reg          *flakyKeyRegistry
+		retryChanged bool
+	}{
+		{"owner record committed, registry failed", &flakyKeyRegistry{failSet: 1}, true},
+		{"registry committed, answer lost", &flakyKeyRegistry{failSet: 1, commitSet: true}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fx, token, _ := fskFixture(t, "code-fsk-incomplete")
+			real, err := openRegistry(fx.srv.cfg.Registry)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.reg.consoleRegistry = real
+			saved := fleetKeyCoreRegistry
+			fleetKeyCoreRegistry = func(consoleRegistry) consoleRegistry { return c.reg }
+			t.Cleanup(func() { fleetKeyCoreRegistry = saved })
+			pub, fp := fskKey(t)
+			status, body := putJSON(t, fskURL(fx, fx.sqid, "home"), map[string]string{"pubkey": pub}, token)
+			msg, _ := body["error"].(string)
+			if status != http.StatusInternalServerError || msg != fleetKeyIncompleteText("home", pub) || strings.Contains(msg, "nothing was changed") {
+				t.Fatalf("= %d %q, want 500 with the did-not-finish sentence", status, msg)
+			}
+			if fps := fskOwnerFPs(t, fx); len(fps) != 1 || fps[0] != fp {
+				t.Fatalf("owner record %v: the write did land", fps)
+			}
+			status, body = putJSON(t, fskURL(fx, fx.sqid, "home"), map[string]string{"pubkey": pub}, token)
+			if status != http.StatusOK || body["changed"] != c.retryChanged || body["fingerprint"] != fp {
+				t.Fatalf("retry = %d %v, want changed=%v", status, body, c.retryChanged)
+			}
+			if row := fskFleetRow(t, fx, "home"); row.SecretsKeyFP != fp {
+				t.Fatalf("row = %+v", row)
+			}
+			if fps := fskOwnerFPs(t, fx); len(fps) != 1 {
+				t.Fatalf("owner record %v after the retry", fps)
+			}
+		})
+	}
+	t.Run("before any write the sentence is still the no-change one", func(t *testing.T) {
+		fx, token, _ := fskFixture(t, "code-fsk-nowrite")
+		pubA, _ := fskKey(t)
+		pubB, _ := fskKey(t)
+		fskPlaceShop(t, fx, token, "home")
+		fskRegister(t, fx, token, pubA)
+		legacyRecord(t, fx.rel, ltOne, "stable")
+		fx.srv.cfg.Releases = fskRecordsFailStore{Store: fx.rel, prefix: provision.RecordsPrefix(fx.sqid, "shop")}
+		status, body := putJSON(t, fskURL(fx, fx.sqid, "home"), map[string]string{"pubkey": pubB}, token)
+		if status != http.StatusBadGateway || body["error"] != "the key was not recorded for home and nothing was changed. run carlos fleets secrets-key home "+pubB+" again" {
+			t.Fatalf("= %d %v", status, body)
+		}
+	})
 }

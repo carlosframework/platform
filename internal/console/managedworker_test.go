@@ -2,7 +2,6 @@ package console
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"github.com/carlosframework/platform/internal/release"
 	"os"
@@ -75,6 +74,7 @@ func TestManagedRestartBeforeDispatch(t *testing.T) {
 		b.State = "launching"
 		b.LaunchStartedAt = now
 		b.EnrolExpires = now.Add(30 * time.Minute)
+		b.Boot = managedExpectedBoot(s, "v0.34.0", managedTestSeed)
 	})
 	want, err := s.managedLaunchRequest(b)
 	if err != nil {
@@ -454,7 +454,7 @@ func TestManagedPartialFailurePublication(t *testing.T) {
 			}
 			b = workerStep(t, s, now)
 			b = workerAdvance(t, s, b, func(b *managedBox) { b.State = "publishing"; b.ReadyAt = now.Add(time.Minute); b.EnrolDrainStart = 123 })
-			raw, err := json.Marshal(managedReadyObject{Fleet: b.Fleet, Label: b.Label, Op: b.OpID, ReadyAt: b.ReadyAt})
+			raw, err := s.managedReadyWire(b)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -894,7 +894,7 @@ func TestManagedPublicationUncertaintyResolves(t *testing.T) {
 			}
 			st.getErr = nil
 			if published {
-				raw, _ := json.Marshal(managedReadyObject{Fleet: b.Fleet, Label: b.Label, ReadyAt: b.ReadyAt, Op: b.OpID})
+				raw, _ := s.managedReadyWire(b)
 				if _, err = st.Put(context.Background(), managedReadyKey(b), raw, ""); err != nil {
 					t.Fatal(err)
 				}

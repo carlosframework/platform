@@ -162,6 +162,12 @@ type Edge struct {
 	// set, unflagged routes are still proxied straight (the flag is per host).
 	admission HAAdmission
 	act       Activator
+	// managedProbe answers the hub's readiness probe on a managed box
+	// (fleetprobe.go); nil everywhere else.
+	managedProbe ManagedProbeResponder
+	// fleetProbeSeen is the hub's memory of probe signatures already
+	// taken, so a captured probe is not accepted twice (fleetprobe.go).
+	fleetProbeSeen fleetProbeReplays
 	// held is the edge-held event streams this edge holds (heldstream.go),
 	// built in New with DefaultHeldConfig; SetHeldConfig replaces it before
 	// serving.
@@ -2173,17 +2179,59 @@ func (b *declaredBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// serveReservedFirst is ServeHTTP's first dispatch, run on every request
+// before anything else reads it, in this order; true means it answered.
+// Extracted from ServeHTTP for the code-health ratchet, order unchanged.
+func (e *Edge) serveReservedFirst(w http.ResponseWriter, r *http.Request, pinned bool) bool {
+	// A managed box's readiness probe (fleetprobe.go), ahead of demo
+	// handling, route lookup and tenant admission: a joining box with no
+	// routes answers it. Only a box with a responder takes the branch; a
+	// linked request never does (it reaches its pinned app or a refusal).
+	if !pinned && e.managedProbe != nil && r.URL.Path == managedProbePath {
+		e.serveManagedProbe(w, r)
+		return true
+	}
+	// The managed probe's marker and the hub's channel attestation are the
+	// hub's to send (fleetprobe.go), never a client's, on any arm. Deleted
+	// here, right after the one branch that reads the marker and before
+	// every other dispatch, so no later path (the replica console, the HA
+	// control paths, the hub's own doors, any upstream) sees a client's value.
+	// r's header map is the caller's: ServeHTTP's request loses them too.
+	r.Header.Del(tunnelclient.ManagedProbeHeader)
+	r.Header.Del(fleetProbeChannelHeader)
+	// The planned-handover control paths (hadrain.go, region HA §25.7) are
+	// reserved on every ingress and answered first: a client's request for
+	// either is refused here and never forwarded or handed to an app.
+	if !pinned && haControlPath(r.URL.Path) {
+		e.serveHAControl(w, r)
+		return true
+	}
+	return false
+}
+
+// serveHub is the tunnel hostname's last arm in ServeHTTP, after the store
+// door and the replica console. Extracted from ServeHTTP for the
+// code-health ratchet, order unchanged.
+func (e *Edge) serveHub(w http.ResponseWriter, r *http.Request) {
+	// The console's managed box probe (fleetprobe.go): a POST to the
+	// exact path; anything else keeps the hub's 404.
+	if r.Method == http.MethodPost && r.URL.RawPath == "" && r.URL.Path == fleetProbePath {
+		e.serveFleetProbe(w, r)
+		return
+	}
+	e.tunnels.ServeHTTP(w, r)
+}
+
 func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// A linked request (ServeLinked) is pinned to one published app: every
 	// handler below that is the edge's own, rather than a stage on the way
 	// to an app, is skipped for it, and its upstream is the pin's
 	// (selectUpstream) or a 502.
 	_, pinned := linkPinFrom(r.Context())
-	// The planned-handover control paths (hadrain.go, region HA §25.7) are
-	// reserved on every ingress and answered first: a client's request for
-	// either is refused here and never forwarded or handed to an app.
-	if !pinned && haControlPath(r.URL.Path) {
-		e.serveHAControl(w, r)
+	// First, on every request (serveReservedFirst): a managed box's
+	// readiness probe, then the probe markers deleted, then the
+	// planned-handover control paths. Nothing above reads a header.
+	if e.serveReservedFirst(w, r, pinned) {
 		return
 	}
 	// Counted for the drain's connection drain (§25.4 step 4): a request in
@@ -2267,7 +2315,8 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			e.serveReplicaConsole(w, r)
 			return
 		}
-		e.tunnels.ServeHTTP(w, r)
+		// The console's managed box probe, then the hub (serveHub).
+		e.serveHub(w, r)
 		return
 	}
 	// Backhaul hop acceptance (homemap.go). Deliberately placed HERE — after
@@ -4213,6 +4262,8 @@ func scrubTunnelMarkers(pr *httputil.ProxyRequest) {
 	pr.Out.Header.Del(tunnelclient.LinkAppHeader)
 	pr.Out.Header.Del(tunnelclient.UpgradedHeader)
 	pr.Out.Header.Del(tunnelclient.ReplicaProbeHeader)
+	pr.Out.Header.Del(tunnelclient.ManagedProbeHeader)
+	pr.Out.Header.Del(fleetProbeChannelHeader)
 }
 
 // errFleetDark is the sentinel fleetProxy's Transport returns when fleet has

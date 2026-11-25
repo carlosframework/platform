@@ -379,7 +379,17 @@ func ambiguous(t *testing.T, err error) {
 	if err == nil {
 		t.Fatal("accepted an unproven answer")
 	}
-	if !errors.Is(err, errAmbiguous) || errors.Is(err, os.ErrNotExist) || errors.Is(err, compute.ErrLaunchRejected) || errors.Is(err, compute.ErrLaunchConflict) {
+	if !errors.Is(err, errAmbiguous) || errors.Is(err, os.ErrNotExist) || errors.Is(err, compute.ErrLaunchRejected) || errors.Is(err, compute.ErrLaunchConflict) || errors.Is(err, compute.ErrLaunchNotSent) {
+		t.Fatalf("misclassified: %v", err)
+	}
+	noLeak(t, err.Error())
+}
+
+// notSentErr is a failure before RunInstances was dispatched (2b-1 carry
+// C1): a definite not-launched outcome, never ambiguity or a rejection.
+func notSentErr(t *testing.T, err error) {
+	t.Helper()
+	if !errors.Is(err, compute.ErrLaunchNotSent) || errors.Is(err, errAmbiguous) || errors.Is(err, os.ErrNotExist) || errors.Is(err, compute.ErrLaunchRejected) || errors.Is(err, compute.ErrLaunchConflict) {
 		t.Fatalf("misclassified: %v", err)
 	}
 	noLeak(t, err.Error())
@@ -551,6 +561,8 @@ func TestAWSComputeLaunchRefusals(t *testing.T) {
 	for name, set := range map[string]func(*fakeEC2){
 		"image lookup throttled": func(f *fakeEC2) { f.imagesErr = apiErr("RequestLimitExceeded") },
 		"image lookup denied":    func(f *fakeEC2) { f.imagesErr = apiErr("UnauthorizedOperation") },
+		"image lookup timeout":   func(f *fakeEC2) { f.imagesErr = context.DeadlineExceeded },
+		"image lookup internal":  func(f *fakeEC2) { f.imagesErr = apiErr("InternalError") },
 		"image list empty":       func(f *fakeEC2) { f.imagesOutput = &ec2.DescribeImagesOutput{} },
 		"image list paged": func(f *fakeEC2) {
 			f.imagesOutput = &ec2.DescribeImagesOutput{Images: []types.Image{testImageFixture()}, NextToken: aws.String("more")}
@@ -565,7 +577,7 @@ func TestAWSComputeLaunchRefusals(t *testing.T) {
 			f := newFakeEC2(t, testRegion)
 			set(f)
 			_, err := newTestCompute(t, f).Launch(context.Background(), testSpec())
-			ambiguous(t, err)
+			notSentErr(t, err)
 			if f.callCount("RunInstances") != 0 {
 				t.Fatal("launched without a verified image")
 			}

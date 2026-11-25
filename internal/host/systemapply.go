@@ -1621,6 +1621,26 @@ func (a *systemApplier) installUnits(ctx context.Context, stagedRoot string, rem
 	if err != nil {
 		return err
 	}
+	// Managed fleets 2b-2 (decisions rule 12): the TARGET build's units are
+	// gated before any of them is published: every staged unit that is not
+	// a maintenance unit (a template the target adds included), beside this
+	// binary's own and the declared named units, then a reload. A failure
+	// fails the apply with nothing published. BYO: no-op.
+	publish, err := unitNames()
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			publish = append(publish, e.Name())
+		}
+	}
+	if _, err := managedGateEtc(a.etcDir, publish, func() error {
+		_, err := a.ops.systemctl("daemon-reload")
+		return err
+	}); err != nil {
+		return fmt.Errorf("system apply: managed admission drop-ins: %w", err)
+	}
 	for _, e := range entries {
 		if groupMarkerPresent(a.etcDir) && groupAutomaticUnit(e.Name()) {
 			continue

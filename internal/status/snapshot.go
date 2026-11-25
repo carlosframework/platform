@@ -1079,6 +1079,13 @@ type Box struct {
 	// must not reach fleet.json. omitempty keeps a box with no sidecars
 	// byte-identical to one written before this field existed.
 	Sidecars int `json:"sidecars,omitempty"`
+	// ManagedKey is a managed box's fleet secrets key status: the code root
+	// wrote at its first boot (managedboot.KeyStatusPath), "ok" or a fixed
+	// failure code, never a key or any part of one. The console's storage
+	// check fails on any code but "ok". Like Metrics it stays bucket-private
+	// and is never copied into FleetBox; "" (every box that is not managed)
+	// omits the key, so those snapshots are byte-identical to before.
+	ManagedKey string `json:"managed_key,omitempty"`
 }
 
 // replHealthyWithin is the lag under which replication counts as healthy.

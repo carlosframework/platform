@@ -78,7 +78,7 @@ type systemPending struct {
 const systemObserveEvery = time.Hour
 
 func newSystemLeg(store release.Store, pub ed25519.PublicKey, getenv func(string) string, dataDir, optDir string) *systemLeg {
-	if groupReferenced(getenv) || groupMarkerPresent("/etc") {
+	if groupReferenced(getenv) || groupMarkerPresent(liveEtc) {
 		return nil
 	}
 	return systemLegForPreparation(store, pub, getenv, dataDir, optDir)

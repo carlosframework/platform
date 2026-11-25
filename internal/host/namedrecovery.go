@@ -26,6 +26,9 @@ type namedUnitRecovery struct {
 	ratchet  *release.DigestRatchet
 	writes   hostwrite.Config
 	readLive func(string) (string, error)
+	// gate is managedRootGate on a root pass: a joining managed box
+	// recovers nothing. nil is ungated.
+	gate func() error
 }
 
 func productionNamedUnitRecovery(store release.Store, pub ed25519.PublicKey, optDir string, writes hostwrite.Config) namedUnitRecovery {

@@ -101,6 +101,21 @@ func TestPlan14LaunchVerifierCallerOrder(t *testing.T) {
 			a := &systemApplier{participation: l, optDir: t.TempDir(), dataDir: t.TempDir()}
 			if name == "guard-close" || name == "guard-rollback" {
 				armLocalFloor(t, a.dataDir, "v0.30.0")
+				// The registry exists and is migrated before the caller
+				// runs, as on a box. Otherwise freezeHolds' open creates
+				// and migrates it inside the 2 s window below: about 80 ms
+				// of SQLite work alone, all of it through modernc libc's
+				// one process-wide malloc mutex, which this shard's
+				// parallel tests' own registry opens contend for. A busy
+				// CI shard stretched that past 2 s and read it as a
+				// deadlock. The window is for lock order, not migration.
+				reg, err := registry.Open(filepath.Join(a.dataDir, "registry.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := reg.Close(); err != nil {
+					t.Fatal(err)
+				}
 				a.openRegistry = func() (*registry.Registry, error) { return registry.Open(filepath.Join(a.dataDir, "registry.db")) }
 			}
 			run := func(ctx context.Context) error {

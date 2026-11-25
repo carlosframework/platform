@@ -61,9 +61,19 @@ func (a *systemApplier) maintenance() *groupMaintenance {
 	return a.groupMaintenance
 }
 
+// liveEtc is the box's own /etc as the agent's legs name it; a test seam.
+var liveEtc = "/etc"
+
 // Lstat first preserves fixed-box behavior in staging trees. Any present or
 // unreadable marker requires the strict reader; a flag cannot turn it off.
+//
+// In an agent that decided it runs on a managed box, the live /etc's
+// marker is not group configuration it acts on (agentManaged): the entry
+// decision already refused workloads for it.
 func groupMarkerPresent(etc string) bool {
+	if agentManaged() && filepath.Clean(etc) == liveEtc {
+		return false
+	}
 	_, err := os.Lstat(filepath.Join(etc, "carlos", "group.json"))
 	return !errors.Is(err, os.ErrNotExist)
 }

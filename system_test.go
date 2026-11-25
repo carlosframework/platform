@@ -42,6 +42,7 @@ func TestSystemVerbAcceptsTheComponentForm(t *testing.T) {
 		// takes no arguments.
 		{[]string{"host-env", "write", "--deployment", "flagship", "--region", "ie"}, "host-env", "router", 5},
 		{[]string{"install-channel"}, "install-channel", "router", 0},
+		{[]string{"managed-boot", "--input", "/var/lib/carlos-managed-boot/boot-input.json"}, "managed-boot", "router", 2},
 		// lifetimes is a family: cutover and its flag stay in rest.
 		{[]string{"lifetimes", "cutover", "--no-wait"}, "lifetimes", "router", 2},
 		{[]string{}, "", "router", 0},

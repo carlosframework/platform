@@ -1511,6 +1511,18 @@ var claimFixtures = map[string]claimFixture{
 		status: http.StatusConflict,
 		msg:    errManagedHostClaim.Error(),
 	}},
+	"route POST /api/fleet/enrol/seed": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedAPI(http.MethodPost, "/api/fleet/enrol/seed", `{"token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`),
+		status: http.StatusConflict,
+		msg:    errManagedHostClaim.Error(),
+	}},
+	"route POST /api/fleet/managed/secrets-key": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedAPI(http.MethodPost, "/api/fleet/managed/secrets-key", `{"fleet":"shop","label":"box-1","op":"0123456789abcdef0123456789abcdef","pubkey":"x"}`),
+		status: http.StatusConflict,
+		msg:    errManagedHostClaim.Error(),
+	}},
 	"route POST /api/ses/events": {door: &claimDoor{
 		apps: claimRefs("bab/titogo"),
 		setup: func(t *testing.T, cx *claimCase) {

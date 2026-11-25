@@ -167,6 +167,15 @@ func uncertain(ctx context.Context, what string) error {
 	return fmt.Errorf("awsmanaged: %s: %w", what, errAmbiguous)
 }
 
+// notSent marks a failure that provably precedes the RunInstances dispatch:
+// this call launched nothing, whatever the failed read would have said.
+func notSent(ctx context.Context, what string) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("awsmanaged: %s: %w: %w", what, compute.ErrLaunchNotSent, err)
+	}
+	return fmt.Errorf("awsmanaged: %s: %w", what, compute.ErrLaunchNotSent)
+}
+
 func rejected(reason string) error {
 	return fmt.Errorf("awsmanaged: %w: %s", compute.ErrLaunchRejected, reason)
 }
@@ -281,7 +290,8 @@ func (c *Compute) validateLaunch(s compute.LaunchSpec) (ec2API, error) {
 
 // rootDevice describes the exact image and returns its root device name. It
 // refuses anything but an available arm64 EBS image with one root mapping no
-// larger than the requested disk.
+// larger than the requested disk. It runs before RunInstances is sent, so a
+// failed or unreadable answer is compute.ErrLaunchNotSent, never ambiguity.
 func rootDevice(ctx context.Context, api ec2API, s compute.LaunchSpec) (string, error) {
 	out, err := api.DescribeImages(ctx, &ec2.DescribeImagesInput{ImageIds: []string{s.Image}}, inRegion(s.Region))
 	if err != nil {
@@ -289,10 +299,10 @@ func rootDevice(ctx context.Context, api ec2API, s compute.LaunchSpec) (string, 
 		case "InvalidAMIID.NotFound", "InvalidAMIID.Malformed", "InvalidAMIID.Unavailable":
 			return "", rejected("image is not available")
 		}
-		return "", uncertain(ctx, "describe image")
+		return "", notSent(ctx, "describe image")
 	}
 	if out == nil || aws.ToString(out.NextToken) != "" || len(out.Images) != 1 || aws.ToString(out.Images[0].ImageId) != s.Image {
-		return "", uncertain(ctx, "describe image answer")
+		return "", notSent(ctx, "describe image answer")
 	}
 	img := out.Images[0]
 	if img.Architecture != types.ArchitectureValuesArm64 || img.State != types.ImageStateAvailable || img.RootDeviceType != types.DeviceTypeEbs {

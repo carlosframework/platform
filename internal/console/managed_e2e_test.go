@@ -24,6 +24,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/compute"
 	"github.com/carlosframework/platform/internal/fleetstore"
+	"github.com/carlosframework/platform/internal/managedboot"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/status"
@@ -34,11 +35,13 @@ func managedE2E(t *testing.T, n int, disconnect ...bool) (*Server, *compute.Fake
 	s := managedAPIFixture(t)
 	s.cfg.TunnelHost = "tunnel.example.com"
 	setManagedHistory(t, s, provision.HostsState{Mode: provision.HostsModeIncomplete})
-	pub, priv, err := ed25519.GenerateKey(nil)
-	if err != nil {
-		t.Fatal(err)
+	if s.cfg.Key == nil {
+		pub, priv, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.cfg.Key, s.cfg.ReleasePub = priv, pub
 	}
-	s.cfg.Key, s.cfg.ReleasePub = priv, pub
 	readyStable(t, s, "v0.34.0")
 	s.managed.snapshot.Config.Ceiling = 200
 	s.managedExtra = readyExtras{managedCheck{State: "pass"}, managedCheck{State: "pass"}}
@@ -48,7 +51,7 @@ func managedE2E(t *testing.T, n int, disconnect ...bool) (*Server, *compute.Fake
 		t.Fatal(preview.Code, preview.Body)
 	}
 	var plan fleetShowPlan
-	if err = json.Unmarshal(preview.Body.Bytes(), &plan); err != nil {
+	if err := json.Unmarshal(preview.Body.Bytes(), &plan); err != nil {
 		t.Fatal(err)
 	}
 	var out fleetShowReply
@@ -118,14 +121,14 @@ func e2eReady(t *testing.T, s *Server, now time.Time) {
 // This models the deferred box contract only. Console readiness and persistence
 // are real; production bootstrap and workload enforcement are not exercised.
 type joiningFakeBox struct {
-	marker       string
-	fleet, label string
+	marker           string
+	fleet, label, op string
+	pub              ed25519.PublicKey
 }
 
 func (b joiningFakeBox) reconcile(raw []byte) []string {
 	if _, err := os.Stat(b.marker); err == nil {
-		var ready managedReadyObject
-		if json.Unmarshal(raw, &ready) != nil || ready.Fleet != b.fleet || ready.Label != b.label || ready.ReadyAt.IsZero() || ready.Op == "" {
+		if _, err := managedboot.VerifyReady(b.pub, raw, managedboot.Identity{Fleet: b.fleet, Label: b.label, Op: b.op}); err != nil {
 			return nil
 		}
 		if os.Remove(b.marker) != nil {
@@ -144,9 +147,9 @@ func TestManagedFleetFakeEndToEnd(t *testing.T) {
 		if err := os.WriteFile(marker, []byte("joining"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		locals[b.Label] = joiningFakeBox{marker, b.Fleet, b.Label}
+		locals[b.Label] = joiningFakeBox{marker, b.Fleet, b.Label, b.OpID, s.cfg.ReleasePub}
 		for _, raw := range []string{"", `{`, `{"fleet":"wrong","label":"box-1","op":"op","ready_at":"2026-11-01T00:00:00Z"}`, `{"fleet":"production","label":"wrong","op":"op","ready_at":"2026-11-01T00:00:00Z"}`} {
-			rebooted := joiningFakeBox{marker, b.Fleet, b.Label}
+			rebooted := joiningFakeBox{marker, b.Fleet, b.Label, b.OpID, s.cfg.ReleasePub}
 			if len(rebooted.reconcile([]byte(raw))) != 0 {
 				t.Fatal("joining box started work")
 			}
@@ -470,15 +473,60 @@ var managedAppStorePolicies = []string{
 	`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:ListBucket"],"Resource":"arn:aws:s3:::carlos-store-shop-0123"},{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:DeleteObject","s3:GetObjectTagging","s3:AbortMultipartUpload","s3:ListMultipartUploadParts"],"Resource":"arn:aws:s3:::carlos-store-shop-0123/*"},{"Effect":"Deny","Action":["s3:PutObjectTagging","s3:DeleteObjectTagging","s3:PutObjectVersionTagging","s3:DeleteObjectVersionTagging"],"Resource":"arn:aws:s3:::carlos-store-shop-0123/*"},{"Effect":"Deny","Action":["s3:PutObject"],"Resource":"arn:aws:s3:::carlos-store-shop-0123/*","Condition":{"ForAnyValue:StringEquals":{"s3:RequestObjectTagKeys":["carlos-scan","carlos-scan-version","carlos-scan-at"]}}},{"Effect":"Deny","Action":["s3:DeleteObjectVersion","s3:PutObjectRetention","s3:PutObjectLegalHold","s3:BypassGovernanceRetention"],"Resource":"arn:aws:s3:::carlos-store-shop-0123/*"},{"Effect":"Deny","Action":["s3:PutBucketVersioning","s3:PutLifecycleConfiguration","s3:PutBucketPolicy","s3:DeleteBucketPolicy","s3:PutBucketObjectLockConfiguration","s3:PutReplicationConfiguration","s3:DeleteBucket"],"Resource":"arn:aws:s3:::carlos-store-shop-0123"},{"Effect":"Deny","Action":["s3:PutObject"],"Resource":"arn:aws:s3:::carlos-store-shop-0123/*"}]}`,
 }
 
-// TestManaged2B1Disabled: 2b-1 ships off. Production wires no provider,
-// off or missing providers refuse new work, reserved work stays recoverable
-// with injected fakes, a host-claim console refuses everything managed, and
-// BYO fleets and app stores behave the same either way.
+// TestManaged2B1Disabled: 2b-1 ships off. Production wires providers in
+// exactly one place, the console's opt-in (2b-2 Task 6), off or missing
+// providers refuse new work, reserved work stays recoverable with injected
+// fakes, a host-claim console refuses everything managed, and BYO fleets and
+// app stores behave the same either way.
 func TestManaged2B1Disabled(t *testing.T) {
 	t.Run("no production providers", func(t *testing.T) {
 		files := 0
+		// The one wiring site: cmd/console/main.go assigns both providers
+		// from managedProvidersFromEnv, which is nil unless opted in.
+		wiring, err := filepath.Abs("../../cmd/console/main.go")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wired := 0
 		managedProductionSources(t, func(path string, src []byte) {
 			files++
+			if abs, _ := filepath.Abs(path); abs == wiring {
+				f, err := parser.ParseFile(token.NewFileSet(), path, src, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if bytes.Contains(src, []byte("NewFake")) {
+					t.Errorf("%s names a fake provider", path)
+				}
+				ast.Inspect(f, func(n ast.Node) bool {
+					if kv, ok := n.(*ast.KeyValueExpr); ok {
+						if id, ok := kv.Key.(*ast.Ident); ok && (id.Name == "ManagedCompute" || id.Name == "ManagedStorage") {
+							t.Errorf("%s sets a managed provider in a literal", path)
+						}
+						return true
+					}
+					a, ok := n.(*ast.AssignStmt)
+					if !ok {
+						return true
+					}
+					for _, lhs := range a.Lhs {
+						sel, ok := lhs.(*ast.SelectorExpr)
+						if !ok || (sel.Sel.Name != "ManagedCompute" && sel.Sel.Name != "ManagedStorage") {
+							continue
+						}
+						wired++
+						var fun ast.Expr
+						if call, ok := a.Rhs[0].(*ast.CallExpr); ok && len(a.Rhs) == 1 {
+							fun = call.Fun
+						}
+						if id, ok := fun.(*ast.Ident); !ok || id.Name != "managedProvidersFromEnv" {
+							t.Errorf("%s assigns a managed provider other than from managedProvidersFromEnv", path)
+						}
+					}
+					return true
+				})
+				return
+			}
 			if bytes.Contains(src, []byte("internal/awsmanaged")) {
 				f, err := parser.ParseFile(token.NewFileSet(), path, src, parser.ImportsOnly)
 				if err != nil {
@@ -525,6 +573,9 @@ func TestManaged2B1Disabled(t *testing.T) {
 		})
 		if files < 1000 {
 			t.Fatalf("scanned only %d files", files)
+		}
+		if wired != 2 {
+			t.Fatalf("the console's opt-in wires %d providers, want 2", wired)
 		}
 		var zero managedConfig
 		if zero.Enabled || (Config{}).ManagedCompute != nil || (Config{}).ManagedStorage != nil {
@@ -838,8 +889,7 @@ func TestManaged2B1SecretSurfaces(t *testing.T) {
 		raw, _ := json.Marshal(b)
 		surfaces["box "+b.Label] = raw
 		obj, _, err := s.cfg.Releases.Get(ctx, managedReadyKey(b))
-		var ready managedReadyObject
-		if err != nil || json.Unmarshal(obj, &ready) != nil || ready.Fleet != b.Fleet || ready.Label != b.Label || ready.ReadyAt.IsZero() {
+		if err != nil || !s.managedReadyMatches(obj, b) {
 			t.Fatalf("ready object for %s: %q %v", b.Label, obj, err)
 		}
 		surfaces["ready "+b.Label] = obj

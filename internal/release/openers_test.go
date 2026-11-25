@@ -54,6 +54,7 @@ var otherBucketOpeners = map[string]openerEntry{
 	"internal/hostfence/writer.go:OpenRootFenceStore":                 {"fence writer: the fence bucket, written under its own scoped role", 1},
 	"internal/lease/execution_store.go:ExecutionStore":                {"execution/build state: the hibernate and claim data bucket, keyed by host prefix", 1},
 	"internal/lease/endpoint.go:NewFilesStore":                        {"per-instance files store: the data/hibernate bucket, a host's published files under its hibernate prefix (files/0/), not the deployment bucket", 1},
+	"internal/lease/endpoint.go:NewStaticFilesStore":                  {"a managed box's own fleet bucket for the readiness probe's challenge object (_carlos/probes/), signed with the delivered key pair; not the deployment bucket", 1},
 	"internal/status/dryrun.go:DryRun":                                {"status dry run: a throwaway scratch directory, not a deployment", 1},
 	"internal/mailer/ses.go:AWSClients":                               {"the box-local mailer's read-only deployment store over its own key: GetObject on sender, domain and instance records only, never a write, so no change-index bump is needed", 1},
 	"internal/grouprollaws/objects.go:read":                           {"carlos system group's read-only operator store (edges files, locks, router pointers in the deployment and data buckets) over each bucket's own region endpoint, never a configured one; its Put and Delete refuse, so no change-index bump is needed", 1},

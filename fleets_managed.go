@@ -41,6 +41,8 @@ func runFleetsShow(args []string) {
 
 // COPY: the credential state lines await controller copy review.
 const msgFleetNeedsOperator = "Credentials: needs-operator. an access key delivered to an earlier box, other than the key boxes use now, is still live. an operator must delete that key in IAM before boxes can be added"
+const msgFleetKeyInactive = "Credentials: needs-operator. the access key this fleet's boxes use is deactivated in IAM. an operator must make it active again before boxes can be added"                            // COPY
+const msgFleetKeyMissing = "Credentials: needs-operator. the access key this fleet's boxes use no longer exists in IAM. boxes cannot be added until the fleet is given a new key, which the console cannot do yet" // COPY
 
 func printFleetShow(w io.Writer, out apiFleetShowReply) {
 	fmt.Fprintln(w, out.Name)
@@ -48,6 +50,10 @@ func printFleetShow(w io.Writer, out apiFleetShowReply) {
 	switch {
 	case out.CredentialState == "needs-operator" && out.CredentialReason == "delivered_key_other_than_keep_still_live":
 		fmt.Fprintln(w, msgFleetNeedsOperator)
+	case out.CredentialState == "needs-operator" && out.CredentialReason == "fleet_access_key_missing":
+		fmt.Fprintln(w, msgFleetKeyMissing)
+	case out.CredentialState == "needs-operator" && out.CredentialReason == "fleet_access_key_inactive":
+		fmt.Fprintln(w, msgFleetKeyInactive)
 	case out.CredentialState != "":
 		fmt.Fprintf(w, "Credentials: %s %s\n", out.CredentialState, out.CredentialReason) // COPY
 	}
@@ -78,6 +84,9 @@ func printFleetShow(w io.Writer, out apiFleetShowReply) {
 		for _, key := range keys {
 			check := b.Checks[key]
 			fmt.Fprintf(w, "  %s %s: %s %s\n", b.Label, key, check.State, check.Reason)
+		}
+		if b.Boot != "" {
+			fmt.Fprintf(w, "  %s boot: %s\n", b.Label, b.Boot) // COPY
 		}
 	}
 }

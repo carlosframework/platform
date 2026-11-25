@@ -564,7 +564,13 @@ var groupNameProducerInventory = map[string]string{
 	// kind to KindReplica, so an aborted file seed's row is retired as a
 	// --from seed's; a seed-kind dispatch only, no name derived, minted or
 	// published, no name-class consequence.
-	"../provision/reconcile.go:Reconcile": "510fc591695fed9b12aaf5d3da28411c29ad1f748851279acd9f88a5234384e5",
+	// Managed fleets 2b-2 Task 3: Reconcile and ReconcileSidecars return
+	// before any list, mint or removal while ReconcileConfig.Joining is true;
+	// no name class is added or changed (a joining box produces none).
+	// The code-health split moved that guard, withdrawPools, the demo claim
+	// holds and the Now default, in order, to ReconcileConfig.passStart; no
+	// name is derived, minted or published there, same class.
+	"../provision/reconcile.go:Reconcile": "cd6604d03d44415b05b2b65b08945f6428c7b3085d584eb32f2038880c1c738f",
 	// Resident replicas use nested local paths; exact-route names and owners do not change.
 	"../provision/reconcile.go:RouteFor":                  "f42827f4faca3572837e627a694c72928048e245573c50a75c357a44be28bb8d",
 	"../provision/reconcile.go:mintHeld":                  "9fe4ad876c727af36cc06bd0105baf344748c61e6f21ced48e5288a323851344",
@@ -573,7 +579,7 @@ var groupNameProducerInventory = map[string]string{
 	// B6 retains the synthetic sidecar name and Kind. HA affects lifetime and
 	// nested DB paths only; TestSidecarNeverAdvertisedOrDialled exercises the
 	// real stamped record/reconcile/publication path as well as the legacy row.
-	"../provision/sidecar_reconcile.go:ReconcileSidecars":       "d656cff0e545d332ddb8282e464896f949f05cadaa29533c1ae58e556c998f21",
+	"../provision/sidecar_reconcile.go:ReconcileSidecars":       "b01db9dbfa566953f93e29247e648e850d63c357b04be5f584ba31911d8c6fb1",
 	"../provision/sidecar_reconcile.go:sidecarRouteFor":         "c8cc26bdb7a0aff550219b1c095fd0289392620465b659cd29e5ef4e7895028a",
 	"claimretire_transport.go:ClaimRootHTTP.retire":             "a60c74d0e0461e0a432f9a338aa25799cc0cd9d163c7b6eb803cfb33d55d7c2a",
 	"claimunit_binding.go:claimUnitShape.route":                 "f38fd6e10aba680354ee908c255fd34e731fe2d1a22fffd41ac449e8b763dd2c",

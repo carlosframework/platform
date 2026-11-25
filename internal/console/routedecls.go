@@ -438,6 +438,12 @@ var routeDecls = []routeDecl{
 	// all run before any field of the message is trusted.
 	{Pattern: "POST /api/ses/events", Handler: (*Server).handleSESEvents},
 	{Pattern: "POST /api/fleet/enrol", Handler: (*Server).handleManagedEnrol},
+	// The seed door (managedseed.go): the same public, token-bound shape as
+	// enrolment, read-only, and it never consumes the token.
+	{Pattern: "POST /api/fleet/enrol/seed", Handler: (*Server).handleManagedSeed},
+	// The managed key door (managedfleetkey.go): a managed box's tunnel
+	// token registers its fleet's first secrets key, and nothing more.
+	{Pattern: "POST /api/fleet/managed/secrets-key", Handler: (*Server).handleManagedFleetKey},
 	// The box door of interactive sessions (apiinteractivebox.go, rootfs
 	// apps spec §5.10): no console principal either. The box that owns a
 	// session's instance proves itself with the session's own token from

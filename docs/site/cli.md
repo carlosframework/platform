@@ -3557,6 +3557,37 @@ provider-neutral core; real managed launches remain off until the approved
 provider drill. Disabling admission leaves existing reservations and cleanup
 intact.
 
+<!-- COPY: managed fleet provider settings await controller copy review. -->
+#### Managed fleet providers on the console
+
+Managed fleets are off by default. The console starts no cloud provider for
+them unless its environment sets `CARLOS_MANAGED_FLEETS_BACKEND=aws`. With
+that set, the console also needs all of these, and refuses to start if any is
+missing or invalid:
+
+- `CARLOS_MANAGED_FLEET_DEPLOYMENT`: the deployment name every managed box is tagged with
+- `CARLOS_MANAGED_FLEET_ACCOUNT_ID`: the 12-digit AWS account managed boxes run in
+- `CARLOS_MANAGED_FLEET_REGIONS`: the regions boxes may run in, comma-separated
+- `CARLOS_MANAGED_FLEET_IAM_REGION`: the region the console calls IAM through
+- `CARLOS_MANAGED_FLEET_BUCKET_PREFIX`, `CARLOS_MANAGED_FLEET_USER_PATH` and
+  `CARLOS_MANAGED_FLEET_BOUNDARY`: the infrastructure module's
+  `managed_fleet_bucket_prefix`, `managed_fleet_user_path` and
+  `managed_fleet_user_boundary_arn` outputs
+- `CARLOS_TUNNEL_HOST` and `CARLOS_RELEASE_KEY`: boxes connect to the fleet hub,
+  and the console signs each box's ready record with the release key
+
+The providers only make launches possible. `enabled` in the settings above
+still decides whether the console accepts managed fleet requests.
+
+Every access key the console delivers to a box stays recorded. Deleting an
+earlier box's key in IAM removes that box's bucket access. Do not delete or
+deactivate the key the fleet's boxes use now. The console does not watch IAM,
+so it keeps giving that key to new boxes, and they fail their storage check.
+The console finds out only when it next has to issue a key. Then
+`carlos fleets show` reports the fleet as `needs-operator` and no boxes can be
+added. A deactivated key can be made active again; giving the fleet a new key
+is not available yet.
+
 #### The platform's own binary
 
 `update` promotes a public release (or, with `--file`, a binary you built) to

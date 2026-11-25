@@ -22,6 +22,9 @@ type apiFleetShowBox struct {
 	Version   string                     `json:"version"`
 	LastError string                     `json:"last_error"`
 	Checks    map[string]apiManagedCheck `json:"checks"`
+	// Boot is the console's sentence for how far a box that missed its
+	// readiness deadline got. Absent otherwise.
+	Boot string `json:"boot,omitempty"`
 }
 
 type apiFleetShowPlan struct {

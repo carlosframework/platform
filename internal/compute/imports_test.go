@@ -11,7 +11,7 @@ import (
 )
 
 func TestManagedCoreImports(t *testing.T) {
-	for _, dir := range []string{".", "../fleetstore", "../console"} {
+	for _, dir := range []string{".", "../fleetstore", "../console", "../managedboot", "../managedboot/boottest"} {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			t.Fatal(err)

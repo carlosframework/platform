@@ -51,6 +51,10 @@ type managedEnrolReply struct {
 	TunnelToken string                 `json:"tunnel_token"`
 	Credentials fleetstore.Credentials `json:"credentials"`
 	Joining     bool                   `json:"joining"`
+	// The box's frozen fleet storage and operation, for its cross-checks.
+	Bucket       string `json:"bucket"`
+	BucketRegion string `json:"bucket_region"`
+	Operation    string `json:"op"`
 }
 
 func (s *Server) handleManagedEnrol(w http.ResponseWriter, r *http.Request) {
@@ -192,5 +196,5 @@ func (s *Server) enrolManagedBox(ctx context.Context, in managedEnrolRequest, no
 		return fail()
 	}
 	s.wakeManagedFleets()
-	return managedEnrolReply{Fleet: b.Fleet, Label: b.Label, TunnelURL: "https://" + s.cfg.TunnelHost, TunnelToken: token, Credentials: credentials, Joining: true}, nil
+	return managedEnrolReply{Fleet: b.Fleet, Label: b.Label, TunnelURL: "https://" + s.cfg.TunnelHost, TunnelToken: token, Credentials: credentials, Joining: true, Bucket: b.Storage.Bucket, BucketRegion: b.Storage.Region, Operation: b.OpID}, nil
 }

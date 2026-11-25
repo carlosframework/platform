@@ -1886,3 +1886,42 @@ func TestSyncUnitsOutcomeNilIsSafe(t *testing.T) {
 		t.Fatal("the refused route must get no env file")
 	}
 }
+
+// TestSyncUnitsGatedRestartRetriesAfterAdmission is the real config-sync
+// composition under a managed box's root gate (internal/host
+// managedGatedUnitOps refuses Restart while root has not admitted the box):
+// while joining the named unit's restart is refused, nothing runs and the
+// pending marker stays; once admitted the next pass restarts it and clears.
+func TestSyncUnitsGatedRestartRetriesAfterAdmission(t *testing.T) {
+	ctx, s, reg, envDir, priv := unitKit(t)
+	f := newFakeUnits(t)
+	f.loaded("relay.service", envDir, "relay.example.com")
+	stampDeclared(t, f, reg, "relay.example.com", "relay.service", nil)
+	joining := true
+	ops := f.ops()
+	restart := ops.Restart
+	ops.Restart = func(unit string) error {
+		if joining {
+			return errors.New("managed box is joining its fleet: root has not admitted it")
+		}
+		return restart(unit)
+	}
+	pass := func() {
+		captureStdout(t, func() {
+			_ = SyncUnits(ctx, reg, s, priv, envDir, noHostRestart(t), nil, ops)
+		})
+	}
+	pass()
+	if len(f.restarted) != 0 || !hasPending(f.root, "relay.service") {
+		t.Fatalf("joining: restarted=%v pending=%v", f.restarted, hasPending(f.root, "relay.service"))
+	}
+	pass()
+	if len(f.restarted) != 0 || !hasPending(f.root, "relay.service") {
+		t.Fatal("joining: a second pass restarted or dropped the owed restart")
+	}
+	joining = false
+	pass()
+	if len(f.restarted) != 1 || f.restarted[0] != "relay.service" || hasPending(f.root, "relay.service") {
+		t.Fatalf("admitted: restarted=%v pending=%v", f.restarted, hasPending(f.root, "relay.service"))
+	}
+}

@@ -391,6 +391,8 @@ route POST /api/cli/system/rollback
 route POST /api/cli/system/seeds-floor
 route POST /api/cli/system/update
 route POST /api/fleet/enrol
+route POST /api/fleet/enrol/seed
+route POST /api/fleet/managed/secrets-key
 route POST /api/fleet/replicas/{account}/{app}/{host}/coordinator
 route POST /api/fleet/replicas/{account}/{app}/{host}/release
 route POST /api/fleet/replicas/{account}/{app}/{host}/deploy
