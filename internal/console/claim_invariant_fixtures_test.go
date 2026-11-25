@@ -906,6 +906,10 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/apps/{account}/{app}/releases":              claimRead("lists releases"),
 	"route GET /api/cli/apps/{account}/{app}/releases/{version}/authorize": claimRead(
 		"reads one build's manifest digests"),
+	"route GET /api/cli/apps/{account}/{app}/releases/{version}/manifest": claimRead(
+		"reads one release's stored manifest bytes"),
+	"route GET /api/cli/apps/{account}/{app}/releases/{version}/artifacts/{file}": claimRead(
+		"streams one artifact the release's manifest names"),
 	"route GET /api/cli/apps/{account}/{app}/retention":       claimRead("reads the retention policy"),
 	"route GET /api/cli/apps/{account}/{app}/routes":          claimRead("lists registry routes"),
 	"route GET /api/cli/apps/{account}/{app}/schedules":       claimRead("lists schedules and their box status"),

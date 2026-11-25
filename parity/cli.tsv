@@ -220,6 +220,7 @@ relay status	customer	-	-	-	-	-
 release-keygen	box-local	-	-	-	-	-
 releases	customer	-	-	-	-	-
 releases authorize	operator	-	-	-	-	-
+releases pull	customer	-	-	-	-	-
 releases retention	customer	-	-	-	-	-
 remove	box-local	-	-	-	-	-
 restart	customer	-	-	-	-	-

@@ -122,6 +122,8 @@ route GET /api/cli/apps/{account}/{app}/regions
 route GET /api/cli/apps/{account}/{app}/relay
 route GET /api/cli/apps/{account}/{app}/releases
 route GET /api/cli/apps/{account}/{app}/releases/{version}/authorize
+route GET /api/cli/apps/{account}/{app}/releases/{version}/manifest
+route GET /api/cli/apps/{account}/{app}/releases/{version}/artifacts/{file}
 route GET /api/cli/apps/{account}/{app}/retention
 route GET /api/cli/apps/{account}/{app}/routes
 route GET /api/cli/apps/{account}/{app}/schedules

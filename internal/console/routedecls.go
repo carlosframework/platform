@@ -595,6 +595,12 @@ var routeDecls = []routeDecl{
 	{Pattern: "GET /api/cli/apps/{account}/{app}/tags", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Publish, svcrole.Deploy), Handler: (*Server).handleAPITagsList},
 	{Pattern: "GET /api/cli/apps/{account}/{app}/tags/{version}", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Publish, svcrole.Deploy), Handler: (*Server).handleAPITagGet},
 	{Pattern: "GET /api/cli/apps/{account}/{app}/releases", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Publish, svcrole.Deploy), Handler: (*Server).handleAPIReleasesList},
+	// #1389 item 1 (.superpowers/sdd/2026-11-25-1389/DESIGN.md): one
+	// release's stored manifest and the artifacts it names, read by
+	// `carlos releases pull` to copy a release to another console. Release
+	// metadata and bytes, reached by whoever reaches the list above.
+	{Pattern: "GET /api/cli/apps/{account}/{app}/releases/{version}/manifest", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Publish, svcrole.Deploy), Handler: (*Server).handleAPIReleaseManifest},
+	{Pattern: "GET /api/cli/apps/{account}/{app}/releases/{version}/artifacts/{file}", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Publish, svcrole.Deploy), Handler: (*Server).handleAPIReleaseArtifact},
 	// The pipeline API (apipipeline.go, release pipelines v2). GET is
 	// release metadata like channels/releases above — Publish reaches it.
 	// PUT rewrites the policy governing every promotion into every channel

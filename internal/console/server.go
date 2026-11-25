@@ -1463,7 +1463,11 @@ type Server struct {
 	// counter alone does nothing to close. Always initialized (never nil):
 	// unlike cliNotified below this is load-bearing in production, not a
 	// test hook.
-	shipSem chan struct{}
+	//
+	// releaseReads bounds how many release artifact downloads
+	// (apirelease_read.go, #1389) stream AT ONCE, for shipSem's reason.
+	// Always initialized, cap releaseReadsMax.
+	shipSem, releaseReads chan struct{}
 	// shipStarted, when non-nil, is signalled after a ship request
 	// acquires shipSem, before it does any (possibly slow, possibly
 	// blocking) reading of the request body. Tests only, same reasoning as
@@ -2041,7 +2045,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		// human running `carlos ship` by hand, tight enough that a fleet of
 		// slow-loris uploads against a stolen or shared token can't pile up
 		// goroutines and buffers without bound.
-		shipSem:            make(chan struct{}, 2),
+		shipSem: make(chan struct{}, 2), releaseReads: make(chan struct{}, releaseReadsMax),
 		delegationZone:     normalizeDelegationZone(cfg.DelegationZone),
 		steeringHost:       normalizeSteeringHost(cfg.SteeringHost),
 		lookupCNAME:        net.DefaultResolver.LookupCNAME,

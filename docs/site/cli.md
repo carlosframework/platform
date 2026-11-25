@@ -303,6 +303,21 @@ Servers keep a copy only when your app answers with status 200, a `Cache-Control
 
 --env KEY=VALUE gives every process in the check a variable, such as a placeholder secret or a store setting. The check never reads the app's real config or secrets. It sets CARLOS_SOCKET, CARLOS_DB, CARLOS_HOST and CARLOS_REGION itself, so --env cannot set those.
 
+`--from-release <dir>` ships a release that
+[carlos releases pull](/docs/cli#carlos-releases-pull) wrote into a
+directory, so another console stores the exact bytes the first one tested.
+It ships under the release’s own version, with its label, notes and other
+settings, so it takes only `--app`, `--account`, `--account-id`,
+`--console`, `--destination`, `--message`, `--no-prompt` and
+`--program-change`, and no file arguments. Every file named by the
+manifest is checked against it first, and a mismatch stops the ship before
+anything is uploaded. The console then refuses any bytes that differ from
+the release's digests, and ship checks the digests it answers with.
+
+```sh
+carlos ship --from-release ./release --app shop
+```
+
 ### carlos promote
 
 Points a channel at a version you have already shipped.
@@ -602,6 +617,46 @@ file defines. Saved answers go into the destination you are using.
 removes destinations, so you don't need to edit the file yourself.
 `--target` is unrelated: it names the platform (GOOS-GOARCH) a binary was
 built for.
+
+#### Staging tests X, production promotes X
+
+To run in production the exact build that staging tested, copy the release
+from one console to the other instead of building it twice. Use two CI jobs,
+each with its own deploy credential (`CARLOS_SERVICE_TOKEN`) for `shop`.
+
+Job 1 runs against the staging console. It ships a named version, promotes
+it so staging serves it, waits until the app's `X-Carlos-Version` header
+shows that version, and runs your tests. Then it pulls the release into a directory and keeps that
+directory as a CI artifact:
+
+```sh
+export CARLOS_CONSOLE=https://staging.example.com
+carlos ship --app shop --version v12 ./bin/server
+carlos promote --app shop v12 edge
+# wait up to about 10 minutes for staging to serve v12, or fail the job
+for i in $(seq 30); do
+  curl -sI --max-time 10 https://shop.staging.example.com/ | tr -d '\r' | grep -qix 'x-carlos-version: v12' && break
+  [ "$i" = 30 ] && { echo "staging never served v12" >&2; exit 1; }
+  sleep 10
+done
+# run your tests against staging here
+carlos releases pull v12 --app shop --out release
+```
+
+Job 2 runs against the production console. It downloads the artifact, ships
+the same release and promotes it:
+
+```sh
+export CARLOS_CONSOLE=https://carlos.example.com
+carlos ship --from-release release --app shop
+carlos promote --app shop v12 edge
+```
+
+The files are byte-identical on both consoles, though the manifests differ:
+each console writes its own manifest and signs its own channel pointers.
+Production refuses any file whose digest differs from the release's, and
+stores nothing. A deploy credential can promote to `canary`,
+`edge` and `beta`, but not `stable`.
 
 ### carlos canary
 
@@ -1001,7 +1056,7 @@ to run".
 carlos releases --app hello
 ```
 
-There are two sub-verbs. `carlos releases retention --keep 20` sets an ambient
+There are three sub-verbs. `carlos releases retention --keep 20` sets an ambient
 prune policy, and `--dry-run` shows you what it would remove before you commit
 to it. The safety list always wins over the number: channel pointers,
 rollback history, tagged releases, anything inside the bake window, and each
@@ -1009,6 +1064,19 @@ box's own adopted versions are never pruned, so nothing promoted or recent
 disappears by policy. `--off` goes back to keeping everything.
 
 `carlos releases authorize <app> <version>` is for operators. It shows a build's manifest and file digests and, when you type yes, signs a promotion record for exactly those bytes. Every promotion writes one; this is for a build promoted before records existed, so an instance can be pinned to it or recovered onto it on a box that does not already have it.
+
+#### carlos releases pull
+
+Copies a shipped release out of a console into a directory: its
+`manifest.json`, exactly as the console stores it, and every file the
+manifest names. Each file is checked against the manifest’s size and sha256
+as it arrives, and a file that does not match is removed and the pull fails.
+The manifest is written last, so a directory that holds one holds the whole
+release. In CI the directory can be a build artifact handed to a later job.
+
+```sh
+carlos releases pull v12 --app shop --out ./release
+```
 
 ### carlos version
 

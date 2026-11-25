@@ -166,6 +166,8 @@ var linkedPolicies = map[string]linkedPolicy{
 	"GET /api/cli/apps/{account}/{app}/tags":                                  linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/tags/{version}":                        linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/releases":                              linkedRefuse,
+	"GET /api/cli/apps/{account}/{app}/releases/{version}/manifest":           linkedRefuse,
+	"GET /api/cli/apps/{account}/{app}/releases/{version}/artifacts/{file}":   linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/pipeline":                              linkedRefuse,
 	"PUT /api/cli/apps/{account}/{app}/pipeline":                              linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/pending":                               linkedRefuse,

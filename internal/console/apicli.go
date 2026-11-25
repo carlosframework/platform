@@ -2152,6 +2152,9 @@ type shipMeta struct {
 	// Assets is the release's asset folders (`carlos ship --assets`,
 	// edge asset cache spec). ADDITIVE: absent without the flag.
 	Assets *release.Assets `json:"assets,omitempty"`
+	// ExpectArtifacts is the digests a release copied from another console
+	// was copied with (apiship_expect.go). ADDITIVE: absent from a plain ship.
+	ExpectArtifacts map[string]shipExpect `json:"expect_artifacts,omitempty"`
 }
 
 // handleAPIShip answers `carlos ship`: a multipart upload of one release's
@@ -2436,22 +2439,7 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		}
 		upload.lower(apiShipMaxBytes)
 	}
-	// An app's kind and hibernation are fixed by its first ship, so a
-	// release of another kind, or a rootfs release with the other
-	// hibernation, is refused here, before any part is read. The check is
-	// advisory: release.Ship and release.ShipSpooled repeat it at
-	// publication, which is what decides a race between two first ships.
-	kctx, kcancel := context.WithTimeout(r.Context(), 20*time.Second)
-	stub := release.Manifest{App: app, Version: ver, Kind: meta.Kind, Hibernate: meta.Hibernate}
-	kerr := release.CheckShipKind(kctx, s.cfg.Releases, acct.Sqid, &stub)
-	kcancel()
-	if kerr != nil {
-		if msg, ok := shipKindConflict(kerr); ok {
-			refuseUnread(w, http.StatusConflict, msg)
-			return
-		}
-		log.Printf("console: api ship %s/%s %s: kind check: %v", acct.Sqid, app, ver, kerr)
-		refuseUnread(w, http.StatusServiceUnavailable, shipKindUnchecked)
+	if s.refuseShipPreflight(w, r, acct, app, ver, meta) {
 		return
 	}
 	if rootfs {
@@ -2524,8 +2512,7 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 			Size:   int64(len(b)),
 		}
 	}
-	if len(files) == 0 {
-		jsonError(w, http.StatusBadRequest, "no artifact parts in the upload")
+	if refuseShipUpload(w, files, meta.ExpectArtifacts, artifacts) {
 		return
 	}
 

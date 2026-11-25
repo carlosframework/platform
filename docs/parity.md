@@ -13,9 +13,9 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | both | 48 |
 | partial | 9 |
 | gap | 68 |
-| cli-only | 19 |
+| cli-only | 20 |
 | console-only | 18 |
-| Total | 162 |
+| Total | 163 |
 
 ## account
 
@@ -214,6 +214,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | canary-rm | gap | `canary rm` |  | [wp-instances](#wp-instances) | Deletes the canary's instance and leaves its channel. The console has no instance delete (instances-delete); its Retire is a different operation (canary-retire). |
 | canary-retire | console-only |  | `POST /a/{sqid}/apps/{app}/canary/retire` |  | Retires the canary's channel and refuses while any host follows it. No CLI verb retires a channel: canary rm deletes the instance and leaves the channel. |
 | channels | both | `channels` | `GET /a/{sqid}/apps/{app}/releases` |  |  |
+| releases-pull | cli-only | `releases pull` |  |  | Copies a shipped release out of a console and checks each named file against the manifest's recorded size and digest. |
 | channels-resign | gap | `channels resign` |  | [wp-settings](#wp-settings) |  |
 | pipeline | both | `pipeline show`<br>`pipeline init`<br>`pipeline set`<br>`pipeline add`<br>`pipeline remove` | `GET /a/{sqid}/apps/{app}/pipeline`<br>`POST /a/{sqid}/apps/{app}/pipeline`<br>`GET /a/{sqid}/apps/{app}/settings/{section}` |  |  |
 | releases | both | `releases` | `GET /a/{sqid}/apps/{app}/releases`<br>`GET /a/{sqid}/apps/{app}/deployments` |  |  |

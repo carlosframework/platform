@@ -322,8 +322,8 @@ func channelsCommand() *clireg.Node {
 	}
 }
 
-// releasesCommand is `carlos releases`, moved from main's switch. Two
-// sub-verbs, `retention` and `authorize`: the `carlos version target`
+// releasesCommand is `carlos releases`, moved from main's switch. Three
+// sub-verbs, `retention`, `authorize` and `pull`: the `carlos version target`
 // judgment call: flags-only verbs stay flat until a word genuinely names a
 // different action, and a policy write or a signature is not a listing.
 // Anything else lists. The sub-verbs skip the update hint, as channels'.
@@ -335,6 +335,7 @@ func releasesCommand() *clireg.Node {
 		Children: []*clireg.Node{
 			noHint(raw("retention", cust, runReleasesRetention)),
 			noHint(raw("authorize", clireg.Operator, runReleasesAuthorize)),
+			noHint(rawErr("pull", cust, runReleasesPull)),
 		},
 		DefaultLeaf: &clireg.Node{Audience: cust, Run: clireg.RawArgs(runReleases)},
 		DefaultOn:   clireg.OnAbsent | clireg.OnFlag | clireg.OnWord,

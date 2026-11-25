@@ -36,6 +36,9 @@ var deployDoors = []string{
 	// Member backups §1 (#898): a pipeline reads where its app's copies
 	// stand. Metadata only (TestAPIInstanceBackupsRoles).
 	"GET /api/cli/apps/{account}/{app}/instances/{host}/backups",
+	// #1389: a pipeline copies a release it may ship.
+	"GET /api/cli/apps/{account}/{app}/releases/{version}/manifest",
+	"GET /api/cli/apps/{account}/{app}/releases/{version}/artifacts/{file}",
 }
 
 func TestDeployReachesExactlyItsDoors(t *testing.T) {

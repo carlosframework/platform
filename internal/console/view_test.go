@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -50,6 +51,28 @@ type deletableStore struct {
 	// store, whether it then succeeds or not: a refusal test's proof that
 	// a refused request wrote and listed nothing. Set with setOpWitness.
 	opWitness atomic.Pointer[func(op, key string)]
+	// streams, when set, makes Open stream from the DirStore underneath,
+	// as S3 does in production; unset, Open reads through Get exactly as a
+	// store with no Open would (a streaming-only read is refused). Opt-in
+	// so every other test keeps Get's etags and hooks: the release read
+	// doors (#1389) set it.
+	streams atomic.Bool
+}
+
+// getOnly hides every method of a store but release.Store's own, so
+// release.OpenObject falls back to Get through it.
+type getOnly struct{ release.Store }
+
+func (d *deletableStore) Open(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	if !d.streams.Load() {
+		return release.OpenObject(ctx, getOnly{d}, key)
+	}
+	if h := d.getHook.Load(); h != nil && *h != nil {
+		if err := (*h)(ctx, key); err != nil {
+			return nil, "", err
+		}
+	}
+	return release.OpenObject(ctx, d.Store, key)
 }
 
 func (d *deletableStore) setOpWitness(h func(op, key string)) {

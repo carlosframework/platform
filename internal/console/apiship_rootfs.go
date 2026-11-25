@@ -238,6 +238,10 @@ func (s *Server) shipRootfsParts(w http.ResponseWriter, r *http.Request, mr *mul
 		jsonError(w, http.StatusBadRequest, "malformed multipart body")
 		return
 	}
+	if err := checkShipExpected(meta.ExpectArtifacts, map[string]release.Artifact{release.RootfsArtifactKey: {SHA256: sum, Size: meta.RootfsSize}}); err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	m := release.Manifest{
 		Schema:  1,

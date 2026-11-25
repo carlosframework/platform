@@ -489,6 +489,7 @@ var linkWalkFill = map[string]string{
 	"customer":    "bcd",
 	"decision":    "approve",
 	"domain":      "example.com",
+	"file":        "linux-arm64",
 	"file...":     "app.css",
 	"hash":        "deadbeef",
 	"jobID":       "deadbeefdeadbeef",

@@ -2506,10 +2506,21 @@ func runShip(args []string) {
 	check := fs.Bool("check", false, "run the rootfs image here with Docker or Podman, the way a box would, and ship nothing")
 	var envVars shipCheckEnvFlag
 	fs.Var(&envVars, "env", shipEnvFlagHelp)
+	fromRelease := fs.String("from-release", "", "a directory written by carlos releases pull. ships its files and settings unchanged")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	// --env is refused before anything else happens, on every ship.
 	checkEnv, err := shipEnvRefusal(fs, *check, envVars)
+	// A pulled release (ship_from_release.go) is its own body, taken before
+	// anything below can refuse a ship with no file arguments.
+	if err == nil && *fromRelease != "" {
+		if err = runShipFromRelease(fs, fromReleaseOpts{
+			dir: *fromRelease, app: *app, console: *consoleFlag, acctRaw: acctRaw, acctIDRaw: acctIDRaw,
+			programChange: *programChange, messageFlags: messageFlags,
+		}); err == nil {
+			return
+		}
+	}
 	if err != nil {
 		log.Fatal(err)
 	}

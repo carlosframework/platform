@@ -38,6 +38,7 @@ canary-list	releases	both	canary ls	GET /a/{sqid}/apps/{app}/releases
 canary-rm	releases	gap	canary rm		wp-instances		Deletes the canary's instance and leaves its channel. The console has no instance delete (instances-delete); its Retire is a different operation (canary-retire).
 canary-retire	releases	console-only		POST /a/{sqid}/apps/{app}/canary/retire			Retires the canary's channel and refuses while any host follows it. No CLI verb retires a channel: canary rm deletes the instance and leaves the channel.
 channels	releases	both	channels	GET /a/{sqid}/apps/{app}/releases			
+releases-pull	releases	cli-only	releases pull				Copies a shipped release out of a console and checks each named file against the manifest's recorded size and digest.
 channels-resign	releases	gap	channels resign		wp-settings		
 pipeline	releases	both	pipeline show ; pipeline init ; pipeline set ; pipeline add ; pipeline remove	GET /a/{sqid}/apps/{app}/pipeline ; POST /a/{sqid}/apps/{app}/pipeline ; GET /a/{sqid}/apps/{app}/settings/{section}			
 releases	releases	both	releases	GET /a/{sqid}/apps/{app}/releases ; GET /a/{sqid}/apps/{app}/deployments			
