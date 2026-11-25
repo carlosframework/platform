@@ -16,8 +16,20 @@ var MountPoints = []string{"data", "run/carlos", "opt/carlos", "tmp", "dev", "pr
 // onto each: root's resolver copy onto etc/resolv.conf.
 var MountFiles = []string{"etc/resolv.conf"}
 
+// DefaultHosts is the /etc/hosts an image gets when it brings none (#1349).
+// Docker and Kubernetes write /etc/hosts into a container when it starts,
+// so an image's layers almost never carry one, and libraries that read it
+// (Ruby's Resolv, which Excon uses) fail without it. Only localhost: the
+// instance's hostname is the box's and is not known when the image is
+// built.
+const DefaultHosts = "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n"
+
+// hostsFile is where DefaultHosts goes.
+const hostsFile = "etc/hosts"
+
 // AddMountPoints adds what MountPoints and MountFiles name that the tree
-// does not have, and the parents they need. A new directory is 0:0 mode 0755
+// does not have, and the parents they need, and DefaultHosts at etc/hosts
+// unless the image has its own non-empty hosts file. A new directory is 0:0 mode 0755
 // ("tmp" is 01777), a new file 0:0 0644 and empty, all with the time of the
 // tree's newest entry, so that adding them does not make a rebuild of the
 // same source differ.
@@ -28,7 +40,9 @@ var MountFiles = []string{"etc/resolv.conf"}
 // Lookup, not Resolve: a symlink at "tmp" would send the mount somewhere
 // else.) A mount file that is not a regular file, such as the symlink most
 // images make of resolv.conf, becomes the empty file, since the box binds
-// over it.
+// over it. An etc/hosts that is missing, empty (the placeholder a container
+// export leaves), a directory, or a symlink that leads nowhere useful
+// becomes DefaultHosts, 0:0 0644 (addDefaultHosts).
 func AddMountPoints(t *Tree) error {
 	when := t.Newest()
 	for _, p := range MountPoints {
@@ -51,7 +65,36 @@ func AddMountPoints(t *Tree) error {
 			return err
 		}
 	}
-	return nil
+	return addDefaultHosts(t, when)
+}
+
+// addDefaultHosts writes DefaultHosts at etc/hosts unless the tree has a
+// non-empty regular file there. A symlink there that resolves inside the
+// tree to a non-empty regular file is replaced by that file (a hard link
+// to its bytes, with its mode, owner and time), since its target may sit
+// under a directory a box mounts over.
+func addDefaultHosts(t *Tree, when time.Time) error {
+	if err := t.mountDir(parentOf(hostsFile), when); err != nil {
+		return err
+	}
+	e, ok := t.Lookup(hostsFile)
+	if ok && e.Type == TypeFile && e.Size > 0 {
+		return nil
+	}
+	if ok && e.Type == TypeSymlink {
+		if p, found := t.Resolve(hostsFile); found {
+			if target, ok := t.Lookup(p); ok && target.Type == TypeFile && target.Size > 0 {
+				c := *target
+				c.Path = hostsFile
+				return t.add(&c)
+			}
+		}
+	}
+	src, err := t.writeBlob(strings.NewReader(DefaultHosts), int64(len(DefaultHosts)))
+	if err != nil {
+		return err
+	}
+	return t.add(&Entry{Path: hostsFile, Type: TypeFile, Mode: 0o644, ModTime: when, Size: int64(len(DefaultHosts)), src: src})
 }
 
 // mountDir makes sure p and each of its parents is a directory of the tree.

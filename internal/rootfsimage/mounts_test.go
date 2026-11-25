@@ -164,3 +164,142 @@ func TestAddMountPointsOnAnEmptyTreeUsesTheRootsTime(t *testing.T) {
 		t.Errorf("data mtime = %v, want the root's %v", e.ModTime, tr.Root.ModTime)
 	}
 }
+
+// #1349: an image has no /etc/hosts of its own (Docker and Kubernetes write
+// one at start), so ship adds one naming localhost.
+const wantHosts = "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n"
+
+func TestAddMountPointsAddsADefaultHostsFile(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		es   []tEntry
+	}{
+		{"no etc at all", []tEntry{{name: "app/run", typ: tar.TypeReg, mode: 0o755, body: "x", mtime: 1_700_000_500}}},
+		{"no hosts", []tEntry{{name: "etc/", typ: tar.TypeDir, mode: 0o755, mtime: 1_700_000_500}}},
+		{"an empty hosts", []tEntry{{name: "etc/hosts", typ: tar.TypeReg, mode: 0o600, mtime: 1_700_000_500}}},
+		{"a dangling hosts symlink", []tEntry{
+			{name: "etc/", typ: tar.TypeDir, mode: 0o755, mtime: 1_700_000_500},
+			{name: "etc/hosts", typ: tar.TypeSymlink, link: "../run/hosts"},
+		}},
+		{"a looping hosts symlink", []tEntry{
+			{name: "etc/", typ: tar.TypeDir, mode: 0o755, mtime: 1_700_000_500},
+			{name: "etc/hosts", typ: tar.TypeSymlink, link: "hosts.b"},
+			{name: "etc/hosts.b", typ: tar.TypeSymlink, link: "hosts"},
+		}},
+		{"a hosts symlink to an empty file", []tEntry{
+			{name: "etc/hosts.real", typ: tar.TypeReg, mode: 0o644, mtime: 1_700_000_500},
+			{name: "etc/hosts", typ: tar.TypeSymlink, link: "hosts.real"},
+		}},
+		{"a hosts symlink to a directory", []tEntry{
+			{name: "etc/hosts.d/", typ: tar.TypeDir, mode: 0o755, mtime: 1_700_000_500},
+			{name: "etc/hosts", typ: tar.TypeSymlink, link: "hosts.d"},
+		}},
+		{"a hosts directory", []tEntry{
+			{name: "etc/hosts/", typ: tar.TypeDir, mode: 0o755, mtime: 1_700_000_500},
+			{name: "etc/hosts/x", typ: tar.TypeReg, mode: 0o644, body: "x"},
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tr := NewTree(t.TempDir())
+			apply(t, tr, layerTar(t, c.es...))
+			newest := tr.Newest()
+			if err := AddMountPoints(tr); err != nil {
+				t.Fatal(err)
+			}
+			h := mustLookup(t, tr, "etc/hosts")
+			if h.Type != TypeFile || h.Mode != 0o644 || h.UID != 0 || h.GID != 0 || h.LinkTarget != "" || h.Size != int64(len(wantHosts)) || !h.ModTime.Equal(newest) {
+				t.Errorf("etc/hosts = %+v, want a 0:0 0644 regular file of %d bytes dated %v", h, len(wantHosts), newest)
+			}
+			if got := readAll(t, tr, h); got != wantHosts {
+				t.Errorf("etc/hosts holds %q, want %q", got, wantHosts)
+			}
+			if _, ok := tr.Lookup("etc/hosts/x"); ok {
+				t.Error("the directory's contents stayed")
+			}
+			// A second call changes nothing.
+			n := len(tr.Entries())
+			if err := AddMountPoints(tr); err != nil {
+				t.Fatal(err)
+			}
+			if len(tr.Entries()) != n || readAll(t, tr, mustLookup(t, tr, "etc/hosts")) != wantHosts {
+				t.Error("a second call changed the tree")
+			}
+		})
+	}
+}
+
+func TestAddMountPointsKeepsTheImagesOwnHostsFile(t *testing.T) {
+	tr := NewTree(t.TempDir())
+	apply(t, tr, layerTar(t,
+		tEntry{name: "etc/", typ: tar.TypeDir, mode: 0o755},
+		tEntry{name: "etc/hosts", typ: tar.TypeReg, mode: 0o600, uid: 5, body: "127.0.0.1 localhost\n10.0.0.9 db\n"},
+	))
+	if err := AddMountPoints(tr); err != nil {
+		t.Fatal(err)
+	}
+	h := mustLookup(t, tr, "etc/hosts")
+	if got := readAll(t, tr, h); got != "127.0.0.1 localhost\n10.0.0.9 db\n" {
+		t.Errorf("etc/hosts = %q, want the image's bytes", got)
+	}
+	if h.Mode != 0o600 || h.UID != 5 {
+		t.Errorf("etc/hosts = %+v, want the image's mode and owner", h)
+	}
+}
+
+// Astra R1 P2: a hosts symlink that leads, inside the image, to a non-empty
+// regular file keeps that file's bytes, materialised at etc/hosts (so a
+// target under a directory a box mounts over is not lost).
+func TestAddMountPointsKeepsAHostsSymlinksTarget(t *testing.T) {
+	const own = "127.0.0.1 localhost\n10.0.0.9 db\n"
+	for _, c := range []struct {
+		name string
+		es   []tEntry
+	}{
+		{"relative", []tEntry{
+			{name: "etc/hosts.real", typ: tar.TypeReg, mode: 0o640, uid: 5, gid: 6, body: own, mtime: 1_600_000_000},
+			{name: "etc/hosts", typ: tar.TypeSymlink, link: "hosts.real"},
+		}},
+		{"absolute and chained", []tEntry{
+			{name: "nix/store/abc-hosts", typ: tar.TypeReg, mode: 0o640, uid: 5, gid: 6, body: own, mtime: 1_600_000_000},
+			{name: "etc/static/hosts", typ: tar.TypeSymlink, link: "/nix/store/abc-hosts"},
+			{name: "etc/hosts", typ: tar.TypeSymlink, link: "/etc/static/hosts"},
+		}},
+		{"into a directory boxes mount over", []tEntry{
+			{name: "run/hosts", typ: tar.TypeReg, mode: 0o640, uid: 5, gid: 6, body: own, mtime: 1_600_000_000},
+			{name: "etc/hosts", typ: tar.TypeSymlink, link: "../run/hosts"},
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tr := NewTree(t.TempDir())
+			apply(t, tr, layerTar(t, c.es...))
+			if err := AddMountPoints(tr); err != nil {
+				t.Fatal(err)
+			}
+			h := mustLookup(t, tr, "etc/hosts")
+			if h.Type != TypeFile || h.LinkTarget != "" || h.Size != int64(len(own)) || h.Mode != 0o640 || h.UID != 5 || h.GID != 6 {
+				t.Errorf("etc/hosts = %+v, want a copy of the link's target", h)
+			}
+			if got := readAll(t, tr, h); got != own {
+				t.Errorf("etc/hosts holds %q, want the target's bytes", got)
+			}
+			n := len(tr.Entries())
+			if err := AddMountPoints(tr); err != nil {
+				t.Fatal(err)
+			}
+			if len(tr.Entries()) != n || readAll(t, tr, mustLookup(t, tr, "etc/hosts")) != own {
+				t.Error("a second call changed the tree")
+			}
+		})
+	}
+}
+
+func TestAddMountPointsRefusesASymlinkAtEtcForTheHostsFile(t *testing.T) {
+	// etc is a parent of a mount file already; the hosts file never follows
+	// a link out of it.
+	tr := NewTree(t.TempDir())
+	apply(t, tr, layerTar(t, tEntry{name: "etc", typ: tar.TypeSymlink, link: "usr/etc"}))
+	var me MountPointError
+	if err := AddMountPoints(tr); !errors.As(err, &me) || me != (MountPointError{"etc", "symlink"}) {
+		t.Errorf("err = %v, want the etc symlink refused", err)
+	}
+}

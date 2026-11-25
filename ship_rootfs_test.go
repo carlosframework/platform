@@ -256,10 +256,14 @@ func TestShipRootfsDirectFromADirectory(t *testing.T) {
 	}
 	want := append([]string{"rails/bin/rails", "rails/config/application.rb", "usr/bin/ruby"}, rootfsimage.MountPoints...)
 	want = append(want, rootfsimage.MountFiles...)
+	want = append(want, "etc/hosts")
 	for _, p := range want {
 		if _, err := fs.Stat(sb, p); err != nil {
 			t.Errorf("image lacks %s: %v", p, err)
 		}
+	}
+	if hosts, err := fs.ReadFile(sb, "etc/hosts"); err != nil || string(hosts) != rootfsimage.DefaultHosts {
+		t.Errorf("etc/hosts in the image: %v, %q", err, hosts)
 	}
 	body, err := fs.ReadFile(sb, "rails/bin/rails")
 	if err != nil || !bytes.Equal(body, rootfsTestELF(elf.EM_AARCH64)) {

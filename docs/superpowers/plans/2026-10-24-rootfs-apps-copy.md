@@ -290,6 +290,7 @@ From the plan: Placeholders: `<app>` an app; `<fleet>` a fleet name; `<region>` 
 | RFS-4-C46 | docs/site/rootfs.md | CARLOS_DB is the instance's SQLite database, the one file the platform replicates. An app that keeps its data somewhere else can ignore it. | approved |
 | RFS-4-C47 | docs/site/rootfs.md (fact) | CARLOS_HOST, CARLOS_REGION, CARLOS_CONTROL_SOCKET and CARLOS_PURGE mean what they mean for a binary instance, as [What an instance is started with](/docs/cli#what-an-instance-is-started-with) says. | approved |
 | RFS-4-C147 | docs/site/rootfs.md (fact, rootfs-default-home) | HOME is /tmp unless the image or the app sets it. | approved |
+| RFS-4-C155 | docs/site/rootfs.md (fact, rootfs-etc-hosts-1349) | /etc/hosts contains 127.0.0.1 localhost and ::1 localhost ip6-localhost ip6-loopback unless the image has a non-empty regular file there, or a link to one. carlos ship adds it when needed because Docker and Kubernetes write /etc/hosts when a container starts, and the read-only image prevents the app from creating it. | approved |
 | RFS-4-C48 | docs/site/rootfs.md | Health | approved |
 | RFS-4-C49 | docs/site/rootfs.md | web must answer GET / on CARLOS_SOCKET with a status below 500 within 120 seconds of starting. Until it does, the instance does not serve and its workers do not start. | approved |
 | RFS-4-C50 | docs/site/rootfs.md | What it can write | approved |
@@ -605,6 +606,10 @@ brought carlos run and terminal sessions to rootfs instances, so the line
 was wrong. RFS-4-C148 to C154 replace it with a Commands and consoles
 section on the Rootfs page and a pointer in the Rails guide; Paul approved
 all seven unchanged in his copy review on 2026-11-06.
+RFS-4-C155 (2026-11-22, #1349: carlos ship adds /etc/hosts) was approved
+by a Luna copy pass under Paul's delegation; its revision was applied,
+then ", or a link to one" added when Astra R1 kept a symlinked hosts
+file's target.
 
 Recounted from the rows on 2026-10-30 (Plan 6 amendment, Astra R1 P2-7);
 the earlier counts had not followed Plans 1 and 4's later rows.
@@ -612,7 +617,7 @@ the earlier counts had not followed Plans 1 and 4's later rows.
 - Plan 1: 99 live, 0 struck, 99 rows
 - Plan 2: 12 live, 0 struck, 12 rows
 - Plan 3: 32 live, 3 struck, 35 rows
-- Plan 4: 150 live, 3 struck, 153 rows (RFS-4-C100 struck and RFS-4-C148 to C154 added on 2026-11-06)
+- Plan 4: 151 live, 3 struck, 154 rows (RFS-4-C100 struck and RFS-4-C148 to C154 added on 2026-11-06; RFS-4-C155 added on 2026-11-22)
 - Plan 5: 44 live, 0 struck, 44 rows
 - Plan 6: 75 live, 0 struck, 75 rows (RFS-6-C47 revised and RFS-6-C65 added and approved on 2026-10-30; RFS-6-C66 to C75 added and approved on 2026-10-31)
-- Total: 412 live, 6 struck, 418 rows
+- Total: 413 live, 6 struck, 419 rows
