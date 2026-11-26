@@ -398,20 +398,58 @@ func imageBudget(path string) time.Duration {
 // failure until firstSyncTimeout: a replica listing that fails once must
 // not fail a wake whose WAL the pin holds anyway. An unproven start does
 // not wait.
+//
+// The Sync runs under a context of its own that ends only if the start
+// fails (#1443). litestream opens its read lock, the long-running read
+// transaction that stops anyone else restarting the WAL over frames it has
+// not read yet, with BeginTx on this first Sync's context (litestream
+// 0.5.14 db.go:1132), and database/sql rolls a transaction back when its
+// context ends. Under the caller's context the lock died as firstSync
+// returned, litestream went on believing it held it, and until its next own
+// checkpoint an app's autocheckpoint could restart the WAL and the replica
+// silently lost every frame written since litestream's last read.
 func firstSync(ctx context.Context, db *litestream.DB, continuous bool) error {
 	sctx, cancel := context.WithTimeout(ctx, firstSyncTimeout)
 	defer cancel()
+	// Never cancelled once the start succeeds: litestream rolls the read
+	// transaction back itself when the store closes.
+	life, abandon := context.WithCancel(context.WithoutCancel(ctx))
+	syncOnce := func() error {
+		done := make(chan error, 1)
+		go func() { done <- db.Sync(life) }()
+		select {
+		case err := <-done:
+			return err
+		case <-sctx.Done():
+			// End the Sync's replica reads too, and wait for it, so the
+			// caller's store close does not race a Sync still running.
+			abandon()
+			<-done
+			return sctx.Err()
+		}
+	}
 	wait := firstSyncRetryBase
 	for {
-		err := db.Sync(sctx)
+		err := syncOnce()
+		if life.Err() != nil {
+			// Abandoned (the start's time ran out): terminal, whatever
+			// the Sync returned, so no start succeeds holding a read lock
+			// whose context has already ended.
+			return errors.Join(err, sctx.Err())
+		}
 		if err == nil && db.PageSize() == 0 {
 			err = errors.New("the database did not initialize")
 		}
-		if err == nil || !continuous {
+		if err == nil {
+			return nil
+		}
+		if !continuous {
+			abandon()
 			return err
 		}
 		select {
 		case <-sctx.Done():
+			abandon()
 			return errors.Join(err, sctx.Err())
 		case <-time.After(wait):
 		}

@@ -1,0 +1,3 @@
+# Census overlay replica-read-lock-1443, written by census-propose (#369). census-ruling-replica-read-lock-1443, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-replica-read-lock-1443.md.
+# 0 body, 0 sites, 1 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	internal/lease	3eeeba58731955eb9b4b8543dba33bb431849ed707f65fb6b4e91c1af723ebc0
