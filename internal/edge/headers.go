@@ -75,6 +75,17 @@ var headerChecks = map[string]func(value string) error{
 	"X-Dns-Prefetch-Control":  checkOnOff,
 }
 
+// pagePolicyHeaders are the headerChecks names that are a page's own policy
+// rather than a caching or cross-origin rule. A site's _redirects error page
+// takes these and no others (serveFile): its HTML needs the policy as much as
+// a 200's does, but an immutable 404 would pin a typo for a year.
+var pagePolicyHeaders = []string{
+	"Content-Security-Policy",
+	"X-Content-Type-Options",
+	"Referrer-Policy",
+	"X-Dns-Prefetch-Control",
+}
+
 // parseHeaders parses a _headers file. It returns the rules it could use and
 // an error naming every line it could not; callers decide which matters. Ship
 // refuses on any error, and the edge serves the usable rules. A path line that

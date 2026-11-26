@@ -1,6 +1,6 @@
 # Static sites: response headers by path (`_headers`)
 
-Status: draft rev 3, 2026-10-29 (rev 2: builder check, two minor points in 3.4 and 4.3; rev 3: Astra R1, findings marked **(R1-n)**; rev 4: Astra R2 READY AFTER FIXES, its three P2s marked **(R2-n)**. Review closed: no further rounds; 2026-11-21: four security headers added to 3.2 for Equipo's devbox previews, discussion 1323). Discussions #195 (item 2) and #450.
+Status: draft rev 3, 2026-10-29 (rev 2: builder check, two minor points in 3.4 and 4.3; rev 3: Astra R1, findings marked **(R1-n)**; rev 4: Astra R2 READY AFTER FIXES, its three P2s marked **(R2-n)**. Review closed: no further rounds; 2026-11-21: four security headers added to 3.2 for Equipo's devbox previews, discussion 1323; 2026-11-26: those four also go on a `_redirects` 404 page, 4.3). Discussions #195 (item 2) and #450.
 Branch `static-headers`. Review budget: at most three Astra rounds; the
 review stops at the first round with no P1 (AGENTS.md, "Stopping rules").
 
@@ -227,9 +227,17 @@ A 304 keeps the headers: net/http drops only `Content-Type`,
 `Content-Length` and `Content-Encoding` from it.
 
 So they do not go on redirects (a `_redirects` 3xx, the folder slash 301,
-the `/index.html` 301), on 404s (the tree's own and a `_redirects` 404 page),
-on the guard's refusals, on a 412 or 416, or on 400/403/500. A 404 under `/1.0.0/*` marked
-`immutable` would pin a typo in every browser for a year.
+the `/index.html` 301), on the edge's own 404, on the guard's refusals, on a
+412 or 416, or on 400/403/500. A 404 under `/1.0.0/*` marked `immutable`
+would pin a typo in every browser for a year.
+
+A `_redirects` 404 page is the one exception, and only for the four page
+policy headers of 3.2 (`Content-Security-Policy`, `X-Content-Type-Options`,
+`Referrer-Policy`, `X-DNS-Prefetch-Control`; `pagePolicyHeaders`). It is the
+site's own HTML, reached by any mistyped URL, so without them a page that
+must not be framed or load third-party content could be framed at
+`/anything-missing`. It still takes no `Cache-Control` or cross-origin
+header from the rules (2026-11-26).
 
 A matching `Cache-Control` rule **replaces** the default `no-cache` that
 `ServeHTTP` sets. Everything else about the answer is unchanged: the ETag,
@@ -316,7 +324,8 @@ Through the real `Edge.ServeHTTP` with a static route, not the handler alone
 - A proxied static-kind route (tunnel) is neither looked up nor stored in
   `e.cache`.
 - A 404 and a redirect under a matching pattern carry none of them, and keep
-  `no-cache`.
+  `no-cache`; a `_redirects` 404 page carries only the four page policy
+  headers.
 - Last-rule-wins on a repeated header.
 - A site with `max-age` is never stored in `e.cache`: a second request
   reaches the handler.

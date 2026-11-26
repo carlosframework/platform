@@ -796,10 +796,11 @@ func staticBurstDecide(w http.ResponseWriter, r *http.Request) bool {
 // status — a _redirects 404 page — is the file's bytes under that status,
 // with no validator: ServeContent knows only how to succeed.
 //
-// extra is the _headers rules' match for the request, nil for none. Only the
-// 200 path takes it, through a headerWriter that applies it if ServeContent
-// answers 200, 206 or 304 and leaves its 412s and 416s as they are: a 404 page
-// marked immutable would pin a typo in every browser for a year.
+// extra is the _headers rules' match for the request, nil for none. The 200
+// path takes it, through a headerWriter that applies it if ServeContent
+// answers 200, 206 or 304 and leaves its 412s and 416s as they are. Any other
+// status takes only its pagePolicyHeaders: a 404 page marked immutable would
+// pin a typo in every browser for a year.
 func (s *staticSite) serveFile(fp, p string, fi os.FileInfo, contentType string, status int, extra http.Header, w http.ResponseWriter, r *http.Request) {
 	f, err := os.Open(fp)
 	if err != nil {
@@ -831,6 +832,11 @@ func (s *staticSite) serveFile(fp, p string, fi os.FileInfo, contentType string,
 				log.Printf("edge: static %s/%s: rewind %s: %v", s.app, s.channel, p, err)
 				http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
 				return
+			}
+		}
+		for _, name := range pagePolicyHeaders {
+			if v, ok := extra[name]; ok {
+				w.Header()[name] = v
 			}
 		}
 		w.Header().Set("Content-Type", ctype)
