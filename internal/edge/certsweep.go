@@ -128,6 +128,15 @@ func (c *certWarm) sweep(ctx context.Context, now time.Time) {
 		if accountKeyName(name) {
 			continue
 		}
+		// Imported certificates (#1429), whatever their age or expiry: they
+		// can be replaced under the same key at any time, and this sweep's
+		// delete is not conditional on the revision it read, so a fresh
+		// replacement could go with its expired predecessor. The issuer's
+		// import reconcile removes long-expired imports, conditionally
+		// (certimport.go).
+		if importCacheName(name) {
+			continue
+		}
 		switch {
 		case isChallengeToken(name):
 			if now.Sub(e.Mod) < tokenLitterTTL {

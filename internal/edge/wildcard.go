@@ -1103,11 +1103,26 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 // everything else to inner (autocert's per-host path) — split out so the
 // fall-through contract is testable without a TLS listener.
 func wrapGetCertificate(w *wildcardManager, inner func(*tls.ClientHelloInfo) (*tls.Certificate, error)) func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	return wrapGetCertificateImports(w, inner, nil)
+}
+
+// wrapGetCertificateImports is wrapGetCertificate with one exception: an
+// exact name imported reports true for (an imported certificate the import
+// layer would serve, #1429) is passed down to inner, the import layer, even
+// when a wildcard covers it. There the wildcard is one of chooseCert's CARLOS
+// candidates, still preferred over the import for every client it suits, and
+// the import answers the clients it does not (an RSA-only client under an
+// ECDSA wildcard). Every other name is answered exactly as before. imported
+// nil passes nothing down.
+func wrapGetCertificateImports(w *wildcardManager, inner func(*tls.ClientHelloInfo) (*tls.Certificate, error), imported func(string) bool) func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	return func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 		// A tls-alpn-01 validation handshake must reach autocert's challenge
 		// cert, never the wildcard — the CA is probing the per-host order the
 		// inner path holds.
 		if len(hello.SupportedProtos) == 1 && hello.SupportedProtos[0] == acme.ALPNProto {
+			return inner(hello)
+		}
+		if imported != nil && imported(serverName(hello.ServerName)) {
 			return inner(hello)
 		}
 		if c := w.certFor(hello.ServerName); c != nil {

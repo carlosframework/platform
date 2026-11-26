@@ -830,7 +830,15 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 	//     keeps it out of the issuer's HTTP-01 warm set, and the issuer's
 	//     HostPolicy refuses to order for a name published only this way
 	//     (edge homeMap.AliasNotPointing), so it adds nothing to the
-	//     envelope above; the name is the operator's, not a tenant's;
+	//     envelope above; the name is the operator's, not a tenant's.
+	//     The same early publication, with the same false mark, holds for
+	//     an alias whose imported certificate (#1429) sits in this box's
+	//     cache (importBoundTo: a regular <alias>+import file whose key
+	//     matches, which names the alias, is in date, and whose binding
+	//     Account and App are the alias row's). An import is an
+	//     operator's act on a claim they belong to, and the issuer's
+	//     HostPolicy refuses to order for an imported name until a box
+	//     publishes it pointing, so it adds nothing to the envelope either;
 	//   - never platform-class: a customer's name derives no wildcard parent;
 	//   - marked alias: the reader lets a real route on another box beat it;
 	//   - no "*.parent" catch-all alias: a remote edge could dial it but has
@@ -877,7 +885,8 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 			continue
 		}
 		pointing := a.DNSStatus == "pointing"
-		preIssued := !pointing && dns01.Allows(a.Alias, a.Account) && domains.UsablePerHostCert(acmeDir, a.Alias, now)
+		preIssued := !pointing && ((dns01.Allows(a.Alias, a.Account) && domains.UsablePerHostCert(acmeDir, a.Alias, now)) ||
+			importBoundTo(acmeDir, a.Alias, a.Account, a.App, now))
 		if !pointing && !preIssued {
 			// Withheld, and said so ONCE per name per process: an alias
 			// whose DNS resolves to an address outside PLATFORM_EDGE_IPS

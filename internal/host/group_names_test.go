@@ -478,6 +478,11 @@ func (p *haIngressProjection) publishAliases(names map[string]Route) { p.aliases
 //     marked dns_pointing false. Same class (plain alias, the same exact
 //     name, owner and target as once pointing), published earlier; no new
 //     name or class is derived.
+//   - edgesFileWriteClaims (#1429) also publishes a plain alias before its
+//     DNS sweep stamps it pointing when the edge cache holds a usable
+//     imported certificate (<alias>+import) bound to the alias row's
+//     account and app, read once by domains.ReadImportedCert. Same class,
+//     marked dns_pointing false, published earlier; no new name or class.
 //   - Reload keeps route_paths rows whose host this box does not serve as a
 //     remote path map (buildRemotePaths) beside the hosts map, in one
 //     published snapshot. It is keyed by a claim's own exact host, skips
@@ -585,7 +590,7 @@ var groupNameProducerInventory = map[string]string{
 	"claimunit_binding.go:claimUnitShape.route":                 "f38fd6e10aba680354ee908c255fd34e731fe2d1a22fffd41ac449e8b763dd2c",
 	"claimunit_policy.go:claimUnitShapeCheck":                   "45f16830e5ed834995ca573a710f1e390a504b7eb78c3c0465ac70e7f306e50c",
 	"claimunit_policy.go:rootClaimRestartShape":                 "1d0370516c32482b1784f4bd4ab0deb042c31120d81f4dc8c417f52b24ef76ac",
-	"edgesfile.go:edgesFileWriteClaims":                         "173797552318b6d235471c32f9b2153d6d25f7d2e1c4f7909b3fffa372d24b99", // held floor capability: constant ha_handover=1 on every pass; linked deployments: link forward rows published as exact forward names; path routes across boxes (#186): route owner and path_front/path_target on exact route rows only; pre-issued plain aliases before pointing (#1293), same class, dns_pointing false; no name or class derivation
+	"edgesfile.go:edgesFileWriteClaims":                         "dcfd545ebeca8d8abe754dfc4b62a84d4bcf453291330a9092b0a16c53ed1491", // held floor capability: constant ha_handover=1 on every pass; linked deployments: link forward rows published as exact forward names; path routes across boxes (#186): route owner and path_front/path_target on exact route rows only; pre-issued plain aliases before pointing (#1293), same class, dns_pointing false; imported-certificate aliases before pointing (#1429), same class, dns_pointing false, bound to the alias row's account and app; no name or class derivation
 	"movesheldenv.go:composeHeldEnv":                            "17ad3714758d1c07a71375734c125496855a16ca800eb814bde58283d3a5318b",
 	"movesheldrelease_root.go:heldReleaseRoute":                 "10bf824edc963319a38a47b91877b865977b1dc4a27c6e7680c46704289a7df7",
 	"movesstage.go:heldReleasePublished":                        "edad51c04a01657b77a9fc469404db5fde51cff1f2c61e243d6a717fb6224e85",

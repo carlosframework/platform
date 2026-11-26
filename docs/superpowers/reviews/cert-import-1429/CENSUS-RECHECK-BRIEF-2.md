@@ -1,0 +1,7 @@
+# Census re-check 2: cert-import-1429 (within round 3's budget)
+
+Your re-check 1 (ASTRA-CENSUS-RECHECK-1.md) rejected only `openImportEntryPortable` and the `internal/domains` envelope, said R3 P2-2 and P2-5 were partly resolved, and raised one new P2 (the 500 message promised removal of an import that may legitimately stay). Read the delta `git diff a7952ca8c9216cb8f72576f2bee123c4b2f9dae8 HEAD -- . ':!docs/superpowers/reviews'`.
+
+Changes: the opener for systems without O_NOFOLLOW now refuses every entry and reads nothing (internal/domains/certimport_read_portable.go; openImportEntryPortable is gone, so the census retires it); the spec's simulation paragraph states the failed-withdraw and unconfirmed-but-valid cases; docs/site/cli.md bounds the 30 minutes to "while the platform's storage is working"; the 500 message now says the certificate was written but not confirmed, and to import again or remove it. The copy files and docs also carry Luna pass 2's wording.
+
+Give: verdicts for the `internal/domains` envelope and any unit the card now lists as changed or removed in docs/superpowers/notes/census-proposal-cert-import-1429.md (the others you approved stand unless this delta touches them); one line each for P2-2, P2-5 and your new P2 (resolved / partly / not); then one overall census verdict (APPROVED / REJECTED) and one line FIXES CONFIRMED or FIXES NOT CONFIRMED. A new finding only if this delta introduced it. Do not edit files; targeted tests only.

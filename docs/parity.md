@@ -420,6 +420,7 @@ Discussion #1289.
 | Row | Area | CLI | Console | Note |
 |---|---|---|---|---|
 | apps-show | apps | `apps show` |  | Operator only: the policy read needs a system operator (apiSystemRoller). Reads the instance policy (egress, size). |
+| domains-cert | domains | `domains cert import`<br>`domains cert remove` |  | Operator only: a platform operator imports a certificate and key they already hold for an attached hostname, so it is served before its DNS moves, and removes it. |
 | email-pause | email | `email pause`<br>`email resume` |  | Operator only: pause and resume need a console operator on the mail-operator allowlist (CARLOS_MAIL_OPERATORS). |
 | op-pages | operator |  | `GET /fleet`<br>`GET /fleet/activity`<br>`GET /fleet/index`<br>`GET /fleet/people`<br>`GET /fleet/people/{address}`<br>`GET /fleet/metrics` | Operator pages with no CLI read. |
 | op-alerts | operator |  | `GET /fleet/alerts`<br>`GET /fleet/alerts/history`<br>`/fleet/alerts/connectors`<br>`/fleet/alerts/connectors/{id}/test`<br>`/fleet/alerts/connectors/{id}/confirm-link`<br>`/fleet/alerts/connectors/{id}/delete`<br>`/fleet/alerts/rules/{rule}` | Fleet alert connectors and rules, operator pages only. |

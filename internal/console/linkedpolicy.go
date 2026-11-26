@@ -89,6 +89,8 @@ var linkedPolicies = map[string]linkedPolicy{
 	"GET /api/cli/apps/{account}/{app}/domains/{host}":            linkedRefuseDomains,
 	"GET /api/cli/apps/{account}/{app}/domains/{host}/placements": linkedRefuseDomains,
 	"PUT /api/cli/apps/{account}/{app}/domains/{host}/placements": linkedRefuseDomains,
+	"PUT /api/cli/apps/{account}/{app}/domains/{host}/cert":       linkedRefuseDomains,
+	"DELETE /api/cli/apps/{account}/{app}/domains/{host}/cert":    linkedRefuseDomains,
 	"POST /api/cli/apps/{account}/{app}/domains":                  linkedRefuseDomains,
 	"DELETE /api/cli/apps/{account}/{app}/domains/{host}":         linkedRefuseDomains,
 	"PUT /api/cli/apps/{account}/{app}/domains/{host}/paths":      linkedRefuseDomains,

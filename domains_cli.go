@@ -59,7 +59,7 @@ const domainsUsage = `usage: carlos domains <check|buy|transfer|attach|verify|de
                   it, and a request is never sent to another region. give
                   the whole set every time. --wildcard and --catchall take
                   effect only when the domain is created.
-
+` + domainsCertHelp + `
   --account    <a>       account (sqid or name; default "ops")
   --account-id <id>      account sqid, matched as a sqid ONLY
   --console    <origin>  console to act through (default: the only logged-in one)
@@ -110,11 +110,12 @@ func domainsCommand() *clireg.Node {
 			domainsContactsCommand(),
 			raw("paths", cust, runDomainsPaths),
 			raw("placements", cust, runDomainsPlacements),
+			domainsCertCommand(),
 		},
 		Fallback: func(args, consumed []string) {
 			domainsExit(errors.New(domainsUsage))
 		},
-		// The verbs that return their errors (point, contacts) end here.
+		// The verbs that return their errors (point, contacts, cert) end here.
 		OnError: func(path []string, err error) { domainsExit(err) },
 	}
 }

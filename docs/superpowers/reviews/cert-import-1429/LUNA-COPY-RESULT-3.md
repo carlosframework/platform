@@ -1,0 +1,4 @@
+| Key | New text or approved | Why |
+|---|---|---|
+| `certWithdrawFailed` | `the certificate was written, but the confirmation read failed. If the claim still matches, it is a valid import and stays; otherwise, the issuer's cleanup removes it. Import it again to confirm it, or remove it with carlos domains cert remove` | States the read failure, both possible outcomes, and the operator’s two actions. |
+| `docs/site/cli.md: carlos domains cert remove timing` | `Edges usually stop serving it within seconds and, while storage is working, within 30 minutes. A storage outage can delay this.` | Accurately includes the normal timing and the storage-outage exception. |

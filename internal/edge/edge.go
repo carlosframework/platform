@@ -5165,15 +5165,34 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	// this is what the cert warm below calls. Calling the WRAPPED chain would
 	// let the wildcard answer for a covered name and order nothing.
 	perHostCert := getCert
+	// Imported certificates (#1429, certimport.go): above the mirror, below
+	// the wildcard, and after perHostCert is captured, so the warm never
+	// sees an import and still orders CARLOS's own certificate. Served only
+	// to a hello no usable CARLOS certificate suits, for a deployment host.
+	// wm is read by the import layer only once handshakes start, after the
+	// wildcard manager below is built.
+	var wm *wildcardManager
+	var importedHere func(string) bool
+	if mirror != nil {
+		wildcardFor := func(name string) *tls.Certificate {
+			if wm == nil {
+				return nil
+			}
+			return wm.certFor(name)
+		}
+		getCert = mirror.wrapImported(getCert, e.deploymentHost, wildcardFor)
+		importedHere = func(name string) bool { return mirror.servesImport(name, e.deploymentHost) }
+	}
 	// Wildcard certs (wildcard.go, ACME DNS-01): covered names — one label
 	// under a per-account or configured parent — are served the wildcard;
 	// everything else (custom domains, canary hosts, parents not yet
 	// obtained) stays on autocert's per-host HTTP-01 above. nil = not
 	// configured = exactly the pre-wildcard edge.
-	var wm *wildcardManager
 	if w := newWildcardFromEnv(e, certCache); w != nil {
 		wm = w
-		getCert = wrapGetCertificate(w, getCert)
+		// An exact name with a usable import is passed down to the import
+		// layer, where the wildcard is one of its candidates (#1429).
+		getCert = wrapGetCertificateImports(w, getCert, importedHere)
 		e.OnReload(w.refresh)
 		attachWildcardToMirror(mirror, w)
 		// A remote box's edges file landing (or leaving) can add or drop a
@@ -5218,6 +5237,11 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 		if p := e.newPreIssuerFromEnv(certCache, mirror, wm); p != nil {
 			go p.run()
 			log.Printf("edge: certificates before DNS moves on for %v (DNS-01, %s pass, issuer only)", p.scope.Zones, preIssueInterval)
+		}
+		// Imported certificates (#1429, certimport.go): the issuer removes
+		// every import whose claim binding no longer holds.
+		if r := e.newImportReconciler(mirror); r != nil {
+			go r.run()
 		}
 	}
 	tlsCfg.GetCertificate = getCert

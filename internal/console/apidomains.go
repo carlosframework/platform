@@ -1653,7 +1653,7 @@ func (s *Server) handleAPIDomainGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
-	writeJSON(w, http.StatusOK, map[string]any{
+	answer := map[string]any{
 		"domain": s.domainItem(ctx, *c, aliasReadings(ctx, s.cfg.Releases, now),
 			warmRecord(ctx, s.cfg.Releases, c.Host), s.dnsTargets(ctx), now,
 			c.Wildcard && s.delegationZone != ""),
@@ -1675,7 +1675,13 @@ func (s *Server) handleAPIDomainGet(w http.ResponseWriter, r *http.Request) {
 		// state (Claim.Paths is omitempty), and a client should not have to
 		// tell a nil from a {} to loop over it.
 		"paths": pathsOrEmpty(c.Paths),
-	})
+	}
+	// An imported certificate (#1429), when one is bound to this claim:
+	// its issuer, SHA-256 and expiry, never its bytes. Absent otherwise.
+	if ic := s.importedCertSummary(ctx, *c); ic != nil {
+		answer["imported_cert"] = ic
+	}
+	writeJSON(w, http.StatusOK, answer)
 }
 
 // teamClaimSnapshotInScope judges, for a team request, the claim snapshot a

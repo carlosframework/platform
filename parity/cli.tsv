@@ -67,6 +67,8 @@ devbox share	customer	-	-	-	-	-
 devbox unshare	customer	-	-	-	-	-
 domains attach	customer	-	-	-	-	-
 domains buy	customer	-	-	-	-	-
+domains cert import	operator	-	-	-	-	-
+domains cert remove	operator	-	-	-	-	-
 domains check	customer	-	-	-	-	-
 domains contacts add	customer	-	-	-	-	-
 domains contacts edit	customer	-	-	-	-	-

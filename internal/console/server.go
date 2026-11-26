@@ -1760,6 +1760,9 @@ type Server struct {
 	seenMu         sync.Mutex
 	seen           map[string]time.Time
 	lastSeenWrites atomic.Int64
+	// certImportRoots, when set (tests only), is the imported-certificate
+	// door's root set in place of the public roots (apidomaincert.go).
+	certImportRoots *x509.CertPool
 }
 
 // edgeFoldTTL is how long one fold of the deployment's edges files stands

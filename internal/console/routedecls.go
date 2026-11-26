@@ -901,6 +901,13 @@ var routeDecls = []routeDecl{
 	// served in every region and its capabilities for the claim's life, and
 	// a team credential (no team set here) cannot reach it either.
 	{Pattern: "PUT /api/cli/apps/{account}/{app}/domains/{host}/placements", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainPlacementsPut},
+	// Imported certificates (#1429, apidomaincert.go): a platform
+	// operator's act on a hostname their account holds, before its DNS
+	// moves. A person only: no service role, and no team set. Not on a
+	// host-claim console, which cannot detach an alias either: an import
+	// is bound to a claim acquisition that console does not manage.
+	{Pattern: "PUT /api/cli/apps/{account}/{app}/domains/{host}/cert", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainCertImport},
+	{Pattern: "DELETE /api/cli/apps/{account}/{app}/domains/{host}/cert", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainCertRemove},
 	{Pattern: "POST /api/cli/apps/{account}/{app}/domains", Kind: kindCLIScoped, Allow: svcrole.Allow(svcrole.Publish, svcrole.Instance), Target: scopeDomainBody, Handler: (*Server).handleAPIDomainAttach},
 	// The account's domains (apidomainbuy.go, Plan 2a): a person who is any
 	// member, not gated on buying, since a domain registered elsewhere needs

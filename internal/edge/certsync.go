@@ -26,6 +26,13 @@ package edge
 // (writer map, Part 1); the mirror side polls this prefix on its own
 // cadence. Renewals run ~30 days before expiry, so a poll cadence measured
 // in seconds is never on a deadline.
+//
+// Writers of control/certs/ (the writer map's line for this prefix): the
+// issuer (issuance artifacts, through publishingCache, and the cert sweep's
+// deletes); any contending box (the backfill of settled cert entries, #318);
+// and, for <host>+import entries ONLY, the console's import door (#1429,
+// certimport.go). The issuer's import reconcile deletes +import entries whose
+// claim binding no longer holds; nothing else writes or republishes them.
 
 import (
 	"bytes"
@@ -109,6 +116,24 @@ var errNotIssuer = errors.New("acme: not available here")
 // reason as errNotIssuer: autocert writes it verbatim to an unauthenticated
 // :80 response.
 var errAliasNotPointing = errors.New("acme: not available here")
+
+// errImportNotPointing is issuerHostPolicy's refusal for a name served from
+// an imported certificate that no box publishes pointing yet (#1429).
+// Generic text for the same reason as errNotIssuer.
+var errImportNotPointing = errors.New("acme: not available here")
+
+// importNotPointing reports whether the mirror holds a usable import for host
+// and neither this box's own published file nor any other box's publishes it
+// pointing (OwnServedHosts and ServedHosts, the warm set's own sources, both
+// filtered on the DNS mark). Nothing to check without an import, so the cost
+// lands only on imported names.
+func (e *Edge) importNotPointing(host string, now time.Time) bool {
+	if !e.certs.Load().holdsUsableImport(host, now) {
+		return false
+	}
+	hm := e.homes.Load()
+	return !slices.Contains(hm.OwnServedHosts(), host) && !slices.Contains(hm.ServedHosts(), host)
+}
 
 // armCertIssuance wires cert DISTRIBUTION and the issuance GATE together,
 // because they are one decision and not two: a box may only be told "you are
@@ -221,6 +246,16 @@ func (e *Edge) issuerHostPolicyAt(now func() time.Time) autocert.HostPolicy {
 		// over DNS-01. A name this box serves itself is unaffected.
 		if !e.Allowed(host) && e.homes.Load().AliasNotPointing(host) {
 			return errAliasNotPointing
+		}
+		// A name the mirror holds a usable imported certificate for (#1429)
+		// is not ordered until some box, this one included, publishes it
+		// pointing: before that HTTP-01 cannot validate, and refusing here
+		// also keeps autocert from loading a cached entry and arming a
+		// renewal timer. Unlike the check above this holds when this box is
+		// the name's home (Allowed): an incompatible hello that falls past
+		// the import layer must not order either.
+		if e.importNotPointing(host, now()) {
+			return errImportNotPointing
 		}
 		if _, ok := e.issuerGate(); !ok {
 			return errNotIssuer
@@ -408,7 +443,8 @@ func putCAS(ctx context.Context, s release.Store, key string, body []byte) error
 // certMirror is the serving half of the pair at the top of this file, and the
 // reason the issuance gate above is safe to shut. It POLLS control/certs/
 // (its serving side never writes there; the one writer it carries is the
-// backfill below, bounded to cert entries this box owns — #318) and keeps
+// backfill below, bounded to cert entries this box owns — #318 — and never
+// an imported certificate, which is the console's to write) and keeps
 // the whole prefix in memory, so any edge can answer a
 // handshake for a name some OTHER edge issued, and can answer an HTTP-01
 // challenge for an order some OTHER edge is running.
@@ -471,10 +507,17 @@ type certSnapshot struct {
 	// certs is the parsed form of every cert-shaped entry, keyed by the same
 	// name. Parsing happens ONCE per poll per changed entry, never per
 	// handshake. A name whose body does not parse is absent, not nil.
+	// Imported certificates (<host>+import) are never here: nothing that
+	// reads certs may serve one (#1429).
 	certs map[string]*tls.Certificate
+	// imports is every <host>+import entry (#1429), keyed by cache name,
+	// parsed through domains.ParseImport with its binding and the ETag it was
+	// read at. Only wrapImported serves from it; an entry that does not parse
+	// is kept with a nil cert, for the issuer's reconcile to remove.
+	imports map[string]importEntry
 }
 
-var emptyCertSnapshot = &certSnapshot{entries: map[string][]byte{}, certs: map[string]*tls.Certificate{}}
+var emptyCertSnapshot = &certSnapshot{entries: map[string][]byte{}, certs: map[string]*tls.Certificate{}, imports: map[string]importEntry{}}
 
 type certMirror struct {
 	s release.Store
@@ -724,6 +767,7 @@ func (m *certMirror) refreshFull(ctx context.Context) error {
 	// closer to the same cliff. us-east-1 at ~75ms is about a third of the
 	// way there at today's count.
 	var items []certFetch
+	listed := make(map[string]bool, len(keys))
 	for _, key := range keys {
 		name, ok := strings.CutPrefix(key, certPrefix)
 		// publishableCertName is the same filter the publish side applies:
@@ -732,6 +776,7 @@ func (m *certMirror) refreshFull(ctx context.Context) error {
 		if !ok || !publishableCertName(name) {
 			continue
 		}
+		listed[name] = true
 		items = append(items, certFetch{key: key, name: name})
 	}
 	tried := len(items)
@@ -744,7 +789,7 @@ func (m *certMirror) refreshFull(ctx context.Context) error {
 	if failed > 0 {
 		m.logPartialPoll(failed, tried, lastErr)
 	}
-	m.publish(ctx, prev, next, etags)
+	m.publish(ctx, prev, next, etags, listed)
 	// A partial rebuild still counts as the full rebuild: the objects it
 	// could not read carry an unknown ETag, so the next poll's changed-only
 	// read fetches exactly those again. It reflects no generation, though,
@@ -825,11 +870,13 @@ func (m *certMirror) refreshChanged(ctx context.Context, gen uint64) error {
 	next := make(map[string][]byte, len(listed))
 	etags := make(map[string]string, len(listed))
 	var items []certFetch
+	names := make(map[string]bool, len(listed))
 	for _, le := range listed {
 		name, ok := strings.CutPrefix(le.Key, certPrefix)
 		if !ok || !publishableCertName(name) {
 			continue
 		}
+		names[name] = true
 		if was := m.etags[name]; was != "" && was == le.ETag {
 			if body, ok := prev.entries[name]; ok {
 				next[name], etags[name] = body, was
@@ -850,7 +897,7 @@ func (m *certMirror) refreshChanged(ctx context.Context, gen uint64) error {
 	if failed > 0 {
 		m.logPartialPoll(failed, tried, lastErr)
 	}
-	m.publish(ctx, prev, next, etags)
+	m.publish(ctx, prev, next, etags, names)
 	m.actedGen, m.actedOK = gen, failed == 0
 	return nil
 }
@@ -949,15 +996,23 @@ func applyCertFetches(items []certFetch, results []certFetchResult, prev *certSn
 }
 
 // publish swaps in the snapshot built from next, whole, and does what every
-// landed refresh does after it: the local cache copy-in, the health latch and
-// the wildcard wake. Under refreshMu.
-func (m *certMirror) publish(ctx context.Context, prev *certSnapshot, next map[string][]byte, etags map[string]string) {
+// landed refresh does after it: the local cache copy-in, the removal of disk
+// copies of imports the listing no longer returns (listed is every cache
+// name the listing returned, read or not), the health latch and the wildcard
+// wake. Under refreshMu.
+func (m *certMirror) publish(ctx context.Context, prev *certSnapshot, next map[string][]byte, etags map[string]string, listed map[string]bool) {
 	snap := buildCertSnapshot(prev, next)
+	for name, ie := range snap.imports {
+		// The revision the issuer's reconcile deletes on, if it must.
+		ie.etag = etags[name]
+		snap.imports[name] = ie
+	}
 	m.mu.Lock()
 	m.snap = snap
 	m.mu.Unlock()
 	m.etags = etags
 	m.localPending = m.syncLocal(ctx, snap)
+	m.pruneLocalImports(listed)
 	// The local cache the handshake reads now holds what the bucket does:
 	// the certificate condition is met for good (§6). A later failed
 	// refresh keeps serving this copy and leaves the latch set.
@@ -1032,8 +1087,20 @@ func (m *certMirror) logPartialPoll(failed, tried int, err error) {
 // parse forward — a handshake never pays for x509 parsing, and a quiet
 // deployment pays for it once.
 func buildCertSnapshot(prev *certSnapshot, entries map[string][]byte) *certSnapshot {
-	snap := &certSnapshot{entries: entries, certs: make(map[string]*tls.Certificate, len(entries))}
+	snap := &certSnapshot{entries: entries, certs: make(map[string]*tls.Certificate, len(entries)), imports: map[string]importEntry{}}
 	for name, body := range entries {
+		if importCacheName(name) {
+			// An imported certificate (#1429): parsed with its binding into
+			// its own map, never into certs, and never through the ordinary
+			// parse below (which would accept it without the binding).
+			// Unchanged bytes carry the previous result forward, as below.
+			if old, seen := prev.imports[name]; seen && bytes.Equal(prev.entries[name], body) {
+				snap.imports[name] = importEntry{binding: old.binding, cert: old.cert}
+				continue
+			}
+			snap.imports[name] = parseImportEntry(name, body)
+			continue
+		}
 		if !certShapedName(name) {
 			continue
 		}
@@ -1276,6 +1343,12 @@ func (m *certMirror) backfill(ctx context.Context) {
 		if strings.HasSuffix(name, httpTokenSuffix) || strings.HasSuffix(name, alpnTokenSuffix) {
 			continue
 		}
+		if importCacheName(name) {
+			// An imported certificate is the console's to write and the
+			// issuer's reconcile's to delete (#1429): republishing a disk
+			// copy would resurrect a removed import.
+			continue
+		}
 		remote, inBucket := snap.entries[name]
 		info, err := ent.Info()
 		if err != nil {
@@ -1475,7 +1548,14 @@ func (m *certMirror) syncLocal(ctx context.Context, snap *certSnapshot) (failedA
 		if prev, ok := m.synced[name]; ok && bytes.Equal(prev, body) {
 			continue
 		}
-		switch err := m.reconcileLocal(ctx, name, body, snap.certs[name]); {
+		reconcile := func() error { return m.reconcileLocal(ctx, name, body, snap.certs[name]) }
+		if importCacheName(name) {
+			// By identity, not by expiry (#1429): the disk copy is what the
+			// edges-file writer publishes early from, and a re-import with an
+			// earlier expiry must still replace it.
+			reconcile = func() error { return m.reconcileLocalImport(ctx, name, body) }
+		}
+		switch err := reconcile(); {
 		case err == nil:
 			m.synced[name] = body
 		case errors.Is(err, errUnparseableEntry):
