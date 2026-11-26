@@ -819,6 +819,6 @@ func (w claimDNSWriter) DeleteRecord(ctx context.Context, r dnsrec.Record) error
 func (p claimStoreProvisioner) EnsureWriter(context.Context, string, string, string) error {
 	return objstore.ErrWriteCredentialsUnsupported
 }
-func (p claimStoreProvisioner) MintSession(context.Context, string, string, time.Duration) (objstore.Session, error) {
+func (p claimStoreProvisioner) MintSession(context.Context, string, objstore.WriteScope, time.Duration) (objstore.Session, error) {
 	return objstore.Session{}, objstore.ErrWriteCredentialsUnsupported
 }

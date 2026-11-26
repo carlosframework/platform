@@ -49,7 +49,7 @@ func PublishHeld(ctx context.Context, s Store, optDir string, rt registry.Route,
 	if err != nil {
 		return err
 	}
-	return publishHeld(optDir, rt, version, proof, ptr, v, guard)
+	return publishHeld(ctx, s, optDir, rt, version, proof, ptr, v, guard)
 }
 
 // ServeHeldStageRequests is the root side of the held-stage relay, run by

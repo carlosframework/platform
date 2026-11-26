@@ -218,9 +218,9 @@ func ValidWriteTTL(d time.Duration) error {
 	return nil
 }
 
-// sessionStatement is one statement of the two policies this file writes.
-// Unlike policyStatement it can say NotAction and NotResource, which the
-// write scope's Denies need.
+// sessionStatement is one statement of a write credential's session
+// policy, as a backend renders it from a WriteScope. Unlike policyStatement
+// it can say NotAction and NotResource, which the scope's Denies need.
 type sessionStatement struct {
 	Effect      string                    `json:"Effect"`
 	Action      []string                  `json:"Action,omitempty"`
@@ -249,49 +249,60 @@ func marshalSessionDocument(st ...sessionStatement) string {
 // the other two let an uploader list and abandon its own parts.
 var writeActions = []string{"s3:PutObject", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"}
 
-// writeObjectDenies are the object actions a write credential is denied by
-// name, everywhere: every read, delete, tag, retention, legal hold, restore
-// and replication action on an object, as action families. MinIO refuses a
-// policy that names an action it does not know, and accepts a wildcard only
-// when it matches one it does, so each family here is one both engines
-// accept. Three AWS object actions fit no such family and stay denied only
-// by absence (nothing allows them): s3:PutObjectAcl (store buckets are made
-// with ACLs disabled, so S3 refuses it anyway),
-// s3:ObjectOwnerOverrideToBucketOwner and s3:InitiateReplication (both need
-// a replication configuration, which a store's own policy denies setting).
-// TestWriteCredentialScopeEvaluation pins that list.
-var writeObjectDenies = []string{
-	"s3:Get*", "s3:Delete*", "s3:Replicate*", "s3:Restore*", "s3:Bypass*",
-	"s3:PutObjectV*", "s3:PutObjectR*", "s3:PutObjectL*", "s3:PutObjectT*",
+// WriteScope is what a write credential may do, and the core decides it
+// (spec §3): writeActions on the objects under Prefix in Bucket, nothing
+// else, and never an upload that carries tags. Prefix has passed
+// ValidWritePrefix. A backend renders it into the session policy its own
+// engine takes (Provisioner.MintSession): AWS as awsWriteSessionPolicy
+// (aws_writecred.go), MinIO as minioWriteSessionPolicy
+// (minio_writecred.go). Both start from scopeStatements, so the allowed
+// writes, the resource and the tag rule cannot drift between them; they
+// differ only in how they deny every other action, which is the engines'
+// difference.
+type WriteScope struct {
+	Bucket string
+	Prefix string
 }
 
-// writeSessionPolicy is the scope of a write credential: writeActions under
-// prefix in bucket, and nothing else (spec §3).
+// objects is the scope's one resource: every key under Prefix.
+func (w WriteScope) objects() string { return "arn:aws:s3:::" + w.Bucket + "/" + w.Prefix + "*" }
+
+// valid refuses a scope the core did not build: no bucket, or a prefix
+// ValidWritePrefix refuses. A backend asks before it renders.
+func (w WriteScope) valid() error {
+	if w.Bucket == "" || strings.ContainsAny(w.Bucket, "*?/$") {
+		return fmt.Errorf("objstore: write credential scope names no bucket")
+	}
+	return ValidWritePrefix(w.Prefix)
+}
+
+// scopeStatements are the statements every rendering shares, around the
+// backend's own denial of every action that is not a write (deny):
 //
-// The Denies after the Allow make the scope explicit rather than an
-// absence: a resource policy naming the session could otherwise grant
-// beyond it, and an explicit Deny wins over any Allow. Every S3 action
-// outside the prefix is denied, and everywhere, by family, every object
-// action that is not a write (writeObjectDenies, which says what is left). Bucket-level actions name a
-// bucket ARN, which is outside the prefix. The last Deny refuses any upload
-// that carries tags at all. The store's writer already denies the
-// platform's tag keys, and AWS asks for s3:PutObjectTagging, which nothing
-// here allows, for any x-amz-tagging; this states the same property where
-// the credential is defined, for a policy engine that reads the header
-// differently (AGENTS.md: absence is not the property).
+//   - Allow writeActions on the scope's objects;
+//   - deny, which each backend writes for its engine;
+//   - Deny every S3 action outside the scope's objects, the writes
+//     included: bucket-level actions name a bucket ARN, which is outside;
+//   - Deny any upload that carries tags at all. The store's writer already
+//     denies the platform's tag keys, and AWS asks for s3:PutObjectTagging,
+//     which nothing here allows, for any x-amz-tagging; this states the
+//     same property where the credential is defined, for an engine that
+//     reads the header differently (AGENTS.md: absence is not the
+//     property).
 //
-// No NotAction: MinIO's STS refuses a session policy with one (it cannot
-// marshal the empty action set it leaves), which the MinIO contract found.
-func writeSessionPolicy(bucket, prefix string) string {
-	res := "arn:aws:s3:::" + bucket + "/" + prefix + "*"
-	return marshalSessionDocument(
-		sessionStatement{Effect: "Allow", Action: writeActions, Resource: res},
-		sessionStatement{Effect: "Deny", Action: []string{"s3:*"}, NotResource: res},
-		sessionStatement{Effect: "Deny", Action: writeObjectDenies, Resource: "arn:aws:s3:::*"},
-		sessionStatement{Effect: "Deny", Action: []string{"s3:PutObject"}, Resource: "arn:aws:s3:::*", Condition: map[string]map[string]any{
+// The Denies make the scope explicit rather than an absence: a resource
+// policy naming the session could otherwise grant beyond it, and an
+// explicit Deny wins over any Allow (astra 1.6).
+func (w WriteScope) scopeStatements(deny sessionStatement) []sessionStatement {
+	res := w.objects()
+	return []sessionStatement{
+		{Effect: "Allow", Action: writeActions, Resource: res},
+		deny,
+		{Effect: "Deny", Action: []string{"s3:*"}, NotResource: res},
+		{Effect: "Deny", Action: []string{"s3:PutObject"}, Resource: "arn:aws:s3:::*", Condition: map[string]map[string]any{
 			"Null": {"s3:RequestObjectTagKeys": "false"},
 		}},
-	)
+	}
 }
 
 // WriterName is the writer user of the store whose user is storeUser:
@@ -503,7 +514,7 @@ func claimRawMintWriteCredentialIn(ctx context.Context, s release.Store, p Provi
 	if err := claimRawConvergeWriterIn(ctx, s, p, acct, app, env, bucket); err != nil {
 		return nil, err
 	}
-	sess, err := p.MintSession(ctx, WriterName(user), writeSessionPolicy(bucket, prefix), ttl)
+	sess, err := p.MintSession(ctx, WriterName(user), WriteScope{Bucket: bucket, Prefix: prefix}, ttl)
 	if err != nil {
 		return nil, err
 	}

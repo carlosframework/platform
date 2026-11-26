@@ -170,7 +170,7 @@ func TestPlan14RootHistoryVerifiedRetryBeforeAttempt(t *testing.T) {
 				if err := StageArtifact(opt, b.Account, "new", b.App, []byte("new")); err != nil {
 					t.Fatal(err)
 				}
-				if err := PointLive(opt, b.Host, b.Account, "new", b.App); err != nil {
+				if err := pointLive(opt, b.Host, b.Account, "new", b.App); err != nil {
 					t.Fatal(err)
 				}
 			}

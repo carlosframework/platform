@@ -57,7 +57,7 @@ func TestNotUpRollsTheWholeGroupBackAndRefusesEveryHost(t *testing.T) {
 	if err := reg.SetUpstreams("console.example.com", "127.0.0.1:8090", "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := PointLive(opt, "platform.example.com", "bab", "old", "console"); err != nil {
+	if err := pointLive(opt, "platform.example.com", "bab", "old", "console"); err != nil {
 		t.Fatal(err)
 	}
 	bake := t.TempDir()
@@ -110,7 +110,7 @@ func notUpGroupFixture(t *testing.T) (context.Context, *registry.Registry, Store
 	if err := reg.SetUpstreams("console.example.com", "127.0.0.1:8090", "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := PointLive(opt, "platform.example.com", "bab", "old", "console"); err != nil {
+	if err := pointLive(opt, "platform.example.com", "bab", "old", "console"); err != nil {
 		t.Fatal(err)
 	}
 	if err := reg.SetVersions("platform.example.com", "old", "older"); err != nil {
@@ -229,7 +229,7 @@ func TestRollbackGroupLeavesAnotherChannelAlone(t *testing.T) {
 	if err := StageArtifact(opt, "bab", "new", "console", []byte("bad build")); err != nil {
 		t.Fatal(err)
 	}
-	if err := PointLive(opt, "zz-beta.example.com", "bab", "new", "console"); err != nil {
+	if err := pointLive(opt, "zz-beta.example.com", "bab", "new", "console"); err != nil {
 		t.Fatal(err)
 	}
 	if got := processGroup(reg, mustRoute(t, reg, "console.example.com")); len(got) != 0 {
@@ -280,7 +280,7 @@ func TestRollbackGroupLeavesOtherUpstreamAlone(t *testing.T) {
 	if err := StageArtifact(opt, "bab", "new", "console", []byte("bad build")); err != nil {
 		t.Fatal(err)
 	}
-	if err := PointLive(opt, "zz-other.example.com", "bab", "new", "console"); err != nil {
+	if err := pointLive(opt, "zz-other.example.com", "bab", "new", "console"); err != nil {
 		t.Fatal(err)
 	}
 	restart := func(h string) error {

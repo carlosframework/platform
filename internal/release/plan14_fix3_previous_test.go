@@ -19,11 +19,11 @@ func TestPlan14Fix3RetainRunningPrevious(t *testing.T) {
 				}
 			}
 			for _, v := range []string{"v1", "v2"} {
-				if err := PointLive(opt, host, "bab", v, "console"); err != nil {
+				if err := pointLive(opt, host, "bab", v, "console"); err != nil {
 					t.Fatal(err)
 				}
 			}
-			err := PointLive(opt, host, "bab", "v3", "console", running)
+			err := pointLive(opt, host, "bab", "v3", "console", running)
 			live, e := LiveVersion(opt, host)
 			if e != nil {
 				t.Fatal(e)

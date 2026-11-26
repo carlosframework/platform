@@ -12,7 +12,7 @@ func TestResolveLiveReadsTheLinkOnce(t *testing.T) {
 	if err := StageArtifact(opt, "bab", "v1", "km", []byte("build one")); err != nil {
 		t.Fatal(err)
 	}
-	if err := PointLive(opt, "h.example.com", "bab", "v1", "km"); err != nil {
+	if err := pointLive(opt, "h.example.com", "bab", "v1", "km"); err != nil {
 		t.Fatal(err)
 	}
 	id, err := ResolveLive(opt, "h.example.com")
@@ -81,7 +81,7 @@ func TestResolveLivePathIsResolveLiveWithoutTheDigest(t *testing.T) {
 	if err := StageArtifact(opt, "bab", "v1", "km", []byte("b")); err != nil {
 		t.Fatal(err)
 	}
-	if err := PointLive(opt, "h.example.com", "bab", "v1", "km"); err != nil {
+	if err := pointLive(opt, "h.example.com", "bab", "v1", "km"); err != nil {
 		t.Fatal(err)
 	}
 	full, err := ResolveLive(opt, "h.example.com")
@@ -111,7 +111,7 @@ func TestVerifyStaged(t *testing.T) {
 	if err := StageArtifact(opt, "bab", "v1", "km", []byte("build one")); err != nil {
 		t.Fatal(err)
 	}
-	if err := PointLive(opt, "h.example.com", "bab", "v1", "km"); err != nil {
+	if err := pointLive(opt, "h.example.com", "bab", "v1", "km"); err != nil {
 		t.Fatal(err)
 	}
 	id, err := ResolveLive(opt, "h.example.com")

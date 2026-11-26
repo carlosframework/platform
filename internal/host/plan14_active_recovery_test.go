@@ -230,7 +230,7 @@ func TestPlan14ERecoveryBindingRefusalKeepsPromotedFix(t *testing.T) {
 	if _, _, err := release.StageSignedHead(t.Context(), e.store, pub, nil, u.opt, *rt); err != nil {
 		t.Fatal(err)
 	}
-	if err := release.PointLive(u.opt, observedHost, rt.Account, "v2", rt.App); err != nil {
+	if err := release.PointLive(context.Background(), nil, u.opt, observedHost, rt.Account, "v2", rt.App); err != nil {
 		t.Fatal(err)
 	}
 	if err := legacyCheckedUnitRestart(u, u.opt, func(string) string { return "5s" }, *rt, nil, c); err != nil {

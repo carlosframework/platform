@@ -138,18 +138,110 @@ func fileContains(path string, needle []byte) (bool, error) {
 	}
 }
 
-// consoleFloorAdmits is adoptHost's use of consoleFloorRefusal for the build
-// staged for rt at ver: false, with the reason printed, when it may not be
-// pointed live. Not recorded as a refusal: the floor and the bytes are read
-// again next pass, and nothing was restarted.
-func consoleFloorAdmits(ctx context.Context, s Store, optDir string, rt registry.Route, ver, program string) bool {
-	why, err := consoleFloorRefusal(ctx, s, VersionPath(optDir, RouteAccount(rt), ver, rt.App), program)
+// ErrConsoleFloor is what every *ConsoleFloorError is (errors.Is): a
+// console build PointLive refused because it is below the console floor,
+// or because the floor could not be checked.
+var ErrConsoleFloor = errors.New("release: refused by the console floor")
+
+// errNoFloorStore is a console build offered to PointLive with no store to
+// read the floor from: refused, as a floor read that fails is.
+var errNoFloorStore = errors.New("no deployment store to read it from")
+
+// ConsoleFloorError is PointLive's refusal: nothing was repointed.
+type ConsoleFloorError struct {
+	Host, Version, Reason string
+}
+
+func (e *ConsoleFloorError) Error() string {
+	return e.Host + ": " + e.Version + ": " + e.Reason + "; not pointed live"
+}
+
+func (e *ConsoleFloorError) Is(target error) bool { return target == ErrConsoleFloor }
+
+// admitConsoleFloor is the one console-floor admission (store write
+// credential design §12-§13, Paul's option A). PointLive asks it before
+// every swap of a live link, so a box points no console build below the
+// floor live by any path. It judges the bytes staged at ver, as D2 does:
+// their Go program, and only for the console, the floor's key and the
+// marker. nil admits; a *ConsoleFloorError refuses.
+//
+// The rule is consoleFloorRefusal's, unchanged: the floor's existence is a
+// one-key bounded listing and its body is never read.
+func admitConsoleFloor(ctx context.Context, s Store, optDir, host, acct, ver, app string) error {
+	path := VersionPath(optDir, acct, ver, app)
+	program := FileProgram(path)
+	if program != ConsoleProgram {
+		return nil
+	}
+	var why string
+	var err error
+	if s == nil {
+		err = errNoFloorStore
+	} else {
+		why, err = consoleFloorRefusal(ctx, s, path, program)
+	}
 	if err != nil {
 		why = "the console floor could not be checked (" + err.Error() + ")"
 	}
 	if why == "" {
+		return nil
+	}
+	return &ConsoleFloorError{Host: host, Version: ver, Reason: why}
+}
+
+// AbortBeforeEffect is the abort rule for an attempt the console floor
+// refused (store write credential design §14, Paul's choice A of
+// 2026-11-25), in one place. Every path whose repoint PointLive can refuse
+// passes PointLive's error through it, with the undo of whatever it
+// recorded for the attempt before the swap (most record nothing and pass
+// no undo).
+//
+// When err is the floor's refusal (ErrConsoleFloor, a floor read that
+// failed included), nothing was published: the attempt never ran. Each
+// undo then runs, in order, every one even if an earlier one failed. An
+// undo touches root's local state only, never the deployment store, so a
+// cancellation cannot wait on the outage that caused the refusal; and it
+// records no refusal, so the build counts as never tried and the next
+// pass asks again. Any other error is returned as it is and nothing is
+// undone: a repoint that failed for another reason may have moved the link.
+func AbortBeforeEffect(err error, undo ...func() error) error {
+	if !errors.Is(err, ErrConsoleFloor) {
+		return err
+	}
+	var failed []error
+	for _, u := range undo {
+		if u == nil {
+			continue
+		}
+		if uerr := u(); uerr != nil {
+			failed = append(failed, uerr)
+		}
+	}
+	if len(failed) == 0 {
+		return err
+	}
+	return errors.Join(err, fmt.Errorf("cancelling the refused attempt: %w", errors.Join(failed...)))
+}
+
+// CheckConsoleFloor is admitConsoleFloor for a caller that must know the
+// answer before work it would otherwise have to undo (named-unit recovery
+// asks it before capturing a rollback attempt). It moves nothing; PointLive
+// asks again at the swap.
+func CheckConsoleFloor(ctx context.Context, s Store, optDir, host, acct, ver, app string) error {
+	return admitConsoleFloor(ctx, s, optDir, host, acct, ver, app)
+}
+
+// consoleFloorAdmits is adoptHost's early ask of the same admission, before
+// it converges capabilities or begins a history attempt for the build
+// staged for rt at ver: false, with the reason printed, when it may not be
+// pointed live. PointLive asks again at the swap; this only saves the work
+// in between. Not recorded as a refusal: the floor and the bytes are read
+// again next pass, and nothing was restarted.
+func consoleFloorAdmits(ctx context.Context, s Store, optDir string, rt registry.Route, ver string) bool {
+	err := admitConsoleFloor(ctx, s, optDir, rt.Host, RouteAccount(rt), ver, rt.App)
+	if err == nil {
 		return true
 	}
-	fmt.Printf("  %s: %s: %s; not pointed live, will retry\n", rt.Host, ver, why)
+	fmt.Printf("  %s, will retry\n", err)
 	return false
 }

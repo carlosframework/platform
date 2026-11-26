@@ -1,6 +1,7 @@
 package host
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -112,7 +113,7 @@ func TestSweepStagedVersionsDeletesNothingWhenLivePinsFail(t *testing.T) {
 func TestSweepStagedVersionsBelievesLiveLinkOverRegistry(t *testing.T) {
 	opt := t.TempDir()
 	stageSweepVersion(t, opt, release.OpsAccount, "v2", "edge", 48*time.Hour)
-	if err := release.PointLive(opt, "edge.example.com", release.OpsAccount, "v2", "edge"); err != nil {
+	if err := release.PointLive(context.Background(), nil, opt, "edge.example.com", release.OpsAccount, "v2", "edge"); err != nil {
 		t.Fatal(err)
 	}
 	// The registry still says v1 — the version write never landed.

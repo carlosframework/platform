@@ -23,7 +23,9 @@ import (
 // policy engine (store write credential spec §6, §11): a session from
 // MinIO's STS, signed by a user carrying the writer policy's S3 statements
 // (the CI fixture, which TestMinioFixtureTracksWriterPolicy keeps in step),
-// narrowed by the core's own writeSessionPolicy. MinIO's AssumeRole for a
+// narrowed by MinIO's rendering of the core's scope, minioWriteSessionPolicy
+// (MinIO's STS refuses the AWS rendering's NotAction; the AWS rendering is
+// proved by the evaluator in writecred_policy_test.go). MinIO's AssumeRole for a
 // user grants the intersection of the user's policy and the session policy,
 // as GetFederationToken does on AWS. .amadan/ci.d/30-minio-contract stands
 // the server up.
@@ -49,7 +51,7 @@ func TestWriteCredentialContractMinio(t *testing.T) {
 		RoleArn:         aws.String("arn:minio:iam:::role/carlos-write"),
 		RoleSessionName: aws.String(FederatedNamePrefix + "contract"),
 		DurationSeconds: aws.Int32(900),
-		Policy:          aws.String(writeSessionPolicy(bucket, "recordings/")),
+		Policy:          aws.String(minioWriteSessionPolicy(WriteScope{Bucket: bucket, Prefix: "recordings/"})),
 	})
 	if err != nil {
 		t.Fatalf("AssumeRole with the session policy: %v", err)

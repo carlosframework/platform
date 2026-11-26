@@ -192,6 +192,6 @@ func (p claimPurgeDNS) EnsureRecord(ctx context.Context, record dnsrec.Record) e
 func (p claimPurgeStore) EnsureWriter(context.Context, string, string, string) error {
 	return objstore.ErrWriteCredentialsUnsupported
 }
-func (p claimPurgeStore) MintSession(context.Context, string, string, time.Duration) (objstore.Session, error) {
+func (p claimPurgeStore) MintSession(context.Context, string, objstore.WriteScope, time.Duration) (objstore.Session, error) {
 	return objstore.Session{}, objstore.ErrWriteCredentialsUnsupported
 }

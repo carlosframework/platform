@@ -118,7 +118,7 @@ func TestPlan14RollbackCapability(t *testing.T) {
 			var rollbackErr error
 			err := release.Pass(context.Background(), e.root.reg, e.store, pub, u.opt, restart, release.BakeDir(e.bake), release.WithRestartFailurePropagation(), release.WithRollbackRestart(func(host string) error {
 				if attack == "wrong link" {
-					if err := release.PointLive(u.opt, host, "bab", "v2", "console"); err != nil {
+					if err := release.PointLive(context.Background(), nil, u.opt, host, "bab", "v2", "console"); err != nil {
 						t.Fatal(err)
 					}
 				}

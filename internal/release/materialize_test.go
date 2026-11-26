@@ -140,7 +140,7 @@ func TestMaterializeHostDanglingLiveLink(t *testing.T) {
 	if err := StageArtifact(env.optDir, "bab", "abc1234", "matapp", []byte("cold wake build")); err != nil {
 		t.Fatalf("StageArtifact: %v", err)
 	}
-	if err := PointLive(env.optDir, "mat.test", "bab", "abc1234", "matapp"); err != nil {
+	if err := pointLive(env.optDir, "mat.test", "bab", "abc1234", "matapp"); err != nil {
 		t.Fatalf("PointLive: %v", err)
 	}
 	if err := os.RemoveAll(VersionPath(env.optDir, "bab", "abc1234", "matapp")); err != nil {

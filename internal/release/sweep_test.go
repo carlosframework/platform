@@ -32,7 +32,7 @@ func TestSweepStagedRemovesOnlyUnpinnedAndOld(t *testing.T) {
 	stage(t, opt, "acct1", "old", "blog", 30, 48*time.Hour)
 	stage(t, opt, "acct1", "fresh", "blog", 40, time.Minute)
 
-	if err := PointLive(opt, "edge.example.com", OpsAccount, "live", "edge"); err != nil {
+	if err := pointLive(opt, "edge.example.com", OpsAccount, "live", "edge"); err != nil {
 		t.Fatal(err)
 	}
 	pins, err := LivePins(opt)
@@ -195,7 +195,7 @@ func TestLivePinsIncludesTempLinks(t *testing.T) {
 	opt := t.TempDir()
 	stage(t, opt, OpsAccount, "v1", "edge", 10, time.Hour)
 	stage(t, opt, OpsAccount, "v2", "edge", 10, time.Hour)
-	if err := PointLive(opt, "edge.example.com", OpsAccount, "v1", "edge"); err != nil {
+	if err := pointLive(opt, "edge.example.com", OpsAccount, "v1", "edge"); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(VersionPath(opt, OpsAccount, "v2", "edge"), LiveLink(opt, "edge.example.com")+".tmp"); err != nil {

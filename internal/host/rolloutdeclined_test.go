@@ -194,7 +194,7 @@ func TestDeclinedBoxRefusesAWakeOntoAHeldBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, h := range []string{repointed.Host, repointedNoGood.Host} {
-		if err := release.PointLive(optDir, h, acct, "v2", "blog"); err != nil {
+		if err := release.PointLive(context.Background(), nil, optDir, h, acct, "v2", "blog"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -554,7 +554,7 @@ func TestDeclinedBoxRefusesAHeldBuildAtLaunch(t *testing.T) {
 		t.Fatalf("plan with the link on v1 = %+v, want today's wake", p)
 	}
 	backend.before = func() {
-		if err := release.PointLive(env.optDir, host, "bab", "v2", "fastapp"); err != nil {
+		if err := release.PointLive(context.Background(), nil, env.optDir, host, "bab", "v2", "fastapp"); err != nil {
 			t.Error(err)
 		}
 	}
@@ -765,7 +765,7 @@ func TestDeclinedBoxLetsTheMarkedGoodBuildStartFromTheLiveLink(t *testing.T) {
 	if err := release.StageArtifact(optDir, acct, "v1", "blog", []byte("v1")); err != nil {
 		t.Fatal(err)
 	}
-	if err := release.PointLive(optDir, "mg.example.com", acct, "v1", "blog"); err != nil {
+	if err := release.PointLive(context.Background(), nil, optDir, "mg.example.com", acct, "v1", "blog"); err != nil {
 		t.Fatal(err)
 	}
 	declineWithBook(t, svc, reg, dd)

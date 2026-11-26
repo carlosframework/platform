@@ -128,7 +128,7 @@ func TestDemoLocalPurgeVersions(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := release.PointLive(opt, "sibling.example.com", "shop", version, "sibling"); err != nil {
+			if err := release.PointLive(context.Background(), nil, opt, "sibling.example.com", "shop", version, "sibling"); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.Symlink(filepath.Join(opt, "versions", version, "shop", "missing"), filepath.Join(opt, "live", "dangling.example.com")); err != nil {

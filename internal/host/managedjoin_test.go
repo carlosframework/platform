@@ -518,7 +518,7 @@ func TestManagedRestartOnlyPassUnmet(t *testing.T) {
 	e, rt, u, c, _ := plan14AdoptionFixture(t)
 	tree := conditionTree(t, rt.Unit)
 	sys := &conditionedUnits{plan14RestartUnits: u, tree: tree, t: t}
-	if err := release.PointLive(u.opt, rt.Host, rt.Account, "v1", rt.App); err != nil {
+	if err := release.PointLive(context.Background(), nil, u.opt, rt.Host, rt.Account, "v1", rt.App); err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
@@ -588,7 +588,7 @@ func TestManagedRollbackRecoveryUnmet(t *testing.T) {
 	if err := writeRollbackState(s, rollbackJournalKey(rt.Host), a); err != nil {
 		t.Fatal(err)
 	}
-	if err := release.PointLive(u.opt, rt.Host, rt.Account, "v1", rt.App); err != nil {
+	if err := release.PointLive(context.Background(), nil, u.opt, rt.Host, rt.Account, "v1", rt.App); err != nil {
 		t.Fatal(err)
 	}
 	tree := conditionTree(t, rt.Unit)

@@ -110,7 +110,7 @@ func TestARemintedRowCannotSeedItsOwnProgramHistory(t *testing.T) {
 	if err := StageArtifact(env.optDir, "bab", "v1", "otherapp", progA); err != nil {
 		t.Fatal(err)
 	}
-	if err := PointLive(env.optDir, host, "bab", "v1", "otherapp"); err != nil {
+	if err := pointLive(env.optDir, host, "bab", "v1", "otherapp"); err != nil {
 		t.Fatal(err)
 	}
 	if err := RecordProgram(env.dataDir, host, "example.com/a"); err != nil {
@@ -179,7 +179,7 @@ func TestARemintedRowNeedsItsProof(t *testing.T) {
 	if err := StageArtifact(e.opt, "bab", "new", "console", []byte("bad build")); err != nil {
 		t.Fatal(err)
 	}
-	if err := PointLive(e.opt, proofHost, "bab", "new", "console"); err != nil {
+	if err := pointLive(e.opt, proofHost, "bab", "new", "console"); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.reg.Delete(proofHost); err != nil {

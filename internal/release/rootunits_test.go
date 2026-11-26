@@ -125,7 +125,7 @@ func TestRootRestartsUnitsHandsTheProcessGroupToRoot(t *testing.T) {
 	if err := reg.SetUpstreams("console.example.com", "127.0.0.1:8090", "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := PointLive(opt, "platform.example.com", "bab", "old", "console"); err != nil {
+	if err := pointLive(opt, "platform.example.com", "bab", "old", "console"); err != nil {
 		t.Fatal(err)
 	}
 	var relayed []string

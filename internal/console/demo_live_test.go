@@ -87,7 +87,7 @@ func TestDemoUsesRealReleasePathGET(t *testing.T) {
 	if staged == nil || staged.Digest != out.BinarySHA256 {
 		t.Fatalf("staged digest: %+v", staged)
 	}
-	if err = release.PointLive(opt, j.Host, j.Account, pointer.Version, j.App); err != nil {
+	if err = release.PointLive(context.Background(), nil, opt, j.Host, j.Account, pointer.Version, j.App); err != nil {
 		t.Fatal(err)
 	}
 	version, err := release.LiveVersion(opt, j.Host)

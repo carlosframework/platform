@@ -13,7 +13,14 @@ import (
 
 func signedRecoveryFixture(t *testing.T) (*proofRootEnv, *plan14RestartUnits, rootRestartChecks, *proofBindingSource, ed25519.PublicKey) {
 	t.Helper()
-	e, rt, u, c, _ := plan14AdoptionFixture(t)
+	return signedRecoveryFixtureWith(t, []byte("x"), []byte("new build"))
+}
+
+// signedRecoveryFixtureWith is signedRecoveryFixture with v1's and v2's
+// bytes chosen.
+func signedRecoveryFixtureWith(t *testing.T, v1, v2 []byte) (*proofRootEnv, *plan14RestartUnits, rootRestartChecks, *proofBindingSource, ed25519.PublicKey) {
+	t.Helper()
+	e, rt, u, c, _ := plan14AdoptionFixtureWith(t, v1, v2)
 	pub, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)

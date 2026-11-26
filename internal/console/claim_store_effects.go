@@ -162,6 +162,6 @@ func claimStoreAdapters(ctx context.Context, store release.Store, p objstore.Pro
 func (p claimEffectProvisioner) EnsureWriter(context.Context, string, string, string) error {
 	return objstore.ErrWriteCredentialsUnsupported
 }
-func (p claimEffectProvisioner) MintSession(context.Context, string, string, time.Duration) (objstore.Session, error) {
+func (p claimEffectProvisioner) MintSession(context.Context, string, objstore.WriteScope, time.Duration) (objstore.Session, error) {
 	return objstore.Session{}, objstore.ErrWriteCredentialsUnsupported
 }

@@ -34,7 +34,7 @@ func installLive(t *testing.T, b *buildStates, ver string) {
 	if err := release.StageArtifact(b.optDir, "bab", ver, "km", []byte(ver)); err != nil {
 		t.Fatal(err)
 	}
-	if err := release.PointLive(b.optDir, astraHost, "bab", ver, "km"); err != nil {
+	if err := release.PointLive(context.Background(), nil, b.optDir, astraHost, "bab", ver, "km"); err != nil {
 		t.Fatal(err)
 	}
 	if v, _ := release.LiveVersion(b.optDir, astraHost); v != ver {

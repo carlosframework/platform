@@ -403,11 +403,17 @@ func boundRoute() registry.Route {
 
 func liveTo(t *testing.T, opt, host, ver string) {
 	t.Helper()
+	liveToBody(t, opt, host, ver, []byte("x"))
+}
+
+// liveToBody is liveTo with the staged build's bytes chosen.
+func liveToBody(t *testing.T, opt, host, ver string, body []byte) {
+	t.Helper()
 	dir := filepath.Join(opt, "versions", ver)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "console"), []byte("x"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "console"), body, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(opt, "live"), 0o755); err != nil {

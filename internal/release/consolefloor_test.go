@@ -140,7 +140,7 @@ func TestBoxRefusesAPreFloorConsole(t *testing.T) {
 		t.Fatal(err)
 	}
 	addRoute(t, reg, host, "console", "canary/x", false)
-	if err := PointLive(opt, host, "bab", "aware1", "console"); err != nil {
+	if err := pointLive(opt, host, "bab", "aware1", "console"); err != nil {
 		t.Fatal(err)
 	}
 	if err := PutConsoleStoreWritersFloor(ctx, s, time.Now()); err != nil {

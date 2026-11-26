@@ -768,8 +768,8 @@ func newColdRootHarness(t *testing.T, mode string, wrapS3 ...func(http.Handler) 
 	_, _, err = release.StageSignedHead(t.Context(), store, key.Public().(ed25519.PublicKey), nil, "/opt/carlos", registry.Route{Host: lifecycleHost, Account: "bab", App: "lifecycle", Channel: "stable"})
 
 	lifecycleCheck(t, "stage signed app", err)
-	lifecycleCheck(t, "point live", release.PointLive("/opt/carlos", lifecycleHost, "bab", "v1", "lifecycle"))
-	lifecycleCheck(t, "point sibling live", release.PointLive("/opt/carlos", lifecycleSibling, "bab", "v1", "lifecycle"))
+	lifecycleCheck(t, "point live", release.PointLive(context.Background(), nil, "/opt/carlos", lifecycleHost, "bab", "v1", "lifecycle"))
+	lifecycleCheck(t, "point sibling live", release.PointLive(context.Background(), nil, "/opt/carlos", lifecycleSibling, "bab", "v1", "lifecycle"))
 	if terminateLike {
 		for _, host := range []string{lifecycleHost, lifecycleSibling} {
 			lifecycleCheck(t, "install managed fixture build", release.MaterializeHost(t.Context(), reg, store, key.Public().(ed25519.PublicKey), "/opt/carlos", "/data", host))
@@ -782,7 +782,7 @@ func newColdRootHarness(t *testing.T, mode string, wrapS3 ...func(http.Handler) 
 	}
 
 	if mode == "departure-sidecar" {
-		lifecycleCheck(t, "point sidecar live", release.PointLive("/opt/carlos", departureSidecarHost, "bab", "v1", "lifecycle"))
+		lifecycleCheck(t, "point sidecar live", release.PointLive(context.Background(), nil, "/opt/carlos", departureSidecarHost, "bab", "v1", "lifecycle"))
 	}
 	for _, path := range []string{"/data", "/run/carlos", lifecycleHome} {
 		lifecycleCheck(t, "fixture service owner", filepath.Walk(path, func(path string, _ os.FileInfo, err error) error {

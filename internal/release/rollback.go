@@ -108,7 +108,7 @@ func unitServed(reg *registry.Registry, rt registry.Route) bool {
 // them refuses the stamp instead of handing it to the successor. A sibling
 // whose work cannot be had, or whose selection has gone stale, is left alone
 // and still refused.
-func rollbackGroup(reg *registry.Registry, optDir string, bound registry.Route, rejected, restored string, workFor func(host string) (func(func() error) error, error)) []string {
+func rollbackGroup(ctx context.Context, reg *registry.Registry, s Store, optDir string, bound registry.Route, rejected, restored string, workFor func(host string) (func(func() error) error, error)) []string {
 	hosts := []string{bound.Host}
 	for _, g := range processGroup(reg, bound) {
 		hosts = append(hosts, g.Host)
@@ -121,7 +121,9 @@ func rollbackGroup(reg *registry.Registry, optDir string, bound registry.Route, 
 			fmt.Printf("  %s: not rolled back with its process: release work: %v\n", g.Host, err)
 			continue
 		}
-		if err := with(func() error { return PointLive(optDir, g.Host, RouteAccount(g), restored, g.App) }); err != nil {
+		if err := with(func() error {
+			return AbortBeforeEffect(PointLive(ctx, s, optDir, g.Host, RouteAccount(g), restored, g.App))
+		}); err != nil {
 			fmt.Printf("  %s: could not roll the symlink back to %s with its process: %v\n", g.Host, restored, err)
 			continue
 		}
@@ -130,6 +132,13 @@ func rollbackGroup(reg *registry.Registry, optDir string, bound registry.Route, 
 		}
 	}
 	return hosts
+}
+
+// rollLiveBack is D1's repoint of rt back onto ver, the build it ran
+// before the failed restart. Nothing is recorded before it, so a console
+// floor refusal has nothing to undo (AbortBeforeEffect with no undo).
+func rollLiveBack(ctx context.Context, s Store, optDir string, rt registry.Route, ver string) error {
+	return AbortBeforeEffect(PointLive(ctx, s, optDir, rt.Host, RouteAccount(rt), ver, rt.App))
 }
 
 // recovery is how a D1 rollback ended, recorded on every refusal it writes.

@@ -330,7 +330,7 @@ func materializeHeld(ctx context.Context, s Store, pub ed25519.PublicKey, r *Dig
 	if err != nil {
 		return nil, err
 	}
-	if err := publishHeld(optDir, rt, version, proof, ptr, v, guard); err != nil {
+	if err := publishHeld(ctx, s, optDir, rt, version, proof, ptr, v, guard); err != nil {
 		return nil, err
 	}
 	return m, nil
@@ -437,7 +437,7 @@ func stageHeld(ctx context.Context, s Store, pub ed25519.PublicKey, r *DigestRat
 // A binding refusal is recorded scoped to the move (rt.HoldOp, Refusal's
 // MoveOp) in the held namespace (HeldRefusalBase), never in adoption's; a
 // publication that succeeds retires its move's earlier refusal.
-func publishHeld(optDir string, rt registry.Route, version string, proof *ProofGate, ptr *ChannelPointer, v proofVerdict, guard func(publish func() error) error) error {
+func publishHeld(ctx context.Context, s Store, optDir string, rt registry.Route, version string, proof *ProofGate, ptr *ChannelPointer, v proofVerdict, guard func(publish func() error) error) error {
 	// The CARLOS_HOST_CLAIM refusal is the callers' (heldStageable): the
 	// claim path reaches here only inside its selection.
 	if err := heldShape(rt, version); err != nil {
@@ -457,7 +457,7 @@ func publishHeld(optDir string, rt registry.Route, version string, proof *ProofG
 			return notProven
 		}
 		heldBeforeSwap()
-		if err := PointLive(optDir, rt.Host, RouteAccount(rt), version, rt.App); err != nil {
+		if err := AbortBeforeEffect(PointLive(ctx, s, optDir, rt.Host, RouteAccount(rt), version, rt.App)); err != nil {
 			if StageBlocked(err) {
 				return fmt.Errorf("%w: %w", ErrStageBlocked, err)
 			}
@@ -465,7 +465,7 @@ func publishHeld(optDir string, rt registry.Route, version string, proof *ProofG
 		}
 		heldAfterSwap()
 		if !proof.bindRecording(optDir, rt, ptr, v, cur, proof.now(), record) {
-			if rerr := restoreLive(optDir, rt, cur); rerr != nil {
+			if rerr := restoreLive(ctx, s, optDir, rt, cur); rerr != nil {
 				return errors.Join(notProven, fmt.Errorf("putting live/%s back on %q: %w", rt.Host, cur, rerr))
 			}
 			return notProven
@@ -484,14 +484,14 @@ func publishHeld(optDir string, rt registry.Route, version string, proof *ProofG
 }
 
 // restoreLive puts live/<host> back on cur, or removes it when cur is "".
-func restoreLive(optDir string, rt registry.Route, cur string) error {
+func restoreLive(ctx context.Context, s Store, optDir string, rt registry.Route, cur string) error {
 	if cur == "" {
 		if err := os.Remove(LiveLink(optDir, rt.Host)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		return nil
 	}
-	return PointLive(optDir, rt.Host, RouteAccount(rt), cur, rt.App)
+	return AbortBeforeEffect(PointLive(ctx, s, optDir, rt.Host, RouteAccount(rt), cur, rt.App))
 }
 
 // Held refusals (final review finding 3) live in their own namespace,

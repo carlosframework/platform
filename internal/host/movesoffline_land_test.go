@@ -1169,7 +1169,7 @@ func (lw *landWorld) stageLive(v string) string {
 	t := lw.t
 	t.Helper()
 	writeFile(t, release.VersionPath(lw.uk.opt, lw.wd.acct, v, "app"), "#!/bin/sh\nexit 0\n")
-	if err := release.PointLive(lw.uk.opt, offHost, lw.wd.acct, v, "app"); err != nil {
+	if err := release.PointLive(context.Background(), nil, lw.uk.opt, offHost, lw.wd.acct, v, "app"); err != nil {
 		t.Fatal(err)
 	}
 	target, err := os.Readlink(release.LiveLink(lw.uk.opt, offHost))

@@ -18,7 +18,13 @@ import (
 
 func plan14ProofFixture(t *testing.T) (*proofRootEnv, registry.Route, provision.Record, *proofBindingSource) {
 	t.Helper()
-	e := newProofRootEnv(t, provePolicy)
+	return plan14ProofFixtureWith(t, []byte("x"))
+}
+
+// plan14ProofFixtureWith is plan14ProofFixture with v1's bytes chosen.
+func plan14ProofFixtureWith(t *testing.T, v1 []byte) (*proofRootEnv, registry.Route, provision.Record, *proofBindingSource) {
+	t.Helper()
+	e := newProofRootEnvWith(t, provePolicy, v1)
 	rec := provision.Record{Schema: 1, Host: observedHost, Account: "bab", App: "console", Kind: "instance",
 		Unit: "console.service", Addr: "127.0.0.1:4000", Channel: "canary/console", Pin: "v1", Health: &provision.Health{Path: "/ready"}}
 	plan14PutRecord(t, e.store, rec)

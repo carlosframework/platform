@@ -1736,8 +1736,10 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 	//
 	// Before it, the console floor for write credentials (consolefloor.go):
 	// once this deployment has had a store writer, a console build from
-	// before writers is never pointed live.
-	if !consoleFloorAdmits(ctx, s, optDir, rt, ver, newProg) || !cfg.bindProof(ctx, optDir, rt, sel, verdict, cur, now) {
+	// before writers is never pointed live. PointLive asks the same
+	// admission again at the swap, and at the rollbacks below; asking here
+	// first skips the converge and the history attempt for a refused build.
+	if !consoleFloorAdmits(ctx, s, optDir, rt, ver) || !cfg.bindProof(ctx, optDir, rt, sel, verdict, cur, now) {
 		return
 	}
 	var historyAttempt string
@@ -1856,7 +1858,7 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 			}
 			rt.Stateless = m.Stateless
 		}
-		if err := PointLive(optDir, rt.Host, RouteAccount(rt), ver, rt.App, running); err != nil {
+		if err := PointLive(ctx, s, optDir, rt.Host, RouteAccount(rt), ver, rt.App, running); err != nil {
 			return err
 		}
 		if running != "" {
@@ -1864,7 +1866,7 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 		}
 		return nil
 	}); err != nil {
-		cfg.historyError(err)
+		cfg.repointFailed(ctx, rt, historyAttempt, err)
 		// The symlink did not move, so the box is still serving cur — and the
 		// unit shape on disk is the new version's. Put the old one back, or a
 		// port the running binary never asked for stays publicly bound.
@@ -1986,7 +1988,7 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 			rolledBack := false
 			var rollbackErr error
 			if cur != "" {
-				if perr := withReleaseWork(ctx, work, id, func() error { return PointLive(optDir, rt.Host, RouteAccount(rt), cur, rt.App) }); perr != nil {
+				if perr := withReleaseWork(ctx, work, id, func() error { return rollLiveBack(ctx, s, optDir, rt, cur) }); perr != nil {
 					fmt.Printf("  %s: could not roll the symlink back to %s: %v\n", rt.Host, cur, perr)
 					rollbackErr = perr
 				} else {
@@ -2083,7 +2085,7 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 				if rolledBack {
 					restored = cur
 				}
-				group = rollbackGroup(reg, optDir, rt, ver, restored, func(h string) (func(func() error) error, error) {
+				group = rollbackGroup(ctx, reg, s, optDir, rt, ver, restored, func(h string) (func(func() error) error, error) {
 					w, ok := cfg.selected[h]
 					if !ok || w == nil {
 						var err error

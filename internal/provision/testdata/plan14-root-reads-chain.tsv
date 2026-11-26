@@ -296,3 +296,4 @@ plan14-root-reads-managed-fleets-2b2.tsv	4bb3547d064b71134612e74b3b8269e16356d28
 plan14-root-reads-store-write-credential.tsv	8b8e269938a575bfaeb8f0c9a5be508b4b22a10b7b5bd19d74fa511e5f15a302
 plan14-root-reads-rootfs-netlink-route-1419.tsv	0d02e63b6a67aab196e13324393148ab8faccbd4331af3eadb1ab52ff5b42bb1
 plan14-root-reads-cert-import-1429.tsv	f8456c51c3a939da8642127aa5daffe5c892ade4e35dc6845d6bcd2c2aa19742
+plan14-root-reads-store-write-credential-phase2-fixes.tsv	ce6e123ac6a66f77f39ca4047576789f31868b5422c6a9a67231e82c71a14764

@@ -21,7 +21,7 @@ func TestBoxPinsNamesLiveTargetsAndRegistryRows(t *testing.T) {
 	if err := StageArtifact(opt, "kqmv", "v3", "km", []byte("v3")); err != nil {
 		t.Fatal(err)
 	}
-	if err := PointLive(opt, "a.example.com", "bab", "v1", "km"); err != nil {
+	if err := pointLive(opt, "a.example.com", "bab", "v1", "km"); err != nil {
 		t.Fatal(err)
 	}
 	routes := []registry.Route{

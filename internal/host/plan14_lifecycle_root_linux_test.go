@@ -341,12 +341,12 @@ func lifecycleRun(t *testing.T) {
 	lifecycleStartAgent(t, server.URL, completeCreate, createSibling, func() {
 		_, _, err = release.StageSignedHead(ctx, store, key.Public().(ed25519.PublicKey), nil, "/opt/carlos", registry.Route{Host: rec.Host, Account: rec.Account, App: rec.App, Channel: "stable"})
 		lifecycleCheck(t, "signed stage", err)
-		lifecycleCheck(t, "point initial version", release.PointLive("/opt/carlos", rec.Host, rec.Account, "v1", rec.App))
+		lifecycleCheck(t, "point initial version", release.PointLive(context.Background(), nil, "/opt/carlos", rec.Host, rec.Account, "v1", rec.App))
 		if withSibling && resume {
 			_, _, err := release.StageSignedHead(ctx, store, key.Public().(ed25519.PublicKey), nil, "/opt/carlos", registry.Route{Host: lifecycleSibling, Account: "bab", App: "sibling", Channel: "stable"})
 			lifecycleCheck(t, "signed sibling stage", err)
 			if resume {
-				lifecycleCheck(t, "sibling live", release.PointLive("/opt/carlos", lifecycleSibling, "bab", "v1", "sibling"))
+				lifecycleCheck(t, "sibling live", release.PointLive(context.Background(), nil, "/opt/carlos", lifecycleSibling, "bab", "v1", "sibling"))
 			}
 		}
 	}, lifecycleDeleteDriver(t, phase, store, key, actor, pointer), recoverControl)
@@ -438,7 +438,7 @@ func lifecycleStartAgent(t *testing.T, endpoint string, completeCreate func() er
 			createSibling()
 		}
 		if _, err := os.Stat("/run/carlos/lifecycle-sibling-installed"); err == nil {
-			lifecycleCheck(t, "sibling live", release.PointLive("/opt/carlos", lifecycleSibling, "bab", "v1", "sibling"))
+			lifecycleCheck(t, "sibling live", release.PointLive(context.Background(), nil, "/opt/carlos", lifecycleSibling, "bab", "v1", "sibling"))
 		}
 		if !created {
 			err := completeCreate()

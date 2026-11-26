@@ -285,7 +285,29 @@ func ReadStagedManifest(optDir, acct, ver, app string) (*Manifest, error) {
 // PointLive atomically repoints a host's live symlink at ver's build of app.
 // It verifies ver is staged first, so a typo can't leave a dangling link
 // that would fail the unit's ExecStart on the next restart.
-func PointLive(optDir, host, acct, ver, app string, runningVersion ...string) error {
+//
+// It is the only way a live link moves, and it admits the build through the
+// console floor first (consolefloor.go, admitConsoleFloor): when the staged
+// build's Go program is the console, the floor is in floor, and the build
+// lacks the store-writers marker, nothing is repointed and the answer is a
+// *ConsoleFloorError. Every path that can make a box run a different
+// console build (adoption and its D1 rollbacks, the held stage, named-unit
+// recovery, root's rollback resume) comes here, so none can install a
+// console from before store writers once a writer exists (store write
+// credential design §12-§13, Paul's option A).
+// TestEveryRepointPassesTheConsoleFloor fails any other writer of the live
+// link. floor nil, or a floor that cannot be read, refuses a console build
+// and admits any other.
+func PointLive(ctx context.Context, floor Store, optDir, host, acct, ver, app string, runningVersion ...string) error {
+	if err := admitConsoleFloor(ctx, floor, optDir, host, acct, ver, app); err != nil {
+		return err
+	}
+	return pointLive(optDir, host, acct, ver, app, runningVersion...)
+}
+
+// pointLive is PointLive's swap, after the console floor admitted the
+// build. Nothing else calls it.
+func pointLive(optDir, host, acct, ver, app string, runningVersion ...string) error {
 	target := VersionPath(optDir, acct, ver, app)
 	if _, err := os.Stat(target); err != nil {
 		return fmt.Errorf("version %q of %s is not staged (%s)", ver, app, target)

@@ -70,18 +70,41 @@ func (p *awsProvisioner) EnsureWriter(ctx context.Context, name, path, policy st
 	return nil
 }
 
+// awsWriteSessionPolicy is AWS's rendering of a write credential's scope
+// (spec §3, Paul's option 1 of 2026-11-25): scopeStatements, with every
+// action that is not one of writeActions denied by NotAction, everywhere.
+//
+// NotAction is the point. A Deny that names what it denies covers only the
+// actions it names, and S3 keeps adding object actions
+// (s3:PutObjectAnnotation, s3:ListObjectAnnotations and
+// s3:UpdateObjectEncryption came after the action families phase 1 named,
+// Astra code round 3). A Deny of everything but the three writes covers
+// them all, and any action added later, with no change here. Resource "*"
+// takes in every service, so the session can do nothing outside S3 either.
+// MinIO's STS refuses NotAction, so MinIO has its own rendering
+// (minioWriteSessionPolicy).
+func awsWriteSessionPolicy(w WriteScope) string {
+	return marshalSessionDocument(w.scopeStatements(
+		sessionStatement{Effect: "Deny", NotAction: writeActions, Resource: "*"},
+	)...)
+}
+
 // MintSession is GetFederationToken as user (the store's writer), through
-// a single-use key.
+// a single-use key, narrowed by awsWriteSessionPolicy(scope).
 //
 // A provisioner whose S3 is at a custom endpoint refuses: its IAM is AWS's,
 // and an AWS STS session means nothing to another store.
-func (p *awsProvisioner) MintSession(ctx context.Context, user, policy string, ttl time.Duration) (Session, error) {
+func (p *awsProvisioner) MintSession(ctx context.Context, user string, scope WriteScope, ttl time.Duration) (Session, error) {
 	if p.endpoint != "" {
 		return Session{}, ErrWriteCredentialsUnsupported
 	}
 	if err := ValidWriteTTL(ttl); err != nil {
 		return Session{}, err
 	}
+	if err := scope.valid(); err != nil {
+		return Session{}, err
+	}
+	policy := awsWriteSessionPolicy(scope)
 	// The writer is never given a key and mints never overlap (the caller
 	// holds the store's walk lock), so any key it has is one a crashed mint
 	// left behind, whose secret died with that process. Reaping them all

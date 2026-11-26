@@ -89,7 +89,7 @@ func TestDeclinedBoxRefusesAHeldCapturedIdentityAtLaunch(t *testing.T) {
 		t.Fatalf("plan with the link on v1 = %+v, want today's wake", p)
 	}
 	backend.before = func() {
-		if err := release.PointLive(env.optDir, host, "bab", "v2", "fastapp"); err != nil {
+		if err := release.PointLive(context.Background(), nil, env.optDir, host, "bab", "v2", "fastapp"); err != nil {
 			t.Error(err)
 		}
 	}

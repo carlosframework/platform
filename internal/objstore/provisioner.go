@@ -39,9 +39,10 @@ type Provisioner interface {
 	// store boundary if absent, and writes its inline policy: an overwrite,
 	// like EnsureUser's.
 	EnsureWriter(ctx context.Context, name, path, policy string) error
-	// MintSession mints a temporary credential for user, narrowed by the
-	// IAM session policy policy, lasting ttl. It never answers a lasting
+	// MintSession mints a temporary credential for user, narrowed to scope
+	// by a session policy the backend renders for its own engine from the
+	// core's WriteScope, lasting ttl. It never answers a lasting
 	// credential: a backend that cannot narrow a session answers
 	// ErrWriteCredentialsUnsupported. Session.Issued is the backend's clock.
-	MintSession(ctx context.Context, user, policy string, ttl time.Duration) (Session, error)
+	MintSession(ctx context.Context, user string, scope WriteScope, ttl time.Duration) (Session, error)
 }

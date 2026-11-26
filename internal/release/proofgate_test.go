@@ -52,7 +52,7 @@ func newProofEnv(t *testing.T) *proofEnv {
 		t.Fatal(err)
 	}
 	addRoute(t, reg, proofHost, "console", "canary/x", false)
-	if err := PointLive(opt, proofHost, "bab", "old", "console"); err != nil {
+	if err := pointLive(opt, proofHost, "bab", "old", "console"); err != nil {
 		t.Fatal(err)
 	}
 	if err := Promote(ctx, s, priv, "bab", "console", "canary/x", "new"); err != nil {
@@ -460,7 +460,7 @@ func TestProofWaitClearedWhenTheGateIsNotConsulted(t *testing.T) {
 		// awake one, so it meets the build the awake one poisoned.
 		const sleeper = "sleeper.example.com"
 		addRoute(t, e.reg, sleeper, "console", "canary/x", true)
-		if err := PointLive(e.opt, sleeper, "bab", "old", "console"); err != nil {
+		if err := pointLive(e.opt, sleeper, "bab", "old", "console"); err != nil {
 			t.Fatal(err)
 		}
 		e.putAt(t, e.newSHA, e.signed(t, e.prover, "console", e.newSHA, "dev"))
@@ -511,7 +511,7 @@ func TestProofWaitClearedOnceLiveOnTheHead(t *testing.T) {
 	if err := StageArtifact(e.opt, "bab", "new", "console", []byte("bad build")); err != nil {
 		t.Fatal(err)
 	}
-	if err := PointLive(e.opt, proofHost, "bab", "new", "console"); err != nil {
+	if err := pointLive(e.opt, proofHost, "bab", "new", "console"); err != nil {
 		t.Fatal(err)
 	}
 	e.pass(t, e.store)

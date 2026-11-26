@@ -46,6 +46,23 @@ type rootRestartChecks struct {
 	ready           func(registry.Route) func() error
 	now             func() time.Time
 	sleep           func(time.Duration)
+	// floor is the deployment store the console floor is read from when a
+	// rollback resume repoints a live link (repointLive). nil, or an error,
+	// refuses a console build and admits any other.
+	floor func(context.Context) (release.Store, error)
+}
+
+// repointLive is a rollback resume's repoint: release.PointLive, so the
+// console floor admits the build first (store write credential design
+// §12-§13). The deployment store is the one the proof binding source reads.
+func (c rootRestartChecks) repointLive(ctx context.Context, optDir, host, acct, ver, app string) error {
+	var floor release.Store
+	if c.floor != nil {
+		if s, err := c.floor(ctx); err == nil {
+			floor = s
+		}
+	}
+	return release.PointLive(ctx, floor, optDir, host, acct, ver, app)
 }
 
 func productionRootRestartChecks(sys unitSystem, optDir string) rootRestartChecks {
@@ -123,6 +140,13 @@ func productionRootRestartChecks(sys unitSystem, optDir string) rootRestartCheck
 				return proofBinding{}, err
 			}
 			return s.forHost(ctx, host)
+		},
+		floor: func(ctx context.Context) (release.Store, error) {
+			s, err := source(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return s.store, nil
 		},
 		ready: func(rt registry.Route) func() error { return proofRouteReady(rt, 2*time.Second) },
 		now:   time.Now, sleep: time.Sleep,

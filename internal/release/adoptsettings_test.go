@@ -682,7 +682,7 @@ func installAt(t *testing.T, s Store, opt, host, ver string) {
 	if _, err := ensureStaged(context.Background(), s, opt, "bab", "km", ver, host); err != nil {
 		t.Fatal(err)
 	}
-	if err := PointLive(opt, host, "bab", ver, "km"); err != nil {
+	if err := pointLive(opt, host, "bab", ver, "km"); err != nil {
 		t.Fatal(err)
 	}
 }

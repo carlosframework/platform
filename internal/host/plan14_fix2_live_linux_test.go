@@ -1,6 +1,7 @@
 package host
 
 import (
+	"context"
 	"crypto/ed25519"
 	"os"
 	"path/filepath"
@@ -79,7 +80,7 @@ func TestPlan14Fix2LiveSafety(t *testing.T) {
 				if err := release.StageArtifact(u.opt, "", "v2", "console", []byte("new build")); err != nil {
 					t.Fatal(err)
 				}
-				if err := release.PointLive(u.opt, rt.Host, "", "v2", "console"); err != nil {
+				if err := release.PointLive(context.Background(), nil, u.opt, rt.Host, "", "v2", "console"); err != nil {
 					t.Fatal(err)
 				}
 				if err := e.root.reg.SetVersions(rt.Host, "v2", "v1"); err != nil {

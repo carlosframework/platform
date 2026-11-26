@@ -25,7 +25,7 @@ type MemUser struct {
 // narrowed by.
 type MemSession struct {
 	User   string
-	Policy string
+	Scope  WriteScope
 	TTL    time.Duration
 	Issued time.Time
 }
@@ -265,7 +265,7 @@ func (p *MemProvisioner) EnsureWriter(ctx context.Context, name, path, policy st
 // whose policy does not let it call GetFederationToken (IAM would answer
 // AccessDenied), reaps any key the user holds (a crashed mint's), and
 // otherwise records the session and its scope.
-func (p *MemProvisioner) MintSession(ctx context.Context, user, policy string, ttl time.Duration) (Session, error) {
+func (p *MemProvisioner) MintSession(ctx context.Context, user string, scope WriteScope, ttl time.Duration) (Session, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.takeFailure("MintSession"); err != nil {
@@ -286,7 +286,7 @@ func (p *MemProvisioner) MintSession(ctx context.Context, user, policy string, t
 	if p.AWSClock != nil {
 		now = p.AWSClock()
 	}
-	p.Sessions = append(p.Sessions, MemSession{User: user, Policy: policy, TTL: ttl, Issued: now})
+	p.Sessions = append(p.Sessions, MemSession{User: user, Scope: scope, TTL: ttl, Issued: now})
 	n := len(p.Sessions)
 	return Session{
 		AccessKeyID:     fmt.Sprintf("MEMSESSION%d", n),

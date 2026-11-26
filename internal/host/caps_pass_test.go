@@ -2,6 +2,7 @@ package host
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -128,7 +129,7 @@ func TestCapabilityPassConvergesFromTheStagedManifestOfTheLiveVersion(t *testing
 	o, _ := passOps(t)
 	stageVersion(t, optDir, "keymail", "aaaaaaa", &caps.Set{V: 1, Daemon: true, Ports: []caps.Port{{Port: 25, Name: "smtp"}}})
 	stageVersion(t, optDir, "keymail", "bbbbbbb", &caps.Set{V: 1, Daemon: true, Ports: []caps.Port{{Port: 587}}})
-	if err := release.PointLive(optDir, "keymail.dev", release.OpsAccount, "aaaaaaa", "keymail"); err != nil {
+	if err := release.PointLive(context.Background(), nil, optDir, "keymail.dev", release.OpsAccount, "aaaaaaa", "keymail"); err != nil {
 		t.Fatal(err)
 	}
 	rt := capsUnitRoute("keymail.dev", "keymail")
@@ -154,7 +155,7 @@ func TestCapabilityPassMaterializesAGrantAddedAfterTheVersionWentLive(t *testing
 	optDir := t.TempDir()
 	o, rec := passOps(t)
 	stageVersion(t, optDir, "keymail", "aaaaaaa", &caps.Set{V: 1, Daemon: true, Ports: []caps.Port{{Port: 25}}})
-	if err := release.PointLive(optDir, "keymail.dev", release.OpsAccount, "aaaaaaa", "keymail"); err != nil {
+	if err := release.PointLive(context.Background(), nil, optDir, "keymail.dev", release.OpsAccount, "aaaaaaa", "keymail"); err != nil {
 		t.Fatal(err)
 	}
 	rt := capsUnitRoute("keymail.dev", "keymail")
@@ -202,7 +203,7 @@ func TestCapabilityPassIsQuietWhenNothingChanged(t *testing.T) {
 	optDir := t.TempDir()
 	o, rec := passOps(t)
 	stageVersion(t, optDir, "keymail", "aaaaaaa", &caps.Set{V: 1, Daemon: true, HostRole: true, Ports: []caps.Port{{Port: 25}}})
-	if err := release.PointLive(optDir, "keymail.dev", release.OpsAccount, "aaaaaaa", "keymail"); err != nil {
+	if err := release.PointLive(context.Background(), nil, optDir, "keymail.dev", release.OpsAccount, "aaaaaaa", "keymail"); err != nil {
 		t.Fatal(err)
 	}
 	rt := capsUnitRoute("keymail.dev", "keymail")
@@ -240,7 +241,7 @@ func TestCapabilityPassLeavesDropInsAloneWhenTheSiblingIsMissing(t *testing.T) {
 	optDir := t.TempDir()
 	o, rec := passOps(t)
 	stageVersion(t, optDir, "keymail", "aaaaaaa", &caps.Set{V: 1, Daemon: true, Ports: []caps.Port{{Port: 25}}})
-	if err := release.PointLive(optDir, "keymail.dev", release.OpsAccount, "aaaaaaa", "keymail"); err != nil {
+	if err := release.PointLive(context.Background(), nil, optDir, "keymail.dev", release.OpsAccount, "aaaaaaa", "keymail"); err != nil {
 		t.Fatal(err)
 	}
 	rt := capsUnitRoute("keymail.dev", "keymail")
@@ -288,7 +289,7 @@ func TestCapabilityPassStampsDBPathFromDataDBs(t *testing.T) {
 		// picking a different database than the app named.
 		Data: &caps.Data{Replicate: caps.DataReplicatePlatform, DBs: []string{"console.db", "audit.db"}},
 	})
-	if err := release.PointLive(optDir, "console.example.com", release.OpsAccount, "aaaaaaa", "console"); err != nil {
+	if err := release.PointLive(context.Background(), nil, optDir, "console.example.com", release.OpsAccount, "aaaaaaa", "console"); err != nil {
 		t.Fatal(err)
 	}
 	reg := openReg(t, capsUnitRoute("console.example.com", "console"))
@@ -313,7 +314,7 @@ func TestCapabilityPassDoesNotRestampAnUnchangedDBPath(t *testing.T) {
 	stageVersion(t, optDir, "console", "aaaaaaa", &caps.Set{
 		V: 1, Data: &caps.Data{Replicate: caps.DataReplicatePlatform, DBs: []string{"console.db"}},
 	})
-	if err := release.PointLive(optDir, "console.example.com", release.OpsAccount, "aaaaaaa", "console"); err != nil {
+	if err := release.PointLive(context.Background(), nil, optDir, "console.example.com", release.OpsAccount, "aaaaaaa", "console"); err != nil {
 		t.Fatal(err)
 	}
 	rt := capsUnitRoute("console.example.com", "console")
@@ -339,7 +340,7 @@ func TestCapabilityPassNeverClearsDBPathForAppReplication(t *testing.T) {
 	stageVersion(t, optDir, "keymail", "aaaaaaa", &caps.Set{
 		V: 1, Daemon: true, Data: &caps.Data{Replicate: caps.DataReplicateApp},
 	})
-	if err := release.PointLive(optDir, "keymail.dev", release.OpsAccount, "aaaaaaa", "keymail"); err != nil {
+	if err := release.PointLive(context.Background(), nil, optDir, "keymail.dev", release.OpsAccount, "aaaaaaa", "keymail"); err != nil {
 		t.Fatal(err)
 	}
 	rt := capsUnitRoute("keymail.dev", "keymail")
@@ -702,7 +703,7 @@ func TestCapabilityPassAnnouncesARepairOnABytesUnchangedPass(t *testing.T) {
 	optDir := t.TempDir()
 	o, rec := passOps(t)
 	stageVersion(t, optDir, "keymail", "aaaaaaa", &caps.Set{V: 1, Daemon: true, Children: true})
-	if err := release.PointLive(optDir, "keymail.dev", release.OpsAccount, "aaaaaaa", "keymail"); err != nil {
+	if err := release.PointLive(context.Background(), nil, optDir, "keymail.dev", release.OpsAccount, "aaaaaaa", "keymail"); err != nil {
 		t.Fatal(err)
 	}
 	reg := openReg(t, capsUnitRoute("keymail.dev", "keymail"))
@@ -739,7 +740,7 @@ func TestCapabilityPassLeavesAnOperatorsDBPathAloneAndSaysWhy(t *testing.T) {
 	stageVersion(t, optDir, "console", "aaaaaaa", &caps.Set{
 		V: 1, Data: &caps.Data{Replicate: caps.DataReplicatePlatform, DBs: []string{"console.db"}},
 	})
-	if err := release.PointLive(optDir, "console.example.com", release.OpsAccount, "aaaaaaa", "console"); err != nil {
+	if err := release.PointLive(context.Background(), nil, optDir, "console.example.com", release.OpsAccount, "aaaaaaa", "console"); err != nil {
 		t.Fatal(err)
 	}
 	rt := capsUnitRoute("console.example.com", "console")
@@ -775,7 +776,7 @@ func TestCapabilityPassCorrectsItsOwnStaleDBPathNamingTheOldValue(t *testing.T) 
 	stageVersion(t, optDir, "console", "aaaaaaa", &caps.Set{
 		V: 1, Data: &caps.Data{Replicate: caps.DataReplicatePlatform, DBs: []string{"console.db"}},
 	})
-	if err := release.PointLive(optDir, "console.example.com", release.OpsAccount, "aaaaaaa", "console"); err != nil {
+	if err := release.PointLive(context.Background(), nil, optDir, "console.example.com", release.OpsAccount, "aaaaaaa", "console"); err != nil {
 		t.Fatal(err)
 	}
 	stale := filepath.Join(o.StateRoot, "console.example.com", "old.db")
@@ -815,7 +816,7 @@ func TestCapabilityPassStampsDBPathEvenWhenConvergeIsRefused(t *testing.T) {
 	}
 	stageVersion(t, optDir, "console", "aaaaaaa", set)
 	for _, h := range []string{"a.example.com", "b.example.com"} {
-		if err := release.PointLive(optDir, h, release.OpsAccount, "aaaaaaa", "console"); err != nil {
+		if err := release.PointLive(context.Background(), nil, optDir, h, release.OpsAccount, "aaaaaaa", "console"); err != nil {
 			t.Fatal(err)
 		}
 	}

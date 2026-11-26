@@ -37,8 +37,14 @@ func provePolicy(keyFile string) string {
 // file's path; nil writes no policy file.
 func newProofRootEnv(t *testing.T, policy func(keyFile string) string) *proofRootEnv {
 	t.Helper()
+	return newProofRootEnvWith(t, policy, []byte("x"))
+}
+
+// newProofRootEnvWith is newProofRootEnv with v1's staged bytes chosen.
+func newProofRootEnvWith(t *testing.T, policy func(keyFile string) string, v1 []byte) *proofRootEnv {
+	t.Helper()
 	opt, bake, etc := t.TempDir(), t.TempDir(), t.TempDir()
-	liveTo(t, opt, observedHost, "v1")
+	liveToBody(t, opt, observedHost, "v1", v1)
 	reg := restartTestRegistry(t)
 	rt := registry.Route{Host: observedHost, Kind: "instance", App: "console",
 		Channel: "canary/console", Unit: "console.service", Status: "ready"}
@@ -351,7 +357,7 @@ func TestProofRootRecordsTheReplacedBuildBeforeAdoption(t *testing.T) {
 	if err := release.StageArtifact(opt, "bab", "a", "console", []byte("build a")); err != nil {
 		t.Fatal(err)
 	}
-	if err := release.PointLive(opt, observedHost, "bab", "a", "console"); err != nil {
+	if err := release.PointLive(context.Background(), nil, opt, observedHost, "bab", "a", "console"); err != nil {
 		t.Fatal(err)
 	}
 	if err := release.Promote(ctx, s, priv, "bab", "console", "canary/console", "b"); err != nil {

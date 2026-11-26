@@ -40,7 +40,7 @@ func newHeldProofEnv(t *testing.T) *heldProofEnv {
 	if err := StageArtifact(opt, "bab", "v0", "console", []byte("earlier build")); err != nil {
 		t.Fatal(err)
 	}
-	if err := PointLive(opt, heldTestHost, "bab", "v0", "console"); err != nil {
+	if err := pointLive(opt, heldTestHost, "bab", "v0", "console"); err != nil {
 		t.Fatal(err)
 	}
 	prover, _, pubB64 := proverKey(t)

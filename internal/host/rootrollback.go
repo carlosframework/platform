@@ -177,6 +177,26 @@ func captureRollback(s rootstate.Store, b proofBinding, now time.Time, timeout t
 	return a, nil
 }
 
+// abandonRollbackCapture undoes captureRollback for an attempt that never
+// published anything: the journal goes back to journal, what it held just
+// before the capture (nil: it held nothing), and the attempt's capability
+// is removed. Only for a refusal known to precede every effect.
+func abandonRollbackCapture(s rootstate.Store, a rollbackAttempt, journal []byte) error {
+	var err error
+	if journal == nil {
+		err = s.Remove(rollbackJournalKey(a.Host))
+	} else {
+		err = s.Write(rollbackJournalKey(a.Host), journal)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := s.Remove(rollbackCapabilityKey(a.Host, a.ID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 func loadRollback(s rootstate.Store, host string, now time.Time) (rollbackAttempt, proofBinding, error) {
 	a, err := readRollbackAttempt(s, host)
 	if err != nil {

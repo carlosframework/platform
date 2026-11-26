@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"slices"
 	"time"
@@ -13,11 +14,15 @@ import (
 )
 
 type RootHistoryPass struct {
-	Creation    func(context.Context, registry.Route) (string, error)
-	History     *RootHistory
-	Resolve     func(context.Context, registry.Route) (HistoryBinding, string, error)
-	Installed   func(context.Context, registry.Route, string) (string, error)
-	Prepare     func(context.Context, HistoryBinding, HistoryAttempt, hostwrite.Identity) error
+	Creation  func(context.Context, registry.Route) (string, error)
+	History   *RootHistory
+	Resolve   func(context.Context, registry.Route) (HistoryBinding, string, error)
+	Installed func(context.Context, registry.Route, string) (string, error)
+	Prepare   func(context.Context, HistoryBinding, HistoryAttempt, hostwrite.Identity) error
+	// Abort undoes Prepare for the attempt id, from root's local state
+	// only, when the console floor refused the attempt before any effect
+	// (AbortBeforeEffect). nil: Prepare recorded nothing to undo.
+	Abort       func(context.Context, HistoryBinding, string) error
 	Reconstruct func(context.Context, HistoryBinding) error
 }
 
@@ -145,6 +150,36 @@ func (h *RootHistoryPass) CompleteAttempt(ctx context.Context, rt registry.Route
 		return os.ErrPermission
 	}
 	return h.complete(ctx, rt, sel, a.ID, a.Version)
+}
+
+// repointFailed is adoptHost's bookkeeping when its forward repoint
+// fails. The error goes through AbortBeforeEffect with the undo of the
+// history attempt id begun for it (undo), and is then recorded
+// (historyError). Any error but the console floor's leaves the attempt as
+// it was.
+func (c passConfig) repointFailed(ctx context.Context, rt registry.Route, id string, err error) {
+	var undo []func() error
+	if id != "" && c.rootHistory != nil {
+		undo = c.rootHistory.undo(ctx, c.historySelected[rt.Host].binding, id)
+	}
+	if aerr := AbortBeforeEffect(err, undo...); aerr != err {
+		fmt.Printf("  %s: %v\n", rt.Host, aerr)
+		err = aerr
+	}
+	c.historyError(err)
+}
+
+// undo is the undo of history attempt id, begun under binding, for
+// AbortBeforeEffect: Prepare's capture undone (Abort), then the attempt
+// settled with no refusal. Both are root's local state; neither reads the
+// deployment store, so neither waits on the outage that made the floor
+// refuse (Astra phase 2 round 2).
+func (h *RootHistoryPass) undo(ctx context.Context, b HistoryBinding, id string) []func() error {
+	var out []func() error
+	if h.Abort != nil {
+		out = append(out, func() error { return h.Abort(ctx, b, id) })
+	}
+	return append(out, func() error { return h.History.Settle(b, id, nil) })
 }
 
 func (h *RootHistoryPass) complete(ctx context.Context, rt registry.Route, sel historySelection, id, version string) error {

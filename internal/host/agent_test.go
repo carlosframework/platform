@@ -921,7 +921,7 @@ func TestAdoptPassStartsTheNamedUnitAgainAfterAFailedRestart(t *testing.T) {
 	if err := release.StageArtifact(optDir, "bab", "old", "console", []byte("build old")); err != nil {
 		t.Fatal(err)
 	}
-	if err := release.PointLive(optDir, "console.test", "bab", "old", "console"); err != nil {
+	if err := release.PointLive(context.Background(), nil, optDir, "console.test", "bab", "old", "console"); err != nil {
 		t.Fatal(err)
 	}
 	if err := release.Promote(ctx, s, priv, "bab", "console", "canary/console", "new"); err != nil {
@@ -1119,7 +1119,7 @@ func (f *fastFixture) stageLive(t *testing.T, host, ver string) {
 	if err := release.StageArtifact(f.optDir, "bab", ver, "fastapp", []byte("staged build")); err != nil {
 		t.Fatalf("StageArtifact: %v", err)
 	}
-	if err := release.PointLive(f.optDir, host, "bab", ver, "fastapp"); err != nil {
+	if err := release.PointLive(context.Background(), nil, f.optDir, host, "bab", ver, "fastapp"); err != nil {
 		t.Fatalf("PointLive: %v", err)
 	}
 }

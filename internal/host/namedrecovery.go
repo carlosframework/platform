@@ -120,7 +120,9 @@ func (n namedUnitRecovery) repair(ctx context.Context, host string) (bool, error
 		if hex.EncodeToString(hash.Sum(nil)) != m.Artifacts[release.AdoptPlatform()].SHA256 {
 			return os.ErrPermission
 		}
-		if err := release.PointLive(n.source.optDir, host, rec.Account, pointer.Version, rec.App); err != nil {
+		// Nothing is recorded before this swap, so a floor refusal has
+		// nothing to undo (release.AbortBeforeEffect).
+		if err := release.AbortBeforeEffect(release.PointLive(ctx, n.source.store, n.source.optDir, host, rec.Account, pointer.Version, rec.App)); err != nil {
 			return err
 		}
 		dir, err := os.Open(filepath.Dir(live))

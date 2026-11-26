@@ -229,7 +229,7 @@ func binaryRowOnV1(t *testing.T, s Store, priv ed25519.PrivateKey, opt string, r
 	} else {
 		addRoute(t, reg, host, "shop", "canary/x", false)
 	}
-	if err := PointLive(opt, host, "bab", "v1", "shop"); err != nil {
+	if err := pointLive(opt, host, "bab", "v1", "shop"); err != nil {
 		t.Fatal(err)
 	}
 	image := []byte("a rootfs image")

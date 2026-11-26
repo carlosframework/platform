@@ -123,15 +123,15 @@ func (w *StoreProvisionerBoundary) EnsureWriter(ctx context.Context, name, path,
 	}
 	return w.raw.EnsureWriter(ctx, name, path, policy)
 }
-func (w *StoreProvisionerBoundary) MintSession(ctx context.Context, user, policy string, ttl time.Duration) (objstore.Session, error) {
-	body, err := json.Marshal(map[string]any{"user": user, "policy": policy, "ttl": ttl.String()})
+func (w *StoreProvisionerBoundary) MintSession(ctx context.Context, user string, scope objstore.WriteScope, ttl time.Duration) (objstore.Session, error) {
+	body, err := json.Marshal(map[string]any{"user": user, "scope": scope, "ttl": ttl.String()})
 	if err != nil {
 		return objstore.Session{}, err
 	}
 	if err := w.check(ctx, hostops.MutationTarget{Surface: "objstore.Provisioner", Method: "MintSession", Key: user, After: body}); err != nil {
 		return objstore.Session{}, err
 	}
-	return w.raw.MintSession(ctx, user, policy, ttl)
+	return w.raw.MintSession(ctx, user, scope, ttl)
 }
 
 type ScannerBoundary struct {

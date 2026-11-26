@@ -180,7 +180,7 @@ func TestVerifyHeldLiveRechecksAnExistingLink(t *testing.T) {
 	}
 
 	// Another version live is not published.
-	if err := PointLive(e.opt, heldTestHost, "bab", "v0", "console"); err != nil {
+	if err := pointLive(e.opt, heldTestHost, "bab", "v0", "console"); err != nil {
 		t.Fatal(err)
 	}
 	if err := verify(); !errors.Is(err, ErrHeldNotLive) {
@@ -233,7 +233,7 @@ func TestVerifyHeldLiveUnderReadsUnderTheClaim(t *testing.T) {
 	if err := verify(passLock); !errors.Is(err, ErrHeldNotProven) {
 		t.Fatalf("replaced bytes: %v, want ErrHeldNotProven", err)
 	}
-	if err := PointLive(e.opt, heldTestHost, "bab", "v0", "console"); err != nil {
+	if err := pointLive(e.opt, heldTestHost, "bab", "v0", "console"); err != nil {
 		t.Fatal(err)
 	}
 	if err := verify(passLock); !errors.Is(err, ErrHeldNotLive) {

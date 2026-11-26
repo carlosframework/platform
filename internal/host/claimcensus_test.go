@@ -317,7 +317,7 @@ func claimCensusMutations(r ClaimRuntimeResources, host string) []claimCensusMut
 	live := func(h string) func(t *testing.T) func() {
 		return func(t *testing.T) func() {
 			link := release.LiveLink(r.OptDir, h)
-			return claimCensusCreate(t, link, func() error { return release.PointLive(r.OptDir, h, "acct", "v1", "app") })
+			return claimCensusCreate(t, link, func() error { return release.PointLive(context.Background(), nil, r.OptDir, h, "acct", "v1", "app") })
 		}
 	}
 	mutations := []claimCensusMutation{

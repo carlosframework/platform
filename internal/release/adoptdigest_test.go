@@ -162,7 +162,7 @@ func newDigestReuseFixture(t *testing.T) reuseFixture {
 // refused. The referenced copy is never overwritten and h1 stays where it is.
 func TestDigestBoundReuseOfAReferencedStaleCopyIsRefused(t *testing.T) {
 	f := newDigestReuseFixture(t)
-	if err := PointLive(f.opt, "h2.example.com", "bab", "v2", "myapp"); err != nil {
+	if err := pointLive(f.opt, "h2.example.com", "bab", "v2", "myapp"); err != nil {
 		t.Fatal(err)
 	}
 	var keys []string

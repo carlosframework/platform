@@ -2,6 +2,7 @@ package host
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"testing"
 
@@ -54,7 +55,7 @@ func TestPlan14ERecoveryNoCensusResume(t *testing.T) {
 			if err := release.StageArtifact(u.opt, b.Route.Account, "v2", b.Route.App, []byte("new build")); err != nil {
 				t.Fatal(err)
 			}
-			if err := release.PointLive(u.opt, observedHost, b.Route.Account, "v2", b.Route.App); err != nil {
+			if err := release.PointLive(context.Background(), nil, u.opt, observedHost, b.Route.Account, "v2", b.Route.App); err != nil {
 				t.Fatal(err)
 			}
 			u.props.ActiveState, u.props.MainPID = "failed", 0

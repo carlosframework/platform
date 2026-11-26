@@ -221,7 +221,7 @@ func TestR2UnguardedIncidentRecipe(t *testing.T) {
 				if err := release.StageArtifact(f.u.opt, "", "v2", f.rt.App, []byte("new build")); err != nil {
 					t.Fatal(err)
 				}
-				if err := release.PointLive(f.u.opt, f.rt.Host, "", "v2", f.rt.App); err != nil {
+				if err := release.PointLive(context.Background(), nil, f.u.opt, f.rt.Host, "", "v2", f.rt.App); err != nil {
 					t.Fatal(err)
 				}
 				if err := f.e.root.reg.SetVersions(f.rt.Host, "v2", "v1"); err != nil {

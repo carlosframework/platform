@@ -1,6 +1,7 @@
 package host
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -39,7 +40,7 @@ func TestPlan14IdenticalVersionKeepsRollbackEvidence(t *testing.T) {
 	if err := os.WriteFile(v2, raw, 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := release.PointLive(u.opt, rt.Host, rt.Account, "v2", rt.App); err != nil {
+	if err := release.PointLive(context.Background(), nil, u.opt, rt.Host, rt.Account, "v2", rt.App); err != nil {
 		t.Fatal(err)
 	}
 	u.exe = v2

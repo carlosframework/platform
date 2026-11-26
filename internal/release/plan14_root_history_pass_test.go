@@ -187,7 +187,7 @@ func TestPlan14RootHistoryPassRejectsProgramForgery(t *testing.T) {
 			if err := StageArtifact(opt, b.Account, "old", b.App, good); err != nil {
 				t.Fatal(err)
 			}
-			if err := PointLive(opt, b.Host, b.Account, "old", b.App); err != nil {
+			if err := pointLive(opt, b.Host, b.Account, "old", b.App); err != nil {
 				t.Fatal(err)
 			}
 			binary := bad

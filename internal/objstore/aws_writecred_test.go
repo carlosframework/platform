@@ -77,13 +77,16 @@ func (m *mintStub) provisioner(t *testing.T, st *stubSTS) *awsProvisioner {
 	}
 }
 
+// testScope is a scope the core would build.
+var testScope = WriteScope{Bucket: "carlos-store-bab-titogo", Prefix: "recordings/"}
+
 func TestAWSMintSession(t *testing.T) {
 	expires := time.Date(2026, 11, 25, 14, 0, 0, 0, time.UTC)
 	st := &stubSTS{answer: federationOK(expires)}
 	m := &mintStub{keys: []string{"AKIASTRAY"}}
 	p := m.provisioner(t, st)
-	policy := writeSessionPolicy("carlos-store-bab-titogo", "recordings/")
-	sess, err := p.MintSession(context.Background(), "carlos-w-bab-titogo", policy, 4*time.Hour)
+	scope := WriteScope{Bucket: "carlos-store-bab-titogo", Prefix: "recordings/"}
+	sess, err := p.MintSession(context.Background(), "carlos-w-bab-titogo", scope, 4*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +103,8 @@ func TestAWSMintSession(t *testing.T) {
 		t.Fatalf("STS signed as %v", m.signedAs)
 	}
 	in := st.calls[0]
-	if aws.ToString(in.Policy) != policy || aws.ToInt32(in.DurationSeconds) != 4*3600 ||
+	// The scope reaches STS as AWS's rendering: the NotAction one.
+	if aws.ToString(in.Policy) != awsWriteSessionPolicy(scope) || !strings.Contains(aws.ToString(in.Policy), `"NotAction"`) || aws.ToInt32(in.DurationSeconds) != 4*3600 ||
 		!strings.HasPrefix(aws.ToString(in.Name), FederatedNamePrefix) || len(aws.ToString(in.Name)) > 32 {
 		t.Fatalf("GetFederationToken input = %+v", in)
 	}
@@ -121,7 +125,7 @@ func TestAWSMintSessionRetriesPropagation(t *testing.T) {
 		return ok(attempt, in)
 	}}
 	m := &mintStub{}
-	if _, err := m.provisioner(t, st).MintSession(context.Background(), "carlos-w-bab-titogo", "{}", time.Hour); err != nil {
+	if _, err := m.provisioner(t, st).MintSession(context.Background(), "carlos-w-bab-titogo", testScope, time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	if len(st.calls) != 3 || len(m.sleeps) != 2 || m.sleeps[0] != federationBackoff[0] {
@@ -139,7 +143,7 @@ func TestAWSMintSessionFailureDeletesKeyAndKeepsSecrets(t *testing.T) {
 		return nil, &smithyAPIErrorStub{code: "MalformedPolicyDocument", msg: "bad"}
 	}}
 	m := &mintStub{}
-	_, err := m.provisioner(t, st).MintSession(context.Background(), "carlos-w-bab-titogo", "{}", time.Hour)
+	_, err := m.provisioner(t, st).MintSession(context.Background(), "carlos-w-bab-titogo", testScope, time.Hour)
 	if err == nil || len(st.calls) != 1 || len(m.sleeps) != 0 {
 		t.Fatalf("err %v after %d calls", err, len(st.calls))
 	}
@@ -154,7 +158,7 @@ func TestAWSMintSessionFailureDeletesKeyAndKeepsSecrets(t *testing.T) {
 	st2 := &stubSTS{answer: func(int, *sts.GetFederationTokenInput) (*sts.GetFederationTokenOutput, error) {
 		return nil, &smithyAPIErrorStub{code: "AccessDenied", msg: "never"}
 	}}
-	if _, err := m2.provisioner(t, st2).MintSession(context.Background(), "carlos-w-bab-titogo", "{}", time.Hour); err == nil {
+	if _, err := m2.provisioner(t, st2).MintSession(context.Background(), "carlos-w-bab-titogo", testScope, time.Hour); err == nil {
 		t.Fatal("a mint STS never accepted succeeded")
 	}
 	if len(st2.calls) != len(federationBackoff)+1 || strings.Join(m2.deleted, ",") != "AKIASINGLEUSE" {
@@ -167,12 +171,19 @@ func TestAWSMintSessionRefusals(t *testing.T) {
 	m := &mintStub{}
 	p := m.provisioner(t, st)
 	p.endpoint = "https://s3.example.com"
-	if _, err := p.MintSession(context.Background(), "carlos-w-bab-titogo", "{}", time.Hour); !errors.Is(err, ErrWriteCredentialsUnsupported) {
+	if _, err := p.MintSession(context.Background(), "carlos-w-bab-titogo", testScope, time.Hour); !errors.Is(err, ErrWriteCredentialsUnsupported) {
 		t.Fatalf("mint behind an S3-compatible endpoint: %v", err)
 	}
 	p.endpoint = ""
-	if _, err := p.MintSession(context.Background(), "carlos-w-bab-titogo", "{}", 48*time.Hour); !errors.Is(err, ErrBadWriteTTL) {
+	if _, err := p.MintSession(context.Background(), "carlos-w-bab-titogo", testScope, 48*time.Hour); !errors.Is(err, ErrBadWriteTTL) {
 		t.Fatalf("mint for 48h: %v", err)
+	}
+	// A scope the core would not build is refused before any key or call.
+	for _, bad := range []WriteScope{{Bucket: "", Prefix: "recordings/"}, {Bucket: "carlos-store-bab-titogo", Prefix: ""},
+		{Bucket: "carlos-store-bab-titogo", Prefix: "rec*/"}, {Bucket: "carlos-store-*", Prefix: "recordings/"}} {
+		if _, err := p.MintSession(context.Background(), "carlos-w-bab-titogo", bad, time.Hour); err == nil {
+			t.Fatalf("mint for scope %+v succeeded", bad)
+		}
 	}
 	if len(m.created) != 0 || len(st.calls) != 0 {
 		t.Fatal("a refused mint made a key or called STS")

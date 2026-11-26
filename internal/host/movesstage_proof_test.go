@@ -323,7 +323,7 @@ func TestT7WaitsOutAPublicationsRollback(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := release.PointLive(opt, p1Host, "bab", "v0", "app"); err != nil {
+	if err := release.PointLive(context.Background(), nil, opt, p1Host, "bab", "v0", "app"); err != nil {
 		t.Fatal(err)
 	}
 	prev := heldMaterialize
@@ -334,12 +334,12 @@ func TestT7WaitsOutAPublicationsRollback(t *testing.T) {
 	swapped, rolledBack := make(chan struct{}), make(chan time.Time, 1)
 	go func() {
 		err := withHeldStageLock(data, p1Host, func() error {
-			if err := release.PointLive(opt, p1Host, "bab", "v7", "app"); err != nil {
+			if err := release.PointLive(context.Background(), nil, opt, p1Host, "bab", "v7", "app"); err != nil {
 				return err
 			}
 			close(swapped)
 			time.Sleep(300 * time.Millisecond)
-			err := release.PointLive(opt, p1Host, "bab", "v0", "app")
+			err := release.PointLive(context.Background(), nil, opt, p1Host, "bab", "v0", "app")
 			rolledBack <- time.Now()
 			return err
 		})

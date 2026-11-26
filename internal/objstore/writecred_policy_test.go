@@ -193,13 +193,19 @@ const (
 	evalPrefix = "recordings/"
 )
 
-// sessionLayers is what a write credential's request is judged against:
-// the boundary, the writer's policy, the session policy.
+var evalScope = WriteScope{Bucket: evalBucket, Prefix: evalPrefix}
+
+// sessionLayers is what a write credential's request is judged against on
+// AWS: the boundary, the writer's policy, AWS's rendering of the scope.
 func sessionLayers(t *testing.T, denyWrites bool, wc *WriteCredentials) []iamDoc {
+	return layersWith(t, denyWrites, wc, awsWriteSessionPolicy(evalScope))
+}
+
+func layersWith(t *testing.T, denyWrites bool, wc *WriteCredentials, session string) []iamDoc {
 	return []iamDoc{
 		parseIAM(t, testStoreBoundary()),
 		parseIAM(t, writerPolicyJSON("arn:aws:s3:::"+evalBucket, denyWrites, wc)),
-		parseIAM(t, writeSessionPolicy(evalBucket, evalPrefix)),
+		parseIAM(t, session),
 	}
 }
 
@@ -269,23 +275,21 @@ func TestWriteCredentialScopeEvaluation(t *testing.T) {
 	}
 
 	// A resource policy naming the session and granting everything cannot
-	// widen it: the session policy's explicit Denies win (astra 1.6), for
-	// every action but the three writeObjectDenies documents (no family
-	// both AWS and MinIO accept covers them), which stay denied by absence.
+	// widen it: the session policy's explicit Denies win (astra 1.6). That
+	// includes the object actions phase 1's action families left open
+	// (Astra code round 3) and the three it left to absence: AWS's
+	// rendering denies everything but the writes by NotAction.
+	// TestAWSWriteScopeAgainstEverySDKAction does the same for every
+	// action the pinned SDK names.
 	rp := parseIAM(t, `{"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":["arn:aws:s3:::`+evalBucket+`","arn:aws:s3:::`+evalBucket+`/*"]}]}`)
-	absenceOnly := map[string]bool{"s3:PutObjectAcl": true, "s3:ObjectOwnerOverrideToBucketOwner": true, "s3:InitiateReplication": true}
 	for _, r := range append(denied,
 		iamRequest{"s3:ObjectOwnerOverrideToBucketOwner", obj(evalBucket, "recordings/a.mp4"), issued},
 		iamRequest{"s3:InitiateReplication", obj(evalBucket, "recordings/a.mp4"), issued},
+		iamRequest{"s3:PutObjectAnnotation", obj(evalBucket, "recordings/a.mp4"), issued},
+		iamRequest{"s3:ListObjectAnnotations", obj(evalBucket, "recordings/a.mp4"), issued},
+		iamRequest{"s3:UpdateObjectEncryption", obj(evalBucket, "recordings/a.mp4"), issued},
 	) {
-		widened := evalIAM(t, r, layers, &rp)
-		if inPrefix := strings.HasPrefix(r.resource, obj(evalBucket, evalPrefix)); absenceOnly[r.action] && inPrefix {
-			if !widened {
-				t.Errorf("%s is now denied by name; drop it from the absence-only list and the writeObjectDenies comment", r.action)
-			}
-			continue
-		}
-		if widened {
+		if evalIAM(t, r, layers, &rp) {
 			t.Errorf("a resource policy widened the write credential to %s on %s", r.action, r.resource)
 		}
 		if evalIAM(t, r, layers, nil) {

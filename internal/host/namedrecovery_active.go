@@ -171,6 +171,12 @@ func (n namedUnitRecovery) recover(ctx context.Context, host string, c rootResta
 		if err := validate(); err != nil {
 			return err
 		}
+		// The console floor before the attempt is captured, so a refused
+		// build leaves no attempt for root's resume to settle as a failed
+		// recovery. PointLive below asks again at the swap.
+		if err := release.CheckConsoleFloor(ctx, n.source.store, n.source.optDir, host, rec.Account, pointer.Version, rec.App); err != nil {
+			return err
+		}
 		if superseded != nil {
 			if err := settleRollbackAttempt(s, *superseded); err != nil {
 				return err
@@ -180,7 +186,12 @@ func (n namedUnitRecovery) recover(ctx context.Context, host string, c rootResta
 				_ = c.settleHistory(ctx, *superseded, superseded.Recovering)
 			}
 		}
-		var err error
+		journal, err := s.Read(rollbackJournalKey(host))
+		if errors.Is(err, os.ErrNotExist) {
+			journal = nil
+		} else if err != nil {
+			return err
+		}
 		attempt, err = captureRollback(s, old, c.now(), unitSettleTimeout(getenv), target, id, historyRollbackLink{
 			Binding: release.HistoryBinding{Host: host, Account: rec.Account, App: rec.App},
 			Attempt: release.HistoryAttempt{ID: "signed-recovery", Source: old.Source, Version: pointer.Version, SHA256: digest, Platform: release.AdoptPlatform(), Started: c.now().UTC(), PromotedAt: pointer.PromotedAt}, Independent: true,
@@ -188,7 +199,12 @@ func (n namedUnitRecovery) recover(ctx context.Context, host string, c rootResta
 		if err != nil {
 			return err
 		}
-		if err := release.PointLive(n.source.optDir, host, rec.Account, pointer.Version, rec.App); err != nil {
+		// A floor refusal at the swap (a read that failed since the check
+		// above) undoes the capture, or root's resume would settle it as a
+		// recovery onto the build still running and block this promotion
+		// for good (release.AbortBeforeEffect; Astra phase 2 round 1).
+		if err := release.AbortBeforeEffect(release.PointLive(ctx, n.source.store, n.source.optDir, host, rec.Account, pointer.Version, rec.App),
+			func() error { return abandonRollbackCapture(s, attempt, journal) }); err != nil {
 			return err
 		}
 		dir, err := os.Open(filepath.Dir(live))

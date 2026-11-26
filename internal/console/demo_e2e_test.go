@@ -296,7 +296,7 @@ func TestDemoSourceToLiveAndUpdate(t *testing.T) {
 		if retained == nil || retained.Digest != result.BinarySHA256 {
 			t.Fatal("staged output unverified")
 		}
-		if err := release.PointLive(opt, j.Host, j.Account, ptr.Version, j.App); err != nil {
+		if err := release.PointLive(context.Background(), nil, opt, j.Host, j.Account, ptr.Version, j.App); err != nil {
 			t.Fatal(err)
 		}
 		if err := provision.Reconcile(ctx, boxStore, boxReg, provision.ReconcileConfig{Region: "fleet/" + j.Fleet, FleetBox: j.Box, DataDir: data, ReleasePub: s.cfg.ReleasePub, Policies: policies}); err != nil {

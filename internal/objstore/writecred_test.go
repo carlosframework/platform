@@ -69,36 +69,41 @@ func TestValidWriteTTL(t *testing.T) {
 	}
 }
 
-// TestWriteSessionPolicyShape pins the session policy byte for byte. It is
-// the scope every write credential gets, and the MinIO contract runs this
-// same document against a real policy engine.
-func TestWriteSessionPolicyShape(t *testing.T) {
-	got := writeSessionPolicy("carlos-store-bab-titogo", "recordings/")
+// The two renderings of one scope, byte for byte. AWS's denies every
+// action but the three writes with NotAction (Paul's option 1, 2026-11-25);
+// MinIO's, which its STS takes, names the object action families instead
+// and never says NotAction. Everything else is the same statements.
+func TestWriteSessionPolicyShapes(t *testing.T) {
+	scope := WriteScope{Bucket: "carlos-store-bab-titogo", Prefix: "recordings/"}
 	r := "arn:aws:s3:::carlos-store-bab-titogo/recordings/*"
 	w := `["s3:PutObject","s3:AbortMultipartUpload","s3:ListMultipartUploadParts"]`
-	denies, _ := json.Marshal(writeObjectDenies)
-	want := `{"Version":"2012-10-17","Statement":[` +
-		`{"Effect":"Allow","Action":` + w + `,"Resource":"` + r + `"},` +
-		`{"Effect":"Deny","Action":["s3:*"],"NotResource":"` + r + `"},` +
-		`{"Effect":"Deny","Action":` + string(denies) + `,"Resource":"arn:aws:s3:::*"},` +
-		`{"Effect":"Deny","Action":["s3:PutObject"],"Resource":"arn:aws:s3:::*","Condition":{"Null":{"s3:RequestObjectTagKeys":"false"}}}]}`
-	if strings.Contains(got, "NotAction") {
-		t.Fatal("the session policy uses NotAction, which MinIO's STS refuses")
+	allow := `{"Effect":"Allow","Action":` + w + `,"Resource":"` + r + `"},`
+	outside := `{"Effect":"Deny","Action":["s3:*"],"NotResource":"` + r + `"},`
+	tagged := `{"Effect":"Deny","Action":["s3:PutObject"],"Resource":"arn:aws:s3:::*","Condition":{"Null":{"s3:RequestObjectTagKeys":"false"}}}]}`
+	head := `{"Version":"2012-10-17","Statement":[`
+
+	aws := awsWriteSessionPolicy(scope)
+	if want := head + allow + `{"Effect":"Deny","NotAction":` + w + `,"Resource":"*"},` + outside + tagged; aws != want {
+		t.Fatalf("awsWriteSessionPolicy =\n%s\nwant\n%s", aws, want)
 	}
-	if got != want {
-		t.Fatalf("writeSessionPolicy =\n%s\nwant\n%s", got, want)
+	minio := minioWriteSessionPolicy(scope)
+	denies, _ := json.Marshal(minioObjectDenies)
+	if want := head + allow + `{"Effect":"Deny","Action":` + string(denies) + `,"Resource":"arn:aws:s3:::*"},` + outside + tagged; minio != want {
+		t.Fatalf("minioWriteSessionPolicy =\n%s\nwant\n%s", minio, want)
 	}
-	if len(got) > 2048 {
-		t.Fatalf("session policy is %d bytes, over STS's 2,048", len(got))
+	if strings.Contains(minio, "NotAction") {
+		t.Fatal("MinIO's session policy uses NotAction, which MinIO's STS refuses")
 	}
 }
 
-// The longest prefix and bucket still fit STS's 2,048-character limit.
+// The longest prefix and bucket still fit STS's 2,048-character limit, in
+// both renderings.
 func TestWriteSessionPolicyFitsSTSLimit(t *testing.T) {
-	bucket := strings.Repeat("b", 63)
-	prefix := strings.Repeat("a", 199) + "/"
-	if n := len(writeSessionPolicy(bucket, prefix)); n > 2048 {
-		t.Fatalf("longest session policy is %d bytes, over STS's 2,048", n)
+	scope := WriteScope{Bucket: strings.Repeat("b", 63), Prefix: strings.Repeat("a", 199) + "/"}
+	for name, doc := range map[string]string{"aws": awsWriteSessionPolicy(scope), "minio": minioWriteSessionPolicy(scope)} {
+		if n := len(doc); n > 2048 {
+			t.Fatalf("longest %s session policy is %d bytes, over STS's 2,048", name, n)
+		}
 	}
 }
 
@@ -194,7 +199,7 @@ func TestMintWriteCredential(t *testing.T) {
 		t.Fatalf("%d sessions minted, want 1", len(p.Sessions))
 	}
 	ms := p.Sessions[0]
-	if ms.User != WriterName(storeUser) || ms.Policy != writeSessionPolicy(rec.Provisioned.Bucket, "recordings/") || ms.TTL != 4*time.Hour {
+	if ms.User != WriterName(storeUser) || ms.Scope != (WriteScope{Bucket: rec.Provisioned.Bucket, Prefix: "recordings/"}) || ms.TTL != 4*time.Hour {
 		t.Fatalf("session = %+v", ms)
 	}
 	// The writer exists with its policy and no key; the app's own user and

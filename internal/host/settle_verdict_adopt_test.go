@@ -49,7 +49,7 @@ func settleOutcomeThroughAdoption(t *testing.T, first error) (restarted, recover
 		t.Fatal(err)
 	}
 	for _, h := range hosts {
-		if err := release.PointLive(optDir, h, "bab", "v1", "console"); err != nil {
+		if err := release.PointLive(context.Background(), nil, optDir, h, "bab", "v1", "console"); err != nil {
 			t.Fatal(err)
 		}
 	}

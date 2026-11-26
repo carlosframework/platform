@@ -90,7 +90,7 @@ func TestPassRollbackReusesOriginalSelection(t *testing.T) {
 	if err := StageArtifact(opt, "bab", "v1", "myapp", []byte("v1")); err != nil {
 		t.Fatal(err)
 	}
-	if err := PointLive(opt, "app.example", "bab", "v1", "myapp"); err != nil {
+	if err := pointLive(opt, "app.example", "bab", "v1", "myapp"); err != nil {
 		t.Fatal(err)
 	}
 	if err := Promote(t.Context(), s, priv, "bab", "myapp", "canary/x", "v2"); err != nil {
@@ -196,7 +196,7 @@ func TestPassClaimRollbackStartRetainsSelection(t *testing.T) {
 	if err := StageArtifact(opt, "bab", "v1", "myapp", []byte("v1")); err != nil {
 		t.Fatal(err)
 	}
-	if err := PointLive(opt, "app.example", "bab", "v1", "myapp"); err != nil {
+	if err := pointLive(opt, "app.example", "bab", "v1", "myapp"); err != nil {
 		t.Fatal(err)
 	}
 	if err := Promote(t.Context(), s, priv, "bab", "myapp", "canary/x", "v2"); err != nil {

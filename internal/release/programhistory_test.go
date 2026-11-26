@@ -30,7 +30,7 @@ func TestBoxRefusesWrongProgramWithNoManifestField(t *testing.T) {
 		t.Fatal(err)
 	}
 	addRoute(t, reg, host, "console", "canary/x", false)
-	if err := PointLive(opt, host, "bab", "old", "console"); err != nil {
+	if err := pointLive(opt, host, "bab", "old", "console"); err != nil {
 		t.Fatal(err)
 	}
 	if err := Promote(ctx, s, priv, "bab", "console", "canary/x", "new"); err != nil {
@@ -95,7 +95,7 @@ func TestBoxRecordsTheLiveProgramEvenWithAHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	addRoute(t, reg, host, "console", "canary/x", false)
-	if err := PointLive(opt, host, "bab", "vb1", "console"); err != nil {
+	if err := pointLive(opt, host, "bab", "vb1", "console"); err != nil {
 		t.Fatal(err)
 	}
 	if err := RecordProgram(bake, host, "example.com/a"); err != nil {
@@ -409,7 +409,7 @@ func TestBoxAcceptsAProgramTheRouteRanBefore(t *testing.T) {
 		t.Fatal(err)
 	}
 	addRoute(t, reg, host, "console", "canary/x", false)
-	if err := PointLive(opt, host, "bab", "vb", "console"); err != nil {
+	if err := pointLive(opt, host, "bab", "vb", "console"); err != nil {
 		t.Fatal(err)
 	}
 	for _, p := range []string{"example.com/a", "example.com/b"} {

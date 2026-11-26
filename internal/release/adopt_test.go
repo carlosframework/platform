@@ -291,7 +291,7 @@ func TestPassPoisonedBuildSkipsRemainingHosts(t *testing.T) {
 	}
 	for _, h := range []string{"a.example.com", "b.example.com"} {
 		addRoute(t, reg, h, "myapp", "canary/x", false)
-		if err := PointLive(opt, h, "bab", "v1", "myapp"); err != nil {
+		if err := pointLive(opt, h, "bab", "v1", "myapp"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -916,7 +916,7 @@ func adoptRefusesManifest(t *testing.T, capsJSON string) string {
 		t.Fatal(err)
 	}
 	addRoute(t, reg, "h.example.com", "myapp", "canary/x", false)
-	if err := PointLive(opt, "h.example.com", "bab", "v1", "myapp"); err != nil {
+	if err := pointLive(opt, "h.example.com", "bab", "v1", "myapp"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1246,7 +1246,7 @@ func TestPassBackfillsTheLiveVersionsSiblingOnAnUnchangedPass(t *testing.T) {
 		t.Fatalf("StageArtifact: %v", err)
 	}
 	addRoute(t, reg, "h.example.com", "keymail", "canary/x", false)
-	if err := PointLive(opt, "h.example.com", "bab", "v1abc", "keymail"); err != nil {
+	if err := pointLive(opt, "h.example.com", "bab", "v1abc", "keymail"); err != nil {
 		t.Fatalf("PointLive: %v", err)
 	}
 
@@ -1448,7 +1448,7 @@ func TestAdoptConvergesCapabilitiesBeforePointLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	addCapRoute(t, reg, host, "keymail", "canary/x", registry.BackingUnit, "port:25", false, false)
-	if err := PointLive(opt, host, "bab", "v1", "keymail"); err != nil {
+	if err := pointLive(opt, host, "bab", "v1", "keymail"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1831,7 +1831,7 @@ func TestConvergeRefusalRefusesTheVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	addCapRoute(t, reg, host, "keymail", "canary/x", registry.BackingUnit, "port:25", true, false)
-	if err := PointLive(opt, host, "bab", "v1", "keymail"); err != nil {
+	if err := pointLive(opt, host, "bab", "v1", "keymail"); err != nil {
 		t.Fatal(err)
 	}
 	shipCapRelease(t, s, "bab", "keymail", "v2", relaySet(), []byte("new"))
@@ -1892,7 +1892,7 @@ func TestArmedPassRefusesAVersionWhoseManifestItCouldNotObtain(t *testing.T) {
 		t.Fatal(err)
 	}
 	addCapRoute(t, reg, host, "keymail", "canary/x", registry.BackingUnit, "port:25", false, false)
-	if err := PointLive(opt, host, "bab", "v1", "keymail"); err != nil {
+	if err := pointLive(opt, host, "bab", "v1", "keymail"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2085,7 +2085,7 @@ func TestConvergeFailureAfterItsReloadRestoresTheDropIns(t *testing.T) {
 		t.Fatal(err)
 	}
 	addCapRoute(t, reg, host, "keymail", "canary/x", registry.BackingUnit, "port:25", false, false)
-	if err := PointLive(opt, host, "bab", "v1", "keymail"); err != nil {
+	if err := pointLive(opt, host, "bab", "v1", "keymail"); err != nil {
 		t.Fatal(err)
 	}
 	shipCapRelease(t, s, "bab", "keymail", "v2", relaySet(), []byte("new"))
@@ -2324,7 +2324,7 @@ func TestArmedPassConvergesFromTheStagedSiblingWhenTheBucketCannotAnswer(t *test
 		t.Fatal(err)
 	}
 	addCapRoute(t, reg, host, "keymail", "canary/x", registry.BackingUnit, "port:25", false, false)
-	if err := PointLive(opt, host, "bab", "v1", "keymail"); err != nil {
+	if err := pointLive(opt, host, "bab", "v1", "keymail"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -3684,7 +3684,7 @@ func startUnitFixture(t *testing.T, host string) (context.Context, *registry.Reg
 		t.Fatal(err)
 	}
 	addRoute(t, reg, host, "console", "canary/x", false)
-	if err := PointLive(opt, host, "bab", "old", "console"); err != nil {
+	if err := pointLive(opt, host, "bab", "old", "console"); err != nil {
 		t.Fatal(err)
 	}
 	if err := Promote(ctx, s, priv, "bab", "console", "canary/x", "new"); err != nil {
@@ -3959,7 +3959,7 @@ func TestChannelBackOnTheRestoredBuildClearsTheRefusal(t *testing.T) {
 		t.Fatal(err)
 	}
 	addRoute(t, reg, host, "console", "canary/x", false)
-	if err := PointLive(opt, host, "bab", "v1", "console"); err != nil {
+	if err := pointLive(opt, host, "bab", "v1", "console"); err != nil {
 		t.Fatal(err)
 	}
 	if err := Promote(ctx, s, priv, "bab", "console", "canary/x", "v1"); err != nil {
@@ -3991,7 +3991,7 @@ func TestUpToDateKeepsARefusalThatStillBlocks(t *testing.T) {
 	if err := StageArtifact(opt, "bab", "new", "console", []byte("bad build")); err != nil {
 		t.Fatal(err)
 	}
-	if err := PointLive(opt, host, "bab", "new", "console"); err != nil {
+	if err := pointLive(opt, host, "bab", "new", "console"); err != nil {
 		t.Fatal(err)
 	}
 	ptr, err := Channel(ctx, s, pub, "bab", "console", "canary/x")

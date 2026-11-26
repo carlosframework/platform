@@ -112,7 +112,7 @@ func TestR3FallbackDoubleRestart(t *testing.T) {
 				if err := release.StageArtifact(f.u.opt, "", "v2", f.rt.App, []byte("new build")); err != nil {
 					t.Fatal(err)
 				}
-				if err := release.PointLive(f.u.opt, f.rt.Host, "", "v2", f.rt.App); err != nil {
+				if err := release.PointLive(context.Background(), nil, f.u.opt, f.rt.Host, "", "v2", f.rt.App); err != nil {
 					t.Fatal(err)
 				}
 				if rollback {
@@ -149,7 +149,7 @@ func TestR3FallbackDoubleRestart(t *testing.T) {
 				if !errors.As(err, &notUp) {
 					t.Fatal("missing crash verdict", err)
 				}
-				if err := release.PointLive(f.u.opt, f.rt.Host, "", "v1", f.rt.App); err != nil {
+				if err := release.PointLive(context.Background(), nil, f.u.opt, f.rt.Host, "", "v1", f.rt.App); err != nil {
 					t.Fatal(err)
 				}
 				if journalFailure {
@@ -210,7 +210,7 @@ func TestPlan14Fix4ExeDeniedAfterRestart(t *testing.T) {
 	if err := release.StageArtifact(f.u.opt, "", "v2", f.rt.App, []byte("new build")); err != nil {
 		t.Fatal(err)
 	}
-	if err := release.PointLive(f.u.opt, f.rt.Host, "", "v2", f.rt.App); err != nil {
+	if err := release.PointLive(context.Background(), nil, f.u.opt, f.rt.Host, "", "v2", f.rt.App); err != nil {
 		t.Fatal(err)
 	}
 	if err := rootRestartRouteWith(f.e.root.reg, u, f.u.opt, func(string) string { return "5s" }, nil, f.c)(f.rt.Host); err != nil {
@@ -425,7 +425,7 @@ func TestPlan14Fix4IncidentProductionWiring(t *testing.T) {
 				if err := release.StageArtifact(f.u.opt, "", "v2", f.rt.App, []byte("new build")); err != nil {
 					t.Fatal(err)
 				}
-				if err := release.PointLive(f.u.opt, f.rt.Host, "", "v2", f.rt.App); err != nil {
+				if err := release.PointLive(context.Background(), nil, f.u.opt, f.rt.Host, "", "v2", f.rt.App); err != nil {
 					t.Fatal(err)
 				}
 				if err := f.e.root.reg.SetVersions(f.rt.Host, "v2", "v1"); err != nil {
@@ -526,7 +526,7 @@ func TestPlan14Fix4RollbackResetFailureMatchesMain(t *testing.T) {
 	if err := release.StageArtifact(u.opt, "", "v2", f.rt.App, []byte("new build")); err != nil {
 		t.Fatal(err)
 	}
-	if err := release.PointLive(u.opt, f.rt.Host, "", "v2", f.rt.App); err != nil {
+	if err := release.PointLive(context.Background(), nil, u.opt, f.rt.Host, "", "v2", f.rt.App); err != nil {
 		t.Fatal(err)
 	}
 	u.crashNew = true
@@ -535,7 +535,7 @@ func TestPlan14Fix4RollbackResetFailureMatchesMain(t *testing.T) {
 	if !errors.As(err, &notUp) {
 		t.Fatal("missing crash verdict", err)
 	}
-	if err := release.PointLive(u.opt, f.rt.Host, "", "v1", f.rt.App); err != nil {
+	if err := release.PointLive(context.Background(), nil, u.opt, f.rt.Host, "", "v1", f.rt.App); err != nil {
 		t.Fatal(err)
 	}
 	if err := rollbackUnitRestart(f.e.root.reg, u, u.opt, func(string) string { return "5s" }, f.c)(f.rt.Host); err != nil {

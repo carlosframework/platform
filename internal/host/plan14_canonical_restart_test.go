@@ -90,7 +90,22 @@ func TestPlan14CrashedNamedUnitRollsBack(t *testing.T) {
 
 func plan14AdoptionFixture(t *testing.T) (*proofRootEnv, registry.Route, *plan14RestartUnits, rootRestartChecks, ed25519.PublicKey) {
 	t.Helper()
-	e, rt, rec, source := plan14ProofFixture(t)
+	return plan14AdoptionFixtureWith(t, []byte("x"), []byte("new build"))
+}
+
+// plan14AdoptionFixtureWith is plan14AdoptionFixture with v1's and v2's
+// bytes chosen.
+func plan14AdoptionFixtureWith(t *testing.T, v1, v2 []byte) (*proofRootEnv, registry.Route, *plan14RestartUnits, rootRestartChecks, ed25519.PublicKey) {
+	t.Helper()
+	e, rt, u, c, pub, _ := plan14AdoptionFixtureSource(t, v1, v2)
+	return e, rt, u, c, pub
+}
+
+// plan14AdoptionFixtureSource is plan14AdoptionFixtureWith with the proof
+// binding source the checks are bound to, so a test can change its store.
+func plan14AdoptionFixtureSource(t *testing.T, v1, v2 []byte) (*proofRootEnv, registry.Route, *plan14RestartUnits, rootRestartChecks, ed25519.PublicKey, *proofBindingSource) {
+	t.Helper()
+	e, rt, rec, source := plan14ProofFixtureWith(t, v1)
 	if got := e.root.observeAndRecord(rt, 15*time.Minute); got.err != nil {
 		t.Fatal(got.err)
 	}
@@ -112,9 +127,9 @@ func plan14AdoptionFixture(t *testing.T) (*proofRootEnv, registry.Route, *plan14
 	if err != nil {
 		t.Fatal(err)
 	}
-	for ver, body := range map[string]string{"v1": "x", "v2": "new build"} {
+	for ver, body := range map[string][]byte{"v1": v1, "v2": v2} {
 		m := release.Manifest{App: "console", Version: ver, Kind: "binary", Artifacts: map[string]release.Artifact{release.AdoptPlatform(): {}}}
-		if err := release.Ship(ctx, e.store, "bab", m, map[string][]byte{release.AdoptPlatform(): []byte(body)}); err != nil {
+		if err := release.Ship(ctx, e.store, "bab", m, map[string][]byte{release.AdoptPlatform(): body}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -124,7 +139,7 @@ func plan14AdoptionFixture(t *testing.T) (*proofRootEnv, registry.Route, *plan14
 	now, sleep := settleClock()
 	mem := &rollbackMemory{files: map[string][]byte{}}
 	c := rootRestartChecks{targetFile: os.Open, started: &sync.Map{}, attempts: func() (rootstate.Store, error) { return mem, nil }, rollback: source.rollback, prepareRollback: source.prepareRollback, resolve: source.resolve, host: source.forHost, ready: e.root.obs.ready, now: now, sleep: sleep}
-	return e, rt, u, c, pub
+	return e, rt, u, c, pub, source
 }
 
 func TestPlan14AdoptionCanonicalReadiness(t *testing.T) {

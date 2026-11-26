@@ -226,39 +226,54 @@ write-only and prefix-scoped, and the app's key mints none.
 
 ## 3. The scope: the core's session policy
 
-Built in `internal/objstore` (provider-neutral, no SDK), from the bucket
-in the store's record and the validated prefix. With `R` =
-`arn:aws:s3:::<bucket>/<prefix>*` and `W` = the three write actions:
+The core (`internal/objstore`, provider-neutral, no SDK) decides the scope,
+a `WriteScope` of the bucket in the store's record and the validated
+prefix, and each backend renders it into the session policy its own STS
+takes (phase 2 fixes, Paul's option 1 of 2026-11-25). With `R` =
+`arn:aws:s3:::<bucket>/<prefix>*` and `W` = the three write actions, both
+renderings share three statements (`WriteScope.scopeStatements`):
 
 ```json
-{"Version": "2012-10-17", "Statement": [
   {"Effect": "Allow", "Action": W, "Resource": R},
+  <the backend's denial of every action that is not a write>,
   {"Effect": "Deny", "Action": ["s3:*"], "NotResource": R},
-  {"Effect": "Deny", "Action": ["s3:Get*", "s3:Delete*", "s3:Replicate*", "s3:Restore*", "s3:Bypass*",
-     "s3:PutObjectV*", "s3:PutObjectR*", "s3:PutObjectL*", "s3:PutObjectT*"], "Resource": "arn:aws:s3:::*"},
   {"Effect": "Deny", "Action": ["s3:PutObject"], "Resource": "arn:aws:s3:::*",
    "Condition": {"Null": {"s3:RequestObjectTagKeys": "false"}}}
-]}
 ```
 
-The two scope Denies are what make the scope hold against a resource
-policy **(astra 1.6)**: everything outside the prefix, and every object
-action that is not a write, by family. The last Deny refuses any upload
-that carries tags at all (`x-amz-tagging`), beside the writer's Deny on
-the platform's own tag keys: AGENTS.md's "absence is not the property"
-applied to the new credential. The MinIO contract runs this exact
-document.
+**AWS** (`awsWriteSessionPolicy`, the AWS adapter): the second statement is
+`{"Effect": "Deny", "NotAction": W, "Resource": "*"}`. Everything but the
+three writes is denied by name of what is allowed, so an S3 action AWS
+adds later is denied with no change here. Phase 1 denied object action
+families instead (below), and code review round 3 found that left
+`s3:ListObjectAnnotations`, `s3:PutObjectAnnotation` and
+`s3:UpdateObjectEncryption` open to a resource policy granting the session
+directly. The evaluator test (`TestAWSWriteScopeAgainstEverySDKAction`)
+judges this document against every S3 action the pinned SDK names, its
+client's operations and the actions its operation docs name, plus names
+it does not have yet, under such a direct grant and without one.
 
-Why families and no `NotAction` (found by the MinIO contract in CI,
-2026-11-25): MinIO's STS refuses a session policy with `NotAction`, since
-it cannot marshal the empty action set that leaves, and it refuses any
-action name it does not know, accepting a wildcard only when it matches
-one it does. Each family above is accepted by both engines. Three AWS
-object actions fit no such family and stay denied only by absence:
-`s3:PutObjectAcl` (store buckets are made with ACLs disabled, so S3
-refuses it anyway), `s3:ObjectOwnerOverrideToBucketOwner` and
-`s3:InitiateReplication` (both need a replication configuration, which
-the store's own policy denies setting). A test pins that list.
+**MinIO** (`minioWriteSessionPolicy`): MinIO's STS refuses a session policy
+with `NotAction` (it cannot marshal the empty action set that leaves), and
+refuses any action name it does not know, accepting a wildcard only when it
+matches one it does (found by the MinIO contract in CI, 2026-11-25). Its
+second statement denies the object action families MinIO accepts:
+
+```json
+  {"Effect": "Deny", "Action": ["s3:Get*", "s3:Delete*", "s3:Replicate*", "s3:Restore*", "s3:Bypass*",
+     "s3:PutObjectV*", "s3:PutObjectR*", "s3:PutObjectL*", "s3:PutObjectT*"], "Resource": "arn:aws:s3:::*"}
+```
+
+What that leaves undenied by name is what MinIO has no action for, so a
+MinIO server cannot be asked for it. That is why it is MinIO's rendering
+and never AWS's. The MinIO contract runs this document. This build has no
+MinIO provisioner (§6); a future one renders with it.
+
+The scope Denies are what make the scope hold against a resource policy
+**(astra 1.6)**: everything outside the prefix, and every action that is
+not a write. The last Deny refuses any upload that carries tags at all
+(`x-amz-tagging`), beside the writer's Deny on the platform's own tag keys:
+AGENTS.md's "absence is not the property" applied to the new credential.
 
 The prefix is validated before it goes near a policy:
 
@@ -313,11 +328,16 @@ seconds of steps 5 to 7. It is never logged, recorded or returned.
 ## 6. Provider boundary
 
 - **Core** (`internal/objstore/writecred.go`): the prefix and lifetime
-  rules, the session policy, the writer's name and policy, the state
-  object, the walks. No SDK.
-- **AWS adapter** (`internal/objstore/aws_writecred.go`): creating the
-  writer, the single-use key and `GetFederationToken`. STS client from
+  rules, the scope (`WriteScope` and the statements every rendering
+  shares), the writer's name and policy, the state object, the walks. No
+  SDK.
+- **AWS adapter** (`internal/objstore/aws_writecred.go`): AWS's rendering
+  of the scope (`awsWriteSessionPolicy`, §3), creating the writer, the
+  single-use key and `GetFederationToken`. STS client from
   `internal/rootaws` (`LoadStaticConfig`, the bounded transport).
+- **MinIO rendering** (`internal/objstore/minio_writecred.go`, no SDK):
+  `minioWriteSessionPolicy`, which the MinIO contract runs and a future
+  MinIO provisioner would send.
 - **S3-compatible stores** (a record with an `endpoint`): refused with
   409 `write_credentials_unsupported`, saying a write credential needs AWS
   S3 and STS. The console also refuses to boot with both
@@ -329,9 +349,10 @@ seconds of steps 5 to 7. It is never logged, recorded or returned.
 - **MinIO contract.** MinIO's STS `AssumeRole`, signed with a MinIO
   user's key, takes a session policy and grants the intersection of the
   user's policy and it. The CI step creates a MinIO user carrying the
-  writer policy's shape and proves the core's session policy on a real
-  policy engine. A future MinIO provisioner implements the same
-  `MintSession` seam with that call.
+  writer policy's shape and proves MinIO's rendering of the core's scope
+  (`minioWriteSessionPolicy`, §3) on a real policy engine. A future MinIO
+  provisioner implements the same `MintSession` seam with that call and
+  that rendering.
 
 The provisioner seam gains two methods:
 
@@ -339,9 +360,11 @@ The provisioner seam gains two methods:
 // EnsureWriter creates the writer user under the store boundary if absent
 // and writes its inline policy (an overwrite).
 EnsureWriter(ctx context.Context, name, path, policy string) error
-// MintSession mints a temporary credential for user, narrowed by the IAM
-// session policy policy, lasting ttl, through a single-use key.
-MintSession(ctx context.Context, user, policy string, ttl time.Duration) (Session, error)
+// MintSession mints a temporary credential for user, narrowed to scope by
+// a session policy the backend renders for its own engine (§3), lasting
+// ttl. The AWS adapter renders awsWriteSessionPolicy and calls STS through
+// a single-use key.
+MintSession(ctx context.Context, user string, scope WriteScope, ttl time.Duration) (Session, error)
 ```
 
 `DeleteUser` removes the writer as it removes a store user.
@@ -493,12 +516,15 @@ What it costs and why it is safe:
   grant; teardown removing the writer and state; the AWS adapter against
   stub IAM and STS clients; the doors and the CLI.
 - Policy evaluation: a small IAM evaluator in the tests, over the
-  boundary, the writer's policy, the session policy and a resource policy
-  naming the session, proving a write credential cannot read, list,
+  boundary, the writer's policy, AWS's session policy and a resource
+  policy naming the session, proving a write credential cannot read, list,
   delete, tag, write outside its prefix, write another store or a
-  deployment bucket, and that a revocation cuts it off.
+  deployment bucket, and that a revocation cuts it off. Phase 2 fixes:
+  the same against every S3 action the pinned SDK names and names it does
+  not have yet, under a resource policy granting the session everything,
+  and a test of the evaluator's NotAction itself.
 - MinIO contract (`.amadan/ci.d/30-minio-contract`): a real session from
-  MinIO's STS narrowed by the core's session policy, against a user with
+  MinIO's STS narrowed by MinIO's rendering of the scope, against a user with
   the writer's policy: put and multipart under the prefix succeed; read,
   head, list, delete, tag, put outside the prefix, put tagged and put to
   another bucket are denied.
@@ -508,7 +534,9 @@ What it costs and why it is safe:
 - The phase gate: both doors refuse in phase 1. The floor: the first mint
   writes it before the writer; `adoptHost` refuses a console build without
   the marker while it exists, and admits one with it, or any build while
-  it does not.
+  it does not. Phase 2 fixes: `release.PointLive` refuses the same on
+  every path (§14), with a witness per path, a floor-read failure on each,
+  and a guard test over the module's source.
 
 ## 12. Stopped after code round 2: named-unit recovery and the floor
 
@@ -567,3 +595,158 @@ fixed and reviewed.**
    STS refuses `NotAction`. Section 3 changes to match.
 
 Both are listed in `docs/superpowers/notes/store-write-credential-followups.md`.
+
+**Status on `store-write-credential-phase2-fixes` (2026-11-25): both fixed.**
+P1 2: §3, no finding in three Astra rounds. P1 1: §14, every repoint
+through `PointLive`'s floor admission. Round 2 stopped under stopping rule
+2 on a related family (a transient floor read poisoning an untried build);
+Paul chose option A, one abort rule (`release.AbortBeforeEffect`, §14), and
+Astra round 3 found no P1 (READY AFTER FIXES; its one P2, the guard's
+result types, is fixed). Phase 2 stays off until Paul's go.
+
+## 14. Phase 2 fixes: one floor admission for every repoint (option A)
+
+Branch `store-write-credential-phase2-fixes`. The phase gate stays closed
+(`writeCredentialsReleasedPhase` is still 1); switching it on is a later
+change with Paul's go.
+
+**The one admission.** `release.PointLive(ctx, floor, optDir, host, acct,
+ver, app, ...)` is the only way a live link moves. It asks
+`admitConsoleFloor` first and swaps through the unexported `pointLive`
+only when that admits. The rule is §10's, unchanged: when the staged
+build's Go program is the console, the floor key exists (a one-key bounded
+listing; the body is never read) and the staged bytes lack the marker,
+nothing moves and the answer is a `*ConsoleFloorError`
+(`errors.Is(err, release.ErrConsoleFloor)`). A floor read that fails, or
+no store to read it from, refuses a console build too; any other program
+is admitted whatever the store says. Because every caller must hand
+`PointLive` a store, the compiler finds every path; the guard below finds
+any that writes the link itself.
+
+**Every path that can make a box run a different console build,** found by
+reading every caller of `PointLive` and every writer of a live link:
+
+| Path | Where | How it meets the floor |
+|---|---|---|
+| Adoption, forward | `release/adopt.go` `adoptHost` | `consoleFloorAdmits` early (skips the converge and history attempt), then `PointLive` with the pass's store |
+| Adoption, D1 rollback to the running build | `adopt.go`, after a failed restart | `PointLive` with the pass's store; a refusal is "could not roll the symlink back", so nothing is started |
+| D1 process-group rollback | `release/rollback.go` `rollbackGroup` | `PointLive` with the pass's store, per sibling |
+| Held stage publish, and its restore | `release/materializeheld.go` `publishHeld`, `restoreLive` | `PointLive` with the stage's store |
+| Named-unit recovery, stopped unit | `host/namedrecovery.go` `repair` | `PointLive` with the proof binding source's deployment store |
+| Named-unit recovery, active unit | `host/namedrecovery_active.go` `recover` | `release.CheckConsoleFloor` before the rollback attempt is captured, then `PointLive` |
+| Root rollback resume | `host/rootrollback_resume.go` `resumeRootRestart` | `rootRestartChecks.repointLive`: `PointLive` with the same source's store |
+| Root history rollback | `host/roothistory_recovery.go` `resumeHistoryRestart` | the same |
+
+Paths that do not repoint, checked:
+
+- A cold wake's materialize (`activator` `ensureLiveLink` →
+  `release.MaterializeHost`) runs `PassFilter`, so it is adoption, above.
+- `carlos bootstrap` creates `/opt/carlos/live` and puts nothing in it.
+- `carlos system update` and `system apply` install the platform binary
+  and its units, not a route's build.
+- The offline move landing (`movesoffline_land.go` `liveNotSealed`) reads
+  the link and never changes it.
+- An isolated instance's own `live/` (`instancectl` `ensureExe`) links to
+  the host's live link, never to a build, so it follows `PointLive`.
+- A restart of the build the link already names (active recovery's
+  `before == target`, `carlos adopt -restart-only`, D1's start after an
+  admitted rollback) runs the same build.
+
+**What a refusal leaves: the abort rule (Paul's choice A, 2026-11-25).** An
+attempt the floor refused before any effect, a failed floor read included,
+is cancelled from root's local state only. The cancellation never needs
+the deployment store, and nothing is recorded as a refusal of a build that
+ran. The rule lives in one function, `release.AbortBeforeEffect(err,
+undo...)`: every path whose repoint `PointLive` can refuse passes
+`PointLive`'s error through it, with the undo of whatever it recorded for
+the attempt before the swap. Only for `ErrConsoleFloor` do the undos run,
+each one even if another failed; any other error passes through untouched,
+because a repoint that failed otherwise may have moved the link.
+
+| Path | Recorded before the swap | Undo |
+|---|---|---|
+| Adoption under root history (`repointFailed`) | the history attempt (`begin`), and the rollback attempt `Prepare` captured | `RootHistoryPass.undo`: the host's `Abort` puts the rollback journal back as `Prepare` found it and drops the capture's capability, then the history attempt is settled with no refusal. Both are local; the old `abandon` re-read the deployment record first (Astra round 2) and is gone |
+| Active named-unit recovery | the rollback attempt it captured | `abandonRollbackCapture`: the journal as it was, the capability gone |
+| Root's rollback resume (`resumeRootRestart`) | the attempt's `Recovering` mark | the journal written back as it was; the attempt is also no longer settled by the resume's deferred settle, so the next resume retries |
+| Root's history rollback (`resumeHistoryRestart`) | the attempt's `Recovering` mark | the journal written back as it was |
+| Adoption without root history, adoption's D1 rollback, the D1 group, held publish and its restore, stopped-unit repair | nothing | none: they call the rule with no undo |
+
+Why no other path needs it: these are every caller of `PointLive`, and the
+compiler and the guard keep it so. A path that records nothing before its
+swap has nothing to cancel. Whatever those paths record after a refusal is
+about a build that did run: D1's poisoned version and refusals name the
+build whose restart failed, and the held stage's binding refusal names
+bytes that were published and then failed their second bind. Adoption's
+early `consoleFloorAdmits` and active recovery's `CheckConsoleFloor` refuse
+before anything is recorded. Superseding an older unsettled attempt in
+active recovery settles that older attempt, which ran; it is not part of
+the refused one.
+
+**The guard.** `TestEveryRepointPassesTheConsoleFloor`
+(`internal/release/consolefloor_guard_test.go`) reads every non-test Go file
+in the module. Two rules:
+
+- The bare swap. Every occurrence of the identifier `pointLive` in package
+  `release` outside `PointLive`'s body, in any declaration (a call, a
+  function value, a package-level alias such as `var repoint = pointLive`),
+  and any `go:linkname` naming it anywhere, fails. An unexported function
+  is reachable from its own package only by its identifier and from any
+  other only by `go:linkname`, so this rule is complete, not a heuristic.
+- The second door. Any call that puts a live-link path where a link or file
+  is written fails: the destination of `os.Symlink`, `os.Rename`, `os.Link`,
+  their `unix` and `syscall` forms or `instancefs.RenameBetween*`, or a
+  parameter of any module function that carries its argument there. A
+  live-link path is an expression naming `LiveLink`, `liveDir`, `liveLink`
+  or a `live` path segment, a local assigned from one, a call to a function
+  that returns one (a named result too), or one carried through a
+  concatenation, a path call, a conversion, a directory's descriptor or a
+  module function that passes its argument through to its result.
+  Summaries (writing parameters, pass-through parameters, live returns) are
+  found to a fixpoint across the module. Imports resolve through their
+  local names. Calls resolve by name, without types: a function by its
+  package, a method by its name within the caller's package. Return
+  summaries are kept only for functions returning a `string` or an
+  `*os.File`, however spelt: result types resolve through the module's type
+  declarations (aliases and defined types) and the file's imports, and a
+  conversion to a module type carries a path like `string(x)`. A field of a
+  value is not a live path, so a struct that holds one in a field is data.
+
+What each rule establishes differs (Astra round 3). The first makes the
+bare swap unreachable: nothing can move a link through `pointLive` without
+passing the floor. It cannot stop new code from writing the live link
+itself with `os.Rename` or `os.Symlink`; only the second rule detects that,
+and it is a source scan, complete for direct calls of module functions but
+not for function values, interfaces or reflection.
+
+The one function it flags today is `instancectl`'s `ensureExe`, an isolated
+instance's own `live/` linking to the host's live link, allowed by name
+with that reason. Its self-test covers a write inline, through a local, an
+aliased `os`, a directory descriptor, a helper, a method, another package's
+helper, a helper that returns the path, a named result, a pass-through
+helper, a result typed as an alias of `string`, a type defined over it, an
+`*os.File` spelt through an aliased import, a package-level alias of the
+swap and a `go:linkname` to it.
+
+**Witnesses**, each with a floor and a console build from before it, a
+floor read that fails, and (host) a no-floor control:
+`TestPointLiveIsTheConsoleFloor`, `TestAdoptionForwardFloorReadFailureRefuses`,
+`TestBoxRefusesAPreFloorConsole`, `TestD1RollbackMeetsTheConsoleFloor`,
+`TestRollbackGroupMeetsTheConsoleFloor`, `TestHeldStageMeetsTheConsoleFloor`,
+`TestHeldRestoreThroughPublishMeetsTheConsoleFloor` (release), and
+`TestNamedRepairMeetsTheConsoleFloor`,
+`TestNamedActiveRecoveryMeetsTheConsoleFloor`,
+`TestRootRollbackResumeMeetsTheConsoleFloor`,
+`TestRootHistoryRollbackMeetsTheConsoleFloor` (host), each with a no-floor
+control on the same console builds. All of them fail with the admission
+disabled. The abort rule: `TestAdoptionOutageThroughTheSwapLeavesNoPoison` (with
+production's `Prepare`, `Abort` and history callbacks) and
+`TestNamedActiveRecoveryOutageThroughTheSwapLeavesNoPoison` take the
+deployment store down at the swap's floor read and keep it down through
+the cleanup, run root's resume, and retry the same build once the store
+answers; `TestRootRollbackResumeOutageLeavesTheJournal` and
+`TestRootHistoryRollbackOutageLeavesTheJournal` refuse a resume's rollback
+at an outage, check the journal is as it was, and roll back once the store
+answers. All four fail with the rule disabled.
+
+**The session policy** (§3): the core's `WriteScope`, rendered by AWS with
+`NotAction` and by MinIO with action families.

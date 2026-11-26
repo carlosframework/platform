@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"sync"
 
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/release"
@@ -18,7 +19,48 @@ type historyRollbackLink struct {
 	Independent  bool
 }
 
+// preparedCapture is what linkRootHistory's Prepare captured for one
+// history attempt, kept so Abort can undo it from local state alone.
+type preparedCapture struct {
+	attempt rollbackAttempt
+	journal []byte // the journal just before the capture; nil: none
+}
+
 func linkRootHistory(h *release.RootHistoryPass, checks rootRestartChecks, optDir string, getenv func(string) string) {
+	var mu sync.Mutex
+	prepared := map[string]preparedCapture{}
+	// Abort undoes Prepare for a history attempt the console floor refused
+	// before any effect (release.AbortBeforeEffect): the rollback journal
+	// goes back to what it held before the capture and the capture's
+	// capability goes. Root's own attempts store only, never the deployment
+	// store. A capture this pass did not make, or a journal that has moved
+	// on to another attempt, is left alone.
+	h.Abort = func(ctx context.Context, binding release.HistoryBinding, id string) error {
+		mu.Lock()
+		p, ok := prepared[id]
+		delete(prepared, id)
+		mu.Unlock()
+		if !ok {
+			return nil
+		}
+		s, err := checks.attempts()
+		if err != nil {
+			return err
+		}
+		defer s.Close()
+		unlock, err := s.Lock(ctx, rollbackHostKey(binding.Host)+".lock")
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		current, err := readRollbackAttempt(s, binding.Host)
+		if errors.Is(err, os.ErrNotExist) || err == nil && current.ID != p.attempt.ID {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		return abandonRollbackCapture(s, p.attempt, p.journal)
+	}
 	h.Prepare = func(ctx context.Context, binding release.HistoryBinding, attempt release.HistoryAttempt, identity hostwrite.Identity) error {
 		b, err := checks.host(ctx, binding.Host)
 		if err != nil {
@@ -45,8 +87,20 @@ func linkRootHistory(h *release.RootHistoryPass, checks rootRestartChecks, optDi
 		if err != nil || live != release.VersionPath(optDir, binding.Account, b.Version, binding.App) {
 			return errors.Join(err, os.ErrPermission)
 		}
-		_, err = captureRollback(s, b, checks.now(), unitSettleTimeout(getenv), release.VersionPath(optDir, binding.Account, attempt.Version, binding.App), identity, historyRollbackLink{Binding: binding, Attempt: attempt})
-		return err
+		journal, err := s.Read(rollbackJournalKey(binding.Host))
+		if errors.Is(err, os.ErrNotExist) {
+			journal = nil
+		} else if err != nil {
+			return err
+		}
+		captured, err := captureRollback(s, b, checks.now(), unitSettleTimeout(getenv), release.VersionPath(optDir, binding.Account, attempt.Version, binding.App), identity, historyRollbackLink{Binding: binding, Attempt: attempt})
+		if err != nil {
+			return err
+		}
+		mu.Lock()
+		prepared[attempt.ID] = preparedCapture{attempt: captured, journal: journal}
+		mu.Unlock()
+		return nil
 	}
 }
 
@@ -208,12 +262,16 @@ func resumeHistoryRestart(ctx context.Context, sys unitSystem, optDir string, ge
 		} else if p.ActiveState != "failed" && p.MainPID != 0 && !a.Failed {
 			return os.ErrPermission
 		}
+		before := a
 		a.Recovering = true
 		if err := writeRollbackState(s, rollbackJournalKey(a.Host), a); err != nil {
 			return err
 		}
 		if live != previous {
-			return release.PointLive(optDir, a.Host, old.Route.Account, old.Version, old.Route.App)
+			// A floor refusal puts the journal back as it was: this rollback
+			// never ran (release.AbortBeforeEffect).
+			return release.AbortBeforeEffect(checks.repointLive(ctx, optDir, a.Host, old.Route.Account, old.Version, old.Route.App),
+				func() error { return writeRollbackState(s, rollbackJournalKey(before.Host), before) })
 		}
 		return nil
 	})

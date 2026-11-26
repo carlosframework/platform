@@ -45,7 +45,7 @@ func TestPlan14RollbackCrashResume(t *testing.T) {
 				if err := writeRollbackState(s, rollbackJournalKey(rt.Host), a); err != nil {
 					t.Fatal(err)
 				}
-				if err := release.PointLive(u.opt, rt.Host, rt.Account, "v1", rt.App); err != nil {
+				if err := release.PointLive(context.Background(), nil, u.opt, rt.Host, rt.Account, "v1", rt.App); err != nil {
 					t.Fatal(err)
 				}
 				if boundary == "rollback running" {

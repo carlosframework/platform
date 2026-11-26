@@ -112,7 +112,7 @@ func fix5Run(t *testing.T, kind, history string, main bool) []fix5Result {
 		if err := release.StageArtifact(f.u.opt, "", "v2", f.rt.App, []byte("new build")); err != nil {
 			t.Fatal(err)
 		}
-		if err := release.PointLive(f.u.opt, f.rt.Host, "", "v2", f.rt.App); err != nil {
+		if err := release.PointLive(context.Background(), nil, f.u.opt, f.rt.Host, "", "v2", f.rt.App); err != nil {
 			t.Fatal(err)
 		}
 		if err := f.e.root.reg.SetVersions(f.rt.Host, "v2", "v1"); err != nil {
@@ -145,7 +145,7 @@ func fix5Run(t *testing.T, kind, history string, main bool) []fix5Result {
 		if err := release.StageArtifact(f.u.opt, account, "v2", f.rt.App, []byte("new build")); err != nil {
 			t.Fatal(err)
 		}
-		if err := release.PointLive(f.u.opt, f.rt.Host, account, "v2", f.rt.App); err != nil {
+		if err := release.PointLive(context.Background(), nil, f.u.opt, f.rt.Host, account, "v2", f.rt.App); err != nil {
 			t.Fatal(err)
 		}
 		m := release.Manifest{App: f.rt.App, Version: "v3", Kind: "binary", Artifacts: map[string]release.Artifact{release.AdoptPlatform(): {}}}

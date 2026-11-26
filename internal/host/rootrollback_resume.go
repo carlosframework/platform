@@ -79,7 +79,15 @@ func resumeRootRestart(ctx context.Context, sys unitSystem, optDir string, geten
 	if a.ID != expected.ID {
 		return errors.Join(err, os.ErrPermission)
 	}
-	defer func() { result = errors.Join(result, settleRollbackAttempt(s, a)) }()
+	defer func() {
+		// A rollback the console floor refused before any effect never ran
+		// (release.AbortBeforeEffect put the journal back): the attempt is
+		// left unsettled for the next resume to try again, not given up.
+		if errors.Is(result, release.ErrConsoleFloor) {
+			return
+		}
+		result = errors.Join(result, settleRollbackAttempt(s, a))
+	}()
 	if err != nil {
 		return err
 	}
@@ -117,12 +125,16 @@ func resumeRootRestart(ctx context.Context, sys unitSystem, optDir string, geten
 		} else if p.ActiveState != "failed" && p.MainPID != 0 && !a.Failed {
 			return os.ErrPermission
 		}
+		before := a
 		a.Recovering = true
 		if err := writeRollbackState(s, rollbackJournalKey(a.Host), a); err != nil {
 			return err
 		}
 		if live != old {
-			return release.PointLive(optDir, a.Host, b.Route.Account, b.Version, b.Route.App)
+			// A floor refusal puts the journal back as it was: this rollback
+			// never ran (release.AbortBeforeEffect).
+			return release.AbortBeforeEffect(checks.repointLive(ctx, optDir, a.Host, b.Route.Account, b.Version, b.Route.App),
+				func() error { return writeRollbackState(s, rollbackJournalKey(before.Host), before) })
 		}
 		return nil
 	})

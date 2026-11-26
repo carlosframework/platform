@@ -134,7 +134,7 @@ func TestStaleCopyARegistryRowNamesIsNotOverwritten(t *testing.T) {
 
 func TestStaleCopyALiveLinkNamesIsNotOverwritten(t *testing.T) {
 	f := newReuseFixture(t)
-	if err := PointLive(f.opt, "h2.example.com", "bab", "v2", "myapp"); err != nil {
+	if err := pointLive(f.opt, "h2.example.com", "bab", "v2", "myapp"); err != nil {
 		t.Fatal(err)
 	}
 	f.assertRefused(t, f.pass(t), ErrVersionReused.Error())

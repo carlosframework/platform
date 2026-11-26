@@ -55,7 +55,7 @@ func TestPlan14Incident20261006WithLedger(t *testing.T) {
 			if err := release.StageArtifact(u.opt, rt.Account, "v2", rt.App, []byte("new build")); err != nil {
 				t.Fatal(err)
 			}
-			if err := release.PointLive(u.opt, rt.Host, rt.Account, "v2", rt.App); err != nil {
+			if err := release.PointLive(context.Background(), nil, u.opt, rt.Host, rt.Account, "v2", rt.App); err != nil {
 				t.Fatal(err)
 			}
 			u.props.ActiveState, u.props.SubState, u.props.MainPID = "failed", "failed", 0
@@ -144,7 +144,7 @@ func TestPlan14SignedNamedRecoveryAuthority(t *testing.T) {
 				if err := release.StageArtifact(u.opt, "bap", "v1", rt.App, []byte("foreign")); err != nil {
 					t.Fatal(err)
 				}
-				if err := release.PointLive(u.opt, rt.Host, "bap", "v1", rt.App); err != nil {
+				if err := release.PointLive(context.Background(), nil, u.opt, rt.Host, "bap", "v1", rt.App); err != nil {
 					t.Fatal(err)
 				}
 			case "record changes":
