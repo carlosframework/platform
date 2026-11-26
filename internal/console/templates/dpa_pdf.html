@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+{{if .Base}}<base href="{{.Base}}">
+{{end}}<title>Data processing agreement</title>
+<style>
+body { font: 10.5pt/1.5 Georgia, 'Times New Roman', serif; color: #111; margin: 0; }
+h1 { font: 700 22pt/1.2 Helvetica, Arial, sans-serif; margin: 0 0 4pt; }
+.ver { color: #555; margin: 0 0 18pt; }
+h2 { font: 700 12pt Helvetica, Arial, sans-serif; margin: 18pt 0 6pt; }
+h3 { font: 700 10.5pt Helvetica, Arial, sans-serif; margin: 12pt 0 4pt; }
+a { color: inherit; }
+.parties { display: grid; grid-template-columns: 7em 1fr; gap: 4pt 12pt; border: 1px solid #ccc; padding: 10pt; margin-bottom: 18pt; break-inside: avoid; }
+.parties b { font-family: Helvetica, Arial, sans-serif; font-size: 9pt; text-transform: uppercase; letter-spacing: .06em; color: #555; }
+.exec { break-before: page; }
+code { font: 9pt ui-monospace, Menlo, monospace; word-break: break-all; }
+.hint { font-size: 9pt; color: #555; }
+</style>
+</head>
+<body>
+<h1>Data processing agreement</h1>
+<p class="ver">Version {{.Version}}</p>
+<h2>The parties</h2>
+<div class="parties"><b>Processor</b><span>{{.Processor}}</span>
+<b>Customer</b><span>{{.LegalName}}{{range .AddressLines}}<br>{{.}}{{end}}<br>{{.Country}}</span></div>
+<div class="agreement">
+{{.Body}}
+</div>
+<section class="exec">
+<h2>Acceptance</h2>
+<p>Accepted electronically in the {{.Console}} console by {{.AcceptedBy}}, on {{.Date}} at {{.Time}} UTC.</p>
+<p>For the customer: {{.SignerName}}, {{.SignerRole}}, {{.LegalName}}.</p>
+<p>For the processor: {{.Signatory}}. The agreement was formed when the customer accepted it.</p>
+<p>Agreement text: {{.URL}}</p>
+<p>Fingerprint of the text (SHA-256): <code>{{.SHA256}}</code></p>
+<p class="hint">The fingerprint changes if a single character of the agreement changes, so it proves which text was accepted.</p>
+<p>Record {{.RecordID}} in the {{.Console}} console.</p>
+</section>
+</body>
+</html>

@@ -861,6 +861,7 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /a/{sqid}/index":                                     claimRead("renders the account's sections as a phone index"),
 	"route GET /a/{sqid}/settings":                                  claimRead("renders account settings"),
 	"route GET /a/{sqid}/settings/dpa":                              claimRead("renders the account's data processing agreement record; writes nothing"),
+	"route GET /a/{sqid}/settings/dpa.pdf":                          claimRead("answers the account's executed data processing agreement as a PDF from the PDF engine; writes no app records, sidecars or bucket objects; the 502 path's page render updates the last-account pointer as the record page does"),
 	"route GET /a/{sqid}/plan/keep":                                 claimRead("renders the keep page (plans 4d) from the plan row, lapse items and an inventory read; writes nothing"),
 	"route GET /a/{sqid}/team":                                      claimRead("renders members and invites"),
 	"route GET /a/{sqid}/trash":                                     claimRead("lists trashed apps; purge is the trash/delete door"),

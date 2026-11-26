@@ -1171,8 +1171,12 @@ type Server struct {
 	// at its own server. dpaAcceptHook, when set (tests only), runs in
 	// handleDPAAccept after its checks and before the acceptance is
 	// recorded (dpapane.go).
-	legalHTTP       *http.Client
-	dpaAcceptHook   func()
+	legalHTTP     *http.Client
+	dpaAcceptHook func()
+	// dpaPDFHTTP posts the DPA PDF's HTML to the PDF engine
+	// (dpapdfroute.go): newDPAPDFClient, set in NewServer; a test may
+	// replace it.
+	dpaPDFHTTP      *http.Client
 	alertSeal       atomic.Pointer[connectorSeal]
 	alertTests      alertTestWindow
 	alertClock      func() time.Time
@@ -2081,6 +2085,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		billing:     newBillingRuntime(cfg.Billing),
 		seen:        map[string]time.Time{},
 		legalHTTP:   newLegalHTTPClient(),
+		dpaPDFHTTP:  newDPAPDFClient(),
 	}
 	s.initMedia()
 	if capacity, err := parseHACapacityConfig(cfg.HACapacityConfig, cfg.HARegions, cfg.HomeRegion); err != nil {

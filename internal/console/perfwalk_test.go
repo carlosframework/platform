@@ -529,6 +529,9 @@ func perfTargets(fx *consoleFixture) map[string][]perfTarget {
 	for _, p := range []string{"billing", "billing/continue", "billing/done"} {
 		m["GET /a/{sqid}/"+p] = []perfTarget{{Path: fx.path("/" + p), Expect: http.StatusNotFound}}
 	}
+	// The walk's world has no PDF engine (and the owner no acceptance), so
+	// the DPA PDF answers the plain 404 before any render (dpapdfroute.go).
+	m["GET /a/{sqid}/settings/dpa.pdf"] = []perfTarget{{Path: fx.path("/settings/dpa.pdf"), Expect: http.StatusNotFound}}
 	// GET /upgrade has no parameter but is gated the same way (billingpage.go).
 	m["GET /upgrade"] = []perfTarget{{Path: "/upgrade", Expect: http.StatusNotFound}}
 	// The operator billing pages answer the missing-route 404 with billing

@@ -93,8 +93,9 @@ func dpaObjectText(privacyAddress string) string {
 
 // dpaAcceptEmail is the confirmation sent to the accepting owner
 // (dpa.email.subject and dpa.email.body). A multi-line address is written
-// on one line, its lines joined by commas.
-func dpaAcceptEmail(doc *LegalDocument, lh *Letterhead, a DPAAcceptance, recordURL string) (subject, body string) {
+// on one line, its lines joined by commas. pdfURL, when set (a PDF engine
+// is configured), adds email.pdf_line after the record link.
+func dpaAcceptEmail(doc *LegalDocument, lh *Letterhead, a DPAAcceptance, recordURL, pdfURL string) (subject, body string) {
 	at := a.AcceptedAt.UTC()
 	address := strings.Join(strings.Split(a.Address, "\n"), ", ")
 	subject = "Data processing agreement accepted for " + a.LegalName
@@ -104,9 +105,18 @@ func dpaAcceptEmail(doc *LegalDocument, lh *Letterhead, a DPAAcceptance, recordU
 		"Accepted by: " + a.SignerName + ", " + a.SignerRole + " (" + a.AcceptedBy + ")\n" +
 		"Agreement: " + doc.URL + "\n" +
 		"Fingerprint of the text: " + doc.SHA256 + "\n\n" +
-		"The record is in your account settings: " + recordURL + "\n\n" +
+		"The record is in your account settings: " + recordURL + "\n" + dpaEmailPDFLine(pdfURL) + "\n" +
 		"Questions: " + lh.PrivacyAddress
 	return subject, body
+}
+
+// dpaEmailPDFLine is email.pdf_line and its line break, or nothing when
+// there is no PDF to download.
+func dpaEmailPDFLine(pdfURL string) string {
+	if pdfURL == "" {
+		return ""
+	}
+	return "Download it as a PDF: " + pdfURL + "\n"
 }
 
 // dpaForm is the acceptance form as typed.
@@ -401,7 +411,12 @@ func (s *Server) handleDPAAccept(w http.ResponseWriter, r *http.Request) {
 	// acceptance row and nowhere else.
 	s.audit(acct, "", addr, "dpa.accept", "version "+doc.Version)
 
-	subject, body := dpaAcceptEmail(doc, lh, a, s.cfg.Origin+settings+"/dpa")
+	// Both links are the console's own origin, never the request's Host.
+	pdfURL := ""
+	if s.cfg.PDFEngine != "" {
+		pdfURL = s.cfg.Origin + dpaPDFURL(acct.Sqid)
+	}
+	subject, body := dpaAcceptEmail(doc, lh, a, s.cfg.Origin+settings+"/dpa", pdfURL)
 	mctx, cancel := context.WithTimeout(ctx, dpaMailTimeout)
 	defer cancel()
 	if _, err := s.deliver(mctx, addr, subject, body, dpaMailKeymailShare); err != nil {

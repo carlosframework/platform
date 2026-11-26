@@ -64,6 +64,8 @@ func TestSwitcherChromeIsInlineSVGNotTextGlyphs(t *testing.T) {
 // sameOriginAssetTags is the exact shape it may use. The demo claim page
 // may load only its embedded demo_claim.js through the same asset helper.
 // Its shared console styles are inline and covered by an exact CSP hash.
+// The DPA PDF's page header (dpa_pdf_header.html) may carry its one logo
+// image, whose src is always a data: URI built in dpapdf.go.
 func TestConsoleTemplatesFetchNothingOffOrigin(t *testing.T) {
 	err := fs.WalkDir(tmplFS, ".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -111,6 +113,32 @@ func TestConsoleTemplatesOffOriginCheckRefusesLiteralURLsInTheShell(t *testing.T
 	}
 }
 
+// The DPA PDF header's allowance is its one logo tag, exactly: another image,
+// a second logo tag, or the logo tag in another template still fails.
+func TestConsoleTemplatesOffOriginCheckAllowsOnlyThePDFLogo(t *testing.T) {
+	header, err := tmplFS.ReadFile("templates/dpa_pdf_header.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(header), dpaPDFHeaderLogoTag) {
+		t.Fatal("dpa_pdf_header.html no longer has the logo tag the allowance names")
+	}
+	if got := offOriginFetches("templates/dpa_pdf_header.html", string(header)); len(got) != 0 {
+		t.Fatalf("the shipped dpa_pdf_header.html should pass, found %q", got)
+	}
+	for _, tc := range []struct{ name, path, src string }{
+		{"https image", "templates/dpa_pdf_header.html", string(header) + `<img src="https://example.com/x.png">`},
+		{"second logo tag", "templates/dpa_pdf_header.html", string(header) + dpaPDFHeaderLogoTag},
+		{"logo tag in another template", "templates/dpa_pdf.html", dpaPDFHeaderLogoTag},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := offOriginFetches(tc.path, tc.src); len(got) == 0 {
+				t.Errorf("%s passed the off-origin check", tc.name)
+			}
+		})
+	}
+}
+
 // offOriginFetches returns every banned spelling found in a template.
 func offOriginFetches(path, src string) []string {
 	banned := []string{
@@ -132,6 +160,9 @@ func offOriginFetches(path, src string) []string {
 	}
 	if path == "templates/demo_claim.html" {
 		src = strings.ReplaceAll(src, `<script src="{{asset "demo_claim.js"}}"></script>`, "")
+	}
+	if path == "templates/dpa_pdf_header.html" {
+		src = strings.Replace(src, dpaPDFHeaderLogoTag, "", 1)
 	}
 	var found []string
 	for _, bad := range banned {
@@ -155,6 +186,11 @@ var sameOriginAssetTags = func() *regexp.Regexp {
 		`<link` + attr + `\s+href=` + asset + attr + `\s*/?>` +
 			`|<script` + attr + `\s+src=` + asset + attr + `\s*>`)
 }()
+
+// dpaPDFHeaderLogoTag is the DPA PDF header's logo image, exactly. Its
+// LogoURL is a template.URL that renderDPAPDF only ever sets to a data: URI
+// (TestDPAPDFLogoIsDataURIImage).
+const dpaPDFHeaderLogoTag = `<img src="{{.LogoURL}}" alt="{{.Entity}}" style="display: block; max-height: 28pt; max-width: 3in;">`
 
 var iconCall = regexp.MustCompile(`{{\s*icon\s+"([^"]*)"\s*}}`)
 

@@ -515,7 +515,7 @@ func TestDPAAcceptEmailCopy(t *testing.T) {
 	lh := &Letterhead{Entity: "Example Hosting Limited", PrivacyAddress: "privacy@example.com"}
 	a := DPAAcceptance{LegalName: "Shop Limited", Address: "1 Main Street\nDublin", Country: "IE",
 		SignerName: "Ada Lovelace", SignerRole: "Director", AcceptedBy: "ada@example.com", AcceptedAt: at}
-	subject, body := dpaAcceptEmail(doc, lh, a, "https://console.example.com/a/bab/settings/dpa")
+	subject, body := dpaAcceptEmail(doc, lh, a, "https://console.example.com/a/bab/settings/dpa", "")
 	if want := oplDeck(t, "DPA-C42", "legal_name", "Shop Limited"); subject != want {
 		t.Errorf("subject = %q, want %q", subject, want)
 	}

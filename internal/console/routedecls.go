@@ -119,6 +119,7 @@ var routeDecls = []routeDecl{
 	{Pattern: "POST /a/{sqid}/store/apply", Handler: (*Server).handleStoreApplyPage},
 	{Pattern: "POST /a/{sqid}/dpa/accept", Handler: (*Server).handleDPAAccept},
 	{Pattern: "GET /a/{sqid}/settings/dpa", Handler: (*Server).handleDPARecord},
+	{Pattern: "GET /a/{sqid}/settings/dpa.pdf", Handler: (*Server).handleDPAPDF},
 	{Pattern: "GET /fleet/metrics", Handler: (*Server).handleFleetMetrics},
 	// Fleet alerts (alertpages.go): the operator pages, same gate. Their
 	// writes are registered without a method, as the economics doors below

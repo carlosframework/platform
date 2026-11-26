@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"></head>
+<body style="margin: 0;">
+<div style="box-sizing: border-box; width: 100%; padding: 0.3in 0.8in 0; font-family: Helvetica, Arial, sans-serif; font-size: 8pt; color: #555; -webkit-print-color-adjust: exact;">
+<div style="display: flex; justify-content: space-between; gap: 12pt; border-top: 1px solid #999; padding-top: 6pt;">
+<span>{{.Office}} · Company number {{.CompanyNumber}}{{if .Footer}} · {{.Footer}}{{end}}</span>
+<span style="white-space: nowrap;">Version {{.Version}} · Page <span class="pageNumber"></span> of <span class="totalPages"></span></span>
+</div>
+</div>
+</body>
+</html>

@@ -65,6 +65,7 @@ route GET /a/{sqid}/index
 route GET /a/{sqid}/plan/keep
 route GET /a/{sqid}/settings
 route GET /a/{sqid}/settings/dpa
+route GET /a/{sqid}/settings/dpa.pdf
 route GET /a/{sqid}/team
 route GET /a/{sqid}/trash
 route GET /a/{sqid}/{$}

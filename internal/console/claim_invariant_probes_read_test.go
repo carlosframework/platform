@@ -46,6 +46,15 @@ func claimWorldInstance(t *testing.T, cx *claimCase) {
 
 func claimWorldFleet(t *testing.T, cx *claimCase) { t.Helper(); cx.fleet(t) }
 
+// claimWorldDPAPDF is an acceptance in force for account bab and a fake PDF
+// engine (dpapdfroute_test.go).
+func claimWorldDPAPDF(t *testing.T, cx *claimCase) {
+	t.Helper()
+	docID, lhID := dpaWorld(t, cx.consoleFixture)
+	dpaAcceptFor(t, cx.consoleFixture, docID, lhID)
+	dpaPDFEngineFor(t, cx.consoleFixture)
+}
+
 // claimWorldLapse turns plans on and puts account bab on a lapse (plans 4d).
 func claimWorldLapse(t *testing.T, cx *claimCase) {
 	t.Helper()
@@ -218,8 +227,11 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /a/{sqid}/index":          claimPageRead(nil, "/a/bab/index", `id="nav-apps"`),
 	"route GET /a/{sqid}/settings":       claimPageRead(nil, "/a/bab/settings", "<h1>Account settings</h1>"),
 	"route GET /a/{sqid}/settings/dpa":   claimPageRead(nil, "/a/bab/settings/dpa", "<h1>Data processing agreement</h1>"),
-	"route GET /a/{sqid}/plan/keep":      claimPageRead(claimWorldLapse, "/a/bab/plan/keep", "<h1>Choose what stays</h1>"),
-	"route GET /a/{sqid}/team":           claimPageRead(nil, "/a/bab/team", "<h1>Team</h1>", claimFxOwner),
+	// An acceptance in force and a fake engine: the PDF's bytes.
+	"route GET /a/{sqid}/settings/dpa.pdf": claimPageRead(claimWorldDPAPDF, "/a/bab/settings/dpa.pdf",
+		"%PDF-1.7 test"),
+	"route GET /a/{sqid}/plan/keep": claimPageRead(claimWorldLapse, "/a/bab/plan/keep", "<h1>Choose what stays</h1>"),
+	"route GET /a/{sqid}/team":      claimPageRead(nil, "/a/bab/team", "<h1>Team</h1>", claimFxOwner),
 	"route GET /a/{sqid}/trash": claimPageRead(func(t *testing.T, cx *claimCase) { cx.trash(t, "titogo") },
 		"/a/bab/trash", "<h1>Trash</h1>", "titogo"),
 	"route GET /a/{sqid}/{$}":             claimPageRead(nil, "/a/bab/", "kass"),
