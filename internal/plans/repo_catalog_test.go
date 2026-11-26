@@ -1,9 +1,12 @@
 package plans
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -100,6 +103,70 @@ func TestDraftCatalogChangesFreeOnly(t *testing.T) {
 		if c.Packs[name] != pk {
 			t.Errorf("pack %s changed", name)
 		}
+	}
+}
+
+// Catalog 2026-11-26-v1 (Paul, 2026-11-26) is 2026-11-15-v1, the flagship's
+// installed catalog, with media conversion priced in: each plan's monthly
+// media minutes, a media pack that adds 1,000, and that pack offered on the
+// three paid plans. Everything else, the version aside, is byte-for-byte
+// the same once those are taken out of both.
+func TestMediaCatalogAddsMediaOnly(t *testing.T) {
+	read := func(name string) map[string]any {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(repoBilling, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	was, now := read("catalog-2026-11-15-v1.json"), read("catalog-2026-11-26-v1.json")
+	if now["version"] != "2026-11-26-v1" {
+		t.Errorf("version %v", now["version"])
+	}
+	delete(was, "version")
+	delete(now, "version")
+	nowPacks := now["packs"].(map[string]any)
+	if got, want := nowPacks["media"], any(map[string]any{"adds": map[string]any{"media_minutes_month": 1000.0}, "max_quantity": 20.0}); !reflect.DeepEqual(got, want) {
+		t.Errorf("media pack %v, want %v", got, want)
+	}
+	delete(nowPacks, "media")
+	wasPlans, nowPlans := was["plans"].(map[string]any), now["plans"].(map[string]any)
+	for name, minutes := range map[string]float64{"free": 30, "personal": 600, "community": 1200, "business": 12000} {
+		p := nowPlans[name].(map[string]any)
+		limits := p["limits"].(map[string]any)
+		if limits["media_minutes_month"] != minutes {
+			t.Errorf("%s media_minutes_month %v, want %v", name, limits["media_minutes_month"], minutes)
+		}
+		delete(limits, "media_minutes_month")
+		if name == "free" {
+			continue
+		}
+		packs := p["packs"].([]any)
+		wasPacks := wasPlans[name].(map[string]any)["packs"].([]any)
+		if !reflect.DeepEqual(packs, append(slices.Clone(wasPacks), "media")) {
+			t.Errorf("%s packs %v, want %v and media", name, packs, wasPacks)
+		}
+		p["packs"] = wasPacks
+	}
+	if !reflect.DeepEqual(was, now) {
+		t.Errorf("2026-11-26-v1 changed more than media:\n was %v\n now %v", was, now)
+	}
+
+	// And it loads, so a paid plan's media packs raise its allowance.
+	c, err := LoadCatalog(filepath.Join(repoBilling, "catalog-2026-11-26-v1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l, err := c.Effective("personal", map[string]int{"media": 2}, nil); err != nil || l.MediaMinutesMonth != 2600 {
+		t.Errorf("personal with two media packs: %d media minutes, %v; want 2600", l.MediaMinutesMonth, err)
+	}
+	if _, err := c.Effective("free", map[string]int{"media": 1}, nil); err == nil {
+		t.Error("free took a media pack")
 	}
 }
 

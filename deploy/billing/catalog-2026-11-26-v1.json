@@ -1,0 +1,111 @@
+{
+  "version": "2026-11-26-v1",
+  "default_plan": "free",
+  "free_accounts_per_person": 1,
+  "sponsor_accounts_before": "2026-11-02T11:20:56Z",
+  "plans": {
+    "free": {
+      "paid": false,
+      "max_members": 3,
+      "limits": {
+        "running_things": 3,
+        "sidecars_per_app": 1,
+        "idle_seconds": 90,
+        "memory_tier": "small",
+        "awake_hours_month": 90,
+        "disk_bytes": 1073741824,
+        "storage_bytes": 52428800,
+        "storage_self_serve": true,
+        "storage_scan_required": true,
+        "email_per_day": 50,
+        "email_per_hour": 5,
+        "bandwidth_bytes_month": 10737418240,
+        "pdf_renders_month": 100,
+        "media_minutes_month": 30,
+        "min_schedule_seconds": 900
+      },
+      "kept_storage": {"approved_before": "2026-11-15T00:00:00Z", "storage_bytes": 1073741824}
+    },
+    "personal": {
+      "paid": true,
+      "limits": {
+        "running_things": 25,
+        "sidecars_per_app": 5,
+        "idle_seconds": 900,
+        "memory_tier": "default",
+        "awake_hours_month": 1500,
+        "disk_bytes": 10737418240,
+        "storage_bytes": 26843545600,
+        "storage_self_serve": true,
+        "email_per_day": 1000,
+        "bandwidth_bytes_month": 53687091200,
+        "pdf_renders_month": 2000,
+        "media_minutes_month": 600,
+        "custom_domains": true,
+        "fleets": true,
+        "min_schedule_seconds": 60,
+        "history_days": 7
+      },
+      "packs": ["apps", "disk", "storage", "email", "bandwidth", "media"]
+    },
+    "community": {
+      "name": "Teams",
+      "paid": true,
+      "limits": {
+        "running_things": 50,
+        "sidecars_per_app": 5,
+        "idle_seconds": 900,
+        "memory_tier": "default",
+        "awake_hours_month": 3000,
+        "disk_bytes": 10737418240,
+        "storage_bytes": 53687091200,
+        "storage_self_serve": true,
+        "email_per_day": 2000,
+        "bandwidth_bytes_month": 107374182400,
+        "pdf_renders_month": 4000,
+        "media_minutes_month": 1200,
+        "custom_domains": true,
+        "fleets": true,
+        "min_schedule_seconds": 60
+      },
+      "packs": ["apps", "disk", "storage", "email", "bandwidth", "media"],
+      "ceilings": {"running_things": 400, "email_per_day": 20000, "idle_seconds": 900}
+    },
+    "business": {
+      "paid": true,
+      "limits": {
+        "running_things": 500,
+        "sidecars_per_app": 5,
+        "idle_seconds": 900,
+        "memory_tier": "default",
+        "awake_hours_month": 30000,
+        "disk_bytes": 10737418240,
+        "storage_bytes": 536870912000,
+        "storage_self_serve": true,
+        "email_per_day": 20000,
+        "bandwidth_bytes_month": 1073741824000,
+        "pdf_renders_month": 40000,
+        "media_minutes_month": 12000,
+        "custom_domains": true,
+        "fleets": true,
+        "min_schedule_seconds": 60,
+        "history_days": 7
+      },
+      "packs": ["apps", "disk", "storage", "email", "bandwidth", "media"],
+      "ceilings": {"running_things": 4000, "email_per_day": 200000, "idle_seconds": 900}
+    }
+  },
+  "packs": {
+    "apps": {"adds": {"running_things": 5}, "max_quantity": 20},
+    "disk": {"adds": {"disk_bytes": 10737418240}, "max_quantity": 20},
+    "storage": {"adds": {"storage_bytes": 53687091200}, "max_quantity": 20},
+    "email": {"adds": {"email_per_day": 1000}, "max_quantity": 20},
+    "bandwidth": {"adds": {"bandwidth_bytes_month": 53687091200}, "max_quantity": 20},
+    "media": {"adds": {"media_minutes_month": 1000}, "max_quantity": 20}
+  },
+  "ceilings": {
+    "running_things": 200,
+    "email_per_day": 10000,
+    "idle_seconds": 900
+  }
+}
