@@ -102,8 +102,9 @@ staticcheck:
 # and pinned and fetched with `go run pkg@version` for the same reason (no
 # tool line in go.mod).
 #
-# Both modules the gate tests: this one and launchctx, which has its own
-# go.mod. Release code only (no -test), for the platform make runs on.
+# The modules the gate tests: this one, launchctx, which has its own
+# go.mod, and third_party/vulnscan, the upstream litestream and ltx the
+# pinned forks are cut from (a directory replace has no version to match). Release code only (no -test), for the platform make runs on.
 # govulncheck cannot accept a finding, so it writes JSON and
 # scripts/govulncheck-gate judges it: a called finding fails unless
 # .amadan/govulncheck-exceptions.tsv lists it, and an expired or unused
@@ -122,7 +123,8 @@ govulncheck:
 	@dir=$$(mktemp -d) || exit 1; trap 'rm -rf "$$dir"' EXIT; \
 	go run $(GOVULNCHECK) -format json ./... >"$$dir/platform.json" && \
 	(cd launchctx && go run $(GOVULNCHECK) -format json ./...) >"$$dir/launchctx.json" && \
-	go run ./scripts/govulncheck-gate -exceptions .amadan/govulncheck-exceptions.tsv "$$dir/platform.json" "$$dir/launchctx.json"
+	(cd third_party/vulnscan && go run $(GOVULNCHECK) -format json ./...) >"$$dir/vulnscan.json" && \
+	go run ./scripts/govulncheck-gate -exceptions .amadan/govulncheck-exceptions.tsv "$$dir/platform.json" "$$dir/launchctx.json" "$$dir/vulnscan.json"
 
 # Secrets committed to the tracked files, as CI checks them
 # (.amadan/ci.d/80-gitleaks): gitleaks, pinned, with its default rules less

@@ -45,6 +45,13 @@ var boundedClientAllowlist = []allowedConstruction{
 	// NewStagingMirrorAt: the test constructor against a local S3
 	// (leasetest); production uses NewStagingMirror over rootaws.
 	{"internal/lease/staging.go", "NewStagingMirrorAt", "s3.Options literal without rootaws.BoundedHTTPClient()", 1, "test-only constructor NewStagingMirrorAt"},
+	// litestream's own S3 client, vendored unchanged from v0.5.14 for the
+	// #1443 backports. The root binary linked these same lines from the
+	// module cache before; its transport has its own bounds (30 s dial,
+	// 10 s TLS handshake, 24 h overall). Bounding it is separate work.
+	{"third_party/litestream/s3/replica_client.go", "ReplicaClient.Init", "config.WithHTTPClient", 1, "upstream litestream S3 client, vendored unchanged"},
+	{"third_party/litestream/s3/replica_client.go", "ReplicaClient.Init", "config.LoadDefaultConfig", 1, "upstream litestream S3 client, vendored unchanged"},
+	{"third_party/litestream/s3/replica_client.go", "ReplicaClient.findBucketRegion", "config.LoadDefaultConfig", 1, "upstream litestream S3 client, vendored unchanged"},
 }
 
 // The rules, over every non-test Go file of every module package the root

@@ -157,3 +157,13 @@ regexes = [
   '''^carlos-flagship-271376211898$''',
   '''^env2\.imdsURL$''',
 ]
+
+# A Go field access in litestream's store, vendored unchanged for #1443:
+# the vault-service-token rule reads `s.` plus 24 letters as a Vault token.
+# That file and that identifier only.
+[[allowlists]]
+description = "litestream store.go field access read as a Vault token"
+targetRules = ["vault-service-token"]
+condition = "AND"
+paths = ['''^third_party/litestream/store\.go$''']
+regexes = ['''^s\.L0RetentionCheckInterval$''']

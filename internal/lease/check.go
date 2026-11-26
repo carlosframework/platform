@@ -46,11 +46,12 @@ var verifyReplicaClient = func(ctx context.Context, bucket, prefix, region strin
 // replica's storage failing from the replica's bytes failing: a pinned
 // restore (txid not zero) reads through a readRecorder, and a restore error
 // carries the last error the replica gave an open or a read as well,
-// wrapped, so errors.Is and errors.As reach it. litestream can lose that
-// error on its own: ltx's Compactor drops the error of an input whose
-// header it cannot read (ltx v0.5.1, Compactor.Compact returns nil), and
-// the restore then fails as "decode header: EOF", the same words a
-// truncated file gives. An unpinned restore is not wrapped: it may take
+// wrapped, so errors.Is and errors.As reach it. Upstream ltx v0.5.1's
+// Compactor dropped the error of an input whose header it could not read,
+// so the restore failed as "decode header: EOF", the same words a
+// truncated file gives; the pinned fork (third_party/ltx) now returns it,
+// and the recorder still names the last read error beside the restore's
+// own words. An unpinned restore is not wrapped: it may take
 // litestream's v0.3 path, which needs the client's own type.
 func restoreRecorded(ctx context.Context, client litestream.ReplicaClient, out string, txid ltx.TXID) (bool, error) {
 	if txid == 0 {

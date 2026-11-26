@@ -98,3 +98,11 @@ require (
 )
 
 replace amadan.net/carlos/platform.git/launchctx => ./launchctx
+
+// litestream 0.5.14 and ltx 0.5.1 with two upstream fixes backported
+// (#1443); see the CARLOS patch comments in third_party. The 0.5.18
+// upgrade changes the LTX page format and waits for a readers-first
+// rollout (branch litestream-0518-1443).
+replace github.com/benbjohnson/litestream => ./third_party/litestream
+
+replace github.com/superfly/ltx => ./third_party/ltx

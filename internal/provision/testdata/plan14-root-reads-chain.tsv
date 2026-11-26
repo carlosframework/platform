@@ -299,3 +299,4 @@ plan14-root-reads-cert-import-1429.tsv	f8456c51c3a939da8642127aa5daffe5c892ade4e
 plan14-root-reads-store-write-credential-phase2-fixes.tsv	ce6e123ac6a66f77f39ca4047576789f31868b5422c6a9a67231e82c71a14764
 plan14-root-reads-static-error-page-headers.tsv	4d4fdb77961d811bcfeae751b17089f0104d2333923a15b4c1ab5cc05d58d89f
 plan14-root-reads-replica-read-lock-1443.tsv	4d4fdb77961d811bcfeae751b17089f0104d2333923a15b4c1ab5cc05d58d89f
+plan14-root-reads-litestream-pin-1443.tsv	022a082b517b59ada965bbd7673e941be7c8bb4ae7547a5632f6be0570c97551

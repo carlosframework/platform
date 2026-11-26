@@ -1,0 +1,15 @@
+- **P1 — Vendoring breaks `TestAWSClientsAreBounded`.** [replica_client.go:399](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/litestream-pin-1443/third_party/litestream/s3/replica_client.go:399), also lines 423 and 596. The guard includes dependency source located inside the checkout and rejects `config.WithHTTPClient` and `config.LoadDefaultConfig`. These three newly included calls have no allowlist entries, so the required test will fail. **Invariant:** the dependency change must pass the existing build gate. Reconcile these unchanged upstream constructions with the guard through narrowly justified, exact exceptions; avoid excluding all vendored code. This finding follows directly from the scanner; execution was sandbox-blocked.
+
+- **P2 — Upstream vulnerability coverage disappears.** [go.mod:106](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/litestream-pin-1443/go.mod:106), also line 108. The pinned `govulncheck` uses replacement paths and versions; these directory replacements have no version. Consequently, the existing gate cannot report upstream Litestream/LTX advisories, although versioned transitive dependencies remain covered. **Invariant:** pinning a production-storage fork must preserve advisory monitoring. Add explicit coverage for the upstream identities and pinned versions, with backport exceptions where justified. This matters independently of whether either module has a current advisory.
+
+- **P3 — The checkpoint witness’s negative control depends on scheduling.** [pinnedfork_test.go:67](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/litestream-pin-1443/internal/lease/pinnedfork_test.go:67). `cancel()` schedules `database/sql`’s asynchronous rollback; the test does not observe its completion before exercising autocheckpoint. An unusually delayed rollback could let the upstream negative control pass. **Invariant:** a regression witness should reliably reject the broken implementation. Add explicit rollback synchronization to the negative-control harness as a follow-up. This does not establish flakiness with the fixed fork.
+
+The two backports match upstream behavior. All three long-lived read-lock acquisition paths use the patched helper; the other transaction is function-scoped, and replication starts under `db.ctx`. The compactor preserves the header error through `%w`; I found no production handling in the four named packages that depends on the old error text.
+
+The recursive comparisons found only the advertised patches and omissions. Both licences remain intact. Dependency listing covers all six gate targets without importing omitted packages. `go mod verify`, formatting, and diff whitespace checks pass. Tests and `tidy -diff` were blocked by read-only build/cache paths, so I could not independently reproduce the reported upstream/fork test results.
+
+All 68 unit hashes, seven envelope hashes, and the chain seal match. Their accepted-legacy claims are supported by the upstream comparison; the patches introduce no new root authority or replica format.
+
+VERDICT: NOT READY  
+CENSUS units: APPROVE  
+CENSUS envelopes: APPROVE
