@@ -2397,7 +2397,9 @@ Authorization: Bearer <service token>
 
 `--revoke` stops every write credential the store has issued so far. It can take a few minutes to reach every upload, and you can mint a new one a minute or two later. Rotating the store's own credential with `carlos store rotate` doesn't affect write credentials.
 
-Write credentials need AWS S3. Your operator turns them on. This release returns `503` with `write_credentials_not_released`; wait for a later release before using write credentials.
+Write credentials need AWS S3. Your operator turns them on. While write credentials are off, the `--write` and `--revoke` forms and their API routes return `503` with one of two codes. `write_credentials_not_configured` means your deployment hasn't turned them on. `write_credentials_not_released` means the deployment has them turned on, but this console release cannot issue them yet. Until then, a service can use the store's own credential from the app's environment, as the [LiveKit guide](/docs/live-streams-bring-your-own-livekit#until-write-credentials-are-on) shows. That credential can read, list and delete every file in the store.
+
+`carlos store credential` needs CLI v0.43.8 or later. An older CLI doesn't know the command and prints the `carlos store` usage instead.
 
 #### carlos store uploads
 
