@@ -518,6 +518,11 @@ func TestOpLegalLogoCheck(t *testing.T) {
 		`<svg ` + ns + ` xmlns:xlink="http://www.w3.org/1999/xlink"><use xlink:href="#p"/><rect fill="url( '#g' )"/></svg>`,
 		`<svg ` + ns + `><g transform="translate(10 20) rotate(45)"><rect fill="rgb(1,2,3)" stroke="url(#grad)" aria-label="Shop (Ltd)"/></g></svg>`,
 		`<svg ` + ns + `><rect transform="matrix(1 0 0 1 0 0) scale(2) skewX(3) skewY(4)" fill="hsla(1,2%,3%,0.5)" stroke="RGBA(0,0,0,1)"/></svg>`,
+		// A url target: past whitespace, at most one opening quote, then "#".
+		`<svg ` + ns + `><rect mask="url(#a)"/></svg>`,
+		`<svg ` + ns + `><rect mask="url('#a')"/></svg>`,
+		`<svg ` + ns + `><rect mask='url("#a")'/></svg>`,
+		`<svg ` + ns + `><rect mask="url( #a)"/></svg>`,
 	}
 	for _, s := range good {
 		if got := letterheadLogoType([]byte(s)); got != "image/svg+xml" {
@@ -568,10 +573,23 @@ func TestOpLegalLogoCheck(t *testing.T) {
 		`<svg ` + ns + `><rect fill="u/**/rl(x)"/></svg>`,
 		`<svg ` + ns + `><rect fill="image('https://e.com/x.png')"/></svg>`,
 		`<svg ` + ns + `><rect fill="URL(https://e.com/x)"/></svg>`,
+		// Two quotes of different kinds before the "#": the second is the
+		// target's first character, not a fragment.
+		`<svg ` + ns + `><rect mask="url(&quot;'#a&quot;)"/></svg>`,
+		`<svg ` + ns + `><rect mask="url('&quot;#a')"/></svg>`,
 	}
 	for _, s := range bad {
 		if got := letterheadLogoType([]byte(s)); got != "" {
 			t.Errorf("accepted %q as %s", s, got)
+		}
+	}
+	// The url target rule on attribute values as the decoder hands them over.
+	for v, want := range map[string]bool{
+		`url(#a)`: true, `url('#a')`: true, `url("#a")`: true, `url( #a)`: true, `url( "#a" )`: true,
+		`url("'#a")`: false, `url('"#a')`: false, `url(''#a')`: false, `url(' #a')`: false, `url(a#b)`: false,
+	} {
+		if got := svgFuncsOK(v); got != want {
+			t.Errorf("svgFuncsOK(%q) = %v, want %v", v, got, want)
 		}
 	}
 	png := oplPNG(t)
@@ -955,5 +973,112 @@ func TestOpLegalOutOfOrderPublicationsAgree(t *testing.T) {
 	}
 	if p := dpaPending(accepted, docs, nil, now); p == nil || p.ID != newest.ID {
 		t.Errorf("pending = %+v, want v2, the newest", p)
+	}
+}
+
+// TestOpLegalLetterheadRemoveLogo: the remove-logo box shows only while the
+// current letterhead has a logo; ticking it saves a new row with none, while
+// an acceptance made under the old row keeps that row's logo; an upload
+// with the tick is refused; and a step-up's replay keeps the tick.
+func TestOpLegalLetterheadRemoveLogo(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInOperator(t, fx)
+	oplFresh(t, fx, c)
+	box := `name="remove_logo"`
+
+	fields := oplLetterheadFields()
+	if status, _, body := oplPostLetterhead(t, fx, c, fields, nil); status != http.StatusSeeOther {
+		t.Fatalf("save = %d %s", status, body)
+	}
+	_, _, page := get(t, c, fx.ts.URL+"/fleet/legal")
+	if strings.Contains(page, box) || strings.Contains(oplText(page), oplDeck(t, "DPA-C99")) {
+		t.Fatal("the remove-logo box shows for a letterhead with no logo")
+	}
+
+	logo := oplPNG(t)
+	if status, _, body := oplPostLetterhead(t, fx, c, fields, logo); status != http.StatusSeeOther {
+		t.Fatalf("save with logo = %d %s", status, body)
+	}
+	old, _ := fx.st.CurrentLetterhead(t.Context())
+	if old == nil || !bytes.Equal(old.Logo, logo) {
+		t.Fatalf("logo not saved: %+v", old)
+	}
+	_, _, page = get(t, c, fx.ts.URL+"/fleet/legal")
+	if !strings.Contains(page, box) || !strings.Contains(oplText(page), oplDeck(t, "DPA-C99")) {
+		t.Fatalf("no remove-logo box beside a logo:\n%s", page)
+	}
+
+	// An acceptance made under the letterhead with the logo.
+	now := time.Now().UTC().Truncate(time.Second)
+	doc, err := fx.st.PublishLegalDocument(t.Context(), LegalDocument{Kind: "dpa", Version: "1", URL: "https://example.com/dpa/1/",
+		SHA256: "aa", Summary: "One", PublishedAt: now, EffectiveAt: &now, PublishedBy: "paul@keymail.dev"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acct, err := fx.st.AccountBySqid(fx.sqid)
+	if err != nil || acct == nil {
+		t.Fatalf("account %v %v", acct, err)
+	}
+	if _, err := fx.st.AcceptDPA(t.Context(), DPAAcceptance{AccountID: acct.ID, DocumentID: doc, LetterheadID: old.ID,
+		LegalName: "Customer Limited", Address: "1 Road", Country: "IE", SignerName: "Kim", SignerRole: "Director",
+		AcceptedBy: "paul@keymail.dev", AcceptedIP: "192.0.2.1", AcceptedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+
+	// An upload with the tick is refused, and nothing is saved.
+	ticked := oplLetterheadFields()
+	ticked["remove_logo"] = "on"
+	status, _, body := oplPostLetterhead(t, fx, c, ticked, oplPNG(t))
+	if status != http.StatusBadRequest || !strings.Contains(oplText(body), legalErrForm) {
+		t.Fatalf("upload with the tick = %d %s", status, body)
+	}
+	if !strings.Contains(body, `name="remove_logo" value="on" checked`) {
+		t.Error("the refused form lost the tick")
+	}
+	if lh, _ := fx.st.CurrentLetterhead(t.Context()); lh.ID != old.ID {
+		t.Fatal("an upload with the tick saved a letterhead")
+	}
+
+	// The tick alone removes it.
+	if status, _, body := oplPostLetterhead(t, fx, c, ticked, nil); status != http.StatusSeeOther {
+		t.Fatalf("remove = %d %s", status, body)
+	}
+	lh, _ := fx.st.CurrentLetterhead(t.Context())
+	if lh.ID == old.ID || lh.Logo != nil || lh.LogoType != "" || lh.Entity != fields["entity"] {
+		t.Fatalf("after remove: %+v", lh)
+	}
+	live, err := fx.st.LiveDPA(t.Context(), acct.ID)
+	if err != nil || live == nil || live.LetterheadID != old.ID {
+		t.Fatalf("live acceptance %+v %v", live, err)
+	}
+	if was, _ := fx.st.LetterheadByID(t.Context(), live.LetterheadID); was == nil || !bytes.Equal(was.Logo, logo) || was.LogoType != "image/png" {
+		t.Fatalf("the earlier acceptance's letterhead lost its logo: %+v", was)
+	}
+	_, _, page = get(t, c, fx.ts.URL+"/fleet/legal")
+	if strings.Contains(page, box) {
+		t.Fatal("the remove-logo box outlived the logo")
+	}
+
+	// Through a step-up: the replay keeps the tick.
+	if status, _, body := oplPostLetterhead(t, fx, c, fields, logo); status != http.StatusSeeOther {
+		t.Fatalf("save with logo = %d %s", status, body)
+	}
+	withLogo, _ := fx.st.CurrentLetterhead(t.Context())
+	if err := fx.st.ClearStepUp(sessionToken(t, fx, c)); err != nil {
+		t.Fatal(err)
+	}
+	status, loc, _ := oplPostLetterhead(t, fx, c, ticked, nil)
+	if status != http.StatusSeeOther || !strings.HasPrefix(loc, fx.fk.srv.URL) {
+		t.Fatalf("remove without a step-up = %d %q, want 303 to Keymail", status, loc)
+	}
+	if lh, _ := fx.st.CurrentLetterhead(t.Context()); lh.ID != withLogo.ID {
+		t.Fatal("a parked remove was stored")
+	}
+	status, loc, body = completeStepUp(t, fx, c, loc)
+	if status != http.StatusSeeOther || !strings.HasPrefix(loc, "/fleet/legal") {
+		t.Fatalf("resumed remove = %d %q %s", status, loc, body)
+	}
+	if lh, _ := fx.st.CurrentLetterhead(t.Context()); lh.ID == withLogo.ID || lh.Logo != nil || lh.LogoType != "" {
+		t.Fatalf("resumed remove kept the logo: %+v", lh)
 	}
 }

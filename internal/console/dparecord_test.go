@@ -130,3 +130,20 @@ func TestDPARecordNoneYet(t *testing.T) {
 		t.Fatalf("member without a record = %d, want the plain 404", ms)
 	}
 }
+
+// TestDPAShortDigest: a digest longer than nine characters shows as its first
+// four, an ellipsis and its last four; a shorter one, which that would not
+// shorten, shows whole.
+func TestDPAShortDigest(t *testing.T) {
+	for in, want := range map[string]string{
+		"":           "",
+		"abc":        "abc",
+		"abcdefghi":  "abcdefghi",
+		"abcdefghij": "abcd…ghij",
+		"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef": "0123…cdef",
+	} {
+		if got := dpaShortDigest(in); got != want {
+			t.Errorf("dpaShortDigest(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

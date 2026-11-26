@@ -705,3 +705,25 @@ func dpaCurrentLetterhead(t *testing.T, fx *consoleFixture) *Letterhead {
 	}
 	return lh
 }
+
+// TestDPAFieldLineSeparators: a single-line field drops U+2028 and U+2029
+// (a renderer may break the line there) with the other control and format
+// characters; the address keeps its real line breaks.
+func TestDPAFieldLineSeparators(t *testing.T) {
+	for _, tc := range []struct {
+		in    string
+		lines bool
+		want  string
+	}{
+		{"Shop Limited", false, "ShopLimited"},
+		{"Shop Limited", false, "ShopLimited"},
+		{"Shop‮Limited\u0007", false, "ShopLimited"},
+		{"Shop\nLimited", false, "ShopLimited"},
+		{"1 Main Street\r\nDublin", true, "1 Main Street\nDublin"},
+		{"1 Main Street\n\n  Dublin  ", true, "1 Main Street\nDublin"},
+	} {
+		if got, msg := dpaField(tc.in, 200, tc.lines); got != tc.want || msg != "" {
+			t.Errorf("dpaField(%q, lines=%v) = %q %q, want %q", tc.in, tc.lines, got, msg, tc.want)
+		}
+	}
+}

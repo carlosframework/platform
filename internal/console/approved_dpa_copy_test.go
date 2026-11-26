@@ -37,6 +37,8 @@ var dpaCopyBuilt = map[string]bool{
 	// The shared rate-limit refusal (dpa.ratelimit): the accept POST and
 	// both /fleet/legal POSTs.
 	"DPA-C98": true,
+	// DPA follow-ups: the letterhead form's remove-logo box.
+	"DPA-C99": true,
 	// Task 5: the account settings pane and its email (dpa.pane.*, dpa.form.*,
 	// dpa.flash.*, dpa.email.*).
 	"DPA-C01": true, "DPA-C02": true, "DPA-C03": true, "DPA-C04": true, "DPA-C05": true,

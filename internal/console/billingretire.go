@@ -224,6 +224,12 @@ func (s *Server) retireForDeletion(w http.ResponseWriter, r *http.Request, addr,
 	}
 	ctx := s.billingClock(r.Context())
 	fresh := s.store.FreshStepUp(raw, addr, time.Now(), StepUpWindow)
+	// Without a fresh proof this request is parked for a step-up after the
+	// retirement gate below, which can expire an open checkout. A form too
+	// large to park is refused first, so that refusal changes nothing.
+	if !fresh && !s.pendingFormFits(w, r) {
+		return nil, false
+	}
 	now := time.Now()
 	h, release, err := s.holdBilling(acct)
 	if err != nil {

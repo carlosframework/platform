@@ -93,6 +93,11 @@
     <label rst-field-label for="opl-logo">Logo (optional)</label>
     <input type="file" id="opl-logo" name="logo" accept="image/png,image/svg+xml">
   </div>
+  {{- if .HasLogo}}
+  <div rst-field>
+    <label><span><input type="checkbox" name="remove_logo" value="on"{{if .RemoveLogo}} checked{{end}}> Remove the logo</span></label>
+  </div>
+  {{- end}}
   <div rst-field>
     <label rst-field-label for="opl-entity">Company name</label>
     <input rst-input type="text" id="opl-entity" name="entity" value="{{.Entity}}" maxlength="200" required>

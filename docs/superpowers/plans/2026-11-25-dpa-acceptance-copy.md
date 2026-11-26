@@ -5,7 +5,7 @@ Every new user-facing string of the DPA acceptance plan
 `internal/console/approved_dpa_copy_test.go`
 (`TestDPACopyDeckIsApprovedAndApplied`).
 
-Approved 2026-11-25 by Paul in copy review (copy-review skill), all 94 rows unchanged from the draft. Rows DPA-C95 to DPA-C97 (the docs page heading and its menu entry) were approved unedited in a second review the same day. The text below is the approved text, verbatim. The screens were reviewed as a mockup built from the console mockup kit in the same review.
+Approved 2026-11-25 by Paul in copy review (copy-review skill), all 94 rows unchanged from the draft. Rows DPA-C95 to DPA-C97 (the docs page heading and its menu entry) were approved unedited in a second review the same day. Row DPA-C98 (the rate-limit sentence) was approved unedited on 2026-11-25, and row DPA-C99 (the letterhead form's remove-logo checkbox) on 2026-11-26, each in its own review. The text below is the approved text, verbatim. The screens were reviewed as a mockup built from the console mockup kit in the same review.
 
 The rules are the burst deck's (`2026-10-31-probe-burst-limit-copy.md`):
 one table, `| id | where | old | new | checked by | status |`; `where` is a
@@ -114,3 +114,4 @@ found literally by the gate once their id is in `dpaCopyBuilt`.
 | DPA-C96 | docs/site/nav.json (menu label) [docs.dpa.nav_label] | (new) | Data processing agreement | gate | approved |
 | DPA-C97 | docs/site/nav.json (menu description) [docs.dpa.nav_blurb] | (new) | Accept the agreement that covers personal data in your apps, and keep a record of it. | gate | approved |
 | DPA-C98 | internal/console/dpapane.go (rate limit) [dpa.ratelimit] | (new) | Too many requests. Wait a minute and try again. | gate | approved |
+| DPA-C99 | internal/console/templates/ops_legal.html (letterhead form) [opl.letterhead.remove_logo] | (new) | Remove the logo | gate | approved |

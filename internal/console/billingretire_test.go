@@ -562,3 +562,34 @@ func TestReplayWithExpiredProofNeedsRetirement(t *testing.T) {
 		t.Fatalf("%d pending actions parked by a refused replay", stashed)
 	}
 }
+
+// An account deletion whose form is too large to park for the step-up is
+// refused before the retirement gate runs: the open checkout is not expired,
+// nothing is parked and the account is not marked retiring.
+func TestDeleteOversizeFormRefusedBeforeRetirement(t *testing.T) {
+	o := newCheckoutFixture(t, true)
+	o.deletable(t)
+	wantSession(t, o.checkout(t, "plan", "personal", "currency", "usd"))
+	old := o.intent(t)
+	before := o.session(old.Session).State
+	o.reset()
+	status, loc, body := postForm(t, o.owner, o.ts.URL+"/a/"+o.acct.Sqid+"/delete", url.Values{"csrf": {o.csrf},
+		"confirm": {o.acct.Name}, "pad": {strings.Repeat("a", pendingFormMax)}})
+	if status != http.StatusInternalServerError || strings.HasPrefix(loc, o.fk.srv.URL) ||
+		!strings.Contains(html.UnescapeString(body), stepUpHoldFailed) {
+		t.Fatalf("oversize delete = %d %q, want the stash-failed refusal\n%s", status, loc, body)
+	}
+	if ci := o.intent(t); ci.ID != old.ID || ci.State != intentOpen || ci.ExpirePrepared != nil {
+		t.Fatalf("intent = %+v, want the open checkout untouched", ci)
+	}
+	if got := o.session(old.Session).State; got != before {
+		t.Fatalf("checkout session %v, was %v", got, before)
+	}
+	wantCounts(t, o.counts(), map[string]int{})
+	var stashed int
+	o.st.db.QueryRow(`SELECT COUNT(*) FROM pending_actions`).Scan(&stashed)
+	if stashed != 0 {
+		t.Fatalf("%d pending actions parked", stashed)
+	}
+	o.wantKept(t)
+}

@@ -89,6 +89,8 @@ const (
 	// legalLogoField carries an uploaded logo as base64 in the form, so a
 	// step-up's stash, which keeps only form values, replays it.
 	legalLogoField = "logo_data"
+	// legalRemoveLogoField is the letterhead form's remove-logo box.
+	legalRemoveLogoField = "remove_logo"
 )
 
 // Field limits, in characters.
@@ -130,9 +132,12 @@ type legalAcceptRow struct {
 }
 
 // legalLetterheadForm is the letterhead form's values: the current
-// letterhead, or what was typed when a save is refused.
+// letterhead, or what was typed when a save is refused. HasLogo is whether
+// the current letterhead has a logo, which is when the remove-logo box
+// shows; RemoveLogo is that box as posted.
 type legalLetterheadForm struct {
 	Entity, Office, Number, VAT, Signatory, Privacy, Footer string
+	HasLogo, RemoveLogo                                     bool
 }
 
 // legalView is the page's data (page.Legal).
@@ -243,6 +248,7 @@ func (s *Server) legalView(ctx context.Context, kind string, draft *legalDraft, 
 		v.Letterhead = legalLetterheadForm{Entity: cur.Entity, Office: cur.RegisteredOffice, Number: cur.CompanyNumber,
 			VAT: cur.VATNumber, Signatory: cur.Signatory, Privacy: cur.PrivacyAddress, Footer: cur.Footer}
 	}
+	v.Letterhead.HasLogo = cur != nil && len(cur.Logo) > 0
 	return v, nil
 }
 
@@ -535,13 +541,15 @@ func legalLetterheadDraft(r *http.Request) legalLetterheadForm {
 	return legalLetterheadForm{
 		Entity: r.PostFormValue("entity"), Office: r.PostFormValue("office"), Number: r.PostFormValue("number"),
 		VAT: r.PostFormValue("vat"), Signatory: r.PostFormValue("signatory"), Privacy: r.PostFormValue("privacy"),
-		Footer: r.PostFormValue("footer"),
+		Footer: r.PostFormValue("footer"), RemoveLogo: r.PostFormValue(legalRemoveLogoField) != "",
 	}
 }
 
 // handleOpLegalLetterhead saves a new letterhead (spec §3.6), which becomes
 // the current one; acceptances keep the one they were made under. With no
-// logo uploaded, the current letterhead's logo is kept.
+// logo uploaded, the current letterhead's logo is kept, unless the
+// remove-logo box is ticked: then the new row has none. A logo and the tick
+// together are refused.
 func (s *Server) handleOpLegalLetterhead(w http.ResponseWriter, r *http.Request) {
 	addr, raw, ok := s.legalFormGate(w, r)
 	if !ok {
@@ -551,6 +559,13 @@ func (s *Server) handleOpLegalLetterhead(w http.ResponseWriter, r *http.Request)
 		defer r.MultipartForm.RemoveAll()
 	}
 	if !s.legalFoldLogo(w, r, addr, raw) {
+		return
+	}
+	// Refused before the step-up, so a form that cannot save never asks for
+	// a passkey. A replay meets this check again: it carries both fields.
+	if r.PostFormValue(legalRemoveLogoField) != "" && r.PostFormValue(legalLogoField) != "" {
+		lh := legalLetterheadDraft(r)
+		s.renderLegal(w, r, addr, raw, http.StatusBadRequest, "", legalErrForm, nil, &lh)
 		return
 	}
 	if !s.requireFreshAuth(w, r, addr, raw) {
@@ -590,7 +605,7 @@ func (s *Server) handleOpLegalLetterhead(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		l.Logo = b
-	} else {
+	} else if !d.RemoveLogo {
 		cur, err := s.store.CurrentLetterhead(r.Context())
 		if err != nil {
 			log.Printf("console: letterhead: current: %v", err)
@@ -726,7 +741,7 @@ var svgFuncs = map[string]bool{
 
 // svgFuncsOK is true when v holds no CSS comment and every function call in
 // it (an identifier straight before "(", ignoring case) is in svgFuncs, with
-// each url( target, past whitespace and quotes, a fragment reference.
+// each url( target a fragment reference (svgURLTargetOK).
 func svgFuncsOK(v string) bool {
 	v = strings.ToLower(v)
 	if strings.Contains(v, "/*") {
@@ -747,11 +762,22 @@ func svgFuncsOK(v string) bool {
 		if !svgFuncs[name] {
 			return false
 		}
-		if name == "url" && !strings.HasPrefix(strings.TrimLeft(v[i+1:], " \t\r\n\f'\""), "#") {
+		if name == "url" && !svgURLTargetOK(v[i+1:]) {
 			return false
 		}
 	}
 	return true
+}
+
+// svgURLTargetOK is true when rest, what follows "url(", is a fragment
+// reference: past whitespace and at most one opening quote, a "#". A second
+// quote is the target's first character, so "url(\"'#a\")" is not one.
+func svgURLTargetOK(rest string) bool {
+	rest = strings.TrimLeft(rest, " \t\r\n\f")
+	if rest != "" && (rest[0] == '\'' || rest[0] == '"') {
+		rest = rest[1:]
+	}
+	return strings.HasPrefix(rest, "#")
 }
 
 // svgIdentByte is a byte a CSS function name may hold. Anything not ASCII

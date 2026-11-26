@@ -47,11 +47,9 @@ func fetchLegalText(ctx context.Context, c *http.Client, rawURL string) ([]byte,
 	if err != nil || u.Scheme != "https" || u.Opaque != "" || u.Host == "" {
 		return nil, errors.New("not https")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "", nil)
-	if err != nil {
-		return nil, errors.New("invalid url")
-	}
-	req.URL = u
+	// Built from the parsed URL, so nothing is parsed twice and nothing past
+	// the check above can fail. A nil ctx panics in WithContext: a caller's bug.
+	req := (&http.Request{Method: http.MethodGet, URL: u, Header: http.Header{}}).WithContext(ctx)
 	resp, err := c.Do(req)
 	if err != nil {
 		return nil, legalFetchErr(err)
@@ -76,6 +74,9 @@ func legalFetchErr(err error) error {
 	switch {
 	case errors.Is(err, errRefusedAddr):
 		return errors.New("refused address")
+	case errors.Is(err, context.Canceled):
+		// The operator's request went away; nothing was wrong with the site.
+		return errors.New("cancelled")
 	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &netErr) && netErr.Timeout():
 		return errors.New("timeout")
 	}

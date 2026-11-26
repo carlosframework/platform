@@ -43,6 +43,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"database/sql"
+	"errors"
 	"log"
 	"net/http"
 	"net/url"
@@ -84,6 +85,13 @@ const (
 	// never a query parameter: a URL ends up in history, referrers and logs,
 	// and the pending-action token must not.
 	stepUpCookie = "carlos_console_stepup"
+
+	// pendingFormMax is the most a parked form may be, in bytes of its URL
+	// encoding (the form column). Most gated forms read their body with
+	// net/http's 10 MB default, so without a cap one POST could park
+	// megabytes per session in the database. The largest legitimate form,
+	// the letterhead with a logo at its limit, is about 273 KB.
+	pendingFormMax = 1 << 20
 )
 
 // stepUpUnavailable is what a human sees when the identity provider cannot
@@ -184,10 +192,17 @@ type pendingAction struct {
 	Form   string
 }
 
+// errPendingTooLarge is a form over pendingFormMax, which is not stashed.
+var errPendingTooLarge = errors.New("pending action form too large")
+
 // StashPendingAction parks the request the gate interrupted and returns the
-// opaque token that redeems it. Housekeeping on the write path: expired stashes
-// have nothing left to resume.
+// opaque token that redeems it. A form over pendingFormMax is refused, so the
+// caller fails closed as for any stash that failed. Housekeeping on the write
+// path: expired stashes have nothing left to resume.
 func (s *Store) StashPendingAction(rawSession, address, method, path, form string, now time.Time) (string, error) {
+	if len(form) > pendingFormMax {
+		return "", errPendingTooLarge
+	}
 	s.db.Exec(`DELETE FROM pending_actions WHERE expires_at < ?`, now.Unix())
 	raw, err := NewVerifier()
 	if err != nil {
@@ -282,6 +297,11 @@ func (s *Server) stepUpGate(w http.ResponseWriter, r *http.Request, addr, raw st
 	if s.store.FreshStepUp(raw, addr, now, StepUpWindow) {
 		return true, false
 	}
+	// A form too large to park is refused before anything else on the way to
+	// a stash: no Keymail call, no email, nothing parked.
+	if !s.pendingFormFits(w, r) {
+		return false, false
+	}
 	// A session that signed in by email re-confirms by email (spec 6). Only
 	// that method does: a Keymail session, or one whose method cannot be
 	// read, takes the passkey path below and never an email instead.
@@ -326,11 +346,46 @@ func (s *Server) stepUpGate(w http.ResponseWriter, r *http.Request, addr, raw st
 // and returns the token that redeems it. On false it has already written the
 // response.
 func (s *Server) stashRequest(w http.ResponseWriter, r *http.Request, addr, raw string, now time.Time) (string, bool) {
+	form, err := pendingForm(r)
+	if err != nil {
+		s.renderMessage(w, r, http.StatusBadRequest, "Refused", "That request could not be read.")
+		return "", false
+	}
+	pending, err := s.store.StashPendingAction(raw, addr, r.Method, r.URL.Path, form, now)
+	if err != nil {
+		log.Printf("console: stash pending action: %v", err)
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", stepUpHoldFailed)
+		return "", false
+	}
+	return pending, true
+}
+
+// pendingFormFits is false, with the stash-failed answer written, when r's
+// form is too large to park (pendingFormMax, measured as pendingForm encodes
+// it). The step-up gate asks it before starting a step-up, and a caller with
+// side effects of its own before the gate (retireForDeletion) asks it before
+// those, so an oversize form is refused with nothing applied.
+// StashPendingAction's own check stays as the backstop.
+func (s *Server) pendingFormFits(w http.ResponseWriter, r *http.Request) bool {
+	form, err := pendingForm(r)
+	if err != nil {
+		// stashRequest answers an unreadable form.
+		return true
+	}
+	if len(form) > pendingFormMax {
+		log.Printf("console: pending action form for %s is %d bytes, over %d; not parked", r.URL.Path, len(form), pendingFormMax)
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", stepUpHoldFailed)
+		return false
+	}
+	return true
+}
+
+// pendingForm is r's form as a stash stores it: URL-encoded, without csrf.
+func pendingForm(r *http.Request) (string, error) {
 	// The handler has already read fields off this request, so PostForm is
 	// parsed and cached; Encode gives back exactly what it will be re-fed.
 	if err := r.ParseForm(); err != nil {
-		s.renderMessage(w, r, http.StatusBadRequest, "Refused", "That request could not be read.")
-		return "", false
+		return "", err
 	}
 	// The csrf field is deliberately NOT stored. It is derived from the session
 	// (csrf.go) and, from a page rendered before csrf-v1, may be the raw session
@@ -345,13 +400,7 @@ func (s *Server) stashRequest(w http.ResponseWriter, r *http.Request, addr, raw 
 			form[k] = v
 		}
 	}
-	pending, err := s.store.StashPendingAction(raw, addr, r.Method, r.URL.Path, form.Encode(), now)
-	if err != nil {
-		log.Printf("console: stash pending action: %v", err)
-		s.renderMessage(w, r, http.StatusInternalServerError, "Error", stepUpHoldFailed)
-		return "", false
-	}
-	return pending, true
+	return form.Encode(), nil
 }
 
 // handleStepUpCallback is where a re-authentication lands. It trusts nothing

@@ -232,14 +232,16 @@ func (s *Server) dpaPaneFor(ctx context.Context, p *page, acct *Account, role st
 }
 
 // dpaField is a form value trimmed and with control characters dropped (a
-// line break kept only when lines is set), and its error message, if any.
+// line break kept only when lines is set), and its error message, if any. A
+// single-line field also drops U+2028 and U+2029, where a renderer may break
+// the line.
 func dpaField(v string, max int, lines bool) (string, string) {
 	v = strings.ToValidUTF8(strings.ReplaceAll(v, "\r\n", "\n"), "")
 	v = strings.Map(func(r rune) rune {
 		switch {
 		case r == '\n' && lines:
 			return r
-		case unicode.IsControl(r), dpaBidiControl(r):
+		case unicode.IsControl(r), dpaBidiControl(r), !lines && (r == '\u2028' || r == '\u2029'):
 			return -1
 		}
 		return r
