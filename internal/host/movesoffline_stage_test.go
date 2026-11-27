@@ -39,7 +39,7 @@ func (sw *sealWorld) stagePass(b *offBox) error {
 	b.reconcile()
 	sw.stagerEdges(b)
 	ctx := context.Background()
-	refreshOfflineView(ctx, sw.s, b.w.cfg.Offline)
+	refreshOfflineView(ctx, sw.s, b.w.cfg.Offline, nil)
 	return b.w.offlineRound(ctx, sw.s, sw.record())
 }
 

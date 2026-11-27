@@ -298,7 +298,23 @@ func ListAllRecordsStrictJudged(ctx context.Context, s release.Store, j *Lifetim
 	if j == nil {
 		return ListAllRecordsStrict(ctx, s)
 	}
-	recs, _, unreadable, err = readAllRecordsJudged(ctx, s, j, true)
+	recs, _, unreadable, err = readAllRecordsJudged(ctx, s, j, true, nil)
+	return recs, unreadable, err
+}
+
+// ListAllRecordsStrictJudgedShared is ListAllRecordsStrictJudged listing
+// through w (WalkShare): the account set and the apps/ listing come from w
+// when it holds them, and a clean listing read here is kept in it. Every
+// record and slot is still read here. A nil w is ListAllRecordsStrictJudged.
+func ListAllRecordsStrictJudgedShared(ctx context.Context, s release.Store, j *LifetimeJudge, w *WalkShare) (recs []Record, unreadable map[string]bool, err error) {
+	if j == nil {
+		recs, _, unreadable, err = readAllRecords(ctx, s, true, w)
+		if err != nil {
+			return nil, nil, err
+		}
+		return recs, unreadable, nil
+	}
+	recs, _, unreadable, err = readAllRecordsJudged(ctx, s, j, true, w)
 	return recs, unreadable, err
 }
 
@@ -310,28 +326,29 @@ func ListAllRecordsTolerantJudged(ctx context.Context, s release.Store, j *Lifet
 	if j == nil {
 		return ListAllRecordsTolerant(ctx, s)
 	}
-	recs, complete, _, err = readAllRecordsJudged(ctx, s, j, false)
+	recs, complete, _, err = readAllRecordsJudged(ctx, s, j, false, nil)
 	return recs, complete, err
 }
 
 // readAllRecordsJudged is the judged sibling of readAllRecords. A corrupt body
 // goes in unreadable and leaves complete true, as it does there; complete is
-// false only for an unreadable observation or a partial listing.
-func readAllRecordsJudged(ctx context.Context, s release.Store, j *LifetimeJudge, strict bool) (recs []Record, complete bool, unreadable map[string]bool, err error) {
+// false only for an unreadable observation or a partial listing. It lists
+// through w (nil: lists itself).
+func readAllRecordsJudged(ctx context.Context, s release.Store, j *LifetimeJudge, strict bool, w *WalkShare) (recs []Record, complete bool, unreadable map[string]bool, err error) {
 	complete = true
 	unreadable = map[string]bool{}
-	known, readFailed, err := knownAccounts(ctx, s)
+	known, failedAccts, err := w.accounts(ctx, s)
 	if err != nil {
 		return nil, false, nil, err
 	}
-	if readFailed {
+	if readFailed := len(failedAccts) > 0; readFailed {
 		if strict {
 			return nil, false, nil, errors.New("provision: an account manifest could not be read cleanly — refusing to report a partial record set")
 		}
 		log.Printf("provision: an account manifest could not be read cleanly: that account's records are skipped")
 		complete = false
 	}
-	keys, partial, err := listAppSubtree(ctx, s, known, "instances/")
+	keys, partial, err := w.subtree(ctx, s, known, "instances/")
 	if err != nil {
 		return nil, false, nil, fmt.Errorf("provision: list apps: %w", err)
 	}

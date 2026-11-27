@@ -2316,11 +2316,18 @@ func reconcileSerializedAuth(ctx context.Context, s release.Store, reg *registry
 	rs, epoch, cached := viewStore(ctx, s)
 	source, complete := provision.DepartureSource(rs)
 	walkStarted := time.Now()
+	// One record listing for the hold (fresh-read rules, walkshare.go):
+	// the offline view's re-read below, then the instance scan, then the
+	// sidecar scan list through cfg.Walk, and each still reads every
+	// record itself. The boot walk's listing on the first pass only, if no
+	// reconcile began since it was read; then the epoch marks this hold
+	// until it returns. A pass that takes the boot walk's listing read the
+	// bucket as of that listing: the walk's start, and the start the asset
+	// authority is told, are the listing's when earlier.
+	defer beginHoldWalk(ctx, cached, &cfg.Walk, &walkStarted, &start)()
 	if !cached {
 		source = walkStarted
 		complete = true
-	}
-	if !cached {
 		if v := armedRecordView.Load(); v != nil {
 			if sn := v.Snapshot(); sn != nil {
 				epoch = sn.Epoch
@@ -2355,7 +2362,7 @@ func reconcileSerializedAuth(ctx context.Context, s release.Store, reg *registry
 	// Phase 1's hooks are set.
 	if w != nil && w.cfg.OfflineCapable && w.cfg.Offline != nil {
 		if !w.cfg.Offline.built() || w.cfg.Offline.failed() {
-			refreshOfflineView(ctx, s, w.cfg.Offline)
+			refreshOfflineView(ctx, s, w.cfg.Offline, cfg.Walk)
 		}
 		cfg = withOfflineHolds(cfg, offlineHold(w.cfg), w.cfg.Offline)
 	}
@@ -3476,6 +3483,7 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 		// the no-replay rule: the bumps behind it are history a booting box
 		// must not act on (adoptLoop's 1-minute first pass covers boot).
 		d.lastSerial, d.seeded = doc.Serial, true
+		confirmBootWalk(ctx, doc.Serial) // the boot walk only if no bump since it began
 		d.serialBroken = false
 		// A full pass that ran while the serial was held may have missed
 		// what the bumps behind this seed carried: one more, under the
@@ -3959,7 +3967,7 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 		restartMem: restartMem, wakeMem: sidecarWakeMem, system: system,
 		restartGain: restartGain, restartLeg: restartLeg, wakeLeg: wakeLeg,
 		arming: arming, log: startup, seedOps: seedsOps}
-	ready := boot.start(ctx, d, func() {
+	ready := boot.start(ctx, d, func(ctx context.Context) {
 		arming.total("total")
 		log.Printf("agent: fast converge loop armed (2s + jitter: serial poll + canary/* + unstaged routes + system pointer)")
 		// The first tick, timed part by part, its own reads counted.

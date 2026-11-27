@@ -89,7 +89,9 @@ func TestFastBootFirstPassDoesNotWaitForTheSeeds(t *testing.T) {
 			d, b := bootFixture(t, f, func() { reconciled <- struct{}{} })
 			b.system = &systemLeg{} // armed; its observe is the swapped step
 			readyc := make(chan func(), 1)
-			go func() { readyc <- b.start(ctx, d, func() { fastTick(ctx, d, time.Unix(1762382167, 0)) }) }()
+			go func() {
+				readyc <- b.start(ctx, d, func(ctx context.Context) { fastTick(ctx, d, time.Unix(1762382167, 0)) })
+			}()
 			var ready func()
 			// Before the fixture's own cleanups: a failing run leaves start
 			// or the seeds blocked; free them and wait them out first.
@@ -141,7 +143,7 @@ func TestFastBootFirstPassWaitsForTheViews(t *testing.T) {
 	f := newFastFixture(t)
 	passes := 0
 	d, b := bootFixture(t, f, func() { passes++; note("reconcile") })
-	ready := b.start(ctx, d, func() { fastTick(ctx, d, time.Unix(1762382167, 0)) })
+	ready := b.start(ctx, d, func(ctx context.Context) { fastTick(ctx, d, time.Unix(1762382167, 0)) })
 	ready()
 
 	at := func(s string) int { return slices.Index(order, s) }
@@ -197,7 +199,7 @@ func TestFastBootRestartBaselineNeitherReplaysNorSwallows(t *testing.T) {
 	b.restartGain, b.restartLeg = armRestartLegs(f.reg, f.store, f.dataDir, b.restartMem,
 		func(h string) bool { bounced = append(bounced, h); return true }, nil)
 
-	ready := b.start(ctx, d, func() { fastTick(ctx, d, now) })
+	ready := b.start(ctx, d, func(ctx context.Context) { fastTick(ctx, d, now) })
 	ready()
 	fastTick(ctx, d, now.Add(2*time.Second)) // inside the clamp; gains the minted app
 	if passes != 1 {
@@ -288,7 +290,7 @@ func TestFastBootRequestDuringTheSeedsIsNeverHalfTaken(t *testing.T) {
 		woken = append(woken, m...)
 	}
 
-	ready := b.start(ctx, d, func() { fastTick(ctx, d, now) })
+	ready := b.start(ctx, d, func(ctx context.Context) { fastTick(ctx, d, now) })
 	if passes != 1 {
 		t.Fatalf("the first tick ran %d full passes, want the boot pass", passes)
 	}
@@ -373,7 +375,7 @@ func TestFastBootWakesASidecarTheFirstPassMints(t *testing.T) {
 		moved = append(moved, m...)
 	}
 
-	ready := b.start(ctx, d, func() { fastTick(ctx, d, now) })
+	ready := b.start(ctx, d, func(ctx context.Context) { fastTick(ctx, d, now) })
 	ready()
 	fastTick(ctx, d, now.Add(2*time.Second)) // the second tick: the serial is seeded by now
 	if err := release.BumpSerial(ctx, f.store, now.Add(time.Hour)); err != nil {
@@ -441,7 +443,7 @@ func TestFastBootActsOnTheRunsTheFirstTickNoted(t *testing.T) {
 		w.note(rec)      // reconcile's note
 		runRunsPass(ctx) // the full pass's runs leg
 	})
-	ready := b.start(ctx, d, func() { fastTick(ctx, d, time.Unix(1762382167, 0)) })
+	ready := b.start(ctx, d, func(ctx context.Context) { fastTick(ctx, d, time.Unix(1762382167, 0)) })
 	if n := launched.count(); n != 0 {
 		t.Fatalf("%d runs launched by the first tick, want 0: a runs pass acted before the boot pass finished", n)
 	}

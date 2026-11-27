@@ -95,33 +95,42 @@ type fastBoot struct {
 var (
 	bootBeforeBaseline func(step string)
 	bootMovesHolds     = refreshMovesHolds
-	bootOfflineView    = func(ctx context.Context, s release.Store) { refreshOfflineView(ctx, s, armedOfflineView()) }
-	bootRunsPass       = runRunsBootPass
-	bootRunsNotes      = runRunsPass
-	bootSchedule       = func(ctx context.Context, sd *scheduleDeps) error { return sd.converge(ctx) }
-	bootSystem         = func(ctx context.Context, l *systemLeg) { l.observe(ctx) }
+	bootOfflineView    = func(ctx context.Context, s release.Store) {
+		refreshOfflineView(ctx, s, armedOfflineView(), bootWalkShare(ctx))
+	}
+	bootRunsPass  = runRunsBootPass
+	bootRunsNotes = runRunsPass
+	bootSchedule  = func(ctx context.Context, sd *scheduleDeps) error { return sd.converge(ctx) }
+	bootSystem    = func(ctx context.Context, l *systemLeg) { l.observe(ctx) }
 )
 
 // start runs fastBoot's order: the request baselines started, the views
 // built, then first (the loop's first tick), and returns ready. The loop
 // calls ready before its second tick, and before any other tick: it is what
 // hands the loop the seeded legs.
-func (b *fastBoot) start(ctx context.Context, d *fastDeps, first func()) (ready func()) {
+//
+// The offline keep view's record listing is the boot walk (walkshare.go): the
+// runs boot pass and the first tick's reconcile reuse it rather than listing
+// the records again, and each still reads every record itself. first gets
+// the context that carries it; it ends with first and the runs boot pass.
+func (b *fastBoot) start(ctx context.Context, d *fastDeps, first func(context.Context)) (ready func()) {
 	// The routes the box serves now, before the first pass mints anything:
 	// the sidecar baseline is taken over this list (fastBoot's comment).
 	routes, listErr := b.reg.List()
+	boot := withBootWalk(ctx, b.viewStore) // the serial, read before the walk
 	baselined, viewsBuilt, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
-		b.seed(ctx, routes, listErr, baselined, viewsBuilt)
+		b.seed(ctx, boot, routes, listErr, baselined, viewsBuilt)
 	}()
+	// The hold view lists for itself: a moves view (fresh-read rules).
 	bootMovesHolds(ctx, b.viewStore)
 	b.arming.done("moves holds")
-	bootOfflineView(ctx, b.viewStore)
+	bootOfflineView(boot, b.viewStore)
 	b.arming.done("offline view")
 	close(viewsBuilt)
 	d.serialAfter = baselined
-	first()
+	first(boot)
 	var once sync.Once
 	return func() {
 		once.Do(func() {
@@ -159,7 +168,8 @@ func waitSeeds(done <-chan struct{}) {
 // arming, nil with listErr when it could not be read. Its own goroutine: it
 // touches nothing the loop reads until the loop has seen baselined (the
 // serial) or ready has waited for it (everything else).
-func (b *fastBoot) seed(ctx context.Context, routes []registry.Route, listErr error, baselined chan<- struct{}, viewsBuilt <-chan struct{}) {
+// boot is ctx with the boot walk, for the runs boot pass alone.
+func (b *fastBoot) seed(ctx, boot context.Context, routes []registry.Route, listErr error, baselined chan<- struct{}, viewsBuilt <-chan struct{}) {
 	steps := b.log.steps("seeds: ", b.seedOps)
 	if bootBeforeBaseline != nil {
 		bootBeforeBaseline("restart seed")
@@ -185,7 +195,7 @@ func (b *fastBoot) seed(ctx context.Context, routes []registry.Route, listErr er
 	// the CLI expires a run at 60 s. A runs pass that starts before it has
 	// finished does nothing and keeps reconcile's notes (runsWorker.booted);
 	// ready runs one more pass for the notes the first tick left.
-	bootRunsPass(ctx)
+	bootRunsPass(boot)
 	steps.done("runs boot pass")
 	// The schedule converge's own seed, on restartSeed's precedent: the leg
 	// runs only on a serial MOVE, so without one pass here a box that booted

@@ -264,7 +264,7 @@ func measureStartup(t *testing.T, n int, lat time.Duration) string {
 	arming.done("sidecar wake seed")
 	refreshMovesHolds(ctx, store)
 	arming.done("moves holds")
-	refreshOfflineView(ctx, store, armedOfflineView())
+	refreshOfflineView(ctx, store, armedOfflineView(), nil)
 	arming.done("offline view")
 	if leg := newSystemLeg(store, pub, getenv, b.dd, optDir); leg != nil {
 		leg.readers = cachedGroupReaders

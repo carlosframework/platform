@@ -462,7 +462,7 @@ func TestClaimsOnConsumersReadNoSlot(t *testing.T) {
 	if rt := a.row(offHost); rt == nil {
 		t.Fatal("claims on, reconcile did not mint the record's row")
 	}
-	refreshOfflineView(ctx, reads, a.w.cfg.Offline)
+	refreshOfflineView(ctx, reads, a.w.cfg.Offline, nil)
 	if recs, err := appRecords(provision.WithLifetimes(ctx, judge), reads, wd.acct, "app"); err != nil || len(recs) != 1 {
 		t.Fatalf("retention: %d records, %v", len(recs), err)
 	}

@@ -144,7 +144,7 @@ func (sw *sealWorld) pass(b *offBox) error {
 	b.reconcile()
 	b.edges()
 	ctx := context.Background()
-	refreshOfflineView(ctx, sw.s, b.w.cfg.Offline)
+	refreshOfflineView(ctx, sw.s, b.w.cfg.Offline, nil)
 	return b.w.offlineRound(ctx, sw.s, sw.record())
 }
 

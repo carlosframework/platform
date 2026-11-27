@@ -70,7 +70,7 @@ func HAIngressRoutesFromRecords(ctx context.Context, s release.Store, records []
 // withdrawing pools, or running any reconciliation hooks.
 func ScanHAIngress(ctx context.Context, s release.Store, cfg ReconcileConfig) ([]Record, error) {
 	cfg.HAIngress = func([]Record, error) {}
-	sc, err := scanInstanceRecords(WithLifetimes(ctx, cfg.Judge), s, cfg)
+	sc, err := scanInstanceRecords(WithLifetimes(ctx, cfg.Judge), s, cfg, nil)
 	return sc.ingress, sc.ingressError(err)
 }
 

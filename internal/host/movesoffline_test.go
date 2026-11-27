@@ -1194,7 +1194,7 @@ func TestOfflineFailedListingHealsOnTheNextReconcile(t *testing.T) {
 	wd := dormantWorld(t)
 	plain, hooked := dormantBoxes(t, wd)
 	v := hooked.w.cfg.Offline
-	refreshOfflineView(ctx, failingListStore{Store: wd.s, prefix: "apps/", err: errors.New("listing refused")}, v)
+	refreshOfflineView(ctx, failingListStore{Store: wd.s, prefix: "apps/", err: errors.New("listing refused")}, v, nil)
 	if !v.built() || !v.failed() || !v.keep(offHost) {
 		t.Fatal("a failed startup listing does not keep")
 	}
@@ -1218,7 +1218,7 @@ func TestOfflineFailedListingHealsOnTheNextReconcile(t *testing.T) {
 	}
 	sameRegistries(t, plain, hooked)
 	// While the listing keeps failing the view stays closed.
-	refreshOfflineView(ctx, failingListStore{Store: wd.s, prefix: "apps/", err: errors.New("listing refused")}, v)
+	refreshOfflineView(ctx, failingListStore{Store: wd.s, prefix: "apps/", err: errors.New("listing refused")}, v, nil)
 	if !v.keep(offHost) {
 		t.Fatal("a failed listing does not keep")
 	}
@@ -1239,7 +1239,7 @@ func TestOfflineUndecodableRecordIsKept(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := wd.box("ie-a", "", nil)
-	refreshOfflineView(ctx, wd.s, a.w.cfg.Offline)
+	refreshOfflineView(ctx, wd.s, a.w.cfg.Offline, nil)
 	v := a.w.cfg.Offline
 	if v.failed() || !v.keep("broken.example.com") || v.keep(offHost) {
 		t.Fatalf("startup view: failed %v, keep(broken) %v, keep(%s) %v", v.failed(), v.keep("broken.example.com"), offHost, v.keep(offHost))

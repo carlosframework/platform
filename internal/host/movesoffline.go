@@ -256,11 +256,19 @@ func (v *offlineView) elsewhere(host string) bool {
 // refreshOfflineView reads the record list once, outside a moves pass: at
 // agent start, before the reconcile loops, next to refreshMovesHolds. A
 // failed listing leaves keep failing closed until a listing is read.
-func refreshOfflineView(ctx context.Context, s release.Store, v *offlineView) {
+//
+// It reads the bucket, and is the first walk wherever it runs: its listing
+// goes into walk (the boot walk, or the reconcile hold's share) for the legs
+// after it, and it never takes one from it (fresh-read rules, walkshare.go).
+// A nil walk shares nothing.
+func refreshOfflineView(ctx context.Context, s release.Store, v *offlineView, walk *provision.WalkShare) {
 	if v == nil || s == nil {
 		return
 	}
-	recs, unreadable, err := provision.ListAllRecordsStrictJudged(provision.WithLifetimes(ctx, v.judge), s, v.judge)
+	if _, filled := walk.ListedAt(); filled {
+		walk = nil // never read the keep view from a listing another leg made
+	}
+	recs, unreadable, err := provision.ListAllRecordsStrictJudgedShared(provision.WithLifetimes(ctx, v.judge), s, v.judge, walk)
 	if err != nil {
 		log.Printf("moves: offline view: list records: %v; every row is kept until a listing reads", err)
 		v.fail()

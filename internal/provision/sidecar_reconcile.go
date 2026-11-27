@@ -219,13 +219,16 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 		readFailed       bool
 		manifestFor      func(acct, app string) (SidecarManifest, bool)
 	}
-	scan := func(st release.Store) (*sidecarScan, error) {
+	// walk is the pass's shared listing (ReconcileConfig.Walk) for the
+	// pass's own scan over the live store; the snapshot pass's live
+	// re-walk lists for itself (walk nil).
+	scan := func(st release.Store, walk *WalkShare) (*sidecarScan, error) {
 		sc := &sidecarScan{}
-		known, readFailed, err := knownAccounts(ctx, st)
+		known, failedAccts, err := walk.accounts(ctx, st)
 		if err != nil {
 			return nil, err
 		}
-		sc.readFailed = readFailed
+		sc.readFailed = len(failedAccts) > 0
 
 		// --- manifest cache, per (acct, app), lazily ------------------------------
 		// known=false covers BOTH "no manifest" and "the read failed", and in both
@@ -269,7 +272,7 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 		}
 
 		// --- collect in-scope records --------------------------------------------
-		keys, partial, err := listAppSubtree(ctx, st, known, "sidecars/")
+		keys, partial, err := walk.subtree(ctx, st, known, "sidecars/")
 		if err != nil {
 			return nil, fmt.Errorf("provision: list apps: %w", err)
 		}
@@ -391,7 +394,7 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 		sc.recs, sc.protect, sc.manifestFor = recs, protect, manifestFor
 		return sc, nil
 	}
-	sc, err := scan(s)
+	sc, err := scan(s, cfg.liveWalk(s))
 	if sc == nil {
 		cfg.Departures.family("sidecar", nil, false)
 	} else {
@@ -572,7 +575,7 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 	// every key, placement from the bucket's record and sidecars manifest
 	// against this box's inbound). Anything it cannot read keeps every row
 	// this pass, as in the walk.
-	lsc, err := scan(freshStore(s))
+	lsc, err := scan(freshStore(s), nil)
 	if err != nil || lsc.readFailed {
 		log.Printf("provision: not removing any sidecar route this pass: the record view lacks a sidecar this box would run, and the bucket's own walk could not be read cleanly%s", walkErrSuffix(err))
 		return nil

@@ -27,6 +27,7 @@ var notScanned = []string{
 	"internal/provision/demo_census_test.go",
 	"internal/provision/domains_plan_2a_census_test.go",
 	"internal/provision/edge_asset_cache_1_census_test.go",
+	"internal/provision/fleet_first_reconcile_speed_5_census_test.go",
 	"internal/provision/fleet_public_routes_census_test.go",
 	"internal/provision/fleet_seeded_create_1_census_test.go",
 	"internal/provision/fleet_seeded_create_2_census_test.go",

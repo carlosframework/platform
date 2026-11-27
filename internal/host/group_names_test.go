@@ -575,7 +575,10 @@ var groupNameProducerInventory = map[string]string{
 	// The code-health split moved that guard, withdrawPools, the demo claim
 	// holds and the Now default, in order, to ReconcileConfig.passStart; no
 	// name is derived, minted or published there, same class.
-	"../provision/reconcile.go:Reconcile": "cd6604d03d44415b05b2b65b08945f6428c7b3085d584eb32f2038880c1c738f",
+	// Shared record walk (fleet first reconcile Task 5): the pass's own
+	// scan lists through cfg.liveWalk(s); the same keys are read and the
+	// same records decide every name. No name-class consequence.
+	"../provision/reconcile.go:Reconcile": "a15db574e0be9e2f610b10c5afaa476d3b79743e3e6f91035d78a57c8c4b9eb4",
 	// Resident replicas use nested local paths; exact-route names and owners do not change.
 	"../provision/reconcile.go:RouteFor":                  "f42827f4faca3572837e627a694c72928048e245573c50a75c357a44be28bb8d",
 	"../provision/reconcile.go:mintHeld":                  "9fe4ad876c727af36cc06bd0105baf344748c61e6f21ced48e5288a323851344",
@@ -584,7 +587,9 @@ var groupNameProducerInventory = map[string]string{
 	// B6 retains the synthetic sidecar name and Kind. HA affects lifetime and
 	// nested DB paths only; TestSidecarNeverAdvertisedOrDialled exercises the
 	// real stamped record/reconcile/publication path as well as the legacy row.
-	"../provision/sidecar_reconcile.go:ReconcileSidecars":       "b01db9dbfa566953f93e29247e648e850d63c357b04be5f584ba31911d8c6fb1",
+	// Shared record walk (Task 5): the scan lists through the pass's walk;
+	// same keys and records, no name-class consequence.
+	"../provision/sidecar_reconcile.go:ReconcileSidecars":       "aee515187aa5d4abd869a36472e006489d7edc9a4bd55dad76b8b098a1fa1cff",
 	"../provision/sidecar_reconcile.go:sidecarRouteFor":         "c8cc26bdb7a0aff550219b1c095fd0289392620465b659cd29e5ef4e7895028a",
 	"claimretire_transport.go:ClaimRootHTTP.retire":             "a60c74d0e0461e0a432f9a338aa25799cc0cd9d163c7b6eb803cfb33d55d7c2a",
 	"claimunit_binding.go:claimUnitShape.route":                 "f38fd6e10aba680354ee908c255fd34e731fe2d1a22fffd41ac449e8b763dd2c",

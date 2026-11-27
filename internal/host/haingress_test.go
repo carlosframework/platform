@@ -45,8 +45,11 @@ func TestHAIngressMetadataCannotGrantLocalAuthority(t *testing.T) {
 			if err != nil || row != nil {
 				t.Fatalf("ineligible row minted: %+v %v", row, err)
 			}
-			if !indexed && w.live.count("List", "apps/") != 2 {
-				t.Fatalf("expected existing instance and sidecar scans only: %v", w.live.got())
+			// The instance and sidecar scans share the hold's one record
+			// listing (fleet first reconcile Task 5, walkshare.go); the HA
+			// ingress scan rides the instance scan and lists nothing more.
+			if !indexed && (w.live.count("List", "apps/") != 1 || w.live.count("List", "accounts/") != 1) {
+				t.Fatalf("expected the instance and sidecar scans' one shared listing only: %v", w.live.got())
 			}
 			w.live.setFailList("accounts/")
 			_ = reconcileSerializedAuth(t.Context(), w.live, reg, cfg, nil, newAssetAuthority(nil))

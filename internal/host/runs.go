@@ -142,7 +142,9 @@ func (w *runsWorker) bootPass(ctx context.Context) {
 		log.Printf("agent: runs: boot sweep of .carlos-run: %v", err)
 	}
 	ctx = provision.WithLifetimes(ctx, w.judge)
-	recs, _, err := provision.ListAllRecordsStrictJudged(ctx, w.store, w.judge)
+	// At agent start the record listing is the boot walk's when it has one
+	// (walkshare.go); every record is still read here.
+	recs, _, err := provision.ListAllRecordsStrictJudgedShared(ctx, w.store, w.judge, bootWalkShare(ctx))
 	if err != nil {
 		log.Printf("agent: runs: boot pass: %v", err)
 		return

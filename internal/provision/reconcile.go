@@ -42,7 +42,14 @@ type ReconcileConfig struct {
 	// HAIngress receives the complete pre-pool record scan; errors revoke its evidence.
 	HAIngress func([]Record, error)
 
-	Departures   *DeparturePass
+	Departures *DeparturePass
+	// Walk is the pass's shared record listing (WalkShare): the instance
+	// scan and then the sidecar scan list through it, so a pass lists the
+	// records once. Used only over the live store, never over a record
+	// view snapshot and never for the snapshot pass's live re-walk. Every
+	// record body is still read by each scan. nil: each scan lists itself.
+	Walk *WalkShare
+
 	ClaimEnabled bool
 	ClaimInstall func(context.Context, ClaimRecord, func(registry.ClaimOwnership) error) error
 	ClaimRetire  func(context.Context, registry.Route) error
@@ -1201,11 +1208,11 @@ type recordScan struct {
 	unreadHosts map[string]bool
 }
 
-func scanInstanceRecords(ctx context.Context, st release.Store, cfg ReconcileConfig) (recordScan, error) {
+func scanInstanceRecords(ctx context.Context, st release.Store, cfg ReconcileConfig, walk *WalkShare) (recordScan, error) {
 	var ingress []Record
 	var departureRecords []DepartureHost
 	departureInvalid := false
-	known, failedAccts, err := knownAccountsNaming(ctx, st)
+	known, failedAccts, err := walk.accounts(ctx, st)
 	if err != nil {
 		return recordScan{}, err
 	}
@@ -1213,7 +1220,7 @@ func scanInstanceRecords(ctx context.Context, st release.Store, cfg ReconcileCon
 	unread := map[string]bool{}
 
 	// --- collect in-scope records --------------------------------------------
-	keys, partial, err := listAppSubtree(ctx, st, known, "instances/")
+	keys, partial, err := walk.subtree(ctx, st, known, "instances/")
 	if err != nil {
 		return recordScan{}, fmt.Errorf("provision: list apps: %w", err)
 	}
@@ -1496,10 +1503,12 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		cfg.Report.Complete = map[string]bool{}
 	}
 
+	// The snapshot pass's live re-walks below list for themselves (nil);
+	// only the pass's own scan lists through its shared walk (liveWalk).
 	scan := func(st release.Store) (recordScan, error) {
-		return scanInstanceRecords(ctx, st, cfg)
+		return scanInstanceRecords(ctx, st, cfg, nil)
 	}
-	sc, err := scan(s)
+	sc, err := scanInstanceRecords(ctx, s, cfg, cfg.liveWalk(s))
 	if cfg.HAIngress != nil {
 		cfg.HAIngress(sc.ingress, sc.ingressError(err))
 	}
@@ -3257,7 +3266,7 @@ func trashGate(ctx context.Context, s release.Store, what string) func(acct, app
 // skipped and logged (Reconcile's `protect` treatment, minus the registry
 // bookkeeping). One malformed record must not blind a caller to every other.
 func ListAllRecords(ctx context.Context, s release.Store) ([]Record, error) {
-	recs, _, _, err := readAllRecords(ctx, s, true)
+	recs, _, _, err := readAllRecords(ctx, s, true, nil)
 	return recs, err
 }
 
@@ -3280,7 +3289,7 @@ func ListAllRecords(ctx context.Context, s release.Store) ([]Record, error) {
 // under an account with no manifest, or whose manifest is soft-deleted, are
 // not in recs and not in unreadable. They are invisible, not unreadable.
 func ListAllRecordsStrict(ctx context.Context, s release.Store) (recs []Record, unreadable map[string]bool, err error) {
-	recs, _, unreadable, err = readAllRecords(ctx, s, true)
+	recs, _, unreadable, err = readAllRecords(ctx, s, true, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -3296,7 +3305,7 @@ func ListAllRecordsStrict(ctx context.Context, s release.Store) (recs []Record, 
 // when nothing could be read. A caller that also draws conclusions from
 // absence must act on that only when complete is true.
 func ListAllRecordsTolerant(ctx context.Context, s release.Store) (recs []Record, complete bool, err error) {
-	recs, complete, _, err = readAllRecords(ctx, s, false)
+	recs, complete, _, err = readAllRecords(ctx, s, false, nil)
 	return recs, complete, err
 }
 
@@ -3307,22 +3316,23 @@ func ListAllRecordsTolerant(ctx context.Context, s release.Store) (recs []Record
 // view) treats a nonempty unreadable as incomplete. unreadable is non-nil
 // whenever err is nil.
 func ListAllRecordsTolerantUnreadable(ctx context.Context, s release.Store) (recs []Record, complete bool, unreadable map[string]bool, err error) {
-	return readAllRecords(ctx, s, false)
+	return readAllRecords(ctx, s, false, nil)
 }
 
 // readAllRecords is both: strict fails on any read failure, as
 // ListAllRecords documents; tolerant logs it, skips what it could not read
 // and reports complete false. In both modes unreadable holds the path host
 // of every record that read but did not decode or disagreed with its path
-// (skipped, logged); it is non-nil whenever err is nil.
-func readAllRecords(ctx context.Context, s release.Store, strict bool) (recs []Record, complete bool, unreadable map[string]bool, err error) {
+// (skipped, logged); it is non-nil whenever err is nil. It lists through w
+// (WalkShare; nil lists itself).
+func readAllRecords(ctx context.Context, s release.Store, strict bool, w *WalkShare) (recs []Record, complete bool, unreadable map[string]bool, err error) {
 	complete = true
 	unreadable = map[string]bool{}
-	known, readFailed, err := knownAccounts(ctx, s)
+	known, failedAccts, err := w.accounts(ctx, s)
 	if err != nil {
 		return nil, false, nil, err
 	}
-	if readFailed {
+	if readFailed := len(failedAccts) > 0; readFailed {
 		if strict {
 			return nil, false, nil, errors.New("provision: an account manifest could not be read cleanly — refusing to report a partial record set")
 		}
@@ -3331,7 +3341,7 @@ func readAllRecords(ctx context.Context, s release.Store, strict bool) (recs []R
 	}
 	// Sorted (listAppSubtree sorts) so the result — and anything folded
 	// from it — is stable call to call, whatever order the store lists in.
-	keys, partial, err := listAppSubtree(ctx, s, known, "instances/")
+	keys, partial, err := w.subtree(ctx, s, known, "instances/")
 	if err != nil {
 		return nil, false, nil, fmt.Errorf("provision: list apps: %w", err)
 	}
