@@ -87,6 +87,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/edgesfile"
+	"github.com/carlosframework/platform/internal/gate"
 	"github.com/carlosframework/platform/internal/lbhealth"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -1547,7 +1548,9 @@ func hopDoorFrom(ctx context.Context) bool {
 //	                     overwhelming case: a few header lookups on a request
 //	                     that is not a hop).
 //	verified hop       → the mark goes on the context, the inbound
-//	                     X-Forwarded-For is believed, and the caller serves
+//	                     X-Forwarded-For is believed (by setForwarded, and
+//	                     by the gate's attempt limiter, which keys on its
+//	                     last entry), and the caller serves
 //	                     the route locally or refuses (staleHopRefusal). A
 //	                     door mark that verifies adds hopDoorKey.
 //	unverified hop     → every forwarded header is stripped and the sender is
@@ -1600,6 +1603,18 @@ func (e *Edge) acceptHop(r *http.Request, host string) (*http.Request, bool) {
 		return r, false
 	}
 	ctx := context.WithValue(r.Context(), hopVerifiedKey{}, true)
+	// The password gate's attempt limiter keys on the visitor, not on the
+	// connection: here the connection is the sending edge, shared by every
+	// visitor it backhauls, so one visitor's wrong guesses spent everyone's
+	// attempts at this gate (hunt H5-M11). The chain the sending edge wrote
+	// (setForwarded: the client that dialled it, nothing appended) is
+	// believed only now that the hop verified, and only when every entry is
+	// an IP (hubVisitor's rule); its last entry is that client. A chain
+	// that will not parse leaves the limiter on the sending edge's address,
+	// the stricter bucket.
+	if visitor, _, ok := hubVisitor(r.Header); ok {
+		ctx = gate.WithClientAddr(ctx, visitor)
+	}
 	// The door mark is read only here, after the hop verified: on any other
 	// request it is a header a client made up.
 	if len(door) == 1 && verifyHopDoorEitherKey(current, next, host, door[0], now) {

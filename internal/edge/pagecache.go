@@ -434,9 +434,9 @@ type pageServe struct {
 // wraps the response in (wrap) and settles once the proxy has returned
 // (end); nil for a route that is not an instance.
 //
-// A hit needs an eligible route and a readable request, and a page rendered
-// from the route's current inputs whose ignore list covers every cookie the
-// request carries. A hit whose body cannot be opened (the entry was evicted
+// A hit needs an eligible route and a readable request whose Host names no
+// port, and a page rendered from the route's current inputs whose ignore
+// list covers every cookie the request carries. A hit whose body cannot be opened (the entry was evicted
 // since the lookup) goes on down the miss path (P1-8). A miss is recorded
 // when the request is storable and the process that will answer it was
 // started from the current inputs.
@@ -447,9 +447,18 @@ func (e *Edge) servePage(w http.ResponseWriter, r *http.Request, host string, up
 	}
 	x := ps.x
 	inputs, ok := e.pageRouteEligible(host, r.URL.Path, up)
-	if !ok {
+	if !ok || r.Host != host {
 		return ps, false
 	}
+	// The key is what the app is sent: the proxy passes the Host header on
+	// as the client wrote it, and host is that header with any port
+	// stripped, so a request that named a port (r.Host != host, above) is
+	// neither read nor stored. Keyed by host, a page rendered for
+	// app.test:444, whose links the app may build from that Host, answered
+	// app.test (hunt H5-M16, O4 round 1). The path is canonical
+	// (pageReadable), so it and the query are as sent too. The LRU keeps
+	// such requests apart instead (CacheKey.Authority); a page key does not
+	// grow an authority, so purges and the index stay as they are.
 	key := pageindex.Key{Host: host, Path: r.URL.Path, RawQuery: r.URL.RawQuery}
 	if cookies, ok := pageReadable(r); ok {
 		if ent, miss := x.Lookup(ps.scope, key, inputs, cookies); miss == pageindex.MissNone {

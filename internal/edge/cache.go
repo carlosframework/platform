@@ -36,12 +36,39 @@ const (
 
 // CacheKey is the full key for a cached response, including Host, Method, Path, RawQuery,
 // and VaryValue (concatenation of request-header values named by the response's Vary header).
+//
+// Host and Path are the edge's own names for the request: the host with its
+// port stripped, the DECODED path. Purges name entries by
+// them (purge_header.go), and the per-path admission cap groups by them.
+// But the proxy sends the backend the Host header and the escaped path as
+// the client sent them, and an origin may answer differently for each: one
+// that routes on the escaped path tells /a%2Fb from /a/b, one that builds
+// absolute links from Host tells app.test:444 from app.test. Authority and
+// RawPath carry what Host and Path dropped, so two requests the backend
+// can tell apart never share a slot (hunt H5-M16). Each is set only when it
+// differs from what Host or Path already say, so an ordinary request's key
+// is exactly what it always was.
 type CacheKey struct {
-	Host      string // request Host header, exact match
+	Host      string // request Host header with its port stripped (ServeHTTP's host)
 	Method    string // "GET" or "HEAD"
-	Path      string
+	Path      string // decoded (URL.Path)
 	RawQuery  string
+	Authority string // the Host header as sent, when it is not Host itself (it carried a port); "" otherwise
+	RawPath   string // the escaped path as sent (URL.EscapedPath), when URL.RawPath is set; "" otherwise
 	VaryValue string // concatenation of request-header values named by the response's own Vary header; "" if Vary absent
+}
+
+// cacheKeyFor is the request-time key ServeHTTP looks up and stores under:
+// host is ServeHTTP's host, r.Host with its port stripped.
+func cacheKeyFor(r *http.Request, host string) CacheKey {
+	k := CacheKey{Host: host, Method: r.Method, Path: r.URL.Path, RawQuery: r.URL.RawQuery}
+	if r.Host != host {
+		k.Authority = r.Host
+	}
+	if r.URL.RawPath != "" {
+		k.RawPath = r.URL.EscapedPath()
+	}
+	return k
 }
 
 // CachedResponse holds a cached HTTP response along with TTL and storage time.
@@ -158,6 +185,9 @@ func (c *Cache) purgeBridgeOf() purgeBridge {
 
 type cacheURLKey struct {
 	Host, Method, Path, RawQuery string
+	// Authority and RawPath: CacheKey's. Not in cachePathKey, so every
+	// spelling of one path shares the path's admission cap and its purge.
+	Authority, RawPath string
 }
 
 type cachePathKey struct {
@@ -345,7 +375,7 @@ func (c *Cache) genCurrentLocked(resp *CachedResponse) bool {
 }
 
 func (k CacheKey) urlKey() cacheURLKey {
-	return cacheURLKey{Host: k.Host, Method: k.Method, Path: k.Path, RawQuery: k.RawQuery}
+	return cacheURLKey{Host: k.Host, Method: k.Method, Path: k.Path, RawQuery: k.RawQuery, Authority: k.Authority, RawPath: k.RawPath}
 }
 
 func (k CacheKey) fullKey(vary string) cacheFullKey {
@@ -621,14 +651,24 @@ func (c *Cache) removeLocked(el *list.Element) {
 // PurgeURL drops every cached variant (every VaryValue) of (host, path, rawQuery)
 // for both GET and HEAD methods and returns how many entries it actually removed.
 // Returns 0 if none were cached — not an error.
+//
+// Every spelling of the URL goes with it: each Authority (a Host header with
+// a port) and each RawPath (an escaped spelling of path) stored beside the
+// plain one. A purge names the edge's decoded path and port-less host, as
+// the app knows them, so it walks the path's group (bounded by
+// maxEntriesPerPath) and matches the query, rather than looking up one
+// exact URL key that would find only the plain spelling.
 func (c *Cache) PurgeURL(host, path, rawQuery string) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	n := 0
 	// GET and HEAD are purged together — a write invalidates both.
 	for _, method := range [...]string{"GET", "HEAD"} {
-		uk := cacheURLKey{Host: host, Method: method, Path: path, RawQuery: rawQuery}
-		for _, el := range elementsOf(c.byURL[uk]) {
+		pk := cachePathKey{Host: host, Method: method, Path: path}
+		for _, el := range elementsOf(c.byPath[pk]) {
+			if el.Value.(*cacheEntry).key.RawQuery != rawQuery {
+				continue
+			}
 			c.removeLocked(el)
 			n++
 		}

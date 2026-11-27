@@ -239,8 +239,12 @@ func replicaTransportOf(t *testing.T, e *Edge, host string) *replicaTransport {
 	if !ok {
 		t.Fatalf("%s has no upstream", host)
 	}
+	h := up.proxy
+	if b, ok := h.(replicaBodyProxy); ok {
+		h = b.next
+	}
 	var rp *httputil.ReverseProxy
-	switch p := up.proxy.(type) {
+	switch p := h.(type) {
 	case assetScrubbedProxy:
 		rp = p.proxy
 	case *httputil.ReverseProxy:

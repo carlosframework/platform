@@ -1,7 +1,6 @@
 package edge
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -93,10 +92,7 @@ func (t *replicaTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	if len(live) == 0 && t.handoff != nil && !risen {
 		return t.handoffRoundTrip(req)
 	}
-	body, getBody, err := replicaReplayableBody(req)
-	if err != nil {
-		return nil, err
-	}
+	body, getBody := replicaReplayableBody(req)
 	owned := false
 	defer func() {
 		if !owned && body != nil {
@@ -277,31 +273,40 @@ func (t *replicaTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	return nil, last
 }
 
-// replicaReplayLimit is the largest request body, of known length, the
-// transport reads whole before its first attempt, so that a stream a box
-// refuses after the hub has sent part of the body can still go to another
-// copy (R26). It is region HA §25's H2 bound for a replayable forward.
-const replicaReplayLimit = 64 << 10
-
 // replicaReplayableBody is the body the attempts send, and how to make a
-// fresh copy of it (nil when none can be made). A body with a GetBody keeps
-// it; one of known length up to replicaReplayLimit is read into memory
-// first; any other (larger, or of unknown length) streams as before, and
-// an attempt that spent part of it is never repeated.
-func replicaReplayableBody(req *http.Request) (io.ReadCloser, func() (io.ReadCloser, error), error) {
-	body := replicaBody(req.Body)
-	if body == nil || req.GetBody != nil || req.ContentLength <= 0 || req.ContentLength > replicaReplayLimit {
-		return body, req.GetBody, nil
+// fresh copy of it (nil when none can be made), so that a stream a box
+// refuses after the hub has sent part of the body can still go to another
+// copy (R26). The transport never reads a client's body itself: a body it
+// may replay arrives already whole, read under bufferBody's bounds by the
+// set's body admission (replicaBodyProxy), with a GetBody over that copy.
+// Any other body (larger than replayBodyLimit, region HA §25's H2 bound for
+// a replayable forward, or of unknown length) streams as before, and an
+// attempt that spent part of it is never repeated.
+func replicaReplayableBody(req *http.Request) (io.ReadCloser, func() (io.ReadCloser, error)) {
+	return replicaBody(req.Body), req.GetBody
+}
+
+// replicaBodyProxy is a replica set's proxy behind its body admission
+// (hunt H5-M5, O4 round 3): bufferBody, with replay, reads a body the set
+// may send to a second copy (a login, or a known length up to
+// replayBodyLimit) whole before the proxy runs, bounded in size, time and
+// per client, and hands the copy on as the request's GetBody, which the
+// transport replays from (replicaReplayableBody). Any other body streams.
+// Reload installs it around every ArmReplica entry's proxy.
+type replicaBodyProxy struct {
+	e    *Edge
+	next http.Handler
+}
+
+func (p replicaBodyProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	whole, ok := p.e.bufferBody(w, r, true)
+	if !ok {
+		return
 	}
-	buf := make([]byte, req.ContentLength)
-	_, err := io.ReadFull(body, buf)
-	body.Close()
-	if err != nil {
-		return nil, nil, err
+	if whole != nil && len(whole.b) > 0 {
+		r.GetBody = func() (io.ReadCloser, error) { return whole.reader(), nil }
 	}
-	getBody := func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(buf)), nil }
-	first, _ := getBody()
-	return replicaBody(first), getBody, nil
+	p.next.ServeHTTP(w, r)
 }
 
 // handoffRoundTrip serves a request through the forward row the set
@@ -318,6 +323,12 @@ func (t *replicaTransport) handoffRoundTrip(req *http.Request) (*http.Response, 
 	if o := outcomeFrom(req); o != nil {
 		o.replicaBox = h.box
 		o.replicaAttempts = 1
+	}
+	// The body admission's copy (replicaBodyProxy) is for the set's own
+	// attempts: never expose GetBody to a lower transport.
+	if req.GetBody != nil {
+		req = req.WithContext(req.Context())
+		req.GetBody = nil
 	}
 	return t.hub.transportFor(channel).RoundTrip(req)
 }

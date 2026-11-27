@@ -382,6 +382,9 @@ func TestReplicaRefusedPostServedBySurvivor(t *testing.T) {
 			fb := replicaFramerBox(t, hub, p, rt.Host, "box-00", c.mode)
 			body := strings.Repeat("x", 32<<10)
 			req := httptest.NewRequest("POST", "https://shop.example.com/", strings.NewReader(body))
+			// The copy the set's body admission (replicaBodyProxy) hands on:
+			// the transport replays it and never reads the client itself.
+			req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(body)), nil }
 			resp, err := replicaProxy(rt.Host, "pi", p, hub).Transport.RoundTrip(req)
 			if !c.repeated {
 				if err == nil || survivor.Load() != 0 {

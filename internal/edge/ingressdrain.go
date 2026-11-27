@@ -92,7 +92,10 @@ func (e *Edge) plainTracked(h http.Handler) http.Handler {
 // slow-header connection exhaustion, and publicIdleTimeout closes the
 // connections that sit idle between requests. No ReadTimeout/WriteTimeout:
 // those would break long uploads, edge-held streams (#432) and long-lived
-// proxied WebSockets (#471).
+// proxied WebSockets (#471). A request whose body the edge must wait on
+// before it can act gets its own deadline instead, on that request alone:
+// the gate's login form (readLoginBody), the burst notice and the HA
+// control paths.
 func (e *Edge) publicServers(https, challenge http.Handler, tlsCfg *tls.Config, httpAddr, httpsAddr string) (httpsSrv, httpSrv *http.Server) {
 	httpSrv = &http.Server{Addr: httpAddr, Handler: e.plainTracked(challenge), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: publicIdleTimeout}
 	httpsSrv = &http.Server{Addr: httpsAddr, Handler: https, TLSConfig: tlsCfg, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: publicIdleTimeout}

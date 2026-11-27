@@ -196,6 +196,11 @@ bucket exists so the CPU is spent on people and not on a script. A
 backhauled request's remote address is the sibling edge's, which folds every
 hop from that edge into one bucket; accepted for now, because the fold only
 ever makes the limit stricter, and named here so it is not rediscovered.
+(Changed 2026-11-16, security hunt H5-M11: stricter for the attacker meant
+locked out for everyone else, since one visitor's ten wrong guesses spent
+every backhauled visitor's attempts. A verified hop is now keyed on the
+client the sending edge observed, the last entry of the X-Forwarded-For
+chain it signed the hop over; an unparseable chain keeps the old key.)
 
 ### 4.3 The cookie
 

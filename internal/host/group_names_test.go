@@ -551,7 +551,12 @@ var groupNameProducerInventory = map[string]string{
 	// serve build the remote path map (buildRemotePaths), published with
 	// the hosts map as one routeTable; no entry is added to the hosts map,
 	// no name is derived or published; no name class (see above).
-	"../edge/edge.go:*Edge.Reload": "ee8af16c5b4f89e6c41312796e76c4769118e68bc219b2ad77aa77007388b81b",
+	// sec-h5-edge-availability (H5-M5): an ArmReplica entry's proxy is
+	// wrapped in replicaBodyProxy, which takes a replayable request body
+	// whole under bufferBody's bounds before the same replica transport;
+	// the entry's host, arm and channel are unchanged, and no name is
+	// derived, published, renamed or routed anew; no name class.
+	"../edge/edge.go:*Edge.Reload": "677b36482f2a3118491db4be46ed11793e0f2809873ec476545eea3857fc0d16",
 	// Edge page cache slice 1: routeScope builds an in-memory upstream only to
 	// read the route's page scope (account, app, primary host). It publishes,
 	// registers and routes no name; no name class.

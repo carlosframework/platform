@@ -256,10 +256,13 @@ func (e *Edge) forwardHAAndNote(w http.ResponseWriter, r *http.Request, host str
 	return res
 }
 
-// forwardHAStreaming is forwardHAAndNote with the body streamed as today,
-// never copied, marked or replayed: the draining box's release of a
-// client's request to the confirmed holder (§25.5 "Release"), whose
-// every exit must answer without waiting for a body (R3.3).
+// forwardHAStreaming is forwardHAAndNote with the body never copied,
+// marked or replayed: the draining box's release of a client's request to
+// the confirmed holder (§25.5 "Release"). Its exits answer without waiting
+// for a body (R3.3), with one bounded exception: a login POST's body is
+// read first, as on every hand-on (bufferBody), so a released login may
+// wait up to bodyReadTimeout for its form before the hop; any other body
+// streams as today.
 func (e *Edge) forwardHAStreaming(w http.ResponseWriter, r *http.Request, host string, rt registry.Route, fw HAForwarder, d ForwardDecision) ForwardResult {
 	return e.forwardHANoted(w, withForwardAttempts(r), host, rt, fw, d, &forwardAttempt{rt: rt, stream: true})
 }
@@ -344,7 +347,7 @@ func (e *Edge) forwardHA(w http.ResponseWriter, r *http.Request, host string, d 
 
 // forwardHAObserved is one attempt. With at, it spends one of r's attempts
 // (nextForwardAttempt): on the first it copies the body whole when it can
-// (copyWholeBody) and marks the hop replayable, on the second it sends the
+// (bufferBody with replay) and marks the hop replayable, on the second it sends the
 // copy unmarked, and it never makes a third. A handover answer to a marked
 // first attempt is consumed before the proxy writes anything and, when its
 // ref checks out (handoverInRegion), recorded in at.next for the caller to
@@ -385,36 +388,39 @@ func (e *Edge) forwardHAObserved(w http.ResponseWriter, r *http.Request, host st
 		answerHolderUnreachable(w, r)
 		return res
 	}
+	// The body admission (bufferBody), once per request, before anything
+	// below sends it and before the hop is admitted (hopTo): a login POST's
+	// body always, and on a front forward's first attempt any body it can
+	// copy whole to send again (replayable), read under the one bound
+	// (readBoundedBody: size, time, per client). A second attempt sends the
+	// copy the first made. Refused, it is answered before any dial. Any
+	// other body streams as today.
 	marked := false
-	if at != nil && !at.stream {
-		if n == 1 && at.whole == nil {
-			whole, err := copyWholeBody(r)
-			if err != nil {
-				// The body broke off before it was all here, as it would
-				// have while being proxied: the same answer, before any dial.
-				if r.Context().Err() != nil {
-					res.Outcome = ForwardCanceled
-				}
-				e.logThrottled("forward-error "+ref, fmt.Sprintf("forward %s → %s: reading the request body: %v", name, ref, err))
-				w.WriteHeader(http.StatusBadGateway)
-				return res
+	if at == nil || at.whole == nil {
+		replay := at != nil && !at.stream && n == 1
+		whole, ok := e.bufferBody(w, r, replay)
+		if !ok {
+			if r.Context().Err() != nil {
+				res.Outcome = ForwardCanceled
 			}
-			if whole != nil {
-				at.whole = whole
-				if at.orig != nil {
-					// For local service, should a handover name this box:
-					// the body is the copy again, and its Expect is already
-					// met (net/http sent the 100 Continue when the copy was
-					// read), so no second interim answer reaches the client.
-					at.orig.Body = whole.reader()
-					at.orig.Header.Del("Expect")
-				}
+			e.logThrottled("forward-error "+ref, fmt.Sprintf("forward %s → %s: the request body was refused before the hop", name, ref))
+			return res
+		}
+		if replay && whole != nil {
+			at.whole = whole
+			if at.orig != nil {
+				// For local service, should a handover name this box:
+				// the body is the copy again, and its Expect is already
+				// met (net/http sent the 100 Continue when the copy was
+				// read), so no second interim answer reaches the client.
+				at.orig.Body = whole.reader()
+				at.orig.Header.Del("Expect")
 			}
 		}
-		if at.whole != nil {
-			marked = n == 1
-			r = at.whole.request(r, marked)
-		}
+	}
+	if at != nil && !at.stream && at.whole != nil {
+		marked = n == 1
+		r = at.whole.request(r, marked)
 	}
 	stopObservation := func() {}
 	if d.Kind == Holder && note != nil {

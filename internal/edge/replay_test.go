@@ -754,9 +754,11 @@ func TestForwardAttemptsBudget(t *testing.T) {
 	}
 }
 
-// H2: only no body, or a known length of at most 64 KiB, is copied; an
-// unreadable body is an error; nothing else is read at all.
+// H2: only no body, or a known length of at most 64 KiB, is copied
+// (bufferBody with replay); an unreadable body is refused; nothing else is
+// read at all.
 func TestCopyWholeBody(t *testing.T) {
+	e := &Edge{}
 	for _, tc := range []struct {
 		name    string
 		n       int64
@@ -779,9 +781,9 @@ func TestCopyWholeBody(t *testing.T) {
 			}
 			r := httptest.NewRequest(http.MethodPost, "https://"+fwHost+"/", nil)
 			r.Body, r.ContentLength, r.TransferEncoding = io.NopCloser(src), tc.n, tc.te
-			c, err := copyWholeBody(r)
-			if (err != nil) != tc.wantErr || (c != nil) != tc.want {
-				t.Fatalf("copy %v err %v", c != nil, err)
+			c, ok := e.bufferBody(httptest.NewRecorder(), r, true)
+			if ok == tc.wantErr || (c != nil) != tc.want {
+				t.Fatalf("copy %v refused %v", c != nil, !ok)
 			}
 			if !tc.want && !tc.wantErr && src.n != 0 {
 				t.Fatalf("read %d bytes of a body that is not replayable", src.n)
@@ -1091,4 +1093,33 @@ func TestEarlyAnswerRelaysASlowAnswerWhole(t *testing.T) {
 		mv.set("", "betty")
 		slow(t, s.sender.tlsAddr, HAForwardHost, backhaulRootCAs)
 	})
+}
+
+// firstReadSize is a body that records the buffer its first Read is given
+// and then ends, having sent one byte of what its Content-Length promised.
+type firstReadSize struct{ first int }
+
+func (f *firstReadSize) Read(p []byte) (int, error) {
+	if f.first == 0 {
+		f.first = len(p)
+		p[0] = 'x'
+		return 1, nil
+	}
+	return 0, io.EOF
+}
+
+// The copy's memory follows the bytes that arrive, not the length the
+// client claims (O4 round 1, H5-M5's family): a client that promises
+// replayBodyLimit and sends nothing more did not make the edge hold
+// replayBodyLimit bytes for it while it waited.
+func TestCopyWholeBodyGrowsWithTheBody(t *testing.T) {
+	src := &firstReadSize{}
+	r := httptest.NewRequest(http.MethodPost, "https://"+fwHost+"/", nil)
+	r.Body, r.ContentLength = io.NopCloser(src), replayBodyLimit
+	if _, ok := (&Edge{}).bufferBody(httptest.NewRecorder(), r, true); ok {
+		t.Fatal("a short body copied")
+	}
+	if src.first > 4<<10 {
+		t.Fatalf("the first read had a %d-byte buffer ready for a body that had sent nothing; want it to grow as bytes arrive", src.first)
+	}
 }

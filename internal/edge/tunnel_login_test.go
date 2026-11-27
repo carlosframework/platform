@@ -226,9 +226,9 @@ func rawLogin(t *testing.T, srv *httptest.Server, host string, sent int) (net.Co
 // handler returns (the whole answer arrives and the connection ends);
 // nothing reaches the box. The bound is shortened here.
 func TestStalledTunnelLoginBodyEndsWithinTheBound(t *testing.T) {
-	old := loginBodyReadTimeout
-	loginBodyReadTimeout = 300 * time.Millisecond
-	t.Cleanup(func() { loginBodyReadTimeout = old })
+	old := bodyReadTimeout
+	bodyReadTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { bodyReadTimeout = old })
 	srv, _, _, box, _ := tunnelLoginScene(t, false)
 
 	c, form := rawLogin(t, srv, tlFront, 5)
@@ -245,7 +245,7 @@ func TestStalledTunnelLoginBodyEndsWithinTheBound(t *testing.T) {
 		t.Fatalf("the answer did not complete: %v", err)
 	}
 	if elapsed := time.Since(start); resp.StatusCode != http.StatusRequestEntityTooLarge || elapsed > 2*time.Second {
-		t.Fatalf("the stalled login: %d after %s, want 413 within the bound (%s) and well inside 2 s", resp.StatusCode, elapsed, loginBodyReadTimeout)
+		t.Fatalf("the stalled login: %d after %s, want 413 within the bound (%s) and well inside 2 s", resp.StatusCode, elapsed, bodyReadTimeout)
 	}
 	if got := box.take(); len(got) != 0 {
 		t.Fatalf("the box saw %q", got)
@@ -288,9 +288,9 @@ func TestStalledTunnelLoginBodyEndsWithinTheBound(t *testing.T) {
 // tunnel whose box answers well after the bound is still answered, and
 // the connection serves a second request.
 func TestPassedLoginOutlivesTheBodyDeadline(t *testing.T) {
-	old := loginBodyReadTimeout
-	loginBodyReadTimeout = 200 * time.Millisecond
-	t.Cleanup(func() { loginBodyReadTimeout = old })
+	old := bodyReadTimeout
+	bodyReadTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { bodyReadTimeout = old })
 	srv, _, _, box, _ := tunnelLoginScene(t, false)
 	hold := make(chan struct{})
 	box.mu.Lock()
@@ -301,7 +301,7 @@ func TestPassedLoginOutlivesTheBodyDeadline(t *testing.T) {
 	// The one wall-clock wait: the box holds its answer until well past
 	// the bound, which is what a deadline left set would cut off. The
 	// deadline is the subject, so time has to pass.
-	time.Sleep(3 * loginBodyReadTimeout)
+	time.Sleep(3 * bodyReadTimeout)
 	close(hold)
 	c.SetReadDeadline(time.Now().Add(5 * time.Second))
 	br := bufio.NewReader(c)

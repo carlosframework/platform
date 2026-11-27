@@ -159,6 +159,15 @@ type staticSite struct {
 	// while this handler chooses a tree there. nil records nothing.
 	trees   *staticTrees
 	serving atomic.Pointer[string]
+
+	// oversized is the tree name (siteDirName) whose extraction was last
+	// refused for size (errSiteTooLarge), with that refusal. The release is
+	// immutable under its digest, so a retry would refuse again, after
+	// downloading the artifact and writing up to the budget a second time:
+	// a site that never served would otherwise pay that on every request.
+	// Under mu.
+	oversized    string
+	oversizedErr error
 }
 
 // newStaticHandler builds the serving handler for one static route. The
@@ -432,6 +441,9 @@ func (s *staticSite) ensureExtracted(ctx context.Context, version, want string) 
 	if _, err := os.Stat(dst); err == nil {
 		return name, digest, nil // extracted by an earlier check or a sibling handler
 	}
+	if name == s.oversized {
+		return "", "", s.oversizedErr
+	}
 	if m.Kind != "static" {
 		return "", "", fmt.Errorf("release %s/%s is kind %q, not static", s.app, version, m.Kind)
 	}
@@ -507,6 +519,9 @@ func (s *staticSite) ensureExtracted(ctx context.Context, version, want string) 
 	}
 	defer os.RemoveAll(tmp)
 	if err := extractSiteTar(artifact, tmp); err != nil {
+		if errors.Is(err, errSiteTooLarge) {
+			s.oversized, s.oversizedErr = name, err
+		}
 		return "", "", err
 	}
 	if err := os.Rename(tmp, dst); err != nil {
@@ -545,10 +560,62 @@ func (s *staticSite) pointCurrent(name string) error {
 // refusals.
 func ExtractSite(data []byte, dst string) error { return extractSiteTar(bytes.NewReader(data), dst) }
 
+// The expanded size of a site tree, bounded at extraction (hunt H5-M6). The
+// ship cap (the console's apiShipMaxBytes, 256 MiB; the devbox's
+// MaxFolderBytes, 200 MiB) bounds only the COMPRESSED artifact, and gzip
+// expands highly repetitive input about a thousandfold, so a small release
+// could unpack into gigabytes on the shared disk of every box that serves
+// it, or into enough empty files to run the disk out of inodes. Each limit
+// is checked against the tar header before the entry is written, so a
+// refused tree has written at most the budget, and that into a temp dir
+// that is removed.
+//
+//   - siteMaxBytes, 1 GiB in all: the smallest plan's disk for one running
+//     thing (the free plan's disk_bytes in deploy/billing's catalog), and
+//     four times the ship cap, which
+//     covers a tree of text and markup that gzip shrank to a quarter.
+//     Images, fonts and video, the bulk of a big site, barely compress, so
+//     a real site that fits the ship cap expands to little more.
+//   - siteMaxFileBytes, 256 MiB for any one file: the ship cap. A static
+//     site has no business serving one file bigger than a whole release.
+//   - siteMaxEntries, 100,000 inodes: an inode budget, many times the
+//     largest generated docs site. Every inode extraction creates counts,
+//     before it is created: each entry's own file or directory, and each
+//     directory an entry implies (a missing parent, which extraction makes
+//     for it). An entry that makes nothing (a pax global header, a
+//     directory already made) still costs one, so none is free to read.
+//     Counting archive entries alone let a few deep names make a great
+//     many directories (O4 round 1).
+//   - siteMaxName, 4,096 bytes for an entry's name: PATH_MAX, past which
+//     no file could be made anyway. It bounds the work a name costs, as
+//     the inode budget bounds the names.
+//   - siteMaxDirNames, 8 MiB: the full names of the directories made,
+//     which extraction keeps (siteDirs) so each is counted once. A real
+//     site's are a few bytes to a hundred each: 8 MiB is 80,000
+//     directories at 100 bytes. Without it, the other limits allowed
+//     100,000 names of 4,096 bytes, about 400 MB of edge heap from an
+//     archive of about 1 MB (O4 round 2).
+//
+// Vars, not consts, so a test can lower them.
+var (
+	siteMaxBytes     int64 = 1 << 30
+	siteMaxFileBytes int64 = 256 << 20
+	siteMaxEntries         = 100_000
+	siteMaxDirNames        = 8 << 20
+)
+
+const siteMaxName = 4096
+
+// errSiteTooLarge is the refusal of a tree over one of the limits above.
+var errSiteTooLarge = errors.New("site tar: over the expanded size limit")
+
 // extractSiteTar unpacks a verified site tar into dst, rejecting anything
 // that would write outside it: absolute names, ".." traversal, and non-file
 // entry types (a symlink in a site tar could alias the extraction outside
-// the cache — PackDir never emits one, so none is ever legitimate).
+// the cache — PackDir never emits one, so none is ever legitimate). A tree
+// over siteMaxBytes, siteMaxFileBytes, siteMaxEntries or siteMaxDirNames,
+// or with a name over siteMaxName, is refused with errSiteTooLarge; the caller removes
+// what was written.
 func extractSiteTar(src io.Reader, dst string) error {
 	gz, err := gzip.NewReader(src)
 	if err != nil {
@@ -556,6 +623,8 @@ func extractSiteTar(src io.Reader, dst string) error {
 	}
 	defer gz.Close()
 	tr := tar.NewReader(gz)
+	var total int64
+	x := siteDirs{dst: dst, made: map[string]struct{}{}}
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -564,21 +633,53 @@ func extractSiteTar(src io.Reader, dst string) error {
 		if err != nil {
 			return fmt.Errorf("site tar: %v", err)
 		}
+		if hdr.Typeflag == tar.TypeXGlobalHeader {
+			// pax global header: metadata, nothing to write, but an entry
+			// to read, so it costs one like any other.
+			if err := x.count(); err != nil {
+				return err
+			}
+			continue
+		}
+		if len(hdr.Name) > siteMaxName {
+			return fmt.Errorf("%w: a name of %d bytes, over %d", errSiteTooLarge, len(hdr.Name), siteMaxName)
+		}
 		name := filepath.FromSlash(path.Clean(hdr.Name))
 		if !filepath.IsLocal(name) {
 			return fmt.Errorf("site tar: entry %q escapes the extraction dir", hdr.Name)
 		}
+		// hdr.Size is what a read of the entry yields (archive/tar stops
+		// there, and expands a sparse entry to it), so checking it here
+		// bounds what the copy below can write.
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(filepath.Join(dst, name), 0o755); err != nil {
+			made, err := x.mkdirs(name)
+			if err != nil {
 				return err
+			}
+			// An entry naming a directory already made (or dst itself)
+			// still costs one, so no entry is free to read.
+			if made == 0 {
+				if err := x.count(); err != nil {
+					return err
+				}
 			}
 		case tar.TypeReg:
-			p := filepath.Join(dst, name)
-			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			if hdr.Size > siteMaxFileBytes {
+				return fmt.Errorf("%w: %q is %d bytes, over %d", errSiteTooLarge, hdr.Name, hdr.Size, siteMaxFileBytes)
+			}
+			if total += hdr.Size; total > siteMaxBytes {
+				return fmt.Errorf("%w: more than %d bytes in all", errSiteTooLarge, siteMaxBytes)
+			}
+			if _, err := x.mkdirs(filepath.Dir(name)); err != nil {
 				return err
 			}
-			f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+			// The file's own inode. A name written twice counts twice,
+			// which only errs toward refusing.
+			if err := x.count(); err != nil {
+				return err
+			}
+			f, err := os.OpenFile(filepath.Join(dst, name), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 			if err != nil {
 				return err
 			}
@@ -589,12 +690,71 @@ func extractSiteTar(src io.Reader, dst string) error {
 			if err := f.Close(); err != nil {
 				return err
 			}
-		case tar.TypeXGlobalHeader:
-			// pax global header: metadata, nothing to write
 		default:
 			return fmt.Errorf("site tar: entry %q has unsupported type %d", hdr.Name, hdr.Typeflag)
 		}
 	}
+}
+
+// siteDirs is extractSiteTar's inode budget and the directories it has
+// made under dst, so each is counted once, when it is made. nameBytes is
+// what made holds in names, budgeted by siteMaxDirNames.
+type siteDirs struct {
+	dst       string
+	made      map[string]struct{}
+	inodes    int
+	nameBytes int
+}
+
+// count charges one inode to the budget, refusing past siteMaxEntries.
+func (x *siteDirs) count() error {
+	if x.inodes++; x.inodes > siteMaxEntries {
+		return fmt.Errorf("%w: more than %d files and directories", errSiteTooLarge, siteMaxEntries)
+	}
+	return nil
+}
+
+// mkdirs makes rel (local, cleaned) and each missing parent under x.dst,
+// top down, charging each to the budget before it is made. The walk up
+// stops at the first directory already made, whose parents were made with
+// it, so a directory costs one lookup per entry under it and its making
+// once; the name cap bounds the walk. made holds at most siteMaxEntries
+// keys and siteMaxDirNames bytes of them, each charged before its
+// directory is made. A key is its own copy: a slice of the entry's name
+// would keep all of that name alive for the price of its prefix. It
+// returns how many it made.
+func (x *siteDirs) mkdirs(rel string) (int, error) {
+	var missing []string
+	for d := rel; d != "."; d = filepath.Dir(d) {
+		if _, ok := x.made[d]; ok {
+			break
+		}
+		missing = append(missing, d)
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		if err := x.count(); err != nil {
+			return 0, err
+		}
+		if x.nameBytes += len(missing[i]); x.nameBytes > siteMaxDirNames {
+			return 0, fmt.Errorf("%w: more than %d bytes of directory names", errSiteTooLarge, siteMaxDirNames)
+		}
+		if err := os.Mkdir(filepath.Join(x.dst, missing[i]), 0o755); err != nil && !existingDir(filepath.Join(x.dst, missing[i]), err) {
+			return 0, err
+		}
+		x.made[strings.Clone(missing[i])] = struct{}{}
+	}
+	return len(missing), nil
+}
+
+// existingDir reports whether err, from a Mkdir of p, says only that p is
+// already a directory: dst itself may be one ExtractSite's caller made
+// with content, and MkdirAll accepted that before.
+func existingDir(p string, err error) bool {
+	if !errors.Is(err, fs.ErrExist) {
+		return false
+	}
+	fi, serr := os.Lstat(p)
+	return serr == nil && fi.IsDir()
 }
 
 // serveTree answers one request from an extracted version dir:

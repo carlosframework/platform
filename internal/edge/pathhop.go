@@ -55,6 +55,16 @@ func (e *Edge) backhaulRouteTo(w http.ResponseWriter, r *http.Request, wireHost,
 		e.logThrottled("backhaul-no-mesh-key", fmt.Sprintf("%s is homed on %s but no mesh key is mirrored — not dialling (the request gets the unknown-host answer until the key lands)", hopName(wireHost, routeHost), box))
 		return false
 	}
+	// A login POST's body is read here, before a slot toward the home box
+	// is taken (hopTo), and goes on whole: the home edge reads it the same
+	// way (readLoginBody) and judges it. Streamed instead, a client that
+	// sent the headers and held the body back held a slot for as long as it
+	// liked, and the box's cap of them (backhaulMaxInflight) is shared by
+	// every host on that box: a few unfinished forms answered 503 for all
+	// of them (hunt H5-M5).
+	if _, ok := e.bufferBody(w, r, false); !ok {
+		return true
+	}
 	eip, box = e.backhaulTarget(routeHost, eip, box, owner)
 	e.backhaulAttempt(w, withForwardAttempts(r), wireHost, routeHost, eip, box, key, owner, nil)
 	return true

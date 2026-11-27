@@ -211,10 +211,12 @@ type clientAddrKey struct{}
 
 // WithClientAddr marks ctx's request as one from the visitor at addr,
 // whatever its RemoteAddr says, for the attempt limiter. The edge sets it
-// only for a request a hub delivered over a tunnel, a linked deployment's
-// included (linked deployments spec §6.2, #1348), whose RemoteAddr is the
-// tunnel's, shared by every visitor: addr is the client address the hub
-// observed.
+// only where RemoteAddr is shared by every visitor and a verified party
+// named the real one: a request a hub delivered over a tunnel, a linked
+// deployment's included (linked deployments spec §6.2, #1348), whose
+// RemoteAddr is the tunnel's and addr the client the hub observed; and a
+// verified backhaul hop, whose RemoteAddr is the sending edge's and addr
+// the client that edge observed.
 func WithClientAddr(ctx context.Context, addr string) context.Context {
 	return context.WithValue(ctx, clientAddrKey{}, addr)
 }
@@ -254,10 +256,12 @@ func SafeNext(next string) string {
 	return next
 }
 
-// clientKey is the remote address without its port. A backhauled request's
-// address is the sibling edge's, which folds every hop from that edge into
-// one bucket — stricter, never looser, and named in the spec (§4.2). A
-// request carrying a visitor address (WithClientAddr) is keyed on that.
+// clientKey is the remote address without its port. A request carrying a
+// visitor address (WithClientAddr) is keyed on that instead: the edge sets
+// one for a verified backhaul hop, whose remote address is the sibling
+// edge's (spec §4.2 once folded every hop from that edge into one bucket,
+// which let one visitor spend every other visitor's attempts, hunt H5-M11),
+// and for a linked deployment's request.
 func clientKey(r *http.Request) string {
 	if addr, ok := r.Context().Value(clientAddrKey{}).(string); ok && addr != "" {
 		return addr

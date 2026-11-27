@@ -444,6 +444,11 @@ type Edge struct {
 	// holds, for the fair share in backhaulAcquire. Keyed by box for the
 	// reason backhaulInflight is; each Shares bounds its own client keys.
 	backhaulShares sync.Map // box → *ratelimit.Shares
+	// bodyReads counts, per client, the request bodies this edge is still
+	// waiting on (readBoundedBody), built on first use. Its own Shares, not
+	// a box's: the wait happens before any hop is admitted.
+	bodyReadsOnce sync.Once
+	bodyReads     *ratelimit.Shares
 	// The edge-local door (door.go, #175 P7). doorPath and doorAddr come from
 	// WithEdgeDoor: the socket to listen on ("" = no door, the default) and
 	// the box's public address, which every door request presents as its
@@ -1383,6 +1388,12 @@ func (e *Edge) Reload() error {
 			}
 			proxy = assetScrubbedProxy{p}
 		}
+		// A replica set may send a body to a second copy, so it takes the
+		// body whole first, through bufferBody's bounds, before the proxy
+		// (replicaBodyProxy): the transport never reads the client itself.
+		if arm == ArmReplica {
+			proxy = replicaBodyProxy{e: e, next: proxy}
+		}
 		if t.Version != "" && t.Kind != "static" && t.Kind != "status" && !genManaged {
 			proxy = versionHeader(t.Version, proxy)
 		}
@@ -2003,8 +2014,9 @@ func (e *Edge) acceptIngress(r *http.Request, host string, pinned bool) (*http.R
 // the hub observed (the hub writes the chain itself in tunnelRewrite and
 // never passes a client's own X-Forwarded-For on), and the whole chain,
 // normalized. Only a tunnelled request is read this way (ServeLinked,
-// ServeHTTP's gate key, setForwarded; #1348): on every other ingress the
-// header is the client's to forge. It accepts the header
+// ServeHTTP's gate key, setForwarded; #1348), and a verified backhaul hop's
+// for the gate's key alone (acceptHop, hunt H5-M11): on every other ingress
+// the header is the client's to forge. It accepts the header
 // only when every entry, on every line, is an IP address; anything else
 // (no header, an empty one, an empty or malformed entry anywhere) is false,
 // and the request keeps the connection peer as its client, as any request
@@ -2562,9 +2574,12 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// host this box does not serve may be backhauled to the box that homes
 	// it (e.backhaul, above), and that reverse-proxies this very request —
 	// draining its body here would send the home box a ContentLength it
-	// cannot fill, and the hop would 502. Nothing is read until the host is
-	// known to be ours. Placed before the meter so every step below,
-	// billing included, sees one settled up.
+	// cannot fill, and the hop would 502. Nothing is read here until the
+	// host is known to be ours; a backhauled or HA-forwarded login's body is
+	// read by the sender (bufferBody), which hands it on whole with its
+	// length set.
+	// Placed before the meter so every step below, billing included, sees
+	// one settled up.
 	//
 	// A body that will not parse — over gate.MaxFormBody, or malformed — is
 	// answered 413 here and never reaches Admit, so it spends no limiter
@@ -2591,39 +2606,21 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		!up.route.IsForward()
 	if loginPost {
 		front := up
+		// Read whole, bounded in size and in time (readLoginBody), whoever
+		// judges it. The time bound was once only on the -tunnel branch
+		// below; every other login POST waited on its body for as long as
+		// the client liked, and a backhauled one held a slot toward this
+		// box while it did, so a few unfinished forms shut the hop for
+		// every host this box serves (hunt H5-M5).
+		b, ok := e.readLoginBody(w, r)
+		if !ok {
+			return
+		}
 		var kept []byte
 		if front.tenancy.Arm == ArmTunnel && front.route.Gate == "" {
-			// The read is bounded in time as well as size
-			// (loginBodyTimeout), and the deadline is cleared once the body
-			// is in, so a login passed on is not cut off while the box
-			// answers. A writer that cannot set deadlines (ErrNotSupported)
-			// reads as before: every listener this edge serves on is a
-			// net/http server, whose HTTP/1 and HTTP/2 writers both support
-			// it, and the wrappers in front of ServeHTTP (the ACME fallback,
-			// the door) hand that writer on; what is left is a writer with
-			// neither SetReadDeadline nor Unwrap, such as a test's
-			// httptest.ResponseRecorder.
-			//
-			// On a failed read the deadline is left in the past: net/http
-			// tries to drain an unread body before it writes the answer,
-			// and that drain must fail at once rather than wait on the
-			// client again. The connection is closed after the answer.
-			rc := http.NewResponseController(w)
-			bounded := rc.SetReadDeadline(time.Now().Add(loginBodyReadTimeout)) == nil
-			b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, gate.MaxFormBody))
-			if err != nil {
-				w.Header().Set("Connection", "close")
-				http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
-				return
-			}
-			if bounded {
-				rc.SetReadDeadline(time.Time{})
-			}
 			kept = b
-			r.Body = io.NopCloser(bytes.NewReader(b))
-		} else {
-			r.Body = http.MaxBytesReader(w, r.Body, gate.MaxFormBody)
 		}
+		r.Body = io.NopCloser(bytes.NewReader(b))
 		if err := r.ParseForm(); err != nil {
 			http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
 			return
@@ -3056,7 +3053,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		!up.route.IsForward() && !markedRequest(r) && !e.pagesOptedIn(up) && !pinned && pathLRUAllowed(up)
 	var key CacheKey
 	if cacheable {
-		key = CacheKey{Host: host, Method: r.Method, Path: r.URL.Path, RawQuery: r.URL.RawQuery}
+		key = cacheKeyFor(r, host)
 		// GetFor, not get: the variant this request belongs to depends on the
 		// response's Vary header, which doesn't exist yet — GetFor matches r
 		// against the Vary names each stored variant recorded for itself, so
@@ -3284,6 +3281,8 @@ func (e *Edge) cacheMaxBody() int {
 //     private per RFC 9111 §3.5, unless Cache-Control explicitly says public,
 //     which is the app asserting the response is safe to share.
 //   - Vary: Cookie — varying by cookie would defeat correctness per-visitor.
+//   - Vary: X-Carlos-Forwarded-Proof — the edge signs that header afresh for
+//     every request, so no two visitors' values ever agree.
 //   - Vary: * — RFC 9111 §4.1 / RFC 9110 §12.5.5: the response depends on
 //     something request headers can't capture, so it is never reusable from
 //     a shared cache.
@@ -3331,7 +3330,10 @@ func (e *Edge) maybeStore(key CacheKey, rec *recordingResponseWriter) {
 	if vary != "" {
 		for _, h := range strings.Split(vary, ",") {
 			h = strings.TrimSpace(h)
-			if h == "*" || strings.EqualFold(h, "Cookie") {
+			// The forwarded proof is signed afresh for every request
+			// (forwardproof.go), so a response that varies on it is
+			// one visitor's, every time, like Vary: Cookie.
+			if h == "*" || strings.EqualFold(h, "Cookie") || strings.EqualFold(h, edgeproof.Header) {
 				return
 			}
 		}
@@ -3457,10 +3459,28 @@ func canonicalVary(vary string) string {
 // The request side reads all of a header's lines (joinHeader), so two requests
 // that differ only in how they split a varied-on header still land in the same
 // bucket, which is what RFC 9110 §5.3 says they mean.
+//
+// A value is the one the BACKEND received, not the one the client sent: Vary
+// names request headers as the origin saw them. For almost every header the
+// two are the same bytes. The forwarding headers are the exception
+// (forwardedVaryHeaders): every proxy here deletes the client's and writes
+// its own in setForwarded, so two clients that both sent no X-Forwarded-For
+// reach the backend with two different ones. Read from the inbound request,
+// a backend's honest Vary: X-Forwarded-For selected nothing, and one
+// client's answer was served to the next (hunt H5-M4). Those names are read
+// from forwardedView instead, which runs setForwarded itself.
 func varyValue(r *http.Request, vary string) string {
 	var b strings.Builder
+	var fwd http.Header // forwardedView(r), built on first need
 	for _, h := range canonicalVaryNames(vary) {
-		v := joinHeader(r.Header, h)
+		src := r.Header
+		if forwardedVaryHeaders[h] {
+			if fwd == nil {
+				fwd = forwardedView(r)
+			}
+			src = fwd
+		}
+		v := joinHeader(src, h)
 		b.WriteString(h)
 		b.WriteByte('=')
 		b.WriteString(strconv.Itoa(len(v)))
@@ -3469,6 +3489,33 @@ func varyValue(r *http.Request, vary string) string {
 		b.WriteByte(';')
 	}
 	return b.String()
+}
+
+// forwardedVaryHeaders are the request headers the edge's proxies rewrite
+// rather than pass on (setForwarded; httputil.ReverseProxy's Rewrite path
+// deletes all four before Rewrite runs). varyValue reads them from
+// forwardedView. Canonical names, as canonicalVaryNames yields them.
+var forwardedVaryHeaders = map[string]bool{
+	"Forwarded":         true,
+	"X-Forwarded-For":   true,
+	"X-Forwarded-Host":  true,
+	"X-Forwarded-Proto": true,
+}
+
+// forwardedView is the forwarding headers as the backend receives r: what
+// setForwarded writes on a fresh outbound header, which is what every Rewrite
+// in this package starts from, since ReverseProxy has already deleted the
+// inbound ones. Running setForwarded itself, rather than restating it, keeps
+// the cache's view and the proxy's from drifting: the verified hop's chain,
+// the door's scheme and the linked request's public host all come out as
+// the proxy would send them. The forwarded proof is left unsigned here (the
+// key is masked): it is never a cache input, since maybeStore refuses a Vary
+// that names it.
+func forwardedView(r *http.Request) http.Header {
+	in := r.WithContext(context.WithValue(r.Context(), forwardKeyCtx{}, []byte(nil)))
+	out := &http.Request{Header: http.Header{}}
+	setForwarded(&httputil.ProxyRequest{In: in, Out: out})
+	return out.Header
 }
 
 // parseMaxAge extracts the freshness lifetime a SHARED cache should use from a
@@ -4196,16 +4243,197 @@ func tunnelProxy(name string, hub *TunnelHub) *httputil.ReverseProxy {
 	}
 }
 
-// loginBodyTimeout bounds how long the hub waits for the body of a login
-// POST it keeps to pass down a -tunnel row (#471, Task 6 fix round 3). The
+// bodyTimeout bounds how long this edge waits for a request body it reads
+// whole before handing the request on (readBoundedBody): a login POST it
+// judges or sends to another box, and the replay copy of an HA forward or
+// of a replica set. The
 // read comes before any rate admission and the production listeners set
 // only ReadHeaderTimeout, so without it a client that sends the headers and
-// holds the body back would hold a handler for as long as it liked. The
-// gate has no body timeout of its own to reuse. loginBodyReadTimeout is
-// the value in force; a test shortens it.
-const loginBodyTimeout = 10 * time.Second
+// holds the body back would hold a handler (and whatever it holds in
+// memory) for as long as it liked. The gate has no body timeout of its own
+// to reuse. bodyReadTimeout is the value in force; a test shortens it.
+const bodyTimeout = 10 * time.Second
 
-var loginBodyReadTimeout = loginBodyTimeout
+var bodyReadTimeout = bodyTimeout
+
+// bodyReadsPerClient is the most request bodies one client may have this
+// edge waiting on at once (readBoundedBody). A real visitor sends a form or
+// a small POST in the packets behind its headers, so it is waited on for
+// milliseconds and holds one of these at most; only a client holding bodies
+// back holds several. The same number as backhaulClientShare, the fair
+// share of a hop. bodyReadsMaxKeys bounds the clients tracked, as
+// backhaulSharesMaxKeys does; past it a new client is let through
+// untracked, still under the time and size bounds.
+const (
+	bodyReadsPerClient = 8
+	bodyReadsMaxKeys   = 10_000
+)
+
+// bodyReadHook is a test seam: called with the client key once a body
+// read is admitted (its share held) and before its deadline is set. nil in
+// production.
+var bodyReadHook atomic.Pointer[func(key string)]
+
+// isLoginPost reports whether r is a password gate's login POST.
+func isLoginPost(r *http.Request) bool {
+	return r.Method == http.MethodPost && r.URL.Path == gate.LoginPath
+}
+
+// readBoundedBody is the one way this edge reads a request body whole into
+// memory before it judges the request or hands it to another box or hop
+// (hunt H5-M5, O4 rounds 1 and 2). Every such read is bounded three ways:
+//
+//   - in size, by limit (a longer body is answered 413);
+//   - in time, by bodyReadTimeout from when the read is admitted;
+//   - per client, by bodyReadsPerClient reads waiting at once
+//     (bodyClientKey), past which the rate limit's 429 answers at once.
+//
+// The copy grows as the bytes arrive (io.ReadAll), never sized up front
+// from Content-Length, which is only the client's claim (O4 round 1).
+//
+// It reads the body or answers on w and reports false. A body that did not
+// arrive whole in time, or broke off, is answered unreadable: 413 for a
+// login (login true), as every unreadable login body has been; 408 for the
+// rest. Its
+// callers are readLoginBody, which ServeHTTP judges a login by, and
+// bufferBody, which every hand-on that buffers goes through: a backhaul, a
+// path hop, both HA forwards and a replica set. Nothing else in this
+// package reads a client's body whole before sending it on: the replica
+// transport replays bufferBody's copy and never reads the client itself.
+//
+// The deadline is cleared once the body is in, so a request passed on is
+// not cut off while the box answers. A writer that cannot set deadlines
+// (ErrNotSupported) reads as before: every listener this edge serves on is a
+// net/http server, whose HTTP/1 and HTTP/2 writers both support it, and the
+// wrappers in front of ServeHTTP (the ACME fallback, the door, a handover
+// exit) hand that writer on; what is left is a writer with neither
+// SetReadDeadline nor Unwrap, such as a test's httptest.ResponseRecorder.
+// This per-request deadline is the bound, not a server-wide ReadTimeout,
+// which would also cut long uploads (publicServers).
+//
+// On a failed read, and on a refusal before any read, the deadline is left
+// in the past: net/http tries to drain an unread body before it writes the
+// answer, and that drain must fail at once rather than wait on the client
+// again. The connection is closed after the answer.
+func (e *Edge) readBoundedBody(w http.ResponseWriter, r *http.Request, limit int64, login bool) ([]byte, bool) {
+	rc := http.NewResponseController(w)
+	key := bodyClientKey(r)
+	if key != "" {
+		release, ok := e.bodyReadShares().Acquire(key, true, bodyReadsPerClient)
+		if !ok {
+			_ = rc.SetReadDeadline(time.Now())
+			w.Header().Set("Connection", "close")
+			writeRateLimited(w, time.Second)
+			return nil, false
+		}
+		defer release()
+	}
+	if h := bodyReadHook.Load(); h != nil {
+		(*h)(key)
+	}
+	bounded := rc.SetReadDeadline(time.Now().Add(bodyReadTimeout)) == nil
+	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	if err != nil {
+		_ = rc.SetReadDeadline(time.Now())
+		w.Header().Set("Connection", "close")
+		// Each answer is written with its constant code, so the #421
+		// guard sees every status this read can write (none is a 503).
+		var tooLarge *http.MaxBytesError
+		if login || errors.As(err, &tooLarge) {
+			http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
+		} else {
+			http.Error(w, http.StatusText(http.StatusRequestTimeout), http.StatusRequestTimeout)
+		}
+		return nil, false
+	}
+	if bounded {
+		rc.SetReadDeadline(time.Time{})
+	}
+	return b, true
+}
+
+// readLoginBody is readBoundedBody for a login POST's form, which ServeHTTP
+// judges: at most gate.MaxFormBody, and 413 for any body it cannot read.
+func (e *Edge) readLoginBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	return e.readBoundedBody(w, r, gate.MaxFormBody, true)
+}
+
+// bufferBody is the body admission of every request this edge hands to
+// another box or hop: whatever body it will hold in memory for that, it
+// reads here, through readBoundedBody, before the hop is admitted and
+// before anything is dialled, and puts back as a copy with its length
+// known, so whatever sends it on sends it at once and never waits on the
+// client. It buffers
+//
+//   - a login POST, always (readLoginBody's bounds): the receiving edge
+//     judges it, and a client holding its body back must hold no slot
+//     toward that box meanwhile;
+//   - with replay, a body the HA forward copies whole to send again
+//     (replayable: none, or a known length up to replayBodyLimit), under
+//     its own Content-Length.
+//
+// Any other body is left to stream as it always has, and bufferBody answers
+// nil. Otherwise it answers the copy (empty for no body), which replay
+// sends from. ok is false when it answered on w.
+//
+// Its callers are every hand-on that may buffer: a backhaul and a path hop
+// (backhaulRouteTo, replay false), both region HA forwards
+// (forwardHAObserved: the front forward with replay on its first attempt,
+// the draining box's streaming release without) and a replica set
+// (replicaBodyProxy, replay on, its copy handed to the transport as
+// GetBody).
+func (e *Edge) bufferBody(w http.ResponseWriter, r *http.Request, replay bool) (*wholeBody, bool) {
+	var b []byte
+	switch {
+	case isLoginPost(r):
+		var ok bool
+		if b, ok = e.readLoginBody(w, r); !ok {
+			return nil, false
+		}
+	case !replay || !replayable(r):
+		return nil, true
+	case r.ContentLength == 0:
+		return &wholeBody{}, true
+	default:
+		var ok bool
+		if b, ok = e.readBoundedBody(w, r, r.ContentLength, false); !ok {
+			return nil, false
+		}
+		if int64(len(b)) < r.ContentLength {
+			// A body shorter than it said: it broke off.
+			w.Header().Set("Connection", "close")
+			http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+			return nil, false
+		}
+	}
+	r.Body = io.NopCloser(bytes.NewReader(b))
+	r.ContentLength = int64(len(b))
+	r.TransferEncoding = nil
+	r.Header.Del("Expect")
+	return &wholeBody{b: b}, true
+}
+
+// bodyReadShares is e.bodyReads, built on first use.
+func (e *Edge) bodyReadShares() *ratelimit.Shares {
+	e.bodyReadsOnce.Do(func() { e.bodyReads = ratelimit.NewShares(bodyReadsMaxKeys) })
+	return e.bodyReads
+}
+
+// bodyClientKey is the client readBoundedBody counts r under: the verified
+// client (clientIP: a proven hop's forwarded client, else the connection's
+// address) in ratelimit.ClientKey's form, an IPv6 client by its /64. ""
+// counts nothing, as backhaulClientKey's "" does and for its reasons: a door
+// caller is this box, and a request over a fleet tunnel carries the hub's
+// address, shared by every visitor behind it.
+func bodyClientKey(r *http.Request) string {
+	if _, door := doorCallerFrom(r.Context()); door || fromTunnel(r.Context()) {
+		return ""
+	}
+	if p, ok := ratelimit.ClientKey(clientIP(r)); ok {
+		return p.String()
+	}
+	return ""
+}
 
 // loginPassesThrough reports whether a login POST that arrived on front, an
 // ungated static -tunnel row, and whose `next` selected target, goes down
@@ -5062,10 +5290,9 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 		if e.doorPath != "" {
 			log.Printf("edge: edge-local door off in dev mode")
 		}
-		// ReadHeaderTimeout guards against Slowloris-style slow-header
-		// connection exhaustion; publicIdleTimeout closes idle keep-alives.
-		// No ReadTimeout/WriteTimeout — those would break long-lived
-		// proxied WebSockets.
+		// ReadHeaderTimeout and IdleTimeout as on the public servers, and
+		// for their reasons (publicServers). No ReadTimeout/WriteTimeout —
+		// those would break long-lived proxied WebSockets.
 		srv := &http.Server{Addr: *httpAddr, Handler: e, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: publicIdleTimeout}
 		// Bound here, on this goroutine, as ListenAndServe would; the line
 		// below means the bind succeeded.

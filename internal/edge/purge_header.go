@@ -919,7 +919,11 @@ func (e *Edge) logPurgeIssue(kind, host, msg string) {
 // must key identically or it silently purges nothing. edge.go builds every
 // cache key as:
 //
-//	CacheKey{..., Path: r.URL.Path, RawQuery: r.URL.RawQuery}
+//	CacheKey{..., Path: r.URL.Path, RawQuery: r.URL.RawQuery} (cacheKeyFor)
+//
+// (cacheKeyFor also records the escaped path and a Host port when the
+// request had them, but those only split slots: PurgeURL and PurgePath
+// match on the decoded path and drop every spelling of it.)
 //
 // net/url's URL.Path is the DECODED path ("/caf%C3%A9" on the wire is stored
 // under "/café"), while URL.RawQuery is the query byte-for-byte as received,

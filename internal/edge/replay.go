@@ -6,8 +6,9 @@ package edge
 // time only from a whole copy of its body, and the attempts it makes are
 // counted in one place.
 //
-//   - H2, the copy: copyWholeBody, called once, before the first send. A
-//     body is copied whole only when that changes nothing for a request
+//   - H2, the copy: bufferBody with replay (edge.go), called once, before
+//     the first send, and read under the one body bound (readBoundedBody).
+//     A body is copied whole only when that changes nothing for a request
 //     that is not replayable: no body, or a known Content-Length of at
 //     most replayBodyLimit. Chunked and unknown-length bodies of any size
 //     are never read here; they stream as today and are never replayed.
@@ -66,23 +67,11 @@ func nextForwardAttempt(r *http.Request) (n int, ok bool) {
 // send.
 type wholeBody struct{ b []byte }
 
-// copyWholeBody is H2's one body preparation. It reads r's body whole
-// when r has no body or a known Content-Length of at most replayBodyLimit,
-// and answers nil, reading nothing, for anything else. An error is a body
-// that could not be read in full (the client left or broke off), and r
-// cannot be sent.
-func copyWholeBody(r *http.Request) (*wholeBody, error) {
-	if len(r.TransferEncoding) > 0 || r.ContentLength < 0 || r.ContentLength > replayBodyLimit {
-		return nil, nil
-	}
-	if r.ContentLength == 0 {
-		return &wholeBody{}, nil
-	}
-	b := make([]byte, r.ContentLength)
-	if _, err := io.ReadFull(r.Body, b); err != nil {
-		return nil, err
-	}
-	return &wholeBody{b: b}, nil
+// replayable reports whether r's body may be copied whole to send again:
+// none, or a known Content-Length of at most replayBodyLimit. Chunked and
+// unknown-length bodies of any size never are.
+func replayable(r *http.Request) bool {
+	return len(r.TransferEncoding) == 0 && r.ContentLength >= 0 && r.ContentLength <= replayBodyLimit
 }
 
 // reader is a fresh reader over the copy.
