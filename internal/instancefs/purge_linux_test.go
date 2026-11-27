@@ -235,3 +235,18 @@ func TestPurgeProvenHoldsItsDirectories(t *testing.T) {
 		}
 	})
 }
+
+// PurgeProven removes a selected tree of any depth (F6), and above the
+// walk's anchor it duplicates the descriptor it holds rather than opening
+// the directory again by path: 1,000 levels make the walk climb past its
+// anchors several times.
+func TestPurgeProvenRemovesDeepTree(t *testing.T) {
+	_, root, inst := purgeRig(t)
+	chain(t, inst, 1000, "d")
+	if err := PurgeProven(root, "instances/abc", func(n string) bool { return n == "top" || seedish(n) }); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(entries(t, inst), ","); got != "uploads" {
+		t.Fatalf("left %s", got)
+	}
+}

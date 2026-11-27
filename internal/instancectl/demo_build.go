@@ -162,9 +162,17 @@ func (s *Server) handleDemoBuild(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if grantDeadline.Before(deadline) {
-		_ = ctl.SetReadDeadline(grantDeadline)
+		deadline = grantDeadline
+		_ = ctl.SetReadDeadline(deadline)
 	}
 	out, err := s.DemoBuilder.Build(ctx, wire, r.Body)
+	// A finished output holds the process's one output turn until its
+	// response is written (demobuild.AwaitOutputTransfer). The write is
+	// bounded so a stalled reader cannot keep the turn past the earlier of
+	// the build window and the signed job's deadline, plus five seconds
+	// (the client gives up five seconds after the window too).
+	defer out.Release()
+	_ = ctl.SetWriteDeadline(deadline.Add(5 * time.Second))
 	w.Header().Set("Content-Type", "application/json")
 	if err != nil {
 		out.Binary = nil

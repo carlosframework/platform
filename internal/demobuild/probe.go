@@ -35,7 +35,8 @@ func (w *Worker) probeBundle(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	_, err = w.runUnit(ctx, dir, w.lock)
+	out, err := w.runUnit(ctx, dir, w.lock)
+	out.Release()
 	return err
 }
 

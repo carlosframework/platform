@@ -58,6 +58,38 @@ func ValidateOutput(r io.Reader) (BuildOutput, error) {
 	if err != nil || len(b) > BinaryMaxBytes {
 		return BuildOutput{}, ErrBuild
 	}
+	return validateBinary(b)
+}
+
+// readOutput is ValidateOutput for the build's own output file in root. It
+// sizes one buffer from the open file instead of growing one as it reads,
+// so a transfer holds the output once, and it validates and digests exactly
+// the bytes the response will carry. The build has stopped; a file that
+// still grows past its size is refused.
+func readOutput(f *os.File) (BuildOutput, error) {
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() > BinaryMaxBytes {
+		return BuildOutput{}, ErrBuild
+	}
+	b := make([]byte, st.Size())
+	if _, err = io.ReadFull(f, b); err != nil {
+		return BuildOutput{}, ErrBuild
+	}
+	if n, _ := f.Read(make([]byte, 1)); n != 0 {
+		return BuildOutput{}, ErrBuild
+	}
+	return validateBinary(b)
+}
+
+// validateBinary parses the build's own bytes. debug/elf can panic on a
+// crafted header; that output is refused like any other bad one, so an
+// anonymous build cannot put a stack trace in root's log.
+func validateBinary(b []byte) (out BuildOutput, err error) {
+	defer func() {
+		if recover() != nil {
+			out, err = BuildOutput{}, ErrBuild
+		}
+	}()
 	f, err := elf.NewFile(bytes.NewReader(b))
 	if err != nil {
 		return BuildOutput{}, ErrBuild
@@ -178,12 +210,32 @@ func Run(ctx context.Context, workDir string, lock Lock) (BuildOutput, error) {
 	if runErr != nil {
 		return out, buildFailure("runUnit.start-wait", runErr)
 	}
+	// The turn is held from here until the caller releases the output after
+	// writing its response. Every other way out hands it back, a panic
+	// included: debug/elf runs over the build's own bytes, and net/http
+	// recovers a handler's panic and keeps the service, so a turn lost to
+	// one would stall every later build until its deadline.
+	held, err := AwaitOutputTransfer(ctx)
+	if err != nil {
+		return out, buildFailure("runUnit.await-transfer", err)
+	}
+	handedOver := false
+	defer func() {
+		if !handedOver {
+			held.Release()
+		}
+	}()
 	f, err := instancefs.OpenBeneath(workDir, "out/app", os.O_RDONLY, 0)
 	if err != nil {
 		return out, buildFailure("runUnit.open-output", err)
 	}
 	defer f.Close()
-	validated, err := ValidateOutput(f)
+	validated, err := readOutput(f)
+	if err != nil {
+		validated = BuildOutput{}
+	} else {
+		validated.hold, handedOver = held.hold, true
+	}
 	validated.Diagnostics = out.Diagnostics
 	validated.DiagnosticsTruncated = out.DiagnosticsTruncated
 	return validated, buildFailure("runUnit.validate-output", err)

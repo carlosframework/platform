@@ -1006,8 +1006,12 @@ func removeIfThere(dir, name string) error {
 	return nil
 }
 
+// removeTreeBeneath is removeAllIfThere's removal, a seam for the test of
+// state that cannot be removed.
+var removeTreeBeneath = instancefs.RemoveAllBeneath
+
 func removeAllIfThere(dir, name string) error {
-	if err := instancefs.RemoveAllBeneath(dir, name); err != nil && !gone(err) {
+	if err := removeTreeBeneath(dir, name); err != nil && !gone(err) {
 		return err
 	}
 	return nil

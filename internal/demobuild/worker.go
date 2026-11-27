@@ -270,10 +270,24 @@ func (w *Worker) Build(ctx context.Context, wire []byte, source io.Reader) (out 
 	cleanup, err := w.prepare(ctx, dir, src)
 	if cleanup != nil {
 		defer func() {
-			if e := cleanup(); e != nil {
+			// out may hold the output turn. A cleanup that panics must not
+			// take it along, and leaves scratch nobody proved removed.
+			cleaned := false
+			defer func() {
+				if !cleaned {
+					w.mu.Lock()
+					w.poisoned = true
+					w.mu.Unlock()
+					out.Release()
+				}
+			}()
+			e := cleanup()
+			cleaned = true
+			if e != nil {
 				w.mu.Lock()
 				w.poisoned = true
 				w.mu.Unlock()
+				out.Release()
 				out = BuildOutput{}
 				err = errors.Join(err, e)
 			}

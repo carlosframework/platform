@@ -205,6 +205,7 @@ func rootrunnerBuild(t *testing.T, capture bool) {
 	defer func() { systemctl = ctl }()
 	start = time.Now()
 	built, err := w.runUnit(ctx, l.dir, lock)
+	built.Release() // the bytes stay readable; only the transfer turn goes back
 	elapsed := time.Since(start)
 	if err != nil {
 		b, _ := os.ReadFile(l.work + "/diagnostics")
@@ -245,7 +246,7 @@ func rootrunnerBuild(t *testing.T, capture bool) {
 	l, cleanup = prepare(strings.Replace(large, "40<<20", "20<<20", 1))
 	buildCtx, stop := context.WithCancel(ctx)
 	done := make(chan error, 1)
-	go func() { _, err := w.runUnit(buildCtx, l.dir, lock); done <- err }()
+	go func() { out, err := w.runUnit(buildCtx, l.dir, lock); out.Release(); done <- err }()
 	active := false
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 		out, err := systemctl(ctx, "show", l.unit, "-p", "MainPID,ActiveState")

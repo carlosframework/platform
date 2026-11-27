@@ -63,10 +63,18 @@ func TestDemoBuildInstallation(t *testing.T) {
 	for n := 1; n <= 4; n++ {
 		cfg := claimUnitSettings{demo: demo.Config{Account: "shop", Fleet: "demo", Domain: "example.com", BuildWorker: true, BuildConcurrency: n}}
 		got := string(claimUnitContent(claimControlUnit, control, cfg))
-		for _, want := range []string{"StateDirectory=carlos-demo-builds", "StateDirectoryMode=0700", "ReadWritePaths=/var/lib/carlos-demo-builds", "MemoryMax=1073741824"} {
+		for _, want := range []string{"StateDirectory=carlos-demo-builds", "StateDirectoryMode=0700", "ReadWritePaths=/var/lib/carlos-demo-builds"} {
 			if !strings.Contains(got, want) {
 				t.Error(want)
 			}
+		}
+		// F3: the build worker's control service holds one 32 MiB output
+		// transfer at a time (demobuild.AwaitOutputTransfer). Its heap high
+		// water is gated at 320 MiB (TestDemoBuildOutputTransferHeapHighWater;
+		// measured 181 to 277 MiB), more than the base unit's 256M (#1291),
+		// so the build worker keeps this cap and collector limit.
+		if strings.Count(got, "\nMemoryMax=") != 1 || !strings.Contains(got, "\nMemoryMax=1073741824\nEnvironment=GOMEMLIMIT=768MiB\n") {
+			t.Errorf("build worker control memory:\n%s", got)
 		}
 		got = string(claimUnitContent("carlos-demo-builds.slice", slice, cfg))
 		if !strings.Contains(got, "MemoryMax="+strconv.FormatInt(int64(n)*1073741824, 10)+"\n") {

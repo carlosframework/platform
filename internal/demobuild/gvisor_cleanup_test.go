@@ -87,7 +87,8 @@ func TestGVisorBuildExitDiagnosticsOnly(t *testing.T) {
 						return stopBuildContext(ctx, buildLayout{unit: "carlos-demo-build-gvisor@test.service", family: execsandbox.FamilyGVisor})
 					},
 				}
-				_, err := Run(context.WithValue(t.Context(), runContextKey{}, i), dir, testLock(t))
+				out, err := Run(context.WithValue(t.Context(), runContextKey{}, i), dir, testLock(t))
+				out.Release()
 				if (err == nil) != (fault == "") {
 					t.Fatalf("fault=%s fields=%q: %v", fault, fields, err)
 				}

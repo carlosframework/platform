@@ -171,6 +171,7 @@ func TestDemoBuildCleanupOrder(t *testing.T) {
 				return nil
 			}}
 			out, err := Run(context.WithValue(context.Background(), runContextKey{}, i), dir, testLock(t))
+			out.Release()
 			if !stopped || (err == nil) != (failure == "success") {
 				t.Fatalf("stop=%v err=%v", stopped, err)
 			}

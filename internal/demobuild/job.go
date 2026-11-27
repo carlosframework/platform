@@ -157,6 +157,8 @@ type BuildOutput struct {
 	SHA256               string       `json:"sha256"`
 	Diagnostics          []Diagnostic `json:"diagnostics"`
 	DiagnosticsTruncated bool         `json:"diagnostics_truncated,omitempty"`
+	// hold is this output's turn in the one-at-a-time transfer (transfer.go).
+	hold *outputHold
 }
 
 // StreamMessage carries signed work or a reconciliation hint. Hints grant no

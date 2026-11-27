@@ -302,3 +302,4 @@ plan14-root-reads-replica-read-lock-1443.tsv	4d4fdb77961d811bcfeae751b17089f0104
 plan14-root-reads-litestream-pin-1443.tsv	022a082b517b59ada965bbd7673e941be7c8bb4ae7547a5632f6be0570c97551
 plan14-root-reads-fleet-first-reconcile-speed-5.tsv	dbdeb2e3a1a89cb8f33584fdb80a3bf1c5adef14ce222fef9d442ed8e059699c
 plan14-root-reads-cli-contact-prompts.tsv	dbdeb2e3a1a89cb8f33584fdb80a3bf1c5adef14ce222fef9d442ed8e059699c
+plan14-root-reads-gvisor-slice1-control-purge.tsv	a3f8ba38714f1cdeea10b3e5ed4402d290e88cc1cc1f3f3875f446aa46346e82

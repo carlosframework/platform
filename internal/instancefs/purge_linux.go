@@ -120,7 +120,7 @@ func PurgeProven(root, rel string, match func(name string) bool) error {
 		purgeHook("listed")
 		for _, n := range names {
 			if match(n) {
-				if err := removeAt(dirFD, n, filepath.Join(path, n), 0); err != nil {
+				if err := removeAllAt(dirFD, n, filepath.Join(path, n)); err != nil {
 					return err
 				}
 			}
