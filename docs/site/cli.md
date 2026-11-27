@@ -3691,6 +3691,10 @@ carlos system update --channel stable --spread 10m
 carlos system rollback --channel stable
 ```
 
+#### Fleets with apps that run more than one copy
+
+Each box picks its own moment to update at random within the spread. An update stops the copies running on that box until its new agent starts them again. A slow-starting app can take a minute or more to serve again. If two boxes holding copies of the same app (`--stateless` with `--copies 2` or more) update within that time, no copy serves and requests to the app get a 503. A longer `--spread` makes this less likely, but does not rule it out because the boxes still choose their times independently. Until there is a way to update boxes one at a time, roll a fleet with such apps at a quiet time with a long spread. Afterwards, check `carlos instances list` for any copy that is not Healthy.
+
 #### Cancel an unpublished activation
 
 If an unpublished platform update holds its channel, an ops account owner or
