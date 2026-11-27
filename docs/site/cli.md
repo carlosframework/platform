@@ -546,7 +546,7 @@ plain stylesheet or script tag works without it.
   lower in the file wins, so put general rules first and specific ones after
   them.
 - Headers are sent with a file served normally, including its 304 and range
-  responses. Redirects, not-found pages and errors don't get them.
+  responses. Redirects and errors don’t get them. A not-found page you set in `_redirects` gets only `Content-Security-Policy`, `X-Content-Type-Options`, `Referrer-Policy` and `X-DNS-Prefetch-Control`.
 - A `Cache-Control` rule replaces the `no-cache` every file gets by default.
 
 These headers can be set:
