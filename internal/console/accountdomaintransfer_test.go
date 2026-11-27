@@ -74,6 +74,7 @@ func TestTransferFormShowsNameserversAndPrice(t *testing.T) {
 			t.Errorf("form lacks %q:\n%s", want, main)
 		}
 	}
+	wantContactAutocomplete(t, main, 1)
 	if strings.Contains(main, "?auth_code") || strings.Contains(main, `method="get"`) {
 		t.Errorf("the form could send the code in a URL:\n%s", main)
 	}

@@ -685,9 +685,30 @@ func TestAPIContactsOwnerOnly(t *testing.T) {
 			ID      string            `json:"id"`
 			Contact registrar.Contact `json:"contact"`
 		} `json:"contacts"`
+		BillingCurrency *string `json:"billing_currency"`
 	}
 	if status != 200 || json.Unmarshal([]byte(b), &listed) != nil || len(listed.Contacts) != 1 || listed.Contacts[0].ID != added.ID {
 		t.Fatalf("list: %d %s", status, b)
+	}
+	// billing_currency is the account's own billing currency, and "" while
+	// none is set, never the book's default.
+	for _, currency := range []string{"", "gbp"} {
+		b0, err := f.st.BillingAccount(f.acct.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b0 == nil {
+			b0 = &billingAccount{AccountID: f.acct.ID, PaidPacks: map[string]int{}, Annual: -1}
+		}
+		b0.Currency = currency
+		if err := f.st.PutBillingState(*b0); err != nil {
+			t.Fatal(err)
+		}
+		status, b = buyRequest(t, f, "GET", path, tok, "")
+		listed.BillingCurrency = nil
+		if status != 200 || json.Unmarshal([]byte(b), &listed) != nil || listed.BillingCurrency == nil || *listed.BillingCurrency != currency {
+			t.Fatalf("billing_currency with %q set: %d %s", currency, status, b)
+		}
 	}
 	edited := purchaseContact()
 	edited.City = "Cork"

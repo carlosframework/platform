@@ -131,6 +131,7 @@ func TestAccountBuyThreeStepsToCheckout(t *testing.T) {
 				!strings.Contains(body, `name="price" value="1500"`) || !strings.Contains(body, `name="app" value="blog"`) || !strings.Contains(body, `value="new"`) {
 				t.Fatalf("step 3: %d %s", status, body)
 			}
+			wantContactAutocomplete(t, body, 1)
 			if saved && !strings.Contains(body, `value="`+savedID+`" checked`) {
 				t.Fatal("step 3 does not preselect the most recently used saved contact")
 			}

@@ -74,24 +74,30 @@ type noContactsDoorError struct{ error }
 
 func (e *noContactsDoorError) Unwrap() error { return e.error }
 
-func (s *apiSession) domainContacts(ctx context.Context, acct apiAcct) ([]apiSavedContact, error) {
+// apiSavedContacts is the contacts list door's answer: the saved contacts,
+// most recently used first, and the account's own billing currency, ""
+// while none is set (and from a console that predates the field).
+type apiSavedContacts struct {
+	Contacts        []apiSavedContact `json:"contacts"`
+	BillingCurrency string            `json:"billing_currency"`
+}
+
+func (s *apiSession) domainContacts(ctx context.Context, acct apiAcct) (apiSavedContacts, error) {
+	var out apiSavedContacts
 	status, body, err := s.getJSON(ctx, domainBuyAPIPath(acct, "/contacts"))
 	if err != nil {
-		return nil, err
+		return out, err
 	}
 	if status == http.StatusNotFound {
-		return nil, &noContactsDoorError{apiErrorFromBody(status, body)}
+		return out, &noContactsDoorError{apiErrorFromBody(status, body)}
 	}
 	if status != http.StatusOK {
-		return nil, apiErrorFromBody(status, body)
-	}
-	var out struct {
-		Contacts []apiSavedContact `json:"contacts"`
+		return out, apiErrorFromBody(status, body)
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
-		return nil, fmt.Errorf(domainsAccountCopy["unreadableContacts"], err)
+		return apiSavedContacts{}, fmt.Errorf(domainsAccountCopy["unreadableContacts"], err)
 	}
-	return out.Contacts, nil
+	return out, nil
 }
 
 // writeDomainContact adds (id "") or edits a saved contact.
@@ -129,30 +135,33 @@ func (s *apiSession) removeDomainContact(ctx context.Context, acct apiAcct, id s
 }
 
 // pickSavedContact is the saved contact a buy registers to: id, or with
-// id "" the most recently used (the door lists that one first). nil, nil
-// is none saved, or a console without the door, where the purchase door
-// picks for itself and asks for a contact when it has none (Plan 1).
-func pickSavedContact(ctx context.Context, s *apiSession, acct apiAcct, id string) (*apiSavedContact, error) {
-	contacts, err := s.domainContacts(ctx, acct)
+// id "" the most recently used (the door lists that one first), and the
+// whole list (every saved contact and the billing currency) for the contact
+// form's defaults. A nil contact is none saved, or a console without the
+// door, where the purchase door picks for itself and asks for a contact
+// when it has none (Plan 1).
+func pickSavedContact(ctx context.Context, s *apiSession, acct apiAcct, id string) (*apiSavedContact, apiSavedContacts, error) {
+	list, err := s.domainContacts(ctx, acct)
 	var missing *noContactsDoorError
 	if errors.As(err, &missing) && id == "" {
-		return nil, nil
+		return nil, apiSavedContacts{}, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, apiSavedContacts{}, err
 	}
+	contacts := list.Contacts
 	if id == "" {
 		if len(contacts) == 0 {
-			return nil, nil
+			return nil, list, nil
 		}
-		return &contacts[0], nil
+		return &contacts[0], list, nil
 	}
 	for i := range contacts {
 		if contacts[i].ID == id {
-			return &contacts[i], nil
+			return &contacts[i], list, nil
 		}
 	}
-	return nil, fmt.Errorf(domainsAccountCopy["contactUnknown"], id)
+	return nil, apiSavedContacts{}, fmt.Errorf(domainsAccountCopy["contactUnknown"], id)
 }
 
 // savedContactLabel names a contact in one line: its name, else its
@@ -353,10 +362,11 @@ func runDomainsContacts(verb string, args []string) error {
 }
 
 func domainsContactsList(ctx context.Context, s *apiSession, acct apiAcct, out io.Writer) error {
-	contacts, err := s.domainContacts(ctx, acct)
+	list, err := s.domainContacts(ctx, acct)
 	if err != nil {
 		return err
 	}
+	contacts := list.Contacts
 	if len(contacts) == 0 {
 		mutedf(out, "%s", domainsAccountCopy["noContacts"])
 		return nil

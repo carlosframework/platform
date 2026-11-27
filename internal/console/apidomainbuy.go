@@ -475,7 +475,10 @@ func writeContactRefusal(w http.ResponseWriter) {
 }
 
 // handleAPIDomainContacts is GET .../domains/contacts: most recently used
-// first, the order a purchase with no contact picks from.
+// first, the order a purchase with no contact picks from. billing_currency
+// is the account's own billing currency, "" while none is set (a quote then
+// prices in the book's default): the CLI's contact form infers a default
+// country from it only when one is set.
 func (s *Server) handleAPIDomainContacts(w http.ResponseWriter, r *http.Request) {
 	acct, ok := s.domainContactsAPIGate(w, r)
 	if !ok {
@@ -491,7 +494,7 @@ func (s *Server) handleAPIDomainContacts(w http.ResponseWriter, r *http.Request)
 	for _, c := range contacts {
 		out = append(out, apiSavedContactOf(c))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"contacts": out})
+	writeJSON(w, http.StatusOK, map[string]any{"contacts": out, "billing_currency": s.domainCurrency(acct)})
 }
 
 func (s *Server) handleAPIDomainContactAdd(w http.ResponseWriter, r *http.Request) {

@@ -75,7 +75,7 @@ func runDomainBuyVerb(args []string, buy bool) {
 		err = domainsBuy(ctx, sess, acct, strings.TrimSpace(pos[0]), app, domainBuyOptions{
 			yes: yes, noWait: noWait, notYet: notYet, contactFile: contactFile, contactID: contactID,
 			in: os.Stdin, out: stdout, terminal: isatty.IsTerminal(os.Stdin.Fd()),
-			now: time.Now, wait: waitDomainBuy,
+			now: time.Now, wait: waitDomainBuy, spin: stderrSpinner(),
 		})
 	} else {
 		err = domainsCheck(ctx, sess, acct, strings.TrimSpace(pos[0]), country, stdout)
@@ -124,32 +124,41 @@ type domainBuyOptions struct {
 	out                   io.Writer
 	now                   func() time.Time
 	wait                  func(context.Context, time.Duration) error
+	// spin starts the busy line (stderrSpinner) and returns its stop; nil
+	// draws none, as when stderr is not a terminal.
+	spin func(label string) (stop func())
 }
 
 func domainsBuy(ctx context.Context, s *apiSession, acct apiAcct, name, app string, o domainBuyOptions) error {
 	o.name, o.app = name, app
 	var contact *registrar.Contact
 	var saved *apiSavedContact
+	var contacts apiSavedContacts
 	if o.contactFile != "" {
 		var err error
 		contact, err = readContactFile(o.contactFile, buyContactFileErrors)
 		if err != nil {
 			return err
 		}
-	} else {
-		var err error
-		if saved, err = pickSavedContact(ctx, s, acct, o.contactID); err != nil {
-			return err
+	}
+	stop := startSpin(o.spin, fmt.Sprintf(domainsBuyCopy["spinCheck"], name))
+	q, err := func() (domainQuoteResp, error) {
+		if contact == nil {
+			var err error
+			if saved, contacts, err = pickSavedContact(ctx, s, acct, o.contactID); err != nil {
+				return domainQuoteResp{}, err
+			}
 		}
-	}
-	country := ""
-	switch {
-	case contact != nil:
-		country = contact.Country
-	case saved != nil:
-		country = saved.Contact.Country
-	}
-	q, err := s.postDomainCheck(ctx, acct, name, country)
+		country := ""
+		switch {
+		case contact != nil:
+			country = contact.Country
+		case saved != nil:
+			country = saved.Contact.Country
+		}
+		return s.postDomainCheck(ctx, acct, name, country)
+	}()
+	stop()
 	if err != nil {
 		return err
 	}
@@ -179,13 +188,26 @@ func domainsBuy(ctx context.Context, s *apiSession, acct apiAcct, name, app stri
 		}
 	}
 	var p domainPurchaseResp
-	contactRetried, priceRetried := false, false
+	contactRetried, priceRetried, typed := false, false, false
+	// keep ends a purchase that did not start: details typed into the form
+	// are offered for saving first, after a definite refusal or a declined
+	// price (err nil) only. An uncertain outcome offers nothing: the start
+	// may have happened and saved the contact, and the add door does not
+	// deduplicate.
+	keep := func(err error) error {
+		if typed && contact != nil && (err == nil || startDefinitelyRefused(err)) {
+			offerSaveContact(ctx, s, acct, input, o.out, contact, o.spin)
+		}
+		return err
+	}
 	for {
 		req := domainPurchaseReq{Name: name, App: app, NotYet: o.notYet, Contact: contact}
 		if contact == nil && saved != nil {
 			req.ContactID = saved.ID
 		}
+		stop := startSpin(o.spin, domainsBuyCopy["spinStartBuy"])
 		p, err = s.postDomainPurchase(ctx, acct, req, q)
+		stop()
 		var contactErr *domainContactError
 		var priceErr *domainPriceChangedError
 		if errors.As(err, &contactErr) && !contactRetried {
@@ -194,8 +216,14 @@ func domainsBuy(ctx context.Context, s *apiSession, acct apiAcct, name, app stri
 			}
 			contactRetried = true
 			fmt.Fprintln(o.out, err)
-			contact, err = promptDomainContact(input, o.out)
-			if err != nil {
+			if o.contactFile != "" {
+				// The contact file's path has not read the list: read it now,
+				// for the account's defaults. Best effort: a refusal leaves
+				// none, and the form still asks.
+				contacts, _ = s.domainContacts(ctx, acct)
+			}
+			known := contactKnown{saved: contacts.Contacts, prefill: contact, email: sessionEmail(s), billingCurrency: contacts.BillingCurrency}
+			if contact, typed, err = promptDomainContact(input, o.out, known); err != nil {
 				return err
 			}
 			continue
@@ -203,12 +231,12 @@ func domainsBuy(ctx context.Context, s *apiSession, acct apiAcct, name, app stri
 		if errors.As(err, &priceErr) {
 			printDomainQuote(o.out, priceErr.Quote)
 			if priceRetried {
-				return err
+				return keep(err)
 			}
 			priceRetried = true
 			if o.yes {
 				if q.Currency != priceErr.Quote.Currency || q.Price != priceErr.Quote.Price {
-					return err
+					return keep(err)
 				}
 			} else {
 				if !o.terminal {
@@ -220,14 +248,14 @@ func domainsBuy(ctx context.Context, s *apiSession, acct apiAcct, name, app stri
 				}
 				if !strings.EqualFold(answer, "y") && !strings.EqualFold(answer, "yes") {
 					fmt.Fprintln(o.out, domainsBuyCopy["cancelled"])
-					return nil
+					return keep(nil)
 				}
 			}
 			q = priceErr.Quote
 			continue
 		}
 		if err != nil {
-			return err
+			return keep(err)
 		}
 		break
 	}
@@ -277,6 +305,7 @@ func readContactFile(path string, words contactFileErrors) (*registrar.Contact, 
 }
 
 func domainBuyAnswer(input *bufio.Scanner, out io.Writer, prompt string) (string, error) {
+	pauseBusyLine()
 	fmt.Fprint(out, prompt)
 	if !input.Scan() {
 		if err := input.Err(); err != nil {
@@ -285,27 +314,6 @@ func domainBuyAnswer(input *bufio.Scanner, out io.Writer, prompt string) (string
 		return "", errors.New(domainsBuyCopy["inputEnded"])
 	}
 	return strings.TrimSpace(input.Text()), nil
-}
-
-func promptDomainContact(input *bufio.Scanner, out io.Writer) (*registrar.Contact, error) {
-	fmt.Fprintln(out, domainsBuyCopy["contactPrompt"])
-	c := new(registrar.Contact)
-	for _, field := range []struct {
-		key string
-		dst *string
-	}{
-		{"firstName", &c.FirstName}, {"lastName", &c.LastName}, {"company", &c.Company},
-		{"email", &c.Email}, {"phoneCountryCode", &c.PhoneCountryCode}, {"phone", &c.Phone},
-		{"street", &c.Street}, {"houseNumber", &c.HouseNumber}, {"city", &c.City},
-		{"state", &c.State}, {"postalCode", &c.PostalCode}, {"country", &c.Country},
-	} {
-		answer, err := domainBuyAnswer(input, out, domainsBuyCopy[field.key])
-		if err != nil {
-			return nil, err
-		}
-		*field.dst = answer
-	}
-	return c, nil
 }
 
 func waitDomainBuy(ctx context.Context, d time.Duration) error {
@@ -372,10 +380,13 @@ func waitDomainPurchase(ctx context.Context, s *apiSession, acct apiAcct, p doma
 		if id == "" {
 			return errors.New(domainsBuyCopy["missingID"])
 		}
+		stop := startSpin(o.spin, fmt.Sprintf(domainsBuyCopy["spinWait"], o.name))
 		if err := o.wait(ctx, delay); err != nil {
+			stop()
 			return err
 		}
 		if !doneAt.IsZero() && o.now().Sub(doneAt) >= domainBuyLiveTimeout {
+			stop()
 			fmt.Fprintln(o.out, domainsBuyCopy["background"])
 			return nil
 		}
@@ -388,6 +399,7 @@ func waitDomainPurchase(ctx context.Context, s *apiSession, acct apiAcct, p doma
 		p, err = s.getDomainPurchase(pollCtx, acct, id)
 		liveTimeout := errors.Is(pollCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 		cancel()
+		stop()
 		if liveTimeout {
 			fmt.Fprintln(o.out, domainsBuyCopy["background"])
 			return nil

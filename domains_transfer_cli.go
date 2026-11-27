@@ -82,6 +82,9 @@ type domainTransferOptions struct {
 	out        io.Writer
 	now        func() time.Time
 	wait       func(context.Context, time.Duration) error
+	// spin starts the busy line (stderrSpinner) and returns its stop; nil
+	// draws none. It never runs while the transfer code is read.
+	spin func(label string) (stop func())
 }
 
 func runDomainsTransfer(args []string) error {
@@ -110,7 +113,7 @@ func runDomainsTransfer(args []string) error {
 		authCode: *authCode, contactFile: *contactFile, contactID: id, yes: *yes, noWait: *noWait,
 		in: os.Stdin, out: stdout, terminal: isatty.IsTerminal(os.Stdin.Fd()),
 		readSecret: func() (string, error) { return readTransferCodeTerminal(int(os.Stdin.Fd())) },
-		now:        time.Now, wait: waitDomainBuy,
+		now:        time.Now, wait: waitDomainBuy, spin: stderrSpinner(),
 	})
 }
 
@@ -185,22 +188,31 @@ func domainsTransfer(ctx context.Context, s *apiSession, acct apiAcct, name stri
 func startDomainTransfer(ctx context.Context, s *apiSession, acct apiAcct, name, code string, input *bufio.Scanner, o domainTransferOptions) error {
 	var contact *registrar.Contact
 	var saved *apiSavedContact
+	var contacts apiSavedContacts
 	var err error
 	if o.contactFile != "" {
 		if contact, err = readContactFile(o.contactFile, buyContactFileErrors); err != nil {
 			return err
 		}
-	} else if saved, err = pickSavedContact(ctx, s, acct, o.contactID); err != nil {
-		return err
 	}
-	country := ""
-	switch {
-	case contact != nil:
-		country = contact.Country
-	case saved != nil:
-		country = saved.Contact.Country
-	}
-	tq, err := s.postDomainTransferCheck(ctx, acct, name, country)
+	stop := startSpin(o.spin, fmt.Sprintf(domainsBuyCopy["spinCheck"], name))
+	tq, err := func() (domainTransferQuoteResp, error) {
+		if contact == nil {
+			var err error
+			if saved, contacts, err = pickSavedContact(ctx, s, acct, o.contactID); err != nil {
+				return domainTransferQuoteResp{}, err
+			}
+		}
+		country := ""
+		switch {
+		case contact != nil:
+			country = contact.Country
+		case saved != nil:
+			country = saved.Contact.Country
+		}
+		return s.postDomainTransferCheck(ctx, acct, name, country)
+	}()
+	stop()
 	if err != nil {
 		return err
 	}
@@ -223,13 +235,26 @@ func startDomainTransfer(ctx context.Context, s *apiSession, acct apiAcct, name,
 		}
 	}
 	var p domainPurchaseResp
-	contactRetried, priceRetried := false, false
+	contactRetried, priceRetried, typed := false, false, false
+	// keep ends a transfer that did not start: details typed into the form
+	// are offered for saving first, after a definite refusal or a declined
+	// price (err nil) only. An uncertain outcome offers nothing: the start
+	// may have happened and saved the contact, and the add door does not
+	// deduplicate.
+	keep := func(err error) error {
+		if typed && contact != nil && (err == nil || startDefinitelyRefused(err)) {
+			offerSaveContact(ctx, s, acct, input, o.out, contact, o.spin)
+		}
+		return err
+	}
 	for {
 		req := domainTransferReq{Name: name, AuthCode: code, Contact: contact}
 		if contact == nil && saved != nil {
 			req.ContactID = saved.ID
 		}
+		stop := startSpin(o.spin, domainsBuyCopy["spinStartTransfer"])
 		p, err = s.postDomainTransfer(ctx, acct, req, q)
+		stop()
 		var contactErr *domainContactError
 		var priceErr *domainPriceChangedError
 		switch {
@@ -239,25 +264,35 @@ func startDomainTransfer(ctx context.Context, s *apiSession, acct apiAcct, name,
 			}
 			contactRetried = true
 			fmt.Fprintln(o.out, redactTransferCode(err, code))
-			if contact, err = promptDomainContact(input, o.out); err != nil {
+			if o.contactFile != "" {
+				// The contact file's path has not read the list: read it now,
+				// for the account's defaults. Best effort: a refusal leaves
+				// none, and the form still asks.
+				contacts, _ = s.domainContacts(ctx, acct)
+			}
+			known := contactKnown{saved: contacts.Contacts, prefill: contact, email: sessionEmail(s), billingCurrency: contacts.BillingCurrency}
+			if contact, typed, err = promptDomainContact(input, o.out, known); err != nil {
 				return err
 			}
 			continue
 		case errors.As(err, &priceErr):
 			printDomainTransferQuote(o.out, priceErr.Quote)
 			if priceRetried || (o.yes && (q.Currency != priceErr.Quote.Currency || q.Price != priceErr.Quote.Price)) || (!o.yes && !o.terminal) {
-				return err
+				return keep(err)
 			}
 			priceRetried = true
 			if !o.yes {
 				if ok, err := domainTransferYes(input, o.out, domainsTransferCopy["confirmChanged"]); !ok || err != nil {
-					return err
+					if err != nil {
+						return err
+					}
+					return keep(nil)
 				}
 			}
 			q = priceErr.Quote
 			continue
 		case err != nil:
-			return err
+			return keep(err)
 		}
 		break
 	}
@@ -335,10 +370,14 @@ func waitDomainTransfer(ctx context.Context, s *apiSession, acct apiAcct, p doma
 				noted = true
 			}
 		}
-		if err := o.wait(ctx, delay); err != nil {
-			return err
-		}
-		next, err := pollDomainTransfer(ctx, s, acct, id, o)
+		stop := startSpin(o.spin, fmt.Sprintf(domainsBuyCopy["spinWait"], domain))
+		next, err := func() (domainPurchaseResp, error) {
+			if err := o.wait(ctx, delay); err != nil {
+				return domainPurchaseResp{}, err
+			}
+			return pollDomainTransfer(ctx, s, acct, id, o)
+		}()
+		stop()
 		if err != nil {
 			return err
 		}
@@ -519,11 +558,14 @@ func (s *apiSession) postDomainTransfer(ctx context.Context, acct apiAcct, in do
 }
 
 // domainStartError is a refused purchase or transfer start: a changed
-// price to confirm, a contact to put right, or the console's words.
+// price to confirm, a contact to put right, or the console's words. A
+// readable 4xx (the console's own refusal in its JSON) is a
+// *domainStartRefusedError: nothing started.
 func domainStartError(status int, body []byte) error {
 	err := apiErrorFromBody(status, body)
 	var refusal struct {
-		Code string `json:"code"`
+		Code  string `json:"code"`
+		Error string `json:"error"`
 		domainQuoteResp
 	}
 	if status == http.StatusConflict && json.Unmarshal(body, &refusal) == nil && refusal.Code == "price_changed" && refusal.Currency != "" && refusal.Price > 0 {
@@ -532,5 +574,26 @@ func domainStartError(status int, body []byte) error {
 	if status == http.StatusUnprocessableEntity && json.Unmarshal(body, &refusal) == nil && refusal.Code == "contact" {
 		return &domainContactError{err}
 	}
+	if status >= 400 && status < 500 && json.Unmarshal(body, &refusal) == nil && refusal.Error != "" {
+		return &domainStartRefusedError{err}
+	}
 	return err
+}
+
+// domainStartRefusedError is a start the console refused in words, with a
+// 4xx: definitely nothing started.
+type domainStartRefusedError struct{ error }
+
+func (e *domainStartRefusedError) Unwrap() error { return e.error }
+
+// startDefinitelyRefused reports whether err is a start the console
+// definitely refused before anything started: a readable 4xx, a contact
+// refusal or a changed price. A transport error, a 5xx, a lost or
+// unreadable answer is not: the start may have happened, and saved its
+// contact itself.
+func startDefinitelyRefused(err error) bool {
+	var refused *domainStartRefusedError
+	var contactErr *domainContactError
+	var priceErr *domainPriceChangedError
+	return errors.As(err, &refused) || errors.As(err, &contactErr) || errors.As(err, &priceErr)
 }

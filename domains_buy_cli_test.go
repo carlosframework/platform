@@ -218,7 +218,7 @@ func TestDomainsBuyContactInputs(t *testing.T) {
 			o.noWait = true
 			if interactive {
 				o.yes, o.terminal = false, true
-				o.in = strings.NewReader("yes\nAda\nLovelace\n\nada@example.com\n44\n2071234567\nExample Road\n12\nLondon\n\nN1 1AA\nGB\n")
+				o.in = strings.NewReader("yes\nAda\nLovelace\n\nada@example.com\nExample Road\n12\nLondon\n\nN1 1AA\nGB\n+44 20 7123 4567\n")
 			} else {
 				o.contactFile = filepath.Join(t.TempDir(), "contact.json")
 				if err := os.WriteFile(o.contactFile, []byte(contactJSON), 0600); err != nil {
@@ -603,7 +603,7 @@ func TestDomainsBuyChangedPriceAfterContact(t *testing.T) {
 	o.yes = false
 	o.noWait = true
 	o.terminal = true
-	o.in = strings.NewReader("y\nJane\nBuyer\n\nbuyer@example.test\n353\n871234567\nMain Street\n\nDublin\n\nD01 A123\nIE\ny\n")
+	o.in = strings.NewReader("y\nJane\nBuyer\n\nbuyer@example.test\nMain Street\n\nDublin\n\nD01 A123\nIE\n087 123 4567\ny\n")
 	if err := domainsBuy(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "shop.com", "shop", o); err != nil || calls != 3 {
 		t.Fatalf("calls=%d err=%v output=%s", calls, err, &out)
 	}

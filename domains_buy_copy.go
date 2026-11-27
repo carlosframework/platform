@@ -54,18 +54,6 @@ var domainsBuyCopy = map[string]string{
 	"contactJSON":        "--contact-file must contain one contact JSON object",
 	"contactSize":        "--contact-file is too large (maximum 16 KiB)",
 	"contactPrompt":      "enter your contact details",
-	"firstName":          "first name: ",
-	"lastName":           "last name: ",
-	"company":            "company (optional): ",
-	"email":              "email: ",
-	"phoneCountryCode":   "phone country code (digits only): ",
-	"phone":              "phone number (digits only): ",
-	"street":             "street: ",
-	"houseNumber":        "house number (optional): ",
-	"city":               "city: ",
-	"state":              "state or province (optional): ",
-	"postalCode":         "postal code: ",
-	"country":            "country (two uppercase letters): ",
 	"inputEnded":         "input ended before the answer was complete",
 	"checkout":           "checkout: %s\n",
 	"purchaseState":      "purchase: %s\n",
@@ -78,6 +66,64 @@ var domainsBuyCopy = map[string]string{
 	"failedNoReason":     "purchase failed. nothing was charged",
 	"expired":            "checkout was not completed. nothing was charged",
 	"unpaid":             "the domain is registered but the payment did not go through. we will contact you about paying",
+
+	// The contact prompts' labels, in Title Case by Paul's ruling of
+	// 2026-11-27 (the cli-contact-prompts brief): an exception to the
+	// lower-case cli.* rule for these labels only. One Phone field replaces
+	// the calling code and number pair, and Country is asked before it.
+	"firstName":   "First Name",
+	"lastName":    "Last Name",
+	"company":     "Company (optional)",
+	"email":       "Email",
+	"street":      "Street",
+	"houseNumber": "House Number (optional)",
+	"city":        "City",
+	"state":       "State or Province (optional)",
+	"postalCode":  "Postal Code",
+	"country":     "Country",
+	"phone":       "Phone",
+
+	// The form's other strings, approved by delegation (Luna), 2026-11-27:
+	// docs/superpowers/specs/LUNA-COPY-RESULT-CONTACT-PROMPTS.md.
+	// approved by delegation (Luna), 2026-11-27
+	"contactField":        "%s: ",
+	"contactFieldDefault": "%s [%s]: ",
+	// approved by delegation (Luna), 2026-11-27
+	"contactRequired": "enter a value for %s",
+	// approved by delegation (Luna), 2026-11-27
+	"contactPhoneRequired": "enter a phone number. domain registries require one. for example +353 87 123 4567",
+	// approved by delegation (Luna), 2026-11-27
+	"contactPhoneChars": "use digits, spaces, dashes, dots and brackets. for an international number, start with + and the calling code. for example +353 87 123 4567",
+	// approved by delegation (Luna), 2026-11-27
+	"contactPhoneCode": "start with + and the calling code. for example +353 87 123 4567",
+	// approved by delegation (Luna), 2026-11-27
+	"contactPhoneNumber": "enter the number after the calling code. for example +353 87 123 4567",
+	// approved by delegation (Luna), 2026-11-27
+	"contactPhoneLength": "that number is too short or too long. enter it with its calling code, for example +353 87 123 4567",
+	// approved by delegation (Luna), 2026-11-27
+	"contactEmailInvalid": "enter an email address. for example name@example.com",
+	// approved by delegation (Luna), 2026-11-27
+	"contactCountryInvalid": "use the country's two-letter code. for example IE",
+	// approved by delegation (Luna), 2026-11-27
+	"contactPickHeader": "saved contacts:",
+	// approved by delegation (Luna), 2026-11-27
+	"contactPickLine": "  %d  %s\n",
+	// approved by delegation (Luna), 2026-11-27
+	"contactPickPrompt": "choose a contact by number, or enter n for a new one [1]: ",
+	// approved by delegation (Luna), 2026-11-27
+	"contactPickInvalid": "enter a number from 1 to %d, or n for a new contact",
+	// approved by delegation (Luna), 2026-11-27
+	"contactSaveOffer": "save these details as a contact? [Y/n] ",
+	// approved by delegation (Luna), 2026-11-27
+	"contactSavedAs": "saved as contact %s. use it next time with --contact %s\n",
+	// approved by delegation (Luna), 2026-11-27
+	"contactSaveFailed": "could not save the contact: %v. save the details below as contact.json, then pass --contact-file contact.json next time:\n",
+	// approved by delegation (Luna), 2026-11-27: the busy line's labels.
+	"spinCheck":         "checking %s…",
+	"spinStartBuy":      "starting the purchase…",
+	"spinStartTransfer": "starting the transfer…",
+	"spinSaveContact":   "saving the contact…",
+	"spinWait":          "waiting for %s…",
 }
 
 // Approved by delegation (Luna), 2026-11-19:

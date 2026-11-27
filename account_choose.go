@@ -69,6 +69,7 @@ func chooserScanner() *bufio.Scanner {
 
 // promptLine prints one prompt and reads one trimmed line; EOF answers "".
 func promptLine(out io.Writer, prompt string) string {
+	pauseBusyLine()
 	fmt.Fprint(out, prompt)
 	sc := chooserScanner()
 	if !sc.Scan() {
