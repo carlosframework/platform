@@ -102,6 +102,7 @@ import (
 	"crypto/rsa"
 	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -308,7 +309,39 @@ func (e snsEnvelope) canonicalString() string {
 //     200 — SNS retries non-2xx, so refusing an unknown case with a
 //     failure status would turn one unrecognised field into an unbounded
 //     retry flood against the console.
+//
+// With Config.SESEventsToken set, this bare path is a 404 before anything
+// is read, and SNS posts to handleSESEventsWithToken instead.
 func (s *Server) handleSESEvents(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.SESEventsToken != "" {
+		http.NotFound(w, r)
+		return
+	}
+	s.ingestSESEvents(w, r)
+}
+
+// handleSESEventsWithToken is POST /api/ses/events/{token}: the ingest
+// behind a secret only SNS's subscription knows (H5-M12 review 2). The
+// signature check alone cannot keep anonymous requests from spending the
+// certificate-fetch budget a genuine delivery needs after a restart or a
+// rotation; a path nobody else can name can. No token configured, or a
+// wrong one, is the unknown route's 404 before the body, the envelope or
+// any certificate is touched. The token is compared in constant time, as
+// fixed-length digests so its length does not show either, and never
+// logged.
+func (s *Server) handleSESEventsWithToken(w http.ResponseWriter, r *http.Request) {
+	want := s.cfg.SESEventsToken
+	got := sha256.Sum256([]byte(r.PathValue("token")))
+	exp := sha256.Sum256([]byte(want))
+	if want == "" || subtle.ConstantTimeCompare(got[:], exp[:]) != 1 {
+		http.NotFound(w, r)
+		return
+	}
+	s.ingestSESEvents(w, r)
+}
+
+// ingestSESEvents is the ingest itself, behind whichever door is open.
+func (s *Server) ingestSESEvents(w http.ResponseWriter, r *http.Request) {
 	// 1. Bound the body first.
 	r.Body = http.MaxBytesReader(w, r.Body, sesEventMaxBody)
 	body, err := io.ReadAll(r.Body)
@@ -361,6 +394,14 @@ func (s *Server) handleSESEvents(w http.ResponseWriter, r *http.Request) {
 		verify = func(e snsEnvelope) error { return s.verifySNSSignature(r.Context(), e) }
 	}
 	if err := verify(env); err != nil {
+		// A certificate not to be had right now is a retry, not a verdict:
+		// SNS retries only 429 and 5xx, and treats any other 4xx as final,
+		// so a 403 here would lose a genuine bounce or complaint for good.
+		if errors.Is(err, errSNSCertUnavailable) {
+			log.Printf("console: ses events: signing certificate unavailable: %v", err)
+			jsonError(w, http.StatusServiceUnavailable, "signing certificate unavailable; retry later")
+			return
+		}
 		log.Printf("console: ses events: signature verification failed: %v", err)
 		jsonError(w, http.StatusForbidden, "signature verification failed")
 		return
@@ -733,12 +774,92 @@ func (s *Server) confirmSNSSubscription(ctx context.Context, subscribeURL string
 // outbound amplification, one connection out per request in. The AWS SDKs
 // cache verification certs by URL for the same reason.
 //
+// The key is the CANONICAL URL (canonicalSigningCertURL), and the map holds
+// at most snsCertCacheMax entries (H5-M12). The door is unauthenticated and
+// the entry is stored before the message signature is checked, so keying on
+// the raw string let any caller with the TopicArn mint a fresh fetch and a
+// map entry that lived forever per fragment or query variant, the URL itself
+// (up to the body ceiling) retained as the key. SNS signs with one
+// certificate at a time and rotates rarely; a handful of slots is plenty,
+// and the oldest entry makes room when they are full.
+//
+// A cache only bounds hits; a miss is outbound work an unsigned request can
+// ask for (H5-M12 review 1). So, before any fetch: the path must have the
+// shape of an SNS signing certificate (validSigningCertPath); identical
+// misses in flight share one fetch; a failed URL is not fetched again until
+// its backoff (snsCertBackoff, doubling per failure to a ceiling) runs out,
+// and the failures remembered are bounded too; and the door as a whole
+// starts at most snsCertFetchesPerMinute fetches a minute and holds at most
+// snsCertFetchesInFlight at once, refusing past either without fetching.
+// A genuine message whose certificate is cached never fetches. One that
+// needs a fetch it cannot have right now answers 503 (errSNSCertUnavailable),
+// which SNS retries; it treats 403 and every other 4xx but 429 as final. And
+// with Config.SESEventsToken set, an anonymous request never reaches here,
+// so these windows are SNS's own.
+//
 // A value type with a nil-safe zero value on purpose: Server embeds one
 // directly (no constructor call needed), the same way ceClientOnce
 // (server.go) needs no init.
 type snsCertCache struct {
-	mu   sync.Mutex
-	keys map[string]*rsa.PublicKey
+	mu    sync.Mutex
+	now   func() time.Time // nil: time.Now
+	keys  map[string]*rsa.PublicKey
+	order []string // insertion order of keys, oldest first
+
+	fails     map[string]snsCertFailure // failed fetches, by canonical URL
+	failOrder []string                  // insertion order of fails, oldest first
+	inflight  map[string]*snsCertCall   // fetches in flight, by canonical URL
+	started   []time.Time               // fetch starts in the last minute
+
+	// joined, nil but in tests, is told each time a caller starts waiting
+	// on a fetch already in flight: the seam a test waits on instead of
+	// sleeping.
+	joined func()
+}
+
+// snsCertFailure is a URL's failed fetches: how many in a row, the last
+// error, and when it may be fetched again.
+type snsCertFailure struct {
+	n     int
+	err   error
+	until time.Time
+}
+
+// snsCertCall is one fetch in flight; done closes when pub and err are set.
+type snsCertCall struct {
+	done chan struct{}
+	pub  *rsa.PublicKey
+	err  error
+}
+
+const (
+	// snsCertCacheMax bounds the verified keys, and snsCertFailMax the
+	// failures, snsCertCache remembers.
+	snsCertCacheMax = 8
+	snsCertFailMax  = 64
+	// snsCertFetchesInFlight and snsCertFetchesPerMinute bound the
+	// certificate fetches the whole door makes.
+	snsCertFetchesInFlight  = 2
+	snsCertFetchesPerMinute = 10
+	// A failed URL waits snsCertBackoffBase, doubling per failure in a row,
+	// up to snsCertBackoffMax, before it is fetched again.
+	snsCertBackoffBase = 30 * time.Second
+	snsCertBackoffMax  = 15 * time.Minute
+)
+
+// errSNSCertUnavailable marks a signing certificate that cannot be had right
+// now (a refusal past the fetch limits, a failed or refused fetch): the
+// delivery is answered 503, so SNS tries again later, never 403.
+var errSNSCertUnavailable = errors.New("sns: signing cert unavailable")
+
+// errSNSCertBusy refuses a miss past the door's fetch limits, unfetched.
+var errSNSCertBusy = fmt.Errorf("%w: fetches over their limit; not fetched", errSNSCertUnavailable)
+
+func (c *snsCertCache) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
 }
 
 func (c *snsCertCache) get(certURL string) (*rsa.PublicKey, bool) {
@@ -751,26 +872,169 @@ func (c *snsCertCache) get(certURL string) (*rsa.PublicKey, bool) {
 func (c *snsCertCache) put(certURL string, pub *rsa.PublicKey) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.putLocked(certURL, pub)
+}
+
+func (c *snsCertCache) putLocked(certURL string, pub *rsa.PublicKey) {
 	if c.keys == nil {
 		c.keys = map[string]*rsa.PublicKey{}
+	}
+	if _, ok := c.keys[certURL]; !ok {
+		for len(c.order) >= snsCertCacheMax {
+			delete(c.keys, c.order[0])
+			c.order = c.order[1:]
+		}
+		c.order = append(c.order, certURL)
 	}
 	c.keys[certURL] = pub
 }
 
-// verifiedCertKey returns the RSA public key for a signing certificate URL
-// — already pinned to an SNS host by the caller (validSigningCertURL) —
-// using the cache on a hit, and fetching plus fully verifying the
-// certificate on a miss.
-func (s *Server) verifiedCertKey(ctx context.Context, certURL string) (*rsa.PublicKey, error) {
-	if pub, ok := s.snsCerts.get(certURL); ok {
+// snsCertBackoff is how long a URL waits after its nth failure in a row.
+func snsCertBackoff(n int) time.Duration {
+	d := snsCertBackoffBase
+	for i := 1; i < n && d < snsCertBackoffMax; i++ {
+		d *= 2
+	}
+	return min(d, snsCertBackoffMax)
+}
+
+// failLocked records a failed fetch of certURL.
+func (c *snsCertCache) failLocked(certURL string, err error, now time.Time) {
+	if c.fails == nil {
+		c.fails = map[string]snsCertFailure{}
+	}
+	f, ok := c.fails[certURL]
+	if !ok {
+		for len(c.failOrder) >= snsCertFailMax {
+			delete(c.fails, c.failOrder[0])
+			c.failOrder = c.failOrder[1:]
+		}
+		c.failOrder = append(c.failOrder, certURL)
+	}
+	f.n++
+	f.err = err
+	f.until = now.Add(snsCertBackoff(f.n))
+	c.fails[certURL] = f
+}
+
+// key returns certURL's verified key: cached, the answer of a fetch already
+// in flight for it, a remembered failure still in its backoff, a refusal
+// past the door's fetch limits, or else the result of fetching it now with
+// fetch. certURL is canonical and shape-checked.
+func (c *snsCertCache) key(ctx context.Context, certURL string, fetch func(context.Context, string) (*rsa.PublicKey, error)) (*rsa.PublicKey, error) {
+	c.mu.Lock()
+	if pub, ok := c.keys[certURL]; ok {
+		c.mu.Unlock()
 		return pub, nil
 	}
-	pub, err := fetchVerifiedCertKey(ctx, certURL)
+	now := c.clock()
+	if f, ok := c.fails[certURL]; ok && now.Before(f.until) {
+		c.mu.Unlock()
+		return nil, f.err
+	}
+	if call, ok := c.inflight[certURL]; ok {
+		c.mu.Unlock()
+		if c.joined != nil {
+			c.joined()
+		}
+		select {
+		case <-call.done:
+			return call.pub, call.err
+		case <-ctx.Done():
+			return nil, fmt.Errorf("%w: %v", errSNSCertUnavailable, ctx.Err())
+		}
+	}
+	kept := c.started[:0]
+	for _, t := range c.started {
+		if t.After(now.Add(-time.Minute)) {
+			kept = append(kept, t)
+		}
+	}
+	c.started = kept
+	if len(c.inflight) >= snsCertFetchesInFlight || len(c.started) >= snsCertFetchesPerMinute {
+		c.mu.Unlock()
+		return nil, errSNSCertBusy
+	}
+	if c.inflight == nil {
+		c.inflight = map[string]*snsCertCall{}
+	}
+	call := &snsCertCall{done: make(chan struct{})}
+	c.inflight[certURL] = call
+	c.started = append(c.started, now)
+	c.mu.Unlock()
+
+	// The fetch is the door's, not this request's: a caller that gives up
+	// must not fail the others waiting on it.
+	call.pub, call.err = fetch(context.WithoutCancel(ctx), certURL)
+
+	c.mu.Lock()
+	delete(c.inflight, certURL)
+	if call.err != nil {
+		c.failLocked(certURL, call.err, c.clock())
+	} else {
+		c.putLocked(certURL, call.pub)
+		delete(c.fails, certURL) // its failOrder slot ages out
+	}
+	c.mu.Unlock()
+	close(call.done)
+	return call.pub, call.err
+}
+
+// snsCertPathPattern is the path of an SNS signing certificate:
+// /SimpleNotificationService-<hex>.pem, as every SigningCertURL AWS
+// documents and sends (the hex is 32 digits today; any length up to 64 is
+// let through so a change of digest does not stop mail).
+var snsCertPathPattern = regexp.MustCompile(`^/SimpleNotificationService-[0-9a-fA-F]{1,64}\.pem$`)
+
+// validSigningCertPath refuses a canonical SigningCertURL whose path is not
+// an SNS signing certificate's, or that names a port other than https's:
+// nothing else on the pinned host is worth a fetch (H5-M12 review 1). It is
+// for SigningCertURL only; SubscribeURL is a query on "/".
+func validSigningCertPath(certURL string) error {
+	u, err := url.Parse(certURL)
+	if err != nil {
+		return fmt.Errorf("sns: unparseable SigningCertURL")
+	}
+	if u.Port() != "" {
+		return fmt.Errorf("sns: SigningCertURL names a port")
+	}
+	if !snsCertPathPattern.MatchString(u.EscapedPath()) {
+		return fmt.Errorf("sns: SigningCertURL path %q is not an SNS signing certificate", u.EscapedPath())
+	}
+	return nil
+}
+
+// canonicalSigningCertURL is the one URL a SigningCertURL names, for both
+// the cache key and the fetch: https, the lowercased host (default port
+// dropped), the path as given, and nothing else. A fragment never reaches
+// the wire and a query is not part of an SNS certificate's address, so
+// neither may make a second fetch or a second cache entry (H5-M12).
+// Userinfo goes too. raw has already passed validSigningCertURL.
+func canonicalSigningCertURL(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("sns: unparseable SigningCertURL")
+	}
+	host := strings.ToLower(u.Host)
+	host = strings.TrimSuffix(host, ":443")
+	c := url.URL{Scheme: "https", Host: host, Path: u.Path, RawPath: u.RawPath}
+	return c.String(), nil
+}
+
+// verifiedCertKey returns the RSA public key for a signing certificate URL
+// — already pinned to an SNS host by the caller (validSigningCertURL) —
+// canonical and shape-checked first, then through snsCertCache.key: the
+// cache on a hit, and on a miss, within the door's fetch limits, fetching
+// plus fully verifying the certificate.
+func (s *Server) verifiedCertKey(ctx context.Context, certURL string) (*rsa.PublicKey, error) {
+	certURL, err := canonicalSigningCertURL(certURL)
 	if err != nil {
 		return nil, err
 	}
-	s.snsCerts.put(certURL, pub)
-	return pub, nil
+	if err := validSigningCertPath(certURL); err != nil {
+		return nil, err
+	}
+	return s.snsCerts.key(ctx, certURL, fetchVerifiedCertKey)
 }
 
 // snsCertDNSName is the hostname a genuine SNS message-signing certificate
@@ -829,15 +1093,15 @@ func fetchVerifiedCertKey(ctx context.Context, certURL string) (*rsa.PublicKey, 
 	}
 	resp, err := snsFetchClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("sns: fetching signing cert: %w", err)
+		return nil, fmt.Errorf("%w: fetching: %v", errSNSCertUnavailable, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("sns: signing cert fetch status %d", resp.StatusCode)
+		return nil, fmt.Errorf("%w: fetch status %d", errSNSCertUnavailable, resp.StatusCode)
 	}
 	certPEM, err := io.ReadAll(io.LimitReader(resp.Body, sesCertMaxBody))
 	if err != nil {
-		return nil, fmt.Errorf("sns: reading signing cert: %w", err)
+		return nil, fmt.Errorf("%w: reading: %v", errSNSCertUnavailable, err)
 	}
 	block, _ := pem.Decode(certPEM)
 	if block == nil {

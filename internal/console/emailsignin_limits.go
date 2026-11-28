@@ -20,11 +20,13 @@ const (
 	signinPerAddrHour    = 5   // sign-in emails per address
 	signinPerAddrDay     = 20  // sign-in emails per address
 	signinPerIPHour      = 10  // sign-in emails per IP
-	signinGlobalHour     = 200 // sign-in emails console-wide
+	signinGlobalHour     = 200 // sign-in emails console-wide (see signinSendTo)
+	knownPastCapHour     = 5   // sign-in emails per known address past the console-wide cap
+	knownPastCapDay      = 10  // sign-in emails per known address past the console-wide cap
 	newPersonPerIPHour   = 10  // new people per IP
 	newPersonGlobalHour  = 200 // new people console-wide
 	stepUpPerAddrHour    = 10  // step-up emails per address
-	wrongCodesPerAddrDay = 10  // wrong codes per address
+	wrongCodesPerSessDay = 10  // wrong step-up codes per session
 	wrongCodesPerIPHour  = 30  // wrong codes per IP
 
 	// Alert confirmations (fleet alerts spec §5.3): every verify row that
@@ -138,8 +140,9 @@ type emailLimits struct {
 	addrSends  keyedWindow // sign-in emails, by address
 	ipSends    keyedWindow // sign-in emails, by IP
 	globalSend []time.Time // sign-in emails, console-wide
+	pastCap    keyedWindow // known addresses' sign-in emails past the console-wide cap, by address
 	stepUps    keyedWindow // step-up emails, by address
-	addrWrong  keyedWindow // wrong codes, by address
+	stepWrong  keyedWindow // wrong step-up codes, by session hash
 	ipWrong    keyedWindow // wrong codes, by IP
 
 	alertConfirms   keyedWindow // alert confirmation sends, by alert scope
@@ -174,7 +177,7 @@ func (l *emailLimits) submit(ip string) bool {
 }
 
 func (l *emailLimits) sweepWindows() []*keyedWindow {
-	return []*keyedWindow{&l.submits, &l.addrSends, &l.ipSends, &l.stepUps, &l.addrWrong, &l.ipWrong, &l.alertConfirms, &l.ipNewPeople}
+	return []*keyedWindow{&l.submits, &l.addrSends, &l.ipSends, &l.stepUps, &l.pastCap, &l.stepWrong, &l.ipWrong, &l.alertConfirms, &l.ipNewPeople}
 }
 
 // newPerson reserves one new-person slot across all sign-in paths (social
@@ -223,11 +226,29 @@ func (l *emailLimits) sweep(now time.Time) int {
 	return limitSweepBudget - budget
 }
 
-// signinSend reports whether a sign-in email may go to addr from ip, and if so
-// records it in every window. All or nothing: a refusal by any one limit
-// charges none of them, so a refused call does not push any window forward.
-// Callers pass addr canonical (trimmed, lower-cased).
+// signinSend is signinSendTo for an address the console does not know: every
+// limit applies, the console-wide one included.
 func (l *emailLimits) signinSend(addr, ip string) bool {
+	return l.signinSendTo(addr, ip, false)
+}
+
+// signinSendTo reports whether a sign-in email may go to addr from ip, and
+// records it. Callers pass addr canonical (trimmed, lower-cased).
+//
+// Every shared window (the address's, the IP's, the console-wide one) is
+// decided and charged exactly as for an unknown address, all or nothing: a
+// refusal by any one limit charges none of them. So their state never
+// depends on whether the console knows addr, and nothing a requester can
+// see later (its own sends, another address's) can tell (H4-M5/M6 review 2).
+//
+// The console-wide cap is a backstop against spraying mail at strangers. A
+// few dozen client addresses (one IPv6 /64 holds plenty) can fill it, which
+// must not stop existing people signing in by email (H4-M5). So when the
+// console-wide cap is the ONLY refusal and addr is known (Store.KnownAddress),
+// the email still goes, charged to pastCap alone: its own budget of
+// knownPastCapHour and knownPastCapDay per address with the usual 60-second
+// gap, which nothing but this decision reads.
+func (l *emailLimits) signinSendTo(addr, ip string, known bool) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.clock()
@@ -255,7 +276,16 @@ func (l *emailLimits) signinSend(addr, ip string) bool {
 	}
 	l.globalSend = kept
 	if len(kept) >= signinGlobalHour {
-		return false
+		if !known {
+			return false
+		}
+		l.pastCap.trim(addr, now)
+		if _, ok := l.pastCap.last(addr, now.Add(-emailResendGap)); ok ||
+			l.pastCap.count(addr, hour) >= knownPastCapHour || l.pastCap.count(addr, day) >= knownPastCapDay {
+			return false
+		}
+		l.pastCap.add(addr, now)
+		return true
 	}
 
 	l.addrSends.add(addr, now)
@@ -302,25 +332,63 @@ func (l *emailLimits) stepUpSend(addr string) bool {
 	return true
 }
 
-// reserveGuess is the guessing cap as one step, so concurrent guesses cannot
-// all pass on the same count. Under the lock it refuses (allowed false) once
-// addr has 10 guesses in 24 hours or ip has 30 in an hour; otherwise it
-// records one guess against both at once and returns done, through which the
-// caller reports the verdict: done(true), a right code, takes the reservation
-// back; done(false), any other outcome, keeps it as a wrong code. done acts
-// once; later calls do nothing. Refused, done is a no-op.
-// Callers pass addr canonical (trimmed, lower-cased).
-func (l *emailLimits) reserveGuess(addr, ip string) (done func(ok bool), allowed bool) {
+// reserveCodeGuess is the guessing cap for a code typed against c, as one
+// step, so concurrent guesses cannot all pass on the same count. Under the
+// lock it refuses (allowed false) once ip has 30 wrong codes in an hour or,
+// for a step-up, c's session has 10 in 24 hours; otherwise it records one
+// guess and returns done, through which the caller reports the verdict:
+// done(true), a right code, takes the reservation back; done(false), any
+// other outcome, keeps it as a wrong code. done acts once; later calls do
+// nothing. Refused, done is a no-op.
+//
+// There is no per-address budget (H4-M6). Anyone who knows an address can
+// open sign-in flows for it, so a budget keyed by the address was one a
+// stranger could spend, locking the owner's own right code out for a day;
+// and since a held challenge and a sent one had to be charged alike or tell
+// the requester which it was, keeping it meant also keeping that lockout.
+// Guessing is bounded instead by what a guess can reach:
+//   - A code is checked only against the newest challenge of the guessing
+//     browser's own flow, and the fifth wrong code burns it
+//     (emailCodeAttempts, counted in the row).
+//   - A held challenge (one Store.CreateEmailChallenge made unsent) never redeems a code: its
+//     code was never sent. Guessing it is worthless, so its number is
+//     unbounded without harm.
+//   - A sent challenge exists only when signinSendTo lets an email go to
+//     the address: at most signinPerAddrDay (20) a day, demo claims
+//     included, plus, for a known address while the console-wide cap is
+//     full, knownPastCapDay (10) more.
+//
+// So an address faces at most 30 x 5 = 150 guesses a day at codes that
+// redeem, each right with probability 1 in 10^6: at most 1.5e-4 a day, about
+// 5.3% over a year of continuous attack on one address. A restart resets the
+// send windows (see the top of this file) and buys a fresh day; the IP
+// budget below caps how fast any one client gets there. Step-up codes go to
+// a budget keyed by the session that asked (only that session can type
+// them), so no one else can spend it.
+func (l *emailLimits) reserveCodeGuess(c *EmailChallenge, ip string) (done func(ok bool), allowed bool) {
+	if c.Purpose == ChallengeStepUp {
+		return l.reserveGuessIn(&l.stepWrong, c.SessionHash, ip)
+	}
+	return l.reserveGuessIn(nil, "", ip)
+}
+
+// reserveGuessIn is reserveCodeGuess over the IP window and, when w is not
+// nil, w's key, capped at wrongCodesPerSessDay a day.
+func (l *emailLimits) reserveGuessIn(w *keyedWindow, key, ip string) (done func(ok bool), allowed bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.clock()
-	l.addrWrong.trim(addr, now)
 	l.ipWrong.trim(ip, now)
-	if l.addrWrong.count(addr, now.Add(-24*time.Hour)) >= wrongCodesPerAddrDay ||
-		l.ipWrong.count(ip, now.Add(-time.Hour)) >= wrongCodesPerIPHour {
+	if l.ipWrong.count(ip, now.Add(-time.Hour)) >= wrongCodesPerIPHour {
 		return func(bool) {}, false
 	}
-	l.addrWrong.add(addr, now)
+	if w != nil {
+		w.trim(key, now)
+		if w.count(key, now.Add(-24*time.Hour)) >= wrongCodesPerSessDay {
+			return func(bool) {}, false
+		}
+		w.add(key, now)
+	}
 	l.ipWrong.add(ip, now)
 	var once sync.Once
 	return func(ok bool) {
@@ -330,7 +398,9 @@ func (l *emailLimits) reserveGuess(addr, ip string) (done func(ok bool), allowed
 			}
 			l.mu.Lock()
 			defer l.mu.Unlock()
-			l.addrWrong.remove(addr, now)
+			if w != nil {
+				w.remove(key, now)
+			}
 			l.ipWrong.remove(ip, now)
 		})
 	}, true

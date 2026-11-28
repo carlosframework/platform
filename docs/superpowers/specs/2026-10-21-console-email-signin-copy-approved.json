@@ -130,9 +130,9 @@
     },
     {
       "id": "check.code_throttled",
-      "text": "Too many wrong codes for this address. Use the link in the email, or try again later.",
+      "text": "Too many wrong codes. Use the link in the email, or try again later.",
       "original": "Too many wrong codes for this address. Use the link in the email, or try again later.",
-      "edited": false,
+      "edited": true,
       "rerolled": false,
       "rerolls": [],
       "done": false

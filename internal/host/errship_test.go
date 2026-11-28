@@ -58,3 +58,40 @@ func TestErrshipFlushHoldsOnFailure(t *testing.T) {
 		t.Fatal("a failed flush must keep its records for the next round")
 	}
 }
+
+// H5-M7 review 2, errship: storage commits chunk A but the flush sees a
+// timeout; the retry counts A delivered and delivers B, nothing twice.
+func TestErrshipLostAckDoesNotStrandLaterChunks(t *testing.T) {
+	dir := release.NewDirStore(t.TempDir())
+	app := applog.AppKey{Acct: "bab", App: "web"}
+	ts := time.Date(2026, 9, 7, 10, 0, 0, 0, time.UTC)
+	recs := make([]apperr.Record, applog.WriteChunkLines+100) // two chunks by line count
+	for i := range recs {
+		recs[i] = apperr.Record{TS: ts, Box: "box1", Seq: uint64(1 + i), Source: apperr.SourceEdge, Name: "500 GET /x", FP: "f"}
+	}
+	runs, _, err := apperr.EncodeChunks(recs)
+	if err != nil || len(runs) != 2 {
+		t.Fatalf("EncodeChunks: %d runs, %v", len(runs), err)
+	}
+	s := &lostAckStore{Store: dir, lost: 1}
+	pending := map[applog.AppKey][]apperr.Record{app: recs}
+	errshipFlush(context.Background(), s, pending, nil)
+	if len(pending[app]) != len(recs) {
+		t.Fatalf("after the lost acknowledgement %d records held, want all %d", len(pending[app]), len(recs))
+	}
+	errshipFlush(context.Background(), s, pending, nil)
+	if len(pending) != 0 {
+		t.Fatalf("%d records still held after the retry; later chunks stranded", len(pending[app]))
+	}
+	prefix := mustKey(t)(applog.FamilyPrefix(applog.FamilyErrors, app.Acct, app.App))
+	perBox, trimmed, err := applog.ReadChunks[apperr.Record](context.Background(), dir, prefix,
+		time.Time{}, time.Time{}, func(apperr.Record) bool { return true }, 2*len(recs))
+	if err != nil || trimmed || len(perBox) != 1 || len(perBox[0]) != len(recs) {
+		t.Fatalf("read back: %v trimmed=%v; want %d records once each", err, trimmed, len(recs))
+	}
+	for i, r := range perBox[0] {
+		if r.Seq != recs[i].Seq {
+			t.Fatalf("record %d has seq %d, want %d", i, r.Seq, recs[i].Seq)
+		}
+	}
+}

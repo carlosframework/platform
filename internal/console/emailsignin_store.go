@@ -15,6 +15,7 @@ package console
 // again sends a fresh code.
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -49,6 +50,10 @@ type EmailChallenge struct {
 	// row is the challenge's row key (id_hash), set by LiveEmailChallenge, so
 	// TakeEmailCode checks the very challenge that was read.
 	row string
+	// held, set by LiveEmailChallenge, is a challenge CreateEmailChallenge
+	// stored for a refused request: its code was never sent, and no code
+	// redeems it.
+	held bool
 }
 
 // CodeResult is the verdict of TakeEmailCode.
@@ -68,7 +73,8 @@ const (
 )
 
 func (s *Store) migrateEmailSignin() error {
-	_, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS email_challenges (
+	for _, stmt := range []string{
+		`CREATE TABLE IF NOT EXISTS email_challenges (
   id_hash      TEXT PRIMARY KEY,
   link_hash    TEXT UNIQUE,
   code_mac     TEXT NOT NULL,
@@ -80,17 +86,25 @@ func (s *Store) migrateEmailSignin() error {
   attempts     INTEGER NOT NULL DEFAULT 0,
   created_at   INTEGER NOT NULL,
   expires_at   INTEGER NOT NULL,
-  flow_hash    TEXT NOT NULL DEFAULT ''
-);`)
-	if err != nil {
-		return err
-	}
-	// Additive: the sign-in flow a challenge belongs to. Forgiving "duplicate
-	// column", so re-running is always safe. (An earlier build's alias_hashes
-	// column, where one exists, is no longer read or written.)
-	if _, err := s.db.Exec(`ALTER TABLE email_challenges ADD COLUMN flow_hash TEXT NOT NULL DEFAULT ''`); err != nil &&
-		!strings.Contains(err.Error(), "duplicate column") {
-		return err
+  flow_hash    TEXT NOT NULL DEFAULT '',
+  held         INTEGER NOT NULL DEFAULT 0
+);`,
+		// KnownAddress asks, on the public sign-in path, whether an address
+		// has a live invite; without this that is a table scan. (migrate
+		// creates invites before this runs.)
+		`CREATE INDEX IF NOT EXISTS invites_by_address ON invites (address, accepted_at, expires_at);`,
+		// Additive columns from here, forgiving "duplicate column", so
+		// re-running is always safe. First, the sign-in flow a challenge
+		// belongs to. (An earlier build's alias_hashes column, where one
+		// exists, is no longer read or written.)
+		`ALTER TABLE email_challenges ADD COLUMN flow_hash TEXT NOT NULL DEFAULT ''`,
+		// 1 marks a held challenge (CreateEmailChallenge), whose code was
+		// never sent and never redeems. Rows from before it read 0, as they did.
+		`ALTER TABLE email_challenges ADD COLUMN held INTEGER NOT NULL DEFAULT 0`,
+	} {
+		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return err
+		}
 	}
 	return nil
 }
@@ -125,59 +139,64 @@ func (s *Store) codeMAC(linkHash, code string) string {
 	return s.codeEpoch + ":" + hex.EncodeToString(m.Sum(nil))
 }
 
-// CreateEmailChallenge stores a challenge and returns the emailed link token
-// and the six-digit code. A zero ExpiresAt means ConfirmationTTL from now. In
-// the same transaction it deletes every earlier challenge of the same purpose
-// and binding (the flow's sign-ins, or the session's step-ups), so only the
-// newest email's link and code work. An empty binding replaces nothing.
-func (s *Store) CreateEmailChallenge(c EmailChallenge, now time.Time) (link, code string, err error) {
-	tx, err := s.db.Begin()
+// CreateEmailChallenge is the one way a challenge comes to be, sent or not
+// (H4-M5/M6 review 2, "one flow, one rule"). It returns the link token and
+// six-digit code to email, and whether to email them. A zero ExpiresAt means
+// ConfirmationTTL from now. In one transaction:
+//
+//   - A requester's repeat is kept as it is: when send is not nil and the
+//     binding's newest live challenge is for c.Address and less than
+//     emailResendGap old, nothing changes, send is not asked, and sent is
+//     false. A double-click or an impatient resubmission so leaves the email
+//     already on its way working, and resets no attempts.
+//   - Otherwise send is asked (nil means yes); every earlier challenge of
+//     the same purpose and binding (the flow's sign-ins, or the session's
+//     step-ups) is deleted; and a new one is stored with no attempts, so
+//     only the newest email's link and code work. When send said no, the
+//     new row is held: its link and code are told to nobody, and no code
+//     ever redeems it (TakeEmailCode), so guessing it is worthless.
+//
+// Whether a code goes out is the only difference between the two, and it
+// shows to nobody but the mailbox: the requester sees the same challenge
+// replaced, the same attempts and the same expiry either way, so nothing it
+// can do tells a known address from an unknown one, or a sent challenge from
+// a held one. An empty binding replaces nothing. send runs inside the
+// transaction and must not use the store. ctx is the request's.
+func (s *Store) CreateEmailChallenge(ctx context.Context, c EmailChallenge, now time.Time, send func() bool) (link, code string, sent bool, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	defer tx.Rollback()
-	if err := deleteBound(tx, c.Purpose, bindingOf(c)); err != nil {
-		return "", "", err
+	if send != nil {
+		if col, ok := challengeBinding(c.Purpose); ok && bindingOf(c) != "" {
+			var addr string
+			var created int64
+			err := tx.QueryRowContext(ctx, `SELECT address, created_at FROM email_challenges
+WHERE purpose = ? AND `+col+` = ? AND expires_at >= ?
+ORDER BY created_at DESC, rowid DESC LIMIT 1`, c.Purpose, bindingOf(c), now.Unix()).Scan(&addr, &created)
+			if err == nil && addr == c.Address && created > now.Add(-emailResendGap).Unix() {
+				return "", "", false, nil
+			}
+			if err != nil && err != sql.ErrNoRows {
+				return "", "", false, err
+			}
+		}
 	}
-	if link, code, err = s.insertEmailChallenge(tx, c, now); err != nil {
-		return "", "", err
+	sent = send == nil || send()
+	if err := deleteBound(tx, c.Purpose, bindingOf(c)); err != nil {
+		return "", "", false, err
+	}
+	if link, code, err = s.insertEmailChallenge(tx, c, !sent, now); err != nil {
+		return "", "", false, err
 	}
 	if err := tx.Commit(); err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
-	return link, code, nil
-}
-
-// HoldEmailChallenge is a refused request's challenge (spec §15, rev 6): when
-// c's binding already has a live challenge of c's purpose it changes nothing,
-// so the email already sent keeps working; otherwise it stores c with a link
-// and code nobody is ever told, so a typed code reads exactly as it would
-// against a sent one, and nothing the mailbox could redeem exists.
-func (s *Store) HoldEmailChallenge(c EmailChallenge, now time.Time) error {
-	col, ok := challengeBinding(c.Purpose)
-	if !ok {
-		return fmt.Errorf("console: no binding for challenge purpose %q", c.Purpose)
+	if !sent {
+		return "", "", false, nil
 	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	var live int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM email_challenges WHERE purpose = ? AND `+col+` = ? AND expires_at >= ?`,
-		c.Purpose, bindingOf(c), now.Unix()).Scan(&live); err != nil {
-		return err
-	}
-	if live > 0 {
-		return nil
-	}
-	if err := deleteBound(tx, c.Purpose, bindingOf(c)); err != nil {
-		return err
-	}
-	if _, _, err := s.insertEmailChallenge(tx, c, now); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return link, code, true, nil
 }
 
 // deleteBound deletes every challenge of purpose bound to bind; an empty bind
@@ -192,8 +211,9 @@ func deleteBound(tx *sql.Tx, purpose, bind string) error {
 }
 
 // insertEmailChallenge mints a challenge's row key, link and code and stores
-// c under them. The row key is internal: no browser is given it.
-func (s *Store) insertEmailChallenge(tx *sql.Tx, c EmailChallenge, now time.Time) (link, code string, err error) {
+// c under them, marked held when its code is not sent. The row key is
+// internal: no browser is given it.
+func (s *Store) insertEmailChallenge(tx *sql.Tx, c EmailChallenge, held bool, now time.Time) (link, code string, err error) {
 	row, err := randomToken()
 	if err != nil {
 		return "", "", err
@@ -211,10 +231,10 @@ func (s *Store) insertEmailChallenge(tx *sql.Tx, c EmailChallenge, now time.Time
 		exp = now.Add(ConfirmationTTL)
 	}
 	if _, err := tx.Exec(`INSERT INTO email_challenges
-(id_hash, link_hash, code_mac, purpose, address, session_hash, pending, next, flow_hash, attempts, created_at, expires_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+(id_hash, link_hash, code_mac, purpose, address, session_hash, pending, next, flow_hash, attempts, created_at, expires_at, held)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
 		hashToken(row), hashToken(link), s.codeMAC(hashToken(link), code), c.Purpose, c.Address,
-		c.SessionHash, c.PendingHash, c.Next, c.FlowHash, now.Unix(), exp.Unix()); err != nil {
+		c.SessionHash, c.PendingHash, c.Next, c.FlowHash, now.Unix(), exp.Unix(), held); err != nil {
 		return "", "", err
 	}
 	return link, code, nil
@@ -246,10 +266,10 @@ func (s *Store) LiveEmailChallenge(purpose, bind string, now time.Time) (*EmailC
 	var row string
 	var c EmailChallenge
 	var exp int64
-	err := s.db.QueryRow(`SELECT id_hash, `+challengeColumns+` FROM email_challenges
+	err := s.db.QueryRow(`SELECT id_hash, `+challengeColumns+`, held FROM email_challenges
 WHERE purpose = ? AND `+col+` = ? AND expires_at >= ?
 ORDER BY created_at DESC, rowid DESC LIMIT 1`, purpose, bind, now.Unix()).
-		Scan(&row, &c.Purpose, &c.Address, &c.SessionHash, &c.PendingHash, &c.Next, &c.FlowHash, &exp)
+		Scan(&row, &c.Purpose, &c.Address, &c.SessionHash, &c.PendingHash, &c.Next, &c.FlowHash, &exp, &c.held)
 	if err != nil {
 		return nil, false
 	}
@@ -296,6 +316,7 @@ FROM email_challenges WHERE link_hash = ?`, hashToken(link)))
 // meanwhile is reported CodeGone (an expired one is deleted); a wrong code
 // adds an attempt, and the fifth burns the challenge (CodeBurned); a right
 // code deletes it, with its binding's other challenges, and reports CodeOK.
+// On a held challenge every code is a wrong one: its code was never sent.
 func (s *Store) TakeEmailCode(read *EmailChallenge, code string, now time.Time) (*EmailChallenge, CodeResult) {
 	if read == nil || read.row == "" {
 		return nil, CodeGone
@@ -307,11 +328,12 @@ func (s *Store) TakeEmailCode(read *EmailChallenge, code string, now time.Time) 
 	defer tx.Rollback()
 	var mac, linkHash string
 	var attempts int
+	var held bool
 	var c EmailChallenge
 	var exp int64
-	if err := tx.QueryRow(`SELECT `+challengeColumns+`, code_mac, link_hash, attempts
+	if err := tx.QueryRow(`SELECT `+challengeColumns+`, code_mac, link_hash, attempts, held
 FROM email_challenges WHERE id_hash = ?`, read.row).
-		Scan(&c.Purpose, &c.Address, &c.SessionHash, &c.PendingHash, &c.Next, &c.FlowHash, &exp, &mac, &linkHash, &attempts); err != nil {
+		Scan(&c.Purpose, &c.Address, &c.SessionHash, &c.PendingHash, &c.Next, &c.FlowHash, &exp, &mac, &linkHash, &attempts, &held); err != nil {
 		return nil, CodeGone
 	}
 	c.ExpiresAt = time.Unix(exp, 0)
@@ -329,7 +351,7 @@ FROM email_challenges WHERE id_hash = ?`, read.row).
 	if !strings.HasPrefix(mac, s.codeEpoch+":") {
 		return nil, CodeGone
 	}
-	if !hmac.Equal([]byte(mac), []byte(s.codeMAC(linkHash, code))) {
+	if held || !hmac.Equal([]byte(mac), []byte(s.codeMAC(linkHash, code))) {
 		attempts++
 		res := CodeWrong
 		if attempts >= emailCodeAttempts {
@@ -366,4 +388,20 @@ func scanEmailChallenge(row *sql.Row) (*EmailChallenge, int64, error) {
 	}
 	c.ExpiresAt = time.Unix(exp, 0)
 	return &c, exp, nil
+}
+
+// KnownAddress reports whether the console already knows addr as a person:
+// a user, an email sign-in method, a membership, or an unaccepted, unexpired
+// invite. Sign-in mail to a known address is bounded by that address's own
+// limits, not the console-wide cap (emailsignin_limits.go), so strangers'
+// sends cannot use up the people who already have a way in. Callers pass
+// addr canonical (trimmed, lower-cased).
+func (s *Store) KnownAddress(ctx context.Context, addr string, now time.Time) (bool, error) {
+	var known bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM users WHERE address = ?)
+OR EXISTS (SELECT 1 FROM sign_in_methods WHERE kind = ? AND subject = ?)
+OR EXISTS (SELECT 1 FROM memberships WHERE address = ?)
+OR EXISTS (SELECT 1 FROM invites WHERE address = ? AND accepted_at = 0 AND expires_at >= ?)`,
+		addr, MethodEmail, addr, addr, addr, now.Unix()).Scan(&known)
+	return known, err
 }

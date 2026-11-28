@@ -184,24 +184,111 @@ func EncodeJSONL[T any](recs []T) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// WriteChunkBytes and WriteChunkLines are where a writer cuts a chunk
+// (EncodeJSONLChunks): its serialised JSONL, before gzip, stays at or under
+// WriteChunkBytes (one record over it alone excepted) and its lines at or
+// under WriteChunkLines, a quarter and a half of what DecodeJSONL will read.
+// The size is measured after JSON escaping, which is what the reader sees:
+// a raw byte can become six (a NUL is \u0000), so 4096 pending 8 KiB lines
+// can serialise to over 192 MiB, and only cutting on the encoded size keeps
+// every chunk a writer makes readable (H5-M7 review 1).
+const (
+	WriteChunkBytes = 16 << 20
+	WriteChunkLines = MaxChunkLines / 2
+)
+
+// EncodeJSONLChunks renders recs, in order, as one or more gzipped JSONL
+// chunks cut at WriteChunkBytes and WriteChunkLines, returning each chunk's
+// records with its body. A shipper writes each as its own chunk, keyed by
+// its first record.
+func EncodeJSONLChunks[T any](recs []T) (runs [][]T, bodies [][]byte, err error) {
+	var line, run bytes.Buffer
+	enc := json.NewEncoder(&line)
+	start, n := 0, 0
+	cut := func(end int) error {
+		var buf bytes.Buffer
+		zw := gzip.NewWriter(&buf)
+		if _, err := zw.Write(run.Bytes()); err != nil {
+			return err
+		}
+		if err := zw.Close(); err != nil {
+			return err
+		}
+		runs, bodies = append(runs, recs[start:end:end]), append(bodies, buf.Bytes())
+		run.Reset()
+		start, n = end, 0
+		return nil
+	}
+	for i, r := range recs {
+		line.Reset()
+		if err := enc.Encode(r); err != nil {
+			return nil, nil, err
+		}
+		if n > 0 && (run.Len()+line.Len() > WriteChunkBytes || n >= WriteChunkLines) {
+			if err := cut(i); err != nil {
+				return nil, nil, err
+			}
+		}
+		run.Write(line.Bytes())
+		n++
+	}
+	if n > 0 {
+		if err := cut(len(recs)); err != nil {
+			return nil, nil, err
+		}
+	}
+	return runs, bodies, nil
+}
+
+// MaxChunkLines and MaxChunkBytes bound what DecodeJSONL will decode from
+// one chunk (H5-M7). A chunk is written by a box, so the reader cannot
+// trust its size: a few KiB of gzip can expand to hundreds of thousands of
+// records, all decoded before any filter or collect cap could drop them.
+// The bounds sit well above anything a shipper writes: host's logship and
+// errship cut their chunks at WriteChunkBytes and WriteChunkLines
+// (EncodeJSONLChunks). A chunk written before that cut could serialise
+// past MaxChunkBytes only through pathological escaping (thousands of
+// pending lines of control characters, each byte six on the wire); such a
+// chunk is refused here and its read reports itself truncated (ReadChunks).
+const (
+	MaxChunkLines = 8192
+	MaxChunkBytes = 64 << 20
+)
+
+// ErrChunkTooLarge is DecodeJSONL refusing a chunk past MaxChunkLines or
+// MaxChunkBytes. No current shipper writes one, so it is not a log to show.
+var ErrChunkTooLarge = errors.New("applog: chunk decodes past its bound")
+
 // DecodeJSONL parses a chunk, skipping malformed lines rather than failing
 // the whole object — one corrupt line must not cost the member the rest of
 // the hour. Corrupt gzip is an error: that is a broken object, not a line.
+// A chunk that decodes past MaxChunkLines lines or MaxChunkBytes bytes is
+// refused whole with ErrChunkTooLarge, and decoding stops at the bound: the
+// gzip stream is read through a limit one byte over MaxChunkBytes, which is
+// how an over-long stream shows itself.
 func DecodeJSONL[T any](b []byte) ([]T, error) {
 	zr, err := gzip.NewReader(bytes.NewReader(b))
 	if err != nil {
 		return nil, err
 	}
 	defer zr.Close()
+	lr := &io.LimitedReader{R: zr, N: MaxChunkBytes + 1}
 	var out []T
-	sc := bufio.NewScanner(zr)
+	sc := bufio.NewScanner(lr)
 	sc.Buffer(nil, 1<<20) // lines are capped well below this at the tee
+	lines := 0
 	for sc.Scan() {
+		if lines++; lines > MaxChunkLines {
+			return nil, ErrChunkTooLarge
+		}
 		var r T
 		if json.Unmarshal(sc.Bytes(), &r) != nil {
 			continue
 		}
 		out = append(out, r)
+	}
+	if lr.N <= 0 {
+		return nil, ErrChunkTooLarge
 	}
 	if err := sc.Err(); err != nil && err != io.EOF {
 		return out, err
@@ -211,6 +298,10 @@ func DecodeJSONL[T any](b []byte) ([]T, error) {
 
 // EncodeChunk renders log records: EncodeJSONL over Record.
 func EncodeChunk(recs []Record) ([]byte, error) { return EncodeJSONL(recs) }
+
+// EncodeChunks renders log records as the chunks a shipper writes:
+// EncodeJSONLChunks over Record.
+func EncodeChunks(recs []Record) ([][]Record, [][]byte, error) { return EncodeJSONLChunks(recs) }
 
 // DecodeChunk parses a log chunk: DecodeJSONL over Record.
 func DecodeChunk(b []byte) ([]Record, error) { return DecodeJSONL[Record](b) }

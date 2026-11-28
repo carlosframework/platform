@@ -434,7 +434,7 @@ func (s *Server) handleDemoClaimBrowserProof(w http.ResponseWriter, r *http.Requ
 			s.demoClaimBrowserError(w, 401, demoClaimBadProof)
 			return
 		}
-		done, ok := s.limits.reserveGuess(c.Address, ip)
+		done, ok := s.limits.reserveCodeGuess(c, ip)
 		if !ok {
 			s.demoClaimBrowserError(w, 401, demoClaimBadProof)
 			return
@@ -504,11 +504,8 @@ func (s *Server) handleDemoClaimBrowserProof(w http.ResponseWriter, r *http.Requ
 			return nil
 		}
 		c := EmailChallenge{Purpose: ChallengeDemoClaim, FlowHash: f.Hash, Address: address, ExpiresAt: f.ExpiresAt}
-		if !s.limits.signinSend(address, ip) {
-			return s.store.HoldEmailChallenge(c, now)
-		}
-		link, code, err = s.store.CreateEmailChallenge(c, now)
-		sent = err == nil
+		// The send limits' clock decides the repeat rule, as for sign-in.
+		link, code, sent, err = s.store.CreateEmailChallenge(r.Context(), c, s.limits.clock(), func() bool { return s.limits.signinSend(address, ip) })
 		return err
 	})
 	mu.Unlock()

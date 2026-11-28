@@ -412,6 +412,7 @@ route POST /api/fleet/seeds/{account}/{app}/{host}/rolledback
 route POST /api/link/publications
 route POST /api/link/rotate
 route POST /api/ses/events
+route POST /api/ses/events/{token}
 route POST /auth/cli/accounts
 route POST /auth/cli/approve
 route POST /auth/cli/poll

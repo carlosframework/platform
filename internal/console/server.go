@@ -942,6 +942,12 @@ type Config struct {
 	// MailDeployment carries the region, the platform suffix, the DMARC rua
 	// and the SNS topic.
 	MailDeployment mail.Deployment
+	// SESEventsToken (CARLOS_SES_EVENTS_TOKEN), when set, is the secret the
+	// SES event ingest's path must carry: SNS posts to
+	// /api/ses/events/<token>, and the bare /api/ses/events, or a wrong
+	// token, is a 404 before anything is read (sesevents.go). Empty keeps
+	// the bare path, as before.
+	SESEventsToken string
 	// MailOperators are the addresses allowed to drive the email pause/cap
 	// door (CARLOS_MAIL_OPERATORS, apimail.go): pausing or resuming a
 	// tenant's sending, and raising its daily cap above what its tier
@@ -1564,7 +1570,8 @@ type Server struct {
 	// only place production ever sends. A test points it at an httptest
 	// server instead. The path still goes through the same validation.
 	mailPushTarget func(acct, app, path string) string
-	// snsCerts caches a verified signing certificate's RSA public key by URL
+	// snsCerts caches a verified signing certificate's RSA public key by its
+	// canonical URL, a few entries at most
 	// (sesevents.go) — otherwise every request bearing the deployment's
 	// TopicArn, which is not a secret, triggers a fresh outbound HTTPS fetch
 	// and full chain verification. Zero value is ready to use.
@@ -3767,7 +3774,9 @@ func (s *Server) handleContinue(w http.ResponseWriter, r *http.Request) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
-	now := time.Now()
+	// The send limits' clock, so one clock decides both the sends and the
+	// challenge's age (CreateEmailChallenge's repeat rule) and expiry.
+	now := s.limits.clock()
 	s.store.PurgeExpired(now) // housekeeping on the write path
 	flow := s.requestFlow(r)
 	if flow == "" {
@@ -3794,7 +3803,7 @@ func (s *Server) handleContinue(w http.ResponseWriter, r *http.Request) {
 		s.renderHome(w, r, homeForm{Prefill: addr, Next: next, NoMail: true, flow: flow})
 		return
 	}
-	link, code, sent, err := s.signinChallenge(flow, addr, next, ip, underCap, now)
+	link, code, sent, err := s.signinChallenge(r.Context(), flow, addr, next, ip, underCap, now)
 	if err != nil {
 		log.Printf("console: sign-in challenge for %s: %v", addr, err)
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not start the sign-in flow. Please try again.")
@@ -3823,37 +3832,6 @@ func (s *Server) continueKeymailSignin(w http.ResponseWriter, r *http.Request, f
 		target += "?next=" + url.QueryEscape(n)
 	}
 	http.Redirect(w, r, target, http.StatusSeeOther)
-}
-
-// signinChallenge is the front door's limits and challenge write for one
-// flow, under that flow's lock, so overlapping submissions from one browser
-// take turns. Accepted (under the submission cap and every send limit), it
-// records a new sign-in challenge for the flow, replacing the flow's earlier
-// ones, and returns its link and code to send. Refused, it sends nothing and
-// leaves the flow's live challenge, if any, untouched, so the email already
-// sent keeps working. Over the submission cap it writes nothing at all: that
-// throttle is the requester's own IP and says nothing about anyone else, so
-// the code box may answer "used up" there. Refused by the send limits (which
-// the submission cap bounds to 30 an hour per IP), a flow with no live
-// challenge gets one nobody is ever told the link or code of, so a code
-// typed next answers exactly as it would against a sent one.
-func (s *Server) signinChallenge(flow, addr, next, ip string, underCap bool, now time.Time) (link, code string, sent bool, err error) {
-	mu := s.flowLock(flow)
-	mu.Lock()
-	defer mu.Unlock()
-	if !underCap {
-		return "", "", false, nil
-	}
-	c := EmailChallenge{Purpose: ChallengeSignIn, Address: addr, Next: next, FlowHash: hashToken(flow)}
-	if !s.limits.signinSend(addr, ip) {
-		log.Printf("console: sign-in email to %s from %s refused by its limits; not sent", addr, ip)
-		return "", "", false, s.store.HoldEmailChallenge(c, now)
-	}
-	link, code, err = s.store.CreateEmailChallenge(c, now)
-	if err != nil {
-		return "", "", false, err
-	}
-	return link, code, true, nil
 }
 
 // ValidAddress is the console's one shape check on a keymail address:

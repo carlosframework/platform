@@ -1421,7 +1421,6 @@ db-no-context	internal/console	(*Store).CreateAccount	(*sql.Tx).Exec	2
 db-no-context	internal/console	(*Store).CreateAccount	console.sqlHandle.Begin	1
 db-no-context	internal/console	(*Store).CreateConfirmation	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).CreateDomainPurchase	console.sqlHandle.Exec	1
-db-no-context	internal/console	(*Store).CreateEmailChallenge	console.sqlHandle.Begin	1
 db-no-context	internal/console	(*Store).CreateInvite	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).CreateSessionVia	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).DeferConnectorOutbox	console.sqlHandle.Exec	1
@@ -1466,8 +1465,6 @@ db-no-context	internal/console	(*Store).HasApp	console.sqlHandle.QueryRow	1
 db-no-context	internal/console	(*Store).HasOwners	console.sqlHandle.QueryRow	1
 db-no-context	internal/console	(*Store).HasPayment	console.sqlHandle.QueryRow	1
 db-no-context	internal/console	(*Store).HoldConnectorOutbox	console.sqlHandle.Exec	1
-db-no-context	internal/console	(*Store).HoldEmailChallenge	(*sql.Tx).QueryRow	1
-db-no-context	internal/console	(*Store).HoldEmailChallenge	console.sqlHandle.Begin	1
 db-no-context	internal/console	(*Store).HoldMoveLog	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).InteractiveEndRecorded	console.sqlHandle.QueryRow	1
 db-no-context	internal/console	(*Store).IsOperator	console.sqlHandle.QueryRow	1
@@ -1718,7 +1715,7 @@ db-no-context	internal/console	(*Store).migrateDemoReports	console.sqlHandle.Exe
 db-no-context	internal/console	(*Store).migrateDemoServing	console.sqlHandle.Exec	2
 db-no-context	internal/console	(*Store).migrateDemoServing	console.sqlHandle.QueryRow	1
 db-no-context	internal/console	(*Store).migrateDomains	console.sqlHandle.Exec	2
-db-no-context	internal/console	(*Store).migrateEmailSignin	console.sqlHandle.Exec	2
+db-no-context	internal/console	(*Store).migrateEmailSignin	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).migrateGettingStarted	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).migrateLinks	console.sqlHandle.Exec	2
 db-no-context	internal/console	(*Store).migrateManaged	console.sqlHandle.Exec	4
@@ -2173,7 +2170,7 @@ host-context	internal/host	withEffectiveMovesFloorLock	context.Background	2
 func-lines	.	TestFleetAppServesThroughTheHub	-	408
 func-lines	.	runDeploy	-	329
 func-lines	.	runRoute	-	519
-func-lines	cmd/console	serve	-	366
+func-lines	cmd/console	serve	-	361
 func-lines	internal/activator	(*Service).doWakeOnce	-	571	# raised: step 0.69, the one call that delivers an instance's config before its wake is planned (body in configbeforewake.go); before it, #1290 step 2c
 func-lines	internal/analytics	Prune	-	343
 func-lines	internal/appconfig	SyncExecWithCallbacks	-	320
@@ -2219,7 +2216,7 @@ file-lines	.	apimode.go	-	4150
 file-lines	.	apimode_test.go	-	3530	# raised: fdc912b (batch 2, #1123) landed before the ratchet; tests for the system update refusals
 file-lines	internal/activator	activator.go	-	3785	# raised: the Service.ConfigBeforeWake field and doWakeOnce's one call to it (the body lives in configbeforewake.go); before it, #1290 step 2c
 file-lines	internal/activator	activator_test.go	-	5471
-file-lines	internal/console	server.go	-	4207	# raised: domain transfers Task 6, Config.LookupNS, LookupDS and DNSServer (the brief puts them on Config) and the transfer engine clock seam on Server
+file-lines	internal/console	server.go	-	4190	# raised: domain transfers Task 6, Config.LookupNS, LookupDS and DNSServer (the brief puts them on Config) and the transfer engine clock seam on Server
 file-lines	internal/host	agent.go	-	3204
 file-lines	internal/provision	reconcile_test.go	-	3094
 file-lines	internal/registry	registry_test.go	-	3261

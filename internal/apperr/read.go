@@ -32,6 +32,12 @@ func HourOf(t time.Time) string { return applog.HourOf(t) }
 // EncodeChunk renders records as gzipped JSONL.
 func EncodeChunk(recs []Record) ([]byte, error) { return applog.EncodeJSONL(recs) }
 
+// EncodeChunks renders records as the chunks a shipper writes, cut where
+// applog.EncodeJSONLChunks cuts.
+func EncodeChunks(recs []Record) ([][]Record, [][]byte, error) {
+	return applog.EncodeJSONLChunks(recs)
+}
+
 // DecodeChunk parses a chunk, skipping malformed lines.
 func DecodeChunk(b []byte) ([]Record, error) { return applog.DecodeJSONL[Record](b) }
 

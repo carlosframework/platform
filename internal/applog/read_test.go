@@ -223,3 +223,32 @@ func TestReadChunksConcurrentIsSerialOrder(t *testing.T) {
 		t.Fatal("a failed chunk must fail the read, never return a partial answer")
 	}
 }
+
+// A chunk DecodeJSONL refuses as too large (H5-M7) is left out of the
+// answer, which says it is not the whole window; the other chunks read.
+func TestReadChunksSkipsARefusedChunk(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	now := time.Date(2026, 9, 7, 10, 30, 0, 0, time.UTC)
+	good, _ := EncodeChunk([]Record{{TS: now, Box: "box1", Seq: 1, Stream: StreamApp, Msg: "kept"}})
+	var lines []Record
+	for i := 0; i <= MaxChunkLines; i++ {
+		lines = append(lines, Record{TS: now, Box: "box1", Seq: uint64(2 + i), Stream: StreamApp})
+	}
+	bad, _ := EncodeChunk(lines)
+	for seq, body := range map[uint64][]byte{1: good, 2: bad} {
+		if _, err := s.Put(ctx, must(t)(ChunkKey("bde", "ledgerpay", "box1", HourOf(now), seq, len(body))), body, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	perBox, trimmed, err := ReadChunks[Record](ctx, s, must(t)(Prefix("bde", "ledgerpay")), time.Time{}, time.Time{}, func(Record) bool { return true }, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !trimmed {
+		t.Error("trimmed = false; a refused chunk must mark the answer partial")
+	}
+	if len(perBox) != 1 || len(perBox[0]) != 1 || perBox[0][0].Msg != "kept" {
+		t.Fatalf("perBox = %+v; want only the good chunk's record", perBox)
+	}
+}

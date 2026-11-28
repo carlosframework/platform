@@ -381,6 +381,20 @@ func startStoreObjectPasses(startClaimWorker func(name string)) {
 	startClaimWorker("StartMediaPass")
 }
 
+// scanCallbackSigner is the scan webhook's signer from
+// CARLOS_SCAN_WEBHOOK_KEY (and _PREVIOUS while a key rolls), nil when no key
+// is set. A previous key with no current one is a misconfiguration.
+func scanCallbackSigner(getenv func(string) string) (*console.CallbackSigner, error) {
+	key, previous := getenv("CARLOS_SCAN_WEBHOOK_KEY"), getenv("CARLOS_SCAN_WEBHOOK_KEY_PREVIOUS")
+	if key == "" && previous != "" {
+		return nil, errors.New("console: CARLOS_SCAN_WEBHOOK_KEY_PREVIOUS is set without CARLOS_SCAN_WEBHOOK_KEY")
+	}
+	if key == "" {
+		return nil, nil
+	}
+	return console.NewCallbackSigner(key, previous)
+}
+
 func serve() {
 	// The serve lock (servelock_*.go), held for the life of the process:
 	// the offline hosts-used verbs need the console stopped, and refuse
@@ -483,15 +497,9 @@ func serve() {
 			log.Fatalf("console: recording price book %s: %v", billingCfg.Book.Version, err)
 		}
 	}
-	var callbackSigner *console.CallbackSigner
-	if os.Getenv("CARLOS_SCAN_WEBHOOK_KEY") == "" && os.Getenv("CARLOS_SCAN_WEBHOOK_KEY_PREVIOUS") != "" {
-		log.Fatal("console: CARLOS_SCAN_WEBHOOK_KEY_PREVIOUS is set without CARLOS_SCAN_WEBHOOK_KEY")
-	}
-	if os.Getenv("CARLOS_SCAN_WEBHOOK_KEY") != "" {
-		callbackSigner, err = console.NewCallbackSigner(os.Getenv("CARLOS_SCAN_WEBHOOK_KEY"), os.Getenv("CARLOS_SCAN_WEBHOOK_KEY_PREVIOUS"))
-		if err != nil {
-			log.Fatal(err)
-		}
+	callbackSigner, err := scanCallbackSigner(os.Getenv)
+	if err != nil {
+		log.Fatal(err)
 	}
 	mailDep := mailDeployment()
 	mailBoundary, err := mailUserBoundary(mailDep.Region, os.Getenv("CARLOS_MAIL_USER_BOUNDARY"))
@@ -572,6 +580,7 @@ func serve() {
 		DemoAbuseAddress:         demoAbuseAddress,
 		Origin:                   origin,
 		Keymail:                  envOr("CONSOLE_KEYMAIL", "https://keymail.dev"),
+		SESEventsToken:           strings.TrimSpace(os.Getenv("CARLOS_SES_EVENTS_TOKEN")),
 		Registry:                 envOr("CARLOS_REGISTRY", "/data/registry.db"),
 		Releases:                 rel,
 		AnalyticsRetentionDays:   os.Getenv("CARLOS_ANALYTICS_RETENTION_DAYS"),

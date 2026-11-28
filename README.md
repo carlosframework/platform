@@ -609,6 +609,25 @@ Roll it in this order:
 6. apply IAM step 2. condition the role's `iam:CreateUser` and `iam:PutUserPolicy` on `iam:PermissionsBoundary` equal to the boundary ARN. do this only after every console runs this release, because an older console creates users without the boundary and step 2 refuses them.
 7. wait a few minutes for IAM to propagate, then run the check in step 5 again with your own operator credentials, not the console role. `iam:CreateAccessKey` cannot be conditioned on the boundary, so anyone holding the console role could have made an unbounded user between step 5 and step 2. delete any user without the boundary, or set the boundary on it. the gap is closed only when this second check is clean.
 
+### SES events on a secret path (2026-11-16)
+
+SES reports sends, bounces and complaints to the console through an SNS subscription to `POST /api/ses/events`. Anyone can post to that path, and a post naming a signing certificate the console has not seen makes it fetch one. Enough of those can use up the fetches a real notification needs after a restart or a certificate change. This release lets the path carry a secret, so only the SNS subscription can reach the code that reads the body or fetches anything.
+
+- `CARLOS_SES_EVENTS_TOKEN` is optional. Unset, nothing changes: SNS keeps posting to `/api/ses/events`.
+- Set, the console takes notifications only at `/api/ses/events/<token>`. The old path, and any other token, get the same 404 as a path that does not exist, before the console reads the body.
+- The token is a secret. Keep it where the console's other secrets live, never in a repo, a ticket or a log. The console never logs it.
+- A notification whose signing certificate the console cannot fetch right now gets a 503, which SNS retries. Before this release it got a 403, and SNS gives up on a 403.
+
+Switch over in a window, one console at a time:
+
+1. Roll the console to this release. Nothing changes yet.
+2. Make a token: `openssl rand -hex 32`.
+3. Set `CARLOS_SES_EVENTS_TOKEN` to it in the console's environment and restart the console. From now on it answers only the new path, so do steps 4 and 5 straight away. A notification sent in between gets a 404, and SNS does not retry a 404.
+4. Subscribe the SES events topic (`CARLOS_MAIL_SNS_TOPIC_ARN`) to `https://<console origin>/api/ses/events/<token>` over HTTPS. The console confirms the subscription itself. Check that `aws sns list-subscriptions-by-topic --topic-arn <arn>` shows the new endpoint with a subscription ARN, not `PendingConfirmation`.
+5. Delete the old subscription to `/api/ses/events` with `aws sns unsubscribe --subscription-arn <old arn>`.
+
+The subscription is not in this repo's `infra/`. Make the change wherever the deployment's SES events topic and its subscription are managed. If that is Terraform, change the endpoint there instead of by hand, or the next apply puts the old one back.
+
 ### App policies: egress allows and sizes (2026-10-25)
 
 This release adds the app policy (#328, #329). A system operator can let an app's instances reach named private addresses with `carlos apps set --egress-allow`, and choose the size they run at with `carlos apps set --size` and `carlos instances set --size`. `carlos apps show` reads it back. Each app's policy is one signed object in the deployment bucket, under `control/app-policy/`.

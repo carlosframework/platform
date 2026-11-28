@@ -70,32 +70,41 @@ func errshipGather(sink *apperr.Sink, pending map[applog.AppKey][]apperr.Record)
 	}
 }
 
-// errshipFlush writes one create-only chunk per pending app and forgets
-// what landed; a failed app keeps its records for the next round.
+// errshipFlush writes each pending app's records as create-only chunks, cut
+// as logshipFlush cuts them, and forgets what landed; a failed app keeps
+// the records from its first unwritten chunk on for the next round.
 func errshipFlush(ctx context.Context, s release.Store, pending map[applog.AppKey][]apperr.Record, ledger *pruneLedger) {
 	for k, recs := range pending {
 		if len(recs) == 0 || strings.HasPrefix(k.App, demo.AppPrefix) {
 			delete(pending, k)
 			continue
 		}
-		body, err := apperr.EncodeChunk(recs)
+		runs, bodies, err := apperr.EncodeChunks(recs)
 		if err != nil {
 			log.Printf("agent: errship encode %s/%s: %v (dropping %d records)", k.Acct, k.App, err, len(recs))
 			delete(pending, k)
 			continue
 		}
-		key, err := apperr.ChunkKey(k.Acct, k.App, recs[0].Box, apperr.HourOf(recs[0].TS), recs[0].Seq, len(body))
-		if err != nil {
-			unshippable(applog.FamilyErrors, k, err)
+		done := 0
+		for i, run := range runs {
+			key, err := apperr.ChunkKey(k.Acct, k.App, run[0].Box, apperr.HourOf(run[0].TS), run[0].Seq, len(bodies[i]))
+			if err != nil {
+				unshippable(applog.FamilyErrors, k, err)
+				done = len(recs)
+				break
+			}
+			if err := shipChunk(ctx, s, "errship", key, bodies[i]); err != nil {
+				log.Printf("agent: errship flush %s/%s: %v (%d records held)", k.Acct, k.App, err, len(recs)-done)
+				break
+			}
+			ledger.wrote(k, key, len(bodies[i]))
+			done += len(run)
+		}
+		if done == len(recs) {
 			delete(pending, k)
-			continue
+		} else {
+			pending[k] = recs[done:]
 		}
-		if _, err := s.Put(ctx, key, body, ""); err != nil {
-			log.Printf("agent: errship flush %s/%s: %v (%d records held)", k.Acct, k.App, err, len(recs))
-			continue
-		}
-		ledger.wrote(k, key, len(body))
-		delete(pending, k)
 	}
 }
 

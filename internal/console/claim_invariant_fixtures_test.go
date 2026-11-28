@@ -1551,6 +1551,30 @@ var claimFixtures = map[string]claimFixture{
 		},
 	}},
 
+	"route POST /api/ses/events/{token}": {door: &claimDoor{
+		apps: claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) {
+			cx.srv.cfg.SESEventsToken = "claim-fixture-ses-token"     // the secret door (H5-M12 review 2)
+			cx.srv.snsVerify = func(snsEnvelope) error { return nil } // the signature check's own seam
+			cx.emailProvisioned(t)
+		},
+		// The same Send through the token door, which runs the same ingest.
+		// A Send named by the app's own IAM user: the named path writes the
+		// app's log rows (mail_events), its per-sender count
+		// (mail_sender_counts) and its caller-class count
+		// (mail_caller_sends, platform mail submission Task 2), all under
+		// bab/titogo's permit.
+		do: func(t *testing.T, cx *claimCase) int {
+			resp := sesPostPath(t, cx.consoleFixture, "/api/ses/events/claim-fixture-ses-token", `{"Type":"Notification","TopicArn":"arn:aws:sns:eu-west-1:1:carlos-mail",`+
+				`"Message":"{\"eventType\":\"Send\",\"mail\":{\"source\":\"hello@`+claimMailDomain+`\",`+
+				`\"messageId\":\"claim-fixture-message\",\"destination\":[\"claim@example.com\"],`+
+				`\"tags\":{\"ses:caller-identity\":[\"carlos-mail-bab-titogo\"]}}}",`+
+				`"SigningCertURL":"https://sns.eu-west-1.amazonaws.com/x.pem","Signature":"x"}`)
+			resp.Body.Close()
+			return resp.StatusCode
+		},
+	}},
+
 	// The billing webhook re-reads a subscription and writes the account's
 	// plan row and billing state (plans 6a).
 	"route POST /billing/webhook": claimNonApp("re-reads a billing subscription and writes the account's plan row, billing state and billing problems; names no app"),

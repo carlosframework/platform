@@ -380,6 +380,8 @@ func lifetimesExempt(path string) bool {
 	switch {
 	case path == "/healthz", path == "/api/ses/events", path == lifetimesCutoverPath:
 		return true
+	case strings.HasPrefix(path, "/api/ses/events/"):
+		return true
 	case strings.HasPrefix(path, "/auth/"), strings.HasPrefix(path, "/static/"):
 		return true
 	case path == demoBuildStreamPath, strings.HasPrefix(path, interactive.AttachPathPrefix), strings.HasPrefix(path, interactive.RunAttachPathPrefix):

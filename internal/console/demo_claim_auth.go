@@ -217,11 +217,8 @@ func (s *Server) handleDemoClaimStart(w http.ResponseWriter, r *http.Request) {
 			return nil
 		}
 		c := EmailChallenge{Purpose: ChallengeDemoClaim, FlowHash: flow.Hash, Address: flow.Address, ExpiresAt: flow.ExpiresAt}
-		if !s.limits.signinSend(address, ip) {
-			return s.store.HoldEmailChallenge(c, now)
-		}
-		link, code, err = s.store.CreateEmailChallenge(c, now)
-		sent = err == nil
+		// The send limits' clock decides the repeat rule, as for sign-in.
+		link, code, sent, err = s.store.CreateEmailChallenge(r.Context(), c, s.limits.clock(), func() bool { return s.limits.signinSend(address, ip) })
 		return err
 	})
 	if err != nil {
@@ -264,7 +261,7 @@ func (s *Server) handleDemoClaimVerify(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.DemoAPIOrigin == "" {
 		ip = s.clientIP(r)
 	}
-	done, ok := s.limits.reserveGuess(c.Address, ip)
+	done, ok := s.limits.reserveCodeGuess(c, ip)
 	if !ok {
 		jsonError(w, 401, demoClaimBadProof)
 		return

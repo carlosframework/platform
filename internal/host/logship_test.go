@@ -1,6 +1,7 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"strings"
 	"testing"
@@ -165,5 +166,181 @@ func mustKey(t testing.TB) func(string, error) string {
 			t.Fatal(err)
 		}
 		return k
+	}
+}
+
+// worstCaseRecords is logshipMaxPending records of 8 KiB app lines made of
+// NULs, each byte six on the wire (\u0000): about 192 MiB of JSONL.
+func worstCaseRecords() []applog.Record {
+	ts := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
+	msg := strings.Repeat("\x00", 8<<10)
+	recs := make([]applog.Record, logshipMaxPending)
+	for i := range recs {
+		recs[i] = applog.Record{TS: ts, Box: "box1", Seq: uint64(1 + i), Stream: applog.StreamApp, Host: "h", Msg: msg}
+	}
+	return recs
+}
+
+// H5-M7 review 1: whatever the writer legitimately holds, every chunk it
+// writes is one the console's bounded decoder reads in full. A full pending
+// buffer of worst-case escaping goes out as several chunks, and the reader
+// gets every record back with nothing trimmed.
+func TestLogshipWorstCaseEscapingReadsBackWhole(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	app := applog.AppKey{Acct: "bde", App: "ledgerpay"}
+	recs := worstCaseRecords()
+	pending := map[applog.AppKey][]applog.Record{app: recs}
+	logshipFlush(context.Background(), s, pending, nil)
+	if len(pending) != 0 {
+		t.Fatalf("%d records still pending after a flush to a working bucket", len(pending[app]))
+	}
+	keys, err := s.List(context.Background(), mustKey(t)(applog.Prefix(app.Acct, app.App)))
+	if err != nil || len(keys) < 2 {
+		t.Fatalf("chunks %v (%v); want the batch cut into several", keys, err)
+	}
+	perBox, trimmed, err := applog.ReadChunks[applog.Record](context.Background(), s, mustKey(t)(applog.Prefix(app.Acct, app.App)),
+		time.Time{}, time.Time{}, func(applog.Record) bool { return true }, 2*logshipMaxPending)
+	if err != nil || trimmed {
+		t.Fatalf("read back: %v trimmed=%v; want every chunk readable", err, trimmed)
+	}
+	if len(perBox) != 1 || len(perBox[0]) != len(recs) {
+		t.Fatalf("read back %d boxes, %d records; want 1 box, %d", len(perBox), len(perBox[0]), len(recs))
+	}
+	for i, r := range perBox[0] {
+		if r.Seq != recs[i].Seq || r.Msg != recs[i].Msg {
+			t.Fatalf("record %d came back as seq %d with a %d-byte message", i, r.Seq, len(r.Msg))
+		}
+	}
+}
+
+// putOnce lets the first n Puts through and refuses the rest.
+type putOnce struct {
+	release.Store
+	n int
+}
+
+func (p *putOnce) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	if p.n == 0 {
+		return "", context.DeadlineExceeded
+	}
+	p.n--
+	return p.Store.Put(ctx, key, body, ifMatch)
+}
+
+// A flush that fails part-way keeps exactly the records from the first
+// unwritten chunk on; the next flush writes them under their own first seq.
+func TestLogshipFlushHoldsFromTheFirstUnwrittenChunk(t *testing.T) {
+	dir := release.NewDirStore(t.TempDir())
+	app := applog.AppKey{Acct: "bde", App: "ledgerpay"}
+	recs := worstCaseRecords()
+	runs, _, err := applog.EncodeChunks(recs)
+	if err != nil || len(runs) < 2 {
+		t.Fatalf("EncodeChunks: %d runs, %v", len(runs), err)
+	}
+	pending := map[applog.AppKey][]applog.Record{app: recs}
+	logshipFlush(context.Background(), &putOnce{Store: dir, n: 1}, pending, nil)
+	held := pending[app]
+	if len(held) != len(recs)-len(runs[0]) || held[0].Seq != runs[1][0].Seq {
+		t.Fatalf("held %d records from seq %d; want %d from seq %d", len(held), held[0].Seq, len(recs)-len(runs[0]), runs[1][0].Seq)
+	}
+	logshipFlush(context.Background(), dir, pending, nil)
+	if len(pending) != 0 {
+		t.Fatal("records still pending after the retry")
+	}
+	perBox, trimmed, err := applog.ReadChunks[applog.Record](context.Background(), dir, mustKey(t)(applog.Prefix(app.Acct, app.App)),
+		time.Time{}, time.Time{}, func(applog.Record) bool { return true }, 2*logshipMaxPending)
+	if err != nil || trimmed || len(perBox) != 1 || len(perBox[0]) != len(recs) {
+		t.Fatalf("read back after retry: %v trimmed=%v", err, trimmed)
+	}
+}
+
+// lostAckStore commits each of the first lost Puts and then reports a
+// timeout, as a store whose acknowledgement was lost does.
+type lostAckStore struct {
+	release.Store
+	lost int
+}
+
+func (l *lostAckStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	etag, err := l.Store.Put(ctx, key, body, ifMatch)
+	if err == nil && l.lost > 0 {
+		l.lost--
+		return "", context.DeadlineExceeded
+	}
+	return etag, err
+}
+
+// H5-M7 review 2: storage commits chunk A but the flush sees a timeout, so
+// the whole batch stays held. The retry finds A already there, byte for
+// byte, counts it delivered and goes on to B. Nothing is lost or written
+// twice.
+func TestLogshipLostAckDoesNotStrandLaterChunks(t *testing.T) {
+	dir := release.NewDirStore(t.TempDir())
+	app := applog.AppKey{Acct: "bde", App: "ledgerpay"}
+	recs := worstCaseRecords()
+	runs, _, err := applog.EncodeChunks(recs)
+	if err != nil || len(runs) < 2 {
+		t.Fatalf("EncodeChunks: %d runs, %v", len(runs), err)
+	}
+	s := &lostAckStore{Store: dir, lost: 1}
+	pending := map[applog.AppKey][]applog.Record{app: recs}
+	logshipFlush(context.Background(), s, pending, nil)
+	if len(pending[app]) != len(recs) {
+		t.Fatalf("after the lost acknowledgement %d records held, want all %d", len(pending[app]), len(recs))
+	}
+	logshipFlush(context.Background(), s, pending, nil)
+	if len(pending) != 0 {
+		t.Fatalf("%d records still held after the retry; later chunks stranded", len(pending[app]))
+	}
+	prefix := mustKey(t)(applog.Prefix(app.Acct, app.App))
+	keys, err := dir.List(context.Background(), prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	for _, k := range keys {
+		if strings.HasSuffix(k, ".jsonl.gz") {
+			n++
+		}
+	}
+	if n != len(runs) {
+		t.Fatalf("%d chunks written, want %d", n, len(runs))
+	}
+	perBox, trimmed, err := applog.ReadChunks[applog.Record](context.Background(), dir, prefix,
+		time.Time{}, time.Time{}, func(applog.Record) bool { return true }, 2*logshipMaxPending)
+	if err != nil || trimmed || len(perBox) != 1 || len(perBox[0]) != len(recs) {
+		t.Fatalf("read back: %v trimmed=%v, %d records; want %d once each", err, trimmed, len(perBox[0]), len(recs))
+	}
+	for i, r := range perBox[0] {
+		if r.Seq != recs[i].Seq {
+			t.Fatalf("record %d has seq %d, want %d", i, r.Seq, recs[i].Seq)
+		}
+	}
+}
+
+// A conflict on a chunk whose existing body differs is still a refusal: the
+// records stay held and the other object is not overwritten.
+func TestLogshipConflictWithOtherContentHolds(t *testing.T) {
+	dir := release.NewDirStore(t.TempDir())
+	app := applog.AppKey{Acct: "bde", App: "ledgerpay"}
+	recs := worstCaseRecords()
+	runs, bodies, err := applog.EncodeChunks(recs)
+	if err != nil || len(runs) < 2 {
+		t.Fatalf("EncodeChunks: %d runs, %v", len(runs), err)
+	}
+	r := runs[0]
+	key := mustKey(t)(applog.ChunkKey(app.Acct, app.App, r[0].Box, applog.HourOf(r[0].TS), r[0].Seq, len(bodies[0])))
+	other := append([]byte(nil), bodies[0]...)
+	other[len(other)-1] ^= 0xff
+	if _, err := dir.Put(context.Background(), key, other, ""); err != nil {
+		t.Fatal(err)
+	}
+	pending := map[applog.AppKey][]applog.Record{app: recs}
+	logshipFlush(context.Background(), dir, pending, nil)
+	if len(pending[app]) != len(recs) {
+		t.Fatalf("%d records held after a conflict with other content, want all %d", len(pending[app]), len(recs))
+	}
+	if got, _, _ := dir.Get(context.Background(), key); !bytes.Equal(got, other) {
+		t.Fatal("the existing object was overwritten")
 	}
 }

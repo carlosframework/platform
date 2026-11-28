@@ -130,7 +130,7 @@ func TestDemoClaimProofBinding(t *testing.T) {
 					purpose = ChallengeStepUp
 				}
 				var err error
-				_, code, err = s.store.CreateEmailChallenge(EmailChallenge{Purpose: purpose, Address: "shop@example.com", FlowHash: hashToken(flow), SessionHash: hashToken(flow)}, time.Now())
+				_, code, _, err = s.store.CreateEmailChallenge(t.Context(), EmailChallenge{Purpose: purpose, Address: "shop@example.com", FlowHash: hashToken(flow), SessionHash: hashToken(flow)}, time.Now(), nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -338,7 +338,7 @@ func TestDemoClaimSharedLimits(t *testing.T) {
 			}
 		})
 	}
-	for _, cap := range []string{"challenge", "address", "ip"} {
+	for _, cap := range []string{"challenge", "ip"} {
 		t.Run("guess_"+cap, func(t *testing.T) {
 			s, m, token := claimTestServer(t)
 			flow, _ := claimStart(t, s, token, "shop@example.com", "")
@@ -350,17 +350,9 @@ func TestDemoClaimSharedLimits(t *testing.T) {
 						t.Fatal("bad code worked")
 					}
 				}
-			case "address":
-				for i := 0; i < 10; i++ {
-					done, ok := s.limits.reserveGuess("shop@example.com", "other-ip")
-					if !ok {
-						t.Fatal("early guess refusal")
-					}
-					done(false)
-				}
 			case "ip":
 				for i := 0; i < 30; i++ {
-					done, ok := s.limits.reserveGuess(fmt.Sprintf("shop%d@example.com", i), "192.0.2.10")
+					done, ok := s.limits.reserveCodeGuess(&EmailChallenge{Purpose: ChallengeDemoClaim, Address: fmt.Sprintf("shop%d@example.com", i)}, "192.0.2.10")
 					if !ok {
 						t.Fatal("early IP guess refusal")
 					}

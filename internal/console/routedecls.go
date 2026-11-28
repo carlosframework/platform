@@ -446,6 +446,9 @@ var routeDecls = []routeDecl{
 	// label-aware SigningCertURL host check, and a verified signature,
 	// all run before any field of the message is trusted.
 	{Pattern: "POST /api/ses/events", Handler: (*Server).handleSESEvents},
+	// The same ingest behind a secret path (Config.SESEventsToken): when
+	// one is set, it is the only door that reads anything.
+	{Pattern: "POST /api/ses/events/{token}", Handler: (*Server).handleSESEventsWithToken},
 	{Pattern: "POST /api/fleet/enrol", Handler: (*Server).handleManagedEnrol},
 	// The seed door (managedseed.go): the same public, token-bound shape as
 	// enrolment, read-only, and it never consumes the token.

@@ -23,8 +23,11 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
+	"io"
 	"log"
 	"math/big"
 	"net"
@@ -33,6 +36,8 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -154,7 +159,13 @@ func TestSigningCertURLPinsToConfiguredRegionExactly(t *testing.T) {
 // sesPost drives the ingest endpoint the way SNS would.
 func sesPost(t *testing.T, fx *consoleFixture, body string) *http.Response {
 	t.Helper()
-	req, err := http.NewRequest(http.MethodPost, fx.ts.URL+"/api/ses/events", strings.NewReader(body))
+	return sesPostPath(t, fx, "/api/ses/events", body)
+}
+
+// sesPostPath is sesPost to path (the token door, say).
+func sesPostPath(t *testing.T, fx *consoleFixture, path, body string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, fx.ts.URL+path, strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -722,7 +733,7 @@ func TestVerifiedCertKeyServesFromCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const certURL = "https://sns.eu-west-1.amazonaws.com/nothing-listens-here.pem"
+	const certURL = "https://sns.eu-west-1.amazonaws.com/SimpleNotificationService-0badc0de.pem" // nothing listens
 	fx.srv.snsCerts.put(certURL, &key.PublicKey)
 
 	pub, err := fx.srv.verifiedCertKey(context.Background(), certURL)
@@ -731,6 +742,355 @@ func TestVerifiedCertKeyServesFromCache(t *testing.T) {
 	}
 	if pub.N.Cmp(key.PublicKey.N) != 0 {
 		t.Fatal("verifiedCertKey returned a different key than the one cached")
+	}
+}
+
+// The cache holds at most snsCertCacheMax keys (H5-M12): the oldest makes
+// room, and the newest is always kept.
+func TestSNSCertCacheIsBounded(t *testing.T) {
+	var c snsCertCache
+	key, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3*snsCertCacheMax; i++ {
+		c.put(fmt.Sprintf("https://sns.eu-west-1.amazonaws.com/%d.pem", i), &key.PublicKey)
+	}
+	if len(c.keys) != snsCertCacheMax || len(c.order) != snsCertCacheMax {
+		t.Fatalf("cache holds %d keys (%d ordered), want %d", len(c.keys), len(c.order), snsCertCacheMax)
+	}
+	if _, ok := c.get(fmt.Sprintf("https://sns.eu-west-1.amazonaws.com/%d.pem", 3*snsCertCacheMax-1)); !ok {
+		t.Fatal("the newest key was evicted")
+	}
+	if _, ok := c.get("https://sns.eu-west-1.amazonaws.com/0.pem"); ok {
+		t.Fatal("the oldest key survived past the bound")
+	}
+}
+
+// Fragment, query, userinfo, host case and the default port do not change
+// the certificate a SigningCertURL names, so none may change the cache key.
+func TestCanonicalSigningCertURL(t *testing.T) {
+	const want = "https://sns.eu-west-1.amazonaws.com/SimpleNotificationService-abc.pem"
+	for _, raw := range []string{
+		want,
+		want + "#x",
+		want + "?a=b",
+		want + "?a=b#x",
+		"https://u:p@SNS.eu-west-1.amazonaws.com:443/SimpleNotificationService-abc.pem",
+	} {
+		got, err := canonicalSigningCertURL(raw)
+		if err != nil || got != want {
+			t.Errorf("canonicalSigningCertURL(%q) = %q, %v; want %q", raw, got, err, want)
+		}
+	}
+}
+
+// snsCertServer is a local TLS stand-in for the pinned regional SNS host,
+// hijacked under snsFetchClient. Each fetch is counted; status answers it
+// (200 serves a valid signing cert), and gate, when not nil, holds every
+// fetch until it closes.
+func snsCertServer(t *testing.T, status int, gate chan struct{}) *atomic.Int64 {
+	t.Helper()
+	tlsDER, tlsLeaf, tlsKey := genLeafCert(t, "sns.eu-west-1.amazonaws.com")
+	pemDER, _, _ := genLeafCert(t, snsCertDNSName)
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: pemDER})
+	var fetches atomic.Int64
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetches.Add(1)
+		if gate != nil {
+			<-gate
+		}
+		w.WriteHeader(status)
+		if status == http.StatusOK {
+			w.Write(certPEM)
+		}
+	}))
+	ts.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{tlsDER}, PrivateKey: tlsKey}}}
+	ts.StartTLS()
+	t.Cleanup(ts.Close)
+	hijackFetchClient(t, ts.Listener.Addr().String(), tlsLeaf)
+	return &fetches
+}
+
+func snsCertPath(i int) string {
+	return fmt.Sprintf("https://sns.eu-west-1.amazonaws.com/SimpleNotificationService-%032x.pem", i)
+}
+
+// H5-M12 review 1: N unsigned requests, each naming a distinct valid-shaped
+// certificate path on the pinned host, cost at most the door's per-minute
+// fetches, through the real route.
+func TestSNSCertFetchesAreCapped(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.MailDeployment.SNSTopicARN = "arn:aws:sns:eu-west-1:1:carlos-mail"
+	fx.srv.cfg.MailDeployment.Region = "eu-west-1"
+	fetches := snsCertServer(t, http.StatusOK, nil)
+	const n = 50
+	for i := 0; i < n; i++ {
+		env, _ := json.Marshal(map[string]string{
+			"Type": "Notification", "MessageId": "m", "TopicArn": fx.srv.cfg.MailDeployment.SNSTopicARN,
+			"Message": "{}", "Timestamp": "2026-10-25T00:00:00Z", "SignatureVersion": "1",
+			"Signature": "Ym9ndXM=", "SigningCertURL": snsCertPath(i),
+		})
+		resp := sesPost(t, fx, string(env))
+		resp.Body.Close()
+		// 403 for a fetched certificate the bogus signature fails; 503,
+		// which SNS retries, past the fetch limits.
+		if resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("request %d = %d, want 403 or 503", i, resp.StatusCode)
+		}
+	}
+	if got := fetches.Load(); got > snsCertFetchesPerMinute {
+		t.Fatalf("%d unsigned requests with distinct certificate paths made %d fetches; want at most %d", n, got, snsCertFetchesPerMinute)
+	}
+}
+
+// A path that is not an SNS signing certificate's, or a port, is refused
+// before any fetch.
+func TestSNSCertPathShapeRefusedUnfetched(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fetches := snsCertServer(t, http.StatusOK, nil)
+	for _, u := range []string{
+		"https://sns.eu-west-1.amazonaws.com/x.pem",
+		"https://sns.eu-west-1.amazonaws.com/",
+		"https://sns.eu-west-1.amazonaws.com/SimpleNotificationService-abc.pem/x",
+		"https://sns.eu-west-1.amazonaws.com/SimpleNotificationService-.pem",
+		"https://sns.eu-west-1.amazonaws.com/SimpleNotificationService-%61bc.pem",
+		"https://sns.eu-west-1.amazonaws.com:8443/SimpleNotificationService-abc.pem",
+	} {
+		if _, err := fx.srv.verifiedCertKey(context.Background(), u); err == nil {
+			t.Errorf("verifiedCertKey(%q) accepted", u)
+		}
+	}
+	if got := fetches.Load(); got != 0 {
+		t.Fatalf("%d fetches for refused shapes, want 0", got)
+	}
+	if _, err := fx.srv.verifiedCertKey(context.Background(), snsCertPath(1)+"#frag"); err != nil {
+		t.Fatalf("a genuine shape was refused: %v", err)
+	}
+}
+
+// A failed URL is not fetched again until its backoff runs out, and the
+// backoff doubles to a ceiling.
+func TestSNSCertFailureIsBackedOff(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fetches := snsCertServer(t, http.StatusNotFound, nil)
+	var off atomic.Int64
+	fx.srv.snsCerts.now = func() time.Time { return time.Now().Add(time.Duration(off.Load())) }
+	for i := 0; i < 5; i++ {
+		if _, err := fx.srv.verifiedCertKey(context.Background(), snsCertPath(7)); err == nil {
+			t.Fatal("a 404 certificate was accepted")
+		}
+	}
+	if got := fetches.Load(); got != 1 {
+		t.Fatalf("five tries of one failing URL made %d fetches, want 1", got)
+	}
+	off.Add(int64(snsCertBackoffBase + time.Second))
+	fx.srv.verifiedCertKey(context.Background(), snsCertPath(7))
+	if got := fetches.Load(); got != 2 {
+		t.Fatalf("after the backoff, %d fetches, want 2", got)
+	}
+	off.Add(int64(snsCertBackoffBase + time.Second)) // the second backoff is twice the first
+	fx.srv.verifiedCertKey(context.Background(), snsCertPath(7))
+	if got := fetches.Load(); got != 2 {
+		t.Fatalf("inside the doubled backoff, %d fetches, want 2", got)
+	}
+	if d := snsCertBackoff(100); d != snsCertBackoffMax {
+		t.Fatalf("backoff after 100 failures = %v, want the ceiling %v", d, snsCertBackoffMax)
+	}
+}
+
+// Identical misses in flight share one fetch, and every caller gets its key.
+func TestSNSCertMissesCoalesce(t *testing.T) {
+	fx := newConsoleFixture(t)
+	gate := make(chan struct{})
+	fetches := snsCertServer(t, http.StatusOK, gate)
+	const n = 8
+	joined := make(chan struct{}, n)
+	fx.srv.snsCerts.joined = func() { joined <- struct{}{} }
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := fx.srv.verifiedCertKey(context.Background(), snsCertPath(3))
+			errs <- err
+		}()
+	}
+	// The fetch is held at the gate until every other caller is waiting on
+	// it; a caller that fetched for itself instead never joins.
+	for i := 0; i < n-1; i++ {
+		select {
+		case <-joined:
+		case <-time.After(10 * time.Second):
+			close(gate)
+			t.Fatalf("only %d of %d callers joined the fetch in flight", i, n-1)
+		}
+	}
+	close(gate)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("a coalesced caller failed: %v", err)
+		}
+	}
+	if got := fetches.Load(); got != 1 {
+		t.Fatalf("%d identical concurrent misses made %d fetches, want 1", n, got)
+	}
+}
+
+// ---- the secret ingest door (H5-M12 review 2) -----------------------------
+
+const sesTestToken = "a-test-ses-events-token-0123456789abcdef"
+
+// signedSNS is a Notification on fx's topic, signed with key for certURL.
+func signedSNS(t *testing.T, fx *consoleFixture, key *rsa.PrivateKey, certURL string) string {
+	t.Helper()
+	env := snsEnvelope{
+		Type: "Notification", MessageID: "legit-1", TopicArn: fx.srv.cfg.MailDeployment.SNSTopicARN,
+		Message: "{}", Timestamp: "2026-11-16T00:00:00Z", SignatureVersion: "1", SigningCertURL: certURL,
+	}
+	sum := sha1.Sum([]byte(env.canonicalString()))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA1, sum[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.Signature = base64.StdEncoding.EncodeToString(sig)
+	b, _ := json.Marshal(env)
+	return string(b)
+}
+
+// sesTokenFixture is a console on topic carlos-mail in eu-west-1 with the
+// ingest token set (or not), and a hijacked SNS host serving a signing
+// certificate whose key it returns. Fetches are counted.
+func sesTokenFixture(t *testing.T, token string) (*consoleFixture, *rsa.PrivateKey, *atomic.Int64) {
+	t.Helper()
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.MailDeployment.SNSTopicARN = "arn:aws:sns:eu-west-1:1:carlos-mail"
+	fx.srv.cfg.MailDeployment.Region = "eu-west-1"
+	fx.srv.cfg.SESEventsToken = token
+	tlsDER, tlsLeaf, tlsKey := genLeafCert(t, "sns.eu-west-1.amazonaws.com")
+	pemDER, _, signKey := genLeafCert(t, snsCertDNSName)
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: pemDER})
+	var fetches atomic.Int64
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetches.Add(1)
+		w.Write(certPEM)
+	}))
+	ts.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{tlsDER}, PrivateKey: tlsKey}}}
+	ts.StartTLS()
+	t.Cleanup(ts.Close)
+	hijackFetchClient(t, ts.Listener.Addr().String(), tlsLeaf)
+	return fx, signKey, &fetches
+}
+
+// No token configured: the bare path ingests as before, and a token path is
+// the unknown route's 404.
+func TestSESEventsWithoutATokenKeepsTheBarePath(t *testing.T) {
+	fx, key, fetches := sesTokenFixture(t, "")
+	resp := sesPost(t, fx, signedSNS(t, fx, key, snsCertPath(1)))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || fetches.Load() != 1 {
+		t.Fatalf("bare path, no token = %d after %d fetches; want 200 after 1", resp.StatusCode, fetches.Load())
+	}
+	resp = sesPostPath(t, fx, "/api/ses/events/anything", signedSNS(t, fx, key, snsCertPath(1)))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("token path with no token configured = %d, want 404", resp.StatusCode)
+	}
+}
+
+// With a token: the bare path and a wrong token are 404 before anything is
+// read (a malformed body would otherwise be a 400) and fetch nothing; the
+// right token ingests.
+func TestSESEventsTokenDoorRefusesUnreadAndUnfetched(t *testing.T) {
+	fx, key, fetches := sesTokenFixture(t, sesTestToken)
+	unknown := sesPostPath(t, fx, "/no/such/route", "x")
+	want, _ := io.ReadAll(unknown.Body)
+	unknown.Body.Close()
+	for _, path := range []string{
+		"/api/ses/events",
+		"/api/ses/events/" + sesTestToken[:len(sesTestToken)-1],
+		"/api/ses/events/" + sesTestToken + "x",
+		"/api/ses/events/x",
+	} {
+		for _, body := range []string{"{not json", signedSNS(t, fx, key, snsCertPath(2))} {
+			resp := sesPostPath(t, fx, path, body)
+			got, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusNotFound || string(got) != string(want) {
+				t.Fatalf("POST %s = %d %q; want the unknown route's 404 %q", path, resp.StatusCode, got, want)
+			}
+		}
+	}
+	if n := fetches.Load(); n != 0 {
+		t.Fatalf("refused requests made %d certificate fetches, want 0", n)
+	}
+	resp := sesPostPath(t, fx, "/api/ses/events/"+sesTestToken, signedSNS(t, fx, key, snsCertPath(2)))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("the right token = %d, want 200", resp.StatusCode)
+	}
+}
+
+// A genuine delivery that needs a certificate the console has never fetched
+// gets through while anonymous requests flood the door's other paths.
+func TestSESEventsColdCacheDeliveryUnderAFlood(t *testing.T) {
+	fx, key, fetches := sesTokenFixture(t, sesTestToken)
+	stop := make(chan struct{})
+	var wg, flooding sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		flooding.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				if i == 1 {
+					flooding.Done() // one round answered: this flooder is at the door
+				}
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				body := `{"Type":"Notification","TopicArn":"arn:aws:sns:eu-west-1:1:carlos-mail","Message":"{}","Signature":"Ym9ndXM=","SigningCertURL":"` + snsCertPath(1000*g+i) + `"}`
+				for _, path := range []string{"/api/ses/events", "/api/ses/events/guess-" + fmt.Sprint(i)} {
+					req, _ := http.NewRequest(http.MethodPost, fx.ts.URL+path, strings.NewReader(body))
+					if resp, err := fx.ts.Client().Do(req); err == nil {
+						io.Copy(io.Discard, resp.Body)
+						resp.Body.Close()
+					}
+				}
+			}
+		}()
+	}
+	flooding.Wait()
+	resp := sesPostPath(t, fx, "/api/ses/events/"+sesTestToken, signedSNS(t, fx, key, snsCertPath(7)))
+	resp.Body.Close()
+	close(stop)
+	wg.Wait()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("genuine cold-cache delivery under a flood = %d, want 200", resp.StatusCode)
+	}
+	if n := fetches.Load(); n != 1 {
+		t.Fatalf("%d certificate fetches, want the genuine delivery's 1", n)
+	}
+}
+
+// A certificate the door cannot fetch right now is a 503, which SNS
+// retries, never a 403, which it does not.
+func TestSESEventsBusyIsRetryable(t *testing.T) {
+	fx, key, fetches := sesTokenFixture(t, sesTestToken)
+	fx.srv.snsCerts.mu.Lock()
+	for i := 0; i < snsCertFetchesPerMinute; i++ {
+		fx.srv.snsCerts.started = append(fx.srv.snsCerts.started, time.Now())
+	}
+	fx.srv.snsCerts.mu.Unlock()
+	resp := sesPostPath(t, fx, "/api/ses/events/"+sesTestToken, signedSNS(t, fx, key, snsCertPath(9)))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || fetches.Load() != 0 {
+		t.Fatalf("delivery past the fetch limit = %d after %d fetches; want 503 after 0", resp.StatusCode, fetches.Load())
 	}
 }
 

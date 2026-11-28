@@ -220,6 +220,31 @@ func TestSigninSendIPAndGlobal(t *testing.T) {
 	}
 }
 
+// The console-wide cap counts and refuses only unknown addresses (H4-M5): a
+// known address still gets its email when strangers have spent the hour, its
+// own limits still apply, and its sends leave the strangers' budget alone.
+func TestSigninSendKnownAddressSkipsTheGlobalCap(t *testing.T) {
+	c := newLimitClock()
+	l := newTestLimits(c)
+	for i := 0; i < signinGlobalHour; i++ {
+		if !l.signinSend(fmt.Sprintf("g%d@example.com", i), fmt.Sprintf("10.0.%d.%d", i/250, i%250)) {
+			t.Fatalf("stranger send %d refused", i+1)
+		}
+	}
+	if l.signinSendTo("stranger@example.com", "10.9.9.9", false) {
+		t.Fatal("a stranger was sent past the console-wide cap")
+	}
+	if !l.signinSendTo("member@example.com", "10.9.9.9", true) {
+		t.Fatal("a known address was refused by the console-wide cap")
+	}
+	if l.signinSendTo("member@example.com", "10.9.9.8", true) {
+		t.Fatal("a known address skipped its own 60-second gap")
+	}
+	if len(l.globalSend) != signinGlobalHour {
+		t.Fatalf("console-wide window holds %d, want %d: a known send was charged to it", len(l.globalSend), signinGlobalHour)
+	}
+}
+
 func TestSigninSendRefusalByIPDoesNotChargeGlobal(t *testing.T) {
 	c := newLimitClock()
 	l := newTestLimits(c)
@@ -282,50 +307,79 @@ func TestStepUpSendSeparate(t *testing.T) {
 	}
 }
 
+// signinCode and stepUpCode are challenges a code can be typed against.
+func signinCode(addr string) *EmailChallenge {
+	return &EmailChallenge{Purpose: ChallengeSignIn, Address: addr}
+}
+
+func stepUpCode(addr, session string) *EmailChallenge {
+	return &EmailChallenge{Purpose: ChallengeStepUp, Address: addr, SessionHash: session}
+}
+
 // wrongGuess reserves one guess and keeps it, as a wrong code does.
-func wrongGuess(t *testing.T, l *emailLimits, addr, ip string) {
+func wrongGuess(t *testing.T, l *emailLimits, c *EmailChallenge, ip string) {
 	t.Helper()
-	done, ok := l.reserveGuess(addr, ip)
+	done, ok := l.reserveCodeGuess(c, ip)
 	if !ok {
-		t.Fatalf("guess for %s from %s refused", addr, ip)
+		t.Fatalf("guess for %s from %s refused", c.Address, ip)
 	}
 	done(false)
 }
 
 // guessAllowed reports whether a guess would be allowed now, taking the
 // reservation straight back as a right code does.
-func guessAllowed(l *emailLimits, addr, ip string) bool {
-	done, ok := l.reserveGuess(addr, ip)
+func guessAllowed(l *emailLimits, c *EmailChallenge, ip string) bool {
+	done, ok := l.reserveCodeGuess(c, ip)
 	done(true)
 	return ok
 }
 
-func TestCodeGuessCaps(t *testing.T) {
+// No per-address budget (H4-M6): any number of wrong codes against an
+// address, from IPs under their own cap, leave its next code checkable, sent
+// or held, sign-in or step-up.
+func TestCodeGuessNoAddressBudget(t *testing.T) {
 	c := newLimitClock()
 	l := newTestLimits(c)
 	const addr = "bob@example.com"
+	held := &EmailChallenge{Purpose: ChallengeSignIn, Address: addr, held: true}
+	for i := 0; i < 100; i++ {
+		wrongGuess(t, l, signinCode(addr), fmt.Sprintf("9.9.%d.1", i))
+		wrongGuess(t, l, held, fmt.Sprintf("9.9.%d.2", i))
+		wrongGuess(t, l, &EmailChallenge{Purpose: ChallengeDemoClaim, Address: addr}, fmt.Sprintf("9.9.%d.3", i))
+	}
+	if !guessAllowed(l, signinCode(addr), "1.1.1.1") || !guessAllowed(l, held, "1.1.1.1") {
+		t.Fatal("wrong codes from other IPs locked the address's sign-in")
+	}
+	if !guessAllowed(l, stepUpCode(addr, "bob-session"), "1.1.1.1") {
+		t.Fatal("sign-in wrong codes locked the address's step-up")
+	}
+}
 
-	if !guessAllowed(l, addr, "1.1.1.1") {
-		t.Fatal("fresh address not allowed")
+// A step-up's budget is its session's: ten wrong codes in a day lock that
+// session's step-up from any IP, and nothing else.
+func TestCodeGuessStepUpSessionCap(t *testing.T) {
+	c := newLimitClock()
+	l := newTestLimits(c)
+	const addr = "bob@example.com"
+	for i := 0; i < wrongCodesPerSessDay-1; i++ {
+		wrongGuess(t, l, stepUpCode(addr, "s1"), fmt.Sprintf("9.9.9.%d", i))
 	}
-	for i := 0; i < 9; i++ {
-		wrongGuess(t, l, addr, fmt.Sprintf("9.9.9.%d", i))
+	if !guessAllowed(l, stepUpCode(addr, "s1"), "1.1.1.1") {
+		t.Fatal("session blocked after 9 wrong codes")
 	}
-	if !guessAllowed(l, addr, "1.1.1.1") {
-		t.Fatal("blocked after 9 wrong codes")
+	wrongGuess(t, l, stepUpCode(addr, "s1"), "9.9.9.99")
+	if guessAllowed(l, stepUpCode(addr, "s1"), "1.1.1.1") || guessAllowed(l, stepUpCode(addr, "s1"), "4.4.4.4") {
+		t.Fatal("session allowed after 10 wrong codes")
 	}
-	wrongGuess(t, l, addr, "9.9.9.99")
-	// Ten wrong codes against one address block it from any IP.
-	if guessAllowed(l, addr, "1.1.1.1") || guessAllowed(l, addr, "4.4.4.4") {
-		t.Fatal("address allowed after 10 wrong codes")
+	if !guessAllowed(l, stepUpCode(addr, "s2"), "1.1.1.1") {
+		t.Fatal("another session of the same address blocked")
 	}
-	// Another address from a fresh IP is unaffected.
-	if !guessAllowed(l, "other@example.com", "1.1.1.1") {
-		t.Fatal("other address blocked")
+	if !guessAllowed(l, signinCode(addr), "1.1.1.1") {
+		t.Fatal("a step-up lockout locked sign-in")
 	}
 	c.advance(24*time.Hour + time.Second)
-	if !guessAllowed(l, addr, "1.1.1.1") {
-		t.Fatal("address still blocked after 24h")
+	if !guessAllowed(l, stepUpCode(addr, "s1"), "1.1.1.1") {
+		t.Fatal("session still blocked after 24h")
 	}
 }
 
@@ -333,72 +387,73 @@ func TestCodeGuessIPCap(t *testing.T) {
 	c := newLimitClock()
 	l := newTestLimits(c)
 	for i := 0; i < 29; i++ {
-		wrongGuess(t, l, fmt.Sprintf("a%d@example.com", i), "5.5.5.5")
+		wrongGuess(t, l, signinCode(fmt.Sprintf("a%d@example.com", i)), "5.5.5.5")
 	}
-	if !guessAllowed(l, "fresh@example.com", "5.5.5.5") {
+	if !guessAllowed(l, signinCode("fresh@example.com"), "5.5.5.5") {
 		t.Fatal("IP blocked after 29 wrong codes")
 	}
-	wrongGuess(t, l, "a29@example.com", "5.5.5.5")
-	// 30 wrong codes from one IP block that IP for any address.
-	if guessAllowed(l, "fresh@example.com", "5.5.5.5") {
+	wrongGuess(t, l, stepUpCode("a29@example.com", "s"), "5.5.5.5")
+	// 30 wrong codes from one IP, of any kind, block that IP for any code.
+	if guessAllowed(l, signinCode("fresh@example.com"), "5.5.5.5") || guessAllowed(l, stepUpCode("x@example.com", "t"), "5.5.5.5") {
 		t.Fatal("IP allowed after 30 wrong codes")
 	}
-	if !guessAllowed(l, "fresh@example.com", "6.6.6.6") {
+	if !guessAllowed(l, signinCode("fresh@example.com"), "6.6.6.6") {
 		t.Fatal("another IP blocked")
 	}
 	c.advance(time.Hour + time.Second)
-	if !guessAllowed(l, "fresh@example.com", "5.5.5.5") {
+	if !guessAllowed(l, signinCode("fresh@example.com"), "5.5.5.5") {
 		t.Fatal("IP still blocked after an hour")
 	}
 }
 
-// A right code takes its reservation back, against both keys, once.
+// A right code takes its reservation back, against every key, once.
 func TestCodeGuessRightCodeRefunds(t *testing.T) {
 	c := newLimitClock()
 	l := newTestLimits(c)
-	const addr = "bob@example.com"
+	step := stepUpCode("bob@example.com", "s1")
 	for i := 0; i < 9; i++ {
-		wrongGuess(t, l, addr, "1.1.1.1")
+		wrongGuess(t, l, step, "1.1.1.1")
 	}
 	for i := 0; i < 5; i++ {
-		done, ok := l.reserveGuess(addr, "1.1.1.1")
+		done, ok := l.reserveCodeGuess(step, "1.1.1.1")
 		if !ok {
 			t.Fatalf("right code %d refused after 9 wrong", i+1)
 		}
 		done(true)
 		done(true) // a second report changes nothing
 	}
-	if n := l.addrWrong.count(addr, c.now().Add(-24*time.Hour)); n != 9 {
-		t.Fatalf("address holds %d guesses, want the 9 wrong", n)
+	if n := l.stepWrong.count("s1", c.now().Add(-24*time.Hour)); n != 9 {
+		t.Fatalf("session holds %d guesses, want the 9 wrong", n)
 	}
 	if n := l.ipWrong.count("1.1.1.1", c.now().Add(-time.Hour)); n != 9 {
 		t.Fatalf("IP holds %d guesses, want the 9 wrong", n)
 	}
 	// A kept reservation is the tenth wrong code.
-	done, _ := l.reserveGuess(addr, "1.1.1.1")
+	done, _ := l.reserveCodeGuess(step, "1.1.1.1")
 	done(false)
 	done(true) // too late: done acts once
-	if guessAllowed(l, addr, "1.1.1.1") {
-		t.Fatal("address allowed after 10 kept guesses")
+	if guessAllowed(l, step, "1.1.1.1") {
+		t.Fatal("session allowed after 10 kept guesses")
 	}
 }
 
-// The cap is one step: with nine wrong codes recorded, any number of guesses
-// arriving together let exactly one through.
+// The cap is one step: one short of a cap, any number of guesses arriving
+// together let exactly one through.
 func TestCodeGuessConcurrentBoundary(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		addr, ip func(i int) string
-		have     int
+		name string
+		code func(i int) *EmailChallenge
+		ip   func(i int) string
+		have int
 	}{
-		{"address", func(int) string { return "bob@example.com" }, func(i int) string { return fmt.Sprintf("10.0.0.%d", i) }, wrongCodesPerAddrDay - 1},
-		{"ip", func(i int) string { return fmt.Sprintf("u%d@example.com", i) }, func(int) string { return "5.5.5.5" }, wrongCodesPerIPHour - 1},
+		{"session", func(int) *EmailChallenge { return stepUpCode("bob@example.com", "s1") }, func(i int) string { return fmt.Sprintf("10.0.0.%d", i) }, wrongCodesPerSessDay - 1},
+		{"ip", func(i int) *EmailChallenge { return signinCode(fmt.Sprintf("u%d@example.com", i)) }, func(int) string { return "5.5.5.5" }, wrongCodesPerIPHour - 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newLimitClock()
 			l := newTestLimits(c)
 			for i := 0; i < tc.have; i++ {
-				wrongGuess(t, l, tc.addr(1000+i), tc.ip(1000+i))
+				wrongGuess(t, l, tc.code(1000+i), tc.ip(1000+i))
 			}
 			const n = 32
 			var (
@@ -411,7 +466,7 @@ func TestCodeGuessConcurrentBoundary(t *testing.T) {
 				go func() {
 					defer wg.Done()
 					<-start
-					if done, ok := l.reserveGuess(tc.addr(i), tc.ip(i)); ok {
+					if done, ok := l.reserveCodeGuess(tc.code(i), tc.ip(i)); ok {
 						allowed.Add(1)
 						done(false)
 					}

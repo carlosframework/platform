@@ -3,7 +3,9 @@ package applog
 import (
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"io"
+	"strings"
 	"testing"
 	"time"
 )
@@ -186,5 +188,68 @@ func must(t testing.TB) func(string, error) string {
 			t.Fatal(err)
 		}
 		return k
+	}
+}
+
+// A chunk is box-written, so its decoded size is not trusted (H5-M7):
+// past MaxChunkLines lines or MaxChunkBytes bytes it is refused whole,
+// and a chunk at the bounds still decodes.
+func TestDecodeJSONLRefusesPastItsBounds(t *testing.T) {
+	line := `{"msg":"x"}` + "\n"
+	atLines := mustGzip(t, bytes.Repeat([]byte(line), MaxChunkLines))
+	if recs, err := DecodeChunk(atLines); err != nil || len(recs) != MaxChunkLines {
+		t.Fatalf("chunk of exactly MaxChunkLines: %d records, %v", len(recs), err)
+	}
+	overLines := mustGzip(t, bytes.Repeat([]byte(line), MaxChunkLines+1))
+	if recs, err := DecodeChunk(overLines); !errors.Is(err, ErrChunkTooLarge) || recs != nil {
+		t.Fatalf("chunk of MaxChunkLines+1: %d records, %v; want ErrChunkTooLarge", len(recs), err)
+	}
+	// Few lines, many bytes: whitespace padding carries the size.
+	pad := bytes.Repeat([]byte(" "), 1<<20-1)
+	var big []byte
+	for len(big) <= MaxChunkBytes {
+		big = append(big, pad...)
+		big = append(big, '\n')
+	}
+	if recs, err := DecodeChunk(mustGzip(t, big)); !errors.Is(err, ErrChunkTooLarge) || recs != nil {
+		t.Fatalf("chunk over MaxChunkBytes: %d records, %v; want ErrChunkTooLarge", len(recs), err)
+	}
+}
+
+// EncodeJSONLChunks cuts on the serialised size the reader will see, escaping
+// included (H5-M7 review 1): every chunk decodes within WriteChunkBytes and
+// WriteChunkLines, and the runs are recs in order.
+func TestEncodeJSONLChunksCutsAtTheWriteBound(t *testing.T) {
+	msg := strings.Repeat("\x00", 8<<10) // 8 KiB on the tee, 48 KiB as JSON
+	var recs []Record
+	for i := 0; i < 1000; i++ {
+		recs = append(recs, Record{Seq: uint64(i), Msg: msg})
+	}
+	for i := 0; i < 2*WriteChunkLines; i++ { // tiny lines: the line cut
+		recs = append(recs, Record{Seq: uint64(1000 + i)})
+	}
+	runs, bodies, err := EncodeJSONLChunks(recs)
+	if err != nil || len(runs) != len(bodies) || len(runs) < 4 {
+		t.Fatalf("%d runs, %d bodies, %v", len(runs), len(bodies), err)
+	}
+	next := 0
+	for i, run := range runs {
+		raw := mustGunzip(t, bodies[i])
+		if len(raw) > WriteChunkBytes || len(run) > WriteChunkLines {
+			t.Fatalf("chunk %d: %d bytes, %d lines; want at most %d and %d", i, len(raw), len(run), WriteChunkBytes, WriteChunkLines)
+		}
+		got, err := DecodeChunk(bodies[i])
+		if err != nil || len(got) != len(run) {
+			t.Fatalf("chunk %d decodes to %d records, %v; want %d", i, len(got), err, len(run))
+		}
+		for _, r := range run {
+			if r.Seq != uint64(next) {
+				t.Fatalf("chunk %d holds seq %d, want %d", i, r.Seq, next)
+			}
+			next++
+		}
+	}
+	if next != len(recs) {
+		t.Fatalf("runs hold %d records, want %d", next, len(recs))
 	}
 }

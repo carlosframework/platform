@@ -509,6 +509,6 @@ Discussion #1289.
 | alert-signing-key | platform |  | `GET /alerts/signing-key` | The public key alert webhook receivers fetch. |
 | legacy-apps | platform |  | `GET /apps`<br>`GET /apps/{app}` | Old URLs kept as redirects into the account. |
 | billing-webhook | platform |  | `POST /billing/webhook` | Stripe calls it. |
-| ses-events | platform |  | `POST /api/ses/events` | Amazon SES delivery events. |
+| ses-events | platform |  | `POST /api/ses/events`<br>`POST /api/ses/events/{token}` | Amazon SES delivery events. |
 | box-doors | platform |  | `POST /api/fleet/enrol`<br>`POST /api/fleet/enrol/seed`<br>`POST /api/fleet/managed/secrets-key`<br>`GET /api/box/interactive/{id}`<br>`GET /api/box/runs/{id}`<br>`POST /api/fleet/replicas/{account}/{app}/{host}/coordinator`<br>`POST /api/fleet/replicas/{account}/{app}/{host}/release`<br>`POST /api/fleet/replicas/{account}/{app}/{host}/deploy`<br>`POST /api/fleet/seeds/{account}/{app}/{host}/placed`<br>`POST /api/fleet/seeds/{account}/{app}/{host}/failed`<br>`POST /api/fleet/seeds/{account}/{app}/{host}/rolledback` | Doors boxes and managed fleets call, not people. |
 | plumbing | platform | `__demo-snapshot`<br>`__registry-child`<br>`__rootfs-check-probe`<br>`__rootfs-check-prepare`<br>`__cgexec`<br>`__cgprobe` |  | Words the binary runs itself as, dispatched before the command switch. |

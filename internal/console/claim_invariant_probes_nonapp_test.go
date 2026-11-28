@@ -160,7 +160,7 @@ func claimEmailChallengeWorld(t *testing.T, cx *claimCase) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	link, code, err := cx.st.CreateEmailChallenge(EmailChallenge{Purpose: ChallengeSignIn, Address: claimFxOwner, FlowHash: hashToken(flow)}, time.Now())
+	link, code, _, err := cx.st.CreateEmailChallenge(t.Context(), EmailChallenge{Purpose: ChallengeSignIn, Address: claimFxOwner, FlowHash: hashToken(flow)}, time.Now(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

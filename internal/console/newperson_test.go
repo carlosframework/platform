@@ -11,7 +11,11 @@ import (
 
 func exhaustNewPersonBudget(t *testing.T, fx *consoleFixture, global bool) {
 	t.Helper()
-	c := newLimitClock()
+	// Frozen at the wall clock, as production's limits clock is: handleContinue
+	// mints challenges on this clock while the link page checks expiry on
+	// the wall clock, so a clock frozen in the past would hand the test an
+	// already-expired link.
+	c := &limitClock{t: time.Now()}
 	fx.srv.limits.mu.Lock()
 	fx.srv.limits.now = c.now
 	fx.srv.limits.mu.Unlock()

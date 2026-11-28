@@ -2,6 +2,7 @@ package applog
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -23,8 +24,10 @@ const readConcurrency = 16
 // order. Hour pruning happens at the PREFIX level — an hour outside the
 // window is never listed, which is what makes a 1h read over 7d of history
 // cheap (spec §3). collectCap bounds memory per box: past it the OLDEST
-// records go and trimmed says so. Store errors fail the read — a partial
-// answer that looks whole is the one thing this must never produce.
+// records go and trimmed says so. A chunk DecodeJSONL refuses as too large
+// (ErrChunkTooLarge) is left out, and trimmed says that too. Store errors
+// fail the read — a partial answer that looks whole is the one thing this
+// must never produce.
 //
 // Listings and GETs run readConcurrency at a time, but the answer is
 // assembled strictly in listing order, so it is exactly what a serial walk
@@ -87,8 +90,9 @@ func ReadChunks[T any](ctx context.Context, s release.Store, prefix string, sinc
 	// fetch whose result is never read (the read failed first) still ends;
 	// the feeder stops at cancel.
 	type fetched struct {
-		recs []T
-		err  error
+		recs    []T
+		refused bool // DecodeJSONL refused the chunk as too large
+		err     error
 	}
 	slots := make([]chan fetched, len(chunks))
 	for i := range slots {
@@ -109,6 +113,12 @@ func ReadChunks[T any](ctx context.Context, s release.Store, prefix string, sinc
 					return
 				}
 				all, err := DecodeJSONL[T](body)
+				if errors.Is(err, ErrChunkTooLarge) {
+					// Not a chunk any shipper writes: leave it out and
+					// say the answer is not the whole window.
+					slots[i] <- fetched{refused: true}
+					return
+				}
 				if err != nil {
 					slots[i] <- fetched{err: err}
 					return
@@ -135,6 +145,9 @@ func ReadChunks[T any](ctx context.Context, s release.Store, prefix string, sinc
 		<-tokens
 		if f.err != nil {
 			return nil, false, f.err
+		}
+		if f.refused {
+			trimmed = true
 		}
 		recs := append(perBox[c.box], f.recs...)
 		if over := len(recs) - collectCap; over > 0 {

@@ -435,16 +435,17 @@ func (s *Server) handleEmailLink(w http.ResponseWriter, r *http.Request) {
 // handleEmailCode is POST /auth/email/code (spec 5.2): the typed code is
 // checked only against the newest live sign-in challenge of this browser's
 // flow. A challenge that was sent and one a refused request recorded unsent
-// answer alike, so the code box says nothing about throttling. Wrong codes
-// count against the challenge's address and the client IP across every
-// challenge (spec 5); past either cap the code is refused unchecked and
-// nothing is burned, so the emailed link still works.
+// answer alike, so the code box says nothing about throttling or about the
+// address. Five wrong codes burn the challenge; wrong codes also count
+// against the client IP across every challenge, and past that cap the code
+// is refused unchecked and nothing is burned, so the emailed link still
+// works. Nothing counts per address: see reserveCodeGuess for the bound.
 func (s *Server) handleEmailCode(w http.ResponseWriter, r *http.Request) {
 	if !s.sameOrigin(r) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
-	now := time.Now()
+	now := s.limits.clock() // handleContinue's clock
 	flow := s.requestFlow(r)
 	// The page shows the address and next the form carried, never the stored
 	// challenge's: shown only, never used as a key.
@@ -459,7 +460,7 @@ func (s *Server) handleEmailCode(w http.ResponseWriter, r *http.Request) {
 	// One guess is reserved before the check, so concurrent guesses cannot all
 	// pass on the same count; only a right code takes it back.
 	ip := s.clientIP(r)
-	done, allowed := s.limits.reserveGuess(c.Address, ip)
+	done, allowed := s.limits.reserveCodeGuess(c, ip)
 	if !allowed {
 		log.Printf("console: code for %s from %s refused: too many wrong codes", c.Address, ip)
 		s.renderCheckError(w, flow, addr, next, copyText("check.code_throttled"))
@@ -515,13 +516,13 @@ func (s *Server) emailStepUp(w http.ResponseWriter, r *http.Request, addr, raw s
 		return false
 	}
 	// It replaces this session's earlier step-up challenge, if any.
-	link, code, err := s.store.CreateEmailChallenge(EmailChallenge{
+	link, code, _, err := s.store.CreateEmailChallenge(r.Context(), EmailChallenge{
 		Purpose:     ChallengeStepUp,
 		Address:     addr,
 		SessionHash: hashToken(raw),
 		PendingHash: hashToken(pending),
 		ExpiresAt:   now.Add(stepUpFlowTTL),
-	}, now)
+	}, now, nil)
 	if err != nil {
 		log.Printf("console: step-up challenge for %s: %v", addr, err)
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not start the confirmation. Please try again.")
@@ -617,8 +618,9 @@ func (s *Server) stepUpLink(w http.ResponseWriter, r *http.Request, link string,
 
 // handleStepUpEmailCode is POST /auth/email/stepup/code: the typed code is
 // checked only against the newest live step-up challenge made for this
-// browser's session. Wrong codes count against the
-// challenge's address and the client IP, as for sign-in codes.
+// browser's session. Wrong codes count against the client IP, as for
+// sign-in codes, and against this session's own step-up budget, which no
+// other browser can spend (reserveCodeGuess).
 func (s *Server) handleStepUpEmailCode(w http.ResponseWriter, r *http.Request) {
 	addr, raw, ok := s.session(r)
 	if !ok {
@@ -636,7 +638,7 @@ func (s *Server) handleStepUpEmailCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := s.clientIP(r)
-	done, allowed := s.limits.reserveGuess(c.Address, ip)
+	done, allowed := s.limits.reserveCodeGuess(c, ip)
 	if !allowed {
 		log.Printf("console: step-up code for %s from %s refused: too many wrong codes", c.Address, ip)
 		s.renderStepUp(w, r, c.Address, copyText("check.code_throttled"))
@@ -675,4 +677,39 @@ func (s *Server) finishStepUp(w http.ResponseWriter, r *http.Request, addr, raw 
 		return
 	}
 	s.resume(w, r, pending)
+}
+
+// signinChallenge is the front door's limits and challenge write for one
+// flow, under that flow's lock, so overlapping submissions from one browser
+// take turns. Accepted (under the submission cap and every send limit), it
+// records a new sign-in challenge for the flow, replacing the flow's earlier
+// ones, and returns its link and code to send. Refused, it sends nothing and
+// leaves the flow's live challenge, if any, untouched, so the email already
+// sent keeps working. Over the submission cap it writes nothing at all: that
+// throttle is the requester's own IP and says nothing about anyone else, so
+// the code box may answer "used up" there. Refused by the send limits (which
+// the submission cap bounds to 30 an hour per IP), a flow with no live
+// challenge gets one nobody is ever told the link or code of, so a code
+// typed next answers exactly as it would against a sent one.
+func (s *Server) signinChallenge(ctx context.Context, flow, addr, next, ip string, underCap bool, now time.Time) (link, code string, sent bool, err error) {
+	mu := s.flowLock(flow)
+	mu.Lock()
+	defer mu.Unlock()
+	if !underCap {
+		return "", "", false, nil
+	}
+	c := EmailChallenge{Purpose: ChallengeSignIn, Address: addr, Next: next, FlowHash: hashToken(flow)}
+	known, err := s.store.KnownAddress(ctx, addr, now)
+	if err != nil {
+		return "", "", false, err
+	}
+	asked, allowed := false, false
+	link, code, sent, err = s.store.CreateEmailChallenge(ctx, c, now, func() bool {
+		asked, allowed = true, s.limits.signinSendTo(addr, ip, known)
+		return allowed
+	})
+	if asked && !allowed {
+		log.Printf("console: sign-in email to %s from %s refused by its limits; not sent", addr, ip)
+	}
+	return link, code, sent, err
 }

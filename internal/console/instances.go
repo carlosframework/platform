@@ -72,10 +72,20 @@ type instanceCacheEntry struct {
 // newInstanceFetcher builds the fetcher over client (nil is a plain client
 // with the fetch timeout). It reads s.perf, so NewServer calls it once that
 // is set.
+//
+// The fetcher never follows a redirect: the app chooses the answer, so a
+// followed Location would let a tenant point the console's GET at any host
+// the console can reach (its own loopback, another tenant's backend). A 3xx
+// is a non-200 like any other and folds to "not reporting". A given client
+// is copied, not changed, to set that.
 func (s *Server) newInstanceFetcher(client *http.Client, scheme string) *instanceFetcher {
 	if client == nil {
 		client = &http.Client{Timeout: instancesTimeout}
+	} else {
+		c := *client
+		client = &c
 	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	if scheme == "" {
 		scheme = "https"
 	}

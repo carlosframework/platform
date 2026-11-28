@@ -923,8 +923,10 @@ func TestEmailCodeCrossDevice(t *testing.T) {
 	}
 }
 
-// Spec r2-2: wrong codes count per address across fresh challenges. Past the
-// cap the code box refuses without checking, while a link still signs in.
+// Five wrong codes burn a challenge, and a fresh one (which costs an email to
+// the address, under its send limits) has its own five. Wrong codes count per
+// client IP across challenges, never per address (H4-M6); past the IP cap
+// the code box refuses without checking, while a link still signs in.
 func TestEmailCodeGuessCap(t *testing.T) {
 	fx := newConsoleFixture(t)
 	const addr = "bob@example.com"
@@ -934,7 +936,7 @@ func TestEmailCodeGuessCap(t *testing.T) {
 	c.Jar.SetCookies(u, []*http.Cookie{{Name: flowCookie, Value: flow, Path: "/"}})
 	// Each new challenge in the flow replaces the one before.
 	fresh := func() (link, code string) {
-		link, code, err := fx.st.CreateEmailChallenge(EmailChallenge{Purpose: ChallengeSignIn, Address: addr, FlowHash: hashToken(flow)}, time.Now())
+		link, code, _, err := fx.st.CreateEmailChallenge(t.Context(), EmailChallenge{Purpose: ChallengeSignIn, Address: addr, FlowHash: hashToken(flow)}, time.Now(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -953,13 +955,13 @@ func TestEmailCodeGuessCap(t *testing.T) {
 			}
 		}
 	}
-	_, code := fresh()
-	wrong(5, code)
-	_, code = fresh()
-	wrong(5, code)
+	for i := 0; i < wrongCodesPerIPHour/emailCodeAttempts; i++ {
+		_, code := fresh()
+		wrong(emailCodeAttempts, code)
+	}
 	link, code := fresh()
 
-	// The eleventh wrong code, and even the right one, is throttled unchecked.
+	// The IP's next wrong code, and even the right one, is throttled unchecked.
 	for _, try := range []string{wrongCode(code), code} {
 		status, _, body := postCode(t, fx, c, try)
 		if status != http.StatusOK || !strings.Contains(body, esc(copyText("check.code_throttled"))) {

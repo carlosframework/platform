@@ -14,6 +14,7 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log"
@@ -112,36 +113,67 @@ func logshipGather(sink *applog.Sink, pending map[applog.AppKey][]applog.Record)
 	}
 }
 
-// logshipFlush writes one chunk per pending app — create-only, keyed by the
-// batch's first seq, so a retried batch can never overwrite a delivered one
-// — and forgets what landed, telling ledger what it wrote. A failed app
-// keeps its records for the next round; other apps' flushes proceed
-// regardless.
+// logshipFlush writes each pending app's records as chunks — create-only,
+// each keyed by its batch's first seq, so a retried batch can never
+// overwrite a delivered one — and forgets what landed, telling ledger what
+// it wrote. The batch is cut where applog.EncodeChunks cuts (16 MiB of
+// serialised JSONL), so every chunk stays readable by the console's
+// decoder (H5-M7). A failed app keeps the records from its first unwritten
+// chunk on for the next round; other apps' flushes proceed regardless.
 func logshipFlush(ctx context.Context, s release.Store, pending map[applog.AppKey][]applog.Record, ledger *pruneLedger) {
 	for k, recs := range pending {
 		if len(recs) == 0 || strings.HasPrefix(k.App, demo.AppPrefix) {
 			delete(pending, k)
 			continue
 		}
-		body, err := applog.EncodeChunk(recs)
+		runs, bodies, err := applog.EncodeChunks(recs)
 		if err != nil { // marshal of our own records — a bug, not a retry case
 			log.Printf("agent: logship encode %s/%s: %v (dropping %d records)", k.Acct, k.App, err, len(recs))
 			delete(pending, k)
 			continue
 		}
-		key, err := applog.ChunkKey(k.Acct, k.App, recs[0].Box, applog.HourOf(recs[0].TS), recs[0].Seq, len(body))
-		if err != nil {
-			unshippable(applog.FamilyLogs, k, err)
+		done := 0
+		for i, run := range runs {
+			key, err := applog.ChunkKey(k.Acct, k.App, run[0].Box, applog.HourOf(run[0].TS), run[0].Seq, len(bodies[i]))
+			if err != nil {
+				unshippable(applog.FamilyLogs, k, err)
+				done = len(recs)
+				break
+			}
+			if err := shipChunk(ctx, s, "logship", key, bodies[i]); err != nil {
+				log.Printf("agent: logship flush %s/%s: %v (%d records held)", k.Acct, k.App, err, len(recs)-done)
+				break
+			}
+			ledger.wrote(k, key, len(bodies[i]))
+			done += len(run)
+		}
+		if done == len(recs) {
 			delete(pending, k)
-			continue
+		} else {
+			pending[k] = recs[done:]
 		}
-		if _, err := s.Put(ctx, key, body, ""); err != nil {
-			log.Printf("agent: logship flush %s/%s: %v (%d records held)", k.Acct, k.App, err, len(recs))
-			continue
-		}
-		ledger.wrote(k, key, len(body))
-		delete(pending, k)
 	}
+}
+
+// shipChunk writes body at key, create-only. A conflict is a chunk already
+// there: when the existing object is this very body, it is one an earlier
+// flush delivered and lost the acknowledgement of (encoding is
+// deterministic, and the key carries the first seq and the size), so it
+// counts as delivered and the caller moves on to the next chunk; otherwise
+// the conflict stands and the records stay held. Without this a lost
+// acknowledgement on one chunk of a split batch stranded every later chunk
+// behind it for good (H5-M7 review 2).
+func shipChunk(ctx context.Context, s release.Store, family, key string, body []byte) error {
+	_, err := s.Put(ctx, key, body, "")
+	if !errors.Is(err, release.ErrCASConflict) {
+		return err
+	}
+	got, _, gerr := s.Get(ctx, key)
+	if gerr == nil && bytes.Equal(got, body) {
+		return nil
+	}
+	log.Printf("agent: %s chunk %s already exists with other content; not overwritten", family, key)
+	return err
 }
 
 // logshipKnownApps is the union of apps with pending records and apps the

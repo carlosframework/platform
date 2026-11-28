@@ -21,7 +21,7 @@ var signinCopy = map[string]string{
 	"check.code_button":       "Sign in",
 	"check.code_wrong":        "That code doesn't match. Check the email and try again.",
 	"check.code_used_up":      "That code has expired or had too many wrong tries. Ask for a new link below.",
-	"check.code_throttled":    "Too many wrong codes for this address. Use the link in the email, or try again later.",
+	"check.code_throttled":    "Too many wrong codes. Use the link in the email, or try again later.",
 	"check.nothing":           "Nothing arriving? Check your spam folder, or ask for a new link. You can ask once a minute.",
 	"check.again_button":      "Send a new link",
 	"link.title":              "Sign in as {address}?",

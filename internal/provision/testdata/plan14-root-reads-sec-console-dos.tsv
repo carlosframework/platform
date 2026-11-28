@@ -1,0 +1,5 @@
+# Census overlay sec-console-dos, written by census-propose (#369). census-ruling-sec-console-dos, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-sec-console-dos.md.
+# 0 body, 0 sites, 3 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	internal/apperr	eeed6e99fe5b8d2be14e07d3d4a96d4a3dd9995f9b99c80c09349f1b123d3ffa
+@coverage	internal/applog	bf04191fc816519559492f0d598d9d64ec5edd96660c95342e980429bcc43300
+@coverage	internal/host	417904b727c82aab1030dae386c1f63ee6a8d6bcafe7b2d140b56438d9283bab

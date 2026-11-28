@@ -203,8 +203,8 @@ func perfSeed(t *testing.T, fx *consoleFixture, seeds *perfSeeds) {
 	}
 	seeds.invite = tok
 	// /auth/email/link?t=: a live sign-in link; its GET never spends it.
-	link, _, err := fx.st.CreateEmailChallenge(EmailChallenge{Purpose: ChallengeSignIn, Address: "paul@keymail.dev",
-		FlowHash: hashToken("perf-walk-flow")}, now)
+	link, _, _, err := fx.st.CreateEmailChallenge(t.Context(), EmailChallenge{Purpose: ChallengeSignIn, Address: "paul@keymail.dev",
+		FlowHash: hashToken("perf-walk-flow")}, now, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
