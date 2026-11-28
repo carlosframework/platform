@@ -1143,12 +1143,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		go adoptLoop(reg, svc, sd, claims.Writes)
 		provisionConfigure := managedJoinProvision(join, claims.Providers.Provision)
 		go fastConvergeLoop(reg, svc, sd, claims.Writes, serialClaims, bs, boxJudge, provisionConfigure)
-		if logSink != nil {
-			go logshipLoop(logSink, status.Label(readMachineID()))
-		}
-		if errSink != nil {
-			go errshipLoop(errSink, status.Label(readMachineID()))
-		}
+		startLogLoops(agentCtx, logSink, errSink)
 		// The build-state report (settings spec rev 11 §4.4) names the rows
 		// keepsBuildState selects, with host claims as the build-state store
 		// sees them (cfg.HostWrites.Enabled, set by configureWakeClaims).

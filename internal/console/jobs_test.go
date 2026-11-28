@@ -68,7 +68,7 @@ var jobPassFuncs = map[string][]string{
 		"orphanStepsLocked", "settleRetirement", "deleteUnderRetiredSlot", "terminateFenced", "retireRecordWithLifetimeLocked",
 		"retirementStepsLocked", "retireSlotStep"},
 	"StartIncarnationMigrationPass": {"migratePreLifetimeRecords", "migrationStepsLocked", "migrationFinishLocked", "settleMigration"},
-	"StartRelay":                    {"relayReconcile", "relayListRecords", "relayPublishAggregate"},
+	"StartRelay":                    {"relayReconcileTick", "relayReconcile", "relayReconcileFrom", "relayReconcilePass", "relayListRecords", "relayListRecordsChecked", "relayPublishAggregate", "relayPublishAggregateIf", "relayPublishAggregateChecked", "relayPublishOnceIf"},
 	"StartMailEventPush":            {"mailPushPass", "deliverAppMailEvents", "deliverAppMailEventsHeld"},
 	"StartDoorKeyResign":            {"resignDoorKeys", "resignAppPolicies"},
 	"StartEgressReport":             {"egressReportPass"},

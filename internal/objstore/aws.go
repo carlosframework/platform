@@ -20,6 +20,7 @@ import (
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 	"github.com/carlosframework/platform/internal/rootaws"
+	"github.com/carlosframework/platform/internal/s3meter"
 )
 
 // policyName is the inline policy every store user carries. One name, one
@@ -126,7 +127,7 @@ func S3ClientFor(ctx context.Context, region, endpoint string) (*awss3.Client, e
 	if err != nil {
 		return nil, fmt.Errorf("objstore: load aws config: %w", err)
 	}
-	return awss3.NewFromConfig(cfg, func(o *awss3.Options) {
+	return awss3.NewFromConfig(cfg, s3meter.Option(), func(o *awss3.Options) {
 		if endpoint != "" {
 			o.BaseEndpoint = aws.String(endpoint)
 			o.UsePathStyle = true

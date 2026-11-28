@@ -25,6 +25,7 @@ import (
 	"github.com/benbjohnson/litestream"
 	lss3 "github.com/benbjohnson/litestream/s3"
 	"github.com/carlosframework/platform/internal/rootaws"
+	"github.com/carlosframework/platform/internal/s3meter"
 )
 
 // fakeS3 is just enough of S3 for the leaser's three verbs (GET/PUT/DELETE on
@@ -445,6 +446,47 @@ func TestRootReplicaClientEnvironmentKeepsDefaultChain(t *testing.T) {
 				t.Fatal("credential_process executed")
 			}
 		})
+	}
+}
+
+// TestReplicaClientIsMetered: Litestream's replica client builds its own S3
+// clients, and both of them (the bucket-region lookup and the replica
+// client proper) count in the process's request meter.
+func TestReplicaClientIsMetered(t *testing.T) {
+	fakeCreds(t)
+	empty := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(empty, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AWS_CONFIG_FILE", empty)
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", empty)
+	t.Setenv("AWS_PROFILE", "")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		if r.URL.Query().Has("location") {
+			fmt.Fprint(w, `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">eu-west-1</LocationConstraint>`)
+			return
+		}
+		fmt.Fprint(w, `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>b</Name><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>`)
+	}))
+	defer srv.Close()
+	// No region and no CARLOS_S3_ENDPOINT, so Litestream looks the region
+	// up with its second client.
+	t.Setenv("CARLOS_S3_ENDPOINT", "")
+	t.Setenv("AWS_ENDPOINT_URL_S3", srv.URL)
+	s3meter.Take()
+
+	c, err := newReplicaClientForUID("b", "p", "", 1001, rootaws.OffcloudCredentials)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.ForcePathStyle = true
+	if _, err := c.GenerationsV3(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s := s3meter.Take()
+	if s.Ops["GetBucketLocation"] != 1 || s.Ops["ListObjectsV2"] == 0 {
+		t.Errorf("meter saw %v, want 1 GetBucketLocation and at least 1 ListObjectsV2", s.Ops)
 	}
 }
 

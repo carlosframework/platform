@@ -14,6 +14,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/grouproll"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/s3meter"
 )
 
 var _ grouproll.Objects = (*Adapter)(nil)
@@ -22,7 +23,7 @@ var _ grouproll.Objects = (*Adapter)(nil)
 // never a configured one (spec §4), checksums only where required, as
 // release.S3Store sets them.
 func newS3(cfg aws.Config) *s3.Client {
-	return s3.NewFromConfig(cfg, func(o *s3.Options) {
+	return s3.NewFromConfig(cfg, s3meter.Option(), func(o *s3.Options) {
 		o.BaseEndpoint = nil
 		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired

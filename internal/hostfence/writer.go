@@ -16,6 +16,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostfloor"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/rootaws"
+	"github.com/carlosframework/platform/internal/s3meter"
 )
 
 type fenceCredentials struct {
@@ -65,7 +66,7 @@ func OpenRootFenceStore(ctx context.Context, bucket string) (release.Store, erro
 		Credentials: aws.NewCredentialsCache(credentials.NewStaticCredentialsProvider(c.AccessKey, c.SecretKey, ""))}
 	provider := stscreds.NewAssumeRoleProvider(sts.NewFromConfig(cfg), c.Role, func(o *stscreds.AssumeRoleOptions) { o.RoleSessionName = "carlos-root-fence" })
 	cfg.Credentials = aws.NewCredentialsCache(provider)
-	return &release.S3Store{Client: s3.NewFromConfig(cfg), Bucket: c.Bucket}, nil
+	return &release.S3Store{Client: s3.NewFromConfig(cfg, s3meter.Option()), Bucket: c.Bucket}, nil
 }
 func decodeFenceCredentials(r io.Reader, bucket string) (fenceCredentials, error) {
 	var c fenceCredentials

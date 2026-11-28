@@ -116,6 +116,11 @@ type ReplicaClient struct {
 	// Server-Side Encryption - AWS KMS (SSE-KMS)
 	// Only works with AWS S3 (not S3-compatible providers)
 	SSEKMSKeyID string // KMS key ID, ARN, or alias
+
+	// CARLOS patch (#336): ClientOptions are applied last to every S3 client
+	// this replica client builds. CARLOS sets its request meter here, so
+	// Litestream's requests count with the rest of the process's.
+	ClientOptions []func(*s3.Options)
 }
 
 // NewReplicaClient returns a new instance of ReplicaClient.
@@ -452,7 +457,7 @@ func (c *ReplicaClient) Init(ctx context.Context) (err error) {
 	c.configureEndpoint(&s3Opts)
 
 	// Create S3 client
-	c.s3 = s3.NewFromConfig(cfg, s3Opts...)
+	c.s3 = s3.NewFromConfig(cfg, append(s3Opts, c.ClientOptions...)...) // CARLOS patch (#336)
 
 	// Configure uploader with custom options if specified
 	uploaderOpts := []func(*manager.Uploader){}
@@ -607,7 +612,7 @@ func (c *ReplicaClient) findBucketRegion(ctx context.Context, bucket string) (st
 	// Configure custom endpoint for region lookup
 	c.configureEndpoint(&s3Opts)
 
-	client := s3.NewFromConfig(cfg, s3Opts...)
+	client := s3.NewFromConfig(cfg, append(s3Opts, c.ClientOptions...)...) // CARLOS patch (#336)
 
 	// Get bucket location
 	out, err := client.GetBucketLocation(ctx, &s3.GetBucketLocationInput{

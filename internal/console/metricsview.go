@@ -24,6 +24,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/metrics"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // UnitRow is one per-instance reading, ready to render, plus its own 48h
@@ -236,6 +237,64 @@ type metricsCache struct {
 	alerts   []AlertRow
 	sweeping bool
 	done     chan struct{}
+
+	chunks chunkCache
+}
+
+// chunkEntry is one raw chunk as a sweep last read it: the ETag the GET
+// that read it returned (never the one a listing showed, which may be older
+// than the body read after it), and its samples, nil for an unparsable
+// chunk.
+type chunkEntry struct {
+	etag    string
+	samples []metrics.Sample
+}
+
+// chunkCache is every box's raw chunks in the sweep window as last read, by
+// box then raw key, so a sweep over a store that lists ETags GETs only the
+// chunks whose listed ETag moved (#336). A closed hour is NOT immutable
+// (metricsFlush can write buffered samples into an earlier hour's chunk), so
+// every entry is checked against the listing on every sweep. An entry is
+// replaced only by a successful GET of its key, and dropped when its key
+// leaves the window or the listing, or a GET finds it gone; a failed GET
+// leaves it as it was. Its own mutex, apart from metricsCache.mu, because
+// boxes are swept in parallel.
+type chunkCache struct {
+	mu    sync.Mutex
+	boxes map[string]map[string]chunkEntry
+}
+
+// snapshot is a copy of box's entries.
+func (c *chunkCache) snapshot(box string) map[string]chunkEntry {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make(map[string]chunkEntry, len(c.boxes[box]))
+	for k, e := range c.boxes[box] {
+		out[k] = e
+	}
+	return out
+}
+
+// set replaces box's entries.
+func (c *chunkCache) set(box string, entries map[string]chunkEntry) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.boxes == nil {
+		c.boxes = map[string]map[string]chunkEntry{}
+	}
+	c.boxes[box] = entries
+}
+
+// keepOnly drops every box not in boxes (sorted): a box whose every key has
+// left the listing.
+func (c *chunkCache) keepOnly(boxes []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for box := range c.boxes {
+		if i := sort.SearchStrings(boxes, box); i == len(boxes) || boxes[i] != box {
+			delete(c.boxes, box)
+		}
+	}
 }
 
 // LoadMetrics reads every box under metrics/boxes/, the raw chunks of the
@@ -461,9 +520,12 @@ func (s *Server) sweepAll(ctx context.Context) ([]BoxMetricsView, []AlertRow, er
 	sweepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), metricsSweepTimeout)
 	defer cancel()
 
-	boxNames, err := s.discoverBoxes(sweepCtx)
+	boxNames, etags, ok, err := s.discoverChunks(sweepCtx)
 	if err != nil {
 		return nil, nil, err
+	}
+	if ok {
+		s.metricsCache.chunks.keepOnly(boxNames)
 	}
 
 	views := make([]BoxMetricsView, len(boxNames))
@@ -489,7 +551,7 @@ func (s *Server) sweepAll(ctx context.Context) ([]BoxMetricsView, []AlertRow, er
 				return
 			}
 			defer func() { <-sem }()
-			view, err := s.sweepBox(sweepCtx, box)
+			view, err := s.sweepBox(sweepCtx, box, etags)
 			if err != nil {
 				errs[i] = err
 				once.Do(func() { close(failed) })
@@ -512,6 +574,30 @@ func (s *Server) sweepAll(ctx context.Context) ([]BoxMetricsView, []AlertRow, er
 	return views, alerts, nil
 }
 
+// discoverChunks is discovery with every listed key's ETag, from the same
+// single paged listing of metrics/boxes/ discoverBoxes makes: the sorted box
+// names and each key's ETag in the form Get returns it. ok is false when the
+// store is not a release.ETagLister; boxes then come from discoverBoxes and
+// etags is nil, and the sweep reads every hour, as before #336.
+func (s *Server) discoverChunks(ctx context.Context) (boxes []string, etags map[string]string, ok bool, err error) {
+	el, ok := s.cfg.Releases.(release.ETagLister)
+	if !ok {
+		boxes, err = s.discoverBoxes(ctx)
+		return boxes, nil, false, err
+	}
+	listed, err := el.ListETags(ctx, metricsBoxesPrefix)
+	if err != nil {
+		return nil, nil, true, fmt.Errorf("list %s: %w", metricsBoxesPrefix, err)
+	}
+	etags = make(map[string]string, len(listed))
+	keys := make([]string, len(listed))
+	for i, ke := range listed {
+		etags[ke.Key] = ke.ETag
+		keys[i] = ke.Key
+	}
+	return boxNamesOf(keys), etags, true, nil
+}
+
 // discoverBoxes lists metrics/boxes/ and returns the deduped, sorted set of
 // box names — the path segment right after "boxes/".
 func (s *Server) discoverBoxes(ctx context.Context) ([]string, error) {
@@ -519,6 +605,12 @@ func (s *Server) discoverBoxes(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("list %s: %w", metricsBoxesPrefix, err)
 	}
+	return boxNamesOf(keys), nil
+}
+
+// boxNamesOf is the deduped, sorted set of box names in a listing of
+// metrics/boxes/.
+func boxNamesOf(keys []string) []string {
 	seen := make(map[string]bool)
 	var boxes []string
 	for _, key := range keys {
@@ -535,7 +627,7 @@ func (s *Server) discoverBoxes(ctx context.Context) ([]string, error) {
 		boxes = append(boxes, box)
 	}
 	sort.Strings(boxes)
-	return boxes, nil
+	return boxes
 }
 
 // sweepBox reads box's raw chunks for the last 48 UTC hours, metricsSweepReads
@@ -545,15 +637,31 @@ func (s *Server) discoverBoxes(ctx context.Context) ([]string, error) {
 // does have. Any other read error fails the whole sweep (and so is never
 // cached), reporting the newest failing hour's error as the serial read did.
 //
+// etags is discoverChunks's listing, nil when the store lists no ETags. With
+// it, an hour the listing does not show is not asked for, and one whose
+// listed ETag equals the cached entry's (the ETag that entry's own GET
+// returned) comes from the chunk cache; only the rest are read, each cached
+// under the ETag its GET returned. The box's entries are then rewritten to
+// exactly the listed keys in the window: whatever left the window or the
+// listing is dropped, and an entry whose GET failed is left as it was.
+// Without it, every hour is read and the cache is not touched.
+//
 // Each hour lands in its own slot and the slots are concatenated in hour
 // order before sorting, because the sort below is NOT stable: samples sharing
 // a timestamp keep whatever relative order they were appended in, so appending
 // as the reads complete would let a box's current reading flap between
 // renders.
-func (s *Server) sweepBox(ctx context.Context, box string) (BoxMetricsView, error) {
+func (s *Server) sweepBox(ctx context.Context, box string, etags map[string]string) (BoxMetricsView, error) {
 	now := time.Now().UTC()
 	hourly := make([][]metrics.Sample, metricsSweepHours)
 	errs := make([]error, metricsSweepHours)
+	keys := make([]string, metricsSweepHours)
+	read := make([]*chunkEntry, metricsSweepHours) // a successful GET's entry
+	gone := make([]bool, metricsSweepHours)        // a GET found no object
+	var cached map[string]chunkEntry
+	if etags != nil {
+		cached = s.metricsCache.chunks.snapshot(box)
+	}
 	var (
 		wg     sync.WaitGroup
 		sem    = make(chan struct{}, metricsSweepReads)
@@ -561,6 +669,18 @@ func (s *Server) sweepBox(ctx context.Context, box string) (BoxMetricsView, erro
 		failed = make(chan struct{})
 	)
 	for i := range metricsSweepHours {
+		key := metrics.RawKey(box, metrics.HourOf(now.Add(-time.Duration(i)*time.Hour)))
+		keys[i] = key
+		if etags != nil {
+			listed, ok := etags[key]
+			if !ok {
+				continue // not in the bucket: nothing to read
+			}
+			if e, ok := cached[key]; ok && e.etag != "" && e.etag == listed {
+				hourly[i] = e.samples
+				continue
+			}
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -570,25 +690,41 @@ func (s *Server) sweepBox(ctx context.Context, box string) (BoxMetricsView, erro
 				return // an earlier hour already failed the sweep
 			}
 			defer func() { <-sem }()
-			hour := metrics.HourOf(now.Add(-time.Duration(i) * time.Hour))
-			key := metrics.RawKey(box, hour)
-			body, _, err := s.cfg.Releases.Get(ctx, key)
+			body, etag, err := s.cfg.Releases.Get(ctx, key)
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
+					gone[i] = true
 					return
 				}
 				errs[i] = fmt.Errorf("read %s: %w", key, err)
 				once.Do(func() { close(failed) })
 				return
 			}
+			e := chunkEntry{etag: etag}
 			var chunk metrics.RawChunk
-			if err := json.Unmarshal(body, &chunk); err != nil {
-				return // unparsable chunk: skip, don't fail the sweep
-			}
-			hourly[i] = chunk.Samples
+			if err := json.Unmarshal(body, &chunk); err == nil {
+				e.samples = chunk.Samples
+			} // else unparsable chunk: skip, don't fail the sweep
+			read[i] = &e
+			hourly[i] = e.samples
 		}()
 	}
 	wg.Wait()
+
+	if etags != nil {
+		next := make(map[string]chunkEntry)
+		for i, key := range keys {
+			if _, listed := etags[key]; !listed || gone[i] {
+				continue
+			}
+			if read[i] != nil {
+				next[key] = *read[i]
+			} else if e, ok := cached[key]; ok {
+				next[key] = e // reused, or its GET failed or never ran
+			}
+		}
+		s.metricsCache.chunks.set(box, next)
+	}
 	for _, err := range errs {
 		if err != nil {
 			return BoxMetricsView{}, err

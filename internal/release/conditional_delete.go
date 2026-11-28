@@ -61,11 +61,20 @@ func (p prefixStore) DeleteIfMatch(ctx context.Context, key, etag string) error 
 }
 
 func (d *DirStore) DeleteIfMatch(ctx context.Context, key, etag string) error {
-	err := d.deleteIfMatchRaw(ctx, key, etag)
+	err := d.deleteObjectIfMatch(ctx, key, etag)
 	if err == nil {
 		d.bump(ctx, key)
 	}
 	return err
+}
+
+// deleteObjectIfMatch is one counted conditional DeleteObject. An etag
+// refused before sending, as S3Store refuses it, is not a request.
+func (d *DirStore) deleteObjectIfMatch(ctx context.Context, key, etag string) error {
+	if exactDeleteETag(etag) {
+		d.Requests.Count(opDeleteObject, key)
+	}
+	return d.deleteIfMatchRaw(ctx, key, etag)
 }
 
 func (d *DirStore) deleteIfMatchRaw(_ context.Context, key, etag string) error {
@@ -140,7 +149,7 @@ func DeleteIfMatchIndexed(ctx context.Context, s Store, key, etag string) error 
 	return d.IndexDeletion(ctx, key)
 }
 func (d *DirStore) DeleteRevision(ctx context.Context, key, etag string) error {
-	return d.deleteIfMatchRaw(ctx, key, etag)
+	return d.deleteObjectIfMatch(ctx, key, etag)
 }
 func (s *S3Store) DeleteRevision(ctx context.Context, key, etag string) error {
 	return s.deleteIfMatchRaw(ctx, key, etag)
@@ -150,7 +159,7 @@ func (d *DirStore) IndexDeletion(ctx context.Context, key string) error {
 	if !ok {
 		return ErrConditionalDeleteUnsupported
 	}
-	return bumpChangeIndex(ctx, d.Get, d.putRaw, scope)
+	return bumpChangeIndex(ctx, d.Get, d.putObject, scope)
 }
 func (s *S3Store) IndexDeletion(ctx context.Context, key string) error {
 	scope, ok := ChangeScope(key)

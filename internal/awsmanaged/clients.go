@@ -15,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/carlosframework/platform/internal/rootaws"
+	"github.com/carlosframework/platform/internal/s3meter"
 )
 
 // ec2API is every EC2 call the compute adapter makes, and nothing else, so a
@@ -235,7 +236,7 @@ func loadS3(ctx context.Context, region string, opts ...func(*awsconfig.LoadOpti
 	if err != nil {
 		return nil, err
 	}
-	c := awss3.NewFromConfig(cfg)
+	c := awss3.NewFromConfig(cfg, s3meter.Option())
 	return s3Methods{
 		create: c.CreateBucket, location: c.GetBucketLocation, tagging: c.GetBucketTagging,
 		versioning: c.GetBucketVersioning, putVersioning: c.PutBucketVersioning,

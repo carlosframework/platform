@@ -230,8 +230,67 @@ func (s *Server) relayAcquire(ctx context.Context) error {
 		s.relayHeld.Store(false)
 		return err
 	}
-	s.relayHeld.Store(true)
+	// An uninterrupted renewal is one whose record, read before the CAS,
+	// still named this process and had not expired, while this process
+	// believed it held the lease. Anything else is an acquisition: at start,
+	// or back after another console held it and may have left operations
+	// half done where the change index never saw them. The local flag alone
+	// cannot tell: a process that paused through another console's whole
+	// tenure never saw that console's live lease, so its flag stayed true.
+	renewal := cur.Holder == s.relayHolder && now.Before(cur.ExpiresAt)
+	if wasHeld := s.relayHeld.Swap(true); !wasHeld || !renewal {
+		// Only this process's gate needs telling.
+		s.relayEpoch.Add(1)
+	}
 	return nil
+}
+
+// relayInputsScope is the change-index scope that stands for the relay
+// reconcile's inputs outside apps/. No key maps to it (release.ChangeScope
+// reports none), so only relayInputsMoved bumps it and no listing walks it.
+const relayInputsScope = "control/relay-inputs"
+
+// relayInputsBumpBudget bounds relayInputsMoved's index bump, retries
+// included, as the stores bound their own post-mutation bumps.
+const relayInputsBumpBudget = 2 * time.Second
+
+// relayInputsMoved tells the background reconcile that a console writer
+// changed one of its inputs outside apps/, where no store write moves a
+// change scope (S3 polling part 3 A4, #336): a fleet's secrets key
+// (registerFleetSecretsKey), an app's placement (placeAppTarget, and
+// claimAppWith's create onto a placement), an app's live row when a create
+// adopts existing objects (claimAppWith: a relay record skipped while the
+// app had no row converges now), or the issuer pointer (relayRotate).
+//
+// Two signals, so the next tick of whichever console holds the writer
+// lease runs a full reconcile. relayEpoch moves at once in this process.
+// relayInputsScope's generation moves in the change index, for a lease
+// holder in another process; relayObserveApps watches it beside the apps/*
+// scopes. A bump that fails is logged; that holder's backstop covers it, as
+// for every bump.
+//
+// Writers that need no call: backfillApp writes into the column the
+// placement appPlacement already reads from the app's routes, so what the
+// reconcile sees is unchanged; the claim placement coordinator runs only on
+// a host-claim console, which never arms the change index (cmd/console
+// armChangeIndex), so every tick there is a full reconcile; a demo app's
+// creation (demo_store.go) inserts a fresh identity with no objects; and a
+// create with no placement and nothing to adopt has no relay record.
+//
+// Call it AFTER the write has landed. The tick reads the epoch and the
+// index before its pass, so a pass that started before the write records
+// the old ones and the tick after it runs in full again; a call before the
+// write could let a pass record the new ones and miss the write.
+func (s *Server) relayInputsMoved(ctx context.Context) {
+	s.relayEpoch.Add(1)
+	if s.cfg.Releases == nil {
+		return
+	}
+	bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), relayInputsBumpBudget)
+	defer cancel()
+	if err := release.BumpChangeIndexScope(bctx, s.cfg.Releases, relayInputsScope); err != nil {
+		log.Printf("console: relay inputs moved: change index bump (the relay lease holder's backstop covers it): %v", err)
+	}
 }
 
 // relayWriterLoop acquires the lease now and renews it every twenty seconds
@@ -266,7 +325,9 @@ func (s *Server) relayWriterLoop(ctx context.Context) {
 }
 
 // StartRelay runs the relay's two background loops: the writer lease, and the
-// converging reconcile every five minutes and once at start. Started from
+// converging reconcile every five minutes and once at start (with the change
+// index armed, a five-minute tick with nothing moved under apps/ reads only
+// the index: relayReconcileTick). Started from
 // cmd/console beside the other passes — never from NewServer, which stays
 // goroutine-free so constructing a Server in a test starts nothing. It
 // returns only once both loops have, so the console's stop, which waits for
@@ -295,7 +356,7 @@ func (s *Server) StartRelay(ctx context.Context) {
 	defer t.Stop()
 	for {
 		if s.relayHold() {
-			if err := s.jobs.Run(ctx, "StartRelay", s.relayReconcile); err != nil {
+			if err := s.jobs.Run(ctx, "StartRelay", s.relayReconcileTick); err != nil {
 				log.Printf("console: relay reconcile: %v", err)
 			}
 		}
@@ -734,11 +795,19 @@ type relayAppRecord struct {
 // alternative is one corrupt object stopping the aggregate from being
 // published for every other app in the deployment.
 func (s *Server) relayListRecords(ctx context.Context) ([]relayAppRecord, error) {
+	recs, _, err := s.relayListRecordsChecked(ctx)
+	return recs, err
+}
+
+// relayListRecordsChecked is relayListRecords that also returns why each
+// record it could not read and skipped failed (none when it read them all),
+// so the reconcile can tell a clean pass from one that left an app
+// unexamined.
+func (s *Server) relayListRecordsChecked(ctx context.Context) (out []relayAppRecord, unreadable []error, err error) {
 	accts, err := s.cfg.Releases.ListDirs(ctx, "apps/")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var out []relayAppRecord
 	for _, acctPrefix := range accts {
 		acct := strings.Trim(strings.TrimPrefix(acctPrefix, "apps/"), "/")
 		if !release.ValidAccount(acct) {
@@ -746,7 +815,7 @@ func (s *Server) relayListRecords(ctx context.Context) ([]relayAppRecord, error)
 		}
 		apps, err := s.cfg.Releases.ListDirs(ctx, acctPrefix)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for _, appPrefix := range apps {
 			app := strings.Trim(strings.TrimPrefix(appPrefix, acctPrefix), "/")
@@ -756,7 +825,9 @@ func (s *Server) relayListRecords(ctx context.Context) ([]relayAppRecord, error)
 			rec, etag, err := relay.GetRecord(ctx, s.cfg.Releases, acct, app)
 			if err != nil {
 				log.Printf("console: relay record %s/%s: %v", acct, app, err)
-				jobFailed(ctx, fmt.Errorf("relay record %s/%s: %w", acct, app, err))
+				failed := fmt.Errorf("relay record %s/%s: %w", acct, app, err)
+				jobFailed(ctx, failed)
+				unreadable = append(unreadable, failed)
 				continue
 			}
 			if rec == nil {
@@ -771,7 +842,7 @@ func (s *Server) relayListRecords(ctx context.Context) ([]relayAppRecord, error)
 		}
 		return out[i].App < out[j].App
 	})
-	return out, nil
+	return out, unreadable, nil
 }
 
 // relayPublishOnce is ONE attempt at spec §5's publish sequence, from an etag
@@ -784,12 +855,27 @@ func (s *Server) relayListRecords(ctx context.Context) ([]relayAppRecord, error)
 // would let a disable that landed mid-listing be overwritten by an aggregate
 // built before it; read before, that same disable makes this write fail.
 func (s *Server) relayPublishOnce(ctx context.Context, etag string) error {
+	_, _, err := s.relayPublishOnceIf(ctx, etag, nil, true)
+	return err
+}
+
+// relayPublishOnceIf is relayPublishOnce that may decline to write (#336).
+// cur is the authority body the caller read WITH etag (nil when absent).
+// Unless force, an aggregate whose apps equal cur's, WrittenAt aside
+// (relayAuthorityUnchanged), is not written and wrote is false. The sequence
+// is unchanged: the caller's etag first, then every record read live, then
+// the decision, then the CAS.
+//
+// unreadable is why each record the listing could not read failed: those
+// apps are missing from the aggregate built here (relayListRecords' rule),
+// so a background pass must not count itself settled.
+func (s *Server) relayPublishOnceIf(ctx context.Context, etag string, cur []byte, force bool) (wrote bool, unreadable []error, err error) {
 	if err := s.requireRelayLease(); err != nil {
-		return err
+		return false, nil, err
 	}
-	recs, err := s.relayListRecords(ctx)
+	recs, unreadable, err := s.relayListRecordsChecked(ctx)
 	if err != nil {
-		return err
+		return false, nil, err
 	}
 	a := relay.Authority{WrittenAt: s.relayTime().UTC()}
 	for _, r := range recs {
@@ -819,54 +905,131 @@ func (s *Server) relayPublishOnce(ctx context.Context, etag string) error {
 			})
 		}
 	}
+	if !force && relayAuthorityUnchanged(cur, a.Apps) {
+		return false, unreadable, nil
+	}
 	body, err := json.MarshalIndent(a, "", "  ")
 	if err != nil {
-		return err
+		return false, nil, err
 	}
 	if s.relayGated() {
-		return s.relayPublishGated(ctx, etag, append(body, '\n'))
+		if err := s.relayPublishGated(ctx, etag, append(body, '\n')); err != nil {
+			return false, nil, err
+		}
+		return true, unreadable, nil
 	}
 	if err := s.requireRelayLease(); err != nil {
-		return err
+		return false, nil, err
 	}
-	_, err = s.cfg.Releases.Put(ctx, relay.AuthorityKey, append(body, '\n'), etag)
+	if _, err := s.cfg.Releases.Put(ctx, relay.AuthorityKey, append(body, '\n'), etag); err != nil {
+		return false, nil, err
+	}
+	return true, unreadable, nil
+}
+
+// relayAuthorityUnchanged reports whether the published authority body cur
+// names exactly apps: the same entries, each the same account, app,
+// environment, incarnation and regions, compared after sorting both sides by
+// account, app and environment. WrittenAt is ignored: no reader treats it as
+// freshness (apirelay.go compares a heartbeat's copy of it with the
+// published one, which an unwritten aggregate leaves equal; a relay's
+// freshness is its heartbeat's ReadAt). Regions compare in order, as the
+// record holds them. An absent or unparseable body is never unchanged, so
+// it is rewritten.
+func relayAuthorityUnchanged(cur []byte, apps []relay.AuthorityApp) bool {
+	if cur == nil {
+		return false
+	}
+	var prev relay.Authority
+	if err := json.Unmarshal(cur, &prev); err != nil {
+		return false
+	}
+	sorted := func(in []relay.AuthorityApp) []relay.AuthorityApp {
+		out := slices.Clone(in)
+		slices.SortFunc(out, func(x, y relay.AuthorityApp) int {
+			if c := strings.Compare(x.Account, y.Account); c != 0 {
+				return c
+			}
+			if c := strings.Compare(x.App, y.App); c != 0 {
+				return c
+			}
+			return strings.Compare(x.Environment, y.Environment)
+		})
+		return out
+	}
+	return slices.EqualFunc(sorted(prev.Apps), sorted(apps), func(x, y relay.AuthorityApp) bool {
+		return x.Account == y.Account && x.App == y.App && x.Environment == y.Environment &&
+			x.Incarnation == y.Incarnation && slices.Equal(x.Regions, y.Regions)
+	})
+}
+
+// relayPublishAggregate is relayPublishAggregateIf(ctx, true): the forced
+// publish every inline operation makes (enable, disable, reissue, the
+// environment hook in relayenv.go, the purge in ownership.go). Only the
+// background reconcile may decline to write.
+func (s *Server) relayPublishAggregate(ctx context.Context) error {
+	_, err := s.relayPublishAggregateIf(ctx, true)
 	return err
 }
 
-// relayPublishAggregate publishes control/relay.json: read the etag FIRST,
+// relayPublishAggregateIf is relayPublishAggregateChecked for a caller that
+// keeps relayListRecords' rule: an unreadable record is logged, recorded on
+// the job run and left out of the aggregate.
+func (s *Server) relayPublishAggregateIf(ctx context.Context, force bool) (wrote bool, err error) {
+	wrote, _, err = s.relayPublishAggregateChecked(ctx, force)
+	return wrote, err
+}
+
+// relayPublishAggregateChecked publishes control/relay.json: read the etag FIRST,
 // then the whole sequence, restarting it on conflict, four attempts. Then a
 // serial bump so relays notice in seconds.
+//
+// force is true for every inline publication and for a background reconcile
+// that completes an authority mutation: those always write, even an
+// unchanged aggregate, because the write moves the etag before the
+// operation is marked done, and that is what fails any publisher still
+// holding the older etag (codex R2-1, R3-1). Only a background reconcile
+// that completes nothing passes false, and then an aggregate whose apps are
+// unchanged (relayAuthorityUnchanged) is neither written nor bumped, so the
+// serial every box polls moves only for real changes (#336). wrote reports
+// whether this call wrote; unreadable is why each record the attempt that
+// decided could not read failed, its app left out of what was (or was not)
+// written. The background reconcile counts them as failures, so a pass
+// whose publication missed an app is retried rather than acknowledged.
 //
 // The bump is a LATENCY HINT, not the lease (spec §5): a relay that never
 // sees it still re-reads on its own timer, so a failed bump is a log line and
 // a successful publish, never a failed operation.
-func (s *Server) relayPublishAggregate(ctx context.Context) error {
+func (s *Server) relayPublishAggregateChecked(ctx context.Context, force bool) (wrote bool, unreadable []error, err error) {
 	if err := s.requireRelayLease(); err != nil {
-		return err
+		return false, nil, err
 	}
 	var lastErr error
 	for attempt := 0; attempt < 4; attempt++ {
-		_, etag, err := s.cfg.Releases.Get(ctx, relay.AuthorityKey)
+		cur, etag, err := s.cfg.Releases.Get(ctx, relay.AuthorityKey)
 		switch {
 		case errors.Is(err, os.ErrNotExist):
-			etag = ""
+			cur, etag = nil, ""
 		case err != nil:
-			return err
+			return false, nil, err
 		}
-		err = s.relayPublishOnce(ctx, etag)
+		wrote, unreadable, err := s.relayPublishOnceIf(ctx, etag, cur, force)
 		if err == nil {
+			if !wrote {
+				return false, unreadable, nil
+			}
 			if err := release.BumpSerial(ctx, s.cfg.Releases, s.relayTime()); err != nil {
 				log.Printf("console: relay serial bump (relays converge on their own timer anyway): %v", err)
 				jobFailed(ctx, fmt.Errorf("relay serial bump (relays converge on their own timer anyway): %w", err))
 			}
-			return nil
+			return true, unreadable, nil
 		}
 		if !errors.Is(err, release.ErrCASConflict) {
-			return err
+			return false, nil, err
 		}
 		lastErr = err
 	}
-	return fmt.Errorf("publishing %s: %w", relay.AuthorityKey, lastErr)
+	return false, nil, fmt.Errorf("publishing %s: %w", relay.AuthorityKey, lastErr)
 }
 
 // ---- route delivery ---------------------------------------------------------
@@ -1783,7 +1946,14 @@ func (s *Server) relayRotate(ctx context.Context, region string) (relayRotateRes
 	if err := s.requireRelayLease(); err != nil {
 		return res, err
 	}
-	if _, err := s.cfg.Releases.Put(ctx, relayIssuerKey, append(body, '\n'), issuerEtag); err != nil {
+	_, err = s.cfg.Releases.Put(ctx, relayIssuerKey, append(body, '\n'), issuerEtag)
+	// The pointer has no change scope: an app whose re-issue below fails is
+	// the next tick's to converge, not the backstop's. The signal follows
+	// the pointer's write whatever it answered (a PUT can land and still
+	// fail to answer); the re-issues after it write under apps/ and move
+	// their own scopes.
+	s.relayInputsMoved(ctx)
+	if err != nil {
 		return res, err
 	}
 	recs, err := s.relayListRecords(ctx)
@@ -1871,29 +2041,237 @@ func (s *Server) relayReissueWalk(ctx context.Context, sealer appconfig.Sealer, 
 
 // ---- the reconcile ----------------------------------------------------------
 
-// relayReconcile converges BOTH derived artefacts from every record, every
-// five minutes and once at console start (spec §5).
+// relayRetryKey is the background reconcile's one key in its RetryBackoff:
+// the pass is all-app, so one failing app retries the whole pass.
+const relayRetryKey = "relay"
+
+// relayReconcileGate is the background reconcile's memory of its last full
+// pass (S3 polling part 2 §3.2, #336): when it started, the epoch it ran
+// under (relayEpoch: a lease regain or relayInputsMoved in this process),
+// the generations of the apps/* scopes and relayInputsScope observed before
+// it began, and whether it settled. The zero value is "no full pass since this
+// console started", so the first tick is always a full one.
+type relayReconcileGate struct {
+	mu    sync.Mutex
+	at    time.Time
+	epoch uint64
+	// gens is nil when the pass had no usable observation of the index (the
+	// watch disarmed, unpolled or failing): nothing then vouches for
+	// "nothing moved since", so the next tick runs in full.
+	gens map[string]uint64
+	// unsettled is true when that pass left an app for a retry: a failure,
+	// a completion another walk superseded, or an app skipped for want of a
+	// key. It is not acknowledged: the next tick runs in full when retry
+	// says it is due (§3.8), as well as on a scope move or at the backstop.
+	unsettled bool
+	// failure is that pass's first failure, nil when it had none (an app
+	// skipped for want of a key is not one). A tick that waits out the
+	// retry records it on its job run again, so the operator pages do not
+	// read a skipped retry as a recovery.
+	failure error
+	// retry paces an unsettled pass's retries, first at the reconcile's own
+	// cadence. Created on first use, so the zero gate works.
+	retry *release.RetryBackoff
+}
+
+// backoff returns g.retry, creating it. g.mu must be held.
+func (g *relayReconcileGate) backoff() *release.RetryBackoff {
+	if g.retry == nil {
+		g.retry = release.NewRetryBackoff(relayReconcileInterval)
+	}
+	return g.retry
+}
+
+// relayReconcileTick is one turn of StartRelay's timer. With the change watch
+// armed, it reconciles in full only when the console just started, regained
+// the writer lease or moved an input outside apps/ itself (a new
+// relayEpoch), when an apps/* scope's generation or relayInputsScope's (an
+// input moved by any console: relayInputsMoved) differs from the ones
+// observed before the last full pass, when the index cannot be read, or
+// when that pass started
+// release.ChangeIndexBackstop ago or more. After a pass that did not settle
+// it also runs when the retry backoff is due: the next tick, then at
+// doubling waits up to the backstop (§3.8), so a failure that persists does
+// not cost a full reconcile every five minutes. Otherwise the tick costs one
+// conditional read of the index and nothing else. Disarmed, every tick is a
+// full reconcile, as before the index.
+//
+// A write the index never saw (a failed bump) waits for the backstop: the
+// change index's accepted exposure (R3). Inline operations write their app's
+// relay.json, which moves its scope, so the tick after one runs in full.
+func (s *Server) relayReconcileTick(ctx context.Context) error {
+	epoch := s.relayEpoch.Load()
+	pre := s.relayObserveApps(ctx)
+	due, failure := s.relayReconcileDue(pre, epoch)
+	if !due {
+		if failure != nil {
+			jobFailed(ctx, fmt.Errorf("the last relay reconcile, retried under backoff: %w", failure))
+		}
+		return nil
+	}
+	return s.relayReconcileFrom(ctx, pre, epoch)
+}
+
+// relayObserveApps polls the change watch (one conditional GET) and returns
+// the generations of every apps/* scope it lists and of relayInputsScope
+// (relayInputsMoved), or nil when the console is disarmed or the watch
+// cannot vouch: never "empty and unchanged". An
+// unreadable index is a condition the tick works around by reconciling in
+// full, so it is a note on the job's run, not a failure of it.
+func (s *Server) relayObserveApps(ctx context.Context) map[string]uint64 {
+	w := s.changeWatch
+	if w == nil {
+		return nil
+	}
+	pctx, cancel := context.WithTimeout(ctx, release.ChangeIndexPollTimeout)
+	_, err := w.Poll(pctx)
+	cancel()
+	if err != nil {
+		log.Printf("console: relay reconcile: change index unreadable, reconciling in full: %v", err)
+		jobNoteOn(ctx, "change index unreadable, reconciled in full")
+		return nil
+	}
+	obs, ok := w.Observed()
+	if !ok {
+		return nil
+	}
+	apps := map[string]uint64{}
+	for scope, gen := range obs {
+		if strings.HasPrefix(scope, "apps/") || scope == relayInputsScope {
+			apps[scope] = gen
+		}
+	}
+	return apps
+}
+
+// relayReconcileDue decides a tick from its observation pre, taken under
+// input epoch epoch (see relayReconcileTick). When the tick is not due, failure is
+// the last pass's failure still waiting for its retry, else nil.
+func (s *Server) relayReconcileDue(pre map[string]uint64, epoch uint64) (due bool, failure error) {
+	if s.changeWatch == nil || pre == nil {
+		return true, nil
+	}
+	g := &s.relayGate
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.at.IsZero() || g.gens == nil {
+		return true, nil
+	}
+	if g.epoch != epoch || !maps.Equal(g.gens, pre) {
+		// The lease came back, an input outside apps/ moved, or a scope
+		// moved: run at once, and a failure
+		// of this pass starts the backoff again at the cadence.
+		g.backoff().Reset(relayRetryKey)
+		return true, nil
+	}
+	// Half a tick's slack: a tick that lands a hair before the backstop or
+	// the backoff's time (ticker jitter, a quicker index poll than last
+	// time) is still the tick it meant, so the backstop is never overrun
+	// by a whole tick.
+	now := s.relayTime().Add(relayReconcileInterval / 2)
+	if now.Sub(g.at) >= release.ChangeIndexBackstop {
+		return true, nil
+	}
+	if g.unsettled && g.backoff().Due(relayRetryKey, now) {
+		return true, nil
+	}
+	return false, g.failure
+}
+
+// relayReconcile converges BOTH derived artefacts from every record (spec
+// §5): a full pass, whatever the change index says. StartRelay's ticks call
+// it through relayReconcileTick, which skips the ones with nothing moved.
 //
 // It deliberately does not look for unfinished records. For each enabled
 // record it derives what the config should hold from the record and the
 // masters in force, and re-applies when the config holds anything else; for
 // each disabled record it removes the variable if present; and it ALWAYS
-// rebuilds and publishes the aggregate, which is what repairs a deletion that
-// removed a record but died before publishing.
+// rebuilds the aggregate from every record read live, which is what repairs
+// a deletion that removed a record but died before publishing.
+//
+// It writes that aggregate (and bumps the serial) only when it differs from
+// the published one or when this pass completes an authority mutation (a
+// record it advanced to `aggregate` and marks done below). In the second
+// case the write is owed even with unchanged apps: it moves the etag before
+// the operation reads as done, so a stalled publisher holding the older etag
+// fails (codex R3-1). A pass that writes nothing marks nothing done (#336).
 //
 // One app's failure is logged and skipped, never fatal. The aggregate publish
 // is the last step and the only one whose failure is returned, because it is
 // the one that speaks for every app at once.
 func (s *Server) relayReconcile(ctx context.Context) error {
+	epoch := s.relayEpoch.Load()
+	return s.relayReconcileFrom(ctx, s.relayObserveApps(ctx), epoch)
+}
+
+// relayReconcileFrom is relayReconcile from the observation pre and input
+// epoch, both taken before anything was listed. Every pass is recorded for
+// relayReconcileDue (its start, epoch and pre, so a scope move, a lease
+// regain, an input moved outside apps/ and the backstop are measured from it, and the backoff below paces
+// an unsettled one), but only a pass that settled acknowledges pre: a tick
+// after it stays quiet while nothing has moved.
+//
+// Either way the record is pre, never generations read after the pass: a
+// write that lands while the pass runs (an operation on an app the pass
+// already finished included) must make the next tick run in full, so the
+// gate acknowledges only what was observed before the pass began. The cost
+// is one extra full reconcile after any pass that wrote, since its own
+// record writes move their scopes; that extra pass writes nothing and is
+// acknowledged (plan R1-1).
+//
+// A pass that failed, or that left any app unread, unconverged or not
+// marked done, is not acknowledged: it is recorded as unsettled and counted
+// as a failure in the gate's retry backoff. The next tick retries it at the
+// reconcile's own cadence rather than at the backstop; each further
+// unsettled pass doubles the wait, up to the backstop (§3.8). A settled
+// pass, or a scope move, lease regain or input move seen by
+// relayReconcileDue, resets the backoff. Inline operations never pass through here, so they are never
+// held back.
+func (s *Server) relayReconcileFrom(ctx context.Context, pre map[string]uint64, epoch uint64) error {
+	start := s.relayTime()
+	unsettled, failure, err := s.relayReconcilePass(ctx)
+	if err != nil {
+		unsettled, failure = true, err
+	}
+	g := &s.relayGate
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.at, g.epoch, g.gens = start, epoch, pre
+	g.unsettled, g.failure = unsettled, failure
+	if unsettled {
+		g.backoff().Failed(relayRetryKey, start)
+	} else {
+		g.backoff().Reset(relayRetryKey)
+	}
+	return err
+}
+
+// relayReconcilePass is one full reconcile (relayReconcile). One app's
+// failure is logged, recorded on the job run and stepped over, and the pass
+// carries on with the rest; unsettled then reports that an app is left for a
+// retry, and failure the first such failure. A record it could not read, a
+// convergence or completion that failed, a completion another walk
+// superseded (relayMarkDone's done false) and an app skipped for want of a
+// key all leave the pass unsettled; only the failures are failures.
+func (s *Server) relayReconcilePass(ctx context.Context) (unsettled bool, failure, err error) {
 	if s.cfg.Releases == nil {
-		return errRelayNoBucket
+		return true, nil, errRelayNoBucket
 	}
 	if err := s.requireRelayLease(); err != nil {
-		return err
+		return true, nil, err
 	}
-	recs, err := s.relayListRecords(ctx)
+	recs, unreadable, err := s.relayListRecordsChecked(ctx)
 	if err != nil {
-		return err
+		return true, nil, err
+	}
+	failed := func(e error) {
+		unsettled = true
+		if failure == nil {
+			failure = e
+		}
+	}
+	for _, e := range unreadable {
+		failed(e)
 	}
 	// Records whose walk reached `aggregate` in this pass, with the etag to
 	// mark them done once the publish below has landed.
@@ -1907,31 +2285,48 @@ func (s *Server) relayReconcile(ctx context.Context) error {
 		var noKey errRelaySealKey
 		if errors.As(err, &noKey) {
 			// The app's key is absent by design (a keyless fleet, say):
-			// nothing was written for it, and the next pass tries again.
-			// The app's state, not a failure of the pass. Any other
+			// nothing was written for it, and the next due retry tries
+			// again. The app's state, not a failure of the pass. Any other
 			// failure to choose the key falls through to the failure path.
 			log.Printf("console: relay reconcile %s/%s: skipped, no key to seal to: %v", r.Account, r.App, noKey.err)
+			unsettled = true
 			continue
 		}
 		if err != nil {
 			log.Printf("console: relay reconcile %s/%s: %v", r.Account, r.App, err)
-			jobFailed(ctx, fmt.Errorf("relay reconcile %s/%s: %w", r.Account, r.App, err))
+			e := fmt.Errorf("relay reconcile %s/%s: %w", r.Account, r.App, err)
+			jobFailed(ctx, e)
+			failed(e)
 			continue
 		}
 		if changed {
 			advanced = append(advanced, pending{rec: r, etag: etag})
 		}
 	}
-	if err := s.relayPublishAggregate(ctx); err != nil {
-		return err
+	_, missed, err := s.relayPublishAggregateChecked(ctx, len(advanced) > 0)
+	if err != nil {
+		return true, failure, err
+	}
+	// An app the publication could not read is missing from what it wrote
+	// (or from what it compared): a failure of this pass, already logged
+	// and recorded on the job run by the listing.
+	for _, e := range missed {
+		failed(e)
 	}
 	for _, p := range advanced {
-		if err := s.relayMarkDone(ctx, p.rec, p.etag); err != nil {
+		done, err := s.relayMarkDone(ctx, p.rec, p.etag)
+		if err != nil {
 			log.Printf("console: relay reconcile %s/%s: marking done: %v", p.rec.Account, p.rec.App, err)
-			jobFailed(ctx, fmt.Errorf("relay reconcile %s/%s: marking done: %w", p.rec.Account, p.rec.App, err))
+			e := fmt.Errorf("relay reconcile %s/%s: marking done: %w", p.rec.Account, p.rec.App, err)
+			jobFailed(ctx, e)
+			failed(e)
+			continue
+		}
+		if !done {
+			unsettled = true
 		}
 	}
-	return nil
+	return unsettled, failure, nil
 }
 
 // relayConverge brings ONE record's config into agreement with it, returning
@@ -2019,10 +2414,17 @@ func (s *Server) relayConvergeWalk(ctx context.Context, r relayAppRecord) (strin
 			}
 		}
 	} else {
-		if _, err := s.relayUnsetConfig(ctx, r.Account, r.App); err != nil {
+		// A removal is a completed repair (a straggler restored the
+		// variable after the disable): like a re-apply above, it walks the
+		// record through aggregate and done, so the pass publishes by force
+		// and the serial moves even with an unchanged aggregate. The config
+		// write's own generation touch is best effort, so the serial may be
+		// the only notice the app's boxes get.
+		removed, err := s.relayUnsetConfig(ctx, r.Account, r.App)
+		if err != nil {
 			return "", false, err
 		}
-		if rec.Phase == relayPhaseDone {
+		if !removed && rec.Phase == relayPhaseDone {
 			return etag, false, nil
 		}
 	}
@@ -2036,28 +2438,37 @@ func (s *Server) relayConvergeWalk(ctx context.Context, r relayAppRecord) (strin
 
 // relayMarkDone is the last step of a reconciled record's walk, after the
 // aggregate that carries it has been published.
-func (s *Server) relayMarkDone(ctx context.Context, r relayAppRecord, etag string) error {
+//
+// done is true only when this call wrote phase done. A record that moved on
+// under it (another operation's walk owns the phase now) or vanished is not
+// an error, but it is not a completion either.
+func (s *Server) relayMarkDone(ctx context.Context, r relayAppRecord, etag string) (done bool, err error) {
 	mu := s.relayAppLock(r.Account, r.App)
 	mu.Lock()
 	defer mu.Unlock()
-	return s.relayAppMutation(ctx, r.Account, r.App, "relay-mark-done", func(ctx context.Context) error {
-		return s.relayMarkDoneWalk(ctx, r, etag)
+	err = s.relayAppMutation(ctx, r.Account, r.App, "relay-mark-done", func(ctx context.Context) error {
+		var err error
+		done, err = s.relayMarkDoneWalk(ctx, r, etag)
+		return err
 	})
+	return done && err == nil, err
 }
 
 // relayMarkDoneWalk is relayMarkDone's body under the app's lock and permit.
-func (s *Server) relayMarkDoneWalk(ctx context.Context, r relayAppRecord, etag string) error {
+func (s *Server) relayMarkDoneWalk(ctx context.Context, r relayAppRecord, etag string) (bool, error) {
 	if err := s.requireRelayLease(); err != nil {
-		return err
+		return false, err
 	}
 	rec, cur, err := relay.GetRecord(ctx, s.cfg.Releases, r.Account, r.App)
 	if err != nil || rec == nil {
-		return err
+		return false, err
 	}
 	if cur != etag {
-		return nil // moved on under us; its own walk owns the phase now
+		return false, nil // moved on under us; its own walk owns the phase now
 	}
 	rec.Phase = relayPhaseDone
-	_, err = s.relayPutRecord(ctx, r.Account, r.App, rec, etag)
-	return err
+	if _, err = s.relayPutRecord(ctx, r.Account, r.App, rec, etag); err != nil {
+		return false, err
+	}
+	return true, nil
 }

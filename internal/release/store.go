@@ -447,6 +447,10 @@ type DirStore struct {
 	// controlled clock, standing in for S3's Date header); nil reports
 	// none.
 	Clock func() time.Time
+
+	// Requests, when set, counts the S3 requests each call stands for (see
+	// RequestCounter); nil counts nothing. Set it before the store is shared.
+	Requests *RequestCounter
 }
 
 func NewDirStore(root string) *DirStore { return &DirStore{root: root} }
@@ -484,7 +488,14 @@ func etagOf(body []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (d *DirStore) Get(_ context.Context, key string) ([]byte, string, error) {
+func (d *DirStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	d.Requests.Count(opGetObject, key)
+	return d.getRaw(ctx, key)
+}
+
+// getRaw is Get without the count, for the methods that stand for a
+// different request or count their own.
+func (d *DirStore) getRaw(_ context.Context, key string) ([]byte, string, error) {
 	p, err := d.path(key)
 	if err != nil {
 		return nil, "", err
@@ -502,6 +513,7 @@ func (d *DirStore) Get(_ context.Context, key string) ([]byte, string, error) {
 }
 
 func (d *DirStore) Open(_ context.Context, key string) (io.ReadCloser, string, error) {
+	d.Requests.Count(opGetObject, key)
 	p, err := d.path(key)
 	if err != nil {
 		return nil, "", err
@@ -521,12 +533,13 @@ func (d *DirStore) Open(_ context.Context, key string) (io.ReadCloser, string, e
 // (design §3.3). Call it before the store is shared; it is not synchronised.
 func (d *DirStore) EnableChangeIndex() { d.changeIndex = true }
 
+// bump's index read and CAS are requests of their own, counted as such.
 func (d *DirStore) bump(ctx context.Context, key string) {
-	bumpAfterMutation(ctx, d.changeIndex, key, d.Get, d.putRaw)
+	bumpAfterMutation(ctx, d.changeIndex, key, d.Get, d.putObject)
 }
 
 func (d *DirStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
-	etag, err := d.putRaw(ctx, key, body, ifMatch)
+	etag, err := d.putObject(ctx, key, body, ifMatch)
 	if err == nil {
 		d.bump(ctx, key)
 	}
@@ -534,13 +547,20 @@ func (d *DirStore) Put(ctx context.Context, key string, body []byte, ifMatch str
 }
 
 // PutAt is Put, also returning the store's time of the write (StoreTimer):
-// Clock's, or the zero time when Clock is nil.
+// Clock's, or the zero time when Clock is nil. Put counts its request.
 func (d *DirStore) PutAt(ctx context.Context, key string, body []byte, ifMatch string) (string, time.Time, error) {
 	etag, err := d.Put(ctx, key, body, ifMatch)
 	if err != nil || d.Clock == nil {
 		return etag, time.Time{}, err
 	}
 	return etag, d.Clock().UTC(), nil
+}
+
+// putObject is one counted PutObject with no change-index bump: Put's
+// write, and the index CAS.
+func (d *DirStore) putObject(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	d.Requests.Count(opPutObject, key)
+	return d.putRaw(ctx, key, body, ifMatch)
 }
 
 func (d *DirStore) putRaw(_ context.Context, key string, body []byte, ifMatch string) (string, error) {
@@ -586,6 +606,7 @@ func (d *DirStore) putRaw(_ context.Context, key string, body []byte, ifMatch st
 // goes, so the etag is the same content sha256 Put would give) and is
 // renamed into place under d.mu after the same CAS gate.
 func (d *DirStore) PutFrom(ctx context.Context, key string, body io.ReadSeeker, size int64, ifMatch string) (string, error) {
+	d.Requests.Count(opPutObject, key)
 	etag, err := d.putFromRaw(ctx, key, body, size, ifMatch)
 	if err == nil {
 		d.bump(ctx, key)
@@ -643,8 +664,9 @@ func (d *DirStore) putFromRaw(_ context.Context, key string, body io.ReadSeeker,
 
 // List is ListMod minus the mtimes — one walk owns the prefix filter and the
 // .tmp exclusion, so the two listings cannot drift.
-func (d *DirStore) List(ctx context.Context, prefix string) ([]string, error) {
-	kms, err := d.ListMod(ctx, prefix)
+func (d *DirStore) List(_ context.Context, prefix string) ([]string, error) {
+	kms, err := d.listModRaw(prefix)
+	d.Requests.countList(prefix, len(kms))
 	out := make([]string, len(kms))
 	for i, km := range kms {
 		out[i] = km.Key
@@ -654,9 +676,12 @@ func (d *DirStore) List(ctx context.Context, prefix string) ([]string, error) {
 
 // ListPage is the bounded listing. It leans on ListMod being key-sorted, so
 // "after" and "limit" are a filter and a slice rather than a second walk.
-func (d *DirStore) ListPage(ctx context.Context, prefix, startAfter string, limit int) ([]string, error) {
-	kms, err := d.ListMod(ctx, prefix)
+// It counts the pages that return what it returns, as S3Store's StartAfter
+// and MaxKeys listing would.
+func (d *DirStore) ListPage(_ context.Context, prefix, startAfter string, limit int) ([]string, error) {
+	kms, err := d.listModRaw(prefix)
 	if err != nil {
+		d.Requests.countList(prefix, 0)
 		return nil, err
 	}
 	out := make([]string, 0, len(kms))
@@ -669,11 +694,20 @@ func (d *DirStore) ListPage(ctx context.Context, prefix, startAfter string, limi
 			break
 		}
 	}
+	d.Requests.countList(prefix, len(out))
 	return out, nil
 }
 
 // ListMod is the listing with each file's mtime alongside, key-sorted.
 func (d *DirStore) ListMod(_ context.Context, prefix string) ([]KeyMod, error) {
+	kms, err := d.listModRaw(prefix)
+	d.Requests.countList(prefix, len(kms))
+	return kms, err
+}
+
+// listModRaw is ListMod without the count, for List and ListPage, which
+// count what they return.
+func (d *DirStore) listModRaw(prefix string) ([]KeyMod, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	var out []KeyMod
@@ -719,7 +753,8 @@ func (d *DirStore) ListMod(_ context.Context, prefix string) ([]KeyMod, error) {
 // GetIfChanged is Get, except an object whose content hash is etag is not
 // returned.
 func (d *DirStore) GetIfChanged(ctx context.Context, key, etag string) ([]byte, string, bool, error) {
-	b, e, err := d.Get(ctx, key)
+	d.Requests.Count(opGetObject, key)
+	b, e, err := d.getRaw(ctx, key)
 	if err != nil {
 		return nil, "", false, err
 	}
@@ -767,6 +802,7 @@ func (d *DirStore) ListETags(_ context.Context, prefix string) ([]KeyETag, error
 		return nil
 	})
 	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	d.Requests.countList(prefix, len(out))
 	return out, err
 }
 
@@ -812,6 +848,7 @@ func (d *DirStore) ListSizes(_ context.Context, prefix string) ([]KeySize, error
 		return nil
 	})
 	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	d.Requests.countList(prefix, len(out))
 	return out, err
 }
 
@@ -823,6 +860,12 @@ func (d *DirStore) ListDirs(_ context.Context, prefix string) ([]string, error) 
 	if prefix != "" && !strings.HasSuffix(prefix, "/") {
 		prefix += "/"
 	}
+	dirs, err := d.listDirsRaw(prefix)
+	d.Requests.countList(prefix, len(dirs))
+	return dirs, err
+}
+
+func (d *DirStore) listDirsRaw(prefix string) ([]string, error) {
 	dir := d.root
 	if trimmed := strings.TrimSuffix(prefix, "/"); trimmed != "" {
 		p, err := d.path(trimmed)
@@ -852,6 +895,7 @@ func (d *DirStore) ListDirs(_ context.Context, prefix string) ([]string, error) 
 }
 
 func (d *DirStore) Delete(ctx context.Context, key string) error {
+	d.Requests.Count(opDeleteObject, key)
 	err := d.deleteRaw(ctx, key)
 	if err == nil {
 		d.bump(ctx, key)

@@ -197,6 +197,7 @@ import (
 	"github.com/carlosframework/platform/internal/registrar/openprovider"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/rootaws"
+	"github.com/carlosframework/platform/internal/s3meter"
 	"github.com/carlosframework/platform/internal/status"
 	"github.com/carlosframework/platform/internal/steering"
 	"github.com/carlosframework/platform/internal/zonehost/route53zones"
@@ -344,6 +345,21 @@ func migrateApp(args []string) {
 		log.Fatal(err)
 	}
 	fmt.Printf("moved %s to %s (%s)\n", *app, *to, dst.Name)
+}
+
+// startLogReports starts serve's workers that only log, on the stop's
+// worker context: two claim workers through startClaimWorker, and the
+// hourly S3 request line through work.
+func startLogReports(work *workers, startClaimWorker func(name string)) {
+	// Once, at boot: log any route already sitting at another app's platform
+	// apex (internal/console/apex.go). Reports; repairs nothing.
+	startClaimWorker("ReportApexSquats")
+	// Spec §5.7: after any roll, list possible placement discrepancies for
+	// operator review. Read-only; never blocks startup.
+	startClaimWorker("LogPlacementDiscrepancies")
+	// The hourly S3 request line (spec 2026-11-27-s3-polling-3 §3.3): what
+	// this process's S3 clients asked for in the hour, by kind and key class.
+	work.Go("LogS3Requests", func(ctx context.Context) { s3meter.LogEvery(ctx, time.Hour, log.Printf) })
 }
 
 // startStoreObjectPasses starts, through serve's startClaimWorker (so on
@@ -803,12 +819,15 @@ func serve() {
 	// The S3 change index's reader (CARLOS_CHANGE_INDEX=read, change-index
 	// design §4.6): the run and seed sweeps read their records through a
 	// view over the deployment store, rebuilt at start and every backstop.
-	// Armed before any worker starts. Unset is nil: every sweep walks the
-	// bucket as before.
+	// The relay reconcile shares the view's watch (#336), so its quiet
+	// ticks cost one conditional read of the index. Armed before any worker
+	// starts. Unset is nil: every sweep walks the bucket and every relay
+	// tick reconciles in full, as before.
 	var edgesWatch *release.ChangeWatch
 	var demoView *provision.RecordView
 	if v, w := armChangeIndex(os.Getenv, cfg.HostClaim, rel); v != nil {
 		srv.SetRecordView(v)
+		srv.SetChangeWatch(w)
 		demoView = v
 		edgesWatch = w
 	}
@@ -947,12 +966,8 @@ func serve() {
 	// addresses on an edges change and the 30-minute backstop, and alerts.
 	// Read-only, on every console; idle with no allow.
 	startClaimWorker("StartEgressReport")
-	// Once, at boot: log any route already sitting at another app's platform
-	// apex (internal/console/apex.go). Reports; repairs nothing.
-	startClaimWorker("ReportApexSquats")
-	// Spec §5.7: after any roll, list possible placement discrepancies for
-	// operator review. Read-only; never blocks startup.
-	startClaimWorker("LogPlacementDiscrepancies")
+	// The workers that only log, for an operator to read.
+	startLogReports(work, startClaimWorker)
 	// Managed fleets 1b (rules 2, 4, 5, 8): every 5 minutes, label existing
 	// fleet records to the box their binding names, move records off lost
 	// and draining boxes, and pause with an alert while a fleet box is below
@@ -2210,10 +2225,13 @@ func dbDoorWiring() (bucket, region, prefix, placement string) {
 // full record walk.
 const recordViewWalkTimeout = 5 * time.Minute
 
-// armChangeIndex returns the console's record view over rel when
-// CARLOS_CHANGE_INDEX is exactly "read" (change-index design §7), or nil. A
-// host-claim console stays disarmed: the run and seed sweeps, the view's
-// only readers, are off there, so a view would only cost its backstop walks.
+// armChangeIndex returns the console's record view over rel, and the one
+// change watch it polls, when CARLOS_CHANGE_INDEX is exactly "read"
+// (change-index design §7), or nil, nil. The watch is built once and shared:
+// serve hands it to the relay reconcile (Server.SetChangeWatch) and the
+// other gated readers, so they read the view's observation. A host-claim
+// console stays disarmed: the run and seed sweeps, the view's only readers,
+// are off there, so a view would only cost its backstop walks.
 func armChangeIndex(getenv func(string) string, hostClaim bool, rel release.Store) (*provision.RecordView, *release.ChangeWatch) {
 	if getenv("CARLOS_CHANGE_INDEX") != "read" {
 		return nil, nil
@@ -2224,7 +2242,7 @@ func armChangeIndex(getenv func(string) string, hostClaim bool, rel release.Stor
 	}
 	w := release.NewChangeWatch(rel)
 	v := provision.NewRecordView(rel, w)
-	log.Printf("console: change index armed: the run and seed sweeps read the record view (backstop %s)", release.ChangeIndexBackstop)
+	log.Printf("console: change index armed: the run and seed sweeps read the record view, the relay reconcile skips quiet ticks (backstop %s)", release.ChangeIndexBackstop)
 	return v, w
 }
 

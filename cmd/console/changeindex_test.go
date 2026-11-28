@@ -8,8 +8,11 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-// Only CARLOS_CHANGE_INDEX=read arms the console's record view, and never on
-// a host-claim console, whose sweeps are off.
+// Only CARLOS_CHANGE_INDEX=read arms the console's record view and the relay
+// reconcile's change watch, and never on a host-claim console, whose sweeps
+// are off. The two share one watch: serve hands the view's own to
+// Server.SetChangeWatch, so the relay's quiet tick costs the one conditional
+// read the view already makes.
 func TestChangeIndexArming(t *testing.T) {
 	t.Parallel()
 	ds := release.NewDirStore(t.TempDir())
@@ -36,6 +39,9 @@ func TestChangeIndexArming(t *testing.T) {
 		v, w := armChangeIndex(env(c.val), c.hostClaim, ds)
 		if got := v != nil; got != c.armed || (w != nil) != c.armed {
 			t.Errorf("CARLOS_CHANGE_INDEX=%q host claim %v: armed view %v, watch %v, want both %v", c.val, c.hostClaim, got, w != nil, c.armed)
+		}
+		if v != nil && v.Watch() != w {
+			t.Errorf("CARLOS_CHANGE_INDEX=%q: the view polls a different watch from the one the relay is handed", c.val)
 		}
 	}
 }

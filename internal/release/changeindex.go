@@ -216,3 +216,17 @@ func BumpChangeIndex(ctx context.Context, s Store, key string) error {
 	}
 	return bumpChangeIndex(ctx, s.Get, s.Put, scope)
 }
+
+// BumpChangeIndexScope advances scope's generation directly, for a writer
+// whose readers follow a scope that no key maps to (ChangeScope reports
+// ok=false for it), so no store write ever bumps it and no listing walks
+// it: the console's control/relay-inputs, which stands for the relay
+// reconcile's inputs outside apps/ (registry rows, the issuer pointer). The
+// caller supplies the deadline. Like every bump it is a latency hint: a
+// failure is the caller's to log, and its readers' backstop covers it.
+func BumpChangeIndexScope(ctx context.Context, s Store, scope string) error {
+	if scope == "" {
+		return errors.New("release: empty change scope")
+	}
+	return bumpChangeIndex(ctx, s.Get, s.Put, scope)
+}

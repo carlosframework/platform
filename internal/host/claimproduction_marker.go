@@ -11,6 +11,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/rootaws"
+	"github.com/carlosframework/platform/internal/s3meter"
 )
 
 type productionClaimMarkers struct {
@@ -23,7 +24,7 @@ func newProductionClaimMarkers(ctx context.Context, bucket, region string) (Clai
 	if err != nil {
 		return nil, err
 	}
-	return productionClaimMarkers{Client: s3.NewFromConfig(cfg), Bucket: bucket}, nil
+	return productionClaimMarkers{Client: s3.NewFromConfig(cfg, s3meter.Option()), Bucket: bucket}, nil
 }
 func (m productionClaimMarkers) PutMarker(ctx context.Context, bucket, key string, body []byte, expected string, check func(context.Context) error) (string, error) {
 	if m.Client == nil || bucket != m.Bucket || check == nil || !strings.HasPrefix(key, "instances/") || !strings.HasSuffix(key, "/generation.json") {

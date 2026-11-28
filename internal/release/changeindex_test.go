@@ -217,3 +217,39 @@ func TestDemoMovedChangeScope(t *testing.T) {
 		t.Fatal("overbroad moved scope")
 	}
 }
+
+// BumpChangeIndexScope advances a scope no key maps to, alone, on a store
+// with the index on, and writes nothing but the index: no object exists at
+// the scope's name, so no listing can walk it.
+func TestBumpChangeIndexScopeBumpsAKeylessScope(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := NewDirStore(t.TempDir())
+	s.EnableChangeIndex()
+	const scope = "control/relay-inputs"
+	if got, ok := ChangeScope(scope); ok {
+		t.Fatalf("ChangeScope(%q) = %q; the scope must be keyless", scope, got)
+	}
+	for range 2 {
+		if err := BumpChangeIndexScope(ctx, s, scope); err != nil {
+			t.Fatal(err)
+		}
+	}
+	idx, _, err := ReadChangeIndex(ctx, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idx.Entries[scope] != 2 || len(idx.Entries) != 1 {
+		t.Fatalf("entries = %v, want %s at 2 and nothing else", idx.Entries, scope)
+	}
+	keys, err := s.List(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 1 || keys[0] != ChangeIndexKey {
+		t.Fatalf("store holds %q, want only %s", keys, ChangeIndexKey)
+	}
+	if err := BumpChangeIndexScope(ctx, s, ""); err == nil {
+		t.Fatal("an empty scope was bumped")
+	}
+}

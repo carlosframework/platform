@@ -31,6 +31,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/media"
 	"github.com/carlosframework/platform/internal/rootaws"
+	"github.com/carlosframework/platform/internal/s3meter"
 )
 
 // Config is the media-engine module's output, the console's
@@ -196,7 +197,7 @@ func New(ctx context.Context, c Config, opts ...GrantsOption) (media.Engine, med
 	for _, opt := range opts {
 		opt(&o)
 	}
-	console := s3.NewFromConfig(cfg, func(s *s3.Options) {
+	console := s3.NewFromConfig(cfg, s3meter.Option(), func(s *s3.Options) {
 		if o.endpoint != "" {
 			s.BaseEndpoint = aws.String(o.endpoint)
 			s.UsePathStyle = true

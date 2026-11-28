@@ -341,7 +341,14 @@ func (s *Server) registerFleetSecretsKey(ctx context.Context, acct *Account, reg
 			log.Printf("console: fleet secrets key %s/%s: owner record: %v", acct.Sqid, row.Name, err)
 			return fleetKeyOutcome{}, &fleetKeyIncomplete{Status: http.StatusBadGateway}
 		}
-		if err := reg.SetFleetSecretsKey(row.Name, pub, fp, actor, time.Now().Unix()); err != nil {
+		err := reg.SetFleetSecretsKey(row.Name, pub, fp, actor, time.Now().Unix())
+		// The relay reconcile seals each app on the fleet to the row's key
+		// (relaySealKey), and the row is outside apps/. The signal follows
+		// the row's write whatever it answered: a remote registry can commit
+		// and still return an error. The owner record above is not a relay
+		// input.
+		s.relayInputsMoved(ctx)
+		if err != nil {
 			if errors.Is(err, registry.ErrFleetKeyInUse) {
 				return fleetKeyOutcome{}, errFleetKeyInUse
 			}

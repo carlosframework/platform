@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -1417,5 +1418,425 @@ func TestOwnerAppMetricsMatchesStampedUnit(t *testing.T) {
 	}
 	if rows[0].Reporting() {
 		t.Fatalf("host reported without an opt-in unitByHost entry: %+v", rows[0])
+	}
+}
+
+// chunkCountingStore is the bucket the ETag sweep tests read through: a
+// DirStore (so it answers ListETags, as S3Store does) that counts the
+// metrics/boxes/ listings and each raw chunk GET, and can be steered
+// between a sweep's LIST and its GETs.
+type chunkCountingStore struct {
+	*release.DirStore
+
+	mu    sync.Mutex
+	lists int
+	gets  map[string]int // raw chunk key -> GETs
+	// afterList runs once a metrics/boxes/ listing has been taken and
+	// before it is handed back: a write here lands between LIST and GET.
+	afterList func()
+	// listed overrides the ETag the listing reports for a key.
+	listed map[string]string
+	// getErr fails the GET of a key with a non-NotExist error.
+	getErr map[string]error
+}
+
+func newChunkCountingStore(t *testing.T) *chunkCountingStore {
+	t.Helper()
+	return &chunkCountingStore{
+		DirStore: release.NewDirStore(filepath.Join(t.TempDir(), "bucket")),
+		gets:     map[string]int{},
+		listed:   map[string]string{},
+		getErr:   map[string]error{},
+	}
+}
+
+func (s *chunkCountingStore) noteList(prefix string) {
+	if prefix == metricsBoxesPrefix {
+		s.mu.Lock()
+		s.lists++
+		s.mu.Unlock()
+	}
+}
+
+func (s *chunkCountingStore) List(ctx context.Context, prefix string) ([]string, error) {
+	s.noteList(prefix)
+	return s.DirStore.List(ctx, prefix)
+}
+
+func (s *chunkCountingStore) ListETags(ctx context.Context, prefix string) ([]release.KeyETag, error) {
+	s.noteList(prefix)
+	got, err := s.DirStore.ListETags(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	after := s.afterList
+	s.afterList = nil
+	for i := range got {
+		if e, ok := s.listed[got[i].Key]; ok {
+			got[i].ETag = e
+		}
+	}
+	s.mu.Unlock()
+	if after != nil {
+		after()
+	}
+	return got, nil
+}
+
+func (s *chunkCountingStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	s.mu.Lock()
+	if strings.Contains(key, "/raw/") {
+		s.gets[key]++
+	}
+	err := s.getErr[key]
+	s.mu.Unlock()
+	if err != nil {
+		return nil, "", err
+	}
+	return s.DirStore.Get(ctx, key)
+}
+
+// counts returns the listings and raw GETs since the last call, and resets
+// them.
+func (s *chunkCountingStore) counts() (lists int, gets map[string]int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	lists, gets = s.lists, s.gets
+	s.lists, s.gets = 0, map[string]int{}
+	return lists, gets
+}
+
+func totalGets(gets map[string]int) int {
+	n := 0
+	for _, v := range gets {
+		n += v
+	}
+	return n
+}
+
+// newChunkCountingFixture is a Server reading through a chunkCountingStore.
+func newChunkCountingFixture(t *testing.T) (*Server, *chunkCountingStore) {
+	t.Helper()
+	s := newChunkCountingStore(t)
+	return newServerOn(t, s), s
+}
+
+// newServerOn is a minimal console Server whose deployment bucket is rel.
+func newServerOn(t *testing.T, rel release.Store) *Server {
+	t.Helper()
+	st, err := Open(filepath.Join(t.TempDir(), "console.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	srv, err := NewServer(Config{Releases: rel}, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv
+}
+
+// cachedChunk is the chunk cache's entry for key, if any.
+func cachedChunk(srv *Server, box, key string) (chunkEntry, bool) {
+	c := &srv.metricsCache.chunks
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.boxes[box][key]
+	return e, ok
+}
+
+// sampleAt is one sample at at with host CPU cpu.
+func sampleAt(at time.Time, cpu float64) metrics.Sample {
+	return metrics.Sample{At: at, Host: metrics.HostSample{CPUFrac: p(cpu)}}
+}
+
+// seedThreeHours writes box's chunks for the current hour and the two
+// before it, one sample each, and returns the three keys, newest first.
+func seedThreeHours(t *testing.T, rel release.Store, box string, now time.Time) []string {
+	t.Helper()
+	var keys []string
+	for h := range 3 {
+		at := now.Add(-time.Duration(h) * time.Hour)
+		writeChunk(t, rel, box, metrics.HourOf(at), []metrics.Sample{sampleAt(at, 0.1*float64(h+1))})
+		keys = append(keys, metrics.RawKey(box, metrics.HourOf(at)))
+	}
+	return keys
+}
+
+// sweepOK runs one sweep and fails the test on error.
+func sweepOK(t *testing.T, srv *Server) []BoxMetricsView {
+	t.Helper()
+	views, _, err := srv.sweepAll(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return views
+}
+
+// TestMetricsWarmSweepGetsNothingUnchanged: with nothing written since the
+// last sweep, a sweep is the one flat listing it always was and no raw
+// chunk GET at all, rendering exactly what the cold sweep did.
+func TestMetricsWarmSweepGetsNothingUnchanged(t *testing.T) {
+	srv, s := newChunkCountingFixture(t)
+	now := time.Now().UTC()
+	seedThreeHours(t, s.DirStore, "box-a", now)
+	seedThreeHours(t, s.DirStore, "box-b", now)
+
+	cold := sweepOK(t, srv)
+	if lists, gets := s.counts(); lists != 1 || totalGets(gets) != 6 {
+		t.Fatalf("cold sweep: %d listings, raw GETs %v; want 1 and 6", lists, gets)
+	}
+	warm := sweepOK(t, srv)
+	if lists, gets := s.counts(); lists != 1 || totalGets(gets) != 0 {
+		t.Fatalf("warm sweep: %d listings, raw GETs %v; want 1 and none", lists, gets)
+	}
+	if !reflect.DeepEqual(cold, warm) {
+		t.Fatalf("warm sweep renders differently:\ncold %+v\nwarm %+v", cold, warm)
+	}
+}
+
+// TestMetricsSweepReadsChangedClosedHour: metricsFlush can write buffered
+// samples into an earlier hour's chunk, so a closed hour is not immutable.
+// Its new ETag gets exactly that chunk re-read on the next sweep, and its
+// new samples render (spec A3: freshness is today's).
+func TestMetricsSweepReadsChangedClosedHour(t *testing.T) {
+	srv, s := newChunkCountingFixture(t)
+	now := time.Now().UTC()
+	keys := seedThreeHours(t, s.DirStore, "box-a", now)
+	sweepOK(t, srv)
+	s.counts()
+
+	closed := now.Add(-2 * time.Hour)
+	late := closed.Add(time.Second)
+	writeChunk(t, s.DirStore, "box-a", metrics.HourOf(closed), []metrics.Sample{sampleAt(closed, 0.3), sampleAt(late, 0.9)})
+
+	views := sweepOK(t, srv)
+	if lists, gets := s.counts(); lists != 1 || len(gets) != 1 || gets[keys[2]] != 1 {
+		t.Fatalf("after a closed-hour rewrite: %d listings, raw GETs %v; want 1 and exactly %s once", lists, gets, keys[2])
+	}
+	if len(views) != 1 || len(views[0].times) != 4 {
+		t.Fatalf("views = %+v, want box-a with 4 samples", views)
+	}
+	found := false
+	for _, at := range views[0].times {
+		found = found || at.Equal(late)
+	}
+	if !found {
+		t.Fatalf("the late sample at %v does not render: times %v", late, views[0].times)
+	}
+}
+
+// TestMetricsSweepSkipsMissingHours: a box with three chunks in the window
+// costs three GETs cold, not 48 — an hour the listing does not show is
+// never asked for (each would be a billed 404). A chunk older than the
+// window is listed but never read, and an entry the cache holds for it is
+// dropped.
+func TestMetricsSweepSkipsMissingHours(t *testing.T) {
+	srv, s := newChunkCountingFixture(t)
+	now := time.Now().UTC()
+	keys := seedThreeHours(t, s.DirStore, "box-a", now)
+	old := now.Add(-(metricsSweepHours + 2) * time.Hour)
+	writeChunk(t, s.DirStore, "box-a", metrics.HourOf(old), []metrics.Sample{sampleAt(old, 0.5)})
+	oldKey := metrics.RawKey("box-a", metrics.HourOf(old))
+	// As if a sweep two days ago had read it.
+	srv.metricsCache.chunks.boxes = map[string]map[string]chunkEntry{
+		"box-a": {oldKey: {etag: "x", samples: []metrics.Sample{sampleAt(old, 0.5)}}},
+	}
+
+	views := sweepOK(t, srv)
+	lists, gets := s.counts()
+	if lists != 1 || len(gets) != 3 {
+		t.Fatalf("cold sweep: %d listings, raw GETs %v; want 1 and the 3 chunks in the window", lists, gets)
+	}
+	for _, k := range keys {
+		if gets[k] != 1 {
+			t.Fatalf("raw GETs %v; want %s read once", gets, k)
+		}
+	}
+	if _, ok := cachedChunk(srv, "box-a", oldKey); ok {
+		t.Fatalf("%s, outside the window, is still cached", oldKey)
+	}
+	if len(views) != 1 || len(views[0].times) != 3 {
+		t.Fatalf("views = %+v, want box-a with its 3 samples in the window", views)
+	}
+}
+
+// TestMetricsSweepDropsPrunedChunks: a chunk pruneStaleRaw deletes leaves
+// the listing, and with it the cache and the view, without a GET.
+func TestMetricsSweepDropsPrunedChunks(t *testing.T) {
+	srv, s := newChunkCountingFixture(t)
+	now := time.Now().UTC()
+	keys := seedThreeHours(t, s.DirStore, "box-a", now)
+	sweepOK(t, srv)
+	s.counts()
+
+	if err := s.Delete(context.Background(), keys[2]); err != nil {
+		t.Fatal(err)
+	}
+	views := sweepOK(t, srv)
+	if lists, gets := s.counts(); lists != 1 || totalGets(gets) != 0 {
+		t.Fatalf("after a prune: %d listings, raw GETs %v; want 1 and none", lists, gets)
+	}
+	if _, ok := cachedChunk(srv, "box-a", keys[2]); ok {
+		t.Fatalf("pruned %s is still cached", keys[2])
+	}
+	if len(views) != 1 || len(views[0].times) != 2 {
+		t.Fatalf("views = %+v, want box-a with the 2 samples left", views)
+	}
+	for _, at := range views[0].times {
+		if at.Before(now.Add(-90 * time.Minute)) {
+			t.Fatalf("the pruned hour's sample %v still renders", at)
+		}
+	}
+}
+
+// TestMetricsSweepBoxReturnsUnderOldName: a box silent for longer than the
+// window has had every chunk pruned and leaves the listing, the cache and
+// the view. When it publishes again under the same name, its new chunk is in
+// the next listing and is read.
+func TestMetricsSweepBoxReturnsUnderOldName(t *testing.T) {
+	srv, s := newChunkCountingFixture(t)
+	now := time.Now().UTC()
+	seedThreeHours(t, s.DirStore, "box-b", now)
+	gone := now.Add(-time.Hour)
+	writeChunk(t, s.DirStore, "box-a", metrics.HourOf(gone), []metrics.Sample{sampleAt(gone, 0.2)})
+	goneKey := metrics.RawKey("box-a", metrics.HourOf(gone))
+	if views := sweepOK(t, srv); len(views) != 2 {
+		t.Fatalf("views = %+v, want both boxes", views)
+	}
+
+	// Silent past the window: its last chunk is pruned.
+	if err := s.Delete(context.Background(), goneKey); err != nil {
+		t.Fatal(err)
+	}
+	if views := sweepOK(t, srv); len(views) != 1 || views[0].Box != "box-b" {
+		t.Fatalf("views = %+v, want only box-b once box-a's chunks are gone", views)
+	}
+	srv.metricsCache.chunks.mu.Lock()
+	_, cached := srv.metricsCache.chunks.boxes["box-a"]
+	srv.metricsCache.chunks.mu.Unlock()
+	if cached {
+		t.Fatal("box-a, gone from the listing, is still in the chunk cache")
+	}
+	s.counts()
+
+	// Back under its old name.
+	writeChunk(t, s.DirStore, "box-a", metrics.HourOf(now), []metrics.Sample{sampleAt(now, 0.7)})
+	views := sweepOK(t, srv)
+	if lists, gets := s.counts(); lists != 1 || len(gets) != 1 || gets[metrics.RawKey("box-a", metrics.HourOf(now))] != 1 {
+		t.Fatalf("returning box: %d listings, raw GETs %v; want 1 and its new chunk once", lists, gets)
+	}
+	if len(views) != 2 || views[0].Box != "box-a" || views[0].CPU == nil || *views[0].CPU != 0.7 {
+		t.Fatalf("views = %+v, want box-a back at 0.7", views)
+	}
+}
+
+// TestMetricsSweepListGetInterleaving: a chunk rewritten between the LIST
+// and its GET is cached under the ETag its own GET returned, never the
+// listed one, so the next listing (which shows the new ETag) reuses it, and
+// a listing showing the old ETag or any other re-reads it. A failed GET
+// leaves the previous entry as it was.
+func TestMetricsSweepListGetInterleaving(t *testing.T) {
+	srv, s := newChunkCountingFixture(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	hour := metrics.HourOf(now)
+	key := metrics.RawKey("box-a", hour)
+
+	writeChunk(t, s.DirStore, "box-a", hour, []metrics.Sample{sampleAt(now, 0.2)}) // ETag B
+	_, etagB, err := s.DirStore.Get(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.afterList = func() {
+		writeChunk(t, s.DirStore, "box-a", hour, []metrics.Sample{sampleAt(now, 0.8)}) // ETag C
+	}
+	views := sweepOK(t, srv)
+	_, etagC, err := s.DirStore.Get(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if etagB == etagC {
+		t.Fatal("fixture: the rewrite did not change the ETag")
+	}
+	e, ok := cachedChunk(srv, "box-a", key)
+	if !ok || e.etag != etagC || len(e.samples) != 1 || *e.samples[0].Host.CPUFrac != 0.8 {
+		t.Fatalf("cached %+v (%v); want C's samples under C's ETag %s, not the listed %s", e, ok, etagC, etagB)
+	}
+	if views[0].CPU == nil || *views[0].CPU != 0.8 {
+		t.Fatalf("CPU = %v, want what the GET read (0.8)", views[0].CPU)
+	}
+	s.counts()
+
+	// The listing now shows C: reused.
+	sweepOK(t, srv)
+	if _, gets := s.counts(); totalGets(gets) != 0 {
+		t.Fatalf("listing shows the cached ETag, raw GETs %v; want none", gets)
+	}
+	// A listing showing B (or anything else) re-reads.
+	for _, listed := range []string{etagB, `"something-else"`} {
+		s.listed[key] = listed
+		sweepOK(t, srv)
+		if _, gets := s.counts(); gets[key] != 1 {
+			t.Fatalf("listing shows %s, raw GETs %v; want %s re-read", listed, gets, key)
+		}
+	}
+
+	// A failed GET leaves the entry as it was.
+	before, _ := cachedChunk(srv, "box-a", key)
+	s.listed[key] = `"moved"`
+	s.getErr[key] = errors.New("bucket said no")
+	if _, _, err := srv.sweepAll(ctx); err == nil {
+		t.Fatal("sweep succeeded despite a failed GET")
+	}
+	after, ok := cachedChunk(srv, "box-a", key)
+	if !ok || !reflect.DeepEqual(before, after) {
+		t.Fatalf("a failed GET touched the cache: before %+v, after %+v (%v)", before, after, ok)
+	}
+}
+
+// storeOnly hides every optional interface the bucket answers: what the
+// sweep sees from a store that is not an ETagLister.
+type storeOnly struct {
+	release.Store
+	gets atomic.Int64
+}
+
+func (s *storeOnly) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if strings.Contains(key, "/raw/") {
+		s.gets.Add(1)
+	}
+	return s.Store.Get(ctx, key)
+}
+
+// TestMetricsSweepWithoutETagLister: a bucket without ETag listings is swept
+// as it always was, every one of the 48 hours GET for each box on every
+// sweep, and renders exactly what the ETag sweep renders from the same
+// bucket.
+func TestMetricsSweepWithoutETagLister(t *testing.T) {
+	withETags, rel := newMetricsFixture(t)
+	if _, ok := rel.(release.ETagLister); !ok {
+		t.Fatal("fixture: the DirStore does not answer ListETags")
+	}
+	plain := &storeOnly{Store: rel}
+	without := newServerOn(t, plain)
+	seedTiedHours(t, rel)
+
+	want := sweepOK(t, withETags)
+	for i := range 2 {
+		got := sweepOK(t, without)
+		if n := plain.gets.Swap(0); n != 2*metricsSweepHours {
+			t.Fatalf("sweep %d: %d raw GETs, want %d (48 hours for each of 2 boxes)", i, n, 2*metricsSweepHours)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("sweep %d renders differently without ETags:\ngot  %+v\nwant %+v", i, got, want)
+		}
+	}
+	without.metricsCache.chunks.mu.Lock()
+	n := len(without.metricsCache.chunks.boxes)
+	without.metricsCache.chunks.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("the fallback sweep filled the chunk cache (%d boxes)", n)
 	}
 }

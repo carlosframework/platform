@@ -102,17 +102,25 @@ var (
 	_ BatchDeleter = (*S3Store)(nil)
 )
 
-// DeleteKeys loops Delete; a missing key is success.
+// DeleteKeys deletes key by key, bumping the index after each as Delete
+// does; a missing key is success. It counts one DeleteObjects per 1,000
+// keys, the requests S3Store would send, and none for a chunk the context
+// stopped before it began.
 func (d *DirStore) DeleteKeys(ctx context.Context, keys []string) error {
 	failed := map[string]error{}
-	for _, k := range uniqueKeys(keys, failed) {
+	for i, k := range uniqueKeys(keys, failed) {
 		if err := ctx.Err(); err != nil {
 			failed[k] = err
 			continue
 		}
-		if err := d.Delete(ctx, k); err != nil {
-			failed[k] = err
+		if i%s3DeleteBatch == 0 {
+			d.Requests.Count(opDeleteObjects, "")
 		}
+		if err := d.deleteRaw(ctx, k); err != nil {
+			failed[k] = err
+			continue
+		}
+		d.bump(ctx, k)
 	}
 	return batchResult(failed)
 }

@@ -14,9 +14,10 @@
 // provider is one entry; nothing else in the codebase changes.
 //
 // Deliberately NOT covered: litestream's replica client, which builds its own
-// S3 client we cannot decorate. It needs none of the quirks here — it writes
-// LTX files with unconditional PUTs — and its own provider auto-detection
-// already handles the universal settings when an Endpoint is set. The leaser
+// S3 client. It needs none of the quirks here — it writes LTX files with
+// unconditional PUTs — and its own provider auto-detection already handles
+// the universal settings when an Endpoint is set. The lease gives it only the
+// request meter, through ReplicaClient.ClientOptions. The leaser
 // is different: it takes a ready-made client (lss3.Leaser.SetClient), which is
 // exactly how the If-Match quirk below reaches it.
 package s3compat
@@ -32,6 +33,8 @@ import (
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go/middleware"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+
+	"github.com/carlosframework/platform/internal/s3meter"
 )
 
 // Endpoint reports the CARLOS_S3_ENDPOINT override, or "" for stock AWS. Read
@@ -61,10 +64,14 @@ func EndpointHost() string {
 }
 
 // Options returns the S3 client option every CARLOS S3 client should apply.
-// With no override it is a NO-OP — the flagship's pure-AWS path must stay
-// byte-identical, so nothing here may touch a client that talks to real S3.
+// It always adds the request meter (s3meter), which counts requests and
+// changes none. Everything else is endpoint-only: with no override the
+// flagship's pure-AWS requests must stay byte-identical, so nothing else here
+// may touch a client that talks to real S3.
 func Options() func(*awss3.Options) {
+	meter := s3meter.Option()
 	return func(o *awss3.Options) {
+		meter(o)
 		ep := Endpoint()
 		if ep == "" {
 			return

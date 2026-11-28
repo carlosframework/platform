@@ -2,8 +2,10 @@ package s3compat
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -11,6 +13,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go/middleware"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
+
+	"github.com/carlosframework/platform/internal/s3meter"
 )
 
 // recorder is a fake S3 that records the conditional headers it was sent.
@@ -120,7 +126,8 @@ func TestUnquotedIfMatch_RewriteIsSigned(t *testing.T) {
 }
 
 // TestOptions_NoOpWithoutEndpoint is the flagship guard: on stock AWS this
-// package must change nothing at all, including registering no middleware.
+// package must change nothing on the wire. The only middleware it adds is
+// the request meter, which counts requests and changes none.
 func TestOptions_NoOpWithoutEndpoint(t *testing.T) {
 	t.Setenv("CARLOS_S3_ENDPOINT", "")
 	t.Setenv("CARLOS_S3_QUIRKS", "")
@@ -134,8 +141,8 @@ func TestOptions_NoOpWithoutEndpoint(t *testing.T) {
 	if o.UsePathStyle {
 		t.Error("UsePathStyle = true, want false on stock AWS")
 	}
-	if len(o.APIOptions) != 0 {
-		t.Errorf("APIOptions = %d, want 0 — no quirk middleware on stock AWS", len(o.APIOptions))
+	if got, want := middlewareIDs(t, o), middlewareIDs(t, meterOnly()); !slices.Equal(got, want) || len(want) == 0 {
+		t.Errorf("middleware = %q, want only the meter's %q — no quirk middleware on stock AWS", got, want)
 	}
 	if o.RequestChecksumCalculation != 0 {
 		t.Errorf("RequestChecksumCalculation = %v, want the SDK default on stock AWS", o.RequestChecksumCalculation)
@@ -160,8 +167,12 @@ func TestOptions_UniversalSettingsUnderEndpoint(t *testing.T) {
 	if o.RequestChecksumCalculation != aws.RequestChecksumCalculationWhenRequired {
 		t.Error("RequestChecksumCalculation should be when-required under an override")
 	}
-	if len(o.APIOptions) != 1 {
-		t.Errorf("APIOptions = %d, want 1 (the Hetzner If-Match quirk matched by host)", len(o.APIOptions))
+	got := middlewareIDs(t, o)
+	want := append(middlewareIDs(t, meterOnly()), "2:carlosUnquoteIfMatch")
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("middleware = %q, want %q (the meter and the Hetzner If-Match quirk matched by host)", got, want)
 	}
 }
 
@@ -232,4 +243,37 @@ func TestQuirkNamesAreUnique(t *testing.T) {
 		}
 		seen[q.Name] = true
 	}
+}
+
+func meterOnly() awss3.Options {
+	var o awss3.Options
+	s3meter.Option()(&o)
+	return o
+}
+
+// middlewareIDs is every middleware o's APIOptions add to a stack, by step,
+// over a stack holding only the SDK's "Retry" (the meter inserts after it).
+func middlewareIDs(t *testing.T, o awss3.Options) []string {
+	t.Helper()
+	stack := middleware.NewStack("test", smithyhttp.NewStackRequest)
+	retry := middleware.FinalizeMiddlewareFunc("Retry", func(ctx context.Context, in middleware.FinalizeInput, next middleware.FinalizeHandler) (middleware.FinalizeOutput, middleware.Metadata, error) {
+		return next.HandleFinalize(ctx, in)
+	})
+	if err := stack.Finalize.Add(retry, middleware.After); err != nil {
+		t.Fatal(err)
+	}
+	for _, fn := range o.APIOptions {
+		if err := fn(stack); err != nil {
+			t.Fatalf("APIOptions: %v", err)
+		}
+	}
+	var ids []string
+	for step, list := range [][]string{stack.Initialize.List(), stack.Serialize.List(), stack.Build.List(), stack.Finalize.List(), stack.Deserialize.List()} {
+		for _, id := range list {
+			if id != "Retry" {
+				ids = append(ids, fmt.Sprintf("%d:%s", step, id))
+			}
+		}
+	}
+	return ids
 }

@@ -1,0 +1,11 @@
+internal/host/agent.go:runAgent	The log and error shipping goroutines move unchanged into startLogLoops (internal/host/logloops.go), which also starts s3meter.LogEvery on the agent's context: an hourly log line of the process's in-memory S3 request counts. Same sinks, same label; adds no read.
+internal/hostfence/writer.go:OpenRootFenceStore	The fence store's S3 client gains s3meter.Option(), which counts requests in SDK middleware (one in-memory counter per attempt by operation and key class) and changes no request; same credentials file read, same bucket and role; adds no read.
+internal/release/store.go:DirStore.Open	Counts one GetObject on the store's optional RequestCounter (in memory; nil counts nothing) before the unchanged open; adds no read.
+internal/release/store.go:DirStore.ListETags	Counts the listing's pages on the optional in-memory RequestCounter after the unchanged walk; adds no read.
+internal/release/store.go:DirStore.ListSizes	Counts the listing's pages on the optional in-memory RequestCounter after the unchanged walk; adds no read.
+internal/release/store.go:DirStore.getRaw	Get's body moved here unchanged (same path check and ReadFile) so Get and GetIfChanged count one GetObject each and the change-index bump is not double counted; no read beyond Get's existing one.
+internal/release/store.go:DirStore.listDirsRaw	ListDirs' body moved here unchanged (same path check and ReadDir) so ListDirs can count its pages; no read beyond ListDirs' existing one.
+internal/release/store.go:DirStore.listModRaw	ListMod's body moved here unchanged (same lock, WalkDir, prefix filter and .tmp exclusion) so ListMod, List and ListPage each count what they return; no read beyond ListMod's existing one.
+internal/release/store.go:DirStore.Get	Now counts one GetObject on the optional in-memory RequestCounter and calls getRaw, which holds its unchanged read.
+internal/release/store.go:DirStore.ListDirs	Now normalises the prefix as before, calls listDirsRaw, which holds its unchanged read, and counts the pages.
+internal/release/store.go:DirStore.ListMod	Now calls listModRaw, which holds its unchanged walk, and counts the pages.

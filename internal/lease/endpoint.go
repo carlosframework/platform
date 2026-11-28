@@ -29,6 +29,7 @@ import (
 	"github.com/carlosframework/platform/internal/rootaws"
 
 	"github.com/carlosframework/platform/internal/s3compat"
+	"github.com/carlosframework/platform/internal/s3meter"
 )
 
 // s3Endpoint reports the CARLOS_S3_ENDPOINT override, or "" for stock AWS.
@@ -145,6 +146,7 @@ func newReplicaClientForUID(bucket, prefix, region string, euid int, offcloud fu
 	c.Bucket = bucket
 	c.Path = prefix
 	c.Region = region
+	c.ClientOptions = []func(*awss3.Options){s3meter.Option()}
 	if ep := s3Endpoint(); ep != "" {
 		c.Endpoint = ep
 		c.ForcePathStyle = true

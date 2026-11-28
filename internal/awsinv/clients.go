@@ -20,6 +20,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/resourcegroupstaggingapi"
 	"github.com/aws/aws-sdk-go-v2/service/route53"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/carlosframework/platform/internal/s3meter"
 )
 
 // The narrow interfaces exist so the mappings can be tested against fakes
@@ -284,7 +285,7 @@ func factoryFor(cfg aws.Config) Factory {
 		}
 		return Clients{
 			EC2:        newEc2Methods(ec2.NewFromConfig(c)),
-			S3:         newS3Methods(s3.NewFromConfig(c)),
+			S3:         newS3Methods(s3.NewFromConfig(c, s3meter.Option())),
 			Route53:    newRoute53Methods(route53.NewFromConfig(c)),
 			IAM:        newIamMethods(iam.NewFromConfig(c)),
 			CloudWatch: newCloudwatchMethods(cloudwatch.NewFromConfig(c)),

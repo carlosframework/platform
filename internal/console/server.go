@@ -1632,6 +1632,19 @@ type Server struct {
 	relayHolder   string
 	relayHeld     atomic.Bool
 	relayAppLocks sync.Map
+	// relayEpoch counts relayInputsMoved: the lease found newly ours (at
+	// start, or regained after another console held it) and every console
+	// write to a reconcile input outside apps/. relayGate is the background
+	// reconcile's memory of its last full pass, the epoch it ran under
+	// included, so the first tick of a new epoch runs in full (relayops.go
+	// relayReconcileTick). Zero values are ready.
+	relayEpoch atomic.Uint64
+	relayGate  relayReconcileGate
+	// changeWatch is the change-index watch the record view polls, set by
+	// SetChangeWatch with it when CARLOS_CHANGE_INDEX=read arms the view; the
+	// relay reconcile reads it to skip ticks with nothing moved under apps/.
+	// nil (disarmed) is a full reconcile every tick.
+	changeWatch *release.ChangeWatch
 	// appLocks and acctLocks are the temporary-app lifecycle locks
 	// (applocks.go). Zero values are ready.
 	appLocks  keyedLocks
@@ -2311,6 +2324,13 @@ func consolePerfSkip(r *http.Request) bool {
 	}
 	return false
 }
+
+// SetChangeWatch hands the relay's background reconcile the change-index
+// watch the record view polls (S3 polling part 2 §3.2, #336), so a tick
+// with nothing moved under apps/ costs one conditional read. serve calls it
+// once, beside SetRecordView and with that view's watch, before StartRelay;
+// nil leaves the reconcile running in full on every tick.
+func (s *Server) SetChangeWatch(w *release.ChangeWatch) { s.changeWatch = w }
 
 // PerfGroups summarises the requests the console has measured, by route
 // pattern and method.
@@ -5569,6 +5589,15 @@ func (s *Server) claimAppWith(ctx context.Context, acct *Account, name, addr, pl
 	}
 	if s.beforeClaimInsert != nil {
 		s.beforeClaimInsert()
+	}
+	// Adopting existing objects makes their app live again (a relay record
+	// the reconcile skipped while the app had no row converges now), and a
+	// placement chooses the key the relay seals CARLOS_RELAY to: both are
+	// relay reconcile inputs outside apps/. The signal follows the last of
+	// the row and placement writes on every return from here, a failed or
+	// partial one included.
+	if adoptingExistingApp || placement != "" {
+		defer s.relayInputsMoved(ctx)
 	}
 	created, err := s.createClaimAppRow(ctx, acct, name, func(st *Store) (bool, error) {
 		if temporary {

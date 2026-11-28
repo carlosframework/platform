@@ -1095,12 +1095,24 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 	if s.replicaFloorHooks.placeAfterCheck != nil {
 		s.replicaFloorHooks.placeAfterCheck(acct.Sqid, app)
 	}
+	// The placement chooses the key the relay reconcile seals the app's
+	// CARLOS_RELAY to (relaySealKey), and neither the column nor the legacy
+	// rows clearLegacyPlacement clears are under apps/. The signal follows
+	// the LAST write that can change the effective placement, on every
+	// return from here, a failed or partial one included (a column write
+	// can commit and still answer an error): a reconcile that saw it before
+	// the rows were cleared would seal to the old fleet's key and
+	// acknowledge the move.
+	defer s.relayInputsMoved(ctx)
 	switch ok, err := s.store.setAppPlacementIfNameLocked(ctx, acct.ID, app, admitted, target); {
 	case err != nil:
 		log.Printf("console: place %s/%s: set placement: %v", acct.Sqid, app, err)
 		return http.StatusInternalServerError, "could not record placement — try again"
 	case !ok:
 		return http.StatusConflict, appRegionSetCopy.Changed
+	}
+	if placeColumnWritten != nil {
+		placeColumnWritten(acct.Sqid, app)
 	}
 	if target == "" {
 		if status, msg := clearLegacyPlacement(reg, acct.Sqid, app); status != 0 {
@@ -1840,6 +1852,12 @@ func (s *Server) handleFleetTagBoxPage(w http.ResponseWriter, r *http.Request) {
 // app locks, so a test can change the name under a request that holds no
 // lock (the backfillPlacementLocked precedent, sealkey.go).
 var placeAdmitted func(sqid, app string)
+
+// placeColumnWritten, when set (tests only; nil in production), runs in
+// placeAppTarget after the placement column is written and before an
+// unplace clears the legacy rows, so a test can run another console's relay
+// tick between the two writes.
+var placeColumnWritten func(sqid, app string)
 
 // placeCheckFailed is the place door's 502 when the app's row cannot be
 // read: the sentence the instance and sidecar doors already say.
