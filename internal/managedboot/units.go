@@ -96,6 +96,12 @@ var MaintenanceUnits = []string{
 	"carlos-mailer.service",
 	"carlos-mailer.socket",
 	"carlos-mailer-arm.path",
+	// The box-local pusher (platform push submission, Task 1), the
+	// mailer's shape: its agent-only socket and arming path run no tenant
+	// code and serve only apps, which cannot run before admission.
+	"carlos-pusher.service",
+	"carlos-pusher.socket",
+	"carlos-pusher-arm.path",
 }
 
 // unitSuffixes are the systemd unit types a published unit file can be.

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
-
 )
 
 // Forwarder hands a stamped request to the pusher and returns its answer:

@@ -85,6 +85,10 @@ func TestTopLevelWordsUnchanged(t *testing.T) {
 		"platform",
 		// Media conversion (plan 2, Task 10).
 		"media",
+		// Platform push submission: the box-local pusher (Task 1) and an
+		// app's push status and pause (Task 5).
+		"pusher",
+		"push",
 	}
 	var got []string
 	for _, c := range commandRoot().Children {

@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-
 )
 
 const testToken = "c0ffee00deadbeef0badf00d5ca1ab1e0ddba11c0ffee00deadbeef0badf00d5"
