@@ -95,7 +95,7 @@ import (
 var (
 	mintDoors   = []string{"/instance-token", "/door-keys", "/api/cli/services/", "/email/credentials"}
 	fleetDoors  = []string{"/api/cli/fleets/"}
-	policyDoors = []string{"/instances-manifest", "/{app}/updates", "/{app}/routes", "/email/pause", "/build-probe", "/{app}/swap", "/{app}/policy", "/{app}/interactive"}
+	policyDoors = []string{"/instances-manifest", "/{app}/updates", "/{app}/routes", "/email/pause", "/push/pause", "/build-probe", "/{app}/swap", "/{app}/policy", "/{app}/interactive"}
 	systemDoors = []string{"/api/cli/system/"}
 )
 
@@ -236,6 +236,9 @@ var closedDoors = []string{
 	// It also raises the daily cap in the same request, which is an
 	// authority grant rather than a runtime toggle.
 	"POST /api/cli/apps/{account}/{app}/email/pause",
+	// The push brake (platform push submission Task 5): a platform
+	// operator's, a person, which no service principal can be.
+	"POST /api/cli/apps/{account}/{app}/push/pause",
 	// Applying for and deciding an account-level storage entitlement are
 	// person-only acts. An admin service credential belongs to an app and may
 	// neither speak for the account owner nor grant its account permission to

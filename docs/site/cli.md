@@ -2797,6 +2797,22 @@ or pinning a build without `--mail submit` is refused. The app-level SMTP
 user goes a week after its key stops being used. `submission off` delivers
 the SMTP credential again. Both restart the app's instances.
 
+### carlos push
+
+Apps send Apple push notifications through the platform. The platform holds the Apple signing key, and an app's instances never do. An instance posts each notification to its own box, and the box sends it to Apple and reports the result.
+
+```
+carlos push status --app shop
+carlos push pause --app shop
+carlos push resume --app shop
+```
+
+`status` shows whether the app's push notifications are on or paused, and which boxes hosting the app are set up to send them. A box that is not set up refuses every notification until an operator sets it up.
+
+`pause` tells the app's instances to stop sending after they read the pause record, and `resume` tells them to start again. A box that cannot read the pause keeps sending until it can. An operator can also stop push directly on one box by disarming push on that box. Both are for platform operators. While an app is paused, its instances are told to try again later.
+
+The platform operator who holds the key decides which Apple app identifiers an app may use. See the push setup guide.
+
 ### carlos ledger
 
 Append-only hash-chained ledgers an app can publish. `append` adds one JSON

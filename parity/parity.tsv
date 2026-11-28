@@ -151,6 +151,10 @@ email-rotate	email	gap	email rotate		wp-email-storage
 email-submission	email	gap	email submission on ; email submission off		wp-email-storage		Switches an app to sending through the box: no SMTP credential in its instances.
 email-pause	email	operator	email pause ; email resume				Operator only: pause and resume need a console operator on the mail-operator allowlist (CARLOS_MAIL_OPERATORS).
 
+# push
+push-status	push	gap	push status		wp-settings		Shows whether an app's push is paused and which boxes hosting it are set up to send.
+push-pause	push	operator	push pause ; push resume				Operator only: pause and resume need a platform operator.
+
 # relay
 relay	relay	gap	relay enable ; relay status ; relay disable ; relay adopted		wp-fleets-relay		
 

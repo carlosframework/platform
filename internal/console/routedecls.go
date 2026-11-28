@@ -1409,6 +1409,13 @@ var routeDecls = []routeDecl{
 	{Pattern: "POST /api/cli/apps/{account}/{app}/email/credentials", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIEmailCredentialsCreate},
 	{Pattern: "DELETE /api/cli/apps/{account}/{app}/email/credentials/{name}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIEmailCredentialsRevoke},
 	{Pattern: "POST /api/cli/apps/{account}/{app}/email/pause", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIEmailPause},
+	// The push doors (apipush.go, platform push submission Task 5). Status
+	// is a member's read, Admin as email's status is. The pause is the
+	// operator's brake on an app's push, and like email's it is closed to
+	// every service role: it checks for a person who is a platform
+	// operator, which no service principal can be.
+	{Pattern: "GET /api/cli/apps/{account}/{app}/push", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIPushStatus},
+	{Pattern: "POST /api/cli/apps/{account}/{app}/push/pause", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIPushPause},
 }
 
 // registerDecls is THE loop: every declaration match accepts and whose gate
