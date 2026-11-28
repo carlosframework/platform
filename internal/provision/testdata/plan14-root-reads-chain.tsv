@@ -309,3 +309,4 @@ plan14-root-reads-s3-polling-3.tsv	5933c519749247288b20f5d6e2398879ac7209d1bfeff
 plan14-root-reads-sec-console-dos.tsv	5933c519749247288b20f5d6e2398879ac7209d1bfeff2fb0d93d14b426f9e2f
 plan14-root-reads-hunt-release-chain-integrity.tsv	ed1957bc7d18714e39984e757b73b8c590f1a2a924ca35e20e9041fc09f2ca78
 plan14-root-reads-moved-at-floor-v0-44-1.tsv	ed1957bc7d18714e39984e757b73b8c590f1a2a924ca35e20e9041fc09f2ca78
+plan14-root-reads-gvisor-slice2-explicit-mode.tsv	ed1957bc7d18714e39984e757b73b8c590f1a2a924ca35e20e9041fc09f2ca78

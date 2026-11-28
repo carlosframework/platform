@@ -31,23 +31,14 @@ func TestParseExecSandbox(t *testing.T) {
 }
 
 func TestResolveExecSandbox(t *testing.T) {
-	if AutoDemoGVisor {
-		t.Fatal("auto rollout is not authorized")
-	}
-	for _, demo := range []bool{false, true} {
-		for _, on := range []bool{false, true} {
-			for _, configured := range []Configured{Auto, Systemd, GVisor} {
-				want := EffectiveSystemd
-				if configured == GVisor || configured == Auto && demo && on {
-					want = EffectiveGVisor
-				}
-				if got := resolve(configured, demo, on); got != want {
-					t.Errorf("%s/%v/%v: %s", configured, demo, on, got)
-				}
-			}
-		}
-		if Resolve(Auto, demo) != EffectiveSystemd {
-			t.Fatal("shipped auto changed")
+	// auto never means gvisor (gVisor flagship plan, slice 2): a demo box
+	// states its mode, and Configure refuses one that does not.
+	for _, tc := range []struct {
+		configured Configured
+		want       Effective
+	}{{Auto, EffectiveSystemd}, {Systemd, EffectiveSystemd}, {GVisor, EffectiveGVisor}} {
+		if got := Resolve(tc.configured); got != tc.want {
+			t.Errorf("%s: %s", tc.configured, got)
 		}
 	}
 }

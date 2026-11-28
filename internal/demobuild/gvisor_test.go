@@ -229,7 +229,7 @@ func TestGVisorBuildUnitReadback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	start := "ExecStart=" + execsandbox.RunscPath(pin) + " --root=/run/carlos-runsc --ignore-cgroups --network=none --host-uds=create --overlay2=none run --bundle /run/carlos-control/oci/" + l.id + " " + l.id + "\n"
+	start := "ExecStart=" + execsandbox.RunscPath(pin) + " --root=/run/carlos-runsc --ignore-cgroups --network=none --host-uds=create --overlay2=none --platform=systrap --directfs=true run --bundle /run/carlos-control/oci/" + l.id + " " + l.id + "\n"
 	if !strings.Contains(drop, start) {
 		t.Fatalf("changed build recipe: %s", drop)
 	}
@@ -265,7 +265,7 @@ func TestGVisorBuildUnitReadback(t *testing.T) {
 			}
 		})
 	}
-	for _, change := range [][2]string{{"--overlay2=none", "--overlay2=root:memory"}, {"--network=none", "--network=host"}, {"--bundle ", "--bundle '/"}, {"StandardOutput=append:", "StandardOutput=truncate:"}, {"/diagnostics", "/elsewhere"}, {"ExecStop=\n", "ExecStop=/bin/true\n"}} {
+	for _, change := range [][2]string{{"--overlay2=none", "--overlay2=root:memory"}, {"--network=none", "--network=host"}, {"--platform=systrap", "--platform=kvm"}, {" --platform=systrap", ""}, {"--directfs=true", "--directfs=false"}, {" --directfs=true", ""}, {"--bundle ", "--bundle '/"}, {"StandardOutput=append:", "StandardOutput=truncate:"}, {"/diagnostics", "/elsewhere"}, {"ExecStop=\n", "ExecStop=/bin/true\n"}} {
 		if gvisorBuildSource(strings.ReplaceAll(drop, change[0], change[1]), l) == nil {
 			t.Fatal("accepted source mutation", change)
 		}

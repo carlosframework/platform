@@ -395,6 +395,10 @@ func sandboxWord(value string) string {
 	return value
 }
 
+// execSandboxUnsetLine is the exec-sandbox line of a demo box that names
+// no sandbox (gVisor flagship plan, slice 2.1).
+const execSandboxUnsetLine = "unset on a demo box"
+
 func printExecSandboxStatus(w io.Writer, boxes []statusLayoutBox) {
 	sorted := append([]statusLayoutBox(nil), boxes...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Box < sorted[j].Box })
@@ -404,6 +408,10 @@ func printExecSandboxStatus(w io.Writer, boxes []statusLayoutBox) {
 			fmt.Fprintf(w, "%s exec-sandbox: unknown (stale report)\n", b.Box)
 		case b.ExecSandbox == nil:
 			fmt.Fprintf(w, "%s exec-sandbox: unknown\n", b.Box)
+		case b.ExecSandbox.Configured == "unset":
+			// Root says so only for a demo box whose host.env names no
+			// sandbox: it admits no demos until it says gvisor or systemd.
+			fmt.Fprintf(w, "%s exec-sandbox: %s\n", b.Box, execSandboxUnsetLine)
 		default:
 			s := b.ExecSandbox
 			fmt.Fprintf(w, "%s exec-sandbox: configured=%s effective=%s ready=%t", b.Box, sandboxWord(s.Configured), sandboxWord(s.Effective), s.Ready)

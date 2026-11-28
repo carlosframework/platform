@@ -2,8 +2,36 @@
 
 Set `CARLOS_EXEC_SANDBOX=gvisor` only on a box where `carlos status --layout` already displays the exec-sandbox line. A binary without exec-sandbox support cannot enforce this setting. A bootstrap or reimage from a release pointer that predates this change with gvisor retained is outside this rollout. Keep this setting in internal operator material.
 
-This rollout covers the dev demo box. The flagship is out of scope. `auto` still
-selects systemd; changing that default needs a separate change.
+This rollout covers the dev demo box. The flagship is out of scope. A demo box
+must set `CARLOS_EXEC_SANDBOX` to `gvisor` or `systemd`. Unset or `auto` admits
+no demos and no builds, and the box's exec-sandbox line in `carlos status
+--layout` reads `unset on a demo box`.
+
+## Before and after the release that requires an explicit sandbox
+
+That release still reaches the flagship, so its demo box must say `systemd`
+before it rolls.
+
+On the flagship demo box, through SSM and as root, before the release rolls:
+
+1. Back up the file: `cp -p /etc/carlos/host.env /etc/carlos/host.env.bak-<date>`.
+2. Append the line: `printf 'CARLOS_EXEC_SANDBOX=systemd\n' >> /etc/carlos/host.env`.
+3. Check that the line is there once and the file is still root's with mode
+   0600: `grep -c '^CARLOS_EXEC_SANDBOX=' /etc/carlos/host.env` prints `1`,
+   and `stat -c '%U %a' /etc/carlos/host.env` prints `root 600`.
+4. Roll the box before the console. If the console rolls first, expect one
+   demo_sandbox incident until the box reports `systemd`.
+
+On dev, right after the roll, set the intent to match the dev box, which
+already says `gvisor`:
+
+```sh
+carlos system demos sandbox-intent gvisor
+```
+
+Run `carlos auth login` and approve it first: the command must run within
+5 minutes of the confirmation you give at that approval. Until the intent says `gvisor`,
+demo_sandbox fires for the dev box.
 
 ## Prepare the release and approval
 

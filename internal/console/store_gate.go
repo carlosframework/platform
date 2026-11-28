@@ -231,7 +231,7 @@ var claimSQLTables = map[string]claimSQLTable{
 	"demo_apps":             {Account: "account_id", App: "app", Refuse: "anonymous demos require claims mode off"},
 	"demo_admissions":       {NonApp: "anonymous attempt budget, keyed by salted IP hash and time; names no app"},
 	"demo_spent_tokens":     {NonApp: "spent credential hashes, refusal reasons and retention times only; names no app and grants no authority"},
-	"demo_settings":         {NonApp: "deployment salt for anonymous admission; names no app"},
+	"demo_settings":         {NonApp: "deployment salt for anonymous admission and the demo boxes' sandbox intent; names no app"},
 	"getting_started_marks": {NonApp: "personal onboarding checklist marks keyed by account and address; grants no app authority"},
 	"app_stars":             {NonApp: "personal bookmarks keyed by account, address and app lifetime; grants no app authority"},
 	// ---- app-scoped: gated ----

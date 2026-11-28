@@ -287,6 +287,7 @@ system cancel-activation	operator	-	-	-	-	-
 system db-worker	box-local	-	-	-	-	-
 system demos reports	operator	-	-	-	-	-
 system demos reports resolve	operator	-	-	-	-	-
+system demos sandbox-intent	operator	-	-	-	-	-
 system demos serving	operator	-	-	-	-	-
 system demos status	operator	-	-	-	-	-
 system demos takedown	operator	-	-	-	-	-

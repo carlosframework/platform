@@ -147,3 +147,63 @@ func TestSystemDemosReports(t *testing.T) {
 		}
 	}
 }
+
+// TestSystemDemosSandboxIntent (gVisor flagship plan, slice 2.3): carlos
+// system demos sandbox-intent gvisor|systemd sends the intent to the
+// console's door and says what it is now; anything else is a usage error,
+// and the console's refusal is shown as it said it.
+func TestSystemDemosSandboxIntent(t *testing.T) {
+	bin := buildCarlos(t)
+	var mu sync.Mutex
+	var requests []string
+	status, body := 200, `{"intent":"gvisor"}`
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		requests = append(requests, r.Method+" "+r.URL.RequestURI()+" "+string(b))
+		w.WriteHeader(status)
+		io.WriteString(w, body)
+	}))
+	defer ts.Close()
+	cred := filepath.Join(t.TempDir(), "credentials")
+	raw, _ := json.Marshal(map[string]any{"version": 1, "credentials": []any{map[string]string{"console": ts.URL, "address": "owner@example.com", "token": "tok-owner"}}})
+	if err := os.WriteFile(cred, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) (string, int) {
+		cmd := exec.Command(bin, append([]string{"system", "demos", "sandbox-intent"}, args...)...)
+		cmd.Env = carlosTestEnv(t, "CARLOS_CREDENTIALS="+cred)
+		cmd.Dir = t.TempDir()
+		b, err := cmd.CombinedOutput()
+		if err == nil {
+			return string(b), 0
+		}
+		if e, ok := err.(*exec.ExitError); ok {
+			return string(b), e.ExitCode()
+		}
+		t.Fatal(err)
+		return "", -1
+	}
+	if out, code := run("help"); code != 0 || out != systemDemosSandboxIntentHelp+"\n" {
+		t.Fatalf("help: code=%d output=%q", code, out)
+	}
+	out, code := run("gvisor")
+	mu.Lock()
+	got := requests[len(requests)-1]
+	mu.Unlock()
+	if code != 0 || out != "Demo sandbox intent: gvisor\n" || got != `PUT /api/cli/system/demos/sandbox-intent {"intent":"gvisor"}` {
+		t.Fatalf("gvisor: code=%d %q; request %q", code, out, got)
+	}
+	for _, args := range [][]string{{}, {"auto"}, {"GVISOR"}, {"gvisor", "systemd"}, {"systemd", "--registry", "x.db"}} {
+		if out, code := run(args...); code != 2 || !strings.Contains(out, systemDemosInvalid) {
+			t.Fatalf("usage %v: %d %s", args, code, out)
+		}
+	}
+	mu.Lock()
+	status, body = 403, `{"error":"Changing the demo sandbox needs a fresh sign-in."}`
+	mu.Unlock()
+	if out, code := run("systemd"); code != 1 || !strings.Contains(out, "Changing the demo sandbox needs a fresh sign-in.") {
+		t.Fatalf("refused: %d %s", code, out)
+	}
+}

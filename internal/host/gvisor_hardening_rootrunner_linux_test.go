@@ -91,7 +91,7 @@ func (f *gvisorFixture) start(kind string) string {
 		}
 		debugFlags = " --debug --debug-log=" + logDir + "/ --debug-log-format=text"
 	}
-	body := strings.Join(lines, "\n") + "\n" + gvisorCandidateHardening + "\nExecStartPre=-" + f.runtime + " --root=/run/carlos-runsc delete -force " + id + "\nExecStart=" + f.runtime + " --root=/run/carlos-runsc --ignore-cgroups --network=none --host-uds=create --overlay2=none" + debugFlags + " run --bundle " + bundle + " " + id + "\n"
+	body := strings.Join(lines, "\n") + "\n" + gvisorCandidateHardening + "\nExecStartPre=-" + f.runtime + " --root=/run/carlos-runsc delete -force " + id + "\nExecStart=" + f.runtime + " --root=/run/carlos-runsc --ignore-cgroups --network=none --host-uds=create --overlay2=none " + execsandbox.RunscPlatform + " " + execsandbox.RunscDirectFS + debugFlags + " run --bundle " + bundle + " " + id + "\n"
 	if kind != "build" {
 		body += "ExecStop=-" + f.runtime + " --root=/run/carlos-runsc kill " + id + " TERM\n"
 	}

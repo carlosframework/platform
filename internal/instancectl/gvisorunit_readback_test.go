@@ -68,7 +68,7 @@ func TestGVisorUnitMutations(t *testing.T) {
 				}
 			})
 		}
-		for _, pair := range [][2]string{{"--network=none", "--network=host"}, {"--overlay2=none", "--overlay2=self"}, {pin.SetID(), strings.Repeat("0", 64)}, {"--bundle ", "--bundle /bad "}, {"ignore_errors=no", "ignore_errors=yes"}, {" TERM", " KILL"}, {"--host-uds=create", "--host-uds=all"}} {
+		for _, pair := range [][2]string{{"--network=none", "--network=host"}, {"--overlay2=none", "--overlay2=self"}, {pin.SetID(), strings.Repeat("0", 64)}, {"--bundle ", "--bundle /bad "}, {"ignore_errors=no", "ignore_errors=yes"}, {" TERM", " KILL"}, {"--host-uds=create", "--host-uds=all"}, {"--platform=systrap", "--platform=ptrace"}, {" --platform=systrap", ""}, {"--directfs=true", "--directfs=false"}, {" --directfs=true", ""}} {
 			if gvisorUnitShown(strings.Replace(valid, pair[0], pair[1], 1), host, role, pin) == nil {
 				t.Fatalf("accepted %v", pair)
 			}

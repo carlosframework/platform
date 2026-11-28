@@ -1373,7 +1373,6 @@ db-no-context	internal/console	(*Store).AppCount	console.sqlHandle.QueryRow	1
 db-no-context	internal/console	(*Store).AppFlags	console.sqlHandle.QueryRow	1
 db-no-context	internal/console	(*Store).AppNameState	console.sqlHandle.QueryRow	1
 db-no-context	internal/console	(*Store).AppRows	console.sqlHandle.Query	1
-db-no-context	internal/console	(*Store).ApproveCLIAuth	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).ApproveLinkAuth	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).AppsFor	console.sqlHandle.Query	1
 db-no-context	internal/console	(*Store).AppsIncludingTrashIn	console.sqlHandle.Query	1

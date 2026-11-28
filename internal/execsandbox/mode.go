@@ -15,8 +15,9 @@ const (
 	EffectiveGVisor  Effective  = "gvisor"
 	FamilySystemd    Family     = "systemd"
 	FamilyGVisor     Family     = "gvisor"
-	// AutoDemoGVisor stays off until the flagship go-live window.
-	AutoDemoGVisor = false
+	// Unset is what root reports as configured on a demo box whose
+	// host.env names no sandbox, or says auto. It is never parsed.
+	Unset Configured = "unset"
 )
 
 var (
@@ -28,6 +29,7 @@ var (
 	ErrClaims      = errors.New("EXEC-SANDBOX-CLAIMS")
 	ErrRole        = errors.New("EXEC-SANDBOX-ROLE")
 	ErrRootfs      = errors.New("EXEC-SANDBOX-ROOTFS")
+	ErrUnset       = errors.New("EXEC-SANDBOX-UNSET")
 )
 
 func Parse(getenv func(string) string) (Configured, error) {
@@ -43,12 +45,12 @@ func Parse(getenv func(string) string) (Configured, error) {
 	}
 }
 
-func Resolve(configured Configured, demoBox bool) Effective {
-	return resolve(configured, demoBox, AutoDemoGVisor)
-}
-
-func resolve(configured Configured, demoBox, autoDemoGVisor bool) Effective {
-	if configured == GVisor || configured == Auto && demoBox && autoDemoGVisor {
+// Resolve is the effective mode: gvisor only when configured so. auto never
+// means gvisor (gVisor flagship plan, slice 2, which replaces design
+// §4.1's planned flip): a demo box must say gvisor or systemd, and
+// Configure refuses one that says neither.
+func Resolve(configured Configured) Effective {
+	if configured == GVisor {
 		return EffectiveGVisor
 	}
 	return EffectiveSystemd

@@ -257,6 +257,14 @@ var alertCopy = map[string]string{
 	"rule.mailer_unarmed.how_long":   "That app's mail fails on this server until its mailer works.",
 	"rule.mailer_unarmed.what_to_do": "Check the server's mailer: its key file, its regions and its log. The mailer runbook's arming step says how.",
 
+	// Approved by Paul's copy review 2026-11-28 (gVisor flagship plan, slice 2.3). So is
+	// rules.when.demo_sandbox in alertpages.go.
+	"rule.demo_sandbox.title":      "Demo sandbox mismatch",
+	"rule.demo_sandbox.what":       "%s can't confirm it runs demos in the intended sandbox. It runs another one, its sandbox is unset or blocked, or its report is missing or out of date.",
+	"rule.demo_sandbox.what.none":  "A demo box can't confirm it runs demos in the intended sandbox. It runs another one, its sandbox is unset or blocked, or its report is missing or out of date.",
+	"rule.demo_sandbox.how_long":   "Until it is fixed, that box may run demos outside the intended sandbox, or run none.",
+	"rule.demo_sandbox.what_to_do": "Read the box's exec-sandbox line in carlos status --layout. Set CARLOS_EXEC_SANDBOX in its host.env to match, or change the intent with carlos system demos sandbox-intent.",
+
 	"rule.seal_key.title":      "Connector key",
 	"rule.seal_key.what":       "Slack and webhook connectors cannot send because the %s cannot open the key that protects their addresses.",
 	"rule.seal_key.what.none":  "Slack and webhook connectors cannot send because the key that protects their addresses cannot be opened.",

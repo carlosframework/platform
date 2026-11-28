@@ -292,6 +292,12 @@ func (s *Store) migrateCLIAuth() error {
 		`ALTER TABLE cli_auth_requests ADD COLUMN purpose TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE cli_auth_requests ADD COLUMN link_name TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE cli_auth_requests ADD COLUMN account_id INTEGER NOT NULL DEFAULT 0`,
+		// gesture_at is the Unix time of the authentication gesture a
+		// person's login was approved under (ApproveCLIAuthGesture), and on
+		// the token collected for it; 0 is none. Only the demo
+		// sandbox-intent door reads it (demoSandboxGestureFresh).
+		`ALTER TABLE cli_auth_requests ADD COLUMN gesture_at INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE cli_tokens ADD COLUMN gesture_at INTEGER NOT NULL DEFAULT 0`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -592,10 +598,43 @@ func (s *Store) cliAuthPurpose(userCode string) string {
 // person's login only: a link request is approved by ApproveLinkAuth, with
 // an account, and is "no such code" here.
 func (s *Store) ApproveCLIAuth(userCode, address string, now time.Time) error {
-	res, err := s.db.Exec(`UPDATE cli_auth_requests SET state = ?, address = ?
+	return s.ApproveCLIAuthGesture(context.Background(), userCode, address, time.Time{}, now)
+}
+
+// ApproveCLIAuthGesture is ApproveCLIAuth that also records gesture, the
+// time of the authentication gesture the approval's step-up verified
+// (cliApprovalGesture), on the request. PollCLIAuth copies it onto the
+// token it mints, so the token carries the gesture it was approved under
+// (gesture_at). A zero gesture records none, and the token then proves no
+// gesture.
+func (s *Store) ApproveCLIAuthGesture(ctx context.Context, userCode, address string, gesture, now time.Time) error {
+	var at int64
+	if !gesture.IsZero() {
+		at = gesture.Unix()
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE cli_auth_requests SET state = ?, address = ?, gesture_at = ?
 WHERE user_code = ? AND state = ? AND expires_at >= ? AND purpose = ''`,
-		CLIAuthApproved, address, NormalizeUserCode(userCode), CLIAuthPending, now.Unix())
+		CLIAuthApproved, address, at, NormalizeUserCode(userCode), CLIAuthPending, now.Unix())
 	return decidedOne(res, err)
+}
+
+// cliApprovalGesture is when the person at rawSession made the
+// authentication gesture requireFreshAuth has just accepted for address:
+// the step-up's auth_time, read back, if it is still inside StepUpWindow
+// of now. Zero otherwise (no row, another address, too old), which an
+// approval records as no gesture.
+func (s *Store) cliApprovalGesture(ctx context.Context, rawSession, address string, now time.Time) time.Time {
+	var authTime int64
+	err := s.db.QueryRowContext(ctx, `SELECT auth_time FROM step_ups WHERE session_hash = ? AND address = ?`,
+		hashToken(rawSession), address).Scan(&authTime)
+	if err != nil || authTime == 0 {
+		return time.Time{}
+	}
+	at := time.Unix(authTime, 0)
+	if age := now.Sub(at); age < -stepUpSkew || age > StepUpWindow {
+		return time.Time{}
+	}
+	return at
 }
 
 // ApproveLinkAuth records that address approved a LINK request for the
@@ -686,10 +725,10 @@ func (s *Store) pollCLIAuth(deviceCode string, now time.Time) (cliPollResult, er
 	defer tx.Rollback()
 	hash := hashToken(deviceCode)
 	var storedHash, state, address, label, remote, purpose, linkName string
-	var expires, accountID int64
-	err = tx.QueryRow(`SELECT code_hash, state, address, label, remote_addr, expires_at, purpose, link_name, account_id
+	var expires, accountID, gestureAt int64
+	err = tx.QueryRow(`SELECT code_hash, state, address, label, remote_addr, expires_at, purpose, link_name, account_id, gesture_at
 FROM cli_auth_requests WHERE code_hash = ?`, hash).
-		Scan(&storedHash, &state, &address, &label, &remote, &expires, &purpose, &linkName, &accountID)
+		Scan(&storedHash, &state, &address, &label, &remote, &expires, &purpose, &linkName, &accountID, &gestureAt)
 	if err == sql.ErrNoRows {
 		return cliPollResult{Status: CLIAuthUnknown}, nil
 	}
@@ -721,9 +760,9 @@ FROM cli_auth_requests WHERE code_hash = ?`, hash).
 	switch purpose {
 	case "":
 		if _, err := tx.Exec(`INSERT INTO cli_tokens
-(token_hash, address, label, remote_addr, created_at, expires_at)
-VALUES (?, ?, ?, ?, ?, ?)`,
-			hashToken(raw), address, label, remote, now.Unix(), now.Add(CLITokenTTL).Unix()); err != nil {
+(token_hash, address, label, remote_addr, created_at, expires_at, gesture_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			hashToken(raw), address, label, remote, now.Unix(), now.Add(CLITokenTTL).Unix(), gestureAt); err != nil {
 			return cliPollResult{}, err
 		}
 	case cliPurposeLink:

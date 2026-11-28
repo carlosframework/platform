@@ -474,6 +474,7 @@ var demoOperatorDoors = []string{
 	"GET /api/cli/system/demos/takedown",
 	"GET /api/cli/system/demos/reports",
 	"POST /api/cli/system/demos/reports/{id}/resolve",
+	"PUT /api/cli/system/demos/sandbox-intent",
 }
 
 // domainBuyDoors are closed doors (in closedDoors) that a host-claim console

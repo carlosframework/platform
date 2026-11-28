@@ -1319,6 +1319,9 @@ var routeDecls = []routeDecl{
 	// console without host claims (gateNoHostClaim), which cannot run demos.
 	{Pattern: "GET /api/cli/system/demos", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDemosStatus},
 	{Pattern: "PUT /api/cli/system/demos/serving", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDemosServing},
+	// The demo boxes' sandbox intent (demo_sandbox_intent.go): ops owners
+	// only, from a fresh sign-in.
+	{Pattern: "PUT /api/cli/system/demos/sandbox-intent", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDemosSandboxIntent},
 	{Pattern: "POST /api/cli/system/demos/takedown", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDemosTakedown},
 	{Pattern: "GET /api/cli/system/demos/takedown", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDemosTakedownStatus},
 

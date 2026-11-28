@@ -151,7 +151,7 @@ func TestGVisorFix1StaleStateRecipe(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := "ExecStartPre=-" + execsandbox.RunscPath(pin) + " --root=/run/carlos-runsc delete -force " + id + "\n"
-		start := "ExecStart=" + execsandbox.RunscPath(pin) + " --root=/run/carlos-runsc --ignore-cgroups --network=none --host-uds=create --overlay2=none run --bundle /run/carlos-control/oci/" + id + " " + id + "\n"
+		start := "ExecStart=" + execsandbox.RunscPath(pin) + " --root=/run/carlos-runsc --ignore-cgroups --network=none --host-uds=create --overlay2=none --platform=systrap --directfs=true run --bundle /run/carlos-control/oci/" + id + " " + id + "\n"
 		if !strings.Contains(source, start) {
 			t.Fatalf("changed run recipe: %s", source)
 		}

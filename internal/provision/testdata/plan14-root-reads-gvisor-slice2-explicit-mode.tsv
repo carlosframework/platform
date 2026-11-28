@@ -1,0 +1,5 @@
+# Census overlay gvisor-slice2-explicit-mode, written by census-propose (#369). census-ruling-gvisor-slice2-explicit-mode, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-gvisor-slice2-explicit-mode.md.
+# 0 body, 0 sites, 3 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	.	a7f783a1d2b865ebf193faf9c0485bf28cb8154c4da59ae7b5c95340c39fa09f
+@coverage	internal/execsandbox	d7682308253599e7d6c90e58f30fed19aa75d5ace20aa201cd474c02a3461d2d
+@coverage	internal/instancectl	d013cec2669b0cbf7b3422df6450d96610d708d3e90b1d0f9e0c2922cc2d6295

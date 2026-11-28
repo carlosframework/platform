@@ -77,6 +77,18 @@ type engineReads struct {
 	// object has no ETag to read it conditionally under, so it is not read
 	// again until engineAbsentRecheck has passed (mailer_unarmed).
 	senderAbsent map[string]time.Time
+	// passReports is each box report read this heartbeat pass, by key,
+	// failure included, so that the mailer pass and demo_sandbox, which can
+	// both need a demo box's report, read it once a pass. nil between
+	// passes.
+	passReports map[string]boxRead
+}
+
+// boxRead is one box report's read: the report, or why it could not be
+// read.
+type boxRead struct {
+	box status.Box
+	err error
 }
 
 // get reads key, conditionally once it has been read before: an unchanged
@@ -135,6 +147,37 @@ func (r *engineReads) forget(prefix string, keys []string) {
 	}
 }
 
+// boxReport reads one box report at key conditionally and decodes it, as
+// boxesUnder does each it lists: an object over the size cap or that does
+// not parse is an error. A missing object is an os.ErrNotExist error. In a
+// heartbeat pass a report is read once: a second call answers the first
+// call's outcome, error and all.
+func (r *engineReads) boxReport(ctx context.Context, store release.Store, key string) (status.Box, error) {
+	if got, ok := r.passReports[key]; ok {
+		return got.box, got.err
+	}
+	b, err := r.readBoxReport(ctx, store, key)
+	if r.passReports != nil {
+		r.passReports[key] = boxRead{box: b, err: err}
+	}
+	return b, err
+}
+
+func (r *engineReads) readBoxReport(ctx context.Context, store release.Store, key string) (status.Box, error) {
+	var b status.Box
+	body, _, err := r.get(ctx, store, key)
+	if err != nil {
+		return b, fmt.Errorf("read %s: %w", key, err)
+	}
+	if len(body) > engineBoxBodyBytes {
+		return b, fmt.Errorf("%s: body %d bytes exceeds %d", key, len(body), engineBoxBodyBytes)
+	}
+	if err := json.Unmarshal(body, &b); err != nil {
+		return b, fmt.Errorf("corrupt %s: %w", key, err)
+	}
+	return b, nil
+}
+
 // boxes lists status/boxes/ and reads each object conditionally, decoding
 // as status.LoadBoxes does: objects past the horizon are not listed, an
 // object that cannot be read, is over the size cap or does not parse is
@@ -172,20 +215,9 @@ func (r *engineReads) boxesUnder(ctx context.Context, store release.Store, prefi
 			unread[label] = true
 			continue
 		}
-		body, _, err := r.get(ctx, store, key)
+		b, err := r.boxReport(ctx, store, key)
 		if err != nil {
-			alertReadFailed(ctx, fmt.Errorf("read %s: %w", key, err))
-			unread[label] = true
-			continue
-		}
-		var b status.Box
-		if len(body) > engineBoxBodyBytes {
-			alertReadFailed(ctx, fmt.Errorf("%s: body %d bytes exceeds %d", key, len(body), engineBoxBodyBytes))
-			unread[label] = true
-			continue
-		}
-		if err := json.Unmarshal(body, &b); err != nil {
-			alertReadFailed(ctx, fmt.Errorf("corrupt %s: %w", key, err))
+			alertReadFailed(ctx, err)
 			unread[label] = true
 			continue
 		}
@@ -383,20 +415,85 @@ func (s *Server) boxAlertSignals(ctx context.Context, sig *alertSignals) (boxAle
 // heartbeatSignals reads the heartbeats and fleet.json, on every 5th pass,
 // and adds box_silent, alert_delivery_broken, cert_expiring, mailer_unarmed
 // and service_down. A source whose read fails is logged, fails the run and
-// adds nothing.
+// adds nothing. It adds demo_sandbox from the demo fleet's own reports,
+// where a failed read is not nothing but unknown (alertdemosandbox.go).
+// A box report both the mailer pass and demo_sandbox need is read once.
+// The cached fleets/ reads are forgotten once, at the end, by what each
+// fleet's readers knew of it (fleetKeep), so neither evicts the other's
+// and a failure reading one fleet keeps no other's.
 func (s *Server) heartbeatSignals(ctx context.Context, settings map[string]alertRuleSetting, now time.Time, sig *alertSignals) {
 	r := &s.alertEngine.reads
+	r.passReports = map[string]boxRead{}
+	defer func() { r.passReports = nil }()
+	var keep fleetKeep
 	if boxes, err := r.boxes(ctx, s.cfg.Releases, now); err != nil {
 		alertReadFailed(ctx, fmt.Errorf("list %s: %w", alertStatusBoxesPrefix, err))
 	} else {
 		rows := s.activeStatusRows(ctx, boxes)
 		heartbeatBoxSignals(rows, r.unreadBoxes, settings, now, sig)
-		s.mailerUnarmedPass(ctx, rows, now, sig)
+		s.mailerUnarmedPass(ctx, rows, now, sig, &keep)
 	}
 	if f, err := r.fleet(ctx, s.cfg.Releases); err != nil {
 		alertReadFailed(ctx, fmt.Errorf("read %s: %w", alertFleetKey, err))
 	} else {
 		serviceSignals(f, now, sig)
+	}
+	s.demoSandboxPass(ctx, now, sig, &keep)
+	r.forgetFleets(keep)
+}
+
+// fleetKeep is what one heartbeat pass's readers knew of each fleet's
+// cached box reports, for the forget at its end. keys is, for each
+// fleets/<name>/status/boxes/ prefix some reader read the membership of
+// (the bucket's listing, or the registry's boxes), the report keys to
+// keep: every such reader's. held is each prefix a reader needed and could
+// not read the membership of. listed is whether the mailer pass listed
+// the fleets, so that a prefix no reader needed is a fleet none reads.
+type fleetKeep struct {
+	keys   map[string][]string
+	held   map[string]bool
+	listed bool
+}
+
+// read records that prefix's membership was read, keys its reports.
+func (k *fleetKeep) read(prefix string, keys []string) {
+	if k.keys == nil {
+		k.keys = map[string][]string{}
+	}
+	k.keys[prefix] = append(k.keys[prefix], keys...)
+}
+
+// hold records that prefix was needed and its membership not read.
+func (k *fleetKeep) hold(prefix string) {
+	if k.held == nil {
+		k.held = map[string]bool{}
+	}
+	k.held[prefix] = true
+}
+
+// forgetFleets drops the cached fleets/ reads k does not keep: under a
+// prefix whose membership was read, every key no reader kept, whatever
+// another reader of it failed to read; under a prefix only held, none;
+// under a prefix no reader needed, all, once the fleets were listed.
+func (r *engineReads) forgetFleets(k fleetKeep) {
+	for key := range r.cache {
+		if !strings.HasPrefix(key, "fleets/") {
+			continue
+		}
+		var prefix string
+		if name, _, ok := strings.Cut(strings.TrimPrefix(key, "fleets/"), "/"+alertStatusBoxesPrefix); ok {
+			prefix = "fleets/" + name + "/" + alertStatusBoxesPrefix
+		}
+		keys, known := k.keys[prefix]
+		switch {
+		case known:
+			if !slices.Contains(keys, key) {
+				delete(r.cache, key)
+			}
+		case k.held[prefix]:
+		case k.listed:
+			delete(r.cache, key)
+		}
 	}
 }
 
@@ -459,8 +556,10 @@ func heartbeatBoxSignals(boxes []status.Box, unread map[string]bool, settings ma
 // is clear without a read. A fleet's boxes are read only while its account
 // has a switched app, or the switched set is partial; they are labelled
 // fleets/<name>/<label>. A registry that cannot be listed is logged, fails
-// the run, and keeps every open fleet box's incident as it is.
-func (s *Server) mailerUnarmedPass(ctx context.Context, rows []status.Box, now time.Time, sig *alertSignals) {
+// the run, and keeps every open fleet box's incident as it is. It records
+// in keep, for heartbeatSignals' forget, each fleet's report keys it
+// listed, each fleet it could not list, and whether it listed the fleets.
+func (s *Server) mailerUnarmedPass(ctx context.Context, rows []status.Box, now time.Time, sig *alertSignals, keep *fleetKeep) {
 	r := &s.alertEngine.reads
 	unread := maps.Clone(r.unreadBoxes)
 	if unread == nil {
@@ -482,6 +581,7 @@ func (s *Server) mailerUnarmedPass(ctx context.Context, rows []status.Box, now t
 			fleetsRead = false
 		}
 	}
+	keep.listed = fleetsRead
 	var switched map[string]string
 	partial := false
 	if len(fleets) > 0 || slices.ContainsFunc(rows, func(b status.Box) bool { return mailerCouldFire(b, now) }) {
@@ -492,19 +592,19 @@ func (s *Server) mailerUnarmedPass(ctx context.Context, rows []status.Box, now t
 		accts[acct] = true
 	}
 	boxes, owner := slices.Clone(rows), map[string]string{}
-	var fleetKeys []string
 	for _, f := range fleets {
 		if !partial && !accts[f.Account] {
 			continue
 		}
 		prefix := "fleets/" + f.Name + "/" + alertStatusBoxesPrefix
 		fb, keys, _, funread, err := r.boxesUnder(ctx, s.cfg.Releases, prefix, now)
-		fleetKeys = append(fleetKeys, keys...)
 		if err != nil {
 			alertReadFailed(ctx, fmt.Errorf("list %s: %w", prefix, err))
+			keep.hold(prefix)
 			fleetsRead = false
 			continue
 		}
+		keep.read(prefix, keys)
 		// A box the registry holds detached is no longer the fleet's: its
 		// report is neither signalled nor unknown, whatever it says.
 		detached, err := detachedFleetBoxes(ctx, reg, f.Name)
@@ -525,9 +625,6 @@ func (s *Server) mailerUnarmedPass(ctx context.Context, rows []status.Box, now t
 		for label := range funread {
 			unread["fleets/"+f.Name+"/"+label] = true
 		}
-	}
-	if fleetsRead {
-		r.forget("fleets/", fleetKeys)
 	}
 	mailerUnarmedSignals(boxes, owner, switched, partial, unread, now, sig)
 	if !fleetsRead {
@@ -757,6 +854,7 @@ var alertRuleLevels = map[string]string{
 	"alert_delivery_broken": alerting.LevelWarning,
 	"seal_key":              alerting.LevelIncident,
 	"mailer_unarmed":        alerting.LevelWarning,
+	demoSandboxRule:         demoSandboxLevel,
 }
 
 // alertRuleKind is a rule's kind: the rule itself, or for a per-subject
@@ -773,7 +871,7 @@ func alertRuleKind(rule string) string {
 // rule is a box rule, read from the box's alert object.
 var alertConsoleRules = map[string]bool{
 	"box_silent": true, "service_down": true, "cert_expiring": true, "alert_delivery_broken": true, "seal_key": true,
-	"mailer_unarmed": true,
+	"mailer_unarmed": true, demoSandboxRule: true,
 }
 
 // alertRuleLevel is rule's level; a rule this console has not been taught

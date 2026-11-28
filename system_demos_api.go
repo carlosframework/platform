@@ -59,6 +59,27 @@ func (s *apiSession) systemDemos(ctx context.Context, verb, host string, enabled
 	return out, err
 }
 
+// systemDemosSandboxIntent sets the demo boxes' sandbox intent and returns
+// the console's record of it.
+func (s *apiSession) systemDemosSandboxIntent(ctx context.Context, intent string) (string, error) {
+	code, raw, err := s.sendJSON(ctx, http.MethodPut, "/api/cli/system/demos/sandbox-intent", struct {
+		Intent string `json:"intent"`
+	}{intent})
+	if err != nil {
+		return "", err
+	}
+	if code != http.StatusOK {
+		return "", apiErrorFromBody(code, raw)
+	}
+	var out struct {
+		Intent string `json:"intent"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", err
+	}
+	return out.Intent, nil
+}
+
 type systemDemoReports struct {
 	Reports []struct {
 		ID        string `json:"id"`
