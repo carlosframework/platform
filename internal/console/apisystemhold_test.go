@@ -64,7 +64,7 @@ func holdTestRelease(v string) release.SystemRelease {
 func TestSystemHoldDoorWritesHoldsAndRefusesBadBoxes(t *testing.T) {
 	fx := newConsoleFixture(t)
 	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-hold")
-	updateHoldFleet(t, fx, release.SystemHoldsFloor)
+	updateHoldFleet(t, fx, release.SystemMovedAtFloor)
 	ctx := context.Background()
 	promoted, err := release.PromoteSystem(ctx, fx.rel, release.RootSigner(fx.priv), "router", "stable", holdTestRelease("v0.44.0"), release.SystemPromoteOptions{})
 	if err != nil {
@@ -164,7 +164,7 @@ func TestSystemUpdateWritesItsHoldsWithThePromote(t *testing.T) {
 	fx := newConsoleFixture(t)
 	systemFeedTag(t, fx, release.SystemHoldsFloor, map[string][]byte{"carlos-linux-arm64": []byte("ELF arm64")})
 	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-update-hold")
-	updateHoldFleet(t, fx, release.SystemHoldsFloor)
+	updateHoldFleet(t, fx, release.SystemMovedAtFloor)
 	if st, out := postJSON(t, fx.ts.URL+"/api/cli/system/update", map[string]any{"channel": "stable", "holds": []string{"pi/dark"}}, owner); st != http.StatusConflict {
 		t.Fatalf("update holding a dead box = %d %v, want 409 before any job", st, out)
 	}
@@ -237,7 +237,7 @@ func (s *holdCASStore) Put(ctx context.Context, key string, body []byte, ifMatch
 func TestSystemHoldDoorAnswerNamesEachBoxAndItsHonour(t *testing.T) {
 	fx := newConsoleFixture(t)
 	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-hold-answer")
-	updateHoldFleet(t, fx, release.SystemHoldsFloor)
+	updateHoldFleet(t, fx, release.SystemMovedAtFloor)
 	if _, err := release.PromoteSystem(context.Background(), fx.rel, release.RootSigner(fx.priv), "router", "stable", holdTestRelease("v0.44.0"), release.SystemPromoteOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +255,7 @@ func TestSystemHoldDoorAnswerNamesEachBoxAndItsHonour(t *testing.T) {
 	for _, h := range out.Holds {
 		got[h.Box] = h
 	}
-	if a, ok := got["pi/a"]; !ok || !a.Honoured || a.Release != release.SystemHoldsFloor || a.Until.IsZero() {
+	if a, ok := got["pi/a"]; !ok || !a.Honoured || a.Release != release.SystemMovedAtFloor || a.Until.IsZero() {
 		t.Fatalf("pi/a = %+v (body %s)", a, body)
 	}
 	if p, ok := got["plat"]; !ok || p.Honoured || p.Release != "v0.43.11" {
@@ -272,7 +272,7 @@ func TestSystemHoldsAreRefusedWithReservations(t *testing.T) {
 			fx := newConsoleFixture(t)
 			systemFeed(t, fx, map[string][]byte{"carlos-linux-arm64": []byte("ELF arm64")})
 			owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-hold-floor")
-			updateHoldFleet(t, fx, release.SystemHoldsFloor)
+			updateHoldFleet(t, fx, release.SystemMovedAtFloor)
 			if _, err := release.PromoteSystem(context.Background(), fx.rel, release.RootSigner(fx.priv), "router", "stable", holdTestRelease("v0.44.0"), release.SystemPromoteOptions{}); err != nil {
 				t.Fatal(err)
 			}
@@ -304,7 +304,7 @@ func TestSystemHoldsAreRefusedWithReservations(t *testing.T) {
 func TestSystemHoldWriteRetriesACASAndRefusesABusyChannel(t *testing.T) {
 	fx := newConsoleFixture(t)
 	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-hold-cas")
-	updateHoldFleetWithPlat(t, fx, release.SystemHoldsFloor, release.SystemMovedAtFloor)
+	updateHoldFleetWithPlat(t, fx, release.SystemMovedAtFloor, release.SystemMovedAtFloor)
 	if _, err := release.PromoteSystem(context.Background(), fx.rel, release.RootSigner(fx.priv), "router", "stable", holdTestRelease("v0.44.0"), release.SystemPromoteOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +341,7 @@ func TestSystemHoldWriteRetriesACASAndRefusesABusyChannel(t *testing.T) {
 func TestSystemHoldDoorRefusesThe257thHold(t *testing.T) {
 	fx := newConsoleFixture(t)
 	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-hold-full")
-	updateHoldFleetWithPlat(t, fx, release.SystemHoldsFloor, release.SystemMovedAtFloor)
+	updateHoldFleetWithPlat(t, fx, release.SystemMovedAtFloor, release.SystemMovedAtFloor)
 	ctx := context.Background()
 	sg := release.RootSigner(fx.priv)
 	if _, err := release.PromoteSystem(ctx, fx.rel, sg, "router", "stable", holdTestRelease("v0.44.0"), release.SystemPromoteOptions{}); err != nil {
@@ -384,7 +384,7 @@ func (s *rosterOnPutStore) Put(ctx context.Context, key string, body []byte, ifM
 func TestSystemHoldRacingReservationsIsTakenBack(t *testing.T) {
 	fx := newConsoleFixture(t)
 	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-hold-race")
-	updateHoldFleetWithPlat(t, fx, release.SystemHoldsFloor, release.SystemMovedAtFloor)
+	updateHoldFleetWithPlat(t, fx, release.SystemMovedAtFloor, release.SystemMovedAtFloor)
 	if _, err := release.PromoteSystem(context.Background(), fx.rel, release.RootSigner(fx.priv), "router", "stable", holdTestRelease("v0.44.0"), release.SystemPromoteOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -443,7 +443,7 @@ func TestHoldWriteKeepsEveryHoldWhenTheCheckAfterCannotBeMade(t *testing.T) {
 			// a resolved latest below it is refused (hunt H6-M3).
 			systemFeedTag(t, fx, release.SystemHoldsFloor, map[string][]byte{"carlos-linux-arm64": []byte("ELF arm64")})
 			owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-hold-keep-"+door)
-			updateHoldFleetWithPlat(t, fx, release.SystemHoldsFloor, release.SystemMovedAtFloor)
+			updateHoldFleetWithPlat(t, fx, release.SystemMovedAtFloor, release.SystemMovedAtFloor)
 			ctx := context.Background()
 			sg := release.RootSigner(fx.priv)
 			for _, ch := range []string{"canary", "stable"} {

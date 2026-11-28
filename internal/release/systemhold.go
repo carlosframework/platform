@@ -65,12 +65,11 @@ const (
 	// (console/apisystemhold.go). `carlos system update --hold` is a
 	// promote, which every box reads as one, and is not gated.
 	//
-	// Provisional, as SystemHoldsFloor: holds and moved_at are both
-	// unreleased at the time of writing (latest tag v0.43.11), so this
-	// names the same next minor. The first release cut from a main that
-	// contains moved_at MUST be at or above it, and no release without
-	// moved_at may be numbered at or above it; if v0.44.0 ships without
-	// moved_at, raise this floor to the release that has it.
+	// v0.44.0 shipped holds but not moved_at: it was cut from main at
+	// e210550b, before the release chain (c03affb) merged. So the floor is
+	// v0.44.1, the lowest version that can contain moved_at; every release
+	// cut from main from then on carries it, and no release without
+	// moved_at may be numbered at or above it.
 	//
 	// Rollout, on a channel whose boxes are below this floor:
 	//  1. Freeze hold edits: no `carlos system hold` or `carlos system
@@ -82,7 +81,7 @@ const (
 	//     them.
 	//  4. Resume holds once `carlos system status` shows every box on the
 	//     channel at or above this floor. The doors enforce the last step.
-	SystemMovedAtFloor = "v0.44.0"
+	SystemMovedAtFloor = "v0.44.1"
 	// SystemHoldEditFloorOverrideFlag is the flag on `carlos system hold`
 	// and `carlos system release` that writes a hold edit while a box on
 	// the channel is below SystemMovedAtFloor. The console audits its use.
@@ -90,7 +89,7 @@ const (
 	// SystemHoldEditFloorOverrideUsage is that flag's help text, shared by
 	// the two commands. A const cannot format, so the floor is written in;
 	// TestSystemMovedAtFloorIsPinned holds the two together.
-	SystemHoldEditFloorOverrideUsage = "change the holds even though a box on the channel runs a release before v0.44.0, which takes the change for a new update and tries again an update it rolled back"
+	SystemHoldEditFloorOverrideUsage = "change the holds even though a box on the channel runs a release before v0.44.1, which takes the change for a new update and tries again an update it rolled back"
 	// SystemHoldReasonMax bounds the free-text reason.
 	SystemHoldReasonMax = 200
 	// SystemHoldsMax bounds the list on the pointer.

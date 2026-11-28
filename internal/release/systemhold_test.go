@@ -246,7 +246,7 @@ func TestSystemHoldInForceAndHonoured(t *testing.T) {
 // honours holds but keys on PromotedAt is exactly the one it keeps out),
 // and the override's help names it.
 func TestSystemMovedAtFloorIsPinned(t *testing.T) {
-	if SystemMovedAtFloor != "v0.44.0" {
+	if SystemMovedAtFloor != "v0.44.1" {
 		t.Fatalf("SystemMovedAtFloor = %s: move it only to the first release containing moved_at", SystemMovedAtFloor)
 	}
 	floor, ok1 := ParseReleaseVersion(SystemMovedAtFloor)

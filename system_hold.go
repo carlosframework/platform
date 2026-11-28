@@ -30,12 +30,12 @@ Holds boxes on the release they run now. A held box does not start a
 platform update until the hold is released (carlos system release) or
 ends. --for defaults to 2h and is at most 24h. Run it again to refresh a
 hold. A platform box is named by its label alone. The console refuses
-while a box on the channel runs a release before v0.44.0.`
+while a box on the channel runs a release before v0.44.1.`
 
 const systemReleaseUsage = `usage: carlos system release --channel <canary|stable> --box <fleet>/<label> [--allow-below-hold-edit-floor]
 
 Removes a box's hold, so the box can take the channel's release. The
-console refuses while a box on the channel runs a release before v0.44.0.`
+console refuses while a box on the channel runs a release before v0.44.1.`
 
 // holdBoxes is a repeatable flag that also splits on commas.
 type holdBoxes []string
