@@ -132,7 +132,27 @@ func (c *apnsClient) release(p *pool) {
 	closeNow := p.retired && p.inflight == 0
 	c.mu.Unlock()
 	if closeNow {
-		p.tr.CloseIdleConnections()
+		closeRetired(p.tr)
+	}
+}
+
+// retiredCloseAfter are the delays at which a retired pool's idle
+// connections are closed again. An HTTP/2 connection counts a stream as
+// active until its read loop has seen the stream end, which can come just
+// after the request returned; a single CloseIdleConnections then misses
+// it, and with no idle timeout the connection would stay open for good.
+var retiredCloseAfter = []time.Duration{0, 100 * time.Millisecond, time.Second, 5 * time.Second, 30 * time.Second}
+
+// closeRetired closes tr's idle connections now and at each of
+// retiredCloseAfter. Nothing uses tr again, so every connection it holds
+// is idle once its last stream ends.
+func closeRetired(tr *http.Transport) {
+	for _, d := range retiredCloseAfter {
+		if d == 0 {
+			tr.CloseIdleConnections()
+			continue
+		}
+		time.AfterFunc(d, tr.CloseIdleConnections)
 	}
 }
 
@@ -160,7 +180,7 @@ func (c *apnsClient) Sync(keys []*Key) {
 	}
 	c.mu.Unlock()
 	for _, tr := range idle {
-		tr.CloseIdleConnections()
+		closeRetired(tr)
 	}
 }
 
