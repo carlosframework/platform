@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -56,19 +55,24 @@ func runPusherServe(_ []string) error {
 	return pusherServe(ctx, os.Getenv, os.Getpid())
 }
 
-// errPusherNotConfigured is the health answer until the pusher reads its
-// key and grant file: a pusher that cannot send never reports armed.
-var errPusherNotConfigured = errors.New("the pusher reads no configuration yet")
-
+// pusherServe takes the socket first, so a pusher started by hand with
+// none refuses before it reads a key; then it loads the key and grant
+// file (a load that fails is reported by every send and by health, and
+// retried every pusher.WatchEvery), reloads them on SIGHUP, and serves.
 func pusherServe(ctx context.Context, getenv func(string) string, pid int) error {
 	ln, err := pusher.ActivatedListener(getenv, pid)
 	if err != nil {
 		return err
 	}
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
+	send, healthy, run := pusher.Build(pusher.ConfDir, log.Printf)
+	go run(ctx, hup)
 	return pusher.Serve(ctx, pusher.Config{
 		Listener: ln,
 		PeerOK:   instancectl.EdgeMainPIDPeer(),
-		Handler:  pusher.NewHandler(nil, func() error { return errPusherNotConfigured }),
+		Handler:  pusher.NewHandler(send, healthy),
 		Logf:     log.Printf,
 	})
 }
