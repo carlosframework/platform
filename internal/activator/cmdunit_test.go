@@ -43,6 +43,8 @@ func TestCmdVarsComposeTheRunEnvironment(t *testing.T) {
 		// A one-shot has no control socket, so it cannot submit mail
 		// (Fable P3): the serving generation's CARLOS_MAIL is stripped.
 		"CARLOS_MAIL": "submit",
+		// Nor push (platform push submission design, decision 10).
+		"CARLOS_PUSH": "submit",
 	}
 	got := b.cmdVars(rt, file, "/data/instances/h.example.com/app.db", "run_a", "/data/instances/h.example.com/.carlos-run/run_a")
 	want := map[string]string{

@@ -45,16 +45,16 @@ func TestAgentOwnedVarsAreMovesBoxOwned(t *testing.T) {
 		control bool
 		want    map[string]string
 	}{
-		{"everything on", &ExecBackend{ServedPools: eligibleSharedPools, Region: "uk", Cache: cache, Mail: &mailRecorder{}, MailSwitch: switched}, mailRT, true,
-			map[string]string{"CARLOS_CONTROL_SOCKET": control, "CARLOS_PURGE": "header", "CARLOS_REGION": "uk", "CARLOS_HOST": rt.Host, "CARLOS_MAIL": "submit"}},
+		{"everything on", &ExecBackend{ServedPools: eligibleSharedPools, Region: "uk", Cache: cache, Mail: &mailRecorder{}, MailSwitch: switched, Push: &pushRecorder{}}, mailRT, true,
+			map[string]string{"CARLOS_CONTROL_SOCKET": control, "CARLOS_PURGE": "header", "CARLOS_REGION": "uk", "CARLOS_HOST": rt.Host, "CARLOS_MAIL": "submit", "CARLOS_PUSH": "submit"}},
 		{"everything off", &ExecBackend{ServedPools: eligibleSharedPools}, rt, false,
-			map[string]string{"CARLOS_CONTROL_SOCKET": absent, "CARLOS_PURGE": absent, "CARLOS_REGION": absent, "CARLOS_HOST": rt.Host, "CARLOS_MAIL": absent}},
-		{"no control channel", &ExecBackend{ServedPools: eligibleSharedPools, Region: "uk", Cache: cache, Mail: &mailRecorder{}, MailSwitch: switched}, mailRT, false,
-			map[string]string{"CARLOS_CONTROL_SOCKET": absent, "CARLOS_PURGE": "header", "CARLOS_REGION": "uk", "CARLOS_HOST": rt.Host, "CARLOS_MAIL": absent}},
+			map[string]string{"CARLOS_CONTROL_SOCKET": absent, "CARLOS_PURGE": absent, "CARLOS_REGION": absent, "CARLOS_HOST": rt.Host, "CARLOS_MAIL": absent, "CARLOS_PUSH": absent}},
+		{"no control channel", &ExecBackend{ServedPools: eligibleSharedPools, Region: "uk", Cache: cache, Mail: &mailRecorder{}, MailSwitch: switched, Push: &pushRecorder{}}, mailRT, false,
+			map[string]string{"CARLOS_CONTROL_SOCKET": absent, "CARLOS_PURGE": "header", "CARLOS_REGION": "uk", "CARLOS_HOST": rt.Host, "CARLOS_MAIL": absent, "CARLOS_PUSH": absent}},
 		{"no cache", &ExecBackend{ServedPools: eligibleSharedPools, Region: "uk"}, rt, true,
-			map[string]string{"CARLOS_CONTROL_SOCKET": control, "CARLOS_PURGE": absent, "CARLOS_REGION": "uk", "CARLOS_HOST": rt.Host, "CARLOS_MAIL": absent}},
+			map[string]string{"CARLOS_CONTROL_SOCKET": control, "CARLOS_PURGE": absent, "CARLOS_REGION": "uk", "CARLOS_HOST": rt.Host, "CARLOS_MAIL": absent, "CARLOS_PUSH": absent}},
 		{"a home box, no region", &ExecBackend{ServedPools: eligibleSharedPools, Cache: cache}, rt, true,
-			map[string]string{"CARLOS_CONTROL_SOCKET": control, "CARLOS_PURGE": "header", "CARLOS_REGION": absent, "CARLOS_HOST": rt.Host, "CARLOS_MAIL": absent}},
+			map[string]string{"CARLOS_CONTROL_SOCKET": control, "CARLOS_PURGE": "header", "CARLOS_REGION": absent, "CARLOS_HOST": rt.Host, "CARLOS_MAIL": absent, "CARLOS_PUSH": absent}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			for _, file := range []map[string]string{{}, tenant} {
@@ -80,7 +80,7 @@ func TestAgentOwnedVarsAreMovesBoxOwned(t *testing.T) {
 	}
 	// The configurations above cover exactly moves' set, and every member
 	// is box-owned and never pinned.
-	covered := slices.Sorted(maps.Keys(map[string]string{"CARLOS_CONTROL_SOCKET": "", "CARLOS_PURGE": "", "CARLOS_REGION": "", "CARLOS_HOST": "", "CARLOS_MAIL": ""}))
+	covered := slices.Sorted(maps.Keys(map[string]string{"CARLOS_CONTROL_SOCKET": "", "CARLOS_PURGE": "", "CARLOS_REGION": "", "CARLOS_HOST": "", "CARLOS_MAIL": "", "CARLOS_PUSH": ""}))
 	if want := slices.Sorted(maps.Keys(moves.AgentOwnedVars)); !slices.Equal(covered, want) {
 		t.Fatalf("the test covers %v, moves.AgentOwnedVars is %v", covered, want)
 	}
