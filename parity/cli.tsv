@@ -209,6 +209,9 @@ proof history	box-local	-	-	-	-	-
 proof keygen	box-local	-	-	-	-	-
 proof put	box-local	-	-	-	-	-
 protection	customer	-	-	-	-	-
+push pause	operator	-	-	-	-	-
+push resume	operator	-	-	-	-	-
+push status	customer	-	-	-	-	-
 pusher serve	box-local	-	-	-	-	-
 ratelimit clear	customer	-	-	-	-	-
 ratelimit set	customer	-	-	-	-	-

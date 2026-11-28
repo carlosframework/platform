@@ -12,10 +12,10 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 |---|---:|
 | both | 48 |
 | partial | 9 |
-| gap | 69 |
+| gap | 70 |
 | cli-only | 20 |
 | console-only | 19 |
-| Total | 165 |
+| Total | 166 |
 
 ## account
 
@@ -196,6 +196,12 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | platform-customers-list | gap | `platform customers list`<br>`platform customers show` |  | [wp-platform-customers](#wp-platform-customers) |  |
 | platform-customers-manage | cli-only | `platform customers create`<br>`platform customers update`<br>`platform credentials mint` |  |  | A platform's own servers act through the API and CLI; v1 has no pages that act in a customer account. |
 
+## push
+
+| Row | Status | CLI | Console | Package | Note |
+|---|---|---|---|---|---|
+| push-status | gap | `push status` |  | [wp-settings](#wp-settings) | Shows whether an app's push is paused and which boxes hosting it are set up to send. |
+
 ## relay
 
 | Row | Status | CLI | Console | Package | Note |
@@ -316,6 +322,7 @@ Discussion #735.
 - `explain` (observe), CLI has `explain`
 - `ledger-read` (data), CLI has `ledger list`, `ledger head`
 - `ledger-publish` (data), CLI has `ledger publish`
+- `push-status` (push), CLI has `push status`
 
 <a id="wp-schedules-sidecars"></a>
 
@@ -422,6 +429,7 @@ Discussion #1289.
 | apps-show | apps | `apps show` |  | Operator only: the policy read needs a system operator (apiSystemRoller). Reads the instance policy (egress, size). |
 | domains-cert | domains | `domains cert import`<br>`domains cert remove` |  | Operator only: a platform operator imports a certificate and key they already hold for an attached hostname, so it is served before its DNS moves, and removes it. |
 | email-pause | email | `email pause`<br>`email resume` |  | Operator only: pause and resume need a console operator on the mail-operator allowlist (CARLOS_MAIL_OPERATORS). |
+| push-pause | push | `push pause`<br>`push resume` |  | Operator only: pause and resume need a platform operator. |
 | op-pages | operator |  | `GET /fleet`<br>`GET /fleet/activity`<br>`GET /fleet/index`<br>`GET /fleet/people`<br>`GET /fleet/people/{address}`<br>`GET /fleet/metrics` | Operator pages with no CLI read. |
 | op-alerts | operator |  | `GET /fleet/alerts`<br>`GET /fleet/alerts/history`<br>`/fleet/alerts/connectors`<br>`/fleet/alerts/connectors/{id}/test`<br>`/fleet/alerts/connectors/{id}/confirm-link`<br>`/fleet/alerts/connectors/{id}/delete`<br>`/fleet/alerts/rules/{rule}` | Fleet alert connectors and rules, operator pages only. |
 | op-alert-links | operator |  | `GET /alerts/confirm/{token}`<br>`POST /alerts/confirm/{token}`<br>`GET /alerts/unsubscribe/{token}`<br>`POST /alerts/unsubscribe/{token}`<br>`GET /alerts/snooze/{token}`<br>`POST /alerts/snooze/{token}` | Links in fleet alert emails; the token is the credential. |

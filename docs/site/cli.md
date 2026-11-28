@@ -2801,7 +2801,7 @@ the SMTP credential again. Both restart the app's instances.
 
 Apps send Apple push notifications through the platform. The platform holds the Apple signing key, and an app's instances never do. An instance posts each notification to its own box, and the box sends it to Apple and reports the result.
 
-```
+```sh
 carlos push status --app shop
 carlos push pause --app shop
 carlos push resume --app shop
