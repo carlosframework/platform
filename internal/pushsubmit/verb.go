@@ -8,8 +8,6 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/carlosframework/platform/internal/registry"
-	"github.com/carlosframework/platform/internal/release"
 )
 
 // Forwarder hands a stamped request to the pusher and returns its answer:
@@ -34,7 +32,15 @@ var refusals = map[int]map[string]bool{
 // (MaxInFlight).
 var globalInflight = make(chan struct{}, MaxInFlight)
 
-// Mount adds POST /v1/push (design §4). rt is the route that owns this
+// Stamp is the route that owns a control socket: the account, app and host
+// every request on it is stamped with. The activator builds it from the
+// route (release.RouteAccount for the account), so this package imports
+// neither.
+type Stamp struct {
+	Account, App, Host string
+}
+
+// Mount adds POST /v1/push (design §4). stamp is the route that owns this
 // control socket: it is fixed here, and the request is stamped with it,
 // never with anything the body says. tokenReader is read on every request
 // (the env file can change under a running instance); an empty or
@@ -45,8 +51,8 @@ var globalInflight = make(chan struct{}, MaxInFlight)
 // In order: the bearer, the pause, the per-socket and global in-flight
 // bounds, the body (at most MaxBody) and its shape (Validate), the stamp,
 // the forward. Only the pusher's own shapes pass back.
-func Mount(mux *http.ServeMux, rt registry.Route, tokenReader func() (string, error), fwd Forwarder, paused func(acct, app string) bool) {
-	account, app, host := release.RouteAccount(rt), rt.App, rt.Host
+func Mount(mux *http.ServeMux, stamp Stamp, tokenReader func() (string, error), fwd Forwarder, paused func(acct, app string) bool) {
+	account, app, host := stamp.Account, stamp.App, stamp.Host
 	inflight := make(chan struct{}, MaxInFlightPerSocket)
 	mux.HandleFunc("POST /v1/push", func(w http.ResponseWriter, r *http.Request) {
 		// The bearer, by the existing verbs' rule: an empty or unreadable

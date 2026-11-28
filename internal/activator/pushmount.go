@@ -5,6 +5,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/pushsubmit"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // mountPush adds POST /v1/push to a control socket's mux when the backend
@@ -14,7 +15,8 @@ func (b *ExecBackend) mountPush(mux *http.ServeMux, rt registry.Route, tokenRead
 	if b.Push == nil {
 		return
 	}
-	pushsubmit.Mount(mux, rt, tokenReader, b.Push, b.PushPaused)
+	stamp := pushsubmit.Stamp{Account: release.RouteAccount(rt), App: rt.App, Host: rt.Host}
+	pushsubmit.Mount(mux, stamp, tokenReader, b.Push, b.PushPaused)
 }
 
 // pushVar sets CARLOS_PUSH=submit when the control socket bound and the

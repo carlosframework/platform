@@ -13,7 +13,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/carlosframework/platform/internal/registry"
 )
 
 const testToken = "c0ffee00deadbeef0badf00d5ca1ab1e0ddba11c0ffee00deadbeef0badf00d5"
@@ -49,7 +48,7 @@ func (r *recorder) Send(ctx context.Context, req SendRequest) (int, Answer, stri
 	return r.status, r.ans, r.retry, r.err
 }
 
-var route = registry.Route{Host: "lagged.equipo.oficina.works", Account: "abcxyz", App: "equipo"}
+var route = Stamp{Host: "lagged.equipo.oficina.works", Account: "abcxyz", App: "equipo"}
 
 func mount(fwd Forwarder, paused func(string, string) bool) *http.ServeMux {
 	mux := http.NewServeMux()
