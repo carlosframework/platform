@@ -525,3 +525,24 @@ func TestBuildIsUnhealthyWithoutAFile(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A send that read the configuration before a reload gets a pool that is
+// retired already: its connection closes when it ends.
+func TestStaleKeyPoolIsNotKept(t *testing.T) {
+	r := newRig(t, equipoConf)
+	stale := r.watch.cur.Conf.Keys[0]
+	r.send(t, push())
+	writeFile(t, r.dir, ConfName, []byte(strings.Replace(equipoConf, "production", "development", 1)))
+	r.watch.Check()
+	p := r.apns.acquire(stale)
+	if !p.retired {
+		t.Fatal("a pool for a retired configuration was kept")
+	}
+	r.apns.release(p)
+	r.apns.mu.Lock()
+	n := len(r.apns.pools)
+	r.apns.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("%d pools kept, want 0 (the new key has sent nothing yet)", n)
+	}
+}

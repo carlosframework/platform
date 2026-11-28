@@ -86,6 +86,12 @@ type apnsClient struct {
 
 	mu    sync.Mutex
 	pools map[connKey]*pool
+	// live is the connKeys of the last Sync; nil before the first. A
+	// request that read the configuration before a reload can still ask
+	// for a pool Sync retired: it gets one that is retired already, so
+	// its connection closes when it ends rather than staying open with a
+	// configuration that is gone.
+	live map[connKey]bool
 }
 
 func newAPNsClient() *apnsClient { return &apnsClient{pools: map[connKey]*pool{}} }
@@ -108,7 +114,11 @@ func (c *apnsClient) acquire(k *Key) *pool {
 	p := c.pools[ck]
 	if p == nil {
 		p = c.newPool()
-		c.pools[ck] = p
+		if c.live != nil && !c.live[ck] {
+			p.retired = true
+		} else {
+			c.pools[ck] = p
+		}
 	}
 	p.inflight++
 	return p
@@ -137,6 +147,7 @@ func (c *apnsClient) Sync(keys []*Key) {
 	}
 	var idle []*http.Transport
 	c.mu.Lock()
+	c.live = keep
 	for ck, p := range c.pools {
 		if keep[ck] {
 			continue
