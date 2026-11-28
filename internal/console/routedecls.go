@@ -1242,6 +1242,9 @@ var routeDecls = []routeDecl{
 	{Pattern: "GET /api/cli/system/jobs/{id}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemJob},
 	{Pattern: "PUT /api/cli/system/upload", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemUpload},
 	{Pattern: "POST /api/cli/system/rollback", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemRollback},
+	// Per-box update holds (#1442): the update doors' gate (apiSystemRoller).
+	{Pattern: "POST /api/cli/system/hold", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemHold},
+	{Pattern: "POST /api/cli/system/hold/release", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemRelease},
 	// I-4: releasing an executable activation reservation that was never
 	// published. The same person gate as rollback (apiSystemRoller).
 	{Pattern: "POST /api/cli/system/activation/cancel", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemActivationCancel},

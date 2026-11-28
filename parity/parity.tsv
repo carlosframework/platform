@@ -227,7 +227,7 @@ op-releases-authorize	operator	operator	releases authorize				Signs a promotion 
 op-relay-rotate	operator	operator	relay rotate				Rotates a region's relay master.
 op-move-lost	operator	operator	move resolve [--declare-lost]				Declares a box lost in the middle of a move.
 op-host-resolve	operator	operator	ops host resolve				Host-claim resolution for a lost host.
-op-system-update	operator	operator	system update ; system status ; system rollback ; system cancel-activation				Platform self-update.
+op-system-update	operator	operator	system update ; system status ; system rollback ; system cancel-activation ; system hold ; system release				Platform self-update.
 op-system-antivirus	operator	operator	system antivirus status ; system antivirus enable ; system antivirus disable ; system antivirus rotate-webhook-key				Deployment-wide scanning.
 op-system-pdf	operator	operator	system pdf status				The PDF service.
 op-system-media	operator	operator	system media status				The media conversion engine.

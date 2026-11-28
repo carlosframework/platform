@@ -1,0 +1,7 @@
+# Census overlay fleet-update-hold, written by census-propose (#369). census-ruling-fleet-update-hold, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-fleet-update-hold.md.
+# 0 body, 0 sites, 5 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	.	eb0a491ec06f8339f3efd2a40369846aeb65d5fafa099f2fb7df9e10d0da4ac5
+@coverage	internal/host	14e4981c8a946d6a0fd93dbb878ff72ad824de6b522cc8458a6a661e3643311d
+@coverage	internal/hostactors	fa73ac66f235b5095044f3f3208ca3c0547134cc434188875918c65319978c0c
+@coverage	internal/hostfloor	7e6819049072461a072cebe456006576b01bed20e4123a6399f0b1d19106ae7c
+@coverage	internal/release	fd14e72756c976fdbdbad5088050a5a90694a4719037733410b5754208a04dae

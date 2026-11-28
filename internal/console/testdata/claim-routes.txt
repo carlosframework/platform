@@ -80,8 +80,6 @@ route GET /api/box/runs/{id}
 route GET /api/cli/accounts/{account}/domains
 route GET /api/cli/accounts/{account}/plan
 route GET /api/cli/accounts/{account}/platform
-route GET /api/cli/platform/{account}/customers
-route GET /api/cli/platform/{account}/customers/{customer}
 route GET /api/cli/accounts/{account}/subdomain
 route GET /api/cli/apps
 route GET /api/cli/apps/{account}/list
@@ -125,9 +123,9 @@ route GET /api/cli/apps/{account}/{app}/region
 route GET /api/cli/apps/{account}/{app}/regions
 route GET /api/cli/apps/{account}/{app}/relay
 route GET /api/cli/apps/{account}/{app}/releases
+route GET /api/cli/apps/{account}/{app}/releases/{version}/artifacts/{file}
 route GET /api/cli/apps/{account}/{app}/releases/{version}/authorize
 route GET /api/cli/apps/{account}/{app}/releases/{version}/manifest
-route GET /api/cli/apps/{account}/{app}/releases/{version}/artifacts/{file}
 route GET /api/cli/apps/{account}/{app}/retention
 route GET /api/cli/apps/{account}/{app}/routes
 route GET /api/cli/apps/{account}/{app}/schedules
@@ -151,6 +149,8 @@ route GET /api/cli/fleets/{account}
 route GET /api/cli/fleets/{account}/{fleet}
 route GET /api/cli/link
 route GET /api/cli/links/{account}
+route GET /api/cli/platform/{account}/customers
+route GET /api/cli/platform/{account}/customers/{customer}
 route GET /api/cli/services/{account}
 route GET /api/cli/status/instances
 route GET /api/cli/status/layout
@@ -273,8 +273,6 @@ route POST /alerts/snooze/{token}
 route POST /alerts/unsubscribe/{token}
 route POST /api/cli/accounts/{account}/plan
 route POST /api/cli/accounts/{account}/platform/revoke
-route POST /api/cli/platform/{account}/customers
-route POST /api/cli/platform/{account}/customers/{customer}/credentials
 route POST /api/cli/accounts/{account}/store/apply
 route POST /api/cli/accounts/{account}/store/approve
 route POST /api/cli/accounts/{account}/store/decline
@@ -352,8 +350,11 @@ route POST /api/cli/apps/{account}/{app}/schedules/{name}/run
 route POST /api/cli/apps/{account}/{app}/sidecars
 route POST /api/cli/apps/{account}/{app}/sidecars/{name}/wake
 route POST /api/cli/apps/{account}/{app}/store
+route POST /api/cli/apps/{account}/{app}/store/credentials
+route POST /api/cli/apps/{account}/{app}/store/credentials/revoke
 route POST /api/cli/apps/{account}/{app}/store/grant
 route POST /api/cli/apps/{account}/{app}/store/provision
+route POST /api/cli/apps/{account}/{app}/store/restore
 route POST /api/cli/apps/{account}/{app}/store/rotate
 route POST /api/cli/apps/{account}/{app}/store/rotate/finish
 route POST /api/cli/apps/{account}/{app}/store/scan
@@ -364,9 +365,6 @@ route POST /api/cli/apps/{account}/{app}/store/scan/object
 route POST /api/cli/apps/{account}/{app}/store/scan/revoke
 route POST /api/cli/apps/{account}/{app}/store/scan/sweep
 route POST /api/cli/apps/{account}/{app}/store/uploads
-route POST /api/cli/apps/{account}/{app}/store/credentials
-route POST /api/cli/apps/{account}/{app}/store/credentials/revoke
-route POST /api/cli/apps/{account}/{app}/store/restore
 route POST /api/cli/apps/{account}/{app}/store/versioning
 route POST /api/cli/apps/{account}/{app}/ttl
 route POST /api/cli/billing/house
@@ -384,6 +382,8 @@ route POST /api/cli/link/rotate
 route POST /api/cli/link/start
 route POST /api/cli/ops/hosts/{host}/resolve
 route POST /api/cli/ops/hosts/{host}/resolve/inspect
+route POST /api/cli/platform/{account}/customers
+route POST /api/cli/platform/{account}/customers/{customer}/credentials
 route POST /api/cli/relay/rotate
 route POST /api/cli/services/{account}
 route POST /api/cli/services/{account}/{name}/revoke
@@ -391,6 +391,8 @@ route POST /api/cli/services/{account}/{name}/rotate
 route POST /api/cli/system/activation/cancel
 route POST /api/cli/system/antivirus
 route POST /api/cli/system/antivirus/rotate-webhook-key
+route POST /api/cli/system/hold
+route POST /api/cli/system/hold/release
 route POST /api/cli/system/layout
 route POST /api/cli/system/legacy-routes
 route POST /api/cli/system/lifetimes/cutover
@@ -402,10 +404,10 @@ route POST /api/fleet/enrol
 route POST /api/fleet/enrol/seed
 route POST /api/fleet/managed/secrets-key
 route POST /api/fleet/replicas/{account}/{app}/{host}/coordinator
-route POST /api/fleet/replicas/{account}/{app}/{host}/release
 route POST /api/fleet/replicas/{account}/{app}/{host}/deploy
-route POST /api/fleet/seeds/{account}/{app}/{host}/placed
+route POST /api/fleet/replicas/{account}/{app}/{host}/release
 route POST /api/fleet/seeds/{account}/{app}/{host}/failed
+route POST /api/fleet/seeds/{account}/{app}/{host}/placed
 route POST /api/fleet/seeds/{account}/{app}/{host}/rolledback
 route POST /api/link/publications
 route POST /api/link/rotate
@@ -468,11 +470,11 @@ worker StartInfraPass
 worker StartLifetimeRecoveryPass
 worker StartLifetimesCutoverWatch
 worker StartMailEventPush
+worker StartMediaPass
 worker StartPlanGracePass
 worker StartPlanLimitsPass
 worker StartRelay
 worker StartRunSweep
-worker StartMediaPass
 worker StartScanDrain
 worker StartScanPass
 worker StartSeedsPass

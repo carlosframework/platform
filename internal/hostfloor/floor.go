@@ -118,7 +118,15 @@ func ArmedPolicy(sg release.Signer, bucket string, f Floor) (Policy, error) {
 	return p, nil
 }
 
+// Publish writes the floor's authorization and the floor. A floor starts
+// activation reservations, which update holds are not coordinated with
+// (#1442 round 3): it refuses while any channel holds a box, and after
+// writing it clears any hold that raced it. The hold doors make the same
+// check after their own write, so one side always sees the other.
 func Publish(ctx context.Context, s release.Store, sg release.Signer, bucket string, f Floor) error {
+	if err := release.RefuseLiveSystemHolds(ctx, s, sg); err != nil {
+		return err
+	}
 	raw, auth, err := Authorize(sg, bucket, f)
 	if err != nil {
 		return err
@@ -126,7 +134,10 @@ func Publish(ctx context.Context, s release.Store, sg release.Signer, bucket str
 	if err = release.CreateExact(ctx, s, AuthKey, auth); err != nil {
 		return err
 	}
-	return release.CreateExact(ctx, s, Key, raw)
+	if err = release.CreateExact(ctx, s, Key, raw); err != nil {
+		return err
+	}
+	return release.ClearRacingSystemHolds(ctx, s, sg)
 }
 func (p Policy) Verify(pub ed25519.PublicKey, bucket string) (Verified, error) {
 	if p.Schema != 1 || p.DeploymentBucket != bucket {

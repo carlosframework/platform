@@ -151,6 +151,7 @@ func productionSystemApplier(channel string) *systemApplier {
 		proxyEnv:        os.Getenv,
 	}
 	a.readEnvironment(os.Getenv)
+	a.holdFleet, a.holdLabel = systemHoldIdentity(os.Getenv)
 	a.floorHook = installFloorHook // decided under the apply lock, in Run
 	return a
 }
@@ -255,13 +256,16 @@ func productionSysOps() sysOps {
 }
 
 type systemApplier struct {
-	sandboxEnvironment func() (func(string) string, error)
-	sandboxRefused     bool
-	groupMaintenance   *groupMaintenance
-	floorAlerted       bool
-	rootMoves          rootFloorIdentitySource
-	participation      *rootparticipation.Ledger
-	floor              *hostfloor.Disk
+	// holdFleet and holdLabel are this box as a pointer's holds name it
+	// (systemhold_root.go); holdLabel "" matches no hold.
+	holdFleet, holdLabel string
+	sandboxEnvironment   func() (func(string) string, error)
+	sandboxRefused       bool
+	groupMaintenance     *groupMaintenance
+	floorAlerted         bool
+	rootMoves            rootFloorIdentitySource
+	participation        *rootparticipation.Ledger
+	floor                *hostfloor.Disk
 	// floorHook, when set, decides legacy or floor-guarded state once Run
 	// holds the apply lock, so a concurrent run's marker write is never read.
 	floorHook func(*systemApplier) error
@@ -547,6 +551,11 @@ func (a *systemApplier) runLocked(ctx context.Context, recover bool, operation f
 	if req.Version != p.Current.Version || !req.PromotedAt.Equal(p.PromotedAt) {
 		return a.record(req, fmt.Errorf("%w: request names %s@%s, pointer is %s@%s", errSystemRefused,
 			req.Version, req.PromotedAt.Format(time.RFC3339), p.Current.Version, p.PromotedAt.Format(time.RFC3339)))
+	}
+	// The hold, on the pointer just verified for this request, before the
+	// watermark, the guard, the staging and the install (#1442).
+	if err := a.holdDefers(p); err != nil {
+		return a.record(req, err)
 	}
 	seen, err := readSystemSeen(a.optDir)
 	if err != nil {
@@ -2501,10 +2510,7 @@ func (a *systemApplier) record(req systemRequest, err error) error {
 	if errors.Is(err, errExecSandboxFloor) {
 		a.sandboxRefused = true
 	}
-	outcome := systemOutcomeRefused
-	if errors.Is(err, errSystemDeferred) {
-		outcome = systemOutcomeDeferred
-	}
+	outcome := outcomeFor(err)
 	a.ops.logf("system apply: %s %s: %s: %v", a.channel, req.Version, outcome, err)
 	return a.writeResult(req, outcome, err.Error())
 }

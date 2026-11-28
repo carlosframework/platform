@@ -80,6 +80,8 @@ func systemCommand() *clireg.Node {
 			// Root's floor gate for the system units; not for operators.
 			raw("floor-allows-prev", box, host.RunSystemFloorAllowsPrev),
 			raw("update", op, runSystemUpdate),
+			rawErr("hold", op, runSystemHold),
+			rawErr("release", op, runSystemRelease),
 			raw("status", op, runSystemStatus),
 			raw("rollback", op, runSystemRollback),
 			raw("cancel-activation", op, runSystemCancelActivation),
@@ -240,6 +242,9 @@ The platform's own binary (ops account owners and CARLOS_SYSTEM_OPERATORS):
   update    promote a platform release to a channel; every box on it rolls itself
   status    every box: platform, channel, running build, channel target, last apply outcome
   rollback  point a channel back at the release before this one
+  hold      keep boxes on the release they run: they start no platform
+            update until released or the hold ends (--for, 2h by default)
+  release   let a held box take the channel's release
   cancel-activation
             release a channel's activation reservation that was never
             published, so promote and rollback work again
@@ -328,6 +333,9 @@ type systemPointerRow struct {
 	Source     string    `json:"source"`
 	History    int       `json:"history"`
 	Error      string    `json:"error"`
+	// Holds are the channel's per-box update holds (system_hold.go). A
+	// console from before holds leaves it empty.
+	Holds []systemHoldRow `json:"holds"`
 }
 
 // systemStateRow is a box's last self-update outcome, as the box published it
@@ -342,7 +350,10 @@ type systemStateRow struct {
 }
 
 type systemBoxRow struct {
-	Label    string          `json:"label"`
+	Label string `json:"label"`
+	// Fleet is the box's fleet, "" for a platform box (and from a console
+	// before holds): what a hold names a box by, with Label.
+	Fleet    string          `json:"fleet"`
 	Region   string          `json:"region"`
 	Platform string          `json:"platform"`
 	Channel  string          `json:"channel"`
@@ -391,6 +402,10 @@ func runSystemUpdate(args []string) {
 	file := fs.String("file", "", "a locally built binary instead of a public release (dev and pre-release; ops account owners only)")
 	platform := fs.String("platform", "linux-arm64", "with --file: the binary's <goos>-<goarch>")
 	spread := fs.String("spread", "5m", "boxes jitter their restarts over this; 0 for a hotfix")
+	var holds holdBoxes
+	fs.Var(&holds, "hold", "a box that does not start this update: <fleet>/<label>, or a platform box's label; repeat it, or separate boxes with commas")
+	holdFor := fs.String("for", "", "with --hold: how long the holds last (default 2h, at most 24h)")
+	holdReason := fs.String("reason", "", "with --hold: why, shown in carlos system status")
 	yes := fs.Bool("yes", false, "do not ask")
 	allowBelowRootfsFloor := fs.Bool(release.RootfsFloorOverrideFlag, false, release.RootfsFloorOverrideUsage)
 	allowBelowRegionalFloor := fs.Bool(release.RegionalFloorOverrideFlag, false, release.RegionalFloorOverrideUsage)
@@ -417,10 +432,22 @@ func runSystemUpdate(args []string) {
 		// about a promote that may reach every box.
 		log.Fatalf("carlos system update: could not read the console's system status, so there is no telling which boxes this would reach; nothing was promoted (%v)", err)
 	}
+	held := map[string]bool{}
+	for _, h := range holds {
+		held[h] = true
+	}
 	var reach []string
 	for _, b := range cur.Boxes {
 		if b.Channel == *channel {
-			reach = append(reach, fmt.Sprintf("%s (%s, running %s)", b.Label, orDash(b.Platform), orDash(b.Release)))
+			line := fmt.Sprintf("%s (%s, running %s)", release.SystemHoldBox(b.Fleet, b.Label), orDash(b.Platform), orDash(b.Release))
+			if held[release.SystemHoldBox(b.Fleet, b.Label)] {
+				if release.SystemHoldHonouredBy(b.Release) {
+					line += ", held"
+				} else {
+					line += ", hold set, but its version does not honour holds"
+				}
+			}
+			reach = append(reach, line)
 		}
 	}
 	what := "the latest public release"
@@ -462,6 +489,17 @@ func runSystemUpdate(args []string) {
 	if *version != "" {
 		in["version"] = *version
 	}
+	// --for and --reason without --hold are sent as given: the console
+	// refuses them, so this verb adds no exit of its own.
+	if len(holds) > 0 {
+		in["holds"] = []string(holds)
+	}
+	if *holdFor != "" {
+		in["hold_for"] = *holdFor
+	}
+	if *holdReason != "" {
+		in["hold_reason"] = *holdReason
+	}
 	if *file != "" {
 		handle, err := sess.uploadSystemBinary(ctx, *file, *version, *platform)
 		if err != nil {
@@ -484,7 +522,7 @@ func runSystemUpdate(args []string) {
 		if st == http.StatusConflict && json.Unmarshal(body, &busy) == nil && busy.Job != "" {
 			log.Fatalf("carlos system update: %s (job %s)", busy.Error, busy.Job)
 		}
-		log.Fatalf("carlos system update: %s", apiErrorFromBody(st, body))
+		log.Fatalf("carlos system update: %s", systemHoldDoorError(st, body))
 	}
 	job, err := systemUpdateJob(body, *channel)
 	if err != nil {
@@ -662,6 +700,7 @@ func printSystemStatus(w io.Writer, resp systemStatusResponse, channel string) {
 				parts = append(parts, p.Source)
 			}
 			fmt.Fprintln(w, strings.Join(parts, "  "))
+			printSystemHolds(w, p.Holds)
 		}
 	}
 	// What a new box would boot (issue #316): quiet unless it is not stable's
@@ -695,8 +734,20 @@ func printSystemStatus(w io.Writer, resp systemStatusResponse, channel string) {
 		default:
 			state = c.warn("behind → " + b.Target)
 		}
+		if h := systemBoxHold(resp.Pointers, b); h != nil && !h.Expired {
+			if h.Honoured {
+				state += "  " + c.warn("held")
+			} else {
+				state += "  " + c.bad("hold not honoured by this box's version")
+			}
+		}
 		fmt.Fprintf(w, "%-20s %-12s %-7s %-10s %s", b.Label, orDash(b.Platform), orDash(b.Channel), orDash(b.Release), state)
-		if b.System != nil && b.System.Outcome != "applied" && b.System.Outcome != "noted" {
+		switch {
+		case b.System == nil || b.System.Outcome == "applied" || b.System.Outcome == "noted":
+		case b.System.Outcome == "held":
+			// Root deferred the update for a hold: not a failed apply.
+			fmt.Fprintf(w, "  %s %s: %s", c.warn("held"), b.System.Version, b.System.Reason)
+		default:
 			fmt.Fprintf(w, "  %s %s: %s", c.bad(b.System.Outcome), b.System.Version, b.System.Reason)
 		}
 		fmt.Fprintln(w)

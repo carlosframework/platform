@@ -118,6 +118,10 @@ func TestSystemLegFetchesVerifiesAndRequestsAfterTheSpread(t *testing.T) {
 		t.Fatal("requested before the deadline")
 	}
 	f.leg.tick(context.Background(), f.now.Add(5*time.Minute+time.Second))
+	if _, err := f.marker(); err == nil {
+		t.Fatal("asked root on the tick that downloaded: a hold that landed meanwhile would not be seen")
+	}
+	f.leg.tick(context.Background(), f.now.Add(5*time.Minute+3*time.Second))
 	if _, err := f.marker(); err != nil {
 		t.Fatal("marker not touched after the deadline")
 	}
@@ -142,7 +146,8 @@ func TestSystemLegRetouchesUntilRootAnswers(t *testing.T) {
 	f := newLegFixture(t, "stable", "v1")
 	f.promote("v2", []byte("x"), 0)
 	f.leg.observe(context.Background())
-	f.leg.tick(context.Background(), f.now)
+	f.leg.tick(context.Background(), f.now) // downloads
+	f.leg.tick(context.Background(), f.now) // asks root
 	first, _ := f.marker()
 	f.leg.tick(context.Background(), f.now.Add(30*time.Second))
 	same, _ := f.marker()
@@ -298,6 +303,7 @@ func TestSystemLegReusesAVerifiedCacheOnARetry(t *testing.T) {
 	ctx := context.Background()
 	f.leg.observe(ctx)
 	f.leg.tick(ctx, f.now)
+	f.leg.tick(ctx, f.now) // the request, on the tick after the download
 	if *fetches != 1 {
 		t.Fatalf("first tick fetched %d times, want 1", *fetches)
 	}
@@ -336,7 +342,8 @@ func TestSystemLegPrunesTheCacheOfSupersededVersions(t *testing.T) {
 	f.promote("v2", []byte("two"), 0)
 	ctx := context.Background()
 	f.leg.observe(ctx)
-	f.leg.tick(ctx, f.now)
+	f.leg.tick(ctx, f.now) // downloads
+	f.leg.tick(ctx, f.now) // asks root
 	if _, err := os.Stat(systemCachePath(f.dd, "v2")); err != nil {
 		t.Fatalf("v2 not cached: %v", err)
 	}
@@ -447,7 +454,8 @@ func TestSystemLegGroupReaderLegacyEvidence(t *testing.T) {
 			}
 			f.leg.readers = func() edgesfile.ReaderSnapshot { return snap }
 			fetches := f.countFetches()
-			f.leg.tick(t.Context(), time.Now())
+			f.leg.tick(t.Context(), time.Now()) // downloads
+			f.leg.tick(t.Context(), time.Now()) // asks root
 			want := !strings.HasPrefix(tc, "group-seen") || tc == "group-seen-retired"
 			_, markerErr := f.marker()
 			if (f.request() != nil) != want || (markerErr == nil) != want || (*fetches == 1) != want {
@@ -562,7 +570,8 @@ func testSystemLegGroupReaderRollbackPaths(t *testing.T) {
 				}
 			}
 			if tc == "deferred" || tc == "retouch" {
-				f.leg.tick(t.Context(), f.now)
+				f.leg.tick(t.Context(), f.now) // downloads
+				f.leg.tick(t.Context(), f.now) // asks root
 				if f.request() == nil {
 					t.Fatal("pre-group request missing")
 				}

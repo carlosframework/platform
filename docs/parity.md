@@ -447,7 +447,7 @@ Discussion #1289.
 | op-relay-rotate | operator | `relay rotate` |  | Rotates a region's relay master. |
 | op-move-lost | operator | `move resolve [--declare-lost]` |  | Declares a box lost in the middle of a move. |
 | op-host-resolve | operator | `ops host resolve` |  | Host-claim resolution for a lost host. |
-| op-system-update | operator | `system update`<br>`system status`<br>`system rollback`<br>`system cancel-activation` |  | Platform self-update. |
+| op-system-update | operator | `system update`<br>`system status`<br>`system rollback`<br>`system cancel-activation`<br>`system hold`<br>`system release` |  | Platform self-update. |
 | op-system-antivirus | operator | `system antivirus status`<br>`system antivirus enable`<br>`system antivirus disable`<br>`system antivirus rotate-webhook-key` |  | Deployment-wide scanning. |
 | op-system-pdf | operator | `system pdf status` |  | The PDF service. |
 | op-system-media | operator | `system media status` |  | The media conversion engine. |

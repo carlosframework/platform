@@ -345,11 +345,20 @@ func (d Directory) Initialize(ctx context.Context, sg release.Signer) error {
 	if err := r.Validate(d.Bucket); err != nil {
 		return err
 	}
+	// The roster starts activation reservations: refused while any channel
+	// holds a box, and any hold that raced it is cleared after (#1442;
+	// release.RefuseLiveSystemHolds).
+	if err := release.RefuseLiveSystemHolds(ctx, d.Store, sg); err != nil {
+		return err
+	}
 	wire, err := release.SignRootEnvelope(sg, r)
 	if err != nil {
 		return err
 	}
-	return release.CreateExact(ctx, d.Store, Key, wire)
+	if err := release.CreateExact(ctx, d.Store, Key, wire); err != nil {
+		return err
+	}
+	return release.ClearRacingSystemHolds(ctx, d.Store, sg)
 }
 
 func (r Roster) MatchesHome(home string) bool {

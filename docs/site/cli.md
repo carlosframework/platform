@@ -3693,7 +3693,32 @@ carlos system rollback --channel stable
 
 #### Fleets with apps that run more than one copy
 
-Each box picks its own moment to update at random within the spread. An update stops the copies running on that box until its new agent starts them again. A slow-starting app can take a minute or more to serve again. If two boxes holding copies of the same app (`--stateless` with `--copies 2` or more) update within that time, no copy serves and requests to the app get a 503. A longer `--spread` makes this less likely, but does not rule it out because the boxes still choose their times independently. Until there is a way to update boxes one at a time, roll a fleet with such apps at a quiet time with a long spread. Afterwards, check `carlos instances list` for any copy that is not Healthy.
+Each box picks its own moment to update at random within the spread. An update stops the copies running on that box until its new agent starts them again. A slow-starting app can take a minute or more to serve again. If two boxes holding copies of the same app (`--stateless` with `--copies 2` or more) update within that time, no copy serves and requests to the app get a 503. A longer `--spread` makes this less likely, but does not rule it out because the boxes still choose their times independently. To rule it out, update the boxes that hold copies one at a time with a hold, as the next section shows. Afterwards, check `carlos instances list` for any copy that is not Healthy.
+
+#### Update boxes one at a time
+
+A hold keeps a box on the release it runs now. A held box does not start a platform update until you release it or the hold ends. A hold set after a box has already started an update does not stop that update. Use holds to update the boxes that hold copies of an app one at a time, so at least one copy always serves:
+
+1. Update with every copy-holding box held except one. `--hold` takes `<fleet>/<label>`, repeated or separated by commas. The holds are written with the update, so a box that honours holds never starts it.
+2. Wait until `carlos system status` shows the box you did not hold as `current`, and `carlos instances list` shows its copies Healthy.
+3. Release the next box with `carlos system release`, and wait for it the same way.
+4. Repeat until no box is held.
+
+```sh
+carlos system update --channel stable --hold pi/box-2,pi/box-3
+carlos system status --channel stable
+carlos instances list
+carlos system release --channel stable --box pi/box-2
+carlos system status --channel stable
+carlos instances list
+carlos system release --channel stable --box pi/box-3
+```
+
+A hold lasts 2 hours unless you pass `--for`, and at most 24 hours, so a forgotten hold cannot leave a box behind for long. `--reason` adds a note. `carlos system hold --channel stable --box pi/box-2` holds a box on the current release without an update; run it again to refresh a hold. A platform box (not in a fleet) is named by its label alone, as `carlos system status` lists it.
+
+`carlos system status` lists each hold under its channel, with who set it, when, and when it ends, and marks each held box. Each box ends its hold by its own clock, so a hold may end a little early or late on a box whose clock is off. A box running a release from before holds ignores them, and status shows `hold not honoured by this box's version` next to it: that box follows the channel release despite the hold. The console refuses to hold a box that does not exist or is not in the named fleet, is not reporting, or follows another channel.
+
+Every console that can write the channel must run a release with holds before you rely on them: an older console drops every hold when it updates or rolls back the channel. Holds are not available on a deployment that reserves each platform update for its boxes: `update --hold`, `hold` and `release` are refused there.
 
 #### Cancel an unpublished activation
 

@@ -17,6 +17,7 @@ import (
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/publicrelease"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 	"github.com/carlosframework/platform/internal/version"
 )
 
@@ -60,6 +61,16 @@ type systemLeg struct {
 	// forever for a fleet that mixes architectures.
 	loggedNoArtifact string
 
+	// holdFleet and holdLabel are this box's identity as the pointer's
+	// holds name it (release.SystemHold): a fleet box's CARLOS_FLEET and
+	// fleet label, a platform box's "" and its heartbeat label. hold is
+	// this box's entry in the last pointer observe accepted, if any;
+	// tick judges it against its own clock, so an expiry needs no read.
+	// holdLogged is whether the "held" line has been said.
+	holdFleet, holdLabel string
+	hold                 *release.SystemHold
+	holdLogged           bool
+
 	observeHook func() // test seam
 }
 
@@ -73,6 +84,11 @@ type systemPending struct {
 	artifact   release.SystemArtifact
 	deadline   time.Time
 	requested  bool
+	// fetched is set when the download has finished and verified. The
+	// request waits for the NEXT tick, so the agent's serial observe runs
+	// between them and a hold that landed during the download is seen
+	// before root is asked (#1442 review round 1).
+	fetched bool
 }
 
 const systemObserveEvery = time.Hour
@@ -100,6 +116,7 @@ func systemLegForPreparation(store release.Store, pub ed25519.PublicKey, getenv 
 		logf:         log.Printf,
 		namesRelease: firstNames2Release,
 	}
+	l.holdFleet, l.holdLabel = systemHoldIdentity(getenv)
 	// Once, here at arming, rather than on every tick that reads the value.
 	if invalid != "" {
 		l.printf("system: %s=%q is not a channel; this box follows %s", systemChannelEnv, invalid, l.channel)
@@ -134,6 +151,14 @@ func (l *systemLeg) observe(ctx context.Context) {
 	seen, _ := readSystemSeen(l.optDir)
 	if wm, ok := seen[l.channel]; ok && p.PromotedAt.Before(wm) {
 		return // root would refuse it as a replay
+	}
+	// The holds are taken from every pointer past the replay check, before
+	// any return below: a release arrives as a holds-only rewrite, which
+	// keeps PromotedAt, so it is "nothing new to do" to everything else
+	// here. A replayed older pointer above never changes them.
+	l.hold = nil
+	if h, ok := p.HoldFor(l.holdFleet, l.holdLabel); ok && l.holdLabel != "" {
+		l.hold = &h
 	}
 	if res, _ := readSystemResult(l.optDir); res.matches(l.channel, p.Current.Version, p.PromotedAt) && res.terminal() {
 		l.forget(p.Current.Version)
@@ -183,6 +208,7 @@ func (l *systemLeg) tick(ctx context.Context, now time.Time) {
 	case now.Sub(l.lastObserve) >= systemObserveEvery:
 		l.observe(ctx)
 	}
+	held := l.heldAt(now)
 	p := l.pending
 	if p == nil {
 		return
@@ -195,11 +221,19 @@ func (l *systemLeg) tick(ctx context.Context, now time.Time) {
 		case res.Outcome == systemOutcomeNoted:
 			l.pending = nil
 			return
+		case res.Outcome == systemOutcomeHeld:
+			// Root found this box held on the pointer it verified. Not a
+			// failure: no backoff. The request stays, and the minute
+			// re-touch below asks again at the normal cadence, once this
+			// leg's own view no longer holds the box.
 		case res.Outcome == systemOutcomeDeferred && res.At.After(p.deadline):
 			// root could not reach the store; try again with backoff
 			p.deadline = now.Add(l.nextBackoff())
 			p.requested = false
 		}
+	}
+	if held {
+		return // an operator's hold: ask root nothing until it ends
 	}
 	if now.Before(p.deadline) || now.Before(l.backoffUntil) {
 		return
@@ -212,13 +246,18 @@ func (l *systemLeg) tick(ctx context.Context, now time.Time) {
 		return
 	}
 	if !p.requested {
-		if !p.noop {
+		if !p.noop && !p.fetched {
 			if err := l.fetch(ctx, p); err != nil {
 				l.printf("agent: system update %s: %v", p.version, err)
 				os.Remove(systemCachePath(l.dataDir, p.version))
 				l.holdOff(now)
 				return
 			}
+			// Not straight on to the request: a download can take minutes,
+			// and an operator may have held this box meanwhile. The next
+			// tick runs after the serial observe and judges the hold again.
+			p.fetched = true
+			return
 		}
 		if err := l.writeRequest(p, now); err != nil {
 			// Same ladder as the fetch: without it the next tick would
@@ -236,6 +275,39 @@ func (l *systemLeg) tick(ctx context.Context, now time.Time) {
 			return
 		}
 		l.lastTouch = now
+	}
+}
+
+// heldAt reports whether this box's hold is in force at now, and says so
+// once when a hold starts and once when it ends (released, or expired by
+// this box's clock).
+func (l *systemLeg) heldAt(now time.Time) bool {
+	held := l.hold != nil && l.hold.InForce(now)
+	switch {
+	case held && !l.holdLogged:
+		l.printf("agent: platform updates on this box are held until %s (set by %s)", l.hold.Until.UTC().Format(time.RFC3339), l.hold.SetBy)
+		l.holdLogged = true
+	case !held && l.holdLogged:
+		l.printf("agent: the hold on platform updates has ended; updates go ahead")
+		l.holdLogged = false
+	}
+	return held
+}
+
+// systemHoldIdentity is how this box is named in a pointer's holds: a
+// fleet box by its fleet and label, a platform box by its heartbeat label
+// (status.Label of the machine id, the label `carlos system status`
+// lists). A fleet identity that does not resolve leaves the box unholdable
+// rather than guessing: label "" matches no hold.
+func systemHoldIdentity(getenv func(string) string) (fleet, label string) {
+	identity, err := resolveFleetIdentity(getenv)
+	switch {
+	case err == nil:
+		return identity.Fleet, identity.Label
+	case errors.Is(err, errNotFleetBox):
+		return "", status.Label(readMachineID())
+	default:
+		return "", ""
 	}
 }
 

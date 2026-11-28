@@ -10,11 +10,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"os"
 	"testing"
 	"time"
 
@@ -22,6 +24,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostactors"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostfence"
+	"github.com/carlosframework/platform/internal/hostfloor"
 	"github.com/carlosframework/platform/internal/hostresolve"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/registry"
@@ -269,6 +272,35 @@ func (cx *claimCase) systemRelease(t *testing.T, channel, version string) string
 		t.Fatalf("stage update %s: job failed: %v", version, job)
 	}
 	return id
+}
+
+// holdWorld is the hold doors' world: a canary release, a reporting
+// platform box claim-plat on canary, and none of the reservation objects
+// (host floor, its authorization, actor roster) that make the doors
+// refuse. held puts claim-plat's hold on the pointer first.
+func (cx *claimCase) holdWorld(t *testing.T, held bool) {
+	t.Helper()
+	cx.systemRelease(t, "canary", "66587fa")
+	ctx := context.Background()
+	for _, key := range []string{hostfloor.Key, hostfloor.AuthKey, hostactors.Key} {
+		if err := cx.rel.Delete(ctx, key); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+	b := status.CollectBox(nil, status.Probes{Release: release.SystemHoldsFloor, Platform: "linux-arm64", SystemChannel: "canary"}, time.Now())
+	b.Label = "claim-plat"
+	if err := status.WriteBox(ctx, cx.rel, b); err != nil {
+		t.Fatal(err)
+	}
+	if !held {
+		return
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if _, err := release.SetSystemHolds(ctx, cx.rel, release.RootSigner(cx.priv), "router", "canary", now, func(h []release.SystemHold) ([]release.SystemHold, error) {
+		return append(h, release.SystemHold{Label: "claim-plat", SetBy: "ops@example.com", SetAt: now, Until: now.Add(time.Hour)}), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // systemVersion is the version a channel's pointer names now, "" when it names

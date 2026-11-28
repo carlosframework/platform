@@ -45,6 +45,12 @@ func (s *Server) reserveHostUpdate(ctx context.Context, rel *release.SystemRelea
 	if err != nil {
 		return "", err
 	}
+	// Holds are refused up front on a deployment with reservations
+	// (apisystemhold.go); this is the backstop, so a reservation never
+	// carries holds stamped for one attempt into another.
+	if len(options.Holds) > 0 {
+		return "", errHoldsWithReservations
+	}
 	tag := strings.TrimPrefix(rel.Source, "release:")
 	if rel.ReleaseTag != "" {
 		tag = rel.ReleaseTag
@@ -116,15 +122,23 @@ func (s *Server) reserveHostUpdate(ctx context.Context, rel *release.SystemRelea
 	// floor override (fleet public routes spec §9). omitempty keeps a
 	// request without them at the digest it had before the fields existed,
 	// so a reservation held across a console upgrade still meets its retry.
+	// The holds an update sets are part of it too (#1442), by box and
+	// length: their stamps differ on every retry, and a retry that holds
+	// the same boxes for as long is the same request.
+	var holds []string
+	for _, h := range options.Holds {
+		holds = append(holds, h.Box()+"@"+h.Until.Sub(h.SetAt).String())
+	}
 	request, err := json.Marshal(struct {
 		Channel                     string
 		Mode                        string
 		Release                     release.SystemRelease
 		Spread                      time.Duration
 		AllowBelowRootfsFloor       bool
-		AllowBelowRegionalFloor     bool `json:",omitempty"`
-		AllowBelowFleetForwardFloor bool `json:",omitempty"`
-	}{channel, mode, requestRelease, options.Spread, options.AllowBelowRootfsFloor, options.AllowBelowRegionalFloor, options.AllowBelowFleetForwardFloor})
+		AllowBelowRegionalFloor     bool     `json:",omitempty"`
+		AllowBelowFleetForwardFloor bool     `json:",omitempty"`
+		Holds                       []string `json:",omitempty"`
+	}{channel, mode, requestRelease, options.Spread, options.AllowBelowRootfsFloor, options.AllowBelowRegionalFloor, options.AllowBelowFleetForwardFloor, holds})
 	if err != nil {
 		return "", err
 	}

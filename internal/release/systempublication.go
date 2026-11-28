@@ -35,6 +35,18 @@ func PublishSystemPublication(ctx context.Context, s Store, pub ed25519.PublicKe
 		return nil, err
 	}
 	key := SystemPointerKey(p.Component, p.Channel)
+	// A direct (unreserved) write publishes right after the floor judgments
+	// that follow its signing: a hold that ended in that window refuses
+	// the publication rather than land as a hold nobody obeys. A reserved
+	// publication carries no holds (settleSystemHolds).
+	if p.ID == "" {
+		now := systemNow()
+		for _, h := range next.Holds {
+			if !h.InForce(now) {
+				return nil, ErrSystemHoldExpired
+			}
+		}
+	}
 	_, err = s.Put(ctx, key, p.After, p.ExpectedETag)
 	if err == nil {
 		return next, nil
@@ -44,6 +56,15 @@ func PublishSystemPublication(ctx context.Context, s Store, pub ed25519.PublicKe
 	raw, _, readErr := s.Get(ctx, key)
 	if readErr == nil && bytes.Equal(raw, p.After) {
 		return next, nil
+	}
+	// The one other proof: the pointer now is these signed bytes rewritten
+	// by holds alone (SetSystemHolds keeps every other field, PromotedAt
+	// and ActivationID among them), which only ever happens after they
+	// landed.
+	if readErr == nil {
+		if now, verr := verifySystemPointer(pub, raw, p.Component, p.Channel); verr == nil && sameSystemMoveExceptHolds(now, next) {
+			return next, nil
+		}
 	}
 	return nil, err
 }

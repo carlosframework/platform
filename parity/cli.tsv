@@ -321,6 +321,7 @@ system group status	operator	-	-	-	-	-
 system group-maintenance	box-local	-	-	-	-	-
 system guard-arm	box-local	-	-	-	-	-
 system guard-exec	box-local	-	-	-	-	-
+system hold	operator	-	-	-	-	-
 system host-env	box-local	-	-	-	-	-
 system hosts-used status	operator	-	-	-	-	-
 system install-channel	box-local	-	-	-	-	-
@@ -339,6 +340,7 @@ system named-units put	operator	-	-	-	-	-
 system named-units show	operator	-	-	-	-	-
 system pdf status	operator	-	-	-	-	-
 system proxy-allows-prev	box-local	-	-	-	-	-
+system release	operator	-	-	-	-	-
 system rollback	operator	-	-	-	-	-
 system runsc-ensure	box-local	-	-	-	-	-
 system seeds-floor publish	operator	-	-	-	-	-

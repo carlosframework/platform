@@ -85,7 +85,7 @@ func TestRunscMirror(t *testing.T) {
 					in.Upload = "test"
 				}
 				job := &systemJob{}
-				fx.srv.runSystemUpdate(ctx, "test", job, "paul@keymail.dev", in, 0)
+				fx.srv.runSystemUpdate(ctx, "test", job, "paul@keymail.dev", in, 0, nil)
 				failed := kind == "partial" || kind == "corrupt" || kind == "missing" || kind == "collision"
 				if (job.Err != "") != failed {
 					t.Fatalf("job error=%s expected failure=%v", job.Err, failed)

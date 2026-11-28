@@ -272,6 +272,14 @@ func (s *Server) systemBoxes(ctx context.Context, strict bool) ([]status.Box, bo
 }
 
 func (s *Server) systemBoxesFiltered(ctx context.Context, strict, skipRetiredGroups bool) ([]status.Box, bool, error) {
+	boxes, _, partial, err := s.systemBoxesTagged(ctx, strict, skipRetiredGroups)
+	return boxes, partial, err
+}
+
+// systemBoxesTagged is systemBoxesFiltered with each box's fleet beside it
+// ("" for a platform box), index for index: what the update holds name a
+// box by (release.SystemHold).
+func (s *Server) systemBoxesTagged(ctx context.Context, strict, skipRetiredGroups bool) ([]status.Box, []string, bool, error) {
 	reg, fleets, fleetsErr := s.systemFleets()
 	// The platform's heartbeats and each fleet's are read at once, then
 	// taken in the order they were always taken: the platform's, then the
@@ -302,28 +310,36 @@ func (s *Server) systemBoxesFiltered(ctx context.Context, strict, skipRetiredGro
 	})
 	boxes, err := reads[0].boxes, reads[0].err
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	if skipRetiredGroups {
 		boxes = s.activeStatusRows(ctx, boxes)
 	}
+	tags := make([]string, len(boxes))
 	if fleetsErr != nil {
-		return s.systemFleetsUnreadable(boxes, strict, fleetsErr)
+		b, partial, err := s.systemFleetsUnreadable(boxes, strict, fleetsErr)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		return b, tags, partial, nil
 	}
 	partial := false
 	for i, f := range fleets {
 		fb, err := reads[i+1].boxes, reads[i+1].err
 		if err != nil {
 			if strict {
-				return nil, false, fmt.Errorf("fleet %s: cannot read its box heartbeats, refusing to guess which platforms to mirror: %w", f.Name, err)
+				return nil, nil, false, fmt.Errorf("fleet %s: cannot read its box heartbeats, refusing to guess which platforms to mirror: %w", f.Name, err)
 			}
 			log.Printf("console: api system: fleet %s boxes: %v", f.Name, err)
 			partial = true
 			continue
 		}
 		boxes = append(boxes, fb...)
+		for range fb {
+			tags = append(tags, f.Name)
+		}
 	}
-	return boxes, partial, nil
+	return boxes, tags, partial, nil
 }
 
 // systemFleets is systemBoxes' fleet rule, shared with the size check
@@ -425,6 +441,13 @@ type systemUpdateRequest struct {
 	// --allow-below-fleet-forward-floor`: the fleet forward floor's override
 	// (fleetfloor.go), part of the request's identity too.
 	AllowBelowFleetForwardFloor bool `json:"allow_below_fleet_forward_floor"`
+	// Holds are `carlos system update --hold`: boxes, "<fleet>/<label>" or
+	// a platform box's label, held in the promote's own pointer write so
+	// they never start this update (apisystemhold.go). HoldFor is --for
+	// ("" is the 2 h default) and HoldReason is --reason.
+	Holds      []string `json:"holds,omitempty"`
+	HoldFor    string   `json:"hold_for,omitempty"`
+	HoldReason string   `json:"hold_reason,omitempty"`
 }
 
 // handleAPISystemUpdate starts the promote and answers with a job id. The
@@ -474,6 +497,30 @@ func (s *Server) handleAPISystemUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 		spread = d
 	}
+	// Holds are checked and stamped before a job starts: a box that is not
+	// in its fleet, not reporting or on another channel is refused here,
+	// and nothing is promoted.
+	var holds []release.SystemHold
+	if len(in.Holds) > 0 {
+		if len(in.Holds) > 64 {
+			jsonError(w, http.StatusBadRequest, "name at most 64 boxes to hold")
+			return
+		}
+		length, err := systemHoldLength(in.HoldFor)
+		if err == nil {
+			in.HoldReason, err = systemHoldReason(in.HoldReason)
+		}
+		if err == nil {
+			holds, _, err = s.systemHoldsFor(r.Context(), addr, in.Channel, in.Holds, length, in.HoldReason)
+		}
+		if err != nil {
+			answerHoldError(w, err)
+			return
+		}
+	} else if in.HoldFor != "" || in.HoldReason != "" {
+		jsonError(w, http.StatusBadRequest, "--for and --reason go with --hold")
+		return
+	}
 	// A named release below the layout floor is refused here, before a
 	// job starts, while any box reports a nested, fenced or conflict row
 	// or no layout at all (layoutguard.go). Only a named version can be
@@ -503,7 +550,7 @@ func (s *Server) handleAPISystemUpdate(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	go s.runSystemUpdate(context.WithoutCancel(r.Context()), id, job, addr, in, spread)
+	go s.runSystemUpdate(context.WithoutCancel(r.Context()), id, job, addr, in, spread, holds)
 	writeJSON(w, http.StatusOK, map[string]string{"job": id})
 }
 
@@ -565,7 +612,7 @@ func (s *Server) releaseSystemChannel(component, channel, id string) {
 
 // runSystemUpdate is the promote: resolve, ingest (or take the upload),
 // mirror, sign, bump. Every step is idempotent, so a lost job is re-run.
-func (s *Server) runSystemUpdate(ctx context.Context, id string, job *systemJob, actor string, in systemUpdateRequest, spread time.Duration) {
+func (s *Server) runSystemUpdate(ctx context.Context, id string, job *systemJob, actor string, in systemUpdateRequest, spread time.Duration, holds []release.SystemHold) {
 	// Every exit hands the channel back, a panic included — without this a
 	// crashed promote would wedge its channel for the life of the process.
 	defer s.releaseSystemChannel(in.Component, in.Channel, id)
@@ -625,11 +672,32 @@ func (s *Server) runSystemUpdate(ctx context.Context, id string, job *systemJob,
 		}
 		p, err := s.promoteHostUpdate(ctx, rel, in.Component, in.Channel,
 			release.SystemPromoteOptions{Actor: actor, Spread: spread, AllowBelowRootfsFloor: in.AllowBelowRootfsFloor, AllowBelowRegionalFloor: in.AllowBelowRegionalFloor,
-				AllowBelowFleetForwardFloor: in.AllowBelowFleetForwardFloor})
+				AllowBelowFleetForwardFloor: in.AllowBelowFleetForwardFloor, Holds: holds})
 		if err != nil {
 			return err
 		}
 		job.step("pointed %s/%s at %s (spread %s)", in.Component, in.Channel, p.Current.Version, p.Spread)
+		// Holds written with a direct promote, then reservations found
+		// started meanwhile: the holds come back off, as on the hold door.
+		if len(holds) > 0 {
+			if err := s.afterHoldWrite(ctx, "update"); err != nil {
+				return err
+			}
+		}
+		// The holds as published, not as requested: the pointer is what
+		// boxes read.
+		honours := s.systemHoldHonours(ctx)
+		for _, h := range holds {
+			ph, ok := p.HoldFor(h.Fleet, h.Label)
+			switch {
+			case !ok:
+				continue
+			case !honours[ph.Box()]:
+				job.step("hold set for %s until %s, but its version does not honour holds", ph.Box(), ph.Until.Format(time.RFC3339))
+			default:
+				job.step("held %s until %s", ph.Box(), ph.Until.Format(time.RFC3339))
+			}
+		}
 		s.auditSystem(actor, "system-update", "pointed "+in.Component+"/"+in.Channel+" at "+p.Current.Version)
 		s.bumpSerial(ctx)
 		job.step("serial bumped: boxes on %s start their spread", in.Channel)
@@ -1069,14 +1137,16 @@ func (s *Server) handleAPISystemStatus(w http.ResponseWriter, r *http.Request) {
 	// bootstrap comparison, which needs stable's pointer first.
 	var (
 		boxes     []status.Box
+		fleets    []string
 		partial   bool
 		boxesErr  error
 		bootstrap map[string]any
 	)
+	read := map[string]*release.SystemPointer{}
 	runConcurrently(
-		func() { boxes, partial, boxesErr = s.systemBoxes(ctx, false) },
+		func() { boxes, fleets, partial, boxesErr = s.systemBoxesTagged(ctx, false, false) },
 		func() {
-			stable = s.systemStatusPointers(ctx, pointers, targets)
+			stable = s.systemStatusPointers(ctx, pointers, targets, read)
 			bootstrap = s.bootstrapState(ctx, stable)
 		},
 	)
@@ -1085,14 +1155,20 @@ func (s *Server) handleAPISystemStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
+	// Each pointer's holds, with whether each box's release honours them.
+	for ch, p := range read {
+		if row, ok := pointers[ch].(map[string]any); ok {
+			row["holds"] = systemHoldRows(p, boxes, fleets, now)
+		}
+	}
 	rows := make([]map[string]any, 0, len(boxes))
-	for _, b := range boxes {
+	for i, b := range boxes {
 		// instance_id, heartbeat_at and named_units are what carlos system
 		// named-units show reads: it finds a box by its EC2 instance ID and
 		// prints root's last named-units record beside the heartbeat's age.
 		row := map[string]any{"label": b.Label, "region": b.Region, "stale": status.BoxStale(b, now, status.SnapshotPeriod),
 			"platform": "", "channel": "", "release": "", "target": "", "system": nil,
-			"instance_id": "", "heartbeat_at": b.GeneratedAt, "named_units": nil, "console_fleet": nil}
+			"instance_id": "", "heartbeat_at": b.GeneratedAt, "named_units": nil, "console_fleet": nil, "fleet": fleets[i]}
 		if b.Metrics != nil {
 			row["instance_id"] = b.Metrics.InstanceID
 			if b.Metrics.NamedUnits != nil {
@@ -1129,7 +1205,7 @@ func (s *Server) handleAPISystemStatus(w http.ResponseWriter, r *http.Request) {
 // systemStatusPointers reads the canary and stable pointers at once into
 // pointers (each channel's row) and targets (each channel's version), and
 // returns stable's pointer when it read and verified.
-func (s *Server) systemStatusPointers(ctx context.Context, pointers map[string]any, targets map[string]string) *release.SystemPointer {
+func (s *Server) systemStatusPointers(ctx context.Context, pointers map[string]any, targets map[string]string, verified map[string]*release.SystemPointer) *release.SystemPointer {
 	channels := []string{release.RungCanary, release.RungStable}
 	type read struct {
 		p   *release.SystemPointer
@@ -1159,6 +1235,7 @@ func (s *Server) systemStatusPointers(ctx context.Context, pointers map[string]a
 			pointers[ch] = map[string]any{"version": p.Current.Version, "promoted_at": p.PromotedAt, "spread": p.Spread, "source": p.Current.Source,
 				"history": len(p.History)}
 			targets[ch] = p.Current.Version
+			verified[ch] = p
 			if ch == release.RungStable {
 				stable = p
 			}

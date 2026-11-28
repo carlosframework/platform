@@ -54,6 +54,14 @@ type SystemPointer struct {
 	// later write. omitempty keeps a pointer without it byte-identical to
 	// one written before the field existed.
 	AllowBelowFleetForwardFloor bool `json:"allow_below_fleet_forward_floor,omitempty"`
+	// Holds are the per-box update holds (#1442, B1; systemhold.go): a box
+	// that finds itself here with Until in the future does not ask root to
+	// apply. A holds-only rewrite (SetSystemHolds) keeps PromotedAt and
+	// every other field, so it is never a new promotion. Promote and
+	// rollback carry the unexpired holds forward. Agents before
+	// SystemHoldsFloor ignore the field. omitempty keeps a pointer with no
+	// holds byte-identical to one written before the field existed.
+	Holds []SystemHold `json:"holds,omitempty"`
 }
 
 // SystemRelease is everything a box needs to install one version. It travels
@@ -201,6 +209,9 @@ func signSystemPointer(sg Signer, p *SystemPointer) ([]byte, error) {
 	}
 	p.Schema = 1
 	p.PromotedAt = time.Now().UTC().Truncate(time.Second)
+	if err := validateSystemHolds(p.Holds); err != nil {
+		return nil, err
+	}
 	if err := validateSystemPointer(p, p.Component, p.Channel); err != nil {
 		return nil, err
 	}
@@ -286,6 +297,11 @@ type SystemPromoteOptions struct {
 	// override, carried the same way
 	// (SystemPointer.AllowBelowFleetForwardFloor).
 	AllowBelowFleetForwardFloor bool
+	// Holds are holds the operator sets with this promote (`carlos system
+	// update --hold`): signed in the same pointer write, so a box named
+	// here never starts this update. Each replaces any hold already on its
+	// box; the other unexpired holds are kept. A rollback ignores them.
+	Holds []SystemHold
 }
 
 // PromoteSystem writes the pointer for one channel, CAS-guarded. The
@@ -308,6 +324,12 @@ func PromoteSystem(ctx context.Context, s Store, sg Signer, component, channel s
 // "" means no pointer): a pointer that moved since is ErrCASConflict, never
 // a publication over a state nobody checked (whole-branch review P1-3).
 func PrepareSystemPromotion(ctx context.Context, s Store, sg Signer, component, channel string, rel SystemRelease, o SystemPromoteOptions, id string, expectedETag ...string) (SystemPublication, error) {
+	// A reserved preparation (id set: a deployment with activation
+	// reservations) carries no holds at all, given or inherited: holds are
+	// not coordinated with reservations (#1442 round 3, ruling 3).
+	if id != "" && len(o.Holds) > 0 {
+		return SystemPublication{}, ErrSystemHoldsWithReservations
+	}
 	key := SystemPointerKey(component, channel)
 	var old *SystemPointer
 	body, etag, err := s.Get(ctx, key)
@@ -338,12 +360,19 @@ func PrepareSystemPromotion(ctx context.Context, s Store, sg Signer, component, 
 	from := ""
 	if old != nil {
 		next.History, next.Audit = old.History, old.Audit
+		// Holds are the operator's, not the move's: a promote keeps the
+		// unexpired ones (systemhold.go), so "hold, then update" works.
+		next.Holds = old.Holds // judged for expiry just before signing, below
 		from = old.Current.Version
 		if old.Current.Version != rel.Version {
 			next.History = prependCapped(old.Current, old.History, historyMax)
 		}
 	}
 	next.Audit = prependCapped(Promotion{Version: rel.Version, From: from, To: channel, Actor: o.Actor, At: time.Now().UTC()}, next.Audit, auditMax)
+	next.Holds = mergeSystemHolds(next.Holds, o.Holds)
+	if err := settleSystemHolds(next, o.Holds, id); err != nil {
+		return SystemPublication{}, err
+	}
 	wrapper, err := signSystemPointer(sg, next)
 	if err != nil {
 		return SystemPublication{}, err
@@ -394,6 +423,11 @@ func PrepareSystemRollback(ctx context.Context, s Store, sg Signer, component, c
 		AllowBelowRootfsFloor:       o.AllowBelowRootfsFloor,
 		AllowBelowRegionalFloor:     o.AllowBelowRegionalFloor,
 		AllowBelowFleetForwardFloor: o.AllowBelowFleetForwardFloor,
+		// A rollback keeps the unexpired holds too, as a promote does.
+		Holds: old.Holds,
+	}
+	if err := settleSystemHolds(next, nil, id); err != nil {
+		return SystemPublication{}, err
 	}
 	wrapper, err := signSystemPointer(sg, next)
 	if err != nil {

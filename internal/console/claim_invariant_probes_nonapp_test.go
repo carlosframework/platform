@@ -1444,6 +1444,40 @@ var claimNonAppProbes = map[string]claimProbe{
 			return ""
 		},
 	},
+	// The hold doors. Holds are refused on a deployment with activation
+	// reservations (#1442 round 3), which the claim world is, so each
+	// probe first takes this world's reservation objects away, then holds
+	// (or releases) a reporting platform box on canary.
+	"route POST /api/cli/system/hold": {
+		setup: func(t *testing.T, cx *claimCase) { cx.holdWorld(t, false) },
+		do:    claimAPIReply(http.MethodPost, "/api/cli/system/hold", `{"channel":"canary","boxes":["claim-plat"]}`),
+		body:  []string{`"box":"claim-plat"`},
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			p, _, err := release.GetSystemPointer(context.Background(), cx.rel, cx.pub, "router", "canary")
+			if err != nil {
+				return "cannot read the canary pointer"
+			}
+			if _, ok := p.HoldFor("", "claim-plat"); !ok {
+				return "the canary pointer does not hold claim-plat"
+			}
+			return ""
+		},
+	},
+	"route POST /api/cli/system/hold/release": {
+		setup: func(t *testing.T, cx *claimCase) { cx.holdWorld(t, true) },
+		do:    claimAPIReply(http.MethodPost, "/api/cli/system/hold/release", `{"channel":"canary","box":"claim-plat"}`),
+		body:  []string{`"box":"claim-plat"`},
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			p, _, err := release.GetSystemPointer(context.Background(), cx.rel, cx.pub, "router", "canary")
+			if err != nil {
+				return "cannot read the canary pointer"
+			}
+			if _, ok := p.HoldFor("", "claim-plat"); ok {
+				return "the canary pointer still holds claim-plat"
+			}
+			return ""
+		},
+	},
 	"route POST /api/cli/system/rollback": {
 		setup: func(t *testing.T, cx *claimCase) {
 			cx.systemRelease(t, "canary", "66587fa")
