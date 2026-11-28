@@ -106,16 +106,12 @@ func (s *Server) handleAPIPushPause(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), pushTimeout)
 	defer cancel()
-	// The app lock every write door holds (beginCopiesMutation): the
-	// context it returns is the one the claim gate admits the write under.
-	ctx, unlock, ref := s.beginCopiesMutation(ctx, acct, app)
-	if ref != nil {
-		writeDoorRefusalJSON(w, r, ref)
-		return
-	}
-	defer unlock()
 	rec := pushsubmit.Pause{Paused: *req.Paused, By: p.Address, At: time.Now().UTC().Format(time.RFC3339)}
-	err := s.putPushPause(ctx, acct.Sqid, app, rec)
+	// One app mutation (claimAppMutation): on a host-claim console the
+	// bucket boundary admits an app-scoped write only inside one.
+	err := s.claimAppMutation(ctx, acct, app, "push-pause", func(ctx context.Context) error {
+		return s.putPushPause(ctx, acct.Sqid, app, rec)
+	})
 	if err != nil {
 		log.Printf("console: api push pause %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, pushCopy.WriteFailed)
