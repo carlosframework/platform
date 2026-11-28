@@ -212,7 +212,6 @@ import (
 	"github.com/carlosframework/platform/internal/lbhealth"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/mailsubmit"
-	"github.com/carlosframework/platform/internal/mailwire"
 	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/provision"
@@ -5307,10 +5306,9 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 		// The update-settings protocol this box enforces, and root's last
 		// decision per instance (settings spec §4.3). Private Metrics only.
 		fillUpdateProbes(&p, reg, release.OptDir())
-		// Whether this box's mailer is armed and answering (platform mail
-		// submission plan, gap G6 (b)): a stat, and a health call only when
-		// the socket exists. Private Metrics only.
-		p.MailerArmed = mailerArmed(mailwire.MailerSocket, mailerHealthTimeout)
+		// Whether this box's mailer and pusher are armed and answering
+		// (submissionreport.go). Private Metrics only.
+		reportSubmission(&p)
 		// Each instance's egress read-back as root last asserted it, with
 		// the agent's own policy state where root has none (#328). Root's
 		// local socket and an in-memory map: no store request. Private

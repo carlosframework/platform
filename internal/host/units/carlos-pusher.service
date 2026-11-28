@@ -1,0 +1,82 @@
+# The box-local pusher (platform push submission design §5): an instance of
+# a granted app submits an Apple push notification on its own control
+# socket, the agent stamps it with the socket's route and forwards it here,
+# and this process checks the app's topic grant and the instance's rate,
+# signs an ES256 provider token with the APNs auth key, and sends it to
+# Apple over HTTP/2.
+#
+# It runs as its own static user, carlos-pusher, never as carlos and never
+# as carlos-mailer (decision 2: a bug in the mailer's message parsing must
+# not reach this key, nor one here the SES key). The key and the grant file
+# in /etc/carlos-pusher (each 0640 root:carlos-pusher, under a 0750
+# directory uid carlos cannot traverse) are readable by this process alone.
+# It holds no AWS credential and reads no bucket (decision 4).
+#
+# host.env is read by PID 1 (EnvironmentFile), so this user needs no read
+# access to it. Every credential a box's host.env may carry is unset before
+# exec, the mailer's list exactly: the pusher reads nothing from its
+# environment but systemd's socket variables.
+#
+# Its network is Apple and the box's loopback, nothing else: IPAddressDeny=
+# any, then IPAddressAllow= localhost (the resolver stub, and loopback, which
+# is an exception and not nothing: services on 127.0.0.1 are reachable from
+# here as from any local process) and the ranges Apple publishes for its
+# services: 17.0.0.0/8, and for IPv6 2403:300::/32, 2620:149::/32 and
+# 2a01:b740::/32 (support.apple.com/en-us/101555, "Firewalls", read
+# 2026-11-20; Apple lists them for all its services, APNs among them, and
+# gives no narrower APNs set). IMDS is outside every one of them.
+#
+# OPEN (spec §9 item 1): name resolution under this allow-list has not yet
+# been verified on a real box image. If the image's resolver is not on
+# loopback (systemd-resolved's stub at 127.0.0.53), api.push.apple.com does
+# not resolve here; its address is then added below and named in this
+# comment, after review. Do not widen the list without one.
+#
+# Socket-activated by carlos-pusher.socket, which carlos-pusher-arm.path
+# starts once the grant file exists. Not enabled on its own.
+[Unit]
+Description=carlos pusher (box-local Apple push submission for granted apps)
+Requires=carlos-pusher.socket
+After=carlos-pusher.socket network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/carlos-pusher/apns.conf
+
+[Service]
+EnvironmentFile=-/etc/carlos/host.env
+UnsetEnvironment=CARLOS_SECRETS_KEY CARLOS_RELEASE_KEY CARLOS_TUNNEL_TOKEN CARLOS_SERVICE_TOKEN CARLOS_SIDECAR_TOKEN CARLOS_DNSIMPLE_TOKEN CARLOS_ALERT_WEBHOOK CARLOS_ADMIN_TOKEN CARLOS_INSTANCE_KEY AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_ACCESS_KEY AWS_SECRET_KEY AWS_SESSION_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE
+ExecStart=/opt/carlos/carlos pusher serve
+Restart=always
+RestartSec=5
+
+User=carlos-pusher
+Group=carlos-pusher
+IPAddressDeny=any
+IPAddressAllow=localhost 17.0.0.0/8 2403:300::/32 2620:149::/32 2a01:b740::/32
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+# A request is at most 8 KiB and at most 32 are in flight; the live heap is
+# the HTTP/2 connections and their buffers. GOMEMLIMIT makes the collector
+# work hard well before MemoryHigh.
+Environment=GOMEMLIMIT=96MiB
+MemoryHigh=112M
+MemoryMax=128M

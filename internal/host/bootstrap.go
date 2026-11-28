@@ -59,6 +59,11 @@ const socketsGroup = "carlos-sockets"
 // readable by it and by nothing that runs as carlos.
 const mailerUser = "carlos-mailer"
 
+// pusherUser is the box-local pusher's static user (platform push
+// submission design, decision 2): its own uid, neither carlos nor
+// carlos-mailer, so the APNs key and grant file are readable by it alone.
+const pusherUser = "carlos-pusher"
+
 // tmpfilesConf keeps /run/carlos across reboots (/run is tmpfs). Owned by the
 // service user so the non-root units can bind their sockets there; group is
 // the consumers group with SETGID so every socket an exec child binds inside
@@ -119,6 +124,13 @@ const tmpfilesConf = "d /data/.parked 2770 " + serviceUser + " " + serviceUser +
 	// operator writes into it is the mailer's alone.
 	"d /run/carlos-mailer 0750 root " + serviceUser + " -\n" +
 	"d /etc/carlos-mailer 0750 root " + mailerUser + " -\n" +
+	// The box-local pusher's socket directory and key directory (platform
+	// push submission design §5), the mailer's shape exactly: both root's,
+	// both in every instance template's InaccessiblePaths. The key
+	// directory is group carlos-pusher, so the APNs key and the grant file
+	// the operator writes into it are the pusher's alone.
+	"d /run/carlos-pusher 0750 root " + serviceUser + " -\n" +
+	"d /etc/carlos-pusher 0750 root " + pusherUser + " -\n" +
 	// The readiness probe's fixture (design §8.5, codex R11-1): a file
 	// root:carlos 0640 that an isolated instance must NOT be able to read.
 	// Written here, not by the control service, whose ProtectSystem=strict
@@ -129,12 +141,14 @@ const tmpfilesConf = "d /data/.parked 2770 " + serviceUser + " " + serviceUser +
 	// here, an empty listing inside the probe would prove nothing.
 	"f /dev/shm/carlos-probe 0644 root root - probe\n"
 
-// sysusersConf is etc/sysusers.d/carlos.conf. The mailer's user comes
-// first: tmpfiles' /etc/carlos-mailer line names its group, and a tmpfiles
-// line whose group does not resolve is dropped, so a box whose confs arrive
-// by a staged-tree refresh (no live useradd) gets the user from here,
-// before systemd-tmpfiles-setup runs.
+// sysusersConf is etc/sysusers.d/carlos.conf. The mailer's and the
+// pusher's users come first: tmpfiles' /etc/carlos-mailer and
+// /etc/carlos-pusher lines name their groups, and a tmpfiles line whose
+// group does not resolve is dropped, so a box whose confs arrive by a
+// staged-tree refresh (no live useradd) gets the users from here, before
+// systemd-tmpfiles-setup runs.
 const sysusersConf = "u " + mailerUser + " - \"CARLOS mailer\" - /usr/sbin/nologin\n" +
+	"u " + pusherUser + " - \"CARLOS pusher\" - /usr/sbin/nologin\n" +
 	"g " + socketsGroup + " -\n"
 
 // journaldConfName is the journald drop-in every box gets (discussion #111).
@@ -200,6 +214,10 @@ var enabledUnits = []string{"carlos-edge.service", relayUnitName, "carlos-adopt.
 	// an operator has written the key. The socket and the service are
 	// installed and never enabled on their own.
 	"carlos-mailer-arm.path",
+	// The box-local pusher's arming path (platform push submission design
+	// §5), the mailer's shape: it starts carlos-pusher.socket only once an
+	// operator has written the grant file.
+	"carlos-pusher-arm.path",
 	// The isolated-exec mounts (design §3.2): the edge Requires= them.
 	"data-instances.mount", "run-carlos-instances.mount", "run-carlos-logs.mount",
 	// The root instance-control channel (design §5.2); socket-activated, so
@@ -794,6 +812,7 @@ func privilegedPlan(consumers []string) [][]string {
 	plan := [][]string{
 		{"useradd", "--system", "--user-group", "--no-create-home", "--shell", "/usr/sbin/nologin", serviceUser},
 		{"useradd", "--system", "--user-group", "--no-create-home", "--shell", "/usr/sbin/nologin", mailerUser},
+		{"useradd", "--system", "--user-group", "--no-create-home", "--shell", "/usr/sbin/nologin", pusherUser},
 		{"groupadd", "--system", socketsGroup},
 		{"chown", "-R", serviceUser + ":" + serviceUser, "/data"},
 		{"chown", "-R", serviceUser + ":" + socketsGroup, "/run/carlos"},

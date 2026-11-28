@@ -423,7 +423,7 @@ func TestSameUIDAuditIsCoveredByTheTemplates(t *testing.T) {
 		}
 	}
 	// Credential inputs a carlos-group process reads (the second table).
-	for _, cred := range []string{"/etc/carlos/relay-masters", "/etc/carlos-mailer/keys"} {
+	for _, cred := range []string{"/etc/carlos/relay-masters", "/etc/carlos-mailer/keys", "/etc/carlos-pusher/apns.conf", "/etc/carlos-pusher/AuthKey_NS36T57NS4.p8"} {
 		if !hidden(cred) {
 			t.Errorf("credential input %s is not hidden from tenants", cred)
 		}
@@ -819,6 +819,178 @@ func TestMailerUnitShape(t *testing.T) {
 		t.Error("carlos-mailer-arm.path is not enabled and armed")
 	}
 	for _, never := range []string{"carlos-mailer.socket", "carlos-mailer.service"} {
+		if slices.Contains(enabledUnits, never) {
+			t.Errorf("%s is enabled; only the arming path may start it", never)
+		}
+	}
+}
+
+// The box-local pusher's socket and key directories (platform push
+// submission design §5, decision 3) are hidden from every unit that hides
+// the root control channel, as the mailer's are: the set is derived, never
+// listed, so a new tenant template that hides /run/carlos-control and
+// forgets either pusher path fails here. Both entries are "-"-prefixed, for
+// the mailer's reason: a box that has not yet run tmpfiles has neither
+// directory, and a missing non-optional target fails every instance start.
+// The rootfs templates drop the whole line on purpose (their root is the
+// image, where neither path exists; TestRootfsNamespaceRestatesTheBinaryBlock).
+func TestPusherPathsHiddenFromEveryTenantTemplate(t *testing.T) {
+	names, err := unitNames()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodies := map[string]string{"claimBoundTemplate": claimBoundTemplate, "demo_units/demo.conf": demoNetworkDropIn}
+	for _, name := range names {
+		bodies[name] = readUnit(t, name)
+	}
+	names = append(names, "claimBoundTemplate", "demo_units/demo.conf")
+	var carrying []string
+	for _, name := range names {
+		for _, line := range strings.Split(bodies[name], "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "InaccessiblePaths=") {
+				continue
+			}
+			fields := strings.Fields(strings.TrimPrefix(line, "InaccessiblePaths="))
+			if !slices.Contains(fields, "/run/carlos-control") && !slices.Contains(fields, "-/run/carlos-control") {
+				continue
+			}
+			carrying = append(carrying, name)
+			for _, want := range []string{"-/run/carlos-pusher", "-/etc/carlos-pusher"} {
+				if !slices.Contains(fields, want) {
+					t.Errorf("%s hides /run/carlos-control but not %s: %q", name, want, line)
+				}
+			}
+			for _, f := range fields {
+				if strings.Contains(f, "carlos-pusher") && !strings.HasPrefix(f, "-") {
+					t.Errorf("%s: %s is not optional; a box before tmpfiles ran would fail every start", name, f)
+				}
+			}
+		}
+	}
+	// The eleven the design names, at least: a derivation that found none
+	// would pass vacuously.
+	for _, want := range []string{"carlos-instance@.service", "carlos-instance-cmd@.service", "carlos-instance-gen@.service",
+		"carlos-instance-seed@.service", "carlos-instance-sidecar@.service", "carlos-instance-tty@.service",
+		"carlos-instance-probe.service", "carlos-dbread@.service", "carlos-demo-build@.service",
+		"claimBoundTemplate", "demo_units/demo.conf"} {
+		if !slices.Contains(carrying, want) {
+			t.Errorf("%s does not hide /run/carlos-control on an active line", want)
+		}
+	}
+	// And no unit names the pusher's paths without the control channel's.
+	for _, name := range names {
+		for _, line := range strings.Split(bodies[name], "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "InaccessiblePaths=") && strings.Contains(line, "carlos-pusher") && !slices.Contains(carrying, name) {
+				t.Errorf("%s hides the pusher's paths but not the control channel", name)
+			}
+		}
+	}
+}
+
+// The pusher's three units, directive for directive where it matters (test
+// 8.11: IPAddressDeny=any and Apple's allow-list, its own user, the grant
+// file as the condition, and the mailer's UnsetEnvironment list exactly).
+func TestPusherUnitShape(t *testing.T) {
+	svc := unitDirectives(t, "carlos-pusher.service")
+	for _, want := range []string{
+		"Requires=carlos-pusher.socket",
+		"ConditionPathExists=/etc/carlos-pusher/apns.conf",
+		"EnvironmentFile=-/etc/carlos/host.env",
+		"ExecStart=/opt/carlos/carlos pusher serve",
+		"Restart=always",
+		"RestartSec=5",
+		"User=carlos-pusher",
+		"Group=carlos-pusher",
+		"IPAddressDeny=any",
+		"IPAddressAllow=localhost 17.0.0.0/8 2403:300::/32 2620:149::/32 2a01:b740::/32",
+		"NoNewPrivileges=yes",
+		"ProtectSystem=strict",
+		"ProtectHome=yes",
+		"PrivateTmp=yes",
+		"PrivateDevices=yes",
+		"ProtectProc=invisible",
+		"RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
+		"RestrictNamespaces=yes",
+		"RestrictSUIDSGID=yes",
+		"MemoryDenyWriteExecute=yes",
+		"SystemCallFilter=@system-service",
+		"Environment=GOMEMLIMIT=96MiB",
+		"MemoryMax=128M",
+	} {
+		if !slices.Contains(svc, want) {
+			t.Errorf("carlos-pusher.service lacks %q", want)
+		}
+	}
+	// The UnsetEnvironment list is the mailer's, name for name: every
+	// credential a host.env may carry is gone before exec.
+	unsetOf := func(dirs []string) []string {
+		var out []string
+		for _, d := range dirs {
+			if v, ok := strings.CutPrefix(d, "UnsetEnvironment="); ok {
+				out = append(out, strings.Fields(v)...)
+			}
+		}
+		slices.Sort(out)
+		return out
+	}
+	if got, want := unsetOf(svc), unsetOf(unitDirectives(t, "carlos-mailer.service")); len(want) == 0 || !slices.Equal(got, want) {
+		t.Errorf("carlos-pusher.service unsets %v, want the mailer's %v", got, want)
+	}
+	allows := 0
+	for _, d := range svc {
+		switch {
+		case strings.HasPrefix(d, "ReadWritePaths="), strings.HasPrefix(d, "BindPaths="),
+			strings.HasPrefix(d, "StateDirectory="), strings.HasPrefix(d, "CacheDirectory="),
+			strings.HasPrefix(d, "RuntimeDirectory="), strings.HasPrefix(d, "LogsDirectory="):
+			t.Errorf("carlos-pusher.service writes somewhere: %q (the pusher keeps no state)", d)
+		case strings.HasPrefix(d, "User=") && d != "User=carlos-pusher":
+			t.Errorf("carlos-pusher.service runs as %q", d)
+		case strings.HasPrefix(d, "IPAddressDeny=") && d != "IPAddressDeny=any":
+			t.Errorf("carlos-pusher.service has a second deny line: %q", d)
+		case strings.HasPrefix(d, "IPAddressAllow="):
+			allows++
+		case strings.HasPrefix(d, "AmbientCapabilities="), strings.HasPrefix(d, "CapabilityBoundingSet="):
+			t.Errorf("carlos-pusher.service takes capabilities: %q", d)
+		case strings.HasPrefix(d, "Environment=AWS_"), strings.HasPrefix(d, "LoadCredential"), strings.HasPrefix(d, "SetCredential"):
+			t.Errorf("carlos-pusher.service is handed something it has no use for: %q", d)
+		}
+	}
+	if allows != 1 {
+		t.Errorf("carlos-pusher.service has %d IPAddressAllow= lines, want exactly the one above", allows)
+	}
+	sock := unitDirectives(t, "carlos-pusher.socket")
+	for _, want := range []string{
+		"ConditionPathExists=/etc/carlos-pusher/apns.conf",
+		"ListenStream=/run/carlos-pusher/pusher.sock",
+		"SocketUser=carlos",
+		"SocketGroup=carlos",
+		"SocketMode=0600",
+		"Accept=no",
+	} {
+		if !slices.Contains(sock, want) {
+			t.Errorf("carlos-pusher.socket lacks %q", want)
+		}
+	}
+	if slices.ContainsFunc(sock, func(d string) bool { return strings.HasPrefix(d, "WantedBy=") }) {
+		t.Error("carlos-pusher.socket is installed into a target; only carlos-pusher-arm.path starts it")
+	}
+	arm := unitDirectives(t, "carlos-pusher-arm.path")
+	for _, want := range []string{"PathExists=/etc/carlos-pusher/apns.conf", "Unit=carlos-pusher.socket", "WantedBy=multi-user.target"} {
+		if !slices.Contains(arm, want) {
+			t.Errorf("carlos-pusher-arm.path lacks %q", want)
+		}
+	}
+}
+
+// The arming path is enabled and armed like every .path; the socket and the
+// service are installed and never enabled on their own.
+func TestEnabledUnitsArmPusher(t *testing.T) {
+	if !slices.Contains(enabledUnits, "carlos-pusher-arm.path") || !slices.Contains(armedUnits(enabledUnits), "carlos-pusher-arm.path") {
+		t.Error("carlos-pusher-arm.path is not enabled and armed")
+	}
+	for _, never := range []string{"carlos-pusher.socket", "carlos-pusher.service"} {
 		if slices.Contains(enabledUnits, never) {
 			t.Errorf("%s is enabled; only the arming path may start it", never)
 		}

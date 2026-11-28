@@ -468,6 +468,37 @@ func TestCollectBoxCarriesMailerArmed(t *testing.T) {
 	}
 }
 
+// PusherArmed (platform push submission design §4.3) reaches the private
+// Metrics block as MailerArmed does: it attaches the block on its own, is
+// omitted when false, and never reaches the public feed's FleetBox.
+func TestCollectBoxCarriesPusherArmed(t *testing.T) {
+	b := CollectBox(nil, Probes{PusherArmed: true}, time.Unix(1_700_000_000, 0))
+	if b.Metrics == nil || !b.Metrics.PusherArmed {
+		t.Fatalf("Metrics = %+v, want PusherArmed", b.Metrics)
+	}
+	raw, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"pusher_armed":true`) {
+		t.Fatalf("the box JSON lacks pusher_armed: %s", raw)
+	}
+	off := CollectBox(nil, Probes{MailerArmed: true}, time.Unix(1_700_000_000, 0))
+	if off.Metrics == nil || off.Metrics.PusherArmed {
+		t.Fatalf("an unarmed pusher reports armed: %+v", off.Metrics)
+	}
+	if raw, _ := json.Marshal(off); strings.Contains(string(raw), "pusher_armed") {
+		t.Fatalf("pusher_armed is not omitted when false: %s", raw)
+	}
+	// The public feed's box names no field of the private block by itself.
+	fb := reflect.TypeOf(FleetBox{})
+	for i := range fb.NumField() {
+		if strings.Contains(fb.Field(i).Tag.Get("json"), "pusher_armed") {
+			t.Fatal("FleetBox carries pusher_armed: it would reach the public feed")
+		}
+	}
+}
+
 // TestCollectBoxCarriesOfflineMoveFacts pins Probes.OfflineMove (#339): the
 // facts reach the private Metrics block as offline_move, and an empty
 // report (the box looked and found nothing) is still published, so a door

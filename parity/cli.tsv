@@ -209,6 +209,7 @@ proof history	box-local	-	-	-	-	-
 proof keygen	box-local	-	-	-	-	-
 proof put	box-local	-	-	-	-	-
 protection	customer	-	-	-	-	-
+pusher serve	box-local	-	-	-	-	-
 ratelimit clear	customer	-	-	-	-	-
 ratelimit set	customer	-	-	-	-	-
 ratelimit show	customer	-	-	-	-	-

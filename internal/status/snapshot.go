@@ -45,7 +45,10 @@ import (
 type Probes struct {
 	// MailerArmed is whether this box's mailer answers its health check
 	// (platform mail submission plan, gap G6 (b)).
-	MailerArmed             bool
+	MailerArmed bool
+	// PusherArmed is whether this box's pusher answers its health check
+	// (platform push submission design §4.3).
+	PusherArmed             bool
 	DemoClaimSeedReady      bool
 	DemoMovedReady          bool
 	ConsoleProcesses        []ConsoleProcess
@@ -782,6 +785,14 @@ type BoxMetrics struct {
 	// has seen the key, so it is the proxy. Absent (false) on every box
 	// with no key, and on every box from before the field.
 	MailerArmed bool `json:"mailer_armed,omitempty"`
+	// PusherArmed is true when this box's pusher socket exists and its
+	// GET /v1/health answered 200 within 2 s (platform push submission
+	// design §4.3): the socket exists once carlos-pusher-arm.path has seen
+	// the grant file, and health fails while the key or grant file is
+	// refused. It never says which apps are granted; the agent cannot read
+	// the grants. Absent (false) on every unarmed box, and on every box from
+	// before the field.
+	PusherArmed bool `json:"pusher_armed,omitempty"`
 	// RouteVersions is host -> registry.Route.Version for every non-platform
 	// route this box carries with a Version the adopt pass has stamped
 	// (issue #78's staged_version chip) — a hostname-keyed map, which is
@@ -1356,7 +1367,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		len(routeDBBytes) > 0 || p.Layout != nil || len(p.ConfigRefusals) > 0 || len(p.ReleaseRefusals) > 0 || len(p.ProofWaits) > 0 || p.Rollout != nil || p.ConfigGuard != "" ||
 		p.Alerts != nil || p.GeoIP != nil || p.HeldStreams != nil || len(p.BuildStates) > 0 || p.BuildStatesErr != "" ||
 		p.DemoClaimSeedReady || p.DemoMovedReady || p.UpdateSettings != 0 || len(p.Updates) > 0 || len(p.Egress) > 0 || p.SizeCommittedMiB != nil ||
-		p.MailerArmed || p.OfflineMove != nil || p.NamedUnits != nil || p.SeedsFloor != nil || p.ConsoleFleet != nil {
+		p.MailerArmed || p.PusherArmed || p.OfflineMove != nil || p.NamedUnits != nil || p.SeedsFloor != nil || p.ConsoleFleet != nil {
 		var capabilities []string
 		if p.DemoClaimSeedReady {
 			capabilities = append(capabilities, seeds.DemoClaimCapability)
@@ -1415,6 +1426,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 
 			SizeCommittedMiB: p.SizeCommittedMiB,
 			MailerArmed:      p.MailerArmed,
+			PusherArmed:      p.PusherArmed,
 			OfflineMove:      p.OfflineMove,
 			NamedUnits:       p.NamedUnits,
 			ConsoleFleet:     p.ConsoleFleet,
