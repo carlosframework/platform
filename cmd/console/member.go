@@ -200,7 +200,7 @@ func memberRemove(st *console.Store, acct *console.Account, address string) {
 		fmt.Printf("%s is not a member of %s (%s) — nothing to do\n", address, acct.Sqid, acct.Name)
 		return
 	}
-	if err := memberTransition(st, acct, console.RemoveMemberWrite(acct.ID, address)); err != nil {
+	if err := memberTransition(st, acct, st.RemoveMemberWrite(acct.ID, address)); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Printf("removed %s (%s) from %s (%s)\n", address, current, acct.Sqid, acct.Name)

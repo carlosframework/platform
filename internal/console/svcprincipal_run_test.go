@@ -244,6 +244,7 @@ func TestCredentialIDBackfillIsIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
+	mustMintingOwner(t, st, 1, "paul@example.test") // a mint re-reads the minter's role (H4-M1)
 	svc, err := st.NewServicePrincipalScoped(1, "pub", "hello", svcrole.Publish, nil, nil, "paul@example.test", now)
 	if err != nil {
 		t.Fatal(err)

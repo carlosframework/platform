@@ -1116,7 +1116,7 @@ func TestTerminationFencesFirst(t *testing.T) {
 func TestDetachMapsLifetimeErrors(t *testing.T) {
 	attach := func(t *testing.T, l ltOn) {
 		t.Helper()
-		code, _, body := rawReq(t, http.MethodPost, domainsURL(l.fx, "bab", ltApp), l.member,
+		code, _, body := rawReq(t, http.MethodPost, domainsURL(l.fx, "bab", ltApp), l.operator,
 			`{"host":"`+ltDomain+`","kind":"static","channel":"stable"}`)
 		if code != http.StatusOK {
 			t.Fatalf("attach = %d %s", code, body)
@@ -1146,7 +1146,7 @@ func TestDetachMapsLifetimeErrors(t *testing.T) {
 				attach(t, l)
 				c.arrange(t, l)
 				if door == "api" {
-					code, _, body := rawReq(t, http.MethodDelete, domainsURL(l.fx, "bab", ltApp)+"/"+ltDomain, l.member, "")
+					code, _, body := rawReq(t, http.MethodDelete, domainsURL(l.fx, "bab", ltApp)+"/"+ltDomain, l.operator, "")
 					if code != http.StatusConflict || ltErr(body) != c.msg {
 						t.Fatalf("detach = %d %s, want 409 %q", code, body, c.msg)
 					}

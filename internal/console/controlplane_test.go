@@ -1230,6 +1230,7 @@ func TestControlPlaneDomainDetachRefusalIsNotAnOracle(t *testing.T) {
 // deliberately not conditional on which branch would have run.
 func TestControlPlaneAppRefusesAServiceDomainAttach(t *testing.T) {
 	fx := newConsoleFixture(t)
+	ownerMintsServices(t, fx)
 	if err := fx.st.SetAppControlPlane(OpsAccountID, "kass", true); err != nil {
 		t.Fatal(err)
 	}

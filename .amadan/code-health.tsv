@@ -1718,7 +1718,6 @@ db-no-context	internal/console	(*Store).migrateDemoReports	console.sqlHandle.Exe
 db-no-context	internal/console	(*Store).migrateDemoServing	console.sqlHandle.Exec	2
 db-no-context	internal/console	(*Store).migrateDemoServing	console.sqlHandle.QueryRow	1
 db-no-context	internal/console	(*Store).migrateDomains	console.sqlHandle.Exec	2
-db-no-context	internal/console	(*Store).migrateDoorKeys	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).migrateEmailSignin	console.sqlHandle.Exec	2
 db-no-context	internal/console	(*Store).migrateGettingStarted	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).migrateLinks	console.sqlHandle.Exec	2
@@ -1786,10 +1785,8 @@ db-no-context	internal/console	mintLinkTx	(*sql.Tx).QueryRow	1
 db-no-context	internal/console	openGated	(*sql.DB).Exec	1
 db-no-context	internal/console	putBillingState	console.sqlExecer.Exec	1
 db-no-context	internal/console	readAlertToken	interface.QueryRow	1
-db-no-context	internal/console	removeDemoHoldingMemberWrite	(*sql.Tx).Exec	3
 db-no-context	internal/console	removeDemoHoldingMemberWrite	(*sql.Tx).Query	1
 db-no-context	internal/console	removeDemoHoldingMemberWrite	(*sql.Tx).QueryRow	4
-db-no-context	internal/console	removeMemberTx	(*sql.Tx).Exec	3
 db-no-context	internal/console	revokeAccountLinksTx	(*sql.Tx).Exec	2
 db-no-context	internal/console	revokeAllDoorKeys	(*sql.Tx).Exec	1
 db-no-context	internal/console	revokeClaimDoorKeys	(*sql.Tx).Exec	2
@@ -2186,7 +2183,7 @@ func-lines	internal/console	(*Store).migrate	-	335
 func-lines	internal/console	TestDemoProtectionsSourceToLimitAndTakedown	-	412
 func-lines	internal/console	TestDemoSourceToLiveAndUpdate	-	383
 func-lines	internal/console	TestHAP2ProductionDoors	-	304
-func-lines	internal/edge	(*Edge).ServeHTTP	-	378
+func-lines	internal/edge	(*Edge).ServeHTTP	-	369
 func-lines	internal/edge	TestDemoAPIAliasBoundary	-	360
 func-lines	internal/edge	TestRegionalNameNeverLeavesItsRegion	-	330
 func-lines	internal/edge	TestTunnelWebSocketEndToEnd	-	327

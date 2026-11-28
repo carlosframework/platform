@@ -305,6 +305,11 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// The browser's attach is owner-only (appdomains.go); so is this
+	// door (H4-M7). A member-minted instance token is held to its minter.
+	if !s.apiOwnerOnly(w, r, acct, "attach a domain") {
+		return
+	}
 	if s.refuseTemporary(w, acct, app, "attach a domain to it") {
 		return
 	}
@@ -619,6 +624,9 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		// The claim the namespace decision admitted has gone or changed.
 		jsonError(w, pe.ref.Status, pe.ref.Msg)
 		return
+	} else if de := (*claimDoorError)(nil); errors.As(err, &de) {
+		jsonError(w, de.ref.Status, de.ref.Msg)
+		return
 	} else if errors.Is(err, domains.ErrHostUnavailable) {
 		// Exactly these bytes, whoever holds it: naming the holder — or even
 		// distinguishing "held by another app of yours" from "held by a
@@ -798,6 +806,15 @@ func (s *Server) setDomainCapabilities(w http.ResponseWriter, r *http.Request, c
 			if ref.Status == http.StatusConflict {
 				ref = &doorRefusal{Status: http.StatusConflict, Msg: catchallOverRegionalMsg(host)}
 			}
+			jsonError(w, ref.Status, ref.Msg)
+			return false
+		}
+	}
+	// First claim wins (security hunt H5-M1): a catch-all does not take a
+	// name another account already holds one label below. After the
+	// regional scan, whose own answer names its case.
+	if wildcard && catchall && !(cur.Wildcard && cur.Catchall) {
+		if ref := s.foreignChildRefusal(ctx, host, acct.Sqid); ref != nil {
 			jsonError(w, ref.Status, ref.Msg)
 			return false
 		}
@@ -1136,6 +1153,11 @@ func pathsOrEmpty(paths map[string]string) map[string]string {
 func (s *Server) handleAPIDomainDetach(w http.ResponseWriter, r *http.Request) {
 	p, acct, app, ok := s.domainsGate(w, r)
 	if !ok {
+		return
+	}
+	// The browser's detach is owner-only (appdomains.go); so is this
+	// door (H4-M7). A member-minted instance token is held to its minter.
+	if !s.apiOwnerOnly(w, r, acct, "detach a domain") {
 		return
 	}
 	// The NINTH control-plane door, and the same fuse as the instance

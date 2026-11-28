@@ -159,6 +159,7 @@ func backupsToken(t *testing.T, st *Store, accountID int64, name, app string, ro
 	default:
 		return serviceToken(t, st, accountID, name, app, role)
 	}
+	defer mintAsOwner(t, st, accountID, "paul@example.test")()
 	tok, err := st.NewServicePrincipalScoped(accountID, name, app, role, rungs, commands, "paul@example.test", time.Now())
 	if err != nil {
 		t.Fatalf("mint %s %q: %v", role, name, err)

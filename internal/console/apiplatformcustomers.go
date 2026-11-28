@@ -141,7 +141,8 @@ func (s *Server) platformGate(w http.ResponseWriter, r *http.Request, failRow st
 //
 //   - apiPrincipalAccount: the platform credential's own account, or an
 //     account the person belongs to; anything else is the family's 404;
-//   - a person who is not an owner is 403 door.not_owner;
+//   - a person who is not an owner, or a platform credential whose minter
+//     is not one now, is 403 door.not_owner;
 //   - no grant is 403 door.not_platform, and a grant whose generation is not
 //     live is 403 door.revoked. It authorizes on PlatformGenerationLive,
 //     never on the grant row's state alone: a deleted platform's grant row
@@ -174,6 +175,16 @@ func (s *Server) platformAuthorizeDoor(w http.ResponseWriter, r *http.Request, f
 		// bound it to its own account. Fail closed if either ever changed.
 		if p.Role != svcrole.Platform || p.PlatformAccountID != acct.ID || p.PlatformGeneration == 0 {
 			http.NotFound(w, r)
+			return platformCaller{}, false
+		}
+		// A platform credential is held to its minter's role now, as a
+		// person is above and as every owner gate holds a service
+		// credential (ownerAuthority): an owner who steps down to member
+		// takes the platform doors from what they minted (review round 3,
+		// Astra P2). The mint re-checks it in its insert transaction
+		// (platformMinterHolds).
+		if !s.ownerAuthority(p, acct) {
+			jsonError(w, http.StatusForbidden, platformCopy["door.not_owner"])
 			return platformCaller{}, false
 		}
 		gen = p.PlatformGeneration

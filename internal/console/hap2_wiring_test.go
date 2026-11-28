@@ -493,7 +493,7 @@ func TestHAP2ProductionDoors(t *testing.T) {
 		}
 	})
 	t.Run("first-domain static", func(t *testing.T) {
-		fx, token := instanceFixture(t, "hap2-static")
+		fx, token := domainOwnerFixture(t, "hap2-static") // attach is owner-only (H4-M7)
 		shipVersion(t, fx, "titogo", "v1")
 		seedChannel(t, fx, "titogo", "canary/live", "v1")
 		fx.srv.cfg.HomeRegion, fx.srv.cfg.HARegions = "ie", []string{"ie"}

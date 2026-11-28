@@ -582,9 +582,11 @@ func TestTeamRestartScopeDoor(t *testing.T) {
 // with Route "" is out of scope at every door.
 func TestTeamDomainDoors(t *testing.T) {
 	w := newTeamWorld(t, "code-team-domains")
+	ownerMintsServices(t, w.fx)
 	ctx := context.Background()
 	// A member's claims: one on theirs, one first-route claim (Route "").
-	attachDomain(t, w.fx, w.member, "theirs.example.com", "theirs.go.tito.io")
+	owner := cliToken(t, w.fx, "paul@keymail.dev", "code-team-domains-owner") // attach is owner-only (H4-M7)
+	attachDomain(t, w.fx, owner, "theirs.example.com", "theirs.go.tito.io")
 	if _, _, err := domains.AttachClaim(ctx, w.fx.rel, domains.Claim{Host: "first.example.com", Account: "bab", App: "titogo"}); err != nil {
 		t.Fatal(err)
 	}

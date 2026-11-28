@@ -17,6 +17,9 @@ func mustAccount(t *testing.T, s *Store, name string) *Account {
 	if err := s.CreateAccount(id, name, name, "paul@keymail.dev", time.Now()); err != nil {
 		t.Fatalf("CreateAccount(%q): %v", name, err)
 	}
+	// The tests here mint as serviceMinter, and a service mint re-reads
+	// its minter's role (H4-M1 review round 2): make it an owner.
+	mustMintingOwner(t, s, id, serviceMinter)
 	return &Account{ID: id, Sqid: name, Name: name}
 }
 
@@ -26,6 +29,7 @@ func TestCLIPrincipalLegacyAppTokenIsInstanceRole(t *testing.T) {
 	s := openTestStore(t)
 	now := time.Now()
 	acct := mustAccount(t, s, "legacy")
+	mustMember(t, s, acct.ID, "paul@example.test") // a mint re-reads the minter's membership (H4-M1)
 	raw, err := s.NewAppToken(acct.ID, "titogo", "paul@example.test", "router", now)
 	if err != nil {
 		t.Fatalf("NewAppToken: %v", err)
@@ -206,6 +210,7 @@ func TestServicePrincipalsListsBothKinds(t *testing.T) {
 	if _, err := s.NewServicePrincipal(acct.ID, "hub", "", svcrole.Publish, "paul@example.test", now); err != nil {
 		t.Fatalf("NewServicePrincipal: %v", err)
 	}
+	mustMember(t, s, acct.ID, "paul@example.test") // a mint re-reads the minter's membership (H4-M1)
 	if _, err := s.NewAppToken(acct.ID, "titogo", "paul@example.test", "router", now); err != nil {
 		t.Fatalf("NewAppToken: %v", err)
 	}
@@ -244,6 +249,7 @@ func TestRotateAndRevokeIgnoreLegacyNamelessRows(t *testing.T) {
 	s := openTestStore(t)
 	now := time.Now()
 	acct := mustAccount(t, s, "amadan")
+	mustMember(t, s, acct.ID, "paul@example.test") // a mint re-reads the minter's membership (H4-M1)
 	app, err := s.NewAppToken(acct.ID, "titogo", "paul@example.test", "router", now)
 	if err != nil {
 		t.Fatalf("NewAppToken: %v", err)
@@ -268,6 +274,7 @@ func TestRevokeAccountTokenScopesByAccountNotAddress(t *testing.T) {
 	now := time.Now()
 	acct := mustAccount(t, s, "amadan")
 	other := mustAccount(t, s, "other")
+	mustMember(t, s, acct.ID, "paul@example.test") // a mint re-reads the minter's membership (H4-M1)
 	app, err := s.NewAppToken(acct.ID, "titogo", "paul@example.test", "router", now)
 	if err != nil {
 		t.Fatalf("NewAppToken: %v", err)
@@ -616,6 +623,7 @@ func TestRevokeAccountTokenSoftRevokesNotDeletes(t *testing.T) {
 	s := openTestStore(t)
 	now := time.Now()
 	acct := mustAccount(t, s, "amadan")
+	mustMember(t, s, acct.ID, "paul@example.test") // a mint re-reads the minter's membership (H4-M1)
 	app, err := s.NewAppToken(acct.ID, "titogo", "paul@example.test", "router", now)
 	if err != nil {
 		t.Fatalf("NewAppToken: %v", err)

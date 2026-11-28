@@ -243,6 +243,7 @@ func TestAppTokenContainment(t *testing.T) {
 	s := openTestStore(t)
 	now := time.Now()
 
+	mustMember(t, s, 7, "paul@keymail.dev") // a mint re-reads the minter's membership (H4-M1)
 	app, err := s.NewAppToken(7, "tito", "paul@keymail.dev", "tito signup", now)
 	if err != nil {
 		t.Fatal(err)
@@ -307,6 +308,7 @@ VALUES (?, 'paul@keymail.dev', 'dated', '', ?, ?, 'app', 9, 'tito')`,
 func TestAppTokenNeverExpires(t *testing.T) {
 	s := openTestStore(t)
 	now := time.Now()
+	mustMember(t, s, 7, "paul@keymail.dev") // a mint re-reads the minter's membership (H4-M1)
 	app, err := s.NewAppToken(7, "tito", "paul@keymail.dev", "tito signup", now)
 	if err != nil {
 		t.Fatal(err)
@@ -336,6 +338,7 @@ func TestAppTokenNeverExpires(t *testing.T) {
 func TestAppTokenRevocation(t *testing.T) {
 	s := openTestStore(t)
 	now := time.Now()
+	mustMember(t, s, 7, "paul@keymail.dev") // a mint re-reads the minter's membership (H4-M1)
 	app, err := s.NewAppToken(7, "tito", "paul@keymail.dev", "tito signup", now)
 	if err != nil {
 		t.Fatal(err)
@@ -373,6 +376,7 @@ func TestCLITokenMigrationReopens(t *testing.T) {
 		t.Fatal(err)
 	}
 	user := mintUserToken(t, first, "paul@keymail.dev", now)
+	mustMember(t, first, 7, "paul@keymail.dev") // a mint re-reads the minter's membership (H4-M1)
 	app, err := first.NewAppToken(7, "tito", "paul@keymail.dev", "tito signup", now)
 	if err != nil {
 		t.Fatal(err)
@@ -406,6 +410,7 @@ func TestCLITokensReportsKind(t *testing.T) {
 	s := openTestStore(t)
 	now := time.Now()
 	mintUserToken(t, s, "paul@keymail.dev", now)
+	mustMember(t, s, 7, "paul@keymail.dev") // a mint re-reads the minter's membership (H4-M1)
 	if _, err := s.NewAppToken(7, "tito", "paul@keymail.dev", "tito signup", now); err != nil {
 		t.Fatal(err)
 	}

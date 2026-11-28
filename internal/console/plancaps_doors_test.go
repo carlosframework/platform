@@ -188,7 +188,7 @@ func TestInstanceCreateRefusedAtTheRunningThingsCap(t *testing.T) {
 }
 
 func TestFirstRouteAttachRefusedAtTheRunningThingsCap(t *testing.T) {
-	fx, token := instanceFixture(t, "code-cap-firstroute")
+	fx, token := domainOwnerFixture(t, "code-cap-firstroute")
 	shipVersion(t, fx, "titogo", "v1")
 	seedChannel(t, fx, "titogo", "canary/live", "v1")
 	acct := atRunningCap(t, fx, 3)
@@ -363,7 +363,7 @@ func TestFleetCreateRefusedOnAPlanWithoutFleets(t *testing.T) {
 }
 
 func TestCustomDomainRefusedOnAFreePlan(t *testing.T) {
-	fx, member := instanceFixture(t, "code-cap-domain")
+	fx, member := domainOwnerFixture(t, "code-cap-domain")
 	shipVersion(t, fx, "titogo", "v1")
 	seedChannel(t, fx, "titogo", "canary/live", "v1")
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
@@ -382,7 +382,7 @@ func TestCustomDomainRefusedOnAFreePlan(t *testing.T) {
 }
 
 func TestFleetsAndDomainsWithoutACatalogUnchanged(t *testing.T) {
-	fx, member := instanceFixture(t, "code-cap-domain-nocat")
+	fx, member := domainOwnerFixture(t, "code-cap-domain-nocat")
 	if code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member, `{"host":"tickets.example.com","route":"go.tito.io"}`); code != http.StatusOK {
 		t.Fatalf("alias attach with no catalog = %d %s", code, out)
 	}

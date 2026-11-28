@@ -27,6 +27,7 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/svcrole"
 )
 
 const (
@@ -54,6 +55,16 @@ func nsShopFixture(t *testing.T, code string) (fx *consoleFixture, member, opera
 		t.Fatal(err)
 	}
 	return fx, cliToken(t, fx, nsActor, code), cliToken(t, fx, "ops@example.com", code+"-ops")
+}
+
+// nsAttacher is a publish-role credential for shop, minted by an owner: a
+// caller the CLI domain doors admit (they are owner-only, security hunt
+// H4-M7) that is no platform operator, as every owner of the ops account
+// is. The namespace refusals below exempt no operator either way.
+func nsAttacher(t *testing.T, fx *consoleFixture) string {
+	t.Helper()
+	ownerMintsServices(t, fx)
+	return serviceToken(t, fx.st, OpsAccountID, "ns-attacher", "shop", svcrole.Publish)
 }
 
 // nsNobodysCopy is the create refusal for a label no account holds, under
@@ -320,6 +331,7 @@ func TestCreateUnderUnassignedLabelRefused(t *testing.T) {
 // approved other-account copy.
 func TestCreateUnderOtherAccountsNameRefused(t *testing.T) {
 	fx, member, operator := nsShopFixture(t, "code-ns-other")
+	attacher := nsAttacher(t, fx)
 	route := nsShopRoute(fx)
 	nsAccount(t, fx, 82, "bdq")
 	nsHold(t, fx, "harbour", "bdq")
@@ -343,13 +355,13 @@ func TestCreateUnderOtherAccountsNameRefused(t *testing.T) {
 		door, token, body string
 		want              int
 	}{
-		{"API alias", member, attachBody(host, route), http.StatusBadRequest},
-		{"API first route", member, attachBodyKind(host, "", "static", ""), http.StatusBadRequest},
-		{"API wildcard and catchall", member, `{"host":"` + host + `","route":"` + route + `","wildcard":true,"catchall":true}`, http.StatusBadRequest},
+		{"API alias", attacher, attachBody(host, route), http.StatusBadRequest},
+		{"API first route", attacher, attachBodyKind(host, "", "static", ""), http.StatusBadRequest},
+		{"API wildcard and catchall", attacher, `{"host":"` + host + `","route":"` + route + `","wildcard":true,"catchall":true}`, http.StatusBadRequest},
 		{"platform door", operator, platformAttachBody(host, route), http.StatusBadRequest},
 		{"one-label platform door", operator, platformAttachBody("harbour."+nsApps, route), http.StatusBadRequest},
-		{"instance catch-all on the name", member, `{"host":"*.harbour.` + nsApps + `"}`, http.StatusBadRequest},
-		{"instance catch-all under the name", member, `{"host":"*.` + host + `"}`, http.StatusBadRequest},
+		{"instance catch-all on the name", operator, `{"host":"*.harbour.` + nsApps + `"}`, http.StatusBadRequest},
+		{"instance catch-all under the name", operator, `{"host":"*.` + host + `"}`, http.StatusBadRequest},
 	} {
 		if code, _, out := rawReq(t, http.MethodPost, u, c.token, c.body); code != c.want {
 			t.Errorf("%s = %d %s, want %d", c.door, code, out, c.want)
@@ -410,7 +422,8 @@ func TestPlacementsUnderOtherAccountsNameRefused(t *testing.T) {
 // never a name) and marina are both nobody's; marina is then given to the
 // account, and its catch-all goes through.
 func TestCatchallUnderUnassignedLabelRefused(t *testing.T) {
-	fx, member, _ := nsShopFixture(t, "code-ns-catchall")
+	fx, _, operator := nsShopFixture(t, "code-ns-catchall")
+	attacher := nsAttacher(t, fx)
 	route := nsShopRoute(fx)
 	enableInstances(t, fx, "shop", nsShopManifest("shop.example.com"))
 	ctx := context.Background()
@@ -419,12 +432,13 @@ func TestCatchallUnderUnassignedLabelRefused(t *testing.T) {
 	for _, label := range []string{"team", "marina"} {
 		parent := label + "." + nsApps
 		unassigned := nsNobodysCopy(label)
-		code, _, out := rawReq(t, http.MethodPost, u, member, `{"host":"`+parent+`","route":"`+route+`","wildcard":true,"catchall":true}`)
+		code, _, out := rawReq(t, http.MethodPost, u, attacher, `{"host":"`+parent+`","route":"`+route+`","wildcard":true,"catchall":true}`)
 		if code != http.StatusUnprocessableEntity || cutoverErrorOf(out) != unassigned {
 			t.Errorf("wildcard and catchall on %s = %d %s, want 422 %q", parent, code, out, unassigned)
 		}
 		noClaim(t, fx, parent)
-		code, _, out = rawReq(t, http.MethodPost, u, member, `{"host":"*.`+parent+`"}`)
+		// An instance catch-all is a person's act: the operator, an owner.
+		code, _, out = rawReq(t, http.MethodPost, u, operator, `{"host":"*.`+parent+`"}`)
 		if code != http.StatusUnprocessableEntity || cutoverErrorOf(out) != unassigned {
 			t.Errorf("instance catch-all on *.%s = %d %s, want 422 %q", parent, code, out, unassigned)
 		}
@@ -439,7 +453,7 @@ func TestCatchallUnderUnassignedLabelRefused(t *testing.T) {
 	if _, err := domains.SetClaimCapabilities(ctx, fx.rel, parent, fx.sqid, "shop", true, false); err != nil {
 		t.Fatal(err)
 	}
-	code, _, out := rawReq(t, http.MethodPost, u, member, `{"host":"`+parent+`","route":"`+route+`","catchall":true}`)
+	code, _, out := rawReq(t, http.MethodPost, u, attacher, `{"host":"`+parent+`","route":"`+route+`","catchall":true}`)
 	if code != http.StatusUnprocessableEntity || cutoverErrorOf(out) != unassigned {
 		t.Errorf("catchall on the existing %s = %d %s, want 422 %q", parent, code, out, unassigned)
 	}
@@ -447,7 +461,7 @@ func TestCatchallUnderUnassignedLabelRefused(t *testing.T) {
 		`{"host":"` + parent + `","route":"` + route + `","wildcard":true}`,
 		`{"host":"` + parent + `","route":"` + route + `"}`,
 	} {
-		if code, _, out := rawReq(t, http.MethodPost, u, member, body); code != http.StatusOK {
+		if code, _, out := rawReq(t, http.MethodPost, u, attacher, body); code != http.StatusOK {
 			t.Errorf("re-attach unchanged %s = %d %s, want 200", body, code, out)
 		}
 	}
@@ -473,7 +487,7 @@ func TestCatchallUnderUnassignedLabelRefused(t *testing.T) {
 
 	// Once marina is the account's, the catch-all is its to turn on.
 	nsHold(t, fx, "marina", fx.sqid)
-	if code, _, out := rawReq(t, http.MethodPost, u, member, `{"host":"`+parent+`","route":"`+route+`","catchall":true}`); code != http.StatusOK {
+	if code, _, out := rawReq(t, http.MethodPost, u, attacher, `{"host":"`+parent+`","route":"`+route+`","catchall":true}`); code != http.StatusOK {
 		t.Errorf("catchall once marina is the account's = %d %s, want 200", code, out)
 	}
 	if c, err := domains.GetClaim(ctx, fx.rel, parent); err != nil || !c.Catchall {
@@ -854,7 +868,8 @@ func TestPendingCatchallClaimNotVerifiedUnderUnassignedLabel(t *testing.T) {
 // that is not the account's it is refused, before any DNS gate, and the
 // claim is unchanged.
 func TestWildcardBesideLegacyCatchallRefused(t *testing.T) {
-	fx, member, _ := nsShopFixture(t, "code-ns-wildcard")
+	fx, _, _ := nsShopFixture(t, "code-ns-wildcard")
+	attacher := nsAttacher(t, fx)
 	route := nsShopRoute(fx)
 	ctx := context.Background()
 	// The wildcard gate would pass: a delegation zone and the right CNAME
@@ -869,7 +884,7 @@ func TestWildcardBesideLegacyCatchallRefused(t *testing.T) {
 	for _, host := range []string{"marina." + nsApps, "x.marina." + nsApps} {
 		nsPutClaim(t, fx, domains.Claim{Schema: 1, Host: host, Account: fx.sqid, App: "shop", Route: route,
 			CreatedAt: "2026-11-11T00:00:00Z", Catchall: true})
-		code, _, out := rawReq(t, http.MethodPost, u, member, `{"host":"`+host+`","route":"`+route+`","wildcard":true}`)
+		code, _, out := rawReq(t, http.MethodPost, u, attacher, `{"host":"`+host+`","route":"`+route+`","wildcard":true}`)
 		if want := nsNobodysCopy("marina"); code != http.StatusUnprocessableEntity || cutoverErrorOf(out) != want {
 			t.Errorf("wildcard on beside the legacy catch-all %s = %d %s, want 422 %q", host, code, out, want)
 		}
@@ -980,7 +995,8 @@ func TestRestoreUnderUnassignedLabelRefused(t *testing.T) {
 // a catch-all on, at the attach door (the policy answer) or at the
 // capability core (the other-account answer).
 func TestCapabilityChangeUnderOtherAccountsNameRefused(t *testing.T) {
-	fx, member, _ := nsShopFixture(t, "code-ns-cap-other")
+	fx, _, _ := nsShopFixture(t, "code-ns-cap-other")
+	attacher := nsAttacher(t, fx)
 	route := nsShopRoute(fx)
 	nsAccount(t, fx, 82, "bdq")
 	nsHold(t, fx, "harbour", "bdq")
@@ -988,7 +1004,7 @@ func TestCapabilityChangeUnderOtherAccountsNameRefused(t *testing.T) {
 	host := "x.harbour." + nsApps
 	nsPutClaim(t, fx, domains.Claim{Schema: 1, Host: host, Account: fx.sqid, App: "shop", Route: route,
 		CreatedAt: "2026-11-11T00:00:00Z", Wildcard: true})
-	code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "shop"), member, `{"host":"`+host+`","route":"`+route+`","catchall":true}`)
+	code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "shop"), attacher, `{"host":"`+host+`","route":"`+route+`","catchall":true}`)
 	if code != http.StatusBadRequest || cutoverErrorOf(out) != "that hostname is platform-managed" {
 		t.Errorf("catchall at the attach door = %d %s, want 400 platform-managed", code, out)
 	}

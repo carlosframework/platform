@@ -44,6 +44,11 @@ func (s *Server) attachDomainClaim(ctx context.Context, acct *Account, app strin
 	if !s.cfg.HostClaim {
 		s.regionalMu.Lock()
 		defer s.regionalMu.Unlock()
+		// The catch-all checks again, under the mutex the capability
+		// doors decide under (security hunt H5-M1, review round 2).
+		if err := s.attachCatchallRefusalLocked(ctx, acct.Sqid, app, incoming.Host); err != nil {
+			return false, false, false, err
+		}
 		return domains.AttachClaimProven(ctx, store, incoming, now, prove)
 	}
 	a := s.cfg.ClaimAuthority

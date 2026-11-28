@@ -302,16 +302,26 @@ func (s *Server) domainProver(ctx context.Context, v namespaceView, host, accoun
 		if !s.cfg.DomainProof || s.domainProofExempt(v, host, account) {
 			return true
 		}
-		want := domains.ChallengeToken(s.challengeDeployment(), account, host)
-		got, err := s.lookupTXT(ctx, domains.ChallengeName(host))
-		if err != nil {
-			return false
-		}
-		for _, v := range got {
-			if strings.TrimSpace(v) == want {
-				return true
-			}
-		}
+		return s.domainChallengeHeld(ctx, host, account)
+	}
+}
+
+// domainChallengeHeld reports whether ChallengeName(host) carries
+// account's token right now, whatever DomainProof says. Any lookup failure
+// is "not held".
+func (s *Server) domainChallengeHeld(ctx context.Context, host, account string) bool {
+	if s.lookupTXT == nil {
 		return false
 	}
+	want := domains.ChallengeToken(s.challengeDeployment(), account, host)
+	got, err := s.lookupTXT(ctx, domains.ChallengeName(host))
+	if err != nil {
+		return false
+	}
+	for _, v := range got {
+		if strings.TrimSpace(v) == want {
+			return true
+		}
+	}
+	return false
 }

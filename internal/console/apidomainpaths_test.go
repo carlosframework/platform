@@ -76,7 +76,7 @@ func claimedHost(t *testing.T, fx *consoleFixture, member, host string) {
 // TestAPIDomainPathsPublishes: the door writes the map onto the claim, and
 // the answer names the normalized host it wrote to.
 func TestAPIDomainPathsPublishes(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-paths-publish")
+	fx, member := domainOwnerFixture(t, "code-dom-paths-publish")
 	claimedHost(t, fx, member, "ti.to")
 	got := publishPaths(t, fx, member, "ti.to", map[string]string{"paulca": "go.tito.io"})
 	if got != (domainPathsResp{Host: "ti.to", Prefixes: 1, Changed: true}) {
@@ -98,7 +98,7 @@ func TestAPIDomainPathsPublishes(t *testing.T) {
 // regenerates its whole map and publishes it, so an entry it no longer lists
 // must be GONE. Merging would make a rollback impossible to express.
 func TestAPIDomainPathsReplaces(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-paths-replace")
+	fx, member := domainOwnerFixture(t, "code-dom-paths-replace")
 	claimedHost(t, fx, member, "ti.to")
 	publishPaths(t, fx, member, "ti.to", map[string]string{"paulca": "go.tito.io"})
 	publishPaths(t, fx, member, "ti.to", map[string]string{"bigcorp": "go.tito.io"})
@@ -115,7 +115,7 @@ func TestAPIDomainPathsReplaces(t *testing.T) {
 // state — every account back on the origin — and is how a whole migration is
 // rolled back in one call.
 func TestAPIDomainPathsEmptyBodyClears(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-paths-clear")
+	fx, member := domainOwnerFixture(t, "code-dom-paths-clear")
 	claimedHost(t, fx, member, "ti.to")
 	publishPaths(t, fx, member, "ti.to", map[string]string{"paulca": "go.tito.io"})
 	got := publishPaths(t, fx, member, "ti.to", map[string]string{})
@@ -132,7 +132,7 @@ func TestAPIDomainPathsEmptyBodyClears(t *testing.T) {
 // field would otherwise clear every prefix on the hostname and answer 200.
 // An empty map still means "clear it"; it just has to be said.
 func TestAPIDomainPathsRequiresThePathsField(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-paths-nofield")
+	fx, member := domainOwnerFixture(t, "code-dom-paths-nofield")
 	claimedHost(t, fx, member, "ti.to")
 	publishPaths(t, fx, member, "ti.to", map[string]string{"paulca": "go.tito.io"})
 
@@ -155,7 +155,7 @@ func TestAPIDomainPathsRequiresThePathsField(t *testing.T) {
 // account and app, so what refuses it is the claim's ownership check rather
 // than the membership gate above it.
 func TestAPIDomainPathsRejectsOtherAccount(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-paths-other")
+	fx, member := domainOwnerFixture(t, "code-dom-paths-other")
 	claimedHost(t, fx, member, "ti.to")
 	// The positive control, and it is not optional: an UNREGISTERED route
 	// answers the byte-identical 404 too, so without a publish that works
@@ -188,7 +188,7 @@ func TestAPIDomainPathsRejectsOtherAccount(t *testing.T) {
 // silently truncated map would route a subset of accounts and still look
 // successful, which is the worst failure this feature can have.
 func TestAPIDomainPathsRejectsOversize(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-paths-oversize")
+	fx, member := domainOwnerFixture(t, "code-dom-paths-oversize")
 	claimedHost(t, fx, member, "ti.to")
 	publishPaths(t, fx, member, "ti.to", map[string]string{"paulca": "go.tito.io"})
 
@@ -211,7 +211,7 @@ func TestAPIDomainPathsRejectsOversize(t *testing.T) {
 // never be stored. "/paulca" is the shape a caller reaches for first, so it
 // is the one worth pinning.
 func TestAPIDomainPathsRejectsBadPrefix(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-paths-badprefix")
+	fx, member := domainOwnerFixture(t, "code-dom-paths-badprefix")
 	claimedHost(t, fx, member, "ti.to")
 	code, _, out := rawReq(t, http.MethodPut, pathsURL(fx, "bab", "titogo", "ti.to"), member,
 		pathsBody(t, map[string]string{"/paulca": "go.tito.io"}))
@@ -236,7 +236,7 @@ func TestAPIDomainPathsRejectsBadPrefix(t *testing.T) {
 // drops it into the wrong branch, and dropping the %w wrap in claims.go is
 // enough to move every case in this test from 422 to 502.
 func TestAPIDomainPathsRejectsBadTarget(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-paths-badtarget")
+	fx, member := domainOwnerFixture(t, "code-dom-paths-badtarget")
 	claimedHost(t, fx, member, "ti.to")
 	for _, target := range []string{"notahostname", "GO.tito.io", "go.tito.io.", "go tito io"} {
 		code, _, out := rawReq(t, http.MethodPut, pathsURL(fx, "bab", "titogo", "ti.to"), member,
@@ -270,7 +270,7 @@ func TestAPIDomainPathsRejectsBadTarget(t *testing.T) {
 // regardless: this door reports what was published, and makes no judgement
 // about what a box did with it.
 func TestAPIDomainGetAnswersThePublishedMap(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-get-paths")
+	fx, member := domainOwnerFixture(t, "code-dom-get-paths")
 	claimedHost(t, fx, member, "ti.to")
 
 	// Before anything is published: an object, never null, so a client can
@@ -329,7 +329,7 @@ func getPaths(t *testing.T, fx *consoleFixture, token, host string) map[string]s
 // Operate is the negative control: widening the door must widen it to a
 // named pair, not to every service role.
 func TestAPIDomainPathsReachesPublishAndInstance(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-paths-roles")
+	fx, member := domainOwnerFixture(t, "code-dom-paths-roles")
 	claimedHost(t, fx, member, "ti.to")
 	body := pathsBody(t, map[string]string{"paulca": "go.tito.io"})
 

@@ -576,7 +576,11 @@ func TestPersonalSettingsRefusesAnAppTokenRevokeAfterRemoval(t *testing.T) {
 		t.Fatalf("CLITokens = %d rows %v, want the app token", len(toks), err)
 	}
 	id := toks[0].ID
-	if err := fx.st.RemoveMember(otherID, "paul@keymail.dev"); err != nil {
+	// The membership ends WITHOUT RemoveMember's revocation (security hunt
+	// H4-M1 now revokes what a removed member minted): a token that
+	// survived a removal made before that, which this door must still
+	// refuse to let its old minter revoke.
+	if _, err := fx.st.db.Exec(`DELETE FROM memberships WHERE account_id = ? AND address = ?`, otherID, "paul@keymail.dev"); err != nil {
 		t.Fatal(err)
 	}
 

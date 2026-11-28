@@ -155,7 +155,8 @@ func TestAPIRestartIsRateLimited(t *testing.T) {
 // somebody's app was deleted.
 func TestAPIRestartRefusesATrashedApp(t *testing.T) {
 	fx, token := restartFixture(t, "code-restart-trashed")
-	if status, out := postBody(t, fx.ts.URL+"/api/cli/apps/bab/titogo/delete", token, ""); status != http.StatusOK {
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-restart-trashed-owner") // delete is owner-only (H4-M2)
+	if status, out := postBody(t, fx.ts.URL+"/api/cli/apps/bab/titogo/delete", owner, ""); status != http.StatusOK {
 		t.Fatalf("trash = %d %s", status, out)
 	}
 	if status, body := postBody(t, fx.ts.URL+"/api/cli/apps/bab/titogo/restart", token, ""); status != http.StatusNotFound {

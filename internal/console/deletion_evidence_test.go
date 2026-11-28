@@ -169,7 +169,7 @@ func lifetimeDetachedApp(t *testing.T) ltOn {
 	l := newLtOn(t)
 	l.fx.srv.cfg.Releases = ltModStore{l.bucket}
 	ctx := context.Background()
-	code, _, body := rawReq(t, http.MethodPost, domainsURL(l.fx, "bab", ltApp), l.member,
+	code, _, body := rawReq(t, http.MethodPost, domainsURL(l.fx, "bab", ltApp), l.operator,
 		`{"host":"`+ltDomain+`","kind":"static","channel":"stable"}`)
 	if code != http.StatusOK {
 		t.Fatalf("attach = %d %s", code, body)
@@ -191,7 +191,7 @@ func lifetimeDetachedApp(t *testing.T) ltOn {
 	if _, err := l.fx.srv.channelHosts(ctx, "bab", ltApp, "canary/x"); err != nil {
 		t.Fatalf("fixture: a still app = %v", err)
 	}
-	if code, _, body := rawReq(t, http.MethodDelete, domainsURL(l.fx, "bab", ltApp)+"/"+ltDomain, l.member, ""); code != http.StatusOK {
+	if code, _, body := rawReq(t, http.MethodDelete, domainsURL(l.fx, "bab", ltApp)+"/"+ltDomain, l.operator, ""); code != http.StatusOK {
 		t.Fatalf("detach = %d %s", code, body)
 	}
 	if raw, _ := rawOf(t, l.fx.rel, ltApp, ltDomain); raw != nil {

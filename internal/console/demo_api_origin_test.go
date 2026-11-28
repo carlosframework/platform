@@ -324,7 +324,9 @@ func TestDemoAPIHostOwnership(t *testing.T) {
 		}
 	}
 	claimAbsent(t, fx, "example.com")
-	for _, token := range []string{member, service} {
+	// The owner and an owner-minted app token: the attach door is
+	// owner-only (H4-M7), so the member meets its 403 here.
+	for _, token := range []string{owner, service} {
 		if code, _, _ := rawReq(t, "POST", base, token, attachBody("other.example.com", "shop.example.net")); code != 200 {
 			t.Errorf("unrelated host status=%d", code)
 		}

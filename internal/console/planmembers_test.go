@@ -68,7 +68,7 @@ func removeMembers(t *testing.T, fx *consoleFixture, acct *Account, now time.Tim
 	t.Helper()
 	err := fx.srv.membershipTransition(context.Background(), acct, now, func(tx *sql.Tx) error {
 		for _, a := range addrs {
-			if err := removeMemberTx(tx, acct.ID, a); err != nil {
+			if _, err := removeMemberRevokingTx(tx, acct.ID, a, fx.st.gate != nil); err != nil {
 				return err
 			}
 		}
@@ -322,7 +322,7 @@ func TestMemberCountExcludesInvitesAndServices(t *testing.T) {
 	if _, err := fx.st.CreateInvite(acct.ID, "invited@example.com", "owner@example.com", planNow); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fx.st.NewServicePrincipal(acct.ID, "svc", "", svcrole.Publish, "owner@example.com", planNow); err != nil {
+	if _, err := fx.st.NewServicePrincipal(acct.ID, "svc", "", svcrole.Publish, "owner"+acct.Sqid+"@example.com", planNow); err != nil {
 		t.Fatal(err)
 	}
 	if n := memberCount(t, fx, acct.ID); n != 2 {

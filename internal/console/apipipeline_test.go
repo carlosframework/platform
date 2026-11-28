@@ -380,6 +380,7 @@ func TestAPIPipelinePutStoreFailureStatuses(t *testing.T) {
 // breaks a test instead of silently locking every service out.
 func TestAPIPipelinePutNoServiceRoleReachesIt(t *testing.T) {
 	fx := newConsoleFixture(t)
+	ownerMintsServices(t, fx)
 	if _, err := fx.st.CreateAppIn(OpsAccountID, "widget", "paul@keymail.dev", time.Now()); err != nil {
 		t.Fatal(err)
 	}

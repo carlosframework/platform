@@ -439,7 +439,7 @@ func TestDoorKeyResignPassCoversEveryApp(t *testing.T) {
 // mintTestDoorKey stores one live door key for (account, app) directly.
 func mintTestDoorKey(t *testing.T, s *Store, accountID int64, app, id string) {
 	t.Helper()
-	if _, err := s.DoorKeyInsert(accountID, app, doorkey.Entry{ID: id, SHA256: strings.Repeat("a", 64)}); err != nil {
+	if _, err := s.DoorKeyInsert(accountID, app, doorkey.Entry{ID: id, SHA256: strings.Repeat("a", 64)}, ""); err != nil {
 		t.Fatalf("DoorKeyInsert(%d, %s): %v", accountID, app, err)
 	}
 }

@@ -3,6 +3,7 @@ package console
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -60,10 +61,27 @@ func grantPlatformAccount(t *testing.T, fx *consoleFixture, sqid string, max int
 	return got
 }
 
-// platformToken mints the platform account's platform credential.
+// platformToken mints the platform account's platform credential, as one of
+// its current owners: a platform credential is held to its minter's
+// current role at the platform doors (review round 3), so a fixture minter
+// that is no member would leave it refused. An account with no owner falls
+// back to serviceToken's passing owner.
 func platformToken(t *testing.T, fx *consoleFixture, platformID int64, name string) string {
 	t.Helper()
-	return serviceToken(t, fx.st, platformID, name, "", svcrole.Platform)
+	var owner string
+	err := fx.st.db.QueryRow(`SELECT address FROM memberships WHERE account_id = ? AND role = ? ORDER BY address LIMIT 1`,
+		platformID, RoleOwner).Scan(&owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return serviceToken(t, fx.st, platformID, name, "", svcrole.Platform)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := fx.st.NewServicePrincipal(platformID, name, "", svcrole.Platform, owner, time.Now())
+	if err != nil {
+		t.Fatalf("NewServicePrincipal(%q): %v", name, err)
+	}
+	return raw
 }
 
 // callJSON is one request with no *testing.T, so goroutines can make it.

@@ -29,17 +29,21 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-// handleRemoveMember drops someone's membership. Owner-only, CSRF-checked and
-// step-up gated, in that order: a non-owner must meet the byte-identical 404
-// before step-up is ever mentioned, or the redirect itself would confirm the
-// account exists.
+// handleRemoveMember drops someone's membership. Session, CSRF, owner and
+// step-up, in that order (review round 1): a non-owner meets the
+// byte-identical 404 before step-up is ever mentioned, or the redirect
+// itself would confirm the account exists.
 func (s *Server) handleRemoveMember(w http.ResponseWriter, r *http.Request) {
-	addr, raw, acct, ok := s.owner(w, r)
+	addr, raw, acct, role, ok := s.account(w, r)
 	if !ok {
 		return
 	}
 	if !csrfFormOK(r, raw) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	if role != RoleOwner {
+		http.NotFound(w, r) // owner()'s answer for a member
 		return
 	}
 	if !s.requireFreshAuth(w, r, addr, raw) {
@@ -49,14 +53,18 @@ func (s *Server) handleRemoveMember(w http.ResponseWriter, r *http.Request) {
 	// Under the member lock (plans 6b), so it and an accept or an invite
 	// are one after the other.
 	unlock := s.lockMembers(acct.Sqid)
+	var rev memberRevocation
 	err := s.membershipTransition(r.Context(), acct, time.Now(), func(tx *sql.Tx) error {
-		return removeMemberTx(tx, acct.ID, target)
+		var err error
+		rev, err = removeMemberRevokingTx(tx, acct.ID, target, s.store.gate != nil)
+		return err
 	})
 	unlock()
 	if err != nil {
 		log.Printf("console: remove member: %v", err)
 		s.setFlash(w, "err", removalAdvice(err, target))
 	} else {
+		s.afterMemberRemoved(r, acct, rev)
 		s.setFlash(w, "ok", target+" is no longer a member of this account.")
 	}
 	http.Redirect(w, r, "/a/"+acct.Sqid+"/team", http.StatusSeeOther)
@@ -872,6 +880,11 @@ func (s *Store) TransferOwnership(accountID int64, from, to string, now time.Tim
 	}
 	if _, err := tx.Exec(`UPDATE memberships SET role = ? WHERE account_id = ? AND address = ?`,
 		RoleMember, accountID, from); err != nil {
+		return err
+	}
+	// The demoted owner's per-customer delegation goes with the role, in
+	// the same commit (review round 4).
+	if err := endMemberPlatformDelegationTx(context.Background(), tx, accountID, from, now); err != nil {
 		return err
 	}
 	return tx.Commit()

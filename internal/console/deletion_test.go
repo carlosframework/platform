@@ -421,7 +421,7 @@ func TestDeleteNowDestroysEverythingAndFreesTheName(t *testing.T) {
 // 12-hourly re-sign.
 func TestDeleteNowSweepsLedgersAndDoorKeys(t *testing.T) {
 	fx, c, csrf := trashPageFixture(t)
-	if _, err := fx.st.DoorKeyInsert(OpsAccountID, "kass", doorkey.Entry{ID: "0123456789abcdef", SHA256: strings.Repeat("a", 64)}); err != nil {
+	if _, err := fx.st.DoorKeyInsert(OpsAccountID, "kass", doorkey.Entry{ID: "0123456789abcdef", SHA256: strings.Repeat("a", 64)}, ""); err != nil {
 		t.Fatal(err)
 	}
 	ledgerKey := release.LedgerAppPrefix(fx.sqid, "kass") + "ledgers.json"

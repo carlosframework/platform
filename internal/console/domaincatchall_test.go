@@ -28,7 +28,7 @@ import (
 // go.tito.io.
 func catchallFixture(t *testing.T, code string) (*consoleFixture, string) {
 	t.Helper()
-	fx, member := instanceFixture(t, code)
+	fx, member := domainOwnerFixture(t, code) // attach is owner-only (H4-M7)
 	noCatchallProof(fx)
 	enableInstances(t, fx, "titogo", titoManifest())
 	if _, _, err := domains.AttachClaim(context.Background(), fx.rel, domains.Claim{

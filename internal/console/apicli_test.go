@@ -2118,9 +2118,10 @@ func TestAPIShipReshipToleratesADifferentLabel(t *testing.T) {
 
 // ---- trash and restore ------------------------------------------------------
 
-// trashFixture is a console with titogo claimed in the ops account and a
-// MEMBER (not owner) token for it: trashing is a member action on purpose —
-// the 30-day window is what makes the reversible verb cheap.
+// trashFixture is a console with titogo claimed in the ops account, alice a
+// member, and an OWNER token for it: the CLI delete is owner-only, the
+// browser delete's owner half (security hunt H4-M2,
+// TestHunt_H4_M2_MemberCannotTrash).
 func trashFixture(t *testing.T, code string) (*consoleFixture, string) {
 	t.Helper()
 	fx := newConsoleFixture(t)
@@ -2131,7 +2132,7 @@ func trashFixture(t *testing.T, code string) (*consoleFixture, string) {
 	if err := fx.st.AddMember(OpsAccountID, "alice@keymail.dev", RoleMember, now); err != nil {
 		t.Fatal(err)
 	}
-	return fx, cliToken(t, fx, "alice@keymail.dev", code)
+	return fx, cliToken(t, fx, "paul@keymail.dev", code)
 }
 
 // tombstone reads the trash marker straight from the fixture's own bucket —
@@ -2178,7 +2179,7 @@ func TestAPITrashAndRestoreApp(t *testing.T) {
 	if tomb == nil {
 		t.Fatal("no trash marker in the bucket after a 200 delete")
 	}
-	if tomb.Actor != "alice@keymail.dev" {
+	if tomb.Actor != "paul@keymail.dev" {
 		t.Fatalf("marker actor = %q, want the token's own identity", tomb.Actor)
 	}
 	if has, err := fx.st.HasAppIn(OpsAccountID, "titogo"); err != nil || has {

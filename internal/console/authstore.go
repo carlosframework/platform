@@ -782,14 +782,29 @@ func (s *Store) claimRawNewAppToken(accountID int64, app, mintedBy, label string
 	if err != nil {
 		return "", err
 	}
-	if _, err := s.db.Exec(`INSERT INTO cli_tokens
+	// The minter's membership is re-read in the same statement as the
+	// insert (security hunt H4-M1): a mint whose request began before the
+	// minter's removal cannot land after it, because the removal's
+	// transaction and this statement are serialised by SQLite.
+	res, err := s.db.Exec(`INSERT INTO cli_tokens
 (token_hash, address, label, remote_addr, created_at, expires_at, kind, account_id, app, credential_id)
-VALUES (?, ?, ?, '', ?, 0, ?, ?, ?, ?)`,
-		hashToken(raw), mintedBy, label, now.Unix(), cliKindApp, accountID, app, credID); err != nil {
+SELECT ?, ?, ?, '', ?, 0, ?, ?, ?, ?
+WHERE EXISTS (SELECT 1 FROM memberships WHERE account_id = ? AND address = ?)`,
+		hashToken(raw), mintedBy, label, now.Unix(), cliKindApp, accountID, app, credID, accountID, mintedBy)
+	if err != nil {
 		return "", err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return "", err
+	} else if n == 0 {
+		return "", errMinterNotMember
 	}
 	return raw, nil
 }
+
+// errMinterNotMember is a credential mint refused because the minter is no
+// longer a member of the account by the time the row would be written.
+var errMinterNotMember = errors.New("console: the minter is not a member of the account")
 
 // CLITokenAddress resolves a bearer token to the address that approved it; ok
 // is false for unknown, revoked and expired tokens. This is the whole

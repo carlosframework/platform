@@ -39,6 +39,24 @@ func domainsURL(fx *consoleFixture, acct, app string) string {
 	return fx.ts.URL + "/api/cli/apps/" + acct + "/" + app + "/domains"
 }
 
+// domainOwnerFixture is instanceFixture with alice an OWNER of the account:
+// the CLI domain attach and detach doors are owner-only, as the browser's
+// are (security hunt H4-M7, TestHunt_H4_M7_MemberCannotDetachDomain).
+func domainOwnerFixture(t *testing.T, code string) (*consoleFixture, string) {
+	t.Helper()
+	fx, token := instanceFixture(t, code)
+	makeOwner(t, fx, "alice@keymail.dev")
+	return fx, token
+}
+
+// makeOwner gives address the owner role in the ops account.
+func makeOwner(t *testing.T, fx *consoleFixture, address string) {
+	t.Helper()
+	if err := fx.st.AddMember(OpsAccountID, address, RoleOwner, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // attachBody is the door's request shape. route is always sent (empty means
 // "default it"), because an omitted field and an empty one must behave the
 // same and the tests exercise the empty one.
@@ -111,7 +129,7 @@ func claimAbsent(t *testing.T, fx *consoleFixture, host string) {
 // named route — 200, created true, and a claim object in the bucket carrying
 // the member as its author.
 func TestAPIDomainAttachCreates(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-create")
+	fx, member := domainOwnerFixture(t, "code-dom-create")
 	got := attachDomain(t, fx, member, "tickets.example.com", "go.tito.io")
 	if got != (domainAttachResp{Host: "tickets.example.com", Route: "go.tito.io", Created: true}) {
 		t.Fatalf("attach answer = %+v, want the host/route echoed with created true", got)
@@ -134,7 +152,7 @@ func TestAPIDomainAttachCreates(t *testing.T) {
 }
 
 func TestAPIDomainAttachRecordsDescriptionAndCanonicalRoute(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-message")
+	fx, member := domainOwnerFixture(t, "code-dom-message")
 	body := `{"host":"tickets.example.com","route":"go.tito.io","message":"attach the ticket checkout"}`
 	code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member, body)
 	if code != http.StatusOK {
@@ -152,7 +170,7 @@ func TestAPIDomainAttachRecordsDescriptionAndCanonicalRoute(t *testing.T) {
 }
 
 func TestAPIDomainAttachRejectsInvalidDescriptionBeforeWriting(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-message-invalid")
+	fx, member := domainOwnerFixture(t, "code-dom-message-invalid")
 	body := `{"host":"tickets.example.com","route":"go.tito.io","message":"first\nsecond"}`
 	code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member, body)
 	if code != http.StatusBadRequest {
@@ -169,7 +187,7 @@ func TestAPIDomainAttachRejectsInvalidDescriptionBeforeWriting(t *testing.T) {
 // family's byte-identical 404 (apiInstancePrincipal's contract), never a
 // hint that the path exists.
 func TestAPIDomainAttachAppToken(t *testing.T) {
-	fx, _ := instanceFixture(t, "code-dom-apptoken")
+	fx, _ := domainOwnerFixture(t, "code-dom-apptoken")
 	now := time.Now()
 	if _, err := fx.st.CreateAppIn(OpsAccountID, "other", "alice@keymail.dev", now); err != nil {
 		t.Fatal(err)
@@ -208,7 +226,7 @@ func TestAPIDomainAttachAppToken(t *testing.T) {
 // a second identical attach is 200 with created false, and an attach naming a
 // different route converges the claim in place rather than refusing it.
 func TestAPIDomainAttachIdempotent(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-idem")
+	fx, member := domainOwnerFixture(t, "code-dom-idem")
 	if got := attachDomain(t, fx, member, "tickets.example.com", "go.tito.io"); !got.Created {
 		t.Fatalf("first attach = %+v, want created true", got)
 	}
@@ -227,7 +245,7 @@ func TestAPIDomainAttachIdempotent(t *testing.T) {
 // 409 whose body says exactly one thing — never who holds it, never whether
 // the holder is in this deployment at all.
 func TestAPIDomainAttachConflictNeutral(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-conflict")
+	fx, member := domainOwnerFixture(t, "code-dom-conflict")
 	if _, _, err := domains.AttachClaim(context.Background(), fx.rel, domains.Claim{
 		Host: "tickets.example.com", Account: "cdef", App: "widgets",
 		Route: "widgets.example.net", CreatedAt: time.Now().UTC().Format(time.RFC3339),
@@ -256,7 +274,7 @@ func TestAPIDomainAttachConflictNeutral(t *testing.T) {
 // (CONSOLE_REDIRECT_HOSTS, which this console still answers on and 301s
 // away, such as an old console.example.org).
 func TestAPIDomainAttachValidation(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-validate")
+	fx, member := domainOwnerFixture(t, "code-dom-validate")
 	fx.srv.cfg.DenyDomains = []string{"", "denied.test"}
 	fx.srv.cfg.AppsDomain = "oncarlos.test"
 	fx.srv.cfg.RedirectHosts = []string{"", "Carlos.Tito.Test:8443"}
@@ -298,7 +316,7 @@ func TestAPIDomainAttachValidation(t *testing.T) {
 // are still refused. The apps domain, and names under the console's
 // hostnames, are not.
 func TestAPIDomainAttachUnreservedDefault(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-unreserved")
+	fx, member := domainOwnerFixture(t, "code-dom-unreserved")
 	origin, err := url.Parse(fx.srv.cfg.Origin)
 	if err != nil {
 		t.Fatal(err)
@@ -334,7 +352,7 @@ func TestAPIDomainAttachUnreservedDefault(t *testing.T) {
 // exactly one thing it could mean. Two instance records make it ambiguous,
 // and ambiguity names the flag that resolves it rather than guessing.
 func TestAPIDomainAttachRouteDefault(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-route")
+	fx, member := domainOwnerFixture(t, "code-dom-route")
 	ctx := context.Background()
 	rec := provision.Record{Schema: 1, Host: "one.go.tito.io", Slug: "one", App: "titogo",
 		Account: "bab", Channel: "stable", CreatedAt: time.Now().UTC()}
@@ -367,7 +385,7 @@ func TestAPIDomainAttachRouteDefault(t *testing.T) {
 // holds — so a caller cannot use detach to discover who owns a hostname.
 // Only the first of the three actually removes anything.
 func TestAPIDomainDetachQuiet(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-detach")
+	fx, member := domainOwnerFixture(t, "code-dom-detach")
 	attachDomain(t, fx, member, "tickets.example.com", "go.tito.io")
 	if _, _, err := domains.AttachClaim(context.Background(), fx.rel, domains.Claim{
 		Host: "theirs.example.com", Account: "cdef", App: "widgets",
@@ -419,7 +437,7 @@ func TestAPIDomainDetachQuiet(t *testing.T) {
 // reads "live"; one no live box reports reads "pending", including one only a
 // STALE box still remembers.
 func TestAPIDomainList(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-list")
+	fx, member := domainOwnerFixture(t, "code-dom-list")
 	ctx := context.Background()
 	now := time.Now()
 	if _, err := fx.st.CreateAppIn(OpsAccountID, "other", "alice@keymail.dev", now); err != nil {
@@ -499,7 +517,7 @@ func TestAPIDomainList(t *testing.T) {
 // our outage. "elsewhere" (a real, wrong answer) still earns guidance, so
 // the suppression is specific to "unresolved" and not a blanket regression.
 func TestAPIDomainListSuppressesGuidanceForUnresolvedDNS(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-unresolved")
+	fx, member := domainOwnerFixture(t, "code-dom-unresolved")
 	ctx := context.Background()
 	now := time.Now()
 	attachDomain(t, fx, member, "broken.example.com", "go.tito.io")
@@ -566,7 +584,7 @@ func domainEvents(t *testing.T, fx *consoleFixture) int {
 // the STEADY STATE — a bump per pass would keep the whole fleet converging
 // onto nothing, and an audit row per pass would bury the tenant's log.
 func TestAPIDomainSerialBump(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-serial")
+	fx, member := domainOwnerFixture(t, "code-dom-serial")
 	if got := serial(t, fx); got != 0 {
 		t.Fatalf("serial before any domain write = %d, want 0", got)
 	}
@@ -645,7 +663,7 @@ func attachBodyKind(host, route, kind, channel string) string {
 // two different instructions), and any kind but "static" (nothing else can
 // be minted from a domain attach). Neither writes a claim.
 func TestAPIDomainAttachKindValidation(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-kind-400")
+	fx, member := domainOwnerFixture(t, "code-dom-kind-400")
 	for name, body := range map[string]string{
 		"route and kind together": attachBodyKind("both.example.com", "go.tito.io", "static", ""),
 		"kind other than static":  attachBodyKind("both.example.com", "", "binary", ""),
@@ -664,7 +682,7 @@ func TestAPIDomainAttachKindValidation(t *testing.T) {
 // and the answer's route is the host itself, the primary the record just
 // declared. This is `carlos deploy -kind static -host <h>`'s server half.
 func TestAPIDomainAttachKindStaticFirstRoute(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-kind-first")
+	fx, member := domainOwnerFixture(t, "code-dom-kind-first")
 	// The fixture registry holds no titogo routes, so the core has nothing
 	// to alias; the first-route branch needs something shipped to resolve
 	// the record's channel from.
@@ -711,7 +729,7 @@ func TestAPIDomainAttachKindStaticFirstRoute(t *testing.T) {
 // stores the ready route, the answer reports it, and no provision record
 // appears at the host's key.
 func TestAPIDomainAttachKindStaticWithReadyRouteAliases(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-kind-alias")
+	fx, member := domainOwnerFixture(t, "code-dom-kind-alias")
 	fx.srv.cfg.Registry = attachRegistry(t,
 		registry.Route{Host: "titogo.bab.oncarlos.test", Kind: "static", App: "titogo",
 			Account: "bab", Channel: "canary/live", Status: "ready"},
@@ -752,7 +770,7 @@ func TestAttachWildcardCNAMEGate(t *testing.T) {
 	wantCNAME := "_acme-challenge." + host + "." + zone + "."
 
 	t.Run("missing CNAME refuses with the record to create", func(t *testing.T) {
-		fx, member := instanceFixture(t, "code-dom-wc-missing")
+		fx, member := domainOwnerFixture(t, "code-dom-wc-missing")
 		fx.srv.delegationZone = zone
 		fx.srv.lookupCNAME = func(context.Context, string) (string, error) { return "", errors.New("not found") }
 		code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member,
@@ -779,7 +797,7 @@ func TestAttachWildcardCNAMEGate(t *testing.T) {
 	})
 
 	t.Run("correct CNAME enables wildcard and bumps the serial", func(t *testing.T) {
-		fx, member := instanceFixture(t, "code-dom-wc-ok")
+		fx, member := domainOwnerFixture(t, "code-dom-wc-ok")
 		fx.srv.delegationZone = zone
 		fx.srv.lookupCNAME = func(_ context.Context, name string) (string, error) {
 			if name == "_acme-challenge."+host {
@@ -806,7 +824,7 @@ func TestAttachWildcardCNAMEGate(t *testing.T) {
 	// zone's. A customer who typed their CNAME target in mixed case must
 	// still delegate, not read as a permanently broken/missing record.
 	t.Run("mixed-case CNAME target still delegates", func(t *testing.T) {
-		fx, member := instanceFixture(t, "code-dom-wc-mixedcase")
+		fx, member := domainOwnerFixture(t, "code-dom-wc-mixedcase")
 		fx.srv.delegationZone = zone
 		mixedCase := "_ACME-Challenge." + host + "." + strings.ToUpper(zone) + "."
 		fx.srv.lookupCNAME = func(_ context.Context, name string) (string, error) {
@@ -832,7 +850,7 @@ func TestAttachWildcardCNAMEGate(t *testing.T) {
 	// this would 422 instead of succeeding, and the counter would be
 	// nonzero.
 	t.Run("re-sending wildcard true on an already-wildcard claim skips the lookup", func(t *testing.T) {
-		fx, member := instanceFixture(t, "code-dom-wc-idempotent")
+		fx, member := domainOwnerFixture(t, "code-dom-wc-idempotent")
 		fx.srv.delegationZone = zone
 		calls := 0
 		fx.srv.lookupCNAME = func(_ context.Context, name string) (string, error) {
@@ -873,7 +891,7 @@ func TestAttachWildcardCNAMEGate(t *testing.T) {
 	// os.ErrNotExist and returns ErrHostUnavailable — which must answer the
 	// SAME byte-identical 404 every other non-owner refusal does.
 	t.Run("claim vanishing between attach and capability write answers the byte-identical 404", func(t *testing.T) {
-		fx, member := instanceFixture(t, "code-dom-wc-vanish")
+		fx, member := domainOwnerFixture(t, "code-dom-wc-vanish")
 		fx.srv.delegationZone = zone
 		fx.srv.lookupCNAME = func(_ context.Context, name string) (string, error) {
 			if _, err := domains.DetachClaim(context.Background(), fx.rel, host, "bab", "titogo"); err != nil {
@@ -889,7 +907,7 @@ func TestAttachWildcardCNAMEGate(t *testing.T) {
 	})
 
 	t.Run("catchall without wildcard refuses and stores nothing", func(t *testing.T) {
-		fx, member := instanceFixture(t, "code-dom-wc-catchall")
+		fx, member := domainOwnerFixture(t, "code-dom-wc-catchall")
 		fx.srv.delegationZone = zone
 		fx.srv.lookupCNAME = func(context.Context, string) (string, error) { return "", errors.New("not found") }
 		code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member,
@@ -906,7 +924,7 @@ func TestAttachWildcardCNAMEGate(t *testing.T) {
 	})
 
 	t.Run("wildcard and catchall together with a correct CNAME store both", func(t *testing.T) {
-		fx, member := instanceFixture(t, "code-dom-wc-both")
+		fx, member := domainOwnerFixture(t, "code-dom-wc-both")
 		fx.srv.delegationZone = zone
 		fx.srv.lookupCNAME = func(_ context.Context, name string) (string, error) {
 			if name == "_acme-challenge."+host {
@@ -952,7 +970,7 @@ func TestAttachWildcardCNAMEGate(t *testing.T) {
 	// only writer of Wildcard/Catchall is SetClaimCapabilities, called AFTER
 	// the create, and gated on the zone.
 	t.Run("zone unset refuses, and smuggled capability fields never reach the claim", func(t *testing.T) {
-		fx, member := instanceFixture(t, "code-dom-wc-nozone")
+		fx, member := domainOwnerFixture(t, "code-dom-wc-nozone")
 		// fx.srv.delegationZone is left at its zero value "" — no
 		// CARLOS_ACME_DELEGATION_ZONE configured for this fixture.
 		code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member,
@@ -978,7 +996,7 @@ func TestAttachWildcardCNAMEGate(t *testing.T) {
 func TestAttachWildcardDisableCascadesCatchallOff(t *testing.T) {
 	const zone = "acme.oncarlos.com"
 	const host = "wild.example.com"
-	fx, member := instanceFixture(t, "code-dom-wc-disable")
+	fx, member := domainOwnerFixture(t, "code-dom-wc-disable")
 	fx.srv.delegationZone = zone
 	wantCNAME := "_acme-challenge." + host + "." + zone + "."
 	fx.srv.lookupCNAME = func(_ context.Context, name string) (string, error) {
@@ -1012,7 +1030,7 @@ func TestAttachWildcardDisableCascadesCatchallOff(t *testing.T) {
 // field at all.
 func TestDomainsListDelegationStamp(t *testing.T) {
 	const zone = "acme.oncarlos.com"
-	fx, member := instanceFixture(t, "code-dom-list-deleg")
+	fx, member := domainOwnerFixture(t, "code-dom-list-deleg")
 	fx.srv.delegationZone = zone
 	const wildHost = "wild.example.com"
 	const plainHost = "plain.example.com"
@@ -1086,7 +1104,7 @@ func TestDomainsListDelegationStamp(t *testing.T) {
 // unset zone or wildcard off — never an error.
 func TestDomainsListDelegationStampCapsLookups(t *testing.T) {
 	const zone = "acme.oncarlos.com"
-	fx, member := instanceFixture(t, "code-dom-list-cap")
+	fx, member := domainOwnerFixture(t, "code-dom-list-cap")
 	fx.srv.delegationZone = zone
 	var calls int
 	fx.srv.lookupCNAME = func(_ context.Context, name string) (string, error) {
@@ -1212,6 +1230,7 @@ func zoneFixtureWithDelegation(t *testing.T, zone, code string) (*consoleFixture
 // call built from an invalid zone.
 func TestDelegationZoneInvalidAtConstruction(t *testing.T) {
 	fx, member := zoneFixtureWithDelegation(t, "*.bad zone", "code-dom-wc-badzone")
+	makeOwner(t, fx, "alice@keymail.dev") // the attach door is owner-only (H4-M7)
 	fx.srv.lookupCNAME = func(context.Context, string) (string, error) {
 		t.Fatal("lookupCNAME must not be called when the configured zone is invalid")
 		return "", nil
@@ -1258,6 +1277,7 @@ func TestWildcardEnableIsNotRateLimited(t *testing.T) {
 			attempts, cliInstanceBurst, svcWriteBurst, domainsCeilingBurst)
 	}
 	fx, _ := instanceFixture(t, "code-wc-exempt")
+	ownerMintsServices(t, fx)
 	svc := serviceToken(t, fx.st, OpsAccountID, "hub", "titogo", svcrole.Publish)
 	fx.srv.delegationZone = zone
 	fx.srv.lookupCNAME = func(_ context.Context, name string) (string, error) {
@@ -1286,6 +1306,7 @@ func TestWildcardEnableIsNotRateLimited(t *testing.T) {
 // it — the ceiling applies to the door, not to the wildcard flags.
 func TestDomainsCeilingBoundsConvergenceRate(t *testing.T) {
 	fx, _ := instanceFixture(t, "code-wc-ceiling")
+	ownerMintsServices(t, fx)
 	svc := serviceToken(t, fx.st, OpsAccountID, "hub", "titogo", svcrole.Publish)
 	var saw429 bool
 	for i := 0; i < domainsCeilingBurst+5; i++ {
@@ -1314,6 +1335,7 @@ func TestDomainsCeilingBoundsConvergenceRate(t *testing.T) {
 func TestFailedWildcardEnableIsBounded(t *testing.T) {
 	const zone = "acme.example"
 	fx, _ := instanceFixture(t, "code-wc-bounded")
+	ownerMintsServices(t, fx)
 	svc := serviceToken(t, fx.st, OpsAccountID, "hub", "titogo", svcrole.Publish)
 	fx.srv.delegationZone = zone
 	fx.srv.lookupCNAME = func(context.Context, string) (string, error) {
@@ -1344,6 +1366,7 @@ func TestFailedWildcardEnableIsBounded(t *testing.T) {
 func TestIdempotentReattachTouchesNeitherBudget(t *testing.T) {
 	const zone = "acme.example"
 	fx, _ := instanceFixture(t, "code-wc-idempotent")
+	ownerMintsServices(t, fx)
 	svc := serviceToken(t, fx.st, OpsAccountID, "hub", "titogo", svcrole.Instance)
 	fx.srv.delegationZone = zone
 	const host = "one.pages.example"
@@ -1447,7 +1470,7 @@ func TestLegacyAppTokensHaveSeparateWildFailBudgets(t *testing.T) {
 // one did) cannot see failure mode 2 at all.
 func TestAPIDomainAttachRefusesADeploymentRouteNeutrally(t *testing.T) {
 	ctx := context.Background()
-	fx, member := instanceFixture(t, "code-dom-deproute")
+	fx, member := domainOwnerFixture(t, "code-dom-deproute")
 
 	// go.tito.io is a real, NON-ALIAS route published by a live box called
 	// "annie". Both halves are required: DeploymentRoutes drops any edges
@@ -1571,7 +1594,7 @@ func TestAPIDomainAttachRefusesADeploymentRouteNeutrally(t *testing.T) {
 // permanent 409 on hostnames this deployment itself granted.
 func TestAPIDomainAttachStillConvergesTheCallersOwnDeploymentRoute(t *testing.T) {
 	ctx := context.Background()
-	fx, member := instanceFixture(t, "code-dom-ownroute")
+	fx, member := domainOwnerFixture(t, "code-dom-ownroute")
 	if _, err := fx.rel.Put(ctx, edgesfile.Key("annie"),
 		[]byte(`{"v":1,"box":"annie","eip":"198.51.100.9","hosts":{"mine.example.com":{"role":"home"}}}`), ""); err != nil {
 		t.Fatal(err)
@@ -1668,7 +1691,7 @@ func domainGetURL(fx *consoleFixture, acct, app, host string) string {
 // refreshes one host and compares it against a listed row must not see a
 // mirrored status flap for reasons that have nothing to do with the domain.
 func TestAPIDomainGetAgreesWithTheListRow(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-get")
+	fx, member := domainOwnerFixture(t, "code-dom-get")
 	ctx := context.Background()
 	now := time.Now()
 	attachDomain(t, fx, member, "live.example.com", "go.tito.io")
@@ -1786,7 +1809,7 @@ func TestAPIDomainGetRefusesATraversalHost(t *testing.T) {
 // consumer refreshing a single host and comparing it against a listed row
 // must never see them disagree.
 func TestAPIDomainFailedStateComesFromTheWarmRecord(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-warm")
+	fx, member := domainOwnerFixture(t, "code-dom-warm")
 	ctx := context.Background()
 	now := time.Now()
 	attachDomain(t, fx, member, "broken.example.com", "go.tito.io")
@@ -1865,7 +1888,7 @@ func TestAPIDomainFailedStateComesFromTheWarmRecord(t *testing.T) {
 // writes for every domain it warms), so the join has to be by exact host or
 // one tenant's certificate trouble shows up on another tenant's domain.
 func TestAPIDomainWarmRecordsJoinByExactHost(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-warm-iso")
+	fx, member := domainOwnerFixture(t, "code-dom-warm-iso")
 	ctx := context.Background()
 	now := time.Now()
 	attachDomain(t, fx, member, "mine.example.com", "go.tito.io")

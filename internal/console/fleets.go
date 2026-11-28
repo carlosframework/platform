@@ -97,6 +97,23 @@ func (s *Server) apiFleet(w http.ResponseWriter, r *http.Request) (addr string, 
 	return addr, acct, fleet, reg, true
 }
 
+// apiOwnerFleet is apiFleet behind the owner gate the browser's fleet box
+// doors hold (ownerFleet), for the CLI doors that mint, swap or withdraw a
+// box's credential (security hunt H4-M3). A member gets
+// apiOwnerAccountFor's 403; the family's byte-identical 404 still comes
+// first, and the fleet's own 404 after.
+func (s *Server) apiOwnerFleet(w http.ResponseWriter, r *http.Request, purpose string) (addr string, acct *Account, fleet *registry.Fleet, reg consoleRegistry, ok bool) {
+	p, acct, ok := s.apiOwnerAccountFor(w, r, purpose)
+	if !ok {
+		return "", nil, nil, nil, false
+	}
+	fleet, reg, ok = s.apiFleetOf(w, r, acct)
+	if !ok {
+		return "", nil, nil, nil, false
+	}
+	return auditActor(p, acct), acct, fleet, reg, true
+}
+
 // apiFleetOf is apiFleet's fleet half for a door that has already resolved
 // the account its own way (the secrets key door's owner gate): the
 // {fleet} segment read from the registry, with an unknown fleet and one
@@ -387,7 +404,7 @@ func (s *Server) handleAPIFleetList(w http.ResponseWriter, r *http.Request) {
 // only its sha256 hex reaches the registry (AddFleetBox), and it is never
 // logged.
 func (s *Server) handleAPIFleetAddBox(w http.ResponseWriter, r *http.Request) {
-	addr, acct, fleet, reg, ok := s.apiFleet(w, r)
+	addr, acct, fleet, reg, ok := s.apiOwnerFleet(w, r, "add a box to a fleet")
 	if !ok {
 		return
 	}
@@ -471,7 +488,7 @@ func (s *Server) handleAPIFleetAddBox(w http.ResponseWriter, r *http.Request) {
 // which the edge honours by closing the live channel outright — rotation
 // alone is the wrong tool for "get this box off the network right now".
 func (s *Server) handleAPIFleetRotateBox(w http.ResponseWriter, r *http.Request) {
-	addr, acct, fleet, reg, ok := s.apiFleet(w, r)
+	addr, acct, fleet, reg, ok := s.apiOwnerFleet(w, r, "rotate a fleet box's token")
 	if !ok {
 		return
 	}
@@ -532,7 +549,7 @@ func (s *Server) handleAPIFleetRotateBox(w http.ResponseWriter, r *http.Request)
 // findFleetBox's doc comment for why that one is not the cross-tenant-probe
 // 404.
 func (s *Server) handleAPIFleetTagBox(w http.ResponseWriter, r *http.Request) {
-	addr, acct, fleet, reg, ok := s.apiFleet(w, r)
+	addr, acct, fleet, reg, ok := s.apiOwnerFleet(w, r, "tag a fleet box")
 	if !ok {
 		return
 	}
@@ -578,7 +595,7 @@ func (s *Server) handleAPIFleetTagBox(w http.ResponseWriter, r *http.Request) {
 // refused, and — unlike rotation — an already-connected channel is closed).
 // This is the hard revocation rotation is not.
 func (s *Server) handleAPIFleetDetachBox(w http.ResponseWriter, r *http.Request) {
-	addr, acct, fleet, reg, ok := s.apiFleet(w, r)
+	addr, acct, fleet, reg, ok := s.apiOwnerFleet(w, r, "detach a fleet box")
 	if !ok {
 		return
 	}
@@ -1211,6 +1228,11 @@ func clearLegacyPlacement(reg consoleRegistry, sqid, app string) (int, string) {
 func (s *Server) handleAPIPlace(w http.ResponseWriter, r *http.Request) {
 	addr, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
+		return
+	}
+	// The browser's place is owner-only (handleAppPlace, handleFleetPlacePage);
+	// so is this door (H4-M4).
+	if !s.apiOwnerOnly(w, r, acct, "place an app") {
 		return
 	}
 	p, _ := principalFrom(r.Context())

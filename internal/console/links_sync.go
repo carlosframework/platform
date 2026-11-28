@@ -176,5 +176,10 @@ func (s *Server) linkSyncPass(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("link %s: finish unlink: %w", id, err))
 		}
 	}
+	// Member removals' door-key follow-up rides the same cadence
+	// (memberrevoke.go): each row retries until its publishes land.
+	if err := s.drainMemberRevocations(ctx, 0); err != nil {
+		errs = append(errs, err)
+	}
 	return errors.Join(errs...)
 }

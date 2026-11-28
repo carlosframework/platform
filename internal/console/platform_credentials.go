@@ -42,7 +42,8 @@ var (
 	// ErrPlatformAuthorityEnded is a mint whose authority was gone by the
 	// time its insert transaction ran: the grant generation ended, the
 	// customer's link ended, or the minter lost its own authority (its
-	// platform credential revoked, or the person no longer an owner).
+	// platform credential revoked, or the person, or the person who minted
+	// that platform credential, no longer an owner).
 	// Nothing is written.
 	ErrPlatformAuthorityEnded = errors.New("console: the platform's grant or the minter's authority ended during the request")
 	// errPlatformCredentialNoApp is a Deploy mint whose app the customer no
@@ -199,8 +200,10 @@ VALUES (?, ?, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?)`,
 // own row (by credential id) is a live platform credential of this platform
 // at req.Generation, and still holds the secret the request authenticated
 // with (req.MinterTokenHash: a rotation replaces it, a revoke sets
-// revoked_at, and either ends the mint); a person is an owner of the
-// platform account. Any other principal holds nothing.
+// revoked_at, and either ends the mint), and the person who minted that
+// credential (its address) is still an owner of the platform account
+// (review round 3, Astra P2); a person is an owner of the platform
+// account. Any other principal holds nothing.
 func platformMinterHolds(ctx context.Context, tx *sql.Tx, req PlatformCredentialRequest, now time.Time) (bool, error) {
 	var one int
 	var err error
@@ -209,11 +212,12 @@ func platformMinterHolds(ctx context.Context, tx *sql.Tx, req PlatformCredential
 		if req.Minter.CredentialID == "" || req.MinterTokenHash == "" {
 			return false, nil
 		}
-		err = tx.QueryRowContext(ctx, `SELECT 1 FROM cli_tokens WHERE credential_id = ? AND token_hash = ? AND kind = ?
+		err = tx.QueryRowContext(ctx, `SELECT 1 FROM cli_tokens t WHERE credential_id = ? AND token_hash = ? AND kind = ?
  AND role = ? AND account_id = ? AND platform_account_id = ? AND platform_generation = ? AND revoked_at = 0
- AND (expires_at = 0 OR expires_at >= ?)`,
+ AND (expires_at = 0 OR expires_at >= ?)
+ AND EXISTS (SELECT 1 FROM memberships m WHERE m.account_id = t.account_id AND m.address = t.address AND m.role = ?)`,
 			req.Minter.CredentialID, req.MinterTokenHash, cliKindService, string(svcrole.Platform), req.PlatformAccountID,
-			req.PlatformAccountID, req.Generation, now.Unix()).Scan(&one)
+			req.PlatformAccountID, req.Generation, now.Unix(), RoleOwner).Scan(&one)
 	case PrincipalUser:
 		if req.Minter.Address == "" {
 			return false, nil

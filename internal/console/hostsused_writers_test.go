@@ -389,7 +389,7 @@ func TestExemptCreatesDoNotMark(t *testing.T) {
 			noMarks(t, c.bucket.Store)
 		})
 		t.Run("attach first route", func(t *testing.T) {
-			fx, member := instanceFixture(t, "code-exempt-attach")
+			fx, member := domainOwnerFixture(t, "code-exempt-attach") // attach is owner-only (H4-M7)
 			c := markCase{fx: fx, bucket: wrapBucket(fx)}
 			on(t, c)
 			shipVersion(t, fx, "titogo", "v1")

@@ -744,6 +744,8 @@ func (s *Store) migrateFeatures() error {
 		s.migratePendingChanges,
 		// Door keys' own tables (doorkeys_store.go), for the same reason.
 		s.migrateDoorKeys,
+		// Member removals' follow-up queue (memberrevoke.go), same reason.
+		s.migrateMemberRevocations,
 		// Plans 4a's cap state (plangrace_store.go), for the same reason.
 		s.migratePlanGrace,
 		// The app policy's revision and recorded content (apppolicy_store.go),
@@ -1631,6 +1633,11 @@ func addMemberTx(tx *sql.Tx, accountID int64, address, role string, now time.Tim
 		if err := lastOwnerGuard(tx, accountID, address); err != nil {
 			return err
 		}
+		// A member holds no owner reach through a platform account's
+		// customers: a demoted owner's goes now (review round 4).
+		if err := endMemberPlatformDelegationTx(context.Background(), tx, accountID, address, now); err != nil {
+			return err
+		}
 	}
 	_, err := tx.Exec(`INSERT INTO memberships (account_id, address, role, added_at)
 VALUES (?, ?, ?, ?)
@@ -1646,25 +1653,41 @@ func (s *Store) RemoveMember(accountID int64, address string) error {
 		return err
 	}
 	defer tx.Rollback()
-	if err := removeMemberTx(tx, accountID, address); err != nil {
+	if _, err := removeMemberRevokingTx(tx, accountID, address, s.gate != nil); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-// removeMemberTx is RemoveMember inside the caller's transaction (a
-// MembershipTransition write). It never commits.
-func removeMemberTx(tx *sql.Tx, accountID int64, address string) error {
+// removeMemberRevokingTx is RemoveMember inside the caller's transaction
+// (a MembershipTransition write; it never commits), answering what it
+// revoked: every credential the member minted for the account goes in the same
+// transaction (revokeMemberCredentialsTx, security hunt H4-M1), and the
+// caller publishes the door keys and link channels after the commit.
+//
+// gated is the host claim's SQL gate being on (Store.gate): then the
+// app-scoped revocations are queued for the drain (revokeMemberCredentialsTx).
+func removeMemberRevokingTx(tx *sql.Tx, accountID int64, address string, gated bool) (memberRevocation, error) {
 	if err := lastOwnerGuard(tx, accountID, address); err != nil {
+		return memberRevocation{}, err
+	}
+	rev, err := revokeMemberCredentialsTx(tx, accountID, address, time.Now(), gated)
+	if err != nil {
+		return memberRevocation{}, err
+	}
+	return rev, removeMembershipRowsTx(tx, accountID, address)
+}
+
+// removeMembershipRowsTx deletes the membership and the member's own rows.
+func removeMembershipRowsTx(tx *sql.Tx, accountID int64, address string) error {
+	ctx := context.Background()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM app_stars WHERE account_id = ? AND address = ?`, accountID, address); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM app_stars WHERE account_id = ? AND address = ?`, accountID, address); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM getting_started_marks WHERE account_id = ? AND address = ?`, accountID, address); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM getting_started_marks WHERE account_id = ? AND address = ?`, accountID, address); err != nil {
-		return err
-	}
-	_, err := tx.Exec(`DELETE FROM memberships WHERE account_id = ? AND address = ?`,
+	_, err := tx.ExecContext(ctx, `DELETE FROM memberships WHERE account_id = ? AND address = ?`,
 		accountID, address)
 	return err
 }
@@ -1675,10 +1698,15 @@ func AddMemberWrite(accountID int64, address, role string, now time.Time) func(*
 	return func(tx *sql.Tx) error { return addMemberTx(tx, accountID, address, role, now) }
 }
 
-// RemoveMemberWrite is removeMemberTx as a MembershipTransition write, for
-// the box-side membership tool (cmd/console).
-func RemoveMemberWrite(accountID int64, address string) func(*sql.Tx) error {
-	return func(tx *sql.Tx) error { return removeMemberTx(tx, accountID, address) }
+// RemoveMemberWrite is removeMemberRevokingTx as a MembershipTransition write, for
+// the box-side membership tool (cmd/console). A method so the write knows
+// whether s's host claim gate is on.
+func (s *Store) RemoveMemberWrite(accountID int64, address string) func(*sql.Tx) error {
+	gated := s.gate != nil
+	return func(tx *sql.Tx) error {
+		_, err := removeMemberRevokingTx(tx, accountID, address, gated)
+		return err
+	}
 }
 
 // lastOwnerGuard refuses a change that would leave an account with no owner.

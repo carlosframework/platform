@@ -188,12 +188,14 @@ func (s *Server) detachInstanceCatchall(ctx context.Context, acct *Account, app,
 }
 
 // heldElsewhere is the attach doors' last check before a claim write: a
-// real route another app serves (deploymentRouteTaken), or a live instance's
-// name under another account's instance catch-all (catchallInstanceName).
-// Both answer with the same neutral 409, from the same place in each door,
-// so neither reads apart from an ordinary "someone holds it".
+// real route another app serves (deploymentRouteTaken), a live instance's
+// name under another account's instance catch-all (catchallInstanceName),
+// or any name under another account's ordinary catch-all
+// (underForeignCatchall). All answer with the same neutral 409, from the
+// same place in each door, so none reads apart from an ordinary "someone
+// holds it".
 //
-// A bucket read the catch-all check could not make is answered as a
+// A bucket read a catch-all check could not make is answered as a
 // retryable error rather than a guess: refusing would read as "someone
 // holds it", and admitting would skip the guard.
 func (s *Server) heldElsewhere(ctx context.Context, host, sqid, app string) *doorRefusal {
@@ -201,14 +203,151 @@ func (s *Server) heldElsewhere(ctx context.Context, host, sqid, app string) *doo
 		return claimRefusal(host, domains.ErrHostUnavailable)
 	}
 	held, err := s.catchallInstanceName(ctx, host, sqid, app)
+	if err == nil && !held {
+		held, err = s.underForeignCatchall(ctx, host, sqid, app)
+	}
 	if err != nil {
-		log.Printf("console: attach %s: instance catch-all check: %v", host, err)
+		log.Printf("console: attach %s: catch-all check: %v", host, err)
 		return &doorRefusal{Status: http.StatusBadGateway, Msg: "could not check the hostname — try again"}
 	}
 	if held {
 		return claimRefusal(host, domains.ErrHostUnavailable)
 	}
 	return nil
+}
+
+// underForeignCatchall reports whether host is one label below a parent
+// whose verified claim, held by another account, has Wildcard and Catchall
+// on (security hunt H5-M1). That catch-all serves every such name, and an
+// exact claim from another account would beat its star at the edge and
+// carve the name out of the parent's domain. First claim wins: the
+// capability door refuses turning a catch-all on over another account's
+// existing child (foreignChildRefusal), so a child that predates the
+// catch-all keeps its name, and its holder's re-attach passes here, the
+// allowance catchallInstanceName makes. Only a verified child: a pending
+// one did not bar the catch-all (foreignChildRefusal skips it), so it may
+// not be proved and served under it either (review round 2). The parent's
+// own account may carve names out, as before.
+//
+// attachDomainClaim asks again under regionalMu, where the capability
+// doors decide, so a catch-all turned on after the door's first ask is
+// still seen before the write.
+//
+// One GET (usually a 404), and a second only under such a catch-all.
+func (s *Server) underForeignCatchall(ctx context.Context, host, sqid, app string) (bool, error) {
+	label, parent, ok := strings.Cut(host, ".")
+	if !ok || label == "" || label == "*" || !strings.Contains(parent, ".") {
+		return false, nil
+	}
+	c, err := domains.GetClaim(ctx, s.cfg.Releases, parent)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if c.Pending || !c.Wildcard || !c.Catchall || c.Account == sqid {
+		return false, nil
+	}
+	if own, err := domains.GetClaim(ctx, s.cfg.Releases, host); err == nil && own.Account == sqid && own.App == app && !own.Pending {
+		return false, nil
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	return true, nil
+}
+
+// attachCatchallRefusalLocked is attachDomainClaim's catch-all check,
+// under regionalMu (security hunt H5-M1, review round 2), so the capability
+// doors cannot turn a catch-all on between it and the write:
+//
+//   - host is one label below another account's live catch-all
+//     (underForeignCatchall): domains.ErrHostUnavailable, the neutral 409
+//     heldElsewhere gives;
+//   - host is the caller's own pending claim carrying wildcard and
+//     catch-all: the re-attach that verifies it turns the catch-all on, so
+//     it meets the capability door's foreignChildRefusal.
+//
+// A refusal with its own answer comes back as a *claimDoorError.
+func (s *Server) attachCatchallRefusalLocked(ctx context.Context, sqid, app, host string) error {
+	held, err := s.underForeignCatchall(ctx, host, sqid, app)
+	if err != nil {
+		return err
+	}
+	if held {
+		return domains.ErrHostUnavailable
+	}
+	cur, err := domains.GetClaim(ctx, s.cfg.Releases, host)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if cur.Account == sqid && cur.App == app && cur.Pending && cur.Wildcard && cur.Catchall {
+		if ref := s.foreignChildRefusal(ctx, host, sqid); ref != nil {
+			return &claimDoorError{ref}
+		}
+	}
+	return nil
+}
+
+// claimDoorError is a claim write refused with its own door answer: both
+// attach doors answer ref as it stands (claimRefusal, handleAPIDomainAttach).
+type claimDoorError struct{ ref *doorRefusal }
+
+func (e *claimDoorError) Error() string { return "console: claim refused: " + e.ref.Msg }
+
+// catchallOverForeignChildMsg is the refusal of a catch-all over another
+// account's child (review round 2, Fable N4, the controller's ruling: keep
+// the refusal, but bounded and with its reason). It names the reason and
+// the one way through, proving control of parent with its domain
+// challenge, and never the child or its holder.
+func catchallOverForeignChildMsg(parent string, proof dnsRecord) string {
+	return "another account already holds a name directly under " + parent + ", so a catch-all on " + parent +
+		" is refused. To turn it on, show that " + parent + " is yours: publish TXT " + proof.Name + " = \"" + proof.Value +
+		"\" and try again. The other account's name keeps working."
+}
+
+// foreignChildRefusal is the capability doors' half of first-claim-wins
+// (security hunt H5-M1): turning on Wildcard and Catchall together over
+// parent is refused while ANOTHER account holds a verified claim one label
+// below it, or the listing shows such a name it could not read. The
+// enabling CNAME check names no account and is made once, so it is no
+// reason for the parent to take a name someone else already serves. A
+// listing error is a retry.
+//
+// The refusal is bounded (review round 2, the controller's ruling on Fable
+// N4): an account whose parent's DNS carries its domain challenge right
+// now (domainChallengeHeld) has shown the domain is its own, and passes.
+// The child keeps its exact claim, which beats the catch-all's star at the
+// edge, so the catch-all takes nothing from it. Otherwise the 409 says
+// why and names that record (catchallOverForeignChildMsg), rather than the
+// neutral answer that left the owner with nothing to act on. Asked only
+// when there is a child to answer for, so the common case makes no lookup.
+// The doors: setDomainCapabilities, the placements PUT that creates a
+// catch-all, and attachDomainClaim verifying a pending one.
+func (s *Server) foreignChildRefusal(ctx context.Context, parent, sqid string) *doorRefusal {
+	claims, unread, err := s.claims.ListWithUnread(ctx, s.cfg.Releases)
+	if err != nil {
+		log.Printf("console: catch-all over %s: child scan: %v", parent, err)
+		return &doorRefusal{Status: http.StatusBadGateway, Msg: "could not check the hostname — try again"}
+	}
+	under := func(h string) bool {
+		label, ok := strings.CutSuffix(h, "."+parent)
+		return ok && label != "" && label != "*" && !strings.Contains(label, ".")
+	}
+	blocked := false
+	for _, c := range claims {
+		blocked = blocked || (under(c.Host) && c.Account != sqid && !c.Pending)
+	}
+	for _, u := range unread {
+		blocked = blocked || under(u.Host)
+	}
+	if !blocked || s.domainChallengeHeld(ctx, parent, sqid) {
+		return nil
+	}
+	return &doorRefusal{Status: http.StatusConflict, Msg: catchallOverForeignChildMsg(parent, s.domainChallenge(parent, sqid))}
 }
 
 // catchallInstanceName reports whether host is a one-label name under

@@ -85,7 +85,7 @@ func TestDomainHostDeniedPolicyMatrix(t *testing.T) {
 }
 
 func TestAPIDomainAttachDeniesAppsDomainAliasByDefault(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-alias-default")
+	fx, member := domainOwnerFixture(t, "code-dom-alias-default")
 	fx.srv.cfg.AppsDomain = "oncarlos.test"
 	fx.srv.cfg.ReservePlatformDomains = true
 	code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member,
@@ -97,7 +97,7 @@ func TestAPIDomainAttachDeniesAppsDomainAliasByDefault(t *testing.T) {
 }
 
 func TestAPIDomainAttachAllowsAppsDomainAlias(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-alias-allow")
+	fx, member := domainOwnerFixture(t, "code-dom-alias-allow")
 	fx.srv.cfg.AppsDomain = "oncarlos.test"
 	fx.srv.cfg.ReservePlatformDomains = true
 	fx.srv.cfg.AppsDomainAliasAccounts = []string{fx.sqid}
@@ -120,7 +120,7 @@ func TestAPIDomainAttachAllowsAppsDomainAlias(t *testing.T) {
 }
 
 func TestAPIDomainAttachAppsDomainAliasRejectsWildcardAndCatchall(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-alias-wild")
+	fx, member := domainOwnerFixture(t, "code-dom-alias-wild")
 	fx.srv.cfg.AppsDomain = "oncarlos.test"
 	fx.srv.cfg.ReservePlatformDomains = true
 	fx.srv.cfg.AppsDomainAliasAccounts = []string{fx.sqid}
@@ -142,7 +142,7 @@ func TestAPIDomainAttachAppsDomainAliasRejectsWildcardAndCatchall(t *testing.T) 
 }
 
 func TestAPIDomainAttachAppsDomainAliasStillRefusesForeignClaim(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-alias-conflict")
+	fx, member := domainOwnerFixture(t, "code-dom-alias-conflict")
 	fx.srv.cfg.AppsDomain = "oncarlos.test"
 	fx.srv.cfg.ReservePlatformDomains = true
 	fx.srv.cfg.AppsDomainAliasAccounts = []string{fx.sqid}
@@ -165,7 +165,7 @@ func TestAPIDomainAttachAppsDomainAliasStillRefusesForeignClaim(t *testing.T) {
 
 func TestAPIDomainAttachAppsDomainAliasStillRefusesDeploymentRoute(t *testing.T) {
 	ctx := context.Background()
-	fx, member := instanceFixture(t, "code-dom-alias-route")
+	fx, member := domainOwnerFixture(t, "code-dom-alias-route")
 	fx.srv.cfg.AppsDomain = "oncarlos.test"
 	fx.srv.cfg.ReservePlatformDomains = true
 	fx.srv.cfg.AppsDomainAliasAccounts = []string{fx.sqid}

@@ -835,7 +835,8 @@ func TestServiceCredentialCannotBeAccountScoped(t *testing.T) {
 		t.Fatalf("account-scoped Service credential = %v, want ErrAccountScopedService", err)
 	}
 
-	// Bound to an app, it mints.
+	// Bound to an app, it mints (as an owner: H4-M1 review round 2).
+	defer mintAsOwner(t, fx.st, OpsAccountID, "op@keymail.dev")()
 	if _, err := fx.st.NewServicePrincipal(OpsAccountID, "svc-app", "kass", svcrole.Service, "op@keymail.dev", now); err != nil {
 		t.Fatalf("app-scoped Service credential: %v", err)
 	}

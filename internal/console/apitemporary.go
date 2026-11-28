@@ -357,6 +357,13 @@ func (s *Server) handleAPIAppTTL(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// The browser's Extend is owner-only (handleAppExtend), and a short TTL
+	// is a delete by another door now that delete is owner-only (review
+	// round 1), so it holds delete's rule: no platform per-customer
+	// delegation (round 4).
+	if !s.apiStepUpOwnerOnly(w, r, acct, "change when a temporary app expires") {
+		return
+	}
 	p, _ := principalFrom(r.Context())
 	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests. Wait a minute and try again")

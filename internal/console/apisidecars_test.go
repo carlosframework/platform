@@ -917,8 +917,9 @@ func TestAPISidecarCreateInheritsFleetPlacement(t *testing.T) {
 		map[string]string{"name": "eleven", "bucket": "eleven-fleet-data"}, token); status != http.StatusOK {
 		t.Fatalf("create fleet = %d %v, want 200", status, body)
 	}
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-side-placed-owner") // place is owner-only (H4-M4)
 	if status, body := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/titogo/place",
-		map[string]string{"target": "fleet/eleven"}, token); status != http.StatusOK {
+		map[string]string{"target": "fleet/eleven"}, owner); status != http.StatusOK {
 		t.Fatalf("place = %d %v, want 200", status, body)
 	}
 

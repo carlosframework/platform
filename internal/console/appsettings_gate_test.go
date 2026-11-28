@@ -56,8 +56,18 @@ func TestAppSettingsGateSetAndClear(t *testing.T) {
 		t.Fatalf("short password not refused on the page: %s", body)
 	}
 
+	// Turning it off is the owner's, with a passkey (security hunt H4-M12):
+	// the member meets the owner gate's 404, the owner steps up.
 	status, _, _ = postForm(t, c, fx.u("/apps/titogo/gate"),
 		url.Values{"csrf": {csrf}, "host": {"pw.go.tito.io"}, "action": {"clear"}})
+	if status != http.StatusNotFound {
+		t.Fatalf("member clear = %d, want 404", status)
+	}
+	fx.setUser("paul@keymail.dev")
+	owner := newBrowser(t)
+	signUp(t, fx, owner, "code-settings-gate-owner")
+	status, _, _ = postGated(t, fx, owner, fx.u("/apps/titogo/gate"),
+		url.Values{"csrf": {sessionToken(t, fx, owner)}, "host": {"pw.go.tito.io"}, "action": {"clear"}})
 	if status != http.StatusSeeOther {
 		t.Fatalf("clear = %d", status)
 	}

@@ -228,7 +228,11 @@ func (s *Server) handleAPIDoorKeyMint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	entry.Label = cleanLabel(req.Label)
-	if _, err := s.store.DoorKeyInsertContext(r.Context(), acct.ID, app, entry); err != nil {
+	if _, err := s.store.DoorKeyInsertContext(r.Context(), acct.ID, app, entry, addr); err != nil {
+		if errors.Is(err, errMinterNotMember) {
+			http.NotFound(w, r) // removed while the request was in flight: the family's 404
+			return
+		}
 		if errors.Is(err, errDoorKeysFull) {
 			jsonError(w, http.StatusConflict, fmt.Sprintf(
 				"this app already has %d door keys. revoke one before you mint another", doorkey.MaxKeys))

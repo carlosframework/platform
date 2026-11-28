@@ -150,5 +150,8 @@ func newDeployStore(t *testing.T) *Store {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
+	// The tests here mint into account 1 as serviceMinter, and a service
+	// mint re-reads its minter's role (H4-M1 review round 2).
+	mustMintingOwner(t, st, 1, serviceMinter)
 	return st
 }

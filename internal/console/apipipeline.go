@@ -106,6 +106,14 @@ func (s *Server) handleAPIPipelinePut(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// The browser's save asks a passkey of every member
+	// (handlePipelineSettingsSave). The CLI has no step-up yet, so this
+	// door holds the owner instead: a pipeline written here can take a
+	// legacy app's stable rung out from under the owner-plus-passkey
+	// promote gate (H4-M10).
+	if !s.apiOwnerOnly(w, r, acct, "change an app's pipeline") {
+		return
+	}
 	principal, _ := principalFrom(r.Context())
 	if !s.allowWrite(principal, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")

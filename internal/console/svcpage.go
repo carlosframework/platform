@@ -373,6 +373,12 @@ func (s *Server) handleServiceCreatePage(w http.ResponseWriter, r *http.Request)
 	}
 	secret, err := s.store.NewServicePrincipalWithScopeContext(r.Context(), acct.ID, name, app, role, r.Form["rungs"], commands, teamScope, addr, time.Now())
 	if err != nil {
+		// Removed, or stepped down, while the request was in flight: the
+		// owner gate's 404, as a fresh request gets.
+		if errors.Is(err, errMinterNotMember) || errors.Is(err, errMinterNotOwner) {
+			http.NotFound(w, r)
+			return
+		}
 		// The sentinel, not a string match: a name collision is the owner's
 		// to fix and a busy database is not.
 		if errors.Is(err, ErrServiceNameTaken) {

@@ -78,6 +78,8 @@ func TestDomainDetachRefusesHeldFleetFileSeed(t *testing.T) {
 		mode := map[bool]string{false: "lifetimes off", true: "lifetimes on"}[on]
 		t.Run(mode+", the CLI door", func(t *testing.T) {
 			fx, member, _ := holdWorld(t, on)
+			// Detach is the owner's at the CLI door too (security hunt H4-M7).
+			makeOwner(t, fx, "alice@keymail.dev")
 			code, _, out := rawReq(t, http.MethodDelete, domainsURL(fx, "bab", "titogo")+"/"+holdHost, member, "")
 			if code != http.StatusConflict || errorOf(t, out) != held {
 				t.Fatalf("detach = %d %s, want 409 %q", code, out, held)

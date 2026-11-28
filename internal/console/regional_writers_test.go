@@ -121,6 +121,7 @@ func newShopApp(t *testing.T, fx *consoleFixture) {
 // list leaves it out, and the claim is untouched.
 func TestTeamScopeRefusesRegionalClaim(t *testing.T) {
 	w := newTeamWorld(t, "code-team-regional")
+	ownerMintsServices(t, w.fx)
 	const host = "shop.example.com"
 	putRegionalClaim(t, w.fx.rel, host, "bab", "titogo", "mine.go.tito.io", false, false)
 	raw, etag := regionalClaimBytes(t, w.fx.rel, host)
@@ -140,7 +141,8 @@ func TestTeamScopeRefusesRegionalClaim(t *testing.T) {
 	}
 	// Attach: a hostname this app holds for a route out of the team's
 	// scope answers as taken, the same bytes as any other holder's.
-	attachDomain(t, w.fx, w.member, "theirs.example.com", "theirs.go.tito.io")
+	owner := cliToken(t, w.fx, "paul@keymail.dev", "code-team-regional-owner") // attach is owner-only (H4-M7)
+	attachDomain(t, w.fx, owner, "theirs.example.com", "theirs.go.tito.io")
 	wantStatus, _, want := rawReq(t, http.MethodPost, w.url("/domains"), w.team, attachBody("theirs.example.com", "mine.go.tito.io"))
 	if wantStatus != http.StatusConflict {
 		t.Fatalf("attach over an out-of-scope claim = %d %s", wantStatus, want)
@@ -176,7 +178,7 @@ func TestTeamScopeRefusesRegionalClaim(t *testing.T) {
 // other route is 409 with RD-26's text, and writes nothing. The paths door
 // answers the same 409.
 func TestAttachOnARegionalClaim(t *testing.T) {
-	fx, member := instanceFixture(t, "code-rd-attach")
+	fx, member := domainOwnerFixture(t, "code-rd-attach")
 	newShopApp(t, fx)
 	const host = "shop.example.com"
 	putRegionalClaim(t, fx.rel, host, "bab", "shop", rdHomeHost, false, false)
@@ -271,7 +273,7 @@ func TestFirstRouteAttachOnARegionalHostWritesNoRecord(t *testing.T) {
 // writes nothing; the same values are a 200 that writes nothing, audits
 // nothing and bumps no serial.
 func TestSetDomainCapabilitiesRefusesARegionalChangeBeforeDNS(t *testing.T) {
-	fx, member := instanceFixture(t, "code-rd-caps")
+	fx, member := domainOwnerFixture(t, "code-rd-caps")
 	newShopApp(t, fx)
 	fx.srv.delegationZone = "acme.example.org"
 	var lookups atomic.Int32
@@ -464,6 +466,7 @@ func TestTeamScopeHoldsForTheClaimRevisionServed(t *testing.T) {
 				clock = useLifetimesClock(t)
 			}
 			w := newTeamWorld(t, "code-team-race")
+			ownerMintsServices(t, w.fx)
 			if c.lifetimesOn {
 				turnLifetimesOn(t, w.fx.srv, clock)
 			}

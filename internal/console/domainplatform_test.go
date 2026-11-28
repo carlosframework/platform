@@ -85,13 +85,14 @@ func TestDomainHostPolicyMatrix(t *testing.T) {
 	}
 }
 
-// TestPlatformAttachRefusesMembers: an ordinary member gets the old refusal
-// without the flag and a 403 with it, and no claim is written either way.
+// TestPlatformAttachRefusesMembers: an ordinary member gets a 403 with the
+// flag or without it (without it, the attach door's owner gate, H4-M7), and
+// no claim is written either way.
 func TestPlatformAttachRefusesMembers(t *testing.T) {
 	fx, alice, _ := platformFixture(t, "code-plat-member")
 	if code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), alice,
-		attachBody("carloku.test", "go.tito.io")); code != http.StatusBadRequest {
-		t.Errorf("member attach without --platform = %d %s, want 400", code, out)
+		attachBody("carloku.test", "go.tito.io")); code != http.StatusForbidden {
+		t.Errorf("member attach without --platform = %d %s, want 403", code, out)
 	}
 	code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), alice,
 		platformAttachBody("carloku.test", "go.tito.io"))
@@ -165,7 +166,8 @@ func TestPlatformAttachBySystemOperator(t *testing.T) {
 	if _, err := fx.st.CreateAppIn(42, "website", "bob@keymail.dev", now); err != nil {
 		t.Fatal(err)
 	}
-	if err := fx.st.AddMember(42, "bill@keymail.dev", RoleMember, now); err != nil {
+	// An owner of cdef: the attach door is owner-only (H4-M7).
+	if err := fx.st.AddMember(42, "bill@keymail.dev", RoleOwner, now); err != nil {
 		t.Fatal(err)
 	}
 	bill := cliToken(t, fx, "bill@keymail.dev", "code-plat-bill")
@@ -304,6 +306,7 @@ func TestPlatformBrowserDoors(t *testing.T) {
 // sidecar name to a member too, with or without a deny entry covering it.
 func TestAPIAttachRefusesSidecarNames(t *testing.T) {
 	fx, alice, _ := platformFixture(t, "code-plat-sidecar")
+	makeOwner(t, fx, "alice@keymail.dev") // the attach door is owner-only (H4-M7)
 	code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), alice,
 		attachBody("web.sidecar.internal", "go.tito.io"))
 	if code != http.StatusBadRequest {

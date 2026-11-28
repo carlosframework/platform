@@ -1171,13 +1171,14 @@ func renameAdvice(err error, to string) string {
 }
 
 // handleAppGate is the Settings page's password-gate form: set a password
-// on one instance host, or turn it off. Member-gated, matching the API
-// PATCH's door — the CLI already lets a member do this, and a form that
-// refuses what the CLI allows is a rule in the wrong place. CSRF first,
-// then the same read-mutate-validate-write-audit sequence as the PATCH,
-// against one field. The password is never logged, audited or echoed.
+// on one instance host, or turn it off. Setting is any member's, matching
+// the API PATCH's door. Turning it off exposes the host to everyone, so it
+// is the owner's, with a passkey (security hunt H4-M12): a member meets the
+// owner gate's 404, and requireFreshAuth runs last, before the write. CSRF
+// first, then the same read-mutate-validate-write-audit sequence as the
+// PATCH, against one field. The password is never logged, audited or echoed.
 func (s *Server) handleAppGate(w http.ResponseWriter, r *http.Request) {
-	addr, raw, acct, _, app, ok := s.accountApp(w, r)
+	addr, raw, acct, role, app, ok := s.accountApp(w, r)
 	if !ok {
 		return
 	}
@@ -1202,6 +1203,10 @@ func (s *Server) handleAppGate(w http.ResponseWriter, r *http.Request) {
 	var hash string
 	switch r.FormValue("action") {
 	case "clear":
+		if role != RoleOwner {
+			http.NotFound(w, r)
+			return
+		}
 	case "set":
 		p := r.FormValue("password")
 		if err := gate.CheckPassword(p); err != nil {
@@ -1234,6 +1239,9 @@ func (s *Server) handleAppGate(w http.ResponseWriter, r *http.Request) {
 	rec.Gate = hash
 	if err := provision.ValidateShape(*rec); err != nil {
 		back("err", err.Error()+".")
+		return
+	}
+	if hash == "" && !s.requireFreshAuth(w, r, addr, raw) {
 		return
 	}
 	if err := s.withRecordLock(rec.Account, rec.App, func() error { return provision.UpdateRecord(ctx, s.cfg.Releases, *rec, etag) }); err != nil {

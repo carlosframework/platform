@@ -194,6 +194,7 @@ func TestAppsListForAServiceIsItsOwnScope(t *testing.T) {
 	}
 	// A legacy kind='app' credential is a service principal too, and reads
 	// the same way here — its scope is its one app.
+	mustMember(t, fx.st, OpsAccountID, serviceMinter) // a mint re-reads the minter's membership (H4-M1)
 	legacy, err := fx.st.NewAppToken(OpsAccountID, "two", serviceMinter, "router", now)
 	if err != nil {
 		t.Fatal(err)
@@ -270,6 +271,7 @@ func TestServiceAuditActorIsNotABareAddress(t *testing.T) {
 // move — it is the exact failure mode the collapse could have introduced.
 func TestLegacyBindingWithNoAppIsNotAWildcard(t *testing.T) {
 	fx := newConsoleFixture(t)
+	mustMember(t, fx.st, OpsAccountID, serviceMinter) // a mint re-reads the minter's membership (H4-M1)
 	raw, err := fx.st.NewAppToken(OpsAccountID, "", serviceMinter, "bound to nothing", time.Now())
 	if err != nil {
 		t.Fatal(err)
@@ -313,6 +315,7 @@ func TestEnableStaysAHumanAct(t *testing.T) {
 	fx, _ := instanceFixture(t, "code-scope-enable-human")
 	fx.srv.cfg.AppsDomain = "oncarlos.test"
 	named := serviceToken(t, fx.st, OpsAccountID, "hub", "titogo", svcrole.Instance)
+	mustMember(t, fx.st, OpsAccountID, serviceMinter) // a mint re-reads the minter's membership (H4-M1)
 	legacy, err := fx.st.NewAppToken(OpsAccountID, "titogo", serviceMinter, "router", time.Now())
 	if err != nil {
 		t.Fatal(err)
@@ -450,7 +453,12 @@ func TestAppScopedServiceCannotClaimANewApp(t *testing.T) {
 	// walls are not confused for one — if the role table ever put `instance`
 	// on this door, THIS is the assertion that would move, and the guard
 	// above is what would then be doing the work.
-	legacy, err := fx.st.NewAppToken(OpsAccountID, "one", serviceMinter, "router", time.Now())
+	// Any member may mint one, and the mint re-reads the minter's
+	// membership (H4-M1). A minter of its own: serviceMinter stays no
+	// member, so serviceToken below can make it the owner its mint needs.
+	const legacyMinter = "router@example.test"
+	mustMember(t, fx.st, OpsAccountID, legacyMinter)
+	legacy, err := fx.st.NewAppToken(OpsAccountID, "one", legacyMinter, "router", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}

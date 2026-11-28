@@ -403,8 +403,9 @@ func TestAPIInstanceCreateInheritsFleetPlacement(t *testing.T) {
 		map[string]string{"name": "pi", "bucket": "pi-fleet-data"}, token); status != http.StatusOK {
 		t.Fatalf("create fleet = %d %v, want 200", status, body)
 	}
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-inst-placed-owner") // place is owner-only (H4-M4)
 	if status, body := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/titogo/place",
-		map[string]string{"target": "fleet/pi"}, token); status != http.StatusOK {
+		map[string]string{"target": "fleet/pi"}, owner); status != http.StatusOK {
 		t.Fatalf("place = %d %v, want 200", status, body)
 	}
 
@@ -1536,8 +1537,10 @@ func TestAPIInstanceUpdateAuditNamesChangedFields(t *testing.T) {
 	}
 
 	// Combined case: steering, environment and gate together name all
-	// three, in request-struct order.
-	if status, _, out := rawReq(t, http.MethodPatch, pu, token,
+	// three, in request-struct order. An owner's token: turning a password
+	// off is the owner's (H4-M12).
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-audit-fields-owner")
+	if status, _, out := rawReq(t, http.MethodPatch, pu, owner,
 		`{"steering":"","environment":"","gate":""}`); status != http.StatusOK {
 		t.Fatalf("patch steering+environment+gate = %d %s, want 200", status, out)
 	}
@@ -2580,7 +2583,12 @@ func TestAPIInstanceUpdateGateRoundTrip(t *testing.T) {
 		}
 	}
 
-	status, _, out = rawReq(t, http.MethodPatch, pu, token, `{"gate":""}`)
+	// Turning it off is the owner's (H4-M12); the member is refused.
+	if status, _, out := rawReq(t, http.MethodPatch, pu, token, `{"gate":""}`); status != http.StatusForbidden {
+		t.Fatalf("member patch clear = %d %s, want 403", status, out)
+	}
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-gate-roundtrip-owner")
+	status, _, out = rawReq(t, http.MethodPatch, pu, owner, `{"gate":""}`)
 	if status != http.StatusOK {
 		t.Fatalf("patch clear = %d %s", status, out)
 	}

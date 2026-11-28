@@ -154,7 +154,7 @@ func TestAPIFeaturesBadShapesAre400AndWriteNothing(t *testing.T) {
 // deployment block it already fetches with its CARLOS_INSTANCE_TOKEN, beside
 // managed_domains — no new call, no new credential, no restart.
 func TestAPIFeaturesRideTheDomainsDeploymentBlock(t *testing.T) {
-	fx, member := instanceFixture(t, "code-feat-block")
+	fx, member := domainOwnerFixture(t, "code-feat-block")
 	app := serviceToken(t, fx.st, OpsAccountID, "router", "titogo", svcrole.Instance)
 
 	type block struct {

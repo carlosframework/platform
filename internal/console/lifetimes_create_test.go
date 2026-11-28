@@ -1456,7 +1456,7 @@ func TestCreateChecksTheAppUnderTheLock(t *testing.T) {
 				once.Do(func() { purgeShop(t, l) })
 			}
 		})
-		status, h, body := rawReq(t, http.MethodPost, domainsURL(l.fx, "bab", ltApp), l.member,
+		status, h, body := rawReq(t, http.MethodPost, domainsURL(l.fx, "bab", ltApp), l.operator,
 			`{"host":"`+ltDomain+`","kind":"static","channel":"stable"}`)
 		assertNotFound(t, "attach with the app gone under the lock", canonicalNotFound(t), status, h, body)
 		if got := claimHolder(t, l.fx.rel, ltDomain); got != "" {
@@ -1883,7 +1883,7 @@ func TestDetachCompletesThroughTheRealHandlers(t *testing.T) {
 	for _, door := range []string{"api", "browser"} {
 		t.Run(door, func(t *testing.T) {
 			l := newLtOn(t)
-			code, _, body := rawReq(t, http.MethodPost, domainsURL(l.fx, "bab", ltApp), l.member,
+			code, _, body := rawReq(t, http.MethodPost, domainsURL(l.fx, "bab", ltApp), l.operator,
 				`{"host":"`+ltDomain+`","kind":"static","channel":"stable"}`)
 			if code != http.StatusOK {
 				t.Fatalf("attach = %d %s", code, body)
@@ -1892,7 +1892,7 @@ func TestDetachCompletesThroughTheRealHandlers(t *testing.T) {
 			done := make(chan int, 1)
 			go func() {
 				if door == "api" {
-					code, _, _ := rawReq(t, http.MethodDelete, domainsURL(l.fx, "bab", ltApp)+"/"+ltDomain, l.member, "")
+					code, _, _ := rawReq(t, http.MethodDelete, domainsURL(l.fx, "bab", ltApp)+"/"+ltDomain, l.operator, "")
 					done <- code
 					return
 				}
@@ -2263,7 +2263,7 @@ func TestDispatchFollowsTheUnit(t *testing.T) {
 		answers <- fmt.Sprintf("delete %d", code)
 	}()
 	go func() {
-		code, _, _ := rawReq(t, http.MethodDelete, domainsURL(l.fx, "bab", ltApp)+"/"+ltDomain, l.member, "")
+		code, _, _ := rawReq(t, http.MethodDelete, domainsURL(l.fx, "bab", ltApp)+"/"+ltDomain, l.operator, "")
 		answers <- fmt.Sprintf("detach %d", code)
 	}()
 	for what, g := range map[string]*pauseGate{"create": createGate, "delete": deleteGate, "detach": detachGate} {
@@ -2466,10 +2466,10 @@ func testLockOrderOfTheDoors(t *testing.T) {
 		t.Fatalf("the orphan retirement took %v", got)
 	}
 	// Attach and detach, through the API and the browser.
-	if code, _, body := rawReq(t, http.MethodPost, domainsURL(l.fx, "bab", ltApp), l.member, `{"host":"`+ltDomain+`","kind":"static","channel":"stable"}`); code != http.StatusOK {
+	if code, _, body := rawReq(t, http.MethodPost, domainsURL(l.fx, "bab", ltApp), l.operator, `{"host":"`+ltDomain+`","kind":"static","channel":"stable"}`); code != http.StatusOK {
 		t.Fatalf("attach = %d %s", code, body)
 	}
-	if code, _, body := rawReq(t, http.MethodDelete, domainsURL(l.fx, "bab", ltApp)+"/"+ltDomain, l.member, ""); code != http.StatusOK {
+	if code, _, body := rawReq(t, http.MethodDelete, domainsURL(l.fx, "bab", ltApp)+"/"+ltDomain, l.operator, ""); code != http.StatusOK {
 		t.Fatalf("detach = %d %s", code, body)
 	}
 	if _, ref := l.attach(t, onCtx(t, l.fx.srv), ltApp); ref != nil {

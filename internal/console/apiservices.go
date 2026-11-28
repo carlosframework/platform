@@ -136,6 +136,90 @@ func (s *Server) apiOwnerAccountFor(w http.ResponseWriter, r *http.Request, purp
 	return p, acct, true
 }
 
+// apiOwnerOnly is the owner gate of the browser's owner-only app doors
+// (owner(), or accountApp plus role == RoleOwner) for a CLI door that has
+// already resolved acct through the family's 404 (apiAccountApp and kin).
+// It answers apiOwnerAccountFor's 403 in the same words: the caller has
+// proved membership, so the refusal hides nothing (security hunt H4).
+//
+// A person must hold the owner role. A service credential is held to its
+// minter's role NOW, whatever its kind: a legacy instance token, which any
+// member may mint, so that a member cannot reach an owner-only act by
+// minting one; and a named service credential, so that an owner who
+// transfers ownership away (and steps down to member) takes the owner-only
+// reach of what they minted with them (review round 1). The door's role
+// set still limits what the credential may call at all.
+func (s *Server) apiOwnerOnly(w http.ResponseWriter, r *http.Request, acct *Account, purpose string) bool {
+	p, _ := principalFrom(r.Context())
+	if s.ownerAuthority(p, acct) {
+		return true
+	}
+	jsonError(w, http.StatusForbidden, "only an account owner can "+purpose)
+	return false
+}
+
+// apiStepUpOwnerOnly is apiOwnerOnly for a door the browser holds behind
+// an owner and a passkey step-up that Paul's review-round-3 ruling keeps
+// from a platform's delegation (turning an instance's password off,
+// deleting an app, and a temporary app's TTL, which is a delete by another
+// door): the owner rule without the per-customer credential's standing
+// (stepUpOwnerAuthority). Same refusal as apiOwnerOnly.
+func (s *Server) apiStepUpOwnerOnly(w http.ResponseWriter, r *http.Request, acct *Account, purpose string) bool {
+	p, _ := principalFrom(r.Context())
+	if s.stepUpOwnerAuthority(p, acct) {
+		return true
+	}
+	jsonError(w, http.StatusForbidden, "only an account owner can "+purpose)
+	return false
+}
+
+// ownerAuthority is apiOwnerOnly's rule without the answer. A store error
+// is not ownership.
+//
+// A live per-customer Publish credential is an owner of its customer
+// account (review round 3, Paul's ruling): the platform runs that account
+// (platform accounts spec §6.2, §7), and an unclaimed customer has no
+// member to hold it to. Its link and grant were re-checked when it
+// resolved on this request (platformCustomerPrincipal). Everything else is
+// stepUpOwnerAuthority.
+func (s *Server) ownerAuthority(p Principal, acct *Account) bool {
+	if platformCustomerOwner(p, acct) {
+		return true
+	}
+	return s.stepUpOwnerAuthority(p, acct)
+}
+
+// platformCustomerOwner reports whether p is a per-customer credential
+// (kind platform) of role Publish bound to acct: a platform's credential,
+// on a customer account that is not the platform's own, and on no app.
+// The platform credential itself (role Platform, bound to the platform's
+// own account) is not one: it is held to its minter.
+func platformCustomerOwner(p Principal, acct *Account) bool {
+	return p.Kind == PrincipalService && p.Role == svcrole.Publish && p.App == "" &&
+		p.PlatformAccountID != 0 && p.Platform != "" && p.PlatformGeneration != 0 &&
+		p.AccountID == acct.ID && p.PlatformAccountID != acct.ID
+}
+
+// stepUpOwnerAuthority is the owner rule with no platform delegation: a
+// person must hold the owner role, and a service credential is held to its
+// minter's role now (apiOwnerOnly). A per-customer credential never passes
+// here, whoever minted it.
+func (s *Server) stepUpOwnerAuthority(p Principal, acct *Account) bool {
+	switch {
+	case p.Kind == PrincipalService && p.PlatformAccountID != 0 && p.PlatformAccountID != p.AccountID:
+		return false
+	case p.Kind == PrincipalUser:
+		return acct.Role == RoleOwner
+	case p.Kind == PrincipalService:
+		role, err := s.store.Role(acct.ID, p.Address)
+		if err != nil {
+			log.Printf("console: owner gate %s: minter role: %v", acct.Sqid, err)
+		}
+		return err == nil && role == RoleOwner
+	}
+	return false
+}
+
 // doorsFor lists the /api/cli/ patterns a role reaches, sorted.
 //
 // It reads s.cliRoles — the SAME map the gate consults on every request — so
@@ -254,6 +338,16 @@ func (s *Server) handleAPIServiceCreate(w http.ResponseWriter, r *http.Request) 
 	// refused by the grammar rather than quietly repaired (teamscope.go).
 	secret, err := s.store.NewServicePrincipalWithScopeContext(r.Context(), acct.ID, name, app, role, req.Rungs, req.Commands, req.Scope, actor, time.Now())
 	if err != nil {
+		// Removed, or stepped down, while the request was in flight: the
+		// family's 404 and the owner gate's 403, as a fresh request gets.
+		if errors.Is(err, errMinterNotMember) {
+			http.NotFound(w, r)
+			return
+		}
+		if errors.Is(err, errMinterNotOwner) {
+			jsonError(w, http.StatusForbidden, "only an account owner can manage service credentials")
+			return
+		}
 		// The sentinel, not a string match: a name collision is the
 		// caller's to fix and a busy database is not, and the two must not
 		// answer alike.

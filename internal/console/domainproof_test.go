@@ -66,7 +66,7 @@ type proofListResp struct {
 // answer says exactly which record proves it, nothing is announced to the
 // fleet, and repeating the attach once the record exists verifies it.
 func TestAPIDomainAttachWithoutProofIsPending(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-proof")
+	fx, member := domainOwnerFixture(t, "code-dom-proof")
 	fx.srv.cfg.DomainProof = true
 	lookups := 0
 	fx.srv.lookupTXT = noTXT(&lookups)
@@ -141,7 +141,7 @@ func TestAPIDomainAttachWithoutProofIsPending(t *testing.T) {
 // Another account's proof is not this account's proof: the token is
 // account-bound, so a record published for one account cannot be replayed.
 func TestAPIDomainAttachRefusesAnotherAccountsProof(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-replay")
+	fx, member := domainOwnerFixture(t, "code-dom-replay")
 	fx.srv.cfg.DomainProof = true
 	const host = "shop.example.com"
 	fx.srv.lookupTXT = txtFor(fx.srv, "cdef", host)
@@ -159,7 +159,7 @@ func TestAPIDomainAttachRefusesAnotherAccountsProof(t *testing.T) {
 // same bytes a verified holder produces, so a refusal still never says how
 // firmly a name is held.
 func TestAPIDomainProvenOwnerSupersedesSquatter(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-squat")
+	fx, member := domainOwnerFixture(t, "code-dom-squat")
 	fx.srv.cfg.DomainProof = true
 	ctx := context.Background()
 	const squatted, held = "shop.example.com", "held.example.com"
@@ -318,7 +318,7 @@ func serialValue(t *testing.T, fx *consoleFixture) string {
 // no TXT lookup is ever made, every claim is written verified and announced,
 // a first route declares its record at once, and the answer says verified.
 func TestDomainProofOffBehavesAsBefore(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-proof-off")
+	fx, member := domainOwnerFixture(t, "code-dom-proof-off")
 	if fx.srv.cfg.DomainProof {
 		t.Fatal("DomainProof is on by default")
 	}

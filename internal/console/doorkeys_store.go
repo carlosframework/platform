@@ -16,7 +16,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/doorkey"
@@ -29,6 +31,7 @@ var errDoorKeysFull = errors.New("console: door keys full")
 // migrateDoorKeys creates the door-key tables. Additive and idempotent,
 // called from Store.migrate.
 func (s *Store) migrateDoorKeys() error {
+	ctx := context.Background()
 	for _, stmt := range []string{
 		`CREATE TABLE IF NOT EXISTS door_keys (
   account_id INTEGER NOT NULL,
@@ -47,9 +50,35 @@ func (s *Store) migrateDoorKeys() error {
   PRIMARY KEY (account_id, app)
 );`,
 	} {
-		if _, err := s.db.Exec(stmt); err != nil {
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
 			return err
 		}
+	}
+	// created_by is the address that minted the key, so removing that
+	// person from the account revokes it (security hunt H4-M1,
+	// revokeMemberCredentialsTx). '' is a key whose minter is unknown.
+	if _, err := s.db.ExecContext(ctx, `ALTER TABLE door_keys ADD COLUMN created_by TEXT NOT NULL DEFAULT ''`); err != nil &&
+		!strings.Contains(err.Error(), "duplicate column") {
+		return err
+	}
+	// A key minted before the column existed takes its minter from the
+	// mint's audit row (handleAPIDoorKeyMint's detail, the only mint
+	// door). Idempotent: a key with no such row stays ''.
+	_, err := s.db.ExecContext(ctx, `UPDATE door_keys SET created_by = COALESCE((SELECT a.address FROM audit a
+WHERE a.account_id = door_keys.account_id AND a.app = door_keys.app AND a.action = 'door-key'
+AND a.detail = 'minted door key ' || door_keys.id || ' for ' || door_keys.app || ' (cli)'
+ORDER BY a.id LIMIT 1), '') WHERE created_by = ''`)
+	if err != nil {
+		return err
+	}
+	// What is still unattributed is revoked by the next removal of any
+	// member of its account (revokeMemberCredentialsTx); say how many.
+	var unknown int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM door_keys WHERE created_by = '' AND revoked_at = 0`).Scan(&unknown); err != nil {
+		return err
+	}
+	if unknown > 0 {
+		log.Printf("console: %d live door key(s) have no recorded minter; removing any member of their account revokes them", unknown)
 	}
 	return nil
 }
@@ -70,12 +99,25 @@ ON CONFLICT (account_id, app) DO UPDATE SET revision = revision + 1`, accountID,
 // DoorKeyInsert stores a newly minted key's digest and bumps the app's
 // revision in the same transaction. It refuses with errDoorKeysFull when the
 // app already has doorkey.MaxKeys live keys.
-func (s *Store) claimRawDoorKeyInsert(accountID int64, app string, e doorkey.Entry) (uint64, error) {
+func (s *Store) claimRawDoorKeyInsert(accountID int64, app string, e doorkey.Entry, createdBy string) (uint64, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
+	// The minter's membership, re-read inside the insert's transaction
+	// (security hunt H4-M1), so a mint cannot land after its minter's
+	// removal. "" is a key with no recorded minter (tests and older rows).
+	if createdBy != "" {
+		var one int
+		err := tx.QueryRowContext(context.Background(), `SELECT 1 FROM memberships WHERE account_id = ? AND address = ?`, accountID, createdBy).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, errMinterNotMember
+		}
+		if err != nil {
+			return 0, err
+		}
+	}
 	var live int
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM door_keys WHERE account_id = ? AND app = ? AND revoked_at = 0`,
 		accountID, app).Scan(&live); err != nil {
@@ -88,8 +130,8 @@ func (s *Store) claimRawDoorKeyInsert(accountID int64, app string, e doorkey.Ent
 	if created.IsZero() {
 		created = time.Now()
 	}
-	if _, err := tx.Exec(`INSERT INTO door_keys (account_id, app, id, sha256, label, created_at)
-VALUES (?, ?, ?, ?, ?, ?)`, accountID, app, e.ID, e.SHA256, e.Label, created.UnixNano()); err != nil {
+	if _, err := tx.Exec(`INSERT INTO door_keys (account_id, app, id, sha256, label, created_at, created_by)
+VALUES (?, ?, ?, ?, ?, ?, ?)`, accountID, app, e.ID, e.SHA256, e.Label, created.UnixNano(), createdBy); err != nil {
 		return 0, err
 	}
 	rev, err := bumpDoorKeyRevision(tx, accountID, app)
@@ -242,12 +284,12 @@ func (s *Store) DoorKeyAdvanceRevisionContext(claimContext context.Context, acco
 	})
 	return
 }
-func (s *Store) DoorKeyInsert(accountID int64, app string, e doorkey.Entry) (claimResult0 uint64, claimResult1 error) {
-	return s.DoorKeyInsertContext(context.Background(), accountID, app, e)
+func (s *Store) DoorKeyInsert(accountID int64, app string, e doorkey.Entry, createdBy string) (claimResult0 uint64, claimResult1 error) {
+	return s.DoorKeyInsertContext(context.Background(), accountID, app, e, createdBy)
 }
-func (s *Store) DoorKeyInsertContext(claimContext context.Context, accountID int64, app string, e doorkey.Entry) (claimResult0 uint64, claimResult1 error) {
+func (s *Store) DoorKeyInsertContext(claimContext context.Context, accountID int64, app string, e doorkey.Entry, createdBy string) (claimResult0 uint64, claimResult1 error) {
 	claimResult1 = s.withAutoAppSQL(claimContext, accountID, app, "sql.DoorKeyInsert", func(claimView *Store) error {
-		claimResult0, claimResult1 = claimView.claimRawDoorKeyInsert(accountID, app, e)
+		claimResult0, claimResult1 = claimView.claimRawDoorKeyInsert(accountID, app, e, createdBy)
 		return claimResult1
 	})
 	return

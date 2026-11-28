@@ -460,3 +460,23 @@ func TestKeepAndTTLRecheckAfterTheLock(t *testing.T) {
 		}
 	})
 }
+
+// TestTTLIsOwnerOnly (review round 1): the browser's Extend is owner-only,
+// and a one-hour TTL is a delete by another door, so a member's
+// `carlos apps ttl` meets the owner gate's 403 and the expiry stays.
+func TestTTLIsOwnerOnly(t *testing.T) {
+	fx, _ := temporaryFixture(t)
+	exp := time.Now().Add(48 * time.Hour)
+	tempApp(t, fx, "tmp-a", exp)
+	if err := fx.st.AddMember(OpsAccountID, "alice@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	member := cliToken(t, fx, "alice@keymail.dev", "code-ttl-member")
+	status, out := postJSON(t, appURL(fx, "tmp-a", "/ttl"), map[string]int64{"ttl_seconds": 3600}, member)
+	if status != http.StatusForbidden {
+		t.Fatalf("member ttl = %d %v, want 403", status, out)
+	}
+	if l := lifeOf(t, fx, "tmp-a"); l.ExpiresAt != exp.Unix() {
+		t.Fatalf("expiry after a refused ttl = %d, want %d", l.ExpiresAt, exp.Unix())
+	}
+}

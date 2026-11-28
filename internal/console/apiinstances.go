@@ -3113,6 +3113,13 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 			"nothing to update — send addrs, probe, steering, environment, gate, or a combination")
 		return
 	}
+	// Turning a password off is the owner's act (H4-M12): the browser asks
+	// an owner and a passkey, and the CLI has no step-up yet, so this door
+	// asks the owner. Setting one stays any member's. A platform's
+	// per-customer credential is no owner here (apiStepUpOwnerOnly).
+	if req.Gate != nil && *req.Gate == "" && !s.apiStepUpOwnerOnly(w, r, acct, "turn off an instance's password") {
+		return
+	}
 	// A team credential may not repoint a hostname's upstream (§4): addrs
 	// and steering are refused on shape, before anything is read.
 	tv, team := teamFrom(r.Context())
@@ -3588,6 +3595,10 @@ func (s *Server) handleAPIInstanceToken(w http.ResponseWriter, r *http.Request) 
 		label = app + " instance token"
 	}
 	raw, err := s.store.NewAppTokenContext(r.Context(), acct.ID, app, addr, label, time.Now())
+	if errors.Is(err, errMinterNotMember) {
+		http.NotFound(w, r) // removed while the request was in flight: the family's 404
+		return
+	}
 	if err != nil {
 		log.Printf("console: api instance token %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusInternalServerError, "could not mint the token — try again")

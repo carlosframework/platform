@@ -1067,3 +1067,30 @@ func TestPlacementsPutPlanCapComesFirst(t *testing.T) {
 	w.mustPut(t, rdHost, rdSet("uk="+rdUK))
 	w.requireNoClaim(t, "free.example.com", "a capped create")
 }
+
+// TestPlacementsPutCatchallOverForeignChild (review round 2, Fable N3):
+// the placements PUT that creates a claim with wildcard and catch-all
+// meets the capability door's foreign-child refusal, and writes nothing.
+func TestPlacementsPutCatchallOverForeignChild(t *testing.T) {
+	const zone = "acme.example.org"
+	w := newRegionalWorld(t, "code-rdput-foreign-child")
+	w.fx.srv.delegationZone = zone
+	w.fx.srv.lookupCNAME = func(_ context.Context, name string) (string, error) {
+		return name + "." + zone + ".", nil
+	}
+	noCatchallProof(w.fx)
+	const parent = "fox.example.com"
+	if _, _, err := domains.AttachClaim(context.Background(), w.fx.rel, domains.Claim{Host: "kid." + parent, Account: "zzz",
+		App: "blog", Route: "blog.example.net", CreatedAt: time.Now().UTC().Format(time.RFC3339)}); err != nil {
+		t.Fatal(err)
+	}
+	both := rdBoth()
+	both.Wildcard, both.Catchall = boolp(true), boolp(true)
+	code, out := w.put(t, parent, both)
+	if proof := w.fx.srv.domainChallenge(parent, w.fx.sqid); code != http.StatusConflict || !strings.Contains(out, proof.Name) {
+		t.Fatalf("PUT with catch-all over a foreign child = %d %s, want 409 naming %s", code, out, proof.Name)
+	}
+	w.requireNoClaim(t, parent, "a catch-all over a foreign child")
+	// Without the catch-all, the same PUT creates.
+	w.mustPut(t, parent, rdBoth())
+}

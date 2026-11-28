@@ -1,6 +1,7 @@
 package main_test
 
 import (
+	"database/sql"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,7 +15,7 @@ func TestMemberDemoHoldingLastOwner(t *testing.T) {
 	bin := buildConsole(t)
 	for _, tc := range []struct {
 		name, enabled, domain, fleetOwner, target, address, want string
-		extraMember, extraOwner, liveTokens                      bool
+		extraMember, extraOwner, liveTokens, ownToken            bool
 	}{
 		{name: "prepare before admission", fleetOwner: "shop", want: "has no members"},
 		{name: "admission enabled", enabled: "1", fleetOwner: "shop", want: "has no members"},
@@ -29,6 +30,9 @@ func TestMemberDemoHoldingLastOwner(t *testing.T) {
 		{name: "live tokens", fleetOwner: "shop", liveTokens: true, want: "console: cannot remove the last owner while CLI or service tokens remain unrevoked. revoke them first through the account's service pages (including expired tokens):"},
 		{name: "live tokens with member remaining", fleetOwner: "shop", extraMember: true, liveTokens: true, want: "console: cannot remove the last owner while CLI or service tokens remain unrevoked. revoke them first through the account's service pages (including expired tokens):"},
 		{name: "another owner can revoke", fleetOwner: "shop", extraOwner: true, liveTokens: true, want: "removed"},
+		// The removed member's own credentials end with the membership
+		// (security hunt H4-M1, review round 2), as on any other account.
+		{name: "removed owner's credentials end", fleetOwner: "shop", extraOwner: true, ownToken: true, want: "removed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -55,16 +59,37 @@ func TestMemberDemoHoldingLastOwner(t *testing.T) {
 				}
 			}
 			// Tokens minted by someone else must be reported too. No implicit revocation.
+			// A mint re-reads its minter's membership (security hunt H4-M1), so the
+			// minter is a member for the mint only.
+			if err := st.AddMember(42, "another@keymail.dev", console.RoleMember, now); err != nil {
+				t.Fatal(err)
+			}
 			secret, err := st.NewAppToken(42, "example", "another@keymail.dev", "demo credential", now)
 			if err != nil {
 				t.Fatal(err)
 			}
+			// The membership row goes by hand: RemoveMember would revoke the
+			// token, and this case is about tokens that outlive their minter.
+			raw, err := sql.Open("sqlite", dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := raw.Exec(`DELETE FROM memberships WHERE account_id = 42 AND address = 'another@keymail.dev'`); err != nil {
+				t.Fatal(err)
+			}
+			raw.Close()
 			toks, err := st.CLITokens("another@keymail.dev")
 			if err != nil || len(toks) != 1 {
 				t.Fatalf("tokens: %v %v", toks, err)
 			}
 			if !tc.liveTokens {
 				if err := st.RevokeAccountToken(42, toks[0].ID, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var own string
+			if tc.ownToken {
+				if own, err = st.NewAppToken(42, "example", "owner@keymail.dev", "owner's credential", now); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -121,6 +146,11 @@ func TestMemberDemoHoldingLastOwner(t *testing.T) {
 			}
 			if (tc.extraMember || tc.extraOwner || !success) && strings.Contains(out, "has no members") {
 				t.Fatalf("false empty report: %s", out)
+			}
+			if tc.ownToken {
+				if _, ok := st.CLIPrincipal(own, time.Now()); ok {
+					t.Fatal("the removed owner's instance token still resolves")
+				}
 			}
 			after, err := st.CLITokens("another@keymail.dev")
 			if err != nil || (tc.liveTokens && (len(after) != 1 || after[0].ID != toks[0].ID)) || (!tc.liveTokens && len(after) != 0) {

@@ -847,6 +847,9 @@ func claimRefusal(host string, err error) *doorRefusal {
 	if pe := (*claimPinError)(nil); errors.As(err, &pe) {
 		return pe.ref
 	}
+	if de := (*claimDoorError)(nil); errors.As(err, &de) {
+		return de.ref
+	}
 	if msg, ok := claimAliasRefusal(err); ok {
 		return &doorRefusal{Status: http.StatusConflict, Msg: msg}
 	}

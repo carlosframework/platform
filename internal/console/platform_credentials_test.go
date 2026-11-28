@@ -954,7 +954,7 @@ func TestUnknownTokenKindStillRefused(t *testing.T) {
 }
 
 func TestPersonalTokenListOmitsCustomerCredentials(t *testing.T) {
-	fx, p, _, cust := customerWorld(t, "free")
+	fx, p, cms, cust := customerWorld(t, "free")
 	addr := "owner" + p.Sqid + "@example.com"
 	owner := cliToken(t, fx, addr, "code-customer-cred-list")
 	raw := tokenIn(t, customerCredential(t, fx, p.Sqid, cust.Sqid, owner, map[string]any{"role": "publish"}))
@@ -973,8 +973,18 @@ func TestPersonalTokenListOmitsCustomerCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tokens) != 1 || tokens[0].ID != hashToken(owner) {
-		t.Fatalf("CLITokens(%s) = %+v, want the person's own terminal alone", addr, tokens)
+	// The person's terminal and the platform credential cms they minted
+	// (platformToken mints as the platform's owner); never the customer
+	// credential.
+	ids := make([]string, 0, len(tokens))
+	for _, tk := range tokens {
+		ids = append(ids, tk.ID)
+	}
+	slices.Sort(ids)
+	want := []string{hashToken(owner), hashToken(cms)}
+	slices.Sort(want)
+	if !slices.Equal(ids, want) {
+		t.Fatalf("CLITokens(%s) = %+v, want the person's own terminal and cms alone", addr, tokens)
 	}
 }
 
@@ -1318,4 +1328,123 @@ func TestCustomerDeployCredentialEndsWithItsApp(t *testing.T) {
 		}
 		wantEnded(t, fx, "while site is trashed", cust.Sqid, "site", raw)
 	})
+}
+
+// TestDemotedOwnersPlatformCredentialMintsNothing (review round 3, Astra
+// P2): a platform credential is held to its minter's current role, as a
+// person is. Once its minter steps down to member it mints no per-customer
+// credential, whether the demotion lands before the request or while the
+// mint waits on its insert.
+func TestDemotedOwnersPlatformCredentialMintsNothing(t *testing.T) {
+	fx, p, _, cust := customerWorld(t, "free")
+	const alice = "alice@example.com"
+	if err := fx.st.AddMember(p.ID, alice, RoleOwner, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	person := cliToken(t, fx, alice, "code-demoted-platform-minter")
+	status, out := postJSON(t, servicesURL(fx, p.Sqid), map[string]any{"name": "alice-cms", "role": "platform"}, person)
+	if status != http.StatusCreated {
+		t.Fatalf("alice's platform credential = %d %v, want 201", status, out)
+	}
+	aliceCMS, _ := out["token"].(string)
+	customerCredential(t, fx, p.Sqid, cust.Sqid, aliceCMS, map[string]any{"role": "publish"})
+
+	demote := func() {
+		if err := fx.st.AddMember(p.ID, alice, RoleMember, time.Now()); err != nil {
+			t.Error(err)
+		}
+	}
+	demote()
+	status, out, _ = mintCustomerCredential(t, fx.ts.URL, p.Sqid, cust.Sqid, aliceCMS, map[string]any{"role": "publish"})
+	wantPlatformError(t, "a demoted owner's platform credential", status, out, http.StatusForbidden, "door.not_owner")
+	if n := customerCredentialRows(t, fx.st, cust.ID); n != 1 {
+		t.Fatalf("kind platform rows = %d, want only the mint made while alice was an owner", n)
+	}
+
+	// Demoted while the mint waits: the door admitted it, and the insert
+	// transaction's re-check refuses it.
+	if err := fx.st.AddMember(p.ID, alice, RoleOwner, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var cur *seamGate
+	set := func(g *seamGate) { mu.Lock(); cur = g; mu.Unlock() }
+	fx.srv.platformCredentialBeforeInsert = func() {
+		mu.Lock()
+		g := cur
+		mu.Unlock()
+		if g != nil {
+			g.block()
+		}
+	}
+	status, out, _ = pausedMint(t, fx, set, p.Sqid, cust.Sqid, aliceCMS, demote)
+	wantPlatformError(t, "a platform credential whose minter is demoted during the mint", status, out, http.StatusForbidden, "door.revoked")
+	if n := customerCredentialRows(t, fx.st, cust.ID); n != 1 {
+		t.Fatalf("kind platform rows = %d after the paused mint, want 1", n)
+	}
+}
+
+// TestCustomerPublishCredentialIsTheCustomersOwner (review round 3, Paul's
+// ruling): a live per-customer Publish credential counts as an owner at the
+// customer account's owner-only doors, so a platform keeps attaching and
+// detaching domains for a customer nobody has claimed (platform accounts
+// spec §6.2, §7). A door the browser also holds behind a step-up is not
+// one of them (round 4): deleting an app (owner plus passkey), a temporary
+// app's TTL (a delete by another door) and turning an instance's password
+// off refuse it before anything changes.
+func TestCustomerPublishCredentialIsTheCustomersOwner(t *testing.T) {
+	fx, p, tok, cust := customerWorld(t, "free")
+	raw := tokenIn(t, customerCredential(t, fx, p.Sqid, cust.Sqid, tok, map[string]any{"role": "publish"}))
+	if status, _, body := rawReq(t, http.MethodPost, fx.ts.URL+"/api/cli/apps/"+cust.Sqid+"/new", raw, `{"name":"site"}`); status/100 != 2 {
+		t.Fatalf("create site = %d %s", status, body)
+	}
+	detach := domainsURL(fx, cust.Sqid, "site") + "/nothing.example.com"
+	if status, _, body := rawReq(t, http.MethodDelete, detach, raw, ""); status != http.StatusOK {
+		t.Fatalf("detach with the customer's publish credential = %d %s, want 200", status, body)
+	}
+	if ok, err := fx.st.CreateTemporaryAppIn(cust.ID, "tmp-site", "service:"+p.Sqid+"/cms", time.Now(), time.Now().Add(time.Hour)); err != nil || !ok {
+		t.Fatalf("CreateTemporaryAppIn = %v %v", ok, err)
+	}
+	life := func(app string) AppLife {
+		t.Helper()
+		l, err := fx.st.AppLife(cust.ID, app)
+		if err != nil || l == nil {
+			t.Fatalf("AppLife(%s) = %+v %v", app, l, err)
+		}
+		return *l
+	}
+	for _, step := range []struct{ what, app, tail, body string }{
+		{"delete site", "site", "/delete", ""},
+		{"set tmp-site's TTL", "tmp-site", "/ttl", `{"ttl_seconds":172800}`},
+	} {
+		before := life(step.app)
+		status, _, body := rawReq(t, http.MethodPost, fx.ts.URL+"/api/cli/apps/"+cust.Sqid+"/"+step.app+step.tail, raw, step.body)
+		if status != http.StatusForbidden {
+			t.Errorf("%s with the customer's publish credential = %d %s, want 403 (a step-up door)", step.what, status, body)
+		}
+		if after := life(step.app); after != before {
+			t.Errorf("%s refused, but %s changed: %+v, was %+v", step.what, step.app, after, before)
+		}
+	}
+	if trashed, err := fx.st.HasTrashedAppIn(cust.ID, "site"); err != nil || trashed {
+		t.Errorf("site in the Trash = %v %v after a refused delete", trashed, err)
+	}
+
+	pr, ok := fx.st.CLIPrincipal(raw, time.Now())
+	if !ok {
+		t.Fatal("the customer credential does not resolve")
+	}
+	if !fx.srv.ownerAuthority(pr, cust) {
+		t.Error("ownerAuthority refuses the customer's publish credential")
+	}
+	if fx.srv.stepUpOwnerAuthority(pr, cust) {
+		t.Error("the step-up owner rule admits the customer's publish credential")
+	}
+	// Not on any other account: the platform's own, or another customer.
+	c2 := secondCustomer(t, fx, p, tok)
+	for _, acct := range []*Account{p, c2} {
+		if fx.srv.ownerAuthority(pr, acct) {
+			t.Errorf("ownerAuthority admits the customer's credential on %s", acct.Sqid)
+		}
+	}
 }

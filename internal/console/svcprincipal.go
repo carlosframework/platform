@@ -376,6 +376,28 @@ func (s *Store) claimRawNewServicePrincipal(accountID int64, name, app string, r
 	return s.NewServicePrincipalScoped(accountID, name, app, role, nil, nil, mintedBy, now)
 }
 
+// minterIsOwnerTx is the service mint's re-check of its minter, inside
+// tx: errMinterNotMember when address holds no membership in accountID,
+// errMinterNotOwner when it holds one that is not owner.
+func minterIsOwnerTx(tx *sql.Tx, accountID int64, address string) error {
+	var role string
+	err := tx.QueryRowContext(context.Background(), `SELECT role FROM memberships WHERE account_id = ? AND address = ?`, accountID, address).Scan(&role)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errMinterNotMember
+	}
+	if err != nil {
+		return err
+	}
+	if role != RoleOwner {
+		return errMinterNotOwner
+	}
+	return nil
+}
+
+// errMinterNotOwner is a service credential mint refused because its minter
+// is no longer an owner of the account by the time the row would be written.
+var errMinterNotOwner = errors.New("console: the minter is not an owner of the account")
+
 // The team mint rules (design §2, §5), the deploy rules' twin: a team
 // credential names one app and a canonical scope; a scope on any other
 // role is refused.
@@ -478,6 +500,13 @@ func (s *Store) claimRawNewServicePrincipalScoped(accountID int64, name, app str
 		return "", err
 	}
 	defer tx.Rollback()
+	// Both mint doors are owner-only, so the minter's role is re-read here,
+	// in the insert's transaction (security hunt H4-M1, review round 2): a
+	// mint that passed the owner gate cannot land after its minter was
+	// removed or stepped down to member.
+	if err := minterIsOwnerTx(tx, accountID, mintedBy); err != nil {
+		return "", err
+	}
 	var count int
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM cli_tokens WHERE kind = ? AND account_id = ? AND name = ? AND revoked_at = 0`,
 		cliKindService, accountID, name).Scan(&count); err != nil {

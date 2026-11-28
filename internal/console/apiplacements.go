@@ -639,6 +639,15 @@ func (s *Server) handleAPIDomainPlacementsPut(w http.ResponseWriter, r *http.Req
 			return
 		}
 	}
+	// First claim wins (security hunt H5-M1, review round 2): a claim
+	// created with wildcard and catch-all meets the capability door's
+	// foreign-child refusal. After the regional scan, as there.
+	if create && wantWildcard && wantCatchall {
+		if ref := s.foreignChildRefusal(ctx, host, acct.Sqid); ref != nil {
+			jsonError(w, ref.Status, ref.Msg)
+			return
+		}
+	}
 
 	// Step 7.
 	if ref := regionalReadyRefusal(boxes, now); ref != nil {

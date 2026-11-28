@@ -23,6 +23,8 @@ import (
 // box's rollback and the finish, lets the trash through.
 func TestTrashAppRefusesHeldFleetFileSeed(t *testing.T) {
 	f := newFleetFileFixture(t)
+	// Trash is the owner's at the CLI door too (security hunt H4-M2).
+	makeOwner(t, f.fx, "alice@keymail.dev")
 	ctx := context.Background()
 	id := f.fleetSeedRecord(t, fileHost, seeds.StateAborted, "", "", time.Now())
 	trash := func() (int, string) {

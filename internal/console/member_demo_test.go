@@ -82,7 +82,7 @@ func TestDemoHoldingMemberWriteRechecksAndRollsBack(t *testing.T) {
 			if tc.edit != nil {
 				tc.edit(&cfg)
 			}
-			write := removeDemoHoldingMemberWrite(42, "owner@keymail.dev", cfg)
+			write := removeDemoHoldingMemberWrite(42, "owner@keymail.dev", cfg, false)
 			if tc.moveFleet {
 				fleet.Account = "other"
 				if err := reg.UpsertFleet(fleet); err != nil {
@@ -195,7 +195,7 @@ func TestDemoHoldingOpsAccountRefused(t *testing.T) {
 				if _, err := st.db.Exec(`ATTACH DATABASE ? AS demo_holding_registry`, path); err != nil {
 					t.Fatal(err)
 				}
-				err = st.MembershipTransition(removeDemoHoldingMemberWrite(OpsAccountID, "owner@keymail.dev", cfg))
+				err = st.MembershipTransition(removeDemoHoldingMemberWrite(OpsAccountID, "owner@keymail.dev", cfg, false))
 				want = "not the configured demo holding account"
 			}
 			if err == nil || !strings.Contains(err.Error(), want) {
@@ -249,7 +249,7 @@ func TestDemoHoldingLastOwnerTokens(t *testing.T) {
 			}
 			// Construct the write before minting credentials to catch a check
 			// that moves outside the membership transaction.
-			write := removeDemoHoldingMemberWrite(42, "owner@keymail.dev", cfg)
+			write := removeDemoHoldingMemberWrite(42, "owner@keymail.dev", cfg, false)
 			for _, id := range []string{"first-token-id", "second-token-id"} {
 				_, err := st.db.Exec(`INSERT INTO cli_tokens(token_hash,address,label,name,created_at,expires_at,account_id,kind,revoked_at)
 VALUES(?, 'another@keymail.dev', 'deploy label', ?, ?, ?, ?, ?, ?)`, id, "deploy name "+id, now.Unix(), expires, tc.account, tc.kind, revoked)

@@ -15,7 +15,10 @@ import (
 // RemoveDemoHoldingMember is only for the box-side member tool. The registry
 // is attached read-only so fleet ownership and membership are read in the same
 // transaction. Use a dedicated Store: the attachment lasts for this call.
-// HTTP removal continues to use removeMemberTx and its last-owner guard.
+// HTTP removal continues to use removeMemberRevokingTx and its last-owner
+// guard. Like every removal, this one revokes what the member minted for
+// the account (revokeMemberCredentialsTx); the console's link sync loop
+// publishes the door-key records it queues.
 func (s *Store) RemoveDemoHoldingMember(accountID int64, address string, cfg demo.Config, registryPath string, _ *plans.Catalog, _ time.Time) (err error) {
 	// Preparation works before admission is enabled, but needs the complete
 	// admission tuple. Validate a copy without changing the operator's switch.
@@ -40,13 +43,16 @@ func (s *Store) RemoveDemoHoldingMember(accountID int64, address string, cfg dem
 			err = fmt.Errorf("console: removal committed but registry detach failed: %w", detachErr)
 		}
 	}()
-	err = s.MembershipTransition(removeDemoHoldingMemberWrite(accountID, address, cfg))
+	err = s.MembershipTransition(removeDemoHoldingMemberWrite(accountID, address, cfg, s.gate != nil))
 	return err
 }
 
 // Recheck both identities here; an earlier command-side lookup cannot grant
-// the exception. No token is revoked by this write.
-func removeDemoHoldingMemberWrite(accountID int64, address string, cfg demo.Config) func(*sql.Tx) error {
+// the exception. The last-owner refusal below still stands for anyone's
+// live tokens; past it, the removed member's own credentials are revoked
+// in this transaction, as every removal does (security hunt H4-M1, review
+// round 2). gated is the host claim's SQL gate being on (Store.gate).
+func removeDemoHoldingMemberWrite(accountID int64, address string, cfg demo.Config, gated bool) func(*sql.Tx) error {
 	return func(tx *sql.Tx) error {
 		cfg.Enabled = true
 		if err := cfg.Validate(); err != nil {
@@ -101,14 +107,10 @@ func removeDemoHoldingMemberWrite(accountID int64, address string, cfg demo.Conf
 				}
 			}
 		}
-		if _, err := tx.Exec(`DELETE FROM app_stars WHERE account_id = ? AND address = ?`, accountID, address); err != nil {
+		if _, err := revokeMemberCredentialsTx(tx, accountID, address, time.Now(), gated); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`DELETE FROM getting_started_marks WHERE account_id = ? AND address = ?`, accountID, address); err != nil {
-			return err
-		}
-		_, err = tx.Exec(`DELETE FROM memberships WHERE account_id = ? AND address = ?`, accountID, address)
-		return err
+		return removeMembershipRowsTx(tx, accountID, address)
 	}
 }
 

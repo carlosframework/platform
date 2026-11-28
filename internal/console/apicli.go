@@ -1725,6 +1725,13 @@ func (s *Server) handleAPITrashApp(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// The browser's delete is owner plus passkey (handleAppDelete); the CLI
+	// has no step-up yet, so this door holds the owner half (H4-M2), without
+	// a platform's per-customer delegation (review round 4, Paul's ruling:
+	// a step-up door refuses it).
+	if !s.apiStepUpOwnerOnly(w, r, acct, "delete an app") {
+		return
+	}
 	p, _ := principalFrom(r.Context())
 	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")

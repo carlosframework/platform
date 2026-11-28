@@ -19,7 +19,7 @@ import (
 // to the host itself.
 func firstRouteFixture(t *testing.T, code string) (*consoleFixture, string) {
 	t.Helper()
-	fx, member := instanceFixture(t, code)
+	fx, member := domainOwnerFixture(t, code) // attach is owner-only (H4-M7)
 	ctx := context.Background()
 	if _, _, err := domains.AttachClaim(ctx, fx.rel, domains.Claim{
 		Host: "woodstar.app", Account: "bab", App: "titogo", CreatedAt: time.Now().UTC().Format(time.RFC3339),
@@ -81,7 +81,7 @@ func TestAttachKeepsAFirstRouteClaimFirstRoute(t *testing.T) {
 // Another holder's claim does not take the branch: the ordinary path answers
 // with its neutral refusal, exactly as before.
 func TestAttachFirstRouteBranchIsOwnClaimsOnly(t *testing.T) {
-	fx, member := instanceFixture(t, "code-dom-fr-other")
+	fx, member := domainOwnerFixture(t, "code-dom-fr-other")
 	if _, _, err := domains.AttachClaim(context.Background(), fx.rel, domains.Claim{
 		Host: "woodstar.app", Account: "cdef", App: "widgets", CreatedAt: time.Now().UTC().Format(time.RFC3339),
 	}); err != nil {
