@@ -56,12 +56,30 @@ type SystemPointer struct {
 	AllowBelowFleetForwardFloor bool `json:"allow_below_fleet_forward_floor,omitempty"`
 	// Holds are the per-box update holds (#1442, B1; systemhold.go): a box
 	// that finds itself here with Until in the future does not ask root to
-	// apply. A holds-only rewrite (SetSystemHolds) keeps PromotedAt and
-	// every other field, so it is never a new promotion. Promote and
-	// rollback carry the unexpired holds forward. Agents before
-	// SystemHoldsFloor ignore the field. omitempty keeps a pointer with no
-	// holds byte-identical to one written before the field existed.
+	// apply. A holds-only rewrite (SetSystemHolds) is a new head with its
+	// own later PromotedAt, as every write is, and keeps every other field;
+	// MovedAt says it is not a new promotion. Promote and rollback carry
+	// the unexpired holds forward. Agents before SystemHoldsFloor ignore
+	// the field. omitempty keeps a pointer with no holds byte-identical to
+	// one written before the field existed.
 	Holds []SystemHold `json:"holds,omitempty"`
+	// MovedAt is set by a holds-only rewrite (and kept by a cancellation
+	// fence over one, systemFence) and nowhere else: the PromotedAt of the
+	// promote or rollback the pointer still carries (Moved). PromotedAt stays the stamp of THIS write, which the replay
+	// floor reads; everything that asks "is this the same promote" (the
+	// agent's pending and its deadline, the install request and root's
+	// result, a publication's retry) reads Moved instead, so a hold write
+	// never reads as a release. Promote and rollback leave it unset, and
+	// omitzero keeps such a pointer byte-identical to one written before
+	// the field existed (RC-merge P1). A box below SystemMovedAtFloor does
+	// not read it, which is why hold edits wait for every box to reach
+	// that floor.
+	MovedAt time.Time `json:"moved_at,omitzero"`
+
+	// identity is the sha256 of the exact signed wrapper this pointer was
+	// verified from, set by parseSystemPointer and nowhere else:
+	// SystemPointerIdentity. A pointer built in memory has none.
+	identity string
 }
 
 // SystemRelease is everything a box needs to install one version. It travels
@@ -125,6 +143,16 @@ func SystemArtifactKey(version, platform string) string {
 	return "bootstrap/router/" + version + "/carlos-" + platform
 }
 
+// Moved is the stamp of the promote or rollback p carries: MovedAt on a
+// holds-only rewrite, PromotedAt on the write that made the move. Two
+// pointers with the same Current and the same Moved are one promote.
+func (p *SystemPointer) Moved() time.Time {
+	if !p.MovedAt.IsZero() {
+		return p.MovedAt
+	}
+	return p.PromotedAt
+}
+
 // SpreadDuration is Spread parsed, or the default when it is unparseable —
 // validation refuses the unparseable case on the way in, so this only
 // defaults for a hand-edited or pre-field pointer.
@@ -184,6 +212,10 @@ func validateSystemPointer(p *SystemPointer, wantComponent, wantChannel string) 
 	if p.PromotedAt.IsZero() {
 		return fmt.Errorf("system pointer %s/%s: promoted_at unset", p.Component, p.Channel)
 	}
+	if !p.MovedAt.IsZero() && !p.MovedAt.Before(p.PromotedAt) {
+		return fmt.Errorf("system pointer %s/%s: moved_at %s is not before promoted_at %s", p.Component, p.Channel,
+			p.MovedAt.Format(time.RFC3339), p.PromotedAt.Format(time.RFC3339))
+	}
 	if len(p.History) > historyMax {
 		return fmt.Errorf("system pointer %s/%s: history longer than %d", p.Component, p.Channel, historyMax)
 	}
@@ -208,7 +240,7 @@ func signSystemPointer(sg Signer, p *SystemPointer) ([]byte, error) {
 		return nil, errors.New("system pointer: signed by a scoped key — the platform takes the root key only")
 	}
 	p.Schema = 1
-	p.PromotedAt = time.Now().UTC().Truncate(time.Second)
+	p.PromotedAt = time.Now().UTC().Truncate(systemStampGrain)
 	if err := validateSystemHolds(p.Holds); err != nil {
 		return nil, err
 	}
@@ -261,6 +293,7 @@ func parseSystemPointer(pub ed25519.PublicKey, wrapper []byte, wantComponent, wa
 	if err := validateSystemPointer(&p, wantComponent, wantChannel); err != nil {
 		return nil, err
 	}
+	p.identity = signedIdentity(wrapper)
 	return &p, nil
 }
 
@@ -347,6 +380,11 @@ func PrepareSystemPromotion(ctx context.Context, s Store, sg Signer, component, 
 		if old, err = verifySystemPointer(sg.verifyPub(), body, component, channel); err != nil {
 			return SystemPublication{}, err
 		}
+		// Strictly after the pointer it replaces, a cancellation included
+		// (waitPastSystemStamp): a box's replay floor admits only a newer stamp.
+		if err := waitPastSystemStamp(ctx, channel, old.PromotedAt); err != nil {
+			return SystemPublication{}, fmt.Errorf("system promote: %w", err)
+		}
 	}
 	if old != nil && old.CancellationID != "" && old.Current.Version == "" {
 		old = nil
@@ -416,6 +454,9 @@ func PrepareSystemRollback(ctx context.Context, s Store, sg Signer, component, c
 	if len(old.History) == 0 {
 		return SystemPublication{}, ErrNoSystemHistory
 	}
+	if err := waitPastSystemStamp(ctx, channel, old.PromotedAt); err != nil {
+		return SystemPublication{}, fmt.Errorf("system rollback: %w", err)
+	}
 	next := &SystemPointer{ActivationID: id,
 		Component: component, Channel: channel,
 		Current: old.History[0], History: old.History[1:], Spread: old.Spread,
@@ -434,4 +475,17 @@ func PrepareSystemRollback(ctx context.Context, s Store, sg Signer, component, c
 		return SystemPublication{}, err
 	}
 	return SystemPublication{Component: component, Channel: channel, ID: id, ExpectedETag: etag, Before: body, After: wrapper}, nil
+}
+
+// SystemPointerIdentity names one signed system pointer by its exact signed
+// representation, as PointerIdentity does a channel pointer: the sha256 of
+// the wrapper bytes it was verified from, every signed field included, the
+// cancellation mark among them. A cancellation fence is its own pointer,
+// with its own later stamp (CancelSystemPublication). A pointer built in
+// memory is named by its content, marked unsigned (unsignedIdentity).
+func SystemPointerIdentity(p *SystemPointer) string {
+	if p.identity != "" {
+		return p.identity
+	}
+	return unsignedIdentity(p)
 }

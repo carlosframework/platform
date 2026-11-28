@@ -40,7 +40,7 @@ func TestStagingStreamsTheArtifact(t *testing.T) {
 	body := []byte("the whole build")
 	shipRelease(t, dir, "bab", "km", "v1", adoptPlatform, body)
 
-	if _, err := ensureStaged(ctx, wholeArtifactRefuser{Store: dir, t: t}, opt, "bab", "km", "v1", "h.example.com"); err != nil {
+	if _, err := ensureStagedChecked(ctx, wholeArtifactRefuser{Store: dir, t: t}, opt, "bab", "km", "v1", "h.example.com", stageCheck{}); err != nil {
 		t.Fatalf("ensureStaged: %v", err)
 	}
 	got, err := os.ReadFile(VersionPath(opt, "bab", "v1", "km"))

@@ -210,12 +210,12 @@ type ChannelPointer struct {
 	// "blog/edge" in every account at once, and a byte copy of one account's
 	// pointer verified at another's key (tenant-isolation audit, discussion
 	// #220). Signed into every pointer written since, and checked against the
-	// key's account whenever present.
+	// key's account on every read.
 	//
-	// ADDITIVE, and deliberately optional on read: every pointer written
-	// before the field existed has no "account" key and keeps verifying
-	// wherever it sits — see verifyPointer for what that leaves open. Old
-	// binaries ignore the key and verify exactly as before.
+	// ADDITIVE on the wire, and since hunt H3-M8 required on read: a pointer
+	// written before the field existed has no "account" key and no longer
+	// verifies anywhere (ErrPointerUnbound) — see verifyPointer. Old binaries
+	// ignore the key and verify exactly as before.
 	Account    string    `json:"account,omitempty"`
 	App        string    `json:"app"`
 	Channel    string    `json:"channel"`
@@ -250,6 +250,11 @@ type ChannelPointer struct {
 	// starts clean. ADDITIVE: old pointers have no key; old binaries drop the
 	// field and keep baking, the safe direction.
 	FastTrack bool `json:"fast_track,omitempty"`
+
+	// identity is the sha256 of the exact signed wrapper this pointer was
+	// verified from (signedIdentity), set by the one parse site and nowhere
+	// else: PointerIdentity. A pointer built in memory has none.
+	identity string
 }
 
 // Promotion is one entry in a channel pointer's audit trail. It rides inside
@@ -534,7 +539,7 @@ func signPointer(sg Signer, p *ChannelPointer) ([]byte, error) {
 		return nil, err
 	}
 	p.Schema = 1
-	p.PromotedAt = time.Now().UTC().Truncate(time.Second)
+	p.PromotedAt = time.Now().UTC().Truncate(pointerStampGrain)
 	// Optional on READ (old pointers), required on WRITE: nothing signed from
 	// here on may be an unbound pointer, or the binding is a convention.
 	if !ValidAccount(p.Account) {
@@ -569,18 +574,21 @@ func signPointer(sg Signer, p *ChannelPointer) ([]byte, error) {
 // cross-channel replay) is rejected, and so is one copied from another
 // account's key when it names its account.
 //
-// What the account check cannot close: a pointer signed BEFORE the field
-// existed names no account, and verifies under any account's key with that
-// app and channel name — refusing it would take every channel not promoted
-// since dark. The field is inside the signature, so it cannot be stripped
-// from a newer pointer without breaking it; the exposure is the fixed set of
-// account-less pointers already signed, which (having no expiry) stay
-// replayable until verification stops accepting them. Every promote,
-// rollback or fast-track re-signs a channel with its account, so that set
-// only shrinks. Sunset: once no live channel pointer lacks an account, make
-// the account required here; until then the copy still needs write access
-// to the victim's prefix, and resolves only to a version shipped there,
-// since the manifest is read under the key's own account.
+// A pointer signed BEFORE the field existed names no account. It used to
+// verify under any account's key with that app and channel name, so a copy
+// of one account's pre-binding pointer into another account's prefix
+// resolved there, to whatever that account had shipped (or a writer had
+// planted) under the version (hunt H3-M8). The field is inside the
+// signature, so it cannot be stripped from a bound pointer without breaking
+// it; the exposure was the fixed set of account-less pointers already
+// signed, which (having no expiry) stayed replayable for as long as
+// verification accepted them. That sunset is now in force: a pointer that
+// names no account is refused everywhere (ErrPointerUnbound). Every promote,
+// rollback or resign re-signs a channel bound to its account, so a channel
+// still on a pre-binding pointer is repaired by any of them (they read the
+// pointer they replace through verifyPredecessor, which accepts an unbound
+// one); `carlos channels digests` lists such channels with this refusal
+// against them.
 //
 // pub is the deployment's ROOT public key, and it is the only key a box is
 // ever configured with. A wrapper with no grant was signed by that key
@@ -596,6 +604,29 @@ func signPointer(sg Signer, p *ChannelPointer) ([]byte, error) {
 // way: every consumer (Channel, adoption, VersionRung, the console, the edge)
 // inherits grant handling by funnelling through here.
 func verifyPointer(pub ed25519.PublicKey, wrapper []byte, wantAcct, wantApp, wantChannel string) (*ChannelPointer, error) {
+	return verifyPointerBinding(pub, wrapper, wantAcct, wantApp, wantChannel, false)
+}
+
+// ErrPointerUnbound is a channel pointer that names no account: signed
+// before the account binding existed, and refused on read since hunt H3-M8.
+// The channel is repaired by anything that re-signs its pointer: a promote,
+// a rollback or `carlos channels resign`.
+var ErrPointerUnbound = errors.New("release: pointer names no account")
+
+// verifyPredecessor reads the pointer a write verb is about to replace. It
+// is verifyPointer with the account binding optional, because the verbs that
+// re-sign a channel (Promote, Rollback, fast-track, Resign, RebindPointer)
+// are how a pre-binding pointer gets its account: what they write is bound,
+// since signPointer requires one, so the pointer they read need not be.
+// Every reader that ACTS on a pointer (Channel, adoption, the held stage,
+// the console, the edge) goes through verifyPointer, where it is required.
+func verifyPredecessor(pub ed25519.PublicKey, wrapper []byte, wantAcct, wantApp, wantChannel string) (*ChannelPointer, error) {
+	return verifyPointerBinding(pub, wrapper, wantAcct, wantApp, wantChannel, true)
+}
+
+// verifyPointerBinding is the one parse site behind verifyPointer and
+// verifyPredecessor; acceptUnbound is the only difference between them.
+func verifyPointerBinding(pub ed25519.PublicKey, wrapper []byte, wantAcct, wantApp, wantChannel string, acceptUnbound bool) (*ChannelPointer, error) {
 	var sw signedWrapper
 	if err := json.Unmarshal(wrapper, &sw); err != nil {
 		return nil, fmt.Errorf("pointer wrapper: %v", err)
@@ -632,6 +663,10 @@ func verifyPointer(pub ed25519.PublicKey, wrapper []byte, wantAcct, wantApp, wan
 	if err := json.Unmarshal(payload, &p); err != nil {
 		return nil, fmt.Errorf("pointer payload: %v", err)
 	}
+	if p.Account == "" && !acceptUnbound {
+		return nil, fmt.Errorf("%w: %s/%s was signed before the account binding and cannot be read as %s's; promote, roll back or resign the channel to bind it",
+			ErrPointerUnbound, p.App, p.Channel, wantAcct)
+	}
 	if err := validatePointer(&p, wantAcct, wantApp, wantChannel); err != nil {
 		return nil, err
 	}
@@ -647,6 +682,7 @@ func verifyPointer(pub ed25519.PublicKey, wrapper []byte, wantAcct, wantApp, wan
 			return nil, fmt.Errorf("channel pointer %s/%s: %w", p.App, p.Channel, err)
 		}
 	}
+	p.identity = signedIdentity(wrapper)
 	return &p, nil
 }
 
@@ -654,8 +690,10 @@ func validatePointer(p *ChannelPointer, wantAcct, wantApp, wantChannel string) e
 	if p.Schema != 1 {
 		return fmt.Errorf("unsupported pointer schema %d", p.Schema)
 	}
-	// Absent means a pointer from before the binding (see verifyPointer);
-	// present means it must be this key's account.
+	// Present means it must be this key's account. Absent is a pointer from
+	// before the binding: verifyPointer refuses it before it gets here, and
+	// signPointer requires an account, so only verifyPredecessor's read
+	// reaches this line without one.
 	if p.Account != "" && p.Account != wantAcct {
 		return fmt.Errorf("pointer %s/%s was signed for account %s, expected %s", p.App, p.Channel, p.Account, wantAcct)
 	}
@@ -950,7 +988,7 @@ func (sg Signer) claimRawPromote(ctx context.Context, s Store, acct, app, channe
 	var old *ChannelPointer
 	switch {
 	case err == nil:
-		old, err = verifyPointer(pub, cur, acct, app, channel)
+		old, err = verifyPredecessor(pub, cur, acct, app, channel)
 		if err != nil {
 			return fmt.Errorf("promote: existing pointer at %s: %w", key, err)
 		}
@@ -992,16 +1030,15 @@ func (sg Signer) claimRawPromote(ctx context.Context, s Store, acct, app, channe
 	if expectVersion != "" && old.Version != expectVersion {
 		return fmt.Errorf("promote --retry renews a promotion: %s now names %s, not %s", channel, old.Version, expectVersion)
 	}
-	// A retry's whole effect is a new PromotedAt, so freshness is checked
+	// Every new head is stamped strictly after the head it replaces (hunt
+	// H3-M5 fix round 1): a box's channel floor admits only a strictly newer
+	// stamp, so two writes in one second must never share one. Checked
 	// HERE, against the pointer whose etag guards the write, not against an
-	// earlier read: a concurrent retry that renewed the same version in
-	// between would otherwise be re-stamped with its own second-truncated
-	// time, and a box that refused that promotion would stay blocked behind
-	// a "successful" retry (final review F7).
-	if expectVersion != "" {
-		if err := waitPastPromotedAt(ctx, channel, old.PromotedAt); err != nil {
-			return err
-		}
+	// earlier read: a concurrent write in between would otherwise be
+	// re-stamped with its own second-truncated time (final review F7). A
+	// first promote has a zero predecessor and never waits.
+	if err := waitPastPromotedAt(ctx, channel, old.PromotedAt); err != nil {
+		return fmt.Errorf("promote: %w", err)
 	}
 	if authorize != nil {
 		// Between the pointer read and the conditional write, so the write
@@ -1064,25 +1101,60 @@ func (sg Signer) claimRawPromote(ctx context.Context, s Store, acct, app, channe
 	return err
 }
 
+// pointerStampGrain is the resolution of an app channel pointer's
+// promoted_at (signPointer). Every signer waits until its stamp is strictly
+// after the head it replaces (waitPastPromotedAt), and at whole seconds that
+// cost a write following another on the same channel up to a second (a
+// promote median of 993 ms against a 600 ms budget, and a 400-seed
+// simulation past CI's timeout). At a millisecond the same rule waits at
+// most a millisecond. The wire is unchanged: promoted_at was always an
+// RFC 3339 time, which every reader parses with its fraction, and every
+// floor (the box's channel watermark, the failure book, refusals) keeps
+// time.Time. Pointers signed before carry whole seconds, and a later stamp
+// in the same second is still strictly after them.
+const pointerStampGrain = time.Millisecond
+
+// systemStampGrain is the resolution of a system pointer's promoted_at
+// (signSystemPointer). System writes are rare and their stamps travel
+// through more box records (install requests, results, the floor), so they
+// stay at whole seconds and their signers may wait into the next one.
+const systemStampGrain = time.Second
+
 // waitPastPromotedAt returns once the stamp signPointer would produce (now,
-// truncated to the second) is strictly after prev, waiting into the next
-// second if it must. The wait is bounded at 2 s: a prev further ahead than
-// that is clock skew, and it refuses rather than write a stamp that is not
-// newer.
+// truncated to pointerStampGrain) is strictly after prev. Every signer of an
+// app pointer calls it with the stamp of the head it replaces, so a
+// channel's stamps strictly increase and a box's floor needs no other
+// ordering.
 func waitPastPromotedAt(ctx context.Context, channel string, prev time.Time) error {
-	if time.Now().UTC().Truncate(time.Second).After(prev) {
+	return waitPastStamp(ctx, channel, prev, pointerStampGrain)
+}
+
+// waitPastSystemStamp is waitPastPromotedAt for a system pointer, whose
+// stamp signSystemPointer truncates to systemStampGrain.
+func waitPastSystemStamp(ctx context.Context, channel string, prev time.Time) error {
+	return waitPastStamp(ctx, channel, prev, systemStampGrain)
+}
+
+// waitPastStamp returns once now, truncated to grain, is strictly after
+// prev, waiting into the next grain if it must; it waits only when prev is
+// not yet in the past at that grain. The wait is bounded at 2 s: a prev
+// further ahead than that is clock skew, and it refuses rather than write a
+// stamp that is not newer, so skew between two publishers fails loudly here
+// instead of every box refusing the later write as a replay.
+func waitPastStamp(ctx context.Context, channel string, prev time.Time, grain time.Duration) error {
+	if time.Now().UTC().Truncate(grain).After(prev) {
 		return nil
 	}
-	t := time.NewTimer(min(time.Until(prev.Add(time.Second)), 2*time.Second))
+	t := time.NewTimer(min(time.Until(prev.Truncate(grain).Add(grain)), 2*time.Second))
 	select {
 	case <-ctx.Done():
 		t.Stop()
 		return ctx.Err()
 	case <-t.C:
 	}
-	if !time.Now().UTC().Truncate(time.Second).After(prev) {
-		return fmt.Errorf("promote --retry: %s was promoted at %s, ahead of this clock; nothing was written",
-			channel, prev.Format(time.RFC3339))
+	if !time.Now().UTC().Truncate(grain).After(prev) {
+		return fmt.Errorf("%s was last written at %s, ahead of this clock; nothing was written",
+			channel, prev.Format(time.RFC3339Nano))
 	}
 	return nil
 }
@@ -1219,7 +1291,7 @@ func (sg Signer) claimRawPromoteOnLadder(ctx context.Context, s Store, acct, app
 	// A repeat is a no-op, checked before anything else: re-running a command
 	// must not fail, whichever rung the build has since climbed to.
 	if cur, _, err := s.Get(ctx, ChannelKey(acct, app, channel)); err == nil {
-		if p, verr := verifyPointer(pub, cur, acct, app, channel); verr == nil && p.Version == version {
+		if p, verr := verifyPredecessor(pub, cur, acct, app, channel); verr == nil && p.Version == version {
 			if opt.Authorize != nil {
 				pipe, perr := GetPipeline(ctx, s, pub, acct, app)
 				if perr != nil {
@@ -1229,12 +1301,19 @@ func (sg Signer) claimRawPromoteOnLadder(ctx context.Context, s Store, acct, app
 					return res, &AuthorizationError{Err: aerr}
 				}
 			}
-			if opt.Retry {
+			// A repeat onto a pointer from before the account binding is not
+			// a no-op: nothing that acts on the pointer reads it any more
+			// (hunt H3-M8), the ladder included, so this re-signs it bound,
+			// as a retry renews it. It is the repair such a channel gets.
+			if opt.Retry || p.Account == "" {
 				res.From = res.To
-				rec := Promotion{From: res.To, To: res.To, Actor: opt.Actor, Retry: true}
+				var rec []Promotion
+				if opt.Retry {
+					rec = append(rec, Promotion{From: res.To, To: res.To, Actor: opt.Actor, Retry: true})
+				}
 				// The version guard and the fresh-stamp wait both live in
 				// sg.promote, on the pointer its write is conditional on.
-				if err := sg.promote(ctx, s, acct, app, channel, version, opt.Authorize, version, rec); err != nil {
+				if err := sg.promote(ctx, s, acct, app, channel, version, opt.Authorize, version, rec...); err != nil {
 					return res, err
 				}
 				return res, nil
@@ -1259,7 +1338,7 @@ func (sg Signer) claimRawPromoteOnLadder(ctx context.Context, s Store, acct, app
 	if opt.Retry {
 		cur := "nothing"
 		if c, _, err := s.Get(ctx, ChannelKey(acct, app, channel)); err == nil {
-			if p, verr := verifyPointer(pub, c, acct, app, channel); verr == nil {
+			if p, verr := verifyPredecessor(pub, c, acct, app, channel); verr == nil {
 				cur = p.Version
 			}
 		}
@@ -1420,12 +1499,15 @@ func (sg Signer) claimRawRollbackAuthorized(ctx context.Context, s Store, acct, 
 	if err != nil {
 		return fmt.Errorf("rollback: %w", err)
 	}
-	old, err := verifyPointer(pub, cur, acct, app, channel)
+	old, err := verifyPredecessor(pub, cur, acct, app, channel)
 	if err != nil {
 		return fmt.Errorf("rollback: existing pointer at %s: %w", key, err)
 	}
 	if len(old.History) == 0 {
 		return fmt.Errorf("rollback: %s/%s has no previous version recorded", app, channel)
+	}
+	if err := waitPastPromotedAt(ctx, channel, old.PromotedAt); err != nil {
+		return fmt.Errorf("rollback: %w", err)
 	}
 	if authorize != nil {
 		pipe, perr := GetPipeline(ctx, s, pub, acct, app)
@@ -1501,7 +1583,7 @@ func claimRawFastTrack(ctx context.Context, s Store, priv ed25519.PrivateKey, ac
 	if err != nil {
 		return "", fmt.Errorf("fast-track: %w", err)
 	}
-	old, err := verifyPointer(sg.verifyPub(), cur, acct, app, channel)
+	old, err := verifyPredecessor(sg.verifyPub(), cur, acct, app, channel)
 	if err != nil {
 		return "", fmt.Errorf("fast-track: existing pointer at %s: %w", key, err)
 	}
@@ -1513,6 +1595,9 @@ func claimRawFastTrack(ctx context.Context, s Store, priv ed25519.PrivateKey, ac
 
 	if old.FastTrack {
 		return old.Version, nil
+	}
+	if err := waitPastPromotedAt(ctx, channel, old.PromotedAt); err != nil {
+		return "", fmt.Errorf("fast-track: %w", err)
 	}
 	marker, merr := ReadDigestMarker(ctx, s, sg.verifyPub(), acct)
 	if merr != nil {

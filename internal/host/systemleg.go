@@ -77,8 +77,10 @@ type systemLeg struct {
 // systemPending is the one promote this box is working on: what observe
 // decided, and when tick may act on it.
 type systemPending struct {
-	version    string
-	source     string
+	version string
+	source  string
+	// promotedAt is the promote's stamp (release.SystemPointer.Moved), which
+	// the request carries and root's result is keyed by.
 	promotedAt time.Time
 	noop       bool
 	artifact   release.SystemArtifact
@@ -148,26 +150,35 @@ func (l *systemLeg) observe(ctx context.Context) {
 		}
 		return
 	}
-	seen, _ := readSystemSeen(l.optDir)
-	if wm, ok := seen[l.channel]; ok && p.PromotedAt.Before(wm) {
+	floor, _ := readSystemFloor(l.optDir)
+	if !systemSeenAdmits(floor, l.channel, p) {
 		return // root would refuse it as a replay
 	}
 	// The holds are taken from every pointer past the replay check, before
 	// any return below: a release arrives as a holds-only rewrite, which
-	// keeps PromotedAt, so it is "nothing new to do" to everything else
-	// here. A replayed older pointer above never changes them.
+	// carries the same promote (release.SystemPointer.Moved), so it is
+	// "nothing new to do" to everything else here. A replayed older pointer
+	// above never changes them.
 	l.hold = nil
 	if h, ok := p.HoldFor(l.holdFleet, l.holdLabel); ok && l.holdLabel != "" {
 		l.hold = &h
 	}
-	if res, _ := readSystemResult(l.optDir); res.matches(l.channel, p.Current.Version, p.PromotedAt) && res.terminal() {
+	// Everything below asks "is this the promote I know" by the promote's
+	// own stamp, never the write's: a holds-only rewrite is a later head of
+	// the same promote, and must neither repeat a failure nor redraw a
+	// deadline (RC-merge P1).
+	moved := p.Moved()
+	if res, _ := readSystemResult(l.optDir); res.matches(l.channel, p.Current.Version, moved) && res.terminal() {
 		l.forget(p.Current.Version)
 		return // refuse to repeat a failure
 	}
 	noop := p.Current.Version == l.build
 	if noop {
-		if wm, ok := seen[l.channel]; ok && !p.PromotedAt.After(wm) {
-			return // nothing to do, and root has seen this promote
+		if wm, ok := floor[l.channel]; ok && !moved.After(wm.PromotedAt) {
+			// Nothing to do, and root has seen this promote: the floor is
+			// at it or at a later write, and every write since a promote
+			// until the next is a holds-only rewrite of it.
+			return
 		}
 	}
 	art, ok := p.Current.Artifacts[l.platform]
@@ -178,14 +189,14 @@ func (l *systemLeg) observe(ctx context.Context) {
 		}
 		return
 	}
-	if l.pending != nil && l.pending.version == p.Current.Version && l.pending.promotedAt.Equal(p.PromotedAt) {
+	if l.pending != nil && l.pending.version == p.Current.Version && l.pending.promotedAt.Equal(moved) {
 		return // already pending; keep its deadline
 	}
 	// A different pointer is new work, not a continuation of the old one:
 	// its retry ladder starts at the base (same rule as noteRestartFailed's
 	// "a DIFFERENT version starts the hold fresh").
 	l.backoff, l.backoffUntil = 0, time.Time{}
-	l.pending = &systemPending{version: p.Current.Version, source: p.Current.Source, promotedAt: p.PromotedAt, noop: noop, artifact: art,
+	l.pending = &systemPending{version: p.Current.Version, source: p.Current.Source, promotedAt: moved, noop: noop, artifact: art,
 		deadline: now.Add(l.jitter(p.SpreadDuration()))}
 	if noop {
 		// Nothing to install and nothing to spread: root only needs to

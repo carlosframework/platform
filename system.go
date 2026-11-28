@@ -419,18 +419,9 @@ func runSystemUpdate(args []string) {
 	ctx := context.Background()
 
 	// What this reaches, before it is done.
-	st, body, err := sess.getJSON(ctx, "/api/cli/system/status")
+	cur, err := systemUpdateStatus(ctx, sess)
 	if err != nil {
 		log.Fatalf("carlos system update: %v", err)
-	}
-	if st != http.StatusOK {
-		log.Fatalf("carlos system update: %s", apiErrorFromBody(st, body))
-	}
-	var cur systemStatusResponse
-	if err := json.Unmarshal(body, &cur); err != nil {
-		// Read on, and the preview below would say "0 box(es) will roll"
-		// about a promote that may reach every box.
-		log.Fatalf("carlos system update: could not read the console's system status, so there is no telling which boxes this would reach; nothing was promoted (%v)", err)
 	}
 	held := map[string]bool{}
 	for _, h := range holds {
@@ -450,11 +441,16 @@ func runSystemUpdate(args []string) {
 			reach = append(reach, line)
 		}
 	}
-	what := "the latest public release"
-	if *version != "" {
-		what = *version
+	// Without --version the tag comes from the feed's latest.txt, resolved
+	// HERE so the prompt names it: an unsigned pointer the operator never
+	// sees is one they cannot judge (hunt H6-M3). The request carries the
+	// confirmed tag, and the console refuses it if it is below the channel's
+	// current release.
+	target, err := systemUpdateTarget(*version, func() (string, error) { return fetchLatest(10 * time.Second) })
+	if err != nil {
+		log.Fatalf("carlos system update: %v", err)
 	}
-	fmt.Fprintf(stdout, "promote %s to %s/%s — %d box(es) will roll over %s:\n", what, systemComponentRouter, *channel, len(reach), *spread)
+	fmt.Fprintf(stdout, "promote %s to %s/%s — %d box(es) will roll over %s:\n", target.what, systemComponentRouter, *channel, len(reach), *spread)
 	for _, r := range reach {
 		fmt.Fprintf(stdout, "  %s\n", r)
 	}
@@ -464,7 +460,7 @@ func runSystemUpdate(args []string) {
 	if cur.Partial {
 		fmt.Fprintf(stdout, "  %s\n", colorFor(stdout).warn("some fleets could not be read; more boxes than these may roll"))
 	}
-	if msg := systemLadderWarning(cur.Pointers, *channel, *version); msg != "" {
+	if msg := systemLadderWarning(cur.Pointers, *channel, target.tag); msg != "" {
 		fmt.Fprintf(stdout, "%s\n", colorFor(stdout).warn(msg))
 	}
 	if !*yes {
@@ -486,8 +482,15 @@ func runSystemUpdate(args []string) {
 	if *allowBelowFleetForwardFloor {
 		in["allow_below_fleet_forward_floor"] = true
 	}
-	if *version != "" {
-		in["version"] = *version
+	// The tag the operator just confirmed is the tag promoted: a resolved
+	// one rides with "latest": true, so the console promotes exactly it
+	// (never a second resolution of the feed) and still holds it to the
+	// resolved-latest floor (hunt H6-M3, fix round 1). A console older
+	// than the field refuses the request as a body it does not understand;
+	// --version works there.
+	in["version"] = target.tag
+	if !target.typed {
+		in["latest"] = true
 	}
 	// --for and --reason without --hold are sent as given: the console
 	// refuses them, so this verb adds no exit of its own.
@@ -507,7 +510,7 @@ func runSystemUpdate(args []string) {
 		}
 		in["upload"] = handle
 	}
-	st, body, err = sess.postJSON(ctx, "/api/cli/system/update", in)
+	st, body, err := sess.postJSON(ctx, "/api/cli/system/update", in)
 	if err != nil {
 		log.Fatalf("carlos system update: %v", err)
 	}
@@ -535,16 +538,60 @@ func runSystemUpdate(args []string) {
 		colorFor(stdout).ok("promoted"), *channel, *channel)
 }
 
+// systemUpdateStatus is the console's system status, read before `carlos
+// system update` promotes anything, so the preview can name the boxes it
+// reaches. A body that does not parse is an error: read on, and the preview
+// would say "0 box(es) will roll" about a promote that may reach every box.
+func systemUpdateStatus(ctx context.Context, sess *apiSession) (systemStatusResponse, error) {
+	var cur systemStatusResponse
+	st, body, err := sess.getJSON(ctx, "/api/cli/system/status")
+	if err != nil {
+		return cur, err
+	}
+	if st != http.StatusOK {
+		return cur, apiErrorFromBody(st, body)
+	}
+	if err := json.Unmarshal(body, &cur); err != nil {
+		return cur, fmt.Errorf("could not read the console's system status, so there is no telling which boxes this would reach; nothing was promoted (%v)", err)
+	}
+	return cur, nil
+}
+
+// systemUpdateTarget is what `carlos system update` is about to promote:
+// the tag, how the prompt names it, and whether the operator typed it. A
+// typed --version is itself. An empty one is resolved through resolve (the
+// feed's latest.txt) so the prompt can say "v0.30.1 (the latest public
+// release)" instead of a phrase the operator cannot check; the request
+// names that tag with "latest": true, so what is promoted is what was
+// confirmed. A feed that cannot be reached is an error, not a fallback to a
+// blind promote: the operator can name the release with --version.
+type systemTarget struct {
+	tag   string
+	what  string
+	typed bool
+}
+
+func systemUpdateTarget(version string, resolve func() (string, error)) (systemTarget, error) {
+	if version != "" {
+		return systemTarget{tag: version, what: version, typed: true}, nil
+	}
+	tag, err := resolve()
+	if err != nil {
+		return systemTarget{}, fmt.Errorf("could not resolve the latest public release: %v. Name one with --version", err)
+	}
+	return systemTarget{tag: tag, what: tag + " (the latest public release)"}, nil
+}
+
 // systemLadderWarning is the canary → stable ladder, said out loud and not
 // enforced. A promote straight to stable is a legitimate thing to do — a
 // hotfix at three in the morning, a build that has already proved itself
 // somewhere else — so this is a line to read, never a refusal: the operator
 // is the one who knows whether the rung was skipped on purpose.
 //
-// It stays quiet unless it is certain. Without --version the console is
-// promoting "the latest public release", a tag only the server resolves, so
-// there is nothing here to compare against the canary pointer and a warning
-// would be a guess. Only stable has a rung below it worth naming.
+// It stays quiet unless it is certain. Without --version the tag is the one
+// systemUpdateTarget resolved from the feed, so it is compared like a typed
+// one; an empty version (no tag to name) says nothing, since a warning would
+// be a guess. Only stable has a rung below it worth naming.
 func systemLadderWarning(pointers map[string]*systemPointerRow, channel, version string) string {
 	if channel != "stable" || version == "" {
 		return ""

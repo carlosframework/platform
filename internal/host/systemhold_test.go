@@ -247,8 +247,14 @@ func TestSystemLegIgnoresHoldsFromAReplayedPointer(t *testing.T) {
 	ctx := context.Background()
 	h.promoteAt(t, time.Date(2026, 9, 6, 9, 0, 0, 0, time.UTC), 0)
 	h.holdBox(t, "box-1", time.Hour)
+	// The hold write is a head of its own, stamped on the signer's clock;
+	// the watermark is past it.
+	p, _, err := release.GetSystemPointer(ctx, h.store, h.leg.pub, release.SystemComponentRouter, "stable")
+	if err != nil {
+		t.Fatal(err)
+	}
 	os.MkdirAll(systemRootDir(h.opt), 0o755)
-	writeJSONDurable(filepath.Join(systemRootDir(h.opt), "seen.json"), systemSeen{"stable": time.Date(2026, 9, 6, 9, 30, 0, 0, time.UTC)}, 0o644)
+	writeJSONDurable(filepath.Join(systemRootDir(h.opt), "seen.json"), systemSeen{"stable": p.PromotedAt.Add(30 * time.Minute)}, 0o644)
 	h.leg.observe(ctx)
 	if h.leg.hold != nil {
 		t.Fatalf("took a hold from a pointer root would refuse as a replay: %+v", h.leg.hold)

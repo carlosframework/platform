@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -166,7 +167,9 @@ func TestChannelsDigestsAPIMode(t *testing.T) {
 	loginTo(t, ts.URL, "vicky@keymail.dev")
 
 	buf := captureStdout(t)
-	runChannelsDigests(nil)
+	if err := runChannelsDigests(nil); err != nil {
+		t.Fatalf("a report with no account errors ended with %v", err)
+	}
 	out := buf.String()
 	for _, want := range []string{
 		fmt.Sprintf(textStatusOn, "bab", "2026-10-07T00:00:00Z"),
@@ -264,8 +267,10 @@ func TestChannelsDigestsAPIModeFailedAccount(t *testing.T) {
 	loginTo(t, ts.URL, "vicky@keymail.dev")
 
 	buf := captureStdout(t)
-	runChannelsDigests(nil)
+	err := runChannelsDigests(nil)
 	out := buf.String()
+	// Fable R3 P3-1: the report still prints, and a scripted gate fails.
+	wantExit1(t, err)
 	if want := fmt.Sprintf(textStatusError, "bah", "marker did not verify"); !strings.Contains(out, want) {
 		t.Fatalf("output lacks %q:\n%s", want, out)
 	}
@@ -289,13 +294,36 @@ func TestCheckNamedAccounts(t *testing.T) {
 	if err == nil || err.Error() != fmt.Sprintf(textUnknownAccount, "zzz") {
 		t.Fatalf("unknown account: %v", err)
 	}
+	// An account the report lists only because the bucket holds it was
+	// never reached by a marker request (fix round 2).
+	rep.Accounts = append(rep.Accounts, apiDigestAccount{Account: "zqx", BucketOnly: true})
+	err = checkNamedAccounts(rep, []string{"zqx"})
+	if err == nil || err.Error() != fmt.Sprintf(textUnknownAccount, "zqx") {
+		t.Fatalf("bucket-only account: %v", err)
+	}
 }
 
 func runDigests(t *testing.T, args ...string) string {
 	t.Helper()
+	out, _ := runDigestsErr(t, args...)
+	return out
+}
+
+func runDigestsErr(t *testing.T, args ...string) (string, error) {
+	t.Helper()
 	buf := captureStdout(t)
-	runChannelsDigests(args)
-	return buf.String()
+	err := runChannelsDigests(args)
+	return buf.String(), err
+}
+
+// wantExit1 is the end of a report with an account it could not read:
+// exit 1 and no further message, the report itself said why.
+func wantExit1(t *testing.T, err error) {
+	t.Helper()
+	var ee *exitError
+	if !errors.As(err, &ee) || ee.code != 1 || ee.err != nil {
+		t.Fatalf("an account row carries an error, but the command ended with %v; want exit 1 and no message", err)
+	}
 }
 
 // Direct-store `channels digests`: bare lists, off removes the marker, on
@@ -352,7 +380,8 @@ func TestChannelsDigestsDirectStore(t *testing.T) {
 	if merr == nil {
 		t.Fatal("control: the junk marker verified")
 	}
-	out = runDigests(t, "--account-id", "bai")
+	out, err = runDigestsErr(t, "--account-id", "bai")
+	wantExit1(t, err)
 	if want := fmt.Sprintf(textStatusError, "bai", merr); !strings.Contains(out, want) {
 		t.Fatalf("unverifiable marker (want %q):\n%s", want, out)
 	}
@@ -398,11 +427,45 @@ func TestChannelsDigestsDirectStoreUnreadableChannel(t *testing.T) {
 	if cause == "" {
 		t.Fatal("control: the junk pointer read as a channel state")
 	}
-	out := runDigests(t, "--account-id", "bab")
+	out, err := runDigestsErr(t, "--account-id", "bab")
+	wantExit1(t, err)
 	if want := fmt.Sprintf(textStatusError, "bab", cause); !strings.Contains(out, want) {
 		t.Fatalf("output lacks %q:\n%s", want, out)
 	}
 	if strings.Contains(out, textStatusNoneLeft) {
 		t.Fatalf("an incomplete report printed the none-left line:\n%s", out)
 	}
+}
+
+// The account binding's rollout listing, direct-store, with the marker OFF
+// (fix round 1): a digestless head whose promotion record is gone is listed
+// for `carlos releases authorize`, and once it has a record again the
+// listing says nothing needs a repair.
+func TestChannelsDigestsListsRepairsWithTheMarkerOff(t *testing.T) {
+	s, pub := directDigestStore(t) // bab: km/stable at v1, no digest
+	ctx := context.Background()
+	if err := release.RemoveDigestMarker(ctx, s, "bab"); err != nil {
+		t.Fatal(err)
+	}
+	rec, _, err := s.Get(ctx, release.PromotionRecordKey("bab", "km", "v1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(ctx, release.PromotionRecordKey("bab", "km", "v1")); err != nil {
+		t.Fatal(err)
+	}
+	out := runDigests(t, "--account-id", "bab")
+	if !strings.Contains(out, fmt.Sprintf(textStatusOff, "bab")) || !strings.Contains(out, "REPAIR") || !strings.Contains(out, textRepairNoRecord) {
+		t.Fatalf("record-less head not listed for repair with the marker off:\n%s", out)
+	}
+	if strings.Contains(out, textRepairNone) {
+		t.Fatalf("said nothing needs a repair:\n%s", out)
+	}
+	if _, err := s.Put(ctx, release.PromotionRecordKey("bab", "km", "v1"), rec, ""); err != nil {
+		t.Fatal(err)
+	}
+	if out := runDigests(t, "--account-id", "bab"); !strings.Contains(out, textRepairNone) || strings.Contains(out, textRepairNoRecord) {
+		t.Fatalf("with the record back:\n%s", out)
+	}
+	_ = pub
 }

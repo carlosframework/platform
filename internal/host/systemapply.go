@@ -548,35 +548,49 @@ func (a *systemApplier) runLocked(ctx context.Context, recover bool, operation f
 	if err := a.armFloor(ctx); err != nil {
 		return a.record(req, err)
 	}
-	if req.Version != p.Current.Version || !req.PromotedAt.Equal(p.PromotedAt) {
+	// The request names the promote (release.SystemPointer.Moved), not the
+	// write: a holds-only rewrite since the agent asked is a later head of
+	// the same promote, and the request still matches it. The replay floor
+	// below judges the write.
+	if req.Version != p.Current.Version || !req.PromotedAt.Equal(p.Moved()) {
 		return a.record(req, fmt.Errorf("%w: request names %s@%s, pointer is %s@%s", errSystemRefused,
-			req.Version, req.PromotedAt.Format(time.RFC3339), p.Current.Version, p.PromotedAt.Format(time.RFC3339)))
+			req.Version, req.PromotedAt.Format(time.RFC3339), p.Current.Version, p.Moved().Format(time.RFC3339)))
 	}
 	// The hold, on the pointer just verified for this request, before the
 	// watermark, the guard, the staging and the install (#1442).
 	if err := a.holdDefers(p); err != nil {
 		return a.record(req, err)
 	}
-	seen, err := readSystemSeen(a.optDir)
+	floor, err := readSystemFloor(a.optDir)
 	if err != nil {
-		return a.record(req, fmt.Errorf("%w: seen.json unreadable: %v", errSystemRefused, err))
+		return a.record(req, fmt.Errorf("%w: replay floor unreadable: %v", errSystemRefused, err))
 	}
-	if wm, ok := seen[a.channel]; ok && p.PromotedAt.Before(wm) {
-		return a.record(req, fmt.Errorf("%w: replay — pointer promoted %s is older than the %s watermark %s", errSystemRefused,
-			p.PromotedAt.Format(time.RFC3339), a.channel, wm.Format(time.RFC3339)))
+	// The replay floor (hunt H6-M11): a pointer no newer than the one this
+	// box already followed, unless it is that very pointer read again.
+	// systemSeenAdmits says which.
+	if !systemSeenAdmits(floor, a.channel, p) {
+		return a.record(req, fmt.Errorf("%w: replay — pointer %s promoted %s is not after the %s watermark %s, and is not the pointer admitted there", errSystemRefused,
+			p.Current.Version, p.PromotedAt.Format(time.RFC3339), a.channel, floor[a.channel].PromotedAt.Format(time.RFC3339)))
 	}
-	seen[a.channel] = p.PromotedAt
-	if err := writeJSONDurable(a.file("seen.json"), seen, 0o644); err != nil {
+	if err := systemFloorAdvance(a.optDir, floor, a.channel, p); err != nil {
 		return err
 	}
-	if req.NoOp {
-		a.migrateSandboxDirectories()
-		return a.writeResult(req, systemOutcomeNoted, "")
-	}
+	// Whether there is anything to install is the installed binary's to
+	// say, never the request's (hunt H6-M12): the request lives under /data,
+	// where every flat workload can rewrite it, and a forged noop that root
+	// took at its word left a noted result the agent read as "done". A
+	// request that says no-op for a build this box is not on is answered
+	// deferred rather than installed: a no-op fetched nothing into the
+	// cache, and deferred is the one outcome the agent answers by writing
+	// its request again, with what it sees.
 	installed := a.onDiskBuild(ctx)
 	if p.Current.Version == installed {
 		a.migrateSandboxDirectories()
 		return a.writeResult(req, systemOutcomeNoted, "")
+	}
+	if req.NoOp {
+		return a.record(req, fmt.Errorf("%w: request says there is nothing to install, but the installed build is not %s; waiting for the agent's install request",
+			errSystemDeferred, p.Current.Version))
 	}
 	// The rootfs floor is the console's (console/rootfsfloor.go): it judges
 	// every promotion before it reserves or publishes, so the agent's path

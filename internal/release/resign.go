@@ -44,7 +44,7 @@ func (sg Signer) PlanResign(ctx context.Context, s Store, acct, app, channel str
 	if err != nil {
 		return nil, fmt.Errorf("resign: %w", err)
 	}
-	old, err := verifyPointer(sg.verifyPub(), cur, acct, app, channel)
+	old, err := verifyPredecessor(sg.verifyPub(), cur, acct, app, channel)
 	if err != nil {
 		return nil, fmt.Errorf("resign: existing pointer at %s: %w", key, err)
 	}
@@ -100,7 +100,7 @@ func (sg Signer) claimRawResign(ctx context.Context, s Store, plan *ResignPlan, 
 	if etag != plan.etag {
 		return fmt.Errorf("%w: %s", ErrResignChanged, fmt.Sprintf(TextResignChanged, plan.Channel))
 	}
-	old, err := verifyPointer(sg.verifyPub(), cur, plan.Account, plan.App, plan.Channel)
+	old, err := verifyPredecessor(sg.verifyPub(), cur, plan.Account, plan.App, plan.Channel)
 	if err != nil {
 		return fmt.Errorf("resign: existing pointer at %s: %w", key, err)
 	}
@@ -114,9 +114,10 @@ func (sg Signer) claimRawResign(ctx context.Context, s Store, plan *ResignPlan, 
 		}
 	}
 	next := *old
-	// A pointer from before the account binding carries no account, which the
-	// verifier accepts and the signer refuses. A resigned pointer is a new
-	// signed statement, so it is bound to the account it was verified under.
+	// A pointer from before the account binding carries no account, which
+	// verifyPredecessor accepts and the signer refuses. A resigned pointer is
+	// a new signed statement, so it is bound to the account it was verified
+	// under.
 	next.Account = plan.Account
 	next.Digest, next.HistoryDigests = plan.Digest, plan.HistoryDigests
 	if len(next.HistoryDigests) == 0 {
@@ -124,6 +125,9 @@ func (sg Signer) claimRawResign(ctx context.Context, s Store, plan *ResignPlan, 
 	}
 	if old.FastTrack && sg.scope != nil {
 		return fmt.Errorf("resign: %s carries a fast-track waiver, which only the root key may sign", plan.Channel)
+	}
+	if err := waitPastPromotedAt(ctx, plan.Channel, old.PromotedAt); err != nil {
+		return fmt.Errorf("resign: %w", err)
 	}
 	wrapper, err := signPointer(sg, &next)
 	if err != nil {

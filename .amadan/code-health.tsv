@@ -485,7 +485,7 @@ fatal	.	runSystemSeedsFloorPublish	log.Fatalf	2
 fatal	.	runSystemSeedsFloorPublish	os.Exit	1
 fatal	.	runSystemStatus	log.Fatalf	3
 fatal	.	runSystemUpdate	log.Fatal	4	# raised: fdc912b (batch 2, #1123) landed before the ratchet; carlos system update now refuses unreadable answers
-fatal	.	runSystemUpdate	log.Fatalf	7	# raised: fdc912b (batch 2, #1123) landed before the ratchet; carlos system update now refuses unreadable answers
+fatal	.	runSystemUpdate	log.Fatalf	6	# raised: fdc912b (batch 2, #1123) landed before the ratchet; carlos system update now refuses unreadable answers
 fatal	.	runUpdate	log.Fatal	3
 fatal	.	runUpdate	log.Fatalf	5
 fatal	.	runVersionTarget	log.Fatal	7
@@ -2212,7 +2212,7 @@ func-lines	internal/registry	(*Registry).haJournal	-	402	# raised: ha-departure-
 func-lines	internal/release	PassFilter	-	399
 func-lines	internal/release	adoptHost	-	494
 func-lines	internal/team	TestFixture	-	421
-file-lines	.	apimode.go	-	4150
+file-lines	.	apimode.go	-	4147
 file-lines	.	apimode_test.go	-	3530	# raised: fdc912b (batch 2, #1123) landed before the ratchet; tests for the system update refusals
 file-lines	internal/activator	activator.go	-	3785	# raised: the Service.ConfigBeforeWake field and doWakeOnce's one call to it (the body lives in configbeforewake.go); before it, #1290 step 2c
 file-lines	internal/activator	activator_test.go	-	5471

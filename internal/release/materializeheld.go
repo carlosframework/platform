@@ -56,6 +56,10 @@ var ErrHeldNotAuthorized = errors.New("release: the held release is not authoriz
 // must bind: the record's, else a naming pointer entry's, preferring one that
 // signs a digest ("" only when every admitted naming entry comes from a
 // pointer whose channel carries no digests at all, today's pointer trust).
+// An empty want authorizes the build but binds nothing, and stageHeld no
+// longer stages on it alone (hunt H3-M1, H6-M2): it asks the promotion
+// record again through recordBinding, and without one only this box's own
+// verified staged copy is recovered.
 //
 // Every pointer that verifies goes through the box's ratchet, whether or not
 // it names the version: §4.6 remembers a channel from the moment the box has
@@ -112,12 +116,14 @@ func HeldAuthorized(ctx context.Context, s Store, pub ed25519.PublicKey, r *Dige
 		}
 		// The box's ratchet and CARLOS_REQUIRE_POINTER_DIGEST apply here as
 		// they do to adoption (§4.6): a pointer the ratchet refuses is not
-		// evidence. A nil ratchet would admit everything, so it is refused.
+		// evidence, and neither is one older than the channel's watermark
+		// (ErrPointerReplayed). A nil ratchet would admit everything, so it
+		// is refused.
 		if r == nil {
 			return "", fmt.Errorf("%w: no pointer digest ratchet", ErrHeldNotAuthorized)
 		}
 		if rerr != nil {
-			if errors.Is(rerr, ErrPointerWithoutDigests) && !errors.Is(rerr, errRatchetMarkUnreadable) {
+			if (errors.Is(rerr, ErrPointerWithoutDigests) || errors.Is(rerr, ErrPointerReplayed)) && !errors.Is(rerr, errRatchetMarkUnreadable) {
 				continue // the ratchet's verdict: this pointer is refused
 			}
 			return "", fmt.Errorf("release: held stage of %s/%s at %s: channel %s: %w", acct, app, version, name, rerr)
@@ -142,9 +148,9 @@ var (
 )
 
 // materializeHeldStage is MaterializeHeld's staging step, ensureStagedDigest
-// bound to the digest HeldAuthorized returned (want "" is ensureStaged
-// exactly), as a variable so a test can make it fail the way a read-only
-// mount does.
+// bound to the digest stageHeld settled on, which is never "" (stageHeld
+// refuses or recovers an unbound build before calling it), as a variable so
+// a test can make it fail the way a read-only mount does.
 var materializeHeldStage = func(ctx context.Context, s Store, optDir, acct, app, ver, host, want string) (*Manifest, error) {
 	return ensureStagedDigest(ctx, s, optDir, acct, app, ver, host, want, stageCheck{})
 }
@@ -393,6 +399,22 @@ func StageHeldVerifiedWithPins(ctx context.Context, s Store, pub ed25519.PublicK
 // to the digest it returned, whose manifest is checked before any artifact
 // byte is written (ensureStagedDigest). Authorization lives here, below
 // every entry point, so no held path stages a build it has not authorized.
+//
+// Authorized is not bound. HeldAuthorized answers "" for a build only a
+// digestless pointer names (no promotion record: promoted before records
+// existed, or the record deleted), and that answer used to reach the
+// unbound stage, which took whatever manifest and artifact the bucket held
+// under the version: a writer with s3:PutObject could swap both behind the
+// untouched signed pointer and a fresh box materialized the swap (hunt
+// H3-M1, H6-M2, the third path after adoptHost and StageSignedHead). So an
+// empty want goes where the adopt paths go (stageAuthorized,
+// stagePointerHead): the promotion record binds (recordBinding), and
+// without one only this box's own verified staged copy is recovered
+// (retainedOrRefused); a fresh box is refused and downloads nothing. A
+// recorded build, a digest-signing pointer, and a box that staged the build
+// while it was recorded are unchanged. The refusal is the record paths',
+// not ErrHeldNotAuthorized: a pointer does name the build, and `carlos
+// releases authorize` writes the record that lets the next pass stage it.
 func stageHeld(ctx context.Context, s Store, pub ed25519.PublicKey, r *DigestRatchet, optDir string, rt registry.Route, version string, pins ...PinSource) (*Manifest, error) {
 	if err := heldShape(rt, version); err != nil {
 		return nil, err
@@ -400,6 +422,24 @@ func stageHeld(ctx context.Context, s Store, pub ed25519.PublicKey, r *DigestRat
 	want, err := HeldAuthorized(ctx, s, pub, r, RouteAccount(rt), rt.App, version)
 	if err != nil {
 		return nil, err
+	}
+	if want == "" {
+		var refused error
+		if want, refused = recordBinding(ctx, s, pub, RouteAccount(rt), rt.App, version); refused != nil {
+			m, err := retainedOrRefused(optDir, RouteAccount(rt), rt.App, version, rt.Host, want, refused)
+			if err != nil {
+				return nil, err
+			}
+			// The held stage serves binary rows only: its stage check names
+			// no runtime, so stageFrom refuses a rootfs release before any
+			// download. A recovered copy never passed stageFrom, so the same
+			// rule is applied to it here (Astra P1-5): a retained rootfs
+			// image is not a binary row's build.
+			if err := runtimeMatches(m, ""); err != nil {
+				return nil, fmt.Errorf("%s/%s: %w; not recovered from this box's staged copy", rt.App, version, err)
+			}
+			return m, nil
+		}
 	}
 	var m *Manifest
 	if len(pins) == 0 {

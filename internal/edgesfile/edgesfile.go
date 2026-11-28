@@ -27,6 +27,7 @@ package edgesfile
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 // Prefix is the flat prefix every box's file lives under.
@@ -40,6 +41,31 @@ const RoleHome = "home"
 
 // Key is the bucket key for box's file.
 func Key(box string) string { return Prefix + box + ".json" }
+
+// BoxFromKey is Key's inverse: the box whose file lives at key, the <box>
+// of control/edges/<box>.json. ok is false for a key outside the prefix
+// and for every other shape under it (a nested key, one without the .json
+// suffix, an empty box), none of which this deployment's edges loop
+// writes.
+//
+// It is also the check every reader makes of a body: its box field must be
+// the box its key names. The one writer (internal/host's
+// edgesFileWriteClaims) takes both from the same box, so a body that
+// disagrees is not that box's publication, and nothing in it is acted on.
+// This narrows hunt H3-M4 and does not close it: a bucket writer can write
+// any box's key with a matching box field, since the key is not an
+// authenticated identity (see internal/edge's parseEdgesFile).
+func BoxFromKey(key string) (box string, ok bool) {
+	name, ok := strings.CutPrefix(key, Prefix)
+	if !ok || strings.Contains(name, "/") {
+		return "", false
+	}
+	box, ok = strings.CutSuffix(name, ".json")
+	if !ok || box == "" {
+		return "", false
+	}
+	return box, true
+}
 
 // Host is one per-host entry, decoded. Every mark is additive, and each
 // defaults to false on a file written before that mark existed — but they

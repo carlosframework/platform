@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/release"
@@ -20,6 +21,13 @@ const (
 	textPointerWrite     = "could not write the pointer"
 	textMarkerWrite      = "could not write the marker for %s"
 	textActivityResigned = "re-signed %s at %s with manifest digests (cli)"
+)
+
+// The repair listing's inventory refusals (fix round 2). Not yet through
+// copy review.
+const (
+	textBucketList     = "could not list the accounts in the deployment bucket, so there is no report"
+	textBucketListApps = "could not list the apps of %s in the deployment bucket: %v"
 )
 
 // handleAPIChannelResign answers `carlos channels resign` (#253, spec §4.6).
@@ -206,57 +214,134 @@ func (s *Server) handleAPISystemPointerDigests(w http.ResponseWriter, r *http.Re
 		jsonError(w, http.StatusInternalServerError, "could not load accounts")
 		return
 	}
-	type acctRow struct {
-		Account string `json:"account"`
-		On      bool   `json:"on"`
-		Since   string `json:"since,omitempty"`
-		Error   string `json:"error,omitempty"`
-	}
-	type chRow struct {
-		Account   string `json:"account"`
-		App       string `json:"app"`
-		Channel   string `json:"channel"`
-		Version   string `json:"version"`
-		Straggler bool   `json:"straggler"`
-	}
-	acctRows, chRows := []acctRow{}, []chRow{}
+	// The bucket is the inventory, not this console's database (Astra
+	// round 2, finding 2): every account and app directory in it, the
+	// console's own accounts first, then any only the bucket holds. A
+	// listing that fails answers no report at all, since a shorter one
+	// could read as "no channel needs a repair".
+	sqids := make([]string, 0, len(accts))
+	known := map[string]bool{}
 	for _, a := range accts {
-		row := acctRow{Account: a.Sqid}
-		m, err := release.ReadDigestMarker(ctx, s.cfg.Releases, s.cfg.ReleasePub, a.Sqid)
+		sqids = append(sqids, a.Sqid)
+		known[a.Sqid] = true
+	}
+	inBucket, err := release.BucketAccounts(ctx, s.cfg.Releases)
+	if err != nil {
+		log.Printf("console: pointer digests: listing the bucket's accounts: %v", err)
+		jsonError(w, http.StatusBadGateway, textBucketList)
+		return
+	}
+	for _, sqid := range inBucket {
+		if !known[sqid] {
+			sqids = append(sqids, sqid)
+		}
+	}
+	// Accounts are walked digestWalkers at a time, each into its own slot,
+	// so the report keeps the sequential walk's order under the deadline
+	// (Fable R3 P2-1).
+	walks := make([]digestAccountWalk, len(sqids))
+	sem := make(chan struct{}, digestWalkers)
+	var wg sync.WaitGroup
+	for i, sqid := range sqids {
+		sem <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-sem }()
+			walks[i] = s.walkDigestAccount(ctx, sqid, !known[sqid])
+		})
+	}
+	wg.Wait()
+	acctRows, chRows, repRows := []digestAcctRow{}, []digestChRow{}, []digestRepRow{}
+	for _, wk := range walks {
+		acctRows = append(acctRows, wk.row)
+		chRows = append(chRows, wk.channels...)
+		repRows = append(repRows, wk.repairs...)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"accounts": acctRows, "channels": chRows, "repairs": repRows})
+}
+
+// digestWalkers is how many accounts the pointer digests report walks at once.
+const digestWalkers = 4
+
+type digestAcctRow struct {
+	Account string `json:"account"`
+	On      bool   `json:"on"`
+	Since   string `json:"since,omitempty"`
+	Error   string `json:"error,omitempty"`
+	// BucketOnly is an account the bucket holds and this console does
+	// not: listed for its heads; a marker request never names it.
+	BucketOnly bool `json:"bucket_only,omitempty"`
+}
+
+type digestChRow struct {
+	Account   string `json:"account"`
+	App       string `json:"app"`
+	Channel   string `json:"channel"`
+	Version   string `json:"version"`
+	Straggler bool   `json:"straggler"`
+}
+
+// digestRepRow is a channel whose head a fresh or replaced box would refuse
+// (release.ChannelDigestState.NeedsRepair), listed whatever the
+// account's marker says: the account binding's rollout waits on none.
+type digestRepRow struct {
+	Account  string `json:"account"`
+	App      string `json:"app"`
+	Channel  string `json:"channel"`
+	Version  string `json:"version"`
+	Unbound  bool   `json:"unbound,omitempty"`
+	NoRecord bool   `json:"no_record,omitempty"`
+}
+
+// digestAccountWalk is one account's part of the pointer digests report.
+type digestAccountWalk struct {
+	row      digestAcctRow
+	channels []digestChRow
+	repairs  []digestRepRow
+}
+
+// walkDigestAccount reads one account's marker and every app's channels
+// for handleAPISystemPointerDigests. A read that fails is the row's error,
+// never a shorter listing.
+func (s *Server) walkDigestAccount(ctx context.Context, sqid string, bucketOnly bool) digestAccountWalk {
+	wk := digestAccountWalk{row: digestAcctRow{Account: sqid, BucketOnly: bucketOnly}}
+	row := &wk.row
+	m, err := release.ReadDigestMarker(ctx, s.cfg.Releases, s.cfg.ReleasePub, sqid)
+	if err != nil {
+		row.Error = err.Error()
+		return wk
+	}
+	if m != nil {
+		row.On, row.Since = true, m.At.UTC().Format(time.RFC3339)
+	}
+	apps, err := release.BucketApps(ctx, s.cfg.Releases, sqid)
+	if err != nil {
+		row.Error = fmt.Sprintf(textBucketListApps, sqid, err)
+		return wk
+	}
+	for _, app := range apps {
+		states, _, err := release.DigestReport(ctx, s.cfg.Releases, s.cfg.ReleasePub, sqid, app)
 		if err != nil {
 			row.Error = err.Error()
-			acctRows = append(acctRows, row)
-			continue
+			break
 		}
-		if m != nil {
-			row.On, row.Since = true, m.At.UTC().Format(time.RFC3339)
-		}
-		apps, err := s.store.AppsIn(a.ID)
-		if err != nil {
-			row.Error = "could not load apps"
-			acctRows = append(acctRows, row)
-			continue
-		}
-		for _, app := range apps {
-			states, _, err := release.DigestReport(ctx, s.cfg.Releases, s.cfg.ReleasePub, a.Sqid, app)
-			if err != nil {
-				row.Error = err.Error()
-				break
-			}
-			for _, st := range states {
-				switch {
-				case st.Err != "":
-					// Unknown, not "has digests": the account's report is
-					// incomplete, so the CLI never calls the fleet ready.
-					if row.Error == "" {
-						row.Error = st.Err
-					}
-				case !st.HeadDigest:
-					chRows = append(chRows, chRow{Account: a.Sqid, App: app, Channel: st.Channel, Version: st.Version, Straggler: st.Straggler})
+		for _, st := range states {
+			switch {
+			case st.Err != "":
+				// Unknown, not "has digests": the account's report is
+				// incomplete, so the CLI never calls the fleet ready.
+				if row.Error == "" {
+					row.Error = st.Err
 				}
+			case !st.HeadDigest:
+				wk.channels = append(wk.channels, digestChRow{Account: sqid, App: app, Channel: st.Channel, Version: st.Version, Straggler: st.Straggler})
+			}
+			if st.Err == "" && st.RecordErr != "" && row.Error == "" {
+				row.Error = st.RecordErr // unknown whether it needs a repair
+			}
+			if st.Err == "" && st.NeedsRepair() {
+				wk.repairs = append(wk.repairs, digestRepRow{Account: sqid, App: app, Channel: st.Channel, Version: st.Version, Unbound: st.Unbound, NoRecord: st.NoRecord})
 			}
 		}
-		acctRows = append(acctRows, row)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"accounts": acctRows, "channels": chRows})
+	return wk
 }

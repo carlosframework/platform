@@ -14,7 +14,10 @@ package edge
 //     last-good mirror certsync.go's certMirror is; that shape survived heavy
 //     review and is copied rather than reinvented. It NEVER writes: the
 //     writer map gives control/edges/<box>.json to that box's own loop, and
-//     nothing in this package bumps control/serial.
+//     nothing in this package bumps control/serial. A body is believed only
+//     when its box field names the box its KEY names (parseEdgesFile). That
+//     narrows hunt H3-M4 and does not close it: see parseEdgesFile for the
+//     residual.
 //
 //   - the mesh keys ride the SAME refresh (loadMeshKeys, mesh.go), so a
 //     request path never reads the store: who homes a host and what key
@@ -627,12 +630,12 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 	for _, key := range keys {
 		// The prefix is flat and every member is <box>.json. Anything else
 		// under it was not written by this deployment's edges loop.
-		name, ok := strings.CutPrefix(key, edgesPrefix)
-		if !ok || !strings.HasSuffix(name, ".json") || strings.Contains(name, "/") {
+		name, ok := edgesfile.BoxFromKey(key)
+		if !ok {
 			continue
 		}
 		tried++
-		if edgesfile.IsGroupReference(strings.TrimSuffix(name, ".json")) {
+		if edgesfile.IsGroupReference(name) {
 			m.noteGroupPublisher()
 		}
 		body, etag, err := m.s.Get(ctx, key)
@@ -651,6 +654,14 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 			unread++
 		} else if f, perr := parseEdgesFile(key, body); perr != nil {
 			err = perr
+			// A body refused for naming a box its key does not is acted on
+			// for nothing, but a group reference in it still
+			// latches the observation: the latch only ever restricts (the
+			// system leg's group reader floor), so a forged body can make
+			// this box more careful and never less.
+			if box, ok := edgesBodyBox(body); ok && edgesfile.IsGroupReference(box) {
+				m.noteGroupPublisher()
+			}
 		} else {
 			f.etag = etag
 			if edgesfile.IsGroupReference(f.Box) {
@@ -990,6 +1001,25 @@ func (m *homeMap) setServedWake(fn func()) {
 // treatment an unreadable object gets — carry the last good parse forward —
 // because a half-written body is no more usable than a body that never
 // arrived, and the fix for both is the publisher's next pass.
+//
+// The body must name the box its key names (a narrowing of hunt H3-M4,
+// fix round 1). The one writer of these files, internal/host's
+// edgesFileWriteClaims, takes the key and the body's box field from the
+// same ident.Box, so an honest box never disagrees with its key; a body
+// that does is not that box's publication and is refused like a body that
+// will not parse: refreshHosts carries this key's last good parse forward,
+// so it switches no live dial target and clears no pairing (vouch, never
+// revoke), and the key is read again next poll.
+//
+// RESIDUAL, NOT CLOSED. The key is not an authenticated identity: the
+// fixed-host IAM policy (infra/modules/region-host/main.tf) lets every box
+// put any object in the deployment bucket, so a bucket writer can write
+// control/edges/<victim>.json itself, with a box field that matches its
+// key and any EIP, host entries and stamps it likes. Such a body passes
+// this check; its claims still reach the election (dialBeats) and KnownHost
+// still admits its names to the ACME gate (deploymentHost). Closing H3-M4
+// needs routing claims authenticated against authority a bucket writer
+// lacks (per-box signing), a design follow-up, not this check.
 func parseEdgesFile(key string, body []byte) (edgesFileView, error) {
 	var f edgesFileView
 	if err := json.Unmarshal(body, &f); err != nil {
@@ -1003,6 +1033,9 @@ func parseEdgesFile(key string, body []byte) (edgesFileView, error) {
 		// backhaul to every box that upgraded first.
 		return edgesFileView{}, fmt.Errorf("%s: unversioned edges file", key)
 	}
+	if box, ok := edgesfile.BoxFromKey(key); !ok || f.Box != box {
+		return edgesFileView{}, fmt.Errorf("%s: body names box %q, not the box its key names", key, f.Box)
+	}
 	var raw struct {
 		Placement json.RawMessage `json:"placement"`
 	}
@@ -1010,6 +1043,18 @@ func parseEdgesFile(key string, body []byte) (edgesFileView, error) {
 		f.placementNull = bytes.Equal(bytes.TrimSpace(raw.Placement), []byte("null"))
 	}
 	return f, nil
+}
+
+// edgesBodyBox is the box field of an edges file body, and whether the body
+// was a JSON object at all. It reads nothing else.
+func edgesBodyBox(body []byte) (string, bool) {
+	var f struct {
+		Box string `json:"box"`
+	}
+	if json.Unmarshal(body, &f) != nil {
+		return "", false
+	}
+	return f.Box, true
 }
 
 // logPartialPoll reports unreadable or unparseable files on the loop's own

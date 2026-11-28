@@ -315,7 +315,7 @@ func channelsCommand() *clireg.Node {
 			noHint(raw("resign", cust, runChannelsResign)),
 			// digests' on|off counts only as its first argument
 			// (runChannelsDigests): an enum positional of this raw leaf.
-			noHint(raw("digests", clireg.Operator, runChannelsDigests)),
+			noHint(rawErr("digests", clireg.Operator, runChannelsDigests)),
 		},
 		DefaultLeaf: &clireg.Node{Audience: cust, Run: clireg.RawArgs(runChannels)},
 		DefaultOn:   clireg.OnAbsent | clireg.OnFlag | clireg.OnWord,

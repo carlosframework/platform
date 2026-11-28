@@ -495,13 +495,11 @@ var linkedBodyAppDoors = map[string]string{
 	"POST /a/{sqid}/domains/buy/check":    "the app only travels on to step 2's preselection; the search writes nothing",
 	"POST /a/{sqid}/fleets/{fleet}/place": "placeAppTarget refuses a linked app with LD-C11",
 	// Cannot act on a linked app.
-	"POST /a/{sqid}/trash/restore":         "acts only on a trashed row; linked rows are never trashed",
-	"POST /a/{sqid}/trash/delete":          "acts only on a trashed row; linked rows are never trashed",
-	"POST /a/{sqid}/services/new":          "mints a credential scoped to the app; every door the credential reaches is an {app} door the policy guards",
-	"POST /api/cli/services/{account}":     "mints a credential scoped to the app; every door the credential reaches is an {app} door the policy guards",
-	"GET /api/cli/system/pointer-digests":  "app is a field of the answer, not of the request",
-	"POST /api/cli/system/pointer-digests": "app is a field of the answer, not of the request",
-	"POST /api/cli/link/publications":      "the home console's own publish of a home app through its link; no serving-side app",
+	"POST /a/{sqid}/trash/restore":     "acts only on a trashed row; linked rows are never trashed",
+	"POST /a/{sqid}/trash/delete":      "acts only on a trashed row; linked rows are never trashed",
+	"POST /a/{sqid}/services/new":      "mints a credential scoped to the app; every door the credential reaches is an {app} door the policy guards",
+	"POST /api/cli/services/{account}": "mints a credential scoped to the app; every door the credential reaches is an {app} door the policy guards",
+	"POST /api/cli/link/publications":  "the home console's own publish of a home app through its link; no serving-side app",
 }
 
 // TestLinkedPolicyCoversBodyAppDoors finds every declared non-link route

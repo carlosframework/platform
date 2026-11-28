@@ -798,7 +798,8 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 			continue
 		}
 		// Any error from Admit refuses the pointer, ErrRatchetUnpersisted
-		// included, not only ErrPointerWithoutDigests.
+		// and the watermark's ErrPointerReplayed included, not only
+		// ErrPointerWithoutDigests.
 		if rerr := cfg.ratchet.Admit(k.acct, ptr); rerr != nil {
 			if read != nil {
 				read(nil, rerr)
@@ -1611,10 +1612,12 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 	// The evidence that authorizes ver (settings spec §4.1). Only today's
 	// adoption of the head, and a request whose T is still the head, rest on
 	// the signed pointer and its digest; everything else needs a promotion
-	// record with a matching manifest digest (stageAuthorized). The pointer
-	// branch is refused for any build but the head itself: a non-head build
-	// has no pointer digest, and staging it unbound on a digested channel is
-	// the #253 replay (invariant 3).
+	// record with a matching manifest digest (stageAuthorized). A head whose
+	// pointer carries no digest rests on that record too (stagePointerHead):
+	// the pointer alone never binds the bytes. The pointer branch is refused
+	// for any build but the head itself: a non-head build has no pointer
+	// digest, and staging it unbound on a digested channel is the #253
+	// replay (invariant 3).
 	var m *Manifest
 	// The row's runtime rides with the stage check (a copy: verified stays
 	// the pass's shared map), so this row stages only the kind it runs.
@@ -1627,7 +1630,7 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 			cfg.proof.clear(rt.Host)
 			return
 		}
-		m, err = ensureStagedDigest(ctx, s, optDir, RouteAccount(rt), rt.App, ver, rt.Host, ptr.DigestOf(ver), chk)
+		m, err = stagePointerHead(ctx, s, cfg.pub, optDir, RouteAccount(rt), rt.App, ver, rt.Host, ptr.DigestOf(ver), chk)
 	case dec.Evidence == EvidenceRecord:
 		m, err = stageAuthorized(ctx, s, cfg.pub, optDir, RouteAccount(rt), rt.App, ver, rt.Host, chk)
 	default:
@@ -2317,7 +2320,8 @@ func runtimeMatches(m *Manifest, runtime string) error {
 	return errRuntimeMismatch
 }
 
-// ensureStaged makes ver's build of app available in the version store,
+// ensureStagedChecked makes ver's build of app available in the version
+// store (the staging step comments elsewhere call ensureStaged),
 // downloading and sha256-verifying it if needed. Idempotent across hosts in
 // one pass. The manifest supplies the sha; the bytes are refused unless they
 // hash to it — the channel pointer's signature plus this gate is the whole
@@ -2370,17 +2374,17 @@ func runtimeMatches(m *Manifest, runtime string) error {
 //     is used as staged, because a box cannot compare what it cannot read,
 //     and the agent runs any attempt onto it in hold (CanonicalDemand).
 //
-// ensureStaged is ensureStagedChecked with no reference check. It has no
-// registry in hand, so it cannot know what refers to a staged copy and never
-// restages one: a copy that differs from its release is refused. It stays
-// refused until a pass that adopts that version restages it, or the release
-// is shipped under a new name.
-func ensureStaged(ctx context.Context, s Store, optDir, acct, app, ver, host string) (*Manifest, error) {
-	return ensureStagedChecked(ctx, s, optDir, acct, app, ver, host, stageCheck{})
-}
-
-// ensureStagedChecked is ensureStaged with the reuse check's references
-// supplied by chk; see ensureStaged's doc for the whole contract.
+// With an empty chk there is no reference check: nothing is known to refer
+// to a staged copy, so one is never restaged, and a copy that differs from
+// its release is refused until a pass that adopts that version restages it,
+// or the release is shipped under a new name.
+//
+// This is the UNBOUND stage: nothing here ties the manifest to a signed
+// digest. Production reaches it only through ensureStagedDigest with an
+// empty want, which every pointer-driven caller avoids (stagePointerHead,
+// stageAuthorized and the held stage bind a digest first). The unchecked
+// ensureStaged wrapper is gone (hunt follow-up, 2026-10-25), so the
+// unbound stage has no entry named for staging by itself.
 func ensureStagedChecked(ctx context.Context, s Store, optDir, acct, app, ver, host string, chk stageCheck) (*Manifest, error) {
 	path := VersionPath(optDir, acct, ver, app)
 	_, statErr := os.Stat(path)
@@ -2390,30 +2394,35 @@ func ensureStagedChecked(ctx context.Context, s Store, optDir, acct, app, ver, h
 		if !staged {
 			return nil, fmt.Errorf("manifest for %s/%s: %w", app, ver, err)
 		}
-		// The binary IS staged, which is this function's whole promise, and
-		// the canonical manifest cannot be read to compare it with. A sibling
-		// already on disk is the manifest in hand, exactly as before this
-		// check existed. Without one, a fetch failure is only worth a line;
-		// backfillManifest retries on every pass.
-		sib, serr := ReadStagedManifest(optDir, acct, ver, app)
-		if serr == nil && sib != nil && sib.IsRootfs() {
-			// A rootfs version is never handed back from the sibling on disk
-			// (controller ruling R-a, task 11 fix E5): root takes its
-			// processes and jit from that file, so staging one needs the
-			// authorised bytes (stageFrom) or the record-based retained
-			// recovery. A binary keeps this fallback.
-			return nil, fmt.Errorf("manifest for %s/%s: %w; a rootfs release is not taken from the staged copy without its manifest", app, ver, err)
-		}
-		if serr == nil && sib != nil {
-			return sib, nil
-		}
-		if serr != nil {
-			fmt.Printf("  %s: staged manifest for %s: %v\n", host, ver, serr)
-		}
-		fmt.Printf("  %s: back-fill manifest for %s: %v\n", host, ver, err)
-		return nil, nil
+		return stagedTodaysAnswer(optDir, acct, app, ver, host, err)
 	}
 	return stageFrom(ctx, s, optDir, acct, app, ver, host, chk, staged, m, raw, false)
+}
+
+// stagedTodaysAnswer is ensureStaged's rule for a binary that IS staged
+// when the canonical manifest cannot be read to compare it with (err): the
+// copy keeps today's answer. A sibling already on disk is the manifest in
+// hand, exactly as before this check existed. Without one, a fetch failure
+// is only worth a line; backfillManifest retries on every pass. Nothing is
+// downloaded or restaged.
+func stagedTodaysAnswer(optDir, acct, app, ver, host string, err error) (*Manifest, error) {
+	sib, serr := ReadStagedManifest(optDir, acct, ver, app)
+	if serr == nil && sib != nil && sib.IsRootfs() {
+		// A rootfs version is never handed back from the sibling on disk
+		// (controller ruling R-a, task 11 fix E5): root takes its
+		// processes and jit from that file, so staging one needs the
+		// authorised bytes (stageFrom) or the record-based retained
+		// recovery. A binary keeps this fallback.
+		return nil, fmt.Errorf("manifest for %s/%s: %w; a rootfs release is not taken from the staged copy without its manifest", app, ver, err)
+	}
+	if serr == nil && sib != nil {
+		return sib, nil
+	}
+	if serr != nil {
+		fmt.Printf("  %s: staged manifest for %s: %v\n", host, ver, serr)
+	}
+	fmt.Printf("  %s: back-fill manifest for %s: %v\n", host, ver, err)
+	return nil, nil
 }
 
 // stageFrom is ensureStagedChecked from the point it holds the canonical
@@ -2826,26 +2835,53 @@ func orDetail(d string) string {
 // digest. A failure to read the record is never read as "no record".
 // Nothing is backfilled.
 func stageAuthorized(ctx context.Context, s Store, pub ed25519.PublicKey, optDir, acct, app, ver, host string, chk stageCheck) (*Manifest, error) {
-	rec, err := ReadPromotionRecord(ctx, s, pub, acct, app, ver)
-	var refused error
-	// authorised is the manifest digest a readable record names: what a
-	// retained rootfs copy's sibling must hash to (task 11 fix E1).
-	authorised := ""
-	switch {
-	case err == nil && rec.ManifestDigest == "":
-		refused = fmt.Errorf("%s: promotion record carries no manifest digest", ver)
-	case err == nil:
-		authorised = rec.ManifestDigest
-		m, serr := ensureStagedDigest(ctx, s, optDir, acct, app, ver, host, rec.ManifestDigest, chk)
+	// want is the manifest digest a readable record names, "" otherwise:
+	// also what a retained rootfs copy's sibling must hash to (task 11 fix
+	// E1).
+	want, refused := recordBinding(ctx, s, pub, acct, app, ver)
+	if refused == nil {
+		m, serr := ensureStagedDigest(ctx, s, optDir, acct, app, ver, host, want, chk)
 		if serr == nil {
 			return m, nil
 		}
 		refused = serr
-	case errors.Is(err, ErrNoPromotionRecord):
-		refused = fmt.Errorf("%s: %s", ver, updatewords.Text("settings.evidence.no-record"))
-	default:
-		refused = fmt.Errorf("%s: promotion record: %w", ver, err)
 	}
+	return retainedOrRefused(optDir, acct, app, ver, host, want, refused)
+}
+
+// RecordedManifestDigest is recordBinding for a caller outside this package
+// that stages from a digestless signed pointer: the edge's static sites
+// (hunt H3-M1 class, fix round 1). It returns the manifest digest ver's
+// signed promotion record binds, or the refusal recordBinding gives: no
+// record, one that cannot be read, or one with no digest.
+func RecordedManifestDigest(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app, ver string) (string, error) {
+	return recordBinding(ctx, s, pub, acct, app, ver)
+}
+
+// recordBinding reads ver's promotion record and returns the manifest
+// digest that binds its bytes, or the refusal stageAuthorized and
+// stagePointerHead share: no record, a record that cannot be read (never
+// read as "no record"), or one that carries no digest.
+func recordBinding(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app, ver string) (string, error) {
+	rec, err := ReadPromotionRecord(ctx, s, pub, acct, app, ver)
+	switch {
+	case err == nil && rec.ManifestDigest == "":
+		return "", fmt.Errorf("%s: promotion record carries no manifest digest", ver)
+	case err == nil:
+		return rec.ManifestDigest, nil
+	case errors.Is(err, ErrNoPromotionRecord):
+		return "", fmt.Errorf("%s: %s", ver, updatewords.Text("settings.evidence.no-record"))
+	default:
+		return "", fmt.Errorf("%s: promotion record: %w", ver, err)
+	}
+}
+
+// retainedOrRefused is the record paths' last word on a refusal: this box's
+// own verified staged copy (RetainedStaged, §4.1) is recovered, anything
+// less is refused. authorised is the manifest digest a readable record
+// names ("" when none was readable), which a retained rootfs copy's sibling
+// must hash to (retainedRootfsAuthorised).
+func retainedOrRefused(optDir, acct, app, ver, host, authorised string, refused error) (*Manifest, error) {
 	if id, m := RetainedStaged(optDir, acct, app, ver); id != nil {
 		if err := retainedRootfsAuthorised(optDir, acct, app, ver, m, authorised); err != nil {
 			return nil, fmt.Errorf("%w; not recovered from this box's staged copy: %w", refused, err)
@@ -2854,6 +2890,52 @@ func stageAuthorized(ctx context.Context, s Store, pub ed25519.PublicKey, optDir
 		return m, nil
 	}
 	return nil, refused
+}
+
+// stagePointerHead stages the head the signed channel pointer names, bound
+// to a manifest digest the publisher signed. A pointer that carries one
+// binds the head itself (ensureStagedDigest, #253). A pointer that carries
+// none (the account's digest marker off, which is the default, or a pointer
+// signed before digests existed) used to stage whatever the bucket held
+// under the version: a writer with s3:PutObject on the deployment bucket
+// could swap the manifest and artifact behind an untouched signed head, and
+// a fresh box would stage and run the swap (hunt H3-M1, H6-M2). Promote
+// writes a signed promotion record from the shipped bytes before every new
+// head (release.go), so a digestless head binds to that record instead, as
+// stageAuthorized binds a settings decision: no record, one that cannot be
+// read, an empty digest, or a manifest that does not hash to it refuse, and
+// nothing is downloaded on anything weaker than the record's digest. Only
+// this box's own verified staged copy recovers a refusal (RetainedStaged),
+// and a fresh box has none. A head promoted before records existed has no
+// record; `carlos releases authorize` writes it.
+//
+// One rule of the unbound path stays, because it downloads nothing: a copy
+// already staged on this box keeps today's answer when the record is good
+// but the manifest cannot be read at all (stagedTodaysAnswer, zdd-4 review
+// focus 3). A manifest that reads and does not hash to the record is a
+// mismatch, never "unreadable".
+//
+// The require flag (CARLOS_REQUIRE_POINTER_DIGEST) still refuses a
+// digestless pointer outright before this point (DigestRatchet.Admit); the
+// binding here needs no flag.
+func stagePointerHead(ctx context.Context, s Store, pub ed25519.PublicKey, optDir, acct, app, ver, host, want string, chk stageCheck) (*Manifest, error) {
+	if want != "" {
+		return ensureStagedDigest(ctx, s, optDir, acct, app, ver, host, want, chk)
+	}
+	want, refused := recordBinding(ctx, s, pub, acct, app, ver)
+	if refused == nil {
+		m, raw, err := CheckManifestDigest(ctx, s, acct, app, ver, want)
+		_, statErr := os.Stat(VersionPath(optDir, acct, ver, app))
+		staged := statErr == nil
+		switch {
+		case err == nil:
+			return stageFrom(ctx, s, optDir, acct, app, ver, host, chk, staged, m, raw, true)
+		case staged && !errors.Is(err, ErrManifestDigest):
+			return stagedTodaysAnswer(optDir, acct, app, ver, host, err)
+		}
+		refused = fmt.Errorf("manifest for %s/%s: %w", app, ver, err)
+	}
+	return retainedOrRefused(optDir, acct, app, ver, host, want, refused)
 }
 
 // retainedRootfsAuthorised is the rootfs rule of retained-copy recovery

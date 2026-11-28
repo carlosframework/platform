@@ -78,20 +78,30 @@ func (e *heldProofEnv) prove(t *testing.T, sha string) {
 	}
 }
 
-// staleCopyDown is stageStaleCopyKept for v1: a copy of other bytes staged
-// while v1's canonical manifest cannot be read, so only D3's bind can catch
-// it. A held stage reaches bind on such a copy only on pointer trust (want
-// "", a build promoted before records, settings spec §4.1): under v1's
-// promotion record the stage binds the record's digest and refuses the copy
-// before bind (TestHeldStageRecordRefusesAStaleCopyItCannotCheck). So v1's
-// record is removed first, and the digestless canary/x pointer is the
-// stage's evidence.
-func (e *heldProofEnv) staleCopyDown(t *testing.T, stale []byte) Store {
+// staleBytesAtBind puts other bytes under v1's staged path after the stage
+// and before D3's bind, once: the window publishHeld describes, in which
+// the guard's re-check reads the bucket and waits for the freeze while the
+// staged file can be replaced, so only bind can catch it. The stage itself
+// runs as it does in production, bound to v1's promotion record (an unbound
+// stage of a kept stale copy on pointer trust used to be the way here, and
+// is refused since hunt H3-M1: a build no record binds is not staged on a
+// fresh box). Returns the store the stage reads, unchanged.
+func (e *heldProofEnv) staleBytesAtBind(t *testing.T, stale []byte) Store {
 	t.Helper()
-	if err := e.store.Delete(e.ctx, PromotionRecordKey("bab", "console", "v1")); err != nil {
-		t.Fatal(err)
+	orig := materializeHeldStage
+	t.Cleanup(func() { materializeHeldStage = orig })
+	replaced := false
+	materializeHeldStage = func(ctx context.Context, s Store, optDir, acct, app, ver, host, want string) (*Manifest, error) {
+		m, err := orig(ctx, s, optDir, acct, app, ver, host, want)
+		if err == nil && !replaced {
+			replaced = true
+			if err := StageArtifact(optDir, acct, ver, app, stale); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return m, err
 	}
-	return stageStaleCopyKept(t, e.ctx, e.store, e.opt, "bab", "console", "v1", stale)
+	return e.store
 }
 
 func (e *heldProofEnv) live() string { v, _ := LiveVersion(e.opt, heldTestHost); return v }
@@ -224,17 +234,17 @@ func TestHeldStageProofBrokenPolicyIsRefused(t *testing.T) {
 }
 
 // bind: the manifest's sha256 is proven, but the staged file holds other
-// bytes (a kept stale copy: see stageStaleCopyKept). Refused before
+// bytes (replaced after the stage: see staleBytesAtBind). Refused before
 // publishing, with adoption's not-proven record.
 func TestHeldStageProofBindingRefusesOtherStagedBytes(t *testing.T) {
 	e := newHeldProofEnv(t)
 	e.require(t, "console")
 	e.prove(t, e.pinnedSHA)
 	stale := []byte("not the shipped bytes")
-	down := e.staleCopyDown(t, stale)
+	swapped := e.staleBytesAtBind(t, stale)
 	// bind runs inside the publication (fix round 1), so the guard is asked
 	// and the refusal comes from within it.
-	err, _, out := e.materialize(t, down)
+	err, _, out := e.materialize(t, swapped)
 	if !errors.Is(err, ErrHeldNotProven) || e.live() != "v0" {
 		t.Fatalf("MaterializeHeld: %v, live %q; want ErrHeldNotProven and v0", err, e.live())
 	}
@@ -392,8 +402,8 @@ func TestHeldStageProofRefusalCarriesTheMove(t *testing.T) {
 	e := newHeldProofEnv(t)
 	e.require(t, "console")
 	e.prove(t, e.pinnedSHA)
-	down := e.staleCopyDown(t, []byte("not the shipped bytes"))
-	e.materialize(t, down)
+	swapped := e.staleBytesAtBind(t, []byte("not the shipped bytes"))
+	e.materialize(t, swapped)
 	r, _ := ReadRefusal(HeldRefusalBase(e.bake), heldTestHost)
 	if r == nil || r.MoveOp != heldTestOp || r.Kind != RefusalNotProven {
 		t.Fatalf("refusal = %+v, want a not-proven record naming op %s", r, heldTestOp)
@@ -417,8 +427,8 @@ func TestHeldStageProofLeavesAnAdoptionRefusal(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, _ := os.ReadFile(filepath.Join(RefusalDir(e.bake), heldTestHost+".json"))
-	down := e.staleCopyDown(t, []byte("not the shipped bytes"))
-	err, _, _ := e.materialize(t, down)
+	swapped := e.staleBytesAtBind(t, []byte("not the shipped bytes"))
+	err, _, _ := e.materialize(t, swapped)
 	if !errors.Is(err, ErrHeldNotProven) {
 		t.Fatalf("MaterializeHeld: %v, want ErrHeldNotProven", err)
 	}
@@ -437,8 +447,8 @@ func TestHeldStageProofSuccessRetiresTheMovesRefusal(t *testing.T) {
 	e := newHeldProofEnv(t)
 	e.require(t, "console")
 	e.prove(t, e.pinnedSHA)
-	down := e.staleCopyDown(t, []byte("not the shipped bytes"))
-	e.materialize(t, down)
+	swapped := e.staleBytesAtBind(t, []byte("not the shipped bytes"))
+	e.materialize(t, swapped)
 	if r, _ := ReadRefusal(HeldRefusalBase(e.bake), heldTestHost); r == nil {
 		t.Fatal("no refusal to retire")
 	}

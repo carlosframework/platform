@@ -47,7 +47,50 @@ const (
 	// flags a hold on such a box as not honoured. Provisional: the first
 	// release cut from a main that contains this must be at or above it,
 	// and no release without it may be numbered at or above it.
+	//
+	// Honouring holds is not enough to read hold edits safely: see
+	// SystemMovedAtFloor, which is at or above this floor, and its rollout
+	// rule.
 	SystemHoldsFloor = "v0.44.0"
+	// SystemMovedAtFloor is set to the first release containing moved_at
+	// (SystemPointer.MovedAt, Moved): the first platform release whose
+	// boxes tell a holds-only rewrite from a promote. A box below it keys
+	// its pending update, deadline and terminal result on PromotedAt, so it
+	// reads every hold edit (`carlos system hold` or `carlos system
+	// release`) as a new promote of the same release: it redraws its
+	// deadline, and if it rolled that release back it tries it again, once
+	// per hold edit. So the hold and release doors refuse while any
+	// reporting box on the channel is below this floor, naming the boxes,
+	// unless the operator passes SystemHoldEditFloorOverrideFlag
+	// (console/apisystemhold.go). `carlos system update --hold` is a
+	// promote, which every box reads as one, and is not gated.
+	//
+	// Provisional, as SystemHoldsFloor: holds and moved_at are both
+	// unreleased at the time of writing (latest tag v0.43.11), so this
+	// names the same next minor. The first release cut from a main that
+	// contains moved_at MUST be at or above it, and no release without
+	// moved_at may be numbered at or above it; if v0.44.0 ships without
+	// moved_at, raise this floor to the release that has it.
+	//
+	// Rollout, on a channel whose boxes are below this floor:
+	//  1. Freeze hold edits: no `carlos system hold` or `carlos system
+	//     release` on the channel.
+	//  2. Upgrade every console that writes the channel to a release with
+	//     moved_at.
+	//  3. Upgrade every box that follows the channel through ordinary
+	//     promotions (`carlos system update`), with no hold edits between
+	//     them.
+	//  4. Resume holds once `carlos system status` shows every box on the
+	//     channel at or above this floor. The doors enforce the last step.
+	SystemMovedAtFloor = "v0.44.0"
+	// SystemHoldEditFloorOverrideFlag is the flag on `carlos system hold`
+	// and `carlos system release` that writes a hold edit while a box on
+	// the channel is below SystemMovedAtFloor. The console audits its use.
+	SystemHoldEditFloorOverrideFlag = "allow-below-hold-edit-floor"
+	// SystemHoldEditFloorOverrideUsage is that flag's help text, shared by
+	// the two commands. A const cannot format, so the floor is written in;
+	// TestSystemMovedAtFloorIsPinned holds the two together.
+	SystemHoldEditFloorOverrideUsage = "change the holds even though a box on the channel runs a release before v0.44.0, which takes the change for a new update and tries again an update it rolled back"
 	// SystemHoldReasonMax bounds the free-text reason.
 	SystemHoldReasonMax = 200
 	// SystemHoldsMax bounds the list on the pointer.
@@ -151,6 +194,19 @@ func (p *SystemPointer) HoldFor(fleet, label string) (SystemHold, bool) {
 // operator must never believe a hold is in force when it is not.
 func SystemHoldHonouredBy(build string) bool {
 	floor, ok := ParseReleaseVersion(SystemHoldsFloor)
+	if !ok {
+		return false
+	}
+	v, ok := ParseReleaseVersion(build)
+	return ok && v.Compare(floor) >= 0
+}
+
+// SystemHoldEditsReadBy reports whether a box running build tells a
+// holds-only rewrite from a promote (SystemMovedAtFloor). A build that is
+// not a release version cannot be placed against the floor and counts as
+// not, the rule SystemHoldHonouredBy applies.
+func SystemHoldEditsReadBy(build string) bool {
+	floor, ok := ParseReleaseVersion(SystemMovedAtFloor)
 	if !ok {
 		return false
 	}
@@ -318,19 +374,30 @@ func validateSystemHolds(holds []SystemHold) error {
 // SetSystemHolds rewrites the channel's pointer with edit's holds and
 // nothing else changed, CAS-guarded on the pointer it read.
 //
-// THIS IS NOT A PROMOTION. PromotedAt is kept, which is what every box's
-// pending check (systemLeg.observe: same version and PromotedAt keeps its
-// deadline), its seen watermark and root's replay guard (systemapply: the
-// request must match the pointer's Version and PromotedAt) key on, so a
-// box mid-spread keeps its drawn deadline, a box that already applied sees
-// nothing to do, and a request already handed to root still matches.
-// ActivationID and CancellationID are kept too, so an activation's boxes
-// still find their reservation. History, Audit and the floor override
-// flags travel unchanged: the move they record is the same move.
+// THIS IS NOT A PROMOTION, though it is a new head. Like every system
+// pointer signer it waits past the stamp of the pointer it replaces and
+// signs a strictly later PromotedAt (waitPastSystemStamp), so a box whose
+// replay floor admitted the old bytes and has not finished with them (a
+// deferred or interrupted install) admits the rewrite as news, rather than
+// refusing other bytes at the stamp it holds (RC-merge P1). MovedAt carries
+// the promote's own stamp across the rewrite (SystemPointer.Moved), and
+// that is what every box's pending check (systemLeg.observe: same version
+// and move keeps its deadline), its install request, root's result and its
+// request check (systemapply: the request must match the pointer's Version
+// and Moved) key on. So a box mid-spread keeps its drawn deadline, a box
+// that already applied sees nothing to do, a release that failed its gate
+// on a box is not tried there again, and a request already handed to root
+// still matches. ActivationID and CancellationID are kept too, so an
+// activation's boxes still find their reservation. History, Audit and the
+// floor override flags travel unchanged: the move they record is the same
+// move.
 //
 // edit receives the unexpired holds (expired ones are dropped on every
-// write) and returns the new list. A channel with no release is
-// ErrSystemHoldNoPointer. now is the clock the expiry is judged on.
+// write) and returns the new list. A list the pointer already carries
+// writes nothing: a rewrite is a new head, which a box from before holds
+// reads as a promote of the version it may already run. A channel with no
+// release is ErrSystemHoldNoPointer. now is the clock the expiry is judged
+// on.
 func SetSystemHolds(ctx context.Context, s Store, sg Signer, component, channel string, now time.Time, edit func([]SystemHold) ([]SystemHold, error)) (*SystemPointer, error) {
 	key := SystemPointerKey(component, channel)
 	body, etag, err := s.Get(ctx, key)
@@ -347,13 +414,21 @@ func SetSystemHolds(ctx context.Context, s Store, sg Signer, component, channel 
 	if old.CancellationID != "" && old.Current.Version == "" {
 		return nil, ErrSystemHoldNoPointer
 	}
-	next := *old
 	holds, err := edit(liveSystemHolds(old.Holds, now))
 	if err != nil {
 		return nil, err
 	}
+	if sameSystemHolds(old.Holds, holds) {
+		return old, nil
+	}
+	if err := waitPastSystemStamp(ctx, channel, old.PromotedAt); err != nil {
+		return nil, fmt.Errorf("system hold: %w", err)
+	}
+	next := *old
+	next.identity = ""
 	next.Holds = holds
-	wrapper, err := signSystemPointerKeepingPromotion(sg, &next)
+	next.MovedAt = old.Moved()
+	wrapper, err := signSystemPointer(sg, &next)
 	if err != nil {
 		return nil, err
 	}
@@ -363,31 +438,24 @@ func SetSystemHolds(ctx context.Context, s Store, sg Signer, component, channel 
 	return &next, nil
 }
 
-// signSystemPointerKeepingPromotion is signSystemPointer without the new
-// PromotedAt: the one signing path for a rewrite that is not a move.
-func signSystemPointerKeepingPromotion(sg Signer, p *SystemPointer) ([]byte, error) {
-	if err := sg.usable(); err != nil {
-		return nil, err
+// sameSystemHolds reports whether a and b are the same list, entry for
+// entry, as they would be signed.
+func sameSystemHolds(a, b []SystemHold) bool {
+	if len(a) != len(b) {
+		return false
 	}
-	if sg.scope != nil {
-		return nil, errors.New("system pointer: signed by a scoped key; the platform takes the root key only")
+	if len(a) == 0 {
+		return true
 	}
-	if err := validateSystemHolds(p.Holds); err != nil {
-		return nil, err
-	}
-	if err := validateSystemPointer(p, p.Component, p.Channel); err != nil {
-		return nil, err
-	}
-	payload, err := json.MarshalIndent(p, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	return signRootPayload(sg, payload)
+	ra, err1 := json.Marshal(a)
+	rb, err2 := json.Marshal(b)
+	return err1 == nil && err2 == nil && bytes.Equal(ra, rb)
 }
 
-// sameSystemMoveExceptHolds reports whether a and b are one pointer write
-// apart by holds alone: every field but Holds equal. PublishSystemPublication
-// uses it so a publication that landed and was then rewritten by a hold is
+// sameSystemMoveExceptHolds reports whether a and b are holds-only
+// rewrites apart: every field equal but Holds and the write's own stamp,
+// with the same promote (Moved) under both. PublishSystemPublication uses
+// it so a publication that landed and was then rewritten by a hold is
 // still recognised as landed.
 func sameSystemMoveExceptHolds(a, b *SystemPointer) bool {
 	if a == nil || b == nil {
@@ -395,6 +463,8 @@ func sameSystemMoveExceptHolds(a, b *SystemPointer) bool {
 	}
 	x, y := *a, *b
 	x.Holds, y.Holds = nil, nil
+	x.PromotedAt, y.PromotedAt = x.Moved(), y.Moved()
+	x.MovedAt, y.MovedAt = time.Time{}, time.Time{}
 	ra, err1 := json.Marshal(x)
 	rb, err2 := json.Marshal(y)
 	return err1 == nil && err2 == nil && bytes.Equal(ra, rb)

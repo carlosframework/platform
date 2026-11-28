@@ -205,8 +205,8 @@ func TestStageHeldVerifiedStagesWithoutPublishing(t *testing.T) {
 		e.require(t, "console")
 		e.prove(t, e.pinnedSHA)
 		stale := []byte("not the shipped bytes")
-		down := e.staleCopyDown(t, stale)
-		if _, err := StageHeldVerified(e.ctx, down, heldPub, nr(t), e.opt, heldRoute(), "v1", e.gate); !errors.Is(err, ErrHeldNotProven) || e.live() != "v0" {
+		swapped := e.staleBytesAtBind(t, stale)
+		if _, err := StageHeldVerified(e.ctx, swapped, heldPub, nr(t), e.opt, heldRoute(), "v1", e.gate); !errors.Is(err, ErrHeldNotProven) || e.live() != "v0" {
 			t.Fatalf("other staged bytes: %v, live %q", err, e.live())
 		}
 		r, _ := ReadRefusal(HeldRefusalBase(e.bake), heldTestHost)

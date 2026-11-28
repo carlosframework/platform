@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -81,5 +82,31 @@ func TestSystemUpdateSendsTheFleetFloorOverride(t *testing.T) {
 				t.Errorf("%s with %s alone also sent %s: %v", door, flag, other, got[0])
 			}
 		}
+	}
+}
+
+// Without --version the CLI resolves latest.txt, the operator confirms that
+// tag, and the request names it with "latest": true, so the console
+// promotes exactly the confirmed release and still judges it as a resolved
+// latest (hunt H6-M3, Astra P2-7). A typed --version sends no "latest".
+func TestSystemUpdateSendsTheConfirmedLatest(t *testing.T) {
+	bodies := systemFloorCLIFixture(t)
+	captureStdout(t)
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "v0.31.0\n") }))
+	t.Cleanup(feed.Close)
+	old := updateLatestURL
+	updateLatestURL = feed.URL
+	t.Cleanup(func() { updateLatestURL = old })
+	runSystemUpdate([]string{"--channel", "canary", "--yes"})
+	runSystemUpdate([]string{"--channel", "canary", "--version", "v0.30.0", "--yes"})
+	got := bodies["update"]
+	if len(got) != 2 {
+		t.Fatalf("%d requests, want 2", len(got))
+	}
+	if got[0]["version"] != "v0.31.0" || got[0]["latest"] != true {
+		t.Errorf("resolved latest sent %v, want version v0.31.0 and latest true", got[0])
+	}
+	if _, ok := got[1]["latest"]; ok || got[1]["version"] != "v0.30.0" {
+		t.Errorf("typed --version sent %v, want version v0.30.0 and no latest", got[1])
 	}
 }

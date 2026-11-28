@@ -38,6 +38,18 @@ func systemFeed(t *testing.T, fx *consoleFixture, assets map[string][]byte) {
 // flight for as long as the test needs it to.
 func systemFeedHeld(t *testing.T, fx *consoleFixture, assets map[string][]byte, hold <-chan struct{}) {
 	t.Helper()
+	systemFeedTagHeld(t, fx, "v0.18.0", assets, hold)
+}
+
+// systemFeedTag is systemFeed whose latest.txt names tag: a feed for a test
+// whose fleet must not meet a release from before the instance layout.
+func systemFeedTag(t *testing.T, fx *consoleFixture, tag string, assets map[string][]byte) {
+	t.Helper()
+	systemFeedTagHeld(t, fx, tag, assets, nil)
+}
+
+func systemFeedTagHeld(t *testing.T, fx *consoleFixture, tag string, assets map[string][]byte, hold <-chan struct{}) {
+	t.Helper()
 	pub, priv, _ := ed25519.GenerateKey(nil)
 	var sums strings.Builder
 	for name, body := range assets {
@@ -50,13 +62,13 @@ func systemFeedHeld(t *testing.T, fx *consoleFixture, assets map[string][]byte, 
 		if hold != nil {
 			<-hold
 		}
-		fmt.Fprintln(w, "v0.18.0")
+		fmt.Fprintln(w, tag)
 	})
-	mux.HandleFunc("/dl/v0.18.0/SHA256SUMS.txt", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, sums.String()) })
-	mux.HandleFunc("/dl/v0.18.0/SHA256SUMS.txt.sig", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, sig) })
+	mux.HandleFunc("/dl/"+tag+"/SHA256SUMS.txt", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, sums.String()) })
+	mux.HandleFunc("/dl/"+tag+"/SHA256SUMS.txt.sig", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, sig) })
 	for name, body := range assets {
 		body := body
-		mux.HandleFunc("/dl/v0.18.0/"+name, func(w http.ResponseWriter, r *http.Request) { w.Write(body) })
+		mux.HandleFunc("/dl/"+tag+"/"+name, func(w http.ResponseWriter, r *http.Request) { w.Write(body) })
 	}
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
@@ -82,6 +94,17 @@ func waitJob(t *testing.T, fx *consoleFixture, token, id string) map[string]any 
 func seedBox(t *testing.T, fx *consoleFixture, label, platform, channel, rel string) {
 	t.Helper()
 	b := status.CollectBox(nil, status.Probes{Release: rel, Platform: platform, SystemChannel: channel}, time.Now())
+	b.Label = label
+	if err := status.WriteBox(context.Background(), fx.rel, b); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// seedFlatBox is seedBox reporting a flat instance layout, so the layout
+// downgrade gate (layoutguard.go) lets a named old release through.
+func seedFlatBox(t *testing.T, fx *consoleFixture, label, platform, channel, rel string) {
+	t.Helper()
+	b := status.CollectBox(nil, status.Probes{Release: rel, Platform: platform, SystemChannel: channel, Layout: &status.LayoutReport{Mode: "flat"}}, time.Now())
 	b.Label = label
 	if err := status.WriteBox(context.Background(), fx.rel, b); err != nil {
 		t.Fatal(err)
@@ -547,6 +570,10 @@ func mustGetObject(t *testing.T, fx *consoleFixture, key string) []byte {
 // (rootfs apps Plan 3, Task 15 round 4): a named version at the door, the
 // latest release inside the job, both before anything is reserved or
 // written; the override goes through and is signed onto that pointer only.
+// latestSteerWant is the refusal of a resolved latest below the release a
+// channel serves (resolvedSystemLatestAllowed, hunt H6-M3).
+const latestSteerWant = "the feed's latest.txt names %s, below the %s that router/canary already serves; a resolved latest never moves a channel back. To step back on purpose name the release with --version, or run carlos system rollback"
+
 func TestSystemDoorsRefuseBelowTheRootfsFloor(t *testing.T) {
 	fx := newConsoleFixture(t)
 	systemFeed(t, fx, map[string][]byte{"carlos-linux-arm64": []byte("ELF arm64")})
@@ -584,14 +611,17 @@ func TestSystemDoorsRefuseBelowTheRootfsFloor(t *testing.T) {
 	if st != http.StatusOK {
 		t.Fatalf("update to the latest = %d %v", st, out)
 	}
-	if job := waitJob(t, fx, owner, str(t, out, "job")); job["error"] != fmt.Sprintf(want, "v0.18.0") {
+	// A resolved latest below the release the channel serves is refused
+	// whatever the overrides say (hunt H6-M3): latest.txt is unsigned. A
+	// step back is named with --version, below.
+	if job := waitJob(t, fx, owner, str(t, out, "job")); job["error"] != fmt.Sprintf(latestSteerWant, "v0.18.0", "v0.29.0") {
 		t.Fatalf("the latest (v0.18.0) job = %v", job)
 	}
 	if p := pointer(); p.Current.Version != "v0.29.0" {
 		t.Fatalf("a refused promotion moved the pointer to %s", p.Current.Version)
 	}
 
-	st, out = postJSON(t, fx.ts.URL+"/api/cli/system/update", map[string]any{"channel": "canary", "spread": "0s", "allow_below_rootfs_floor": true}, owner)
+	st, out = postJSON(t, fx.ts.URL+"/api/cli/system/update", map[string]any{"channel": "canary", "version": "v0.18.0", "spread": "0s", "allow_below_rootfs_floor": true}, owner)
 	if st != http.StatusOK {
 		t.Fatalf("update with the override = %d %v", st, out)
 	}
@@ -666,14 +696,19 @@ func TestSystemDoorsRefuseBelowTheRegionalFloor(t *testing.T) {
 	if st != http.StatusOK {
 		t.Fatalf("update to the latest = %d %v", st, out)
 	}
-	if job := waitJob(t, fx, owner, str(t, out, "job")); job["error"] != fmt.Sprintf(want, "v0.18.0") {
+	// A resolved latest below the release the channel serves is refused
+	// whatever the overrides say (hunt H6-M3): latest.txt is unsigned. A
+	// step back is named with --version, below.
+	if job := waitJob(t, fx, owner, str(t, out, "job")); job["error"] != fmt.Sprintf(latestSteerWant, "v0.18.0", "v0.31.0") {
 		t.Fatalf("the latest (v0.18.0) job = %v", job)
 	}
 	if p := pointer(); p.Current.Version != "v0.31.0" {
 		t.Fatalf("a refused promotion moved the pointer to %s", p.Current.Version)
 	}
 
-	st, out = postJSON(t, fx.ts.URL+"/api/cli/system/update", map[string]any{"channel": "canary", "spread": "0s", "allow_below_rootfs_floor": true, "allow_below_regional_floor": true}, owner)
+	// Named, a step back meets the layout gate too: the box reports flat.
+	seedFlatBox(t, fx, "ie", "linux-arm64", "canary", "v0.31.0")
+	st, out = postJSON(t, fx.ts.URL+"/api/cli/system/update", map[string]any{"channel": "canary", "version": "v0.18.0", "spread": "0s", "allow_below_rootfs_floor": true, "allow_below_regional_floor": true}, owner)
 	if st != http.StatusOK {
 		t.Fatalf("update with both overrides = %d %v", st, out)
 	}

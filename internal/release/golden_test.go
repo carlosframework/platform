@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"sort"
 	"strings"
@@ -31,18 +32,30 @@ const goldenRootSignedWrapper = `{
 // goldenRootPub is the public half of the fixture's signer.
 const goldenRootPub = "ebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ="
 
-// A pointer written by an older binary — no grant field at all — verifies
-// against the root public key and decodes to exactly what it said.
+// A pointer written by an older binary — no grant field at all — still has
+// its signature verified against the root public key, and its payload still
+// decodes to exactly what it said. The fixture predates the account binding
+// too, so since hunt H3-M8 the read ends in ErrPointerUnbound: that refusal
+// comes after the signature check and the decode, so reaching it is the
+// proof that both still work on this wire shape.
 //
 // Mutation-mindedness: if grant handling were ever made mandatory (require a
-// grant, or reject a wrapper without one), this test goes red immediately,
-// because the entire live fleet is on wrappers shaped like this one.
+// grant, or reject a wrapper without one), the refusal below changes and this
+// test goes red immediately, because the entire live fleet is on wrappers
+// shaped like this one.
 func TestGoldenRootSignedWrapperStillVerifies(t *testing.T) {
 	pub, err := ParsePublicKey(goldenRootPub, "golden")
 	if err != nil {
 		t.Fatalf("ParsePublicKey: %v", err)
 	}
-	p, err := verifyPointer(pub, []byte(goldenRootSignedWrapper), "bab", "kass", "canary/platform-adoption")
+	_, err = verifyPointer(pub, []byte(goldenRootSignedWrapper), "bab", "kass", "canary/platform-adoption")
+	if !errors.Is(err, ErrPointerUnbound) {
+		t.Fatalf("golden root-signed pointer: %v, want the signature to verify and only the account binding to refuse it", err)
+	}
+	// The write verbs' read (verifyPredecessor) accepts the unbound payload
+	// in order to re-sign it bound; what it sees is what the older binary
+	// wrote.
+	p, err := verifyPredecessor(pub, []byte(goldenRootSignedWrapper), "bab", "kass", "canary/platform-adoption")
 	if err != nil {
 		t.Fatalf("golden root-signed pointer no longer verifies: %v", err)
 	}
@@ -59,6 +72,8 @@ func TestGoldenRootSignedWrapperStillVerifies(t *testing.T) {
 			Actor:   "owner@example.test",
 			At:      time.Date(2026, 7, 30, 11, 4, 17, 0, time.UTC),
 		}},
+		// Its identity is the exact wrapper it was read from.
+		identity: signedIdentity([]byte(goldenRootSignedWrapper)),
 	}
 	if !reflect.DeepEqual(p, want) {
 		t.Fatalf("golden pointer decoded as\n%+v\nwant\n%+v", p, want)

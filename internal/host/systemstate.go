@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/safefile"
 )
 
@@ -18,8 +19,8 @@ import (
 //	                                 request and the artifact cache. Root
 //	                                 reads exactly one file here and trusts
 //	                                 nothing in it beyond a version string.
-//	<opt>/system/router/           — written by root: journal, seen (replay
-//	                                 watermarks), applied (the .prev
+//	<opt>/system/router/           — written by root: journal, floor and
+//	                                 seen (replay floors), applied (the .prev
 //	                                 authority), result (what the agent
 //	                                 publishes). Root-owned, world-readable.
 const (
@@ -88,9 +89,94 @@ type systemApplied struct {
 	At      time.Time `json:"at"`
 }
 
-// systemSeen is the replay watermark per channel: the newest PromotedAt root
-// has verified. Advanced on every verified pointer, including no-ops.
+// systemSeen is seen.json: the newest PromotedAt root has verified, per
+// channel. It is the floor every release before hunt H6-M11 kept, and this
+// one still writes it, after systemFloor, for a box that rolls back to such
+// a release (systemFloorAdvance). It carries no identity, so at its own
+// stamp it admits nothing (readSystemFloor).
 type systemSeen map[string]time.Time
+
+// systemFloorEntry is one channel's replay floor (hunt H6-M11): the stamp
+// and the identity (release.SystemPointerIdentity) of the pointer root
+// admitted, kept together in one record, floor.json, written in one atomic
+// replace. Two files written in turn could be cut off between them, and a
+// stamp left beside the previous pointer's identity refused every retry of
+// the pointer that had just been admitted (Astra round 2, finding 1).
+type systemFloorEntry struct {
+	PromotedAt time.Time `json:"promoted_at"`
+	Pointer    string    `json:"pointer,omitempty"`
+}
+
+// systemFloor is floor.json, per channel.
+type systemFloor map[string]systemFloorEntry
+
+// systemSeenAdmits is the replay floor both halves of the box apply to a
+// verified pointer: the agent before it schedules one (systemleg.go), root
+// before it acts on one (systemapply.go, installchannel.go). It is the
+// system-pointer twin of release's watermark.admits. A strictly later stamp
+// is news. Every system signer stamps a new head strictly after the one it
+// replaces (PrepareSystemPromotion and PrepareSystemRollback wait past it,
+// and a cancellation fence takes its publication's later stamp), so at the
+// floor's own stamp only the pointer already admitted passes, byte for
+// byte, read again (a retry). A floor with no identity at its stamp (seen.json
+// alone, from a release before floor.json) admits nothing there: it cannot
+// tell that pointer from a saved one signed in the same second. Anything
+// older is a replay. RollbackSystem pops History, so history could never
+// tell a rollback from a replay; the stamp does.
+func systemSeenAdmits(floor systemFloor, channel string, p *release.SystemPointer) bool {
+	wm, ok := floor[channel]
+	switch {
+	case !ok || p.PromotedAt.After(wm.PromotedAt):
+		return true
+	case p.PromotedAt.Before(wm.PromotedAt):
+		return false
+	}
+	return wm.Pointer != "" && release.SystemPointerIdentity(p) == wm.Pointer
+}
+
+// systemFloorAdvance records p as the newest pointer admitted on channel:
+// floor.json in one durable replace, the stamp and the identity together,
+// then seen.json's stamps for an older release to read. A cut anywhere
+// leaves floor.json either as it was or with p in it, so the retry of p is
+// admitted either way; seen.json is never read past floor.json
+// (readSystemFloor), so a stale one changes nothing for this release.
+func systemFloorAdvance(optDir string, floor systemFloor, channel string, p *release.SystemPointer) error {
+	floor[channel] = systemFloorEntry{PromotedAt: p.PromotedAt, Pointer: release.SystemPointerIdentity(p)}
+	if err := writeJSONDurable(filepath.Join(systemRootDir(optDir), "floor.json"), floor, 0o644); err != nil {
+		return err
+	}
+	seen := systemSeen{}
+	for ch, e := range floor {
+		seen[ch] = e.PromotedAt
+	}
+	return writeJSONDurable(filepath.Join(systemRootDir(optDir), "seen.json"), seen, 0o644)
+}
+
+// readSystemFloor is the box's replay floor: floor.json, and seen.json
+// beneath it. A seen.json stamp later than floor.json's for its channel
+// (an older release advanced it after a rollback, or the box has never
+// written floor.json) is the floor there, with no identity. Either file
+// unreadable is an error, which every caller treats as a refusal.
+func readSystemFloor(optDir string) (systemFloor, error) {
+	floor := systemFloor{}
+	err := readJSONFile(filepath.Join(systemRootDir(optDir), "floor.json"), &floor)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return systemFloor{}, err
+	}
+	if floor == nil {
+		floor = systemFloor{} // a literal `null` on disk unmarshals to a nil map
+	}
+	seen, err := readSystemSeen(optDir)
+	if err != nil {
+		return systemFloor{}, err
+	}
+	for ch, at := range seen {
+		if e, ok := floor[ch]; !ok || at.After(e.PromotedAt) {
+			floor[ch] = systemFloorEntry{PromotedAt: at}
+		}
+	}
+	return floor, nil
+}
 
 // systemJournal is the open transaction. Written before every box-changing
 // step, removed last; a run that finds one recovers before anything else.

@@ -30,7 +30,7 @@ func PointerAccount(wrapper []byte) (string, error) {
 
 // RebindPointer is how a channel pointer moves between accounts. A pointer
 // names the account it was signed for, so a byte copy into another account's
-// prefix no longer verifies there — which is the point of the binding, and
+// prefix does not verify there — which is the point of the binding, and
 // what `accounts migrate` would otherwise trip over. The pointer is verified
 // under fromAcct with root's public half, then re-signed by root for toAcct
 // with every other field kept, PromotedAt included.
@@ -41,17 +41,19 @@ func PointerAccount(wrapper []byte) (string, error) {
 // a pointer has already been copied, and a fresh timestamp would make every
 // re-run look like a disagreement.
 //
-// A pointer that names no account (written before the binding) or already
-// names toAcct is returned as is: it verifies at the destination unchanged.
+// A pointer that already names toAcct is returned as is. One that names no
+// account (written before the binding) no longer verifies anywhere (hunt
+// H3-M8), so it is re-signed bound to toAcct like any other: this is the
+// one reader that accepts an unbound pointer, and only to bind it.
 func RebindPointer(root ed25519.PrivateKey, wrapper []byte, fromAcct, toAcct, app, channel string) ([]byte, error) {
 	if !ValidAccount(toAcct) {
 		return nil, fmt.Errorf("rebind: invalid account %q", toAcct)
 	}
-	p, err := verifyPointer(root.Public().(ed25519.PublicKey), wrapper, fromAcct, app, channel)
+	p, err := verifyPredecessor(root.Public().(ed25519.PublicKey), wrapper, fromAcct, app, channel)
 	if err != nil {
 		return nil, fmt.Errorf("rebind %s/%s: %w", app, channel, err)
 	}
-	if p.Account == "" || p.Account == toAcct {
+	if p.Account == toAcct {
 		return wrapper, nil
 	}
 	p.Account = toAcct

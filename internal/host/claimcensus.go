@@ -88,8 +88,9 @@ func claimBoxDataCensus(dataDir string) []string {
 		// key (edge.go's -acme-cache default; bootstrap makes the directory).
 		hostbox.CensusTree(rel(filepath.Join(dataDir, "acme"))),
 		// The agent's and edge's pointer-digest ratchet (#253): one mark per
-		// channel, <acct>/<app>/<channel>.digests. Box anti-rollback state,
-		// never cleared and never an installation artifact (#324).
+		// channel, <acct>/<app>/<channel>.digests, and beside it the channel
+		// watermark, <channel>.watermark (hunt H3-M5). Box anti-rollback
+		// state, never cleared and never an installation artifact (#324).
 		hostbox.CensusTree(rel(release.EdgeRatchetDir(dataDir))),
 		// The agent's system update state: its request (requested.json, also
 		// a file below) and its cache of the router build it fetched,

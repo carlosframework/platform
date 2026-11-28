@@ -30,6 +30,17 @@ var ErrPointerWithoutDigests = errors.New("release: pointer carries no digests")
 // durable, because a restart would otherwise forget the channel (Astra I1 #4).
 var ErrRatchetUnpersisted = errors.New("release: the pointer digest mark could not be persisted")
 
+// ErrPointerReplayed is a verified pointer that is older than the one this
+// box already followed for the channel (hunt H3-M5): a saved signed pointer
+// put back into the bucket. Its signature is good; it is simply not news.
+var ErrPointerReplayed = errors.New("release: pointer is older than the one this box already followed")
+
+// ErrWatermarkUnpersisted is a newer pointer whose channel watermark could
+// not be written. Like ErrRatchetUnpersisted, it refuses the pointer until
+// the floor is durable: a restart would otherwise forget how far the channel
+// had come, and the replay the watermark exists to stop would be admitted.
+var ErrWatermarkUnpersisted = errors.New("release: the channel watermark could not be persisted")
+
 // errRatchetMarkUnreadable marks Admit's refusal of a pointer without
 // digests because the channel's mark could not be read: unlike the flag or
 // a mark that is there, it is not a verdict, so a caller that can retry
@@ -56,7 +67,8 @@ func RequirePointerDigest(getenv func(string) string) bool {
 // EdgeRatchetDir the sandboxed agent's and edge's, which cannot write /opt
 // (/data/pointer-digests). Each process writes its own and reads both. A mark
 // is one flat file per channel, <dir>/<acct>/<app>/<channel>.digests, with
-// every "/" in the channel written as "%2F" (see markPath).
+// every "/" in the channel written as "%2F" (see markPath); the channel's
+// watermark sits beside it as <channel>.watermark (watermarkPath).
 func RootRatchetDir(optDir string) string  { return filepath.Join(optDir, "pointer-digests") }
 func EdgeRatchetDir(dataDir string) string { return filepath.Join(dataDir, "pointer-digests") }
 
@@ -66,6 +78,15 @@ func EdgeRatchetDir(dataDir string) string { return filepath.Join(dataDir, "poin
 // cannot be replayed to it. Marks are files, so they outlive the process;
 // they are never cleared, and removing the emission marker does not clear
 // them.
+//
+// The same object keeps the channel watermark (hunt H3-M5): the promoted_at
+// of the newest pointer this box admitted for each channel, so a pointer
+// signed before it, digests or not, is refused as a replay. The system
+// pointer has the same floor in internal/host/systemapply.go (seen.json);
+// this one lives beside the digest marks because they are the same kind of
+// state, per box and per channel, written by root and the agent to their
+// own directory. The agent reads both; root reads only its own, since the
+// agent's is one the agent can write (readWatermark, floorDirs).
 type DigestRatchet struct {
 	own  string
 	also []string
@@ -73,13 +94,14 @@ type DigestRatchet struct {
 	// another goroutine's Admit reads it (Astra I3 #7).
 	require atomic.Bool
 
-	mu   sync.Mutex
-	seen map[string]bool // channels found marked, in any dir, by this process
+	mu    sync.Mutex
+	seen  map[string]bool      // channels found marked, in any dir, by this process
+	floor map[string]watermark // the newest pointer admitted per channel, by this process
 }
 
 // NewDigestRatchet reads marks from own and also, and writes them to own.
 func NewDigestRatchet(own string, also []string, require bool) *DigestRatchet {
-	r := &DigestRatchet{own: own, also: also, seen: map[string]bool{}}
+	r := &DigestRatchet{own: own, also: also, seen: map[string]bool{}, floor: map[string]watermark{}}
 	r.require.Store(require)
 	return r
 }
@@ -102,10 +124,23 @@ func markPath(dir, acct, app, channel string) string {
 // the box unprotected after a restart. A mark that cannot be read (anything
 // but a confirmed absence) refuses a pointer without digests: only a box that
 // knows it has never seen digests for the channel admits one (Astra r1 #1).
+//
+// A pointer the digest verdict lets through is then held to the channel's
+// watermark (admitWatermark): one older than the newest pointer this box has
+// followed is a replay and is refused (ErrPointerReplayed), whatever it
+// carries.
 func (r *DigestRatchet) Admit(acct string, p *ChannelPointer) error {
 	if r == nil || p == nil {
 		return nil
 	}
+	if err := r.admitDigests(acct, p); err != nil {
+		return err
+	}
+	return r.admitWatermark(acct, p)
+}
+
+// admitDigests is the #253 verdict: the digest mark, and the require flag.
+func (r *DigestRatchet) admitDigests(acct string, p *ChannelPointer) error {
 	if p.CarriesDigests() {
 		return r.note(acct, p.App, p.Channel)
 	}

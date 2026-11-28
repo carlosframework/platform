@@ -2,11 +2,16 @@ package console
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -423,5 +428,235 @@ func (fx *digestsFixture) markerThenPromote(t *testing.T, v string) {
 	seedChannel(t, fx.consoleFixture, "km", "canary/x", v)
 	if cp := fx.channelVersion(t, "km", "canary/x"); cp.Digest == "" {
 		t.Fatalf("canary/x promoted to %s with the marker on carries no digest", v)
+	}
+}
+
+// The account binding's rollout listing through the console (fix round 1):
+// with the marker OFF, the report's "repairs" names a digestless head whose
+// promotion record is gone (no_record) and an account-less head (unbound),
+// by account, app and channel; the account row carries no error for either.
+func TestSystemDigestsDoorListsRepairsWithTheMarkerOff(t *testing.T) {
+	fx := newDigestsFixture(t)
+	ctx := context.Background()
+	if err := release.RemoveDigestMarker(ctx, fx.store, release.OpsAccount); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.store.Delete(ctx, release.PromotionRecordKey(release.OpsAccount, "km", "v2")); err != nil {
+		t.Fatal(err)
+	}
+	legacy := release.ChannelPointer{Schema: 1, App: "km", Channel: "canary/x", Version: "v1", PromotedAt: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)}
+	payload, _ := json.MarshalIndent(legacy, "", "  ")
+	b64 := base64.StdEncoding.EncodeToString(payload)
+	wire, _ := json.Marshal(map[string]string{"payload": b64, "sig": base64.StdEncoding.EncodeToString(ed25519.Sign(fx.priv, []byte(b64)))})
+	key := release.ChannelKey(release.OpsAccount, "km", "canary/x")
+	_, etag, _ := fx.store.Get(ctx, key)
+	if _, err := fx.store.Put(ctx, key, wire, etag); err != nil {
+		t.Fatal(err)
+	}
+	st, out := getRaw(t, fx.ts.URL+"/api/cli/system/pointer-digests", fx.operator)
+	if st != http.StatusOK {
+		t.Fatalf("report: %d %s", st, out)
+	}
+	var rep struct {
+		Accounts []struct{ Account, Error string } `json:"accounts"`
+		Repairs  []struct {
+			Account, App, Channel, Version string
+			Unbound                        bool `json:"unbound"`
+			NoRecord                       bool `json:"no_record"`
+		} `json:"repairs"`
+	}
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("report body %s: %v", out, err)
+	}
+	got := map[string]string{}
+	for _, r := range rep.Repairs {
+		switch {
+		case r.Unbound:
+			got[r.Channel] = "unbound " + r.Version
+		case r.NoRecord:
+			got[r.Channel] = "no record " + r.Version
+		}
+	}
+	// stable and beta both head v2, whose record is gone.
+	want := map[string]string{"canary/x": "unbound v1", "stable": "no record v2", "beta": "no record v2"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("repairs = %v, want %v\n%s", got, want, out)
+	}
+	for _, a := range rep.Accounts {
+		if a.Account == release.OpsAccount && a.Error != "" {
+			t.Fatalf("bab's row reads unknown: %q", a.Error)
+		}
+	}
+}
+
+// Fix round 2 (Astra round 2, finding 2): the repair listing's inventory is
+// the bucket, not this console's database. An app shipped straight to the
+// bucket under a known account, with no console row, and an account only
+// the bucket holds, each with an account-less head a fresh box refuses,
+// are both listed; the bucket-only account's row says so, so a marker
+// request never reads as having reached it.
+func TestSystemDigestsDoorListsHeadsTheConsoleDoesNotKnow(t *testing.T) {
+	fx := newDigestsFixture(t)
+	ctx := context.Background()
+	const stranger = "zqx"
+	if !release.ValidAccount(stranger) {
+		t.Fatalf("control: %q is not an account name", stranger)
+	}
+	unbound := func(acct, app string) {
+		t.Helper()
+		legacy := release.ChannelPointer{Schema: 1, App: app, Channel: "stable", Version: "v1", PromotedAt: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)}
+		payload, _ := json.MarshalIndent(legacy, "", "  ")
+		b64 := base64.StdEncoding.EncodeToString(payload)
+		wire, _ := json.Marshal(map[string]string{"payload": b64, "sig": base64.StdEncoding.EncodeToString(ed25519.Sign(fx.priv, []byte(b64)))})
+		if _, err := fx.store.Put(ctx, release.ChannelKey(acct, app, "stable"), wire, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unbound(release.OpsAccount, "direct")
+	unbound(stranger, "shop")
+	st, out := getRaw(t, fx.ts.URL+"/api/cli/system/pointer-digests", fx.operator)
+	if st != http.StatusOK {
+		t.Fatalf("report: %d %s", st, out)
+	}
+	var rep struct {
+		Accounts []struct {
+			Account, Error string
+			BucketOnly     bool `json:"bucket_only"`
+		} `json:"accounts"`
+		Repairs []struct {
+			Account, App, Channel string
+			Unbound               bool `json:"unbound"`
+		} `json:"repairs"`
+	}
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("report body %s: %v", out, err)
+	}
+	listed := map[string]bool{}
+	for _, r := range rep.Repairs {
+		listed[r.Account+"/"+r.App+"/"+r.Channel] = r.Unbound
+	}
+	for _, want := range []string{release.OpsAccount + "/direct/stable", stranger + "/shop/stable"} {
+		if !listed[want] {
+			t.Fatalf("%s is not listed as an unbound head: %s", want, out)
+		}
+	}
+	rows := map[string]bool{}
+	for _, a := range rep.Accounts {
+		if a.Error != "" {
+			t.Fatalf("%s's row reads unknown: %q", a.Account, a.Error)
+		}
+		rows[a.Account] = a.BucketOnly
+	}
+	if bucketOnly, ok := rows[stranger]; !ok || !bucketOnly {
+		t.Fatalf("no bucket-only row for %s: %s", stranger, out)
+	}
+	if rows[release.OpsAccount] {
+		t.Fatalf("the console's own account reads as bucket-only: %s", out)
+	}
+}
+
+// slowAppListStore holds every account's app listing ("apps/<acct>/") until
+// four are in flight at once, or a second has passed, counting the most in
+// flight, and fails the one for failApps as an unreachable bucket would.
+// The barrier opens once: when one of the first four finishes, the next
+// account can bring the count back to four with full already closed.
+type slowAppListStore struct {
+	release.Store
+	failApps string
+	mu       sync.Mutex
+	inFlight int
+	most     int
+	opened   bool
+	full     chan struct{}
+}
+
+func (s *slowAppListStore) ListDirs(ctx context.Context, prefix string) ([]string, error) {
+	if prefix == "apps/" || !strings.HasPrefix(prefix, "apps/") || strings.Count(prefix, "/") != 2 {
+		return s.Store.ListDirs(ctx, prefix)
+	}
+	s.mu.Lock()
+	s.inFlight++
+	s.most = max(s.most, s.inFlight)
+	if s.inFlight == 4 && !s.opened {
+		s.opened = true
+		close(s.full)
+	}
+	s.mu.Unlock()
+	defer func() { s.mu.Lock(); s.inFlight--; s.mu.Unlock() }()
+	select {
+	case <-s.full:
+	case <-time.After(time.Second):
+	}
+	if prefix == "apps/"+s.failApps+"/" {
+		return nil, errors.New("bucket unreachable for this account")
+	}
+	return s.Store.ListDirs(ctx, prefix)
+}
+
+// Fable R3 P2-1: the report walks accounts four at a time under the door's
+// deadline, and still answers every account, each account's rows together,
+// in the order the sequential walk gave (the console's accounts, then the
+// bucket-only ones sorted), with an account it cannot list as an error row.
+func TestSystemDigestsDoorWalksAccountsInParallelInOrder(t *testing.T) {
+	fx := newDigestsFixture(t)
+	ctx := context.Background()
+	strangers := []string{"zqa", "zqb", "zqc", "zqd", "zqe", "zqf", "zqg", "zqh", "zqj"}
+	for _, acct := range strangers {
+		legacy := release.ChannelPointer{Schema: 1, App: "shop", Channel: "stable", Version: "v1", PromotedAt: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)}
+		payload, _ := json.MarshalIndent(legacy, "", "  ")
+		b64 := base64.StdEncoding.EncodeToString(payload)
+		wire, _ := json.Marshal(map[string]string{"payload": b64, "sig": base64.StdEncoding.EncodeToString(ed25519.Sign(fx.priv, []byte(b64)))})
+		if _, err := fx.store.Put(ctx, release.ChannelKey(acct, "shop", "stable"), wire, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	slow := &slowAppListStore{Store: fx.srv.cfg.Releases, failApps: "zqd", full: make(chan struct{})}
+	fx.srv.cfg.Releases = slow
+	st, out := getRaw(t, fx.ts.URL+"/api/cli/system/pointer-digests", fx.operator)
+	if st != http.StatusOK {
+		t.Fatalf("report: %d %s", st, out)
+	}
+	var rep struct {
+		Accounts []struct{ Account, Error string }        `json:"accounts"`
+		Repairs  []struct{ Account, App, Channel string } `json:"repairs"`
+	}
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("report body %s: %v", out, err)
+	}
+	accts, err := fx.st.Accounts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	for _, a := range accts {
+		want = append(want, a.Sqid)
+	}
+	want = append(want, strangers...)
+	var got []string
+	for _, a := range rep.Accounts {
+		got = append(got, a.Account)
+		wantErr := ""
+		if a.Account == "zqd" {
+			wantErr = fmt.Sprintf(textBucketListApps, "zqd", "bucket unreachable for this account")
+		}
+		if a.Error != wantErr {
+			t.Fatalf("%s's row error = %q, want %q", a.Account, a.Error, wantErr)
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("account rows = %v, want %v", got, want)
+	}
+	var repaired []string
+	for _, r := range rep.Repairs {
+		if strings.HasPrefix(r.Account, "zq") {
+			repaired = append(repaired, r.Account)
+		}
+	}
+	wantRepaired := slices.DeleteFunc(slices.Clone(strangers), func(a string) bool { return a == "zqd" })
+	if !slices.Equal(repaired, wantRepaired) {
+		t.Fatalf("bucket-only repairs = %v, want %v", repaired, wantRepaired)
+	}
+	if slow.most < 2 || slow.most > 4 {
+		t.Fatalf("at most %d account walks ran at once, want 2 to 4", slow.most)
 	}
 }

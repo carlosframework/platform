@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -136,6 +138,63 @@ func TestPrintSystemStatusShowsRootsHoldAsHeldNotFailed(t *testing.T) {
 	for _, failed := range []string{"refused", "rolled-back", "rollback-failed"} {
 		if strings.Contains(out, failed) {
 			t.Fatalf("a hold reads as %q:\n%s", failed, out)
+		}
+	}
+}
+
+// `carlos system hold` and `carlos system release` send
+// allow_below_hold_edit_floor: true with --allow-below-hold-edit-floor and
+// leave the key out without it, so a request without the flag is the one a
+// console from before the floor accepts.
+func TestSystemHoldAndReleaseSendTheHoldEditFloorOverride(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CARLOS_CONSOLE", "")
+	t.Setenv("CARLOS_DEPLOYMENT_BUCKET", "")
+	t.Setenv("CARLOS_DEPLOYMENT_DIR", "")
+	t.Chdir(t.TempDir())
+	creds := filepath.Join(home, "carlos-credentials")
+	t.Setenv("CARLOS_CREDENTIALS", creds)
+	bodies := map[string][]map[string]any{}
+	mux := http.NewServeMux()
+	for door, path := range map[string]string{"hold": "/api/cli/system/hold", "release": "/api/cli/system/hold/release"} {
+		mux.HandleFunc("POST "+path, func(w http.ResponseWriter, r *http.Request) {
+			var in map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				t.Errorf("%s: %v", door, err)
+			}
+			bodies[door] = append(bodies[door], in)
+			json.NewEncoder(w).Encode(map[string]any{"channel": "stable", "box": "pi/a", "holds": []any{}})
+		})
+	}
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+	writeTestCredential(t, creds, ts.URL)
+	captureStdout(t)
+	flag := "--" + release.SystemHoldEditFloorOverrideFlag
+	for _, usage := range []string{systemHoldUsage, systemReleaseUsage} {
+		if !strings.Contains(usage, flag) || !strings.Contains(usage, "before "+release.SystemMovedAtFloor) {
+			t.Errorf("usage %q does not name %s and the floor %s", usage, flag, release.SystemMovedAtFloor)
+		}
+	}
+	for _, args := range [][]string{{"--box", "pi/a", flag}, {"--box", "pi/a"}} {
+		if err := runSystemHold(args); err != nil {
+			t.Fatalf("hold %v: %v", args, err)
+		}
+		if err := runSystemRelease(args); err != nil {
+			t.Fatalf("release %v: %v", args, err)
+		}
+	}
+	for _, door := range []string{"hold", "release"} {
+		got := bodies[door]
+		if len(got) != 2 {
+			t.Fatalf("%s: %d requests, want 2", door, len(got))
+		}
+		if got[0]["allow_below_hold_edit_floor"] != true {
+			t.Errorf("%s with %s sent %v", door, flag, got[0])
+		}
+		if _, ok := got[1]["allow_below_hold_edit_floor"]; ok {
+			t.Errorf("%s without %s sent %v", door, flag, got[1])
 		}
 	}
 }

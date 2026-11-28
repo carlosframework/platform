@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -142,7 +143,24 @@ type ChannelDigestState struct {
 	HistoryMissing int       `json:"history_missing"`
 	Straggler      bool      `json:"straggler"`
 	Err            string    `json:"error,omitempty"`
+	// Unbound is a pointer signed before the account binding: it names no
+	// account, and every box that acts on a pointer refuses it
+	// (ErrPointerUnbound, hunt H3-M8). The line is still filled in from the
+	// pointer, so the channel can be repaired by name.
+	Unbound bool `json:"unbound,omitempty"`
+	// NoRecord is a head that signs no digest and has no promotion record
+	// with one: a fresh or replaced box refuses to stage it, since nothing
+	// binds its bytes (stagePointerHead, hunt H3-M1). RecordErr is a record
+	// that could not be read, so whether it binds is unknown.
+	NoRecord  bool   `json:"no_record,omitempty"`
+	RecordErr string `json:"record_error,omitempty"`
 }
+
+// NeedsRepair reports whether a fresh or replaced box would refuse this
+// channel's head: an account-less pointer, or a digestless head with no
+// promotion record to bind it. The rollout of the account binding waits on
+// no channel needing one.
+func (st ChannelDigestState) NeedsRepair() bool { return st.Unbound || st.NoRecord }
 
 // DigestStateOf is a verified pointer's line. A straggler is a pointer
 // without digests signed after the marker went on: an old writer is still in
@@ -155,13 +173,54 @@ func DigestStateOf(p *ChannelPointer, marker *DigestMarker) ChannelDigestState {
 			st.HistoryMissing++
 		}
 	}
-	st.Straggler = marker != nil && !st.HeadDigest && p.PromotedAt.After(marker.At)
+	// The marker is stamped to the second and a pointer to the millisecond
+	// (pointerStampGrain), so the pointer's stamp is compared at the
+	// marker's resolution: a pointer signed in the second the marker went on
+	// is not after it, as when both were whole seconds.
+	st.Straggler = marker != nil && !st.HeadDigest && p.PromotedAt.Truncate(time.Second).After(marker.At)
 	return st
+}
+
+// BucketAccounts is every account directory under apps/ in the deployment
+// bucket, and BucketApps every app directory under one account: the
+// inventory the repair listing walks (Astra round 2, finding 2), whatever a
+// console's database knows. A box reads a head by its bucket key, so an app
+// shipped straight to the bucket, with no console row, or one the console
+// has trashed or forgotten, holds heads a fresh box refuses like any other.
+// A name that is not a valid account or app is skipped: no box builds a key
+// from one. A listing that fails is an error, never a shorter inventory.
+func BucketAccounts(ctx context.Context, s Store) ([]string, error) {
+	return bucketDirNames(ctx, s, "apps/", ValidAccount)
+}
+
+// BucketApps: see BucketAccounts.
+func BucketApps(ctx context.Context, s Store, acct string) ([]string, error) {
+	return bucketDirNames(ctx, s, "apps/"+acct+"/", ValidApp)
+}
+
+func bucketDirNames(ctx context.Context, s Store, prefix string, valid func(string) bool) ([]string, error) {
+	dirs, err := s.ListDirs(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, d := range dirs {
+		name := strings.TrimSuffix(strings.TrimPrefix(d, prefix), "/")
+		if valid(name) {
+			out = append(out, name)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
 }
 
 // DigestReport is every channel of one app, plus the account's marker. A
 // pointer that cannot be read or does not verify is never skipped: it comes
-// back as a line with Err set, its state unknown.
+// back as a line with Err set, its state unknown. It reports, with or
+// without the marker, the heads a fresh or replaced box would refuse
+// (NeedsRepair): an account-less pointer, and a digestless head with no
+// promotion record. The rollout of the account binding (hunt H3-M8) waits
+// on none being left.
 func DigestReport(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app string) ([]ChannelDigestState, *DigestMarker, error) {
 	marker, err := ReadDigestMarker(ctx, s, pub, acct)
 	if err != nil {
@@ -178,12 +237,33 @@ func DigestReport(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app
 		if !ok || name == "" {
 			continue
 		}
-		p, err := Channel(ctx, s, pub, acct, app, name)
+		// Read as the write verbs read a head (verifyPredecessor): an
+		// account-less pointer is a line to repair, not an unreadable one.
+		raw, _, err := GetQualified(ctx, s, ChannelKey(acct, app, name))
+		var p *ChannelPointer
+		if err == nil {
+			p, err = verifyPredecessor(pub, raw, acct, app, name)
+		}
 		if err != nil {
 			out = append(out, ChannelDigestState{Channel: name, Err: fmt.Sprintf("%s: %v", ChannelKey(acct, app, name), err)})
 			continue
 		}
-		out = append(out, DigestStateOf(p, marker))
+		st := DigestStateOf(p, marker)
+		st.Unbound = p.Account == ""
+		if !st.HeadDigest {
+			// The record recordBinding would bind the head to: none, or
+			// one without a digest, is a repair; one that cannot be read
+			// is unknown (never read as "no record").
+			rec, recErr := ReadPromotionRecord(ctx, s, pub, acct, app, p.Version)
+			switch {
+			case recErr == nil && rec.ManifestDigest != "":
+			case recErr == nil || errors.Is(recErr, ErrNoPromotionRecord):
+				st.NoRecord = true
+			default:
+				st.RecordErr = fmt.Sprintf("%s: promotion record for %s: %v", ChannelKey(acct, app, name), p.Version, recErr)
+			}
+		}
+		out = append(out, st)
 	}
 	return out, marker, nil
 }

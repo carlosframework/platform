@@ -202,10 +202,75 @@ func (s *Server) refuseHoldsWithReservations(ctx context.Context) error {
 	return nil
 }
 
+// holdEditReadersBelowFloor names each box on channel whose release is
+// below release.SystemMovedAtFloor, as "<box> runs <release>": a box that
+// reads a hold edit as a new promote (SystemMovedAtFloor's comment). A box
+// that has stopped reporting still counts on its last report, named with
+// "(not reporting)": it may still read the channel, or come back after the
+// edit, so silence is not a compatible reader. It stops counting when it
+// reports at or above the floor, or is taken out: a fleet box its registry
+// row holds detached, a platform group member that has departed
+// (activeStatusRows). A box on another channel is left out. complete is
+// false when any heartbeat listed could not be read, so a box went
+// unjudged; a fleet whose heartbeats cannot be read at all is an error.
+func (s *Server) holdEditReadersBelowFloor(ctx context.Context, channel string) (old []string, complete bool, err error) {
+	boxes, fleets, _, complete, err := s.systemBoxesInventory(ctx, true, true)
+	if err != nil {
+		return nil, false, err
+	}
+	now := time.Now()
+	for i, b := range boxes {
+		follows, running := release.RungStable, ""
+		if b.Metrics != nil {
+			running = b.Metrics.Release
+			if b.Metrics.SystemChannel != "" {
+				follows = b.Metrics.SystemChannel
+			}
+		}
+		if follows != channel || release.SystemHoldEditsReadBy(running) {
+			continue
+		}
+		if running == "" {
+			running = "an unknown release"
+		}
+		name := release.SystemHoldBox(fleets[i], b.Label) + " runs " + running
+		if status.BoxStale(b, now, status.SnapshotPeriod) {
+			name += " (not reporting)"
+		}
+		old = append(old, name)
+	}
+	return old, complete, nil
+}
+
+// holdEditFloorNamed caps how many boxes the refusal lists.
+const holdEditFloorNamed = 10
+
+// holdEditFloorRefusal is the hold and release doors' answer while a box
+// on channel is below release.SystemMovedAtFloor.
+func holdEditFloorRefusal(channel string, old []string) holdRefusal {
+	named := old
+	more := ""
+	if len(named) > holdEditFloorNamed {
+		named = old[:holdEditFloorNamed]
+		more = fmt.Sprintf(" and %d more", len(old)-holdEditFloorNamed)
+	}
+	return holdRefusal{http.StatusConflict, "nothing was changed. a box on " + channel + " running a release before " + release.SystemMovedAtFloor +
+		" takes any hold change for a new update, and tries again an update it rolled back: " + strings.Join(named, "; ") + more + ". " +
+		"update those boxes to " + release.SystemMovedAtFloor + " or later first, or pass --" + release.SystemHoldEditFloorOverrideFlag + " to change the holds anyway"}
+}
+
+// holdEditInventoryRefusal is the hold and release doors' answer when a
+// heartbeat could not be read, so a box on channel could not be judged.
+func holdEditInventoryRefusal(channel string) holdRefusal {
+	return holdRefusal{http.StatusConflict, "nothing was changed. some box heartbeats could not be read, so it is not known whether every box on " + channel + " runs " + release.SystemMovedAtFloor +
+		" or later. pass --" + release.SystemHoldEditFloorOverrideFlag + " to change the holds anyway"}
+}
+
 // writeSystemHolds is the hold and release doors' shared write: the slot,
-// the activation check, the holds-only rewrite, the audit row and the
-// serial bump that makes boxes read it in seconds.
-func (s *Server) writeSystemHolds(ctx context.Context, addr, channel, action, detail string, edit func([]release.SystemHold) ([]release.SystemHold, error)) error {
+// the activation check, the moved_at floor (allowOld is the operator's
+// override), the holds-only rewrite, the audit row and the serial bump
+// that makes boxes read it in seconds.
+func (s *Server) writeSystemHolds(ctx context.Context, addr, channel, action, detail string, allowOld bool, edit func([]release.SystemHold) ([]release.SystemHold, error)) error {
 	component := release.SystemComponentRouter
 	id, busy := s.claimSystemChannelForHold(component, channel)
 	if busy != "" {
@@ -214,6 +279,27 @@ func (s *Server) writeSystemHolds(ctx context.Context, addr, channel, action, de
 	defer s.releaseSystemChannel(component, channel, id)
 	if err := s.refuseHoldsWithReservations(ctx); err != nil {
 		return err
+	}
+	// The override skips the floor, not the reading: what it overrode goes
+	// on the audit row.
+	old, complete, err := s.holdEditReadersBelowFloor(ctx, channel)
+	switch {
+	case err != nil && !allowOld:
+		return fmt.Errorf("reading the box heartbeats to check every box on %s can read a hold change: %w", channel, err)
+	case err != nil:
+		detail += "; override: allowed below " + release.SystemMovedAtFloor + " without reading every box (" + err.Error() + ")"
+	case len(old) > 0 && !allowOld:
+		return holdEditFloorRefusal(channel, old)
+	case !complete && !allowOld:
+		return holdEditInventoryRefusal(channel)
+	case len(old) > 0 || !complete:
+		detail += "; override: allowed below " + release.SystemMovedAtFloor
+		if len(old) > 0 {
+			detail += " (" + strings.Join(old, "; ") + ")"
+		}
+		if !complete {
+			detail += " with an incomplete box inventory: some box heartbeats could not be read"
+		}
 	}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
@@ -230,15 +316,18 @@ func (s *Server) writeSystemHolds(ctx context.Context, addr, channel, action, de
 	case lastErr != nil:
 		return lastErr
 	}
+	// The write stands from here, so its audit row, with any override,
+	// goes in before anything else can fail.
+	s.auditSystem(addr, action, detail)
 	// After the write, the reservations check again: a host floor or
 	// roster that started between the first check and the write would
 	// otherwise sit beside this hold. Its writer clears holds it finds
 	// after its own write, so one side always sees the other; this side
-	// takes its hold back.
+	// takes its hold back. A failed check gets its own row.
 	if err := s.afterHoldWrite(ctx, "hold"); err != nil {
+		s.auditSystem(addr, action, "after the write: "+err.Error())
 		return err
 	}
-	s.auditSystem(addr, action, detail)
 	s.bumpSerial(ctx)
 	return nil
 }
@@ -286,6 +375,8 @@ func (s *Server) handleAPISystemHold(w http.ResponseWriter, r *http.Request) {
 		Boxes   []string `json:"boxes"`
 		For     string   `json:"for"`
 		Reason  string   `json:"reason"`
+		// AllowBelowHoldEditFloor is --allow-below-hold-edit-floor.
+		AllowBelowHoldEditFloor bool `json:"allow_below_hold_edit_floor"`
 	}
 	addr, ok := s.systemHoldDoor(w, r, &in)
 	if !ok || !validHoldChannel(w, in.Channel) {
@@ -309,7 +400,7 @@ func (s *Server) handleAPISystemHold(w http.ResponseWriter, r *http.Request) {
 		for i, h := range holds {
 			names[i] = h.Box()
 		}
-		err = s.writeSystemHolds(r.Context(), addr, in.Channel, "system-hold", "held "+strings.Join(names, ", ")+" on "+in.Channel+" for "+length.String(),
+		err = s.writeSystemHolds(r.Context(), addr, in.Channel, "system-hold", "held "+strings.Join(names, ", ")+" on "+in.Channel+" for "+length.String(), in.AllowBelowHoldEditFloor,
 			func(have []release.SystemHold) ([]release.SystemHold, error) {
 				merged := release.MergeSystemHolds(have, holds)
 				if len(merged) > release.SystemHoldsMax {
@@ -337,6 +428,8 @@ func (s *Server) handleAPISystemRelease(w http.ResponseWriter, r *http.Request) 
 	var in struct {
 		Channel string `json:"channel"`
 		Box     string `json:"box"`
+		// AllowBelowHoldEditFloor is --allow-below-hold-edit-floor.
+		AllowBelowHoldEditFloor bool `json:"allow_below_hold_edit_floor"`
 	}
 	addr, ok := s.systemHoldDoor(w, r, &in)
 	if !ok || !validHoldChannel(w, in.Channel) {
@@ -348,7 +441,7 @@ func (s *Server) handleAPISystemRelease(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	box := release.SystemHoldBox(fleet, label)
-	err = s.writeSystemHolds(r.Context(), addr, in.Channel, "system-release", "released "+box+" on "+in.Channel,
+	err = s.writeSystemHolds(r.Context(), addr, in.Channel, "system-release", "released "+box+" on "+in.Channel, in.AllowBelowHoldEditFloor,
 		func(have []release.SystemHold) ([]release.SystemHold, error) {
 			var kept []release.SystemHold
 			for _, h := range have {

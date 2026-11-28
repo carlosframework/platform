@@ -3720,6 +3720,15 @@ A hold lasts 2 hours unless you pass `--for`, and at most 24 hours, so a forgott
 
 Every console that can write the channel must run a release with holds before you rely on them: an older console drops every hold when it updates or rolls back the channel. Holds are not available on a deployment that reserves each platform update for its boxes: `update --hold`, `hold` and `release` are refused there.
 
+A box running a release before v0.44.0 takes any hold change for a new update. If it rolled that update back, it tries it again, once for every change. So `carlos system hold` and `carlos system release` are refused while a box on the channel runs a release before v0.44.0, and the refusal names those boxes. To move a channel with older boxes onto holds:
+
+1. Stop changing holds on the channel.
+2. Update every console that writes the channel to v0.44.0 or later.
+3. Update every box on the channel with `carlos system update`, changing no holds in between.
+4. Use holds again once `carlos system status` shows every box on the channel at v0.44.0 or later.
+
+`--allow-below-hold-edit-floor` changes the holds anyway. The console's audit log records that it was used and which boxes were older.
+
 #### Cancel an unpublished activation
 
 If an unpublished platform update holds its channel, an ops account owner or

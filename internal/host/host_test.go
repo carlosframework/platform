@@ -1493,16 +1493,19 @@ type wireWrapper struct {
 
 // writeBackdatedPointer signs and writes a channel pointer with an
 // arbitrary PromotedAt directly to key release.ChannelKey(acct, app,
-// channel), bypassing Promote's clock stamp.
+// channel), bypassing Promote's clock stamp. It names its account, as every
+// pointer signPointer writes does: one without is refused on read (hunt
+// H3-M8, release.ErrPointerUnbound).
 func writeBackdatedPointer(t *testing.T, s release.Store, priv ed25519.PrivateKey, acct, app, channel, version string, promotedAt time.Time) {
 	t.Helper()
 	p := struct {
 		Schema     int       `json:"schema"`
+		Account    string    `json:"account"`
 		App        string    `json:"app"`
 		Channel    string    `json:"channel"`
 		Version    string    `json:"version"`
 		PromotedAt time.Time `json:"promoted_at"`
-	}{Schema: 1, App: app, Channel: channel, Version: version, PromotedAt: promotedAt}
+	}{Schema: 1, Account: acct, App: app, Channel: channel, Version: version, PromotedAt: promotedAt}
 	payload, err := json.Marshal(p)
 	if err != nil {
 		t.Fatalf("marshal backdated pointer: %v", err)

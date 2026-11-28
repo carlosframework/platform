@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -33,8 +34,9 @@ func holdFor(fleet, label string, setAt time.Time, d time.Duration) SystemHold {
 	return SystemHold{Fleet: fleet, Label: label, SetBy: "ops@example.com", SetAt: setAt, Until: setAt.Add(d)}
 }
 
-// TestSetSystemHoldsIsNotAPromotion: a holds-only rewrite keeps PromotedAt
-// and every other field, so no box sees a new promotion in it.
+// TestSetSystemHoldsIsNotAPromotion: a holds-only rewrite keeps the
+// promote's stamp (Moved) and every other field, so no box sees a new
+// promotion in it, and signs its own strictly later PromotedAt.
 func TestSetSystemHoldsIsNotAPromotion(t *testing.T) {
 	priv, pub := testKeys(t)
 	s := NewDirStore(t.TempDir())
@@ -58,14 +60,60 @@ func TestSetSystemHoldsIsNotAPromotion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !after.PromotedAt.Equal(promoted) || !got.PromotedAt.Equal(promoted) {
-		t.Fatalf("PromotedAt = %v, want %v kept: a holds-only rewrite must not read as a promote", after.PromotedAt, promoted)
+	if !after.Moved().Equal(promoted) || !got.Moved().Equal(promoted) {
+		t.Fatalf("Moved = %v, want %v kept: a holds-only rewrite must not read as a promote", after.Moved(), promoted)
+	}
+	// A new head all the same, strictly after the one it replaced: a box
+	// whose floor admitted the old bytes admits these (RC-merge P1).
+	if !after.PromotedAt.After(before.PromotedAt) {
+		t.Fatalf("PromotedAt = %v, want strictly after %v: other bytes at an admitted stamp are a replay to every box", after.PromotedAt, before.PromotedAt)
 	}
 	if len(after.Holds) != 1 || after.Holds[0].Box() != "fleet-a/box-1" {
 		t.Fatalf("holds = %+v", after.Holds)
 	}
 	if !sameSystemMoveExceptHolds(before, after) {
 		t.Fatalf("a holds-only rewrite changed more than the holds:\nbefore %+v\nafter  %+v", before, after)
+	}
+	// A second rewrite keeps the promote's stamp, not the first rewrite's.
+	again, err := SetSystemHolds(ctx, s, RootSigner(priv), "router", "stable", now, func([]SystemHold) ([]SystemHold, error) { return nil, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !again.Moved().Equal(promoted) || !again.PromotedAt.After(after.PromotedAt) || !sameSystemMoveExceptHolds(before, again) {
+		t.Fatalf("second rewrite: moved %v, promoted %v (first rewrite %v)", again.Moved(), again.PromotedAt, after.PromotedAt)
+	}
+}
+
+// TestSetSystemHoldsWritesNothingWhenTheHoldsAreUnchanged: a rewrite is a
+// new head, which an agent from before holds reads as a promote, so an edit
+// that changes nothing (ClearSystemHolds over a channel with none) writes
+// nothing.
+func TestSetSystemHoldsWritesNothingWhenTheHoldsAreUnchanged(t *testing.T) {
+	priv, _ := testKeys(t)
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	wrapper := writeOldSystemPointer(t, s, priv, SystemPointer{Component: "router", Channel: "stable", Current: testSystemRelease("v0.44.0"), Spread: "5m0s"},
+		time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC))
+	if err := ClearSystemHolds(ctx, s, RootSigner(priv), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if raw, _, _ := s.Get(ctx, SystemPointerKey("router", "stable")); !bytes.Equal(raw, wrapper) {
+		t.Fatal("clearing a channel with no holds rewrote its pointer")
+	}
+}
+
+// TestSystemPointerRefusesAMovedAtNotBeforeItsWrite: MovedAt names an
+// earlier write; one at or after the pointer's own stamp is not a pointer
+// any signer makes.
+func TestSystemPointerRefusesAMovedAtNotBeforeItsWrite(t *testing.T) {
+	priv, pub := testKeys(t)
+	at := time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)
+	for _, moved := range []time.Time{at, at.Add(time.Second)} {
+		s := NewDirStore(t.TempDir())
+		writeOldSystemPointer(t, s, priv, SystemPointer{Component: "router", Channel: "stable", Current: testSystemRelease("v0.44.0"), Spread: "5m0s", MovedAt: moved}, at)
+		if _, _, err := GetSystemPointer(context.Background(), s, pub, "router", "stable"); !errors.Is(err, ErrBadSystemPointer) {
+			t.Fatalf("moved_at %v on a write at %v: err = %v, want ErrBadSystemPointer", moved, at, err)
+		}
 	}
 }
 
@@ -189,6 +237,29 @@ func TestSystemHoldInForceAndHonoured(t *testing.T) {
 	for box, ok := range map[string]bool{"fleet-a/box-1": true, "box-1": true, "a/b/c": false, "/box": false, "Fleet/box": false, "": false} {
 		if _, _, err := ParseSystemHoldBox(box); (err == nil) != ok {
 			t.Errorf("ParseSystemHoldBox(%q) err = %v, want ok=%v", box, err, ok)
+		}
+	}
+}
+
+// TestSystemMovedAtFloorIsPinned: the floor under hold edits is the first
+// release containing moved_at, never below the holds floor (a box that
+// honours holds but keys on PromotedAt is exactly the one it keeps out),
+// and the override's help names it.
+func TestSystemMovedAtFloorIsPinned(t *testing.T) {
+	if SystemMovedAtFloor != "v0.44.0" {
+		t.Fatalf("SystemMovedAtFloor = %s: move it only to the first release containing moved_at", SystemMovedAtFloor)
+	}
+	floor, ok1 := ParseReleaseVersion(SystemMovedAtFloor)
+	holds, ok2 := ParseReleaseVersion(SystemHoldsFloor)
+	if !ok1 || !ok2 || floor.Compare(holds) < 0 {
+		t.Fatalf("SystemMovedAtFloor %s is below SystemHoldsFloor %s", SystemMovedAtFloor, SystemHoldsFloor)
+	}
+	if !strings.Contains(SystemHoldEditFloorOverrideUsage, SystemMovedAtFloor) {
+		t.Fatalf("the override's help %q does not name the floor %s", SystemHoldEditFloorOverrideUsage, SystemMovedAtFloor)
+	}
+	for build, want := range map[string]bool{SystemMovedAtFloor: true, "v9.0.0": true, "v0.43.11": false, "dev": false, "": false, "3f3dbc1f": false} {
+		if got := SystemHoldEditsReadBy(build); got != want {
+			t.Errorf("SystemHoldEditsReadBy(%q) = %v, want %v", build, got, want)
 		}
 	}
 }

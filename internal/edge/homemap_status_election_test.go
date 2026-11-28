@@ -89,11 +89,18 @@ func TestStatusElectsTheSameHomeAsTheEdge(t *testing.T) {
 				"box-a": public("box-a", "192.0.2.1", `"role":"home","stamp":3,`+owner+`,`+block("/assets/", "aaaaaaaaaaaaaaaa", 1761381000)),
 				"box-b": public("box-b", "192.0.2.2", `"role":"home","stamp":3,`+owner+`,`+block("/img/", "bbbbbbbbbbbbbbbb", 1761382800)),
 			}, "box-a", "box-a", "box-a"},
-		{"key order is the bucket key's, not the box field's",
+		{"key order is the bucket key's",
+			map[string]string{
+				"aaa": public("aaa", "192.0.2.1", `"role":"home",`+owner+`,`+block("/assets/", "aaaaaaaaaaaaaaaa", 1761381000)),
+				"zzz": public("zzz", "192.0.2.2", `"role":"home",`+owner+`,`+block("/img/", "bbbbbbbbbbbbbbbb", 1761382800)),
+			}, "aaa", "aaa", "aaa"},
+		// A body whose box is not its key's is read by neither (hunt
+		// H3-M4): the edge carries no parse of it, and the door's snapshot
+		// is incomplete, which the door shows as unknown.
+		{"a body naming another box than its key is no file to either",
 			map[string]string{
 				"aaa": public("zed", "192.0.2.1", `"role":"home",`+owner+`,`+block("/assets/", "aaaaaaaaaaaaaaaa", 1761381000)),
-				"zzz": public("amy", "192.0.2.2", `"role":"home",`+owner+`,`+block("/img/", "bbbbbbbbbbbbbbbb", 1761382800)),
-			}, "zed", "zed", "zed"},
+			}, "", "", unknown},
 		{"a role this build does not know takes no part",
 			map[string]string{
 				"box-a": public("box-a", "192.0.2.1", `"role":"home","stamp":1,`+owner+`,`+block("/assets/", "aaaaaaaaaaaaaaaa", 1761381000)),
@@ -150,14 +157,18 @@ func TestStatusElectsTheSameHomeAsTheEdge(t *testing.T) {
 				}
 
 				snap, err := edgesfile.ReadSnapshot(context.Background(), s)
-				if err != nil || !snap.Complete {
-					t.Fatalf("ReadSnapshot = complete %v, %v", snap.Complete, err)
+				if err != nil {
+					t.Fatalf("ReadSnapshot: %v", err)
 				}
+				// An incomplete snapshot is unknown at the door
+				// (console homeAssets).
 				door := unknown
-				won, split, err := edgesfile.ElectHomesForEveryReader(snap.Files)
 				var doorAssets *edgesfile.HostAssets
-				if err == nil && !split[host] {
-					door, doorAssets = won[host].Box, won[host].Assets
+				if snap.Complete {
+					won, split, err := edgesfile.ElectHomesForEveryReader(snap.Files)
+					if err == nil && !split[host] {
+						door, doorAssets = won[host].Box, won[host].Assets
+					}
 				}
 				if door == unknown {
 					if row.door != unknown {

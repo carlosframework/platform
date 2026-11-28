@@ -24,16 +24,18 @@ import (
 // type, so the two cannot drift.
 type systemHoldRow = release.SystemHoldReport
 
-const systemHoldUsage = `usage: carlos system hold --channel <canary|stable> --box <fleet>/<label> [--box ...] [--for 2h] [--reason "..."]
+const systemHoldUsage = `usage: carlos system hold --channel <canary|stable> --box <fleet>/<label> [--box ...] [--for 2h] [--reason "..."] [--allow-below-hold-edit-floor]
 
 Holds boxes on the release they run now. A held box does not start a
 platform update until the hold is released (carlos system release) or
 ends. --for defaults to 2h and is at most 24h. Run it again to refresh a
-hold. A platform box is named by its label alone.`
+hold. A platform box is named by its label alone. The console refuses
+while a box on the channel runs a release before v0.44.0.`
 
-const systemReleaseUsage = `usage: carlos system release --channel <canary|stable> --box <fleet>/<label>
+const systemReleaseUsage = `usage: carlos system release --channel <canary|stable> --box <fleet>/<label> [--allow-below-hold-edit-floor]
 
-Removes a box's hold, so the box can take the channel's release.`
+Removes a box's hold, so the box can take the channel's release. The
+console refuses while a box on the channel runs a release before v0.44.0.`
 
 // holdBoxes is a repeatable flag that also splits on commas.
 type holdBoxes []string
@@ -77,6 +79,7 @@ func runSystemHold(args []string) error {
 	fs.Var(&boxes, "box", "a box to hold: <fleet>/<label>, or a platform box's label; repeat it, or separate boxes with commas")
 	length := fs.String("for", "2h", "how long the hold lasts, at most 24h")
 	reason := fs.String("reason", "", "why, shown in carlos system status")
+	allowOld := fs.Bool(release.SystemHoldEditFloorOverrideFlag, false, release.SystemHoldEditFloorOverrideUsage)
 	fs.Usage = flagUsage(fs, systemHoldUsage)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -87,9 +90,12 @@ func runSystemHold(args []string) error {
 	if fs.NArg() != 0 || len(boxes) == 0 {
 		return errors.New(systemHoldUsage)
 	}
+	in := map[string]any{"channel": *channel, "boxes": []string(boxes), "for": *length, "reason": *reason}
+	if *allowOld {
+		in["allow_below_hold_edit_floor"] = true
+	}
 	sess := requireDeployAPISession(*consoleFlag)
-	st, body, err := sess.postJSON(context.Background(), "/api/cli/system/hold",
-		map[string]any{"channel": *channel, "boxes": []string(boxes), "for": *length, "reason": *reason})
+	st, body, err := sess.postJSON(context.Background(), "/api/cli/system/hold", in)
 	if err != nil {
 		return err
 	}
@@ -130,6 +136,7 @@ func runSystemRelease(args []string) error {
 	consoleFlag := consoleOption(fs, "console origin (default: the only logged-in one)")
 	channel := fs.String("channel", "stable", "canary or stable")
 	box := fs.String("box", "", "the held box: <fleet>/<label>, or a platform box's label")
+	allowOld := fs.Bool(release.SystemHoldEditFloorOverrideFlag, false, release.SystemHoldEditFloorOverrideUsage)
 	fs.Usage = flagUsage(fs, systemReleaseUsage)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -143,8 +150,12 @@ func runSystemRelease(args []string) error {
 	if _, _, err := release.ParseSystemHoldBox(*box); err != nil {
 		return err
 	}
+	in := map[string]any{"channel": *channel, "box": *box}
+	if *allowOld {
+		in["allow_below_hold_edit_floor"] = true
+	}
 	sess := requireDeployAPISession(*consoleFlag)
-	st, body, err := sess.postJSON(context.Background(), "/api/cli/system/hold/release", map[string]any{"channel": *channel, "box": *box})
+	st, body, err := sess.postJSON(context.Background(), "/api/cli/system/hold/release", in)
 	if err != nil {
 		return err
 	}

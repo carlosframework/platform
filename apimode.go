@@ -1655,6 +1655,9 @@ type apiDigestAccount struct {
 	On      bool   `json:"on"`
 	Since   string `json:"since"`
 	Error   string `json:"error"`
+	// BucketOnly is an account the bucket holds and the console does not:
+	// listed for its heads, never one a marker request reached.
+	BucketOnly bool `json:"bucket_only"`
 }
 type apiDigestChannel struct {
 	Account   string `json:"account"`
@@ -1662,10 +1665,6 @@ type apiDigestChannel struct {
 	Channel   string `json:"channel"`
 	Version   string `json:"version"`
 	Straggler bool   `json:"straggler"`
-}
-type apiPointerDigests struct {
-	Accounts []apiDigestAccount `json:"accounts"`
-	Channels []apiDigestChannel `json:"channels"`
 }
 
 // pointerDigests reads the pointer-digest report (verb ""), or turns the

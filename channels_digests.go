@@ -41,6 +41,68 @@ const (
 	textUnknownAccount = "no account %s on this console, so nothing was changed for it"
 )
 
+// The repair listing (hunt H3-M8 and H3-M1, fix round 1). Not yet through
+// copy review.
+const (
+	textRepairHeader   = "ACCOUNT\tAPP\tCHANNEL\tVERSION\tREPAIR"
+	textRepairUnbound  = "no account: promote this version again"
+	textRepairNoRecord = "no promotion record: carlos releases authorize"
+	textRepairNone     = "no channel needs a repair: a new or replaced box accepts every head"
+	textRepairUnknown  = "this console does not list repairs: upgrade it, or ask the bucket directly"
+)
+
+// apiDigestRepair is a channel whose head a fresh or replaced box would
+// refuse: Unbound (signed before the account binding) or NoRecord (no digest
+// and no promotion record to bind it).
+type apiDigestRepair struct {
+	Account  string `json:"account"`
+	App      string `json:"app"`
+	Channel  string `json:"channel"`
+	Version  string `json:"version"`
+	Unbound  bool   `json:"unbound"`
+	NoRecord bool   `json:"no_record"`
+}
+
+// apiPointerDigests is the pointer-digest report: the console's, or one
+// built from the bucket when no console session is in use.
+type apiPointerDigests struct {
+	Accounts []apiDigestAccount `json:"accounts"`
+	Channels []apiDigestChannel `json:"channels"`
+	// Repairs is nil when the console predates the listing, never empty
+	// for that reason: an empty list is a clean answer.
+	Repairs *[]apiDigestRepair `json:"repairs"`
+}
+
+// repairCell is the repair a channel needs. A head can need both: the
+// account first, since an unbound pointer is refused before its bytes are.
+func repairCell(r apiDigestRepair) string {
+	if r.Unbound {
+		return textRepairUnbound
+	}
+	return textRepairNoRecord
+}
+
+// printRepairs lists the channels whose heads a fresh or replaced box would
+// refuse, whatever the marker says. The account binding's rollout gate is
+// this list being empty on every deployment.
+func printRepairs(rep apiPointerDigests, failed bool) {
+	switch {
+	case rep.Repairs == nil:
+		fmt.Fprintln(stdout, textRepairUnknown)
+	case len(*rep.Repairs) == 0:
+		if !failed {
+			fmt.Fprintln(stdout, textRepairNone)
+		}
+	default:
+		w := newTable(stdout)
+		fmt.Fprintln(w, textRepairHeader)
+		for _, r := range *rep.Repairs {
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", r.Account, r.App, r.Channel, r.Version, repairCell(r))
+		}
+		w.Flush()
+	}
+}
+
 // resignInput is where resign reads its confirmation; tests swap it.
 var resignInput io.Reader = os.Stdin
 
@@ -145,8 +207,10 @@ func runChannelsResign(args []string) {
 // runChannelsDigests is `carlos channels digests [on|off] [--account-id <sqid>]...`.
 // Bare, it reports; on and off write or remove the emission marker. Through a
 // console these are platform-operator doors; direct-store they need the root
-// key in CARLOS_RELEASE_KEY and name each account.
-func runChannelsDigests(args []string) {
+// key in CARLOS_RELEASE_KEY and name each account. An account it could not
+// read still prints, and ends the command with exit 1 so a scripted rollout
+// gate fails closed.
+func runChannelsDigests(args []string) error {
 	fs := flag.NewFlagSet("channels digests", flag.ExitOnError)
 	var ids multiFlag
 	fs.Var(&ids, "account-id", "an account sqid; repeat for several (direct-store: required)")
@@ -211,19 +275,22 @@ func runChannelsDigests(args []string) {
 			fmt.Fprintf(stdout, textStatusOff+"\n", a.Account)
 		}
 	}
-	if len(rep.Channels) == 0 {
-		if failed {
-			return
+	printRepairs(rep, failed)
+	switch {
+	case len(rep.Channels) > 0:
+		w := newTable(stdout)
+		fmt.Fprintln(w, textStatusHeader)
+		for _, c := range rep.Channels {
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", c.Account, c.App, c.Channel, c.Version, digestCell(false, c.Straggler))
 		}
+		w.Flush()
+	case !failed:
 		fmt.Fprintln(stdout, textStatusNoneLeft)
-		return
 	}
-	w := newTable(stdout)
-	fmt.Fprintln(w, textStatusHeader)
-	for _, c := range rep.Channels {
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", c.Account, c.App, c.Channel, c.Version, digestCell(false, c.Straggler))
+	if failed {
+		return exitCode(1) // the report above names each account it could not read
 	}
-	w.Flush()
+	return nil
 }
 
 // checkNamedAccounts is the guard for an operator who named accounts: the
@@ -233,7 +300,7 @@ func checkNamedAccounts(rep apiPointerDigests, ids []string) error {
 	for _, id := range ids {
 		known := false
 		for _, a := range rep.Accounts {
-			known = known || a.Account == id
+			known = known || (a.Account == id && !a.BucketOnly)
 		}
 		if !known {
 			return fmt.Errorf(textUnknownAccount, id)
@@ -247,7 +314,7 @@ func checkNamedAccounts(rep apiPointerDigests, ids []string) error {
 // report.
 func localPointerDigests(ctx context.Context, s release.Store, verb string, ids []string) (apiPointerDigests, error) {
 	pub := publicKey()
-	var rep apiPointerDigests
+	rep := apiPointerDigests{Repairs: &[]apiDigestRepair{}}
 	for _, acct := range ids {
 		var err error
 		switch verb {
@@ -271,17 +338,13 @@ func localPointerDigests(ctx context.Context, s release.Store, verb string, ids 
 		if marker != nil {
 			row.On, row.Since = true, marker.At.UTC().Format(time.RFC3339)
 		}
-		dirs, err := s.ListDirs(ctx, "apps/"+acct+"/")
+		apps, err := release.BucketApps(ctx, s, acct)
 		if err != nil {
 			row.Error = err.Error()
 			rep.Accounts = append(rep.Accounts, row)
 			continue
 		}
-		for _, d := range dirs {
-			app := strings.TrimSuffix(strings.TrimPrefix(d, "apps/"+acct+"/"), "/")
-			if !release.ValidApp(app) {
-				continue
-			}
+		for _, app := range apps {
 			states, _, err := release.DigestReport(ctx, s, pub, acct, app)
 			if err != nil {
 				row.Error = err.Error()
@@ -297,6 +360,12 @@ func localPointerDigests(ctx context.Context, s release.Store, verb string, ids 
 					}
 				case !st.HeadDigest:
 					rep.Channels = append(rep.Channels, apiDigestChannel{Account: acct, App: app, Channel: st.Channel, Version: st.Version, Straggler: st.Straggler})
+				}
+				if st.Err == "" && st.RecordErr != "" && row.Error == "" {
+					row.Error = st.RecordErr // unknown whether it needs a repair
+				}
+				if st.Err == "" && st.NeedsRepair() {
+					*rep.Repairs = append(*rep.Repairs, apiDigestRepair{Account: acct, App: app, Channel: st.Channel, Version: st.Version, Unbound: st.Unbound, NoRecord: st.NoRecord})
 				}
 			}
 		}

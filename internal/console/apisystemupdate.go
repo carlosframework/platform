@@ -280,14 +280,26 @@ func (s *Server) systemBoxesFiltered(ctx context.Context, strict, skipRetiredGro
 // ("" for a platform box), index for index: what the update holds name a
 // box by (release.SystemHold).
 func (s *Server) systemBoxesTagged(ctx context.Context, strict, skipRetiredGroups bool) ([]status.Box, []string, bool, error) {
+	boxes, tags, partial, _, err := s.systemBoxesInventory(ctx, strict, skipRetiredGroups)
+	return boxes, tags, partial, err
+}
+
+// systemBoxesInventory is systemBoxesTagged that also says whether every
+// heartbeat listed was read (status.LoadBoxesComplete): complete is false
+// when any report, the platform's or a fleet's, failed to read, was
+// corrupt or oversize, or the listing was capped. A reader that must
+// account for every box (the hold-edit floor) refuses on it; the others
+// keep the logged skip.
+func (s *Server) systemBoxesInventory(ctx context.Context, strict, skipRetiredGroups bool) ([]status.Box, []string, bool, bool, error) {
 	reg, fleets, fleetsErr := s.systemFleets()
 	// The platform's heartbeats and each fleet's are read at once, then
 	// taken in the order they were always taken: the platform's, then the
 	// fleets in registry order. Each fleet's reports drop the boxes its
 	// registry rows hold detached (withoutDetached).
 	type read struct {
-		boxes []status.Box
-		err   error
+		boxes    []status.Box
+		complete bool
+		err      error
 	}
 	prefixes := []string{""}
 	if fleetsErr == nil {
@@ -297,7 +309,7 @@ func (s *Server) systemBoxesTagged(ctx context.Context, strict, skipRetiredGroup
 	}
 	reads := make([]read, len(prefixes))
 	forEachLimit(len(prefixes), readConcurrency, func(i int) {
-		b, _, err := s.loadBoxes(ctx, s.cfg.Releases, prefixes[i])
+		b, complete, err := s.loadBoxes(ctx, s.cfg.Releases, prefixes[i])
 		if err == nil && i > 0 {
 			fleet := fleets[i-1].Name
 			detached, derr := detachedFleetBoxes(ctx, reg, fleet)
@@ -306,11 +318,11 @@ func (s *Server) systemBoxesTagged(ctx context.Context, strict, skipRetiredGroup
 			}
 			b = withoutDetached(b, detached)
 		}
-		reads[i] = read{b, err}
+		reads[i] = read{b, complete, err}
 	})
-	boxes, err := reads[0].boxes, reads[0].err
+	boxes, complete, err := reads[0].boxes, reads[0].complete, reads[0].err
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, false, false, err
 	}
 	if skipRetiredGroups {
 		boxes = s.activeStatusRows(ctx, boxes)
@@ -319,27 +331,28 @@ func (s *Server) systemBoxesTagged(ctx context.Context, strict, skipRetiredGroup
 	if fleetsErr != nil {
 		b, partial, err := s.systemFleetsUnreadable(boxes, strict, fleetsErr)
 		if err != nil {
-			return nil, nil, false, err
+			return nil, nil, false, false, err
 		}
-		return b, tags, partial, nil
+		return b, tags, partial, complete && !partial, nil
 	}
 	partial := false
 	for i, f := range fleets {
 		fb, err := reads[i+1].boxes, reads[i+1].err
 		if err != nil {
 			if strict {
-				return nil, nil, false, fmt.Errorf("fleet %s: cannot read its box heartbeats, refusing to guess which platforms to mirror: %w", f.Name, err)
+				return nil, nil, false, false, fmt.Errorf("fleet %s: cannot read its box heartbeats, refusing to guess which platforms to mirror: %w", f.Name, err)
 			}
 			log.Printf("console: api system: fleet %s boxes: %v", f.Name, err)
 			partial = true
 			continue
 		}
+		complete = complete && reads[i+1].complete
 		boxes = append(boxes, fb...)
 		for range fb {
 			tags = append(tags, f.Name)
 		}
 	}
-	return boxes, tags, partial, nil
+	return boxes, tags, partial, complete && !partial, nil
 }
 
 // systemFleets is systemBoxes' fleet rule, shared with the size check
@@ -441,6 +454,13 @@ type systemUpdateRequest struct {
 	// --allow-below-fleet-forward-floor`: the fleet forward floor's override
 	// (fleetfloor.go), part of the request's identity too.
 	AllowBelowFleetForwardFloor bool `json:"allow_below_fleet_forward_floor"`
+	// Latest says Version is the latest public release the CLI resolved
+	// from latest.txt and the operator confirmed, not a release they typed
+	// (hunt H6-M3, fix round 1). The job promotes exactly Version, never a
+	// second resolution of the feed, and holds it to the resolved-latest
+	// floor (resolvedSystemLatestAllowed) as it does a tag it resolves
+	// itself. Without Version it means nothing.
+	Latest bool `json:"latest"`
 	// Holds are `carlos system update --hold`: boxes, "<fleet>/<label>" or
 	// a platform box's label, held in the promote's own pointer write so
 	// they never start this update (apisystemhold.go). HoldFor is --for
@@ -524,8 +544,9 @@ func (s *Server) handleAPISystemUpdate(w http.ResponseWriter, r *http.Request) {
 	// A named release below the layout floor is refused here, before a
 	// job starts, while any box reports a nested, fenced or conflict row
 	// or no layout at all (layoutguard.go). Only a named version can be
-	// judged: "the latest public release" is resolved inside the job and
-	// is never below the floor, since the floor is a past release.
+	// judged here: "the latest public release" is resolved inside the job,
+	// which judges it there (resolvedSystemLatestAllowed), since latest.txt is
+	// unsigned and can name any tag the vendor ever cut.
 	if in.Version != "" && in.Upload == "" {
 		if reason := s.layoutDowngradeBlocked(r.Context(), in.Version); reason != "" {
 			jsonError(w, http.StatusConflict, reason)
@@ -649,6 +670,11 @@ func (s *Server) runSystemUpdate(ctx context.Context, id string, job *systemJob,
 			if !publicrelease.TagRe.MatchString(tag) {
 				return fmt.Errorf("%q is not a release tag; use --file for a local build", tag)
 			}
+			if in.Version == "" || in.Latest {
+				if err := s.resolvedSystemLatestAllowed(ctx, in.Component, in.Channel, tag); err != nil {
+					return err
+				}
+			}
 			job.step("resolved %s", tag)
 			platforms, err := s.systemPlatforms(ctx)
 			if err != nil {
@@ -709,6 +735,39 @@ func (s *Server) runSystemUpdate(ctx context.Context, id string, job *systemJob,
 	// release above then finds nothing to do; it is there for the panic path.
 	s.releaseSystemChannel(in.Component, in.Channel, id)
 	job.finish(err)
+}
+
+// resolvedSystemLatestAllowed is the floor under "the latest public
+// release" (hunt H6-M3). latest.txt is unsigned, so whoever serves it can
+// name any tag the vendor ever cut, and every one of those is an authentic
+// signed release; nothing in the feed says which is newest. A resolved tag
+// below the release the channel already serves is therefore refused as a
+// steer, not a promote. The channel pointer is the console's own signed
+// record of what the channel serves, which is why it, and not the boxes'
+// heartbeats, is the floor. A step back is still available, as the deliberate
+// act it is: name the tag with --version, or run carlos system rollback.
+//
+// A channel never promoted has no floor. A current version that does not
+// parse as a release (a local build promoted with --file) places nothing,
+// so a feed tag over it goes through: that is the dev-to-release move.
+// The layout floor is judged here too, for the tag the job resolved, since
+// the handler could judge only a named one.
+func (s *Server) resolvedSystemLatestAllowed(ctx context.Context, component, channel, tag string) error {
+	cur, _, err := release.GetSystemPointer(ctx, s.cfg.Releases, s.cfg.ReleasePub, component, channel)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
+		return fmt.Errorf("reading the %s/%s pointer before resolving the latest release: %w", component, channel, err)
+	default:
+		if have, ok := release.ParseReleaseVersion(cur.Current.Version); ok && release.BelowFloor(tag, have) {
+			return fmt.Errorf("the feed's latest.txt names %s, below the %s that %s/%s already serves; a resolved latest never moves a channel back. To step back on purpose name the release with --version, or run carlos system rollback",
+				tag, cur.Current.Version, component, channel)
+		}
+	}
+	if reason := s.layoutDowngradeBlocked(ctx, tag); reason != "" {
+		return errors.New(reason)
+	}
+	return nil
 }
 
 // systemPlatforms: the distinct platforms the fleet reports; linux-arm64
@@ -1232,7 +1291,8 @@ func (s *Server) systemStatusPointers(ctx context.Context, pointers map[string]a
 			log.Printf("console: api system status: %s pointer: %v", ch, err)
 			pointers[ch] = map[string]any{"error": err.Error()}
 		default:
-			pointers[ch] = map[string]any{"version": p.Current.Version, "promoted_at": p.PromotedAt, "spread": p.Spread, "source": p.Current.Source,
+			// promoted_at is the promote's, not a later hold write's (Moved).
+			pointers[ch] = map[string]any{"version": p.Current.Version, "promoted_at": p.Moved(), "spread": p.Spread, "source": p.Current.Source,
 				"history": len(p.History)}
 			targets[ch] = p.Current.Version
 			verified[ch] = p
