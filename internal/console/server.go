@@ -739,6 +739,9 @@ type Config struct {
 	// Allows the name and no registry route backs it, so a claim on it
 	// would take the fleet's own address.
 	TunnelHost string
+	// Shares is the public shares settings (shares.go); the zero value is
+	// shares on, with the default limit and lifetime.
+	Shares ShareSettings
 	// ReservePlatformDomains (CONSOLE_RESERVE_PLATFORM_DOMAINS) is the
 	// opt-in for a deployment that hosts apps for other people, such as the
 	// flagship or carloku. With it set, the /domains door also refuses

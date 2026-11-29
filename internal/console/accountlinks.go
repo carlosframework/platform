@@ -60,6 +60,9 @@ type accountLinkCard struct {
 // accountLinkApp is one published app of a linked deployment.
 type accountLinkApp struct {
 	Name, URL string
+	// Kind is the app's chip: LD-C25 for a home link's app, SH-C22 for a
+	// share's (public share spec §4.1).
+	Kind string
 }
 
 // accountLinksView is the account's linked deployments: the cards, whether
@@ -173,8 +176,12 @@ func (s *Server) accountLinks(ctx context.Context, acct *Account) accountLinksVi
 			c.Removing, c.Pending, c.Unknown = true, regHeld, !regClear && !regHeld
 		}
 		c.AppsKnown = appsErr == nil
+		kind := copyLD25
+		if l.IsShare() {
+			kind = copySHC22
+		}
 		for _, a := range apps {
-			c.Apps = append(c.Apps, accountLinkApp{Name: a.App, URL: s.linkAppURL(canon, acct, a.App)})
+			c.Apps = append(c.Apps, accountLinkApp{Name: a.App, URL: s.linkAppURL(canon, acct, a.App), Kind: kind})
 		}
 		if seenOK {
 			c.SeenKnown = true
@@ -316,7 +323,11 @@ func (s *Server) accountLink(acct *Account, id string) (l *Link, ok bool, err er
 func (s *Server) personUnlink(r *http.Request, l *Link, by string) (pending bool, err error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), linkSyncTimeout)
 	defer cancel()
-	switch err := s.unlink(ctx, l, by); {
+	err = s.unlink(ctx, l, by)
+	if l.IsShare() && l.RevokedAt.IsZero() && unlinkRevoked(err) {
+		s.auditShareEnd(r.Context(), l, by, copySHC32)
+	}
+	switch {
 	case err == nil:
 		return false, nil
 	case errors.Is(err, errUnlinkPending):

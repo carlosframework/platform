@@ -72,6 +72,7 @@ func systemCommand() *clireg.Node {
 			}),
 			systemEdgeCommand(),
 			systemDemosCommand(),
+			systemSharesCommand(),
 			systemManagedFleetsCommand(),
 			raw("files", box, host.RunSystemFiles),
 			raw("guard-arm", box, host.RunSystemGuardArm),

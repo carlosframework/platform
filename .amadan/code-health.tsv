@@ -2169,7 +2169,7 @@ host-context	internal/host	withEffectiveMovesFloorLock	context.Background	2
 func-lines	.	TestFleetAppServesThroughTheHub	-	408
 func-lines	.	runDeploy	-	329
 func-lines	.	runRoute	-	519
-func-lines	cmd/console	serve	-	361
+func-lines	cmd/console	serve	-	362	# raised: public shares, Shares: shareSettings() in the console Config literal (one line; the parse lives in cmd/console/shares.go)
 func-lines	internal/activator	(*Service).doWakeOnce	-	571	# raised: step 0.69, the one call that delivers an instance's config before its wake is planned (body in configbeforewake.go); before it, #1290 step 2c
 func-lines	internal/analytics	Prune	-	343
 func-lines	internal/appconfig	SyncExecWithCallbacks	-	320
@@ -2215,7 +2215,7 @@ file-lines	.	apimode.go	-	4147
 file-lines	.	apimode_test.go	-	3530	# raised: fdc912b (batch 2, #1123) landed before the ratchet; tests for the system update refusals
 file-lines	internal/activator	activator.go	-	3785	# raised: the Service.ConfigBeforeWake field and doWakeOnce's one call to it (the body lives in configbeforewake.go); before it, #1290 step 2c
 file-lines	internal/activator	activator_test.go	-	5471
-file-lines	internal/console	server.go	-	4190	# raised: domain transfers Task 6, Config.LookupNS, LookupDS and DNSServer (the brief puts them on Config) and the transfer engine clock seam on Server
+file-lines	internal/console	server.go	-	4191	# raised: public shares, Config.Shares (one field; the settings type and every share function live in shares.go)
 file-lines	internal/host	agent.go	-	3204
 file-lines	internal/provision	reconcile_test.go	-	3094
 file-lines	internal/registry	registry_test.go	-	3261

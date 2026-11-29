@@ -651,6 +651,7 @@ func serve() {
 		RedirectHosts:             redirectHosts(),
 		DenyDomains:               denyDomains(),
 		TunnelHost:                tunnelHost(),
+		Shares:                    shareSettings(),
 		ReservePlatformDomains:    reservePlatformDomains(),
 		DomainProof:               domainProof(),
 		Registrar:                 domainRegistrar,

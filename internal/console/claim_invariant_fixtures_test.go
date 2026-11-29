@@ -969,6 +969,20 @@ var claimFixtures = map[string]claimFixture{
 	"route POST /api/cli/link/rotate":                        claimNonApp("replaces this deployment's link credential on the serving console and in the registry's home_link row; names no app"),
 	"route DELETE /api/cli/link":                             claimNonApp("unlinks on the serving console and forgets the registry's home_link row and published set; names no app"),
 	"route DELETE /api/link":                                 claimNonApp("revokes the link: its links row, its credential and its channel; a host-claim console holds no linked apps (publish refuses there)"),
+	// Public shares are linked apps, so a host-claim console refuses both
+	// share doors with the link doors' refusal before anything is read.
+	"route POST /api/cli/shares/{account}": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/shares/bab", `{"name":"titogo"}`),
+		status: http.StatusConflict,
+		msg:    copyLinkedHostClaim,
+	}},
+	"route POST /api/cli/system/shares/stop": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/system/shares/stop", `{"host":"titogo.bab.apps.example.com"}`),
+		status: http.StatusConflict,
+		msg:    copyLinkedHostClaim,
+	}},
 	"route POST /api/link/publications": {refused: &claimRefusalFixture{
 		apps:   claimRefs("bab/titogo"),
 		setup:  func(t *testing.T, cx *claimCase) { cx.vars["linktoken"], cx.vars["linkid"] = claimMintLink(t, cx) },

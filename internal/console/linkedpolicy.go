@@ -374,6 +374,10 @@ func (s *Server) linkedRefusalFor(ctx context.Context, acct *Account, app string
 	home := linkID
 	if l, err := s.store.LinkByIDContext(ctx, linkID); err != nil {
 		log.Printf("console: linked check %s/%s: link %s: %v", acct.Sqid, app, linkID, err)
+	} else if l.IsShare() {
+		// A share's app runs on its creator's computer (public share spec
+		// §4.1): LD-C11's home deployment and its unpublish would misdirect.
+		return &doorRefusal{Status: http.StatusConflict, Msg: linkCopy(copySHC21, "app", app, "person", l.CreatedBy)}
 	} else if l != nil && l.Name != "" {
 		home = l.Name
 	}

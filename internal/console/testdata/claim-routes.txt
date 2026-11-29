@@ -388,6 +388,7 @@ route POST /api/cli/relay/rotate
 route POST /api/cli/services/{account}
 route POST /api/cli/services/{account}/{name}/revoke
 route POST /api/cli/services/{account}/{name}/rotate
+route POST /api/cli/shares/{account}
 route POST /api/cli/system/activation/cancel
 route POST /api/cli/system/antivirus
 route POST /api/cli/system/antivirus/rotate-webhook-key
@@ -399,6 +400,7 @@ route POST /api/cli/system/lifetimes/cutover
 route POST /api/cli/system/pointer-digests
 route POST /api/cli/system/rollback
 route POST /api/cli/system/seeds-floor
+route POST /api/cli/system/shares/stop
 route POST /api/cli/system/update
 route POST /api/fleet/enrol
 route POST /api/fleet/enrol/seed

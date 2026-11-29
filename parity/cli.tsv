@@ -243,6 +243,7 @@ services create	customer	-	-	-	-	-
 services ls	customer	-	-	-	-	-
 services revoke	customer	-	-	-	-	-
 services rotate	customer	-	-	-	-	-
+share	customer	-	-	-	-	-
 ship	customer	-	-	-	-	-
 sidecars create	customer	-	-	-	-	-
 sidecars enable	customer	-	-	-	-	-
@@ -345,6 +346,7 @@ system release	operator	-	-	-	-	-
 system rollback	operator	-	-	-	-	-
 system runsc-ensure	box-local	-	-	-	-	-
 system seeds-floor publish	operator	-	-	-	-	-
+system shares stop	operator	-	-	-	-	-
 system status	operator	-	-	-	-	-
 system update	operator	-	-	-	-	-
 update	customer	-	-	-	-	-

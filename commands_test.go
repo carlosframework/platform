@@ -85,6 +85,8 @@ func TestTopLevelWordsUnchanged(t *testing.T) {
 		"platform",
 		// Media conversion (plan 2, Task 10).
 		"media",
+		// Public shares (#1464, plan Task 7).
+		"share",
 	}
 	var got []string
 	for _, c := range commandRoot().Children {

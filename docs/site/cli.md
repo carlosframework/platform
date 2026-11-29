@@ -3161,6 +3161,26 @@ when it was last seen, and the apps it publishes. Run it against Carloku.
 carlos links ls --account shop
 ```
 
+### carlos share
+
+Make a server running on your own computer available at a public HTTPS link through the platform. Nothing on your computer accepts public connections. The command dials out and passes each request to the one address you name.
+
+```sh
+carlos share 3000
+carlos share localhost:8080 --name demo
+carlos share ./run/app.sock --account shop
+```
+
+The link is the first line the command prints, so you can pass it on as is. Anyone with it can open your server until you press Ctrl-C, or for 8 hours at most. Name a port, `localhost:<port>` or the path of a socket. Other computers on your network can't be shared. `--name` picks the first part of the link; by default it is `share-` and six random characters.
+
+A share is an app of the account while it runs. It counts against the plan's limit on running things, each account can run 3 shares at once, and starting one uses the same daily allowance as creating an app. The account's owners see it on the Fleet tab under Linked deployments, where Unlink stops it.
+
+The platform ends TLS for the link, so it can read the traffic, as it can for any app. Your server sees each visitor's address in the forwarded headers. The first share link for a new account can take a minute to answer while its certificate is issued. If the command is killed without stopping, the link shows an offline page until the 8 hours are up.
+
+```text
+usage: carlos share <port | host:port | socket> [--account <account>] [--name <name>]
+```
+
 ### carlos services
 
 Credentials a server holds rather than a person: a CI job that ships, a
@@ -3567,6 +3587,14 @@ box's own agent tick.
 Two things that are true of the deployment rather than of one app: the
 platform's own release channel, and the deployment-wide settings an operator
 owns.
+
+#### carlos system shares
+
+For platform operators. Stop a share when it breaks the rules.
+
+```sh
+carlos system shares stop share-k3x9q2.shop.example.com
+```
 
 <!-- COPY: managed fleet settings text awaits controller copy review. -->
 #### carlos system demos

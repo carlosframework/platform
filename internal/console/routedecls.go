@@ -1012,6 +1012,9 @@ var routeDecls = []routeDecl{
 	{Pattern: "GET /api/cli/fleets/{account}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIFleetList},
 	// Linked deployments for a person (accountlinks.go): the Fleet tab's
 	// list (any member) and its Unlink (the owner).
+	// Public shares (shares.go): a person mints a share. A credential mint,
+	// so no role reaches it (closedDoors and mintDoors, svcroutes_test.go).
+	{Pattern: "POST /api/cli/shares/{account}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIShareCreate},
 	{Pattern: "GET /api/cli/links/{account}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPILinksList},
 	{Pattern: "DELETE /api/cli/links/{account}/{id}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPILinkUnlinkPerson},
 	// The home side of a link (homelink.go): this deployment's own link to
@@ -1322,6 +1325,9 @@ var routeDecls = []routeDecl{
 	// The demo boxes' sandbox intent (demo_sandbox_intent.go): ops owners
 	// only, from a fresh sign-in.
 	{Pattern: "PUT /api/cli/system/demos/sandbox-intent", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDemosSandboxIntent},
+	// Public shares (shares.go): an operator ends a share. Ungated: a
+	// host-claim console holds no shares, so it simply finds none.
+	{Pattern: "POST /api/cli/system/shares/stop", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemShareStop},
 	{Pattern: "POST /api/cli/system/demos/takedown", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDemosTakedown},
 	{Pattern: "GET /api/cli/system/demos/takedown", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDemosTakedownStatus},
 

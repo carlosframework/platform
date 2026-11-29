@@ -13,9 +13,9 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | both | 48 |
 | partial | 9 |
 | gap | 69 |
-| cli-only | 20 |
+| cli-only | 21 |
 | console-only | 19 |
-| Total | 165 |
+| Total | 166 |
 
 ## account
 
@@ -266,6 +266,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 |---|---|---|---|---|---|
 | config-destinations | cli-only | `config destinations list`<br>`config destinations add`<br>`config destinations set`<br>`config destinations default`<br>`config destinations remove`<br>`config destinations rename` |  |  | Named deploy targets in a local file. |
 | devbox | cli-only | `devbox share`<br>`devbox unshare`<br>`devbox list` |  |  | Publishes a dev server running on this machine. |
+| share | cli-only | `share` |  |  | Puts a server on this computer at a public link through the console's hub; it shows on the Fleet tab under Linked deployments. |
 | vet | cli-only | `vet` |  |  | Checks a local release against the contract. |
 | update | cli-only | `update` |  |  | Updates this binary. |
 | skills | cli-only | `skills` |  |  | Prints the public agent skills for an agent to read. |
@@ -457,6 +458,7 @@ Discussion #1289.
 | op-system-roles | operator | `system box role`<br>`system group role` |  | Box and group roles. |
 | op-system-group-roll | operator | `system group plan`<br>`system group status`<br>`system group roll`<br>`system group resume`<br>`system group rollback`<br>`system group return`<br>`system group abandon`<br>`system group close-lost`<br>`system group replace`<br>`system group remove`<br>`system group cancel-drain`<br>`system group probe start`<br>`system group probe resume`<br>`system group probe status`<br>`system group probe abandon`<br>`system group probe close-lost` |  | Group maintenance from an operator machine. |
 | op-system-demos | operator | `system demos status`<br>`system demos serving`<br>`system demos takedown`<br>`system demos takedown-status`<br>`system demos sandbox-intent`<br>`system demos reports`<br>`system demos reports resolve` |  | Demo serving, takedowns and reports. |
+| op-system-shares | operator | `system shares stop` |  | Ends one public share; ops owners and system operators (apiSystemRoller). |
 | op-system-managed-fleets | operator | `system managed-fleets show`<br>`system managed-fleets set` |  | The managed-fleet catalog. |
 | op-system-named-units | operator | `system named-units put`<br>`system named-units show` |  | A fixed box's named-unit declarations, through its parameter. |
 | op-link | operator | `link create`<br>`link status`<br>`link publish`<br>`link unpublish`<br>`link rotate`<br>`link remove` |  | Operator only: a link speaks for the whole deployment, so its doors need a system operator (apiSystemRoller). |
