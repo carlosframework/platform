@@ -1,0 +1,15 @@
+# config/database.yml
+# Postgres only. The database is the one DATABASE_URL names, in development
+# and in production; there is no SQLite fallback. Rails reads DATABASE_URL
+# itself, after config/database_url.rb has checked it, so this file never
+# holds the URL.
+default: &default
+  adapter: postgresql
+  encoding: unicode
+  max_connections: <%= ENV.fetch("RAILS_MAX_THREADS") { 3 } %>
+
+development:
+  <<: *default
+
+production:
+  <<: *default
