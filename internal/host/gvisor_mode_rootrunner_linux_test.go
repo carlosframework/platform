@@ -63,14 +63,11 @@ func init() {
 func TestRootGVisorModeDrain(t *testing.T) {
 	f := newGVisorLifecycle(t)
 	f.probe()
-	if err := os.Mkdir("/etc/carlos", 0755); err != nil {
+	// The gVisor fixture makes /etc/carlos since F4 (the units hide it) and
+	// removes it itself.
+	if _, err := os.Stat("/etc/carlos"); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if err := os.Remove("/etc/carlos"); err != nil {
-			t.Error(err)
-		}
-	})
 	raw, err := unitsFS.ReadFile("units/carlos-instance@.service")
 	if err != nil {
 		t.Fatal(err)

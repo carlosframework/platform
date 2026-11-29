@@ -221,6 +221,18 @@ func TestRootGVisorProbe(t *testing.T) {
 			if ready {
 				t.Fatalf("mutated %s boundary accepted: %+v", mutation, rep)
 			}
+			// F4 host containment: two mutations no longer reach the guest.
+			// The fixture lives under /run/carlos-control, which the probe
+			// unit's view empties (round 1), so runsc cannot bind it and the
+			// unit fails to start; and a guest without its own network
+			// namespace never reports back from the contained unit (the
+			// probe's host-socket proof times out). Root refuses both before
+			// any guest line; the guest's own host-fixture and loopback lines
+			// are proved by the check-function faults above.
+			if early := map[string]string{"outside-file": "EXEC-SANDBOX-PROBE: start ", "network": "EXEC-SANDBOX-PROBE: host-socket "}[mutation]; early != "" && strings.Contains(fmt.Sprintf("%+v", rep), early) {
+				t.Logf("not-reachable: refused by root before the guest reported: %+v", rep)
+				return
+			}
 			want := map[string]string{"outside-file": "host-fixture", "network": "loopback", "host-uds": "host-socket", "cgroup-proof": "runtime-cgroup", "abstract": "host-abstract"}[mutation]
 			if mutation == "host-uds" || mutation == "cgroup-proof" {
 				if !strings.Contains(fmt.Sprint(rep), want) {

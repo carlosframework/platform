@@ -126,7 +126,7 @@ func (l RoleLaunch) startIsolated(ctx context.Context, role string, attempt host
 	if err = request.Validate(); err != nil {
 		return fail(err)
 	}
-	logs, err := listenLogs(l.LogSocket, nil)
+	logs, err := listenLogs(l.LogSocket, nil, logNotice(host, nil))
 	if err != nil {
 		return fail(err)
 	}

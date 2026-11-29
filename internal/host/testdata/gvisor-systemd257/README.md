@@ -1,19 +1,28 @@
-# Derived fixtures, not captures
+# systemd 257 captures
 
-The 18 `.show`, `.all.show` and `.cat` files here started as the systemd 257
-capture that `capture.json` describes: run `20261109T074820-cf2de7`,
-invocation 24, linux-arm64, instance `i-058f07e6f448797bb`.
+The 18 `.show`, `.all.show` and `.cat` files here are unedited systemd 257
+output from root-runner run `20261129T181930-8ec904` (linux-arm64, instance
+`i-0d7b7e377a75515e7`), written by `TestRootGVisorSystemdCapture` from the
+production units: the pinned runsc argv (`--platform=systrap
+--directfs=true`, one `--root` per container) and the host containment of
+gVisor flagship plan slice 3 after its round 2 fixes (F4: the six-capability
+`CapabilityBoundingSet=`, `IPAddressDeny=any` with no `IPAddressAllow=`,
+`ProtectControlGroups=strict`, which systemd shows as `yes` with
+`ProtectControlGroupsEx=strict`, `InaccessiblePaths=`, and the one
+filesystem contract: `TemporaryFileSystem=/data /opt /run /var` with the
+per-unit `BindPaths=`, `BindReadOnlyPaths=` and `ReadWritePaths=`, which
+bind back the runsc set, the platform binary and the unit's own paths),
+and F9's separate streams: the run and build units' stdout and stderr are
+the journal, `OpenFile=` gives their ExecStart the log socket (run, shown
+as the bare path) or the diagnostics file (build, F9 round 1, opened for
+appending since round 2 and shown as `<path>::append`), and `runsc run
+--pass-fd=3:1,3:2` hands it to the guest. `capture.json` gives each
+file's size and sha256.
 
-Commit c6a3b2c1 (gVisor slice 2, F7) then edited every one of them by hand.
-It inserted `--platform=systrap --directfs=true` into the runsc argv, after
-`--overlay2=none`, and changed nothing else:
-
-- each `.cat` file: its `ExecStart=` line (6 lines);
-- each `.show` and `.all.show` file: its `ExecStart=` and `ExecStartEx=`
-  lines (24 lines).
-
-So `capture.json`'s `bytes` and `sha256` are the original capture's, not
-these files'. The timestamps, PIDs and other process metadata are from a
-unit that ran without the two flags; they are not evidence that systemd or
-runsc ran with them. A fresh capture from a box running the pinned argv
-replaces these files and this note.
+They replace the F9 round 1 captures (run `20261129T171517-1a57be`),
+which replaced the F9 captures (run `20261129T162829-1d7230`), which
+replaced the F4 round 2 captures (run `20261129T152006-cf5bb7`),
+which replaced the round 1 captures (run `20261129T140528-b55171`), which
+replaced the run `20261109T074820-cf2de7` captures, which slice 2 had
+edited by hand to add the two runsc flags. To refresh them, run that test on
+the root runner and decode its `TASK9_CAPTURE` lines.

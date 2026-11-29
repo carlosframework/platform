@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -221,7 +222,7 @@ func TestGVisorBuildUnitReadback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	drop, err := gvisorBuildDropIn(l)
+	drop, err := gvisorBuildDropIn(l, gvisorTestToolchain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +230,7 @@ func TestGVisorBuildUnitReadback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	start := "ExecStart=" + execsandbox.RunscPath(pin) + " --root=/run/carlos-runsc --ignore-cgroups --network=none --host-uds=create --overlay2=none --platform=systrap --directfs=true run --bundle /run/carlos-control/oci/" + l.id + " " + l.id + "\n"
+	start := "ExecStart=" + execsandbox.RunscPath(pin) + " --root=/run/carlos-runsc/" + l.id + " --ignore-cgroups --network=none --host-uds=create --overlay2=none --platform=systrap --directfs=true run --pass-fd=3:1,3:2 --bundle /run/carlos-control/oci/" + l.id + " " + l.id + "\n"
 	if !strings.Contains(drop, start) {
 		t.Fatalf("changed build recipe: %s", drop)
 	}
@@ -244,14 +245,14 @@ func TestGVisorBuildUnitReadback(t *testing.T) {
 		}
 		return b.String()
 	}
-	if err = gvisorBuildShown(render(), l); err != nil {
+	if err = gvisorBuildShown(render(), l, gvisorTestToolchain); err != nil {
 		t.Fatal(err, render())
 	}
 	if p["MemoryHigh"] != "996566625" {
 		t.Fatal("systemctl MemoryHigh was rounded", p["MemoryHigh"])
 	}
 	p["MemoryHigh"] = fmt.Sprint(execsandbox.KernelMemoryHigh(996566625))
-	if err := gvisorBuildShown(render(), l); err == nil {
+	if err := gvisorBuildShown(render(), l, gvisorTestToolchain); err == nil {
 		t.Fatal("accepted rounded systemctl MemoryHigh")
 	}
 	p["MemoryHigh"] = "996566625"
@@ -260,12 +261,12 @@ func TestGVisorBuildUnitReadback(t *testing.T) {
 			old := p[key]
 			p[key] = "wrong"
 			defer func() { p[key] = old }()
-			if gvisorBuildShown(render(), l) == nil {
+			if gvisorBuildShown(render(), l, gvisorTestToolchain) == nil {
 				t.Fatal("accepted changed property")
 			}
 		})
 	}
-	for _, change := range [][2]string{{"--overlay2=none", "--overlay2=root:memory"}, {"--network=none", "--network=host"}, {"--platform=systrap", "--platform=kvm"}, {" --platform=systrap", ""}, {"--directfs=true", "--directfs=false"}, {" --directfs=true", ""}, {"--bundle ", "--bundle '/"}, {"StandardOutput=append:", "StandardOutput=truncate:"}, {"/diagnostics", "/elsewhere"}, {"ExecStop=\n", "ExecStop=/bin/true\n"}} {
+	for _, change := range [][2]string{{"--overlay2=none", "--overlay2=root:memory"}, {"--network=none", "--network=host"}, {"--platform=systrap", "--platform=kvm"}, {" --platform=systrap", ""}, {"--directfs=true", "--directfs=false"}, {" --directfs=true", ""}, {"--bundle ", "--bundle '/"}, {"StandardOutput=journal", "StandardOutput=null"}, {"/diagnostics", "/elsewhere"}, {"ExecStop=\n", "ExecStop=/bin/true\n"}} {
 		if gvisorBuildSource(strings.ReplaceAll(drop, change[0], change[1]), l) == nil {
 			t.Fatal("accepted source mutation", change)
 		}
@@ -414,12 +415,32 @@ func TestGVisorBuildRecoveryMultipleAttempts(t *testing.T) {
 	}
 }
 
+// The toolchain the fixtures and root-runner captures use.
+const gvisorTestToolchain = "/opt/carlos/demo-toolchain"
+
 func gvisorBuildShownFixture(t *testing.T, l buildLayout) map[string]string {
 	t.Helper()
 	p := gvisorBuildProperties(l)
 	p["BindsTo"] = strconv.Quote(l.workMount) + " " + strconv.Quote(l.cacheMount) + " carlos-instance-control.service"
 	p["After"] = p["BindsTo"] + " basic.target"
-	p["ReadWritePaths"] = "/run/carlos-runsc " + l.work + "/out " + l.work + "/tmp " + l.work + "/home " + l.cache
+	view, err := gvisorBuildView(l, gvisorTestToolchain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// systemd 257 shows binds as source:destination:rbind.
+	for _, line := range strings.Split(view.DropIn(), "\n") {
+		key, value, _ := strings.Cut(line, "=")
+		switch key {
+		case "BindPaths", "BindReadOnlyPaths":
+			var shown []string
+			for _, path := range strings.Fields(value) {
+				shown = append(shown, path+":"+path+":rbind")
+			}
+			p[key] = strings.Join(shown, " ")
+		case "ReadWritePaths":
+			p[key] = value
+		}
+	}
 	commands, err := gvisorBuildCommands(l)
 	if err != nil {
 		t.Fatal(err)
@@ -461,7 +482,7 @@ func TestGVisorBuildEscapedDependencies257(t *testing.T) {
 	// After uses the same list encoding; the captured property is BindsTo.
 	p["BindsTo"] = captured
 	p["After"] = captured + " basic.target"
-	if err := gvisorBuildShown(render(), l); err != nil {
+	if err := gvisorBuildShown(render(), l, gvisorTestToolchain); err != nil {
 		t.Fatal("captured dependency names rejected", err)
 	}
 	for _, key := range []string{"BindsTo", "After"} {
@@ -473,7 +494,7 @@ func TestGVisorBuildEscapedDependencies257(t *testing.T) {
 			strings.Replace(old, `\\x2d`, `\x2d`, 1),
 		} {
 			p[key] = bad
-			if gvisorBuildShown(render(), l) == nil {
+			if gvisorBuildShown(render(), l, gvisorTestToolchain) == nil {
 				t.Fatal("accepted changed or malformed dependency", key, bad)
 			}
 		}
@@ -500,19 +521,19 @@ func TestGVisorBuildEmptyDefaults(t *testing.T) {
 		}
 		return b.String()
 	}
-	if err := gvisorBuildShown(render(), l); err != nil {
+	if err := gvisorBuildShown(render(), l, gvisorTestToolchain); err != nil {
 		t.Fatal(err)
 	}
 	for k, v := range p {
 		delete(p, k)
-		if gvisorBuildShown(render(), l) == nil {
+		if gvisorBuildShown(render(), l, gvisorTestToolchain) == nil {
 			t.Fatal("accepted missing set property", k)
 		}
 		p[k] = v
 	}
 	for _, k := range []string{"ExecCondition", "ExecStartPost", "ExecReload", "ExecStop", "BindPaths", "BindReadOnlyPaths", "RootDirectory", "RootImage"} {
 		p[k] = "/unexpected"
-		if gvisorBuildShown(render(), l) == nil {
+		if gvisorBuildShown(render(), l, gvisorTestToolchain) == nil {
 			t.Fatal("accepted nonempty default", k)
 		}
 		delete(p, k)
@@ -535,7 +556,7 @@ func TestGVisorCapturedBuild257(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				text := strings.ReplaceAll(string(raw), execsandbox.RunscPath(capturedPin), execsandbox.RunscPath(localPin))
+				text := strings.ReplaceAll(string(raw), execsandbox.RunscDir(capturedPin), execsandbox.RunscDir(localPin))
 				key := strings.TrimSuffix(strings.TrimPrefix(showProperties(text)["Id"], "carlos-demo-build-gvisor@"), ".service")
 				hexID, attempt, ok := strings.Cut(key, "_")
 				if !ok {
@@ -549,14 +570,14 @@ func TestGVisorCapturedBuild257(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := gvisorBuildShown(text, l); err != nil {
+				if err := gvisorBuildShown(text, l, gvisorTestToolchain); err != nil {
 					t.Fatal("captured build refused", err)
 				}
 				cat, err := os.ReadFile("../host/testdata/gvisor-systemd257/build-" + state + ".cat")
 				if err != nil {
 					t.Fatal(err)
 				}
-				source := strings.ReplaceAll(string(cat), execsandbox.RunscPath(capturedPin), execsandbox.RunscPath(localPin))
+				source := strings.ReplaceAll(string(cat), execsandbox.RunscDir(capturedPin), execsandbox.RunscDir(localPin))
 				if err := gvisorBuildSource(source, l); err != nil {
 					t.Fatal(err)
 				}
@@ -570,11 +591,156 @@ func TestGVisorCapturedBuild257(t *testing.T) {
 							lines = append(lines, line)
 						}
 					}
-					if gvisorBuildShown(strings.Join(lines, "\n"), l) == nil {
+					if gvisorBuildShown(strings.Join(lines, "\n"), l, gvisorTestToolchain) == nil {
 						t.Fatal("accepted missing set property", key)
 					}
 				}
 			})
+		}
+	}
+}
+
+// A build unit without host containment (F4) is refused: the pre-pin
+// systemd 257 readback of each contained property.
+func TestGVisorBuildRefusesUncontained(t *testing.T) {
+	w, j, _, _ := workerFixture(t)
+	l, err := layoutFor(w.root, filepath.Join(w.root, j.ID, "1"), execsandbox.FamilyGVisor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uncontained := map[string]string{
+		"CapabilityBoundingSet": "cap_chown cap_dac_override cap_dac_read_search cap_fowner cap_fsetid cap_kill cap_setgid cap_setuid cap_setpcap cap_linux_immutable cap_net_bind_service cap_net_broadcast cap_net_admin cap_net_raw cap_ipc_lock cap_ipc_owner cap_sys_rawio cap_sys_chroot cap_sys_ptrace cap_sys_pacct cap_sys_admin cap_sys_boot cap_sys_nice cap_sys_resource cap_sys_tty_config cap_mknod cap_lease cap_audit_write cap_audit_control cap_setfcap cap_mac_override cap_mac_admin cap_block_suspend cap_audit_read cap_perfmon cap_bpf cap_checkpoint_restore",
+		"IPAddressDeny":         "",
+		"InaccessiblePaths":     "",
+	}
+	for key, old := range uncontained {
+		p := gvisorBuildShownFixture(t, l)
+		if err := gvisorBuildShownMap(p, l); err != nil {
+			t.Fatal(err)
+		}
+		p[key] = old
+		if gvisorBuildShownMap(p, l) == nil {
+			t.Errorf("accepted an uncontained %s=%q", key, old)
+		}
+	}
+}
+
+func gvisorBuildShownMap(p map[string]string, l buildLayout) error {
+	var b strings.Builder
+	for key, value := range p {
+		fmt.Fprintf(&b, "%s=%s\n", key, value)
+	}
+	return gvisorBuildShown(b.String(), l, gvisorTestToolchain)
+}
+
+// systemd reads the IP deny back in either order from boot to boot.
+func TestGVisorBuildIPDenyEitherOrder(t *testing.T) {
+	w, j, _, _ := workerFixture(t)
+	l, err := layoutFor(w.root, filepath.Join(w.root, j.ID, "1"), execsandbox.FamilyGVisor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for value, ok := range map[string]bool{"::/0 0.0.0.0/0": true, "0.0.0.0/0 ::/0": true, "::/0": false} {
+		p := gvisorBuildShownFixture(t, l)
+		p["IPAddressDeny"] = value
+		if err := gvisorBuildShownMap(p, l); (err == nil) != ok {
+			t.Errorf("IPAddressDeny=%q: %v", value, err)
+		}
+	}
+}
+
+// F4 round 1: an allow on any slice above the build unit beats its
+// IPAddressDeny=any. Nothing of the platform writes one there, so the
+// readback refuses any, before it reads the unit, and the unit's own.
+func TestGVisorBuildRefusesInheritedAllow(t *testing.T) {
+	w, j, _, _ := workerFixture(t)
+	l, err := layoutFor(w.root, filepath.Join(w.root, j.ID, "1"), execsandbox.FamilyGVisor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, slice := range []string{"", "-.slice", "carlos.slice", "carlos-demo.slice", "carlos-demo-builds.slice"} {
+		old := systemctl
+		var read []string
+		unitRead := false
+		systemctl = func(_ context.Context, args ...string) (string, error) {
+			if len(args) == 5 && args[0] == "show" && args[2] == "IPAddressAllow" && args[3] == "--" {
+				read = append(read, args[4])
+				if args[4] == slice {
+					return "IPAddressAllow=10.0.0.2/32\n", nil
+				}
+				return "IPAddressAllow=\n", nil
+			}
+			unitRead = true
+			return "", errors.New("stop after the chain")
+		}
+		err := w.assertGVisorBuildUnit(t.Context(), l)
+		systemctl = old
+		if slice == "" {
+			if !unitRead || strings.Join(read, " ") != "-.slice carlos.slice carlos-demo.slice carlos-demo-builds.slice" {
+				t.Fatalf("clean chain: read %v, unit read %t, %v", read, unitRead, err)
+			}
+			continue
+		}
+		if err == nil || unitRead {
+			t.Errorf("%s allow accepted: %v (unit read %t)", slice, err, unitRead)
+		}
+	}
+	p := gvisorBuildShownFixture(t, l)
+	p["IPAddressAllow"] = "10.0.0.2/32"
+	if gvisorBuildShownMap(p, l) == nil {
+		t.Error("accepted the unit's own allow")
+	}
+	for _, key := range []string{"BindPaths", "BindReadOnlyPaths", "ReadWritePaths"} {
+		p := gvisorBuildShownFixture(t, l)
+		p[key] += " /var/lib:/var/lib:rbind"
+		if gvisorBuildShownMap(p, l) == nil {
+			t.Errorf("accepted a wider %s", key)
+		}
+	}
+}
+
+// F4 round 2 (ruling 2): the build unit's view is the one contract: the
+// pinned runsc set (runsc and its companions) comes back from the emptied
+// /opt beside the toolchain and the job's workspace; every other app's
+// build, the box's management sockets and a view without the runsc set
+// are refused.
+func TestGVisorBuildViewContract(t *testing.T) {
+	w, j, _, _ := workerFixture(t)
+	l, err := layoutFor(w.root, filepath.Join(w.root, j.ID, "1"), execsandbox.FamilyGVisor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin, err := execsandbox.RunscFor(runtime.GOOS + "-" + runtime.GOARCH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drop, err := gvisorBuildDropIn(l, gvisorTestToolchain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "BindReadOnlyPaths=" + execsandbox.RunscDir(pin) + " " + execsandbox.BundleDir(l.id) + " " + execsandbox.RootfsDir(l.id) + " " + gvisorTestToolchain + " " + l.work + "/src\n"
+	if !strings.Contains(drop, want) {
+		t.Fatalf("build drop-in lacks %q:\n%s", want, drop)
+	}
+	set := execsandbox.RunscDir(pin)
+	for _, bad := range []func(map[string]string){
+		func(p map[string]string) { p["BindReadOnlyPaths"] += " /opt/carlos:/opt/carlos:rbind" },
+		func(p map[string]string) { p["BindReadOnlyPaths"] += " /run/systemd:/run/systemd:rbind" },
+		func(p map[string]string) { p["BindReadOnlyPaths"] += " /run/dbus:/run/dbus:rbind" },
+		func(p map[string]string) {
+			p["BindReadOnlyPaths"] = strings.Replace(p["BindReadOnlyPaths"], set+":"+set+":rbind ", "", 1)
+		},
+		func(p map[string]string) { p["TemporaryFileSystem"] = "/data:ro /run:ro /var:ro" },
+		func(p map[string]string) { p["ProtectControlGroupsEx"] = "yes" },
+	} {
+		p := gvisorBuildShownFixture(t, l)
+		before := fmt.Sprint(p)
+		bad(p)
+		if fmt.Sprint(p) == before {
+			t.Fatal("mutation did not apply")
+		}
+		if gvisorBuildShownMap(p, l) == nil {
+			t.Errorf("accepted %v", p)
 		}
 	}
 }

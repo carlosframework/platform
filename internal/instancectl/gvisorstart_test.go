@@ -29,8 +29,8 @@ func gvisorStartFixture(t *testing.T) (*Server, func() int) {
 		gvisorIdentityTest: func() (string, error) { return "runtime-identity", nil }, gvisorProbeIdentity: "runtime-identity", probed: true, report: ProbeReport{Ready: true},
 	}
 	s.removeSandbox = func(string) error { return nil }
-	s.gvisorBundleTestOps = &gvisorBundleOps{layout: func(string, Role, uint64) ([]byte, execsandbox.MountLayout, error) {
-		return []byte("bundle"), execsandbox.MountLayout{}, nil
+	s.gvisorBundleTestOps = &gvisorBundleOps{layout: func(host string, role Role, _ uint64) ([]byte, execsandbox.MountLayout, error) {
+		return []byte("bundle"), gvisorTestLayout(t, host, role), nil
 	}, writeRootfs: func(string, execsandbox.MountLayout) error { return nil }, writeBundle: func(string, []byte) error { return nil }, verify: func(string, Role, uint64) error { return nil }}
 	unit := GVisorUnitName(host)
 	for _, dir := range []string{filepath.Join(s.CgroupRoot, parentSlices, SliceName(host)), filepath.Join(s.CgroupRoot, parentSlices, SliceName(host), unit)} {
@@ -71,7 +71,7 @@ func gvisorStartFixture(t *testing.T) (*Server, func() int) {
 			return "", nil
 		case "cat":
 			pin, _ := execsandbox.RunscFor(runtime.GOOS + "-" + runtime.GOARCH)
-			return gvisorDropIn(pin, host, RoleRun)
+			return gvisorDropIn(pin, host, RoleRun, gvisorTestLayout(t, host, RoleRun))
 		case "show":
 			if strings.Contains(joined, runProofProperties) {
 				name := args[len(args)-1]

@@ -26,7 +26,7 @@ func TestGVisorDropInAlwaysSetsOneNonEmptyExecStart(t *testing.T) {
 		host string
 		role Role
 	}{{"demo.example", RoleRun}, {long, RoleRun}, {ProbeDirName, roleProbe}} {
-		source, err := gvisorDropIn(pin, tc.host, tc.role)
+		source, err := gvisorDropIn(pin, tc.host, tc.role, gvisorTestLayout(t, tc.host, tc.role))
 		if err != nil {
 			t.Fatalf("%s %s: %v", tc.host, tc.role, err)
 		}
@@ -42,7 +42,11 @@ func TestGVisorDropInAlwaysSetsOneNonEmptyExecStart(t *testing.T) {
 			}
 			starts = append(starts, value)
 		}
-		if len(starts) != 1 || !strings.HasPrefix(starts[0], execsandbox.RunscPath(pin)+" ") || !strings.Contains(starts[0], " run --bundle ") {
+		run := " run --bundle "
+		if tc.role == RoleRun {
+			run = " run " + execsandbox.RunscGuestLog + " --bundle "
+		}
+		if len(starts) != 1 || !strings.HasPrefix(starts[0], execsandbox.RunscPath(pin)+" ") || !strings.Contains(starts[0], run) {
 			t.Fatalf("%s %s: merged ExecStart = %q, want one runsc run command\n%s", tc.host, tc.role, starts, source)
 		}
 	}

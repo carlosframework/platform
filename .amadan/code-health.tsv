@@ -1136,6 +1136,7 @@ sleep	internal/host	g2Tenant	time.Sleep	1
 sleep	internal/host	g2Wait	time.Sleep	1
 sleep	internal/host	g2WaitPeer	time.Sleep	1
 sleep	internal/host	gvisorCaptureUnit	time.Sleep	1
+sleep	internal/host	gvisorPollUntil	time.Sleep	1	# raised: gVisor slice 3 F4 root-runner harness; the one bounded poll of systemd, cgroup and socket state on a real box, which gives no event to wait on (round 1 moved every harness poll here)
 sleep	internal/host	hairpinAgentWait	time.Sleep	1
 sleep	internal/host	hairpinKernelWitness	time.Sleep	1
 sleep	internal/host	hairpinMaintenanceRestart	time.Sleep	1

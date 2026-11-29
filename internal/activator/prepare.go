@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/instancectl"
@@ -188,12 +189,13 @@ func (b *ExecBackend) prepareKeyedAt(rt registry.Route, role instancectl.Role, s
 		}
 		listen := listenLogs
 		if b.SandboxEffective == execsandbox.EffectiveGVisor && role == instancectl.RoleRun {
-			// The gVisor run unit's ExecStartPre connects before its
-			// ExecStart does (logListener): tee every connection, or the
-			// guest's stdout is a closed socket.
+			// The gVisor run unit's ExecStart connects once, through
+			// OpenFile= (F9). A unit from an older drop-in connected for
+			// its ExecStartPre first (logListener): tee every connection,
+			// or that guest's stdout is a closed socket.
 			listen = listenLogsEach
 		}
-		logs, err = listen(b.logSocketFor(rt.Host, role, gen), b.logEmitter(rt, process))
+		logs, err = listen(b.logSocketFor(rt.Host, role, gen), b.logEmitter(rt, process), logNotice(rt.Host, b.logNotice(rt)))
 		if err != nil {
 			if ctl != nil {
 				ctl.Close()
@@ -236,7 +238,7 @@ func (b *ExecBackend) prepareWorker(rt registry.Route, name string) (instancePat
 			}
 		}
 	}
-	logs, err := listenLogs(sock, b.logEmitter(rt, name))
+	logs, err := listenLogs(sock, b.logEmitter(rt, name), logNotice(rt.Host, b.logNotice(rt)))
 	if err != nil {
 		return p, nil, fmt.Errorf("log listener for %s worker %s: %w", rt.Host, name, err)
 	}
@@ -322,6 +324,15 @@ func (b *ExecBackend) logSocketNamed(host, name string) string {
 // appLineEmitter.
 func (b *ExecBackend) logEmitter(rt registry.Route, process string) func(string) {
 	return appLineEmitter(b.Logs, rt, process)
+}
+
+// logNotice reports output the log listener dropped over its budget as a
+// warning platform event in rt's app log, or is nil when Logs is unset.
+func (b *ExecBackend) logNotice(rt registry.Route) func(string) {
+	if b.Logs == nil {
+		return nil
+	}
+	return func(msg string) { emitEvent(b.Logs, rt, applog.LevelWarn, msg) }
 }
 
 // writeLaunch is writeLaunchFor for the original templates.

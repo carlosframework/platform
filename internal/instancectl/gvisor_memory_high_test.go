@@ -92,12 +92,12 @@ func TestGVisorSystemdMemoryHighStaysExact(t *testing.T) {
 		if !strings.Contains(out, "MemoryHigh=271790892") {
 			t.Fatal("systemctl expectation was rounded", out)
 		}
-		if err := gvisorUnitShown(out, host, role, pin); err != nil {
+		if err := gvisorUnitShown(out, host, role, pin, gvisorTestLayout(t, host, role)); err != nil {
 			t.Fatal(err)
 		}
 		rounded := 271790892 / int64(os.Getpagesize()) * int64(os.Getpagesize())
 		bad := strings.Replace(out, "MemoryHigh=271790892", "MemoryHigh="+strconv.FormatInt(rounded, 10), 1)
-		if err := gvisorUnitShown(bad, host, role, pin); err == nil {
+		if err := gvisorUnitShown(bad, host, role, pin, gvisorTestLayout(t, host, role)); err == nil {
 			t.Fatal("systemctl accepted a rounded MemoryHigh")
 		}
 	}

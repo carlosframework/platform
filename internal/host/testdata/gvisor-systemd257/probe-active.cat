@@ -17,10 +17,6 @@ RuntimeMaxSec=30
 TimeoutStopSec=20
 StandardOutput=append:/run/carlos-control/gvisor-probe.out
 StandardError=journal
-RuntimeDirectory=carlos-runsc
-RuntimeDirectoryMode=0700
-RuntimeDirectoryPreserve=yes
-ReadWritePaths=/run/carlos-runsc /data/instances/_probe /run/carlos/instances/_probe
 MemoryMax=301989888
 MemoryHigh=271790892
 MemorySwapMax=301989888
@@ -37,23 +33,30 @@ ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectClock=yes
 ProtectHostname=yes
-ProtectControlGroups=yes
+ProtectControlGroups=strict
 LockPersonality=yes
 RestrictRealtime=yes
 SystemCallArchitectures=native
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_SETGID CAP_SETUID CAP_SYS_ADMIN CAP_SETFCAP
+IPAddressDeny=any
+InaccessiblePaths=/etc/carlos -/etc/carlos-mailer -/etc/shadow -/etc/gshadow -/etc/ssh
+TemporaryFileSystem=/data:ro /opt:ro /run:ro /var:ro
 
 # /run/systemd/system/carlos-instance-gvisor-probe.service.d/50-carlos-gvisor.conf
 [Service]
 StandardOutput=append:/run/carlos-control/gvisor-probe.out
 StandardError=journal
+BindPaths=/run/carlos-runsc/probe /data/instances/_probe /run/carlos/instances/_probe
+BindReadOnlyPaths=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00 /run/carlos-control/oci/probe /var/lib/carlos/oci-rootfs/probe /opt/carlos/carlos /run/carlos-control/exe/_probe/live
+ReadWritePaths=/run/carlos-runsc/probe /data/instances/_probe /run/carlos/instances/_probe
 ExecStartPre=
-ExecStartPre=-/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc delete -force probe
+ExecStartPre=-/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/probe delete -force probe
 ExecStart=
-ExecStart=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc --ignore-cgroups --network=none --host-uds=create --overlay2=none --platform=systrap --directfs=true run --bundle /run/carlos-control/oci/probe probe
+ExecStart=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/probe --ignore-cgroups --network=none --host-uds=create --overlay2=none --platform=systrap --directfs=true run --bundle /run/carlos-control/oci/probe probe
 ExecStop=
-ExecStop=-/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc kill probe TERM
+ExecStop=-/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/probe kill probe TERM
 ExecStopPost=
-ExecStopPost=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc delete -force probe
+ExecStopPost=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/probe delete -force probe
 MemoryMax=301989888
 MemoryHigh=271790892
 MemorySwapMax=301989888

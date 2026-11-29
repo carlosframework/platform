@@ -21,11 +21,17 @@ func (w *Worker) buildMountLayout(l buildLayout) (execsandbox.MountLayout, error
 	if err != nil || expected != l {
 		return execsandbox.MountLayout{}, ErrBuild
 	}
-	binds := []execsandbox.BindMount{{Destination: "/opt/carlos/demo-toolchain", Source: w.cfg.ToolchainDir, ReadOnly: true}, {Destination: "/work/src", Source: l.work + "/src", ReadOnly: true}}
+	return execsandbox.NewMountLayout(gvisorBuildBinds(l, w.cfg.ToolchainDir))
+}
+
+// gvisorBuildBinds is what the build guest mounts: the toolchain and the
+// source read-only, the workspace's four directories read-write.
+func gvisorBuildBinds(l buildLayout, toolchain string) []execsandbox.BindMount {
+	binds := []execsandbox.BindMount{{Destination: "/opt/carlos/demo-toolchain", Source: toolchain, ReadOnly: true}, {Destination: "/work/src", Source: l.work + "/src", ReadOnly: true}}
 	for _, name := range []string{"out", "tmp", "home", "cache"} {
 		binds = append(binds, execsandbox.BindMount{Destination: "/work/" + name, Source: l.work + "/" + name})
 	}
-	return execsandbox.NewMountLayout(binds)
+	return binds
 }
 
 func (w *Worker) gvisorBuildBundle(l buildLayout) ([]byte, error) {
@@ -55,7 +61,27 @@ func (w *Worker) writeGVisorBuildBundle(l buildLayout) error {
 	if err = execsandbox.WriteRootfs(l.id, mounts); err != nil {
 		return err
 	}
-	return execsandbox.WriteBundle(l.id, raw)
+	if err = execsandbox.WriteBundle(l.id, raw); err != nil {
+		return err
+	}
+	return execsandbox.EnsureStateDir(l.id)
+}
+
+// gvisorBuildView is the build unit's allowlisted host view (F4 rounds 1
+// and 2, execsandbox.GVisorView): the pinned runsc set, its own runsc
+// state, bundle and skeleton, and the sources its guest mounts (the
+// workspace's four writable directories, its source and the toolchain).
+// No other job's workspace, nothing else under /opt, /run or /var.
+func gvisorBuildView(l buildLayout, toolchain string) (execsandbox.GVisorView, error) {
+	pin, err := execsandbox.RunscFor(runtime.GOOS + "-" + runtime.GOARCH)
+	if err != nil {
+		return execsandbox.GVisorView{}, err
+	}
+	layout, err := execsandbox.NewMountLayout(gvisorBuildBinds(l, toolchain))
+	if err != nil {
+		return execsandbox.GVisorView{}, err
+	}
+	return execsandbox.NewGVisorView(l.id, pin, layout, nil)
 }
 
 // Only directories in the mounted view receive guest ownership. Never walk the
@@ -101,15 +127,18 @@ func gvisorBuildCommands(l buildLayout) (map[string][]buildCommand, error) {
 	if err != nil {
 		return nil, err
 	}
-	run, err := execsandbox.RunscRunArgs(pin, l.id)
+	// F9 R1: the guest's stdout and stderr are the diagnostics file, which
+	// OpenFile= gives ExecStart alone as fd 3 (gvisorBuildDropIn).
+	run, err := execsandbox.RunscRunGuestLogArgs(pin, l.id)
 	if err != nil {
 		return nil, ErrBuild
 	}
 	path := execsandbox.RunscPath(pin)
+	root := execsandbox.RunscRoot(l.id)
 	return map[string][]buildCommand{
-		"ExecStartPre": {{[]string{path, "--root=/run/carlos-runsc", "delete", "-force", l.id}, true}},
+		"ExecStartPre": {{[]string{path, root, "delete", "-force", l.id}, true}},
 		"ExecStart":    {{run, false}},
-		"ExecStopPost": {{[]string{path, "--root=/run/carlos-runsc", "delete", "-force", l.id}, true}},
+		"ExecStopPost": {{[]string{path, root, "delete", "-force", l.id}, true}},
 	}, nil
 }
 
@@ -122,13 +151,21 @@ func buildCommandLine(c buildCommand) string {
 	}
 	return prefix + strings.Join(c.args, " ")
 }
-func gvisorBuildDropIn(l buildLayout) (string, error) {
+func gvisorBuildDropIn(l buildLayout, toolchain string) (string, error) {
 	commands, err := gvisorBuildCommands(l)
 	if err != nil {
 		return "", err
 	}
+	view, err := gvisorBuildView(l, toolchain)
+	if err != nil {
+		return "", ErrBuild
+	}
+	// The diagnostics file reaches the demo API's visitor, so only the
+	// guest writes to it (F9 R1): runsc and its hooks write to the unit's
+	// journal, and OpenFile= opens the file for ExecStart alone, for
+	// appending (gvisorBuildOpenFile).
 	var b strings.Builder
-	fmt.Fprintf(&b, "[Unit]\nBindsTo=%s %s carlos-instance-control.service\nAfter=%s %s carlos-instance-control.service\n[Service]\nStandardOutput=append:%s/diagnostics\nStandardError=inherit\nReadWritePaths=%s/out %s/tmp %s/home %s/cache\n", l.workMount, l.cacheMount, l.workMount, l.cacheMount, l.work, l.work, l.work, l.work, l.work)
+	fmt.Fprintf(&b, "[Unit]\nBindsTo=%s %s carlos-instance-control.service\nAfter=%s %s carlos-instance-control.service\n[Service]\nStandardOutput=journal\nStandardError=journal\nOpenFile=%s\n%s", l.workMount, l.cacheMount, l.workMount, l.cacheMount, gvisorBuildOpenFile(l), view.DropIn())
 	for _, key := range buildCommandKeys {
 		fmt.Fprintf(&b, "%s=\n", key)
 		for _, cmd := range commands[key] {
@@ -138,13 +175,25 @@ func gvisorBuildDropIn(l buildLayout) (string, error) {
 	return b.String(), nil
 }
 
+// gvisorBuildDiagnostics is the build's diagnostics file, the guest's
+// stdout and stderr.
+func gvisorBuildDiagnostics(l buildLayout) string { return l.work + "/diagnostics" }
+
+// gvisorBuildOpenFile is the unit's OpenFile= entry for the diagnostics
+// file: no name, opened for appending (F9 R2, Fable P2). runsc imports the
+// descriptor once for each of the guest's fds 1 and 2, each with its own
+// offset, so without O_APPEND the guest's stdout and stderr write over
+// each other; with it every write goes to the end. systemd shows the
+// entry as it is written here.
+func gvisorBuildOpenFile(l buildLayout) string { return gvisorBuildDiagnostics(l) + "::append" }
+
 func gvisorBuildProperties(l buildLayout) map[string]string {
 	p := execsandbox.GVisorHardening()
 	for key, value := range map[string]string{
 		"Type": "exec", "RemainAfterExit": "yes", "User": "root", "Group": "root", "DynamicUser": "no", "Restart": "no", "KillMode": "control-group", "RuntimeMaxUSec": "3min", "TimeoutStopUSec": "5s", "SendSIGKILL": "yes", "OOMPolicy": "kill",
 		"MemoryMax": "1107296256", "MemoryHigh": "996566625", "MemorySwapMax": "0", "TasksMax": "192", "CPUQuotaPerSecUSec": "500ms", "CPUWeight": "10", "LimitFSIZE": "infinity", "LimitFSIZESoft": "infinity", "UMask": "0077",
-		"Slice": "carlos-demo-builds.slice", "StandardInput": "null", "StandardOutput": "append", "StandardError": "inherit", "RuntimeDirectory": "carlos-runsc", "RuntimeDirectoryMode": "0700", "RuntimeDirectoryPreserve": "yes", "NeedDaemonReload": "no",
-		"BindPaths": "", "BindReadOnlyPaths": "", "RootDirectory": "", "RootImage": "",
+		"Slice": "carlos-demo-builds.slice", "StandardInput": "null", "StandardOutput": "journal", "StandardError": "journal", "OpenFile": gvisorBuildOpenFile(l), "RuntimeDirectory": "", "NeedDaemonReload": "no",
+		"IPAddressAllow": "", "RootDirectory": "", "RootImage": "",
 	} {
 		p[key] = value
 	}
@@ -152,9 +201,25 @@ func gvisorBuildProperties(l buildLayout) map[string]string {
 }
 
 func (w *Worker) assertGVisorBuildUnit(ctx context.Context, l buildLayout) error {
+	// The inherited IP policy (F4 round 1): an allow anywhere up the slice
+	// chain beats the unit's IPAddressDeny=any. Nothing of the platform's
+	// writes one here, so any is refused.
+	chain, err := execsandbox.SliceChain(gvisorBuildProperties(l)["Slice"])
+	if err != nil {
+		return fmt.Errorf("slice-chain: %w", err)
+	}
+	for _, slice := range chain {
+		out, err := systemctl(ctx, "show", "-p", "IPAddressAllow", "--", slice)
+		if err != nil {
+			return fmt.Errorf("systemctl-show: %w", err)
+		}
+		if strings.TrimSpace(out) != "IPAddressAllow=" {
+			return fmt.Errorf("%w: %s IPAddressAllow readback %q", ErrBuild, slice, out)
+		}
+	}
 	want := gvisorBuildProperties(l)
 	keys := append([]string{}, buildCommandKeys...)
-	keys = append(keys, "BindsTo", "After", "ReadWritePaths")
+	keys = append(keys, "BindsTo", "After", "ReadWritePaths", "BindPaths", "BindReadOnlyPaths")
 	for key := range want {
 		keys = append(keys, key)
 	}
@@ -162,7 +227,7 @@ func (w *Worker) assertGVisorBuildUnit(ctx context.Context, l buildLayout) error
 	if err != nil {
 		return fmt.Errorf("systemctl-show: %w", err)
 	}
-	if err = gvisorBuildShown(out, l); err != nil {
+	if err = gvisorBuildShown(out, l, w.cfg.ToolchainDir); err != nil {
 		return fmt.Errorf("unit-readback: %w", err)
 	}
 	source, err := systemctl(ctx, "cat", "--no-pager", l.unit)
@@ -190,7 +255,7 @@ func (w *Worker) assertGVisorBuildUnit(ctx context.Context, l buildLayout) error
 	return execsandbox.VerifyRootfs(l.id, mounts)
 }
 
-func gvisorBuildShown(out string, l buildLayout) error {
+func gvisorBuildShown(out string, l buildLayout, toolchain string) error {
 	got := map[string]string{}
 	for _, line := range strings.Split(out, "\n") {
 		key, value, ok := strings.Cut(line, "=")
@@ -204,7 +269,9 @@ func gvisorBuildShown(out string, l buildLayout) error {
 	}
 	for key, want := range gvisorBuildProperties(l) {
 		value, ok := got[key]
-		if !ok && want != "" || value != want {
+		// systemd reads the IP deny back in either order.
+		same := value == want || key == "IPAddressDeny" && execsandbox.GVisorHardeningShown(key, value)
+		if !ok && want != "" || !same {
 			return fmt.Errorf("%w: %s got %q want %q present=%t", ErrBuild, key, value, want, ok)
 		}
 	}
@@ -219,8 +286,12 @@ func gvisorBuildShown(out string, l buildLayout) error {
 			}
 		}
 	}
-	if !sameBuildFields(got["ReadWritePaths"], []string{"/run/carlos-runsc", l.work + "/out", l.work + "/tmp", l.work + "/home", l.cache}) {
-		return fmt.Errorf("%w: ReadWritePaths=%q", ErrBuild, got["ReadWritePaths"])
+	view, err := gvisorBuildView(l, toolchain)
+	if err != nil {
+		return ErrBuild
+	}
+	if err = view.Shown(func(key string) string { return got[key] }); err != nil {
+		return fmt.Errorf("%w: %v: BindPaths=%q BindReadOnlyPaths=%q ReadWritePaths=%q", ErrBuild, err, got["BindPaths"], got["BindReadOnlyPaths"], got["ReadWritePaths"])
 	}
 	commands, err := gvisorBuildCommands(l)
 	if err != nil {
@@ -254,13 +325,16 @@ func gvisorBuildShown(out string, l buildLayout) error {
 }
 
 // Check exact source arguments too: systemctl's argv display loses quoting.
-// StandardOutput's filename is available only in the unit source on systemd 257.
+// The source also says which StandardOutput= and OpenFile= lines are in
+// force: the last StandardOutput= wins, and an empty OpenFile= clears the
+// list before it, as systemd reads them.
 func gvisorBuildSource(source string, l buildLayout) error {
 	commands, err := gvisorBuildCommands(l)
 	if err != nil {
 		return err
 	}
 	actual := map[string][]string{}
+	var files []string
 	output, section := "", ""
 	for _, line := range strings.Split(source, "\n") {
 		line = strings.TrimSpace(line)
@@ -283,6 +357,13 @@ func gvisorBuildSource(source string, l buildLayout) error {
 		if key == "StandardOutput" {
 			output = value
 		}
+		if key == "OpenFile" {
+			if value == "" {
+				files = nil
+			} else {
+				files = append(files, value)
+			}
+		}
 		if strings.HasPrefix(key, "Exec") {
 			if value == "" {
 				actual[key] = nil
@@ -291,8 +372,11 @@ func gvisorBuildSource(source string, l buildLayout) error {
 			}
 		}
 	}
-	if output != "append:"+l.work+"/diagnostics" {
-		return fmt.Errorf("%w: StandardOutput got %q want %q", ErrBuild, output, "append:"+l.work+"/diagnostics")
+	if output != "journal" {
+		return fmt.Errorf("%w: StandardOutput got %q want %q", ErrBuild, output, "journal")
+	}
+	if want := []string{gvisorBuildOpenFile(l)}; !slices.Equal(files, want) {
+		return fmt.Errorf("%w: OpenFile got %q want %q", ErrBuild, files, want)
 	}
 	for _, key := range buildCommandKeys {
 		var expected []string
@@ -309,21 +393,11 @@ func gvisorBuildSource(source string, l buildLayout) error {
 	}
 	return nil
 }
-func sameBuildFields(raw string, want []string) bool {
-	got := strings.Fields(raw)
-	if len(got) != len(want) {
-		return false
-	}
-	for _, value := range want {
-		if slices.Index(got, value) < 0 {
-			return false
-		}
-	}
-	return true
-}
 
 // Runtime log timestamps resemble file:line records. Keep compiler source
-// records only, and retain the original raw-byte truncation signal.
+// records only, and retain the original raw-byte truncation signal. Since
+// F9 R1 runsc and its hooks write to the unit's journal, not to this file;
+// the filter stays as a second line.
 func trimGVisorBuildDiagnostics(raw []byte) ([]Diagnostic, bool) {
 	cut := len(raw) > diagnosticRawMax
 	if cut {

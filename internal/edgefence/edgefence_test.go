@@ -165,49 +165,166 @@ func TestVerifyOtherFailure(t *testing.T) {
 // TestStaticDenyMatchesTemplates keeps staticDeny equal to the
 // IPAddressDeny= every nested template carries. If a template's list
 // changes, Fenceable must change with it: an address the template denies
-// is never fenced, and one it stops denying may need to be.
+// is never fenced, and one it stops denying may need to be. A template
+// that denies "any" (the gVisor units) denies every staticDeny prefix and
+// more, so it needs no fence change; it still may not re-open any of them
+// with IPAddressAllow=.
 func TestStaticDenyMatchesTemplates(t *testing.T) {
 	paths, err := filepath.Glob(filepath.Join("..", "host", "units", "carlos-instance*.service"))
 	if err != nil || len(paths) == 0 {
 		t.Fatalf("templates: %v %v", paths, err)
 	}
-	expand := map[string][]string{
-		"localhost": {"127.0.0.0/8", "::1/128"},
-		"multicast": {"224.0.0.0/4", "ff00::/8"},
-	}
-	var want []string
-	for _, p := range staticDeny {
-		want = append(want, p.String())
-	}
-	slices.Sort(want)
-	seen := 0
+	seen, sawAny := 0, false
 	for _, path := range paths {
 		b, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, line := range strings.Split(string(b), "\n") {
-			v, ok := strings.CutPrefix(line, "IPAddressDeny=")
-			if !ok || v == "" {
-				continue
-			}
+		denies, all, problems := templateDenyProblems(string(b))
+		if denies {
 			seen++
-			var got []string
-			for _, f := range strings.Fields(v) {
-				if e, ok := expand[f]; ok {
-					got = append(got, e...)
-					continue
-				}
-				got = append(got, netip.MustParsePrefix(f).String())
-			}
-			slices.Sort(got)
-			if !slices.Equal(got, want) {
-				t.Errorf("%s: IPAddressDeny=%s\n differs from staticDeny %v", filepath.Base(path), v, want)
-			}
+		}
+		sawAny = sawAny || all
+		for _, p := range problems {
+			t.Errorf("%s: %s", filepath.Base(path), p)
 		}
 	}
 	if seen == 0 {
 		t.Fatal("no IPAddressDeny= line in any template")
+	}
+	if !sawAny {
+		t.Fatal("no template denies any: the any branch of the guard is not exercised")
+	}
+}
+
+// templateDenyProblems reads one unit's IPAddressDeny= and IPAddressAllow=
+// as systemd does (lines accumulate; an empty assignment resets) and says
+// what in them lets staticDeny drift from the template. A list without
+// "any" must equal staticDeny exactly. A list with "any" must cover every
+// staticDeny prefix (it does: any is 0.0.0.0/0 and ::/0). Either way, an
+// IPAddressAllow= that overlaps a staticDeny prefix re-opens it (an allow
+// wins) and is refused. A token that is neither a keyword nor a prefix is
+// refused, never guessed at.
+func templateDenyProblems(unit string) (denies, all bool, problems []string) {
+	expand := map[string][]string{
+		"any":        {"0.0.0.0/0", "::/0"},
+		"localhost":  {"127.0.0.0/8", "::1/128"},
+		"link-local": {"169.254.0.0/16", "fe80::/64"},
+		"multicast":  {"224.0.0.0/4", "ff00::/8"},
+	}
+	parse := func(key, v string) []netip.Prefix {
+		var out []netip.Prefix
+		for _, f := range strings.Fields(v) {
+			words, ok := expand[f]
+			if !ok {
+				words = []string{f}
+			}
+			for _, w := range words {
+				p, err := netip.ParsePrefix(w)
+				if err != nil {
+					problems = append(problems, key+": "+f+" is neither a keyword nor a prefix")
+					continue
+				}
+				out = append(out, p.Masked())
+			}
+		}
+		return out
+	}
+	var deny, allow []netip.Prefix
+	var denyWords []string
+	for _, line := range strings.Split(unit, "\n") {
+		line = strings.TrimSpace(line)
+		if v, ok := strings.CutPrefix(line, "IPAddressDeny="); ok {
+			denies = true
+			if strings.TrimSpace(v) == "" {
+				deny, denyWords = nil, nil
+				continue
+			}
+			deny = append(deny, parse("IPAddressDeny", v)...)
+			denyWords = append(denyWords, strings.Fields(v)...)
+		}
+		if v, ok := strings.CutPrefix(line, "IPAddressAllow="); ok {
+			if strings.TrimSpace(v) == "" {
+				allow = nil
+				continue
+			}
+			allow = append(allow, parse("IPAddressAllow", v)...)
+		}
+	}
+	if !denies {
+		return false, false, problems
+	}
+	all = slices.Contains(denyWords, "any")
+	covered := func(p netip.Prefix, by []netip.Prefix) bool {
+		for _, q := range by {
+			if q.Addr().Is4() == p.Addr().Is4() && q.Bits() <= p.Bits() && q.Contains(p.Addr()) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, p := range staticDeny {
+		if !covered(p, deny) {
+			problems = append(problems, "IPAddressDeny= does not deny "+p.String()+", which staticDeny never fences")
+		}
+		for _, a := range allow {
+			if a.Overlaps(p) {
+				problems = append(problems, "IPAddressAllow= "+a.String()+" re-opens "+p.String()+", which staticDeny never fences")
+			}
+		}
+	}
+	if !all {
+		var got, want []string
+		for _, p := range deny {
+			got = append(got, p.String())
+		}
+		for _, p := range staticDeny {
+			want = append(want, p.String())
+		}
+		slices.Sort(got)
+		slices.Sort(want)
+		if !slices.Equal(got, want) {
+			problems = append(problems, "IPAddressDeny="+strings.Join(denyWords, " ")+"\n differs from staticDeny "+strings.Join(want, " "))
+		}
+	}
+	return true, all, problems
+}
+
+// The guard itself: "any" passes, the native list passes, and anything
+// that denies less than staticDeny, re-opens part of it, or cannot be
+// read fails.
+func TestTemplateDenyProblems(t *testing.T) {
+	var native []string
+	for _, p := range staticDeny {
+		native = append(native, p.String())
+	}
+	list := strings.Join(native, " ")
+	for _, tc := range []struct {
+		name, unit string
+		ok         bool
+	}{
+		{"any", "[Service]\nIPAddressDeny=any\n", true},
+		{"native list", "[Service]\nIPAddressDeny=" + list + "\n", true},
+		{"native list across two lines", "[Service]\nIPAddressDeny=" + strings.Join(native[:3], " ") + "\nIPAddressDeny=" + strings.Join(native[3:], " ") + "\n", true},
+		{"any with an empty allow", "[Service]\nIPAddressDeny=any\nIPAddressAllow=\n", true},
+		{"v4 only", "[Service]\nIPAddressDeny=0.0.0.0/0\n", false},
+		{"v6 only", "[Service]\nIPAddressDeny=::/0\n", false},
+		{"one prefix short", "[Service]\nIPAddressDeny=" + strings.Join(native[1:], " ") + "\n", false},
+		{"native list plus an extra", "[Service]\nIPAddressDeny=" + list + " 203.0.113.0/24\n", false},
+		{"any then reset", "[Service]\nIPAddressDeny=any\nIPAddressDeny=\n", false},
+		{"any re-opened by an allow", "[Service]\nIPAddressDeny=any\nIPAddressAllow=10.0.0.0/8\n", false},
+		{"any re-opened by allow any", "[Service]\nIPAddressDeny=any\nIPAddressAllow=any\n", false},
+		{"unknown keyword", "[Service]\nIPAddressDeny=any everything\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			denies, _, problems := templateDenyProblems(tc.unit)
+			if !denies {
+				t.Fatal("no IPAddressDeny= read")
+			}
+			if tc.ok != (len(problems) == 0) {
+				t.Fatalf("problems %q, want ok=%v", problems, tc.ok)
+			}
+		})
 	}
 }
 

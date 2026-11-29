@@ -215,7 +215,7 @@ func newProbeFlow(t *testing.T) *probeFlow {
 		}
 	}
 	shown := gvisorShownFixture(t, ProbeDirName, roleProbe)
-	source, _ := gvisorDropIn(pin, ProbeDirName, roleProbe)
+	source, _ := gvisorDropIn(pin, ProbeDirName, roleProbe, gvisorTestLayout(t, ProbeDirName, roleProbe))
 	s.Systemctl = func(ctx context.Context, args ...string) (string, error) {
 		query := strings.Join(args, " ")
 		switch args[0] {

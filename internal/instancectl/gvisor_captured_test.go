@@ -29,7 +29,7 @@ func gvisorCapturedUnit257(t *testing.T, kind, host string, role Role) {
 					t.Fatal(err)
 				}
 				raw := string(b)
-				if err := gvisorUnitShown(raw, host, role, pin); err != nil {
+				if err := gvisorUnitShown(raw, host, role, pin, gvisorTestLayout(t, host, role)); err != nil {
 					t.Fatal("captured probe refused", err)
 				}
 				for key, want := range gvisorUnitProperties(host, role) {
@@ -43,12 +43,12 @@ func gvisorCapturedUnit257(t *testing.T, kind, host string, role Role) {
 							kept = append(kept, line)
 						}
 					}
-					if gvisorUnitShown(strings.Join(kept, "\n"), host, role, pin) == nil {
+					if gvisorUnitShown(strings.Join(kept, "\n"), host, role, pin, gvisorTestLayout(t, host, role)) == nil {
 						t.Fatal("accepted missing required property", key)
 					}
 				}
 				for _, key := range []string{"ExecCondition", "ExecStartPost", "ExecReload"} {
-					if gvisorUnitShown(raw+"\n"+key+"=/bin/true\n", host, role, pin) == nil {
+					if gvisorUnitShown(raw+"\n"+key+"=/bin/true\n", host, role, pin, gvisorTestLayout(t, host, role)) == nil {
 						t.Fatal("accepted unexpected command", key)
 					}
 				}

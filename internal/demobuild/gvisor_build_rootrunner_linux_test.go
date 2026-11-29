@@ -4,12 +4,14 @@ package demobuild
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
@@ -18,7 +20,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -34,11 +38,57 @@ import (
 const rootrunnerGoSHA = "3f4227ce7b206a513e794f1393adb473a07b46e94d18bd15d1c684bbb7319797"
 const rootrunnerStarter = "package main\nimport \"fmt\"\nfunc main(){fmt.Println(\"gvisor stdlib witness\")}\n"
 
-func TestRootGVisorBuildAdapter(t *testing.T)               { rootrunnerBuild(t, false) }
+func TestRootGVisorBuildAdapter(t *testing.T) { rootrunnerBuild(t, false) }
+
+// rootrunnerCandidateEnv names a measurement candidate bounding set, as
+// systemctl shows one (F4 round 1). The host harness sets it only while a
+// test-only drop-in carries that candidate.
+const rootrunnerCandidateEnv = "CARLOS_F4_CANDIDATE_CAPS"
+
+// rootrunnerCandidateContract is the measurement's test-only contract: the
+// unit must read back exactly the candidate (else the variant is an
+// infrastructure failure, F4_INFRA), and the production readback then
+// sees the pinned set in its place, so a candidate is never refused as
+// policy before runsc runs. Every other property and command is still
+// production's to check. F4_STARTED marks that runsc was started.
+func rootrunnerCandidateContract(t *testing.T, candidate string) {
+	t.Helper()
+	pinned := execsandbox.GVisorHardening()["CapabilityBoundingSet"]
+	ctl := systemctl
+	systemctl = func(ctx context.Context, args ...string) (string, error) {
+		out, err := ctl(ctx, args...)
+		if err != nil || len(args) < 2 {
+			return out, err
+		}
+		if args[0] == "start" && strings.HasPrefix(args[len(args)-1], "carlos-demo-build-gvisor@") {
+			t.Logf("F4_STARTED %s", args[len(args)-1])
+		}
+		if args[0] != "show" {
+			return out, err
+		}
+		lines := strings.Split(out, "\n")
+		for i, line := range lines {
+			value, ok := strings.CutPrefix(line, "CapabilityBoundingSet=")
+			if !ok {
+				continue
+			}
+			if value != candidate {
+				t.Logf("F4_INFRA candidate not effective on %v: %q, want %q", args, value, candidate)
+				return out, fmt.Errorf("F4_INFRA candidate bounding set not effective: %q", value)
+			}
+			lines[i] = "CapabilityBoundingSet=" + pinned
+		}
+		return strings.Join(lines, "\n"), nil
+	}
+	t.Cleanup(func() { systemctl = ctl })
+}
 func TestRootGVisorBuildSystemdCaptureAdapter(t *testing.T) { rootrunnerBuild(t, true) }
 func rootrunnerBuild(t *testing.T, capture bool) {
 	if os.Geteuid() != 0 || runtime.GOARCH != "arm64" {
 		t.Fatal("requires the authorized arm64 root runner")
+	}
+	if candidate := os.Getenv(rootrunnerCandidateEnv); candidate != "" {
+		rootrunnerCandidateContract(t, candidate)
 	}
 	root := "/var/lib/carlos/task9-build"
 	if err := os.Mkdir(root, 0700); err != nil {
@@ -225,6 +275,7 @@ func rootrunnerBuild(t *testing.T, capture bool) {
 		t.Fatal("production cleanUnit", err)
 	}
 	rootrunnerBuildGone(t, l)
+	rootrunnerBuildStreams(t, ctx, w, lock, prepare)
 	// The native source remains tiny; a live 40 MiB data symbol forces the guest
 	// linker to exceed RLIMIT_FSIZE without widening source or output policy.
 	large := "package main\nimport \"os\"\nvar data = [40<<20]byte{1}\nfunc main(){os.Stdout.Write(data[:])}\n"
@@ -554,4 +605,151 @@ func rootrunnerCaptureBuild(t *testing.T, ctx context.Context, unit, state strin
 		}
 		fmt.Printf("TASK9_CAPTURE build-%s.%s %s\n", state, suffix, base64.StdEncoding.EncodeToString([]byte(out)))
 	}
+}
+
+// rootrunnerBuildStreams is F9 R1's witness for the build unit (Fable N5):
+// the guest's compile error reaches the diagnostics file the demo API
+// shows its visitor, and runsc run's own error reaches the unit's journal
+// and not that file. The runsc error is a bundle spec that no longer
+// parses when runsc run reads it, after production verified it. Since F9
+// R2 (Fable P2) it also witnesses that the guest's stdout and stderr both
+// append to the file (rootrunnerBuildBothStreams).
+func rootrunnerBuildStreams(t *testing.T, ctx context.Context, w *Worker, lock Lock, prepare func(string) (buildLayout, func() error)) {
+	t.Helper()
+	l, cleanup := prepare("package main\nfunc main() { undefinedName() }\n")
+	failed, err := w.runUnit(ctx, l.dir, lock)
+	failed.Release()
+	raw, readErr := os.ReadFile(l.work + "/diagnostics")
+	if err == nil || readErr != nil || !strings.Contains(string(raw), "main.go:2") || !slices.ContainsFunc(failed.Diagnostics, func(d Diagnostic) bool { return d.File == "main.go" }) {
+		t.Fatalf("compile error: build %v, diagnostics %q %v, shown %+v", err, raw, readErr, failed.Diagnostics)
+	}
+	t.Logf("F9_WITNESS build compile error reached the diagnostics file: %q shown %+v", raw, failed.Diagnostics)
+	if err := cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	rootrunnerBuildGone(t, l)
+
+	l, cleanup = prepare(rootrunnerStarter)
+	before := time.Now()
+	ctl := systemctl
+	systemctl = func(ctx context.Context, args ...string) (string, error) {
+		if len(args) > 1 && args[0] == "start" && args[len(args)-1] == l.unit {
+			if err := os.WriteFile(filepath.Join(execsandbox.BundleDir(l.id), "config.json"), []byte("{"), 0600); err != nil {
+				return "", err
+			}
+		}
+		return ctl(ctx, args...)
+	}
+	broken, err := w.runUnit(ctx, l.dir, lock)
+	broken.Release()
+	systemctl = ctl
+	if err == nil {
+		t.Fatal("a build with an unreadable spec succeeded")
+	}
+	// Follow the unit's journal until runsc's error arrives: journalctl
+	// -f says when it does, so nothing polls.
+	runscErr := "FetchSpec failed: reading spec"
+	follow, stopFollow := context.WithTimeout(ctx, 15*time.Second)
+	defer stopFollow()
+	cmd := exec.CommandContext(follow, "journalctl", "--no-pager", "-o", "cat", "-f", "-u", l.unit, "--since", "@"+strconv.FormatInt(before.Unix()-1, 10))
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var journal strings.Builder
+	found := false
+	for lines := bufio.NewScanner(stdout); !found && lines.Scan(); {
+		journal.WriteString(lines.Text() + "\n")
+		found = strings.Contains(lines.Text(), runscErr)
+	}
+	stopFollow()
+	_ = cmd.Wait()
+	if !found {
+		t.Fatalf("the unit's journal never got runsc's error:\n%s", journal.String())
+	}
+	raw, err = os.ReadFile(l.work + "/diagnostics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "FetchSpec") || strings.Contains(string(raw), "reading spec") || strings.Contains(string(raw), "runsc") {
+		t.Fatalf("runsc's error reached the diagnostics file:\n%s", raw)
+	}
+	t.Logf("F9_WITNESS build runsc error %q in the unit journal only; diagnostics file %q\njournal:\n%s", runscErr, raw, journal.String())
+	if err := cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	rootrunnerBuildGone(t, l)
+	rootrunnerBuildBothStreams(t, ctx, w, lock, prepare)
+}
+
+// rootrunnerBuildBothStreams is F9 R2's witness (Fable P2): the guest's
+// stdout and stderr, gVisor's fds 1 and 2 over the one diagnostics file,
+// both reach it intact and in order. go version writes a line to stderr
+// for each path it cannot stat and a line to stdout for each Go binary,
+// one write a line, in argument order, so the guest alternates streams.
+// Without O_APPEND each fd writes from its own offset and the lines
+// overwrite each other. The guest's argv is swapped in the bundle when
+// systemctl starts the unit, after production verified the bundle; the
+// unit, its OpenFile= and runsc's --pass-fd are production's.
+func rootrunnerBuildBothStreams(t *testing.T, ctx context.Context, w *Worker, lock Lock, prepare func(string) (buildLayout, func() error)) {
+	t.Helper()
+	l, cleanup := prepare(rootrunnerStarter)
+	goBin := "/opt/carlos/demo-toolchain/bin/go"
+	args := []string{goBin, "version", "/work/src/witness-stderr-1", goBin, "/work/src/witness-stderr-2", goBin}
+	ctl := systemctl
+	systemctl = func(ctx context.Context, a ...string) (string, error) {
+		if len(a) > 1 && a[0] == "start" && a[len(a)-1] == l.unit {
+			path := filepath.Join(execsandbox.BundleDir(l.id), "config.json")
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				return "", err
+			}
+			var spec map[string]any
+			if err := json.Unmarshal(raw, &spec); err != nil {
+				return "", err
+			}
+			process, ok := spec["process"].(map[string]any)
+			if !ok {
+				return "", fmt.Errorf("bundle has no process: %s", raw)
+			}
+			process["args"] = args
+			if raw, err = json.Marshal(spec); err != nil {
+				return "", err
+			}
+			if err := os.WriteFile(path, raw, 0600); err != nil {
+				return "", err
+			}
+		}
+		return ctl(ctx, a...)
+	}
+	out, err := w.runUnit(ctx, l.dir, lock)
+	out.Release()
+	systemctl = ctl
+	raw, readErr := os.ReadFile(l.work + "/diagnostics")
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+	ok := len(lines) == 4
+	for i, missing := range []string{"/work/src/witness-stderr-1", "", "/work/src/witness-stderr-2", ""} {
+		if !ok {
+			break
+		}
+		if missing != "" {
+			ok = strings.Contains(lines[i], missing) && strings.Contains(lines[i], "no such file")
+		} else {
+			ok = strings.HasPrefix(lines[i], goBin+": go1.")
+		}
+	}
+	if !ok {
+		t.Fatalf("the guest's stdout and stderr did not both reach the diagnostics file intact (build %v):\n%q", err, raw)
+	}
+	t.Logf("F9_WITNESS build guest stdout and stderr both appended to the diagnostics file (build %v): %q", err, raw)
+	if err := cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	rootrunnerBuildGone(t, l)
 }

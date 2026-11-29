@@ -33,15 +33,21 @@ func gvisorCommands(pin execsandbox.RunscPin, host string, role Role) (map[strin
 		return nil, err
 	}
 	run, err := execsandbox.RunscRunArgs(pin, id)
+	if role == RoleRun {
+		// F9: the guest's stdout and stderr are the log socket, which
+		// OpenFile= gives ExecStart as fd 3 (gvisorDropIn).
+		run, err = execsandbox.RunscRunGuestLogArgs(pin, id)
+	}
 	if err != nil {
 		return nil, err
 	}
 	runsc := execsandbox.RunscPath(pin)
+	root := execsandbox.RunscRoot(id)
 	commands := map[string][]gvisorCommand{
-		"ExecStartPre": {{Args: []string{runsc, "--root=/run/carlos-runsc", "delete", "-force", id}, Ignore: true}},
+		"ExecStartPre": {{Args: []string{runsc, root, "delete", "-force", id}, Ignore: true}},
 		"ExecStart":    {{Args: run}},
-		"ExecStop":     {{Args: []string{runsc, "--root=/run/carlos-runsc", "kill", id, "TERM"}, Ignore: true}},
-		"ExecStopPost": {{Args: []string{runsc, "--root=/run/carlos-runsc", "delete", "-force", id}}},
+		"ExecStop":     {{Args: []string{runsc, root, "kill", id, "TERM"}, Ignore: true}},
+		"ExecStopPost": {{Args: []string{runsc, root, "delete", "-force", id}}},
 	}
 	if role == RoleRun {
 		commands["ExecStopPost"] = append([]gvisorCommand{{Args: []string{SystemBinary, "instance-exit", "--sandbox=gvisor", "run", provision.InstanceID(host)}}}, commands["ExecStopPost"]...)
@@ -49,12 +55,56 @@ func gvisorCommands(pin execsandbox.RunscPin, host string, role Role) (map[strin
 	return commands, nil
 }
 
+// gvisorGuestLog is the run's log socket, the activator's listener for
+// the guest's stdout and stderr (provision.LogSocket). systemd shows an
+// OpenFile= entry with no name and no options as its bare path.
+func gvisorGuestLog(host string) string {
+	return provision.LogSocket(host, string(RoleRun))
+}
+
+// gvisorView is the unit's allowlisted host view (F4 rounds 1 and 2,
+// execsandbox.GVisorView): the pinned runsc set, its own runsc state,
+// bundle and skeleton, the source of every bind in its bundle's layout
+// (the platform binary, the app's resolved executable, its prepared live
+// directory and its two instance directories), and, for a run, the
+// platform binary its exit hook runs.
+func gvisorView(pin execsandbox.RunscPin, host string, role Role, layout execsandbox.MountLayout) (execsandbox.GVisorView, error) {
+	id, err := GVisorID(host, role, 0)
+	if err != nil {
+		return execsandbox.GVisorView{}, err
+	}
+	var hooks []string
+	if role == RoleRun {
+		hooks = []string{SystemBinary}
+	}
+	return execsandbox.NewGVisorView(id, pin, layout, hooks)
+}
+
+// gvisorLayout is the bundle layout root derives for the unit now, the
+// same derivation the bundle's writer and verifier use.
+func (s *Server) gvisorLayout(host string, role Role) (execsandbox.MountLayout, error) {
+	layout := s.gvisorBundleLayout
+	if s.gvisorBundleTestOps != nil {
+		layout = s.gvisorBundleTestOps.layout
+	}
+	_, l, err := layout(host, role, 0)
+	return l, err
+}
+
 func gvisorUnitProperties(host string, role Role) map[string]string {
 	p := execsandbox.GVisorHardening()
-	for k, v := range map[string]string{"User": "root", "Group": "root", "Type": "exec", "KillMode": "mixed", "KillSignal": "18", "Restart": "no", "TimeoutStopUSec": "20s", "NeedDaemonReload": "no", "RuntimeDirectory": "carlos-runsc", "RuntimeDirectoryMode": "0700", "RuntimeDirectoryPreserve": "yes", "OOMPolicy": "kill"} {
+	// F4 round 1: no IP allow of the unit's own, and no systemd-made
+	// runtime directory (each container's runsc state is root's
+	// execsandbox.StateDir, bound by the view).
+	for k, v := range map[string]string{"User": "root", "Group": "root", "Type": "exec", "KillMode": "mixed", "KillSignal": "18", "Restart": "no", "TimeoutStopUSec": "20s", "NeedDaemonReload": "no", "RuntimeDirectory": "", "IPAddressAllow": "", "OOMPolicy": "kill"} {
 		p[k] = v
 	}
 	p["ProtectHome"] = "yes"
+	// F9: runsc and every hook write to the journal; only ExecStart gets
+	// the tenant's log socket, through OpenFile=, for the guest.
+	p["StandardOutput"] = "journal"
+	p["StandardError"] = "journal"
+	p["OpenFile"] = gvisorGuestLog(host)
 	p["Slice"] = SliceName(host)
 	p["BindsTo"] = "carlos-edge.service"
 	p["Requires"] = "data-instances.mount run-carlos-instances.mount run-carlos-logs.mount"
@@ -66,7 +116,7 @@ func gvisorUnitProperties(host string, role Role) map[string]string {
 		p["After"] = p["Requires"]
 		p["RuntimeMaxUSec"] = "30s"
 		p["StandardOutput"] = "append"
-		p["StandardError"] = "journal"
+		p["OpenFile"] = ""
 	}
 	small, _ := cgroup.SizeByName("small")
 	physical := execsandbox.Physical(small.Limit)
@@ -80,8 +130,12 @@ func gvisorUnitProperties(host string, role Role) map[string]string {
 	return p
 }
 
-func gvisorDropIn(pin execsandbox.RunscPin, host string, role Role) (string, error) {
+func gvisorDropIn(pin execsandbox.RunscPin, host string, role Role, layout execsandbox.MountLayout) (string, error) {
 	commands, err := gvisorCommands(pin, host, role)
+	if err != nil {
+		return "", err
+	}
+	view, err := gvisorView(pin, host, role, layout)
 	if err != nil {
 		return "", err
 	}
@@ -89,7 +143,10 @@ func gvisorDropIn(pin execsandbox.RunscPin, host string, role Role) (string, err
 	b.WriteString("[Service]\n")
 	if role == roleProbe {
 		b.WriteString("StandardOutput=append:" + gvisorProbeOutput + "\nStandardError=journal\n")
+	} else {
+		b.WriteString("StandardOutput=journal\nStandardError=journal\nOpenFile=" + gvisorGuestLog(host) + "\n")
 	}
+	b.WriteString(view.DropIn())
 	for _, key := range []string{"ExecStartPre", "ExecStart", "ExecStop", "ExecStopPost"} {
 		fmt.Fprintf(&b, "%s=\n", key)
 		for _, cmd := range commands[key] {
@@ -145,7 +202,7 @@ func parseGVisorCommands(raw string) ([]gvisorCommand, error) {
 	return result, nil
 }
 
-func gvisorUnitShown(out, host string, role Role, pin execsandbox.RunscPin) error {
+func gvisorUnitShown(out, host string, role Role, pin execsandbox.RunscPin, layout execsandbox.MountLayout) error {
 	got, parseErr := gvisorShow(out)
 	if parseErr != nil {
 		return parseErr
@@ -174,9 +231,17 @@ func gvisorUnitShown(out, host string, role Role, pin execsandbox.RunscPin) erro
 			if want == "" && value != "" {
 				return fmt.Errorf("%w: %s", execsandbox.ErrRunsc, key)
 			}
-		} else if value != want {
+		} else if value != want && !(key == "IPAddressDeny" && execsandbox.GVisorHardeningShown(key, value)) {
+			// systemd reads the IP deny back in either order.
 			return fmt.Errorf("%w: %s", execsandbox.ErrRunsc, key)
 		}
+	}
+	view, err := gvisorView(pin, host, role, layout)
+	if err != nil {
+		return err
+	}
+	if err = view.Shown(func(key string) string { return got[key] }); err != nil {
+		return fmt.Errorf("%w: %v", execsandbox.ErrRunsc, err)
 	}
 	commands, err := gvisorCommands(pin, host, role)
 	if err != nil {
@@ -204,15 +269,28 @@ func (s *Server) prepareGVisorUnit(ctx context.Context, host string, role Role) 
 	if err != nil {
 		return err
 	}
-	body, err := gvisorDropIn(pin, host, role)
-	if err != nil {
-		return err
-	}
 	unit := GVisorUnitName(host)
 	if role == roleProbe {
 		unit = gvisorProbeUnit
 	}
-	if _, _, err = s.writeGVisorBundle(host, role, 0); err != nil {
+	id, _, err := s.writeGVisorBundle(host, role, 0)
+	if err != nil {
+		return err
+	}
+	layout, err := s.gvisorLayout(host, role)
+	if err != nil {
+		return err
+	}
+	body, err := gvisorDropIn(pin, host, role, layout)
+	if err != nil {
+		return err
+	}
+	if s.gvisorBundleTestOps == nil {
+		err = execsandbox.EnsureStateDir(id)
+	} else if s.gvisorBundleTestOps.state != nil {
+		err = s.gvisorBundleTestOps.state(id)
+	}
+	if err != nil {
 		return err
 	}
 	if err = s.writeDropIn(unit, gvisorDropInName, body); err != nil {
@@ -236,8 +314,17 @@ func (s *Server) assertGVisorUnit(ctx context.Context, host, unit string) error 
 	if err != nil {
 		return err
 	}
+	// The inherited IP policy first (F4 round 1): the unit's own
+	// IPAddressAllow= is in its readback below, its slices' are here.
+	slice := SliceName(host)
+	if role == roleProbe {
+		slice = InstancesSlice
+	}
+	if err := s.clearGVisorAllows(ctx, slice); err != nil {
+		return err
+	}
 	properties := gvisorUnitProperties(host, role)
-	keys := []string{"ExecStartPre", "ExecStart", "ExecStop", "ExecStopPost", "ExecCondition", "ExecStartPost", "ExecReload"}
+	keys := []string{"ExecStartPre", "ExecStart", "ExecStop", "ExecStopPost", "ExecCondition", "ExecStartPost", "ExecReload", "BindPaths", "BindReadOnlyPaths", "ReadWritePaths"}
 	for key := range properties {
 		keys = append(keys, key)
 	}
@@ -246,7 +333,11 @@ func (s *Server) assertGVisorUnit(ctx context.Context, host, unit string) error 
 	if err != nil {
 		return err
 	}
-	if err = gvisorUnitShown(out, host, role, pin); err != nil {
+	layout, err := s.gvisorLayout(host, role)
+	if err != nil {
+		return err
+	}
+	if err = gvisorUnitShown(out, host, role, pin, layout); err != nil {
 		return err
 	}
 	if s.gvisorBundleTestOps != nil {
@@ -386,4 +477,64 @@ func gvisorCommandSource(source, host string, role Role, pin execsandbox.RunscPi
 		}
 	}
 	return nil
+}
+
+// clearGVisorAllows makes sure no IP allow reaches a gVisor unit from its
+// slices (F4 round 1). Allows are added up a unit's slice chain and beat
+// its IPAddressDeny=any, so a resolver allow the native probe left on
+// carlos-instances.slice, or an egress allow on a host slice, from before a
+// switch to gVisor, would open those addresses to runsc. The two slices
+// the platform writes allows on are reset when they hold one; every other
+// ancestor must hold none, and every one must read back empty.
+//
+// Drain first (round 2, ruling 1): those allows are the native family's
+// own policy while any native unit still runs, so nothing is reset until
+// that family is proven drained. An undrained box refuses here with no
+// slice changed.
+func (s *Server) clearGVisorAllows(ctx context.Context, slice string) error {
+	if err := s.assertSandboxDrain(ctx); err != nil {
+		return err
+	}
+	chain, err := execsandbox.SliceChain(slice)
+	if err != nil {
+		return err
+	}
+	for _, name := range chain {
+		allow, err := s.sliceAllow(ctx, name)
+		if err != nil {
+			return err
+		}
+		if allow == "" {
+			continue
+		}
+		owned := name == InstancesSlice || name == slice && strings.HasPrefix(name, "carlos-instances-")
+		if !owned {
+			return fmt.Errorf("%w: %s allows %s", execsandbox.ErrRunsc, name, allow)
+		}
+		if out, err := s.Systemctl(ctx, "set-property", "--runtime", name, "IPAddressAllow="); err != nil {
+			return fmt.Errorf("%w: %s: set-property: %s %v", execsandbox.ErrRunsc, name, strings.TrimSpace(out), err)
+		}
+		s.logf("instance-control: gvisor: cleared IPAddressAllow=%s on %s", allow, name)
+		if allow, err = s.sliceAllow(ctx, name); err != nil {
+			return err
+		}
+		if allow != "" {
+			return fmt.Errorf("%w: %s still allows %s", execsandbox.ErrRunsc, name, allow)
+		}
+	}
+	return nil
+}
+
+// sliceAllow is one slice's own IPAddressAllow= (systemd shows a slice's
+// own entries, never its parents'); -p always prints the line.
+func (s *Server) sliceAllow(ctx context.Context, slice string) (string, error) {
+	out, err := s.Systemctl(ctx, "show", "-p", "IPAddressAllow", "--", slice)
+	if err != nil {
+		return "", err
+	}
+	allow, ok := parseShow(out)["IPAddressAllow"]
+	if !ok {
+		return "", fmt.Errorf("%w: %s: no IPAddressAllow readback", execsandbox.ErrRunsc, slice)
+	}
+	return allow, nil
 }

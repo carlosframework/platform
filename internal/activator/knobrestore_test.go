@@ -348,9 +348,12 @@ func syncWithServices(t testing.TB) {
 // idleGoroutineRoots are goroutines that outlive their tests by design and
 // read no knob a test restores: each is parked on a listener, a unit or a
 // lease until its owner goes, and takes its timings from fields or arguments.
+// The agent's journal writer (logJournal.run) is parked on its queue for the
+// life of the process.
 var idleGoroutineRoots = []string{
 	"activator.(*logListener).accept(",
 	"activator.(*logListener).tee(",
+	"activator.(*logJournal).run(",
 	"activator.(*ExecBackend).observe(",
 	"activator.(*ExecBackend).retryStrictCleanup(",
 	"activator.(*unitProc).Stop.func1(",
