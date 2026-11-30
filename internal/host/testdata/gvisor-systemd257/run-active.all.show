@@ -24,7 +24,7 @@ GuessMainPID=yes
 RestartPreventExitStatus=
 RestartForceExitStatus=
 SuccessExitStatus=129 130 141 143
-MainPID=3678
+MainPID=1306
 ControlPID=0
 BusName=
 FileDescriptorStoreMax=0
@@ -47,19 +47,19 @@ OOMPolicy=kill
 OpenFile=/run/carlos/logs/bright-otter-42.example.com.run.sock
 ExtraFileDescriptorNames=
 ReloadSignal=1
-ExecMainStartTimestamp=Sun 2026-11-29 18:22:37 UTC
-ExecMainStartTimestampMonotonic=80496851
+ExecMainStartTimestamp=Sun 2026-11-29 21:26:03 UTC
+ExecMainStartTimestampMonotonic=44301208
 ExecMainExitTimestamp=
 ExecMainExitTimestampMonotonic=0
-ExecMainHandoffTimestamp=Sun 2026-11-29 18:22:37 UTC
-ExecMainHandoffTimestampMonotonic=80593222
-ExecMainPID=3678
+ExecMainHandoffTimestamp=Sun 2026-11-29 21:26:03 UTC
+ExecMainHandoffTimestampMonotonic=44399191
+ExecMainPID=1306
 ExecMainCode=0
 ExecMainStatus=0
-ExecStartPre={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/run-bright-otter-42.example.com delete -force run-bright-otter-42.example.com ; ignore_errors=yes ; start_time=[Sun 2026-11-29 18:22:37 UTC] ; stop_time=[Sun 2026-11-29 18:22:37 UTC] ; pid=3673 ; code=exited ; status=0 }
-ExecStartPreEx={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/run-bright-otter-42.example.com delete -force run-bright-otter-42.example.com ; flags=ignore-failure ; start_time=[Sun 2026-11-29 18:22:37 UTC] ; stop_time=[Sun 2026-11-29 18:22:37 UTC] ; pid=3673 ; code=exited ; status=0 }
-ExecStart={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/run-bright-otter-42.example.com --ignore-cgroups --network=none --host-uds=create --overlay2=none --platform=systrap --directfs=true run --pass-fd=3:1,3:2 --bundle /run/carlos-control/oci/run-bright-otter-42.example.com run-bright-otter-42.example.com ; ignore_errors=no ; start_time=[Sun 2026-11-29 18:22:37 UTC] ; stop_time=[n/a] ; pid=3678 ; code=(null) ; status=0/0 }
-ExecStartEx={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/run-bright-otter-42.example.com --ignore-cgroups --network=none --host-uds=create --overlay2=none --platform=systrap --directfs=true run --pass-fd=3:1,3:2 --bundle /run/carlos-control/oci/run-bright-otter-42.example.com run-bright-otter-42.example.com ; flags= ; start_time=[Sun 2026-11-29 18:22:37 UTC] ; stop_time=[n/a] ; pid=3678 ; code=(null) ; status=0/0 }
+ExecStartPre={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/run-bright-otter-42.example.com delete -force run-bright-otter-42.example.com ; ignore_errors=yes ; start_time=[Sun 2026-11-29 21:26:03 UTC] ; stop_time=[Sun 2026-11-29 21:26:03 UTC] ; pid=1301 ; code=exited ; status=0 }
+ExecStartPreEx={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/run-bright-otter-42.example.com delete -force run-bright-otter-42.example.com ; flags=ignore-failure ; start_time=[Sun 2026-11-29 21:26:03 UTC] ; stop_time=[Sun 2026-11-29 21:26:03 UTC] ; pid=1301 ; code=exited ; status=0 }
+ExecStart={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/run-bright-otter-42.example.com --ignore-cgroups --network=none --host-uds=create --overlay2=none --platform=systrap --directfs=true run --pass-fd=3:1,3:2 --bundle /run/carlos-control/oci/run-bright-otter-42.example.com run-bright-otter-42.example.com ; ignore_errors=no ; start_time=[Sun 2026-11-29 21:26:03 UTC] ; stop_time=[n/a] ; pid=1306 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/run-bright-otter-42.example.com --ignore-cgroups --network=none --host-uds=create --overlay2=none --platform=systrap --directfs=true run --pass-fd=3:1,3:2 --bundle /run/carlos-control/oci/run-bright-otter-42.example.com run-bright-otter-42.example.com ; flags= ; start_time=[Sun 2026-11-29 21:26:03 UTC] ; stop_time=[n/a] ; pid=1306 ; code=(null) ; status=0/0 }
 ExecStop={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/run-bright-otter-42.example.com kill run-bright-otter-42.example.com TERM ; ignore_errors=yes ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 ExecStopEx={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/run-bright-otter-42.example.com kill run-bright-otter-42.example.com TERM ; flags=ignore-failure ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 ExecStopPost={ path=/opt/carlos/carlos ; argv[]=/opt/carlos/carlos instance-exit --sandbox=gvisor run bright-otter-42.example.com ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
@@ -68,19 +68,19 @@ ExecStopPostEx={ path=/opt/carlos/carlos ; argv[]=/opt/carlos/carlos instance-ex
 ExecStopPostEx={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/run-bright-otter-42.example.com delete -force run-bright-otter-42.example.com ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 Slice=carlos-instances-bright\x2dotter\x2d42.example.com.slice
 ControlGroup=/carlos.slice/carlos-instances.slice/carlos-instances-bright\x2dotter\x2d42.example.com.slice/carlos-instance-gvisor@bright\x2dotter\x2d42.example.com.service
-ControlGroupId=4810
-MemoryCurrent=15794176
-MemoryPeak=16035840
+ControlGroupId=3521
+MemoryCurrent=10522624
+MemoryPeak=11018240
 MemorySwapCurrent=0
 MemorySwapPeak=0
 MemoryZSwapCurrent=[not set]
-MemoryAvailable=255984428
+MemoryAvailable=261255980
 EffectiveMemoryMax=301989888
 EffectiveMemoryHigh=271790892
-CPUUsageNSec=124500000
+CPUUsageNSec=114355000
 EffectiveCPUs=
 EffectiveMemoryNodes=
-TasksCurrent=14
+TasksCurrent=8
 EffectiveTasksMax=320
 IPIngressBytes=[no data]
 IPIngressPackets=[no data]
@@ -279,9 +279,9 @@ AppArmorProfile=
 SmackProcessLabel=
 IgnoreSIGPIPE=yes
 NoNewPrivileges=no
-SystemCallFilter=~
+SystemCallFilter=~_sysctl add_key adjtimex afs_syscall bdflush bpf break clock_adjtime clock_adjtime64 clock_settime clock_settime64 create_module delete_module finit_module ftime get_kernel_syms getpmsg gtty idle init_module io_uring_enter io_uring_register io_uring_setup ioperm iopl kexec_file_load kexec_load keyctl lock modify_ldt mpx open_by_handle_at pciconfig_iobase pciconfig_read pciconfig_write perf_event_open prof profil putpmsg query_module reboot request_key s390_pci_mmio_read s390_pci_mmio_write security setns settimeofday sgetmask ssetmask stime stty subpage_prot swapoff swapon sys_debug_setcontext sysfs tuxcall ulimit uselib userfaultfd ustat vm86 vm86old vserver
 SystemCallArchitectures=native
-SystemCallErrorNumber=2147483646
+SystemCallErrorNumber=38
 SystemCallLog=~
 Personality=
 LockPersonality=yes
@@ -328,7 +328,7 @@ WatchdogSignal=6
 Id=carlos-instance-gvisor@bright\x2dotter\x2d42.example.com.service
 Names="carlos-instance-gvisor@bright\\x2dotter\\x2d42.example.com.service"
 Following=
-Requires=sysinit.target run-carlos-logs.mount run-carlos-instances.mount data-instances.mount "carlos-instances-bright\\x2dotter\\x2d42.example.com.slice"
+Requires="carlos-instances-bright\\x2dotter\\x2d42.example.com.slice" data-instances.mount run-carlos-instances.mount run-carlos-logs.mount sysinit.target
 Requisite=
 Wants=-.mount tmp.mount
 BindsTo=carlos-edge.service
@@ -343,7 +343,7 @@ ConsistsOf=
 Conflicts=shutdown.target
 ConflictedBy=
 Before=shutdown.target carlos-edge-drain.service
-After="carlos-instances-bright\\x2dotter\\x2d42.example.com.slice" data-instances.mount run-carlos-logs.mount sysinit.target tmp.mount systemd-tmpfiles-setup.service -.mount systemd-journald.socket basic.target run-carlos-instances.mount carlos-edge.service
+After=run-carlos-instances.mount carlos-edge.service -.mount systemd-tmpfiles-setup.service tmp.mount run-carlos-logs.mount "carlos-instances-bright\\x2dotter\\x2d42.example.com.slice" basic.target systemd-journald.socket sysinit.target data-instances.mount
 OnSuccess=
 OnSuccessOf=
 OnFailure=
@@ -370,12 +370,12 @@ SourcePath=
 DropInPaths="/run/systemd/system/carlos-instance-gvisor@bright\\x2dotter\\x2d42.example.com.service.d/50-carlos-gvisor.conf"
 UnitFileState=static
 UnitFilePreset=enabled
-StateChangeTimestamp=Sun 2026-11-29 18:22:37 UTC
-StateChangeTimestampMonotonic=80594155
-InactiveExitTimestamp=Sun 2026-11-29 18:22:37 UTC
-InactiveExitTimestampMonotonic=80427170
-ActiveEnterTimestamp=Sun 2026-11-29 18:22:37 UTC
-ActiveEnterTimestampMonotonic=80594155
+StateChangeTimestamp=Sun 2026-11-29 21:26:03 UTC
+StateChangeTimestampMonotonic=44399876
+InactiveExitTimestamp=Sun 2026-11-29 21:26:03 UTC
+InactiveExitTimestampMonotonic=44214744
+ActiveEnterTimestamp=Sun 2026-11-29 21:26:03 UTC
+ActiveEnterTimestampMonotonic=44399876
 ActiveExitTimestamp=
 ActiveExitTimestampMonotonic=0
 InactiveEnterTimestamp=
@@ -405,10 +405,10 @@ JobTimeoutAction=none
 JobTimeoutRebootArgument=
 ConditionResult=yes
 AssertResult=yes
-ConditionTimestamp=Sun 2026-11-29 18:22:37 UTC
-ConditionTimestampMonotonic=80423843
-AssertTimestamp=Sun 2026-11-29 18:22:37 UTC
-AssertTimestampMonotonic=80423844
+ConditionTimestamp=Sun 2026-11-29 21:26:03 UTC
+ConditionTimestampMonotonic=44211305
+AssertTimestamp=Sun 2026-11-29 21:26:03 UTC
+AssertTimestampMonotonic=44211307
 Conditions=[unprintable]
 Asserts=[unprintable]
 LoadError=
@@ -422,7 +422,7 @@ FailureActionExitStatus=[not set]
 SuccessAction=none
 SuccessActionExitStatus=[not set]
 RebootArgument=
-InvocationID=f6e57d85e481495a968ea7d743f7d20e
+InvocationID=cfa782b8894a4401aa037f20247eb18c
 CollectMode=inactive
 Refs=
 ActivationDetails=[unprintable]

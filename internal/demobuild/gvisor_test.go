@@ -612,6 +612,10 @@ func TestGVisorBuildRefusesUncontained(t *testing.T) {
 		"CapabilityBoundingSet": "cap_chown cap_dac_override cap_dac_read_search cap_fowner cap_fsetid cap_kill cap_setgid cap_setuid cap_setpcap cap_linux_immutable cap_net_bind_service cap_net_broadcast cap_net_admin cap_net_raw cap_ipc_lock cap_ipc_owner cap_sys_rawio cap_sys_chroot cap_sys_ptrace cap_sys_pacct cap_sys_admin cap_sys_boot cap_sys_nice cap_sys_resource cap_sys_tty_config cap_mknod cap_lease cap_audit_write cap_audit_control cap_setfcap cap_mac_override cap_mac_admin cap_block_suspend cap_audit_read cap_perfmon cap_bpf cap_checkpoint_restore",
 		"IPAddressDeny":         "",
 		"InaccessiblePaths":     "",
+		// gvisor follow-ups: the syscall deny-list, as systemd 257 shows a
+		// unit with none, and its default action (kill).
+		"SystemCallFilter":      "~",
+		"SystemCallErrorNumber": "2147483646",
 	}
 	for key, old := range uncontained {
 		p := gvisorBuildShownFixture(t, l)
@@ -622,6 +626,29 @@ func TestGVisorBuildRefusesUncontained(t *testing.T) {
 		if gvisorBuildShownMap(p, l) == nil {
 			t.Errorf("accepted an uncontained %s=%q", key, old)
 		}
+	}
+	// The syscall filter's contract (round 1): it may deny more, never less
+	// or what runsc needs, and stays a deny-list answering ENOSYS.
+	filter := gvisorBuildShownFixture(t, l)["SystemCallFilter"]
+	for value, ok := range map[string]bool{
+		filter + " a_future_obsolete_call":                     true,
+		strings.Replace(filter, " open_by_handle_at ", " ", 1): false,
+		strings.TrimPrefix(filter, "~"):                        false,
+		filter + " mount":                                      false,
+		filter + " mount:EPERM":                                false,
+		filter + " ptrace:EPERM":                               false,
+		strings.Replace(filter, " bpf ", " bpf:EPERM ", 1):     false,
+	} {
+		p := gvisorBuildShownFixture(t, l)
+		p["SystemCallFilter"] = value
+		if err := gvisorBuildShownMap(p, l); (err == nil) != ok {
+			t.Errorf("SystemCallFilter=%.40s...: accepted %t, want %t (%v)", value, err == nil, ok, err)
+		}
+	}
+	p := gvisorBuildShownFixture(t, l)
+	p["SystemCallErrorNumber"] = "1"
+	if gvisorBuildShownMap(p, l) == nil {
+		t.Error("accepted SystemCallErrorNumber=1 (EPERM)")
 	}
 }
 

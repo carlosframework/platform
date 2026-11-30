@@ -231,8 +231,9 @@ func gvisorUnitShown(out, host string, role Role, pin execsandbox.RunscPin, layo
 			if want == "" && value != "" {
 				return fmt.Errorf("%w: %s", execsandbox.ErrRunsc, key)
 			}
-		} else if value != want && !(key == "IPAddressDeny" && execsandbox.GVisorHardeningShown(key, value)) {
-			// systemd reads the IP deny back in either order.
+		} else if value != want && !(execsandbox.GVisorHardeningSet(key) && execsandbox.GVisorHardeningShown(key, value)) {
+			// systemd reads the IP deny back in either order, and the
+			// syscall filter is held to its contract, not one expansion.
 			return fmt.Errorf("%w: %s", execsandbox.ErrRunsc, key)
 		}
 	}

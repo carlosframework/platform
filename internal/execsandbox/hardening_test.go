@@ -2,6 +2,7 @@ package execsandbox
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -15,6 +16,10 @@ func TestGVisorHardening(t *testing.T) {
 		// the mode here and yes above.
 		"ProtectControlGroupsEx": "strict",
 		"LockPersonality":        "yes", "RestrictRealtime": "yes", "SystemCallArchitectures": "native",
+		// gvisor follow-ups: the syscall deny-list, groups expanded as
+		// systemd 257 shows them, answering ENOSYS (38).
+		"SystemCallFilter":      "~_sysctl add_key adjtimex afs_syscall bdflush bpf break clock_adjtime clock_adjtime64 clock_settime clock_settime64 create_module delete_module finit_module ftime get_kernel_syms getpmsg gtty idle init_module io_uring_enter io_uring_register io_uring_setup ioperm iopl kexec_file_load kexec_load keyctl lock modify_ldt mpx open_by_handle_at pciconfig_iobase pciconfig_read pciconfig_write perf_event_open prof profil putpmsg query_module reboot request_key s390_pci_mmio_read s390_pci_mmio_write security setns settimeofday sgetmask ssetmask stime stty subpage_prot swapoff swapon sys_debug_setcontext sysfs tuxcall ulimit uselib userfaultfd ustat vm86 vm86old vserver",
+		"SystemCallErrorNumber": "38",
 		// F4: the measured host bounding set, as systemctl shows it.
 		"CapabilityBoundingSet": "cap_chown cap_dac_override cap_setgid cap_setuid cap_sys_admin cap_setfcap",
 		"IPAddressDeny":         "0.0.0.0/0 ::/0",
@@ -35,6 +40,8 @@ func TestGVisorHardening(t *testing.T) {
 		t.Fatal("caller mutation changed the pinned contract")
 	}
 	const lines = "ProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectKernelLogs=yes\nProtectClock=yes\nProtectHostname=yes\nProtectControlGroups=strict\nLockPersonality=yes\nRestrictRealtime=yes\nSystemCallArchitectures=native\n" +
+		"SystemCallFilter=~@module @reboot @swap @raw-io @clock @cpu-emulation @obsolete @keyring bpf perf_event_open userfaultfd io_uring_setup io_uring_enter io_uring_register open_by_handle_at setns\n" +
+		"SystemCallErrorNumber=ENOSYS\n" +
 		"CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_SETGID CAP_SETUID CAP_SYS_ADMIN CAP_SETFCAP\n" +
 		"IPAddressDeny=any\n" +
 		"InaccessiblePaths=/etc/carlos -/etc/carlos-mailer -/etc/shadow -/etc/gshadow -/etc/ssh\n" +
@@ -69,6 +76,33 @@ func TestGVisorHostContainment(t *testing.T) {
 	if _, ok := got["NoNewPrivileges"]; ok {
 		t.Error("NoNewPrivileges pinned, but runsc refuses it")
 	}
+	// The deny-list leaves runsc what it needs: ptrace (@debug) and the
+	// mount calls (@mount), and the calls it makes its sandbox with.
+	denied := strings.Fields(strings.TrimPrefix(got["SystemCallFilter"], "~"))
+	if !strings.HasPrefix(got["SystemCallFilter"], "~") || len(denied) == 0 {
+		t.Fatalf("SystemCallFilter=%q is not a deny-list", got["SystemCallFilter"])
+	}
+	for _, needed := range []string{"ptrace", "process_vm_readv", "mount", "umount2", "pivot_root", "chroot", "unshare", "clone", "clone3", "seccomp", "setuid", "setgid", "capset", "prctl", "openat2"} {
+		if slices.Contains(denied, needed) {
+			t.Errorf("runsc needs %s, which the deny-list refuses", needed)
+		}
+	}
+	for _, refused := range []string{"bpf", "perf_event_open", "userfaultfd", "io_uring_setup", "io_uring_enter", "io_uring_register", "open_by_handle_at", "kexec_load", "kexec_file_load", "init_module", "finit_module", "reboot", "swapon", "keyctl", "clock_settime", "setns"} {
+		if !slices.Contains(denied, refused) {
+			t.Errorf("the deny-list lets %s through", refused)
+		}
+	}
+	for _, name := range gvisorSyscallDenyRequired {
+		if slices.Contains(gvisorSyscallRunscNeeds, name) {
+			t.Errorf("%s is both required denied and needed by runsc", name)
+		}
+	}
+	if !gvisorSyscallFilterShown(got["SystemCallFilter"]) {
+		t.Error("the pinned expansion does not meet its own contract")
+	}
+	if got["SystemCallErrorNumber"] != "38" {
+		t.Errorf("SystemCallErrorNumber=%q: a denied call must answer ENOSYS, not kill runsc", got["SystemCallErrorNumber"])
+	}
 }
 
 // systemd keeps IP access lists in a hashed set, so the two families read
@@ -88,6 +122,25 @@ func TestGVisorHardeningShown(t *testing.T) {
 		{"IPAddressDeny", "0.0.0.0/0 0.0.0.0/0", false},
 		{"CapabilityBoundingSet", GVisorHardening()["CapabilityBoundingSet"], true},
 		{"CapabilityBoundingSet", "cap_setfcap cap_chown cap_dac_override cap_setgid cap_setuid cap_sys_admin", false},
+		// The syscall filter's contract (gvisor follow-ups round 1).
+		{"SystemCallFilter", GVisorHardening()["SystemCallFilter"], true},
+		{"SystemCallFilter", GVisorHardening()["SystemCallFilter"] + " a_future_obsolete_call", true},
+		{"SystemCallFilter", strings.Replace(GVisorHardening()["SystemCallFilter"], " setns ", " ", 1), false},
+		{"SystemCallFilter", strings.Replace(GVisorHardening()["SystemCallFilter"], " kexec_load ", " ", 1), false},
+		{"SystemCallFilter", strings.TrimPrefix(GVisorHardening()["SystemCallFilter"], "~"), false},
+		{"SystemCallFilter", GVisorHardening()["SystemCallFilter"] + " ptrace", false},
+		{"SystemCallFilter", GVisorHardening()["SystemCallFilter"] + " mount", false},
+		// Per-call actions, as systemd shows them (Astra R2 check).
+		{"SystemCallFilter", GVisorHardening()["SystemCallFilter"] + " mount:EPERM", false},
+		{"SystemCallFilter", GVisorHardening()["SystemCallFilter"] + " ptrace:EPERM", false},
+		{"SystemCallFilter", GVisorHardening()["SystemCallFilter"] + " a_future_obsolete_call:EPERM", true},
+		{"SystemCallFilter", strings.Replace(GVisorHardening()["SystemCallFilter"], " setns ", " setns:EPERM ", 1), false},
+		{"SystemCallFilter", strings.Replace(GVisorHardening()["SystemCallFilter"], " bpf ", " bpf:ENOSYS ", 1), false},
+		{"SystemCallFilter", "~", false},
+		{"SystemCallFilter", "", false},
+		{"SystemCallErrorNumber", "38", true},
+		{"SystemCallErrorNumber", "1", false},
+		{"SystemCallErrorNumber", "2147483646", false},
 		{"ProtectSystem", "strict", true},
 		{"ProtectSystem", "full", false},
 		{"Unpinned", "", false},

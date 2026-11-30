@@ -269,8 +269,9 @@ func gvisorBuildShown(out string, l buildLayout, toolchain string) error {
 	}
 	for key, want := range gvisorBuildProperties(l) {
 		value, ok := got[key]
-		// systemd reads the IP deny back in either order.
-		same := value == want || key == "IPAddressDeny" && execsandbox.GVisorHardeningShown(key, value)
+		// systemd reads the IP deny back in either order, and the syscall
+		// filter is held to its contract, not one expansion.
+		same := value == want || execsandbox.GVisorHardeningSet(key) && execsandbox.GVisorHardeningShown(key, value)
 		if !ok && want != "" || !same {
 			return fmt.Errorf("%w: %s got %q want %q present=%t", ErrBuild, key, value, want, ok)
 		}

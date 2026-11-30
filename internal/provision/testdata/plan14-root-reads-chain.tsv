@@ -313,3 +313,4 @@ plan14-root-reads-gvisor-slice2-explicit-mode.tsv	ed1957bc7d18714e39984e757b73b8
 plan14-root-reads-public-share.tsv	ed1957bc7d18714e39984e757b73b8c590f1a2a924ca35e20e9041fc09f2ca78
 plan14-root-reads-gvisor-slice3-containment.tsv	0fdff597ef83fb9966e07c70b4283001eb97f7dfa71a83a19bde92382192eb6b
 plan14-root-reads-catchall-stamp-now.tsv	c9940b1b6fb0146a30a2fb2b557f898ac6d28ba80df7dfe642cc623b581f347b
+plan14-root-reads-gvisor-followups.tsv	bf71949458c3c44c86b778a2a3e0d0b352268f5640c28b6b5d2f25bc2a5318b2

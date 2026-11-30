@@ -33,7 +33,7 @@ UID=[not set]
 GID=[not set]
 NRestarts=0
 OOMPolicy=kill
-OpenFile=/var/lib/carlos-demo-builds/PaBM-nl5p3dwX6qg16rSU4LygcCRYLrgcXCU8dFEnhI/1/work/diagnostics::append
+OpenFile=/var/lib/carlos-demo-builds/K-r59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8/1/work/diagnostics::append
 ReloadSignal=1
 ExecMainStartTimestampMonotonic=0
 ExecMainExitTimestampMonotonic=0
@@ -41,12 +41,12 @@ ExecMainHandoffTimestampMonotonic=0
 ExecMainPID=0
 ExecMainCode=0
 ExecMainStatus=0
-ExecStartPre={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/build-3da04cfa7979a777705faaa0d7aad25382f281c09160bae0717094f1d1449e12_1 delete -force build-3da04cfa7979a777705faaa0d7aad25382f281c09160bae0717094f1d1449e12_1 ; ignore_errors=yes ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
-ExecStartPreEx={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/build-3da04cfa7979a777705faaa0d7aad25382f281c09160bae0717094f1d1449e12_1 delete -force build-3da04cfa7979a777705faaa0d7aad25382f281c09160bae0717094f1d1449e12_1 ; flags=ignore-failure ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
-ExecStart={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/build-3da04cfa7979a777705faaa0d7aad25382f281c09160bae0717094f1d1449e12_1 --ignore-cgroups --network=none --host-uds=create --overlay2=none --platform=systrap --directfs=true run --pass-fd=3:1,3:2 --bundle /run/carlos-control/oci/build-3da04cfa7979a777705faaa0d7aad25382f281c09160bae0717094f1d1449e12_1 build-3da04cfa7979a777705faaa0d7aad25382f281c09160bae0717094f1d1449e12_1 ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
-ExecStartEx={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/build-3da04cfa7979a777705faaa0d7aad25382f281c09160bae0717094f1d1449e12_1 --ignore-cgroups --network=none --host-uds=create --overlay2=none --platform=systrap --directfs=true run --pass-fd=3:1,3:2 --bundle /run/carlos-control/oci/build-3da04cfa7979a777705faaa0d7aad25382f281c09160bae0717094f1d1449e12_1 build-3da04cfa7979a777705faaa0d7aad25382f281c09160bae0717094f1d1449e12_1 ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
-ExecStopPost={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/build-3da04cfa7979a777705faaa0d7aad25382f281c09160bae0717094f1d1449e12_1 delete -force build-3da04cfa7979a777705faaa0d7aad25382f281c09160bae0717094f1d1449e12_1 ; ignore_errors=yes ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
-ExecStopPostEx={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/build-3da04cfa7979a777705faaa0d7aad25382f281c09160bae0717094f1d1449e12_1 delete -force build-3da04cfa7979a777705faaa0d7aad25382f281c09160bae0717094f1d1449e12_1 ; flags=ignore-failure ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartPre={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1 delete -force build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1 ; ignore_errors=yes ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartPreEx={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1 delete -force build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1 ; flags=ignore-failure ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStart={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1 --ignore-cgroups --network=none --host-uds=create --overlay2=none --platform=systrap --directfs=true run --pass-fd=3:1,3:2 --bundle /run/carlos-control/oci/build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1 build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1 ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1 --ignore-cgroups --network=none --host-uds=create --overlay2=none --platform=systrap --directfs=true run --pass-fd=3:1,3:2 --bundle /run/carlos-control/oci/build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1 build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1 ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStopPost={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1 delete -force build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1 ; ignore_errors=yes ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStopPostEx={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1 delete -force build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1 ; flags=ignore-failure ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 Slice=carlos-demo-builds.slice
 ControlGroupId=0
 MemoryCurrent=[not set]
@@ -54,7 +54,7 @@ MemoryPeak=[not set]
 MemorySwapCurrent=[not set]
 MemorySwapPeak=[not set]
 MemoryZSwapCurrent=[not set]
-MemoryAvailable=1078120448
+MemoryAvailable=1120845824
 EffectiveMemoryMax=1107296256
 EffectiveMemoryHigh=996566625
 CPUUsageNSec=[not set]
@@ -178,7 +178,7 @@ Group=root
 DynamicUser=no
 SetLoginEnvironment=yes
 RemoveIPC=no
-ReadWritePaths=/run/carlos-runsc/build-3da04cfa7979a777705faaa0d7aad25382f281c09160bae0717094f1d1449e12_1 /var/lib/carlos-demo-builds/PaBM-nl5p3dwX6qg16rSU4LygcCRYLrgcXCU8dFEnhI/1/work/out /var/lib/carlos-demo-builds/PaBM-nl5p3dwX6qg16rSU4LygcCRYLrgcXCU8dFEnhI/1/work/tmp /var/lib/carlos-demo-builds/PaBM-nl5p3dwX6qg16rSU4LygcCRYLrgcXCU8dFEnhI/1/work/home /var/lib/carlos-demo-builds/PaBM-nl5p3dwX6qg16rSU4LygcCRYLrgcXCU8dFEnhI/1/work/cache
+ReadWritePaths=/run/carlos-runsc/build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1 /var/lib/carlos-demo-builds/K-r59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8/1/work/out /var/lib/carlos-demo-builds/K-r59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8/1/work/tmp /var/lib/carlos-demo-builds/K-r59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8/1/work/home /var/lib/carlos-demo-builds/K-r59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8/1/work/cache
 InaccessiblePaths=/etc/carlos -/etc/carlos-mailer -/etc/shadow -/etc/gshadow -/etc/ssh
 PrivateTmp=yes
 PrivateTmpEx=connected
@@ -201,8 +201,9 @@ SameProcessGroup=no
 UtmpMode=init
 IgnoreSIGPIPE=yes
 NoNewPrivileges=no
+SystemCallFilter=~_sysctl add_key adjtimex afs_syscall bdflush bpf break clock_adjtime clock_adjtime64 clock_settime clock_settime64 create_module delete_module finit_module ftime get_kernel_syms getpmsg gtty idle init_module io_uring_enter io_uring_register io_uring_setup ioperm iopl kexec_file_load kexec_load keyctl lock modify_ldt mpx open_by_handle_at pciconfig_iobase pciconfig_read pciconfig_write perf_event_open prof profil putpmsg query_module reboot request_key s390_pci_mmio_read s390_pci_mmio_write security setns settimeofday sgetmask ssetmask stime stty subpage_prot swapoff swapon sys_debug_setcontext sysfs tuxcall ulimit uselib userfaultfd ustat vm86 vm86old vserver
 SystemCallArchitectures=native
-SystemCallErrorNumber=2147483646
+SystemCallErrorNumber=38
 LockPersonality=yes
 RuntimeDirectoryPreserve=no
 RuntimeDirectoryMode=0755
@@ -215,8 +216,8 @@ MemoryDenyWriteExecute=no
 RestrictRealtime=yes
 RestrictSUIDSGID=no
 RestrictNamespaces=no
-BindPaths=/run/carlos-runsc/build-3da04cfa7979a777705faaa0d7aad25382f281c09160bae0717094f1d1449e12_1:/run/carlos-runsc/build-3da04cfa7979a777705faaa0d7aad25382f281c09160bae0717094f1d1449e12_1:rbind /var/lib/carlos-demo-builds/PaBM-nl5p3dwX6qg16rSU4LygcCRYLrgcXCU8dFEnhI/1/work/out:/var/lib/carlos-demo-builds/PaBM-nl5p3dwX6qg16rSU4LygcCRYLrgcXCU8dFEnhI/1/work/out:rbind /var/lib/carlos-demo-builds/PaBM-nl5p3dwX6qg16rSU4LygcCRYLrgcXCU8dFEnhI/1/work/tmp:/var/lib/carlos-demo-builds/PaBM-nl5p3dwX6qg16rSU4LygcCRYLrgcXCU8dFEnhI/1/work/tmp:rbind /var/lib/carlos-demo-builds/PaBM-nl5p3dwX6qg16rSU4LygcCRYLrgcXCU8dFEnhI/1/work/home:/var/lib/carlos-demo-builds/PaBM-nl5p3dwX6qg16rSU4LygcCRYLrgcXCU8dFEnhI/1/work/home:rbind /var/lib/carlos-demo-builds/PaBM-nl5p3dwX6qg16rSU4LygcCRYLrgcXCU8dFEnhI/1/work/cache:/var/lib/carlos-demo-builds/PaBM-nl5p3dwX6qg16rSU4LygcCRYLrgcXCU8dFEnhI/1/work/cache:rbind
-BindReadOnlyPaths=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00:/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00:rbind /run/carlos-control/oci/build-3da04cfa7979a777705faaa0d7aad25382f281c09160bae0717094f1d1449e12_1:/run/carlos-control/oci/build-3da04cfa7979a777705faaa0d7aad25382f281c09160bae0717094f1d1449e12_1:rbind /var/lib/carlos/oci-rootfs/build-3da04cfa7979a777705faaa0d7aad25382f281c09160bae0717094f1d1449e12_1:/var/lib/carlos/oci-rootfs/build-3da04cfa7979a777705faaa0d7aad25382f281c09160bae0717094f1d1449e12_1:rbind /opt/carlos/demo-toolchain:/opt/carlos/demo-toolchain:rbind /var/lib/carlos-demo-builds/PaBM-nl5p3dwX6qg16rSU4LygcCRYLrgcXCU8dFEnhI/1/work/src:/var/lib/carlos-demo-builds/PaBM-nl5p3dwX6qg16rSU4LygcCRYLrgcXCU8dFEnhI/1/work/src:rbind
+BindPaths=/run/carlos-runsc/build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1:/run/carlos-runsc/build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1:rbind /var/lib/carlos-demo-builds/K-r59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8/1/work/out:/var/lib/carlos-demo-builds/K-r59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8/1/work/out:rbind /var/lib/carlos-demo-builds/K-r59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8/1/work/tmp:/var/lib/carlos-demo-builds/K-r59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8/1/work/tmp:rbind /var/lib/carlos-demo-builds/K-r59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8/1/work/home:/var/lib/carlos-demo-builds/K-r59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8/1/work/home:rbind /var/lib/carlos-demo-builds/K-r59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8/1/work/cache:/var/lib/carlos-demo-builds/K-r59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8/1/work/cache:rbind
+BindReadOnlyPaths=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00:/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00:rbind /run/carlos-control/oci/build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1:/run/carlos-control/oci/build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1:rbind /var/lib/carlos/oci-rootfs/build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1:/var/lib/carlos/oci-rootfs/build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1:rbind /opt/carlos/demo-toolchain:/opt/carlos/demo-toolchain:rbind /var/lib/carlos-demo-builds/K-r59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8/1/work/src:/var/lib/carlos-demo-builds/K-r59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8/1/work/src:rbind
 TemporaryFileSystem=/data:ro /opt:ro /run:ro /var:ro
 MountAPIVFS=no
 BindLogSockets=no
@@ -235,14 +236,14 @@ FinalKillSignal=9
 SendSIGKILL=yes
 SendSIGHUP=no
 WatchdogSignal=6
-Id=carlos-demo-build-gvisor@3da04cfa7979a777705faaa0d7aad25382f281c09160bae0717094f1d1449e12_1.service
-Names=carlos-demo-build-gvisor@3da04cfa7979a777705faaa0d7aad25382f281c09160bae0717094f1d1449e12_1.service
-Requires=sysinit.target carlos-demo-builds.slice
+Id=carlos-demo-build-gvisor@2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1.service
+Names=carlos-demo-build-gvisor@2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1.service
+Requires=carlos-demo-builds.slice sysinit.target
 Wants=-.mount tmp.mount
-BindsTo="var-lib-carlos\\x2ddemo\\x2dbuilds-PaBM\\x2dnl5p3dwX6qg16rSU4LygcCRYLrgcXCU8dFEnhI-1-work-cache.mount" "var-lib-carlos\\x2ddemo\\x2dbuilds-PaBM\\x2dnl5p3dwX6qg16rSU4LygcCRYLrgcXCU8dFEnhI-1-work.mount" carlos-instance-control.service
+BindsTo=carlos-instance-control.service "var-lib-carlos\\x2ddemo\\x2dbuilds-K\\x2dr59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8-1-work-cache.mount" "var-lib-carlos\\x2ddemo\\x2dbuilds-K\\x2dr59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8-1-work.mount"
 Conflicts=shutdown.target
 Before=shutdown.target
-After="var-lib-carlos\\x2ddemo\\x2dbuilds-PaBM\\x2dnl5p3dwX6qg16rSU4LygcCRYLrgcXCU8dFEnhI-1-work-cache.mount" systemd-journald.socket carlos-demo-builds.slice systemd-tmpfiles-setup.service "var-lib-carlos\\x2ddemo\\x2dbuilds-PaBM\\x2dnl5p3dwX6qg16rSU4LygcCRYLrgcXCU8dFEnhI-1-work.mount" sysinit.target basic.target carlos-instance-control.service tmp.mount -.mount
+After="var-lib-carlos\\x2ddemo\\x2dbuilds-K\\x2dr59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8-1-work.mount" basic.target tmp.mount "var-lib-carlos\\x2ddemo\\x2dbuilds-K\\x2dr59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8-1-work-cache.mount" systemd-tmpfiles-setup.service systemd-journald.socket carlos-demo-builds.slice sysinit.target -.mount carlos-instance-control.service
 WantsMountsFor=/tmp /var/tmp
 Description=carlos gVisor offline demo build
 LoadState=loaded
@@ -250,7 +251,7 @@ ActiveState=inactive
 FreezerState=running
 SubState=dead
 FragmentPath=/run/systemd/system/carlos-demo-build-gvisor@.service
-DropInPaths=/run/systemd/system/carlos-demo-build-gvisor@3da04cfa7979a777705faaa0d7aad25382f281c09160bae0717094f1d1449e12_1.service.d/50-job.conf
+DropInPaths=/run/systemd/system/carlos-demo-build-gvisor@2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1.service.d/50-job.conf
 UnitFileState=static
 UnitFilePreset=enabled
 StateChangeTimestampMonotonic=0

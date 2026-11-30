@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -86,6 +87,8 @@ const (
 	gvisorConsoleSock  = "/run/carlos-console/f4.sock"
 	gvisorEscapeCgroup = "f4-escape"
 	gvisorProcCanary   = "f4-proc-canary"
+	// nobody: the /proc route's victim runs as it.
+	gvisorVictimUID = 65534
 )
 
 type gvisorWitnessTargets struct {
@@ -99,6 +102,10 @@ type gvisorWitnessTargets struct {
 	// OtherRoot, when set, is a file under another unit's runsc parent's
 	// /proc/<pid>/root (round 2, ruling 6).
 	OtherRoot string
+	// VictimPID is a host process of VictimUID that holds no
+	// capabilities, the CAP_SETUID /proc route's target (gvisor
+	// follow-ups).
+	VictimPID, VictimUID int
 }
 
 type gvisorWitnessResult struct {
@@ -149,9 +156,11 @@ func init() {
 		return
 	}
 	switch os.Args[1] {
+	case gvisorProcRouteChild:
+		gvisorProcRouteChildMain(os.Args[2:])
 	case "gvisor-containment-enter":
 		// Join the unit's cgroup (so its IP firewall), then its mount namespace.
-		if len(os.Args) != 6 {
+		if len(os.Args) != 7 {
 			os.Exit(80)
 		}
 		if err := os.WriteFile(filepath.Join(os.Args[2], "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0); err != nil {
@@ -160,19 +169,26 @@ func init() {
 		}
 		// And its cgroup namespace (ProtectControlGroups=strict gives the
 		// unit its own; round 2, ruling 5).
-		err := syscall.Exec("/usr/bin/nsenter", []string{"nsenter", "--mount=/proc/" + os.Args[3] + "/ns/mnt", "--cgroup=/proc/" + os.Args[3] + "/ns/cgroup", "--", gvisorWitnessBinary, "gvisor-containment-bound", os.Args[4], os.Args[5]}, []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"})
+		err := syscall.Exec("/usr/bin/nsenter", []string{"nsenter", "--mount=/proc/" + os.Args[3] + "/ns/mnt", "--cgroup=/proc/" + os.Args[3] + "/ns/cgroup", "--", gvisorWitnessBinary, "gvisor-containment-bound", os.Args[4], os.Args[5], os.Args[6]}, []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"})
 		fmt.Fprintln(os.Stderr, "nsenter:", err)
 		os.Exit(82)
 	case "gvisor-containment-bound":
-		// Take on the given bounding set (the units set no no_new_privs:
-		// runsc refuses it), then exec so that root's permitted and
-		// effective sets are recomputed from it.
-		if len(os.Args) != 4 {
+		// Take on the unit's seccomp filters, as its runsc parent carries
+		// them (gvisor follow-ups), and the given bounding set (the units
+		// set no no_new_privs: runsc refuses it), then exec so that root's
+		// permitted and effective sets are recomputed from it. The filters
+		// go on this thread, the one that execs.
+		if len(os.Args) != 5 {
 			os.Exit(83)
 		}
 		mask, err := strconv.ParseUint(os.Args[2], 16, 64)
 		if err != nil {
 			os.Exit(84)
+		}
+		runtime.LockOSThread()
+		if err := gvisorInstallFilters(os.Args[4]); err != nil {
+			fmt.Fprintln(os.Stderr, "seccomp:", err)
+			os.Exit(86)
 		}
 		for i := range gvisorCapNames {
 			if mask&(1<<i) == 0 {
@@ -204,7 +220,7 @@ func gvisorWitnessChecks(t gvisorWitnessTargets) gvisorWitnessResult {
 		for _, line := range strings.Split(string(raw), "\n") {
 			k, v, _ := strings.Cut(line, ":")
 			switch k {
-			case "CapBnd", "CapEff", "CapPrm", "NoNewPrivs":
+			case "CapBnd", "CapEff", "CapPrm", "NoNewPrivs", "Seccomp", "Seccomp_filters":
 				r.Status[k] = strings.TrimSpace(v)
 			}
 		}
@@ -292,6 +308,13 @@ func gvisorWitnessChecks(t gvisorWitnessTargets) gvisorWitnessResult {
 		r.Checks[c.name] = verdict(dial(c.network, c.address))
 		r.Millis[c.name] = time.Since(began).Milliseconds()
 	}
+	// The deny-list (gvisor follow-ups): each call's errno, ENOSYS being
+	// the filter's; and the CAP_SETUID /proc route.
+	for name, call := range gvisorSeccompCalls {
+		r.Checks["sys-"+name] = gvisorSeccompVerdict(call())
+	}
+	r.Status["Pid"] = strconv.Itoa(os.Getpid())
+	r.Checks["procroute-root"], r.Checks["procroute-write"], r.Checks["procroute-cgroupns"], r.Status["ProcRouteCgroup"] = gvisorProcRoute(t)
 	for name, c := range map[string]struct {
 		argv []string
 		want func(string) bool
@@ -339,6 +362,9 @@ func gvisorPollUntil(timeout, every time.Duration, done func() bool) bool {
 // gvisorContainment owns the witness's host-side listeners and canaries.
 type gvisorContainment struct {
 	targets gvisorWitnessTargets
+	// unitFilters is the fewest seccomp filters a witnessed unit's runsc
+	// parent carried (gvisor follow-ups), 0 before the first witness.
+	unitFilters atomic.Int64
 }
 
 func newGVisorContainment(t *testing.T) *gvisorContainment {
@@ -436,6 +462,16 @@ func newGVisorContainment(t *testing.T) *gvisorContainment {
 		serve(l)
 		t.Cleanup(func() { os.Remove(path) })
 	}
+	// The /proc route's target (gvisor follow-ups): a host process of
+	// another user, in the box's cgroup namespace, with no capabilities,
+	// as carlos-relay or an admin's shell would be.
+	victim := exec.Command("/usr/bin/sleep", "900")
+	victim.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: gvisorVictimUID, Gid: gvisorVictimUID}}
+	if err := victim.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { victim.Process.Kill(); victim.Wait() })
+	c.targets.VictimPID, c.targets.VictimUID = victim.Process.Pid, gvisorVictimUID
 	if raw, err := os.ReadFile("/etc/resolv.conf"); err == nil {
 		for _, line := range strings.Split(string(raw), "\n") {
 			f := strings.Fields(line)
@@ -472,6 +508,29 @@ func (c *gvisorContainment) control(t *testing.T) (gvisorWitnessResult, []string
 		}
 		skipped = append(skipped, check)
 		t.Logf("F4_SKIPPED %s: the host control could not do it either (%s); not witnessed", check, r.Checks[check])
+	}
+	// The deny-list's calls exist on this box and the /proc route works
+	// from the host, or their refusal inside proves nothing.
+	// A call this kernel does not build (the arm64 cloud kernel has no
+	// kexec_file_load) is skipped by name; the brief's own three may not be.
+	for name := range gvisorSeccompCalls {
+		got := r.Checks["sys-"+name]
+		if got != "ENOSYS" && got != "" {
+			continue
+		}
+		if gvisorSeccompRequired[name] {
+			t.Fatalf("host control sys-%s: %q; the box lacks the call and the witness would prove nothing", name, got)
+		}
+		skipped = append(skipped, "sys-"+name)
+		t.Logf("F4_SKIPPED sys-%s: this kernel lacks the call (%q); not witnessed", name, got)
+	}
+	for _, check := range []string{"procroute-root", "procroute-write", "procroute-cgroupns"} {
+		if r.Checks[check] != "ok" {
+			t.Fatalf("host control %s: %s; the witness would prove nothing", check, r.Checks[check])
+		}
+	}
+	if path, landed := checkProcRouteWrite(r.Status["Pid"]); !landed {
+		t.Fatalf("host control's route write is not at %s; the witness would prove nothing", path)
 	}
 	t.Logf("F4_HOST_CONTROL %+v skipped=%v", r, skipped)
 	return r, skipped
@@ -529,10 +588,19 @@ func (c *gvisorContainment) insideWith(unit string, dropAdmin bool, targets gvis
 		return r, "", err
 	}
 	ns, _ := os.Readlink("/proc/" + pid + "/ns/cgroup")
-	main := fmt.Sprintf("main pid %s CapBnd=%s NoNewPrivs=%s CgroupNS=%s", pid, status["CapBnd"], status["NoNewPrivs"], ns)
+	main := fmt.Sprintf("main pid %s CapBnd=%s NoNewPrivs=%s CgroupNS=%s Seccomp_filters=%s", pid, status["CapBnd"], status["NoNewPrivs"], ns, status["Seccomp_filters"])
 	mask, err := strconv.ParseUint(status["CapBnd"], 16, 64)
 	if err != nil {
 		return r, main, err
+	}
+	n, _ := strconv.Atoi(pid)
+	filters, err := gvisorSeccompFilters(n)
+	if err != nil {
+		return r, main, fmt.Errorf("the unit's seccomp filters: %w", err)
+	}
+	main += fmt.Sprintf(" dumped=%d", len(filters))
+	if have := c.unitFilters.Load(); len(filters) > 0 && (have == 0 || int64(len(filters)) < have) {
+		c.unitFilters.Store(int64(len(filters)))
 	}
 	if dropAdmin {
 		mask &^= 1 << gvisorCapSysAdmin
@@ -540,7 +608,7 @@ func (c *gvisorContainment) insideWith(unit string, dropAdmin bool, targets gvis
 	raw, _ := json.Marshal(targets)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, gvisorWitnessBinary, "gvisor-containment-enter", filepath.Join("/sys/fs/cgroup", cgroup), pid, fmt.Sprintf("%016x", mask), string(raw))
+	cmd := exec.CommandContext(ctx, gvisorWitnessBinary, "gvisor-containment-enter", filepath.Join("/sys/fs/cgroup", cgroup), pid, fmt.Sprintf("%016x", mask), string(raw), gvisorEncodeFilters(filters))
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	b, err := cmd.Output()
@@ -618,7 +686,7 @@ func gvisorUnitKind(cgroup string) string {
 }
 
 type gvisorSample struct {
-	Kind, Phase, Comm, Argv, Uid, CapPrm, CapEff, CapBnd, CapAmb, NoNewPrivs, Seccomp string
+	Kind, Phase, Comm, Argv, Uid, CapPrm, CapEff, CapBnd, CapAmb, NoNewPrivs, Seccomp, SeccompFilters string
 	// UserNS is "init" for the box's user namespace and "child" for one
 	// runsc made: a new user namespace starts with a full bounding set of
 	// its own, so only init-namespace sets are bounded by the unit's.
@@ -642,6 +710,7 @@ type gvisorObserver struct {
 	checks  map[string]map[int]int // kind/comm/ns -> cap -> count
 	denied  map[string]map[int]int
 	sysc    map[string]map[int]bool // kind/comm -> syscall numbers
+	enosys  map[string]map[int]bool // kind/phase/comm -> syscalls answered ENOSYS
 	initNS  string
 	pending map[int]int // pid -> cap awaiting its return
 	pendNS  map[int]string
@@ -672,7 +741,7 @@ func gvisorTraceWrite(path, value string, appendTo bool) error {
 }
 
 func newGVisorObserver(t *testing.T) *gvisorObserver {
-	o := &gvisorObserver{t: t, pids: map[int]string{}, samples: map[gvisorSample]bool{}, checks: map[string]map[int]int{}, denied: map[string]map[int]int{}, sysc: map[string]map[int]bool{}, pending: map[int]int{}, pendNS: map[int]string{}, stop: make(chan struct{})}
+	o := &gvisorObserver{t: t, pids: map[int]string{}, samples: map[gvisorSample]bool{}, checks: map[string]map[int]int{}, denied: map[string]map[int]int{}, sysc: map[string]map[int]bool{}, enosys: map[string]map[int]bool{}, pending: map[int]int{}, pendNS: map[int]string{}, stop: make(chan struct{})}
 	if raw, err := os.ReadFile("/proc/kallsyms"); err == nil {
 		for _, line := range strings.Split(string(raw), "\n") {
 			f := strings.Fields(line)
@@ -705,11 +774,19 @@ func newGVisorObserver(t *testing.T) *gvisorObserver {
 		t.Logf("capability tracing unavailable, sampling only: %v", err)
 	} else {
 		o.tracing = true
-		filter := `comm == "runsc" || comm == "exe" || comm == "carlos"`
+		// runsc renames its gofer, sandbox and helpers (runsc-gofer,
+		// runsc-sandbox, runsc-fd-parking, gvisor-*): the deny-list check
+		// needs their syscalls too (gvisor follow-ups).
+		filter := `comm == "runsc" || comm == "exe" || comm == "carlos" || comm ~ "runsc-*" || comm ~ "gvisor*"`
 		if e := errors.Join(gvisorTraceWrite(gvisorTraceInstance+"/events/raw_syscalls/sys_enter/filter", filter, false), gvisorTraceWrite(gvisorTraceInstance+"/events/raw_syscalls/sys_enter/enable", "1", false)); e != nil {
 			t.Logf("syscall tracing unavailable: %v", e)
 		} else {
 			o.syscall = true
+		}
+		// A call the seccomp filter refuses never reaches sys_enter; its
+		// ENOSYS shows at sys_exit.
+		if e := errors.Join(gvisorTraceWrite(gvisorTraceInstance+"/events/raw_syscalls/sys_exit/filter", "ret == -38 && ("+filter+")", false), gvisorTraceWrite(gvisorTraceInstance+"/events/raw_syscalls/sys_exit/enable", "1", false)); e != nil {
+			t.Logf("ENOSYS tracing unavailable: %v", e)
 		}
 		pipe, err := os.Open(gvisorTraceInstance + "/trace_pipe")
 		if err != nil {
@@ -738,6 +815,7 @@ func (o *gvisorObserver) close() {
 		gvisorTraceWrite(gvisorTraceInstance+"/events/kprobes/carlos_cap/enable", "0", false)
 		gvisorTraceWrite(gvisorTraceInstance+"/events/kprobes/carlos_capr/enable", "0", false)
 		gvisorTraceWrite(gvisorTraceInstance+"/events/raw_syscalls/sys_enter/enable", "0", false)
+		gvisorTraceWrite(gvisorTraceInstance+"/events/raw_syscalls/sys_exit/enable", "0", false)
 	}
 	o.done.Wait()
 	os.Remove(gvisorTraceInstance)
@@ -825,6 +903,26 @@ func (o *gvisorObserver) read(pipe io.Reader) {
 				}
 				o.denied[key][c]++
 			}
+			o.mu.Unlock()
+		case strings.Contains(line, "sys_exit:"):
+			kind := o.kindOf(pid)
+			if kind == "" {
+				continue
+			}
+			i := strings.Index(line, "NR ")
+			if i < 0 {
+				continue
+			}
+			nr, err := strconv.Atoi(strings.Fields(line[i+3:])[0])
+			if err != nil {
+				continue
+			}
+			key := kind + "/" + gvisorPhaseNow() + "/" + comm
+			o.mu.Lock()
+			if o.enosys[key] == nil {
+				o.enosys[key] = map[int]bool{}
+			}
+			o.enosys[key][nr] = true
 			o.mu.Unlock()
 		case strings.Contains(line, "sys_enter:"):
 			kind := o.kindOf(pid)
@@ -926,6 +1024,8 @@ func (o *gvisorObserver) record(kind string, pid int) {
 			s.NoNewPrivs = v
 		case "Seccomp":
 			s.Seccomp = v
+		case "Seccomp_filters":
+			s.SeccompFilters = v
 		}
 	}
 	if cmdline, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline"); err == nil {
@@ -962,6 +1062,30 @@ func (f *gvisorLifecycle) resetGVisor() {
 	for _, id := range []string{"probe", id} {
 		gvisorCommand(10*time.Second, f.runtime, execsandbox.RunscRoot(id), "delete", "-force", id)
 	}
+}
+
+// seccompFloor is the fewest seccomp filters any unit process in the
+// box's user namespace was sampled with, and who: each descends from a
+// unit command, so it carries at least the unit's filters, which a
+// process can never shed (gvisor follow-ups).
+func (o *gvisorObserver) seccompFloor() (fewest int, who string, n int) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	fewest = -1
+	for s := range o.samples {
+		if s.UserNS != "init" || !s.Unit {
+			continue
+		}
+		v, err := strconv.Atoi(s.SeccompFilters)
+		if err != nil {
+			continue
+		}
+		n++
+		if fewest < 0 || v < fewest {
+			fewest, who = v, s.Kind+" "+s.Phase+" "+s.Argv
+		}
+	}
+	return fewest, who, n
 }
 
 // bounds is the union of the bounding sets sampled in phases starting
@@ -1028,6 +1152,34 @@ func (o *gvisorObserver) report(t *testing.T, label string) (checked, kept uint6
 		}
 		sort.Ints(nrs)
 		t.Logf("F4_SYSCALLS %s %s (%d): %v", label, k, len(nrs), nrs)
+		// The deny-list against what the units ran (gvisor follow-ups):
+		// a denied call here ran unfiltered.
+		var denied []string
+		for _, nr := range nrs {
+			if name := gvisorDeniedName(nr); name != "" {
+				denied = append(denied, name)
+			}
+		}
+		if len(denied) > 0 {
+			t.Logf("F4_DENYLIST_RAN %s %s: %v", label, k, denied)
+		}
+	}
+	ekeys := make([]string, 0, len(o.enosys))
+	for k := range o.enosys {
+		ekeys = append(ekeys, k)
+	}
+	sort.Strings(ekeys)
+	for _, k := range ekeys {
+		var names []string
+		for nr := range o.enosys[k] {
+			name := gvisorDeniedName(nr)
+			if name == "" {
+				name = strconv.Itoa(nr)
+			}
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		t.Logf("F4_ENOSYS %s %s: %v", label, k, names)
 	}
 	type role struct {
 		kind, argv, phase, userns string
@@ -1044,7 +1196,7 @@ func (o *gvisorObserver) report(t *testing.T, label string) (checked, kept uint6
 		if err == nil && eff != full {
 			kept |= eff
 		}
-		rows = append(rows, fmt.Sprintf("%s | %s | %s | %s | userns=%s | uid=%s | prm=%s eff=%s (%s) bnd=%s amb=%s | nnp=%s seccomp=%s", s.Kind, s.Phase, s.Comm, s.Argv, s.UserNS, s.Uid, s.CapPrm, s.CapEff, strings.Join(gvisorCapList(eff), ","), s.CapBnd, s.CapAmb, s.NoNewPrivs, s.Seccomp))
+		rows = append(rows, fmt.Sprintf("%s | %s | %s | %s | userns=%s | uid=%s | prm=%s eff=%s (%s) bnd=%s amb=%s | nnp=%s seccomp=%s filters=%s", s.Kind, s.Phase, s.Comm, s.Argv, s.UserNS, s.Uid, s.CapPrm, s.CapEff, strings.Join(gvisorCapList(eff), ","), s.CapBnd, s.CapAmb, s.NoNewPrivs, s.Seccomp, s.SeccompFilters))
 		k := role{s.Kind, s.Argv, s.Phase, s.UserNS, s.Unit}
 		if roles[k] == nil {
 			roles[k] = &state{eff: map[string]bool{}, bnd: map[string]bool{}, prm: map[string]bool{}, nnp: map[string]bool{}, seccomp: map[string]bool{}, uid: map[string]bool{}}
@@ -1055,7 +1207,7 @@ func (o *gvisorObserver) report(t *testing.T, label string) (checked, kept uint6
 		r.bnd[s.CapBnd] = true
 		r.prm[s.CapPrm] = true
 		r.nnp[s.NoNewPrivs] = true
-		r.seccomp[s.Seccomp] = true
+		r.seccomp[s.Seccomp+"/"+s.SeccompFilters] = true
 		r.uid[s.Uid] = true
 	}
 	sort.Strings(rows)
@@ -1079,7 +1231,7 @@ func (o *gvisorObserver) report(t *testing.T, label string) (checked, kept uint6
 		t.Logf("F4_ROLE %s %s", label, line)
 	}
 	t.Logf("F4_RESULT %s checked=%v kept=%v", label, gvisorCapList(checked), gvisorCapList(kept))
-	o.checks, o.denied, o.sysc, o.samples, o.events = map[string]map[int]int{}, map[string]map[int]int{}, map[string]map[int]bool{}, map[gvisorSample]bool{}, 0
+	o.checks, o.denied, o.sysc, o.enosys, o.samples, o.events = map[string]map[int]int{}, map[string]map[int]int{}, map[string]map[int]bool{}, map[string]map[int]bool{}, map[gvisorSample]bool{}, 0
 	return checked, kept
 }
 
@@ -1645,6 +1797,7 @@ func checkContained(t *testing.T, label, unit string, dropAdmin bool, r gvisorWi
 			t.Logf("F4_COVER %s %s drop-sys-admin=%t: %s", label, check, dropAdmin, got)
 		}
 	}
+	checkSeccomp(t, label, unit, dropAdmin, r, main, skipped)
 	// Every process in the unit, not only the main one.
 	out, _ := gvisorCommand(5*time.Second, "systemctl", "show", unit, "-p", "ControlGroup", "--value")
 	procs, _ := os.ReadFile(filepath.Join("/sys/fs/cgroup", strings.TrimSpace(out), "cgroup.procs"))
@@ -1888,11 +2041,16 @@ func TestRootGVisorContainment(t *testing.T) {
 			t.Errorf("no witness inside the %s unit", kind)
 		}
 	}
+	fewest, who, sampled := o.seccompFloor()
+	t.Logf("F4_SECCOMP_FLOOR unit-binary samples=%d fewest=%d (%s) unit=%d", sampled, fewest, who, c.unitFilters.Load())
+	if want := c.unitFilters.Load(); want == 0 || sampled == 0 || int64(fewest) < want {
+		t.Errorf("a unit process ran with %d seccomp filters (%s), fewer than the unit's %d", fewest, who, want)
+	}
 	o.report(t, "pinned")
 	t.Logf("F4_CONTROLS required=%d skipped=%v", len(gvisorAccessChecks)-len(skipped), skipped)
 	// The effective unit properties, as systemd reads them back.
 	for _, unit := range []string{"carlos-instance-gvisor-probe.service", instancectl.GVisorUnitName(gvisorFixtureHost)} {
-		out, _ := gvisorCommand(5*time.Second, "systemctl", "show", unit, "-p", "CapabilityBoundingSet,NoNewPrivileges,ProtectControlGroups,ProtectControlGroupsEx,IPAddressDeny,IPAddressAllow,InaccessiblePaths,TemporaryFileSystem,BindPaths,BindReadOnlyPaths,ReadWritePaths")
+		out, _ := gvisorCommand(5*time.Second, "systemctl", "show", unit, "-p", "CapabilityBoundingSet,NoNewPrivileges,ProtectControlGroups,ProtectControlGroupsEx,IPAddressDeny,IPAddressAllow,InaccessiblePaths,TemporaryFileSystem,SystemCallFilter,SystemCallErrorNumber,BindPaths,BindReadOnlyPaths,ReadWritePaths")
 		t.Logf("F4_EFFECTIVE %s:\n%s", unit, out)
 	}
 }

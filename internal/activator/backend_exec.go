@@ -213,9 +213,10 @@ type ExecBackend struct {
 	// falls back to Tier (tests, and every flag-off spawn).
 	TierOf func(rt registry.Route, version string) cgroup.Limit
 	// Logs, when non-nil, gets each instance and seed child's stdout/stderr
-	// teed in line-wise for `carlos logs` (spec §5) — journald keeps every
-	// byte it got before. Nil (tests, a box without the shipping loop)
-	// spawns exactly as before: fd passthrough, no pipes.
+	// teed in line-wise for `carlos logs` (spec §5). journald gets the
+	// same lines through the agent's journal queue, bounded and lossy, as
+	// the log listeners' (teeStd). Nil (tests, a box without the shipping
+	// loop) spawns exactly as before: fd passthrough, no pipes.
 	Logs EventSink
 	// Timers, when non-nil, mounts the scheduled-work verbs on each spawned
 	// instance's control socket so an app can set and clear its own one-shot
@@ -589,9 +590,12 @@ const execLogLineMax = 8 << 10
 // long as some stray grandchild lived, and Stop would hang on p.done.
 var execDrainGrace = 5 * time.Second
 
-// teeStd wires cmd's stdout/stderr: straight to the agent's own streams
-// (journald under systemd) exactly as before, PLUS — only when b.Logs is
-// set — a line-splitting tee into the log sink tagged as rt's app output.
+// teeStd wires cmd's stdout/stderr. With b.Logs unset, straight to the
+// agent's own streams (journald under systemd), the fds passed through.
+// With it set, each stream is an execTee: a line-splitting tee into the
+// log sink tagged as rt's app output, as before, and the journal copy
+// through the agent's bounded, lossy journal queue, so a stalled journald
+// never blocks the child's drain (gvisor follow-ups).
 func (b *ExecBackend) teeStd(cmd *exec.Cmd, rt registry.Route) {
 	if b.Logs == nil {
 		cmd.Stdout = os.Stdout
@@ -600,8 +604,9 @@ func (b *ExecBackend) teeStd(cmd *exec.Cmd, rt registry.Route) {
 	}
 	acct, app := release.RouteAccount(rt), rt.App
 	emit := func(line string) { b.Logs.App(acct, app, rt.Host, line) }
-	cmd.Stdout = io.MultiWriter(os.Stdout, applog.NewLineWriter(execLogLineMax, emit))
-	cmd.Stderr = io.MultiWriter(os.Stderr, applog.NewLineWriter(execLogLineMax, emit))
+	child := newExecJournalCopy(rt.Host)
+	cmd.Stdout = newExecTee(child, emit)
+	cmd.Stderr = newExecTee(child, emit)
 	cmd.WaitDelay = execDrainGrace
 }
 
