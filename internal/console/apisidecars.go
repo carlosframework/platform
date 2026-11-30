@@ -448,6 +448,7 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 		readFailed: doorRefusal{Status: http.StatusBadGateway, Msg: "could not create the sidecar — try again"},
 		taken:      "the name " + name + " still holds data from a deleted sidecar. Choose another name, or ask an operator to purge it.",
 		unsure:     "could not check whether the name " + name + " is free. Try again.",
+		subject:    "the sidecar " + name,
 	}); ref != nil {
 		setNoCapacityRetryAfter(w, ref)
 		jsonError(w, ref.Status, ref.Msg)

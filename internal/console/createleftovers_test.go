@@ -179,23 +179,33 @@ func TestCreateAllowsACleanHost(t *testing.T) {
 	}
 }
 
-// A record homed in another region is not checked: its data lives in that
-// region's bucket, which this console cannot read. The gap is documented at
-// the rail; this pins that the rail does not refuse what it cannot see.
-func TestCreateSkipsTheCheckInAnotherRegion(t *testing.T) {
+// A record homed in another region keeps its data in that region's bucket,
+// which this console cannot read, so it cannot prove the host free of a
+// deleted record's replica. Until the hostname history is active the create
+// is refused (H3-M6), leftover or not, without reaching for a replica
+// client and without writing a record. (It answered 201 unchecked before.)
+// createleftovers_h3m6_test.go has the active history, fleets and retries.
+func TestCreateRefusesAnotherRegionUntilTheHistoryIsActive(t *testing.T) {
 	for _, d := range leftoverDoors {
-		t.Run(d.name, func(t *testing.T) {
-			fx := leftoverFixture(t, "code-left-region-"+d.name)
-			fx.srv.cfg.Region = "uk"
-			fx.leaveReplica(t, d.host)
-			status, _, out := rawReq(t, http.MethodPost, d.url(fx.consoleFixture), fx.token, d.body)
-			if status != http.StatusCreated {
-				t.Fatalf("create = %d %s, want 201 (unchecked)", status, out)
-			}
-			if n := fx.opens.Load(); n != 0 {
-				t.Fatalf("replica clients opened = %d for an out-of-region record, want 0", n)
-			}
-		})
+		for _, leftover := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/leftover=%v", d.name, leftover), func(t *testing.T) {
+				fx := leftoverFixture(t, "code-left-region-"+d.name)
+				fx.srv.cfg.Region = "uk"
+				if leftover {
+					fx.leaveReplica(t, d.host)
+				}
+				status, _, out := rawReq(t, http.MethodPost, d.url(fx.consoleFixture), fx.token, d.body)
+				if status != http.StatusConflict || !strings.Contains(out, "can't be created in ie: this console can't check ie") {
+					t.Fatalf("create = %d %s, want the out-of-sight 409", status, out)
+				}
+				if d.exists(t, fx.consoleFixture) {
+					t.Fatal("a refused create wrote a record anyway")
+				}
+				if n := fx.opens.Load(); n != 0 {
+					t.Fatalf("replica clients opened = %d for an out-of-region record, want 0", n)
+				}
+			})
+		}
 	}
 }
 

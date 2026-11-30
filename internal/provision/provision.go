@@ -1349,6 +1349,16 @@ type MoveState struct {
 	// Additive and omitempty.
 	StageBucket string `json:"stage_bucket,omitempty"`
 	StageRegion string `json:"stage_region,omitempty"`
+	// StageChecked is StageCheckedFor(the destination) for which the stage
+	// door's shared data-transfer rule (console datatransfer.go, hunt
+	// H3-M6) passed before this move was written: in this console's sight,
+	// with the destination's moves/<host>/ prefix empty. Only a staged move
+	// carrying it for its own destination may count that prefix as its own
+	// pre-copy at restage and start; one staged by an older console may sit
+	// on a deleted record's staging. The token is never "", the home region
+	// included, so a move without the field never matches. Additive and
+	// omitempty.
+	StageChecked string `json:"stage_checked,omitempty"`
 	// Seq is the record's move_seq as the transition that produced this
 	// state left it (self-serve moves plan 1 Task 7, offline_move.go): the
 	// hold's for a held row, open's for the target, the abort's for the

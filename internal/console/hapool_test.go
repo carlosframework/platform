@@ -116,6 +116,9 @@ func haPoolGateWorld(t *testing.T, region, pool string, tweak func(*Config)) *ha
 	w := haPoolWorldNew(t, region, pool, tweak)
 	list := w.srv.cfg.HAPoolAccounts
 	w.srv.cfg.HAPoolAccounts = []string{"bab"}
+	if pool == "" {
+		w.legacyAdmitted(t)
+	}
 	if code, _, out := w.post(t, false, fmt.Sprintf(`{"host":%q,"region":%q}`, haGateProbeHost, region)); code != http.StatusCreated {
 		t.Fatalf("fixture success control (instance) = %d %s", code, out)
 	}

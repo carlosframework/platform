@@ -825,3 +825,17 @@ Sentences the fixes for Astra's whole-branch review of `offline-move-run` (round
 | OR75 | move.go | Copy failed | approved |
 | OR76 | move_offline_run.go | Stopped staging after <tries> tries without starting a round. <host> keeps serving and nothing went offline. | approved |
 | OR77 | docs/site/cli.md | refused before anything was written: by the console, at the first status read or the first stage (`--resume` included), or by `carlos` itself (run as root, or with no console) | approved |
+
+## Moves: the shared data-transfer rule (hunt H3-M6)
+
+The move doors' refusals from the shared data-transfer rule (`internal/console/moveleftovers.go`, branch `sec-h3-m6-leftover-host`). The legacy and Phase 1 requests and the offline start and stage all ask it before their first write. `<host>` is the instance and `<to>` the destination's label. MV-O205 is a destination in this console's sight whose bucket already holds data for the host (it may be the instance's own earlier copy). MV-O206 is the 503 when that bucket cannot be read. MV-O207 to MV-O210 are out of sight: the history is not active, it can never be completed on this console, the destination was not examined or has changed, and the history or roster cannot be read. MV-O211 is a staged move that an older console staged without the rule's check. Approved by Luna on 2026-11-30 under Paul's 2026-10-25 delegation; MV-O209 and MV-O210 as Luna changed them, the other five unchanged.
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-O205 | internal/console/moveleftovers.go | <host> can't move to <to>: <host> already has data in <to>. An operator has to look at it before this can go ahead. | approved |
+| MV-O206 | internal/console/moveleftovers.go | <host> can't move to <to>: the data in <to> could not be checked. Try again. | approved |
+| MV-O207 | internal/console/moveleftovers.go | <host> can't move to <to>: this console can't check <to> for data a deleted record left under <host>. An operator can allow it by completing the hostname history (console hosts-used) with <to> scanned. | approved |
+| MV-O208 | internal/console/moveleftovers.go | <host> can't move to <to>: this console can't check <to> for data a deleted record left under <host>, and its hostname history can't be completed while host claims or Phase 1 moves are on. | approved |
+| MV-O209 | internal/console/moveleftovers.go | <host> can't move to <to>: <to> was not scanned when the hostname history was completed, or the boxes or data bucket there have changed since. An operator can allow it by completing the history again with <to> scanned. | approved |
+| MV-O210 | internal/console/moveleftovers.go | <host> can't move to <to>: the hostname history, or the boxes or data bucket in <to>, could not be read. Try again. | approved |
+| MV-O211 | internal/console/moveleftovers.go | <host> was staged for <to> before this console checked <to> for data left under it. Abort the move and stage it again. | approved |

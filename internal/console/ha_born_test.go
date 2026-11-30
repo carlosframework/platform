@@ -70,9 +70,13 @@ func TestCreateStampsBornHA(t *testing.T) {
 	if rec := create("ha.shop.example.com", "ie"); !rec.HA || rec.Region != "" {
 		t.Fatal("a host created in an HA region is not stamped")
 	}
+	// A create outside the console's region needs an active hostname
+	// history (H3-M6, createleftovers.go): the mark is its only proof.
+	forceHostsState(t, fx.srv, provision.HostsState{Mode: provision.HostsModeActive, Examined: []string{"region:uk"}})
 	if rec := create("legacy.shop.example.com", "uk"); rec.HA {
 		t.Fatal("stamped outside an HA region")
 	}
+	forceHostsState(t, fx.srv, provision.HostsState{Mode: provision.HostsModeIncomplete})
 	// The home region's records keep region "", and match by the home code.
 	fx.srv.cfg.HomeRegion = "ie"
 	if rec := create("home.shop.example.com", ""); rec.Region != "" || !rec.HA {

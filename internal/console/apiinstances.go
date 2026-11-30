@@ -2484,7 +2484,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		if ref := s.leftoverReplicaRefusal(r.Context(), leftoverCreate{
 			HAData: s.shouldStampHA(rec) && !seeded && rec.DerivesPaths(),
 			logTag: "api instances create " + acct.Sqid + "/" + app,
-			host:   host, region: region, pool: rec.Pool,
+			host:   host, region: region, pool: rec.Pool, proofExempt: seeded || !rec.DataKind(),
 			exists: func(ctx context.Context) (bool, error) {
 				// Judged when admitted on (a nil judge is GetRecord): a stale
 				// body is no record, and the create replaces it.

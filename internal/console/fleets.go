@@ -1029,6 +1029,29 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 	if len(stale) > 0 {
 		return http.StatusConflict, staleSealedRefusal(app, stale)
 	}
+	// The shared data-transfer rule (H3-M6, datatransfer.go), before the
+	// claim's start and before any write: a place re-homes every changed
+	// record onto the target's storage, in both directions (onto a fleet,
+	// and back to "" home), and a data-kind record there could inherit a
+	// deleted record's data under its host. An app whose changed records
+	// are all exempt kinds (static, service) places as before.
+	var moving []transferRec
+	for _, rec := range changed {
+		if rec.DataKind() {
+			moving = append(moving, transferRec{rec.Host, rec.Pool})
+		}
+	}
+	if ref := s.dataTransferRefusal(ctx, dataTransfer{
+		logTag: "place " + acct.Sqid + "/" + app,
+		recs:   moving,
+		to:     target,
+		what:   func(place string) string { return app + "'s instances can't move to " + place },
+		// Completing the history would not admit a place: an active one
+		// refuses every place (msgPlacementFixed, above).
+		unchecked: func(place, host string) string { return msgPlaceUnchecked(app, place, host) },
+	}); ref != nil {
+		return ref.Status, ref.Msg
+	}
 	// An app with a fleet size moves only to a fleet of the account's own
 	// whose every box has room for it (#892 S2 P7, PS-2-C14), before
 	// anything is written. A host-claim console hands the walk to the

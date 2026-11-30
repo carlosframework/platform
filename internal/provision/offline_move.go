@@ -157,7 +157,17 @@ func OfflineStart(id, from, to, by string, now time.Time) func(*Record) error {
 // StageTarget is what a stage fixes for the whole move: the one box that
 // copies (Stager) and where the copy goes (Bucket, the target's data
 // bucket, in Region).
-type StageTarget struct{ Stager, Bucket, Region string }
+type StageTarget struct {
+	Stager, Bucket, Region string
+	// Checked is MoveState.StageChecked: StageCheckedFor the destination
+	// the stage door's shared data-transfer rule passed for, or "".
+	Checked string
+}
+
+// StageCheckedFor is the StageChecked token for the destination to (a
+// record Region, "" for home): never "", so the absent field (an older
+// console's staged move) matches no destination, home included.
+func StageCheckedFor(to string) string { return "checked:" + to }
 
 // OfflineStage is OfflineStart into offline-staging: the same refusals and
 // the same stamps, plus staged_at, the stager and the staging destination
@@ -173,6 +183,7 @@ func OfflineStage(id, from, to, by string, st StageTarget, now time.Time) func(*
 			return err
 		}
 		rec.Move.Stager, rec.Move.StageBucket, rec.Move.StageRegion = st.Stager, st.Bucket, st.Region
+		rec.Move.StageChecked = st.Checked
 		return nil
 	}
 }

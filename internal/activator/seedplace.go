@@ -90,6 +90,39 @@ func seedRefusedClaim(host string) error {
 	return &SeedPlacementError{Sentence: fmt.Sprintf("%s could not start from its seed: claim control is on for this box.", host)}
 }
 
+// seedOverUnattributedData is a seed whose first wake found database files
+// at its path (the database, its WAL or SHM, or litestream metadata) that
+// no marker attributes to this seed (H3-M6). That is not proof they are
+// another record's, only that nothing here says they are this one's. It
+// carries no code: a box reports nothing, and every wake refuses until an
+// operator has followed the procedure in
+// docs/superpowers/notes/2026-11-30-h3-m6-box-owner-binding.md.
+func seedOverUnattributedData(host, path string) error {
+	return &SeedPlacementError{Sentence: fmt.Sprintf("%s could not start from its seed: this box already has database files for it with no marker tying them to this seed, so they were kept and the seed was not placed. An operator has to check them.", host),
+		Err: fmt.Errorf("%s holds data no marker attributes to this seed; refusing to purge it", path)}
+}
+
+// unattributedLocalData names the first entry at a seed's path that holds
+// a database's data: the database, its WAL or SHM, or either litestream
+// meta directory. A symlink is not data (the purge removes the link and
+// never follows it), nor is a marker or a fetch's temp file. "" when there
+// is none. An entry that cannot be examined is an error, never absence.
+func unattributedLocalData(dir, base string) (string, error) {
+	for _, n := range []string{base, base + "-wal", base + "-shm", base + "-litestream", ".activator-" + base + "-litestream"} {
+		fi, err := os.Lstat(filepath.Join(dir, n))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			return n, nil
+		}
+	}
+	return "", nil
+}
+
 func seedPlaceFailed(host string, err error) error {
 	return &SeedPlacementError{Sentence: fmt.Sprintf("%s could not start from its seed: it could not be put in place. The next wake tries again.", host), Err: err}
 }
@@ -271,6 +304,24 @@ func (b *ExecBackend) seededRestore(ctx context.Context, rt registry.Route, src 
 		}
 		log.Printf("activator: %s: keeping seed %s placed by an earlier wake", host, src.ID)
 		return false, nil
+	}
+	// A database still at the path is not this seed's (placed above
+	// would have kept it): another seed's, or the local copy of a deleted
+	// record that held this host, whatever its app or account. Nothing
+	// here says whose, so it is never purged to make room (hunt H3-M6):
+	// on an unlabelled row the wake refuses and leaves it in place. A
+	// labelled row's copy is set aside below and the start rule refuses
+	// it the same way. Only data counts: a marker alone, an earlier
+	// fetch's temp file, or a link (which the purge removes, never its
+	// target) is purged as before.
+	if rt.Assigned == "" {
+		held, err := unattributedLocalData(dir, base)
+		if err != nil {
+			return fail(seedPlaceFailed(host, err))
+		}
+		if held != "" {
+			return fail(seedOverUnattributedData(host, filepath.Join(dir, held)))
+		}
 	}
 	// Placing the snapshot is a start from something other than the
 	// host's own copy: on a labelled row, the start rule decides it as it
@@ -528,8 +579,11 @@ func (b *ExecBackend) placeSeed(ctx context.Context, rt registry.Route, src *see
 		return seedPlaceFailed(host, err)
 	}
 	if err := sameFileAt(dir, base, wrote); err != nil {
-		_ = instancefs.RemoveAllBeneath(dir, base+SeedMarkerSuffix)
+		// The database before its marker: a crash between the two leaves a
+		// marker alone, which the next wake purges and re-places, never an
+		// unmarked database, which it would refuse (H3-M6).
 		_ = instancefs.RemoveAllBeneath(dir, base)
+		_ = instancefs.RemoveAllBeneath(dir, base+SeedMarkerSuffix)
 		return seedPlaceFailed(host, err)
 	}
 	return nil

@@ -11,15 +11,25 @@
 // console's data bucket still holds an LTX file, and refuse on uncertainty
 // when the bucket cannot be read.
 //
-// For legacy creates the check only sees THIS console's region. A
-// record homed in another region, placed on a customer fleet, or run in a
-// pool is created unchecked, because its data lives somewhere this console's
-// role cannot read (resolveReplica's residency rules). Leftovers in this region under a
-// host created elsewhere are not seen either, and a later move of that
-// instance into this region would land on top of them. A console with no
-// data bucket configured checks nothing. Plain HA data creates instead require
-// home, unpooled data with a bounded whole-prefix proof and retain the staging
-// check. Uninspectable home data fails closed; remote and pooled data is refused.
+// The console can only check replicas in its own region's bucket. Data a
+// deleted record left on a box's disk is beyond it: a pooled record's
+// database on its pool box, every record on a console with no data bucket,
+// and a local database in this region whose bucket prefix is clean. None of
+// those is proved safe here; they are the box owner binding's to close
+// (docs/superpowers/notes/2026-11-30-h3-m6-box-owner-binding.md).
+//
+// For legacy creates the check only sees THIS console's region. The create
+// doors, the move doors and the place door all go through one admission
+// rule (dataTransferRefusal, datatransfer.go): in sight, this bucket check;
+// out of sight (another region's bucket, a fleet), an active hostname
+// history that examined the destination and still covers it, else 409
+// (hunt H3-M6). A pooled record keeps no replica of its own and is created
+// unchecked here: its leftovers are local, on the pool box, and not this
+// rail's to see. A console with no data bucket configured checks nothing,
+// which does not make its boxes' local leftovers safe. Plain HA data
+// creates instead require home, unpooled data with a bounded whole-prefix
+// proof and retain the staging check. Uninspectable home data fails
+// closed; remote and pooled data is refused.
 
 package console
 
@@ -45,7 +55,8 @@ import (
 // record's data is on the pool's own box; a fleet placement is never this
 // console's to read, whatever its own region string says; and otherwise the
 // record's region must equal the console's ("" == "" on the home region and
-// on a single-region deployment).
+// on a single-region deployment). Applies means the bucket replica can be
+// checked, nothing more: a local database on the box is not seen.
 func (s *Server) leftoverCheckApplies(region, pool string) bool {
 	if s.cfg.HibernateBucket == "" || pool != "" {
 		return false
@@ -54,6 +65,25 @@ func (s *Server) leftoverCheckApplies(region, pool string) bool {
 		return false
 	}
 	return region == s.cfg.Region
+}
+
+// leftoverOutOfSight reports whether a record homed in region, in pool,
+// keeps a host-keyed replica this console cannot read: a data bucket is
+// configured here (a console with none checks nothing), the record is
+// unpooled (a pooled record keeps no replica of its own), and its data
+// lives in another region's bucket or on a fleet. Such a create cannot be
+// proved free of a deleted record's data from here (H3-M6). Pooled records
+// and consoles with no data bucket are not out of sight here, and not
+// proved safe either: their leftovers are local, on a box, and only the
+// box owner binding can refuse them.
+func (s *Server) leftoverOutOfSight(region, pool string) bool {
+	if s.cfg.HibernateBucket == "" || pool != "" {
+		return false
+	}
+	if _, fleet := registry.FleetPlacement(region); fleet {
+		return true
+	}
+	return region != s.cfg.Region
 }
 
 // hostHoldsReplicaData reports whether host's replica prefix or its move
@@ -83,6 +113,19 @@ func (s *Server) hostHoldsReplicaData(ctx context.Context, host string) (bool, e
 	}
 	// Only the instance prefix can hold generations: a move of a
 	// generations host is refused (spec §6.3), so its staging has none.
+	return s.prefixHoldsGenerations(ctx, loc, res.Client)
+}
+
+// hostHoldsReplicaDataBesideStaging is hostHoldsReplicaData without the
+// move staging prefix: for a move whose own staged pre-copy is there
+// (dataTransfer.ownStaging). The replica prefix and its generations are
+// checked exactly as hostHoldsReplicaData checks them.
+func (s *Server) hostHoldsReplicaDataBesideStaging(ctx context.Context, host string) (bool, error) {
+	loc := activator.HibernatePrefix(s.cfg.HibernatePrefix, host)
+	held, res, err := s.prefixHoldsData(ctx, loc)
+	if held || err != nil {
+		return held, err
+	}
 	return s.prefixHoldsGenerations(ctx, loc, res.Client)
 }
 
@@ -182,14 +225,31 @@ type leftoverCreate struct {
 	duplicate, readFailed doorRefusal
 	// taken and unsure are the rail's 409 and 503 sentences.
 	taken, unsure string
+	// subject names what is created in the shared rule's refusals
+	// (dataTransferRefusal): "the sidecar <name>", or the host when "".
+	subject string
+	// proofExempt is a create that needs no proof out of sight. A --from
+	// copy or a region import: its own door refuses every region but this
+	// console's ("a copy stays in its source's region", "an import runs in
+	// this console's region"), so it is never out of sight and the rail
+	// checks it as usual. A file seed on a fleet IS admitted out of sight
+	// (seedfile.go beginFileSeed), and is safe only because its box refuses
+	// it over anything it cannot attribute to this seed: a replica without
+	// this seed's placement marker (fleetSeedNotOwn), anything staged for
+	// the host (fleetSeedStagingRefusal), and a local database this seed did
+	// not place (seedOverUnattributedData, H3-M6 round 2). A static or
+	// service record: it never wakes a database, and its kind cannot
+	// change (provision.ErrKindChange).
+	proofExempt bool
 }
 
 // leftoverReplicaRefusal is the rail as the doors call it. It answers nil
-// when the create may go ahead: the record is out of this console's sight
-// (leftoverCheckApplies), or the host holds no replica data. Otherwise it
-// answers 409 with taken, or 503 with unsure when the bucket could not be
-// read. The store's own error is logged and never returned: it carries the
-// bucket name.
+// when the create may go ahead: the record is unchecked here (pooled, or no
+// data bucket; exempt out of sight), or the shared admission rule
+// (dataTransferRefusal) admits it. A prospective HA data create keeps its
+// own whole-prefix proof. Otherwise it answers 409 or 503: taken and
+// unsure in sight, the rule's own sentences out of sight. The store's own
+// error is logged and never returned: it carries the bucket name.
 //
 // It reads the record first. A create retried after a lost response finds
 // its own record there, and that record's live replica fills the prefix,
@@ -204,7 +264,8 @@ type leftoverCreate struct {
 // some of. The door must likewise take a fresh budget for its write after
 // this returns.
 func (s *Server) leftoverReplicaRefusal(parent context.Context, c leftoverCreate) *doorRefusal {
-	if !c.HAData && !s.leftoverCheckApplies(c.region, c.pool) {
+	if !c.HAData && !s.leftoverCheckApplies(c.region, c.pool) &&
+		(c.proofExempt || !s.leftoverOutOfSight(c.region, c.pool)) {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(parent, instanceStoreTimeout)
@@ -217,44 +278,54 @@ func (s *Server) leftoverReplicaRefusal(parent context.Context, c leftoverCreate
 	if exists {
 		return &c.duplicate
 	}
-	unsure := c.unsure
-	taken := c.taken
-	var held bool
-	if c.HAData {
-		kind := "instance"
-		if c.sidecar {
-			kind = "sidecar"
+	if !c.HAData {
+		// The shared admission rule (datatransfer.go): the bucket check in
+		// sight, with this door's own sentences; an active, examined and
+		// covering history out of sight.
+		subject := c.subject
+		if subject == "" {
+			subject = c.host
 		}
-		name := s.offlinePlace(c.region)
-		if s.haScopeInvalid {
-			return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: fmt.Sprintf(haCapacityUnknownRefusal, name), haCapacityRetryAfter: 60}
-		}
-		if len(s.haPools[s.homeRegionOut(c.region)]) > 0 {
-			return s.scopedHALeftoverRefusal(ctx, c, kind, name)
-		}
-		if s.homeRegionIn(c.region) != "" || c.pool != "" {
-			return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("high availability data creation is not available yet in %s. use the console's home region without a pool.", name)}
-		}
-		unsure = fmt.Sprintf("could not check this %s's data in %s. nothing was created. try again. persistent failures may require an operator to check data access for this region.", kind, name)
-		if s.cfg.SeedData == nil || !s.leftoverCheckApplies(c.region, c.pool) {
-			return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: unsure}
-		}
-		prefix := activator.HibernatePrefix(s.cfg.HibernatePrefix, c.host) + "/"
-		class, proofErr := firstHALeftover(ctx, s.cfg.SeedData, prefix)
-		if proofErr != nil {
-			log.Printf("console: %s: HA prefix check for %s: %v", c.logTag, c.host, proofErr)
-			return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: unsure}
-		}
-		if class != "" {
-			return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("%s still holds %s from a deleted %s. choose another address, or ask an operator to purge it.", c.host, class, kind)}
-		}
-		// The whole-prefix proof covered every instance level. Move staging
-		// remains a separate prefix and must still be checked at all levels.
-		held, err = s.replicaPrefixesHoldData(ctx, strings.TrimSuffix(activator.MovesPrefix(c.host), "/"))
-		taken = fmt.Sprintf("%s still holds replica from a deleted %s. choose another address, or ask an operator to purge it.", c.host, kind)
-	} else {
-		held, err = s.hostHoldsReplicaData(ctx, c.host)
+		return s.dataTransferRefusal(ctx, dataTransfer{
+			logTag: c.logTag,
+			recs:   []transferRec{{c.host, c.pool}},
+			to:     c.region,
+			what:   func(place string) string { return subject + " can't be created in " + place },
+			taken:  func(string) string { return c.taken },
+			unsure: c.unsure,
+		})
 	}
+	kind := "instance"
+	if c.sidecar {
+		kind = "sidecar"
+	}
+	name := s.offlinePlace(c.region)
+	if s.haScopeInvalid {
+		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: fmt.Sprintf(haCapacityUnknownRefusal, name), haCapacityRetryAfter: 60}
+	}
+	if len(s.haPools[s.homeRegionOut(c.region)]) > 0 {
+		return s.scopedHALeftoverRefusal(ctx, c, kind, name)
+	}
+	if s.homeRegionIn(c.region) != "" || c.pool != "" {
+		return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("high availability data creation is not available yet in %s. use the console's home region without a pool.", name)}
+	}
+	unsure := fmt.Sprintf("could not check this %s's data in %s. nothing was created. try again. persistent failures may require an operator to check data access for this region.", kind, name)
+	if s.cfg.SeedData == nil || !s.leftoverCheckApplies(c.region, c.pool) {
+		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: unsure}
+	}
+	prefix := activator.HibernatePrefix(s.cfg.HibernatePrefix, c.host) + "/"
+	class, proofErr := firstHALeftover(ctx, s.cfg.SeedData, prefix)
+	if proofErr != nil {
+		log.Printf("console: %s: HA prefix check for %s: %v", c.logTag, c.host, proofErr)
+		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: unsure}
+	}
+	if class != "" {
+		return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("%s still holds %s from a deleted %s. choose another address, or ask an operator to purge it.", c.host, class, kind)}
+	}
+	// The whole-prefix proof covered every instance level. Move staging
+	// remains a separate prefix and must still be checked at all levels.
+	held, err := s.replicaPrefixesHoldData(ctx, strings.TrimSuffix(activator.MovesPrefix(c.host), "/"))
+	taken := fmt.Sprintf("%s still holds replica from a deleted %s. choose another address, or ask an operator to purge it.", c.host, kind)
 	if err != nil {
 		log.Printf("console: %s: leftover replica check for %s: %v", c.logTag, c.host, err)
 		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: unsure}
