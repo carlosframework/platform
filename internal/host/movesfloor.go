@@ -10,11 +10,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/version"
 )
 
 // The moves protocol floor on a box (moves spec §11). Once an operator
@@ -44,6 +46,15 @@ import (
 //     was judged at or above, written only while no registry row is held by
 //     an operation (a .prev is a downgrade by definition). judgePrev is the
 //     one judge, run by root at every apply and every adopt pass.
+//   - <optDir>/moves-floor.min-release, root's own copy of the floor (hunt
+//     H2-M1, review round 2), one line in the same bytes as
+//     floor.min-release. Root's apply raises it from the floor it reads from
+//     the published object itself (armMovesFloorFromStore), before it writes
+//     /data's files, and never lowers it; nothing read from /data ever
+//     reaches it, so a forged /data floor cannot persist into root. Every
+//     root floor check reads the one effective bound (movesFloorBound,
+//     floorbound.go): the higher of it and floor.json, or the census's
+//     floor on a census box.
 //
 // The two system units choose carlos.prev for a recovery only when the
 // floor line is absent, or equal byte for byte to the verdict. The version
@@ -52,9 +63,17 @@ import (
 // gate (movesfloorgate.go), which never follows a symlink or waits on a
 // FIFO the agent planted.
 //
-// What this is not: a defence against a compromised agent. The agent owns
-// /data and can remove the floor files there. The floor protects the
-// protocol against old builds and honest mistakes, which is what §11 asks.
+// What this is not: a defence against a compromised agent for a floor root
+// has not read itself. The agent owns /data and can remove the floor files
+// there, and so can a flat tenant, which runs as the agent's uid. Once a
+// root apply has armed a floor, root's copy holds it: removing or lowering
+// the files in /data then neither lowers what root enforces nor lets the
+// units pick a carlos.prev below it. A floor raised in the store between
+// two applies reaches /data through the agent's hourly refresh but root's
+// copy only at the next apply; until then it is as strong as /data. (Root
+// does not poll the store on its adopt pass: no new per-box polling.) The
+// floor protects the protocol against old builds and honest mistakes,
+// which is what §11 asks.
 
 const movesFloorMaxBytes = 4 << 10
 
@@ -64,6 +83,94 @@ const movesFloorRefreshEvery = time.Hour
 
 func prevVersionPath(optDir string) string { return filepath.Join(optDir, moves.PrevVersionFile) }
 func prevAllowedPath(optDir string) string { return filepath.Join(optDir, moves.PrevAllowedFile) }
+func rootFloorCopyPath(optDir string) string {
+	return filepath.Join(optDir, moves.RootFloorMinReleaseFile)
+}
+
+// readRootFloorCopy reads root's own copy of the floor (moves-floor.min-release
+// in root's opt dir, which only root can change, so read by its path).
+// (nil, nil) means no root apply has armed a floor it could retain (it
+// arms the copy from the published floor, up to the release it runs). A
+// copy that is there but holds no release is an error: armed, value
+// unknown.
+func readRootFloorCopy(optDir string) (*moves.Floor, error) {
+	return readRootCopyAt(rootFloorCopyPath(optDir))
+}
+
+// readRootCopyAt is readRootFloorCopy's read of one root copy (moves or
+// seeds) by its path in root's own opt dir.
+func readRootCopyAt(path string) (*moves.Floor, error) {
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	line, _ := readLineFrom(f)
+	if !validFloorRelease(line) {
+		return nil, fmt.Errorf("%s: %q is not a release", f.Name(), line)
+	}
+	return &moves.Floor{Min: 1, MinRelease: line}, nil
+}
+
+// rootCopyBuild is the release root is running, the ceiling on what root's
+// copy may hold; a var so a test can name a release.
+var rootCopyBuild = func() string { return version.Build }
+
+// floorAboveBuildError is a published floor above the release root is
+// running: root does not retain it (Paul, 2026-11-30). The box role can
+// write the published object, so a tenant that reaches the role could
+// otherwise make root keep a floor no build meets, refusing every update
+// until root deletes its copy by hand. /data's mirror still carries the
+// published value and every check still enforces it while it is there.
+type floorAboveBuildError struct{ published, running string }
+
+func (e *floorAboveBuildError) Error() string {
+	return fmt.Sprintf("the published floor %s is above the release this box runs (%s), so root does not keep its own copy of it; it is still enforced from /data", e.published, e.running)
+}
+
+// floorAboveBuildLogged keeps the log line about a floor root did not
+// retain to one per (copy, floor) in this process.
+var floorAboveBuildLogged sync.Map
+
+// noteFloorNotRetained logs e once per copy and floor.
+func noteFloorNotRetained(path string, e *floorAboveBuildError) {
+	if _, seen := floorAboveBuildLogged.LoadOrStore(path+"\x00"+e.published, true); !seen {
+		log.Printf("system apply: %s: %v", filepath.Base(path), e)
+	}
+}
+
+// raiseRootCopy writes published to the root copy at path when it is above
+// what the copy holds, or the same release spelled differently (the copy
+// takes the published bytes, which the verdict and /data's line carry).
+// Never lower, and never above the release root is running
+// (rootCopyBuild): such a floor is a *floorAboveBuildError and nothing is
+// written, nor when the running build cannot be placed. published is a
+// floor root itself read from the store, never anything read from /data.
+func raiseRootCopy(path, published string) error {
+	if !validFloorRelease(published) {
+		return fmt.Errorf("%q is not a release", published)
+	}
+	running := rootCopyBuild()
+	if at, err := moves.ReleaseAtOrAbove(running, published); err != nil || !at {
+		return &floorAboveBuildError{published: published, running: running}
+	}
+	if own, ok := readLine(path); ok && validFloorRelease(own) {
+		if above, _ := moves.ReleaseAtOrAbove(own, published); above {
+			if same, _ := moves.ReleaseAtOrAbove(published, own); !same || own == published {
+				return nil
+			}
+		}
+	}
+	return writeFileDurable(path, []byte(published+"\n"), 0o644)
+}
+
+// raiseRootFloorCopy is raiseRootCopy for the moves floor.
+func raiseRootFloorCopy(optDir string, published *moves.Floor) error {
+	return raiseRootCopy(rootFloorCopyPath(optDir), published.MinRelease)
+}
 
 // validFloorRelease is a min_release the floor can be armed at: a release
 // moves.ReleaseAtOrAbove can compare, so nothing that would fail closed on
@@ -176,8 +283,9 @@ func writeFloorFiles(d *movesDir, f moves.Floor) error {
 // only rises on a box: a lower protocol minimum, or a min_release that is
 // lower or does not compare, is refused. Lowering a floor is an operator's
 // manual step, box by box: delete <DataDir>/.moves/floor.json and
-// floor.min-release (and publish the lower object), and the next apply or
-// refresh arms what is published.
+// floor.min-release, and root's own copy <optDir>/moves-floor.min-release
+// (and publish the lower object), and the next apply or refresh arms what
+// is published.
 func floorRegression(local, remote *moves.Floor) error {
 	if remote.Min < local.Min {
 		return fmt.Errorf("the published floor's protocol minimum %d is below this box's %d; lowering a floor is done by hand on each box", remote.Min, local.Min)
@@ -222,6 +330,13 @@ func syncLocalFloor(ctx context.Context, s release.Store, dataDir string) (*move
 		return local, errors.Join(errors.New("no deployment store to read the floor from"), lerr)
 	}
 	remote, rerr := moves.ReadFloor(ctx, s)
+	return syncLocalFloorFrom(remote, rerr, dataDir)
+}
+
+// syncLocalFloorFrom is syncLocalFloor with the published floor already read
+// (remote, rerr), so root's apply can raise its own copy from the same read
+// first (armMovesFloorFromStore).
+func syncLocalFloorFrom(remote *moves.Floor, rerr error, dataDir string) (*moves.Floor, error) {
 	switch {
 	case rerr != nil:
 		local, lerr := readLocalFloor(dataDir)
@@ -325,9 +440,11 @@ type holdFreezer func(fn func(held []registry.Route) error) error
 
 // judgePrev is the one judge of carlos.prev (moves spec §11): it writes the
 // verdict when carlos.prev is at or above the armed floor and no registry
-// row is held by an operation, and removes it otherwise. With no floor
-// armed it touches neither the registry nor carlos.prev, and leaves no
-// verdict (the units do not read one then).
+// row is held by an operation, and removes it otherwise. The armed floor is
+// the higher of floor.json and root's own copy (hunt H2-M1); the judge
+// never writes the copy, which only the apply raises from the published
+// floor. With no floor armed it touches neither the registry nor
+// carlos.prev, and leaves no verdict (the units do not read one then).
 func judgePrev(optDir, dataDir string, reg *registry.Registry) error {
 	return judgePrevWith(optDir, dataDir, func(fn func([]registry.Route) error) error {
 		if reg == nil {
@@ -358,7 +475,7 @@ func judgePrevWith(optDir, dataDir string, freeze holdFreezer, learn func() stri
 		return deny(nil)
 	}
 	if _, ok := readLine(prevVersionPath(optDir)); !ok && learn != nil {
-		if f, _ := readLocalFloor(dataDir); f != nil {
+		if f, _ := movesFloorBound(optDir, dataDir, nil); f != nil {
 			if v := learn(); validSystemVersion(v) {
 				if err := writePrevVersion(optDir, v); err != nil {
 					return deny(err)
@@ -369,7 +486,7 @@ func judgePrevWith(optDir, dataDir string, freeze holdFreezer, learn func() stri
 	ran := false
 	err := withFloorLock(dataDir, false, func(*movesDir) error {
 		ran = true
-		floor, err := readLocalFloor(dataDir)
+		floor, err := movesFloorBound(optDir, dataDir, nil)
 		if err != nil {
 			return deny(fmt.Errorf("moves protocol floor: the floor on this box cannot be read: %v", err))
 		}
@@ -466,10 +583,13 @@ func rootJudgeMovesPrevWithSource(reg *registry.Registry, source rootFloorIdenti
 
 	optDir, dd := release.OptDir(), dataDir()
 	if _, err := os.Stat(filepath.Join(dd, moves.FloorFile)); errors.Is(err, os.ErrNotExist) {
-		// No floor armed: nothing to judge and no verdict to keep. The one
-		// stat is all an unarmed box pays.
+		// No floor armed: nothing to judge and no verdict to keep. The
+		// stats are all an unarmed box pays. Root's own copy of the floor
+		// counts as armed (hunt H2-M1).
 		if _, err := os.Stat(prevAllowedPath(optDir)); errors.Is(err, os.ErrNotExist) {
-			return nil
+			if _, err := os.Stat(rootFloorCopyPath(optDir)); errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
 		}
 	}
 	return withPrevLock(optDir, func() error {
@@ -519,9 +639,15 @@ func withMovesFields(f edgesFile, dataDir, optDir string) edgesFile {
 	f.MovesProtocol = moves.ProtocolVersion
 	// From floor.json, the file every Go reader trusts: floor.min-release
 	// is written first and can be ahead of it (writeFloorFiles).
-	f.MovesFloorMinRelease = ""
-	if fl, err := readLocalFloor(dataDir); err == nil && fl != nil {
+	// The floor root enforces: the higher of floor.json and root's own copy
+	// (review round 2), and the copy itself when there is one, so the box
+	// never shows one floor while enforcing another.
+	f.MovesFloorMinRelease, f.MovesFloorRootCopy = "", ""
+	if fl, err := movesFloorBound(optDir, dataDir, nil); err == nil && fl != nil {
 		f.MovesFloorMinRelease = fl.MinRelease
+	}
+	if own, err := readRootFloorCopy(optDir); err == nil && own != nil {
+		f.MovesFloorRootCopy = own.MinRelease
 	}
 	f.PrevRelease = prevReleaseOf(optDir)
 	f.PrevAllowedFor, _ = readLine(prevAllowedPath(optDir))
@@ -539,4 +665,26 @@ func prevReleaseOf(optDir string) string {
 	}
 	v, _ := readLine(prevVersionPath(optDir))
 	return v
+}
+
+// armMovesFloorFromStore is root apply's non-census arm: read the published
+// floor once, raise root's own copy from it (before anything in /data is
+// written, so the floor is root's before the box reports it armed), then
+// sync /data's files from the same read. A copy that cannot be written is a
+// floorWriteError, which defers the apply as a /data write failure does.
+func armMovesFloorFromStore(ctx context.Context, s release.Store, optDir, dataDir string) (*moves.Floor, error) {
+	if s == nil {
+		return syncLocalFloor(ctx, nil, dataDir)
+	}
+	remote, rerr := moves.ReadFloor(ctx, s)
+	if rerr == nil && remote != nil && validFloorRelease(remote.MinRelease) {
+		var above *floorAboveBuildError
+		if err := raiseRootFloorCopy(optDir, remote); errors.As(err, &above) {
+			noteFloorNotRetained(rootFloorCopyPath(optDir), above)
+		} else if err != nil {
+			local, _ := readLocalFloor(dataDir)
+			return local, &floorWriteError{cause: fmt.Errorf("root's copy of the floor: %w", err)}
+		}
+	}
+	return syncLocalFloorFrom(remote, rerr, dataDir)
 }

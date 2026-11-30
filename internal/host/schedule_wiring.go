@@ -218,7 +218,15 @@ func scheduleToken(dd string, svc *activator.Service, reg *registry.Registry) fu
 			}
 			return tok, nil
 		}
-		if err := activator.EnsureAdminToken(paths(host)); err != nil {
+		// A nested row's env file is ensured beneath its instance directory
+		// (instancefs: no symlink at any component), a flat row's with the
+		// leaf refusals; neither open blocks on a FIFO (H2 flat-tier review
+		// round 2).
+		ensure := activator.EnsureAdminToken
+		if p := paths(host); filepath.Dir(p) == provision.InstanceDir(dd, host) {
+			ensure = func(p string) error { return activator.EnsureAdminTokenBeneath(filepath.Dir(p), filepath.Base(p)) }
+		}
+		if err := ensure(paths(host)); err != nil {
 			return "", errors.New(activator.RedactPaths(err.Error()))
 		}
 		tok, err := read(host)

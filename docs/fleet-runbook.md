@@ -32,3 +32,18 @@ The release that turned off the relabel worker's automatic first
 labelling (release A of fleet record labels, #1008) is the rollback
 floor for consoles. Never roll a console back below it: an older
 console labels records without their owner's say.
+
+## Lowering a moves or seeds protocol floor on a box
+
+Root keeps its own copy of each floor it armed at
+`/opt/carlos/moves-floor.min-release` and
+`/opt/carlos/seeds-floor.min-release`, and does not lower those copies when a lower floor is published.
+Root refuses any release below its own copy of a floor, so lowering one
+means removing root's copy as well as the files in `/data`. To
+lower a floor on a box, publish the lower object, then as root delete
+`/opt/carlos/moves-floor.min-release`,
+`/opt/carlos/seeds-floor.min-release`,
+`/data/.moves/floor.json`, `/data/.moves/floor.min-release`,
+`/data/.moves/seeds-floor.json` and
+`/data/.moves/seeds-floor.min-release`.
+The next apply arms the published value.

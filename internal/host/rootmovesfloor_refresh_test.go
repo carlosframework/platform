@@ -48,7 +48,7 @@ func TestPlan14FloorRiseWithoutPlatformUpdate(t *testing.T) {
 				}
 				return rootFloorBinary{Version: v, Protocol: 2, Digest: floorTestDigest}, nil
 			}
-			judge := rootFloorJudge{floors: f, remote: read, legacy: func() ([]*moves.Floor, error) { return rootFloorLegacy(mirror) }, binary: binary, current: "current", prev: "prev", idle: func(context.Context) error { return nil }}
+			judge := rootFloorJudge{floors: f, remote: read, legacy: func() ([]*moves.Floor, error) { return rootFloorLegacy(t.TempDir(), mirror) }, binary: binary, current: "current", prev: "prev", idle: func(context.Context) error { return nil }}
 			if err := judge.refresh(t.Context()); err != nil {
 				t.Fatal(err)
 			}

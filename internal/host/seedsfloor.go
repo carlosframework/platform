@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/seeds"
 )
@@ -20,6 +21,34 @@ import (
 // two system units carry a second clause for it; the activation rule
 // checks it as well. A deployment that never publishes it has none of the
 // files, and every path here then does what it did before.
+//
+// Root keeps its own copy of it too, <optDir>/seeds-floor.min-release
+// (seeds.RootFloorMinReleaseFile), exactly as for the moves floor (review
+// round 2): raised only from the published seeds floor root's apply reads
+// itself (armSeedsFloorFromStore), never lowered, never fed from /data, and
+// enforced as the higher of it and seeds-floor.json
+// (seedsFloorBound, floorbound.go).
+
+func rootSeedsCopyPath(optDir string) string {
+	return filepath.Join(optDir, seeds.RootFloorMinReleaseFile)
+}
+
+// readRootSeedsCopy reads root's own copy of the seeds floor, as
+// readRootFloorCopy does the moves one. (nil, nil): none.
+func readRootSeedsCopy(optDir string) (*seeds.Floor, error) {
+	f, err := readRootCopyAt(rootSeedsCopyPath(optDir))
+	if f == nil || err != nil {
+		return nil, err
+	}
+	return &seeds.Floor{Min: f.Min, MinRelease: f.MinRelease}, nil
+}
+
+func seedsAsMoves(f *seeds.Floor) *moves.Floor {
+	if f == nil {
+		return nil
+	}
+	return &moves.Floor{Min: f.Min, MinRelease: f.MinRelease}
+}
 
 func seedsPrevAllowedPath(optDir string) string { return filepath.Join(optDir, seeds.PrevAllowedFile) }
 
@@ -59,9 +88,12 @@ func withSeedsFields(f edgesFile, dataDir, optDir string) edgesFile {
 		return withRootSeedsFields(f, optDir)
 	}
 	f.SeedsProtocol = seeds.ProtocolVersion
-	f.SeedsFloorMinRelease = ""
-	if fl, err := readLocalSeedsFloor(dataDir); err == nil && fl != nil {
+	f.SeedsFloorMinRelease, f.SeedsFloorRootCopy = "", ""
+	if fl, err := seedsFloorBound(optDir, dataDir, nil); err == nil && fl != nil {
 		f.SeedsFloorMinRelease = fl.MinRelease
+	}
+	if own, err := readRootSeedsCopy(optDir); err == nil && own != nil {
+		f.SeedsFloorRootCopy = own.MinRelease
 	}
 	f.PrevSeedsAllowedFor, _ = readLine(seedsPrevAllowedPath(optDir))
 	return f
@@ -99,6 +131,12 @@ func syncLocalSeedsFloor(ctx context.Context, s release.Store, dataDir string) (
 		return local, errors.Join(errors.New("no deployment store to read the seeds floor from"), lerr)
 	}
 	remote, rerr := seeds.ReadFloor(ctx, s)
+	return syncLocalSeedsFloorFrom(remote, rerr, dataDir)
+}
+
+// syncLocalSeedsFloorFrom is syncLocalSeedsFloor with the published floor
+// already read, as syncLocalFloorFrom.
+func syncLocalSeedsFloorFrom(remote *seeds.Floor, rerr error, dataDir string) (*seeds.Floor, error) {
 	switch {
 	case rerr != nil:
 		local, lerr := readLocalSeedsFloor(dataDir)
@@ -146,8 +184,9 @@ func syncLocalSeedsFloor(ctx context.Context, s release.Store, dataDir string) (
 }
 
 // judgeSeedsPrev writes the seeds verdict when carlos.prev is at or above
-// the armed seeds floor, and removes it otherwise (no carlos.prev, no
-// floor, no version, below). Unlike the moves verdict it does not read the
+// the armed seeds floor (the higher of seeds-floor.json and root's own
+// copy), and removes it otherwise (no carlos.prev, no floor, no version,
+// below). Unlike the moves verdict it does not read the
 // registry: a seed has no hold rows.
 func judgeSeedsPrev(optDir, dataDir string) error {
 	deny := func(cause error) error {
@@ -162,7 +201,7 @@ func judgeSeedsPrev(optDir, dataDir string) error {
 	ran := false
 	err := withFloorLock(dataDir, false, func(*movesDir) error {
 		ran = true
-		floor, err := readLocalSeedsFloor(dataDir)
+		floor, err := seedsFloorBound(optDir, dataDir, nil)
 		if err != nil {
 			return deny(fmt.Errorf("seeds protocol floor: the floor on this box cannot be read: %v", err))
 		}
@@ -184,13 +223,16 @@ func judgeSeedsPrev(optDir, dataDir string) error {
 	return err
 }
 
-// seedsActivationRefusal is the seeds half of the activation rule: version
-// below the armed seeds floor is refused (SD-N1). The floor is read from
-// the local file alone (boot recovery runs before the network). Unarmed:
-// nil. A version of "" (a carlos.prev that records none) is below any
-// floor: seeds.ReleaseAtOrAbove("", ...) is false.
-func seedsActivationRefusal(version, dataDir string) error {
-	floor, err := readLocalSeedsFloor(dataDir)
+// seedsActivationRefusal is the non-census seeds half of the activation
+// rule, kept for its tests (the applier uses
+// systemApplier.seedsActivationRefusal): version below the effective seeds
+// floor (seedsFloorBound: the higher of seeds-floor.json and root's
+// retained copy, both on the box, since boot recovery runs before the
+// network) is refused (SD-N1). Unarmed: nil. A version of "" (a carlos.prev
+// that records none) is below any floor: seeds.ReleaseAtOrAbove("", ...) is
+// false.
+func seedsActivationRefusal(version, optDir, dataDir string) error {
+	floor, err := seedsFloorBound(optDir, dataDir, nil)
 	if err != nil {
 		return refuse("seeds protocol floor: the floor on this box cannot be read: %v", err)
 	}
@@ -212,7 +254,7 @@ func (a *systemApplier) armSeedsFloor(ctx context.Context) error {
 	} else if required {
 		return refreshRootSeedsFloor(ctx, a.store, a.optDir, a.dataDir, id)
 	}
-	f, err := syncLocalSeedsFloor(ctx, a.store, a.dataDir)
+	f, err := armSeedsFloorFromStore(ctx, a.store, a.optDir, a.dataDir)
 	if err == nil {
 		return nil
 	}
@@ -233,7 +275,9 @@ func rootJudgeSeedsPrev() error {
 	optDir, dd := release.OptDir(), dataDir()
 	if !seedsFloorArmed(dd) {
 		if _, err := os.Stat(seedsPrevAllowedPath(optDir)); errors.Is(err, os.ErrNotExist) {
-			return nil
+			if _, err := os.Stat(rootSeedsCopyPath(optDir)); errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
 		}
 	}
 	return withPrevLock(optDir, func() error { return judgeSeedsPrev(optDir, dd) })
@@ -244,4 +288,24 @@ func seedsFloorRefresh(ctx context.Context, s release.Store, dataDir string, log
 	if _, err := syncLocalSeedsFloor(ctx, s, dataDir); err != nil {
 		logf("agent: seeds protocol floor refresh: %v", err)
 	}
+}
+
+// armSeedsFloorFromStore is armMovesFloorFromStore for the seeds floor: one
+// published read, root's copy raised from it first, then /data synced from
+// the same read.
+func armSeedsFloorFromStore(ctx context.Context, s release.Store, optDir, dataDir string) (*seeds.Floor, error) {
+	if s == nil {
+		return syncLocalSeedsFloor(ctx, nil, dataDir)
+	}
+	remote, rerr := seeds.ReadFloor(ctx, s)
+	if rerr == nil && remote != nil && validFloorRelease(remote.MinRelease) {
+		var above *floorAboveBuildError
+		if err := raiseRootCopy(rootSeedsCopyPath(optDir), remote.MinRelease); errors.As(err, &above) {
+			noteFloorNotRetained(rootSeedsCopyPath(optDir), above)
+		} else if err != nil {
+			local, _ := readLocalSeedsFloor(dataDir)
+			return local, fmt.Errorf("%w: root's copy of the seeds floor: %v", errFloorWrite, err)
+		}
+	}
+	return syncLocalSeedsFloorFrom(remote, rerr, dataDir)
 }

@@ -2089,7 +2089,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			// pass (ReconcileConfig.Layout).
 			var lerr error
 			if nested, lerr = mintLayout(); lerr != nil {
-				log.Printf("provision: %s: not minting this pass: the box's layout intent could not be read: %v", rec.Host, lerr)
+				log.Printf("provision: %s: not minting this pass: the box's layout could not be decided: %v", rec.Host, lerr)
 				continue
 			}
 		}

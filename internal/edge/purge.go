@@ -117,33 +117,53 @@ const purgeAllPath = "*"
 // wrong. It closes the channel against OTHER UNIX users on the box (who the
 // 0600 socket mode already stops) and against any unauthenticated dialer:
 // reaching the socket is no longer enough, you must also present a secret.
-// It does NOT close the same-uid sibling gap described above. The token
-// lives in <DataDir>/<host>.env, mode 0600 — and 0600 means OWNER-only, with
-// the owner being the one uid every exec child shares with the agent (no
-// SysProcAttr.Credential is ever set, and the data dir is that same user's).
-// A misbehaving exec-backed app can therefore read another host's env file,
-// take its token, and drive that host's schedule verbs. The gap is narrowed,
-// not closed.
+// It does NOT close the same-uid gap for a flat tenant. A flat host's token
+// lives in <DataDir>/<host>.env, mode 0600, owned by the one uid the agent
+// and every flat tenant share (no SysProcAttr.Credential is ever set, and
+// the data dir is that same user's), so a misbehaving flat app can read
+// another host's env file, take its token, and drive that host's schedule
+// verbs. A nested tenant cannot: its namespace holds its own instance
+// directory and run directory only.
 //
-// What bounds the residual: a sibling holding host B's token could ALREADY
-// dial B's own instance socket directly and send it any request it liked
-// with that token. The schedule verbs add REACH — a platform-delivered wake
-// plus a POST at a time and path of the attacker's choosing — but no
-// privilege a same-uid sibling did not already have. The real fix is
-// per-instance uids, which is the unit-backed/DynamicUser story below, and
-// it is out of scope for this channel.
+// What bounds the residual: a flat tenant holding host B's token could
+// ALREADY dial B's own instance socket directly and send it any request it
+// liked with that token. The schedule verbs add REACH — a platform-delivered
+// wake plus a POST at a time and path of the attacker's choosing — but no
+// privilege a flat tenant did not already have.
 //
 // Unit-backed tenants (carlos-app@<host>.service, backend_unit.go) do NOT
 // share this gap, or any control socket at all, because they don't share a
 // uid with anything: DynamicUser=yes mints a fresh, unpredictable uid on
 // every unit start, with no SupplementaryGroups — never the agent's uid,
 // never another tenant's. That's the opposite problem from the one above:
-// a DynamicUser tenant can't reach a same-uid sibling's control socket
-// because it can't reach ANY control socket, including one built for
-// itself. Unit-backed tenants have no control listener wired up yet as a
-// result (see backend_unit.go); their cached routes rely on the TTL
-// ceiling alone, and their once-timers go through the console rather than
-// the socket, until that gets its own design.
+// a DynamicUser tenant can't reach a sibling's control socket because it
+// can't reach ANY control socket, including one built for itself.
+// Unit-backed tenants have no control listener wired up yet as a result
+// (see backend_unit.go); their cached routes rely on the TTL ceiling alone,
+// and their once-timers go through the console rather than the socket,
+// until that gets its own design.
+//
+// Hunt H2-M4 (2026-11) asked for caller binding here. It would not be a
+// boundary. The only callers that can reach another host's control socket
+// are flat tenants: a nested instance's namespace holds its own run
+// directory and nothing else of /run/carlos (carlos-instance@.service's
+// TemporaryFileSystem= and BindPaths=). A flat tenant already runs as the
+// agent's uid in the agent's own pid namespace and delegated cgroup, so it
+// can read and rewrite a flat sibling's database and env file (its admin
+// token included), signal its processes, rebind its listening socket, and
+// move itself into the sibling's cgroup, which defeats a peer-cgroup check
+// as well as a bearer. Emptying a sibling's cache is the least of that.
+//
+// Nor is the answer only "no two flat tenants together". Nested tenants
+// run as User=carlos too: their namespace restricts what the nested
+// process sees, not what a flat process on the same box can reach, and a
+// flat process can read and rewrite a nested tenant's files under
+// /data/instances. Untrusted flat code is incompatible with protecting any
+// co-resident tenant, nested included. Fresh rows on a nested-default box
+// are minted nested (internal/host/layoutleg.go mintLayoutIntentWith); the
+// flat exceptions that remain are listed there: a recorded flat intent or
+// CARLOS_LAYOUT_DEFAULT=flat, rows not yet moved, move landings (minted
+// flat by protocol) and native sidecars (#370).
 func ListenControl(socketPath string, rt registry.Route, cache *Cache, mount func(*http.ServeMux)) (*ControlListener, error) {
 	host := rt.Host
 	ln, err := SecureUnixListen(socketPath)

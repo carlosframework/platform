@@ -25,13 +25,9 @@ func readEffectiveSeedsFloor(source rootFloorIdentitySource, opt, dd string) (*m
 		return nil, err
 	}
 	if required {
-		return readRootSeedsBound(opt, id)
+		return seedsFloorBound(opt, dd, func() (*moves.Floor, error) { return readRootSeedsBound(opt, id) })
 	}
-	f, err := readLocalSeedsFloor(dd)
-	if f == nil {
-		return nil, err
-	}
-	return &moves.Floor{Min: f.Min, MinRelease: f.MinRelease}, err
+	return seedsFloorBound(opt, dd, nil)
 }
 func refreshRootSeedsFloor(ctx context.Context, store release.Store, opt, dd string, id rootFloorIdentity) error {
 	f, err := openRootProtocolFloors(rootSeedsFloorDir(opt), id, true)
@@ -58,6 +54,12 @@ func refreshRootSeedsFloor(ctx context.Context, store release.Store, opt, dd str
 		return nil
 	}
 	legacy, lerr := rootProtocolLegacy(dd, seeds.FloorFile, seeds.FloorMinReleaseFile)
+	// Root's own seeds copy is one of the pre-census floors (review round 2).
+	if own, oerr := readRootSeedsCopy(opt); own != nil {
+		legacy = append(legacy, seedsAsMoves(own))
+	} else {
+		lerr = errors.Join(lerr, oerr)
+	}
 	if errors.Is(rerr, os.ErrNotExist) {
 		rerr = nil
 	}
@@ -83,7 +85,7 @@ func refreshRootSeedsFloor(ctx context.Context, store release.Store, opt, dd str
 	return errors.Join(failure, f.persist(r, local, failure == nil))
 }
 func judgeRootSeedsPrev(ctx context.Context, opt string, id rootFloorIdentity) error {
-	bound, err := readRootSeedsBound(opt, id)
+	bound, err := seedsFloorBound(opt, "", func() (*moves.Floor, error) { return readRootSeedsBound(opt, id) })
 	if err != nil || bound == nil {
 		return err
 	}
@@ -92,7 +94,7 @@ func judgeRootSeedsPrev(ctx context.Context, opt string, id rootFloorIdentity) e
 		return err
 	}
 	defer f.close()
-	return (rootFloorJudge{floors: f, current: systemBinaryPath(opt), prev: systemPrevPath(opt), binary: func(path string) (rootFloorBinary, error) { return readRootSeedsBinary(opt, path) }, idle: rootFloorDowngradeIdle}).judge(ctx)
+	return (rootFloorJudge{floors: f, current: systemBinaryPath(opt), prev: systemPrevPath(opt), binary: func(path string) (rootFloorBinary, error) { return readRootSeedsBinary(opt, path) }, idle: rootFloorDowngradeIdle, bound: seedsJudgeBound(opt)}).judge(ctx)
 }
 func rootRefreshAndJudgeSeedsPrev(id rootFloorIdentity) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -123,19 +125,33 @@ func (a *systemApplier) seedsActivationRefusal(version string) error {
 	}
 	return nil
 }
+
+// rootSeedsAllowsBinary's root-only inputs: the census seeds state, the
+// signed identity of a binary, and whether another installed binary meets
+// a bound. Vars so a test can stand in for state only root can open; the
+// guard (TestOneFloorBoundPerFloor) counts rootSeedsCensusBound as a raw
+// floor read like readRootSeedsBound itself.
+var (
+	rootSeedsCensusBound = readRootSeedsBound
+	rootSeedsBinaryOf    = readRootSeedsBinary
+	rootSeedsAvailable   = rootFloorAvailable
+)
+
 func rootSeedsAllowsBinary(opt string, id rootFloorIdentity, path string) error {
-	floor, err := readRootSeedsBound(opt, id)
+	// The one effective seeds bound: with no signed publication the census
+	// seeds floor is nil, and root's retained copy still applies.
+	floor, err := seedsFloorBound(opt, "", func() (*moves.Floor, error) { return rootSeedsCensusBound(opt, id) })
 	if err != nil {
 		return err
 	}
 	if floor == nil {
 		return nil
 	}
-	b, err := readRootSeedsBinary(opt, path)
+	b, err := rootSeedsBinaryOf(opt, path)
 	if err != nil {
 		return err
 	}
-	if !b.supports(floor) && rootFloorAvailable(opt, floor, true, path) {
+	if !b.supports(floor) && rootSeedsAvailable(opt, floor, true, path) {
 		return errRootFloorHistory
 	}
 	return nil
@@ -144,6 +160,12 @@ func withRootSeedsFields(f edgesFile, opt string) edgesFile {
 	f.SeedsProtocol = seeds.ProtocolVersion
 	f.SeedsFloorState = "quarantined"
 	f.SeedsFloorMinRelease, f.PrevSeedsAllowedFor = "", ""
+	// Root's retained seeds copy is named whatever the projection says
+	// (review round 3).
+	f.SeedsFloorRootCopy = ""
+	if own, err := readRootSeedsCopy(opt); err == nil && own != nil {
+		f.SeedsFloorRootCopy = own.MinRelease
+	}
 	p, err := readRootProtocolProjection(rootSeedsFloorDir(opt))
 	if err != nil {
 		return f
@@ -163,7 +185,14 @@ func withRootSeedsFields(f edgesFile, opt string) edgesFile {
 	if _, err := verifyRootSeedsPublication(raw, p.Identity); err != nil {
 		return f
 	}
-	ad, err := rootFloorAdvertisementFor(public, p)
+	// The validated projection's floor raised to root's retained seeds copy,
+	// with the recorded verdict re-checked against it, as for the moves
+	// floor (withRootMovesFields).
+	bound, err := seedsFloorBound(opt, "", func() (*moves.Floor, error) { return p.Floor, nil })
+	if err != nil {
+		return f
+	}
+	ad, err := rootFloorAdvertisementFor(public, p, bound)
 	if err != nil || rootstate.Sync(public) != nil {
 		return f
 	}
@@ -181,7 +210,7 @@ func (a *systemApplier) rootProtocolAllowsBinary(path string) error {
 	if err != nil {
 		return err
 	}
-	floor, err := readRootProtocolBound(rootFloorDir(a.optDir), id)
+	floor, err := movesFloorBound(a.optDir, "", func() (*moves.Floor, error) { return readRootProtocolBound(rootFloorDir(a.optDir), id) })
 	if err != nil {
 		return err
 	}

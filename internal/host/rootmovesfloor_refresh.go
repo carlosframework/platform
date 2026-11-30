@@ -41,6 +41,10 @@ type rootFloorJudge struct {
 	binary        func(string) (rootFloorBinary, error)
 	idle          func(context.Context) error
 	current, prev string
+	// bound is the one effective bound for the floor this judge judges
+	// (movesJudgeBound or seedsJudgeBound, floorbound.go): the census floor
+	// it is handed, raised to root's retained copy.
+	bound func(census func() (*moves.Floor, error)) (*moves.Floor, error)
 }
 
 func (b rootFloorBinary) supports(fl *moves.Floor) bool {
@@ -75,13 +79,18 @@ func (j rootFloorJudge) judge(ctx context.Context) error {
 		return err
 	}
 	defer unlock()
+	// The verdict is for the one effective bound: the census floor (the
+	// accepted projection's, else the local bound) raised to root's
+	// retained copy (floorbound.go).
 	p, err := f.projection()
+	census := func() (*moves.Floor, error) { return p.Floor, nil }
 	if err != nil {
-		bound, err := f.localBound()
-		if err != nil {
-			return err
-		}
-		p = rootFloorProjection{rootFloorRecord: rootFloorRecord{Identity: f.identity, Floor: bound}}
+		p = rootFloorProjection{rootFloorRecord: rootFloorRecord{Identity: f.identity}}
+		census = f.localBound
+	}
+	bound, err := j.effective(census)
+	if err != nil {
+		return err
 	}
 	// Revoke a same-generation verdict before any observation that can fail.
 	if err := f.public.Write("prev.json", []byte("{}")); err != nil {
@@ -92,7 +101,7 @@ func (j rootFloorJudge) judge(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	v.CurrentOK = v.Current.supports(p.Floor)
+	v.CurrentOK = v.Current.supports(bound)
 	if !v.CurrentOK {
 		rootFloorAlert()
 	}
@@ -101,7 +110,7 @@ func (j rootFloorJudge) judge(ctx context.Context) error {
 		v.PrevAbsent = true
 	} else if err != nil {
 		return err
-	} else if v.Prev.supports(p.Floor) {
+	} else if v.Prev.supports(bound) {
 		if idleErr != nil {
 			// Retain a negative verdict without blocking the repair executor.
 			v.PrevOK = false
@@ -120,28 +129,38 @@ func (f rootMovesFloors) advertisement() (rootFloorAdvertisement, error) {
 	if err != nil {
 		return rootFloorAdvertisement{}, err
 	}
-	return rootFloorAdvertisementFor(f.public, p)
+	return rootFloorAdvertisementFor(f.public, p, p.Floor)
 }
-func rootFloorAdvertisementFor(public rootstate.Store, p rootFloorProjection) (rootFloorAdvertisement, error) {
+
+// rootFloorAdvertisementFor is the advertisement of the verdict recorded
+// for p, judged against bound: the projection's own floor for the census's
+// own record (advertisement), the one effective bound (floorbound.go) for
+// the census edges report. The
+// recorded identities are re-checked against it, so a verdict judged
+// before root's retained copy rose (an older build's, or the projection's
+// alone) is not advertised as accepted, nor carlos.prev as eligible,
+// unless the binaries it names meet the bound now (Astra R3 P2-2). The
+// identity and generation checks are unchanged.
+func rootFloorAdvertisementFor(public rootstate.Store, p rootFloorProjection, bound *moves.Floor) (rootFloorAdvertisement, error) {
 	ad := rootFloorAdvertisement{State: "quarantined", Generation: p.Generation}
 	raw, err := public.Read("prev.json")
 	if err != nil {
 		return ad, err
 	}
 	var v rootFloorVerdict
-	if len(raw) > movesFloorMaxBytes || rootparticipation.Decode(raw, &v) != nil || v.Identity != p.Identity || v.Generation != p.Generation || !v.CurrentOK || !v.Current.supports(p.Floor) {
+	if len(raw) > movesFloorMaxBytes || rootparticipation.Decode(raw, &v) != nil || v.Identity != p.Identity || v.Generation != p.Generation || !v.CurrentOK || !v.Current.supports(bound) {
 		return ad, errRootFloorHistory
 	}
 	ad.State = "accepted"
-	if p.Floor != nil {
-		ad.MinRelease = p.Floor.MinRelease
+	if bound != nil {
+		ad.MinRelease = bound.MinRelease
 	}
 	if v.PrevAbsent {
 		ad.PrevRelease = "none"
 	} else {
 		ad.PrevRelease = v.Prev.Version
-		if v.PrevOK && v.Prev.supports(p.Floor) && p.Floor != nil {
-			ad.PrevAllowedFor = p.Floor.MinRelease
+		if v.PrevOK && v.Prev.supports(bound) && bound != nil {
+			ad.PrevAllowedFor = bound.MinRelease
 		}
 	}
 	return ad, nil
@@ -295,9 +314,9 @@ func rootRefreshAndJudgeMovesPrev(id rootFloorIdentity) error {
 			return err
 		}
 		defer f.close()
-		j := rootFloorJudge{floors: f, current: systemBinaryPath(opt), prev: systemPrevPath(opt), idle: rootFloorDowngradeIdle,
+		j := rootFloorJudge{floors: f, current: systemBinaryPath(opt), prev: systemPrevPath(opt), idle: rootFloorDowngradeIdle, bound: movesJudgeBound(opt),
 			binary: func(path string) (rootFloorBinary, error) { return readRootFloorBinary(opt, path) },
-			legacy: func() ([]*moves.Floor, error) { return rootFloorLegacy(dd) },
+			legacy: func() ([]*moves.Floor, error) { return rootFloorLegacy(opt, dd) },
 			remote: func(ctx context.Context) (*moves.Floor, error) {
 				s, err := openDeployStore(ctx)
 				if err != nil {
@@ -313,6 +332,12 @@ func withRootMovesFields(f edgesFile, opt string) edgesFile {
 	f.MovesProtocol = moves.ProtocolVersion
 	f.MovesFloorState = "quarantined"
 	f.MovesFloorMinRelease, f.PrevRelease, f.PrevAllowedFor = "", "", ""
+	// Root's retained copy is named whatever the projection says (review
+	// round 3): it is part of the bound root enforces.
+	f.MovesFloorRootCopy = ""
+	if own, err := readRootFloorCopy(opt); err == nil && own != nil {
+		f.MovesFloorRootCopy = own.MinRelease
+	}
 	p, err := readRootFloorProjection(opt)
 	if err != nil {
 		return f
@@ -325,7 +350,15 @@ func withRootMovesFields(f edgesFile, opt string) edgesFile {
 		return f
 	}
 	defer public.Close()
-	ad, err := rootFloorAdvertisementFor(public, p)
+	// The validated projection's floor raised to root's retained copy: the
+	// one effective bound the selectors enforce. The recorded verdict is
+	// re-checked against it before anything is advertised (it may predate
+	// the copy), and a copy that cannot be read leaves the state quarantined.
+	bound, err := movesFloorBound(opt, "", func() (*moves.Floor, error) { return p.Floor, nil })
+	if err != nil {
+		return f
+	}
+	ad, err := rootFloorAdvertisementFor(public, p, bound)
 	if err != nil {
 		return f
 	}

@@ -594,7 +594,10 @@ var groupNameProducerInventory = map[string]string{
 	// Shared record walk (fleet first reconcile Task 5): the pass's own
 	// scan lists through cfg.liveWalk(s); the same keys are read and the
 	// same records decide every name. No name-class consequence.
-	"../provision/reconcile.go:Reconcile": "a15db574e0be9e2f610b10c5afaa476d3b79743e3e6f91035d78a57c8c4b9eb4",
+	// H2 flat-tier: one log line's text ("the box's layout could not be
+	// decided"); no name derived, minted or published differently, same
+	// class.
+	"../provision/reconcile.go:Reconcile": "59d5c2a8a1a6f81a24f9c4df9ab21a30382a7d87ff6f237eea0344949fd8abe7",
 	// Resident replicas use nested local paths; exact-route names and owners do not change.
 	"../provision/reconcile.go:RouteFor":                  "f42827f4faca3572837e627a694c72928048e245573c50a75c357a44be28bb8d",
 	"../provision/reconcile.go:mintHeld":                  "9fe4ad876c727af36cc06bd0105baf344748c61e6f21ced48e5288a323851344",

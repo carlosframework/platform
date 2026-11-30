@@ -46,9 +46,9 @@ func readEffectiveMovesFloor(source rootFloorIdentitySource, opt, dd string) (*m
 		return nil, err
 	}
 	if !required {
-		return readLocalFloor(dd)
+		return movesFloorBound(opt, dd, nil)
 	}
-	return readRootProtocolBound(rootFloorDir(opt), id)
+	return movesFloorBound(opt, dd, func() (*moves.Floor, error) { return readRootProtocolBound(rootFloorDir(opt), id) })
 }
 
 func readRootProtocolBound(dir string, id rootFloorIdentity) (*moves.Floor, error) {
@@ -104,8 +104,15 @@ func withEffectiveMovesFloorLock(source rootFloorIdentitySource, opt, dd string,
 
 // Read both mirrors independently. Missing files add nothing; a malformed
 // bounded file quarantines, while any usable sibling still contributes a deny.
-func rootFloorLegacy(dd string) ([]*moves.Floor, error) {
-	return rootProtocolLegacy(dd, moves.FloorFile, moves.FloorMinReleaseFile)
+// rootFloorLegacy is every pre-census floor the census imports: /data's two
+// mirrors and root's own copy (review round 2), each a floor of its own.
+func rootFloorLegacy(opt, dd string) ([]*moves.Floor, error) {
+	legacy, err := rootProtocolLegacy(dd, moves.FloorFile, moves.FloorMinReleaseFile)
+	own, oerr := readRootFloorCopy(opt)
+	if own != nil {
+		legacy = append(legacy, own)
+	}
+	return legacy, errors.Join(err, oerr)
 }
 func rootProtocolLegacy(dd, jsonFile, lineFile string) ([]*moves.Floor, error) {
 	var legacy []*moves.Floor
@@ -148,7 +155,7 @@ func refreshRootMovesFloor(ctx context.Context, store release.Store, opt, dd str
 	}
 	defer f.close()
 	remote, rerr := moves.ReadFloor(ctx, store)
-	legacy, lerr := rootFloorLegacy(dd)
+	legacy, lerr := rootFloorLegacy(opt, dd)
 	return f.refresh(ctx, remote, legacy, errors.Join(rerr, lerr))
 }
 

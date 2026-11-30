@@ -1707,35 +1707,55 @@ func TestRefuseAddNested(t *testing.T) {
 	}
 }
 
-// `carlos add` mints the nested defaults only when the box's layout
-// intent names nested; no store means flat as before, and an unreadable
-// intent is a refusal, not a guess.
-func TestAddMintsNestedOnlyUnderANestedIntent(t *testing.T) {
+// `carlos add` follows the box's layout intent when one is recorded for it,
+// and an unreadable intent is a refusal, not a guess. With none recorded the
+// box is nested by default, so a hibernating row is minted nested; only an
+// explicit opt-out (CARLOS_LAYOUT_DEFAULT=flat) mints flat. No store, no
+// evidence and a typo in the default all mint nested (H2 flat-tier review
+// round 2: nested-default admission never silently grants flat).
+func TestAddMintsNestedUnlessFlatIsChosen(t *testing.T) {
 	ctx := context.Background()
 	label := func() string { return "kass-1" }
-	if nested, err := addMintsNested(ctx, nil, label, nil, "/data"); err != nil || nested {
-		t.Fatalf("no store = %v %v, want flat", nested, err)
+	env := func(v string) func(string) string {
+		return func(name string) string {
+			if name == "CARLOS_LAYOUT_DEFAULT" {
+				return v
+			}
+			return ""
+		}
+	}
+	for _, def := range []string{"", "nested", "flta"} {
+		if nested, err := addMintsNested(ctx, nil, label, true, env(def)); err != nil || !nested {
+			t.Fatalf("no store, default %q = %v %v, want nested", def, nested, err)
+		}
+	}
+	if nested, err := addMintsNested(ctx, nil, label, true, env("flat")); err != nil || nested {
+		t.Fatalf("no store, opted out = %v %v, want flat", nested, err)
+	}
+	// A re-add of an existing row keeps its paths under no intent.
+	if nested, err := addMintsNested(ctx, nil, label, false, env("")); err != nil || nested {
+		t.Fatalf("re-add with no intent = %v %v, want the row's own (flat) paths", nested, err)
 	}
 	s := release.NewDirStore(t.TempDir())
-	if nested, err := addMintsNested(ctx, s, label, nil, "/data"); err != nil || nested {
-		t.Fatalf("no intent = %v %v, want flat", nested, err)
+	if nested, err := addMintsNested(ctx, s, label, true, env("")); err != nil || !nested {
+		t.Fatalf("no intent = %v %v, want nested", nested, err)
 	}
-	if _, err := release.AppendLayoutIntent(ctx, s, release.LayoutIntent{Mode: release.LayoutModeNested, Scope: release.LayoutScope{Box: "kass-2"}}); err != nil {
+	if _, err := release.AppendLayoutIntent(ctx, s, release.LayoutIntent{Mode: release.LayoutModeFlat, Scope: release.LayoutScope{Box: "kass-2"}}); err != nil {
 		t.Fatal(err)
 	}
-	if nested, err := addMintsNested(ctx, s, label, nil, "/data"); err != nil || nested {
-		t.Fatalf("another box's intent = %v %v, want flat", nested, err)
+	if nested, err := addMintsNested(ctx, s, label, true, env("")); err != nil || !nested {
+		t.Fatalf("another box's flat intent = %v %v, want nested", nested, err)
 	}
 	if _, err := release.AppendLayoutIntent(ctx, s, release.LayoutIntent{Mode: release.LayoutModeNested, Scope: release.LayoutScope{Box: "kass-1"}}); err != nil {
 		t.Fatal(err)
 	}
-	if nested, err := addMintsNested(ctx, s, label, nil, "/data"); err != nil || !nested {
-		t.Fatalf("this box's nested intent = %v %v, want nested", nested, err)
+	if nested, err := addMintsNested(ctx, s, label, true, env("flat")); err != nil || !nested {
+		t.Fatalf("this box's nested intent over the opt-out = %v %v, want nested", nested, err)
 	}
 	if _, err := release.AppendLayoutIntent(ctx, s, release.LayoutIntent{Mode: release.LayoutModeFlat}); err != nil {
 		t.Fatal(err)
 	}
-	if nested, err := addMintsNested(ctx, s, label, nil, "/data"); err != nil || nested {
+	if nested, err := addMintsNested(ctx, s, label, true, env("")); err != nil || nested {
 		t.Fatalf("a later fleet-wide flat intent = %v %v, want flat", nested, err)
 	}
 	// Unreadable (a newer schema): refused with the retry named.
@@ -1745,40 +1765,7 @@ func TestAddMintsNestedOnlyUnderANestedIntent(t *testing.T) {
 	if _, err := s.Put(ctx, release.LayoutIntentKey(), []byte(`{"schema":2,"requests":[]}`), ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := addMintsNested(ctx, s, label, nil, "/data"); err == nil || !strings.Contains(err.Error(), "pass --socket and --db") {
+	if _, err := addMintsNested(ctx, s, label, true, env("")); err == nil || !strings.Contains(err.Error(), "pass --socket and --db") {
 		t.Fatalf("unreadable intent = %v, want a refusal naming the flags", err)
-	}
-}
-
-// With no intent recorded, `carlos add` mints nested when the box's own
-// registry already holds an activator-managed row at the nested paths
-// (the box is nested by default and has moved); a recorded flat intent
-// wins over that evidence; an unmanaged or external nested-pathed row is
-// not evidence.
-func TestAddMintsNestedFromTheBoxsOwnRowsWhenNoIntentIsRecorded(t *testing.T) {
-	ctx := context.Background()
-	label := func() string { return "kass-1" }
-	host := "a.example.com"
-	managedNested := registry.Route{Host: host, Kind: "instance", Hibernate: true, Socket: provision.NestedSocket(host), DBPath: provision.NestedDBPath("/data", host)}
-	unflaggedNested := registry.Route{Host: host, Kind: "instance", Socket: provision.NestedSocket(host), DBPath: provision.NestedDBPath("/data", host)}
-	flat := registry.Route{Host: host, Kind: "instance", Hibernate: true, Socket: provision.DefaultSocket(host), DBPath: provision.DefaultDBPath("/data", host)}
-	if nested, err := addMintsNested(ctx, nil, label, []registry.Route{flat}, "/data"); err != nil || nested {
-		t.Fatalf("flat rows only = %v %v, want flat", nested, err)
-	}
-	if nested, err := addMintsNested(ctx, nil, label, []registry.Route{unflaggedNested}, "/data"); err != nil || nested {
-		t.Fatalf("an unmanaged nested-pathed row = %v %v, want flat (not evidence)", nested, err)
-	}
-	if nested, err := addMintsNested(ctx, nil, label, []registry.Route{flat, managedNested}, "/data"); err != nil || !nested {
-		t.Fatalf("a managed nested row = %v %v, want nested", nested, err)
-	}
-	s := release.NewDirStore(t.TempDir())
-	if nested, err := addMintsNested(ctx, s, label, []registry.Route{managedNested}, "/data"); err != nil || !nested {
-		t.Fatalf("store with no intent, nested evidence = %v %v, want nested", nested, err)
-	}
-	if _, err := release.AppendLayoutIntent(ctx, s, release.LayoutIntent{Mode: release.LayoutModeFlat}); err != nil {
-		t.Fatal(err)
-	}
-	if nested, err := addMintsNested(ctx, s, label, []registry.Route{managedNested}, "/data"); err != nil || nested {
-		t.Fatalf("a recorded flat intent must win over the evidence: %v %v", nested, err)
 	}
 }

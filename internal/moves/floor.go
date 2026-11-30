@@ -39,9 +39,10 @@ type ConsoleRecord struct {
 // constants and never configuration.
 const (
 	// FloorFile is the floor as JSON, relative to the box's DataDir
-	// (<DataDir>/.moves/floor.json). Root's apply and the agent write it;
-	// root's activation check reads it and nothing else, so it works offline
-	// at boot.
+	// (<DataDir>/.moves/floor.json). Root's apply and the agent write it.
+	// Root's activation check reads it with root's own retained copy
+	// (RootFloorMinReleaseFile) outside a census, and the census's root
+	// state on a census box, never the store, so it works offline at boot.
 	FloorFile = ".moves/floor.json"
 	// FloorMinReleaseFile is the floor's min_release alone, one line,
 	// relative to the box's DataDir (<DataDir>/.moves/floor.min-release).
@@ -55,6 +56,15 @@ const (
 	// bytes as FloorMinReleaseFile. Absent means carlos.prev may not run
 	// while a floor is armed.
 	PrevAllowedFile = "carlos.prev.allowed"
+	// RootFloorMinReleaseFile is root's own copy of the moves floor, one
+	// line in the same bytes as FloorMinReleaseFile, beside carlos.prev in
+	// the opt dir (/opt/carlos/moves-floor.min-release). Root's apply writes
+	// it when it arms the floor, from the published object it read from the
+	// store itself, only upward, and never above the release root is
+	// running; nothing read from the data dir reaches it. Anything running as the service account can rewrite or remove the
+	// data dir's files, a flat tenant among them (hunt H2-M1); only root
+	// writes this one. Absent means no root apply has armed a floor.
+	RootFloorMinReleaseFile = "moves-floor.min-release"
 )
 
 // Floor is the minimum protocol version, and the first release that speaks

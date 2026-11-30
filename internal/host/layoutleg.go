@@ -824,44 +824,63 @@ func mintLayoutIntent(ctx context.Context, store release.Store) (string, error) 
 }
 
 // mintLayoutIntentWith is mintLayoutIntent with the box's own rows in hand
-// (nil: no registry to ask). With no intent recorded and the deployment's
-// default nested, the default's gate is asked. A box that could wake
-// nested (an activator armed, at or above the floor) whose gate has not
-// answered yet, or answers not ready, still mints nested: the first
-// reconcile after an agent restart runs before the control service's
-// first probe, and a box short of a mount is fixed, not downgraded. A new
-// tenant minted flat there would run with the agent's uid beside its
-// nested siblings, the exposure the default exists to end; minted nested
-// it waits, with the gate's reason in status, until the box is ready or
-// an operator records flat. The gate still guards every wake. A box that
-// can never wake nested (no activator, below the floor) mints flat, as
-// under CARLOS_LAYOUT_DEFAULT=flat, unless its registry already holds an
-// activator-managed row at the nested paths: the box has evidently moved.
+// (nil: no registry to ask). With no intent recorded, a fresh row is minted
+// flat only when the deployment chose flat explicitly
+// (CARLOS_LAYOUT_DEFAULT=flat). Everything else is the nested default, a
+// typo in the variable included, and mints nested, whether or not the
+// isolation gate is armed or has answered: the first reconcile after an
+// agent restart can run before the control service's first probe, a claim
+// box and a box with no activator never arm the gate, and a box short of a
+// mount is fixed, not downgraded. Minted nested, the row waits on the gate
+// at wake, with the gate's reason in status. A build below the layout floor
+// cannot wake nested at all: there the mint is nested only beside an
+// activator-managed nested row (the box has evidently moved), and is
+// otherwise deferred, never flat (H2 flat-tier review round 2).
+//
+// Why flat is not an admission default: a flat tenant runs as the agent's
+// own uid (User=carlos), in its pid namespace and its writable cgroup
+// subtree, with /data and /run/carlos writable. Nested tenants run as
+// User=carlos too; their namespace restricts only what the nested process
+// sees, not what a flat process on the same box can reach. So one
+// untrusted flat tenant can read and rewrite every co-resident tenant's
+// files, nested ones included (hunt H2-M4, H2-M6). Untrusted flat code is
+// incompatible with protecting anyone on the box.
+//
+// Flat still runs, outside this mint, in exactly these places:
+//   - a recorded flat intent (`carlos system layout revert`) or
+//     CARLOS_LAYOUT_DEFAULT=flat: the operator's explicit choice;
+//   - rows that are already flat, until the layout pass moves them (claim
+//     boxes never run that pass);
+//   - move landings: mintHeld mints a participant row flat by protocol
+//     (provision/reconcile.go), and it can wake flat until the layout pass
+//     moves it (up to the awake grace);
+//   - native sidecars, which run flat as the carlos uid unless
+//     CARLOS_SIDECAR_ACCOUNTS pauses them (discussion #370).
+//
+// The last two are one open item ("no untrusted flat code") the controller
+// is taking to Paul with #370; they are not changed here.
 func mintLayoutIntentWith(ctx context.Context, store release.Store, routes func() ([]registry.Route, error)) (string, error) {
 	in, found, err := release.LoadLayoutIntent(ctx, store, BoxLabel())
 	switch {
 	case err != nil:
 		return "", err
 	case !found:
-		mode, _ := defaultLayoutIntent()
-		if mode == release.LayoutModeNested {
-			return mode, nil
+		if def, invalid := layoutDefault(os.Getenv); def == release.LayoutModeFlat && invalid == "" {
+			return release.LayoutModeNone, nil
 		}
-		if def, invalid := layoutDefault(os.Getenv); def == release.LayoutModeNested && invalid == "" {
-			if layoutDefaultGate.Load() != nil && !release.BelowFloor(layoutBuild(), release.LayoutFloor) {
+		if !release.BelowFloor(layoutBuild(), release.LayoutFloor) {
+			return release.LayoutModeNested, nil
+		}
+		if routes != nil {
+			rows, err := routes()
+			if err != nil {
+				return "", fmt.Errorf("layout default: list routes: %w", err)
+			}
+			if nestedRowsPresent(rows) {
 				return release.LayoutModeNested, nil
 			}
-			if routes != nil {
-				rows, err := routes()
-				if err != nil {
-					return "", fmt.Errorf("layout default: list routes: %w", err)
-				}
-				if nestedRowsPresent(rows) {
-					return release.LayoutModeNested, nil
-				}
-			}
 		}
-		return release.LayoutModeNone, nil
+		return "", fmt.Errorf("layout default: this build (%s) is below v%s, the first release that wakes nested instances; fresh rows wait until a release can isolate them or flat is chosen explicitly (CARLOS_LAYOUT_DEFAULT=flat or a recorded flat intent)", layoutBuild(), release.LayoutFloor.String())
 	case !release.ValidLayoutMode(in.Mode):
 		return "", fmt.Errorf("layout intent %s names mode %q, which this binary does not know", in.ID, in.Mode)
 	}

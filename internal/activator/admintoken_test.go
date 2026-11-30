@@ -1,6 +1,7 @@
 package activator
 
 import (
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
@@ -221,9 +222,10 @@ func TestEnsureAdminTokenRefusesToChmodThroughASymlink(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Skipf("this filesystem will not make symlinks: %v", err)
 	}
-	buf := captureLog(t)
-	if err := EnsureAdminToken(link); err != nil {
-		t.Fatal(err)
+	// The read refuses the link outright now (H2 flat-tier review round 2:
+	// readOwnEnv), so nothing below it, the chmod included, is reached.
+	if err := EnsureAdminToken(link); !errors.Is(err, errOwnEnvSymlink) {
+		t.Fatalf("EnsureAdminToken through a symlink = %v, want the symlink refused", err)
 	}
 	st, err := os.Stat(target)
 	if err != nil {
@@ -231,9 +233,6 @@ func TestEnsureAdminTokenRefusesToChmodThroughASymlink(t *testing.T) {
 	}
 	if st.Mode().Perm() != 0o644 {
 		t.Fatalf("mode of the symlink's TARGET = %o, want the untouched 644 — the agent must not chmod through a link", st.Mode().Perm())
-	}
-	if !strings.Contains(buf.String(), "SYMLINK") {
-		t.Fatalf("log = %q, want the refusal named", buf.String())
 	}
 }
 

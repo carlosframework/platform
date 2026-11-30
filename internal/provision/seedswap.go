@@ -198,7 +198,7 @@ func swapImport(ctx context.Context, s release.Store, reg *registry.Registry, cf
 	if !cfg.ClaimEnabled {
 		ok, err := nested()
 		if err != nil {
-			log.Printf("provision: %s: import deferred: the box's layout intent could not be read: %v", rec.Host, err)
+			log.Printf("provision: %s: import deferred: the box's layout could not be decided: %v", rec.Host, err)
 			return
 		}
 		// Only the intent refuses (SD-N97). The live probe can fail for a

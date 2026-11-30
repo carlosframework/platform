@@ -24,7 +24,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/clireg"
@@ -32,6 +31,7 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/host"
+	"github.com/carlosframework/platform/internal/hostenv"
 	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/regionlabel"
@@ -193,18 +193,21 @@ func refuseAddNested(host string, existing *registry.Route, dataDir string) erro
 }
 
 // addMintsNested reports whether `carlos add` on this box mints the
-// nested defaults: the box's layout intent names nested, or, with no
-// intent recorded, the box is already nested by default, which this verb
-// can only tell from the registry (nestedByEvidence: an activator-managed
-// row already at the nested paths), because the agent's readiness gate is
-// not reachable from an operator's shell. With no deploy store in the
-// environment (a box before its bootstrap, a dev shell) the registry's
-// evidence is all there is. A recorded flat intent is the opt-out and
-// wins over the evidence. An intent that cannot be read is an error, not
-// a guess: a flat row on a nested box is the thing this exists to
-// prevent, and the operator can pass --socket and --db to say so
-// explicitly.
-func addMintsNested(ctx context.Context, store release.Store, boxLabel func() string, routes []registry.Route, dd string) (bool, error) {
+// nested defaults. A layout intent recorded for the box decides; an intent
+// that cannot be read is an error, not a guess, and the operator can pass
+// --socket and --db to say what they want. With none recorded the box is
+// nested by default, so the row is minted nested, and is flat only when
+// the box opted out explicitly (CARLOS_LAYOUT_DEFAULT=flat, read through
+// getenv: the shell's environment, then the box's host.env). A typo in the
+// variable is not a choice of flat. The row then waits on the agent's
+// isolation gate at wake, as the agent's own mint does
+// (internal/host/layoutleg.go mintLayoutIntentWith, which says why flat is
+// never an admission default). The box's rows are no longer consulted: the
+// registry-evidence fallback this replaced could only answer flat. The
+// default applies to a fresh row only (fresh): a re-add of a row that
+// already exists keeps its paths under no intent, since moving them here
+// would leave its data behind; the layout pass moves such a row.
+func addMintsNested(ctx context.Context, store release.Store, boxLabel func() string, fresh bool, getenv func(string) string) (bool, error) {
 	if store != nil {
 		in, found, err := release.LoadLayoutIntent(ctx, store, boxLabel())
 		if err != nil {
@@ -214,14 +217,24 @@ func addMintsNested(ctx context.Context, store release.Store, boxLabel func() st
 			return in.Mode == release.LayoutModeNested, nil
 		}
 	}
-	// Only a binary row is evidence the box moved: a row with a runtime is
-	// minted nested on every box.
-	for _, rt := range routes {
-		if activator.ActivatorManaged(rt) && rt.Runtime == "" && provision.NestedPaths(dd, rt) {
-			return true, nil
+	if !fresh {
+		return false, nil
+	}
+	return strings.ToLower(strings.TrimSpace(getenv("CARLOS_LAYOUT_DEFAULT"))) != release.LayoutModeFlat, nil
+}
+
+// addLayoutGetenv is addMintsNested's getenv: the shell's environment when
+// it sets the variable, else the box's host.env when this user can read it.
+func addLayoutGetenv(name string) string {
+	if v, ok := os.LookupEnv(name); ok {
+		return v
+	}
+	if b, err := os.ReadFile(hostenv.Path); err == nil {
+		if env, err := hostenv.Parse(b); err == nil {
+			return env[name]
 		}
 	}
-	return false, nil
+	return ""
 }
 
 // addRegionalCheck is `carlos add`'s side of W12 (#447): a host a regional
@@ -400,8 +413,7 @@ func runAdd(args []string) {
 	if *kind == "instance" && *backing == "" && *hibernate && *addr == "" &&
 		*socket == provision.DefaultSocket(host) && *dbPath == provision.DefaultDBPath(dataDir(), host) {
 		store, _ := deploymentReadSeam()
-		evidence, _ := r.List()
-		nested, err := addMintsNested(context.Background(), store, boxLabelForAdd, evidence, dataDir())
+		nested, err := addMintsNested(context.Background(), store, boxLabelForAdd, existing == nil, addLayoutGetenv)
 		if err != nil {
 			log.Fatalf("add %s: %v", host, err)
 		}

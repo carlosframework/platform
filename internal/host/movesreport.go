@@ -320,7 +320,9 @@ func (w *movesWorker) checkProtocol(ctx context.Context, s release.Store) moves.
 	if moves.ProtocolVersion < fl.Min {
 		return moves.Check{Reason: t1Below(fl.Min)}
 	}
-	local, err := readLocalFloor(w.cfg.DataDir)
+	// The floor root enforces: the higher of floor.json and root's own copy
+	// (review round 2), the same one the edges file reports.
+	local, err := movesFloorBound(release.OptDir(), w.cfg.DataDir, nil)
 	if err != nil {
 		log.Printf("moves: T1: local floor: %v", err)
 		return moves.Check{Reason: t1LocalUnreadable}

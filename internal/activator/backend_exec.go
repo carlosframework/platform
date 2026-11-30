@@ -3484,8 +3484,10 @@ func (b *ExecBackend) instanceEnv(rt registry.Route) (map[string]string, error) 
 func (b *ExecBackend) instanceEnvParts(rt registry.Route) (cfgEnv, ownEnv map[string]string, err error) {
 	paths := b.pathsFor(rt)
 	// A nested host's files live under a tenant-writable directory (design
-	// §3.2): read them without following a symlink. A flat host's files sit
-	// outside any tenant's reach, so the plain read stays exactly as it was.
+	// §3.2): read them without following a symlink at any component. A
+	// flat host's files sit in the data dir, which every flat tenant can
+	// write as the agent's own uid, so readEnvFile refuses a link or a
+	// FIFO at the name too (hunt H2-M5).
 	read := readEnvFile
 	if paths.layout == LayoutNested {
 		read = func(path string) (map[string]string, error) {
@@ -4191,9 +4193,18 @@ func nextHealthPoll(d time.Duration) time.Duration {
 }
 
 // readEnvFile parses a KEY=value EnvironmentFile (blank lines and #comments
-// ignored).
+// ignored). Every caller reads a flat row's file in the data dir, where a
+// flat tenant runs as the agent's own uid and can plant anything at the
+// name (hunt H2-M5). So the read goes through readOwnEnv, as the admin
+// token's append does: a symlink is refused, not followed; a FIFO or a
+// device is refused at once, not waited on; and the read is capped. That
+// is what instancefs does for a nested row. A missing file is still the
+// open's own error, so os.IsNotExist answers for it.
 func readEnvFile(path string) (map[string]string, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := readOwnEnv(path)
+	if errors.Is(err, errOwnEnvSymlink) || errors.Is(err, errOwnEnvNotRegular) || errors.Is(err, errOwnEnvTooLarge) {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
 	if err != nil {
 		return nil, err
 	}

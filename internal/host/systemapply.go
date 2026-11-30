@@ -1100,7 +1100,7 @@ func (a *systemApplier) notePrev(ctx context.Context, replace bool, version stri
 				return err
 			}
 			defer f.close()
-			j := rootFloorJudge{floors: f, current: systemBinaryPath(a.optDir), prev: systemPrevPath(a.optDir), idle: rootFloorDowngradeIdle, binary: func(path string) (rootFloorBinary, error) { return readRootFloorBinary(a.optDir, path) }}
+			j := rootFloorJudge{floors: f, current: systemBinaryPath(a.optDir), prev: systemPrevPath(a.optDir), idle: rootFloorDowngradeIdle, bound: movesJudgeBound(a.optDir), binary: func(path string) (rootFloorBinary, error) { return readRootFloorBinary(a.optDir, path) }}
 			return errors.Join(j.judge(ctx), judgeRootSeedsPrev(ctx, a.optDir, id))
 		}
 		return a.floorStep(errors.Join(judgePrevWith(a.optDir, a.dataDir, a.freezeHolds, func() string { return a.prevBuild(ctx) }), judgeSeedsPrev(a.optDir, a.dataDir)))
@@ -1121,7 +1121,8 @@ func (a *systemApplier) notePrev(ctx context.Context, replace bool, version stri
 }
 
 // floorArmed reports whether a moves protocol floor is armed on this box:
-// a local floor file that reads, or one that is there and cannot be read
+// the one effective bound (readEffectiveMovesFloor: root's retained copy
+// with floor.json, or with the census state) is set, or cannot be read
 // (armed, value unknown). An armed seeds floor (seedsfloor.go) counts too,
 // since the floor's steps write and judge both.
 func (a *systemApplier) floorArmed() bool {
@@ -1164,7 +1165,9 @@ func (a *systemApplier) armFloor(ctx context.Context) error {
 	if err := a.armSeedsFloor(ctx); err != nil {
 		return err
 	}
-	f, err := syncLocalFloor(ctx, a.store, a.dataDir)
+	// Root's own copy is raised from this same published read before /data
+	// is written (armMovesFloorFromStore, review round 2).
+	f, err := armMovesFloorFromStore(ctx, a.store, a.optDir, a.dataDir)
 	if err == nil {
 		return nil
 	}
