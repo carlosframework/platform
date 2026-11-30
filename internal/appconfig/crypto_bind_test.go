@@ -162,42 +162,31 @@ func TestSyncRefusesAnEnvelopeSealedForAnotherAccount(t *testing.T) {
 	}
 }
 
-// The rollout guard: until a deployment turns bound sealing on, Seal writes
-// v1, which every box can open — a box on a binary from before v2 would
-// stall the app's whole config render on a v2 envelope. It still validates
-// the binding, so a wrong caller fails before the switch ever flips.
+// Seal writes v2, bound to the config it is given, and validates that
+// binding (hunt H3-M3: it used to write v1 unless a deployment switch said
+// otherwise, and a v1 envelope opens in any tenant's config).
 //
-// Mutation-mindedness: default boundSealing to true, or have Seal ignore it,
-// and the first assertion fails.
-func TestSealWritesV1UntilBoundSealingIsOn(t *testing.T) {
+// Mutation-mindedness: have Seal call SealUnbound again and the first
+// assertion fails.
+func TestSealWritesBoundEnvelopes(t *testing.T) {
 	priv, pub := bindKeys(t)
-	t.Cleanup(func() { SetBoundSealing(false) })
 	b := Binding{Account: "aaa", App: "blog"}
-
-	SetBoundSealing(false)
 	env, err := Seal(pub, b, []byte("shh"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	raw, _ := base64.StdEncoding.DecodeString(env)
-	if raw[0] != 0x04 {
-		t.Fatalf("with bound sealing off Seal wrote a non-v1 envelope (first byte %#x)", raw[0])
-	}
-	if _, err := Seal(pub, Binding{}, []byte("shh")); err == nil {
-		t.Fatal("Seal with bound sealing off accepted an empty binding")
-	}
-
-	SetBoundSealing(true)
-	env, err = Seal(pub, b, []byte("shh"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, _ = base64.StdEncoding.DecodeString(env)
 	if !bytes.HasPrefix(raw, []byte(boundPrefix)) {
-		t.Fatal("with bound sealing on Seal did not write v2")
+		t.Fatalf("Seal did not write v2 (first byte %#x)", raw[0])
+	}
+	if got, err := Open(priv, b, env); err != nil || string(got) != "shh" {
+		t.Fatalf("Open under its own binding = %q, %v", got, err)
 	}
 	if _, err := Open(priv, Binding{Account: "bbb", App: "blog"}, env); err == nil {
 		t.Fatal("v2 envelope from Seal opened under another account")
+	}
+	if _, err := Seal(pub, Binding{}, []byte("shh")); err == nil {
+		t.Fatal("Seal accepted an empty binding")
 	}
 }
 

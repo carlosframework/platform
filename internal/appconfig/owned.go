@@ -169,6 +169,9 @@ func applyEnvironmentOwned(ctx context.Context, s release.Store, acct, app, envN
 	if expect != "" && expect != before {
 		return Receipt{}, ErrVersionMismatch
 	}
+	if err := checkUnboundSets(&m, sets); err != nil {
+		return Receipt{}, err
+	}
 	r := applyToManifest(&m, sets, unsets)
 	raw, _, err := putManifestAt(ctx, s, key, app, &m, etag)
 	if err != nil {
@@ -231,6 +234,16 @@ func claimRawSetEnvironmentOwner(ctx context.Context, s release.Store, acct, app
 // (crypto.go), so an envelope sealed for this app opens for any environment
 // of it, and no key is needed here. exec_delivery is not copied: an owned
 // bundle states its own, or none.
+//
+// The one exception to the store's v1 rule (checkUnboundSets: a v1
+// envelope is accepted only where it already sits). A fork writes through
+// putManifestAt, not a door's apply, so a v1 secret in from is copied into
+// the new bundle as it is. That crosses no tenant boundary: acct and app
+// are one pair for both keys, so the copy stays in the same account and
+// app, and every var keeps its name (TestForkStaysInItsOwnAccountAndApp).
+// A v1 envelope already opened for this (account, app); the fork lets it
+// open for one more environment of it, which the sunset sweep re-seals
+// with the rest.
 //
 // from must exist (ErrEnvironmentMissing) and must not be owned by another
 // scope (ErrOwnedElsewhere; a source the same scope owns is fine, and so is

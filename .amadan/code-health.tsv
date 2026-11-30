@@ -146,7 +146,7 @@ fatal	.	runAccountsCreate	log.Fatalf	2
 fatal	.	runAccountsList	log.Fatal	1
 fatal	.	runAccountsListRegistry	log.Fatal	3
 fatal	.	runAccountsMigrate	log.Fatal	8
-fatal	.	runAccountsMigrate	log.Fatalf	6
+fatal	.	runAccountsMigrate	log.Fatalf	4
 fatal	.	runAccountsPlan	log.Fatalf	1
 fatal	.	runAccountsSubdomain	log.Fatalf	1
 fatal	.	runAdd	log.Fatal	4
@@ -492,7 +492,6 @@ fatal	.	runVersionTarget	log.Fatal	7
 fatal	.	scanTarget	log.Fatalf	1
 fatal	.	scheduleCommand	log.Fatal	1
 fatal	.	secretsCommand	os.Exit	1
-fatal	.	secretsEnvelopeV2Env	log.Fatalf	1
 fatal	.	secretsPubKey	log.Fatal	1
 fatal	.	secretsPubKeyAPI	log.Fatal	3
 fatal	.	servicesCommand	os.Exit	1

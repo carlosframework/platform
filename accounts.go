@@ -391,7 +391,16 @@ func runAccountsMigrate(args []string) {
 	}
 	// No data-kind record is created (accounts_hostsused.go): a plan that
 	// would create one refuses before anything is written.
-	if err := refuseDataRecords(ctx, store, plan); err != nil {
+	// Nor does a bound secret travel: it opens only as the account it was
+	// sealed to, and the copy is byte for byte. The config bundles are read
+	// once, here, into snap; the copy writes those validated bytes and
+	// never reads the source config again (accounts_sealed.go).
+	var snap configSnapshot
+	err = refuseDataRecords(ctx, store, plan)
+	if err == nil {
+		snap, err = snapshotConfig(ctx, store, *app, srcAcct, *to, plan)
+	}
+	if err != nil {
 		log.Fatal(err)
 	}
 	if len(plan) == 0 {
@@ -402,71 +411,14 @@ func runAccountsMigrate(args []string) {
 	// qualified pointer already exists; verification must not compare these
 	// against the legacy copy they deliberately did not take.
 	var keptPointers []string
-	for _, c := range plan {
-		if *dryRun {
+	if *dryRun {
+		for _, c := range plan {
 			warnf(os.Stdout, "would copy %s -> %s\n", c.from, c.to)
-			continue
 		}
-		body, _, err := store.Get(ctx, c.from)
-		if err != nil {
-			log.Fatalf("accounts migrate: read %s: %v", c.from, err)
-		}
-		if c.pointer {
-			body = rebind(c.to, body)
-		}
-		// Channel pointers CONVERGE; everything else is immutable and is
-		// claimed create-only. The split matters: a release manifest or
-		// artifact at an existing path must never change meaning, so
-		// different bytes there is a hard refusal. A channel pointer is the
-		// one mutable object in the bucket — it moves on every promote — so a
-		// destination pointer that disagrees is this migration's own
-		// leftover, and the verb's whole job is to make the destination serve
-		// what the source serves. Refusing there would strand the operator:
-		// the pointer exists, so a re-run would hit exactly this branch
-		// again, with no way forward that did not involve hand-deleting
-		// objects mid-migration.
-		if c.pointer {
-			// EXCEPT when the source is the legacy key space. There, the
-			// converge rationale inverts: an ordinary migration's destination
-			// pointer can only be this migration's own leftover, but a
-			// QUALIFIED pointer that already exists alongside legacy keys is
-			// live state — promotes have been landing on it — and the legacy
-			// copy is the stale one. Converging would move production
-			// BACKWARDS, which is precisely what happened to the console on
-			// 2026-08-03 (qualified canary/console at 3c7c7bc overwritten by a
-			// day-old legacy 771c2f0; caught by the next adopt pass's
-			// "updated" line reading like a rollback). Keep the qualified
-			// pointer, say so, and count it — the operator is told the legacy
-			// pointer was NOT taken rather than left to find out from adopt.
-			if srcAcct == release.LegacySource {
-				if cur, _, err := store.Get(ctx, c.to); err == nil && string(cur) != string(body) {
-					fmt.Printf("%s %s — a qualified pointer already exists and differs from the legacy\n"+
-						"copy; the qualified one is live state and wins. The legacy pointer was not taken.\n",
-						colorFor(os.Stdout).warn("KEPT"), c.to)
-					keptPointers = append(keptPointers, c.to)
-					continue
-				}
-			}
-			switch changed, err := putOverwrite(ctx, store, c.to, body); {
-			case err != nil:
-				log.Fatalf("accounts migrate: write %s: %v", c.to, err)
-			case changed:
-				fmt.Printf("%s %s -> %s (the destination pointer disagreed)\n",
-					colorFor(os.Stdout).ok("converged"), c.from, c.to)
-			default:
-				mutedf(os.Stdout, "already copied %s -> %s\n", c.from, c.to)
-			}
-			continue
-		}
-		copied, err := copyMigrationRecord(ctx, store, c.to, body)
-		if err != nil {
-			log.Fatal(err)
-		}
-		if !copied {
-			mutedf(os.Stdout, "already copied %s -> %s\n", c.from, c.to)
-			continue
-		}
-		fmt.Printf("%s %s -> %s\n", colorFor(os.Stdout).ok("copied"), c.from, c.to)
+	} else if keptPointers, err = copyMigrationPlan(ctx, store, plan, snap, srcAcct, rebind); err != nil {
+		log.Fatal(err)
+	} else {
+		reportConfigChanged(ctx, os.Stdout, store, snap, *to)
 	}
 	// The one object that does not travel. Loud, because nothing downstream
 	// will notice: a destination with no flag simply defaults to "not
@@ -922,4 +874,75 @@ func resolveAccount(regPath, want, wantID string) string {
 		log.Fatal(err)
 	}
 	return sqid
+}
+
+// copyMigrationPlan copies the plan's objects to the destination. A config
+// bundle is written from snap, the bytes refuseSealedSecrets' preflight
+// validated, and never read from the source again (snapshotConfig); every
+// other object is read as it is copied. kept lists the legacy-source
+// pointers it deliberately did not take.
+func copyMigrationPlan(ctx context.Context, store release.Store, plan []copyOp, snap configSnapshot, srcAcct string, rebind func(string, []byte) []byte) (kept []string, err error) {
+	for _, c := range plan {
+		body, err := snap.source(ctx, store, c.from)
+		if err != nil {
+			return kept, err
+		}
+		if c.pointer {
+			body = rebind(c.to, body)
+		}
+		// Channel pointers CONVERGE; everything else is immutable and is
+		// claimed create-only. The split matters: a release manifest or
+		// artifact at an existing path must never change meaning, so
+		// different bytes there is a hard refusal. A channel pointer is the
+		// one mutable object in the bucket — it moves on every promote — so a
+		// destination pointer that disagrees is this migration's own
+		// leftover, and the verb's whole job is to make the destination serve
+		// what the source serves. Refusing there would strand the operator:
+		// the pointer exists, so a re-run would hit exactly this branch
+		// again, with no way forward that did not involve hand-deleting
+		// objects mid-migration.
+		if c.pointer {
+			// EXCEPT when the source is the legacy key space. There, the
+			// converge rationale inverts: an ordinary migration's destination
+			// pointer can only be this migration's own leftover, but a
+			// QUALIFIED pointer that already exists alongside legacy keys is
+			// live state — promotes have been landing on it — and the legacy
+			// copy is the stale one. Converging would move production
+			// BACKWARDS, which is precisely what happened to the console on
+			// 2026-08-03 (qualified canary/console at 3c7c7bc overwritten by a
+			// day-old legacy 771c2f0; caught by the next adopt pass's
+			// "updated" line reading like a rollback). Keep the qualified
+			// pointer, say so, and count it — the operator is told the legacy
+			// pointer was NOT taken rather than left to find out from adopt.
+			if srcAcct == release.LegacySource {
+				if cur, _, err := store.Get(ctx, c.to); err == nil && string(cur) != string(body) {
+					fmt.Printf("%s %s — a qualified pointer already exists and differs from the legacy\n"+
+						"copy; the qualified one is live state and wins. The legacy pointer was not taken.\n",
+						colorFor(os.Stdout).warn("KEPT"), c.to)
+					kept = append(kept, c.to)
+					continue
+				}
+			}
+			switch changed, err := putOverwrite(ctx, store, c.to, body); {
+			case err != nil:
+				return kept, fmt.Errorf("accounts migrate: write %s: %v", c.to, err)
+			case changed:
+				fmt.Printf("%s %s -> %s (the destination pointer disagreed)\n",
+					colorFor(os.Stdout).ok("converged"), c.from, c.to)
+			default:
+				mutedf(os.Stdout, "already copied %s -> %s\n", c.from, c.to)
+			}
+			continue
+		}
+		copied, err := copyMigrationRecord(ctx, store, c.to, body)
+		if err != nil {
+			return kept, err
+		}
+		if !copied {
+			mutedf(os.Stdout, "already copied %s -> %s\n", c.from, c.to)
+			continue
+		}
+		fmt.Printf("%s %s -> %s\n", colorFor(os.Stdout).ok("copied"), c.from, c.to)
+	}
+	return kept, nil
 }

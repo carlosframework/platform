@@ -136,7 +136,8 @@ func (e *envFx) seal(t *testing.T, plaintext string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	env, err := appconfig.SealUnbound(pub, []byte(plaintext))
+	// v2, as the page's script seals it (data-seal-version="2").
+	env, err := appconfig.SealBound(pub, appconfig.Binding{Account: e.fx.sqid, App: "shop"}, []byte(plaintext))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -592,33 +593,19 @@ func TestEnvSealAttributes(t *testing.T) {
 		return envFields(t, body).Get("sealed_to")
 	}
 
-	t.Run("platform app v1", func(t *testing.T) {
-		appconfig.SetBoundSealing(false)
+	t.Run("platform app", func(t *testing.T) {
 		e := newEnvFx(t)
 		body := e.page(t)
 		a := formTag(t, body)
 		fp, _ := appconfig.PublicFingerprint(e.pub)
-		if a["data-seal-pub"] != e.pub || a["data-seal-version"] != "1" || sealedTo(t, body) != fp {
-			t.Fatalf("form = %v sealed_to %q, want v1 to the deployment key %s", a, sealedTo(t, body), fp)
-		}
-		if _, ok := a["data-account"]; ok {
-			t.Fatalf("v1 form carries data-account: %v", a)
+		if a["data-seal-pub"] != e.pub || a["data-seal-version"] != "2" || a["data-account"] != e.fx.sqid || a["data-app"] != "shop" || sealedTo(t, body) != fp {
+			t.Fatalf("form = %v sealed_to %q, want v2 bound to %s/shop, to the deployment key %s", a, sealedTo(t, body), e.fx.sqid, fp)
 		}
 		if a["data-msg-chars"] != envCopyDraft.MsgChars || a["data-msg-changed"] != envCopyDraft.MsgChanged {
 			t.Fatalf("the script's refusals are not the copy's: %v", a)
 		}
 	})
-	t.Run("platform app v2", func(t *testing.T) {
-		appconfig.SetBoundSealing(true)
-		t.Cleanup(func() { appconfig.SetBoundSealing(false) })
-		e := newEnvFx(t)
-		a := formTag(t, e.page(t))
-		if a["data-seal-version"] != "2" || a["data-account"] != e.fx.sqid || a["data-app"] != "shop" {
-			t.Fatalf("form = %v, want v2 bound to %s/shop", a, e.fx.sqid)
-		}
-	})
 	t.Run("fleet app", func(t *testing.T) {
-		appconfig.SetBoundSealing(false)
 		fx, _, k := skFleetShop(t, "code-env-fleet", true)
 		c := signInPaul(t, fx)
 		_, _, body := get(t, c, fx.u("/apps/shop/settings/environments"))
@@ -706,8 +693,6 @@ func TestEnvFormChromium(t *testing.T) {
 		t.Skip("no installed headless browser")
 	}
 	node := nodeOrSkip(t)
-	appconfig.SetBoundSealing(true)
-	t.Cleanup(func() { appconfig.SetBoundSealing(false) })
 	e := newEnvFx(t)
 	if _, err := appconfig.ApplyEnvironment(context.Background(), e.fx.rel, e.fx.sqid, "shop", "staging",
 		map[string]appconfig.Var{"LOG_LEVEL": {Kind: "env", Value: "debug"}}, nil); err != nil {

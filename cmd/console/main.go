@@ -548,8 +548,7 @@ func serve() {
 			seedData = console.TimeS3Store(sd, rec)
 		}
 	}
-	// Before the server exists: every door that seals reads this switch.
-	appconfig.SetBoundSealing(secretsEnvelopeV2())
+	retiredSecretsEnvelopeV2()
 	// Every background loop the console runs, from the GeoIP reader's on,
 	// runs on work's context, so a stop cancels them together and waits for
 	// them (stop.go).
@@ -1799,23 +1798,16 @@ func redirectHosts() []string {
 	return out
 }
 
-// secretsEnvelopeV2 parses CONSOLE_SECRETS_ENVELOPE_V2: whether secrets this
-// console seals (relay, mail, object storage) and the CLI seals through it
-// are bound v2 envelopes (appconfig.Binding, discussion #220). Off by
-// default, because a box on a binary that predates v2 cannot open one and
-// its whole config render for that app stalls. Turn it on once every box
-// runs a build that reads v2. A value strconv.ParseBool cannot read stops
-// the boot, as for the other boolean settings.
-func secretsEnvelopeV2() bool {
-	v := strings.TrimSpace(os.Getenv("CONSOLE_SECRETS_ENVELOPE_V2"))
-	if v == "" {
-		return false
+// retiredSecretsEnvelopeV2 notes a CONSOLE_SECRETS_ENVELOPE_V2 left in the
+// environment. It used to choose whether secrets were sealed bound to their
+// account and app (v2) or not (v1), off by default. Every seal is v2 now
+// (hunt H3-M3: a v1 envelope opens in any tenant's config), so the setting
+// does nothing, whatever its value, and a leftover one does not stop the
+// boot.
+func retiredSecretsEnvelopeV2() {
+	if strings.TrimSpace(os.Getenv("CONSOLE_SECRETS_ENVELOPE_V2")) != "" {
+		log.Printf("console: CONSOLE_SECRETS_ENVELOPE_V2 is no longer read: every secret is sealed to its own account and app")
 	}
-	b, err := strconv.ParseBool(v)
-	if err != nil {
-		log.Fatalf("console: CONSOLE_SECRETS_ENVELOPE_V2 %q is not a boolean (use true or false)", v)
-	}
-	return b
 }
 
 // dbForward parses CARLOS_DB_FORWARD: "1" turns on forwarding a carlos db

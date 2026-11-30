@@ -48,8 +48,6 @@ func fcmFleetShop(t *testing.T, code string, withKey bool) *fcmWorld {
 		skRegister(t, fx, token, "home", k)
 	}
 	fskPlaceShop(t, fx, token, "home")
-	appconfig.SetBoundSealing(false)
-	t.Cleanup(func() { appconfig.SetBoundSealing(false) })
 	return &fcmWorld{fx: fx, token: token, fleet: k, depPriv: dep.priv}
 }
 
@@ -378,8 +376,7 @@ func TestTeamEnvironmentCreateOnFleetDoesNotDeadlock(t *testing.T) {
 }
 
 // consoleTestSealer is the sealer a test hands a walk or a delivery helper
-// directly: pub for acct/app, bound as the deployment switch says, which
-// is what those took before they took a sealer.
+// directly: pub for acct/app, bound as every sealer is.
 func consoleTestSealer(pub *ecdh.PublicKey, acct, app string) appconfig.Sealer {
-	return appconfig.NewSealer(pub, appconfig.Binding{Account: acct, App: app}, appconfig.BoundSealing())
+	return appconfig.NewSealer(pub, appconfig.Binding{Account: acct, App: app}, true)
 }

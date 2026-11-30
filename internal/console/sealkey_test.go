@@ -107,8 +107,6 @@ func skStored(t *testing.T, fx *consoleFixture) *appconfig.Manifest {
 
 func TestSealKeyForFleetApp(t *testing.T) {
 	fx, _, k := skFleetShop(t, "code-sk-fleet", true)
-	appconfig.SetBoundSealing(false)
-	t.Cleanup(func() { appconfig.SetBoundSealing(false) })
 
 	sl, err := fx.srv.sealKeyFor(context.Background(), fx.sqid, "shop")
 	if err != nil {
@@ -117,9 +115,8 @@ func TestSealKeyForFleetApp(t *testing.T) {
 	if sl.Fingerprint() != k.fp || sl.PublicKeyB64() != k.pub {
 		t.Fatalf("sealer key = %s, want home's %s", sl.Fingerprint(), k.fp)
 	}
-	// Fleet-key envelopes are always v2, whatever the deployment switch says.
 	if !sl.Bound() {
-		t.Fatal("a fleet sealer is unbound with the deployment switch off")
+		t.Fatal("a fleet sealer is unbound")
 	}
 	b := appconfig.Binding{Account: fx.sqid, App: "shop"}
 	if sl.Binding() != b {
@@ -144,19 +141,16 @@ func TestSealKeyForPlatformApp(t *testing.T) {
 		t.Fatal(err)
 	}
 	depPub, depFP := mustTestSecretsKey()
-	t.Cleanup(func() { appconfig.SetBoundSealing(false) })
-	for _, on := range []bool{false, true} {
-		appconfig.SetBoundSealing(on)
-		sl, err := fx.srv.sealKeyFor(context.Background(), fx.sqid, "shop")
-		if err != nil {
-			t.Fatalf("switch %v: sealKeyFor = %v", on, err)
-		}
-		if sl.Fingerprint() != depFP || sl.PublicKeyB64() != depPub {
-			t.Fatalf("switch %v: sealer = %s, want the deployment key %s", on, sl.Fingerprint(), depFP)
-		}
-		if sl.Bound() != on {
-			t.Fatalf("switch %v: Bound = %v, want the deployment switch", on, sl.Bound())
-		}
+	sl, err := fx.srv.sealKeyFor(context.Background(), fx.sqid, "shop")
+	if err != nil {
+		t.Fatalf("sealKeyFor = %v", err)
+	}
+	if sl.Fingerprint() != depFP || sl.PublicKeyB64() != depPub {
+		t.Fatalf("sealer = %s, want the deployment key %s", sl.Fingerprint(), depFP)
+	}
+	// Bound, as every sealer is (hunt H3-M3).
+	if !sl.Bound() {
+		t.Fatal("the deployment sealer is unbound")
 	}
 
 	// Today's refusals: no deployment key, and one that does not parse.
@@ -249,8 +243,6 @@ func TestSealKeyForOtherAccountsFleetRefuses(t *testing.T) {
 
 func TestConfigGetServesTheFleetKey(t *testing.T) {
 	fx, token, k := skFleetShop(t, "code-sk-get", true)
-	appconfig.SetBoundSealing(false)
-	t.Cleanup(func() { appconfig.SetBoundSealing(false) })
 
 	status, out := getJSON(t, configURL(fx, "shop"), token)
 	if status != http.StatusOK {
@@ -261,7 +253,7 @@ func TestConfigGetServesTheFleetKey(t *testing.T) {
 	}
 	// Always for a fleet app: its envelopes are always v2.
 	if out["secrets_account"] != fx.sqid {
-		t.Fatalf("secrets_account = %v, want %s with the switch off", out["secrets_account"], fx.sqid)
+		t.Fatalf("secrets_account = %v, want %s", out["secrets_account"], fx.sqid)
 	}
 	if _, ok := out["secrets_keyless_fleet"]; ok {
 		t.Fatalf("secrets_keyless_fleet = %v on a fleet with a key", out["secrets_keyless_fleet"])
@@ -273,15 +265,14 @@ func TestConfigGetServesTheFleetKey(t *testing.T) {
 	if status != http.StatusOK || out["secrets_pubkey"] != depPub {
 		t.Fatalf("platform GET = %d %v, want the deployment key", status, out)
 	}
-	if _, ok := out["secrets_account"]; ok {
-		t.Fatalf("platform secrets_account = %v with the switch off", out["secrets_account"])
+	// Named for a platform app too: every seal is v2 (hunt H3-M3).
+	if out["secrets_account"] != fx.sqid {
+		t.Fatalf("platform secrets_account = %v, want %s", out["secrets_account"], fx.sqid)
 	}
 }
 
 func TestConfigGetOmitsKeyOnKeylessFleet(t *testing.T) {
 	fx, token, _ := skFleetShop(t, "code-sk-get-keyless", false)
-	appconfig.SetBoundSealing(true)
-	t.Cleanup(func() { appconfig.SetBoundSealing(false) })
 	if err := appconfig.SetEnv(context.Background(), fx.rel, fx.sqid, "shop", map[string]string{"PORT": "8080"}); err != nil {
 		t.Fatal(err)
 	}
@@ -378,11 +369,11 @@ func TestConfigPutAcceptsOldCLIOnPlatformApp(t *testing.T) {
 	depPub, depFP := mustTestSecretsKey()
 
 	// An older CLI: no sealed_to. Accepted, and stored without one.
-	if status, out := skPutSecret(t, fx, token, "OLD", skSeal(t, fx, depPub, false), ""); status != http.StatusOK {
+	if status, out := skPutSecret(t, fx, token, "OLD", skSeal(t, fx, depPub, true), ""); status != http.StatusOK {
 		t.Fatalf("old CLI PUT = %d %v", status, out)
 	}
 	// This CLI: sealed_to the deployment key. Accepted and kept.
-	if status, out := skPutSecret(t, fx, token, "NEW", skSeal(t, fx, depPub, false), depFP); status != http.StatusOK {
+	if status, out := skPutSecret(t, fx, token, "NEW", skSeal(t, fx, depPub, true), depFP); status != http.StatusOK {
 		t.Fatalf("new CLI PUT = %d %v", status, out)
 	}
 	m := skStored(t, fx)
@@ -391,7 +382,7 @@ func TestConfigPutAcceptsOldCLIOnPlatformApp(t *testing.T) {
 	}
 	// Present and not the deployment key: refused.
 	other := skNewKey(t)
-	status, out := skPutSecret(t, fx, token, "WRONG", skSeal(t, fx, other.pub, false), other.fp)
+	status, out := skPutSecret(t, fx, token, "WRONG", skSeal(t, fx, other.pub, true), other.fp)
 	want := "WRONG was sealed to a key that this app's boxes do not hold. unset CARLOS_SECRETS_PUBKEY in your terminal and set WRONG again"
 	if status != http.StatusBadRequest || out["error"] != want {
 		t.Fatalf("PUT = %d %v, want 400 %q", status, out, want)
@@ -403,7 +394,7 @@ func TestConfigPutAcceptsOldCLIOnPlatformApp(t *testing.T) {
 	// A console with no deployment key has nothing to compare: accepted, as
 	// today (the terminal's own key is the only one there is).
 	fx.srv.cfg.SecretsPub = ""
-	if status, out := skPutSecret(t, fx, token, "TERMINAL", skSeal(t, fx, other.pub, false), other.fp); status != http.StatusOK {
+	if status, out := skPutSecret(t, fx, token, "TERMINAL", skSeal(t, fx, other.pub, true), other.fp); status != http.StatusOK {
 		t.Fatalf("no deployment key PUT = %d %v", status, out)
 	}
 }

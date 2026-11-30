@@ -13,8 +13,10 @@ var ErrSealerBinding = errors.New("sealer: binding does not match the sealer's o
 // Sealer seals secrets to one public key for one (account, app) binding, and
 // records which key it used. Every seal in the platform goes through it, so a
 // stored secret always names the key it was sealed to (Var.SealedTo). Whether
-// it writes a bound (v2) or unbound (v1) envelope is fixed at construction,
-// not read from the deployment-wide switch.
+// it writes a bound (v2) or unbound (v1) envelope is fixed at construction.
+// Every production caller builds a bound sealer; the unbound choice is left
+// for tests and goes, with SealUnbound, in the release that refuses v1
+// (docs/superpowers/notes/2026-11-29-secret-envelope-v1-sunset.md).
 type Sealer struct {
 	pub     *ecdh.PublicKey
 	fp      string

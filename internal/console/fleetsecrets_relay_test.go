@@ -303,8 +303,6 @@ func fsrLegacyShop(t *testing.T, code string, withKey bool) (*fcmWorld, *objstor
 	if _, err := fx.st.CreateAppIn(OpsAccountID, "shop", "paul@keymail.dev", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	appconfig.SetBoundSealing(false)
-	t.Cleanup(func() { appconfig.SetBoundSealing(false) })
 	w := &fcmWorld{fx: fx, token: token, fleet: k, depPriv: dep.priv}
 	fake := w.armStore(t, "shop")
 	if status, out := postJSON(t, storeURL(fx, "shop")+"/grant", map[string]any{}, token); status != http.StatusOK {
@@ -606,8 +604,6 @@ func fsrRelayPlatformShop(t *testing.T, code string, withKey bool) *fcmWorld {
 	if _, err := fx.st.CreateAppIn(OpsAccountID, "shop", "paul@keymail.dev", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	appconfig.SetBoundSealing(false)
-	t.Cleanup(func() { appconfig.SetBoundSealing(false) })
 	fx.srv.cfg.RelayRegions = []string{"eu-west-1"}
 	fx.srv.cfg.PlatformDomain = "oncarlos.com"
 	t.Setenv(relayMastersEnv("eu-west-1"), "k1:"+relayTestMaster(1))

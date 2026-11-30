@@ -55,14 +55,10 @@ func TestSealerRefusesAnotherBinding(t *testing.T) {
 	}
 }
 
-// A sealer's bound flag is fixed at construction: the deployment-wide switch
-// (SetBoundSealing) does not change what it writes.
-func TestSealerBoundIgnoresTheDeploymentSwitch(t *testing.T) {
+// A sealer's bound flag is fixed at construction and decides what it writes.
+func TestSealerBoundDecidesTheFormat(t *testing.T) {
 	_, pub := bindKeys(t)
 	b := Binding{Account: "bab", App: "shop"}
-	prev := BoundSealing()
-	SetBoundSealing(false)
-	t.Cleanup(func() { SetBoundSealing(prev) })
 
 	prefix := func(bound bool) string {
 		v, err := NewSealer(pub, b, bound).Seal(b, []byte("x"))

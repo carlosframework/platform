@@ -247,10 +247,10 @@ func (s *Server) handleAPIConfigGet(w http.ResponseWriter, r *http.Request) {
 	// secrets_account is the account a secret for this app is bound to
 	// (appconfig.Binding), as the sqid this console resolved the request to;
 	// the CLI may only know the account by name. Its presence is how the CLI
-	// learns to seal v2. For a fleet app it is always present, because a
-	// fleet's envelopes are always v2. For a platform app it follows the
-	// deployment switch (CONSOLE_SECRETS_ENVELOPE_V2): absent, the CLI seals
-	// v1, which every box can open (discussion #220).
+	// learns to seal v2, and it is present for every app (hunt H3-M3: the
+	// config store refuses a new v1 envelope, which would open in any
+	// tenant's config). Only a console from before that omits it for a
+	// platform app, and the CLI then seals v1 (discussion #220).
 	//
 	// On a keyless fleet both are omitted and secrets_keyless_fleet names the
 	// caller's own fleet, so the CLI can name the fix (B8). Not a refusal:
@@ -275,13 +275,11 @@ func (s *Server) handleAPIConfigGet(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, errNoDeploymentKey), errors.Is(err, errDeploymentKeyUnreadable):
 		// A platform app on a console without a usable key: the terminal's
 		// own CARLOS_SECRETS_PUBKEY is the only key, as before, and the
-		// account still follows the switch.
+		// account is named all the same, so the CLI seals v2.
 		if errors.Is(err, errDeploymentKeyUnreadable) {
 			log.Printf("console: api config get %s/%s: %v", acct.Sqid, app, err)
 		}
-		if appconfig.BoundSealing() {
-			out["secrets_account"] = acct.Sqid
-		}
+		out["secrets_account"] = acct.Sqid
 	default:
 		log.Printf("console: api config get %s/%s: seal key: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not read the config — try again")

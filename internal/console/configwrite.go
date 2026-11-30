@@ -9,8 +9,9 @@
 // JSON door's exact status and sentence (byte-identical to what that door
 // has always answered) and a closed code another door can render in its
 // own words. Every refusal still comes back before the first store call;
-// the only store-shaped refusals (conflict, nothing-to-remove, store) are
-// the write's own outcome.
+// the only store-shaped refusals (conflict, nothing-to-remove, store, and
+// sealed-old for a v1 envelope the store will not take) are the write's own
+// outcome.
 //
 // NOTHING IN A REFUSAL OR A LOG LINE CARRIES CONTENT. Var names appear
 // (the caller has to learn which var was refused, and names are not
@@ -273,6 +274,17 @@ func (s *Server) configWriteStore(ctx context.Context, unlock func(), acct *Acco
 		// Only teamApplyEnvironment says this: the not-found an unknown
 		// environment gets (§3, §4), with no log line.
 		return 0, &configRefusal{Code: configRefusalNotFound, Status: http.StatusNotFound, Msg: notFoundBody}
+	}
+	var unbound *appconfig.UnboundEnvelopeError
+	if errors.As(err, &unbound) {
+		// The store's refusal of a v1 envelope that is not already the
+		// value in that slot (hunt H3-M3): one opens in any tenant's
+		// config, so it is either a copy or the work of a CLI from before
+		// every seal was v2. configCheckSealedTo words the same case for an app
+		// on a fleet. It is the config store that refuses, not the boxes:
+		// they still open the v1 envelopes already stored.
+		k := unbound.Var
+		return 0, badConfig(configRefusalSealedOld, k, fmt.Sprintf("%s was sealed in an older format that %s's config no longer accepts. upgrade the carlos CLI and set %s again", k, app, k))
 	}
 	var fromErr *envFromError
 	if errors.As(err, &fromErr) {

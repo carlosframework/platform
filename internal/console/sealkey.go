@@ -132,7 +132,7 @@ func (s *Server) chooseSealKey(ctx context.Context, acctSqid, app string) (sealC
 		if err != nil {
 			return sealChoice{}, err
 		}
-		return sealChoice{sqid: acct.Sqid, pub: pub, bound: appconfig.BoundSealing()}, nil
+		return sealChoice{sqid: acct.Sqid, pub: pub, bound: true}, nil
 	}
 	if row.SecretsPub == "" {
 		return sealChoice{}, errFleetNoSecretsKey{Fleet: name}
@@ -146,7 +146,7 @@ func (s *Server) chooseSealKey(ctx context.Context, acctSqid, app string) (sealC
 		// not written by it, and its key is not the one registered.
 		return sealChoice{}, fmt.Errorf("console: seal key: fleet %s's key is %s but its row records %s", name, fp, row.SecretsKeyFP)
 	}
-	// Fleet-key envelopes are always v2, whatever the deployment switch says.
+	// Envelopes are always v2, fleet key or deployment key (hunt H3-M3).
 	return sealChoice{sqid: acct.Sqid, pub: pub, bound: true, fleet: name}, nil
 }
 

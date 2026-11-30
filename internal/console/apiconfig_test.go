@@ -269,26 +269,14 @@ func TestAPIConfigGetSecretsPubkey(t *testing.T) {
 	}
 }
 
-// The GET names the account sqid a secret for this app is bound to — the
-// CLI may only know the account by name — and only while the deployment
-// writes bound (v2) envelopes: its presence is what makes the CLI seal v2,
-// so with CONSOLE_SECRETS_ENVELOPE_V2 off (the default) it must be absent
-// and the CLI keeps writing v1 that every box can open (discussion #220).
-func TestAPIConfigGetNamesTheSecretsAccountOnlyWhenV2IsOn(t *testing.T) {
+// The GET names the account sqid a secret for this app is bound to (the
+// CLI may only know the account by name), for every app: its presence is
+// what makes the CLI seal v2, and the config store refuses a new v1 envelope
+// (hunt H3-M3). It used to be absent unless CONSOLE_SECRETS_ENVELOPE_V2 was
+// on (discussion #220).
+func TestAPIConfigGetNamesTheSecretsAccount(t *testing.T) {
 	fx, token := configFixture(t, "code-config-secrets-account")
-	t.Cleanup(func() { appconfig.SetBoundSealing(false) })
-
-	appconfig.SetBoundSealing(false)
 	status, out := getJSON(t, configURL(fx, "titogo"), token)
-	if status != http.StatusOK {
-		t.Fatalf("GET = %d %v", status, out)
-	}
-	if _, ok := out["secrets_account"]; ok {
-		t.Fatalf("secrets_account served with bound sealing off: %v", out["secrets_account"])
-	}
-
-	appconfig.SetBoundSealing(true)
-	status, out = getJSON(t, configURL(fx, "titogo"), token)
 	if status != http.StatusOK {
 		t.Fatalf("GET = %d %v", status, out)
 	}
