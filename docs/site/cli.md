@@ -343,6 +343,12 @@ beta, so "it was signed off on beta" means something, and reaching stable
 cuts the release's semver tag. Channels named `canary/<something>` are never
 refused, because that is what the fleet itself runs on.
 
+A channel whose pipeline asks for a passkey is promoted onto in the console,
+never from a terminal: `carlos promote` (or `carlos deploy`, once it has
+shipped) stops there and prints a link. The link opens the app's Releases tab
+on that version, with one button; you confirm, then your passkey finishes it.
+That holds for an app whose one channel asks for a passkey, too.
+
 Promoting the same version twice succeeds and does nothing. `--hotfix` skips
 the ladder and is an operator act: it works on the direct-bucket path only,
 and the console refuses it by name, so the flag never quietly does nothing.

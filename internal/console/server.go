@@ -2517,6 +2517,9 @@ type page struct {
 	Events          []Event         // app page: recent console actions, newest first
 	ActivityCopy    activityCopy    // app activity: reviewed labels and validation copy
 	CanPromote      bool            // a signing key is configured on this host
+	// PromoteLink is the Releases tab's deep-linked promote card
+	// (promotelink.go), nil unless ?promote= names one it can finish.
+	PromoteLink *promoteLink
 
 	// Pending is the app page's pending-changes card (release pipelines v2
 	// §4, pendinghandlers.go): every unexpired, unexecuted change this app
@@ -4620,6 +4623,7 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 	}
 	p.ReleaseSummary = assembleReleaseSummary(p.Detail.Channels, p.Detail.Routes, acct.Sqid)
 	p.PromoteChannels = promoteChannelOptions(p.Detail.Channels, p.Detail.Pipeline)
+	p.PromoteLink = s.promoteLinkFor(r.Context(), r, &p, acct)
 	p.VersionsPageNum = versionsPageParam(r)
 	// No deployment bucket (#720): no versions, tags or retention to read,
 	// and nothing failed, so the tab draws its empty states.
