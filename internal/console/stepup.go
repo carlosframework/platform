@@ -104,6 +104,14 @@ const stepUpUnavailable = "This action needs you to confirm it's really you with
 	"if this keeps happening, this deployment's Keymail does not support re-authentication " +
 	"and these actions stay blocked until it does."
 
+// keymailAddressRefused is the sign-in answer when Keymail vouches for an
+// address that is not in the identity contract's canonical form
+// (identity.go). Keymail's mailbox names are lowercase ASCII and the rest is
+// its KEYMAIL_HOST, so on a deployment meeting that prerequisite (a lowercase
+// ASCII KEYMAIL_HOST) this means a misconfigured or misbehaving identity
+// provider, not a person who typed something wrong.
+const keymailAddressRefused = "Keymail vouched for an address in a form this console can't use, so you have not been signed in."
+
 // stepUpHoldFailed is the message when the console cannot hold on to the
 // action, or (an email session) cannot send the confirmation for it.
 const stepUpHoldFailed = "Could not hold on to that action. Please try again."
@@ -456,7 +464,20 @@ func (s *Server) handleStepUpCallback(w http.ResponseWriter, r *http.Request) {
 	// a fresh assertion there proves SOME registered passkey was verified, not
 	// whose. This comparison is what turns it into proof about this session's
 	// owner: step up with somebody else's passkey and the address won't match.
-	if !strings.EqualFold(grant.Address, addr) {
+	//
+	// EXACT bytes, never a fold (H4-M11). Keymail's grant carries no subject
+	// beyond the address, and sign-in keys a Keymail identity by the address
+	// Keymail returns, verbatim (ResolveSignIn), so the session's address IS
+	// that string for the same identity. strings.EqualFold would accept
+	// SAM@... or ſam@... (U+017F folds to "s"): different Keymail identities
+	// that sign-in itself treats as different people.
+	if !isCanonicalIdentity(grant.Address) {
+		log.Printf("console: step-up refused: Keymail returned a non-canonical address for session of %s", addr)
+		s.renderMessage(w, r, http.StatusForbidden, "Not confirmed",
+			"Keymail vouched for an address in a form this console can't use. Nothing has been changed.")
+		return
+	}
+	if grant.Address != addr {
 		log.Printf("console: step-up address mismatch for session of %s", addr)
 		s.renderMessage(w, r, http.StatusForbidden, "Not confirmed",
 			"That passkey belongs to a different Keymail address than the one you're signed in as. Nothing has been changed.")

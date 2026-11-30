@@ -181,12 +181,20 @@ func TestMemberVerbNormalizesTheAddress(t *testing.T) {
 		strings.Contains(out, "JAMES@keymail.dev") {
 		t.Errorf("member list shows an unnormalized address: %s", out)
 	}
-	// Removal normalizes too, or the tool cannot undo what it just did.
+	// Removal takes the address exactly as stored (H4-M11): the row the
+	// verb wrote is james@keymail.dev, so that is the one it removes. A typed
+	// variant names a different principal and removes nothing.
 	if out, err := run("member", "-remove", "James@Keymail.dev", "bab"); err != nil {
+		t.Fatalf("member -remove (variant): %v\n%s", err, out)
+	}
+	if role := roleOf(t, dbPath, console.OpsAccountID, "james@keymail.dev"); role != console.RoleOwner {
+		t.Errorf("role after a case-variant removal = %q, want owner untouched", role)
+	}
+	if out, err := run("member", "-remove", "james@keymail.dev", "bab"); err != nil {
 		t.Fatalf("member -remove: %v\n%s", err, out)
 	}
 	if role := roleOf(t, dbPath, console.OpsAccountID, "james@keymail.dev"); role != "" {
-		t.Errorf("role after case-variant removal = %q, want none", role)
+		t.Errorf("role after removal = %q, want none", role)
 	}
 }
 
@@ -252,6 +260,10 @@ func TestMemberVerbRejectsBadArguments(t *testing.T) {
 			[]string{"nosuch", "accounts/nosuch/account.json", "carlos accounts create"}},
 		{"malformed address", []string{"member", "-add", "dev", "bab"},
 			[]string{"dev", "@"}},
+		// H4-M11: a Kelvin-sign address is refused, never lower-cased into
+		// the ASCII identity kim@keymail.dev.
+		{"non-ASCII address", []string{"member", "-add", "\u212aim@keymail.dev", "bab"},
+			[]string{"not a keymail address"}},
 		{"unknown role", []string{"member", "-add", "dev@keymail.dev", "bab", "-role", "admin"},
 			[]string{"admin", "owner", "member"}},
 		{"no mode", []string{"member", "dev@keymail.dev", "bab"},
@@ -445,5 +457,116 @@ func TestMemberVerbMaterializesALateAccountSponsored(t *testing.T) {
 	row, err := st.AccountPlan(id)
 	if err != nil || row == nil || row.Source != console.PlanSourceSponsored || row.Sponsored == nil {
 		t.Fatalf("the late account's plan row = %+v, %v; want the launch sponsorship", row, err)
+	}
+}
+
+// H4-M11: `console grant -operator` grants the identity contract's canonical
+// form (console.CanonicalIdentity): a mixed-case entry is the lower-case
+// Keymail identity, and a fold twin is refused without touching anybody.
+func TestGrantOperatorIsCanonical(t *testing.T) {
+	bin := buildConsole(t)
+	dbPath := filepath.Join(t.TempDir(), "console.db")
+	run := runner(t, bin, "CONSOLE_DB="+dbPath)
+	if out, err := run("grant", "-operator", " Kim@Keymail.dev "); err != nil {
+		t.Fatalf("grant -operator: %v\n%s", err, out)
+	}
+	if out, err := run("grant", "-operator", "\u212aen@keymail.dev"); err == nil {
+		t.Fatalf("a Kelvin-sign operator grant succeeded: %s", out)
+	}
+	st, err := console.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for addr, want := range map[string]bool{"kim@keymail.dev": true, "Kim@Keymail.dev": false, "ken@keymail.dev": false} {
+		if got, _ := st.IsOperator(addr); got != want {
+			t.Errorf("IsOperator(%s) = %v, want %v", addr, got, want)
+		}
+	}
+}
+
+// H4-M11 round 2: revoke acts on the EXACT stored row it names, never on a
+// canonicalised twin. Legacy rows (mixed case, non-ASCII) are revoked as
+// themselves, the twin is untouched, and a revoke that matches nothing
+// refuses rather than reporting success.
+func TestRevokeActsOnTheExactStoredRow(t *testing.T) {
+	bin := buildConsole(t)
+	dbPath := filepath.Join(t.TempDir(), "console.db")
+	run := runner(t, bin, "CONSOLE_DB="+dbPath)
+	st, err := console.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range []string{"Sam@keymail.dev", "sam@keymail.dev", "ſue@keymail.dev"} {
+		if err := st.SetOperator(a, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Grant(a, "titogo"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st.Close()
+
+	for _, legacy := range []string{"Sam@keymail.dev", "ſue@keymail.dev"} {
+		if out, err := run("revoke", "-operator", legacy); err != nil {
+			t.Fatalf("revoke -operator %s: %v\n%s", legacy, err, out)
+		}
+		if out, err := run("revoke", legacy, "titogo"); err != nil {
+			t.Fatalf("revoke %s titogo: %v\n%s", legacy, err, out)
+		}
+	}
+	// Nothing left to revoke for Sam@: refused, not a silent success.
+	if out, err := run("revoke", "-operator", "Sam@keymail.dev"); err == nil || !strings.Contains(out, "nothing was revoked") {
+		t.Errorf("second revoke -operator Sam@ = %v:\n%s", err, out)
+	}
+	if out, err := run("revoke", "Sam@keymail.dev", "titogo"); err == nil || !strings.Contains(out, "nothing was revoked") {
+		t.Errorf("second app revoke Sam@ = %v:\n%s", err, out)
+	}
+
+	st, err = console.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for addr, want := range map[string]bool{"Sam@keymail.dev": false, "ſue@keymail.dev": false, "sam@keymail.dev": true} {
+		if got, _ := st.IsOperator(addr); got != want {
+			t.Errorf("IsOperator(%s) = %v, want %v", addr, got, want)
+		}
+		apps, _ := st.AppsFor(addr)
+		if got := len(apps) == 1; got != want {
+			t.Errorf("AppsFor(%s) = %v, want held=%v", addr, apps, want)
+		}
+	}
+}
+
+// member -remove always takes the exact supplied address, so a legacy Sam@
+// membership is removed as itself, and REPEATING the command (now that Sam@
+// is gone) still never reaches the canonical sam@.
+func TestMemberRemoveTakesTheExactLegacyRow(t *testing.T) {
+	bin := buildConsole(t)
+	dbPath := filepath.Join(t.TempDir(), "console.db")
+	run := runner(t, bin, "CONSOLE_DB="+dbPath)
+	st, err := console.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateAccount(console.OpsAccountID, "bab", "ops", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range []string{"Sam@keymail.dev", "sam@keymail.dev", "ſue@keymail.dev"} {
+		if err := st.AddMember(console.OpsAccountID, a, console.RoleMember, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st.Close()
+	for _, legacy := range []string{"Sam@keymail.dev", "ſue@keymail.dev", "Sam@keymail.dev", "ſue@keymail.dev"} {
+		if out, err := run("member", "-remove", legacy, "bab"); err != nil {
+			t.Fatalf("member -remove %s: %v\n%s", legacy, err, out)
+		}
+	}
+	for addr, want := range map[string]string{"Sam@keymail.dev": "", "ſue@keymail.dev": "", "sam@keymail.dev": console.RoleMember} {
+		if got := roleOf(t, dbPath, console.OpsAccountID, addr); got != want {
+			t.Errorf("role of %s = %q, want %q", addr, got, want)
+		}
 	}
 }

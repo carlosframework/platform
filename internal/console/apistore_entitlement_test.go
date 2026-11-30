@@ -250,7 +250,9 @@ func TestAPIStoreOperatorMatchingIsExact(t *testing.T) {
 		t.Fatal(err)
 	}
 	fx.srv.cfg.StoreOperators = []string{"owner@example.test"}
-	token := cliToken(t, fx, lookalike, "code-store-long-s")
+	// Keymail sign-in now refuses this address outright (identity.go, H4-M11);
+	// a legacy principal keeps the allowlist layer itself under test.
+	token := legacyCLIToken(t, fx, lookalike)
 
 	status, body := getRaw(t, entitlementApprovalsURL(fx), token)
 	if status != http.StatusNotFound || body != "404 page not found\n" {

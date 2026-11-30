@@ -12,6 +12,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/console"
 	"github.com/carlosframework/platform/internal/demo"
+	"github.com/carlosframework/platform/internal/identity"
 )
 
 // memberUsage is spelled out rather than left to flag.PrintDefaults because
@@ -59,7 +60,7 @@ func runMember(args []string) {
 		log.Fatalf("unknown role %q — there are exactly two: owner or member", *role)
 	}
 
-	var address, sqid string
+	var address, exact, sqid string
 	switch {
 	case *list:
 		if len(pos) != 1 {
@@ -88,11 +89,21 @@ func runMember(args []string) {
 		//      last-owner count, letting `member -remove` take away the only
 		//      owner anybody can actually sign in as while the guard reports
 		//      another still exists.
-		address = strings.ToLower(strings.TrimSpace(typed))
-		// Same shape check the sign-in form makes: a membership for an address
-		// keymail could never authenticate is a grant nobody can claim, and a
-		// silent typo here is a member who "was added" and cannot get in.
-		if !console.ValidAddress(address) {
+		//
+		// The form is the platform's identity contract (identity.Canonical:
+		// ASCII-only, ASCII-lowercased, never Unicode-folded), so the row is
+		// exactly the identity a sign-in produces. Same refusal otherwise: a
+		// membership for an address keymail could never authenticate is a
+		// grant nobody can claim, and a silent typo here is a member who "was
+		// added" and cannot get in.
+		//
+		// Removal is the exception, below: it always acts on the exact
+		// address supplied, so a legacy Sam@... or non-ASCII row is removed as
+		// itself, and repeating the command can never reach a lower-case twin.
+		exact = strings.TrimSpace(typed)
+		var canonical bool
+		address, canonical = identity.Canonical(typed)
+		if !canonical && !*remove {
 			log.Fatalf("%q is not a keymail address — expected <user>@<host>, e.g. paul@keymail.dev", typed)
 		}
 	}
@@ -128,7 +139,7 @@ func runMember(args []string) {
 	case *add:
 		memberAdd(st, acct, address, *role)
 	case *remove:
-		memberRemove(st, acct, address)
+		memberRemove(st, acct, exact)
 	}
 }
 

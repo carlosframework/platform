@@ -854,7 +854,9 @@ var errAccountHoldsDomains = errors.New("console: the account holds domains")
 // promote first, so lastOwnerGuard sees two owners when the demotion runs and
 // there is no window in which the account has none.
 func (s *Store) TransferOwnership(accountID int64, from, to string, now time.Time) error {
-	if strings.EqualFold(from, to) {
+	// Exact (identity.go): both are canonical, and a fold would refuse a
+	// transfer to a different person whose address merely folds to from.
+	if from == to {
 		return fmt.Errorf("console: %s already owns this account", to)
 	}
 	tx, err := s.db.Begin()

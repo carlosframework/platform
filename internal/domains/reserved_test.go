@@ -286,15 +286,15 @@ func TestAccountCreationPathsCensus(t *testing.T) {
 		"domains.NextAccountID(": nil, // only MintAccount, inside this package
 		"NextAccountID(ctx":      {"internal/domains/mint.go"},
 		"domains.MintAccount(": {
-			"accounts.go",                // carlos accounts create --owner
-			"internal/console/server.go", // Server.mintAccount: landing, /accounts/new, /auth/cli/accounts
+			"accounts.go",                     // carlos accounts create --owner
+			"internal/console/accountmint.go", // Server.mintAccount: landing, /accounts/new, /auth/cli/accounts
 		},
 		"s.mintAccount(": {
 			"internal/console/authcli.go",           // POST /auth/cli/accounts
 			"internal/console/demo_claim_target.go", // person-locked mint via Server.mintAccount and domains.MintAccount
 			"internal/console/server.go",            // landing mint and POST /accounts/new
 		},
-		".CreateAccount(": {"internal/console/server.go"}, // inside Server.mintAccount only
+		".CreateAccount(": {"internal/console/accountmint.go"}, // inside Server.mintAccount only
 	}
 	got := map[string][]string{}
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {

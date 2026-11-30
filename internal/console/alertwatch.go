@@ -61,12 +61,17 @@ func (s *Server) alertRecipients() (*alertRun, error) {
 // grantRecipients resolves canonical addresses to their own Keymail grants.
 // Alert delivery and one-shot console notifications share this lookup so both
 // keep the same missing-grant and per-recipient-token behaviour.
+//
+// The addresses are principals exactly as stored (operator rows, owners, the
+// By of a record) or already-canonicalised configuration: each is used AS IS.
+// One that is not canonical (a legacy Sam@... row) is skipped, never
+// lower-cased, because its lower-case twin is a different person who does not
+// hold the role that made this address a recipient (identity.go).
 func (s *Server) grantRecipients(addrs []string) (*alertRun, error) {
 	run := &alertRun{}
 	seen := make(map[string]bool)
 	for _, addr := range addrs {
-		addr = strings.ToLower(strings.TrimSpace(addr))
-		if addr == "" || seen[addr] {
+		if !isCanonicalIdentity(addr) || seen[addr] {
 			continue
 		}
 		seen[addr] = true

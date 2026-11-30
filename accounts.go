@@ -26,6 +26,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/identity"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -95,7 +96,7 @@ func accountsCommand() *clireg.Node {
 		Name:     "accounts",
 		Audience: cust,
 		Children: []*clireg.Node{
-			raw("create", cust, runAccountsCreate),
+			rawErr("create", cust, runAccountsCreate),
 			raw("list", cust, runAccountsList),
 			raw("migrate", op, runAccountsMigrate),
 			raw("plan", op, runAccountsPlan),
@@ -113,7 +114,10 @@ func accountsCommand() *clireg.Node {
 	}
 }
 
-func runAccountsCreate(args []string) {
+// runAccountsCreate returns the owner's validation error to the command
+// boundary (accountsCommand's OnError prints it as "accounts create: <error>"
+// and exits 1).
+func runAccountsCreate(args []string) error {
 	fs := flag.NewFlagSet("accounts create", flag.ExitOnError)
 	regPath := fs.String("registry", defaultRegistry(), "registry database")
 	name := fs.String("name", "", "account name (a-z, 0-9, hyphen; need not be unique)")
@@ -142,8 +146,7 @@ func runAccountsCreate(args []string) {
 	// an account FOR somebody else must not have their own address quietly
 	// substituted.
 	if addr := strings.TrimSpace(*owner); addr != "" {
-		createAccountInBucket(*regPath, *name, addr)
-		return
+		return createAccountInBucket(*regPath, *name, addr)
 	}
 	cred, credErr := loggedInCredential(*console)
 	if credErr != nil {
@@ -156,6 +159,7 @@ func runAccountsCreate(args []string) {
 			"(%v)", *name, credErr)
 	}
 	createAccountViaConsole(cred, *regPath, *name)
+	return nil
 }
 
 // createAccountInBucket is the original path, plus an owner: mint the id with
@@ -167,13 +171,21 @@ func runAccountsCreate(args []string) {
 // cannot land on the same id — and the registry, which only ever materializes
 // what the bucket says, never has to assign anything. The owner rides along in
 // that same manifest, which is how the console learns who to admit.
-func createAccountInBucket(regPath, name, owner string) {
-	// Normalize before anything is written OR printed. MintAccount normalizes
-	// what it stores, so printing the raw input would tell the operator their
-	// membership is "Paul@Keymail.dev" when the row — and the session that must
-	// match it — is lowercase. That mismatch is exactly the confusion the
-	// `console member` verb was fixed for.
-	owner = domains.NormalizeAddress(owner)
+func createAccountInBucket(regPath, name, owner string) error {
+	// Canonicalise before anything is written OR printed. MintAccount stores
+	// the canonical form, so printing the raw input would tell the operator
+	// their membership is "Paul@Keymail.dev" when the row — and the session
+	// that must match it — is lowercase. That mismatch is exactly the
+	// confusion the `console member` verb was fixed for. An owner that cannot
+	// be canonical (non-ASCII, malformed) is refused here, before the mint,
+	// never lower-cased into somebody else's identity (internal/identity).
+	if strings.TrimSpace(owner) != "" {
+		canonical, ok := identity.Canonical(owner)
+		if !ok {
+			return fmt.Errorf("%q is not a keymail address: expected <user>@<host> in plain ASCII, e.g. paul@keymail.dev", owner)
+		}
+		owner = canonical
+	}
 	store := openStore()
 	id, sqid, err := domains.MintAccount(context.Background(), store, name, owner, time.Now())
 	if err != nil {
@@ -192,6 +204,7 @@ func createAccountInBucket(regPath, name, owner string) {
 	mutedf(os.Stdout, "use it with: carlos ship --account %s --app <app> ...\n", sqid)
 	fmt.Printf("%s becomes its owner in the console the next time the console materializes\n"+
 		"accounts from the bucket (on start, or on any `console member` command).\n", owner)
+	return nil
 }
 
 // createAccountViaConsole mints through the console this terminal is logged in

@@ -458,3 +458,41 @@ func TestPendingActionStashCapFitsLetterhead(t *testing.T) {
 		t.Fatalf("parked letterhead is %d bytes, want well under %d", size, pendingFormMax)
 	}
 }
+
+// TestStepUpRefusesANonCanonicalGrant: the identity contract (identity.go)
+// refuses a Keymail address that is not already canonical at step-up as well
+// as at sign-in, even when it is byte-equal to the session's. Such a session
+// can only be a legacy row (sign-in now refuses the address), and it must not
+// gain fresh presence from it.
+func TestStepUpRefusesANonCanonicalGrant(t *testing.T) {
+	fx := newConsoleFixture(t)
+	const legacy = "Sam@keymail.dev"
+	if err := fx.st.AddMember(OpsAccountID, legacy, RoleOwner, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.AddMember(OpsAccountID, "kim@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := fx.st.CreateSessionMethod(legacy, "", MethodKeymail, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newBrowser(t)
+	u, _ := url.Parse(fx.ts.URL)
+	c.Jar.SetCookies(u, []*http.Cookie{{Name: sessionCookie, Value: raw, Path: "/"}})
+	fx.setUser(legacy)
+	status, loc, _ := postForm(t, c, fx.u("/members/remove"),
+		url.Values{"csrf": {raw}, "address": {"kim@keymail.dev"}})
+	if status != http.StatusSeeOther || !strings.HasPrefix(loc, fx.fk.srv.URL) {
+		t.Fatalf("gated removal = %d -> %q, want a redirect into Keymail", status, loc)
+	}
+	if status, _, _ := completeStepUp(t, fx, c, loc); status != http.StatusForbidden {
+		t.Errorf("step-up with a non-canonical grant = %d, want 403", status)
+	}
+	if fx.st.FreshStepUp(raw, legacy, time.Now(), StepUpWindow) {
+		t.Error("a non-canonical grant recorded presence")
+	}
+	if role, _ := fx.st.Role(OpsAccountID, "kim@keymail.dev"); role != RoleMember {
+		t.Errorf("the held removal ran (kim's role now %q)", role)
+	}
+}

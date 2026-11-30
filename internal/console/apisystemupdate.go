@@ -163,15 +163,10 @@ func (s *Server) apiSystemRoller(w http.ResponseWriter, r *http.Request) (addr s
 
 // systemOperator reports whether addr is on SystemOperators. It is
 // relayOperator's exact-match rule (apirelay.go): the configured entry is
-// trimmed and lowercased, the signed-in address is compared as it is, and
-// never with EqualFold, whose Unicode folding admits homoglyphs.
+// canonicalised (identity.go), the signed-in address is compared as it is,
+// and never with EqualFold, whose Unicode folding admits homoglyphs.
 func (s *Server) systemOperator(addr string) bool {
-	for _, op := range s.cfg.SystemOperators {
-		if strings.ToLower(strings.TrimSpace(op)) == addr {
-			return true
-		}
-	}
-	return false
+	return identityListed(s.cfg.SystemOperators, addr)
 }
 
 // auditSystem records an operator's platform action against the OPS account.

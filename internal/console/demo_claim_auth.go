@@ -286,8 +286,13 @@ func (s *Server) proveDemoClaim(ctx context.Context, flow claimFlow, method, add
 	if !s.demoClaimEnabled() {
 		return claimFlow{}, ErrDemoToken
 	}
-	addr, ok := canonicalAddress(address)
-	if !ok || (method != MethodEmail && method != MethodKeymail) {
+	// The proved subject is used exactly as proved (identity.go): a
+	// non-canonical one is refused, never lower-cased into another person.
+	// Email proofs are canonical already (the challenge was made from
+	// canonicalAddress), and Keymail's are canonical when its KEYMAIL_HOST
+	// is lowercase ASCII (a deployment prerequisite).
+	addr := address
+	if !isCanonicalIdentity(addr) || (method != MethodEmail && method != MethodKeymail) {
 		return claimFlow{}, ErrDemoToken
 	}
 	mu := s.flowLock(flow.Hash)

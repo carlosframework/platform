@@ -86,10 +86,12 @@ func (s *Server) sameOrigin(r *http.Request) bool {
 // canonicalAddress is the one form of a typed address used everywhere after
 // the front door (spec 11): trimmed and lower-cased, and accepted only when it
 // is a bare address, so display-name and list forms are refused before any
-// challenge, rate-limit key or user row exists.
+// challenge, rate-limit key or user row exists. The identity form itself is
+// canonicalIdentity's (identity.go); this adds only the mail-header shape
+// check, because every caller sends mail to the result.
 func canonicalAddress(raw string) (string, bool) {
-	a := strings.ToLower(strings.TrimSpace(raw))
-	if !ValidAddress(a) {
+	a, ok := canonicalIdentity(raw)
+	if !ok {
 		return "", false
 	}
 	if parsed, err := netmail.ParseAddress(a); err != nil || parsed.Address != a {

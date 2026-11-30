@@ -699,8 +699,9 @@ const storeTeardownTimeout = 60 * time.Second
 // EXACT MATCH ON THE CANONICAL FORM, never a fold. Every address entry point
 // in this codebase ASCII-lowercases on the way in (sign-in, team-add, the
 // materialize pass, `console member`), so the address on a CLI token is
-// already canonical; the list entry is lowercased and trimmed here so an
-// operator who typed Alice@Keymail.dev into a unit file still matches.
+// already canonical; the list entry goes through the same canonicalIdentity
+// (identity.go) so an operator who typed Alice@Keymail.dev into a unit file
+// still matches, and an entry that cannot be canonical matches nobody.
 //
 // strings.EqualFold would be the obvious way to write that and is WRONG for
 // the highest-authority gate in the API: it applies Unicode simple folding, in
@@ -713,12 +714,7 @@ const storeTeardownTimeout = 60 * time.Second
 // Empty list is fail-closed — the loop simply never matches — which is the
 // right direction for a gate on spending.
 func (s *Server) storeOperator(addr string) bool {
-	for _, op := range s.cfg.StoreOperators {
-		if strings.ToLower(strings.TrimSpace(op)) == addr {
-			return true
-		}
-	}
-	return false
+	return identityListed(s.cfg.StoreOperators, addr)
 }
 
 // storeWalkGates are the gates every store WALK door shares, after the caller

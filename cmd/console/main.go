@@ -167,6 +167,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -186,6 +187,7 @@ import (
 	"github.com/carlosframework/platform/internal/fleetstore"
 	"github.com/carlosframework/platform/internal/geo"
 	"github.com/carlosframework/platform/internal/geoip"
+	"github.com/carlosframework/platform/internal/identity"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/moves"
@@ -222,6 +224,19 @@ func main() {
 		operator := fs.Bool("operator", false, "grant/revoke the fleet-operator role instead of an app")
 		fs.Parse(os.Args[2:])
 		args := fs.Args()
+		if len(args) >= 1 && verb == "grant" {
+			// The identity contract (internal/identity): a grant goes to
+			// exactly the identity a sign-in produces, or to nobody.
+			address, ok := identity.Canonical(args[0])
+			if !ok {
+				log.Fatalf("%q is not a keymail address: expected <user>@<host> in plain ASCII, e.g. paul@keymail.dev", args[0])
+			}
+			args[0] = address
+		}
+		// A revoke is NOT canonicalised: it acts on the exact stored row the
+		// operator names, so a legacy row (Sam@..., or a non-ASCII one) is
+		// revoked as itself and never confused with its lower-case twin. A
+		// revoke that matches no row refuses rather than reporting success.
 		st := openConsoleDB()
 		var err error
 		switch {
@@ -231,6 +246,13 @@ func main() {
 			if len(args) != 1 {
 				log.Fatalf("usage: console %s -operator <address>", verb)
 			}
+			if verb == "revoke" {
+				if held, herr := st.IsOperator(args[0]); herr != nil {
+					log.Fatal(herr)
+				} else if !held {
+					log.Fatalf("%q is not a fleet operator, so nothing was revoked. Name the address exactly as it is stored.", args[0])
+				}
+			}
 			err = st.SetOperator(args[0], verb == "grant")
 		default:
 			if len(args) != 2 {
@@ -239,6 +261,13 @@ func main() {
 			if verb == "grant" {
 				err = st.Grant(args[0], args[1])
 			} else {
+				apps, aerr := st.AppsFor(args[0])
+				if aerr != nil {
+					log.Fatal(aerr)
+				}
+				if !slices.Contains(apps, args[1]) {
+					log.Fatalf("%q does not hold %s, so nothing was revoked. Name the address exactly as it is stored.", args[0], args[1])
+				}
 				err = st.Revoke(args[0], args[1])
 			}
 		}

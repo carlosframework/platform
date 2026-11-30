@@ -456,7 +456,10 @@ func (s *Server) writePlanWarnings(w http.ResponseWriter, r *http.Request, p Pri
 	}
 }
 
-// isOwner is whether addr owns acct. A lookup failure is "no".
+// isOwner is whether addr owns acct. A lookup failure is "no". The address
+// is compared exactly, as membership lookups are, never with a fold: an
+// address that only case- or Unicode-folds to an owner's is someone else
+// (H4-M11).
 func (s *Server) isOwner(acct *Account, addr string) bool {
 	members, err := s.store.Members(acct.ID)
 	if err != nil {
@@ -464,7 +467,7 @@ func (s *Server) isOwner(acct *Account, addr string) bool {
 		return false
 	}
 	for _, m := range members {
-		if m.Role == RoleOwner && strings.EqualFold(m.Name, addr) {
+		if m.Role == RoleOwner && m.Name == addr {
 			return true
 		}
 	}

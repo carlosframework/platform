@@ -179,16 +179,12 @@ func (s *Server) mailSealKey(w http.ResponseWriter, ctx context.Context, acct *A
 //
 // Matches storeOperator's exact shape otherwise, including the reason it
 // must NOT be strings.EqualFold (see that function's doc comment): the
-// address on a CLI token is already ASCII-lowercased at every entry point,
-// so the allowlist entry is folded the same way and never Unicode-folded,
-// which would let a long-s lookalike claim someone else's entry.
+// address on a CLI token is already canonical at every entry point, so the
+// allowlist entry is canonicalised the same way (identity.go) and never
+// Unicode-folded, which would let a long-s lookalike claim someone else's
+// entry.
 func (s *Server) mailOperator(addr string) bool {
-	for _, op := range s.cfg.MailOperators {
-		if strings.ToLower(strings.TrimSpace(op)) == addr {
-			return true
-		}
-	}
-	return false
+	return identityListed(s.cfg.MailOperators, addr)
 }
 
 // mailPauseTarget resolves the pause door's {account}/{app} WITHOUT
