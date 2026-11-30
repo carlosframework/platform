@@ -2769,7 +2769,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// delivers it (assetcatch.go); every other observer below
 			// still sees it.
 			if m := e.usageMeter.Load(); m != nil && !out.unbilled {
-				m.Record(up.route, 1, bytes, hopped)
+				m.Record(up.route, up.route.Host, 1, bytes, hopped)
 			}
 			if ob.status >= 500 && !out.answered {
 				e.emitEdgeError(up.route, up.viaTunnel, r, ob.status, out.cause)

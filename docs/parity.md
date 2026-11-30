@@ -12,10 +12,10 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 |---|---:|
 | both | 48 |
 | partial | 9 |
-| gap | 69 |
+| gap | 70 |
 | cli-only | 21 |
 | console-only | 19 |
-| Total | 166 |
+| Total | 167 |
 
 ## account
 
@@ -182,6 +182,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | analytics | both | `analytics` | `GET /a/{sqid}/apps/{app}/analytics`<br>`POST /a/{sqid}/apps/{app}/analytics/setting` |  |  |
 | analytics-live | console-only |  | `GET /a/{sqid}/apps/{app}/analytics/live` |  | A live view that updates in the page. |
 | protection | both | `protection` | `GET /a/{sqid}/apps/{app}/protection`<br>`POST /a/{sqid}/apps/{app}/protection/setting` |  |  |
+| usage | gap | `usage` |  | [wp-instance-usage](#wp-instance-usage) | Bytes per instance; a console view is later. |
 | protection-events | gap |  | `GET /a/{sqid}/apps/{app}/protection`<br>`GET /a/{sqid}/apps/{app}/protection/data` | [wp-cli-verbs](#wp-cli-verbs) | What the guard did; the CLI shows only the mode. |
 | activity | gap |  | `GET /a/{sqid}/apps/{app}/activity` | [wp-cli-verbs](#wp-cli-verbs) | The audit trail; logs has platform events, not this. |
 | geo | gap | `geo` |  | [wp-settings](#wp-settings) |  |
@@ -413,6 +414,14 @@ Discussion #742.
 Discussion #1289.
 
 - `platform-customers-list` (platform), CLI has `platform customers list`, `platform customers show`
+
+<a id="wp-instance-usage"></a>
+
+### wp-instance-usage: Usage by instance in the console
+
+Discussion #1536.
+
+- `usage` (observe), CLI has `usage`
 
 ## Outside customer parity
 

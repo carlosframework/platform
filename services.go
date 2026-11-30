@@ -34,7 +34,7 @@ import (
 
 const servicesUsage = `usage: carlos services <create|ls|rotate|revoke> [flags]
 
-  create --role <publish|deploy|instance|operate|service|run|admin> [--app <app>] [--account <sqid|name>] [--json] <name>
+  create --role <publish|deploy|instance|operate|service|run|usage|admin> [--app <app>] [--account <sqid|name>] [--json] <name>
                   mint a credential a SERVER holds, bound to this account —
                   not to you. Unlike your own CLI token, its reach is fixed
                   at mint: adding you to another account later does not widen
@@ -168,9 +168,18 @@ func validServiceHandle(handle string) error {
 		"a name (1-32 characters of a-z, 0-9 and hyphen) or a 64-character hex id", handle)
 }
 
+// servicesCreateRoleHelp and servicesCreateUsage are the --role flag's
+// help and create's usage line, at package level so a test can read the
+// role lists they name (TestServicesHelpNamesEveryRole).
+const (
+	servicesCreateRoleHelp = "role: publish, deploy, instance, operate, service, run, team, usage or admin (required)"
+	servicesCreateUsage    = "usage: carlos services create --role <publish|deploy|instance|operate|service|run|team|usage|admin> [--app <app>] " +
+		"[--rungs <list>] [--commands <list>] [--scope <name>] [--account <sqid|name>] [--account-id <sqid>] [--console <origin>] [--json] <name>"
+)
+
 func runServicesCreate(args []string) {
 	fs := flag.NewFlagSet("services create", flag.ExitOnError)
-	role := fs.String("role", "", "role: publish, deploy, instance, operate, service, run, team or admin (required)")
+	role := fs.String("role", "", servicesCreateRoleHelp)
 	app := appFlag(fs, "bind the credential to one app (default: account-wide)")
 	rungsRaw := fs.String("rungs", "", "rungs a deploy credential may move, comma-separated: canary, edge, beta (required with --role deploy)")
 	commandsRaw := fs.String("commands", "", `command prefixes a run credential may run, comma-separated, words space-separated: "import classic,import sync" (required with --role run)`)
@@ -181,10 +190,8 @@ func runServicesCreate(args []string) {
 	asJSON := fs.Bool("json", false, "print the credential and its bare secret as one JSON object, for a script")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	const usageMsg = "usage: carlos services create --role <publish|deploy|instance|operate|service|run|team|admin> [--app <app>] " +
-		"[--rungs <list>] [--commands <list>] [--scope <name>] [--account <sqid|name>] [--account-id <sqid>] [--console <origin>] [--json] <name>"
 	if fs.NArg() != 1 || strings.TrimSpace(*role) == "" {
-		log.Fatal(usageMsg)
+		log.Fatal(servicesCreateUsage)
 	}
 	name := strings.TrimSpace(fs.Arg(0))
 	if err := validServiceName(name); err != nil {

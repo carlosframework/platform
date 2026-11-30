@@ -467,6 +467,87 @@ func TestRunDoorsTakeOnlyTheRunRole(t *testing.T) {
 	}
 }
 
+// usageDoors is the intent list for the usage role (instance usage design
+// §9): the one door it reaches. The role is outside Admin's union and
+// Allow refuses it, so no later Allow(...) registration can hand a usage
+// credential a second door; this list says which door it has.
+var usageDoors = []string{
+	"GET /api/cli/apps/{account}/{app}/usage",
+}
+
+// TestUsageDoorIsTheOnlyUsageDoor: with the switch on, the only registered
+// door whose Set permits Usage is the usage door, and it takes exactly the
+// analytics read's holders plus Usage. In the source, the only declaration
+// naming Usage is that door's, built with Exactly: no Allow-built Set
+// carries it (Allow panics on it besides).
+func TestUsageDoorIsTheOnlyUsageDoor(t *testing.T) {
+	s := usageFixture(t, true).srv
+	var reach []string
+	for pattern, set := range s.cliRoles {
+		if set.Permits(svcrole.Usage) {
+			reach = append(reach, pattern)
+		}
+	}
+	sort.Strings(reach)
+	if !slices.Equal(reach, usageDoors) {
+		t.Errorf("the usage role reaches %q, want exactly %q", reach, usageDoors)
+	}
+	for _, pattern := range usageDoors {
+		set, ok := s.cliRoles[pattern]
+		if !ok {
+			t.Errorf("%s is not registered with the switch on", pattern)
+			continue
+		}
+		if got := set.Roles(); !slices.Equal(got, []svcrole.Role{svcrole.Admin, svcrole.Instance, svcrole.Operate, svcrole.Usage}) {
+			t.Errorf("%s takes %v, want [admin instance operate usage]", pattern, got)
+		}
+	}
+	fset, files := parseConsoleSource(t)
+	lit := findRouteDecls(t, fset, files)
+	var named []string
+	for _, el := range lit.Elts {
+		cl, ok := el.(*ast.CompositeLit)
+		if !ok {
+			continue
+		}
+		var pattern string
+		var allow ast.Expr
+		for _, e := range cl.Elts {
+			kv, ok := e.(*ast.KeyValueExpr)
+			if !ok {
+				continue
+			}
+			switch id, _ := kv.Key.(*ast.Ident); {
+			case id == nil:
+			case id.Name == "Pattern":
+				pattern, _ = stringLit(kv.Value)
+			case id.Name == "Allow":
+				allow = kv.Value
+			}
+		}
+		if allow == nil || !mentionsIdent(allow, "Usage") {
+			continue
+		}
+		named = append(named, pattern)
+		var fun ast.Expr
+		if call, ok := allow.(*ast.CallExpr); ok {
+			fun = call.Fun
+		}
+		exactly := false
+		if sel, ok := fun.(*ast.SelectorExpr); ok {
+			pkg, isID := sel.X.(*ast.Ident)
+			exactly = isID && pkg.Name == "svcrole" && sel.Sel.Name == "Exactly"
+		}
+		if !exactly {
+			t.Errorf("%s at %s names Usage outside svcrole.Exactly", pattern, fset.Position(allow.Pos()))
+		}
+	}
+	sort.Strings(named)
+	if !slices.Equal(named, usageDoors) {
+		t.Errorf("declarations naming Usage: %q, want exactly %q", named, usageDoors)
+	}
+}
+
 // Demo operators are recorded even without demo configuration. Host-claim
 // consoles cannot run demos and must not register these doors.
 var demoOperatorDoors = []string{
@@ -531,11 +612,12 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 	// gateNamed maps each gate's identifier to the gate, so a declaration's
 	// Gate as the source spells it can be evaluated against a Config.
 	gateNamed := map[string]*routeGate{
-		"gateDemo":        gateDemo,
-		"gateHostClaim":   gateHostClaim,
-		"gateNoHostClaim": gateNoHostClaim,
-		"gateRegionHA":    gateRegionHA,
-		"gateMoves":       gateMoves,
+		"gateDemo":          gateDemo,
+		"gateHostClaim":     gateHostClaim,
+		"gateNoHostClaim":   gateNoHostClaim,
+		"gateRegionHA":      gateRegionHA,
+		"gateMoves":         gateMoves,
+		"gateInstanceUsage": gateInstanceUsage,
 	}
 	named := map[*routeGate]bool{}
 	for _, g := range gateNamed {
@@ -569,6 +651,7 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 		{hostClaimDoors, "gateHostClaim"},
 		{regionHADoors, "gateRegionHA"},
 		{movesDoors, "gateMoves"},
+		{usageDoors, "gateInstanceUsage"},
 		{demoOperatorDoors, "gateNoHostClaim"},
 		{domainBuyDoors, "gateNoHostClaim"},
 		{domainCertDoors, "gateNoHostClaim"},
@@ -587,13 +670,16 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 		hostClaim bool
 		moves     bool
 		regionHA  bool
+		usage     bool
 	}{
-		{"flag-off", false, false, false},
-		{"flag-on", true, false, false},
-		{"moves-on", false, true, false},
-		{"flag-on-moves-on", true, true, false},
-		{"region-ha-on", false, false, true},
-		{"flag-on-region-ha-on", true, false, true},
+		{"flag-off", false, false, false, false},
+		{"flag-on", true, false, false, false},
+		{"moves-on", false, true, false, false},
+		{"flag-on-moves-on", true, true, false, false},
+		{"region-ha-on", false, false, true, false},
+		{"flag-on-region-ha-on", true, false, true, false},
+		{"usage-on", false, false, false, true},
+		{"flag-on-usage-on", true, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := openTestStore(t)
@@ -605,7 +691,7 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 				}
 				t.Cleanup(func() { st.Close() })
 			}
-			s, err := NewServer(Config{Origin: "https://console.example", Keymail: "https://keymail.example", HostClaim: tc.hostClaim, MovesEnabled: tc.moves, RegionHA: tc.regionHA}, st)
+			s, err := NewServer(Config{Origin: "https://console.example", Keymail: "https://keymail.example", HostClaim: tc.hostClaim, MovesEnabled: tc.moves, RegionHA: tc.regionHA, InstanceUsage: tc.usage}, st)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -673,6 +759,12 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 					t.Errorf("%s: present=%v empty=%v, want present=%v and a role set", pattern, present, set.Empty(), tc.moves)
 				}
 			}
+			for _, pattern := range usageDoors {
+				set, present := s.cliRoles[pattern]
+				if present != tc.usage || (present && !set.Permits(svcrole.Usage)) {
+					t.Errorf("%s: present=%v, want present=%v and the usage role", pattern, present, tc.usage)
+				}
+			}
 			for _, pattern := range demoOperatorDoors {
 				set, present := s.cliRoles[pattern]
 				if present == tc.hostClaim || (present && !set.Empty()) {
@@ -689,7 +781,8 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 // own app may be brought up as, and must never move the platform binary the
 // whole deployment runs (systemDoors).
 func TestNoRoleReachesAMintFleetOrPolicyDoor(t *testing.T) {
-	s := newConsoleFixture(t).srv
+	// The usage switch on, so the usage door is registered too.
+	s := usageFixture(t, true).srv
 	var families []string
 	families = append(families, mintDoors...)
 	families = append(families, fleetDoors...)
@@ -878,6 +971,12 @@ var exemptFromLegacyPin = map[string]bool{
 	// public addresses, which DNS for the route already shows. It did not
 	// exist before service principals.
 	"GET /api/cli/apps/{account}/{app}/domains/{host}/placements": true,
+	// The usage read (instance usage design §9) stands on the analytics
+	// read's footing: the app's own traffic, counted per instance, admitted
+	// to the analytics read's holders plus Usage. It did not exist before
+	// service principals. TestInstanceRoleMatchesTodaysAppTokenReach checks
+	// Instance reaches it with the switch on.
+	"GET /api/cli/apps/{account}/{app}/usage": true,
 }
 
 // TestInstanceRoleMatchesTodaysAppTokenReach is the compatibility pin of spec
@@ -910,7 +1009,12 @@ func TestInstanceRoleMatchesTodaysAppTokenReach(t *testing.T) {
 		"DELETE /api/cli/apps/{account}/{app}/domains/{host}":   true,
 		"GET /api/cli/apps/{account}/{app}/logs":                true,
 	}
-	s := newConsoleFixture(t).srv
+	// The usage switch on, so the usage door is registered: new access for
+	// Instance, exempted above and checked here.
+	s := usageFixture(t, true).srv
+	if set, ok := s.cliRoles["GET /api/cli/apps/{account}/{app}/usage"]; !ok || !set.Permits(svcrole.Instance) {
+		t.Errorf("GET /api/cli/apps/{account}/{app}/usage: registered=%v, want it registered and reached by role instance", ok)
+	}
 	got := map[string]bool{}
 	for pattern, set := range s.cliRoles {
 		if set.Permits(svcrole.Instance) && !exemptFromLegacyPin[pattern] {
@@ -1781,8 +1885,21 @@ func TestServiceRoleReachesTheDoorItNames(t *testing.T) {
 // and non-members; TestAppSourceDoors proves that no
 // storage read precedes these refusals. The walk checks its exact 404 too.
 func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
-	fx := newConsoleFixture(t)
-	tok := serviceToken(t, fx.st, OpsAccountID, "root", "", svcrole.Admin)
+	// The usage switch on, and a usage credential walks the list too: the
+	// one role outside Admin's union that an app-bound door admits.
+	fx := usageFixture(t, true)
+	for _, tok := range []string{
+		serviceToken(t, fx.st, OpsAccountID, "root", "", svcrole.Admin),
+		serviceToken(t, fx.st, OpsAccountID, "meter", "kass", svcrole.Usage),
+	} {
+		walkClosedDoors(t, fx, tok)
+	}
+}
+
+// walkClosedDoors dials every closedDoors pattern with tok and checks the
+// closed-door refusal.
+func walkClosedDoors(t *testing.T, fx *consoleFixture, tok string) {
+	t.Helper()
 	seen := 0
 	for _, pattern := range closedDoors {
 		method, path, found := strings.Cut(pattern, " ")

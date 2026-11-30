@@ -114,6 +114,11 @@ func AddGroup(groups map[string]int64, group string, n int64) {
 type EdgeFlush struct {
 	Rows  map[string]EdgeRow
 	Guard map[string]GuardDelta
+	// Instances is the per-instance meter's drain. UpsertEdgeDay ignores it:
+	// it belongs to the usage/instances/ family, not the old day file.
+	// Instances is in memory only, never serialised: the instance family has
+	// its own object shape.
+	Instances map[InstanceBucket]InstanceCount `json:"-"`
 }
 
 // SetOwner labels the row with the route's current account and app. When

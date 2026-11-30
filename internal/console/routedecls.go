@@ -56,11 +56,14 @@ var (
 	gateNoHostClaim = &routeGate{"no-host-claim", func(c Config) bool { return !c.HostClaim }}
 	gateRegionHA    = &routeGate{"region-ha", func(c Config) bool { return c.HostClaim && c.RegionHA }}
 	gateMoves       = &routeGate{"moves", func(c Config) bool { return c.MovesEnabled }}
+	// gateInstanceUsage is CONSOLE_INSTANCE_USAGE (instance usage design
+	// §12): the usage read is registered only while it is on.
+	gateInstanceUsage = &routeGate{"instance-usage", func(c Config) bool { return c.InstanceUsage }}
 )
 
 // routeGates is every gate a declaration may carry. The equality test
 // (TestRouteDeclsMatchRegistrations) flips each one on and off.
-var routeGates = []*routeGate{gateDemo, gateHostClaim, gateNoHostClaim, gateRegionHA, gateMoves}
+var routeGates = []*routeGate{gateDemo, gateHostClaim, gateNoHostClaim, gateRegionHA, gateMoves, gateInstanceUsage}
 
 // routeDecl is one console route: everything its registration needs.
 type routeDecl struct {
@@ -734,6 +737,14 @@ var routeDecls = []routeDecl{
 	// The platform's GeoIP answer for an arbitrary address (geoip spec
 	// §11.1): the same holders as the analytics read.
 	{Pattern: "GET /api/cli/apps/{account}/{app}/geo", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Instance, svcrole.Operate), Handler: (*Server).handleAPIGeo},
+	// The usage read (`carlos usage`, apiusage.go; instance usage design
+	// §8, §9): registered only while CONSOLE_INSTANCE_USAGE is on. The
+	// analytics read's holders plus Usage, through Exactly because Usage is
+	// outside Admin's union: this is the usage role's one door
+	// (TestUsageDoorIsTheOnlyUsageDoor).
+	{Pattern: "GET /api/cli/apps/{account}/{app}/usage", Kind: kindCLI, Gate: gateInstanceUsage,
+		Allow:   svcrole.Exactly(svcrole.Usage, svcrole.Instance, svcrole.Operate, svcrole.Admin),
+		Handler: (*Server).handleAPIUsage},
 	// The telemetry SETTINGS write, Operate only and deliberately narrower
 	// than the read beside it: this decides what counts as an error for the
 	// app's owner, and a credential the app itself holds must not be able to

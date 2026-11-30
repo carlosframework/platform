@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +23,7 @@ import (
 	"github.com/carlosframework/platform/internal/ratelimit"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/reqrec"
+	"github.com/carlosframework/platform/internal/usage"
 )
 
 // The far catch and fill (edge asset cache design §5.1 to §5.5, §8; plan 3
@@ -1374,4 +1376,69 @@ func TestFarLocalAnswersAreRecorded(t *testing.T) {
 			t.Fatalf("recorded %+v, want the waiter's hit only", ms)
 		}
 	})
+}
+
+// ---- per-instance attribution (instance usage T11) -------------------------
+
+// publishBlock lands betty's edges file homing host alone, owned by abc/shop,
+// with primary as its asset block's primary ("" leaves the field out, as an
+// older publisher does).
+func (s *farScene) publishBlock(t *testing.T, at time.Time, host, primary string) {
+	t.Helper()
+	putJSON(t, s.m.s, "control/edges/betty.json", fmt.Sprintf(
+		`{"v":1,"box":"betty","eip":%q,"hosts":{%q:{"role":"home","account":"abc","app":"shop",`+
+			`"assets":{"paths":["/assets/"],"gen":%q,"at":%d,"primary":%q}}}}`,
+		s.eip, host, laGen, at.Unix(), primary))
+	refreshHomeMap(t, s.m)
+}
+
+// farInstanceCase serves a miss then a hit for host through the far catch
+// and returns the drain.
+func farInstanceCase(t *testing.T, host, primary string) usage.EdgeFlush {
+	t.Helper()
+	s := newFarScene(t, assetOK(laBody))
+	s.publishBlock(t, time.Now(), host, primary)
+	s.meter.SetClock(func() time.Time { return time.Unix(1_796_000_000, 0) })
+	for _, want := range []string{"miss", "hit"} {
+		rec := s.serve(httptest.NewRequest(http.MethodGet, "http://"+host+"/assets/app.js", nil))
+		wantNoAck(t, rec)
+		wantCache(t, rec, want)
+		if rec.Code != 200 || rec.Body.String() != laBody {
+			t.Fatalf("%s = %d %q", want, rec.Code, rec.Body.String())
+		}
+	}
+	f := s.meter.Drain()
+	if row := f.Rows[host]; row.Requests != 2 || row.BytesOut != int64(2*len(laBody)) || row.Account != "abc" || row.App != "shop" {
+		t.Fatalf("old row %s = %+v, want 2 requests of %d bytes for abc/shop", host, row, len(laBody))
+	}
+	return f
+}
+
+// wantFarInstance: the drain holds one bucket, abc/shop's, under instance.
+func wantFarInstance(t *testing.T, f usage.EdgeFlush, instance string) {
+	t.Helper()
+	want := map[usage.InstanceBucket]usage.InstanceCount{
+		{Hour: 1_796_000_000 / 3600, Account: "abc", App: "shop", Instance: instance}: {Requests: 2, BytesOut: int64(2 * len(laBody))},
+	}
+	if !maps.Equal(f.Instances, want) {
+		t.Fatalf("instances = %+v, want %+v", f.Instances, want)
+	}
+}
+
+// A far delivery of the primary's own name is the primary's.
+func TestFarAssetInstanceIsThePrimary(t *testing.T) {
+	wantFarInstance(t, farInstanceCase(t, laHost, laHost), laHost)
+}
+
+// A far delivery under an alias keeps the request host in the old rows and is
+// unattributable in the new family: the block's primary may be an hour old.
+func TestFarAssetAliasIsUnattributed(t *testing.T) {
+	// Under example.com: the fake home's test certificate covers only that.
+	const alias = "www.example.com"
+	wantFarInstance(t, farInstanceCase(t, alias, laHost), "")
+}
+
+// A block from an older publisher names no primary: unattributable.
+func TestFarAssetNoPrimaryIsUnattributed(t *testing.T) {
+	wantFarInstance(t, farInstanceCase(t, laHost, ""), "")
 }

@@ -105,6 +105,7 @@ availability	observe	both	availability	GET /a/{sqid}/apps/{app}/availability
 analytics	observe	both	analytics	GET /a/{sqid}/apps/{app}/analytics ; POST /a/{sqid}/apps/{app}/analytics/setting			
 analytics-live	observe	console-only		GET /a/{sqid}/apps/{app}/analytics/live			A live view that updates in the page.
 protection	observe	both	protection	GET /a/{sqid}/apps/{app}/protection ; POST /a/{sqid}/apps/{app}/protection/setting			
+usage	observe	gap	usage		wp-instance-usage		Bytes per instance; a console view is later.
 protection-events	observe	gap		GET /a/{sqid}/apps/{app}/protection ; GET /a/{sqid}/apps/{app}/protection/data	wp-cli-verbs		What the guard did; the CLI shows only the mode.
 activity	observe	gap		GET /a/{sqid}/apps/{app}/activity	wp-cli-verbs		The audit trail; logs has platform events, not this.
 geo	observe	gap	geo		wp-settings		

@@ -308,6 +308,12 @@ func (s *Server) handleAPIServiceCreate(w http.ResponseWriter, r *http.Request) 
 			"unknown role — one of: "+strings.Join(names, ", "))
 		return
 	}
+	// The usage switch, before anything else is read: off, the role is not
+	// mintable here at all (instance usage design §12).
+	if err := s.usageMintRefusal(role); err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	// An app-scoped credential must name an app that is actually in this
 	// account. Otherwise the mint succeeds against nothing, and the day
 	// somebody creates an app of that name the credential silently acquires
@@ -366,6 +372,9 @@ func (s *Server) handleAPIServiceCreate(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		switch {
+		case errors.Is(err, ErrAccountScopedUsage):
+			jsonError(w, http.StatusBadRequest, usageCopyNoApp)
+			return
 		case errors.Is(err, ErrAppScopedPlatform):
 			jsonError(w, http.StatusBadRequest, platformCopy["svc.platform_app"])
 			return
@@ -768,6 +777,18 @@ func (s *Server) handleAPIServiceRotate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	name := h.name
+	// The usage switch holds for a fresh secret as it does for a mint:
+	// off, a stored usage credential is not rotated (instance usage
+	// design §12).
+	if err := s.usageRotateRefusal(r.Context(), acct.ID, name); err != nil {
+		if errors.Is(err, ErrUsageOff) {
+			jsonError(w, http.StatusBadRequest, usageCopyOff)
+			return
+		}
+		log.Printf("console: service rotate %s/%s: %v", acct.Sqid, name, err)
+		jsonError(w, http.StatusInternalServerError, "could not rotate the credential — try again")
+		return
+	}
 	var secret string
 	err := s.serviceCredentialWrite(r.Context(), acct, h, "sql.RotateServicePrincipal", func(st *Store) error {
 		var err error

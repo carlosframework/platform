@@ -163,6 +163,7 @@ func buildCommandRoot() *clireg.Node {
 		raw("geo", cust, runGeo),
 		raw("explain", cust, runExplain),
 		raw("analytics", cust, runAnalytics),
+		rawErr("usage", cust, runUsage),
 		raw("protection", cust, runProtection),
 		channelsCommand(),
 		pipelineCommand(),

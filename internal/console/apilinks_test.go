@@ -666,6 +666,11 @@ var linkedAllowAnswers = map[string]int{
 	"GET /api/cli/apps/{account}/{app}/analytics": http.StatusOK,
 	// The fixture deployment has no GeoIP database: the door's own answer.
 	"GET /api/cli/apps/{account}/{app}/geo": http.StatusServiceUnavailable,
+	// The usage read past its gates: the walk's console never ran the
+	// start-up read of its hostname history, so the read answers the
+	// history's pending 503 (instance usage design §8), not the linked
+	// refusal. TestLinkedAppReachesTheUsageDoor holds its 200.
+	"GET /api/cli/apps/{account}/{app}/usage": http.StatusServiceUnavailable,
 	// Paul's ruling (2026-11-10): the hub applies these to a link's forward
 	// row, so they stay editable; each redirects back with its flash.
 	"POST /a/{sqid}/apps/{app}/analytics/setting":  http.StatusSeeOther,
@@ -793,6 +798,7 @@ func TestLinkedAppRefusedOnAppRoutes(t *testing.T) {
 		c.TunnelHost = "tunnel.example.com"
 		c.AppsDomain = "apps.example.com"
 		c.MovesEnabled = true
+		c.InstanceUsage = true
 		// The email pause door is an operator's; paul is one here so the
 		// walk reaches its resolver.
 		c.MailOperators = []string{"paul@keymail.dev"}

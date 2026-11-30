@@ -100,9 +100,16 @@ type usageDayCache struct {
 // usageDayDate is the date a usage day object's key names, for the five
 // families the economics sweep reads: metrics.DayKey and usage.EdgeDayKey
 // under the platform root or a fleet's prefix, usage.StorageDayKey and
-// usage.CensusDayKey. Any other key is not a day object (ok false), and is
-// read through untouched.
+// usage.CensusDayKey; for an app's analytics day file; and for the
+// instance usage family under the root only (usage.InstanceDayKey, which
+// the usage read reads). Any other key is not a day object (ok false), and
+// is read through untouched.
 func usageDayDate(key string) (date string, ok bool) {
+	if strings.HasPrefix(key, usage.InstancesPrefix) {
+		// Its last segment is the app, not the date.
+		_, date, _, _, ok := usage.ParseInstanceDayKey(key)
+		return date, ok
+	}
 	rest, ok := strings.CutSuffix(key, ".json")
 	if !ok {
 		return "", false

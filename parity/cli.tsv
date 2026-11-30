@@ -350,6 +350,7 @@ system shares stop	operator	-	-	-	-	-
 system status	operator	-	-	-	-	-
 system update	operator	-	-	-	-	-
 update	customer	-	-	-	-	-
+usage	customer	-	-	-	-	-
 version	customer	-	-	-	-	-
 version target	customer	-	-	-	-	-
 vet	customer	-	-	-	-	-

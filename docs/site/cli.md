@@ -2209,6 +2209,32 @@ When the deployment has a GeoIP database, page views are also counted by
 country. A visitor the database could not place counts as `unknown`. The
 Analytics tab credits the database the counts came from.
 
+### carlos usage
+
+Bytes sent and requests served by each instance of an app, for one UTC
+month, counted at the edge as it serves the app.
+
+```sh
+carlos usage --app shop
+carlos usage --app shop --month 2027-01 --json
+```
+
+The figures are what has been counted so far: they can be lower than what
+was served, never higher. A response that crosses midnight counts in the
+hour it finished. Bytes the edge cannot tie to one instance, such as some
+cached files served under a custom domain, are shown on their own line
+and never charged to an instance.
+
+To give a server read-only access to these figures and nothing else, mint
+a usage credential bound to the app:
+
+```sh
+carlos services create --role usage --app shop shop-usage
+```
+
+Counting by instance starts at the beginning of the month after the
+console turns it on; earlier months are refused.
+
 ### Headers your app receives
 
 On a deployment with a GeoIP database, every request the edge passes to your

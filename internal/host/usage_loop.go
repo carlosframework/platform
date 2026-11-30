@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"log"
 	"os"
@@ -22,8 +23,19 @@ import (
 // must NOT be rebased (same reasoning as log shipping — logship.go:54-61).
 // A failed analytics batch is re-queued for the next tick; a failed usage
 // write is returned but does not block the analytics flush.
-func usageFlush(ctx context.Context, s, raw release.Store, box string, drain func() usage.EdgeFlush, am *analytics.Meter, now time.Time) error {
-	err := usage.UpsertEdgeDay(ctx, s, box, now, drain())
+//
+// fl is the per-instance flusher (nil when CARLOS_INSTANCE_USAGE=off): after
+// the edge day write, whatever that returned, the drain's Instances join its
+// queue as one batch and the queue is worked once against the same store s,
+// so a fleet box writes them under its prefix too. Its failures stay in its
+// queue for the next tick and never reach the returned error.
+func usageFlush(ctx context.Context, s, raw release.Store, box string, drain func() usage.EdgeFlush, am *analytics.Meter, fl *instanceFlusher, now time.Time) error {
+	f := drain()
+	err := usage.UpsertEdgeDay(ctx, s, box, now, f)
+	if fl != nil {
+		fl.Add(f.Instances)
+		fl.Flush(ctx, s)
+	}
 	if am == nil {
 		return err
 	}
@@ -56,7 +68,10 @@ func usageFlush(ctx context.Context, s, raw release.Store, box string, drain fun
 // never fatal (the drained window is lost, the next one is not; modelling
 // grade tolerates the gap). am is the analytics meter (nil disables the
 // analytics half of the flush); its deltas are folded in on the same tick.
-func usageLoop(drain func() usage.EdgeFlush, am *analytics.Meter) {
+// instances arms the per-instance flusher (false when
+// CARLOS_INSTANCE_USAGE=off); it is published for the status tick's
+// dropped-bytes count.
+func usageLoop(drain func() usage.EdgeFlush, am *analytics.Meter, instances bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("agent: usage loop panic, edge metering stopped for this process: %v", r)
@@ -77,10 +92,15 @@ func usageLoop(drain func() usage.EdgeFlush, am *analytics.Meter) {
 	}
 	s := release.NewPrefixStore(raw, resolveStatusPrefix(os.Getenv))
 	box := metricsBoxLabel(os.Getenv, readMachineID())
+	var fl *instanceFlusher
+	if instances {
+		fl = newInstanceFlusher(box, time.Now, rand.Reader)
+		activeInstanceFlusher.Store(fl)
+	}
 	log.Printf("agent: usage loop armed (5min flush), publishing to %s", target)
 	for {
 		time.Sleep(5 * time.Minute)
-		if err := usageFlush(ctx, s, raw, box, drain, am, time.Now()); err != nil {
+		if err := usageFlush(ctx, s, raw, box, drain, am, fl, time.Now()); err != nil {
 			log.Printf("agent: usage flush: %v", err)
 		}
 	}

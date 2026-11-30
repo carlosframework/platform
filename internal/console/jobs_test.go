@@ -423,8 +423,9 @@ func consoleSourceFiles(t *testing.T) (*token.FileSet, []*ast.File) {
 }
 
 // TestEveryWorkerReportsItsRuns: every claim worker wraps its pass in
-// s.jobs.Run under its own name, and every name has a label. A worker that
-// does not report, or reports under a typo, fails here.
+// s.jobs.Run under its own name, every other .jobs.Run name is a request
+// job (requestJobs), and every name has a label. A worker that does not
+// report, or reports under a typo, fails here.
 func TestEveryWorkerReportsItsRuns(t *testing.T) {
 	_, files := consoleSourceFiles(t)
 	reported := map[string]bool{}
@@ -462,16 +463,31 @@ func TestEveryWorkerReportsItsRuns(t *testing.T) {
 			t.Errorf("worker %s has no jobLabels entry", name)
 		}
 	}
+	// Every worker reports its runs.
+	for _, name := range workers {
+		if !reported[name] {
+			t.Errorf("worker %s never reports through .jobs.Run", name)
+		}
+	}
+	// The request-driven jobs (a door's read filed as a job) report too,
+	// and are labelled.
+	jobs := slices.Clone(workers)
+	for _, name := range requestJobs {
+		jobs = append(jobs, name)
+		if _, ok := jobLabels[name]; !ok {
+			t.Errorf("request job %s has no jobLabels entry", name)
+		}
+	}
 	for name := range reported {
 		got = append(got, name)
 	}
-	sort.Strings(workers)
+	sort.Strings(jobs)
 	sort.Strings(got)
-	if !slices.Equal(got, workers) {
-		t.Errorf("jobs reported through .jobs.Run:\n  %q\nclaim workers:\n  %q", got, workers)
+	if !slices.Equal(got, jobs) {
+		t.Errorf("jobs reported through .jobs.Run:\n  %q\nclaim workers and request jobs:\n  %q", got, jobs)
 	}
-	if len(jobLabels) != len(workers) {
-		t.Errorf("jobLabels has %d entries for %d workers", len(jobLabels), len(workers))
+	if len(jobLabels) != len(jobs) {
+		t.Errorf("jobLabels has %d entries for %d workers and request jobs", len(jobLabels), len(jobs))
 	}
 }
 

@@ -1157,6 +1157,16 @@ func (e *Edge) serveAssetFar(w http.ResponseWriter, r *http.Request, host string
 	}
 	st := e.assets.Load()
 	rt := registry.Route{Host: host, Account: a.Account, App: a.App, Kind: "instance"}
+	// The instance the per-instance usage family counts this delivery
+	// under (instance usage spec §4): the block's primary only when it is
+	// the request host itself. An alias, or a block from an older publisher
+	// with no primary, is the app's but no one instance's: the block is up
+	// to an hour old, and a domain moved within that hour must not be
+	// charged to the instance it left. The old rows still key by host.
+	var instance string
+	if a.Primary == host {
+		instance = host
+	}
 	var n int64
 	cw := &countingWriter{ResponseWriter: w, n: &n}
 	var billed, acked, reforwarded bool
@@ -1174,7 +1184,7 @@ func (e *Edge) serveAssetFar(w http.ResponseWriter, r *http.Request, host string
 	defer func() {
 		if billed || (acked && !reforwarded) {
 			if m := e.usageMeter.Load(); m != nil {
-				m.Record(rt, 1, n, false)
+				m.Record(rt, instance, 1, n, false)
 			}
 		}
 		// Every answer this edge wrote itself is recorded here when a rule

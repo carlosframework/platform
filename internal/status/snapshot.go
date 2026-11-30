@@ -111,6 +111,10 @@ type Probes struct {
 	// zero; 0 is itself a real, confident answer when every canary route on
 	// the box is fresh, or there are none at all.
 	ExpiredCanaries *int
+	// InstanceUsageDroppedBytes is the per-instance usage flusher's dropped
+	// bytes since the agent started (Box.InstanceUsageDroppedBytes); 0 when
+	// nothing was dropped or the family is switched off.
+	InstanceUsageDroppedBytes int64
 	// Alerts is the box's alert-sink answer (see AlertDelivery), carried
 	// into Box.Metrics. nil means "never asked".
 	Alerts *AlertDelivery
@@ -1086,6 +1090,12 @@ type Box struct {
 	// and is never copied into FleetBox; "" (every box that is not managed)
 	// omits the key, so those snapshots are byte-identical to before.
 	ManagedKey string `json:"managed_key,omitempty"`
+	// InstanceUsageDroppedBytes is how many bytes of per-instance usage this
+	// box's agent has dropped since it started (instance usage spec §5): a
+	// bucket past the 24-hour write horizon, or one with no safe object key.
+	// A count, never which instance. 0 omits the key, so a box that dropped
+	// nothing (or predates the family) is byte-identical to before.
+	InstanceUsageDroppedBytes int64 `json:"instance_usage_dropped_bytes,omitempty"`
 }
 
 // replHealthyWithin is the lag under which replication counts as healthy.
@@ -1336,6 +1346,8 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		RestartPathRunning: p.RestartPathRunning,
 		ExpiredCanaries:    p.ExpiredCanaries,
 		Sidecars:           sidecars,
+
+		InstanceUsageDroppedBytes: p.InstanceUsageDroppedBytes,
 	}
 
 	// Metrics attaches only when something is known — an all-unknown Probes,

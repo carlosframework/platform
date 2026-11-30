@@ -768,6 +768,11 @@ type Config struct {
 	// before Phase 1: the legacy move door answers and nothing new is
 	// reachable.
 	MovesEnabled bool
+	// InstanceUsage is the instance usage switch (CONSOLE_INSTANCE_USAGE ==
+	// "true"; instance usage design §12). Off, the usage route is not
+	// registered (it 404s) and both mint doors refuse the usage role; the
+	// boxes keep counting either way.
+	InstanceUsage bool
 	// AWSAccount (CARLOS_AWS_ACCOUNT) is the deployment's AWS account id,
 	// the trust anchor the move door checks every box's signed identity
 	// record against (boxid.Verifier.Account). Unset, no box verifies and
@@ -1108,6 +1113,7 @@ type Server struct {
 
 	// hosts is the hostname history's mode, read once (hostsused.go).
 	hosts hostsHistory
+	instanceUsageState
 
 	// lapseBeforeConverge, when set (tests only), runs inside the account's
 	// grace pass just before the lapse converges (plans 4d, Astra finding 1).
@@ -1957,41 +1963,6 @@ func (s *Server) realFoldEdgeIPs(ctx context.Context) []string {
 	})
 	slices.Sort(ips)
 	return ips
-}
-
-// normalizeSteeringHost lowercases, trims and shape-validates the steering
-// hostname (Config.SteeringHost). Same posture as normalizeDelegationZone
-// below and for the same reason: a value that is not a legal hostname
-// degrades to "" — guidance keeps the A-record form, which always works —
-// rather than being pasted verbatim into a sentence every member of this
-// deployment is shown. Loud, because a deployment that armed steering and
-// typo'd the variable would otherwise mislead silently.
-func normalizeSteeringHost(raw string) string {
-	h := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(raw), ".")))
-	if h != "" && !provision.ValidHostShape(h) {
-		log.Printf("console: steering hostname %q is not a valid domain — custom-domain guidance keeps the A-record form", raw)
-		return ""
-	}
-	return h
-}
-
-// normalizeDelegationZone lowercases, trims, and shape-validates raw (from
-// CARLOS_ACME_DELEGATION_ZONE): a value that isn't a legal hostname degrades
-// to "" — delegation off — rather than being handed to lookupCNAME verbatim
-// or failing boot. Mirrors the edge's own validation of the same variable
-// (internal/edge/wildcard.go's newWildcardFromEnv), so a zone the edge would
-// refuse never gets ACCEPTED here only to make every wildcard-enable request
-// dial a garbage DNS query. "" already has a well-defined, honest answer —
-// every enable request refuses with "deployment has no delegation zone
-// configured" — so a badly-typed zone gets exactly that, not a crash or a
-// distinguishable error.
-func normalizeDelegationZone(raw string) string {
-	zone := strings.ToLower(strings.TrimSpace(raw))
-	if zone != "" && !provision.ValidHostShape(zone) {
-		log.Printf("console: CARLOS_ACME_DELEGATION_ZONE %q is not a valid domain — delegation off, wildcard-enable requests refuse with \"no delegation zone configured\" until it's fixed", raw)
-		return ""
-	}
-	return zone
 }
 
 // NewServer wires a server over an opened Store, loading (or minting) the

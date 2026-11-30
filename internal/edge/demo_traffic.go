@@ -215,7 +215,7 @@ func (e *Edge) serveDemoTraffic(dst http.ResponseWriter, r *http.Request, up ups
 			return
 		}
 		if m := e.usageMeter.Load(); m != nil {
-			m.Record(up.route, 1, delivered, hopped)
+			m.Record(up.route, up.route.Host, 1, delivered, hopped)
 		}
 		if ob.status >= 500 && !out.answered {
 			e.emitEdgeError(up.route, up.viaTunnel, r, ob.status, out.cause)

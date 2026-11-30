@@ -236,6 +236,12 @@ FROM cli_tokens WHERE token_hash = ?`, hash).
 		} else if teamScope != "" {
 			return Principal{}, false
 		}
+		// The Run rule's twin for a usage row: it is minted bound to one
+		// app, so one with no app is a row this console did not write,
+		// never a credential that reads every app's usage.
+		if r == svcrole.Usage && app == "" {
+			return Principal{}, false
+		}
 		p = Principal{Kind: PrincipalService, Address: addr, AccountID: accountID, App: app, Role: r, Name: name, Rungs: scope,
 			CredentialID: credID, Commands: granted, Scope: teamScope}
 		// A platform credential is its own account's, bound to no app,
@@ -287,6 +293,59 @@ var ErrAccountScopedService = errors.New("console: a service-role credential mus
 // ErrAppScopedPlatform is a platform credential minted with an app. It
 // speaks for the whole platform account and is never bound to one app.
 var ErrAppScopedPlatform = errors.New("console: a platform credential is never bound to an app")
+
+// The usage mint refusals' sentences (instance usage copy, section G),
+// said verbatim by both mint doors.
+const (
+	usageCopyNoApp = "A usage credential must name one app. Nothing was minted."
+	usageCopyOff   = "Usage credentials are not available on this console. Nothing was minted."
+)
+
+// ErrAccountScopedUsage is a usage credential minted without an app. The
+// store refuses it, so neither mint door can forget it.
+var ErrAccountScopedUsage = errors.New(usageCopyNoApp)
+
+// ErrUsageOff is a usage credential minted while CONSOLE_INSTANCE_USAGE is
+// off. The store has no config, so this one is the server's
+// (usageMintRefusal), checked by both mint doors before the store.
+var ErrUsageOff = errors.New(usageCopyOff)
+
+// usageMintRefusal is the switch half of the usage mint rules: ErrUsageOff
+// for the usage role while the switch is off, nil otherwise. Both mint
+// doors call it before the store.
+func (s *Server) usageMintRefusal(role svcrole.Role) error {
+	if role == svcrole.Usage && !s.cfg.InstanceUsage {
+		return ErrUsageOff
+	}
+	return nil
+}
+
+// usageRotateRefusal is usageMintRefusal for a rotation: a fresh secret
+// for a stored usage credential is issued only while the switch is on.
+// It reads the stored row's role, not anything in the request. ErrUsageOff
+// for a live usage credential named name while the switch is off; a store
+// error otherwise, so a failed read refuses rather than rotates; nil when
+// the switch is on or no live credential has that name (the rotate then
+// answers its own not-found).
+func (s *Server) usageRotateRefusal(ctx context.Context, accountID int64, name string) error {
+	if s.cfg.InstanceUsage {
+		return nil
+	}
+	var role string
+	err := s.store.db.QueryRowContext(ctx, `SELECT role FROM cli_tokens
+WHERE kind = ? AND account_id = ? AND name = ? AND name != '' AND revoked_at = 0`,
+		cliKindService, accountID, name).Scan(&role)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("console: read the role of %q: %w", name, err)
+	}
+	if role == string(svcrole.Usage) {
+		return ErrUsageOff
+	}
+	return nil
+}
 
 // ErrAccountScopedDeploy is a deploy credential minted without an app.
 var ErrAccountScopedDeploy = errors.New("console: a deploy credential must be bound to one app")
@@ -454,6 +513,11 @@ func (s *Store) claimRawNewServicePrincipalScoped(accountID int64, name, app str
 	// with a platform_account_id, and an app-bound row needs a permit.
 	if role == svcrole.Platform && app != "" {
 		return "", ErrAppScopedPlatform
+	}
+	// A usage credential reads one app's usage (instance usage design §9),
+	// so it names that app, as Deploy and Run do.
+	if role == svcrole.Usage && app == "" {
+		return "", ErrAccountScopedUsage
 	}
 	canon, err := canonicalRungs(rungs)
 	if err != nil {

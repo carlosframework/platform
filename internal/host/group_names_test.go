@@ -529,7 +529,8 @@ var groupNameProducerInventory = map[string]string{
 	"../domains/reconcile.go:mintedRoute":     "dbd2211f62fc606661c6d8258ecfbf18f0b3c865e775522c5b363d01c442fca9",
 	"../edge/assetcatch.go:*Edge.AssetOwners": "2b9ce5620a6defa16f12cb38d389ac59aa594049d37d84746f0a76419ab05b5f",
 	// Name resolution and owner binding unchanged in class; farForward now resolves owner and destination from one snapshot via backhaul; no new name class produced.
-	"../edge/assetcatch.go:*Edge.serveAssetFar": "775ee62d683e07fbcee8a9ea21e03b0b364a5d07aadef8f333da37985c2eaa9b",
+	// Instance usage: serveAssetFar passes the instance host (the asset block's Primary when it equals host, else "") to the usage meter's Record. No new name and no new name class is produced.
+	"../edge/assetcatch.go:*Edge.serveAssetFar": "f3efda75a50705fb81fc7fabcef621aa96d03151e005d218a3b6f710add3ea01",
 	// Demo protections wrap existing proxies and retain refusal-only names.
 	// They do not derive or publish a new group-name class. The site demo API
 	// proxy is built over an existing exact console row and publishes no name.

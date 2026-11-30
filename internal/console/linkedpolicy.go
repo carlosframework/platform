@@ -69,6 +69,9 @@ var linkedPolicies = map[string]linkedPolicy{
 	"GET /apps/{app}": linkedAllow,
 	"GET /api/cli/apps/{account}/{app}/analytics": linkedAllow,
 	"GET /api/cli/apps/{account}/{app}/geo":       linkedAllow,
+	// The usage read (instance usage design §8) reads this console's own
+	// count objects, never the instances at home.
+	"GET /api/cli/apps/{account}/{app}/usage": linkedAllow,
 
 	// Plan 1's app-scoped buy routes only redirect to the account's
 	// (appdomainbuy.go): they depend on membership and a purchase's

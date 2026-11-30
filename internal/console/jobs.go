@@ -327,6 +327,25 @@ var jobLabels = map[string]string{
 	"FleetRelabel":                  "Fleet box placement",
 	"ManagedFleets":                 "Managed fleet provisioning", // COPY
 	"LinkSync":                      copyLinkJobLabel,
+	// A request job (requestJobs).
+	"InstanceUsageRead": "Instance usage reads",
+}
+
+// requestJobs are the jobs a door runs per request rather than a worker
+// per tick: a read whose fault is filed as the job's failed run, so the
+// operator pages show it (instance usage design §8).
+// TestEveryWorkerReportsItsRuns holds .jobs.Run names to the claim
+// workers and these.
+var requestJobs = []string{"InstanceUsageRead"}
+
+// requestJobOn reports whether name's door is served on this console:
+// a request job is declared only where it can run.
+func requestJobOn(c Config, name string) bool {
+	switch name {
+	case "InstanceUsageRead":
+		return c.InstanceUsage
+	}
+	return false
 }
 
 // The job status words (OPS-80 to OPS-82).

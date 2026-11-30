@@ -731,6 +731,9 @@ func serve() {
 	// D13): applied after the literal so a test can prove it reaches the
 	// config (applyMovesSwitch).
 	applyMovesSwitch(&cfg, os.Getenv)
+	// The instance usage switch (CONSOLE_INSTANCE_USAGE, off by default):
+	// the usage read and the usage role's mint (applyInstanceUsageSwitch).
+	applyInstanceUsageSwitch(&cfg, os.Getenv)
 	// The single-tenant declaration (CARLOS_DEPLOYMENT_SINGLE_TENANT, rootfs
 	// spec §5.7). A value the boxes would read differently stops the console
 	// here rather than let it allow creates every box refuses.
@@ -883,12 +886,7 @@ func serve() {
 	// the placement column from routes, for apps placed before the column
 	// existed. Not before the first seal: sealKeyFor reads the same routes
 	// until it lands.
-	work.Go("fleetBackfills", func(ctx context.Context) {
-		ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-		defer cancel()
-		srv.RunFleetOwnerBackfill(ctx)
-		srv.RunAppPlacementBackfill(ctx)
-	})
+	startPostClaimWork(work, cfg, srv)
 	// Each claim worker runs on work's context under its own name.
 	startClaimWorker := func(name string) {
 		work.Go(name, func(ctx context.Context) { srv.RunClaimWorker(ctx, name) })
@@ -2295,6 +2293,31 @@ func recordViewBackstopLoop(ctx context.Context, v *provision.RecordView, server
 // exactly as main does today.
 func applyMovesSwitch(cfg *console.Config, getenv func(string) string) {
 	cfg.MovesEnabled = moves.Enabled(getenv)
+}
+
+// startPostClaimWork starts the workers that must follow ConfigureClaimRuntime
+// (it swaps cfg.Releases, so these never race that swap): the fleet owner and
+// app placement backfills, bounded, and then, with the instance usage switch
+// on, the attribution start (instance usage design §4), checked now and every
+// minute until usage/instances/@from.json is held. That one also reads
+// LoadHostsMode's held state.
+func startPostClaimWork(work *workers, cfg console.Config, srv *console.Server) {
+	work.Go("fleetBackfills", func(ctx context.Context) {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		defer cancel()
+		srv.RunFleetOwnerBackfill(ctx)
+		srv.RunAppPlacementBackfill(ctx)
+	})
+	if cfg.InstanceUsage {
+		work.Go("RunUsageFrom", srv.RunUsageFrom)
+	}
+}
+
+// applyInstanceUsageSwitch sets console.Config.InstanceUsage from
+// CONSOLE_INSTANCE_USAGE (instance usage design §12): exactly "true" is on,
+// anything else, unset included, is off.
+func applyInstanceUsageSwitch(cfg *console.Config, getenv func(string) string) {
+	cfg.InstanceUsage = getenv("CONSOLE_INSTANCE_USAGE") == "true"
 }
 
 // singleTenantEnv is the operator's one-customer declaration (rootfs apps

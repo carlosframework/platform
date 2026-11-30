@@ -79,17 +79,25 @@ const (
 	// a door admits it only by being registered through Exactly(Platform)
 	// (spec 2026-11-19-platform-accounts-design.md).
 	Platform Role = "platform"
-	// Admin is the union of every role except Run, Team and Platform, plus
-	// ledgers, store and place. It is NOT "everything harmless": store grant
-	// mints a path-scoped IAM user, which is a real handover. Run and
-	// Platform are reachable only through Exactly, and Team only through
-	// Scoped, so an Admin principal cannot start a run, act for a platform
-	// account, or act inside a team's scope by being Admin.
+	// Usage reads one app's usage counts and nothing else: a credential an
+	// outside server holds to meter what an app's instances served. It is
+	// always bound to one app, and it is deliberately outside the union
+	// Admin stands for, so that no Allow(...) registration can give a usage
+	// credential a second door. Allow refuses it (it panics); its one door
+	// is registered through Exactly(Usage, Instance, Operate, Admin)
+	// (spec 2026-11-29-instance-usage-design.md §9).
+	Usage Role = "usage"
+	// Admin is the union of every role except Run, Team, Platform and
+	// Usage, plus ledgers, store and place. It is NOT "everything harmless":
+	// store grant mints a path-scoped IAM user, which is a real handover.
+	// Run, Platform and Usage are reachable only through Exactly, and Team
+	// only through Scoped, so an Admin principal cannot start a run, act for
+	// a platform account, or act inside a team's scope by being Admin.
 	Admin Role = "admin"
 )
 
 // catalogue is the whole vocabulary, in the order All returns it.
-var catalogue = []Role{Publish, Deploy, Instance, Operate, Service, Run, Team, Platform, Admin}
+var catalogue = []Role{Publish, Deploy, Instance, Operate, Service, Run, Team, Platform, Usage, Admin}
 
 // All returns the catalogue. The slice is copied so a caller cannot edit the
 // vocabulary by writing through it.
@@ -160,6 +168,13 @@ func Allow(roles ...Role) Set {
 			// not reach those.
 			panic("svcrole: Allow called with the platform role, which Admin must not reach; use Exactly(Platform)")
 		}
+		if r == Usage {
+			// Same cut again, for a different reason: a usage credential
+			// has one door, and an Allow set is the form any later
+			// registration would reach for, so it must not be able to
+			// carry Usage at all.
+			panic("svcrole: Allow called with the usage role, which has one door; use Exactly(Usage, ...)")
+		}
 		if r == Team {
 			// A team door is a scoped door: the console's cliScopedRoute
 			// is the only registration that may admit Team, because it is
@@ -176,7 +191,7 @@ func Allow(roles ...Role) Set {
 
 // Exactly builds the Set for a door that admits ONLY the roles listed. Unlike
 // Allow it does not add Admin: this is how a role outside Admin's union (Run,
-// Platform) is granted to a door, and how a door says "no administrator either".
+// Platform, Usage) is granted to a door, and how a door says "no administrator either".
 //
 // Like Allow, it panics on an unparseable role, for the same reason: a
 // dropped role would be a door silently narrowed. Called with no arguments it

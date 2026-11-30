@@ -87,6 +87,8 @@ func TestTopLevelWordsUnchanged(t *testing.T) {
 		"media",
 		// Public shares (#1464, plan Task 7).
 		"share",
+		// Instance usage (carlos usage, instance-usage branch).
+		"usage",
 	}
 	var got []string
 	for _, c := range commandRoot().Children {
