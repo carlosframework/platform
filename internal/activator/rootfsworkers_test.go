@@ -416,6 +416,10 @@ func newWorkerRig(t *testing.T, rt registry.Route, workers ...string) *workerRig
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		a.Shutdown(ctx)
+		// Shutdown does not join a wake's goroutine or a failed wake's
+		// reaper, which still write the generations file; this cleanup
+		// runs before the TempDirs go (#897).
+		waitBackground(t, a)
 	})
 	return &workerRig{a: a, b: wb, clk: clk, lease: lc, sink: sink, rt: rt, host: rt.Host}
 }

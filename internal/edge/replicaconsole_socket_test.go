@@ -49,6 +49,12 @@ func newFleetSocketFixture(t *testing.T) *fleetSocketFixture {
 		if r.Header.Get("Authorization") != "Bearer fleet-token" || r.URL.Path != "/api/fleet/replicas/a/app/h/coordinator" {
 			t.Errorf("socket console got %s %v", r.URL, r.Header)
 		}
+		// Read the call before answering. The edge's request says
+		// Connection: close and its body follows the headers in a second
+		// write; a server that answers unread closes at once, and if that
+		// close beats the body's write and the edge reads the write's
+		// EPIPE before the answer, the call is a 502 (seen in CI).
+		_, _ = io.Copy(io.Discard, r.Body)
 		if f.early.Load() {
 			w.WriteHeader(http.StatusEarlyHints)
 		}

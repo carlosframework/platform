@@ -225,6 +225,16 @@ func TestLogListenerCapIsSharedByTheInvocationsConnections(t *testing.T) {
 		}
 		c.Close()
 		capDropped(t, l, 0)
+		if i == 0 {
+			// The first connection dropped nothing, so the wait above
+			// passes before its tee ends; a tee's end flushes the shared
+			// count, and a late one would report part of the next burst.
+			// Its journal-cap notice is queued after that flush.
+			waitFor(t, "the first connection's end", func() bool {
+				s, _, _ := got.snapshot()
+				return strings.Contains(s, "(journal line cap)\n")
+			})
+		}
 	}
 	droppedSum := func(notices []string) int {
 		total := 0

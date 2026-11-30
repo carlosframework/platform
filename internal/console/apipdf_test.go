@@ -303,12 +303,36 @@ func TestPDFDoorUnconfigured(t *testing.T) {
 }
 
 func TestPDFDoorEngineDown(t *testing.T) {
-	engine := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	engine.Close()
 	fx := newPDFDoorFixture(t, nil)
-	fx.srv.cfg.PDFEngine = engine.URL
+	fx.srv.cfg.PDFEngine = pdfEngineDownURL(t)
 	pdfWantError(t, fx.request(t, pdfHTMLRoute, nil, nil), 502, "pdf.engine_down")
 	fx.row(t, pdfOutcome("failed"), 502)
+}
+
+// pdfEngineDownURL is an engine address that drops every connection for
+// the life of the test. It holds its port: a closed server's port is free
+// for any other test process on the machine to bind (an edge test's server
+// once answered there with 404 "unknown host").
+func pdfEngineDownURL(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if tc, ok := c.(*net.TCPConn); ok {
+				tc.SetLinger(0) // reset, not a graceful close
+			}
+			c.Close()
+		}
+	}()
+	return "http://" + ln.Addr().String()
 }
 
 func TestPDFDoorEngineTimeout(t *testing.T) {

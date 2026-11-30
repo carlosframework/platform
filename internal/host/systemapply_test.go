@@ -926,7 +926,9 @@ func TestApplyRollbackRestartsTheRelay(t *testing.T) {
 }
 
 func TestApplyRollbackFailedLeavesPrevAndAppliedAlone(t *testing.T) {
-	t.Parallel()
+	// Not parallel: see TestRecoveryAnswersTheInterruptedPromoteNotTheRePromote.
+	// Here the second run's lock miss would pass silently (it returns nil
+	// without touching .prev).
 	f, req := applyHappy(t)
 	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "applied.json"), systemApplied{Version: "v1", Channel: "stable", At: f.now}, 0o644)
 	f.edgeUp = false // never comes up, on either binary
@@ -1124,7 +1126,11 @@ func TestRecoveryAnswersTheJournalsVersionNotALaterRequest(t *testing.T) {
 }
 
 func TestRecoveryAnswersTheInterruptedPromoteNotTheRePromote(t *testing.T) {
-	t.Parallel()
+	// Not parallel: it takes the apply lock twice on one lock file. A fork
+	// in a parallel test copies the first run's locked fd into its child,
+	// which keeps the flock until it execs; the second run then finds the
+	// lock taken and leaves ("another apply is running"). Top-level tests
+	// that are not parallel never overlap the parallel ones.
 	// v2 was interrupted; the operator re-promoted the same v2. The
 	// recovery's result must name the promote it recovered, or the retry
 	// arrives at a box that has already recorded it as rolled back.
