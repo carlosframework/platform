@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -41,26 +42,50 @@ const (
 	textUnknownAccount = "no account %s on this console, so nothing was changed for it"
 )
 
-// The repair listing (hunt H3-M8 and H3-M1, fix round 1). Not yet through
-// copy review.
+// The resign plan's warning over a head signed under a key grant that names
+// no account (hunt H3-M2, fix round 2). Not yet through copy review.
+const textResignUnboundGrant = "This head was signed with key %s, minted %s, which is not bound to an account. Before you sign, check that the key is this account's own builder or deploy credential, and that this account promoted the head and every version in its history. If you cannot tell, stop."
+
+// The repair listing (hunt H3-M8 and H3-M1, fix round 1; hunt H3-M2, fix
+// round 2). Not yet through copy review.
 const (
-	textRepairHeader   = "ACCOUNT\tAPP\tCHANNEL\tVERSION\tREPAIR"
-	textRepairUnbound  = "no account: promote this version again"
-	textRepairNoRecord = "no promotion record: carlos releases authorize"
-	textRepairNone     = "no channel needs a repair: a new or replaced box accepts every head"
-	textRepairUnknown  = "this console does not list repairs: upgrade it, or ask the bucket directly"
+	textRepairHeader        = "ACCOUNT\tAPP\tCHANNEL\tVERSION\tREPAIR\tSIGNED UNDER"
+	textRepairUnbound       = "not bound to its account: promote this version again"
+	textRepairNoRecord      = "no promotion record: carlos releases authorize"
+	textRepairRecordUnbound = "promotion record not bound to its account: carlos releases authorize"
+	textRepairRecordRefused = "promotion record refused (%s): carlos releases authorize"
+	textRepairRecordRetry   = "promotion record could not be read (%s): run carlos channels digests again"
+	textRepairRecordNoBuild = "promotion record for a build that is gone: restore the build and authorize it, or finish deleting that version"
+	textRepairSignedBy      = "key %s, minted %s"
+	textRepairCheckGrant    = "Before repairing a line signed with a key that is not bound to an account, check that the key is the account's own builder or deploy credential, and that the account promoted the head and every version in its history. If you cannot tell, stop and verify them first: promoting another version over a planted head keeps its history."
+	textRepairNone          = "nothing to repair: every head and promotion record in the bucket verifies and is signed for its own account"
+	textRepairNoneFor       = "nothing to repair in %s: every head and promotion record there verifies and is signed for its own account"
+	textRepairUnknown       = "this console does not list repairs: upgrade it, or ask the bucket directly"
 )
 
 // apiDigestRepair is a channel whose head a fresh or replaced box would
-// refuse: Unbound (signed before the account binding) or NoRecord (no digest
-// and no promotion record to bind it).
+// refuse: Unbound (not bound to its account: the pointer names none, or the
+// key grant it was signed under names none) or NoRecord (no digest and no
+// promotion record to bind it). Record is instead a promotion record a box
+// refuses, whichever head names its version (no Channel): signed under a
+// key grant that names no account, refused for another reason (Error), or
+// not read at all (Unread, with Error); NoBuild is a refused one whose
+// build is gone, which authorize cannot replace. Grant and
+// GrantMintedAt name a grant that names no account, so the operator can
+// check it was the account's own before re-signing what it signed.
 type apiDigestRepair struct {
-	Account  string `json:"account"`
-	App      string `json:"app"`
-	Channel  string `json:"channel"`
-	Version  string `json:"version"`
-	Unbound  bool   `json:"unbound"`
-	NoRecord bool   `json:"no_record"`
+	Account       string `json:"account"`
+	App           string `json:"app"`
+	Channel       string `json:"channel"`
+	Version       string `json:"version"`
+	Unbound       bool   `json:"unbound"`
+	NoRecord      bool   `json:"no_record"`
+	Record        bool   `json:"record,omitempty"`
+	Error         string `json:"error,omitempty"`
+	Unread        bool   `json:"unread,omitempty"`
+	NoBuild       bool   `json:"no_build,omitempty"`
+	Grant         string `json:"grant,omitempty"`
+	GrantMintedAt string `json:"grant_minted_at,omitempty"`
 }
 
 // apiPointerDigests is the pointer-digest report: the console's, or one
@@ -73,34 +98,122 @@ type apiPointerDigests struct {
 	Repairs *[]apiDigestRepair `json:"repairs"`
 }
 
-// repairCell is the repair a channel needs. A head can need both: the
+// repairCell is the repair a line needs. A head can need both: the
 // account first, since an unbound pointer is refused before its bytes are.
+// A record is repaired by authorizing its version: promoting a head's
+// version again writes no record.
 func repairCell(r apiDigestRepair) string {
-	if r.Unbound {
+	switch {
+	case r.Record && r.Unread:
+		return fmt.Sprintf(textRepairRecordRetry, r.Error)
+	case r.Record && r.NoBuild:
+		return textRepairRecordNoBuild
+	case r.Record && r.Error != "":
+		return fmt.Sprintf(textRepairRecordRefused, r.Error)
+	case r.Record:
+		return textRepairRecordUnbound
+	case r.Unbound:
 		return textRepairUnbound
 	}
 	return textRepairNoRecord
 }
 
-// printRepairs lists the channels whose heads a fresh or replaced box would
-// refuse, whatever the marker says. The account binding's rollout gate is
-// this list being empty on every deployment.
-func printRepairs(rep apiPointerDigests, failed bool) {
+// signedUnderCell names the key grant that names no account a line was
+// signed under, or nothing.
+func signedUnderCell(r apiDigestRepair) string {
+	if r.Grant == "" {
+		return ""
+	}
+	return fmt.Sprintf(textRepairSignedBy, r.Grant, signedUnderDate(r.GrantMintedAt))
+}
+
+// signedUnderDate is a grant's mint time from the wire as a date, or the
+// text as sent when it is not a time.
+func signedUnderDate(minted string) string {
+	if t, err := time.Parse(time.RFC3339, minted); err == nil {
+		return t.UTC().Format(time.DateOnly)
+	}
+	return minted
+}
+
+// repairRows is one app's lines in the repair listing: each head a box
+// refuses, then each promotion record. A record that was not read is a
+// line and leaves the account unknown (unknown is its error), so the gate
+// never reads clean over it.
+func repairRows(acct, app string, states []release.ChannelDigestState, recs []release.RecordState) (rows []apiDigestRepair, unknown string) {
+	for _, st := range states {
+		if st.Err == "" && st.NeedsRepair() {
+			r := apiDigestRepair{Account: acct, App: app, Channel: st.Channel, Version: st.Version, Unbound: st.Unbound, NoRecord: st.NoRecord, Grant: st.Grant}
+			if st.Grant != "" {
+				r.GrantMintedAt = st.GrantMintedAt.UTC().Format(time.RFC3339)
+			}
+			rows = append(rows, r)
+		}
+	}
+	for _, rec := range recs {
+		r := apiDigestRepair{Account: acct, App: app, Version: rec.Version, Record: true, Error: rec.Err,
+			Unread: rec.Unread, NoBuild: rec.NoBuild, Grant: rec.Grant}
+		if rec.Grant != "" {
+			r.GrantMintedAt = rec.GrantMintedAt.UTC().Format(time.RFC3339)
+		}
+		if rec.Unread && unknown == "" {
+			unknown = rec.Err
+		}
+		rows = append(rows, r)
+	}
+	return rows, unknown
+}
+
+// printRepairs lists the heads and promotion records a fresh or replaced
+// box would refuse, whatever the marker says. The account binding's rollout
+// gate is this list being empty on every deployment. scope names the
+// accounts the report covers when it is not the whole bucket, and the clean
+// line says only that much.
+func printRepairs(rep apiPointerDigests, failed bool, scope string) {
 	switch {
 	case rep.Repairs == nil:
 		fmt.Fprintln(stdout, textRepairUnknown)
 	case len(*rep.Repairs) == 0:
-		if !failed {
+		switch {
+		case failed:
+		case scope != "":
+			fmt.Fprintf(stdout, textRepairNoneFor+"\n", scope)
+		default:
 			fmt.Fprintln(stdout, textRepairNone)
 		}
 	default:
 		w := newTable(stdout)
 		fmt.Fprintln(w, textRepairHeader)
 		for _, r := range *rep.Repairs {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", r.Account, r.App, r.Channel, r.Version, repairCell(r))
+			ch := r.Channel
+			if r.Record {
+				ch = "-"
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", r.Account, r.App, ch, r.Version, repairCell(r), signedUnderCell(r))
 		}
 		w.Flush()
+		// The name and date identify a key; they do not prove whose it
+		// was, and a repair re-signs the head's whole history (Astra
+		// round 2, P2-2).
+		if slices.ContainsFunc(*rep.Repairs, func(r apiDigestRepair) bool { return r.Grant != "" }) {
+			fmt.Fprintln(stdout, textRepairCheckGrant)
+		}
 	}
+}
+
+// apiResignPlan is the console's answer to a resign plan request
+// (apiSession.resignPlan). Grant and GrantMintedAt name the key grant the
+// head was signed under when that grant names no account (hunt H3-M2, fix
+// round 2); an older console sends neither.
+type apiResignPlan struct {
+	Channel        string   `json:"channel"`
+	Version        string   `json:"version"`
+	Digest         string   `json:"digest"`
+	History        []string `json:"history"`
+	HistoryDigests []string `json:"history_digests"`
+	Computed       []bool   `json:"computed"`
+	Grant          string   `json:"grant,omitempty"`
+	GrantMintedAt  string   `json:"grant_minted_at,omitempty"`
 }
 
 // resignInput is where resign reads its confirmation; tests swap it.
@@ -136,7 +249,10 @@ func runChannelsResign(args []string) {
 		log.Fatal(usage)
 	}
 	channel := pos[0]
-	confirm := func(version, digest string, history, hd []string, computed []bool) bool {
+	confirm := func(version, digest string, history, hd []string, computed []bool, grant, minted string) bool {
+		if grant != "" {
+			fmt.Fprintf(stdout, textResignUnboundGrant+"\n", grant, minted)
+		}
 		fmt.Fprintf(stdout, textResignIntro+"\n", *app, channel)
 		row := func(v, d string, c bool) {
 			src := textResignKept
@@ -177,7 +293,8 @@ func runChannelsResign(args []string) {
 		if err != nil {
 			log.Fatal(err)
 		}
-		if !confirm(plan.Version, plan.Digest, plan.History, plan.HistoryDigests, plan.Computed) {
+		if !confirm(plan.Version, plan.Digest, plan.History, plan.HistoryDigests, plan.Computed,
+			plan.Grant, signedUnderDate(plan.GrantMintedAt)) {
 			return
 		}
 		if err := sess.resignSign(ctx, acct, *app, channel, plan.Digest, plan.HistoryDigests); err != nil {
@@ -195,7 +312,11 @@ func runChannelsResign(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if !confirm(plan.Version, plan.Digest, plan.History, plan.HistoryDigests, plan.Computed) {
+	minted := ""
+	if plan.Grant != "" {
+		minted = plan.GrantMintedAt.UTC().Format(time.DateOnly)
+	}
+	if !confirm(plan.Version, plan.Digest, plan.History, plan.HistoryDigests, plan.Computed, plan.Grant, minted) {
 		return
 	}
 	if err := sg.Resign(ctx, s, plan, promoteActor()); err != nil {
@@ -207,13 +328,14 @@ func runChannelsResign(args []string) {
 // runChannelsDigests is `carlos channels digests [on|off] [--account-id <sqid>]...`.
 // Bare, it reports; on and off write or remove the emission marker. Through a
 // console these are platform-operator doors; direct-store they need the root
-// key in CARLOS_RELEASE_KEY and name each account. An account it could not
+// key in CARLOS_RELEASE_KEY and name each account. A bare direct-store report
+// with no account reads every account in the bucket. An account it could not
 // read still prints, and ends the command with exit 1 so a scripted rollout
 // gate fails closed.
 func runChannelsDigests(args []string) error {
 	fs := flag.NewFlagSet("channels digests", flag.ExitOnError)
 	var ids multiFlag
-	fs.Var(&ids, "account-id", "an account sqid; repeat for several (direct-store: required)")
+	fs.Var(&ids, "account-id", "an account sqid; repeat for several (direct-store: required for on and off; without it, checks every account in the bucket)")
 	consoleFlag := consoleOption(fs, "console origin (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	usage := "usage: carlos channels digests [on|off] [--account-id <sqid>]..."
@@ -234,14 +356,25 @@ func runChannelsDigests(args []string) error {
 		log.Fatal(err)
 	}
 	var rep apiPointerDigests
-	if sess != nil {
+	scope := "" // the whole bucket: the console's report, or a bare direct-store one
+	switch {
+	case sess != nil:
 		printUsing(stdout, sess)
 		rep, err = sess.pointerDigests(ctx, verb, ids)
-	} else {
-		if len(ids) == 0 {
-			log.Fatal(usage)
-		}
+	case len(ids) > 0:
+		scope = strings.Join(ids, ", ")
 		rep, err = localPointerDigests(ctx, openStore(), verb, ids)
+	case verb != "":
+		log.Fatal(usage) // a marker is written or removed only for accounts named
+	default:
+		// Bare, every account directory in the bucket, as the console's
+		// door walks them (Fable round 2, P2-a): the rollout gate's clean
+		// line then covers the bucket, not only the accounts typed.
+		s := openStore()
+		var all []string
+		if all, err = release.BucketAccounts(ctx, s); err == nil {
+			rep, err = localPointerDigests(ctx, s, verb, all)
+		}
 	}
 	if err != nil {
 		log.Fatal(err)
@@ -275,7 +408,7 @@ func runChannelsDigests(args []string) error {
 			fmt.Fprintf(stdout, textStatusOff+"\n", a.Account)
 		}
 	}
-	printRepairs(rep, failed)
+	printRepairs(rep, failed, scope)
 	switch {
 	case len(rep.Channels) > 0:
 		w := newTable(stdout)
@@ -364,9 +497,16 @@ func localPointerDigests(ctx context.Context, s release.Store, verb string, ids 
 				if st.Err == "" && st.RecordErr != "" && row.Error == "" {
 					row.Error = st.RecordErr // unknown whether it needs a repair
 				}
-				if st.Err == "" && st.NeedsRepair() {
-					*rep.Repairs = append(*rep.Repairs, apiDigestRepair{Account: acct, App: app, Channel: st.Channel, Version: st.Version, Unbound: st.Unbound, NoRecord: st.NoRecord})
-				}
+			}
+			recs, err := release.RecordReport(ctx, s, pub, acct, app)
+			if err != nil {
+				row.Error = err.Error()
+				break
+			}
+			rows, unknown := repairRows(acct, app, states, recs)
+			*rep.Repairs = append(*rep.Repairs, rows...)
+			if unknown != "" && row.Error == "" {
+				row.Error = unknown
 			}
 		}
 		rep.Accounts = append(rep.Accounts, row)

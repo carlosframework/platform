@@ -37,6 +37,11 @@ type PromotionRecord struct {
 	At             time.Time `json:"at"`
 }
 
+// ErrRecordUnread is a promotion record the store did not return: the read
+// failed, so whether the record verifies is unknown. Every refusal of a
+// record that was read is some other error.
+var ErrRecordUnread = errors.New("release: promotion record could not be read")
+
 // ErrNoPromotionRecord is a build with no record: promoted before records
 // existed, or never promoted. It wraps os.ErrNotExist.
 var ErrNoPromotionRecord = fmt.Errorf("release: no promotion record: %w", os.ErrNotExist)
@@ -84,7 +89,7 @@ func (sg Signer) WritePromotionRecord(ctx context.Context, s Store, rec Promotio
 		if sg.scope != nil {
 			return fmt.Errorf("promotion record: an authorization needs the deployment's root key")
 		}
-	} else if err := sg.allows(rec.Channel, rec.At); err != nil {
+	} else if err := sg.allows(rec.Account, rec.Channel, rec.At); err != nil {
 		return fmt.Errorf("promotion record: %w", err)
 	}
 	key := PromotionRecordKey(rec.Account, rec.App, rec.Version)
@@ -126,7 +131,7 @@ func ReadPromotionRecord(ctx context.Context, s Store, pub ed25519.PublicKey, ac
 		return nil, fmt.Errorf("%s/%s: %w", app, version, ErrNoPromotionRecord)
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %s/%s: %w", ErrRecordUnread, app, version, err)
 	}
 	var sw signedWrapper
 	if err := json.Unmarshal(raw, &sw); err != nil {
@@ -163,7 +168,8 @@ func ReadPromotionRecord(ctx context.Context, s Store, pub ed25519.PublicKey, ac
 		if rec.Channel == "" || rec.Authorized {
 			return nil, fmt.Errorf("promotion record %s/%s: an authorization signed by a scoped key", app, version)
 		}
-		if err := scope.allows(rec.Channel, rec.At); err != nil {
+		// rec.Account is the signed payload's, matched to acct above.
+		if err := scope.allows(rec.Account, rec.Channel, rec.At); err != nil {
 			return nil, fmt.Errorf("promotion record %s/%s: %w", app, version, err)
 		}
 	}

@@ -21,7 +21,14 @@ type ResignPlan struct {
 	History               []string
 	HistoryDigests        []string
 	Computed              []bool
-	etag                  string
+	// Grant and GrantMintedAt name the key grant the head was signed under
+	// when that grant names no account (ErrGrantUnbound), and are empty
+	// otherwise: the operator checks it is the account's own builder or
+	// deploy credential before the root key re-signs its head (fix round
+	// 2, Fable P2-a).
+	Grant         string
+	GrantMintedAt time.Time
+	etag          string
 }
 
 // PlanResign reads the channel's verified pointer and fills in a digest for
@@ -33,7 +40,7 @@ func (sg Signer) PlanResign(ctx context.Context, s Store, acct, app, channel str
 	if !ValidAccount(acct) || !ValidApp(app) || !ValidChannel(channel) {
 		return nil, fmt.Errorf("resign: invalid %s/%s/%s", acct, app, channel)
 	}
-	if err := sg.allows(channel, time.Now().UTC()); err != nil {
+	if err := sg.allows(acct, channel, time.Now().UTC()); err != nil {
 		return nil, fmt.Errorf("resign: %w", err)
 	}
 	if err := resignMarker(ctx, s, sg, acct); err != nil {
@@ -51,6 +58,9 @@ func (sg Signer) PlanResign(ctx context.Context, s Store, acct, app, channel str
 	plan := &ResignPlan{Account: acct, App: app, Channel: channel, Version: old.Version,
 		History: old.History, HistoryDigests: alignedHistoryDigests(old),
 		Computed: make([]bool, len(old.History)+1), etag: etag}
+	if g := old.unboundGrant; g != nil {
+		plan.Grant, plan.GrantMintedAt = g.Name, g.MintedAt
+	}
 	plan.Digest = old.Digest
 	if plan.Digest == "" {
 		_, raw, err := GetManifestRaw(ctx, s, acct, app, old.Version)

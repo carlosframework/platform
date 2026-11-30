@@ -1197,7 +1197,7 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 	signer := release.RootSigner(s.cfg.Key)
 	var authorize func(*release.Pipeline) error
 	if p.Kind == PrincipalService && p.Role == svcrole.Deploy {
-		sg, serr := s.deploySigner(p)
+		sg, serr := s.deploySigner(p, acct.Sqid)
 		if serr != nil {
 			log.Printf("console: deploy signer for %s/%s: %v", acct.Sqid, app, serr)
 			jsonError(w, http.StatusServiceUnavailable, "could not prepare a signing key for this deploy credential. Nothing was promoted.")
@@ -1482,7 +1482,7 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 	signer := release.RootSigner(s.cfg.Key)
 	var authorize func(*release.Pipeline) error
 	if p.Kind == PrincipalService && p.Role == svcrole.Deploy {
-		sg, serr := s.deploySigner(p)
+		sg, serr := s.deploySigner(p, acct.Sqid)
 		if serr != nil {
 			log.Printf("console: deploy signer for %s/%s: %v", acct.Sqid, app, serr)
 			jsonError(w, http.StatusServiceUnavailable, "could not prepare a signing key for this deploy credential. Nothing was rolled back.")

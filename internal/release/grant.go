@@ -22,6 +22,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -58,6 +59,13 @@ func IsScopedSeed(seed string) bool {
 type Grant struct {
 	Schema int    `json:"schema"` // 1
 	Pub    string `json:"pub"`    // base64 Ed25519 public key of the scoped key
+	// Account is the one account whose channels and promotion records the
+	// key may sign (hunt H3-M2). A grant minted before the field existed
+	// names none, and verification refuses it on every read that acts on
+	// what it signed (ErrGrantUnbound): without it a key minted for one
+	// account's builder signed for every account. Old verifiers ignore the
+	// field, so a bound grant is honoured there exactly as before.
+	Account string `json:"account,omitempty"`
 	// Rungs uses the frozen ladder vocabulary (RungCanary, RungEdge,
 	// RungBeta). "canary" covers every canary/<branch> channel. RungStable
 	// may never appear.
@@ -85,9 +93,15 @@ var grantNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 // secret store, as CARLOS_RELEASE_KEY) and the base64 grant blob (not secret,
 // as CARLOS_RELEASE_GRANT). The deployment's CARLOS_RELEASE_PUBKEY does not
 // change: the fleet still trusts exactly one key, and this one chains to it.
-func MintKeyGrant(root ed25519.PrivateKey, name string, rungs []string, ttl time.Duration) (seed, grantB64 string, err error) {
+//
+// acct is the account the key signs for, and the only one: a grant is
+// minted for one account's builder.
+func MintKeyGrant(root ed25519.PrivateKey, acct, name string, rungs []string, ttl time.Duration) (seed, grantB64 string, err error) {
 	if len(root) != ed25519.PrivateKeySize {
 		return "", "", fmt.Errorf("mint key grant: need the root signing key")
+	}
+	if !ValidAccount(acct) {
+		return "", "", fmt.Errorf("mint key grant: invalid account %q", acct)
 	}
 	if !grantNameRe.MatchString(name) {
 		return "", "", fmt.Errorf("mint key grant: invalid name %q (letters, digits, . _ - ; up to 64)", name)
@@ -122,6 +136,7 @@ func MintKeyGrant(root ed25519.PrivateKey, name string, rungs []string, ttl time
 	g := Grant{
 		Schema:    1,
 		Pub:       base64.StdEncoding.EncodeToString(pub),
+		Account:   acct,
 		Rungs:     append([]string(nil), rungs...),
 		Name:      name,
 		MintedAt:  now,
@@ -212,6 +227,11 @@ func validateGrant(g *Grant) error {
 	if _, err := ParsePublicKey(g.Pub, "key grant pub"); err != nil {
 		return err
 	}
+	// Absent is a grant from before the binding, refused where it is used
+	// (allowsAccount); present must be a real account.
+	if g.Account != "" && !ValidAccount(g.Account) {
+		return fmt.Errorf("key grant %q names invalid account %q", g.Name, g.Account)
+	}
 	if len(g.Rungs) == 0 {
 		return fmt.Errorf("key grant %q names no rungs", g.Name)
 	}
@@ -238,7 +258,53 @@ func validateGrant(g *Grant) error {
 	return nil
 }
 
-// allows reports whether this grant covers a channel at a given moment.
+// ErrGrantUnbound is a key grant that names no account: minted before the
+// binding (hunt H3-M2), so it cannot say whose channels its key may sign.
+// Every read that acts on what such a key signed refuses it; the write
+// verbs' read of the pointer they replace accepts it, so promoting, rolling
+// back or resigning the channel with the root key or a bound grant repairs
+// it.
+var ErrGrantUnbound = errors.New("release: key grant names no account")
+
+// GrantUnboundError is ErrGrantUnbound with the grant it was raised for: its
+// name and mint date, which the repair listing and the resign plan show
+// (fix round 2, Fable P2-a). Nothing tells a grant that names no account
+// apart by account, so the operator checks that the name is the account's
+// own builder or deploy credential before re-signing what it signed.
+type GrantUnboundError struct {
+	Name     string
+	MintedAt time.Time
+}
+
+func (e *GrantUnboundError) Error() string {
+	return fmt.Sprintf("%v: key grant %q was minted before grants named an account; mint a new key for the account it builds for",
+		ErrGrantUnbound, e.Name)
+}
+
+func (e *GrantUnboundError) Unwrap() error { return ErrGrantUnbound }
+
+// allows reports whether this grant covers a channel of an account at a
+// given moment: allowsAccount, then allowsRung.
+func (g *Grant) allows(acct, channel string, at time.Time) error {
+	if err := g.allowsAccount(acct); err != nil {
+		return err
+	}
+	return g.allowsRung(channel, at)
+}
+
+// allowsAccount reports whether this grant may sign for acct. acct is always
+// the account the SIGNED payload names, never a caller's argument.
+func (g *Grant) allowsAccount(acct string) error {
+	if g.Account == "" {
+		return &GrantUnboundError{Name: g.Name, MintedAt: g.MintedAt}
+	}
+	if g.Account != acct {
+		return fmt.Errorf("key grant %q is for account %s and cannot sign for account %s", g.Name, g.Account, acct)
+	}
+	return nil
+}
+
+// allowsRung reports whether this grant covers a channel at a given moment.
 //
 // `at` is passed in rather than read from the clock, and that is the whole
 // design of expiry (spec §5): at verification it is the pointer's OWN
@@ -251,7 +317,9 @@ func validateGrant(g *Grant) error {
 // controls promoted_at, so it can backdate a pointer to evade its own expiry.
 // Expiry is hygiene, not revocation. Revoking a key that is being actively
 // misused means rotating the ROOT key, which kills every grant at once.
-func (g *Grant) allows(channel string, at time.Time) error {
+// (Hunt H3-M2's second half; the options for a box-enforced expiry or
+// revocation are in docs/superpowers/notes/2026-11-29-scoped-key-expiry.md.)
+func (g *Grant) allowsRung(channel string, at time.Time) error {
 	rung, ok := Rung(channel)
 	if !ok {
 		return fmt.Errorf("key grant %q covers rungs (%s); %q is not a rung at all — point it with the root key",

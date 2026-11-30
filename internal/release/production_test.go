@@ -93,7 +93,7 @@ func TestProductionFlagRefusesScopedAndForeignKeys(t *testing.T) {
 
 	// A wrapper WITH a grant is refused outright — even a grant the root
 	// really signed. Mint a real scoped key and have it sign the flag.
-	seed, grantB64, err := MintKeyGrant(priv, "builder", []string{RungEdge}, maxGrantTTL)
+	seed, grantB64, err := MintKeyGrant(priv, "bab", "builder", []string{RungEdge}, maxGrantTTL)
 	if err != nil {
 		t.Fatal(err)
 	}

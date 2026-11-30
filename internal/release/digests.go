@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -145,9 +146,14 @@ type ChannelDigestState struct {
 	Err            string    `json:"error,omitempty"`
 	// Unbound is a pointer signed before the account binding: it names no
 	// account, and every box that acts on a pointer refuses it
-	// (ErrPointerUnbound, hunt H3-M8). The line is still filled in from the
-	// pointer, so the channel can be repaired by name.
+	// (ErrPointerUnbound, hunt H3-M8), or it was signed under a key grant
+	// that names no account (ErrGrantUnbound, hunt H3-M2). The line is still
+	// filled in from the pointer, so the channel can be repaired by name.
 	Unbound bool `json:"unbound,omitempty"`
+	// Grant and GrantMintedAt name the key grant an Unbound head was signed
+	// under when that grant names no account, and are empty otherwise.
+	Grant         string    `json:"grant,omitempty"`
+	GrantMintedAt time.Time `json:"grant_minted_at,omitzero"`
 	// NoRecord is a head that signs no digest and has no promotion record
 	// with one: a fresh or replaced box refuses to stage it, since nothing
 	// binds its bytes (stagePointerHead, hunt H3-M1). RecordErr is a record
@@ -220,7 +226,8 @@ func bucketDirNames(ctx context.Context, s Store, prefix string, valid func(stri
 // without the marker, the heads a fresh or replaced box would refuse
 // (NeedsRepair): an account-less pointer, and a digestless head with no
 // promotion record. The rollout of the account binding (hunt H3-M8) waits
-// on none being left.
+// on none being left. A record a box refuses, behind any head or none, is
+// RecordReport's line, not this one's (hunt H3-M2, fix round 2).
 func DigestReport(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app string) ([]ChannelDigestState, *DigestMarker, error) {
 	marker, err := ReadDigestMarker(ctx, s, pub, acct)
 	if err != nil {
@@ -249,7 +256,12 @@ func DigestReport(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app
 			continue
 		}
 		st := DigestStateOf(p, marker)
-		st.Unbound = p.Account == ""
+		// A head signed under a grant that names no account (hunt H3-M2)
+		// is refused like one that names none, and repaired the same way.
+		st.Unbound = p.Account == "" || p.unboundGrant != nil
+		if g := p.unboundGrant; g != nil {
+			st.Grant, st.GrantMintedAt = g.Name, g.MintedAt
+		}
 		if !st.HeadDigest {
 			// The record recordBinding would bind the head to: none, or
 			// one without a digest, is a repair; one that cannot be read
@@ -259,11 +271,97 @@ func DigestReport(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app
 			case recErr == nil && rec.ManifestDigest != "":
 			case recErr == nil || errors.Is(recErr, ErrNoPromotionRecord):
 				st.NoRecord = true
-			default:
+			case errors.Is(recErr, ErrRecordUnread):
 				st.RecordErr = fmt.Sprintf("%s: promotion record for %s: %v", ChannelKey(acct, app, name), p.Version, recErr)
+			default:
+				// Read and refused: signed under a grant that names no
+				// account (hunt H3-M2) or for any other reason. It binds
+				// nothing on a box, and RecordReport lists it, as it lists
+				// every such record whatever the heads say, so it is one
+				// line, with its own remedy.
 			}
 		}
 		out = append(out, st)
 	}
 	return out, marker, nil
+}
+
+// RecordState is a promotion record a box refuses, and why, since each
+// reason has its own remedy:
+//
+//   - signed under a key grant that names no account: Grant and
+//     GrantMintedAt name it;
+//   - read and refused for any other reason (another account's grant, a bad
+//     signature, outside its grant's window, an invalid payload): Err;
+//   - not read at all, a store error (ErrRecordUnread): Err and Unread. Its
+//     state is unknown, so the report is incomplete until it is run again.
+//
+// NoBuild marks a refused or unbound record whose build's manifest is gone:
+// `carlos releases authorize` cannot replace it, since there is nothing to
+// authorize.
+type RecordState struct {
+	Version       string    `json:"version"`
+	Grant         string    `json:"grant,omitempty"`
+	GrantMintedAt time.Time `json:"grant_minted_at,omitzero"`
+	Err           string    `json:"error,omitempty"`
+	Unread        bool      `json:"unread,omitempty"`
+	NoBuild       bool      `json:"no_build,omitempty"`
+}
+
+// RecordReport is every promotion record of one app that a box refuses or
+// that could not be read, whichever versions the channel heads name (hunt
+// H3-M2, fix round 2, Astra P1): one signed under a key grant that names no
+// account, one refused for any other reason, and one a store error kept
+// from being read. Proof binding, rootfs launch, the held stage, console
+// copies and fleet create read a record for any version, head or not, so a
+// head that verifies says nothing about the records behind it. Promoting a
+// head's version again writes no record, so a refused line is repaired by
+// `carlos releases authorize`, unless its build is gone (NoBuild); an Unread
+// line needs the report run again. It reads every record once, and the
+// manifest of each refused one, at an operator's request: a one-time sweep,
+// never a box's poll. A listing that fails is an error, never a shorter
+// inventory. A record that vanished between the listing and its read is
+// skipped, as nothing refuses an absent record that the heads' own lines
+// (NoRecord) do not report.
+func RecordReport(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app string) ([]RecordState, error) {
+	prefix := PromotedPrefix(acct, app)
+	keys, err := s.List(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	slices.Sort(keys)
+	var out []RecordState
+	for _, k := range keys {
+		version := strings.TrimPrefix(k, prefix)
+		// No reader builds a record key from a name that is not a version
+		// (PromotionRecordKey's callers validate it first).
+		if !ValidVersion(version) || version == "dev" {
+			continue
+		}
+		_, err := ReadPromotionRecord(ctx, s, pub, acct, app, version)
+		var ug *GrantUnboundError
+		var st RecordState
+		switch {
+		case err == nil, errors.Is(err, ErrNoPromotionRecord):
+			continue
+		case errors.Is(err, ErrRecordUnread):
+			out = append(out, RecordState{Version: version, Err: fmt.Sprintf("%s: %v", k, err), Unread: true})
+			continue
+		case errors.As(err, &ug):
+			st = RecordState{Version: version, Grant: ug.Name, GrantMintedAt: ug.MintedAt}
+		default:
+			st = RecordState{Version: version, Err: fmt.Sprintf("%s: %v", k, err)}
+		}
+		// Authorizing replaces the record from the build's manifest, so a
+		// record whose build is gone needs another remedy; a manifest that
+		// could not be read leaves that unknown.
+		switch _, _, merr := s.Get(ctx, ManifestKey(acct, app, version)); {
+		case errors.Is(merr, os.ErrNotExist):
+			st.NoBuild = true
+		case merr != nil:
+			st.Unread, st.Err = true, fmt.Sprintf("%s: %v", ManifestKey(acct, app, version), merr)
+		}
+		out = append(out, st)
+	}
+	return out, nil
 }

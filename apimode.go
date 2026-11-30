@@ -1588,15 +1588,6 @@ func (s *apiSession) channels(ctx context.Context, a apiAcct, app string) (apiCh
 	return out, nil
 }
 
-type apiResignPlan struct {
-	Channel        string   `json:"channel"`
-	Version        string   `json:"version"`
-	Digest         string   `json:"digest"`
-	History        []string `json:"history"`
-	HistoryDigests []string `json:"history_digests"`
-	Computed       []bool   `json:"computed"`
-}
-
 // resignPlan asks the console what `channels resign` would sign. Nothing is
 // written.
 func (s *apiSession) resignPlan(ctx context.Context, a apiAcct, app, channel string) (apiResignPlan, error) {

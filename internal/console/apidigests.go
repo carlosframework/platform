@@ -85,10 +85,16 @@ func (s *Server) handleAPIChannelResign(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if req.Digest == "" {
-		writeJSON(w, http.StatusOK, map[string]any{
+		body := map[string]any{
 			"channel": plan.Channel, "version": plan.Version, "digest": plan.Digest,
 			"history": plan.History, "history_digests": plan.HistoryDigests, "computed": plan.Computed,
-		})
+		}
+		// A head signed under a grant that names no account: the CLI
+		// names it before asking (hunt H3-M2, fix round 2).
+		if plan.Grant != "" {
+			body["grant"], body["grant_minted_at"] = plan.Grant, grantMinted(plan.Grant, plan.GrantMintedAt)
+		}
+		writeJSON(w, http.StatusOK, body)
 		return
 	}
 	if req.Digest != plan.Digest || !slices.Equal(req.HistoryDigests, plan.HistoryDigests) {
@@ -281,15 +287,34 @@ type digestChRow struct {
 }
 
 // digestRepRow is a channel whose head a fresh or replaced box would refuse
-// (release.ChannelDigestState.NeedsRepair), listed whatever the
-// account's marker says: the account binding's rollout waits on none.
+// (release.ChannelDigestState.NeedsRepair), or with Record a promotion
+// record one refuses (release.RecordReport: no channel; Error when refused
+// for a reason other than an account-less grant, Unread when it was not
+// read at all, NoBuild when its build is gone), listed whatever the
+// account's marker says: the account
+// binding's rollout waits on none. Grant and GrantMintedAt name a key grant
+// that names no account the line was signed under.
 type digestRepRow struct {
-	Account  string `json:"account"`
-	App      string `json:"app"`
-	Channel  string `json:"channel"`
-	Version  string `json:"version"`
-	Unbound  bool   `json:"unbound,omitempty"`
-	NoRecord bool   `json:"no_record,omitempty"`
+	Account       string `json:"account"`
+	App           string `json:"app"`
+	Channel       string `json:"channel"`
+	Version       string `json:"version"`
+	Unbound       bool   `json:"unbound,omitempty"`
+	NoRecord      bool   `json:"no_record,omitempty"`
+	Record        bool   `json:"record,omitempty"`
+	Error         string `json:"error,omitempty"`
+	Unread        bool   `json:"unread,omitempty"`
+	NoBuild       bool   `json:"no_build,omitempty"`
+	Grant         string `json:"grant,omitempty"`
+	GrantMintedAt string `json:"grant_minted_at,omitempty"`
+}
+
+// grantMinted is a grant's mint time on the wire, or "" for no grant.
+func grantMinted(grant string, at time.Time) string {
+	if grant == "" {
+		return ""
+	}
+	return at.UTC().Format(time.RFC3339)
 }
 
 // digestAccountWalk is one account's part of the pointer digests report.
@@ -339,8 +364,24 @@ func (s *Server) walkDigestAccount(ctx context.Context, sqid string, bucketOnly 
 				row.Error = st.RecordErr // unknown whether it needs a repair
 			}
 			if st.Err == "" && st.NeedsRepair() {
-				wk.repairs = append(wk.repairs, digestRepRow{Account: sqid, App: app, Channel: st.Channel, Version: st.Version, Unbound: st.Unbound, NoRecord: st.NoRecord})
+				wk.repairs = append(wk.repairs, digestRepRow{Account: sqid, App: app, Channel: st.Channel, Version: st.Version, Unbound: st.Unbound, NoRecord: st.NoRecord,
+					Grant: st.Grant, GrantMintedAt: grantMinted(st.Grant, st.GrantMintedAt)})
 			}
+		}
+		// Every record a box refuses, whichever head names its version: one
+		// that was not read at all is a line and leaves the account
+		// unknown, so the gate never reads clean over it.
+		recs, err := release.RecordReport(ctx, s.cfg.Releases, s.cfg.ReleasePub, sqid, app)
+		if err != nil {
+			row.Error = err.Error()
+			break
+		}
+		for _, rec := range recs {
+			if rec.Unread && row.Error == "" {
+				row.Error = rec.Err
+			}
+			wk.repairs = append(wk.repairs, digestRepRow{Account: sqid, App: app, Version: rec.Version, Record: true, Error: rec.Err,
+				Unread: rec.Unread, NoBuild: rec.NoBuild, Grant: rec.Grant, GrantMintedAt: grantMinted(rec.Grant, rec.GrantMintedAt)})
 		}
 	}
 	return wk

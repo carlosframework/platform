@@ -660,3 +660,137 @@ func TestSystemDigestsDoorWalksAccountsInParallelInOrder(t *testing.T) {
 		t.Fatalf("at most %d account walks ran at once, want 2 to 4", slow.most)
 	}
 }
+
+// The rollout listing through the console lists every promotion record a
+// box refuses (hunt H3-M2, fix round 2): one signed under a key grant that
+// names no account, whichever head names its version, with the grant's name
+// and mint date; junk whose build is gone (no_build); and one a store error
+// kept from being read (unread), which alone leaves the account's row
+// unknown.
+func TestSystemDigestsDoorListsEveryRecordABoxRefuses(t *testing.T) {
+	fx := newDigestsFixture(t)
+	ctx := context.Background()
+	pub, key, _ := ed25519.GenerateKey(nil)
+	minted := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	g, _ := json.Marshal(release.Grant{Schema: 1, Pub: base64.StdEncoding.EncodeToString(pub), Rungs: []string{release.RungEdge},
+		Name: "old-ci", MintedAt: minted, ExpiresAt: minted.Add(48 * time.Hour)})
+	g64 := base64.StdEncoding.EncodeToString(g)
+	raw, _, err := fx.store.Get(ctx, release.ManifestKey(release.OpsAccount, "km", "v1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := json.Marshal(release.PromotionRecord{Schema: 1, Account: release.OpsAccount, App: "km", Version: "v1",
+		ManifestDigest: release.ManifestDigest(raw), Channel: "edge", At: time.Now().UTC().Truncate(time.Second)})
+	r64 := base64.StdEncoding.EncodeToString(rec)
+	wire, _ := json.Marshal(map[string]any{"payload": r64, "sig": base64.StdEncoding.EncodeToString(ed25519.Sign(key, []byte(r64))),
+		"grant": map[string]string{"payload": g64, "sig": base64.StdEncoding.EncodeToString(ed25519.Sign(fx.priv, []byte(g64)))}})
+	k := release.PromotionRecordKey(release.OpsAccount, "km", "v1")
+	_, etag, _ := fx.store.Get(ctx, k)
+	if _, err := fx.store.Put(ctx, k, wire, etag); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.store.Put(ctx, release.PromotionRecordKey(release.OpsAccount, "km", "v7"), []byte("junk"), ""); err != nil {
+		t.Fatal(err)
+	}
+	unread := release.PromotionRecordKey(release.OpsAccount, "km", "v6")
+	if _, err := fx.store.Put(ctx, unread, []byte("whatever"), ""); err != nil {
+		t.Fatal(err)
+	}
+	fx.srv.cfg.Releases = recordGetFails{Store: fx.srv.cfg.Releases, key: unread}
+	st, out := getRaw(t, fx.ts.URL+"/api/cli/system/pointer-digests", fx.operator)
+	if st != http.StatusOK {
+		t.Fatalf("report: %d %s", st, out)
+	}
+	var rep struct {
+		Accounts []struct{ Account, Error string } `json:"accounts"`
+		Repairs  []struct {
+			Account, App, Channel, Version, Error, Grant string
+			Record                                       bool   `json:"record"`
+			Unread                                       bool   `json:"unread"`
+			NoBuild                                      bool   `json:"no_build"`
+			GrantMintedAt                                string `json:"grant_minted_at"`
+		} `json:"repairs"`
+	}
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("report body %s: %v", out, err)
+	}
+	got := map[string]string{}
+	for _, r := range rep.Repairs {
+		if r.Record {
+			got[r.Version] = fmt.Sprintf("grant=%s minted=%s err=%t unread=%t nobuild=%t", r.Grant, r.GrantMintedAt, r.Error != "", r.Unread, r.NoBuild)
+		}
+	}
+	want := map[string]string{
+		"v1": "grant=old-ci minted=" + minted.Format(time.RFC3339) + " err=false unread=false nobuild=false",
+		"v6": "grant= minted= err=true unread=true nobuild=false",
+		"v7": "grant= minted= err=true unread=false nobuild=true",
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("record repairs = %v, want %v\n%s", got, want, out)
+	}
+	for _, a := range rep.Accounts {
+		if a.Account == release.OpsAccount && !strings.Contains(a.Error, "promotion record could not be read") {
+			t.Fatalf("bab's row error = %q, want the unread record's:\n%s", a.Error, out)
+		}
+	}
+}
+
+// recordGetFails is a store whose Get of one key fails as a bucket outage
+// would.
+type recordGetFails struct {
+	release.Store
+	key string
+}
+
+func (s recordGetFails) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == s.key {
+		return nil, "", errors.New("503 slow down")
+	}
+	return s.Store.Get(ctx, key)
+}
+
+// The resign door's plan names the key grant a head was signed under when
+// that grant names no account, with its mint date (hunt H3-M2 fix round 2,
+// Fable P2-a): the root key is about to re-sign that head, and the operator
+// checks first that the grant was this account's own.
+func TestResignDoorPlanNamesAnUnboundGrant(t *testing.T) {
+	fx := newDigestsFixture(t)
+	ctx := context.Background()
+	pub, key, _ := ed25519.GenerateKey(nil)
+	minted := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	g, _ := json.Marshal(release.Grant{Schema: 1, Pub: base64.StdEncoding.EncodeToString(pub), Rungs: []string{release.RungBeta},
+		Name: "old-ci", MintedAt: minted, ExpiresAt: minted.Add(48 * time.Hour)})
+	g64 := base64.StdEncoding.EncodeToString(g)
+	k := release.ChannelKey(release.OpsAccount, "km", "beta")
+	cur, err := release.Channel(ctx, fx.store, fx.pub, release.OpsAccount, "km", "beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := *cur
+	p.PromotedAt = p.PromotedAt.Add(time.Second)
+	payload, _ := json.Marshal(p)
+	p64 := base64.StdEncoding.EncodeToString(payload)
+	wire, _ := json.Marshal(map[string]any{"payload": p64, "sig": base64.StdEncoding.EncodeToString(ed25519.Sign(key, []byte(p64))),
+		"grant": map[string]string{"payload": g64, "sig": base64.StdEncoding.EncodeToString(ed25519.Sign(fx.priv, []byte(g64)))}})
+	_, etag, _ := fx.store.Get(ctx, k)
+	if _, err := fx.store.Put(ctx, k, wire, etag); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := release.Channel(ctx, fx.store, fx.pub, release.OpsAccount, "km", "beta"); !errors.Is(err, release.ErrGrantUnbound) {
+		t.Fatalf("control: the planted head reads %v, want ErrGrantUnbound", err)
+	}
+	st, out := postRaw(t, fx.ts.URL+"/api/cli/apps/bab/km/channels/resign", map[string]string{"channel": "beta"}, fx.member)
+	if st != http.StatusOK {
+		t.Fatalf("plan: %d %s", st, out)
+	}
+	var plan struct {
+		Grant         string `json:"grant"`
+		GrantMintedAt string `json:"grant_minted_at"`
+	}
+	if err := json.Unmarshal([]byte(out), &plan); err != nil {
+		t.Fatal(err)
+	}
+	if plan.Grant != "old-ci" || plan.GrantMintedAt != minted.Format(time.RFC3339) {
+		t.Fatalf("plan names grant %q minted %q, want old-ci minted %s\n%s", plan.Grant, plan.GrantMintedAt, minted.Format(time.RFC3339), out)
+	}
+}

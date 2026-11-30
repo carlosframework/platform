@@ -96,7 +96,12 @@ func TestScopedKeysCLI(t *testing.T) {
 	}
 
 	// -- scoped keygen ---------------------------------------------------
-	out, err = run(rootEnv, "release-keygen", "-scope", "canary,edge", "-name", "edge-builder")
+	// A scoped key signs for one account (hunt H3-M2), so minting one
+	// without naming it is refused.
+	if out, err := run(rootEnv, "release-keygen", "-scope", "canary,edge", "-name", "edge-builder"); err == nil {
+		t.Fatalf("release-keygen --scope without --account minted a key:\n%s", out)
+	}
+	out, err = run(rootEnv, "release-keygen", "-scope", "canary,edge", "-name", "edge-builder", "-account", release.OpsAccount)
 	if err != nil {
 		t.Fatalf("release-keygen --scope: %v\n%s", err, out)
 	}
@@ -120,7 +125,7 @@ func TestScopedKeysCLI(t *testing.T) {
 	}
 
 	// stable is refused at mint, by the verb, naming stable.
-	if out, err := run(rootEnv, "release-keygen", "-scope", "edge,stable", "-name", "bad"); err == nil {
+	if out, err := run(rootEnv, "release-keygen", "-scope", "edge,stable", "-name", "bad", "-account", release.OpsAccount); err == nil {
 		t.Fatalf("release-keygen --scope edge,stable succeeded:\n%s", out)
 	} else if !strings.Contains(out, "stable") {
 		t.Fatalf("refusal does not name stable:\n%s", out)
@@ -128,7 +133,7 @@ func TestScopedKeysCLI(t *testing.T) {
 
 	// Minting needs the ROOT key: a scoped key cannot widen itself.
 	scopedOnly := []string{"CARLOS_RELEASE_KEY=" + scopedKey, "CARLOS_RELEASE_PUBKEY=" + rootPub}
-	if out, err := run(scopedOnly, "release-keygen", "-scope", "beta", "-name", "wider"); err == nil {
+	if out, err := run(scopedOnly, "release-keygen", "-scope", "beta", "-name", "wider", "-account", release.OpsAccount); err == nil {
 		t.Fatalf("a scoped key minted a grant:\n%s", out)
 	}
 
@@ -171,6 +176,23 @@ func TestScopedKeysCLI(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(bucket, "apps", release.OpsAccount, "kass", "channels", "stable.json")); !os.IsNotExist(err) {
 		t.Fatalf("a stable pointer exists after a refused promote (stat err = %v)", err)
+	}
+
+	// A key minted for another account signs nothing in this one, and
+	// nothing is written (hunt H3-M2).
+	out, err = run(rootEnv, "release-keygen", "-scope", "canary,edge", "-name", "other-builder", "-account", "bae")
+	if err != nil {
+		t.Fatalf("release-keygen --account bae: %v\n%s", err, out)
+	}
+	otherEnv := []string{"CARLOS_RELEASE_KEY=" + envValue(t, out, "CARLOS_RELEASE_KEY"), "CARLOS_RELEASE_PUBKEY=" + rootPub,
+		"CARLOS_RELEASE_GRANT=" + envValue(t, out, "CARLOS_RELEASE_GRANT")}
+	if out, err := run(otherEnv, "promote", "-app", "kass", "9f3c1ad", "canary/x"); err == nil {
+		t.Fatalf("a key minted for account bae promoted in %s:\n%s", release.OpsAccount, out)
+	} else if !strings.Contains(out, "other-builder") || !strings.Contains(out, "bae") {
+		t.Errorf("cross-account refusal does not name the key and its account:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(bucket, filepath.FromSlash(release.ChannelKey(release.OpsAccount, "kass", "canary/x")))); !os.IsNotExist(err) {
+		t.Fatalf("a canary pointer exists after a refused cross-account promote (stat err = %v)", err)
 	}
 
 	// -hotfix bypasses the ladder, never the grant.

@@ -145,7 +145,7 @@ func TestScopedPromoteCarriesDigests(t *testing.T) {
 	ctx := context.Background()
 	root, pub := testKeys(t)
 	markerOn(t, s, root, "bab")
-	seed, grant, err := MintKeyGrant(root, "ci", []string{"canary"}, time.Hour)
+	seed, grant, err := MintKeyGrant(root, "bab", "ci", []string{"canary"}, time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}

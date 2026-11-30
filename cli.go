@@ -3891,6 +3891,7 @@ func runKeygen(args []string) {
 	fs := flag.NewFlagSet("release-keygen", flag.ExitOnError)
 	scope := fs.String("scope", "", "mint a SCOPED key for these rungs, comma separated (canary,edge,beta) — stable is never delegable")
 	name := fs.String("name", "", "label for the scoped key; it appears in every refusal it causes")
+	account := fs.String("account", "", "the only account the scoped key signs for")
 	expires := fs.Duration("expires", defaultGrantTTL, "how long the scoped key may sign for (max 8760h)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
@@ -3910,8 +3911,8 @@ func runKeygen(args []string) {
 		return
 	}
 
-	if *name == "" {
-		log.Fatal("usage: carlos release-keygen --scope <rungs> --name <label> [--expires <dur>]")
+	if *name == "" || *account == "" {
+		log.Fatal("usage: carlos release-keygen --scope <rungs> --name <label> --account <sqid> [--expires <dur>]")
 	}
 	if release.IsScopedSeed(os.Getenv("CARLOS_RELEASE_KEY")) {
 		log.Fatal("CARLOS_RELEASE_KEY holds a scoped key: only the ROOT key can mint a grant, which is what makes a scoped key unable to widen itself")
@@ -3922,22 +3923,29 @@ func runKeygen(args []string) {
 			rungs = append(rungs, r)
 		}
 	}
-	seed, grant, err := release.MintKeyGrant(signingKey(), *name, rungs, *expires)
+	seed, grant, err := release.MintKeyGrant(signingKey(), *account, *name, rungs, *expires)
 	if err != nil {
 		log.Fatal(err)
 	}
 	fmt.Printf("CARLOS_RELEASE_KEY=%s\nCARLOS_RELEASE_GRANT=%s\n", seed, grant)
-	fmt.Fprintf(os.Stderr, `scoped key %q for %s, expiring %s
+	fmt.Fprintf(os.Stderr, `scoped key %q for %s of account %s, expiring %s
 
   The KEY is the secret — store it wherever the builder's secrets live.
   The GRANT is not secret (public material only) but must travel WITH the
   key: a scoped key alone signs pointers nothing will accept.
   CARLOS_RELEASE_PUBKEY does not change; the fleet still trusts one key.
 
-  Deploy order: fleet binaries that understand grants FIRST, this key
-  second. An older binary reads a grant-signed pointer as a bad signature,
-  which is the right way round to fail but will stop that box adopting.
-`, *name, strings.Join(rungs, ", "), time.Now().UTC().Add(*expires).Format(time.RFC3339))
+  First scoped key on this deployment: deploy fleet binaries that understand
+  grants FIRST, then this key. An older binary reads a grant-signed
+  pointer as a bad signature. That is the right way to fail, but it stops
+  that box adopting.
+
+  Replacing a key minted before keys named an account: every box that
+  understands grants accepts this key. Switch the builder to it and stop
+  using the old key before you make the final repair, since upgraded consoles
+  and boxes refuse whatever the old key signs. Then run carlos channels digests
+  against the bucket and repair every line it lists before rollout.
+`, *name, strings.Join(rungs, ", "), *account, time.Now().UTC().Add(*expires).Format(time.RFC3339))
 }
 
 // statusUsage is shared between "no flag given" and "-h/--help" so an

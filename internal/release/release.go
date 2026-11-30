@@ -255,6 +255,11 @@ type ChannelPointer struct {
 	// verified from (signedIdentity), set by the one parse site and nowhere
 	// else: PointerIdentity. A pointer built in memory has none.
 	identity string
+	// unboundGrant is the key grant that names no account the pointer was
+	// signed under (ErrGrantUnbound), nil for any other. Only
+	// verifyPredecessor returns such a pointer; the repair listing and the
+	// resign plan read the grant's name and mint date from here.
+	unboundGrant *GrantUnboundError
 }
 
 // Promotion is one entry in a channel pointer's audit trail. It rides inside
@@ -548,7 +553,7 @@ func signPointer(sg Signer, p *ChannelPointer) ([]byte, error) {
 	if err := validatePointer(p, p.Account, p.App, p.Channel); err != nil {
 		return nil, err
 	}
-	if err := sg.allows(p.Channel, p.PromotedAt); err != nil {
+	if err := sg.allows(p.Account, p.Channel, p.PromotedAt); err != nil {
 		return nil, err
 	}
 	if p.FastTrack && sg.scope != nil {
@@ -674,11 +679,20 @@ func verifyPointerBinding(pub ed25519.PublicKey, wrapper []byte, wantAcct, wantA
 		return nil, fmt.Errorf("channel pointer %s/%s: fast_track is root-key-only — a scoped key cannot waive the bake window", p.App, p.Channel)
 	}
 	if scope != nil {
+		// The account the SIGNED payload names, which validatePointer has
+		// just matched to the key's (hunt H3-M2). A grant that names no
+		// account is refused like a pointer that names none, and accepted
+		// only by the write verbs' read of the head they replace.
+		err := scope.allowsAccount(p.Account)
+		errors.As(err, &p.unboundGrant)
+		if err != nil && !(acceptUnbound && p.unboundGrant != nil) {
+			return nil, fmt.Errorf("channel pointer %s/%s: %w", p.App, p.Channel, err)
+		}
 		// promoted_at, not the wall clock: adoption re-verifies every pass, so
 		// comparing expiry against now would make an expired grant take a
 		// running route's channel resolution dark long after the promotion it
 		// was meant to gate (spec §5).
-		if err := scope.allows(p.Channel, p.PromotedAt); err != nil {
+		if err := scope.allowsRung(p.Channel, p.PromotedAt); err != nil {
 			return nil, fmt.Errorf("channel pointer %s/%s: %w", p.App, p.Channel, err)
 		}
 	}
@@ -961,7 +975,7 @@ func (sg Signer) claimRawPromote(ctx context.Context, s Store, acct, app, channe
 	// above all no write. The ladder refuses in the same style, and for the
 	// same reason — an operator finding out from a verifier three machines
 	// away has already been told the wrong thing about what happened.
-	if err := sg.allows(channel, time.Now().UTC()); err != nil {
+	if err := sg.allows(acct, channel, time.Now().UTC()); err != nil {
 		return fmt.Errorf("promote: %w", err)
 	}
 	// A channel only ever points at a version that was actually shipped. The
@@ -1268,7 +1282,7 @@ func (sg Signer) claimRawPromoteOnLadder(ctx context.Context, s Store, acct, app
 	}
 	// Before the no-op read, before the prefix listing, before anything: a key
 	// that may not sign this channel is told so without touching the bucket.
-	if err := sg.allows(channel, time.Now().UTC()); err != nil {
+	if err := sg.allows(acct, channel, time.Now().UTC()); err != nil {
 		return res, fmt.Errorf("promote: %w", err)
 	}
 	// The target, named: its RUNG when the channel is one of the frozen
@@ -1304,8 +1318,10 @@ func (sg Signer) claimRawPromoteOnLadder(ctx context.Context, s Store, acct, app
 			// A repeat onto a pointer from before the account binding is not
 			// a no-op: nothing that acts on the pointer reads it any more
 			// (hunt H3-M8), the ladder included, so this re-signs it bound,
-			// as a retry renews it. It is the repair such a channel gets.
-			if opt.Retry || p.Account == "" {
+			// as a retry renews it. It is the repair such a channel gets. A
+			// pointer signed under a grant that names no account is the same
+			// (hunt H3-M2).
+			if opt.Retry || p.Account == "" || p.unboundGrant != nil {
 				res.From = res.To
 				var rec []Promotion
 				if opt.Retry {
@@ -1490,7 +1506,7 @@ func (sg Signer) claimRawRollbackAuthorized(ctx context.Context, s Store, acct, 
 	if !ValidApp(app) || !ValidChannel(channel) {
 		return fmt.Errorf("rollback: invalid app/channel %s/%s", app, channel)
 	}
-	if err := sg.allows(channel, time.Now().UTC()); err != nil {
+	if err := sg.allows(acct, channel, time.Now().UTC()); err != nil {
 		return fmt.Errorf("rollback: %w", err)
 	}
 	pub := sg.verifyPub()

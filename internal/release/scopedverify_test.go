@@ -215,6 +215,7 @@ func TestExpiryGatesPromotionNotAdoption(t *testing.T) {
 	g := Grant{
 		Schema:    1,
 		Pub:       base64.StdEncoding.EncodeToString(pub),
+		Account:   "bab",
 		Rungs:     []string{RungEdge},
 		Name:      "edge-builder",
 		MintedAt:  time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),

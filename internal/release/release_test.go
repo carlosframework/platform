@@ -718,7 +718,7 @@ func TestFastTrackIsRootOnly(t *testing.T) {
 	if err := Promote(ctx, s, priv, "bab", "kass", "edge", "v1"); err != nil {
 		t.Fatal(err)
 	}
-	seed, grantB64, err := MintKeyGrant(priv, "builder", []string{RungEdge}, maxGrantTTL)
+	seed, grantB64, err := MintKeyGrant(priv, "bab", "builder", []string{RungEdge}, maxGrantTTL)
 	if err != nil {
 		t.Fatal(err)
 	}

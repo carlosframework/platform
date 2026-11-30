@@ -3413,14 +3413,15 @@ Mints the deployment's root signing key, or a scoped key that can sign only
 certain rungs of the ladder.
 
 ```sh
-carlos release-keygen --scope canary,edge --name builder
+carlos release-keygen --scope canary,edge --name builder --account <sqid>
 ```
 
 With no flags it prints a fresh root pair: the key goes into your secret
 manager, the public half into host config. With `--scope` it prints a key and
 a grant. The grant carries no secret material but has to travel with the key,
-because a scoped key on its own signs pointers nothing will accept. Only the
-root key can mint a grant, which is what stops a scoped key widening itself.
+because a scoped key on its own signs pointers nothing will accept. A scoped
+key signs for the one account named by `--account`. Only the root key can mint
+a grant, which is what stops a scoped key widening itself.
 
 ### carlos proof
 

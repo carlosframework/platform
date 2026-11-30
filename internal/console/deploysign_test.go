@@ -155,7 +155,7 @@ func TestDeployRepeatIsANoOp(t *testing.T) {
 
 func TestDeploySignerRefusesWithoutTheScopeFunction(t *testing.T) {
 	fx, _, _ := deployFixture(t)
-	sg, err := fx.srv.deploySigner(Principal{Kind: PrincipalService, Role: svcrole.Deploy, Name: "ci", App: "hello", Rungs: []string{"edge"}})
+	sg, err := fx.srv.deploySigner(Principal{Kind: PrincipalService, Role: svcrole.Deploy, Name: "ci", App: "hello", Rungs: []string{"edge"}}, "bab")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,6 +164,11 @@ func TestDeploySignerRefusesWithoutTheScopeFunction(t *testing.T) {
 		if _, err := sg.PromoteOnLadder(ctx, fx.rel, "bab", "hello", ch, "v1", release.PromoteOptions{Hotfix: true}); err == nil {
 			t.Errorf("signer promoted %s with no Authorize hook", ch)
 		}
+	}
+	// The request's grant names the request's account (hunt H3-M2): even
+	// on its own rung it signs for no other.
+	if _, err := sg.PromoteOnLadder(ctx, fx.rel, "bae", "hello", "edge", "v1", release.PromoteOptions{Hotfix: true}); err == nil || !strings.Contains(err.Error(), "account bab") {
+		t.Errorf("a deploy signer for bab promoted bae's edge: err = %v", err)
 	}
 }
 

@@ -70,7 +70,7 @@ func TestAuthorizeIsRootOnly(t *testing.T) {
 	s := NewDirStore(t.TempDir())
 	ctx := context.Background()
 	root, pub := testKeys(t)
-	seed, grant, _ := MintKeyGrant(root, "ci", []string{"canary"}, time.Hour)
+	seed, grant, _ := MintKeyGrant(root, "bab", "ci", []string{"canary"}, time.Hour)
 	key, _ := ParseSigningKey(seed, "test")
 	sg, err := ScopedSigner(key, grant, pub)
 	if err != nil {

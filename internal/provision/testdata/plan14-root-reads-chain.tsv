@@ -318,3 +318,4 @@ plan14-root-reads-instance-usage.tsv	e3c8bc6a560e863ed44c7ab2f9367a4347ec767d8da
 plan14-root-reads-sec-h5-m8-fleet-hostnames.tsv	a6a19c800d55f99ed1c70068e38ffa66aef7af8f55199e97e986d9bbb0e0d80d
 plan14-root-reads-infra-floor-keys-deny.tsv	3d13ade9d1fce3bc1a7d7250d75f2cc5ea3563ca6426401f428ca3a86af19619
 plan14-root-reads-sec-h3-m3-envelope.tsv	76f69ece310924c374511605d0f6c718464d6374292961ca6a53955ec36f6e21
+plan14-root-reads-sec-h3-m2-scoped-key.tsv	4f307fb962a2aac71640ebc18058c02a29d6c7175b93ff1461317e37b94fca4b
