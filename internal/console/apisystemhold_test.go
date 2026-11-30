@@ -157,12 +157,14 @@ func TestSystemHoldDoorWritesHoldsAndRefusesBadBoxes(t *testing.T) {
 // holds into the promote's own pointer write, and refuses a bad box before
 // any job starts.
 //
-// The feed names a release at the holds floor: the fleet's boxes report no
-// layout and dark is stale, so a feed tag from before the instance layout
-// is refused as the resolved latest (hunt H6-M3) before any hold is judged.
+// The feed names the release the fleet's boxes run (SystemMovedAtFloor,
+// past the holds floor): the fleet's boxes report no layout and dark is
+// stale, so a feed tag from before the instance layout is refused as the
+// resolved latest (hunt H6-M3) before any hold is judged, and one below the
+// boxes' release is refused as a step back (hunt H3-M9).
 func TestSystemUpdateWritesItsHoldsWithThePromote(t *testing.T) {
 	fx := newConsoleFixture(t)
-	systemFeedTag(t, fx, release.SystemHoldsFloor, map[string][]byte{"carlos-linux-arm64": []byte("ELF arm64")})
+	systemFeedTag(t, fx, release.SystemMovedAtFloor, map[string][]byte{"carlos-linux-arm64": []byte("ELF arm64")})
 	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-update-hold")
 	updateHoldFleet(t, fx, release.SystemMovedAtFloor)
 	if st, out := postJSON(t, fx.ts.URL+"/api/cli/system/update", map[string]any{"channel": "stable", "holds": []string{"pi/dark"}}, owner); st != http.StatusConflict {
@@ -182,8 +184,8 @@ func TestSystemUpdateWritesItsHoldsWithThePromote(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Current.Version != release.SystemHoldsFloor || len(p.Holds) != 2 {
-		t.Fatalf("pointer %s holds %+v, want %s with pi/a and pi/b held", p.Current.Version, p.Holds, release.SystemHoldsFloor)
+	if p.Current.Version != release.SystemMovedAtFloor || len(p.Holds) != 2 {
+		t.Fatalf("pointer %s holds %+v, want %s with pi/a and pi/b held", p.Current.Version, p.Holds, release.SystemMovedAtFloor)
 	}
 	if h, _ := p.HoldFor("pi", "b"); h.Until.Sub(h.SetAt) != 90*time.Minute || h.SetBy != "paul@keymail.dev" {
 		t.Fatalf("pi/b hold = %+v", h)
@@ -439,9 +441,10 @@ func TestHoldWriteKeepsEveryHoldWhenTheCheckAfterCannotBeMade(t *testing.T) {
 	for _, door := range []string{"hold", "update"} {
 		t.Run(door, func(t *testing.T) {
 			fx := newConsoleFixture(t)
-			// At the holds floor, not below the v0.44.0 the channel serves:
-			// a resolved latest below it is refused (hunt H6-M3).
-			systemFeedTag(t, fx, release.SystemHoldsFloor, map[string][]byte{"carlos-linux-arm64": []byte("ELF arm64")})
+			// The release the boxes run, not below the v0.44.0 the channel
+			// serves nor the boxes' v0.44.1: a resolved latest below either
+			// is refused (hunts H6-M3, H3-M9).
+			systemFeedTag(t, fx, release.SystemMovedAtFloor, map[string][]byte{"carlos-linux-arm64": []byte("ELF arm64")})
 			owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-hold-keep-"+door)
 			updateHoldFleetWithPlat(t, fx, release.SystemMovedAtFloor, release.SystemMovedAtFloor)
 			ctx := context.Background()

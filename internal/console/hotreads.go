@@ -388,17 +388,44 @@ func boxReportKeyLimit(key string) int64 {
 // skips and the same completeness. "{}" decodes to an empty report, which
 // LoadBoxesComplete keeps without logging.
 func loadBoxesConcurrently(ctx context.Context, st release.Store) ([]status.Box, bool, error) {
+	return loadBoxesBounded(ctx, st, false)
+}
+
+// loadBoxesUnaged is loadBoxesConcurrently without the status listing's
+// one-day horizon: every report listed is read, however long ago it was
+// written (the resolved-latest floor, hunt H3-M9). Only the listing changes.
+// unagedStore wraps the prefetch store inside the read, so the horizon's
+// ListMod is hidden from status alone, while every body is still read by
+// the prefetch through the real store's Open, cut at boxReportCap and one
+// byte (round 2: wrapping the real store instead would hide its Open too,
+// and OpenObject would fall back to a whole-object Get).
+func loadBoxesUnaged(ctx context.Context, st release.Store) ([]status.Box, bool, error) {
+	return loadBoxesBounded(ctx, st, true)
+}
+
+func loadBoxesBounded(ctx context.Context, st release.Store, unaged bool) ([]status.Box, bool, error) {
 	type out struct {
 		boxes    []status.Box
 		complete bool
 		err      error
 	}
 	o := readConcurrently(ctx, st, []byte("{}"), boxReportLimit, func(s release.Store) out {
+		if unaged {
+			s = unagedStore{s}
+		}
 		b, c, err := status.LoadBoxesComplete(ctx, s)
 		return out{b, c, err}
 	})
 	return o.boxes, o.complete, o.err
 }
+
+// unagedStore hides a store's ListMod, so status.LoadBoxesComplete lists
+// every report rather than only those written in the last day (status's
+// statusListingHorizon, which lists whole a store that is not a
+// release.ModLister). It hides every other optional method too, Open among
+// them, so it wraps only the prefetch store, whose Get is the bounded read
+// (loadBoxesUnaged); never a store whose Get reads whole objects.
+type unagedStore struct{ release.Store }
 
 // readEdgesSnapshotConcurrently is readEdgesSnapshot with the edges files
 // read concurrently: the same listing, files and skips. The dry body is

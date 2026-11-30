@@ -747,11 +747,30 @@ func (s *Server) runSystemUpdate(ctx context.Context, id string, job *systemJob,
 // heartbeats, is the floor. A step back is still available, as the deliberate
 // act it is: name the tag with --version, or run carlos system rollback.
 //
-// A channel never promoted has no floor. A current version that does not
-// parse as a release (a local build promoted with --file) places nothing,
-// so a feed tag over it goes through: that is the dev-to-release move.
-// The layout floor is judged here too, for the tag the job resolved, since
-// the handler could judge only a named one.
+// The boxes on the channel are a floor too (hunt H3-M9): a channel never
+// promoted has no pointer, yet its boxes run a release, and a resolved tag
+// below the highest of them would move those boxes back. This holds even
+// for the tag the pointer already names: a re-promote stamps a new
+// PromotedAt, which a box reads as a fresh attempt, so after a typed step
+// back failed its gate on a box, an unsigned latest naming it again would
+// retry the downgrade (round 1). A tag equal to the highest box goes
+// through: it moves no box back, though lower boxes roll up to it.
+// Missing evidence never lowers the floor: an inventory that could not read
+// every report is refused, naming each prefix it could not read in full and
+// how many reports that prefix lists (highestChannelRelease).
+//
+// The box floor trades availability, never integrity. Box reports are not
+// signed by the console: an authenticated fleet box can write reports
+// anywhere under its fleet's prefix, naming any release and either channel,
+// and so can anyone who writes the deployment bucket. A false high report
+// can only refuse a resolved latest on that channel, never move one, and the
+// refusal names the box and the way past it, --version.
+//
+// A current version or a box release that does not parse as a release (a
+// local build promoted with --file) places nothing, so a feed tag over it
+// goes through: that is the dev-to-release move. The layout floor is judged
+// here too, for the tag the job resolved, since the handler could judge only
+// a named one.
 func (s *Server) resolvedSystemLatestAllowed(ctx context.Context, component, channel, tag string) error {
 	cur, _, err := release.GetSystemPointer(ctx, s.cfg.Releases, s.cfg.ReleasePub, component, channel)
 	switch {
@@ -764,10 +783,105 @@ func (s *Server) resolvedSystemLatestAllowed(ctx context.Context, component, cha
 				tag, cur.Current.Version, component, channel)
 		}
 	}
+	box, running, incomplete, err := s.highestChannelRelease(ctx, channel)
+	if err != nil {
+		return fmt.Errorf("reading the boxes on %s before resolving the latest release: %w", channel, err)
+	}
+	if len(incomplete) > 0 {
+		return fmt.Errorf("could not read every box report (%s), so there is no telling whether %s would move a box on %s back; a resolved latest needs all of them. To promote it anyway name the release with --version",
+			strings.Join(incomplete, "; "), tag, channel)
+	}
+	if have, ok := release.ParseReleaseVersion(running); ok && release.BelowFloor(tag, have) {
+		return fmt.Errorf("the feed's latest.txt names %s, below the %s that box %s on %s already runs; a resolved latest never moves a box back. To step back on purpose name the release with --version",
+			tag, running, box, channel)
+	}
 	if reason := s.layoutDowngradeBlocked(ctx, tag); reason != "" {
 		return errors.New(reason)
 	}
 	return nil
+}
+
+// highestChannelRelease is the box on channel running the highest release,
+// and that release; "" for both when no box on it reports one. incomplete
+// names each prefix whose reports could not all be read (a failed read, a
+// corrupt or oversize report, or a listing over status's key cap), with how
+// many reports it lists, for the operator to see which prefix and whether
+// it is the cap: the caller refuses on any, since the report it lost may be
+// the highest. A box that names no channel follows stable. Every report
+// counts, however old (loadBoxesUnaged, the same bounded read the pages
+// use, without the one-day listing horizon), until its box is
+// authoritatively gone: a fleet box its registry row holds detached, a
+// platform group member that has departed (activeStatusRows). A registry
+// whose fleets cannot be listed, or a fleet listing that fails, is an error.
+// A detached-row read that fails keeps every report, as
+// systemBoxesInventory does, which can only raise the floor.
+func (s *Server) highestChannelRelease(ctx context.Context, channel string) (box, running string, incomplete []string, err error) {
+	reg, fleets, err := s.systemFleets()
+	if err != nil {
+		return "", "", nil, fmt.Errorf("cannot list fleets: %w", err)
+	}
+	type read struct {
+		st       release.Store
+		boxes    []status.Box
+		complete bool
+		err      error
+	}
+	reads := make([]read, 1+len(fleets))
+	forEachLimit(len(reads), readConcurrency, func(i int) {
+		st := s.cfg.Releases
+		if i > 0 {
+			st = release.NewPrefixStore(st, "fleets/"+fleets[i-1].Name+"/")
+		}
+		b, c, err := loadBoxesUnaged(ctx, st)
+		if err == nil && i > 0 {
+			detached, derr := detachedFleetBoxes(ctx, reg, fleets[i-1].Name)
+			if derr != nil {
+				log.Printf("console: latest floor: fleet %s registry boxes: %v; counting every report", fleets[i-1].Name, derr)
+			}
+			b = withoutDetached(b, detached)
+		}
+		reads[i] = read{st, b, c, err}
+	})
+	var top release.SemVer
+	for i, r := range reads {
+		fleet, where := "", "platform reports"
+		if i > 0 {
+			fleet = fleets[i-1].Name
+			where = "fleet " + fleet + " reports"
+		}
+		if r.err != nil {
+			if fleet == "" {
+				return "", "", nil, r.err
+			}
+			return "", "", nil, fmt.Errorf("fleet %s: %w", fleet, r.err)
+		}
+		if !r.complete {
+			// The refusal's diagnosis: one listing, on the refusal path only.
+			if keys, err := r.st.List(ctx, "status/boxes/"); err == nil {
+				where += fmt.Sprintf(": %d listed", len(keys))
+			}
+			incomplete = append(incomplete, where)
+		}
+		boxes := r.boxes
+		if i == 0 {
+			boxes = s.activeStatusRows(ctx, boxes)
+		}
+		for _, b := range boxes {
+			if b.Metrics == nil {
+				continue
+			}
+			follows := release.RungStable
+			if b.Metrics.SystemChannel != "" {
+				follows = b.Metrics.SystemChannel
+			}
+			v, ok := release.ParseReleaseVersion(b.Metrics.Release)
+			if follows != channel || !ok || (running != "" && v.Compare(top) <= 0) {
+				continue
+			}
+			top, running, box = v, b.Metrics.Release, release.SystemHoldBox(fleet, b.Label)
+		}
+	}
+	return box, running, incomplete, nil
 }
 
 // systemPlatforms: the distinct platforms the fleet reports; linux-arm64
