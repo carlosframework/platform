@@ -998,7 +998,9 @@ func TestStoreDoorOnlyOnReservedHost(t *testing.T) {
 // person's address), its account and app, its path map, and whether anyone
 // had proved it. It now reads only its own account's verified claims,
 // without created_by; every other claim body answers the door's
-// byte-identical 404. The listing still names every claimed hostname.
+// byte-identical 404. The listing names its own account's claims, pending
+// ones included, and since H5-M8 no other account's
+// (TestStoreDoorClaimListingIsOwnOnly).
 func TestStoreDoorClaimsAreOwnAccountAndRedacted(t *testing.T) {
 	d, store := newTestDoor(t)
 	ctx := context.Background()
@@ -1013,12 +1015,11 @@ func TestStoreDoorClaimsAreOwnAccountAndRedacted(t *testing.T) {
 	put(domains.Claim{Host: "theirs.example.com", Account: "zz99", App: "shop", CreatedBy: "sam@keymail.dev"})
 
 	w := doorDo(d, "GET", "/store/list?prefix=domains/", "", nil)
-	// Every claimed NAME is listed, whoever holds it: the alias pass decides
-	// "someone else claimed this" from the listing. Bodies are what is
-	// withheld (below).
+	// Its own claims, pending included; no other account's claim is listed
+	// (H5-M8).
 	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) !=
-		`["domains/own.example.com.json","domains/pending.example.com.json","domains/theirs.example.com.json"]` {
-		t.Fatalf("listing = %d %s, want every claimed hostname", w.Code, w.Body.String())
+		`["domains/own.example.com.json","domains/pending.example.com.json"]` {
+		t.Fatalf("listing = %d %s, want this account's claims only", w.Code, w.Body.String())
 	}
 	w = doorDo(d, "GET", "/store/o/domains/own.example.com.json", "", nil)
 	if w.Code != http.StatusOK {
@@ -1456,8 +1457,8 @@ func TestStoreDoorManagedReadyKeyMatchesConsole(t *testing.T) {
 // box on a customer fleet reads its own account's namespace claim through
 // the store door, which is all it needs to derive the account's names. The
 // key carries a "*"; the door serves it like any other claim key. Another
-// account's fleet sees the name in the listing and gets the door's 404 for
-// the body, which its alias pass reads as a decision, not a failure.
+// account's fleet gets the door's 404 for the body (and, since H5-M8, does
+// not see the name in its listing at all).
 func TestStoreDoorReturnsOwnNamespaceClaim(t *testing.T) {
 	const apps = "oncarlos.com"
 	doorFor := func(account string) (*storeDoor, *release.DirStore) {

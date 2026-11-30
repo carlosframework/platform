@@ -374,10 +374,12 @@ type AliasReport struct {
 // pass cannot afford to have missed. A claim whose GET failed, or whose body
 // is unparseable or from a newer schema, always counts: nothing says it is
 // not ours. A claim whose GET said "does not exist" is the shape of the fleet
-// store door withholding a foreign account's (or a pending) body behind a
-// listing that still shows its name; that reaches this box's tables only
-// through an account with a route here, since every derivation requires the
-// claim's tenancy to match a local route's. So a not-found claim counts only
+// store door withholding a pending body behind a listing that still shows
+// its name (since H5-M8 the door lists only the fleet account's own claims,
+// so a foreign one is no longer listed at all; a platform box reads the
+// bucket directly), or of a claim detached since the listing; that reaches
+// this box's tables only through an account with a route here, since every
+// derivation requires the claim's tenancy to match a local route's. So a not-found claim counts only
 // if some account it is tied to owns a route in this registry. The account is
 // found from what the pass already holds: a local route on the claim's own
 // host, an alias row for the host (plain, catch-all star, or an instance name

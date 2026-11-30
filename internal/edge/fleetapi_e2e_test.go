@@ -764,13 +764,18 @@ func TestFleetBoxPolicyReadsKeepTheRequestBudget(t *testing.T) {
 	wantRow("cart", "10.0.5.20", "large", signed)
 }
 
-// TestFleetBoxCatchallYieldsToAnotherTenantsClaim (#215 review): the store
-// door withholds another account's claim BODY from a fleet box, but must
-// still list its NAME. An instance catch-all derives no <label>.<parent>
-// alias over a name somebody else has claimed, and ReconcileAliases decides
-// "somebody else has claimed it" from the listing; a listing narrowed to the
-// box's own account let the box shadow the other tenant's claim.
-func TestFleetBoxCatchallYieldsToAnotherTenantsClaim(t *testing.T) {
+// TestFleetBoxCatchallSeesNoOtherTenantsClaim (H5-M8; until then
+// TestFleetBoxCatchallYieldsToAnotherTenantsClaim, #215 review). The store
+// door withholds another account's claim from a fleet box, name and body
+// alike. So a fleet box's instance catch-all no longer yields a
+// <label>.<parent> name to a claim another tenant holds on it: the box
+// derives it as it derives any unclaimed name. That is the contract now,
+// and safe because a fleet box's rows never reach a platform edge, so the
+// other tenant's name is still served from its own claim everywhere the
+// platform routes it (serveClaimListing says why). This pins all three: the
+// listing omits the name, the body is the door's 404, and the box derives
+// the name beside the unclaimed control.
+func TestFleetBoxCatchallSeesNoOtherTenantsClaim(t *testing.T) {
 	w := newFleetDoorWorld(t)
 	ctx := context.Background()
 	const parent = "teams.example.com"
@@ -780,7 +785,7 @@ func TestFleetBoxCatchallYieldsToAnotherTenantsClaim(t *testing.T) {
 	if _, err := domains.AttachInstanceCatchall(ctx, w.store, parent, w.sqid, "jelly", "", ""); err != nil {
 		t.Fatal(err)
 	}
-	// The other tenant's exact claim on the name the catch-all would derive.
+	// The other tenant's exact claim on the name the catch-all derives.
 	if _, _, err := domains.AttachClaim(ctx, w.store, domains.Claim{
 		Host: "beta." + parent, Account: w.other, App: "shop", Route: "shop." + w.other + ".oncarlos.com",
 		CreatedBy: "sam@keymail.dev",
@@ -789,18 +794,15 @@ func TestFleetBoxCatchallYieldsToAnotherTenantsClaim(t *testing.T) {
 	}
 	instance := "beta." + w.sqid + ".oncarlos.com"
 	w.put(t, "apps/"+w.sqid+"/jelly/instances/"+instance+".json", `{}`)
-	// A second instance whose name nobody else claims: the control that
-	// shows the catch-all does derive through the door.
 	control := "acme." + w.sqid + ".oncarlos.com"
 	w.put(t, "apps/"+w.sqid+"/jelly/instances/"+control+".json", `{}`)
 
-	// The box sees the other tenant's NAME but not its claim.
 	keys, err := w.boxA.List(ctx, domains.ClaimsPrefix)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(keys, domains.ClaimKey("beta."+parent)) {
-		t.Fatalf("listing %v omits another tenant's claimed name", keys)
+	if slices.Contains(keys, domains.ClaimKey("beta."+parent)) {
+		t.Fatalf("listing %v names another tenant's claim", keys)
 	}
 	if _, _, err := w.boxA.Get(ctx, domains.ClaimKey("beta."+parent)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("another tenant's claim body: err = %v, want not-found", err)
@@ -810,17 +812,16 @@ func TestFleetBoxCatchallYieldsToAnotherTenantsClaim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.Upsert(registry.Route{Host: instance, Slug: "beta", App: "jelly", Account: w.sqid, Kind: "instance", Status: "ready"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := reg.SetProvisioned(instance, true); err != nil {
-		t.Fatal(err)
-	}
-	if err := reg.Upsert(registry.Route{Host: control, Slug: "acme", App: "jelly", Account: w.sqid, Kind: "instance", Status: "ready"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := reg.SetProvisioned(control, true); err != nil {
-		t.Fatal(err)
+	for _, rt := range []registry.Route{
+		{Host: instance, Slug: "beta", App: "jelly", Account: w.sqid, Kind: "instance", Status: "ready"},
+		{Host: control, Slug: "acme", App: "jelly", Account: w.sqid, Kind: "instance", Status: "ready"},
+	} {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.SetProvisioned(rt.Host, true); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := domains.ReconcileAliases(ctx, w.boxA, reg, time.Now, nil, nil); err != nil {
 		t.Fatal(err)
@@ -829,15 +830,54 @@ func TestFleetBoxCatchallYieldsToAnotherTenantsClaim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	derived := false
+	derived := map[string]string{}
 	for _, a := range aliases {
-		if a.Alias == "beta."+parent {
-			t.Fatalf("the box derived %+v over another tenant's claim", a)
-		}
-		derived = derived || (a.Alias == "acme."+parent && a.Host == control)
+		derived[a.Alias] = a.Host
 	}
-	if !derived {
-		t.Fatalf("aliases = %+v, want acme.%s derived for the unclaimed name", aliases, parent)
+	if derived["acme."+parent] != control || derived["beta."+parent] != instance {
+		t.Fatalf("aliases = %+v, want acme.%s and beta.%s both derived on the fleet box", aliases, parent, parent)
+	}
+}
+
+// TestFleetBoxListsOnlyClaimsItMayKnow (H5-M8), through the edge and the
+// box's real store client: another account's claims, verified or pending,
+// are never in a fleet box's claim listing, even on the very name the box's
+// own instance catch-all derives; the account's own, pending included, are.
+func TestFleetBoxListsOnlyClaimsItMayKnow(t *testing.T) {
+	w := newFleetDoorWorld(t)
+	ctx := context.Background()
+	attach := func(c domains.Claim, proven bool) {
+		t.Helper()
+		if _, _, _, err := domains.AttachClaimProven(ctx, w.store, c, time.Now(), func() bool { return proven }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	attach(domains.Claim{Host: "teams.example.com", Account: w.sqid, App: "jelly"}, true)
+	if _, err := domains.AttachInstanceCatchall(ctx, w.store, "teams.example.com", w.sqid, "jelly", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	w.put(t, "apps/"+w.sqid+"/jelly/instances/beta."+w.sqid+".oncarlos.com.json", `{}`)
+	attach(domains.Claim{Host: "soon.example.com", Account: w.sqid, App: "jelly"}, false)
+	attach(domains.Claim{Host: "beta.teams.example.com", Account: w.other, App: "shop"}, true)
+	attach(domains.Claim{Host: "launch.teams.example.com", Account: w.other, App: "shop"}, false)
+	attach(domains.Claim{Host: "a.beta.teams.example.com", Account: w.other, App: "shop"}, true)
+	attach(domains.Claim{Host: "secret-launch.example.org", Account: w.other, App: "shop"}, false)
+	attach(domains.Claim{Host: "shop.example.org", Account: w.other, App: "shop"}, true)
+
+	want := []string{
+		domains.ClaimKey("*.teams.example.com"),
+		domains.ClaimKey("soon.example.com"),
+		domains.ClaimKey("teams.example.com"),
+	}
+	for name, box := range map[string]release.Store{"box-a": w.boxA, "box-b": w.boxB} {
+		keys, err := box.List(ctx, domains.ClaimsPrefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(keys)
+		if !slices.Equal(keys, want) {
+			t.Fatalf("%s lists %v, want %v", name, keys, want)
+		}
 	}
 }
 
