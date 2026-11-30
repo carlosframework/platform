@@ -490,6 +490,16 @@ func (p *haIngressProjection) publishAliases(names map[string]Route) { p.aliases
 //     entry to the hosts map: no name is published, derived or made locally
 //     served; a selection through it is checked at request time (§5.3).
 //
+// Early stamps for instance catch-all names (#1516) keep the existing name
+// classes:
+//   - deriveInstanceAliases also reports, through a callback, each name it
+//     wrote or found written whose DNS has never been checked. It derives,
+//     writes and caps exactly as before; the report changes no row.
+//   - ReconcileAliasesReport collects those names in AliasReport.Unstamped
+//     (noteUnstamped),
+//     an output the agent uses only to stamp them early
+//     (domains.StampHealthHosts). No name is minted, published or renamed.
+//
 // TestHAIngressNamesWithoutLocalRow, TestHAIngressAliasBinding and
 // TestHAIngressStartupNames exercise these existing name classes end to end.
 var groupNameProducerInventory = map[string]string{
@@ -503,11 +513,11 @@ var groupNameProducerInventory = map[string]string{
 	"../provision/demo_claim_seed.go:abortDemoClaimSeed":   "e010b4e6b026a0744b7eacf6ffdb09647de6e1541e33ce73e71e7c99964a9f7a",
 	// Path routes across boxes (#186): paths derived by derivePaths on every
 	// box, written by writePaths; an unread claim's rows are kept (above).
-	"../domains/aliases.go:ReconcileAliasesReport": "1d4e6fce767e9b72eabad602db74d895c344b61ba23ded81022fab8e51ffd01f",
+	"../domains/aliases.go:ReconcileAliasesReport": "62be26c027c4d37704783c965dedb8f2e6dff7256d0bce9ae79471b2a6f6f373",
 	// Path routes across boxes (#186): route_paths rows for every path-routed
 	// claim host, local or not, keyed by its exact host; no new name class.
 	"../domains/aliases.go:derivePaths":                     "b8ee17573968b7e38090747092e26cfb365aa7c91dcc6a6de122e6c1706bd37f",
-	"../domains/aliases.go:deriveInstanceAliases":           "8393d746112286a43f77877067c1d4eaf8035e588c02acad71364b58e93f9a9c",
+	"../domains/aliases.go:deriveInstanceAliases":           "f81d4ea35478d67b610355b71a357c22346f401a68d06c95a9c371351b85147a",
 	"../domains/namespacealiases.go:deriveNamespaceAliases": "b4066d58cc5618c1323dadfc885d940143ba3abbcee0287df9639578e45fb67d",
 	"../domains/namespacealiases.go:repairNamespaceStatus":  "1b9bae5baa6aeb724e484f17edaaafecc1df9d249f7c8723e9581be83b0536c0",
 	"../domains/aliases.go:deriveRegional":                  "79fd7c432e6b0a9ffd945312851e52af2c450769416ef44ff9a4bea681b44cde",

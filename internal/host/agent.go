@@ -1623,6 +1623,7 @@ func aliasPassReportingComplete(ctx context.Context, store release.Store, reg *r
 		rep.Complete = false
 	}
 	auth.aliasPass(start, rep)
+	watchUnstamped(rep.Unstamped, err == nil && rep.Complete, time.Now())
 	boxHAIngress.publishRegional(rep.RegionalIngress, err == nil && rep.Complete)
 	boxHAIngress.publishAliases(rep.AliasIngress, err == nil && rep.Complete)
 	return rep.Complete && err == nil, err
@@ -4616,10 +4617,9 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string, hostClaim bool) {
 		return domains.Reconcile(ctx, store, reg, cfg)
 	})
 	fleetBox := shouldSkipPublisherElection(os.Getenv)
-	delay := time.Minute
+	early := newEarlyStamper(reg, cfg, fleetBox, time.Minute)
 	for {
-		time.Sleep(delay)
-		delay = 5*time.Minute + rand.N(time.Minute)
+		early.wait(ctx) // the next tick; early stamps for new names meanwhile (stampwatch.go)
 		// The deployment-global half, gated; then the per-box half on EVERY
 		// platform box (#303): DNS and TLS health stamp this box's own
 		// registry from this box's own view, no lease involved, ONCE per

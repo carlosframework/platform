@@ -21,14 +21,15 @@ func TestDomainStateVocabulary(t *testing.T) {
 		wantState  string
 		wantReason string
 	}{
-		"no box has reported":    {seen: false, wantState: StateChecking, wantReason: "no-reading"},
-		"our lookup failed":      {reading: status.AliasReading{DNSStatus: "unresolved"}, seen: true, wantState: StateUnknown, wantReason: "lookup-failed"},
-		"no record yet":          {reading: status.AliasReading{DNSStatus: ""}, seen: true, wantState: StatePendingDNS, wantReason: "no-record"},
-		"points elsewhere":       {reading: status.AliasReading{DNSStatus: "elsewhere"}, seen: true, wantState: StateMisdirected, wantReason: "points-elsewhere"},
-		"pointing, no cert":      {reading: status.AliasReading{DNSStatus: "pointing"}, seen: true, wantState: StateIssuingCert, wantReason: "awaiting-certificate"},
-		"pointing, dead cert":    {reading: status.AliasReading{DNSStatus: "pointing", CertExpiresAt: past}, seen: true, wantState: StateIssuingCert, wantReason: "awaiting-certificate"},
-		"pointing, live cert":    {reading: status.AliasReading{DNSStatus: "pointing", CertExpiresAt: future}, seen: true, wantState: StateLive, wantReason: "serving"},
-		"a status we don't know": {reading: status.AliasReading{DNSStatus: "quantum"}, seen: true, wantState: StateUnknown, wantReason: "unrecognised-status"},
+		"no box has reported":     {seen: false, wantState: StateChecking, wantReason: "no-reading"},
+		"our lookup failed":       {reading: status.AliasReading{DNSStatus: "unresolved"}, seen: true, wantState: StateUnknown, wantReason: "lookup-failed"},
+		"no record yet":           {reading: status.AliasReading{DNSStatus: "", DNSCheckedAt: now.Unix()}, seen: true, wantState: StatePendingDNS, wantReason: "no-record"},
+		"never looked up (#1516)": {reading: status.AliasReading{DNSStatus: ""}, seen: true, wantState: StateChecking, wantReason: "not-checked-yet"},
+		"points elsewhere":        {reading: status.AliasReading{DNSStatus: "elsewhere"}, seen: true, wantState: StateMisdirected, wantReason: "points-elsewhere"},
+		"pointing, no cert":       {reading: status.AliasReading{DNSStatus: "pointing"}, seen: true, wantState: StateIssuingCert, wantReason: "awaiting-certificate"},
+		"pointing, dead cert":     {reading: status.AliasReading{DNSStatus: "pointing", CertExpiresAt: past}, seen: true, wantState: StateIssuingCert, wantReason: "awaiting-certificate"},
+		"pointing, live cert":     {reading: status.AliasReading{DNSStatus: "pointing", CertExpiresAt: future}, seen: true, wantState: StateLive, wantReason: "serving"},
+		"a status we don't know":  {reading: status.AliasReading{DNSStatus: "quantum"}, seen: true, wantState: StateUnknown, wantReason: "unrecognised-status"},
 	} {
 		state, reason, detail := domainState(tc.reading, tc.seen, nil, now)
 		if state != tc.wantState || reason != tc.wantReason {
@@ -47,7 +48,7 @@ func TestDomainStateVocabulary(t *testing.T) {
 func TestDomainStateNeverBlamesTheCustomerForOurOutage(t *testing.T) {
 	now := time.Unix(1_000_000, 0)
 	ourFault, _, ourDetail := domainState(status.AliasReading{DNSStatus: "unresolved"}, true, nil, now)
-	theirs, _, _ := domainState(status.AliasReading{DNSStatus: ""}, true, nil, now)
+	theirs, _, _ := domainState(status.AliasReading{DNSStatus: "", DNSCheckedAt: now.Unix()}, true, nil, now)
 	if ourFault == theirs {
 		t.Fatalf("a failed lookup and a missing record both read %q", ourFault)
 	}
@@ -84,6 +85,7 @@ func TestAdvertisedStatesAreExactlyTheReachableOnes(t *testing.T) {
 		{seen: false},
 		{r: status.AliasReading{DNSStatus: "unresolved"}, seen: true},
 		{r: status.AliasReading{DNSStatus: ""}, seen: true},
+		{r: status.AliasReading{DNSStatus: "", DNSCheckedAt: now.Unix()}, seen: true},
 		{r: status.AliasReading{DNSStatus: "elsewhere"}, seen: true},
 		{r: status.AliasReading{DNSStatus: "pointing"}, seen: true},
 		{r: status.AliasReading{DNSStatus: "pointing", CertExpiresAt: now.Unix() + 86400}, seen: true},

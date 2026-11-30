@@ -71,8 +71,10 @@ func armedRollout() *rollout.Manager { return rolloutMgr.Load() }
 
 // statusNudge asks the status loop for an early tick: a rollout transition
 // should reach status/boxes/<label>.json in seconds, not at the next
-// five-minute tick. Never sent to with the flag off. Capacity one, and every
-// send is non-blocking, so a burst of transitions is one nudge.
+// five-minute tick. The domains loop sends it too, when an early stamp of a
+// newly derived name moves (#1516), so the console sees the name go live.
+// Capacity one, and every send is non-blocking, so a burst of transitions is
+// one nudge.
 var statusNudge = make(chan struct{}, 1)
 
 // nudgeStatus is the scheduler's OnChange: a non-blocking send that

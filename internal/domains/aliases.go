@@ -132,7 +132,7 @@ func sayInstanceCatchallOnce(host, reason string) {
 // The result is true when the pass was INCOMPLETE here: the label count
 // failed (the names were kept, not decided), a label's count was unknown,
 // or an alias write failed. The caller folds it into the pass's report.
-func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []registry.Route, byHost map[string]registry.Route, existing []registry.RouteAlias, deploymentRoutes map[string]bool, desired map[string]bool, labelHosts func(account, app string) (map[string]int, map[string]bool, error), budget *int, reg *registry.Registry, now func() time.Time) (incomplete bool) {
+func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []registry.Route, byHost map[string]registry.Route, existing []registry.RouteAlias, deploymentRoutes map[string]bool, desired map[string]bool, labelHosts func(account, app string) (map[string]int, map[string]bool, error), budget *int, reg *registry.Registry, now func() time.Time, unstamped func(name string)) (incomplete bool) {
 	claimed := make(map[string]Claim, len(claims))
 	for _, c := range claims {
 		claimed[c.Host] = c
@@ -244,6 +244,9 @@ func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []regi
 			*budget--
 			desired[name] = true
 			if a, ok := have[name]; ok && a.Host == rt.Host && a.Account == c.Account && a.App == c.App {
+				if a.DNSCheckedAt == 0 && unstamped != nil {
+					unstamped(name) // written earlier, never looked at yet (#1516)
+				}
 				continue // already the row we want: no write, so no reload
 			}
 			if err := reg.UpsertAlias(registry.RouteAlias{
@@ -252,6 +255,8 @@ func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []regi
 			}); err != nil {
 				log.Printf("domains: upsert instance alias %s: %v", name, err)
 				incomplete = true
+			} else if unstamped != nil {
+				unstamped(name)
 			}
 		}
 	}
@@ -312,6 +317,13 @@ type AliasReport struct {
 
 	// Complete is the pass's answer; written by ReconcileAliasesReport.
 	Complete bool
+	// Unstamped is an OUTPUT: the instance catch-all names (deriveInstanceAliases)
+	// this pass wrote, or found written, whose DNS has never been checked.
+	// Nothing else looks at such a row until the domains loop's next
+	// five-minute tick, so the agent hands these to it for an early,
+	// host-scoped stamp (StampHealthHosts, #1516): the name's record is the
+	// parent's wildcard, there before the instance was.
+	Unstamped []string
 	// DeploymentRoutesPartial is an INPUT, set by the caller before the pass:
 	// the deploymentRoutes it passes came from a read that skipped an
 	// unusable edges file (edgesfile.DeploymentRoutesComplete said so). The
@@ -411,6 +423,13 @@ func relevantDropped(dropped []droppedClaim, routes []registry.Route, aliases []
 	return out
 }
 
+// noteUnstamped adds name to Unstamped; a nil report keeps nothing.
+func (r *AliasReport) noteUnstamped(name string) {
+	if r != nil {
+		r.Unstamped = append(r.Unstamped, name)
+	}
+}
+
 // ReconcileAliasesReport is ReconcileAliases plus a completeness report. A
 // nil rep is legal (ReconcileAliases passes one). rep.Complete is false on
 // every error return, and is otherwise written once, at the end, true only if
@@ -439,6 +458,7 @@ func ReconcileAliasesReport(ctx context.Context, s release.Store, reg *registry.
 		rep.Complete = false // any early error return leaves it so
 		rep.RegionalIngress = map[string]registry.RegionalDomain{}
 		rep.AliasIngress = map[string]registry.Route{}
+		rep.Unstamped = nil
 	}
 	// incomplete is set at every point that logs a failure and carries on;
 	// the report is written once, at the end.
@@ -709,7 +729,7 @@ func ReconcileAliasesReport(ctx context.Context, s release.Store, reg *registry.
 			// The judge rides in the pass's context (provision.WithLifetimes
 			// records it here too); none is today's key count.
 			return InstanceLabelCountsJudged(ctx, s, InstanceObserverFrom(ctx), account, app, 2)
-		}, &budget, reg, now) {
+		}, &budget, reg, now, rep.noteUnstamped) {
 		incomplete = true
 	}
 	noRemoval := rep != nil && rep.StartupNoRemoval

@@ -1413,6 +1413,11 @@ func edgesFileLoop(reg *registry.Registry, lifetimes bool, assets *assetPolicy, 
 	// EC2 each read can block for the probe's whole timeout.
 	eip := readPublicIP()
 	for now := range tick.C {
+		select {
+		case <-edgesStampNudge:
+			state.stampsChanged()
+		default:
+		}
 		armedFixedAdmission.Load().tick(context.Background())
 		fp, err := reg.Fingerprint()
 		if err != nil {

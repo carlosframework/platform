@@ -115,9 +115,16 @@ const domainFailedAttempts = 3
 // none — and nil is the ordinary case, because a record exists only while a
 // host is failing.
 func domainState(reading status.AliasReading, seen bool, warm *certwarm.Record, now time.Time) (state, reason, detail string) {
+	const notYet = "No edge has reported on this hostname yet. Checks run every few minutes, so this should settle shortly after attaching."
 	if !seen {
-		return StateChecking, "no-reading",
-			"No edge has reported on this hostname yet. Checks run every few minutes, so this should settle shortly after attaching."
+		return StateChecking, "no-reading", notYet
+	}
+	// A row a box carries but has never looked up (an instance catch-all
+	// name the alias pass just derived, #1516) has no verdict, which is
+	// "checking", not the customer's missing record. The fold keeps the
+	// freshest stamp, so this reading wins only when no box has checked.
+	if reading.DNSStatus == "" && reading.DNSCheckedAt == 0 {
+		return StateChecking, "not-checked-yet", notYet
 	}
 	switch reading.DNSStatus {
 	case "unresolved":

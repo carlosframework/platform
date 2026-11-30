@@ -12,7 +12,16 @@ type edgesLoopState struct {
 	sched    *edgesFileSchedule
 	schedDue bool
 	assetDue bool
+	// stampsDue: a DNS or certificate stamp on one of this box's names moved
+	// between ticks (stampsChanged). The fingerprint leaves those stamps out
+	// on purpose, so without this the name would wait for the timer to be
+	// published (#1516). Cleared by the next pass that succeeds.
+	stampsDue bool
 }
+
+// stampsChanged makes a pass due on the next tick, as a fingerprint change
+// would, with the schedule's retry backoff.
+func (s *edgesLoopState) stampsChanged() { s.stampsDue = true }
 
 // due reports whether to run a pass on this tick.
 func (s *edgesLoopState) due(now time.Time, fp string, fpOK bool) bool {
@@ -26,7 +35,7 @@ func (s *edgesLoopState) due(now time.Time, fp string, fpOK bool) bool {
 // asked on every tick. It is never the timer's.
 func (s *edgesLoopState) dueWith(now time.Time, fp string, fpOK, assetsDue bool) bool {
 	s.schedDue = s.sched.due(now, fp, fpOK)
-	s.assetDue = assetsDue && !now.Before(s.sched.retryAt)
+	s.assetDue = (assetsDue || s.stampsDue) && !now.Before(s.sched.retryAt)
 	return s.schedDue || s.assetDue
 }
 
@@ -40,6 +49,9 @@ func (s *edgesLoopState) timed() bool { return s.schedDue && s.sched.timed }
 func (s *edgesLoopState) done(now time.Time, ok bool) {
 	if s.schedDue || s.assetDue {
 		s.sched.done(now, ok)
+		if ok {
+			s.stampsDue = false // every pass publishes the stamps as they are
+		}
 	}
 }
 
