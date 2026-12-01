@@ -349,6 +349,10 @@ type homeMap struct {
 	// know which box it is, and Home then offers nothing at all: see its doc.
 	self string
 
+	// miss wakes run for an early poll when this edge has just answered
+	// "not here yet" for a platform host (nudgeMiss, homemapmiss.go).
+	miss chan struct{}
+
 	// refreshMu serializes Refresh's whole body, for the reason certMirror's
 	// does — two overlapping polls could otherwise publish out of order, the
 	// slower one clobbering the fresher.
@@ -445,7 +449,7 @@ type homeMap struct {
 }
 
 func newHomeMap(s release.Store, self string) *homeMap {
-	return &homeMap{s: s, self: self, snap: emptyHomeSnapshot}
+	return &homeMap{s: s, self: self, snap: emptyHomeSnapshot, miss: make(chan struct{}, 1)}
 }
 
 // newHomeMap is the Edge's map, or nil when there is nothing to mirror FROM —
@@ -553,13 +557,7 @@ func (m *homeMap) refresh(ctx context.Context, readHosts bool) error {
 	if readHosts {
 		hostsErr = m.refreshHosts(ctx)
 	}
-	// Readers use the same full fold and change-index validation as routing.
-	m.mu.Lock()
-	current := *m.snap
-	current.readerComplete = hostsErr == nil && current.read && current.readerComplete
-	current.readerCheckedAt = m.clock()
-	m.snap = &current
-	m.mu.Unlock()
+	m.stampReader(hostsErr)
 	keysErr := m.refreshKeys(ctx)
 	if hostsErr == nil {
 		m.health.MapLoaded()
@@ -569,6 +567,18 @@ func (m *homeMap) refresh(ctx context.Context, readHosts bool) error {
 	}
 	m.health.RefreshAttempted(m.clock())
 	return errors.Join(hostsErr, keysErr)
+}
+
+// stampReader stamps the group reader's view of the snapshot after a
+// refresh: readers use the same full fold and change-index validation as
+// routing. Caller holds refreshMu.
+func (m *homeMap) stampReader(hostsErr error) {
+	m.mu.Lock()
+	current := *m.snap
+	current.readerComplete = hostsErr == nil && current.read && current.readerComplete
+	current.readerCheckedAt = m.clock()
+	m.snap = &current
+	m.mu.Unlock()
 }
 
 // edgesScope is the change-index scope every write under edgesPrefix bumps.
@@ -1528,12 +1538,20 @@ func (m *homeMap) run(stop <-chan struct{}) {
 	tick := time.NewTicker(homeMapInterval)
 	defer tick.Stop()
 	errs := 0
+	var polled time.Time
 	for {
 		select {
 		case <-stop:
 			return
 		case <-tick.C:
+		case <-m.miss:
+			if missPollDue(polled, m.clock()) && m.changeWatch() != nil {
+				polled = m.clock()
+				m.missPoll()
+			}
+			continue
 		}
+		polled = m.clock()
 		ctx, cancel := context.WithTimeout(context.Background(), homeMapTimeout)
 		err := m.poll(ctx)
 		cancel()

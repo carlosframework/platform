@@ -40,7 +40,7 @@ var upgradeInputs = map[string]upgradeInput{
 	"Edge.homes":     {writers: map[string]string{"Edge.ArmHomeMap": "Edge.sweepUpgrades"}},
 	"homeMap.snap": {writers: map[string]string{
 		"homeMap.refreshHosts":       "homeMap.wakeUpgrades",
-		"homeMap.refresh":            "", // copies the published snapshot, changing only the reader gate's fields (readerComplete, readerCheckedAt)
+		"homeMap.stampReader":        "", // copies the published snapshot, changing only the reader gate's fields (readerComplete, readerCheckedAt); refresh and missPoll call it
 		"homeMap.noteGroupPublisher": "", // copies it, changing only groupObserved and readerComplete
 	}},
 	"homeMap.keyCurrent": {writers: map[string]string{"homeMap.refreshKeys": "homeMap.wakeUpgrades"}},
