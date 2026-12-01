@@ -876,7 +876,9 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 				if logSink != nil { // a typed nil in the interface would not be nil
 					rolloutSink = logSink
 				}
-				armRolloutAndRelay(agentCtx, os.Getenv, svc, reg, dd, rolloutSink, openDeployStore)
+				// With the stage relay on every box (#1582): a stage
+				// request lost to a running root pass is asked again.
+				armRolloutAndStageRelay(agentCtx, os.Getenv, svc, reg, dd, rolloutSink, openDeployStore)
 				// The residence-move machinery (issue #331), armed with the
 				// activator: the staging-fallback restore needs a same-region
 				// mirror client, and the move worker needs the service's quiesce
@@ -6171,6 +6173,24 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 			log.Fatalf("adopt: %v", err)
 		}
 	}
+	// #1582: the stage pass installs and stamps the new exec instances the
+	// registry has (stageNewFirst: no Backing, no Unit, no Version) before
+	// the box-wide work below, through a release pass with its own setup,
+	// the full pass's options built afresh and closed after it. The full
+	// pass below builds its own, and still follows.
+	parts := rootPassParts{observer: observer, reg: reg, store: store, pub: pub, hourly: !*stageOnly, checks: restartChecks,
+		pins: generationPins, settled: settled, gate: managedGate, writes: claims.Writes, updates: updateProviders}
+	if *stageOnly && !*configOnly {
+		stageNewFirst(ctx, reg.List, func() (*rootPassSetup, error) { return buildRootPass(parts) },
+			func(ctx context.Context, extra func(registry.Route) bool, opts []release.PassOption) error {
+				// Under the demo admission and pending-output cleanup the
+				// full pass runs under (adoptPassAround), so a demo app's new
+				// instance is admitted and staged exactly as it is there.
+				return adoptPassAround(ctx, *configOnly, *restartOnly, *stageOnly, passLockErr, productionDemoRetentionFor(reg, generationPins), func(demo ...release.PassOption) error {
+					return release.PassFilter(ctx, reg, store, pub, release.OptDir(), restart, extra, append(slices.Clone(opts), demo...)...)
+				})()
+			}, log.Printf)
+	}
 	// Config sync is optional — inert until CARLOS_SECRETS_KEY is set, the
 	// same convention every other optional loop in this package follows. It
 	// runs before release adoption so a newly adopted route's very first
@@ -6230,6 +6250,9 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 		log.Printf("adopt: capability pass: %v", err)
 	}
 
+	// buildRootPass (adopt_passsetup.go) holds the options; these notes are
+	// about them and still hold.
+	//
 	// NagExpiredCanaries(os.Stdout) is set HERE ONLY (2026-08-03 review) — the
 	// canary-TTL nag (spec §5) belongs to the hourly root pass
 	// (carlos-adopt.service, this verb's ExecStart), the same split PR #9's
@@ -6265,44 +6288,11 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 	// no-ops on the stopped unit, exits 0, and stamps a build that has never
 	// run). -stage-only keeps it for the same reason it keeps the converge:
 	// a relayed stage is exactly the request that performs such a restart.
-	pr := proofRoot{
-		obs: observer, reg: reg, store: store, bakeDir: dataDir(),
-		healthyDir: release.RootHealthyDir, policyPath: release.ProofPolicyPath,
-		readKey: readProvingKey, hourly: !*stageOnly, logf: log.Printf,
-	}
-	history, err := configureRootProof(&pr, restartChecks, func() (*release.RootHistoryPass, error) {
-		return openRootHistory(store, release.OptDir())
-	})
-	if err != nil {
-		log.Printf("adopt: %v", err)
-	} else if history != nil {
-		defer history.History.Store.Close()
-		linkRootHistory(history, restartChecks, release.OptDir(), os.Getenv)
-	}
-	recovery := productionNamedUnitRecovery(store, pub, release.OptDir(), claims.Writes)
-	recovery.gate = managedGate
-	passOpts := []release.PassOption{release.WithRootGenerationPins(generationPins), release.WithCapabilities(productionClaimCapsOps(caps.Ops{}, restartChecks.allowLegacy)), release.BakeDir(dataDir()), release.WithRestartAttemptSettled(restartChecks.finish),
-		release.WithRunningVersion(restartChecks.runningVersion),
-		release.WithSelectedRestarts(
-			managedGateCallback(managedGate, rootSelectedRestart(reg, systemdUnits{}, release.OptDir(), os.Getenv, settled, restartChecks, false)),
-			managedGateCallback(managedGate, rootSelectedRestart(reg, systemdUnits{}, release.OptDir(), os.Getenv, nil, restartChecks, true))),
-		release.WithStartUnit(managedGateErr(managedGate, rootStartRoute(reg, release.OptDir(), restartChecks))), release.WithHostWrites(claims.Writes),
-		release.WithDigestRatchet(pointerRatchet(true, release.OptDir(), dataDir(), os.Getenv)),
-		release.WithRollbackRestart(managedGateErr(managedGate, rollbackUnitRestart(reg, systemdUnits{}, release.OptDir(), os.Getenv, restartChecks))),
-		// D3's gate: a fresh gate per root pass, so the policy file is read
-		// at the start of this pass (BeginPass) like every other. Healthy
-		// history is root-owned; diagnostic refusals still use BakeDir.
-		release.WithProofGate(release.NewRootProofGate(release.ProofPolicyPath, dataDir())),
-		// Settings spec §4.3: root alone resolves install requests and
-		// writes /opt/carlos/consumed/<host>, before it stages.
-		updatesPassOption(dataDir(), true, updateProviders...)}
-	passOpts, err = rootAdoptionOptions(passOpts, restartChecks, history, func() release.PassOption { return recovery.passOption(reg, restartChecks, os.Getenv) })
+	setup, err := buildRootPass(parts)
 	if err != nil {
 		return err
 	}
-	if !*stageOnly {
-		passOpts = append(passOpts, release.NagExpiredCanaries(os.Stdout))
-	}
+	defer setup.close()
 	// D3 (proofroot.go) wraps the pass. Before it, record every named-unit
 	// route's live build that has run well as healthy, so the build live when
 	// a requirement is switched on is in the history before this pass can
@@ -6313,8 +6303,8 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 	// pending-output cleanup before a demo app's new output is staged, and
 	// retention after a pass that adopted a demo version, or on the hourly
 	// pass. Both only under this pass's lock, held until the pass returns.
-	passErr := pr.around(ctx, adoptPassAround(ctx, *configOnly, *restartOnly, *stageOnly, passLockErr, productionDemoRetentionFor(reg, generationPins), func(demo ...release.PassOption) error {
-		return release.Pass(ctx, reg, store, pub, release.OptDir(), restart, append(passOpts, demo...)...)
+	passErr := setup.pr.around(ctx, adoptPassAround(ctx, *configOnly, *restartOnly, *stageOnly, passLockErr, productionDemoRetentionFor(reg, generationPins), func(demo ...release.PassOption) error {
+		return release.Pass(ctx, reg, store, pub, release.OptDir(), restart, append(setup.opts, demo...)...)
 	}))
 	if passErr != nil {
 		log.Printf("adopt: %v", passErr)

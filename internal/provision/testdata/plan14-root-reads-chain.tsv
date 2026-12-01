@@ -324,3 +324,4 @@ plan14-root-reads-sec-h3-m6-leftover-host.tsv	8e42c8ece77bba4ec895af4d7cae0aa80a
 plan14-root-reads-sec-h2-flat-tier.tsv	161480ee42d34728c5aed23cb86d36aa5651ed915b43d28eb659f84d7702e897
 plan14-root-reads-demo-disk-slice1-retention.tsv	0586b6f6d50249a42fbf72bb02545476c042d1c8a357c91d75432315997ae7a3
 plan14-root-reads-edge-miss-refresh.tsv	0586b6f6d50249a42fbf72bb02545476c042d1c8a357c91d75432315997ae7a3
+plan14-root-reads-stage-spool-1582.tsv	d57c8e17fe2db097089c9dad5cf108c10d9bd4bf749831a6e32b3f057355b3d9
