@@ -284,6 +284,7 @@ route POST /api/cli/apps/{account}/new
 route POST /api/cli/apps/{account}/new-temporary
 route POST /api/cli/apps/{account}/{app}/assets/purge
 route POST /api/cli/apps/{account}/{app}/build-probe
+route POST /api/cli/apps/{account}/{app}/canary/retire
 route POST /api/cli/apps/{account}/{app}/channels/resign
 route POST /api/cli/apps/{account}/{app}/config/sync
 route POST /api/cli/apps/{account}/{app}/db/{host}/reads

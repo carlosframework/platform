@@ -712,14 +712,20 @@ carlos canary --app jam --environment jam-canary ./jam
 ```sh
 carlos canary ls --app jam
 carlos canary rm --app jam --name new-queue
+carlos canary retire --app jam --name new-queue
 ```
 
 `ls` shows each canary's host, what it is serving, which config bundle it is
 bound to, and what is left of its seven-day lease — refreshed every time you re-promote, so an active canary
-never expires and a forgotten one starts saying so. `rm` deletes the
-instance record: the host stops being served and the process goes away. The
-channel itself remains, followed by nothing, and lapses at the end of its
-lease; there is no pointer to delete.
+never expires and a forgotten one starts saying so. An expired lease only
+warns: the canary keeps serving and nothing is deleted.
+
+`rm` deletes the instance record: the host stops being served and the
+process goes away. The channel stays, followed by nothing. `retire` deletes
+the channel itself. It refuses while any host follows the channel, and until
+the app’s instances have been unchanged for 15 minutes, so run it after that
+quiet period. Shipped releases are never deleted. The Retire button on the
+app’s Releases tab in the console does the same.
 
 One thing this is not: traffic splitting. A canary is a URL, not a
 percentage of production traffic on the app's own hostname.
@@ -1028,6 +1034,11 @@ Shows whether channel pointers carry manifest digests, and lists the channels th
 ```sh
 carlos channels digests
 ```
+
+A line for an app with no entry in the console (it was shipped straight to
+the bucket and never added, or was left behind when a deletion did not
+finish) ends with “(no app on this console)”. The console’s own commands
+cannot reach such an app.
 
 ### carlos pipeline
 

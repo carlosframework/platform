@@ -155,6 +155,7 @@ var linkedPolicies = map[string]linkedPolicy{
 	"POST /api/cli/apps/{account}/{app}/promote":                              linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/rollback":                             linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/channels/resign":                      linkedRefuse,
+	"POST /api/cli/apps/{account}/{app}/canary/retire":                        linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/releases/{version}/authorize":          linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/releases/{version}/authorize":         linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/releases":                             linkedRefuse,

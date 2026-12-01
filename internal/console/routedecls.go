@@ -572,6 +572,9 @@ var routeDecls = []routeDecl{
 	// manifest digests the console then signs into the channel's pointer, so
 	// no credential reaches it.
 	{Pattern: "POST /api/cli/apps/{account}/{app}/channels/resign", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIChannelResign},
+	// `carlos canary retire` (#1634): the browser's Retire over the CLI. A
+	// person's act, like resign: closed to every service credential.
+	{Pattern: "POST /api/cli/apps/{account}/{app}/canary/retire", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIRetireCanary},
 	// `carlos releases authorize` (settings spec §4.1): GET shows a build's
 	// digests, POST signs a promotion record for the digest a person
 	// confirmed. A credential the app holds never vouches for a build.

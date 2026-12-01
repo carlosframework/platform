@@ -407,6 +407,9 @@ var closedDoors = []string{
 	// `carlos channels resign`: the console signs digests a person has
 	// confirmed. A credential never confirms on a person's behalf.
 	"POST /api/cli/apps/{account}/{app}/channels/resign",
+	// `carlos canary retire` (#1634): deleting a canary's pointer is a
+	// person's act, like the browser's Retire.
+	"POST /api/cli/apps/{account}/{app}/canary/retire",
 	// `carlos releases authorize`: the console signs a promotion record for
 	// the digest a person confirmed. The GET is closed with it, as the
 	// pointer-digests read is: a credential has no plan to confirm.
@@ -1943,8 +1946,8 @@ func walkClosedDoors(t *testing.T, fx *consoleFixture, tok string) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 123 {
-		t.Errorf("walked %d closed doors, want all %d (and 123 today: three domain purchase doors, two domain transfer doors, the account's domains list, four saved-contact doors, the domain point door, the transfer resolve door, two managed admission doors, the fleet show door, two managed configuration doors, three environment ownership doors, instance-token, three door-key doors, the routes door, the regional placements write, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, seven fleets, the instance label door, the fleet secrets key door, the two person link doors (list and unlink), the share mint, the operator's share stop, the six home link doors, four services, two email credentials, email pause, the build probe, the swap policy, the copy count, the interactive setting, the interactive session door, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, eleven system doors, three deployment-wide antivirus, the PDF status door, the media status door, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, two release authorize doors, four store-entitlement doors, the store versioning setter, two account plan doors, three platform grant doors, two billing problem doors, the billing revenue and payments doors, the billing house door, three account subdomain doors, the subdomain inventory, the two certificate import doors (#1429), the two platform update hold doors (#1442), and the claimed source door)",
+	if seen != len(closedDoors) || seen != 124 {
+		t.Errorf("walked %d closed doors, want all %d (and 124 today: three domain purchase doors, two domain transfer doors, the account's domains list, four saved-contact doors, the domain point door, the transfer resolve door, two managed admission doors, the fleet show door, two managed configuration doors, three environment ownership doors, instance-token, three door-key doors, the routes door, the regional placements write, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, seven fleets, the instance label door, the fleet secrets key door, the two person link doors (list and unlink), the share mint, the operator's share stop, the six home link doors, four services, two email credentials, email pause, the build probe, the swap policy, the copy count, the interactive setting, the interactive session door, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, eleven system doors, three deployment-wide antivirus, the PDF status door, the media status door, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, the canary retire (#1634), two release authorize doors, four store-entitlement doors, the store versioning setter, two account plan doors, three platform grant doors, two billing problem doors, the billing revenue and payments doors, the billing house door, three account subdomain doors, the subdomain inventory, the two certificate import doors (#1429), the two platform update hold doors (#1442), and the claimed source door)",
 			seen, len(closedDoors))
 	}
 }

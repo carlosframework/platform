@@ -10,11 +10,11 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 
 | Status | Rows |
 |---|---:|
-| both | 48 |
+| both | 49 |
 | partial | 9 |
 | gap | 73 |
 | cli-only | 21 |
-| console-only | 19 |
+| console-only | 18 |
 | Total | 170 |
 
 ## account
@@ -217,7 +217,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | canary-deploy | partial | `canary deploy` | `POST /a/{sqid}/apps/{app}/canary` |  | The console points a canary at a shipped version but gives it no host of its own. |
 | canary-list | both | `canary ls` | `GET /a/{sqid}/apps/{app}/releases` |  |  |
 | canary-rm | gap | `canary rm` |  | [wp-instances](#wp-instances) | Deletes the canary's instance and leaves its channel. The console has no instance delete (instances-delete); its Retire is a different operation (canary-retire). |
-| canary-retire | console-only |  | `POST /a/{sqid}/apps/{app}/canary/retire` |  | Retires the canary's channel and refuses while any host follows it. No CLI verb retires a channel: canary rm deletes the instance and leaves the channel. |
+| canary-retire | both | `canary retire` | `POST /a/{sqid}/apps/{app}/canary/retire` |  | Retires the canary's channel and refuses while any host follows it. canary rm deletes the instance and leaves the channel. |
 | channels | both | `channels` | `GET /a/{sqid}/apps/{app}/releases` |  |  |
 | releases-pull | cli-only | `releases pull` |  |  | Copies a shipped release out of a console and checks each named file against the manifest's recorded size and digest. |
 | channels-resign | gap | `channels resign` |  | [wp-settings](#wp-settings) |  |

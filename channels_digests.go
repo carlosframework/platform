@@ -63,6 +63,10 @@ const (
 	textRepairUnknown       = "this console does not list repairs: upgrade it, or ask the bucket directly"
 )
 
+// The mark after a line's repair when the console has no app for it
+// (#1634), reviewed by Luna under delegation (2026-12-01).
+const textRepairNoApp = "%s (no app on this console)"
+
 // apiDigestRepair is a channel whose head a fresh or replaced box would
 // refuse: Unbound (not bound to its account: the pointer names none, or the
 // key grant it was signed under names none) or NoRecord (no digest and no
@@ -86,6 +90,10 @@ type apiDigestRepair struct {
 	NoBuild       bool   `json:"no_build,omitempty"`
 	Grant         string `json:"grant,omitempty"`
 	GrantMintedAt string `json:"grant_minted_at,omitempty"`
+	// NoApp is a line of an app the console has no row for, live or in the
+	// trash, under an account it has (#1634); an older console, and the
+	// direct-store report, never set it.
+	NoApp bool `json:"no_app,omitempty"`
 }
 
 // apiPointerDigests is the pointer-digest report: the console's, or one
@@ -102,7 +110,18 @@ type apiPointerDigests struct {
 // account first, since an unbound pointer is refused before its bytes are.
 // A record is repaired by authorizing its version: promoting a head's
 // version again writes no record.
+//
+// A line of an app the console has no row for keeps its repair and says so
+// after it (#1634): no member door reaches such an app.
 func repairCell(r apiDigestRepair) string {
+	if r.NoApp {
+		return fmt.Sprintf(textRepairNoApp, repairText(r))
+	}
+	return repairText(r)
+}
+
+// repairText is repairCell's repair, before any mark.
+func repairText(r apiDigestRepair) string {
 	switch {
 	case r.Record && r.Unread:
 		return fmt.Sprintf(textRepairRecordRetry, r.Error)

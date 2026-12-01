@@ -2369,6 +2369,13 @@ var claimFixtures = map[string]claimFixture{
 		apps: claimRefs("bab/titogo"),
 		do:   claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/retention", `{"keep": 50}`),
 	}},
+	"route POST /api/cli/apps/{account}/{app}/canary/retire": {door: &claimDoor{
+		apps: claimRefs("bab/kass"),
+		setup: func(t *testing.T, cx *claimCase) {
+			cx.mustForm(t, "/a/bab/apps/kass/canary", "name", "rc", "version", "v1")
+		},
+		do: claimAPI(http.MethodPost, "/api/cli/apps/bab/kass/canary/retire", `{"name":"rc"}`),
+	}},
 	"route POST /api/cli/apps/{account}/{app}/channels/resign": {door: &claimDoor{
 		apps:  claimRefs("bab/kass"),
 		setup: func(t *testing.T, cx *claimCase) { cx.resignPlan(t, "canary/x") },

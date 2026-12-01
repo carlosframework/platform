@@ -497,7 +497,7 @@ var identityFoldExceptions = map[string]foldException{
 	"internal/console/resolve.go: preferredSeg: strings.EqualFold(accts[i].Name, a.Name)":                                                                    {1, whyAccountName},
 	"internal/console/scanhook.go: validCallbackPath: strings.ToLower(p)":                                                                                    {1, whyURL},
 	"internal/console/server.go: (*Server).handleNewCanary: strings.ToLower(strings.TrimSpace(r.FormValue(\"name\")))":                                       {1, whyAppName},
-	"internal/console/server.go: (*Server).handleRetireCanary: strings.ToLower(strings.TrimSpace(r.FormValue(\"name\")))":                                    {1, whyAppName},
+	"internal/console/canary_retire.go: (*Server).handleRetireCanary: strings.ToLower(strings.TrimSpace(r.FormValue(\"name\")))":                             {1, whyAppName},
 	"internal/console/server.go: normalizeAppName: strings.ToLower(strings.TrimSpace(name))":                                                                 {1, whyAppName},
 	"internal/console/hostnorm.go: normalizeDelegationZone: strings.ToLower(strings.TrimSpace(raw))":                                                         {1, whyHost},
 	"internal/console/server.go: normalizeHost: strings.ToLower(strings.TrimSpace(host))":                                                                    {1, whyHost},

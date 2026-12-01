@@ -307,6 +307,11 @@ type digestRepRow struct {
 	NoBuild       bool   `json:"no_build,omitempty"`
 	Grant         string `json:"grant,omitempty"`
 	GrantMintedAt string `json:"grant_minted_at,omitempty"`
+	// NoApp is a line of an app this console has no row for, live or in
+	// the trash, under an account it has: shipped straight to the bucket
+	// and never adopted, or left by a purge that did not finish (#1634).
+	// The CLI says so beside the repair, since no member door reaches it.
+	NoApp bool `json:"no_app,omitempty"`
 }
 
 // grantMinted is a grant's mint time on the wire, or "" for no grant.
@@ -343,7 +348,9 @@ func (s *Server) walkDigestAccount(ctx context.Context, sqid string, bucketOnly 
 		row.Error = fmt.Sprintf(textBucketListApps, sqid, err)
 		return wk
 	}
+	noApp := s.digestNoApp(ctx, sqid, bucketOnly)
 	for _, app := range apps {
+		orphan := noApp(app)
 		states, _, err := release.DigestReport(ctx, s.cfg.Releases, s.cfg.ReleasePub, sqid, app)
 		if err != nil {
 			row.Error = err.Error()
@@ -365,7 +372,7 @@ func (s *Server) walkDigestAccount(ctx context.Context, sqid string, bucketOnly 
 			}
 			if st.Err == "" && st.NeedsRepair() {
 				wk.repairs = append(wk.repairs, digestRepRow{Account: sqid, App: app, Channel: st.Channel, Version: st.Version, Unbound: st.Unbound, NoRecord: st.NoRecord,
-					Grant: st.Grant, GrantMintedAt: grantMinted(st.Grant, st.GrantMintedAt)})
+					Grant: st.Grant, GrantMintedAt: grantMinted(st.Grant, st.GrantMintedAt), NoApp: orphan})
 			}
 		}
 		// Every record a box refuses, whichever head names its version: one
@@ -381,8 +388,34 @@ func (s *Server) walkDigestAccount(ctx context.Context, sqid string, bucketOnly 
 				row.Error = rec.Err
 			}
 			wk.repairs = append(wk.repairs, digestRepRow{Account: sqid, App: app, Version: rec.Version, Record: true, Error: rec.Err,
-				Unread: rec.Unread, NoBuild: rec.NoBuild, Grant: rec.Grant, GrantMintedAt: grantMinted(rec.Grant, rec.GrantMintedAt)})
+				Unread: rec.Unread, NoBuild: rec.NoBuild, Grant: rec.Grant, GrantMintedAt: grantMinted(rec.Grant, rec.GrantMintedAt), NoApp: orphan})
 		}
 	}
 	return wk
+}
+
+// digestNoApp answers, per app of the account sqid, whether this console
+// has no row for it, live or trashed (digestRepRow.NoApp). Only an account
+// the console has is labelled: a bucket-only account's row already says so
+// (BucketOnly), and the console can tell nothing about its apps. A lookup
+// that fails answers false: the label only adds a hint.
+func (s *Server) digestNoApp(ctx context.Context, sqid string, bucketOnly bool) func(app string) bool {
+	if bucketOnly {
+		return func(string) bool { return false }
+	}
+	a, err := s.store.AccountBySqid(sqid)
+	if err != nil || a == nil {
+		if err != nil {
+			log.Printf("console: pointer digests: account %s: %v", sqid, err)
+		}
+		return func(string) bool { return false }
+	}
+	return func(app string) bool {
+		live, err := s.store.HasAppInContext(ctx, a.ID, app)
+		if err != nil || live {
+			return false
+		}
+		trashed, err := s.store.HasTrashedAppInContext(ctx, a.ID, app)
+		return err == nil && !trashed
+	}
 }

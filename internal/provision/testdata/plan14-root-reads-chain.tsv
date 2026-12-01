@@ -326,3 +326,4 @@ plan14-root-reads-demo-disk-slice1-retention.tsv	0586b6f6d50249a42fbf72bb0254547
 plan14-root-reads-edge-miss-refresh.tsv	0586b6f6d50249a42fbf72bb02545476c042d1c8a357c91d75432315997ae7a3
 plan14-root-reads-stage-spool-1582.tsv	d57c8e17fe2db097089c9dad5cf108c10d9bd4bf749831a6e32b3f057355b3d9
 plan14-root-reads-instance-senders-1.tsv	d57c8e17fe2db097089c9dad5cf108c10d9bd4bf749831a6e32b3f057355b3d9
+plan14-root-reads-canary-retire-cli-1634.tsv	d57c8e17fe2db097089c9dad5cf108c10d9bd4bf749831a6e32b3f057355b3d9
