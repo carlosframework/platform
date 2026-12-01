@@ -471,6 +471,33 @@ func (s *Server) emailReply(ctx context.Context, acct *Account, app string, rec 
 				entry["pause_kind"] = pz.Kind
 			}
 		}
+		// An instance sender holds no credential, so today's "active" rule
+		// (a credential, not paused) would read every one as paused; its
+		// entry says its state instead (instance senders §5). Additive.
+		if sn.Scope == mail.ScopeInstance {
+			var appSender *mail.Sender
+			if len(all) > 0 && all[0].ID == mail.SenderAppID {
+				appSender = all[0]
+			}
+			state, hold := instanceSenderState(sn, appSender)
+			entry["state"] = state
+			entry["active"] = state == instanceStateSending
+			addrs := []string{}
+			if sn.Grant != nil {
+				addrs = append(addrs, sn.Grant.Addresses...)
+			}
+			entry["addresses"] = addrs
+			if pending := append(append([]string(nil), sn.Reserving...), sn.Releasing...); len(pending) > 0 {
+				entry["pending"] = pending
+			}
+			if sn.Removing != nil {
+				entry["removing"] = sn.Removing
+			}
+			if state == instanceStateHeld {
+				entry["pause"] = hold
+				entry["pause_kind"] = hold.Kind
+			}
+		}
 		senders = append(senders, entry)
 	}
 	appPause := rec.EffectivePause()
@@ -1055,6 +1082,13 @@ func (s *Server) handleAPIEmailDomainEnsure(w http.ResponseWriter, r *http.Reque
 			jsonError(w, http.StatusConflict, mailDomainUnavailableMsg)
 			return
 		}
+		// Another app's instance addresses depend on this domain (instance
+		// senders decision 6): a conflict the caller can clear.
+		var inUse *mail.AddressesInUseError
+		if errors.As(err, &inUse) {
+			jsonError(w, http.StatusConflict, domainInUseMessage(inUse))
+			return
+		}
 		// ErrIdentityNotOwned (#216): SES already has an identity for this
 		// domain that this account's claim did not create. The member is
 		// told exactly how to prove control, because the proof is the only
@@ -1207,6 +1241,11 @@ func (s *Server) handleAPIEmailDomainRemove(w http.ResponseWriter, r *http.Reque
 		// clears another account's claim.
 		if errors.Is(err, mail.ErrDomainIsFrom) {
 			jsonError(w, http.StatusConflict, s.mailFromConflictMessage(ctx, acct, app, domain))
+			return
+		}
+		var inUse *mail.AddressesInUseError
+		if errors.As(err, &inUse) {
+			jsonError(w, http.StatusConflict, domainInUseMessage(inUse))
 			return
 		}
 		// 404 covers both "this app does not use that domain" and "that
@@ -1587,8 +1626,9 @@ func (s *Server) handleAPIEmailPause(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Paused   *bool `json:"paused"`
-		DailyCap int   `json:"daily_cap"`
+		Paused   *bool  `json:"paused"`
+		DailyCap int    `json:"daily_cap"`
+		Host     string `json:"host"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -1600,6 +1640,12 @@ func (s *Server) handleAPIEmailPause(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), mailPauseTimeout)
 	defer cancel()
+	// One instance's sender only (instance senders §5): its pause and its
+	// cap, nothing of the app sender's or a sibling's.
+	if req.Host != "" {
+		s.pauseInstanceSender(ctx, w, acct, app, addr, req.Host, req.Paused, req.DailyCap)
+		return
+	}
 
 	if req.DailyCap > 0 {
 		domains, err := s.mailAppDomains(ctx, acct, app)
@@ -1634,7 +1680,10 @@ func (s *Server) handleAPIEmailPause(w http.ResponseWriter, r *http.Request) {
 		// by mailcounts.go's enforceMailLimits (I3, review follow-up). An
 		// empty PauseKind is exactly what makes a manual pause never
 		// auto-resume on the UTC day roll, same as a rate pause.
-		rec, err = mail.SetPaused(ctx, s.claimMailStore(), s.cfg.MailProvisioner, acct.Sqid, app, *req.Paused, "", time.Now())
+		// SetAppPause decides the target under the app lock the
+		// per-instance switch holds (Paul's ruling on #1581): in
+		// per-instance mode, the hold over every instance.
+		rec, err = mail.SetAppPause(ctx, s.claimMailStore(), s.cfg.MailProvisioner, acct.Sqid, app, *req.Paused, time.Now())
 		if errors.Is(err, mail.ErrNotProvisioned) {
 			jsonError(w, http.StatusConflict, "no provisioned email credential to pause — enable email first")
 			return

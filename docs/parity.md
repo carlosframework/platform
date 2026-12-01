@@ -12,10 +12,10 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 |---|---:|
 | both | 48 |
 | partial | 9 |
-| gap | 70 |
+| gap | 73 |
 | cli-only | 21 |
 | console-only | 19 |
-| Total | 167 |
+| Total | 170 |
 
 ## account
 
@@ -131,6 +131,9 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | email-credentials | partial | `email credentials create`<br>`email credentials list`<br>`email credentials revoke` | `GET /a/{sqid}/apps/{app}/settings/{section}` |  | The console lists credentials read-only; it cannot create or revoke them. |
 | email-rotate | gap | `email rotate` |  | [wp-email-storage](#wp-email-storage) |  |
 | email-submission | gap | `email submission on`<br>`email submission off` |  | [wp-email-storage](#wp-email-storage) | Switches an app to sending through the box: no SMTP credential in its instances. |
+| email-instance | gap | `email instance create`<br>`email instance status`<br>`email instance rm` |  | [wp-email-storage](#wp-email-storage) | Gives one instance of an app its own email sender, shows it, or removes it. |
+| email-addresses | gap | `email addresses add`<br>`email addresses rm` |  | [wp-email-storage](#wp-email-storage) | Lets one instance send as one exact address on the app's domain, or stops it. |
+| email-per-instance | gap | `email per-instance on`<br>`email per-instance off` |  | [wp-email-storage](#wp-email-storage) | Makes every instance of an app send only as its own sender. |
 
 ## fleets
 
@@ -346,6 +349,9 @@ Discussion #737.
 - `email-events` (email), CLI has `email events`, `email events push`
 - `email-rotate` (email), CLI has `email rotate`
 - `email-submission` (email), CLI has `email submission on`, `email submission off`
+- `email-instance` (email), CLI has `email instance create`, `email instance status`, `email instance rm`
+- `email-addresses` (email), CLI has `email addresses add`, `email addresses rm`
+- `email-per-instance` (email), CLI has `email per-instance on`, `email per-instance off`
 
 <a id="wp-cli-verbs"></a>
 

@@ -293,6 +293,8 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /api/cli/apps/{account}/{app}/policy":    claimAPIRead(claimWorldPolicy, "/api/cli/apps/bab/titogo/policy", `"default_size":"small"`),
 	"route GET /api/cli/apps/{account}/{app}/email": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.emailDeclared(t) },
 		"/api/cli/apps/bab/titogo/email", claimMailDomain),
+	"route GET /api/cli/apps/{account}/{app}/instances/{host}/email": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.instanceSenderWorld(t, true) },
+		"/api/cli/apps/bab/titogo/instances/acme.go.tito.io/email", "p@"+claimMailDomain),
 	"route GET /api/cli/apps/{account}/{app}/email/events": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.emailProvisioned(t) },
 		"/api/cli/apps/bab/titogo/email/events", `"events"`),
 	"route GET /api/cli/apps/{account}/{app}/email/events/push": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.emailPush(t) },

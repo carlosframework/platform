@@ -55,7 +55,7 @@ fatal	.	attachUnclaimedHost	log.Fatalf	2
 fatal	.	authCommand	os.Exit	2
 fatal	.	billingError	log.Fatalf	1
 fatal	.	buildCommandRoot	os.Exit	3
-fatal	.	checkAccountID	log.Fatalf	2
+fatal	.	checkAccountID	log.Fatalf	1
 fatal	.	checkEnvironmentFlag	log.Fatal	1
 fatal	.	checkEnvironmentFlag	log.Fatalf	1
 fatal	.	checkIfVersionGiven	log.Fatal	1

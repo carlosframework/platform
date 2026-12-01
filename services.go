@@ -34,7 +34,7 @@ import (
 
 const servicesUsage = `usage: carlos services <create|ls|rotate|revoke> [flags]
 
-  create --role <publish|deploy|instance|operate|service|run|usage|admin> [--app <app>] [--account <sqid|name>] [--json] <name>
+  create --role <publish|deploy|instance|operate|service|mail|run|usage|admin> [--app <app>] [--account <sqid|name>] [--json] <name>
                   mint a credential a SERVER holds, bound to this account —
                   not to you. Unlike your own CLI token, its reach is fixed
                   at mint: adding you to another account later does not widen
@@ -49,6 +49,7 @@ const servicesUsage = `usage: carlos services <create|ls|rotate|revoke> [flags]
                   apps. Omit --app for an account-scoped credential.
                   --role run needs --app and --commands, the command
                   prefixes it may run: --commands "import classic,import sync".
+                  mail: give an app's instances their own email senders and addresses. Can't deploy, pause, raise a cap or read who was emailed.
                   Words are matched exactly, from the start of the command.
                   --json prints one JSON object and nothing else, the bare
                   secret in its "secret" field: carlos services create
@@ -172,8 +173,8 @@ func validServiceHandle(handle string) error {
 // help and create's usage line, at package level so a test can read the
 // role lists they name (TestServicesHelpNamesEveryRole).
 const (
-	servicesCreateRoleHelp = "role: publish, deploy, instance, operate, service, run, team, usage or admin (required)"
-	servicesCreateUsage    = "usage: carlos services create --role <publish|deploy|instance|operate|service|run|team|usage|admin> [--app <app>] " +
+	servicesCreateRoleHelp = "role: publish, deploy, instance, operate, service, mail, run, team, usage or admin (required)"
+	servicesCreateUsage    = "usage: carlos services create --role <publish|deploy|instance|operate|service|mail|run|team|usage|admin> [--app <app>] " +
 		"[--rungs <list>] [--commands <list>] [--scope <name>] [--account <sqid|name>] [--account-id <sqid>] [--console <origin>] [--json] <name>"
 )
 

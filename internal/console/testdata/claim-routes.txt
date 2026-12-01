@@ -23,6 +23,8 @@ route DELETE /api/cli/apps/{account}/{app}/email/credentials/{name}
 route DELETE /api/cli/apps/{account}/{app}/email/domains/{domain}
 route DELETE /api/cli/apps/{account}/{app}/email/events/push
 route DELETE /api/cli/apps/{account}/{app}/instances/{host}
+route DELETE /api/cli/apps/{account}/{app}/instances/{host}/email
+route DELETE /api/cli/apps/{account}/{app}/instances/{host}/email/addresses/{address}
 route DELETE /api/cli/apps/{account}/{app}/instances/{host}/move
 route DELETE /api/cli/apps/{account}/{app}/sidecars/{name}
 route DELETE /api/cli/link
@@ -105,6 +107,7 @@ route GET /api/cli/apps/{account}/{app}/geo
 route GET /api/cli/apps/{account}/{app}/instances
 route GET /api/cli/apps/{account}/{app}/instances/{host}
 route GET /api/cli/apps/{account}/{app}/instances/{host}/backups
+route GET /api/cli/apps/{account}/{app}/instances/{host}/email
 route GET /api/cli/apps/{account}/{app}/instances/{host}/interactive
 route GET /api/cli/apps/{account}/{app}/instances/{host}/move
 route GET /api/cli/apps/{account}/{app}/instances/{host}/move/offline
@@ -294,6 +297,7 @@ route POST /api/cli/apps/{account}/{app}/email/domains
 route POST /api/cli/apps/{account}/{app}/email/domains/{domain}/verify
 route POST /api/cli/apps/{account}/{app}/email/enable
 route POST /api/cli/apps/{account}/{app}/email/pause
+route POST /api/cli/apps/{account}/{app}/email/per-instance
 route POST /api/cli/apps/{account}/{app}/email/rotate
 route POST /api/cli/apps/{account}/{app}/email/submission
 route POST /api/cli/apps/{account}/{app}/environments/fork
@@ -303,6 +307,7 @@ route POST /api/cli/apps/{account}/{app}/features
 route POST /api/cli/apps/{account}/{app}/instance-token
 route POST /api/cli/apps/{account}/{app}/instances
 route POST /api/cli/apps/{account}/{app}/instances/{host}/channel
+route POST /api/cli/apps/{account}/{app}/instances/{host}/email
 route POST /api/cli/apps/{account}/{app}/instances/{host}/gate-pass
 route POST /api/cli/apps/{account}/{app}/instances/{host}/import/abort
 route POST /api/cli/apps/{account}/{app}/instances/{host}/import/commit
@@ -436,6 +441,7 @@ route PUT /api/cli/apps/{account}/{app}/domains/{host}/paths
 route PUT /api/cli/apps/{account}/{app}/domains/{host}/placements
 route PUT /api/cli/apps/{account}/{app}/email/events/push
 route PUT /api/cli/apps/{account}/{app}/instances-manifest
+route PUT /api/cli/apps/{account}/{app}/instances/{host}/email/addresses/{address}
 route PUT /api/cli/apps/{account}/{app}/instances/{host}/import
 route PUT /api/cli/apps/{account}/{app}/instances/{host}/updates
 route PUT /api/cli/apps/{account}/{app}/interactive

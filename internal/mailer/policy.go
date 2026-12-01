@@ -18,6 +18,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/mailsubmit"
 	"github.com/carlosframework/platform/internal/mailwire"
+	"github.com/carlosframework/platform/internal/provision"
 )
 
 // senderTTL is how long a sender record is kept: a pause or a switch-off
@@ -40,6 +41,8 @@ type decision struct {
 	retryAfter string
 
 	sender     *mailwire.SenderView
+	senderID   string   // the chosen sender's id: "app", or the route's instance id
+	tenant     string   // the SES tenant to name, from the APP sender ("" for none)
 	from       string   // the bare From address
 	to         []string // the parsed envelope recipients
 	configSet  string
@@ -144,8 +147,33 @@ func (m *Mailer) admit(ctx context.Context, req mailsubmit.SendRequest) decision
 		return refuse(http.StatusForbidden, mailsubmit.CodeSubmissionOff)
 	}
 
-	// 3. Pause, on the record (decision 8).
-	if p := sender.EffectivePause(); p != nil {
+	// 2b. Per-instance mode (instance senders design, decision 2 and §6):
+	// the sender is the stamped route's own, never the app sender, and an
+	// instance with no live sender of its own is refused. The app sender
+	// stays in hand for the From rule's domain grant and the tenant.
+	appSender := sender
+	senderID := mailwire.SenderAppID
+	if appSender.PerInstance {
+		id := provision.InstanceID(req.Host)
+		inst, err := m.senderByID(ctx, req.Account, req.App, id, now)
+		if err != nil {
+			m.logf("mailer: sender %s/%s/%s: %v", req.Account, req.App, id, err)
+			return unavailable
+		}
+		if inst == nil || inst.ID != id || inst.Scope != mailwire.ScopeInstance || inst.Host != req.Host || inst.Removing != nil {
+			return refuse(http.StatusForbidden, mailsubmit.CodeNoSender)
+		}
+		sender, senderID = inst, id
+	}
+
+	// 3. Pause, on the record (decision 8). An instance sender's own pause,
+	// else the app sender's hold over every instance (decision 16 (a)); the
+	// app sender's per-instance pause is never read for an instance.
+	p := sender.EffectivePause()
+	if p == nil && senderID != mailwire.SenderAppID {
+		p = appSender.InstancesPause
+	}
+	if p != nil {
 		d := refuse(http.StatusTooManyRequests, mailsubmit.CodePaused)
 		d.retryAfter = "3600"
 		if p.LiftsAtDayRoll() {
@@ -170,9 +198,11 @@ func (m *Mailer) admit(ctx context.Context, req mailsubmit.SendRequest) decision
 	// refused (review round 1, Task 5 P1-1).
 	at := strings.LastIndexByte(from, '@')
 	domain := strings.ToLower(from[at+1:])
+	// The domain grant is always the app sender's: an instance sender's
+	// address grants live on its app's domains (decision 4 (b)).
 	var granted []string
-	if sender.Grant != nil {
-		granted = sender.Grant.Domains
+	if appSender.Grant != nil {
+		granted = appSender.Grant.Domains
 	}
 	var dv *mailwire.DomainView
 	if slices.Contains(granted, domain) {
@@ -181,7 +211,11 @@ func (m *Mailer) admit(ctx context.Context, req mailsubmit.SendRequest) decision
 			return unavailable
 		}
 	}
-	switch mailwire.CheckFromDomain(granted, domain, req.App, m.mailRegion, dv) {
+	verdict := mailwire.CheckFromDomain(granted, domain, req.App, m.mailRegion, dv)
+	if senderID != mailwire.SenderAppID {
+		verdict = mailwire.CheckInstanceFrom(sender, appSender, from, req.App, m.mailRegion, dv)
+	}
+	switch verdict {
 	case mailwire.FromSendable:
 	case mailwire.FromNoConfigSet:
 		m.logf("mailer: %s/%s: domain %s has no configuration set in %s (no event destination on this deployment); submission refused", req.Account, req.App, domain, m.mailRegion)
@@ -191,9 +225,9 @@ func (m *Mailer) admit(ctx context.Context, req mailsubmit.SendRequest) decision
 	}
 	region := dv.Regions[m.mailRegion]
 
-	// The sender is the app sender, read from its own key (decision 5):
-	// the key and the tag name it by that id, never by the body's.
-	key := req.Account + "/" + req.App + "/" + mailwire.SenderAppID
+	// The sender is the one chosen above, read from its own key: the key and
+	// the tag name it by that id, never by the body's.
+	key := req.Account + "/" + req.App + "/" + senderID
 	day := Day(now)
 
 	// 6. The per-sender rate (G9), before the cap's fsynced write, so a
@@ -208,7 +242,10 @@ func (m *Mailer) admit(ctx context.Context, req mailsubmit.SendRequest) decision
 	// 7. The per-box daily cap (decision 9, §4.1 (a)): messages, not
 	// recipients, as the console counts Send events. A refusal gives the
 	// rate token back: a capped sender is not also rate-limited.
-	limit := sender.Grant.DailyCap
+	limit := 0
+	if sender.Grant != nil {
+		limit = sender.Grant.DailyCap
+	}
 	if limit <= 0 {
 		limit = mailwire.DefaultDailyCap
 	}
@@ -224,12 +261,21 @@ func (m *Mailer) admit(ctx context.Context, req mailsubmit.SendRequest) decision
 		d.retryAfter = secondsToMidnight(now)
 		return d
 	}
-	return decision{sender: sender, from: from, configSet: region.ConfigSet, counterKey: key, day: day}
+	tenant := ""
+	if appSender.TenantARN != "" {
+		tenant = mailwire.TenantName(req.Account)
+	}
+	return decision{sender: sender, senderID: senderID, tenant: tenant, from: from, configSet: region.ConfigSet, counterKey: key, day: day}
 }
 
 // sender is the app sender record, cached senderTTL.
 func (m *Mailer) sender(ctx context.Context, acct, app string, now time.Time) (*mailwire.SenderView, error) {
-	key := mailwire.SenderKey(acct, app, mailwire.SenderAppID)
+	return m.senderByID(ctx, acct, app, mailwire.SenderAppID, now)
+}
+
+// senderByID is one sender record by id, cached senderTTL.
+func (m *Mailer) senderByID(ctx context.Context, acct, app, id string, now time.Time) (*mailwire.SenderView, error) {
+	key := mailwire.SenderKey(acct, app, id)
 	if v, ok := m.senders.get(key, now, senderTTL, senderTTL); ok {
 		return v, nil
 	}

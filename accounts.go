@@ -835,20 +835,29 @@ func pickAccount(accts []registry.Account, want string) (string, error) {
 // real ops account is "bab". A name in --account-id is a mistake with no
 // honest reading, so it is refused by shape before anything else happens.
 func checkAccountID(wantID string) string {
+	id, err := checkAccountIDE(wantID)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	return id
+}
+
+// checkAccountIDE is checkAccountID returning its refusal, for a command
+// that returns errors (AGENTS.md "Writing Go here").
+func checkAccountIDE(wantID string) (string, error) {
 	wantID = strings.TrimSpace(wantID)
 	if wantID == "" || domains.ValidSqid(wantID) {
-		return wantID
+		return wantID, nil
 	}
 	// "ops" is THE trap: it is the default --account value, the one account
 	// name every operator types, and it is name-shaped in a way that reads
 	// exactly like a short sqid. Name its actual sqid rather than making
 	// someone go look it up.
 	if wantID == "ops" {
-		log.Fatalf(`--account-id takes a sqid; "ops" is a name — use --account ops, or --account-id %s`, release.OpsAccount)
+		return "", fmt.Errorf(`--account-id takes a sqid; "ops" is a name — use --account ops, or --account-id %s`, release.OpsAccount)
 	}
-	log.Fatalf("--account-id %q is not a sqid (sqids use only the letters %s — no i, l, o) — "+
+	return "", fmt.Errorf("--account-id %q is not a sqid (sqids use only the letters %s — no i, l, o) — "+
 		"it looks like a NAME; names go in --account", wantID, domains.SqidAlphabet)
-	return ""
 }
 
 // resolveAccount turns a --account/--account-id pair into an account sqid.

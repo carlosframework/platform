@@ -242,6 +242,12 @@ FROM cli_tokens WHERE token_hash = ?`, hash).
 		if r == svcrole.Usage && app == "" {
 			return Principal{}, false
 		}
+		// A mail credential is minted bound to one app (instance senders
+		// decision 12), so one with no app is a row this console did not
+		// write, never a credential onboarding every app's instances.
+		if r == svcrole.Mail && app == "" {
+			return Principal{}, false
+		}
 		p = Principal{Kind: PrincipalService, Address: addr, AccountID: accountID, App: app, Role: r, Name: name, Rungs: scope,
 			CredentialID: credID, Commands: granted, Scope: teamScope}
 		// A platform credential is its own account's, bound to no app,
@@ -304,6 +310,9 @@ const (
 // ErrAccountScopedUsage is a usage credential minted without an app. The
 // store refuses it, so neither mint door can forget it.
 var ErrAccountScopedUsage = errors.New(usageCopyNoApp)
+
+// ErrAccountScopedMail is a mail credential minted without an app.
+var ErrAccountScopedMail = errors.New(mailInstanceCopy.MailNoApp)
 
 // ErrUsageOff is a usage credential minted while CONSOLE_INSTANCE_USAGE is
 // off. The store has no config, so this one is the server's
@@ -518,6 +527,11 @@ func (s *Store) claimRawNewServicePrincipalScoped(accountID int64, name, app str
 	// so it names that app, as Deploy and Run do.
 	if role == svcrole.Usage && app == "" {
 		return "", ErrAccountScopedUsage
+	}
+	// A mail credential onboards one app's instances (instance senders
+	// decision 12), so it names that app.
+	if role == svcrole.Mail && app == "" {
+		return "", ErrAccountScopedMail
 	}
 	canon, err := canonicalRungs(rungs)
 	if err != nil {

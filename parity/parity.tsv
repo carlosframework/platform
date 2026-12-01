@@ -150,6 +150,9 @@ email-events	email	gap	email events ; email events push		wp-email-storage
 email-credentials	email	partial	email credentials create ; email credentials list ; email credentials revoke	GET /a/{sqid}/apps/{app}/settings/{section}			The console lists credentials read-only; it cannot create or revoke them.
 email-rotate	email	gap	email rotate		wp-email-storage		
 email-submission	email	gap	email submission on ; email submission off		wp-email-storage		Switches an app to sending through the box: no SMTP credential in its instances.
+email-instance	email	gap	email instance create ; email instance status ; email instance rm		wp-email-storage		Gives one instance of an app its own email sender, shows it, or removes it.
+email-addresses	email	gap	email addresses add ; email addresses rm		wp-email-storage		Lets one instance send as one exact address on the app's domain, or stops it.
+email-per-instance	email	gap	email per-instance on ; email per-instance off		wp-email-storage		Makes every instance of an app send only as its own sender.
 email-pause	email	operator	email pause ; email resume				Operator only: pause and resume need a console operator on the mail-operator allowlist (CARLOS_MAIL_OPERATORS).
 
 # relay

@@ -83,6 +83,9 @@ type DeclaredView struct {
 type GrantView struct {
 	Domains  []string `json:"domains"`
 	DailyCap int      `json:"daily_cap"`
+	// Addresses is an instance sender's exact address grants, canonical
+	// (CanonicalAddress). Additive; empty on every app sender.
+	Addresses []string `json:"addresses,omitempty"`
 }
 
 // ProvisionedView is the part of the sender's provisioned block that still
@@ -105,6 +108,16 @@ type SenderView struct {
 	Submission  *Submission      `json:"submission,omitempty"`
 	TenantARN   string           `json:"tenant_arn,omitempty"`
 	PerInstance bool             `json:"per_instance,omitempty"`
+	// The instance-sender fields (instance senders design §6, "Wire
+	// projection"). Additive: absent on every record written before them,
+	// where an absent scope reads as the app sender.
+	Scope    string     `json:"scope,omitempty"`
+	Host     string     `json:"host,omitempty"`
+	Removing *time.Time `json:"removing,omitempty"`
+	// InstancesPause is the app sender's hold over every instance sender of
+	// a per-instance app (decision 16 (a)): the account plan pause, written
+	// once rather than per instance.
+	InstancesPause *Pause `json:"instances_pause,omitempty"`
 }
 
 // EffectivePause is the sender's pause: the record's Pause when it has one,

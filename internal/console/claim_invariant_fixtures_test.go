@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -412,6 +413,69 @@ func (cx *claimCase) emailDomainEnsured(t *testing.T) {
 	cx.emailDeclared(t)
 	cx.mailFake.StatusOnEnsure.DKIM, cx.mailFake.StatusOnEnsure.MailFrom, cx.mailFake.StatusOnEnsure.Sending = "SUCCESS", "SUCCESS", "SUCCESS"
 	ensureEmailDomain(t, cx.consoleFixture, cx.bearer, "titogo", claimMailDomain)
+}
+
+// instanceSenderWorld: titogo switched to submission on its platform mail
+// domain, instance acme.go.tito.io, and, with sender, that instance's own
+// sender holding p@<domain>.
+func (cx *claimCase) instanceSenderWorld(t *testing.T, sender bool) {
+	t.Helper()
+	cx.instanceWorld(t)
+	cx.instance(t, `{"host":"acme.go.tito.io","region":"ie"}`)
+	cx.emailProvisioned(t)
+	if _, err := mail.SwitchOn(context.Background(), cx.srv.claimMailStore(), cx.srv.cfg.MailProvisioner,
+		"bab", "titogo", nil, "setup@example.com", time.Now()); err != nil {
+		t.Fatalf("switch on: %v", err)
+	}
+	if sender {
+		if _, err := mail.CreateInstanceSender(context.Background(), cx.srv.claimMailStore(), "bab", "titogo", "acme.go.tito.io",
+			[]string{"p@" + claimMailDomain}, "setup@example.com", time.Now()); err != nil {
+			t.Fatalf("create instance sender: %v", err)
+		}
+	}
+}
+
+// perInstanceOn stamps the app-level user as reaped (submission §7.4)
+// and switches per-instance mode on.
+func (cx *claimCase) perInstanceOn(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	sn, etag, err := mail.GetSender(ctx, cx.rel, "bab", "titogo", mail.SenderAppID)
+	if err != nil || sn == nil {
+		t.Fatalf("app sender: %v", err)
+	}
+	now := time.Now()
+	sn.Provisioned = nil
+	sn.Submission.AppUserReapedAt = &now
+	if _, err := mail.PutSender(ctx, cx.srv.claimMailStore(), "bab", "titogo", sn, etag); err != nil {
+		t.Fatalf("stamp reaped: %v", err)
+	}
+	if _, err := mail.SetPerInstance(ctx, cx.srv.claimMailStore(), "bab", "titogo", true, "setup", now); err != nil {
+		t.Fatalf("per-instance on: %v", err)
+	}
+}
+
+func (cx *claimCase) senderExists(want bool) string {
+	has, err := mail.HasInstanceSender(context.Background(), cx.rel, "bab", "titogo", "acme.go.tito.io")
+	if err != nil {
+		return err.Error()
+	}
+	if has != want {
+		return fmt.Sprintf("instance sender exists = %v, want %v", has, want)
+	}
+	return ""
+}
+
+func (cx *claimCase) senderHolds(address string, want bool) string {
+	sn, _, err := mail.GetSender(context.Background(), cx.rel, "bab", "titogo", "acme.go.tito.io")
+	if err != nil {
+		return err.Error()
+	}
+	held := sn != nil && sn.Grant != nil && slices.Contains(sn.Grant.Addresses, address)
+	if held != want {
+		return fmt.Sprintf("%s granted = %v, want %v", address, held, want)
+	}
+	return ""
 }
 
 func (cx *claimCase) emailProvisioned(t *testing.T) {
@@ -1830,6 +1894,66 @@ var claimFixtures = map[string]claimFixture{
 			cx.mustAPI(t, http.MethodPost, "/api/cli/apps/bab/titogo/email/rotate", `{}`, http.StatusOK)
 		},
 		do: claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/email/rotate", `{}`),
+	}},
+	// The instance-sender doors (instance senders §5). The world has titogo
+	// switched to submission on its platform mail domain, with instance
+	// acme.go.tito.io; each door's check reads the sender it changes.
+	"route POST /api/cli/apps/{account}/{app}/instances/{host}/email": {door: &claimDoor{
+		apps:  claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) { cx.instanceSenderWorld(t, false) },
+		do: claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/acme.go.tito.io/email",
+			`{"addresses":["p@`+claimMailDomain+`"]}`),
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			return cx.senderExists(open)
+		},
+	}},
+	"route GET /api/cli/apps/{account}/{app}/instances/{host}/email": claimRead("reads one instance's email sender and today's counts"),
+	"route DELETE /api/cli/apps/{account}/{app}/instances/{host}/email": {door: &claimDoor{
+		apps:  claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) { cx.instanceSenderWorld(t, true) },
+		do:    claimAPI(http.MethodDelete, "/api/cli/apps/bab/titogo/instances/acme.go.tito.io/email", ""),
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			return cx.senderExists(!open)
+		},
+	}},
+	"route PUT /api/cli/apps/{account}/{app}/instances/{host}/email/addresses/{address}": {door: &claimDoor{
+		apps:  claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) { cx.instanceSenderWorld(t, true) },
+		do:    claimAPI(http.MethodPut, "/api/cli/apps/bab/titogo/instances/acme.go.tito.io/email/addresses/q@"+claimMailDomain, ""),
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			return cx.senderHolds("q@"+claimMailDomain, open)
+		},
+	}},
+	"route DELETE /api/cli/apps/{account}/{app}/instances/{host}/email/addresses/{address}": {door: &claimDoor{
+		apps:  claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) { cx.instanceSenderWorld(t, true) },
+		do:    claimAPI(http.MethodDelete, "/api/cli/apps/bab/titogo/instances/acme.go.tito.io/email/addresses/p@"+claimMailDomain, ""),
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			return cx.senderHolds("p@"+claimMailDomain, !open)
+		},
+	}},
+	// Per-instance mode switches off here: on needs the app-level user
+	// reaped, which setup stamps directly before switching on.
+	"route POST /api/cli/apps/{account}/{app}/email/per-instance": {door: &claimDoor{
+		apps: claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) {
+			cx.instanceSenderWorld(t, false)
+			cx.perInstanceOn(t)
+		},
+		do: claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/email/per-instance", `{"on":false}`),
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			sn, _, err := mail.GetSender(context.Background(), cx.rel, "bab", "titogo", mail.SenderAppID)
+			if err != nil {
+				return err.Error()
+			}
+			switch {
+			case open && sn.PerInstance:
+				return "the open run did not switch per-instance mode off"
+			case !open && !sn.PerInstance:
+				return "a refused run switched per-instance mode off"
+			}
+			return ""
+		},
 	}},
 	// The submission switch (platform mail submission Task 6). The door
 	// switches off: on needs fresh box reports, records and declared

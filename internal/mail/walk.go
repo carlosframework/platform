@@ -185,6 +185,14 @@ func claimUnserializedEnsureDomain(ctx context.Context, s release.Store, p Provi
 	if DomainKindFor(d, domain) == KindPlatform && !platformNameOwnedBy(d, domain, acct) {
 		return nil, nil, fmt.Errorf("mail: %q is not %s's platform name: %w", domain, acct, ErrNotOwnPlatformName)
 	}
+	// Read-only, before the claim's write: joining a domain another app's
+	// instance addresses depend on would share it under them (addresses.go).
+	// The domain's lock (applock.go) serializes this app-add with the
+	// domain's address pin for the rest of the walk.
+	defer lockMailDomain(acct, domain)()
+	if err := refuseDomainShareWhileAddressesUse(ctx, s, acct, app, domain); err != nil {
+		return nil, nil, err
+	}
 	err := claimDomain(ctx, s, domain, acct, app, now)
 	if errors.Is(err, ErrDomainClaimed) {
 		err = takeLapsedClaim(ctx, s, p, d.Region, domain, acct, app, now)
@@ -217,6 +225,14 @@ func claimUnserializedEnsureDomain(ctx context.Context, s release.Store, p Provi
 	}
 	if rec.Regions == nil {
 		rec.Regions = map[string]*RegionState{}
+	}
+	// The share refusal, in the CAS'd read-modify-write itself (instance
+	// senders decision 6): a domain pinned to another app's instance
+	// addresses is never joined. The read-only check above answers the
+	// serialized case before any write; this answers a race without the
+	// mail claim gate, where PutDomain's etag makes it atomic.
+	if rec.AddressApp != "" && rec.AddressApp != app {
+		return nil, nil, &AddressesInUseError{Domain: domain}
 	}
 	rec.AddApp(app)
 
@@ -1746,6 +1762,12 @@ func claimUnserializedTeardown(ctx context.Context, s release.Store, p Provision
 			return err
 		}
 	}
+	// Instance senders first (instance senders decision 13), from a strict
+	// inventory: an unreadable one stops the teardown rather than outliving
+	// it.
+	if err := claimUnserializedRemoveAllInstanceSenders(ctx, s, acct, app, time.Now()); err != nil {
+		return err
+	}
 
 	rec, _, err := Get(ctx, s, acct, app)
 	if err != nil {
@@ -2011,6 +2033,11 @@ func claimUnserializedRemoveDomain(ctx context.Context, s release.Store, p Provi
 		if at := strings.LastIndex(rec.Declared.From, "@"); at >= 0 && rec.Declared.From[at+1:] == domain {
 			return nil, fmt.Errorf("mail: %s still sends as %s: %w", app, rec.Declared.From, ErrDomainIsFrom)
 		}
+	}
+
+	// Read-only too: instance address grants still depend on it.
+	if err := refuseDomainRemoveWhileAddressesUse(ctx, s, acct, app, domain); err != nil {
+		return nil, err
 	}
 
 	cur, curEtag, err := GetDomain(ctx, s, acct, domain)
@@ -2338,6 +2365,7 @@ func RevokeStandalone(ctx context.Context, s release.Store, p Provisioner, acct,
 
 func Teardown(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writer,
 	d Deployment, acct, app string) error {
+	defer lockMailApp(acct, app)() // instance senders go first (applock.go)
 	if _, enabled := s.(ClaimMailStore); !enabled {
 		return claimUnserializedTeardown(ctx, s, p, w, d, acct, app)
 	}
@@ -2357,6 +2385,7 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writ
 
 func RemoveDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writer,
 	d Deployment, acct, app, domain string) (*DomainRemoval, error) {
+	defer lockMailApp(acct, app)() // against this app's instance address grants (applock.go)
 	if _, enabled := s.(ClaimMailStore); !enabled {
 		return claimUnserializedRemoveDomain(ctx, s, p, w, d, acct, app, domain)
 	}

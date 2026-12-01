@@ -1429,6 +1429,16 @@ var routeDecls = []routeDecl{
 	{Pattern: "POST /api/cli/apps/{account}/{app}/email/credentials", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIEmailCredentialsCreate},
 	{Pattern: "DELETE /api/cli/apps/{account}/{app}/email/credentials/{name}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIEmailCredentialsRevoke},
 	{Pattern: "POST /api/cli/apps/{account}/{app}/email/pause", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIEmailPause},
+	// The instance-sender doors (instance senders design §5, decision 12):
+	// the mail role, which an app's backend holds to onboard its
+	// instances' senders and addresses without Admin (which can deploy).
+	// Per-instance mode changes how every instance sends, so it is Admin's.
+	{Pattern: "POST /api/cli/apps/{account}/{app}/instances/{host}/email", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Mail), Handler: (*Server).handleAPIInstanceSenderCreate},
+	{Pattern: "GET /api/cli/apps/{account}/{app}/instances/{host}/email", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Mail), Handler: (*Server).handleAPIInstanceSenderStatus},
+	{Pattern: "DELETE /api/cli/apps/{account}/{app}/instances/{host}/email", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Mail), Handler: (*Server).handleAPIInstanceSenderRemove},
+	{Pattern: "PUT /api/cli/apps/{account}/{app}/instances/{host}/email/addresses/{address}", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Mail), Handler: (*Server).handleAPIInstanceAddressGrant},
+	{Pattern: "DELETE /api/cli/apps/{account}/{app}/instances/{host}/email/addresses/{address}", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Mail), Handler: (*Server).handleAPIInstanceAddressRevoke},
+	{Pattern: "POST /api/cli/apps/{account}/{app}/email/per-instance", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIEmailPerInstance},
 }
 
 // registerDecls is THE loop: every declaration match accepts and whose gate

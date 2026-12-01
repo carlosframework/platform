@@ -43,6 +43,7 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/gate"
 	"github.com/carlosframework/platform/internal/hostops"
+	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/ratelimit"
@@ -3481,6 +3482,12 @@ func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request)
 	// this handler on which an unvalidated host reaches RecordKey.
 	if !provision.ValidHostShape(host) {
 		jsonError(w, http.StatusBadRequest, "invalid host")
+		return
+	}
+	// Held to the end of the delete: creating a sender takes the same lock
+	// and re-checks the instance under it (instance senders decision 13).
+	defer mail.LockApp(acct.Sqid, app)()
+	if s.refuseInstanceDeleteWithSender(ctx, w, acct.Sqid, app, host) {
 		return
 	}
 	// Admitted on, a hostname whose create, retirement or migration is

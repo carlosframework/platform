@@ -87,6 +87,13 @@ const (
 	// is registered through Exactly(Usage, Instance, Operate, Admin)
 	// (spec 2026-11-29-instance-usage-design.md §9).
 	Usage Role = "usage"
+	// Mail onboards an app's instances' email senders and addresses
+	// (instance senders design, decision 12): an app backend holds it to
+	// give each customer instance its own sender, without holding Admin,
+	// which can deploy. It reaches the instance-sender doors and nothing
+	// else; it is inside Admin's union, so every Admin credential reaches
+	// those doors too. It is always bound to one app.
+	Mail Role = "mail"
 	// Admin is the union of every role except Run, Team, Platform and
 	// Usage, plus ledgers, store and place. It is NOT "everything harmless":
 	// store grant mints a path-scoped IAM user, which is a real handover.
@@ -97,7 +104,7 @@ const (
 )
 
 // catalogue is the whole vocabulary, in the order All returns it.
-var catalogue = []Role{Publish, Deploy, Instance, Operate, Service, Run, Team, Platform, Usage, Admin}
+var catalogue = []Role{Publish, Deploy, Instance, Operate, Service, Mail, Run, Team, Platform, Usage, Admin}
 
 // All returns the catalogue. The slice is copied so a caller cannot edit the
 // vocabulary by writing through it.

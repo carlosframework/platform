@@ -415,6 +415,9 @@ func (s *Server) handleServiceCreatePage(w http.ResponseWriter, r *http.Request)
 		case errors.Is(err, ErrAccountScopedUsage):
 			back("err", usageCopyNoApp)
 			return
+		case errors.Is(err, ErrAccountScopedMail):
+			back("err", mailInstanceCopy.MailNoApp)
+			return
 		case errors.Is(err, ErrAccountScopedDeploy):
 			back("err", "A deploy credential must name one app. Nothing was minted.")
 			return

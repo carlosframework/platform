@@ -84,6 +84,8 @@ domains verify	customer	-	-	-	-	-
 economics backhaul	operator	-	-	-	-	-
 economics bill	operator	-	-	-	-	-
 edge	box-local	-	-	-	-	-
+email addresses add	customer	-	-	-	-	-
+email addresses rm	customer	-	-	-	-	-
 email credentials create	customer	-	-	-	-	-
 email credentials list	customer	-	-	-	-	-
 email credentials revoke	customer	-	-	-	-	-
@@ -92,7 +94,12 @@ email domains rm	customer	-	-	-	-	-
 email enable	customer	-	-	-	-	-
 email events	customer	-	-	-	-	-
 email events push	customer	-	-	-	-	-
+email instance create	customer	-	-	-	-	-
+email instance rm	customer	-	-	-	-	-
+email instance status	customer	-	-	-	-	-
 email pause	operator	-	-	-	-	-
+email per-instance off	customer	-	-	-	-	-
+email per-instance on	customer	-	-	-	-	-
 email resume	operator	-	-	-	-	-
 email rotate	customer	-	-	-	-	-
 email status	customer	-	-	-	-	-

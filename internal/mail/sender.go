@@ -103,6 +103,19 @@ type Sender struct {
 	// by the reap (sweep.go). Additive.
 	Submission *mailwire.Submission `json:"submission,omitempty"`
 
+	// The instance-sender fields (instance senders design, decisions 3,
+	// 15 and 16). Additive. Reserving and Releasing are an address grant's
+	// pending transitions (mail.SetAddress's invariant: every address key a
+	// sender owns is named on its record until the key is gone); Removing
+	// marks a sender whose removal has begun, which the mailer refuses and
+	// CanSend reads as unable to send. InstancesPause is written only on an
+	// app sender in per-instance mode: the account plan pause over every
+	// instance sender of the app, read by the mailer.
+	Reserving      []string        `json:"reserving,omitempty"`
+	Releasing      []string        `json:"releasing,omitempty"`
+	Removing       *time.Time      `json:"removing,omitempty"`
+	InstancesPause *mailwire.Pause `json:"instances_pause,omitempty"`
+
 	// Salt disambiguates a slug collision. The slug is 40 bits of a hash, so
 	// two senders can in principle want the same IAM user name; the caller
 	// index detects that and ResolveSenderNames recomputes the slug with a
@@ -139,8 +152,13 @@ func Switched(sn *Sender) bool {
 // CanSend reports whether anything can send as this sender at all: it has
 // an IAM credential (Provisioned), or its app is switched to the submit
 // transport. A sender that can send is one a pause means something for.
+//
+// An instance sender can send while it is not being removed: one exists
+// only in an app switched to submission (instance senders decision 1), and
+// it has no switch of its own (decision 10).
 func CanSend(sn *Sender) bool {
-	return sn != nil && (sn.Provisioned != nil || Switched(sn))
+	return sn != nil && (sn.Provisioned != nil || Switched(sn) ||
+		(sn.Scope == ScopeInstance && sn.Removing == nil))
 }
 
 // SendersPrefix is where an app's senders live. Inside apps/<acct>/<app>/ on
@@ -510,8 +528,11 @@ func claimUnserializedResolveSenderNames(ctx context.Context, s release.Store, a
 func SenderOfCaller(ctx context.Context, s release.Store, caller string, tags map[string]string) (string, string, string, bool) {
 	// Decision 6's guard. Nothing above it, and nothing below it reads tags.
 	if mailwire.IsMailerCaller(caller) {
-		acct, app, sender := tags[mailwire.TagAccount], tags[mailwire.TagApp], tags[mailwire.TagSender]
-		if release.ValidAccount(acct) && release.ValidApp(app) && ValidSenderID(sender) {
+		// The sender tag is SES-safe-encoded (instance senders decision 11):
+		// "app", or "i-" and the base32 of an instance sender's id.
+		acct, app := tags[mailwire.TagAccount], tags[mailwire.TagApp]
+		sender, decoded := mailwire.SenderFromTag(tags[mailwire.TagSender])
+		if decoded && release.ValidAccount(acct) && release.ValidApp(app) && ValidSenderID(sender) {
 			return acct, app, sender, true
 		}
 		logMailerUntagged(caller, time.Now())

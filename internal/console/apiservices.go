@@ -375,6 +375,9 @@ func (s *Server) handleAPIServiceCreate(w http.ResponseWriter, r *http.Request) 
 		case errors.Is(err, ErrAccountScopedUsage):
 			jsonError(w, http.StatusBadRequest, usageCopyNoApp)
 			return
+		case errors.Is(err, ErrAccountScopedMail):
+			jsonError(w, http.StatusBadRequest, mailInstanceCopy.MailNoApp)
+			return
 		case errors.Is(err, ErrAppScopedPlatform):
 			jsonError(w, http.StatusBadRequest, platformCopy["svc.platform_app"])
 			return

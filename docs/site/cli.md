@@ -2829,6 +2829,26 @@ or pinning a build without `--mail submit` is refused. The app-level SMTP
 user goes a week after its key stops being used. `submission off` delivers
 the SMTP credential again. Both restart the app's instances.
 
+#### carlos email instance
+
+`carlos email instance create --app <a> --host <h>` gives one instance of an app its own email sender, with its own daily cap, pause and counts. `--address` grants it addresses as it is created. `status` shows the instance's sender and today's counts, and `rm` removes it, revoking every address. An instance can't be deleted while it has a sender. The app must send through the platform's mailer first (`carlos email submission on`). A backend can run these with a `mail` service credential.
+
+#### carlos email addresses
+
+`carlos email addresses add --app <a> --host <h> <address>` lets one instance send as one exact address on a domain the app sends from, and `rm` stops it. Each address belongs to one instance. The domain must be the app's alone: an address can't be given out on a domain another app shares, and another app can't add the domain while addresses use it.
+
+#### carlos email per-instance
+
+`carlos email per-instance on --app <a>` makes every instance of the app send only as its own sender: as the addresses granted to it, within its own cap. An instance with no sender can't send at all. It needs the app's old SMTP credential retired first, about a week after `carlos email submission on`. `off` is refused while any instance sender exists.
+
+`--host <h>` on `carlos email pause` and `resume` pauses, resumes or changes the cap of that one instance's sender, leaving the rest of the app alone.
+
+```sh
+carlos email instance create --app shop --host a.shop.example --address paul@shop.example
+carlos email addresses add --app shop --host a.shop.example sales@shop.example
+carlos email per-instance on --app shop
+```
+
 ### carlos ledger
 
 Append-only hash-chained ledgers an app can publish. `append` adds one JSON
