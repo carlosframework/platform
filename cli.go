@@ -4197,6 +4197,7 @@ func printLiveBoxesWith(w io.Writer, boxes []status.Box, now time.Time, places l
 			b.Label, orDash(liveRegion(b, places)), orDash(m.Release), orDash(m.Tunnel),
 			humanBytes(m.MemAvailBytes), humanBytes(m.MemTotalBytes),
 			humanFloat(m.Load1), humanBytes(m.DiskFreeBytes), alertsWord(m.Alerts), engineBeatWord(m.Alerts))
+		printDemoDisk(w, m.DemoDisk, now)
 		for _, r := range m.ReleaseRefusals {
 			if r.Kind == release.RefusalWrongProgram {
 				fmt.Fprintf(w, "  refused %s %s since %s: wrong program (%s)\n", r.Host, r.Version, r.RefusedAt.UTC().Format(time.RFC3339), strings.TrimPrefix(r.Reason, "wrong program: "))
@@ -4232,6 +4233,50 @@ func printLiveBoxesWith(w io.Writer, boxes []status.Box, now time.Time, places l
 	}
 	if places.tried && !places.read {
 		mutedf(w, "region names could not be read, so each box shows the region it reports.") // RL-C2
+	}
+}
+
+// printDemoDisk is a demo box's disk numbers under its line (demo disk
+// bound, slice 1): the room on /data and /run, the demo builds root keeps,
+// and its retention backlog, with a line of its own once that is a day old.
+// Only what the box read; nothing at all for any other box.
+func printDemoDisk(w io.Writer, d *status.DemoDisk, now time.Time) {
+	if d == nil {
+		return
+	}
+	var rooms []string
+	for _, fs := range []struct {
+		name string
+		room *status.FilesystemRoom
+	}{{"/data", d.Data}, {"/run", d.Run}} {
+		if fs.room != nil {
+			free := fs.room.FreeBytes
+			rooms = append(rooms, fmt.Sprintf("%s %s and %d inodes", fs.name, humanBytes(&free), fs.room.FreeInodes))
+		}
+	}
+	if len(rooms) > 0 {
+		fmt.Fprintf(w, "  free: %s\n", strings.Join(rooms, "; "))
+	}
+	b := d.Builds
+	if b == nil {
+		return
+	}
+	held := b.OutputBytes
+	fmt.Fprintf(w, "  demo builds kept: %d (%s) as of %s\n", b.Outputs, humanBytes(&held), b.At.UTC().Format(time.RFC3339))
+	if b.Backlog > 0 {
+		// A held app's builds stay until an operator clears the hold, so the
+		// next pass is only promised when nothing is held.
+		next := "; the next adopt pass tries again"
+		if len(b.Held) > 0 {
+			next = ""
+		}
+		fmt.Fprintf(w, "  demo builds over the limit: %d since %s%s\n", b.Backlog, b.BacklogSince.UTC().Format(time.RFC3339), next)
+		if !b.BacklogSince.IsZero() && now.Sub(b.BacklogSince) > status.DemoBacklogStale {
+			fmt.Fprintln(w, "  demo build cleanup has been behind for over 24 hours: check the adopt pass log on this box")
+		}
+	}
+	for _, h := range b.Held {
+		fmt.Fprintf(w, "  demo updates refused for %s; its builds stay until that is fixed\n", h)
 	}
 }
 

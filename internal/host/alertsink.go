@@ -419,7 +419,15 @@ func alertSentence(ev metrics.Event) string {
 	name, subject := metrics.SplitRule(ev.Rule)
 	switch name {
 	case "disk":
-		return fmt.Sprintf("disk is %s full on %s", pct(ev.Value), ev.Box)
+		fs, inodes := strings.CutSuffix(ev.Where, " inodes")
+		switch {
+		case ev.Where == "":
+			return fmt.Sprintf("disk is %s full on %s", pct(ev.Value), ev.Box)
+		case inodes:
+			return fmt.Sprintf("%s has used %s of its inodes on %s", fs, pct(ev.Value), ev.Box)
+		default:
+			return fmt.Sprintf("%s is %s full on %s", ev.Where, pct(ev.Value), ev.Box)
+		}
 	case "mem":
 		return fmt.Sprintf("memory use is %s on %s", pct(ev.Value), ev.Box)
 	case "cpu":
@@ -443,7 +451,15 @@ func alertClearSentence(ev metrics.Event) string {
 	name, subject := metrics.SplitRule(ev.Rule)
 	switch name {
 	case "disk":
-		return fmt.Sprintf("disk is back to %s full on %s", pct(ev.Value), ev.Box)
+		fs, inodes := strings.CutSuffix(ev.Where, " inodes")
+		switch {
+		case ev.Where == "":
+			return fmt.Sprintf("disk is back to %s full on %s", pct(ev.Value), ev.Box)
+		case inodes:
+			return fmt.Sprintf("%s is back to %s of its inodes used on %s", fs, pct(ev.Value), ev.Box)
+		default:
+			return fmt.Sprintf("%s is back to %s full on %s", ev.Where, pct(ev.Value), ev.Box)
+		}
 	case "mem":
 		return fmt.Sprintf("memory use is back to %s on %s", pct(ev.Value), ev.Box)
 	case "cpu":

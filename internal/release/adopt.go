@@ -116,7 +116,11 @@ type passConfig struct {
 	// pins is WithPinSource's provider: staged copies that something beyond
 	// the registry rows, the live links and the generations file still
 	// refers to. nil adds nothing.
-	pins           PinSource
+	pins        PinSource
+	beforeStage func(context.Context, string) error
+	// admitRoute, set by WithRouteAdmission: false keeps a route out of the
+	// whole pass. nil admits every route.
+	admitRoute     func(registry.Route) bool
 	generationPins PinSource
 
 	// stage is what ensureStagedChecked needs to judge a staged copy it is
@@ -488,6 +492,61 @@ func WithPinSource(src PinSource) PassOption {
 	return func(c *passConfig) { c.pins = src }
 }
 
+// WithBeforeStage runs fn just before the pass writes a new output into the
+// version store: path is the VersionPath it is about to stage, which holds
+// nothing yet (a restage of a copy already there does not call it). An
+// error fails the stage, so the version is not adopted this pass and the
+// route stays where it was; the next pass asks again. Root's adopt pass sets
+// it for the demo disk bound's pending-output cleanup
+// (internal/host/demoretention.go): a demo app keeps at most one output that
+// was never adopted.
+func WithBeforeStage(fn func(ctx context.Context, path string) error) PassOption {
+	return func(c *passConfig) { c.beforeStage = fn }
+}
+
+// WithRouteAdmission asks fn about every route before the pass does
+// anything with it: an error keeps the route out of the whole pass, as if
+// it were not adoptable, so nothing of its is staged, restaged, reused,
+// recovered or pointed live this pass; the error is printed once per host.
+// Root's adopt pass sets it for the demo disk bound
+// (internal/host/demoretention.go): a demo app is adopted only by a pass
+// that holds the adopt pass lock on a correctly configured demo box, so no
+// pass can adopt an output another is removing.
+func WithRouteAdmission(fn func(registry.Route) error) PassOption {
+	refused := map[string]bool{}
+	return func(c *passConfig) {
+		c.admitRoute = func(rt registry.Route) bool {
+			err := fn(rt)
+			if err != nil && !refused[rt.Host] {
+				refused[rt.Host] = true
+				fmt.Printf("  %s: not adopted this pass: %v\n", rt.Host, err)
+			}
+			return err == nil
+		}
+	}
+}
+
+// routeAdmitted is WithRouteAdmission's answer for rt; true without one.
+func (cfg *passConfig) routeAdmitted(rt registry.Route) bool {
+	return cfg.admitRoute == nil || cfg.admitRoute(rt)
+}
+
+// stageWriteCheck is the pass's check before a staged write to path: the
+// generation pins (generationWriteCheck), then WithBeforeStage's callback
+// for a path that holds nothing yet.
+func (cfg *passConfig) stageWriteCheck(ctx context.Context, optDir, path string) error {
+	if err := cfg.generationWriteCheck(ctx, optDir, path); err != nil {
+		return err
+	}
+	if cfg.beforeStage == nil {
+		return nil
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return cfg.beforeStage(ctx, path)
+}
+
 // stageBlocked reports whether err is the version store refusing a write to
 // THIS uid, rather than any of the many other ways staging fails. errors.Is
 // unwraps the *os.PathError that mkdir/openat return.
@@ -582,7 +641,7 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 		var failures []error
 		remaining := false
 		for _, rt := range routes {
-			if extra != nil && !extra(rt) {
+			if extra != nil && !extra(rt) || !cfg.routeAdmitted(rt) {
 				continue
 			}
 			done, err := cfg.recovery(ctx, rt)
@@ -643,7 +702,7 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 		}
 	}
 	adopts := func(rt registry.Route) bool {
-		return (Adoptable(rt) || SidecarAdoptable(rt)) && (extra == nil || extra(rt))
+		return (Adoptable(rt) || SidecarAdoptable(rt)) && (extra == nil || extra(rt)) && cfg.routeAdmitted(rt)
 	}
 	// WithPointerGate: a skipped group leaves the pass before anything is
 	// selected for it.
@@ -674,7 +733,7 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	// release, so a healthy pass never pays for it, and it reads fresh then,
 	// so a host this pass has already repointed counts.
 	cfg.stage = stageCheck{
-		beforeWrite: func(path string) error { return cfg.generationWriteCheck(ctx, optDir, path) },
+		beforeWrite: func(path string) error { return cfg.stageWriteCheck(ctx, optDir, path) },
 		verified:    map[string]string{},
 		refs: func() (StagedPaths, error) {
 			rows, err := reg.List()

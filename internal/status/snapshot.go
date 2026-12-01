@@ -129,6 +129,9 @@ type Probes struct {
 	MemAvailBytes *int64
 	Load1         *float64
 	DiskFreeBytes *int64
+	// DemoDisk is a demo box's disk numbers (BoxMetrics.DemoDisk); nil on
+	// every other box.
+	DemoDisk *DemoDisk
 	// Release is the running binary's version.Build (a short sha or similar),
 	// and Tunnel is one of ""|"connected"|"reconnecting" — both land in
 	// Box.Metrics unbanded, like the four numeric fields above. "" means
@@ -709,10 +712,13 @@ type BoxMetrics struct {
 	HostClaimEnabled        bool             `json:"host_claim_enabled,omitempty"`
 	RetirementReceiptSHA256 string           `json:"retirement_receipt_sha256,omitempty"`
 
-	MemTotalBytes *int64       `json:"mem_total_bytes,omitempty"`
-	MemAvailBytes *int64       `json:"mem_avail_bytes,omitempty"`
-	Load1         *float64     `json:"load1,omitempty"`
-	DiskFreeBytes *int64       `json:"disk_free_bytes,omitempty"`
+	MemTotalBytes *int64   `json:"mem_total_bytes,omitempty"`
+	MemAvailBytes *int64   `json:"mem_avail_bytes,omitempty"`
+	Load1         *float64 `json:"load1,omitempty"`
+	DiskFreeBytes *int64   `json:"disk_free_bytes,omitempty"`
+	// DemoDisk is a demo box's room on /data and /run and the demo builds it
+	// keeps (demo disk bound plan, slice 1). Absent on any other box.
+	DemoDisk      *DemoDisk    `json:"demo_disk,omitempty"`
 	Release       string       `json:"release,omitempty"`        // running binary's version.Build
 	PrevRelease   string       `json:"prev_release,omitempty"`   // carlos.prev's release; "none": no carlos.prev
 	ApplyFinished bool         `json:"apply_finished,omitempty"` // no open system apply journal; absent: unfinished or unknown
@@ -1368,7 +1374,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		len(routeDBBytes) > 0 || p.Layout != nil || len(p.ConfigRefusals) > 0 || len(p.ReleaseRefusals) > 0 || len(p.ProofWaits) > 0 || p.Rollout != nil || p.ConfigGuard != "" ||
 		p.Alerts != nil || p.GeoIP != nil || p.HeldStreams != nil || len(p.BuildStates) > 0 || p.BuildStatesErr != "" ||
 		p.DemoClaimSeedReady || p.DemoMovedReady || p.UpdateSettings != 0 || len(p.Updates) > 0 || len(p.Egress) > 0 || p.SizeCommittedMiB != nil ||
-		p.MailerArmed || p.OfflineMove != nil || p.NamedUnits != nil || p.SeedsFloor != nil || p.ConsoleFleet != nil {
+		p.MailerArmed || p.OfflineMove != nil || p.NamedUnits != nil || p.SeedsFloor != nil || p.ConsoleFleet != nil || p.DemoDisk != nil {
 		var capabilities []string
 		if p.DemoClaimSeedReady {
 			capabilities = append(capabilities, seeds.DemoClaimCapability)
@@ -1393,7 +1399,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 			RetirementReceiptSHA256: p.RetirementReceiptSHA256,
 
 			MemTotalBytes: p.MemTotalBytes, MemAvailBytes: p.MemAvailBytes,
-			Load1: p.Load1, DiskFreeBytes: p.DiskFreeBytes, DiskFullETAHours: p.DiskFullETAHours,
+			Load1: p.Load1, DiskFreeBytes: p.DiskFreeBytes, DiskFullETAHours: p.DiskFullETAHours, DemoDisk: p.DemoDisk,
 			Release: p.Release, PrevRelease: p.PrevRelease, ApplyFinished: p.ApplyFinished, Tunnel: p.Tunnel, GeoIP: p.GeoIP, HeldStreams: p.HeldStreams,
 			Platform: p.Platform, SystemChannel: p.SystemChannel, System: p.System,
 			InstanceID:    p.InstanceID,

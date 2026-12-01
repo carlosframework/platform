@@ -5183,8 +5183,10 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 			MemTotalBytes: memTotal,
 			MemAvailBytes: memAvail,
 			Load1:         readLoad1(),
-			DiskFreeBytes: readDiskFreeBytes(),
-			Release:       version.Build,
+			// DemoDisk: a demo box's room on /data and /run and its kept
+			// demo builds (demo disk bound, slice 1); nil on any other box.
+			DiskFreeBytes: readDiskFreeBytes(), DemoDisk: readDemoDisk(),
+			Release: version.Build,
 			// carlos.prev's release, so the console can tell whether a
 			// failed apply here could restore a build below the
 			// stateless replicas floor (#511 R16).
@@ -6307,9 +6309,13 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 	// adopt a proven head over it (final review H4). After it, mint on a
 	// proving box and, on the hourly pass, say when a requirement is off;
 	// a route the pass changed is looked at again first.
-	passErr := pr.around(ctx, func() error {
-		return release.Pass(ctx, reg, store, pub, release.OptDir(), restart, passOpts...)
-	})
+	// The demo disk bound's build-output retention (demoretention.go): the
+	// pending-output cleanup before a demo app's new output is staged, and
+	// retention after a pass that adopted a demo version, or on the hourly
+	// pass. Both only under this pass's lock, held until the pass returns.
+	passErr := pr.around(ctx, adoptPassAround(ctx, *configOnly, *restartOnly, *stageOnly, passLockErr, productionDemoRetentionFor(reg, generationPins), func(demo ...release.PassOption) error {
+		return release.Pass(ctx, reg, store, pub, release.OptDir(), restart, append(passOpts, demo...)...)
+	}))
 	if passErr != nil {
 		log.Printf("adopt: %v", passErr)
 	}

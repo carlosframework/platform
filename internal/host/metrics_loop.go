@@ -44,7 +44,10 @@ type sampleProbes struct {
 	owners func() map[string]metrics.Vouch
 	// restarts is each platform unit's systemd restart counter (see
 	// restartWatch). A nil func, or a nil map from it, is "could not ask".
-	restarts   func() map[string]unitRestartState
+	restarts func() map[string]unitRestartState
+	// demoDisk is a demo box's disk numbers for the disk rule
+	// (demoDiskProbe); nil on any other box.
+	demoDisk   func() *status.DemoDisk
 	now        func() time.Time
 	departures func() *metrics.DepartureSample
 }
@@ -536,11 +539,26 @@ func alertTick(ctx context.Context, s release.Store, box string, rules metrics.R
 	sinks *alertSinks, trend *diskTrend, beat *engineBeatWatch) error {
 
 	rules.DiskFrac = diskAlertFrac(rules.DiskFrac, extra.diskTotal, extra.staticTree)
+	// A demo box's disk rule reads the highest of the readings it has: the
+	// data disk's blocks from the host sample, and demoFill (/data's blocks
+	// and inodes, /run's bytes and inodes). Either alone is an observation;
+	// with neither the rule stays as it was.
+	var disk *diskReading
+	if latest.Host.DiskFrac != nil {
+		disk = &diskReading{frac: *latest.Host.DiskFrac, where: diskWhereData}
+	}
+	if extra.demoFill != nil && (disk == nil || extra.demoFill.frac > disk.frac) {
+		disk = extra.demoFill
+	}
+	var diskFrac *float64
+	if disk != nil {
+		diskFrac = &disk.frac
+	}
 	obs := metrics.Observation{
 		At:       latest.At,
 		CPUFrac:  latest.Host.CPUFrac,
 		MemFrac:  latest.Host.MemFrac,
-		DiskFrac: latest.Host.DiskFrac,
+		DiskFrac: diskFrac,
 		LagSecs:  nil, // v1: no lag reading feeds the agent loop yet
 		GeoIP:    geoIPAlertReading(latest.At),
 		Restarts: extra.restarts,
@@ -581,6 +599,10 @@ func alertTick(ctx context.Context, s release.Store, box string, rules metrics.R
 		if !boxSinkRule(ev.Rule) {
 			continue
 		}
+		if ev.Rule == "disk" && extra.demoFill != nil && disk != nil {
+			// A demo box's message names the filesystem it measured.
+			ev.Where = disk.where
+		}
 		sinks.deliver(ctx, rules, latest.At, ev)
 	}
 
@@ -613,6 +635,11 @@ type alertReadings struct {
 	// verify is the restore drill's standing, read from its local copy
 	// each tick (verifyWatch); nil leaves the verify rules as they were.
 	verify *metrics.VerifyReading
+	// demoFill is a demo box's highest use of /data's blocks and inodes and
+	// /run's bytes and inodes, and which it was (demoDiskFill); the disk
+	// rule reads the higher of it and the data disk's blocks. nil on any
+	// other box.
+	demoFill *diskReading
 }
 
 // verifyWatch reads the restore drill's local copy of this box's record
@@ -780,6 +807,7 @@ func realSampleProbes(execRoot string, src unitSources, owners func() map[string
 		},
 		owners:   owners,
 		restarts: platformUnitRestarts,
+		demoDisk: productionDemoDiskProbe(),
 		now:      time.Now,
 	}
 }
@@ -1004,6 +1032,9 @@ func metricsLoop(execRoot string, src unitSources, owners func() map[string]metr
 	}
 	restartTick := func(at time.Time) alertReadings {
 		extra := alertReadings{restarts: restarts.tick(at, probes.restarts()), verify: verify.read(at)}
+		if probes.demoDisk != nil {
+			extra.demoFill = demoDiskFill(probes.demoDisk())
+		}
 		if _, total, ok := probes.diskBytes(); ok {
 			extra.diskTotal, extra.staticTree = total, largestStaticTree()
 		}

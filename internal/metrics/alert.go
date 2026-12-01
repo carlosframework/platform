@@ -195,6 +195,11 @@ type Event struct {
 	Firing bool    `json:"firing"` // true=fired, false=cleared
 	Value  float64 `json:"value"`
 	Box    string  `json:"box"`
+	// Where is what a disk event measured, when the box says ("/data",
+	// "/data inodes", "/run", "/run inodes"): a demo box's disk rule reads
+	// several filesystems, and its message names the one it read. Evaluate
+	// never sets it.
+	Where string `json:"where,omitempty"`
 }
 
 // AlertKey is the bucket key an AlertState for box is stored/published
