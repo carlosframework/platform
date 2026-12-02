@@ -857,3 +857,44 @@ func readConfigEnv(t *testing.T, dd string, rt registry.Route) string {
 	}
 	return string(b)
 }
+
+// panicOnGetStore panics on reading one key while boom is set, as a bug
+// below the record view would.
+type panicOnGetStore struct {
+	*ciCountingStore
+	key  string
+	boom atomic.Bool
+}
+
+func (s *panicOnGetStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if s.boom.Load() && key == s.key {
+		panic("read of " + key)
+	}
+	return s.ciCountingStore.Get(ctx, key)
+}
+
+func (s *panicOnGetStore) GetIfChanged(ctx context.Context, key, etag string) ([]byte, string, bool, error) {
+	if s.boom.Load() && key == s.key {
+		panic("read of " + key)
+	}
+	return s.ciCountingStore.GetIfChanged(ctx, key, etag)
+}
+
+// A record view that panics is a view that cannot vouch (the 2026-12-02
+// roll: an armed walk panicked on a worker goroutine and took carlos-edge
+// down). viewStore hands back live, so the pass walks the bucket as an
+// unarmed box does, and uses the view again once it reads cleanly.
+func TestViewStoreFallsBackWhenTheViewPanics(t *testing.T) {
+	disarmView(t)
+	w := newCIWorld(t)
+	live := &panicOnGetStore{ciCountingStore: w.live, key: "accounts/" + w.acct + "/account.json"}
+	armView(t, live)
+	live.boom.Store(true)
+	if s, _, ok := viewStore(context.Background(), live); ok || s != release.Store(live) {
+		t.Fatal("viewStore used a view whose refresh panicked")
+	}
+	live.boom.Store(false)
+	if _, _, ok := viewStore(context.Background(), live); !ok {
+		t.Fatal("viewStore did not use the view once it read cleanly")
+	}
+}

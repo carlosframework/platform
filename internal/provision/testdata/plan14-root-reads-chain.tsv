@@ -328,3 +328,4 @@ plan14-root-reads-stage-spool-1582.tsv	d57c8e17fe2db097089c9dad5cf108c10d9bd4bf7
 plan14-root-reads-instance-senders-1.tsv	d57c8e17fe2db097089c9dad5cf108c10d9bd4bf749831a6e32b3f057355b3d9
 plan14-root-reads-canary-retire-cli-1634.tsv	d57c8e17fe2db097089c9dad5cf108c10d9bd4bf749831a6e32b3f057355b3d9
 plan14-root-reads-precert-cname-1441.tsv	c566f93a6751a5c801787d2b0c6d965301af68fcf6d3a288d762f08be90f3248
+plan14-root-reads-recordview-walk-strays.tsv	594b9e8f940d929bc1d03df932952bde791955b8a8f9dde37ee9c7cd7b2a0042

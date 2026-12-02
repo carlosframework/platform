@@ -3,8 +3,10 @@ package host
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"os"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -122,8 +124,22 @@ func publishHAIngressSnapshot(sn *provision.ViewSnapshot, err error) {
 		boxHAIngress.publish(nil, err)
 		return
 	}
-	routes, err := sn.HAIngressRoutes(provisionTickConfig(os.Getenv).Region)
+	routes, err := haIngressRoutesOf(sn, provisionTickConfig(os.Getenv).Region)
 	boxHAIngress.publish(routes, err)
+}
+
+// haIngressRoutesOf is sn.HAIngressRoutes with a net: it runs only on an
+// armed box, after the view's own Refresh or Rebuild has returned, so a
+// panic in it (forEach raises a worker's here) would end the process that
+// an unarmed box keeps. It becomes the publication's error instead.
+func haIngressRoutesOf(sn *provision.ViewSnapshot, region string) (routes map[string]registry.Route, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("agent: HA ingress: reading the record view panicked: %v\n%s", r, debug.Stack())
+			routes, err = nil, fmt.Errorf("agent: HA ingress: reading the record view panicked: %v", r)
+		}
+	}()
+	return sn.HAIngressRoutes(region)
 }
 
 func wireHAIngressScan(ctx context.Context, s release.Store, cfg *provision.ReconcileConfig) {

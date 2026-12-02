@@ -126,9 +126,10 @@ func viewScope(scope string) bool {
 // (see Rebuild). Either way, no snapshot stays published as Complete once the
 // view knows it is behind: consumers decide on Complete, and a strict reader
 // over the snapshot fails where it would fail on the bucket.
-func (v *RecordView) Refresh(ctx context.Context) error {
+func (v *RecordView) Refresh(ctx context.Context) (err error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	defer v.recoverLocked(&err)
 	prev := v.snap.Load()
 	if prev == nil || v.rebuildDue {
 		return v.rebuildLocked(ctx, true)
@@ -216,10 +217,33 @@ func (v *RecordView) Refresh(ctx context.Context) error {
 // walk's failure, so knownAccounts, Reconcile and the strict readers fail over
 // it exactly as they fail on the bucket, and it is not Complete. The next
 // Refresh walks again. A view that never published stays unpublished.
-func (v *RecordView) Rebuild(ctx context.Context) error {
+func (v *RecordView) Rebuild(ctx context.Context) (err error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	defer v.recoverLocked(&err)
 	return v.rebuildLocked(ctx, true)
+}
+
+// recoverLocked is Refresh's and Rebuild's last-resort net, deferred under
+// mu: a panic anywhere in a refresh or a walk (a forEach worker's included,
+// which forEach raises again here) becomes the call's error, the next
+// Refresh walks again, and a published snapshot is replaced by one that is
+// not Complete. The callers already answer a refresh error by reading the
+// bucket as an unarmed binary does (viewStore, recordWalkStore), so a view
+// that cannot serve falls back to the walk instead of ending the process.
+func (v *RecordView) recoverLocked(err *error) {
+	r := recover()
+	if r == nil {
+		return
+	}
+	*err = fmt.Errorf("provision: record view: panicked: %v", r)
+	log.Printf("%v: reading the bucket until the next walk succeeds\n%s", *err, panicStack(r))
+	v.rebuildDue = true
+	if prev := v.snap.Load(); prev != nil {
+		failedSn := prev.clone()
+		failedSn.walkErr = *err
+		v.publish(failedSn)
+	}
 }
 
 // poll is one index poll, bounded by pollTimeout inside ctx: it runs under
@@ -316,7 +340,21 @@ type scopeRead struct {
 	ok   bool
 }
 
-func (v *RecordView) readScope(ctx context.Context, prev *ViewSnapshot, scope string) scopeRead {
+func (v *RecordView) readScope(ctx context.Context, prev *ViewSnapshot, scope string) (r scopeRead) {
+	defer func() {
+		// The per-scope net, as in the walk: a panic re-reading one scope
+		// fails that scope, which stays pending, and the refresh goes on.
+		if p := recover(); p != nil {
+			log.Printf("provision: record view: re-reading %s panicked: %v: the scope is failed\n%s", scope, p, panicStack(p))
+			err := fmt.Errorf("provision: record view: re-reading %s panicked: %v", scope, p)
+			if _, ok := scopeAccount(scope); ok {
+				r = scopeRead{acct: &acctEntry{listErr: err, manifest: object{err: err}}}
+			} else {
+				a, b, _ := ScopeApp(scope)
+				r = scopeRead{app: failedApp(a, b, err)}
+			}
+		}
+	}()
 	if a, ok := scopeAccount(scope); ok {
 		e, ok := v.readAccount(ctx, a, prev.accounts[a])
 		return scopeRead{acct: e, ok: ok}
@@ -389,6 +427,17 @@ func (v *RecordView) readApp(ctx context.Context, a, b string, prev *appEntry, i
 		e.objs[key] = o
 	}
 	return e, ok
+}
+
+// failedApp is the entry of an app whose read panicked: both listings and
+// all three per-app objects answer err, so the snapshot holds the app as
+// unknown, as a failed listing does, never as absent.
+func failedApp(a, b string, err error) *appEntry {
+	e := &appEntry{instErr: err, sideErr: err, objs: map[string]object{}}
+	for _, key := range []string{ManifestKey(a, b), SidecarManifestKey(a, b), release.AppTombstoneKey(a, b)} {
+		e.objs[key] = object{err: err}
+	}
+	return e
 }
 
 // fetch reads key unless prev already holds the body the listing's ETag
@@ -467,7 +516,9 @@ func (v *RecordView) walk(ctx context.Context, prev *ViewSnapshot) (*ViewSnapsho
 			return nil, nil, fmt.Errorf("list apps: %w", err)
 		}
 		for _, d := range dirs {
-			every[strings.TrimSuffix(strings.TrimPrefix(d, "apps/"), "/")] = true
+			if a, ok := walkAccountDir(d); ok {
+				every[a] = true
+			}
 		}
 	}
 	for _, sub := range []string{"instances/", "sidecars/"} {
@@ -516,9 +567,25 @@ func (v *RecordView) walk(ctx context.Context, prev *ViewSnapshot) (*ViewSnapsho
 		}
 		return found[k]
 	}
+	// An apps/ prefix that does not parse as apps/<a>/<b> (an empty segment,
+	// which S3 holds happily: apps/<a>//x lists the common prefix apps/<a>//)
+	// is a stray. It is skipped and counted, never read, and never becomes a
+	// scope: every scope below parses with ScopeApp, so the per-app reads
+	// always find their listings.
+	strays := map[string]bool{}
+	stray := func(prefix string) {
+		if !strays[prefix] {
+			strays[prefix] = true
+			sn.appStrays = append(sn.appStrays, prefix)
+		}
+	}
 	if bucket {
 		for _, d := range w.dirs["apps/"].dirs {
-			a := strings.TrimSuffix(strings.TrimPrefix(d, "apps/"), "/")
+			a, ok := walkAccountDir(d)
+			if !ok {
+				stray(d)
+				continue
+			}
 			ad, ok := w.dirs[d]
 			if !ok {
 				continue
@@ -528,7 +595,11 @@ func (v *RecordView) walk(ctx context.Context, prev *ViewSnapshot) (*ViewSnapsho
 				continue
 			}
 			for _, p := range ad.dirs {
-				b := strings.TrimSuffix(strings.TrimPrefix(p, d), "/")
+				b, ok := strings.CutSuffix(strings.TrimPrefix(p, d), "/")
+				if _, _, valid := ScopeApp("apps/" + a + "/" + b); !ok || !valid {
+					stray(p)
+					continue
+				}
 				l := at(a, b)
 				l.inst, l.side = w.lists[p+"instances/"], w.lists[p+"sidecars/"]
 			}
@@ -536,7 +607,11 @@ func (v *RecordView) walk(ctx context.Context, prev *ViewSnapshot) (*ViewSnapsho
 	} else {
 		for _, ke := range w.lists["apps/"].kes {
 			parts := strings.SplitN(ke.Key, "/", 4)
-			if len(parts) < 4 || parts[1] == "" || parts[2] == "" {
+			if len(parts) < 4 {
+				continue
+			}
+			if _, _, ok := ScopeApp("apps/" + parts[1] + "/" + parts[2]); !ok {
+				stray("apps/" + parts[1] + "/" + parts[2] + "/")
 				continue
 			}
 			l := at(parts[1], parts[2])
@@ -548,23 +623,55 @@ func (v *RecordView) walk(ctx context.Context, prev *ViewSnapshot) (*ViewSnapsho
 			}
 		}
 	}
+	if len(sn.appStrays) > 0 {
+		slices.Sort(sn.appStrays)
+		log.Printf("provision: record view: walk skipped %d apps/ prefix(es) that are not apps/<account>/<app>/ (first %q): no app is read there", len(sn.appStrays), sn.appStrays[0])
+	}
 	ids := make([]string, 0, len(found))
 	for k := range found {
 		ids = append(ids, "apps/"+k[0]+"/"+k[1])
 	}
 	var mu sync.Mutex
 	forEach(ids, func(scope string) {
+		var e *appEntry
+		ok := false
+		defer func() {
+			// The last-resort net: a panic reading one app fails that scope,
+			// never the walk or the process. Every scope parses and has its
+			// listings, so nothing above is meant to reach it.
+			if r := recover(); r != nil {
+				log.Printf("provision: record view: reading %s panicked: %v: the scope is failed and re-read on the next refresh\n%s", scope, r, panicStack(r))
+				a, b, _ := ScopeApp(scope)
+				e, ok = failedApp(a, b, fmt.Errorf("provision: record view: reading %s panicked: %v", scope, r)), false
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if a, b, valid := ScopeApp(scope); valid && e != nil {
+				sn.setApp(a, b, e)
+			}
+			if !ok {
+				failed[scope] = true
+			}
+		}()
 		a, b, _ := ScopeApp(scope)
 		l := found[[2]string{a, b}]
-		e, ok := v.readApp(ctx, a, b, prev.app(a, b), l.inst, l.side)
-		mu.Lock()
-		defer mu.Unlock()
-		sn.setApp(a, b, e)
-		if !ok {
-			failed[scope] = true
-		}
+		e, ok = v.readApp(ctx, a, b, prev.app(a, b), l.inst, l.side)
 	})
 	return sn, failed, nil
+}
+
+// walkAccountDir parses one ListDirs("apps/") entry, apps/<a>/, refusing an
+// empty or nested account segment.
+func walkAccountDir(d string) (string, bool) {
+	a, ok := strings.CutPrefix(d, "apps/")
+	if !ok {
+		return "", false
+	}
+	a, ok = strings.CutSuffix(a, "/")
+	if !ok || a == "" || strings.Contains(a, "/") {
+		return "", false
+	}
+	return a, true
 }
 
 // walkStore is the live store as the backstop walk sees it: every listing

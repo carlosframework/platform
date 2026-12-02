@@ -19,6 +19,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -3537,10 +3538,19 @@ func getEach(ctx context.Context, s release.Store, keys []string) map[string]fet
 }
 
 // forEach runs f over items, listWalkers at a time, and returns when all
-// have finished.
+// have finished. A panic in f is caught on its worker and raised again on
+// the caller's goroutine once every worker has finished (a forEachPanic
+// carrying the worker's stack), so a caller can recover it as it would a
+// panic in sequential code. Left on the worker, it would end the process
+// before any caller could: the 2026-12-02 record-view walk panic took
+// carlos-edge down that way.
 func forEach(items []string, f func(string)) {
 	const listWalkers = 8
-	var wg sync.WaitGroup
+	var (
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		panicky *forEachPanic
+	)
 	sem := make(chan struct{}, listWalkers)
 	for _, it := range items {
 		wg.Add(1)
@@ -3548,10 +3558,44 @@ func forEach(items []string, f func(string)) {
 		go func(it string) {
 			defer wg.Done()
 			defer func() { <-sem }()
+			defer func() {
+				if r := recover(); r != nil {
+					mu.Lock()
+					if panicky == nil {
+						panicky = &forEachPanic{Item: it, Value: r, Stack: debug.Stack()}
+					}
+					mu.Unlock()
+				}
+			}()
 			f(it)
 		}(it)
 	}
 	wg.Wait()
+	if panicky != nil {
+		panic(panicky)
+	}
+}
+
+// forEachPanic is a forEach worker's panic, raised again on the caller's
+// goroutine: the item it was working on, the value it panicked with and the
+// worker's stack.
+type forEachPanic struct {
+	Item  string
+	Value any
+	Stack []byte
+}
+
+// Error is one line; the stack is logged once, by whoever recovers it
+// (panicStack).
+func (p *forEachPanic) Error() string { return fmt.Sprintf("panic over %q: %v", p.Item, p.Value) }
+
+// panicStack is the stack to log for a recovered value: a forEach worker's
+// own, or the recovering goroutine's.
+func panicStack(r any) []byte {
+	if p, ok := r.(*forEachPanic); ok {
+		return p.Stack
+	}
+	return debug.Stack()
 }
 
 // SharedPoolToken is the CARLOS_POOLS token for the shared "" pool, so a
