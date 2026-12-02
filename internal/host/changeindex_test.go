@@ -35,6 +35,9 @@ type ciCountingStore struct {
 	// the caller's ctx ends or stall is closed: a hung index GET while the
 	// rest of the bucket answers.
 	stall chan struct{}
+	// onCall, when set, is told each call as it is recorded, outside the
+	// lock: a test that needs to know what was on disk at a given read.
+	onCall func(call string)
 }
 
 // stallIndex hangs the index GET until the returned func is called.
@@ -69,7 +72,11 @@ func newCICountingStore(t *testing.T) *ciCountingStore {
 func (s *ciCountingStore) note(method, key string) {
 	s.mu.Lock()
 	s.calls = append(s.calls, method+" "+key)
+	on := s.onCall
 	s.mu.Unlock()
+	if on != nil {
+		on(method + " " + key)
+	}
 }
 
 func (s *ciCountingStore) reset() { s.mu.Lock(); s.calls = nil; s.mu.Unlock() }

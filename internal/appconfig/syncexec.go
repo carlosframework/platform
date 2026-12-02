@@ -828,7 +828,10 @@ func WhenInstanceDirAbsent(dirAbsent func(host, dir string)) SyncOption {
 // and leaves no directory behind. A row that has an instance overlay gets
 // its file even when the render is empty (renderExecConfigBefore's
 // keepAbsent is off for it), so its directory is made for an empty file.
-// Every other pass leaves the directory to the activator, as before. Not
+// The agent's serial pass set takes it too, narrowed to the routes its own
+// reconcile has just minted (newConfigFirst, #1653), whose first wake would
+// make the directory in the same way. Every other pass leaves the
+// directory to the activator, as before. Not
 // under host writes: there the row is named and left, as before.
 func MakeInstanceDir() SyncOption {
 	return func(o *syncOptions) { o.makeDir = true }

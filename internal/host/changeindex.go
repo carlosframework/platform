@@ -436,12 +436,19 @@ func (l *passLegs) run(ctx context.Context, what string, keep func(registry.Rout
 
 	cfg := l.cfg()
 	cfg.PolicyScope = policyScope
+	// The hosts on the box before the reconcile, so the routes it mints
+	// have their config before any other leg runs (#1653, confignew.go).
+	// A scoped pass delivers them too, whatever app they belong to.
+	before := l.hostsBefore()
 	if err := reconcileSerialized(ctx, store, l.reg, cfg); err != nil {
 		log.Printf("agent: fast converge reconcile: %v", err)
 	}
 	mark("reconcile")
 	if hook := passAfterReconcileHook; hook != nil {
 		hook()
+	}
+	if l.newConfigFirst(ctx, store, before) {
+		mark("new config")
 	}
 	// The registry's build-state copies, refreshed at every reconcile
 	// (settings spec §4.2), before adopt reads them; refreshAll keeps
