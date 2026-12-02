@@ -1,6 +1,7 @@
 package console
 
 import (
+	"github.com/aws/aws-sdk-go-v2/service/iam"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 
 	"github.com/carlosframework/platform/internal/perf"
@@ -36,4 +37,12 @@ func TimeS3Client(c *awss3.Client, rec *perf.Recorder) *awss3.Client {
 // that takes the wrap rather than the client (objstore.NewAWSProvisionerWith).
 func TimeS3HTTP(rec *perf.Recorder) func(awss3.HTTPClient) awss3.HTTPClient {
 	return func(d awss3.HTTPClient) awss3.HTTPClient { return perf.TimeDoer(d, "s3", rec) }
+}
+
+// TimeIAMHTTP is TimeS3HTTP for the store provisioner's IAM client
+// (objstore.NewAWSProvisionerTimed): each request is one "iam" span and
+// count, so a private-storage create's IAM calls are in the speed table and
+// the over-budget warning beside its S3 ones (#1653 Step 0).
+func TimeIAMHTTP(rec *perf.Recorder) func(iam.HTTPClient) iam.HTTPClient {
+	return func(d iam.HTTPClient) iam.HTTPClient { return perf.TimeDoer(d, "iam", rec) }
 }

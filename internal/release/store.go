@@ -404,6 +404,34 @@ type CountedDirLister interface {
 	ListDirsWithCount(ctx context.Context, prefix string) ([]string, int, error)
 }
 
+// CountedLister is List reporting its LIST requests too, for a caller that
+// measures what a listing cost (the store name scan's timing, #1653).
+// Counts are API calls, excluding SDK transport retries.
+type CountedLister interface {
+	ListWithCount(ctx context.Context, prefix string) ([]string, int, error)
+}
+
+// ListCounted is s.List with the LIST requests it made, when s reports them
+// (CountedLister); a store that does not counts the listing as one. A
+// wrapper that forwards List forwards this too, so a caller measuring a
+// listing through it sees the pages of the store underneath (#1653).
+func ListCounted(ctx context.Context, s Store, prefix string) ([]string, int, error) {
+	if c, ok := s.(CountedLister); ok {
+		return c.ListWithCount(ctx, prefix)
+	}
+	keys, err := s.List(ctx, prefix)
+	return keys, 1, err
+}
+
+// ListDirsCounted is ListCounted for s.ListDirs (CountedDirLister).
+func ListDirsCounted(ctx context.Context, s Store, prefix string) ([]string, int, error) {
+	if c, ok := s.(CountedDirLister); ok {
+		return c.ListDirsWithCount(ctx, prefix)
+	}
+	dirs, err := s.ListDirs(ctx, prefix)
+	return dirs, 1, err
+}
+
 // PageLister is the optional BOUNDED listing. List, ListMod and ListSizes all
 // return every key under a prefix, which is right for a sweep that wants the
 // whole picture and wrong for a queue drain that wants the oldest few.
@@ -1204,15 +1232,21 @@ func (s *S3Store) putFromRaw(ctx context.Context, key string, body io.ReadSeeker
 
 // List is ListMod minus the stamps — one paginator loop serves both.
 func (s *S3Store) List(ctx context.Context, prefix string) ([]string, error) {
-	kms, err := s.ListMod(ctx, prefix)
+	keys, _, err := s.ListWithCount(ctx, prefix)
+	return keys, err
+}
+
+// ListWithCount is List with the number of LIST requests it made.
+func (s *S3Store) ListWithCount(ctx context.Context, prefix string) ([]string, int, error) {
+	kms, requests, err := s.listMod(ctx, prefix)
 	if err != nil {
-		return nil, err
+		return nil, requests, err
 	}
 	out := make([]string, len(kms))
 	for i, km := range kms {
 		out[i] = km.Key
 	}
-	return out, nil
+	return out, requests, nil
 }
 
 // ListPage is the bounded listing, and unlike its siblings it does NOT
@@ -1262,21 +1296,29 @@ func (s *S3Store) ListPage(ctx context.Context, prefix, startAfter string, limit
 // ListMod is the listing keeping the LastModified S3 already sends with
 // every entry.
 func (s *S3Store) ListMod(ctx context.Context, prefix string) ([]KeyMod, error) {
+	out, _, err := s.listMod(ctx, prefix)
+	return out, err
+}
+
+// listMod is ListMod with the number of LIST requests it made.
+func (s *S3Store) listMod(ctx context.Context, prefix string) ([]KeyMod, int, error) {
 	var out []KeyMod
+	requests := 0
 	p := awss3.NewListObjectsV2Paginator(s.Client, &awss3.ListObjectsV2Input{
 		Bucket: &s.Bucket,
 		Prefix: &prefix,
 	})
 	for p.HasMorePages() {
+		requests++
 		page, err := p.NextPage(ctx)
 		if err != nil {
-			return nil, err
+			return nil, requests, err
 		}
 		for _, o := range page.Contents {
 			out = append(out, KeyMod{Key: aws.ToString(o.Key), Mod: aws.ToTime(o.LastModified)})
 		}
 	}
-	return out, nil
+	return out, requests, nil
 }
 
 // s3NotModified recognises the 304 a conditional GET answers with. The SDK

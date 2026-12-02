@@ -123,7 +123,9 @@ func anySet(v reflect.Value, skip ...string) bool {
 
 // readRule classifies the bucket's lifecycle configuration.
 func (p *awsProvisioner) readRule(ctx context.Context, api s3VersionAPI, bucket string) (rule string, keepDays int, err error) {
+	end := TraceFrom(ctx).Step("s3.lifecycleget")
 	out, err := api.GetBucketLifecycleConfiguration(ctx, &awss3.GetBucketLifecycleConfigurationInput{Bucket: aws.String(bucket)})
+	end()
 	if hasCode(err, "NoSuchLifecycleConfiguration") {
 		return RuleNone, 0, nil
 	}
@@ -166,17 +168,23 @@ func (p *awsProvisioner) EnsureVersioning(ctx context.Context, bucket string, wa
 		return ErrLifecycleInUse
 	}
 	if rule != RuleOurs || days != want.KeepDays {
-		if _, err := api.PutBucketLifecycleConfiguration(ctx, &awss3.PutBucketLifecycleConfigurationInput{
+		end := TraceFrom(ctx).Step("s3.lifecycleput")
+		_, err := api.PutBucketLifecycleConfiguration(ctx, &awss3.PutBucketLifecycleConfigurationInput{
 			Bucket:                 aws.String(bucket),
 			LifecycleConfiguration: &s3types.BucketLifecycleConfiguration{Rules: []s3types.LifecycleRule{versioningRule(want.KeepDays)}},
-		}); err != nil {
+		})
+		end()
+		if err != nil {
 			return fmt.Errorf("objstore: write lifecycle of %q: %w", bucket, err)
 		}
 	}
-	if _, err := api.PutBucketVersioning(ctx, &awss3.PutBucketVersioningInput{
+	end := TraceFrom(ctx).Step("s3.putversioning")
+	_, err = api.PutBucketVersioning(ctx, &awss3.PutBucketVersioningInput{
 		Bucket:                  aws.String(bucket),
 		VersioningConfiguration: &s3types.VersioningConfiguration{Status: s3types.BucketVersioningStatusEnabled},
-	}); err != nil {
+	})
+	end()
+	if err != nil {
 		return fmt.Errorf("objstore: set versioning of %q: %w", bucket, err)
 	}
 	return nil

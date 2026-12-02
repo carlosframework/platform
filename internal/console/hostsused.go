@@ -15,6 +15,7 @@ import (
 	"github.com/carlosframework/platform/internal/alerting"
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/geo"
+	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -689,9 +690,13 @@ func recordUse(rec provision.Record) provision.HostUse {
 // lifetimes.go), so the regional recheck (#447) and the write are one hold
 // against a placements PUT.
 func (s *Server) createRecordMarked(ctx context.Context, rec provision.Record) (*provision.Record, error) {
+	trace := objstore.TraceFrom(ctx) // a private create's timing (#1653 Step 0)
+	defer trace.Step("record")()
 	defer s.lockApp(rec.Account, rec.App)() // record writes hold the app lock (recordlock.go)
 	defer s.lockHostname(rec.Host)()
-	return s.createRecordMarkedLocked(ctx, rec)
+	out, err := s.createRecordMarkedLocked(ctx, rec)
+	trace.Fail("record", err)
+	return out, err
 }
 
 // createRecordMarkedLocked shares admission under the app and hostname locks.

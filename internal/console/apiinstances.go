@@ -1583,6 +1583,8 @@ func checkReplicaCreate(req replicaFields, rec *provision.Record) *doorRefusal {
 // governs (pool, and the channel default) is stamped from the MANIFEST, not
 // from the request: the body below has no pool field to lie in at all.
 func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request) {
+	r, logStoreTiming := s.traceInstanceCreate(r) // #1653 Step 0: logs only a private-storage create
+	defer logStoreTiming()
 	principal, acct, app, ok := s.instanceGate(w, r)
 	if !ok {
 		return
@@ -2456,11 +2458,9 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// So: no instance record is ever created under this policy without its
 	// store already provisioned and delivered.
 	privateBucket := ""
-	if m.PrivateStorage {
-		if ref := s.storeCeiling(ctx, acct, app, rec.Environment); ref != nil {
-			jsonError(w, ref.Status, ref.Msg)
-			return
-		}
+	if ref := s.privateStoreCeiling(ctx, m, acct, app, rec.Environment); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return
 	}
 	// Capacity must not hide a duplicate outside the leftover rail's scope.
 	if s.haCreate(region, rec.Pool) && !s.leftoverCheckApplies(region, rec.Pool) && !(s.shouldStampHA(rec) && !seeded && rec.DerivesPaths()) {
@@ -2509,7 +2509,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// Plain, seeded and imported creates hold the account lock even without
 	// plans: fleet key replacement checks their records under the same lock.
 	// With plans on, the running-things count and write also share this hold.
-	defer s.lockAccount(acct.Sqid)()
+	defer s.lockAccountTimed(ctx, acct.Sqid)()
 	if err := s.checkRunningThings(r.Context(), acct, 1); err != nil {
 		if isPlanCap(err) {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "cap"})
@@ -2811,7 +2811,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// The record is what a box's reconcile leg mints a route from, so this is
 	// a box-consumed write (carlos-deploy §3): announce it, and the instance
 	// is serving seconds after signup instead of on the hour.
-	s.bumpSerial(ctx)
+	s.bumpCreateSerial(ctx)
 	out := s.publicRecordView(ctx, rec)
 	out.PrivateStoreBucket = privateBucket
 	out.RegionFrom = regionFrom

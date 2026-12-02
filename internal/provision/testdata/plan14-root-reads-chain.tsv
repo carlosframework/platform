@@ -331,3 +331,4 @@ plan14-root-reads-precert-cname-1441.tsv	c566f93a6751a5c801787d2b0c6d965301af68f
 plan14-root-reads-recordview-walk-strays.tsv	594b9e8f940d929bc1d03df932952bde791955b8a8f9dde37ee9c7cd7b2a0042
 plan14-root-reads-config-new-first-1653.tsv	af91f62a3bddb72188801f27302643b160b6a6fbdf312315490407fad1f901ac
 plan14-root-reads-alias-with-mint-1653.tsv	ce9536904e10de3f5e5c582061f130f870515ae0999de2946658ea49e4a17bf8
+plan14-root-reads-private-store-scan-1653.tsv	ce9536904e10de3f5e5c582061f130f870515ae0999de2946658ea49e4a17bf8

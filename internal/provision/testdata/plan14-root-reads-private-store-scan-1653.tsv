@@ -1,0 +1,5 @@
+# Census overlay private-store-scan-1653, written by census-propose (#369). census-ruling-private-store-scan-1653, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-private-store-scan-1653.md.
+# 0 body, 0 sites, 3 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	internal/hostops	12f2b56dfd26bfb0d1c4f9f6e48991150bcce30fb1379c4ccd8bf71cc96bf311
+@coverage	internal/objstore	76cd636241ad2b65a9576835535fc0150da76c7ae180f49d8a8b9572871bc934
+@coverage	internal/release	9e04f39306731820b55cc45523f86b2358483739db82a63786e82bf47c91bf6b

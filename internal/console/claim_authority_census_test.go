@@ -47,7 +47,7 @@ func claimAuthoritySites(t *testing.T) []string {
 		"NewDirStore": true, "Open": true, "OpenDB": true,
 		"NewConditionalRecordStore": true, "NewVersionedBoundary": true, "NewFromConfig": true, "S3ClientFor": true, "NewControlWriter": true, "NewRestoreControl": true, "NewMutationBoundary": true,
 		"NewObservedMutationBoundary": true, "NewProductionMutationCheck": true,
-		"NewS3Store": true, "NewS3StoreIn": true, "NewDeploymentS3Store": true, "NewDeploymentS3StoreIn": true, "NewVersionedS3": true, "NewAWSProvisioner": true, "NewAWSProvisionerWith": true,
+		"NewS3Store": true, "NewS3StoreIn": true, "NewDeploymentS3Store": true, "NewDeploymentS3StoreIn": true, "NewVersionedS3": true, "NewAWSProvisioner": true, "NewAWSProvisionerWith": true, "NewAWSProvisionerTimed": true,
 		"NewClamAVScanner": true, "NewRoute53Writer": true, "BeginExclusive": true,
 		"ResumeExclusive": true, "RegisterStart": true, "FinishWakeRetryReset": true, "ReservePurge": true,
 		"ConsoleMove": true, "InspectMoveLoss": true, "DeclareMoveLoss": true,

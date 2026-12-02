@@ -111,6 +111,8 @@ var (
 	_ release.Store              = claimEffectStore{}
 	_ release.ConditionalDeleter = claimEffectStore{}
 	_ release.Opener             = claimEffectStore{}
+	_ release.CountedLister      = claimEffectStore{}
+	_ release.CountedDirLister   = claimEffectStore{}
 )
 
 func (s claimEffectStore) Get(ctx context.Context, key string) ([]byte, string, error) {
@@ -121,6 +123,15 @@ func (s claimEffectStore) List(ctx context.Context, prefix string) ([]string, er
 }
 func (s claimEffectStore) ListDirs(ctx context.Context, prefix string) ([]string, error) {
 	return s.data.ListDirs(ctx, prefix)
+}
+
+// ListWithCount and ListDirsWithCount pass the data boundary's page counts
+// through, for a create's timing line (#1653).
+func (s claimEffectStore) ListWithCount(ctx context.Context, prefix string) ([]string, int, error) {
+	return release.ListCounted(ctx, s.data, prefix)
+}
+func (s claimEffectStore) ListDirsWithCount(ctx context.Context, prefix string) ([]string, int, error) {
+	return release.ListDirsCounted(ctx, s.data, prefix)
 }
 func (s claimEffectStore) Open(ctx context.Context, key string) (io.ReadCloser, string, error) {
 	return release.OpenObject(ctx, s.data, key)

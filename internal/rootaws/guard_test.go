@@ -41,7 +41,10 @@ var boundedClientAllowlist = []allowedConstruction{
 	{"internal/grouprollaws/group.go", "newAdapter", "aws.Config.HTTPClient set", 2, "own bounds: 2 s connect, header and body read"},
 	// A wrap around the S3 client's own HTTP client, which S3ClientFor
 	// bounded; only the console passes one (console.TimeS3HTTP).
-	{"internal/objstore/aws.go", "NewAWSProvisionerWith", "s3.Options.HTTPClient set", 1, "wraps the bounded client; console-only"},
+	{"internal/objstore/aws.go", "NewAWSProvisionerTimed", "s3.Options.HTTPClient set", 1, "wraps the bounded client; console-only"},
+	// The same for the IAM client, loaded through rootaws just above it;
+	// only the console passes one (console.TimeIAMHTTP, #1653).
+	{"internal/objstore/aws.go", "NewAWSProvisionerTimed", "iam.Options.HTTPClient set", 1, "wraps the bounded client; console-only"},
 	// NewStagingMirrorAt: the test constructor against a local S3
 	// (leasetest); production uses NewStagingMirror over rootaws.
 	{"internal/lease/staging.go", "NewStagingMirrorAt", "s3.Options literal without rootaws.BoundedHTTPClient()", 1, "test-only constructor NewStagingMirrorAt"},

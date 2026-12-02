@@ -99,8 +99,18 @@ func NewAWSProvisioner(ctx context.Context, region, endpoint, boundary string) (
 // client's HTTP doer; a nil wrap leaves the client exactly as
 // NewAWSProvisioner builds it. The console passes a wrap that times and
 // counts each S3 request (console.TimeS3HTTP). The IAM client is not
-// wrapped.
+// wrapped (NewAWSProvisionerTimed wraps it).
 func NewAWSProvisionerWith(ctx context.Context, region, endpoint, boundary string, wrap func(awss3.HTTPClient) awss3.HTTPClient) (Provisioner, error) {
+	return NewAWSProvisionerTimed(ctx, region, endpoint, boundary, wrap, nil)
+}
+
+// NewAWSProvisionerTimed is NewAWSProvisionerWith with wrapIAM applied to
+// its IAM client's HTTP doer too; nil leaves that client as
+// NewAWSProvisioner builds it. The console passes a wrap that times and
+// counts each IAM request (console.TimeIAMHTTP), so the speed table and
+// the over-budget warning count IAM as they count S3 (#1653 Step 0).
+func NewAWSProvisionerTimed(ctx context.Context, region, endpoint, boundary string,
+	wrap func(awss3.HTTPClient) awss3.HTTPClient, wrapIAM func(iam.HTTPClient) iam.HTTPClient) (Provisioner, error) {
 	s3Client, err := S3ClientFor(ctx, region, endpoint)
 	if err != nil {
 		return nil, err
@@ -113,6 +123,9 @@ func NewAWSProvisionerWith(ctx context.Context, region, endpoint, boundary strin
 		return nil, fmt.Errorf("objstore: load aws config: %w", err)
 	}
 	iamClient := iam.NewFromConfig(cfg)
+	if wrapIAM != nil {
+		iamClient = iam.New(iamClient.Options(), func(o *iam.Options) { o.HTTPClient = wrapIAM(o.HTTPClient) })
+	}
 	return &awsProvisioner{s3: s3Client, s3v: s3Client, iam: iamClient, region: region, boundary: boundary, endpoint: endpoint}, nil
 }
 
@@ -353,7 +366,10 @@ func (p *awsProvisioner) EnsureBucket(ctx context.Context, name string) (string,
 			LocationConstraint: s3types.BucketLocationConstraint(p.region),
 		}
 	}
-	if _, err := p.s3.CreateBucket(ctx, in); err != nil {
+	end := TraceFrom(ctx).Step("s3.createbucket")
+	_, err := p.s3.CreateBucket(ctx, in)
+	end()
+	if err != nil {
 		var owned *s3types.BucketAlreadyOwnedByYou
 		if !errors.As(err, &owned) {
 			return "", fmt.Errorf("objstore: create bucket %q: %w", name, err)
@@ -475,13 +491,18 @@ func (p *awsProvisioner) EnsureUser(ctx context.Context, name, path, bucketARN s
 	if p.boundary != "" {
 		in.PermissionsBoundary = aws.String(p.boundary)
 	}
+	trace := TraceFrom(ctx)
+	end := trace.Step("iam.createuser")
 	out, err := p.iam.CreateUser(ctx, in)
+	end()
 	if err != nil {
 		var exists *iamtypes.EntityAlreadyExistsException
 		if !errors.As(err, &exists) {
 			return "", fmt.Errorf("objstore: create user %q: %w", name, err)
 		}
+		end := trace.Step("iam.getuser")
 		got, gerr := p.iam.GetUser(ctx, &iam.GetUserInput{UserName: aws.String(name)})
+		end()
 		if gerr != nil {
 			return "", fmt.Errorf("objstore: get existing user %q: %w", name, gerr)
 		}
@@ -490,11 +511,13 @@ func (p *awsProvisioner) EnsureUser(ctx context.Context, name, path, bucketARN s
 		arn = aws.ToString(out.User.Arn)
 	}
 
+	end = trace.Step("iam.putpolicy")
 	_, err = p.iam.PutUserPolicy(ctx, &iam.PutUserPolicyInput{
 		UserName:       aws.String(name),
 		PolicyName:     aws.String(policyName),
 		PolicyDocument: aws.String(storePolicyJSON(bucketARN, deny, denyWrites)),
 	})
+	end()
 	if err != nil {
 		return "", fmt.Errorf("objstore: put policy for user %q: %w", name, err)
 	}
@@ -503,7 +526,9 @@ func (p *awsProvisioner) EnsureUser(ctx context.Context, name, path, bucketARN s
 
 // MintKey creates a fresh access key for user.
 func (p *awsProvisioner) MintKey(ctx context.Context, user string) (string, string, error) {
+	end := TraceFrom(ctx).Step("iam.createkey")
 	out, err := p.iam.CreateAccessKey(ctx, &iam.CreateAccessKeyInput{UserName: aws.String(user)})
+	end()
 	if err != nil {
 		return "", "", fmt.Errorf("objstore: create access key for %q: %w", user, err)
 	}
@@ -514,10 +539,12 @@ func (p *awsProvisioner) MintKey(ctx context.Context, user string) (string, stri
 // shape Rotate step-1 and RotateFinish's PrevKeyID escape hatch both produce
 // on a re-run after the key was already deleted.
 func (p *awsProvisioner) DeleteKey(ctx context.Context, user, id string) error {
+	end := TraceFrom(ctx).Step("iam.deletekey")
 	_, err := p.iam.DeleteAccessKey(ctx, &iam.DeleteAccessKeyInput{
 		UserName:    aws.String(user),
 		AccessKeyId: aws.String(id),
 	})
+	end()
 	if err != nil && !isNoSuchEntity(err) {
 		return fmt.Errorf("objstore: delete access key %q for %q: %w", id, user, err)
 	}
@@ -535,10 +562,12 @@ func (p *awsProvisioner) ReapKeys(ctx context.Context, user string, keep []strin
 	}
 	var marker *string
 	for {
+		end := TraceFrom(ctx).Step("iam.listkeys")
 		out, err := p.iam.ListAccessKeys(ctx, &iam.ListAccessKeysInput{
 			UserName: aws.String(user),
 			Marker:   marker,
 		})
+		end()
 		if err != nil {
 			if isNoSuchEntity(err) {
 				return nil

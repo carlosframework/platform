@@ -9,6 +9,7 @@ import (
 	"strconv"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -425,6 +426,7 @@ func (s *Server) copiesShipManifestGate(acct *Account) release.ManifestGate {
 // Re-read the count in a new memo and validate the already-prepared record;
 // do not change its registered body while completing the claim.
 func (s *Server) finishCopiesClaimCreate(w http.ResponseWriter, q *claimCreateRequest, acct *Account, app string) bool {
+	defer objstore.TraceFrom(q.Context).Step("record")() // a private create's timing (#1653 Step 0)
 	ctx, cancel := context.WithTimeout(withWriteMemo(q.Context), instanceStoreTimeout)
 	defer cancel()
 	ctx, unlock, ref := s.beginCopiesMutation(ctx, acct, app)

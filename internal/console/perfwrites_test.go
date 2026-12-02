@@ -399,6 +399,7 @@ func TestPerfWriteRoutesMeetTheBudget(t *testing.T) {
 	}
 	t.Logf("door\tS3\ttime\ttarget\tceiling\n%s", strings.Join(table, "\n"))
 	t.Run("claim instance create", perfClaimInstanceCreate)
+	t.Run("private instance create", func(t *testing.T) { perfPrivateInstanceCreate(t, w) })
 }
 
 // The original write fixture uses lifetimes with HostClaim off. Exercise

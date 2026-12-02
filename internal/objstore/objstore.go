@@ -271,10 +271,16 @@ func StoreEnvironments(ctx context.Context, s release.Store, acct, app string) (
 		return nil, fmt.Errorf("objstore: invalid app %q", app)
 	}
 	prefix := StoresPrefix(acct, app)
-	keys, err := s.List(ctx, prefix)
+	keys, err := tracedList(ctx, s, prefix)
 	if err != nil {
 		return nil, err
 	}
+	return looseStoreNames(prefix, keys), nil
+}
+
+// looseStoreNames is StoreEnvironments' reading of a listing of prefix:
+// every <env>.json key's name, sorted, anything else skipped.
+func looseStoreNames(prefix string, keys []string) []string {
 	out := make([]string, 0, len(keys))
 	for _, key := range keys {
 		name, ok := strings.CutPrefix(key, prefix)
@@ -288,7 +294,25 @@ func StoreEnvironments(ctx context.Context, s release.Store, acct, app string) (
 		out = append(out, name)
 	}
 	sort.Strings(out)
-	return out, nil
+	return out
+}
+
+// tracedList is s.List, adding its pages to the step open on ctx's trace.
+func tracedList(ctx context.Context, s release.Store, prefix string) ([]string, error) {
+	keys, pages, err := listCounted(ctx, s, prefix)
+	TraceFrom(ctx).Pages(pages)
+	return keys, err
+}
+
+// listCounted is release.ListCounted: s.List with its LIST requests.
+func listCounted(ctx context.Context, s release.Store, prefix string) ([]string, int, error) {
+	return release.ListCounted(ctx, s, prefix)
+}
+
+// listDirsCounted is release.ListDirsCounted: s.ListDirs with its LIST
+// requests.
+func listDirsCounted(ctx context.Context, s release.Store, prefix string) ([]string, int, error) {
+	return release.ListDirsCounted(ctx, s, prefix)
 }
 
 var envPrefixRe = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,31}$`)
@@ -431,20 +455,16 @@ func StrictStoreEnvironments(ctx context.Context, s release.Store, acct, app str
 		return nil, ErrStoreInventory
 	}
 	prefix := StoresPrefix(acct, app)
-	keys, err := s.List(ctx, prefix)
+	keys, err := tracedList(ctx, s, prefix)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]string, 0, len(keys))
 	seen := map[string]bool{}
 	for _, key := range keys {
-		name, ok := strings.CutPrefix(key, prefix)
-		if !ok {
-			return nil, fmt.Errorf("%w: %s", ErrStoreInventory, key)
-		}
-		name, ok = strings.CutSuffix(name, ".json")
-		if !ok || !appconfig.ValidEnvironmentName(name) || key != KeyIn(acct, app, name) {
-			return nil, fmt.Errorf("%w: %s", ErrStoreInventory, key)
+		name, err := strictStoreName(acct, app, prefix, key)
+		if err != nil {
+			return nil, err
 		}
 		if seen[key] {
 			continue
@@ -455,10 +475,31 @@ func StrictStoreEnvironments(ctx context.Context, s release.Store, acct, app str
 			return nil, err
 		}
 		if rec == nil {
-			return nil, fmt.Errorf("%w: listed record %s is absent", ErrStoreInventory, key)
+			return nil, listedAbsent(key)
 		}
 		out = append(out, name)
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// strictStoreName is the environment a listed key under prefix is the
+// store record of, or ErrStoreInventory when it is not one: the strict
+// listing's check of a key, which makes no request.
+func strictStoreName(acct, app, prefix, key string) (string, error) {
+	name, ok := strings.CutPrefix(key, prefix)
+	if !ok {
+		return "", fmt.Errorf("%w: %s", ErrStoreInventory, key)
+	}
+	name, ok = strings.CutSuffix(name, ".json")
+	if !ok || !appconfig.ValidEnvironmentName(name) || key != KeyIn(acct, app, name) {
+		return "", fmt.Errorf("%w: %s", ErrStoreInventory, key)
+	}
+	return name, nil
+}
+
+// listedAbsent is the strict listing's refusal of a key it listed whose
+// record then reads as absent.
+func listedAbsent(key string) error {
+	return fmt.Errorf("%w: listed record %s is absent", ErrStoreInventory, key)
 }
