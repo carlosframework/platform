@@ -500,6 +500,14 @@ func (p *haIngressProjection) publishAliases(names map[string]Route) { p.aliases
 //     an output the agent uses only to stamp them early
 //     (domains.StampHealthHosts). No name is minted, published or renamed.
 //
+// A no-removal pass keeps regional rows too (#1653, Astra round 2), within
+// the existing name classes:
+//   - ReconcileAliasesReport hands StartupNoRemoval to writeRegional, which
+//     then adds and updates regional_domains rows but removes none: a kept
+//     row is one an earlier pass derived from a regional claim, and Reload
+//     judges it again against the routes it serves (spec §7.3). No name is
+//     minted, published or renamed; the next ordinary pass removes it.
+//
 // TestHAIngressNamesWithoutLocalRow, TestHAIngressAliasBinding and
 // TestHAIngressStartupNames exercise these existing name classes end to end.
 var groupNameProducerInventory = map[string]string{
@@ -513,7 +521,7 @@ var groupNameProducerInventory = map[string]string{
 	"../provision/demo_claim_seed.go:abortDemoClaimSeed":   "e010b4e6b026a0744b7eacf6ffdb09647de6e1541e33ce73e71e7c99964a9f7a",
 	// Path routes across boxes (#186): paths derived by derivePaths on every
 	// box, written by writePaths; an unread claim's rows are kept (above).
-	"../domains/aliases.go:ReconcileAliasesReport": "62be26c027c4d37704783c965dedb8f2e6dff7256d0bce9ae79471b2a6f6f373",
+	"../domains/aliases.go:ReconcileAliasesReport": "ae6dc23dafea538d7b1ad6cd65ffdffde3031ac2e8185f5fd06dfd0b322b07d7",
 	// Path routes across boxes (#186): route_paths rows for every path-routed
 	// claim host, local or not, keyed by its exact host; no new name class.
 	"../domains/aliases.go:derivePaths":                     "b8ee17573968b7e38090747092e26cfb365aa7c91dcc6a6de122e6c1706bd37f",

@@ -346,11 +346,15 @@ type AliasReport struct {
 	// table is the box's own wildcard manager's source. Nil refuses nothing.
 	FleetRefused func(routes []registry.Route) map[string]string
 	// StartupNoRemoval is an INPUT, set by the caller before the pass, and
-	// ONLY by the agent's startup HA ingress pass (runHAIngressStartup). The
-	// pass derives and writes as usual, but removes nothing from
-	// route_aliases, wildcard_domains or route_paths: each row it would have
-	// removed is left as it is, and the pass is incomplete. The removal rules
-	// themselves are unchanged; the next ordinary pass applies them.
+	// only by two of the agent's passes: the startup HA ingress pass
+	// (runHAIngressStartup), and the alias run of a scoped pass that gave
+	// the box a new route (aliasPassAdding, #1653), whose removals are left
+	// to the full passes. The pass derives and writes as usual, but removes
+	// nothing from route_aliases, wildcard_domains, route_paths,
+	// regional_domains or account_namespaces: each row it would have
+	// removed is left as it is, and the pass is incomplete.
+	// The removal rules themselves are unchanged; the next ordinary pass
+	// applies them.
 	//
 	// Why: removal is only safe on a pass that read every claim, and the
 	// startup pass runs under a short deadline with a cold claim cache, so
@@ -774,12 +778,13 @@ func ReconcileAliasesReport(ctx context.Context, s release.Store, reg *registry.
 	// (a failed GET, an unparseable body, a not-found) is kept exactly as
 	// it is, and the pass is incomplete. Reload judges a kept row again
 	// against the routes it serves (spec §7.3), so keeping it never binds a
-	// target that has stopped qualifying.
+	// target that has stopped qualifying. A no-removal pass keeps every row
+	// it would have removed, as it keeps aliases (#1653, Astra R2).
 	unread := make(map[string]bool, len(dropped))
 	for _, d := range dropped {
 		unread[d.host] = true
 	}
-	if writeRegional(reg, existingRegional, desiredRegional, unread) {
+	if writeRegional(reg, existingRegional, desiredRegional, unread, noRemoval) {
 		incomplete = true
 	}
 
@@ -924,7 +929,18 @@ func deriveRegional(c Claim, byHost map[string]registry.Route, boxRegion string,
 // longer desired has its rows removed as a set, unless the claim (the
 // apex) is in unread, in which case they are kept as they are. It reports
 // whether the result is incomplete: a set write failed, or rows were kept.
-func writeRegional(reg *registry.Registry, existing []registry.RegionalDomain, desired map[string]registry.RegionalDomain, unread map[string]bool) (incomplete bool) {
+//
+// With noRemoval (AliasReport.StartupNoRemoval) it adds and updates only: a
+// claim no longer desired keeps its rows as they are, and a desired set is
+// written with any existing key it lacks kept beside it, each time leaving
+// the pass incomplete for the next ordinary pass to settle. This holds for
+// both passes that set the flag, the startup pass and a scoped pass's alias
+// run, because the flag's reason is the same for every table: removal is
+// safe only on a pass that read every claim, and neither can vouch for
+// that. A regional claim missing from the listing or pending, on a pass
+// that also failed elsewhere, would otherwise lose its binding here while
+// the box's last HA ingress projection still names it.
+func writeRegional(reg *registry.Registry, existing []registry.RegionalDomain, desired map[string]registry.RegionalDomain, unread map[string]bool, noRemoval bool) (incomplete bool) {
 	claimOf := func(key string) string { return strings.TrimPrefix(key, "*.") }
 	have := map[string][]registry.RegionalDomain{}
 	for _, d := range existing {
@@ -950,6 +966,16 @@ func writeRegional(reg *registry.Registry, existing []registry.RegionalDomain, d
 			incomplete = true // kept as they are: the claim was not read
 			continue
 		}
+		if noRemoval {
+			if !desiredHere {
+				incomplete = true // left for the next ordinary pass
+				continue
+			}
+			if kept := keptRegionalRows(have[c], rows); len(kept) > 0 {
+				rows = append(slices.Clip(rows), kept...)
+				incomplete = true // its dropped keys are left for the next ordinary pass
+			}
+		}
 		if regionalSetEqual(have[c], rows) {
 			continue // already the rows we want: no write
 		}
@@ -960,6 +986,18 @@ func writeRegional(reg *registry.Registry, existing []registry.RegionalDomain, d
 		}
 	}
 	return incomplete
+}
+
+// keptRegionalRows is the rows of have whose key want lacks: what a
+// no-removal pass keeps beside a claim's desired set.
+func keptRegionalRows(have, want []registry.RegionalDomain) []registry.RegionalDomain {
+	var kept []registry.RegionalDomain
+	for _, h := range have {
+		if !slices.ContainsFunc(want, func(w registry.RegionalDomain) bool { return w.Host == h.Host }) {
+			kept = append(kept, h)
+		}
+	}
+	return kept
 }
 
 // regionalSetEqual reports whether two sets of one claim's rows hold the

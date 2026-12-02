@@ -1577,58 +1577,7 @@ func aliasPassReporting(ctx context.Context, store release.Store, reg *registry.
 // it sets domains.AliasReport.StartupNoRemoval, so a pass that could not read
 // every claim under the startup deadline never removes a row.
 func aliasPassReportingComplete(ctx context.Context, store release.Store, reg *registry.Registry, cache *domains.ClaimCache, auth *assetAuthority, region string, startup bool) (bool, error) {
-	for !aliasPassMu.TryLock() {
-		select {
-		case <-ctx.Done():
-			return false, ctx.Err()
-		case <-time.After(10 * time.Millisecond):
-		}
-	}
-	defer aliasPassMu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	start := auth.passBegin()
-	defer auth.passEnd()
-	// A door box (#966) does not fold: the door refuses a list of the
-	// platform-root status/boxes/ (other tenants' snapshots), and a fleet
-	// box publishes no edges file. The route set stays unknown, so the pass
-	// reports incomplete exactly as the refused list did (ruling 966-b),
-	// without the request or its log line.
-	var deploymentRoutes map[string]bool
-	routesWhole := false
-	if doorFleet(os.Getenv) == "" {
-		deploymentRoutes, routesWhole = edgesfile.DeploymentRoutesComplete(ctx, store, time.Now())
-	}
-	rep := domains.AliasReport{DeploymentRoutesPartial: deploymentRoutes != nil && !routesWhole, Region: region, StartupNoRemoval: startup}
-	// The apps domain as domainsTickConfig reads it: account subdomains
-	// (spec §4.4) derive <prefix>.<name>.<apps> from it, and none without it.
-	rep.AppsDomain = strings.TrimSpace(os.Getenv("PLATFORM_APPS_DOMAIN"))
-	if routes := boxHAIngress.routes.Load(); routes != nil {
-		rep.HAIngressRoutes = *routes
-	}
-	// The edge's fleet-arm refusal (fleet public routes §4.4): a Wildcard
-	// claim on a primary the edge refuses derives no wildcard parent. When
-	// the fleets table cannot be read the pass does not run (incomplete),
-	// so no row is written or retired on a guess.
-	refused, err := fleetRefusedFor(reg, os.Getenv)
-	if err != nil {
-		auth.aliasPass(start, rep)
-		boxHAIngress.publishRegional(nil, false)
-		boxHAIngress.publishAliases(nil, false)
-		return false, fmt.Errorf("alias pass: %w", err)
-	}
-	rep.FleetRefused = refused
-	err = domains.ReconcileAliasesReport(ctx, store, reg, time.Now, deploymentRoutes, cache, &rep)
-	if ctx.Err() != nil {
-		err = errors.Join(err, ctx.Err())
-		rep.Complete = false
-	}
-	auth.aliasPass(start, rep)
-	watchUnstamped(rep.Unstamped, err == nil && rep.Complete, time.Now())
-	boxHAIngress.publishRegional(rep.RegionalIngress, err == nil && rep.Complete)
-	boxHAIngress.publishAliases(rep.AliasIngress, err == nil && rep.Complete)
-	return rep.Complete && err == nil, err
+	return aliasPassWith(ctx, store, reg, cache, auth, region, aliasPassRules{noRemoval: startup})
 }
 
 // statusSocketProbe is the kernel-table probe the status loop hands
