@@ -1403,6 +1403,10 @@ func CapabilityRoute(rt registry.Route) bool {
 	return Adoptable(rt) && rt.Backing == registry.BackingUnit
 }
 
+// RouteChannel is the channel a route follows, as the adopt pass reads it:
+// its own, else stable. The status report names it per route (#1634).
+func RouteChannel(rt registry.Route) string { return routeChannel(rt) }
+
 // routeChannel is the channel a route follows; "" means stable.
 func routeChannel(rt registry.Route) string {
 	if rt.Channel == "" {

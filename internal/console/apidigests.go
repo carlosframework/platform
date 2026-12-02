@@ -245,6 +245,9 @@ func (s *Server) handleAPISystemPointerDigests(w http.ResponseWriter, r *http.Re
 	// Accounts are walked digestWalkers at a time, each into its own slot,
 	// so the report keeps the sequential walk's order under the deadline
 	// (Fable R3 P2-1).
+	// The box reports are folded once, and only if some account lists an
+	// app with no row (#1634).
+	facts := sync.OnceValue(func() func(acct, app string) appFacts { return s.remoteFactsFold(ctx) })
 	walks := make([]digestAccountWalk, len(sqids))
 	sem := make(chan struct{}, digestWalkers)
 	var wg sync.WaitGroup
@@ -252,17 +255,18 @@ func (s *Server) handleAPISystemPointerDigests(w http.ResponseWriter, r *http.Re
 		sem <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-sem }()
-			walks[i] = s.walkDigestAccount(ctx, sqid, !known[sqid])
+			walks[i] = s.walkDigestAccount(ctx, sqid, !known[sqid], facts)
 		})
 	}
 	wg.Wait()
-	acctRows, chRows, repRows := []digestAcctRow{}, []digestChRow{}, []digestRepRow{}
+	acctRows, chRows, repRows, noAppRows := []digestAcctRow{}, []digestChRow{}, []digestRepRow{}, []digestNoAppRow{}
 	for _, wk := range walks {
 		acctRows = append(acctRows, wk.row)
 		chRows = append(chRows, wk.channels...)
 		repRows = append(repRows, wk.repairs...)
+		noAppRows = append(noAppRows, wk.noApp...)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"accounts": acctRows, "channels": chRows, "repairs": repRows})
+	writeJSON(w, http.StatusOK, map[string]any{"accounts": acctRows, "channels": chRows, "repairs": repRows, "no_app": noAppRows})
 }
 
 // digestWalkers is how many accounts the pointer digests report walks at once.
@@ -327,12 +331,51 @@ type digestAccountWalk struct {
 	row      digestAcctRow
 	channels []digestChRow
 	repairs  []digestRepRow
+	noApp    []digestNoAppRow
+}
+
+// digestNoAppRow is what the box reports say about one app the console has
+// no row for and the repair listing names (#1634): read-only evidence for
+// the operator, never a verdict. Boxes is how many reports were read and
+// Complete whether all were; Running is each report naming a route of the
+// app; Silent each report that cannot say which apps its box runs. A box
+// that stopped reporting counts by its last report until the status
+// listing drops it a day later; At says how old each report is.
+type digestNoAppRow struct {
+	Account  string            `json:"account"`
+	App      string            `json:"app"`
+	Complete bool              `json:"complete"`
+	Boxes    int               `json:"boxes"`
+	Running  []digestBoxReport `json:"running,omitempty"`
+	Silent   []digestBoxReport `json:"silent,omitempty"`
+}
+
+// digestBoxReport is one box's report in a digestNoAppRow.
+type digestBoxReport struct {
+	Box     string `json:"box"`
+	Channel string `json:"channel,omitempty"`
+	At      string `json:"at"`
+}
+
+// digestNoAppEvidence is digestNoAppRow for acct/app from the box reports
+// (one fold per request of the pages' cached read: this is a report, not a
+// decision).
+func digestNoAppEvidence(facts func(acct, app string) appFacts, acct, app string) digestNoAppRow {
+	r := facts(acct, app).running()
+	row := digestNoAppRow{Account: acct, App: app, Complete: r.complete, Boxes: r.boxes}
+	for _, br := range r.running {
+		row.Running = append(row.Running, digestBoxReport{Box: br.box, Channel: br.rc.Channel, At: br.at.UTC().Format(time.RFC3339)})
+	}
+	for _, b := range r.silent {
+		row.Silent = append(row.Silent, digestBoxReport{Box: b.box, At: b.at.UTC().Format(time.RFC3339)})
+	}
+	return row
 }
 
 // walkDigestAccount reads one account's marker and every app's channels
 // for handleAPISystemPointerDigests. A read that fails is the row's error,
 // never a shorter listing.
-func (s *Server) walkDigestAccount(ctx context.Context, sqid string, bucketOnly bool) digestAccountWalk {
+func (s *Server) walkDigestAccount(ctx context.Context, sqid string, bucketOnly bool, facts func() func(acct, app string) appFacts) digestAccountWalk {
 	wk := digestAccountWalk{row: digestAcctRow{Account: sqid, BucketOnly: bucketOnly}}
 	row := &wk.row
 	m, err := release.ReadDigestMarker(ctx, s.cfg.Releases, s.cfg.ReleasePub, sqid)
@@ -351,6 +394,7 @@ func (s *Server) walkDigestAccount(ctx context.Context, sqid string, bucketOnly 
 	noApp := s.digestNoApp(ctx, sqid, bucketOnly)
 	for _, app := range apps {
 		orphan := noApp(app)
+		listed := len(wk.repairs)
 		states, _, err := release.DigestReport(ctx, s.cfg.Releases, s.cfg.ReleasePub, sqid, app)
 		if err != nil {
 			row.Error = err.Error()
@@ -381,6 +425,10 @@ func (s *Server) walkDigestAccount(ctx context.Context, sqid string, bucketOnly 
 		recs, err := release.RecordReport(ctx, s.cfg.Releases, s.cfg.ReleasePub, sqid, app)
 		if err != nil {
 			row.Error = err.Error()
+			// The heads already listed keep their evidence line.
+			if orphan && len(wk.repairs) > listed {
+				wk.noApp = append(wk.noApp, digestNoAppEvidence(facts(), sqid, app))
+			}
 			break
 		}
 		for _, rec := range recs {
@@ -389,6 +437,9 @@ func (s *Server) walkDigestAccount(ctx context.Context, sqid string, bucketOnly 
 			}
 			wk.repairs = append(wk.repairs, digestRepRow{Account: sqid, App: app, Version: rec.Version, Record: true, Error: rec.Err,
 				Unread: rec.Unread, NoBuild: rec.NoBuild, Grant: rec.Grant, GrantMintedAt: grantMinted(rec.Grant, rec.GrantMintedAt), NoApp: orphan})
+		}
+		if orphan && len(wk.repairs) > listed {
+			wk.noApp = append(wk.noApp, digestNoAppEvidence(facts(), sqid, app))
 		}
 	}
 	return wk

@@ -27,8 +27,10 @@ import (
 // joins reports for a remote host itself fails here.
 func TestRemoteFactsOneAccessor(t *testing.T) {
 	allowed := map[string]map[string]bool{
-		"foldFleetReports": {"remoteFacts": true},
-		"pageBoxReports":   {"remoteFacts": true, "handleApp": true},
+		// remoteFactsFold is remoteFacts for many apps from one fold, for
+		// the pointer digests report's no-app evidence (#1634).
+		"foldFleetReports": {"remoteFacts": true, "remoteFactsFold": true},
+		"pageBoxReports":   {"remoteFacts": true, "handleApp": true, "remoteFactsFold": true},
 		"byHost":           {"foldFleetReports": true, "host": true, "seen": true, "unrecorded": true},
 	}
 	files, err := filepath.Glob("*.go")

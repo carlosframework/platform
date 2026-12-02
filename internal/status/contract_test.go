@@ -83,7 +83,7 @@ var allowedBoxKeys = map[string][]string{
 	"routes":      {"static", "resident", "hibernating", "awake", "asleep"},
 	"replication": {"healthy", "lag_seconds"},
 	// capabilities names supported protocols only, in the bucket-private metrics.
-	"metrics":                {"capabilities", "mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel", "route_versions", "upstreams", "layout", "config_refusals", "config_refusals_total", "release_refusals", "proof_waits", "config_guard", "build_states", "build_states_err", "update_settings", "updates", "egress", "size_committed_mib", "offline_move", "demo_disk"},
+	"metrics":                {"capabilities", "mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel", "route_versions", "upstreams", "layout", "config_refusals", "config_refusals_total", "release_refusals", "proof_waits", "config_guard", "build_states", "build_states_err", "update_settings", "updates", "egress", "size_committed_mib", "offline_move", "demo_disk", "route_channels", "route_channels_reported"},
 	"metrics.route_versions": {wildcardAnyKey},
 	"metrics.upstreams":      {wildcardAnyKey},
 	"metrics.upstreams.*[]":  {"addr", "up", "since", "fails", "last_error"},
@@ -97,6 +97,10 @@ var allowedBoxKeys = map[string][]string{
 	// release_refusals (D1) names the host and build the box rolled back, in
 	// the private block only, pinned to the field level for the same reason.
 	"metrics.release_refusals[]": {"host", "version", "reason", "refused_at", "kind", "recovery_error"},
+	// route_channels (#1634) names each route's account, app and channel,
+	// once each and with no host, in the private block only, pinned to the
+	// field level.
+	"metrics.route_channels[]": {"account", "app", "channel"},
 	// proof_waits (D3) names the host and build the box is holding for a dev
 	// proof, in the private block only, pinned to the field level too.
 	"metrics.proof_waits[]": {"host", "version", "sha256", "prover", "reason", "since"},

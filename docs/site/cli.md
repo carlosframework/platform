@@ -1040,6 +1040,13 @@ the bucket and never added, or was left behind when a deletion did not
 finish) ends with “(no app on this console)”. The console’s own commands
 cannot reach such an app.
 
+Below the list, box reports are listed for each such app: which boxes
+last reported running it, the channel each reported, and the age of each
+report. Boxes running a CARLOS version too old to identify their apps are
+listed separately. Reports are snapshots written every few minutes. This is
+evidence of what the boxes reported, not proof that nothing runs the app
+now. Nothing deletes channels for these apps yet.
+
 ### carlos pipeline
 
 Shows an app's release channels and the rules for moving a version through

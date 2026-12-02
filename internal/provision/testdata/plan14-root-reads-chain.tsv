@@ -332,3 +332,4 @@ plan14-root-reads-recordview-walk-strays.tsv	594b9e8f940d929bc1d03df932952bde791
 plan14-root-reads-config-new-first-1653.tsv	af91f62a3bddb72188801f27302643b160b6a6fbdf312315490407fad1f901ac
 plan14-root-reads-alias-with-mint-1653.tsv	ce9536904e10de3f5e5c582061f130f870515ae0999de2946658ea49e4a17bf8
 plan14-root-reads-private-store-scan-1653.tsv	ce9536904e10de3f5e5c582061f130f870515ae0999de2946658ea49e4a17bf8
+plan14-root-reads-canary-retire-orphan-1634.tsv	83cd5238dcd073e8fc89934a72f9c60b96081f15054f32a168f6cd594c88f49c

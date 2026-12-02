@@ -2,11 +2,13 @@ package status_test
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -383,6 +385,67 @@ func TestCollectBoxCarriesRouteVersions(t *testing.T) {
 	}
 	if strings.Contains(string(fj), "h.test") {
 		t.Errorf("fleet.json leaked a route_versions hostname: %s", fj)
+	}
+}
+
+// TestCollectBoxCarriesRouteChannels (#1634): every non-platform route with
+// an app is listed by account, app and channel, once each (two routes of
+// shop on canary/rc are one entry), managed or not: a
+// named-unit route and a unit-backed one count as much as an activator
+// route, since root's adopt pass follows their channels too. A legacy row
+// with no account reads as the ops account, an empty channel as stable, as
+// the adopt pass reads them. A platform alias is a second name, not a
+// route, and the field stays private like route_versions.
+func TestCollectBoxCarriesRouteChannels(t *testing.T) {
+	routes := []registry.Route{
+		{Host: "a.shop.example.com", Kind: "instance", Status: "ready", Account: "bab", App: "shop", Channel: "canary/rc"},
+		{Host: "unit.shop.example.com", Kind: "instance", Status: "ready", Account: "bab", App: "shop", Channel: "canary/old", Unit: "shop-worker"},
+		{Host: "backed.example.com", Kind: "instance", Status: "ready", Account: "bab", App: "old", Backing: registry.BackingUnit},
+		{Host: "legacy.example.com", Kind: "instance", Status: "ready", App: "legacy", Channel: "beta"},
+		{Host: "b.shop.example.com", Kind: "instance", Status: "ready", Account: "bab", App: "shop", Channel: "canary/rc"},
+		{Host: "alias.example.com", Kind: "instance", Status: "ready", Account: "bab", App: "alias", Channel: "canary/rc", Platform: true},
+		{Host: "noapp.example.com", Kind: "static", Status: "ready"},
+	}
+	b := status.CollectBox(routes, status.Probes{MachineID: "m"}, time.Now())
+	if b.Metrics == nil || !b.Metrics.RouteChannelsReported {
+		t.Fatalf("metrics = %+v, want route channels reported", b.Metrics)
+	}
+	want := []status.RouteChannel{
+		{Account: release.OpsAccount, App: "legacy", Channel: "beta"},
+		{Account: "bab", App: "old", Channel: "stable"},
+		{Account: "bab", App: "shop", Channel: "canary/old"},
+		{Account: "bab", App: "shop", Channel: "canary/rc"},
+	}
+	slices.SortFunc(want, func(a, b status.RouteChannel) int {
+		return cmp.Or(cmp.Compare(a.Account, b.Account), cmp.Compare(a.App, b.App), cmp.Compare(a.Channel, b.Channel))
+	})
+	if fmt.Sprint(b.Metrics.RouteChannels) != fmt.Sprint(want) {
+		t.Fatalf("route_channels = %v, want %v", b.Metrics.RouteChannels, want)
+	}
+
+	s := teststore(t)
+	ctx := context.Background()
+	f, err := status.BuildFleet(ctx, s, routes, time.Now(), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fj, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(fj), "shop") || strings.Contains(string(fj), "canary/") {
+		t.Errorf("fleet.json leaked a route channel: %s", fj)
+	}
+}
+
+// A box with routes but none with an app still says it reports channels
+// whenever its Metrics block attaches, so "no entries" reads as "no
+// routes", never as an older binary.
+func TestCollectBoxRouteChannelsReportedWithNoAppRoutes(t *testing.T) {
+	routes := []registry.Route{{Host: "h.test", Kind: "instance", Status: "ready", Version: "v1"}}
+	b := status.CollectBox(routes, status.Probes{MachineID: "m"}, time.Now())
+	if b.Metrics == nil || !b.Metrics.RouteChannelsReported || len(b.Metrics.RouteChannels) != 0 {
+		t.Fatalf("metrics = %+v, want reported with no entries", b.Metrics)
 	}
 }
 

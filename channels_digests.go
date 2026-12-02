@@ -104,6 +104,90 @@ type apiPointerDigests struct {
 	// Repairs is nil when the console predates the listing, never empty
 	// for that reason: an empty list is a clean answer.
 	Repairs *[]apiDigestRepair `json:"repairs"`
+	// NoApp is, per app the repair listing marks "no app on this console",
+	// what the box reports say about it (#1634). Absent from an older
+	// console and from the direct-store report.
+	NoApp []apiNoAppEvidence `json:"no_app"`
+}
+
+// apiNoAppEvidence is one app's box-report evidence: how many reports were
+// read and whether all were, the reports naming a route of the app, and
+// the reports that cannot say which apps their box runs.
+type apiNoAppEvidence struct {
+	Account  string           `json:"account"`
+	App      string           `json:"app"`
+	Complete bool             `json:"complete"`
+	Boxes    int              `json:"boxes"`
+	Running  []apiBoxReported `json:"running"`
+	Silent   []apiBoxReported `json:"silent"`
+}
+
+type apiBoxReported struct {
+	Box     string `json:"box"`
+	Channel string `json:"channel"`
+	At      string `json:"at"`
+}
+
+// The no-app evidence lines (#1634), reviewed by Luna under delegation
+// (2026-12-02).
+const (
+	textNoAppHeader     = "Apps with no entry on this console, based on the boxes' last reports:"
+	textNoAppNone       = "  %s/%s: no box reports running it (%d box reports read)"
+	textNoAppRunning    = "  %s/%s: box %s last reported it running on %s (report %s old)"
+	textNoAppSilent     = "  %s/%s: box %s's report cannot say which apps it runs (report %s old)"
+	textNoAppNoReports  = "  %s/%s: there are no box reports to read"
+	textNoAppIncomplete = "  %s/%s: not every box report could be read"
+	textNoAppSnapshot   = "Box reports are snapshots, written every few minutes; a box with no report for a day is no longer listed."
+)
+
+// printNoAppEvidence prints what the box reports say about each app the
+// repair listing marks "no app on this console" (#1634): which boxes last
+// reported running it, on which channel, and how old each report is. It is
+// evidence for the operator, never a verdict, and nothing acts on it.
+func printNoAppEvidence(rep apiPointerDigests, now time.Time) {
+	if len(rep.NoApp) == 0 {
+		return
+	}
+	fmt.Fprintln(stdout, textNoAppHeader)
+	for _, e := range rep.NoApp {
+		if !e.Complete {
+			fmt.Fprintf(stdout, textNoAppIncomplete+"\n", e.Account, e.App)
+		}
+		for _, r := range e.Running {
+			fmt.Fprintf(stdout, textNoAppRunning+"\n", e.Account, e.App, r.Box, r.Channel, reportAge(r.At, now))
+		}
+		for _, r := range e.Silent {
+			fmt.Fprintf(stdout, textNoAppSilent+"\n", e.Account, e.App, r.Box, reportAge(r.At, now))
+		}
+		switch {
+		case !e.Complete || len(e.Running) > 0 || len(e.Silent) > 0:
+		case e.Boxes == 0:
+			fmt.Fprintf(stdout, textNoAppNoReports+"\n", e.Account, e.App)
+		default:
+			fmt.Fprintf(stdout, textNoAppNone+"\n", e.Account, e.App, e.Boxes)
+		}
+	}
+	mutedf(stdout, textNoAppSnapshot)
+}
+
+// reportAge is how long ago a report's RFC 3339 time was, coarsely: <1m,
+// minutes, hours under two days, then days. A time that does not parse is
+// printed as sent.
+func reportAge(at string, now time.Time) string {
+	t, err := time.Parse(time.RFC3339, at)
+	if err != nil {
+		return at
+	}
+	d := now.Sub(t)
+	switch {
+	case d < time.Minute:
+		return "<1m"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	}
+	return fmt.Sprintf("%dd", int(d.Hours())/24)
 }
 
 // repairCell is the repair a line needs. A head can need both: the
@@ -428,6 +512,7 @@ func runChannelsDigests(args []string) error {
 		}
 	}
 	printRepairs(rep, failed, scope)
+	printNoAppEvidence(rep, time.Now())
 	switch {
 	case len(rep.Channels) > 0:
 		w := newTable(stdout)

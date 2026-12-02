@@ -24,12 +24,14 @@
 package status
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/carlosframework/platform/internal/consolefleet"
@@ -692,6 +694,31 @@ type SystemState struct {
 	At         time.Time `json:"at"`
 }
 
+// sortedRouteChannels is the set as BoxMetrics carries it: once each, by
+// account, app, channel; nil for an empty set.
+func sortedRouteChannels(set map[RouteChannel]bool) []RouteChannel {
+	if len(set) == 0 {
+		return nil
+	}
+	out := make([]RouteChannel, 0, len(set))
+	for rc := range set {
+		out = append(out, rc)
+	}
+	slices.SortFunc(out, func(a, b RouteChannel) int {
+		return cmp.Or(cmp.Compare(a.Account, b.Account), cmp.Compare(a.App, b.App), cmp.Compare(a.Channel, b.Channel))
+	})
+	return out
+}
+
+// RouteChannel is one entry of BoxMetrics.RouteChannels: the
+// account its app's bucket keys live under (release.RouteAccount), the app,
+// and the channel the adopt pass follows for it (release.RouteChannel).
+type RouteChannel struct {
+	Account string `json:"account"`
+	App     string `json:"app"`
+	Channel string `json:"channel"`
+}
+
 // BoxMetrics is the raw, PRIVATE block: real numbers, never banded. It lives
 // in status/boxes/<label>.json — which only fleet-status machinery and
 // operators read — and is deliberately NOT copied into FleetBox, so the
@@ -792,6 +819,20 @@ type BoxMetrics struct {
 	// has seen the key, so it is the proxy. Absent (false) on every box
 	// with no key, and on every box from before the field.
 	MailerArmed bool `json:"mailer_armed,omitempty"`
+	// RouteChannels is the account, app and channel of every non-platform
+	// route this box carries, managed or not, once each and sorted (#1634):
+	// a named-unit or unit-backed route has no rollout entry, yet root's
+	// adopt pass follows its channel all the same. Built from the routes
+	// this report already lists. It names no host: the console asks only
+	// whether any route of an app is still here, and on which channel.
+	// Omitted when the box has no such route.
+	RouteChannels []RouteChannel `json:"route_channels,omitempty"`
+	// RouteChannelsReported is true from the first binary that builds
+	// RouteChannels, so an absent map on a box that says so means "no
+	// routes", and on one that does not means "this binary cannot say". The
+	// console's pointer digests report lists a box that cannot say as such,
+	// never as one running nothing.
+	RouteChannelsReported bool `json:"route_channels_reported,omitempty"`
 	// RouteVersions is host -> registry.Route.Version for every non-platform
 	// route this box carries with a Version the adopt pass has stamped
 	// (issue #78's staged_version chip) — a hostname-keyed map, which is
@@ -1220,6 +1261,10 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 	// routeDBBytes is Metrics.RouteDBBytes, built in the same loop and nil
 	// until the first entry, like routeVersions.
 	var routeDBBytes map[string]int64
+	// routeChannels is Metrics.RouteChannels (#1634): every non-platform
+	// route's account, app and channel, from the same routes, as a set.
+	// Nil until the first entry, like routeVersions.
+	var routeChannels map[RouteChannel]bool
 
 	for _, r := range routes {
 		// Platform-minted routes (internal/domains) are additional NAMES for
@@ -1232,6 +1277,12 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		// the same route's, under a second name, not a second instance's.
 		if r.Platform {
 			continue
+		}
+		if r.App != "" {
+			if routeChannels == nil {
+				routeChannels = map[RouteChannel]bool{}
+			}
+			routeChannels[RouteChannel{Account: release.RouteAccount(r), App: r.App, Channel: release.RouteChannel(r)}] = true
 		}
 		if r.Version != "" {
 			if routeVersions == nil {
@@ -1370,7 +1421,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 	if p.MemTotalBytes != nil || p.MemAvailBytes != nil || p.Load1 != nil ||
 		p.DiskFreeBytes != nil || p.DiskFullETAHours != nil || p.Release != "" || p.PrevRelease != "" || p.ApplyFinished || p.Tunnel != "" ||
 		p.InstanceID != "" || p.Platform != "" || p.SystemChannel != "" || p.System != nil ||
-		len(routeVersions) > 0 || len(routeServing) > 0 || len(aliasReadings) > 0 || p.AliasesRead || len(p.Upstreams) > 0 || len(p.ReplicaCopies) > 0 ||
+		len(routeVersions) > 0 || len(routeServing) > 0 || len(routeChannels) > 0 || len(aliasReadings) > 0 || p.AliasesRead || len(p.Upstreams) > 0 || len(p.ReplicaCopies) > 0 ||
 		len(routeDBBytes) > 0 || p.Layout != nil || len(p.ConfigRefusals) > 0 || len(p.ReleaseRefusals) > 0 || len(p.ProofWaits) > 0 || p.Rollout != nil || p.ConfigGuard != "" ||
 		p.Alerts != nil || p.GeoIP != nil || p.HeldStreams != nil || len(p.BuildStates) > 0 || p.BuildStatesErr != "" ||
 		p.DemoClaimSeedReady || p.DemoMovedReady || p.UpdateSettings != 0 || len(p.Updates) > 0 || len(p.Egress) > 0 || p.SizeCommittedMiB != nil ||
@@ -1406,8 +1457,12 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 			Alerts:        p.Alerts,
 			RouteVersions: routeVersions,
 			RouteServing:  routeServing,
-			Aliases:       aliasReadings,
-			AliasesRead:   p.AliasesRead,
+			// Every box that attaches Metrics says whether it reports route
+			// channels: this binary always does (#1634).
+			RouteChannels:         sortedRouteChannels(routeChannels),
+			RouteChannelsReported: true,
+			Aliases:               aliasReadings,
+			AliasesRead:           p.AliasesRead,
 			// Carried through as the prober handed it over: proberSet.State
 			// already returns a fresh copy per call, so there is nothing here
 			// for a later probe tick to mutate under the marshaller. An empty

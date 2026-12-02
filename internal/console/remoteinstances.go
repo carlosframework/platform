@@ -25,6 +25,7 @@ package console
 // is not joined at all (the R18 rule boxJoin.rollout applies).
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -255,16 +256,51 @@ type fleetReports struct {
 	// complete is whether every box's report was read. Only a complete read
 	// can say "no box serves this host".
 	complete bool
+	// boxes counts the reports read. routes is every listed box's word,
+	// from its last report, about which apps it runs routes of, managed or
+	// not (status BoxMetrics.RouteChannels, #1634); silent is each listed
+	// box whose last report cannot say (no Metrics, or a binary from before
+	// RouteChannelsReported). A stale box counts by its last report too: it
+	// may come back still running what it ran. Only running reads them.
+	boxes  int
+	routes []boxRoute
+	silent []boxSeen
+}
+
+// boxSeen is one box's report: its label, when it was written, and
+// whether the box has stopped reporting (status.BoxStale).
+type boxSeen struct {
+	box   string
+	at    time.Time
+	stale bool
+}
+
+// boxRoute is one box's report of one account/app/channel it runs a route
+// of.
+type boxRoute struct {
+	boxSeen
+	rc status.RouteChannel
 }
 
 // foldFleetReports folds box reports into per-host reports. Stale boxes are
-// left out under the fleet's one staleness rule (status.BoxStale), as every
-// other box join does. Only remoteFacts calls it.
+// left out of the per-host reports under the fleet's one staleness rule
+// (status.BoxStale), as every other box join does; the route-channel
+// evidence (#1634) keeps every listed box's last report, stale or not.
+// Only remoteFacts and remoteFactsFold call it.
 func foldFleetReports(boxes []status.Box, complete bool, now time.Time) fleetReports {
-	f := fleetReports{byHost: map[string][]hostReport{}, complete: complete}
+	f := fleetReports{byHost: map[string][]hostReport{}, complete: complete, boxes: len(boxes)}
 	for _, b := range boxes {
 		m := b.Metrics
-		if m == nil || status.BoxStale(b, now, status.SnapshotPeriod) {
+		stale := status.BoxStale(b, now, status.SnapshotPeriod)
+		seen := boxSeen{box: b.Label, at: b.GeneratedAt, stale: stale}
+		if m == nil || !m.RouteChannelsReported {
+			f.silent = append(f.silent, seen)
+		} else {
+			for _, rc := range m.RouteChannels {
+				f.routes = append(f.routes, boxRoute{boxSeen: seen, rc: rc})
+			}
+		}
+		if m == nil || stale {
 			continue
 		}
 		reps := map[string]*hostReport{}
@@ -330,6 +366,16 @@ func (s *Server) remoteFacts(ctx context.Context, acct, app string) appFacts {
 	return appFacts{acct: acct, app: app, reports: foldFleetReports(boxes, complete, time.Now())}
 }
 
+// remoteFactsFold is remoteFacts for many apps from one read and one fold:
+// the pointer digests report asks it for every app it lists "no app on
+// this console" (#1634), so the fleet is folded once per request, not once
+// per app.
+func (s *Server) remoteFactsFold(ctx context.Context) func(acct, app string) appFacts {
+	boxes, complete := s.pageBoxReports(ctx)
+	reports := foldFleetReports(boxes, complete, time.Now())
+	return func(acct, app string) appFacts { return appFacts{acct: acct, app: app, reports: reports} }
+}
+
 // host is the one box report about rec's host that may be joined to it, or
 // nil. Identity is the record plus a report entry naming the same account
 // and app, generated after the record was created: a report naming another
@@ -358,6 +404,36 @@ func (f appFacts) host(rec provision.Record) *hostReport {
 
 // complete is whether every box's report was read.
 func (f appFacts) complete() bool { return f.reports.complete }
+
+// appRunning is what the box reports say about acct/app's routes (#1634):
+// how many reports were read and whether all were, each report naming a
+// route of the app, and each report that cannot say which apps its box
+// runs. A box that has stopped reporting counts by its last report, until
+// the status listing drops it a day after (status.LoadBoxesComplete).
+// Read-only evidence: it shows what the boxes said, never that nothing
+// runs the app now, since a report is a snapshot.
+type appRunning struct {
+	complete bool
+	boxes    int
+	running  []boxRoute
+	silent   []boxSeen
+}
+
+// running is appRunning for f's app, boxes in label order.
+func (f appFacts) running() appRunning {
+	r := f.reports
+	out := appRunning{complete: r.complete, boxes: r.boxes}
+	for _, br := range r.routes {
+		if br.rc.Account == f.acct && br.rc.App == f.app {
+			out.running = append(out.running, br)
+		}
+	}
+	slices.SortFunc(out.running, func(a, b boxRoute) int {
+		return cmp.Or(cmp.Compare(a.box, b.box), cmp.Compare(a.rc.Channel, b.rc.Channel))
+	})
+	out.silent = slices.SortedFunc(slices.Values(r.silent), func(a, b boxSeen) int { return cmp.Compare(a.box, b.box) })
+	return out
+}
 
 // seen reports whether any fresh box report names host at all, whoever it
 // says the host belongs to: a host some box serves is not "not minted
