@@ -564,3 +564,20 @@ func TestPolicyETagsThroughTheDoor(t *testing.T) {
 		}
 	}
 }
+
+// The door's ListDirs("apps/") is the box's own account's app directories
+// (storedoor.go, aclListScope), and the client says so, so record readers
+// walk the account per app instead of listing its logs (#1682). It is not
+// the bucket's shape, and must never claim it.
+func TestStoreDeclaresTheDoorsListDirsShape(t *testing.T) {
+	s, err := fleetapi.New("https://tunnel.example.com", "pi/box-a", "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !release.HasAccountListDirs(s) {
+		t.Error("the door client does not declare the account-scoped ListDirs shape")
+	}
+	if release.HasBucketListDirs(s) {
+		t.Error("the door client claims the bucket's ListDirs shape")
+	}
+}

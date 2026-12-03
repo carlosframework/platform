@@ -109,6 +109,29 @@ func HasBucketListDirs(s Store) bool {
 	return ok && b.BucketShapedListDirs()
 }
 
+// AccountListDirs is the optional half of Store that says ListDirs answers in
+// the fleet door's shape (internal/edge storedoor.go, aclListScope): the
+// store is scoped to one account, ListDirs("apps/") is that account's APP
+// directories (apps/<acct>/<app>/), and List and ListDirs under
+// apps/<acct>/<app>/ answer as the bucket would. A record reader may then
+// walk the account per app instead of listing every key under it, logs
+// included (#1682).
+//
+// Separate from BucketListDirs, never implied by it: the two shapes answer
+// ListDirs("apps/") with different things, and walking one as the other
+// finds no records at all. prefixStore does not forward it: rebasing the
+// door would change what "apps/" names.
+type AccountListDirs interface {
+	AccountScopedListDirs() bool
+}
+
+// HasAccountListDirs reports whether s promises the door's account-scoped
+// ListDirs (AccountListDirs).
+func HasAccountListDirs(s Store) bool {
+	a, ok := s.(AccountListDirs)
+	return ok && a.AccountScopedListDirs()
+}
+
 // BucketShapedListDirs: rebasing keeps the shape of the store underneath.
 func (p prefixStore) BucketShapedListDirs() bool { return HasBucketListDirs(p.Store) }
 

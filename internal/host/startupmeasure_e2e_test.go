@@ -97,6 +97,7 @@ func TestStartupMeasure(t *testing.T) {
 // how many ops were in flight when it began.
 type slowDoor struct {
 	inner    release.Store // a DirStore: Opener and ETagLister both
+	acct     string        // the box's account: apps/ is scoped to it, as the door scopes it
 	lat      time.Duration
 	inflight atomic.Int32
 
@@ -143,13 +144,25 @@ func (d *slowDoor) Put(ctx context.Context, key string, body []byte, ifMatch str
 
 func (d *slowDoor) List(ctx context.Context, prefix string) ([]string, error) {
 	defer d.begin(opList, prefix)()
-	return d.inner.List(ctx, prefix)
+	return d.inner.List(ctx, d.scoped(prefix))
 }
 
 func (d *slowDoor) ListDirs(ctx context.Context, prefix string) ([]string, error) {
 	defer d.begin(opDirs, prefix)()
-	return d.inner.ListDirs(ctx, prefix)
+	return d.inner.ListDirs(ctx, d.scoped(prefix))
 }
+
+// scoped maps apps/ to the box's own account, as the door does
+// (storedoor.go, aclListScope).
+func (d *slowDoor) scoped(prefix string) string {
+	if prefix == "apps/" && d.acct != "" {
+		return "apps/" + d.acct + "/"
+	}
+	return prefix
+}
+
+// AccountScopedListDirs: the door's shape (#1682).
+func (d *slowDoor) AccountScopedListDirs() bool { return d.acct != "" }
 
 func (d *slowDoor) Delete(ctx context.Context, key string) error {
 	defer d.begin(opDelete, key)()
@@ -224,7 +237,7 @@ func measureStartup(t *testing.T, n int, lat time.Duration) string {
 	}
 	armMeasuredBox(t, b, getenv, judge)
 	ctx = provision.WithLifetimes(ctx, judge)
-	door := &slowDoor{inner: w.store, lat: lat}
+	door := &slowDoor{inner: w.store, acct: w.acct, lat: lat}
 	if storeExts(door) != doorShape {
 		t.Fatal("fixture: the fake door is not the fleet door's shape")
 	}

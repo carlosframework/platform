@@ -1,0 +1,7 @@
+# Census overlay 1682-fleet-door-walk, written by census-propose (#369). census-ruling-1682-fleet-door-walk, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-1682-fleet-door-walk.md.
+# 0 body, 0 sites, 5 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	internal/fleetapi	e9ba6216d4bd8b13aa89ea563df9153365016e1e2a47b3f0f8bf7d9089223f1f
+@coverage	internal/host	b7ccd4e9a679d321697b664b72afc26ddbe449583aebb7761ad9c370ecbf8f1a
+@coverage	internal/hostops	df19111eab0f9850262f62b8e4e06503d5482cabf7c8de045f1002d7a731b6a5
+@coverage	internal/provision	36321da7c9d18225a028de076970e3e9a7f90922b5324ac339f0ba35d334a547
+@coverage	internal/release	d09a6cd3dffdff5c21c888c4d8662742d6b0871a40d218cea9cafd138585ee06

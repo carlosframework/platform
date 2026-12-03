@@ -86,6 +86,7 @@ var (
 	_ release.PageLister         = ClaimMailStore{}
 	_ release.SizeLister         = ClaimMailStore{}
 	_ release.BucketListDirs     = ClaimMailStore{}
+	_ release.AccountListDirs    = ClaimMailStore{}
 )
 
 func NewClaimMailStore(data release.Store, gate ClaimMailGate, admitter ClaimMailAdmitter, owner ClaimMailOwner) (ClaimMailStore, error) {
@@ -104,7 +105,8 @@ func (s ClaimMailStore) List(ctx context.Context, prefix string) ([]string, erro
 func (s ClaimMailStore) ListDirs(ctx context.Context, prefix string) ([]string, error) {
 	return s.data.ListDirs(ctx, prefix)
 }
-func (s ClaimMailStore) BucketShapedListDirs() bool { return release.HasBucketListDirs(s.data) }
+func (s ClaimMailStore) BucketShapedListDirs() bool  { return release.HasBucketListDirs(s.data) }
+func (s ClaimMailStore) AccountScopedListDirs() bool { return release.HasAccountListDirs(s.data) }
 func (s ClaimMailStore) Open(ctx context.Context, key string) (io.ReadCloser, string, error) {
 	return release.OpenObject(ctx, s.data, key)
 }

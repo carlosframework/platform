@@ -99,15 +99,17 @@ func (w *WalkShare) accounts(ctx context.Context, s release.Store) (known, faile
 }
 
 // subtree is listAppSubtree through w. A store listed whole answers every
-// sub from one listing; a bucket-shaped one is listed per sub, and its
-// listing depends on the account set, so it is shared only under the
-// share's own account set.
+// sub from one listing; a bucket-shaped one, or the fleet door, is listed
+// per sub, and its listing depends on the account set, so it is shared only
+// under the share's own account set.
 func (w *WalkShare) subtree(ctx context.Context, s release.Store, known map[string]bool, sub string) (keys []string, partial bool, err error) {
 	if w == nil {
 		return listAppSubtree(ctx, s, known, sub)
 	}
 	id := wholeTree
-	if release.HasBucketListDirs(s) {
+	if release.HasBucketListDirs(s) || release.HasAccountListDirs(s) {
+		// Walked per sub (the fleet door's walk too, listDoorApps): one
+		// sub's listing never answers another's.
 		id = sub
 	}
 	w.mu.Lock()

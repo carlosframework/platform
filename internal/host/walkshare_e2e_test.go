@@ -83,7 +83,7 @@ func newWalkWorld(t *testing.T, n int) *walkWorld {
 		t.Fatal("fixture: no lifetime judge, as a claims-off fleet box has")
 	}
 	armMeasuredBox(t, b, getenv, judge)
-	door := &slowDoor{inner: w.store}
+	door := &slowDoor{inner: w.store, acct: w.acct}
 	if storeExts(door) != doorShape {
 		t.Fatal("fixture: the fake door is not the fleet door's shape")
 	}
@@ -172,7 +172,13 @@ func (ww *walkWorld) calls(ops []doorOp) walkCalls {
 	var c walkCalls
 	for _, o := range ops {
 		switch {
-		case o.op == opList && o.key == "apps/":
+		// A walk for instance records. Over the door that is its own walk
+		// (listDoorApps, #1682), which lists every app's instances/ and so
+		// shop's, the app every world has; listed whole, it is List("apps/").
+		// The sidecar scan's walk is its own over the door (one sub per
+		// listing) and is not counted here: these tests are about who
+		// shares the instance listing.
+		case o.op == opList && (o.key == "apps/" || o.key == "apps/"+ww.w.acct+"/shop/instances/"):
 			c.trees++
 		case o.op == opList && o.key == "accounts/":
 			c.accounts++
@@ -236,8 +242,10 @@ func (ww *walkWorld) grow(t *testing.T, apps, perApp, junk int) {
 // and after, for a small account (one app), a mid one (~20 apps) and a big
 // one (many apps, many non-record objects): whole-tree and accounts
 // listings, record GETs across every app, slot GETs. Nothing goes up for
-// any size, and the whole apps/ listings go from 5 to 2 (first) and 3 to 2
-// (steady state).
+// any size, and the instance walks go from 4 to 2 (first) and stay at 2
+// (steady state). Before the door had its own walk (#1682) the sidecar
+// scan shared the whole apps/ listing too, and the counts were 5 to 2 and
+// 3 to 2; over the door it walks sidecars/ per app, which is not counted.
 func TestSharedWalkStoreCallsPerPass(t *testing.T) {
 	sizes := []struct {
 		name               string
@@ -271,8 +279,8 @@ func TestSharedWalkStoreCallsPerPass(t *testing.T) {
 				before, after walkCalls
 				trees         [2]int
 			}{
-				{"first", before.first, after.first, [2]int{5, 2}},
-				{"steady", before.steady, after.steady, [2]int{3, 2}},
+				{"first", before.first, after.first, [2]int{4, 2}},
+				{"steady", before.steady, after.steady, [2]int{2, 2}},
 			} {
 				if c.before.trees != c.trees[0] || c.after.trees != c.trees[1] {
 					t.Errorf("%s pass: whole apps/ listings before %d after %d, want %d and %d", c.name, c.before.trees, c.after.trees, c.trees[0], c.trees[1])

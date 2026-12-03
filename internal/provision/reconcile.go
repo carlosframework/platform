@@ -3408,13 +3408,16 @@ func readAllRecords(ctx context.Context, s release.Store, strict bool, w *WalkSh
 // It finds the same records the full listing did. A record's account is
 // always one of known (the parsers refuse any other), and its app is a
 // directory directly under the account, so no record lives anywhere the walk
-// does not look — PROVIDED ListDirs answers in the bucket's shape. Only a
-// store that says so (release.HasBucketListDirs: the S3 store, and a prefix
-// store over one) is walked; the fleet door, whose ListDirs("apps/") is its
-// own account's app directories, and DirStore, which lists by walking its
-// whole root, are listed the old way. Assuming the shape on the fleet door
-// found no records at all, and the reconcile pass would have read that as
-// every route retired.
+// does not look — PROVIDED ListDirs answers in the shape the walk assumes.
+// A store that promises the bucket's shape (release.HasBucketListDirs: the
+// S3 store, and a prefix store over one) is walked by account and app. The
+// fleet door, whose ListDirs("apps/") is its own account's app directories,
+// promises that shape instead (release.HasAccountListDirs) and has a walk of
+// its own (listDoorApps, #1682), which lists the old way when the answer is
+// not in that shape. Walking the door as if it were a bucket found no records
+// at all, and the reconcile pass would have read that as every route
+// retired. Any other store (DirStore, which lists by walking its whole root)
+// is listed the old way.
 //
 // Failure comes in two sizes. The top-level listing failing is an error, as
 // the single List failing was. One account's or one app's listing failing is
@@ -3425,6 +3428,11 @@ func readAllRecords(ctx context.Context, s release.Store, strict bool, w *WalkSh
 // retired the rest", and one app's bad minute must not stop every other app's
 // routes from being minted.
 func listAppSubtree(ctx context.Context, s release.Store, known map[string]bool, sub string) (keys []string, partial bool, err error) {
+	if !release.HasBucketListDirs(s) && release.HasAccountListDirs(s) {
+		if keys, partial, ok, err := listDoorApps(ctx, s, known, sub); ok {
+			return keys, partial, err
+		}
+	}
 	if !release.HasBucketListDirs(s) {
 		keys, err := s.List(ctx, "apps/")
 		slices.Sort(keys) // Store.List promises no order; the walk's is sorted

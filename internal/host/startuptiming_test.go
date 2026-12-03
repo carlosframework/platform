@@ -18,7 +18,8 @@ import (
 // plainShapedStore is a Store with none of release's optional interfaces.
 type plainShapedStore struct{ release.Store }
 
-// doorShapedStore has the fleet door's shape: Store, Opener and ETagLister.
+// doorShapedStore has the fleet door's shape: Store, Opener, ETagLister and
+// AccountListDirs.
 type doorShapedStore struct{ inner *release.DirStore }
 
 func (s doorShapedStore) Get(ctx context.Context, k string) ([]byte, string, error) {
@@ -34,6 +35,7 @@ func (s doorShapedStore) ListDirs(ctx context.Context, p string) ([]string, erro
 	return s.inner.ListDirs(ctx, p)
 }
 func (s doorShapedStore) Delete(ctx context.Context, k string) error { return s.inner.Delete(ctx, k) }
+func (s doorShapedStore) AccountScopedListDirs() bool                { return true }
 func (s doorShapedStore) Open(ctx context.Context, k string) (io.ReadCloser, string, error) {
 	return s.inner.Open(ctx, k)
 }
@@ -172,6 +174,14 @@ func TestCountingStoreKeepsTheStoreShape(t *testing.T) {
 		}
 		if !tc.counted && got != tc.s {
 			t.Errorf("%s: an uncounted store was wrapped", name)
+		}
+		// The shape answers by value too: a wrapper that has the method but
+		// answers differently changes how the record walk lists (#1682).
+		if release.HasAccountListDirs(got) != release.HasAccountListDirs(tc.s) ||
+			release.HasBucketListDirs(got) != release.HasBucketListDirs(tc.s) {
+			t.Errorf("%s: wrapper answers account %v bucket %v, store's %v %v", name,
+				release.HasAccountListDirs(got), release.HasBucketListDirs(got),
+				release.HasAccountListDirs(tc.s), release.HasBucketListDirs(tc.s))
 		}
 		if storeExts(got) != storeExts(tc.s) {
 			t.Errorf("%s: wrapper extensions %b, store's %b", name, storeExts(got), storeExts(tc.s))

@@ -777,7 +777,9 @@ func claimWriterInventory(s *Server) map[string]bool {
 	}
 	// ListWithCount and ListDirsWithCount are List and ListDirs with their
 	// request counts, forwarded to the store underneath (#1653): reads.
-	methods("bucket/", s.cfg.Releases, "Get", "List", "ListDirs", "Open", "ListMod", "ListSizes", "ListPage", "BucketShapedListDirs", "GetIfChanged", "ListETags",
+	// AccountScopedListDirs, like BucketShapedListDirs, only says how
+	// ListDirs answers (#1682).
+	methods("bucket/", s.cfg.Releases, "Get", "List", "ListDirs", "Open", "ListMod", "ListSizes", "ListPage", "BucketShapedListDirs", "AccountScopedListDirs", "GetIfChanged", "ListETags",
 		"ListWithCount", "ListDirsWithCount")
 	methods("versioned/", s.cfg.DBVersions, "ListVersions", "OpenVersion", "GetVersion", "OpenVersionRange")
 	for _, b := range []struct {

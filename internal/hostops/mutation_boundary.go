@@ -129,7 +129,8 @@ func (s *mutationBoundary) ListWithCount(ctx context.Context, prefix string) ([]
 func (s *mutationBoundary) ListDirsWithCount(ctx context.Context, prefix string) ([]string, int, error) {
 	return release.ListDirsCounted(ctx, s.raw, prefix)
 }
-func (s *mutationBoundary) BucketShapedListDirs() bool { return release.HasBucketListDirs(s.raw) }
+func (s *mutationBoundary) BucketShapedListDirs() bool  { return release.HasBucketListDirs(s.raw) }
+func (s *mutationBoundary) AccountScopedListDirs() bool { return release.HasAccountListDirs(s.raw) }
 func (s *mutationBoundary) Open(ctx context.Context, key string) (io.ReadCloser, string, error) {
 	return release.OpenObject(ctx, s.raw, key)
 }
