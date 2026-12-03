@@ -47,24 +47,28 @@ const staleGrace = 15 * time.Minute
 type freshness int
 
 const (
-	// freshnessOK: the replica is level with its source, or trailing a source
-	// that was written too recently to judge.
-	freshnessOK freshness = iota
+	// freshnessCurrent: the replica is level with or ahead of a source in
+	// rollback-journal mode (header bytes 18 and 19 both 1), whose change
+	// counter moves on every commit. The only outcome that counts as current.
+	freshnessCurrent freshness = iota
 	// freshnessStale: the source has been quiet for longer than staleGrace and
 	// the replica is STILL behind it. Replication is not happening.
 	freshnessStale
 	// freshnessNoSource: the config names a database that is not on disk. The
 	// replica cannot ever advance again, and nothing is watching the gap.
 	freshnessNoSource
-	// freshnessUnknown: one of the two headers could not be read. Say so;
-	// never let "could not tell" read as "fine".
+	// freshnessUnknown: the comparison proves nothing either way. One of the
+	// two headers could not be read, the source is in WAL mode (its counter
+	// moves only at a checkpoint, so "level" is no evidence) or names no mode
+	// this code recognises, or the replica is behind a source written within
+	// staleGrace. Say so; never let "could not tell" read as "fine".
 	freshnessUnknown
 )
 
 func (f freshness) String() string {
 	switch f {
-	case freshnessOK:
-		return "ok"
+	case freshnessCurrent:
+		return "current"
 	case freshnessStale:
 		return "STALE"
 	case freshnessNoSource:
@@ -95,7 +99,8 @@ func replicaFreshness(srcPath, restoredPath string, srcModTime time.Time) (fresh
 // hibernation drill, where lease.VerifyReplica reads the counter and then
 // sweeps its throwaway copy in the same call.
 func replicaFreshnessCounter(srcPath string, restoredCounter uint32, srcModTime time.Time) (freshness, string) {
-	srcCounter, err := ChangeCounter(srcPath)
+	src, err := lease.ReadHeader(srcPath)
+	srcCounter, mode := src.Counter, src.Mode
 	if os.IsNotExist(err) {
 		return freshnessNoSource, "source database is not on disk — this replica can never advance again"
 	}
@@ -103,12 +108,25 @@ func replicaFreshnessCounter(srcPath string, restoredCounter uint32, srcModTime 
 		return freshnessUnknown, fmt.Sprintf("source header unreadable: %v", err)
 	}
 	if restoredCounter >= srcCounter {
-		return freshnessOK, ""
+		switch mode {
+		case [2]byte{1, 1}:
+			// Rollback journal: every commit moves the counter.
+			return freshnessCurrent, ""
+		case [2]byte{2, 2}:
+			// In WAL mode a commit does not move the counter; only a
+			// checkpoint does. A copy level with it may still lack every
+			// write since the last checkpoint.
+			return freshnessUnknown, "WAL mode, where the change counter does not track writes"
+		default:
+			// Only (1,1) is evidence that commits move the counter.
+			return freshnessUnknown, fmt.Sprintf("journal mode not recognised: header bytes 18 and 19 are %d and %d", mode[0], mode[1])
+		}
 	}
 	if quiet := time.Since(srcModTime); quiet <= staleGrace {
-		// Behind, but the source was written within the grace window — this is
-		// ordinary lag, and the next pass will judge it properly.
-		return freshnessOK, ""
+		// Behind, but the source was written within the grace window. That
+		// is ordinary lag or the start of a stall, and the next pass will
+		// judge it; either way the copy is behind, so it is not current.
+		return freshnessUnknown, fmt.Sprintf("behind a write made in the last %d minutes", int(staleGrace/time.Minute))
 	}
 	return freshnessStale, fmt.Sprintf(
 		"replica is at change %d, the live database at %d, and the database has been quiet since %s — replication has stopped",

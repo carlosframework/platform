@@ -776,7 +776,7 @@ func (d Drill) freshness(ctx context.Context, rt HibernatingRoute, prefix string
 		// replica can never advance again. A failure, though staleness
 		// itself was not measured.
 		return dbverify.FreshnessUnknown, true, detail
-	case freshnessOK:
+	case freshnessCurrent:
 		if rt.DBPath == "" {
 			return dbverify.FreshnessUnknown, false, "" // nothing was compared
 		}
@@ -897,14 +897,14 @@ func OldestFirst(hosts []HibernatingRoute, prior *dbverify.Record) []Hibernating
 
 // hibernateFreshness asks whether this replica is still tracking its source.
 //
-// A route with no recorded DBPath yields "ok": there is nothing to compare
-// against, and mistaking "we do not know where the source lives" for "the
-// source is gone" would raise a false alarm on a healthy instance.
-// HibernatingHosts only yields routes with a DBPath, so this is a guard rather
-// than a path production takes.
+// A route with no recorded DBPath yields unknown: there is nothing to compare
+// against, so it is not current, and mistaking "we do not know where the
+// source lives" for "the source is gone" would raise a false alarm on a
+// healthy instance. HibernatingHosts only yields routes with a DBPath, so
+// this is a guard rather than a path production takes.
 func hibernateFreshness(dbPath string, restoredCounter uint32) (freshness, string) {
 	if dbPath == "" {
-		return freshnessOK, ""
+		return freshnessUnknown, ""
 	}
 	return replicaFreshnessCounter(dbPath, restoredCounter, sourceModTime(dbPath))
 }

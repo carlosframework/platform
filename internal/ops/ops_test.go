@@ -515,15 +515,17 @@ func TestReplicaFreshness(t *testing.T) {
 	if v, detail := replicaFreshness(local, behind, long); v != freshnessStale {
 		t.Fatalf("a replica behind a long-quiet source = %v (%s), want stale", v, detail)
 	}
-	// Written moments ago: the replica being a transaction or two behind is
-	// ordinary lag, not a fault. Never cry wolf here — a drill that goes red
-	// on healthy churn is a drill people stop reading.
-	if v, _ := replicaFreshness(local, behind, recent); v != freshnessOK {
-		t.Fatalf("a replica behind a just-written source = %v, want ok (still catching up)", v)
+	// Written moments ago: the replica being a transaction or two behind may
+	// be ordinary lag, so it is not a fault — never cry wolf here, a drill
+	// that goes red on healthy churn is a drill people stop reading. Nor is
+	// it current: it is behind, and only a later pass can say whether it
+	// catches up.
+	if v, _ := replicaFreshness(local, behind, recent); v != freshnessUnknown {
+		t.Fatalf("a replica behind a just-written source = %v, want unknown (behind a recent write)", v)
 	}
 	// Caught up.
-	if v, _ := replicaFreshness(local, local, long); v != freshnessOK {
-		t.Fatalf("an up-to-date replica = %v, want ok", v)
+	if v, _ := replicaFreshness(local, local, long); v != freshnessCurrent {
+		t.Fatalf("an up-to-date replica = %v, want current", v)
 	}
 	// The source is gone: a config naming a database that no longer exists is
 	// its own finding — the replica can never advance again.

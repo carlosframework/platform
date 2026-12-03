@@ -305,6 +305,66 @@ func TestR13_1UnfinishedRegionalWalk(t *testing.T) {
 	}
 }
 
+// heldReader gives data and err in the same read, as a reader may, then
+// io.EOF.
+type heldReader struct {
+	data []byte
+	err  error
+	done bool
+}
+
+func (r *heldReader) Read(p []byte) (int, error) {
+	if r.done {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	if len(r.data) > 0 {
+		return n, nil
+	}
+	r.done = true
+	return n, r.err
+}
+
+func (r *heldReader) Close() error { return nil }
+
+// checkRoot reads only the root's header and closes the stream, so a
+// transport error that came with the header's last bytes must fail the
+// selection (the decoder returns it), while a header whose read ends with
+// io.EOF is a good root.
+func TestRootHeaderReadError(t *testing.T) {
+	reset := errors.New("connection reset by peer")
+	for _, c := range []struct {
+		name string
+		err  error
+		want error
+	}{
+		{"reset with the header", reset, ErrPinnedMismatch},
+		{"EOF with the header", io.EOF, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.store = altered{Reader: f.b, open: func(ctx context.Context, bucket, key, id string) (io.ReadCloser, error) {
+				b, err := f.b.GetVersion(ctx, bucket, key, id)
+				if err != nil {
+					return nil, err
+				}
+				return &heldReader{data: b, err: c.err}, nil
+			}}
+			got, err := Select(t.Context(), f.store, f.req)
+			if c.want == nil {
+				if err != nil || got == nil {
+					t.Fatalf("got %+v / %v, want a selection", got, err)
+				}
+				return
+			}
+			if got != nil || !errors.Is(err, c.want) || !errors.Is(err, reset) {
+				t.Fatalf("got %+v / %v, want %v wrapping the reset", got, err, c.want)
+			}
+		})
+	}
+}
+
 func TestRefusals(t *testing.T) {
 	tests := []struct {
 		name  string

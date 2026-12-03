@@ -336,3 +336,4 @@ plan14-root-reads-canary-retire-orphan-1634.tsv	83cd5238dcd073e8fc89934a72f9c60b
 plan14-root-reads-backhaul-streams-1535.tsv	dc00dc6bab094e8c81ab4e083a0b6a122ea886a70f8dca4885b5cf8a2bc3b177
 plan14-root-reads-1682-fleet-door-walk.tsv	dc00dc6bab094e8c81ab4e083a0b6a122ea886a70f8dca4885b5cf8a2bc3b177
 plan14-root-reads-1682-floor-slow-line.tsv	dc00dc6bab094e8c81ab4e083a0b6a122ea886a70f8dca4885b5cf8a2bc3b177
+plan14-root-reads-sqlite-integrity-safe.tsv	754ae91e4f8c5ec32432ca0dc82218eeb248545aaeed4e5b6d26828f6070ddce

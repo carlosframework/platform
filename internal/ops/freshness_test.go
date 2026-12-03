@@ -1,0 +1,245 @@
+package ops
+
+import (
+	"database/sql"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// writeWALCounterDB is writeCounterDB's source in WAL mode: the writes are
+// made with a rollback journal, so the counter is high, and then the file
+// is switched to WAL, which marks header bytes 18 and 19.
+func writeWALCounterDB(t *testing.T, path string, writes int) {
+	t.Helper()
+	writeCounterDB(t, path, writes)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b) < 20 || b[18] != 2 || b[19] != 2 {
+		t.Fatalf("fixture: %s is not marked WAL in its header", path)
+	}
+}
+
+// writeMixedCounterDB is writeCounterDB's source with header bytes 18 and 19
+// (the file format write and read versions) set to 1 and 2: neither the
+// rollback-journal pair (1,1) nor the WAL pair (2,2). SQLite reads byte 19
+// to decide whether to open a WAL, so such a file is no evidence of
+// rollback-journal mode.
+func writeMixedCounterDB(t *testing.T, path string, writes int) {
+	t.Helper()
+	writeCounterDB(t, path, writes)
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte{1, 2}, 18); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// damageSignatureNUL sets byte 15 of a SQLite file, the NUL that ends the
+// 16-byte signature "SQLite format 3\x00", to 1. SQLite refuses such a file
+// as not a database; its counter and mode bytes are untouched.
+func damageSignatureNUL(t *testing.T, path string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte{1}, 15); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Every row of the freshness table (spec §5.3): only affirmative evidence
+// is current. A copy behind a recently written source, and any copy of a
+// WAL-mode source that is not behind, could not be judged.
+func TestFreshnessOutcomes(t *testing.T) {
+	dir := t.TempDir()
+	journal := filepath.Join(dir, "journal.db")
+	writeCounterDB(t, journal, 9)
+	wal := filepath.Join(dir, "wal.db")
+	writeWALCounterDB(t, wal, 9)
+	mixed := filepath.Join(dir, "mixed.db")
+	writeMixedCounterDB(t, mixed, 9)
+	behind := filepath.Join(dir, "behind.db")
+	writeCounterDB(t, behind, 1)
+	ahead := filepath.Join(dir, "ahead.db")
+	writeCounterDB(t, ahead, 40)
+	junk := filepath.Join(dir, "junk.db")
+	if err := os.WriteFile(junk, []byte("nope"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	long := time.Now().Add(-2 * time.Hour)
+	recent := time.Now()
+	const lag = "behind a write made in the last 15 minutes"
+	const walWhy = "WAL mode, where the change counter does not track writes"
+	const mixedWhy = "journal mode not recognised: header bytes 18 and 19 are 1 and 2"
+	for _, c := range []struct {
+		name, src, restored string
+		modTime             time.Time
+		want                freshness
+		detail              string // "" for any
+	}{
+		{"journal, behind, quiet", journal, behind, long, freshnessStale, ""},
+		{"WAL, behind, quiet", wal, behind, long, freshnessStale, ""},
+		{"journal, behind, written recently", journal, behind, recent, freshnessUnknown, lag},
+		{"WAL, behind, written recently", wal, behind, recent, freshnessUnknown, lag},
+		{"WAL, level", wal, wal, long, freshnessUnknown, walWhy},
+		{"WAL, ahead", wal, ahead, long, freshnessUnknown, walWhy},
+		{"WAL, level, written recently", wal, wal, recent, freshnessUnknown, walWhy},
+		{"mixed versions, behind, quiet", mixed, behind, long, freshnessStale, ""},
+		{"mixed versions, behind, written recently", mixed, behind, recent, freshnessUnknown, lag},
+		{"mixed versions, level", mixed, mixed, long, freshnessUnknown, mixedWhy},
+		{"mixed versions, ahead", mixed, ahead, long, freshnessUnknown, mixedWhy},
+		{"journal, level", journal, journal, long, freshnessCurrent, ""},
+		{"journal, ahead", journal, ahead, long, freshnessCurrent, ""},
+		{"journal, level, written recently", journal, journal, recent, freshnessCurrent, ""},
+		{"source missing", filepath.Join(dir, "absent.db"), behind, long, freshnessNoSource, ""},
+		{"source unreadable", junk, behind, long, freshnessUnknown, ""},
+		{"copy unreadable", journal, junk, long, freshnessUnknown, ""},
+	} {
+		got, detail := replicaFreshness(c.src, c.restored, c.modTime)
+		if got != c.want || (c.detail != "" && detail != c.detail) {
+			t.Errorf("%s: %v (%q), want %v (%q)", c.name, got, detail, c.want, c.detail)
+		}
+	}
+}
+
+// The box drill says, for each copy, that it restored and what its
+// freshness is, and never counts an unknown freshness as current: the
+// summary says how many are current and how many could not be judged. An
+// unknown is no failure, so the run still exits clean, and each database is
+// restored once, as before.
+func TestRestoreVerifyUnknownIsNotCurrent(t *testing.T) {
+	srcDir := t.TempDir()
+	journal := filepath.Join(srcDir, "journal.db")
+	writeCounterDB(t, journal, 3)
+	wal := filepath.Join(srcDir, "wal.db")
+	writeWALCounterDB(t, wal, 3)
+	busy := filepath.Join(srcDir, "busy.db")
+	writeCounterDB(t, busy, 1)
+	busyCopy, err := os.ReadFile(busy) // replicated, then written again just now
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeCounterDB(t, busy, 5)
+	mixed := filepath.Join(srcDir, "mixed.db")
+	writeMixedCounterDB(t, mixed, 3)
+	damaged := filepath.Join(srcDir, "damaged.db")
+	writeCounterDB(t, damaged, 3)
+
+	copies := map[string][]byte{busy: busyCopy}
+	for _, p := range []string{journal, wal, mixed, damaged} {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		copies[p] = b
+	}
+	// The copy is the clean file; only the source's signature is damaged,
+	// so its (1,1) mode and level counter are no evidence.
+	damageSignatureNUL(t, damaged)
+	var mu sync.Mutex
+	restores := map[string]int{}
+	prev := restoreAndCheckFn
+	restoreAndCheckFn = func(_, _, dbPath, tmpDir string) error {
+		mu.Lock()
+		restores[dbPath]++
+		mu.Unlock()
+		return os.WriteFile(filepath.Join(tmpDir, filepath.Base(dbPath)), copies[dbPath], 0o600)
+	}
+	t.Cleanup(func() { restoreAndCheckFn = prev })
+
+	run := func(dbs ...string) (string, error) {
+		t.Helper()
+		cfgPath := filepath.Join(t.TempDir(), "litestream.yml")
+		if err := os.WriteFile(cfgPath, []byte(LitestreamConfig(dbs, "b", "p", "eu-west-1")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		out := captureStdout(t, func() { err = RestoreVerify("litestream", cfgPath, t.TempDir()) })
+		return out, err
+	}
+
+	out, err := run(journal, wal, busy)
+	if err != nil {
+		t.Fatalf("RestoreVerify = %v, want nil: an unknown freshness is not a failure", err)
+	}
+	for _, line := range []string{
+		"ok    " + journal + " (restored clean, current)",
+		"ok    " + wal + " (restored clean, freshness unknown: WAL mode, where the change counter does not track writes)",
+		"ok    " + busy + " (restored clean, freshness unknown: behind a write made in the last 15 minutes)",
+		"restore-verify: all 3 replicas restore clean; 1 are current, 2 could not be judged",
+	} {
+		if !strings.Contains(out, line+"\n") {
+			t.Errorf("output lacks %q:\n%s", line, out)
+		}
+	}
+	if strings.Contains(out, "and are current") {
+		t.Errorf("a run with unknown freshness claimed every replica current:\n%s", out)
+	}
+	for _, p := range []string{journal, wal, busy} {
+		if restores[p] != 1 {
+			t.Errorf("%s restored %d times, want once", p, restores[p])
+		}
+	}
+
+	// A source whose header names neither journal mode is not current,
+	// level or not.
+	out, err = run(journal, mixed)
+	if err != nil {
+		t.Fatalf("RestoreVerify with a mixed-version source = %v, want nil", err)
+	}
+	for _, line := range []string{
+		"ok    " + mixed + " (restored clean, freshness unknown: journal mode not recognised: header bytes 18 and 19 are 1 and 2)",
+		"restore-verify: all 2 replicas restore clean; 1 are current, 1 could not be judged",
+	} {
+		if !strings.Contains(out, line+"\n") {
+			t.Errorf("output lacks %q:\n%s", line, out)
+		}
+	}
+
+	out, err = run(journal, damaged)
+	if err != nil {
+		t.Fatalf("RestoreVerify with a damaged source signature = %v, want nil", err)
+	}
+	for _, line := range []string{
+		"ok    " + damaged + " (restored clean, freshness unknown: source header unreadable: not a SQLite database)",
+		"restore-verify: all 2 replicas restore clean; 1 are current, 1 could not be judged",
+	} {
+		if !strings.Contains(out, line+"\n") {
+			t.Errorf("output lacks %q:\n%s", line, out)
+		}
+	}
+
+	out, err = run(journal)
+	if err != nil {
+		t.Fatalf("RestoreVerify of a current replica = %v", err)
+	}
+	if want := "restore-verify: all 1 replicas restore clean and are current\n"; !strings.Contains(out, want) {
+		t.Errorf("output lacks %q:\n%s", want, out)
+	}
+}
