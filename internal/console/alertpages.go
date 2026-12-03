@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/carlosframework/platform/internal/alerting"
 )
 
 // alertPageCopy is every word of the Alerts pages and the token doors: the
@@ -194,6 +196,10 @@ var alertPageCopy = map[string]string{
 	"rules.th.verify_unverified":   "Fixed at 3 nights in a row. Not configurable.",
 	"rules.when.verify_coverage":   "An instance on a box hasn't had a restore test for more than 7 days.",
 	"rules.th.verify_coverage":     "Fixed at 7 days. Not configurable.",
+
+	// The backhaul refusal rule (#1535); its words are alerting's.
+	"rules.when.backhaul_shed": alerting.BackhaulShedWhen,
+	"rules.th.backhaul_shed":   alerting.BackhaulShedThreshold,
 }
 
 // The operator Alerts pages (fleet alerts spec §5, plan 1 Task 10):
@@ -224,7 +230,7 @@ const (
 // the console's. It names every rule in alertRuleLevels
 // (TestAlertRuleOrderCoversEveryRule).
 var alertRuleOrder = []string{"disk_eta", "disk", "mem", "cpu", "lag", "geoip", "engine_silent", "restarts",
-	"verify_failed", "verify_unverified", "verify_coverage",
+	"verify_failed", "verify_unverified", "verify_coverage", "backhaul_shed",
 	"box_silent", "service_down", "cert_expiring", "alert_delivery_broken", "mailer_unarmed", "demo_sandbox", "seal_key"}
 
 // alertThresholdBounds are the editable thresholds' whole-number bounds:

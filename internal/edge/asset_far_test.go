@@ -1007,6 +1007,7 @@ func TestBackhaulScrubsTheAssetVocabulary(t *testing.T) {
 func TestFarFillShedByTheFairShareIs429(t *testing.T) {
 	s := newFarScene(t, assetOK(laBody))
 	s.e.rateMode = RateEnforce
+	backhaulCap(t, 64) // 32 held is half full
 	req := s.req(http.MethodGet, "/assets/app.js")
 	key := s.e.backhaulClientKey(req)
 	if key == "" {
@@ -1334,6 +1335,7 @@ func TestFarLocalAnswersAreRecorded(t *testing.T) {
 		s := newFarScene(t, assetOK(laBody))
 		rec := watched(t, s)
 		s.e.rateMode = RateEnforce
+		backhaulCap(t, 64) // 32 held is half full
 		req := s.req(http.MethodGet, p)
 		key := s.e.backhaulClientKey(req)
 		for i := 0; i < 32; i++ {

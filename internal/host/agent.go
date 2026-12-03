@@ -1402,6 +1402,9 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		heldStreamsSource.Store(e.HeldStreamsForStatus)
 		geoIPAlertSource.Store(e.GeoIPAlertCode)
 		staticTreeSource.Store(e.LargestStaticTree)
+		// The backhaul's refusal counters for the backhaul_shed rule
+		// (#1535), the same way: in-process, no store read.
+		backhaulShedSource.Store(e.BackhaulSheds)
 		// The layout pass reloads routing through this as soon as a move
 		// commits, instead of waiting for the 2s registry poll.
 		reload := func() { _ = e.Reload() }

@@ -2198,7 +2198,7 @@ func-lines	internal/host	plan14RequiredArtifactsRootRunner	-	374
 func-lines	internal/host	plan14TimerIntention	-	315
 func-lines	internal/host	plan14TimerIntention.func1	-	311
 func-lines	internal/host	rootFilesSeedIsolatedWitness	-	308
-func-lines	internal/host	runAgent	-	683	# raised: sets the activator's ConfigBeforeWake beside BeforeExec, where every wake hook is set before Start (body in configbeforewake.go); before it, #1290's continuity directory
+func-lines	internal/host	runAgent	-	684	# raised: publishes the edge's backhaul refusal counters (#1535) beside the other in-process edge sources set once the edge is ready (body in backhaulshed.go)
 func-lines	internal/host	runFilesSeedPreparationWithLive	-	390
 func-lines	internal/host	runServingParkPeerNamespace	-	538
 func-lines	internal/host	testRootMigrationBootstrap	-	364
@@ -2216,7 +2216,7 @@ file-lines	.	apimode_test.go	-	3530	# raised: fdc912b (batch 2, #1123) landed be
 file-lines	internal/activator	activator.go	-	3785	# raised: the Service.ConfigBeforeWake field and doWakeOnce's one call to it (the body lives in configbeforewake.go); before it, #1290 step 2c
 file-lines	internal/activator	activator_test.go	-	5471
 file-lines	internal/console	server.go	-	4051	# raised: public shares, Config.Shares (one field; the settings type and every share function live in shares.go)
-file-lines	internal/host	agent.go	-	3117
+file-lines	internal/host	agent.go	-	3118	# raised: runAgent's one-line publication of the edge's backhaul refusal counters (#1535); their helpers live in backhaulshed.go
 file-lines	internal/provision	reconcile_test.go	-	3094
 file-lines	internal/registry	registry_test.go	-	3261
 release-importers	internal/release	-	-	66	# raised: scripts/pathmapcheck reads claims and edges files from the store (#186 pre-roll check)

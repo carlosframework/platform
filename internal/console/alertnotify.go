@@ -224,6 +224,13 @@ var alertCopy = map[string]string{
 	"rule.verify_coverage.how_long":   alerting.BoxRuleText["verify_coverage"].HowLong,
 	"rule.verify_coverage.what_to_do": alerting.BoxRuleText["verify_coverage"].WhatToDo,
 
+	// The backhaul refusal rule (#1535): every line is alerting's.
+	"rule.backhaul_shed.title":      alerting.BackhaulShedTitle,
+	"rule.backhaul_shed.what":       alerting.BackhaulShedWhat,
+	"rule.backhaul_shed.what.none":  alerting.BackhaulShedWhatNone,
+	"rule.backhaul_shed.how_long":   alerting.BackhaulShedHowLong,
+	"rule.backhaul_shed.what_to_do": alerting.BackhaulShedWhatToDo,
+
 	"rule.box_silent.title":      "Box silent",
 	"rule.box_silent.what":       "%s has stopped reporting.",
 	"rule.box_silent.what.none":  "A box has stopped reporting.",

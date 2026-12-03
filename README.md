@@ -1093,6 +1093,54 @@ A fully-private deployment (`STATUS_PUBLIC` unset) whose console is down has
 no page at all — the `aws s3 cp` fallback above is the entire story there;
 nothing papers over it.
 
+## Forwarding between boxes
+
+When a request reaches a box that does not host its app, that box's edge
+forwards it to the box that does. This is the backhaul. Every forwarded
+request crosses the network twice, so each sending box limits how many it has
+open toward any one destination box at a time. It keeps two separate limits:
+
+- `CARLOS_BACKHAUL_MAX_INFLIGHT`: ordinary requests, 64 per destination box
+  by default.
+- `CARLOS_BACKHAUL_MAX_STREAMS`: WebSockets and other upgraded connections,
+  128 per destination box by default. Once the destination box accepts the
+  upgrade, the socket keeps its place until it closes, using the socket pool
+  rather than ordinary-request capacity. The request to open it counts
+  against ordinary-request capacity until acceptance. If the socket pool is
+  full when the destination accepts it, the request gets `503` with
+  `Retry-After: 2`.
+
+Set either one in the sending box's `/etc/carlos/host.env`, or as a
+`/carlos/<deployment>/<region>/` or `/shared/` parameter on a box launched by
+its region's group. Restart `carlos-edge` after changing `host.env`. A value
+that is not a positive whole number is logged and the default is used.
+Neither limit can be turned off.
+
+Keeping sockets in their own limit is what stops them crowding out ordinary
+requests, so the defaults stay small. Raise either limit on a sending box if
+its real traffic needs more. Each open socket costs about 100 KB of memory on
+both the sending box and the destination box. A destination box carries the
+sockets of every box that forwards to it, so its worst case is the sum of
+their limits. A single limit on the destination box, across all senders, is
+planned.
+
+When either limit is reached, the sending box returns `503` with
+`Retry-After: 2`, and its journal has a line that starts `backhaul to <box>`
+and names the destination box. While `CARLOS_RATE_LIMIT` is `enforce`, once
+the relevant backhaul pool is at least half full, one visitor address may
+hold at most 8 ordinary requests in the request pool or 64 sockets in the
+stream pool. If one quarter of that pool's limit is lower, the lower value
+applies. At the default stream limit of 128, the effective socket share is
+32. Requests over the share get `429`. The `backhaul_shed` rule is a
+warning in the console's alert engine. The box does not page for it. It
+fires when a box refuses more than 10 forwarded requests in a minute because
+a limit was reached, and clears after three minutes with none (see
+[Fleet alerts](#fleet-alerts)). Requests refused because a visitor exceeded
+its share do not count toward it.
+
+Server-sent events and long polls are ordinary requests here: they hold a
+place under `CARLOS_BACKHAUL_MAX_INFLIGHT` for as long as they stay open.
+
 ## Host & process monitoring
 
 Operator-grade monitoring layered on top of fleet status: real CPU, memory,
@@ -1222,6 +1270,7 @@ with no usable connector appear as notes on that job, not as failures.
 | `lag`, mail relay lag | box | warning | 900 seconds, fixed |
 | `geoip`, location database | box | warning | fixed |
 | `engine_silent` | the console box's agent | incident | no beat for 10 minutes, fixed (`CARLOS_ALERT_ENGINE_BEAT`) |
+| `backhaul_shed`, forwarded requests refused | box | warning (console only) | more than 10 refused at a limit in a minute, clears after three minutes with none, fixed (see [Forwarding between boxes](#forwarding-between-boxes)) |
 | `box_silent` | console | incident | no heartbeat for 15 minutes, editable from 5 to 1440 |
 | `service_down` | console | incident | a platform service the fleet summary reports down |
 | `cert_expiring` | console | warning | a served host's certificate expires within 14 days, editable from 1 to 60 |

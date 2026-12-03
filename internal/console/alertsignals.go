@@ -848,6 +848,7 @@ var alertRuleLevels = map[string]string{
 	"verify_failed":         alerting.LevelIncident,
 	"verify_unverified":     alerting.LevelWarning,
 	"verify_coverage":       alerting.LevelWarning,
+	"backhaul_shed":         alerting.LevelWarning,
 	"box_silent":            alerting.LevelIncident,
 	"service_down":          alerting.LevelIncident,
 	"cert_expiring":         alerting.LevelWarning,

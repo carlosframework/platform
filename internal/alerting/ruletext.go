@@ -86,7 +86,36 @@ var BoxRuleText = map[string]RuleText{
 		HowLong:  "Nothing is down. Owners see an old test date until it catches up.",
 		WhatToDo: "Give the nightly run more time on that box, or spread its instances over more boxes.",
 	},
+	"backhaul_shed": {
+		Title:    BackhaulShedTitle,
+		HowLong:  BackhaulShedHowLong,
+		WhatToDo: BackhaulShedWhatToDo,
+	},
 }
+
+// The backhaul_shed rule's words (#1535), every one in this block: a box
+// refused requests it was forwarding to the box that hosts their app (the
+// backhaul) because its limit toward that box was reached. The console's
+// messages and Rules page read the rest of them from here too. Approved by
+// Luna passes 1 and 2.
+const (
+	BackhaulShedTitle   = "Forwarded requests refused"
+	BackhaulShedHowLong = "Forwarded requests are being refused while the limit is reached. This is a warning in the console's alert engine. The box does not page for it."
+	// Plain text and quotes, no backticks: an alert message is plain text.
+	BackhaulShedWhatToDo = "Read the box's journal for \"backhaul to\" lines. They show which destination box was limiting traffic and why. If traffic needs more room, raise the relevant limit in host.env, or set it as a /carlos/<deployment>/<region>/ or /shared/ parameter on a box launched by its region's group."
+	// BackhaulShedWhat and BackhaulShedWhatNone open a message; %s is
+	// the box.
+	BackhaulShedWhat     = "%s refused forwarded requests."
+	BackhaulShedWhatNone = "A box refused forwarded requests."
+	// BackhaulShedWhen and BackhaulShedThreshold are the Rules page's
+	// lines. The numbers are metrics.DefaultRules()'s BackhaulShedCount
+	// and BackhaulShedQuiet. Only refusals at a limit count, not a
+	// visitor's fair-share refusals.
+	BackhaulShedWhen      = "A box refuses more than 10 forwarded requests in a minute because its limit for the destination box is reached."
+	BackhaulShedThreshold = "Fixed at more than 10 forwarded requests refused because a limit was reached in one minute. Clears after three minutes with none. Not configurable."
+	// BackhaulShedValue is the last reading; %d is the count.
+	BackhaulShedValue = "%d forwarded requests refused in a minute"
+)
 
 // VerifyReason is one reason code a restore test's verdict carries
 // (dbverify.Verdict.Reason) and the words for it.

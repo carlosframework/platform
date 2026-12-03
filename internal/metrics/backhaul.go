@@ -1,0 +1,37 @@
+package metrics
+
+// BackhaulShedRule is the box rule for forwarded requests the sending edge's
+// backhaul refused because a pool was at its cap (#1535): a request-pool or
+// stream-pool saturation, each a 503. Fair-share refusals (429s) are one
+// client being held to its share, not visitors at large being turned away,
+// so they are recorded in the sample but do not count toward the rule. Its
+// value is how many in the last tick.
+const BackhaulShedRule = "backhaul_shed"
+
+// BackhaulShedSample is the edge's refusal counters, cumulative since the
+// edge started (edge.BackhaulSheds), as a sample carries them.
+type BackhaulShedSample struct {
+	Requests  uint64 `json:"requests"`
+	Streams   uint64 `json:"streams"`
+	FairShare uint64 `json:"fair_share"`
+}
+
+// saturated is the refusals the rule counts: both pools' saturation.
+func (s BackhaulShedSample) saturated() uint64 { return s.Requests + s.Streams }
+
+// BackhaulShedsSince is the backhaul_shed reading: how many saturation
+// refusals cur counts that prev did not. nil cur is no reading. nil prev
+// counts from zero, which is right because the edge's counters start at zero
+// in the same process as the reader. A count lower than prev's is a new
+// edge, counted from zero too.
+func BackhaulShedsSince(prev, cur *BackhaulShedSample) *float64 {
+	if cur == nil {
+		return nil
+	}
+	n := cur.saturated()
+	if prev != nil && prev.saturated() <= n {
+		n -= prev.saturated()
+	}
+	v := float64(n)
+	return &v
+}

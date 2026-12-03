@@ -33,6 +33,12 @@ type Rules struct {
 	// reporter's window before that unit's restarts rule fires. It is a
 	// count, not a fraction; see UnitRestarts for what clears it.
 	RestartCount float64 // fire >, default 3
+	// BackhaulShedCount is how many backhaul saturation refusals one tick
+	// may count before backhaul_shed fires. A count, not a fraction.
+	BackhaulShedCount float64 // fire >, default 10
+	// BackhaulShedQuiet is how long backhaul_shed must see no refusals
+	// before it clears, so bursts on alternate minutes do not flap.
+	BackhaulShedQuiet time.Duration // default 3 * time.Minute
 }
 
 // DefaultRules are the thresholds shipped with the platform.
@@ -51,6 +57,9 @@ func DefaultRules() Rules {
 		DiskETAHours: 72,
 		DiskETAHold:  2 * time.Hour,
 		RestartCount: 3,
+		// backhaul_shed (#1535): fixed, like the restart count.
+		BackhaulShedCount: 10,
+		BackhaulShedQuiet: 3 * time.Minute,
 	}
 }
 
@@ -128,6 +137,10 @@ type Observation struct {
 	// of its record (ReadVerify). nil is "no reading" and leaves every
 	// verify rule as it was.
 	Verify *VerifyReading
+	// BackhaulSheds is how many hops the edge's backhaul refused since the
+	// last tick (BackhaulShedsSince). nil is no reading and leaves the
+	// backhaul_shed rule as it was.
+	BackhaulSheds *float64
 }
 
 // UnitRestarts is one unit's restart reading.
@@ -185,7 +198,7 @@ type AlertState struct {
 	V         int                  `json:"v"` // 1
 	Box       string               `json:"box"`
 	UpdatedAt time.Time            `json:"updated_at"`
-	Rules     map[string]RuleState `json:"rules"` // "disk","mem","cpu","lag","geoip","disk_eta","engine_silent","verify_coverage"; "restarts@<unit>" per unit; "verify_failed@<host>", "verify_unverified@<host>" per host
+	Rules     map[string]RuleState `json:"rules"` // "disk","mem","cpu","lag","geoip","disk_eta","engine_silent","verify_coverage","backhaul_shed"; "restarts@<unit>" per unit; "verify_failed@<host>", "verify_unverified@<host>" per host
 }
 
 // Event is emitted on a firing or clearing transition — never on every
@@ -468,6 +481,29 @@ func Evaluate(r Rules, st AlertState, obs Observation) (AlertState, []Event) {
 
 	if obs.Verify != nil {
 		events = append(events, evalVerify(out.Rules, obs.Verify, obs.At, st.Box)...)
+	}
+
+	// backhaul_shed: a count over the last tick, so no sustain. It fires
+	// above BackhaulShedCount. While it is firing, Since is the last tick
+	// that counted any refusal, and it clears once BackhaulShedQuiet has
+	// passed since then with none (three one-minute ticks by default), so a
+	// box still refusing a few, or refusing in bursts, keeps it up.
+	if obs.BackhaulSheds != nil {
+		val := *obs.BackhaulSheds
+		cur := out.Rules[BackhaulShedRule]
+		switch {
+		case !cur.Firing && val > r.BackhaulShedCount:
+			out.Rules[BackhaulShedRule] = RuleState{Firing: true, Since: obs.At, FiredAt: obs.At, Value: val}
+			emit(BackhaulShedRule, true, val)
+		case cur.Firing && val > 0:
+			// Value stays the reading that fired, as every other rule's
+			// does between transitions (RuleState.Value).
+			cur.Since = obs.At
+			out.Rules[BackhaulShedRule] = cur
+		case cur.Firing && obs.At.Sub(cur.Since) >= r.BackhaulShedQuiet:
+			out.Rules[BackhaulShedRule] = RuleState{}
+			emit(BackhaulShedRule, false, 0)
+		}
 	}
 
 	return out, events

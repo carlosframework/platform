@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/alerting"
+	"github.com/carlosframework/platform/internal/metrics"
 )
 
 // alertsPageFixture is an operator signed in to a console whose alert
@@ -941,6 +942,47 @@ func TestAlertRuleOrderCoversVerify(t *testing.T) {
 		v := alertRuleRow(rule, nil, nil, alertNoise{})
 		if v.When != want[0] || v.Threshold != want[1] || v.Editable || v.BoxEnv {
 			t.Errorf("%s row: when %q, threshold %q (editable %v, box env %v), want %q, %q", rule, v.When, v.Threshold, v.Editable, v.BoxEnv, want[0], want[1])
+		}
+	}
+}
+
+// The backhaul refusal rule (#1535) is a box rule the console knows: a
+// warning, after the restore drill's rules, with its words from alerting and
+// its value read as a count. The Rules page's number is the box's default.
+func TestAlertRuleBackhaulShed(t *testing.T) {
+	const rule = "backhaul_shed"
+	if rule != metrics.BackhaulShedRule {
+		t.Fatalf("rule ID %q, the box publishes %q", rule, metrics.BackhaulShedRule)
+	}
+	if i := slices.Index(alertRuleOrder, "verify_coverage"); i < 0 || i+1 >= len(alertRuleOrder) || alertRuleOrder[i+1] != rule {
+		t.Fatalf("alertRuleOrder = %v, want %s after verify_coverage", alertRuleOrder, rule)
+	}
+	if alertRuleLevel(rule) != alerting.LevelWarning {
+		t.Fatalf("level = %q, want a warning", alertRuleLevel(rule))
+	}
+	v := alertRuleRow(rule, nil, nil, alertNoise{})
+	if v.When != alerting.BackhaulShedWhen || v.Threshold != alerting.BackhaulShedThreshold || v.Editable || v.BoxEnv {
+		t.Fatalf("row: when %q, threshold %q (editable %v, box env %v)", v.When, v.Threshold, v.Editable, v.BoxEnv)
+	}
+	if n := metrics.DefaultRules().BackhaulShedCount; !strings.Contains(alerting.BackhaulShedWhen, "more than 10 ") || n != 10 {
+		t.Fatalf("the page says more than 10, the box fires above %v", n)
+	}
+	if q := metrics.DefaultRules().BackhaulShedQuiet; !strings.Contains(alerting.BackhaulShedThreshold, "three minutes") || q != 3*time.Minute {
+		t.Fatalf("the page says three minutes, the box clears after %v", q)
+	}
+	if got := alertRuleTitle(rule); got != alerting.BackhaulShedTitle {
+		t.Fatalf("title = %q", got)
+	}
+	if got := alertValueText(rule, 37); got != "37 forwarded requests refused in a minute" {
+		t.Fatalf("value = %q", got)
+	}
+	if !alertValued[rule] {
+		t.Fatal("the value is not shown in a message")
+	}
+	for _, s := range []string{alerting.BackhaulShedTitle, alerting.BackhaulShedHowLong, alerting.BackhaulShedWhatToDo,
+		alerting.BackhaulShedWhat, alerting.BackhaulShedWhatNone, alerting.BackhaulShedWhen, alerting.BackhaulShedThreshold, alerting.BackhaulShedValue} {
+		if strings.ContainsAny(s, "—–") {
+			t.Errorf("dash in %q", s)
 		}
 	}
 }
