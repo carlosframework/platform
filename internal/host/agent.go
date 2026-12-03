@@ -4606,31 +4606,7 @@ func instancesLoop(reg *registry.Registry, writes hostwrite.Config, bs *buildSta
 	for {
 		time.Sleep(delay)
 		delay = 5*time.Minute + rand.N(time.Minute)
-		if err := backfill(ctx); err != nil {
-			log.Printf("agent: claim backfill: %v", err)
-		}
-		if err := reconcileSerialized(ctx, store, reg, cfg); err != nil {
-			log.Printf("agent: instances pass: %v", err)
-		}
-		// Every reconcile refreshes the build-state copies (settings spec
-		// §4.2), this 5-minute one too: the fast leg above runs only on a
-		// serial move.
-		if bs != nil {
-			bs.refreshAll(ctx)
-		}
-		telemetryPass(ctx, store, reg)
-		plansPass(ctx, store, reg, os.Getenv)
-		runMovesPass(ctx, store)
-		runRunsPass(ctx)
-		runInteractivePass(ctx)
-		if err := aliasPassReporting(ctx, store, reg, &aliasClaimCache, boxAssetAuthority, cfg.Region); err != nil {
-			log.Printf("agent: instances alias pass: %v", err)
-		}
-		if hub {
-			if err := ReconcileFleetBindings(ctx, store, reg); err != nil {
-				log.Printf("agent: fleet bindings reconcile: %v", err)
-			}
-		}
+		instancesFloorPass(ctx, store, reg, cfg, bs, backfill, hub)
 	}
 }
 
