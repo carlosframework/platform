@@ -297,7 +297,7 @@ After the console upgrade that brought this in, approval is on for every app tha
 
 #### carlos apps interactive
 
-Shows whether interactive sessions are on for an app, who approves each session, and how long a session may last. Any member of the app can run it. `carlos apps set` changes these settings.
+Shows whether interactive sessions are on for an app, who approves each session, and how long a session may last. It also lists interactive sessions open on the app's instances, including the instance, who opened each session, when it opened in UTC, and how long ago. An instance allows one interactive session at a time. If someone else holds it, `carlos console` and `carlos run -it` are refused with a message naming who holds it and since when. Any member of the app can run it. `carlos apps set` changes these settings.
 
 ```sh
 carlos apps interactive shop

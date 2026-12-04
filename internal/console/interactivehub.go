@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -123,6 +125,9 @@ type interactiveHub struct {
 	// endRowCheck, when set, runs before each end-row lookup; an error it
 	// returns fails the lookup there.
 	endRowCheck func(id string) error
+	// clock, when set, replaces time.Now for a session's since (reserve)
+	// and for how long ago that was (busyMsg).
+	clock func() time.Time
 
 	// onChange, when set, runs under h.mu after every call that may change
 	// what the hub holds of an id (reserve, activate, release, an attach
@@ -177,6 +182,9 @@ type hubSession struct {
 	// cliLeg is the CLI connection's single reader, which the waiting
 	// session hands to the splice.
 	cliLeg *cliLeg
+	// since is when the hub reserved the id: when the session opened, as
+	// the busy refusal and `carlos apps interactive` say it (#1678).
+	since time.Time
 }
 
 // boxConn is a box's attached connection: the box door builds it and waits
@@ -263,14 +271,70 @@ func (h *interactiveHub) changedLocked() {
 // reserve holds sess's id, not yet active: before the grant and the
 // admission, so the marker is live from the moment its CAS lands.
 func (h *interactiveHub) reserve(sess *hubSession) {
+	now := h.now()
 	h.mu.Lock()
 	sess.active = false
+	if sess.since.IsZero() {
+		sess.since = now
+	}
 	h.byID[sess.id] = sess
 	h.changedLocked()
 	h.mu.Unlock()
 	if h.afterReserve != nil {
 		h.afterReserve(sess.id)
 	}
+}
+
+// now is the hub's clock: time.Now, or the clock seam.
+func (h *interactiveHub) now() time.Time {
+	if h.clock != nil {
+		return h.clock()
+	}
+	return time.Now()
+}
+
+// sinceOf is when the session id held here (reserved or active) opened.
+// It is false for an id the hub does not hold, or holds with no since.
+func (h *interactiveHub) sinceOf(id string) (time.Time, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	sess, ok := h.byID[id]
+	if !ok || sess.since.IsZero() {
+		return time.Time{}, false
+	}
+	return sess.since, true
+}
+
+// openSession is one session open on an app, as `carlos apps interactive`
+// lists it.
+type openSession struct {
+	Host, By string
+	Since    time.Time
+}
+
+// openSessions is every active session this hub holds on account acct's
+// app, by instance and then by since: the app's live sessions, since a
+// marker is live only while the console that admitted it holds its id
+// (live). A reserved id is left out: its admission may still be refused,
+// and listing it would show two sessions on one instance (Fable R1 P2-1).
+// The cost is the moment between the record CAS and activate, when a
+// session is live but not yet listed.
+func (h *interactiveHub) openSessions(acct, app string) []openSession {
+	h.mu.Lock()
+	out := []openSession{}
+	for _, sess := range h.byID {
+		if sess.active && sess.acct == acct && sess.app == app {
+			out = append(out, openSession{Host: sess.host, By: sess.by, Since: sess.since})
+		}
+	}
+	h.mu.Unlock()
+	slices.SortFunc(out, func(a, b openSession) int {
+		if c := strings.Compare(a.Host, b.Host); c != 0 {
+			return c
+		}
+		return a.Since.Compare(b.Since)
+	})
+	return out
 }
 
 // activate makes a reserved id active. It is false for an id that was never

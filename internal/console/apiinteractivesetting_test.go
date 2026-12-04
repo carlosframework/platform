@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/interactive"
 	"github.com/carlosframework/platform/internal/svcrole"
 )
 
@@ -23,6 +25,16 @@ type interactiveFx struct {
 	acctID       int64
 	acct         string
 	owner, alice string
+}
+
+// ixSince is the interactive fixtures' hub clock: every session opens at
+// it, and every busy sentence is read at it.
+var ixSince = time.Date(2026, 12, 4, 14, 2, 0, 0, time.UTC)
+
+// ixBusy is the busy refusal for a session by who that the fixture's hub
+// holds: opened at ixSince, read at ixSince.
+func ixBusy(host, who string) string {
+	return fmt.Sprintf(interactiveBusySinceMsg, host, who, interactive.SinceText(ixSince, ixSince))
 }
 
 func newInteractiveFx(t *testing.T, acctID int64, code string) *interactiveFx {
@@ -48,6 +60,9 @@ func newInteractiveFxWith(t *testing.T, acctID int64, code string, o consoleFixt
 	if err := fx.st.AddMember(acctID, "alice@keymail.dev", RoleMember, now); err != nil {
 		t.Fatal(err)
 	}
+	// A fixed clock for the hub's since, so the busy sentence is one string
+	// (ixBusy).
+	fx.srv.interactive.clock = func() time.Time { return ixSince }
 	return &interactiveFx{
 		consoleFixture: fx, acctID: acctID, acct: sqid,
 		owner: cliToken(t, fx, "paul@keymail.dev", code+"-owner"),

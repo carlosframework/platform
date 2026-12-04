@@ -416,7 +416,7 @@ func TestInteractiveRefusalsInOrder(t *testing.T) {
 			broken.Seed = nil
 			ixPutRecord(t, fx, broken)
 		}},
-		{"11 a live marker", fx.alice, ixHost, http.StatusConflict, ixHost + " already has an interactive session open, started by bob@keymail.dev", nil},
+		{"11 a live marker", fx.alice, ixHost, http.StatusConflict, ixBusy(ixHost, "bob@keymail.dev"), nil},
 	}
 	// The host's shape is checked before the bucket is read at all.
 	var gets atomic.Int64
@@ -842,7 +842,7 @@ func ixTry(t *testing.T, fx *interactiveFx, token string) ixAttempt {
 }
 
 func TestTwoSessionsRaceOneAdmission(t *testing.T) {
-	busy := func(by string) string { return ixHost + " already has an interactive session open, started by " + by }
+	busy := func(by string) string { return ixBusy(ixHost, by) }
 	who := map[int]string{0: "alice@keymail.dev", 1: "paul@keymail.dev"}
 	check := func(t *testing.T, res [2]ixAttempt) {
 		t.Helper()
@@ -964,7 +964,7 @@ func TestAdmissionHoldsItsReservationUntilRegistered(t *testing.T) {
 	aID := rec.Interactive.ID
 
 	// (a) C, a fresh request now: refused at the door, naming A's caller.
-	busy := ixHost + " already has an interactive session open, started by alice@keymail.dev"
+	busy := ixBusy(ixHost, "alice@keymail.dev")
 	snap := ixSnapshot(t, fx, ixHost)
 	code, _, out := ixGet(t, fx, ixHost, fx.owner)
 	if code != http.StatusConflict || interactiveError(t, out) != busy {

@@ -510,7 +510,7 @@ func TestIxApprovedThenBusySpendsApproval(t *testing.T) {
 		ixPutRecord(t, fx.interactiveFx, rec)
 	})
 	fx.approveIn(t, saPaul, a)
-	ixRefusedWith(t, ws, interactive.RefusedBusy, fmt.Sprintf(interactiveBusyMsg, ixHost, saBob))
+	ixRefusedWith(t, ws, interactive.RefusedBusy, ixBusy(ixHost, saBob))
 	if got := ixApproval(t, fx, a.IDHash); got.State != approvalUsed {
 		t.Fatalf("approval %s, want used", got.State)
 	}

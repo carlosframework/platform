@@ -46,6 +46,10 @@ const (
 	// RFS-6-C32: a live session holds the instance. The host, then who
 	// opened it.
 	interactiveBusyMsg = "%s already has an interactive session open, started by %s"
+	// interactiveBusySinceMsg is the refusal with when the session opened
+	// (interactive.SinceText), for a session this console holds (#1678;
+	// LUNA-COPY-RESULT-INTERACTIVE-BUSY-SINCE.md).
+	interactiveBusySinceMsg = "%s already has an interactive session open, held by %s since %s"
 	// RFS-6-C33: carlos console on a release with no console process. The
 	// host, the app, the host.
 	interactiveNoConsoleMsg = "%s runs a release that declares no console process. add a console entry to processes in the app's manifest, or name the command: carlos run -it --app %s --instance %s -- <command>"
@@ -188,7 +192,7 @@ func (s *Server) handleAPIInteractive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if m := rec.Interactive; m != nil && s.interactive.live(*m, s.bootID) {
-		refuse(http.StatusConflict, fmt.Sprintf(interactiveBusyMsg, host, m.By))
+		refuse(http.StatusConflict, s.interactive.busyMsg(host, *m))
 		return
 	}
 	if s.interactive.afterChecks != nil {
@@ -514,7 +518,7 @@ func (s *Server) admitSession(ctx context.Context, sess *hubSession, token strin
 			h.pendRow(replacedSession(sess, *m), interactive.End{Reason: interactive.EndLost, Ended: time.Now().UTC()})
 		}
 		s.cleanupGrant(ctx, sess)
-		return admissionRefusal(err, sess)
+		return admissionRefusal(err, sess, h.busyMsg)
 	}
 	if h.afterAdmit != nil {
 		h.afterAdmit(sess.id)
@@ -538,6 +542,16 @@ func (s *Server) admitSession(ctx context.Context, sess *hubSession, token strin
 	return nil
 }
 
+// busyMsg is the refusal for an instance whose live marker m holds it: who
+// opened it and, for a session this hub holds, when and how long ago
+// (#1678). A marker the hub holds no since for keeps the shorter sentence.
+func (h *interactiveHub) busyMsg(host string, m provision.InteractiveState) string {
+	if since, ok := h.sinceOf(m.ID); ok {
+		return fmt.Sprintf(interactiveBusySinceMsg, host, m.By, interactive.SinceText(since, h.now()))
+	}
+	return fmt.Sprintf(interactiveBusyMsg, host, m.By)
+}
+
 // replacedSession is the session the dead marker m names, on sess's
 // instance: what its end row needs.
 func replacedSession(sess *hubSession, m provision.InteractiveState) *hubSession {
@@ -545,11 +559,11 @@ func replacedSession(sess *hubSession, m provision.InteractiveState) *hubSession
 }
 
 // admissionRefusal is the End for a record CAS that did not admit.
-func admissionRefusal(err error, sess *hubSession) *interactive.End {
+func admissionRefusal(err error, sess *hubSession, busy func(host string, m provision.InteractiveState) string) *interactive.End {
 	var open *provision.InteractiveOpenError
 	switch {
 	case errors.As(err, &open):
-		return &interactive.End{Refused: interactive.RefusedBusy, Detail: fmt.Sprintf(interactiveBusyMsg, sess.host, open.State.By)}
+		return &interactive.End{Refused: interactive.RefusedBusy, Detail: busy(sess.host, open.State)}
 	case errors.Is(err, provision.ErrRunMoving):
 		return &interactive.End{Detail: runMovingMsg(sess.host)}
 	case errors.Is(err, provision.ErrRunImport):

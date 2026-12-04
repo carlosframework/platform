@@ -173,6 +173,16 @@ type apiInteractivePolicyResp struct {
 	OwnerApproval bool  `json:"owner_approval"`
 	LimitSeconds  int   `json:"limit_seconds"`
 	PasskeyReset  bool  `json:"passkey_reset,omitempty"`
+	// Sessions is every session open on the app (#1678); nil from a
+	// console that does not list them.
+	Sessions *[]apiInteractiveSession `json:"sessions,omitempty"`
+}
+
+// apiInteractiveSession is one open session in the read door's answer.
+type apiInteractiveSession struct {
+	Instance string    `json:"instance"`
+	By       string    `json:"by"`
+	Since    time.Time `json:"since"`
 }
 
 // apiInteractiveApproval is the door's 202 answer to a loosening: the

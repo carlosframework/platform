@@ -16,7 +16,9 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
+	"github.com/carlosframework/platform/internal/interactive"
 	"github.com/carlosframework/platform/internal/updatewords"
 )
 
@@ -32,7 +34,16 @@ const (
 	appsInteractiveUnreadable = "apps interactive: unreadable response: %w"
 	// appsInteractiveUnreadable's reason: an answer with no interactive.
 	appsInteractiveNoSetting = "no interactive setting in the answer"
+	// The open sessions (#1678); a line's last field is
+	// interactive.SinceText (LUNA-COPY-RESULT-INTERACTIVE-BUSY-SINCE.md).
+	appsInteractiveSessionsNone = "%s: no interactive sessions are open"
+	appsInteractiveSessionsHead = "%s: interactive sessions open now"
+	appsInteractiveSessionLine  = "  %s  %s, since %s"
 )
+
+// appsInteractiveNow is the clock for how long ago a session opened; a
+// test seam.
+var appsInteractiveNow = time.Now
 
 // runAppsInteractive is `carlos apps interactive <app>`. It returns its
 // error (AGENTS.md "Writing Go here"), printed as it is, exit 1, as
@@ -114,5 +125,23 @@ func printInteractiveState(app string, p apiInteractivePolicyResp) {
 	printInteractivePolicy(stdout, app, p)
 	if !*p.Interactive {
 		mutedf(stdout, appsSetPolicyWhileOff)
+	}
+	printOpenSessions(app, p.Sessions)
+}
+
+// printOpenSessions lists the sessions open on app, or says none is. A
+// console that does not list them (nil) prints nothing.
+func printOpenSessions(app string, sessions *[]apiInteractiveSession) {
+	switch {
+	case sessions == nil:
+		return
+	case len(*sessions) == 0:
+		fmt.Fprintf(stdout, appsInteractiveSessionsNone+"\n", app)
+		return
+	}
+	fmt.Fprintf(stdout, appsInteractiveSessionsHead+"\n", app)
+	now := appsInteractiveNow()
+	for _, o := range *sessions {
+		fmt.Fprintf(stdout, appsInteractiveSessionLine+"\n", o.Instance, o.By, interactive.SinceText(o.Since, now))
 	}
 }

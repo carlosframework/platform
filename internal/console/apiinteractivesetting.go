@@ -123,6 +123,20 @@ type apiInteractiveState struct {
 	Passkey       *bool `json:"passkey,omitempty"`
 	OwnerApproval *bool `json:"owner_approval,omitempty"`
 	LimitSeconds  *int  `json:"limit_seconds,omitempty"`
+	// Sessions is every session open on the app (#1678), by instance and
+	// then by when it opened; empty, never absent, from a console that
+	// holds the policy, so a CLI can tell "none open" from an older
+	// console that does not say (omitzero: nil, on a host-claim console,
+	// is left out; empty is not).
+	Sessions []apiInteractiveSession `json:"sessions,omitzero"`
+}
+
+// apiInteractiveSession is one open session: the instance, who opened it,
+// and when (UTC).
+type apiInteractiveSession struct {
+	Instance string    `json:"instance"`
+	By       string    `json:"by"`
+	Since    time.Time `json:"since"`
 }
 
 // handleAPIInteractiveGet is the read door: any member of the account, a
@@ -156,6 +170,10 @@ func (s *Server) handleAPIInteractiveGet(w http.ResponseWriter, r *http.Request)
 		}
 		passkey, owner, limit := !pol.PasskeyOff, pol.OwnerApproval, pol.LimitSeconds
 		out.Passkey, out.OwnerApproval, out.LimitSeconds = &passkey, &owner, &limit
+		out.Sessions = []apiInteractiveSession{}
+		for _, o := range s.interactive.openSessions(acct.Sqid, app) {
+			out.Sessions = append(out.Sessions, apiInteractiveSession{Instance: o.Host, By: o.By, Since: o.Since.UTC()})
+		}
 	}
 	on, err := appconfig.GetInteractive(ctx, s.cfg.Releases, acct.Sqid, app)
 	if err != nil {
