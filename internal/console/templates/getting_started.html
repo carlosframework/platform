@@ -22,7 +22,10 @@
 {{end}}</ol>
 </section>
 <style>
-.gs-card { margin: 1rem 0 1.5rem; }
+/* The card borrows .confirm-card's frame but not its 40rem cap: it sits
+   above the app list and spans the same width. Prose and the paste box
+   keep a readable measure inside it. */
+.gs-card { margin: 1rem 0 1.5rem; max-width: none; }
 .gs-card .sectionhead { margin: 0; }
 .gs-card .sectionhead form { margin: 0; }
 .gs-card .sectionhead button.linkish { min-height: 40px; min-width: 40px; }
@@ -31,8 +34,8 @@
 .gs-steps > li + li { border-top: 1px solid var(--rule); }
 .gs-steps .chip { margin: 0 0.4rem 0 0; }
 .gs-steps strong.gs-title { display: block; }
-.gs-steps p { margin: 0.35rem 0 0.75rem; }
-.gs-paste { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0.75rem; margin: 0 0 0.6rem; padding: 0.6rem; border: 1px solid var(--rule); border-radius: var(--rst-radius-sm); background: var(--rst-surface-2); }
+.gs-steps p { margin: 0.35rem 0 0.75rem; max-width: 65ch; }
+.gs-paste { max-width: 48rem; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0.75rem; margin: 0 0 0.6rem; padding: 0.6rem; border: 1px solid var(--rule); border-radius: var(--rst-radius-sm); background: var(--rst-surface-2); }
 .gs-paste code { background: transparent; padding: 0; white-space: normal; overflow-wrap: anywhere; font-size: 0.84rem; }
 .gs-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; }
 .gs-actions form { margin: 0; }
