@@ -95,6 +95,10 @@ func errshipFlush(ctx context.Context, s release.Store, pending map[applog.AppKe
 			}
 			if err := shipChunk(ctx, s, "errship", key, bodies[i]); err != nil {
 				log.Printf("agent: errship flush %s/%s: %v (%d records held)", k.Acct, k.App, err, len(recs)-done)
+				// The Put may have committed all the same; the next
+				// prune must walk and size the app, not skip on a total
+				// that leaves this chunk out (spec §3.5).
+				ledger.forget(k)
 				break
 			}
 			ledger.wrote(k, key, len(bodies[i]))

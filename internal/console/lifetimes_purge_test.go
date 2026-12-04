@@ -597,3 +597,103 @@ func TestPurgeKeepsDomainClaims(t *testing.T) {
 		wantClaimsKept(t, s.cfg.Releases, d.AccountSqid, d.App, "shop.example", "www.shop.example")
 	})
 }
+
+// ---- the hourly trash sweep over the record view (s3-polling-5 §3.4) ---------
+
+// trashedViewApp writes a headless app in acct holding the given keys and a
+// trash marker past release.TrashCooloff, then settles the bucket.
+func trashedViewApp(t *testing.T, w *witnessWorld, acct, app string, keys ...string) {
+	t.Helper()
+	ctx := context.Background()
+	for _, k := range keys {
+		if _, err := w.s.Put(ctx, "apps/"+acct+"/"+app+"/"+k, []byte("x"), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := release.TrashApp(ctx, w.s, acct, app, "paul@keymail.dev", w.now.Add(-release.TrashCooloff-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	settleObjects(t, w.root, w.now.Add(-time.Hour))
+}
+
+// An app holding nothing but its marker and logs/ has no record-family state
+// save the marker, and the view keeps it for that marker: the sweep over the
+// view nominates and purges it, without listing apps/.
+func TestTrashSweepViewMarkerAndLogsOnly(t *testing.T) {
+	w := newWitnessWorld(t)
+	ctx := context.Background()
+	acct := w.accts[2]
+	trashedViewApp(t, w, acct, "bare", "logs/2026-11-30/00.log")
+	st, ok := w.fx.srv.recordWalkStore(ctx, w.fx.srv.cfg.Releases)
+	if !ok {
+		t.Fatal("fixture: the record view did not vouch")
+	}
+	got, err := release.ExpiredTrashAppsByDirs(ctx, st, w.now)
+	if err != nil || len(got) != 1 || got[0].Account != acct || got[0].App != "bare" {
+		t.Fatalf("nominated %+v, %v; want %s/bare alone", got, err, acct)
+	}
+	w.s.wit.Reset()
+	w.fx.srv.trashSweep(ctx, w.now)
+	if n := w.s.wit.Counts()["ListObjectsV2 apps-flat"]; n != 0 {
+		t.Fatalf("the sweep listed apps/ flat %d times; want the view's nomination", n)
+	}
+	if tomb, err := release.ReadAppTombstone(ctx, w.s, acct, "bare"); err != nil || tomb != nil {
+		t.Fatalf("marker after the sweep = %+v, %v; want it purged", tomb, err)
+	}
+}
+
+// A snapshot that is not Complete (a malformed account manifest) does not
+// vouch: the sweep lists apps/ flat, as it did before the view, and still
+// purges what is due.
+func TestTrashSweepViewIncompleteFallsBack(t *testing.T) {
+	w := newWitnessWorld(t)
+	ctx := context.Background()
+	acct := w.accts[2]
+	trashedViewApp(t, w, acct, "bare", "logs/2026-11-30/00.log")
+	mkey := domains.AccountManifestKey(w.accts[3])
+	_, etag, err := w.s.Get(ctx, mkey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.s.Put(ctx, mkey, []byte("{not json"), etag); err != nil {
+		t.Fatal(err)
+	}
+	settleObjects(t, w.root, w.now.Add(-time.Hour))
+	w.s.wit.Reset()
+	w.fx.srv.trashSweep(ctx, w.now)
+	if got := w.fx.srv.viewUse.Load(); got != viewUseWalk {
+		t.Fatalf("view use = %d; want the walk (%d)", got, viewUseWalk)
+	}
+	if n := w.s.wit.Counts()["ListObjectsV2 apps-flat"]; n == 0 {
+		t.Fatal("the sweep did not list apps/ flat over an incomplete view")
+	}
+	if tomb, err := release.ReadAppTombstone(ctx, w.s, acct, "bare"); err != nil || tomb != nil {
+		t.Fatalf("marker after the sweep = %+v, %v; want it purged", tomb, err)
+	}
+}
+
+// The view only nominates. A snapshot still holding a marker that was
+// deleted live (a restore since the refresh) nominates the app, and the
+// purge's live re-read under the app lock refuses: nothing is deleted.
+func TestTrashSweepStaleViewRefusedLive(t *testing.T) {
+	w := newWitnessWorld(t)
+	ctx := context.Background()
+	acct := w.accts[2]
+	keep := "apps/" + acct + "/stale/channels/edge.json"
+	trashedViewApp(t, w, acct, "stale", "channels/edge.json")
+	st, ok := w.fx.srv.recordWalkStore(ctx, w.fx.srv.cfg.Releases)
+	if !ok {
+		t.Fatal("fixture: the record view did not vouch")
+	}
+	if err := w.s.Delete(ctx, release.AppTombstoneKey(acct, "stale")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := release.ExpiredTrashAppsByDirs(ctx, st, w.now)
+	if err != nil || len(got) != 1 || got[0].Account != acct || got[0].App != "stale" {
+		t.Fatalf("nominated %+v, %v; want the stale %s/stale alone", got, err, acct)
+	}
+	w.fx.srv.sweepTrashedApp(ctx, got[0], w.now)
+	if _, _, err := w.s.Get(ctx, keep); err != nil {
+		t.Fatalf("%s after the refused purge: %v; want it kept", keep, err)
+	}
+}

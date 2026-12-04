@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -39,6 +40,12 @@ var (
 	armedChangeWatch atomic.Pointer[release.ChangeWatch]
 	armedRecordView  atomic.Pointer[provision.RecordView]
 )
+
+// armedOverlayIndex is the process's one cache of instances-config/
+// listings over armedChangeWatch (S3 polling 5 design §3.2), handed to every
+// agent SyncExec pass (syncExecLocked). RunAgent sets it with the watch when
+// armed; nil, every pass lists as before. The root adopt Sync never sees it.
+var armedOverlayIndex atomic.Pointer[appconfig.OverlayIndex]
 
 // backstopFullDue is the backstop's request for the unrestricted full pass:
 // set after each Rebuild, taken by fastTick on the fast converge loop's own
@@ -69,6 +76,7 @@ func armChangeIndex(ctx context.Context, getenv func(string) string, open func(c
 	v := provision.NewRecordView(store, watch)
 	armedChangeWatch.Store(watch)
 	armedRecordView.Store(v)
+	armedOverlayIndex.Store(appconfig.NewOverlayIndex(watch, release.ChangeIndexBackstop))
 	log.Printf("agent: change index armed: record walks read the record view (backstop %s)", release.ChangeIndexBackstop)
 	return v
 }

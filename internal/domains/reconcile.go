@@ -73,6 +73,13 @@ type Config struct {
 	// that cannot verify must not destroy — and leaves the route-drop
 	// unguarded, which §1c explains and accepts.
 	ReleasePub ed25519.PublicKey
+	// Index is the apps/ index the pass keeps between passes (S3 polling 5
+	// design §3.3); Watch answers the process's change watch. With both, a
+	// usable watch and a store with ListTop, an idle pass reads its apps keys
+	// from the index and lists no apps/; nil either way, every pass lists
+	// apps/ flat as before.
+	Index *AppIndex
+	Watch func() *release.ChangeWatch
 }
 
 // Reconcile runs the spec §3 steps in order, idempotently: bucket account
@@ -106,6 +113,12 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	if err != nil {
 		return fmt.Errorf("domains: list accounts: %w", err)
 	}
+	if w := indexWatch(s, cfg); w != nil {
+		done, err := reconcileFromIndex(ctx, s, reg, cfg, w, acctKeys)
+		if done || err != nil {
+			return err
+		}
+	}
 	keys, err := s.List(ctx, "apps/")
 	if err != nil {
 		return fmt.Errorf("domains: list bucket: %w", err)
@@ -117,6 +130,90 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 
 	// --- 1. account materialization ------------------------------------------
 	known := materializeAccounts(ctx, s, acctKeys, reg)
+
+	return reconcileApps(ctx, s, reg, cfg, keys, known, routes, release.RequestClaimAutoPurge)
+}
+
+// indexWatch is the change watch the pass may read the app index through:
+// an index configured, a watch that is there and usable, and a store with
+// ListTop. nil means the flat walk, as before the index.
+func indexWatch(s release.Store, cfg Config) *release.ChangeWatch {
+	if cfg.Index == nil || cfg.Watch == nil {
+		return nil
+	}
+	w := cfg.Watch()
+	if w == nil || !w.Usable() {
+		return nil
+	}
+	if _, ok := release.AsTopLister(s); !ok {
+		return nil
+	}
+	return w
+}
+
+// reconcileFromIndex is the apps steps over the app index. They run first as
+// a plan over the index's keys; the index certifies only "nothing to do", so
+// a plan with no mutation ends the pass (done). A plan with any mutation is
+// discarded and the steps run live over a fresh flat apps/ listing, which
+// also rebuilds the index: the live pass decides everything afresh. When the
+// index cannot answer (done false, err nil), the caller walks flat.
+func reconcileFromIndex(ctx context.Context, s release.Store, reg *registry.Registry, cfg Config, w *release.ChangeWatch, acctKeys []string) (done bool, err error) {
+	now := cfg.Now()
+	keys, built, err := cfg.Index.Keys(ctx, s, w, now, release.ChangeIndexBackstop)
+	if err != nil {
+		log.Printf("domains: app index: %v; listing the bucket this pass", err)
+		return false, nil
+	}
+	if built {
+		log.Printf("domains: index build (%d keys)", len(keys))
+	}
+	routes, err := reg.List()
+	if err != nil {
+		return true, fmt.Errorf("domains: list routes: %w", err)
+	}
+
+	// --- 1. account materialization (live, never planned) --------------------
+	known := materializeAccounts(ctx, s, acctKeys, reg)
+
+	muts, err := planApps(ctx, s, reg, cfg, keys, known, routes)
+	if err != nil {
+		return true, err
+	}
+	if len(muts) == 0 {
+		return true, nil
+	}
+	log.Printf("domains: index plan has %d changes; reconciling from the bucket", len(muts))
+	// Always a fresh listing, even right after this pass's own build: the
+	// bucket may have moved while the plan ran.
+	if keys, err = cfg.Index.rebuild(ctx, s, w, now); err != nil {
+		return true, fmt.Errorf("domains: list bucket: %w", err)
+	}
+	log.Printf("domains: index build (%d keys)", len(keys))
+	if routes, err = reg.List(); err != nil { // the plan's steps worked on a copy; read afresh anyway
+		return true, fmt.Errorf("domains: list routes: %w", err)
+	}
+	return true, reconcileApps(ctx, s, reg, cfg, keys, known, routes, release.RequestClaimAutoPurge)
+}
+
+// reconcileApps is the part of a domains pass that depends on the apps
+// listing: steps 1c, 1b, 1d, 2 and 3, over keys (the apps/ listing), known
+// (the materialised accounts) and routes (the registry's rows, which the
+// steps stamp and shrink in place). The §1d auto-purge request goes through
+// purge (release.RequestClaimAutoPurge on the live pass). planApps runs the
+// same code over a recordingRegistry; its log lines then say "plan".
+func reconcileApps(ctx context.Context, s release.Store, reg appRegistry, cfg Config, keys []string, known map[string]bool, routes []registry.Route, purge func(ctx context.Context, s release.Store, acct, app string, now time.Time) error) error {
+	if cfg.AppsDomain == "" {
+		return nil // inert until configured
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	logf := log.Printf
+	if _, plan := reg.(*recordingRegistry); plan {
+		logf = func(format string, args ...any) {
+			log.Printf("domains: plan: "+strings.TrimPrefix(format, "domains: "), args...)
+		}
+	}
 
 	// --- 1c. trashed apps ----------------------------------------------------
 	// A valid trash marker (apps/<sqid>/<app>/deleted.json) is the owner's
@@ -149,7 +246,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		}
 		tomb, err := release.ReadAppTombstone(ctx, s, acct, app)
 		if err != nil {
-			log.Printf("domains: ignoring trash marker for %s/%s: %v", acct, app, err)
+			logf("domains: ignoring trash marker for %s/%s: %v", acct, app, err)
 			continue
 		}
 		if tomb == nil {
@@ -165,11 +262,11 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		if cfg.ReleasePub != nil {
 			flag, err := release.GetProduction(ctx, s, cfg.ReleasePub, acct, app)
 			if err != nil {
-				log.Printf("domains: cannot read the production flag for %s/%s — refusing to act on the trash marker: %v", acct, app, err)
+				logf("domains: cannot read the production flag for %s/%s — refusing to act on the trash marker: %v", acct, app, err)
 				continue
 			}
 			if flag != nil && flag.Production {
-				log.Printf("domains: trash marker on production app %s/%s — refusing to act on it; turn production off first", acct, app)
+				logf("domains: trash marker on production app %s/%s — refusing to act on it; turn production off first", acct, app)
 				continue
 			}
 		}
@@ -213,7 +310,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			continue
 		}
 		if err := reg.SetAccount(routes[i].Host, acct); err != nil {
-			log.Printf("domains: stamp account on %s: %v", routes[i].Host, err)
+			logf("domains: stamp account on %s: %v", routes[i].Host, err)
 			continue
 		}
 		routes[i].Account = acct
@@ -240,7 +337,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	if len(trashed) > 0 {
 		journaled, jerr := importJournalHosts(reg)
 		if jerr != nil {
-			log.Printf("domains: the import journal could not be read: %v (no route of a trashed app is removed this pass)", jerr)
+			logf("domains: the import journal could not be read: %v (no route of a trashed app is removed this pass)", jerr)
 		}
 		keptLive := routes[:0]
 		for _, rt := range routes {
@@ -255,23 +352,23 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			if rt.App != "" && trashed[appKey{release.RouteAccount(rt), rt.App}] != nil {
 				if jerr != nil || journaled[rt.Host] {
 					if jerr == nil {
-						log.Printf("domains: not removing route %s of trashed app %s yet: an import on it is still journaled", rt.Host, rt.App)
+						logf("domains: not removing route %s of trashed app %s yet: an import on it is still journaled", rt.Host, rt.App)
 					}
 					keptLive = append(keptLive, rt)
 					continue
 				}
 				deleted, err := reg.DeleteIfUnchanged(rt)
 				if err != nil {
-					log.Printf("domains: remove route %s of trashed app %s: %v", rt.Host, rt.App, err)
+					logf("domains: remove route %s of trashed app %s: %v", rt.Host, rt.App, err)
 					keptLive = append(keptLive, rt) // still there; try next pass
 					continue
 				}
 				if !deleted {
-					log.Printf("domains: not removing route %s of trashed app %s: the row changed since this pass listed it", rt.Host, rt.App)
+					logf("domains: not removing route %s of trashed app %s: the row changed since this pass listed it", rt.Host, rt.App)
 					keptLive = append(keptLive, rt) // judged again next pass, from a fresh list
 					continue
 				}
-				log.Printf("domains: removed route %s — app %s is in the trash", rt.Host, rt.App)
+				logf("domains: removed route %s — app %s is in the trash", rt.Host, rt.App)
 				continue
 			}
 			keptLive = append(keptLive, rt)
@@ -293,8 +390,8 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			if cfg.Now().Sub(tomb.DeletedAt) < release.TrashCooloff {
 				continue
 			}
-			if err := release.RequestClaimAutoPurge(ctx, s, k.acct, k.app, cfg.Now()); err != nil {
-				log.Printf("domains: request auto-purge %s/%s: %v", k.acct, k.app, err)
+			if err := purge(ctx, s, k.acct, k.app, cfg.Now()); err != nil {
+				logf("domains: request auto-purge %s/%s: %v", k.acct, k.app, err)
 			}
 		}
 	}
@@ -334,10 +431,10 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		}
 		nr := mintedRoute(host, k.app, k.acct, *src)
 		if err := reg.Upsert(nr); err != nil {
-			log.Printf("domains: mint %s: %v", host, err)
+			logf("domains: mint %s: %v", host, err)
 			continue
 		}
-		log.Printf("domains: minted platform domain %s (upstream %s)", host, src.Host)
+		logf("domains: minted platform domain %s (upstream %s)", host, src.Host)
 		routes = append(routes, nr)
 		byHost[host] = true
 		hasApex[k] = true
@@ -389,7 +486,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		// resolves the pointer to find that channel's tar), so those mint
 		// honestly.
 		if src.Kind != "static" {
-			log.Printf("domains: canary channel %s for app %s has no host: minting one needs a per-host canary instance (carlos canary), not an alias to stable — skipping", channel, app)
+			logf("domains: canary channel %s for app %s has no host: minting one needs a per-host canary instance (carlos canary), not an alias to stable — skipping", channel, app)
 			continue
 		}
 		host := fmt.Sprintf("%s.%s.%s.%s", name, app, acct, cfg.AppsDomain)
@@ -397,10 +494,10 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		nr.Channel = channel
 		nr.Canary = true
 		if err := reg.Upsert(nr); err != nil {
-			log.Printf("domains: mint canary %s: %v", host, err)
+			logf("domains: mint canary %s: %v", host, err)
 			continue
 		}
-		log.Printf("domains: minted canary domain %s (channel %s)", host, channel)
+		logf("domains: minted canary domain %s (channel %s)", host, channel)
 		routes = append(routes, nr)
 		byHost[host] = true
 	}
@@ -416,11 +513,11 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		if rt.Platform && rt.Canary && strings.HasPrefix(rt.Channel, "canary/") &&
 			!canaryChannels[appKey{release.RouteAccount(rt), rt.App}][rt.Channel] {
 			if err := reg.Delete(rt.Host); err != nil {
-				log.Printf("domains: remove retired canary route %s: %v", rt.Host, err)
+				logf("domains: remove retired canary route %s: %v", rt.Host, err)
 				kept = append(kept, rt) // still there; stamp it honestly below
 				continue
 			}
-			log.Printf("domains: removed retired canary route %s (channel %s)", rt.Host, rt.Channel)
+			logf("domains: removed retired canary route %s (channel %s)", rt.Host, rt.Channel)
 			continue
 		}
 		kept = append(kept, rt)
@@ -1347,7 +1444,7 @@ func certExpiry(path string) int64 {
 }
 
 // importJournalHosts is every host the registry's import journal holds.
-func importJournalHosts(reg *registry.Registry) (map[string]bool, error) {
+func importJournalHosts(reg appRegistry) (map[string]bool, error) {
 	js, err := reg.ImportJournals()
 	if err != nil {
 		return nil, err

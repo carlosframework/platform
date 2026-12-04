@@ -18,6 +18,7 @@ type hookStore struct {
 	mu         sync.Mutex
 	failPut    map[string]int
 	failDelete map[string]int
+	failGet    map[string]int
 	onDelete   func(key string)
 	// onGet runs before each Get: how a test changes the bucket between two
 	// reads of one request (Task 8's ErrNotTrashed test).
@@ -28,6 +29,9 @@ type hookStore struct {
 func (h *hookStore) Get(ctx context.Context, key string) ([]byte, string, error) {
 	if h.onGet != nil {
 		h.onGet(key)
+	}
+	if h.fails(h.failGet, key) {
+		return nil, "", errors.New("hookStore: get refused")
 	}
 	return h.Store.Get(ctx, key)
 }

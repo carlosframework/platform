@@ -60,6 +60,7 @@ func (s *bucketShapedDirStore) ListDirs(ctx context.Context, prefix string) ([]s
 // on and counts requests; nothing written here is counted.
 type witnessWorld struct {
 	s      *bucketShapedDirStore
+	root   string // the DirStore's root
 	accts  []string
 	apps   [][2]string // account, app
 	hosts  []string
@@ -81,7 +82,7 @@ func newWitnessWorldIn(t *testing.T, region string, remote int) *witnessWorld {
 	root := t.TempDir()
 	d := release.NewDirStore(root)
 	d.EnableChangeIndex()
-	w := &witnessWorld{s: newBucketShapedDirStore(d), now: time.Now().UTC(), region: region}
+	w := &witnessWorld{s: newBucketShapedDirStore(d), root: root, now: time.Now().UTC(), region: region}
 	ctx := context.Background()
 	for i := range 4 {
 		id := int64(i + 1)
@@ -385,4 +386,97 @@ func TestRequestWitnessAliasLabelCounts(t *testing.T) {
 		"GetObject apps":        8, // the 2 records behind each shared label
 		"GetObject slots":       8, // baseline 2026-11-27; part 4 lowers slots
 	})
+}
+
+// topWitnessStore is the bucket-shaped store with the S3 store's ListTop
+// (release.TopLister): one delimited ListObjectsV2 per call, counted through
+// the DirStore's own ListDirs and answered as S3 would.
+type topWitnessStore struct {
+	*bucketShapedDirStore
+	root string
+}
+
+func (s *topWitnessStore) ListTop(ctx context.Context, prefix string) (files, dirs []string, err error) {
+	if _, err := s.DirStore.ListDirs(ctx, prefix); err != nil {
+		return nil, nil, err
+	}
+	return requestwitness.TopLevel(s.root, prefix)
+}
+
+// The domains reconcile, armed as domainsLoop arms it (armDomainsIndex):
+// cold, one flat apps/ walk (the build); warm and idle, no apps/ listing;
+// one moved app, at most 2 listings. Disarmed, the flat walk every pass.
+func TestRequestWitnessDomainsReconcile(t *testing.T) {
+	w := newWitnessWorld(t)
+	armView(t, w.s)
+	ctx := context.Background()
+	s := &topWitnessStore{bucketShapedDirStore: w.s, root: w.root}
+	reg := restartTestRegistry(t)
+	t.Setenv("CARLOS_CHANGE_INDEX", "read")
+	cfg := domains.Config{AppsDomain: "oncarlos.test", Now: time.Now}
+	armDomainsIndex(&cfg, os.Getenv)
+	if cfg.Index == nil || cfg.Watch == nil {
+		t.Fatal("armed, the domains pass has no app index")
+	}
+	// The agent's tick polls the watch before the domains loop's first pass.
+	if _, err := armedChangeWatch.Load().Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	all, err := w.s.DirStore.List(ctx, "apps/")
+	if err != nil || len(all) == 0 {
+		t.Fatalf("fixture: apps/ = %d keys, %v", len(all), err)
+	}
+	pages := (len(all) + 999) / 1000
+	pass := func(cfg domains.Config) map[string]int {
+		t.Helper()
+		w.s.wit.Reset()
+		if err := domains.Reconcile(ctx, s, reg, cfg); err != nil {
+			t.Fatal(err)
+		}
+		return w.s.wit.Counts()
+	}
+	unchanged := map[string]int{
+		"GetObject control":      1, // the change index poll
+		"ListObjectsV2 accounts": 1, // accounts/, as today
+		"GetObject accounts":     4, // 4 account manifests, as today
+	}
+
+	cold := pass(cfg)
+	if got := cold["ListObjectsV2 apps-flat"]; got == 0 || got != pages {
+		t.Fatalf("cold: %d flat apps/ pages, want the fixture's %d", got, pages)
+	}
+	requestwitness.Require(t, "domains reconcile cold", cold, map[string]int{
+		"GetObject control":       1,
+		"ListObjectsV2 accounts":  1,
+		"GetObject accounts":      4,
+		"ListObjectsV2 apps-flat": pages, // the build
+	})
+	requestwitness.Require(t, "domains reconcile warm idle", pass(cfg), unchanged)
+
+	a := w.apps[0]
+	w.putJSON(t, "apps/"+a[0]+"/"+a[1]+"/channels/canary/beta.json", map[string]any{})
+	moved := pass(cfg)
+	if n := moved["ListObjectsV2 apps"]; n == 0 || n > 2 {
+		t.Fatalf("one moved app: %d listings, want 1 or 2", n)
+	}
+	requestwitness.Require(t, "domains reconcile one moved app", moved, map[string]int{
+		"GetObject control":      1,
+		"ListObjectsV2 accounts": 1,
+		"GetObject accounts":     4,
+		"ListObjectsV2 apps":     2, // the app's one level, then its channels/canary/
+	})
+	requestwitness.Require(t, "domains reconcile warm idle again", pass(cfg), unchanged)
+
+	t.Setenv("CARLOS_CHANGE_INDEX", "")
+	flat := domains.Config{AppsDomain: "oncarlos.test", Now: time.Now}
+	armDomainsIndex(&flat, os.Getenv)
+	if flat.Index != nil {
+		t.Fatal("disarmed, the domains pass has an app index")
+	}
+	for i := range 2 {
+		got := pass(flat)
+		if got["ListObjectsV2 apps-flat"] != pages || got["ListObjectsV2 apps"] != 0 {
+			t.Fatalf("disarmed pass %d: %v, want the flat walk", i+1, got)
+		}
+	}
 }

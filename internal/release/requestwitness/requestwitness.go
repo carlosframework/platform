@@ -10,8 +10,12 @@
 package requestwitness
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -30,7 +34,7 @@ type Counter interface {
 // Counts misses nothing a Counter holds.
 var (
 	Ops     = []string{"GetObject", "PutObject", "ListObjectsV2", "DeleteObject", "DeleteObjects"}
-	Classes = []s3meter.Class{s3meter.ClassSlots, s3meter.ClassApps, s3meter.ClassAccounts, s3meter.ClassMetrics, s3meter.ClassControl, s3meter.ClassOther}
+	Classes = []s3meter.Class{s3meter.ClassSlots, s3meter.ClassApps, s3meter.ClassAppsFlat, s3meter.ClassAccounts, s3meter.ClassMetrics, s3meter.ClassControl, s3meter.ClassOther}
 )
 
 // Witness reads one store's request counts and the prefixes its ListDirs
@@ -109,4 +113,57 @@ func Require(t testing.TB, reader string, got, want map[string]int) {
 		fmt.Fprintf(&b, "\n  %-28s got %5d want %5d", k, got[k], want[k])
 	}
 	t.Fatalf("%s: requests differ from the pins:%s", reader, b.String())
+}
+
+// TopLevel is what an S3 Delimiter:"/" listing of prefix answers over a
+// DirStore rooted at root, read off the filesystem and counted nowhere: the
+// objects at that level (files) and the child prefixes that hold at least one
+// object (dirs; an emptied directory a DirStore leaves behind is no S3
+// prefix). A test adapter's ListTop answers with it and counts its one
+// request through the store's own ListDirs.
+func TopLevel(root, prefix string) (files, dirs []string, err error) {
+	if prefix != "" && !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	dir := filepath.Join(root, filepath.FromSlash(strings.TrimSuffix(prefix, "/")))
+	ents, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, e := range ents {
+		name := e.Name()
+		switch {
+		case e.IsDir() && strings.HasPrefix(name, ".carlos-write-"):
+		case e.IsDir():
+			if holdsObject(filepath.Join(dir, name)) {
+				dirs = append(dirs, prefix+name+"/")
+			}
+		case !strings.HasSuffix(name, ".tmp"):
+			files = append(files, prefix+name)
+		}
+	}
+	slices.Sort(files)
+	slices.Sort(dirs)
+	return files, dirs, nil
+}
+
+// holdsObject reports whether any object sits anywhere under dir.
+func holdsObject(dir string) bool {
+	found := errors.New("found")
+	err := filepath.WalkDir(dir, func(p string, e fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if e.IsDir() && strings.HasPrefix(e.Name(), ".carlos-write-") {
+			return filepath.SkipDir
+		}
+		if !e.IsDir() && !strings.HasSuffix(p, ".tmp") {
+			return found
+		}
+		return nil
+	})
+	return err == found
 }

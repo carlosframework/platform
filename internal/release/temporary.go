@@ -76,16 +76,78 @@ func ExpiredTrashApps(ctx context.Context, s Store, now time.Time) ([]TrashedApp
 			continue
 		}
 		tomb, err := ReadAppTombstone(ctx, s, parts[1], parts[2])
-		if err != nil || tomb == nil {
-			if err != nil {
-				log.Printf("release: the trash sweep skips %s: %v", key, err)
-			}
-			continue
+		if a, ok := expiredFromMarker(parts[1], parts[2], tomb, err, now); ok {
+			out = append(out, a)
 		}
-		if now.Sub(tomb.DeletedAt) < TrashCooloff {
-			continue
-		}
-		out = append(out, TrashedApp{Account: parts[1], App: parts[2], DeletedAt: tomb.DeletedAt})
 	}
 	return out, nil
+}
+
+// ExpiredTrashAppsByDirs is ExpiredTrashApps by directory: ListDirs("apps/"),
+// then ListDirs("apps/<a>/") for each account, and each app's marker, with
+// the same validation, logging and TrashCooloff filter. The console runs it
+// over its record view's snapshot store, where every one of those reads is
+// answered from the snapshot with no request (s3-polling-5 spec §3.4).
+//
+// The record view helpers warn that the snapshot's ListDirs names only apps
+// with record-family state, so it must never reach an app enumerator
+// (console/recordview.go). This enumerator is the exception that warning
+// allows: it looks only for apps with a trash marker, the marker is part of
+// the record family the view reads for every app, and an app holding one is
+// never dropped from it, so every app with a marker is in the snapshot. A
+// stale snapshot can still nominate an app whose marker is gone or miss a
+// new one; the purge re-reads the marker live under the app lock, which
+// decides, and a missed marker waits for the next refresh.
+func ExpiredTrashAppsByDirs(ctx context.Context, s Store, now time.Time) ([]TrashedApp, error) {
+	accts, err := s.ListDirs(ctx, "apps/")
+	if err != nil {
+		return nil, err
+	}
+	var out []TrashedApp
+	for _, ad := range accts {
+		acct, ok := dirChild("apps/", ad)
+		if !ok {
+			continue
+		}
+		apps, err := s.ListDirs(ctx, ad)
+		if err != nil {
+			return nil, err
+		}
+		for _, d := range apps {
+			app, ok := dirChild(ad, d)
+			if !ok {
+				continue
+			}
+			tomb, err := ReadAppTombstone(ctx, s, acct, app)
+			if a, ok := expiredFromMarker(acct, app, tomb, err, now); ok {
+				out = append(out, a)
+			}
+		}
+	}
+	return out, nil
+}
+
+// dirChild is the one directory name ListDirs(parent) answered as dir.
+func dirChild(parent, dir string) (string, bool) {
+	name, ok := strings.CutPrefix(dir, parent)
+	if !ok {
+		return "", false
+	}
+	name, ok = strings.CutSuffix(name, "/")
+	return name, ok && name != "" && !strings.Contains(name, "/")
+}
+
+// expiredFromMarker is both enumerators' filter for one app's marker read
+// (ReadAppTombstone's result): an app is nominated when its marker reads
+// valid and is past TrashCooloff at now. A marker that will not validate is
+// logged and skipped, never acted on; an absent one is skipped.
+func expiredFromMarker(acct, app string, tomb *AppTombstone, err error, now time.Time) (TrashedApp, bool) {
+	if err != nil {
+		log.Printf("release: the trash sweep skips %s: %v", AppTombstoneKey(acct, app), err)
+		return TrashedApp{}, false
+	}
+	if tomb == nil || now.Sub(tomb.DeletedAt) < TrashCooloff {
+		return TrashedApp{}, false
+	}
+	return TrashedApp{Account: acct, App: app, DeletedAt: tomb.DeletedAt}, true
 }

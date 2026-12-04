@@ -143,8 +143,8 @@ func TestMeterCountsListPages(t *testing.T) {
 	if got := s.Ops["ListObjectsV2"]; got != 3 {
 		t.Errorf(`Ops["ListObjectsV2"] = %d, want 3`, got)
 	}
-	if got := s.ByClass[s3meter.ClassApps]["ListObjectsV2"]; got != 3 {
-		t.Errorf(`ByClass[apps]["ListObjectsV2"] = %d, want 3: class from the request Prefix`, got)
+	if got := s.ByClass[s3meter.ClassAppsFlat]["ListObjectsV2"]; got != 3 {
+		t.Errorf(`ByClass[apps-flat]["ListObjectsV2"] = %d, want 3: class from the request Prefix and Delimiter`, got)
 	}
 }
 
@@ -240,8 +240,141 @@ func TestSnapshotLine(t *testing.T) {
 		},
 	}
 	want := "s3 requests: GET 10 HEAD 3 LIST 3 PUT 4 DELETE 2 other 5 (slots 7, apps 2, accounts 1, metrics 0, control 1, other 2)"
-	if got := s.Line(); got != want {
-		t.Errorf("Line() =\n  %s\nwant\n  %s", got, want)
+	if got := s.Line(); !strings.HasPrefix(got, want) {
+		t.Errorf("Line() =\n  %s\nwant it to start\n  %s", got, want)
+	}
+}
+
+// TestClassOfListInput: a flat listing of exactly apps/ is apps-flat, the
+// same prefix with a delimiter is apps, and keys and list prefixes below an
+// app fall in the finer Tier 1 classes alike.
+func TestClassOfListInput(t *testing.T) {
+	list := func(prefix, delimiter string) any {
+		in := &awss3.ListObjectsV2Input{Bucket: aws.String("dep"), Prefix: aws.String(prefix)}
+		if delimiter != "" {
+			in.Delimiter = aws.String(delimiter)
+		}
+		return in
+	}
+	for i, tc := range []struct {
+		in   any
+		want s3meter.Class
+	}{
+		{list("apps/", ""), s3meter.ClassAppsFlat},
+		{list("apps/", "/"), s3meter.ClassApps},
+		{&awss3.ListObjectVersionsInput{Bucket: aws.String("dep"), Prefix: aws.String("apps/")}, s3meter.ClassAppsFlat},
+		{&awss3.ListObjectVersionsInput{Bucket: aws.String("dep"), Prefix: aws.String("apps/"), Delimiter: aws.String("/")}, s3meter.ClassApps},
+		// An object operation on the key apps/ is not a listing.
+		{&awss3.GetObjectInput{Bucket: aws.String("dep"), Key: aws.String("apps/")}, s3meter.ClassApps},
+		{&awss3.HeadObjectInput{Bucket: aws.String("dep"), Key: aws.String("apps/")}, s3meter.ClassApps},
+		{&awss3.PutObjectInput{Bucket: aws.String("dep"), Key: aws.String("apps/")}, s3meter.ClassApps},
+		{&awss3.DeleteObjectInput{Bucket: aws.String("dep"), Key: aws.String("apps/")}, s3meter.ClassApps},
+		{list("apps/a/b/instances/", ""), s3meter.ClassAppsRecords},
+		{&awss3.GetObjectInput{Bucket: aws.String("dep"), Key: aws.String("apps/a/b/sidecars/x")}, s3meter.ClassAppsRecords},
+		{list("apps/a/b/instances-config/", ""), s3meter.ClassAppsConfig},
+		{list("apps/a/b/logs/annie/2026112812/", ""), s3meter.ClassAppsLogs},
+		{list("apps/a/b/errors/", ""), s3meter.ClassAppsLogs},
+		{list("db-reads/queue/eu/2026120101/", ""), s3meter.ClassDBReads},
+		{list("apps/a/b/channels/", ""), s3meter.ClassApps},
+	} {
+		if got := s3meter.ClassOfInput(tc.in); got != tc.want {
+			t.Errorf("case %d: class of %T = %q, want %q", i, tc.in, got, tc.want)
+		}
+	}
+}
+
+// TestDataBucketClass: a request to a bucket other than the registered
+// deployment bucket is data; with no deployment bucket registered nothing
+// is.
+func TestDataBucketClass(t *testing.T) {
+	s3meter.SetDeploymentBucket("")
+	t.Cleanup(func() { s3meter.SetDeploymentBucket("") })
+	data := &awss3.GetObjectInput{Bucket: aws.String("carlos-data-ie"), Key: aws.String("instances/h/x")}
+	app := &awss3.GetObjectInput{Bucket: aws.String("dep"), Key: aws.String("apps/bab/shop/config.json")}
+	if got := s3meter.ClassOfInput(data); got != s3meter.ClassOther {
+		t.Errorf("before SetDeploymentBucket: data-bucket GET is %q, want %q", got, s3meter.ClassOther)
+	}
+	if got := s3meter.ClassOfInput(app); got != s3meter.ClassApps {
+		t.Errorf("before SetDeploymentBucket: app GET is %q, want %q", got, s3meter.ClassApps)
+	}
+	s3meter.SetDeploymentBucket("dep")
+	if got := s3meter.ClassOfInput(data); got != s3meter.ClassData {
+		t.Errorf("data-bucket GET is %q, want %q", got, s3meter.ClassData)
+	}
+	if got := s3meter.ClassOfInput(app); got != s3meter.ClassApps {
+		t.Errorf("deployment-bucket app GET is %q, want %q", got, s3meter.ClassApps)
+	}
+}
+
+// TestLabelCounts: a labelled client's attempts count under its label and
+// in the unlabelled totals, and the label applied twice counts once.
+func TestLabelCounts(t *testing.T) {
+	var mu sync.Mutex
+	lists := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		lists++
+		n := lists
+		mu.Unlock()
+		if n == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprint(w, `<Error><Code>InternalError</Code><Message>try again</Message></Error>`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprint(w, `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>b</Name><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>`)
+	}))
+	defer srv.Close()
+	s3meter.Take()
+
+	c := meteredClient(srv, s3meter.Label("litestream"), s3meter.Label("litestream"))
+	if _, err := c.ListObjectsV2(context.Background(), &awss3.ListObjectsV2Input{
+		Bucket: aws.String("b"), Prefix: aws.String("instances/h/"),
+	}); err != nil {
+		t.Fatalf("ListObjectsV2: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if lists != 2 {
+		t.Fatalf("server saw %d LISTs, want 2 (one failure, one retry)", lists)
+	}
+	s := s3meter.Take()
+	if got := s.ByLabel["litestream"]["ListObjectsV2"]; got != 2 {
+		t.Errorf(`ByLabel["litestream"]["ListObjectsV2"] = %d, want 2`, got)
+	}
+	if got := s.Ops["ListObjectsV2"]; got != 2 {
+		t.Errorf(`Ops["ListObjectsV2"] = %d, want 2: labelled requests stay in the totals`, got)
+	}
+}
+
+// TestLineListsAndPuts: the line keeps today's text, then LISTs and PUTs
+// by the full class list, then each label's group.
+func TestLineListsAndPuts(t *testing.T) {
+	s := s3meter.Snapshot{
+		Ops: map[string]uint64{"GetObject": 1, "ListObjectsV2": 5, "PutObject": 2},
+		ByClass: map[s3meter.Class]map[string]uint64{
+			s3meter.ClassApps:        {"ListObjectsV2": 1},
+			s3meter.ClassAppsFlat:    {"ListObjectsV2": 2},
+			s3meter.ClassAppsRecords: {"GetObject": 1},
+			s3meter.ClassDBReads:     {"ListObjectsV2": 1},
+			s3meter.ClassData:        {"ListObjectsV2": 1, "PutObject": 2},
+		},
+		ByLabel: map[string]map[string]uint64{"litestream": {"ListObjectsV2": 2}},
+	}
+	line := s.Line()
+	// apps-records reads count under apps in today's GET+HEAD group.
+	if want := "s3 requests: GET 1 HEAD 0 LIST 5 PUT 2 DELETE 0 other 0 (slots 0, apps 1, accounts 0, metrics 0, control 0, other 0)"; !strings.HasPrefix(line, want) {
+		t.Errorf("Line() =\n  %s\nwant it to start\n  %s", line, want)
+	}
+	for _, want := range []string{
+		" lists (slots 0, apps 1, apps-flat 2,",
+		" lists (slots 0, apps 1, apps-flat 2, apps-records 0, apps-config 0, apps-logs 0, accounts 0, metrics 0, control 0, dbreads 1, data 1, other 0)",
+		" puts (slots 0, apps 0, apps-flat 0, apps-records 0, apps-config 0, apps-logs 0, accounts 0, metrics 0, control 0, dbreads 0, data 2, other 0)",
+		" litestream (GET 0 LIST 2 PUT 0 DELETE 0)",
+	} {
+		if !strings.Contains(line, want) {
+			t.Errorf("Line() =\n  %s\nwant it to contain\n  %s", line, want)
+		}
 	}
 }
 
@@ -282,7 +415,7 @@ func TestLogEveryWritesOneLinePerInterval(t *testing.T) {
 			t.Fatalf("HeadObject: %v", err)
 		}
 		want := s3meter.Peek().Line()
-		if want != "s3 requests: GET 1 HEAD 1 LIST 0 PUT 0 DELETE 0 other 0 (slots 0, apps 1, accounts 0, metrics 0, control 1, other 0)" {
+		if !strings.HasPrefix(want, "s3 requests: GET 1 HEAD 1 LIST 0 PUT 0 DELETE 0 other 0 (slots 0, apps 1, accounts 0, metrics 0, control 1, other 0)") {
 			t.Fatalf("Peek().Line() = %q: the two requests were not counted as expected", want)
 		}
 
@@ -305,8 +438,8 @@ func TestLogEveryWritesOneLinePerInterval(t *testing.T) {
 		<-time.After(time.Hour)
 		synctest.Wait()
 		zeros := "s3 requests: GET 0 HEAD 0 LIST 0 PUT 0 DELETE 0 other 0 (slots 0, apps 0, accounts 0, metrics 0, control 0, other 0)"
-		if got := logged(); !slices.Equal(got, []string{want, zeros}) {
-			t.Fatalf("after two hours: logged %q, want %q then %q", got, want, zeros)
+		if got := logged(); len(got) != 2 || got[0] != want || !strings.HasPrefix(got[1], zeros) {
+			t.Fatalf("after two hours: logged %q, want %q then a line starting %q", got, want, zeros)
 		}
 
 		cancel()
@@ -416,6 +549,50 @@ func f(cfg any) {
 	for _, b := range bad {
 		t.Errorf("%s: S3 client without the request meter (pass s3compat.Options() or s3meter.Option())", b)
 	}
+
+	// The lease hands Litestream the meter and the litestream label, so its
+	// listings show apart from the moves pass's in the hourly line.
+	t.Run("litestream label", func(t *testing.T) {
+		name := filepath.Join(root, "internal", "lease", "endpoint.go")
+		f, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sets := 0
+		ast.Inspect(f, func(n ast.Node) bool {
+			as, ok := n.(*ast.AssignStmt)
+			if !ok || len(as.Lhs) != 1 {
+				return true
+			}
+			if sel, ok := as.Lhs[0].(*ast.SelectorExpr); !ok || sel.Sel.Name != "ClientOptions" {
+				return true
+			}
+			sets++
+			meter, label := false, false
+			ast.Inspect(as.Rhs[0], func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				switch {
+				case isSelector(call.Fun, "s3meter", "Option"):
+					meter = true
+				case isSelector(call.Fun, "s3meter", "Label") && len(call.Args) == 1:
+					if lit, ok := call.Args[0].(*ast.BasicLit); ok && lit.Value == `"litestream"` {
+						label = true
+					}
+				}
+				return true
+			})
+			if !meter || !label {
+				t.Errorf("%s: Litestream ClientOptions without s3meter.Option() and s3meter.Label(\"litestream\")", name)
+			}
+			return true
+		})
+		if sets == 0 {
+			t.Fatalf("%s sets no ClientOptions: the scan is not seeing the Litestream client", name)
+		}
+	})
 }
 
 const s3ServicePath = "github.com/aws/aws-sdk-go-v2/service/s3"

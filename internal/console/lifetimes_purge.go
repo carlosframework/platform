@@ -175,7 +175,17 @@ func (s *Server) trashSweep(ctx context.Context, now time.Time) {
 	if err := s.sweepDemoStrays(ctx); err != nil {
 		jobFailed(ctx, err)
 	}
-	apps, err := release.ExpiredTrashApps(ctx, s.cfg.Releases, now)
+	// With the record view armed and vouching, the apps are nominated from
+	// its snapshot with no request (s3-polling-5 spec §3.4); otherwise from
+	// the flat listing of apps/, as before. Either way only a nomination:
+	// sweepTrashedApp re-reads each marker live under the app lock.
+	var apps []release.TrashedApp
+	var err error
+	if st, ok := s.recordWalkStore(ctx, s.cfg.Releases); ok {
+		apps, err = release.ExpiredTrashAppsByDirs(ctx, st, now)
+	} else {
+		apps, err = release.ExpiredTrashApps(ctx, s.cfg.Releases, now)
+	}
 	if err != nil {
 		log.Printf("console: trash sweep: list the trash: %v", err)
 		jobFailed(ctx, fmt.Errorf("trash sweep: list the trash: %w", err))

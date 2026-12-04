@@ -135,6 +135,55 @@ func HasAccountListDirs(s Store) bool {
 // BucketShapedListDirs: rebasing keeps the shape of the store underneath.
 func (p prefixStore) BucketShapedListDirs() bool { return HasBucketListDirs(p.Store) }
 
+// TopLister is the optional one-level listing: ListTop(prefix) is one
+// Delimiter:"/" listing of prefix (one request per page), answering the
+// objects at that level (files, full keys) and its child directories (dirs,
+// full prefixes ending in "/", S3 CommonPrefixes). A prefix that does not end
+// in "/" is treated as though it did. Optional, because DirStore's delimiter
+// listing walks its root and costs more than one List; a store without it is
+// read the old way.
+type TopLister interface {
+	ListTop(ctx context.Context, prefix string) (files, dirs []string, err error)
+}
+
+// AsTopLister is s's ListTop, if it has one. A prefix store answers with the
+// store beneath it, rebased: a method on prefixStore itself would claim the
+// capability over a DirStore too.
+func AsTopLister(s Store) (TopLister, bool) {
+	if p, ok := s.(prefixStore); ok {
+		inner, ok := AsTopLister(p.Store)
+		if !ok {
+			return nil, false
+		}
+		return prefixTopLister{inner: inner, base: p.base}, true
+	}
+	t, ok := s.(TopLister)
+	return t, ok
+}
+
+// prefixTopLister is ListTop through a prefixStore: rebase the query, strip
+// the base off every result, as prefixStore.List does.
+type prefixTopLister struct {
+	inner TopLister
+	base  string
+}
+
+func (p prefixTopLister) ListTop(ctx context.Context, prefix string) (files, dirs []string, err error) {
+	files, dirs, err = p.inner.ListTop(ctx, p.base+prefix)
+	if err != nil {
+		return nil, nil, err
+	}
+	for i := range files {
+		files[i] = strings.TrimPrefix(files[i], p.base)
+	}
+	for i := range dirs {
+		dirs[i] = strings.TrimPrefix(dirs[i], p.base)
+	}
+	return files, dirs, nil
+}
+
+var _ TopLister = (*S3Store)(nil)
+
 // AtomicConditionalStore is the optional half of Store that promises its
 // Put's ifMatch is checked and applied as one step against every writer,
 // in any process: a write whose etag has moved is refused whoever moved it.
@@ -937,7 +986,7 @@ func (d *DirStore) ListDirs(_ context.Context, prefix string) ([]string, error) 
 		prefix += "/"
 	}
 	dirs, err := d.listDirsRaw(prefix)
-	d.Requests.countList(prefix, len(dirs))
+	d.Requests.countDirs(prefix, len(dirs))
 	return dirs, err
 }
 
@@ -1488,6 +1537,34 @@ func (s *S3Store) ListDirsWithCount(ctx context.Context, prefix string) ([]strin
 	}
 	sort.Strings(out)
 	return out, requests, nil
+}
+
+// ListTop is the Delimiter:"/" listing of one level, paged: Contents are
+// the objects at that level, CommonPrefixes its child directories.
+func (s *S3Store) ListTop(ctx context.Context, prefix string) (files, dirs []string, err error) {
+	if prefix != "" && !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	p := awss3.NewListObjectsV2Paginator(s.Client, &awss3.ListObjectsV2Input{
+		Bucket:    &s.Bucket,
+		Prefix:    &prefix,
+		Delimiter: aws.String("/"),
+	})
+	for p.HasMorePages() {
+		page, err := p.NextPage(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, o := range page.Contents {
+			files = append(files, aws.ToString(o.Key))
+		}
+		for _, cp := range page.CommonPrefixes {
+			dirs = append(dirs, aws.ToString(cp.Prefix))
+		}
+	}
+	sort.Strings(files)
+	sort.Strings(dirs)
+	return files, dirs, nil
 }
 
 func (s *S3Store) Delete(ctx context.Context, key string) error {

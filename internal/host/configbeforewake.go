@@ -239,6 +239,12 @@ func syncExecLocked(ctx, ackCtx context.Context, keep func(registry.Route) bool,
 	if keep != nil {
 		opts = append(opts, appconfig.WithRouteFilter(keep))
 	}
+	// Armed (CARLOS_CHANGE_INDEX=read), every pass the agent runs (fast,
+	// hourly and wake) serves the instance overlay listings from the one
+	// index; disarmed, no option and every pass lists as before.
+	if ix := armedOverlayIndex.Load(); ix != nil {
+		opts = append(opts, appconfig.WithOverlayIndex(ix))
+	}
 	opts = append(opts, more...)
 	for _, cfg := range writes {
 		opts = append(opts, appconfig.WithHostWrite(cfg))

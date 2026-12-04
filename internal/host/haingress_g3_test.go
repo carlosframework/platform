@@ -76,9 +76,8 @@ func g3StartupFixture(t *testing.T) (*g3StartupStore, *provision.RecordView) {
 			t.Fatal(err)
 		}
 	}
-	oldWatch, oldView := armedChangeWatch.Load(), armedRecordView.Load()
+	keepChangeIndex(t)
 	v := armChangeIndex(t.Context(), admissionEnv, func(context.Context) (release.Store, error) { return s, nil })
-	t.Cleanup(func() { armedChangeWatch.Store(oldWatch); armedRecordView.Store(oldView) })
 	if v == nil {
 		t.Fatal("view not armed")
 	}

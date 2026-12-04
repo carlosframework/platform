@@ -550,8 +550,8 @@ func TestGatesDueWhenWatchUnusable(t *testing.T) {
 	if _, err := w.Poll(context.Background()); err == nil {
 		t.Fatal("fixture: a watch over a store with no conditional read polled cleanly")
 	}
-	armedChangeWatch.Store(w)
-	t.Cleanup(func() { armedChangeWatch.Store(nil) })
+	changeIndexGlobals{watch: w}.restore()
+	t.Cleanup(clearChangeIndex)
 	ctx := context.Background()
 	clock := newGateClock()
 

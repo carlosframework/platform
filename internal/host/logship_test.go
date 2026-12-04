@@ -344,3 +344,11 @@ func TestLogshipConflictWithOtherContentHolds(t *testing.T) {
 		t.Fatal("the existing object was overwritten")
 	}
 }
+
+// TestLogshipUploadErrorForgetsLedger: see requireUploadErrorForgetsLedger.
+func TestLogshipUploadErrorForgetsLedger(t *testing.T) {
+	t.Parallel()
+	requireUploadErrorForgetsLedger(t, applog.FamilyLogs, func(ctx context.Context, s release.Store, f *pruneFixture, l *pruneLedger, at time.Time) {
+		logshipFlush(ctx, s, map[applog.AppKey][]applog.Record{f.k: {{TS: at, Box: "box1", Seq: 99, Msg: "hello"}}}, l)
+	})
+}

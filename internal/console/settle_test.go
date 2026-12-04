@@ -82,7 +82,7 @@ func TestBucketEvidenceIgnoresTrashMarkers(t *testing.T) {
 	if !bucketEvidence([]string{"apps/bab/tmp-a/deleted.json", "apps/bab/kass/channels/stable.json"}) {
 		t.Error("one real key is evidence")
 	}
-	if isTrashMarkerKey("apps/bab/tmp-a/sub/deleted.json") {
+	if release.IsTrashMarkerKey("apps/bab/tmp-a/sub/deleted.json") {
 		t.Error("a deleted.json below the app prefix is not the marker")
 	}
 }

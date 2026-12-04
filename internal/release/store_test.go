@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -441,6 +443,85 @@ func TestDirStorePutAt(t *testing.T) {
 	}
 	if _, at, err := d.PutAt(context.Background(), "b/head.json", []byte("2"), "stale"); err == nil || !at.IsZero() {
 		t.Fatalf("a lost condition: %v %v, want an error and no time", at, err)
+	}
+}
+
+// TestS3StoreListTop: one level of the tree in one delimited listing per
+// page: the objects at that level and the child directories, paged.
+func TestS3StoreListTop(t *testing.T) {
+	var pages int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pages++
+		q := r.URL.Query()
+		if q.Get("delimiter") != "/" || q.Get("prefix") != "apps/bab/shop/" {
+			t.Errorf("request %d: delimiter %q prefix %q, want / and apps/bab/shop/", pages, q.Get("delimiter"), q.Get("prefix"))
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		if pages == 1 {
+			fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>b</Name><KeyCount>2</KeyCount><IsTruncated>true</IsTruncated>
+  <NextContinuationToken>tok</NextContinuationToken>
+  <Contents><Key>apps/bab/shop/admission.json</Key><Size>1</Size></Contents>
+  <CommonPrefixes><Prefix>apps/bab/shop/channels/</Prefix></CommonPrefixes>
+</ListBucketResult>`)
+			return
+		}
+		if got := q.Get("continuation-token"); got != "tok" {
+			t.Errorf("second request carried continuation-token %q, want tok", got)
+		}
+		fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>b</Name><KeyCount>2</KeyCount><IsTruncated>false</IsTruncated>
+  <Contents><Key>apps/bab/shop/deleted.json</Key><Size>1</Size></Contents>
+  <CommonPrefixes><Prefix>apps/bab/shop/logs/</Prefix></CommonPrefixes>
+</ListBucketResult>`)
+	}))
+	defer srv.Close()
+
+	rgwEnv(t, srv.URL)
+	s, err := NewS3Store(context.Background(), "b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tl, ok := AsTopLister(s)
+	if !ok {
+		t.Fatal("an S3Store is not a TopLister")
+	}
+	files, dirs, err := tl.ListTop(context.Background(), "apps/bab/shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"apps/bab/shop/admission.json", "apps/bab/shop/deleted.json"}; fmt.Sprint(files) != fmt.Sprint(want) {
+		t.Errorf("files = %v, want %v", files, want)
+	}
+	if want := []string{"apps/bab/shop/channels/", "apps/bab/shop/logs/"}; fmt.Sprint(dirs) != fmt.Sprint(want) {
+		t.Errorf("dirs = %v, want %v", dirs, want)
+	}
+	if pages != 2 {
+		t.Errorf("made %d requests, want both pages", pages)
+	}
+
+	// A prefix store over it rebases the query and strips the results.
+	pt, ok := AsTopLister(NewPrefixStore(s, "apps/bab"))
+	if !ok {
+		t.Fatal("a prefix store over an S3Store is not a TopLister")
+	}
+	pages = 0
+	files, dirs, err = pt.ListTop(context.Background(), "shop/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(files) != "[shop/admission.json shop/deleted.json]" || fmt.Sprint(dirs) != "[shop/channels/ shop/logs/]" {
+		t.Errorf("prefix store ListTop = %v %v", files, dirs)
+	}
+
+	// A DirStore has no ListTop: its delimiter listing walks its root.
+	if _, ok := AsTopLister(NewDirStore(t.TempDir())); ok {
+		t.Error("a DirStore says it is a TopLister")
+	}
+	if _, ok := AsTopLister(NewPrefixStore(NewDirStore(t.TempDir()), "x")); ok {
+		t.Error("a prefix store over a DirStore says it is a TopLister")
 	}
 }
 

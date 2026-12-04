@@ -251,8 +251,8 @@ func TestAdmissionSixConditions(t *testing.T) {
 	}
 }
 func TestAdmissionDisarmed(t *testing.T) {
-	old := armedChangeWatch.Swap(nil)
-	defer armedChangeWatch.Store(old)
+	keepChangeIndex(t)
+	clearChangeIndex()
 	a := newFixedAdmission(admissionEnv, admissionHealth())
 	a.armRoles(t.Context(), admissionEnv, "box")
 	a.observe(groupadmission.Facts{EnvLoaded: true, Reconciled: true, RolePublished: true, TerminationStarted: true})

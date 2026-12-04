@@ -3,6 +3,7 @@ package console
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
@@ -137,10 +138,10 @@ func TestEarlyPurgeResumesAfterAnInterruption(t *testing.T) {
 // The branch is only reached when the marker disappears AFTER purgeOne's
 // settle read it and BEFORE PurgeAppIfTrashedAt reads it: a marker gone
 // before the pass is repaired by the settle sweep and never gets that far.
-// So the hook deletes the marker on its second read. Reads of the marker key
-// in one pass over a due, consistent row: purgeOne's settleApp (1), then
-// PurgeAppIfTrashedAt's purgeReady (2). The sweep reads nothing for a row
-// whose trash state already agrees with the listing.
+// So the hook deletes the marker on its third read. Reads of the marker key
+// in one pass over a due, consistent row: the settle sweep's existence read
+// (1, S3 polling part 5 §3.1), purgeOne's settleApp (2), then
+// PurgeAppIfTrashedAt's purgeReady (3).
 func TestEarlyPurgeNotTrashedBranches(t *testing.T) {
 	for _, objects := range []bool{false, true} {
 		t.Run(map[bool]string{false: "no objects finalises", true: "objects restore"}[objects], func(t *testing.T) {
@@ -162,7 +163,7 @@ func TestEarlyPurgeNotTrashedBranches(t *testing.T) {
 					return
 				}
 				reads++
-				if reads == 2 {
+				if reads == 3 {
 					fx.rel.Delete(ctx, marker)
 				}
 			}}
@@ -172,7 +173,7 @@ func TestEarlyPurgeNotTrashedBranches(t *testing.T) {
 
 			fx.srv.expiryPass(ctx, now)
 
-			if reads < 2 {
+			if reads < 3 {
 				t.Fatalf("the marker was read %d time(s); the purge never reached its own precondition read", reads)
 			}
 			if !strings.Contains(logged.String(), "left the trash before its purge") {
@@ -335,5 +336,148 @@ func TestSettleSweepReportsACatchUpRestore(t *testing.T) {
 	}
 	if serialAfter, _, _ := fx.rel.Get(ctx, release.SerialKey); string(serialAfter) == string(serialBefore) {
 		t.Fatal("the catch-up restore did not bump the serial")
+	}
+}
+
+// Spec 2026-11-28-s3-polling-5-tier1 §3.1: the sweep reads the marker of
+// every non-restoring row, all before it settles anything, and never a
+// restoring row's (that row settles whatever its marker says). settleApp's
+// own read under the lock is not part of this pin.
+func TestSettleSweepReadsOnlyNonRestoringRows(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+	trashedTemp(t, fx, "tmp-r", now.Add(-time.Hour))
+	if ok, err := fx.st.SetRestoring(OpsAccountID, "tmp-r", true); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	tempApp(t, fx, "tmp-live", now.Add(time.Hour))
+	trashedTemp(t, fx, "tmp-gone", now.Add(-time.Hour))
+	byApp := map[string]AppRow{}
+	all, err := fx.st.TemporaryAppRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range all {
+		byApp[r.App] = r
+	}
+	// The restoring row first: a sweep that read and settled row by row
+	// would settle it before reading the other two.
+	rows := []AppRow{byApp["tmp-r"], byApp["tmp-live"], byApp["tmp-gone"]}
+	var gets []string
+	h := &hookStore{Store: fx.rel, onGet: func(key string) {
+		if release.IsTrashMarkerKey(key) {
+			gets = append(gets, key)
+		}
+	}}
+	fx.srv.cfg.Releases = h
+
+	fx.srv.settleSweep(ctx, rows, now, always(true))
+
+	marker := func(app string) string { return release.AppTombstoneKey(fx.sqid, app) }
+	want := []string{marker("tmp-live"), marker("tmp-gone")}
+	if len(gets) < 2 || strings.Join(gets[:2], " ") != strings.Join(want, " ") {
+		t.Fatalf("marker reads = %v; want the two non-restoring rows' first, before any settle", gets)
+	}
+	for _, k := range gets[2:] {
+		if k != marker("tmp-r") {
+			t.Fatalf("marker reads = %v; after the sweep's own reads only the restoring row's settle reads", gets)
+		}
+	}
+	if l := lifeOf(t, fx, "tmp-r"); l == nil || l.Restoring || !l.Trashed() {
+		t.Fatalf("restoring row = %+v, want settled: still trashed, restoring cleared", l)
+	}
+}
+
+// A marker that cannot be read skips that row this pass, logs and fails the
+// job; the other rows still settle.
+func TestSettleSweepMarkerReadErrorSkipsRow(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+	for _, app := range []string{"tmp-a", "tmp-b"} {
+		tempApp(t, fx, app, now.Add(30*24*time.Hour))
+		// A manual trash whose row update failed: the row disagrees.
+		if err := release.TrashApp(ctx, fx.rel, fx.sqid, app, "paul@keymail.dev", now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := fx.st.TemporaryAppRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.srv.cfg.Releases = &hookStore{Store: fx.rel, failGet: map[string]int{release.AppTombstoneKey(fx.sqid, "tmp-a"): -1}}
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	if err := fx.srv.jobs.Run(ctx, "StartExpiryPass", func(ctx context.Context) error {
+		fx.srv.settleSweep(ctx, rows, now, always(true))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if l := lifeOf(t, fx, "tmp-a"); l.Trashed() {
+		t.Fatalf("tmp-a = %+v; a row whose marker could not be read was settled", l)
+	}
+	if l := lifeOf(t, fx, "tmp-b"); !l.Trashed() || l.DeletedAt != now.Unix() {
+		t.Fatalf("tmp-b = %+v; want settled to its marker", l)
+	}
+	if !strings.Contains(logged.String(), "read the trash marker of "+fx.sqid+"/tmp-a") {
+		t.Fatalf("the skipped row was not logged; log:\n%s", logged.String())
+	}
+	var job JobStatus
+	for _, st := range fx.srv.jobs.Snapshot() {
+		if st.Name == "StartExpiryPass" {
+			job = st
+		}
+	}
+	if job.State != JobFailed || !strings.Contains(job.Err, "get refused") {
+		t.Fatalf("job = %+v; want failed with the marker read's error", job)
+	}
+}
+
+// evidenceListFails is a store whose listings fail, for the tripwire's error path.
+type evidenceListFails struct{ release.Store }
+
+func (evidenceListFails) List(context.Context, string) ([]string, error) {
+	return nil, errors.New("evidenceListFails: bucket unreachable")
+}
+
+// Task 2 review (Astra): a failed evidence probe logs and fails the job with
+// the store's own error, as the apps/ listing did, and the pass expires
+// nothing.
+func TestEvidenceListingErrorReachesLogAndJob(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+	tempApp(t, fx, "tmp-a", now.Add(-time.Minute))
+	fx.srv.cfg.Releases = evidenceListFails{fx.rel}
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	if err := fx.srv.jobs.Run(ctx, "StartExpiryPass", func(ctx context.Context) error {
+		fx.srv.expiryPass(ctx, now)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if !strings.Contains(logged.String(), "list apps/ for the empty-bucket tripwire: evidenceListFails: bucket unreachable") {
+		t.Fatalf("the store's error is not in the log:\n%s", logged.String())
+	}
+	var job JobStatus
+	for _, st := range fx.srv.jobs.Snapshot() {
+		if st.Name == "StartExpiryPass" {
+			job = st
+		}
+	}
+	if job.State != JobFailed || !strings.Contains(job.Err, "bucket unreachable") {
+		t.Fatalf("job = %+v; want failed with the store's error", job)
+	}
+	if l := lifeOf(t, fx, "tmp-a"); l.Trashed() {
+		t.Fatalf("tmp-a = %+v; a pass with no evidence expired it", l)
 	}
 }

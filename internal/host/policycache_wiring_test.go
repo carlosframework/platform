@@ -15,12 +15,10 @@ import (
 // policy reads the budget allows. Not parallel: it swaps the armed watch
 // and the armed cache.
 func TestProvisioningLoopsShareThePolicyCache(t *testing.T) {
-	prevWatch, prevCache := armedChangeWatch.Load(), armedPolicyCache.Load()
-	t.Cleanup(func() {
-		armedChangeWatch.Store(prevWatch)
-		armedPolicyCache.Store(prevCache)
-	})
-	armedChangeWatch.Store(release.NewChangeWatch(release.NewDirStore(t.TempDir())))
+	prevCache := armedPolicyCache.Load()
+	keepChangeIndex(t)
+	t.Cleanup(func() { armedPolicyCache.Store(prevCache) })
+	changeIndexGlobals{watch: release.NewChangeWatch(release.NewDirStore(t.TempDir()))}.restore()
 	armedPolicyCache.Store(nil)
 
 	armPolicyCache()

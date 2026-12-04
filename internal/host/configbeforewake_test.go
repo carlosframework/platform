@@ -350,3 +350,62 @@ func TestConfigBeforeWakeNeedsTheArmedGuardsKey(t *testing.T) {
 		t.Fatalf("a keyless box delivered config (err %v)", err)
 	}
 }
+
+// Armed, the agent's SyncExec passes share the one overlay index RunAgent
+// builds with the watch: a second idle pass lists no instances-config/.
+// Disarmed, every pass lists as before (S3 polling 5 design §3.2).
+func TestSyncExecSerializedArmedServesOverlayListingFromIndex(t *testing.T) {
+	ctx := context.Background()
+	s := newCICountingStore(t)
+	t.Cleanup(clearChangeIndex)
+	getenv := func(k string) string {
+		if k == "CARLOS_CHANGE_INDEX" {
+			return "read"
+		}
+		return ""
+	}
+	if armChangeIndex(ctx, getenv, func(context.Context) (release.Store, error) { return s, nil }) == nil || armedOverlayIndex.Load() == nil {
+		t.Fatal("arming built no overlay index")
+	}
+	if _, err := armedChangeWatch.Load().Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	privText, _, err := appconfig.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := appconfig.ParsePrivateKey(privText, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := appconfig.SetEnv(ctx, s, "bab", "eleven", map[string]string{"LOG_LEVEL": "debug"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := armedChangeWatch.Load().Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	reg := restartTestRegistry(t)
+	if err := reg.Upsert(registry.Route{Host: "one.example.com", Kind: "instance", App: "eleven", Account: "bab",
+		Status: "ready", Socket: "/run/carlos/one.sock"}); err != nil {
+		t.Fatal(err)
+	}
+	dd := t.TempDir()
+	prefix := appconfig.InstancesConfigPrefix("bab", "eleven")
+	for i := 0; i < 2; i++ {
+		if err := syncExecSerialized(ctx, reg, s, priv, dd, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := s.count("List", prefix); got != 1 {
+		t.Fatalf("armed: two passes listed %s %d times, want 1", prefix, got)
+	}
+	armedOverlayIndex.Store(nil)
+	for i := 0; i < 2; i++ {
+		if err := syncExecSerialized(ctx, reg, s, priv, dd, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := s.count("List", prefix); got != 3 {
+		t.Fatalf("disarmed: lists = %d, want 3", got)
+	}
+}

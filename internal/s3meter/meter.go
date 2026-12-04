@@ -14,11 +14,19 @@
 // through its ClientOptions (TestEveryS3ClientIsMetered holds the line).
 // Clients built with s3.New are not metered. This package is a leaf: it
 // must not import s3compat or release, which import it.
+//
+// The line also splits LISTs and PUTs by a finer class (FineClassOf, and
+// data for a bucket other than the deployment bucket the process registers
+// with SetDeploymentBucket), and counts a labelled client's requests apart
+// (Label: the lease's Litestream client), so the Tier 1 costs show by
+// cause (spec 2026-11-28-s3-polling-5-tier1 §3.7).
 package s3meter
 
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -42,8 +50,26 @@ const (
 	ClassOther    Class = "other"    // everything else, and multi-key requests
 )
 
-// classes is the order Line prints them in.
-var classes = []Class{ClassSlots, ClassApps, ClassAccounts, ClassMetrics, ClassControl, ClassOther}
+// The finer classes FineClassOf and the meter add. ClassOf never returns
+// them.
+const (
+	ClassAppsFlat    Class = "apps-flat"    // a flat listing of exactly apps/
+	ClassAppsRecords Class = "apps-records" // apps/<account>/<app>/instances/ and sidecars/
+	ClassAppsConfig  Class = "apps-config"  // apps/<account>/<app>/instances-config/
+	ClassAppsLogs    Class = "apps-logs"    // apps/<account>/<app>/logs/ and errors/
+	ClassDBReads     Class = "dbreads"      // db-reads/
+	ClassData        Class = "data"         // any key in a bucket other than the deployment bucket
+)
+
+// classes is the order Line prints the GET+HEAD group in, and fineClasses
+// the order of the lists and puts groups.
+var (
+	classes     = []Class{ClassSlots, ClassApps, ClassAccounts, ClassMetrics, ClassControl, ClassOther}
+	fineClasses = []Class{
+		ClassSlots, ClassApps, ClassAppsFlat, ClassAppsRecords, ClassAppsConfig, ClassAppsLogs,
+		ClassAccounts, ClassMetrics, ClassControl, ClassDBReads, ClassData, ClassOther,
+	}
+)
 
 // ClassOf is the class of an object key or listing prefix.
 func ClassOf(key string) Class {
@@ -62,6 +88,59 @@ func ClassOf(key string) Class {
 	return ClassOther
 }
 
+// FineClassOf is the class of an object key or listing prefix in the
+// deployment bucket, with apps/ split by what lies below an app and
+// db-reads/ on its own. delimiter is the listing's ("" for a flat
+// listing): a flat listing of exactly apps/ is apps-flat. Called for an
+// object key, it can return apps-flat only for the key apps/ itself, which
+// the caller must count as apps (classOfInput does).
+func FineClassOf(key, delimiter string) Class {
+	if strings.HasPrefix(key, "db-reads/") {
+		return ClassDBReads
+	}
+	if c := ClassOf(key); c != ClassApps {
+		return c
+	}
+	if key == "apps/" && delimiter == "" {
+		return ClassAppsFlat
+	}
+	// apps/<account>/<app>/<rest>
+	parts := strings.SplitN(key, "/", 4)
+	if len(parts) < 4 {
+		return ClassApps
+	}
+	rest := parts[3]
+	switch {
+	case strings.HasPrefix(rest, "instances/"), strings.HasPrefix(rest, "sidecars/"):
+		return ClassAppsRecords
+	case strings.HasPrefix(rest, "instances-config/"):
+		return ClassAppsConfig
+	case strings.HasPrefix(rest, "logs/"), strings.HasPrefix(rest, "errors/"):
+		return ClassAppsLogs
+	}
+	return ClassApps
+}
+
+// coarse is the ClassOf class a fine class falls in, for the GET+HEAD
+// group, which keeps the classes it had before the finer ones.
+func coarse(c Class) Class {
+	switch c {
+	case ClassAppsFlat, ClassAppsRecords, ClassAppsConfig, ClassAppsLogs:
+		return ClassApps
+	case ClassDBReads, ClassData:
+		return ClassOther
+	}
+	return c
+}
+
+// deploymentBucket is the bucket SetDeploymentBucket registered: a string.
+var deploymentBucket atomic.Value
+
+// SetDeploymentBucket registers the process's deployment bucket, once at
+// start: a request to any other bucket is class data. Empty means unknown,
+// and nothing is classed as data.
+func SetDeploymentBucket(name string) { deploymentBucket.Store(name) }
+
 type classOp struct {
 	class Class
 	op    string
@@ -71,6 +150,14 @@ type classOp struct {
 // *atomic.Uint64. Entries are created on first use and never removed, so a
 // counter is only ever swapped to zero, never lost under a racing Add.
 var ops, byClass sync.Map
+
+// byLabel is labelOp -> *atomic.Uint64, the same way.
+var byLabel sync.Map
+
+type labelOp struct {
+	label string
+	op    string
+}
 
 func counter(m *sync.Map, k any) *atomic.Uint64 {
 	if c, ok := m.Load(k); ok {
@@ -82,10 +169,13 @@ func counter(m *sync.Map, k any) *atomic.Uint64 {
 
 // Snapshot is the counts since the last Take, by operation name (GetObject,
 // HeadObject, ListObjectsV2, PutObject, DeleteObject, ...). Zero counts
-// are left out, so a missing entry reads as 0.
+// are left out, so a missing entry reads as 0. ByClass is by the meter's
+// fine classes (FineClassOf, and data); ByLabel is label -> operation, for
+// the requests of clients built with Label.
 type Snapshot struct {
 	Ops     map[string]uint64
 	ByClass map[Class]map[string]uint64
+	ByLabel map[string]map[string]uint64
 }
 
 // Take returns the counts and resets them. Each counter is read and zeroed
@@ -103,7 +193,7 @@ func read(reset bool) Snapshot {
 		}
 		return c.Load()
 	}
-	s := Snapshot{Ops: map[string]uint64{}, ByClass: map[Class]map[string]uint64{}}
+	s := Snapshot{Ops: map[string]uint64{}, ByClass: map[Class]map[string]uint64{}, ByLabel: map[string]map[string]uint64{}}
 	ops.Range(func(k, v any) bool {
 		if n := load(v.(*atomic.Uint64)); n > 0 {
 			s.Ops[k.(string)] = n
@@ -117,6 +207,16 @@ func read(reset bool) Snapshot {
 				s.ByClass[co.class] = map[string]uint64{}
 			}
 			s.ByClass[co.class][co.op] = n
+		}
+		return true
+	})
+	byLabel.Range(func(k, v any) bool {
+		if n := load(v.(*atomic.Uint64)); n > 0 {
+			lo := k.(labelOp)
+			if s.ByLabel[lo.label] == nil {
+				s.ByLabel[lo.label] = map[string]uint64{}
+			}
+			s.ByLabel[lo.label][lo.op] = n
 		}
 		return true
 	})
@@ -136,27 +236,55 @@ var verbs = map[string]string{
 	"DeleteObjects":      "DELETE",
 }
 
-// Line is the snapshot as one log line: requests by kind, then GET+HEAD
-// per key class (reads are what the bill is made of).
-func (s Snapshot) Line() string {
-	kinds := map[string]uint64{}
-	for op, n := range s.Ops {
+// kinds sums ops by the request kind Line reports.
+func kinds(ops map[string]uint64) map[string]uint64 {
+	out := map[string]uint64{}
+	for op, n := range ops {
 		v, ok := verbs[op]
 		if !ok {
 			v = "other"
 		}
-		kinds[v] += n
+		out[v] += n
 	}
+	return out
+}
+
+// Line is the snapshot as one log line: requests by kind, then GET+HEAD
+// per key class (reads are what the bill is made of), then LISTs and PUTs
+// per fine class, then each label's requests by kind, in label order.
+func (s Snapshot) Line() string {
+	k := kinds(s.Ops)
 	var b strings.Builder
 	fmt.Fprintf(&b, "s3 requests: GET %d HEAD %d LIST %d PUT %d DELETE %d other %d (",
-		kinds["GET"], kinds["HEAD"], kinds["LIST"], kinds["PUT"], kinds["DELETE"], kinds["other"])
-	for i, c := range classes {
-		if i > 0 {
-			b.WriteString(", ")
+		k["GET"], k["HEAD"], k["LIST"], k["PUT"], k["DELETE"], k["other"])
+	reads := map[Class]uint64{}
+	byKind := map[string]map[Class]uint64{"LIST": {}, "PUT": {}}
+	for c, ops := range s.ByClass {
+		reads[coarse(c)] += ops["GetObject"] + ops["HeadObject"]
+		for kind, n := range kinds(ops) {
+			if byKind[kind] != nil {
+				byKind[kind][c] += n
+			}
 		}
-		fmt.Fprintf(&b, "%s %d", c, s.ByClass[c]["GetObject"]+s.ByClass[c]["HeadObject"])
 	}
-	b.WriteString(")")
+	group := func(order []Class, n map[Class]uint64) {
+		for i, c := range order {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			fmt.Fprintf(&b, "%s %d", c, n[c])
+		}
+		b.WriteString(")")
+	}
+	group(classes, reads)
+	b.WriteString(" lists (")
+	group(fineClasses, byKind["LIST"])
+	b.WriteString(" puts (")
+	group(fineClasses, byKind["PUT"])
+	for _, label := range slices.Sorted(maps.Keys(s.ByLabel)) {
+		lk := kinds(s.ByLabel[label])
+		fmt.Fprintf(&b, " %s (GET %d LIST %d PUT %d DELETE %d)", label, lk["GET"], lk["LIST"], lk["PUT"], lk["DELETE"])
+	}
 	return b.String()
 }
 
@@ -179,6 +307,7 @@ func LogEvery(ctx context.Context, every time.Duration, logf func(string, ...any
 const (
 	classifyID = "carlosS3MeterClassify"
 	countID    = "carlosS3MeterCount"
+	labelID    = "carlosS3MeterLabel"
 )
 
 // Option adds the meter to an S3 client. Applying it twice to one client
@@ -200,6 +329,29 @@ func addMeter(stack *middleware.Stack) error {
 	return stack.Finalize.Insert(count, "Retry", middleware.After)
 }
 
+// Label counts a client's requests under name as well, apart from every
+// other client's. It is its own middleware, so it rides beside Option on
+// the same client; applying it twice to one client counts once (the first
+// label stays).
+func Label(name string) func(*awss3.Options) {
+	add := func(stack *middleware.Stack) error {
+		if _, ok := stack.Finalize.Get(labelID); ok {
+			return nil
+		}
+		// After the SDK's retry loop, so it runs once per attempt.
+		return stack.Finalize.Insert(middleware.FinalizeMiddlewareFunc(labelID,
+			func(ctx context.Context, in middleware.FinalizeInput, next middleware.FinalizeHandler) (
+				middleware.FinalizeOutput, middleware.Metadata, error,
+			) {
+				counter(&byLabel, labelOp{name, awsmiddleware.GetOperationName(ctx)}).Add(1)
+				return next.HandleFinalize(ctx, in)
+			}), "Retry", middleware.After)
+	}
+	return func(o *awss3.Options) {
+		o.APIOptions = append(o.APIOptions, add)
+	}
+}
+
 type classKey struct{}
 
 // classify reads the key class from the operation's input, before the
@@ -211,23 +363,44 @@ var classify = middleware.InitializeMiddlewareFunc(classifyID,
 		return next.HandleInitialize(middleware.WithStackValue(ctx, classKey{}, classOfInput(in.Parameters)), in)
 	})
 
+// classOfInput is the class of an operation's input: data when its bucket
+// is not the registered deployment bucket, else FineClassOf its key or
+// listing prefix and delimiter. Only a listing is apps-flat: an object
+// operation on the key apps/ is apps.
 func classOfInput(params any) Class {
+	var bucket, key, delimiter *string
+	listing := false
 	switch p := params.(type) {
 	case *awss3.GetObjectInput:
-		return ClassOf(aws.ToString(p.Key))
+		bucket, key = p.Bucket, p.Key
 	case *awss3.HeadObjectInput:
-		return ClassOf(aws.ToString(p.Key))
+		bucket, key = p.Bucket, p.Key
 	case *awss3.PutObjectInput:
-		return ClassOf(aws.ToString(p.Key))
+		bucket, key = p.Bucket, p.Key
 	case *awss3.DeleteObjectInput:
-		return ClassOf(aws.ToString(p.Key))
+		bucket, key = p.Bucket, p.Key
 	case *awss3.ListObjectsV2Input:
-		return ClassOf(aws.ToString(p.Prefix))
+		bucket, key, delimiter, listing = p.Bucket, p.Prefix, p.Delimiter, true
 	case *awss3.ListObjectVersionsInput:
-		return ClassOf(aws.ToString(p.Prefix))
+		bucket, key, delimiter, listing = p.Bucket, p.Prefix, p.Delimiter, true
+	case *awss3.DeleteObjectsInput:
+		// Many keys: other, unless the bucket says data.
+		bucket = p.Bucket
+	default:
+		// Every bucket-level call.
+		return ClassOther
 	}
-	// DeleteObjectsInput (many keys) and every bucket-level call.
-	return ClassOther
+	if dep, _ := deploymentBucket.Load().(string); dep != "" && bucket != nil && *bucket != dep {
+		return ClassData
+	}
+	if key == nil {
+		return ClassOther
+	}
+	c := FineClassOf(*key, aws.ToString(delimiter))
+	if c == ClassAppsFlat && !listing {
+		return ClassApps
+	}
+	return c
 }
 
 var count = middleware.FinalizeMiddlewareFunc(countID,

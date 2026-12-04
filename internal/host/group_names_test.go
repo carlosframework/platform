@@ -540,7 +540,12 @@ var groupNameProducerInventory = map[string]string{
 	// canaryPointer (built on appKeyOwner for the same key) replaced before
 	// any read; every canary name is minted from the same values; no name
 	// class.
-	"../domains/reconcile.go:Reconcile":       "99411971c4ecde7c00124e78e87f4231a06b174bea31826eb7a88eccdb98b560",
+	// S3 polling 5: Reconcile's apps steps (1c, 1b, 1d, 2, 3), the minting
+	// among them, move verbatim into reconcileApps behind a registry seam,
+	// so the producer is reconcileApps and Reconcile no longer mints. Same
+	// names from the same values; planApps runs the same code over a
+	// recording registry that mints nothing. No new name class.
+	"../domains/reconcile.go:reconcileApps":   "0daa204fd14a84903c476ec077d19615f5a90fc6969d695ff9f08157fbab81c9",
 	"../domains/reconcile.go:mintedRoute":     "dbd2211f62fc606661c6d8258ecfbf18f0b3c865e775522c5b363d01c442fca9",
 	"../edge/assetcatch.go:*Edge.AssetOwners": "2b9ce5620a6defa16f12cb38d389ac59aa594049d37d84746f0a76419ab05b5f",
 	// Name resolution and owner binding unchanged in class; farForward now resolves owner and destination from one snapshot via backhaul; no new name class produced.

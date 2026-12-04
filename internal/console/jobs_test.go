@@ -46,7 +46,7 @@ var jobPassFuncs = map[string][]string{
 	"StartScanPass":  {"scanPass"},
 	"StartScanDrain": {"scanDrainStep", "rebuildScanQueue", "scanDrainTick", "drainScanApp", "collectScanResults"},
 	"StartExpiryPass": {"expiryPass", "settleAndReport", "expireOne", "purgeOne", "trashSweep",
-		"sweepTrashedApp", "listEvidence", "bumpSerial"},
+		"sweepTrashedApp", "evidence", "settleSweep", "bumpSerial"},
 	"StartPlanLimitsPass": {"planLimitsPass"},
 	"StartPlanGracePass": {"planGracePass", "planGraceAccountLocked", "notifyPlanOwners",
 		"convergeStoreDeny", "dropStaleLapseItem", "resumeStaleCapPause"},

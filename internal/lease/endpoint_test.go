@@ -451,7 +451,8 @@ func TestRootReplicaClientEnvironmentKeepsDefaultChain(t *testing.T) {
 
 // TestReplicaClientIsMetered: Litestream's replica client builds its own S3
 // clients, and both of them (the bucket-region lookup and the replica
-// client proper) count in the process's request meter.
+// client proper) count in the process's request meter, and the replica
+// client's under the litestream label.
 func TestReplicaClientIsMetered(t *testing.T) {
 	fakeCreds(t)
 	empty := filepath.Join(t.TempDir(), "config")
@@ -487,6 +488,9 @@ func TestReplicaClientIsMetered(t *testing.T) {
 	s := s3meter.Take()
 	if s.Ops["GetBucketLocation"] != 1 || s.Ops["ListObjectsV2"] == 0 {
 		t.Errorf("meter saw %v, want 1 GetBucketLocation and at least 1 ListObjectsV2", s.Ops)
+	}
+	if got, all := s.ByLabel["litestream"]["ListObjectsV2"], s.Ops["ListObjectsV2"]; got != all {
+		t.Errorf("litestream label counted %d ListObjectsV2 of %d, want all of them", got, all)
 	}
 }
 

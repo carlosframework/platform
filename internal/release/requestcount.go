@@ -20,8 +20,9 @@ const (
 const listPageSize = 1000
 
 // RequestCounter counts the S3 requests a DirStore stands in for, by
-// operation and key class, so a test can say what a pass would cost against
-// the real bucket. Each DirStore call that would be one S3 request counts
+// operation and key class (s3meter.ClassOf, except that a flat listing of
+// exactly apps/ is s3meter.ClassAppsFlat, as the meter counts it), so a
+// test can say what a pass would cost against the real bucket. Each DirStore call that would be one S3 request counts
 // once; a listing counts one ListObjectsV2 per 1,000 keys it returns (at
 // least one), and a batch delete one DeleteObjects per 1,000 keys. The
 // store's own change-index read and CAS count as the GetObject and PutObject
@@ -41,15 +42,24 @@ type opClass struct {
 
 // Count records one op request on key (or listing prefix; "" for a request
 // on many keys, which is class other).
-func (c *RequestCounter) Count(op, key string) { c.add(op, key, 1) }
+func (c *RequestCounter) Count(op, key string) { c.add(op, s3meter.ClassOf(key), 1) }
 
-// countList records the ListObjectsV2 pages a listing of n keys under prefix
-// takes: one per 1,000, and one for an empty listing.
-func (c *RequestCounter) countList(prefix string, n int) {
-	c.add(opListObjectsV2, prefix, max(1, (n+listPageSize-1)/listPageSize))
+// countList records the ListObjectsV2 pages a flat listing of n keys under
+// prefix takes: one per 1,000, and one for an empty listing.
+func (c *RequestCounter) countList(prefix string, n int) { c.countListing(prefix, "", n) }
+
+// countDirs is countList for a delimited listing (ListDirs).
+func (c *RequestCounter) countDirs(prefix string, n int) { c.countListing(prefix, "/", n) }
+
+func (c *RequestCounter) countListing(prefix, delimiter string, n int) {
+	class := s3meter.ClassOf(prefix)
+	if s3meter.FineClassOf(prefix, delimiter) == s3meter.ClassAppsFlat {
+		class = s3meter.ClassAppsFlat
+	}
+	c.add(opListObjectsV2, class, max(1, (n+listPageSize-1)/listPageSize))
 }
 
-func (c *RequestCounter) add(op, key string, n int) {
+func (c *RequestCounter) add(op string, class s3meter.Class, n int) {
 	if c == nil {
 		return
 	}
@@ -58,7 +68,7 @@ func (c *RequestCounter) add(op, key string, n int) {
 	if c.n == nil {
 		c.n = map[opClass]int{}
 	}
-	c.n[opClass{op, s3meter.ClassOf(key)}] += n
+	c.n[opClass{op, class}] += n
 }
 
 // Get is the number of op requests counted in class since the last Reset.
