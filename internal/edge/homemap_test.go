@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/edgeproof"
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/lbhealth"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -1053,7 +1054,12 @@ func TestBackhaulCarriesAWebSocketUpgrade(t *testing.T) {
 // believed a specific box was there. The unreachable target here is the
 // documented cert-less bootstrap window's shape too — a dial or handshake that
 // does not complete, healed by the next mirror poll.
+//
+// With the sender hold off: since hub HA S3 a refused home is held and then
+// answered 503 backhaul-unreachable (TestBackhaulHold*); the 502 stays for a
+// failure after connecting and for a hold that cannot run.
 func TestBackhaulToAnUnreachableHomeIsA502(t *testing.T) {
+	setBackhaulHoldFor(t, 0)
 	e, m, _ := hopEdge(t, "annie", "local.test")
 	// A port nothing listens on, reached through the same seam the fake home
 	// edge uses. 127.0.0.1 refuses immediately rather than hanging for the dial
@@ -1087,6 +1093,9 @@ func TestBackhaulToAnUnreachableHomeIsA502(t *testing.T) {
 // "+box, so a run of failures against the SAME home box produces one line
 // (occurrence #1), not one per failure.
 func TestBackhaulErrorHandlerRoutesThroughLogThrottled(t *testing.T) {
+	// The sender hold off: each failure answers at once (its own log line,
+	// "backhaul hold: ...", is per episode).
+	setBackhaulHoldFor(t, 0)
 	e, m, _ := hopEdge(t, "annie", "local.test")
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -2190,5 +2199,43 @@ func TestHomeMapStampsRefreshWhileTheWatchIsStuck(t *testing.T) {
 				t.Fatalf("poll %d: the refresh heartbeat lapsed behind a stuck watch", i)
 			}
 		}
+	}
+}
+
+// TestFleetClaimIneligibleWithoutFleetServing (hub HA spec §3.3): a fleet
+// entry is eligible only on a file that says "fleet_serving": true, a JSON
+// true and nothing else, and then whatever the box's admission says. The
+// box's tenant admission (serve, admitted) never makes a fleet entry
+// eligible on a file without it.
+func TestFleetClaimIneligibleWithoutFleetServing(t *testing.T) {
+	const host = "shop.example.com"
+	const serving = `"box_role":"serve","admitted":true,"drained":false`
+	const booting = `"box_role":"booting","admitted":false,"drained":false`
+	for _, c := range []struct {
+		name, admission, fleetServing string
+		eligible                      bool
+	}{
+		{"booting, fleet_serving true", booting, `,"fleet_serving":true`, true},
+		{"serving, fleet_serving true", serving, `,"fleet_serving":true`, true},
+		{"booting, no fleet_serving", booting, ``, false},
+		{"serving, no fleet_serving", serving, ``, false},
+		{"booting, fleet_serving false", booting, `,"fleet_serving":false`, false},
+		{"booting, fleet_serving the string true", booting, `,"fleet_serving":"true"`, false},
+		{"booting, fleet_serving 1", booting, `,"fleet_serving":1`, false},
+		{"booting, fleet_serving null", booting, `,"fleet_serving":null`, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := meshTestStore(t)
+			putJSON(t, s, "control/edges/hub.json", fmt.Sprintf(`{"v":1,"box":"hub","eip":"192.0.2.1",%s%s,"hosts":{%q:{"role":"home","account":"acct","app":"shop","fleet":true}}}`,
+				c.admission, c.fleetServing, host))
+			m := newHomeMap(s, "sender")
+			refreshHomeMap(t, m)
+			// The name is held either way (the claim keeps its authority);
+			// it is dialable only when the claim is eligible.
+			r := m.resolveName(host, nil, false)
+			if dialable := r.State == edgesfile.NameDialable; dialable != c.eligible || (dialable && r.Serving.Box != "hub") {
+				t.Fatalf("%s resolves to state %v, box %q; want dialable %v", host, r.State, r.Serving.Box, c.eligible)
+			}
+		})
 	}
 }

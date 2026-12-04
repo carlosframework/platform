@@ -77,6 +77,24 @@ func TestAdmissionFixedOptIn(t *testing.T) {
 		t.Fatal(a.refusal)
 	}
 }
+
+// TestAdmissionGroupMember: the edge reads GroupMember to decide whether a
+// fleet-arm row may skip tenant admission on a hub (hub HA spec §3.3); only
+// a box whose reference is "group" is a member.
+func TestAdmissionGroupMember(t *testing.T) {
+	for ref, want := range map[string]bool{"": false, "group": true} {
+		get := func(k string) string {
+			if k == "CARLOS_BOX_REFERENCE" {
+				return ref
+			}
+			return admissionEnv(k)
+		}
+		var a interface{ GroupMember() bool } = newFixedAdmission(get, admissionHealth())
+		if got := a.GroupMember(); got != want {
+			t.Errorf("CARLOS_BOX_REFERENCE=%q: GroupMember() = %v, want %v", ref, got, want)
+		}
+	}
+}
 func TestAdmissionFlagshipUnchanged(t *testing.T) {
 	for _, flag := range []string{"", "0", "true", "01"} {
 		for _, ha := range []string{"", "true"} {

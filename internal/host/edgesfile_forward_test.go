@@ -14,8 +14,12 @@ package host
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -28,11 +32,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/boxroles"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/tunnelclient"
 )
 
 var (
@@ -174,10 +180,17 @@ var fpRefusedOnTheHub = []string{"hand.baj.example.com", "apex.baj.example.com",
 // written body.
 func fpWrite(t *testing.T, reg *registry.Registry) []byte {
 	t.Helper()
+	return fpWriteAs(t, reg, edgesFile{Box: "hub"})
+}
+
+// fpWriteAs is fpWrite with the writer's identity given (a role source,
+// say); its Box must be "hub".
+func fpWriteAs(t *testing.T, reg *registry.Registry, ident edgesFile) []byte {
+	t.Helper()
 	withheldAliasSaid = sync.Map{}
 	s := release.NewDirStore(t.TempDir())
 	var last []byte
-	if err := edgesFileWriteClaims(context.Background(), s, reg, edgesFile{Box: "hub"}, "198.51.100.7", &last, false, nil, false, nil, nil); err != nil {
+	if err := edgesFileWriteClaims(context.Background(), s, reg, ident, "198.51.100.7", &last, false, nil, false, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	body, _, err := s.Get(context.Background(), edgesFileKey("hub"))
@@ -742,4 +755,216 @@ func TestAliasPassDerivesNoWildcardParentForARefusedPrimary(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Hub HA spec §3.3 (published half): the hub marks every name it serves
+// through a fleet's or a link's channel (edge.FleetServedArm, the set its
+// edge exempts from its own tenant admission) "fleet": true, and says
+// "fleet_serving": true for itself, so a sender keeps those names eligible
+// while the hub boots. No other name is marked, and no box but the hub says
+// fleet_serving.
+
+// fpFleetMarked reports whether n's raw entry says "fleet": true.
+func fpFleetMarked(raw map[string]map[string]json.RawMessage, n string) bool {
+	return string(raw[n]["fleet"]) == "true"
+}
+
+// fpFleetServing is the file's raw "fleet_serving", nil when absent.
+func fpFleetServing(t *testing.T, body []byte) json.RawMessage {
+	t.Helper()
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(body, &top); err != nil {
+		t.Fatal(err)
+	}
+	return top["fleet_serving"]
+}
+
+// fpPlain is an ordinary instance row of the fleet's owner, on no fleet.
+func fpPlain(host string) registry.Route {
+	return registry.Route{Host: host, Kind: "instance", Socket: "/run/carlos/" + host + ".sock", Status: "ready",
+		Account: fpOwner, App: "plain"}
+}
+
+// groupRoleSource is a role source on a box that is a group member.
+type groupRoleSource struct{ rolePublication }
+
+func (*groupRoleSource) GroupMember() bool { return true }
+
+func TestEdgesFileMarksFleetNames(t *testing.T) {
+	world := func(t *testing.T) *registry.Registry {
+		reg := fpRegistry(t)
+		fpPutForward(t, reg, fpForward(fpEligible, "home", fpOwner))
+		set := fpForward("set.bah.example.com", "home", fpOwner)
+		set.Stateless, set.FleetBoxes, set.Copies, set.ReplicaRevision, set.ReplicaIncarnation = true, `["box-a","box-b"]`, 2, 7, "life"
+		fpPutForward(t, reg, set)
+		if err := reg.Upsert(fpPlain("plain.example.com")); err != nil {
+			t.Fatal(err)
+		}
+		return reg
+	}
+	t.Run("hub", func(t *testing.T) {
+		setHubEnv(t, fpTunnel, "")
+		body := fpWrite(t, world(t))
+		_, raw := fpHosts(t, body)
+		for _, n := range []string{fpEligible, "set.bah.example.com"} {
+			if !fpFleetMarked(raw, n) {
+				t.Errorf("%s is not marked fleet:\n%s", n, body)
+			}
+		}
+		if _, ok := raw["plain.example.com"]; !ok {
+			t.Fatalf("positive control: plain.example.com not published:\n%s", body)
+		}
+		if _, ok := raw["plain.example.com"]["fleet"]; ok {
+			t.Errorf("the plain instance row carries a fleet mark:\n%s", body)
+		}
+		if got := string(fpFleetServing(t, body)); got != "true" {
+			t.Errorf("fleet_serving = %q, want true:\n%s", got, body)
+		}
+	})
+	t.Run("booting hub", func(t *testing.T) {
+		// The booting write admission makes (RolePublished) carries both.
+		setHubEnv(t, fpTunnel, "")
+		body := fpWriteAs(t, world(t), edgesFile{Box: "hub", RoleSource: &rolePublication{role: boxroles.Booting}})
+		_, raw := fpHosts(t, body)
+		if !bytes.Contains(body, []byte(`"box_role":"booting","admitted":false`)) {
+			t.Fatalf("positive control: not a booting write:\n%s", body)
+		}
+		if !fpFleetMarked(raw, fpEligible) || string(fpFleetServing(t, body)) != "true" {
+			t.Errorf("the booting write lacks the fleet mark or fleet_serving:\n%s", body)
+		}
+	})
+	t.Run("fleet box", func(t *testing.T) {
+		setHubEnv(t, fpTunnel, "home")
+		body := fpWrite(t, world(t))
+		_, raw := fpHosts(t, body)
+		if _, ok := raw["plain.example.com"]; !ok {
+			t.Fatalf("positive control: plain.example.com not published:\n%s", body)
+		}
+		if fs := fpFleetServing(t, body); fs != nil {
+			t.Errorf("a fleet box says fleet_serving %s:\n%s", fs, body)
+		}
+		if bytes.Contains(body, []byte(`"fleet":`)) {
+			t.Errorf("a fleet box marks a name fleet:\n%s", body)
+		}
+	})
+	t.Run("group member hub", func(t *testing.T) {
+		// A group member never exempts a fleet arm from its admission
+		// (edge.fleetArmAdmitted), so it publishes neither.
+		setHubEnv(t, fpTunnel, "")
+		body := fpWriteAs(t, world(t), edgesFile{Box: "hub", RoleSource: &groupRoleSource{rolePublication{role: boxroles.Serve, admitted: true}}})
+		_, raw := fpHosts(t, body)
+		if _, ok := raw[fpEligible]; !ok {
+			t.Fatalf("positive control: %s not published:\n%s", fpEligible, body)
+		}
+		if fs := fpFleetServing(t, body); fs != nil || bytes.Contains(body, []byte(`"fleet":`)) {
+			t.Errorf("a group member publishes fleet_serving %s or a fleet mark:\n%s", fs, body)
+		}
+	})
+}
+
+// closedAdmission is a tenant admission that never admits: a booting box's.
+type closedAdmission struct{}
+
+func (closedAdmission) TenantAdmitted() bool { return false }
+
+func TestFleetMarkCoversAliasesAndWildcards(t *testing.T) {
+	t.Run("marks", func(t *testing.T) {
+		setHubEnv(t, fpTunnel, "")
+		reg := elLinkWorld(t) // the forward row fpEligible and the link row elLinkHost
+		fpAlias(t, reg, "tickets.example.com", fpEligible, fpOwner)
+		fpWildcard(t, reg, "bah-wild.example.com", fpEligible, fpOwner)
+		// A legacy fleet-placed row (ArmFleet): no Tunnel, the owner's.
+		legacy := fpPlain("legacy.bah.example.com")
+		legacy.Region = registry.PlacementTarget("home")
+		for _, rt := range []registry.Route{legacy, fpPlain("plain.example.com")} {
+			if err := reg.Upsert(rt); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fpAlias(t, reg, "www.plain.example.com", "plain.example.com", fpOwner)
+		body := fpWrite(t, reg)
+		_, raw := fpHosts(t, body)
+		for _, n := range []string{fpEligible, "tickets.example.com", "*.bah-wild.example.com", elLinkHost, "legacy.bah.example.com"} {
+			if !fpFleetMarked(raw, n) {
+				t.Errorf("%s is not marked fleet:\n%s", n, body)
+			}
+		}
+		for _, n := range []string{"plain.example.com", "www.plain.example.com"} {
+			if _, ok := raw[n]; !ok {
+				t.Fatalf("positive control: %s not published:\n%s", n, body)
+			}
+			if _, ok := raw[n]["fleet"]; ok {
+				t.Errorf("%s carries a fleet mark:\n%s", n, body)
+			}
+		}
+	})
+	// The real path for the alias name: the booting hub's own writer, a
+	// sender's fold of that file, and the hub's edge serving the name
+	// through the fleet's tunnel with its tenant admission closed.
+	t.Run("real path", func(t *testing.T) {
+		const alias = "tickets.example.com"
+		reg := fpRegistry(t)
+		token := sha256.Sum256([]byte("pi-1-token"))
+		if err := reg.AddFleetBox(registry.FleetBox{Fleet: "home", Label: "pi-1", TokenHash: hex.EncodeToString(token[:]), Status: "active"}); err != nil {
+			t.Fatal(err)
+		}
+		fpPutForward(t, reg, fpForward(fpEligible, "home", fpOwner))
+		fpAlias(t, reg, alias, fpEligible, fpOwner)
+		e, err := edge.New(reg, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewUnstartedServer(e)
+		t.Cleanup(srv.Close)
+		tunnelHost, _, err := net.SplitHostPort(srv.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		setHubEnv(t, tunnelHost, "")
+		tunnels := edge.NewTunnelHub(tunnelHost, nil)
+		e.EnableTunnels(tunnels)
+		edge.WithHAAdmission(closedAdmission{})(e)
+		if err := e.Reload(); err != nil {
+			t.Fatal(err)
+		}
+		srv.Start()
+
+		body := fpWriteAs(t, reg, edgesFile{Box: "hub", RoleSource: &rolePublication{role: boxroles.Booting}})
+		if !bytes.Contains(body, []byte(`"box_role":"booting","admitted":false`)) {
+			t.Fatalf("positive control: not a booting write:\n%s", body)
+		}
+		box, ok, err := edge.FoldedHome(map[string][]byte{edgesFileKey("hub"): body}, "sender", alias)
+		if err != nil || !ok || box != "hub" {
+			t.Fatalf("a sender folds %s to %q, %v (%v); want the booting hub:\n%s", alias, box, ok, err, body)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			tunnelclient.Loop(ctx, tunnelclient.Config{URL: srv.URL, Name: "home/pi-1", Token: "pi-1-token",
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "pi-1") }),
+				Logf:    func(string, ...any) {}})
+		}()
+		t.Cleanup(func() {
+			cancel()
+			tunnels.CloseChannel("home/pi-1")
+			<-done
+		})
+		replicaHostWait(t, "connected pi-1", func() bool { return tunnels.State("home/pi-1") == "connected" })
+		req, err := http.NewRequest("GET", srv.URL+"/", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = alias
+		res, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(res.Body)
+		res.Body.Close()
+		if err != nil || res.StatusCode != http.StatusOK || string(got) != "pi-1" {
+			t.Fatalf("the hub answers %s with %d %q (%v), want 200 %q", alias, res.StatusCode, got, err, "pi-1")
+		}
+	})
 }

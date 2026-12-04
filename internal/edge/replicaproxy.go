@@ -39,6 +39,11 @@ type replicaTransport struct {
 	// handoff, when set, is the forward row this set replaced on this hub
 	// (R23, replicaHandoff). Reload sets it once, before the proxy serves.
 	handoff *replicaHandoff
+	// warm, when set, is the edge's warm-up (fleetwarm.go): the set's body
+	// admission (replicaBodyProxy, awaitCopy) holds a request that finds no
+	// live copy in it. RoundTrip never holds. Reload sets it once, before
+	// serving.
+	warm *fleetWarm
 	// Test seam for the interval between transport completion and timer stop.
 	afterRoundTrip func(context.Context)
 	// Test seam for the interval between selecting a copy and dispatching
@@ -56,7 +61,7 @@ func replicaProxy(host, fleet string, p *replicaProber, hub *TunnelHub) *httputi
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if errors.Is(err, errReplicaUnavailable) {
 				noteCause(r, apperr.CauseFleetDark)
-				Unavailable(w, "replica-unavailable", replicaUnavailable, 2)
+				answerWithoutBody(w, r, func() { Unavailable(w, "replica-unavailable", replicaUnavailable, 2) })
 				return
 			}
 			if tunnelUpgradeError(w, r, err, hub) {
@@ -92,6 +97,15 @@ func (t *replicaTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	if len(live) == 0 && t.handoff != nil && !risen {
 		return t.handoffRoundTrip(req)
 	}
+	// No live copy and no handoff target: refused at once, with nothing
+	// sent. The warm-up's one hold (hub HA spec §3.4, S2: at most one per
+	// request, before its body is prepared) belongs to the set's body
+	// admission in front (replicaBodyProxy, awaitCopy). A copy that was
+	// there when it let the request through and is gone now, after the
+	// body was buffered, does not earn the request a second hold.
+	if len(live) == 0 {
+		return nil, errReplicaUnavailable
+	}
 	body, getBody := replicaReplayableBody(req)
 	owned := false
 	defer func() {
@@ -99,9 +113,6 @@ func (t *replicaTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 			body.Close()
 		}
 	}()
-	if len(live) == 0 {
-		return nil, errReplicaUnavailable
-	}
 	start := (t.cursor.Add(1) - 1) % uint64(len(live))
 	last := errReplicaUnavailable
 	attempts := 0
@@ -293,12 +304,28 @@ func replicaReplayableBody(req *http.Request) (io.ReadCloser, func() (io.ReadClo
 // per client, and hands the copy on as the request's GetBody, which the
 // transport replays from (replicaReplayableBody). Any other body streams.
 // Reload installs it around every ArmReplica entry's proxy.
+//
+// Hub HA §3.4: before it reads anything, the admission waits (awaitCopy)
+// for the set to have somewhere to send the request, so a request held
+// while the edge warms up has none of its body read, and one that still
+// finds no copy is refused (unavailable, the proxy's own answer) with none
+// read. This is the request's only warm-up hold: the transport selects
+// again after the body is buffered and refuses at once if the copy has
+// gone since.
 type replicaBodyProxy struct {
 	e    *Edge
 	next http.Handler
+	// t and unavailable, when set, are the replica proxy's transport and
+	// error handler: the warm-up wait and the refusal above.
+	t           *replicaTransport
+	unavailable func(http.ResponseWriter, *http.Request, error)
 }
 
 func (p replicaBodyProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if p.t != nil && p.unavailable != nil && !p.t.awaitCopy(r.Context()) {
+		p.unavailable(w, r, errReplicaUnavailable)
+		return
+	}
 	whole, ok := p.e.bufferBody(w, r, true)
 	if !ok {
 		return
@@ -307,6 +334,33 @@ func (p replicaBodyProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.GetBody = func() (io.ReadCloser, error) { return whole.reader(), nil }
 	}
 	p.next.ServeHTTP(w, r)
+}
+
+// newReplicaBodyProxy is the body admission Reload installs in front of a
+// replica set's proxy (next, the handler that ends at rp): the warm-up
+// wait and refusal use rp's transport and error handler.
+func newReplicaBodyProxy(e *Edge, next http.Handler, rp *httputil.ReverseProxy) replicaBodyProxy {
+	bp := replicaBodyProxy{e: e, next: next}
+	if rp != nil {
+		bp.t, bp.unavailable = rp.Transport.(*replicaTransport), rp.ErrorHandler
+	}
+	return bp
+}
+
+// awaitCopy reports whether the set has somewhere to send a request: a
+// live copy, or its handoff box while no copy has risen (R23). With
+// neither, it first holds the request while the edge warms up (hub HA spec
+// §3.4), the request's one hold, and asks again. It reads no request body.
+func (t *replicaTransport) awaitCopy(ctx context.Context) bool {
+	incarnation := ""
+	if t.handoff != nil {
+		incarnation = t.handoff.incarnation
+	}
+	ready := func() bool {
+		live, risen := t.p.Select(t.host, incarnation)
+		return len(live) > 0 || (t.handoff != nil && !risen)
+	}
+	return t.warm.hold(ctx, t.host, ready) || ready()
 }
 
 // handoffRoundTrip serves a request through the forward row the set

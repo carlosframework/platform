@@ -250,8 +250,9 @@ func dataDirFrom(getenv func(string) string) string {
 // account or region IMDS did not answer within 2 seconds is asked for
 // again every minute.
 func RunAgent(args []string) {
-	// The instant every startup timing line is measured from (startuptiming.go).
-	markAgentStart(time.Now())
+	// systemd's public listeners first (agentlisteners.go), then the instant
+	// every startup timing line is measured from (startuptiming.go).
+	inheritedListeners := beginAgent(time.Now())
 	// The agent process's own lifetime: RunAgent is the process entry and
 	// has no caller context.
 	ctx := context.Background()
@@ -284,11 +285,11 @@ func RunAgent(args []string) {
 	}
 	agentEntry(entryEnv, resolveGroupBoxReference, groupReferenceBackoff, log.Printf, identity, func() {
 		startHASelfRetry(ctx, self, os.Getenv, haIMDSClient, time.Minute, lease.SetSelf)
-		runAgent(args, productionClaimFactory)
+		runAgent(args, productionClaimFactory, inheritedListeners)
 	})
 }
 
-func runAgent(args []string, buildClaims ClaimFactory) {
+func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.InheritedListeners) {
 	_, sandboxEffective, sandboxErr := execSandboxConfig(os.Getenv)
 	if sandboxErr != nil {
 		log.Printf("agent: %v", sandboxErr)
@@ -1255,7 +1256,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			log.Printf("agent: ingress drain not armed yet: %s", a.Reason)
 		}
 	}
-	edgeOpts := append([]edge.RunOption{
+	edgeOpts := append([]edge.RunOption{edge.WithInheritedListeners(inheritedListeners),
 		edge.WithShutdownStarted(func(at time.Time) {
 			shutdownDeadline = at.Add(agentShutdownBudget)
 			ingress.shutdownStarted()

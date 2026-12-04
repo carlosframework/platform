@@ -184,11 +184,19 @@ type edgesFileView struct {
 	HATake   json.RawMessage `json:"ha_take"`
 	Role     json.RawMessage `json:"role"`
 	Headroom json.RawMessage `json:"headroom"`
+	// FleetServing is the hub's "fleet_serving" (hub HA spec §3.3), read
+	// only through fleetServing.
+	FleetServing json.RawMessage `json:"fleet_serving"`
 	// placementNull is an explicit "placement": null. The holder decoder
 	// reads it as "" as before; cold-wake placement refuses it, because an
 	// omitted or empty placement is the home scope and null is neither.
 	placementNull bool
 }
+
+// fleetServing reports whether f's box says it serves fleet names (hub HA
+// spec §3.3): true only for a JSON true (edgesfile.FleetServing). A fleet
+// entry is eligible on such a file whatever its tenant admission says.
+func (f edgesFileView) fleetServing() bool { return edgesfile.FleetServing(f.FleetServing) }
 
 // dialPoint is f's dial fields, as edgesfile reads them.
 func (f edgesFileView) dialPoint() edgesfile.DialPoint {
@@ -218,6 +226,11 @@ type edgesHostView struct {
 	// Wildcard marks a delegated customer wildcard parent's catch-all entry
 	// (#305): WildcardParents feeds it to the wildcard manager.
 	Wildcard bool `json:"wildcard,omitempty"`
+	// Fleet marks a name the hub serves through a fleet's or a link's
+	// channel (hub HA spec §3.3): its claim is eligible by the fleet rule
+	// (edgesfile.AdmissionFields.ClaimEligible), not by the box's tenant
+	// admission. Absent reads as false: the ordinary rule.
+	Fleet bool `json:"fleet,omitempty"`
 	// Account and App are the one app that owns every route the publishing
 	// box serves under this name (#175 P7). The publisher leaves both out
 	// when the name is split between apps; so does a publisher that predates
@@ -1126,7 +1139,7 @@ func foldHomes(files map[string]edgesFileView, self string, privateDial bool) (m
 			c := edgesfile.NameClaim{Source: k, Name: host, Class: edgesfile.NameClassOf(role, h.Alias), Account: h.Account, App: h.App,
 				AdmissionAware: len(f.BoxRole) > 0 || len(f.Admitted) > 0 || len(f.Drained) > 0,
 				TargetHost:     h.TargetHost, Stamp: h.Stamp, Incarnation: h.Incarnation, ServingSeq: h.ServingSeq,
-				Eligible: h.Role == edgeRoleHome && f.HomeEligible() && addr != "", Dial: addr, Box: f.Box}
+				Eligible: h.Role == edgeRoleHome && f.ClaimEligible(h.Fleet, f.fleetServing(), addr), Fleet: h.Fleet, Dial: addr, Box: f.Box}
 			claims[host] = append(claims[host], c)
 			if entries[host] == nil {
 				entries[host] = map[string]homeEntry{}

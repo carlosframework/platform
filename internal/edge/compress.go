@@ -335,6 +335,13 @@ func (g *gzipWriter) Flush() {
 	}
 }
 
+// Unwrap gives http.NewResponseController the writer below, so a read or
+// write deadline set through this wrapper reaches the connection (the
+// bounded body cleanup after an early answer: answerWithoutBody,
+// finishEarlyAnswer). Flush and Hijack stay this wrapper's own: the
+// controller finds them here before it unwraps.
+func (g *gzipWriter) Unwrap() http.ResponseWriter { return g.ResponseWriter }
+
 // Hijack forwards to the writer below, when it supports it — the same
 // optional-interface pattern countingWriter and recordingResponseWriter use.
 // ServeHTTP returns on the upgrade path before this wrapper is constructed, so

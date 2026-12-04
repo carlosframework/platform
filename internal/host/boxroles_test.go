@@ -370,6 +370,61 @@ func TestAdmissionPublishedRouteAuthority(t *testing.T) {
 	}
 }
 
+// TestFleetClaimEligibleWhileBooting (hub HA spec §3.3, published half),
+// on TestAdmissionPublishedRouteAuthority's path: the hub's real writer,
+// booting and not admitted, then a sender's fold of the file and the
+// console's election over the same store. The fleet name is dialable to
+// the hub; an ordinary tenant name on the same file is not.
+func TestFleetClaimEligibleWhileBooting(t *testing.T) {
+	ctx := context.Background()
+	setHubEnv(t, fpTunnel, "")
+	s := release.NewDirStore(t.TempDir())
+	reg := fpRegistry(t)
+	fpPutForward(t, reg, fpForward(fpEligible, "home", fpOwner))
+	if err := reg.Upsert(fpPlain("plain.example.com")); err != nil {
+		t.Fatal(err)
+	}
+	if err := status.WriteBox(ctx, s, status.Box{Label: "hub", GeneratedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	pub := &rolePublication{role: boxroles.Booting}
+	var last []byte
+	if err := edgesFilePass(ctx, s, reg, edgesFile{Box: "hub", RoleSource: pub}, "203.0.113.1", &last); err != nil {
+		t.Fatal(err)
+	}
+	body, _, err := s.Get(ctx, edgesFileKey("hub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f edgesFile
+	if err := json.Unmarshal(body, &f); err != nil {
+		t.Fatal(err)
+	}
+	if f.BoxRole != boxroles.Booting || f.Admitted == nil || *f.Admitted || pub.publishedRole != boxroles.Booting {
+		t.Fatalf("positive control: not a booting publication:\n%s", body)
+	}
+	snap, err := edgesfile.ReadSnapshot(ctx, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	won, _, err := edgesfile.ElectHomesForEveryReader(snap.Files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		host     string
+		dialable bool
+	}{{fpEligible, true}, {"plain.example.com", false}} {
+		box, ok, err := edge.FoldedHome(map[string][]byte{edgesFileKey("hub"): body}, "sender", c.host)
+		if err != nil || ok != c.dialable || (ok && box != "hub") {
+			t.Errorf("a sender folds %s to %q, %v (%v); want dialable %v:\n%s", c.host, box, ok, err, c.dialable, body)
+		}
+		if got := won[c.host].Box; (got == "hub") != c.dialable || (got != "" && got != "hub") {
+			t.Errorf("the console elects %q for %s, want dialable %v", got, c.host, c.dialable)
+		}
+	}
+}
+
 func TestRoleExistingTick(t *testing.T) {
 	r, s, w, role, _ := roleReaderFixture(t)
 	old := armedBoxRoleReader.Swap(r)

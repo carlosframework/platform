@@ -109,6 +109,10 @@ type tunnelConn struct {
 	// ("" from a box that predates it). The hub sends an upgrade only to a
 	// connection whose caps are tunnelclient.CapUpgrade (spec §4.9).
 	caps string
+	// registeredAt is when the hub published this connection. A copy
+	// whose channel registered inside the warm-up window rises on its
+	// first passing probe (replicaProber.record, hub HA spec §3.4).
+	registeredAt time.Time
 }
 
 type TunnelHub struct {
@@ -160,6 +164,10 @@ type TunnelHub struct {
 	// §4.6.2). nil on a hub used without EnableTunnels, which then refuses
 	// every upgrade (errNoAdmission).
 	edge *Edge
+	// warm is the edge's fleet warm-up (fleetwarm.go), set by
+	// EnableTunnels: each published connection wakes the requests it
+	// holds. nil holds nothing.
+	warm *fleetWarm
 }
 
 func NewTunnelHub(host string, clients map[string]string) *TunnelHub {
@@ -326,9 +334,11 @@ func (h *TunnelHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		old.raw.Close() // a re-register replaces the previous channel
 	}
 	h.nextGeneration++
-	tc := &tunnelConn{generation: h.nextGeneration, closed: wire.closed, cc: cc, raw: conn, dynamic: viaDynamic || viaLink, caps: r.Header.Get(tunnelclient.CapsHeader)}
+	tc := &tunnelConn{generation: h.nextGeneration, closed: wire.closed, cc: cc, raw: conn, dynamic: viaDynamic || viaLink, caps: r.Header.Get(tunnelclient.CapsHeader), registeredAt: time.Now()}
 	h.conns[name] = tc
 	h.mu.Unlock()
+	// Requests held for a channel ask again (fleetwarm.go).
+	h.warm.fire()
 	log.Printf("edge: tunnel %s: connected from %s", name, conn.RemoteAddr())
 	if viaLink {
 		go h.watchLink(name, linkID, tc)

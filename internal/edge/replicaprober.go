@@ -93,6 +93,10 @@ type replicaProber struct {
 	routes  map[string]registry.Route
 	stopped bool
 	wg      sync.WaitGroup
+	// warm, when set, is the edge's fleet warm-up (fleetwarm.go): a copy
+	// whose channel registered inside its window rises on one passing
+	// probe, and every rise wakes the requests it holds. Set before Sync.
+	warm *fleetWarm
 }
 
 func newReplicaProber(hub *TunnelHub, probe replicaProbeFunc, clock replicaProbeClock) *replicaProber {
@@ -237,8 +241,16 @@ func (p *replicaProber) run(j *replicaJob) {
 	}
 }
 func (p *replicaProber) record(j *replicaJob, conn *tunnelConn, c replicas.Copy, err, cause error) {
+	rose := false
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	defer func() {
+		p.mu.Unlock()
+		// Requests held for a copy ask again, after the lock: their check
+		// takes it (fleetwarm.go).
+		if rose {
+			p.warm.fire()
+		}
+	}()
 	current := p.jobs[replicaSlot{j.key.host, j.key.box}]
 	if current != j || j.ctx.Err() != nil {
 		return
@@ -280,7 +292,14 @@ func (p *replicaProber) record(j *replicaJob, conn *tunnelConn, c replicas.Copy,
 	if reason != "" {
 		failure = errors.New(reason)
 	}
-	current.count.recordProbe(failure, replicaProbeFail, replicaProbeRise, p.clock.Now())
+	// A copy whose channel registered inside the warm-up window rises on
+	// its first passing probe (hub HA spec §3.4); otherwise on two.
+	riseAt := replicaProbeRise
+	if p.warm.freshChannel(conn.registeredAt) {
+		riseAt = 1
+	}
+	transition, _ := current.count.recordProbe(failure, replicaProbeFail, riseAt, p.clock.Now())
+	rose = transition == "up"
 	current.risen = current.risen || current.count.up
 	current.sample.Healthy = current.count.up
 	current.sample.ObservedAt = p.clock.Now()
@@ -461,6 +480,7 @@ func (e *Edge) replicaProberForRouting() *replicaProber {
 	defer e.replicaMu.Unlock()
 	if e.replicaProbes == nil {
 		e.replicaProbes = newReplicaProber(e.tunnels, e.ReplicaProbe, nil)
+		e.replicaProbes.warm = e.warm
 	}
 	return e.replicaProbes
 }

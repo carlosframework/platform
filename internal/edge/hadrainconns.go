@@ -94,11 +94,14 @@ type connDrain struct {
 	servers []*http.Server
 }
 
-// trackedRequest is one request in flight: its cancel, and the connection
-// it arrived on (nil when the server was not registered with serve).
+// trackedRequest is one request in flight: its cancel, the connection it
+// arrived on (nil when the server was not registered with serve), and
+// the writer it was tracked with, through which cutBefore ends its stream
+// alone.
 type trackedRequest struct {
 	cancel context.CancelFunc
 	conn   net.Conn
+	w      http.ResponseWriter
 }
 
 type drainConnKey struct{}
@@ -128,7 +131,7 @@ func (d *connDrain) track(w http.ResponseWriter, r *http.Request) (*http.Request
 	}
 	d.next++
 	id := d.next
-	d.active[id] = trackedRequest{cancel: cancel, conn: c}
+	d.active[id] = trackedRequest{cancel: cancel, conn: c, w: w}
 	d.mu.Unlock()
 	if d.draining.Load() {
 		w.Header().Set("Connection", "close")
@@ -198,6 +201,108 @@ func (d *connDrain) cut() int {
 	}
 	return len(d.active)
 }
+
+// boundary is the drain cohort's limit (hub HA spec §3.2): the id of the
+// last request tracked so far. Every request tracked from now on has a
+// larger id, so ids at or below it are the requests admitted before.
+func (d *connDrain) boundary() uint64 {
+	limit, _ := d.cohort()
+	return limit
+}
+
+// cohort is boundary and, taken under the same lock, how many requests
+// are in flight at it (all of them at or below it).
+func (d *connDrain) cohort() (uint64, int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.next, len(d.active)
+}
+
+// waitIdleBefore is waitIdle for the cohort only: it waits until no
+// request with an id at or below limit is in flight, or until done fires.
+// Requests tracked after the boundary do not hold it.
+func (d *connDrain) waitIdleBefore(limit uint64, done <-chan struct{}) bool {
+	var left []uint64
+	d.mu.Lock()
+	for id := range d.active {
+		if id <= limit {
+			left = append(left, id)
+		}
+	}
+	d.mu.Unlock()
+	for {
+		d.mu.Lock()
+		// The cohort only shrinks: nothing at or below limit is tracked
+		// again, so only the ids still left need checking.
+		left = slices.DeleteFunc(left, func(id uint64) bool {
+			_, ok := d.active[id]
+			return !ok
+		})
+		if len(left) == 0 {
+			d.mu.Unlock()
+			return true
+		}
+		if d.changed == nil {
+			d.changed = make(chan struct{})
+		}
+		ch := d.changed
+		d.mu.Unlock()
+		select {
+		case <-ch:
+		case <-done:
+			return false
+		}
+	}
+}
+
+// cutBefore is cut for the cohort only, and connection-aware. Each
+// request with an id at or below limit is ended on its own stream first:
+// its read and write deadlines are set in the past through its writer
+// (http.ResponseController), so a handler blocked reading the body (an
+// upload stalled in replicaReplayableBody's io.ReadFull) or writing the
+// response returns an error, and an HTTP/2 stream is reset (RST_STREAM)
+// while its connection carries on. Then its context is cancelled, and its
+// connection is closed only when no newer request shares it: an HTTP/1
+// connection carries one request at a time, so it closes as under cut, a
+// hijacked one included. Newer requests are left running. It returns how
+// many it cut and does not wait for them: the caller joins with
+// waitIdleBefore, under its own deadline.
+//
+// The deadlines are set under d.mu: a request still in active has not
+// passed its untrack, so its handler has not returned and its writer is
+// still live (an HTTP/2 writer must not be used after its handler
+// returns).
+func (d *connDrain) cutBefore(limit uint64) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	shared := make(map[net.Conn]bool)
+	for id, t := range d.active {
+		if id > limit && t.conn != nil {
+			shared[t.conn] = true
+		}
+	}
+	n := 0
+	for id, t := range d.active {
+		if id > limit {
+			continue
+		}
+		n++
+		if t.w != nil {
+			rc := http.NewResponseController(t.w)
+			_ = rc.SetReadDeadline(cutDeadline)
+			_ = rc.SetWriteDeadline(cutDeadline)
+		}
+		t.cancel()
+		if t.conn != nil && !shared[t.conn] {
+			_ = t.conn.Close()
+		}
+	}
+	return n
+}
+
+// cutDeadline is the past deadline cutBefore sets: a deadline already
+// passed fires at once (an HTTP/2 stream resets as the call returns).
+var cutDeadline = time.Unix(1, 0)
 
 // ErrDrainNotIdle is a connection drain that could not establish zero
 // requests in flight: handlers still running after their contexts were

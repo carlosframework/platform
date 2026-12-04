@@ -63,6 +63,8 @@ func TestBackhaulFallbackAttemptBound(t *testing.T) {
 		}
 	})
 	t.Run("follow cannot fall back", func(t *testing.T) {
+		// Today's 502 with the sender hold off; the hold's twin is below.
+		edge.SetBackhaulHoldFor(t, 0)
 		svc, rt, bucket, _ := backhaulHeldService(t, "betty")
 		s := edge.NewBackhaulHolderScene(t, bucket, svc, rt)
 		failed := s.FailBackhaulDial(t, true)
@@ -75,6 +77,7 @@ func TestBackhaulFallbackAttemptBound(t *testing.T) {
 		}
 	})
 	t.Run("two dial failures", func(t *testing.T) {
+		edge.SetBackhaulHoldFor(t, 0)
 		svc, rt, bucket, _ := backhaulHeldService(t, "betty")
 		s := edge.NewBackhaulHolderScene(t, bucket, svc, rt)
 		first, second := s.FailBackhaulDial(t, false), s.FailBackhaulDial(t, true)
@@ -83,6 +86,51 @@ func TestBackhaulFallbackAttemptBound(t *testing.T) {
 			t.Fatalf("answer=%d %q dials=%d/%d, want 502 and 1/1", status, body, first.Load(), second.Load())
 		}
 	})
+}
+
+// The hold's twin of TestBackhaulFallbackAttemptBound (hub HA spec §3.5):
+// the second and last attempt's destination refuses too, and is held
+// (there is no attempt left to fall back with) until the bound, then
+// 503 backhaul-unreachable. Its tries are connections, not attempts:
+// each box was one attempt, the first box was dialled once, the second
+// more than once.
+func TestBackhaulFallbackAttemptBoundHeld(t *testing.T) {
+	for _, tc := range []struct {
+		name, method string
+		fallback     bool
+	}{
+		{"follow cannot fall back", "GET", false},
+		{"two dial failures", "POST", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			edge.SetBackhaulHoldFor(t, time.Second)
+			svc, rt, bucket, _ := backhaulHeldService(t, "betty")
+			s := edge.NewBackhaulHolderScene(t, bucket, svc, rt)
+			second := s.FailBackhaulDial(t, true)
+			var first interface{ Load() int64 }
+			if tc.fallback {
+				first = s.FailBackhaulDial(t, false)
+			}
+			body := ""
+			if tc.method == "POST" {
+				body = "once"
+			}
+			status, headers, got := s.Request(t, tc.method, "/", body)
+			if status != 503 || headers.Get("X-Carlos-Answer") != "backhaul-unreachable" || headers.Get("Retry-After") != "5" {
+				t.Fatalf("answer=%d %v %q, want 503 backhaul-unreachable", status, headers, got)
+			}
+			a, b := s.Counts()
+			if tc.fallback && (a != 0 || first.Load() != 1) {
+				t.Fatalf("first box requests=%d dials=%d, want one attempt there, not held (it had a fallback)", a, first.Load())
+			}
+			if !tc.fallback && a != 1 {
+				t.Fatalf("first box requests=%d, want the first attempt answered there", a)
+			}
+			if b != 0 || second.Load() < 2 {
+				t.Fatalf("second box requests=%d dials=%d, want the second attempt held through several tries", b, second.Load())
+			}
+		})
+	}
 }
 
 func TestBackhaulRememberedConnectFallback(t *testing.T) {
@@ -155,6 +203,9 @@ func TestBackhaulFallbackViewRefusals(t *testing.T) {
 		{"other class", "alias", true, true}, {"other target", "target_host", "other.test", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			// No alternative, so the sender would hold: off here, for
+			// today's 502 at once (TestBackhaulHold* cover the hold).
+			edge.SetBackhaulHoldFor(t, 0)
 			svc, rt, bucket, _ := backhaulHeldService(t, "betty")
 			s := edge.NewBackhaulHolderScene(t, bucket, svc, rt)
 			if tc.claim {

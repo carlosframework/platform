@@ -108,7 +108,7 @@ func (e *Edge) routeHAIngress(w http.ResponseWriter, r *http.Request, host, rout
 		}
 		return false
 	}
-	if e.admissionRefuses(w, r, rt) {
+	if e.admissionRefuses(w, r, rt, ArmNone) {
 		return true
 	}
 	if rt.Host == "" || !rt.HA || resolved.State == edgesfile.NameHeld {

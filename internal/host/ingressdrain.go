@@ -180,7 +180,8 @@ type ingressReport struct {
 	Verdict      string   `json:"verdict,omitempty"`
 	Reasons      []string `json:"reasons,omitempty"`
 	TargetGroups []string `json:"target_groups,omitempty"`
-	// When the drain started and each step ended.
+	// When the drain started and each step ended. ListenersClosedAt stays
+	// unset on a hub, which keeps its listeners open (hub HA spec §3.2).
 	StartedAt         *time.Time `json:"started_at,omitempty"`
 	HealthFailedAt    *time.Time `json:"health_failed_at,omitempty"`
 	WaitEndedAt       *time.Time `json:"wait_ended_at,omitempty"`
@@ -392,8 +393,9 @@ func (d *ingressDrain) run(e ingressEdge, arm ingressArming, rep *ingressReport,
 	waited := d.at()
 	d.note(func() { rep.Verdict, rep.Reasons, rep.WaitEndedAt = verdict, slices.Clone(reasons), waited })
 
-	// Step 3. From here the box serves nothing on its public ports, so
-	// the agent ends itself if the stop does not come. Its deadline is
+	// Step 3. From here the box serves nothing on its public ports (a
+	// hub keeps them open and serves hops, hub HA spec §3.2), and the
+	// agent ends itself if the stop does not come. Its deadline is
 	// absolute, from the request: the connection wait and the edge's join
 	// both end inside it.
 	ctx, cancel := context.WithTimeout(context.Background(), started.Add(ingressCloseBy).Sub(d.clock.now()))
@@ -401,7 +403,9 @@ func (d *ingressDrain) run(e ingressEdge, arm ingressArming, rep *ingressReport,
 	cancel()
 	closed := d.at()
 	d.note(func() {
-		rep.ListenersClosedAt = closed
+		if !out.KeptListening {
+			rep.ListenersClosedAt = closed
+		}
 		rep.HeldClosed, rep.Finished, rep.Closed = out.HeldClosed, out.Finished, out.Closed
 		if err != nil {
 			rep.CloseError = err.Error()
@@ -426,7 +430,11 @@ func (d *ingressDrain) run(e ingressEdge, arm ingressArming, rep *ingressReport,
 	if len(reasons) > 0 {
 		why = ": " + strings.Join(reasons, "; ")
 	}
-	log.Printf("agent: ingress drain done: %s%s; listeners closed, %d request(s) finished, %d cut, %d held stream(s) closed", verdict, why, out.Finished, out.Closed, out.HeldClosed)
+	listeners := "listeners closed"
+	if out.KeptListening {
+		listeners = "listeners kept open (hub)"
+	}
+	log.Printf("agent: ingress drain done: %s%s; %s, %d request(s) finished, %d cut, %d held stream(s) closed", verdict, why, listeners, out.Finished, out.Closed, out.HeldClosed)
 	if err != nil {
 		log.Printf("agent: ingress drain: closing the listeners: %v", err)
 	}

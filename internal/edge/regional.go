@@ -170,7 +170,7 @@ func (e *Edge) regionalHAIngress(w http.ResponseWriter, r *http.Request, host st
 		HAUnavailableResponse(w, r)
 		return true
 	}
-	if e.admissionRefuses(w, r, rt) {
+	if e.admissionRefuses(w, r, rt, ArmNone) {
 		return true
 	}
 	if blocked := e.haIngressBlocked.Load(); blocked != nil && ((*blocked)[host] || (*blocked)[rt.Host]) {

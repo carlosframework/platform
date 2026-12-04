@@ -66,6 +66,9 @@ func TestDoorBackhaulAlternativeOwnerRefresh(t *testing.T) {
 				s.FirstApp(t)
 				wantStatus := 200
 				if !suspect {
+					// No alternative of the old owner: the sender hold is
+					// off, for today's 502 at once.
+					edge.SetBackhaulHoldFor(t, 0)
 					s.FailBackhaulDial(t, false)
 					wantStatus = 502
 				}

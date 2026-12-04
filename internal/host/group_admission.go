@@ -315,6 +315,11 @@ func (a *fixedAdmission) armRoles(ctx context.Context, getenv func(string) strin
 func (a *fixedAdmission) TenantAdmitted() bool {
 	return a.state.Admitted() && (a.hairpin == nil || a.hairpinReady.Load())
 }
+
+// GroupMember reports whether this box joined through a group reference
+// (CARLOS_BOX_REFERENCE=group). The edge reads it: a group member's hub
+// never lets a fleet-arm row skip tenant admission (hub HA spec §3.3).
+func (a *fixedAdmission) GroupMember() bool                            { return a != nil && a.group }
 func (a *fixedAdmission) TenantAdmissionExempt(rt registry.Route) bool { return a.exempt(rt) }
 func (a *fixedAdmission) CloseTenantAdmission()                        { a.Close() }
 

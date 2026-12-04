@@ -28,9 +28,13 @@ type NameClaim struct {
 	Stamp                    int64
 	Incarnation, ServingSeq  uint64
 	Eligible                 bool
-	AdmissionAware           bool
-	Local                    bool
-	Dial, Box                string
+	// Fleet marks a claim from a "fleet" entry (hub HA spec §3.3): its
+	// eligibility is the fleet rule (AdmissionFields.ClaimEligible), and
+	// an alternative to it is chosen by the fleet candidate rule.
+	Fleet          bool
+	AdmissionAware bool
+	Local          bool
+	Dial, Box      string
 }
 
 type NameResolution struct {

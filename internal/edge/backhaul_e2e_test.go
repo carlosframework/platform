@@ -862,6 +862,9 @@ func TestBackhaulE2EAcrossTwoEdges(t *testing.T) {
 	})
 
 	t.Run("a poisoned map is a bad gateway, and never a loop", func(t *testing.T) {
+		// The sender hold off: a refused box is otherwise held, then 503
+		// backhaul-unreachable (TestBackhaulHold*). Never a loop either way.
+		setBackhaulHoldFor(t, 0)
 		if _, box, ok := s.b.homes.Home(e2eDeadHost); !ok || box != "carol" {
 			t.Fatalf("test bug: the map must name the dead box for %s (got %q, %v)", e2eDeadHost, box, ok)
 		}

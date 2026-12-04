@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"net/http/httptrace"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -672,5 +673,243 @@ func TestPlainListenerTakesPartInTheIngressDrainOnly(t *testing.T) {
 	}
 	if g := <-stuck; g.err == nil && g.body == "challenge" {
 		t.Fatalf("the stuck challenge was answered: %+v", g)
+	}
+}
+
+// A hub (hub HA spec §3.2, S0): step 3 keeps both public listeners open,
+// so the hops other edges send it during the wait are served. A new TLS
+// connection after step 3 is accepted and its answer says Connection:
+// close; :80 still answers; neither serve loop has ended.
+func TestCloseIngressHubKeepsAccepting(t *testing.T) {
+	e := &Edge{}
+	e.EnableTunnels(NewTunnelHub("tunnel.example.com", nil))
+	ie := newIngressEdge(t, e, func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok") })
+	r := <-ie.closeIngress(30 * time.Second)
+	if r.err != nil || !r.out.KeptListening || r.out.Closed != 0 || r.in > 5*time.Second {
+		t.Fatalf("step 3 on a hub: %+v", r)
+	}
+	var dialed atomic.Bool
+	ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+		ConnectStart: func(string, string) { dialed.Store(true) },
+	})
+	req, _ := http.NewRequestWithContext(ctx, "GET", "https://"+ie.httpsAddr+"/", nil)
+	resp, err := ie.client(t, false).Do(req)
+	if err != nil {
+		t.Fatalf("a new connection after step 3: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !dialed.Load() || resp.StatusCode != 200 || !resp.Close || string(body) != "ok" {
+		t.Fatalf("after step 3: dialed %v, %d %q, close %v", dialed.Load(), resp.StatusCode, body, resp.Close)
+	}
+	resp = ie.get(t, ie.client(t, true), "/")
+	resp.Body.Close()
+	if resp.StatusCode != 200 || resp.ProtoMajor != 2 {
+		t.Fatalf("HTTP/2 after step 3: %d %s", resp.StatusCode, resp.Proto)
+	}
+	resp, err = (&http.Client{Transport: &http.Transport{}}).Get("http://" + ie.httpAddr + "/")
+	if err != nil {
+		t.Fatalf(":80 after step 3: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !resp.Close {
+		t.Fatalf(":80 after step 3: %d, close %v", resp.StatusCode, resp.Close)
+	}
+	for name, ch := range map[string]chan error{"https": ie.httpsErr, "http": ie.httpErr} {
+		select {
+		case err := <-ch:
+			t.Fatalf("%s serve loop ended on a hub: %v", name, err)
+		default:
+		}
+	}
+}
+
+// hubWaitSeam replaces keepIngressOpen's wait bound for one test: the
+// wait starts (started is closed, the cohort already taken) and ends when
+// the test closes bound, or with ctx.
+func hubWaitSeam(t *testing.T) (started, bound chan struct{}) {
+	t.Helper()
+	started, bound = make(chan struct{}), make(chan struct{})
+	prev := hubWaitBound
+	hubWaitBound = func(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+		ctx, cancel := context.WithCancel(ctx)
+		close(started)
+		go func() {
+			select {
+			case <-bound:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		return ctx, cancel
+	}
+	t.Cleanup(func() { hubWaitBound = prev })
+	return started, bound
+}
+
+// The drain cohort (§3.2, R2-new-2): on a hub only what was admitted
+// before step 3 began is cut at the bound. A long response admitted
+// before is cut; a POST admitted during the wait, still running at the
+// bound, is left running and completes 200.
+func TestCloseIngressHubCutsOnlyTheCohort(t *testing.T) {
+	e := &Edge{}
+	e.EnableTunnels(NewTunnelHub("tunnel.example.com", nil))
+	started, bound := hubWaitSeam(t)
+	cancelled := make(chan struct{}, 1)
+	admitted := make(chan struct{})
+	ie := newIngressEdge(t, e, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/long":
+			w.WriteHeader(200)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			cancelled <- struct{}{}
+		case "/short":
+			close(admitted)
+			b, _ := io.ReadAll(r.Body)
+			io.WriteString(w, "ok "+string(b))
+		}
+	})
+	long := ie.get(t, ie.client(t, false), "/long")
+	defer long.Body.Close()
+	waitInFlight(t, e, 1)
+
+	done := ie.closeIngress(30 * time.Second)
+	<-started
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	type got struct {
+		resp *http.Response
+		body string
+		err  error
+	}
+	short := make(chan got, 1)
+	post := ie.client(t, false)
+	go func() {
+		req, _ := http.NewRequest("POST", "https://"+ie.httpsAddr+"/short", pr)
+		req.ContentLength = -1
+		resp, err := post.Do(req)
+		if err != nil {
+			short <- got{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		short <- got{resp, string(b), err}
+	}()
+	select {
+	case <-admitted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the POST was never admitted")
+	}
+	close(bound)
+
+	r := <-done
+	if r.err != nil || !r.out.KeptListening || r.out.Closed != 1 || r.out.Finished != 0 {
+		t.Fatalf("step 3: %+v; want the long response cut at the bound and nothing else", r)
+	}
+	select {
+	case <-cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("the long response's context was not cancelled")
+	}
+	if _, err := readFor(long.Body, time.Second); err == nil {
+		t.Fatal("the long response did not end")
+	}
+	if e.InFlight() != 1 {
+		t.Fatalf("in flight %d after the cut; want the POST", e.InFlight())
+	}
+	io.WriteString(pw, "body")
+	pw.Close()
+	g := <-short
+	if g.err != nil || g.resp.StatusCode != 200 || g.body != "ok body" || !g.resp.Close {
+		t.Fatalf("the POST admitted during the wait: %+v", g)
+	}
+}
+
+// Both listeners' cohorts are cut first, then joined under one deadline
+// bounded by the caller's context and drainJoinBound (hub HA review F2): a
+// handler on :443 and one on :80 that ignore their cancel hold step 3 only
+// until the caller's deadline, never one drainJoinBound each.
+func TestCloseIngressHubJoinsWithinTheCallersDeadline(t *testing.T) {
+	prev := drainJoinBound
+	drainJoinBound = 2 * time.Second
+	defer func() { drainJoinBound = prev }()
+	e := &Edge{}
+	e.EnableTunnels(NewTunnelHub("tunnel.example.com", nil))
+	started, bound := hubWaitSeam(t)
+	stuck := make(chan struct{})
+	entered := make(chan struct{}, 2)
+	ie := newIngressEdgeWith(t, e, func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		<-stuck
+	}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		<-stuck
+	}))
+	var clients sync.WaitGroup
+	for _, url := range []string{"https://" + ie.httpsAddr + "/stuck", "http://" + ie.httpAddr + "/.well-known/acme-challenge/stuck"} {
+		c := ie.client(t, false)
+		clients.Add(1)
+		go func() {
+			defer clients.Done()
+			if resp, err := c.Get(url); err == nil {
+				resp.Body.Close()
+			}
+		}()
+	}
+	defer func() {
+		close(stuck)
+		clients.Wait()
+	}()
+	<-entered
+	<-entered
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type result struct {
+		out IngressClose
+		err error
+		in  time.Duration
+	}
+	done := make(chan result, 1)
+	start := time.Now()
+	go func() {
+		out, err := e.CloseIngress(ctx, 30*time.Second)
+		done <- result{out, err, time.Since(start)}
+	}()
+	<-started
+	close(bound) // the wait ends: both cohorts are cut
+	// The caller's deadline, well inside one drainJoinBound.
+	time.AfterFunc(200*time.Millisecond, cancel)
+	r := <-done
+	if r.err != nil || !r.out.KeptListening || r.out.Closed != 2 {
+		t.Fatalf("step 3: %+v; want both stuck handlers cut", r)
+	}
+	if r.in >= drainJoinBound {
+		t.Fatalf("step 3 took %s; want it ended by the caller's deadline, not a join per listener", r.in)
+	}
+}
+
+// On an edge without tunnels step 3 is unchanged: the listeners close and
+// the serve loops end.
+func TestCloseIngressNonHubStillCloses(t *testing.T) {
+	e := &Edge{}
+	ie := newIngressEdge(t, e, func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok") })
+	done := ie.closeIngress(time.Second)
+	ie.listenersClosed(t)
+	r := <-done
+	if r.err != nil || r.out.KeptListening {
+		t.Fatalf("step 3 on an edge without tunnels: %+v", r)
+	}
+	for name, ch := range map[string]chan error{"https": ie.httpsErr, "http": ie.httpErr} {
+		select {
+		case err := <-ch:
+			if !errors.Is(err, http.ErrServerClosed) {
+				t.Fatalf("%s serve loop ended with %v", name, err)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("%s serve loop still running", name)
+		}
 	}
 }

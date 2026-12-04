@@ -75,6 +75,15 @@ type edgeHost struct {
 	// own dispatch never acts on it — a replica box serves its row exactly
 	// as any home serves its own, and a replica never hairpins.
 	Replica bool `json:"replica,omitempty"`
+	// Fleet marks a name this box serves through a fleet's or a link's
+	// channel (hub HA spec §3.3): the row's dispatch arm (edge.DispatchArm)
+	// is one edge.FleetServedArm names, the set the hub's edge exempts from
+	// its own tenant admission; an alias, a platform alias and a served
+	// catch-all take their primary's mark. Written only beside the file's
+	// FleetServing, so a reader's fleet rule (fleet_serving and an address)
+	// keeps it eligible while the hub boots. Additive (omitempty): an
+	// unmarked entry is judged by the box's admission, as before.
+	Fleet bool `json:"fleet,omitempty"`
 	// Wildcard marks a delegated customer wildcard parent (wildcard_domains,
 	// #305): the key is "*.<parent>" and every edge should load the parent's
 	// mirrored wildcard PEM. With role "home" the box also serves the
@@ -332,6 +341,13 @@ type edgesFile struct {
 	Box                 string          `json:"box"`
 	EIP                 string          `json:"eip"`
 	Region              string          `json:"region,omitempty"`
+
+	// FleetServing is true on the hub (fleetArmInputs: edge.HubArmed, its
+	// fleets and links read) when it is not a group member, on every
+	// write, the booting one included; absent everywhere else (hub HA spec
+	// §3.3). A reader keeps this file's fleet entries eligible by it alone,
+	// whatever BoxRole and Admitted say.
+	FleetServing *bool `json:"fleet_serving,omitempty"`
 
 	// DrainSource receives each written file's drain state and generation
 	// (hadrainstate.go); DrainPublishRequired writes the file even when its
@@ -692,6 +708,13 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		return fmt.Errorf("edges: %w", err)
 	}
 	verdict := edge.FleetArmVerdict(routes, armOwners, hub, tunnels)
+	// fleetServing (hub HA spec §3.3): the hub, its fleet state read, says
+	// so and marks every name it serves through a fleet's or a link's
+	// channel. A group member's edge never exempts those names from its
+	// admission (edge.fleetArmAdmitted), so it publishes neither, and no
+	// other box marks a name a reader would then hold to a rule its file
+	// cannot meet.
+	fleetServing := hub && !roleSourceGroupMember(ident.RoleSource)
 	withheld := make(map[string]bool, len(verdict.Refused))
 	for host := range verdict.Refused {
 		withheld[host] = true
@@ -762,6 +785,9 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		// homes from its checkout replicas. See the replica loop below for
 		// the account apex that rides along.
 		h := edgeHost{Role: "home", Platform: r.Platform || r.Provisioned, Replica: r.Replica}
+		// The arm Reload serves the row on, asked as Reload asks it.
+		_, viaFleet := verdict.Arm[r.Host]
+		h.Fleet = fleetServing && edge.FleetServedArm(edge.DispatchArm(r, viaFleet, tunnels))
 		// A route with a custom hostname (a first-route claim) is published
 		// whatever its DNS, as it always was, and now says whether this box
 		// has seen it pointing. dns_status is outside the registry
@@ -785,9 +811,17 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 	// A platform alias is served with its source's own entry, so one whose
 	// source is not served is not served either (Reload drops it when the
 	// source has no entry; one of a refused source is in withheld already).
+	// It is served on its source's arm too, so it takes the source's fleet
+	// mark.
 	for host, src := range platformSources {
-		if _, served := hosts[src]; !served {
+		source, served := hosts[src]
+		if !served {
 			delete(hosts, host)
+			continue
+		}
+		if h, ok := hosts[host]; ok {
+			h.Fleet = source.Fleet
+			hosts[host] = h
 		}
 	}
 	// Owners (#175 P7): computed over the served rows alone, before any alias
@@ -935,7 +969,7 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		}
 		hosts[a.Alias] = edgeHost{Role: "home", Alias: true, Account: acct, App: app, Stamp: p.Stamp,
 			Incarnation: p.Incarnation, ServingSeq: p.ServingSeq, TargetHost: primary,
-			DNSPointing: mark}
+			DNSPointing: mark, Fleet: p.Fleet}
 	}
 
 	// Replica placements (#162): a row minted from a role=replica record —
@@ -1026,12 +1060,13 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		// every 5-6 minutes, taking the name down about half of every hour.
 		// A catch-all we serve IS a materialized claim, which is what the
 		// mark means, so say so.
-		role, alias := "wildcard", false
+		role, alias, fleet := "wildcard", false, false
 		var acct, app, target string
 		var stamp int64
 		var inc, seq uint64
 		if primary, served := catchallServed[wd.Host]; served {
-			role, alias = "home", true
+			// The dial half dials the primary's backend: its fleet mark.
+			role, alias, fleet = "home", true, hosts[primary].Fleet
 			stamp = hosts[primary].Stamp // the dial half is the primary's installation
 			// and the primary's lifetime: its pair, and the primary as the
 			// target. The cert half dials nothing and carries neither.
@@ -1044,7 +1079,7 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 			acct, app = o.owner()
 		}
 		hosts[key] = edgeHost{Role: role, Wildcard: true, Alias: alias, Account: acct, App: app, Stamp: stamp,
-			Incarnation: inc, ServingSeq: seq, TargetHost: target}
+			Incarnation: inc, ServingSeq: seq, TargetHost: target, Fleet: fleet}
 	}
 	// Refusals hold through every fold above (Reload's refusedHosts): a
 	// withheld name is published under no alias of another row, and a remote
@@ -1127,6 +1162,10 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		f.NamedPools = []string{}
 	}
 	f.V, f.EIP, f.Hosts, f.Generation = 1, eip, hosts, ""
+	f.FleetServing = nil
+	if fleetServing {
+		f.FleetServing = &fleetServing
+	}
 	f = snapshotBoxRole(f)
 	// First group publication has the same reader barrier as CONTINUE.
 	if a, ok := f.RoleSource.(*fixedAdmission); ok && !a.state.Admitted() && !a.groupReadersReady(time.Now()) {
@@ -1187,6 +1226,15 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		assets.passDone(clocks, settled, true, f.Hosts)
 	}
 	return nil
+}
+
+// roleSourceGroupMember reports whether src, the writer's role source (this
+// box's admission, fixedAdmission), says its box is a group member: the
+// question the edge asks its admission (edge.fleetArmAdmitted). A source
+// without GroupMember is not a member.
+func roleSourceGroupMember(src edgesRoleSource) bool {
+	g, ok := src.(interface{ GroupMember() bool })
+	return ok && g.GroupMember()
 }
 
 // seedEdgesFileGate reads this box's last-published edges file at loop arm

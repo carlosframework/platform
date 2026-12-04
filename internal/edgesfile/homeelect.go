@@ -132,6 +132,8 @@ type electedEntry struct {
 	Incarnation uint64 `json:"incarnation"`
 	ServingSeq  uint64 `json:"serving_seq"`
 	TargetHost  string `json:"target_host"`
+	// Fleet is the entry's fleet mark (hub HA spec §3.3, ClaimEligible).
+	Fleet bool `json:"fleet"`
 }
 
 // electFile is one file's entries, decoded once for every reader.
@@ -141,6 +143,8 @@ type electFile struct {
 	box   string
 	dial  DialPoint
 	hosts map[string]electedEntry
+	// fleetServing is the file's fleet_serving (FleetServing).
+	fleetServing bool
 }
 
 // decodeForElection decodes every host entry of every file, in bucket-key
@@ -161,7 +165,8 @@ func decodeForElection(files []PlacementView) ([]electFile, error) {
 	slices.SortStableFunc(sorted, func(a, b PlacementView) int { return strings.Compare(key(a), key(b)) })
 	out := make([]electFile, 0, len(sorted))
 	for _, f := range sorted {
-		ef := electFile{AdmissionFields: f.AdmissionFields, key: key(f), box: f.Box, dial: f.DialPoint(), hosts: make(map[string]electedEntry, len(f.Hosts))}
+		ef := electFile{AdmissionFields: f.AdmissionFields, key: key(f), box: f.Box, dial: f.DialPoint(), hosts: make(map[string]electedEntry, len(f.Hosts)),
+			fleetServing: FleetServing(f.FleetServing)}
 		for host, raw := range f.Hosts {
 			var in electedEntry
 			if err := json.Unmarshal(raw, &in); err != nil {
@@ -193,7 +198,7 @@ func elect(files []electFile, r Reader) map[string]Elected {
 			}
 			c := NameClaim{Source: f.key, Name: host, Class: NameClassOf(in.Role, in.Alias), Account: in.Account, App: in.App,
 				TargetHost: in.TargetHost, Stamp: in.Stamp, Incarnation: in.Incarnation, ServingSeq: in.ServingSeq,
-				Eligible: f.HomeEligible() && addr != "", Dial: addr, Box: f.box}
+				Eligible: f.ClaimEligible(in.Fleet, f.fleetServing, addr), Fleet: in.Fleet, Dial: addr, Box: f.box}
 			claims[host] = append(claims[host], c)
 			if entries[host] == nil {
 				entries[host] = map[string]Elected{}
