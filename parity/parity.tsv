@@ -179,6 +179,7 @@ team-invite	team	gap		POST /a/{sqid}/invite ; POST /a/{sqid}/invite/revoke	wp-cl
 team-accept	team	console-only		GET /invite/{token} ; POST /invite/{token}			The invite arrives as an email link and is accepted in the browser.
 team-remove	team	gap		POST /a/{sqid}/members/remove	wp-cli-verbs		
 team-transfer	team	console-only		POST /a/{sqid}/members/transfer			Transferring ownership needs a passkey.
+team-role	team	console-only		POST /a/{sqid}/members/role			Changing someone's role needs a passkey.
 
 # account
 accounts-create	account	both	accounts create	GET /accounts/new ; POST /accounts/new			

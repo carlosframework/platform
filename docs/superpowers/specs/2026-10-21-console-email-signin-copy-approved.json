@@ -310,7 +310,7 @@
     },
     {
       "id": "team.confirm_note",
-      "text": "Removing a member, handing over ownership and deleting the account each ask you to confirm it's you. A signed-in browser on its own isn't enough.",
+      "text": "Changing someone's role, removing a member, handing over ownership and deleting the account each ask you to confirm it's you. A signed-in browser on its own isn't enough.",
       "original": "Removing a member, handing over ownership and deleting the account each ask you to confirm it's you. A signed-in browser on its own isn't enough.",
       "edited": false,
       "rerolled": false,

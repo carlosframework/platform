@@ -101,14 +101,16 @@ func (s *Server) handleAPIAvailability(w http.ResponseWriter, r *http.Request) {
 // telemetryGate is the instance gate plus the owner rule the telemetry PUT
 // keeps: the browser forms for these settings are owner-only, so the person
 // path here is too. A SERVICE holds no account role (AccountByID does
-// not populate Role), which is why this reads the kind first.
+// not populate Role), which is why this reads the kind first; a service is
+// held to its minter's role now (ownerAuthority), so an owner who is made a
+// member takes this reach of their credentials with them.
 func (s *Server) telemetryGate(w http.ResponseWriter, r *http.Request) (string, *Account, string, bool) {
 	principal, acct, app, ok := s.instanceGate(w, r)
 	if !ok {
 		return "", nil, "", false
 	}
 	p, _ := principalFrom(r.Context())
-	if p.Kind == PrincipalUser && acct.Role != RoleOwner {
+	if (p.Kind == PrincipalUser && acct.Role != RoleOwner) || (p.Kind == PrincipalService && !s.ownerAuthority(p, acct)) {
 		jsonError(w, http.StatusForbidden, "only an account owner can read or change an app's telemetry settings")
 		return "", nil, "", false
 	}
@@ -128,7 +130,9 @@ func (s *Server) handleAPITelemetryGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p, _ := principalFrom(r.Context())
-	protectionOnly := p.Kind == PrincipalUser && acct.Role != RoleOwner
+	// A member, or a service whose minter is not an owner now, sees only
+	// protection (telemetryGate's rule).
+	protectionOnly := (p.Kind == PrincipalUser && acct.Role != RoleOwner) || (p.Kind == PrincipalService && !s.ownerAuthority(p, acct))
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
 	st, _, err := telemetry.Read(ctx, s.cfg.Releases, telemetry.AppKey(acct.Sqid, app))

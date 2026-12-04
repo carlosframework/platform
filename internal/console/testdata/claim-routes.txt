@@ -262,6 +262,7 @@ route POST /a/{sqid}/invite
 route POST /a/{sqid}/invite/revoke
 route POST /a/{sqid}/links/{id}/unlink
 route POST /a/{sqid}/members/remove
+route POST /a/{sqid}/members/role
 route POST /a/{sqid}/members/transfer
 route POST /a/{sqid}/plan/keep
 route POST /a/{sqid}/services/new

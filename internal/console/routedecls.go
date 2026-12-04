@@ -402,6 +402,7 @@ var routeDecls = []routeDecl{
 	// step-up as well as ownership and CSRF (ownership.go, spec §7a).
 	{Pattern: "POST /a/{sqid}/members/remove", Handler: (*Server).handleRemoveMember},
 	{Pattern: "POST /a/{sqid}/members/transfer", Handler: (*Server).handleTransferOwnership},
+	{Pattern: "POST /a/{sqid}/members/role", Handler: (*Server).handleMemberRole},
 	{Pattern: "POST /a/{sqid}/delete", Handler: (*Server).handleDeleteAccount},
 	// The service-credential pane's writes (svcpage.go, issue #220):
 	// owner-only, and create/rotate behind passkey step-up besides. Revoke

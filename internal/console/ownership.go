@@ -46,6 +46,10 @@ func (s *Server) handleRemoveMember(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r) // owner()'s answer for a member
 		return
 	}
+	if r.PathValue("sqid") != acct.Sqid {
+		http.NotFound(w, r) // a mutation names its account exactly
+		return
+	}
 	if !s.requireFreshAuth(w, r, addr, raw) {
 		return
 	}
@@ -55,6 +59,9 @@ func (s *Server) handleRemoveMember(w http.ResponseWriter, r *http.Request) {
 	unlock := s.lockMembers(acct.Sqid)
 	var rev memberRevocation
 	err := s.membershipTransition(r.Context(), acct, time.Now(), func(tx *sql.Tx) error {
+		if err := requireOwnerTx(r.Context(), tx, acct.ID, addr); err != nil {
+			return err
+		}
 		var err error
 		rev, err = removeMemberRevokingTx(tx, acct.ID, target, s.store.gate != nil)
 		return err
@@ -70,6 +77,68 @@ func (s *Server) handleRemoveMember(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/a/"+acct.Sqid+"/team", http.StatusSeeOther)
 }
 
+// handleMemberRole makes a member an owner, or an owner a member, so an
+// account can have more than one owner. Same gates and order as
+// handleRemoveMember: session, CSRF, owner (the byte-identical 404), then
+// step-up. Under the member lock, so it and a removal, accept or invite are
+// one after the other.
+func (s *Server) handleMemberRole(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, role, ok := s.account(w, r)
+	if !ok {
+		return
+	}
+	if !csrfFormOK(r, raw) {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	if role != RoleOwner {
+		http.NotFound(w, r) // owner()'s answer for a member
+		return
+	}
+	if r.PathValue("sqid") != acct.Sqid {
+		http.NotFound(w, r) // a mutation names its account exactly
+		return
+	}
+	// From the POST body only: the step-up parks PostForm, so a query value
+	// read here would not be the one replayed.
+	want := r.PostFormValue("role")
+	if want != RoleOwner && want != RoleMember {
+		http.Error(w, "role must be owner or member", http.StatusBadRequest)
+		return
+	}
+	if !s.requireFreshAuth(w, r, addr, raw) {
+		return
+	}
+	target := strings.TrimSpace(r.PostFormValue("address"))
+	unlock := s.lockMembers(acct.Sqid)
+	err := s.membershipTransition(r.Context(), acct, time.Now(), SetMemberRoleWrite(r.Context(), acct.ID, addr, target, want, time.Now()))
+	unlock()
+	switch {
+	case err != nil:
+		log.Printf("console: member role %s %s -> %s: %v", acct.Sqid, target, want, err)
+		s.setFlash(w, "err", memberRoleAdvice(err, target))
+	case want == RoleOwner:
+		s.setFlash(w, "ok", teamRoleText("team.role_owner_ok", "address", target))
+	default:
+		s.setFlash(w, "ok", teamRoleText("team.role_member_ok", "address", target))
+	}
+	http.Redirect(w, r, "/a/"+acct.Sqid+"/team", http.StatusSeeOther)
+}
+
+// memberRoleAdvice turns SetMemberRoleWrite's error into the Team page's
+// words.
+func memberRoleAdvice(err error, target string) string {
+	switch {
+	case errors.Is(err, errNotAMember):
+		return teamRoleText("team.role_not_member", "address", target)
+	case errors.Is(err, errActorNotOwner):
+		return teamRoleText("team.role_failed", "address", target)
+	case strings.Contains(err.Error(), "last owner"):
+		return teamRoleText("team.role_last_owner", "address", target)
+	}
+	return teamRoleText("team.role_failed", "address", target)
+}
+
 // handleTransferOwnership hands the account to another member and steps the
 // current owner down to member — one transaction, so there is no instant with
 // two owners by accident or none by failure.
@@ -82,11 +151,18 @@ func (s *Server) handleTransferOwnership(w http.ResponseWriter, r *http.Request)
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
+	if r.PathValue("sqid") != acct.Sqid {
+		http.NotFound(w, r) // a mutation names its account exactly
+		return
+	}
 	if !s.requireFreshAuth(w, r, addr, raw) {
 		return
 	}
 	target := strings.TrimSpace(r.FormValue("address"))
-	if err := s.store.TransferOwnership(acct.ID, addr, target, time.Now()); err != nil {
+	unlock := s.lockMembers(acct.Sqid)
+	err := s.store.TransferOwnership(acct.ID, addr, target, time.Now())
+	unlock()
+	if err != nil {
 		log.Printf("console: transfer ownership: %v", err)
 		s.setFlash(w, "err", transferAdvice(err, target))
 	} else {
@@ -142,6 +218,13 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	// and finds it gone. Keyed by the account being deleted, so unrelated
 	// deletions never contend.
 	defer s.lockPlatformLifecycle(acct.Sqid)()
+	// With several owners, another can demote this one while the request
+	// waited on the lifecycle lock: re-read the role before anything
+	// irreversible.
+	if role, err := s.store.RoleContext(r.Context(), acct.ID, addr); err != nil || role != RoleOwner {
+		http.NotFound(w, r)
+		return
+	}
 	if s.billing != nil {
 		// LOCK ORDER (applocks.go): platform lifecycle, then account/plan,
 		// then the billing hold. This branch takes lifecycle (above), then
@@ -864,6 +947,11 @@ func (s *Store) TransferOwnership(accountID int64, from, to string, now time.Tim
 		return err
 	}
 	defer tx.Rollback()
+	// from must still own the account: with several owners, another can
+	// demote them while this request waits for the member lock.
+	if err := requireOwnerTx(context.Background(), tx, accountID, from); err != nil {
+		return err
+	}
 	var role string
 	err = tx.QueryRow(`SELECT role FROM memberships WHERE account_id = ? AND address = ?`,
 		accountID, to).Scan(&role)
@@ -871,6 +959,9 @@ func (s *Store) TransferOwnership(accountID int64, from, to string, now time.Tim
 		return fmt.Errorf("console: %s is not a member of this account", to)
 	}
 	if err != nil {
+		return err
+	}
+	if err := canonicalOwnerTarget(to); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE memberships SET role = ? WHERE account_id = ? AND address = ?`,

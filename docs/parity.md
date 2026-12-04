@@ -14,8 +14,8 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | partial | 9 |
 | gap | 73 |
 | cli-only | 21 |
-| console-only | 18 |
-| Total | 170 |
+| console-only | 19 |
+| Total | 171 |
 
 ## account
 
@@ -263,6 +263,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | team-accept | console-only |  | `GET /invite/{token}`<br>`POST /invite/{token}` |  | The invite arrives as an email link and is accepted in the browser. |
 | team-remove | gap |  | `POST /a/{sqid}/members/remove` | [wp-cli-verbs](#wp-cli-verbs) |  |
 | team-transfer | console-only |  | `POST /a/{sqid}/members/transfer` |  | Transferring ownership needs a passkey. |
+| team-role | console-only |  | `POST /a/{sqid}/members/role` |  | Changing someone's role needs a passkey. |
 
 ## tooling
 

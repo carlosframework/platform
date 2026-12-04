@@ -23,6 +23,7 @@ import (
 func TestAPITelemetryPutSetsAnalytics(t *testing.T) {
 	fx, _ := instanceFixture(t, "code-analytics-set")
 	op := serviceToken(t, fx.st, OpsAccountID, "ops", "titogo", svcrole.Operate)
+	makeOwner(t, fx, "paul@example.test") // the gate holds a service to its minter's role
 	put := func(body string) (int, string) {
 		st, _, b := rawReq(t, http.MethodPut, fx.ts.URL+"/api/cli/apps/"+fx.sqid+"/titogo/telemetry", op, body)
 		return st, b

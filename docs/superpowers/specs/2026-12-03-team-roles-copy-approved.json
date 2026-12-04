@@ -1,0 +1,80 @@
+{
+  "action": "approve",
+  "guidance": null,
+  "strings": [
+    {
+      "id": "team.make_owner",
+      "text": "Make owner",
+      "original": "Make owner",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "team.make_member",
+      "text": "Make member",
+      "original": "Make member",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "team.confirm_note",
+      "text": "Changing someone's role, removing a member, handing over ownership and deleting the account each ask you to confirm it's you. A signed-in browser on its own isn't enough.",
+      "original": "Changing someone's role, removing a member, handing over ownership and deleting the account each ask you to confirm it's you. A signed-in browser on its own isn't enough.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "team.role_owner_ok",
+      "text": "{address} is now an owner of this account.",
+      "original": "{address} is now an owner of this account.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "team.role_member_ok",
+      "text": "{address} is no longer an owner of this account. They are still a member.",
+      "original": "{address} is no longer an owner of this account. They are still a member.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "team.role_not_member",
+      "text": "{address} is not a member of this account. Invite them first.",
+      "original": "{address} is not a member of this account. Invite them first.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "team.role_last_owner",
+      "text": "{address} is the last owner of this account. Make someone else an owner first.",
+      "original": "{address} is the last owner of this account. Make someone else an owner first.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "team.role_failed",
+      "text": "Could not change {address}'s role. Try again.",
+      "original": "Could not change {address}'s role. Try again.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    }
+  ],
+  "review": "xvzaaodtsgit3mnejedbch7kpe",
+  "generation": 1
+}

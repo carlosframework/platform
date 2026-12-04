@@ -1646,6 +1646,76 @@ ON CONFLICT(account_id, address) DO UPDATE SET role = excluded.role`,
 	return err
 }
 
+// errNotAMember is setMemberRoleTx's refusal of an address with no
+// membership: changing a role never adds anyone to an account.
+var errNotAMember = errors.New("console: not a member of this account")
+
+// errActorNotOwner is requireOwnerTx's refusal: the person acting lost the
+// owner role between the request's check and its write (another owner
+// demoted or removed them meanwhile).
+var errActorNotOwner = errors.New("console: you are no longer an owner of this account")
+
+// requireOwnerTx re-checks, inside the write's own transaction, that actor
+// is still an owner. The handlers check the role before taking the member
+// lock; with several owners, another owner can demote the actor while the
+// request waits, and the write must not commit on the stale answer.
+func requireOwnerTx(ctx context.Context, tx *sql.Tx, accountID int64, actor string) error {
+	var role string
+	err := tx.QueryRowContext(ctx, `SELECT role FROM memberships WHERE account_id = ? AND address = ?`,
+		accountID, actor).Scan(&role)
+	if err == sql.ErrNoRows || (err == nil && role != RoleOwner) {
+		return errActorNotOwner
+	}
+	return err
+}
+
+// canonicalOwnerTarget is the owner-grant rule for a stored principal: it
+// must already be canonical (errNonCanonicalOwner, identity.go), compared
+// exactly and never re-canonicalised. A legacy row such as Sam@... cannot
+// sign in, so as an owner it would satisfy the last-owner guard while
+// nobody could use it, and the last person who can sign in could step down.
+func canonicalOwnerTarget(address string) error {
+	if c, ok := canonicalIdentity(address); !ok || c != address {
+		return errNonCanonicalOwner
+	}
+	return nil
+}
+
+// SetMemberRoleWrite re-roles someone who is already a member, as a
+// MembershipTransition write (the Team page's role door), on behalf of
+// actor, who must still be an owner when it commits. It never adds a
+// person, and it shares addMemberTx's rules: demoting the last owner is
+// refused, and a demoted owner's platform delegation ends in the same
+// commit. A demoted owner's personal sessions and CLI tokens read their
+// role afresh; their service credentials are held to it where a door is
+// owner-only (apiOwnerOnly, telemetryGate). Setting the role someone already
+// holds is a no-op.
+func SetMemberRoleWrite(ctx context.Context, accountID int64, actor, address, role string, now time.Time) func(*sql.Tx) error {
+	return func(tx *sql.Tx) error {
+		if err := requireOwnerTx(ctx, tx, accountID, actor); err != nil {
+			return err
+		}
+		var current string
+		err := tx.QueryRowContext(ctx, `SELECT role FROM memberships WHERE account_id = ? AND address = ?`,
+			accountID, address).Scan(&current)
+		if err == sql.ErrNoRows {
+			return errNotAMember
+		}
+		if err != nil {
+			return err
+		}
+		if current == role {
+			return nil
+		}
+		if role == RoleOwner {
+			if err := canonicalOwnerTarget(address); err != nil {
+				return err
+			}
+		}
+		return addMemberTx(tx, accountID, address, role, now)
+	}
+}
+
 // RemoveMember drops a membership, refusing to remove the last owner.
 func (s *Store) RemoveMember(accountID int64, address string) error {
 	tx, err := s.db.Begin()

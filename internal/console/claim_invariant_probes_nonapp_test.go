@@ -827,6 +827,21 @@ var claimNonAppProbes = map[string]claimProbe{
 			return ""
 		},
 	},
+	"route POST /a/{sqid}/members/role": {
+		setup:  claimMemberWorld,
+		do:     claimFormReply("/a/bab/members/role", "address", "kim@keymail.dev", "role", RoleOwner),
+		status: http.StatusSeeOther, loc: "/a/bab/team",
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			role, err := cx.st.Role(OpsAccountID, "kim@keymail.dev")
+			if err != nil {
+				return err.Error()
+			}
+			if role != RoleOwner {
+				return `kim@keymail.dev is "` + role + `", want owner`
+			}
+			return ""
+		},
+	},
 	"route POST /a/{sqid}/members/transfer": {
 		setup:  claimMemberWorld,
 		do:     claimFormReply("/a/bab/members/transfer", "address", "kim@keymail.dev"),

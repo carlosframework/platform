@@ -1226,6 +1226,7 @@ var claimFixtures = map[string]claimFixture{
 	"route POST /a/{sqid}/invite":                claimNonApp("account invitations (invites table)"),
 	"route POST /a/{sqid}/invite/revoke":         claimNonApp("revokes an account invitation"),
 	"route POST /a/{sqid}/members/remove":        claimNonApp("account membership rows; a person's own tokens carry no app"),
+	"route POST /a/{sqid}/members/role":          claimNonApp("account membership roles"),
 	"route POST /a/{sqid}/members/transfer":      claimNonApp("account ownership: membership roles"),
 	"route POST /a/{sqid}/services/new": {door: &claimDoor{
 		apps: claimRefs("bab/titogo"),

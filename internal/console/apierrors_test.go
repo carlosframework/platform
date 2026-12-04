@@ -149,6 +149,7 @@ func TestAPITelemetryPutSetsLogLevel(t *testing.T) {
 		t.Fatalf("owner PUT = %d %s", status, body)
 	}
 	op := serviceToken(t, fx.st, OpsAccountID, "ops", "titogo", svcrole.Operate)
+	makeOwner(t, fx, "paul@example.test") // the gate holds a service to its minter's role
 	status, _, body = rawReq(t, http.MethodPut, fx.ts.URL+"/api/cli/apps/"+fx.sqid+"/titogo/telemetry", op, `{"errors":{"log_level":"warn"}}`)
 	if status != http.StatusOK {
 		t.Fatalf("PUT = %d %s", status, body)

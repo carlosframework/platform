@@ -2445,6 +2445,8 @@ type page struct {
 	// ConfirmNote is the team page's note on actions that ask you to
 	// confirm it's you (team.confirm_note).
 	ConfirmNote string
+	// TeamRoleCopy is the team page's role-control words (teamrole_copy.go).
+	TeamRoleCopy map[string]string
 	// InvitePlaceholder and InviteNote are the team page's invite form
 	// hints (team.invite_placeholder, team.invite_note).
 	InvitePlaceholder, InviteNote string
@@ -3406,6 +3408,10 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
 // anything (#1033).
 func (s *Server) createInviteLocked(acct *Account, addr, to string, back func(kind, msg string)) (string, bool) {
 	defer s.lockMembers(acct.Sqid)()
+	if !s.stillOwnerLocked(acct, addr) {
+		back("err", "Could not create the invitation. Please try again.")
+		return "", false
+	}
 	if role, err := s.store.Role(acct.ID, to); err != nil {
 		back("err", "Could not check that address. Please try again.")
 		return "", false
@@ -3531,7 +3537,7 @@ func (w *inviteWindow) giveBack(acct int64) {
 }
 
 func (s *Server) handleRevokeInvite(w http.ResponseWriter, r *http.Request) {
-	_, raw, acct, ok := s.owner(w, r)
+	addr, raw, acct, ok := s.owner(w, r)
 	if !ok {
 		return
 	}
@@ -3544,6 +3550,10 @@ func (s *Server) handleRevokeInvite(w http.ResponseWriter, r *http.Request) {
 	// same invite are one after the other: the accept re-checks the invite
 	// inside the lock.
 	defer s.lockMembers(acct.Sqid)()
+	if !s.stillOwnerLocked(acct, addr) {
+		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/team", http.StatusSeeOther)
+		return
+	}
 	// Scoped to THIS account: an owner of one account must not be able to
 	// revoke another account's invite by pasting its token.
 	pending, err := s.store.PendingInvites(acct.ID)
@@ -4121,34 +4131,6 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 	}
 	s.fillGettingStarted(r.Context(), &p, acct, addr, role, live)
 	s.render(w, http.StatusOK, "apps", p)
-}
-
-// handleTeam lists the account's members and, for owners, the invite
-// machinery. The mutations it hosts all POST to their existing paths.
-func (s *Server) handleTeam(w http.ResponseWriter, r *http.Request) {
-	addr, raw, acct, role, ok := s.account(w, r)
-	if !ok {
-		return
-	}
-	p := s.accountPage(w, r, addr, raw, acct, role)
-	p.Title = "Team"
-	p.ActiveNav = "team"
-	p.ConfirmNote = copyText("team.confirm_note")
-	p.InvitePlaceholder = copyText("team.invite_placeholder")
-	p.InviteNote = copyText("team.invite_note")
-	if members, err := s.store.Members(acct.ID); err != nil {
-		log.Printf("console: members: %v", err)
-	} else {
-		p.Members = members
-	}
-	if role == RoleOwner {
-		if invites, err := s.store.PendingInvites(acct.ID); err != nil {
-			log.Printf("console: pending invites: %v", err)
-		} else {
-			p.Invites = invites
-		}
-	}
-	s.render(w, http.StatusOK, "team", p)
 }
 
 // handleAccountSettings is the account itself — identity, and its end.

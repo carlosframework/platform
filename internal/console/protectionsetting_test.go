@@ -271,6 +271,7 @@ func TestAPITelemetryGet(t *testing.T) {
 	fx, _ := ptFixture(t)
 	getURL := fx.ts.URL + "/api/cli/apps/" + fx.sqid + "/shop/telemetry"
 	op := serviceToken(t, fx.st, OpsAccountID, "ops", "shop", svcrole.Operate)
+	makeOwner(t, fx, "paul@example.test") // the gate holds a service to its minter's role
 	status, _, body := rawReq(t, http.MethodGet, getURL, op, "")
 	if status != http.StatusOK || strings.TrimSpace(body) != "{}" {
 		t.Fatalf("nothing stored = %d %s, want {}", status, body)
