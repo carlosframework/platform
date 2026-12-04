@@ -274,6 +274,10 @@ var ErrGrantUnbound = errors.New("release: key grant names no account")
 type GrantUnboundError struct {
 	Name     string
 	MintedAt time.Time
+	// ExpiresAt is the grant's own end. The bulk bind (#1684) reads the
+	// grant's lifetime from it: a console's deploy grant lives exactly
+	// deployGrantTTL, a builder key far longer.
+	ExpiresAt time.Time
 }
 
 func (e *GrantUnboundError) Error() string {
@@ -296,7 +300,7 @@ func (g *Grant) allows(acct, channel string, at time.Time) error {
 // the account the SIGNED payload names, never a caller's argument.
 func (g *Grant) allowsAccount(acct string) error {
 	if g.Account == "" {
-		return &GrantUnboundError{Name: g.Name, MintedAt: g.MintedAt}
+		return &GrantUnboundError{Name: g.Name, MintedAt: g.MintedAt, ExpiresAt: g.ExpiresAt}
 	}
 	if g.Account != acct {
 		return fmt.Errorf("key grant %q is for account %s and cannot sign for account %s", g.Name, g.Account, acct)

@@ -133,47 +133,65 @@ func ReadPromotionRecord(ctx context.Context, s Store, pub ed25519.PublicKey, ac
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s/%s: %w", ErrRecordUnread, app, version, err)
 	}
+	rec, _, err := verifyRecord(pub, raw, acct, app, version, false)
+	return rec, err
+}
+
+// verifyRecord is ReadPromotionRecord's check of a record's bytes, and the
+// one place a record is verified. acceptUnbound sets aside one failure
+// only: a record signed under a key grant that names no account
+// (ErrGrantUnbound, hunt H3-M2), which it returns with the grant. Every
+// other check stands, the grant's rungs and window included. Only the bulk
+// bind (#1684) reads with it, to re-sign such a record's own payload with
+// the root key; every reader that acts on a record refuses it.
+func verifyRecord(pub ed25519.PublicKey, raw []byte, acct, app, version string, acceptUnbound bool) (*PromotionRecord, *GrantUnboundError, error) {
 	var sw signedWrapper
 	if err := json.Unmarshal(raw, &sw); err != nil {
-		return nil, fmt.Errorf("promotion record wrapper: %v", err)
+		return nil, nil, fmt.Errorf("promotion record wrapper: %v", err)
 	}
 	signer, scope := pub, (*Grant)(nil)
 	if sw.Grant != nil {
 		g, err := verifyGrant(pub, sw.Grant)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		gpub, err := ParsePublicKey(g.Pub, "key grant pub")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		signer, scope = gpub, g
 	}
 	sig, err := base64.StdEncoding.DecodeString(sw.Sig)
 	if err != nil || len(signer) != ed25519.PublicKeySize || !ed25519.Verify(signer, []byte(sw.Payload), sig) {
-		return nil, fmt.Errorf("promotion record %s/%s: signature verification failed", app, version)
+		return nil, nil, fmt.Errorf("promotion record %s/%s: signature verification failed", app, version)
 	}
 	payload, err := base64.StdEncoding.DecodeString(sw.Payload)
 	if err != nil {
-		return nil, fmt.Errorf("promotion record payload: %v", err)
+		return nil, nil, fmt.Errorf("promotion record payload: %v", err)
 	}
 	var rec PromotionRecord
 	if err := json.Unmarshal(payload, &rec); err != nil {
-		return nil, fmt.Errorf("promotion record payload: %v", err)
+		return nil, nil, fmt.Errorf("promotion record payload: %v", err)
 	}
 	if err := validateRecord(&rec, acct, app, version); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	var unbound *GrantUnboundError
 	if scope != nil {
 		if rec.Channel == "" || rec.Authorized {
-			return nil, fmt.Errorf("promotion record %s/%s: an authorization signed by a scoped key", app, version)
+			return nil, nil, fmt.Errorf("promotion record %s/%s: an authorization signed by a scoped key", app, version)
 		}
 		// rec.Account is the signed payload's, matched to acct above.
-		if err := scope.allows(rec.Account, rec.Channel, rec.At); err != nil {
-			return nil, fmt.Errorf("promotion record %s/%s: %w", app, version, err)
+		err := scope.allowsAccount(rec.Account)
+		errors.As(err, &unbound)
+		if err != nil && !(acceptUnbound && unbound != nil) {
+			return nil, nil, fmt.Errorf("promotion record %s/%s: %w", app, version, err)
+		}
+		if err := scope.allowsRung(rec.Channel, rec.At); err != nil {
+			return nil, nil, fmt.Errorf("promotion record %s/%s: %w", app, version, err)
 		}
 	}
-	return &rec, nil
+	return &rec, unbound, nil
 }
 
 // AuthorizedManifest is §4.1's evidence for every install the settings add:

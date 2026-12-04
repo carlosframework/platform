@@ -351,6 +351,8 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /api/cli/apps/{account}/{app}/releases": claimAPIRead(nil, "/api/cli/apps/bab/kass/releases", `"version":"v1"`),
 	"route GET /api/cli/apps/{account}/{app}/releases/{version}/authorize": claimAPIRead(nil,
 		"/api/cli/apps/bab/kass/releases/v1/authorize", `"version":"v1"`, `"manifest_digest":"`),
+	"route GET /api/cli/apps/{account}/{app}/releases/unbound": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.unboundRecord(t) },
+		"/api/cli/apps/bab/kass/releases/unbound", `"version":"v1"`, `"grant":"deploy.claim-ci"`, `"result":"bind"`),
 	"route GET /api/cli/apps/{account}/{app}/releases/{version}/manifest": claimAPIRead(nil,
 		"/api/cli/apps/bab/kass/releases/v1/manifest", `"app": "kass"`, `"version": "v1"`, `"file": "kass"`),
 	"route GET /api/cli/apps/{account}/{app}/releases/{version}/artifacts/{file}": claimAPIRead(nil,

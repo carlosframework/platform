@@ -336,7 +336,7 @@ func releasesCommand() *clireg.Node {
 		Audience: cust,
 		Children: []*clireg.Node{
 			noHint(raw("retention", cust, runReleasesRetention)),
-			noHint(raw("authorize", clireg.Operator, runReleasesAuthorize)),
+			noHint(rawErr("authorize", clireg.Operator, runReleasesAuthorize)),
 			noHint(rawErr("pull", cust, runReleasesPull)),
 		},
 		DefaultLeaf: &clireg.Node{Audience: cust, Run: clireg.RawArgs(runReleases)},

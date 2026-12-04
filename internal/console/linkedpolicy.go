@@ -158,6 +158,8 @@ var linkedPolicies = map[string]linkedPolicy{
 	"POST /api/cli/apps/{account}/{app}/canary/retire":                        linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/releases/{version}/authorize":          linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/releases/{version}/authorize":         linkedRefuse,
+	"GET /api/cli/apps/{account}/{app}/releases/unbound":                      linkedRefuse,
+	"POST /api/cli/apps/{account}/{app}/releases/unbound":                     linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/releases":                             linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/restart":                              linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/restart/scope":                        linkedRefuse,

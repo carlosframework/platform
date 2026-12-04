@@ -589,6 +589,13 @@ var routeDecls = []routeDecl{
 	// confirmed. A credential the app holds never vouches for a build.
 	{Pattern: "GET /api/cli/apps/{account}/{app}/releases/{version}/authorize", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIAuthorize},
 	{Pattern: "POST /api/cli/apps/{account}/{app}/releases/{version}/authorize", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIAuthorize},
+	// `carlos releases authorize --all` (#1684): GET lists the promotion
+	// records a pre-v0.44.2 console signed under a grant naming no account,
+	// POST re-signs those under the account's own deploy credentials with
+	// the root key. Operator-only and person-only, as authorize. No route
+	// ends at releases/{version}, so the literal "unbound" shadows none.
+	{Pattern: "GET /api/cli/apps/{account}/{app}/releases/unbound", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIUnboundRecords},
+	{Pattern: "POST /api/cli/apps/{account}/{app}/releases/unbound", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIUnboundRecords},
 	{Pattern: "POST /api/cli/apps/{account}/{app}/releases", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Publish, svcrole.Deploy), Handler: (*Server).handleAPIShip},
 	// `carlos restart` (issue #113): a member's "cycle this app's processes"
 	// with no version and no config to push — the same write-door class as

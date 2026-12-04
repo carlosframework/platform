@@ -330,6 +330,24 @@ func (cx *claimCase) authorizePlan(t *testing.T) {
 	cx.vars["manifest_digest"] = plan.ManifestDigest
 }
 
+// unboundRecord replaces kass v1's promotion record with one a console
+// before v0.44.2 wrote (#1684): signed under deploy.claim-ci, a grant
+// naming no account, minted while bab's deploy credential claim-ci for kass
+// was live. The unbound door binds it. The credential is minted through
+// the services door, as the world's other credentials are, so kass's
+// admission sees the write; the grant is minted a second after it, lives a
+// console deploy grant's 5 minutes, and the promote it was minted for has
+// its audit row under the credential's actor, service:bab/claim-ci, as
+// the CLI promote door writes it.
+func (cx *claimCase) unboundRecord(t *testing.T) {
+	t.Helper()
+	cx.mustAPI(t, http.MethodPost, "/api/cli/services/bab",
+		`{"name":"claim-ci","role":"deploy","app":"kass","rungs":["canary","edge"]}`, http.StatusOK, http.StatusCreated)
+	minted := time.Now().UTC().Truncate(time.Second).Add(time.Second)
+	plantUnboundRecord(t, cx.rel, cx.priv, release.OpsAccount, "kass", "v1", "deploy.claim-ci", minted, deployGrantTTL)
+	auditPromote(t, cx.st, OpsAccountID, "kass", "service:bab/claim-ci", "v1", "edge", minted.Add(time.Minute))
+}
+
 func (cx *claimCase) trash(t *testing.T, app string) {
 	t.Helper()
 	cx.mustAPI(t, http.MethodPost, "/api/cli/apps/bab/"+app+"/delete", "", http.StatusOK)
@@ -979,6 +997,8 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/apps/{account}/{app}/releases":              claimRead("lists releases"),
 	"route GET /api/cli/apps/{account}/{app}/releases/{version}/authorize": claimRead(
 		"reads one build's manifest digests"),
+	"route GET /api/cli/apps/{account}/{app}/releases/unbound": claimRead(
+		"lists promotion records signed under a grant naming no account, and checks credential rows; writes nothing"),
 	"route GET /api/cli/apps/{account}/{app}/releases/{version}/manifest": claimRead(
 		"reads one release's stored manifest bytes"),
 	"route GET /api/cli/apps/{account}/{app}/releases/{version}/artifacts/{file}": claimRead(
@@ -2416,6 +2436,23 @@ var claimFixtures = map[string]claimFixture{
 				return err.Error()
 			case !rec.Authorized || rec.ManifestDigest != cx.vars["manifest_digest"]:
 				return "kass v1's promotion record is not an authorization of the confirmed digest"
+			}
+			return ""
+		},
+	}},
+	"route POST /api/cli/apps/{account}/{app}/releases/unbound": {door: &claimDoor{
+		apps:  claimRefs("bab/kass"),
+		setup: func(t *testing.T, cx *claimCase) { cx.unboundRecord(t) },
+		do:    claimAPI(http.MethodPost, "/api/cli/apps/bab/kass/releases/unbound", `{"grants":["deploy.claim-ci"]}`),
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			_, err := release.ReadPromotionRecord(context.Background(), cx.rel, cx.pub, "bab", "kass", "v1")
+			switch {
+			case !open && errors.Is(err, release.ErrGrantUnbound):
+				return ""
+			case !open && err == nil:
+				return "kass v1's promotion record was bound while kass was foreign-owned"
+			case err != nil:
+				return err.Error()
 			}
 			return ""
 		},

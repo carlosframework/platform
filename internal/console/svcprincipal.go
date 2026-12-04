@@ -630,6 +630,72 @@ VALUES (?, ?, '', '', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 	return raw, nil
 }
 
+// DeployCredentialLiveAt reports whether accountID held a deploy credential
+// called name, bound to app or to the whole account, that was live at at:
+// created at or before it and not revoked before it. It is the bulk bind's
+// check (#1684, rule 4) that a `deploy.<name>` key grant a console before
+// v0.44.2 minted, naming no account, was this account's own: such a console
+// minted that grant for the credential's promote, so the credential existed
+// when the grant was minted.
+//
+// Revoked rows count. A revoke keeps the row as a tombstone
+// (RevokeServicePrincipal), and a credential revoked since the grant was
+// minted was still this account's when it signed. A later credential that
+// reuses the name is a new row with a later created_at, so it never vouches
+// for an older grant; an earlier one revoked before the mint never does
+// either. Seconds on both sides: created_at and revoked_at are unix seconds,
+// and a grant's minted_at is truncated to the second when it is minted.
+// name != "" keeps a legacy kind='app' row, whose name is empty, out.
+func (s *Store) DeployCredentialLiveAt(ctx context.Context, accountID int64, app, name string, at time.Time) (bool, error) {
+	if name == "" {
+		return false, nil
+	}
+	t := at.Unix()
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM cli_tokens
+WHERE kind = ? AND role = ? AND account_id = ? AND (app = '' OR app = ?) AND name = ? AND name != ''
+AND created_at <= ? AND (revoked_at = 0 OR revoked_at >= ?)`,
+		cliKindService, string(svcrole.Deploy), accountID, app, name, t, t).Scan(&n)
+	if err != nil {
+		return false, fmt.Errorf("console: deploy credential %q of account %d at %s: %w", name, accountID, at.UTC().Format(time.RFC3339), err)
+	}
+	return n > 0, nil
+}
+
+// DeployPromoteAudited reports whether this console's own audit trail
+// holds the promote a `deploy.<name>` grant was minted for (#1684, review
+// rounds 1 and 2): a "promote" row for this account and app, of version
+// to channel through the CLI door, recorded inside the grant's lifetime
+// (from its mint to a minute past its end), under the actor the CLI door
+// writes for that deploy credential, `service:<sqid>/<name>` (auditActor),
+// where this account held a deploy credential called name, for this app
+// or account-wide, live at the mint. The CLI promote door writes exactly
+// that row after every deploy-credential promote (apicli.go). A person's
+// own promote is audited under their address and never matches. The audit
+// table lives in the console's own database, which nothing with bucket
+// write reaches, so a record planted under a key that merely shares a
+// credential's name has no such row. Rows are best-effort, so a missing
+// one leaves a genuine record unbound: it is listed for the operator,
+// never bound on a guess.
+func (s *Store) DeployPromoteAudited(ctx context.Context, accountID int64, sqid, app, name, version, channel string, minted, expires time.Time) (bool, error) {
+	if name == "" || sqid == "" {
+		return false, nil
+	}
+	m := minted.Unix()
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM cli_tokens t JOIN audit a ON a.account_id = t.account_id
+WHERE t.kind = ? AND t.role = ? AND t.account_id = ? AND (t.app = '' OR t.app = ?) AND t.name = ? AND t.name != ''
+AND t.created_at <= ? AND (t.revoked_at = 0 OR t.revoked_at >= ?)
+AND a.address = ? AND a.app = ? AND a.action = 'promote' AND a.target = ? AND a.detail = ?
+AND a.created_at >= ? AND a.created_at <= ?`,
+		cliKindService, string(svcrole.Deploy), accountID, app, name, m, m,
+		"service:"+sqid+"/"+name, app, channel, "promoted "+version+" to "+channel+" (cli)", m, expires.Add(time.Minute).Unix()).Scan(&n)
+	if err != nil {
+		return false, fmt.Errorf("console: audit of %s's promote of %s to %s by deploy credential %q: %w", app, version, channel, name, err)
+	}
+	return n > 0, nil
+}
+
 // ServicePrincipals lists one account's live service credentials, newest
 // first: kind='service' rows AND legacy kind='app' rows, normalized by
 // scanCLITokenRows to the instance role they have always held. Absorbing the

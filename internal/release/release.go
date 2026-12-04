@@ -911,17 +911,28 @@ func GetManifestRaw(ctx context.Context, s Store, acct, app, version string) (*M
 	if err != nil {
 		return nil, nil, err
 	}
+	m, err := parseManifest(raw, acct, app, version)
+	if err != nil {
+		return nil, nil, err
+	}
+	return m, raw, nil
+}
+
+// parseManifest is GetManifestRaw's check of bytes it has read: they must
+// decode, validate, and name this app and version. Its errors are all about
+// the bytes, never the store.
+func parseManifest(raw []byte, acct, app, version string) (*Manifest, error) {
 	var m Manifest
 	if err := json.Unmarshal(raw, &m); err != nil {
-		return nil, nil, fmt.Errorf("manifest %s/%s: %v", app, version, err)
+		return nil, fmt.Errorf("manifest %s/%s: %v", app, version, err)
 	}
 	if err := validateManifest(&m); err != nil {
-		return nil, nil, fmt.Errorf("manifest %s/%s: %w", app, version, err)
+		return nil, fmt.Errorf("manifest %s/%s: %w", app, version, err)
 	}
 	if m.App != app || m.Version != version {
-		return nil, nil, fmt.Errorf("manifest at %s names %s/%s", ManifestKey(acct, app, version), m.App, m.Version)
+		return nil, fmt.Errorf("manifest at %s names %s/%s", ManifestKey(acct, app, version), m.App, m.Version)
 	}
-	return &m, raw, nil
+	return &m, nil
 }
 
 // Promote points a channel at a shipped version with the deployment's root
