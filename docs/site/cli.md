@@ -4450,18 +4450,18 @@ process.
 
 ### carlos pusher
 
-The box-local pusher. An instance of an app granted a push topic sends an
-Apple push notification by `POST /v1/push` on its own control socket; the
-agent stamps it with that socket's route and hands it to this process,
-which checks the app's grant and the instance's rate, signs with the Apple
-key only it can read, and sends it to Apple. No instance holds an Apple
+The box-local service that sends push notifications. An app instance sends an
+Apple push notification to its own box with `POST /v1/push`. The agent adds
+the box's route and hands the request to this service. The service checks the
+app's permission and the instance's rate limit, signs the notification with
+the Apple signing key, and sends it to Apple. No instance holds an Apple
 credential.
 
 `carlos pusher serve` is what `carlos-pusher.service` runs, as its own user,
 `carlos-pusher`. Not for operators: there is nothing to type.
 `carlos-pusher.socket` listens only once an operator has written the key and
-then the grant file, `/etc/carlos-pusher/apns.conf`, and the pusher admits
-only the agent's own main process.
+then the permission file, `/etc/carlos-pusher/apns.conf`, and the service
+admits only the agent's own main process.
 
 ### carlos instance-exec
 
