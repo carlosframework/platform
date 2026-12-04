@@ -63,12 +63,23 @@ func (w *runsWorker) bucketSink(req runs.Request) *bucketRunSink {
 	return &bucketRunSink{w: w, put: runs.StorePut(w.store, req.Account, req.App, req.ID)}
 }
 
+// pickupCASBound bounds the pickup CAS (#1682 M2). A var so a test can
+// shorten it.
+var pickupCASBound = runReadBound
+
 // Pickup takes the queued run with one CAS from queued to picked; a CAS
 // that answered an error is read back (pickedAnyway).
 func (b *bucketRunSink) Pickup(ctx context.Context, rec provision.Record, req runs.Request) (*provision.Record, error) {
 	w, id := b.w, req.ID
-	got, err := provision.SetRecordRun(ctx, w.store, rec.Account, rec.App, rec.Host,
+	// Only the CAS is bounded: it runs inside consider, under the runs
+	// worker's passMu, which every pass waits on (#1682 M2). The read-back
+	// runs on the caller's context (each of its reads is bounded): it is
+	// what recovers a CAS that landed but whose answer was lost or stalled
+	// past the bound, so it must not start on the CAS's expired deadline.
+	cctx, cancel := context.WithTimeout(ctx, pickupCASBound)
+	got, err := provision.SetRecordRun(cctx, w.store, rec.Account, rec.App, rec.Host,
 		provision.RunPick(id, w.box, w.boot, w.now().Add(req.Timeout())))
+	cancel()
 	if err != nil {
 		if got = w.pickedAnyway(ctx, rec, id); got == nil {
 			return nil, err

@@ -499,6 +499,24 @@ func (l *passLegs) run(ctx context.Context, what string, keep func(registry.Rout
 	if l.newConfigFirst(ctx, store, before) {
 		mark("new config")
 	}
+	// The plans pass is box-wide (the marker, then every served account's
+	// limits record, published as one whole snapshot), so a scoped pass
+	// leaves it out: the full pass, the instances floor and the backstop's
+	// full pass run it. Before runs and sessions: it publishes the
+	// disabled-host snapshot the activator checks before a wake (#1682 M2,
+	// Astra R3).
+	if keep == nil {
+		plansPass(ctx, store, l.reg, os.Getenv)
+		mark("plans")
+	}
+	// Runs and console sessions next, on reconcile's notes (#1682 M2): on
+	// Tito's IE they waited ~9 s of a 13 s pass behind build states,
+	// telemetry and moves, none of which they read. After the new routes'
+	// config, which a run on a new route needs, and the plans snapshot.
+	runRunsPass(ctx)
+	mark("runs")
+	runInteractivePass(ctx)
+	mark("interactive")
 	// The registry's build-state copies, refreshed at every reconcile
 	// (settings spec §4.2), before adopt reads them; refreshAll keeps
 	// to its own budget, and the stage is timed apart from reconcile.
@@ -509,22 +527,10 @@ func (l *passLegs) run(ctx context.Context, what string, keep func(registry.Rout
 	}
 	telemetryPass(ctx, store, l.reg)
 	mark("telemetry")
-	// The plans pass is box-wide (the marker, then every served account's
-	// limits record, published as one whole snapshot), so a scoped pass
-	// leaves it out: the full pass, the instances floor and the backstop's
-	// full pass run it.
-	if keep == nil {
-		plansPass(ctx, store, l.reg, os.Getenv)
-		mark("plans")
-	}
 	// The moves pass takes its own snapshot inside w.pass (spec §4.3): it
 	// is handed the plain store, never this pass's reconcile snapshot.
 	runMovesPass(ctx, store)
 	mark("moves")
-	runRunsPass(ctx)
-	mark("runs")
-	runInteractivePass(ctx)
-	mark("interactive")
 	// A serial move may be a forwarded db read: list the queue now. The
 	// scoped pass nudges too: a request written through an indexed store
 	// may move only the index. The nudge is a non-blocking channel send.

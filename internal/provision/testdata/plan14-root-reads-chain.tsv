@@ -340,3 +340,4 @@ plan14-root-reads-sqlite-integrity-safe.tsv	754ae91e4f8c5ec32432ca0dc82218eeb248
 plan14-root-reads-interactive-passkey.tsv	c44d75e0ac841af1e26b56a31875c176681750c5713b559258105cb4b62e70cf
 plan14-root-reads-interactive-busy-since.tsv	c44d75e0ac841af1e26b56a31875c176681750c5713b559258105cb4b62e70cf
 plan14-root-reads-h3m2-bulk-bind.tsv	c00d2475790769a2f0078cdade2cc456f7954777f806043fb1c9cbb2350a3459
+plan14-root-reads-1682-marker-legs.tsv	ffca4fe35ee5cac46dd45e18b1e9726eaebd619964d246bf3d715c0525ed169c
