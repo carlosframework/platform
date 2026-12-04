@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"github.com/carlosframework/platform/internal/moves"
 
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostguard"
@@ -130,7 +131,7 @@ func verifyRootMigrationStartup(ctx context.Context, id rootFloorIdentity, inven
 var rootMigrationStartupFloors = verifyRootMigrationFloors
 
 func verifyRootMigrationFloors(opt string, id rootFloorIdentity) error {
-	bound, err := readRootProtocolBound(rootFloorDir(opt), id)
+	bound, err := movesFloorBound(opt, "", func() (*moves.Floor, error) { return readRootProtocolBound(rootFloorDir(opt), id) })
 	if err != nil {
 		return err
 	}
@@ -145,7 +146,7 @@ func verifyRootMigrationFloors(opt string, id rootFloorIdentity) error {
 		if !b.supports(bound) {
 			rootFloorAlert()
 		}
-		if _, err := readRootSeedsBound(opt, id); err != nil {
+		if _, err := seedsFloorBound(opt, "", func() (*moves.Floor, error) { return readRootSeedsBound(opt, id) }); err != nil {
 			return err
 		}
 	}

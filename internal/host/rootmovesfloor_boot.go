@@ -19,7 +19,7 @@ func rootFloorPrevVerdict(j rootFloorJudge) error {
 				return err
 			}
 		}
-		bound, e := j.floors.localBound()
+		bound, e := j.effective(j.floors.localBound)
 		if e != nil {
 			return e
 		}
@@ -44,7 +44,11 @@ func rootFloorPrevVerdict(j rootFloorJudge) error {
 	if err != nil {
 		return err
 	}
-	if !sameRootFloorImage(binary, v.Prev) || !j.permits(binary, p.Floor) {
+	bound, err := j.effective(func() (*moves.Floor, error) { return p.Floor, nil })
+	if err != nil {
+		return err
+	}
+	if !sameRootFloorImage(binary, v.Prev) || !j.permits(binary, bound) {
 		return errRootFloorHistory
 	}
 	return nil
@@ -76,7 +80,7 @@ func (j rootFloorJudge) permits(b rootFloorBinary, bound *moves.Floor) bool {
 // Called under release, previous-binary and floor exclusion. A rejected prev
 // falls back to the certified current executor, including below a raised bound.
 func rootFloorBootCandidate(ctx context.Context, j rootFloorJudge, journal bool, reader func(context.Context, string) error, idle func(context.Context) error) (string, error) {
-	bound, err := j.floors.localBound()
+	bound, err := j.effective(j.floors.localBound)
 	if err != nil {
 		return "", err
 	}
@@ -117,7 +121,7 @@ func rootFloorAllowsPrevIdentity(opt string, id rootFloorIdentity) error {
 	if err := rootSeedsAllowsBinary(opt, id, systemPrevPath(opt)); err != nil {
 		return err
 	}
-	return rootFloorPrevVerdict(rootFloorJudge{floors: f, current: systemBinaryPath(opt), prev: systemPrevPath(opt), binary: func(path string) (rootFloorBinary, error) { return readRootFloorBinary(opt, path) }})
+	return rootFloorPrevVerdict(rootFloorJudge{floors: f, current: systemBinaryPath(opt), prev: systemPrevPath(opt), binary: func(path string) (rootFloorBinary, error) { return readRootFloorBinary(opt, path) }, bound: movesJudgeBound(opt)})
 }
 
 // guardPrevReader is the boot judge's reader for carlos.prev under the
@@ -160,7 +164,7 @@ func withRootFloorGuardCandidate(ctx context.Context, opt string, id rootFloorId
 				return err
 			}
 			defer unlockSeeds()
-			j := rootFloorJudge{floors: f, current: systemBinaryPath(opt), prev: systemPrevPath(opt), binary: func(path string) (rootFloorBinary, error) { return readRootFloorBinary(opt, path) }}
+			j := rootFloorJudge{floors: f, current: systemBinaryPath(opt), prev: systemPrevPath(opt), binary: func(path string) (rootFloorBinary, error) { return readRootFloorBinary(opt, path) }, bound: movesJudgeBound(opt)}
 			candidate, err := rootFloorBootCandidate(ctx, j, journal, guardPrevReader(func(ctx context.Context, path string) error {
 				_, err := productionSysOps().run(ctx, systemVersionWait, path, "system", "floor-allows-prev", "--root", opt)
 				return err
@@ -178,11 +182,11 @@ func withRootFloorGuardCandidate(ctx context.Context, opt string, id rootFloorId
 				if err != nil {
 					return err
 				}
-				bound, err := readRootSeedsBound(opt, id)
+				bound, err := seedsFloorBound(opt, "", func() (*moves.Floor, error) { return readRootSeedsBound(opt, id) })
 				if err != nil {
 					return err
 				}
-				movesBound, err := f.localBound()
+				movesBound, err := movesFloorBound(opt, "", f.localBound)
 				if err != nil {
 					return err
 				}

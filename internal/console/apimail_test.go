@@ -1306,13 +1306,13 @@ func TestAPIEmailPauseCapRaiseDoesNotResume(t *testing.T) {
 	}
 }
 
-// TestAPIEmailPauseRefusesAResumeInPerInstanceMode: the operator door
-// answers a permanent conflict, never the generic "try again" 502, when
-// asked to resume an app sender that has moved to per-instance senders.
-// Nothing in this release sets PerInstance itself, so this hand-sets it —
-// the point is that a retry can never succeed here, and the operator needs
-// to be told that plainly rather than sent to retry forever.
-func TestAPIEmailPauseRefusesAResumeInPerInstanceMode(t *testing.T) {
+// TestAPIEmailPauseResumeInPerInstanceModeLiftsTheInstancesHold: the
+// operator door, in per-instance mode, resumes by lifting the hold over
+// every instance (Paul's ruling on #1581: mail.SetAppPause decides the
+// target under the app lock). It never reactivates the app sender's own
+// key or clears its per-instance sentinel, which every instance's sends
+// must keep refusing on an old mailer (instance senders decision 2).
+func TestAPIEmailPauseResumeInPerInstanceModeLiftsTheInstancesHold(t *testing.T) {
 	fx, fake, _, token := emailArmed(t, "code-email-pause-perinstance")
 	app, domain := "titogo", "titogo.bab.oncarlos.com"
 	provisionEmail(t, fx, fake, token, app, domain, "hello@"+domain)
@@ -1327,23 +1327,24 @@ func TestAPIEmailPauseRefusesAResumeInPerInstanceMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	sn.PerInstance = true
+	sn.InstancesPause = &mailwire.Pause{At: time.Now()}
 	if _, err := mail.PutSender(context.Background(), fx.rel, release.OpsAccount, app, sn, etag); err != nil {
 		t.Fatal(err)
 	}
 
 	status, out := postJSON(t, emailURL(fx, app)+"/pause", map[string]any{"paused": false}, ops)
-	if status != http.StatusConflict {
-		t.Fatalf("resume in per-instance mode = %d %v, want 409", status, out)
+	if status != http.StatusOK {
+		t.Fatalf("resume in per-instance mode = %d %v, want 200", status, out)
 	}
-	msg, _ := out["error"].(string)
-	if !strings.Contains(msg, "per-instance") {
-		t.Fatalf("error = %q, want it to name per-instance mode", msg)
+	after, _, err := mail.GetSender(context.Background(), fx.rel, release.OpsAccount, app, mail.SenderAppID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if strings.Contains(strings.ToLower(msg), "try again") {
-		t.Fatalf("refusal promised a retry would help, but this refusal is permanent: %q", msg)
+	if after.InstancesPause != nil {
+		t.Fatalf("the hold over every instance survived the resume: %+v", after.InstancesPause)
 	}
 	if emailRecord(t, fx, app).Provisioned.Active {
-		t.Fatal("the refused resume left the record active")
+		t.Fatal("the resume reactivated the app sender's own key in per-instance mode")
 	}
 }
 

@@ -32,8 +32,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path"
-	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
@@ -66,6 +64,7 @@ func (c *NameClaim) heldBy(acct, app, env string) bool {
 
 // getNameClaim reads a claim; absent is (nil, nil).
 func getNameClaim(ctx context.Context, s release.Store, key string) (*NameClaim, error) {
+	TraceFrom(ctx).Reads(1)
 	raw, _, err := s.Get(ctx, key)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -102,6 +101,7 @@ func claimName(ctx context.Context, s release.Store, key, name, acct, app, env s
 			}
 			return nil
 		}
+		TraceFrom(ctx).Writes(1)
 		_, err = s.Put(ctx, key, body, "")
 		if err == nil {
 			return nil
@@ -162,6 +162,7 @@ func collidingStores(app, env string) []storeRef {
 func grantedColliders(ctx context.Context, s release.Store, acct, app, env string) ([]*Record, error) {
 	var out []*Record
 	for _, ref := range collidingStores(app, env) {
+		TraceFrom(ctx).Reads(1)
 		rec, _, err := GetIn(ctx, s, acct, ref.app, ref.env)
 		if err != nil {
 			return nil, err
@@ -187,61 +188,14 @@ func recordNames(acct string, rec *Record) (bucket, user string) {
 	return bucket, user
 }
 
-// storeNamingBucket scans every store record in the deployment for one other
-// than (acct, app, env) that names bucket. Every FIRST grant pays for it, not
-// only an operator's adopt: an adopt made before claims existed can hold a
-// name shaped exactly like another account's minted one (#191), and nothing
-// but the record says so. It walks with ListDirs, as mail.SweepLegacyRecords
-// does, so it never lists a release artifact; a re-run skips it, because by
-// then the walk holds the claim.
-func storeNamingBucket(ctx context.Context, s release.Store, bucket, acct, app, env string) (bool, error) {
-	accts, err := s.ListDirs(ctx, "apps/")
-	if err != nil {
-		return false, err
-	}
-	for _, acctPrefix := range accts {
-		a := path.Base(strings.TrimSuffix(acctPrefix, "/"))
-		if !release.ValidAccount(a) {
-			continue
-		}
-		apps, err := s.ListDirs(ctx, acctPrefix)
-		if err != nil {
-			return false, err
-		}
-		for _, appPrefix := range apps {
-			p := path.Base(strings.TrimSuffix(appPrefix, "/"))
-			if !release.ValidApp(p) {
-				continue
-			}
-			envs, err := StoreEnvironments(ctx, s, a, p)
-			if err != nil {
-				return false, err
-			}
-			for _, e := range append([]string{""}, envs...) {
-				if a == acct && p == app && e == env {
-					continue
-				}
-				rec, _, err := GetIn(ctx, s, a, p, e)
-				if err != nil {
-					return false, err
-				}
-				if rec == nil {
-					continue
-				}
-				if b, _ := recordNames(a, rec); b == bucket {
-					return true, nil
-				}
-			}
-		}
-	}
-	return false, nil
-}
-
 // claimStoreNames is the grant walk's gate, run before the grant block is
 // written and before any backend call. firstGrant is a grant with no block
 // yet — the only run that can be choosing a name another record holds.
 func claimStoreNames(ctx context.Context, s release.Store, acct, app, env, bucket, user string, firstGrant bool, now time.Time) error {
+	trace := TraceFrom(ctx)
+	end := trace.Step("colliders")
 	others, err := grantedColliders(ctx, s, acct, app, env)
+	end()
 	if err != nil {
 		return err
 	}
@@ -250,7 +204,9 @@ func claimStoreNames(ctx context.Context, s release.Store, acct, app, env, bucke
 			ErrStoreNameTaken, user, acct, others[0].App, others[0].Environment)
 	}
 	if firstGrant {
+		end := trace.Step("scan")
 		taken, err := storeNamingBucket(ctx, s, bucket, acct, app, env)
+		end()
 		if err != nil {
 			return err
 		}
@@ -260,6 +216,7 @@ func claimStoreNames(ctx context.Context, s release.Store, acct, app, env, bucke
 	}
 	// Both are read before either is written, so a refusal on the second
 	// does not leave the first behind.
+	defer trace.Step("claims")()
 	for _, key := range []string{userClaimKey(user), bucketClaimKey(bucket)} {
 		cur, err := getNameClaim(ctx, s, key)
 		if err != nil {

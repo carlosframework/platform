@@ -624,7 +624,10 @@ func TestSystemDoorsRefuseBelowTheFleetForwardFloor(t *testing.T) {
 	if st != http.StatusOK {
 		t.Fatalf("update to the latest = %d %v", st, out)
 	}
-	if job := waitJob(t, fx, owner, str(t, out, "job")); job["error"] != fmt.Sprintf(want, "v0.18.0") {
+	// A resolved latest below the release the channel serves is refused
+	// whatever the overrides say (hunt H6-M3): latest.txt is unsigned. A
+	// step back is named with --version, below.
+	if job := waitJob(t, fx, owner, str(t, out, "job")); job["error"] != fmt.Sprintf(latestSteerWant, "v0.18.0", "v0.32.0") {
 		t.Fatalf("the latest (v0.18.0) job = %v", job)
 	}
 	if p := pointer("canary"); p.Current.Version != "v0.32.0" {
@@ -641,7 +644,9 @@ func TestSystemDoorsRefuseBelowTheFleetForwardFloor(t *testing.T) {
 		t.Fatalf("a first publication of a named v0.31.0 = %d %v", st, out)
 	}
 
-	st, out = postJSON(t, fx.ts.URL+"/api/cli/system/update", map[string]any{"channel": "canary", "spread": "0s", "allow_below_rootfs_floor": true, "allow_below_fleet_forward_floor": true}, owner)
+	// Named, a step back meets the layout gate too: the box reports flat.
+	seedFlatBox(t, fx, "ie", "linux-arm64", "canary", "v0.32.0")
+	st, out = postJSON(t, fx.ts.URL+"/api/cli/system/update", map[string]any{"channel": "canary", "version": "v0.18.0", "spread": "0s", "allow_below_rootfs_floor": true, "allow_below_fleet_forward_floor": true}, owner)
 	if st != http.StatusOK {
 		t.Fatalf("update with both overrides = %d %v", st, out)
 	}

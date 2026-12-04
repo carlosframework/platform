@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/identity"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -191,7 +192,9 @@ func TestMintAccountLeavesTheOwnerOutWhenThereIsNone(t *testing.T) {
 // address here is permanent, and the id it consumed is not reusable.
 func TestMintAccountRefusesAnUnusableOwner(t *testing.T) {
 	ctx := t.Context()
-	for _, bad := range []string{"paul", "@keymail.dev", "paul@", "paul @keymail.dev"} {
+	// The last two are fold twins of ASCII identities (H4-M11): refused, never
+	// lower-cased into kim@ or treated as sam@.
+	for _, bad := range []string{"paul", "@keymail.dev", "paul@", "paul @keymail.dev", "\u212aim@keymail.dev", "ſam@keymail.dev"} {
 		s := release.NewDirStore(t.TempDir())
 		if _, _, err := domains.MintAccount(ctx, s, "Kass", bad, time.Now()); err == nil {
 			t.Errorf("MintAccount with owner %q succeeded", bad)
@@ -209,8 +212,8 @@ func TestMintAccountRefusesAnUnusableOwner(t *testing.T) {
 // an address one of them takes and another refuses is a membership somebody
 // can create and nobody can use.
 func TestAddressNormalizationAndValidity(t *testing.T) {
-	if got := domains.NormalizeAddress("  Paul@Keymail.dev\n"); got != "paul@keymail.dev" {
-		t.Errorf("NormalizeAddress = %q", got)
+	if got, ok := identity.Canonical("  Paul@Keymail.dev\n"); !ok || got != "paul@keymail.dev" {
+		t.Errorf("identity.Canonical = %q %v", got, ok)
 	}
 	for _, ok := range []string{"paul@keymail.dev", "a@b"} {
 		if !domains.ValidAddress(ok) {

@@ -45,6 +45,12 @@ func (s *Server) registerClaimWorkers() {
 		}
 		s.claimWorkers[name] = func(ctx context.Context) { h(context.WithValue(ctx, claimEntryKey{}, e)) }
 	}
+	// The request jobs are Not run yet until a request runs them.
+	for _, name := range requestJobs {
+		if requestJobOn(s.cfg, name) {
+			s.jobs.declare(name)
+		}
+	}
 }
 
 // publishMovesConsoleWorker is PublishMovesConsole as a recorded worker. The

@@ -52,6 +52,10 @@ type GrantBlock struct {
 	Source   string    `json:"source"`
 	At       time.Time `json:"at"`
 	By       string    `json:"by"`
+	// Addresses is an instance sender's exact address grants, canonical
+	// (mailwire.CanonicalAddress), written only through the address
+	// reservation functions (addresses.go). Additive.
+	Addresses []string `json:"addresses,omitempty"`
 }
 
 // Provisioned is the walk's half. KeyID is the SMTP USERNAME and is not a

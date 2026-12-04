@@ -28,7 +28,6 @@ import (
 	"net/http"
 	"os"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/websocket"
@@ -47,6 +46,10 @@ const (
 	// RFS-6-C32: a live session holds the instance. The host, then who
 	// opened it.
 	interactiveBusyMsg = "%s already has an interactive session open, started by %s"
+	// interactiveBusySinceMsg is the refusal with when the session opened
+	// (interactive.SinceText), for a session this console holds (#1678;
+	// LUNA-COPY-RESULT-INTERACTIVE-BUSY-SINCE.md).
+	interactiveBusySinceMsg = "%s already has an interactive session open, held by %s since %s"
 	// RFS-6-C33: carlos console on a release with no console process. The
 	// host, the app, the host.
 	interactiveNoConsoleMsg = "%s runs a release that declares no console process. add a console entry to processes in the app's manifest, or name the command: carlos run -it --app %s --instance %s -- <command>"
@@ -74,6 +77,16 @@ type interactiveDoor struct {
 	app, host string
 	by        string
 	rec       *provision.Record
+	// bearer is the caller's raw CLI token, in memory only, for the passkey
+	// gate's re-check of the credential (its hash is the approval's
+	// cli_token_hash); clientIP is the caller's address, for the approve
+	// page.
+	bearer, clientIP string
+	// After the Open (serveInteractive): the app's lifetime, the policy in
+	// force at the door, and whether the CLI can show an approval prompt.
+	lifetime string
+	policy   InteractivePolicy
+	approve  bool
 }
 
 // handleAPIInteractive is the session door. Its refusals before the upgrade
@@ -110,7 +123,7 @@ func (s *Server) handleAPIInteractive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	host := r.PathValue("host")
-	door := interactiveDoor{acct: acct, app: app, host: host, by: actor}
+	door := interactiveDoor{acct: acct, app: app, host: host, by: actor, bearer: bearer(r), clientIP: s.clientIP(r)}
 	refuse := func(status int, msg string) {
 		s.auditInteractiveRefused(door, interactive.Open{}, status, "", msg)
 		jsonError(w, status, msg)
@@ -179,7 +192,7 @@ func (s *Server) handleAPIInteractive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if m := rec.Interactive; m != nil && s.interactive.live(*m, s.bootID) {
-		refuse(http.StatusConflict, fmt.Sprintf(interactiveBusyMsg, host, m.By))
+		refuse(http.StatusConflict, s.interactive.busyMsg(host, *m))
 		return
 	}
 	if s.interactive.afterChecks != nil {
@@ -278,8 +291,12 @@ func (s *Server) serveInteractive(rctx context.Context, ws *websocket.Conn, d in
 		s.refuseSession(ws, d, interactive.Open{}, interactive.End{Detail: interactiveMalformedMsg})
 		return
 	}
+	// The box gets the Open without Approve (passkey gate spec §7.1).
+	d.approve = open.Approve != 0
+	boxOpen := open
+	boxOpen.Approve = 0
 	sess := &hubSession{acct: d.acct.Sqid, app: d.app, host: d.host, by: d.by, account: d.acct,
-		open: open, argv: open.Argv, cli: ws, attach: make(chan *boxConn), over: make(chan struct{})}
+		open: boxOpen, argv: open.Argv, cli: ws, attach: make(chan *boxConn), over: make(chan struct{})}
 	if open.Process == release.ProcessConsole {
 		argv, version, refusal := s.resolveConsole(ctx, d)
 		if refusal != nil {
@@ -287,9 +304,6 @@ func (s *Server) serveInteractive(rctx context.Context, ws *websocket.Conn, d in
 			return
 		}
 		sess.argv, sess.version = argv, version
-	}
-	if fleet, ok := registry.FleetPlacement(d.rec.Region); ok {
-		sess.fleet = fleet
 	}
 	inc, err := provision.Incarnation(d.rec.Account, d.rec.App, d.rec.Host, d.rec.CreatedAt)
 	if err != nil {
@@ -309,6 +323,46 @@ func (s *Server) serveInteractive(rctx context.Context, ws *websocket.Conn, d in
 		return
 	}
 	sess.id = id
+	// The passkey gate (spec §7.2 steps 2 to 7): the policy, and on a gated
+	// app the approval wait, the re-check and the consume, which re-read the
+	// record the admission below works from.
+	var refusal *interactive.End
+	if d.lifetime, d.policy, refusal = s.doorPolicy(ctx, d); refusal != nil {
+		s.refuseSession(ws, d, open, *refusal)
+		return
+	}
+	pol := d.policy
+	var spent *SessionApproval // the approval the gate consumed, if any
+	if !d.policy.PasskeyOff {
+		stop := make(chan struct{})
+		defer close(stop)
+		var rec *provision.Record
+		var end *interactive.End
+		spent, rec, pol, end = s.gateSession(ctx, ws, d, sess, stop)
+		switch {
+		case end != nil && end.Reason == interactive.EndCancelled:
+			return // the CLI has gone: there is nobody to tell
+		case end != nil:
+			s.refuseSession(ws, d, open, *end)
+			return
+		}
+		d.rec = rec
+	}
+	// The app's session limit as admitted (spec §7.6): the session keeps
+	// it whatever the policy says later.
+	sess.limit = time.Duration(pol.LimitSeconds) * time.Second
+	if legGone(sess.cliLeg) {
+		// A gated session's CLI went after its approval was spent: nothing
+		// is admitted (passkey gate spec §7.2 step 6), and the spent
+		// approval's activity row says so.
+		if spent != nil {
+			s.auditGoneAfterApproval(d, spent)
+		}
+		return
+	}
+	if fleet, ok := registry.FleetPlacement(d.rec.Region); ok {
+		sess.fleet = fleet
+	}
 
 	// Reserved before the grant and the CAS (finding 10), so every other
 	// admission on this console that reads the marker, from the moment the
@@ -321,7 +375,6 @@ func (s *Server) serveInteractive(rctx context.Context, ws *websocket.Conn, d in
 			h.release(sess.id)
 		}
 	}()
-	var refusal *interactive.End
 	err = s.lifetimesStep(ctx, true, func(sctx context.Context) error {
 		// The admission's whole bound: its writes and any cleanup of them
 		// (fix round 1, P2 2). The reservation and the unit are released
@@ -465,7 +518,7 @@ func (s *Server) admitSession(ctx context.Context, sess *hubSession, token strin
 			h.pendRow(replacedSession(sess, *m), interactive.End{Reason: interactive.EndLost, Ended: time.Now().UTC()})
 		}
 		s.cleanupGrant(ctx, sess)
-		return admissionRefusal(err, sess)
+		return admissionRefusal(err, sess, h.busyMsg)
 	}
 	if h.afterAdmit != nil {
 		h.afterAdmit(sess.id)
@@ -489,6 +542,16 @@ func (s *Server) admitSession(ctx context.Context, sess *hubSession, token strin
 	return nil
 }
 
+// busyMsg is the refusal for an instance whose live marker m holds it: who
+// opened it and, for a session this hub holds, when and how long ago
+// (#1678). A marker the hub holds no since for keeps the shorter sentence.
+func (h *interactiveHub) busyMsg(host string, m provision.InteractiveState) string {
+	if since, ok := h.sinceOf(m.ID); ok {
+		return fmt.Sprintf(interactiveBusySinceMsg, host, m.By, interactive.SinceText(since, h.now()))
+	}
+	return fmt.Sprintf(interactiveBusyMsg, host, m.By)
+}
+
 // replacedSession is the session the dead marker m names, on sess's
 // instance: what its end row needs.
 func replacedSession(sess *hubSession, m provision.InteractiveState) *hubSession {
@@ -496,11 +559,11 @@ func replacedSession(sess *hubSession, m provision.InteractiveState) *hubSession
 }
 
 // admissionRefusal is the End for a record CAS that did not admit.
-func admissionRefusal(err error, sess *hubSession) *interactive.End {
+func admissionRefusal(err error, sess *hubSession, busy func(host string, m provision.InteractiveState) string) *interactive.End {
 	var open *provision.InteractiveOpenError
 	switch {
 	case errors.As(err, &open):
-		return &interactive.End{Refused: interactive.RefusedBusy, Detail: fmt.Sprintf(interactiveBusyMsg, sess.host, open.State.By)}
+		return &interactive.End{Refused: interactive.RefusedBusy, Detail: busy(sess.host, open.State)}
 	case errors.Is(err, provision.ErrRunMoving):
 		return &interactive.End{Detail: runMovingMsg(sess.host)}
 	case errors.Is(err, provision.ErrRunImport):
@@ -514,35 +577,20 @@ func admissionRefusal(err error, sess *hubSession) *interactive.End {
 
 // awaitBox holds the waiting session until a box attaches, its pickup
 // window closes or its CLI goes. Receive is the connection's only reader, on
-// its own goroutine, for the whole session: when a box attaches, the splice
-// takes its frames (sess.cliLeg), and no second reader ever runs. Any error
-// from it ends the connection. Until a box attaches there is no terminal: a
-// keepalive is answered and any other frame is dropped.
+// its own goroutine, for the whole session: the approval wait's on a gated
+// app (passkey gate spec §7.2 step 6, its read deadline refreshed on every
+// frame), else one started here with no read deadline until the splice sets
+// one. When a box attaches, the splice takes its frames (sess.cliLeg), and
+// no second reader ever runs. Any error from it ends the connection. Until
+// a box attaches there is no terminal: the reader offers each keepalive,
+// which is answered here, and drops any other frame (readCLI).
 func (s *Server) awaitBox(ws *websocket.Conn, sess *hubSession) {
-	frames := make(chan ixFrame)
-	gone := make(chan struct{})
 	stop := make(chan struct{})
 	defer close(stop)
-	lost := new(atomic.Int64)
-	go func() {
-		defer close(gone)
-		for {
-			kind, payload, err := interactive.Receive(ws)
-			if err != nil {
-				return
-			}
-			// Spliced, the leg's read deadline is refreshed on every frame.
-			if d := lost.Load(); d > 0 {
-				_ = ws.SetReadDeadline(time.Now().Add(time.Duration(d)))
-			}
-			select {
-			case frames <- ixFrame{kind: kind, payload: payload}:
-			case <-stop:
-				return
-			}
-		}
-	}()
-	sess.cliLeg = &cliLeg{in: frames, gone: gone, lost: lost}
+	if sess.cliLeg == nil {
+		sess.cliLeg = readCLI(ws, 0, stop)
+	}
+	alive, gone := sess.cliLeg.alive, sess.cliLeg.gone
 	pickup := time.NewTimer(time.Until(sess.pickupBy))
 	defer pickup.Stop()
 	for {
@@ -551,10 +599,7 @@ func (s *Server) awaitBox(ws *websocket.Conn, sess *hubSession) {
 			pickup.Stop()
 			s.endSession(ws, sess, s.interactive.splice(context.Background(), sess, box))
 			return
-		case f := <-frames:
-			if f.kind != interactive.KindAlive {
-				continue
-			}
+		case <-alive:
 			if err := sendSession(ws, interactive.KindAlive, nil); err != nil {
 				s.endSession(ws, sess, interactive.End{Reason: interactive.EndCancelled})
 				return
@@ -611,7 +656,7 @@ func (s *Server) endWrites(ctx context.Context, sess *hubSession, e interactive.
 	if err := s.deleteGrant(ctx, sess); err != nil {
 		return err
 	}
-	return s.auditInteractiveEnd(sess.account, sess.app, sess.host, sess.by, sess.id, e)
+	return s.auditInteractiveEndAt(sess.account, sess.app, sess.host, sess.by, sess.id, e, sess.endAttached)
 }
 
 // auditInteractiveEnd writes session id's interactive-end row unless one
@@ -620,6 +665,13 @@ func (s *Server) endWrites(ctx context.Context, sess *hubSession, e interactive.
 // check and the insert run under the hub's endRows lock, so the end step,
 // the sweep and an admission replacing a dead marker never both write.
 func (s *Server) auditInteractiveEnd(acct *Account, app, host, by, id string, e interactive.End) error {
+	return s.auditInteractiveEndAt(acct, app, host, by, id, e, time.Time{})
+}
+
+// auditInteractiveEndAt is auditInteractiveEnd for a session whose end row
+// records, apart from the End, when its box attached (interactiveEndDetailAt;
+// zero for none).
+func (s *Server) auditInteractiveEndAt(acct *Account, app, host, by, id string, e interactive.End, attached time.Time) error {
 	h := s.interactive
 	h.endRows.Lock()
 	defer h.endRows.Unlock()
@@ -636,7 +688,7 @@ func (s *Server) auditInteractiveEnd(acct *Account, app, host, by, id string, e 
 	}
 	if !done {
 		s.auditActivity(acct, app, by, Activity{Action: "interactive-end", TargetType: "instance", Target: host,
-			Detail: interactiveEndDetail(id, e)})
+			Detail: interactiveEndDetailAt(id, e, attached)})
 	}
 	return nil
 }
@@ -737,13 +789,26 @@ func sendSessionJSON(ws *websocket.Conn, kind byte, v any) error {
 // interactiveStartDetail is the interactive-start row's detail: the session
 // id, the command it runs, the process when it is the console, and the
 // release that process resolved from.
+//
+// A session that spent a passkey approval adds it (passkey gate spec §8):
+// the approval's id hash, who approved and their gestures' times, and the
+// second owner's when there was one.
 func interactiveStartDetail(sess *hubSession) string {
+	var a SessionApproval
+	if sess.approval != nil {
+		a = *sess.approval
+	}
 	raw, _ := json.Marshal(struct {
-		ID      string   `json:"id"`
-		Argv    []string `json:"argv"`
-		Process string   `json:"process,omitempty"`
-		Version string   `json:"version,omitempty"`
-	}{sess.id, sess.argv, sess.open.Process, sess.version})
+		ID               string    `json:"id"`
+		Argv             []string  `json:"argv"`
+		Process          string    `json:"process,omitempty"`
+		Version          string    `json:"version,omitempty"`
+		Approval         string    `json:"approval,omitempty"`
+		ApprovedBy       string    `json:"approved_by,omitempty"`
+		ApprovedAuthTime time.Time `json:"approved_auth_time,omitzero"`
+		OwnerBy          string    `json:"owner_by,omitempty"`
+		OwnerAuthTime    time.Time `json:"owner_auth_time,omitzero"`
+	}{sess.id, sess.argv, sess.open.Process, sess.version, a.IDHash, a.ApprovedBy, a.ApprovedAuthTime.UTC(), a.OwnerBy, a.OwnerAuthTime.UTC()})
 	return string(raw)
 }
 
@@ -751,15 +816,25 @@ func interactiveStartDetail(sess *hubSession) string {
 // the box's own words for an interrupted end ("the instance was
 // restarted"), which the Activity sentence shows.
 func interactiveEndDetail(id string, e interactive.End) string {
+	return interactiveEndDetailAt(id, e, time.Time{})
+}
+
+// interactiveEndDetailAt is interactiveEndDetail with attached, when not
+// zero: when the box attached, recorded for a session ended at its app's
+// limit whose box sent no End in time, so Started stays unknown rather than
+// standing in for a process start the console never observed (passkey gate
+// spec §7.6).
+func interactiveEndDetailAt(id string, e interactive.End, attached time.Time) string {
 	raw, _ := json.Marshal(struct {
-		ID      string    `json:"id"`
-		Reason  string    `json:"reason"`
-		Refused string    `json:"refused,omitempty"`
-		Detail  string    `json:"detail,omitempty"`
-		Exit    int       `json:"exit"`
-		Started time.Time `json:"started,omitzero"`
-		Ended   time.Time `json:"ended"`
-		Box     string    `json:"box,omitempty"`
-	}{id, e.Reason, e.Refused, e.Detail, e.Exit, e.Started, e.Ended, e.Box})
+		ID       string    `json:"id"`
+		Reason   string    `json:"reason"`
+		Refused  string    `json:"refused,omitempty"`
+		Detail   string    `json:"detail,omitempty"`
+		Exit     int       `json:"exit"`
+		Started  time.Time `json:"started,omitzero"`
+		Ended    time.Time `json:"ended"`
+		Box      string    `json:"box,omitempty"`
+		Attached time.Time `json:"attached,omitzero"`
+	}{id, e.Reason, e.Refused, e.Detail, e.Exit, e.Started, e.Ended, e.Box, attached})
 	return string(raw)
 }

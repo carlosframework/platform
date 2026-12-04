@@ -654,10 +654,13 @@ func TestUnmanagedLayoutReportFencesAJournalledOrHeldHost(t *testing.T) {
 }
 
 // mintLayoutIntent (ReconcileConfig.Layout for this box): an absent intent
-// object is "" with no error, so mints proceed flat; only a real read
-// failure, or a request this binary cannot read, is an error that defers
-// them.
+// object is no error, so mints proceed, flat on a box that opted out
+// (CARLOS_LAYOUT_DEFAULT=flat; on the nested default the answer is nested,
+// TestStartupAndMintReadTheDefault); only a real read failure, or a
+// request this binary cannot read, is an error that defers them.
 func TestMintLayoutIntentAbsentIsFlatAndUnreadableIsAnError(t *testing.T) {
+	resetLayoutGlobals(t)
+	t.Setenv(layoutDefaultEnv, "flat")
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())
 	if mode, err := mintLayoutIntent(ctx, s); err != nil || mode != "" {
@@ -987,9 +990,10 @@ func TestLayoutLegUsesTheDefaultWhenNoIntentIsRecorded(t *testing.T) {
 // Startup recovery and the reconciler's mint read the same default: with
 // no intent and a ready box both answer nested; with no intent and an
 // armed box whose gate is not ready startup answers unreadable and the
-// mint answers nested (the wake gate waits, the tenant is never flat);
-// a box that cannot wake nested (no activator, below the floor) mints
-// flat unless a managed nested sibling proves the box has moved;
+// mint answers nested (the wake gate waits, the tenant is never flat),
+// with no gate armed too, and for a typo in the default; a build below the
+// floor, which cannot wake nested, defers unless a managed nested sibling
+// proves the box has moved;
 // CARLOS_LAYOUT_DEFAULT=flat answers none on a ready box.
 func TestStartupAndMintReadTheDefault(t *testing.T) {
 	resetLayoutGlobals(t)
@@ -1021,17 +1025,20 @@ func TestStartupAndMintReadTheDefault(t *testing.T) {
 	if mode, err := mintLayoutIntent(ctx, s); err != nil || mode != release.LayoutModeNested {
 		t.Fatalf("mint, armed and not ready = %q %v, want nested", mode, err)
 	}
-	// A box that can never wake nested mints flat: no activator armed, or a
-	// release below the floor...
+	// No gate armed at all (a claim box, a box with no activator, or the
+	// window before the pass is built) is a gate that has not answered:
+	// still nested, never flat (hunt H2-M6). A release below the floor,
+	// which cannot wake nested, defers the mint rather than minting flat
+	// (review round 2)...
 	t.Setenv("CARLOS_DATA_DIR", "/data")
 	layoutDefaultGate.Store(nil)
-	if mode, err := mintLayoutIntent(ctx, s); err != nil || mode != "" {
-		t.Fatalf("mint, no activator = %q %v, want none", mode, err)
+	if mode, err := mintLayoutIntent(ctx, s); err != nil || mode != release.LayoutModeNested {
+		t.Fatalf("mint, no gate armed = %q %v, want nested", mode, err)
 	}
 	armDefaultGate(t, errors.New("not yet run"))
 	layoutBuild = func() string { return "v0.24.2" }
-	if mode, err := mintLayoutIntent(ctx, s); err != nil || mode != "" {
-		t.Fatalf("mint, below the floor = %q %v, want none", mode, err)
+	if mode, err := mintLayoutIntent(ctx, s); err == nil {
+		t.Fatalf("mint, below the floor = %q, want a deferral", mode)
 	}
 	// ...unless the box already holds an activator-managed nested row,
 	// which is proof it has moved: a fresh row beside it is minted nested.
@@ -1043,11 +1050,11 @@ func TestStartupAndMintReadTheDefault(t *testing.T) {
 	rows := func(rs ...registry.Route) func() ([]registry.Route, error) {
 		return func() ([]registry.Route, error) { return rs, nil }
 	}
-	if mode, err := mintLayoutIntentWith(ctx, s, rows(flat, nestedUnflagged)); err != nil || mode != "" {
-		t.Fatalf("mint, no activator, no managed nested row = %q %v, want none", mode, err)
+	if mode, err := mintLayoutIntentWith(ctx, s, rows(flat, nestedUnflagged)); err == nil {
+		t.Fatalf("mint, below the floor, no managed nested row = %q, want a deferral", mode)
 	}
 	if mode, err := mintLayoutIntentWith(ctx, s, rows(flat, nestedManaged)); err != nil || mode != release.LayoutModeNested {
-		t.Fatalf("mint, no activator, a managed nested row = %q %v, want nested", mode, err)
+		t.Fatalf("mint, below the floor, a managed nested row = %q %v, want nested", mode, err)
 	}
 	if _, err := mintLayoutIntentWith(ctx, s, func() ([]registry.Route, error) { return nil, errors.New("registry locked") }); err == nil {
 		t.Fatal("a registry that cannot be listed must defer the mint, not guess")
@@ -1071,6 +1078,12 @@ func TestStartupAndMintReadTheDefault(t *testing.T) {
 	if mode, err := mintLayoutIntentWith(ctx, s, rows(nestedManaged)); err != nil || mode != "" {
 		t.Fatalf("mint, opt-out = %q %v, want none", mode, err)
 	}
+	// A typo in the default is not a choice of flat: nested.
+	t.Setenv(layoutDefaultEnv, "flta")
+	if mode, err := mintLayoutIntentWith(ctx, s, rows()); err != nil || mode != release.LayoutModeNested {
+		t.Fatalf("mint, invalid default = %q %v, want nested", mode, err)
+	}
+	t.Setenv(layoutDefaultEnv, "flat")
 	// A recorded intent still wins over the opt-out.
 	appendIntent(t, s, release.LayoutModeNested, "")
 	if mode, err := mintLayoutIntent(ctx, s); err != nil || mode != release.LayoutModeNested {

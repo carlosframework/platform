@@ -248,7 +248,10 @@ func (s Snapshot) EvidenceComplete() bool { return s.Complete && s.BoxesComplete
 // ReadSnapshot REPORTS a failed listing instead of answering empty:
 // the door must tell "could not read" (503, C28) from "no box publishes
 // this code" (codex R2-2). A single unreadable or malformed file is
-// skipped, as before, and marks the snapshot incomplete.
+// skipped, as before, and marks the snapshot incomplete. So is a body whose
+// box field names a box other than the one its key names (BoxFromKey, the
+// edge's narrowing of hunt H3-M4): the edge refuses that body, and a reader
+// that took it would show an answer no edge acts on.
 func ReadSnapshot(ctx context.Context, s release.Store) (Snapshot, error) {
 	keys, err := s.List(ctx, Prefix)
 	if err != nil {
@@ -256,8 +259,8 @@ func ReadSnapshot(ctx context.Context, s release.Store) (Snapshot, error) {
 	}
 	snap := Snapshot{Complete: true}
 	for _, key := range keys {
-		name, ok := strings.CutPrefix(key, Prefix)
-		if !ok || !strings.HasSuffix(name, ".json") || strings.Contains(name, "/") {
+		box, ok := BoxFromKey(key)
+		if !ok {
 			continue
 		}
 		body, _, err := s.Get(ctx, key)
@@ -269,6 +272,11 @@ func ReadSnapshot(ctx context.Context, s release.Store) (Snapshot, error) {
 		var f PlacementView
 		if err := json.Unmarshal(body, &f); err != nil || f.V < 1 || f.Box == "" {
 			log.Printf("edges: skipping %s in the placement join: not a versioned edges file", key)
+			snap.Complete = false
+			continue
+		}
+		if f.Box != box {
+			log.Printf("edges: skipping %s in the placement join: its body names box %q, not the box its key names", key, f.Box)
 			snap.Complete = false
 			continue
 		}

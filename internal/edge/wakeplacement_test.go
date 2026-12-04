@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/boxchoice"
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -44,7 +45,11 @@ func wakeMap(t *testing.T, files ...map[string]any) *homeMap {
 	m.keyCurrent = []byte("cached-key")
 	snap := &homeSnapshot{files: map[string]edgesFileView{}, read: true}
 	for i, f := range files {
+		// A body is read only under its own box's key (hunt H3-M4).
 		key := fmt.Sprintf("control/edges/%d.json", i)
+		if box, ok := f["box"].(string); ok && box != "" {
+			key = edgesfile.Key(box)
+		}
 		parsed, err := parseEdgesFile(key, wakeBody(t, f))
 		if err != nil {
 			t.Fatal(err)
@@ -154,7 +159,7 @@ func TestWakeSnapshotHomePlacement(t *testing.T) {
 	nullPeer["placement"] = nil
 	wantWakeRefs(t, wakeMap(t, home("self"), nullPeer), "self")
 	// The holder decoder still reads a null placement as before.
-	if _, err := parseEdgesFile("control/edges/x.json", wakeBody(t, nullPeer)); err != nil {
+	if _, err := parseEdgesFile(edgesfile.Key("peer"), wakeBody(t, nullPeer)); err != nil {
 		t.Fatalf("holder decoder refused null placement: %v", err)
 	}
 }

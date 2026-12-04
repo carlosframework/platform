@@ -1294,7 +1294,9 @@ func (s *Server) handleCLIApprove(w http.ResponseWriter, r *http.Request) {
 				p.LinkHome, p.LinkAccount = req.LinkName, acct.Name
 			}
 		default:
-			err = s.store.ApproveCLIAuth(code, addr, now)
+			// The token carries the gesture this approval's step-up
+			// verified, for the one door that asks (demo_sandbox_intent.go).
+			err = s.store.ApproveCLIAuthGesture(r.Context(), code, addr, s.store.cliApprovalGesture(r.Context(), raw, addr, now), now)
 		}
 		if err != nil {
 			s.cliBudgetSpend(s.cli.guessAddr, s.cli.guessIP, addr, ip, now)

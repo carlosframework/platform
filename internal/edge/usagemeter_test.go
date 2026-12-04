@@ -18,9 +18,9 @@ import (
 func TestUsageMeterRecordAndDrain(t *testing.T) {
 	m := NewUsageMeter()
 	rt := registry.Route{Host: "a.example.com", App: "hello", Account: "bab"}
-	m.Record(rt, 1, 100, false)
-	m.Record(rt, 1, 50, false)
-	m.Record(registry.Route{Host: "b.example.com", App: "site"}, 1, 10, false) // Account "" -> release.OpsAccount
+	m.Record(rt, rt.Host, 1, 100, false)
+	m.Record(rt, rt.Host, 1, 50, false)
+	m.Record(registry.Route{Host: "b.example.com", App: "site"}, "b.example.com", 1, 10, false) // Account "" -> release.OpsAccount
 
 	got := m.Drain().Rows
 	a := got["a.example.com"]
@@ -43,8 +43,8 @@ func TestUsageMeterRecordAndDrain(t *testing.T) {
 func TestRecordHopAnnotatesSubset(t *testing.T) {
 	m := NewUsageMeter()
 	rt := registry.Route{Host: "a.example.com", App: "hello", Account: "bab"}
-	m.Record(rt, 1, 100, true)
-	m.Record(rt, 1, 50, false)
+	m.Record(rt, rt.Host, 1, 100, true)
+	m.Record(rt, rt.Host, 1, 50, false)
 
 	row := m.Drain().Rows["a.example.com"]
 	if row.Requests != 2 || row.BytesOut != 150 {
@@ -70,7 +70,7 @@ func TestUsageMeterConcurrent(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 100; j++ {
-				m.Record(rt, 1, 10, false)
+				m.Record(rt, rt.Host, 1, 10, false)
 			}
 		}()
 	}
@@ -130,9 +130,9 @@ func TestUsageMeterOwnerChangeResetsRateCounters(t *testing.T) {
 	after := registry.Route{Host: "shop.example.com", App: "shop", Account: "bab"}
 	m.RecordRateLimited(before, ratelimit.Shed)
 	m.RecordRateLimited(before, ratelimit.OverCeiling)
-	m.Record(before, 2, 20, false)
+	m.Record(before, before.Host, 2, 20, false)
 	m.RecordRateLimited(after, ratelimit.Shed)
-	m.Record(after, 1, 10, false)
+	m.Record(after, after.Host, 1, 10, false)
 
 	got := m.Drain().Rows["shop.example.com"]
 	want := usage.EdgeRow{Account: "bab", App: "shop", Requests: 3, BytesOut: 30, RateShed: 1}
@@ -200,7 +200,7 @@ func TestRecordGuardOwnerChangeWithinDrain(t *testing.T) {
 	}
 	rule := catalogueRule(t, "probe.wordpress.wp-login")
 	m.RecordGuard(before, rule, false)
-	m.Record(after, 1, 10, false)
+	m.Record(after, after.Host, 1, 10, false)
 	m.RecordGuard(after, rule, false)
 
 	f := m.Drain()

@@ -40,14 +40,14 @@ ExecMainHandoffTimestampMonotonic=0
 ExecMainPID=0
 ExecMainCode=0
 ExecMainStatus=0
-ExecStartPre={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc delete -force probe ; ignore_errors=yes ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
-ExecStartPreEx={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc delete -force probe ; flags=ignore-failure ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
-ExecStart={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc --ignore-cgroups --network=none --host-uds=create --overlay2=none run --bundle /run/carlos-control/oci/probe probe ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
-ExecStartEx={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc --ignore-cgroups --network=none --host-uds=create --overlay2=none run --bundle /run/carlos-control/oci/probe probe ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
-ExecStop={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc kill probe TERM ; ignore_errors=yes ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
-ExecStopEx={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc kill probe TERM ; flags=ignore-failure ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
-ExecStopPost={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc delete -force probe ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
-ExecStopPostEx={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc delete -force probe ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartPre={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/probe delete -force probe ; ignore_errors=yes ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartPreEx={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/probe delete -force probe ; flags=ignore-failure ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStart={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/probe --ignore-cgroups --network=none --host-uds=create --overlay2=none --platform=systrap --directfs=true run --bundle /run/carlos-control/oci/probe probe ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/probe --ignore-cgroups --network=none --host-uds=create --overlay2=none --platform=systrap --directfs=true run --bundle /run/carlos-control/oci/probe probe ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStop={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/probe kill probe TERM ; ignore_errors=yes ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStopEx={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/probe kill probe TERM ; flags=ignore-failure ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStopPost={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/probe delete -force probe ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStopPostEx={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/probe delete -force probe ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 Slice=carlos-instances.slice
 ControlGroupId=0
 MemoryCurrent=[not set]
@@ -55,7 +55,7 @@ MemoryPeak=[not set]
 MemorySwapCurrent=[not set]
 MemorySwapPeak=[not set]
 MemoryZSwapCurrent=[not set]
-MemoryAvailable=1155862528
+MemoryAvailable=1174171648
 EffectiveMemoryMax=301989888
 EffectiveMemoryHigh=271790892
 CPUUsageNSec=[not set]
@@ -104,6 +104,7 @@ DevicePolicy=auto
 TasksAccounting=yes
 TasksMax=320
 IPAccounting=no
+IPAddressDeny=0.0.0.0/0 ::/0
 ManagedOOMSwap=auto
 ManagedOOMMemoryPressure=auto
 ManagedOOMMemoryPressureLimit=0
@@ -172,13 +173,14 @@ LogLevelMax=-1
 LogRateLimitIntervalUSec=0
 LogRateLimitBurst=0
 SecureBits=0
-CapabilityBoundingSet=cap_chown cap_dac_override cap_dac_read_search cap_fowner cap_fsetid cap_kill cap_setgid cap_setuid cap_setpcap cap_linux_immutable cap_net_bind_service cap_net_broadcast cap_net_admin cap_net_raw cap_ipc_lock cap_ipc_owner cap_sys_rawio cap_sys_chroot cap_sys_ptrace cap_sys_pacct cap_sys_admin cap_sys_boot cap_sys_nice cap_sys_resource cap_sys_tty_config cap_mknod cap_lease cap_audit_write cap_audit_control cap_setfcap cap_mac_override cap_mac_admin cap_block_suspend cap_audit_read cap_perfmon cap_bpf cap_checkpoint_restore
+CapabilityBoundingSet=cap_chown cap_dac_override cap_setgid cap_setuid cap_sys_admin cap_setfcap
 User=root
 Group=root
 DynamicUser=no
 SetLoginEnvironment=yes
 RemoveIPC=no
-ReadWritePaths=/run/carlos-runsc /data/instances/_probe /run/carlos/instances/_probe
+ReadWritePaths=/run/carlos-runsc/probe /data/instances/_probe /run/carlos/instances/_probe
+InaccessiblePaths=/etc/carlos -/etc/carlos-mailer -/etc/shadow -/etc/gshadow -/etc/ssh
 PrivateTmp=yes
 PrivateTmpEx=connected
 PrivateDevices=no
@@ -187,7 +189,7 @@ ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
-ProtectControlGroupsEx=yes
+ProtectControlGroupsEx=strict
 PrivateNetwork=no
 PrivateUsers=no
 PrivateUsersEx=no
@@ -200,13 +202,12 @@ SameProcessGroup=no
 UtmpMode=init
 IgnoreSIGPIPE=yes
 NoNewPrivileges=no
+SystemCallFilter=~_sysctl add_key adjtimex afs_syscall bdflush bpf break clock_adjtime clock_adjtime64 clock_settime clock_settime64 create_module delete_module finit_module ftime get_kernel_syms getpmsg gtty idle init_module io_uring_enter io_uring_register io_uring_setup ioperm iopl kexec_file_load kexec_load keyctl lock modify_ldt mpx open_by_handle_at pciconfig_iobase pciconfig_read pciconfig_write perf_event_open prof profil putpmsg query_module reboot request_key s390_pci_mmio_read s390_pci_mmio_write security setns settimeofday sgetmask ssetmask stime stty subpage_prot swapoff swapon sys_debug_setcontext sysfs tuxcall ulimit uselib userfaultfd ustat vm86 vm86old vserver
 SystemCallArchitectures=native
-SystemCallErrorNumber=2147483646
+SystemCallErrorNumber=38
 LockPersonality=yes
-RuntimeDirectorySymlink=carlos-runsc:
-RuntimeDirectoryPreserve=yes
-RuntimeDirectoryMode=0700
-RuntimeDirectory=carlos-runsc
+RuntimeDirectoryPreserve=no
+RuntimeDirectoryMode=0755
 StateDirectoryMode=0755
 CacheDirectoryMode=0755
 LogsDirectoryMode=0755
@@ -216,6 +217,9 @@ MemoryDenyWriteExecute=no
 RestrictRealtime=yes
 RestrictSUIDSGID=no
 RestrictNamespaces=no
+BindPaths=/run/carlos-runsc/probe:/run/carlos-runsc/probe:rbind /data/instances/_probe:/data/instances/_probe:rbind /run/carlos/instances/_probe:/run/carlos/instances/_probe:rbind
+BindReadOnlyPaths=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00:/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00:rbind /run/carlos-control/oci/probe:/run/carlos-control/oci/probe:rbind /var/lib/carlos/oci-rootfs/probe:/var/lib/carlos/oci-rootfs/probe:rbind /opt/carlos/carlos:/opt/carlos/carlos:rbind /run/carlos-control/exe/_probe/live:/run/carlos-control/exe/_probe/live:rbind
+TemporaryFileSystem=/data:ro /opt:ro /run:ro /var:ro
 MountAPIVFS=no
 BindLogSockets=no
 KeyringMode=private
@@ -235,13 +239,12 @@ SendSIGHUP=no
 WatchdogSignal=6
 Id=carlos-instance-gvisor-probe.service
 Names=carlos-instance-gvisor-probe.service
-Requires=data-instances.mount carlos-instances.slice run-carlos-instances.mount sysinit.target -.mount
-Wants=tmp.mount -.mount
+Requires=sysinit.target run-carlos-instances.mount carlos-instances.slice data-instances.mount
+Wants=-.mount tmp.mount
 Conflicts=shutdown.target
 Before=shutdown.target
-After=basic.target data-instances.mount systemd-tmpfiles-setup.service tmp.mount carlos-instances.slice systemd-journald.socket sysinit.target -.mount run-carlos-instances.mount
-RequiresMountsFor=/run/carlos-runsc
-WantsMountsFor=/var/tmp /tmp
+After=-.mount systemd-tmpfiles-setup.service carlos-instances.slice run-carlos-instances.mount sysinit.target data-instances.mount tmp.mount basic.target systemd-journald.socket
+WantsMountsFor=/tmp /var/tmp
 Description=carlos gVisor instance probe
 LoadState=loaded
 ActiveState=inactive
@@ -260,7 +263,6 @@ CanStart=yes
 CanStop=yes
 CanReload=no
 CanIsolate=no
-CanClean=runtime
 CanFreeze=yes
 CanLiveMount=yes
 StopWhenUnneeded=no

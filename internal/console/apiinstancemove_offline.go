@@ -676,6 +676,11 @@ func (s *Server) offlineBeginChecks(w http.ResponseWriter, r *http.Request, d of
 		jsonError(w, http.StatusConflict, "the instance is already in "+region)
 		return "", offlineFleet{}, false, false
 	}
+	// The shared data-transfer rule (H3-M6, datatransfer.go): start and stage alike.
+	if ref := s.moveTransferRefusal(ctx, "offline move "+d.acct.Sqid+"/"+d.app, rec, to); ref != nil {
+		writeRefusal(w, ref)
+		return "", offlineFleet{}, false, false
+	}
 	m, err := provision.GetManifest(ctx, s.cfg.Releases, d.acct.Sqid, d.app)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		log.Printf("console: offline move %s: manifest: %v", host, err)
@@ -850,7 +855,11 @@ func (s *Server) handleAPIInstanceOfflineStage(w http.ResponseWriter, r *http.Re
 			return
 		}
 	}
-	st := provision.StageTarget{Stager: moves.OfflineStager(names), Bucket: tgt.DataBucket, Region: tgt.DataBucketRegion}
+	// Checked stamps the move with the destination the shared
+	// data-transfer rule just passed for in offlineBeginChecks (H3-M6):
+	// its own staging prefix is then exempt at restage and start, and no
+	// unstamped move's is.
+	st := provision.StageTarget{Stager: moves.OfflineStager(names), Bucket: tgt.DataBucket, Region: tgt.DataBucketRegion, Checked: provision.StageCheckedFor(to)}
 	s.offlineBegin(w, r, d, createOnly, func(id string) func(*provision.Record) error {
 		return provision.OfflineStage(id, d.rec.Region, to, d.addr, st, time.Now())
 	})

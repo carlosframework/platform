@@ -62,7 +62,7 @@ import (
 	"github.com/carlosframework/platform/internal/clireg"
 )
 
-const emailUsage = `usage: carlos email <enable|domains|status|test|credentials|submission|rotate|pause|resume> [flags]
+const emailUsage = `usage: carlos email <enable|domains|status|test|credentials|submission|instance|addresses|per-instance|rotate|pause|resume> [flags]
 
   enable --app <a> [--env-prefix <PREFIX>] [--from <addr>] [--domain <d>] [--timeout <dur>]
                           declare, ensure a sending domain, wait for it to
@@ -129,10 +129,20 @@ const emailUsage = `usage: carlos email <enable|domains|status|test|credentials|
   submission on|off --app <a>
                           send through the box, with no SMTP credential in
                           the app (on), or deliver the credential again (off).
+  instance create|status|rm --app <a> --host <h> [--address <addr>]...
+                        give one instance of an app its own email sender, show
+                        it, or remove it. Create can grant addresses at once.
+  addresses add|rm --app <a> --host <h> <address>
+                        let an instance send as one exact address on the app's
+                        domain, or stop it.
+  per-instance on|off --app <a>
+                        make every instance send only as its own sender. An
+                        instance with no sender can't send at all.
   rotate --app <a> [--finish]
                           mint a fresh delivered credential, leaving the old
                           one live until --finish deletes it.
-  pause --app <a>          stop this app's sending — operator only.
+  pause --app <a> [--host <h>]
+                          stop this app's sending — operator only.
   resume --app <a>         resume it — operator only. this lifts a plan's
                           email hold too, until the app's next send while its
                           limit is still used up
@@ -205,6 +215,36 @@ func emailCommand() *clireg.Node {
 				Fallback: usage,
 			},
 			raw("rotate", cust, runEmailRotate),
+			// One instance's own sender and its addresses (instance senders
+			// design §5), and the app switch that makes them the only way out.
+			{
+				Name:     "instance",
+				Audience: cust,
+				Children: []*clireg.Node{
+					rawErr("create", cust, runEmailInstanceCreate),
+					rawErr("status", cust, runEmailInstanceStatus),
+					rawErr("rm", cust, runEmailInstanceRm),
+				},
+				Fallback: usage,
+			},
+			{
+				Name:     "addresses",
+				Audience: cust,
+				Children: []*clireg.Node{
+					rawErr("add", cust, func(args []string) error { return runEmailAddresses(args, true) }),
+					rawErr("rm", cust, func(args []string) error { return runEmailAddresses(args, false) }),
+				},
+				Fallback: usage,
+			},
+			{
+				Name:     "per-instance",
+				Audience: cust,
+				Children: []*clireg.Node{
+					rawErr("on", cust, func(args []string) error { return runEmailPerInstance(args, true) }),
+					rawErr("off", cust, func(args []string) error { return runEmailPerInstance(args, false) }),
+				},
+				Fallback: usage,
+			},
 			raw("pause", op, func(args []string) { runEmailPause(args, true) }),
 			raw("resume", op, func(args []string) { runEmailPause(args, false) }),
 		},
@@ -222,14 +262,17 @@ func requireMailAPISession(consoleFlag string) *apiSession {
 		log.Fatal(err)
 	}
 	if sess == nil {
-		log.Fatal("carlos email works through a console, and this shell is in direct bucket mode\n" +
-			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). email is a member/operator verb with\n" +
-			"no direct-bucket equivalent — the record lives in the console's deployment bucket, and enabling\n" +
-			"or adding a domain calls out to the deployment's own SES estate, an authority only the console\n" +
-			"can exercise. Unset the store env and run: carlos auth login --console <url>.")
+		log.Fatal(mailDirectModeRefusal)
 	}
 	return sess
 }
+
+// mailDirectModeRefusal is the answer to an email verb in direct bucket mode.
+const mailDirectModeRefusal = "carlos email works through a console, and this shell is in direct bucket mode\n" +
+	"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). email is a member/operator verb with\n" +
+	"no direct-bucket equivalent — the record lives in the console's deployment bucket, and enabling\n" +
+	"or adding a domain calls out to the deployment's own SES estate, an authority only the console\n" +
+	"can exercise. Unset the store env and run: carlos auth login --console <url>."
 
 // ---- wire types --------------------------------------------------------------
 
@@ -323,6 +366,11 @@ type apiEmailSender struct {
 	DailyCap  int            `json:"daily_cap"`
 	KeyID     string         `json:"key_id,omitempty"`
 	Counts    apiEmailCounts `json:"counts"`
+	// Instance senders only (instance senders §5); absent from an older
+	// console, which then renders as before.
+	Addresses []string `json:"addresses,omitempty"`
+	Pending   []string `json:"pending,omitempty"`
+	State     string   `json:"state,omitempty"`
 }
 
 // apiEmailReply is the shape every declare/status/enable/rotate/pause door
@@ -1601,6 +1649,12 @@ func printEmailStatus(w io.Writer, res apiEmailReply) {
 	if len(res.Senders) > 1 {
 		fmt.Fprintln(w, "  senders:")
 		for _, sn := range res.Senders {
+			if sn.Scope == "instance" && sn.State != "" {
+				w2 := &prefixWriter{w: w, prefix: "    "}
+				printInstanceSender(w2, apiInstanceSender{Host: sn.Host, ID: sn.ID, Addresses: sn.Addresses, Pending: sn.Pending,
+					State: sn.State, Pause: sn.Pause, DailyCap: sn.DailyCap, Counts: sn.Counts})
+				continue
+			}
 			what := sn.ID
 			if sn.Host != "" {
 				what = sn.Host
@@ -2047,12 +2101,14 @@ func runEmailPause(args []string, paused bool) {
 	}
 	fs := flag.NewFlagSet("email "+verb, flag.ExitOnError)
 	app := appFlag(fs, "app to "+verb)
+	host := fs.String("host", "", "pause or resume only this instance's own sender")
+	capFlag := fs.Int("cap", 0, "with --host: also set that instance sender's daily cap")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := consoleOption(fs, "console origin (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
-	usage := fmt.Sprintf("usage: carlos email %s --app <a> [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]", verb)
+	usage := fmt.Sprintf("usage: carlos email %s --app <a> [--host <h>] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]", verb)
 	if name != "" {
 		if err := validAppName(name); err != nil {
 			log.Fatalf("email %s: %v", verb, err)
@@ -2063,9 +2119,19 @@ func runEmailPause(args []string, paused bool) {
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	name = resolvedApp(sess, acct, name, usage)
-	res, err := sess.emailPause(context.Background(), acct, name, paused)
+	var res apiEmailReply
+	var err error
+	h := strings.TrimSpace(*host)
+	if h != "" {
+		err = pauseInstanceSender(sess, acct, name, h, paused, *capFlag)
+	} else {
+		res, err = sess.emailPause(context.Background(), acct, name, paused)
+	}
 	if err != nil {
 		log.Fatalf("email %s: %v", verb, err)
+	}
+	if h != "" {
+		return // pauseInstanceSender printed the instance's line
 	}
 	c := colorFor(stdout)
 	fmt.Fprintf(stdout, "%s %s\n", c.ok(verb+"d email for"), res.App)

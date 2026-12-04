@@ -358,11 +358,20 @@ func TestForkEnvironmentCopiesOwnKeysVerbatim(t *testing.T) {
 	}
 	smtp, _ := SealUnbound(pub, []byte("smtp-pass"))
 	if err := SaveEnvironment(ctx, s, "bab", "docs", "lagged", map[string]Var{
-		"OWN":            {Kind: "env", Value: "1"},
-		"S1":             {Kind: "secret", Envelope: v1},
-		"S2":             {Kind: "secret", Envelope: v2},
-		"DOCS_SMTP_PASS": {Kind: "secret", Envelope: smtp},
+		"OWN": {Kind: "env", Value: "1"},
+		"S2":  {Kind: "secret", Envelope: v2},
 	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The v1 envelopes as a bundle holds them from before the store refused
+	// a new one (hunt H3-M3).
+	lagged, etag, _, err := getIfExistsAtETag(ctx, s, EnvironmentKey("bab", "docs", "lagged"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lagged.Vars["S1"] = Var{Kind: "secret", Envelope: v1}
+	lagged.Vars["DOCS_SMTP_PASS"] = Var{Kind: "secret", Envelope: smtp}
+	if _, _, err := putManifestAt(ctx, s, EnvironmentKey("bab", "docs", "lagged"), "docs", lagged, etag); err != nil {
 		t.Fatal(err)
 	}
 	if err := ForkEnvironment(ctx, s, "bab", "docs", "lagged", "lagged-team", "alta", []string{"DOCS_SMTP_PASS"}); err != nil {
@@ -406,6 +415,107 @@ func TestForkEnvironmentCopiesOwnKeysVerbatim(t *testing.T) {
 	// The source the same scope owns may be forked again.
 	if err := ForkEnvironment(ctx, s, "bab", "docs", "team", "team-2", "alta", nil); err != nil {
 		t.Errorf("fork of the scope's own source = %v", err)
+	}
+}
+
+// TestForkStaysInItsOwnAccountAndApp pins the fork's exception to the
+// store's v1 rule (H3-M3 round 2, Astra P2): a fork copies envelopes,
+// v1 included, but only into a new bundle of the same account and app,
+// under the same names. Every object the fork writes sits under the app's
+// own prefix, the new bundle names the same app, its vars are the source's
+// own names with the same envelopes, and the bound secret it carries still
+// opens for this (account, app) alone.
+func TestForkStaysInItsOwnAccountAndApp(t *testing.T) {
+	ctx, s, privB64 := ownedWorld(t)
+	priv, err := ParsePrivateKey(privB64, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := priv.PublicKey()
+	v1, err := SealUnbound(pub, []byte("v1-plain"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2, err := SealBound(pub, Binding{Account: "bab", App: "docs"}, []byte("v2-plain"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveEnvironment(ctx, s, "bab", "docs", "src", map[string]Var{"S2": {Kind: "secret", Envelope: v2}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	src, etag, _, err := getIfExistsAtETag(ctx, s, EnvironmentKey("bab", "docs", "src"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src.Vars["S1"] = Var{Kind: "secret", Envelope: v1}
+	if _, _, err := putManifestAt(ctx, s, EnvironmentKey("bab", "docs", "src"), "docs", src, etag); err != nil {
+		t.Fatal(err)
+	}
+	// Neighbours the fork must not touch: another app of the account, and
+	// the same app name in another account.
+	for _, n := range []struct{ acct, app string }{{"bab", "other"}, {"cac", "docs"}} {
+		if err := SetEnv(ctx, s, n.acct, n.app, map[string]string{"X": "1"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot := func() map[string]string {
+		t.Helper()
+		keys, err := s.List(ctx, "apps/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]string{}
+		for _, k := range keys {
+			b, _, err := s.Get(ctx, k)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out[k] = string(b)
+		}
+		return out
+	}
+	before := snapshot()
+	if err := ForkEnvironment(ctx, s, "bab", "docs", "src", "forked", "alta", nil); err != nil {
+		t.Fatal(err)
+	}
+	own := release.AppPrefix("bab", "docs")
+	wrote := false
+	for k, b := range snapshot() {
+		if before[k] == b {
+			continue
+		}
+		if !strings.HasPrefix(k, own) {
+			t.Errorf("the fork wrote %s, outside %s", k, own)
+		}
+		if k == EnvironmentKey("bab", "docs", "forked") {
+			wrote = true
+		}
+	}
+	if !wrote {
+		t.Fatal("the fork did not write its bundle")
+	}
+	m, _, found, err := GetEnvironment(ctx, s, "bab", "docs", "forked")
+	if err != nil || !found {
+		t.Fatalf("forked bundle: %v %v", found, err)
+	}
+	if m.App != "docs" {
+		t.Errorf("forked bundle names app %q, want docs", m.App)
+	}
+	if got, want := strings.Join(m.SortedKeys(), ","), strings.Join(src.SortedKeys(), ","); got != want {
+		t.Errorf("forked names = %s, want the source's %s", got, want)
+	}
+	for k, v := range src.Vars {
+		if m.Vars[k] != v {
+			t.Errorf("%s: forked %+v, source %+v", k, m.Vars[k], v)
+		}
+	}
+	if plain, err := Open(priv, Binding{Account: "bab", App: "docs"}, m.Vars["S2"].Envelope); err != nil || string(plain) != "v2-plain" {
+		t.Errorf("the forked bound secret does not open for its own app: %q %v", plain, err)
+	}
+	for _, b := range []Binding{{Account: "cac", App: "docs"}, {Account: "bab", App: "other"}} {
+		if _, err := Open(priv, b, m.Vars["S2"].Envelope); err == nil {
+			t.Errorf("the forked bound secret opened as %+v", b)
+		}
 	}
 }
 

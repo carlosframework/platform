@@ -79,7 +79,13 @@ func TestHeldStageAcceptsARecordedBuildOutOfHistory(t *testing.T) {
 	}
 }
 
-func TestHeldStageAcceptsAPointerNamedBuildWithoutARecord(t *testing.T) {
+// A build only a digestless pointer names is authorized but bound to
+// nothing, so a fresh box refuses it rather than staging whatever the bucket
+// holds under the name (hunt H3-M1, H6-M2; `carlos releases authorize`
+// writes the record). The refusal is the binding's, not ErrHeldNotAuthorized:
+// the pointer does name the build. A box that staged the build while it was
+// recorded still recovers its own verified copy.
+func TestHeldStageRefusesAPointerNamedBuildWithoutARecordOnAFreshBox(t *testing.T) {
 	s := NewDirStore(t.TempDir())
 	ctx := context.Background()
 	priv, pub := testKeys(t)
@@ -88,11 +94,29 @@ func TestHeldStageAcceptsAPointerNamedBuildWithoutARecord(t *testing.T) {
 	if err := Promote(ctx, s, priv, "bab", "km", "canary/x", "v1"); err != nil {
 		t.Fatal(err)
 	}
+	raw, _, err := s.Get(ctx, ManifestKey("bab", "km", "v1"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := s.Delete(ctx, PromotionRecordKey("bab", "km", "v1")); err != nil { // promoted before records
 		t.Fatal(err)
 	}
-	if _, err := StageHeld(ctx, s, pub, nr(t), opt, heldAuthRoute("a.example.com"), "v1"); err != nil {
-		t.Fatalf("a build the signed pointer names: %v", err)
+	rec := &heldRecordingStore{Store: s}
+	_, err = StageHeld(ctx, rec, pub, nr(t), opt, heldAuthRoute("a.example.com"), "v1")
+	if err == nil || errors.Is(err, ErrHeldNotAuthorized) {
+		t.Fatalf("StageHeld of a pointer-named build with no record on a fresh box = %v; want the record binding's refusal", err)
+	}
+	heldNothingDownloaded(t, rec, opt, "v1")
+
+	// The same box, had it staged v1 while the record was there.
+	if err := StageArtifact(opt, "bab", "v1", "km", []byte("v1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := StageManifest(opt, "bab", "v1", "km", raw); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := StageHeld(ctx, s, pub, nr(t), opt, heldAuthRoute("a.example.com"), "v1"); err != nil || m == nil || m.Version != "v1" {
+		t.Fatalf("StageHeld over this box's verified copy = %+v, %v; want it recovered", m, err)
 	}
 }
 
@@ -336,14 +360,20 @@ func TestHeldAuthorizedAdmitsOnlyNamingPointers(t *testing.T) {
 	if _, err := os.Stat(markPath(dir, "bab", "km", "a")); err != nil {
 		t.Fatalf("channel a's verified digests left no mark: %v", err)
 	}
-	if os.Geteuid() != 0 {
-		ro := filepath.Join(t.TempDir(), "ro")
-		if err := os.MkdirAll(ro, 0o555); err != nil {
-			t.Fatal(err)
-		}
-		if want, err := HeldAuthorized(ctx, s, pub, NewDigestRatchet(ro, nil, false), "bab", "km", "v1"); err != nil || want != "" {
-			t.Fatalf("HeldAuthorized with channel a's mark unwritable = %q, %v; want channel b's pointer trust", want, err)
-		}
+	// Channel a's mark alone unwritable (a directory where the mark belongs):
+	// channel b's pointer, which names the build, still persists its channel
+	// watermark beside it, so b's trust stands. A directory nothing can be
+	// written to would refuse b as well, since its watermark must persist
+	// (TestWatermarkThatCannotBePersistedRefuses, as for an unpersisted mark).
+	blocked := t.TempDir()
+	if err := os.MkdirAll(markPath(blocked, "bab", "km", "a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if want, err := HeldAuthorized(ctx, s, pub, NewDigestRatchet(blocked, nil, false), "bab", "km", "v1"); err != nil || want != "" {
+		t.Fatalf("HeldAuthorized with channel a's mark unwritable = %q, %v; want channel b's pointer trust", want, err)
+	}
+	if _, err := os.Stat(watermarkPath(blocked, "bab", "km", "b")); err != nil {
+		t.Fatalf("channel b's watermark was not written: %v", err)
 	}
 }
 
@@ -411,10 +441,12 @@ func TestHeldStageRefusesADigestlessEntryOnADigestedChannel(t *testing.T) {
 }
 
 // Astra final A2, ruling R15: a held stage remembers every verified pointer
-// with digests it reads, naming the build or not. Pass 1 stages v1 on channel
-// b's word while channel a's pointer signs digests for v2; pass 2, on the
-// same ratchet, is a saved digestless pointer of channel a replayed over
-// substituted v2 bytes, and is refused.
+// with digests it reads, naming the build or not. Pass 1 asks for v1 on
+// channel b's word while channel a's pointer signs digests for v2 (no build
+// has a record, so on this fresh box v1 is authorized, then refused for want
+// of a binding, hunt H3-M1); pass 2, on the same ratchet, is a saved
+// digestless pointer of channel a replayed over substituted v2 bytes, and is
+// refused as not authorized: channel a was remembered during pass 1.
 func TestHeldStageRemembersEveryVerifiedPointer(t *testing.T) {
 	s := NewDirStore(t.TempDir())
 	ctx := context.Background()
@@ -448,8 +480,11 @@ func TestHeldStageRemembersEveryVerifiedPointer(t *testing.T) {
 	put("a", sign(&ChannelPointer{Account: "bab", App: "km", Channel: "a", Version: "v2", Digest: ManifestDigest(v2raw)}))
 	put("b", sign(&ChannelPointer{Account: "bab", App: "km", Channel: "b", Version: "v1"}))
 	ratchet := NewDigestRatchet(t.TempDir(), nil, false)
-	if _, err := StageHeld(ctx, s, pub, ratchet, opt, heldAuthRoute("a.example.com"), "v1"); err != nil {
-		t.Fatalf("pass 1, v1 on channel b's word: %v", err)
+	if _, err := StageHeld(ctx, s, pub, ratchet, opt, heldAuthRoute("a.example.com"), "v1"); err == nil || errors.Is(err, ErrHeldNotAuthorized) {
+		t.Fatalf("pass 1, v1 on channel b's word alone, no record, fresh box = %v; want the record binding's refusal", err)
+	}
+	if _, err := os.Stat(VersionPath(opt, "bab", "v1", "km")); err == nil {
+		t.Fatal("pass 1 staged v1 on a digestless pointer's word alone")
 	}
 	put("a", saved)
 	heldSubstitute(t, s, "v2")

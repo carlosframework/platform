@@ -277,7 +277,8 @@ func newGVisorFixture(t *testing.T) *gvisorFixture {
 	})
 	// Refuse production paths before creating anything. Cleanup owns only roots
 	// successfully created here, and never removes a pre-existing path.
-	roots := []string{"/opt/carlos", "/var/lib/carlos", "/run/carlos-control", "/run/carlos-runsc", "/run/carlos", "/data"}
+	// /etc/carlos exists on every box; the units name it in InaccessiblePaths=.
+	roots := []string{"/opt/carlos", "/var/lib/carlos", "/run/carlos-control", "/run/carlos-runsc", "/run/carlos", "/data", "/etc/carlos"}
 	for _, p := range roots {
 		if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("fixture refuses existing path %s: %v", p, err)
@@ -738,6 +739,11 @@ func (f *gvisorFixture) mountsAndSkeleton(kind, iid, id string) ([]map[string]an
 
 // The controller authorized this diagnostic matrix in task-2-resume2.md.
 // Runtime flags and candidate omissions here are test-only experiments.
+// The measured fixture units predate the allowlisted view (F4 round 1):
+// they keep their runsc state and bundles in the shared trees, so they
+// carry the pinned hardening less its TemporaryFileSystem= line.
+var gvisorFixtureHardening = strings.Replace(gvisorCandidateHardening, "TemporaryFileSystem="+execsandbox.GVisorHardening()["TemporaryFileSystem"]+"\n", "", 1)
+
 type gvisorBisectVariant struct {
 	name, hardening, overlay string
 }
@@ -752,7 +758,7 @@ type gvisorBisectResult struct {
 
 func TestRootGVisorHardeningBisect(t *testing.T) {
 	f := newGVisorFixture(t)
-	variants := []gvisorBisectVariant{{name: "all", hardening: gvisorCandidateHardening}}
+	variants := []gvisorBisectVariant{{name: "all", hardening: gvisorFixtureHardening}}
 	var results []gvisorBisectResult
 	defer func() {
 		// Deduplicate full debug lines so the result row fit the runner's stdout cap.
@@ -1021,7 +1027,15 @@ func (f *gvisorFixture) bisectVariant(v gvisorBisectVariant, number int) (result
 		if err != nil {
 			return result, err
 		}
+		shown := execsandbox.GVisorHardening()
+		directives := gvisorProperties(execsandbox.GVisorHardeningLines())
 		for name, want := range gvisorProperties(v.hardening) {
+			// A pinned property reads back in systemctl's form, not the
+			// directive's, whatever else the variant adds (an appended
+			// NoNewPrivileges=yes defeated the whole-string compare, Astra R1 4).
+			if pinned, ok := shown[name]; ok && want == directives[name] {
+				want = pinned
+			}
 			if gvisorProperties(effective)[name] != want {
 				result.failure = "effective property mismatch: " + name
 				return result, nil

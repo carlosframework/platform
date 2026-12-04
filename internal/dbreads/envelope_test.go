@@ -99,7 +99,7 @@ func TestEnvelopeRefusesForgeryAndReplay(t *testing.T) {
 func TestEnvelopeScopedKeyCannotSign(t *testing.T) {
 	t.Parallel()
 	rootPub, rootPriv := rootKeys(t)
-	seed, grant, err := release.MintKeyGrant(rootPriv, "ci", []string{"canary"}, time.Hour)
+	seed, grant, err := release.MintKeyGrant(rootPriv, "bab", "ci", []string{"canary"}, time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}

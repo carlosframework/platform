@@ -14,6 +14,14 @@
     <td>{{.Role}}</td>
     {{if $.IsOwner}}<td>
       {{if ne .Name $.Address}}
+      <form method="post" action="{{$.Base}}/members/role">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="address" value="{{.Name}}">
+        {{if eq .Role "owner"}}<input type="hidden" name="role" value="member">
+        <button class="linkish" type="submit">{{index $.TeamRoleCopy "team.make_member"}}</button>
+        {{else}}<input type="hidden" name="role" value="owner">
+        <button class="linkish" type="submit">{{index $.TeamRoleCopy "team.make_owner"}}</button>{{end}}
+      </form>
       <form method="post" action="{{$.Base}}/members/transfer">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="address" value="{{.Name}}">

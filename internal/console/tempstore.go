@@ -135,10 +135,11 @@ func (s *Store) changed(query string, args ...any) (bool, error) {
 // ExpireAppRow is the expiry pass's step 4 (spec §5): the marker's clock
 // becomes deleted_at and purge_for, and purge_after is 3 days later, guarded
 // by expires_at > 0 AND deleted_at = 0 so a keep that won the lock first
-// (expires_at = 0) makes this a no-op.
-func (s *Store) claimRawExpireAppRow(accountID int64, app string, deletedAt time.Time) (bool, error) {
+// (expires_at = 0) makes this a no-op. Like any trash it cancels the app's
+// live passkey approvals in the same transaction (trashWithApprovals).
+func (s *Store) claimRawExpireAppRow(ctx context.Context, accountID int64, app string, deletedAt time.Time) (bool, error) {
 	at := deletedAt.Unix()
-	return s.changed(`UPDATE apps SET deleted_at = ?, purge_for = ?, purge_after = CASE WHEN demo_id != '' THEN ? ELSE ? END
+	return s.trashWithApprovals(ctx, accountID, app, `UPDATE apps SET deleted_at = ?, purge_for = ?, purge_after = CASE WHEN demo_id != '' THEN ? ELSE ? END
 WHERE account_id = ? AND app = ? AND expires_at > 0 AND deleted_at = 0 AND linked_link_id = ''`,
 		at, at, at, at+temporaryCooloffSeconds, accountID, app)
 }
@@ -238,7 +239,7 @@ func (s *Store) ExpireAppRow(accountID int64, app string, deletedAt time.Time) (
 }
 func (s *Store) ExpireAppRowContext(claimContext context.Context, accountID int64, app string, deletedAt time.Time) (claimResult0 bool, claimResult1 error) {
 	claimResult1 = s.withAutoAppSQL(claimContext, accountID, app, "sql.ExpireAppRow", func(claimView *Store) error {
-		claimResult0, claimResult1 = claimView.claimRawExpireAppRow(accountID, app, deletedAt)
+		claimResult0, claimResult1 = claimView.claimRawExpireAppRow(claimContext, accountID, app, deletedAt)
 		return claimResult1
 	})
 	return

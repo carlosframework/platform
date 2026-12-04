@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/carlosframework/platform/internal/edgeguard"
 	"github.com/carlosframework/platform/internal/ratelimit"
@@ -15,17 +16,28 @@ import (
 )
 
 // UsageMeter accumulates per-route request/byte counters between flushes.
-// Record sits on the serving path: one mutex'd map update per request —
-// no allocation, no I/O. Drain swaps the map out for the usage flush loop
+// Record sits on the serving path: one lock and at most two map updates per
+// request, no I/O. Drain swaps the maps out for the usage flush loop
 // (internal/host), so a slow bucket write never blocks serving.
 //
 // It also keeps the edge-protection counts (RecordGuard) per host-owner,
 // apart from the traffic rows: a row restarts its refusal counters when its
 // owner changes, while each owner keeps its own protection counts.
+//
+// And it keeps the per-instance family (instance usage spec §4, §5): an
+// instance route's exchanges by the UTC hour Record ran in, and by the
+// route row's account, app and instance host at that moment. Record runs
+// after the last byte, so an exchange counts whole in the hour it
+// completed.
 type UsageMeter struct {
 	mu    sync.Mutex
 	m     map[string]usage.EdgeRow
 	guard map[guardOwner]usage.GuardDelta
+	inst  map[usage.InstanceBucket]usage.InstanceCount
+	// now is the clock the hour is read from; time.Now unless SetClock.
+	now func() time.Time
+	// instOff: CARLOS_INSTANCE_USAGE=off. The old family counts as ever.
+	instOff bool
 }
 
 // guardOwner keys a protection delta between flushes. A struct rather than
@@ -35,7 +47,29 @@ type guardOwner struct{ host, account, app string }
 
 // NewUsageMeter returns an empty meter.
 func NewUsageMeter() *UsageMeter {
-	return &UsageMeter{m: map[string]usage.EdgeRow{}, guard: map[guardOwner]usage.GuardDelta{}}
+	return &UsageMeter{
+		m:     map[string]usage.EdgeRow{},
+		guard: map[guardOwner]usage.GuardDelta{},
+		inst:  map[usage.InstanceBucket]usage.InstanceCount{},
+		now:   time.Now,
+	}
+}
+
+// SetClock replaces the clock the per-instance hour is read from. For tests.
+func (u *UsageMeter) SetClock(now func() time.Time) {
+	u.mu.Lock()
+	u.now = now
+	u.mu.Unlock()
+}
+
+// DisableInstances stops the per-instance family (CARLOS_INSTANCE_USAGE=off):
+// Record then counts only the old per-host rows, and Drain returns no
+// Instances.
+func (u *UsageMeter) DisableInstances() {
+	u.mu.Lock()
+	u.instOff = true
+	u.inst = map[usage.InstanceBucket]usage.InstanceCount{}
+	u.mu.Unlock()
 }
 
 // Record adds one served exchange for rt. hopped says the request arrived
@@ -45,10 +79,17 @@ func NewUsageMeter() *UsageMeter {
 // usage.EdgeRow). One method rather than a separate RecordHop: two methods
 // for one exchange invite calling both, which is exactly the double count
 // this arrangement exists to make impossible.
-func (u *UsageMeter) Record(rt registry.Route, requests, bytes int64, hopped bool) {
+//
+// instance is the instance host the per-instance family counts the
+// exchange under, read only when rt is an instance route: rt.Host where the
+// route row served is the instance's own, "" where the exchange is this
+// app's but not attributable to one instance (a far alias delivery). It
+// never changes the old per-host row, which keys by rt.Host as ever.
+func (u *UsageMeter) Record(rt registry.Route, instance string, requests, bytes int64, hopped bool) {
+	account := release.RouteAccount(rt)
 	u.mu.Lock()
 	row := u.m[rt.Host]
-	row.SetOwner(release.RouteAccount(rt), rt.App)
+	row.SetOwner(account, rt.App)
 	row.Requests += requests
 	row.BytesOut += bytes
 	if hopped {
@@ -56,6 +97,17 @@ func (u *UsageMeter) Record(rt registry.Route, requests, bytes int64, hopped boo
 		row.HopBytesOut += bytes
 	}
 	u.m[rt.Host] = row
+	if rt.Kind == "instance" && !u.instOff {
+		k := usage.InstanceBucket{Hour: u.now().Unix() / 3600, Account: account, App: rt.App, Instance: instance}
+		c := u.inst[k]
+		c.Requests += requests
+		c.BytesOut += bytes
+		if hopped {
+			c.HopRequests += requests
+			c.HopBytesOut += bytes
+		}
+		u.inst[k] = c
+	}
 	u.mu.Unlock()
 }
 
@@ -118,15 +170,19 @@ func (u *UsageMeter) RecordGuard(rt registry.Route, rule *edgeguard.Rule, blocke
 	u.mu.Unlock()
 }
 
-// Drain returns the accumulated rows and protection counts and resets the
-// meter.
+// Drain returns the accumulated rows, protection counts and per-instance
+// buckets (nil when there are none) and resets the meter.
 func (u *UsageMeter) Drain() usage.EdgeFlush {
 	u.mu.Lock()
-	rows, guard := u.m, u.guard
+	rows, guard, inst := u.m, u.guard, u.inst
 	u.m = map[string]usage.EdgeRow{}
 	u.guard = map[guardOwner]usage.GuardDelta{}
+	u.inst = map[usage.InstanceBucket]usage.InstanceCount{}
 	u.mu.Unlock()
 	f := usage.EdgeFlush{Rows: rows}
+	if len(inst) > 0 {
+		f.Instances = inst
+	}
 	if len(guard) > 0 {
 		f.Guard = make(map[string]usage.GuardDelta, len(guard))
 		for k, d := range guard {

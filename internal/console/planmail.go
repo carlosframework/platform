@@ -93,6 +93,16 @@ func (s *Server) enforceAccountMail(ctx context.Context, acct string, now time.T
 		return mail.CanSend(cur) && free(cur) && !cur.PerInstance
 	}
 	for _, app := range apps {
+		// A per-instance app is held by one write the mailer reads for every
+		// instance (instance senders decision 16 (a)), before any listing.
+		if handled, err := s.planPausePerInstanceApp(ctx, a, app, kind, audit, now); handled || err != nil {
+			if err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", app, err))
+			} else {
+				paused = true
+			}
+			continue
+		}
 		senders, err := mail.ListSenders(ctx, s.cfg.Releases, acct, app)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", app, err))
@@ -178,6 +188,9 @@ func (s *Server) resumePlanMail(ctx context.Context, acct *Account, now time.Tim
 	}
 	var errs []error
 	for _, app := range apps {
+		if err := s.resumePlanInstancesPause(ctx, acct, app, now); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", app, err))
+		}
 		senders, err := mail.ListSenders(ctx, s.cfg.Releases, acct.Sqid, app)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", app, err))

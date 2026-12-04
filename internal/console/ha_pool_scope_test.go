@@ -188,6 +188,15 @@ func haPoolWorldNew(t *testing.T, region, pool string, tweak func(*Config)) *haP
 	return w
 }
 
+// legacyAdmitted makes the hostname history active over the world's region
+// as it is now, so a legacy (non-HA, unpooled) control create there passes
+// the shared data-transfer rule (H3-M6): the region is out of the home
+// console's sight.
+func (w *haPoolWorld) legacyAdmitted(t *testing.T) {
+	t.Helper()
+	forceHostsState(t, w.srv, provision.HostsState{Mode: provision.HostsModeActive, Examined: []string{"region:" + w.region}})
+}
+
 func (w *haPoolWorld) edge(t *testing.T, ref string, edit func(map[string]any)) {
 	t.Helper()
 	body := haEdit(t, haGolden(t), func(m map[string]any) {
@@ -408,6 +417,7 @@ func TestHAPoolLegacyMatchesDisabled(t *testing.T) {
 						}
 					})
 					w.srv.haCapacity.Store(nil)
+					w.legacyAdmitted(t)
 					code, _, out := w.post(t, sidecar, w.body(sidecar))
 					if code != 201 {
 						t.Fatalf("legacy=%d %s", code, out)
@@ -473,6 +483,9 @@ func TestHAPoolShapeAndDevScope(t *testing.T) {
 			m := titoSidecarManifest()
 			m.Pool, m.Regions, m.Hibernate = pool, nil, &no
 			enableSidecars(t, w.consoleFixture, "titogo", m)
+			if pool == "" {
+				w.legacyAdmitted(t)
+			}
 			w.track()
 			code, _, out := w.post(t, true, w.body(true))
 			if pool == "ha" {
@@ -526,6 +539,7 @@ func TestHAPoolMixedStorage(t *testing.T) {
 						m := titoManifest()
 						m.Pool, m.Regions = "", nil
 						enableInstances(t, w.consoleFixture, "titogo", m)
+						w.legacyAdmitted(t)
 						code, _, out = w.post(t, false, `{"host":"plain.go.tito.io","region":"us"}`)
 						if code != 201 {
 							t.Fatalf("plain create blocked by mixed storage=%d %s", code, out)
@@ -578,6 +592,10 @@ func TestHAPoolTransfersRemainRegional(t *testing.T) {
 			if err := w.st.SetOperator("alice@keymail.dev", true); err != nil {
 				t.Fatal(err)
 			}
+			// A legacy create out of the console's region is admitted by the
+			// shared data-transfer rule (H3-M6) only under an active history
+			// that examined it.
+			forceHostsState(t, w.srv, provision.HostsState{Mode: provision.HostsModeActive, Examined: []string{"region:ie", "region:us"}})
 			code, _, out := w.post(t, false, fmt.Sprintf(`{"host":"acme.go.tito.io","region":%q}`, from))
 			if code != 201 {
 				t.Fatalf("legacy setup=%d %s", code, out)
@@ -619,7 +637,10 @@ func TestHAPoolTransfersRemainRegional(t *testing.T) {
 // TestHAPoolUnprovenStorage: a box whose edges file cannot be read or parsed
 // (the observer marks both malformed), or whose placement is not a valid
 // region, could be on any bucket, so scoped HA creates fail closed (Opus
-// create-path review F1, F2). Plain creates are untouched.
+// create-path review F1, F2). The HA gate leaves a plain create alone: shown
+// here only on a console with no data bucket, since with one a plain create
+// out of the console's region meets the shared data-transfer rule (H3-M6),
+// which refuses it while this box's edges file does not read complete.
 func TestHAPoolUnprovenStorage(t *testing.T) {
 	for _, mode := range []string{"malformed", "bad-placement"} {
 		t.Run(mode, func(t *testing.T) {
@@ -639,8 +660,16 @@ func TestHAPoolUnprovenStorage(t *testing.T) {
 			m := titoManifest()
 			m.Pool, m.Regions = "", nil
 			enableInstances(t, w.consoleFixture, "titogo", m)
-			if code, _, out = w.post(t, false, `{"host":"plain.go.tito.io","region":"us"}`); code != 201 {
-				t.Fatalf("plain create blocked=%d %s", code, out)
+			// The plain control runs with no data bucket, which the shared
+			// data-transfer rule (H3-M6) leaves to the box: an active history
+			// would refuse it here, since the unproven box's edges file does
+			// not read complete.
+			bucket := w.srv.cfg.HibernateBucket
+			w.srv.cfg.HibernateBucket = ""
+			code, _, out = w.post(t, false, `{"host":"plain.go.tito.io","region":"us"}`)
+			w.srv.cfg.HibernateBucket = bucket
+			if code != 201 {
+				t.Fatalf("plain create on a no-bucket console blocked by the HA gate=%d %s", code, out)
 			}
 		})
 	}

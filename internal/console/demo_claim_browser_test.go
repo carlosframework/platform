@@ -525,3 +525,31 @@ func TestDemoClaimBrowserDoorsCSRF(t *testing.T) {
 		t.Fatal("CSRF started claim")
 	}
 }
+
+// H4-M11 review round 1: proof is used exactly as proved. A (legacy)
+// mixed-case Keymail session's claim is refused, and is never lower-cased into
+// the person sam@ — no row for that twin, and the flow stays unproved.
+func TestDemoClaimBrowserRefusesANonCanonicalKeymailProof(t *testing.T) {
+	s, _, token := claimTestServer(t)
+	b := newClaimBrowser(t, s, token)
+	b.login("Sam@example.com", MethodKeymail, true)
+	a := claimAccount(t, s, 501, "Sam@example.com", RoleOwner)
+	w := b.post("/demo/claim/select", url.Values{"accountId": {a.Sqid}})
+	if w.Code == http.StatusSeeOther {
+		t.Fatalf("a non-canonical Keymail proof claimed the demo: %d", w.Code)
+	}
+	var n int
+	if err := s.store.db.QueryRow(`SELECT COUNT(*) FROM users WHERE address = 'sam@example.com'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatal("the proof was lower-cased into the person sam@example.com")
+	}
+	var person string
+	if err := s.store.db.QueryRow(`SELECT person FROM demo_claim_flows`).Scan(&person); err != nil {
+		t.Fatal(err)
+	}
+	if person != "" {
+		t.Fatalf("flow proved for %q", person)
+	}
+}

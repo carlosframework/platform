@@ -475,10 +475,18 @@ type edgesFile struct {
 	// is a writer that predates moves, which the door reads as below any
 	// floor.
 	MovesProtocol int `json:"moves_protocol"`
-	// MovesFloorMinRelease is the min_release of the floor armed on this box
-	// (<DataDir>/.moves/floor.min-release); absent: none armed.
+	// MovesFloorMinRelease is the min_release of the floor root enforces on
+	// this box: the one effective bound (floorbound.go), the higher of root's
+	// retained copy and, outside a census, <DataDir>/.moves/floor.json, or,
+	// on a census box, the validated census projection. Absent: none armed.
 	MovesFloorMinRelease string `json:"moves_floor_min_release,omitempty"`
 	MovesFloorState      string `json:"moves_floor_state,omitempty"`
+	// MovesFloorRootCopy is root's own copy of the moves floor
+	// (/opt/carlos/moves-floor.min-release), when there is one: root
+	// enforces the higher of it and the mode's source (the data dir's floor,
+	// or the census projection), and MovesFloorMinRelease reports that
+	// higher one. Absent: no root copy.
+	MovesFloorRootCopy   string `json:"moves_floor_root_copy,omitempty"`
 	MovesFloorGeneration uint64 `json:"moves_floor_generation,omitempty"`
 	// PrevRelease is carlos.prev's release (carlos.prev.version); "none"
 	// when there is no carlos.prev; absent when it is unknown.
@@ -490,13 +498,17 @@ type edgesFile struct {
 	// The seeds protocol (seeded-instances spec §3.3), read by the console's
 	// seedRegionReady. SeedsProtocol is not omitempty: 0 is a real answer
 	// (a build that cannot place a seed). SeedsFloorMinRelease is the
-	// armed seeds floor's min_release (absent: not armed), and
-	// PrevSeedsAllowedFor the floor carlos.prev was judged at or above.
+	// effective seeds floor's min_release (seedsFloorBound, as for the moves
+	// floor; absent: not armed), and PrevSeedsAllowedFor the floor
+	// carlos.prev was judged at or above.
 	SeedsFloorState      string `json:"seeds_floor_state,omitempty"`
 	SeedsFloorGeneration uint64 `json:"seeds_floor_generation,omitempty"`
 	SeedsProtocol        int    `json:"seeds_protocol"`
 	SeedsFloorMinRelease string `json:"seeds_floor_min_release,omitempty"`
-	PrevSeedsAllowedFor  string `json:"prev_seeds_allowed_for,omitempty"`
+	// SeedsFloorRootCopy is root's own copy of the seeds floor
+	// (/opt/carlos/seeds-floor.min-release), as MovesFloorRootCopy.
+	SeedsFloorRootCopy  string `json:"seeds_floor_root_copy,omitempty"`
+	PrevSeedsAllowedFor string `json:"prev_seeds_allowed_for,omitempty"`
 
 	// Facts this box reads about itself on every pass, inside the change
 	// gate: a change rewrites the file on the next pass, an unchanged
@@ -1413,6 +1425,11 @@ func edgesFileLoop(reg *registry.Registry, lifetimes bool, assets *assetPolicy, 
 	// EC2 each read can block for the probe's whole timeout.
 	eip := readPublicIP()
 	for now := range tick.C {
+		select {
+		case <-edgesStampNudge:
+			state.stampsChanged()
+		default:
+		}
 		armedFixedAdmission.Load().tick(context.Background())
 		fp, err := reg.Fingerprint()
 		if err != nil {

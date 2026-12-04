@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/instancectl"
 )
 
@@ -658,10 +659,10 @@ func TestLitestreamUnitLogsWarningsOnly(t *testing.T) {
 
 // The box-local mailer's socket and key directories (platform mail
 // submission design §5, decision 3) are hidden from every unit that hides
-// the root control channel: the set of units naming /run/carlos-control on
-// an active InaccessiblePaths= line is derived, never listed, so a new
-// tenant template that hides one and forgets the other fails here. Both
-// entries are "-"-prefixed: a box that has not yet run tmpfiles has neither
+// the root control channel: the set of units hiding /run/carlos-control on
+// an active line is derived, never listed, so a new
+// tenant template that hides one and forgets the other fails here. A
+// mailer entry named on InaccessiblePaths= is "-"-prefixed: a box that has not yet run tmpfiles has neither
 // directory, and a missing non-optional target fails the unit's start,
 // which would fail every instance start on the fleet.
 //
@@ -669,6 +670,14 @@ func TestLitestreamUnitLogsWarningsOnly(t *testing.T) {
 // the claim-bound template (dormant with claims) and the demo boxes'
 // drop-in, which resets InaccessiblePaths= on carlos-instance@ and
 // carlos-instance-gen@ and so would otherwise drop the mailer entries.
+//
+// A unit may hide a path by naming it on InaccessiblePaths= or by emptying
+// an ancestor (the gVisor units' TemporaryFileSystem=/run:ro, F4 round 2,
+// or InaccessiblePaths= on an ancestor). Emptying a tree is only a hide
+// while nothing binds the path back, so no Bind*Paths= of a unit that
+// hides the control channel, and no bind the gVisor units' shared view
+// contract (execsandbox.GVisorView) renders, may reach the control
+// channel or the mailer's paths (TestGVisorViewBindsNoHiddenPath).
 func TestMailerPathsHiddenFromEveryTenantTemplate(t *testing.T) {
 	names, err := unitNames()
 	if err != nil {
@@ -681,26 +690,12 @@ func TestMailerPathsHiddenFromEveryTenantTemplate(t *testing.T) {
 	names = append(names, "claimBoundTemplate", "demo_units/demo.conf")
 	var carrying []string
 	for _, name := range names {
-		for _, line := range strings.Split(bodies[name], "\n") {
-			line = strings.TrimSpace(line)
-			if !strings.HasPrefix(line, "InaccessiblePaths=") {
-				continue
-			}
-			fields := strings.Fields(strings.TrimPrefix(line, "InaccessiblePaths="))
-			if !slices.Contains(fields, "/run/carlos-control") && !slices.Contains(fields, "-/run/carlos-control") {
-				continue
-			}
+		carries, problems := mailerHideProblems(bodies[name])
+		if carries {
 			carrying = append(carrying, name)
-			for _, want := range []string{"-/run/carlos-mailer", "-/etc/carlos-mailer"} {
-				if !slices.Contains(fields, want) {
-					t.Errorf("%s hides /run/carlos-control but not %s: %q", name, want, line)
-				}
-			}
-			for _, f := range fields {
-				if strings.Contains(f, "carlos-mailer") && !strings.HasPrefix(f, "-") {
-					t.Errorf("%s: %s is not optional; a box before tmpfiles ran would fail every start", name, f)
-				}
-			}
+		}
+		for _, p := range problems {
+			t.Errorf("%s: %s", name, p)
 		}
 	}
 	// The nine templates the plan names, at least: a derivation that found
@@ -708,7 +703,8 @@ func TestMailerPathsHiddenFromEveryTenantTemplate(t *testing.T) {
 	for _, want := range []string{"carlos-instance@.service", "carlos-instance-cmd@.service", "carlos-instance-gen@.service",
 		"carlos-instance-seed@.service", "carlos-instance-sidecar@.service", "carlos-instance-tty@.service",
 		"carlos-instance-probe.service", "carlos-dbread@.service", "carlos-demo-build@.service",
-		"claimBoundTemplate", "demo_units/demo.conf"} {
+		"claimBoundTemplate", "demo_units/demo.conf",
+		"carlos-instance-gvisor@.service", "carlos-instance-gvisor-probe.service", "carlos-demo-build-gvisor@.service"} {
 		if !slices.Contains(carrying, want) {
 			t.Errorf("%s does not hide /run/carlos-control on an active line", want)
 		}
@@ -720,6 +716,234 @@ func TestMailerPathsHiddenFromEveryTenantTemplate(t *testing.T) {
 			if strings.HasPrefix(line, "InaccessiblePaths=") && strings.Contains(line, "carlos-mailer") && !slices.Contains(carrying, name) {
 				t.Errorf("%s hides the mailer's paths but not the control channel", name)
 			}
+		}
+	}
+}
+
+// The paths a tenant unit must not see: root's control channel and the
+// mailer's socket and key directories.
+var (
+	controlChannel = "/run/carlos-control"
+	mailerPaths    = []string{"/run/carlos-mailer", "/etc/carlos-mailer"}
+)
+
+// Beneath the control channel, a tenant unit is handed only its own
+// executables (exe/<host>/..., the native templates' and the drop-ins'
+// binds) and its own OCI bundle (oci/<id>, execsandbox.BundleDir). Neither
+// tree holds a socket.
+var controlBindable = []string{"/run/carlos-control/exe/", "/run/carlos-control/oci/"}
+
+func pathWithin(p, root string) bool {
+	return root == "/" || p == root || strings.HasPrefix(p, root+"/")
+}
+
+// bindReaches says which hidden path a bind source or destination reaches:
+// the path itself, anything beneath it, or an ancestor (which carries it
+// along). "" if none.
+func bindReaches(p string) string {
+	p = filepath.Clean(p)
+	for _, h := range mailerPaths {
+		if pathWithin(p, h) || pathWithin(h, p) {
+			return h
+		}
+	}
+	if pathWithin(controlChannel, p) {
+		return controlChannel
+	}
+	if pathWithin(p, controlChannel) {
+		for _, ok := range controlBindable {
+			if strings.HasPrefix(p, ok) && len(p) > len(ok) {
+				return ""
+			}
+		}
+		return controlChannel
+	}
+	return ""
+}
+
+// bindProblems reads one Bind*Paths= value ("[-]source[:destination[:options]]"
+// fields) and names every bind that reaches a hidden path.
+func bindProblems(key, value string) []string {
+	var problems []string
+	for _, f := range strings.Fields(value) {
+		parts := strings.Split(strings.TrimPrefix(f, "-"), ":")
+		for _, p := range parts[:min(2, len(parts))] {
+			if h := bindReaches(p); h != "" {
+				problems = append(problems, key+"="+f+" binds "+h+" back")
+				break
+			}
+		}
+	}
+	return problems
+}
+
+// mailerHideProblems reads one unit body as systemd would (active lines
+// only; list directives accumulate and an empty assignment resets them)
+// and says whether it hides the control channel and what is wrong with how
+// it hides the mailer's paths alongside. A path is hidden when an
+// InaccessiblePaths= entry or a TemporaryFileSystem= mount is the path or
+// an ancestor of it. A unit that hides the control channel must hide both
+// mailer paths and bind back none of the three. Every InaccessiblePaths=
+// entry naming the mailer is "-"-prefixed.
+func mailerHideProblems(unit string) (carries bool, problems []string) {
+	var inaccessible, tmpfs []string
+	binds := map[string][]string{}
+	for _, line := range strings.Split(unit, "\n") {
+		line = strings.TrimSpace(line)
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(value)
+		switch key {
+		case "InaccessiblePaths":
+			if len(fields) == 0 {
+				inaccessible = nil
+			}
+			for _, f := range fields {
+				if strings.Contains(f, "carlos-mailer") && !strings.HasPrefix(f, "-") {
+					problems = append(problems, f+" is not optional; a box before tmpfiles ran would fail every start")
+				}
+				inaccessible = append(inaccessible, strings.TrimPrefix(f, "-"))
+			}
+		case "TemporaryFileSystem":
+			if len(fields) == 0 {
+				tmpfs = nil
+			}
+			for _, f := range fields {
+				path, _, _ := strings.Cut(f, ":")
+				tmpfs = append(tmpfs, path)
+			}
+		case "BindPaths", "BindReadOnlyPaths":
+			if len(fields) == 0 {
+				binds[key] = nil
+				continue
+			}
+			binds[key] = append(binds[key], value)
+		}
+	}
+	hidden := func(p string) bool {
+		for _, h := range append(slices.Clone(inaccessible), tmpfs...) {
+			if pathWithin(p, filepath.Clean(h)) {
+				return true
+			}
+		}
+		return false
+	}
+	if !hidden(controlChannel) {
+		return false, problems
+	}
+	for _, m := range mailerPaths {
+		if !hidden(m) {
+			problems = append(problems, "hides "+controlChannel+" but not "+m)
+		}
+	}
+	for _, key := range []string{"BindPaths", "BindReadOnlyPaths"} {
+		for _, v := range binds[key] {
+			problems = append(problems, bindProblems(key, v)...)
+		}
+	}
+	return true, problems
+}
+
+// The gVisor templates empty /run and bind back what each unit's drop-in
+// lists (execsandbox.GVisorView). The view's own entries (runsc set, state,
+// bundle, rootfs skeleton) and every source a run's or a build's bundle
+// mounts are rendered by the real constructor for every pinned platform;
+// none may reach the control channel or the mailer's paths.
+func TestGVisorViewBindsNoHiddenPath(t *testing.T) {
+	lock, err := execsandbox.LoadRunscLock()
+	if err != nil || len(lock.Platforms) == 0 {
+		t.Fatalf("runsc lock: %v", err)
+	}
+	host := "a.example"
+	id, err := instancectl.GVisorID(host, instancectl.RoleRun, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := []execsandbox.BindMount{
+		{Destination: instancectl.SystemBinary, Source: instancectl.SystemBinary, File: true, ReadOnly: true},
+		{Destination: "/opt/carlos/app", Source: "/opt/carlos/versions/v1/app", File: true, ReadOnly: true},
+		{Destination: instancectl.LiveDir, Source: "/run/carlos-control/exe/" + host + "/live", ReadOnly: true},
+		{Destination: "/data/instances/" + host, Source: "/data/instances/" + host},
+		{Destination: "/run/carlos/instances/" + host, Source: "/run/carlos/instances/" + host},
+	}
+	for platform, pin := range lock.Platforms {
+		if problems := viewDropInProblems(t, id, pin, run, []string{instancectl.SystemBinary}); len(problems) != 0 {
+			t.Errorf("%s: %q", platform, problems)
+		}
+	}
+}
+
+func viewDropInProblems(t *testing.T, id string, pin execsandbox.RunscPin, binds []execsandbox.BindMount, hooks []string) []string {
+	t.Helper()
+	layout, err := execsandbox.NewMountLayout(binds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := execsandbox.NewGVisorView(id, pin, layout, hooks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var problems []string
+	for _, line := range strings.Split(v.DropIn(), "\n") {
+		key, value, _ := strings.Cut(line, "=")
+		if key == "BindPaths" || key == "BindReadOnlyPaths" {
+			problems = append(problems, bindProblems(key, value)...)
+		}
+	}
+	return problems
+}
+
+// The guard itself, on the gVisor template it was taught for: emptying /run
+// hides the control channel only while nothing binds it, or the mailer's
+// paths, back; and a view that hands a unit the control socket fails.
+func TestMailerHideGuard(t *testing.T) {
+	gvisor := readUnit(t, "carlos-instance-gvisor@.service")
+	if carries, problems := mailerHideProblems(gvisor); !carries || len(problems) != 0 {
+		t.Fatalf("gVisor template: carries %v, problems %q", carries, problems)
+	}
+	for _, tc := range []struct {
+		name, unit string
+		carries    bool
+	}{
+		{"own executable bound back", gvisor + "BindReadOnlyPaths=/run/carlos-control/exe/a.example/live:/opt/carlos/live\n", true},
+		{"own bundle bound back", gvisor + "BindReadOnlyPaths=/run/carlos-control/oci/run-a.example\n", true},
+		{"control socket bound back", gvisor + "BindReadOnlyPaths=/run/carlos-control/control.sock\n", true},
+		{"control socket bound elsewhere", gvisor + "BindReadOnlyPaths=-/run/carlos-control/control.sock:/tmp/c.sock\n", true},
+		{"control directory bound back", gvisor + "BindPaths=/run/carlos-control\n", true},
+		{"exe tree itself bound back", gvisor + "BindReadOnlyPaths=/run/carlos-control/exe\n", true},
+		{"run bound back", gvisor + "BindReadOnlyPaths=/run\n", true},
+		{"mailer socket bound back", gvisor + "BindPaths=-/run/carlos-mailer/mailer.sock\n", true},
+		{"mailer keys bound back", gvisor + "BindReadOnlyPaths=/etc/carlos-mailer:/opt/k\n", true},
+		{"mailer keys left visible", strings.Replace(gvisor, " -/etc/carlos-mailer", "", 1), true},
+		{"mailer keys made required", strings.Replace(gvisor, "-/etc/carlos-mailer", "/etc/carlos-mailer", 1), true},
+		{"hides reset", gvisor + "InaccessiblePaths=\n", true},
+		{"tmpfs reset", gvisor + "TemporaryFileSystem=\n", false},
+		{"tmpfs commented out", strings.Replace(gvisor, "TemporaryFileSystem=", "#TemporaryFileSystem=", 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			carries, problems := mailerHideProblems(tc.unit)
+			if carries != tc.carries {
+				t.Fatalf("carries %v, want %v", carries, tc.carries)
+			}
+			ok := strings.HasPrefix(tc.name, "own ")
+			if tc.carries && ok != (len(problems) == 0) {
+				t.Fatalf("problems %q, want ok=%v", problems, ok)
+			}
+		})
+	}
+	pin, err := execsandbox.RunscFor("linux-arm64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range []execsandbox.BindMount{
+		{Destination: "/opt/carlos/c.sock", Source: "/run/carlos-control/control.sock", File: true, ReadOnly: true},
+		{Destination: "/opt/carlos/m", Source: "/run/carlos-mailer"},
+		{Destination: "/opt/carlos/k", Source: "/etc/carlos-mailer", ReadOnly: true},
+	} {
+		if len(viewDropInProblems(t, "run-a.example", pin, []execsandbox.BindMount{b}, nil)) == 0 {
+			t.Errorf("a view binding %s passes", b.Source)
 		}
 	}
 }

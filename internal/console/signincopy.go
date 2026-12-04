@@ -41,7 +41,7 @@ var signinCopy = map[string]string{
 	"email.stepup.subject":    "Confirm it's you on {console}",
 	"email.stepup.body":       "Someone signed in to {console} as {address} started an action that needs you to confirm it's you.\n\nOpen this link in the same browser to confirm:\n\n{link}\n\nOr type this code there: {code}\n\nThey work once, for 10 minutes. If this wasn't you, don't confirm. Sign in again and check your account's members and command line logins.",
 	"email.invite.body":       "{inviter} invited you to the account \"{account}\" on {console}.\n\nOpen this link to accept. You'll sign in as {to} first if you aren't already:\n\n{link}\n\nIt works once and expires in 7 days. If you weren't expecting this, ignore it. Nothing happens without the link.",
-	"team.confirm_note":       "Removing a member, handing over ownership and deleting the account each ask you to confirm it's you. A signed-in browser on its own isn't enough.",
+	"team.confirm_note":       "Changing someone's role, removing a member, handing over ownership and deleting the account each ask you to confirm it's you. A signed-in browser on its own isn't enough.",
 	"team.invite_placeholder": "them@example.com",
 	"team.invite_note":        "We send the invitation by email, or to Keymail for Keymail addresses. It works once and expires in 7 days.",
 	"team.bad_address":        "That doesn't look like an email address.",

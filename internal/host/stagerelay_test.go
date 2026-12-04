@@ -229,7 +229,10 @@ func TestArmStageRelayReadsRootsRecords(t *testing.T) {
 		t.Fatalf("seed a route: %v", err)
 	}
 	r := newStageRelay(reg, dd)
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	r.now = func() time.Time { return now }
 	r.note("a.example.com", "v2")
+	now = now.Add(relayFirstWait) // #1582: first due relayFirstWait after the note
 	if !r.tick() {
 		t.Fatal("an uninstalled, unrefused head must be outstanding")
 	}
@@ -239,6 +242,7 @@ func TestArmStageRelayReadsRootsRecords(t *testing.T) {
 	if err := release.WriteRefusal(dd, release.Refusal{Schema: 1, Host: "a.example.com", Version: "v2", Kind: release.RefusalNotProven}); err != nil {
 		t.Fatal(err)
 	}
+	now = now.Add(stageRequestEvery) // past the next wait, so the head is read again
 	if r.tick() {
 		t.Fatal("kept asking after root wrote a refusal for the head")
 	}
@@ -261,9 +265,9 @@ func TestTheMovesRequesterDoesNotFeedTheRelay(t *testing.T) {
 	}
 }
 
-// The flag-off guarantee lives on armedStageRelay staying nil: runAgent arms
-// the relay through armRolloutAndRelay, and with CARLOS_SWAP unset it must
-// leave nothing armed.
+// armRolloutAndRelay arms no relay with CARLOS_SWAP unset (nor set, since
+// #1582): the agent arms the relay itself on every box
+// (TestTheAgentArmsTheStageRelayOnEveryBox).
 func TestTheFlagOffLeavesTheStageRelayUnarmed(t *testing.T) {
 	armedStageRelay.Store(nil)
 	svc, reg, dd := rolloutFixture(t, false)

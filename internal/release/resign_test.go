@@ -205,8 +205,15 @@ func TestResignBindsTheAccountOnAPreBindingPointer(t *testing.T) {
 		}
 	}
 	unbindPointer(t, s, priv, "bab", "km", "stable")
-	if p := readPtr(t, s, pub, "stable"); p.Account != "" {
-		t.Fatalf("test setup: pointer still bound to %q", p.Account)
+	// An unbound pointer no longer reads through Channel (hunt H3-M8); the
+	// unverified account read is the one way to see what the setup wrote.
+	if raw, _, err := s.Get(ctx, ChannelKey("bab", "km", "stable")); err != nil {
+		t.Fatal(err)
+	} else if acct, err := PointerAccount(raw); err != nil || acct != "" {
+		t.Fatalf("test setup: pointer still bound to %q (%v)", acct, err)
+	}
+	if _, err := Channel(ctx, s, pub, "bab", "km", "stable"); !errors.Is(err, ErrPointerUnbound) {
+		t.Fatalf("Channel on the unbound pointer: %v, want ErrPointerUnbound", err)
 	}
 	markerOn(t, s, priv, "bab")
 	sg := RootSigner(priv)

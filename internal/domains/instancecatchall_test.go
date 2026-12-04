@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -541,5 +543,38 @@ func TestInstanceLabelCounts(t *testing.T) {
 	got, err := InstanceLabelCounts(context.Background(), s, "bad", "app")
 	if err != nil || got["acme"] != 2 || got["beta"] != 1 || got["gamma"] != 0 {
 		t.Fatalf("counts = %v, %v", got, err)
+	}
+}
+
+// #1516: the pass reports the names it derived that no stamp has looked at
+// yet, so the agent can stamp them at once instead of at its next tick. A
+// name already stamped is not reported again.
+func TestInstanceCatchallReportsUnstampedNames(t *testing.T) {
+	s := jellyStore(t)
+	reg := aliasRegWith(t)
+	addInstance(t, reg, "acme.bad.carlos.exciting.io", "acme", "bad", "dev-managed-jelly")
+	addInstance(t, reg, "smoketest.bad.carlos.exciting.io", "smoketest", "bad", "dev-managed-jelly")
+	pass := func() []string {
+		t.Helper()
+		var rep AliasReport
+		if err := ReconcileAliasesReport(context.Background(), s, reg, aliasNow(), nil, nil, &rep); err != nil {
+			t.Fatal(err)
+		}
+		sort.Strings(rep.Unstamped)
+		return rep.Unstamped
+	}
+	if got := pass(); !slices.Equal(got, []string{"acme.letsjelly.dev", "smoketest.letsjelly.dev"}) {
+		t.Fatalf("first pass reported %v, want both new names", got)
+	}
+	// Written but still never looked at (an agent restarted mid-wait): still
+	// reported.
+	if got := pass(); len(got) != 2 {
+		t.Fatalf("second pass reported %v, want both names again", got)
+	}
+	if err := reg.SetAliasDNSStatus("acme.letsjelly.dev", "pointing", 100); err != nil {
+		t.Fatal(err)
+	}
+	if got := pass(); !slices.Equal(got, []string{"smoketest.letsjelly.dev"}) {
+		t.Fatalf("after a stamp the pass reported %v, want only the unstamped name", got)
 	}
 }

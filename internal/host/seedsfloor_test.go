@@ -425,26 +425,26 @@ func TestSystemUnitsSelectPrevByTheSeedsFloor(t *testing.T) {
 }
 
 func TestSeedsActivationRefusal(t *testing.T) {
-	dd := t.TempDir()
-	if err := seedsActivationRefusal("v0.20.0", dd); err != nil {
+	opt, dd := t.TempDir(), t.TempDir()
+	if err := seedsActivationRefusal("v0.20.0", opt, dd); err != nil {
 		t.Fatalf("no seeds floor: %v", err)
 	}
 	os.MkdirAll(filepath.Join(dd, ".moves"), 0o755)
 	os.WriteFile(filepath.Join(dd, seeds.FloorFile), []byte(`{"min":1,"min_release":"v0.27.0"}`), 0o644)
-	if err := seedsActivationRefusal("v0.27.0", dd); err != nil {
+	if err := seedsActivationRefusal("v0.27.0", opt, dd); err != nil {
 		t.Fatalf("at the floor: %v", err)
 	}
-	err := seedsActivationRefusal("v0.26.9", dd)
+	err := seedsActivationRefusal("v0.26.9", opt, dd)
 	var refused activationRefused
 	if !errors.As(err, &refused) || err.Error() != "seeds protocol floor: v0.26.9 is below v0.27.0" {
 		t.Fatalf("below the floor: %v", err)
 	}
 	// A carlos.prev with no recorded version is below any floor.
-	if err := seedsActivationRefusal("", dd); !errors.As(err, &refused) {
+	if err := seedsActivationRefusal("", opt, dd); !errors.As(err, &refused) {
 		t.Fatalf("no version: %v, want a refusal", err)
 	}
 	os.WriteFile(filepath.Join(dd, seeds.FloorFile), []byte(`{garbage`), 0o644)
-	if err := seedsActivationRefusal("v0.30.0", dd); !errors.As(err, &refused) {
+	if err := seedsActivationRefusal("v0.30.0", opt, dd); !errors.As(err, &refused) {
 		t.Fatalf("an unreadable seeds floor: %v, want a refusal", err)
 	}
 }

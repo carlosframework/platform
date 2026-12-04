@@ -85,3 +85,40 @@ func TestFeedLatestRequiresATag(t *testing.T) {
 		t.Fatal("accepted a non-tag latest")
 	}
 }
+
+// The signature proves the vendor wrote a checksum list, not which release
+// it is for, so an authentic list for v0.30.0 served at v0.30.1's paths used
+// to verify as v0.30.1 (hunt H6-M4). The versioned debs name the release the
+// list belongs to, and Sums holds them to the tag it fetched under.
+func TestFeedSumsBindTheirTag(t *testing.T) {
+	f, _ := testFeed(t, true, map[string][]byte{
+		"carlos-linux-arm64":      []byte("ELF v0.17.0"),
+		"carlos_0.17.0_arm64.deb": []byte("deb"),
+	})
+	if _, err := f.Sums(context.Background(), "v0.18.0"); err == nil || !strings.Contains(err.Error(), "v0.17.0's") {
+		t.Fatalf("a v0.17.0 list served at v0.18.0 was accepted: %v", err)
+	}
+	// Asset goes through Sums, so a replayed binary is refused before it
+	// is fetched, whatever its bytes are.
+	if _, _, err := f.Asset(context.Background(), "v0.18.0", "carlos-linux-arm64", 1<<20); err == nil {
+		t.Fatal("an asset from a replayed list was accepted")
+	}
+	for name, tc := range map[string]struct {
+		sums map[string]string
+		tag  string
+		ok   bool
+	}{
+		"the tag's own debs":          {map[string]string{"carlos_0.18.0_arm64.deb": "x", "carlos_0.18.0_amd64.deb": "x", "carlos-linux-arm64": "x"}, "v0.18.0", true},
+		"a future versioned archive":  {map[string]string{"carlos-v0.18.0-linux-arm64.tar.gz": "x"}, "v0.18.0", true},
+		"another release's deb":       {map[string]string{"carlos_0.18.0_arm64.deb": "x", "carlos_0.17.0_amd64.deb": "x"}, "v0.18.0", false},
+		"another release's archive":   {map[string]string{"carlos-v0.17.0-linux-arm64.tar.gz": "x"}, "v0.18.0", false},
+		"a prefix is not a match":     {map[string]string{"carlos_0.18.01_arm64.deb": "x"}, "v0.18.0", false},
+		"no versioned asset, unbound": {map[string]string{"carlos-linux-arm64": "x", "carlos-windows-amd64.zip": "x"}, "v0.18.0", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := BindTag(tc.sums, tc.tag); (err == nil) != tc.ok {
+				t.Fatalf("BindTag(%v, %s) = %v, want ok=%t", tc.sums, tc.tag, err, tc.ok)
+			}
+		})
+	}
+}

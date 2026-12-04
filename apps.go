@@ -35,7 +35,7 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-const appsUsage = `usage: carlos apps <create|place|build-probe|set|show|delete|restore|ttl|keep|list> [flags] <app>
+const appsUsage = `usage: carlos apps <create|place|build-probe|set|interactive|show|delete|restore|ttl|keep|list> [flags] <app>
 
   source pull --app <app> [--account <name-or-sqid> | --account-id <sqid>] --console <origin> [--output <path>]
 
@@ -93,6 +93,9 @@ const appsUsage = `usage: carlos apps <create|place|build-probe|set|show|delete|
 
   set <app> [--swap overlap|hold] [--swap-concurrency <n>]   how the app's
                   running instances take a new build: see carlos apps set -h.
+
+  interactive <app>   whether interactive sessions are on, who approves
+                  each session, and how long one may last. any member
 
   show <app>      the app's egress allow and sizes. system operators only
 
@@ -166,7 +169,8 @@ func appsCommand() *clireg.Node {
 			raw("place", cust, runAppsPlace),
 			raw("region", cust, runAppsRegion),
 			raw("build-probe", cust, runAppsBuildProbe),
-			raw("set", cust, runAppsSet),
+			rawErr("set", cust, runAppsSet),
+			rawErr("interactive", cust, runAppsInteractive),
 			raw("show", op, runAppsShow),
 			raw("delete", cust, runAppsDelete),
 			raw("restore", cust, runAppsRestore),

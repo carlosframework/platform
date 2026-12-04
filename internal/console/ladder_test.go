@@ -586,7 +586,7 @@ func TestCanaryExpiryOmitsUnexpiredChannels(t *testing.T) {
 // exported).
 func seedExpiredCanary(t *testing.T, fx *consoleFixture, app, channel, version string) {
 	t.Helper()
-	p := &release.ChannelPointer{Schema: 1, App: app, Channel: channel,
+	p := &release.ChannelPointer{Schema: 1, Account: release.OpsAccount, App: app, Channel: channel,
 		Version: version, PromotedAt: time.Now().Add(-(release.CanaryTTL + 30*24*time.Hour))}
 	payload, err := json.Marshal(p)
 	if err != nil {

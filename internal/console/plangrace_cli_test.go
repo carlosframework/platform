@@ -127,3 +127,25 @@ func TestCLIWarningSaysLapseOff(t *testing.T) {
 		t.Fatalf("warning = %q", got)
 	}
 }
+
+// H4-M11 (the same family as the step-up fix): whether a CLI's request
+// counts as the OWNER receiving notice compares the principal's address with
+// the owner's exactly, never with a fold. A member whose address only
+// case-folds to the owner's is a different identity and earns no notice.
+func TestCLIWarningFoldEquivalentMemberEarnsNoNotice(t *testing.T) {
+	fx := newConsoleFixture(t)
+	acct := overRow(t, fx)
+	const lookalike = "PAUL@keymail.dev" // the owner is paul@keymail.dev
+	if err := fx.st.AddMember(acct.ID, lookalike, RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	// Keymail sign-in now refuses this address (identity.go); a legacy
+	// principal keeps isOwner's own exact comparison under test.
+	token := legacyCLIToken(t, fx, lookalike)
+	if got := cliWarnings(t, fx, token, true); len(got) != 1 {
+		t.Fatalf("member saw %q, want the warning", got)
+	}
+	if st, _ := capRow(t, fx, acct, capStorage); !st.NoticeAt.IsZero() {
+		t.Fatalf("a member whose address folds to the owner's (%s) recorded owner notice", lookalike)
+	}
+}

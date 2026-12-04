@@ -472,6 +472,11 @@ func (s *Server) legacyHandleAPIInstanceMoveRequest(w http.ResponseWriter, r *ht
 		jsonError(w, http.StatusBadRequest, "moves to the home region are not supported yet — the home publishes no staging lane")
 		return
 	}
+	// The shared data-transfer rule (H3-M6, datatransfer.go).
+	if ref := s.moveTransferRefusal(r.Context(), "api instance move "+acct.Sqid+"/"+app, rec, to); ref != nil {
+		writeRefusal(w, ref)
+		return
+	}
 	// The armed gate is MANDATORY for moves — unlike create there is no
 	// dormant path, because a move needs a live target box to restore on;
 	// a deployment with no armed placements cannot be a move target at all.
@@ -662,6 +667,12 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 	toName := region
 	if to == rec.Region {
 		jsonError(w, http.StatusConflict, "the instance is already in "+toName)
+		return
+	}
+	// The shared data-transfer rule (H3-M6, datatransfer.go), before any policy
+	// read or claim write.
+	if ref := s.moveTransferRefusal(ctx, "api instance move "+acct.Sqid+"/"+app, rec, to); ref != nil {
+		writeRefusal(w, ref)
 		return
 	}
 	// Both policy reads fail closed (round-4 finding 13): an unreadable

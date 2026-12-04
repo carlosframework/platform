@@ -930,16 +930,17 @@ func readClaim(ctx context.Context, s release.Store, key string) (c Claim, ok, f
 
 // readClaimDetail is readClaim plus notFound: the GET said the object does
 // not exist. That is the one failure the fleet store door uses on purpose (a
-// foreign account's or a pending claim's body is a 404 behind a listing that
-// shows its name), so a caller that reports completeness needs it apart from
-// a store error, an unparseable body or a schema this binary cannot read.
+// pending claim's body is a 404 behind a listing that shows its name; since
+// H5-M8 another account's claim is not listed at all, and its body is a 404
+// too), so a caller that reports completeness needs it apart from a store
+// error, an unparseable body or a schema this binary cannot read.
 func readClaimDetail(ctx context.Context, s release.Store, key string) (c Claim, ok, firm, notFound bool) {
 	raw, _, err := s.Get(ctx, key)
 	if err != nil {
 		// Not-found is quiet: a claim detached between the listing and this
-		// read, or, through the fleet store door, another account's claim,
-		// whose NAME the door lists but whose body it withholds (#215). The
-		// listing still counts it as claimed (listWithHosts).
+		// read, or, through the fleet store door, this account's pending
+		// claim, whose NAME the door lists but whose body it withholds
+		// (#215). The listing still counts it as claimed (listWithHosts).
 		if !errors.Is(err, os.ErrNotExist) {
 			log.Printf("domains: claim %s: %v", key, err)
 		}

@@ -301,7 +301,7 @@ func completeCosts(at time.Time) *billingCosts {
 // gate refuses last month's costs; no older view stands in for it.
 func TestBillingSyncFailedRefreshRefuses(t *testing.T) {
 	fx, counter := billingSyncFixture(t)
-	now := time.Now()
+	now := overviewNow // mid-month: an hour earlier is the same month
 	fx.srv.billingSync.mu.Lock()
 	fx.srv.billingSync.costs = completeCosts(now.Add(-time.Hour))
 	fx.srv.billingSync.mu.Unlock()
@@ -320,7 +320,7 @@ func TestBillingSyncFailedRefreshRefuses(t *testing.T) {
 // inputs the gate refuses only every billingCostsRetry, not every hour; a
 // page's sync retries them once they are older than billingSyncFresh.
 func TestBillingCostsDueRetry(t *testing.T) {
-	now := time.Now()
+	now := overviewNow // mid-month: five hours earlier is the same month
 	incomplete := completeCosts(now)
 	incomplete.Econ.CoveredDays = 30
 	for _, tc := range []struct {
@@ -343,6 +343,32 @@ func TestBillingCostsDueRetry(t *testing.T) {
 	}
 	if c := completeCosts(now.Add(-5 * time.Hour)); billingCostsDue(c, now, billingCostsMaxAge) {
 		t.Error("complete inputs five hours old are due on the hourly round")
+	}
+}
+
+// TestBillingCostsMonthBoundary pins what happens when the month turns
+// (main went red at 2026-12-01 00:18 UTC when the tests above used the
+// wall clock): inputs gathered the evening before, complete then, are due
+// at once, and their Economics view no longer stands behind last month,
+// because last month is now the month the view was built in.
+func TestBillingCostsMonthBoundary(t *testing.T) {
+	now := time.Date(2026, 12, 1, 0, 18, 0, 0, time.UTC)
+	for _, age := range []time.Duration{time.Hour, 5 * time.Hour} {
+		c := completeCosts(now.Add(-age))
+		if econComplete(c.Econ, c.EconErr, lastCompleteMonth(now)) {
+			t.Errorf("%v old: a view built in November stands behind November", age)
+		}
+		if !billingCostsDue(c, now, billingCostsMaxAge) {
+			t.Errorf("%v old: November's inputs are not due on 1 December's hourly round", age)
+		}
+		if !billingCostsDue(c, now, billingSyncFresh) {
+			t.Errorf("%v old: November's inputs are not due on 1 December's page sync", age)
+		}
+	}
+	// Gathered after midnight, the same inputs are complete and not due.
+	if c := completeCosts(now.Add(-time.Minute)); !econComplete(c.Econ, c.EconErr, lastCompleteMonth(now)) ||
+		billingCostsDue(c, now, billingCostsMaxAge) {
+		t.Error("inputs gathered just after the month turned are refused or due")
 	}
 }
 

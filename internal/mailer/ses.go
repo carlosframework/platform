@@ -80,11 +80,13 @@ func sendInput(req mailsubmit.SendRequest, d decision, stripped []byte) *sesv2.S
 		EmailTags: []sesv2types.MessageTag{
 			{Name: aws.String(mailwire.TagAccount), Value: aws.String(req.Account)},
 			{Name: aws.String(mailwire.TagApp), Value: aws.String(req.App)},
-			{Name: aws.String(mailwire.TagSender), Value: aws.String(mailwire.SenderAppID)},
+			{Name: aws.String(mailwire.TagSender), Value: aws.String(mailwire.SenderTag(senderIDOf(d)))},
 		},
 	}
-	if d.sender.TenantARN != "" {
-		in.TenantName = aws.String(mailwire.TenantName(req.Account))
+	// The tenant comes from the APP sender (instance senders decision 9): an
+	// instance sender has no TenantARN of its own and sends with its app's.
+	if d.tenant != "" {
+		in.TenantName = aws.String(d.tenant)
 	}
 	return in
 }
@@ -137,4 +139,13 @@ var credentialCodes = map[string]bool{
 func credentialError(err error) bool {
 	var apiErr smithy.APIError
 	return errors.As(err, &apiErr) && credentialCodes[apiErr.ErrorCode()]
+}
+
+// senderIDOf is the decision's sender id, "app" for a decision built before
+// the id was carried.
+func senderIDOf(d decision) string {
+	if d.senderID == "" {
+		return mailwire.SenderAppID
+	}
+	return d.senderID
 }

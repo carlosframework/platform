@@ -305,6 +305,21 @@ func (s *staticSite) resolveLocked(ctx context.Context) (servedTree, error) {
 		return s.stale(err)
 	}
 	if want := cp.Digest; cp.Version != s.version || (want != "" && want != s.digest) {
+		// A pointer that signs no digest (the account's marker off, the
+		// default) binds nothing by itself: the bytes under the version are
+		// whatever the bucket holds. So the build is bound to its signed
+		// promotion record instead, as adoption binds a digestless head
+		// (stagePointerHead), before anything is fetched: without a record,
+		// or with a manifest that does not hash to it, nothing is extracted
+		// and the cached tree, if any, keeps being served (hunt H3-M1 class,
+		// fix round 1).
+		if want == "" {
+			bound, err := release.RecordedManifestDigest(ctx, s.store, s.pub, s.acct, s.app, cp.Version)
+			if err != nil {
+				return s.stale(fmt.Errorf("stage %s: %w", cp.Version, err))
+			}
+			want = bound
+		}
 		// From the check of what is on disk to the record of what is served,
 		// no sweep touches this app's directory.
 		done := s.trees.begin(s.appDir())

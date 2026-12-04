@@ -26,6 +26,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/identity"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -95,7 +96,7 @@ func accountsCommand() *clireg.Node {
 		Name:     "accounts",
 		Audience: cust,
 		Children: []*clireg.Node{
-			raw("create", cust, runAccountsCreate),
+			rawErr("create", cust, runAccountsCreate),
 			raw("list", cust, runAccountsList),
 			raw("migrate", op, runAccountsMigrate),
 			raw("plan", op, runAccountsPlan),
@@ -113,7 +114,10 @@ func accountsCommand() *clireg.Node {
 	}
 }
 
-func runAccountsCreate(args []string) {
+// runAccountsCreate returns the owner's validation error to the command
+// boundary (accountsCommand's OnError prints it as "accounts create: <error>"
+// and exits 1).
+func runAccountsCreate(args []string) error {
 	fs := flag.NewFlagSet("accounts create", flag.ExitOnError)
 	regPath := fs.String("registry", defaultRegistry(), "registry database")
 	name := fs.String("name", "", "account name (a-z, 0-9, hyphen; need not be unique)")
@@ -142,8 +146,7 @@ func runAccountsCreate(args []string) {
 	// an account FOR somebody else must not have their own address quietly
 	// substituted.
 	if addr := strings.TrimSpace(*owner); addr != "" {
-		createAccountInBucket(*regPath, *name, addr)
-		return
+		return createAccountInBucket(*regPath, *name, addr)
 	}
 	cred, credErr := loggedInCredential(*console)
 	if credErr != nil {
@@ -156,6 +159,7 @@ func runAccountsCreate(args []string) {
 			"(%v)", *name, credErr)
 	}
 	createAccountViaConsole(cred, *regPath, *name)
+	return nil
 }
 
 // createAccountInBucket is the original path, plus an owner: mint the id with
@@ -167,13 +171,21 @@ func runAccountsCreate(args []string) {
 // cannot land on the same id — and the registry, which only ever materializes
 // what the bucket says, never has to assign anything. The owner rides along in
 // that same manifest, which is how the console learns who to admit.
-func createAccountInBucket(regPath, name, owner string) {
-	// Normalize before anything is written OR printed. MintAccount normalizes
-	// what it stores, so printing the raw input would tell the operator their
-	// membership is "Paul@Keymail.dev" when the row — and the session that must
-	// match it — is lowercase. That mismatch is exactly the confusion the
-	// `console member` verb was fixed for.
-	owner = domains.NormalizeAddress(owner)
+func createAccountInBucket(regPath, name, owner string) error {
+	// Canonicalise before anything is written OR printed. MintAccount stores
+	// the canonical form, so printing the raw input would tell the operator
+	// their membership is "Paul@Keymail.dev" when the row — and the session
+	// that must match it — is lowercase. That mismatch is exactly the
+	// confusion the `console member` verb was fixed for. An owner that cannot
+	// be canonical (non-ASCII, malformed) is refused here, before the mint,
+	// never lower-cased into somebody else's identity (internal/identity).
+	if strings.TrimSpace(owner) != "" {
+		canonical, ok := identity.Canonical(owner)
+		if !ok {
+			return fmt.Errorf("%q is not a keymail address: expected <user>@<host> in plain ASCII, e.g. paul@keymail.dev", owner)
+		}
+		owner = canonical
+	}
 	store := openStore()
 	id, sqid, err := domains.MintAccount(context.Background(), store, name, owner, time.Now())
 	if err != nil {
@@ -192,6 +204,7 @@ func createAccountInBucket(regPath, name, owner string) {
 	mutedf(os.Stdout, "use it with: carlos ship --account %s --app <app> ...\n", sqid)
 	fmt.Printf("%s becomes its owner in the console the next time the console materializes\n"+
 		"accounts from the bucket (on start, or on any `console member` command).\n", owner)
+	return nil
 }
 
 // createAccountViaConsole mints through the console this terminal is logged in
@@ -391,7 +404,16 @@ func runAccountsMigrate(args []string) {
 	}
 	// No data-kind record is created (accounts_hostsused.go): a plan that
 	// would create one refuses before anything is written.
-	if err := refuseDataRecords(ctx, store, plan); err != nil {
+	// Nor does a bound secret travel: it opens only as the account it was
+	// sealed to, and the copy is byte for byte. The config bundles are read
+	// once, here, into snap; the copy writes those validated bytes and
+	// never reads the source config again (accounts_sealed.go).
+	var snap configSnapshot
+	err = refuseDataRecords(ctx, store, plan)
+	if err == nil {
+		snap, err = snapshotConfig(ctx, store, *app, srcAcct, *to, plan)
+	}
+	if err != nil {
 		log.Fatal(err)
 	}
 	if len(plan) == 0 {
@@ -402,71 +424,14 @@ func runAccountsMigrate(args []string) {
 	// qualified pointer already exists; verification must not compare these
 	// against the legacy copy they deliberately did not take.
 	var keptPointers []string
-	for _, c := range plan {
-		if *dryRun {
+	if *dryRun {
+		for _, c := range plan {
 			warnf(os.Stdout, "would copy %s -> %s\n", c.from, c.to)
-			continue
 		}
-		body, _, err := store.Get(ctx, c.from)
-		if err != nil {
-			log.Fatalf("accounts migrate: read %s: %v", c.from, err)
-		}
-		if c.pointer {
-			body = rebind(c.to, body)
-		}
-		// Channel pointers CONVERGE; everything else is immutable and is
-		// claimed create-only. The split matters: a release manifest or
-		// artifact at an existing path must never change meaning, so
-		// different bytes there is a hard refusal. A channel pointer is the
-		// one mutable object in the bucket — it moves on every promote — so a
-		// destination pointer that disagrees is this migration's own
-		// leftover, and the verb's whole job is to make the destination serve
-		// what the source serves. Refusing there would strand the operator:
-		// the pointer exists, so a re-run would hit exactly this branch
-		// again, with no way forward that did not involve hand-deleting
-		// objects mid-migration.
-		if c.pointer {
-			// EXCEPT when the source is the legacy key space. There, the
-			// converge rationale inverts: an ordinary migration's destination
-			// pointer can only be this migration's own leftover, but a
-			// QUALIFIED pointer that already exists alongside legacy keys is
-			// live state — promotes have been landing on it — and the legacy
-			// copy is the stale one. Converging would move production
-			// BACKWARDS, which is precisely what happened to the console on
-			// 2026-08-03 (qualified canary/console at 3c7c7bc overwritten by a
-			// day-old legacy 771c2f0; caught by the next adopt pass's
-			// "updated" line reading like a rollback). Keep the qualified
-			// pointer, say so, and count it — the operator is told the legacy
-			// pointer was NOT taken rather than left to find out from adopt.
-			if srcAcct == release.LegacySource {
-				if cur, _, err := store.Get(ctx, c.to); err == nil && string(cur) != string(body) {
-					fmt.Printf("%s %s — a qualified pointer already exists and differs from the legacy\n"+
-						"copy; the qualified one is live state and wins. The legacy pointer was not taken.\n",
-						colorFor(os.Stdout).warn("KEPT"), c.to)
-					keptPointers = append(keptPointers, c.to)
-					continue
-				}
-			}
-			switch changed, err := putOverwrite(ctx, store, c.to, body); {
-			case err != nil:
-				log.Fatalf("accounts migrate: write %s: %v", c.to, err)
-			case changed:
-				fmt.Printf("%s %s -> %s (the destination pointer disagreed)\n",
-					colorFor(os.Stdout).ok("converged"), c.from, c.to)
-			default:
-				mutedf(os.Stdout, "already copied %s -> %s\n", c.from, c.to)
-			}
-			continue
-		}
-		copied, err := copyMigrationRecord(ctx, store, c.to, body)
-		if err != nil {
-			log.Fatal(err)
-		}
-		if !copied {
-			mutedf(os.Stdout, "already copied %s -> %s\n", c.from, c.to)
-			continue
-		}
-		fmt.Printf("%s %s -> %s\n", colorFor(os.Stdout).ok("copied"), c.from, c.to)
+	} else if keptPointers, err = copyMigrationPlan(ctx, store, plan, snap, srcAcct, rebind); err != nil {
+		log.Fatal(err)
+	} else {
+		reportConfigChanged(ctx, os.Stdout, store, snap, *to)
 	}
 	// The one object that does not travel. Loud, because nothing downstream
 	// will notice: a destination with no flag simply defaults to "not
@@ -870,20 +835,29 @@ func pickAccount(accts []registry.Account, want string) (string, error) {
 // real ops account is "bab". A name in --account-id is a mistake with no
 // honest reading, so it is refused by shape before anything else happens.
 func checkAccountID(wantID string) string {
+	id, err := checkAccountIDE(wantID)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	return id
+}
+
+// checkAccountIDE is checkAccountID returning its refusal, for a command
+// that returns errors (AGENTS.md "Writing Go here").
+func checkAccountIDE(wantID string) (string, error) {
 	wantID = strings.TrimSpace(wantID)
 	if wantID == "" || domains.ValidSqid(wantID) {
-		return wantID
+		return wantID, nil
 	}
 	// "ops" is THE trap: it is the default --account value, the one account
 	// name every operator types, and it is name-shaped in a way that reads
 	// exactly like a short sqid. Name its actual sqid rather than making
 	// someone go look it up.
 	if wantID == "ops" {
-		log.Fatalf(`--account-id takes a sqid; "ops" is a name — use --account ops, or --account-id %s`, release.OpsAccount)
+		return "", fmt.Errorf(`--account-id takes a sqid; "ops" is a name — use --account ops, or --account-id %s`, release.OpsAccount)
 	}
-	log.Fatalf("--account-id %q is not a sqid (sqids use only the letters %s — no i, l, o) — "+
+	return "", fmt.Errorf("--account-id %q is not a sqid (sqids use only the letters %s — no i, l, o) — "+
 		"it looks like a NAME; names go in --account", wantID, domains.SqidAlphabet)
-	return ""
 }
 
 // resolveAccount turns a --account/--account-id pair into an account sqid.
@@ -922,4 +896,75 @@ func resolveAccount(regPath, want, wantID string) string {
 		log.Fatal(err)
 	}
 	return sqid
+}
+
+// copyMigrationPlan copies the plan's objects to the destination. A config
+// bundle is written from snap, the bytes refuseSealedSecrets' preflight
+// validated, and never read from the source again (snapshotConfig); every
+// other object is read as it is copied. kept lists the legacy-source
+// pointers it deliberately did not take.
+func copyMigrationPlan(ctx context.Context, store release.Store, plan []copyOp, snap configSnapshot, srcAcct string, rebind func(string, []byte) []byte) (kept []string, err error) {
+	for _, c := range plan {
+		body, err := snap.source(ctx, store, c.from)
+		if err != nil {
+			return kept, err
+		}
+		if c.pointer {
+			body = rebind(c.to, body)
+		}
+		// Channel pointers CONVERGE; everything else is immutable and is
+		// claimed create-only. The split matters: a release manifest or
+		// artifact at an existing path must never change meaning, so
+		// different bytes there is a hard refusal. A channel pointer is the
+		// one mutable object in the bucket — it moves on every promote — so a
+		// destination pointer that disagrees is this migration's own
+		// leftover, and the verb's whole job is to make the destination serve
+		// what the source serves. Refusing there would strand the operator:
+		// the pointer exists, so a re-run would hit exactly this branch
+		// again, with no way forward that did not involve hand-deleting
+		// objects mid-migration.
+		if c.pointer {
+			// EXCEPT when the source is the legacy key space. There, the
+			// converge rationale inverts: an ordinary migration's destination
+			// pointer can only be this migration's own leftover, but a
+			// QUALIFIED pointer that already exists alongside legacy keys is
+			// live state — promotes have been landing on it — and the legacy
+			// copy is the stale one. Converging would move production
+			// BACKWARDS, which is precisely what happened to the console on
+			// 2026-08-03 (qualified canary/console at 3c7c7bc overwritten by a
+			// day-old legacy 771c2f0; caught by the next adopt pass's
+			// "updated" line reading like a rollback). Keep the qualified
+			// pointer, say so, and count it — the operator is told the legacy
+			// pointer was NOT taken rather than left to find out from adopt.
+			if srcAcct == release.LegacySource {
+				if cur, _, err := store.Get(ctx, c.to); err == nil && string(cur) != string(body) {
+					fmt.Printf("%s %s — a qualified pointer already exists and differs from the legacy\n"+
+						"copy; the qualified one is live state and wins. The legacy pointer was not taken.\n",
+						colorFor(os.Stdout).warn("KEPT"), c.to)
+					kept = append(kept, c.to)
+					continue
+				}
+			}
+			switch changed, err := putOverwrite(ctx, store, c.to, body); {
+			case err != nil:
+				return kept, fmt.Errorf("accounts migrate: write %s: %v", c.to, err)
+			case changed:
+				fmt.Printf("%s %s -> %s (the destination pointer disagreed)\n",
+					colorFor(os.Stdout).ok("converged"), c.from, c.to)
+			default:
+				mutedf(os.Stdout, "already copied %s -> %s\n", c.from, c.to)
+			}
+			continue
+		}
+		copied, err := copyMigrationRecord(ctx, store, c.to, body)
+		if err != nil {
+			return kept, err
+		}
+		if !copied {
+			mutedf(os.Stdout, "already copied %s -> %s\n", c.from, c.to)
+			continue
+		}
+		fmt.Printf("%s %s -> %s\n", colorFor(os.Stdout).ok("copied"), c.from, c.to)
+	}
+	return kept, nil
 }

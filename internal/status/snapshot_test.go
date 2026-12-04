@@ -381,7 +381,7 @@ func TestCollectBoxCarriesAliasesRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(out), `"metrics":{"aliases_read":true}`) {
+	if !strings.Contains(string(out), `"metrics":{"route_channels_reported":true,"aliases_read":true}`) {
 		t.Fatalf("json lacks the aliases_read-only metrics block: %s", out)
 	}
 	off := CollectBox(nil, Probes{Release: "v1"}, at)

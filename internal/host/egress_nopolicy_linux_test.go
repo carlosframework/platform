@@ -68,6 +68,8 @@ func noPolicyProbes() status.Probes {
 
 // mainNoPolicySnapshot is status/boxes/quiet-harbour.json as main's
 // WriteBox wrote it for noPolicyBoxRows with noPolicyProbes.
+// Since #1634 every box report also names its routes' account, app and
+// channel (route_channels), whatever its egress policy.
 const mainNoPolicySnapshot = `{
   "generated_at": "2026-10-25T09:00:00Z",
   "label": "quiet-harbour",
@@ -90,6 +92,29 @@ const mainNoPolicySnapshot = `{
   "expired_canaries": null,
   "metrics": {
     "update_settings": 1,
+    "route_channels": [
+      {
+        "account": "abc",
+        "app": "console",
+        "channel": "stable"
+      },
+      {
+        "account": "abc",
+        "app": "files",
+        "channel": "stable"
+      },
+      {
+        "account": "abc",
+        "app": "shop",
+        "channel": "stable"
+      },
+      {
+        "account": "zzz",
+        "app": "blog",
+        "channel": "stable"
+      }
+    ],
+    "route_channels_reported": true,
     "config_guard": "guarded"
   }
 }`

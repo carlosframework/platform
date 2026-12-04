@@ -550,6 +550,10 @@ func TestStaleRouteNeverPlacesHAApp(t *testing.T) {
 	if code, res := w.enable(t, "legacy", `{}`); code != http.StatusOK {
 		t.Fatalf("legacy enable = %d %v", code, res)
 	}
+	// The legacy control creates land on fleet pi, out of the leftover
+	// rail's sight: the shared data-transfer rule (H3-M6) admits them only
+	// under an active history that examined pi.
+	forceHostsState(t, w.srv, provision.HostsState{Mode: provision.HostsModeActive, Examined: []string{"region:us", "fleet:pi"}})
 	create := func(app string) *provision.Record {
 		t.Helper()
 		host := haEnableHost(app)

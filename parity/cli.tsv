@@ -25,6 +25,7 @@ analytics	customer	-	-	-	-	-
 apps build-probe	customer	-	-	-	-	-
 apps create	customer	-	-	-	-	-
 apps delete	customer	-	-	-	-	-
+apps interactive	customer	-	-	-	-	-
 apps keep	customer	-	-	-	-	-
 apps list	customer	-	-	-	-	-
 apps place	customer	-	-	-	-	-
@@ -47,6 +48,7 @@ billing problems	operator	-	-	-	-	-
 bootstrap	box-local	-	-	-	-	-
 canary deploy	customer	-	-	-	-	-
 canary ls	customer	-	-	-	-	-
+canary retire	customer	-	-	-	-	-
 canary rm	customer	-	-	-	-	-
 channels	customer	-	-	-	-	-
 channels digests	operator	-	-	-	-	-
@@ -84,6 +86,8 @@ domains verify	customer	-	-	-	-	-
 economics backhaul	operator	-	-	-	-	-
 economics bill	operator	-	-	-	-	-
 edge	box-local	-	-	-	-	-
+email addresses add	customer	-	-	-	-	-
+email addresses rm	customer	-	-	-	-	-
 email credentials create	customer	-	-	-	-	-
 email credentials list	customer	-	-	-	-	-
 email credentials revoke	customer	-	-	-	-	-
@@ -92,7 +96,12 @@ email domains rm	customer	-	-	-	-	-
 email enable	customer	-	-	-	-	-
 email events	customer	-	-	-	-	-
 email events push	customer	-	-	-	-	-
+email instance create	customer	-	-	-	-	-
+email instance rm	customer	-	-	-	-	-
+email instance status	customer	-	-	-	-	-
 email pause	operator	-	-	-	-	-
+email per-instance off	customer	-	-	-	-	-
+email per-instance on	customer	-	-	-	-	-
 email resume	operator	-	-	-	-	-
 email rotate	customer	-	-	-	-	-
 email status	customer	-	-	-	-	-
@@ -247,6 +256,7 @@ services create	customer	-	-	-	-	-
 services ls	customer	-	-	-	-	-
 services revoke	customer	-	-	-	-	-
 services rotate	customer	-	-	-	-	-
+share	customer	-	-	-	-	-
 ship	customer	-	-	-	-	-
 sidecars create	customer	-	-	-	-	-
 sidecars enable	customer	-	-	-	-	-
@@ -291,6 +301,7 @@ system cancel-activation	operator	-	-	-	-	-
 system db-worker	box-local	-	-	-	-	-
 system demos reports	operator	-	-	-	-	-
 system demos reports resolve	operator	-	-	-	-	-
+system demos sandbox-intent	operator	-	-	-	-	-
 system demos serving	operator	-	-	-	-	-
 system demos status	operator	-	-	-	-	-
 system demos takedown	operator	-	-	-	-	-
@@ -348,9 +359,11 @@ system release	operator	-	-	-	-	-
 system rollback	operator	-	-	-	-	-
 system runsc-ensure	box-local	-	-	-	-	-
 system seeds-floor publish	operator	-	-	-	-	-
+system shares stop	operator	-	-	-	-	-
 system status	operator	-	-	-	-	-
 system update	operator	-	-	-	-	-
 update	customer	-	-	-	-	-
+usage	customer	-	-	-	-	-
 version	customer	-	-	-	-	-
 version target	customer	-	-	-	-	-
 vet	customer	-	-	-	-	-

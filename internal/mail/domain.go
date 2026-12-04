@@ -67,6 +67,13 @@ type DomainRecord struct {
 	Apps      []string                `json:"apps"`
 	Regions   map[string]*RegionState `json:"regions"`
 	CreatedAt time.Time               `json:"created_at"`
+	// AddressApp pins the domain to the one app whose instance senders hold
+	// address grants on it (instance senders decision 6). Set by CAS on this
+	// record before an address is reserved, and read by EnsureDomain in the
+	// same CAS'd read-modify-write that adds an app, so a domain can never
+	// become shared under address grants, gate or no gate. Sticky: it clears
+	// only with the record. Additive.
+	AddressApp string `json:"address_app,omitempty"`
 }
 
 func DomainsPrefix(acct string) string { return "accounts/" + acct + "/email/domains/" }

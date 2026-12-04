@@ -1166,10 +1166,12 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 			// to propose — one person's presence IS the whole gate — so this
 			// door refuses and names the one that can ask for it. (An
 			// approvals rule above subsumes this: every confirmation counted
-			// toward a quorum is passkey-backed by construction.)
+			// toward a quorum is passkey-backed by construction.) The link
+			// is the Releases tab's card for this version and channel, the
+			// page that can finish it (promotelink.go).
 			writeJSON(w, http.StatusForbidden, map[string]string{
 				"error":       channel + " needs a passkey — finish in the console",
-				"console_url": s.appConsoleURL(acct, app),
+				"console_url": s.promoteConsoleURL(acct, app, version, channel),
 			})
 			return
 		}
@@ -1195,7 +1197,7 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 	signer := release.RootSigner(s.cfg.Key)
 	var authorize func(*release.Pipeline) error
 	if p.Kind == PrincipalService && p.Role == svcrole.Deploy {
-		sg, serr := s.deploySigner(p)
+		sg, serr := s.deploySigner(p, acct.Sqid)
 		if serr != nil {
 			log.Printf("console: deploy signer for %s/%s: %v", acct.Sqid, app, serr)
 			jsonError(w, http.StatusServiceUnavailable, "could not prepare a signing key for this deploy credential. Nothing was promoted.")
@@ -1480,7 +1482,7 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 	signer := release.RootSigner(s.cfg.Key)
 	var authorize func(*release.Pipeline) error
 	if p.Kind == PrincipalService && p.Role == svcrole.Deploy {
-		sg, serr := s.deploySigner(p)
+		sg, serr := s.deploySigner(p, acct.Sqid)
 		if serr != nil {
 			log.Printf("console: deploy signer for %s/%s: %v", acct.Sqid, app, serr)
 			jsonError(w, http.StatusServiceUnavailable, "could not prepare a signing key for this deploy credential. Nothing was rolled back.")

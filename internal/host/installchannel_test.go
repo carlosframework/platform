@@ -583,3 +583,49 @@ func TestGroupInstallFloorObservation(t *testing.T) {
 		}
 	}
 }
+
+// install-channel holds the channel to the box's replay floor (hunt H6-M11,
+// floor.json and seen.json) as an update does: a box that has
+// already followed a later promote, with no applied.json (an update cut off
+// before it, or a forged no-op that was deferred), is not installed from a
+// saved older pointer a bucket writer put back at the channel key. Nothing
+// is fetched and both slots stay empty. The pointer the box followed still
+// installs.
+func TestInstallChannelRefusesAPointerOlderThanTheBoxFollowed(t *testing.T) {
+	f := newChannelFixture(t, "v1.2.0")
+	ctx := context.Background()
+	key := release.SystemPointerKey("router", "stable")
+	saved, _, err := f.store.Get(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.publish(t, "v1.5.0", []byte("#!/bin/sh\necho carlos v1.5.0\n"))
+	followed, err := f.a.verifyPointer(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	floor, _ := readSystemFloor(f.a.optDir)
+	if err := systemFloorAdvance(f.a.optDir, floor, "stable", followed); err != nil {
+		t.Fatal(err)
+	}
+	head, etag, err := f.store.Get(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if etag, err = f.store.Put(ctx, key, saved, etag); err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.in.run(ctx)
+	if err == nil || !strings.Contains(err.Error(), "replay") {
+		t.Fatalf("a replayed older pointer: %v, want a replay refusal", err)
+	}
+	if cur, prev := f.slots(t); cur != nil || prev != nil || f.fetches != 0 {
+		t.Fatalf("a replayed pointer was installed: %q %q after %d fetches", cur, prev, f.fetches)
+	}
+	if _, err := f.store.Put(ctx, key, head, etag); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.in.run(ctx); err != nil || got.Version != "v1.5.0" {
+		t.Fatalf("the pointer the box followed: %+v %v", got, err)
+	}
+}

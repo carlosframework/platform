@@ -533,12 +533,13 @@ type linkWalkWorld struct {
 func linkWalkWorlds() []linkWalkWorld {
 	return []linkWalkWorld{
 		{
-			// gateDemo, gateNoHostClaim, gateMoves.
+			// gateDemo, gateNoHostClaim, gateMoves, gateInstanceUsage.
 			name: "demo-moves",
 			cfg: func(t *testing.T) Config {
 				c := demoTestDeploymentConfig(t)
 				c.Keymail = "https://keymail.example"
 				c.MovesEnabled = true
+				c.InstanceUsage = true
 				return c
 			},
 			open: func(t *testing.T) *Store { st, _ := demoTestStore(t); return st },

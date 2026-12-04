@@ -9,7 +9,7 @@ variable "data_bucket_name" {
 }
 
 variable "operator_role_arns" {
-  description = "IAM role ARNs of human operators. Only these may write a box bind (control/boxes/*.bind.json). Empty means nobody can: the safe default until operators are named."
+  description = "IAM role ARNs of human operators. Only these may write a box bind (control/boxes/*.bind.json) or the moves floor and its authorization (control/moves-protocol.json, control/moves-protocol-auth.json), and they may write the seeds floor. Empty means nobody can: the safe default until operators are named."
   type        = list(string)
   default     = []
 }
@@ -25,6 +25,20 @@ variable "box_fence_writer_role_arns" {
       can(regex("^arn:[a-z0-9-]+:iam::[0-9]{12}:role/[^*?]+$", arn))
     ])
     error_message = "Fence writers must be exact IAM role ARNs without wildcards."
+  }
+}
+
+variable "seeds_floor_writer_role_arns" {
+  description = "Exact IAM role ARNs of the consoles that publish the seeds floor (control/seeds-protocol.json, `carlos system seeds-floor publish`). Operators may write it too. Empty with no operators named means nobody can, and the publish door fails."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition = alltrue([
+      for arn in var.seeds_floor_writer_role_arns :
+      can(regex("^arn:[a-z0-9-]+:iam::[0-9]{12}:role/[^*?]+$", arn))
+    ])
+    error_message = "Seeds floor writers must be exact IAM role ARNs without wildcards."
   }
 }
 

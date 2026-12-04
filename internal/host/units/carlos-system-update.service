@@ -7,7 +7,8 @@
 # from carlos.prev rather than from the candidate that did not work.
 #
 # The moves protocol floor (moves spec §11) narrows that choice: once a
-# floor is armed (/data/.moves/floor.min-release is there and not empty),
+# floor is armed (/data/.moves/floor.min-release is there and not empty,
+# or /data/.moves/floor.json is there at all),
 # carlos.prev runs only when its verdict file (/opt/carlos/carlos.prev.allowed,
 # written by root after comparing versions in Go) names that same floor,
 # byte for byte. A floor path that is a symlink or anything but a regular
@@ -23,10 +24,20 @@
 # before. The line carries no percent sign and no dollar sign, both of which
 # systemd expands before the shell sees them.
 #
+# /data is writable by anything that runs as the service account, a flat
+# tenant among them, so the files there cannot be the only word (hunt
+# H2-M1). Root keeps its own copy of the floor,
+# /opt/carlos/moves-floor.min-release, raised only by its own apply from
+# the published floor it reads itself, and never lowered. Once it is
+# there, carlos.prev runs only when the verdict names it too, whatever
+# /data says.
+#
 # The seeds floor (seeded-instances spec §3.3) adds the same test for its
 # own files: once /data/.moves/seeds-floor.min-release is there and not
-# empty, carlos.prev runs only when /opt/carlos/carlos.prev.seeds-allowed
-# names that same floor, byte for byte.
+# empty, or /data/.moves/seeds-floor.json is there at all, carlos.prev runs
+# only when /opt/carlos/carlos.prev.seeds-allowed names that same floor,
+# byte for byte; and once root's own copy /opt/carlos/seeds-floor.min-release
+# is there, only when the seeds verdict names it too.
 #
 # Deliberately no filesystem-sandboxing directive and no dedicated run
 # account: it must write /opt/carlos and /etc/systemd/system, which only
@@ -47,7 +58,7 @@ OnFailure=carlos-system-recover.service
 Type=oneshot
 TimeoutStartSec=20min
 EnvironmentFile=-/etc/carlos/host.env
-ExecStart=/bin/sh -c 'if [ -x /opt/carlos/system/guard/carlos ] && { [ -e /var/lib/carlos-claims/authority/exec/census.json ] || [ -L /var/lib/carlos-claims/authority/exec/census.json ] || [ -e /opt/carlos/system/guard/moves ] || [ -L /opt/carlos/system/guard/moves ]; }; then exec /opt/carlos/system/guard/carlos system guard-exec apply; fi; if [ -f /opt/carlos/system/router/journal.json ] && [ -x /opt/carlos/carlos.prev ] && [ ! -L /data/.moves/floor.min-release ] && { [ ! -e /data/.moves/floor.min-release ] || [ -f /data/.moves/floor.min-release ]; } && { ! [ -s /data/.moves/floor.min-release ] || /opt/carlos/carlos.prev system floor-allows-prev /data/.moves/floor.min-release /opt/carlos/carlos.prev.allowed; } && [ ! -L /data/.moves/seeds-floor.min-release ] && { [ ! -e /data/.moves/seeds-floor.min-release ] || [ -f /data/.moves/seeds-floor.min-release ]; } && { ! [ -s /data/.moves/seeds-floor.min-release ] || /opt/carlos/carlos.prev system floor-allows-prev /data/.moves/seeds-floor.min-release /opt/carlos/carlos.prev.seeds-allowed; }; then exec /opt/carlos/carlos.prev system apply; fi; exec /opt/carlos/carlos system apply'
+ExecStart=/bin/sh -c 'if [ -x /opt/carlos/system/guard/carlos ] && { [ -e /var/lib/carlos-claims/authority/exec/census.json ] || [ -L /var/lib/carlos-claims/authority/exec/census.json ] || [ -e /opt/carlos/system/guard/moves ] || [ -L /opt/carlos/system/guard/moves ]; }; then exec /opt/carlos/system/guard/carlos system guard-exec apply; fi; if [ -f /opt/carlos/system/router/journal.json ] && [ -x /opt/carlos/carlos.prev ] && [ ! -L /data/.moves/floor.min-release ] && { [ ! -e /data/.moves/floor.min-release ] || [ -f /data/.moves/floor.min-release ]; } && { { ! [ -s /data/.moves/floor.min-release ] && ! [ -e /data/.moves/floor.json ] && ! [ -L /data/.moves/floor.json ]; } || /opt/carlos/carlos.prev system floor-allows-prev /data/.moves/floor.min-release /opt/carlos/carlos.prev.allowed; } && { ! [ -e /opt/carlos/moves-floor.min-release ] || /opt/carlos/carlos.prev system floor-allows-prev /opt/carlos/moves-floor.min-release /opt/carlos/carlos.prev.allowed; } && [ ! -L /data/.moves/seeds-floor.min-release ] && { [ ! -e /data/.moves/seeds-floor.min-release ] || [ -f /data/.moves/seeds-floor.min-release ]; } && { { ! [ -s /data/.moves/seeds-floor.min-release ] && ! [ -e /data/.moves/seeds-floor.json ] && ! [ -L /data/.moves/seeds-floor.json ]; } || /opt/carlos/carlos.prev system floor-allows-prev /data/.moves/seeds-floor.min-release /opt/carlos/carlos.prev.seeds-allowed; } && { ! [ -e /opt/carlos/seeds-floor.min-release ] || /opt/carlos/carlos.prev system floor-allows-prev /opt/carlos/seeds-floor.min-release /opt/carlos/carlos.prev.seeds-allowed; }; then exec /opt/carlos/carlos.prev system apply; fi; exec /opt/carlos/carlos system apply'
 
 # --- hardening (the carlos-stage.service set) ---
 ProtectHome=yes

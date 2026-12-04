@@ -1,0 +1,36 @@
+{
+  "objects": {
+    "usage/instances/box-e2e/2027-01-31/bab/kass.json": {
+      "v": 1,
+      "box": "box-e2e",
+      "date": "2027-01-31",
+      "account": "bab",
+      "app": "kass",
+      "applied": {
+        "0001020304050607": "08090a0b0c0d0e0f"
+      },
+      "instances": {
+        "kass-1.bab.oncarlos.com": {
+          "requests": 2,
+          "bytes_out": 1300
+        }
+      }
+    },
+    "usage/instances/box-e2e/2027-02-01/bab/kass.json": {
+      "v": 1,
+      "box": "box-e2e",
+      "date": "2027-02-01",
+      "account": "bab",
+      "app": "kass",
+      "applied": {
+        "0001020304050607": "08090a0b0c0d0e0f"
+      },
+      "instances": {
+        "kass-1.bab.oncarlos.com": {
+          "requests": 1,
+          "bytes_out": 70
+        }
+      }
+    }
+  }
+}

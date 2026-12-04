@@ -301,6 +301,26 @@ func TestRevokedPlatformCredentialIsGoneFromManagement(t *testing.T) {
 	}
 }
 
+// TestPlatformCredentialShapeAdmitsOnlyPublishAndDeploy: the platform door
+// mints Publish or Deploy and nothing else, whatever the catalogue grows
+// to (AGENTS.md, "A credential never mints a credential"). Every role is
+// tried in every shape the two admitted roles take.
+func TestPlatformCredentialShapeAdmitsOnlyPublishAndDeploy(t *testing.T) {
+	for _, r := range svcrole.All() {
+		for _, shape := range []struct {
+			app   string
+			rungs []string
+		}{{"", nil}, {"site", []string{"edge"}}, {"site", nil}, {"", []string{"edge"}}} {
+			_, _, err := platformCredentialShape(r, shape.app, shape.rungs, 0)
+			admitted := (r == svcrole.Publish && shape.app == "" && shape.rungs == nil) ||
+				(r == svcrole.Deploy && shape.app != "" && shape.rungs != nil)
+			if (err == nil) != admitted {
+				t.Errorf("platformCredentialShape(%q, %q, %v) = %v, want admitted=%v", r, shape.app, shape.rungs, err, admitted)
+			}
+		}
+	}
+}
+
 func TestBrowserMintFormDoesNotOfferPlatform(t *testing.T) {
 	fx := newConsoleFixture(t)
 	acct := planAccount(t, fx, 501)

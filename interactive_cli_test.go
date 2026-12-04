@@ -776,8 +776,10 @@ func (c *ixConsole) run(t *testing.T, r *sessionRig, open interactive.Open) int 
 // TestSessionAgainstTheConsole: the CLI against the real session door.
 // Sessions off: the refusal before the upgrade, RFS-6-C27, exit 2. On, and
 // carlos console on a release with no console process: the door's End after
-// the upgrade, RFS-6-C33, exit 2. On, and a command: the session waits for a
-// box (RFS-6-C13) until Ctrl-C, which exits 130 with RFS-6-C23.
+// the upgrade, RFS-6-C33, exit 2. On, and a command: the session waits for
+// a passkey approval, its link and code printed, until Ctrl-C (exit 130);
+// with passkey approval off, it waits for a box (RFS-6-C13) until Ctrl-C,
+// which exits 130 with RFS-6-C23.
 func TestSessionAgainstTheConsole(t *testing.T) {
 	c := newIxConsole(t)
 
@@ -799,6 +801,33 @@ func TestSessionAgainstTheConsole(t *testing.T) {
 	want := fmt.Sprintf("%s runs a release that declares no console process. add a console entry to processes in the app's manifest, or name the command: carlos run -it --app %s --instance %s -- <command>\n", ixCLIHost, "shop", ixCLIHost)
 	if got := r.log.stderr(); got != want {
 		t.Fatalf("console: stderr %q, want RFS-6-C33", got)
+	}
+
+	// Gated, the default (passkey gate spec §6.1): the console asks for an
+	// approval, and the CLI prints its link and code; Ctrl-C cancels.
+	r = newRig(t)
+	var once sync.Once
+	r.c.errw = io.MultiWriter(stderrLog{r.log}, writerFunc(func(p []byte) {
+		if strings.Contains(string(p), "/sessions/approve?code=") {
+			once.Do(func() { r.sig <- os.Interrupt })
+		}
+	}))
+	if code := c.run(t, r, argvOpen("sh")); code != 130 {
+		t.Fatalf("gated: code %d; stderr %q", code, r.log.stderr())
+	}
+	prompt := strings.SplitN(r.log.stderr(), "\n", 2)[0]
+	if want := strings.SplitN(fmt.Sprintf(sessionApprovalMsg, ixCLIHost, "", ""), "\n", 2)[0]; prompt != want ||
+		!strings.Contains(r.log.stderr(), "\nopen "+c.url+"/sessions/approve?code=") ||
+		!strings.HasSuffix(r.log.stderr(), fmt.Sprintf(sessionCancelledMsg, ixCLIHost)+"\n") {
+		t.Fatalf("gated: stderr %q", r.log.stderr())
+	}
+	// An owner's approved opt-out: the session goes straight to its box.
+	life, _, err := c.cst.AppLifetime(context.Background(), 7, "shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.cst.PutInteractivePolicy(context.Background(), life, console.InteractivePolicy{PasskeyOff: true}, "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
 	}
 
 	r = newRig(t)
@@ -957,5 +986,126 @@ func TestHelpListsConsole(t *testing.T) {
 		"  console         open the console process your app's manifest declares, on one instance, in a terminal session\n"
 	if !strings.Contains(b.String(), want) {
 		t.Fatalf("carlos help lacks the console line after run:\n%s", b.String())
+	}
+}
+
+// ---- the interactive passkey gate (spec 2026-12-03 §7.1, §7.6) -----------
+
+// TestSessionOpenSendsApprove: every Open this CLI sends says it can show
+// the approval prompt, carlos console's too.
+func TestSessionOpenSendsApprove(t *testing.T) {
+	for _, open := range []interactive.Open{argvOpen("sh"), consoleOpen()} {
+		r := newRig(t)
+		opened := make(chan interactive.Open, 1)
+		door := newFakeDoor(t, func(t *testing.T, ws *websocket.Conn, o interactive.Open) {
+			opened <- o
+			sendEnd(ws, interactive.End{Reason: interactive.EndExited})
+		})
+		if code := r.run(door.doorURL(), door.url, open); code != 0 {
+			t.Fatalf("code %d", code)
+		}
+		if o := <-opened; o.Approve != 1 {
+			t.Fatalf("Open = %+v, want Approve 1", o)
+		}
+	}
+}
+
+// approvalStatus is a Status frame of the passkey gate.
+func approvalStatus(ws *websocket.Conn, state string) error {
+	return interactive.SendJSON(ws, interactive.KindStatus, interactive.Status{State: state,
+		URL: "https://console.example/sessions/approve?code=WXYZ-2345", Code: "WXYZ-2345", Expires: time.Now().Add(10 * time.Minute)})
+}
+
+// TestSessionPrintsApprovalPrompt: Status approval prints the prompt with
+// the link and the code; the keepalives go on while it waits; then the
+// session runs as before.
+func TestSessionPrintsApprovalPrompt(t *testing.T) {
+	r := newRig(t)
+	r.c.alive = 10 * time.Millisecond
+	door := newFakeDoor(t, func(t *testing.T, ws *websocket.Conn, o interactive.Open) {
+		if err := approvalStatus(ws, interactive.StateApproval); err != nil {
+			t.Errorf("status: %v", err)
+			return
+		}
+		for i := 0; i < 2; i++ {
+			if kind, _, err := interactive.Receive(ws); err != nil || kind != interactive.KindAlive {
+				t.Errorf("while waiting for approval: frame %q, %v; want keepalives", kind, err)
+				return
+			}
+		}
+		started(t, ws)
+		sendEnd(ws, interactive.End{Reason: interactive.EndExited})
+	})
+	if code := r.run(door.doorURL(), door.url, argvOpen("sh")); code != 0 {
+		t.Fatalf("code %d; stderr %q", code, r.log.stderr())
+	}
+	want := fmt.Sprintf(sessionApprovalMsg, ixCLIHost, "https://console.example/sessions/approve?code=WXYZ-2345", "WXYZ-2345") + "\n" +
+		fmt.Sprintf(sessionWaitingMsg, ixCLIHost) + "\n"
+	if got := r.log.stderr(); !strings.HasPrefix(got, want) {
+		t.Fatalf("stderr %q, want it to start %q", got, want)
+	}
+}
+
+// TestSessionApprovalDocsSample: docs/site/cli.md's sample of the approval
+// prompt is the prompt this CLI prints, byte for byte.
+func TestSessionApprovalDocsSample(t *testing.T) {
+	cli, err := os.ReadFile("docs/site/cli.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "```text\n" + fmt.Sprintf(sessionApprovalMsg, "shop.example.com", "https://console.example.com/sessions/approve?code=WXYZ-2345", "WXYZ-2345") + "\n```\n"
+	if !strings.Contains(string(cli), want) {
+		t.Fatalf("docs/site/cli.md has no sample reading\n%s", want)
+	}
+}
+
+// TestSessionOwnerApprovalLine: Status owner-approval prints the line with
+// the link to send another owner; Ctrl-C while it waits cancels, 130.
+func TestSessionOwnerApprovalLine(t *testing.T) {
+	r := newRig(t)
+	var once sync.Once
+	r.c.errw = io.MultiWriter(stderrLog{r.log}, writerFunc(func(p []byte) {
+		if strings.Contains(string(p), "another owner") {
+			once.Do(func() { r.sig <- os.Interrupt })
+		}
+	}))
+	door := newFakeDoor(t, func(t *testing.T, ws *websocket.Conn, o interactive.Open) {
+		approvalStatus(ws, interactive.StateApproval)
+		approvalStatus(ws, interactive.StateOwnerApproval)
+		nextFrame(ws)
+	})
+	if code := r.run(door.doorURL(), door.url, argvOpen("sh")); code != 130 {
+		t.Fatalf("code %d; stderr %q", code, r.log.stderr())
+	}
+	want := fmt.Sprintf(sessionApprovalMsg, ixCLIHost, "https://console.example/sessions/approve?code=WXYZ-2345", "WXYZ-2345") + "\n" +
+		fmt.Sprintf(sessionOwnerApprovalMsg, ixCLIHost, "https://console.example/sessions/approve?code=WXYZ-2345", "WXYZ-2345") + "\n" +
+		fmt.Sprintf(sessionCancelledMsg, ixCLIHost) + "\n"
+	if got := r.log.stderr(); got != want {
+		t.Fatalf("stderr %q\nwant   %q", got, want)
+	}
+}
+
+// TestSessionLimitSentenceUsesDetail: an app's own limit ends with its
+// words in Detail (§7.6); with none, the 6 hour sentence as before. The
+// passkey gate's refusals print their Detail and exit 2.
+func TestSessionLimitSentenceUsesDetail(t *testing.T) {
+	for _, tc := range []struct {
+		e    interactive.End
+		code int
+		line string
+	}{
+		{interactive.End{Reason: interactive.EndLimit, Detail: "shop's 30-minute session limit"}, 124, fmt.Sprintf(sessionAppLimitMsg, ixCLIHost, "shop's 30-minute session limit")},
+		{interactive.End{Reason: interactive.EndLimit}, 124, fmt.Sprintf(sessionLimitMsg, ixCLIHost)},
+	} {
+		if code, line := sessionExit(ixCLIHost, "shop", tc.e); code != tc.code || line != tc.line {
+			t.Errorf("sessionExit(%+v) = %d, %q; want %d, %q", tc.e, code, line, tc.code, tc.line)
+		}
+	}
+	for _, refused := range []string{interactive.RefusedApprovalNeeded, interactive.RefusedApprovalDenied, interactive.RefusedApprovalExpired,
+		interactive.RefusedApprovalUnavailable, interactive.RefusedApprovalLimit, interactive.RefusedApprovalRevoked} {
+		e := interactive.End{Reason: interactive.EndRefused, Refused: refused, Detail: "the console's sentence for " + refused}
+		if code, line := sessionExit(ixCLIHost, "shop", e); code != 2 || line != e.Detail {
+			t.Errorf("%s: %d, %q; want 2 and the Detail", refused, code, line)
+		}
 	}
 }

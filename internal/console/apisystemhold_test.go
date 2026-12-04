@@ -20,8 +20,16 @@ import (
 
 // updateHoldFleet seeds fleet "pi" with boxes on stable: live a and b (running
 // rel), dark (silent for 20 minutes), canary-box (on canary), and a
-// platform box plat running v0.43.11, below the holds floor.
+// platform box plat running v0.43.11, below the holds floor. A hold edit
+// on stable is then refused without the override, since plat is also below
+// release.SystemMovedAtFloor; updateHoldFleetWithPlat seeds plat elsewhere.
 func updateHoldFleet(t *testing.T, fx *consoleFixture, rel string) {
+	t.Helper()
+	updateHoldFleetWithPlat(t, fx, rel, "v0.43.11")
+}
+
+// updateHoldFleetWithPlat is updateHoldFleet with plat running platRel.
+func updateHoldFleetWithPlat(t *testing.T, fx *consoleFixture, rel, platRel string) {
 	t.Helper()
 	reg := openTestReg(t, fx)
 	t.Cleanup(func() { reg.Close() })
@@ -43,7 +51,7 @@ func updateHoldFleet(t *testing.T, fx *consoleFixture, rel string) {
 			t.Fatal(err)
 		}
 	}
-	seedBox(t, fx, "plat", "linux-arm64", "stable", "v0.43.11")
+	seedBox(t, fx, "plat", "linux-arm64", "stable", platRel)
 }
 
 func holdTestRelease(v string) release.SystemRelease {
@@ -51,12 +59,12 @@ func holdTestRelease(v string) release.SystemRelease {
 }
 
 // TestSystemHoldDoorWritesHoldsAndRefusesBadBoxes: a hold records who set
-// it and when, ends after --for, and leaves PromotedAt alone; an unknown,
+// it and when, ends after --for, and keeps the promote (Moved); an unknown,
 // silent or other-channel box and a --for over the cap are refused.
 func TestSystemHoldDoorWritesHoldsAndRefusesBadBoxes(t *testing.T) {
 	fx := newConsoleFixture(t)
 	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-hold")
-	updateHoldFleet(t, fx, release.SystemHoldsFloor)
+	updateHoldFleet(t, fx, release.SystemMovedAtFloor)
 	ctx := context.Background()
 	promoted, err := release.PromoteSystem(ctx, fx.rel, release.RootSigner(fx.priv), "router", "stable", holdTestRelease("v0.44.0"), release.SystemPromoteOptions{})
 	if err != nil {
@@ -64,7 +72,9 @@ func TestSystemHoldDoorWritesHoldsAndRefusesBadBoxes(t *testing.T) {
 	}
 	serial, _, _ := release.ReadSerial(ctx, fx.rel)
 	before := time.Now().UTC().Truncate(time.Second)
-	st, out := postJSON(t, fx.ts.URL+"/api/cli/system/hold", map[string]any{"channel": "stable", "boxes": []string{"pi/a", "plat"}, "for": "3h", "reason": "roll one at a time"}, owner)
+	// plat is below the moved_at floor too, so this hold needs the override
+	// (TestHoldEditsWaitForEveryReaderAtTheMovedAtFloor covers the refusal).
+	st, out := postJSON(t, fx.ts.URL+"/api/cli/system/hold", map[string]any{"channel": "stable", "boxes": []string{"pi/a", "plat"}, "for": "3h", "reason": "roll one at a time", "allow_below_hold_edit_floor": true}, owner)
 	if st != http.StatusOK {
 		t.Fatalf("hold = %d %v", st, out)
 	}
@@ -72,8 +82,9 @@ func TestSystemHoldDoorWritesHoldsAndRefusesBadBoxes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !p.PromotedAt.Equal(promoted.PromotedAt) {
-		t.Fatalf("PromotedAt moved %v -> %v: a hold is not a promote", promoted.PromotedAt, p.PromotedAt)
+	// A new head, strictly after the promote, that still carries it.
+	if !p.Moved().Equal(promoted.PromotedAt) || !p.PromotedAt.After(promoted.PromotedAt) {
+		t.Fatalf("promote %v -> moved %v, written %v: a hold is a later head of the same promote", promoted.PromotedAt, p.Moved(), p.PromotedAt)
 	}
 	h, ok := p.HoldFor("pi", "a")
 	if !ok || h.SetBy != "paul@keymail.dev" || h.SetAt.Before(before) || h.Until.Sub(h.SetAt) != 3*time.Hour || h.Reason != "roll one at a time" {
@@ -130,26 +141,32 @@ func TestSystemHoldDoorWritesHoldsAndRefusesBadBoxes(t *testing.T) {
 	}
 
 	// Release lets one box go, and only once.
-	if st, out := postJSON(t, fx.ts.URL+"/api/cli/system/hold/release", map[string]any{"channel": "stable", "box": "pi/a"}, owner); st != http.StatusOK {
+	if st, out := postJSON(t, fx.ts.URL+"/api/cli/system/hold/release", map[string]any{"channel": "stable", "box": "pi/a", "allow_below_hold_edit_floor": true}, owner); st != http.StatusOK {
 		t.Fatalf("release = %d %v", st, out)
 	}
-	if st, out := postJSON(t, fx.ts.URL+"/api/cli/system/hold/release", map[string]any{"channel": "stable", "box": "pi/a"}, owner); st != http.StatusNotFound {
+	if st, out := postJSON(t, fx.ts.URL+"/api/cli/system/hold/release", map[string]any{"channel": "stable", "box": "pi/a", "allow_below_hold_edit_floor": true}, owner); st != http.StatusNotFound {
 		t.Fatalf("second release = %d %v, want 404", st, out)
 	}
 	p3, _, _ := release.GetSystemPointer(ctx, fx.rel, fx.pub, "router", "stable")
-	if _, ok := p3.HoldFor("pi", "a"); ok || len(p3.Holds) != 1 || !p3.PromotedAt.Equal(promoted.PromotedAt) {
-		t.Fatalf("after release: holds %+v promoted %v", p3.Holds, p3.PromotedAt)
+	if _, ok := p3.HoldFor("pi", "a"); ok || len(p3.Holds) != 1 || !p3.Moved().Equal(promoted.PromotedAt) {
+		t.Fatalf("after release: holds %+v moved %v", p3.Holds, p3.Moved())
 	}
 }
 
 // TestSystemUpdateWritesItsHoldsWithThePromote: `update --hold` signs the
 // holds into the promote's own pointer write, and refuses a bad box before
 // any job starts.
+//
+// The feed names the release the fleet's boxes run (SystemMovedAtFloor,
+// past the holds floor): the fleet's boxes report no layout and dark is
+// stale, so a feed tag from before the instance layout is refused as the
+// resolved latest (hunt H6-M3) before any hold is judged, and one below the
+// boxes' release is refused as a step back (hunt H3-M9).
 func TestSystemUpdateWritesItsHoldsWithThePromote(t *testing.T) {
 	fx := newConsoleFixture(t)
-	systemFeed(t, fx, map[string][]byte{"carlos-linux-arm64": []byte("ELF arm64")})
+	systemFeedTag(t, fx, release.SystemMovedAtFloor, map[string][]byte{"carlos-linux-arm64": []byte("ELF arm64")})
 	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-update-hold")
-	updateHoldFleet(t, fx, release.SystemHoldsFloor)
+	updateHoldFleet(t, fx, release.SystemMovedAtFloor)
 	if st, out := postJSON(t, fx.ts.URL+"/api/cli/system/update", map[string]any{"channel": "stable", "holds": []string{"pi/dark"}}, owner); st != http.StatusConflict {
 		t.Fatalf("update holding a dead box = %d %v, want 409 before any job", st, out)
 	}
@@ -167,8 +184,8 @@ func TestSystemUpdateWritesItsHoldsWithThePromote(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Current.Version != "v0.18.0" || len(p.Holds) != 2 {
-		t.Fatalf("pointer %s holds %+v, want v0.18.0 with pi/a and pi/b held", p.Current.Version, p.Holds)
+	if p.Current.Version != release.SystemMovedAtFloor || len(p.Holds) != 2 {
+		t.Fatalf("pointer %s holds %+v, want %s with pi/a and pi/b held", p.Current.Version, p.Holds, release.SystemMovedAtFloor)
 	}
 	if h, _ := p.HoldFor("pi", "b"); h.Until.Sub(h.SetAt) != 90*time.Minute || h.SetBy != "paul@keymail.dev" {
 		t.Fatalf("pi/b hold = %+v", h)
@@ -222,11 +239,11 @@ func (s *holdCASStore) Put(ctx context.Context, key string, body []byte, ifMatch
 func TestSystemHoldDoorAnswerNamesEachBoxAndItsHonour(t *testing.T) {
 	fx := newConsoleFixture(t)
 	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-hold-answer")
-	updateHoldFleet(t, fx, release.SystemHoldsFloor)
+	updateHoldFleet(t, fx, release.SystemMovedAtFloor)
 	if _, err := release.PromoteSystem(context.Background(), fx.rel, release.RootSigner(fx.priv), "router", "stable", holdTestRelease("v0.44.0"), release.SystemPromoteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	st, body := postRaw(t, fx.ts.URL+"/api/cli/system/hold", map[string]any{"channel": "stable", "boxes": []string{"pi/a", "plat"}}, owner)
+	st, body := postRaw(t, fx.ts.URL+"/api/cli/system/hold", map[string]any{"channel": "stable", "boxes": []string{"pi/a", "plat"}, "allow_below_hold_edit_floor": true}, owner)
 	if st != http.StatusOK {
 		t.Fatalf("hold = %d %s", st, body)
 	}
@@ -240,7 +257,7 @@ func TestSystemHoldDoorAnswerNamesEachBoxAndItsHonour(t *testing.T) {
 	for _, h := range out.Holds {
 		got[h.Box] = h
 	}
-	if a, ok := got["pi/a"]; !ok || !a.Honoured || a.Release != release.SystemHoldsFloor || a.Until.IsZero() {
+	if a, ok := got["pi/a"]; !ok || !a.Honoured || a.Release != release.SystemMovedAtFloor || a.Until.IsZero() {
 		t.Fatalf("pi/a = %+v (body %s)", a, body)
 	}
 	if p, ok := got["plat"]; !ok || p.Honoured || p.Release != "v0.43.11" {
@@ -257,7 +274,7 @@ func TestSystemHoldsAreRefusedWithReservations(t *testing.T) {
 			fx := newConsoleFixture(t)
 			systemFeed(t, fx, map[string][]byte{"carlos-linux-arm64": []byte("ELF arm64")})
 			owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-hold-floor")
-			updateHoldFleet(t, fx, release.SystemHoldsFloor)
+			updateHoldFleet(t, fx, release.SystemMovedAtFloor)
 			if _, err := release.PromoteSystem(context.Background(), fx.rel, release.RootSigner(fx.priv), "router", "stable", holdTestRelease("v0.44.0"), release.SystemPromoteOptions{}); err != nil {
 				t.Fatal(err)
 			}
@@ -289,7 +306,7 @@ func TestSystemHoldsAreRefusedWithReservations(t *testing.T) {
 func TestSystemHoldWriteRetriesACASAndRefusesABusyChannel(t *testing.T) {
 	fx := newConsoleFixture(t)
 	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-hold-cas")
-	updateHoldFleet(t, fx, release.SystemHoldsFloor)
+	updateHoldFleetWithPlat(t, fx, release.SystemMovedAtFloor, release.SystemMovedAtFloor)
 	if _, err := release.PromoteSystem(context.Background(), fx.rel, release.RootSigner(fx.priv), "router", "stable", holdTestRelease("v0.44.0"), release.SystemPromoteOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -326,7 +343,7 @@ func TestSystemHoldWriteRetriesACASAndRefusesABusyChannel(t *testing.T) {
 func TestSystemHoldDoorRefusesThe257thHold(t *testing.T) {
 	fx := newConsoleFixture(t)
 	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-hold-full")
-	updateHoldFleet(t, fx, release.SystemHoldsFloor)
+	updateHoldFleetWithPlat(t, fx, release.SystemMovedAtFloor, release.SystemMovedAtFloor)
 	ctx := context.Background()
 	sg := release.RootSigner(fx.priv)
 	if _, err := release.PromoteSystem(ctx, fx.rel, sg, "router", "stable", holdTestRelease("v0.44.0"), release.SystemPromoteOptions{}); err != nil {
@@ -369,7 +386,7 @@ func (s *rosterOnPutStore) Put(ctx context.Context, key string, body []byte, ifM
 func TestSystemHoldRacingReservationsIsTakenBack(t *testing.T) {
 	fx := newConsoleFixture(t)
 	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-hold-race")
-	updateHoldFleet(t, fx, release.SystemHoldsFloor)
+	updateHoldFleetWithPlat(t, fx, release.SystemMovedAtFloor, release.SystemMovedAtFloor)
 	if _, err := release.PromoteSystem(context.Background(), fx.rel, release.RootSigner(fx.priv), "router", "stable", holdTestRelease("v0.44.0"), release.SystemPromoteOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -424,9 +441,12 @@ func TestHoldWriteKeepsEveryHoldWhenTheCheckAfterCannotBeMade(t *testing.T) {
 	for _, door := range []string{"hold", "update"} {
 		t.Run(door, func(t *testing.T) {
 			fx := newConsoleFixture(t)
-			systemFeed(t, fx, map[string][]byte{"carlos-linux-arm64": []byte("ELF arm64")})
+			// The release the boxes run, not below the v0.44.0 the channel
+			// serves nor the boxes' v0.44.1: a resolved latest below either
+			// is refused (hunts H6-M3, H3-M9).
+			systemFeedTag(t, fx, release.SystemMovedAtFloor, map[string][]byte{"carlos-linux-arm64": []byte("ELF arm64")})
 			owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-hold-keep-"+door)
-			updateHoldFleet(t, fx, release.SystemHoldsFloor)
+			updateHoldFleetWithPlat(t, fx, release.SystemMovedAtFloor, release.SystemMovedAtFloor)
 			ctx := context.Background()
 			sg := release.RootSigner(fx.priv)
 			for _, ch := range []string{"canary", "stable"} {
@@ -472,5 +492,254 @@ func TestHoldWriteKeepsEveryHoldWhenTheCheckAfterCannotBeMade(t *testing.T) {
 				t.Errorf("serial bumped %v -> %v, want nothing bumped", serial.Serial, after.Serial)
 			}
 		})
+	}
+}
+
+// holdAudits is the ops account's platform audit rows of action, newest
+// first.
+func holdAudits(t *testing.T, fx *consoleFixture, action string) []Event {
+	t.Helper()
+	ev, err := fx.st.Events(OpsAccountID, "platform", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []Event
+	for _, e := range ev {
+		if e.Action == action {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// seedStaleBox is seedBox with a heartbeat 20 minutes old: a box that is
+// not reporting.
+func seedStaleBox(t *testing.T, fx *consoleFixture, label, channel, rel string) {
+	t.Helper()
+	b := status.CollectBox(nil, status.Probes{Release: rel, Platform: "linux-arm64", SystemChannel: channel}, time.Now().Add(-20*time.Minute))
+	b.Label = label
+	if err := status.WriteBox(context.Background(), fx.rel, b); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestHoldEditsWaitForEveryReaderAtTheMovedAtFloor: a box below
+// release.SystemMovedAtFloor reads a holds-only rewrite as a new promote of
+// the same release, and retries a build it rolled back on every one. So
+// while a reporting box on the channel is below that floor, the hold and
+// release doors refuse, name the box and the floor, and write nothing. The
+// override writes anyway, and its audit row says so.
+func TestHoldEditsWaitForEveryReaderAtTheMovedAtFloor(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-hold-moved-at")
+	updateHoldFleet(t, fx, release.SystemMovedAtFloor)
+	ctx := context.Background()
+	sg := release.RootSigner(fx.priv)
+	if _, err := release.PromoteSystem(ctx, fx.rel, sg, "router", "stable", holdTestRelease("v0.44.0"), release.SystemPromoteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if _, err := release.SetSystemHolds(ctx, fx.rel, sg, "router", "stable", now, func(h []release.SystemHold) ([]release.SystemHold, error) {
+		return append(h, release.SystemHold{Fleet: "pi", Label: "b", SetBy: "ops@example.com", SetAt: now, Until: now.Add(time.Hour)}), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, _, _ := fx.rel.Get(ctx, release.SystemPointerKey("router", "stable"))
+	serial, _, _ := release.ReadSerial(ctx, fx.rel)
+	for door, in := range map[string]map[string]any{
+		"/api/cli/system/hold":         {"channel": "stable", "boxes": []string{"pi/a"}},
+		"/api/cli/system/hold/release": {"channel": "stable", "box": "pi/b"},
+	} {
+		st, out := postJSON(t, fx.ts.URL+door, in, owner)
+		msg := fmt.Sprint(out["error"])
+		if st != http.StatusConflict || !strings.Contains(msg, "plat runs v0.43.11") || !strings.Contains(msg, release.SystemMovedAtFloor) || !strings.Contains(msg, "--"+release.SystemHoldEditFloorOverrideFlag) {
+			t.Errorf("%s with plat below the floor = %d %q, want 409 naming plat, the floor and the override", door, st, msg)
+		}
+	}
+	if after, _, _ := fx.rel.Get(ctx, release.SystemPointerKey("router", "stable")); !bytes.Equal(before, after) {
+		t.Fatal("a refused hold edit wrote the pointer")
+	}
+	if after, _, _ := release.ReadSerial(ctx, fx.rel); after.Serial != serial.Serial {
+		t.Fatal("a refused hold edit bumped the serial")
+	}
+	if rows := append(holdAudits(t, fx, "system-hold"), holdAudits(t, fx, "system-release")...); len(rows) != 0 {
+		t.Fatalf("a refused hold edit was audited: %+v", rows)
+	}
+
+	// The override writes, and each audit row names what it overrode.
+	if st, out := postJSON(t, fx.ts.URL+"/api/cli/system/hold", map[string]any{"channel": "stable", "boxes": []string{"pi/a"}, "allow_below_hold_edit_floor": true}, owner); st != http.StatusOK {
+		t.Fatalf("hold with the override = %d %v", st, out)
+	}
+	if st, out := postJSON(t, fx.ts.URL+"/api/cli/system/hold/release", map[string]any{"channel": "stable", "box": "pi/b", "allow_below_hold_edit_floor": true}, owner); st != http.StatusOK {
+		t.Fatalf("release with the override = %d %v", st, out)
+	}
+	p, _, _ := release.GetSystemPointer(ctx, fx.rel, fx.pub, "router", "stable")
+	if _, ok := p.HoldFor("pi", "a"); !ok {
+		t.Fatalf("holds = %+v, want pi/a held", p.Holds)
+	}
+	if _, ok := p.HoldFor("pi", "b"); ok {
+		t.Fatalf("holds = %+v, want pi/b released", p.Holds)
+	}
+	for _, action := range []string{"system-hold", "system-release"} {
+		rows := holdAudits(t, fx, action)
+		if len(rows) != 1 || !strings.Contains(rows[0].Detail, "below "+release.SystemMovedAtFloor) || !strings.Contains(rows[0].Detail, "plat runs v0.43.11") || rows[0].Address != "paul@keymail.dev" {
+			t.Errorf("%s audit = %+v, want one row by paul naming the override and plat", action, rows)
+		}
+	}
+}
+
+// TestHoldEditsPassWhenEveryReportingReaderIsAtTheFloor: with every box
+// on the channel at or above the floor the doors write without the
+// override, and say nothing of one. A box that follows another channel is
+// not counted even when it is below the floor, and neither is a fleet box
+// the registry holds detached.
+func TestHoldEditsPassWhenEveryReportingReaderIsAtTheFloor(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-hold-moved-at-ok")
+	updateHoldFleetWithPlat(t, fx, release.SystemMovedAtFloor, release.SystemMovedAtFloor)
+	seedBox(t, fx, "old-canary", "linux-arm64", "canary", "v0.43.11")
+	seedDetachedFleetBox(t, fx, "gone", "v0.43.11")
+	if _, err := release.PromoteSystem(context.Background(), fx.rel, release.RootSigner(fx.priv), "router", "stable", holdTestRelease("v0.44.0"), release.SystemPromoteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if st, out := postJSON(t, fx.ts.URL+"/api/cli/system/hold", map[string]any{"channel": "stable", "boxes": []string{"pi/a"}}, owner); st != http.StatusOK {
+		t.Fatalf("hold = %d %v", st, out)
+	}
+	if st, out := postJSON(t, fx.ts.URL+"/api/cli/system/hold/release", map[string]any{"channel": "stable", "box": "pi/a"}, owner); st != http.StatusOK {
+		t.Fatalf("release = %d %v", st, out)
+	}
+	for _, action := range []string{"system-hold", "system-release"} {
+		if rows := holdAudits(t, fx, action); len(rows) != 1 || strings.Contains(rows[0].Detail, "override") {
+			t.Errorf("%s audit = %+v, want one row with no override", action, rows)
+		}
+	}
+}
+
+// seedDetachedFleetBox adds label to fleet pi running rel on stable, silent
+// for 20 minutes, with its registry row detached (carlos fleets
+// detach-box): a box taken out of the fleet.
+func seedDetachedFleetBox(t *testing.T, fx *consoleFixture, label, rel string) {
+	t.Helper()
+	reg := openTestReg(t, fx)
+	defer reg.Close()
+	if err := reg.AddFleetBox(registry.FleetBox{Fleet: "pi", Label: label, TokenHash: strings.Repeat("b", 64)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetFleetBoxStatus("pi", label, "detached"); err != nil {
+		t.Fatal(err)
+	}
+	b := status.CollectBox(nil, status.Probes{Release: rel, Platform: "linux-arm64", SystemChannel: "stable"}, time.Now().Add(-20*time.Minute))
+	b.Label = label
+	if err := status.WriteBox(context.Background(), release.NewPrefixStore(fx.rel, "fleets/pi/"), b); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestHoldEditsWaitForASilentBoxBelowTheFloor: a box that stopped
+// reporting may still read the channel, or come back after the edit, so
+// heartbeat silence does not make it a compatible reader. While its last
+// report is below the floor the doors refuse and name it as not
+// reporting; the refusal writes nothing.
+func TestHoldEditsWaitForASilentBoxBelowTheFloor(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-hold-silent")
+	updateHoldFleetWithPlat(t, fx, release.SystemMovedAtFloor, release.SystemMovedAtFloor)
+	seedStaleBox(t, fx, "old-dark", "stable", "v0.43.11")
+	ctx := context.Background()
+	if _, err := release.PromoteSystem(ctx, fx.rel, release.RootSigner(fx.priv), "router", "stable", holdTestRelease("v0.44.0"), release.SystemPromoteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	before, _, _ := fx.rel.Get(ctx, release.SystemPointerKey("router", "stable"))
+	for door, in := range map[string]map[string]any{
+		"/api/cli/system/hold":         {"channel": "stable", "boxes": []string{"pi/a"}},
+		"/api/cli/system/hold/release": {"channel": "stable", "box": "pi/a"},
+	} {
+		st, out := postJSON(t, fx.ts.URL+door, in, owner)
+		msg := fmt.Sprint(out["error"])
+		if st != http.StatusConflict || !strings.Contains(msg, "old-dark runs v0.43.11 (not reporting)") {
+			t.Errorf("%s with silent old-dark below the floor = %d %q, want 409 naming old-dark as not reporting", door, st, msg)
+		}
+	}
+	if after, _, _ := fx.rel.Get(ctx, release.SystemPointerKey("router", "stable")); !bytes.Equal(before, after) {
+		t.Fatal("a refused hold edit wrote the pointer")
+	}
+}
+
+// TestHoldEditsRefuseAnIncompleteBoxInventory: a heartbeat that cannot be
+// read is a box that cannot be judged, on the platform's reports or a
+// fleet's. The doors refuse and write nothing; the override writes, and
+// its audit row says the inventory was incomplete.
+func TestHoldEditsRefuseAnIncompleteBoxInventory(t *testing.T) {
+	for name, key := range map[string]string{
+		"platform": "status/boxes/broken.json",
+		"fleet":    "fleets/pi/status/boxes/broken.json",
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := newConsoleFixture(t)
+			owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-hold-partial-"+name)
+			updateHoldFleetWithPlat(t, fx, release.SystemMovedAtFloor, release.SystemMovedAtFloor)
+			ctx := context.Background()
+			if _, err := fx.rel.Put(ctx, key, []byte("{not json"), ""); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := release.PromoteSystem(ctx, fx.rel, release.RootSigner(fx.priv), "router", "stable", holdTestRelease("v0.44.0"), release.SystemPromoteOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			before, _, _ := fx.rel.Get(ctx, release.SystemPointerKey("router", "stable"))
+			st, out := postJSON(t, fx.ts.URL+"/api/cli/system/hold", map[string]any{"channel": "stable", "boxes": []string{"pi/a"}}, owner)
+			msg := fmt.Sprint(out["error"])
+			if st != http.StatusConflict || !strings.Contains(msg, "could not be read") || !strings.Contains(msg, "--"+release.SystemHoldEditFloorOverrideFlag) {
+				t.Fatalf("hold with an unreadable heartbeat = %d %q, want 409 saying so and naming the override", st, msg)
+			}
+			if after, _, _ := fx.rel.Get(ctx, release.SystemPointerKey("router", "stable")); !bytes.Equal(before, after) {
+				t.Fatal("a refused hold edit wrote the pointer")
+			}
+			if rows := holdAudits(t, fx, "system-hold"); len(rows) != 0 {
+				t.Fatalf("a refused hold edit was audited: %+v", rows)
+			}
+			if st, out := postJSON(t, fx.ts.URL+"/api/cli/system/hold", map[string]any{"channel": "stable", "boxes": []string{"pi/a"}, "allow_below_hold_edit_floor": true}, owner); st != http.StatusOK {
+				t.Fatalf("hold with the override = %d %v", st, out)
+			}
+			if rows := holdAudits(t, fx, "system-hold"); len(rows) != 1 || !strings.Contains(rows[0].Detail, "override") || !strings.Contains(rows[0].Detail, "incomplete") {
+				t.Fatalf("audit = %+v, want one row naming the override and the incomplete inventory", rows)
+			}
+		})
+	}
+}
+
+// TestHoldOverrideIsAuditedWhenTheCheckAfterFails: once the holds are
+// written, the audit row names the change and the override before the
+// reservation check after the write runs, and a second row records that
+// the check failed, so an applied override is always attributable.
+func TestHoldOverrideIsAuditedWhenTheCheckAfterFails(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-hold-audit-after")
+	updateHoldFleet(t, fx, release.SystemMovedAtFloor)
+	ctx := context.Background()
+	if _, err := release.PromoteSystem(ctx, fx.rel, release.RootSigner(fx.priv), "router", "stable", holdTestRelease("v0.44.0"), release.SystemPromoteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	fx.srv.cfg.Releases = &checkFailsAfterWriteStore{Store: fx.srv.cfg.Releases}
+	st, out := postJSON(t, fx.ts.URL+"/api/cli/system/hold", map[string]any{"channel": "stable", "boxes": []string{"pi/a"}, "allow_below_hold_edit_floor": true}, owner)
+	if st == http.StatusOK || !strings.Contains(fmt.Sprint(out["error"]), "failed, so every hold was kept") {
+		t.Fatalf("hold = %d %v, want the kept-holds answer", st, out)
+	}
+	p, _, err := release.GetSystemPointer(ctx, fx.rel, fx.pub, "router", "stable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := p.HoldFor("pi", "a"); !ok {
+		t.Fatalf("holds = %+v, want pi/a kept", p.Holds)
+	}
+	rows := holdAudits(t, fx, "system-hold")
+	if len(rows) != 2 {
+		t.Fatalf("audit = %+v, want the write and the check's outcome", rows)
+	}
+	// Newest first: the check's failure, then the write and its override.
+	if !strings.Contains(rows[1].Detail, "held pi/a") || !strings.Contains(rows[1].Detail, "override") || !strings.Contains(rows[1].Detail, "plat runs v0.43.11") || rows[1].Address != "paul@keymail.dev" {
+		t.Errorf("write row = %+v, want the hold and the override by paul", rows[1])
+	}
+	if !strings.Contains(rows[0].Detail, errHoldCheckUnreadable) || rows[0].Address != "paul@keymail.dev" {
+		t.Errorf("check row = %+v, want the failed check by paul", rows[0])
 	}
 }

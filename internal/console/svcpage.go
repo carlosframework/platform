@@ -184,9 +184,11 @@ func (s *Server) servicePane(p *page, acct *Account) {
 		p.Services = rows
 	}
 	// Not the platform role: platform access is API and CLI only (spec
-	// §2), and a platform credential is minted with carlos services.
+	// §2), and a platform credential is minted with carlos services. Not
+	// the usage role either, switch on or off: usage credentials are
+	// minted with carlos services too (instance usage design §9).
 	for _, role := range svcrole.All() {
-		if role == svcrole.Platform {
+		if role == svcrole.Platform || role == svcrole.Usage {
 			continue
 		}
 		p.ServiceRoles = append(p.ServiceRoles, string(role))
@@ -298,6 +300,17 @@ func (s *Server) handleServiceCreatePage(w http.ResponseWriter, r *http.Request)
 	// creates an app of that name the credential silently acquires authority
 	// over an app its minter never chose.
 	app := strings.TrimSpace(r.FormValue("app"))
+	// The form never offers usage, but a hand-made POST meets the same two
+	// refusals as the API door: the switch (the server's), then the app
+	// (the store's authority, said here before the passkey trip).
+	if err := s.usageMintRefusal(role); err != nil {
+		back("err", usageCopyOff)
+		return
+	}
+	if role == svcrole.Usage && app == "" {
+		back("err", usageCopyNoApp)
+		return
+	}
 	// Said HERE as well as in NewServicePrincipal, and the duplication is
 	// deliberate rather than the thing §3.4 warns about. The store keeps the
 	// AUTHORITY — one place, so neither mint door can forget it — and this is
@@ -399,6 +412,12 @@ func (s *Server) handleServiceCreatePage(w http.ResponseWriter, r *http.Request)
 		// pre-checks above if one of them ever drifts.
 		var ue *UnknownRungError
 		switch {
+		case errors.Is(err, ErrAccountScopedUsage):
+			back("err", usageCopyNoApp)
+			return
+		case errors.Is(err, ErrAccountScopedMail):
+			back("err", mailInstanceCopy.MailNoApp)
+			return
 		case errors.Is(err, ErrAccountScopedDeploy):
 			back("err", "A deploy credential must name one app. Nothing was minted.")
 			return
@@ -480,6 +499,17 @@ func (s *Server) handleServiceRotatePage(w http.ResponseWriter, r *http.Request)
 	name := strings.TrimSpace(r.FormValue("name"))
 	if !registry.ValidTunnelName(name) {
 		back("err", "That is not a credential this account can rotate. Nothing was rotated.")
+		return
+	}
+	// The usage switch, before the passkey as every refusal here is: off,
+	// a stored usage credential is not rotated.
+	if err := s.usageRotateRefusal(r.Context(), acct.ID, name); err != nil {
+		if errors.Is(err, ErrUsageOff) {
+			back("err", usageCopyOff)
+			return
+		}
+		log.Printf("console: service rotate %s/%s: %v", acct.Sqid, name, err)
+		back("err", "Could not rotate the credential — try again.")
 		return
 	}
 	if !s.requireFreshAuth(w, r, addr, raw) {

@@ -77,16 +77,31 @@ func requirePublished(t *testing.T, why string, body []byte, want registry.Pair)
 }
 
 // requireFoldWinner folds two edges-file bodies through the real edge fold
-// as edgeSelf sees them, once with each in the first file position, and
-// requires want's box to win the host's dial both times.
+// as edgeSelf sees them, and requires want's box to win the host's dial.
+// Each body sits at the key of the box it names, as the production writer
+// puts it (edgesFileWriteClaims takes both from one ident.Box), since the
+// edge refuses a body its key does not name (hunt H3-M4). The fold sorts
+// by key, so a body's file position is its box's name: across the callers
+// the winner sorts first (ie-box over uk-box, uk-a over uk-b) and last
+// (uk-box over ie-box, uk-a over ie-box).
 func requireFoldWinner(t *testing.T, why string, a, b []byte, want string) {
 	t.Helper()
-	for _, order := range [][2][]byte{{a, b}, {b, a}} {
-		files := map[string][]byte{edgesFileKey("annie"): order[0], edgesFileKey("betty"): order[1]}
-		box, ok, err := edge.FoldedHome(files, edgeSelf, offHost)
-		if err != nil || !ok || box != want {
-			t.Fatalf("%s: the fold chose %q (dial %v, %v), want %s", why, box, ok, err, want)
+	files := map[string][]byte{}
+	for _, body := range [][]byte{a, b} {
+		var f struct {
+			Box string `json:"box"`
 		}
+		if err := json.Unmarshal(body, &f); err != nil || f.Box == "" {
+			t.Fatalf("%s: a publication names no box (%v)", why, err)
+		}
+		if _, dup := files[edgesFileKey(f.Box)]; dup {
+			t.Fatalf("%s: both publications are %s's; a fold reads one file per box", why, f.Box)
+		}
+		files[edgesFileKey(f.Box)] = body
+	}
+	box, ok, err := edge.FoldedHome(files, edgeSelf, offHost)
+	if err != nil || !ok || box != want {
+		t.Fatalf("%s: the fold chose %q (dial %v, %v), want %s", why, box, ok, err, want)
 	}
 }
 

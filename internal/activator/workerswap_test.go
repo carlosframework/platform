@@ -692,6 +692,15 @@ func TestAWorkerFallbackWithoutOwnershipSpawnsNothing(t *testing.T) {
 	good := fakeIdentity("v1")
 	goTracked(func() {
 		waitForWorkerStarts(t, b, 2)
+		// B's start is counted before its install, whose ownership check
+		// would shed it (abandoned) if the lease went first. Lose it only
+		// once B is installed and under observation.
+		waitFor(t, "the observation", func() bool {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			e := a.entries[host]
+			return e != nil && e.firstWatch != nil
+		})
 		b.lastRep().setErr(errors.New("lease renewal failed")) // ownership lost after B's exec
 		time.Sleep(50 * time.Millisecond)
 		b.lastWorker().crash()

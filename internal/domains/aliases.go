@@ -132,7 +132,7 @@ func sayInstanceCatchallOnce(host, reason string) {
 // The result is true when the pass was INCOMPLETE here: the label count
 // failed (the names were kept, not decided), a label's count was unknown,
 // or an alias write failed. The caller folds it into the pass's report.
-func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []registry.Route, byHost map[string]registry.Route, existing []registry.RouteAlias, deploymentRoutes map[string]bool, desired map[string]bool, labelHosts func(account, app string) (map[string]int, map[string]bool, error), budget *int, reg *registry.Registry, now func() time.Time) (incomplete bool) {
+func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []registry.Route, byHost map[string]registry.Route, existing []registry.RouteAlias, deploymentRoutes map[string]bool, desired map[string]bool, labelHosts func(account, app string) (map[string]int, map[string]bool, error), budget *int, reg *registry.Registry, now func() time.Time, unstamped func(name string)) (incomplete bool) {
 	claimed := make(map[string]Claim, len(claims))
 	for _, c := range claims {
 		claimed[c.Host] = c
@@ -244,6 +244,9 @@ func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []regi
 			*budget--
 			desired[name] = true
 			if a, ok := have[name]; ok && a.Host == rt.Host && a.Account == c.Account && a.App == c.App {
+				if a.DNSCheckedAt == 0 && unstamped != nil {
+					unstamped(name) // written earlier, never looked at yet (#1516)
+				}
 				continue // already the row we want: no write, so no reload
 			}
 			if err := reg.UpsertAlias(registry.RouteAlias{
@@ -252,6 +255,8 @@ func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []regi
 			}); err != nil {
 				log.Printf("domains: upsert instance alias %s: %v", name, err)
 				incomplete = true
+			} else if unstamped != nil {
+				unstamped(name)
 			}
 		}
 	}
@@ -312,6 +317,13 @@ type AliasReport struct {
 
 	// Complete is the pass's answer; written by ReconcileAliasesReport.
 	Complete bool
+	// Unstamped is an OUTPUT: the instance catch-all names (deriveInstanceAliases)
+	// this pass wrote, or found written, whose DNS has never been checked.
+	// Nothing else looks at such a row until the domains loop's next
+	// five-minute tick, so the agent hands these to it for an early,
+	// host-scoped stamp (StampHealthHosts, #1516): the name's record is the
+	// parent's wildcard, there before the instance was.
+	Unstamped []string
 	// DeploymentRoutesPartial is an INPUT, set by the caller before the pass:
 	// the deploymentRoutes it passes came from a read that skipped an
 	// unusable edges file (edgesfile.DeploymentRoutesComplete said so). The
@@ -334,11 +346,15 @@ type AliasReport struct {
 	// table is the box's own wildcard manager's source. Nil refuses nothing.
 	FleetRefused func(routes []registry.Route) map[string]string
 	// StartupNoRemoval is an INPUT, set by the caller before the pass, and
-	// ONLY by the agent's startup HA ingress pass (runHAIngressStartup). The
-	// pass derives and writes as usual, but removes nothing from
-	// route_aliases, wildcard_domains or route_paths: each row it would have
-	// removed is left as it is, and the pass is incomplete. The removal rules
-	// themselves are unchanged; the next ordinary pass applies them.
+	// only by two of the agent's passes: the startup HA ingress pass
+	// (runHAIngressStartup), and the alias run of a scoped pass that gave
+	// the box a new route (aliasPassAdding, #1653), whose removals are left
+	// to the full passes. The pass derives and writes as usual, but removes
+	// nothing from route_aliases, wildcard_domains, route_paths,
+	// regional_domains or account_namespaces: each row it would have
+	// removed is left as it is, and the pass is incomplete.
+	// The removal rules themselves are unchanged; the next ordinary pass
+	// applies them.
 	//
 	// Why: removal is only safe on a pass that read every claim, and the
 	// startup pass runs under a short deadline with a cold claim cache, so
@@ -362,10 +378,12 @@ type AliasReport struct {
 // pass cannot afford to have missed. A claim whose GET failed, or whose body
 // is unparseable or from a newer schema, always counts: nothing says it is
 // not ours. A claim whose GET said "does not exist" is the shape of the fleet
-// store door withholding a foreign account's (or a pending) body behind a
-// listing that still shows its name; that reaches this box's tables only
-// through an account with a route here, since every derivation requires the
-// claim's tenancy to match a local route's. So a not-found claim counts only
+// store door withholding a pending body behind a listing that still shows
+// its name (since H5-M8 the door lists only the fleet account's own claims,
+// so a foreign one is no longer listed at all; a platform box reads the
+// bucket directly), or of a claim detached since the listing; that reaches
+// this box's tables only through an account with a route here, since every
+// derivation requires the claim's tenancy to match a local route's. So a not-found claim counts only
 // if some account it is tied to owns a route in this registry. The account is
 // found from what the pass already holds: a local route on the claim's own
 // host, an alias row for the host (plain, catch-all star, or an instance name
@@ -411,6 +429,13 @@ func relevantDropped(dropped []droppedClaim, routes []registry.Route, aliases []
 	return out
 }
 
+// noteUnstamped adds name to Unstamped; a nil report keeps nothing.
+func (r *AliasReport) noteUnstamped(name string) {
+	if r != nil {
+		r.Unstamped = append(r.Unstamped, name)
+	}
+}
+
 // ReconcileAliasesReport is ReconcileAliases plus a completeness report. A
 // nil rep is legal (ReconcileAliases passes one). rep.Complete is false on
 // every error return, and is otherwise written once, at the end, true only if
@@ -439,6 +464,7 @@ func ReconcileAliasesReport(ctx context.Context, s release.Store, reg *registry.
 		rep.Complete = false // any early error return leaves it so
 		rep.RegionalIngress = map[string]registry.RegionalDomain{}
 		rep.AliasIngress = map[string]registry.Route{}
+		rep.Unstamped = nil
 	}
 	// incomplete is set at every point that logs a failure and carries on;
 	// the report is written once, at the end.
@@ -709,7 +735,7 @@ func ReconcileAliasesReport(ctx context.Context, s release.Store, reg *registry.
 			// The judge rides in the pass's context (provision.WithLifetimes
 			// records it here too); none is today's key count.
 			return InstanceLabelCountsJudged(ctx, s, InstanceObserverFrom(ctx), account, app, 2)
-		}, &budget, reg, now) {
+		}, &budget, reg, now, rep.noteUnstamped) {
 		incomplete = true
 	}
 	noRemoval := rep != nil && rep.StartupNoRemoval
@@ -752,12 +778,13 @@ func ReconcileAliasesReport(ctx context.Context, s release.Store, reg *registry.
 	// (a failed GET, an unparseable body, a not-found) is kept exactly as
 	// it is, and the pass is incomplete. Reload judges a kept row again
 	// against the routes it serves (spec §7.3), so keeping it never binds a
-	// target that has stopped qualifying.
+	// target that has stopped qualifying. A no-removal pass keeps every row
+	// it would have removed, as it keeps aliases (#1653, Astra R2).
 	unread := make(map[string]bool, len(dropped))
 	for _, d := range dropped {
 		unread[d.host] = true
 	}
-	if writeRegional(reg, existingRegional, desiredRegional, unread) {
+	if writeRegional(reg, existingRegional, desiredRegional, unread, noRemoval) {
 		incomplete = true
 	}
 
@@ -902,7 +929,18 @@ func deriveRegional(c Claim, byHost map[string]registry.Route, boxRegion string,
 // longer desired has its rows removed as a set, unless the claim (the
 // apex) is in unread, in which case they are kept as they are. It reports
 // whether the result is incomplete: a set write failed, or rows were kept.
-func writeRegional(reg *registry.Registry, existing []registry.RegionalDomain, desired map[string]registry.RegionalDomain, unread map[string]bool) (incomplete bool) {
+//
+// With noRemoval (AliasReport.StartupNoRemoval) it adds and updates only: a
+// claim no longer desired keeps its rows as they are, and a desired set is
+// written with any existing key it lacks kept beside it, each time leaving
+// the pass incomplete for the next ordinary pass to settle. This holds for
+// both passes that set the flag, the startup pass and a scoped pass's alias
+// run, because the flag's reason is the same for every table: removal is
+// safe only on a pass that read every claim, and neither can vouch for
+// that. A regional claim missing from the listing or pending, on a pass
+// that also failed elsewhere, would otherwise lose its binding here while
+// the box's last HA ingress projection still names it.
+func writeRegional(reg *registry.Registry, existing []registry.RegionalDomain, desired map[string]registry.RegionalDomain, unread map[string]bool, noRemoval bool) (incomplete bool) {
 	claimOf := func(key string) string { return strings.TrimPrefix(key, "*.") }
 	have := map[string][]registry.RegionalDomain{}
 	for _, d := range existing {
@@ -928,6 +966,16 @@ func writeRegional(reg *registry.Registry, existing []registry.RegionalDomain, d
 			incomplete = true // kept as they are: the claim was not read
 			continue
 		}
+		if noRemoval {
+			if !desiredHere {
+				incomplete = true // left for the next ordinary pass
+				continue
+			}
+			if kept := keptRegionalRows(have[c], rows); len(kept) > 0 {
+				rows = append(slices.Clip(rows), kept...)
+				incomplete = true // its dropped keys are left for the next ordinary pass
+			}
+		}
 		if regionalSetEqual(have[c], rows) {
 			continue // already the rows we want: no write
 		}
@@ -938,6 +986,18 @@ func writeRegional(reg *registry.Registry, existing []registry.RegionalDomain, d
 		}
 	}
 	return incomplete
+}
+
+// keptRegionalRows is the rows of have whose key want lacks: what a
+// no-removal pass keeps beside a claim's desired set.
+func keptRegionalRows(have, want []registry.RegionalDomain) []registry.RegionalDomain {
+	var kept []registry.RegionalDomain
+	for _, h := range have {
+		if !slices.ContainsFunc(want, func(w registry.RegionalDomain) bool { return w.Host == h.Host }) {
+			kept = append(kept, h)
+		}
+	}
+	return kept
 }
 
 // regionalSetEqual reports whether two sets of one claim's rows hold the

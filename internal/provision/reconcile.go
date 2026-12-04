@@ -19,6 +19,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -2089,7 +2090,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			// pass (ReconcileConfig.Layout).
 			var lerr error
 			if nested, lerr = mintLayout(); lerr != nil {
-				log.Printf("provision: %s: not minting this pass: the box's layout intent could not be read: %v", rec.Host, lerr)
+				log.Printf("provision: %s: not minting this pass: the box's layout could not be decided: %v", rec.Host, lerr)
 				continue
 			}
 		}
@@ -3407,13 +3408,16 @@ func readAllRecords(ctx context.Context, s release.Store, strict bool, w *WalkSh
 // It finds the same records the full listing did. A record's account is
 // always one of known (the parsers refuse any other), and its app is a
 // directory directly under the account, so no record lives anywhere the walk
-// does not look — PROVIDED ListDirs answers in the bucket's shape. Only a
-// store that says so (release.HasBucketListDirs: the S3 store, and a prefix
-// store over one) is walked; the fleet door, whose ListDirs("apps/") is its
-// own account's app directories, and DirStore, which lists by walking its
-// whole root, are listed the old way. Assuming the shape on the fleet door
-// found no records at all, and the reconcile pass would have read that as
-// every route retired.
+// does not look — PROVIDED ListDirs answers in the shape the walk assumes.
+// A store that promises the bucket's shape (release.HasBucketListDirs: the
+// S3 store, and a prefix store over one) is walked by account and app. The
+// fleet door, whose ListDirs("apps/") is its own account's app directories,
+// promises that shape instead (release.HasAccountListDirs) and has a walk of
+// its own (listDoorApps, #1682), which lists the old way when the answer is
+// not in that shape. Walking the door as if it were a bucket found no records
+// at all, and the reconcile pass would have read that as every route
+// retired. Any other store (DirStore, which lists by walking its whole root)
+// is listed the old way.
 //
 // Failure comes in two sizes. The top-level listing failing is an error, as
 // the single List failing was. One account's or one app's listing failing is
@@ -3424,6 +3428,11 @@ func readAllRecords(ctx context.Context, s release.Store, strict bool, w *WalkSh
 // retired the rest", and one app's bad minute must not stop every other app's
 // routes from being minted.
 func listAppSubtree(ctx context.Context, s release.Store, known map[string]bool, sub string) (keys []string, partial bool, err error) {
+	if !release.HasBucketListDirs(s) && release.HasAccountListDirs(s) {
+		if keys, partial, ok, err := listDoorApps(ctx, s, known, sub); ok {
+			return keys, partial, err
+		}
+	}
 	if !release.HasBucketListDirs(s) {
 		keys, err := s.List(ctx, "apps/")
 		slices.Sort(keys) // Store.List promises no order; the walk's is sorted
@@ -3537,10 +3546,19 @@ func getEach(ctx context.Context, s release.Store, keys []string) map[string]fet
 }
 
 // forEach runs f over items, listWalkers at a time, and returns when all
-// have finished.
+// have finished. A panic in f is caught on its worker and raised again on
+// the caller's goroutine once every worker has finished (a forEachPanic
+// carrying the worker's stack), so a caller can recover it as it would a
+// panic in sequential code. Left on the worker, it would end the process
+// before any caller could: the 2026-12-02 record-view walk panic took
+// carlos-edge down that way.
 func forEach(items []string, f func(string)) {
 	const listWalkers = 8
-	var wg sync.WaitGroup
+	var (
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		panicky *forEachPanic
+	)
 	sem := make(chan struct{}, listWalkers)
 	for _, it := range items {
 		wg.Add(1)
@@ -3548,10 +3566,44 @@ func forEach(items []string, f func(string)) {
 		go func(it string) {
 			defer wg.Done()
 			defer func() { <-sem }()
+			defer func() {
+				if r := recover(); r != nil {
+					mu.Lock()
+					if panicky == nil {
+						panicky = &forEachPanic{Item: it, Value: r, Stack: debug.Stack()}
+					}
+					mu.Unlock()
+				}
+			}()
 			f(it)
 		}(it)
 	}
 	wg.Wait()
+	if panicky != nil {
+		panic(panicky)
+	}
+}
+
+// forEachPanic is a forEach worker's panic, raised again on the caller's
+// goroutine: the item it was working on, the value it panicked with and the
+// worker's stack.
+type forEachPanic struct {
+	Item  string
+	Value any
+	Stack []byte
+}
+
+// Error is one line; the stack is logged once, by whoever recovers it
+// (panicStack).
+func (p *forEachPanic) Error() string { return fmt.Sprintf("panic over %q: %v", p.Item, p.Value) }
+
+// panicStack is the stack to log for a recovered value: a forEach worker's
+// own, or the recovering goroutine's.
+func panicStack(r any) []byte {
+	if p, ok := r.(*forEachPanic); ok {
+		return p.Stack
+	}
+	return debug.Stack()
 }
 
 // SharedPoolToken is the CARLOS_POOLS token for the shared "" pool, so a

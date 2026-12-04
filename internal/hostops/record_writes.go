@@ -63,6 +63,9 @@ func (s conditionalRecordStore) ListDirs(ctx context.Context, prefix string) ([]
 	return s.raw.ListDirs(ctx, prefix)
 }
 func (s conditionalRecordStore) BucketShapedListDirs() bool { return release.HasBucketListDirs(s.raw) }
+func (s conditionalRecordStore) AccountScopedListDirs() bool {
+	return release.HasAccountListDirs(s.raw)
+}
 func (s conditionalRecordStore) Open(ctx context.Context, key string) (io.ReadCloser, string, error) {
 	return release.OpenObject(ctx, s.raw, key)
 }

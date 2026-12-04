@@ -121,6 +121,7 @@ func (s *Server) gvisorBundleLayout(host string, role Role, gen uint64) ([]byte,
 // Only package tests supply these operations, to observe writes without root.
 // Production always uses the checked constructor, writers and verifier below.
 type gvisorBundleOps struct {
+	state       func(string) error // nil: no state directory
 	layout      func(string, Role, uint64) ([]byte, execsandbox.MountLayout, error)
 	writeRootfs func(string, execsandbox.MountLayout) error
 	writeBundle func(string, []byte) error

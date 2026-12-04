@@ -165,6 +165,7 @@ func buildCommandRoot() *clireg.Node {
 		raw("geo", cust, runGeo),
 		raw("explain", cust, runExplain),
 		raw("analytics", cust, runAnalytics),
+		rawErr("usage", cust, runUsage),
 		raw("protection", cust, runProtection),
 		channelsCommand(),
 		pipelineCommand(),
@@ -179,6 +180,7 @@ func buildCommandRoot() *clireg.Node {
 		appsCommand(),
 		fleetsCommand(),
 		linkCommand(),
+		shareCommand(),
 		linksCommand(),
 		servicesCommand(),
 		platformCommand(),
@@ -317,7 +319,7 @@ func channelsCommand() *clireg.Node {
 			noHint(raw("resign", cust, runChannelsResign)),
 			// digests' on|off counts only as its first argument
 			// (runChannelsDigests): an enum positional of this raw leaf.
-			noHint(raw("digests", clireg.Operator, runChannelsDigests)),
+			noHint(rawErr("digests", clireg.Operator, runChannelsDigests)),
 		},
 		DefaultLeaf: &clireg.Node{Audience: cust, Run: clireg.RawArgs(runChannels)},
 		DefaultOn:   clireg.OnAbsent | clireg.OnFlag | clireg.OnWord,
@@ -336,7 +338,7 @@ func releasesCommand() *clireg.Node {
 		Audience: cust,
 		Children: []*clireg.Node{
 			noHint(raw("retention", cust, runReleasesRetention)),
-			noHint(raw("authorize", clireg.Operator, runReleasesAuthorize)),
+			noHint(rawErr("authorize", clireg.Operator, runReleasesAuthorize)),
 			noHint(rawErr("pull", cust, runReleasesPull)),
 		},
 		DefaultLeaf: &clireg.Node{Audience: cust, Run: clireg.RawArgs(runReleases)},

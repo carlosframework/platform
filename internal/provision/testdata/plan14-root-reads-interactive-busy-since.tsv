@@ -1,0 +1,4 @@
+# Census overlay interactive-busy-since, written by census-propose (#369). census-ruling-interactive-busy-since, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-interactive-busy-since.md.
+# 0 body, 0 sites, 2 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	.	4fd1dc0a6b1768e2fc28eb6d8e2ebf39ddf017b53586c1facbdc929674bbff62
+@coverage	internal/interactive	4d4286761b2c8e73c8544162cfc0e20015de6e26799536d3a9f29c838f8d5c03

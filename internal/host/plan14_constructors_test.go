@@ -68,7 +68,9 @@ func TestPlan14ProductionProofConstructors(t *testing.T) {
 			return true
 		})
 	}
-	for _, name := range []string{"agent.go", "proofask.go", "heldstage.go", "movespass.go"} {
+	// adopt_passsetup.go holds the root pass's gate since #1582 split the
+	// pass options out of agent.go (buildRootPass).
+	for _, name := range []string{"adopt_passsetup.go", "proofask.go", "heldstage.go", "movespass.go"} {
 		if found[name] != 1 {
 			t.Errorf("%s: trusted constructors = %d", name, found[name])
 		}

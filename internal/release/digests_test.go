@@ -3,9 +3,13 @@ package release
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestManifestDigestIsTheStoredBytes(t *testing.T) {
@@ -101,5 +105,57 @@ func TestDigestReportMarksAChannelItCannotRead(t *testing.T) {
 	}
 	if c := got["canary/x"]; c.Err != "" || !c.HeadDigest {
 		t.Fatalf("canary/x = %+v; want it read as carrying digests", c)
+	}
+}
+
+// The account binding's rollout listing (fix round 1, Astra P1-6, Fable
+// P2-3/P2-4): with the digest marker OFF, DigestReport names every head a
+// fresh or replaced box would refuse. An account-less pointer is a line to
+// repair, filled in from the pointer, not an unreadable one; a digestless
+// head whose promotion record is gone is a line too; a recorded head is not.
+func TestDigestReportListsHeadsAFreshBoxWouldRefuse(t *testing.T) {
+	ctx := context.Background()
+	s := NewDirStore(t.TempDir())
+	priv, pub := testKeys(t)
+	for _, v := range []string{"v1", "v2", "v3"} {
+		shipRelease(t, s, "bab", "km", v, adoptPlatform, []byte(v))
+	}
+	for ch, v := range map[string]string{"canary": "v1", "beta": "v2", "stable": "v3"} {
+		if err := Promote(ctx, s, priv, "bab", "km", ch, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// beta's head loses its record: promoted before records existed.
+	if err := s.Delete(ctx, PromotionRecordKey("bab", "km", "v2")); err != nil {
+		t.Fatal(err)
+	}
+	// canary is re-signed the pre-binding way: no account.
+	legacy := ChannelPointer{Schema: 1, App: "km", Channel: "canary", Version: "v1", PromotedAt: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)}
+	payload, _ := json.MarshalIndent(legacy, "", "  ")
+	b64 := base64.StdEncoding.EncodeToString(payload)
+	wire, _ := json.MarshalIndent(signedWrapper{Payload: b64, Sig: base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte(b64)))}, "", "  ")
+	_, etag, _ := s.Get(ctx, ChannelKey("bab", "km", "canary"))
+	if _, err := s.Put(ctx, ChannelKey("bab", "km", "canary"), wire, etag); err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := ReadDigestMarker(ctx, s, pub, "bab"); m != nil {
+		t.Fatal("setup: the marker is on")
+	}
+	rows, _, err := DigestReport(ctx, s, pub, "bab", "km")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]ChannelDigestState{}
+	for _, r := range rows {
+		got[r.Channel] = r
+	}
+	if c := got["canary"]; c.Err != "" || !c.Unbound || c.Version != "v1" || !c.NeedsRepair() {
+		t.Errorf("account-less canary = %+v, want an unbound line naming v1", c)
+	}
+	if b := got["beta"]; b.Err != "" || !b.NoRecord || b.Unbound || !b.NeedsRepair() {
+		t.Errorf("record-less beta = %+v, want a no-record line", b)
+	}
+	if st := got["stable"]; st.NeedsRepair() || st.Err != "" || st.RecordErr != "" {
+		t.Errorf("recorded stable = %+v, want nothing to repair", st)
 	}
 }

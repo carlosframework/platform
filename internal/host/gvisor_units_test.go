@@ -19,10 +19,16 @@ ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectClock=yes
 ProtectHostname=yes
-ProtectControlGroups=yes
+ProtectControlGroups=strict
 LockPersonality=yes
 RestrictRealtime=yes
 SystemCallArchitectures=native
+SystemCallFilter=~@module @reboot @swap @raw-io @clock @cpu-emulation @obsolete @keyring bpf perf_event_open userfaultfd io_uring_setup io_uring_enter io_uring_register open_by_handle_at setns
+SystemCallErrorNumber=ENOSYS
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_SETGID CAP_SETUID CAP_SYS_ADMIN CAP_SETFCAP
+IPAddressDeny=any
+InaccessiblePaths=/etc/carlos -/etc/carlos-mailer -/etc/shadow -/etc/gshadow -/etc/ssh
+TemporaryFileSystem=/data:ro /opt:ro /run:ro /var:ro
 `
 
 func TestGVisorMeasuredTemplates(t *testing.T) {
@@ -93,12 +99,10 @@ KillMode=mixed
 KillSignal=SIGCONT
 TimeoutStopSec=20
 SuccessExitStatus=129 130 141 143
-StandardOutput=file:/run/carlos/logs/%I.run.sock
-StandardError=inherit
-RuntimeDirectory=carlos-runsc
-RuntimeDirectoryMode=0700
-RuntimeDirectoryPreserve=yes
-ReadWritePaths=/run/carlos-runsc /data/instances/%I /run/carlos/instances/%I
+# runsc and every hook write to the journal. Only ExecStart gets the
+# log socket, through the drop-in's OpenFile=, for the guest's own output.
+StandardOutput=journal
+StandardError=journal
 TasksMax=320
 OOMScoreAdjust=500
 OOMPolicy=kill
@@ -122,10 +126,6 @@ RuntimeMaxSec=30
 TimeoutStopSec=20
 StandardOutput=append:/run/carlos-control/gvisor-probe.out
 StandardError=journal
-RuntimeDirectory=carlos-runsc
-RuntimeDirectoryMode=0700
-RuntimeDirectoryPreserve=yes
-ReadWritePaths=/run/carlos-runsc /data/instances/_probe /run/carlos/instances/_probe
 MemoryMax=301989888
 MemoryHigh=271790892
 MemorySwapMax=301989888
@@ -163,8 +163,4 @@ UMask=0077
 StandardInput=null
 StandardOutput=null
 StandardError=null
-RuntimeDirectory=carlos-runsc
-RuntimeDirectoryMode=0700
-RuntimeDirectoryPreserve=yes
-ReadWritePaths=/run/carlos-runsc
 `

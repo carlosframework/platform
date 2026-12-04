@@ -720,12 +720,7 @@ func (s *Server) apiRelayOperator(w http.ResponseWriter, r *http.Request) (strin
 // deployment's key material, not over spending its cloud bill, and a
 // deployment may grant the two to different people.
 func (s *Server) relayOperator(addr string) bool {
-	for _, op := range s.cfg.RelayOperators {
-		if strings.ToLower(strings.TrimSpace(op)) == addr {
-			return true
-		}
-	}
-	return false
+	return identityListed(s.cfg.RelayOperators, addr)
 }
 
 // handleAPIRelayRotate answers `carlos relay rotate --region <r>` (spec §5,

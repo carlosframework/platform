@@ -17,6 +17,12 @@ import (
 const systemDemosHelp = "Manage anonymous demos: status, serving on or off, takedown, takedown-status, and reports. Commands use your configured console."
 const systemDemosInvalid = "Check the command arguments. Run carlos system demos help."
 
+// The sandbox-intent leaf's words (gVisor flagship plan, slice 2.3).
+const (
+	systemDemosSandboxIntentHelp = "Usage: carlos system demos sandbox-intent gvisor|systemd [--console URL]\nSets the sandbox every demo box should run. The console alerts when a box runs another. Ops account owners only, with a sign-in from the last 5 minutes: run carlos auth login first."
+	systemDemosSandboxIntentSet  = "Demo sandbox intent: %s\n"
+)
+
 // systemDemosCommand is `carlos system demos` (registry spec B6). Every
 // leaf runs the manual loop below for the arguments after its word, and
 // every error, an unknown verb included, is systemDemosInvalid with exit
@@ -31,6 +37,7 @@ func systemDemosCommand() *clireg.Node {
 		Audience: op,
 		Children: []*clireg.Node{
 			verb("status"), verb("serving"), verb("takedown"), verb("takedown-status"),
+			rawErr("sandbox-intent", op, runSystemDemosSandboxIntent),
 			{
 				Name:     "reports",
 				Audience: op,
@@ -153,6 +160,47 @@ func runSystemDemos(verb string, rest []string) {
 		}
 	}
 }
+
+// runSystemDemosSandboxIntent is `carlos system demos sandbox-intent
+// gvisor|systemd [--console URL]`: the sandbox the console expects every
+// demo box to run. The console's door decides who may (an ops account
+// owner, freshly signed in) and audits it.
+func runSystemDemosSandboxIntent(args []string) error {
+	if len(args) == 1 && (args[0] == "help" || args[0] == "--help" || args[0] == "-h") {
+		fmt.Fprintln(stdout, systemDemosSandboxIntentHelp)
+		return nil
+	}
+	invalid := func() error { fmt.Fprintln(os.Stderr, systemDemosInvalid); return exitCode(2) }
+	intent, console := "", ""
+	for len(args) > 0 {
+		switch {
+		case (args[0] == "--console" || args[0] == "-console") && len(args) > 1 && console == "":
+			console, args = args[1], args[2:]
+		case (args[0] == "gvisor" || args[0] == "systemd") && intent == "":
+			intent, args = args[0], args[1:]
+		default:
+			return invalid()
+		}
+	}
+	if intent == "" {
+		return invalid()
+	}
+	sess, err := resolveMode(console)
+	if err != nil {
+		return err
+	}
+	if sess == nil {
+		fmt.Fprintln(os.Stderr, systemDemosHelp)
+		return exitCode(1)
+	}
+	got, err := sess.systemDemosSandboxIntent(context.Background(), intent)
+	if err != nil {
+		return &exitError{code: 1, err: err}
+	}
+	fmt.Fprintf(stdout, systemDemosSandboxIntentSet, got)
+	return nil
+}
+
 func printDemoServing(d systemDemoView) {
 	desired, confirmed := "Off", "Pending"
 	if d.ServingDesired {

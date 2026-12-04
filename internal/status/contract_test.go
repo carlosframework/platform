@@ -83,7 +83,7 @@ var allowedBoxKeys = map[string][]string{
 	"routes":      {"static", "resident", "hibernating", "awake", "asleep"},
 	"replication": {"healthy", "lag_seconds"},
 	// capabilities names supported protocols only, in the bucket-private metrics.
-	"metrics":                {"capabilities", "mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel", "route_versions", "upstreams", "layout", "config_refusals", "config_refusals_total", "release_refusals", "proof_waits", "config_guard", "build_states", "build_states_err", "update_settings", "updates", "egress", "size_committed_mib", "offline_move"},
+	"metrics":                {"capabilities", "mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel", "route_versions", "upstreams", "layout", "config_refusals", "config_refusals_total", "release_refusals", "proof_waits", "config_guard", "build_states", "build_states_err", "update_settings", "updates", "egress", "size_committed_mib", "offline_move", "demo_disk", "route_channels", "route_channels_reported"},
 	"metrics.route_versions": {wildcardAnyKey},
 	"metrics.upstreams":      {wildcardAnyKey},
 	"metrics.upstreams.*[]":  {"addr", "up", "since", "fails", "last_error"},
@@ -97,6 +97,10 @@ var allowedBoxKeys = map[string][]string{
 	// release_refusals (D1) names the host and build the box rolled back, in
 	// the private block only, pinned to the field level for the same reason.
 	"metrics.release_refusals[]": {"host", "version", "reason", "refused_at", "kind", "recovery_error"},
+	// route_channels (#1634) names each route's account, app and channel,
+	// once each and with no host, in the private block only, pinned to the
+	// field level.
+	"metrics.route_channels[]": {"account", "app", "channel"},
 	// proof_waits (D3) names the host and build the box is holding for a dev
 	// proof, in the private block only, pinned to the field level too.
 	"metrics.proof_waits[]": {"host", "version", "sha256", "prover", "reason", "since"},
@@ -120,6 +124,13 @@ var allowedBoxKeys = map[string][]string{
 	// read: the hosts this box keeps a stale live link for, bounded, and
 	// whether it holds more. Private block only, pinned to the field level.
 	"metrics.offline_move": {"stale_live_links", "stale_live_links_overflow"},
+	// demo_disk (demo disk bound, slice 1) is a demo box's room on /data and
+	// /run and its kept demo builds, numbers only, in the private block;
+	// pinned to the field level.
+	"metrics.demo_disk":        {"data", "run", "builds"},
+	"metrics.demo_disk.data":   {"free_bytes", "bytes", "free_inodes", "inodes"},
+	"metrics.demo_disk.run":    {"free_bytes", "bytes", "free_inodes", "inodes"},
+	"metrics.demo_disk.builds": {"outputs", "output_bytes", "at", "backlog", "backlog_since"},
 }
 
 // allowedFleetKeys are THE schema for Fleet's JSON output. Same friction as
@@ -393,6 +404,10 @@ func fixtureProbes() status.Probes {
 		// The offline move facts, so metrics.offline_move is exercised by
 		// the allowlist walk too (#339).
 		OfflineMove: &status.OfflineMoveFacts{StaleLiveLinks: []string{"contract-left.internal"}, StaleLiveLinksOverflow: true},
+		// A demo box's disk numbers (demo disk bound, slice 1), so
+		// metrics.demo_disk is exercised by the allowlist walk too.
+		DemoDisk: &status.DemoDisk{Data: &status.FilesystemRoom{FreeBytes: 1, Bytes: 2, FreeInodes: 3, Inodes: 4}, Run: &status.FilesystemRoom{FreeBytes: 5, Bytes: 6, FreeInodes: 7, Inodes: 8},
+			Builds: &status.DemoBuilds{Outputs: 9, OutputBytes: 10, At: time.Unix(11, 0), Backlog: 12, BacklogSince: time.Unix(13, 0)}},
 
 		ConfigGuard:   "bypassed (CARLOS_NO_SEALED_CONFIG)",
 		MemFrac:       &memFrac,

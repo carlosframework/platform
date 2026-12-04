@@ -88,11 +88,16 @@ func (s *apiSession) setUpdatePolicy(ctx context.Context, a apiAcct, app string,
 // appsSetRun is `carlos apps set` once its flags are checked and its session
 // resolved: the swap door when a swap flag was given, then the update policy
 // door when a policy flag was, then the app policy door when --egress-allow
-// or --size was, then the interactive door when --interactive was, with
-// lines for each. The first failure stops it.
-func appsSetRun(ctx context.Context, sess *apiSession, acct apiAcct, app string, swap *swapPolicyReq, policy updatePolicyReq, change *policyChange, interactive *bool) error {
-	if swap == nil && policy == nil && change == nil && interactive == nil {
+// or --size was, then the interactive door when --interactive or an
+// interactive policy flag was (appsSetInteractiveRun), with lines for each.
+// The first failure stops it. --interactive off with --interactive-passkey
+// off is refused before any request.
+func appsSetRun(ctx context.Context, sess *apiSession, acct apiAcct, app string, swap *swapPolicyReq, policy updatePolicyReq, change *policyChange, interactive *bool, ixPolicy *apiInteractivePolicyReq) error {
+	if swap == nil && policy == nil && change == nil && interactive == nil && ixPolicy == nil {
 		return errors.New(appsSetNothing)
+	}
+	if err := appsSetInteractivePair(interactive, ixPolicy); err != nil {
+		return err
 	}
 	if swap != nil {
 		got, err := sess.setSwapPolicy(ctx, acct, app, *swap)
@@ -138,19 +143,8 @@ func appsSetRun(ctx context.Context, sess *apiSession, acct apiAcct, app string,
 			return err
 		}
 	}
-	if interactive != nil {
-		got, err := sess.setInteractive(ctx, acct, app, *interactive)
-		if err != nil {
-			return fmt.Errorf(appsSetError, err)
-		}
-		if got != *interactive {
-			return fmt.Errorf(appsSetInteractiveMismatch, onOff(got))
-		}
-		if got {
-			fmt.Fprintf(stdout, appsSetInteractiveOn+"\n", app)
-		} else {
-			fmt.Fprintf(stdout, appsSetInteractiveOff+"\n", app)
-		}
+	if interactive != nil || ixPolicy != nil {
+		return appsSetInteractiveRun(ctx, sess, acct, app, interactive, ixPolicy)
 	}
 	return nil
 }

@@ -397,20 +397,41 @@ func verifyRestored(ctx context.Context, prefix, dir string, restore func(out st
 // harmless: it can only make a stale replica look current (a missed alarm),
 // never a current replica look stale (a false one).
 func ChangeCounter(path string) (uint32, error) {
+	h, err := ReadHeader(path)
+	return h.Counter, err
+}
+
+// Header is what the drills read from a SQLite file's header.
+type Header struct {
+	// Counter is the file change counter, bytes 24-27.
+	Counter uint32
+	// Mode is bytes 18 and 19, the file format write and read versions:
+	// 1 and 1 for a rollback journal, 2 and 2 for WAL.
+	Mode [2]byte
+}
+
+// sqliteSignature is the 16 bytes every SQLite database begins with.
+const sqliteSignature = "SQLite format 3\x00"
+
+// ReadHeader reads path's SQLite header in one read. Nothing in it is
+// evidence unless the file carries SQLite's whole 16-byte signature, which
+// SQLite itself requires. An error opening the file is returned as it is,
+// so os.IsNotExist sees it.
+func ReadHeader(path string) (Header, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return 0, err
+		return Header{}, err
 	}
 	defer f.Close()
 
 	var header [28]byte
 	if _, err := io.ReadFull(f, header[:]); err != nil {
-		return 0, fmt.Errorf("read header: %w", err)
+		return Header{}, fmt.Errorf("read header: %w", err)
 	}
-	if string(header[:15]) != "SQLite format 3" {
-		return 0, fmt.Errorf("not a SQLite database")
+	if string(header[:len(sqliteSignature)]) != sqliteSignature {
+		return Header{}, fmt.Errorf("not a SQLite database")
 	}
-	return binary.BigEndian.Uint32(header[24:28]), nil
+	return Header{Counter: binary.BigEndian.Uint32(header[24:28]), Mode: [2]byte{header[18], header[19]}}, nil
 }
 
 // HasReplica reports whether the host at s3://bucket/prefix has a replica

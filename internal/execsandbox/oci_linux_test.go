@@ -198,3 +198,37 @@ func TestBundleSkeletonAncestorRefusal(t *testing.T) {
 		t.Fatal("rewrote symlink skeleton ancestor")
 	}
 }
+
+// F4 round 1: root makes each container's runsc state directory before
+// the unit binds it, private to root, and refuses one it did not make so.
+func TestStateDirectory(t *testing.T) {
+	store := bundleStoreFixture(t)
+	root := filepath.Join(t.TempDir(), "carlos-runsc")
+	if err := store.ensureState(root, "run-a"); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{root, filepath.Join(root, "run-a")} {
+		st, err := os.Lstat(p)
+		if err != nil || !st.IsDir() || st.Mode().Perm() != 0700 {
+			t.Fatalf("%s: %v %v", p, st, err)
+		}
+	}
+	if err := store.ensureState(root, "run-a"); err != nil {
+		t.Fatal("existing private directory refused", err)
+	}
+	if err := os.Chmod(filepath.Join(root, "run-a"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if store.ensureState(root, "run-a") == nil {
+		t.Fatal("accepted a widened state directory")
+	}
+	if err := os.Symlink("/", filepath.Join(root, "run-b")); err != nil {
+		t.Fatal(err)
+	}
+	if store.ensureState(root, "run-b") == nil {
+		t.Fatal("followed a planted link")
+	}
+	if store.ensureState(root, "../x") == nil {
+		t.Fatal("accepted an invalid ID")
+	}
+}

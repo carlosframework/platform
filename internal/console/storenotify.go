@@ -51,22 +51,26 @@ func (s *Server) storeNotificationRecipients() (*alertRun, error) {
 		return nil, fmt.Errorf("operators: %w", err)
 	}
 	fleet := make(map[string]bool, len(operators))
+	// Stored rows exactly as they are (identity.go): a legacy non-canonical
+	// operator row is not re-canonicalised into its lower-case twin.
 	for _, address := range operators {
-		fleet[strings.ToLower(strings.TrimSpace(address))] = true
+		if isCanonicalIdentity(address) {
+			fleet[address] = true
+		}
 	}
 	configured := make([]string, 0, len(s.cfg.StoreOperators))
 	for _, address := range s.cfg.StoreOperators {
-		address = strings.ToLower(strings.TrimSpace(address))
-		if fleet[address] {
-			configured = append(configured, address)
+		if c, ok := canonicalIdentity(address); ok && fleet[c] {
+			configured = append(configured, c)
 		}
 	}
 	return s.grantRecipients(configured)
 }
 
 func (s *Server) notifyStoreDecided(account string, e *objstore.Entitlement) {
-	address := strings.ToLower(strings.TrimSpace(e.Applied.By))
-	run, err := s.grantRecipients([]string{address})
+	// The By of a stored record is a principal: used exactly (grantRecipients
+	// skips it when it is not canonical).
+	run, err := s.grantRecipients([]string{e.Applied.By})
 	if err != nil {
 		log.Printf("console: store decision %s: recipient: %v", account, err)
 		return

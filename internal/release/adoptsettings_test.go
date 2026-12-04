@@ -162,7 +162,7 @@ func TestAPreFeatureBuildIsRecoveredFromAStagedCopy(t *testing.T) {
 	if v, _ := LiveVersion(opt, "a.example.com"); v == "v1" {
 		t.Fatal("recovered with neither a record nor a staged copy")
 	}
-	if _, err := ensureStaged(ctx, s, opt, "bab", "km", "v1", "seed"); err != nil { // the box already had it
+	if _, err := ensureStagedChecked(ctx, s, opt, "bab", "km", "v1", "seed", stageCheck{}); err != nil { // the box already had it
 		t.Fatal(err)
 	}
 	// A staged copy whose bytes changed since it was verified recovers nothing.
@@ -679,7 +679,7 @@ func TestNextConsumed(t *testing.T) {
 // earlier pass would have.
 func installAt(t *testing.T, s Store, opt, host, ver string) {
 	t.Helper()
-	if _, err := ensureStaged(context.Background(), s, opt, "bab", "km", ver, host); err != nil {
+	if _, err := ensureStagedChecked(context.Background(), s, opt, "bab", "km", ver, host, stageCheck{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := pointLive(opt, host, "bab", ver, "km"); err != nil {
@@ -909,7 +909,7 @@ func TestAVerifiedLocalCopyNeedsNoRemoteEvidence(t *testing.T) {
 				t.Fatal("bytes were downloaded without remote evidence")
 			}
 			// The box's verified copy (staged earlier, sibling beside it).
-			if _, err := ensureStaged(ctx, base, opt, "bab", "km", "v1", "seed"); err != nil {
+			if _, err := ensureStagedChecked(ctx, base, opt, "bab", "km", "v1", "seed", stageCheck{}); err != nil {
 				t.Fatal(err)
 			}
 			m, err := stageAuthorized(ctx, s, pub, opt, "bab", "km", "v1", "a.example.com", stageCheck{})

@@ -11,3 +11,4 @@ wp-db-run	Database query and pull, non-interactive run, and door keys in the con
 wp-terminal	A browser terminal for run -it and console	741
 wp-import	Instance import through the console	742
 wp-platform-customers	The platform account's Customers section (platform accounts slice 3)	1289
+wp-instance-usage	Usage by instance in the console	1536

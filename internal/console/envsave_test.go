@@ -261,7 +261,6 @@ func TestEnvSaveRefusalsPersonCopy(t *testing.T) {
 	// sealed bound; a keyless fleet takes none.
 	fleet := func(t *testing.T, code string, withKey bool, edit func(url.Values, skFleetKey, *consoleFixture)) (int, string, *consoleFixture) {
 		t.Helper()
-		appconfig.SetBoundSealing(false)
 		fx, _, k := skFleetShop(t, code, withKey)
 		c := signInPaul(t, fx)
 		_, _, page := get(t, c, fx.u("/apps/shop/settings/environments"))
@@ -316,7 +315,6 @@ func TestEnvSaveRefusalsPersonCopy(t *testing.T) {
 }
 
 func TestEnvSaveSealedToChecked(t *testing.T) {
-	appconfig.SetBoundSealing(false)
 	fx, _, k := skFleetShop(t, "code-envsave-sealedto", true)
 	c := signInPaul(t, fx)
 	_, _, page := get(t, c, fx.u("/apps/shop/settings/environments"))

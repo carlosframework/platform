@@ -132,7 +132,7 @@ func TestEveryRefusalWritesOneRefusedRow(t *testing.T) {
 			ixPutRecord(t, fx, provision.Record{Host: ixHost, Channel: "stable", Region: "uk", Seed: &provision.SeedSource{Kind: seeds.KindImport, State: seeds.StatePlaced}})
 		}, status: http.StatusConflict, msg: runImportMsg(ixHost)},
 		{name: "a live marker", setup: func(t *testing.T, fx *interactiveFx) { ixPutRecord(t, fx, *busy(fx)) },
-			status: http.StatusConflict, msg: ixHost + " already has an interactive session open, started by bob@keymail.dev"},
+			status: http.StatusConflict, msg: ixBusy(ixHost, "bob@keymail.dev")},
 
 		// After the upgrade: End refused.
 		{name: "malformed open", open: &interactive.Open{Schema: 2, Argv: []string{"sh"}}, msg: interactiveMalformedMsg},
@@ -155,7 +155,7 @@ func TestEveryRefusalWritesOneRefusedRow(t *testing.T) {
 			ixCutover(t, fx)
 		}, open: &argv, argv: argv.Argv, msg: interactiveFailedMsg},
 		{name: "admission: busy", setup: afterChecks(busy), open: &argv, argv: argv.Argv, refused: interactive.RefusedBusy,
-			msg: ixHost + " already has an interactive session open, started by bob@keymail.dev"},
+			msg: ixBusy(ixHost, "bob@keymail.dev")},
 		{name: "admission: moving", setup: afterChecks(func(*interactiveFx) *provision.Record {
 			return &provision.Record{Host: ixHost, Channel: "stable", Region: "uk", Move: &provision.MoveState{ID: "mv_1", To: "ie"}}
 		}), open: &argv, argv: argv.Argv, msg: runMovingMsg(ixHost)},

@@ -47,9 +47,8 @@ func nonceFor(index uint64, last bool) ([]byte, []byte) {
 // Seal encrypts plain into w under a fresh 256-bit data key and returns
 // the data key sealed with appconfig.SealBound (a v2 envelope bound to b,
 // with its own fresh ephemeral key and nonce) and the sha256 of what it
-// wrote. Never deterministic. SealBound, not appconfig.Seal: Seal writes
-// unbound v1 envelopes unless the process turned bound sealing on, and the
-// host agent never does (F4).
+// wrote. Never deterministic. SealBound by name (F4): when this was written
+// appconfig.Seal still wrote unbound v1 envelopes by default.
 func Seal(plain io.Reader, pub *ecdh.PublicKey, b appconfig.Binding, w io.Writer) (sealedDataKey, sealedSHA string, err error) {
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {

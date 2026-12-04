@@ -5,6 +5,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"log"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,7 +47,10 @@ import (
 // 404.
 type interactiveHub struct {
 	// journal limits the door's unaudited journal lines (apiinteractive.go).
-	journal       journalOnce
+	journal journalOnce
+	// wake wakes a door waiting on a session approval when the approve
+	// page moves it (approvalWake).
+	wake          approvalWake
 	mu            sync.Mutex
 	byID          map[string]*hubSession // reserved or active
 	sessionByHost map[string]string      // host -> its active session's id
@@ -96,9 +103,31 @@ type interactiveHub struct {
 	beforeHandoff  func(id string)
 	// beforeEndWrites runs in a session's end step, before its writes.
 	beforeEndWrites func(id string)
+	// approvalPollFor, when not 0, replaces approvalPollEvery, the door's
+	// backstop re-read of a waiting approval. beforeRecheck runs in a gated
+	// door once its wait has ended with the approval ready (or moot), just
+	// before step 7's re-check, with the approval's id hash and the CLI's
+	// leg.
+	// afterConsume runs once step 7's consume has committed, and afterGate
+	// as a gated door hands an admitted session on to the admission, each
+	// with the approval's id hash and the CLI's leg.
+	approvalPollFor time.Duration
+	beforeRecheck   func(hash string, leg *cliLeg)
+	afterConsume    func(hash string, leg *cliLeg)
+	afterGate       func(hash string, leg *cliLeg)
+	// appLimit, when not 0, replaces the app limit of every session that
+	// has one (hubSession.limit); a session with none keeps limit().
+	// attachClock, when set, replaces time.Now for the splice's attach
+	// stamp, so a test can stand an Open write to the box that took longer
+	// than the app limit in for a slow one.
+	appLimit    time.Duration
+	attachClock func() time.Time
 	// endRowCheck, when set, runs before each end-row lookup; an error it
 	// returns fails the lookup there.
 	endRowCheck func(id string) error
+	// clock, when set, replaces time.Now for a session's since (reserve)
+	// and for how long ago that was (busyMsg).
+	clock func() time.Time
 
 	// onChange, when set, runs under h.mu after every call that may change
 	// what the hub holds of an id (reserve, activate, release, an attach
@@ -118,9 +147,21 @@ type hubSession struct {
 	// account is the session's account, for its audit rows.
 	account   *Account
 	tokenHash [32]byte
-	// open is the Open exactly as the CLI sent it (rev 2: never rewritten,
-	// Process kept), which is what the box gets.
+	// open is the Open as the CLI sent it (rev 2: never rewritten, Process
+	// kept), which is what the box gets, with Approve stripped (it is the
+	// console's business, not the box's: passkey gate spec §7.1).
 	open interactive.Open
+	// approval is the passkey approval this session spent, for its
+	// interactive-start row; nil when the app's policy needed none.
+	approval *SessionApproval
+	// limit is the app's session limit as the session was admitted with it
+	// (passkey gate spec §7.6), timed from the box's attach; 0 is none, and
+	// the splice keeps the hub's limit().
+	limit time.Duration
+	// endAttached is when the box attached, set only when the session ended
+	// at its app limit and the box sent no End in time: the end row records
+	// it, and Started stays unknown.
+	endAttached time.Time
 	// argv is the resolved command, for the audit row only: open.Argv, or
 	// for the console process the command its manifest declares.
 	argv    []string
@@ -141,6 +182,9 @@ type hubSession struct {
 	// cliLeg is the CLI connection's single reader, which the waiting
 	// session hands to the splice.
 	cliLeg *cliLeg
+	// since is when the hub reserved the id: when the session opened, as
+	// the busy refusal and `carlos apps interactive` say it (#1678).
+	since time.Time
 }
 
 // boxConn is a box's attached connection: the box door builds it and waits
@@ -171,6 +215,21 @@ func newConsoleBootID() string {
 		panic("console: no random source for the boot id: " + err.Error())
 	}
 	return hex.EncodeToString(b[:])
+}
+
+// startBoot mints this console process's boot id and cancels every live
+// session approval an earlier process holds: its door went with that
+// process (passkey gate spec §7.2 step 5), so it can never be approved, and
+// it never counts against this process's cap. Best effort: the cap counts
+// this boot's rows only, and the approve page shows another boot's row as a
+// terminal that has gone.
+func startBoot(st *Store) string {
+	boot := newConsoleBootID()
+	// At start, before any request: there is no caller's context to pass on.
+	if err := st.CancelOtherBootApprovals(context.Background(), boot, time.Now()); err != nil {
+		log.Printf("console: could not cancel the session approvals of earlier console processes: %v", err)
+	}
+	return boot
 }
 
 // window is the pickup window this hub gives a session.
@@ -212,14 +271,70 @@ func (h *interactiveHub) changedLocked() {
 // reserve holds sess's id, not yet active: before the grant and the
 // admission, so the marker is live from the moment its CAS lands.
 func (h *interactiveHub) reserve(sess *hubSession) {
+	now := h.now()
 	h.mu.Lock()
 	sess.active = false
+	if sess.since.IsZero() {
+		sess.since = now
+	}
 	h.byID[sess.id] = sess
 	h.changedLocked()
 	h.mu.Unlock()
 	if h.afterReserve != nil {
 		h.afterReserve(sess.id)
 	}
+}
+
+// now is the hub's clock: time.Now, or the clock seam.
+func (h *interactiveHub) now() time.Time {
+	if h.clock != nil {
+		return h.clock()
+	}
+	return time.Now()
+}
+
+// sinceOf is when the session id held here (reserved or active) opened.
+// It is false for an id the hub does not hold, or holds with no since.
+func (h *interactiveHub) sinceOf(id string) (time.Time, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	sess, ok := h.byID[id]
+	if !ok || sess.since.IsZero() {
+		return time.Time{}, false
+	}
+	return sess.since, true
+}
+
+// openSession is one session open on an app, as `carlos apps interactive`
+// lists it.
+type openSession struct {
+	Host, By string
+	Since    time.Time
+}
+
+// openSessions is every active session this hub holds on account acct's
+// app, by instance and then by since: the app's live sessions, since a
+// marker is live only while the console that admitted it holds its id
+// (live). A reserved id is left out: its admission may still be refused,
+// and listing it would show two sessions on one instance (Fable R1 P2-1).
+// The cost is the moment between the record CAS and activate, when a
+// session is live but not yet listed.
+func (h *interactiveHub) openSessions(acct, app string) []openSession {
+	h.mu.Lock()
+	out := []openSession{}
+	for _, sess := range h.byID {
+		if sess.active && sess.acct == acct && sess.app == app {
+			out = append(out, openSession{Host: sess.host, By: sess.by, Since: sess.since})
+		}
+	}
+	h.mu.Unlock()
+	slices.SortFunc(out, func(a, b openSession) int {
+		if c := strings.Compare(a.Host, b.Host); c != 0 {
+			return c
+		}
+		return a.Since.Compare(b.Since)
+	})
+	return out
 }
 
 // activate makes a reserved id active. It is false for an id that was never
@@ -479,14 +594,18 @@ type ixFrame struct {
 	written chan error
 }
 
-// cliLeg is the CLI connection's single reader, as the waiting session runs
-// it (awaitBox): in carries each frame, gone closes when Receive fails (the
-// connection is done), and lost, once not 0, is the read deadline the
-// reader sets after every frame.
+// cliLeg is the CLI connection's single reader (readCLI), started by the
+// approval wait on a gated app and otherwise by awaitBox. Until spliced is
+// set, alive carries keepalives (at most one waiting) and every other frame
+// is dropped, so the reader never blocks; once it is set, in carries each
+// frame. gone closes when Receive fails (the connection is done), and lost,
+// once not 0, is the read deadline the reader sets after every frame.
 type cliLeg struct {
-	in   <-chan ixFrame
-	gone <-chan struct{}
-	lost *atomic.Int64
+	in      <-chan ixFrame
+	alive   <-chan struct{}
+	gone    <-chan struct{}
+	lost    *atomic.Int64
+	spliced *atomic.Bool
 }
 
 // legWriter is one leg's only writer: one goroutine, one frame at a time,
@@ -581,13 +700,36 @@ func (h *interactiveHub) aliveLost() time.Duration {
 	return interactive.KeepaliveLost
 }
 
-// limit is how long a spliced session may run: the run design's maximum
-// duration and a minute, after which the console ends it.
+// limit is how long a spliced session with no app limit may run: the run
+// design's maximum duration and a minute, after which the console ends it.
 func (h *interactiveHub) limit() time.Duration {
 	if h.maxDuration > 0 {
 		return h.maxDuration
 	}
 	return interactive.MaxDuration + time.Minute
+}
+
+// sessionLimit is how long sess may run spliced, and whether that is its
+// app's limit: the app's when it has one, else limit(), exactly as before
+// app limits (passkey gate spec §7.6).
+func (h *interactiveHub) sessionLimit(sess *hubSession) (time.Duration, bool) {
+	if sess.limit <= 0 {
+		return h.limit(), false
+	}
+	if h.appLimit > 0 {
+		return h.appLimit, true
+	}
+	return sess.limit, true
+}
+
+// appLimitDetail is the End Detail of a session ended at its app's limit:
+// the app's limit in words, for the CLI's sentence.
+func appLimitDetail(app string, limit time.Duration) string {
+	words := fmt.Sprintf("%d-minute", int(limit/time.Minute))
+	if limit%time.Hour == 0 {
+		words = fmt.Sprintf("%d-hour", int(limit/time.Hour))
+	}
+	return fmt.Sprintf(copyIxAppLimit, app, words)
 }
 
 // hangupWaitFor is how long a hung-up box has to send its End.
@@ -643,6 +785,13 @@ func (h *interactiveHub) splice(ctx context.Context, sess *hubSession, box *boxC
 		}
 		return e
 	}
+	attached := time.Now().UTC()
+	if h.attachClock != nil {
+		attached = h.attachClock().UTC()
+	}
+	// From here the CLI's reader hands every frame to the splice, which
+	// takes them below; until now it dropped all but keepalives (readCLI).
+	sess.cliLeg.spliced.Store(true)
 	toCLI = startLegWriter(sess.cli, lost, stop)
 	toBox = startLegWriter(box.ws, lost, stop)
 	open, _ := json.Marshal(sess.open)
@@ -702,9 +851,9 @@ func (h *interactiveHub) splice(ctx context.Context, sess *hubSession, box *boxC
 		}
 	}()
 
-	// hangUp ends the session from the console's side: End e to the box,
-	// then its End within the wait, if it sends one.
-	hangUp := func(e interactive.End) interactive.End {
+	// hangUpFrom ends the session from the console's side: End e to the
+	// box, then its End within the wait, if it sends one (fromBox).
+	hangUpFrom := func(e interactive.End) (_ interactive.End, fromBox bool) {
 		e.Ended = time.Now().UTC()
 		raw, _ := json.Marshal(e)
 		if toBox.sendWait(interactive.KindEnd, raw) {
@@ -712,13 +861,17 @@ func (h *interactiveHub) splice(ctx context.Context, sess *hubSession, box *boxC
 			defer wait.Stop()
 			select {
 			case got := <-boxEnd:
-				return stamp(got)
+				return stamp(got), true
 			case <-boxGone:
 			case <-toBox.dead:
 			case <-wait.C:
 			}
 		}
-		return stamp(e)
+		return stamp(e), false
+	}
+	hangUp := func(e interactive.End) interactive.End {
+		got, _ := hangUpFrom(e)
+		return got
 	}
 	// boxLost settles a box leg that failed: its End, if its reader had one.
 	boxLost := func() interactive.End {
@@ -729,7 +882,13 @@ func (h *interactiveHub) splice(ctx context.Context, sess *hubSession, box *boxC
 		}
 		return stamp(interactive.End{Reason: interactive.EndLost})
 	}
-	limit := time.NewTimer(h.limit())
+	limitAfter, appLimit := h.sessionLimit(sess)
+	if appLimit {
+		// The app's limit runs from the attach (spec §7.6), not from after
+		// the Open write to the box: what that write took comes off it.
+		limitAfter = time.Until(attached.Add(limitAfter))
+	}
+	limit := time.NewTimer(limitAfter)
 	defer limit.Stop()
 	tick := time.NewTicker(every)
 	defer tick.Stop()
@@ -755,6 +914,20 @@ func (h *interactiveHub) splice(ctx context.Context, sess *hubSession, box *boxC
 			toCLI.shut()
 			return hangUp(interactive.End{Reason: interactive.EndHangup})
 		case <-limit.C:
+			if appLimit {
+				// The app's limit (spec §7.6) ends through the hangup path:
+				// the box's End, with its Started, is the session's; with
+				// none in time, Started stays unknown and the end row
+				// records the attach instead. The CLI's End names the limit.
+				e, fromBox := hangUpFrom(interactive.End{Reason: interactive.EndLimit})
+				if !fromBox {
+					e.Started, sess.endAttached = time.Time{}, attached
+				}
+				if e.Reason == interactive.EndLimit {
+					e.Detail = appLimitDetail(sess.app, sess.limit)
+				}
+				return e
+			}
 			e := interactive.End{Reason: interactive.EndLimit, Ended: time.Now().UTC()}
 			raw, _ := json.Marshal(e)
 			toBox.sendWait(interactive.KindEnd, raw)
@@ -766,4 +939,52 @@ func (h *interactiveHub) splice(ctx context.Context, sess *hubSession, box *boxC
 			toBox.offer()
 		}
 	}
+}
+
+// approvalWake is the in-process wake-up of a door waiting on a session
+// approval (interactive passkey gate spec §7.2 step 6). The door registers
+// the approval's id hash when it makes the row and drops it when its wait
+// ends, on any exit; the approve page notifies the hash after a transition
+// lands (approve, owner approve, deny). Each registration has a channel
+// with room for one signal, so a notify never blocks and a burst of them
+// wakes the door once; a notify with nobody registered is dropped, and the
+// door's periodic re-read is the backstop. The zero value is ready to use.
+type approvalWake struct {
+	mu sync.Mutex
+	ch map[string]chan struct{}
+}
+
+// register returns the channel a notify of hash signals, making it if it
+// is not registered yet.
+func (a *approvalWake) register(hash string) <-chan struct{} {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.ch == nil {
+		a.ch = map[string]chan struct{}{}
+	}
+	c, ok := a.ch[hash]
+	if !ok {
+		c = make(chan struct{}, 1)
+		a.ch[hash] = c
+	}
+	return c
+}
+
+// notify signals hash's waiter, if one is registered.
+func (a *approvalWake) notify(hash string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if c, ok := a.ch[hash]; ok {
+		select {
+		case c <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// drop forgets hash's registration.
+func (a *approvalWake) drop(hash string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.ch, hash)
 }

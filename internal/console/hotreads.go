@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"slices"
@@ -9,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 )
@@ -98,6 +100,9 @@ var errNoListMod = errors.New("console: the store cannot list modification times
 type prefetchStore struct {
 	release.Store
 	dryBody []byte
+	// dryFor, when set, answers the dry pass per key instead of dryBody:
+	// for a reader that accepts a body silently only under its own key.
+	dryFor func(key string) []byte
 	// limit is the most bytes the reader accepts for key, 0 for no limit.
 	limit func(key string) int64
 
@@ -200,6 +205,9 @@ func (p *prefetchStore) Get(ctx context.Context, key string) ([]byte, string, er
 	if p.dry {
 		p.asked = append(p.asked, key)
 		p.mu.Unlock()
+		if p.dryFor != nil {
+			return p.dryFor(key), "", nil
+		}
 		return slices.Clone(p.dryBody), "", nil
 	}
 	pg, ok := p.pending[key]
@@ -316,7 +324,13 @@ func readConcurrently[T any](ctx context.Context, st release.Store, dryBody []by
 
 // readConcurrentlyStats is readConcurrently, and what it held.
 func readConcurrentlyStats[T any](ctx context.Context, st release.Store, dryBody []byte, limit func(key string) int64, read func(release.Store) T) (T, prefetchStats) {
-	p := &prefetchStore{Store: st, dryBody: dryBody, limit: limit, dry: true,
+	return readConcurrentlyStatsFor(ctx, st, dryBody, nil, limit, read)
+}
+
+// readConcurrentlyStatsFor is readConcurrentlyStats with the dry pass's
+// body chosen per key by dryFor when it is set.
+func readConcurrentlyStatsFor[T any](ctx context.Context, st release.Store, dryBody []byte, dryFor func(key string) []byte, limit func(key string) int64, read func(release.Store) T) (T, prefetchStats) {
+	p := &prefetchStore{Store: st, dryBody: dryBody, dryFor: dryFor, limit: limit, dry: true,
 		lists: map[string]listed{}, dirs: map[string]listed{}, mods: map[string]listedMod{}, pending: map[string]*pendingGet{},
 		window: make(chan struct{}, readConcurrency)}
 	read(p)
@@ -374,30 +388,68 @@ func boxReportKeyLimit(key string) int64 {
 // skips and the same completeness. "{}" decodes to an empty report, which
 // LoadBoxesComplete keeps without logging.
 func loadBoxesConcurrently(ctx context.Context, st release.Store) ([]status.Box, bool, error) {
+	return loadBoxesBounded(ctx, st, false)
+}
+
+// loadBoxesUnaged is loadBoxesConcurrently without the status listing's
+// one-day horizon: every report listed is read, however long ago it was
+// written (the resolved-latest floor, hunt H3-M9). Only the listing changes.
+// unagedStore wraps the prefetch store inside the read, so the horizon's
+// ListMod is hidden from status alone, while every body is still read by
+// the prefetch through the real store's Open, cut at boxReportCap and one
+// byte (round 2: wrapping the real store instead would hide its Open too,
+// and OpenObject would fall back to a whole-object Get).
+func loadBoxesUnaged(ctx context.Context, st release.Store) ([]status.Box, bool, error) {
+	return loadBoxesBounded(ctx, st, true)
+}
+
+func loadBoxesBounded(ctx context.Context, st release.Store, unaged bool) ([]status.Box, bool, error) {
 	type out struct {
 		boxes    []status.Box
 		complete bool
 		err      error
 	}
 	o := readConcurrently(ctx, st, []byte("{}"), boxReportLimit, func(s release.Store) out {
+		if unaged {
+			s = unagedStore{s}
+		}
 		b, c, err := status.LoadBoxesComplete(ctx, s)
 		return out{b, c, err}
 	})
 	return o.boxes, o.complete, o.err
 }
 
+// unagedStore hides a store's ListMod, so status.LoadBoxesComplete lists
+// every report rather than only those written in the last day (status's
+// statusListingHorizon, which lists whole a store that is not a
+// release.ModLister). It hides every other optional method too, Open among
+// them, so it wraps only the prefetch store, whose Get is the bounded read
+// (loadBoxesUnaged); never a store whose Get reads whole objects.
+type unagedStore struct{ release.Store }
+
 // readEdgesSnapshotConcurrently is readEdgesSnapshot with the edges files
 // read concurrently: the same listing, files and skips. The dry body is
-// the smallest versioned edges file, which the snapshot keeps without
-// logging.
+// the smallest versioned edges file naming the box its key names, which
+// the snapshot keeps without logging (it skips, and logs, a body naming
+// another box: hunt H3-M4).
 func readEdgesSnapshotConcurrently(ctx context.Context, st release.Store) (edgesSnapshot, error) {
 	type out struct {
 		snap edgesSnapshot
 		err  error
 	}
-	o := readConcurrently(ctx, st, []byte(`{"v":1,"box":"-"}`), nil, func(s release.Store) out {
+	o, _ := readConcurrentlyStatsFor(ctx, st, nil, edgesDryBody, nil, func(s release.Store) out {
 		snap, err := readEdgesSnapshot(ctx, s)
 		return out{snap, err}
 	})
 	return o.snap, o.err
+}
+
+// edgesDryBody is the smallest versioned edges file for key's box.
+func edgesDryBody(key string) []byte {
+	box, ok := edgesfile.BoxFromKey(key)
+	if !ok {
+		box = "-"
+	}
+	raw, _ := json.Marshal(map[string]any{"v": 1, "box": box})
+	return raw
 }

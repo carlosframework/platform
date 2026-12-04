@@ -134,14 +134,14 @@ func TestElectionRefusesAHostEntryThatDoesNotDecode(t *testing.T) {
 }
 
 // TestReadSnapshotKeepsEachFilesKey: the election orders files by the key
-// they were read from, which need not match the box field.
+// they were read from.
 func TestReadSnapshotKeepsEachFilesKey(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
 	ctx := context.Background()
-	if _, err := s.Put(ctx, Prefix+"aaa.json", []byte(`{"v":1,"box":"zed","eip":"192.0.2.1","hosts":{"shop.example.com":{"role":"home"}}}`), ""); err != nil {
+	if _, err := s.Put(ctx, Prefix+"zzz.json", []byte(`{"v":1,"box":"zzz","eip":"192.0.2.1","hosts":{"shop.example.com":{"role":"home"}}}`), ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Put(ctx, Prefix+"zzz.json", []byte(`{"v":1,"box":"amy","eip":"192.0.2.2","hosts":{"shop.example.com":{"role":"home"}}}`), ""); err != nil {
+	if _, err := s.Put(ctx, Prefix+"aaa.json", []byte(`{"v":1,"box":"aaa","eip":"192.0.2.2","hosts":{"shop.example.com":{"role":"home"}}}`), ""); err != nil {
 		t.Fatal(err)
 	}
 	snap, err := ReadSnapshot(ctx, s)
@@ -149,7 +149,7 @@ func TestReadSnapshotKeepsEachFilesKey(t *testing.T) {
 		t.Fatalf("ReadSnapshot = %+v, %v", snap, err)
 	}
 	for _, f := range snap.Files {
-		if want := map[string]string{"zed": Prefix + "aaa.json", "amy": Prefix + "zzz.json"}[f.Box]; f.Key != want {
+		if want := Key(f.Box); f.Key != want {
 			t.Errorf("%s: Key = %q, want %q", f.Box, f.Key, want)
 		}
 	}
@@ -157,7 +157,26 @@ func TestReadSnapshotKeepsEachFilesKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := won["shop.example.com"].Box; got != "zed" {
-		t.Errorf("unstamped duplicates elect %q, want zed, the first file in key order", got)
+	if got := won["shop.example.com"].Box; got != "aaa" {
+		t.Errorf("unstamped duplicates elect %q, want aaa, the first file in key order", got)
+	}
+}
+
+// TestReadSnapshotSkipsABodyNamingAnotherBox: a body is read only under its
+// own box's key (hunt H3-M4), as the edge reads it. One whose box field
+// names another box is skipped and leaves the snapshot incomplete, like a
+// body that will not parse, so nothing is concluded from it.
+func TestReadSnapshotSkipsABodyNamingAnotherBox(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	if _, err := s.Put(ctx, Prefix+"aaa.json", []byte(`{"v":1,"box":"aaa","eip":"192.0.2.1","hosts":{}}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(ctx, Prefix+"zzz.json", []byte(`{"v":1,"box":"amy","eip":"192.0.2.2","hosts":{"shop.example.com":{"role":"home"}}}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := ReadSnapshot(ctx, s)
+	if err != nil || snap.Complete || len(snap.Files) != 1 || snap.Files[0].Box != "aaa" {
+		t.Fatalf("ReadSnapshot = %+v, %v; want only aaa's file, incomplete", snap, err)
 	}
 }

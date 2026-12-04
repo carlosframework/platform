@@ -466,7 +466,7 @@ func TestRecoverUnitGatesPrevOnGenerations(t *testing.T) {
 			os.WriteFile(prev, []byte("#!/bin/sh\ncase \"$1 $2\" in\n'system apply') echo prev > '"+receipt+"';;\n*) exit 0;;\nesac\n"), 0o755)
 			cmd := strings.ReplaceAll(command, "/opt/carlos/carlos.prev", prev)
 			cmd = strings.ReplaceAll(cmd, "/opt/carlos/carlos", current)
-			for _, p := range []string{"/opt/carlos/system/guard/carlos", "/var/lib/carlos-claims/authority/exec/census.json", "/opt/carlos/system/guard/moves", "/data/.moves/floor.min-release", "/data/.moves/seeds-floor.min-release"} {
+			for _, p := range []string{"/opt/carlos/system/guard/carlos", "/var/lib/carlos-claims/authority/exec/census.json", "/opt/carlos/system/guard/moves", "/data/.moves/floor.min-release", "/data/.moves/floor.json", "/opt/carlos/moves-floor.min-release", "/data/.moves/seeds-floor.min-release", "/data/.moves/seeds-floor.json", "/opt/carlos/seeds-floor.min-release"} {
 				cmd = strings.ReplaceAll(cmd, p, filepath.Join(root, "absent", filepath.Base(p)))
 			}
 			journal := filepath.Join(root, "journal")

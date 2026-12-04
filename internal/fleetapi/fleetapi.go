@@ -181,6 +181,14 @@ func (s *store) Open(ctx context.Context, key string) (io.ReadCloser, string, er
 
 var _ release.Opener = (*store)(nil)
 
+// AccountScopedListDirs: the door scopes a box to its own account, and its
+// ListDirs("apps/") is that account's app directories (storedoor.go,
+// aclListScope), so record readers walk the account per app rather than
+// list every key under it, logs included (provision.listDoorApps, #1682).
+func (s *store) AccountScopedListDirs() bool { return true }
+
+var _ release.AccountListDirs = (*store)(nil)
+
 // absentHeader is the door's mark on a 404 that means "absent" rather than
 // "refused" (internal/edge/storedoor.go, storeAbsentHeader). The door sets it
 // only on a GET of an app policy key it would have served.

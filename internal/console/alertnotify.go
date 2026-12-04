@@ -224,6 +224,13 @@ var alertCopy = map[string]string{
 	"rule.verify_coverage.how_long":   alerting.BoxRuleText["verify_coverage"].HowLong,
 	"rule.verify_coverage.what_to_do": alerting.BoxRuleText["verify_coverage"].WhatToDo,
 
+	// The backhaul refusal rule (#1535): every line is alerting's.
+	"rule.backhaul_shed.title":      alerting.BackhaulShedTitle,
+	"rule.backhaul_shed.what":       alerting.BackhaulShedWhat,
+	"rule.backhaul_shed.what.none":  alerting.BackhaulShedWhatNone,
+	"rule.backhaul_shed.how_long":   alerting.BackhaulShedHowLong,
+	"rule.backhaul_shed.what_to_do": alerting.BackhaulShedWhatToDo,
+
 	"rule.box_silent.title":      "Box silent",
 	"rule.box_silent.what":       "%s has stopped reporting.",
 	"rule.box_silent.what.none":  "A box has stopped reporting.",
@@ -256,6 +263,14 @@ var alertCopy = map[string]string{
 	"rule.mailer_unarmed.what.none":  "A server hosting an app that sends mail through its mailer has a mailer that isn't working: no key, a key it can't load, missing regions, or a key AWS refuses.",
 	"rule.mailer_unarmed.how_long":   "That app's mail fails on this server until its mailer works.",
 	"rule.mailer_unarmed.what_to_do": "Check the server's mailer: its key file, its regions and its log. The mailer runbook's arming step says how.",
+
+	// Approved by Paul's copy review 2026-11-28 (gVisor flagship plan, slice 2.3). So is
+	// rules.when.demo_sandbox in alertpages.go.
+	"rule.demo_sandbox.title":      "Demo sandbox mismatch",
+	"rule.demo_sandbox.what":       "%s can't confirm it runs demos in the intended sandbox. It runs another one, its sandbox is unset or blocked, or its report is missing or out of date.",
+	"rule.demo_sandbox.what.none":  "A demo box can't confirm it runs demos in the intended sandbox. It runs another one, its sandbox is unset or blocked, or its report is missing or out of date.",
+	"rule.demo_sandbox.how_long":   "Until it is fixed, that box may run demos outside the intended sandbox, or run none.",
+	"rule.demo_sandbox.what_to_do": "Read the box's exec-sandbox line in carlos status --layout. Set CARLOS_EXEC_SANDBOX in its host.env to match, or change the intent with carlos system demos sandbox-intent.",
 
 	"rule.seal_key.title":      "Connector key",
 	"rule.seal_key.what":       "Slack and webhook connectors cannot send because the %s cannot open the key that protects their addresses.",

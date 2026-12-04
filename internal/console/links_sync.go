@@ -176,6 +176,11 @@ func (s *Server) linkSyncPass(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("link %s: finish unlink: %w", id, err))
 		}
 	}
+	// Public shares past their life, or switched off, or whose creator
+	// left (shares.go).
+	if err := s.shareSweep(ctx, time.Now()); err != nil {
+		errs = append(errs, err)
+	}
 	// Member removals' door-key follow-up rides the same cadence
 	// (memberrevoke.go): each row retries until its publishes land.
 	if err := s.drainMemberRevocations(ctx, 0); err != nil {

@@ -356,7 +356,10 @@ func TestInviteWindowCountsUndeliveredInvites(t *testing.T) {
 // ValidAddress lets through strings an SES To header reads as more than one
 // recipient, or as a display name. The invite takes one bare address.
 func TestInviteRefusesAnythingButOneBareAddress(t *testing.T) {
-	for _, to := range []string{"a@x.com,b@y.com", "x<v@y.com>"} {
+	// The last two are fold twins of ASCII identities (H4-M11): U+017F folds
+	// to "s" under EqualFold, and strings.ToLower turns the Kelvin sign into
+	// "k". The identity contract refuses non-ASCII rather than mapping them.
+	for _, to := range []string{"a@x.com,b@y.com", "x<v@y.com>", "ſam@x.com", "\u212aim@x.com"} {
 		t.Run(to, func(t *testing.T) {
 			fx := newConsoleFixture(t)
 			owner := newBrowser(t)
@@ -480,5 +483,21 @@ func TestTeamPageInviteCopy(t *testing.T) {
 	}
 	if strings.Contains(body, "the platform never emails anyone") {
 		t.Fatal("team page still says the platform never emails anyone")
+	}
+}
+
+// The invitee is the canonical identity (identity.go), so the person who can
+// accept is exactly the one who signs in as it: an operator's mixed case
+// names the same lower-case Keymail identity, never a different one.
+func TestInviteCanonicalisesTheInvitee(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := newBrowser(t)
+	signUp(t, fx, owner, "code-owner")
+	inviteAttempts(fx)
+	csrf := sessionToken(t, fx, owner)
+	postForm(t, owner, fx.u("/invite"), url.Values{"csrf": {csrf}, "address": {"  Ann@Example.COM "}})
+	pending, err := fx.st.PendingInvites(OpsAccountID)
+	if err != nil || len(pending) != 1 || pending[0].Address != "ann@example.com" {
+		t.Fatalf("pending = %+v, %v; want one invite for ann@example.com", pending, err)
 	}
 }

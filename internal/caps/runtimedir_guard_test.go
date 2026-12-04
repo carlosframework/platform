@@ -36,16 +36,13 @@ type runtimeDirectorySite struct {
 // exclusivity check over the box's capability drop-ins
 // (internal/host/consolefleet.go).
 var runtimeDirectorySites = map[string]runtimeDirectorySite{
-	"internal/caps/render.go":                                  {"writer", 1, "app runtime_dir, behind ValidCapabilities"},
-	"internal/consolefleet/consolefleet.go":                    {"writer", 1, "root's console drop-in, carlos-console"},
-	"internal/demobuild/gvisor.go":                             {"writer", 1, "transient demo build unit, carlos-runsc"},
-	"internal/host/units/carlos-instance-gvisor@.service":      {"writer", 1, "carlos-runsc"},
-	"internal/host/units/carlos-instance-gvisor-probe.service": {"writer", 1, "carlos-runsc"},
-	"internal/host/units/carlos-demo-build-gvisor@.service":    {"writer", 1, "carlos-runsc"},
-	"infra/devbox/carlos-devbox.service":                       {"writer", 1, "carlos-devbox"},
-	"internal/caps/converge.go":                                {"reader", 3, "scanClaims, dropInHas and RuntimeDirClaimant read claims back"},
-	"internal/host/consolefleet.go":                            {"reader", 3, "root's console step reads console.service's property and names it in reasons"},
-	"internal/instancectl/gvisorunit.go":                       {"reader", 1, "checks the gVisor unit's properties"},
+	"internal/caps/render.go":               {"writer", 1, "app runtime_dir, behind ValidCapabilities"},
+	"internal/consolefleet/consolefleet.go": {"writer", 1, "root's console drop-in, carlos-console"},
+	"internal/demobuild/gvisor.go":          {"reader", 1, "asserts the gVisor build unit has none (root makes its runsc state directory)"},
+	"infra/devbox/carlos-devbox.service":    {"writer", 1, "carlos-devbox"},
+	"internal/caps/converge.go":             {"reader", 3, "scanClaims, dropInHas and RuntimeDirClaimant read claims back"},
+	"internal/host/consolefleet.go":         {"reader", 3, "root's console step reads console.service's property and names it in reasons"},
+	"internal/instancectl/gvisorunit.go":    {"reader", 1, "checks the gVisor unit's properties"},
 }
 
 // runtimeDirSite is one spelling found in a file, and the directory it

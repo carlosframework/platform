@@ -956,3 +956,40 @@ func TestMaterializeRefusedLinkAdoptsNoOwner(t *testing.T) {
 		t.Errorf("GET /a/bdf/ as the manifest's owner = %d %q, want the stdlib 404", status, body)
 	}
 }
+
+// H4-M11: the manifest owner is the identity contract's canonical form, never
+// a Unicode-lower-cased one. A mixed-case owner names the lower-case Keymail
+// identity; a Kelvin-sign owner is NOT turned into the ASCII "kim".
+func TestMaterializeManifestOwnerIsCanonical(t *testing.T) {
+	for _, tc := range []struct {
+		owner, want string
+	}{
+		{"Paul@Keymail.dev", "paul@keymail.dev"},
+		{"\u212aim@keymail.dev", ""},
+		{"ſam@keymail.dev", ""},
+	} {
+		t.Run(tc.owner, func(t *testing.T) {
+			st := openTestStore(t)
+			rel := release.NewDirStore(t.TempDir())
+			ctx := t.Context()
+			sqid := domains.Sqid(42)
+			manifest, _ := json.Marshal(map[string]any{"id": 42, "sqid": sqid, "name": "Kass", "owner": tc.owner})
+			if _, err := rel.Put(ctx, domains.AccountManifestKey(sqid), manifest, ""); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := MaterializeAccounts(ctx, rel, st); err != nil || n != 1 {
+				t.Fatalf("materialized %d (%v), want the account itself", n, err)
+			}
+			members, _ := st.Members(42)
+			if tc.want == "" {
+				if len(members) != 0 {
+					t.Fatalf("Members = %+v, want nobody", members)
+				}
+				return
+			}
+			if len(members) != 1 || members[0].Name != tc.want || members[0].Role != RoleOwner {
+				t.Fatalf("Members = %+v, want %s as owner", members, tc.want)
+			}
+		})
+	}
+}

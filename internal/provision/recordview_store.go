@@ -27,11 +27,12 @@ type ViewSnapshot struct {
 	Epoch               uint64
 	Complete            bool
 
-	accounts map[string]*acctEntry           // sqid -> accounts/<sqid>/
-	strays   []string                        // keys under accounts/ outside every account scope, from the last walk
-	apps     map[string]map[string]*appEntry // acct -> app -> apps/<acct>/<app>/
-	dirErrs  map[string]error                // acct -> why the last walk could not list apps/<acct>/
-	walkErr  error                           // the last walk failed at the top: accounts/ and apps/ answer it
+	accounts  map[string]*acctEntry           // sqid -> accounts/<sqid>/
+	strays    []string                        // keys under accounts/ outside every account scope, from the last walk
+	apps      map[string]map[string]*appEntry // acct -> app -> apps/<acct>/<app>/
+	appStrays []string                        // apps/ prefixes the last walk could not parse as apps/<a>/<b>, skipped
+	dirErrs   map[string]error                // acct -> why the last walk could not list apps/<acct>/
+	walkErr   error                           // the last walk failed at the top: accounts/ and apps/ answer it
 
 	// retired is the report's retirement confirmations for this snapshot
 	// (lifetime_report_cache.go): never copied by clone, so a new snapshot
@@ -131,6 +132,7 @@ func (sn *ViewSnapshot) clone() *ViewSnapshot {
 		strays:              sn.strays,
 		apps:                make(map[string]map[string]*appEntry, len(sn.apps)),
 		dirErrs:             sn.dirErrs,
+		appStrays:           sn.appStrays,
 		walkErr:             sn.walkErr,
 	}
 	for a, inner := range sn.apps {

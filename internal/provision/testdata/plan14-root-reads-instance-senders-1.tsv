@@ -1,0 +1,7 @@
+# Census overlay instance-senders-1, written by census-propose (#369). census-ruling-instance-senders-1, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-instance-senders-1.md.
+# 0 body, 0 sites, 5 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	.	41990bf9a2f306b15dc5887f855cd3d3f587956f0355dc47f2784383fa599b90
+@coverage	internal/mailer	7faad983d368293409cd67c257a99faf7814075cc0bf9dad034955ce849dce26
+@coverage	internal/mailsubmit	293b1864d19aa444237d4976d8e4d5bcffbed8b268c9c4fd7fade244d0b0f604
+@coverage	internal/mailwire	a080b525495cc7762aa536a015ce961f6263c3e89d69bb115adb5a64978d84d6
+@coverage	internal/svcrole	bbc305331b42f1d70e9152518b22efbb7ae9c039987560230947d1406800dcd0

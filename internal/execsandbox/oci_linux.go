@@ -39,6 +39,23 @@ func writeBundleFile(dir string, raw []byte) error {
 	return s.writeBundle(dir, raw, nil)
 }
 func readBundleFile(dir string) ([]byte, error) { return (bundleStore{}).readBundle(dir) }
+func ensureStateDirectory(id string) error      { return (bundleStore{}).ensureState(StateRoot, id) }
+
+// ensureState makes root and root/id, each private to the store's owner,
+// and refuses either when it exists in any other form.
+func (s bundleStore) ensureState(root, id string) error {
+	if !ValidID(id) {
+		return ErrUnsupported
+	}
+	for _, dir := range []string{root, filepath.Join(root, id)} {
+		f, err := s.directory(dir, 0700, true)
+		if err != nil {
+			return err
+		}
+		f.Close()
+	}
+	return nil
+}
 func writeRootfsDirectory(dir string, p MountLayout) error {
 	return (bundleStore{}).writeRootfs(dir, p)
 }

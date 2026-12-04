@@ -90,6 +90,23 @@ func (s *Server) runSweepPass(ctx context.Context, now time.Time, housekeeping b
 	}
 	ctx, cancel := context.WithTimeout(ctx, runSweepTimeout)
 	defer cancel()
+	if housekeeping {
+		// The interactive policy's and approvals' console-DB housekeeping
+		// (interactivepolicy.go): no bucket read, so it runs even when the
+		// record listing below fails.
+		if err := s.store.SweepInteractive(ctx, now); err != nil {
+			log.Printf("console: run sweep: interactive approvals: %v", err)
+			jobFailed(ctx, fmt.Errorf("run sweep: interactive approvals: %w", err))
+		}
+	}
+	// Approvals that expired, or that the app's lifecycle or a restart
+	// cancelled, get their activity row (§8) on every pass, so it follows
+	// within the sweep interval; after the housekeeping above, so its
+	// expiries get theirs on the same pass.
+	if err := s.store.AuditEndedApprovals(ctx, now); err != nil {
+		log.Printf("console: run sweep: audit ended approvals: %v", err)
+		jobFailed(ctx, fmt.Errorf("run sweep: audit ended approvals: %w", err))
+	}
 	// Interactive sessions whose end the draining gate refused (rootfs
 	// apps Plan 6, PF-4): their writes, under this pass's unit.
 	s.finishPendingInteractiveEnds(ctx, now)

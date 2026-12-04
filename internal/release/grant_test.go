@@ -10,10 +10,17 @@ import (
 )
 
 // mintGrant mints a scoped key + grant with the root key, failing the test on
-// error — the happy path most cases start from.
+// error — the happy path most cases start from. The grant is for account
+// bab, the account the scoped tests sign for.
 func mintGrant(t *testing.T, root ed25519.PrivateKey, name string, rungs []string, ttl time.Duration) (ed25519.PrivateKey, string) {
 	t.Helper()
-	seed, blob, err := MintKeyGrant(root, name, rungs, ttl)
+	return mintGrantFor(t, root, "bab", name, rungs, ttl)
+}
+
+// mintGrantFor is mintGrant for a named account.
+func mintGrantFor(t *testing.T, root ed25519.PrivateKey, acct, name string, rungs []string, ttl time.Duration) (ed25519.PrivateKey, string) {
+	t.Helper()
+	seed, blob, err := MintKeyGrant(root, acct, name, rungs, ttl)
 	if err != nil {
 		t.Fatalf("MintKeyGrant(%v): %v", rungs, err)
 	}
@@ -52,6 +59,7 @@ func goodGrant(pub ed25519.PublicKey) Grant {
 	return Grant{
 		Schema:    1,
 		Pub:       base64.StdEncoding.EncodeToString(pub),
+		Account:   "bab",
 		Rungs:     []string{RungCanary, RungEdge},
 		Name:      "edge-builder",
 		MintedAt:  now,
@@ -73,7 +81,7 @@ func TestMintRefusesStable(t *testing.T) {
 		{RungEdge, RungStable},
 		{RungCanary, RungStable, RungBeta},
 	} {
-		_, _, err := MintKeyGrant(root, "edge-builder", rungs, 30*24*time.Hour)
+		_, _, err := MintKeyGrant(root, "bab", "edge-builder", rungs, 30*24*time.Hour)
 		if err == nil {
 			t.Fatalf("MintKeyGrant(%v) succeeded; stable must never be delegable", rungs)
 		}
@@ -121,7 +129,7 @@ func TestGrantAllowsRefusesStableChannel(t *testing.T) {
 	_, scopedPub := testKeys(t)
 	g := goodGrant(scopedPub)
 	g.Rungs = []string{RungEdge, RungStable} // as if validateGrant had let it by
-	err := g.allows("stable", g.MintedAt)
+	err := g.allowsRung("stable", g.MintedAt)
 	if err == nil {
 		t.Fatal("grant.allows permitted stable")
 	}
@@ -143,22 +151,22 @@ func TestGrantScopeMatchesTheLadderVocabulary(t *testing.T) {
 	g := goodGrant(scopedPub) // canary, edge
 	at := g.MintedAt
 	for _, ch := range []string{"canary", "canary/platform-adoption", "canary/keymail", "canary/console", "canary/rehearsal", "edge"} {
-		if err := g.allows(ch, at); err != nil {
+		if err := g.allowsRung(ch, at); err != nil {
 			t.Errorf("grant covering %v refused %q: %v", g.Rungs, ch, err)
 		}
 	}
 	for _, ch := range []string{"beta", "stable", "wip"} {
-		if err := g.allows(ch, at); err == nil {
+		if err := g.allowsRung(ch, at); err == nil {
 			t.Errorf("grant covering %v allowed %q", g.Rungs, ch)
 		}
 	}
 	// A grant that names beta reaches beta and nothing above it.
 	b := goodGrant(scopedPub)
 	b.Rungs = []string{RungBeta}
-	if err := b.allows("beta", at); err != nil {
+	if err := b.allowsRung("beta", at); err != nil {
 		t.Errorf("beta grant refused beta: %v", err)
 	}
-	if err := b.allows("edge", at); err == nil {
+	if err := b.allowsRung("edge", at); err == nil {
 		t.Error("beta-only grant allowed edge")
 	}
 }
@@ -173,13 +181,13 @@ func TestGrantScopeMatchesTheLadderVocabulary(t *testing.T) {
 func TestGrantExpiryIsComparedAgainstTheGivenMoment(t *testing.T) {
 	_, scopedPub := testKeys(t)
 	g := goodGrant(scopedPub)
-	if err := g.allows("edge", g.ExpiresAt.Add(-time.Second)); err != nil {
+	if err := g.allowsRung("edge", g.ExpiresAt.Add(-time.Second)); err != nil {
 		t.Errorf("grant refused a moment inside its window: %v", err)
 	}
-	if err := g.allows("edge", g.ExpiresAt); err != nil {
+	if err := g.allowsRung("edge", g.ExpiresAt); err != nil {
 		t.Errorf("grant refused its exact expiry instant: %v", err)
 	}
-	err := g.allows("edge", g.ExpiresAt.Add(time.Second))
+	err := g.allowsRung("edge", g.ExpiresAt.Add(time.Second))
 	if err == nil {
 		t.Fatal("grant allowed a moment past its expiry")
 	}
@@ -197,16 +205,16 @@ func TestGrantExpiryIsComparedAgainstTheGivenMoment(t *testing.T) {
 // corresponding half of this test goes green when it must not.
 func TestGrantLifetimeIsCappedAtOneYear(t *testing.T) {
 	root, rootPub := testKeys(t)
-	if _, _, err := MintKeyGrant(root, "edge-builder", []string{RungEdge}, maxGrantTTL+time.Hour); err == nil {
+	if _, _, err := MintKeyGrant(root, "bab", "edge-builder", []string{RungEdge}, maxGrantTTL+time.Hour); err == nil {
 		t.Error("MintKeyGrant accepted a lifetime over the cap")
 	}
-	if _, _, err := MintKeyGrant(root, "edge-builder", []string{RungEdge}, maxGrantTTL); err != nil {
+	if _, _, err := MintKeyGrant(root, "bab", "edge-builder", []string{RungEdge}, maxGrantTTL); err != nil {
 		t.Errorf("MintKeyGrant refused exactly the cap: %v", err)
 	}
-	if _, _, err := MintKeyGrant(root, "edge-builder", []string{RungEdge}, 0); err == nil {
+	if _, _, err := MintKeyGrant(root, "bab", "edge-builder", []string{RungEdge}, 0); err == nil {
 		t.Error("MintKeyGrant accepted a zero lifetime")
 	}
-	if _, _, err := MintKeyGrant(root, "edge-builder", []string{RungEdge}, -time.Hour); err == nil {
+	if _, _, err := MintKeyGrant(root, "bab", "edge-builder", []string{RungEdge}, -time.Hour); err == nil {
 		t.Error("MintKeyGrant accepted a negative lifetime")
 	}
 
@@ -229,10 +237,10 @@ func TestGrantLifetimeIsCappedAtOneYear(t *testing.T) {
 // rung nothing matches, which is a scope nobody can reason about.
 func TestGrantRejectsUnknownRungs(t *testing.T) {
 	root, rootPub := testKeys(t)
-	if _, _, err := MintKeyGrant(root, "edge-builder", []string{"prod"}, time.Hour); err == nil {
+	if _, _, err := MintKeyGrant(root, "bab", "edge-builder", []string{"prod"}, time.Hour); err == nil {
 		t.Error("MintKeyGrant accepted an unknown rung")
 	}
-	if _, _, err := MintKeyGrant(root, "edge-builder", nil, time.Hour); err == nil {
+	if _, _, err := MintKeyGrant(root, "bab", "edge-builder", nil, time.Hour); err == nil {
 		t.Error("MintKeyGrant accepted an empty rung list")
 	}
 	_, scopedPub := testKeys(t)
@@ -317,7 +325,7 @@ func TestMintedGrantRoundTrips(t *testing.T) {
 	if got := g.ExpiresAt.Sub(g.MintedAt); got != 30*24*time.Hour {
 		t.Fatalf("grant lifetime = %v, want 720h", got)
 	}
-	if err := g.allows("edge", g.MintedAt); err != nil {
+	if err := g.allowsRung("edge", g.MintedAt); err != nil {
 		t.Fatalf("minted edge grant refuses edge: %v", err)
 	}
 }
@@ -332,7 +340,7 @@ func TestMintedGrantRoundTrips(t *testing.T) {
 // promote-side "grant is missing" refusal loses the only signal it has.
 func TestScopedSeedIsTaggedAndStillParses(t *testing.T) {
 	root, _ := testKeys(t)
-	seed, _, err := MintKeyGrant(root, "edge-builder", []string{RungEdge}, time.Hour)
+	seed, _, err := MintKeyGrant(root, "bab", "edge-builder", []string{RungEdge}, time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -387,14 +395,14 @@ func TestGrantBlobParseErrorsNameTheSource(t *testing.T) {
 func TestGrantRefusesAPointerPredatingTheGrant(t *testing.T) {
 	_, scopedPub := testKeys(t)
 	g := goodGrant(scopedPub)
-	err := g.allows("edge", g.MintedAt.Add(-time.Second))
+	err := g.allowsRung("edge", g.MintedAt.Add(-time.Second))
 	if err == nil {
 		t.Fatal("grant honoured a pointer dated before the grant was minted")
 	}
 	if !strings.Contains(err.Error(), "predates") {
 		t.Errorf("refusal %q does not say the pointer predates the key", err)
 	}
-	if err := g.allows("edge", g.MintedAt); err != nil {
+	if err := g.allowsRung("edge", g.MintedAt); err != nil {
 		t.Errorf("grant refused its own mint instant: %v", err)
 	}
 }

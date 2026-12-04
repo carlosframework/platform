@@ -1,0 +1,5 @@
+{
+  "web": {"command": ["bundle", "exec", "puma", "-C", "config/puma.rb"], "working_dir": "/rails"},
+  "release": {"command": ["/rails/bin/rails", "db:migrate"], "working_dir": "/rails"},
+  "console": {"command": ["/rails/bin/rails", "console"], "working_dir": "/rails"}
+}

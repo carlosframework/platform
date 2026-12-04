@@ -382,7 +382,7 @@ func alertRuleConnectors(st alertRuleSetting, conns []alertConnector) []int64 {
 // alertValued are the rules whose value means something in a message.
 var alertValued = map[string]bool{
 	"disk": true, "mem": true, "cpu": true, "lag": true, "geoip": true, "disk_eta": true, "box_silent": true, "cert_expiring": true,
-	"restarts": true,
+	"restarts": true, "backhaul_shed": true,
 }
 
 // alertEmitNote is what one emit says, stored without links (ruling R-2).
@@ -761,6 +761,8 @@ func alertValueText(rule string, value float64) string {
 		return fmt.Sprintf("%.0f days left", value)
 	case "restarts":
 		return fmt.Sprintf("%d restarts in 10 minutes", int(value))
+	case "backhaul_shed":
+		return fmt.Sprintf(alerting.BackhaulShedValue, int(value))
 	case "verify_unverified":
 		// A reason, not a measurement (alerting.VerifyReasons).
 		if label, ok := alerting.VerifyReasonLabel(value); ok {

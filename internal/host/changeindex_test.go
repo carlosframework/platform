@@ -35,6 +35,9 @@ type ciCountingStore struct {
 	// the caller's ctx ends or stall is closed: a hung index GET while the
 	// rest of the bucket answers.
 	stall chan struct{}
+	// onCall, when set, is told each call as it is recorded, outside the
+	// lock: a test that needs to know what was on disk at a given read.
+	onCall func(call string)
 }
 
 // stallIndex hangs the index GET until the returned func is called.
@@ -69,7 +72,11 @@ func newCICountingStore(t *testing.T) *ciCountingStore {
 func (s *ciCountingStore) note(method, key string) {
 	s.mu.Lock()
 	s.calls = append(s.calls, method+" "+key)
+	on := s.onCall
 	s.mu.Unlock()
+	if on != nil {
+		on(method + " " + key)
+	}
 }
 
 func (s *ciCountingStore) reset() { s.mu.Lock(); s.calls = nil; s.mu.Unlock() }
@@ -856,4 +863,45 @@ func readConfigEnv(t *testing.T, dd string, rt registry.Route) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+// panicOnGetStore panics on reading one key while boom is set, as a bug
+// below the record view would.
+type panicOnGetStore struct {
+	*ciCountingStore
+	key  string
+	boom atomic.Bool
+}
+
+func (s *panicOnGetStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if s.boom.Load() && key == s.key {
+		panic("read of " + key)
+	}
+	return s.ciCountingStore.Get(ctx, key)
+}
+
+func (s *panicOnGetStore) GetIfChanged(ctx context.Context, key, etag string) ([]byte, string, bool, error) {
+	if s.boom.Load() && key == s.key {
+		panic("read of " + key)
+	}
+	return s.ciCountingStore.GetIfChanged(ctx, key, etag)
+}
+
+// A record view that panics is a view that cannot vouch (the 2026-12-02
+// roll: an armed walk panicked on a worker goroutine and took carlos-edge
+// down). viewStore hands back live, so the pass walks the bucket as an
+// unarmed box does, and uses the view again once it reads cleanly.
+func TestViewStoreFallsBackWhenTheViewPanics(t *testing.T) {
+	disarmView(t)
+	w := newCIWorld(t)
+	live := &panicOnGetStore{ciCountingStore: w.live, key: "accounts/" + w.acct + "/account.json"}
+	armView(t, live)
+	live.boom.Store(true)
+	if s, _, ok := viewStore(context.Background(), live); ok || s != release.Store(live) {
+		t.Fatal("viewStore used a view whose refresh panicked")
+	}
+	live.boom.Store(false)
+	if _, _, ok := viewStore(context.Background(), live); !ok {
+		t.Fatal("viewStore did not use the view once it read cleanly")
+	}
 }

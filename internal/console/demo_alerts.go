@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -147,7 +146,15 @@ func (s *Server) demoAlertRecipients() (*alertRun, error) {
 	if err != nil {
 		return nil, err
 	}
-	addrs := slices.Clone(s.cfg.SystemOperators)
+	// Configured entries are typed input, canonicalised as identityListed
+	// does; stored owners are used exactly (grantRecipients skips one that is
+	// not canonical).
+	var addrs []string
+	for _, entry := range s.cfg.SystemOperators {
+		if c, ok := canonicalIdentity(entry); ok {
+			addrs = append(addrs, c)
+		}
+	}
 	for _, member := range members {
 		if member.Role == RoleOwner {
 			addrs = append(addrs, member.Name)

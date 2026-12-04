@@ -92,7 +92,7 @@ func TestStoreDecisionNoticeByEmail(t *testing.T) {
 	m := &fakeConsoleMail{ready: true}
 	fx.srv.consoleMail = m
 	e := &objstore.Entitlement{
-		Applied:  &objstore.Applied{By: "Owner@Example.test", Note: "secret applicant note"},
+		Applied:  &objstore.Applied{By: "owner@example.test", Note: "secret applicant note"},
 		Decision: &objstore.Decision{Approved: true, By: "decider@example.test", Reason: "secret reason"},
 	}
 
@@ -128,6 +128,23 @@ func TestStoreDecisionNoticeByEmail(t *testing.T) {
 	}
 	if got := m.sentCopy(); len(got) != 1 {
 		t.Fatalf("grant holder was also emailed: %q", got)
+	}
+}
+
+// H4-M11 round 2: the applicant on a stored record is a principal, used
+// exactly. A legacy non-canonical applicant (Owner@Example.test) is skipped,
+// never lower-cased into owner@example.test, who is somebody else.
+func TestStoreDecisionNoticeSkipsANonCanonicalApplicant(t *testing.T) {
+	fx := storeNotifyFixture(t)
+	m := &fakeConsoleMail{ready: true}
+	fx.srv.consoleMail = m
+	e := &objstore.Entitlement{
+		Applied:  &objstore.Applied{By: "Owner@Example.test"},
+		Decision: &objstore.Decision{Approved: true, By: "decider@example.test"},
+	}
+	fx.srv.notifyStoreEntitlement("bab", e)
+	if len(fx.sent) != 0 || len(m.sentCopy()) != 0 {
+		t.Fatalf("a notice went out for a non-canonical applicant: keymail %+v, email %q", fx.sent, m.sentCopy())
 	}
 }
 

@@ -152,14 +152,15 @@ func (s *Server) writeDeployRefusal(w http.ResponseWriter, err error) {
 const deployGrantTTL = 5 * time.Minute
 
 // deploySigner mints a scoped key and a root-signed grant for exactly the
-// credential's rungs, for one request. Boxes then verify the rung limit as
-// they do for a scoped CI key today. Nothing is stored. Any failure refuses
-// the request: a deploy write never falls back to the root signer.
-func (s *Server) deploySigner(p Principal) (release.Signer, error) {
+// credential's rungs and the request's account, for one request. Boxes then
+// verify the rung limit and the account as they do for a scoped CI key
+// today. Nothing is stored. Any failure refuses the request: a deploy write
+// never falls back to the root signer.
+func (s *Server) deploySigner(p Principal, acct string) (release.Signer, error) {
 	if len(p.Rungs) == 0 {
 		return release.Signer{}, errors.New("deploy credential carries no rungs")
 	}
-	seed, grant, err := release.MintKeyGrant(s.cfg.Key, "deploy."+p.Name, p.Rungs, deployGrantTTL)
+	seed, grant, err := release.MintKeyGrant(s.cfg.Key, acct, "deploy."+p.Name, p.Rungs, deployGrantTTL)
 	if err != nil {
 		return release.Signer{}, err
 	}

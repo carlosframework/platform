@@ -495,13 +495,11 @@ var linkedBodyAppDoors = map[string]string{
 	"POST /a/{sqid}/domains/buy/check":    "the app only travels on to step 2's preselection; the search writes nothing",
 	"POST /a/{sqid}/fleets/{fleet}/place": "placeAppTarget refuses a linked app with LD-C11",
 	// Cannot act on a linked app.
-	"POST /a/{sqid}/trash/restore":         "acts only on a trashed row; linked rows are never trashed",
-	"POST /a/{sqid}/trash/delete":          "acts only on a trashed row; linked rows are never trashed",
-	"POST /a/{sqid}/services/new":          "mints a credential scoped to the app; every door the credential reaches is an {app} door the policy guards",
-	"POST /api/cli/services/{account}":     "mints a credential scoped to the app; every door the credential reaches is an {app} door the policy guards",
-	"GET /api/cli/system/pointer-digests":  "app is a field of the answer, not of the request",
-	"POST /api/cli/system/pointer-digests": "app is a field of the answer, not of the request",
-	"POST /api/cli/link/publications":      "the home console's own publish of a home app through its link; no serving-side app",
+	"POST /a/{sqid}/trash/restore":     "acts only on a trashed row; linked rows are never trashed",
+	"POST /a/{sqid}/trash/delete":      "acts only on a trashed row; linked rows are never trashed",
+	"POST /a/{sqid}/services/new":      "mints a credential scoped to the app; every door the credential reaches is an {app} door the policy guards",
+	"POST /api/cli/services/{account}": "mints a credential scoped to the app; every door the credential reaches is an {app} door the policy guards",
+	"POST /api/cli/link/publications":  "the home console's own publish of a home app through its link; no serving-side app",
 }
 
 // TestLinkedPolicyCoversBodyAppDoors finds every declared non-link route
@@ -668,6 +666,11 @@ var linkedAllowAnswers = map[string]int{
 	"GET /api/cli/apps/{account}/{app}/analytics": http.StatusOK,
 	// The fixture deployment has no GeoIP database: the door's own answer.
 	"GET /api/cli/apps/{account}/{app}/geo": http.StatusServiceUnavailable,
+	// The usage read past its gates: the walk's console never ran the
+	// start-up read of its hostname history, so the read answers the
+	// history's pending 503 (instance usage design §8), not the linked
+	// refusal. TestLinkedAppReachesTheUsageDoor holds its 200.
+	"GET /api/cli/apps/{account}/{app}/usage": http.StatusServiceUnavailable,
 	// Paul's ruling (2026-11-10): the hub applies these to a link's forward
 	// row, so they stay editable; each redirects back with its flash.
 	"POST /a/{sqid}/apps/{app}/analytics/setting":  http.StatusSeeOther,
@@ -795,6 +798,7 @@ func TestLinkedAppRefusedOnAppRoutes(t *testing.T) {
 		c.TunnelHost = "tunnel.example.com"
 		c.AppsDomain = "apps.example.com"
 		c.MovesEnabled = true
+		c.InstanceUsage = true
 		// The email pause door is an operator's; paul is one here so the
 		// walk reaches its resolver.
 		c.MailOperators = []string{"paul@keymail.dev"}
@@ -1091,7 +1095,7 @@ func TestEveryAppDeleteRespectsLinked(t *testing.T) {
 		if life, err := fx.st.AppLife(OpsAccountID, "shop"); err != nil || life == nil || life.Trashed() || life.LinkID != l.id {
 			t.Fatalf("after a tombstone the linked row = %+v %v, want live and linked", life, err)
 		}
-		if err := fx.st.claimRawTrashAppRow(OpsAccountID, "shop", now); err != nil {
+		if err := fx.st.claimRawTrashAppRow(context.Background(), OpsAccountID, "shop", now); err != nil {
 			t.Fatal(err)
 		}
 		if err := fx.st.PurgeAppRow(OpsAccountID, "shop"); err != nil {
@@ -1121,7 +1125,7 @@ func TestEveryAppDeleteRespectsLinked(t *testing.T) {
 		if life := lifeOf(t, fx, "shop"); life == nil || life.Trashed() {
 			t.Fatalf("after the expiry pass the linked row = %+v", life)
 		}
-		if ok, err := fx.st.claimRawExpireAppRow(OpsAccountID, "shop", now); err != nil || ok {
+		if ok, err := fx.st.claimRawExpireAppRow(context.Background(), OpsAccountID, "shop", now); err != nil || ok {
 			t.Fatalf("ExpireAppRow on a linked row = %v %v, want no change", ok, err)
 		}
 	})

@@ -371,8 +371,8 @@ func TestLayoutLegIsQuietAboutKeptRootfsRows(t *testing.T) {
 }
 
 // TestMintEvidenceIgnoresRootfsRows (task 5 fix round 1): with no intent,
-// the nested default and no activator armed, a binary row is minted
-// flat unless a binary managed row already sits at the nested paths. A
+// the nested default and a build below the floor, a mint is deferred
+// unless a binary managed row already sits at the nested paths. A
 // resident or an unknown runtime there is no such proof: rootfs rows are
 // nested by construction. Not parallel: it sets env and the layout globals.
 func TestMintEvidenceIgnoresRootfsRows(t *testing.T) {
@@ -380,11 +380,11 @@ func TestMintEvidenceIgnoresRootfsRows(t *testing.T) {
 	t.Setenv(layoutDefaultEnv, "")
 	prev := layoutBuild
 	t.Cleanup(func() { layoutBuild = prev })
-	layoutBuild = func() string { return "v0.25.0" }
+	layoutBuild = func() string { return "v0.24.2" }
 	t.Setenv("CARLOS_DATA_DIR", "/data")
-	// No activator armed: the one case the mint still asks the registry
-	// for a nested sibling (an armed box mints nested whatever the gate
-	// says, TestStartupAndMintReadTheDefault).
+	// Below the floor: the one case the mint still asks the registry for
+	// a nested sibling (any other box mints nested whatever the gate says,
+	// TestStartupAndMintReadTheDefault).
 	layoutDefaultGate.Store(nil)
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())
@@ -402,8 +402,12 @@ func TestMintEvidenceIgnoresRootfsRows(t *testing.T) {
 		"binary hibernating, nested": {nested("a.example.com", "", true), release.LayoutModeNested},
 	} {
 		rows := func() ([]registry.Route, error) { return []registry.Route{c.rt}, nil }
-		if mode, err := mintLayoutIntentWith(ctx, s, rows); err != nil || mode != c.want {
-			t.Errorf("mint, no activator, only %s as evidence = %q, %v; want %q", name, mode, err, c.want)
+		mode, err := mintLayoutIntentWith(ctx, s, rows)
+		if c.want == "" && err == nil {
+			t.Errorf("mint, below the floor, only %s as evidence = %q; want a deferral", name, mode)
+		}
+		if c.want != "" && (err != nil || mode != c.want) {
+			t.Errorf("mint, below the floor, only %s as evidence = %q, %v; want %q", name, mode, err, c.want)
 		}
 	}
 }

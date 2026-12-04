@@ -10,7 +10,7 @@ apps-place	apps	both	apps place	POST /a/{sqid}/apps/{app}/place ; POST /a/{sqid}
 apps-region	apps	both	apps region	GET /a/{sqid}/apps/{app}/settings ; GET /a/{sqid}/apps/{app}/settings/{section} ; POST /a/{sqid}/apps/{app}/region			
 apps-build-probe	apps	gap	apps build-probe		wp-settings		
 apps-swap	apps	both	apps set [--swap,--swap-concurrency]	POST /a/{sqid}/apps/{app}/swap ; GET /a/{sqid}/apps/{app}/settings/{section}			
-apps-interactive	apps	gap	apps set [--interactive]		wp-settings		
+apps-interactive	apps	gap	apps set [--interactive,--interactive-passkey,--interactive-owner-approval,--interactive-limit] ; apps interactive		wp-settings		
 apps-copies	apps	gap	apps set [--copies]		wp-settings		The overview shows copy counts only.
 apps-update-defaults	apps	gap	apps set [--instance-control,--default-updates,--default-major,--default-channel]		wp-settings		Instance pages set updates one instance at a time.
 apps-show	apps	operator	apps show				Operator only: the policy read needs a system operator (apiSystemRoller). Reads the instance policy (egress, size).
@@ -36,7 +36,7 @@ rollback	releases	both	rollback	GET /a/{sqid}/apps/{app}/releases ; POST /a/{sqi
 canary-deploy	releases	partial	canary deploy	POST /a/{sqid}/apps/{app}/canary			The console points a canary at a shipped version but gives it no host of its own.
 canary-list	releases	both	canary ls	GET /a/{sqid}/apps/{app}/releases			
 canary-rm	releases	gap	canary rm		wp-instances		Deletes the canary's instance and leaves its channel. The console has no instance delete (instances-delete); its Retire is a different operation (canary-retire).
-canary-retire	releases	console-only		POST /a/{sqid}/apps/{app}/canary/retire			Retires the canary's channel and refuses while any host follows it. No CLI verb retires a channel: canary rm deletes the instance and leaves the channel.
+canary-retire	releases	both	canary retire	POST /a/{sqid}/apps/{app}/canary/retire			Retires the canary's channel and refuses while any host follows it. canary rm deletes the instance and leaves the channel.
 channels	releases	both	channels	GET /a/{sqid}/apps/{app}/releases			
 releases-pull	releases	cli-only	releases pull				Copies a shipped release out of a console and checks each named file against the manifest's recorded size and digest.
 channels-resign	releases	gap	channels resign		wp-settings		
@@ -105,6 +105,7 @@ availability	observe	both	availability	GET /a/{sqid}/apps/{app}/availability
 analytics	observe	both	analytics	GET /a/{sqid}/apps/{app}/analytics ; POST /a/{sqid}/apps/{app}/analytics/setting			
 analytics-live	observe	console-only		GET /a/{sqid}/apps/{app}/analytics/live			A live view that updates in the page.
 protection	observe	both	protection	GET /a/{sqid}/apps/{app}/protection ; POST /a/{sqid}/apps/{app}/protection/setting			
+usage	observe	gap	usage		wp-instance-usage		Bytes per instance; a console view is later.
 protection-events	observe	gap		GET /a/{sqid}/apps/{app}/protection ; GET /a/{sqid}/apps/{app}/protection/data	wp-cli-verbs		What the guard did; the CLI shows only the mode.
 activity	observe	gap		GET /a/{sqid}/apps/{app}/activity	wp-cli-verbs		The audit trail; logs has platform events, not this.
 geo	observe	gap	geo		wp-settings		
@@ -149,6 +150,9 @@ email-events	email	gap	email events ; email events push		wp-email-storage
 email-credentials	email	partial	email credentials create ; email credentials list ; email credentials revoke	GET /a/{sqid}/apps/{app}/settings/{section}			The console lists credentials read-only; it cannot create or revoke them.
 email-rotate	email	gap	email rotate		wp-email-storage		
 email-submission	email	gap	email submission on ; email submission off		wp-email-storage		Switches an app to sending through the box: no SMTP credential in its instances.
+email-instance	email	gap	email instance create ; email instance status ; email instance rm		wp-email-storage		Gives one instance of an app its own email sender, shows it, or removes it.
+email-addresses	email	gap	email addresses add ; email addresses rm		wp-email-storage		Lets one instance send as one exact address on the app's domain, or stops it.
+email-per-instance	email	gap	email per-instance on ; email per-instance off		wp-email-storage		Makes every instance of an app send only as its own sender.
 email-pause	email	operator	email pause ; email resume				Operator only: pause and resume need a console operator on the mail-operator allowlist (CARLOS_MAIL_OPERATORS).
 
 # push
@@ -179,6 +183,7 @@ team-invite	team	gap		POST /a/{sqid}/invite ; POST /a/{sqid}/invite/revoke	wp-cl
 team-accept	team	console-only		GET /invite/{token} ; POST /invite/{token}			The invite arrives as an email link and is accepted in the browser.
 team-remove	team	gap		POST /a/{sqid}/members/remove	wp-cli-verbs		
 team-transfer	team	console-only		POST /a/{sqid}/members/transfer			Transferring ownership needs a passkey.
+team-role	team	console-only		POST /a/{sqid}/members/role			Changing someone's role needs a passkey.
 
 # account
 accounts-create	account	both	accounts create	GET /accounts/new ; POST /accounts/new			
@@ -199,6 +204,7 @@ billing	billing	console-only		GET /a/{sqid}/billing ; GET /upgrade ; POST /a/{sq
 # tooling
 config-destinations	tooling	cli-only	config destinations list ; config destinations add ; config destinations set ; config destinations default ; config destinations remove ; config destinations rename				Named deploy targets in a local file.
 devbox	tooling	cli-only	devbox share ; devbox unshare ; devbox list				Publishes a dev server running on this machine.
+share	tooling	cli-only	share				Puts a server on this computer at a public link through the console's hub; it shows on the Fleet tab under Linked deployments.
 vet	tooling	cli-only	vet				Checks a local release against the contract.
 update	tooling	cli-only	update				Updates this binary.
 skills	tooling	cli-only	skills				Prints the public agent skills for an agent to read.
@@ -240,7 +246,8 @@ op-system-geoip	operator	operator	system geoip publish ; system geoip status ; s
 op-system-cutovers	operator	operator	system seeds-floor publish ; system legacy-routes assign ; system lifetimes cutover ; system hosts-used status				One-off cutovers and floors.
 op-system-roles	operator	operator	system box role ; system group role				Box and group roles.
 op-system-group-roll	operator	operator	system group plan ; system group status ; system group roll ; system group resume ; system group rollback ; system group return ; system group abandon ; system group close-lost ; system group replace ; system group remove ; system group cancel-drain ; system group probe start ; system group probe resume ; system group probe status ; system group probe abandon ; system group probe close-lost				Group maintenance from an operator machine.
-op-system-demos	operator	operator	system demos status ; system demos serving ; system demos takedown ; system demos takedown-status ; system demos reports ; system demos reports resolve				Demo serving, takedowns and reports.
+op-system-demos	operator	operator	system demos status ; system demos serving ; system demos takedown ; system demos takedown-status ; system demos sandbox-intent ; system demos reports ; system demos reports resolve				Demo serving, takedowns and reports.
+op-system-shares	operator	operator	system shares stop				Ends one public share; ops owners and system operators (apiSystemRoller).
 op-system-managed-fleets	operator	operator	system managed-fleets show ; system managed-fleets set				The managed-fleet catalog.
 op-system-named-units	operator	operator	system named-units put ; system named-units show				A fixed box's named-unit declarations, through its parameter.
 op-link	operator	operator	link create ; link status ; link publish ; link unpublish ; link rotate ; link remove				Operator only: a link speaks for the whole deployment, so its doors need a system operator (apiSystemRoller).
@@ -264,6 +271,7 @@ devbox-serve	box	box-local	devbox serve				The devbox service under systemd.
 browser-signin	auth	auth		GET /{$} ; POST /auth/continue ; GET /auth/email/link ; POST /auth/email/link ; POST /auth/email/code ; GET /auth/signin ; GET /auth/callback ; GET /auth/confirm ; POST /auth/signout			Browser sign-in and sign-out.
 step-up	auth	auth		GET /auth/stepup/callback ; POST /auth/email/stepup/code			Re-authentication before a passkey action.
 cli-auth-doors	auth	auth		POST /auth/cli/start ; POST /auth/cli/poll ; GET /auth/cli ; POST /auth/cli/approve ; GET /auth/cli/whoami ; POST /auth/cli/revoke ; POST /auth/cli/accounts			The browser half of auth login and the identity doors the CLI calls (whoami, logout, accounts create).
+session-approve	auth	auth		GET /sessions/approve ; POST /sessions/approve			The browser half of a passkey approval the CLI asks for: a console or run -it session, or a loosening of an app's interactive settings.
 
 # demo
 demo-claim	demo	demo		GET /demo/claim ; GET /demo/claim/kept ; POST /demo/claim/kept ; GET /demo/claim/status ; POST /demo/claim/intent ; POST /demo/claim/prove ; POST /demo/claim/select			The browser claim flow for a demo app.

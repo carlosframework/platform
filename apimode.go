@@ -799,26 +799,7 @@ func (s *apiSession) getJSON(ctx context.Context, path string) (int, []byte, err
 // getJSONHeader is getJSON that also hands back the response headers, for
 // the caller that reads one (Retry-After).
 func (s *apiSession) getJSONHeader(ctx context.Context, path string) (int, http.Header, []byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.c.base+path, nil)
-	if err != nil {
-		return 0, nil, nil, err
-	}
-	if s.c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+s.c.token)
-	}
-	res, err := s.c.httpc.Do(req)
-	if err != nil {
-		return 0, nil, nil, err
-	}
-	defer res.Body.Close()
-	if merr := consoleMoved(s.c.base, res.StatusCode, res.Header.Get("Location")); merr != nil {
-		return res.StatusCode, res.Header, nil, offerConsoleMoved(merr)
-	}
-	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-	if err != nil {
-		return res.StatusCode, res.Header, nil, err
-	}
-	return res.StatusCode, res.Header, body, nil
+	return s.getJSONHeaderLimit(ctx, path, getJSONDefaultLimit)
 }
 
 // sendJSON runs one JSON request over the given method and hands back the
@@ -1607,15 +1588,6 @@ func (s *apiSession) channels(ctx context.Context, a apiAcct, app string) (apiCh
 	return out, nil
 }
 
-type apiResignPlan struct {
-	Channel        string   `json:"channel"`
-	Version        string   `json:"version"`
-	Digest         string   `json:"digest"`
-	History        []string `json:"history"`
-	HistoryDigests []string `json:"history_digests"`
-	Computed       []bool   `json:"computed"`
-}
-
 // resignPlan asks the console what `channels resign` would sign. Nothing is
 // written.
 func (s *apiSession) resignPlan(ctx context.Context, a apiAcct, app, channel string) (apiResignPlan, error) {
@@ -1655,6 +1627,9 @@ type apiDigestAccount struct {
 	On      bool   `json:"on"`
 	Since   string `json:"since"`
 	Error   string `json:"error"`
+	// BucketOnly is an account the bucket holds and the console does not:
+	// listed for its heads, never one a marker request reached.
+	BucketOnly bool `json:"bucket_only"`
 }
 type apiDigestChannel struct {
 	Account   string `json:"account"`
@@ -1662,10 +1637,6 @@ type apiDigestChannel struct {
 	Channel   string `json:"channel"`
 	Version   string `json:"version"`
 	Straggler bool   `json:"straggler"`
-}
-type apiPointerDigests struct {
-	Accounts []apiDigestAccount `json:"accounts"`
-	Channels []apiDigestChannel `json:"channels"`
 }
 
 // pointerDigests reads the pointer-digest report (verb ""), or turns the

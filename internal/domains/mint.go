@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/carlosframework/platform/internal/identity"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -48,9 +49,11 @@ type AccountManifest struct {
 	// CLI-created account and a console-created one end up in the same state
 	// instead of two.
 	//
-	// Always NORMALIZED (NormalizeAddress) before it is written: the console's
+	// Always CANONICAL (identity.Canonical) before it is written: the console's
 	// memberships primary key is literal text, so an unnormalized address here
-	// would materialize a membership the real session can never match.
+	// would materialize a membership the real session can never match, and an
+	// input that cannot be canonical is refused rather than lower-cased into
+	// somebody else's identity.
 	Owner string `json:"owner,omitempty"`
 
 	// Platform is the sqid of the platform account that created this customer
@@ -82,12 +85,6 @@ type AccountManifest struct {
 
 // Deleted reports whether this manifest is a tombstone.
 func (m AccountManifest) Deleted() bool { return !m.DeletedAt.IsZero() }
-
-// NormalizeAddress is the one normalization every keymail address gets before
-// it is stored or compared: trimmed and lowercased. Defined here, next to the
-// manifest field that carries one, so the CLI can apply the console's rule
-// without importing — or opening — console state.
-func NormalizeAddress(a string) string { return strings.ToLower(strings.TrimSpace(a)) }
 
 // ValidAddress is the platform's one shape check on a keymail address:
 // <local>@<host>, no whitespace. console.ValidAddress delegates to it, so the
@@ -251,9 +248,16 @@ const nextIDReaders = 16
 // reusable. The check happens before the first listing, so a refused mint
 // writes nothing at all.
 func MintAccount(ctx context.Context, s release.Store, name, owner string, created time.Time) (int64, string, error) {
-	owner = NormalizeAddress(owner)
-	if owner != "" && !ValidAddress(owner) {
-		return 0, "", fmt.Errorf("domains: %q is not a keymail address — expected <user>@<host>, e.g. paul@keymail.dev", owner)
+	if strings.TrimSpace(owner) == "" {
+		owner = ""
+	} else {
+		// The identity contract (internal/identity): refused before anything is
+		// normalised or written, so a Kelvin-sign "K" can never become "k".
+		canonical, ok := identity.Canonical(owner)
+		if !ok {
+			return 0, "", fmt.Errorf("domains: %q is not a keymail address: expected <user>@<host> in plain ASCII, e.g. paul@keymail.dev", owner)
+		}
+		owner = canonical
 	}
 	id, sqid, _, err := mint(ctx, s, AccountManifest{Name: name, Owner: owner}, created, nil, nil)
 	return id, sqid, err

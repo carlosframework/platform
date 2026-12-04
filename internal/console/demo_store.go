@@ -91,6 +91,9 @@ CREATE TABLE IF NOT EXISTS demo_retirements(demo_id TEXT PRIMARY KEY, wire BLOB 
 	if err != nil {
 		return err
 	}
+	if err := s.migrateDemoSandboxIntent(); err != nil {
+		return err
+	}
 	if err := s.migrateDemoClaimCode(); err != nil {
 		return err
 	}

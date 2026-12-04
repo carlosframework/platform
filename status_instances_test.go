@@ -303,18 +303,20 @@ func TestStatusLayoutShowsSize(t *testing.T) {
 
 func TestStatusLayoutSandbox(t *testing.T) {
 	var boxes []statusLayoutBox
-	raw := `[{"box":"fresh","exec_sandbox":{"configured":"auto","effective":"gvisor","runsc":{"version":"release-20261102.0","sha256":"pin"},"ready":false,"blocked":"probe-blocked"},"rows":[{"host":"demo.example.com","layout":"nested","size":"small","sandbox":"gvisor"},{"host":"sleep.example.com","layout":"nested"}]},{"box":"old","rows":[]},{"box":"stale","stale":true,"exec_sandbox":{"configured":"gvisor","effective":"gvisor","ready":true},"rows":[]}]`
+	raw := `[{"box":"fresh","exec_sandbox":{"configured":"auto","effective":"gvisor","runsc":{"version":"release-20261102.0","sha256":"pin"},"ready":false,"blocked":"probe-blocked"},"rows":[{"host":"demo.example.com","layout":"nested","size":"small","sandbox":"gvisor"},{"host":"sleep.example.com","layout":"nested"}]},{"box":"old","rows":[]},{"box":"stale","stale":true,"exec_sandbox":{"configured":"gvisor","effective":"gvisor","ready":true},"rows":[]},{"box":"unset","exec_sandbox":{"configured":"unset","effective":"systemd","ready":false,"blocked":"EXEC-SANDBOX-UNSET"},"rows":[]}]`
 	if err := json.Unmarshal([]byte(raw), &boxes); err != nil {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
 	printStatusLayout(&out, boxes)
-	for _, want := range []string{"LAYOUT  INSTANCE-SANDBOX  SIZE", "nested  gvisor  small", "nested  -", "fresh exec-sandbox: configured=auto effective=gvisor ready=false runsc=release-20261102.0 sha256=pin blocked=probe-blocked", "old exec-sandbox: unknown", "stale exec-sandbox: unknown (stale report)"} {
+	for _, want := range []string{"LAYOUT  INSTANCE-SANDBOX  SIZE", "nested  gvisor  small", "nested  -", "fresh exec-sandbox: configured=auto effective=gvisor ready=false runsc=release-20261102.0 sha256=pin blocked=probe-blocked", "old exec-sandbox: unknown", "stale exec-sandbox: unknown (stale report)",
+		// A demo box with no sandbox named (gVisor flagship plan, slice 2.1).
+		"unset exec-sandbox: unset on a demo box\n"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("missing %q:\n%s", want, &out)
 		}
 	}
-	if strings.Count(out.String(), "exec-sandbox:") != 3 {
+	if strings.Count(out.String(), "exec-sandbox:") != 4 {
 		t.Fatalf("expected one line per box: %s", &out)
 	}
 }

@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/carlosframework/platform/internal/edgesfile"
 )
 
 // viewFile is one edges file body for the holder view tests. gen is an RFC 3339
@@ -51,7 +53,8 @@ func TestHolderViewRules(t *testing.T) {
 	s := meshTestStore(t)
 	putJSON(t, s, "control/edges/a.json", own)
 	for _, p := range peers {
-		putJSON(t, s, "control/edges/"+p.name+".json", p.body)
+		// Under its own box's key: a body is read only there (hunt H3-M4).
+		putJSON(t, s, edgesfile.Key(boxOf(t, p.body)), p.body)
 	}
 	m := newHomeMap(s, "a")
 	refreshHomeMap(t, m)

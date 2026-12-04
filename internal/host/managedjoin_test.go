@@ -634,6 +634,9 @@ func TestManagedJoinLiveServices(t *testing.T) {
 	allowed := map[string]bool{
 		// agent.go
 		"runAgent": true, "makeStartRoute": true, "syncExecSerializedFiltered": true, "fastConvergeLoop": true, "fastTick": false,
+		// confignew.go: the config leg's own restart, for the routes the
+		// pass set's reconcile just minted (#1653)
+		"newConfigFirst": true,
 		// managedjoin.go
 		"managedJoiningNow": true, "managedGateStart": true, "newManagedJoin": true, "newManagedJoinAt": true,
 	}
@@ -675,7 +678,7 @@ func TestManagedJoinLiveServices(t *testing.T) {
 			}
 		}
 	}
-	for _, want := range []string{"runAgent", "makeStartRoute", "syncExecSerializedFiltered", "fastConvergeLoop"} {
+	for _, want := range []string{"runAgent", "makeStartRoute", "syncExecSerializedFiltered", "fastConvergeLoop", "newConfigFirst"} {
 		if !found[want] {
 			t.Errorf("%s no longer asks the join", want)
 		}

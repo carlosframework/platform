@@ -481,10 +481,13 @@ func TestPromotionRecordsAnAuditEntry(t *testing.T) {
 	}
 }
 
-// The audit trail is additive: pointers written before it existed — and there
-// are live ones in production buckets — must still verify and parse, with no
-// audit data and no error. This is the exact payload the pre-audit signPointer
-// produced, signed the same way.
+// The audit trail is additive: pointers written before it existed must still
+// verify and parse, with no audit data and no error. This is the exact payload
+// the pre-audit signPointer produced, signed the same way. It also predates
+// the account binding, so since hunt H3-M8 a reader that acts on it (Channel)
+// refuses it for exactly that and nothing else, while the write verbs that
+// re-sign it (verifyPredecessor) still parse it whole: that is how such a
+// channel gets its account.
 func TestPointerWrittenBeforeAuditStillParses(t *testing.T) {
 	s := NewDirStore(t.TempDir())
 	ctx := context.Background()
@@ -513,9 +516,12 @@ func TestPointerWrittenBeforeAuditStillParses(t *testing.T) {
 		t.Fatalf("plant pre-audit pointer: %v", err)
 	}
 
-	p, err := Channel(ctx, s, pub, "bab", "myapp", "beta")
+	if _, err := Channel(ctx, s, pub, "bab", "myapp", "beta"); !errors.Is(err, ErrPointerUnbound) {
+		t.Fatalf("Channel on a pre-audit (and pre-binding) pointer: %v, want ErrPointerUnbound and nothing about the audit trail", err)
+	}
+	p, err := verifyPredecessor(pub, wrapper, "bab", "myapp", "beta")
 	if err != nil {
-		t.Fatalf("Channel on a pre-audit pointer: %v", err)
+		t.Fatalf("verifyPredecessor on a pre-audit pointer: %v", err)
 	}
 	if p.Version != "v1" || len(p.History) != 1 || p.History[0] != "v0" {
 		t.Fatalf("pre-audit pointer = %+v", p)
@@ -523,10 +529,23 @@ func TestPointerWrittenBeforeAuditStillParses(t *testing.T) {
 	if p.Audit != nil {
 		t.Fatalf("pre-audit pointer has audit data: %+v", p.Audit)
 	}
-	// It still answers "which rung is this build on", and still promotes —
-	// the trail simply starts at the next promotion.
+	// "Which rung is this build on" acts on the pointer, so an unbound one
+	// does not place the build (hunt H3-M8); it still promotes, through the
+	// predecessor read, and the trail starts at that promotion.
+	if rung, err := VersionRung(ctx, s, pub, "bab", "myapp", "v1"); err != nil || rung != "" {
+		t.Fatalf("VersionRung on a pre-binding pointer = %q, %v; want no rung", rung, err)
+	}
+	// The repair: promoting the same build onto the same channel is a repeat
+	// the ladder would treat as a no-op, except that an unbound pointer is
+	// re-signed bound. The build is then on its rung again.
+	if r, err := PromoteOnLadder(ctx, s, priv, "bab", "myapp", "beta", "v1", PromoteOptions{Actor: "paul@keymail.dev"}); err != nil || r.NoOp {
+		t.Fatalf("re-promote onto a pre-binding pointer: %+v, %v; want a re-signed pointer, not a no-op", r, err)
+	}
+	if bp, err := Channel(ctx, s, pub, "bab", "myapp", "beta"); err != nil || bp.Account != "bab" || bp.Version != "v1" || len(bp.Audit) != 0 {
+		t.Fatalf("repaired beta pointer = %+v, %v; want it bound to bab at v1 with no audit entry", bp, err)
+	}
 	if rung, err := VersionRung(ctx, s, pub, "bab", "myapp", "v1"); err != nil || rung != RungBeta {
-		t.Fatalf("VersionRung on a pre-audit pointer = %q, %v", rung, err)
+		t.Fatalf("VersionRung after the repair = %q, %v", rung, err)
 	}
 	if _, err := PromoteOnLadder(ctx, s, priv, "bab", "myapp", "stable", "v1",
 		PromoteOptions{Actor: "paul@keymail.dev"}); err != nil {
@@ -699,7 +718,7 @@ func TestFastTrackIsRootOnly(t *testing.T) {
 	if err := Promote(ctx, s, priv, "bab", "kass", "edge", "v1"); err != nil {
 		t.Fatal(err)
 	}
-	seed, grantB64, err := MintKeyGrant(priv, "builder", []string{RungEdge}, maxGrantTTL)
+	seed, grantB64, err := MintKeyGrant(priv, "bab", "builder", []string{RungEdge}, maxGrantTTL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -719,7 +738,7 @@ func TestFastTrackIsRootOnly(t *testing.T) {
 	}
 	// Verify side: build the wrapper by hand, exactly as a patched-out mint
 	// check would, and watch verification refuse it.
-	payload, _ := json.Marshal(ChannelPointer{Schema: 1, App: "kass", Channel: "edge",
+	payload, _ := json.Marshal(ChannelPointer{Schema: 1, Account: "bab", App: "kass", Channel: "edge",
 		Version: "v1", FastTrack: true, PromotedAt: timeNowTestHelper()})
 	b64 := base64.StdEncoding.EncodeToString(payload)
 	sg, err := parseGrantBlob(grantB64, "test")

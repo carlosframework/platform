@@ -41,6 +41,7 @@ const canaryUsage = `usage: carlos canary [deploy] --app <a> [--name <n>] [--ver
                      [--mail submit] [--timeout 120s] <files-or-site-dir>
        carlos canary ls --app <a>
        carlos canary rm --app <a> --name <n>
+       carlos canary retire --app <a> --name <n>
 
 Ships a version and serves it on its own host, following its own canary/<name>
 channel, without touching what the app's other instances serve. The bare form
@@ -64,7 +65,12 @@ been on one still enters the pipeline as a fresh build, so canarying and then
 promoting to edge is the ordinary path, not a bypass.
 
 Canaries carry a seven-day lease, refreshed by every re-promote. "canary ls"
-shows what is left of it.`
+shows what is left of it. An expired lease only warns: the canary keeps
+serving and nothing is deleted.
+
+"canary rm" deletes the canary's instance. "canary retire" then deletes its
+channel when no host follows it and the app's instances have been unchanged
+for 15 minutes. Shipped releases stay.`
 
 // canaryWatchEvery is how often the deploy leg re-probes the canary host.
 // The same 2s deploy.go uses — and it is not a coincidence that canary/*
@@ -86,7 +92,7 @@ func canaryCommand() *clireg.Node {
 	return &clireg.Node{
 		Name:      "canary",
 		Audience:  cust,
-		Children:  []*clireg.Node{list, remove, raw("deploy", cust, runCanaryDeploy)},
+		Children:  []*clireg.Node{list, remove, rawErr("retire", cust, runCanaryRetire), raw("deploy", cust, runCanaryDeploy)},
 		Default:   "deploy",
 		DefaultOn: clireg.OnAbsent | clireg.OnFlag | clireg.OnWord,
 	}
@@ -748,14 +754,19 @@ func runCanaryList(args []string) {
 
 // ---- carlos canary rm -----------------------------------------------------
 
+// textCanaryRemovedChannel is canary rm's closing line (#1634), reviewed by
+// Luna under delegation (2026-12-01).
+const textCanaryRemovedChannel = "%s still exists, followed by nothing. To delete it, run carlos canary retire --app %s --name %s after its instances have been unchanged for 15 minutes"
+
 // runCanaryRemove deletes a canary's instance record — its host stops being
 // served and its process goes away.
 //
-// It does NOT delete the channel pointer, because the platform has no such
-// operation: a pointer is a signed object in the deployment bucket, and
-// canary/<name> simply stops being followed by anything and lapses at the end
-// of its lease. Saying so is the point — a command that let a member believe
-// the channel was gone would be lying about what it did, and the next
+// It does NOT delete the channel pointer: canary/<name> stays, followed by
+// nothing, and its lease running out deletes nothing either (the lease is a
+// nag, never enforcement). `carlos canary retire` deletes the pointer once
+// the app has been still for the settle window (#1634), so the closing line
+// names it. Saying so is the point — a command that let a member believe the
+// channel was gone would be lying about what it did, and the next
 // `carlos channels` would contradict it.
 func runCanaryRemove(args []string) {
 	fs := flag.NewFlagSet("canary rm", flag.ExitOnError)
@@ -792,7 +803,7 @@ func runCanaryRemove(args []string) {
 		log.Fatalf("canary rm: delete %s: %v", rec.Host, err)
 	}
 	fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("removed"), rec.Host)
-	mutedf(stdout, "%s itself remains and lapses at the end of its lease — nothing follows it now\n", channel)
+	mutedf(stdout, textCanaryRemovedChannel+"\n", channel, app2, canary)
 }
 
 // ---- refusals -------------------------------------------------------------

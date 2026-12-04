@@ -162,7 +162,6 @@ func directSetEnv(t *testing.T, dir, pubB64 string) {
 	clearDeploymentEnv(t)
 	t.Setenv("CARLOS_DEPLOYMENT_DIR", dir)
 	t.Setenv("CARLOS_SECRETS_PUBKEY", pubB64)
-	t.Setenv("CONSOLE_SECRETS_ENVELOPE_V2", "1")
 }
 
 func TestDirectSecretsSetPlatformAppStillWorks(t *testing.T) {
@@ -192,7 +191,7 @@ func TestDirectSecretsSetPlatformAppStillWorks(t *testing.T) {
 		t.Fatalf("sealed_to = %q, want the terminal key's %s", v.SealedTo, fp)
 	}
 	if !appconfig.EnvelopeBound(v.Envelope) {
-		t.Fatal("direct mode with the v2 switch on sealed v1")
+		t.Fatal("direct mode sealed v1")
 	}
 	priv, _ := appconfig.ParsePrivateKey(privB64, "test")
 	if got, err := appconfig.Open(priv, appconfig.Binding{Account: "bab", App: "shop"}, v.Envelope); err != nil || string(got) != "hunter2" {

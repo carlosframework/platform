@@ -53,15 +53,18 @@ func TestDrainAckPeersAreEveryFiledBox(t *testing.T) {
 		map[string]any{"v": 1, "box": "far", "generation": fresh, "region": "us-east-1"},
 		map[string]any{"v": 1, "box": "dead", "generation": stale, "region": "ie", "ha_handover": 1},
 		map[string]any{"v": 1, "box": "nogen", "region": "ie"},
-		// A file whose box is not its key's is asked by its key, so the
-		// ask fails (controlTarget) and the drain names it.
-		map[string]any{"v": 1, "box": "other", "key": edgesPrefix + "misfiled.json", "generation": fresh},
 	)
 	m.snap.departureComplete = false // not read: the fold only adds
 	e := &Edge{}
 	e.homes.Store(m)
-	if got, want := e.DrainAckPeers(), []string{"b", "dead", "far", "g-0123456789abcdef0123", "misfiled", "nogen"}; !slices.Equal(got, want) {
+	if got, want := e.DrainAckPeers(), []string{"b", "dead", "far", "g-0123456789abcdef0123", "nogen"}; !slices.Equal(got, want) {
 		t.Fatalf("peers %v, want %v", got, want)
+	}
+	// A file whose box is not its key's is no file at all (hunt H3-M4): it
+	// is refused like a body that will not parse, so it names no peer, and
+	// the refresh that met it is a partial poll (departureComplete false).
+	if _, err := parseEdgesFile(edgesPrefix+"misfiled.json", wakeBody(t, map[string]any{"v": 1, "box": "other", "generation": fresh})); err == nil {
+		t.Fatal("a misfiled body parsed")
 	}
 	if p := (&Edge{}).DrainAckPeers(); p != nil {
 		t.Fatalf("peers without a fold: %v", p)

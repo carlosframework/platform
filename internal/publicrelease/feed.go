@@ -15,6 +15,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -86,8 +87,38 @@ func (f Feed) Latest(ctx context.Context) (string, error) {
 	return tag, nil
 }
 
+// versionedAsset picks the release version out of an asset name that carries
+// one: the debs are "carlos_X.Y.Z_<arch>.deb" (README, "Releasing the
+// platform"), and any future "carlos-vX.Y.Z-..." archive binds the same way.
+// The raw binaries, "carlos-<goos>-<goarch>", carry none.
+var versionedAsset = regexp.MustCompile(`^carlos[_-]v?([0-9]+\.[0-9]+\.[0-9]+)[_.-]`)
+
+// BindTag refuses a checksum list that belongs to another release. The
+// signature on SHA256SUMS.txt proves the vendor wrote the list, not which
+// release it is for, so an authentic list, signature and binary from tag A
+// served at tag B's download paths verify as B. The list names its own
+// release through its versioned assets, the debs: every one must carry tag's
+// version. A list with no versioned asset carries no binding and passes, as
+// before; the vendor's lists always include the two debs.
+func BindTag(sums map[string]string, tag string) error {
+	want := strings.TrimPrefix(tag, "v")
+	names := make([]string, 0, len(sums))
+	for name := range sums {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		m := versionedAsset.FindStringSubmatch(name)
+		if m != nil && m[1] != want {
+			return fmt.Errorf("the checksum list served for %s is release v%s's (it lists %s); refusing the release", tag, m[1], name)
+		}
+	}
+	return nil
+}
+
 // Sums fetches SHA256SUMS.txt and its .sig for tag, verifies the signature
-// with PubKey, and returns asset → sha256 hex.
+// with PubKey, checks the list is tag's own (BindTag), and returns asset →
+// sha256 hex.
 func (f Feed) Sums(ctx context.Context, tag string) (map[string]string, error) {
 	base := f.DownloadBase + "/" + tag + "/"
 	sums, err := f.get(ctx, base+"SHA256SUMS.txt", 1<<20)
@@ -123,6 +154,9 @@ func (f Feed) Sums(ctx context.Context, tag string) (map[string]string, error) {
 			return nil, errors.New("release checksum list has a duplicate asset")
 		}
 		out[fields[1]] = fields[0]
+	}
+	if err := BindTag(out, tag); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

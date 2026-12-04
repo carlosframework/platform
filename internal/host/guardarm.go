@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"github.com/carlosframework/platform/internal/hostactors"
 	"github.com/carlosframework/platform/internal/hostfloor"
+	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/version"
 	"log"
@@ -141,7 +142,10 @@ func RunSystemGuardArm(args []string) {
 			log.Fatal(e)
 		}
 		image := rootFloorBinary{Version: signed.Current.ReleaseTag, Protocol: signed.Current.MovesProtocol, Digest: hash}
-		if !image.supports(projection.Floor) {
+		// The projection is validated above; the bound is the one effective
+		// bound over it (floorbound.go), so root's retained copy applies too.
+		bound, e := movesFloorBound(release.OptDir(), "", func() (*moves.Floor, error) { return projection.Floor, nil })
+		if e != nil || !image.supports(bound) {
 			log.Fatal(errRootFloorHistory)
 		}
 	}

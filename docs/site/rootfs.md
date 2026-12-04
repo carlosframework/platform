@@ -97,7 +97,7 @@ carlos run --app shop --instance shop.example.com -- python manage.py clearsessi
 
 A command with a slash in it, like bin/rails, is found from web's working_dir. A bare name, like php, is found along the image's PATH. Commands are not run through a shell, so for a pipe or a variable, run sh -c with the line in quotes.
 
-A console runs the same way, in a terminal session. Sessions are off until an owner turns them on for the app. Then carlos console starts the app's console process, and carlos run -it starts any other command, such as a shell.
+A console runs the same way, in a terminal session. Sessions are off until an owner turns them on for the app, and each one needs a passkey approval in the console ([interactive sessions](/docs/cli#interactive-sessions)). Then `carlos console` starts the app's console process, and `carlos run -it` starts any other command, such as a shell.
 
 ```sh
 carlos apps set shop --interactive on

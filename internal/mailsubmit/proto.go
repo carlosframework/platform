@@ -51,8 +51,11 @@ const (
 	CodeMailerUnavailable = "MAILER_UNAVAILABLE"
 	CodeRouteNotOnBox     = "ROUTE_NOT_ON_BOX"
 	CodeSubmissionOff     = "SUBMISSION_OFF"
-	CodeRejected          = "REJECTED"
-	CodeBadRequest        = "BAD_REQUEST"
+	// CodeNoSender: the app is in per-instance mode and this instance has no
+	// live sender of its own (instance senders design, decision 2). 403.
+	CodeNoSender   = "NO_SENDER"
+	CodeRejected   = "REJECTED"
+	CodeBadRequest = "BAD_REQUEST"
 )
 
 // Limits (design §4 and §9.0). MaxRaw is the decoded message, MaxBody the

@@ -1022,6 +1022,71 @@ func TestVerifyHibernatingFreshnessOnlyOnLeaseHolder(t *testing.T) {
 			t.Fatalf("verdict %+v, want passed/not_stale", v)
 		}
 	})
+	// The two unknowns of spec §5.3 pass the restore and are never
+	// not_stale: a WAL-mode source's counter proves nothing when level, and
+	// a copy behind a source written within the grace window is behind.
+	unknowns := map[string]func(t *testing.T) (string, uint32){
+		"WAL-mode source, level": func(t *testing.T) (string, uint32) {
+			p := filepath.Join(t.TempDir(), "wal.db")
+			writeWALCounterDB(t, p, 30)
+			n, err := ChangeCounter(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return p, n
+		},
+		"source signature damaged, level": func(t *testing.T) (string, uint32) {
+			p := filepath.Join(t.TempDir(), "damaged.db")
+			writeCounterDB(t, p, 30)
+			old := time.Now().Add(-2 * time.Hour)
+			if err := os.Chtimes(p, old, old); err != nil {
+				t.Fatal(err)
+			}
+			n, err := ChangeCounter(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			damageSignatureNUL(t, p)
+			if err := os.Chtimes(p, old, old); err != nil {
+				t.Fatal(err)
+			}
+			return p, n
+		},
+		"mixed-version source, level": func(t *testing.T) (string, uint32) {
+			p := filepath.Join(t.TempDir(), "mixed.db")
+			writeMixedCounterDB(t, p, 30)
+			old := time.Now().Add(-2 * time.Hour)
+			if err := os.Chtimes(p, old, old); err != nil {
+				t.Fatal(err)
+			}
+			n, err := ChangeCounter(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return p, n
+		},
+		"behind a recent write": func(t *testing.T) (string, uint32) {
+			p := filepath.Join(t.TempDir(), "busy.db")
+			writeCounterDB(t, p, 30)
+			return p, 2
+		},
+	}
+	for name, source := range unknowns {
+		t.Run("held by this box, "+name, func(t *testing.T) {
+			dbPath, counter := source(t)
+			fx := newDrillFx(t, "a.example.com")
+			fx.stubVerify(func(context.Context, string, string, uint64) (uint32, error) { return counter, nil })
+			swap(t, &lockState, func(context.Context, string, string, string) (bool, string, time.Time, error) {
+				return true, selfOwner(fxSelf), time.Now().Add(time.Minute), nil
+			})
+			rt := fx.routes("a.example.com")
+			rt[0].DBPath = dbPath
+			v := fx.run(context.Background(), fx.drill(), rt, nil)["a.example.com"]
+			if !v.OK() || v.Freshness != dbverify.FreshnessUnknown || fx.localReads.Load() != 1 {
+				t.Fatalf("verdict %+v (%d local reads), want passed/unknown", v, fx.localReads.Load())
+			}
+		})
+	}
 }
 
 // TestVerifyHibernatingBudget: the budget is measured on the run's clock;

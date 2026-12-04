@@ -21,7 +21,14 @@ type ResignPlan struct {
 	History               []string
 	HistoryDigests        []string
 	Computed              []bool
-	etag                  string
+	// Grant and GrantMintedAt name the key grant the head was signed under
+	// when that grant names no account (ErrGrantUnbound), and are empty
+	// otherwise: the operator checks it is the account's own builder or
+	// deploy credential before the root key re-signs its head (fix round
+	// 2, Fable P2-a).
+	Grant         string
+	GrantMintedAt time.Time
+	etag          string
 }
 
 // PlanResign reads the channel's verified pointer and fills in a digest for
@@ -33,7 +40,7 @@ func (sg Signer) PlanResign(ctx context.Context, s Store, acct, app, channel str
 	if !ValidAccount(acct) || !ValidApp(app) || !ValidChannel(channel) {
 		return nil, fmt.Errorf("resign: invalid %s/%s/%s", acct, app, channel)
 	}
-	if err := sg.allows(channel, time.Now().UTC()); err != nil {
+	if err := sg.allows(acct, channel, time.Now().UTC()); err != nil {
 		return nil, fmt.Errorf("resign: %w", err)
 	}
 	if err := resignMarker(ctx, s, sg, acct); err != nil {
@@ -44,13 +51,16 @@ func (sg Signer) PlanResign(ctx context.Context, s Store, acct, app, channel str
 	if err != nil {
 		return nil, fmt.Errorf("resign: %w", err)
 	}
-	old, err := verifyPointer(sg.verifyPub(), cur, acct, app, channel)
+	old, err := verifyPredecessor(sg.verifyPub(), cur, acct, app, channel)
 	if err != nil {
 		return nil, fmt.Errorf("resign: existing pointer at %s: %w", key, err)
 	}
 	plan := &ResignPlan{Account: acct, App: app, Channel: channel, Version: old.Version,
 		History: old.History, HistoryDigests: alignedHistoryDigests(old),
 		Computed: make([]bool, len(old.History)+1), etag: etag}
+	if g := old.unboundGrant; g != nil {
+		plan.Grant, plan.GrantMintedAt = g.Name, g.MintedAt
+	}
 	plan.Digest = old.Digest
 	if plan.Digest == "" {
 		_, raw, err := GetManifestRaw(ctx, s, acct, app, old.Version)
@@ -100,7 +110,7 @@ func (sg Signer) claimRawResign(ctx context.Context, s Store, plan *ResignPlan, 
 	if etag != plan.etag {
 		return fmt.Errorf("%w: %s", ErrResignChanged, fmt.Sprintf(TextResignChanged, plan.Channel))
 	}
-	old, err := verifyPointer(sg.verifyPub(), cur, plan.Account, plan.App, plan.Channel)
+	old, err := verifyPredecessor(sg.verifyPub(), cur, plan.Account, plan.App, plan.Channel)
 	if err != nil {
 		return fmt.Errorf("resign: existing pointer at %s: %w", key, err)
 	}
@@ -114,9 +124,10 @@ func (sg Signer) claimRawResign(ctx context.Context, s Store, plan *ResignPlan, 
 		}
 	}
 	next := *old
-	// A pointer from before the account binding carries no account, which the
-	// verifier accepts and the signer refuses. A resigned pointer is a new
-	// signed statement, so it is bound to the account it was verified under.
+	// A pointer from before the account binding carries no account, which
+	// verifyPredecessor accepts and the signer refuses. A resigned pointer is
+	// a new signed statement, so it is bound to the account it was verified
+	// under.
 	next.Account = plan.Account
 	next.Digest, next.HistoryDigests = plan.Digest, plan.HistoryDigests
 	if len(next.HistoryDigests) == 0 {
@@ -124,6 +135,9 @@ func (sg Signer) claimRawResign(ctx context.Context, s Store, plan *ResignPlan, 
 	}
 	if old.FastTrack && sg.scope != nil {
 		return fmt.Errorf("resign: %s carries a fast-track waiver, which only the root key may sign", plan.Channel)
+	}
+	if err := waitPastPromotedAt(ctx, plan.Channel, old.PromotedAt); err != nil {
+		return fmt.Errorf("resign: %w", err)
 	}
 	wrapper, err := signPointer(sg, &next)
 	if err != nil {

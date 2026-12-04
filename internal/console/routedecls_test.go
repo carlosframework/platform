@@ -107,6 +107,7 @@ func TestRouteDeclsMatchRegistrations(t *testing.T) {
 		{"host-claim", func(t *testing.T) Config { c := base(t); c.HostClaim = true; return c }},
 		{"host-claim-region-ha", func(t *testing.T) Config { c := base(t); c.HostClaim, c.RegionHA = true, true; return c }},
 		{"moves", func(t *testing.T) Config { c := base(t); c.MovesEnabled = true; return c }},
+		{"instance-usage", func(t *testing.T) Config { c := base(t); c.InstanceUsage = true; return c }},
 		{"demo", demoCfg},
 		// A host-claim console refuses demos at startup (validateDemoConfig),
 		// so demos and host claims together are a demo box: gateDemo
@@ -171,7 +172,7 @@ func TestRouteDeclsMatchRegistrations(t *testing.T) {
 func TestCheckDeclRegistrationRefuses(t *testing.T) {
 	h := func(*Server, http.ResponseWriter, *http.Request) {}
 	// Off and on for every gate in routeGates.
-	flip := []Config{{}, {HostClaim: true, RegionHA: true, MovesEnabled: true, Demo: demo.Config{Enabled: true}}}
+	flip := []Config{{}, {HostClaim: true, RegionHA: true, MovesEnabled: true, InstanceUsage: true, Demo: demo.Config{Enabled: true}}}
 	decls := []routeDecl{
 		{Pattern: "GET /a", Handler: h},
 		{Pattern: "GET /b", Gate: gateHostClaim, Handler: h},

@@ -118,10 +118,14 @@ func TestSeededRestorePlacesTheSnapshot(t *testing.T) {
 	}
 }
 
-func TestSeededRestorePurgesAnotherSeedsDatabase(t *testing.T) {
+// Another seed's database at the path (an aborted import's, or a deleted
+// record's under the same host) is not this seed's, and nothing says whose
+// it is: the wake refuses and purges none of it (hunt H3-M6). Before, it
+// was purged to make room.
+func TestSeededRestoreRefusesAnotherSeedsDatabase(t *testing.T) {
 	noOwnReplica(t)
 	b, rt := nestedBackend(t, &fakeControl{}, &fakeUnit{})
-	rt, _, id := seededRoute(t, b, rt, seeds.StateSwapped)
+	rt, objs, _ := seededRoute(t, b, rt, seeds.StateSwapped)
 	os.MkdirAll(filepath.Dir(rt.DBPath), 0o700)
 	os.WriteFile(rt.DBPath, []byte("an aborted import's data"), 0o600)
 	os.WriteFile(rt.DBPath+"-wal", []byte("w"), 0o600)
@@ -129,33 +133,35 @@ func TestSeededRestorePurgesAnotherSeedsDatabase(t *testing.T) {
 	os.WriteFile(rt.DBPath+SeedMarkerSuffix, []byte("sd_bbbbbbbbbbbbbbbbbbbbbbbbbb\n"), 0o600)
 	meta := filepath.Join(filepath.Dir(rt.DBPath), ".activator-"+filepath.Base(rt.DBPath)+"-litestream")
 	os.MkdirAll(meta, 0o700)
-	if _, err := b.Restore(context.Background(), rt); err != nil {
-		t.Fatal(err)
+	if _, err := b.Restore(context.Background(), rt); err == nil {
+		t.Fatal("the seed was placed over another seed's database")
 	}
-	for _, p := range []string{rt.DBPath + "-wal", rt.DBPath + "-shm", meta} {
-		if _, err := os.Stat(p); !os.IsNotExist(err) {
-			t.Errorf("%s survived the purge", p)
+	if objs.opens != 0 {
+		t.Fatalf("snapshot opened %d times", objs.opens)
+	}
+	for _, p := range []string{rt.DBPath, rt.DBPath + "-wal", rt.DBPath + "-shm", meta} {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("%s was removed: %v", p, err)
 		}
 	}
-	if m, _ := os.ReadFile(rt.DBPath + SeedMarkerSuffix); strings.TrimSpace(string(m)) != id {
-		t.Fatalf("marker = %q, want %s", m, id)
-	}
-	if b, _ := os.ReadFile(rt.DBPath); bytes.Equal(b, []byte("an aborted import's data")) {
-		t.Fatal("the other seed's database stood in for this one")
+	if m, _ := os.ReadFile(rt.DBPath + SeedMarkerSuffix); strings.TrimSpace(string(m)) != "sd_bbbbbbbbbbbbbbbbbbbbbbbbbb" {
+		t.Fatalf("marker = %q, want the other seed's, untouched", m)
 	}
 }
 
-func TestSeededRestorePurgesAnUnmarkedDatabase(t *testing.T) {
+// A marker alone (this seed's placement cut short before its rename, or
+// another seed's) holds no data: it is purged and the snapshot placed.
+func TestSeededRestorePlacesOverAMarkerAlone(t *testing.T) {
 	noOwnReplica(t)
 	b, rt := nestedBackend(t, &fakeControl{}, &fakeUnit{})
-	rt, objs, _ := seededRoute(t, b, rt, seeds.StateReady)
+	rt, objs, id := seededRoute(t, b, rt, seeds.StateReady)
 	os.MkdirAll(filepath.Dir(rt.DBPath), 0o700)
-	os.WriteFile(rt.DBPath, []byte("an unmarked database"), 0o600)
+	os.WriteFile(rt.DBPath+SeedMarkerSuffix, []byte("sd_bbbbbbbbbbbbbbbbbbbbbbbbbb\n"), 0o600)
 	if fresh, err := b.Restore(context.Background(), rt); err != nil || fresh || objs.opens != 1 {
-		t.Fatalf("fresh %v err %v opens %d; want the unmarked database replaced by the snapshot", fresh, err, objs.opens)
+		t.Fatalf("fresh %v err %v opens %d; want the snapshot placed", fresh, err, objs.opens)
 	}
-	if got, _ := os.ReadFile(rt.DBPath); !bytes.Equal(got, objs.body[mustSeedID(t, rt)]) {
-		t.Fatal("the unmarked database stood in for the seed")
+	if m, _ := os.ReadFile(rt.DBPath + SeedMarkerSuffix); strings.TrimSpace(string(m)) != id {
+		t.Fatalf("marker = %q, want %s", m, id)
 	}
 }
 

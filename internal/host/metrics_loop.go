@@ -44,9 +44,15 @@ type sampleProbes struct {
 	owners func() map[string]metrics.Vouch
 	// restarts is each platform unit's systemd restart counter (see
 	// restartWatch). A nil func, or a nil map from it, is "could not ask".
-	restarts   func() map[string]unitRestartState
+	restarts func() map[string]unitRestartState
+	// demoDisk is a demo box's disk numbers for the disk rule
+	// (demoDiskProbe); nil on any other box.
+	demoDisk   func() *status.DemoDisk
 	now        func() time.Time
 	departures func() *metrics.DepartureSample
+	// backhaulSheds is the edge's backhaul refusal counters
+	// (sampleBackhaulSheds); nil, or nil from it, puts none in the sample.
+	backhaulSheds func() *metrics.BackhaulShedSample
 }
 
 // samplerMaxBuf hard-caps sm.buf at ~2h of 60s ticks. metricsFlush only
@@ -146,9 +152,14 @@ func (sm *sampler) tick(p sampleProbes) {
 	if p.departures != nil {
 		departures = p.departures()
 	}
+	var sheds *metrics.BackhaulShedSample
+	if p.backhaulSheds != nil {
+		sheds = p.backhaulSheds()
+	}
 	sm.buf = append(sm.buf, metrics.Sample{
-		HADepartures: departures,
-		At:           now,
+		HADepartures:  departures,
+		BackhaulSheds: sheds,
+		At:            now,
 		Host: metrics.HostSample{
 			CPUFrac:  hostCPU,
 			Load1:    l1,
@@ -536,15 +547,32 @@ func alertTick(ctx context.Context, s release.Store, box string, rules metrics.R
 	sinks *alertSinks, trend *diskTrend, beat *engineBeatWatch) error {
 
 	rules.DiskFrac = diskAlertFrac(rules.DiskFrac, extra.diskTotal, extra.staticTree)
+	// A demo box's disk rule reads the highest of the readings it has: the
+	// data disk's blocks from the host sample, and demoFill (/data's blocks
+	// and inodes, /run's bytes and inodes). Either alone is an observation;
+	// with neither the rule stays as it was.
+	var disk *diskReading
+	if latest.Host.DiskFrac != nil {
+		disk = &diskReading{frac: *latest.Host.DiskFrac, where: diskWhereData}
+	}
+	if extra.demoFill != nil && (disk == nil || extra.demoFill.frac > disk.frac) {
+		disk = extra.demoFill
+	}
+	var diskFrac *float64
+	if disk != nil {
+		diskFrac = &disk.frac
+	}
 	obs := metrics.Observation{
 		At:       latest.At,
 		CPUFrac:  latest.Host.CPUFrac,
 		MemFrac:  latest.Host.MemFrac,
-		DiskFrac: latest.Host.DiskFrac,
+		DiskFrac: diskFrac,
 		LagSecs:  nil, // v1: no lag reading feeds the agent loop yet
 		GeoIP:    geoIPAlertReading(latest.At),
 		Restarts: extra.restarts,
 		Verify:   extra.verify,
+		// backhaul_shed (#1535): refusals since the last tick.
+		BackhaulSheds: extra.backhaulSheds,
 	}
 	if trend != nil {
 		v, eta := trend.verdict(latest.At)
@@ -581,6 +609,10 @@ func alertTick(ctx context.Context, s release.Store, box string, rules metrics.R
 		if !boxSinkRule(ev.Rule) {
 			continue
 		}
+		if ev.Rule == "disk" && extra.demoFill != nil && disk != nil {
+			// A demo box's message names the filesystem it measured.
+			ev.Where = disk.where
+		}
 		sinks.deliver(ctx, rules, latest.At, ev)
 	}
 
@@ -613,6 +645,51 @@ type alertReadings struct {
 	// verify is the restore drill's standing, read from its local copy
 	// each tick (verifyWatch); nil leaves the verify rules as they were.
 	verify *metrics.VerifyReading
+	// demoFill is a demo box's highest use of /data's blocks and inodes and
+	// /run's bytes and inodes, and which it was (demoDiskFill); the disk
+	// rule reads the higher of it and the data disk's blocks. nil on any
+	// other box.
+	demoFill *diskReading
+	// backhaulSheds is how many hops the edge's backhaul refused at a cap
+	// since the last committed tick (backhaulShedWatch); nil leaves
+	// backhaul_shed as it was.
+	backhaulSheds *float64
+}
+
+// backhaulShedWatch turns the edge's cumulative counters into the
+// backhaul_shed rule's per-tick reading. One for the life of the loop.
+type backhaulShedWatch struct {
+	prev *metrics.BackhaulShedSample
+	// carry is the largest reading of the ticks since the last one that
+	// succeeded: what a failed publish still owes the rule.
+	carry float64
+}
+
+// tick gives run the refusals cur counts since the last tick (nil when cur
+// is nil: the edge is not ready, and the rule holds), or the carried
+// reading if that is larger. run is alertTick, which keeps its committed
+// state when the publish fails. A failed tick carries its reading, so a
+// firing transition that did not publish is evaluated again next tick with
+// the same count rather than lost to a quiet minute. The carry is a maximum
+// and never a sum: however long the store is down, the reading is never
+// more than one tick's count, so a trickle over an outage cannot add up to
+// a fire. A success clears it.
+func (w *backhaulShedWatch) tick(cur *metrics.BackhaulShedSample, run func(reading *float64) error) error {
+	var reading *float64
+	if cur != nil {
+		v := max(*metrics.BackhaulShedsSince(w.prev, cur), w.carry)
+		reading = &v
+	}
+	err := run(reading)
+	if cur != nil {
+		w.prev = cur
+		if err != nil {
+			w.carry = *reading
+		} else {
+			w.carry = 0
+		}
+	}
+	return err
 }
 
 // verifyWatch reads the restore drill's local copy of this box's record
@@ -762,12 +839,13 @@ type unitSources struct {
 
 func realSampleProbes(execRoot string, src unitSources, owners func() map[string]metrics.Vouch) sampleProbes {
 	return sampleProbes{
-		departures: sampleDepartures,
-		procStat:   readProcStat,
-		loadavg:    readLoadAvg,
-		memFrac:    readMemFrac,
-		diskFrac:   readDiskFrac,
-		diskBytes:  readDiskBytes,
+		departures:    sampleDepartures,
+		backhaulSheds: sampleBackhaulSheds,
+		procStat:      readProcStat,
+		loadavg:       readLoadAvg,
+		memFrac:       readMemFrac,
+		diskFrac:      readDiskFrac,
+		diskBytes:     readDiskBytes,
 		units: func() map[string]unitRaw {
 			var stamped, nested []string
 			if src.stamped != nil {
@@ -780,6 +858,7 @@ func realSampleProbes(execRoot string, src unitSources, owners func() map[string
 		},
 		owners:   owners,
 		restarts: platformUnitRestarts,
+		demoDisk: productionDemoDiskProbe(),
 		now:      time.Now,
 	}
 }
@@ -986,6 +1065,9 @@ func metricsLoop(execRoot string, src unitSources, owners func() map[string]metr
 	// alerted is what keeps a standing refusal from paging every minute.
 	// dataDir() is the bake dir the agent hands release.BakeDir.
 	var refusals refusalWatch
+	// The backhaul's refusal counters are cumulative; the rule reads the
+	// change from one tick to the next.
+	var sheds backhaulShedWatch
 
 	// The restart watch is the one reading taken before the first sleep. It
 	// is loaded from the last run and sampled at once, so an agent that is
@@ -1004,6 +1086,9 @@ func metricsLoop(execRoot string, src unitSources, owners func() map[string]metr
 	}
 	restartTick := func(at time.Time) alertReadings {
 		extra := alertReadings{restarts: restarts.tick(at, probes.restarts()), verify: verify.read(at)}
+		if probes.demoDisk != nil {
+			extra.demoFill = demoDiskFill(probes.demoDisk())
+		}
 		if _, total, ok := probes.diskBytes(); ok {
 			extra.diskTotal, extra.staticTree = total, largestStaticTree()
 		}
@@ -1030,7 +1115,18 @@ func metricsLoop(execRoot string, src unitSources, owners func() map[string]metr
 		sm.tick(probes)
 		latest := sm.buf[len(sm.buf)-1]
 		recordDiskPoint(&processDiskTrend, probes.diskBytes, latest.At)
-		if err := alertTick(ctx, s, box, rules, &st, latest, restartTick(latest.At), statePath, sinks, &processDiskTrend, beat); err != nil {
+		extra := restartTick(latest.At)
+		// The counters straight from the edge, not the sample's copy,
+		// which is nil while they are all zero: a quiet box must still
+		// read zero, or a fire restored from disk would never clear.
+		var shedCounts *metrics.BackhaulShedSample
+		if c, ok := backhaulShedCounts(); ok {
+			shedCounts = &c
+		}
+		if err := sheds.tick(shedCounts, func(reading *float64) error {
+			extra.backhaulSheds = reading
+			return alertTick(ctx, s, box, rules, &st, latest, extra, statePath, sinks, &processDiskTrend, beat)
+		}); err != nil {
 			log.Printf("agent: alert tick: %v", err)
 		}
 

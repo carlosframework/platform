@@ -209,6 +209,7 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "data" {
 
 locals {
   box_evidence_prefixes = ["control/boxes", "control/box-volumes", "control/box-enrollment", "control/box-fences"]
+  seeds_floor_writers   = concat(var.operator_role_arns, var.seeds_floor_writer_role_arns)
 }
 
 resource "aws_s3_bucket_policy" "deployment_box_records" {
@@ -285,6 +286,44 @@ resource "aws_s3_bucket_policy" "deployment_box_records" {
         Condition = {
           ArnNotLike = {
             "aws:PrincipalArn" = length(var.operator_role_arns) > 0 ? var.operator_role_arns : ["arn:aws:iam::000000000000:role/nobody"]
+          }
+        }
+      },
+      # The published floors. Every box role may write this whole bucket,
+      # so tenant code that reaches one could publish a forged high floor
+      # or delete a real one. The moves floor and its root-signed
+      # authorization are an operator action (an operator shell, or
+      # hostfloor.Publish on a trusted host); nothing on a box and no
+      # console writes either. A deleted authorization tears the pair and
+      # the console refuses platform updates, so it is covered too. The
+      # seeds floor is published by a console (`carlos system seeds-floor
+      # publish`), so the consoles named in seeds_floor_writer_role_arns
+      # may write it as well. Exactly these three keys; with nobody named,
+      # the Deny covers everyone.
+      {
+        Sid       = "OnlyOperatorsWriteMovesFloor"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = ["s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion"]
+        Resource = [
+          "${aws_s3_bucket.deployment.arn}/control/moves-protocol.json",
+          "${aws_s3_bucket.deployment.arn}/control/moves-protocol-auth.json",
+        ]
+        Condition = {
+          ArnNotLike = {
+            "aws:PrincipalArn" = length(var.operator_role_arns) > 0 ? var.operator_role_arns : ["arn:aws:iam::000000000000:role/nobody"]
+          }
+        }
+      },
+      {
+        Sid       = "OnlyPublishersWriteSeedsFloor"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = ["s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion"]
+        Resource  = "${aws_s3_bucket.deployment.arn}/control/seeds-protocol.json"
+        Condition = {
+          ArnNotLike = {
+            "aws:PrincipalArn" = length(local.seeds_floor_writers) > 0 ? local.seeds_floor_writers : ["arn:aws:iam::000000000000:role/nobody"]
           }
         }
       },

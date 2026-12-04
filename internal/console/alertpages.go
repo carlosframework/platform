@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/carlosframework/platform/internal/alerting"
 )
 
 // alertPageCopy is every word of the Alerts pages and the token doors: the
@@ -109,6 +111,7 @@ var alertPageCopy = map[string]string{
 	"rules.when.alert_delivery_broken": "A box has no place to send its own alerts.",
 	"rules.when.seal_key":              "The console cannot open the key for Slack and webhook connectors, or a connector needs its URL entered again.",
 	"rules.when.mailer_unarmed":        "A server hosts an app switched to mail submission and its mailer isn't working.",
+	"rules.when.demo_sandbox":          "A demo box runs a sandbox other than the intended one, or can't confirm which it runs.",
 	"rules.th.disk":                    "Default: 90 percent. Each box can set CARLOS_ALERT_DISK_PCT in its host.env.",
 	"rules.th.mem":                     "Default: 90 percent. Each box can set CARLOS_ALERT_MEM_PCT in its host.env.",
 	"rules.th.cpu":                     "Default: 95 percent. Each box can set CARLOS_ALERT_CPU_PCT in its host.env.",
@@ -193,6 +196,10 @@ var alertPageCopy = map[string]string{
 	"rules.th.verify_unverified":   "Fixed at 3 nights in a row. Not configurable.",
 	"rules.when.verify_coverage":   "An instance on a box hasn't had a restore test for more than 7 days.",
 	"rules.th.verify_coverage":     "Fixed at 7 days. Not configurable.",
+
+	// The backhaul refusal rule (#1535); its words are alerting's.
+	"rules.when.backhaul_shed": alerting.BackhaulShedWhen,
+	"rules.th.backhaul_shed":   alerting.BackhaulShedThreshold,
 }
 
 // The operator Alerts pages (fleet alerts spec §5, plan 1 Task 10):
@@ -223,8 +230,8 @@ const (
 // the console's. It names every rule in alertRuleLevels
 // (TestAlertRuleOrderCoversEveryRule).
 var alertRuleOrder = []string{"disk_eta", "disk", "mem", "cpu", "lag", "geoip", "engine_silent", "restarts",
-	"verify_failed", "verify_unverified", "verify_coverage",
-	"box_silent", "service_down", "cert_expiring", "alert_delivery_broken", "mailer_unarmed", "seal_key"}
+	"verify_failed", "verify_unverified", "verify_coverage", "backhaul_shed",
+	"box_silent", "service_down", "cert_expiring", "alert_delivery_broken", "mailer_unarmed", "demo_sandbox", "seal_key"}
 
 // alertThresholdBounds are the editable thresholds' whole-number bounds:
 // box_silent in minutes, cert_expiring in days (ruling R-29).

@@ -7,6 +7,7 @@ package host
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"math/rand/v2"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/route53"
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -48,6 +50,21 @@ import (
 // the same key-shape filter homeMap applies. A stray object under the prefix
 // is not this deployment's edges file, and must not be able to fail the pass
 // forever.
+//
+// A body that parses but whose box field names a box other than the one its
+// KEY names is refused, and it fails the pass (the check internal/edge's
+// parseEdgesFile makes; it narrows hunt H3-M4 and does not close it, see
+// there). It is handled as a VISIBILITY fault rather than the fold's content
+// fault because of what each would do downstream: skipping the file would
+// leave the fold short of the box the key belongs to, and a short fold
+// withdraws that box's records, which is the revoke the forged body must
+// never be able to cause. Failing the pass leaves the zone, and every move
+// target moveTargets reads from the same bodies, exactly as they were. An
+// honest box cannot trip this: its key and box field come from one value
+// (edgesFileWriteClaims), so only a bucket writer can hold the pass, and a
+// bucket writer can already write any box's file. A body that will not
+// parse at all is still delivered verbatim (the fold's business, as
+// before).
 func loadEdgesFileBodies(ctx context.Context, s release.Store) ([][]byte, error) {
 	keys, err := s.List(ctx, edgesFilePrefix)
 	if err != nil {
@@ -56,17 +73,33 @@ func loadEdgesFileBodies(ctx context.Context, s release.Store) ([][]byte, error)
 	sort.Strings(keys)
 	out := make([][]byte, 0, len(keys))
 	for _, key := range keys {
-		name, ok := strings.CutPrefix(key, edgesFilePrefix)
-		if !ok || !strings.HasSuffix(name, ".json") || strings.Contains(name, "/") {
+		box, ok := edgesfile.BoxFromKey(key)
+		if !ok {
 			continue
 		}
 		body, _, err := s.Get(ctx, key)
 		if err != nil {
 			return nil, fmt.Errorf("steering: read %s: %w", key, err)
 		}
+		if named, parsed := edgesBodyBox(body); parsed && named != box {
+			return nil, fmt.Errorf("steering: %s: body names box %q, not the box its key names", key, named)
+		}
 		out = append(out, body)
 	}
 	return out, nil
+}
+
+// edgesBodyBox is the box field of an edges file body, and whether the body
+// was a JSON object at all. It reads nothing else: the rest of the body is
+// the fold's to judge.
+func edgesBodyBox(body []byte) (box string, parsed bool) {
+	var f struct {
+		Box string `json:"box"`
+	}
+	if err := json.Unmarshal(body, &f); err != nil {
+		return "", false
+	}
+	return f.Box, true
 }
 
 // steeredRoutesFromRecords reads the deployment's steered hosts from the

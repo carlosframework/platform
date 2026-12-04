@@ -35,6 +35,9 @@ func newShareScene(t *testing.T, mode RateMode) *shareScene {
 	t.Helper()
 	e, m, _ := hopEdge(t, "annie", "local.test")
 	e.rateMode = mode
+	// The arithmetic below is a cap of 64 (half is 32); pinned so the
+	// tests read the same whatever the default.
+	backhaulCap(t, 64)
 	rec, eip := fakeHomeEdge(t, nil)
 	homedOn(t, m, "betty", eip, "example.com")
 	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

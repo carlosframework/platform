@@ -283,6 +283,15 @@ func newSwapFixtureOn(t *testing.T, wrap func(*fakeSwapBackend) Backend) *swapFi
 	a.now = clk.now
 	a.genHealth = func(context.Context, Gen) error { return nil }
 	f := &swapFixture{a: a, b: b, clk: clk, reg: reg, host: "swap.example.com"}
+	// A run's settle (its proof's republication, after provenSettled is
+	// already true) and a sweep's sidecar restart (its recordBuild) write
+	// the generations file off the test's goroutine; both finish before
+	// the test's TempDirs go, which a cleanup registered here precedes
+	// (#897). Nothing sweeps after the test, so nothing starts another.
+	t.Cleanup(func() {
+		waitFor(t, "the sidecar restart in flight", func() bool { return a.sidecarSettled(f.host) })
+		waitBackground(t, a)
+	})
 	// The route's socket and database live in the test's own directory,
 	// never the shared /tmp.
 	rt := testRoute(f.host)

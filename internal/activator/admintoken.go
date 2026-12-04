@@ -25,6 +25,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -41,6 +42,11 @@ import (
 // leaving a file with two tokens of which readers see the last and the
 // first spawn's child holds the first.
 var adminTokenMu sync.Mutex
+
+// adminTokenBeforeChmod runs after an existing token is found and before
+// the file's mode is tightened; a test sets it to swap the name, which the
+// descriptor-based chmod must not follow.
+var adminTokenBeforeChmod = func(path string) {}
 
 // adminTokenLogged remembers when each (condition, file) pair last had its
 // complaint logged, so the two conditions below are diagnoses rather than a
@@ -129,14 +135,13 @@ func EnsureAdminToken(path string) error {
 // the regular file this contract expects (a FIFO the plain calls would
 // otherwise block on forever).
 //
-// EnsureAdminToken is expressed as a call into the same body (below) rather
-// than as a second copy of the mint-and-parse logic, because its own
-// os.ReadFile/os.OpenFile calls are byte-identical in behavior to going
-// through instancefs for a path no tenant can ever reach: nothing on the
-// flat path is ever a symlink or a special file in practice, and
-// instancefs adds only refusals, never a different outcome, for an
-// ordinary regular file. Splitting path into dir/name here, once, is what
-// lets both callers share every line after the read.
+// EnsureAdminToken is the same body (below) for a flat row's file. A flat
+// tenant runs as the agent's uid and can plant anything at its env file
+// too, so the flat path is refused the same way at the leaf: it opens
+// through openOwnEnvNoFollow (no symlink, non-blocking, regular files
+// only), reads and tightens through that one descriptor, and appends
+// through it as well. Splitting path into dir/name here, once, is what
+// lets both callers share every line after the open.
 func EnsureAdminTokenBeneath(dir, name string) error {
 	return ensureAdminToken(dir, name, true, nil)
 }
@@ -157,10 +162,29 @@ func ensureAdminToken(dir, name string, beneath bool, guard mintGuard) error {
 	// token already there, and does the file end on a line boundary.
 	var raw []byte
 	var err error
+	// Neither open can block: adminTokenMu is process-wide, and a FIFO a
+	// tenant planted at its own env file must not park every other host's
+	// mint behind it (H2 flat-tier review, round 2). The nested read goes
+	// through instancefs; the flat one through readOwnEnv, which refuses a
+	// symlink (another tenant's env file, whose token the scheduler would
+	// otherwise send as this host's Bearer), a FIFO or a device at once, and
+	// caps the read.
+	//
+	// The file is opened once, and that one descriptor is both read and,
+	// when a token is already there, tightened: never a second path-based
+	// call a swapped-in link could redirect (Fable, review round 2).
+	var held *os.File
 	if beneath {
-		raw, err = instancefs.ReadBeneathLimit(dir, name, 1<<20)
+		held, err = instancefs.OpenBeneath(dir, name, os.O_RDONLY, 0)
 	} else {
-		raw, err = os.ReadFile(path)
+		held, err = openOwnEnvNoFollow(path, os.O_RDONLY, 0)
+	}
+	if err == nil {
+		defer held.Close()
+		raw, err = io.ReadAll(io.LimitReader(held, ownEnvReadLimit+1))
+		if err == nil && len(raw) > ownEnvReadLimit {
+			err = errOwnEnvTooLarge
+		}
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("read %s: %w", path, err)
@@ -176,23 +200,19 @@ func ensureAdminToken(dir, name string, beneath bool, guard mintGuard) error {
 		// because the token still works and refusing the wake over a mode
 		// would trade a hardening for an outage.
 		//
-		// Lstat first, and never chmod a symlink: os.Chmod is path-based
-		// chmod(2), which FOLLOWS one. A same-uid sibling — the residual the
-		// spec's §7.2 documents and accepts — that replaced <host>.env with a
-		// link would otherwise aim the agent's chmod at a file of its
-		// choosing, now once every 15s rather than once per instance
-		// lifetime. backend_exec.go does exactly this dance before it
-		// normalizes an instance socket ("a symlink planted at the route's
-		// path must not become a mode change somewhere else") and the hazard
-		// is the same one. The Perm check also keeps the common case — a file
-		// already at 0600 — down to the Lstat the guard costs anyway.
-		switch fi, statErr := os.Lstat(path); {
+		// On the descriptor that was read, never by path: a path-based
+		// chmod(2) follows a link, and a tenant that swapped its env file
+		// for one after the read would aim the agent's chmod at a file of
+		// its choosing (another tenant's, or /data/instances itself), once
+		// every scheduler tick. The open above already refused a link. The
+		// Perm check keeps the common case, a file already at 0600, to one
+		// fstat.
+		switch fi, statErr := held.Stat(); {
 		case statErr != nil:
 			logPerFile("chmod", path, fmt.Sprintf("activator: %s holds CARLOS_ADMIN_TOKEN but could not be stat'd to check its mode: %v — another UNIX user on this box may be able to read the instance's secret", path, statErr))
-		case fi.Mode()&os.ModeSymlink != 0:
-			logPerFile("chmod", path, fmt.Sprintf("activator: %s is a SYMLINK, not the instance's own env file — refusing to change its target's mode, and the token in it should be treated as compromised (a same-uid process on this box planted this)", path))
 		case fi.Mode().Perm() != 0o600:
-			if err := os.Chmod(path, 0o600); err != nil {
+			adminTokenBeforeChmod(path)
+			if err := held.Chmod(0o600); err != nil {
 				logPerFile("chmod", path, fmt.Sprintf("activator: %s holds CARLOS_ADMIN_TOKEN at mode %#o and could not be tightened to 0600: %v — another UNIX user on this box may be able to read the instance's secret", path, fi.Mode().Perm(), err))
 			}
 		}
@@ -230,7 +250,7 @@ func ensureAdminToken(dir, name string, beneath bool, guard mintGuard) error {
 	if beneath {
 		f, err = instancefs.OpenBeneath(dir, name, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
 	} else {
-		f, err = os.OpenFile(path, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
+		f, err = openOwnEnvNoFollow(path, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
 	}
 	if err != nil {
 		return fmt.Errorf("open %s: %w", path, err)
@@ -249,7 +269,9 @@ func ensureAdminToken(dir, name string, beneath bool, guard mintGuard) error {
 	// file written 0644 by hand (or by an older tool) now holds a secret, so
 	// it is tightened after the append, not before: chmod on a file the
 	// write then failed on would be a change for nothing.
-	if err := os.Chmod(path, 0o600); err != nil {
+	// On the descriptor written, never by path: the name can be swapped
+	// for a link between the append and a path-based chmod.
+	if err := f.Chmod(0o600); err != nil {
 		return fmt.Errorf("chmod %s: %w", path, err)
 	}
 	return nil

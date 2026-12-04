@@ -236,11 +236,11 @@ func TestDigestBoundStagingRefusesAManifestThatNoLongerHashesToTheDigest(t *test
 }
 
 // A copy this pass verified against one manifest is not proof against
-// another. a1 follows a channel promoted before the marker (no digest) and
-// reuses the staged v2 against the manifest the bucket answers first; b1
-// follows a channel whose pointer signs a different v2 manifest. b1 must not
-// reuse that copy on the strength of the pass's "already verified" memory:
-// it hashes the copy against its own checked manifest, finds it differs, and
+// another. a1 follows a channel whose pointer signs the v2 manifest the
+// bucket answers first and reuses the staged v2 against it; b1 follows a
+// channel whose pointer signs a different v2 manifest. b1 must not reuse
+// that copy on the strength of the pass's "already verified" memory: it
+// hashes the copy against its own checked manifest, finds it differs, and
 // since a1 now runs it, refuses.
 func TestADigestBoundHostNeverTrustsACopyVerifiedAgainstAnotherManifest(t *testing.T) {
 	s := NewDirStore(t.TempDir())
@@ -249,7 +249,15 @@ func TestADigestBoundHostNeverTrustsACopyVerifiedAgainstAnotherManifest(t *testi
 	opt := t.TempDir()
 	reg := testRegistry(t)
 	shipRelease(t, s, "bab", "myapp", "v2", adoptPlatform, []byte("signed v2"))
-	if err := Promote(ctx, s, priv, "bab", "myapp", "canary/a", "v2"); err != nil {
+	// a1's channel signs the digest of a v2 manifest for the "unsigned v2"
+	// bytes, written by hand: Promote signs the shipped bytes, and a
+	// digestless head binds to the promotion record, which names the shipped
+	// bytes too (stagePointerHead), so no head verifies the copy against
+	// this manifest unless its pointer signs it.
+	unsigned := putRawRelease(t, NewDirStore(t.TempDir()), "bab", "myapp", "v2", []byte("unsigned v2"), "")
+	if _, err := s.Put(ctx, ChannelKey("bab", "myapp", "canary/a"), signedPointerBytes(t, priv, &ChannelPointer{
+		Account: "bab", App: "myapp", Channel: "canary/a", Version: "v2", Digest: ManifestDigest(unsigned),
+	}), ""); err != nil {
 		t.Fatal(err)
 	}
 	markerOn(t, s, priv, "bab")
@@ -259,9 +267,8 @@ func TestADigestBoundHostNeverTrustsACopyVerifiedAgainstAnotherManifest(t *testi
 	if err := StageArtifact(opt, "bab", "v2", "myapp", []byte("unsigned v2")); err != nil {
 		t.Fatal(err)
 	}
-	// The bucket answers the first read of v2's manifest with one for the
-	// staged "unsigned v2" bytes, and every later read with the signed one.
-	unsigned := putRawRelease(t, NewDirStore(t.TempDir()), "bab", "myapp", "v2", []byte("unsigned v2"), "")
+	// The bucket answers the first read of v2's manifest with the one a1's
+	// pointer signs, and every later read with the signed (shipped) one.
 	flip := &flipStore{Store: s, key: ManifestKey("bab", "myapp", "v2"), first: unsigned}
 	addRoute(t, reg, "a1.example.com", "myapp", "canary/a", false)
 	addRoute(t, reg, "b1.example.com", "myapp", "canary/b", false)
@@ -272,7 +279,7 @@ func TestADigestBoundHostNeverTrustsACopyVerifiedAgainstAnotherManifest(t *testi
 		}
 	})
 	if v, _ := LiveVersion(opt, "a1.example.com"); v != "v2" {
-		t.Fatalf("setup: a1 live = %q, want v2 (it has no digest to check):\n%s", v, out.String())
+		t.Fatalf("setup: a1 live = %q, want v2 (its pointer signs that manifest):\n%s", v, out.String())
 	}
 	if v, _ := LiveVersion(opt, "b1.example.com"); v != "" {
 		t.Fatalf("b1 live on %q: a digest-bound host reused a copy verified against another manifest:\n%s", v, out.String())

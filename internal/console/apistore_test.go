@@ -622,7 +622,9 @@ func TestAPIStoreGrantAllowlistDoesNotFold(t *testing.T) {
 	if err := fx.st.AddMember(OpsAccountID, homoglyph, RoleMember, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	impostor := cliToken(t, fx, homoglyph, "code-store-grant-fold-imp")
+	// Keymail sign-in now refuses this address outright (identity.go, H4-M11);
+	// a legacy principal keeps the allowlist layer itself under test.
+	impostor := legacyCLIToken(t, fx, homoglyph)
 
 	// The member gate passes for this address — so a 403 below is the
 	// allowlist refusing, not the account resolution failing by accident.

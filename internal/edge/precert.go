@@ -60,15 +60,24 @@ package edge
 //     the provider does not hold the zone.
 //
 // A name covered by a wildcard this box can serve is left to the wildcard.
+//
+// A listed zone the provider cannot write (#1441: the zone is hosted
+// elsewhere, and the provider holds at most a copy nobody asks) works through
+// a challenge delegation instead: the zone's owner CNAMEs
+// _acme-challenge.<host> into CARLOS_ACME_DELEGATION_ZONE, the scheme
+// delegated wildcards use, and the TXT is written there. preIssueChallenge
+// decides which, before every order.
 
 import (
 	"context"
 	"crypto/ecdsa"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"slices"
 	"strings"
@@ -206,12 +215,101 @@ func newPreIssuer(zones, accounts []string, cache autocert.Cache, store release.
 }
 
 // dns01OrderFunc is the production order: a DNS-01 order for exactly host,
-// its challenge published directly at _acme-challenge.<host> in the
-// provider, under the deployment's DNS-01 account kept in cache.
-func dns01OrderFunc(cache autocert.Cache, directory string, dns dnsProvider) func(context.Context, string) (*tls.Certificate, *ecdsa.PrivateKey, error) {
+// under the deployment's DNS-01 account kept in cache, its challenge
+// published where preIssueChallenge says: directly at _acme-challenge.<host>,
+// or inside the delegation zone when the name's owner has CNAMEd it there
+// (#1441). A refusal there costs the CA nothing: no account, no order.
+func dns01OrderFunc(cache autocert.Cache, directory string, dns dnsProvider, delegationZone string, lookup cnameLookup) func(context.Context, string) (*tls.Certificate, *ecdsa.PrivateKey, error) {
 	return func(ctx context.Context, host string) (*tls.Certificate, *ecdsa.PrivateKey, error) {
-		return dns01Order(ctx, cache, directory, dns, host, "_acme-challenge."+host, "pre-issue "+host)
+		fqdn, err := preIssueChallenge(ctx, host, delegationZone, lookup)
+		if err != nil {
+			return nil, nil, err
+		}
+		return dns01Order(ctx, cache, directory, dns, host, fqdn, "pre-issue "+host)
 	}
+}
+
+// cnameLookup answers a name's canonical name, as net.Resolver.LookupCNAME
+// does (the production lookup, the same one the console's wildcard attach
+// gate uses).
+type cnameLookup func(ctx context.Context, name string) (string, error)
+
+// preIssueChallenge is where host's DNS-01 TXT goes (#1441). A zone the
+// operator lists in CARLOS_DNS01_ZONES may be delegated to a DNS host the
+// deployment cannot write (ti.to at DNSimple): a TXT in the provider's copy
+// of that zone lands where the CA never looks. Its owner delegates the
+// challenge instead, exactly as a delegated wildcard does:
+//
+//	_acme-challenge.<host> CNAME _acme-challenge.<host>.<delegation zone>
+//
+// and the CA follows the CNAME into our own zone. So:
+//
+//   - no CNAME (not found, or the name answers as itself): direct, at
+//     _acme-challenge.<host>, as before #1441;
+//   - a CNAME the zone's wildcard synthesizes (*.<zone> CNAME somewhere):
+//     direct too, as before #1441, since the TXT written there makes an
+//     explicit node the wildcard no longer answers for (Fable R1). Told
+//     apart from an explicit CNAME by asking a random sibling name: a
+//     wildcard answers it with the same target, an explicit record does not.
+//     Accepted limit (Astra R2): an explicit foreign CNAME with a
+//     same-target *.<host> beside it reads as a wildcard and goes direct,
+//     which is exactly main's behaviour before #1441 (a failed validation an
+//     hour, logged, HTTP-01 behind it). Refusing every ambiguous answer
+//     instead would refuse wildcard zones that work today;
+//   - a CNAME to exactly that delegation target: the TXT goes there;
+//   - any other CNAME, or one with no delegation zone set: refused, naming
+//     the record to create. The CA would follow it somewhere this box never
+//     writes, so an order could only fail validation, and failed validations
+//     count against the CA's limits;
+//   - a lookup that could not answer (timeout, server failure): refused for
+//     now, so the name backs off rather than ordering on a guess.
+//
+// The lookup only chooses between the two names built here; the TXT is never
+// written at a name the DNS answer supplies. Every name asked is absolute (a
+// trailing dot), so the resolver's search domains never stand in for a
+// missing record (Astra R1).
+func preIssueChallenge(ctx context.Context, host, delegationZone string, lookup cnameLookup) (string, error) {
+	direct := "_acme-challenge." + host
+	got, err := lookup(ctx, direct+".")
+	if err != nil {
+		var dnsErr *net.DNSError
+		if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+			return direct, nil
+		}
+		return "", fmt.Errorf("could not look up %s for a delegation CNAME: %v", direct, err)
+	}
+	got = strings.TrimSuffix(got, ".")
+	if got == "" || strings.EqualFold(got, direct) {
+		return direct, nil
+	}
+	want := direct + "." + delegationZone
+	if delegationZone != "" && strings.EqualFold(got, want) {
+		if len(want) > 253 {
+			return "", fmt.Errorf("delegated challenge name for %s exceeds 253 bytes", host)
+		}
+		return want, nil
+	}
+	if wildcardSynthesized(ctx, host, got, lookup) {
+		return direct, nil
+	}
+	if delegationZone == "" {
+		return "", fmt.Errorf("%s is a CNAME to %s, but CARLOS_ACME_DELEGATION_ZONE is unset, so this box cannot write a delegated challenge", direct, got)
+	}
+	return "", fmt.Errorf("%s is a CNAME to %s, not into the delegation zone; point it at %s", direct, got, want)
+}
+
+// wildcardSynthesized reports whether target, the CNAME answered for
+// _acme-challenge.<host>, comes from a wildcard rather than an explicit
+// record: a random sibling label under host answers the same target only
+// when a wildcard made both answers. Any failure answers false, which keeps
+// the refusal.
+func wildcardSynthesized(ctx context.Context, host, target string, lookup cnameLookup) bool {
+	probe := "_acme-challenge-" + strings.ToLower(rand.Text()) + "." + host
+	if len(probe) > 253 {
+		return false
+	}
+	got, err := lookup(ctx, probe+".")
+	return err == nil && strings.EqualFold(strings.TrimSuffix(got, "."), target)
 }
 
 // newPreIssuerFromEnv arms the pre-issuer, or returns nil: CARLOS_DNS01_ZONES
@@ -241,7 +339,11 @@ func (e *Edge) newPreIssuerFromEnv(cache autocert.Cache, mirror *certMirror, wm 
 		covered = func(h string) bool { return wm.certFor(h) != nil }
 	}
 	directory := envOr("CARLOS_ACME_DIRECTORY", letsEncryptDirectory)
-	return newPreIssuer(zones, accounts, cache, store, e.issuerGate, claims, mirror.Cert, covered, dns01OrderFunc(cache, directory, dns))
+	// The wildcard manager logs an invalid value when it parses one; with no
+	// manager (no wildcard domains on this box) nothing has, so log here.
+	delegation := acmeDelegationZone(os.Getenv("CARLOS_ACME_DELEGATION_ZONE"), wm == nil)
+	order := dns01OrderFunc(cache, directory, dns, delegation, net.DefaultResolver.LookupCNAME)
+	return newPreIssuer(zones, accounts, cache, store, e.issuerGate, claims, mirror.Cert, covered, order)
 }
 
 func (p *preIssuer) run() {

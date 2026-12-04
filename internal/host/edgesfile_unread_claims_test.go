@@ -158,7 +158,10 @@ func TestStartupAliasPassRemovesNothing(t *testing.T) {
 
 // TestStartupUsesTheNoRemovalPass pins the wiring: runHAIngressStartup's
 // alias pass has startup set, the ordinary pass does not, and the flag
-// reaches the report only through that parameter.
+// reaches the report only through aliasPassRules.noRemoval. The one other
+// no-removal pass is the scoped pass's adding run (aliasPassAdding, #1653),
+// which also keeps the last publication when incomplete, and only the
+// scoped pass runs it.
 func TestStartupUsesTheNoRemovalPass(t *testing.T) {
 	src, err := readHostSource("haingress.go")
 	if err != nil {
@@ -173,9 +176,34 @@ func TestStartupUsesTheNoRemovalPass(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Count(agent, "StartupNoRemoval: startup") != 1 || strings.Contains(agent, "StartupNoRemoval: true") ||
+	core, err := readHostSource("aliaspass.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent += core
+	if strings.Count(agent, "StartupNoRemoval:") != 1 || strings.Count(agent, "StartupNoRemoval: rules.noRemoval") != 1 ||
 		!strings.Contains(agent, "aliasPassReportingComplete(ctx, store, reg, cache, auth, region, false)") {
-		t.Fatal("StartupNoRemoval must be set only through the startup parameter, and the ordinary pass must pass false")
+		t.Fatal("StartupNoRemoval must be set only through aliasPassRules.noRemoval, and the ordinary pass must pass false")
+	}
+	if strings.Count(agent, "aliasPassRules{") != 2 || strings.Count(agent, "aliasPassRules{noRemoval: startup}") != 1 ||
+		strings.Count(agent, "aliasPassRules{noRemoval: true, keepPublished: true}") != 1 {
+		t.Fatal("aliasPassRules must be built only by the startup/ordinary wrapper (noRemoval: startup) and aliasPassAdding")
+	}
+	ci, err := readHostSource("changeindex.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := strings.Index(ci, "pass = aliasPassAdding")
+	if at < 0 || strings.Count(ci, "pass = aliasPassAdding") != 1 {
+		t.Fatal("the scoped pass no longer runs aliasPassAdding")
+	}
+	guard := ci[:at]
+	guard = guard[strings.LastIndex(guard, "\n\t\tif "):]
+	if !strings.HasPrefix(guard, "\n\t\tif keep != nil {") || strings.Contains(guard, "}") {
+		t.Fatal("only the scoped pass (keep != nil) may run aliasPassAdding")
+	}
+	if strings.Count(agent, "aliasPassAdding(") != 1 || strings.Contains(src, "aliasPassAdding") {
+		t.Fatal("aliasPassAdding is the scoped pass's alone")
 	}
 }
 

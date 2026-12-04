@@ -444,6 +444,15 @@ type Edge struct {
 	// holds, for the fair share in backhaulAcquire. Keyed by box for the
 	// reason backhaulInflight is; each Shares bounds its own client keys.
 	backhaulShares sync.Map // box → *ratelimit.Shares
+	// backhaulStreamInflight and backhaulStreamShares are the same pair for
+	// the stream pool: the slots upgrade requests (WebSockets) take, held
+	// for the life of the socket (backhaulAcquireStream). Keyed by box for
+	// the same reason.
+	backhaulStreamInflight sync.Map // box → *atomic.Int64
+	backhaulStreamShares   sync.Map // box → *ratelimit.Shares
+	// backhaulShed counts the hops backhaulAdmit refused, by kind, since
+	// this edge started (BackhaulSheds).
+	backhaulShed struct{ requests, streams, fairShare atomic.Uint64 }
 	// bodyReads counts, per client, the request bodies this edge is still
 	// waiting on (readBoundedBody), built on first use. Its own Shares, not
 	// a box's: the wait happens before any hop is admitted.
@@ -2769,7 +2778,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// delivers it (assetcatch.go); every other observer below
 			// still sees it.
 			if m := e.usageMeter.Load(); m != nil && !out.unbilled {
-				m.Record(up.route, 1, bytes, hopped)
+				m.Record(up.route, up.route.Host, 1, bytes, hopped)
 			}
 			if ob.status >= 500 && !out.answered {
 				e.emitEdgeError(up.route, up.viaTunnel, r, ob.status, out.cause)
@@ -4678,9 +4687,19 @@ func fleetProxy(fleet, boxLabel string, authoritative bool, hub *TunnelHub) *htt
 // its edges file.
 
 // backhaulMaxInflight is the containment ruling of 2026-08-24: at most this
-// many backhauled requests may be in flight toward any ONE home box at a
-// time, counted on the SENDING edge. At the limit the sender answers 503 +
-// Retry-After: 2 (backhaul, below) rather than dialling.
+// many backhauled request/response hops may be in flight toward any ONE home
+// box at a time, counted on the SENDING edge. At the limit the sender answers
+// 503 + Retry-After: 2 (backhaulAdmit, below) rather than dialling.
+//
+// Since #1535 it is one of TWO pools per destination box. An upgraded hop (a
+// WebSocket) holds its slot for the life of the socket, so a few dozen
+// dashboard tabs holding sockets open filled the old single cap of 64 and
+// every ordinary request to that box got 503. Every hop is still admitted
+// here, upgrade request or not, and one the home answers with a 101 moves to
+// the stream pool (backhaulMaxStreams) at that moment (hopTo). So this pool
+// holds no open sockets. Its default stays 64, the ruling's number: the
+// split is the fix, not a larger cap. An operator who needs more raises
+// either limit per sending edge, in its host.env or as a group parameter.
 //
 // A concurrency bound and not a rate: cross-region egress is (concurrent
 // streams × per-stream bandwidth), so a request-rate cap would neither bound
@@ -4692,7 +4711,9 @@ func fleetProxy(fleet, boxLabel string, authoritative bool, hub *TunnelHub) *htt
 // Sender-side because every backhauled byte traverses BOTH legs (home →
 // sender, sender → client), so one cap here bounds both boxes' egress at
 // once; the home box needs no twin, its inbound hops being bounded by the sum
-// of its siblings' caps.
+// of its siblings' caps. With two pools that bound is the sum of both pools
+// over every sibling: at most backhaulMaxInflight + backhaulMaxStreams hops
+// from each sending edge toward any one box.
 //
 // A var, not a const, so a test can shorten it — the same reason backhaulPort
 // is one. There is deliberately no "off" value: an unbounded cross-region
@@ -4706,28 +4727,95 @@ var backhaulMaxInflight atomic.Int64
 
 const defaultBackhaulMaxInflight = 64
 
-func init() { backhaulMaxInflight.Store(defaultBackhaulMaxInflight) }
+// backhaulMaxStreams is the stream pool's cap: at most this many upgraded
+// hops (WebSockets) may be open toward any one home box at a time, counted
+// on the sending edge like backhaulMaxInflight and for the same egress
+// ruling. A var and atomic for backhaulMaxInflight's reasons.
+//
+// The pool is chosen from the RESPONSE, as the home edge's own rate limit
+// does (ServeHTTP's upgrade branch): the Upgrade header is the client's to
+// send, so it must not buy a request out of the request pool. A hop is
+// admitted on a request slot, and only when the home answers 101 does it
+// take a stream slot (with the stream pool's own fair share, for the same
+// client key) and give the request slot back (backhaulStreamAt101). A
+// stream pool with no room fails the hop there: the backend connection is
+// closed and the client gets 503 + Retry-After: 2, or the 429 for a share
+// refusal. So a stream slot is only ever a real upgraded socket. An upgrade
+// request toward a box whose stream pool is already full is refused the
+// same way before it dials (hopTo), so retries against a full pool cost no
+// request slot and never reach the app.
+//
+// What a socket costs, estimated and not measured: about 100 KB per upgraded
+// hop on each of the two boxes, from the proxy's two 32 KiB copy buffers,
+// the TLS state and three goroutines. A full default pool of 128 is about
+// 13 MB on the home box per sending sibling. The sender pays the same per
+// destination box, so its own worst case is that times the number of home
+// boxes it forwards to. The home box carries that same cost for a visitor
+// who opens the socket to it directly, and it has no cap on direct upgrades
+// (planthrottle.go's refusal of a throttled account aside), so a relayed
+// socket adds no exposure beyond the same visitors connecting directly. The
+// sum over the home box's sending edges is its worst case. One aggregate
+// budget on the receiving side, across every sender, is a follow-up.
+//
+// Not reclassified in this slice: a long-lived response to an ordinary
+// request (server-sent events, a long poll) still holds a request-pool slot
+// for its life. Moving those is a follow-up.
+var backhaulMaxStreams atomic.Int64
+
+const defaultBackhaulMaxStreams = 128
+
+func init() {
+	backhaulMaxInflight.Store(defaultBackhaulMaxInflight)
+	backhaulMaxStreams.Store(defaultBackhaulMaxStreams)
+}
 
 // backhaulInflightFromEnv reads CARLOS_BACKHAUL_MAX_INFLIGHT. Unset,
 // unparseable or ≤ 0 all mean the default: a typo'd knob must not silently
 // uncap (or, worse, zero-cap) a deployment's backhaul.
 func backhaulInflightFromEnv() int {
-	raw := strings.TrimSpace(os.Getenv("CARLOS_BACKHAUL_MAX_INFLIGHT"))
+	return backhaulCapFromEnv("CARLOS_BACKHAUL_MAX_INFLIGHT", defaultBackhaulMaxInflight, "concurrent backhauled requests per home box")
+}
+
+// backhaulStreamsFromEnv reads CARLOS_BACKHAUL_MAX_STREAMS, by
+// backhaulInflightFromEnv's rules.
+func backhaulStreamsFromEnv() int {
+	return backhaulCapFromEnv("CARLOS_BACKHAUL_MAX_STREAMS", defaultBackhaulMaxStreams, "open backhauled WebSockets per home box")
+}
+
+func backhaulCapFromEnv(name string, def int, what string) int {
+	raw := strings.TrimSpace(os.Getenv(name))
 	if raw == "" {
-		return defaultBackhaulMaxInflight
+		return def
 	}
 	n, err := strconv.Atoi(raw)
 	if err != nil || n <= 0 {
-		log.Printf("edge: CARLOS_BACKHAUL_MAX_INFLIGHT=%q is not a positive integer — using the default of %d concurrent backhauled requests per home box", raw, defaultBackhaulMaxInflight)
-		return defaultBackhaulMaxInflight
+		log.Printf("edge: %s=%q is not a positive integer; using the default of %d %s", name, raw, def, what)
+		return def
 	}
 	return n
 }
 
 // backhaulClientShare is the most slots one client may hold toward a
 // destination box while the box is at least half full. A fixed number, not a
-// setting: the sending edge has no route row to read one from (#358).
+// setting: the sending edge has no route row to read one from (#358). It is
+// scaled down for a small cap (backhaulShare).
 const backhaulClientShare = 8
+
+// backhaulStreamClientShare is the same for the stream pool: the most open
+// sockets one client may hold toward a box while that box's stream pool is
+// at least half full. Larger than backhaulClientShare because a real
+// visitor's browser holds several sockets for as long as its tabs are open,
+// and no more than a quarter of any pool (backhaulShare), so one client
+// cannot fill it: at the default cap of 128 the share is 32, and the whole
+// 64 applies from a cap of 256.
+const backhaulStreamClientShare = 64
+
+// backhaulShare is a pool's per-client share at cap limit: the pool's
+// constant, but never more than a quarter of the cap (and at least one), so
+// an operator who lowers a cap does not leave one client able to fill it.
+func backhaulShare(share int, limit int64) int {
+	return int(min(int64(share), max(1, limit/4)))
+}
 
 // backhaulSharesMaxKeys bounds the clients tracked per destination box.
 const backhaulSharesMaxKeys = 10_000
@@ -4750,12 +4838,34 @@ func (e *Edge) backhaulClientKey(r *http.Request) string {
 	return p.String()
 }
 
-// backhaulAcquire reserves one in-flight slot toward box, or reports why it
-// cannot: saturation (ok and shed both false, the box's cap is spent) or a
+// backhaulPool is one of a box's two pools: where its counts live, its cap
+// and fair share, and the names its log lines use.
+type backhaulPool struct {
+	inflight, shares *sync.Map
+	limit            int64
+	share            int
+	logKey           string // throttle key prefix for a share refusal
+	slots            string // what the log line calls the pool's slots
+}
+
+func (e *Edge) requestPool() backhaulPool {
+	limit := backhaulMaxInflight.Load()
+	return backhaulPool{&e.backhaulInflight, &e.backhaulShares, limit, backhaulShare(backhaulClientShare, limit),
+		"backhaul-share ", "slots"}
+}
+
+func (e *Edge) streamPool() backhaulPool {
+	limit := backhaulMaxStreams.Load()
+	return backhaulPool{&e.backhaulStreamInflight, &e.backhaulStreamShares, limit, backhaulShare(backhaulStreamClientShare, limit),
+		"backhaul-streams-share ", "stream slots"}
+}
+
+// backhaulAcquire reserves one request-pool slot toward box, or reports why
+// it cannot: saturation (ok and shed both false, the box's cap is spent) or a
 // fair-share refusal (shed true). releaseSlot must be called exactly once
-// when the hop's ServeHTTP returns — a streaming or upgraded response holds
-// its slot for the life of the stream, deliberately: a long-lived stream IS
-// sustained cross-region egress, which is the thing being bounded.
+// when the hop's ServeHTTP returns — a streaming response holds its slot for
+// the life of the stream, deliberately: a long-lived stream IS sustained
+// cross-region egress, which is the thing being bounded.
 //
 // The fair share is the home edge's rule over the sending edge's slots: while
 // the box's slots are at least half taken, a client that already holds
@@ -4774,16 +4884,28 @@ func (e *Edge) backhaulClientKey(r *http.Request) string {
 // cross-region bytes the cap exists to prevent. A fair-share refusal rolls
 // the count back the same way.
 func (e *Edge) backhaulAcquire(box, clientKey string) (releaseSlot func(), ok bool, shed bool) {
+	return e.acquirePoolSlot(e.requestPool(), box, clientKey)
+}
+
+// backhaulAcquireStream is backhaulAcquire over the stream pool, for a hop
+// the home has answered with a 101: its own counts, its own cap
+// (backhaulMaxStreams) and its own fair share (backhaulStreamClientShare),
+// with every rule above. An upgraded hop holds its slot for the life of the
+// socket.
+func (e *Edge) backhaulAcquireStream(box, clientKey string) (releaseSlot func(), ok bool, shed bool) {
+	return e.acquirePoolSlot(e.streamPool(), box, clientKey)
+}
+
+func (e *Edge) acquirePoolSlot(p backhaulPool, box, clientKey string) (releaseSlot func(), ok bool, shed bool) {
 	// Load first, like backhaulTransport: LoadOrStore would allocate a
 	// counter per backhauled request just to throw it away on the hit path.
-	v, hit := e.backhaulInflight.Load(box)
+	v, hit := p.inflight.Load(box)
 	if !hit {
-		v, _ = e.backhaulInflight.LoadOrStore(box, new(atomic.Int64))
+		v, _ = p.inflight.LoadOrStore(box, new(atomic.Int64))
 	}
 	n := v.(*atomic.Int64)
-	limit := backhaulMaxInflight.Load()
 	held := n.Add(1)
-	if held > limit {
+	if held > p.limit {
 		n.Add(-1)
 		return nil, false, false
 	}
@@ -4793,27 +4915,27 @@ func (e *Edge) backhaulAcquire(box, clientKey string) (releaseSlot func(), ok bo
 	var once sync.Once
 	var releaseShare func()
 	if clientKey != "" && e.rateMode != RateOff {
-		sv, hit := e.backhaulShares.Load(box)
+		sv, hit := p.shares.Load(box)
 		if !hit {
-			sv, _ = e.backhaulShares.LoadOrStore(box, ratelimit.NewShares(backhaulSharesMaxKeys))
+			sv, _ = p.shares.LoadOrStore(box, ratelimit.NewShares(backhaulSharesMaxKeys))
 		}
 		shares := sv.(*ratelimit.Shares)
 		// Busy is the slots already taken, not counting this request.
-		busy := held-1 >= limit/2
-		rel, admitted := shares.Acquire(clientKey, busy, backhaulClientShare)
+		busy := held-1 >= p.limit/2
+		rel, admitted := shares.Acquire(clientKey, busy, p.share)
 		if !admitted {
 			verb := "refused"
 			if e.rateMode == RateObserve {
 				verb = "would refuse"
 			}
-			e.logThrottled("backhaul-share "+box, fmt.Sprintf(
-				"backhaul to %s is at least half full (%d of %d slots) and client %s holds %d of them — %s the request (fair share %d)",
-				box, held-1, limit, clientKey, shares.Held(clientKey), verb, backhaulClientShare))
+			e.logThrottled(p.logKey+box, fmt.Sprintf(
+				"backhaul to %s is at least half full (%d of %d %s) and client %s holds %d of them; %s the request (fair share %d)",
+				box, held-1, p.limit, p.slots, clientKey, shares.Held(clientKey), verb, p.share))
 			if e.rateMode == RateEnforce {
 				n.Add(-1)
 				return nil, false, true
 			}
-			rel, _ = shares.Acquire(clientKey, false, backhaulClientShare)
+			rel, _ = shares.Acquire(clientKey, false, p.share)
 		}
 		releaseShare = rel
 	}
@@ -4825,6 +4947,27 @@ func (e *Edge) backhaulAcquire(box, clientKey string) (releaseSlot func(), ok bo
 			n.Add(-1)
 		})
 	}, true, false
+}
+
+// BackhaulSheds is how many hops this edge's backhaul has refused since it
+// started, by kind: request-pool saturation and stream-pool saturation (both
+// a 503) and fair-share refusals of either pool (a 429). Observe mode's
+// "would refuse" is not a refusal and is not counted. The agent's metrics
+// loop reads it once a tick: all three go into the metrics sample, and the
+// two saturation kinds feed the backhaul_shed rule.
+type BackhaulSheds struct {
+	Requests  uint64
+	Streams   uint64
+	FairShare uint64
+}
+
+// BackhaulSheds reads the counters. In-process atomics only: no store read.
+func (e *Edge) BackhaulSheds() BackhaulSheds {
+	return BackhaulSheds{
+		Requests:  e.backhaulShed.requests.Load(),
+		Streams:   e.backhaulShed.streams.Load(),
+		FairShare: e.backhaulShed.fairShare.Load(),
+	}
 }
 
 // backhaulPort is the port a home edge answers on. Always 443 in production —
@@ -4905,14 +5048,32 @@ func (e *Edge) backhaulTo(w http.ResponseWriter, r *http.Request, host, eip, box
 func (e *Edge) hopTo(w http.ResponseWriter, r *http.Request, host, eip, box string, key []byte, event string, tr http.RoundTripper,
 	onError func(http.ResponseWriter, *http.Request, error), onResponse func(*http.Response)) bool {
 	// Containment (the egress ruling, 2026-08-24), between the last guard and
-	// the dial: backhaulAdmit answers a refused hop itself.
+	// the dial: backhaulAdmit answers a refused hop itself. Every hop starts
+	// on a request slot, upgrade request or not (backhaulMaxStreams).
+	//
+	// An upgrade request toward a box whose stream pool is already full is
+	// refused first, with no dial: it could only be refused at its 101, after
+	// holding a request slot for the handshake and reaching the app. This is
+	// advisory, and only ever refuses: the header admits nothing, and the
+	// stream slot is still taken at the 101, which is refused there if
+	// another socket took the last slot in between.
+	if isUpgradeRequest(r) && e.backhaulStreamsFull(box) {
+		e.refuseBackhaulStream(box, eip)
+		answerBackhaulStreamsBusy(w)
+		return false
+	}
+	clientKey := e.backhaulClientKey(r)
 	releaseSlot, ok := e.backhaulAdmit(w, r, eip, box)
 	if !ok {
 		return false
 	}
-	// Held until the hop's ServeHTTP returns, which for a stream or an
-	// upgraded connection is the life of the stream (backhaulAcquire).
-	defer releaseSlot()
+	// Held until the hop's ServeHTTP returns, which for a stream is the
+	// life of the stream (backhaulAcquire). A 101 swaps it for a stream
+	// slot (below) before the proxy hijacks the connection. The swap runs
+	// in the proxy's ModifyResponse, on this goroutine, so slot needs no
+	// lock.
+	slot := releaseSlot
+	defer func() { slot() }()
 	// The MAC is over the CONCRETE request host — never the wildcard map key
 	// that may have matched it — because the home edge verifies against its own
 	// literal request host (hopMAC canonicalizes both, mesh.go).
@@ -4935,6 +5096,46 @@ func (e *Edge) hopTo(w http.ResponseWriter, r *http.Request, host, eip, box stri
 			return scrub(resp)
 		}
 	}
+	// A 101 is an open socket from here on: it takes a stream slot and gives
+	// the request slot back, or the hop fails. A refusal returned from
+	// ModifyResponse makes the proxy close the backend connection (the 101's
+	// body) and call ErrorHandler, which answers it below, before any other
+	// error handling (a retry must not take a refused upgrade elsewhere).
+	// The destination did answer, and well: onResponse still sees its 101,
+	// so a forward's health observation (forwardHAObserved) records a
+	// success and not a destination failure. Only the scrub is skipped.
+	modify := p.ModifyResponse
+	p.ModifyResponse = func(resp *http.Response) error {
+		if resp.StatusCode == http.StatusSwitchingProtocols {
+			stream, err := e.backhaulStreamAt101(box, eip, clientKey)
+			if err != nil {
+				if onResponse != nil {
+					onResponse(resp)
+				}
+				return err
+			}
+			request := slot
+			slot = stream
+			request()
+		}
+		if modify == nil {
+			return nil
+		}
+		return modify(resp)
+	}
+	fail := p.ErrorHandler
+	p.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		switch {
+		case errors.Is(err, errBackhaulStreamShare):
+			writeRateLimited(w, time.Second)
+		case errors.Is(err, errBackhaulStreamsBusy):
+			answerBackhaulStreamsBusy(w)
+		case fail != nil:
+			fail(w, r, err)
+		default:
+			w.WriteHeader(http.StatusBadGateway)
+		}
+	}
 	// The client boundary for informational responses: a 1xx from the home
 	// reaches w through the proxy's trace hook, past ModifyResponse, so the
 	// asset vocabulary comes off it here (assetInformationalScrub).
@@ -4943,10 +5144,12 @@ func (e *Edge) hopTo(w http.ResponseWriter, r *http.Request, host, eip, box stri
 	return true
 }
 
-// backhaulAdmit takes one backhaul slot toward box for r's client
+// backhaulAdmit takes one request-pool slot toward box for r's client
 // (backhaulAcquire with backhaulClientKey), or answers the refusal on w and
-// reports false. It is the one place both refusals are written, for an
-// ordinary hop (backhaulTo) and for a far asset fill (serveAssetFar).
+// reports false. It is the one place a hop's admission refusals are written
+// and counted (BackhaulSheds), for an ordinary hop (hopTo) and for a far
+// asset fill (serveAssetFar). An upgrade request is admitted here like any
+// other; its stream slot is taken at the 101 (backhaulStreamAt101).
 //
 // A saturated home box is answered here, with no dial and no bytes crossing
 // a region. 503 + Retry-After: 2 is this package's established "come back
@@ -4963,16 +5166,65 @@ func (e *Edge) backhaulAdmit(w http.ResponseWriter, r *http.Request, eip, box st
 	if shed {
 		// The fair share, not saturation: this client holds its share of a
 		// busy hop. The same 429 the home edge gives (writeRateLimited).
+		e.backhaulShed.fairShare.Add(1)
 		writeRateLimited(w, time.Second)
 		return nil, false
 	}
 	if !ok {
+		e.backhaulShed.requests.Add(1)
 		e.logThrottled("backhaul-saturated "+box,
-			fmt.Sprintf("backhaul to %s (%s) is at its in-flight cap (%d) — answering 503 + Retry-After: 2", box, eip, backhaulMaxInflight.Load()))
+			fmt.Sprintf("backhaul to %s (%s) is at its in-flight cap (%d); answering 503 with Retry-After: 2", box, eip, backhaulMaxInflight.Load()))
 		Unavailable(w, "backhaul-busy", "temporarily busy", 2)
 		return nil, false
 	}
 	return releaseSlot, true
+}
+
+// The refusals backhaulStreamAt101 returns, which hopTo's ErrorHandler
+// answers: the stream pool's fair share (429) and its cap (503).
+var (
+	errBackhaulStreamShare = errors.New("backhaul: client holds its share of the stream pool")
+	errBackhaulStreamsBusy = errors.New("backhaul: stream pool full")
+)
+
+// backhaulStreamAt101 takes a stream slot toward box for the client with
+// clientKey, once the home has answered a hop with 101 Switching Protocols,
+// or counts and logs the refusal and returns the error that fails the hop.
+// The log key is per box, "backhaul-streams-saturated "+box, beside the
+// request pool's "backhaul-saturated "+box.
+func (e *Edge) backhaulStreamAt101(box, eip, clientKey string) (releaseSlot func(), err error) {
+	releaseSlot, ok, shed := e.backhaulAcquireStream(box, clientKey)
+	switch {
+	case shed:
+		e.backhaulShed.fairShare.Add(1)
+		return nil, errBackhaulStreamShare
+	case !ok:
+		e.refuseBackhaulStream(box, eip)
+		return nil, errBackhaulStreamsBusy
+	}
+	return releaseSlot, nil
+}
+
+// backhaulStreamsFull reports whether box's stream pool is at its cap now:
+// hopTo's advisory refusal of an upgrade request before it dials. A read of
+// the counter, so it can be stale either way; the 101 decides.
+func (e *Edge) backhaulStreamsFull(box string) bool {
+	v, ok := e.backhaulStreamInflight.Load(box)
+	return ok && v.(*atomic.Int64).Load() >= backhaulMaxStreams.Load()
+}
+
+// refuseBackhaulStream counts and logs one stream-pool saturation, at
+// admission or at the 101, under one per-box log key.
+func (e *Edge) refuseBackhaulStream(box, eip string) {
+	e.backhaulShed.streams.Add(1)
+	e.logThrottled("backhaul-streams-saturated "+box,
+		fmt.Sprintf("backhaul to %s (%s) is at its stream cap (%d open WebSockets); answering 503 with Retry-After: 2", box, eip, backhaulMaxStreams.Load()))
+}
+
+// answerBackhaulStreamsBusy is the stream pool's 503, the one place its
+// site is named (each Unavailable site is one call site).
+func answerBackhaulStreamsBusy(w http.ResponseWriter) {
+	Unavailable(w, "backhaul-streams-busy", "temporarily busy", 2)
 }
 
 // backhaulTransport is the cached outbound transport for one home box. The
@@ -5231,6 +5483,7 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	// than per request (backhaulMaxInflight). Inert on a single-box
 	// deployment, where nothing is ever backhauled at all.
 	backhaulMaxInflight.Store(int64(backhaulInflightFromEnv()))
+	backhaulMaxStreams.Store(int64(backhaulStreamsFromEnv()))
 
 	// GeoIP (geoip spec §5.1): a tunnel client takes the hub's answer and
 	// mirrors nothing; an edge with the deployment store mirrors; anything

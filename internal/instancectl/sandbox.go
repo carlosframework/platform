@@ -192,6 +192,9 @@ func (s *Server) withSandboxState(rep ProbeReport) ProbeReport {
 	if state.Configured == "" {
 		state.Configured = execsandbox.Auto
 	}
+	if errors.Is(s.SandboxConfigErr, execsandbox.ErrUnset) {
+		state.Configured = execsandbox.Unset
+	}
 	if state.Effective == execsandbox.EffectiveGVisor {
 		if lock, err := execsandbox.LoadRunscLock(); err == nil {
 			state.RunscVersion = lock.Release

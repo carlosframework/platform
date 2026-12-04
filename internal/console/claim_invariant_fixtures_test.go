@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -329,6 +330,24 @@ func (cx *claimCase) authorizePlan(t *testing.T) {
 	cx.vars["manifest_digest"] = plan.ManifestDigest
 }
 
+// unboundRecord replaces kass v1's promotion record with one a console
+// before v0.44.2 wrote (#1684): signed under deploy.claim-ci, a grant
+// naming no account, minted while bab's deploy credential claim-ci for kass
+// was live. The unbound door binds it. The credential is minted through
+// the services door, as the world's other credentials are, so kass's
+// admission sees the write; the grant is minted a second after it, lives a
+// console deploy grant's 5 minutes, and the promote it was minted for has
+// its audit row under the credential's actor, service:bab/claim-ci, as
+// the CLI promote door writes it.
+func (cx *claimCase) unboundRecord(t *testing.T) {
+	t.Helper()
+	cx.mustAPI(t, http.MethodPost, "/api/cli/services/bab",
+		`{"name":"claim-ci","role":"deploy","app":"kass","rungs":["canary","edge"]}`, http.StatusOK, http.StatusCreated)
+	minted := time.Now().UTC().Truncate(time.Second).Add(time.Second)
+	plantUnboundRecord(t, cx.rel, cx.priv, release.OpsAccount, "kass", "v1", "deploy.claim-ci", minted, deployGrantTTL)
+	auditPromote(t, cx.st, OpsAccountID, "kass", "service:bab/claim-ci", "v1", "edge", minted.Add(time.Minute))
+}
+
 func (cx *claimCase) trash(t *testing.T, app string) {
 	t.Helper()
 	cx.mustAPI(t, http.MethodPost, "/api/cli/apps/bab/"+app+"/delete", "", http.StatusOK)
@@ -412,6 +431,69 @@ func (cx *claimCase) emailDomainEnsured(t *testing.T) {
 	cx.emailDeclared(t)
 	cx.mailFake.StatusOnEnsure.DKIM, cx.mailFake.StatusOnEnsure.MailFrom, cx.mailFake.StatusOnEnsure.Sending = "SUCCESS", "SUCCESS", "SUCCESS"
 	ensureEmailDomain(t, cx.consoleFixture, cx.bearer, "titogo", claimMailDomain)
+}
+
+// instanceSenderWorld: titogo switched to submission on its platform mail
+// domain, instance acme.go.tito.io, and, with sender, that instance's own
+// sender holding p@<domain>.
+func (cx *claimCase) instanceSenderWorld(t *testing.T, sender bool) {
+	t.Helper()
+	cx.instanceWorld(t)
+	cx.instance(t, `{"host":"acme.go.tito.io","region":"ie"}`)
+	cx.emailProvisioned(t)
+	if _, err := mail.SwitchOn(context.Background(), cx.srv.claimMailStore(), cx.srv.cfg.MailProvisioner,
+		"bab", "titogo", nil, "setup@example.com", time.Now()); err != nil {
+		t.Fatalf("switch on: %v", err)
+	}
+	if sender {
+		if _, err := mail.CreateInstanceSender(context.Background(), cx.srv.claimMailStore(), "bab", "titogo", "acme.go.tito.io",
+			[]string{"p@" + claimMailDomain}, "setup@example.com", time.Now()); err != nil {
+			t.Fatalf("create instance sender: %v", err)
+		}
+	}
+}
+
+// perInstanceOn stamps the app-level user as reaped (submission §7.4)
+// and switches per-instance mode on.
+func (cx *claimCase) perInstanceOn(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	sn, etag, err := mail.GetSender(ctx, cx.rel, "bab", "titogo", mail.SenderAppID)
+	if err != nil || sn == nil {
+		t.Fatalf("app sender: %v", err)
+	}
+	now := time.Now()
+	sn.Provisioned = nil
+	sn.Submission.AppUserReapedAt = &now
+	if _, err := mail.PutSender(ctx, cx.srv.claimMailStore(), "bab", "titogo", sn, etag); err != nil {
+		t.Fatalf("stamp reaped: %v", err)
+	}
+	if _, err := mail.SetPerInstance(ctx, cx.srv.claimMailStore(), "bab", "titogo", true, "setup", now); err != nil {
+		t.Fatalf("per-instance on: %v", err)
+	}
+}
+
+func (cx *claimCase) senderExists(want bool) string {
+	has, err := mail.HasInstanceSender(context.Background(), cx.rel, "bab", "titogo", "acme.go.tito.io")
+	if err != nil {
+		return err.Error()
+	}
+	if has != want {
+		return fmt.Sprintf("instance sender exists = %v, want %v", has, want)
+	}
+	return ""
+}
+
+func (cx *claimCase) senderHolds(address string, want bool) string {
+	sn, _, err := mail.GetSender(context.Background(), cx.rel, "bab", "titogo", "acme.go.tito.io")
+	if err != nil {
+		return err.Error()
+	}
+	held := sn != nil && sn.Grant != nil && slices.Contains(sn.Grant.Addresses, address)
+	if held != want {
+		return fmt.Sprintf("%s granted = %v, want %v", address, held, want)
+	}
+	return ""
 }
 
 func (cx *claimCase) emailProvisioned(t *testing.T) {
@@ -885,6 +967,11 @@ var claimFixtures = map[string]claimFixture{
 	// The backups door (member backups §1, #898).
 	"route GET /api/cli/apps/{account}/{app}/instances/{host}/backups": claimRead("reads the instance record and, off a host-claim console, lists its copy's files; writes nothing"),
 
+	// The interactive sessions read (apiinteractivesetting.go, passkey gate
+	// spec §6.4): on a host-claim console it reads config.json's interactive
+	// alone, never the console's policy row.
+	"route GET /api/cli/apps/{account}/{app}/interactive": claimRead("reads interactive from the app's config.json; a host-claim console reads no policy row and writes nothing"),
+
 	"route GET /api/cli/apps/{account}/{app}/door-keys":             claimRead("lists door keys"),
 	"route GET /api/cli/apps/{account}/{app}/edge-refs/{code}":      claimRead("reads one edge record and the mesh key to verify the code"),
 	"route GET /api/cli/apps/{account}/{app}/email":                 claimRead("reads the email record"),
@@ -911,6 +998,8 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/apps/{account}/{app}/releases":              claimRead("lists releases"),
 	"route GET /api/cli/apps/{account}/{app}/releases/{version}/authorize": claimRead(
 		"reads one build's manifest digests"),
+	"route GET /api/cli/apps/{account}/{app}/releases/unbound": claimRead(
+		"lists promotion records signed under a grant naming no account, and checks credential rows; writes nothing"),
 	"route GET /api/cli/apps/{account}/{app}/releases/{version}/manifest": claimRead(
 		"reads one release's stored manifest bytes"),
 	"route GET /api/cli/apps/{account}/{app}/releases/{version}/artifacts/{file}": claimRead(
@@ -970,6 +1059,20 @@ var claimFixtures = map[string]claimFixture{
 	"route POST /api/cli/link/rotate":                        claimNonApp("replaces this deployment's link credential on the serving console and in the registry's home_link row; names no app"),
 	"route DELETE /api/cli/link":                             claimNonApp("unlinks on the serving console and forgets the registry's home_link row and published set; names no app"),
 	"route DELETE /api/link":                                 claimNonApp("revokes the link: its links row, its credential and its channel; a host-claim console holds no linked apps (publish refuses there)"),
+	// Public shares are linked apps, so a host-claim console refuses both
+	// share doors with the link doors' refusal before anything is read.
+	"route POST /api/cli/shares/{account}": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/shares/bab", `{"name":"titogo"}`),
+		status: http.StatusConflict,
+		msg:    copyLinkedHostClaim,
+	}},
+	"route POST /api/cli/system/shares/stop": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/system/shares/stop", `{"host":"titogo.bab.apps.example.com"}`),
+		status: http.StatusConflict,
+		msg:    copyLinkedHostClaim,
+	}},
 	"route POST /api/link/publications": {refused: &claimRefusalFixture{
 		apps:   claimRefs("bab/titogo"),
 		setup:  func(t *testing.T, cx *claimCase) { cx.vars["linktoken"], cx.vars["linkid"] = claimMintLink(t, cx) },
@@ -1149,6 +1252,7 @@ var claimFixtures = map[string]claimFixture{
 	"route POST /a/{sqid}/invite":                claimNonApp("account invitations (invites table)"),
 	"route POST /a/{sqid}/invite/revoke":         claimNonApp("revokes an account invitation"),
 	"route POST /a/{sqid}/members/remove":        claimNonApp("account membership rows; a person's own tokens carry no app"),
+	"route POST /a/{sqid}/members/role":          claimNonApp("account membership roles"),
 	"route POST /a/{sqid}/members/transfer":      claimNonApp("account ownership: membership roles"),
 	"route POST /a/{sqid}/services/new": {door: &claimDoor{
 		apps: claimRefs("bab/titogo"),
@@ -1822,6 +1926,66 @@ var claimFixtures = map[string]claimFixture{
 		},
 		do: claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/email/rotate", `{}`),
 	}},
+	// The instance-sender doors (instance senders §5). The world has titogo
+	// switched to submission on its platform mail domain, with instance
+	// acme.go.tito.io; each door's check reads the sender it changes.
+	"route POST /api/cli/apps/{account}/{app}/instances/{host}/email": {door: &claimDoor{
+		apps:  claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) { cx.instanceSenderWorld(t, false) },
+		do: claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/acme.go.tito.io/email",
+			`{"addresses":["p@`+claimMailDomain+`"]}`),
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			return cx.senderExists(open)
+		},
+	}},
+	"route GET /api/cli/apps/{account}/{app}/instances/{host}/email": claimRead("reads one instance's email sender and today's counts"),
+	"route DELETE /api/cli/apps/{account}/{app}/instances/{host}/email": {door: &claimDoor{
+		apps:  claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) { cx.instanceSenderWorld(t, true) },
+		do:    claimAPI(http.MethodDelete, "/api/cli/apps/bab/titogo/instances/acme.go.tito.io/email", ""),
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			return cx.senderExists(!open)
+		},
+	}},
+	"route PUT /api/cli/apps/{account}/{app}/instances/{host}/email/addresses/{address}": {door: &claimDoor{
+		apps:  claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) { cx.instanceSenderWorld(t, true) },
+		do:    claimAPI(http.MethodPut, "/api/cli/apps/bab/titogo/instances/acme.go.tito.io/email/addresses/q@"+claimMailDomain, ""),
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			return cx.senderHolds("q@"+claimMailDomain, open)
+		},
+	}},
+	"route DELETE /api/cli/apps/{account}/{app}/instances/{host}/email/addresses/{address}": {door: &claimDoor{
+		apps:  claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) { cx.instanceSenderWorld(t, true) },
+		do:    claimAPI(http.MethodDelete, "/api/cli/apps/bab/titogo/instances/acme.go.tito.io/email/addresses/p@"+claimMailDomain, ""),
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			return cx.senderHolds("p@"+claimMailDomain, !open)
+		},
+	}},
+	// Per-instance mode switches off here: on needs the app-level user
+	// reaped, which setup stamps directly before switching on.
+	"route POST /api/cli/apps/{account}/{app}/email/per-instance": {door: &claimDoor{
+		apps: claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) {
+			cx.instanceSenderWorld(t, false)
+			cx.perInstanceOn(t)
+		},
+		do: claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/email/per-instance", `{"on":false}`),
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			sn, _, err := mail.GetSender(context.Background(), cx.rel, "bab", "titogo", mail.SenderAppID)
+			if err != nil {
+				return err.Error()
+			}
+			switch {
+			case open && sn.PerInstance:
+				return "the open run did not switch per-instance mode off"
+			case !open && !sn.PerInstance:
+				return "a refused run switched per-instance mode off"
+			}
+			return ""
+		},
+	}},
 	// The submission switch (platform mail submission Task 6). The door
 	// switches off: on needs fresh box reports, records and declared
 	// builds this world does not stage, and both directions write the same
@@ -2236,6 +2400,13 @@ var claimFixtures = map[string]claimFixture{
 		apps: claimRefs("bab/titogo"),
 		do:   claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/retention", `{"keep": 50}`),
 	}},
+	"route POST /api/cli/apps/{account}/{app}/canary/retire": {door: &claimDoor{
+		apps: claimRefs("bab/kass"),
+		setup: func(t *testing.T, cx *claimCase) {
+			cx.mustForm(t, "/a/bab/apps/kass/canary", "name", "rc", "version", "v1")
+		},
+		do: claimAPI(http.MethodPost, "/api/cli/apps/bab/kass/canary/retire", `{"name":"rc"}`),
+	}},
 	"route POST /api/cli/apps/{account}/{app}/channels/resign": {door: &claimDoor{
 		apps:  claimRefs("bab/kass"),
 		setup: func(t *testing.T, cx *claimCase) { cx.resignPlan(t, "canary/x") },
@@ -2270,6 +2441,23 @@ var claimFixtures = map[string]claimFixture{
 				return err.Error()
 			case !rec.Authorized || rec.ManifestDigest != cx.vars["manifest_digest"]:
 				return "kass v1's promotion record is not an authorization of the confirmed digest"
+			}
+			return ""
+		},
+	}},
+	"route POST /api/cli/apps/{account}/{app}/releases/unbound": {door: &claimDoor{
+		apps:  claimRefs("bab/kass"),
+		setup: func(t *testing.T, cx *claimCase) { cx.unboundRecord(t) },
+		do:    claimAPI(http.MethodPost, "/api/cli/apps/bab/kass/releases/unbound", `{"grants":["deploy.claim-ci"]}`),
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			_, err := release.ReadPromotionRecord(context.Background(), cx.rel, cx.pub, "bab", "kass", "v1")
+			switch {
+			case !open && errors.Is(err, release.ErrGrantUnbound):
+				return ""
+			case !open && err == nil:
+				return "kass v1's promotion record was bound while kass was foreign-owned"
+			case err != nil:
+				return err.Error()
 			}
 			return ""
 		},

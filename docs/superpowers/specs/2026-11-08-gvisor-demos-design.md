@@ -67,6 +67,11 @@ operator asked for gVisor, so nothing runs natively.
 
 ### 4.1 `auto` in this build (sequencing for the flagship rule; agreed by platform-f6, 2026-11-08)
 
+Superseded by the gVisor flagship plan's slice 2
+(`docs/superpowers/plans/2026-11-16-gvisor-flagship-demos.md`): `auto` never
+resolves to gVisor, and a demo box whose mode is unset or `auto` refuses demo
+admission and builds (`EXEC-SANDBOX-UNSET`). The flip below is not built.
+
 Ruling 3 says `auto` means gVisor on demo boxes. Shipped as-is, the next flagship box
 roll would switch flagship demos to gVisor, which the go-live owners forbid. So this
 build lands `auto` resolving to systemd everywhere, and the dev demo box gets an

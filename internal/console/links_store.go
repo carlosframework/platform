@@ -37,7 +37,17 @@ type Link struct {
 	CreatedBy string
 	CreatedAt time.Time
 	RevokedAt time.Time
+	// Kind is linkKindHome for a linked deployment and linkKindShare for a
+	// public share (shares.go, public share spec §2.1). ShareName and
+	// ExpiresAt are set for a share only: the one app name its credential
+	// may publish, and the end of its lifetime.
+	Kind      string
+	ShareName string
+	ExpiresAt time.Time
 }
+
+// IsShare reports whether l is a public share's link.
+func (l *Link) IsShare() bool { return l != nil && l.Kind == linkKindShare }
 
 // ErrNoLink is a link ID with no live row: never minted, or unlinked.
 var ErrNoLink = errors.New("console: no such link")
@@ -66,12 +76,20 @@ func (s *Store) migrateLinks() error {
 			return err
 		}
 	}
-	// A linked app's row names its link (spec §6.0); '' for every other
-	// app. An ALTER after migrateAppsKey (Store.migrate calls this after
-	// it), so the rebuild never has to carry the column.
-	if _, err := s.db.Exec(`ALTER TABLE apps ADD COLUMN linked_link_id TEXT NOT NULL DEFAULT ''`); err != nil &&
-		!strings.Contains(err.Error(), "duplicate column") {
-		return err
+	for _, stmt := range []string{
+		// A linked app's row names its link (spec §6.0); '' for every other
+		// app. An ALTER after migrateAppsKey (Store.migrate calls this after
+		// it), so the rebuild never has to carry the column.
+		`ALTER TABLE apps ADD COLUMN linked_link_id TEXT NOT NULL DEFAULT ''`,
+		// Public shares (shares.go): a link's kind, and a share's one name
+		// and expiry. Every row written before them is a home link.
+		`ALTER TABLE links ADD COLUMN kind TEXT NOT NULL DEFAULT 'home'`,
+		`ALTER TABLE links ADD COLUMN share_name TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE links ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0`,
+	} {
+		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return err
+		}
 	}
 	return nil
 }
@@ -179,14 +197,19 @@ type linkState struct {
 }
 
 const linkStateCols = `l.id, l.account_id, l.name, l.created_by, l.created_at, l.revoked_at,
-COALESCE(a.sqid, ''), COALESCE(a.deleted_at, -1), l.token_hash, l.generation, l.synced_generation, l.revoke_synced`
+COALESCE(a.sqid, ''), COALESCE(a.deleted_at, -1), l.token_hash, l.generation, l.synced_generation, l.revoke_synced,
+l.kind, l.share_name, l.expires_at`
 
 func scanLinkState(scan func(...any) error) (*linkState, error) {
 	var l linkState
-	var created, revoked, revokeSynced, deleted int64
+	var created, revoked, revokeSynced, deleted, expires int64
 	if err := scan(&l.ID, &l.AccountID, &l.Name, &l.CreatedBy, &created, &revoked,
-		&l.sqid, &deleted, &l.tokenHash, &l.generation, &l.syncedGeneration, &revokeSynced); err != nil {
+		&l.sqid, &deleted, &l.tokenHash, &l.generation, &l.syncedGeneration, &revokeSynced,
+		&l.Kind, &l.ShareName, &expires); err != nil {
 		return nil, err
+	}
+	if expires != 0 {
+		l.ExpiresAt = time.Unix(expires, 0).UTC()
 	}
 	l.accountGone = deleted != 0
 	l.CreatedAt = time.Unix(created, 0).UTC()

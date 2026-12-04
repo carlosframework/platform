@@ -239,7 +239,7 @@ func (w *Worker) prepareUnit(ctx context.Context, dir string, src Source) (clean
 	drop := fmt.Sprintf("[Unit]\nBindsTo=%s %s carlos-instance-control.service\nAfter=%s %s carlos-instance-control.service\n[Service]\nBindPaths=%s:/work\nBindReadOnlyPaths=%s:/opt/carlos/demo-toolchain %s/src:/work/src\nStandardOutput=truncate:%s/diagnostics\nStandardError=inherit\n", l.workMount, l.cacheMount, l.workMount, l.cacheMount, l.work, w.cfg.ToolchainDir, l.work, l.work)
 	if l.family == execsandbox.FamilyGVisor {
 		step = "render-dropin"
-		drop, err = gvisorBuildDropIn(l)
+		drop, err = gvisorBuildDropIn(l, w.cfg.ToolchainDir)
 		if err != nil {
 			return cleanup, err
 		}
@@ -291,10 +291,19 @@ func (w *Worker) runUnit(ctx context.Context, dir string, lock Lock) (output Bui
 			}
 			step = "remove-diagnostics"
 			err = r.Remove("diagnostics")
-			r.Close()
 			if err != nil && !os.IsNotExist(err) {
+				r.Close()
 				return err
 			}
+			// OpenFile= opens the file and never creates it (F9 R1):
+			// the guest gets a fresh, empty one, root's own.
+			step = "create-diagnostics"
+			d, err := r.OpenFile("diagnostics", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+			r.Close()
+			if err != nil {
+				return err
+			}
+			d.Close()
 		}
 		step = "start"
 		if _, err := systemctl(ctx, "start", "--no-block", l.unit); err != nil {

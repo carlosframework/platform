@@ -492,7 +492,7 @@ func TestStepUpSetupFailureClearsRetirement(t *testing.T) {
 	o.fk.mu.Unlock()
 	status, loc, body := postForm(t, o.owner, o.ts.URL+"/a/"+o.acct.Sqid+"/delete",
 		url.Values{"csrf": {o.csrf}, "confirm": {o.acct.Name}})
-	if status != http.StatusServiceUnavailable || !strings.Contains(body, html.EscapeString("can't be asked right now")) {
+	if status != http.StatusServiceUnavailable || !strings.Contains(body, html.EscapeString(stepUpUnavailable)) {
 		t.Fatalf("delete with step-up unavailable = %d %q\n%s", status, loc, body)
 	}
 	o.wantKept(t)

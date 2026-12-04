@@ -128,7 +128,7 @@ func TestPlan14RootFloorBootSelectors(t *testing.T) {
 					if err := os.Chown(filepath.Join(dd, ".moves", "floor.min-release"), 65534, 65534); err != nil {
 						t.Fatal(err)
 					}
-					legacy, err := rootFloorLegacy(dd)
+					legacy, err := rootFloorLegacy(opt, dd)
 					if err != nil {
 						t.Fatal(err)
 					}

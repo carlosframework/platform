@@ -56,7 +56,7 @@
   {{if .StateText}}<span class="small">{{.StateText}}</span>{{end}}</p>{{end}}
 {{if or .Apps (not .Removing) (not .AppsKnown)}}<h4>{{$.LinkSection.AppsHeading}}</h4>
 {{if .Apps}}<ul>
-  {{range .Apps}}<li><a href="{{$.Nav}}/apps/{{.Name}}">{{.Name}}</a>{{if .URL}} <a href="{{.URL}}">{{.URL}}</a>{{end}} <span class="chip chip-env">{{$.LinkSection.Kind}}</span></li>
+  {{range .Apps}}<li><a href="{{$.Nav}}/apps/{{.Name}}">{{.Name}}</a>{{if .URL}} <a href="{{.URL}}">{{.URL}}</a>{{end}} <span class="chip chip-env">{{.Kind}}</span></li>
   {{end}}
 </ul>{{else if not .AppsKnown}}<p class="small">{{$.LinkSection.Unreadable}}</p>
 {{else}}<p class="small">{{$.LinkSection.NoApps}}</p>{{end}}{{end}}

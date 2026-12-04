@@ -209,11 +209,16 @@ func materializeAccounts(ctx context.Context, s release.Store, st *Store, unlink
 		// nobody could ever claim, and inventing it would just be a stranded
 		// row with a confusing name on it. Never for a refused link (above).
 		if m.Owner != "" && !rejectedLink {
-			if !ValidAddress(m.Owner) {
+			// The identity contract (identity.go): an owner that cannot be
+			// canonical is the same stranded grant as one that is not an
+			// address at all, and a Unicode-lowercased one could be somebody
+			// else's identity.
+			owner, canonical := canonicalIdentity(m.Owner)
+			if !canonical {
 				log.Printf("console: account %s names owner %q, which is not a keymail address — "+
 					"nobody could sign in as it, so no membership was created. Fix it with: "+
 					"console member --add <address> %s --role owner", m.Sqid, m.Owner, m.Sqid)
-			} else if err := st.AddMember(m.ID, strings.ToLower(m.Owner), RoleOwner, created); err != nil {
+			} else if err := st.AddMember(m.ID, owner, RoleOwner, created); err != nil {
 				// Loud but not fatal: the account itself materialized, and an
 				// operator can still add the owner box-side. Failing the whole
 				// pass here would hide every other account behind one bad row.
@@ -284,11 +289,14 @@ func materializeAccounts(ctx context.Context, s release.Store, st *Store, unlink
 // materialized but could not be given its owner is recoverable with `console
 // member -add`, whereas a console that refuses to boot is not.
 func materializeOwner(st *Store, key string, m accountManifest, created time.Time) {
-	owner := domains.NormalizeAddress(m.Owner)
-	if owner == "" {
+	if strings.TrimSpace(m.Owner) == "" {
 		return // ownerless by design: every manifest written before the field existed
 	}
-	if !domains.ValidAddress(owner) {
+	// The identity contract (identity.go), not domains.NormalizeAddress: that
+	// one lower-cases Unicode too, which can turn a manifest's owner into a
+	// different person's identity (U+212A Kelvin sign becomes "k").
+	owner, canonical := canonicalIdentity(m.Owner)
+	if !canonical {
 		log.Printf("console: %s names owner %q, which is not a keymail address — "+
 			"materializing the account without it; give it one with `console member --add <address> %s --role owner`",
 			key, m.Owner, m.Sqid)

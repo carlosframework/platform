@@ -6,7 +6,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -40,6 +42,11 @@ func init() {
 		RunExec(os.Args[2:])
 		os.Exit(0)
 	case "instance-probe":
+		// The host containment witness (F4) enters the probe unit while the
+		// guest holds; the fixture creates this file only around that witness.
+		if _, err := os.Stat("/run/carlos/instances/_probe/containment-hold"); err == nil {
+			rootrunnerProbeHold()
+		}
 		if fault := os.Getenv("CARLOS_TASK9_PROBE_FAULT"); fault != "" {
 			json.NewEncoder(os.Stdout).Encode(rootrunnerGVisorProbeChecks(fault))
 			os.Exit(0)
@@ -69,6 +76,144 @@ func init() {
 	case "gvisor-fixture-ping":
 		os.Exit(0)
 	}
+}
+
+// rootrunnerProbeHold holds the probe guest until the host witness has
+// been inside its unit: the guest listens on a socket in its own run
+// directory and the witness connects once it is done, failed or not. The
+// wait is bounded under the probe's own 25 s proof window; a witness that
+// never releases leaves a probe the host reads as late, never a hang.
+func rootrunnerProbeHold() {
+	const release = "/run/carlos/instances/_probe/containment-release.sock"
+	os.Remove(release)
+	l, err := net.Listen("unix", release)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "containment hold:", err)
+		return
+	}
+	defer os.Remove(release)
+	defer l.Close()
+	l.(*net.UnixListener).SetDeadline(time.Now().Add(18 * time.Second))
+	c, err := l.Accept()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "containment hold: no release:", err)
+		return
+	}
+	c.SetDeadline(time.Now().Add(2 * time.Second))
+	io.ReadAll(c)
+	c.Close()
+}
+
+// rootrunnerFileOps is the guest's file operations on its own files (F4
+// round 1): what a tenant may do to what it owns, so the host bounding
+// set is measured against it. Each check is "ok" or the error.
+func rootrunnerFileOps(dir string) map[string]string {
+	result := map[string]string{}
+	check := func(name string, err error) {
+		if err == nil {
+			result[name] = "ok"
+		} else {
+			result[name] = err.Error()
+		}
+	}
+	root := filepath.Join(dir, "fileops")
+	os.RemoveAll(root)
+	check("mkdir", os.Mkdir(root, 0700))
+	file := filepath.Join(root, "file")
+	check("create", os.WriteFile(file, []byte("fileops"), 0600))
+	mode := func(path string, want os.FileMode) error {
+		st, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
+		if got := st.Mode() & (os.ModePerm | os.ModeSetgid | os.ModeSetuid); got != want {
+			return fmt.Errorf("mode %v, want %v", got, want)
+		}
+		return nil
+	}
+	check("chmod", errors.Join(os.Chmod(file, 0640), mode(file, 0640)))
+	uid, gid := os.Getuid(), os.Getgid()
+	owner := func(path string, wantGID int) error {
+		var st unix.Stat_t
+		if err := unix.Stat(path, &st); err != nil {
+			return err
+		}
+		if int(st.Uid) != uid || int(st.Gid) != wantGID {
+			return fmt.Errorf("owner %d:%d, want %d:%d", st.Uid, st.Gid, uid, wantGID)
+		}
+		return nil
+	}
+	check("chown-own", errors.Join(os.Chown(file, uid, gid), owner(file, gid)))
+	check("chgrp-own", errors.Join(os.Lchown(file, -1, gid), owner(file, gid)))
+	check("fchown-own", func() error {
+		f, err := os.Open(file)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		return f.Chown(uid, gid)
+	}())
+	stamp := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	check("utimes", func() error {
+		if err := os.Chtimes(file, stamp, stamp); err != nil {
+			return err
+		}
+		st, err := os.Stat(file)
+		if err != nil {
+			return err
+		}
+		if !st.ModTime().Equal(stamp) {
+			return fmt.Errorf("mtime %v", st.ModTime())
+		}
+		return nil
+	}())
+	check("utimes-now", unix.UtimesNanoAt(unix.AT_FDCWD, file, []unix.Timespec{{Nsec: unix.UTIME_NOW}, {Nsec: unix.UTIME_NOW}}, 0))
+	check("chmod-setgid-file", errors.Join(os.Chmod(file, 0750|os.ModeSetgid), mode(file, 0750|os.ModeSetgid)))
+	// Recorded, not asserted: whether a write clears the set-group-ID bit
+	// of a group-executable file, as Linux does for a writer without
+	// CAP_FSETID.
+	if f, err := os.OpenFile(file, os.O_WRONLY|os.O_APPEND, 0); err == nil {
+		f.Write([]byte("more"))
+		f.Close()
+		st, _ := os.Stat(file)
+		result["write-setgid-after"] = fmt.Sprint(st.Mode()&os.ModeSetgid != 0)
+	}
+	shared := filepath.Join(root, "setgid")
+	check("mkdir-setgid", errors.Join(os.Mkdir(shared, 0770), os.Chmod(shared, 0770|os.ModeSetgid), mode(shared, 0770|os.ModeSetgid)))
+	check("setgid-inherit-dir", func() error {
+		sub := filepath.Join(shared, "sub")
+		if err := os.Mkdir(sub, 0700); err != nil {
+			return err
+		}
+		st, err := os.Stat(sub)
+		if err != nil {
+			return err
+		}
+		if st.Mode()&os.ModeSetgid == 0 {
+			return fmt.Errorf("subdirectory mode %v lacks setgid", st.Mode())
+		}
+		return owner(sub, gid)
+	}())
+	check("setgid-inherit-file", func() error {
+		inner := filepath.Join(shared, "file")
+		if err := os.WriteFile(inner, nil, 0600); err != nil {
+			return err
+		}
+		return owner(inner, gid)
+	}())
+	check("truncate", os.Truncate(file, 3))
+	check("rename", os.Rename(file, file+".renamed"))
+	check("link", os.Link(file+".renamed", file+".link"))
+	check("symlink", errors.Join(os.Symlink("file.renamed", file+".symlink"), func() error {
+		target, err := os.Readlink(file + ".symlink")
+		if err == nil && target != "file.renamed" {
+			err = fmt.Errorf("readlink %q", target)
+		}
+		return err
+	}()))
+	check("unlink", errors.Join(os.Remove(file+".link"), os.Remove(file+".symlink")))
+	check("removeall", os.RemoveAll(root))
+	return result
 }
 
 func rootrunnerLifecycleGuest(host string) error {
@@ -184,6 +329,13 @@ func rootrunnerLifecycleGuest(host string) error {
 		case "hang":
 			signal.Ignore(syscall.SIGTERM)
 			response["hung"] = true
+		case "fileops":
+			response["fileops"] = rootrunnerFileOps(dir)
+		case "stdio":
+			// F9: one line to each of the guest's own stdout and stderr.
+			fmt.Fprintf(os.Stdout, "F9 guest stdout %d\n", req.N)
+			fmt.Fprintf(os.Stderr, "F9 guest stderr %d\n", req.N)
+			response["written"] = req.N
 		default:
 			return fmt.Errorf("unknown fixture command %q", req.Command)
 		}

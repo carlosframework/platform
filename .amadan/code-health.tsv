@@ -55,7 +55,7 @@ fatal	.	attachUnclaimedHost	log.Fatalf	2
 fatal	.	authCommand	os.Exit	2
 fatal	.	billingError	log.Fatalf	1
 fatal	.	buildCommandRoot	os.Exit	3
-fatal	.	checkAccountID	log.Fatalf	2
+fatal	.	checkAccountID	log.Fatalf	1
 fatal	.	checkEnvironmentFlag	log.Fatal	1
 fatal	.	checkEnvironmentFlag	log.Fatalf	1
 fatal	.	checkIfVersionGiven	log.Fatal	1
@@ -146,7 +146,7 @@ fatal	.	runAccountsCreate	log.Fatalf	2
 fatal	.	runAccountsList	log.Fatal	1
 fatal	.	runAccountsListRegistry	log.Fatal	3
 fatal	.	runAccountsMigrate	log.Fatal	8
-fatal	.	runAccountsMigrate	log.Fatalf	6
+fatal	.	runAccountsMigrate	log.Fatalf	4
 fatal	.	runAccountsPlan	log.Fatalf	1
 fatal	.	runAccountsSubdomain	log.Fatalf	1
 fatal	.	runAdd	log.Fatal	4
@@ -168,8 +168,6 @@ fatal	.	runAppsRegion	log.Fatal	4
 fatal	.	runAppsRegion	log.Fatalf	2
 fatal	.	runAppsRestore	log.Fatal	4
 fatal	.	runAppsRestore	log.Fatalf	2
-fatal	.	runAppsSet	log.Fatal	11
-fatal	.	runAppsSet	log.Fatalf	1
 fatal	.	runAppsShow	log.Fatal	6
 fatal	.	runAppsSourcePull	log.Fatal	5
 fatal	.	runAppsSourcePull	log.Fatalf	1
@@ -485,14 +483,13 @@ fatal	.	runSystemSeedsFloorPublish	log.Fatalf	2
 fatal	.	runSystemSeedsFloorPublish	os.Exit	1
 fatal	.	runSystemStatus	log.Fatalf	3
 fatal	.	runSystemUpdate	log.Fatal	4	# raised: fdc912b (batch 2, #1123) landed before the ratchet; carlos system update now refuses unreadable answers
-fatal	.	runSystemUpdate	log.Fatalf	7	# raised: fdc912b (batch 2, #1123) landed before the ratchet; carlos system update now refuses unreadable answers
+fatal	.	runSystemUpdate	log.Fatalf	6	# raised: fdc912b (batch 2, #1123) landed before the ratchet; carlos system update now refuses unreadable answers
 fatal	.	runUpdate	log.Fatal	3
 fatal	.	runUpdate	log.Fatalf	5
 fatal	.	runVersionTarget	log.Fatal	7
 fatal	.	scanTarget	log.Fatalf	1
 fatal	.	scheduleCommand	log.Fatal	1
 fatal	.	secretsCommand	os.Exit	1
-fatal	.	secretsEnvelopeV2Env	log.Fatalf	1
 fatal	.	secretsPubKey	log.Fatal	1
 fatal	.	secretsPubKeyAPI	log.Fatal	3
 fatal	.	servicesCommand	os.Exit	1
@@ -1136,6 +1133,7 @@ sleep	internal/host	g2Tenant	time.Sleep	1
 sleep	internal/host	g2Wait	time.Sleep	1
 sleep	internal/host	g2WaitPeer	time.Sleep	1
 sleep	internal/host	gvisorCaptureUnit	time.Sleep	1
+sleep	internal/host	gvisorPollUntil	time.Sleep	1	# raised: gVisor slice 3 F4 root-runner harness; the one bounded poll of systemd, cgroup and socket state on a real box, which gives no event to wait on (round 1 moved every harness poll here)
 sleep	internal/host	hairpinAgentWait	time.Sleep	1
 sleep	internal/host	hairpinKernelWitness	time.Sleep	1
 sleep	internal/host	hairpinMaintenanceRestart	time.Sleep	1
@@ -1373,7 +1371,6 @@ db-no-context	internal/console	(*Store).AppCount	console.sqlHandle.QueryRow	1
 db-no-context	internal/console	(*Store).AppFlags	console.sqlHandle.QueryRow	1
 db-no-context	internal/console	(*Store).AppNameState	console.sqlHandle.QueryRow	1
 db-no-context	internal/console	(*Store).AppRows	console.sqlHandle.Query	1
-db-no-context	internal/console	(*Store).ApproveCLIAuth	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).ApproveLinkAuth	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).AppsFor	console.sqlHandle.Query	1
 db-no-context	internal/console	(*Store).AppsIncludingTrashIn	console.sqlHandle.Query	1
@@ -2170,7 +2167,7 @@ host-context	internal/host	withEffectiveMovesFloorLock	context.Background	2
 func-lines	.	TestFleetAppServesThroughTheHub	-	408
 func-lines	.	runDeploy	-	329
 func-lines	.	runRoute	-	519
-func-lines	cmd/console	serve	-	361
+func-lines	cmd/console	serve	-	358	# raised: public shares, Shares: shareSettings() in the console Config literal (one line; the parse lives in cmd/console/shares.go)
 func-lines	internal/activator	(*Service).doWakeOnce	-	571	# raised: step 0.69, the one call that delivers an instance's config before its wake is planned (body in configbeforewake.go); before it, #1290 step 2c
 func-lines	internal/analytics	Prune	-	343
 func-lines	internal/appconfig	SyncExecWithCallbacks	-	320
@@ -2199,7 +2196,7 @@ func-lines	internal/host	plan14RequiredArtifactsRootRunner	-	374
 func-lines	internal/host	plan14TimerIntention	-	315
 func-lines	internal/host	plan14TimerIntention.func1	-	311
 func-lines	internal/host	rootFilesSeedIsolatedWitness	-	308
-func-lines	internal/host	runAgent	-	683	# raised: sets the activator's ConfigBeforeWake beside BeforeExec, where every wake hook is set before Start (body in configbeforewake.go); before it, #1290's continuity directory
+func-lines	internal/host	runAgent	-	684	# raised: publishes the edge's backhaul refusal counters (#1535) beside the other in-process edge sources set once the edge is ready (body in backhaulshed.go)
 func-lines	internal/host	runFilesSeedPreparationWithLive	-	390
 func-lines	internal/host	runServingParkPeerNamespace	-	538
 func-lines	internal/host	testRootMigrationBootstrap	-	364
@@ -2212,12 +2209,12 @@ func-lines	internal/registry	(*Registry).haJournal	-	402	# raised: ha-departure-
 func-lines	internal/release	PassFilter	-	399
 func-lines	internal/release	adoptHost	-	494
 func-lines	internal/team	TestFixture	-	421
-file-lines	.	apimode.go	-	4150
+file-lines	.	apimode.go	-	4120
 file-lines	.	apimode_test.go	-	3530	# raised: fdc912b (batch 2, #1123) landed before the ratchet; tests for the system update refusals
 file-lines	internal/activator	activator.go	-	3785	# raised: the Service.ConfigBeforeWake field and doWakeOnce's one call to it (the body lives in configbeforewake.go); before it, #1290 step 2c
 file-lines	internal/activator	activator_test.go	-	5471
-file-lines	internal/console	server.go	-	4190	# raised: domain transfers Task 6, Config.LookupNS, LookupDS and DNSServer (the brief puts them on Config) and the transfer engine clock seam on Server
-file-lines	internal/host	agent.go	-	3204
+file-lines	internal/console	server.go	-	4051	# raised: public shares, Config.Shares (one field; the settings type and every share function live in shares.go)
+file-lines	internal/host	agent.go	-	3097	# raised: runAgent's one-line publication of the edge's backhaul refusal counters (#1535); their helpers live in backhaulshed.go
 file-lines	internal/provision	reconcile_test.go	-	3094
 file-lines	internal/registry	registry_test.go	-	3261
 release-importers	internal/release	-	-	66	# raised: scripts/pathmapcheck reads claims and edges files from the store (#186 pre-roll check)

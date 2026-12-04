@@ -169,7 +169,7 @@ func TestPlan14RootFloorLegacyIsDenyOnly(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "floor.min-release"), []byte("v3.0.0\n"), 0644); err != nil {
 			t.Fatal(err)
 		}
-		legacy, err := rootFloorLegacy(dd)
+		legacy, err := rootFloorLegacy(t.TempDir(), dd)
 		if err == nil {
 			t.Fatal("malformed mirror was not quarantined", body)
 		}

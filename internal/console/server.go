@@ -18,12 +18,10 @@ import (
 	"html/template"
 	"io"
 	"log"
-	"maps"
 	"math"
 	mrand "math/rand/v2"
 	"net"
 	"net/http"
-	netmail "net/mail"
 	"net/url"
 	"os"
 	"regexp"
@@ -739,6 +737,9 @@ type Config struct {
 	// Allows the name and no registry route backs it, so a claim on it
 	// would take the fleet's own address.
 	TunnelHost string
+	// Shares is the public shares settings (shares.go); the zero value is
+	// shares on, with the default limit and lifetime.
+	Shares ShareSettings
 	// ReservePlatformDomains (CONSOLE_RESERVE_PLATFORM_DOMAINS) is the
 	// opt-in for a deployment that hosts apps for other people, such as the
 	// flagship or carloku. With it set, the /domains door also refuses
@@ -765,6 +766,11 @@ type Config struct {
 	// before Phase 1: the legacy move door answers and nothing new is
 	// reachable.
 	MovesEnabled bool
+	// InstanceUsage is the instance usage switch (CONSOLE_INSTANCE_USAGE ==
+	// "true"; instance usage design §12). Off, the usage route is not
+	// registered (it 404s) and both mint doors refuse the usage role; the
+	// boxes keep counting either way.
+	InstanceUsage bool
 	// AWSAccount (CARLOS_AWS_ACCOUNT) is the deployment's AWS account id,
 	// the trust anchor the move door checks every box's signed identity
 	// record against (boxid.Verifier.Account). Unset, no box verifies and
@@ -1105,6 +1111,7 @@ type Server struct {
 
 	// hosts is the hostname history's mode, read once (hostsused.go).
 	hosts hostsHistory
+	instanceUsageState
 
 	// lapseBeforeConverge, when set (tests only), runs inside the account's
 	// grace pass just before the lapse converges (plans 4d, Astra finding 1).
@@ -1956,41 +1963,6 @@ func (s *Server) realFoldEdgeIPs(ctx context.Context) []string {
 	return ips
 }
 
-// normalizeSteeringHost lowercases, trims and shape-validates the steering
-// hostname (Config.SteeringHost). Same posture as normalizeDelegationZone
-// below and for the same reason: a value that is not a legal hostname
-// degrades to "" — guidance keeps the A-record form, which always works —
-// rather than being pasted verbatim into a sentence every member of this
-// deployment is shown. Loud, because a deployment that armed steering and
-// typo'd the variable would otherwise mislead silently.
-func normalizeSteeringHost(raw string) string {
-	h := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(raw), ".")))
-	if h != "" && !provision.ValidHostShape(h) {
-		log.Printf("console: steering hostname %q is not a valid domain — custom-domain guidance keeps the A-record form", raw)
-		return ""
-	}
-	return h
-}
-
-// normalizeDelegationZone lowercases, trims, and shape-validates raw (from
-// CARLOS_ACME_DELEGATION_ZONE): a value that isn't a legal hostname degrades
-// to "" — delegation off — rather than being handed to lookupCNAME verbatim
-// or failing boot. Mirrors the edge's own validation of the same variable
-// (internal/edge/wildcard.go's newWildcardFromEnv), so a zone the edge would
-// refuse never gets ACCEPTED here only to make every wildcard-enable request
-// dial a garbage DNS query. "" already has a well-defined, honest answer —
-// every enable request refuses with "deployment has no delegation zone
-// configured" — so a badly-typed zone gets exactly that, not a crash or a
-// distinguishable error.
-func normalizeDelegationZone(raw string) string {
-	zone := strings.ToLower(strings.TrimSpace(raw))
-	if zone != "" && !provision.ValidHostShape(zone) {
-		log.Printf("console: CARLOS_ACME_DELEGATION_ZONE %q is not a valid domain — delegation off, wildcard-enable requests refuse with \"no delegation zone configured\" until it's fixed", raw)
-		return ""
-	}
-	return zone
-}
-
 // NewServer wires a server over an opened Store, loading (or minting) the
 // console's Keymail signing key.
 func NewServer(cfg Config, st *Store) (*Server, error) {
@@ -2095,9 +2067,8 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		// deploy overlap are two writers, and they must be able to tell
 		// each other apart (relayops.go).
 		relayHolder: relayHolderID(),
-		// This process's interactive sessions (interactivehub.go), and the
-		// boot id their record markers carry.
-		bootID:      newConsoleBootID(),
+		// This process's interactive sessions (interactivehub.go); the boot
+		// id their record markers carry is minted at the end (startBoot).
 		interactive: newInteractiveHub(),
 		runRelays:   newRunRelayHub(),
 		scanQueue:   objstore.NewQueueIndex(),
@@ -2213,6 +2184,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	if advice := grantHolderAdvice(needAccounts); advice != "" {
 		log.Print(advice)
 	}
+	// This process's boot id, and the session approvals of earlier ones
+	// cancelled (startBoot).
+	s.bootID = startBoot(st)
 	logRegionConfig(cfg)
 	s.registerClaimWorkers()
 	if cfg.Releases != nil {
@@ -2473,6 +2447,8 @@ type page struct {
 	// ConfirmNote is the team page's note on actions that ask you to
 	// confirm it's you (team.confirm_note).
 	ConfirmNote string
+	// TeamRoleCopy is the team page's role-control words (teamrole_copy.go).
+	TeamRoleCopy map[string]string
 	// InvitePlaceholder and InviteNote are the team page's invite form
 	// hints (team.invite_placeholder, team.invite_note).
 	InvitePlaceholder, InviteNote string
@@ -2543,6 +2519,9 @@ type page struct {
 	Events          []Event         // app page: recent console actions, newest first
 	ActivityCopy    activityCopy    // app activity: reviewed labels and validation copy
 	CanPromote      bool            // a signing key is configured on this host
+	// PromoteLink is the Releases tab's deep-linked promote card
+	// (promotelink.go), nil unless ?promote= names one it can finish.
+	PromoteLink *promoteLink
 
 	// Pending is the app page's pending-changes card (release pipelines v2
 	// §4, pendinghandlers.go): every unexpired, unexecuted change this app
@@ -3200,53 +3179,6 @@ func (s *Server) memberAccount(ctx context.Context, addr string) (*Account, erro
 	return nil, nil
 }
 
-// mintAccount creates an account owned by addr: the next free id allocated in
-// the bucket, its frozen sqid, and the console DB rows.
-//
-// The bucket write comes FIRST and is no longer best-effort, because it is now
-// the allocator: the id is claimed by a create-only manifest write, which is
-// what stops two boxes minting the same integer at the same moment. A console
-// row whose manifest never landed would be an account that vanishes on the
-// next rebuild — worse than a "new account" button that reports the outage.
-//
-// The name is NOT validated here: auto-mint names personal accounts by
-// keymail address, and landing must never refuse to mint (spec §1).
-func (s *Server) mintAccount(ctx context.Context, name, ownerAddr string) (*Account, error) {
-	now := time.Now()
-	id, sqid, err := domains.MintAccount(ctx, s.cfg.Releases, name, ownerAddr, now)
-	if err != nil {
-		return nil, err
-	}
-	// The default-on analytics setting is written after the manifest and
-	// before the membership is published, so an account that exists for its
-	// owner always has it. A failure is handled like a failed CreateAccount
-	// below: the account is stranded and the caller reports the outage.
-	if err := s.startNewAccountAnalytics(ctx, sqid); err != nil {
-		log.Printf("console: minted account %s (id %d, %q) into the bucket but could not turn analytics on: "+
-			"%v — accounts/%s/account.json is stranded with no owner", sqid, id, name, err, sqid)
-		return nil, err
-	}
-	if err := s.store.CreateAccount(id, sqid, name, ownerAddr, now); err != nil {
-		// The manifest already landed, so the id is claimed and there is now an
-		// account in the bucket with no console row and no owner. It is
-		// unreachable rather than dangerous (no membership means no access, and
-		// materialization gives it no members either), and the next mint simply
-		// takes the id after it. But without this line the only trace is a 500
-		// in the user's browser: name the sqid so the stranded account can be
-		// found and either adopted with `console member -add … -role owner` or
-		// deleted from the bucket.
-		log.Printf("console: minted account %s (id %d, %q) into the bucket but could not record it "+
-			"locally: %v — accounts/%s/account.json is stranded with no owner", sqid, id, name, err, sqid)
-		return nil, err
-	}
-	if err := s.store.SetLastAccount(ctx, ownerAddr, id); err != nil {
-		log.Printf("console: set last account for %s: %v", ownerAddr, err)
-	}
-	acct := &Account{ID: id, Sqid: sqid, Name: name, Role: RoleOwner, CreatedAt: now}
-	s.auditAccountCreated(acct, ownerAddr)
-	return acct, nil
-}
-
 // account is the gate on every /a/{seg}/… route: a session, and a segment
 // that resolves — as a sqid OR a name, symmetrically — to an account the
 // viewer belongs to. Resolution and membership proof are deliberately the
@@ -3440,11 +3372,13 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
 		s.setFlash(w, kind, msg)
 		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/team", http.StatusSeeOther)
 	}
-	to := strings.ToLower(strings.TrimSpace(r.FormValue("address")))
-	// ValidAddress alone lets through "a@x.com,b@y.com" and "x<v@y.com>",
-	// which an email To header reads as two recipients or a display name.
-	// One bare address only.
-	if parsed, err := netmail.ParseAddress(to); !ValidAddress(to) || err != nil || parsed.Address != to {
+	// canonicalAddress: the identity contract's form (identity.go), so the
+	// invitee is exactly the person who can later sign in as it, plus one bare
+	// address only — ValidAddress alone lets through "a@x.com,b@y.com" and
+	// "x<v@y.com>", which an email To header reads as two recipients or a
+	// display name.
+	to, valid := canonicalAddress(r.FormValue("address"))
+	if !valid {
 		back("err", copyText("team.bad_address"))
 		return
 	}
@@ -3476,6 +3410,10 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
 // anything (#1033).
 func (s *Server) createInviteLocked(acct *Account, addr, to string, back func(kind, msg string)) (string, bool) {
 	defer s.lockMembers(acct.Sqid)()
+	if !s.stillOwnerLocked(acct, addr) {
+		back("err", "Could not create the invitation. Please try again.")
+		return "", false
+	}
 	if role, err := s.store.Role(acct.ID, to); err != nil {
 		back("err", "Could not check that address. Please try again.")
 		return "", false
@@ -3601,7 +3539,7 @@ func (w *inviteWindow) giveBack(acct int64) {
 }
 
 func (s *Server) handleRevokeInvite(w http.ResponseWriter, r *http.Request) {
-	_, raw, acct, ok := s.owner(w, r)
+	addr, raw, acct, ok := s.owner(w, r)
 	if !ok {
 		return
 	}
@@ -3614,6 +3552,10 @@ func (s *Server) handleRevokeInvite(w http.ResponseWriter, r *http.Request) {
 	// same invite are one after the other: the accept re-checks the invite
 	// inside the lock.
 	defer s.lockMembers(acct.Sqid)()
+	if !s.stillOwnerLocked(acct, addr) {
+		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/team", http.StatusSeeOther)
+		return
+	}
 	// Scoped to THIS account: an owner of one account must not be able to
 	// revoke another account's invite by pasting its token.
 	pending, err := s.store.PendingInvites(acct.ID)
@@ -3935,14 +3877,23 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 			"Keymail did not accept the sign-in. Please start again.")
 		return
 	}
+	// The identity contract (identity.go): Keymail's addresses are canonical
+	// when its KEYMAIL_HOST is lowercase ASCII (a deployment prerequisite), so
+	// one that is not is refused, never lower-cased into a different person's
+	// identity.
+	if !isCanonicalIdentity(grant.Address) {
+		log.Printf("console: sign-in refused: Keymail returned a non-canonical address %q", grant.Address)
+		s.renderMessage(w, r, http.StatusForbidden, "Sign-in failed", keymailAddressRefused)
+		return
+	}
 	var next string
 	if nc, err := r.Cookie(nextCookie); err == nil {
 		next = nc.Value
 	}
 	s.clearCookie(w, nextCookie)
-	var authTime time.Time
-	if fresh && usableStepUpAuthTime(grant.AuthTime, time.Now()) {
-		authTime = grant.AuthTime
+	authTime, ok := s.signInGesture(w, r, parts[0], grant, fresh)
+	if !ok {
+		return
 	}
 	s.finishSignin(w, r, grant.Address, grant.Token, MethodKeymail, next, authTime)
 }
@@ -4182,34 +4133,6 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 	}
 	s.fillGettingStarted(r.Context(), &p, acct, addr, role, live)
 	s.render(w, http.StatusOK, "apps", p)
-}
-
-// handleTeam lists the account's members and, for owners, the invite
-// machinery. The mutations it hosts all POST to their existing paths.
-func (s *Server) handleTeam(w http.ResponseWriter, r *http.Request) {
-	addr, raw, acct, role, ok := s.account(w, r)
-	if !ok {
-		return
-	}
-	p := s.accountPage(w, r, addr, raw, acct, role)
-	p.Title = "Team"
-	p.ActiveNav = "team"
-	p.ConfirmNote = copyText("team.confirm_note")
-	p.InvitePlaceholder = copyText("team.invite_placeholder")
-	p.InviteNote = copyText("team.invite_note")
-	if members, err := s.store.Members(acct.ID); err != nil {
-		log.Printf("console: members: %v", err)
-	} else {
-		p.Members = members
-	}
-	if role == RoleOwner {
-		if invites, err := s.store.PendingInvites(acct.ID); err != nil {
-			log.Printf("console: pending invites: %v", err)
-		} else {
-			p.Invites = invites
-		}
-	}
-	s.render(w, http.StatusOK, "team", p)
 }
 
 // handleAccountSettings is the account itself — identity, and its end.
@@ -4646,6 +4569,7 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 	}
 	p.ReleaseSummary = assembleReleaseSummary(p.Detail.Channels, p.Detail.Routes, acct.Sqid)
 	p.PromoteChannels = promoteChannelOptions(p.Detail.Channels, p.Detail.Pipeline)
+	p.PromoteLink = s.promoteLinkFor(r.Context(), r, &p, acct)
 	p.VersionsPageNum = versionsPageParam(r)
 	// No deployment bucket (#720): no versions, tags or retention to read,
 	// and nothing failed, so the tab draws its empty states.
@@ -6808,143 +6732,6 @@ func attachCommands(app, channel, domain, appsDomain, sqid string, absent bool) 
 		enable = "carlos instances enable --app " + app
 	}
 	return create, enable
-}
-
-// handleRetireCanary removes a canary's channel pointer. Shipped releases
-// are untouched — retirement un-points, it never deletes bits.
-func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
-	addr, raw, acct, role, app, ok := s.accountApp(w, r)
-	if !ok {
-		return
-	}
-	if !csrfFormOK(r, raw) {
-		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
-		return
-	}
-	if s.refuseAppNoBucket(w, r) {
-		return
-	}
-	if s.cfg.Key == nil {
-		s.renderMessage(w, r, http.StatusServiceUnavailable, "Promotions disabled",
-			"No signing key on this host — the console is running read-only.")
-		return
-	}
-	back := func(kind, msg string) {
-		s.setFlash(w, kind, msg)
-		dest := "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app)
-		if tab := releaseBackTab(r); tab != "" {
-			dest += "/" + tab
-		}
-		http.Redirect(w, r, dest, http.StatusSeeOther)
-	}
-	name := strings.ToLower(strings.TrimSpace(r.FormValue("name")))
-	if !canaryNameRe.MatchString(name) {
-		back("err", "Invalid canary name.")
-		return
-	}
-	channel := "canary/" + name
-	// A canary with followers is load-bearing: retiring its pointer would
-	// strand every host on it. Fail CLOSED on a registry error — an "I
-	// couldn't check" must never be read as "nobody follows this channel".
-	checkCtx, cancelCheck := context.WithTimeout(r.Context(), 15*time.Second)
-	// The app's records as they stand before the check, compared again just
-	// before the delete: the check itself runs without the app lock, so a
-	// record created, changed or deleted in between refuses the retire
-	// (recordStamps).
-	before, err := s.recordStamps(checkCtx, acct.Sqid, app)
-	var hosts []string
-	if err == nil {
-		hosts, err = s.channelHosts(checkCtx, acct.Sqid, app, channel)
-	}
-	cancelCheck()
-	if errors.Is(err, errRetireUnsettled) {
-		// Nobody follows the channel by any record, but the app changed too
-		// recently (or a box still serves a host with no record) for that
-		// to be the whole story yet.
-		log.Printf("console: retire %s %s: %v", app, channel, err)
-		back("err", "Could not verify no hosts follow this channel — try again.")
-		return
-	}
-	if err != nil {
-		log.Printf("console: retire %s %s: check followers: %v", app, channel, err)
-		s.renderMessage(w, r, http.StatusInternalServerError, "Error",
-			"Could not verify no hosts follow this channel — try again.")
-		return
-	}
-	if len(hosts) > 0 {
-		back("err", "Canary "+name+" still has a host ("+hosts[0]+") following it — remove or repoint that route first.")
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-	key := release.ChannelKey(acct.Sqid, app, channel)
-	_, pointerETag, err := s.cfg.Releases.Get(ctx, key)
-	if errors.Is(err, os.ErrNotExist) {
-		back("err", "No canary named "+name+" here.")
-		return
-	} else if err != nil {
-		back("err", "Could not read the release store. Please try again.")
-		return
-	}
-	if !confirmed(r) {
-		s.confirmRetireCanary(w, r, addr, raw, acct, role, app, name)
-		return
-	}
-	// The app lock from the re-list through the delete: every console
-	// record write holds it too (recordlock.go), so a follower created or
-	// moved onto this channel lands before the re-list, which refuses, or
-	// after the pointer is gone (#407).
-	unlockApp := s.lockApp(acct.Sqid, app)
-	err = s.appMutation(ctx, acct, app, "canary-retire", func(ctx context.Context) error {
-		if h := s.retireBeforeDeleteHook; h != nil {
-			h()
-		}
-		after, err := s.recordStamps(ctx, acct.Sqid, app)
-		if err != nil {
-			return err
-		}
-		if !maps.Equal(before, after) {
-			return fmt.Errorf("%w: the app's records changed during the check", errRetireUnsettled)
-		}
-		// The pointer must still be the one read above: a promotion or a
-		// removal meanwhile refuses.
-		if _, cur, gerr := s.cfg.Releases.Get(ctx, key); gerr != nil || cur != pointerETag {
-			if gerr != nil && !errors.Is(gerr, os.ErrNotExist) {
-				return gerr
-			}
-			return fmt.Errorf("%w: the canary's pointer changed during the check", errRetireUnsettled)
-		}
-		// Delete exactly the pointer read above: a promotion since then
-		// conflicts, and the retire is refused rather than deleting bytes
-		// this check never saw.
-		if err := release.DeleteIfMatch(ctx, s.cfg.Releases, key, pointerETag); err != nil {
-			if errors.Is(err, release.ErrCASConflict) {
-				return fmt.Errorf("%w: the canary's pointer changed during the check", errRetireUnsettled)
-			}
-			return err
-		}
-		// No console record write lands between the comparison above and
-		// this delete: each holds the app lock held here. One that waited
-		// lands after it, on a channel with no pointer: the same as creating
-		// an instance on a channel nobody has promoted, which the create
-		// door allows. No restore is attempted: the store cannot tell
-		// "deleted the revision read" from "already gone", so putting bytes
-		// back could resurrect a pointer someone else removed.
-		return nil
-	})
-	unlockApp()
-	if errors.Is(err, errRetireUnsettled) {
-		log.Printf("console: retire %s %s: %v", app, channel, err)
-		back("err", "Could not verify no hosts follow this channel — try again.")
-		return
-	}
-	if err != nil {
-		log.Printf("console: retire %s %s: %v", app, channel, err)
-		back("err", "Retiring the canary failed: "+err.Error())
-		return
-	}
-	s.auditActivity(acct, app, addr, Activity{Action: "canary-retire", TargetType: "channel", Target: "canary/" + name, Detail: "retired canary " + name})
-	back("ok", "Retired canary "+name+" — its channel pointer is gone; shipped releases are untouched.")
 }
 
 // promoteChannelOptions is the per-row promote select's option list.

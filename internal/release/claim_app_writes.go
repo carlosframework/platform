@@ -83,3 +83,15 @@ func (sg Signer) Authorize(ctx context.Context, s Store, plan *AuthorizePlan, ac
 	})
 	return already, err
 }
+
+// BindRecord is claimRawBindRecord under one app mutation (#1684): the
+// bulk bind's one write, a record re-signed with the root key, is admitted
+// as Authorize's is.
+func (sg Signer) BindRecord(ctx context.Context, s Store, acct, app, version, recordDigest string) (already bool, err error) {
+	err = WithAppMutation(ctx, s, acct, app, "release.BindRecord", func(ctx context.Context) error {
+		var err error
+		already, err = sg.claimRawBindRecord(ctx, s, acct, app, version, recordDigest)
+		return err
+	})
+	return already, err
+}

@@ -10,5 +10,5 @@ import (
 // 6): pub for acct/app, bound or not as the deployment switch says, which is
 // what appconfig.Seal chose before the walks took a sealer.
 func mailTestSealer(pub *ecdh.PublicKey, acct, app string) appconfig.Sealer {
-	return appconfig.NewSealer(pub, appconfig.Binding{Account: acct, App: app}, appconfig.BoundSealing())
+	return appconfig.NewSealer(pub, appconfig.Binding{Account: acct, App: app}, true)
 }

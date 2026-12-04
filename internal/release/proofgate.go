@@ -57,7 +57,7 @@ type ProofWait struct {
 
 type promotionKey struct {
 	acct, app, version string
-	promotedAt         int64
+	promotedAt         int64 // UnixNano: app pointers carry milliseconds
 }
 
 type missKey struct{ host, sha string }
@@ -310,7 +310,7 @@ func (g *ProofGate) admit(ctx context.Context, s Store, optDir string, rt regist
 // rootfs image: Manifest.BoxArtifact), from the staged sibling when there is
 // one and the bucket otherwise, cached per promotion.
 func (g *ProofGate) manifestSHA(ctx context.Context, s Store, optDir, acct, app string, ptr *ChannelPointer) (string, error) {
-	k := promotionKey{acct, app, ptr.Version, ptr.PromotedAt.Unix()}
+	k := promotionKey{acct, app, ptr.Version, ptr.PromotedAt.UnixNano()}
 	g.mu.Lock()
 	sha, ok := g.shas[k]
 	g.mu.Unlock()

@@ -26,7 +26,7 @@ func TestStagedSiblingKeepsTheCanonicalBytes(t *testing.T) {
 	ctx := context.Background()
 	opt := t.TempDir()
 	raw := putRawRelease(t, s, "bab", "km", "v1", []byte("bin"), `"swap":"hold","from_a_newer_shipper":{"x":1},`)
-	if _, err := ensureStaged(ctx, s, opt, "bab", "km", "v1", "h.example.com"); err != nil {
+	if _, err := ensureStagedChecked(ctx, s, opt, "bab", "km", "v1", "h.example.com", stageCheck{}); err != nil {
 		t.Fatalf("ensureStaged: %v", err)
 	}
 	got, err := os.ReadFile(StagedManifestPath(opt, "bab", "v1", "km"))

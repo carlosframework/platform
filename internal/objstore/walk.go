@@ -239,8 +239,13 @@ func claimRawGrant(ctx context.Context, s release.Store, p Provisioner, d Deploy
 // A record with no mark is written exactly as before.
 func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 	seal appconfig.Sealer, acct, app, env, actor, source, adoptBucket, seed string, now time.Time) (*Record, error) {
+	// trace times each step below on a create's trace (#1653 Step 0); nil
+	// when the context carries none, and then every call is a no-op.
+	trace := TraceFrom(ctx)
 	// 1. resolve + write the grant block
+	end := trace.Step("walkread")
 	rec, etag, err := GetIn(ctx, s, acct, app, env)
+	end()
 	if err != nil {
 		return nil, err
 	}
@@ -308,7 +313,10 @@ func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Depl
 		if rec.Grant == nil {
 			rec.Grant = &GrantBlock{Backend: d.Backend, Bucket: bucket, Source: source, At: now, By: actor}
 		}
-		if etag, err = PutIn(ctx, s, acct, app, env, rec, etag); err != nil {
+		end = trace.Step("grantblock")
+		etag, err = PutIn(ctx, s, acct, app, env, rec, etag)
+		end()
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -333,7 +341,9 @@ func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Depl
 	if rec.Scanning != nil {
 		deny = rec.Scanning.Enforce
 	}
+	end = trace.Step("user")
 	arn, err := p.EnsureUser(ctx, user, UserPath, "arn:aws:s3:::"+bucket, deny, rec.WritesDenied != nil)
+	end()
 	if err != nil {
 		return nil, fmt.Errorf("objstore: ensure user %s: %w", user, err)
 	}
@@ -352,7 +362,10 @@ func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Depl
 	// store that already exists, and a healthy re-walk must still converge
 	// it. A store with no bucket yet is versioned at 3b instead.
 	if rec.Versioning != nil && rec.Provisioned != nil {
-		if err := convergeVersioning(ctx, p, bucket, rec.Versioning); err != nil {
+		end = trace.Step("versioning")
+		err := convergeVersioning(ctx, p, bucket, rec.Versioning)
+		end()
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -363,13 +376,18 @@ func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Depl
 	// deployment has since changed or dropped means it is reaching for the
 	// wrong one, which only a re-walk (which rewrites the set, and unsets
 	// _ENDPOINT when there is no longer an endpoint) can put right.
-	if healthy, err := GrantHealthy(ctx, s, d, rec, acct, app, env); err != nil {
+	end = trace.Step("health")
+	healthy, err := GrantHealthy(ctx, s, d, rec, acct, app, env)
+	end()
+	if err != nil {
 		return nil, err
 	} else if healthy {
 		return rec, nil
 	}
 	// 3. the bucket
+	end = trace.Step("bucket")
 	region, err := p.EnsureBucket(ctx, bucket)
+	end()
 	if err != nil {
 		return nil, fmt.Errorf("objstore: ensure bucket %s: %w", bucket, err)
 	}
@@ -378,7 +396,10 @@ func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Depl
 	// a bucket that is already versioned (spec §6.1). A failure here leaves
 	// a bucket and a grant block and no key, which a re-run repairs.
 	if rec.Versioning != nil && rec.Provisioned == nil {
-		if err := convergeVersioning(ctx, p, bucket, rec.Versioning); err != nil {
+		end = trace.Step("versioning")
+		err := convergeVersioning(ctx, p, bucket, rec.Versioning)
+		end()
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -391,15 +412,23 @@ func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Depl
 	if rec.Provisioned != nil && rec.Provisioned.PrevKeyID != "" {
 		keep = append(keep, rec.Provisioned.PrevKeyID)
 	}
-	if err := p.ReapKeys(ctx, user, keep); err != nil {
+	end = trace.Step("reap")
+	err = p.ReapKeys(ctx, user, keep)
+	end()
+	if err != nil {
 		return nil, fmt.Errorf("objstore: reap keys for %s: %w", user, err)
 	}
+	end = trace.Step("mint")
 	id, secret, err := p.MintKey(ctx, user)
+	end()
 	if err != nil {
 		return nil, fmt.Errorf("objstore: mint key for %s: %w", user, err)
 	}
 	// 5. deliver — the secret's ONLY landing place (§7)
-	if err := writeEnv(ctx, s, seal, acct, app, env, rec.Declared.EnvPrefix, bucket, region, d.Endpoint, id, secret); err != nil {
+	end = trace.Step("deliver")
+	err = writeEnv(ctx, s, seal, acct, app, env, rec.Declared.EnvPrefix, bucket, region, d.Endpoint, id, secret)
+	end()
+	if err != nil {
 		return nil, err
 	}
 	// 6. record success — after the secret is recorded, never before (§5).
@@ -412,6 +441,7 @@ func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Depl
 	}
 	rec.Provisioned = &Provisioned{Bucket: bucket, Region: region, Endpoint: d.Endpoint,
 		IAMUser: user, UserARN: arn, KeyID: id, PrevKeyID: prev, At: now}
+	defer trace.Step("provisioned")()
 	if _, err := PutIn(ctx, s, acct, app, env, rec, etag); err != nil {
 		if !errors.Is(err, release.ErrCASConflict) {
 			return nil, err

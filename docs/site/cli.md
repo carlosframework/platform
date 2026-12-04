@@ -230,7 +230,7 @@ box, after the first one has stayed up for ten seconds; it starts at 1. Any
 member of the app can change both, here or on the app's settings page in the
 console.
 
---interactive on lets any member open a terminal session on the app's instances with carlos run -it or carlos console. A session can read and change everything the instance can, so it is off until an owner turns it on. Any member can turn it off.
+`--interactive on` lets any member open a terminal session on the app's instances with `carlos run -it` or `carlos console`. A session can read and change everything the instance can, so it is off until an owner turns it on. Any member can turn it off. Each session also needs a passkey approval. [Interactive sessions](#interactive-sessions) below explains how that works and how to change it.
 
 ```sh
 carlos apps set shop --interactive on
@@ -270,6 +270,38 @@ On your own fleet, an app can also use 4g, 6g, 8g, 12g, 16g, 24g, 32g, 48g, 96g 
 After a size change, the command prints each box's memory committed to awake instances, out of its total. CPU and IO change at once. A larger size's memory applies when an instance next starts or is deployed. A smaller size applies only when the instance starts cold. Restart it to apply the new memory now. `carlos status --layout` shows the size each instance runs at.
 
 The console records a change, and the app's boxes apply it. A box that follows the deployment's change index does so within seconds; any other box within about 33 minutes. `carlos apps show` prints the egress allow, the app's size, and every instance with a size of its own. A `!` before an entry means one of the deployment's boxes now holds that address, or an address in that range.
+
+#### Interactive sessions
+
+Every terminal session, from `carlos run -it` or `carlos console`, needs a passkey approval in the console before it opens. This is on for every app with interactive sessions on, so a stolen CLI credential alone cannot open a shell on your instances. [carlos run](#carlos-run) shows what you see when you open one.
+
+Three settings change it:
+
+- `--interactive-passkey on|off`: whether each session needs a passkey approval. It is on unless an owner turns it off.
+- `--interactive-owner-approval on|off`: whether each session also needs another owner of the account to approve it with their passkey, after the person who asked. It needs passkey approval on and at least two owners.
+- `--interactive-limit <duration>|none`: how long a session may last, in whole minutes from `5m` to `6h`, such as `30m` or `2h`. `none` leaves the 6 hour maximum. A change applies from the next session.
+
+```sh
+carlos apps set shop --interactive-owner-approval on
+carlos apps set shop --interactive-limit 30m
+carlos apps set shop --interactive-passkey off
+```
+
+Any member can make sessions stricter: turn an approval on, or set or lower the limit. Making them less strict, by turning an approval off or raising or removing the limit, is for owners and needs the owner's passkey too. `carlos apps set` prints a link and a code, and waits up to 10 minutes while you approve the change in the console. `Ctrl-C` cancels it. Changes that make sessions less strict can only be made while interactive sessions are on.
+
+Turning interactive sessions on or off always turns passkey approval back on. Owner approval and the limit are kept. A deploy script that runs `carlos apps set <app> --interactive on` each time therefore turns approvals back on for an app an owner had turned them off for.
+
+Passkey approval requires a passkey sign-in. Each person approves their own session. Someone who signs in to the console with an email link cannot open a session or turn passkey approval off. The approve page explains this and offers only **That wasn't me**. An owner who signs in with a passkey can turn passkey approval off for the app. The person can also start signing in with a passkey. Any member can still turn interactive sessions off.
+
+After the console upgrade that brought this in, approval is on for every app that already had interactive sessions on. An older `carlos` is refused with a message telling you to update it with `carlos update`. Sessions need a terminal, so no unattended job is affected. Plain `carlos run`, without `-it`, needs no approval.
+
+#### carlos apps interactive
+
+Shows whether interactive sessions are on for an app, who approves each session, and how long a session may last. It also lists interactive sessions open on the app's instances, including the instance, who opened each session, when it opened in UTC, and how long ago. An instance allows one interactive session at a time. If someone else holds it, `carlos console` and `carlos run -it` are refused with a message naming who holds it and since when. Any member of the app can run it. `carlos apps set` changes these settings.
+
+```sh
+carlos apps interactive shop
+```
 
 ### carlos ship
 
@@ -342,6 +374,12 @@ An app that declares no pipeline keeps the frozen legacy ladder,
 beta, so "it was signed off on beta" means something, and reaching stable
 cuts the release's semver tag. Channels named `canary/<something>` are never
 refused, because that is what the fleet itself runs on.
+
+A channel whose pipeline asks for a passkey is promoted onto in the console,
+never from a terminal: `carlos promote` (or `carlos deploy`, once it has
+shipped) stops there and prints a link. The link opens the app's Releases tab
+on that version, with one button; you confirm, then your passkey finishes it.
+That holds for an app whose one channel asks for a passkey, too.
 
 Promoting the same version twice succeeds and does nothing. `--hotfix` skips
 the ladder and is an operator act: it works on the direct-bucket path only,
@@ -706,14 +744,20 @@ carlos canary --app jam --environment jam-canary ./jam
 ```sh
 carlos canary ls --app jam
 carlos canary rm --app jam --name new-queue
+carlos canary retire --app jam --name new-queue
 ```
 
 `ls` shows each canary's host, what it is serving, which config bundle it is
 bound to, and what is left of its seven-day lease — refreshed every time you re-promote, so an active canary
-never expires and a forgotten one starts saying so. `rm` deletes the
-instance record: the host stops being served and the process goes away. The
-channel itself remains, followed by nothing, and lapses at the end of its
-lease; there is no pointer to delete.
+never expires and a forgotten one starts saying so. An expired lease only
+warns: the canary keeps serving and nothing is deleted.
+
+`rm` deletes the instance record: the host stops being served and the
+process goes away. The channel stays, followed by nothing. `retire` deletes
+the channel itself. It refuses while any host follows the channel, and until
+the app’s instances have been unchanged for 15 minutes, so run it after that
+quiet period. Shipped releases are never deleted. The Retire button on the
+app’s Releases tab in the console does the same.
 
 One thing this is not: traffic splitting. A canary is a URL, not a
 percentage of production traffic on the app's own hostname.
@@ -855,15 +899,25 @@ For a rootfs app the command after -- runs inside the instance's image and is fo
 
 On a customer fleet, the instance's box reaches the console for the run itself, so carlos run works there as it does on any other box.
 
-With -it, the command runs in a terminal session instead: what you type goes to it and its screen comes back, so a REPL or a shell works. The app must allow it first, with carlos apps set <app> --interactive on, which only an owner can do. A session ends when the command exits, after 30 minutes without a keystroke, after 6 hours, or soon after your connection drops. A deploy, a restart or a move of the instance ends it too. Ctrl-C and Ctrl-D go to the command. One session at a time per instance, beside any run. Who opened it, where, when it ended and how are in the audit log. What you type and what it prints are not kept.
+With `-it`, the command runs in a terminal session instead: what you type goes to it and its screen comes back, so a REPL or a shell works. The app must allow it first, with `carlos apps set <app> --interactive on`, which only an owner can do. A session ends when the command exits, after 30 minutes without a keystroke, at 6 hours or at the app's shorter limit, or soon after your connection drops. A deploy, a restart or a move of the instance ends it too. `Ctrl-C` and `Ctrl-D` go to the command. One session at a time per instance, beside any run. Who opened it, where, when it ended and how are in the audit log. What you type and what it prints are not kept.
 
 ```sh
 carlos run -it --app shop --instance shop.example.com -- bin/rails console
 ```
 
-carlos run exits with the command's own status, 128 plus the signal number when a signal ended it, 124 when it timed out, 125 when it was interrupted or the instance let go of it without a result, 130 when you cancelled it, 3 when the box refused it or did not pick it up within 60 seconds, and 2 when the console refused it.
+Before the session opens, you approve it with your passkey. `carlos` prints a link and a code:
 
-A session exits with the command's own status, 124 when it ended for lack of keystrokes or at 6 hours, 125 when it was interrupted or its box's connection dropped, 130 when you cancelled it before it started, 3 when the box refused it or none opened it within 60 seconds, 2 when the console refused it, and 1 when carlos lost its connection to the console.
+```text
+shop.example.com needs your approval to open this session.
+open https://console.example.com/sessions/approve?code=WXYZ-2345
+and check it shows WXYZ-2345; waiting up to 10 minutes; Ctrl-C cancels
+```
+
+Open the link in a browser signed in to the console, on this computer or another device such as your phone. Check that the page shows the same code, the app, the instance and the command, then approve with your passkey. If you did not ask for it, choose **That wasn't me**. With owner approval on, `carlos` then prints the same link and code again. Send them to another owner of the account, and the session opens once they approve it too. If nobody approves within 10 minutes, nothing opens. Run the command again for a fresh code. [Interactive sessions](#interactive-sessions) explains how an owner changes this.
+
+`carlos run` exits with the command's own status, 128 plus the signal number when a signal ended it, 124 when it timed out, 125 when it was interrupted or the instance let go of it without a result, 130 when you cancelled it, 3 when the box refused it or did not pick it up within 60 seconds, and 2 when the console refused it.
+
+A session exits with the command's own status, 124 when it ended for lack of keystrokes or at its time limit, 125 when it was interrupted or its box's connection dropped, 130 when you cancelled it before it started, 3 when the box refused it or none opened it within 60 seconds, 2 when the console refused it, and 1 when `carlos` lost its connection to the console.
 
 carlos logs shows when each run started, who asked for it and how it ended. The command's output is not kept there. A service's run reads "started by service ci", with the person it named, if any, marked as the service's statement.
 
@@ -945,6 +999,8 @@ Opens the console process your app's manifest declares, in a terminal session, a
 carlos console --app shop --instance shop.example.com
 ```
 
+It needs the same passkey approval before it opens, with the same link and code. See [carlos run](#carlos-run).
+
 ### carlos schedule
 
 Gives an app a timetable. A schedule is a time and a path: at each fire the
@@ -1022,6 +1078,18 @@ Shows whether channel pointers carry manifest digests, and lists the channels th
 ```sh
 carlos channels digests
 ```
+
+A line for an app with no entry in the console (it was shipped straight to
+the bucket and never added, or was left behind when a deletion did not
+finish) ends with “(no app on this console)”. The console’s own commands
+cannot reach such an app.
+
+Below the list, box reports are listed for each such app: which boxes
+last reported running it, the channel each reported, and the age of each
+report. Boxes running a CARLOS version too old to identify their apps are
+listed separately. Reports are snapshots written every few minutes. This is
+evidence of what the boxes reported, not proof that nothing runs the app
+now. Nothing deletes channels for these apps yet.
 
 ### carlos pipeline
 
@@ -2209,6 +2277,32 @@ When the deployment has a GeoIP database, page views are also counted by
 country. A visitor the database could not place counts as `unknown`. The
 Analytics tab credits the database the counts came from.
 
+### carlos usage
+
+Bytes sent and requests served by each instance of an app, for one UTC
+month, counted at the edge as it serves the app.
+
+```sh
+carlos usage --app shop
+carlos usage --app shop --month 2027-01 --json
+```
+
+The figures are what has been counted so far: they can be lower than what
+was served, never higher. A response that crosses midnight counts in the
+hour it finished. Bytes the edge cannot tie to one instance, such as some
+cached files served under a custom domain, are shown on their own line
+and never charged to an instance.
+
+To give a server read-only access to these figures and nothing else, mint
+a usage credential bound to the app:
+
+```sh
+carlos services create --role usage --app shop shop-usage
+```
+
+Counting by instance starts at the beginning of the month after the
+console turns it on; earlier months are refused.
+
 ### Headers your app receives
 
 On a deployment with a GeoIP database, every request the edge passes to your
@@ -2797,6 +2891,26 @@ or pinning a build without `--mail submit` is refused. The app-level SMTP
 user goes a week after its key stops being used. `submission off` delivers
 the SMTP credential again. Both restart the app's instances.
 
+#### carlos email instance
+
+`carlos email instance create --app <a> --host <h>` gives one instance of an app its own email sender, with its own daily cap, pause and counts. `--address` grants it addresses as it is created. `status` shows the instance's sender and today's counts, and `rm` removes it, revoking every address. An instance can't be deleted while it has a sender. The app must send through the platform's mailer first (`carlos email submission on`). A backend can run these with a `mail` service credential.
+
+#### carlos email addresses
+
+`carlos email addresses add --app <a> --host <h> <address>` lets one instance send as one exact address on a domain the app sends from, and `rm` stops it. Each address belongs to one instance. The domain must be the app's alone: an address can't be given out on a domain another app shares, and another app can't add the domain while addresses use it.
+
+#### carlos email per-instance
+
+`carlos email per-instance on --app <a>` makes every instance of the app send only as its own sender: as the addresses granted to it, within its own cap. An instance with no sender can't send at all. It needs the app's old SMTP credential retired first, about a week after `carlos email submission on`. `off` is refused while any instance sender exists.
+
+`--host <h>` on `carlos email pause` and `resume` pauses, resumes or changes the cap of that one instance's sender, leaving the rest of the app alone.
+
+```sh
+carlos email instance create --app shop --host a.shop.example --address paul@shop.example
+carlos email addresses add --app shop --host a.shop.example sales@shop.example
+carlos email per-instance on --app shop
+```
+
 ### carlos push
 
 Apps send Apple push notifications through the platform. The platform holds the Apple signing key, and an app's instances never do. An instance posts each notification to its own box, and the box sends it to Apple and reports the result.
@@ -3177,6 +3291,26 @@ when it was last seen, and the apps it publishes. Run it against Carloku.
 carlos links ls --account shop
 ```
 
+### carlos share
+
+Make a server running on your own computer available at a public HTTPS link through the platform. Nothing on your computer accepts public connections. The command dials out and passes each request to the one address you name.
+
+```sh
+carlos share 3000
+carlos share localhost:8080 --name demo
+carlos share ./run/app.sock --account shop
+```
+
+The link is the first line the command prints, so you can pass it on as is. Anyone with it can open your server until you press Ctrl-C, or for 8 hours at most. Name a port, `localhost:<port>` or the path of a socket. Other computers on your network can't be shared. `--name` picks the first part of the link; by default it is `share-` and six random characters.
+
+A share is an app of the account while it runs. It counts against the plan's limit on running things, each account can run 3 shares at once, and starting one uses the same daily allowance as creating an app. The account's owners see it on the Fleet tab under Linked deployments, where Unlink stops it.
+
+The platform ends TLS for the link, so it can read the traffic, as it can for any app. Your server sees each visitor's address in the forwarded headers. The first share link for a new account can take a minute to answer while its certificate is issued. If the command is killed without stopping, the link shows an offline page until the 8 hours are up.
+
+```text
+usage: carlos share <port | host:port | socket> [--account <account>] [--name <name>]
+```
+
 ### carlos services
 
 Credentials a server holds rather than a person: a CI job that ships, a
@@ -3377,14 +3511,15 @@ Mints the deployment's root signing key, or a scoped key that can sign only
 certain rungs of the ladder.
 
 ```sh
-carlos release-keygen --scope canary,edge --name builder
+carlos release-keygen --scope canary,edge --name builder --account <sqid>
 ```
 
 With no flags it prints a fresh root pair: the key goes into your secret
 manager, the public half into host config. With `--scope` it prints a key and
 a grant. The grant carries no secret material but has to travel with the key,
-because a scoped key on its own signs pointers nothing will accept. Only the
-root key can mint a grant, which is what stops a scoped key widening itself.
+because a scoped key on its own signs pointers nothing will accept. A scoped
+key signs for the one account named by `--account`. Only the root key can mint
+a grant, which is what stops a scoped key widening itself.
 
 ### carlos proof
 
@@ -3584,6 +3719,14 @@ Two things that are true of the deployment rather than of one app: the
 platform's own release channel, and the deployment-wide settings an operator
 owns.
 
+#### carlos system shares
+
+For platform operators. Stop a share when it breaks the rules.
+
+```sh
+carlos system shares stop share-k3x9q2.shop.example.com
+```
+
 <!-- COPY: managed fleet settings text awaits controller copy review. -->
 #### carlos system demos
 
@@ -3735,6 +3878,15 @@ A hold lasts 2 hours unless you pass `--for`, and at most 24 hours, so a forgott
 `carlos system status` lists each hold under its channel, with who set it, when, and when it ends, and marks each held box. Each box ends its hold by its own clock, so a hold may end a little early or late on a box whose clock is off. A box running a release from before holds ignores them, and status shows `hold not honoured by this box's version` next to it: that box follows the channel release despite the hold. The console refuses to hold a box that does not exist or is not in the named fleet, is not reporting, or follows another channel.
 
 Every console that can write the channel must run a release with holds before you rely on them: an older console drops every hold when it updates or rolls back the channel. Holds are not available on a deployment that reserves each platform update for its boxes: `update --hold`, `hold` and `release` are refused there.
+
+A box running a release before v0.44.1 takes any hold change for a new update. If it rolled that update back, it tries it again, once for every change. So `carlos system hold` and `carlos system release` are refused while a box on the channel runs a release before v0.44.1, and the refusal names those boxes. To move a channel with older boxes onto holds:
+
+1. Stop changing holds on the channel.
+2. Update every console that writes the channel to v0.44.1 or later.
+3. Update every box on the channel with `carlos system update`, changing no holds in between.
+4. Use holds again once `carlos system status` shows every box on the channel at v0.44.1 or later.
+
+`--allow-below-hold-edit-floor` changes the holds anyway. The console's audit log records that it was used and which boxes were older.
 
 #### Cancel an unpublished activation
 

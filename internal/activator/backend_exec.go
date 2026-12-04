@@ -214,9 +214,10 @@ type ExecBackend struct {
 	// falls back to Tier (tests, and every flag-off spawn).
 	TierOf func(rt registry.Route, version string) cgroup.Limit
 	// Logs, when non-nil, gets each instance and seed child's stdout/stderr
-	// teed in line-wise for `carlos logs` (spec §5) — journald keeps every
-	// byte it got before. Nil (tests, a box without the shipping loop)
-	// spawns exactly as before: fd passthrough, no pipes.
+	// teed in line-wise for `carlos logs` (spec §5). journald gets the
+	// same lines through the agent's journal queue, bounded and lossy, as
+	// the log listeners' (teeStd). Nil (tests, a box without the shipping
+	// loop) spawns exactly as before: fd passthrough, no pipes.
 	Logs EventSink
 	// Timers, when non-nil, mounts the scheduled-work verbs on each spawned
 	// instance's control socket so an app can set and clear its own one-shot
@@ -599,9 +600,12 @@ const execLogLineMax = 8 << 10
 // long as some stray grandchild lived, and Stop would hang on p.done.
 var execDrainGrace = 5 * time.Second
 
-// teeStd wires cmd's stdout/stderr: straight to the agent's own streams
-// (journald under systemd) exactly as before, PLUS — only when b.Logs is
-// set — a line-splitting tee into the log sink tagged as rt's app output.
+// teeStd wires cmd's stdout/stderr. With b.Logs unset, straight to the
+// agent's own streams (journald under systemd), the fds passed through.
+// With it set, each stream is an execTee: a line-splitting tee into the
+// log sink tagged as rt's app output, as before, and the journal copy
+// through the agent's bounded, lossy journal queue, so a stalled journald
+// never blocks the child's drain (gvisor follow-ups).
 func (b *ExecBackend) teeStd(cmd *exec.Cmd, rt registry.Route) {
 	if b.Logs == nil {
 		cmd.Stdout = os.Stdout
@@ -610,8 +614,9 @@ func (b *ExecBackend) teeStd(cmd *exec.Cmd, rt registry.Route) {
 	}
 	acct, app := release.RouteAccount(rt), rt.App
 	emit := func(line string) { b.Logs.App(acct, app, rt.Host, line) }
-	cmd.Stdout = io.MultiWriter(os.Stdout, applog.NewLineWriter(execLogLineMax, emit))
-	cmd.Stderr = io.MultiWriter(os.Stderr, applog.NewLineWriter(execLogLineMax, emit))
+	child := newExecJournalCopy(rt.Host)
+	cmd.Stdout = newExecTee(child, emit)
+	cmd.Stderr = newExecTee(child, emit)
 	cmd.WaitDelay = execDrainGrace
 }
 
@@ -3492,8 +3497,10 @@ func (b *ExecBackend) instanceEnv(rt registry.Route) (map[string]string, error) 
 func (b *ExecBackend) instanceEnvParts(rt registry.Route) (cfgEnv, ownEnv map[string]string, err error) {
 	paths := b.pathsFor(rt)
 	// A nested host's files live under a tenant-writable directory (design
-	// §3.2): read them without following a symlink. A flat host's files sit
-	// outside any tenant's reach, so the plain read stays exactly as it was.
+	// §3.2): read them without following a symlink at any component. A
+	// flat host's files sit in the data dir, which every flat tenant can
+	// write as the agent's own uid, so readEnvFile refuses a link or a
+	// FIFO at the name too (hunt H2-M5).
 	read := readEnvFile
 	if paths.layout == LayoutNested {
 		read = func(path string) (map[string]string, error) {
@@ -4199,9 +4206,18 @@ func nextHealthPoll(d time.Duration) time.Duration {
 }
 
 // readEnvFile parses a KEY=value EnvironmentFile (blank lines and #comments
-// ignored).
+// ignored). Every caller reads a flat row's file in the data dir, where a
+// flat tenant runs as the agent's own uid and can plant anything at the
+// name (hunt H2-M5). So the read goes through readOwnEnv, as the admin
+// token's append does: a symlink is refused, not followed; a FIFO or a
+// device is refused at once, not waited on; and the read is capped. That
+// is what instancefs does for a nested row. A missing file is still the
+// open's own error, so os.IsNotExist answers for it.
 func readEnvFile(path string) (map[string]string, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := readOwnEnv(path)
+	if errors.Is(err, errOwnEnvSymlink) || errors.Is(err, errOwnEnvNotRegular) || errors.Is(err, errOwnEnvTooLarge) {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
 	if err != nil {
 		return nil, err
 	}

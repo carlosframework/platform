@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -35,6 +36,23 @@ type gvisorLifecycle struct {
 	client         *instancectl.Client
 	install        func(string, []byte)
 	forgetSkeleton func(string)
+	// logs is everything the run's log socket received, the tenant's
+	// side of the unit's output (F9).
+	logs *gvisorLogCapture
+}
+
+// gvisorLogCapture stands where the activator's log listener does: it
+// keeps every byte of every connection and counts the connections.
+type gvisorLogCapture struct {
+	mu            sync.Mutex
+	buf           bytes.Buffer
+	opened, ended int
+}
+
+func (c *gvisorLogCapture) snapshot() (string, int, int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String(), c.opened, c.ended
 }
 
 func gvisorSystemctl(ctx context.Context, args ...string) (string, error) {
@@ -176,13 +194,32 @@ func newGVisorLifecycle(t *testing.T) *gvisorLifecycle {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { logs.Close() })
+	f.logs = &gvisorLogCapture{}
 	go func() {
 		for {
 			c, err := logs.Accept()
 			if err != nil {
 				return
 			}
-			go func() { defer c.Close(); io.Copy(io.Discard, c) }()
+			f.logs.mu.Lock()
+			f.logs.opened++
+			f.logs.mu.Unlock()
+			go func() {
+				defer c.Close()
+				buf := make([]byte, 32<<10)
+				for {
+					n, err := c.Read(buf)
+					f.logs.mu.Lock()
+					f.logs.buf.Write(buf[:n])
+					if err != nil {
+						f.logs.ended++
+					}
+					f.logs.mu.Unlock()
+					if err != nil {
+						return
+					}
+				}
+			}()
 		}
 	}()
 	pin, err := execsandbox.RunscFor("linux-" + runtime.GOARCH)

@@ -151,6 +151,15 @@ func ReadBundle(id string) ([]byte, error) {
 	}
 	return readBundleFile(BundleDir(id))
 }
+
+// EnsureStateDir makes StateDir(id), root's private runsc state directory
+// for one container, before the unit that binds it starts.
+func EnsureStateDir(id string) error {
+	if !ValidID(id) {
+		return errors.New("invalid sandbox state ID")
+	}
+	return ensureStateDirectory(id)
+}
 func WriteRootfs(id string, p MountLayout) error {
 	if !ValidID(id) {
 		return errors.New("invalid sandbox rootfs ID")

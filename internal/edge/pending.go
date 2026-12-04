@@ -209,6 +209,9 @@ func (e *Edge) underPlatformDomain(host string) bool {
 
 // pendingHost writes the 503 answer. HEAD gets the headers alone.
 func (e *Edge) pendingHost(w http.ResponseWriter, r *http.Request) {
+	// The host may have been created a moment ago: look for it now rather
+	// than at the next 30s poll, so the page's retry finds it (#1582).
+	e.homes.Load().nudgeMiss()
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	// no-store: this answer is about a moment, and a cache holding it would

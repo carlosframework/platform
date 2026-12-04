@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -166,7 +168,9 @@ func TestChannelsDigestsAPIMode(t *testing.T) {
 	loginTo(t, ts.URL, "vicky@keymail.dev")
 
 	buf := captureStdout(t)
-	runChannelsDigests(nil)
+	if err := runChannelsDigests(nil); err != nil {
+		t.Fatalf("a report with no account errors ended with %v", err)
+	}
 	out := buf.String()
 	for _, want := range []string{
 		fmt.Sprintf(textStatusOn, "bab", "2026-10-07T00:00:00Z"),
@@ -264,8 +268,10 @@ func TestChannelsDigestsAPIModeFailedAccount(t *testing.T) {
 	loginTo(t, ts.URL, "vicky@keymail.dev")
 
 	buf := captureStdout(t)
-	runChannelsDigests(nil)
+	err := runChannelsDigests(nil)
 	out := buf.String()
+	// Fable R3 P3-1: the report still prints, and a scripted gate fails.
+	wantExit1(t, err)
 	if want := fmt.Sprintf(textStatusError, "bah", "marker did not verify"); !strings.Contains(out, want) {
 		t.Fatalf("output lacks %q:\n%s", want, out)
 	}
@@ -289,13 +295,36 @@ func TestCheckNamedAccounts(t *testing.T) {
 	if err == nil || err.Error() != fmt.Sprintf(textUnknownAccount, "zzz") {
 		t.Fatalf("unknown account: %v", err)
 	}
+	// An account the report lists only because the bucket holds it was
+	// never reached by a marker request (fix round 2).
+	rep.Accounts = append(rep.Accounts, apiDigestAccount{Account: "zqx", BucketOnly: true})
+	err = checkNamedAccounts(rep, []string{"zqx"})
+	if err == nil || err.Error() != fmt.Sprintf(textUnknownAccount, "zqx") {
+		t.Fatalf("bucket-only account: %v", err)
+	}
 }
 
 func runDigests(t *testing.T, args ...string) string {
 	t.Helper()
+	out, _ := runDigestsErr(t, args...)
+	return out
+}
+
+func runDigestsErr(t *testing.T, args ...string) (string, error) {
+	t.Helper()
 	buf := captureStdout(t)
-	runChannelsDigests(args)
-	return buf.String()
+	err := runChannelsDigests(args)
+	return buf.String(), err
+}
+
+// wantExit1 is the end of a report with an account it could not read:
+// exit 1 and no further message, the report itself said why.
+func wantExit1(t *testing.T, err error) {
+	t.Helper()
+	var ee *exitError
+	if !errors.As(err, &ee) || ee.code != 1 || ee.err != nil {
+		t.Fatalf("an account row carries an error, but the command ended with %v; want exit 1 and no message", err)
+	}
 }
 
 // Direct-store `channels digests`: bare lists, off removes the marker, on
@@ -352,7 +381,8 @@ func TestChannelsDigestsDirectStore(t *testing.T) {
 	if merr == nil {
 		t.Fatal("control: the junk marker verified")
 	}
-	out = runDigests(t, "--account-id", "bai")
+	out, err = runDigestsErr(t, "--account-id", "bai")
+	wantExit1(t, err)
 	if want := fmt.Sprintf(textStatusError, "bai", merr); !strings.Contains(out, want) {
 		t.Fatalf("unverifiable marker (want %q):\n%s", want, out)
 	}
@@ -398,11 +428,220 @@ func TestChannelsDigestsDirectStoreUnreadableChannel(t *testing.T) {
 	if cause == "" {
 		t.Fatal("control: the junk pointer read as a channel state")
 	}
-	out := runDigests(t, "--account-id", "bab")
+	out, err := runDigestsErr(t, "--account-id", "bab")
+	wantExit1(t, err)
 	if want := fmt.Sprintf(textStatusError, "bab", cause); !strings.Contains(out, want) {
 		t.Fatalf("output lacks %q:\n%s", want, out)
 	}
 	if strings.Contains(out, textStatusNoneLeft) {
 		t.Fatalf("an incomplete report printed the none-left line:\n%s", out)
+	}
+}
+
+// The account binding's rollout listing, direct-store, with the marker OFF
+// (fix round 1): a digestless head whose promotion record is gone is listed
+// for `carlos releases authorize`, and once it has a record again the
+// listing says nothing needs a repair.
+func TestChannelsDigestsListsRepairsWithTheMarkerOff(t *testing.T) {
+	s, pub := directDigestStore(t) // bab: km/stable at v1, no digest
+	ctx := context.Background()
+	if err := release.RemoveDigestMarker(ctx, s, "bab"); err != nil {
+		t.Fatal(err)
+	}
+	rec, _, err := s.Get(ctx, release.PromotionRecordKey("bab", "km", "v1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(ctx, release.PromotionRecordKey("bab", "km", "v1")); err != nil {
+		t.Fatal(err)
+	}
+	out := runDigests(t, "--account-id", "bab")
+	if !strings.Contains(out, fmt.Sprintf(textStatusOff, "bab")) || !strings.Contains(out, "REPAIR") || !strings.Contains(out, textRepairNoRecord) {
+		t.Fatalf("record-less head not listed for repair with the marker off:\n%s", out)
+	}
+	if strings.Contains(out, fmt.Sprintf(textRepairNoneFor, "bab")) {
+		t.Fatalf("said nothing needs a repair:\n%s", out)
+	}
+	if _, err := s.Put(ctx, release.PromotionRecordKey("bab", "km", "v1"), rec, ""); err != nil {
+		t.Fatal(err)
+	}
+	if out := runDigests(t, "--account-id", "bab"); !strings.Contains(out, fmt.Sprintf(textRepairNoneFor, "bab")) || strings.Contains(out, textRepairNoRecord) {
+		t.Fatalf("with the record back:\n%s", out)
+	}
+	_ = pub
+}
+
+// plantAccountlessRecord signs, as the holder of a scoped key minted before
+// grants named an account can, a promotion record for bab/km version under
+// a genuine root grant ("old-ci") that names no account. It returns the
+// grant's mint time.
+func plantAccountlessRecord(t *testing.T, s release.Store, version string) time.Time {
+	t.Helper()
+	ctx := context.Background()
+	root, err := release.ParseSigningKey(os.Getenv("CARLOS_RELEASE_KEY"), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, key, _ := ed25519.GenerateKey(nil)
+	minted := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	g, _ := json.Marshal(release.Grant{Schema: 1, Pub: base64.StdEncoding.EncodeToString(pub), Rungs: []string{release.RungEdge},
+		Name: "old-ci", MintedAt: minted, ExpiresAt: minted.Add(48 * time.Hour)})
+	g64 := base64.StdEncoding.EncodeToString(g)
+	raw, _, err := s.Get(ctx, release.ManifestKey("bab", "km", version))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := json.Marshal(release.PromotionRecord{Schema: 1, Account: "bab", App: "km", Version: version,
+		ManifestDigest: release.ManifestDigest(raw), Channel: "edge", At: time.Now().UTC().Truncate(time.Second)})
+	r64 := base64.StdEncoding.EncodeToString(rec)
+	wire, _ := json.Marshal(map[string]any{"payload": r64, "sig": base64.StdEncoding.EncodeToString(ed25519.Sign(key, []byte(r64))),
+		"grant": map[string]string{"payload": g64, "sig": base64.StdEncoding.EncodeToString(ed25519.Sign(root, []byte(g64)))}})
+	k := release.PromotionRecordKey("bab", "km", version)
+	_, etag, _ := s.Get(ctx, k)
+	if _, err := s.Put(ctx, k, wire, etag); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := release.ReadPromotionRecord(ctx, s, publicKey(), "bab", "km", version); !errors.Is(err, release.ErrGrantUnbound) {
+		t.Fatalf("control: the planted record reads %v, want ErrGrantUnbound", err)
+	}
+	return minted
+}
+
+// The rollout listing, direct-store, lists every promotion record a box
+// refuses (fix round 2, Astra P1), each with its own remedy: one signed
+// under a grant that names no account, with the grant's name and mint date
+// (Fable P2-a) and the check to make before repairing it; and a refused one
+// whose build is gone, which authorize cannot replace. Neither is an
+// unknown, so the command ends 0, but neither lets the listing read clean.
+// The head over the unbound record is not listed a second time.
+// Authorizing the version and removing the junk clears the listing, and the
+// clean line names only the account it was asked about.
+func TestChannelsDigestsListsEveryRecordABoxRefuses(t *testing.T) {
+	s, _ := directDigestStore(t) // bab: km/stable at v1, no digest, root record
+	ctx := context.Background()
+	minted := plantAccountlessRecord(t, s, "v1")
+	junk := release.PromotionRecordKey("bab", "km", "v7") // no build v7
+	if _, err := s.Put(ctx, junk, []byte("junk"), ""); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runDigestsErr(t, "--account-id", "bab")
+	if err != nil {
+		t.Fatalf("records that were read ended the command with %v:\n%s", err, out)
+	}
+	want := fmt.Sprintf(textRepairSignedBy, "old-ci", minted.Format(time.DateOnly))
+	for _, w := range []string{textRepairRecordUnbound, want, textRepairCheckGrant, textRepairRecordNoBuild} {
+		if !strings.Contains(out, w) {
+			t.Fatalf("output lacks %q:\n%s", w, out)
+		}
+	}
+	if strings.Contains(out, textRepairNoRecord) || strings.Contains(out, fmt.Sprintf(textRepairNoneFor, "bab")) {
+		t.Fatalf("listed the head as record-less, or said nothing needs a repair:\n%s", out)
+	}
+
+	if err := s.Delete(ctx, junk); err != nil {
+		t.Fatal(err)
+	}
+	root, _ := release.ParseSigningKey(os.Getenv("CARLOS_RELEASE_KEY"), "test")
+	plan, err := release.PlanAuthorize(ctx, s, "bab", "km", "v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := release.RootSigner(root).Authorize(ctx, s, plan, "op"); err != nil {
+		t.Fatal(err)
+	}
+	if out := runDigests(t, "--account-id", "bab"); !strings.Contains(out, fmt.Sprintf(textRepairNoneFor, "bab")) || strings.Contains(out, textRepairCheckGrant) {
+		t.Fatalf("after authorize:\n%s", out)
+	}
+}
+
+// getFails is a store whose Get of one key fails as a bucket outage would.
+type getFails struct {
+	release.Store
+	key string
+}
+
+func (s getFails) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == s.key {
+		return nil, "", errors.New("503 slow down")
+	}
+	return s.Store.Get(ctx, key)
+}
+
+// A record a store error kept from being read is not a refusal: its line
+// says to run the report again, and the account is unknown, so the gate
+// never reads clean over it (Fable P2-c). The record is of a version no
+// head names, so only the record sweep can see it.
+func TestChannelsDigestsUnreadRecordLeavesTheAccountUnknown(t *testing.T) {
+	s, _ := directDigestStore(t)
+	key := release.PromotionRecordKey("bab", "km", "v0")
+	if _, err := s.Put(context.Background(), key, []byte("whatever"), ""); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := localPointerDigests(context.Background(), getFails{Store: s, key: key}, "", []string{"bab"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Accounts) != 1 || rep.Accounts[0].Error == "" {
+		t.Fatalf("accounts = %+v, want bab unknown", rep.Accounts)
+	}
+	var cell string
+	for _, r := range *rep.Repairs {
+		if r.Record && r.Version == "v0" {
+			cell = repairCell(r)
+		}
+	}
+	if !strings.HasPrefix(cell, strings.SplitN(textRepairRecordRetry, "(", 2)[0]) || !strings.HasSuffix(cell, "run carlos channels digests again") {
+		t.Fatalf("v0's line = %q, want the run-again advice", cell)
+	}
+}
+
+// Bare, direct-store `channels digests` with no account walks every account
+// directory in the bucket, as the console's door does (Fable P2-a round 2),
+// so its clean line covers the bucket. Named accounts scope both the walk
+// and the clean line.
+func TestChannelsDigestsDirectStoreWalksEveryAccount(t *testing.T) {
+	s, _ := directDigestStore(t) // bab is clean
+	ctx := context.Background()
+	root, _ := release.ParseSigningKey(os.Getenv("CARLOS_RELEASE_KEY"), "test")
+	legacy := release.ChannelPointer{Schema: 1, App: "web", Channel: "stable", Version: "v1", PromotedAt: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)}
+	payload, _ := json.MarshalIndent(legacy, "", "  ")
+	b64 := base64.StdEncoding.EncodeToString(payload)
+	wire, _ := json.Marshal(map[string]string{"payload": b64, "sig": base64.StdEncoding.EncodeToString(ed25519.Sign(root, []byte(b64)))})
+	if _, err := s.Put(ctx, release.ChannelKey("bah", "web", "stable"), wire, ""); err != nil {
+		t.Fatal(err)
+	}
+	out := runDigests(t)
+	if !strings.Contains(out, "bah") || !strings.Contains(out, textRepairUnbound) || strings.Contains(out, textRepairNone) {
+		t.Fatalf("a bare run did not list the other account's unbound head:\n%s", out)
+	}
+	out = runDigests(t, "--account-id", "bab")
+	if !strings.Contains(out, fmt.Sprintf(textRepairNoneFor, "bab")) || strings.Contains(out, textRepairNone) {
+		t.Fatalf("named run's clean line is not scoped to bab:\n%s", out)
+	}
+}
+
+// A resign plan over a head signed under a key grant that names no account
+// names that grant and its mint date before asking (hunt H3-M2 fix round 2,
+// Fable P2-a), so the operator checks it was the account's own builder or
+// deploy credential before the root key re-signs the head.
+func TestResignAPIModeNamesAnUnboundGrant(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"channel": "beta", "version": "v2", "digest": strings.Repeat("a", 64),
+			"history": []string{}, "history_digests": []string{}, "computed": []bool{false},
+			"grant": "old-ci", "grant_minted_at": "2026-10-01T09:30:00Z",
+		})
+	}))
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+	prevIn := resignInput
+	t.Cleanup(func() { resignInput = prevIn })
+	captured := captureStdout(t)
+	resignInput = strings.NewReader("no\n")
+	runChannelsResign([]string{"--app", "titogo", "--account", apiTestAccount, "beta"})
+	if want := fmt.Sprintf(textResignUnboundGrant, "old-ci", "2026-10-01"); !strings.Contains(captured.String(), want) {
+		t.Fatalf("output lacks %q:\n%s", want, captured.String())
 	}
 }

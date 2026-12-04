@@ -384,6 +384,40 @@ type passLegs struct {
 	firstRan atomic.Bool
 }
 
+// aliasSources is the hosts of reg's rows an alias pass can derive a name
+// from: provisioned, not a sidecar, not a replica (deriveInstanceAliases'
+// own test). nil when the registry cannot be listed.
+func aliasSources(reg *registry.Registry) map[string]bool {
+	routes, err := reg.List()
+	if err != nil {
+		log.Printf("agent: fast converge: list routes for the alias leg: %v", err)
+		return nil
+	}
+	out := make(map[string]bool, len(routes))
+	for _, rt := range routes {
+		if rt.Provisioned && !rt.IsSidecar() && !rt.Replica {
+			out[rt.Host] = true
+		}
+	}
+	return out
+}
+
+// gainedAliasSource reports whether reg now holds an alias source that
+// before (aliasSources' answer from before a reconcile) did not: a route
+// minted, or adopted into Provisioned. A nil before, or a registry that
+// cannot be listed now, answers false, and the scoped pass stays as it was.
+func gainedAliasSource(before map[string]bool, reg *registry.Registry) bool {
+	if before == nil {
+		return false
+	}
+	for host := range aliasSources(reg) {
+		if !before[host] {
+			return true
+		}
+	}
+	return false
+}
+
 // passAfterReconcileHook, when set, runs in every pass right after its
 // reconcile leg. Tests only.
 var passAfterReconcileHook func()
@@ -396,7 +430,11 @@ func (l *passLegs) full(ctx context.Context) { l.run(ctx, "serial pass stages", 
 // scoped is the pass an index-only change runs (spec §4.5, codex 10): the
 // same legs, with build states, adopt and config sync restricted to the
 // hosted routes whose app scope moved, and without the box-wide alias and
-// plans legs, so changing one app re-reads that app only. Reconcile and the moves pass
+// plans legs, so changing one app re-reads that app only. The one exception
+// is a scoped pass whose reconcile left this box a route the alias pass
+// derives from (gainedAliasSource): it runs the alias leg too, in its usual
+// place and removing nothing (aliasPassAdding), so a new instance's
+// catch-all name follows its route in the same pass (#1653). Reconcile and the moves pass
 // run whole, over the record view. Telemetry resolves every hosted app (its
 // sink takes a whole map), but its reads are gated on their own scopes
 // (telemetryReads), so only the moved apps' files are read. Reconcile's
@@ -436,12 +474,30 @@ func (l *passLegs) run(ctx context.Context, what string, keep func(registry.Rout
 
 	cfg := l.cfg()
 	cfg.PolicyScope = policyScope
+	// The hosts on the box before the reconcile, so the routes it mints
+	// have their config before any other leg runs (#1653, confignew.go).
+	// A scoped pass delivers them too, whatever app they belong to.
+	before := l.hostsBefore()
+	// A scoped pass notes the routes the alias pass derives from before its
+	// reconcile, to know afterwards whether it minted or adopted one.
+	var sources map[string]bool
+	if keep != nil {
+		sources = aliasSources(l.reg)
+	}
 	if err := reconcileSerialized(ctx, store, l.reg, cfg); err != nil {
 		log.Printf("agent: fast converge reconcile: %v", err)
 	}
 	mark("reconcile")
+	aliases := keep == nil
+	if !aliases && gainedAliasSource(sources, l.reg) {
+		log.Printf("agent: fast converge: the scoped pass gave this box a new route; its alias leg runs too")
+		aliases = true
+	}
 	if hook := passAfterReconcileHook; hook != nil {
 		hook()
+	}
+	if l.newConfigFirst(ctx, store, before) {
+		mark("new config")
 	}
 	// The registry's build-state copies, refreshed at every reconcile
 	// (settings spec §4.2), before adopt reads them; refreshAll keeps
@@ -475,8 +531,18 @@ func (l *passLegs) run(ctx context.Context, what string, keep func(registry.Rout
 	nudgeDBReads()
 	// Aliases are box-wide (every domain claim, every edges file), so the
 	// scoped pass leaves them out: the serial-triggered full pass, the
-	// instances floor and the backstop's full pass run them.
-	if keep == nil {
+	// instances floor and the backstop's full pass run them. A scoped pass
+	// that gave this box a new route runs them as well (#1653): an instance
+	// create moves the change index before the console's serial bump lands,
+	// so the scoped pass mints the route, and the full pass the bump asks
+	// for waits out fastFullClamp behind it. The catch-all name (and any
+	// exact alias naming the route) used to wait for that full pass, ten to
+	// fifteen seconds after the route. It is the same leg and the same
+	// derivation rules, through the same writer, but it removes nothing
+	// (aliasPassAdding); the scoped pass shares the full pass's clamp, so it
+	// adds at most one alias pass per fastFullClamp, and only when a route
+	// arrived.
+	if aliases {
 		// The deployment's routes are folded once per pass
 		// (aliasPassReporting) and handed in, never re-read inside the
 		// loop: this leg runs on every serial bump (a seconds cadence),
@@ -488,7 +554,14 @@ func (l *passLegs) run(ctx context.Context, what string, keep func(registry.Rout
 		// the domain claims, not the record families, so they read the
 		// bucket. The pass's report feeds the box's domain confirmed time
 		// (edge asset cache design §4.2).
-		if err := aliasPassReporting(ctx, store, l.reg, &aliasClaimCache, boxAssetAuthority, cfg.Region); err != nil {
+		pass := aliasPassReporting
+		if keep != nil {
+			// The scoped pass's run adds and never removes, and an
+			// incomplete one leaves the last pass's publication standing
+			// (aliasPassAdding): removal stays with the full passes.
+			pass = aliasPassAdding
+		}
+		if err := pass(ctx, store, l.reg, &aliasClaimCache, boxAssetAuthority, cfg.Region); err != nil {
 			log.Printf("agent: fast converge alias pass: %v", err)
 		}
 		mark("aliases")

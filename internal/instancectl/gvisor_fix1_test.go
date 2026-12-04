@@ -146,12 +146,16 @@ func TestGVisorFix1StaleStateRecipe(t *testing.T) {
 		if role == roleProbe {
 			host, id = ProbeDirName, "probe"
 		}
-		source, err := gvisorDropIn(pin, host, role)
+		source, err := gvisorDropIn(pin, host, role, gvisorTestLayout(t, host, role))
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := "ExecStartPre=-" + execsandbox.RunscPath(pin) + " --root=/run/carlos-runsc delete -force " + id + "\n"
-		start := "ExecStart=" + execsandbox.RunscPath(pin) + " --root=/run/carlos-runsc --ignore-cgroups --network=none --host-uds=create --overlay2=none run --bundle /run/carlos-control/oci/" + id + " " + id + "\n"
+		want := "ExecStartPre=-" + execsandbox.RunscPath(pin) + " --root=/run/carlos-runsc/" + id + " delete -force " + id + "\n"
+		run := "run "
+		if role == RoleRun {
+			run += execsandbox.RunscGuestLog + " " // F9: the guest's stdio is the log socket
+		}
+		start := "ExecStart=" + execsandbox.RunscPath(pin) + " --root=/run/carlos-runsc/" + id + " --ignore-cgroups --network=none --host-uds=create --overlay2=none --platform=systrap --directfs=true " + run + "--bundle /run/carlos-control/oci/" + id + " " + id + "\n"
 		if !strings.Contains(source, start) {
 			t.Fatalf("changed run recipe: %s", source)
 		}

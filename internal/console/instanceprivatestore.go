@@ -217,6 +217,7 @@ func (s *Server) instanceStoreProvisionFor(ctx context.Context, w http.ResponseW
 	// the choice and the grant leaves a value the boxes refuse and
 	// `instances list` shows, never one sealed to a key outside the
 	// account. The detached seed copy (runFrom) holds it itself.
+	trace := objstore.TraceFrom(ctx) // #1653 Step 0; nil-safe
 	sealer, ok := s.instanceStorePreflight(ctx, w, acct, app)
 	if !ok {
 		return nil, false, nil
@@ -225,7 +226,7 @@ func (s *Server) instanceStoreProvisionFor(ctx context.Context, w http.ResponseW
 	// The same lock handleAPIStoreProvision takes, keyed the same way, so a
 	// signup creating an instance and a member running `carlos store create
 	// --environment` against the same name serialise against each other.
-	defer s.storeWalks.lock(acct.Sqid, app, env)()
+	defer s.lockStoreWalkTimed(ctx, acct.Sqid, app, env)()
 	// The walk's deadline starts AFTER the lock, for the reason that door
 	// states: a request that queued behind a full-length walk would
 	// otherwise reach the backend holding a spent context.
@@ -233,7 +234,9 @@ func (s *Server) instanceStoreProvisionFor(ctx context.Context, w http.ResponseW
 	defer cancel()
 	// Re-read under the lock: a queued request may have waited while an
 	// operator declined the account.
+	end := trace.Step("approval")
 	e, ok := s.storeProvisionApproval(walkCtx, w, acct)
+	end()
 	if !ok {
 		return nil, false, nil
 	}
@@ -243,11 +246,15 @@ func (s *Server) instanceStoreProvisionFor(ctx context.Context, w http.ResponseW
 	// — under this policy the APP made that choice, once, on the manifest,
 	// so the declaration is written here rather than demanded of a caller
 	// who has no verb to write it with.
+	end = trace.Step("prefix")
 	prefix, ok := s.storeInheritedPrefix(walkCtx, w, acct, app)
+	end()
 	if !ok {
 		return nil, false, nil
 	}
+	end = trace.Step("read")
 	rec, etag, err := objstore.GetIn(walkCtx, effectStore, acct.Sqid, app, env)
+	end()
 	if err != nil {
 		log.Printf("console: instance store read %s/%s/%s: %v", acct.Sqid, app, env, err)
 		jsonError(w, http.StatusBadGateway, "could not read this instance's store record — try again")
@@ -315,13 +322,18 @@ func (s *Server) instanceStoreProvisionFor(ctx context.Context, w http.ResponseW
 		// the grant below versions its bucket before the instance gets a
 		// credential. A store that already holds estate is not touched.
 		if rec.Grant == nil && rec.Provisioned == nil && rec.Versioning == nil {
+			end = trace.Step("manifest")
 			v, ok := s.instanceStoreVersioning(walkCtx, w, acct, app, actor)
+			end()
 			if !ok {
 				return nil, false, nil
 			}
 			rec.Versioning = v
 		}
-		if declaredTag, err = objstore.PutIn(walkCtx, effectStore, acct.Sqid, app, env, rec, etag); err != nil {
+		end = trace.Step("declare")
+		declaredTag, err = objstore.PutIn(walkCtx, effectStore, acct.Sqid, app, env, rec, etag)
+		end()
+		if err != nil {
 			if errors.Is(err, release.ErrCASConflict) {
 				jsonError(w, http.StatusConflict,
 					"this instance's store record changed while it was being created — try again")
@@ -334,6 +346,7 @@ func (s *Server) instanceStoreProvisionFor(ctx context.Context, w http.ResponseW
 	}
 	out, err := objstore.GrantInFor(walkCtx, effectStore, effectProvisioner, s.cfg.StoreDeployment,
 		sealer, acct.Sqid, app, env, e.Decision.By, objstore.GrantSourceAccountApproval, "", seedID, time.Now())
+	trace.Fail("walk", err)
 	if err != nil && seedID != "" && redeclare {
 		// A seed's declaration must not outlive a grant that wrote nothing:
 		// another path could grant that record later and keep the mark, and
@@ -411,6 +424,7 @@ func (s *Server) instanceStoreVersioning(ctx context.Context, w http.ResponseWri
 // runs it first; a seed door runs it before reserving its record, so these
 // refusals never leave an aborted record behind.
 func (s *Server) instanceStorePreflight(ctx context.Context, w http.ResponseWriter, acct *Account, app string) (appconfig.Sealer, bool) {
+	defer objstore.TraceFrom(ctx).Step("preflight")()
 	if s.refuseTemporary(w, acct, app, "give it object storage") {
 		return appconfig.Sealer{}, false
 	}

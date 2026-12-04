@@ -246,6 +246,37 @@ func TestCheckDBContextHonoursCancellation(t *testing.T) {
 	}
 }
 
+// The counter and journal mode are evidence only under SQLite's whole
+// 16-byte signature, "SQLite format 3\x00": with its NUL damaged, SQLite
+// refuses the file, and so does ReadHeader (and ChangeCounter through it).
+func TestReadHeaderNeedsTheWholeSignature(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "h.db")
+	seedDB(t, path)
+	h, err := ReadHeader(path)
+	if err != nil {
+		t.Fatalf("ReadHeader(clean) = %v", err)
+	}
+	if h.Mode != [2]byte{2, 2} {
+		t.Fatalf("seedDB is in WAL mode, ReadHeader says %v", h.Mode)
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte{1}, 15); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadHeader(path); err == nil {
+		t.Fatal("ReadHeader accepted a file whose signature lacks its NUL")
+	}
+	if _, err := ChangeCounter(path); err == nil {
+		t.Fatal("ChangeCounter accepted a file whose signature lacks its NUL")
+	}
+}
+
 // replicatedBatches replicates seedDB's rows and then two more batches of
 // writes to a litestream file replica, syncing after each, and returns the
 // replica directory and the TXID each batch ended at. Every batch also sets

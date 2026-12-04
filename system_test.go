@@ -341,6 +341,26 @@ func TestPrintSystemStatusSaysWhenBootstrapLags(t *testing.T) {
 	}
 }
 
+// Without --version the CLI resolves the feed's latest.txt itself, so the
+// prompt names the tag the operator is about to confirm (hunt H6-M3); the
+// request still leaves the version out for the console to resolve and
+// judge. A feed that cannot be reached is a refusal that points at
+// --version, never a blind promote.
+func TestSystemUpdateTargetNamesTheResolvedLatest(t *testing.T) {
+	typed, err := systemUpdateTarget("v0.30.1", func() (string, error) { t.Fatal("a typed version must not resolve"); return "", nil })
+	if err != nil || typed != (systemTarget{tag: "v0.30.1", what: "v0.30.1", typed: true}) {
+		t.Fatalf("typed = %+v, %v", typed, err)
+	}
+	resolved, err := systemUpdateTarget("", func() (string, error) { return "v0.30.1", nil })
+	if err != nil || resolved != (systemTarget{tag: "v0.30.1", what: "v0.30.1 (the latest public release)"}) {
+		t.Fatalf("resolved = %+v, %v", resolved, err)
+	}
+	_, err = systemUpdateTarget("", func() (string, error) { return "", errors.New("dial tcp: no route") })
+	if err == nil || !strings.Contains(err.Error(), "--version") || !strings.Contains(err.Error(), "no route") {
+		t.Fatalf("unreachable feed = %v, want a refusal that names --version and the cause", err)
+	}
+}
+
 // Region HA P1a Task 2: carlos system join is gone with joining mode.
 func TestSystemJoinVerbGone(t *testing.T) {
 	if v, _, _ := systemVerb([]string{"join"}); v != "" {

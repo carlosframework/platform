@@ -34,9 +34,9 @@ func TestAdminPermitsEveryNonEmptySet(t *testing.T) {
 			t.Errorf("Allow(%v).Permits(Admin) = false; want true", s.Roles())
 		}
 	}
-	// Admin is the union of every role EXCEPT Run, Team and Platform, so an
-	// Allow set never carries them on Admin's account either.
-	for _, r := range []Role{Run, Team, Platform} {
+	// Admin is the union of every role EXCEPT Run, Team, Platform and
+	// Usage, so an Allow set never carries them on Admin's account either.
+	for _, r := range []Role{Run, Team, Platform, Usage} {
 		if Allow(Publish).Permits(r) || Allow(Admin).Permits(r) {
 			t.Errorf("an Allow set permits %q; want false", r)
 		}
@@ -360,5 +360,60 @@ func TestExactlyPlatformAdmitsOnlyPlatform(t *testing.T) {
 	}
 	if got := s.Roles(); !reflect.DeepEqual(got, []Role{Platform}) {
 		t.Errorf("Exactly(Platform).Roles() = %v; want [platform]", got)
+	}
+}
+
+// The usage role (instance usage design §9): in the catalogue after
+// Platform and before Admin, outside Admin's union, refused by Allow, and
+// admitted only by a door registered through Exactly.
+func TestUsageIsInTheCatalogueAndOutsideAdminsUnion(t *testing.T) {
+	got, ok := Parse("usage")
+	if !ok || got != Usage {
+		t.Fatalf(`Parse("usage") = %q, %v; want %q, true`, got, ok, Usage)
+	}
+	all := All()
+	i := slices.Index(all, Usage)
+	if i < 0 {
+		t.Fatalf("All() = %v; want it to contain usage", all)
+	}
+	if i == 0 || all[i-1] != Platform || i+1 >= len(all) || all[i+1] != Admin {
+		t.Errorf("All() = %v; want usage after platform and before admin", all)
+	}
+	if !Exactly(Usage).Permits(Usage) {
+		t.Error("Exactly(Usage).Permits(Usage) = false; want true")
+	}
+	if Exactly(Usage).Permits(Admin) {
+		t.Error("Exactly(Usage).Permits(Admin) = true; want false")
+	}
+	for _, s := range []Set{Allow(Publish), Allow(Admin), Allow(Instance, Operate)} {
+		if s.Permits(Usage) {
+			t.Errorf("%v permits usage; only an Exactly set may", s.Roles())
+		}
+	}
+	s := Exactly(Usage, Instance, Operate, Admin)
+	if got := s.Roles(); !reflect.DeepEqual(got, []Role{Admin, Instance, Operate, Usage}) {
+		t.Errorf("Exactly(Usage, Instance, Operate, Admin).Roles() = %v; want [admin instance operate usage]", got)
+	}
+}
+
+func TestAllowPanicsOnUsage(t *testing.T) {
+	// Every Allow set carries Admin, and a usage credential must have one
+	// door only: an Allow(Usage, ...) registration would be a second door
+	// written in the form that hides it. Both the bare and the mixed form
+	// panic, and name Exactly.
+	for _, roles := range [][]Role{{Usage}, {Publish, Usage}, {Usage, Instance, Operate}} {
+		func() {
+			defer func() {
+				got := recover()
+				if got == nil {
+					t.Errorf("Allow(%v) did not panic", roles)
+					return
+				}
+				if msg, _ := got.(string); !strings.Contains(msg, "Exactly(Usage") {
+					t.Errorf("Allow(%v) panic = %v; want it to say to use Exactly(Usage, ...)", roles, got)
+				}
+			}()
+			Allow(roles...)
+		}()
 	}
 }

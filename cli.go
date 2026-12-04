@@ -24,7 +24,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/clireg"
@@ -32,6 +31,7 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/host"
+	"github.com/carlosframework/platform/internal/hostenv"
 	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/regionlabel"
@@ -193,18 +193,21 @@ func refuseAddNested(host string, existing *registry.Route, dataDir string) erro
 }
 
 // addMintsNested reports whether `carlos add` on this box mints the
-// nested defaults: the box's layout intent names nested, or, with no
-// intent recorded, the box is already nested by default, which this verb
-// can only tell from the registry (nestedByEvidence: an activator-managed
-// row already at the nested paths), because the agent's readiness gate is
-// not reachable from an operator's shell. With no deploy store in the
-// environment (a box before its bootstrap, a dev shell) the registry's
-// evidence is all there is. A recorded flat intent is the opt-out and
-// wins over the evidence. An intent that cannot be read is an error, not
-// a guess: a flat row on a nested box is the thing this exists to
-// prevent, and the operator can pass --socket and --db to say so
-// explicitly.
-func addMintsNested(ctx context.Context, store release.Store, boxLabel func() string, routes []registry.Route, dd string) (bool, error) {
+// nested defaults. A layout intent recorded for the box decides; an intent
+// that cannot be read is an error, not a guess, and the operator can pass
+// --socket and --db to say what they want. With none recorded the box is
+// nested by default, so the row is minted nested, and is flat only when
+// the box opted out explicitly (CARLOS_LAYOUT_DEFAULT=flat, read through
+// getenv: the shell's environment, then the box's host.env). A typo in the
+// variable is not a choice of flat. The row then waits on the agent's
+// isolation gate at wake, as the agent's own mint does
+// (internal/host/layoutleg.go mintLayoutIntentWith, which says why flat is
+// never an admission default). The box's rows are no longer consulted: the
+// registry-evidence fallback this replaced could only answer flat. The
+// default applies to a fresh row only (fresh): a re-add of a row that
+// already exists keeps its paths under no intent, since moving them here
+// would leave its data behind; the layout pass moves such a row.
+func addMintsNested(ctx context.Context, store release.Store, boxLabel func() string, fresh bool, getenv func(string) string) (bool, error) {
 	if store != nil {
 		in, found, err := release.LoadLayoutIntent(ctx, store, boxLabel())
 		if err != nil {
@@ -214,14 +217,24 @@ func addMintsNested(ctx context.Context, store release.Store, boxLabel func() st
 			return in.Mode == release.LayoutModeNested, nil
 		}
 	}
-	// Only a binary row is evidence the box moved: a row with a runtime is
-	// minted nested on every box.
-	for _, rt := range routes {
-		if activator.ActivatorManaged(rt) && rt.Runtime == "" && provision.NestedPaths(dd, rt) {
-			return true, nil
+	if !fresh {
+		return false, nil
+	}
+	return strings.ToLower(strings.TrimSpace(getenv("CARLOS_LAYOUT_DEFAULT"))) != release.LayoutModeFlat, nil
+}
+
+// addLayoutGetenv is addMintsNested's getenv: the shell's environment when
+// it sets the variable, else the box's host.env when this user can read it.
+func addLayoutGetenv(name string) string {
+	if v, ok := os.LookupEnv(name); ok {
+		return v
+	}
+	if b, err := os.ReadFile(hostenv.Path); err == nil {
+		if env, err := hostenv.Parse(b); err == nil {
+			return env[name]
 		}
 	}
-	return false, nil
+	return ""
 }
 
 // addRegionalCheck is `carlos add`'s side of W12 (#447): a host a regional
@@ -400,8 +413,7 @@ func runAdd(args []string) {
 	if *kind == "instance" && *backing == "" && *hibernate && *addr == "" &&
 		*socket == provision.DefaultSocket(host) && *dbPath == provision.DefaultDBPath(dataDir(), host) {
 		store, _ := deploymentReadSeam()
-		evidence, _ := r.List()
-		nested, err := addMintsNested(context.Background(), store, boxLabelForAdd, evidence, dataDir())
+		nested, err := addMintsNested(context.Background(), store, boxLabelForAdd, existing == nil, addLayoutGetenv)
 		if err != nil {
 			log.Fatalf("add %s: %v", host, err)
 		}
@@ -3891,6 +3903,7 @@ func runKeygen(args []string) {
 	fs := flag.NewFlagSet("release-keygen", flag.ExitOnError)
 	scope := fs.String("scope", "", "mint a SCOPED key for these rungs, comma separated (canary,edge,beta) — stable is never delegable")
 	name := fs.String("name", "", "label for the scoped key; it appears in every refusal it causes")
+	account := fs.String("account", "", "the only account the scoped key signs for")
 	expires := fs.Duration("expires", defaultGrantTTL, "how long the scoped key may sign for (max 8760h)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
@@ -3910,8 +3923,8 @@ func runKeygen(args []string) {
 		return
 	}
 
-	if *name == "" {
-		log.Fatal("usage: carlos release-keygen --scope <rungs> --name <label> [--expires <dur>]")
+	if *name == "" || *account == "" {
+		log.Fatal("usage: carlos release-keygen --scope <rungs> --name <label> --account <sqid> [--expires <dur>]")
 	}
 	if release.IsScopedSeed(os.Getenv("CARLOS_RELEASE_KEY")) {
 		log.Fatal("CARLOS_RELEASE_KEY holds a scoped key: only the ROOT key can mint a grant, which is what makes a scoped key unable to widen itself")
@@ -3922,22 +3935,29 @@ func runKeygen(args []string) {
 			rungs = append(rungs, r)
 		}
 	}
-	seed, grant, err := release.MintKeyGrant(signingKey(), *name, rungs, *expires)
+	seed, grant, err := release.MintKeyGrant(signingKey(), *account, *name, rungs, *expires)
 	if err != nil {
 		log.Fatal(err)
 	}
 	fmt.Printf("CARLOS_RELEASE_KEY=%s\nCARLOS_RELEASE_GRANT=%s\n", seed, grant)
-	fmt.Fprintf(os.Stderr, `scoped key %q for %s, expiring %s
+	fmt.Fprintf(os.Stderr, `scoped key %q for %s of account %s, expiring %s
 
   The KEY is the secret — store it wherever the builder's secrets live.
   The GRANT is not secret (public material only) but must travel WITH the
   key: a scoped key alone signs pointers nothing will accept.
   CARLOS_RELEASE_PUBKEY does not change; the fleet still trusts one key.
 
-  Deploy order: fleet binaries that understand grants FIRST, this key
-  second. An older binary reads a grant-signed pointer as a bad signature,
-  which is the right way round to fail but will stop that box adopting.
-`, *name, strings.Join(rungs, ", "), time.Now().UTC().Add(*expires).Format(time.RFC3339))
+  First scoped key on this deployment: deploy fleet binaries that understand
+  grants FIRST, then this key. An older binary reads a grant-signed
+  pointer as a bad signature. That is the right way to fail, but it stops
+  that box adopting.
+
+  Replacing a key minted before keys named an account: every box that
+  understands grants accepts this key. Switch the builder to it and stop
+  using the old key before you make the final repair, since upgraded consoles
+  and boxes refuse whatever the old key signs. Then run carlos channels digests
+  against the bucket and repair every line it lists before rollout.
+`, *name, strings.Join(rungs, ", "), *account, time.Now().UTC().Add(*expires).Format(time.RFC3339))
 }
 
 // statusUsage is shared between "no flag given" and "-h/--help" so an
@@ -4177,6 +4197,7 @@ func printLiveBoxesWith(w io.Writer, boxes []status.Box, now time.Time, places l
 			b.Label, orDash(liveRegion(b, places)), orDash(m.Release), orDash(m.Tunnel),
 			humanBytes(m.MemAvailBytes), humanBytes(m.MemTotalBytes),
 			humanFloat(m.Load1), humanBytes(m.DiskFreeBytes), alertsWord(m.Alerts), engineBeatWord(m.Alerts))
+		printDemoDisk(w, m.DemoDisk, now)
 		for _, r := range m.ReleaseRefusals {
 			if r.Kind == release.RefusalWrongProgram {
 				fmt.Fprintf(w, "  refused %s %s since %s: wrong program (%s)\n", r.Host, r.Version, r.RefusedAt.UTC().Format(time.RFC3339), strings.TrimPrefix(r.Reason, "wrong program: "))
@@ -4212,6 +4233,50 @@ func printLiveBoxesWith(w io.Writer, boxes []status.Box, now time.Time, places l
 	}
 	if places.tried && !places.read {
 		mutedf(w, "region names could not be read, so each box shows the region it reports.") // RL-C2
+	}
+}
+
+// printDemoDisk is a demo box's disk numbers under its line (demo disk
+// bound, slice 1): the room on /data and /run, the demo builds root keeps,
+// and its retention backlog, with a line of its own once that is a day old.
+// Only what the box read; nothing at all for any other box.
+func printDemoDisk(w io.Writer, d *status.DemoDisk, now time.Time) {
+	if d == nil {
+		return
+	}
+	var rooms []string
+	for _, fs := range []struct {
+		name string
+		room *status.FilesystemRoom
+	}{{"/data", d.Data}, {"/run", d.Run}} {
+		if fs.room != nil {
+			free := fs.room.FreeBytes
+			rooms = append(rooms, fmt.Sprintf("%s %s and %d inodes", fs.name, humanBytes(&free), fs.room.FreeInodes))
+		}
+	}
+	if len(rooms) > 0 {
+		fmt.Fprintf(w, "  free: %s\n", strings.Join(rooms, "; "))
+	}
+	b := d.Builds
+	if b == nil {
+		return
+	}
+	held := b.OutputBytes
+	fmt.Fprintf(w, "  demo builds kept: %d (%s) as of %s\n", b.Outputs, humanBytes(&held), b.At.UTC().Format(time.RFC3339))
+	if b.Backlog > 0 {
+		// A held app's builds stay until an operator clears the hold, so the
+		// next pass is only promised when nothing is held.
+		next := "; the next adopt pass tries again"
+		if len(b.Held) > 0 {
+			next = ""
+		}
+		fmt.Fprintf(w, "  demo builds over the limit: %d since %s%s\n", b.Backlog, b.BacklogSince.UTC().Format(time.RFC3339), next)
+		if !b.BacklogSince.IsZero() && now.Sub(b.BacklogSince) > status.DemoBacklogStale {
+			fmt.Fprintln(w, "  demo build cleanup has been behind for over 24 hours: check the adopt pass log on this box")
+		}
+	}
+	for _, h := range b.Held {
+		fmt.Fprintf(w, "  demo updates refused for %s; its builds stay until that is fixed\n", h)
 	}
 }
 

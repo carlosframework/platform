@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -43,6 +44,8 @@ type createPlan struct {
 // withHostname, then createRecordWithLifetimeLocked. lifetime is the
 // apps.lifetime the door read before taking any lock.
 func (s *Server) createRecordWithLifetime(ctx context.Context, rec provision.Record, lifetime string) (*provision.Record, error) {
+	trace := objstore.TraceFrom(ctx) // a private create's timing (#1653 Step 0)
+	defer trace.Step("record")()
 	var out *provision.Record
 	err := s.withAppHost(rec.Account, rec.App, rec.Host, func() error {
 		var err error
@@ -51,6 +54,7 @@ func (s *Server) createRecordWithLifetime(ctx context.Context, rec provision.Rec
 		}
 		return err
 	})
+	trace.Fail("record", err)
 	return out, err
 }
 

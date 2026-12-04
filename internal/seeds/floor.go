@@ -56,6 +56,13 @@ const (
 	FloorFile           = ".moves/seeds-floor.json"        // under the box's DataDir
 	FloorMinReleaseFile = ".moves/seeds-floor.min-release" // under the box's DataDir
 	PrevAllowedFile     = "carlos.prev.seeds-allowed"      // beside carlos.prev in the opt dir
+	// RootFloorMinReleaseFile is root's own copy of the seeds floor, beside
+	// carlos.prev in the opt dir (/opt/carlos/seeds-floor.min-release): one
+	// line in the same bytes as FloorMinReleaseFile, written only by root's
+	// apply from the published seeds floor it read itself, and only upward
+	// (H2 flat-tier review round 2). The data dir's two files are writable
+	// by anything running as the service account; this one is not.
+	RootFloorMinReleaseFile = "seeds-floor.min-release"
 )
 
 // Floor is the seeds floor: the protocol every box must speak, and the

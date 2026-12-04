@@ -103,6 +103,10 @@ type storeDoor struct {
 	getTotal               int
 	getAccounts            map[string]int
 	getDeadlineUnsupported sync.Once
+
+	// claims folds the claim bodies serveClaimListing scopes by
+	// (claimOwnerCache). The zero value is ready.
+	claims claimOwnerCache
 }
 
 type storeGETIdentity struct {
@@ -423,7 +427,7 @@ func (d *storeDoor) serveListing(w http.ResponseWriter, r *http.Request, sqid, f
 		return
 	}
 	if scope == domains.ClaimsPrefix {
-		d.serveClaimListing(w, r, dirs)
+		d.serveClaimListing(w, r, sqid, dirs)
 		return
 	}
 	out := []string{} // never null on the wire: an empty listing is []
@@ -628,9 +632,9 @@ func canonicalPrefix(raw string) (string, bool) {
 //	                      app — see appPolicyRead
 //
 // domains/ is NOT here, and is served by its own two paths instead
-// (serveClaim, serveClaimListing): a box can list every claimed hostname,
-// but reads only its own account's verified claims, with the person who
-// made each one stripped out (#215).
+// (serveClaim, serveClaimListing): a box lists its own account's claimed
+// hostnames and no other account's (H5-M8), and reads only its own account's verified claims, with the person who made
+// each one stripped out (#215).
 //
 // The fleets/<fleet>/** line is not in F3's enumeration and is not a
 // widening of it: the fleet's own prefix is the only place it may WRITE, and
@@ -656,9 +660,10 @@ func canonicalPrefix(raw string) (string, bool) {
 // materializes a claim whose route is a local route of the claim's own
 // account, and a fleet box's routes are all its own account's, so those are
 // the only bodies the door serves (serveClaim). It also needs to know which
-// NAMES are claimed at all, whoever by, so the listing stays whole
-// (serveClaimListing). Write stays console-only: aclWrite never answers true
-// for a domains/ key.
+// NAMES were claimed, whoever by, since a derived name yields to any claim
+// on it; the listing was whole for that reason until H5-M8 cut it to the
+// account's own claims (serveClaimListing says why that is safe). Write stays
+// console-only: aclWrite never answers true for a domains/ key.
 //
 // A promotion record (settings spec §4.1, release.PromotionRecordKey) is
 // granted because a box needs it and it holds nothing secret: it is the
@@ -907,8 +912,9 @@ func aclListScope(sqid, fleet, prefix string) (string, bool) {
 	case prefix == "domains" || prefix == "domains/":
 		// #151: the OTHER shared scope. Claims are keyed by hostname, not
 		// tenant, so there is no subtree to narrow into: serveClaimListing
-		// names every claimed hostname, and serveClaim withholds every body
-		// but this account's verified ones (#215). ReconcileAliases always
+		// filters per claim instead (its own account's only, H5-M8), and
+		// serveClaim withholds every body but this
+		// account's verified ones (#215). ReconcileAliases always
 		// lists the whole prefix; a narrower ask (e.g.
 		// "domains/x.example.json") is refused rather than widened, matching accounts/'s deliberate refusal of
 		// "accounts/<sqid>/" — see that case's comment.
@@ -986,28 +992,71 @@ func (d *storeDoor) serveClaim(w http.ResponseWriter, r *http.Request, sqid, key
 	w.Write(out)
 }
 
-// serveClaimListing lists every claim KEY under domains/: hostnames only,
-// whoever holds them. The listing has to be whole, because ReconcileAliases
-// decides "a claim on this name wins, whoever holds it" from it (an instance
-// catch-all derives no <label>.<parent> alias over a name another account
-// claimed), and a listing narrowed to this account would let a box shadow
-// another tenant's claim. A hostname alone is what DNS publishes anyway; the
-// claim behind it (who, which app, its paths, whether it is proven) stays
-// behind serveClaim's 404. Child directories: none, claims are flat.
-func (d *storeDoor) serveClaimListing(w http.ResponseWriter, r *http.Request, dirs bool) {
+// serveClaimListing lists the claim KEYS under domains/ that are this
+// fleet's own account's, pending ones included, and no others (H5-M8).
+//
+// The listing was once whole, on the reasoning that a hostname alone says
+// no more than DNS. It said more: names that do not resolve yet, names
+// nobody has proved (pending reservations), and names a wildcard
+// certificate keeps out of CT logs, for every tenant on the platform, to
+// anyone holding a fleet token, which any account that runs its own fleet
+// does.
+//
+// It was whole for one reason: ReconcileAliases yields a name it would
+// DERIVE (an instance catch-all's <label>.<parent>, an account namespace's
+// <prefix>.<name>.<apps>) to a claim on that name, whoever holds it, and it
+// learns of claims from this listing. A fleet box now never sees another
+// account's claim, so it may derive such a name over it. That is safe
+// because of where a fleet box's rows can be served:
+//
+//   - Its rows never reach a platform edge. Edges files are a platform-box
+//     job, skipped on a fleet box (internal/host edgesFileLoop,
+//     shouldSkipPublisherElection: CARLOS_FLEET set), and a fleet token
+//     cannot write control/edges/ anyway (aclWrite). A platform edge serves
+//     its own registry and the edges files under control/edges/ (Reload's
+//     alias fold; homeMap's edgesPrefix), so nothing a fleet box derives is
+//     among them.
+//   - The platform edge sends a request to a fleet only for a name a
+//     platform box's rows route there (FleetArmVerdict over its registry),
+//     and a platform box's alias pass reads every claim straight from the
+//     bucket (internal/host aliasPassReporting over the deploy store), so
+//     those rows still yield.
+//   - So the names a fleet box derives give it no new cross-account routing
+//     authority: they decide only which of its own apps answers traffic
+//     that already reaches it. That is traffic the name's DNS sends to the
+//     fleet's own ingress, which whoever controls that DNS decides, or
+//     traffic the platform already delegates to the fleet through a
+//     platform row. One such row is a "*.<parent>" catch-all star, which
+//     the edge falls back to for a child with no exact serving row
+//     (edgesfile.ResolveNameAuthority), such as another account's pending
+//     claim; the forwarded request keeps the child's Host, so the fleet's
+//     derived alias can pick which of its apps answers it. The platform had
+//     already sent that request to the fleet.
+//
+// A claim the door had to read and could not has unknown ownership and
+// fails the listing (502, ownClaims), so the box's pass changes nothing.
+// Listings are admitted globally and per account before any work and hold
+// their slot until the response is written (503 with Retry-After past
+// either bound), and share one claim refresh at a time (claimOwnerCache),
+// whose steady state is one listing and no GETs. Child directories: none,
+// claims are flat.
+func (d *storeDoor) serveClaimListing(w http.ResponseWriter, r *http.Request, sqid string, dirs bool) {
 	out := []string{}
 	if !dirs {
-		keys, err := d.store.List(r.Context(), domains.ClaimsPrefix)
+		release, ok := d.claims.admit(sqid)
+		if !ok {
+			Unavailable(w, "claim-listing-busy", "store busy", claimListingRetryAfter)
+			return
+		}
+		defer release() // after the response is written
+		entries, err := d.claims.snapshot(r.Context(), d.store)
+		if err == nil {
+			out, err = ownClaims(sqid, entries)
+		}
 		if err != nil {
 			d.storeFailed(w, r, "list", domains.ClaimsPrefix, err)
 			return
 		}
-		for _, key := range keys {
-			if _, ok := canonicalKey(key); ok && strings.HasSuffix(key, ".json") {
-				out = append(out, key)
-			}
-		}
-		sort.Strings(out)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(out)

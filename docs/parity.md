@@ -10,12 +10,12 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 
 | Status | Rows |
 |---|---:|
-| both | 48 |
+| both | 49 |
 | partial | 9 |
-| gap | 70 |
-| cli-only | 20 |
+| gap | 74 |
+| cli-only | 21 |
 | console-only | 19 |
-| Total | 166 |
+| Total | 172 |
 
 ## account
 
@@ -43,7 +43,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | apps-region | both | `apps region` | `GET /a/{sqid}/apps/{app}/settings`<br>`GET /a/{sqid}/apps/{app}/settings/{section}`<br>`POST /a/{sqid}/apps/{app}/region` |  |  |
 | apps-build-probe | gap | `apps build-probe` |  | [wp-settings](#wp-settings) |  |
 | apps-swap | both | `apps set [--swap,--swap-concurrency]` | `POST /a/{sqid}/apps/{app}/swap`<br>`GET /a/{sqid}/apps/{app}/settings/{section}` |  |  |
-| apps-interactive | gap | `apps set [--interactive]` |  | [wp-settings](#wp-settings) |  |
+| apps-interactive | gap | `apps set [--interactive,--interactive-passkey,--interactive-owner-approval,--interactive-limit]`<br>`apps interactive` |  | [wp-settings](#wp-settings) |  |
 | apps-copies | gap | `apps set [--copies]` |  | [wp-settings](#wp-settings) | The overview shows copy counts only. |
 | apps-update-defaults | gap | `apps set [--instance-control,--default-updates,--default-major,--default-channel]` |  | [wp-settings](#wp-settings) | Instance pages set updates one instance at a time. |
 | apps-delete | both | `apps delete` | `POST /a/{sqid}/apps/{app}/delete` |  |  |
@@ -131,6 +131,9 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | email-credentials | partial | `email credentials create`<br>`email credentials list`<br>`email credentials revoke` | `GET /a/{sqid}/apps/{app}/settings/{section}` |  | The console lists credentials read-only; it cannot create or revoke them. |
 | email-rotate | gap | `email rotate` |  | [wp-email-storage](#wp-email-storage) |  |
 | email-submission | gap | `email submission on`<br>`email submission off` |  | [wp-email-storage](#wp-email-storage) | Switches an app to sending through the box: no SMTP credential in its instances. |
+| email-instance | gap | `email instance create`<br>`email instance status`<br>`email instance rm` |  | [wp-email-storage](#wp-email-storage) | Gives one instance of an app its own email sender, shows it, or removes it. |
+| email-addresses | gap | `email addresses add`<br>`email addresses rm` |  | [wp-email-storage](#wp-email-storage) | Lets one instance send as one exact address on the app's domain, or stops it. |
+| email-per-instance | gap | `email per-instance on`<br>`email per-instance off` |  | [wp-email-storage](#wp-email-storage) | Makes every instance of an app send only as its own sender. |
 
 ## fleets
 
@@ -182,6 +185,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | analytics | both | `analytics` | `GET /a/{sqid}/apps/{app}/analytics`<br>`POST /a/{sqid}/apps/{app}/analytics/setting` |  |  |
 | analytics-live | console-only |  | `GET /a/{sqid}/apps/{app}/analytics/live` |  | A live view that updates in the page. |
 | protection | both | `protection` | `GET /a/{sqid}/apps/{app}/protection`<br>`POST /a/{sqid}/apps/{app}/protection/setting` |  |  |
+| usage | gap | `usage` |  | [wp-instance-usage](#wp-instance-usage) | Bytes per instance; a console view is later. |
 | protection-events | gap |  | `GET /a/{sqid}/apps/{app}/protection`<br>`GET /a/{sqid}/apps/{app}/protection/data` | [wp-cli-verbs](#wp-cli-verbs) | What the guard did; the CLI shows only the mode. |
 | activity | gap |  | `GET /a/{sqid}/apps/{app}/activity` | [wp-cli-verbs](#wp-cli-verbs) | The audit trail; logs has platform events, not this. |
 | geo | gap | `geo` |  | [wp-settings](#wp-settings) |  |
@@ -219,7 +223,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | canary-deploy | partial | `canary deploy` | `POST /a/{sqid}/apps/{app}/canary` |  | The console points a canary at a shipped version but gives it no host of its own. |
 | canary-list | both | `canary ls` | `GET /a/{sqid}/apps/{app}/releases` |  |  |
 | canary-rm | gap | `canary rm` |  | [wp-instances](#wp-instances) | Deletes the canary's instance and leaves its channel. The console has no instance delete (instances-delete); its Retire is a different operation (canary-retire). |
-| canary-retire | console-only |  | `POST /a/{sqid}/apps/{app}/canary/retire` |  | Retires the canary's channel and refuses while any host follows it. No CLI verb retires a channel: canary rm deletes the instance and leaves the channel. |
+| canary-retire | both | `canary retire` | `POST /a/{sqid}/apps/{app}/canary/retire` |  | Retires the canary's channel and refuses while any host follows it. canary rm deletes the instance and leaves the channel. |
 | channels | both | `channels` | `GET /a/{sqid}/apps/{app}/releases` |  |  |
 | releases-pull | cli-only | `releases pull` |  |  | Copies a shipped release out of a console and checks each named file against the manifest's recorded size and digest. |
 | channels-resign | gap | `channels resign` |  | [wp-settings](#wp-settings) |  |
@@ -265,6 +269,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | team-accept | console-only |  | `GET /invite/{token}`<br>`POST /invite/{token}` |  | The invite arrives as an email link and is accepted in the browser. |
 | team-remove | gap |  | `POST /a/{sqid}/members/remove` | [wp-cli-verbs](#wp-cli-verbs) |  |
 | team-transfer | console-only |  | `POST /a/{sqid}/members/transfer` |  | Transferring ownership needs a passkey. |
+| team-role | console-only |  | `POST /a/{sqid}/members/role` |  | Changing someone's role needs a passkey. |
 
 ## tooling
 
@@ -272,6 +277,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 |---|---|---|---|---|---|
 | config-destinations | cli-only | `config destinations list`<br>`config destinations add`<br>`config destinations set`<br>`config destinations default`<br>`config destinations remove`<br>`config destinations rename` |  |  | Named deploy targets in a local file. |
 | devbox | cli-only | `devbox share`<br>`devbox unshare`<br>`devbox list` |  |  | Publishes a dev server running on this machine. |
+| share | cli-only | `share` |  |  | Puts a server on this computer at a public link through the console's hub; it shows on the Fleet tab under Linked deployments. |
 | vet | cli-only | `vet` |  |  | Checks a local release against the contract. |
 | update | cli-only | `update` |  |  | Updates this binary. |
 | skills | cli-only | `skills` |  |  | Prints the public agent skills for an agent to read. |
@@ -304,7 +310,7 @@ Discussion #734.
 Discussion #735.
 
 - `apps-build-probe` (apps), CLI has `apps build-probe`
-- `apps-interactive` (apps), CLI has `apps set [--interactive]`
+- `apps-interactive` (apps), CLI has `apps set [--interactive,--interactive-passkey,--interactive-owner-approval,--interactive-limit]`, `apps interactive`
 - `apps-copies` (apps), CLI has `apps set [--copies]`
 - `apps-update-defaults` (apps), CLI has `apps set [--instance-control,--default-updates,--default-major,--default-channel]`
 - `channels-resign` (releases), CLI has `channels resign`
@@ -351,6 +357,9 @@ Discussion #737.
 - `email-events` (email), CLI has `email events`, `email events push`
 - `email-rotate` (email), CLI has `email rotate`
 - `email-submission` (email), CLI has `email submission on`, `email submission off`
+- `email-instance` (email), CLI has `email instance create`, `email instance status`, `email instance rm`
+- `email-addresses` (email), CLI has `email addresses add`, `email addresses rm`
+- `email-per-instance` (email), CLI has `email per-instance on`, `email per-instance off`
 
 <a id="wp-cli-verbs"></a>
 
@@ -420,6 +429,14 @@ Discussion #1289.
 
 - `platform-customers-list` (platform), CLI has `platform customers list`, `platform customers show`
 
+<a id="wp-instance-usage"></a>
+
+### wp-instance-usage: Usage by instance in the console
+
+Discussion #1536.
+
+- `usage` (observe), CLI has `usage`
+
 ## Outside customer parity
 
 ### operator
@@ -464,7 +481,8 @@ Discussion #1289.
 | op-system-cutovers | operator | `system seeds-floor publish`<br>`system legacy-routes assign`<br>`system lifetimes cutover`<br>`system hosts-used status` |  | One-off cutovers and floors. |
 | op-system-roles | operator | `system box role`<br>`system group role` |  | Box and group roles. |
 | op-system-group-roll | operator | `system group plan`<br>`system group status`<br>`system group roll`<br>`system group resume`<br>`system group rollback`<br>`system group return`<br>`system group abandon`<br>`system group close-lost`<br>`system group replace`<br>`system group remove`<br>`system group cancel-drain`<br>`system group probe start`<br>`system group probe resume`<br>`system group probe status`<br>`system group probe abandon`<br>`system group probe close-lost` |  | Group maintenance from an operator machine. |
-| op-system-demos | operator | `system demos status`<br>`system demos serving`<br>`system demos takedown`<br>`system demos takedown-status`<br>`system demos reports`<br>`system demos reports resolve` |  | Demo serving, takedowns and reports. |
+| op-system-demos | operator | `system demos status`<br>`system demos serving`<br>`system demos takedown`<br>`system demos takedown-status`<br>`system demos sandbox-intent`<br>`system demos reports`<br>`system demos reports resolve` |  | Demo serving, takedowns and reports. |
+| op-system-shares | operator | `system shares stop` |  | Ends one public share; ops owners and system operators (apiSystemRoller). |
 | op-system-managed-fleets | operator | `system managed-fleets show`<br>`system managed-fleets set` |  | The managed-fleet catalog. |
 | op-system-named-units | operator | `system named-units put`<br>`system named-units show` |  | A fixed box's named-unit declarations, through its parameter. |
 | op-link | operator | `link create`<br>`link status`<br>`link publish`<br>`link unpublish`<br>`link rotate`<br>`link remove` |  | Operator only: a link speaks for the whole deployment, so its doors need a system operator (apiSystemRoller). |
@@ -494,6 +512,7 @@ Discussion #1289.
 | browser-signin | auth |  | `GET /{$}`<br>`POST /auth/continue`<br>`GET /auth/email/link`<br>`POST /auth/email/link`<br>`POST /auth/email/code`<br>`GET /auth/signin`<br>`GET /auth/callback`<br>`GET /auth/confirm`<br>`POST /auth/signout` | Browser sign-in and sign-out. |
 | step-up | auth |  | `GET /auth/stepup/callback`<br>`POST /auth/email/stepup/code` | Re-authentication before a passkey action. |
 | cli-auth-doors | auth |  | `POST /auth/cli/start`<br>`POST /auth/cli/poll`<br>`GET /auth/cli`<br>`POST /auth/cli/approve`<br>`GET /auth/cli/whoami`<br>`POST /auth/cli/revoke`<br>`POST /auth/cli/accounts` | The browser half of auth login and the identity doors the CLI calls (whoami, logout, accounts create). |
+| session-approve | auth |  | `GET /sessions/approve`<br>`POST /sessions/approve` | The browser half of a passkey approval the CLI asks for: a console or run -it session, or a loosening of an app's interactive settings. |
 
 ### demo
 

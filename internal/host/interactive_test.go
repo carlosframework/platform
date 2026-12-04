@@ -1567,6 +1567,17 @@ func newIxConsole(t *testing.T) *ixConsole {
 	if _, err := appconfig.SetInteractive(context.Background(), rs, ixAcct, "shop", true); err != nil {
 		t.Fatal(err)
 	}
+	// Passkey approval off for shop, as an owner's approved loosening does,
+	// straight in the policy table (the console tests' ixPasskeyOff): these
+	// tests are of the box's half of a session, from before the passkey
+	// gate, and an approval needs a browser and a passkey they do not have.
+	life, _, err := cst.AppLifetime(context.Background(), 7, "shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cst.PutInteractivePolicy(context.Background(), life, console.InteractivePolicy{PasskeyOff: true}, owner, now); err != nil {
+		t.Fatal(err)
+	}
 	return &ixConsole{ts: ts, store: rs, cst: cst, pub: pub, token: token}
 }
 

@@ -287,7 +287,7 @@ func (cx *claimCase) holdWorld(t *testing.T, held bool) {
 			t.Fatal(err)
 		}
 	}
-	b := status.CollectBox(nil, status.Probes{Release: release.SystemHoldsFloor, Platform: "linux-arm64", SystemChannel: "canary"}, time.Now())
+	b := status.CollectBox(nil, status.Probes{Release: release.SystemMovedAtFloor, Platform: "linux-arm64", SystemChannel: "canary"}, time.Now())
 	b.Label = "claim-plat"
 	if err := status.WriteBox(ctx, cx.rel, b); err != nil {
 		t.Fatal(err)

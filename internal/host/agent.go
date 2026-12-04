@@ -863,7 +863,9 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 				if logSink != nil { // a typed nil in the interface would not be nil
 					rolloutSink = logSink
 				}
-				armRolloutAndRelay(agentCtx, os.Getenv, svc, reg, dd, rolloutSink, openDeployStore)
+				// With the stage relay on every box (#1582): a stage
+				// request lost to a running root pass is asked again.
+				armRolloutAndStageRelay(agentCtx, os.Getenv, svc, reg, dd, rolloutSink, openDeployStore)
 				// The residence-move machinery (issue #331), armed with the
 				// activator: the staging-fallback restore needs a same-region
 				// mirror client, and the move worker needs the service's quiesce
@@ -1387,11 +1389,14 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		heldStreamsSource.Store(e.HeldStreamsForStatus)
 		geoIPAlertSource.Store(e.GeoIPAlertCode)
 		staticTreeSource.Store(e.LargestStaticTree)
+		// The backhaul's refusal counters for the backhaul_shed rule
+		// (#1535), the same way: in-process, no store read.
+		backhaulShedSource.Store(e.BackhaulSheds)
 		// The layout pass reloads routing through this as soon as a move
 		// commits, instead of waiting for the 2s registry poll.
 		reload := func() { _ = e.Reload() }
 		layoutReload.Store(&reload)
-		m := edge.NewUsageMeter()
+		m, instancesOff := newUsageMeter(os.Getenv)
 		e.EnableUsage(m)
 		// The plan rate ceiling (#358): the same plans snapshot the
 		// activator's idle hook reads, so a box without a plan catalog gets
@@ -1430,7 +1435,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// without a route.
 		setProtectionSink(e.SetProtectionRecordOnly)
 		setAssetOwnersSource(e.AssetOwners)
-		go usageLoop(m.Drain, am)
+		go usageLoop(m.Drain, am, !instancesOff)
 		// Edge request records (spec 2026-10-24-edge-request-protection-design):
 		// sampled 404 and rule-match records plus per-minute counts, filed
 		// into the log sink and shipped by logshipLoop. The same data dir as
@@ -1562,57 +1567,7 @@ func aliasPassReporting(ctx context.Context, store release.Store, reg *registry.
 // it sets domains.AliasReport.StartupNoRemoval, so a pass that could not read
 // every claim under the startup deadline never removes a row.
 func aliasPassReportingComplete(ctx context.Context, store release.Store, reg *registry.Registry, cache *domains.ClaimCache, auth *assetAuthority, region string, startup bool) (bool, error) {
-	for !aliasPassMu.TryLock() {
-		select {
-		case <-ctx.Done():
-			return false, ctx.Err()
-		case <-time.After(10 * time.Millisecond):
-		}
-	}
-	defer aliasPassMu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	start := auth.passBegin()
-	defer auth.passEnd()
-	// A door box (#966) does not fold: the door refuses a list of the
-	// platform-root status/boxes/ (other tenants' snapshots), and a fleet
-	// box publishes no edges file. The route set stays unknown, so the pass
-	// reports incomplete exactly as the refused list did (ruling 966-b),
-	// without the request or its log line.
-	var deploymentRoutes map[string]bool
-	routesWhole := false
-	if doorFleet(os.Getenv) == "" {
-		deploymentRoutes, routesWhole = edgesfile.DeploymentRoutesComplete(ctx, store, time.Now())
-	}
-	rep := domains.AliasReport{DeploymentRoutesPartial: deploymentRoutes != nil && !routesWhole, Region: region, StartupNoRemoval: startup}
-	// The apps domain as domainsTickConfig reads it: account subdomains
-	// (spec §4.4) derive <prefix>.<name>.<apps> from it, and none without it.
-	rep.AppsDomain = strings.TrimSpace(os.Getenv("PLATFORM_APPS_DOMAIN"))
-	if routes := boxHAIngress.routes.Load(); routes != nil {
-		rep.HAIngressRoutes = *routes
-	}
-	// The edge's fleet-arm refusal (fleet public routes §4.4): a Wildcard
-	// claim on a primary the edge refuses derives no wildcard parent. When
-	// the fleets table cannot be read the pass does not run (incomplete),
-	// so no row is written or retired on a guess.
-	refused, err := fleetRefusedFor(reg, os.Getenv)
-	if err != nil {
-		auth.aliasPass(start, rep)
-		boxHAIngress.publishRegional(nil, false)
-		boxHAIngress.publishAliases(nil, false)
-		return false, fmt.Errorf("alias pass: %w", err)
-	}
-	rep.FleetRefused = refused
-	err = domains.ReconcileAliasesReport(ctx, store, reg, time.Now, deploymentRoutes, cache, &rep)
-	if ctx.Err() != nil {
-		err = errors.Join(err, ctx.Err())
-		rep.Complete = false
-	}
-	auth.aliasPass(start, rep)
-	boxHAIngress.publishRegional(rep.RegionalIngress, err == nil && rep.Complete)
-	boxHAIngress.publishAliases(rep.AliasIngress, err == nil && rep.Complete)
-	return rep.Complete && err == nil, err
+	return aliasPassWith(ctx, store, reg, cache, auth, region, aliasPassRules{noRemoval: startup})
 }
 
 // statusSocketProbe is the kernel-table probe the status loop hands
@@ -3967,65 +3922,6 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	}
 }
 
-// isCanaryRoute reports whether rt follows a canary/* channel — the same
-// two-segment convention bake.go's DefaultHolds wildcard matches (a bare
-// "canary" with no slash is NOT covered, same as bake.go: it falls through
-// to the unknown-channel default there, so it shouldn't fast-poll here
-// either).
-func isCanaryRoute(rt registry.Route) bool {
-	return strings.HasPrefix(rt.Channel, "canary/")
-}
-
-// countExpiredCanaries counts routes (this box's own, platform aliases
-// excluded — same convention as CollectBox) on a canary/* channel whose
-// pointer has passed release.CanaryTTL, for the fleet status page's §5
-// count (internal/status Probes.ExpiredCanaries). A canary route whose
-// pointer can't be resolved at all — store unavailable, pubkey unusable, or
-// the specific channel won't verify — nils the WHOLE count rather than
-// undercounting: "we couldn't check" and "there are none" are different
-// claims, and this function only ever makes the second one when it's sure.
-// No canary routes at all is a confident, known 0 — it needs no store to
-// answer "none" about routes that don't exist.
-//
-// Pointers are resolved at most once per distinct (account, app, channel)
-// among the routes given (the local `cache` map below), mirroring adopt.go's
-// Pass — this function is called once per 5-minute status tick
-// (statusLoop), so N routes on this box following the same canary channel
-// cost exactly ONE release.Channel() store read for that tick, not N
-// (2026-08-03 review: confirmed and pinned by
-// TestCountExpiredCanariesReadsEachChannelOnce). The cache is local to one
-// call/one tick — nothing persists across ticks, which is fine at a
-// 5-minute cadence.
-func countExpiredCanaries(ctx context.Context, routes []registry.Route, store release.Store, pub ed25519.PublicKey, now time.Time) *int {
-	type key struct{ acct, app, channel string }
-	cache := map[key]*release.ChannelPointer{}
-	n := 0
-	for _, rt := range routes {
-		// A forward row keeps Channel for display only; the fleet box runs
-		// the canary and counts it (fleet public routes spec §4.15).
-		if rt.Platform || rt.IsForward() || !isCanaryRoute(rt) {
-			continue
-		}
-		if store == nil || len(pub) != ed25519.PublicKeySize {
-			return nil // a canary route exists but nothing here can resolve its pointer
-		}
-		k := key{release.RouteAccount(rt), rt.App, rt.Channel}
-		ptr, cached := cache[k]
-		if !cached {
-			p, err := release.Channel(ctx, store, pub, k.acct, k.app, k.channel)
-			if err != nil {
-				return nil // this route's own pointer won't verify — unknown, not zero
-			}
-			ptr = p
-			cache[k] = ptr
-		}
-		if release.CanaryExpired(ptr, now) {
-			n++
-		}
-	}
-	return &n
-}
-
 // peekAcmeCache pre-parses the agent args for -acme-cache the same way
 // peekRegistryPath peeks -registry: the edge does the authoritative parse,
 // this just lets the domains loop stamp cert expiry from the SAME cache dir
@@ -4601,10 +4497,9 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string, hostClaim bool) {
 		return domains.Reconcile(ctx, store, reg, cfg)
 	})
 	fleetBox := shouldSkipPublisherElection(os.Getenv)
-	delay := time.Minute
+	early := newEarlyStamper(reg, cfg, fleetBox, time.Minute)
 	for {
-		time.Sleep(delay)
-		delay = 5*time.Minute + rand.N(time.Minute)
+		early.wait(ctx) // the next tick; early stamps for new names meanwhile (stampwatch.go)
 		// The deployment-global half, gated; then the per-box half on EVERY
 		// platform box (#303): DNS and TLS health stamp this box's own
 		// registry from this box's own view, no lease involved, ONCE per
@@ -4696,31 +4591,7 @@ func instancesLoop(reg *registry.Registry, writes hostwrite.Config, bs *buildSta
 	for {
 		time.Sleep(delay)
 		delay = 5*time.Minute + rand.N(time.Minute)
-		if err := backfill(ctx); err != nil {
-			log.Printf("agent: claim backfill: %v", err)
-		}
-		if err := reconcileSerialized(ctx, store, reg, cfg); err != nil {
-			log.Printf("agent: instances pass: %v", err)
-		}
-		// Every reconcile refreshes the build-state copies (settings spec
-		// §4.2), this 5-minute one too: the fast leg above runs only on a
-		// serial move.
-		if bs != nil {
-			bs.refreshAll(ctx)
-		}
-		telemetryPass(ctx, store, reg)
-		plansPass(ctx, store, reg, os.Getenv)
-		runMovesPass(ctx, store)
-		runRunsPass(ctx)
-		runInteractivePass(ctx)
-		if err := aliasPassReporting(ctx, store, reg, &aliasClaimCache, boxAssetAuthority, cfg.Region); err != nil {
-			log.Printf("agent: instances alias pass: %v", err)
-		}
-		if hub {
-			if err := ReconcileFleetBindings(ctx, store, reg); err != nil {
-				log.Printf("agent: fleet bindings reconcile: %v", err)
-			}
-		}
+		instancesFloorPass(ctx, store, reg, cfg, bs, backfill, hub)
 	}
 }
 
@@ -5212,6 +5083,9 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 			// ExpiredCanaries answers spec §5 for this box's own routes; see
 			// countExpiredCanaries and the canaryStore/canaryPub comment above.
 			ExpiredCanaries: countExpiredCanaries(ctx, routes, canaryStore, canaryPub, time.Now()),
+			// The per-instance usage flusher's dropped bytes (instance usage
+			// spec §5), 0 while it is off or has dropped nothing.
+			InstanceUsageDroppedBytes: instanceUsageDroppedBytes(),
 			// LagSecs stays nil: litestream's per-DB replication lag isn't
 			// surfaced up to the agent process anywhere yet — the
 			// replication machinery (internal/lease's Replicator) lives
@@ -5224,8 +5098,10 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 			MemTotalBytes: memTotal,
 			MemAvailBytes: memAvail,
 			Load1:         readLoad1(),
-			DiskFreeBytes: readDiskFreeBytes(),
-			Release:       version.Build,
+			// DemoDisk: a demo box's room on /data and /run and its kept
+			// demo builds (demo disk bound, slice 1); nil on any other box.
+			DiskFreeBytes: readDiskFreeBytes(), DemoDisk: readDemoDisk(),
+			Release: version.Build,
 			// carlos.prev's release, so the console can tell whether a
 			// failed apply here could restore a build below the
 			// stateless replicas floor (#511 R16).
@@ -6209,6 +6085,24 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 			log.Fatalf("adopt: %v", err)
 		}
 	}
+	// #1582: the stage pass installs and stamps the new exec instances the
+	// registry has (stageNewFirst: no Backing, no Unit, no Version) before
+	// the box-wide work below, through a release pass with its own setup,
+	// the full pass's options built afresh and closed after it. The full
+	// pass below builds its own, and still follows.
+	parts := rootPassParts{observer: observer, reg: reg, store: store, pub: pub, hourly: !*stageOnly, checks: restartChecks,
+		pins: generationPins, settled: settled, gate: managedGate, writes: claims.Writes, updates: updateProviders}
+	if *stageOnly && !*configOnly {
+		stageNewFirst(ctx, reg.List, func() (*rootPassSetup, error) { return buildRootPass(parts) },
+			func(ctx context.Context, extra func(registry.Route) bool, opts []release.PassOption) error {
+				// Under the demo admission and pending-output cleanup the
+				// full pass runs under (adoptPassAround), so a demo app's new
+				// instance is admitted and staged exactly as it is there.
+				return adoptPassAround(ctx, *configOnly, *restartOnly, *stageOnly, passLockErr, productionDemoRetentionFor(reg, generationPins), func(demo ...release.PassOption) error {
+					return release.PassFilter(ctx, reg, store, pub, release.OptDir(), restart, extra, append(slices.Clone(opts), demo...)...)
+				})()
+			}, log.Printf)
+	}
 	// Config sync is optional — inert until CARLOS_SECRETS_KEY is set, the
 	// same convention every other optional loop in this package follows. It
 	// runs before release adoption so a newly adopted route's very first
@@ -6268,6 +6162,9 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 		log.Printf("adopt: capability pass: %v", err)
 	}
 
+	// buildRootPass (adopt_passsetup.go) holds the options; these notes are
+	// about them and still hold.
+	//
 	// NagExpiredCanaries(os.Stdout) is set HERE ONLY (2026-08-03 review) — the
 	// canary-TTL nag (spec §5) belongs to the hourly root pass
 	// (carlos-adopt.service, this verb's ExecStart), the same split PR #9's
@@ -6303,53 +6200,24 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 	// no-ops on the stopped unit, exits 0, and stamps a build that has never
 	// run). -stage-only keeps it for the same reason it keeps the converge:
 	// a relayed stage is exactly the request that performs such a restart.
-	pr := proofRoot{
-		obs: observer, reg: reg, store: store, bakeDir: dataDir(),
-		healthyDir: release.RootHealthyDir, policyPath: release.ProofPolicyPath,
-		readKey: readProvingKey, hourly: !*stageOnly, logf: log.Printf,
-	}
-	history, err := configureRootProof(&pr, restartChecks, func() (*release.RootHistoryPass, error) {
-		return openRootHistory(store, release.OptDir())
-	})
-	if err != nil {
-		log.Printf("adopt: %v", err)
-	} else if history != nil {
-		defer history.History.Store.Close()
-		linkRootHistory(history, restartChecks, release.OptDir(), os.Getenv)
-	}
-	recovery := productionNamedUnitRecovery(store, pub, release.OptDir(), claims.Writes)
-	recovery.gate = managedGate
-	passOpts := []release.PassOption{release.WithRootGenerationPins(generationPins), release.WithCapabilities(productionClaimCapsOps(caps.Ops{}, restartChecks.allowLegacy)), release.BakeDir(dataDir()), release.WithRestartAttemptSettled(restartChecks.finish),
-		release.WithRunningVersion(restartChecks.runningVersion),
-		release.WithSelectedRestarts(
-			managedGateCallback(managedGate, rootSelectedRestart(reg, systemdUnits{}, release.OptDir(), os.Getenv, settled, restartChecks, false)),
-			managedGateCallback(managedGate, rootSelectedRestart(reg, systemdUnits{}, release.OptDir(), os.Getenv, nil, restartChecks, true))),
-		release.WithStartUnit(managedGateErr(managedGate, rootStartRoute(reg, release.OptDir(), restartChecks))), release.WithHostWrites(claims.Writes),
-		release.WithDigestRatchet(pointerRatchet(true, release.OptDir(), dataDir(), os.Getenv)),
-		release.WithRollbackRestart(managedGateErr(managedGate, rollbackUnitRestart(reg, systemdUnits{}, release.OptDir(), os.Getenv, restartChecks))),
-		// D3's gate: a fresh gate per root pass, so the policy file is read
-		// at the start of this pass (BeginPass) like every other. Healthy
-		// history is root-owned; diagnostic refusals still use BakeDir.
-		release.WithProofGate(release.NewRootProofGate(release.ProofPolicyPath, dataDir())),
-		// Settings spec §4.3: root alone resolves install requests and
-		// writes /opt/carlos/consumed/<host>, before it stages.
-		updatesPassOption(dataDir(), true, updateProviders...)}
-	passOpts, err = rootAdoptionOptions(passOpts, restartChecks, history, func() release.PassOption { return recovery.passOption(reg, restartChecks, os.Getenv) })
+	setup, err := buildRootPass(parts)
 	if err != nil {
 		return err
 	}
-	if !*stageOnly {
-		passOpts = append(passOpts, release.NagExpiredCanaries(os.Stdout))
-	}
+	defer setup.close()
 	// D3 (proofroot.go) wraps the pass. Before it, record every named-unit
 	// route's live build that has run well as healthy, so the build live when
 	// a requirement is switched on is in the history before this pass can
 	// adopt a proven head over it (final review H4). After it, mint on a
 	// proving box and, on the hourly pass, say when a requirement is off;
 	// a route the pass changed is looked at again first.
-	passErr := pr.around(ctx, func() error {
-		return release.Pass(ctx, reg, store, pub, release.OptDir(), restart, passOpts...)
-	})
+	// The demo disk bound's build-output retention (demoretention.go): the
+	// pending-output cleanup before a demo app's new output is staged, and
+	// retention after a pass that adopted a demo version, or on the hourly
+	// pass. Both only under this pass's lock, held until the pass returns.
+	passErr := setup.pr.around(ctx, adoptPassAround(ctx, *configOnly, *restartOnly, *stageOnly, passLockErr, productionDemoRetentionFor(reg, generationPins), func(demo ...release.PassOption) error {
+		return release.Pass(ctx, reg, store, pub, release.OptDir(), restart, append(setup.opts, demo...)...)
+	}))
 	if passErr != nil {
 		log.Printf("adopt: %v", passErr)
 	}

@@ -86,3 +86,26 @@ func TestKeyIsThePrefixedBoxName(t *testing.T) {
 		t.Fatalf("Key = %q", got)
 	}
 }
+
+// BoxFromKey is Key's inverse and the binding every reader checks a body
+// against (hunt H3-M4): only control/edges/<box>.json with a non-empty box
+// names a publisher. Every other shape is refused rather than guessed at.
+func TestBoxFromKeyIsKeysInverseAndRefusesEveryOtherShape(t *testing.T) {
+	if box, ok := BoxFromKey(Key("quiet-harbour")); !ok || box != "quiet-harbour" {
+		t.Fatalf("BoxFromKey(Key(quiet-harbour)) = %q %v, want quiet-harbour true", box, ok)
+	}
+	for _, key := range []string{
+		"control/edges/",
+		"control/edges/.json",
+		"control/edges/annie",
+		"control/edges/annie.json/",
+		"control/edges/nested/annie.json",
+		"control/certs/annie.json",
+		"annie.json",
+		"",
+	} {
+		if box, ok := BoxFromKey(key); ok {
+			t.Errorf("BoxFromKey(%q) = %q true, want refused", key, box)
+		}
+	}
+}

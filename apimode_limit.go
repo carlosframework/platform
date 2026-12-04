@@ -1,0 +1,52 @@
+package main
+
+// The bounded GET reader behind getJSON, getJSONHeader and getJSONLimit.
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+)
+
+// getJSONDefaultLimit is how much of an answer getJSON reads.
+const getJSONDefaultLimit = 1 << 20
+
+// errResponseTooLarge is an answer longer than the caller's limit: never a
+// truncated body handed back as if it were whole.
+var errResponseTooLarge = errors.New("the console's answer is larger than this command reads")
+
+// getJSONLimit is getJSON for an answer that can pass 1 MiB: it reads at
+// most limit bytes and fails with errResponseTooLarge past them.
+func (s *apiSession) getJSONLimit(ctx context.Context, path string, limit int64) (int, []byte, error) {
+	status, _, body, err := s.getJSONHeaderLimit(ctx, path, limit)
+	return status, body, err
+}
+
+// getJSONHeaderLimit is the one GET reader: it reads limit+1 bytes so an
+// answer of exactly limit bytes is whole and one byte more is an error.
+func (s *apiSession) getJSONHeaderLimit(ctx context.Context, path string, limit int64) (int, http.Header, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.c.base+path, nil)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	if s.c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+s.c.token)
+	}
+	res, err := s.c.httpc.Do(req)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	defer res.Body.Close()
+	if merr := consoleMoved(s.c.base, res.StatusCode, res.Header.Get("Location")); merr != nil {
+		return res.StatusCode, res.Header, nil, offerConsoleMoved(merr)
+	}
+	body, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	if err != nil {
+		return res.StatusCode, res.Header, nil, err
+	}
+	if int64(len(body)) > limit {
+		return res.StatusCode, res.Header, nil, errResponseTooLarge
+	}
+	return res.StatusCode, res.Header, body, nil
+}

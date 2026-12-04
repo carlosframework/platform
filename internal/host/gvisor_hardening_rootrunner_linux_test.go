@@ -91,7 +91,7 @@ func (f *gvisorFixture) start(kind string) string {
 		}
 		debugFlags = " --debug --debug-log=" + logDir + "/ --debug-log-format=text"
 	}
-	body := strings.Join(lines, "\n") + "\n" + gvisorCandidateHardening + "\nExecStartPre=-" + f.runtime + " --root=/run/carlos-runsc delete -force " + id + "\nExecStart=" + f.runtime + " --root=/run/carlos-runsc --ignore-cgroups --network=none --host-uds=create --overlay2=none" + debugFlags + " run --bundle " + bundle + " " + id + "\n"
+	body := strings.Join(lines, "\n") + "\n" + gvisorFixtureHardening + "\nExecStartPre=-" + f.runtime + " --root=/run/carlos-runsc delete -force " + id + "\nExecStart=" + f.runtime + " --root=/run/carlos-runsc --ignore-cgroups --network=none --host-uds=create --overlay2=none " + execsandbox.RunscPlatform + " " + execsandbox.RunscDirectFS + debugFlags + " run --bundle " + bundle + " " + id + "\n"
 	if kind != "build" {
 		body += "ExecStop=-" + f.runtime + " --root=/run/carlos-runsc kill " + id + " TERM\n"
 	}
@@ -159,12 +159,10 @@ func (f *gvisorFixture) checkHardening(unit string) {
 	t.Logf("effective %s:\n%s", unit, out)
 	props := gvisorProperties(out)
 	for name, want := range execsandbox.GVisorHardening() {
-		got := props[name]
-		// systemctl exposes these bool settings as yes/no; there is no generic
-		// truthiness conversion that could hide a weaker setting.
-		// Explicit systemctl readback normalization measured on this runner.
-		wire := map[string]string{"yes": "yes", "strict": "strict", "native": "native"}[want]
-		if wire == "" || got != wire {
+		// GVisorHardening is already systemctl's readback form (measured on
+		// this runner), so the comparison is exact: no normalisation that
+		// could hide a weaker setting.
+		if got := props[name]; want == "" || !execsandbox.GVisorHardeningShown(name, got) {
 			t.Errorf("%s=%q, candidate=%q", name, got, want)
 		}
 	}

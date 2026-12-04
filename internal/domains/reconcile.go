@@ -452,6 +452,93 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 // routes may be nil, in which case the registry is listed here. Inert with
 // no AppsDomain, per Config's contract.
 func StampHealth(ctx context.Context, reg *registry.Registry, cfg Config, routes []registry.Route) error {
+	return stampHealth(ctx, reg, cfg, routes, nil)
+}
+
+// StampHealthHosts is StampHealth for the named aliases alone, run between
+// the loop's ticks so a name the alias pass just derived is judged in
+// seconds rather than at the next five-minute tick (#1516). Routes are not
+// stamped, and neither is any other alias. The verdict rules are
+// StampHealth's own (fresh-first for a name not yet pointing, the
+// two-strike rule, the hold on our own failures), but the pass does not
+// hand its names to cfg.FreshRetain: they are not every name the box
+// carries, and retaining only them would drop the resolver's memory of
+// every other name.
+//
+// An error after the stamp ran (re-reading the rows) comes with changed
+// true, since the stamps may have moved; an error before it, with false.
+//
+// It answers which of hosts are settled: pointing with a certificate that
+// has not expired, or no longer an alias row here at all. A watcher stops
+// asking about those. changed is whether any named row's DNS verdict,
+// certificate expiry or checked-at-all moved in this pass, which is what the
+// status snapshot and the edges file need to hear about.
+func StampHealthHosts(ctx context.Context, reg *registry.Registry, cfg Config, hosts []string) (settled []string, changed bool, err error) {
+	if cfg.AppsDomain == "" || len(hosts) == 0 {
+		return nil, false, nil
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	only := make(map[string]bool, len(hosts))
+	for _, h := range hosts {
+		only[stampKey(h)] = true
+	}
+	read := func() (map[string]registry.RouteAlias, error) {
+		all, err := reg.ListAliases()
+		if err != nil {
+			return nil, fmt.Errorf("domains: list aliases: %w", err)
+		}
+		rows := map[string]registry.RouteAlias{}
+		for _, a := range all {
+			if only[stampKey(a.Alias)] {
+				rows[stampKey(a.Alias)] = a
+			}
+		}
+		return rows, nil
+	}
+	before, err := read()
+	if err != nil {
+		return nil, false, err
+	}
+	cfg.FreshRetain = nil
+	if err := stampHealth(ctx, reg, cfg, []registry.Route{}, only); err != nil {
+		return nil, false, err
+	}
+	after, err := read()
+	if err != nil {
+		// The stamps may have been written: say changed, so the caller
+		// still wakes the publishers. On its retry the written rows are
+		// the "before", and the change would not be seen again.
+		return nil, true, err
+	}
+	now := cfg.Now().Unix()
+	for _, h := range hosts {
+		a, ok := after[stampKey(h)]
+		if !ok {
+			settled = append(settled, h)
+			continue
+		}
+		b := before[stampKey(h)]
+		// A first verdict that leaves the status "" (no record) is news
+		// too: the console reads a row never checked as checking.
+		if a.DNSStatus != b.DNSStatus || a.CertExpiresAt != b.CertExpiresAt ||
+			(b.DNSCheckedAt == 0) != (a.DNSCheckedAt == 0) {
+			changed = true
+		}
+		if a.DNSStatus == "pointing" && a.CertExpiresAt > now {
+			settled = append(settled, h)
+		}
+	}
+	return settled, changed, nil
+}
+
+// stampKey is how StampHealthHosts matches a name to its row.
+func stampKey(host string) string { return strings.ToLower(strings.TrimSuffix(host, ".")) }
+
+// stampHealth is StampHealth, limited to the aliases in only when only is
+// not nil (StampHealthHosts).
+func stampHealth(ctx context.Context, reg *registry.Registry, cfg Config, routes []registry.Route, only map[string]bool) error {
 	if cfg.AppsDomain == "" {
 		return nil
 	}
@@ -475,6 +562,15 @@ func StampHealth(ctx context.Context, reg *registry.Registry, cfg Config, routes
 		aliases, err = reg.ListAliases()
 		if err != nil {
 			return fmt.Errorf("domains: list aliases: %w", err)
+		}
+		if only != nil {
+			kept := aliases[:0]
+			for _, a := range aliases {
+				if only[stampKey(a.Alias)] {
+					kept = append(kept, a)
+				}
+			}
+			aliases = kept
 		}
 	}
 	// The account namespaces' derived rows (spec §4.4, §4.7) are not

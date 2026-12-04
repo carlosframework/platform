@@ -7,9 +7,11 @@
 //
 // v2 authenticates the (account, app) it was sealed for as GCM associated
 // data, so a box opens it only while rendering that app's config — see
-// Binding. v1 is what every envelope written before v2 existed looks like,
-// and still opens anywhere; an uncompressed point always starts 0x04, so the
-// two can never be mistaken for each other. Mirrors the shape the framework's crypto core plans for its own
+// Binding. Every seal for a current console is v2. v1 is what envelopes
+// written before that look like: it still opens anywhere, so the config store
+// keeps one only where it already sits (checkUnboundSets) and a copied one is
+// refused at the write. An uncompressed point always starts 0x04, so the two
+// can never be mistaken for each other. Mirrors the shape the framework's crypto core plans for its own
 // Seal/Open (docs/superpowers/specs/2026-08-01-carlos-framework-design.md
 // §6), reimplemented natively here since platform cannot import the
 // framework repo (platform is the substrate the framework builds on).
@@ -33,7 +35,6 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"sync/atomic"
 
 	"golang.org/x/crypto/hkdf"
 
@@ -130,41 +131,21 @@ func ParsePublicKey(b64, src string) (*ecdh.PublicKey, error) {
 	return k, nil
 }
 
-// boundSealing is whether Seal writes v2. Off by default, and that default is
-// the rollout guard: a box on a binary from before v2 cannot open one, and a
-// single unopenable secret stalls the app's whole config render on that box.
-// So reading v2 ships first and writing it is a separate, deliberate step —
-// the console turns it on from CONSOLE_SECRETS_ENVELOPE_V2 once every box
-// runs a build that reads v2 (cmd/console). Deployment-wide by nature, which
-// is why it is process state rather than a parameter threaded through every
-// door that seals.
-var boundSealing atomic.Bool
-
-// SetBoundSealing switches Seal between v1 (false, the default) and v2.
-func SetBoundSealing(on bool) { boundSealing.Store(on) }
-
-// BoundSealing reports whether Seal writes v2 in this process. The console
-// advertises it to the CLI (handleAPIConfigGet's secrets_account), so a
-// client-side seal follows the same switch.
-func BoundSealing() bool { return boundSealing.Load() }
-
 // Seal encrypts plaintext for pub as the config of b: a v2 envelope bound to
-// b when bound sealing is on (SetBoundSealing), else a v1 envelope. b is
-// validated either way, so a caller passing the wrong binding fails now and
-// not on the day the switch flips.
+// b, which only a render of b's own config opens. It is SealBound; the name
+// stays for the callers that seal an app's config.
+//
+// Until hunt H3-M3 it wrote v1 unless a deployment switch
+// (CONSOLE_SECRETS_ENVELOPE_V2) said otherwise, and the switch was on in no
+// deployment, so every new secret could be copied into another tenant's
+// config and opened there. Every box has read v2 since v0.23.0, which is
+// why the switch could go.
 func Seal(pub *ecdh.PublicKey, b Binding, plaintext []byte) (string, error) {
-	if _, err := b.aad(); err != nil {
-		return "", err
-	}
-	if !BoundSealing() {
-		return SealUnbound(pub, plaintext)
-	}
 	return SealBound(pub, b, plaintext)
 }
 
-// SealBound writes a v2 envelope bound to b regardless of the switch: only a
-// render of b's own config opens it. For callers that already know every
-// reader takes v2 — the CLI once the console has said so.
+// SealBound writes a v2 envelope bound to b: only a render of b's own config
+// opens it.
 func SealBound(pub *ecdh.PublicKey, b Binding, plaintext []byte) (string, error) {
 	aad, err := b.aad()
 	if err != nil {
@@ -178,9 +159,10 @@ func SealBound(pub *ecdh.PublicKey, b Binding, plaintext []byte) (string, error)
 }
 
 // SealUnbound writes the v1 envelope: no binding, opens under any account's
-// config. What Seal writes until bound sealing is on, and what the CLI writes
-// for a console that has not said it takes v2 (an older console's
-// CheckEnvelope reads the v2 prefix as a bad point and refuses it).
+// config. Only the CLI calls it, for a console from before v2 that does not
+// name the account (an older console's CheckEnvelope reads the v2 prefix as
+// a bad point and refuses it). A current console names the account on every
+// app, and its config store refuses a new v1 (UnboundEnvelopeError).
 func SealUnbound(pub *ecdh.PublicKey, plaintext []byte) (string, error) {
 	eph, nonce, err := freshEphemeral()
 	if err != nil {
@@ -233,7 +215,8 @@ func splitVersion(raw []byte) (bool, []byte) {
 // EnvelopeBound reports whether envelopeB64 is a v2 (bound) envelope, read
 // off its prefix without any key. Bad base64 reads as false. The console's
 // config door uses it to refuse a v1 envelope for an app on a fleet, whose
-// envelopes are always v2.
+// envelopes are always v2; the config store refuses one anywhere it is not
+// already stored (checkUnboundSets).
 func EnvelopeBound(envelopeB64 string) bool {
 	raw, err := base64.StdEncoding.DecodeString(envelopeB64)
 	if err != nil {
@@ -243,18 +226,46 @@ func EnvelopeBound(envelopeB64 string) bool {
 	return bound
 }
 
+// UnboundEnvelopeError is the config store's refusal of a v1 envelope that is
+// not already the value stored under Var in the bundle being written
+// (checkUnboundSets). A v1 envelope opens under any binding, so a new one is
+// either a copy of another config's secret or the work of a sealer from
+// before v2; both are refused. It names the var and never the envelope.
+type UnboundEnvelopeError struct{ Var string }
+
+func (e *UnboundEnvelopeError) Error() string {
+	return fmt.Sprintf("config: var %s: sealed in the old unbound format, which is accepted only where it is already stored; seal it again", e.Var)
+}
+
+// envelopeUnbound reports whether Open would read envelopeB64 as a v1
+// envelope: it decodes, with the same decoder Open uses, and carries no v2
+// prefix. Anything that does not decode Open refuses outright, so it opens
+// nowhere and is not this question.
+func envelopeUnbound(envelopeB64 string) bool {
+	raw, err := base64.StdEncoding.DecodeString(envelopeB64)
+	if err != nil {
+		return false
+	}
+	bound, _ := splitVersion(raw)
+	return !bound
+}
+
 // Open decrypts an envelope with priv, for the config named by b. A v2
 // envelope opens only if it was sealed for b. A v1 envelope opens regardless
 // of b: those were written before the binding existed and are most of every
 // production bucket today.
 //
-// That v1 path is the residual the binding cannot close by itself. Anyone
-// who can write one tenant's config can copy another tenant's v1 envelope
-// into it and have a box decrypt it there. Stripping a v2 envelope down to
-// v1 does not get there (see boundInfo), so the exposure is the fixed set of
-// v1 envelopes already stored plus every one written while bound sealing is
-// off. Once it is on, each write re-seals as v2. Sunset: once no stored
-// envelope is v1, refuse v1 here.
+// That v1 path is the residual the binding cannot close by itself: a v1
+// envelope carries nothing that says whose it is. So the write side holds
+// it (hunt H3-M3). Nothing seals v1 for a current console (Seal), and the
+// config store accepts a v1 envelope only as the value already stored under
+// that name in that bundle (checkUnboundSets), so one copied from another
+// tenant's config is refused at every door. Stripping a v2 envelope down to
+// v1 does not get past this either (see boundInfo). What is left is the
+// fixed set of v1 envelopes already stored, which open here for the config
+// they sit in, and a writer with direct bucket access, who is past every
+// door. Sunset: re-seal those as v2, then refuse v1 here
+// (docs/superpowers/notes/2026-11-29-secret-envelope-v1-sunset.md).
 func Open(priv *ecdh.PrivateKey, b Binding, envelopeB64 string) ([]byte, error) {
 	raw, err := base64.StdEncoding.DecodeString(envelopeB64)
 	if err != nil {

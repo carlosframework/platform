@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/carlosframework/platform/internal/cliflag"
 	"github.com/carlosframework/platform/internal/hostfloor"
@@ -301,6 +302,20 @@ func (in channelInstall) install(ctx context.Context) (channelInstalled, error) 
 		return channelInstalled{}, fmt.Errorf("the %s channel could not be read, so nothing was installed: %w", a.channel, err)
 	}
 	got := channelInstalled{Version: p.Current.Version, Tag: p.Current.ReleaseTag, Channel: a.channel}
+	// The replay floor (hunt H6-M11), held here as systemApplier holds it:
+	// a box that has followed a later promote (an update cut off before
+	// applied.json, or a no-op request that was deferred) is not installed
+	// from a saved older pointer put back at the channel key. The install
+	// raises the floor at its end (systemFloorAdvance), so letting such a
+	// pointer through would also move the floor back.
+	floor, err := readSystemFloor(a.optDir)
+	if err != nil {
+		return got, fmt.Errorf("this box's replay floor could not be read, so nothing was installed: %w", err)
+	}
+	if !systemSeenAdmits(floor, a.channel, p) {
+		return got, fmt.Errorf("replay: the %s channel names %s promoted %s, not after the pointer this box already followed (promoted %s), so nothing was installed",
+			a.channel, p.Current.Version, p.PromotedAt.Format(time.RFC3339), floor[a.channel].PromotedAt.Format(time.RFC3339))
+	}
 	var policy *hostfloor.Policy
 	var policyFloor hostfloor.Verified
 	if in.policy != nil {
@@ -455,12 +470,10 @@ func (in channelInstall) install(ctx context.Context) (channelInstalled, error) 
 			return got, err
 		}
 	}
-	seen, err := readSystemSeen(a.optDir)
-	if err != nil {
+	if floor, err = readSystemFloor(a.optDir); err != nil {
 		return got, err
 	}
-	seen[a.channel] = p.PromotedAt
-	if err := writeJSONDurable(a.file("seen.json"), seen, 0o644); err != nil {
+	if err := systemFloorAdvance(a.optDir, floor, a.channel, p); err != nil {
 		return got, err
 	}
 	if err := writeJSONDurable(a.file("applied.json"), systemApplied{Version: p.Current.Version, Channel: a.channel, At: a.ops.now().UTC()}, 0o644); err != nil {

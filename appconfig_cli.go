@@ -15,7 +15,6 @@ import (
 	"os"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/appconfig"
@@ -1320,25 +1319,11 @@ func secretsKeyFromConfig(cfg apiConfig, app string) (*ecdh.PublicKey, error) {
 	return appconfig.ParsePublicKey(cfg.SecretsPubkey, "console secrets_pubkey")
 }
 
-// secretsEnvelopeV2Env reads CONSOLE_SECRETS_ENVELOPE_V2 for direct-bucket
-// `secrets set`, with the console's own rule: unset is false, and a value
-// that is not a boolean stops rather than guessing.
-func secretsEnvelopeV2Env() bool {
-	v := strings.TrimSpace(os.Getenv("CONSOLE_SECRETS_ENVELOPE_V2"))
-	if v == "" {
-		return false
-	}
-	b, err := strconv.ParseBool(v)
-	if err != nil {
-		log.Fatalf("CONSOLE_SECRETS_ENVELOPE_V2 %q is not a boolean (use true or false)", v)
-	}
-	return b
-}
-
 // sealSecretAPI seals one value for API-mode `secrets set`: bound to
-// (account, app) when the console named the account — which it does only
-// while its deployment writes v2 (CONSOLE_SECRETS_ENVELOPE_V2) — and v1
-// otherwise, which every box and every console door accepts.
+// (account, app) when the console named the account, which a current
+// console does for every app, and v1 otherwise. Only a console from before
+// hunt H3-M3 leaves the account out, and that console takes v1; a current
+// one refuses a new v1 envelope, because one opens in any tenant's config.
 func sealSecretAPI(pub *ecdh.PublicKey, account, app string, v []byte) (string, error) {
 	if account == "" {
 		return appconfig.SealUnbound(pub, v)
@@ -1446,9 +1431,8 @@ func runSecretsSet(args []string) {
 	if err := directSealRefusal(context.Background(), store, acct, pub); err != nil {
 		log.Fatal(strings.ReplaceAll(err.Error(), "<app>", *app))
 	}
-	// Direct-bucket mode has no console to ask, so the deployment's switch
-	// comes from the operator's environment under the console's own name.
-	sealer := appconfig.NewSealer(pub, appconfig.Binding{Account: acct, App: *app}, secretsEnvelopeV2Env())
+	// Bound, as every seal is: the config store refuses a new v1 envelope.
+	sealer := appconfig.NewSealer(pub, appconfig.Binding{Account: acct, App: *app}, true)
 	sealed := make(map[string]appconfig.Var, len(kv))
 	for k, v := range kv {
 		sv, err := sealer.Seal(appconfig.Binding{Account: acct, App: *app}, []byte(v))

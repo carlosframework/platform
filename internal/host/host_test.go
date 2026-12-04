@@ -1497,16 +1497,19 @@ type wireWrapper struct {
 
 // writeBackdatedPointer signs and writes a channel pointer with an
 // arbitrary PromotedAt directly to key release.ChannelKey(acct, app,
-// channel), bypassing Promote's clock stamp.
+// channel), bypassing Promote's clock stamp. It names its account, as every
+// pointer signPointer writes does: one without is refused on read (hunt
+// H3-M8, release.ErrPointerUnbound).
 func writeBackdatedPointer(t *testing.T, s release.Store, priv ed25519.PrivateKey, acct, app, channel, version string, promotedAt time.Time) {
 	t.Helper()
 	p := struct {
 		Schema     int       `json:"schema"`
+		Account    string    `json:"account"`
 		App        string    `json:"app"`
 		Channel    string    `json:"channel"`
 		Version    string    `json:"version"`
 		PromotedAt time.Time `json:"promoted_at"`
-	}{Schema: 1, App: app, Channel: channel, Version: version, PromotedAt: promotedAt}
+	}{Schema: 1, Account: acct, App: app, Channel: channel, Version: version, PromotedAt: promotedAt}
 	payload, err := json.Marshal(p)
 	if err != nil {
 		t.Fatalf("marshal backdated pointer: %v", err)
@@ -1958,28 +1961,43 @@ func TestSystemUnitsSelectPrevByTheFloor(t *testing.T) {
 				want           string
 				gate           string // which binary ran the floor gate, "" for none
 				prevNoVerb     bool   // carlos.prev predates the gate and rejects its verb
+				json           bool   // the data dir's floor.json is there
+				rootCopy       string // root's own copy of the floor, "" for none
 			}{
-				{"no journal", false, "", "", "", false, "carlos", "", false},
-				{"no floor", true, "", "", "", false, "carlos.prev", "", false},
-				{"no floor, no prev", true, "", "", "", true, "carlos", "", false},
-				{"floor and a verdict naming it", true, "v0.30.0\n", "v0.30.0\n", "", false, "carlos.prev", "carlos.prev", false},
-				{"a verdict for an older floor", true, "v0.30.0\n", "v0.29.0\n", "", false, "carlos", "carlos.prev", false},
-				{"floor and no verdict", true, "v0.30.0\n", "", "", false, "carlos", "carlos.prev", false},
-				{"no journal, armed and allowed", false, "v0.30.0\n", "v0.30.0\n", "", false, "carlos", "", false},
-				{"armed, no prev", true, "v0.30.0\n", "v0.30.0\n", "", true, "carlos", "", false},
+				{"no journal", false, "", "", "", false, "carlos", "", false, false, ""},
+				{"no floor", true, "", "", "", false, "carlos.prev", "", false, false, ""},
+				{"no floor, no prev", true, "", "", "", true, "carlos", "", false, false, ""},
+				{"floor and a verdict naming it", true, "v0.30.0\n", "v0.30.0\n", "", false, "carlos.prev", "carlos.prev", false, false, ""},
+				{"a verdict for an older floor", true, "v0.30.0\n", "v0.29.0\n", "", false, "carlos", "carlos.prev", false, false, ""},
+				{"floor and no verdict", true, "v0.30.0\n", "", "", false, "carlos", "carlos.prev", false, false, ""},
+				{"no journal, armed and allowed", false, "v0.30.0\n", "v0.30.0\n", "", false, "carlos", "", false, false, ""},
+				{"armed, no prev", true, "v0.30.0\n", "v0.30.0\n", "", true, "carlos", "", false, false, ""},
 				// The agent owns /data: anything but a regular file at the
 				// floor path is refused before the gate runs (#267), and the
 				// gate refuses one swapped in after that test (it never
 				// follows a symlink or opens a FIFO for a blocking read).
 				// [ -s ] is false for a dangling symlink and a FIFO, so
 				// without the shell's test both would read as "no floor".
-				{"symlink floor with matching verdict", true, "v0.30.0\n", "v0.30.0\n", "symlink", false, "carlos", "", false},
-				{"dangling symlink floor", true, "", "", "dangling", false, "carlos", "", false},
-				{"directory floor", true, "", "", "directory", false, "carlos", "", false},
-				{"fifo floor", true, "", "v0.30.0\n", "fifo", false, "carlos", "", false},
+				{"symlink floor with matching verdict", true, "v0.30.0\n", "v0.30.0\n", "symlink", false, "carlos", "", false, false, ""},
+				{"dangling symlink floor", true, "", "", "dangling", false, "carlos", "", false, false, ""},
+				{"directory floor", true, "", "", "directory", false, "carlos", "", false, false, ""},
+				{"fifo floor", true, "", "v0.30.0\n", "fifo", false, "carlos", "", false, false, ""},
 				// A carlos.prev older than the gate answers its verb with
 				// an unknown-verb exit: a mismatch, so carlos runs.
-				{"a carlos.prev without the gate verb", true, "v0.30.0\n", "v0.30.0\n", "", false, "carlos", "carlos.prev", true},
+				{"a carlos.prev without the gate verb", true, "v0.30.0\n", "v0.30.0\n", "", false, "carlos", "carlos.prev", true, false, ""},
+				// Hunt H2-M1: the data dir is writable by anything running as
+				// the service account, a flat tenant among them. floor.json
+				// still there with the line emptied or removed is an armed
+				// floor whose line cannot be read: carlos runs.
+				{"floor.json there, line emptied", true, "", "v0.30.0\n", "empty", false, "carlos", "carlos.prev", false, true, ""},
+				{"floor.json there, line removed", true, "", "v0.30.0\n", "", false, "carlos", "carlos.prev", false, true, ""},
+				// Root's own copy of the floor, which only root writes: with
+				// both data dir files gone carlos.prev still runs only when
+				// its verdict names root's copy.
+				{"data dir floor gone, root copy named by the verdict", true, "", "v0.30.0\n", "", false, "carlos.prev", "carlos.prev", false, false, "v0.30.0\n"},
+				{"data dir floor gone, root copy, no verdict", true, "", "", "", false, "carlos", "carlos.prev", false, false, "v0.30.0\n"},
+				{"data dir floor lowered below root copy", true, "v0.29.0\n", "v0.29.0\n", "", false, "carlos", "carlos.prev\ncarlos.prev", false, true, "v0.30.0\n"},
+				{"data dir floor and root copy agree", true, "v0.30.0\n", "v0.30.0\n", "", false, "carlos.prev", "carlos.prev\ncarlos.prev", false, true, "v0.30.0\n"},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					root := t.TempDir()
@@ -2031,6 +2049,10 @@ func TestSystemUnitsSelectPrevByTheFloor(t *testing.T) {
 						if out, err := exec.Command("mkfifo", floorPath).CombinedOutput(); err != nil {
 							t.Fatalf("mkfifo: %v: %s", err, out)
 						}
+					case "empty":
+						if err := os.WriteFile(floorPath, nil, 0o644); err != nil {
+							t.Fatal(err)
+						}
 					default:
 						if tc.floor != "" {
 							if err := os.WriteFile(floorPath, []byte(tc.floor), 0o644); err != nil {
@@ -2040,6 +2062,12 @@ func TestSystemUnitsSelectPrevByTheFloor(t *testing.T) {
 					}
 					if tc.verdict != "" {
 						os.WriteFile(filepath.Join(opt, moves.PrevAllowedFile), []byte(tc.verdict), 0o644)
+					}
+					if tc.json {
+						os.WriteFile(filepath.Join(data, moves.FloorFile), []byte(`{"min":1,"min_release":"v0.30.0"}`+"\n"), 0o644)
+					}
+					if tc.rootCopy != "" {
+						os.WriteFile(filepath.Join(opt, moves.RootFloorMinReleaseFile), []byte(tc.rootCopy), 0o644)
 					}
 					script := strings.ReplaceAll(body, "/data/", data+"/")
 					script = strings.ReplaceAll(script, "/opt/carlos/", opt+"/")

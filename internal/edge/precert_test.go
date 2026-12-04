@@ -189,7 +189,7 @@ func TestPreIssueE2E(t *testing.T) {
 	ca.dns01TXT = dns.lookup
 
 	p, store, _ := testPreIssuer(t, []string{"example.com"}, staticClaims(proven(host)), nil)
-	p.order = dns01OrderFunc(p.cache, ca.directoryURL(), dns)
+	p.order = dns01OrderFunc(p.cache, ca.directoryURL(), dns, "", cnames(nil))
 
 	p.pass(context.Background())
 	ca.checkFaults(t)
@@ -593,7 +593,7 @@ func TestSameChallengeNameOrdersDoNotCollide(t *testing.T) {
 	w := newWildcardManager([]string{"go.example.com"}, "", func() []string { return nil }, nil, "", cache, dns)
 	w.directory = ca.directoryURL()
 	w.refresh()
-	apex := dns01OrderFunc(cache, ca.directoryURL(), dns)
+	apex := dns01OrderFunc(cache, ca.directoryURL(), dns, "", cnames(nil))
 
 	var wg sync.WaitGroup
 	var werr, aerr error

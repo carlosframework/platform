@@ -68,6 +68,14 @@ func (s *Server) linkRoute(h http.HandlerFunc) http.HandlerFunc {
 			s.cliNotSignedIn(w)
 			return
 		}
+		// A share's self-unlink skips the pre-sync (public share spec §4.3,
+		// Codex R1-3): its unlink records the revocation on the console
+		// first and syncs after, so a registry outage cannot keep a share
+		// alive past its own Ctrl-C. A home link keeps today's order.
+		if r.Pattern == linkUnlinkPattern && s.linkIsShare(r.Context(), p.LinkID) {
+			h(w, r.WithContext(context.WithValue(r.Context(), linkRouteKey{}, p)))
+			return
+		}
 		if err := s.syncLinkChannel(r.Context(), p.LinkID); err != nil {
 			log.Printf("console: link door %s: %v", r.Pattern, err)
 			jsonError(w, http.StatusServiceUnavailable, copyLD13)
@@ -209,6 +217,12 @@ func (s *Server) handleLinkPublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := normalizeAppName(req.App)
+	// A share publishes the one name it was minted with and no other,
+	// first publication or not (public share spec §4.3, Codex R2-2).
+	if l.IsShare() && name != l.ShareName {
+		jsonError(w, http.StatusConflict, linkCopy(copySHC19, "app", l.ShareName))
+		return
+	}
 	if !release.ValidApp(name) {
 		jsonError(w, http.StatusBadRequest, copyLinkPublishInvalidName)
 		return
@@ -453,6 +467,12 @@ func (s *Server) handleLinkRotate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// A share's credential is never replaced: the replacement would carry
+	// no expiry (public share spec §4.3, Codex R1-6).
+	if l.IsShare() {
+		jsonError(w, http.StatusConflict, copySHC20)
+		return
+	}
 	raw, err := s.store.RotateLinkToken(l.ID, time.Now())
 	if errors.Is(err, ErrNoLink) {
 		s.cliNotSignedIn(w)
@@ -505,7 +525,11 @@ func (s *Server) handleLinkUnlink(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), linkSyncTimeout)
 	defer cancel()
-	switch err := s.unlink(ctx, l, "link:"+l.ID); {
+	err = s.unlink(ctx, l, "link:"+l.ID)
+	if l.IsShare() && l.RevokedAt.IsZero() && unlinkRevoked(err) {
+		s.auditShareEnd(r.Context(), l, l.CreatedBy, copySHC28)
+	}
+	switch {
 	case err == nil:
 	case errors.Is(err, errUnlinkPending):
 		log.Printf("console: link %s: unlink: %v (linkSyncPass retries)", l.ID, err)

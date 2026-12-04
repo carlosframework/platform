@@ -651,7 +651,7 @@ func TestPassFilterPointerGate(t *testing.T) {
 // is not something production code should ever be able to do.
 func writeBackdatedPointer(t *testing.T, s Store, priv ed25519.PrivateKey, acct, app, channel, version string, promotedAt time.Time) {
 	t.Helper()
-	p := &ChannelPointer{Schema: 1, App: app, Channel: channel, Version: version, PromotedAt: promotedAt}
+	p := &ChannelPointer{Schema: 1, Account: acct, App: app, Channel: channel, Version: version, PromotedAt: promotedAt}
 	payload, err := json.MarshalIndent(p, "", "  ")
 	if err != nil {
 		t.Fatalf("marshal backdated pointer: %v", err)
@@ -663,6 +663,18 @@ func writeBackdatedPointer(t *testing.T, s Store, priv ed25519.PrivateKey, acct,
 	}, "", "  ")
 	if err != nil {
 		t.Fatalf("marshal backdated wrapper: %v", err)
+	}
+	// The promotion record Promote writes before every new head
+	// (release.go), from the shipped manifest: a digestless head binds to it
+	// (stagePointerHead), so a pointer forged without one would be refused
+	// as a legacy head, not adopted. A version that was never shipped gets
+	// no record, as in production.
+	if _, raw, err := GetManifestRaw(context.Background(), s, acct, app, version); err == nil {
+		if err := RootSigner(priv).WritePromotionRecord(context.Background(), s, PromotionRecord{
+			Account: acct, App: app, Version: version, ManifestDigest: ManifestDigest(raw), Channel: channel,
+		}); err != nil {
+			t.Fatalf("write backdated pointer's promotion record: %v", err)
+		}
 	}
 	if _, err := s.Put(context.Background(), ChannelKey(acct, app, channel), wrapper, ""); err != nil {
 		t.Fatalf("write backdated pointer: %v", err)
@@ -1032,7 +1044,7 @@ func TestEnsureStagedWritesTheSiblingManifest(t *testing.T) {
 		t.Fatalf("Ship: %v", err)
 	}
 
-	inHand, err := ensureStaged(ctx, s, opt, "bab", "keymail", "v1abc", "keymail.example.com")
+	inHand, err := ensureStagedChecked(ctx, s, opt, "bab", "keymail", "v1abc", "keymail.example.com", stageCheck{})
 	if err != nil {
 		t.Fatalf("ensureStaged: %v", err)
 	}
@@ -1093,7 +1105,7 @@ func TestEnsureStagedBackfillsASiblingForAnAlreadyStagedBinary(t *testing.T) {
 		t.Fatalf("sibling should be absent before backfill: %+v, %v", m2, err)
 	}
 
-	inHand, err := ensureStaged(ctx, s, opt, "bab", "keymail", "v1abc", "keymail.example.com")
+	inHand, err := ensureStagedChecked(ctx, s, opt, "bab", "keymail", "v1abc", "keymail.example.com", stageCheck{})
 	if err != nil {
 		t.Fatalf("ensureStaged (backfill): %v", err)
 	}
@@ -1154,7 +1166,7 @@ func TestEnsureStagedSiblingWriteFailureIsNotFatalToStagingTheBinary(t *testing.
 		t.Fatalf("pre-create tmp block: %v", err)
 	}
 
-	inHand, err := ensureStaged(ctx, s, opt, "bab", "keymail", "v1abc", "h.example.com")
+	inHand, err := ensureStagedChecked(ctx, s, opt, "bab", "keymail", "v1abc", "h.example.com", stageCheck{})
 	if err != nil {
 		t.Fatalf("ensureStaged returned an error for a failed SIBLING write: %v — the binary staged fine and that must not be fatal", err)
 	}
@@ -1192,7 +1204,7 @@ func TestEnsureStagedBackfillFetchFailureIsNotFatal(t *testing.T) {
 		t.Fatalf("StageArtifact: %v", err)
 	}
 
-	inHand, err := ensureStaged(ctx, s, opt, "bab", "keymail", "v1abc", "h.example.com")
+	inHand, err := ensureStagedChecked(ctx, s, opt, "bab", "keymail", "v1abc", "h.example.com", stageCheck{})
 	if err != nil {
 		t.Fatalf("ensureStaged returned an error for an already-staged binary's failed back-fill fetch: %v — adoption of an already-running version must proceed", err)
 	}

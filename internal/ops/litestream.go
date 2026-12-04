@@ -488,14 +488,16 @@ var restoreAndCheckFn = restoreAndCheck
 // caller (a oneshot unit) can exit non-zero where the fleet sweeps see it.
 //
 // Exactly ONE restored copy exists at a time: each is deleted as soon as it
-// has been checked. This is a memory constraint, not housekeeping —
-// carlos-restore-verify.service runs PrivateTmp=yes, so tmpDir is a tmpfs and
-// every byte written there is charged to the unit's own cgroup against
-// MemoryMax. Keeping all of them meant the drill's peak was the SUM of the
-// fleet's databases: measured on carlos-tito-ie 2026-08-15, 54 databases
-// totalling 247M under MemoryMax=256M, OOM-killed at a "256.2M memory peak"
-// after ~40 clean restores — a drill that grew its own failure as the fleet
-// grew. The peak is now the largest single database.
+// has been checked. This is a memory constraint, not housekeeping. tmpDir is
+// made under $TMPDIR, which carlos-restore-verify.service points at
+// %C/carlos-verify on disk rather than its PrivateTmp tmpfs, but the
+// restored bytes are still charged to the unit's own cgroup against
+// MemoryMax, as page cache. Keeping all of them made the drill's peak the
+// SUM of the fleet's databases: measured on carlos-tito-ie 2026-08-15, when
+// the copies were on tmpfs, 54 databases totalling 247M under
+// MemoryMax=256M were OOM-killed at a "256.2M memory peak" after ~40 clean
+// restores — a drill that grew its own failure as the fleet grew. The peak
+// is now the largest single database.
 func RestoreVerify(litestreamBin, cfgPath, tmpDir string) error {
 	raw, err := os.ReadFile(cfgPath)
 	if err != nil {
@@ -506,7 +508,7 @@ func RestoreVerify(litestreamBin, cfgPath, tmpDir string) error {
 		return fmt.Errorf("restore-verify: no databases in %s — regenerate it: carlos ops litestream", cfgPath)
 	}
 
-	failures, stale := 0, 0
+	failures, stale, current, unknown := 0, 0, 0, 0
 	for _, db := range dbs {
 		// Sweep this database's copy however the check ends — a failure must
 		// not leave the wreckage behind for the next restore to be charged for.
@@ -541,11 +543,14 @@ func RestoreVerify(litestreamBin, cfgPath, tmpDir string) error {
 		case freshnessNoSource:
 			stale++
 			fmt.Printf("STALE %s: %s\n", db, freshDetail)
-		case freshnessUnknown:
-			// Never a pass and never an alarm — see the freshness doc.
-			fmt.Printf("ok    %s (freshness unknown: %s)\n", db, freshDetail)
+		case freshnessCurrent:
+			current++
+			fmt.Printf("ok    %s (restored clean, current)\n", db)
 		default:
-			fmt.Printf("ok    %s\n", db)
+			// The restore passed; its freshness is neither current nor an
+			// alarm, and is counted apart — see the freshness doc.
+			unknown++
+			fmt.Printf("ok    %s (restored clean, freshness unknown: %s)\n", db, freshDetail)
 		}
 	}
 	switch {
@@ -561,6 +566,10 @@ func RestoreVerify(litestreamBin, cfgPath, tmpDir string) error {
 		// does.
 		return fmt.Errorf("restore-verify: %d of %d replicas restore clean but have STOPPED TRACKING their source — replication is broken for them",
 			stale, len(dbs))
+	}
+	if unknown > 0 {
+		fmt.Printf("restore-verify: all %d replicas restore clean; %d are current, %d could not be judged\n", len(dbs), current, unknown)
+		return nil
 	}
 	fmt.Printf("restore-verify: all %d replicas restore clean and are current\n", len(dbs))
 	return nil

@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"sort"
 	"strings"
@@ -98,7 +99,16 @@ func TestGoldenGrantSignedWrapperShapeAndVerification(t *testing.T) {
 		t.Fatalf("grant sub-object keys = %v, want %v", got, want)
 	}
 
-	p, err := verifyPointer(rootPubKey(t), []byte(goldenGrantSignedWrapper), "bab", "kass", "edge")
+	// The fixture predates the account binding, so a reader that acts on it
+	// ends in ErrPointerUnbound (hunt H3-M8): that refusal comes after the
+	// root -> grant -> pointer chain is checked, so reaching it is the proof
+	// the chain still verifies on this wire shape. verifyPredecessor, the
+	// write verbs' read, decodes it whole.
+	_, err := verifyPointer(rootPubKey(t), []byte(goldenGrantSignedWrapper), "bab", "kass", "edge")
+	if !errors.Is(err, ErrPointerUnbound) {
+		t.Fatalf("golden grant-signed pointer: %v, want the chain to verify and only the account binding to refuse it", err)
+	}
+	p, err := verifyPredecessor(rootPubKey(t), []byte(goldenGrantSignedWrapper), "bab", "kass", "edge")
 	if err != nil {
 		t.Fatalf("golden grant-signed pointer does not verify: %v", err)
 	}
@@ -169,7 +179,7 @@ func TestVerifyEnforcesGrantScope(t *testing.T) {
 // permission before signing.
 func forgePointerAs(t *testing.T, sg Signer, app, channel, version string, at time.Time) []byte {
 	t.Helper()
-	p := &ChannelPointer{Schema: 1, App: app, Channel: channel, Version: version, PromotedAt: at}
+	p := &ChannelPointer{Schema: 1, Account: "bab", App: app, Channel: channel, Version: version, PromotedAt: at}
 	payload, err := json.MarshalIndent(p, "", "  ")
 	if err != nil {
 		t.Fatal(err)
@@ -205,6 +215,7 @@ func TestExpiryGatesPromotionNotAdoption(t *testing.T) {
 	g := Grant{
 		Schema:    1,
 		Pub:       base64.StdEncoding.EncodeToString(pub),
+		Account:   "bab",
 		Rungs:     []string{RungEdge},
 		Name:      "edge-builder",
 		MintedAt:  time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),

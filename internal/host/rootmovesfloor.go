@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/carlosframework/platform/internal/moves"
+	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/rootparticipation"
 	"github.com/carlosframework/platform/internal/rootstate"
 )
@@ -97,11 +98,22 @@ func floorMaximum(a, b *moves.Floor) *moves.Floor {
 		if b.Min > c.Min {
 			c.Min = b.Min
 		}
-		if at, _ := moves.ReleaseAtOrAbove(b.MinRelease, c.MinRelease); at {
+		bAbove, _ := moves.ReleaseAtOrAbove(b.MinRelease, c.MinRelease)
+		cAbove, _ := moves.ReleaseAtOrAbove(c.MinRelease, b.MinRelease)
+		// On a tie keep the canonical spelling (v-prefixed): a planted
+		// "1.2.0" must not displace a published "v1.2.0" (review round 2).
+		if bAbove && (!cAbove || (canonicalRelease(b.MinRelease) && !canonicalRelease(c.MinRelease))) {
 			c.MinRelease = b.MinRelease
 		}
 	}
 	return &c
+}
+
+// canonicalRelease reports whether v is spelled as releases are tagged:
+// "v" and the parsed version, nothing else.
+func canonicalRelease(v string) bool {
+	sv, ok := release.ParseSemVer(strings.TrimPrefix(v, "v"))
+	return ok && v == "v"+sv.String()
 }
 func rootFloorLine(fl *moves.Floor) []byte {
 	if fl == nil {

@@ -167,6 +167,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -186,6 +187,7 @@ import (
 	"github.com/carlosframework/platform/internal/fleetstore"
 	"github.com/carlosframework/platform/internal/geo"
 	"github.com/carlosframework/platform/internal/geoip"
+	"github.com/carlosframework/platform/internal/identity"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/moves"
@@ -222,6 +224,19 @@ func main() {
 		operator := fs.Bool("operator", false, "grant/revoke the fleet-operator role instead of an app")
 		fs.Parse(os.Args[2:])
 		args := fs.Args()
+		if len(args) >= 1 && verb == "grant" {
+			// The identity contract (internal/identity): a grant goes to
+			// exactly the identity a sign-in produces, or to nobody.
+			address, ok := identity.Canonical(args[0])
+			if !ok {
+				log.Fatalf("%q is not a keymail address: expected <user>@<host> in plain ASCII, e.g. paul@keymail.dev", args[0])
+			}
+			args[0] = address
+		}
+		// A revoke is NOT canonicalised: it acts on the exact stored row the
+		// operator names, so a legacy row (Sam@..., or a non-ASCII one) is
+		// revoked as itself and never confused with its lower-case twin. A
+		// revoke that matches no row refuses rather than reporting success.
 		st := openConsoleDB()
 		var err error
 		switch {
@@ -231,6 +246,13 @@ func main() {
 			if len(args) != 1 {
 				log.Fatalf("usage: console %s -operator <address>", verb)
 			}
+			if verb == "revoke" {
+				if held, herr := st.IsOperator(args[0]); herr != nil {
+					log.Fatal(herr)
+				} else if !held {
+					log.Fatalf("%q is not a fleet operator, so nothing was revoked. Name the address exactly as it is stored.", args[0])
+				}
+			}
 			err = st.SetOperator(args[0], verb == "grant")
 		default:
 			if len(args) != 2 {
@@ -239,6 +261,13 @@ func main() {
 			if verb == "grant" {
 				err = st.Grant(args[0], args[1])
 			} else {
+				apps, aerr := st.AppsFor(args[0])
+				if aerr != nil {
+					log.Fatal(aerr)
+				}
+				if !slices.Contains(apps, args[1]) {
+					log.Fatalf("%q does not hold %s, so nothing was revoked. Name the address exactly as it is stored.", args[0], args[1])
+				}
 				err = st.Revoke(args[0], args[1])
 			}
 		}
@@ -548,8 +577,7 @@ func serve() {
 			seedData = console.TimeS3Store(sd, rec)
 		}
 	}
-	// Before the server exists: every door that seals reads this switch.
-	appconfig.SetBoundSealing(secretsEnvelopeV2())
+	retiredSecretsEnvelopeV2()
 	// Every background loop the console runs, from the GeoIP reader's on,
 	// runs on work's context, so a stop cancels them together and waits for
 	// them (stop.go).
@@ -651,6 +679,7 @@ func serve() {
 		RedirectHosts:             redirectHosts(),
 		DenyDomains:               denyDomains(),
 		TunnelHost:                tunnelHost(),
+		Shares:                    shareSettings(),
 		ReservePlatformDomains:    reservePlatformDomains(),
 		DomainProof:               domainProof(),
 		Registrar:                 domainRegistrar,
@@ -730,6 +759,9 @@ func serve() {
 	// D13): applied after the literal so a test can prove it reaches the
 	// config (applyMovesSwitch).
 	applyMovesSwitch(&cfg, os.Getenv)
+	// The instance usage switch (CONSOLE_INSTANCE_USAGE, off by default):
+	// the usage read and the usage role's mint (applyInstanceUsageSwitch).
+	applyInstanceUsageSwitch(&cfg, os.Getenv)
 	// The single-tenant declaration (CARLOS_DEPLOYMENT_SINGLE_TENANT, rootfs
 	// spec §5.7). A value the boxes would read differently stops the console
 	// here rather than let it allow creates every box refuses.
@@ -882,12 +914,7 @@ func serve() {
 	// the placement column from routes, for apps placed before the column
 	// existed. Not before the first seal: sealKeyFor reads the same routes
 	// until it lands.
-	work.Go("fleetBackfills", func(ctx context.Context) {
-		ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-		defer cancel()
-		srv.RunFleetOwnerBackfill(ctx)
-		srv.RunAppPlacementBackfill(ctx)
-	})
+	startPostClaimWork(work, cfg, srv)
 	// Each claim worker runs on work's context under its own name.
 	startClaimWorker := func(name string) {
 		work.Go(name, func(ctx context.Context) { srv.RunClaimWorker(ctx, name) })
@@ -1224,7 +1251,7 @@ func storeBackend(rec *perf.Recorder) (objstore.Provisioner, objstore.Deployment
 		log.Fatal("console: CARLOS_STORE_BACKEND is set — also set CARLOS_STORE_USER_BOUNDARY (the permissions-boundary policy ARN store users are created under; infra/modules/region-host outputs it as store_user_boundary_arn)")
 	}
 	endpoint := strings.TrimSpace(os.Getenv("CARLOS_STORE_ENDPOINT"))
-	p, err := objstore.NewAWSProvisionerWith(context.Background(), region, endpoint, boundary, console.TimeS3HTTP(rec))
+	p, err := objstore.NewAWSProvisionerTimed(context.Background(), region, endpoint, boundary, console.TimeS3HTTP(rec), console.TimeIAMHTTP(rec))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -1800,23 +1827,16 @@ func redirectHosts() []string {
 	return out
 }
 
-// secretsEnvelopeV2 parses CONSOLE_SECRETS_ENVELOPE_V2: whether secrets this
-// console seals (relay, mail, object storage) and the CLI seals through it
-// are bound v2 envelopes (appconfig.Binding, discussion #220). Off by
-// default, because a box on a binary that predates v2 cannot open one and
-// its whole config render for that app stalls. Turn it on once every box
-// runs a build that reads v2. A value strconv.ParseBool cannot read stops
-// the boot, as for the other boolean settings.
-func secretsEnvelopeV2() bool {
-	v := strings.TrimSpace(os.Getenv("CONSOLE_SECRETS_ENVELOPE_V2"))
-	if v == "" {
-		return false
+// retiredSecretsEnvelopeV2 notes a CONSOLE_SECRETS_ENVELOPE_V2 left in the
+// environment. It used to choose whether secrets were sealed bound to their
+// account and app (v2) or not (v1), off by default. Every seal is v2 now
+// (hunt H3-M3: a v1 envelope opens in any tenant's config), so the setting
+// does nothing, whatever its value, and a leftover one does not stop the
+// boot.
+func retiredSecretsEnvelopeV2() {
+	if strings.TrimSpace(os.Getenv("CONSOLE_SECRETS_ENVELOPE_V2")) != "" {
+		log.Printf("console: CONSOLE_SECRETS_ENVELOPE_V2 is no longer read: every secret is sealed to its own account and app")
 	}
-	b, err := strconv.ParseBool(v)
-	if err != nil {
-		log.Fatalf("console: CONSOLE_SECRETS_ENVELOPE_V2 %q is not a boolean (use true or false)", v)
-	}
-	return b
 }
 
 // dbForward parses CARLOS_DB_FORWARD: "1" turns on forwarding a carlos db
@@ -2294,6 +2314,31 @@ func recordViewBackstopLoop(ctx context.Context, v *provision.RecordView, server
 // exactly as main does today.
 func applyMovesSwitch(cfg *console.Config, getenv func(string) string) {
 	cfg.MovesEnabled = moves.Enabled(getenv)
+}
+
+// startPostClaimWork starts the workers that must follow ConfigureClaimRuntime
+// (it swaps cfg.Releases, so these never race that swap): the fleet owner and
+// app placement backfills, bounded, and then, with the instance usage switch
+// on, the attribution start (instance usage design §4), checked now and every
+// minute until usage/instances/@from.json is held. That one also reads
+// LoadHostsMode's held state.
+func startPostClaimWork(work *workers, cfg console.Config, srv *console.Server) {
+	work.Go("fleetBackfills", func(ctx context.Context) {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		defer cancel()
+		srv.RunFleetOwnerBackfill(ctx)
+		srv.RunAppPlacementBackfill(ctx)
+	})
+	if cfg.InstanceUsage {
+		work.Go("RunUsageFrom", srv.RunUsageFrom)
+	}
+}
+
+// applyInstanceUsageSwitch sets console.Config.InstanceUsage from
+// CONSOLE_INSTANCE_USAGE (instance usage design §12): exactly "true" is on,
+// anything else, unset included, is off.
+func applyInstanceUsageSwitch(cfg *console.Config, getenv func(string) string) {
+	cfg.InstanceUsage = getenv("CONSOLE_INSTANCE_USAGE") == "true"
 }
 
 // singleTenantEnv is the operator's one-customer declaration (rootfs apps

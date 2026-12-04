@@ -167,8 +167,12 @@ func (s *opCountingStore) listETags(ctx context.Context, prefix string) ([]relea
 }
 
 // doorCountingStore is the shape of the fleet store door (fleetapi): Store,
-// Opener and ETagLister.
+// Opener, ETagLister and AccountListDirs.
 type doorCountingStore struct{ *opCountingStore }
+
+// AccountScopedListDirs answers as the door does: hiding it would send the
+// boot walk and the first full pass back to listing the whole account (#1682).
+func (s doorCountingStore) AccountScopedListDirs() bool { return release.HasAccountListDirs(s.inner) }
 
 func (s doorCountingStore) Open(ctx context.Context, key string) (io.ReadCloser, string, error) {
 	return s.open(ctx, key)
@@ -259,13 +263,14 @@ const (
 	extVersionDirLister
 	extBucketListDirs
 	extAppMutationRunner
+	extAccountListDirs
 )
 
 type storeExt uint32
 
 const (
 	plainShape = storeExt(0)
-	doorShape  = extOpener | extETagLister
+	doorShape  = extOpener | extETagLister | extAccountListDirs
 	dirShape   = extOpener | extPutStreamer | extPageLister | extModLister | extSizeLister |
 		extConditionalGetter | extETagLister | extConditionalDeleter | extIndexedDeleter | extBatchDeleter
 )
@@ -311,6 +316,8 @@ func storeExts(s release.Store) storeExt {
 	has(extBucketListDirs, ok)
 	_, ok = s.(release.AppMutationRunner)
 	has(extAppMutationRunner, ok)
+	_, ok = s.(release.AccountListDirs)
+	has(extAccountListDirs, ok)
 	return e
 }
 

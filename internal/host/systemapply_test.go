@@ -271,7 +271,10 @@ func TestApplyStaleTupleIsRefusedAgainstTheRequestsTuple(t *testing.T) {
 }
 
 func TestApplyReplayGuardIsPerChannelAndEqualIsAllowed(t *testing.T) {
-	f := newApplyFixture(t, "stable", "v1")
+	// The box is on v2, so the no-op request is one root agrees with from
+	// the installed binary (root no longer takes the request's word, hunt
+	// H6-M12); the test is about the floor, and ends each run at noted.
+	f := newApplyFixture(t, "stable", "v2")
 	req := f.promote("v2", []byte("x"), true)
 	// Older than the watermark → refused, seen unchanged.
 	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "seen.json"), systemSeen{"stable": req.PromotedAt.Add(time.Hour), "canary": time.Time{}}, 0o644)
@@ -281,14 +284,25 @@ func TestApplyReplayGuardIsPerChannelAndEqualIsAllowed(t *testing.T) {
 	if r := f.result(); r == nil || r.Outcome != systemOutcomeRefused || !strings.Contains(r.Reason, "replay") {
 		t.Fatalf("result = %+v", r)
 	}
-	// Equal → allowed (a retry of the same promote).
+	// Equal with no pointer recorded at the stamp (seen.json alone, from a
+	// release before floor.json) → refused: it cannot tell this pointer
+	// from a saved one signed in the same second (fix round 2).
 	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "seen.json"), systemSeen{"stable": req.PromotedAt}, 0o644)
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeRefused || !strings.Contains(r.Reason, "replay") {
+		t.Fatalf("result = %+v", r)
+	}
+	// Equal with this very pointer recorded → allowed (a retry).
+	writeFloorFixture(t, f.a.optDir, systemFloor{"stable": {PromotedAt: req.PromotedAt, Pointer: pointerID(t, f.a)}})
 	if err := f.a.Run(context.Background(), false); err != nil {
 		t.Fatal(err)
 	}
 	if r := f.result(); r == nil || r.Outcome != systemOutcomeNoted {
 		t.Fatalf("result = %+v", r)
 	}
+	os.Remove(filepath.Join(systemRootDir(f.a.optDir), "floor.json"))
 	// Another channel's newer watermark does not block this channel.
 	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "seen.json"), systemSeen{"canary": req.PromotedAt.Add(time.Hour)}, 0o644)
 	if err := f.a.Run(context.Background(), false); err != nil {
@@ -315,8 +329,11 @@ func TestApplyNoOpNotesAndTouchesNothing(t *testing.T) {
 	if _, err := os.Stat(f.a.stagingDir()); err == nil {
 		t.Fatal("a no-op created staging/")
 	}
-	if len(f.calls) != 0 {
-		t.Fatalf("a no-op ran commands: %v", f.calls)
+	// The one command a no-op runs is the question that makes it one: the
+	// installed binary's version (hunt H6-M12: root decides from disk, not
+	// from the request's noop). Nothing is staged, installed or restarted.
+	if len(f.calls) != 1 || f.calls[0] != "run carlos version" {
+		t.Fatalf("a no-op ran commands: %v, want only the installed binary's version", f.calls)
 	}
 }
 
@@ -909,7 +926,9 @@ func TestApplyRollbackRestartsTheRelay(t *testing.T) {
 }
 
 func TestApplyRollbackFailedLeavesPrevAndAppliedAlone(t *testing.T) {
-	t.Parallel()
+	// Not parallel: see TestRecoveryAnswersTheInterruptedPromoteNotTheRePromote.
+	// Here the second run's lock miss would pass silently (it returns nil
+	// without touching .prev).
 	f, req := applyHappy(t)
 	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "applied.json"), systemApplied{Version: "v1", Channel: "stable", At: f.now}, 0o644)
 	f.edgeUp = false // never comes up, on either binary
@@ -1107,7 +1126,11 @@ func TestRecoveryAnswersTheJournalsVersionNotALaterRequest(t *testing.T) {
 }
 
 func TestRecoveryAnswersTheInterruptedPromoteNotTheRePromote(t *testing.T) {
-	t.Parallel()
+	// Not parallel: it takes the apply lock twice on one lock file. A fork
+	// in a parallel test copies the first run's locked fd into its child,
+	// which keeps the flock until it execs; the second run then finds the
+	// lock taken and leaves ("another apply is running"). Top-level tests
+	// that are not parallel never overlap the parallel ones.
 	// v2 was interrupted; the operator re-promoted the same v2. The
 	// recovery's result must name the promote it recovered, or the retry
 	// arrives at a box that has already recorded it as rolled back.

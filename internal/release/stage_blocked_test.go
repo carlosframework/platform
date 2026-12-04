@@ -38,7 +38,7 @@ func TestPassRelaysBlockedLiveSwapForStagedRelease(t *testing.T) {
 	if err := Pass(ctx, reg, s, pub, opt, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ensureStaged(ctx, s, opt, "bab", "myapp", "v2", host); err != nil {
+	if _, err := ensureStagedChecked(ctx, s, opt, "bab", "myapp", "v2", host, stageCheck{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v2"); err != nil {
@@ -158,7 +158,7 @@ func TestRelayedRepointDoesNotPrintFailure(t *testing.T) {
 		if err := Pass(ctx, reg, s, pub, opt, nil); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ensureStaged(ctx, s, opt, "bab", "myapp", "v2", host); err != nil {
+		if _, err := ensureStagedChecked(ctx, s, opt, "bab", "myapp", "v2", host, stageCheck{}); err != nil {
 			t.Fatal(err)
 		}
 		if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v2"); err != nil {

@@ -326,6 +326,9 @@ func TestHACreateAddressBackedSkipsHADataProof(t *testing.T) {
 			region := "ie"
 			if mode == "remote" {
 				region = "uk"
+				// Outside the console's region only an active hostname
+				// history proves the host free (H3-M6, createleftovers.go).
+				forceHostsState(t, fx.srv, provision.HostsState{Mode: provision.HostsModeActive, Examined: []string{"region:uk"}})
 			}
 			createCapacityEvidence(t, fx.srv, "allow", func(m map[string]any) { m["named_pools"] = []string{"tito"} }, region)
 			data := &haCreateStore{Store: fx.srv.cfg.SeedData, pageErr: errors.New("must not inspect HA prefix")}

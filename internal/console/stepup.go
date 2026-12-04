@@ -80,12 +80,6 @@ const (
 	// a second freshness window.
 	stepUpSkew = 60 * time.Second
 
-	// stepUpCookie carries state + PKCE verifier + the pending-action token
-	// across the round trip. HttpOnly, like every other cookie here, and
-	// never a query parameter: a URL ends up in history, referrers and logs,
-	// and the pending-action token must not.
-	stepUpCookie = "carlos_console_stepup"
-
 	// pendingFormMax is the most a parked form may be, in bytes of its URL
 	// encoding (the form column). Most gated forms read their body with
 	// net/http's 10 MB default, so without a cap one POST could park
@@ -99,10 +93,15 @@ const (
 // whole design: the alternative — quietly proceeding on session-only
 // authority — is precisely the hole this feature exists to close, and it would
 // close it only on the days Keymail happens to be up.
-const stepUpUnavailable = "This action needs you to confirm it's really you with your passkey, " +
-	"and Keymail can't be asked right now. Nothing has been changed. Try again in a moment — " +
-	"if this keeps happening, this deployment's Keymail does not support re-authentication " +
-	"and these actions stay blocked until it does."
+const stepUpUnavailable = "Keymail can't confirm your passkey right now. Nothing was changed. Try again in a moment."
+
+// keymailAddressRefused is the sign-in answer when Keymail vouches for an
+// address that is not in the identity contract's canonical form
+// (identity.go). Keymail's mailbox names are lowercase ASCII and the rest is
+// its KEYMAIL_HOST, so on a deployment meeting that prerequisite (a lowercase
+// ASCII KEYMAIL_HOST) this means a misconfigured or misbehaving identity
+// provider, not a person who typed something wrong.
+const keymailAddressRefused = "Keymail vouched for an address in a form this console can't use, so you have not been signed in."
 
 // stepUpHoldFailed is the message when the console cannot hold on to the
 // action, or (an email session) cannot send the confirmation for it.
@@ -110,11 +109,12 @@ const stepUpHoldFailed = "Could not hold on to that action. Please try again."
 
 // ---- storage ----------------------------------------------------------------
 
-// migrateStepUp adds this feature's two tables. Additive and idempotent, and
-// kept here rather than in store.go's list so the feature is one file to read
-// and one file to remove (the authstore.go precedent).
+// migrateStepUp adds this feature's tables (and stepup_attempts.go's).
+// Additive and idempotent, and kept here rather than in store.go's list so
+// the feature is one file to read and one file to remove (the authstore.go
+// precedent).
 func (s *Store) migrateStepUp() error {
-	for _, stmt := range []string{
+	for _, stmt := range append([]string{
 		// One row per session that has stepped up. Keyed by the session hash,
 		// so it dies with the session and cannot be moved to another one.
 		// address is stored alongside for a belt-and-braces check: a session
@@ -139,7 +139,7 @@ func (s *Store) migrateStepUp() error {
   created_at   INTEGER NOT NULL,
   expires_at   INTEGER NOT NULL
 );`,
-	} {
+	}, stepUpAttemptTables()...) {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return err
 		}
@@ -308,6 +308,18 @@ func (s *Server) stepUpGate(w http.ResponseWriter, r *http.Request, addr, raw st
 	if _, method, ok := s.store.SessionInfo(raw, now); ok && method == MethodEmail {
 		return false, s.emailStepUp(w, r, addr, raw, now)
 	}
+	return false, s.startStepUp(w, r, addr, raw, stepUpBinding{}, now)
+}
+
+// startStepUp sends this browser to Keymail for a fresh gesture: it parks the
+// request, mints the state and the PKCE verifier, records the attempt
+// (StartStepUpAttempt, bound to b, zero for an ordinary action) and sets the
+// attempt's own cookie holding the state alone. The verifier and the parked
+// action's token never leave the server (spec §7.4.1). It answers whether the
+// request was parked for a callback that can resume it; either way the
+// response is written. It has no "already fresh" shortcut: stepUpGate checks
+// that first, and a bound attempt (an approval) must always ask.
+func (s *Server) startStepUp(w http.ResponseWriter, r *http.Request, addr, raw string, b stepUpBinding, now time.Time) bool {
 	// Ask the identity provider whether it can do this at all before sending a
 	// human off to try. Unreachable and "no" are the same answer here — see
 	// stepUpUnavailable.
@@ -317,29 +329,47 @@ func (s *Server) stepUpGate(w http.ResponseWriter, r *http.Request, addr, raw st
 	case err != nil:
 		log.Printf("console: step-up capability check: %v", err)
 		s.renderMessage(w, r, http.StatusServiceUnavailable, "Can't confirm it's you", stepUpUnavailable)
-		return false, false
+		return false
 	case !supported:
 		log.Printf("console: step-up refused: %s does not advertise re-authentication", s.cfg.Keymail)
 		s.renderMessage(w, r, http.StatusServiceUnavailable, "Can't confirm it's you", stepUpUnavailable)
-		return false, false
-	}
-	state, err := NewVerifier()
-	if err != nil {
-		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not start the confirmation. Please try again.")
-		return false, false
+		return false
 	}
 	verifier, err := NewVerifier()
 	if err != nil {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not start the confirmation. Please try again.")
-		return false, false
+		return false
 	}
 	pending, ok := s.stashRequest(w, r, addr, raw, now)
 	if !ok {
-		return false, false
+		return false
 	}
-	s.setCookie(w, stepUpCookie, state+"."+verifier+"."+pending, int(stepUpFlowTTL.Seconds()))
+	state, retired, err := s.store.StartStepUpAttempt(r.Context(), raw, addr, verifier, pending, b, now)
+	if err != nil {
+		// Nothing will ever redeem the stash now: burn it rather than leave
+		// it parked until it expires.
+		s.store.TakePendingAction(pending, raw, now)
+		log.Printf("console: start step-up attempt: %v", err)
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not start the confirmation. Please try again.")
+		return false
+	}
+	// The oldest attempts this start retired (over stepUpAttemptsMax) are
+	// spent and their actions burned; their cookies go too, which keeps the
+	// browser's step-up cookies bounded.
+	for _, h := range retired {
+		s.clearCookie(w, s.stepUpCookieNameForHash(h))
+	}
+	s.setStepUpCookie(w, state)
 	http.Redirect(w, r, s.km.StepUpURL(state, ChallengeS256(verifier), StepUpWindow), http.StatusSeeOther)
-	return false, true
+	return true
+}
+
+// setStepUpCookie sets the attempt's cookie (stepUpCookieName): the state
+// alone, HttpOnly, SameSite=Lax (the callback is a top-level GET from
+// Keymail), path /, for the flow's TTL. Secure on an https console, where the
+// name is __Host-, which also requires no Domain and path /.
+func (s *Server) setStepUpCookie(w http.ResponseWriter, state string) {
+	s.setCookie(w, s.stepUpCookieName(state), state, int(stepUpFlowTTL.Seconds()))
 }
 
 // stashRequest parks the request the gate interrupted (StashPendingAction)
@@ -403,50 +433,90 @@ func pendingForm(r *http.Request) (string, error) {
 	return form.Encode(), nil
 }
 
+// stepUpExpiredText answers a callback with no attempt this browser can use.
+const stepUpExpiredText = "That confirmation is stale or was started in another browser. Nothing has been changed — please try the action again."
+
 // handleStepUpCallback is where a re-authentication lands. It trusts nothing
-// about the redirect itself: the code is exchanged server-side, and the grant
-// that comes back must name the SAME address as the session and carry an
-// auth_time inside the window. Only then is presence recorded and the held
-// action resumed.
+// about the redirect itself: the cookie named for the query state must hold
+// that state, the attempt it names must be this session's and unused, and is
+// spent before anything else happens; the code is exchanged server-side with
+// the attempt's own verifier, and the grant that comes back must name the
+// SAME address as the session and carry an auth_time inside the window. Only
+// then is the gesture recorded and the attempt's own parked action resumed
+// (spec §7.4.1).
 func (s *Server) handleStepUpCallback(w http.ResponseWriter, r *http.Request) {
 	addr, raw, ok := s.session(r)
 	if !ok {
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
 	}
-	c, err := r.Cookie(stepUpCookie)
-	if err != nil || c.Value == "" {
-		s.renderMessage(w, r, http.StatusBadRequest, "Confirmation expired",
-			"That confirmation is stale or was started in another browser. Nothing has been changed — please try the action again.")
+	// A step-up started before attempts moved server-side carries
+	// state.verifier.pending under the old name. It is never read: cleared,
+	// and the callback below finds no attempt cookie for it.
+	if _, err := r.Cookie(legacyStepUpCookie); err == nil {
+		s.clearCookie(w, legacyStepUpCookie)
+	}
+	state := r.URL.Query().Get("state")
+	if state == "" {
+		s.renderMessage(w, r, http.StatusBadRequest, "Confirmation expired", stepUpExpiredText)
 		return
 	}
-	s.clearCookie(w, stepUpCookie)
-	parts := strings.SplitN(c.Value, ".", 3)
-	if len(parts) != 3 || parts[0] == "" ||
-		subtle.ConstantTimeCompare([]byte(parts[0]), []byte(r.URL.Query().Get("state"))) != 1 {
+	// The cookie named for the query state ties the callback to the browser
+	// that started it; only that attempt's cookie is cleared.
+	name := s.stepUpCookieName(state)
+	c, err := r.Cookie(name)
+	if err != nil || c.Value == "" {
+		s.renderMessage(w, r, http.StatusBadRequest, "Confirmation expired", stepUpExpiredText)
+		return
+	}
+	s.clearCookie(w, name)
+	if subtle.ConstantTimeCompare([]byte(c.Value), []byte(state)) != 1 {
 		s.renderMessage(w, r, http.StatusBadRequest, "Confirmation mismatch",
 			"That response didn't match this browser's confirmation attempt. Nothing has been changed — please try the action again.")
 		return
 	}
-	verifier, pendingToken := parts[1], parts[2]
+	// Spent here, before the code exchange: Keymail's code is single use, so
+	// a failed exchange could not be retried anyway, and a second landing of
+	// this callback finds nothing to redeem.
+	att, err := s.store.RedeemStepUpAttempt(r.Context(), state, raw, time.Now())
+	if err != nil {
+		if !errors.Is(err, errStepUpAttemptGone) {
+			log.Printf("console: redeem step-up attempt: %v", err)
+		}
+		s.renderMessage(w, r, http.StatusBadRequest, "Confirmation expired", stepUpExpiredText)
+		return
+	}
+	// burn drops the attempt's parked action on every refusal below: the
+	// attempt is spent, so nothing could ever resume it.
+	burn := func() { s.store.takePendingActionByHash(att.PendingHash, raw, time.Now()) }
 	if e := r.URL.Query().Get("error"); e != "" {
 		// Cancelled at Keymail, or refused there. Not an error state — but
 		// emphatically not a pass either.
-		s.store.TakePendingAction(pendingToken, raw, time.Now()) // burn the stash
+		burn()
 		s.renderMessage(w, r, http.StatusOK, "Not confirmed",
 			"You didn't confirm it was you, so nothing has been changed.")
 		return
 	}
 	code := r.URL.Query().Get("code")
 	if code == "" {
+		burn()
 		s.renderMessage(w, r, http.StatusBadRequest, "Not confirmed",
 			"Keymail sent no authorization code. Nothing has been changed — please try the action again.")
 		return
 	}
+	// The attempt was started for this session's address; a session row is
+	// never re-pointed, but the check costs nothing.
+	if att.Address != addr {
+		burn()
+		log.Printf("console: step-up attempt for another address in the session of %s", addr)
+		s.renderMessage(w, r, http.StatusBadRequest, "Confirmation expired", stepUpExpiredText)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	grant, err := s.km.ExchangeGrant(ctx, code, verifier, true)
+	grant, err := s.km.ExchangeGrant(ctx, code, att.Verifier, true)
 	if err != nil {
+		burn()
 		log.Printf("console: step-up exchange: %v", err)
 		s.renderMessage(w, r, http.StatusBadGateway, "Can't confirm it's you", stepUpUnavailable)
 		return
@@ -456,7 +526,22 @@ func (s *Server) handleStepUpCallback(w http.ResponseWriter, r *http.Request) {
 	// a fresh assertion there proves SOME registered passkey was verified, not
 	// whose. This comparison is what turns it into proof about this session's
 	// owner: step up with somebody else's passkey and the address won't match.
-	if !strings.EqualFold(grant.Address, addr) {
+	//
+	// EXACT bytes, never a fold (H4-M11). Keymail's grant carries no subject
+	// beyond the address, and sign-in keys a Keymail identity by the address
+	// Keymail returns, verbatim (ResolveSignIn), so the session's address IS
+	// that string for the same identity. strings.EqualFold would accept
+	// SAM@... or ſam@... (U+017F folds to "s"): different Keymail identities
+	// that sign-in itself treats as different people.
+	if !isCanonicalIdentity(grant.Address) {
+		burn()
+		log.Printf("console: step-up refused: Keymail returned a non-canonical address for session of %s", addr)
+		s.renderMessage(w, r, http.StatusForbidden, "Not confirmed",
+			"Keymail vouched for an address in a form this console can't use. Nothing has been changed.")
+		return
+	}
+	if grant.Address != addr {
+		burn()
 		log.Printf("console: step-up address mismatch for session of %s", addr)
 		s.renderMessage(w, r, http.StatusForbidden, "Not confirmed",
 			"That passkey belongs to a different Keymail address than the one you're signed in as. Nothing has been changed.")
@@ -470,24 +555,42 @@ func (s *Server) handleStepUpCallback(w http.ResponseWriter, r *http.Request) {
 	// Fail closed on a missing or stale auth_time. An IdP that did not report
 	// when the gesture happened has not proved that one did.
 	if !usableStepUpAuthTime(grant.AuthTime, now) {
+		burn()
 		log.Printf("console: step-up produced no usable auth_time (zero=%v age=%s)", grant.AuthTime.IsZero(), now.Sub(grant.AuthTime))
 		s.renderMessage(w, r, http.StatusForbidden, "Can't confirm it's you", stepUpUnavailable)
 		return
 	}
-	if err := s.store.RecordStepUp(raw, addr, grant.AuthTime, now); err != nil {
-		log.Printf("console: record step-up: %v", err)
+	// Every verified callback records its gesture: strictly for a bound
+	// attempt, which stores on the attempt whether it was the gesture's first
+	// use; insert-or-ignore for an ordinary one.
+	bound := att.Binding != (stepUpBinding{})
+	if _, err := s.store.RecordGesture(r.Context(), state, addr, grant.AuthTime, bound); err != nil {
+		burn()
+		log.Printf("console: record step-up gesture: %v", err)
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not record your confirmation. Please try the action again.")
 		return
 	}
-	pending, ok := s.store.TakePendingAction(pendingToken, raw, now)
+	// Only an ordinary attempt makes the browser fresh for StepUpWindow. A
+	// bound attempt (an approval) does not: approving one thing must not
+	// open the window for every other gated action.
+	if !bound {
+		if err := s.store.RecordStepUp(raw, addr, grant.AuthTime, now); err != nil {
+			burn()
+			log.Printf("console: record step-up: %v", err)
+			s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not record your confirmation. Please try the action again.")
+			return
+		}
+	}
+	// Exactly the attempt's own parked action, never a token from the request.
+	pending, ok := s.store.takePendingActionByHash(att.PendingHash, raw, now)
 	if !ok {
-		// Confirmed, but the held action is gone (expired, already resumed, or
-		// belonged to another session). Say so plainly rather than guessing.
+		// Confirmed, but the held action is gone (expired or already
+		// resumed). Say so plainly rather than guessing.
 		s.renderMessage(w, r, http.StatusOK, "Confirmed",
 			"Thanks — that's you. The action you were doing has expired, so nothing was changed. Please try it again.")
 		return
 	}
-	s.resume(w, r, pending)
+	s.resume(w, r.WithContext(withStepUpAttempt(r.Context(), hashToken(state), att.Binding)), pending)
 }
 
 // stepUpReplayKey marks a request's context as the replay of a held POST
@@ -532,6 +635,10 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request, p *pendingAction
 	// the token it satisfies it with is this browser's own, read from its
 	// cookie, not something recovered from storage.
 	form.Set("csrf", csrfToken(raw))
+	// The replay context is r's plus stepUpReplayKey. A Keymail callback's r
+	// already carries the attempt it redeemed (withStepUpAttempt), which the
+	// approve handler reads with stepUpAttemptFrom; an email step-up's r
+	// carries none.
 	req, err := http.NewRequestWithContext(context.WithValue(r.Context(), stepUpReplayKey{}, true), p.Method, p.Path, strings.NewReader(form.Encode()))
 	if err != nil {
 		log.Printf("console: resume %s %s: %v", p.Method, p.Path, err)

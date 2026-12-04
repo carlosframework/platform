@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -545,5 +548,48 @@ func TestStaticExtractNeverReadsALegacyArtifact(t *testing.T) {
 
 	if code, body := getPath(t, srv.URL, "site.example.com", "/"); code == 200 {
 		t.Errorf("GET / = %d %q — the edge served an artifact that only exists at the legacy key", code, body)
+	}
+}
+
+// A bucket writer replaces a static release's manifest and site tarball
+// behind an untouched digestless pointer (marker off, the default). A fresh
+// edge must not extract or serve the swap: a digestless head is bound to its
+// signed promotion record, whose digest the swapped manifest does not
+// match (hunt H3-M1 class, Astra P1-3, Fable P2-1).
+func TestStaticRefusesASwapBehindADigestlessHeadOnAFreshEdge(t *testing.T) {
+	store, storeRoot, priv, srv := staticFixture(t)
+	ctx := context.Background()
+	if cp, err := release.Channel(ctx, store, priv.Public().(ed25519.PublicKey), release.OpsAccount, "site", "canary/x"); err != nil || cp.Digest != "" {
+		t.Fatalf("setup: the pointer = %+v, %v; want a digestless head", cp, err)
+	}
+	evil, err := PackDir(writeTree(t, map[string]string{"index.html": "<script>evil()</script>"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mkey := release.ManifestKey(release.OpsAccount, "site", "v1")
+	raw, _, err := store.Get(ctx, mkey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m release.Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(evil)
+	a := m.Artifacts[siteArtifactFile]
+	a.SHA256, a.Size = hex.EncodeToString(sum[:]), int64(len(evil))
+	m.Artifacts[siteArtifactFile] = a
+	swapped, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, body := range map[string][]byte{mkey: swapped, release.ArtifactKey(release.OpsAccount, "site", "v1", siteArtifactFile): evil} {
+		if err := os.WriteFile(filepath.Join(storeRoot, filepath.FromSlash(key)), body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code, body := getPath(t, srv.URL, "site.example.com", "/")
+	if strings.Contains(body, "evil") || code == http.StatusOK {
+		t.Fatalf("a fresh edge served the swapped site: %d %q", code, body)
 	}
 }

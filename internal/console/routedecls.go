@@ -56,11 +56,14 @@ var (
 	gateNoHostClaim = &routeGate{"no-host-claim", func(c Config) bool { return !c.HostClaim }}
 	gateRegionHA    = &routeGate{"region-ha", func(c Config) bool { return c.HostClaim && c.RegionHA }}
 	gateMoves       = &routeGate{"moves", func(c Config) bool { return c.MovesEnabled }}
+	// gateInstanceUsage is CONSOLE_INSTANCE_USAGE (instance usage design
+	// §12): the usage read is registered only while it is on.
+	gateInstanceUsage = &routeGate{"instance-usage", func(c Config) bool { return c.InstanceUsage }}
 )
 
 // routeGates is every gate a declaration may carry. The equality test
 // (TestRouteDeclsMatchRegistrations) flips each one on and off.
-var routeGates = []*routeGate{gateDemo, gateHostClaim, gateNoHostClaim, gateRegionHA, gateMoves}
+var routeGates = []*routeGate{gateDemo, gateHostClaim, gateNoHostClaim, gateRegionHA, gateMoves, gateInstanceUsage}
 
 // routeDecl is one console route: everything its registration needs.
 type routeDecl struct {
@@ -399,6 +402,7 @@ var routeDecls = []routeDecl{
 	// step-up as well as ownership and CSRF (ownership.go, spec §7a).
 	{Pattern: "POST /a/{sqid}/members/remove", Handler: (*Server).handleRemoveMember},
 	{Pattern: "POST /a/{sqid}/members/transfer", Handler: (*Server).handleTransferOwnership},
+	{Pattern: "POST /a/{sqid}/members/role", Handler: (*Server).handleMemberRole},
 	{Pattern: "POST /a/{sqid}/delete", Handler: (*Server).handleDeleteAccount},
 	// The service-credential pane's writes (svcpage.go, issue #220):
 	// owner-only, and create/rotate behind passkey step-up besides. Revoke
@@ -501,6 +505,14 @@ var routeDecls = []routeDecl{
 	{Pattern: "POST /auth/cli/poll", Handler: (*Server).handleCLIPoll},
 	{Pattern: "GET /auth/cli", Handler: (*Server).handleCLIApprovePage},
 	{Pattern: "POST /auth/cli/approve", Handler: (*Server).handleCLIApprove},
+	// The approve page of the interactive passkey gate (sessionapprove.go,
+	// spec §7.4): the browser half of a session or settings approval the
+	// CLI asks for. Plain doors, like the device page above: a session, CSRF
+	// on the POST, who-sees-what, then a step-up attempt bound to the row.
+	// Not on a host-claim console, which refuses interactive sessions and
+	// their settings, so holds no approval to decide.
+	{Pattern: "GET /sessions/approve", Gate: gateNoHostClaim, Handler: (*Server).handleSessionApprovePage},
+	{Pattern: "POST /sessions/approve", Gate: gateNoHostClaim, Handler: (*Server).handleSessionApprove},
 	{Pattern: "GET /settings", Handler: (*Server).handleCLITokens},
 	{Pattern: "GET /auth/cli/tokens", Build: func(s *Server) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
@@ -569,11 +581,21 @@ var routeDecls = []routeDecl{
 	// manifest digests the console then signs into the channel's pointer, so
 	// no credential reaches it.
 	{Pattern: "POST /api/cli/apps/{account}/{app}/channels/resign", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIChannelResign},
+	// `carlos canary retire` (#1634): the browser's Retire over the CLI. A
+	// person's act, like resign: closed to every service credential.
+	{Pattern: "POST /api/cli/apps/{account}/{app}/canary/retire", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIRetireCanary},
 	// `carlos releases authorize` (settings spec §4.1): GET shows a build's
 	// digests, POST signs a promotion record for the digest a person
 	// confirmed. A credential the app holds never vouches for a build.
 	{Pattern: "GET /api/cli/apps/{account}/{app}/releases/{version}/authorize", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIAuthorize},
 	{Pattern: "POST /api/cli/apps/{account}/{app}/releases/{version}/authorize", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIAuthorize},
+	// `carlos releases authorize --all` (#1684): GET lists the promotion
+	// records a pre-v0.44.2 console signed under a grant naming no account,
+	// POST re-signs those under the account's own deploy credentials with
+	// the root key. Operator-only and person-only, as authorize. No route
+	// ends at releases/{version}, so the literal "unbound" shadows none.
+	{Pattern: "GET /api/cli/apps/{account}/{app}/releases/unbound", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIUnboundRecords},
+	{Pattern: "POST /api/cli/apps/{account}/{app}/releases/unbound", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIUnboundRecords},
 	{Pattern: "POST /api/cli/apps/{account}/{app}/releases", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Publish, svcrole.Deploy), Handler: (*Server).handleAPIShip},
 	// `carlos restart` (issue #113): a member's "cycle this app's processes"
 	// with no version and no config to push — the same write-door class as
@@ -734,6 +756,14 @@ var routeDecls = []routeDecl{
 	// The platform's GeoIP answer for an arbitrary address (geoip spec
 	// §11.1): the same holders as the analytics read.
 	{Pattern: "GET /api/cli/apps/{account}/{app}/geo", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Instance, svcrole.Operate), Handler: (*Server).handleAPIGeo},
+	// The usage read (`carlos usage`, apiusage.go; instance usage design
+	// §8, §9): registered only while CONSOLE_INSTANCE_USAGE is on. The
+	// analytics read's holders plus Usage, through Exactly because Usage is
+	// outside Admin's union: this is the usage role's one door
+	// (TestUsageDoorIsTheOnlyUsageDoor).
+	{Pattern: "GET /api/cli/apps/{account}/{app}/usage", Kind: kindCLI, Gate: gateInstanceUsage,
+		Allow:   svcrole.Exactly(svcrole.Usage, svcrole.Instance, svcrole.Operate, svcrole.Admin),
+		Handler: (*Server).handleAPIUsage},
 	// The telemetry SETTINGS write, Operate only and deliberately narrower
 	// than the read beside it: this decides what counts as an error for the
 	// app's owner, and a credential the app itself holds must not be able to
@@ -1012,6 +1042,9 @@ var routeDecls = []routeDecl{
 	{Pattern: "GET /api/cli/fleets/{account}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIFleetList},
 	// Linked deployments for a person (accountlinks.go): the Fleet tab's
 	// list (any member) and its Unlink (the owner).
+	// Public shares (shares.go): a person mints a share. A credential mint,
+	// so no role reaches it (closedDoors and mintDoors, svcroutes_test.go).
+	{Pattern: "POST /api/cli/shares/{account}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIShareCreate},
 	{Pattern: "GET /api/cli/links/{account}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPILinksList},
 	{Pattern: "DELETE /api/cli/links/{account}/{id}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPILinkUnlinkPerson},
 	// The home side of a link (homelink.go): this deployment's own link to
@@ -1092,6 +1125,18 @@ var routeDecls = []routeDecl{
 	// into production data, and a credential the app holds must not open
 	// that door for itself. Turning it on is an owner's act, in the handler.
 	{Pattern: "PUT /api/cli/apps/{account}/{app}/interactive", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInteractivePut},
+	// Its read, `carlos apps interactive` (passkey gate spec §6.4): any
+	// member, person only like the PUT. On a host-claim console it answers
+	// interactive alone: that console refuses every session and every
+	// policy write, so it holds no policy to report.
+	{Pattern: "GET /api/cli/apps/{account}/{app}/interactive", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInteractiveGet},
+	// The poll door of a settings approval the PUT made (interactive
+	// passkey gate spec §6.3): GET its state, DELETE cancels it. Person
+	// only, and answering only the credential that asked, by the hash on
+	// the row. Not on a host-claim console, which refuses the policy and so
+	// never makes one.
+	{Pattern: "GET /api/cli/apps/{account}/{app}/interactive/approvals/{id}", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInteractiveApproval},
+	{Pattern: "DELETE /api/cli/apps/{account}/{app}/interactive/approvals/{id}", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInteractiveApproval},
 	// The app policy (instance sizes and egress spec §6, apipolicy.go): the
 	// private addresses an app's instances may reach and the sizes they run
 	// at. The ZERO Set at the mux, so no service credential reaches either
@@ -1319,6 +1364,12 @@ var routeDecls = []routeDecl{
 	// console without host claims (gateNoHostClaim), which cannot run demos.
 	{Pattern: "GET /api/cli/system/demos", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDemosStatus},
 	{Pattern: "PUT /api/cli/system/demos/serving", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDemosServing},
+	// The demo boxes' sandbox intent (demo_sandbox_intent.go): ops owners
+	// only, from a fresh sign-in.
+	{Pattern: "PUT /api/cli/system/demos/sandbox-intent", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDemosSandboxIntent},
+	// Public shares (shares.go): an operator ends a share. Ungated: a
+	// host-claim console holds no shares, so it simply finds none.
+	{Pattern: "POST /api/cli/system/shares/stop", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemShareStop},
 	{Pattern: "POST /api/cli/system/demos/takedown", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDemosTakedown},
 	{Pattern: "GET /api/cli/system/demos/takedown", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDemosTakedownStatus},
 
@@ -1416,6 +1467,16 @@ var routeDecls = []routeDecl{
 	// operator, which no service principal can be.
 	{Pattern: "GET /api/cli/apps/{account}/{app}/push", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIPushStatus},
 	{Pattern: "POST /api/cli/apps/{account}/{app}/push/pause", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIPushPause},
+	// The instance-sender doors (instance senders design §5, decision 12):
+	// the mail role, which an app's backend holds to onboard its
+	// instances' senders and addresses without Admin (which can deploy).
+	// Per-instance mode changes how every instance sends, so it is Admin's.
+	{Pattern: "POST /api/cli/apps/{account}/{app}/instances/{host}/email", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Mail), Handler: (*Server).handleAPIInstanceSenderCreate},
+	{Pattern: "GET /api/cli/apps/{account}/{app}/instances/{host}/email", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Mail), Handler: (*Server).handleAPIInstanceSenderStatus},
+	{Pattern: "DELETE /api/cli/apps/{account}/{app}/instances/{host}/email", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Mail), Handler: (*Server).handleAPIInstanceSenderRemove},
+	{Pattern: "PUT /api/cli/apps/{account}/{app}/instances/{host}/email/addresses/{address}", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Mail), Handler: (*Server).handleAPIInstanceAddressGrant},
+	{Pattern: "DELETE /api/cli/apps/{account}/{app}/instances/{host}/email/addresses/{address}", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Mail), Handler: (*Server).handleAPIInstanceAddressRevoke},
+	{Pattern: "POST /api/cli/apps/{account}/{app}/email/per-instance", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIEmailPerInstance},
 }
 
 // registerDecls is THE loop: every declaration match accepts and whose gate

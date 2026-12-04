@@ -48,6 +48,7 @@ var notScanned = []string{
 	"internal/provision/retire_app_lock_407_census_test.go",
 	"internal/provision/retire_window_415_census_test.go",
 	"internal/provision/rootfs_apps_4_census_test.go",
+	"internal/provision/sec_h2_flat_tier_census_test.go",
 	"internal/provision/self_serve_moves1_census_test.go",
 	"internal/provision/stateless_placement_census_test.go",
 	"internal/provision/stateless_replicas_4_drill1_census_test.go",

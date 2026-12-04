@@ -45,9 +45,12 @@ func opPersonHref(actor string) string {
 }
 
 // opCanonicalAddress is address in the form users rows store a typed
-// address (canonicalAddress): trimmed and lower-cased.
+// address (canonicalIdentity), or just trimmed when it cannot be one.
 func opCanonicalAddress(address string) string {
-	return strings.ToLower(strings.TrimSpace(address))
+	if c, ok := canonicalIdentity(address); ok {
+		return c
+	}
+	return strings.TrimSpace(address)
 }
 
 // operatorPersonNamed is the person an operator's URL names: the users row

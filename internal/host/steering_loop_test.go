@@ -533,3 +533,29 @@ func TestSteeringLoopDormantWhenZoneMalformed(t *testing.T) {
 		t.Fatalf("log = %q, want the malformed id named loudly", buf.String())
 	}
 }
+
+// A body whose box field names a box other than the one its key names (hunt
+// H3-M4) is a visibility fault: the pass fails closed, converge is never
+// called, and the error names the key and the body's box. Skipping the file
+// instead would have left the fold short of the key's box and withdrawn its
+// records on a forged body's word.
+func TestSteeringPassFailsClosedOnEdgesBodyNamingAnotherBox(t *testing.T) {
+	quietLog(t)
+	s := steeringTestStore(t, map[string][]byte{
+		"control/edges/dublin.json": []byte(`{"v":1,"box":"dublin"}`),
+		"control/edges/oregon.json": []byte(`{"v":1,"box":"mallory"}`),
+	})
+	seedAccount(t, s, 12, "Tito")
+	rec := &convergeRecorder{}
+
+	err := steeringPass(context.Background(), s, rec.converge)
+	if err == nil {
+		t.Fatal("steeringPass: nil error, want fail-closed on a body that does not match its key")
+	}
+	if !strings.Contains(err.Error(), "control/edges/oregon.json") || !strings.Contains(err.Error(), `"mallory"`) {
+		t.Fatalf("err = %v, want the key and the body's box named", err)
+	}
+	if rec.calls != 0 {
+		t.Fatalf("converge calls = %d, want 0 — a mismatched body must never reach the fold", rec.calls)
+	}
+}

@@ -40,7 +40,7 @@ func TestStatelessManifestCompatibility(t *testing.T) {
 	}
 
 	opt := t.TempDir()
-	if staged, err := ensureStaged(ctx, s, opt, "bab", "shop", "v1", "shop.example.com"); err != nil || !staged.Stateless {
+	if staged, err := ensureStagedChecked(ctx, s, opt, "bab", "shop", "v1", "shop.example.com", stageCheck{}); err != nil || !staged.Stateless {
 		t.Fatalf("stage: %v %v", staged, err)
 	}
 	staged, err := ReadStagedManifest(opt, "bab", "v1", "shop")

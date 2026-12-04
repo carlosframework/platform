@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -228,6 +229,9 @@ func applyAtExpecting(ctx context.Context, s release.Store, key, app, bundle str
 	if expect != "" && expect != before {
 		return Receipt{}, "", false, ErrVersionMismatch
 	}
+	if err := checkUnboundSets(&m, sets); err != nil {
+		return Receipt{}, "", false, err
+	}
 	r := applyToManifest(&m, sets, unsets)
 	if want != nil && len(sets) == 0 && len(r.Unset) == 0 {
 		r.VersionBefore, r.VersionAfter = before, before
@@ -243,6 +247,42 @@ func applyAtExpecting(ctx context.Context, s release.Store, key, app, bundle str
 	r.VersionBefore, r.VersionAfter = before, Version(raw, true)
 	r.Changed = r.VersionBefore != r.VersionAfter
 	return r, newETag, true, nil
+}
+
+// checkUnboundSets refuses a secret set whose envelope Open would read as v1
+// (unbound), unless it is byte for byte the envelope m already holds under
+// that name (hunt H3-M3). m is the bundle as read for this write, so the
+// check and the write rest on the same read. A value that is not base64 at
+// all opens nowhere and is left to the doors' CheckEnvelope, as before.
+//
+// A v1 envelope opens under any account's config (Open), so the only
+// evidence of where one belongs is where it already sits. One that sits in
+// this very slot may go on sitting there: rewriting it unchanged reveals
+// nothing it did not already. Anything else is refused: a v1 copied from
+// another tenant's config (the finding: anyone who can read the bucket and
+// write their own app's config), the same value moved to another name or
+// bundle, and a fresh v1 from a sealer that predates v2. Every current
+// client seals v2 (Seal), so none of them is refused.
+//
+// Names are checked sorted, so a write with several refused vars always
+// names the same one.
+func checkUnboundSets(m *Manifest, sets map[string]Var) error {
+	keys := make([]string, 0, len(sets))
+	for k := range sets {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		v := sets[k]
+		if v.Kind != "secret" || !envelopeUnbound(v.Envelope) {
+			continue
+		}
+		if old, ok := m.Vars[k]; ok && old.Kind == "secret" && old.Envelope == v.Envelope {
+			continue
+		}
+		return &UnboundEnvelopeError{Var: k}
+	}
+	return nil
 }
 
 // conditionalPutErr is a manifest write's error as a conditional caller

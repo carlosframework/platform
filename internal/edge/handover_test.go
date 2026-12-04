@@ -591,12 +591,14 @@ func TestHandoverExitOnUnfinishedBodies(t *testing.T) {
 	}
 }
 
-// hoCap puts every hop at its admission cap.
+// hoCap puts every hop at its admission cap: both pools, since an upgrade
+// request takes a stream slot (#1535).
 func hoCap(t *testing.T) {
 	t.Helper()
-	old := backhaulMaxInflight.Load()
+	old, oldStreams := backhaulMaxInflight.Load(), backhaulMaxStreams.Load()
 	backhaulMaxInflight.Store(0)
-	t.Cleanup(func() { backhaulMaxInflight.Store(old) })
+	backhaulMaxStreams.Store(0)
+	t.Cleanup(func() { backhaulMaxInflight.Store(old); backhaulMaxStreams.Store(oldStreams) })
 }
 
 // hoUnreachable makes every forward dial fail at once, as a refused

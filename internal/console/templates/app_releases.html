@@ -4,6 +4,21 @@
 {{template "appnav" .}}
 {{template "accountreviewbanner" .}}
 
+{{/* The promotion a CLI refusal sent this person to finish (promotelink.go):
+     drawn only for a shipped version and a passkey-gated channel. Its form
+     is the same promote door every other button posts to. */}}
+{{with .PromoteLink}}<section class="banner" id="promote">
+  <h2>{{if .OneChannel}}Make {{.Version}} live{{else}}Promote {{.Version}} to {{.Channel}}{{end}}</h2>
+  <p>This needs your passkey. You'll see what changes before you confirm.</p>
+  <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/promote">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}">
+    <input type="hidden" name="channel" value="{{.Channel}}">
+    <input type="hidden" name="version" value="{{.Version}}">
+    <input type="hidden" name="back" value="releases">
+    <button type="submit" class="btn">{{if .OneChannel}}Make live{{else}}Promote{{end}}</button>
+  </form>
+</section>{{end}}
+
 {{with .ReleaseSummary}}{{if .NextVersion}}<section class="banner" id="whats-next">
   <h2>What's next</h2>
   <p>{{.CandidateText}}</p>
@@ -64,7 +79,7 @@
 {{if .Versions}}
 <div class="tablewrap">
 <table>
-  <tr><th>Version</th><th>Label</th><th>Kind</th><th>Built</th>{{if and .CanPromote (not .Detail.OneChannelPipeline)}}<th>Promote</th>{{end}}</tr>
+  <tr><th>Version</th><th>Label</th><th>Kind</th><th>Built</th>{{if .ShowPromoteColumn}}<th>{{if .Detail.OneChannelPipeline}}Make live{{else}}Promote{{end}}</th>{{end}}</tr>
   {{range .Versions}}
   <tr id="version-{{.Version}}">
     <td><code>{{.Version}}</code>{{if .Tag}} <span class="chip chip-env">{{.Tag}}</span>{{end}}</td>
@@ -77,15 +92,17 @@
     <td>{{.Kind}}</td>
     <td>{{if .BuiltAt}}{{.BuiltAt}}{{else}}—{{end}}</td>
     {{end}}
-    {{if and $.CanPromote (not $.Detail.OneChannelPipeline)}}<td>
+    {{if $.ShowPromoteColumn}}<td>
       <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/promote">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="version" value="{{.Version}}">
         <input type="hidden" name="back" value="releases">
-        <select name="channel" aria-label="Channel to promote {{.Version}} to">
+        {{if $.Detail.OneChannelPipeline}}<input type="hidden" name="channel" value="{{$.Detail.OneChannelName}}">
+        <button type="submit" class="btn-sm" aria-label="Make {{.Version}} live">Make live</button>
+        {{else}}<select name="channel" aria-label="Channel to promote {{.Version}} to">
           {{range $.PromoteChannels}}<option value="{{.}}">{{.}}</option>{{end}}
         </select>
-        <button type="submit" class="btn-sm">Promote</button>
+        <button type="submit" class="btn-sm">Promote</button>{{end}}
       </form>
     </td>{{end}}
   </tr>
@@ -136,7 +153,10 @@ carlos ship --app {{.Detail.App}} --kind static --version v1 &lt;site-dir&gt;</c
 {{end}}
 {{template "canaries" .}}
 {{template "apptags" .}}
-{{if .Detail.OneChannelPipeline}}
+{{if .Detail.OneChannelGated}}
+<p class="small">Making a build live on this app needs your passkey, so you do it here, from Versions above.
+<a href="{{.Nav}}/apps/{{.Detail.App}}/settings/pipeline">Pipeline settings</a></p>
+{{else if .Detail.OneChannelPipeline}}
 <p class="small">This app has one channel — <code>carlos deploy</code> ships straight to it, with no
 promotion step in between. <a href="{{.Nav}}/apps/{{.Detail.App}}/settings/pipeline">Set up a pipeline</a> to
 add more.</p>

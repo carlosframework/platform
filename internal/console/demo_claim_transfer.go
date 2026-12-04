@@ -949,6 +949,10 @@ func (s *Server) finishDemoClaimAbort(ctx context.Context, op claimOp) error {
 	if _, err = tx.ExecContext(ctx, `DELETE FROM apps WHERE account_id=? AND app=? AND lifetime=? AND demo_claim_op=? AND linked_link_id=''`, op.Target.AccountID, op.Target.App, op.Target.Lifetime, op.ID); err != nil {
 		return err
 	}
+	// The target's lifetime ended with its row (interactivepolicy.go).
+	if err = forgetDeadLifetimesTx(ctx, tx, time.Now()); err != nil {
+		return err
+	}
 	if _, err = tx.ExecContext(ctx, `UPDATE demo_claim_ops SET phase='aborted' WHERE id=? AND phase='aborting'`, op.ID); err != nil {
 		return err
 	}

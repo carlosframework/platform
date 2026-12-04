@@ -58,6 +58,11 @@ func ScopedSigner(key ed25519.PrivateKey, grantB64 string, root ed25519.PublicKe
 	if g.Pub != base64.StdEncoding.EncodeToString(pub) {
 		return Signer{}, fmt.Errorf("key grant %q is for a different key than CARLOS_RELEASE_KEY holds", g.Name)
 	}
+	// Refused here as boxes refuse it, so a builder holding a pre-binding
+	// grant learns at the first command, not from pointers no box adopts.
+	if g.Account == "" {
+		return Signer{}, fmt.Errorf("%w: key grant %q was minted before grants named an account; mint a new key with carlos release-keygen --scope ... --account <sqid>", ErrGrantUnbound, g.Name)
+	}
 	return Signer{key: key, grant: sg, scope: g, root: root}, nil
 }
 
@@ -65,14 +70,14 @@ func ScopedSigner(key ed25519.PrivateKey, grantB64 string, root ed25519.PublicKe
 // root public key, whether this signer is the root or a delegate of it.
 func (s Signer) verifyPub() ed25519.PublicKey { return s.root }
 
-// allows reports whether this signer may sign for a channel at a moment. A
-// root signer may sign anything, which is the property scoped keys exist to
-// take away from everything else.
-func (s Signer) allows(channel string, at time.Time) error {
+// allows reports whether this signer may sign for a channel of an account
+// at a moment. A root signer may sign anything, which is the property scoped
+// keys exist to take away from everything else.
+func (s Signer) allows(acct, channel string, at time.Time) error {
 	if s.scope == nil {
 		return nil
 	}
-	return s.scope.allows(channel, at)
+	return s.scope.allows(acct, channel, at)
 }
 
 // usable rejects a zero Signer before it reaches ed25519.Sign, which panics

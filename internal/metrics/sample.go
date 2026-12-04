@@ -36,10 +36,14 @@ type UnitSample struct {
 // (e.g. carlos-exec@x.example.com — no .service suffix; written by the
 // sampler's exec-subtree scan since exec-child accounting).
 type Sample struct {
-	HADepartures *DepartureSample      `json:"ha_departures,omitempty"`
-	At           time.Time             `json:"at"`
-	Host         HostSample            `json:"host"`
-	Units        map[string]UnitSample `json:"units"`
+	HADepartures *DepartureSample `json:"ha_departures,omitempty"`
+	// BackhaulSheds is the edge's backhaul refusal counters (#1535), nil
+	// before the edge is ready. Omitted when nil, so older chunks read the
+	// same.
+	BackhaulSheds *BackhaulShedSample   `json:"backhaul_sheds,omitempty"`
+	At            time.Time             `json:"at"`
+	Host          HostSample            `json:"host"`
+	Units         map[string]UnitSample `json:"units"`
 }
 
 // RawChunk is an hour's worth of raw samples for one box, the unit of

@@ -89,6 +89,10 @@ func TestTopLevelWordsUnchanged(t *testing.T) {
 		// app's push status and pause (Task 5).
 		"pusher",
 		"push",
+		// Public shares (#1464, plan Task 7).
+		"share",
+		// Instance usage (carlos usage, instance-usage branch).
+		"usage",
 	}
 	var got []string
 	for _, c := range commandRoot().Children {

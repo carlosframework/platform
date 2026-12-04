@@ -123,7 +123,7 @@ func TestConfiguredKeyReadsTheBucketNow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	envelope, err := appconfig.SealUnbound(pub, []byte("x"))
+	envelope, err := appconfig.SealBound(pub, appconfig.Binding{Account: "acct", App: "shop"}, []byte("x"))
 	if err != nil {
 		t.Fatal(err)
 	}

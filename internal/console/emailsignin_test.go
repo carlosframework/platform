@@ -387,7 +387,7 @@ func TestContinueNormalises(t *testing.T) {
 	checkEmailSent(t, fx, m, c, "bob@example.com", "", status, body)
 
 	fx2, m2 := newEmailFixture(t, true)
-	for _, bad := range []string{"a<victim@example.com>", "a@x.com,b@y.com", "", "nobody"} {
+	for _, bad := range []string{"a<victim@example.com>", "a@x.com,b@y.com", "", "nobody", "\u212aim@example.com"} {
 		status, _, body := postContinue(t, fx2, newBrowser(t), url.Values{"address": {bad}})
 		if status != http.StatusOK || !strings.Contains(body, esc(copyText("home.bad_address"))) {
 			t.Fatalf("continue %q = %d, want the front page with the bad-address error:\n%s", bad, status, body)
@@ -395,6 +395,10 @@ func TestContinueNormalises(t *testing.T) {
 		if !strings.Contains(body, `action="/auth/continue"`) {
 			t.Fatalf("continue %q: the error page has no form", bad)
 		}
+	}
+	// H4-M11: the Kelvin sign is not lower-cased into somebody's "k".
+	if n := userRows(t, fx2, "kim@example.com"); n != 0 {
+		t.Fatal("a Kelvin-sign address made the ASCII twin's user row")
 	}
 	if n := userRows(t, fx2, "victim@example.com"); n != 0 {
 		t.Fatal("a display-name address made a user row")

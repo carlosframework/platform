@@ -171,7 +171,10 @@ func TestUnprovenGroupMemberRefused(t *testing.T) {
 	})
 	t.Run("another file names the member", func(t *testing.T) {
 		// An edges file under another key whose body names the proven
-		// member must not hide behind its proof.
+		// member must not hide behind its proof. Such a body is no file at
+		// all since hunt H3-M4 (the edges snapshot skips a body naming a
+		// box its key does not), so the snapshot is incomplete and the
+		// door refuses before it gets to the proof: 503, not S4's 409.
 		c := newGroupMemberCase(t)
 		c.observe(t, groupTestInstance, time.Now().UTC(), nil)
 		c.proven(t)
@@ -179,7 +182,9 @@ func TestUnprovenGroupMemberRefused(t *testing.T) {
 		if _, err := c.fx.rel.Put(context.Background(), edgesFilePrefix+"old.json", []byte(body), ""); err != nil {
 			t.Fatal(err)
 		}
-		wantS4(t, "a second file naming the member", c.coverage(t))
+		if ref := c.coverage(t); ref == nil || ref.Status != http.StatusServiceUnavailable || ref.Msg != msgHostsInvalidated {
+			t.Fatalf("a second file naming the member: coverage = %+v, want the 503 an incomplete edges read gets", ref)
+		}
 	})
 	t.Run("pinned as a fixed box", func(t *testing.T) {
 		c := newGroupMemberCase(t)

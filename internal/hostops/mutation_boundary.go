@@ -53,6 +53,8 @@ var (
 	_ release.ConditionalGetter  = (*mutationBoundary)(nil)
 	_ release.ETagLister         = (*mutationBoundary)(nil)
 	_ release.BucketListDirs     = (*mutationBoundary)(nil)
+	_ release.CountedLister      = (*mutationBoundary)(nil)
+	_ release.CountedDirLister   = (*mutationBoundary)(nil)
 )
 
 func NewMutationBoundary(enabled bool, raw release.Store, check MutationCheck) (release.Store, error) {
@@ -116,7 +118,19 @@ func (s *mutationBoundary) List(ctx context.Context, prefix string) ([]string, e
 func (s *mutationBoundary) ListDirs(ctx context.Context, prefix string) ([]string, error) {
 	return s.raw.ListDirs(ctx, prefix)
 }
-func (s *mutationBoundary) BucketShapedListDirs() bool { return release.HasBucketListDirs(s.raw) }
+
+// ListWithCount and ListDirsWithCount are List and ListDirs with the LIST
+// requests the store underneath made (one when it does not say), so a
+// caller timing a listing through the boundary counts its pages (#1653).
+// Reads, like List: nothing about them is a mutation.
+func (s *mutationBoundary) ListWithCount(ctx context.Context, prefix string) ([]string, int, error) {
+	return release.ListCounted(ctx, s.raw, prefix)
+}
+func (s *mutationBoundary) ListDirsWithCount(ctx context.Context, prefix string) ([]string, int, error) {
+	return release.ListDirsCounted(ctx, s.raw, prefix)
+}
+func (s *mutationBoundary) BucketShapedListDirs() bool  { return release.HasBucketListDirs(s.raw) }
+func (s *mutationBoundary) AccountScopedListDirs() bool { return release.HasAccountListDirs(s.raw) }
 func (s *mutationBoundary) Open(ctx context.Context, key string) (io.ReadCloser, string, error) {
 	return release.OpenObject(ctx, s.raw, key)
 }

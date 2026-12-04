@@ -926,6 +926,24 @@ func dns01AccountKey(ctx context.Context, cache autocert.Cache) (*ecdsa.PrivateK
 	return key, nil
 }
 
+// acmeDelegationZone reads CARLOS_ACME_DELEGATION_ZONE: this deployment's own
+// zone that delegated DNS-01 challenges publish into, lowercased. The one
+// reader for both users, the wildcard manager and the pre-issuer
+// (precert.go), so they cannot disagree about where a delegated challenge
+// goes. A value that is not a zone name degrades, never dies: the edge must
+// still boot, so delegation goes off (logged when warn) and per-host and
+// direct (own-zone) DNS-01 keep covering everyone else.
+func acmeDelegationZone(raw string, warn bool) string {
+	zone := strings.ToLower(strings.TrimSpace(raw))
+	if zone != "" && !provision.ValidHostShape(zone) {
+		if warn {
+			log.Printf("edge: CARLOS_ACME_DELEGATION_ZONE %q invalid — delegation off, per-host and direct DNS-01 continue", raw)
+		}
+		return ""
+	}
+	return zone
+}
+
 // newWildcardFromEnv builds the manager from the environment, or returns nil
 // when wildcards are off: no CARLOS_WILDCARD_DOMAINS and no
 // PLATFORM_APPS_DOMAIN (nothing to cover — silent, the historical default),
@@ -1015,15 +1033,7 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 	// Delegated parents (spec §4): the SOURCE is claim-derived and lands
 	// with the claim-derivation pass (Plan C); until then the zone is
 	// configured but the set is empty — inert by construction.
-	rawZone := os.Getenv("CARLOS_ACME_DELEGATION_ZONE")
-	zone := strings.ToLower(strings.TrimSpace(rawZone))
-	if zone != "" && !provision.ValidHostShape(zone) {
-		// Degrade, don't die: the edge must still boot on a bad zone value.
-		// Delegation goes off; per-host and direct (own-zone) DNS-01 keep
-		// covering everyone else.
-		log.Printf("edge: CARLOS_ACME_DELEGATION_ZONE %q invalid — delegation off, per-host and direct DNS-01 continue", rawZone)
-		zone = ""
-	}
+	zone := acmeDelegationZone(os.Getenv("CARLOS_ACME_DELEGATION_ZONE"), true)
 	// Delegated source: the claim-derivation pass (Task 3, internal/domains)
 	// writes wildcard_domains; refresh() reads it fresh on every call, same
 	// as e.deploymentHosts above. A read error returns the LAST successful

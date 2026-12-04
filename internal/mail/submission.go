@@ -362,6 +362,12 @@ func claimUnserializedSwitchOff(ctx context.Context, s release.Store, p Provisio
 	if rec == nil || rec.Declared == nil {
 		return nil, ErrNotDeclared
 	}
+	// Instance senders need the submit transport (instance senders decision
+	// 1): switching off would strand them with no channel. Read-only, before
+	// any write.
+	if err := instanceSendersExist(ctx, s, acct, app); err != nil {
+		return nil, err
+	}
 	prefix := rec.Declared.EnvPrefix
 	owned, err := ownedEnvironments(rec, envs)
 	if err != nil {
@@ -438,6 +444,7 @@ func claimUnserializedDeliverMailFromIn(ctx context.Context, s release.Store, ac
 
 func SwitchOn(ctx context.Context, s release.Store, p Provisioner, acct, app string,
 	envs []string, actor string, now time.Time) (*Record, error) {
+	defer lockMailApp(acct, app)() // against instance sender creates (applock.go)
 	if _, enabled := s.(ClaimMailStore); !enabled {
 		return claimUnserializedSwitchOn(ctx, s, p, acct, app, envs, actor, now)
 	}
@@ -457,6 +464,7 @@ func SwitchOn(ctx context.Context, s release.Store, p Provisioner, acct, app str
 
 func SwitchOff(ctx context.Context, s release.Store, p Provisioner, seal appconfig.Sealer,
 	d Deployment, acct, app string, envs []string, actor string, now time.Time) (*Record, error) {
+	defer lockMailApp(acct, app)() // against instance sender creates (applock.go)
 	if _, enabled := s.(ClaimMailStore); !enabled {
 		return claimUnserializedSwitchOff(ctx, s, p, seal, d, acct, app, envs, actor, now)
 	}

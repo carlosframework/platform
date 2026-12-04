@@ -13,8 +13,8 @@ import (
 
 // Decoder represents a decoder of an LTX file.
 type Decoder struct {
-	r  io.Reader   // main reader
-	zr *lz4.Reader // lz4 reader
+	r  *inputReader // main reader
+	zr *lz4.Reader  // lz4 reader
 
 	header    Header
 	trailer   Trailer
@@ -29,9 +29,10 @@ type Decoder struct {
 
 // NewDecoder returns a new instance of Decoder.
 func NewDecoder(r io.Reader) *Decoder {
+	in := &inputReader{r: r}
 	return &Decoder{
-		r:     r,
-		zr:    lz4.NewReader(r),
+		r:     in,
+		zr:    lz4.NewReader(in),
 		state: stateHeader,
 		hash:  crc64.New(crc64.MakeTable(crc64.ISO)),
 	}
@@ -73,11 +74,20 @@ func (dec *Decoder) Close() error {
 	}
 
 	// Slurp the remaining data in to memory so we can use the ByteReader interface.
-	remainingBytes, err := io.ReadAll(dec.r)
+	// CARLOS patch (sqlite-integrity-safe): the end of the input is expected
+	// here, so the raw reader is read; fewer bytes than a checksum is a file
+	// cut short, not a panic, and the rest is read through inputReader. An
+	// error the input returned with earlier bytes comes first.
+	if dec.r.err != nil {
+		return fmt.Errorf("read all: %w", dec.r.early())
+	}
+	remainingBytes, err := io.ReadAll(dec.r.r)
 	if err != nil {
 		return fmt.Errorf("read all: %w", err)
+	} else if len(remainingBytes) < ChecksumSize {
+		return fmt.Errorf("read trailer: %w", io.ErrUnexpectedEOF)
 	}
-	remaining := bytes.NewReader(remainingBytes)
+	remaining := &inputReader{r: bytes.NewReader(remainingBytes)}
 
 	// Write everything but the file checksum to the hash.
 	dec.writeToHash(remainingBytes[:len(remainingBytes)-ChecksumSize])
@@ -90,7 +100,7 @@ func (dec *Decoder) Close() error {
 	// Read trailer.
 	b := make([]byte, TrailerSize)
 	if _, err := io.ReadFull(remaining, b); err != nil {
-		return err
+		return fmt.Errorf("read trailer: %w", err)
 	} else if err := dec.trailer.UnmarshalBinary(b); err != nil {
 		return fmt.Errorf("unmarshal trailer: %w", err)
 	}
@@ -119,7 +129,7 @@ func (dec *Decoder) Close() error {
 // Call Header() to retrieve the header after this is successfully called.
 func (dec *Decoder) DecodeHeader() error {
 	b := make([]byte, HeaderSize)
-	if _, err := io.ReadFull(dec.r, b); err != nil {
+	if err := dec.r.readFull(b); err != nil {
 		return err
 	} else if err := dec.header.UnmarshalBinary(b); err != nil {
 		return fmt.Errorf("unmarshal header: %w", err)
@@ -154,7 +164,7 @@ func (dec *Decoder) DecodePage(hdr *PageHeader, data []byte) error {
 
 	// Read and unmarshal page header.
 	b := make([]byte, PageHeaderSize)
-	if _, err := io.ReadFull(dec.r, b); err != nil {
+	if err := dec.r.readFull(b); err != nil {
 		return err
 	} else if err := hdr.UnmarshalBinary(b); err != nil {
 		return fmt.Errorf("unmarshal: %w", err)
@@ -174,7 +184,12 @@ func (dec *Decoder) DecodePage(hdr *PageHeader, data []byte) error {
 
 	// Read page data next.
 	dec.zr.Reset(dec.r)
-	if _, err := io.ReadFull(dec.zr, data); err != nil {
+	if _, err := io.ReadFull(dec.zr, data); err == io.EOF {
+		// CARLOS patch (sqlite-integrity-safe): the input never says io.EOF,
+		// so this is an lz4 frame that held no data. Only the zero page
+		// header may end the page block.
+		return io.ErrUnexpectedEOF
+	} else if err != nil {
 		return err
 	}
 	dec.writeToHash(data)
@@ -274,10 +289,78 @@ func (dec *Decoder) writeToHash(b []byte) {
 
 // readLZ4Trailer reads the LZ4 trailer frame to ensure we hit EOF.
 func (dec *Decoder) readLZ4Trailer() error {
-	if _, err := io.ReadFull(dec.zr, make([]byte, 1)); err != io.EOF {
+	if _, err := io.ReadFull(dec.zr, make([]byte, 1)); err == nil {
 		return fmt.Errorf("expected lz4 end frame")
+	} else if err != io.EOF {
+		// CARLOS patch (sqlite-integrity-safe): keep the read's own error.
+		return fmt.Errorf("expected lz4 end frame: %w", err)
 	}
 	return nil
+}
+
+// inputReader is the Decoder's input. CARLOS patch (sqlite-integrity-safe):
+// an LTX file ends only after its trailer, which Close reads, so any io.EOF
+// from the input before that is a file cut short and reads as
+// io.ErrUnexpectedEOF. Classifying it here, where every read of the file
+// passes (header, page headers, lz4 page data, page index and its size,
+// trailer), means DecodePage can return io.EOF only for the zero page header
+// that ends the page block, and a cut file never passes for a complete one.
+// Every other error is returned unchanged. An error that comes with bytes is
+// held and returned from then on: io.ReadFull drops an error that arrives
+// with the bytes that fill its buffer, and the next read could only say EOF.
+// readFull is where a decode call reads a field, and it reports a held
+// error once the field is complete, so no call that stops after a field
+// (DecodeHeader alone, DecodePage at the zero page header) succeeds over a
+// read that failed.
+type inputReader struct {
+	r   io.Reader
+	err error // the input's own error, held since the read that returned it
+}
+
+func (in *inputReader) Read(p []byte) (int, error) {
+	if in.err != nil {
+		return 0, in.early()
+	}
+	n, err := in.r.Read(p)
+	if err != nil {
+		in.err = err
+		if n > 0 {
+			return n, nil
+		}
+		return 0, in.early()
+	}
+	return n, nil
+}
+
+// early is the held error as a read reports it: the input's end before the
+// trailer is a file cut short.
+func (in *inputReader) early() error {
+	if in.err == io.EOF { // io.EOF's contract: returned as itself, never wrapped
+		return io.ErrUnexpectedEOF
+	}
+	return in.err
+}
+
+// readFull fills b, then returns an error the input gave with b's last bytes.
+// The input's end (io.EOF) is no error for a complete field: a ranged read of
+// just the header ends there.
+func (in *inputReader) readFull(b []byte) error {
+	if _, err := io.ReadFull(in, b); err != nil {
+		return err
+	}
+	if in.err != nil && in.err != io.EOF {
+		return in.err
+	}
+	return nil
+}
+
+// ReadByte serves DecodePageIndex, which reads uvarints.
+func (in *inputReader) ReadByte() (byte, error) {
+	var b [1]byte
+	if _, err := io.ReadFull(in, b[:]); err != nil {
+		return 0, err
+	}
+	return b[0], nil
 }
 
 // DecodeHeader decodes the header from r. Returns the header & read bytes.

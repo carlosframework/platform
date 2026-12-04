@@ -4,6 +4,7 @@ Description=carlos gVisor demo instance %I
 BindsTo=carlos-edge.service
 Requires=data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
 After=carlos-edge.service data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
+Before=carlos-edge-drain.service
 [Service]
 Type=exec
 User=root
@@ -16,12 +17,10 @@ KillMode=mixed
 KillSignal=SIGCONT
 TimeoutStopSec=20
 SuccessExitStatus=129 130 141 143
-StandardOutput=file:/run/carlos/logs/%I.run.sock
-StandardError=inherit
-RuntimeDirectory=carlos-runsc
-RuntimeDirectoryMode=0700
-RuntimeDirectoryPreserve=yes
-ReadWritePaths=/run/carlos-runsc /data/instances/%I /run/carlos/instances/%I
+# runsc and every hook write to the journal. Only ExecStart gets the
+# log socket, through the drop-in's OpenFile=, for the guest's own output.
+StandardOutput=journal
+StandardError=journal
 TasksMax=320
 OOMScoreAdjust=500
 OOMPolicy=kill
@@ -33,22 +32,34 @@ ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectClock=yes
 ProtectHostname=yes
-ProtectControlGroups=yes
+ProtectControlGroups=strict
 LockPersonality=yes
 RestrictRealtime=yes
 SystemCallArchitectures=native
+SystemCallFilter=~@module @reboot @swap @raw-io @clock @cpu-emulation @obsolete @keyring bpf perf_event_open userfaultfd io_uring_setup io_uring_enter io_uring_register open_by_handle_at setns
+SystemCallErrorNumber=ENOSYS
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_SETGID CAP_SETUID CAP_SYS_ADMIN CAP_SETFCAP
+IPAddressDeny=any
+InaccessiblePaths=/etc/carlos -/etc/carlos-mailer -/etc/shadow -/etc/gshadow -/etc/ssh
+TemporaryFileSystem=/data:ro /opt:ro /run:ro /var:ro
 
 # /run/systemd/system/carlos-instance-gvisor@bright\x2dotter\x2d42.example.com.service.d/50-carlos-gvisor.conf
 [Service]
+StandardOutput=journal
+StandardError=journal
+OpenFile=/run/carlos/logs/bright-otter-42.example.com.run.sock
+BindPaths=/run/carlos-runsc/run-bright-otter-42.example.com /data/instances/bright-otter-42.example.com /run/carlos/instances/bright-otter-42.example.com
+BindReadOnlyPaths=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00 /run/carlos-control/oci/run-bright-otter-42.example.com /var/lib/carlos/oci-rootfs/run-bright-otter-42.example.com /opt/carlos/carlos /opt/carlos/app /run/carlos-control/exe/bright-otter-42.example.com/live
+ReadWritePaths=/run/carlos-runsc/run-bright-otter-42.example.com /data/instances/bright-otter-42.example.com /run/carlos/instances/bright-otter-42.example.com
 ExecStartPre=
-ExecStartPre=-/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc delete -force run-bright-otter-42.example.com
+ExecStartPre=-/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/run-bright-otter-42.example.com delete -force run-bright-otter-42.example.com
 ExecStart=
-ExecStart=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc --ignore-cgroups --network=none --host-uds=create --overlay2=none run --bundle /run/carlos-control/oci/run-bright-otter-42.example.com run-bright-otter-42.example.com
+ExecStart=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/run-bright-otter-42.example.com --ignore-cgroups --network=none --host-uds=create --overlay2=none --platform=systrap --directfs=true run --pass-fd=3:1,3:2 --bundle /run/carlos-control/oci/run-bright-otter-42.example.com run-bright-otter-42.example.com
 ExecStop=
-ExecStop=-/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc kill run-bright-otter-42.example.com TERM
+ExecStop=-/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/run-bright-otter-42.example.com kill run-bright-otter-42.example.com TERM
 ExecStopPost=
 ExecStopPost=/opt/carlos/carlos instance-exit --sandbox=gvisor run bright-otter-42.example.com
-ExecStopPost=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc delete -force run-bright-otter-42.example.com
+ExecStopPost=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/run-bright-otter-42.example.com delete -force run-bright-otter-42.example.com
 MemoryMax=301989888
 MemoryHigh=271790892
 MemorySwapMax=301989888

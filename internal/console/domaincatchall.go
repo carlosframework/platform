@@ -321,7 +321,15 @@ func catchallOverForeignChildMsg(parent string, proof dnsRecord) string {
 // N4): an account whose parent's DNS carries its domain challenge right
 // now (domainChallengeHeld) has shown the domain is its own, and passes.
 // The child keeps its exact claim, which beats the catch-all's star at the
-// edge, so the catch-all takes nothing from it. Otherwise the 409 says
+// edge (edgesfile.ResolveNameAuthority prefers an exact name to the
+// "*.<parent>" row), so the catch-all takes nothing from it. That holds
+// for this star only. A name an instance catch-all or an account namespace
+// derives is an exact alias row like the child's, and the edge does not
+// prefer the claim between two of those: there the box's alias pass
+// yielding to the claim it reads is the only guard. A platform box reads
+// every claim; a fleet box reads only its own account's (H5-M8), and its
+// rows never reach the platform edges (serveClaimListing says why that is
+// safe). Otherwise the 409 says
 // why and names that record (catchallOverForeignChildMsg), rather than the
 // neutral answer that left the owner with nothing to act on. Asked only
 // when there is a child to answer for, so the common case makes no lookup.

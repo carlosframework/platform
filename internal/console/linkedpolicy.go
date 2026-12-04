@@ -69,6 +69,9 @@ var linkedPolicies = map[string]linkedPolicy{
 	"GET /apps/{app}": linkedAllow,
 	"GET /api/cli/apps/{account}/{app}/analytics": linkedAllow,
 	"GET /api/cli/apps/{account}/{app}/geo":       linkedAllow,
+	// The usage read (instance usage design §8) reads this console's own
+	// count objects, never the instances at home.
+	"GET /api/cli/apps/{account}/{app}/usage": linkedAllow,
 
 	// Plan 1's app-scoped buy routes only redirect to the account's
 	// (appdomainbuy.go): they depend on membership and a purchase's
@@ -152,8 +155,11 @@ var linkedPolicies = map[string]linkedPolicy{
 	"POST /api/cli/apps/{account}/{app}/promote":                              linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/rollback":                             linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/channels/resign":                      linkedRefuse,
+	"POST /api/cli/apps/{account}/{app}/canary/retire":                        linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/releases/{version}/authorize":          linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/releases/{version}/authorize":         linkedRefuse,
+	"GET /api/cli/apps/{account}/{app}/releases/unbound":                      linkedRefuse,
+	"POST /api/cli/apps/{account}/{app}/releases/unbound":                     linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/releases":                             linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/restart":                              linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/restart/scope":                        linkedRefuse,
@@ -255,7 +261,10 @@ var linkedPolicies = map[string]linkedPolicy{
 	"POST /api/cli/apps/{account}/{app}/build-probe":                          linkedRefuse,
 	"PUT /api/cli/apps/{account}/{app}/copies":                                linkedRefuse,
 	"PUT /api/cli/apps/{account}/{app}/swap":                                  linkedRefuse,
+	"GET /api/cli/apps/{account}/{app}/interactive":                           linkedRefuse,
 	"PUT /api/cli/apps/{account}/{app}/interactive":                           linkedRefuse,
+	"GET /api/cli/apps/{account}/{app}/interactive/approvals/{id}":            linkedRefuse,
+	"DELETE /api/cli/apps/{account}/{app}/interactive/approvals/{id}":         linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/policy":                                linkedRefuse,
 	"PUT /api/cli/apps/{account}/{app}/policy":                                linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/store":                                linkedRefuse,
@@ -309,6 +318,14 @@ var linkedPolicies = map[string]linkedPolicy{
 	"DELETE /api/cli/apps/{account}/{app}/email/domains/{domain}":             linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/push":                                  linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/push/pause":                           linkedRefuse,
+	// Instance senders (instance senders §5): a linked app's instances and
+	// their senders live at home.
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/email":                       linkedRefuse,
+	"GET /api/cli/apps/{account}/{app}/instances/{host}/email":                        linkedRefuse,
+	"DELETE /api/cli/apps/{account}/{app}/instances/{host}/email":                     linkedRefuse,
+	"PUT /api/cli/apps/{account}/{app}/instances/{host}/email/addresses/{address}":    linkedRefuse,
+	"DELETE /api/cli/apps/{account}/{app}/instances/{host}/email/addresses/{address}": linkedRefuse,
+	"POST /api/cli/apps/{account}/{app}/email/per-instance":                           linkedRefuse,
 
 	// The box doors: a linked app has no instance records for them to name.
 	"POST /api/fleet/replicas/{account}/{app}/{host}/coordinator": linkedRefuse,
@@ -376,6 +393,10 @@ func (s *Server) linkedRefusalFor(ctx context.Context, acct *Account, app string
 	home := linkID
 	if l, err := s.store.LinkByIDContext(ctx, linkID); err != nil {
 		log.Printf("console: linked check %s/%s: link %s: %v", acct.Sqid, app, linkID, err)
+	} else if l.IsShare() {
+		// A share's app runs on its creator's computer (public share spec
+		// §4.1): LD-C11's home deployment and its unpublish would misdirect.
+		return &doorRefusal{Status: http.StatusConflict, Msg: linkCopy(copySHC21, "app", app, "person", l.CreatedBy)}
 	} else if l != nil && l.Name != "" {
 		home = l.Name
 	}

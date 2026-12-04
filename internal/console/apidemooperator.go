@@ -145,7 +145,7 @@ func demoOperatorPath(path string) bool {
 		return true
 	}
 	switch path {
-	case "/api/cli/system/demos", "/api/cli/system/demos/serving", "/api/cli/system/demos/takedown":
+	case "/api/cli/system/demos", "/api/cli/system/demos/serving", "/api/cli/system/demos/takedown", "/api/cli/system/demos/sandbox-intent":
 		return true
 	}
 	return false

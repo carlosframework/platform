@@ -23,6 +23,8 @@ route DELETE /api/cli/apps/{account}/{app}/email/credentials/{name}
 route DELETE /api/cli/apps/{account}/{app}/email/domains/{domain}
 route DELETE /api/cli/apps/{account}/{app}/email/events/push
 route DELETE /api/cli/apps/{account}/{app}/instances/{host}
+route DELETE /api/cli/apps/{account}/{app}/instances/{host}/email
+route DELETE /api/cli/apps/{account}/{app}/instances/{host}/email/addresses/{address}
 route DELETE /api/cli/apps/{account}/{app}/instances/{host}/move
 route DELETE /api/cli/apps/{account}/{app}/sidecars/{name}
 route DELETE /api/cli/link
@@ -105,6 +107,7 @@ route GET /api/cli/apps/{account}/{app}/geo
 route GET /api/cli/apps/{account}/{app}/instances
 route GET /api/cli/apps/{account}/{app}/instances/{host}
 route GET /api/cli/apps/{account}/{app}/instances/{host}/backups
+route GET /api/cli/apps/{account}/{app}/instances/{host}/email
 route GET /api/cli/apps/{account}/{app}/instances/{host}/interactive
 route GET /api/cli/apps/{account}/{app}/instances/{host}/move
 route GET /api/cli/apps/{account}/{app}/instances/{host}/move/offline
@@ -112,6 +115,7 @@ route GET /api/cli/apps/{account}/{app}/instances/{host}/rate-limit
 route GET /api/cli/apps/{account}/{app}/instances/{host}/runs
 route GET /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}
 route GET /api/cli/apps/{account}/{app}/instances/{host}/updates
+route GET /api/cli/apps/{account}/{app}/interactive
 route GET /api/cli/apps/{account}/{app}/ledgers
 route GET /api/cli/apps/{account}/{app}/ledgers/{ledger}/head
 route GET /api/cli/apps/{account}/{app}/logs
@@ -126,6 +130,7 @@ route GET /api/cli/apps/{account}/{app}/relay
 route GET /api/cli/apps/{account}/{app}/releases
 route GET /api/cli/apps/{account}/{app}/releases/{version}/artifacts/{file}
 route GET /api/cli/apps/{account}/{app}/releases/{version}/authorize
+route GET /api/cli/apps/{account}/{app}/releases/unbound
 route GET /api/cli/apps/{account}/{app}/releases/{version}/manifest
 route GET /api/cli/apps/{account}/{app}/retention
 route GET /api/cli/apps/{account}/{app}/routes
@@ -260,6 +265,7 @@ route POST /a/{sqid}/invite
 route POST /a/{sqid}/invite/revoke
 route POST /a/{sqid}/links/{id}/unlink
 route POST /a/{sqid}/members/remove
+route POST /a/{sqid}/members/role
 route POST /a/{sqid}/members/transfer
 route POST /a/{sqid}/plan/keep
 route POST /a/{sqid}/services/new
@@ -282,6 +288,7 @@ route POST /api/cli/apps/{account}/new
 route POST /api/cli/apps/{account}/new-temporary
 route POST /api/cli/apps/{account}/{app}/assets/purge
 route POST /api/cli/apps/{account}/{app}/build-probe
+route POST /api/cli/apps/{account}/{app}/canary/retire
 route POST /api/cli/apps/{account}/{app}/channels/resign
 route POST /api/cli/apps/{account}/{app}/config/sync
 route POST /api/cli/apps/{account}/{app}/db/{host}/reads
@@ -295,6 +302,7 @@ route POST /api/cli/apps/{account}/{app}/email/domains
 route POST /api/cli/apps/{account}/{app}/email/domains/{domain}/verify
 route POST /api/cli/apps/{account}/{app}/email/enable
 route POST /api/cli/apps/{account}/{app}/email/pause
+route POST /api/cli/apps/{account}/{app}/email/per-instance
 route POST /api/cli/apps/{account}/{app}/email/rotate
 route POST /api/cli/apps/{account}/{app}/email/submission
 route POST /api/cli/apps/{account}/{app}/environments/fork
@@ -304,6 +312,7 @@ route POST /api/cli/apps/{account}/{app}/features
 route POST /api/cli/apps/{account}/{app}/instance-token
 route POST /api/cli/apps/{account}/{app}/instances
 route POST /api/cli/apps/{account}/{app}/instances/{host}/channel
+route POST /api/cli/apps/{account}/{app}/instances/{host}/email
 route POST /api/cli/apps/{account}/{app}/instances/{host}/gate-pass
 route POST /api/cli/apps/{account}/{app}/instances/{host}/import/abort
 route POST /api/cli/apps/{account}/{app}/instances/{host}/import/commit
@@ -341,6 +350,7 @@ route POST /api/cli/apps/{account}/{app}/relay/adopted
 route POST /api/cli/apps/{account}/{app}/relay/disable
 route POST /api/cli/apps/{account}/{app}/releases
 route POST /api/cli/apps/{account}/{app}/releases/{version}/authorize
+route POST /api/cli/apps/{account}/{app}/releases/unbound
 route POST /api/cli/apps/{account}/{app}/restart
 route POST /api/cli/apps/{account}/{app}/restart/scope
 route POST /api/cli/apps/{account}/{app}/restore
@@ -390,6 +400,7 @@ route POST /api/cli/relay/rotate
 route POST /api/cli/services/{account}
 route POST /api/cli/services/{account}/{name}/revoke
 route POST /api/cli/services/{account}/{name}/rotate
+route POST /api/cli/shares/{account}
 route POST /api/cli/system/activation/cancel
 route POST /api/cli/system/antivirus
 route POST /api/cli/system/antivirus/rotate-webhook-key
@@ -401,6 +412,7 @@ route POST /api/cli/system/lifetimes/cutover
 route POST /api/cli/system/pointer-digests
 route POST /api/cli/system/rollback
 route POST /api/cli/system/seeds-floor
+route POST /api/cli/system/shares/stop
 route POST /api/cli/system/update
 route POST /api/fleet/enrol
 route POST /api/fleet/enrol/seed
@@ -436,6 +448,7 @@ route PUT /api/cli/apps/{account}/{app}/domains/{host}/paths
 route PUT /api/cli/apps/{account}/{app}/domains/{host}/placements
 route PUT /api/cli/apps/{account}/{app}/email/events/push
 route PUT /api/cli/apps/{account}/{app}/instances-manifest
+route PUT /api/cli/apps/{account}/{app}/instances/{host}/email/addresses/{address}
 route PUT /api/cli/apps/{account}/{app}/instances/{host}/import
 route PUT /api/cli/apps/{account}/{app}/instances/{host}/updates
 route PUT /api/cli/apps/{account}/{app}/interactive

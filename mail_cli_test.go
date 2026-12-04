@@ -1135,7 +1135,7 @@ func TestEmailVerbDispatchAndRefusals(t *testing.T) {
 		if err == nil {
 			t.Fatalf("carlos %v exited 0:\n%s", args, out)
 		}
-		if !strings.Contains(out, "usage: carlos email <enable|domains|status|test|credentials|submission|rotate|pause|resume>") {
+		if !strings.Contains(out, "usage: carlos email <enable|domains|status|test|credentials|submission|instance|addresses|per-instance|rotate|pause|resume>") {
 			t.Fatalf("carlos %v = %q, want the email usage block", args, out)
 		}
 	}

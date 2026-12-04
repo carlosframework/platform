@@ -282,7 +282,9 @@ func TestE2EInstancesThroughConsole(t *testing.T) {
 
 	// --- apps set (zero-downtime plan 6, Task 5), in the spec's order --------
 	buf.Reset()
-	runAppsSet([]string{"titogo", "--swap", "hold", "-account", "ops"})
+	if err := runAppsSet([]string{"titogo", "--swap", "hold", "-account", "ops"}); err != nil {
+		t.Fatalf("apps set: %v", err)
+	}
 	if want := fmt.Sprintf(appsSetDone, "titogo", "hold", 1); !strings.Contains(buf.String(), want) {
 		t.Fatalf("apps set stdout = %q, want %q", buf.String(), want)
 	}

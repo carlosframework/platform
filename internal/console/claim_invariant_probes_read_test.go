@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/geo"
 	"github.com/carlosframework/platform/internal/geoip"
 	"github.com/carlosframework/platform/internal/release"
@@ -291,8 +292,19 @@ var claimReadProbes = map[string]claimProbe{
 
 	"route GET /api/cli/apps/{account}/{app}/door-keys": claimAPIRead(claimWorldDoorKey, "/api/cli/apps/bab/titogo/door-keys", `"label":"router"`),
 	"route GET /api/cli/apps/{account}/{app}/policy":    claimAPIRead(claimWorldPolicy, "/api/cli/apps/bab/titogo/policy", `"default_size":"small"`),
+	// The interactive sessions read: the world turns it on for titogo, so
+	// the answer names the stored value, and a host-claim console answers
+	// it alone (no passkey, owner_approval or limit_seconds).
+	"route GET /api/cli/apps/{account}/{app}/interactive": claimAPIRead(func(t *testing.T, cx *claimCase) {
+		t.Helper()
+		if _, err := appconfig.SetInteractive(context.Background(), cx.rel, "bab", "titogo", true); err != nil {
+			t.Fatal(err)
+		}
+	}, "/api/cli/apps/bab/titogo/interactive", `{"interactive":true}`),
 	"route GET /api/cli/apps/{account}/{app}/email": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.emailDeclared(t) },
 		"/api/cli/apps/bab/titogo/email", claimMailDomain),
+	"route GET /api/cli/apps/{account}/{app}/instances/{host}/email": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.instanceSenderWorld(t, true) },
+		"/api/cli/apps/bab/titogo/instances/acme.go.tito.io/email", "p@"+claimMailDomain),
 	"route GET /api/cli/apps/{account}/{app}/email/events": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.emailProvisioned(t) },
 		"/api/cli/apps/bab/titogo/email/events", `"events"`),
 	// The push status (platform push submission Task 5): no pause record,
@@ -342,6 +354,8 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /api/cli/apps/{account}/{app}/releases": claimAPIRead(nil, "/api/cli/apps/bab/kass/releases", `"version":"v1"`),
 	"route GET /api/cli/apps/{account}/{app}/releases/{version}/authorize": claimAPIRead(nil,
 		"/api/cli/apps/bab/kass/releases/v1/authorize", `"version":"v1"`, `"manifest_digest":"`),
+	"route GET /api/cli/apps/{account}/{app}/releases/unbound": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.unboundRecord(t) },
+		"/api/cli/apps/bab/kass/releases/unbound", `"version":"v1"`, `"grant":"deploy.claim-ci"`, `"result":"bind"`),
 	"route GET /api/cli/apps/{account}/{app}/releases/{version}/manifest": claimAPIRead(nil,
 		"/api/cli/apps/bab/kass/releases/v1/manifest", `"app": "kass"`, `"version": "v1"`, `"file": "kass"`),
 	"route GET /api/cli/apps/{account}/{app}/releases/{version}/artifacts/{file}": claimAPIRead(nil,

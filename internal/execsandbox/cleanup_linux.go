@@ -8,13 +8,14 @@ import (
 	"path/filepath"
 )
 
-// RemoveRunFiles removes only root's derived bundle and skeleton. Callers must
-// hold the host's start fence and prove both run families stopped first.
+// RemoveRunFiles removes only root's derived bundle, skeleton and runsc
+// state directory. Callers must hold the host's start fence and prove both
+// run families stopped first.
 func RemoveRunFiles(id string) error {
 	if !ValidID(id) {
 		return ErrUnsupported
 	}
-	return errors.Join(removeSandboxDirectory(BundleDir(id)), removeSandboxDirectory(RootfsDir(id)))
+	return errors.Join(removeSandboxDirectory(BundleDir(id)), removeSandboxDirectory(RootfsDir(id)), removeSandboxDirectory(StateDir(id)))
 }
 
 func removeSandboxDirectory(path string) error {
