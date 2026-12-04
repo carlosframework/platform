@@ -1,0 +1,9 @@
+Reviewer: Astra (codex exec -m gpt-6-astra, effort high, read-only), brief CODEX-REVIEW-BRIEF-INTERACTIVE-PASSKEY-TASK78.md, commits 80d5ee199 2ba4ad49a. Round 1. Final answer verbatim below.
+
+1. **P1 — A disconnected CLI’s ready approval can still be consumed.** In [apiinteractiveapproval.go:272](/home/paulca/.cache/platform-passkey-gate/internal/console/apiinteractiveapproval.go:272), `wait` returns a ready row before checking `leg.gone`. Afterward, re-check and [consumption at line 469](/home/paulca/.cache/platform-passkey-gate/internal/console/apiinteractiveapproval.go:469) never check that signal. If the CLI disconnects or its deadline expires during re-check, the door still consumes the approval and proceeds to admission; cancellation is only noticed later. **Invariant:** approval authority dies with its connection, including while `ready`. **Fix:** propagate connection cancellation through re-check and consumption, and refuse admission once disconnected. Add a regression that pauses before re-check, disconnects the CLI, then resumes and asserts cancellation with no grant or start row.
+
+2. **P2 — The app limit starts after the Open write, rather than at attach.** [interactivehub.go:710](/home/paulca/.cache/platform-passkey-gate/internal/console/interactivehub.go:710) records `attached`, then synchronously sends Open. [Line 802](/home/paulca/.cache/platform-passkey-gate/internal/console/interactivehub.go:802) subsequently starts a fresh full-duration timer. A delayed successful write extends the session beyond `attached + limit`. **Invariant:** §7.6 measures the app limit from splice start. **Fix:** calculate the app timer’s remaining duration from `attached.Add(limitAfter)`, preserving the existing no-limit path. Test with a delayed Open write.
+
+Reviewed the named commits through `git show`. Targeted tests could not run because Go attempted to update `go.mod` and the read-only sandbox refused. No files changed.
+
+NOT READY

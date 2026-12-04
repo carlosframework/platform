@@ -388,6 +388,10 @@ func (s *Server) finishDemoPurge(ctx context.Context, d DemoRow, now time.Time) 
 			return err
 		}
 	}
+	// The demo app's lifetime ended with its row (interactivepolicy.go).
+	if err = forgetDeadLifetimesTx(ctx, tx, now); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}

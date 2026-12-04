@@ -73,6 +73,19 @@ const (
 	auditSessionReplacedWords = "a newer session on the same instance replaced it"
 )
 
+// The passkey gate's additions to the session rows (interactive passkey
+// gate spec §8). Reviewed copy (LUNA-COPY-RESULT-INTERACTIVE-PASSKEY.md),
+// like interactivecopy.go's. An interactive-start row that waited on an
+// approval names who approved it: the sentence above, then the requester's
+// approval and, with owner approval on, the owner's. An interactive-end row
+// at the app's own limit names that limit (the End's Detail,
+// copyIxAppLimit) rather than the 6 hour one.
+const (
+	auditSessionApprovedBy    = "%s. Approved by %s with a passkey"
+	auditSessionOwnerBy       = "%s. Approved by %s, then by %s as an owner, each with a passkey"
+	auditSessionAppLimitWords = "it reached %s"
+)
+
 // The rows the formatter reads, and how it lays them out.
 const (
 	auditActionRunStart = "run-start"
@@ -279,17 +292,26 @@ func auditSessionSentence(action, detail string) (string, bool) {
 	switch action {
 	case auditActionSessionStart:
 		var d struct {
-			Argv    []string `json:"argv"`
-			Version string   `json:"version"`
+			Argv       []string `json:"argv"`
+			Version    string   `json:"version"`
+			ApprovedBy string   `json:"approved_by"`
+			OwnerBy    string   `json:"owner_by"`
 		}
 		if json.Unmarshal([]byte(detail), &d) != nil || len(d.Argv) == 0 {
 			return "", false
 		}
 		command := strings.Join(d.Argv, " ")
+		s := fmt.Sprintf(auditSessionOpened, command, d.Version)
 		if d.Version == "" {
-			return fmt.Sprintf(auditSessionOpenedBare, command), true
+			s = fmt.Sprintf(auditSessionOpenedBare, command)
 		}
-		return fmt.Sprintf(auditSessionOpened, command, d.Version), true
+		switch {
+		case d.ApprovedBy != "" && d.OwnerBy != "":
+			s = fmt.Sprintf(auditSessionOwnerBy, s, d.ApprovedBy, d.OwnerBy)
+		case d.ApprovedBy != "":
+			s = fmt.Sprintf(auditSessionApprovedBy, s, d.ApprovedBy)
+		}
+		return s, true
 	case auditActionSessionEnd:
 		var d struct {
 			Reason  string    `json:"reason"`
@@ -325,6 +347,9 @@ func auditSessionEndSentence(reason, refused, words string, exit int, started, e
 	case interactive.EndIdle:
 		return because(auditSessionIdleWords)
 	case interactive.EndLimit:
+		if words != "" {
+			return because(fmt.Sprintf(auditSessionAppLimitWords, words))
+		}
 		return because(auditSessionLimitWords)
 	case interactive.EndHangup:
 		return because(auditSessionHangupWords)

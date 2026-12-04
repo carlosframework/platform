@@ -86,6 +86,21 @@ const (
 	sessionSignalMsg = "%s: the session ended because carlos received %s"
 )
 
+// The interactive passkey gate (spec
+// docs/superpowers/specs/2026-12-03-interactive-passkey-gate-design.md
+// §7.1, §7.6). Reviewed copy (LUNA-COPY-RESULT-INTERACTIVE-PASSKEY.md);
+// tests compare against the constants.
+const (
+	// Status approval: the host, the approve page's link, the code to
+	// compare.
+	sessionApprovalMsg = "%s needs your approval to open this session.\nopen %s\nand check it shows %s; waiting up to 10 minutes; Ctrl-C cancels"
+	// Status owner-approval: the host, the link to send, the code.
+	sessionOwnerApprovalMsg = "%s: you approved. the session now waits for another owner of the account. send them %s and ask them to check it shows %s; Ctrl-C cancels"
+	// A limit End with the console's Detail, the app's own limit ("shop's
+	// 30-minute session limit"): the host, the Detail.
+	sessionAppLimitMsg = "%s: the session ended at %s"
+)
+
 // sessionDialTimeout bounds the dial: the upgrade, or the door's refusal.
 const sessionDialTimeout = 30 * time.Second
 
@@ -145,9 +160,12 @@ func consoleOpen() interactive.Open {
 
 // sessionOpen is open with the terminal filled in: $TERM (DefaultTerm when
 // it is empty or not a terminal type the console takes) and the window's
-// size, held within 1 to 1000 (80x24 when it cannot be read).
+// size, held within 1 to 1000 (80x24 when it cannot be read), and Approve.
 func sessionOpen(open interactive.Open, term terminal) interactive.Open {
 	open.Schema = 1
+	// This CLI prints the approval prompts (§7.1); a console that gates
+	// sessions refuses an Open without it, and an older one ignores it.
+	open.Approve = 1
 	open.Term = os.Getenv("TERM")
 	probe := interactive.Open{Schema: 1, Argv: []string{"x"}, Term: open.Term, Cols: 1, Rows: 1}
 	if probe.Check() != nil {
@@ -303,6 +321,12 @@ func (s *session) run(ctx context.Context) int {
 					s.c.say(fmt.Sprintf(sessionWaitingMsg, s.host))
 				case interactive.StateStarting:
 					s.c.say(fmt.Sprintf(sessionStartingMsg, s.host))
+				case interactive.StateApproval:
+					// The keepalives go on while it waits: the console
+					// drops a CLI that falls silent.
+					s.c.say(fmt.Sprintf(sessionApprovalMsg, s.host, st.URL, st.Code))
+				case interactive.StateOwnerApproval:
+					s.c.say(fmt.Sprintf(sessionOwnerApprovalMsg, s.host, st.URL, st.Code))
 				case interactive.StateStarted:
 					if started {
 						continue
@@ -503,7 +527,8 @@ func cmpOr(d, def time.Duration) time.Duration {
 // exited) for a session's End (RFS-6-C61): the command's status; 124 for
 // idle or the limit; 125 for an interruption or a lost box; 130 for a
 // session cancelled before it started; 3 for a box's refusal or no box at
-// all; 2 for the console's refusal, whose sentence is the Detail.
+// all; 2 for the console's refusal, whose sentence is the Detail (the
+// passkey gate's approval-* refusals among them).
 func sessionExit(host, app string, e interactive.End) (int, string) {
 	switch e.Reason {
 	case interactive.EndExited:
@@ -511,6 +536,11 @@ func sessionExit(host, app string, e interactive.End) (int, string) {
 	case interactive.EndIdle:
 		return 124, fmt.Sprintf(sessionIdleMsg, host)
 	case interactive.EndLimit:
+		// The app's own limit comes with its words in Detail (§7.6); the
+		// 6 hour limit, and an older console, with none.
+		if e.Detail != "" {
+			return 124, fmt.Sprintf(sessionAppLimitMsg, host, e.Detail)
+		}
 		return 124, fmt.Sprintf(sessionLimitMsg, host)
 	case interactive.EndLost:
 		return 125, fmt.Sprintf(sessionLostBoxMsg, host)

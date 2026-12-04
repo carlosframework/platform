@@ -2067,9 +2067,8 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		// deploy overlap are two writers, and they must be able to tell
 		// each other apart (relayops.go).
 		relayHolder: relayHolderID(),
-		// This process's interactive sessions (interactivehub.go), and the
-		// boot id their record markers carry.
-		bootID:      newConsoleBootID(),
+		// This process's interactive sessions (interactivehub.go); the boot
+		// id their record markers carry is minted at the end (startBoot).
 		interactive: newInteractiveHub(),
 		runRelays:   newRunRelayHub(),
 		scanQueue:   objstore.NewQueueIndex(),
@@ -2185,6 +2184,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	if advice := grantHolderAdvice(needAccounts); advice != "" {
 		log.Print(advice)
 	}
+	// This process's boot id, and the session approvals of earlier ones
+	// cancelled (startBoot).
+	s.bootID = startBoot(st)
 	logRegionConfig(cfg)
 	s.registerClaimWorkers()
 	if cfg.Releases != nil {
@@ -3889,9 +3891,9 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 		next = nc.Value
 	}
 	s.clearCookie(w, nextCookie)
-	var authTime time.Time
-	if fresh && usableStepUpAuthTime(grant.AuthTime, time.Now()) {
-		authTime = grant.AuthTime
+	authTime, ok := s.signInGesture(w, r, parts[0], grant, fresh)
+	if !ok {
+		return
 	}
 	s.finishSignin(w, r, grant.Address, grant.Token, MethodKeymail, next, authTime)
 }

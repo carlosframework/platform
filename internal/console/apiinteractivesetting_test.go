@@ -112,8 +112,8 @@ func TestInteractiveSettingNeedsAnOwnerToTurnOn(t *testing.T) {
 	}
 
 	code, out = fx.put(t, fx.owner, `{"interactive":true}`)
-	if code != http.StatusOK || strings.TrimSpace(out) != `{"interactive":true}` {
-		t.Fatalf("owner on = %d %q, want 200 {\"interactive\":true}", code, out)
+	if got := decodeAnswer[policyAnswer](t, out); code != http.StatusOK || got.Interactive == nil || !*got.Interactive || got.PasskeyReset {
+		t.Fatalf("owner on = %d %q, want 200 interactive true", code, out)
 	}
 	if !fx.stored(t) {
 		t.Fatal("the owner's request did not store interactive on")
@@ -136,8 +136,8 @@ func TestInteractiveSettingAnyMemberTurnsOff(t *testing.T) {
 		t.Fatalf("owner on = %d %s", code, out)
 	}
 	code, out := fx.put(t, fx.alice, `{"interactive":false}`)
-	if code != http.StatusOK || strings.TrimSpace(out) != `{"interactive":false}` {
-		t.Fatalf("member off = %d %q, want 200 {\"interactive\":false}", code, out)
+	if got := decodeAnswer[policyAnswer](t, out); code != http.StatusOK || got.Interactive == nil || *got.Interactive {
+		t.Fatalf("member off = %d %q, want 200 interactive false", code, out)
 	}
 	if fx.stored(t) {
 		t.Fatal("the member's request left interactive on")

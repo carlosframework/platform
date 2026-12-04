@@ -96,10 +96,15 @@ func (s *Store) SetClaimAppPlacement(accountID int64, app, appID, op, target str
 }
 
 // TrashClaimAppRow is TrashAppRow bound to the incarnation: the marker's
-// clock, the temporary row's early-purge window, first trash wins.
+// clock, the temporary row's early-purge window, first trash wins. Like
+// any trash it cancels the app's live passkey approvals in the same
+// transaction (trashWithApprovals); none exist on a host-claim console,
+// which refuses interactive sessions.
 func (s *Store) TrashClaimAppRow(accountID int64, app, appID string, at time.Time) (bool, error) {
 	sec := at.Unix()
-	return s.changed(`UPDATE apps SET deleted_at = ?,
+	// TrashClaimAppRow's signature takes no context, so its local
+	// statements run detached, as the single UPDATE it replaced did.
+	return s.trashWithApprovals(context.Background(), accountID, app, `UPDATE apps SET deleted_at = ?,
   purge_for   = CASE WHEN expires_at > 0 THEN ? ELSE 0 END,
   purge_after = CASE WHEN expires_at > 0 THEN ? ELSE 0 END
 WHERE account_id = ? AND app = ? AND app_id = ? AND deleted_at = 0 AND linked_link_id = ''`,
@@ -138,9 +143,12 @@ WHERE account_id = ? AND app = ? AND app_id = ? AND deleted_at = ?`,
 
 // MarkClaimAppRetired hides a row whose incarnation a completed purge
 // retired, so PurgeClaimAppRow's deleted_at != 0 guard holds on a console
-// that never saw the marker.
+// that never saw the marker. Like any trash it cancels the app's live
+// passkey approvals in the same transaction (trashWithApprovals).
 func (s *Store) MarkClaimAppRetired(accountID int64, app, appID string, now time.Time) error {
-	_, err := s.db.Exec(`UPDATE apps SET deleted_at=? WHERE account_id=? AND app=? AND app_id=? AND deleted_at=0 AND linked_link_id=''`, now.Unix(), accountID, app, appID)
+	// MarkClaimAppRetired's signature takes no context, so its local
+	// statements run detached, as the single UPDATE it replaced did.
+	_, err := s.trashWithApprovals(context.Background(), accountID, app, `UPDATE apps SET deleted_at=? WHERE account_id=? AND app=? AND app_id=? AND deleted_at=0 AND linked_link_id=''`, now.Unix(), accountID, app, appID)
 	return err
 }
 
@@ -190,6 +198,11 @@ func (s *Store) PurgeClaimAppRow(ctx context.Context, accountID int64, app, appI
 	// Plans 4d: the app's lapse bookkeeping goes with its identity (Astra
 	// finding 6).
 	if _, err = tx.ExecContext(ctx, `DELETE FROM plan_lapse_items WHERE account_id=? AND app=?`, accountID, app); err != nil {
+		return err
+	}
+	// The incarnation's lifetime ended: its interactive policy and live
+	// approvals go too (interactivepolicy.go).
+	if err = forgetDeadLifetimesTx(ctx, tx, time.Now()); err != nil {
 		return err
 	}
 	return tx.Commit()

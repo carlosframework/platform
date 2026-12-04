@@ -340,6 +340,14 @@ var closedDoors = []string{
 	// instances. A credential the app holds must not open that for itself;
 	// turning it on is an account owner's act, in the handler.
 	"PUT /api/cli/apps/{account}/{app}/interactive",
+	// Its read (passkey gate spec §6.4, carlos apps interactive): a person's
+	// view of who approves a session; person only, as the PUT.
+	"GET /api/cli/apps/{account}/{app}/interactive",
+	// The poll door of a settings approval that PUT made (interactive
+	// passkey gate spec §6.3): it answers only the person's credential that
+	// asked, so no credential the app holds has any business there.
+	"GET /api/cli/apps/{account}/{app}/interactive/approvals/{id}",
+	"DELETE /api/cli/apps/{account}/{app}/interactive/approvals/{id}",
 	// The interactive session door (rootfs apps spec §5.10): a live shell
 	// into production data on one instance. People only, the run role
 	// included in the refusal: a credential the app holds must never open a
@@ -563,6 +571,14 @@ var demoOperatorDoors = []string{
 	"PUT /api/cli/system/demos/sandbox-intent",
 }
 
+// interactiveApprovalDoors are closed doors (in closedDoors) that a
+// host-claim console does not register: it refuses the interactive policy,
+// so it never makes a settings approval to poll.
+var interactiveApprovalDoors = []string{
+	"GET /api/cli/apps/{account}/{app}/interactive/approvals/{id}",
+	"DELETE /api/cli/apps/{account}/{app}/interactive/approvals/{id}",
+}
+
 // domainBuyDoors are closed doors (in closedDoors) that a host-claim console
 // does not register: buying domains is off there.
 var domainBuyDoors = []string{
@@ -711,7 +727,9 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 			roles := tc.hostClaim && tc.regionHA
 			if tc.hostClaim {
 				wantClosed = append(wantClosed, hostClaimDoors...)
-				wantClosed = slices.DeleteFunc(wantClosed, func(d string) bool { return slices.Contains(domainBuyDoors, d) || slices.Contains(domainCertDoors, d) })
+				wantClosed = slices.DeleteFunc(wantClosed, func(d string) bool {
+					return slices.Contains(domainBuyDoors, d) || slices.Contains(domainCertDoors, d) || slices.Contains(interactiveApprovalDoors, d)
+				})
 			}
 			if roles {
 				wantClosed = append(wantClosed, regionHADoors...)
@@ -1946,8 +1964,8 @@ func walkClosedDoors(t *testing.T, fx *consoleFixture, tok string) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 124 {
-		t.Errorf("walked %d closed doors, want all %d (and 124 today: three domain purchase doors, two domain transfer doors, the account's domains list, four saved-contact doors, the domain point door, the transfer resolve door, two managed admission doors, the fleet show door, two managed configuration doors, three environment ownership doors, instance-token, three door-key doors, the routes door, the regional placements write, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, seven fleets, the instance label door, the fleet secrets key door, the two person link doors (list and unlink), the share mint, the operator's share stop, the six home link doors, four services, two email credentials, email pause, the build probe, the swap policy, the copy count, the interactive setting, the interactive session door, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, eleven system doors, three deployment-wide antivirus, the PDF status door, the media status door, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, the canary retire (#1634), two release authorize doors, four store-entitlement doors, the store versioning setter, two account plan doors, three platform grant doors, two billing problem doors, the billing revenue and payments doors, the billing house door, three account subdomain doors, the subdomain inventory, the two certificate import doors (#1429), the two platform update hold doors (#1442), and the claimed source door)",
+	if seen != len(closedDoors) || seen != 127 {
+		t.Errorf("walked %d closed doors, want all %d (and 127 today: three domain purchase doors, two domain transfer doors, the account's domains list, four saved-contact doors, the domain point door, the transfer resolve door, two managed admission doors, the fleet show door, two managed configuration doors, three environment ownership doors, instance-token, three door-key doors, the routes door, the regional placements write, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, seven fleets, the instance label door, the fleet secrets key door, the two person link doors (list and unlink), the share mint, the operator's share stop, the six home link doors, four services, two email credentials, email pause, the build probe, the swap policy, the copy count, the interactive setting and its read, two interactive approval poll doors, the interactive session door, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, eleven system doors, three deployment-wide antivirus, the PDF status door, the media status door, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, the canary retire (#1634), two release authorize doors, four store-entitlement doors, the store versioning setter, two account plan doors, three platform grant doors, two billing problem doors, the billing revenue and payments doors, the billing house door, three account subdomain doors, the subdomain inventory, the two certificate import doors (#1429), the two platform update hold doors (#1442), and the claimed source door)",
 			seen, len(closedDoors))
 	}
 }

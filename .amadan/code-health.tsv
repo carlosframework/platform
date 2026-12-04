@@ -168,8 +168,6 @@ fatal	.	runAppsRegion	log.Fatal	4
 fatal	.	runAppsRegion	log.Fatalf	2
 fatal	.	runAppsRestore	log.Fatal	4
 fatal	.	runAppsRestore	log.Fatalf	2
-fatal	.	runAppsSet	log.Fatal	11
-fatal	.	runAppsSet	log.Fatalf	1
 fatal	.	runAppsShow	log.Fatal	6
 fatal	.	runAppsSourcePull	log.Fatal	5
 fatal	.	runAppsSourcePull	log.Fatalf	1

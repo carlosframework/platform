@@ -43,15 +43,30 @@ func newIxFx(t *testing.T, code string) *interactiveFx {
 	return fx
 }
 
+// ixWorld is newIxFx's world. Its shop has passkey approval off (an
+// owner's approved loosening, written straight to the policy table): these
+// are the door's tests from before the passkey gate, whose frames and rows
+// it must leave exactly as they were (passkey gate spec §11). The gate's
+// own tests start from newIxGatedFx.
 func ixWorld(t *testing.T, fx *interactiveFx) {
 	t.Helper()
 	ixPutRecord(t, fx, provision.Record{Host: ixHost, Channel: "stable", Region: "uk"})
 	if _, err := appconfig.SetInteractive(context.Background(), fx.rel, fx.acct, "shop", true); err != nil {
 		t.Fatal(err)
 	}
+	ixPasskeyOff(t, fx)
 	// Registered after the fixture, so it runs before the store closes and
 	// after every test connection's own cleanup has closed it.
 	t.Cleanup(func() { fx.srv.interactive.sessions.Wait() })
+}
+
+// ixPasskeyOff turns shop's passkey approval off, as an owner's approved
+// loosening does, straight in the policy table.
+func ixPasskeyOff(t *testing.T, fx *interactiveFx) {
+	t.Helper()
+	if err := fx.st.PutInteractivePolicy(context.Background(), fx.lifetime(t), InteractivePolicy{PasskeyOff: true}, "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // ixPutRecord writes (or overwrites) an instance record of bah's shop, as
@@ -309,6 +324,7 @@ func ixGet(t *testing.T, fx *interactiveFx, host, token string) (int, http.Heade
 // interactive-refused row (TestEveryRefusalWritesOneRefusedRow).
 func TestInteractiveRefusalsInOrder(t *testing.T) {
 	fx := newInteractiveFx(t, 7, "code-ix-order")
+	ixPasskeyOff(t, fx)
 	t.Cleanup(func() { fx.srv.interactive.sessions.Wait() })
 	ctx := context.Background()
 	s := fx.srv
@@ -571,6 +587,9 @@ func TestInteractiveRefusedWhenTheAppDisallows(t *testing.T) {
 	if code, out := fx.put(t, fx.owner, `{"interactive":true}`); code != http.StatusOK {
 		t.Fatalf("owner on = %d %s", code, out)
 	}
+	// Turning interactive on starts gated (passkey gate spec §6.2); this
+	// test is about the setting, so the owner's loosening lands again.
+	ixPasskeyOff(t, fx)
 	ws := ixStart(t, fx, fx.alice, ixOpenArgv())
 	ws.Close()
 	ixWaitEvents(t, fx, "interactive-end", 1)

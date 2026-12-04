@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/geo"
 	"github.com/carlosframework/platform/internal/geoip"
 	"github.com/carlosframework/platform/internal/release"
@@ -291,6 +292,15 @@ var claimReadProbes = map[string]claimProbe{
 
 	"route GET /api/cli/apps/{account}/{app}/door-keys": claimAPIRead(claimWorldDoorKey, "/api/cli/apps/bab/titogo/door-keys", `"label":"router"`),
 	"route GET /api/cli/apps/{account}/{app}/policy":    claimAPIRead(claimWorldPolicy, "/api/cli/apps/bab/titogo/policy", `"default_size":"small"`),
+	// The interactive sessions read: the world turns it on for titogo, so
+	// the answer names the stored value, and a host-claim console answers
+	// it alone (no passkey, owner_approval or limit_seconds).
+	"route GET /api/cli/apps/{account}/{app}/interactive": claimAPIRead(func(t *testing.T, cx *claimCase) {
+		t.Helper()
+		if _, err := appconfig.SetInteractive(context.Background(), cx.rel, "bab", "titogo", true); err != nil {
+			t.Fatal(err)
+		}
+	}, "/api/cli/apps/bab/titogo/interactive", `{"interactive":true}`),
 	"route GET /api/cli/apps/{account}/{app}/email": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.emailDeclared(t) },
 		"/api/cli/apps/bab/titogo/email", claimMailDomain),
 	"route GET /api/cli/apps/{account}/{app}/instances/{host}/email": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.instanceSenderWorld(t, true) },

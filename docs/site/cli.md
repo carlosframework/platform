@@ -230,7 +230,7 @@ box, after the first one has stayed up for ten seconds; it starts at 1. Any
 member of the app can change both, here or on the app's settings page in the
 console.
 
---interactive on lets any member open a terminal session on the app's instances with carlos run -it or carlos console. A session can read and change everything the instance can, so it is off until an owner turns it on. Any member can turn it off.
+`--interactive on` lets any member open a terminal session on the app's instances with `carlos run -it` or `carlos console`. A session can read and change everything the instance can, so it is off until an owner turns it on. Any member can turn it off. Each session also needs a passkey approval. [Interactive sessions](#interactive-sessions) below explains how that works and how to change it.
 
 ```sh
 carlos apps set shop --interactive on
@@ -270,6 +270,38 @@ On your own fleet, an app can also use 4g, 6g, 8g, 12g, 16g, 24g, 32g, 48g, 96g 
 After a size change, the command prints each box's memory committed to awake instances, out of its total. CPU and IO change at once. A larger size's memory applies when an instance next starts or is deployed. A smaller size applies only when the instance starts cold. Restart it to apply the new memory now. `carlos status --layout` shows the size each instance runs at.
 
 The console records a change, and the app's boxes apply it. A box that follows the deployment's change index does so within seconds; any other box within about 33 minutes. `carlos apps show` prints the egress allow, the app's size, and every instance with a size of its own. A `!` before an entry means one of the deployment's boxes now holds that address, or an address in that range.
+
+#### Interactive sessions
+
+Every terminal session, from `carlos run -it` or `carlos console`, needs a passkey approval in the console before it opens. This is on for every app with interactive sessions on, so a stolen CLI credential alone cannot open a shell on your instances. [carlos run](#carlos-run) shows what you see when you open one.
+
+Three settings change it:
+
+- `--interactive-passkey on|off`: whether each session needs a passkey approval. It is on unless an owner turns it off.
+- `--interactive-owner-approval on|off`: whether each session also needs another owner of the account to approve it with their passkey, after the person who asked. It needs passkey approval on and at least two owners.
+- `--interactive-limit <duration>|none`: how long a session may last, in whole minutes from `5m` to `6h`, such as `30m` or `2h`. `none` leaves the 6 hour maximum. A change applies from the next session.
+
+```sh
+carlos apps set shop --interactive-owner-approval on
+carlos apps set shop --interactive-limit 30m
+carlos apps set shop --interactive-passkey off
+```
+
+Any member can make sessions stricter: turn an approval on, or set or lower the limit. Making them less strict, by turning an approval off or raising or removing the limit, is for owners and needs the owner's passkey too. `carlos apps set` prints a link and a code, and waits up to 10 minutes while you approve the change in the console. `Ctrl-C` cancels it. Changes that make sessions less strict can only be made while interactive sessions are on.
+
+Turning interactive sessions on or off always turns passkey approval back on. Owner approval and the limit are kept. A deploy script that runs `carlos apps set <app> --interactive on` each time therefore turns approvals back on for an app an owner had turned them off for.
+
+Passkey approval requires a passkey sign-in. Each person approves their own session. Someone who signs in to the console with an email link cannot open a session or turn passkey approval off. The approve page explains this and offers only **That wasn't me**. An owner who signs in with a passkey can turn passkey approval off for the app. The person can also start signing in with a passkey. Any member can still turn interactive sessions off.
+
+After the console upgrade that brought this in, approval is on for every app that already had interactive sessions on. An older `carlos` is refused with a message telling you to update it with `carlos update`. Sessions need a terminal, so no unattended job is affected. Plain `carlos run`, without `-it`, needs no approval.
+
+#### carlos apps interactive
+
+Shows whether interactive sessions are on for an app, who approves each session, and how long a session may last. Any member of the app can run it. `carlos apps set` changes these settings.
+
+```sh
+carlos apps interactive shop
+```
 
 ### carlos ship
 
@@ -867,15 +899,25 @@ For a rootfs app the command after -- runs inside the instance's image and is fo
 
 On a customer fleet, the instance's box reaches the console for the run itself, so carlos run works there as it does on any other box.
 
-With -it, the command runs in a terminal session instead: what you type goes to it and its screen comes back, so a REPL or a shell works. The app must allow it first, with carlos apps set <app> --interactive on, which only an owner can do. A session ends when the command exits, after 30 minutes without a keystroke, after 6 hours, or soon after your connection drops. A deploy, a restart or a move of the instance ends it too. Ctrl-C and Ctrl-D go to the command. One session at a time per instance, beside any run. Who opened it, where, when it ended and how are in the audit log. What you type and what it prints are not kept.
+With `-it`, the command runs in a terminal session instead: what you type goes to it and its screen comes back, so a REPL or a shell works. The app must allow it first, with `carlos apps set <app> --interactive on`, which only an owner can do. A session ends when the command exits, after 30 minutes without a keystroke, at 6 hours or at the app's shorter limit, or soon after your connection drops. A deploy, a restart or a move of the instance ends it too. `Ctrl-C` and `Ctrl-D` go to the command. One session at a time per instance, beside any run. Who opened it, where, when it ended and how are in the audit log. What you type and what it prints are not kept.
 
 ```sh
 carlos run -it --app shop --instance shop.example.com -- bin/rails console
 ```
 
-carlos run exits with the command's own status, 128 plus the signal number when a signal ended it, 124 when it timed out, 125 when it was interrupted or the instance let go of it without a result, 130 when you cancelled it, 3 when the box refused it or did not pick it up within 60 seconds, and 2 when the console refused it.
+Before the session opens, you approve it with your passkey. `carlos` prints a link and a code:
 
-A session exits with the command's own status, 124 when it ended for lack of keystrokes or at 6 hours, 125 when it was interrupted or its box's connection dropped, 130 when you cancelled it before it started, 3 when the box refused it or none opened it within 60 seconds, 2 when the console refused it, and 1 when carlos lost its connection to the console.
+```text
+shop.example.com needs your approval to open this session.
+open https://console.example.com/sessions/approve?code=WXYZ-2345
+and check it shows WXYZ-2345; waiting up to 10 minutes; Ctrl-C cancels
+```
+
+Open the link in a browser signed in to the console, on this computer or another device such as your phone. Check that the page shows the same code, the app, the instance and the command, then approve with your passkey. If you did not ask for it, choose **That wasn't me**. With owner approval on, `carlos` then prints the same link and code again. Send them to another owner of the account, and the session opens once they approve it too. If nobody approves within 10 minutes, nothing opens. Run the command again for a fresh code. [Interactive sessions](#interactive-sessions) explains how an owner changes this.
+
+`carlos run` exits with the command's own status, 128 plus the signal number when a signal ended it, 124 when it timed out, 125 when it was interrupted or the instance let go of it without a result, 130 when you cancelled it, 3 when the box refused it or did not pick it up within 60 seconds, and 2 when the console refused it.
+
+A session exits with the command's own status, 124 when it ended for lack of keystrokes or at its time limit, 125 when it was interrupted or its box's connection dropped, 130 when you cancelled it before it started, 3 when the box refused it or none opened it within 60 seconds, 2 when the console refused it, and 1 when `carlos` lost its connection to the console.
 
 carlos logs shows when each run started, who asked for it and how it ended. The command's output is not kept there. A service's run reads "started by service ci", with the person it named, if any, marked as the service's statement.
 
@@ -956,6 +998,8 @@ Opens the console process your app's manifest declares, in a terminal session, a
 ```sh
 carlos console --app shop --instance shop.example.com
 ```
+
+It needs the same passkey approval before it opens, with the same link and code. See [carlos run](#carlos-run).
 
 ### carlos schedule
 

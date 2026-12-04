@@ -46,6 +46,9 @@ type fakeKeymail struct {
 	revoked    []string
 	sends      []sentMessage
 	exchanges  int
+	// pkceRefused counts exchanges refused for PKCE: no challenge captured
+	// for the code, or a verifier that does not hash to it.
+	pkceRefused int
 
 	// Step-up (stepup.go). reauth mirrors /.well-known/keymail's advertised
 	// capability; authTime is what the next exchange reports (zero = "this
@@ -151,8 +154,14 @@ func (f *fakeKeymail) handleToken(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, "code invalid, used, or expired")
 		return
 	}
-	f.expectCode = "" // single-use, burn-then-check manners
-	if f.challenge != "" && ChallengeS256(req.CodeVerifier) != f.challenge {
+	// The code and its challenge are single use together, burn-then-check
+	// manners. PKCE is enforced, not optional: an exchange with no captured
+	// challenge, or whose verifier does not hash to it, is refused, so a test
+	// that pairs a callback with the wrong attempt's verifier cannot pass.
+	challenge := f.challenge
+	f.expectCode, f.challenge = "", ""
+	if challenge == "" || ChallengeS256(req.CodeVerifier) != challenge {
+		f.pkceRefused++
 		jsonErr(w, http.StatusBadRequest, "PKCE verification failed")
 		return
 	}
@@ -596,6 +605,50 @@ func TestExchangePKCEMismatch(t *testing.T) {
 	_, _, err := km.Exchange(context.Background(), "code-1", "a-different-verifier")
 	if err == nil || !strings.Contains(err.Error(), "PKCE") {
 		t.Fatalf("err = %v, want PKCE failure surfaced", err)
+	}
+}
+
+// TestFakeKeymailEnforcesPKCE pins the fake's PKCE check, which the step-up
+// binding tests lean on: an exchange is refused unless a challenge was
+// captured for its code and the verifier hashes to it, and a challenge is
+// spent with its code, so a stale one cannot vouch for a later exchange.
+func TestFakeKeymailEnforcesPKCE(t *testing.T) {
+	fk := newFakeKeymail(t, "paul@keymail.dev")
+	km := NewKeymail(fk.srv.URL, "https://platform.carlosframework.com")
+	km.SetSigningKey(testSigningKey(t))
+	ctx := context.Background()
+	verifier, _ := NewVerifier()
+	other, _ := NewVerifier()
+
+	// exchange arms the fake with code and, unless challenge is "-", that
+	// challenge ("" arms none), then reports whether the exchange succeeded
+	// and whether the fake refused it for PKCE.
+	exchange := func(challenge, code, v string) (ok, pkce bool) {
+		fk.mu.Lock()
+		if challenge != "-" {
+			fk.challenge = challenge
+		}
+		fk.expectCode = code
+		before := fk.pkceRefused
+		fk.mu.Unlock()
+		_, _, err := km.Exchange(ctx, code, v)
+		fk.mu.Lock()
+		defer fk.mu.Unlock()
+		return err == nil, fk.pkceRefused == before+1
+	}
+	if ok, pkce := exchange("", "code-none", verifier); ok || !pkce {
+		t.Fatalf("no challenge captured: ok %v, PKCE refusal %v; want a PKCE refusal", ok, pkce)
+	}
+	if ok, pkce := exchange(ChallengeS256(verifier), "code-wrong", other); ok || !pkce {
+		t.Fatalf("another verifier: ok %v, PKCE refusal %v; want a PKCE refusal", ok, pkce)
+	}
+	if ok, pkce := exchange(ChallengeS256(verifier), "code-right", verifier); !ok || pkce {
+		t.Fatalf("the right verifier: ok %v, PKCE refusal %v; want success", ok, pkce)
+	}
+	// The challenge went with the code: a new code with no new challenge is
+	// refused even for the verifier that matched the old one.
+	if ok, pkce := exchange("-", "code-again", verifier); ok || !pkce {
+		t.Fatalf("a spent challenge: ok %v, PKCE refusal %v; want a PKCE refusal", ok, pkce)
 	}
 }
 

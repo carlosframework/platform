@@ -43,7 +43,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | apps-region | both | `apps region` | `GET /a/{sqid}/apps/{app}/settings`<br>`GET /a/{sqid}/apps/{app}/settings/{section}`<br>`POST /a/{sqid}/apps/{app}/region` |  |  |
 | apps-build-probe | gap | `apps build-probe` |  | [wp-settings](#wp-settings) |  |
 | apps-swap | both | `apps set [--swap,--swap-concurrency]` | `POST /a/{sqid}/apps/{app}/swap`<br>`GET /a/{sqid}/apps/{app}/settings/{section}` |  |  |
-| apps-interactive | gap | `apps set [--interactive]` |  | [wp-settings](#wp-settings) |  |
+| apps-interactive | gap | `apps set [--interactive,--interactive-passkey,--interactive-owner-approval,--interactive-limit]`<br>`apps interactive` |  | [wp-settings](#wp-settings) |  |
 | apps-copies | gap | `apps set [--copies]` |  | [wp-settings](#wp-settings) | The overview shows copy counts only. |
 | apps-update-defaults | gap | `apps set [--instance-control,--default-updates,--default-major,--default-channel]` |  | [wp-settings](#wp-settings) | Instance pages set updates one instance at a time. |
 | apps-delete | both | `apps delete` | `POST /a/{sqid}/apps/{app}/delete` |  |  |
@@ -304,7 +304,7 @@ Discussion #734.
 Discussion #735.
 
 - `apps-build-probe` (apps), CLI has `apps build-probe`
-- `apps-interactive` (apps), CLI has `apps set [--interactive]`
+- `apps-interactive` (apps), CLI has `apps set [--interactive,--interactive-passkey,--interactive-owner-approval,--interactive-limit]`, `apps interactive`
 - `apps-copies` (apps), CLI has `apps set [--copies]`
 - `apps-update-defaults` (apps), CLI has `apps set [--instance-control,--default-updates,--default-major,--default-channel]`
 - `channels-resign` (releases), CLI has `channels resign`
@@ -503,6 +503,7 @@ Discussion #1536.
 | browser-signin | auth |  | `GET /{$}`<br>`POST /auth/continue`<br>`GET /auth/email/link`<br>`POST /auth/email/link`<br>`POST /auth/email/code`<br>`GET /auth/signin`<br>`GET /auth/callback`<br>`GET /auth/confirm`<br>`POST /auth/signout` | Browser sign-in and sign-out. |
 | step-up | auth |  | `GET /auth/stepup/callback`<br>`POST /auth/email/stepup/code` | Re-authentication before a passkey action. |
 | cli-auth-doors | auth |  | `POST /auth/cli/start`<br>`POST /auth/cli/poll`<br>`GET /auth/cli`<br>`POST /auth/cli/approve`<br>`GET /auth/cli/whoami`<br>`POST /auth/cli/revoke`<br>`POST /auth/cli/accounts` | The browser half of auth login and the identity doors the CLI calls (whoami, logout, accounts create). |
+| session-approve | auth |  | `GET /sessions/approve`<br>`POST /sessions/approve` | The browser half of a passkey approval the CLI asks for: a console or run -it session, or a loosening of an app's interactive settings. |
 
 ### demo
 

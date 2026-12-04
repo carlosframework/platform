@@ -25,6 +25,7 @@ analytics	customer	-	-	-	-	-
 apps build-probe	customer	-	-	-	-	-
 apps create	customer	-	-	-	-	-
 apps delete	customer	-	-	-	-	-
+apps interactive	customer	-	-	-	-	-
 apps keep	customer	-	-	-	-	-
 apps list	customer	-	-	-	-	-
 apps place	customer	-	-	-	-	-

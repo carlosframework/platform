@@ -771,6 +771,11 @@ func (s *Store) migrateFeatures() error {
 		s.migrateDomains,
 		// Legal documents, letterhead and DPA acceptances (legal_store.go).
 		s.migrateLegal,
+		// The interactive session policy (interactivepolicy.go), keyed by
+		// apps.lifetime, for the same reason.
+		s.migrateInteractivePolicies,
+		// Its passkey approvals (sessionapprovals.go), for the same reason.
+		s.migrateSessionApprovals,
 		// Platform grants, pending customer mints and customer links
 		// (platform_store.go). Last: it alters accounts and cli_tokens, which
 		// migrate and migrateCLIAuth create.
@@ -2023,6 +2028,12 @@ func (s *Store) ReapAccount(accountID int64, now time.Time) error {
 			return err
 		}
 	}
+	// The reaped apps' lifetimes ended: their interactive policies and live
+	// approvals go with them (interactivepolicy.go). ReapAccount takes no
+	// context; materialization calls it with none to pass on.
+	if err := forgetDeadLifetimesTx(context.Background(), tx, now); err != nil {
+		return err
+	}
 	// Email history and settings are keyed by sqid (mailevents.go).
 	var sqid string
 	switch err := tx.QueryRow(`SELECT sqid FROM accounts WHERE id = ?`, accountID).Scan(&sqid); {
@@ -2347,9 +2358,12 @@ func (s *Store) appPlacementRow(ctx context.Context, accountID int64, app string
 // marker's deleted_at and purge_after is 3 days later (temporary static sites
 // spec §5). The window is bound to the marker's clock and to whether the row
 // was temporary when the marker was found; a permanent row gets 0 for both.
-func (s *Store) claimRawTrashAppRow(accountID int64, app string, now time.Time) error {
+//
+// The trash also cancels the app's live passkey approvals, in the same
+// transaction; its interactive policy stays with the row (spec §6.1).
+func (s *Store) claimRawTrashAppRow(ctx context.Context, accountID int64, app string, now time.Time) error {
 	at := now.Unix()
-	_, err := s.db.Exec(`UPDATE apps SET deleted_at = ?,
+	_, err := s.trashWithApprovals(ctx, accountID, app, `UPDATE apps SET deleted_at = ?,
   purge_for   = CASE WHEN expires_at > 0 THEN ? ELSE 0 END,
   purge_after = CASE WHEN demo_id != '' THEN ? WHEN expires_at > 0 THEN ? ELSE 0 END
 WHERE account_id = ? AND app = ? AND deleted_at = 0 AND linked_link_id = ''`,
@@ -2446,7 +2460,10 @@ func forgetAppTx(ctx context.Context, tx *sql.Tx, accountID int64, app string) e
 	if _, err := tx.ExecContext(ctx, `DELETE FROM plan_lapse_items WHERE account_id = ? AND app = ?`, accountID, app); err != nil {
 		return err
 	}
-	return nil
+	// The row's lifetime ended with it: its interactive policy and live
+	// approvals go too (interactivepolicy.go). The row is already deleted,
+	// so the dead lifetime is the one no row names.
+	return forgetDeadLifetimesTx(ctx, tx, time.Now())
 }
 
 // TrashedApp is one app in an account's Trash: past-tense on purpose, since a
@@ -2748,6 +2765,13 @@ LIMIT 1`, cliKindService, to, cliKindService, from, app).Scan(&collidingName)
 	if err := tx.QueryRow(`SELECT created_at FROM apps WHERE app = ? AND account_id = ?`, app, from).Scan(&createdAt); err != nil {
 		return err
 	}
+	// The app's live passkey approvals were asked in the source account:
+	// the move cancels them (spec §6.1). The row keeps its lifetime, so its
+	// interactive policy follows with no copy. MoveApp takes no context to
+	// pass on, like carryMailApp below.
+	if err := cancelNamedAppApprovalsTx(context.Background(), tx, from, app, approvalCancelMoved, time.Now()); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`UPDATE apps SET account_id = ? WHERE app = ? AND account_id = ?`,
 		to, app, from); err != nil {
 		return err
@@ -2874,6 +2898,13 @@ func (s *Store) renameAppIn(accountID int64, from, to string, undo bool) error {
 	}
 	if staleTokens > 0 {
 		return fmt.Errorf("console: %q still has app credentials from a previous app of that name — revoke them first", to)
+	}
+	// The app's live passkey approvals name it by its old name: the rename
+	// cancels them (spec §6.1). The row keeps its lifetime, so its
+	// interactive policy follows with no copy. RenameAppIn takes no context
+	// to pass on, like carryMailApp below.
+	if err := cancelNamedAppApprovalsTx(context.Background(), tx, accountID, from, approvalCancelRenamed, time.Now()); err != nil {
+		return err
 	}
 	if _, err := tx.Exec(`UPDATE apps SET app = ? WHERE account_id = ? AND app = ? AND deleted_at = 0`,
 		to, accountID, from); err != nil {
@@ -3265,6 +3296,11 @@ func (s *Store) PurgeExpired(now time.Time) error {
 	if _, err := s.db.Exec(`DELETE FROM email_challenges WHERE expires_at < ?`, now.Unix()); err != nil {
 		return err
 	}
+	// Step-up attempts and spent gestures (stepup_attempts.go). PurgeExpired
+	// takes no context: its write-path caller ignores the outcome.
+	if err := s.pruneStepUpAttempts(context.Background(), now); err != nil {
+		return err
+	}
 	s.PurgeCLIAuth(now)
 	return nil
 }
@@ -3638,7 +3674,7 @@ func (s *Store) TrashAppRow(accountID int64, app string, now time.Time) (claimRe
 }
 func (s *Store) TrashAppRowContext(claimContext context.Context, accountID int64, app string, now time.Time) (claimResult0 error) {
 	claimResult0 = s.withAutoAppSQL(claimContext, accountID, app, "sql.TrashAppRow", func(claimView *Store) error {
-		claimResult0 = claimView.claimRawTrashAppRow(accountID, app, now)
+		claimResult0 = claimView.claimRawTrashAppRow(claimContext, accountID, app, now)
 		return claimResult0
 	})
 	return

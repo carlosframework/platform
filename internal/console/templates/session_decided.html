@@ -1,0 +1,13 @@
+{{define "session_decided"}}{{template "top" .}}
+<section class="done" aria-labelledby="done-title">
+  {{if .Done}}<span class="done-mark"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></span>{{end}}
+  <h1 id="done-title">{{.Title}}</h1>
+  <p class="done-lede">{{.Msg}}</p>
+  {{with .A}}<p class="done-room"><code>{{.UserCode}}</code></p>
+  <p class="done-room"><code>{{.App}}</code>{{if .Host}} · <code>{{.Host}}</code>{{end}}</p>{{end}}
+  <p class="done-actions">
+    <a class="btn btn-secondary" href="/settings">{{.C.SettingsLink}}</a>
+    <a class="btn" href="/">{{.C.HomeLink}}</a>
+  </p>
+</section>
+{{template "bottom" .}}{{end}}

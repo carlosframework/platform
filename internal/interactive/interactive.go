@@ -146,6 +146,12 @@ type Open struct {
 	Term    string   `json:"term"`
 	Cols    int      `json:"cols"`
 	Rows    int      `json:"rows"`
+	// Approve is 1 when the CLI can show a passkey approval prompt (Status
+	// StateApproval and StateOwnerApproval). A console that gates sessions on
+	// a passkey approval refuses an Open without it (RefusedApprovalNeeded);
+	// an older console ignores it. The console strips it before the box gets
+	// the Open.
+	Approve int `json:"approve,omitempty"`
 }
 
 var (
@@ -205,12 +211,24 @@ func (o Open) Check() error {
 // command runs.
 type Status struct {
 	State string `json:"state"`
+	// URL, Code and Expires come with StateApproval and StateOwnerApproval:
+	// the approve page's link (which carries the code), the code to compare,
+	// and when the approval lapses. Every other state leaves them out.
+	URL     string    `json:"url,omitempty"`
+	Code    string    `json:"code,omitempty"`
+	Expires time.Time `json:"expires,omitzero"`
 }
 
 const (
 	StateWaiting  = "waiting"
 	StateStarting = "starting"
 	StateStarted  = "started"
+	// StateApproval: the session waits for the requester's passkey
+	// approval in the console, at URL.
+	StateApproval = "approval"
+	// StateOwnerApproval: the requester approved, and the session now waits
+	// for another owner of the account, who approves at URL.
+	StateOwnerApproval = "owner-approval"
 )
 
 // End is a KindEnd frame, the last frame of a session: why it ended and,
@@ -244,6 +262,24 @@ const (
 const (
 	RefusedOff  = "off"
 	RefusedBusy = "busy"
+	// The passkey approval refusals. Each End carries the console's sentence
+	// in Detail, so a CLI that does not know the code prints it too.
+	//
+	// RefusedApprovalNeeded: the app needs a passkey approval per session
+	// and the Open did not say the CLI can show one (an older CLI).
+	RefusedApprovalNeeded = "approval-needed"
+	// RefusedApprovalDenied: the request was denied in the console.
+	RefusedApprovalDenied = "approval-denied"
+	// RefusedApprovalExpired: nobody approved it in time.
+	RefusedApprovalExpired = "approval-expired"
+	// RefusedApprovalUnavailable: no approval can be had now (the console
+	// cannot step up, or owner approval is on with one owner).
+	RefusedApprovalUnavailable = "approval-unavailable"
+	// RefusedApprovalLimit: too many approvals are waiting for this person.
+	RefusedApprovalLimit = "approval-limit"
+	// RefusedApprovalRevoked: authority changed while it waited (access,
+	// the credential, the instance, the console process, the settings).
+	RefusedApprovalRevoked = "approval-revoked"
 )
 
 // The run relay (Task 16, ruling R7): a fleet box carries one run over the

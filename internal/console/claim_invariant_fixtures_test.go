@@ -949,6 +949,11 @@ var claimFixtures = map[string]claimFixture{
 	// The backups door (member backups §1, #898).
 	"route GET /api/cli/apps/{account}/{app}/instances/{host}/backups": claimRead("reads the instance record and, off a host-claim console, lists its copy's files; writes nothing"),
 
+	// The interactive sessions read (apiinteractivesetting.go, passkey gate
+	// spec §6.4): on a host-claim console it reads config.json's interactive
+	// alone, never the console's policy row.
+	"route GET /api/cli/apps/{account}/{app}/interactive": claimRead("reads interactive from the app's config.json; a host-claim console reads no policy row and writes nothing"),
+
 	"route GET /api/cli/apps/{account}/{app}/door-keys":             claimRead("lists door keys"),
 	"route GET /api/cli/apps/{account}/{app}/edge-refs/{code}":      claimRead("reads one edge record and the mesh key to verify the code"),
 	"route GET /api/cli/apps/{account}/{app}/email":                 claimRead("reads the email record"),

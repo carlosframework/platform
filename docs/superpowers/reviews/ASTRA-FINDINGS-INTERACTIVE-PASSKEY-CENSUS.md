@@ -1,0 +1,12 @@
+Reviewer: Astra (codex exec -m gpt-6-astra, effort high, read-only), brief CODEX-REVIEW-BRIEF-INTERACTIVE-PASSKEY-CENSUS.md, tip 1600005726f9. Final answer verbatim below.
+
+Reviewed commit `1600005726f91c5cda28f1901f0033825feb985c` against the brief’s base.
+
+- **APPROVE — `sessionOpen`**: [interactive_cli.go:164–178](/home/paulca/.cache/platform-passkey-gate/interactive_cli.go:164). Adds constant `Approve = 1`; terminal reads and validation remain unchanged. The recorded `legacy / accepted-legacy` disposition remains valid.
+- **APPROVE — `type Open`**: [interactive.go:142–207](/home/paulca/.cache/platform-passkey-gate/internal/interactive/interactive.go:142). Adds an optional integer field without new reads or weaker validation. The console clears it at [apiinteractive.go:290–295](/home/paulca/.cache/platform-passkey-gate/internal/console/apiinteractive.go:290); the box retains normalization and validation at [interactive.go:472–492](/home/paulca/.cache/platform-passkey-gate/internal/host/interactive.go:472). Recorded disposition remains valid.
+- **APPROVE — envelope `.`**: Read [apps.go:161–186](/home/paulca/.cache/platform-passkey-gate/apps.go:161), [apps_interactive.go:40–118](/home/paulca/.cache/platform-passkey-gate/apps_interactive.go:40), [apps_swap.go:149–756](/home/paulca/.cache/platform-passkey-gate/apps_swap.go:149), [apps_updates.go:94–150](/home/paulca/.cache/platform-passkey-gate/apps_updates.go:94), and [interactive_cli.go:164–569](/home/paulca/.cache/platform-passkey-gate/interactive_cli.go:164), including their API, terminal and session callees. Changes remain CLI operations using existing authenticated transport; approval URLs are printed, polling paths are constructed locally, and no root trust boundary is weakened.
+- **APPROVE — envelope `internal/interactive`**: [interactive.go:142–282](/home/paulca/.cache/platform-passkey-gate/internal/interactive/interactive.go:142). Changes are additive wire fields and constants. Validation, execution selectors and limits remain unchanged; zero-valued additions preserve existing wire shapes.
+
+No findings. Confirmed no changes under `internal/host`. Static review only; no tests run, files edited or subagents spawned.
+
+READY

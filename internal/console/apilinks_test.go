@@ -1095,7 +1095,7 @@ func TestEveryAppDeleteRespectsLinked(t *testing.T) {
 		if life, err := fx.st.AppLife(OpsAccountID, "shop"); err != nil || life == nil || life.Trashed() || life.LinkID != l.id {
 			t.Fatalf("after a tombstone the linked row = %+v %v, want live and linked", life, err)
 		}
-		if err := fx.st.claimRawTrashAppRow(OpsAccountID, "shop", now); err != nil {
+		if err := fx.st.claimRawTrashAppRow(context.Background(), OpsAccountID, "shop", now); err != nil {
 			t.Fatal(err)
 		}
 		if err := fx.st.PurgeAppRow(OpsAccountID, "shop"); err != nil {
@@ -1125,7 +1125,7 @@ func TestEveryAppDeleteRespectsLinked(t *testing.T) {
 		if life := lifeOf(t, fx, "shop"); life == nil || life.Trashed() {
 			t.Fatalf("after the expiry pass the linked row = %+v", life)
 		}
-		if ok, err := fx.st.claimRawExpireAppRow(OpsAccountID, "shop", now); err != nil || ok {
+		if ok, err := fx.st.claimRawExpireAppRow(context.Background(), OpsAccountID, "shop", now); err != nil || ok {
 			t.Fatalf("ExpireAppRow on a linked row = %v %v, want no change", ok, err)
 		}
 	})

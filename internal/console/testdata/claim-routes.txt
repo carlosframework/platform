@@ -115,6 +115,7 @@ route GET /api/cli/apps/{account}/{app}/instances/{host}/rate-limit
 route GET /api/cli/apps/{account}/{app}/instances/{host}/runs
 route GET /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}
 route GET /api/cli/apps/{account}/{app}/instances/{host}/updates
+route GET /api/cli/apps/{account}/{app}/interactive
 route GET /api/cli/apps/{account}/{app}/ledgers
 route GET /api/cli/apps/{account}/{app}/ledgers/{ledger}/head
 route GET /api/cli/apps/{account}/{app}/logs

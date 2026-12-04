@@ -505,6 +505,14 @@ var routeDecls = []routeDecl{
 	{Pattern: "POST /auth/cli/poll", Handler: (*Server).handleCLIPoll},
 	{Pattern: "GET /auth/cli", Handler: (*Server).handleCLIApprovePage},
 	{Pattern: "POST /auth/cli/approve", Handler: (*Server).handleCLIApprove},
+	// The approve page of the interactive passkey gate (sessionapprove.go,
+	// spec §7.4): the browser half of a session or settings approval the
+	// CLI asks for. Plain doors, like the device page above: a session, CSRF
+	// on the POST, who-sees-what, then a step-up attempt bound to the row.
+	// Not on a host-claim console, which refuses interactive sessions and
+	// their settings, so holds no approval to decide.
+	{Pattern: "GET /sessions/approve", Gate: gateNoHostClaim, Handler: (*Server).handleSessionApprovePage},
+	{Pattern: "POST /sessions/approve", Gate: gateNoHostClaim, Handler: (*Server).handleSessionApprove},
 	{Pattern: "GET /settings", Handler: (*Server).handleCLITokens},
 	{Pattern: "GET /auth/cli/tokens", Build: func(s *Server) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
@@ -1110,6 +1118,18 @@ var routeDecls = []routeDecl{
 	// into production data, and a credential the app holds must not open
 	// that door for itself. Turning it on is an owner's act, in the handler.
 	{Pattern: "PUT /api/cli/apps/{account}/{app}/interactive", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInteractivePut},
+	// Its read, `carlos apps interactive` (passkey gate spec §6.4): any
+	// member, person only like the PUT. On a host-claim console it answers
+	// interactive alone: that console refuses every session and every
+	// policy write, so it holds no policy to report.
+	{Pattern: "GET /api/cli/apps/{account}/{app}/interactive", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInteractiveGet},
+	// The poll door of a settings approval the PUT made (interactive
+	// passkey gate spec §6.3): GET its state, DELETE cancels it. Person
+	// only, and answering only the credential that asked, by the hash on
+	// the row. Not on a host-claim console, which refuses the policy and so
+	// never makes one.
+	{Pattern: "GET /api/cli/apps/{account}/{app}/interactive/approvals/{id}", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInteractiveApproval},
+	{Pattern: "DELETE /api/cli/apps/{account}/{app}/interactive/approvals/{id}", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInteractiveApproval},
 	// The app policy (instance sizes and egress spec §6, apipolicy.go): the
 	// private addresses an app's instances may reach and the sizes they run
 	// at. The ZERO Set at the mux, so no service credential reaches either

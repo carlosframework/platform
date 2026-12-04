@@ -236,6 +236,10 @@ var claimWriterReasons = map[string]string{
 	"sql/domain_purchases":     "buying domains is off on a host-claim console: the buy doors are not registered and the purchase pass returns at once; TestBuyDoorsAbsentOnHostClaimConsole proves a live purchase is never advanced",
 	"bucket/PutFrom":           "the only console streaming caller is geoippublish.go, which writes deployment GeoIP blobs, not app state; app-prefixed fallback writes are checked by Put and the streaming new-door witness",
 
+	"sql/session_approvals": "interactive sessions refuse claims mode: the session door answers 409 (claimInteractiveUnsupportedMsg) before any row, " +
+		"the approvals sweep and console-start cancel return at once on a gated store, the app-lifecycle cancels match no rows there, " +
+		"and the claim gate refuses every session_approvals write (Refuse); TestSessionApprovalsClaimSQLRefused proves writes are denied even with an app permit",
+
 	"sql/media_jobs": "media conversion refuses claims mode (spec §11 A1): both media doors answer 503 claims_console before any row, " +
 		"StartMediaPass returns at once on a host-claim console, and the claim gate refuses every media_jobs write (Refuse); " +
 		"TestMediaJobsClaimSQLRefused proves writes are denied even with an app permit",

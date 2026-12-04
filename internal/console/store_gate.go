@@ -266,6 +266,12 @@ var claimSQLTables = map[string]claimSQLTable{
 	"record_retirements": {Sqid: "account", App: "app"},
 	"record_migrations":  {Sqid: "account", App: "app"},
 
+	// Passkey approvals (sessionapprovals.go). A host-claim console refuses
+	// every interactive session (claimInteractiveUnsupportedMsg), so it
+	// never writes a row; the lifecycle cancels match no rows there, and
+	// the sweep and the console-start cancel skip a gated store.
+	"session_approvals": {Account: "account_id", App: "app", Refuse: "interactive session approvals require claims mode off"},
+
 	// ---- not app-scoped: each with its reason ----
 	"sessions":            {NonApp: "browser sessions, keyed by token hash and address"},
 	"users":               {NonApp: "people, keyed by address"},
@@ -297,6 +303,13 @@ var claimSQLTables = map[string]claimSQLTable{
 	"claim_sql_receipts":  {NonApp: "private SQL effect receipts and fences"},
 	"email_challenges":    {NonApp: "emailed sign-in and step-up links and codes in flight, keyed by id hash; carries no app column"},
 	"pending_actions":     {NonApp: "replay-by-token actions, keyed by token hash; carries no app column and re-enters the ordinary handlers"},
+	"step_up_attempts":    {NonApp: "passkey step-up attempts in flight, keyed by state hash and bound to a session; carries no app column"},
+	"spent_gestures":      {NonApp: "Keymail gestures a step-up callback accepted, keyed by address and auth_time; names no app"},
+	// interactivepolicy.go. Keyed by the app row's lifetime id, like
+	// app_stars; it carries no app column and no account. A host-claim
+	// console refuses every interactive session, so the policy is never read
+	// there.
+	"interactive_policies": {NonApp: "interactive session policy keyed by app lifetime; names no app or account, and a host-claim console refuses interactive sessions"},
 
 	"platform_grants":        {NonApp: "an account's platform grant and its generation, keyed by account; names no app"},
 	"platform_pending_mints": {NonApp: "customer account creates a platform has been promised, keyed by mint id and platform sqid; names no app"},
@@ -1934,6 +1947,12 @@ func (s *Store) claimGated() bool { return s.gate != nil }
 func OpenGated(path string) (*Store, error) {
 	return openGated(path, path, claimSQLTables, func(s *Store) error {
 		if err := s.migrate(); err != nil {
+			return err
+		}
+		// No live passkey approval survives into claim mode, where the gate
+		// refuses every approval write (sessionapprovals.go). Opening takes
+		// no context to pass on.
+		if err := s.endApprovalsForClaimMode(context.Background(), time.Now()); err != nil {
 			return err
 		}
 		if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS claim_loss_pages (
