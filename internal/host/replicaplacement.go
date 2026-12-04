@@ -67,6 +67,19 @@ func (w *replicaPlacementWorker) observe(rec provision.Record) {
 	w.pending[rec.Host] = old
 }
 
+// holds reports whether the worker has host pending, state a record
+// observation of host can clear (replicaWatched). A nil worker holds
+// nothing.
+func (w *replicaPlacementWorker) holds(host string) bool {
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_, ok := w.pending[host]
+	return ok
+}
+
 func (w *replicaPlacementWorker) tick() {
 	w.mu.Lock()
 	if w.stopped || w.busy || len(w.pending) == 0 {

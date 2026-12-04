@@ -75,7 +75,7 @@ func retentionPass(ctx context.Context, store release.Store, reports *boxReports
 			pins[k][rt.GoodVersion] = true
 		}
 	}
-	for k, protected := range pins {
+	for k, boxPins := range pins {
 		ret, err := release.GetRetention(ctx, store, k.acct, k.app)
 		if err != nil {
 			log.Printf("agent: retention %s/%s: %v", k.acct, k.app, err)
@@ -84,20 +84,8 @@ func retentionPass(ctx context.Context, store release.Store, reports *boxReports
 		if ret == nil {
 			continue
 		}
-		extra, err := settingsProtected(ctx, store, boxes, complete, time.Now(), k.acct, k.app)
-		if err != nil {
-			log.Printf("agent: retention %s/%s: pruning nothing this pass: %v", k.acct, k.app, err)
-			continue
-		}
-		for v := range extra {
-			protected[v] = true
-		}
-		eligible, err := release.PruneEligible(ctx, store, pub, k.acct, k.app, ret.Keep, time.Now(), protected)
-		if err != nil {
-			log.Printf("agent: retention %s/%s: %v", k.acct, k.app, err)
-			continue
-		}
-		if len(eligible) == 0 {
+		eligible, ok := retentionEligible(ctx, store, boxes, complete, pub, k.acct, k.app, ret.Keep, boxPins)
+		if !ok || len(eligible) == 0 {
 			continue
 		}
 		deleted := 0
@@ -418,4 +406,77 @@ func settingsProtected(ctx context.Context, store release.Store, boxes []status.
 		}
 	}
 	return out, nil
+}
+
+// retentionEligible is what one app's turn may delete: PruneEligible with
+// this box's pins and settingsProtected's extra protections, or ok false
+// (logged) when either refuses.
+//
+// PruneEligible is called once, with the pins only (S3 polling part 4,
+// spec §3.2): an empty answer ends the turn before settingsProtected, so
+// an app with nothing to prune reads none of its records, slots or box
+// report verdicts. Otherwise the extra protections are taken out of the
+// answer. That is today's PruneEligible(pins ∪ extra) exactly:
+// PruneEligible only unions its alsoProtected into the protected set and
+// returns the unprotected valid versions in order (release/prune.go), so
+// an empty pins-only set stays empty. A PruneEligible error still reads
+// settingsProtected, so a refusal is logged in its place as today. The one
+// change is order: the version, channel and tag listings are read before
+// the records and reports, so a pass the reports refuse reads them too
+// (plan R3-4).
+//
+// Under provision.JudgeAllForced (the differential tests' baseline) it
+// runs today's order: settingsProtected first, then PruneEligible(pins ∪
+// extra).
+func retentionEligible(ctx context.Context, store release.Store, boxes []status.Box, complete bool, pub ed25519.PublicKey, acct, app string, keep int, pins map[string]bool) ([]string, bool) {
+	if provision.JudgeAllForced() {
+		extra, err := settingsProtected(ctx, store, boxes, complete, time.Now(), acct, app)
+		if err != nil {
+			log.Printf("agent: retention %s/%s: pruning nothing this pass: %v", acct, app, err)
+			return nil, false
+		}
+		for v := range extra {
+			pins[v] = true
+		}
+		eligible, err := release.PruneEligible(ctx, store, pub, acct, app, keep, time.Now(), pins)
+		if err != nil {
+			log.Printf("agent: retention %s/%s: %v", acct, app, err)
+			return nil, false
+		}
+		return eligible, true
+	}
+	eligible0, err := release.PruneEligible(ctx, store, pub, acct, app, keep, time.Now(), pins)
+	if err != nil {
+		// A failed PruneEligible says nothing about the prunable set, and
+		// today a refusal comes first (G2, Astra T8 R1): the refusal is
+		// logged when settingsProtected refuses, the prune error otherwise.
+		// Either way nothing is deleted.
+		if _, rerr := settingsProtected(ctx, store, boxes, complete, time.Now(), acct, app); rerr != nil {
+			log.Printf("agent: retention %s/%s: pruning nothing this pass: %v", acct, app, rerr)
+			return nil, false
+		}
+		log.Printf("agent: retention %s/%s: %v", acct, app, err)
+		return nil, false
+	}
+	if len(eligible0) == 0 {
+		return nil, true
+	}
+	extra, err := settingsProtected(ctx, store, boxes, complete, time.Now(), acct, app)
+	if err != nil {
+		log.Printf("agent: retention %s/%s: pruning nothing this pass: %v", acct, app, err)
+		return nil, false
+	}
+	return withoutProtected(eligible0, extra), true
+}
+
+// withoutProtected is eligible without the versions extra protects, in
+// order.
+func withoutProtected(eligible []string, extra map[string]bool) []string {
+	var out []string
+	for _, v := range eligible {
+		if !extra[v] {
+			out = append(out, v)
+		}
+	}
+	return out
 }

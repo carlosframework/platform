@@ -59,20 +59,29 @@ func (s *bucketShapedDirStore) ListDirs(ctx context.Context, prefix string) ([]s
 // edges files, metrics chunks and alerts. The store has the change index
 // on and counts requests; nothing written here is counted.
 type witnessWorld struct {
-	s     *bucketShapedDirStore
-	accts []string
-	apps  [][2]string // account, app
-	hosts []string
-	now   time.Time
+	s      *bucketShapedDirStore
+	accts  []string
+	apps   [][2]string // account, app
+	hosts  []string
+	now    time.Time
+	region string // every fixture record's region ("" by default)
 }
 
 func newWitnessWorld(t *testing.T) *witnessWorld {
+	t.Helper()
+	return newWitnessWorldIn(t, "", 0)
+}
+
+// newWitnessWorldIn is the witness fixture with its records in region,
+// plus remote records in another region, in apps of their own, that no
+// box row names (two per app, spread over the accounts).
+func newWitnessWorldIn(t *testing.T, region string, remote int) *witnessWorld {
 	t.Helper()
 	t.Setenv("CARLOS_HOST_CLAIM", "") // claims off: the appconfig and provision guards read the process env
 	root := t.TempDir()
 	d := release.NewDirStore(root)
 	d.EnableChangeIndex()
-	w := &witnessWorld{s: newBucketShapedDirStore(d), now: time.Now().UTC()}
+	w := &witnessWorld{s: newBucketShapedDirStore(d), now: time.Now().UTC(), region: region}
 	ctx := context.Background()
 	for i := range 4 {
 		id := int64(i + 1)
@@ -99,6 +108,11 @@ func newWitnessWorld(t *testing.T) *witnessWorld {
 	}
 	for i, tld := range []string{"net", "org"} {
 		w.box(t, "box-"+tld, fmt.Sprintf("203.0.113.%d", i+1), "."+tld)
+	}
+	for i := range remote {
+		acct, app := w.accts[(i/2)%len(w.accts)], fmt.Sprintf("far%02d", i/2+1)
+		host := fmt.Sprintf("web%d.%s.example.net", i%2, app)
+		w.recordIn(t, acct, app, host, "region-remote")
 	}
 	settleObjects(t, root, w.now.Add(-time.Hour))
 	w.s.wit.Reset()
@@ -136,9 +150,17 @@ func (w *witnessWorld) putJSON(t *testing.T, key string, v any) {
 // record writes host's instance record at incarnation 1 and its live slot.
 func (w *witnessWorld) record(t *testing.T, acct, app, host string) {
 	t.Helper()
+	w.recordIn(t, acct, app, host, w.region)
+	w.hosts = append(w.hosts, host)
+}
+
+// recordIn writes host's record in region and its live slot; the host is
+// not one of the box's (w.hosts).
+func (w *witnessWorld) recordIn(t *testing.T, acct, app, host, region string) {
+	t.Helper()
 	ctx := context.Background()
 	rec := provision.Record{Schema: 1, Host: host, Slug: strings.SplitN(host, ".", 2)[0], Account: acct, App: app,
-		Channel: "stable", CreatedAt: w.now, Incarnation: 1}
+		Region: region, Channel: "stable", CreatedAt: w.now, Incarnation: 1}
 	if err := provision.CreateRecord(ctx, w.s, rec); err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +168,6 @@ func (w *witnessWorld) record(t *testing.T, acct, app, host string) {
 	if _, err := provision.WriteHostIncarnation(ctx, w.s, host, slot, ""); err != nil {
 		t.Fatal(err)
 	}
-	w.hosts = append(w.hosts, host)
 }
 
 // box publishes box's status, naming the build state of every fixture
@@ -253,9 +274,38 @@ func TestRequestWitnessReconcileAndMovesIdle(t *testing.T) {
 		t.Fatal("fixture: the moves pass found move work")
 	}
 	requestwitness.Require(t, "moves idle", got, map[string]int{
-		"GetObject control": 1,  // the change index poll
-		"GetObject slots":   40, // baseline 2026-11-27; part 4 lowers slots
+		"GetObject control": 1, // the change index poll
+		// No fixture record carries a move, so the idle check judges none
+		// (movesIdleSelector, part 4); the baseline 2026-11-27 was 40.
 	})
+}
+
+// A regional box (S3 polling part 4, spec §3.1): the witness fixture's 40
+// records in the box's region and 20 more in another region, in apps of
+// their own, with no row here. The agent's pass judges the box's own
+// records only: warm slot GETs fall from 60 to 40. (Every record of the
+// fixture above is local, so its reconcile pin stays 40.)
+func TestRequestWitnessReconcileRegionalBox(t *testing.T) {
+	w := newWitnessWorldIn(t, "region-a", 20)
+	_, cfg := witnessArm(t, w)
+	cfg.Region = "region-a"
+	reg := restartTestRegistry(t)
+	ctx := context.Background()
+
+	got := witnessColdWarm(t, w, true, func() {
+		if err := reconcileSerialized(ctx, w.s, reg, cfg); err != nil {
+			t.Fatal(err)
+		}
+	})
+	requestwitness.Require(t, "reconcile, regional box", got, map[string]int{
+		"GetObject control": 1,  // the change index poll
+		"GetObject slots":   40, // the box's own records; today 60
+	})
+	for _, h := range w.hosts {
+		if rt, err := reg.Get(h); err != nil || rt == nil {
+			t.Fatalf("no route for %s: %v", h, err)
+		}
+	}
 }
 
 // The steering pass reads the edges files and the steered records through
@@ -290,18 +340,22 @@ func TestRequestWitnessRetention(t *testing.T) {
 	}
 	ctx := provision.WithLifetimes(context.Background(), judge)
 	reports := &boxReports{status: w.s}
-	// The retention pass lists records per app (appRecords), never by account.
+	// The retention pass lists records per app (appRecords), never by
+	// account, and only for an app with a version it could prune.
 	got := witnessColdWarm(t, w, false, func() {
 		if err := retentionPass(ctx, w.s, reports, pub, reg); err != nil {
 			t.Fatal(err)
 		}
 	})
+	// No app has a version to prune (none is shipped), so no app's records,
+	// and so no slot, are read (S3 polling part 4, Task 8): the instances/
+	// listings and record GETs left the apps rows, and the slot row went
+	// from 40 to 0 (re-measured 2026-12-01).
 	requestwitness.Require(t, "retention", got, map[string]int{
 		"ListObjectsV2 other": 2,  // status/boxes/ and fleets/
 		"GetObject other":     2,  // 2 box reports
-		"ListObjectsV2 apps":  80, // each app's instances/, releases/, channels/ and tags
-		"GetObject apps":      60, // each app's retention record and 2 instance records
-		"GetObject slots":     40, // baseline 2026-11-27; part 4 lowers slots
+		"ListObjectsV2 apps":  60, // each app's releases/, channels/ and tags/ (was 80 with instances/)
+		"GetObject apps":      20, // each app's retention record (was 60 with 2 instance records)
 	})
 }
 

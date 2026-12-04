@@ -117,6 +117,19 @@ func (w *replicaDeployWorker) Note(rec provision.Record) {
 	w.pending[rec.Host] = old
 }
 
+// holds reports whether the worker has host pending, state a record
+// observation of host can clear (replicaWatched). A nil worker holds
+// nothing.
+func (w *replicaDeployWorker) holds(host string) bool {
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_, ok := w.pending[host]
+	return ok
+}
+
 // tick starts one background Pass unless one is running; the fast tick
 // calls it and never waits on the console.
 func (w *replicaDeployWorker) tick() {

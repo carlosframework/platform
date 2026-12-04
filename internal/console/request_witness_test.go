@@ -233,15 +233,16 @@ func TestRequestWitnessRunSweep(t *testing.T) {
 		housekeeping bool
 		want         map[string]int
 	}{
+		// Between housekeeping passes only records with a run or a session
+		// marker are judged (part 4, Task 5): the fixture has none.
 		{false, map[string]int{
-			"GetObject control": 1,  // the change index poll
-			"GetObject slots":   40, // baseline 2026-11-27; part 4 lowers slots
+			"GetObject control": 1, // the change index poll
 		}},
 		// Warm, a day's full orphan sweep has run (cold), so only apps with a
 		// recent run start are listed: none here.
 		{true, map[string]int{
 			"GetObject control": 1,  // the change index poll
-			"GetObject slots":   40, // baseline 2026-11-27; part 4 lowers slots
+			"GetObject slots":   40, // a housekeeping pass judges every record
 		}},
 	} {
 		got := witnessColdWarm(t, w, true, func() {
@@ -258,19 +259,21 @@ func TestRequestWitnessRunSweep(t *testing.T) {
 	}
 }
 
-// The seeds pass with no snapshot anywhere: it judges every record from the
-// record view all the same.
+// The seeds pass with no snapshot anywhere and no record carrying a seed:
+// it has nothing to sweep, so it judges no record and reads no slot (part
+// 4, Task 6; the baseline 2026-11-27 was 40 slot GETs).
 func TestRequestWitnessSeedSweep(t *testing.T) {
 	w := newWitnessWorld(t)
 	got := witnessColdWarm(t, w, true, func() { w.fx.srv.seedsIteration(context.Background()) })
 	requestwitness.Require(t, "seed sweep", got, map[string]int{
-		"GetObject control": 1,  // the change index poll
-		"GetObject slots":   40, // baseline 2026-11-27; part 4 lowers slots
+		"GetObject control": 1, // the change index poll; no slot GETs
 	})
 }
 
 // The lifetime migration worker's idle walk: every record already has its
 // lifetime, so the pass attempts nothing, and it walks the bucket itself.
+// It judges only pre-lifetime bodies (part 4, Task 7), and there are none,
+// so it reads no slot (the baseline 2026-11-27 was 40 slot GETs).
 func TestRequestWitnessMigrationIdleWalk(t *testing.T) {
 	w := newWitnessWorld(t)
 	w.fx.srv.cfg.LifetimesMigrate = true
@@ -283,8 +286,7 @@ func TestRequestWitnessMigrationIdleWalk(t *testing.T) {
 		"ListObjectsV2 accounts": 1,  // accounts/
 		"GetObject accounts":     4,  // the account manifests
 		"ListObjectsV2 apps":     25, // apps/, each account's app directories and each app's instances/
-		"GetObject apps":         40, // every instance record
-		"GetObject slots":        40, // baseline 2026-11-27; part 4 lowers slots
+		"GetObject apps":         40, // every instance record; no slot GETs
 	})
 }
 

@@ -407,6 +407,11 @@ var copyInventory = map[string]map[string]int{
 		// create: buildClaim clears CreatedAt for PrepareInstance and copies
 		// back the CreatedAt it stamped.
 		"(*internal/console.Server).handleAPIInstanceCreate": 2,
+		// none: judgediff (the test-only differential harness, S3 polling
+		// part 4; no production file imports it,
+		// TestJudgediffNotImportedByProduction) sets Host on a fixture
+		// record to write a wrong-path body into a fresh test store.
+		"internal/provision/judgediff.Materialize": 1,
 	},
 	"literal": {
 		// create: the new record (2241); none: probes and reservations (7),
@@ -434,8 +439,16 @@ var copyInventory = map[string]map[string]int{
 		// none: a placeholder record (runtime only) to size a copies
 		// request when the app has no live instance; never written.
 		"(*internal/console.Server).copiesSizeRefusal": 1,
+		// none: judgediff's fixture record (test-only harness, see field),
+		// written only into a fresh test store.
+		"(internal/provision/judgediff.RecordSpec).Record": 1,
 	},
 	"whole": {
+		// none: judgediff's fixture records (test-only harness, see field):
+		// the record a fixture spec builds, and its copy for a wrong-path
+		// body, written only into a fresh test store.
+		"(internal/provision/judgediff.RecordSpec).Record": 1,
+		"internal/provision/judgediff.Materialize":         1,
 		// create: the record a create writes, built here. In
 		// handleAPIInstanceCreate also two probes of its shape (1967, 2026)
 		// and the record as created, read back (2594, 2601).

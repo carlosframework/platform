@@ -114,6 +114,11 @@ func (a *fixedAdmission) observe(f groupadmission.Facts) {
 	}
 	a.state.Observe(f)
 }
+
+// reconciledObserved reports whether startup admission has observed its
+// Reconciled fact (S3 polling part 4, rule 10): until it has, every
+// reconcile pass judges every record. No group admission: true.
+func (a *fixedAdmission) reconciledObserved() bool { return a == nil || a.state.Facts().Reconciled }
 func (a *fixedAdmission) applyRole(role boxroles.Role, known bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()

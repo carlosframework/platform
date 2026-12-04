@@ -245,6 +245,21 @@ type ReconcileConfig struct {
 	// whole pass, every forward row this box holds.
 	FleetOwners func() (map[string]string, error)
 
+	// JudgeSelected makes this pass judge only the records this box can act
+	// on (S3 polling part 4, spec §3.1; reconcileSelector): the rest are
+	// neither judged nor acted on, and the pass certifies nothing about the
+	// whole record set (Coverage.Certifies). Set only by the agent's
+	// reconcile (Task 3). False: every record is judged, exactly as before.
+	// HA ingress from the scan (HAIngress set) forces a full pass whatever
+	// this says (rule 8).
+	JudgeSelected bool
+	// ReplicaWatched answers whether a replica placement worker, deploy
+	// worker or the rollout manager holds per-host state for host (rule 5):
+	// such a host's records are judged on a filtered pass, so the record
+	// observation that clears that state (ReplicaObserved) still reaches it.
+	// Nil: none is.
+	ReplicaWatched func(host string) bool
+
 	// beforeHoldWrite is the tests' pause under the host's hold lock, just
 	// before holdExisting's conditional write (TestReconcileHoldWrite...).
 	// Nil in the agent.
@@ -264,7 +279,16 @@ type ReconcileConfig struct {
 // run, leave Complete empty.
 type ReconcileReport struct {
 	Complete map[string]bool
+	// Coverage is what the pass's instance scan judged (S3 polling part 4):
+	// a filtered pass (ReconcileConfig.JudgeSelected) skipped some records
+	// and certifies nothing about the whole set.
+	Coverage Coverage
 }
+
+// Certifies reports whether a pass that says complete may stand for the
+// whole record set: Coverage.Certifies, the one implementation. Admission's
+// gate (Task 3) asks it.
+func (r ReconcileReport) Certifies(complete bool) bool { return r.Coverage.Certifies(complete) }
 
 // InboundAny and InboundNone are the closed vocabulary ReconcileConfig.Inbound
 // is read against — the BOX's half of design §8's two independent halves (the
@@ -1207,9 +1231,19 @@ type recordScan struct {
 	fleet       map[string]Record
 	hosts       map[string]int
 	unreadHosts map[string]bool
+	// cov is what the scan judged (S3 polling part 4): with a selector
+	// (ReconcileConfig.JudgeSelected) the keys it skipped and the hosts none
+	// of whose keys it judged. A filtered scan certifies nothing about the
+	// whole set (Coverage.Certifies).
+	cov Coverage
 }
 
-func scanInstanceRecords(ctx context.Context, st release.Store, cfg ReconcileConfig, walk *WalkShare) (recordScan, error) {
+// scanInstanceRecords is the instance pass's record scan. sel, when not nil,
+// chooses the keys to judge (reconcileSelector): every body is read first,
+// then only the chosen keys are observed and checked; a skipped key touches
+// none of the scan's sets. Nil judges every key, a chunk at a time, exactly
+// as before.
+func scanInstanceRecords(ctx context.Context, st release.Store, cfg ReconcileConfig, walk *WalkShare, sel Selector) (recordScan, error) {
 	var ingress []Record
 	var departureRecords []DepartureHost
 	departureInvalid := false
@@ -1259,8 +1293,47 @@ func scanInstanceRecords(ctx context.Context, st release.Store, cfg ReconcileCon
 	if cfg.FleetOwners != nil {
 		fleet, hosts, unreadHosts = map[string]Record{}, map[string]int{}, map[string]bool{}
 	}
-	for _, part := range chunks(recordKeys) {
-		bodies := getEach(ctx, st, part)
+	// With a selector, every body is read first (a chunk at a time) and the
+	// selection is made from the listing before any slot is read; only the
+	// chosen keys are observed below, from their prefetched bodies. Without
+	// one, each chunk is read and judged in turn, as it always was.
+	var prefetched map[string]fetched
+	judgedKeys := recordKeys
+	var cov Coverage
+	if sel != nil {
+		prefetched = make(map[string]fetched, len(recordKeys))
+		listed := make([]ListedRecord, 0, len(recordKeys))
+		for _, part := range chunks(recordKeys) {
+			for key, b := range getEach(ctx, st, part) {
+				prefetched[key] = b
+			}
+			for _, key := range part {
+				acct, app, host, _ := ParseRecordKey(key, known)
+				b := prefetched[key]
+				lr := ListedRecord{Key: key, Account: acct, App: app, Host: host, Raw: b.body, ETag: b.etag, ReadErr: b.err}
+				if b.err == nil {
+					lr.Rec, _ = decodeRecordAt(b.body, acct, app, host)
+				}
+				listed = append(listed, lr)
+			}
+		}
+		var judge map[string]bool
+		judge, cov = selectJudged(listed, sel)
+		judgedKeys = make([]string, 0, len(judge))
+		for _, key := range recordKeys {
+			if judge[key] {
+				judgedKeys = append(judgedKeys, key)
+			}
+		}
+	} else {
+		cov = newCoverage(len(recordKeys))
+		cov.Judged = len(recordKeys)
+	}
+	for _, part := range chunks(judgedKeys) {
+		bodies := prefetched
+		if bodies == nil {
+			bodies = getEach(ctx, st, part)
+		}
 		// One sequence per key: the prefetched read, then the judge's
 		// observation of it (the slot read after the record, in bounded
 		// rounds), then the checks below on the observation's record. A nil
@@ -1460,7 +1533,58 @@ func scanInstanceRecords(ctx context.Context, st release.Store, cfg ReconcileCon
 		}
 	}
 	return recordScan{ingress: ingress, observed: observed, departureRecords: departureRecords, departureInvalid: departureInvalid, recs: recs, protect: protect, readFailed: readFailed, known: known, stale: stale,
-		unread: unread, failedAccts: failedAccts, partial: partial, fleet: fleet, hosts: hosts, unreadHosts: unreadHosts}, nil
+		unread: unread, failedAccts: failedAccts, partial: partial, fleet: fleet, hosts: hosts, unreadHosts: unreadHosts, cov: cov}, nil
+}
+
+// instanceScan is the start of a Reconcile pass after passStart, extracted
+// from Reconcile for the code-health ratchet, order unchanged: the instance
+// scan, its Coverage into the report, HA ingress and the departure family
+// from it, then (when it read) the replica observations and the lifetime
+// index. scan is the pass's re-walk for a store (the snapshot pass's live
+// walks), selecting as the pass does.
+func (cfg ReconcileConfig) instanceScan(ctx context.Context, s release.Store, reg *registry.Registry) (sc recordScan, scan func(release.Store) (recordScan, error), err error) {
+	// The snapshot pass's live re-walks below list for themselves (nil);
+	// only the pass's own scan lists through its shared walk (liveWalk).
+	// On a filtered pass (JudgeSelected) each scan selects by the box's
+	// local state read just before it (passSelector); a live re-walk also
+	// judges every key the pass's own scan did not skip (rule 7'), so it
+	// re-decides from the bucket what that scan decided.
+	var scanned *Coverage
+	scan = func(st release.Store) (recordScan, error) {
+		return scanInstanceRecords(ctx, st, cfg, nil, cfg.passSelector(reg, scanned))
+	}
+	sc, err = scanInstanceRecords(ctx, s, cfg, cfg.liveWalk(s), cfg.passSelector(reg, nil))
+	if cfg.Report != nil {
+		cfg.Report.Coverage = sc.cov
+	}
+	if cfg.HAIngress != nil {
+		cfg.HAIngress(sc.ingress, sc.ingressError(err))
+	}
+
+	// A filtered scan certifies no whole set (Coverage.Certifies): the
+	// family is published incomplete.
+	cfg.Departures.family("instance", sc.departureRecords, sc.cov.Certifies(err == nil && !sc.departureInvalid && !sc.readFailed && !sc.partial && len(sc.unread) == 0 && len(sc.protect) == 0))
+	if err != nil {
+		return sc, scan, err
+	}
+	scanned = &sc.cov
+	if cfg.ReplicaObserved != nil && !cfg.DryRun && !sc.readFailed && !sc.partial {
+		for host, rec := range sc.observed {
+			if !sc.protect[host] && !sc.unread[rec.Account+"/"+rec.App] && replicaAssignmentAdmitted(rec) {
+				if rec.ReplicaAssignment == nil || (rec.Region == cfg.Region && cfg.inScope(rec.Region, rec.Pool, everywhereClass(rec))) {
+					cfg.ReplicaObserved(rec)
+				}
+			}
+		}
+	}
+	if cfg.Lifetimes != nil && !cfg.DryRun {
+		if sc.readFailed || sc.partial {
+			cfg.Lifetimes.Merge(sc.recs)
+		} else {
+			cfg.Lifetimes.Replace(sc.recs)
+		}
+	}
+	return sc, scan, nil
 }
 
 // passStart is the start of a Reconcile pass, extracted from Reconcile for
@@ -1504,37 +1628,11 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		cfg.Report.Complete = map[string]bool{}
 	}
 
-	// The snapshot pass's live re-walks below list for themselves (nil);
-	// only the pass's own scan lists through its shared walk (liveWalk).
-	scan := func(st release.Store) (recordScan, error) {
-		return scanInstanceRecords(ctx, st, cfg, nil)
-	}
-	sc, err := scanInstanceRecords(ctx, s, cfg, cfg.liveWalk(s))
-	if cfg.HAIngress != nil {
-		cfg.HAIngress(sc.ingress, sc.ingressError(err))
-	}
-
-	cfg.Departures.family("instance", sc.departureRecords, err == nil && !sc.departureInvalid && !sc.readFailed && !sc.partial && len(sc.unread) == 0 && len(sc.protect) == 0)
+	sc, scan, err := cfg.instanceScan(ctx, s, reg)
 	if err != nil {
 		return err
 	}
 	recs, protect, readFailed := sc.recs, sc.protect, sc.readFailed
-	if cfg.ReplicaObserved != nil && !cfg.DryRun && !sc.readFailed && !sc.partial {
-		for host, rec := range sc.observed {
-			if !sc.protect[host] && !sc.unread[rec.Account+"/"+rec.App] && replicaAssignmentAdmitted(rec) {
-				if rec.ReplicaAssignment == nil || (rec.Region == cfg.Region && cfg.inScope(rec.Region, rec.Pool, everywhereClass(rec))) {
-					cfg.ReplicaObserved(rec)
-				}
-			}
-		}
-	}
-	if cfg.Lifetimes != nil && !cfg.DryRun {
-		if readFailed || sc.partial {
-			cfg.Lifetimes.Merge(recs)
-		} else {
-			cfg.Lifetimes.Replace(recs)
-		}
-	}
 	// What the report will say (ReconcileReport): every app starts out
 	// unvouched-for, and a host counts only once its record is positively
 	// applied below. A dry run applies nothing.
@@ -1850,7 +1948,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				disputed[h] = true
 			}
 		}
-		return forwardView{fleet: sc.fleet, disputed: disputed, collide: collides(sc), trashFor: trashFor}
+		return forwardView{fleet: sc.fleet, disputed: disputed, collide: collides(sc), trashFor: trashFor, skipped: sc.cov.SkippedHosts}
 	}
 	fp := &forwardPhase{cfg: cfg, reg: reg, view: fwdView(sc, trashFor), whole: !sc.readFailed && !sc.partial}
 	if onSnapshot(s) {
@@ -2534,6 +2632,15 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			if rt.FleetBoxes != "" && (rt.Platform || rt.Canary) {
 				continue
 			}
+			// A filtered scan judged none of this host's listed keys: the
+			// row was not here when the scan selected (rule 2 selects every
+			// row's host), so another writer minted it since. This pass has
+			// no verdict for it and leaves it; the next selects it.
+			if sc.cov.SkippedHosts[rt.Host] && retirable(rt) {
+				log.Printf("provision: not removing %s: its row is newer than this pass's record selection; the next pass judges it", rt.Host)
+				pr.fail(rt.Account, rt.App)
+				continue
+			}
 			if rec, ok := sc.observed[rt.Host]; ok && (rec.ReplicaAssignment != nil || rt.FleetBoxes != "") {
 				if rec.ReplicaAssignment == nil {
 					if rt.Incarnation > rec.Incarnation {
@@ -2738,7 +2845,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		keep(recs, nil) // no removal this pass
 		return pr.fill(cfg.Report, recs)
 	}
-	cur := recordScan{observed: sc.observed, recs: recs, protect: protect, known: sc.known, stale: sc.stale, fleet: sc.fleet}
+	cur := recordScan{observed: sc.observed, recs: recs, protect: protect, known: sc.known, stale: sc.stale, fleet: sc.fleet, cov: sc.cov}
 	if !onSnapshot(s) {
 		retire(cur, trashFor, true)
 		return pr.fill(cfg.Report, recs)

@@ -293,12 +293,10 @@ func ListRecordsStrictJudged(ctx context.Context, s release.Store, j *LifetimeJu
 }
 
 // ListAllRecordsStrictJudged is ListAllRecordsStrict under a judge. A nil
-// judge is ListAllRecordsStrict.
+// judge is ListAllRecordsStrict. It is ListAllRecordsSelected with no
+// selector.
 func ListAllRecordsStrictJudged(ctx context.Context, s release.Store, j *LifetimeJudge) (recs []Record, unreadable map[string]bool, err error) {
-	if j == nil {
-		return ListAllRecordsStrict(ctx, s)
-	}
-	recs, _, unreadable, err = readAllRecordsJudged(ctx, s, j, true, nil)
+	recs, _, unreadable, _, err = ListAllRecordsSelected(ctx, s, j, true, nil, nil)
 	return recs, unreadable, err
 }
 
@@ -307,14 +305,7 @@ func ListAllRecordsStrictJudged(ctx context.Context, s release.Store, j *Lifetim
 // when it holds them, and a clean listing read here is kept in it. Every
 // record and slot is still read here. A nil w is ListAllRecordsStrictJudged.
 func ListAllRecordsStrictJudgedShared(ctx context.Context, s release.Store, j *LifetimeJudge, w *WalkShare) (recs []Record, unreadable map[string]bool, err error) {
-	if j == nil {
-		recs, _, unreadable, err = readAllRecords(ctx, s, true, w)
-		if err != nil {
-			return nil, nil, err
-		}
-		return recs, unreadable, nil
-	}
-	recs, _, unreadable, err = readAllRecordsJudged(ctx, s, j, true, w)
+	recs, _, unreadable, _, err = ListAllRecordsSelected(ctx, s, j, true, w, nil)
 	return recs, unreadable, err
 }
 
@@ -323,10 +314,7 @@ func ListAllRecordsStrictJudgedShared(ctx context.Context, s release.Store, j *L
 // unreadable observation makes it false. A nil judge is
 // ListAllRecordsTolerant.
 func ListAllRecordsTolerantJudged(ctx context.Context, s release.Store, j *LifetimeJudge) (recs []Record, complete bool, err error) {
-	if j == nil {
-		return ListAllRecordsTolerant(ctx, s)
-	}
-	recs, complete, _, err = readAllRecordsJudged(ctx, s, j, false, nil)
+	recs, complete, _, _, err = ListAllRecordsSelected(ctx, s, j, false, nil, nil)
 	return recs, complete, err
 }
 
@@ -334,27 +322,39 @@ func ListAllRecordsTolerantJudged(ctx context.Context, s release.Store, j *Lifet
 // goes in unreadable and leaves complete true, as it does there; complete is
 // false only for an unreadable observation or a partial listing. It lists
 // through w (nil: lists itself).
-func readAllRecordsJudged(ctx context.Context, s release.Store, j *LifetimeJudge, strict bool, w *WalkShare) (recs []Record, complete bool, unreadable map[string]bool, err error) {
+//
+// A nil sel is the walk as it always was: a chunk at a time, j.Observe reads
+// each key's record then its slot, and the chunk is judged before the next
+// is read, so a strict walk failing in a chunk reads nothing past it (the
+// §3.3 readers' GETs, unchanged). A non-nil sel reads every listed body
+// first, a chunk at a time, then selectForWalk picks the keys to judge, and
+// the judge's ObserveWith runs on each selected key's prefetched body, a
+// chunk at a time, in key order: the record GET before its slot GET, and no
+// slot GET for a skipped key. The log lines and errors are the same either
+// way. cov is returned with a strict walk's error on a judged key too (the
+// selection was made); an error before the selection returns an empty
+// Coverage.
+func readAllRecordsJudged(ctx context.Context, s release.Store, j *LifetimeJudge, strict bool, w *WalkShare, sel Selector) (recs []Record, complete bool, unreadable map[string]bool, cov Coverage, err error) {
 	complete = true
 	unreadable = map[string]bool{}
 	known, failedAccts, err := w.accounts(ctx, s)
 	if err != nil {
-		return nil, false, nil, err
+		return nil, false, nil, Coverage{}, err
 	}
 	if readFailed := len(failedAccts) > 0; readFailed {
 		if strict {
-			return nil, false, nil, errors.New("provision: an account manifest could not be read cleanly — refusing to report a partial record set")
+			return nil, false, nil, Coverage{}, errors.New("provision: an account manifest could not be read cleanly — refusing to report a partial record set")
 		}
 		log.Printf("provision: an account manifest could not be read cleanly: that account's records are skipped")
 		complete = false
 	}
 	keys, partial, err := w.subtree(ctx, s, known, "instances/")
 	if err != nil {
-		return nil, false, nil, fmt.Errorf("provision: list apps: %w", err)
+		return nil, false, nil, Coverage{}, fmt.Errorf("provision: list apps: %w", err)
 	}
 	if partial {
 		if strict {
-			return nil, false, nil, errors.New("provision: an app's records could not be listed — refusing to report a partial record set")
+			return nil, false, nil, Coverage{}, errors.New("provision: an app's records could not be listed — refusing to report a partial record set")
 		}
 		log.Printf("provision: an app's records could not be listed: they are skipped")
 		complete = false
@@ -365,16 +365,9 @@ func readAllRecordsJudged(ctx context.Context, s release.Store, j *LifetimeJudge
 			recordKeys = append(recordKeys, key)
 		}
 	}
-	for _, part := range chunks(recordKeys) {
-		observations := make(map[string]Observation, len(part))
-		var mu sync.Mutex
-		forEach(part, func(key string) {
-			acct, app, host, _ := ParseRecordKey(key, known)
-			obs := j.Observe(ctx, s, acct, app, host)
-			mu.Lock()
-			observations[key] = obs
-			mu.Unlock()
-		})
+	// tally folds one judged chunk into recs, complete and unreadable, in key
+	// order; a strict walk's first unreadable observation is its error.
+	tally := func(part []string, observations map[string]Observation) error {
 		for _, key := range part {
 			_, _, host, _ := ParseRecordKey(key, known)
 			obs := observations[key]
@@ -386,7 +379,7 @@ func readAllRecordsJudged(ctx context.Context, s release.Store, j *LifetimeJudge
 			if !obs.Present || obs.Verdict == LifetimeUnreadable {
 				_, _, err := observationRecord(obs)
 				if strict {
-					return nil, false, nil, fmt.Errorf("provision: read record %s: %w", key, err)
+					return fmt.Errorf("provision: read record %s: %w", key, err)
 				}
 				log.Printf("provision: skipping record %s: unreadable: %v", key, err)
 				complete = false
@@ -397,6 +390,74 @@ func readAllRecordsJudged(ctx context.Context, s release.Store, j *LifetimeJudge
 			}
 			recs = append(recs, *obs.Rec)
 		}
+		return nil
 	}
-	return recs, complete, unreadable, nil
+	if sel == nil {
+		// Every key is judged (selectJudged with a nil sel, without the
+		// prefetch): read and judge a chunk, then the next.
+		cov = newCoverage(len(recordKeys))
+		cov.Judged = len(recordKeys)
+		for _, part := range chunks(recordKeys) {
+			observations := make(map[string]Observation, len(part))
+			var mu sync.Mutex
+			forEach(part, func(key string) {
+				acct, app, host, _ := ParseRecordKey(key, known)
+				obs := j.Observe(ctx, s, acct, app, host)
+				mu.Lock()
+				observations[key] = obs
+				mu.Unlock()
+			})
+			if err := tally(part, observations); err != nil {
+				return nil, false, nil, cov, err
+			}
+		}
+		return recs, complete, unreadable, cov, nil
+	}
+	listed := make([]ListedRecord, 0, len(recordKeys))
+	byKey := make(map[string]ListedRecord, len(recordKeys))
+	for _, part := range chunks(recordKeys) {
+		// Not getEach: that reads nothing under a context already done, and
+		// the per-key Observe the nil-sel walk makes always asks the store,
+		// so a store that ignores the context (DirStore) must answer alike.
+		bodies := make(map[string]fetched, len(part))
+		var mu sync.Mutex
+		forEach(part, func(key string) {
+			body, etag, err := s.Get(ctx, key)
+			mu.Lock()
+			bodies[key] = fetched{body: body, etag: etag, err: err}
+			mu.Unlock()
+		})
+		for _, key := range part {
+			acct, app, host, _ := ParseRecordKey(key, known)
+			b := bodies[key]
+			lr := ListedRecord{Key: key, Account: acct, App: app, Host: host, Raw: b.body, ETag: b.etag, ReadErr: b.err}
+			if b.err == nil {
+				lr.Rec, _ = decodeRecordAt(b.body, acct, app, host)
+			}
+			listed = append(listed, lr)
+			byKey[key] = lr
+		}
+	}
+	judge, cov := selectForWalk(listed, sel, strict)
+	var judgedKeys []string
+	for _, key := range recordKeys {
+		if judge[key] {
+			judgedKeys = append(judgedKeys, key)
+		}
+	}
+	for _, part := range chunks(judgedKeys) {
+		observations := make(map[string]Observation, len(part))
+		var mu sync.Mutex
+		forEach(part, func(key string) {
+			lr := byKey[key]
+			obs := j.ObserveWith(ctx, s, lr.Account, lr.App, lr.Host, lr.Raw, lr.ETag, lr.ReadErr)
+			mu.Lock()
+			observations[key] = obs
+			mu.Unlock()
+		})
+		if err := tally(part, observations); err != nil {
+			return nil, false, nil, cov, err
+		}
+	}
+	return recs, complete, unreadable, cov, nil
 }

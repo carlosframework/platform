@@ -20,6 +20,11 @@ import (
 	"github.com/carlosframework/platform/internal/status"
 )
 
+// rollout.Manager.ReplicaHeld reaches the activator through this anonymous
+// interface (S3 polling part 4, rule 5); a rename on the activator would
+// silently drop its replica policies and fences from ReplicaWatched.
+var _ interface{ ReplicaHeld(string) bool } = (*activator.Service)(nil)
+
 // The reason codes RolloutReport.Unavailable carries (zero-downtime deploys
 // spec §15, §8.4). They are codes, not member-facing text: plan 6 words
 // them.

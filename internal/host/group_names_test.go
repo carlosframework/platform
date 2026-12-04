@@ -623,7 +623,14 @@ var groupNameProducerInventory = map[string]string{
 	// H2 flat-tier: one log line's text ("the box's layout could not be
 	// decided"); no name derived, minted or published differently, same
 	// class.
-	"../provision/reconcile.go:Reconcile": "59d5c2a8a1a6f81a24f9c4df9ab21a30382a7d87ff6f237eea0344949fd8abe7",
+	// S3 polling part 4 (#336): the scan start moved unchanged into
+	// ReconcileConfig.instanceScan, which on the agent's filtered pass
+	// (JudgeSelected) judges only the records this box can act on, and the
+	// removal phase keeps a row whose host the filtered scan skipped. The
+	// filter changes which slots are read, not which names are produced: a
+	// judged record derives, mints and publishes the same names; a skipped
+	// one is one this box would not act on. No name-class consequence.
+	"../provision/reconcile.go:Reconcile": "fac84094c3b42b7d66f474f70429269611b4f5c69257b738a0d59a16eb0e7adc",
 	// Resident replicas use nested local paths; exact-route names and owners do not change.
 	"../provision/reconcile.go:RouteFor":                  "f42827f4faca3572837e627a694c72928048e245573c50a75c357a44be28bb8d",
 	"../provision/reconcile.go:mintHeld":                  "9fe4ad876c727af36cc06bd0105baf344748c61e6f21ced48e5288a323851344",

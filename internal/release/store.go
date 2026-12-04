@@ -502,6 +502,14 @@ type DirStore struct {
 	// Requests, when set, counts the S3 requests each call stands for (see
 	// RequestCounter); nil counts nothing. Set it before the store is shared.
 	Requests *RequestCounter
+
+	// GetHook, when set, runs first on every read (Get, Open and
+	// GetIfChanged, so a cache-validated GET cannot dodge it), and a non-nil
+	// error from it is the read's. Tests use it to fail chosen GETs and to
+	// record every key read without wrapping the store (a wrapper hides the
+	// optional interfaces DirStore implements). Set it before the store is
+	// shared; it may be called concurrently.
+	GetHook func(key string) error
 }
 
 func NewDirStore(root string) *DirStore { return &DirStore{root: root} }
@@ -540,8 +548,19 @@ func etagOf(body []byte) string {
 }
 
 func (d *DirStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if err := d.getHook(key); err != nil {
+		return nil, "", err
+	}
 	d.Requests.Count(opGetObject, key)
 	return d.getRaw(ctx, key)
+}
+
+// getHook runs GetHook, if set, for key.
+func (d *DirStore) getHook(key string) error {
+	if d.GetHook == nil {
+		return nil
+	}
+	return d.GetHook(key)
 }
 
 // getRaw is Get without the count, for the methods that stand for a
@@ -564,6 +583,9 @@ func (d *DirStore) getRaw(_ context.Context, key string) ([]byte, string, error)
 }
 
 func (d *DirStore) Open(_ context.Context, key string) (io.ReadCloser, string, error) {
+	if err := d.getHook(key); err != nil {
+		return nil, "", err
+	}
 	d.Requests.Count(opGetObject, key)
 	p, err := d.path(key)
 	if err != nil {
@@ -804,6 +826,9 @@ func (d *DirStore) listModRaw(prefix string) ([]KeyMod, error) {
 // GetIfChanged is Get, except an object whose content hash is etag is not
 // returned.
 func (d *DirStore) GetIfChanged(ctx context.Context, key, etag string) ([]byte, string, bool, error) {
+	if err := d.getHook(key); err != nil {
+		return nil, "", false, err
+	}
 	d.Requests.Count(opGetObject, key)
 	b, e, err := d.getRaw(ctx, key)
 	if err != nil {

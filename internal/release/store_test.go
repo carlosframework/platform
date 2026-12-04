@@ -443,3 +443,53 @@ func TestDirStorePutAt(t *testing.T) {
 		t.Fatalf("a lost condition: %v %v, want an error and no time", at, err)
 	}
 }
+
+// TestDirStoreGetHook: the hook runs before every read path (Get, Open and
+// GetIfChanged, so a cache-validated GET cannot dodge it) and its error is
+// the read's; a nil hook changes nothing (S3 polling part 4, Task 1).
+func TestDirStoreGetHook(t *testing.T) {
+	ctx := context.Background()
+	s := NewDirStore(t.TempDir())
+	body := []byte("one")
+	etag, err := s.Put(ctx, "a/b.json", body, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, tag, err := s.Get(ctx, "a/b.json"); err != nil || string(got) != "one" || tag != etag {
+		t.Fatalf("nil hook Get: %q %q %v", got, tag, err)
+	}
+	if rc, _, err := s.Open(ctx, "a/b.json"); err != nil {
+		t.Fatalf("nil hook Open: %v", err)
+	} else {
+		rc.Close()
+	}
+	if _, _, changed, err := s.GetIfChanged(ctx, "a/b.json", etag); err != nil || changed {
+		t.Fatalf("nil hook GetIfChanged: %v %v", changed, err)
+	}
+
+	boom := errors.New("injected")
+	var seen []string
+	s.GetHook = func(key string) error {
+		seen = append(seen, key)
+		if key == "a/b.json" {
+			return boom
+		}
+		return nil
+	}
+	if _, _, err := s.Get(ctx, "a/b.json"); !errors.Is(err, boom) {
+		t.Fatalf("Get: %v", err)
+	}
+	if _, _, err := s.Open(ctx, "a/b.json"); !errors.Is(err, boom) {
+		t.Fatalf("Open: %v", err)
+	}
+	if _, _, _, err := s.GetIfChanged(ctx, "a/b.json", etag); !errors.Is(err, boom) {
+		t.Fatalf("GetIfChanged with a matching etag: %v", err)
+	}
+	if _, _, err := s.Get(ctx, "a/missing.json"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a key the hook passes reads as before: %v", err)
+	}
+	want := []string{"a/b.json", "a/b.json", "a/b.json", "a/missing.json"}
+	if fmt.Sprint(seen) != fmt.Sprint(want) {
+		t.Fatalf("hook saw %v, want %v", seen, want)
+	}
+}

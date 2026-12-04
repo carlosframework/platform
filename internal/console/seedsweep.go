@@ -54,10 +54,12 @@ var seedsPassTimeout = 15 * time.Minute
 // the snapshot listing and before the record listing.
 // seedsPassBeforeAbort runs inside each abandonment's mutation, after the
 // record is read and before it is written, with the call's number (1, then
-// 2 on SetRecordSeed's retry).
+// 2 on SetRecordSeed's retry). seedsPassWalked runs after step 2's record
+// walk with the snapshots listed and what the walk returned.
 var (
 	seedsPassBetweenListings func()
 	seedsPassBeforeAbort     func(call int)
+	seedsPassWalked          func(snapshots int, recs []provision.Record, unreadable map[string]bool, cov provision.Coverage, err error)
 )
 
 // StartSeedsPass runs the seeds sweep now and every five minutes, until
@@ -134,7 +136,9 @@ func seedStale(seed *provision.SeedSource, now time.Time) bool {
 //     decided on a partial set. A host with a record that would not
 //     decode is unreadable; a host two records hold is ambiguous. Nothing
 //     of either is touched: no snapshot deleted, no seed abandoned or
-//     finished.
+//     finished. With step 1 empty and no record body carrying a seed, no
+//     record is judged and no slot read: steps 3 to 6 have nothing to
+//     decide (seedSweepSelector).
 //  3. The decisions, one per snapshot, from the two listings alone.
 //  4. Each stale seed abandoned by a CAS from the exact state read
 //     (provision.SeedAbortStale); the box rolls back its part.
@@ -210,7 +214,12 @@ func (s *Server) seedsPass(ctx context.Context, now time.Time) {
 	if len(snaps) == 0 {
 		src, _ = s.recordWalkStore(ctx, s.cfg.Releases)
 	}
-	recs, unreadable, err := provision.ListAllRecordsStrictJudged(ctx, src, provision.JudgeFrom(ctx))
+	// Judged all or nothing (seedSweepSelector): with no snapshot and no
+	// seed there is nothing to decide, so no slot is read.
+	recs, _, unreadable, cov, err := provision.ListAllRecordsSelected(ctx, src, provision.JudgeFrom(ctx), true, nil, seedSweepSelector(len(snaps)))
+	if seedsPassWalked != nil {
+		seedsPassWalked(len(snaps), recs, unreadable, cov, err)
+	}
 	if err != nil {
 		log.Printf("console: seeds pass: list records: %v (nothing swept this pass)", err)
 		jobFailed(ctx, fmt.Errorf("seeds pass: list records: %w (nothing swept this pass)", err))
@@ -322,6 +331,35 @@ func (s *Server) seedsPass(ctx context.Context, now time.Time) {
 			log.Printf("console: seeds pass: finish seed %s of %s: %v", rec.Seed.ID, rec.Host, err)
 			jobFailed(ctx, fmt.Errorf("seeds pass: finish seed %s of %s: %w", rec.Seed.ID, rec.Host, err))
 		}
+	}
+}
+
+// seedSweepSelector is the pass's record selection (S3 polling part 4,
+// spec §3.2), all or nothing. With any snapshot listed it is nil: every
+// record is judged, as a delete is proved by a record's absence. With none,
+// steps 3 to 6 act only on records whose body carries a Seed (step 3 needs
+// a snapshot or rec.Seed, steps 4 and 6 rec.Seed, and held matters only to
+// those), so when no listed body carries one no record is judged and no
+// slot is read. Any body that did not read or decode makes it judge every
+// key, as the strict walk does centrally (provision's selectForWalk), so
+// such a body's error and unreadable host stay exactly as today. The
+// selection certifies nothing about the whole set, and the pass asks it
+// nothing: no Coverage is consulted.
+func seedSweepSelector(snapshots int) provision.Selector {
+	if snapshots > 0 {
+		return nil
+	}
+	return func(listed []provision.ListedRecord) map[string]bool {
+		judge := map[string]bool{}
+		for _, lr := range listed {
+			if lr.Rec == nil || lr.Rec.Seed != nil {
+				for _, l := range listed {
+					judge[l.Key] = true
+				}
+				return judge
+			}
+		}
+		return judge
 	}
 }
 

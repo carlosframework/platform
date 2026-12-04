@@ -464,14 +464,41 @@ func (s *Server) incarnationMigrationPass(ctx context.Context) (ran bool, attemp
 	return ran, attempted
 }
 
+// migrationPassWalked, when set (a test seam), runs after the pass's record
+// walk with its Coverage and the candidates in the order the pass takes
+// them, before any candidate's locks.
+var migrationPassWalked func(cov provision.Coverage, candidates []provision.Record)
+
+// migrationSelector is the idle walk's judged selection (S3 polling part 4,
+// spec §3.2): the keys whose body has no lifetime yet (preLifetime:
+// Incarnation 0 and not retired, marked or not). The pass's candidates are
+// exactly the judged records that are preLifetime, and a record the judge
+// returns is its body, so a body that is not preLifetime is never one. A
+// body that did not read or decode is judged whatever this returns
+// (provision.selectJudged), as today.
+func migrationSelector(listed []provision.ListedRecord) map[string]bool {
+	out := map[string]bool{}
+	for _, lr := range listed {
+		if preLifetime(lr.Rec) {
+			out[lr.Key] = true
+		}
+	}
+	return out
+}
+
 // migratePreLifetimeRecords is one pass: at most migrationPassLimit records
 // with no lifetime yet (fieldless, or carrying a marker whose operation is
 // gone), oldest first, each under s.lockApp then the hostname lock,
 // admitted, and migrated unbound only while it still has no lifetime and no
 // slot for its hostname. It returns how many migrations it attempted: a
 // candidate skipped under its locks is not one.
+//
+// The walk judges only pre-lifetime bodies (migrationSelector, S3 polling
+// part 4 spec §3.2): the pass acts on nothing else, and re-observes each
+// candidate under its locks (classifyLocked) before acting. The tolerant
+// walk has no whole-set gate: complete and the Coverage go unused.
 func (s *Server) migratePreLifetimeRecords(ctx context.Context) (int, error) {
-	recs, _, err := provision.ListAllRecordsTolerantJudged(ctx, s.cfg.Releases, s.judge)
+	recs, _, _, cov, err := provision.ListAllRecordsSelected(ctx, s.cfg.Releases, s.judge, false, nil, migrationSelector)
 	if err != nil {
 		return 0, fmt.Errorf("list the records: %w", err)
 	}
@@ -488,6 +515,9 @@ func (s *Server) migratePreLifetimeRecords(ctx context.Context) (int, error) {
 		}
 		return provision.RecordKey(a.Account, a.App, a.Host) < provision.RecordKey(b.Account, b.App, b.Host)
 	})
+	if migrationPassWalked != nil {
+		migrationPassWalked(cov, candidates)
+	}
 	attempted := 0
 	for _, rec := range candidates {
 		if attempted == migrationPassLimit {
