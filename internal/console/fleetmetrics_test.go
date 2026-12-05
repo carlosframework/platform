@@ -3,6 +3,10 @@ package console
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"math"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -40,6 +44,7 @@ func fleetTenancyFixture(t *testing.T, fx *consoleFixture) {
 	if _, err := reg.CreateFleet(registry.Fleet{Name: "prod", Account: "cdef", Bucket: "prod-bucket"}); err != nil {
 		t.Fatal(err)
 	}
+	addFleetBox(t, reg, "prod", "box-a")
 	ctx := context.Background()
 	at := time.Now().UTC().Add(-time.Minute)
 	earlier := at.Add(-2 * time.Minute)
@@ -295,4 +300,192 @@ func within(got, want, frac float64) bool {
 		d = -d
 	}
 	return d <= want*frac
+}
+
+// TestAPIStatusInstancesSurvivesHostileFleetReadings: a fleet box is its
+// owner's hardware and can publish any number JSON allows. A CPU reading
+// past float32's range (infinite in the compact series), memory readings
+// and request counts whose sums overflow int64: the listing still answers
+// with every row, and every figure it gives is finite and non-negative
+// where the reading was.
+func TestAPIStatusInstancesSurvivesHostileFleetReadings(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-status-fleet-hostile")
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	tenancyFixture(t, fx)
+	reg, err := openRegistry(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.CreateFleet(registry.Fleet{Name: "prod", Account: "cdef", Bucket: "prod-bucket"}); err != nil {
+		t.Fatal(err)
+	}
+	addFleetBox(t, reg, "prod", "box-a")
+	ctx := context.Background()
+	at := time.Now().UTC().Add(-time.Minute)
+	huge, maxMem := 1e100, int64(math.MaxInt64)
+	unit := activator.ExecName("widgets.cdef.oncarlos.test")
+	var samples []metrics.Sample
+	for i := 3; i >= 1; i-- {
+		samples = append(samples, metrics.Sample{At: at.Add(-time.Duration(i) * time.Second), Units: map[string]metrics.UnitSample{
+			unit: {CPUFrac: &huge, MemBytes: &maxMem, Owner: &metrics.Owner{Account: "cdef", App: "widgets"}},
+		}})
+	}
+	fleetStore := release.NewPrefixStore(fx.rel, "fleets/prod/")
+	if err := metrics.WriteRaw(ctx, fleetStore, metrics.RawChunk{V: 1, Box: "box-a", Hour: metrics.HourOf(at), Samples: samples}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	putInstanceDay(t, fleetStore, "box-a", now.AddDate(0, 0, -1).Format("2006-01-02"), "cdef", "widgets", map[string]int64{"widgets.cdef.oncarlos.test": math.MaxInt64})
+	putInstanceDay(t, fleetStore, "box-a", now.Format("2006-01-02"), "cdef", "widgets", map[string]int64{"widgets.cdef.oncarlos.test": math.MaxInt64})
+
+	rows := statusInstanceRows(t, fx, token, "")
+	by := statusRowsByFleetUnit(rows)
+	if len(rows) != 4 {
+		t.Fatalf("rows = %d %+v, want the three platform rows and the fleet's one", len(rows), rows)
+	}
+	r := by[[3]string{"prod", "box-a", unit}]
+	for name, v := range map[string]*float64{"cpu_mean": r.CPUMean, "cpu_peak": r.CPUPeak, "requests_per_hour": r.RequestsPerHour} {
+		if v != nil && (math.IsInf(*v, 0) || math.IsNaN(*v) || *v < 0) {
+			t.Errorf("%s = %v, want a finite non-negative figure or none", name, *v)
+		}
+	}
+	if r.MemMean == nil || *r.MemMean < 0 || r.MemPeak == nil || *r.MemPeak != math.MaxInt64 {
+		t.Errorf("mem mean/peak = %v/%v, want a non-overflowed mean and the peak reading", r.MemMean, r.MemPeak)
+	}
+}
+
+// addFleetBox registers an active box in a fleet, with a token hash of its
+// own.
+func addFleetBox(t *testing.T, reg consoleRegistry, fleet, label string) {
+	t.Helper()
+	h := fmt.Sprintf("%064x", len(fleet)*1000+len(label)*10+int(label[len(label)-1]))
+	if err := reg.AddFleetBox(registry.FleetBox{Fleet: fleet, Label: label, TokenHash: h, Status: "active", AddedAt: time.Now().UnixNano()}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// writeFleetChunk writes one sample of units for a fleet box.
+func writeFleetChunk(t *testing.T, fx *consoleFixture, fleet, box string, units map[string]metrics.UnitSample) {
+	t.Helper()
+	at := time.Now().UTC().Add(-time.Minute)
+	if err := metrics.WriteRaw(context.Background(), release.NewPrefixStore(fx.rel, "fleets/"+fleet+"/"), metrics.RawChunk{
+		V: 1, Box: box, Hour: metrics.HourOf(at), Samples: []metrics.Sample{{At: at, Units: units}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAPIStatusInstancesSweepsOnlyRegisteredFleetBoxes (review round 1,
+// P2-2): the boxes read are the fleet's active boxes in the registry, not
+// whatever labels exist under its prefix. A fleet box can write under any
+// label in its fleet's prefix, and a detached box's last readings are old.
+func TestAPIStatusInstancesSweepsOnlyRegisteredFleetBoxes(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-status-fleet-registered")
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	fleetTenancyFixture(t, fx)
+	reg, err := openRegistry(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addFleetBox(t, reg, "prod", "box-gone")
+	if err := reg.SetFleetBoxStatus("prod", "box-gone", "detached"); err != nil {
+		t.Fatal(err)
+	}
+	cpu := 0.5
+	writeFleetChunk(t, fx, "prod", "box-invented", map[string]metrics.UnitSample{"invented.service": {CPUFrac: &cpu}})
+	writeFleetChunk(t, fx, "prod", "box-gone", map[string]metrics.UnitSample{"gone.service": {CPUFrac: &cpu}})
+
+	for _, r := range statusInstanceRows(t, fx, token, "") {
+		if r.Box == "box-invented" || r.Box == "box-gone" {
+			t.Errorf("row %+v from a box that is not an active registered box of its fleet", r)
+		}
+	}
+}
+
+// TestAPIStatusInstancesOversizeFleetChunk (review round 1, P2-2): a chunk
+// past the read cap is not read into memory; that box's hour is skipped and
+// the fleet's other boxes are still listed.
+func TestAPIStatusInstancesOversizeFleetChunk(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-status-fleet-oversize")
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	fleetTenancyFixture(t, fx)
+	reg, err := openRegistry(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addFleetBox(t, reg, "prod", "box-b")
+	defer func(old int64) { fleetChunkReadCap = old }(fleetChunkReadCap)
+	fleetChunkReadCap = 4 << 10
+	units := map[string]metrics.UnitSample{}
+	cpu := 0.1
+	for i := 0; i < 200; i++ {
+		units[fmt.Sprintf("filler-%03d.service", i)] = metrics.UnitSample{CPUFrac: &cpu}
+	}
+	writeFleetChunk(t, fx, "prod", "box-b", units)
+
+	status, body := getBearer(t, fx.ts.URL+"/api/cli/status/instances", token)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d %s", status, body)
+	}
+	var out struct {
+		Instances    []apiStatusInstance `json:"instances"`
+		FleetsUnread []string            `json:"fleets_unread"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatal(err)
+	}
+	var boxA bool
+	for _, r := range out.Instances {
+		if r.Box == "box-b" {
+			t.Errorf("row %+v read from a chunk past the cap", r)
+		}
+		boxA = boxA || (r.Fleet == "prod" && r.Box == "box-a")
+	}
+	if !boxA || len(out.FleetsUnread) != 0 {
+		t.Errorf("box-a listed %v, unread %v: want the fleet's other box listed and nothing unread", boxA, out.FleetsUnread)
+	}
+}
+
+// TestAPIStatusInstancesFleetUnitNameNotPrintable (review round 1, P2-3): a
+// fleet box names its units, and a name with control bytes would draw rows
+// of its own in the operator's terminal. It is listed unattributed, under
+// a quoted form with no control bytes in it.
+func TestAPIStatusInstancesFleetUnitNameNotPrintable(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-status-fleet-ctl")
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	fleetTenancyFixture(t, fx)
+	cpu := 0.2
+	evil := "carlos-exec@x.cdef.oncarlos.test\n" + "prod\tbox-a\tforged\x1b[2J"
+	evil = strings.NewReplacer(`\n`, "\n", `\t`, "\t", `\x1b`, "\x1b").Replace(evil)
+	writeFleetChunk(t, fx, "prod", "box-a", map[string]metrics.UnitSample{evil: {CPUFrac: &cpu, Owner: &metrics.Owner{Account: "cdef", App: "widgets"}}})
+
+	var found bool
+	for _, r := range statusInstanceRows(t, fx, token, "") {
+		for _, f := range []string{r.Unit, r.Host, r.Account, r.App} {
+			if strings.ContainsAny(f, "\n\t\x1b") {
+				t.Errorf("row %+v carries a control byte", r)
+			}
+		}
+		if r.Fleet == "prod" && strings.Contains(r.Unit, "forged") {
+			found = true
+			if !r.Unattributed || r.Account != "" {
+				t.Errorf("row %+v, want unattributed", r)
+			}
+		}
+	}
+	if !found {
+		t.Error("the reading was dropped; want it listed, quoted")
+	}
 }

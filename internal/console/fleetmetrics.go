@@ -28,6 +28,8 @@ package console
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"log"
 	"os"
 	"sort"
@@ -47,15 +49,38 @@ type fleetBoxMetrics struct {
 	View           BoxMetricsView
 }
 
-// fleetMetricsCache holds the last fleet sweep for metricsCacheTTL. Its
-// mutex IS held across the sweep: the one caller is an operator-only door,
-// so a second operator asking at the same moment waits for the first
-// sweep rather than starting another, and nothing a tenant loads ever
-// waits here. The sweep is bounded by metricsSweepTimeout.
+// fleetSweepTarget is one fleet to sweep: its owner and the labels of its
+// ACTIVE boxes in the registry. Only those boxes are read: a fleet box can
+// write under any label in its fleet's prefix, and a detached box's last
+// readings are history (review round 1, P2-2).
+type fleetSweepTarget struct {
+	Name, Account string
+	Labels        []string
+}
+
+// fleetChunkReadCap bounds one raw chunk read from a fleet's prefix. A box
+// writes about 100 KB an hour; the store door accepts up to 32 MiB a PUT.
+// A chunk past the cap is not read into memory and counts as an
+// unparsable one: that box's hour is skipped. A variable only so a test
+// can show it with a small chunk.
+var fleetChunkReadCap int64 = 4 << 20
+
+// fleetSweepFleets is how many fleets are swept at once, each with its own
+// metricsSweepTimeout, so one slow or crowded fleet cannot use up the
+// others' time.
+const fleetSweepFleets = 4
+
+// fleetMetricsCache holds the last fleet sweep: for metricsCacheTTL, or
+// boxReportFailTTL when a fleet could not be read, so a failure is retried
+// soon. Its mutex IS held across the sweep: the one caller is an
+// operator-only door, so a second operator asking at the same moment waits
+// for the first sweep rather than starting another, and nothing a tenant
+// loads ever waits here.
 type fleetMetricsCache struct {
 	mu     sync.Mutex
 	at     time.Time
-	key    string // the fleets the held sweep covered
+	ttl    time.Duration
+	key    string // the fleets and boxes the held sweep covered
 	boxes  []fleetBoxMetrics
 	unread []string
 	// chunks is each fleet's own chunk cache, so a fleet box never shares
@@ -63,61 +88,69 @@ type fleetMetricsCache struct {
 	chunks map[string]*chunkCache
 }
 
-// fleetsKey names a fleet list: a fleet created, deleted or handed to
-// another account since the held sweep makes the cache miss.
-func fleetsKey(fleets []registry.Fleet) string {
-	parts := make([]string, 0, len(fleets))
+// fleetSweepTargets is each fleet with its owner and active boxes, from the
+// registry. A fleet whose boxes cannot be listed, or whose name could not
+// make a safe prefix, is unread.
+func fleetSweepTargets(ctx context.Context, reg consoleRegistry, fleets []registry.Fleet) (targets []fleetSweepTarget, unread []string) {
 	for _, f := range fleets {
-		parts = append(parts, f.Name+"="+f.Account)
+		if !keySegment(f.Name) {
+			unread = append(unread, f.Name)
+			continue
+		}
+		boxes, err := reg.ListFleetBoxesContext(ctx, f.Name)
+		if err != nil {
+			log.Printf("console: fleet metrics %s: list boxes: %v", f.Name, err)
+			unread = append(unread, f.Name)
+			continue
+		}
+		t := fleetSweepTarget{Name: f.Name, Account: f.Account}
+		for _, b := range boxes {
+			if b.Status == "active" && keySegment(b.Label) {
+				t.Labels = append(t.Labels, b.Label)
+			}
+		}
+		sort.Strings(t.Labels)
+		targets = append(targets, t)
 	}
-	sort.Strings(parts)
-	return strings.Join(parts, ",")
+	sort.Slice(targets, func(i, j int) bool { return targets[i].Name < targets[j].Name })
+	sort.Strings(unread)
+	return targets, unread
 }
 
-// loadFleetMetrics is every listed fleet's boxes, swept for the last 48
-// hours, in fleet then box order. unread names each fleet whose metrics
-// could not be read; its boxes are left out whole rather than in part.
-func (s *Server) loadFleetMetrics(ctx context.Context, fleets []registry.Fleet) (boxes []fleetBoxMetrics, unread []string) {
+// fleetsKey names a sweep's targets: a fleet created, deleted or handed to
+// another account, or a box added or detached, since the held sweep makes
+// the cache miss.
+func fleetsKey(targets []fleetSweepTarget) string {
+	parts := make([]string, 0, len(targets))
+	for _, t := range targets {
+		parts = append(parts, t.Name+"="+t.Account+":"+strings.Join(t.Labels, ","))
+	}
+	return strings.Join(parts, ";")
+}
+
+// loadFleetMetrics is every target's boxes, swept for the last 48 hours, in
+// fleet then box order. unread names each fleet whose metrics could not be
+// read; its boxes are left out whole rather than in part.
+func (s *Server) loadFleetMetrics(ctx context.Context, targets []fleetSweepTarget) (boxes []fleetBoxMetrics, unread []string) {
 	if s.cfg.Releases == nil {
 		return nil, nil
 	}
 	c := &s.fleetMetrics
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	key := fleetsKey(fleets)
-	if !c.at.IsZero() && c.key == key && time.Since(c.at) < metricsCacheTTL {
+	key := fleetsKey(targets)
+	if !c.at.IsZero() && c.key == key && time.Since(c.at) < c.ttl {
 		return c.boxes, c.unread
 	}
-	sweepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), metricsSweepTimeout)
-	defer cancel()
 
 	if c.chunks == nil {
 		c.chunks = map[string]*chunkCache{}
 	}
 	listed := map[string]bool{}
-	sorted := append([]registry.Fleet(nil), fleets...)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
-	for _, f := range sorted {
-		if !keySegment(f.Name) {
-			// Not a name a prefix can be built from safely; the registry
-			// should never hold one.
-			unread = append(unread, f.Name)
-			continue
-		}
-		listed[f.Name] = true
-		chunks := c.chunks[f.Name]
-		if chunks == nil {
-			chunks = &chunkCache{}
-			c.chunks[f.Name] = chunks
-		}
-		views, err := sweepFleet(sweepCtx, release.NewPrefixStore(s.cfg.Releases, "fleets/"+f.Name+"/"), chunks)
-		if err != nil {
-			log.Printf("console: fleet metrics %s: %v", f.Name, err)
-			unread = append(unread, f.Name)
-			continue
-		}
-		for _, v := range views {
-			boxes = append(boxes, fleetBoxMetrics{Fleet: f.Name, Account: f.Account, View: v})
+	for _, t := range targets {
+		listed[t.Name] = true
+		if c.chunks[t.Name] == nil {
+			c.chunks[t.Name] = &chunkCache{}
 		}
 	}
 	for name := range c.chunks {
@@ -125,21 +158,71 @@ func (s *Server) loadFleetMetrics(ctx context.Context, fleets []registry.Fleet) 
 			delete(c.chunks, name)
 		}
 	}
-	c.at, c.key, c.boxes, c.unread = time.Now(), key, boxes, unread
+
+	views := make([][]BoxMetricsView, len(targets))
+	errs := make([]error, len(targets))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, fleetSweepFleets)
+	for i, t := range targets {
+		chunks := c.chunks[t.Name]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			// Each fleet its own deadline, detached from the request.
+			fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), metricsSweepTimeout)
+			defer cancel()
+			st := cappedChunkStore{release.NewPrefixStore(s.cfg.Releases, "fleets/"+t.Name+"/")}
+			views[i], errs[i] = sweepFleet(fctx, st, chunks, t.Labels)
+		}()
+	}
+	wg.Wait()
+	for i, t := range targets {
+		if errs[i] != nil {
+			log.Printf("console: fleet metrics %s: %v", t.Name, errs[i])
+			unread = append(unread, t.Name)
+			continue
+		}
+		for _, v := range views[i] {
+			boxes = append(boxes, fleetBoxMetrics{Fleet: t.Name, Account: t.Account, View: v})
+		}
+	}
+	c.at, c.key, c.boxes, c.unread, c.ttl = time.Now(), key, boxes, unread, metricsCacheTTL
+	if len(unread) > 0 {
+		c.ttl = boxReportFailTTL
+	}
 	return boxes, unread
 }
 
-// sweepFleet is sweepAll's box half over one fleet's prefix store: discovery,
-// then every box's 48h sweep, metricsSweepBoxes at a time. Any box failing
-// fails the fleet.
-func sweepFleet(ctx context.Context, st release.Store, chunks *chunkCache) ([]BoxMetricsView, error) {
-	names, etags, ok, err := discoverChunksIn(ctx, st)
-	if err != nil {
-		return nil, err
+// sweepFleet is one fleet's registered boxes, each listed under its own
+// raw/ prefix (never the whole fleet's) and swept for 48 hours,
+// metricsSweepBoxes at a time. A box with nothing listed is left out. Any
+// box failing fails the fleet.
+func sweepFleet(ctx context.Context, st release.Store, chunks *chunkCache, labels []string) ([]BoxMetricsView, error) {
+	var etags map[string]string
+	names := labels
+	if el, ok := st.(release.ETagLister); ok {
+		etags = map[string]string{}
+		names = nil
+		for _, label := range labels {
+			listed, err := el.ListETags(ctx, metricsBoxesPrefix+label+"/raw/")
+			if errors.Is(err, errors.ErrUnsupported) {
+				etags, names = nil, labels
+				break
+			}
+			if err != nil {
+				return nil, fmt.Errorf("list %s%s/raw/: %w", metricsBoxesPrefix, label, err)
+			}
+			for _, ke := range listed {
+				etags[ke.Key] = ke.ETag
+			}
+			if len(listed) > 0 {
+				names = append(names, label)
+			}
+		}
 	}
-	if ok {
-		chunks.keepOnly(names)
-	}
+	chunks.keepOnly(names)
 	views := make([]BoxMetricsView, len(names))
 	errs := make([]error, len(names))
 	var wg sync.WaitGroup
@@ -160,6 +243,37 @@ func sweepFleet(ctx context.Context, st release.Store, chunks *chunkCache) ([]Bo
 		}
 	}
 	return views, nil
+}
+
+// cappedChunkStore is a fleet's store for the sweep: Get streams the object
+// and reads no more than fleetChunkReadCap and one byte. A chunk past the
+// cap answers as the JSON null, which the sweep reads as a chunk with no
+// samples, the way it skips any unparsable chunk; the ETag is kept, so the
+// same object is not fetched again. Listings pass through.
+type cappedChunkStore struct{ release.Store }
+
+func (c cappedChunkStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	rc, etag, err := release.OpenObject(ctx, c.Store, key)
+	if err != nil {
+		return nil, "", err
+	}
+	defer rc.Close()
+	b, err := io.ReadAll(io.LimitReader(rc, fleetChunkReadCap+1))
+	if err != nil {
+		return nil, "", err
+	}
+	if int64(len(b)) > fleetChunkReadCap {
+		log.Printf("console: fleet metrics: %s is over %d bytes, skipped", key, fleetChunkReadCap)
+		return []byte("null"), etag, nil
+	}
+	return b, etag, nil
+}
+
+func (c cappedChunkStore) ListETags(ctx context.Context, prefix string) ([]release.KeyETag, error) {
+	if el, ok := c.Store.(release.ETagLister); ok {
+		return el.ListETags(ctx, prefix)
+	}
+	return nil, errors.ErrUnsupported
 }
 
 // statusRequestRates fills each tenant row's RequestsPerHour (#1716): the
@@ -199,7 +313,7 @@ func (s *Server) statusRequestRates(ctx context.Context, rows []apiStatusInstanc
 	defer cancel()
 	var (
 		mu     sync.Mutex
-		counts = map[dayKey]map[string]int64{}
+		counts = map[dayKey]map[string]float64{}
 		wg     sync.WaitGroup
 		sem    = make(chan struct{}, readConcurrency)
 	)
@@ -213,7 +327,10 @@ func (s *Server) statusRequestRates(ctx context.Context, rows []apiStatusInstanc
 			if k.fleet != "" {
 				st = release.NewPrefixStore(st, "fleets/"+k.fleet+"/")
 			}
-			got := map[string]int64{}
+			// Summed in float64: the counts come from the box (a fleet
+			// box's from its owner's hardware), and an int64 sum could
+			// wrap to a negative rate. A negative count is no count.
+			got := map[string]float64{}
 			for _, date := range dates {
 				key, err := usage.InstanceDayKey(k.box, date, k.account, k.app)
 				if err != nil {
@@ -233,7 +350,9 @@ func (s *Server) statusRequestRates(ctx context.Context, rows []apiStatusInstanc
 					continue
 				}
 				for host, c := range day.Instances {
-					got[host] += c.Requests
+					if c.Requests >= 0 {
+						got[host] += float64(c.Requests)
+					}
 				}
 			}
 			mu.Lock()
@@ -248,7 +367,7 @@ func (s *Server) statusRequestRates(ctx context.Context, rows []apiStatusInstanc
 		if !ok || r.Platform || r.Unattributed {
 			continue
 		}
-		rate := float64(n) / hours
+		rate := n / hours
 		r.RequestsPerHour = &rate
 	}
 }

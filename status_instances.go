@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -149,7 +150,7 @@ func printStatusInstancesWith(w io.Writer, rows []statusInstanceRow, account str
 			app = statusInstancesCopy.Unattributed
 		}
 		fmt.Fprintf(t, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			dashIfEmpty(r.Fleet), r.Box, statusRegionCell(r.Region, r.RegionName), dashIfEmpty(host), dashIfEmpty(r.Account), dashIfEmpty(app),
+			dashIfEmpty(textCell(r.Fleet)), textCell(r.Box), statusRegionCell(r.Region, r.RegionName), dashIfEmpty(textCell(host)), dashIfEmpty(textCell(r.Account)), dashIfEmpty(textCell(app)),
 			cpuCell(r.CPU), memCell(r.Mem),
 			cpuCell(r.CPUMean)+"/"+cpuCell(r.CPUPeak), memCell(r.MemMean)+"/"+memCell(r.MemPeak), rateCell(r.RequestsPerHour))
 	}
@@ -493,6 +494,16 @@ func cpuCell(v *float64) string {
 		return "—"
 	}
 	return fmt.Sprintf("%.3f", *v)
+}
+
+// textCell is a name the console passed on, fit for a table cell: as it
+// is when printable, else quoted in ASCII. Fleet boxes name their own
+// units, and a control byte in a cell would draw rows of its own (#1716).
+func textCell(s string) string {
+	if s == "" || cleanConsoleText(s, 512) != "" {
+		return s
+	}
+	return strconv.QuoteToASCII(s)
 }
 
 // rateCell renders requests per hour: whole numbers from 10 up, one decimal

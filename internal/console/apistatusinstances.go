@@ -61,7 +61,10 @@ import (
 	"math"
 	"net/http"
 	"sort"
+	"strconv"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/registry"
@@ -176,7 +179,10 @@ func (s *Server) handleAPIStatusInstances(w http.ResponseWriter, r *http.Request
 		jsonError(w, http.StatusBadGateway, "could not read the fleet list — try again")
 		return
 	}
-	fleetBoxes, fleetsUnread := s.loadFleetMetrics(r.Context(), fleets)
+	targets, fleetsUnread := fleetSweepTargets(r.Context(), reg, fleets)
+	fleetBoxes, sweptUnread := s.loadFleetMetrics(r.Context(), targets)
+	fleetsUnread = append(fleetsUnread, sweptUnread...)
+	sort.Strings(fleetsUnread)
 
 	want := r.URL.Query().Get("account")
 	rows := []apiStatusInstance{}
@@ -209,6 +215,15 @@ func (s *Server) handleAPIStatusInstances(w http.ResponseWriter, r *http.Request
 			// a fleet box's label may be a platform box's name too.
 			row := statusRowBase(fb.View, u)
 			row.Fleet = fb.Fleet
+			if !printableName(u.Unit) {
+				// The box names its units, and a name with control bytes
+				// would draw rows of its own in a terminal (review round 1,
+				// P2-3). Listed quoted, and nobody's.
+				row.Unit = strconv.QuoteToASCII(u.Unit)
+				markUnattributed(&row, "", row.Unit)
+				add(row)
+				continue
+			}
 			fleetStatusRow(&row, attrib.attribute(u.Unit, fb.View.latestOwner(u)), fb.Account, u.Unit, apps, localApps)
 			add(row)
 		}
@@ -274,17 +289,38 @@ func fleetStatusRow(row *apiStatusInstance, who unitOwnership, fleetAccount, uni
 	case who.class == unitTenant && fleetAccount != "" && who.owner.Account == fleetAccount:
 		row.Host, row.Account, row.App = who.host, who.owner.Account, who.owner.App
 		fillStatusApp(row, who.host, apps, localApps)
-	case who.class == unitPlatform:
+	case who.class == unitPlatform && fleetAccount != "":
 		row.Platform, row.Account = true, fleetAccount
 	default:
 		markUnattributed(row, who.host, unit)
 	}
 }
 
+// printableName reports whether a name a box chose is fit to show: valid
+// UTF-8, every rune printable, and no longer than any unit name needs.
+func printableName(s string) bool {
+	if len(s) > 512 || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if !unicode.IsPrint(r) {
+			return false
+		}
+	}
+	return true
+}
+
 // unitWindowStats is the mean and peak of u's swept readings, over the
 // samples tagged with the same tenant as its latest (or, latest untagged,
 // the untagged ones). Each figure is nil when no such sample has that
 // reading.
+//
+// The readings may come from a fleet box, which publishes any number JSON
+// allows (fleetmetrics.go's TRUST), and one figure the encoder cannot write
+// fails the whole listing. So a CPU reading that is not finite in the
+// compact float32 series (a float64 past its range) is skipped, and memory
+// is summed in float64 so a sum past int64 cannot wrap: the mean of
+// int64 readings is itself within int64, clamped against rounding.
 func unitWindowStats(b BoxMetricsView, u UnitRow) (cpuMean, cpuPeak *float64, memMean, memPeak *int64) {
 	n := len(u.cpu)
 	if n == 0 || len(u.mem) != n {
@@ -298,14 +334,15 @@ func unitWindowStats(b BoxMetricsView, u UnitRow) (cpuMean, cpuPeak *float64, me
 	var (
 		cpuSum, cpuMax float64
 		cpuN           int
-		memSum, memMax int64
-		memN           int64
+		memSum         float64
+		memMax         int64
+		memN           int
 	)
 	for i := 0; i < n; i++ {
 		if tagged && u.owner[i] != latest {
 			continue
 		}
-		if c := float64(u.cpu[i]); !math.IsNaN(c) {
+		if c := float64(u.cpu[i]); !math.IsNaN(c) && !math.IsInf(c, 0) {
 			cpuSum += c
 			if cpuN == 0 || c > cpuMax {
 				cpuMax = c
@@ -313,7 +350,7 @@ func unitWindowStats(b BoxMetricsView, u UnitRow) (cpuMean, cpuPeak *float64, me
 			cpuN++
 		}
 		if m := u.mem[i]; m >= 0 {
-			memSum += m
+			memSum += float64(m)
 			if memN == 0 || m > memMax {
 				memMax = m
 			}
@@ -322,10 +359,16 @@ func unitWindowStats(b BoxMetricsView, u UnitRow) (cpuMean, cpuPeak *float64, me
 	}
 	if cpuN > 0 {
 		mean := cpuSum / float64(cpuN)
-		cpuMean, cpuPeak = &mean, &cpuMax
+		if !math.IsInf(mean, 0) {
+			cpuMean = &mean
+		}
+		cpuPeak = &cpuMax
 	}
 	if memN > 0 {
-		mean := memSum / memN
+		mean := int64(math.MaxInt64)
+		if f := memSum / float64(memN); f < math.MaxInt64 {
+			mean = int64(f)
+		}
 		memMean, memPeak = &mean, &memMax
 	}
 	return cpuMean, cpuPeak, memMean, memPeak

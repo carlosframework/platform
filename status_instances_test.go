@@ -98,6 +98,22 @@ func TestPrintStatusInstancesShowsFleetAndWindow(t *testing.T) {
 	}
 }
 
+// TestPrintStatusInstancesQuotesControlBytes: a cell the console passes on
+// with a control byte in it prints quoted, so it cannot start a row or
+// move the cursor (#1716, review round 1).
+func TestPrintStatusInstancesQuotesControlBytes(t *testing.T) {
+	rows := []statusInstanceRow{{Fleet: "prod", Box: "box-a", Host: "x\nprod\tbox-a\tforged\x1b[2J", Unattributed: true}}
+	var buf bytes.Buffer
+	printStatusInstances(&buf, rows, "")
+	out := buf.String()
+	if strings.ContainsAny(out, "\t\x1b") || strings.Count(out, "\n") != 5 {
+		t.Errorf("control bytes reached the table:\n%q", out)
+	}
+	if !strings.Contains(out, `"x\nprod\tbox-a\tforged\x1b[2J"`) {
+		t.Errorf("want the host quoted:\n%s", out)
+	}
+}
+
 // TestPrintStatusLayoutRendersSortedAndMarksStale pins the CLI table for
 // `carlos status --layout` (R21): the approved heading, byte for byte; rows
 // sorted by box then host regardless of the order the door answered in; and
