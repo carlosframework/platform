@@ -26,7 +26,9 @@ package console
 // platform's.
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -37,6 +39,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/usage"
@@ -60,9 +63,9 @@ type fleetSweepTarget struct {
 
 // fleetChunkReadCap bounds one raw chunk read from a fleet's prefix. A box
 // writes about 100 KB an hour; the store door accepts up to 32 MiB a PUT.
-// A chunk past the cap is not read into memory and counts as an
-// unparsable one: that box's hour is skipped. A variable only so a test
-// can show it with a small chunk.
+// A chunk past the cap is not read into memory; it is refused like one
+// past the strict limits (fleetChunkStore). A variable only so a test can
+// show it with a small chunk.
 var fleetChunkReadCap int64 = 4 << 20
 
 // fleetSweepFleets is how many fleets are swept at once, each with its own
@@ -83,6 +86,9 @@ type fleetMetricsCache struct {
 	key    string // the fleets and boxes the held sweep covered
 	boxes  []fleetBoxMetrics
 	unread []string
+	// refused is "<fleet>/<box>" for each box with a chunk past the
+	// strict limits in the held sweep.
+	refused []string
 	// chunks is each fleet's own chunk cache, so a fleet box never shares
 	// entries with a root box or another fleet's box of the same label.
 	chunks map[string]*chunkCache
@@ -130,17 +136,19 @@ func fleetsKey(targets []fleetSweepTarget) string {
 
 // loadFleetMetrics is every target's boxes, swept for the last 48 hours, in
 // fleet then box order. unread names each fleet whose metrics could not be
-// read; its boxes are left out whole rather than in part.
-func (s *Server) loadFleetMetrics(ctx context.Context, targets []fleetSweepTarget) (boxes []fleetBoxMetrics, unread []string) {
+// read; its boxes are left out whole rather than in part. refused names
+// each box ("<fleet>/<box>") with a chunk past the strict limits, whose
+// hours are left out.
+func (s *Server) loadFleetMetrics(ctx context.Context, targets []fleetSweepTarget) (boxes []fleetBoxMetrics, unread, refused []string) {
 	if s.cfg.Releases == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	c := &s.fleetMetrics
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	key := fleetsKey(targets)
 	if !c.at.IsZero() && c.key == key && time.Since(c.at) < c.ttl {
-		return c.boxes, c.unread
+		return c.boxes, c.unread, c.refused
 	}
 
 	if c.chunks == nil {
@@ -161,6 +169,7 @@ func (s *Server) loadFleetMetrics(ctx context.Context, targets []fleetSweepTarge
 
 	views := make([][]BoxMetricsView, len(targets))
 	errs := make([]error, len(targets))
+	stores := make([]*fleetChunkStore, len(targets))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, fleetSweepFleets)
 	for i, t := range targets {
@@ -173,12 +182,16 @@ func (s *Server) loadFleetMetrics(ctx context.Context, targets []fleetSweepTarge
 			// Each fleet its own deadline, detached from the request.
 			fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), metricsSweepTimeout)
 			defer cancel()
-			st := cappedChunkStore{release.NewPrefixStore(s.cfg.Releases, "fleets/"+t.Name+"/")}
+			st := &fleetChunkStore{Store: release.NewPrefixStore(s.cfg.Releases, "fleets/"+t.Name+"/")}
+			stores[i] = st
 			views[i], errs[i] = sweepFleet(fctx, st, chunks, t.Labels)
 		}()
 	}
 	wg.Wait()
 	for i, t := range targets {
+		for _, b := range stores[i].refusedBoxes() {
+			refused = append(refused, t.Name+"/"+b)
+		}
 		if errs[i] != nil {
 			log.Printf("console: fleet metrics %s: %v", t.Name, errs[i])
 			unread = append(unread, t.Name)
@@ -188,11 +201,11 @@ func (s *Server) loadFleetMetrics(ctx context.Context, targets []fleetSweepTarge
 			boxes = append(boxes, fleetBoxMetrics{Fleet: t.Name, Account: t.Account, View: v})
 		}
 	}
-	c.at, c.key, c.boxes, c.unread, c.ttl = time.Now(), key, boxes, unread, metricsCacheTTL
+	c.at, c.key, c.boxes, c.unread, c.refused, c.ttl = time.Now(), key, boxes, unread, refused, metricsCacheTTL
 	if len(unread) > 0 {
 		c.ttl = boxReportFailTTL
 	}
-	return boxes, unread
+	return boxes, unread, refused
 }
 
 // sweepFleet is one fleet's registered boxes, each listed under its own
@@ -245,14 +258,201 @@ func sweepFleet(ctx context.Context, st release.Store, chunks *chunkCache, label
 	return views, nil
 }
 
-// cappedChunkStore is a fleet's store for the sweep: Get streams the object
-// and reads no more than fleetChunkReadCap and one byte. A chunk past the
-// cap answers as the JSON null, which the sweep reads as a chunk with no
-// samples, the way it skips any unparsable chunk; the ETag is kept, so the
-// same object is not fetched again. Listings pass through.
-type cappedChunkStore struct{ release.Store }
+// The strict fleet-chunk limits (Paul, 2026-12-05, #1716 stopping rule 2,
+// option 1). A box samples once a minute, so an hour's chunk holds about 60
+// samples; a box runs far fewer than 512 units. Bytes alone do not bound
+// the work: the sweep builds a series per unit as long as all the box's
+// samples together, so a chunk of empty samples or one very wide sample,
+// well under fleetChunkReadCap, could cost the console gigabytes. With
+// these limits a box is at most 48 x 120 samples x 512 units.
+const (
+	fleetChunkMaxSamples = 120
+	fleetSampleMaxUnits  = 512
+)
 
-func (c cappedChunkStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+// errFleetChunkRefused is a fleet chunk past the limits.
+var errFleetChunkRefused = errors.New("fleet chunk past the limits")
+
+// fleetChunkAdmissible reports whether a fleet's raw chunk for the hour
+// starting at hour is within the limits: at most fleetChunkMaxSamples
+// samples, each with its time inside the hour and at most
+// fleetSampleMaxUnits units. It checks twice. First it walks the JSON
+// tokens without building the samples, so a chunk past the limits costs
+// no more than its bytes; field names are matched the way encoding/json
+// matches them, regardless of case, or "SAMPLES" would slip past. Then it
+// decodes the chunk as the sweep will and checks the result, so no
+// difference between the two readers can let a chunk through.
+func fleetChunkAdmissible(body []byte, hour time.Time) error {
+	if err := fleetChunkTokens(body, hour); err != nil {
+		return err
+	}
+	var chunk metrics.RawChunk
+	if err := json.Unmarshal(body, &chunk); err != nil {
+		return nil // unparsable: the sweep skips it anyway
+	}
+	if len(chunk.Samples) > fleetChunkMaxSamples {
+		return errFleetChunkRefused
+	}
+	for _, sm := range chunk.Samples {
+		if len(sm.Units) > fleetSampleMaxUnits || !inHour(sm.At, hour) {
+			return errFleetChunkRefused
+		}
+	}
+	return nil
+}
+
+func inHour(at, hour time.Time) bool {
+	return !at.Before(hour) && at.Before(hour.Add(time.Hour))
+}
+
+// fleetChunkTokens is fleetChunkAdmissible's token walk. JSON that will
+// not tokenise is left to the decoder, which skips it as unparsable.
+func fleetChunkTokens(body []byte, hour time.Time) error {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if !openDelim(dec, '{') {
+		return nil
+	}
+	for dec.More() {
+		key, ok := keyToken(dec)
+		if !ok {
+			return nil
+		}
+		if !strings.EqualFold(key, "samples") {
+			if skipValue(dec) != nil {
+				return nil
+			}
+			continue
+		}
+		if !openDelim(dec, '[') {
+			continue // null or not an array: nothing to count
+		}
+		n := 0
+		for dec.More() {
+			n++
+			if n > fleetChunkMaxSamples {
+				return errFleetChunkRefused
+			}
+			if err := sampleTokens(dec, hour); err != nil {
+				return err
+			}
+		}
+		if _, err := dec.Token(); err != nil { // ']'
+			return nil
+		}
+	}
+	return nil
+}
+
+// sampleTokens walks one sample: its time must be inside the hour and its
+// units no more than the limit. A sample with no time is outside it.
+func sampleTokens(dec *json.Decoder, hour time.Time) error {
+	if !openDelim(dec, '{') {
+		return errFleetChunkRefused
+	}
+	sawAt := false
+	for dec.More() {
+		key, ok := keyToken(dec)
+		if !ok {
+			return errFleetChunkRefused
+		}
+		switch {
+		case strings.EqualFold(key, "at"):
+			tok, err := dec.Token()
+			str, isStr := tok.(string)
+			if err != nil || !isStr {
+				return errFleetChunkRefused
+			}
+			at, err := time.Parse(time.RFC3339Nano, str)
+			if err != nil || !inHour(at, hour) {
+				return errFleetChunkRefused
+			}
+			sawAt = true
+		case strings.EqualFold(key, "units"):
+			if !openDelim(dec, '{') {
+				continue // null: no units
+			}
+			n := 0
+			for dec.More() {
+				if _, ok := keyToken(dec); !ok {
+					return errFleetChunkRefused
+				}
+				n++
+				if n > fleetSampleMaxUnits {
+					return errFleetChunkRefused
+				}
+				if skipValue(dec) != nil {
+					return errFleetChunkRefused
+				}
+			}
+			if _, err := dec.Token(); err != nil { // '}'
+				return errFleetChunkRefused
+			}
+		default:
+			if skipValue(dec) != nil {
+				return errFleetChunkRefused
+			}
+		}
+	}
+	if _, err := dec.Token(); err != nil { // '}'
+		return errFleetChunkRefused
+	}
+	if !sawAt {
+		return errFleetChunkRefused
+	}
+	return nil
+}
+
+// openDelim reads the next token and reports whether it is the delimiter d.
+func openDelim(dec *json.Decoder, d json.Delim) bool {
+	tok, err := dec.Token()
+	got, ok := tok.(json.Delim)
+	return err == nil && ok && got == d
+}
+
+// keyToken reads an object key.
+func keyToken(dec *json.Decoder) (string, bool) {
+	tok, err := dec.Token()
+	key, ok := tok.(string)
+	return key, err == nil && ok
+}
+
+// skipValue reads past one value, however deeply nested, building nothing.
+func skipValue(dec *json.Decoder) error {
+	depth := 0
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if d, ok := tok.(json.Delim); ok {
+			switch d {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+		}
+		if depth == 0 {
+			return nil
+		}
+	}
+}
+
+// fleetChunkStore is one fleet's store for one sweep. Get streams the
+// object and reads no more than fleetChunkReadCap and one byte, then holds
+// it to the strict limits (fleetChunkAdmissible). A chunk past either
+// answers as the JSON null, which the sweep reads as a chunk with no
+// samples, the way it skips any unparsable chunk, and its box is noted in
+// refused. It answers with no ETag, so the chunk cache never reuses the
+// refusal and the next sweep reads, refuses and reports it again.
+// Listings pass through.
+type fleetChunkStore struct {
+	release.Store
+	mu      sync.Mutex
+	refused map[string]bool // box labels
+}
+
+func (c *fleetChunkStore) Get(ctx context.Context, key string) ([]byte, string, error) {
 	rc, etag, err := release.OpenObject(ctx, c.Store, key)
 	if err != nil {
 		return nil, "", err
@@ -262,18 +462,66 @@ func (c cappedChunkStore) Get(ctx context.Context, key string) ([]byte, string, 
 	if err != nil {
 		return nil, "", err
 	}
-	if int64(len(b)) > fleetChunkReadCap {
-		log.Printf("console: fleet metrics: %s is over %d bytes, skipped", key, fleetChunkReadCap)
-		return []byte("null"), etag, nil
+	box, hour, ok := rawChunkKey(key)
+	switch {
+	case !ok:
+		// Not a raw chunk key: the sweep reads only those.
+		return b, etag, nil
+	case int64(len(b)) > fleetChunkReadCap:
+		log.Printf("console: fleet metrics: %s is over %d bytes, refused", key, fleetChunkReadCap)
+	case fleetChunkAdmissible(b, hour) != nil:
+		log.Printf("console: fleet metrics: %s is past the limits (%d samples, %d units a sample, each inside its hour), refused",
+			key, fleetChunkMaxSamples, fleetSampleMaxUnits)
+	default:
+		return b, etag, nil
 	}
-	return b, etag, nil
+	c.mu.Lock()
+	if c.refused == nil {
+		c.refused = map[string]bool{}
+	}
+	c.refused[box] = true
+	c.mu.Unlock()
+	return []byte("null"), "", nil
 }
 
-func (c cappedChunkStore) ListETags(ctx context.Context, prefix string) ([]release.KeyETag, error) {
+func (c *fleetChunkStore) ListETags(ctx context.Context, prefix string) ([]release.KeyETag, error) {
 	if el, ok := c.Store.(release.ETagLister); ok {
 		return el.ListETags(ctx, prefix)
 	}
 	return nil, errors.ErrUnsupported
+}
+
+// refusedBoxes is the sorted labels of the boxes a refusal was noted for.
+func (c *fleetChunkStore) refusedBoxes() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]string, 0, len(c.refused))
+	for b := range c.refused {
+		out = append(out, b)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// rawChunkKey is the box and hour of metrics/boxes/<box>/raw/<hour>.json.
+func rawChunkKey(key string) (box string, hour time.Time, ok bool) {
+	rest, found := strings.CutPrefix(key, metricsBoxesPrefix)
+	if !found {
+		return "", time.Time{}, false
+	}
+	box, rest, found = strings.Cut(rest, "/raw/")
+	if !found || !keySegment(box) {
+		return "", time.Time{}, false
+	}
+	h, found := strings.CutSuffix(rest, ".json")
+	if !found {
+		return "", time.Time{}, false
+	}
+	t, err := time.Parse("2006-01-02-15", h)
+	if err != nil || metrics.RawKey(box, h) != key {
+		return "", time.Time{}, false
+	}
+	return box, t.UTC(), true
 }
 
 // statusRequestRates fills each tenant row's RequestsPerHour (#1716): the
@@ -288,8 +536,10 @@ func (c cappedChunkStore) ListETags(ctx context.Context, prefix string) ([]relea
 //
 // Only rows already attributed are read for, so a fleet box's counts reach
 // only its fleet owner's rows (fleetmetrics.go's TRUST), and each key names
-// the row's own account and app.
-func (s *Server) statusRequestRates(ctx context.Context, rows []apiStatusInstance, now time.Time) {
+// the row's own account and app. A fleet row is read for only when its
+// account has an instance record for its app (recorded), so the reads are
+// bounded by real apps, not by the names a box chooses.
+func (s *Server) statusRequestRates(ctx context.Context, rows []apiStatusInstance, now time.Time, recorded map[metrics.Owner]bool) {
 	if s.cfg.Releases == nil {
 		return
 	}
@@ -297,6 +547,11 @@ func (s *Server) statusRequestRates(ctx context.Context, rows []apiStatusInstanc
 	need := map[dayKey]bool{}
 	for _, r := range rows {
 		if r.Platform || r.Unattributed || r.Account == "" || r.App == "" || r.Host == "" {
+			continue
+		}
+		if r.Fleet != "" && !recorded[metrics.Owner{Account: r.Account, App: r.App}] {
+			// A fleet box tags readings with any app name under its
+			// fleet's account; only an app with a record is read for.
 			continue
 		}
 		need[dayKey{r.Fleet, r.Box, r.Account, r.App}] = true

@@ -2,4 +2,4 @@
 # 1 body, 0 sites, 1 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
 @legacy	f5a2d933dad7b6dd29148b3dafbe75196f319d0dbc2931c7001b140b7217b61b	cli.go	const statusUsage	legacy	accepted-legacy	accepted-legacy;rev3=J4;basis=root-input;rev3=census-ruling-1716-fleet-instance-metrics;basis=Help text only: the --instances paragraph describes fleet boxes, the 48h mean/peak and requests per hour; no read added	data-literal@20	41503ab2e34a28d2bada4152fbaf02171f116aefd37bb31881c08fb11645c5e4
 cli.go	const statusUsage	legacy	accepted-legacy	accepted-legacy;rev3=J4;basis=root-input;rev3=census-ruling-1716-fleet-instance-metrics;basis=Help text only: the --instances paragraph describes fleet boxes, the 48h mean/peak and requests per hour; no read added	data-literal@20	41503ab2e34a28d2bada4152fbaf02171f116aefd37bb31881c08fb11645c5e4
-@coverage	.	92621b91954ddbc8a7109a2db9ff73387dea883a9aa81cbfed57e5ea4f1adf66
+@coverage	.	1ecb5e4be6c6b265903c355c3ee45ac1496e169ee91d6b986a372f71045d8487

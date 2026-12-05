@@ -62,14 +62,14 @@ type statusInstanceRow struct {
 	RequestsPerHour *float64 `json:"requests_per_hour"`
 }
 
-func (s *apiSession) statusInstanceList(ctx context.Context, account string) ([]statusInstanceRow, []string, error) {
+func (s *apiSession) statusInstanceList(ctx context.Context, account string) (statusInstancesAnswer, error) {
 	path := "/api/cli/status/instances"
 	if account != "" {
 		path += "?account=" + url.QueryEscape(account)
 	}
 	status, body, err := s.getJSON(ctx, path)
 	if err != nil {
-		return nil, nil, err
+		return statusInstancesAnswer{}, err
 	}
 	if status != http.StatusOK {
 		if status == http.StatusNotFound {
@@ -78,19 +78,20 @@ func (s *apiSession) statusInstanceList(ctx context.Context, account string) ([]
 			// nothing about them and nothing about who holds the operator
 			// bit. Which leaves this message covering both readings, because
 			// the caller genuinely cannot tell them apart from here.
-			return nil, nil, errors.New("not found — this needs the fleet-operator bit on your account, " +
+			return statusInstancesAnswer{}, errors.New("not found — this needs the fleet-operator bit on your account, " +
 				"or this console predates `carlos status --instances` (deploy a console built from current main)")
 		}
-		return nil, nil, apiErrorFromBody(status, body)
+		return statusInstancesAnswer{}, apiErrorFromBody(status, body)
 	}
 	var out struct {
 		Instances    []statusInstanceRow `json:"instances"`
 		FleetsUnread []string            `json:"fleets_unread"`
+		BoxesRefused []string            `json:"fleet_boxes_refused"`
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
-		return nil, nil, fmt.Errorf("status instances: unreadable response: %w", err)
+		return statusInstancesAnswer{}, fmt.Errorf("status instances: unreadable response: %w", err)
 	}
-	return out.Instances, out.FleetsUnread, nil
+	return statusInstancesAnswer{Rows: out.Instances, FleetsUnread: out.FleetsUnread, BoxesRefused: out.BoxesRefused}, nil
 }
 
 func statusInstances(w io.Writer, consoleFlag, account string) error {
@@ -103,24 +104,36 @@ func statusInstances(w io.Writer, consoleFlag, account string) error {
 			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). Unset the store env and run:\n" +
 			"carlos auth login --console <url>")
 	}
-	rows, unread, err := sess.statusInstanceList(context.Background(), account)
+	ans, err := sess.statusInstanceList(context.Background(), account)
 	if err != nil {
 		return fmt.Errorf("status --instances: %w", err)
 	}
-	printStatusInstancesWith(w, rows, account, unread)
+	printStatusInstancesReport(w, ans.Rows, account, ans.FleetsUnread, ans.BoxesRefused)
 	return nil
 }
 
-func printStatusInstances(w io.Writer, rows []statusInstanceRow, account string) {
-	printStatusInstancesWith(w, rows, account, nil)
+// statusInstancesAnswer is the door's answer: the rows, each fleet it
+// could not read, and each fleet box ("<fleet>/<box>") whose readings were
+// past its limits (#1716).
+type statusInstancesAnswer struct {
+	Rows                       []statusInstanceRow
+	FleetsUnread, BoxesRefused []string
 }
 
-// printStatusInstancesWith is the table, then each fleet the console could
-// not read (#1716): named, because its instances are missing from the rows.
-func printStatusInstancesWith(w io.Writer, rows []statusInstanceRow, account string, unread []string) {
+func printStatusInstances(w io.Writer, rows []statusInstanceRow, account string) {
+	printStatusInstancesReport(w, rows, account, nil, nil)
+}
+
+// printStatusInstancesReport is the table, then each fleet the console
+// could not read and each fleet box whose readings it refused (#1716):
+// named, because their instances or hours are missing from the rows.
+func printStatusInstancesReport(w io.Writer, rows []statusInstanceRow, account string, unread, refused []string) {
 	defer func() {
 		for _, f := range unread {
-			mutedf(w, statusInstancesCopy.FleetUnread, f)
+			mutedf(w, statusInstancesCopy.FleetUnread, textCell(f))
+		}
+		for _, b := range refused {
+			mutedf(w, statusInstancesCopy.BoxRefused, textCell(b))
 		}
 	}()
 	if len(rows) == 0 {
@@ -183,12 +196,16 @@ var statusInstancesCopy = struct {
 	// cli.go's statusUsage with them. Header's columns are separated by two
 	// spaces; the table takes them as its tab stops.
 	Header, WindowNote, FleetUnread string
+	// BoxRefused: "<fleet>/<box>" (stopping rule 2, option 1); Luna
+	// review by Paul's delegation 2026-12-05.
+	BoxRefused string
 }{
 	Unattributed:     "(unattributed)",
 	UnattributedNote: "(unattributed: neither its box nor its hostname identifies its account, so its usage counts against no account)",
 	Header:           "FLEET  BOX  REGION  HOST  ACCOUNT  APP  CPU  MEM  CPU 48H  MEM 48H  REQ/H",
 	WindowNote:       "(48H columns: mean/peak over the last 48 hours. REQ/H: requests per hour since 00:00 UTC yesterday)",
 	FleetUnread:      "(could not read readings for fleet %s, so its instances are missing)",
+	BoxRefused:       "(fleet box %s sent readings that exceeded the limits, so some of its hours are left out)",
 }
 
 // statusLayoutRow is one host's layout, as the console answers it

@@ -8,12 +8,13 @@ package provision
 //   - Server.handleAPIStatusInstances keeps its one key site, the
 //     "instances" JSON literal of its answer. Its body now also lists the
 //     registry's fleets (read only), sweeps their metrics prefixes for this
-//     answer (loadFleetMetrics, reads only) and reads the per-instance usage
-//     days (statusRequestRates, reads only). It writes nothing.
+//     answer (loadFleetMetrics, reads only, with the strict fleet-chunk
+//     limits), reads the per-instance usage days (statusRequestRates, reads
+//     only) and reports refused fleet boxes. It writes nothing.
 func fleetInstanceMetrics1716WriteCensusInventory() []censusEntry {
 	entries := append([]censusEntry(nil), s3Polling5WriteCensusInventory()...)
 	replacements := []censusEntry{
-		{"internal/console/apistatusinstances.go", "Server.handleAPIStatusInstances", "key-site", "lit:instances", "af348c32b033777beea4f7bdb4f18c544b08e3dee1cf02275bf50f5c01f5f3c3"},
+		{"internal/console/apistatusinstances.go", "Server.handleAPIStatusInstances", "key-site", "lit:instances", "aef00a6a1698c923a24842ec0b78c5edf0eb7b1bc5729e0d414f9d115f9c2c6c"},
 	}
 	for _, r := range replacements {
 		found := false

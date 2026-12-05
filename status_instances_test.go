@@ -72,7 +72,7 @@ func TestPrintStatusInstancesShowsFleetAndWindow(t *testing.T) {
 			CPU: f64(0.033), Mem: i64(2600 << 20)},
 	}
 	var buf bytes.Buffer
-	printStatusInstancesWith(&buf, rows, "", []string{"broken"})
+	printStatusInstancesReport(&buf, rows, "", []string{"broken"}, nil)
 	out := buf.String()
 	for _, want := range []string{
 		"tito-production", "box-a", "tito-pro",
@@ -111,6 +111,23 @@ func TestPrintStatusInstancesQuotesControlBytes(t *testing.T) {
 	}
 	if !strings.Contains(out, `"x\nprod\tbox-a\tforged\x1b[2J"`) {
 		t.Errorf("want the host quoted:\n%s", out)
+	}
+}
+
+// TestPrintStatusInstancesNamesRefusedBoxes: a fleet box whose readings
+// were past the console's limits is named under the table, since some of
+// its hours are left out of the rows (#1716, stopping rule 2 option 1).
+func TestPrintStatusInstancesNamesRefusedBoxes(t *testing.T) {
+	rows := []statusInstanceRow{{Fleet: "prod", Box: "box-a", Host: "a.example.com", Account: "cdef", App: "w"}}
+	var buf bytes.Buffer
+	printStatusInstancesReport(&buf, rows, "", nil, []string{"prod/box-b"})
+	if want := fmt.Sprintf(statusInstancesCopy.BoxRefused, "prod/box-b"); !strings.Contains(buf.String(), want) {
+		t.Errorf("missing %q in:\n%s", want, buf.String())
+	}
+	buf.Reset()
+	printStatusInstancesReport(&buf, nil, "", nil, []string{"prod/box-\x1b[2J"})
+	if strings.Contains(buf.String(), "\x1b") {
+		t.Errorf("a control byte in a refused box's name reached the terminal: %q", buf.String())
 	}
 }
 

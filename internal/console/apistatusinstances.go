@@ -180,7 +180,7 @@ func (s *Server) handleAPIStatusInstances(w http.ResponseWriter, r *http.Request
 		return
 	}
 	targets, fleetsUnread := fleetSweepTargets(r.Context(), reg, fleets)
-	fleetBoxes, sweptUnread := s.loadFleetMetrics(r.Context(), targets)
+	fleetBoxes, sweptUnread, boxesRefused := s.loadFleetMetrics(r.Context(), targets)
 	fleetsUnread = append(fleetsUnread, sweptUnread...)
 	sort.Strings(fleetsUnread)
 
@@ -243,12 +243,22 @@ func (s *Server) handleAPIStatusInstances(w http.ResponseWriter, r *http.Request
 		}
 		return rows[i].Unit < rows[j].Unit
 	})
-	s.statusRequestRates(r.Context(), rows, time.Now())
+	recorded := map[metrics.Owner]bool{}
+	for _, o := range apps {
+		recorded[o] = true
+	}
+	s.statusRequestRates(r.Context(), rows, time.Now(), recorded)
 	out := map[string]any{"instances": rows}
 	if len(fleetsUnread) > 0 {
 		// Said rather than left out: a fleet whose readings could not be
 		// read would otherwise look like a fleet with nothing awake.
 		out["fleets_unread"] = fleetsUnread
+	}
+	if len(boxesRefused) > 0 {
+		// A box past the strict fleet-chunk limits (fleetmetrics.go) has
+		// hours left out; said, so a short row list is not read as the
+		// box's whole load.
+		out["fleet_boxes_refused"] = boxesRefused
 	}
 	writeJSON(w, http.StatusOK, out)
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/metrics"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/usage"
@@ -271,6 +272,7 @@ func TestAPIStatusInstancesRequestsPerHour(t *testing.T) {
 	now := time.Now().UTC()
 	today := now.Format("2006-01-02")
 	yesterday := now.AddDate(0, 0, -1).Format("2006-01-02")
+	putRecordFor(t, fx, "cdef", "widgets", "widgets.cdef.oncarlos.test")
 	fleetStore := release.NewPrefixStore(fx.rel, "fleets/prod/")
 	putInstanceDay(t, fleetStore, "box-a", yesterday, "cdef", "widgets", map[string]int64{"widgets.cdef.oncarlos.test": 2400})
 	putInstanceDay(t, fleetStore, "box-a", today, "cdef", "widgets", map[string]int64{"widgets.cdef.oncarlos.test": 600})
@@ -324,7 +326,9 @@ func TestAPIStatusInstancesSurvivesHostileFleetReadings(t *testing.T) {
 	}
 	addFleetBox(t, reg, "prod", "box-a")
 	ctx := context.Background()
-	at := time.Now().UTC().Add(-time.Minute)
+	// Inside one hour whatever the clock says: the strict decoder refuses a
+	// chunk with a sample outside its hour.
+	at := time.Now().UTC().Truncate(time.Hour).Add(10 * time.Second)
 	huge, maxMem := 1e100, int64(math.MaxInt64)
 	unit := activator.ExecName("widgets.cdef.oncarlos.test")
 	var samples []metrics.Sample
@@ -338,6 +342,7 @@ func TestAPIStatusInstancesSurvivesHostileFleetReadings(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
+	putRecordFor(t, fx, "cdef", "widgets", "widgets.cdef.oncarlos.test")
 	putInstanceDay(t, fleetStore, "box-a", now.AddDate(0, 0, -1).Format("2006-01-02"), "cdef", "widgets", map[string]int64{"widgets.cdef.oncarlos.test": math.MaxInt64})
 	putInstanceDay(t, fleetStore, "box-a", now.Format("2006-01-02"), "cdef", "widgets", map[string]int64{"widgets.cdef.oncarlos.test": math.MaxInt64})
 
@@ -487,5 +492,184 @@ func TestAPIStatusInstancesFleetUnitNameNotPrintable(t *testing.T) {
 	}
 	if !found {
 		t.Error("the reading was dropped; want it listed, quoted")
+	}
+}
+
+// fleetChunkSamples is n samples inside the current hour, each with the
+// given number of units, the newest one minute ago or later in the hour.
+func fleetChunkSamples(n, units int, shift time.Duration) (string, []metrics.Sample) {
+	now := time.Now().UTC()
+	hourStart := now.Truncate(time.Hour)
+	cpu := 0.01
+	out := make([]metrics.Sample, n)
+	for i := range out {
+		at := hourStart.Add(time.Duration(i) * time.Second).Add(shift)
+		u := map[string]metrics.UnitSample{}
+		for k := 0; k < units; k++ {
+			u[fmt.Sprintf("u%04d.service", k)] = metrics.UnitSample{CPUFrac: &cpu}
+		}
+		out[i] = metrics.Sample{At: at, Units: u}
+	}
+	return metrics.HourOf(hourStart), out
+}
+
+// TestAPIStatusInstancesFleetChunkLimits is the guard test for the strict
+// fleet-chunk decoder (#1716 stopping rule 2, Paul's option 1): a fleet
+// chunk with more than 120 samples, a sample outside the chunk's hour, or
+// a sample with more than 512 units reads as empty, and its box is
+// reported; a chunk at exactly the limits is read.
+func TestAPIStatusInstancesFleetChunkLimits(t *testing.T) {
+	cases := []struct {
+		name    string
+		samples int
+		units   int
+		shift   time.Duration
+		refused bool
+	}{
+		// Each limit at its edge on its own: both at once, indented as
+		// WriteRaw writes it, is past fleetChunkReadCap, which is the other
+		// ceiling (a real box's hour is about 100 KB).
+		{"samples at the limit", 120, 1, 0, false},
+		{"units at the limit", 1, 512, 0, false},
+		{"too many samples", 121, 1, 0, true},
+		{"too many units", 1, 513, 0, true},
+		{"sample after its hour", 1, 1, time.Hour, true},
+		{"sample before its hour", 1, 1, -time.Second, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fx := newConsoleFixture(t)
+			token := cliToken(t, fx, "paul@keymail.dev", "code-status-fleet-limits")
+			if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+				t.Fatal(err)
+			}
+			fleetTenancyFixture(t, fx)
+			reg, err := openRegistry(fx.regPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			addFleetBox(t, reg, "prod", "box-b")
+			hour, samples := fleetChunkSamples(c.samples, c.units, c.shift)
+			if err := metrics.WriteRaw(context.Background(), release.NewPrefixStore(fx.rel, "fleets/prod/"), metrics.RawChunk{
+				V: 1, Box: "box-b", Hour: hour, Samples: samples,
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			status, body := getBearer(t, fx.ts.URL+"/api/cli/status/instances", token)
+			if status != http.StatusOK {
+				t.Fatalf("status = %d %s", status, body)
+			}
+			var out struct {
+				Instances    []apiStatusInstance `json:"instances"`
+				FleetsUnread []string            `json:"fleets_unread"`
+				BoxesRefused []string            `json:"fleet_boxes_refused"`
+			}
+			if err := json.Unmarshal(body, &out); err != nil {
+				t.Fatal(err)
+			}
+			var boxB, boxA int
+			for _, r := range out.Instances {
+				if r.Fleet == "prod" && r.Box == "box-b" {
+					boxB++
+				}
+				if r.Fleet == "prod" && r.Box == "box-a" {
+					boxA++
+				}
+			}
+			if boxA == 0 || len(out.FleetsUnread) != 0 {
+				t.Errorf("box-a rows %d, unread %v: want the fleet's other box listed", boxA, out.FleetsUnread)
+			}
+			if c.refused {
+				if boxB != 0 || len(out.BoxesRefused) != 1 || out.BoxesRefused[0] != "prod/box-b" {
+					t.Errorf("box-b rows %d, refused %v: want no rows and prod/box-b reported", boxB, out.BoxesRefused)
+				}
+				// Reported again on the next call, though the cache holds it.
+				_, body = getBearer(t, fx.ts.URL+"/api/cli/status/instances", token)
+				if !strings.Contains(string(body), `"prod/box-b"`) {
+					t.Errorf("second call did not report the box: %s", body)
+				}
+			} else if boxB != c.units || len(out.BoxesRefused) != 0 {
+				t.Errorf("box-b rows %d (want %d), refused %v (want none)", boxB, c.units, out.BoxesRefused)
+			}
+		})
+	}
+}
+
+// TestFleetChunkStrictDecoderFoldsKeys: encoding/json matches field names
+// without regard to case, so the strict reader must too, or "SAMPLES" would
+// pass the check and be decoded.
+func TestFleetChunkStrictDecoderFoldsKeys(t *testing.T) {
+	hour := time.Now().UTC().Truncate(time.Hour)
+	var b strings.Builder
+	b.WriteString(`{"v":1,"SAMPLES":[`)
+	for i := 0; i < 121; i++ {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		fmt.Fprintf(&b, `{"At":%q,"Units":{}}`, hour.Add(time.Duration(i)*time.Second).Format(time.RFC3339Nano))
+	}
+	b.WriteString(`]}`)
+	if err := fleetChunkAdmissible([]byte(b.String()), hour); err == nil {
+		t.Error("121 samples under SAMPLES admitted")
+	}
+	wide := `{"samples":[{"at":"` + hour.Format(time.RFC3339Nano) + `","UNITS":{` + strings.Repeat(`"a":{},`, 513) + `"b":{}}}]}`
+	if err := fleetChunkAdmissible([]byte(wide), hour); err == nil {
+		t.Error("514 unit keys under UNITS admitted")
+	}
+}
+
+// putRecordFor writes a minimal instance record, so appNames lists the
+// account's app: the account's manifest, the record and its live host
+// slot, which the record walk requires.
+func putRecordFor(t *testing.T, fx *consoleFixture, account, app, host string) {
+	t.Helper()
+	// The record walk covers accounts with a manifest in the bucket, whose
+	// id must encode to the sqid; cdef is the fixture's only other account.
+	if account != "cdef" {
+		t.Fatalf("putRecordFor knows only cdef's id, not %s", account)
+	}
+	if err := WriteAccountManifest(context.Background(), fx.rel, 25489, account, "Widgets", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	yes := true
+	body, err := json.Marshal(provision.Record{Host: host, Account: account, App: app, Hibernate: &yes, Incarnation: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.rel.Put(context.Background(), provision.RecordKey(account, app, host), body, ""); err != nil {
+		t.Fatal(err)
+	}
+	writeSlot(t, fx.rel, host, provision.HostIncarnation{Incarnation: 1, State: provision.SlotLive, Account: account, App: app})
+}
+
+// TestAPIStatusInstancesFleetRatesOnlyForRecordedApps: a fleet box tags its
+// readings with any app name under its fleet's account, and each would cost
+// two usage-day reads. Request rates are read for a fleet row only when the
+// fleet's account has a record for that app.
+func TestAPIStatusInstancesFleetRatesOnlyForRecordedApps(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-status-fleet-rates-recorded")
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	fleetTenancyFixture(t, fx)
+	putRecordFor(t, fx, "cdef", "widgets", "widgets.cdef.oncarlos.test")
+	cpu := 0.1
+	writeFleetChunk(t, fx, "prod", "box-a", map[string]metrics.UnitSample{
+		activator.ExecName("widgets.cdef.oncarlos.test"): {CPUFrac: &cpu, Owner: &metrics.Owner{Account: "cdef", App: "widgets"}},
+		activator.ExecName("ghost.cdef.oncarlos.test"):   {CPUFrac: &cpu, Owner: &metrics.Owner{Account: "cdef", App: "ghost"}},
+	})
+	today := time.Now().UTC().Format("2006-01-02")
+	fleetStore := release.NewPrefixStore(fx.rel, "fleets/prod/")
+	putInstanceDay(t, fleetStore, "box-a", today, "cdef", "widgets", map[string]int64{"widgets.cdef.oncarlos.test": 100})
+	putInstanceDay(t, fleetStore, "box-a", today, "cdef", "ghost", map[string]int64{"ghost.cdef.oncarlos.test": 100})
+
+	by := statusRowsByFleetUnit(statusInstanceRows(t, fx, token, ""))
+	if r := by[[3]string{"prod", "box-a", activator.ExecName("widgets.cdef.oncarlos.test")}]; r.RequestsPerHour == nil {
+		t.Errorf("recorded app's row = %+v, want a request rate", r)
+	}
+	if r := by[[3]string{"prod", "box-a", activator.ExecName("ghost.cdef.oncarlos.test")}]; r.RequestsPerHour != nil {
+		t.Errorf("unrecorded app's row = %+v, want no request rate read", r)
 	}
 }
