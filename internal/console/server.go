@@ -1398,6 +1398,9 @@ type Server struct {
 	// dashboard and every owner's app-metrics page don't each re-sweep 48h of
 	// chunks per request.
 	metricsCache metricsCache
+	// fleetMetrics is the fleet boxes' sweep for the operator's
+	// live-tenancy read only (fleetmetrics.go, #1716).
+	fleetMetrics fleetMetricsCache
 	// economicsCache holds LoadEconomics's last successful sweep per period
 	// ("mtd", "last", "7d" — economicsview.go). Same shape as metricsCache,
 	// keyed by period so a cold sweep for one period never blocks a caller

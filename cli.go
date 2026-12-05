@@ -3990,16 +3990,16 @@ const statusUsage = `usage: carlos status --dry-run <dir>
                    defaulting the agent's own status loop applies).
 
   --instances       who is using what right now: one row per AWAKE instance
-                    across the fleet, with the account and app it belongs to
-                    and what it is consuming. Signed in through the console
-                    (carlos auth login), operator only — a non-operator token
-                    gets the same bare 404 an unknown route gets. --account
-                    <sqid> narrows it to one account. A sleeping instance has
-                    no process and therefore no reading, so it does not appear;
-                    and accounts are joined against the console's own box's
-                    route registry, so an instance on another box in a fleet
-                    can land under (platform). Both limits print with the
-                    table.
+                    on every platform box and every fleet box, with its fleet,
+                    box, account and app, what it is using now, its mean and
+                    peak over the last 48 hours, and its requests per hour.
+                    Signed in through the console (carlos auth login),
+                    operator only — a non-operator token gets the same bare
+                    404 an unknown route gets. --account <sqid> narrows it to
+                    one account. A sleeping instance has no process and
+                    therefore no reading, so it does not appear. A fleet box's
+                    instance counts as an account's only when that account
+                    owns the fleet.
 
   --layout          which layout each instance is on, one row per host, box by
                     box: flat (shared /data), nested (its own directory), fenced

@@ -49,16 +49,26 @@ type statusInstanceRow struct {
 	// labels spec §4); "" from an older console or for a box it cannot name.
 	Region     string `json:"region"`
 	RegionName string `json:"region_name"`
+	// Fleet is the fleet the box belongs to, "" for a platform box; and the
+	// 48h mean and peak readings (#1716). All absent from an older console.
+	Fleet   string   `json:"fleet"`
+	CPUMean *float64 `json:"cpu_mean"`
+	CPUPeak *float64 `json:"cpu_peak"`
+	MemMean *int64   `json:"mem_mean_bytes"`
+	MemPeak *int64   `json:"mem_peak_bytes"`
+	// RequestsPerHour is averaged since 00:00 UTC yesterday (#1716); absent
+	// from an older console or with no usage counted.
+	RequestsPerHour *float64 `json:"requests_per_hour"`
 }
 
-func (s *apiSession) statusInstanceList(ctx context.Context, account string) ([]statusInstanceRow, error) {
+func (s *apiSession) statusInstanceList(ctx context.Context, account string) ([]statusInstanceRow, []string, error) {
 	path := "/api/cli/status/instances"
 	if account != "" {
 		path += "?account=" + url.QueryEscape(account)
 	}
 	status, body, err := s.getJSON(ctx, path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if status != http.StatusOK {
 		if status == http.StatusNotFound {
@@ -67,18 +77,19 @@ func (s *apiSession) statusInstanceList(ctx context.Context, account string) ([]
 			// nothing about them and nothing about who holds the operator
 			// bit. Which leaves this message covering both readings, because
 			// the caller genuinely cannot tell them apart from here.
-			return nil, errors.New("not found — this needs the fleet-operator bit on your account, " +
+			return nil, nil, errors.New("not found — this needs the fleet-operator bit on your account, " +
 				"or this console predates `carlos status --instances` (deploy a console built from current main)")
 		}
-		return nil, apiErrorFromBody(status, body)
+		return nil, nil, apiErrorFromBody(status, body)
 	}
 	var out struct {
-		Instances []statusInstanceRow `json:"instances"`
+		Instances    []statusInstanceRow `json:"instances"`
+		FleetsUnread []string            `json:"fleets_unread"`
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
-		return nil, fmt.Errorf("status instances: unreadable response: %w", err)
+		return nil, nil, fmt.Errorf("status instances: unreadable response: %w", err)
 	}
-	return out.Instances, nil
+	return out.Instances, out.FleetsUnread, nil
 }
 
 func statusInstances(w io.Writer, consoleFlag, account string) error {
@@ -91,15 +102,26 @@ func statusInstances(w io.Writer, consoleFlag, account string) error {
 			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). Unset the store env and run:\n" +
 			"carlos auth login --console <url>")
 	}
-	rows, err := sess.statusInstanceList(context.Background(), account)
+	rows, unread, err := sess.statusInstanceList(context.Background(), account)
 	if err != nil {
 		return fmt.Errorf("status --instances: %w", err)
 	}
-	printStatusInstances(w, rows, account)
+	printStatusInstancesWith(w, rows, account, unread)
 	return nil
 }
 
 func printStatusInstances(w io.Writer, rows []statusInstanceRow, account string) {
+	printStatusInstancesWith(w, rows, account, nil)
+}
+
+// printStatusInstancesWith is the table, then each fleet the console could
+// not read (#1716): named, because its instances are missing from the rows.
+func printStatusInstancesWith(w io.Writer, rows []statusInstanceRow, account string, unread []string) {
+	defer func() {
+		for _, f := range unread {
+			mutedf(w, statusInstancesCopy.FleetUnread, f)
+		}
+	}()
 	if len(rows) == 0 {
 		if account != "" {
 			mutedf(w, "no awake instances for %s right now", account)
@@ -109,7 +131,7 @@ func printStatusInstances(w io.Writer, rows []statusInstanceRow, account string)
 		return
 	}
 	t := newTable(w)
-	fmt.Fprintln(t, "BOX\tREGION\tHOST\tACCOUNT\tAPP\tCPU\tMEM")
+	fmt.Fprintln(t, strings.ReplaceAll(statusInstancesCopy.Header, "  ", "\t"))
 	for _, r := range rows {
 		host, app := r.Host, r.App
 		if r.Platform {
@@ -126,9 +148,10 @@ func printStatusInstances(w io.Writer, rows []statusInstanceRow, account string)
 			// filed under the platform.
 			app = statusInstancesCopy.Unattributed
 		}
-		fmt.Fprintf(t, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			r.Box, statusRegionCell(r.Region, r.RegionName), dashIfEmpty(host), dashIfEmpty(r.Account), dashIfEmpty(app),
-			cpuCell(r.CPU), memCell(r.Mem))
+		fmt.Fprintf(t, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			dashIfEmpty(r.Fleet), r.Box, statusRegionCell(r.Region, r.RegionName), dashIfEmpty(host), dashIfEmpty(r.Account), dashIfEmpty(app),
+			cpuCell(r.CPU), memCell(r.Mem),
+			cpuCell(r.CPUMean)+"/"+cpuCell(r.CPUPeak), memCell(r.MemMean)+"/"+memCell(r.MemPeak), rateCell(r.RequestsPerHour))
 	}
 	t.Flush()
 	// Both said every time, because both are ways a short list misleads.
@@ -138,6 +161,7 @@ func printStatusInstances(w io.Writer, rows []statusInstanceRow, account string)
 	// it does not exist. The question this verb answers is "right now", and
 	// that limit belongs next to the answer.
 	mutedf(w, "(awake instances only — a hibernating instance has no process to measure)")
+	mutedf(w, "%s", statusInstancesCopy.WindowNote)
 	// Said only when it applies: since #390 the console joins every box's
 	// readings to the instance records, so an instance on another box is
 	// its tenant's. What is left is an instance nothing can be shown to own.
@@ -153,9 +177,17 @@ func printStatusInstances(w io.Writer, rows []statusInstanceRow, account string)
 // passes 2026-10-26, docs/superpowers/notes/LUNA-COPY-REVIEW-USAGE-ATTRIBUTION*.md).
 var statusInstancesCopy = struct {
 	Unattributed, UnattributedNote string
+	// #1716 (fleet boxes, the 48h window, requests per hour): approved
+	// copy, Luna review by Paul's delegation 2026-12-05, the help text in
+	// cli.go's statusUsage with them. Header's columns are separated by two
+	// spaces; the table takes them as its tab stops.
+	Header, WindowNote, FleetUnread string
 }{
 	Unattributed:     "(unattributed)",
 	UnattributedNote: "(unattributed: neither its box nor its hostname identifies its account, so its usage counts against no account)",
+	Header:           "FLEET  BOX  REGION  HOST  ACCOUNT  APP  CPU  MEM  CPU 48H  MEM 48H  REQ/H",
+	WindowNote:       "(48H columns: mean/peak over the last 48 hours. REQ/H: requests per hour since 00:00 UTC yesterday)",
+	FleetUnread:      "(could not read readings for fleet %s, so its instances are missing)",
 }
 
 // statusLayoutRow is one host's layout, as the console answers it
@@ -461,6 +493,18 @@ func cpuCell(v *float64) string {
 		return "—"
 	}
 	return fmt.Sprintf("%.3f", *v)
+}
+
+// rateCell renders requests per hour: whole numbers from 10 up, one decimal
+// below. Same nil rule as cpuCell.
+func rateCell(v *float64) string {
+	switch {
+	case v == nil:
+		return "—"
+	case *v >= 10:
+		return fmt.Sprintf("%.0f", *v)
+	}
+	return fmt.Sprintf("%.1f", *v)
 }
 
 // memCell renders bytes the way an operator scans them. Same nil rule.
