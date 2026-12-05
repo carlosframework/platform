@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/edgerules"
 	"github.com/carlosframework/platform/internal/plans"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -1104,6 +1105,96 @@ func TestStoreDoorMarksOnlyAGrantedAbsentPolicy(t *testing.T) {
 	} {
 		if got := shapeOf(doorDo(d, "GET", "/store/o/"+key, "", nil)); got != want {
 			t.Errorf("GET %s = %+v, want the bare refusal %+v", key, got, want)
+		}
+	}
+}
+
+// TestStoreDoorMarksAbsentEdgeRules: the box's own edge-rules key is the
+// other 404 that says "absent" (#1689 spec §3, B2). A box that read a
+// refusal as "no rules" would clear the app's rules; the mark is no oracle
+// because aclRead already grants the box apps/<sqid>/. Another account's
+// key, and any other key under the box's own app, stay the bare refusal.
+func TestStoreDoorMarksAbsentEdgeRules(t *testing.T) {
+	d, store := newTestDoor(t)
+	seedObject(t, store, edgerules.Key("zz99", "web"), `{"schema":1}`)
+	own := edgerules.Key(testSqid, "web")
+
+	w := doorDo(d, "GET", storeObjectPrefix+own, "", nil)
+	if w.Code != http.StatusNotFound || w.Body.String() != "404 page not found\n" || w.Header().Get(storeAbsentHeader) != "1" {
+		t.Fatalf("own absent edge rules = %d %q, %s %q; want 404 with 1", w.Code, w.Body.String(), storeAbsentHeader, w.Header().Get(storeAbsentHeader))
+	}
+
+	want := missingInScopeShape(t, d)
+	for _, key := range []string{
+		edgerules.Key("zz99", "web"), // another account's, seeded
+		edgerules.Key("zz99", "api"), // another account's, absent
+		"apps/" + testSqid + "/web/other.json",
+		"apps/" + testSqid + "/web/sub/edge-rules.json",
+		"apps/" + testSqid + "/edge-rules.json",
+		"apps/" + testSqid + "x/web/edge-rules.json",
+	} {
+		if got := shapeOf(doorDo(d, "GET", storeObjectPrefix+key, "", nil)); got != want {
+			t.Errorf("GET %s = %+v, want the bare refusal %+v", key, got, want)
+		}
+	}
+
+	seedObject(t, store, own, `{"schema":1,"headers":[],"paths":[]}`)
+	w = doorDo(d, "GET", storeObjectPrefix+own, "", nil)
+	if w.Code != http.StatusOK || w.Body.String() != `{"schema":1,"headers":[],"paths":[]}` || w.Header().Get(storeAbsentHeader) != "" {
+		t.Fatalf("own present edge rules = %d %q %v", w.Code, w.Body.String(), w.Header())
+	}
+}
+
+// TestStoreDoorCapabilityOnSuccessOnly: every 2xx object answer to an
+// authenticated box says the door marks edge-rules absence
+// (Carlos-Store-Marks: edge-rules), so a box can tell a current hub's
+// refusal from an old hub's bare 404 (#1689, Astra R1 P1-7). No refusal and
+// no 404 carries it: each stays byte-identical to the plain http.NotFound,
+// so the header is no oracle.
+func TestStoreDoorCapabilityOnSuccessOnly(t *testing.T) {
+	d, store := newTestDoor(t)
+	etag := seedObject(t, store, ownKey, `{"version":"v1"}`)
+	seedObject(t, store, otherAccountKey, "someone else's")
+	putRawClaim(t, store, "shop.example.com", `{"schema":1,"host":"shop.example.com","account":"`+testSqid+`"}`)
+	writable := "fleets/" + testFleet + "/status/boxes/box-a.json"
+
+	for name, w := range map[string]*httptest.ResponseRecorder{
+		"GET":       doorDo(d, "GET", storeObjectPrefix+ownKey, "", nil),
+		"GET claim": doorDo(d, "GET", storeObjectPrefix+domains.ClaimKey("shop.example.com"), "", nil),
+		"PUT":       doorDo(d, "PUT", storeObjectPrefix+writable, "{}", map[string]string{"If-None-Match": "*"}),
+		"DELETE":    doorDo(d, "DELETE", storeObjectPrefix+writable, "", nil),
+	} {
+		if w.Code/100 != 2 || w.Header().Get(storeMarksHeader) != "edge-rules" {
+			t.Errorf("%s = %d, %s %q; want 2xx marked edge-rules", name, w.Code, storeMarksHeader, w.Header().Get(storeMarksHeader))
+		}
+	}
+
+	bare := httptest.NewRecorder()
+	http.NotFound(bare, httptest.NewRequest("GET", "/", nil))
+	want := shapeOf(bare)
+	for name, w := range map[string]*httptest.ResponseRecorder{
+		"missing key":         doorDo(d, "GET", storeObjectPrefix+"apps/"+testSqid+"/web/nope.json", "", nil),
+		"other account's key": doorDo(d, "GET", storeObjectPrefix+otherAccountKey, "", nil),
+		"unwritable PUT":      doorDo(d, "PUT", storeObjectPrefix+otherAccountKey, "x", map[string]string{"If-Match": etag}),
+		"wrong token": func() *httptest.ResponseRecorder {
+			w := httptest.NewRecorder()
+			d.ServeHTTP(w, doorReq("GET", storeObjectPrefix+ownKey, testChannel, "not-the-token", ""))
+			return w
+		}(),
+	} {
+		if got := shapeOf(w); got != want {
+			t.Errorf("%s = %+v, want the bare refusal %+v", name, got, want)
+		}
+	}
+	// The marked absence and the other failures carry no capability either.
+	seedObject(t, store, writable, "{}")
+	for name, w := range map[string]*httptest.ResponseRecorder{
+		"absent edge rules": doorDo(d, "GET", storeObjectPrefix+edgerules.Key(testSqid, "web"), "", nil),
+		"412":               doorDo(d, "PUT", storeObjectPrefix+writable, "x", map[string]string{"If-None-Match": "*"}),
+		"400":               doorDo(d, "PUT", storeObjectPrefix+writable, "x", nil),
+	} {
+		if w.Code/100 == 2 || w.Header().Get(storeMarksHeader) != "" {
+			t.Errorf("%s = %d, %s %q; want a failure without it", name, w.Code, storeMarksHeader, w.Header().Get(storeMarksHeader))
 		}
 	}
 }

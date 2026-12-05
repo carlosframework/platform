@@ -772,6 +772,12 @@ var routeDecls = []routeDecl{
 	// Its read (`carlos protection` with no flag): the stored settings under
 	// the PUT's own gate, since they are the settings that PUT writes.
 	{Pattern: "GET /api/cli/apps/{account}/{app}/telemetry", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Operate), Handler: (*Server).handleAPITelemetryGet},
+	// The app's edge rules (#1689, apiedgerules.go): the request headers it
+	// reserves and the paths it keeps private. On the telemetry PUT's
+	// footing: Operate only, owner authority (telemetryGate), and never the
+	// app's own token, since the rules guard that app's own traffic.
+	{Pattern: "GET /api/cli/apps/{account}/{app}/edge-rules", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Operate), Handler: (*Server).handleAPIEdgeRulesGet},
+	{Pattern: "PUT /api/cli/apps/{account}/{app}/edge-rules", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Operate), Handler: (*Server).handleAPIEdgeRulesPut},
 	{Pattern: "POST /api/cli/apps/{account}/{app}/instances", Kind: kindCLIScoped, Allow: svcrole.Allow(svcrole.Instance), Target: scopeCreateBody, Handler: (*Server).handleAPIInstanceCreate},
 	{Pattern: "GET /api/cli/apps/{account}/{app}/instances/{host}", Kind: kindCLIScoped, Allow: svcrole.Allow(svcrole.Instance), Target: scopeHost, Handler: (*Server).handleAPIInstanceGet},
 	// PATCH is the multi-upstream repoint (issue #152): the two fields of a

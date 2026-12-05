@@ -167,12 +167,17 @@ func (s *opCountingStore) listETags(ctx context.Context, prefix string) ([]relea
 }
 
 // doorCountingStore is the shape of the fleet store door (fleetapi): Store,
-// Opener, ETagLister and AccountListDirs.
+// Opener, ETagLister, AccountListDirs and edgeRulesDoorMarks.
 type doorCountingStore struct{ *opCountingStore }
 
 // AccountScopedListDirs answers as the door does: hiding it would send the
 // boot walk and the first full pass back to listing the whole account (#1682).
 func (s doorCountingStore) AccountScopedListDirs() bool { return release.HasAccountListDirs(s.inner) }
+
+// StoreMarksEdgeRules answers as the door's client does: hiding it would
+// make the first pass read a current hub's refusal as an old hub's
+// (edgerules_pass.go, edgeRulesDoorMarks).
+func (s doorCountingStore) StoreMarksEdgeRules() bool { return storeMarksEdgeRules(s.inner) }
 
 func (s doorCountingStore) Open(ctx context.Context, key string) (io.ReadCloser, string, error) {
 	return s.open(ctx, key)
@@ -264,13 +269,14 @@ const (
 	extBucketListDirs
 	extAppMutationRunner
 	extAccountListDirs
+	extEdgeRulesMarks
 )
 
 type storeExt uint32
 
 const (
 	plainShape = storeExt(0)
-	doorShape  = extOpener | extETagLister | extAccountListDirs
+	doorShape  = extOpener | extETagLister | extAccountListDirs | extEdgeRulesMarks
 	dirShape   = extOpener | extPutStreamer | extPageLister | extModLister | extSizeLister |
 		extConditionalGetter | extETagLister | extConditionalDeleter | extIndexedDeleter | extBatchDeleter
 )
@@ -318,6 +324,8 @@ func storeExts(s release.Store) storeExt {
 	has(extAppMutationRunner, ok)
 	_, ok = s.(release.AccountListDirs)
 	has(extAccountListDirs, ok)
+	_, ok = s.(edgeRulesDoorMarks)
+	has(extEdgeRulesMarks, ok)
 	return e
 }
 

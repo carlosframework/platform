@@ -83,21 +83,7 @@ func (s *Server) apiAccountAppSaying(w http.ResponseWriter, r *http.Request, has
 		http.NotFound(w, r)
 		return "", nil, "", false
 	}
-	// A linked app (spec §6.0) is managed at home: every method, reads
-	// included, by the door's own policy (linkedpolicy.go). Before the
-	// door's own existence lookup, so a door whose subject is not a live
-	// app (restore's trashed one) refuses a linked name too; the caller is
-	// already a member of the account, so this tells it nothing new.
-	if ref := s.linkedAppRefusal(r, acct, app); ref != nil {
-		jsonError(w, ref.Status, ref.Msg)
-		return "", nil, "", false
-	}
-	found, err := has(acct.ID, app)
-	if err != nil {
-		log.Printf("console: api has-app %s/%s: %v", acct.Sqid, app, err)
-	}
-	if err != nil || !found {
-		http.NotFound(w, r)
+	if !s.admitAppDoor(w, r, acct, app, has) {
 		return "", nil, "", false
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -109,6 +95,61 @@ func (s *Server) apiAccountAppSaying(w http.ResponseWriter, r *http.Request, has
 	s.captureCopiesAdmission(r, acct, app)
 	s.writePlanWarnings(w, r, p, acct) // plans 4a, as apiPrincipalAccount
 	return auditActor(p, acct), acct, app, true
+}
+
+// admitAppDoor is the resolver's last word on the app, answering any
+// refusal itself. A linked app (spec §6.0) is managed at home: every
+// method, reads included, by the door's own policy (linkedpolicy.go).
+// That is checked before has, the door's own existence lookup, so a door
+// whose subject is not a live app (restore's trashed one) refuses a linked
+// name too; the caller is already a member of the account, so this tells
+// it nothing new.
+//
+// A request that carries an admission (withAppAdmission) is admitted by one
+// read of the live app row instead (admitAppIdentity), for a door whose
+// subject is a live app.
+func (s *Server) admitAppDoor(w http.ResponseWriter, r *http.Request, acct *Account, app string, has func(int64, string) (bool, error)) bool {
+	if dst, ok := r.Context().Value(appAdmissionKey{}).(*appAdmission); ok {
+		return s.admitAppIdentity(w, r, acct, app, dst)
+	}
+	if ref := s.linkedAppRefusal(r, acct, app); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return false
+	}
+	found, err := has(acct.ID, app)
+	if err != nil {
+		log.Printf("console: api has-app %s/%s: %v", acct.Sqid, app, err)
+	}
+	if err != nil || !found {
+		http.NotFound(w, r)
+		return false
+	}
+	return true
+}
+
+// admitAppIdentity admits a live app by one read of its row (appIdentity):
+// the door's linked policy is applied to the link that read found, and its
+// lifetime and link are stored in dst. The door's write compares them again
+// under the app lock (appSettingMutationAs), so admission and mutation are
+// the same app lifetime and link (Astra R3 P1-6). A failed read refuses as
+// the linked guard does (503): the guard fails closed.
+func (s *Server) admitAppIdentity(w http.ResponseWriter, r *http.Request, acct *Account, app string, dst *appAdmission) bool {
+	life, link, live, err := s.store.appIdentity(acct.ID, app)
+	if err != nil {
+		log.Printf("console: api admit %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusServiceUnavailable, copyLinkedCheckFailed)
+		return false
+	}
+	if ref := s.linkedRefusalOf(r.Context(), acct, app, linkedAppPolicy(r.Pattern), link); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return false
+	}
+	if !live {
+		http.NotFound(w, r)
+		return false
+	}
+	*dst = appAdmission{life: life, link: link}
+	return true
 }
 
 // auditActor renders a principal for the audit trail, for the log lines that

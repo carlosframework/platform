@@ -361,6 +361,14 @@ func (e *Edge) serveHeld(w http.ResponseWriter, r *http.Request, rt registry.Rou
 	if s.afterMapCheck != nil {
 		s.afterMapCheck()
 	}
+	// The edge-rules invariant (#1689 R3 I1) once registered: an app that
+	// gained rules since its request's admission is never held, asleep or
+	// not. Closed like an unheld host, before any leg or held answer.
+	if !e.deferredDeliveryAllowed(rt, false) {
+		s.finish(st, heldCloseUnmanaged)
+		writeHeldClosed(w, s.cfg.WriteDeadline)
+		return
+	}
 	t := &heldTask{
 		e: e, cfg: s.cfg, st: st, host: rt.Host, rt: rt, proxy: proxy,
 		w: w, rc: http.NewResponseController(w), r: r,
@@ -518,6 +526,19 @@ func (t *heldTask) run() heldCloseReason {
 					return heldCloseWriteFailed
 				}
 				continue
+			}
+			// The edge-rules invariant (#1689 R3 I1), at every leg's open,
+			// the first included: the leg goes to the stream's own route
+			// only while that route and app are still published for the
+			// host with confirmed, empty rules. Otherwise the stream ends
+			// as a reload's close ends it, and the client reconnects
+			// through admission, whatever the reload's sweep has yet to do.
+			if !t.e.deferredDeliveryAllowed(t.rt, false) {
+				res.leg.Done()
+				if !t.committed {
+					_ = t.commit()
+				}
+				return heldCloseUnmanaged
 			}
 			t.openLeg(res.leg, t.admitExempt)
 		case m := <-legC:

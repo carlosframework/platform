@@ -947,7 +947,10 @@ CREATE INDEX IF NOT EXISTS timers_due ON timers (next_at) WHERE next_at > 0;`); 
 	if err := r.migrateLinks(); err != nil {
 		return err
 	}
-	return r.migrateHomeLink()
+	if err := r.migrateHomeLink(); err != nil {
+		return err
+	}
+	return r.migrateEdgeRules(context.Background())
 }
 
 // migrateAccounts brings the accounts table to its multi-account shape:
@@ -3964,7 +3967,7 @@ func (r *Registry) DeletePath(host, prefix string) error {
 
 // Fingerprint summarizes the routes, fleets, fleet_boxes, route_aliases,
 // wildcard_domains, route_paths, regional_domains, account_namespaces,
-// link_channels, home_link
+// link_channels, app_edge_rules, home_link
 // and home_link_apps tables (link_channels without its connection columns,
 // home_link without its state column and with only its token's sha256) over
 // a fresh
@@ -4402,6 +4405,15 @@ FROM fleet_boxes ORDER BY fleet, label`)
 		return "", err
 	}
 
+	// app_edge_rules (#1689, edge reserved rules spec §3): the edge loads
+	// each app's rules in Reload and holds an app with no row pending, so a
+	// row added, changed or deleted must reload it. account, app, rules and
+	// unconfirmed hash; updated_at does not. Same marker rule as
+	// regional_domains (fingerprintEdgeRules).
+	if err := fingerprintEdgeRules(context.Background(), db, h); err != nil {
+		return "", err
+	}
+
 	// home_link and home_link_apps (linked deployments, the home side):
 	// the agent's link loop reloads on them (homelink.go,
 	// fingerprintHomeLink). The agent's own state column is not hashed.
@@ -4432,7 +4444,8 @@ FROM fleet_boxes ORDER BY fleet, label`)
 // silently drops caps grants and console unit stamps. Gating the snapshot on
 // Fingerprint meant a caps grant or a unit stamp never triggered a write at
 // all. So SnapshotFingerprint hashes EVERY column of routes, plus accounts,
-// fleets and fleet_boxes — anything the restore has to reproduce.
+// fleets, fleet_boxes, the import journal and app_edge_rules — anything
+// the restore has to reproduce.
 //
 // The routes query is `SELECT rowid, ` + routeCols, so a column added to
 // routeCols is covered here automatically (no fourth place to update); the
@@ -4699,6 +4712,14 @@ FROM fleet_boxes ORDER BY fleet, label`)
 		return "", err
 	}
 	if err := hashImportJournal(db, h); err != nil {
+		return "", err
+	}
+	// app_edge_rules (#1689): Fingerprint's section and marker rule, so a
+	// registry with no rows digests as it did before the table existed. The
+	// host pass can rebuild a row from the bucket, but an app's rules are
+	// rare, deliberate writes, so a restore should carry the latest copy
+	// rather than serve older rules until the next pass.
+	if err := fingerprintEdgeRules(context.Background(), db, h); err != nil {
 		return "", err
 	}
 

@@ -1535,11 +1535,16 @@ type Server struct {
 	// (apilinks.go). Tests only: the barrier between the apps row and the
 	// forward row.
 	linkPublishHook func(linkID, stage string)
-	// appSettingHook, when non-nil, is called by appSettingWrite after it
+	// appSettingHook, when non-nil, is called by appSettingMutation (so by
+	// appSettingWrite and the edge-rules PUT) after it
 	// has read the app it was admitted for and before it takes the app
 	// lock. Tests only: the barrier that delays a setting write past an
 	// unpublish.
 	appSettingHook func(sqid, app string)
+	// edgeRulesGateHook, when non-nil, is called by the edge-rules PUT as
+	// soon as its gate has admitted the app. Tests only: the barrier that
+	// replaces the app between admission and the write.
+	edgeRulesGateHook func(sqid, app string)
 	// homeLink is the home side's link state (homelink.go): the link
 	// request in flight, a pending unlink, and the lock that serializes the
 	// home link doors.

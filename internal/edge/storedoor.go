@@ -15,9 +15,10 @@
 // token, static (non-fleet) name, another tenant's key, a key that does not
 // exist, a key shaped like a traversal. The keyspace must never be an
 // oracle, so no response distinguishes them, and no refusal ever costs more
-// than one constant-time verify. The one exception is an absent app policy
-// the caller may read, whose 404 says so (aclRead, storeAbsentHeader): that
-// tells the caller nothing about a key it is not entitled to.
+// than one constant-time verify. The one exception is an absent key of two
+// shapes the caller may read, its own app policy or its own app's edge rules,
+// whose 404 says so (aclRead, storeAbsentHeader): that tells the caller
+// nothing about a key it is not entitled to.
 package edge
 
 import (
@@ -39,6 +40,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/edgerules"
 	"github.com/carlosframework/platform/internal/plans"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -56,9 +58,18 @@ const (
 	storeETagsPath = "/store/etags"
 
 	// storeAbsentHeader marks the one 404 that means "absent" rather than
-	// "refused": a GET of a key appPolicyRead grants that the store does not
-	// have. internal/fleetapi reads it under the same name.
+	// "refused": a GET of a key that appPolicyRead or edgeRulesRead names and
+	// the store does not have. internal/fleetapi reads it under the same name.
 	storeAbsentHeader = "Carlos-Store-Absent"
+
+	// storeMarksHeader says, on every 2xx object answer to an authenticated
+	// box (markCapable), that this door marks the absence of the box's own
+	// edge-rules keys. A box that has seen it knows an unmarked 404 on such
+	// a key is a refusal, not an old hub's absence (#1689, internal/fleetapi
+	// reads it under the same name). Never on a refusal or a 404, so it
+	// tells a caller nothing a 2xx did not already.
+	storeMarksHeader = "Carlos-Store-Marks"
+	storeMarksValue  = "edge-rules"
 
 	// maxStoreKeyBytes is the pre-ACL key ceiling (spec: keys >1024 bytes are
 	// refused before the ACL runs). S3's own limit.
@@ -242,9 +253,10 @@ func (d *storeDoor) serveObject(w http.ResponseWriter, r *http.Request, sqid, fl
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				// Byte-identical to every refusal above, except for a policy
-				// key the box may read: there the store's "absent" is marked,
-				// so the box can tell "no policy" from a refusal (aclRead).
-				if appPolicyRead(sqid, key) {
+				// or edge-rules key the box may read: there the store's
+				// "absent" is marked, so the box can tell "no policy" or "no
+				// rules" from a refusal (aclRead, edgeRulesRead).
+				if appPolicyRead(sqid, key) || edgeRulesRead(sqid, key) {
 					w.Header().Set(storeAbsentHeader, "1")
 				}
 				http.NotFound(w, r)
@@ -276,6 +288,7 @@ func (d *storeDoor) serveObject(w http.ResponseWriter, r *http.Request, sqid, fl
 		if size >= 0 {
 			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 		}
+		markCapable(w)
 		w.WriteHeader(http.StatusOK)
 		if _, err := io.Copy(dst, src); err != nil {
 			// Abort an incomplete response, including one with no length.
@@ -320,6 +333,7 @@ func (d *storeDoor) serveObject(w http.ResponseWriter, r *http.Request, sqid, fl
 		if etag != "" {
 			w.Header().Set("ETag", etag)
 		}
+		markCapable(w)
 		w.WriteHeader(http.StatusOK)
 	case http.MethodDelete:
 		if !aclWrite(sqid, fleet, key) {
@@ -330,10 +344,18 @@ func (d *storeDoor) serveObject(w http.ResponseWriter, r *http.Request, sqid, fl
 			d.storeFailed(w, r, "delete", key, err)
 			return
 		}
+		markCapable(w)
 		w.WriteHeader(http.StatusNoContent) // idempotent, per the Store contract
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// markCapable sets storeMarksHeader on a 2xx object answer about to be
+// written. Every caller is past auth and the ACL, and calls it only on its
+// success path, so no refusal or 404 ever carries it.
+func markCapable(w http.ResponseWriter) {
+	w.Header().Set(storeMarksHeader, storeMarksValue)
 }
 
 type storeGETWriter struct {
@@ -687,10 +709,17 @@ func canonicalPrefix(raw string) (string, bool) {
 // never the control/app-policy/ prefix. Plain listing is not granted (aclDir
 // and aclListScope are unchanged); the one listing is serveETagListing's,
 // policy-only. Write stays console-only: aclWrite never answers true for a
-// policy key. A GET of a granted policy key that the store does not have is
-// the one 404 carrying storeAbsentHeader: a box that read a refusal as
-// absence would drop the app's policy, so it must be able to tell the two
-// apart, and it may already read the key, so the mark is no oracle.
+// policy key. Two 404s carry storeAbsentHeader. The first is a GET of a
+// granted policy key that the store does not have: a box that read a
+// refusal as absence would drop the app's policy, so it must be able to
+// tell the two apart, and it may already read the key, so the mark is no
+// oracle. The second is a GET of the box's own app edge rules
+// (edgerules.Key, #1689) that the store does not have, for the same reason:
+// a refusal read as absence would clear the app's rules. Edge rules need no
+// grant of their own: they sit under apps/<sqid>/, which is already the
+// box's (edgeRulesRead). Every 2xx object answer also carries
+// storeMarksHeader, so a box learns this door marks absence at all and
+// stops reading an unmarked edge-rules 404 as an old hub's.
 //
 // The seeds floor (seeds.FloorKey, fleet seeded create design §3.4) is
 // granted because a fleet box must arm it before it can place a seed file:
@@ -740,6 +769,19 @@ func appPolicyRead(sqid, key string) bool {
 	}
 	app, ok := strings.CutSuffix(file, ".json")
 	return ok && release.ValidApp(app) && key == release.AppPolicyKey(sqid, app)
+}
+
+// edgeRulesRead is the one apps/ shape whose absence the door marks:
+// exactly edgerules.Key(sqid, app), the box's own account and a valid app
+// name. It grants nothing, since aclRead already grants all of apps/<sqid>/;
+// it only names the key a box must be able to confirm absent, so a refusal
+// never reads as "this app has no rules".
+func edgeRulesRead(sqid, key string) bool {
+	if sqid == "" {
+		return false
+	}
+	acct, app, ok := edgerules.KeyFor(key)
+	return ok && acct == sqid && key == edgerules.Key(sqid, app)
 }
 
 // systemReadKey is the two shapes the system-update spec (§3) grants every
@@ -989,6 +1031,7 @@ func (d *storeDoor) serveClaim(w http.ResponseWriter, r *http.Request, sqid, key
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", strconv.Itoa(len(out)))
+	markCapable(w)
 	w.Write(out)
 }
 

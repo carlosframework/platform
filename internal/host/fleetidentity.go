@@ -108,8 +108,12 @@ func resolveFleetIdentity(getenv func(string) string) (FleetIdentity, error) {
 //   - CARLOS_FLEET set but the identity invalid, or CARLOS_FLEET unset
 //     while CARLOS_REGION is a fleet placement: FleetWakeUnknown, every
 //     labelled wake refused, naming the identity error;
-//   - neither: FleetWakeNone, a box not on a fleet, which skips the check.
+//   - neither (boxOnFleet false): FleetWakeNone, a box not on a fleet,
+//     which skips the check.
 func fleetWakeFor(getenv func(string) string, identity FleetIdentity, identErr error, store release.Store) activator.FleetWake {
+	if !boxOnFleet(getenv, identErr) {
+		return activator.FleetWake{}
+	}
 	if identErr == nil {
 		w := activator.FleetWakeChecked(identity.Label, store)
 		w.Fleet = identity.Fleet
@@ -117,16 +121,26 @@ func fleetWakeFor(getenv func(string) string, identity FleetIdentity, identErr e
 	}
 	region := strings.TrimSpace(getenv("CARLOS_REGION"))
 	if errors.Is(identErr, errNotFleetBox) {
-		fleet, ok := registry.FleetPlacement(region)
-		if !ok {
-			return activator.FleetWake{}
-		}
+		fleet, _ := registry.FleetPlacement(region)
 		return activator.FleetWakeIdentityUnknown(fleet,
 			fmt.Errorf("CARLOS_REGION=%q places this box on fleet %q, but CARLOS_FLEET is not set", region, fleet),
 			activator.FleetRecordFrom(store))
 	}
 	fleet := strings.TrimSpace(getenv("CARLOS_FLEET"))
 	return activator.FleetWakeIdentityUnknown(fleet, identErr, activator.FleetRecordFrom(store))
+}
+
+// boxOnFleet reports whether this box is on a fleet by its role or its
+// placement, whatever its deploy store: a resolved fleet identity,
+// CARLOS_FLEET set but the identity invalid (identErr from
+// resolveFleetIdentity), or CARLOS_FLEET unset while CARLOS_REGION is a
+// fleet placement. fleetWakeFor and edgeRulesFleetBox share it.
+func boxOnFleet(getenv func(string) string, identErr error) bool {
+	if !errors.Is(identErr, errNotFleetBox) {
+		return true
+	}
+	_, ok := registry.FleetPlacement(strings.TrimSpace(getenv("CARLOS_REGION")))
+	return ok
 }
 
 func recheckReplicaPickup(ctx context.Context, launch runLauncher, rt registry.Route) error {

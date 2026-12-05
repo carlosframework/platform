@@ -28,6 +28,10 @@ type remotePathMap struct {
 type routeTable struct {
 	hosts  map[string]upstream
 	remote map[string]remotePathMap
+	// rules is every app's compiled edge rules by edgeRulesKey, as the
+	// reload that built hosts loaded them, for apps served without a route
+	// here (the far asset catch, deferredDeliveryAllowed). Nil when unarmed.
+	rules map[string]loadedRules
 }
 
 // table is the whole published snapshot; nil before the first Reload.

@@ -53,6 +53,7 @@ import (
 	"github.com/carlosframework/platform/internal/democlaim"
 	"github.com/carlosframework/platform/internal/edgeguard"
 	"github.com/carlosframework/platform/internal/edgeproof"
+	"github.com/carlosframework/platform/internal/edgerules"
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/gate"
 	"github.com/carlosframework/platform/internal/geo"
@@ -351,6 +352,15 @@ type Edge struct {
 	// which runs while the tunnel loop may already be serving, hence the
 	// atomic. Once armed it is never set back to nil.
 	assets atomic.Pointer[assetState]
+	// edgeRules, when non-nil, arms app edge rules (edgerules.go, #1689):
+	// Reload loads app_edge_rules into each upstream, and ServeHTTP enforces
+	// them and holds a route whose app has no row. Stored by EnableEdgeRules
+	// from the agent's ready hook; never set back to nil.
+	edgeRules atomic.Pointer[edgeRulesArm]
+	// reloadOwed is set when a reload fails on an armed edge and cleared by
+	// the next successful one (noteReloadDone); Watch reloads on its next
+	// tick while it is set, even with the fingerprint unchanged.
+	reloadOwed atomic.Bool
 	// pages, when non-nil, is the home box's page index (pagecache.go),
 	// stored by EnablePageCache. Nil serves no page and stores none; the
 	// page diagnostics still run.
@@ -689,6 +699,15 @@ type upstream struct {
 	// the rest of the entry. An open upgrade stays only while the current
 	// map still serves its host with the tenancy it was admitted under.
 	tenancy tenancy
+	// rules is the route's app's compiled edge rules (edgerules.go, #1689)
+	// and rulesPending says an armed edge has no row for that app yet. Set
+	// by Reload only when edge rules are armed, on every route with an app
+	// but a status route; both zero otherwise. The alias, path and regional
+	// folds copy them with the rest of the entry, so a request is always
+	// checked against the rules of the app that serves it. rulesUnconfirmed
+	// says the app's row is unconfirmed: enforced, never held (#1689 R3).
+	rules                          *edgerules.Matcher
+	rulesPending, rulesUnconfirmed bool
 }
 
 // New builds an Edge over reg and performs the startup reload. act may be nil
@@ -1002,7 +1021,7 @@ func (e *Edge) statusHandlerFor(rt registry.Route) http.Handler {
 // enableTunnelsFromEnv, Watch, SIGHUP, the agent's layout pass) takes the
 // lock by calling Reload. Right after the swap, sweepUpgrades closes every
 // open upgrade the new map no longer serves for its tenancy.
-func (e *Edge) Reload() error {
+func (e *Edge) Reload() (err error) {
 	var id uint64
 	if h := e.hooks; h != nil {
 		id = e.reloadSeq.Add(1)
@@ -1012,6 +1031,9 @@ func (e *Edge) Reload() error {
 	}
 	e.reloadMu.Lock()
 	defer e.reloadMu.Unlock()
+	// A failed reload on an armed edge owes one that Watch makes on its next
+	// tick, whatever the fingerprint (edgerules.go); a successful one pays it.
+	defer func() { e.noteReloadDone(err) }()
 	e.loadDemoMoved()
 	// Link credentials first, and applied at once (SetLinkAuth): a link's
 	// revocation or rotation (linked deployments spec §5.3, §6.2) closes
@@ -1118,6 +1140,21 @@ func (e *Edge) Reload() error {
 	}
 	e.hubArmed.Store(hub)
 	verdict := FleetArmVerdict(routes, owners, hub, e.tunnels != nil)
+	// App edge rules (edgerules.go, #1689), read only when armed: each
+	// route's upstream below takes its app's rules, or is pending when its
+	// app has no row. A failed read aborts the reload like every other
+	// registry read here, so the old map, rules included, keeps serving.
+	// Unarmed, rulesByApp stays nil and no upstream carries rules.
+	rulesArm := e.edgeRules.Load()
+	var rulesByApp map[string]loadedRules
+	rulesPending := map[edgeRulesPair]bool{}
+	if rulesArm != nil {
+		rows, err := e.reg.ListEdgeRules()
+		if err != nil {
+			return err
+		}
+		rulesByApp = loadEdgeRules(rows)
+	}
 	for _, t := range routes {
 		// A sidecar is a member that serves nothing: it binds no socket, and
 		// nothing — inside the box or outside it — may ever dial it. Refused
@@ -1489,8 +1526,10 @@ func (e *Edge) Reload() error {
 				"route %s is a hibernating instance but this box has no activator, so nothing here will create %s or start its process. If this box runs `carlos agent`, set CARLOS_HIBERNATE_BUCKET in /etc/carlos/host.env and restart carlos-edge; `carlos edge` on its own never runs instances.",
 				t.Host, t.Socket))
 		}
-		m[t.Host] = upstream{demoAPIProxy: demoAPIProxy, proxy: proxy, route: t, hibernating: hib, viaTunnel: viaTunnel, genManaged: genManaged, handoff: handoff,
+		up := upstream{demoAPIProxy: demoAPIProxy, proxy: proxy, route: t, hibernating: hib, viaTunnel: viaTunnel, genManaged: genManaged, handoff: handoff,
 			rate: e.parseRateSettings(t), tenancy: ten, localBackend: !viaTunnel && (arm == ArmSocket || hib)}
+		edgeRulesFor(&up, t, rulesByApp, rulesPending)
+		m[t.Host] = up
 	}
 	// Path routes, folded BEFORE aliases so an alias of a prefix-routed
 	// hostname inherits its map along with everything else it copies — an
@@ -1637,7 +1676,7 @@ func (e *Edge) Reload() error {
 	// Before the publication: a request that misses a retiring copy's host
 	// in m must already find it retiring (R28).
 	e.noteRetiredCopies(prevMap, m)
-	e.upstreams.Store(&routeTable{hosts: m, remote: remote})
+	e.upstreams.Store(&routeTable{hosts: m, remote: remote, rules: rulesByApp})
 	if h := e.hooks; h != nil && h.afterPublish != nil {
 		_ = h.afterPublish(id)
 	}
@@ -1656,15 +1695,23 @@ func (e *Edge) Reload() error {
 	// Edge-held streams (spec 2026-10-28 §3.4): a host this edge no longer
 	// holds streams for (removed, moved, made always-on, repointed to a
 	// tunnel or fleet box) has its held streams closed, after the swap, so
-	// each browser reconnects and is routed by the new map.
+	// each browser reconnects and is routed by the new map. So does a host
+	// whose app's edge rules changed (edgeRulesSame): a held stream opens
+	// each leg from the request admitted under the old rules.
 	if e.held != nil {
 		for _, h := range e.held.hosts() {
-			if u, ok := m[h]; !ok || !u.hibernating || !u.route.Hibernate {
+			if u, ok := m[h]; !ok || !u.hibernating || !u.route.Hibernate || !edgeRulesSame(prevMap[h], u) {
 				e.held.closeHost(h)
 			}
 		}
 	}
 	e.pageRoutes, e.pageRoutesRead = routes, true
+	// Apps the map holds pending (no edge-rules row): logged, and handed to
+	// the host's hook to read at once. reportMissing calls the hook on its
+	// own goroutine, never under reloadMu.
+	if rulesArm != nil {
+		e.reportMissing(rulesArm.missing, rulesPending)
+	}
 	e.runReloadHooks()
 	return nil
 }
@@ -2585,7 +2632,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// edge has no activator (Reload), so the hold branch is unreachable on
 	// `carlos edge`.
 	isLogin := r.Method == http.MethodPost && r.URL.Path == gate.LoginPath
-	r, held, answered := classifyHold(w, r, up, !isLogin)
+	r, held, answered := classifyHold(w, r, up, !isLogin, e.holdableRules(up))
 	if answered {
 		return
 	}
@@ -2692,7 +2739,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// The second classification of a login POST, on the upstream its
 	// `next` settled on (see the first, above).
 	if isLogin {
-		if r, held, answered = classifyHold(w, r, up, true); answered {
+		if r, held, answered = classifyHold(w, r, up, true, e.holdableRules(up)); answered {
 			return
 		}
 	}
@@ -2714,7 +2761,16 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// A route or host a lapse turned off (plandisabled.go): the same place,
 	// so it is not metered, gated, cached or woken either.
-	if !e.planDisabledAdmit(w, r, host, up.route) {
+	//
+	// Then app edge rules (edgerules.go, #1689), on the final upstream's
+	// app: a pending app's 503, a private path's 404, and the app's
+	// reserved headers and trailers deleted. Here because everything that
+	// decides who serves the request has run (the forwards, the login
+	// re-resolution, the door's scope, the import gate, a lapse's page),
+	// and ahead of the meter, the guard, the password gate, held streams,
+	// the upgrade branch, the caches, the rate limit, the activator and the
+	// proxy. A door caller is checked like any visitor.
+	if !e.planDisabledAdmit(w, r, host, up.route) || !e.edgeRulesAdmit(w, r, up) {
 		return
 	}
 	// The visitor's country for the site's own pages (geoanswer.go,
@@ -3205,11 +3261,20 @@ func isHeldStreamRequest(r *http.Request) bool {
 // served as an ordinary request. It reads the mark ServeHTTP recorded
 // (markedRequest), never the query, so it can run again after the query
 // has been cleaned.
-func classifyHold(w http.ResponseWriter, r *http.Request, up upstream, strip bool) (_ *http.Request, held, answered bool) {
+//
+// An app whose edge rules are not confirmed empty (rulesEmpty false, from
+// holdableRules) is never held, here or downstream (#1689 R3 I3): its
+// marked request is served like one to any other route, through the
+// activator and the proxy, and its marker is stripped even on a tunnel or
+// fleet forward row, so no box past this one holds it either. A held
+// stream replays the request admitted at its start, leg after leg, which
+// no later rules change could reach.
+func classifyHold(w http.ResponseWriter, r *http.Request, up upstream, strip, rulesEmpty bool) (_ *http.Request, held, answered bool) {
 	if !markedRequest(r) {
 		return r, false, false
 	}
 	switch {
+	case !rulesEmpty:
 	case up.hibernating && up.route.Hibernate:
 		if !isHeldStreamRequest(r) {
 			w.Header().Set("Cache-Control", "no-store")
@@ -3924,7 +3989,10 @@ func (e *Edge) Watch(stop <-chan struct{}) {
 		if e.lbHealth != nil && e.servingPathLive() {
 			e.lbHealth.EdgeBeat(time.Now())
 		}
-		if fp == last {
+		// A reload owed (noteReloadDone: an armed edge's failed reload,
+		// whoever ran it) is made even when the fingerprint has not moved.
+		changed := fp != last
+		if !changed && !e.reloadOwed.Load() {
 			continue
 		}
 		// last is baselined only on a SUCCESSFUL reload: a fleet detach is a
@@ -3953,7 +4021,11 @@ func (e *Edge) Watch(stop <-chan struct{}) {
 		if h := e.hooks; h != nil && h.afterRecord != nil {
 			h.afterRecord(fp)
 		}
-		log.Printf("edge: registry changed — reloaded (%d route(s))", len(e.current()))
+		if changed {
+			log.Printf("edge: registry changed — reloaded (%d route(s))", len(e.current()))
+		} else {
+			log.Printf("edge: retried a failed reload (registry unchanged), reloaded (%d route(s))", len(e.current()))
+		}
 	}
 }
 
