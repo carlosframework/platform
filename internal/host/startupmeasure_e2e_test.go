@@ -164,6 +164,9 @@ func (d *slowDoor) scoped(prefix string) string {
 // AccountScopedListDirs: the door's shape (#1682).
 func (d *slowDoor) AccountScopedListDirs() bool { return d.acct != "" }
 
+// StoreMarksEdgeRules: the door's shape (#1689), a current door's answer.
+func (d *slowDoor) StoreMarksEdgeRules() bool { return true }
+
 func (d *slowDoor) Delete(ctx context.Context, key string) error {
 	defer d.begin(opDelete, key)()
 	return d.inner.Delete(ctx, key)

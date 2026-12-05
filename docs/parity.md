@@ -12,10 +12,10 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 |---|---:|
 | both | 49 |
 | partial | 9 |
-| gap | 73 |
+| gap | 74 |
 | cli-only | 21 |
 | console-only | 19 |
-| Total | 171 |
+| Total | 172 |
 
 ## account
 
@@ -117,6 +117,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | domains-placements | gap | `domains placements` |  | [wp-settings](#wp-settings) |  |
 | gate | both | `gate set`<br>`gate clear`<br>`gate list` | `POST /a/{sqid}/apps/{app}/gate`<br>`GET /a/{sqid}/apps/{app}/settings/{section}` |  |  |
 | ratelimit | both | `ratelimit show`<br>`ratelimit set`<br>`ratelimit clear` | `POST /a/{sqid}/apps/{app}/ratelimit`<br>`GET /a/{sqid}/apps/{app}/settings/{section}` |  |  |
+| reserved | gap | `reserved show`<br>`reserved set`<br>`reserved clear` |  | [wp-settings](#wp-settings) |  |
 | assets | gap | `assets status`<br>`assets purge` |  | [wp-settings](#wp-settings) |  |
 
 ## email
@@ -317,6 +318,7 @@ Discussion #735.
 - `features-set` (config), CLI has `features set`
 - `domains-paths` (domains), CLI has `domains paths`
 - `domains-placements` (domains), CLI has `domains placements`
+- `reserved` (domains), CLI has `reserved show`, `reserved set`, `reserved clear`
 - `assets` (domains), CLI has `assets status`, `assets purge`
 - `geo` (observe), CLI has `geo`
 - `explain` (observe), CLI has `explain`

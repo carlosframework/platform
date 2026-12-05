@@ -533,6 +533,10 @@ func (l *passLegs) run(ctx context.Context, what string, keep func(registry.Rout
 		l.bs.refreshKept(ctx, keep)
 		mark("build states")
 	}
+	// App edge rules (#1689, edgerules_pass.go): every app this box routes
+	// gets its row, the armed edge's precondition for serving it.
+	edgeRulesPass(ctx, store, l.reg)
+	mark("edge rules")
 	telemetryPass(ctx, store, l.reg)
 	mark("telemetry")
 	// The moves pass takes its own snapshot inside w.pass (spec §4.3): it

@@ -2,7 +2,7 @@ package provision
 
 // Record-write census entry for #1716 (fleet boxes' instances, 48h
 // mean/peak and requests per hour in `carlos status --instances`), layered
-// on s3Polling5WriteCensusInventory (main's newest at 1693bf61c). Reviewed
+// on edgeRules1689WriteCensusInventory (main's newest at 358b1d507). Reviewed
 // by the branch author and the cross-model reviewer (Astra) with the branch.
 // No record write is added, moved or reclassified:
 //   - Server.handleAPIStatusInstances keeps its one key site, the
@@ -12,7 +12,7 @@ package provision
 //     limits), reads the per-instance usage days (statusRequestRates, reads
 //     only) and reports refused fleet boxes. It writes nothing.
 func fleetInstanceMetrics1716WriteCensusInventory() []censusEntry {
-	entries := append([]censusEntry(nil), s3Polling5WriteCensusInventory()...)
+	entries := append([]censusEntry(nil), edgeRules1689WriteCensusInventory()...)
 	replacements := []censusEntry{
 		{"internal/console/apistatusinstances.go", "Server.handleAPIStatusInstances", "key-site", "lit:instances", "aef00a6a1698c923a24842ec0b78c5edf0eb7b1bc5729e0d414f9d115f9c2c6c"},
 	}

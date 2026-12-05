@@ -83,6 +83,8 @@ func instancesFloorPass(ctx context.Context, store release.Store, reg *registry.
 		bs.refreshAll(ctx)
 		st.mark("build states")
 	}
+	edgeRulesPass(ctx, store, reg)
+	st.mark("edge rules")
 	telemetryPass(ctx, store, reg)
 	st.mark("telemetry")
 	runMovesPass(ctx, store)

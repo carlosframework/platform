@@ -324,7 +324,7 @@ func (e *Edge) serveAssetLocal(w http.ResponseWriter, r *http.Request, host stri
 		done(nil)
 		return true
 	}
-	e.leadAssetFill(w, r, release, done, func(ctx context.Context, onHeader func(assetVerdict, http.Header)) (*assetcache.Entry, error) {
+	e.leadAssetFill(w, r, release, nil, done, func(ctx context.Context, onHeader func(assetVerdict, http.Header)) (*assetcache.Entry, error) {
 		return e.fillFromApp(ctx, w, r, up, k, onHeader)
 	}, nil, func() { e.assetForward(w, r, up, nil) })
 	return true
@@ -431,7 +431,7 @@ func (e *Edge) serveAssetFillForHop(w http.ResponseWriter, r *http.Request, host
 		return true
 	}
 	unack(w.Header())
-	e.leadAssetFill(w, r, release, done, func(ctx context.Context, onHeader func(assetVerdict, http.Header)) (*assetcache.Entry, error) {
+	e.leadAssetFill(w, r, release, nil, done, func(ctx context.Context, onHeader func(assetVerdict, http.Header)) (*assetcache.Entry, error) {
 		return e.fillFromApp(ctx, w, r, up, k, onHeader)
 	}, func(v assetVerdict, h http.Header) {
 		// The expiry is the header-time storability verdict (§5.3), not a
@@ -537,13 +537,16 @@ type assetFillFunc func(ctx context.Context, onHeader func(assetVerdict, http.He
 // are forwarded then, not when the stream ends), and with the entry when
 // it commits. onHeader, when set, edits the initiator's headers at header
 // time. forward is the uncached fallback that answers the initiator when the
-// fill could not.
+// fill could not. farOwner is the far catch's owner route, nil for a home's
+// own fill.
 //
 // A buffered initiator is answered from the entry it waited for ("miss"),
 // or, when nothing was stored and nothing was written to it, forwarded
 // again as an ordinary request; it is metered once, for the one delivery.
-// A streamed initiator has had its answer already.
-func (e *Edge) leadAssetFill(w http.ResponseWriter, r *http.Request, release func(), done func(*assetcache.Entry),
+// A far one is answered from the entry only while its owner may still be
+// (deferredDeliveryAllowed, #1689 R3 I1), and is forwarded otherwise. A
+// streamed initiator has had its answer already.
+func (e *Edge) leadAssetFill(w http.ResponseWriter, r *http.Request, release func(), farOwner *registry.Route, done func(*assetcache.Entry),
 	fill assetFillFunc, onHeader func(assetVerdict, http.Header), forward func()) {
 	defer done(nil)
 	if release != nil {
@@ -568,7 +571,7 @@ func (e *Edge) leadAssetFill(w http.ResponseWriter, r *http.Request, release fun
 	done(ent)
 	switch {
 	case ent != nil && assetBuffered(r):
-		if serveAssetEntry(w, r, ent, e.assets.Load().clock(), "miss") == nil {
+		if (farOwner == nil || e.deferredDeliveryAllowed(*farOwner, true)) && serveAssetEntry(w, r, ent, e.assets.Load().clock(), "miss") == nil {
 			return
 		}
 		forward()
@@ -1079,6 +1082,13 @@ func (e *Edge) farAssetCatch(r *http.Request, host string) (a HostAssets, eip, b
 //
 // Freshness is not checked: a block that is stale now may be fresh again
 // after the next publish, and the switch should already be there when it is.
+//
+// The edge-rules pass covers them too (#1689): on an armed edge the catch
+// serves an owner from its store only once the registry holds that app's
+// app_edge_rules row, keyed (release.RouteAccount(route), route.App) as a
+// routed app's is, and only while that row is confirmed and empty
+// (deferredDeliveryAllowed);
+// otherwise it forwards to the home.
 func (e *Edge) AssetOwners() []registry.Route {
 	if st := e.assets.Load(); st == nil || st.store == nil {
 		return nil
@@ -1147,6 +1157,17 @@ func (e *Edge) serveAssetFar(w http.ResponseWriter, r *http.Request, host string
 	if !ok {
 		return false
 	}
+	rt := registry.Route{Host: host, Account: a.Account, App: a.App, Kind: "instance"}
+	// The edge-rules invariant (#1689 R3 I1), the first step for an owner:
+	// only an owner with confirmed, empty rules is served here. Any other
+	// goes on to the home, which enforces them, as an ordinary backhaul: no
+	// guard, no metering, no store read and no Range handling on this box.
+	// A stored entry outlives a rules change (its key's generation does not
+	// move), so every delivery after a wait asks again: a joined waiter,
+	// and a buffered fill leader (leadAssetFill's farOwner).
+	if !e.deferredDeliveryAllowed(rt, true) {
+		return false
+	}
 	// The regional test hook (regional.go): the far catch has taken the
 	// request, so a fill or a forward to the home may follow.
 	observeRegional("asset-fill", host)
@@ -1156,7 +1177,6 @@ func (e *Edge) serveAssetFar(w http.ResponseWriter, r *http.Request, host string
 		return true
 	}
 	st := e.assets.Load()
-	rt := registry.Route{Host: host, Account: a.Account, App: a.App, Kind: "instance"}
 	// The instance the per-instance usage family counts this delivery
 	// under (instance usage spec §4): the block's primary only when it is
 	// the request host itself. An alias, or a block from an older publisher
@@ -1272,7 +1292,10 @@ func (e *Edge) serveAssetFar(w http.ResponseWriter, r *http.Request, host string
 	}
 	leader, wait, done := st.flight.join(k.ID())
 	if !leader {
-		if ent, ok := wait(r.Context()); ok && hit(ent) {
+		// The invariant again, as at the start (#1689 R3 I1): rules
+		// published while this request waited send it to the home, never
+		// to the entry the leader stored.
+		if ent, ok := wait(r.Context()); ok && e.deferredDeliveryAllowed(rt, true) && hit(ent) {
 			return true
 		}
 		forward()
@@ -1295,7 +1318,7 @@ func (e *Edge) serveAssetFar(w http.ResponseWriter, r *http.Request, host string
 		done(nil)
 		return true
 	}
-	e.leadAssetFill(cw, r, nil, done, func(ctx context.Context, onHeader func(assetVerdict, http.Header)) (*assetcache.Entry, error) {
+	e.leadAssetFill(cw, r, nil, &rt, done, func(ctx context.Context, onHeader func(assetVerdict, http.Header)) (*assetcache.Entry, error) {
 		// The slot is held for the fill's whole exchange with the home, and
 		// given back before any re-forward takes its own.
 		defer releaseSlot()

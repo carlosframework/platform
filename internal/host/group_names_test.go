@@ -550,7 +550,15 @@ var groupNameProducerInventory = map[string]string{
 	"../edge/assetcatch.go:*Edge.AssetOwners": "2b9ce5620a6defa16f12cb38d389ac59aa594049d37d84746f0a76419ab05b5f",
 	// Name resolution and owner binding unchanged in class; farForward now resolves owner and destination from one snapshot via backhaul; no new name class produced.
 	// Instance usage: serveAssetFar passes the instance host (the asset block's Primary when it equals host, else "") to the usage meter's Record. No new name and no new name class is produced.
-	"../edge/assetcatch.go:*Edge.serveAssetFar": "f3efda75a50705fb81fc7fabcef621aa96d03151e005d218a3b6f710add3ea01",
+	// App edge rules (#1689 R3 I1): serveAssetFar's first step for an
+	// owner, and again after a joined flight's wait, is
+	// deferredDeliveryAllowed on the route it already built from the owner's
+	// account and app; a refusal returns false (the request goes on to its
+	// home as an ordinary backhaul) or is forwarded. leadAssetFill takes the
+	// same route to ask again before a buffered delivery. It only forwards
+	// instead of serving; no name is derived, published or routed anew; no
+	// name class.
+	"../edge/assetcatch.go:*Edge.serveAssetFar": "ef6b7a6fd20553169f4e1e15f981e306b9a65f7023b5f27afc7ac425007f44b0",
 	// Demo protections wrap existing proxies and retain refusal-only names.
 	// They do not derive or publish a new group-name class. The site demo API
 	// proxy is built over an existing exact console row and publishes no name.
@@ -598,7 +606,15 @@ var groupNameProducerInventory = map[string]string{
 	// derived, published or routed anew; no name class. Whole-branch fix:
 	// that wiring moves into newReplicaBodyProxy (the same three values),
 	// and only the body admission holds; no name class.
-	"../edge/edge.go:*Edge.Reload": "33590fdebc13cac2545f033def186d7a60766e88a025fc8c4c5a898e56ff8296",
+	// App edge rules (#1689 R3): when armed, Reload reads app_edge_rules
+	// once and gives each route's upstream its app's compiled rules, a
+	// pending mark or an unconfirmed mark (edgeRulesFor), keyed by the
+	// route's existing account and app, and publishes the rules map with the
+	// hosts map. After the swap it also ends the held streams of a host
+	// whose app's compiled rules changed (edgeRulesSame). It adds, renames,
+	// derives and routes no name; it only decides what a served request may
+	// carry and ends a hold; no name class.
+	"../edge/edge.go:*Edge.Reload": "e838eac64a467c6918e0defca7436bd6199ada0f6100943e5294092fa818a5fa",
 	// Edge page cache slice 1: routeScope builds an in-memory upstream only to
 	// read the route's page scope (account, app, primary host). It publishes,
 	// registers and routes no name; no name class.

@@ -2196,7 +2196,7 @@ func-lines	internal/host	plan14RequiredArtifactsRootRunner	-	374
 func-lines	internal/host	plan14TimerIntention	-	315
 func-lines	internal/host	plan14TimerIntention.func1	-	311
 func-lines	internal/host	rootFilesSeedIsolatedWitness	-	308
-func-lines	internal/host	runAgent	-	684	# raised: publishes the edge's backhaul refusal counters (#1535) beside the other in-process edge sources set once the edge is ready (body in backhaulshed.go)
+func-lines	internal/host	runAgent	-	685	# raised: app edge rules (#1689): the ready hook's first line arms them (armEdgeRules) before the tunnel and link loops start; the body lives in edgerules_pass.go
 func-lines	internal/host	runFilesSeedPreparationWithLive	-	390
 func-lines	internal/host	runServingParkPeerNamespace	-	538
 func-lines	internal/host	testRootMigrationBootstrap	-	364

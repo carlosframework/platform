@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/edgerules"
 	"github.com/carlosframework/platform/internal/geo"
 	"github.com/carlosframework/platform/internal/geoip"
 	"github.com/carlosframework/platform/internal/release"
@@ -313,6 +314,12 @@ var claimReadProbes = map[string]claimProbe{
 	// without seeding one; the record is simply not found.
 	"route GET /api/cli/apps/{account}/{app}/edge-refs/{code}": claimAPIRead(nil,
 		"/api/cli/apps/bab/titogo/edge-refs/"+reqrec.NewRef(time.Now(), reqrec.TierProbe, "probe-paths", "box1", nil), `"tier":"probe"`),
+	"route GET /api/cli/apps/{account}/{app}/edge-rules": claimAPIRead(func(t *testing.T, cx *claimCase) {
+		t.Helper()
+		if _, err := cx.rel.Put(context.Background(), edgerules.Key("bab", "kass"), []byte(`{"schema":1,"headers":[],"paths":["/__internal"]}`), ""); err != nil {
+			t.Fatal(err)
+		}
+	}, "/api/cli/apps/bab/kass/edge-rules", `"paths":["/__internal"]`),
 	"route GET /api/cli/apps/{account}/{app}/errors":   claimAPIRead(nil, "/api/cli/apps/bab/titogo/errors", `"log_level"`),
 	"route GET /api/cli/apps/{account}/{app}/features": claimAPIRead(nil, "/api/cli/apps/bab/titogo/features", `"features"`),
 	"route GET /api/cli/apps/{account}/{app}/geo": claimAPIRead(func(t *testing.T, cx *claimCase) {

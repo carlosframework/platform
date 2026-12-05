@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"errors"
+	"net/http"
 	"time"
 
 	"github.com/carlosframework/platform/internal/release"
@@ -49,29 +50,74 @@ var errSettingAppGone = errors.New("console: the app is gone or replaced since t
 // app's other objects) or finds the app gone and writes nothing: no setting
 // outlives its app, strands the name (a republish refuses an occupied
 // prefix) or lands on a replacement app of the same name. The caller has
-// resolved the app (accountApp); a gone app is errSettingAppGone.
+// resolved the app (accountApp); a gone app is errSettingAppGone. It is
+// appSettingMutation with telemetry.Update as the write.
 func (s *Server) appSettingWrite(ctx context.Context, acct *Account, app, action string, fn func(*telemetry.Settings)) error {
+	return s.appSettingMutation(ctx, acct, app, action, func(ctx context.Context) error {
+		return telemetry.Update(ctx, s.cfg.Releases, telemetry.AppKey(acct.Sqid, app), fn)
+	})
+}
+
+// appAdmission is the app's lifetime and link as a request found them when
+// it was admitted (admitApp, or the gate's admitAppIdentity).
+type appAdmission struct{ life, link string }
+
+// appAdmissionKey carries the *appAdmission a request asks its gate to fill.
+type appAdmissionKey struct{}
+
+// withAppAdmission is r asking its gate (apiAccountAppSaying) to admit the
+// app by its identity and store it in dst, for appSettingMutationAs: the
+// edge-rules PUT (#1689) takes it in the read that admits the app, before
+// its body is read, so an app replaced after the gate, or while the body
+// arrives, is not the one it writes to (Astra R2 P1-4, R3 P1-6).
+func withAppAdmission(r *http.Request, dst *appAdmission) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), appAdmissionKey{}, dst))
+}
+
+// admitApp takes the app's identity for appSettingMutationAs, for a write
+// whose gate did not (appSettingMutation). A gone app is errSettingAppGone.
+func (s *Server) admitApp(acct *Account, app string) (appAdmission, error) {
 	life, link, live, err := s.store.appIdentity(acct.ID, app)
+	if err != nil {
+		return appAdmission{}, err
+	}
+	if !live {
+		return appAdmission{}, errSettingAppGone
+	}
+	return appAdmission{life: life, link: link}, nil
+}
+
+// appSettingMutation is appSettingWrite for any one write of an app's own
+// setting object, admitting the app now (admitApp, then
+// appSettingMutationAs).
+func (s *Server) appSettingMutation(ctx context.Context, acct *Account, app, action string, fn func(context.Context) error) error {
+	adm, err := s.admitApp(acct, app)
 	if err != nil {
 		return err
 	}
-	if !live {
-		return errSettingAppGone
-	}
+	return s.appSettingMutationAs(ctx, acct, app, adm, action, fn)
+}
+
+// appSettingMutationAs runs fn as the app mutation (appMutation), under the
+// app lock, only while the app is still the lifetime and link adm took at
+// admission (the edge rules' compare-and-swap PUT, #1689, admits before it
+// reads its body). A gone or replaced app is errSettingAppGone and fn does
+// not run.
+func (s *Server) appSettingMutationAs(ctx context.Context, acct *Account, app string, adm appAdmission, action string, fn func(context.Context) error) error {
 	if s.appSettingHook != nil {
 		s.appSettingHook(acct.Sqid, app)
 	}
-	// LOCK ORDER (applocks.go): the app lock, then the app mutation inside
-	// updateAppTelemetry, as unpublish takes them.
+	// LOCK ORDER (applocks.go): the app lock, then the app mutation, as
+	// unpublish takes them.
 	defer s.lockApp(acct.Sqid, app)()
 	nowLife, nowLink, live, err := s.store.appIdentity(acct.ID, app)
 	if err != nil {
 		return err
 	}
-	if !live || nowLife != life || nowLink != link {
+	if !live || nowLife != adm.life || nowLink != adm.link {
 		return errSettingAppGone
 	}
-	return s.updateAppTelemetry(ctx, acct, app, action, fn)
+	return s.appMutation(ctx, acct, app, action, fn)
 }
 
 // ConfirmChangeContext is ConfirmChange as a write of the change's own app.

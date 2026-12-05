@@ -201,6 +201,8 @@ var linkedPolicies = map[string]linkedPolicy{
 	"GET /api/cli/apps/{account}/{app}/availability":                          linkedRefuse,
 	"PUT /api/cli/apps/{account}/{app}/telemetry":                             linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/telemetry":                             linkedRefuse,
+	"GET /api/cli/apps/{account}/{app}/edge-rules":                            linkedRefuse,
+	"PUT /api/cli/apps/{account}/{app}/edge-rules":                            linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/instances":                            linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/platform-host":                        linkedRefuse, // the create above, with its body built by the door
 	"GET /api/cli/apps/{account}/{app}/instances/{host}":                      linkedRefuse,
@@ -382,7 +384,15 @@ func (s *Server) linkedRefusalFor(ctx context.Context, acct *Account, app string
 		log.Printf("console: linked check %s/%s: %v", acct.Sqid, app, err)
 		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: copyLinkedCheckFailed}
 	}
-	if linkID == "" {
+	return s.linkedRefusalOf(ctx, acct, app, pol, linkID)
+}
+
+// linkedRefusalOf is linkedRefusalFor on the link the caller has already
+// read for app ("" for an ordinary app): the gate that admits an app by its
+// identity (admitAppIdentity) applies the policy to the link that same read
+// found.
+func (s *Server) linkedRefusalOf(ctx context.Context, acct *Account, app string, pol linkedPolicy, linkID string) *doorRefusal {
+	if pol == linkedAllow || linkID == "" {
 		return nil
 	}
 	if pol == linkedRefuseDomains {

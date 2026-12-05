@@ -96,6 +96,7 @@ domains-placements	domains	gap	domains placements		wp-settings
 domains-cert	domains	operator	domains cert import ; domains cert remove				Operator only: a platform operator imports a certificate and key they already hold for an attached hostname, so it is served before its DNS moves, and removes it.
 gate	domains	both	gate set ; gate clear ; gate list	POST /a/{sqid}/apps/{app}/gate ; GET /a/{sqid}/apps/{app}/settings/{section}			
 ratelimit	domains	both	ratelimit show ; ratelimit set ; ratelimit clear	POST /a/{sqid}/apps/{app}/ratelimit ; GET /a/{sqid}/apps/{app}/settings/{section}			
+reserved	domains	gap	reserved show ; reserved set ; reserved clear		wp-settings		
 assets	domains	gap	assets status ; assets purge		wp-settings		
 
 # observe

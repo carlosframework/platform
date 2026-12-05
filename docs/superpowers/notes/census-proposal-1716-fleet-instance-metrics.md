@@ -14,6 +14,6 @@ Recorded dispositions, which each change must still satisfy:
 
 - `cli.go` `const statusUsage`: legacy, task accepted-legacy. Basis: accepted-legacy;rev3=J4;basis=root-input
 
-Seal: `3c386af64314d53c557ebfdef5b5ae9d762e7a841ed94c8974da39c2f3923fc1` → `c8ec3966b4820fa716033505b3c6f4dc92409f858d183d5c22611b309e18f3d7`.
+Seal: `c8df92b7924b3ffee2f5d4bb6b0abdff2093992a049636ad96de5883c39e5646` → `4e43c8637e3d599833b3b29fa4314f547a243304aa2c489361296b9ea6c3eb4d`.
 
 Overlay: `internal/provision/testdata/plan14-root-reads-1716-fleet-instance-metrics.tsv`, appended to `internal/provision/testdata/plan14-root-reads-chain.tsv`.

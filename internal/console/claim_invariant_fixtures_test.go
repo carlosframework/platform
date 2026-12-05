@@ -974,6 +974,7 @@ var claimFixtures = map[string]claimFixture{
 
 	"route GET /api/cli/apps/{account}/{app}/door-keys":             claimRead("lists door keys"),
 	"route GET /api/cli/apps/{account}/{app}/edge-refs/{code}":      claimRead("reads one edge record and the mesh key to verify the code"),
+	"route GET /api/cli/apps/{account}/{app}/edge-rules":            claimRead("reads the app's edge-rules object from the bucket; writes nothing"),
 	"route GET /api/cli/apps/{account}/{app}/email":                 claimRead("reads the email record"),
 	"route GET /api/cli/apps/{account}/{app}/email/events":          claimRead("reads mail events"),
 	"route GET /api/cli/apps/{account}/{app}/email/events/push":     claimRead("reads the push hook status"),
@@ -2789,6 +2790,13 @@ var claimFixtures = map[string]claimFixture{
 	"route PUT /api/cli/apps/{account}/{app}/telemetry": {door: &claimDoor{
 		apps: claimRefs("bab/titogo"),
 		do:   claimAPI(http.MethodPut, "/api/cli/apps/bab/titogo/telemetry", `{"errors":{"log_level":"warn"}}`),
+	}},
+	// The app's edge rules (#1689): one create-only Put of its
+	// edge-rules.json, as one app mutation.
+	"route PUT /api/cli/apps/{account}/{app}/edge-rules": {door: &claimDoor{
+		apps: claimRefs("bab/titogo"),
+		do: claimAPIWith(http.MethodPut, "/api/cli/apps/bab/titogo/edge-rules", `{"paths":["/__internal"]}`,
+			map[string]string{"If-None-Match": "*"}),
 	}},
 	// The app's instance update policy (settings plan 3 Task 8) writes the
 	// instances manifest, as the instances-manifest door does.

@@ -1311,6 +1311,15 @@ func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.
 	var healthWG sync.WaitGroup
 	defer func() { healthCancel(); healthWG.Wait() }()
 	edge.RunWithActivatorReady(args, act, cache, func(e *edge.Edge) {
+		// App edge rules (#1689, spec 2026-12-04-edge-reserved-rules §3),
+		// first: the tunnel and link loops below dispatch through e, so it
+		// is armed before either starts or anything else is handed it. The
+		// passes beside telemetryPass keep the rows, and the fetcher reads a
+		// missing app's at once (armEdgeRules). A fleet box on the door does
+		// not arm (out of v1). The devbox edge (edge.ServeDevbox) and the
+		// standalone carlos edge (edge.Run, a nil ready hook) never run
+		// this hook, so they stay unarmed.
+		armEdgeRules(agentCtx, e, reg)
 		var counter demo.TrafficCounter
 		if traffic != nil {
 			counter = traffic
@@ -3610,6 +3619,10 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 		declinedHoldsStay("no deploy store")
 		return // adoptLoop already logged this
 	}
+	// The armed edge's missing-rules fetcher reads through this store, and
+	// the seed fills the rows of the apps already routed here
+	// (edgerules_pass.go).
+	seedEdgeRules(ctx, store, reg)
 	viewStore, viewOps := countStore(store)
 	arming.done("deploy store")
 	arming.count(viewOps)
@@ -4437,6 +4450,7 @@ func instancesLoop(reg *registry.Registry, writes hostwrite.Config, bs *buildSta
 		log.Printf("agent: instances loop disabled: %v", err)
 		return
 	}
+	publishEdgeRulesStore(store)
 	cfg := BoxProvisionConfig(reg, os.Getenv, judge, configure)
 	backfill := newClaimBackfill(writes, store, cfg.ReleasePub, os.Getenv("CARLOS_DEPLOYMENT_BUCKET"))
 	log.Printf("agent: instances loop armed (5min + jitter), region %q pools %v", cfg.Region, cfg.Pools)

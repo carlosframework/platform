@@ -436,7 +436,7 @@ var identityFoldExceptions = map[string]foldException{
 	"internal/console/appsettings.go: (*Server).settingsDomains: strings.ToLower(d.Domain)":                                                                  {1, whyHost},
 	"internal/console/archgraph.go: machineFor: strings.EqualFold(r.Name, label)":                                                                            {1, whyHost},
 	"internal/console/authcli.go: bearer: strings.EqualFold(h[:7], \"bearer \")":                                                                             {1, whyHTTP},
-	"internal/console/authcli.go: decodeJSONBody: strings.ToLower(ct)":                                                                                       {1, whyHTTP},
+	"internal/console/authcli.go: jsonContentType: strings.ToLower(ct)":                                                                                      {1, whyHTTP},
 	"internal/console/authstore.go: NormalizeUserCode: strings.ToUpper(strings.TrimSpace(in))":                                                               {1, whyUserCode},
 	"internal/console/billingpage.go: (*Server).billingBuy: strings.ToUpper(b.Currency)":                                                                     {1, whyCurrency},
 	"internal/console/billingpage.go: (*Server).billingBuy: strings.ToUpper(c)":                                                                              {1, whyCurrency},

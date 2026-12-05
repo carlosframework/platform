@@ -677,9 +677,7 @@ func readJSONStrictLimit(w http.ResponseWriter, r *http.Request, out any, limit 
 // decodeJSONBody is the shared body of the two above: content type, byte cap,
 // decode, and one refusal per failure shape.
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, out any, limit int64, strict bool) bool {
-	ct, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
-	if strings.TrimSpace(strings.ToLower(ct)) != "application/json" {
-		jsonError(w, http.StatusUnsupportedMediaType, "send a JSON body with Content-Type: application/json")
+	if !jsonContentType(w, r) {
 		return false
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
@@ -688,20 +686,38 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, out any, limit int64
 		dec.DisallowUnknownFields()
 	}
 	if err := dec.Decode(out); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			jsonError(w, http.StatusRequestEntityTooLarge, "request body too large")
-			return false
-		}
-		if strict && strings.HasPrefix(err.Error(), "json: unknown field ") {
-			jsonError(w, http.StatusBadRequest, err.Error()+
-				" — this door refuses a body it does not fully understand rather than acting on the part it does")
-			return false
-		}
-		jsonError(w, http.StatusBadRequest, "malformed JSON body")
+		refuseJSONBody(w, err, strict)
 		return false
 	}
 	return true
+}
+
+// jsonContentType is decodeJSONBody's content-type check: false means the
+// 415 is written.
+func jsonContentType(w http.ResponseWriter, r *http.Request) bool {
+	ct, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
+	if strings.TrimSpace(strings.ToLower(ct)) != "application/json" {
+		jsonError(w, http.StatusUnsupportedMediaType, "send a JSON body with Content-Type: application/json")
+		return false
+	}
+	return true
+}
+
+// refuseJSONBody answers err, a failed read or decode of a JSON body, in
+// decodeJSONBody's words: 413 past the byte cap, the named unknown field
+// for a strict door, and otherwise a malformed body.
+func refuseJSONBody(w http.ResponseWriter, err error, strict bool) {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		jsonError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
+	if strict && strings.HasPrefix(err.Error(), "json: unknown field ") {
+		jsonError(w, http.StatusBadRequest, err.Error()+
+			" — this door refuses a body it does not fully understand rather than acting on the part it does")
+		return
+	}
+	jsonError(w, http.StatusBadRequest, "malformed JSON body")
 }
 
 // bearer pulls the token out of the Authorization header.

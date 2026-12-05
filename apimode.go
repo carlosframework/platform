@@ -818,9 +818,10 @@ func (s *apiSession) sendJSON(ctx context.Context, method, path string, in any) 
 
 // sendJSONHeader is sendJSON with request headers added (hdr, which may be
 // nil) and the response headers handed back, for the door that compares and
-// swaps on an ETag (the app policy door's If-Match).
+// swaps on an ETag (the app policy door's If-Match). A rawJSON body is sent
+// as its caller encoded it (requestJSON).
 func (s *apiSession) sendJSONHeader(ctx context.Context, method, path string, in any, hdr http.Header) (int, http.Header, []byte, error) {
-	raw, err := json.Marshal(in)
+	raw, err := requestJSON(in)
 	if err != nil {
 		return 0, nil, nil, err
 	}

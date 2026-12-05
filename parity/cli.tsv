@@ -234,6 +234,9 @@ releases authorize	operator	-	-	-	-	-
 releases pull	customer	-	-	-	-	-
 releases retention	customer	-	-	-	-	-
 remove	box-local	-	-	-	-	-
+reserved clear	customer	-	-	-	-	-
+reserved set	customer	-	-	-	-	-
+reserved show	customer	-	-	-	-	-
 restart	customer	-	-	-	-	-
 rollback	customer	-	-	-	-	-
 route	box-local	-	-	-	-	-
