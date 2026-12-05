@@ -25,3 +25,12 @@ resolved. Census: Astra (the cross-family reviewer) approves
   hours; the table note does not say so.
 - Follow-up feature: per-copy CPU and memory on the app's Running tab;
   fleet boxes' per-instance requests in the app's Usage tab.
+
+## After round 4
+
+CI at 5103f92f0 failed only `TestIdentityFoldGuard`: the strict reader's
+three `strings.EqualFold` key matches (`samples`, `at`, `units`) are folds
+outside the identity contract. They match JSON field names the way
+encoding/json does, which both reviewers checked in rounds 3 and 4 (Fable
+ran `ſampleſ` and upper-case keys). Reviewed into
+`identityFoldExceptions` with the reason `whyJSONField`; no code change.
