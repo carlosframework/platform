@@ -38,6 +38,7 @@ import (
 func fleetTenancyFixture(t *testing.T, fx *consoleFixture) {
 	t.Helper()
 	tenancyFixture(t, fx)
+	streamFixture(t, fx)
 	reg, err := openRegistry(fx.regPath)
 	if err != nil {
 		t.Fatal(err)
@@ -317,6 +318,7 @@ func TestAPIStatusInstancesSurvivesHostileFleetReadings(t *testing.T) {
 		t.Fatal(err)
 	}
 	tenancyFixture(t, fx)
+	streamFixture(t, fx)
 	reg, err := openRegistry(fx.regPath)
 	if err != nil {
 		t.Fatal(err)
@@ -672,4 +674,174 @@ func TestAPIStatusInstancesFleetRatesOnlyForRecordedApps(t *testing.T) {
 	if r := by[[3]string{"prod", "box-a", activator.ExecName("ghost.cdef.oncarlos.test")}]; r.RequestsPerHour != nil {
 		t.Errorf("unrecorded app's row = %+v, want no request rate read", r)
 	}
+}
+
+// TestAPIStatusInstancesFleetChunkUnitBudget: Paul's round-4 budget, at
+// most 8,192 units across a chunk's samples, alongside the per-chunk and
+// per-sample limits.
+func TestAPIStatusInstancesFleetChunkUnitBudget(t *testing.T) {
+	cases := []struct {
+		name           string
+		samples, units int
+		refused        bool
+	}{
+		{"budget exactly", 16, 512, false},
+		{"budget plus one sample", 17, 512, true},
+		{"many narrow samples", 120, 69, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			hour := time.Now().UTC().Truncate(time.Hour)
+			_, samples := fleetChunkSamples(c.samples, c.units, 0)
+			body, err := json.Marshal(metrics.RawChunk{V: 1, Box: "box-b", Hour: metrics.HourOf(hour), Samples: samples})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := fleetChunkAdmissible(body, hour); (err != nil) != c.refused {
+				t.Errorf("admissible = %v, want refused %v", err, c.refused)
+			}
+		})
+	}
+}
+
+// TestFleetChunkStrictDecoderFailsClosed (review round 3, P1): a shape the
+// walk does not expect, or a body that does not decode, is refused rather
+// than left to encoding/json, which skips a mistyped field and still builds
+// the rest.
+func TestFleetChunkStrictDecoderFailsClosed(t *testing.T) {
+	hour := time.Now().UTC().Truncate(time.Hour)
+	at := hour.Format(time.RFC3339Nano)
+	many := strings.Repeat(`{},`, 200) + `{}`
+	for name, body := range map[string]string{
+		"samples an object, then an array":  `{"samples":{"x":1},"samples":[` + many + `]}`,
+		"units an array, then many samples": `{"samples":[{"at":"` + at + `","units":["a",1]},` + many + `]}`,
+		"samples a string":                  `{"samples":"x"}`,
+		"top level an array":                `[` + many + `]`,
+		"top level null":                    `null`,
+		"trailing data":                     `{"samples":[]} {"samples":[` + many + `]}`,
+		"cut short":                         `{"samples":[{"at":"` + at + `","units":{}}`,
+		"at a number":                       `{"samples":[{"at":1,"units":{}}]}`,
+		"cpu a string":                      `{"samples":[{"at":"` + at + `","units":{"a":{"cpu":"x"}}}]}`,
+	} {
+		if err := fleetChunkAdmissible([]byte(body), hour); err == nil {
+			t.Errorf("%s: admitted", name)
+		}
+	}
+	for name, body := range map[string]string{
+		"empty":         `{"v":1,"samples":[]}`,
+		"null samples":  `{"v":1,"samples":null}`,
+		"one sample":    `{"samples":[{"at":"` + at + `","host":{"cpu":0.1},"units":{"a":{"cpu":0.1}}}]}`,
+		"null units":    `{"samples":[{"at":"` + at + `","units":null}]}`,
+		"unknown field": `{"extra":{"deep":[1,2,{"x":null}]},"samples":[]}`,
+	} {
+		if err := fleetChunkAdmissible([]byte(body), hour); err != nil {
+			t.Errorf("%s: refused: %v", name, err)
+		}
+	}
+}
+
+// TestAPIStatusInstancesFleetBoxesNotListed (review round 3, Astra P2):
+// nothing under a fleet's metrics prefix is listed, so keys a box writes
+// beside its chunks cost nothing; each registered box's 48 window keys are
+// read by name.
+func TestAPIStatusInstancesFleetBoxesNotListed(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-status-fleet-nolist")
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	fleetTenancyFixture(t, fx)
+	for i := 0; i < 300; i++ {
+		if _, err := fx.rel.Put(context.Background(), fmt.Sprintf("fleets/prod/metrics/boxes/box-a/raw/junk-%03d.json", i), []byte(`{}`), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cs := newCountStore(fx.rel)
+	fx.srv.cfg.Releases = cs
+
+	var fleetRows int
+	for _, r := range statusInstanceRows(t, fx, token, "") {
+		if r.Fleet == "prod" {
+			fleetRows++
+		}
+	}
+	if fleetRows == 0 {
+		t.Fatal("no fleet rows: the box was not read")
+	}
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	for prefix, n := range cs.lists {
+		if strings.HasPrefix(prefix, "fleets/") {
+			t.Errorf("listed %s %d time(s); want no listing under a fleet's prefix", prefix, n)
+		}
+	}
+	var gets int
+	for key, n := range cs.gets {
+		if strings.HasPrefix(key, "fleets/prod/metrics/") {
+			gets += n
+			if strings.Contains(key, "junk") {
+				t.Errorf("read %s", key)
+			}
+		}
+	}
+	if gets > metricsSweepHours {
+		t.Errorf("read %d fleet metrics objects for one box, want at most %d", gets, metricsSweepHours)
+	}
+}
+
+// TestAPIStatusInstancesUsageDayOverCap (review round 3, Astra P2): a usage
+// day past usageDayReadCap gives no rate, and is streamed rather than read
+// whole first.
+func TestAPIStatusInstancesUsageDayOverCap(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-status-fleet-usagecap")
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	fleetTenancyFixture(t, fx)
+	putRecordFor(t, fx, "cdef", "widgets", "widgets.cdef.oncarlos.test")
+	big := map[string]int64{"widgets.cdef.oncarlos.test": 100}
+	for i := 0; i < 50; i++ {
+		big[fmt.Sprintf("pad-%03d.cdef.oncarlos.test", i)] = 1
+	}
+	putInstanceDay(t, release.NewPrefixStore(fx.rel, "fleets/prod/"), "box-a", time.Now().UTC().Format("2006-01-02"), "cdef", "widgets", big)
+	defer func(old int64) { usageDayReadCap = old }(usageDayReadCap)
+	usageDayReadCap = 256
+
+	by := statusRowsByFleetUnit(statusInstanceRows(t, fx, token, ""))
+	if r := by[[3]string{"prod", "box-a", activator.ExecName("widgets.cdef.oncarlos.test")}]; r.RequestsPerHour != nil {
+		t.Errorf("rate %v from a usage day over the cap, want none", *r.RequestsPerHour)
+	}
+}
+
+// TestStatusRequestRatesNeedStreaming: a store that cannot stream is not
+// read whole as a fallback; the rate is left out.
+func TestStatusRequestRatesNeedStreaming(t *testing.T) {
+	fx := newConsoleFixture(t)
+	putInstanceDay(t, fx.rel, "box-x", time.Now().UTC().Format("2006-01-02"), "cdef", "widgets", map[string]int64{"h.example": 10})
+	cs := newCountStore(fx.rel) // Get only: no Open
+	fx.srv.cfg.Releases = cs
+	rows := []apiStatusInstance{{Box: "box-x", Host: "h.example", Account: "cdef", App: "widgets"}}
+	fx.srv.statusRequestRates(context.Background(), rows, time.Now(), nil)
+	if rows[0].RequestsPerHour != nil {
+		t.Errorf("rate %v read through a store that cannot stream", *rows[0].RequestsPerHour)
+	}
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	for key := range cs.gets {
+		if strings.HasPrefix(key, "usage/instances/") {
+			t.Errorf("read %s whole", key)
+		}
+	}
+}
+
+// streamFixture makes the fixture's store stream as the production store
+// does: usage days are read only through a stream (readUsageDayCapped).
+func streamFixture(t *testing.T, fx *consoleFixture) {
+	t.Helper()
+	ds, ok := fx.rel.(*deletableStore)
+	if !ok {
+		t.Fatalf("fixture store is %T, not *deletableStore", fx.rel)
+	}
+	ds.streams.Store(true)
 }

@@ -38,3 +38,17 @@ not checked on the console; the cache mutex wait is not context-aware.
 
 Round 4 would check only this diff: the fail-closed walk, the
 samples × units budget, the listing budget and the streamed usage read.
+
+## Paul's ruling and what was done (round 4)
+
+Paul (2026-12-05, through carlos-infrastructure-e7): round 4, a budget of
+8,192 samples x units per chunk; any unexpected shape or decode error
+refuses the chunk; the listing budget and the streamed usage read, each
+with a test; merge if clean.
+
+| finding | fix | test (each fails with its fix reverted) |
+|---|---|---|
+| Fable P1: the walk fails open | Every unexpected shape refuses: the top level and each sample must be objects, `samples` an array or null, `units` an object or null, `at` a string; trailing data refuses; a decode error refuses | `TestFleetChunkStrictDecoderFailsClosed` (both of Fable's bodies, and seven more) |
+| Fable P2: retained memory | `fleetChunkMaxUnits = 8192` across a chunk, in the walk and on the decoded chunk; and no parsed chunk is kept between sweeps (no fleet chunk cache at all) | `TestAPIStatusInstancesFleetChunkUnitBudget` |
+| Astra P2: listing budget | Nothing under a fleet's prefix is listed: each registered active box's 48 window keys are read by name, so keys beside the chunks cost nothing. ETag reuse is given up for fleet boxes: at most 48 GETs per box per sweep, behind the 60 s cache | `TestAPIStatusInstancesFleetBoxesNotListed` |
+| Astra P2: usage day read whole | `readUsageDayCapped` streams (`release.OpenObjectStreaming`) and reads at most `usageDayReadCap` + 1 bytes; a store that cannot stream is not read whole instead | `TestAPIStatusInstancesUsageDayOverCap`, `TestStatusRequestRatesNeedStreaming` |

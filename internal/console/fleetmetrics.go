@@ -30,7 +30,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"os"
@@ -89,9 +88,6 @@ type fleetMetricsCache struct {
 	// refused is "<fleet>/<box>" for each box with a chunk past the
 	// strict limits in the held sweep.
 	refused []string
-	// chunks is each fleet's own chunk cache, so a fleet box never shares
-	// entries with a root box or another fleet's box of the same label.
-	chunks map[string]*chunkCache
 }
 
 // fleetSweepTargets is each fleet with its owner and active boxes, from the
@@ -151,29 +147,12 @@ func (s *Server) loadFleetMetrics(ctx context.Context, targets []fleetSweepTarge
 		return c.boxes, c.unread, c.refused
 	}
 
-	if c.chunks == nil {
-		c.chunks = map[string]*chunkCache{}
-	}
-	listed := map[string]bool{}
-	for _, t := range targets {
-		listed[t.Name] = true
-		if c.chunks[t.Name] == nil {
-			c.chunks[t.Name] = &chunkCache{}
-		}
-	}
-	for name := range c.chunks {
-		if !listed[name] {
-			delete(c.chunks, name)
-		}
-	}
-
 	views := make([][]BoxMetricsView, len(targets))
 	errs := make([]error, len(targets))
 	stores := make([]*fleetChunkStore, len(targets))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, fleetSweepFleets)
 	for i, t := range targets {
-		chunks := c.chunks[t.Name]
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -184,7 +163,7 @@ func (s *Server) loadFleetMetrics(ctx context.Context, targets []fleetSweepTarge
 			defer cancel()
 			st := &fleetChunkStore{Store: release.NewPrefixStore(s.cfg.Releases, "fleets/"+t.Name+"/")}
 			stores[i] = st
-			views[i], errs[i] = sweepFleet(fctx, st, chunks, t.Labels)
+			views[i], errs[i] = sweepFleet(fctx, st, t.Labels)
 		}()
 	}
 	wg.Wait()
@@ -208,45 +187,25 @@ func (s *Server) loadFleetMetrics(ctx context.Context, targets []fleetSweepTarge
 	return boxes, unread, refused
 }
 
-// sweepFleet is one fleet's registered boxes, each listed under its own
-// raw/ prefix (never the whole fleet's) and swept for 48 hours,
-// metricsSweepBoxes at a time. A box with nothing listed is left out. Any
-// box failing fails the fleet.
-func sweepFleet(ctx context.Context, st release.Store, chunks *chunkCache, labels []string) ([]BoxMetricsView, error) {
-	var etags map[string]string
-	names := labels
-	if el, ok := st.(release.ETagLister); ok {
-		etags = map[string]string{}
-		names = nil
-		for _, label := range labels {
-			listed, err := el.ListETags(ctx, metricsBoxesPrefix+label+"/raw/")
-			if errors.Is(err, errors.ErrUnsupported) {
-				etags, names = nil, labels
-				break
-			}
-			if err != nil {
-				return nil, fmt.Errorf("list %s%s/raw/: %w", metricsBoxesPrefix, label, err)
-			}
-			for _, ke := range listed {
-				etags[ke.Key] = ke.ETag
-			}
-			if len(listed) > 0 {
-				names = append(names, label)
-			}
-		}
-	}
-	chunks.keepOnly(names)
-	views := make([]BoxMetricsView, len(names))
-	errs := make([]error, len(names))
+// sweepFleet is one fleet's registered boxes, each swept for 48 hours,
+// metricsSweepBoxes at a time. Nothing under the fleet's prefix is listed:
+// each box's 48 window keys are read by name (sweepBoxIn with no ETags), so
+// keys a box writes beside its chunks cost nothing, and no parsed chunk is
+// kept between sweeps (review round 3). A box with no chunks has no units
+// and so no rows. Any box failing fails the fleet.
+func sweepFleet(ctx context.Context, st release.Store, labels []string) ([]BoxMetricsView, error) {
+	views := make([]BoxMetricsView, len(labels))
+	errs := make([]error, len(labels))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, metricsSweepBoxes)
-	for i, box := range names {
+	for i, box := range labels {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			views[i], errs[i] = sweepBoxIn(ctx, st, chunks, box, etags)
+			// No ETags: the chunk cache is neither read nor written.
+			views[i], errs[i] = sweepBoxIn(ctx, st, &chunkCache{}, box, nil)
 		}()
 	}
 	wg.Wait()
@@ -258,43 +217,53 @@ func sweepFleet(ctx context.Context, st release.Store, chunks *chunkCache, label
 	return views, nil
 }
 
-// The strict fleet-chunk limits (Paul, 2026-12-05, #1716 stopping rule 2,
-// option 1). A box samples once a minute, so an hour's chunk holds about 60
-// samples; a box runs far fewer than 512 units. Bytes alone do not bound
-// the work: the sweep builds a series per unit as long as all the box's
-// samples together, so a chunk of empty samples or one very wide sample,
-// well under fleetChunkReadCap, could cost the console gigabytes. With
-// these limits a box is at most 48 x 120 samples x 512 units.
+// The strict fleet-chunk limits (Paul, 2026-12-05, #1716: stopping rule
+// 2, option 1; the unit budget in round 4). A box samples once a minute,
+// so an hour's chunk holds about 60 samples of 10 to 15 units, about 900
+// units in all. Bytes alone do not bound the work: the sweep builds a
+// series per unit as long as all the box's samples together, and keeps
+// the parsed samples while it does, so a chunk of empty samples or one
+// very wide sample, well under fleetChunkReadCap, could cost gigabytes.
+// With these limits a box is at most 48 chunks of 8,192 units each.
 const (
 	fleetChunkMaxSamples = 120
 	fleetSampleMaxUnits  = 512
+	fleetChunkMaxUnits   = 8192
 )
 
-// errFleetChunkRefused is a fleet chunk past the limits.
-var errFleetChunkRefused = errors.New("fleet chunk past the limits")
+// errFleetChunkRefused is a fleet chunk past the limits, or one the strict
+// reader could not read.
+var errFleetChunkRefused = errors.New("fleet chunk refused")
 
 // fleetChunkAdmissible reports whether a fleet's raw chunk for the hour
-// starting at hour is within the limits: at most fleetChunkMaxSamples
-// samples, each with its time inside the hour and at most
-// fleetSampleMaxUnits units. It checks twice. First it walks the JSON
-// tokens without building the samples, so a chunk past the limits costs
-// no more than its bytes; field names are matched the way encoding/json
-// matches them, regardless of case, or "SAMPLES" would slip past. Then it
-// decodes the chunk as the sweep will and checks the result, so no
-// difference between the two readers can let a chunk through.
+// starting at hour is admitted: a JSON object whose samples, if any, are
+// at most fleetChunkMaxSamples, each a JSON object with its time inside the
+// hour and at most fleetSampleMaxUnits units, and at most
+// fleetChunkMaxUnits units over the chunk.
+//
+// It fails closed, twice. First it walks the JSON tokens without building
+// the samples, so a refused chunk costs no more than its bytes; any shape
+// it does not expect, or JSON it cannot read, refuses (encoding/json skips
+// a mistyped field and still builds the rest, so leaving such a body to
+// the decoder is not safe). Field names are matched as encoding/json
+// matches them, regardless of case. Then it decodes the chunk as the sweep
+// will: a decode error refuses, and the decoded counts are checked again,
+// so no difference between the two readers can let a chunk through.
 func fleetChunkAdmissible(body []byte, hour time.Time) error {
 	if err := fleetChunkTokens(body, hour); err != nil {
 		return err
 	}
 	var chunk metrics.RawChunk
 	if err := json.Unmarshal(body, &chunk); err != nil {
-		return nil // unparsable: the sweep skips it anyway
+		return errFleetChunkRefused
 	}
 	if len(chunk.Samples) > fleetChunkMaxSamples {
 		return errFleetChunkRefused
 	}
+	total := 0
 	for _, sm := range chunk.Samples {
-		if len(sm.Units) > fleetSampleMaxUnits || !inHour(sm.At, hour) {
+		total += len(sm.Units)
+		if len(sm.Units) > fleetSampleMaxUnits || total > fleetChunkMaxUnits || !inHour(sm.At, hour) {
 			return errFleetChunkRefused
 		}
 	}
@@ -305,108 +274,140 @@ func inHour(at, hour time.Time) bool {
 	return !at.Before(hour) && at.Before(hour.Add(time.Hour))
 }
 
-// fleetChunkTokens is fleetChunkAdmissible's token walk. JSON that will
-// not tokenise is left to the decoder, which skips it as unparsable.
+// fleetChunkTokens is fleetChunkAdmissible's token walk. Every path that
+// is not the expected shape refuses.
 func fleetChunkTokens(body []byte, hour time.Time) error {
 	dec := json.NewDecoder(bytes.NewReader(body))
-	if !openDelim(dec, '{') {
-		return nil
-	}
-	for dec.More() {
-		key, ok := keyToken(dec)
-		if !ok {
-			return nil
-		}
-		if !strings.EqualFold(key, "samples") {
-			if skipValue(dec) != nil {
-				return nil
-			}
-			continue
-		}
-		if !openDelim(dec, '[') {
-			continue // null or not an array: nothing to count
-		}
-		n := 0
-		for dec.More() {
-			n++
-			if n > fleetChunkMaxSamples {
-				return errFleetChunkRefused
-			}
-			if err := sampleTokens(dec, hour); err != nil {
-				return err
-			}
-		}
-		if _, err := dec.Token(); err != nil { // ']'
-			return nil
-		}
-	}
-	return nil
-}
-
-// sampleTokens walks one sample: its time must be inside the hour and its
-// units no more than the limit. A sample with no time is outside it.
-func sampleTokens(dec *json.Decoder, hour time.Time) error {
-	if !openDelim(dec, '{') {
+	if !nextDelim(dec, '{') {
 		return errFleetChunkRefused
 	}
-	sawAt := false
+	samples, units := 0, 0
 	for dec.More() {
 		key, ok := keyToken(dec)
 		if !ok {
 			return errFleetChunkRefused
+		}
+		if !strings.EqualFold(key, "samples") {
+			if skipValue(dec) != nil {
+				return errFleetChunkRefused
+			}
+			continue
+		}
+		null, ok := openOrNull(dec, '[')
+		if !ok {
+			return errFleetChunkRefused
+		}
+		if null {
+			continue
+		}
+		for dec.More() {
+			samples++
+			if samples > fleetChunkMaxSamples {
+				return errFleetChunkRefused
+			}
+			n, err := sampleTokens(dec, hour)
+			if err != nil {
+				return err
+			}
+			units += n
+			if units > fleetChunkMaxUnits {
+				return errFleetChunkRefused
+			}
+		}
+		if !nextDelim(dec, ']') {
+			return errFleetChunkRefused
+		}
+	}
+	if !nextDelim(dec, '}') {
+		return errFleetChunkRefused
+	}
+	// Nothing after the object: encoding/json refuses trailing data too,
+	// and a walk that stopped early must not let it through.
+	if _, err := dec.Token(); err != io.EOF {
+		return errFleetChunkRefused
+	}
+	return nil
+}
+
+// sampleTokens walks one sample: a JSON object whose time is inside the
+// hour and whose units are at most the limit. It returns its unit count.
+// A sample with no time, or a time that is not a string, is refused.
+func sampleTokens(dec *json.Decoder, hour time.Time) (int, error) {
+	if !nextDelim(dec, '{') {
+		return 0, errFleetChunkRefused
+	}
+	sawAt, units := false, 0
+	for dec.More() {
+		key, ok := keyToken(dec)
+		if !ok {
+			return 0, errFleetChunkRefused
 		}
 		switch {
 		case strings.EqualFold(key, "at"):
 			tok, err := dec.Token()
 			str, isStr := tok.(string)
 			if err != nil || !isStr {
-				return errFleetChunkRefused
+				return 0, errFleetChunkRefused
 			}
 			at, err := time.Parse(time.RFC3339Nano, str)
 			if err != nil || !inHour(at, hour) {
-				return errFleetChunkRefused
+				return 0, errFleetChunkRefused
 			}
 			sawAt = true
 		case strings.EqualFold(key, "units"):
-			if !openDelim(dec, '{') {
-				continue // null: no units
+			null, ok := openOrNull(dec, '{')
+			if !ok {
+				return 0, errFleetChunkRefused
 			}
-			n := 0
+			if null {
+				continue
+			}
 			for dec.More() {
 				if _, ok := keyToken(dec); !ok {
-					return errFleetChunkRefused
+					return 0, errFleetChunkRefused
 				}
-				n++
-				if n > fleetSampleMaxUnits {
-					return errFleetChunkRefused
+				units++
+				if units > fleetSampleMaxUnits {
+					return 0, errFleetChunkRefused
 				}
 				if skipValue(dec) != nil {
-					return errFleetChunkRefused
+					return 0, errFleetChunkRefused
 				}
 			}
-			if _, err := dec.Token(); err != nil { // '}'
-				return errFleetChunkRefused
+			if !nextDelim(dec, '}') {
+				return 0, errFleetChunkRefused
 			}
 		default:
 			if skipValue(dec) != nil {
-				return errFleetChunkRefused
+				return 0, errFleetChunkRefused
 			}
 		}
 	}
-	if _, err := dec.Token(); err != nil { // '}'
-		return errFleetChunkRefused
+	if !nextDelim(dec, '}') || !sawAt {
+		return 0, errFleetChunkRefused
 	}
-	if !sawAt {
-		return errFleetChunkRefused
-	}
-	return nil
+	return units, nil
 }
 
-// openDelim reads the next token and reports whether it is the delimiter d.
-func openDelim(dec *json.Decoder, d json.Delim) bool {
+// nextDelim reads the next token and reports whether it is the delimiter d.
+func nextDelim(dec *json.Decoder, d json.Delim) bool {
 	tok, err := dec.Token()
 	got, ok := tok.(json.Delim)
 	return err == nil && ok && got == d
+}
+
+// openOrNull reads a value that must be the opening delimiter d or JSON
+// null; ok is false for anything else.
+func openOrNull(dec *json.Decoder, d json.Delim) (null, ok bool) {
+	tok, err := dec.Token()
+	if err != nil {
+		return false, false
+	}
+	if tok == nil {
+		return true, true
+	}
+	got, isDelim := tok.(json.Delim)
+	return false, isDelim && got == d
 }
 
 // keyToken reads an object key.
@@ -443,9 +444,8 @@ func skipValue(dec *json.Decoder) error {
 // it to the strict limits (fleetChunkAdmissible). A chunk past either
 // answers as the JSON null, which the sweep reads as a chunk with no
 // samples, the way it skips any unparsable chunk, and its box is noted in
-// refused. It answers with no ETag, so the chunk cache never reuses the
-// refusal and the next sweep reads, refuses and reports it again.
-// Listings pass through.
+// refused. No chunk is kept between sweeps (sweepFleet), so every sweep
+// reads, refuses and reports it again.
 type fleetChunkStore struct {
 	release.Store
 	mu      sync.Mutex
@@ -470,8 +470,8 @@ func (c *fleetChunkStore) Get(ctx context.Context, key string) ([]byte, string, 
 	case int64(len(b)) > fleetChunkReadCap:
 		log.Printf("console: fleet metrics: %s is over %d bytes, refused", key, fleetChunkReadCap)
 	case fleetChunkAdmissible(b, hour) != nil:
-		log.Printf("console: fleet metrics: %s is past the limits (%d samples, %d units a sample, each inside its hour), refused",
-			key, fleetChunkMaxSamples, fleetSampleMaxUnits)
+		log.Printf("console: fleet metrics: %s refused: not a chunk within %d samples, each inside its hour with %d units at most, %d units in all",
+			key, fleetChunkMaxSamples, fleetSampleMaxUnits, fleetChunkMaxUnits)
 	default:
 		return b, etag, nil
 	}
@@ -482,13 +482,6 @@ func (c *fleetChunkStore) Get(ctx context.Context, key string) ([]byte, string, 
 	c.refused[box] = true
 	c.mu.Unlock()
 	return []byte("null"), "", nil
-}
-
-func (c *fleetChunkStore) ListETags(ctx context.Context, prefix string) ([]release.KeyETag, error) {
-	if el, ok := c.Store.(release.ETagLister); ok {
-		return el.ListETags(ctx, prefix)
-	}
-	return nil, errors.ErrUnsupported
 }
 
 // refusedBoxes is the sorted labels of the boxes a refusal was noted for.
@@ -591,12 +584,12 @@ func (s *Server) statusRequestRates(ctx context.Context, rows []apiStatusInstanc
 				if err != nil {
 					continue
 				}
-				raw, _, err := st.Get(readCtx, key)
+				raw, err := readUsageDayCapped(readCtx, st, key)
 				if errors.Is(err, os.ErrNotExist) {
 					continue
 				}
-				if err != nil || int64(len(raw)) > usageDayReadCap {
-					log.Printf("console: status request rates: fleet %q key %s: unreadable (%d bytes): %v", k.fleet, key, len(raw), err)
+				if err != nil {
+					log.Printf("console: status request rates: fleet %q key %s: %v", k.fleet, key, err)
 					continue
 				}
 				day, err := usage.DecodeInstanceDay(key, raw)
@@ -625,4 +618,24 @@ func (s *Server) statusRequestRates(ctx context.Context, rows []apiStatusInstanc
 		rate := n / hours
 		r.RequestsPerHour = &rate
 	}
+}
+
+// readUsageDayCapped streams a usage day and reads no more than
+// usageDayReadCap and one byte of it (review round 3): a box writes its own
+// usage days, up to the store door's PUT limit. A store that cannot stream
+// is not read whole instead; the day is left out.
+func readUsageDayCapped(ctx context.Context, st release.Store, key string) ([]byte, error) {
+	rc, _, err := release.OpenObjectStreaming(ctx, st, key)
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	b, err := io.ReadAll(io.LimitReader(rc, usageDayReadCap+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > usageDayReadCap {
+		return nil, errUsageDayTooLarge
+	}
+	return b, nil
 }
