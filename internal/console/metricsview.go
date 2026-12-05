@@ -580,12 +580,24 @@ func (s *Server) sweepAll(ctx context.Context) ([]BoxMetricsView, []AlertRow, er
 // store is not a release.ETagLister; boxes then come from discoverBoxes and
 // etags is nil, and the sweep reads every hour, as before #336.
 func (s *Server) discoverChunks(ctx context.Context) (boxes []string, etags map[string]string, ok bool, err error) {
-	el, ok := s.cfg.Releases.(release.ETagLister)
+	return discoverChunksIn(ctx, s.cfg.Releases)
+}
+
+// discoverChunksIn is discoverChunks over any store: the platform root, or a
+// fleet's prefix store (fleetmetrics.go).
+func discoverChunksIn(ctx context.Context, st release.Store) (boxes []string, etags map[string]string, ok bool, err error) {
+	el, ok := st.(release.ETagLister)
 	if !ok {
-		boxes, err = s.discoverBoxes(ctx)
+		boxes, err = discoverBoxesIn(ctx, st)
 		return boxes, nil, false, err
 	}
 	listed, err := el.ListETags(ctx, metricsBoxesPrefix)
+	if errors.Is(err, errors.ErrUnsupported) {
+		// A prefix store answers ListETags whatever it wraps, and passes
+		// this on when the wrapped store has none.
+		boxes, err = discoverBoxesIn(ctx, st)
+		return boxes, nil, false, err
+	}
 	if err != nil {
 		return nil, nil, true, fmt.Errorf("list %s: %w", metricsBoxesPrefix, err)
 	}
@@ -601,7 +613,12 @@ func (s *Server) discoverChunks(ctx context.Context) (boxes []string, etags map[
 // discoverBoxes lists metrics/boxes/ and returns the deduped, sorted set of
 // box names — the path segment right after "boxes/".
 func (s *Server) discoverBoxes(ctx context.Context) ([]string, error) {
-	keys, err := s.cfg.Releases.List(ctx, metricsBoxesPrefix)
+	return discoverBoxesIn(ctx, s.cfg.Releases)
+}
+
+// discoverBoxesIn is discoverBoxes over any store.
+func discoverBoxesIn(ctx context.Context, st release.Store) ([]string, error) {
+	keys, err := st.List(ctx, metricsBoxesPrefix)
 	if err != nil {
 		return nil, fmt.Errorf("list %s: %w", metricsBoxesPrefix, err)
 	}
@@ -652,6 +669,14 @@ func boxNamesOf(keys []string) []string {
 // as the reads complete would let a box's current reading flap between
 // renders.
 func (s *Server) sweepBox(ctx context.Context, box string, etags map[string]string) (BoxMetricsView, error) {
+	return sweepBoxIn(ctx, s.cfg.Releases, &s.metricsCache.chunks, box, etags)
+}
+
+// sweepBoxIn is sweepBox over any store and chunk cache: the platform root's
+// with the console-wide cache, or one fleet's prefix store with that fleet's
+// own cache (fleetmetrics.go), so a fleet box and a root box that share a
+// label never share cache entries.
+func sweepBoxIn(ctx context.Context, st release.Store, chunks *chunkCache, box string, etags map[string]string) (BoxMetricsView, error) {
 	now := time.Now().UTC()
 	hourly := make([][]metrics.Sample, metricsSweepHours)
 	errs := make([]error, metricsSweepHours)
@@ -660,7 +685,7 @@ func (s *Server) sweepBox(ctx context.Context, box string, etags map[string]stri
 	gone := make([]bool, metricsSweepHours)        // a GET found no object
 	var cached map[string]chunkEntry
 	if etags != nil {
-		cached = s.metricsCache.chunks.snapshot(box)
+		cached = chunks.snapshot(box)
 	}
 	var (
 		wg     sync.WaitGroup
@@ -690,7 +715,7 @@ func (s *Server) sweepBox(ctx context.Context, box string, etags map[string]stri
 				return // an earlier hour already failed the sweep
 			}
 			defer func() { <-sem }()
-			body, etag, err := s.cfg.Releases.Get(ctx, key)
+			body, etag, err := st.Get(ctx, key)
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
 					gone[i] = true
@@ -723,7 +748,7 @@ func (s *Server) sweepBox(ctx context.Context, box string, etags map[string]stri
 				next[key] = e // reused, or its GET failed or never ran
 			}
 		}
-		s.metricsCache.chunks.set(box, next)
+		chunks.set(box, next)
 	}
 	for _, err := range errs {
 		if err != nil {

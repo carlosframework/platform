@@ -356,12 +356,16 @@ const (
 	whyFromAddress    = "the console's own configured From address for its outgoing mail; names no principal and grants nothing"
 	whyAppMailFilter  = "a recipient filter over one app's own mail events, after that app's authorisation; grants nothing"
 	whyOperatorSearch = "the operator-only people search (LIKE is the search, not a match); grants nothing"
+	whyJSONField      = "a JSON field name in an untrusted fleet chunk, matched regardless of case as encoding/json matches it, so the strict reader counts what the decoder will build (#1716); not an identity"
 )
 
 // identityFoldExceptions is every reviewed fold: "file: function: expression"
 // (or "...: sql: line"), how many times it occurs there, and why it is not an
 // identity decision.
 var identityFoldExceptions = map[string]foldException{
+	"internal/console/fleetmetrics.go: fleetChunkTokens: strings.EqualFold(key, \"samples\")":                                                                {1, whyJSONField},
+	"internal/console/fleetmetrics.go: sampleTokens: strings.EqualFold(key, \"at\")":                                                                         {1, whyJSONField},
+	"internal/console/fleetmetrics.go: sampleTokens: strings.EqualFold(key, \"units\")":                                                                      {1, whyJSONField},
 	"accounts.go: pickAccount: strings.EqualFold(a.Name, want)":                                                                                              {1, whyAccountName},
 	"cmd/console/main.go: appRegionsSwitch: strings.EqualFold(strings.TrimSpace(v), \"on\")":                                                                 {1, whyConfig},
 	"cmd/console/main.go: appsDomain: strings.ToLower(strings.TrimSpace(os.Getenv(\"PLATFORM_APPS_DOMAIN\")))":                                               {1, whyHost},
