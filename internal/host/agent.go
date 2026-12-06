@@ -1256,7 +1256,7 @@ func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.
 			log.Printf("agent: ingress drain not armed yet: %s", a.Reason)
 		}
 	}
-	edgeOpts := append([]edge.RunOption{edge.WithInheritedListeners(inheritedListeners),
+	edgeOpts := append([]edge.RunOption{edge.WithInheritedListeners(inheritedListeners), edge.WithProcessStart(agentStart()),
 		edge.WithShutdownStarted(func(at time.Time) {
 			shutdownDeadline = at.Add(agentShutdownBudget)
 			ingress.shutdownStarted()
@@ -1312,6 +1312,19 @@ func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.
 	var healthWG sync.WaitGroup
 	defer func() { healthCancel(); healthWG.Wait() }()
 	edge.RunWithActivatorReady(args, act, cache, func(e *edge.Edge) {
+		// The edge caches (asset design §7, §10; page cache), first: before
+		// anything below hands e to a request handler (the tunnel and link
+		// loops, the door, the drain socket), the page cache's opening state
+		// keeps every instance off the LRU while the opt-in marks are unread
+		// (H9). The opens themselves start once the edge serves (OnServing),
+		// after this hook has set the meter, rate ceiling and plan throttle;
+		// nothing listens until this hook returns, and on a big store the
+		// opens took 37 s (v0.47.0, #421). With CARLOS_ASSET_CACHE=1, the
+		// disk store under the data dir and the policy the edges file loop
+		// fills; unarmed, or when a store will not open, the edge forwards
+		// as today. An open that finishes once the shutdown began arms
+		// nothing.
+		armEdgeCaches(os.Getenv, dataDir(), assetcache.Statfs, boxAssets, e)
 		var counter demo.TrafficCounter
 		if traffic != nil {
 			counter = traffic
@@ -1460,15 +1473,6 @@ func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.
 			e.EnableRequestRecords(rec)
 			go reqrecLoop(rec, time.NewTicker(time.Minute).C)
 		}
-		// The edge asset cache (design §7, §10), last, so the meter, the rate
-		// ceiling and the plan throttle are in place before it answers
-		// anything: with CARLOS_ASSET_CACHE=1, the disk store under the data
-		// dir and the policy the edges file loop fills. Unarmed, or when the
-		// store will not open, the edge forwards as today.
-		assetStore := armEdgeAssetCache(os.Getenv, dataDir(), assetcache.Statfs, boxAssets, e.EnableAssetCache)
-		// The page cache rides on the asset store, and is called from the
-		// ready hook because EnablePageCache reloads the edge.
-		armEdgePageCache(os.Getenv, dataDir(), assetStore, e.EnablePageCache)
 	}, edgeOpts...)
 
 	admission.Close()

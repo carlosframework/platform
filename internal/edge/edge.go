@@ -365,6 +365,21 @@ type Edge struct {
 	// pageHookOnce registers applyPageRoutes with OnReload once, however
 	// often EnablePageCache runs.
 	pageHookOnce sync.Once
+	// pageOpening is set while the page cache is configured but its index
+	// is not open (SetPageCacheOpening): every instance stays off the LRU.
+	pageOpening atomic.Bool
+	// preBind times the steps before the public bind and holds their
+	// shared deadline (prebind.go).
+	preBind preBindClock
+	// onServing is what OnServing registered before the listeners served;
+	// serving says they do. Both guarded by servingMu.
+	servingMu sync.Mutex
+	serving   bool
+	onServing []func()
+	// stopping is set when the graceful shutdown begins (beginShutdown),
+	// under handoffMu, which ArmUnlessStopping holds across its handoff.
+	handoffMu sync.Mutex
+	stopping  bool
 	// gzipOn is the CARLOS_EDGE_GZIP kill switch, read once in New. When
 	// false, ServeHTTP never constructs a gzipWriter and the writer stack is
 	// byte-for-byte what it was before compression existed (compress.go).
@@ -5489,6 +5504,7 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
 
+	setupBegan := time.Now()
 	reg, err := registry.Open(*registryPath)
 	if err != nil {
 		log.Fatalf("edge: open registry %s: %v", *registryPath, err)
@@ -5504,21 +5520,27 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	for _, opt := range opts {
 		opt(e)
 	}
+	e.preBind.record("registry and first reload", time.Since(setupBegan))
 	e.fallbackURL = *fallbackURL
 	e.setPlatformDomains(platformDomainsFromEnv(os.Getenv))
 	e.EnableCache(cache)
 
 	// Static serving lights up when the environment carries a deployment
 	// store and the release pubkey; otherwise static routes 404 until it does.
+	endStep := e.preBind.step("static")
 	if err := enableStaticFromEnv(e, dataDir); err != nil {
 		log.Fatalf("edge: static serving: %v", err)
 	}
+	endStep()
 
 	// Reverse channels light up when the environment names a reserved
 	// hostname and at least one client; otherwise tunnel routes stay skipped.
+	// Its Reload reads the local registry only.
+	endStep = e.preBind.step("tunnels")
 	if err := enableTunnelsFromEnv(e); err != nil {
 		log.Fatalf("edge: tunnels: %v", err)
 	}
+	endStep()
 
 	// The backhaul in-flight cap, read from the environment once here rather
 	// than per request (backhaulMaxInflight). Inert on a single-box
@@ -5535,7 +5557,9 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	case e.staticStore != nil:
 		e.geoMode = "mirror"
 		e.geoMirror = newGeoMirror(e.staticStore, filepath.Join(dataDir, "carlos", "geoip"), e.geo)
+		endStep = e.preBind.step("geoip boot")
 		e.geoMirror.Boot()
+		endStep()
 	default:
 		e.geoMode = "none"
 	}
@@ -5577,7 +5601,11 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	// The Edge is fully configured here — every EnableXxx applied and the
 	// route table rebuilt behind them — and nothing is listening yet.
 	if ready != nil {
+		// Nothing listens until the hook returns: the listeners line names
+		// it when it is slow (prebind.go).
+		endStep = e.preBind.step("ready hook")
 		ready(e)
+		endStep()
 	}
 
 	if *dev {
@@ -5600,7 +5628,7 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 		if err != nil {
 			log.Fatal(err)
 		}
-		log.Print(listenersLine(ln, *httpAddr, "bound itself", nil, "", ""))
+		log.Print(listenersLine(ln, *httpAddr, "bound itself", nil, "", "") + e.preBind.boundLine())
 		e.warm.startServing(time.Now())
 		go func() {
 			log.Printf("edge: DEV MODE — plain HTTP, serving %d route(s) on %s (registry %s)",
@@ -5609,6 +5637,7 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 				log.Fatalf("edge: http listener %s: %v", *httpAddr, err)
 			}
 		}()
+		e.servingStarted()
 		<-stop
 		e.beginShutdown()
 		log.Printf("edge: draining and shutting down")
@@ -5645,11 +5674,13 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 		// booted must not spend its first 30 seconds handshaking with nothing,
 		// and the wildcard manager's first pass (below) reads what this lands
 		// in the local cache.
+		endStep = e.preBind.step("cert mirror refresh")
 		ctx, cancel := context.WithTimeout(context.Background(), certMirrorBootTimeout)
 		if err := mirror.Refresh(ctx); err != nil {
 			log.Printf("edge: first cert mirror refresh failed: %v — serving from this box's own cache until a later poll lands", err)
 		}
 		cancel()
+		endStep()
 	}
 
 	// The home map and the mesh keys (homemap.go), armed beside the cert
@@ -5657,16 +5688,20 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	// mirror from, one synchronous refresh before anything listens so the
 	// first request does not meet an empty map, then the 30s loop. Stored
 	// before either listener binds, so ServeHTTP never sees a half-armed edge.
+	endStep = e.preBind.step("home map refresh")
 	if run := e.ArmHomeMap(); run != nil {
 		go run(make(chan struct{})) // process-lifetime; never stopped, like the cert mirror's
 	}
+	endStep()
 
 	// The edge-local door (door.go, #175 P7), armed right after the home map
 	// it dials through: its own key mirror, one synchronous refresh, its
 	// loop, then the socket. Off, with the reason in the journal, when there
 	// is no store, no release key or no public address. Closed in the
 	// shutdown below, ahead of the public listeners.
+	endStep = e.preBind.step("door keys")
 	_ = e.armDoor(context.Background())
+	endStep()
 
 	m := &autocert.Manager{
 		Prompt: autocert.AcceptTOS,
@@ -5819,7 +5854,7 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	// The fleet warm-up's window opens as serving starts (fleetwarm.go).
 	e.warm.startServing(time.Now())
 	e.conns.serve(httpsSrv, httpSrv)
-	log.Print(listenersReady)
+	log.Print(listenersReady + e.preBind.boundLine())
 	if p := e.proxy.Load(); p != nil {
 		log.Print(p.armedLine())
 		go e.runProxyJournal() // process-lifetime; never stopped
@@ -5838,6 +5873,9 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 			log.Fatalf("edge: https listener %s: %v", *httpsAddr, err)
 		}
 	}()
+	// Both listeners are taken and served: what waits for that starts now
+	// (OnServing).
+	e.servingStarted()
 
 	// Graceful shutdown on SIGTERM/SIGINT (e.g. an edge binary upgrade): stop
 	// accepting and drain in-flight HTTP before exiting. Proxied WebSockets are

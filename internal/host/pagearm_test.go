@@ -41,7 +41,7 @@ func TestArmPageCacheNeedsFlagAndStore(t *testing.T) {
 			data := t.TempDir()
 			calls := 0
 			var got *pageindex.Index
-			x := armEdgePageCache(func(string) string { return tc.env }, data, tc.store, func(i *pageindex.Index) { calls++; got = i })
+			x, _ := armEdgePageCache(func(string) string { return tc.env }, data, tc.store, func(i *pageindex.Index) { calls++; got = i }, nil)
 			if tc.want {
 				if x == nil || calls != 1 || got != x {
 					t.Fatalf("index %v, %d call(s); want one call with the index", x, calls)
@@ -73,9 +73,9 @@ func TestArmPageCacheOpenFailureLeavesItOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := 0
-	x := armEdgePageCache(func(string) string { return "1" }, data, store, func(*pageindex.Index) { calls++ })
-	if x != nil || calls != 0 {
-		t.Fatalf("index %v, %d call(s); want none when the open fails", x, calls)
+	x, noStore := armEdgePageCache(func(string) string { return "1" }, data, store, func(*pageindex.Index) { calls++ }, nil)
+	if x != nil || calls != 0 || noStore {
+		t.Fatalf("index %v, %d call(s), no store %v; want none, and an open failure is not a missing store", x, calls, noStore)
 	}
 }
 
