@@ -42,6 +42,9 @@ type edgeRulesArm struct {
 // next tick even when the registry has not changed. An edge running no
 // Watch stays pending until something else reloads it.
 func (e *Edge) EnableEdgeRules(missing func(account, app string)) {
+	// Before the bind (the agent's ready hook) the gate's Reload holds the
+	// listeners: a slow one is named on the listeners line (prebind.go).
+	defer e.preBind.step("edge rules")()
 	e.edgeRules.Store(&edgeRulesArm{missing: missing})
 	if err := e.Reload(); err != nil {
 		log.Printf("edge: edge rules armed, but the reload failed (apps answer 503 until a reload succeeds; the registry watch retries): %v", err)

@@ -42,11 +42,26 @@ import (
 // logged; the next one applies the rule. Reload takes reloadMu, so never
 // call this from a reload hook.
 func (e *Edge) EnablePageCache(x *pageindex.Index) {
+	e.PublishPageIndex(x)
+	if x != nil {
+		e.ReloadAfterPageArm()
+	}
+}
+
+// PublishPageIndex is EnablePageCache's in-memory half: it stores x,
+// registers the reload hook and ends the opening state
+// (SetPageCacheOpening), in that order, so no request sees neither the
+// index nor the opening state. No I/O: the agent runs it under
+// ArmUnlessStopping, then ReloadAfterPageArm outside it.
+func (e *Edge) PublishPageIndex(x *pageindex.Index) {
 	e.pages.Store(x)
 	e.pageHookOnce.Do(func() { e.OnReload(e.applyPageRoutes) })
-	if x == nil {
-		return
-	}
+	e.pageOpening.Store(false)
+}
+
+// ReloadAfterPageArm is EnablePageCache's reload: a failure is logged and
+// the next reload applies the routes.
+func (e *Edge) ReloadAfterPageArm() {
 	if err := e.Reload(); err != nil {
 		e.logThrottled("page-arm", fmt.Sprintf("page cache: the reload on arming failed, the next reload applies the routes: %v", err))
 	}
@@ -202,10 +217,18 @@ func instanceHostsIn(m map[string]upstream, owner registry.Route, cached []strin
 
 // pagesOptedIn reports whether up's instance holds a durable opt-in mark on
 // this box: then the LRU is off for it (ServeHTTP), whatever the request,
-// the route's eligibility or its inputs.
+// the route's eligibility or its inputs. While the page cache is opening
+// (SetPageCacheOpening) the marks are not read yet, so every instance
+// counts as opted in.
 func (e *Edge) pagesOptedIn(up upstream) bool {
+	if up.route.Kind != "instance" {
+		return false
+	}
+	if e.pageOpening.Load() {
+		return true
+	}
 	x := e.pages.Load()
-	return x != nil && up.route.Kind == "instance" && x.OptedIn(pageScopeOf(up))
+	return x != nil && x.OptedIn(pageScopeOf(up))
 }
 
 // pageRouteEligible is the route half of the page rule for a request to host
