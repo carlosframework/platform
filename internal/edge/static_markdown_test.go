@@ -263,7 +263,7 @@ func TestStaticMarkdownDelivery(t *testing.T) {
 						StatusCode: 200, Body: []byte(bodies[other]), StoredAt: time.Now(), TTL: time.Minute,
 						Header: http.Header{"Content-Type": {other + "; charset=utf-8"}, "Etag": {tags[other]}, "X-Carlos-Version": {"v0"}},
 					}
-					e.cache.Put(key, "", seed)
+					putServed(t, e, key, seed)
 					r := httptest.NewRequest("GET", "http://example.com"+path, nil)
 					r.Header.Set("Accept", accept)
 					r.Header.Set("Accept-Encoding", encoding)

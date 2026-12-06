@@ -1547,10 +1547,11 @@ func (e *Edge) Reload() (err error) {
 		m[t.Host] = up
 	}
 	// Path routes, folded BEFORE aliases so an alias of a prefix-routed
-	// hostname inherits its map along with everything else it copies — an
-	// alias is meant to be indistinguishable from its primary, and a
-	// hostname that routed by prefix under one name but not the other would
-	// be a trap. Rows for hosts this box does not serve are kept for the
+	// hostname inherits its map along with everything else it copies, by
+	// default: an alias routes as its primary does unless its own claim
+	// publishes a map, which then replaces the inherited one after the
+	// attached-hostname fold (attachAliasPaths, #1722). Rows for hosts this
+	// box does not serve are kept for the
 	// remote map, built after every fold (attachPaths, pathremote.go). The
 	// read stays here, in Reload's body, for TestReloadAppliesLinkAuthFirst.
 	paths, err := e.pathRows.load(e.reg.PathsGeneration, func() ([]registry.RoutePath, error) { return e.reg.ListPaths() })
@@ -3165,7 +3166,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// against the Vary names each stored variant recorded for itself, so
 		// the entry it returns is one maybeStore stored under exactly these
 		// request headers.
-		if resp, hit := e.cache.GetFor(key, r); hit {
+		if resp, hit := e.cache.GetForRoute(key, r, servedIdentity(up.route)); hit {
 			writeCached(w, resp)
 			return
 		}
@@ -3205,7 +3206,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// (as hopTo's is), outside the recorder so the recorder's Flush and
 		// Hijack still find the writers beneath it: a 1xx the activator or
 		// the proxy writes loses the client scrub vocabulary on every path.
-		rec := &recordingResponseWriter{ResponseWriter: w, request: r, cacheable: cacheable, genManaged: up.genManaged, maxBody: e.cacheMaxBody()}
+		rec := &recordingResponseWriter{ResponseWriter: w, request: r, cacheable: cacheable, genManaged: up.genManaged, maxBody: e.cacheMaxBody(), served: servedIdentity(up.route)}
 		if e.act.ServeHTTP(assetInformationalScrub{rec}, r, up.route, up.proxy) {
 			e.maybeStore(key, rec)
 			return
@@ -3216,7 +3217,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if cacheable {
-		rec := &recordingResponseWriter{ResponseWriter: w, request: r, cacheable: true, maxBody: e.cacheMaxBody()}
+		rec := &recordingResponseWriter{ResponseWriter: w, request: r, cacheable: true, maxBody: e.cacheMaxBody(), served: servedIdentity(up.route)}
 		up.proxy.ServeHTTP(assetInformationalScrub{rec}, r)
 		e.maybeStore(key, rec)
 		return
@@ -3481,7 +3482,15 @@ func (e *Edge) maybeStore(key CacheKey, rec *recordingResponseWriter) {
 		}
 		resp.Route, resp.Gen = route, n
 	}
+	resp.Served = rec.served
 	e.cache.Put(key, vary, resp)
+}
+
+// servedIdentity is the selected route as the response LRU keys its hits
+// (#1733): host, account and app. A prefix pointed at another route, or a
+// hostname re-stamped to another tenant, makes earlier entries misses.
+func servedIdentity(rt registry.Route) string {
+	return rt.Host + "\x00" + release.RouteAccount(rt) + "\x00" + rt.App
 }
 
 // hasTrailerSetCookie reports whether h carries a Set-Cookie TRAILER. An
@@ -3780,11 +3789,16 @@ type recordingResponseWriter struct {
 	// genManaged: the response came through appSocketProxy, so maybeStore
 	// stores it only tagged with the generation that served it.
 	genManaged bool
-	maxBody    int
-	status     int
-	body       []byte
-	truncated  bool
-	wroteHdr   bool
+	// served is the selected route's identity (servedIdentity), stamped on
+	// the stored response as it was when this request was dispatched, so a
+	// write still in flight across a remap is tagged with the route that
+	// produced it (#1733).
+	served    string
+	maxBody   int
+	status    int
+	body      []byte
+	truncated bool
+	wroteHdr  bool
 }
 
 func (r *recordingResponseWriter) WriteHeader(status int) {

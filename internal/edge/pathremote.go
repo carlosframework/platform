@@ -242,8 +242,12 @@ func (e *Edge) heldNames(routes []registry.Route, refused map[string]string, dem
 // forward host, is a regional name on this box (Review Focus 3: no
 // cross-box selection for it), is held out of m on purpose (held:
 // heldNames), or when its host or target is demo-reserved (filterDemoRoutes'
-// rules), or its prefix is the edge's own segment (attachPaths). Only a claim's own host is keyed: the rows are
-// keyed by it, and aliases and catch-alls have none.
+// rules), or its prefix is the edge's own segment (attachPaths). Only a
+// claim's own host is keyed: the rows are keyed by it. An attached name's
+// own rows are keyed by that name, but a name this box serves is skipped
+// above (its map is attachAliasPaths'), and a name it does not serve is
+// never a front across boxes (case 3 needs a front route); catch-alls
+// have none.
 //
 // One host's rows come from one claim. A host whose rows name two owners is
 // dropped, and logged, rather than routed for either.

@@ -87,6 +87,14 @@ type CachedResponse struct {
 	// route's newest generation (SetGenerations).
 	Route string
 	Gen   uint64
+	// Served is the identity of the route the request SELECTED when this
+	// response was produced (servedIdentity: its host, account and app),
+	// set by the edge for every stored response. A path-routed hostname
+	// shares one URL space between apps, so the same front URL can be
+	// produced by one app today and selected to another after its owner
+	// points the prefix elsewhere: a hit counts only for a request that
+	// selected the same route (GetForRoute, #1733).
+	Served string
 }
 
 // Cache is an in-memory, per-host response cache for cacheable GET/HEAD
@@ -427,6 +435,20 @@ func (c *Cache) GetFor(baseKey CacheKey, r *http.Request) (*CachedResponse, bool
 	defer c.mu.Unlock()
 	return c.selectLocked(baseKey.urlKey(), func(e *cacheEntry) bool {
 		return e.matches(r)
+	})
+}
+
+// GetForRoute is GetFor for a request that selected the route served
+// (servedIdentity): an entry another route produced is a miss (#1733). An
+// owner who points a path prefix from one app to another would otherwise
+// have the new app's visitors answered with the old app's pages, a gated
+// app's included, until the entry's TTL ran out. Entries with no Served
+// (stored before this field) never match.
+func (c *Cache) GetForRoute(baseKey CacheKey, r *http.Request, served string) (*CachedResponse, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.selectLocked(baseKey.urlKey(), func(e *cacheEntry) bool {
+		return e.resp.Served == served && e.matches(r)
 	})
 }
 

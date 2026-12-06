@@ -247,7 +247,7 @@ func TestTunnelForwardsHoldMarkerAndSkipsCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A stored answer for the marked URL: the hub must not replay it.
-	cache.Put(CacheKey{Host: host, Method: http.MethodGet, Path: "/live", RawQuery: "carlos_hold=1"}, "",
+	putServed(t, hubEdge, CacheKey{Host: host, Method: http.MethodGet, Path: "/live", RawQuery: "carlos_hold=1"},
 		&CachedResponse{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
 			Body: []byte("data: stale\n\n"), StoredAt: time.Now(), TTL: time.Minute})
 

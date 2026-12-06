@@ -396,7 +396,7 @@ func TestDemoTrafficReloadAndCacheBypass(t *testing.T) {
 	e.EnableCache(NewCache(8, 4096))
 	// Seed a response the ordinary cache would reuse for the same request.
 	key := CacheKey{Host: rt.Host, Method: "GET", Path: "/index.html"}
-	e.cache.Put(key, "", &CachedResponse{StatusCode: 200, Header: http.Header{"Content-Type": {"text/html"}}, Body: []byte("stale"), StoredAt: time.Now(), TTL: time.Hour})
+	putServed(t, e, key, &CachedResponse{StatusCode: 200, Header: http.Header{"Content-Type": {"text/html"}}, Body: []byte("stale"), StoredAt: time.Now(), TTL: time.Hour})
 	r := httptest.NewRequest("GET", "https://"+rt.Host+"/index.html", nil)
 	for range 2 {
 		rec := httptest.NewRecorder()

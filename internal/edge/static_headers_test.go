@@ -291,7 +291,7 @@ func TestStaticWithMaxAgeIsNeverStoredInTheSharedCache(t *testing.T) {
 
 func TestStaticIgnoresASeededSharedCacheEntry(t *testing.T) {
 	e, srv, _ := staticHeadersEdge(t, fiestaTree())
-	seedSentinel(e)
+	seedSentinel(t, e)
 	_, body := staticDo(t, srv, "GET", "/1.0.0/fiesta.css", nil)
 	if body != staticHeadersTree()["1.0.0/fiesta.css"] {
 		t.Fatalf("GET served %q, want the file's bytes", body)
@@ -335,7 +335,7 @@ func TestProxiedStaticRouteBypassesTheSharedCache(t *testing.T) {
 		t.Errorf("the shared cache holds %v", fiestaKey)
 	}
 
-	seedSentinel(e)
+	seedSentinel(t, e)
 	if _, body := staticDo(t, srv, "GET", "/1.0.0/fiesta.css", nil); body != "backend 3" {
 		t.Fatalf("GET after seeding = %q, want %q", body, "backend 3")
 	}
@@ -348,8 +348,9 @@ func siteRequest() *http.Request {
 }
 
 // seedSentinel stores a fresh entry for fiestaKey that no tree holds.
-func seedSentinel(e *Edge) {
-	e.cache.Put(fiestaKey, "", &CachedResponse{
+func seedSentinel(t *testing.T, e *Edge) {
+	t.Helper()
+	putServed(t, e, fiestaKey, &CachedResponse{
 		StatusCode: 200,
 		Header:     http.Header{"Cache-Control": {"max-age=300"}},
 		Body:       []byte("sentinel"),
