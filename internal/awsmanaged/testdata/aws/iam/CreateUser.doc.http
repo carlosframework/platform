@@ -1,0 +1,23 @@
+HTTP/1.1 200 OK
+Content-Type: text/xml
+Date: Sun, 06 Dec 2026 19:52:31 GMT
+X-Amzn-Requestid: 00000000-0000-4000-8000-000000000000
+
+<CreateUserResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/">
+  <CreateUserResult>
+    <User>
+      <Path>/carlos-managed-fleet/</Path>
+      <PermissionsBoundary>
+        <PermissionsBoundaryArn>arn:aws:iam::123456789012:policy/carlos-dev-host-store-boundary</PermissionsBoundaryArn>
+        <PermissionsBoundaryType>Policy</PermissionsBoundaryType>
+      </PermissionsBoundary>
+      <UserName>managed-fleet-6bd5cf2f48494217622b7154</UserName>
+      <Arn>arn:aws:iam::123456789012:user/carlos-managed-fleet/managed-fleet-6bd5cf2f48494217622b7154</Arn>
+      <UserId>AIDAEXAMPLE0000000001</UserId>
+      <CreateDate>2026-11-30T20:51:33Z</CreateDate>
+    </User>
+  </CreateUserResult>
+  <ResponseMetadata>
+    <RequestId>00000000-0000-4000-8000-000000000000</RequestId>
+  </ResponseMetadata>
+</CreateUserResponse>

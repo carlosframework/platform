@@ -6,9 +6,13 @@ import (
 	"strings"
 )
 
+// EC2 keeps the latest 64 KiB of a box's serial output but answers it with
+// CRLF line ends, so the decoded answer runs past 64 KiB: a captured one
+// was 65,661 bytes in 690 lines (testdata/aws/README.md). The caps allow 64
+// KiB with every line end doubled, and the base64 of that.
 const (
-	maxEncodedConsole = 128 << 10
-	maxDecodedConsole = 64 << 10
+	maxDecodedConsole = 128 << 10
+	maxEncodedConsole = (maxDecodedConsole + 2) / 3 * 4
 	maxBreadcrumbs    = 32
 	breadcrumbPrefix  = "CARLOS_BOOT:"
 )

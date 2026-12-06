@@ -150,7 +150,9 @@ func (f *fakeIAM) CreateUser(ctx context.Context, in *iam.CreateUserInput, _ ...
 		}
 		nu := &fakeUser{name: name, path: aws.ToString(in.Path), arn: "arn:aws:iam::" + testAccount + ":user" + aws.ToString(in.Path) + name, inline: map[string]string{}}
 		if in.PermissionsBoundary != nil {
-			nu.boundary = &iamtypes.AttachedPermissionsBoundary{PermissionsBoundaryArn: in.PermissionsBoundary, PermissionsBoundaryType: iamtypes.PermissionsBoundaryAttachmentTypePolicy}
+			// The type as IAM sends it (testdata/aws/iam/GetUser.http), not the
+			// SDK constant's spelling.
+			nu.boundary = &iamtypes.AttachedPermissionsBoundary{PermissionsBoundaryArn: in.PermissionsBoundary, PermissionsBoundaryType: "Policy"}
 		}
 		f.users[name] = nu
 		return nil

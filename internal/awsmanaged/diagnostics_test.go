@@ -72,9 +72,14 @@ func TestAWSComputeConsoleOutput(t *testing.T) {
 	for name, encoded := range map[string]string{
 		"malformed base64": "!!!" + secretText,
 		"encoded too long": strings.Repeat("A", maxEncodedConsole+4),
-		"decoded too long": base64.StdEncoding.EncodeToString([]byte(strings.Repeat(secretText+"\n", maxDecodedConsole/len(secretText)+1))),
+		// One byte over the decoded cap still encodes within the encoded cap,
+		// so only the check after decoding can refuse it.
+		"decoded too long": base64.StdEncoding.EncodeToString([]byte(strings.Repeat(secretText+"\n", maxDecodedConsole/len(secretText)+1)[:maxDecodedConsole+1])),
 	} {
 		t.Run(name, func(t *testing.T) {
+			if name == "decoded too long" && len(encoded) > maxEncodedConsole {
+				t.Fatalf("%d encoded characters trip the encoded cap first", len(encoded))
+			}
 			got, err := sanitizeConsoleOutput(encoded)
 			if err == nil || got != "" {
 				t.Fatalf("%q %v", got, err)
@@ -82,7 +87,7 @@ func TestAWSComputeConsoleOutput(t *testing.T) {
 			noLeak(t, err.Error())
 		})
 	}
-	t.Run("64 KiB decoded is accepted", func(t *testing.T) {
+	t.Run("the decoded cap is accepted", func(t *testing.T) {
 		body := strings.Repeat("x", maxDecodedConsole-len("\nCARLOS_BOOT:joining")) + "\nCARLOS_BOOT:joining"
 		got, err := sanitizeConsoleOutput(base64.StdEncoding.EncodeToString([]byte(body)))
 		if err != nil || got != "joining" {

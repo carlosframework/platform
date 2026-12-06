@@ -1,0 +1,10 @@
+HTTP/1.1 200 OK
+Cache-Control: no-cache, no-store
+Content-Type: text/xml;charset=UTF-8
+Date: Sun, 06 Dec 2026 19:52:33 GMT
+Server: AmazonEC2
+Strict-Transport-Security: max-age=31536000; includeSubDomains
+X-Amzn-Requestid: 00000000-0000-4000-8000-000000000000
+
+<?xml version="1.0" encoding="UTF-8"?>
+<DescribeImagesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><requestId>00000000-0000-4000-8000-000000000000</requestId><imagesSet><item><imageId>ami-020434b3e0470d552</imageId><imageLocation>amazon/debian-13-arm64-20261103-2651</imageLocation><imageState>available</imageState><imageOwnerId>136693071363</imageOwnerId><creationDate>2026-11-03T12:48:02.000Z</creationDate><isPublic>true</isPublic><architecture>arm64</architecture><imageType>machine</imageType><sriovNetSupport>simple</sriovNetSupport><imageOwnerAlias>amazon</imageOwnerAlias><name>debian-13-arm64-20261103-2651</name><description>Debian 13 (20261103-2651)</description><rootDeviceType>ebs</rootDeviceType><rootDeviceName>/dev/xvda</rootDeviceName><blockDeviceMapping><item><deviceName>/dev/xvda</deviceName><ebs><snapshotId>snap-015d9e84b703e9b6d</snapshotId><volumeSize>8</volumeSize><deleteOnTermination>true</deleteOnTermination><volumeType>gp3</volumeType><iops>3000</iops><encrypted>false</encrypted><throughput>125</throughput></ebs></item></blockDeviceMapping><virtualizationType>hvm</virtualizationType><hypervisor>xen</hypervisor><enaSupport>true</enaSupport><platformDetails>Linux/UNIX</platformDetails><usageOperation>RunInstances</usageOperation><deprecationTime>2028-11-03T12:48:02.000Z</deprecationTime><freeTierEligible>true</freeTierEligible></item></imagesSet></DescribeImagesResponse>

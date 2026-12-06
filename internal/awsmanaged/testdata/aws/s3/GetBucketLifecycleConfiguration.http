@@ -1,0 +1,9 @@
+HTTP/1.1 200 OK
+Date: Sun, 06 Dec 2026 19:52:34 GMT
+Server: AmazonS3
+X-Amz-Id-2: EXAMPLEHOSTID
+X-Amz-Request-Id: EXAMPLEREQUEST00
+X-Amz-Transition-Default-Minimum-Object-Size: all_storage_classes_128K
+
+<?xml version="1.0" encoding="UTF-8"?>
+<LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Rule><ID>carlos-fleet-retention</ID><Filter><Prefix></Prefix></Filter><Status>Enabled</Status><NoncurrentVersionExpiration><NoncurrentDays>7</NoncurrentDays></NoncurrentVersionExpiration><AbortIncompleteMultipartUpload><DaysAfterInitiation>7</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule></LifecycleConfiguration>

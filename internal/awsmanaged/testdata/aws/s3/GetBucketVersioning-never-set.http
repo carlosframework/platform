@@ -1,0 +1,8 @@
+HTTP/1.1 200 OK
+Date: Sun, 06 Dec 2026 19:54:39 GMT
+Server: AmazonS3
+X-Amz-Id-2: EXAMPLEHOSTID
+X-Amz-Request-Id: EXAMPLEREQUEST00
+
+<?xml version="1.0" encoding="UTF-8"?>
+<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>

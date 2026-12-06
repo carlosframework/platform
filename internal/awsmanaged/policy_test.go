@@ -404,7 +404,7 @@ func TestAWSFleetTransport(t *testing.T) {
 		return ok(`<` + action + `Response xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><` + action + `Result>` + result + `</` + action + `Result><ResponseMetadata><RequestId>r</RequestId></ResponseMetadata></` + action + `Response>`)
 	}
 	userXML := `<User><UserName>` + user + `</UserName><Path>` + testUserPath + `</Path><Arn>arn:aws:iam::` + testAccount + `:user` + testUserPath + user + `</Arn>` +
-		`<UserId>AIDAEXAMPLE</UserId><CreateDate>2026-11-08T12:00:00Z</CreateDate><PermissionsBoundary><PermissionsBoundaryType>PermissionsBoundaryPolicy</PermissionsBoundaryType>` +
+		`<UserId>AIDAEXAMPLE</UserId><CreateDate>2026-11-08T12:00:00Z</CreateDate><PermissionsBoundary><PermissionsBoundaryType>Policy</PermissionsBoundaryType>` +
 		`<PermissionsBoundaryArn>` + testBoundary + `</PermissionsBoundaryArn></PermissionsBoundary></User>`
 	transport := transportFunc(func(r *http.Request) (*http.Response, error) {
 		var body []byte

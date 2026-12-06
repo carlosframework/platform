@@ -466,7 +466,7 @@ func iamOK(action, result string) *http.Response {
 
 func (w *awsWorld) userXML(name string, u *itUser) string {
 	return `<User><UserName>` + name + `</UserName><Path>` + u.path + `</Path><Arn>arn:aws:iam::` + itAccount + `:user` + u.path + name + `</Arn>` +
-		`<UserId>AIDAEXAMPLE</UserId><CreateDate>2026-11-08T12:00:00Z</CreateDate><PermissionsBoundary><PermissionsBoundaryType>PermissionsBoundaryPolicy</PermissionsBoundaryType>` +
+		`<UserId>AIDAEXAMPLE</UserId><CreateDate>2026-11-08T12:00:00Z</CreateDate><PermissionsBoundary><PermissionsBoundaryType>Policy</PermissionsBoundaryType>` +
 		`<PermissionsBoundaryArn>` + u.boundary + `</PermissionsBoundaryArn></PermissionsBoundary></User>`
 }
 

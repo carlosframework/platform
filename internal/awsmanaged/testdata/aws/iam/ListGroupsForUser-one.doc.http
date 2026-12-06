@@ -1,0 +1,22 @@
+HTTP/1.1 200 OK
+Content-Type: text/xml
+Date: Sun, 06 Dec 2026 19:52:32 GMT
+X-Amzn-Requestid: 00000000-0000-4000-8000-000000000000
+
+<ListGroupsForUserResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/">
+  <ListGroupsForUserResult>
+    <IsTruncated>false</IsTruncated>
+    <Groups>
+      <member>
+        <Path>/</Path>
+        <GroupName>example-group</GroupName>
+        <GroupId>AGPAEXAMPLE0000000001</GroupId>
+        <Arn>arn:aws:iam::123456789012:group/example-group</Arn>
+        <CreateDate>2026-11-30T20:51:33Z</CreateDate>
+      </member>
+    </Groups>
+  </ListGroupsForUserResult>
+  <ResponseMetadata>
+    <RequestId>00000000-0000-4000-8000-000000000000</RequestId>
+  </ResponseMetadata>
+</ListGroupsForUserResponse>

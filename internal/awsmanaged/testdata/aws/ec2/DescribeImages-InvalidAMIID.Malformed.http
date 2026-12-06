@@ -1,0 +1,11 @@
+HTTP/1.1 400 Bad Request
+Cache-Control: no-cache, no-store
+Content-Type: text/xml;charset=UTF-8
+Date: Sun, 06 Dec 2026 19:52:33 GMT
+Server: AmazonEC2
+Strict-Transport-Security: max-age=31536000; includeSubDomains
+Vary: accept-encoding
+X-Amzn-Requestid: 00000000-0000-4000-8000-000000000000
+
+<?xml version="1.0" encoding="UTF-8"?>
+<Response><Errors><Error><Code>InvalidAMIID.Malformed</Code><Message>Invalid id: "ami-0000000000000000f"</Message></Error></Errors><RequestID>00000000-0000-4000-8000-000000000000</RequestID></Response>

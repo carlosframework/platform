@@ -1,0 +1,8 @@
+HTTP/1.1 200 OK
+Date: Sun, 06 Dec 2026 19:52:33 GMT
+Server: AmazonS3
+X-Amz-Id-2: EXAMPLEHOSTID
+X-Amz-Request-Id: EXAMPLEREQUEST00
+
+<?xml version="1.0" encoding="UTF-8"?>
+<Tagging xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><TagSet><Tag><Key>carlos:fleet</Key><Value>drill-2b</Value></Tag><Tag><Key>carlos:deployment</Key><Value>dev</Value></Tag></TagSet></Tagging>

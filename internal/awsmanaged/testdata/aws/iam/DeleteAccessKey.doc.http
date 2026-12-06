@@ -1,0 +1,10 @@
+HTTP/1.1 200 OK
+Content-Type: text/xml
+Date: Sun, 06 Dec 2026 19:52:31 GMT
+X-Amzn-Requestid: 00000000-0000-4000-8000-000000000000
+
+<DeleteAccessKeyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/">
+  <ResponseMetadata>
+    <RequestId>00000000-0000-4000-8000-000000000000</RequestId>
+  </ResponseMetadata>
+</DeleteAccessKeyResponse>

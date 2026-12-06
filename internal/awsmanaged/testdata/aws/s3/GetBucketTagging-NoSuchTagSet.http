@@ -1,0 +1,9 @@
+HTTP/1.1 404 Not Found
+Content-Type: application/xml
+Date: Sun, 06 Dec 2026 19:54:38 GMT
+Server: AmazonS3
+X-Amz-Id-2: EXAMPLEHOSTID
+X-Amz-Request-Id: EXAMPLEREQUEST00
+
+<?xml version="1.0" encoding="UTF-8"?>
+<Error><Code>NoSuchTagSet</Code><Message>The TagSet does not exist</Message><BucketName>carlos-mf-6bd5cf2f48494217622b7154</BucketName><RequestId>EXAMPLEREQUEST00</RequestId><HostId>EXAMPLEHOSTID</HostId></Error>
