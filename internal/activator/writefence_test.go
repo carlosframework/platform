@@ -291,12 +291,21 @@ func TestWriteFenceRequestAndWatcherStopOnce(t *testing.T) {
 				assertLostResponse(t, s)
 			case "request-first":
 				// The renewer latched the event before the watcher ran
-				// (tripFence latches ErrReplicaStale as it fires).
+				// (tripFence latches ErrReplicaStale as it fires). The
+				// request's stop is held in Finish until the watcher has
+				// marked the entry: a stop that completed first would end
+				// the replica, and a watcher woken by Done with no event
+				// yet returns without marking.
+				r.finishGate = make(chan struct{})
+				var gateOnce sync.Once
+				open := func() { gateOnce.Do(func() { close(r.finishGate) }) }
+				t.Cleanup(open)
 				r.setErr(lease.ErrReplicaStale)
 				assertLostResponse(t, s)
 				first <- stoppedChan(s, e)
 				r.trip()
 				waitFenced(t, s, e)
+				open()
 			case "together":
 				r.setErr(lease.ErrReplicaStale)
 				answered := make(chan struct{})
