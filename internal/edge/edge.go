@@ -5466,12 +5466,16 @@ func (e *Edge) backhaulTransport(eip string) *http.Transport {
 		return tr.(*http.Transport)
 	}
 	dialer := &net.Dialer{Timeout: backhaulDialTimeout}
+	// Read once, here: net/http can still be dialling after the request that
+	// asked for the connection has returned, so the closure must not read
+	// the package seam a test restores in its cleanup.
+	port := backhaulPort
 	tr := &http.Transport{
 		// The address is ignored, multiProxy-style: it is the outbound URL's
 		// authority, which is the HOST (for SNI, verification and pooling) and
 		// never where the bytes go. The home edge is at its EIP.
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(eip, backhaulPort))
+			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(eip, port))
 			if err != nil {
 				return nil, &forwardConnectError{err}
 			}

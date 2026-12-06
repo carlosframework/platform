@@ -590,6 +590,10 @@ func (e *Edge) forwardTransport(dial string) *http.Transport {
 		return tr.(*http.Transport)
 	}
 	gate := &forwardDialGate{}
+	// Read once, here, as backhaulTransport does: a dial can outlive the
+	// request that started it, and the closure must not read the package
+	// seams a test restores in its cleanup.
+	port, roots := backhaulPort, backhaulRootCAs
 	tr := &http.Transport{
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			name, _, err := net.SplitHostPort(addr)
@@ -600,7 +604,7 @@ func (e *Edge) forwardTransport(dial string) *http.Transport {
 			defer cancel()
 			deadline, _ := ctx.Deadline()
 			raw, err := gate.dial(ctx, func(ctx context.Context) (net.Conn, error) {
-				return forwardDial(ctx, network, net.JoinHostPort(dial, backhaulPort))
+				return forwardDial(ctx, network, net.JoinHostPort(dial, port))
 			})
 			if err != nil {
 				if observation, ok := ctx.Value(forwardDialObservationKey{}).(*forwardDialObservation); ok && !errors.Is(err, errForwardDialQueued) {
@@ -613,7 +617,7 @@ func (e *Edge) forwardTransport(dial string) *http.Transport {
 			// finish after cancellation, within the original dial deadline.
 			hctx, hcancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
 			defer hcancel()
-			conn := tls.Client(raw, &tls.Config{ServerName: name, RootCAs: backhaulRootCAs, MinVersion: tls.VersionTLS12})
+			conn := tls.Client(raw, &tls.Config{ServerName: name, RootCAs: roots, MinVersion: tls.VersionTLS12})
 			if err := conn.HandshakeContext(hctx); err != nil {
 				raw.Close()
 				if observation, ok := ctx.Value(forwardDialObservationKey{}).(*forwardDialObservation); ok {
