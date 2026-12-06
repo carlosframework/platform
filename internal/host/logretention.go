@@ -15,7 +15,10 @@
 // to correct drift (an ambiguous Put that landed after reporting
 // failure): at 90 days that averages ~90 LISTs per app per box per hour,
 // against ~2,160 before. These counts are Store calls; a List over more
-// than 1,000 keys pages too.
+// than 1,000 keys pages too. Between walks the hourly ListDirs itself is
+// skipped when the ledger shows nothing can be dropped (canSkip, S3
+// polling part 5 §3.5): an app inside both limits costs no request until
+// its oldest hour ages, its total passes the cap, or the daily walk.
 package host
 
 import (
@@ -96,11 +99,17 @@ type pruneLedger struct {
 	apps map[applog.AppKey]*hourSizes
 }
 
-// hourSizes is one app's hour directories (full prefixes, "/"-terminated)
-// and their key-embedded byte totals, as of walked plus this box's writes.
+// hourSizes is what the ledger knows of one app's subtree as of walked plus
+// this box's writes since: its hour directories (full prefixes,
+// "/"-terminated) and their key-embedded byte totals (only under a byte
+// cap; nil without one), the oldest hour name it holds ("" when the last
+// listing found none, or dropped them all), and whether a write has been
+// recorded since that listing.
 type hourSizes struct {
-	walked time.Time
-	bytes  map[string]int64
+	walked     time.Time
+	bytes      map[string]int64
+	oldest     string
+	wroteSince bool
 }
 
 func newPruneLedger(fam applog.Family, box string, ret logRetention) *pruneLedger {
@@ -109,7 +118,9 @@ func newPruneLedger(fam applog.Family, box string, ret logRetention) *pruneLedge
 
 // wrote records a chunk this box's flush has just put. Before the app's
 // first walk there is nothing to add to; the walk will LIST it. A nil
-// ledger (tests that only flush) ignores it.
+// ledger (tests that only flush) ignores it. A write into an hour older than
+// the oldest known one (records held through an outage) becomes the oldest,
+// so the age check sees it.
 func (l *pruneLedger) wrote(k applog.AppKey, key string, size int) {
 	if l == nil {
 		return
@@ -122,13 +133,66 @@ func (l *pruneLedger) wrote(k applog.AppKey, key string, size int) {
 	if i < 0 {
 		return
 	}
-	h.bytes[key[:i+1]] += int64(size)
+	dir := key[:i+1]
+	h.wroteSince = true
+	if hour := applog.HourNameOfDir(dir); h.oldest != "" && hour < h.oldest {
+		h.oldest = hour
+	}
+	if h.bytes != nil {
+		h.bytes[dir] += int64(size)
+	}
+}
+
+// forget drops what the ledger knows of k, so the next prune walks and sizes
+// it afresh. The shippers call it on any Put error: a Put that reported
+// failure may still have committed, and the ledger must not skip on a total
+// that leaves that chunk out. A nil ledger ignores it.
+func (l *pruneLedger) forget(k applog.AppKey) {
+	if l == nil {
+		return
+	}
+	delete(l.apps, k)
+}
+
+// canSkip reports whether a listing of k now could drop nothing: the ledger
+// walked k within pruneRewalk, and either its oldest known hour is inside
+// the age limit and its known total is at or under the byte cap, or the
+// last listing found no hours and no write has been recorded since. This
+// box is the only writer of its subtree and records every write it makes
+// (forgetting the app on an uncertain one); a folder another pass deleted
+// only makes the ledger overestimate, which leads to a listing, never to a
+// missed drop.
+func (l *pruneLedger) canSkip(k applog.AppKey, now time.Time) bool {
+	h := l.apps[k]
+	if h == nil || now.Sub(h.walked) >= pruneRewalk {
+		return false
+	}
+	if h.oldest == "" {
+		return !h.wroteSince
+	}
+	if applog.HourBefore(h.oldest, now.Add(-l.ret.maxAge)) {
+		return false
+	}
+	if l.ret.maxBytes > 0 {
+		var total int64
+		for _, n := range h.bytes {
+			total += n
+		}
+		if total > l.ret.maxBytes {
+			return false
+		}
+	}
+	return true
 }
 
 // prune drops k's hours that are older than the age floor or, oldest first,
 // that keep the subtree over the byte cap. Hour granularity. Errors are
-// logged and left for the next hourly pass; retention is idempotent.
+// logged and left for the next hourly pass; retention is idempotent. When
+// the ledger shows nothing can be dropped (canSkip) it costs no request.
 func (l *pruneLedger) prune(ctx context.Context, s release.Store, k applog.AppKey, now time.Time) {
+	if l.canSkip(k, now) {
+		return
+	}
 	prefix, err := applog.FamilyBoxPrefix(l.fam, k.Acct, k.App, l.box)
 	if err != nil {
 		unshippable(l.fam, k, err)
@@ -143,13 +207,12 @@ func (l *pruneLedger) prune(ctx context.Context, s release.Store, k applog.AppKe
 	// dirs[0] is the oldest.
 	slices.Sort(dirs)
 
-	var sizes map[string]int64
-	var total int64
-	if l.ret.maxBytes > 0 {
-		h := l.apps[k]
-		if h == nil || now.Sub(h.walked) >= pruneRewalk {
-			delete(l.apps, k)
-			h = &hourSizes{walked: now, bytes: make(map[string]int64, len(dirs))}
+	h := l.apps[k]
+	if h == nil || now.Sub(h.walked) >= pruneRewalk {
+		delete(l.apps, k)
+		h = &hourSizes{walked: now}
+		if l.ret.maxBytes > 0 {
+			h.bytes = make(map[string]int64, len(dirs))
 			for _, dir := range dirs {
 				n, ok := l.sizeOf(ctx, s, dir)
 				if !ok {
@@ -157,39 +220,45 @@ func (l *pruneLedger) prune(ctx context.Context, s release.Store, k applog.AppKe
 				}
 				h.bytes[dir] = n
 			}
-			l.apps[k] = h
-		} else {
-			// Forget hours that are gone (deleted by another pass, such as
-			// the app's deletion sweep); size any hour the ledger has not
-			// seen. After a walk every write goes through wrote, so the
-			// second case is rare.
-			listed := make(map[string]bool, len(dirs))
-			for _, dir := range dirs {
-				listed[dir] = true
-				if _, ok := h.bytes[dir]; !ok {
-					n, ok := l.sizeOf(ctx, s, dir)
-					if !ok {
-						return
-					}
-					h.bytes[dir] = n
+		}
+		l.apps[k] = h
+	} else if h.bytes != nil {
+		// Forget hours that are gone (deleted by another pass, such as
+		// the app's deletion sweep); size any hour the ledger has not
+		// seen. After a walk every write goes through wrote, so the
+		// second case is rare.
+		listed := make(map[string]bool, len(dirs))
+		for _, dir := range dirs {
+			listed[dir] = true
+			if _, ok := h.bytes[dir]; !ok {
+				n, ok := l.sizeOf(ctx, s, dir)
+				if !ok {
+					return
 				}
-			}
-			for dir := range h.bytes {
-				if !listed[dir] {
-					delete(h.bytes, dir)
-				}
+				h.bytes[dir] = n
 			}
 		}
-		sizes = h.bytes
-		for _, dir := range dirs {
-			total += sizes[dir]
+		for dir := range h.bytes {
+			if !listed[dir] {
+				delete(h.bytes, dir)
+			}
 		}
 	}
+	sizes := h.bytes
+	var total int64
+	for _, dir := range dirs {
+		total += sizes[dir]
+	}
+	// The ledger now holds this listing: oldest is its first hour, and each
+	// drop below moves it on. A pass that stops early leaves oldest at the
+	// hour it could not drop, so the next pass lists again.
+	h.oldest, h.wroteSince = "", false
 
 	cutoff := now.Add(-l.ret.maxAge)
-	for _, dir := range dirs {
+	for i, dir := range dirs {
+		h.oldest = applog.HourNameOfDir(dir)
 		over := l.ret.maxBytes > 0 && total > l.ret.maxBytes
-		if !applog.HourBefore(applog.HourNameOfDir(dir), cutoff) && !over {
+		if !applog.HourBefore(h.oldest, cutoff) && !over {
 			break // oldest first: nothing further is droppable
 		}
 		keys, err := s.List(ctx, dir)
@@ -209,6 +278,9 @@ func (l *pruneLedger) prune(ctx context.Context, s release.Store, k applog.AppKe
 		if sizes != nil {
 			total -= sizes[dir]
 			delete(sizes, dir)
+		}
+		if i == len(dirs)-1 {
+			h.oldest = "" // every hour dropped
 		}
 	}
 }

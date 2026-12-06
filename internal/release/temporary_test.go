@@ -1,6 +1,7 @@
 package release
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -136,8 +137,12 @@ func TestExpiredTrashAppsListsMarkersPastTheCooloff(t *testing.T) {
 	if _, err := s.Put(ctx, AppTombstoneKey("bab", "broken"), []byte("{"), ""); err != nil {
 		t.Fatal(err)
 	}
-	got, err := ExpiredTrashApps(ctx, s, now)
-	if err != nil || len(got) != 1 || got[0].Account != "bab" || got[0].App != "old" {
-		t.Fatalf("expired = %+v %v, want bab/old alone", got, err)
+	for name, list := range map[string]func(context.Context, Store, time.Time) ([]TrashedApp, error){
+		"flat": ExpiredTrashApps, "by directory": ExpiredTrashAppsByDirs,
+	} {
+		got, err := list(ctx, s, now)
+		if err != nil || len(got) != 1 || got[0].Account != "bab" || got[0].App != "old" {
+			t.Fatalf("%s: expired = %+v %v, want bab/old alone", name, got, err)
+		}
 	}
 }

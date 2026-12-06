@@ -63,6 +63,12 @@ func departureCoverageGap(h provision.DepartureHost, s hadeparture.Scope) bool {
 	return h.Kind == "sidecar" && !h.HA && h.Placement == s.Placement
 }
 
+// DepartureConfig wires the HA departure controller. Its Inventory's Records
+// from an incomplete snapshot (a filtered Reconcile judged only some
+// instance records) may still hold hosts seen since the last full pass that
+// have since gone: step's read with no NewReader looks only at sidecar
+// hosts, and any other consumer of Records must gate on FreshAfter /
+// Complete first.
 type DepartureConfig struct {
 	Admitted          func() bool
 	BeginWork         func(context.Context) (context.Context, func(), bool)

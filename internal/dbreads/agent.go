@@ -343,17 +343,30 @@ func (a *Agent) Run(ctx context.Context, nudge <-chan struct{}) {
 	}
 }
 
-// Pass lists this region's queue for this hour and the last, and considers
-// every in-window entry it has not decided. An out-of-window entry is
-// skipped on its key alone. A box whose capability is withdrawn takes no
-// new read; one it already holds runs on (spec §11.2).
+// previousHourOpen is whether last hour's queue can still hold an
+// in-window entry: the oldest issue time InWindow accepts,
+// now-PickupWindow-Skew, falls in the hour before now's. That is the first
+// PickupWindow+Skew of each hour (spec 2026-11-28 §3.5).
+func previousHourOpen(now time.Time) bool {
+	return now.Add(-PickupWindow - Skew).Before(now.Truncate(time.Hour))
+}
+
+// Pass lists this region's queue for this hour, and for the last while it
+// can still hold an in-window entry (previousHourOpen), and considers every
+// in-window entry it has not decided. An out-of-window entry is skipped on
+// its key alone. A box whose capability is withdrawn takes no new read; one
+// it already holds runs on (spec §11.2).
 func (a *Agent) Pass(ctx context.Context) {
 	if !a.Capable() {
 		return
 	}
 	now := a.now()
 	a.prune(now)
-	for _, hour := range []time.Time{now.Add(-time.Hour), now} {
+	hours := []time.Time{now}
+	if previousHourOpen(now) {
+		hours = []time.Time{now.Add(-time.Hour), now}
+	}
+	for _, hour := range hours {
 		keys, err := a.cfg.Store.List(ctx, QueueHourPrefix(a.cfg.Region, hour))
 		if err != nil {
 			a.logf("dbreads: list the %s queue: %v", a.cfg.Region, err)

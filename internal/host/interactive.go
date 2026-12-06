@@ -122,6 +122,19 @@ type interactiveWorker struct {
 	shut     context.CancelFunc
 	sessions sync.WaitGroup
 
+	// passMu is held by pass from before it takes the notes until every
+	// one is considered (#1682 M2). The pass set's and the instances
+	// floor's passes run on different goroutines; reconciles are serialized
+	// and all write the one noted map, so taking the notes and considering
+	// them under one lock considers sessions in note order: two passes can
+	// no longer take and consider notes out of that order (an older session
+	// considered after a newer one would replace and cancel it). That is
+	// processing order, not record freshness: a reconcile reading an older
+	// snapshot can still note an older session later. And isSeen then
+	// markSeen is check-then-act, so two considers of one session at once
+	// could start it twice.
+	passMu sync.Mutex
+
 	mu     sync.Mutex
 	noted  map[string]provision.Record // host -> the record reconcile read
 	seen   map[string]time.Time        // session id -> when it may be forgotten
@@ -169,6 +182,8 @@ func (w *interactiveWorker) note(rec provision.Record) {
 
 // pass acts on every record noted since the last pass.
 func (w *interactiveWorker) pass(ctx context.Context) {
+	w.passMu.Lock()
+	defer w.passMu.Unlock()
 	ctx = provision.WithLifetimes(ctx, w.judge)
 	now := w.now()
 	w.mu.Lock()

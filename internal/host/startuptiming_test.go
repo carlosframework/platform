@@ -18,8 +18,8 @@ import (
 // plainShapedStore is a Store with none of release's optional interfaces.
 type plainShapedStore struct{ release.Store }
 
-// doorShapedStore has the fleet door's shape: Store, Opener, ETagLister and
-// AccountListDirs.
+// doorShapedStore has the fleet door's shape: Store, Opener, ETagLister,
+// AccountListDirs and edgeRulesDoorMarks.
 type doorShapedStore struct{ inner *release.DirStore }
 
 func (s doorShapedStore) Get(ctx context.Context, k string) ([]byte, string, error) {
@@ -39,6 +39,7 @@ func (s doorShapedStore) AccountScopedListDirs() bool                { return tr
 func (s doorShapedStore) Open(ctx context.Context, k string) (io.ReadCloser, string, error) {
 	return s.inner.Open(ctx, k)
 }
+func (s doorShapedStore) StoreMarksEdgeRules() bool { return true }
 func (s doorShapedStore) ListETags(ctx context.Context, p string) ([]release.KeyETag, error) {
 	return s.inner.ListETags(ctx, p)
 }

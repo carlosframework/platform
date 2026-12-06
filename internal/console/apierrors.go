@@ -105,13 +105,20 @@ func (s *Server) handleAPIAvailability(w http.ResponseWriter, r *http.Request) {
 // held to its minter's role now (ownerAuthority), so an owner who is made a
 // member takes this reach of their credentials with them.
 func (s *Server) telemetryGate(w http.ResponseWriter, r *http.Request) (string, *Account, string, bool) {
+	return s.ownerGateSaying(w, r, "only an account owner can read or change an app's telemetry settings")
+}
+
+// ownerGateSaying is telemetryGate with its 403 in the caller's words, for
+// a door that keeps the same owner rule about another setting
+// (edgeRulesGate).
+func (s *Server) ownerGateSaying(w http.ResponseWriter, r *http.Request, refusal string) (string, *Account, string, bool) {
 	principal, acct, app, ok := s.instanceGate(w, r)
 	if !ok {
 		return "", nil, "", false
 	}
 	p, _ := principalFrom(r.Context())
 	if (p.Kind == PrincipalUser && acct.Role != RoleOwner) || (p.Kind == PrincipalService && !s.ownerAuthority(p, acct)) {
-		jsonError(w, http.StatusForbidden, "only an account owner can read or change an app's telemetry settings")
+		jsonError(w, http.StatusForbidden, refusal)
 		return "", nil, "", false
 	}
 	return principal, acct, app, true

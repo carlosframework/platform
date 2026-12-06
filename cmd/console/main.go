@@ -387,7 +387,9 @@ func startLogReports(work *workers, startClaimWorker func(name string)) {
 	// operator review. Read-only; never blocks startup.
 	startClaimWorker("LogPlacementDiscrepancies")
 	// The hourly S3 request line (spec 2026-11-27-s3-polling-3 §3.3): what
-	// this process's S3 clients asked for in the hour, by kind and key class.
+	// this process's S3 clients asked for in the hour, by kind and key class;
+	// requests to any bucket but the deployment bucket count as data.
+	s3meter.SetDeploymentBucket(strings.TrimSpace(os.Getenv("CARLOS_DEPLOYMENT_BUCKET")))
 	work.Go("LogS3Requests", func(ctx context.Context) { s3meter.LogEvery(ctx, time.Hour, log.Printf) })
 }
 

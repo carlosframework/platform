@@ -227,8 +227,12 @@ func (e *Edge) backhaulAttempt(w http.ResponseWriter, r *http.Request, wireHost,
 	var nextDial, nextRef, nextReason string
 	// Only connection failures disprove a hint. A canceled client or an
 	// error after connecting says nothing about which box holds the lease.
+	// connected follows the last acquisition only: a GET the transport
+	// moved off a pooled connection the far end closed, onto a fresh dial
+	// that failed, never connected (backhaul_hold.go, withGotConn).
 	var connectFailed, connected atomic.Bool
 	r = r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
+		GetConn: func(string) { connected.Store(false) },
 		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
 		ConnectDone: func(_, _ string, err error) {
 			if err != nil {
@@ -241,7 +245,17 @@ func (e *Edge) backhaulAttempt(w http.ResponseWriter, r *http.Request, wireHost,
 			}
 		},
 	}))
-	tr := backhaulHolderTransport{RoundTripper: e.backhaulTransport(dial), response: func(resp *http.Response) error {
+	// The sender hold (backhaul_hold.go): a refused destination is dialled
+	// again within this attempt, unless another eligible box could take
+	// the request (onError's connect fallback, on a first attempt only).
+	hasAlternative := func() bool {
+		if !retry {
+			return false
+		}
+		_, _, ok := e.homes.Load().backhaulAlternative(routeHost, box, owner, time.Now())
+		return ok
+	}
+	tr := backhaulHolderTransport{RoundTripper: e.heldBackhaul(dial, e.backhaulTransport(dial), hasAlternative), response: func(resp *http.Response) error {
 		// A handover answer is the platform's, to this hop only: never
 		// relayed to the client.
 		handover := resp.Header.Get(HandoverHeader)
@@ -295,6 +309,8 @@ func (e *Edge) backhaulAttempt(w http.ResponseWriter, r *http.Request, wireHost,
 		}
 		return nil
 	}}
+	// A streamed body is watched for its end (watchBody, below).
+	var streamed *streamedBody
 	onError := func(w http.ResponseWriter, _ *http.Request, err error) {
 		if errors.Is(err, errBackhaulHolder) {
 			return
@@ -313,13 +329,27 @@ func (e *Edge) backhaulAttempt(w http.ResponseWriter, r *http.Request, wireHost,
 			}
 		}
 		e.logThrottled("backhaul-error "+box, fmt.Sprintf("backhaul %s to %s (%s): %v", hopName(wireHost, routeHost), box, dial, err))
-		w.WriteHeader(http.StatusBadGateway)
+		var unreachable *backhaulUnreachableError
+		if !errors.As(err, &unreachable) {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		// The hold gave up (hub HA spec §3.5): a retryable 503. None of a
+		// streamed body was read, and the client may never send it, so
+		// finishEarlyAnswer, below, flushes the answer and discards the
+		// body for at most exitLingerBound before the handler returns.
+		if streamed != nil && !streamed.done.Load() {
+			if r.ProtoMajor == 1 {
+				w.Header().Set("Connection", "close")
+			}
+			streamed.closing.Store(true)
+		}
+		Unavailable(w, "backhaul-unreachable", "This service is unavailable. Try again later.", 5)
 	}
 	// A streamed body is watched for its end: an upstream that answers
 	// and closes before it has all gone (a draining box's at-once
 	// refusal) also closes the client connection (closeAfterEarlyAnswer).
 	var onResponse func(*http.Response)
-	var streamed *streamedBody
 	if whole == nil {
 		r, streamed = watchBody(r)
 		if streamed != nil {

@@ -1,6 +1,7 @@
 package gate
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -396,4 +397,71 @@ func TestCookieExpiryEncodingIsCanonical(t *testing.T) {
 	if Verify(parts[0]+".+"+parts[1]+"."+parts[2], "site.example", "$2a$10$hash", now) {
 		t.Fatal(`a "+"-signed expiry was accepted`)
 	}
+}
+
+// StripCookie (#1722) removes every gate cookie net/http's parser finds,
+// whatever its spacing or header, and leaves a request without one exactly
+// as it came.
+func TestStripCookie(t *testing.T) {
+	for _, h := range [][]string{
+		{CookieName + "=tok; theme=dark"},
+		{"theme=dark; " + CookieName + " =tok"},
+		{"theme=dark;\t" + CookieName + "\t= tok"},
+		{"theme=dark", CookieName + "=tok"},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		for _, v := range h {
+			r.Header.Add("Cookie", v)
+		}
+		if !hasGate(r) {
+			t.Fatalf("fixture %q: net/http finds no gate cookie", h)
+		}
+		StripCookie(r)
+		if hasGate(r) {
+			t.Errorf("%q: a gate cookie survived: %q", h, r.Header.Values("Cookie"))
+		}
+		if c, err := r.Cookie("theme"); err != nil || c.Value != "dark" {
+			t.Errorf("%q: theme cookie lost: %q", h, r.Header.Values("Cookie"))
+		}
+	}
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Header.Set("Cookie", `a="q"; bad cookie;  b=c  `)
+	if !StripCookie(r) {
+		t.Fatal("no gate cookie: refused")
+	}
+	if got := r.Header.Get("Cookie"); got != `a="q"; bad cookie;  b=c  ` {
+		t.Fatalf("no gate cookie: Cookie = %q, want it untouched", got)
+	}
+}
+
+// A gate cookie net/http does not read (above its cookie count limit it
+// reads none) cannot be vouched for, so StripCookie says refuse.
+func TestStripCookieRefusesAnUnreadableGateCookie(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < 5000; i++ {
+		fmt.Fprintf(&b, "c%d=v; ", i)
+	}
+	b.WriteString(CookieName + "=tok")
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Header.Set("Cookie", b.String())
+	if len(r.Cookies()) != 0 {
+		t.Skip("this Go reads more than 5000 cookies; the limit case cannot be built here")
+	}
+	if StripCookie(r) {
+		t.Fatal("an unreadable gate cookie was let through")
+	}
+	r = httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Header.Set("Cookie", "x"+CookieName+"=tok; other=1")
+	if !StripCookie(r) {
+		t.Fatal("a different cookie name was refused")
+	}
+}
+
+func hasGate(r *http.Request) bool {
+	for _, c := range r.Cookies() {
+		if c.Name == CookieName {
+			return true
+		}
+	}
+	return false
 }

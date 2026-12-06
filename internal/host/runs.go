@@ -80,6 +80,11 @@ type runsWorker struct {
 	// the box writes nothing to the bucket. Nil on every other box.
 	relay *runRelay
 
+	// passMu is held by whoever calls consider: the pass set's and the
+	// instances floor's pass and the boot pass (#1682 M2). They run on
+	// different goroutines; this makes their considers one at a time.
+	passMu sync.Mutex
+
 	mu     sync.Mutex
 	noted  map[string]provision.Record // host -> the record reconcile read
 	active map[string]*runHandle       // run id -> the run this agent is executing
@@ -120,6 +125,8 @@ func (w *runsWorker) pass(ctx context.Context) {
 	if !w.booted.Load() {
 		return
 	}
+	w.passMu.Lock()
+	defer w.passMu.Unlock()
 	ctx = provision.WithLifetimes(ctx, w.judge)
 	w.mu.Lock()
 	noted := w.noted
@@ -138,6 +145,8 @@ func (w *runsWorker) bootPass(ctx context.Context) {
 	// Opens pass, whether or not the records could be read: runs the boot
 	// pass did not see are the next passes' to pick.
 	defer w.booted.Store(true)
+	w.passMu.Lock()
+	defer w.passMu.Unlock()
 	if err := runs.SweepRunDirs(w.dataDir); err != nil {
 		log.Printf("agent: runs: boot sweep of .carlos-run: %v", err)
 	}
@@ -249,7 +258,11 @@ func (w *runsWorker) pickupOwned(ctx context.Context, rec provision.Record, rt r
 		// not-picked (Task 16).
 		return
 	}
-	req, err := runs.ReadRequest(ctx, w.store, rec.Account, rec.App, id)
+	// Bounded: whoever calls consider holds passMu, and the pass set and
+	// the instances floor both wait on it (#1682 M2).
+	rctx, cancel := context.WithTimeout(ctx, runReadBound)
+	req, err := runs.ReadRequest(rctx, w.store, rec.Account, rec.App, id)
+	cancel()
 	if err != nil {
 		// The console writes request.json before the record names the run;
 		// without it there is nothing to run, and the expiry ends it.
@@ -399,6 +412,10 @@ func (w *runsWorker) forget(id string) {
 // The result names the last chunk the old boot wrote.
 func (w *runsWorker) closeInterrupted(ctx context.Context, rec provision.Record) {
 	id := rec.ActiveRun.ID
+	// Bounded: it runs inside consider, under passMu (#1682 M2). Every call
+	// below is a store read or write; the run is already over.
+	ctx, cancel := context.WithTimeout(ctx, runReadBound)
+	defer cancel()
 	last, err := runs.LastChunkSeq(ctx, w.store, rec.Account, rec.App, id)
 	if err != nil {
 		log.Printf("agent: runs: %s %s: list chunks: %v", rec.Host, id, err)

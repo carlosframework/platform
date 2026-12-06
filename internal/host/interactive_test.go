@@ -1753,7 +1753,9 @@ func TestInteractiveWorkerIsWiredBesideTheRunsWorker(t *testing.T) {
 	pairs := map[string]string{"armRunsPass": "armInteractivePass", "withRunsHook": "withInteractiveHook", "runRunsPass": "runInteractivePass",
 		"armInteractivePass": "shutdownInteractive"}
 	found := map[string]int{}
-	for _, name := range []string{"agent.go", "changeindex.go"} {
+	// reconcileSerializedAuth (withRunsHook, withInteractiveHook) moved from
+	// agent.go to reconcile_filter.go (S3 polling part 4, Task 3).
+	for _, name := range []string{"agent.go", "changeindex.go", "reconcile_filter.go"} {
 		f, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
 		if err != nil {
 			t.Fatal(err)

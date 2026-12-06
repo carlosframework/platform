@@ -568,7 +568,7 @@ func TestTheMarkersAreScrubbedAtTheHub(t *testing.T) {
 func TestTunnelProxiesScrubTheMarkersInRewrite(t *testing.T) {
 	hub := NewTunnelHub("tunnel.example.com", nil)
 	for name, p := range map[string]*httputil.ReverseProxy{
-		"fleetProxy":  fleetProxy("home", "box-1", false, hub),
+		"fleetProxy":  fleetProxy("home", "box-1", false, hub, nil),
 		"tunnelProxy": tunnelProxy("t1", hub),
 	} {
 		in := httptest.NewRequest("GET", "https://"+upHost+"/cable", nil)

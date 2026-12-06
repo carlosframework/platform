@@ -558,9 +558,12 @@ github.com/carlosframework/platform/internal/activator	TestNoWakeOnceShutdownHas
 github.com/carlosframework/platform/internal/activator	TestRootfsHealthBoundIs120Seconds	0.25
 github.com/carlosframework/platform/internal/console	TestClaimConsoleMutationInvariant	74.30
 github.com/carlosframework/platform/internal/console	TestALapsedWriterCannotOverwriteTheNextWritersRevoke	60.42
+github.com/carlosframework/platform/internal/console	TestRunSweepJudgeSelectionDifferential	53.88
 github.com/carlosframework/platform/internal/console	TestDemoClaimSelectStepUpHeadless	52.39
 github.com/carlosframework/platform/internal/console	TestRestoreProvenanceSimulation	50.22
+github.com/carlosframework/platform/internal/console	TestSeedSweepJudgeSelectionDifferential	44.70
 github.com/carlosframework/platform/internal/console	TestDemoClaimKeptHeadless	43.23
+github.com/carlosframework/platform/internal/console	TestMigrationJudgeSelectionDifferential	37.59
 github.com/carlosframework/platform/internal/console	TestDemoProtectionsSourceToLimitAndTakedown	30.69
 github.com/carlosframework/platform/internal/console	TestPolicyWriterLeaseIsOneConsolePerBucket	30.39
 github.com/carlosframework/platform/internal/console	TestDemoClaimUXHeadless	24.79
@@ -1841,6 +1844,7 @@ github.com/carlosframework/platform/internal/grouproll	TestRollStandbyResponseLo
 github.com/carlosframework/platform/internal/host	TestStatelessUnknownReleaseHeldProductionWiring	56.10
 github.com/carlosframework/platform/internal/host	TestStatelessFailedReleaseHeldProductionWiring	41.10
 github.com/carlosframework/platform/internal/host	TestExecSandboxResolverCallers	31.62
+github.com/carlosframework/platform/internal/host	TestRetentionJudgeSelectionDifferential	27.33
 github.com/carlosframework/platform/internal/host	TestColdPlacementRequestBudget	22.66
 github.com/carlosframework/platform/internal/host	TestDemoRetirementSlowStream	20.20
 github.com/carlosframework/platform/internal/host	TestDemoMovedFaultStillServesAndRetires	20.15
@@ -1852,8 +1856,10 @@ github.com/carlosframework/platform/internal/host	TestDemoServingStreamRefusalSt
 github.com/carlosframework/platform/internal/host	TestDemoJobsWorkerDelivery	10.04
 github.com/carlosframework/platform/internal/host	TestDemoServingStreamHeartbeat	10.01
 github.com/carlosframework/platform/internal/host	TestPlan14Fix5MainEquivalence	9.53
+github.com/carlosframework/platform/internal/host	TestReconcileSerializedJudgeSelectionDifferential	9.33
 github.com/carlosframework/platform/internal/host	TestPoolWithdrawalFailedProofBackoff	7.91
 github.com/carlosframework/platform/internal/host	TestTwoBoxFleetEndToEnd_Real	6.74
+github.com/carlosframework/platform/internal/host	TestRetentionWithoutProtectedEqualsUnion	6.39
 github.com/carlosframework/platform/internal/host	TestTwoBoxFleetEndToEnd_RealLostBox	6.36
 github.com/carlosframework/platform/internal/host	TestGroupBootRequestBudget	5.94
 github.com/carlosframework/platform/internal/host	TestReplicaRequestBudget	5.30
@@ -1910,6 +1916,7 @@ github.com/carlosframework/platform/internal/host	TestRelocationReleaseHoldWaits
 github.com/carlosframework/platform/internal/host	TestForwardRequestBudget	0.87
 github.com/carlosframework/platform/internal/host	TestPlan14RollbackCanonicalReadiness	0.86
 github.com/carlosframework/platform/internal/host	TestGroupReadersReady	0.84
+github.com/carlosframework/platform/internal/host	TestMovesIdleJudgeSelectionDifferential	0.83
 github.com/carlosframework/platform/internal/host	TestHeldStageAuthority	0.82
 github.com/carlosframework/platform/internal/host	TestPlan14AdoptionCanonicalReadiness	0.82
 github.com/carlosframework/platform/internal/host	TestPlan14RecoveryRebindAuthority	0.81
@@ -2244,3 +2251,5 @@ github.com/carlosframework/platform/internal/host	TestPlan9Fix1ResetWorkerApplie
 github.com/carlosframework/platform/internal/host	TestR2NamedFallbackMatchesMain	0.25
 github.com/carlosframework/platform/internal/host	TestRetentionPassPrunesEligibleAndProtectsBoxPins	0.25
 github.com/carlosframework/platform/internal/host	TestSidecarWakeLegActsOnBumpedGeneration	0.25
+github.com/carlosframework/platform/internal/provision	TestReconcileJudgeSelectionDifferential	9.70
+github.com/carlosframework/platform/internal/provision	TestJudgedWalkDifferential	1.01

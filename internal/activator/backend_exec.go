@@ -3593,7 +3593,11 @@ func (b *ExecBackend) LaunchLayers(rt registry.Route) (env map[string]string, in
 }
 
 // childEnv is the child's complete environment: the agent's own, minus
-// every CARLOS_* variable, with the instance's file values layered on top.
+// every CARLOS_* variable, the box's AWS credential settings, and what
+// systemd hands the agent's own process only (NOTIFY_SOCKET for the
+// edge unit's file-descriptor store, and LISTEN_PID, LISTEN_FDS and
+// LISTEN_FDNAMES; the agent unsets them at entry, so this is the second
+// guard), with the instance's file values layered on top.
 // One entry per key, last value wins: os/exec deduplicates cmd.Env that
 // way, but on the unit path the trampoline hands this list to execve as
 // is, duplicates and all, and a Go child then keeps the FIRST occurrence
@@ -3622,6 +3626,8 @@ func childEnv(fileEnv map[string]string) []string {
 			"AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_ROLE_SESSION_NAME",
 			"AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_AUTHORIZATION_TOKEN", "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
 			"AWS_EC2_METADATA_SERVICE_ENDPOINT", "AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE":
+			continue
+		case "NOTIFY_SOCKET", "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES":
 			continue
 		}
 		set(k, v)

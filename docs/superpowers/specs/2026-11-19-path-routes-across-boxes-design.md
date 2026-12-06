@@ -1,5 +1,11 @@
 # Path routes across boxes: a prefix whose target lives on another box
 
+
+> **Amended 2026-12-06 (#1722, Paul's ruling):** forward (fleet) hosts are no
+> longer filtered out of the local fold. At the hub, a forward host's prefix
+> selects a same-box target (case 1). A forward row is still never a front
+> or a target across boxes (`PathFront`, `PathTarget`).
+
 Rev 5.5, 2026-11-21 (§7.2 cut by Paul during the build; §7.3 clarified; §5.7 HA identity under a front route only; §7.6 imports gate same-box prefixes only, Paul's ruling). Rev 5 approved by Paul 2026-11-19. Discussion #186. Builds on the path-routing design
 (`2026-09-02-path-based-routing-design.md`, "the 09-02 design" below) and
 changes none of its rulings except the one it was written to lift: §6's

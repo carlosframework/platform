@@ -109,7 +109,9 @@ func TestRegionLabelsOnAccountOverviewSettingsDeployments(t *testing.T) {
 	publishRegionEdges(t, tb)
 
 	home := tb.text(t, "/")
-	for _, want := range []string{"Region</th>", "Dublin (IE)", "also in London (UK): 1 instance", "London (UK)"} {
+	// The row's region fact carries its hidden "Region" label, the stored
+	// region and the instances elsewhere.
+	for _, want := range []string{`<span class="visually-hidden">Region</span> Dublin (IE)`, "also in London (UK): 1 instance", "London (UK)"} {
 		if !strings.Contains(home, want) {
 			t.Fatalf("account app list lacks %q:\n%s", want, home)
 		}
@@ -185,7 +187,8 @@ func TestStoredRegionUnknownOnPages(t *testing.T) {
 		return "", "", errors.New("database is locked")
 	}
 	home := tb.text(t, "/")
-	if !strings.Contains(home, "Region</th>") || strings.Contains(home, "Dublin (IE)") || strings.Contains(home, "also in") {
+	if !strings.Contains(home, `data-app-name="shop"`) || strings.Contains(home, "Dublin (IE)") || strings.Contains(home, "also in") ||
+		strings.Contains(home, `<span class="visually-hidden">Region</span>`) {
 		t.Fatalf("account list with the stored region unread:\n%s", home)
 	}
 	ov := tb.text(t, "/apps/shop")

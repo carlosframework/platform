@@ -35,6 +35,23 @@ RestartSec=1
 # Allow stop proofs and HA release to finish before systemd's forced kill;
 # this is the process-stop backstop, not a release guarantee (region HA T1/DR-4).
 TimeoutStopSec=120
+# The public ports survive a restart on the hub (hub HA S4, rulings R12
+# and R16). On a hub (tunnels armed, not a group member) the agent hands
+# its :80 and :443 listening sockets to systemd's file-descriptor store
+# (FDSTORE=1, named http and https) and takes them back from LISTEN_FDS at
+# its next start. Through a restart, manual or Restart=always, the store
+# keeps them open, so new connections queue in the kernel instead of
+# being refused. Every other box stores nothing, so a connection to its
+# dead edge is refused at once, as region HA expects. A stop releases the
+# store (the default FileDescriptorStorePreserve=; never set it to yes): a
+# stopped edge holds no port, and with no socket unit nothing starts it on
+# a connection. NotifyAccess=main lets only the agent's own process fill
+# the store; the agent unsets NOTIFY_SOCKET at entry and never passes it
+# to a tenant. An older release's unit has neither line: its
+# daemon-reload drops the store (a limit of 0), and the older binary binds
+# the ports itself.
+FileDescriptorStoreMax=2
+NotifyAccess=main
 
 # --- hardening (ported from lchat-router.service; see Eleven's
 # docs/instance-router.md § Hardening) ---

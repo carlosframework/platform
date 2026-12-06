@@ -74,6 +74,10 @@ type Callbacks struct {
 	// with a log line, the shape every test of the carlos-app@ half uses.
 	Units   *UnitOps
 	enabled bool
+	// beforeMutate, when set, runs before config sync's first write,
+	// replace or removal of a route's file; an error stops it with nothing
+	// touched (SyncExec's cached overlay answers, errOverlayUnconfirmed).
+	beforeMutate func() error
 }
 
 // ErrDeliveredOnWake is a restart callback's answer for an instance that is

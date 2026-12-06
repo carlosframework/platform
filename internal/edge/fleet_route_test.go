@@ -38,6 +38,25 @@ func namedHandler(name string) http.Handler {
 // start fake remote hosts and wait on connection state.
 func fleetTestEdge(t *testing.T, boxes map[string]string, rt registry.Route) (string, *TunnelHub) {
 	t.Helper()
+	return newFleetTestEdge(t, boxes, rt)
+}
+
+// fleetTestEdgeWith is fleetTestEdge with each box's token "tok-<label>" and
+// opts applied to the Edge after its tunnels are enabled and before its
+// first Reload, while nothing has been served (WithHAAdmission, say). A
+// forward row (KindForward) is written with PutForward; the caller makes the
+// process environment say this box is the hub when the row needs one.
+func fleetTestEdgeWith(t *testing.T, boxes []string, rt registry.Route, opts ...RunOption) (string, *TunnelHub) {
+	t.Helper()
+	tokens := make(map[string]string, len(boxes))
+	for _, label := range boxes {
+		tokens[label] = "tok-" + label
+	}
+	return newFleetTestEdge(t, tokens, rt, opts...)
+}
+
+func newFleetTestEdge(t *testing.T, boxes map[string]string, rt registry.Route, opts ...RunOption) (string, *TunnelHub) {
+	t.Helper()
 	reg := openReg(t)
 	if err := reg.UpsertFleet(registry.Fleet{Name: "acme", Account: "amadan", Bucket: "acme-data"}); err != nil {
 		t.Fatalf("UpsertFleet: %v", err)
@@ -47,24 +66,32 @@ func fleetTestEdge(t *testing.T, boxes map[string]string, rt registry.Route) (st
 			t.Fatalf("AddFleetBox(%s): %v", label, err)
 		}
 	}
-	if err := reg.Upsert(rt); err != nil {
-		t.Fatalf("upsert route: %v", err)
+	put := reg.Upsert
+	if rt.IsForward() {
+		put = reg.PutForward
+	}
+	if err := put(rt); err != nil {
+		t.Fatalf("put route: %v", err)
 	}
 	e, err := New(reg, nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	srv := httptest.NewServer(e)
+	srv := httptest.NewUnstartedServer(e)
 	t.Cleanup(srv.Close)
-	u, err := url.Parse(srv.URL)
+	host, _, err := net.SplitHostPort(srv.Listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	hub := NewTunnelHub(u.Hostname(), nil)
+	hub := NewTunnelHub(host, nil)
 	e.EnableTunnels(hub)
+	for _, opt := range opts {
+		opt(e)
+	}
 	if err := e.Reload(); err != nil {
 		t.Fatalf("Reload (wire fleet auth): %v", err)
 	}
+	srv.Start()
 	return srv.URL, hub
 }
 

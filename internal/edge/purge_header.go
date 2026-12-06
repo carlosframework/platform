@@ -554,7 +554,7 @@ func (e *Edge) resolvePurgeOwnersIn(cur map[string]upstream, rt registry.Route, 
 			}
 			servingChecked = true
 		}
-		if !purgeHostInTenancy(rt, up) {
+		if !purgeHostInTenancy(cur, rt, up) {
 			e.logPurgeIssue("override-tenancy", rt.Host, fmt.Sprintf(
 				"%s (app %q, account %q) declared Carlos-Purge-Host %q, which belongs to app %q, account %q — a purge crosses an app boundary only when %q path-routes to the serving route, and never crosses an account boundary; the whole declaration is ignored",
 				rt.Host, rt.App, rt.Account, truncateForLog(host), up.route.App, up.route.Account, truncateForLog(host)))
@@ -584,7 +584,7 @@ func (e *Edge) resolvePurgeOwnersIn(cur map[string]upstream, rt registry.Route, 
 // purgeHostInTenancy reports whether the route the serving route rt is
 // purging on behalf of, up, is inside rt's tenancy. The serving host itself
 // never reaches here; resolvePurgeHosts admits it without a lookup.
-func purgeHostInTenancy(rt registry.Route, up upstream) bool {
+func purgeHostInTenancy(cur map[string]upstream, rt registry.Route, up upstream) bool {
 	// Account is compared through release.RouteAccount, not raw, because that
 	// is how the rest of the platform resolves a route's account — it is the
 	// sqid that keys the app's bucket objects. An unset account column, or a
@@ -621,7 +621,7 @@ func purgeHostInTenancy(rt registry.Route, up upstream) bool {
 	// Scoped to the route the prefix map actually names: "host path-routes
 	// somewhere" is not enough, or any app in the account could purge host by
 	// naming it.
-	if rt.App != "" && pathRoutesTo(up, rt.Host) &&
+	if rt.App != "" && pathRoutesTo(cur, up, rt.Host) &&
 		release.RouteAccount(up.route) == release.RouteAccount(rt) {
 		return true
 	}
@@ -633,7 +633,11 @@ func purgeHostInTenancy(rt registry.Route, up upstream) bool {
 		release.RouteAccount(up.route) == release.RouteAccount(rt)
 }
 
-// pathRoutesTo reports whether any prefix on up selects the route at target.
+// pathRoutesTo reports whether any prefix on up selects the route at target
+// on m: dispatch's own rule (sameBoxTarget), so a listed target that
+// dispatch refuses (another account, an attached alias, a forward or gated
+// target under a fleet front) grants nothing, and a platform-alias entry
+// counts as its instance, which is what serves (#1722 review R2 P1-4, P2-2).
 //
 // A linear scan of the prefix map, deliberately, rather than a reverse index
 // folded at Reload. It runs only for a response that declares a cross-host
@@ -642,9 +646,9 @@ func purgeHostInTenancy(rt registry.Route, up upstream) bool {
 // compares on a path that already did a cache write. An index would cost a
 // field on every upstream and fold work on every reload to save that; revisit
 // if purge-declaring responses ever become the common case.
-func pathRoutesTo(up upstream, target string) bool {
+func pathRoutesTo(m map[string]upstream, up upstream, target string) bool {
 	for _, t := range up.paths {
-		if t == target {
+		if tu, ok := sameBoxTarget(m, up, t); ok && tu.route.Host == target {
 			return true
 		}
 	}
@@ -871,7 +875,7 @@ func purgeOwns(m map[string]upstream, owner registry.Route, host string) bool {
 	if sameInstance(up.route, owner) {
 		return true
 	}
-	if !pathRoutesTo(up, owner.Host) {
+	if !pathRoutesTo(m, up, owner.Host) {
 		return false
 	}
 	primary, ok := m[owner.Host]

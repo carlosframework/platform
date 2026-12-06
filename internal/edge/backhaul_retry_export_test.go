@@ -147,3 +147,8 @@ func (s *BackhaulHolderScene) FailBackhaulAfterWrite(t *testing.T) (*atomic.Int6
 	}
 	return calls, written
 }
+
+// SetBackhaulHoldFor sets the sender hold's bound (backhaul_hold.go) for
+// one test; 0 turns the hold off, for a test of what follows a refused
+// destination with no hold.
+func SetBackhaulHoldFor(t *testing.T, d time.Duration) { setBackhaulHoldFor(t, d) }

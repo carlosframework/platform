@@ -779,7 +779,7 @@ func TestJudgedTolerantListingCorruptBodyKeepsCompleteTrue(t *testing.T) {
 				return nil
 			}}
 			ctx := context.Background()
-			recs, complete, unreadable, err := readAllRecordsJudged(ctx, s, NewLifetimeJudge(), false, nil)
+			recs, complete, unreadable, _, err := readAllRecordsJudged(ctx, s, NewLifetimeJudge(), false, nil, nil)
 			if err != nil || len(recs) != 0 {
 				t.Fatalf("recs %+v err %v", recs, err)
 			}

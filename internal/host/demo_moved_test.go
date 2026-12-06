@@ -96,9 +96,9 @@ func TestDemoMovedRequiresWatch(t *testing.T) {
 	if len(cs.got()) != 0 {
 		t.Fatal("unarmed reader touched bucket")
 	}
-	oldWatch := armedChangeWatch.Swap(nil)
+	keepChangeIndex(t)
+	clearChangeIndex()
 	oldReady := armedDemoMovedReader.Swap(false)
-	defer armedChangeWatch.Store(oldWatch)
 	defer armedDemoMovedReader.Store(oldReady)
 	env := map[string]string{"CARLOS_DEMO_DOMAIN": "demo.example.com", "CARLOS_CHANGE_INDEX": "read"}
 	getenv := func(k string) string { return env[k] }

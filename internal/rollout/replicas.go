@@ -109,6 +109,24 @@ func (m *Manager) NoteReplicaDeploy(rec provision.Record) {
 	}
 }
 
+// ReplicaHeld reports whether the manager, or its activator's replica
+// half, holds per-host replica state for host that NoteReplicaDeploy would
+// change: a noted deploy or a kept outcome here, a replica policy or a kept
+// replica fence in the activator. The agent's reconcile judges such a
+// host's records on every pass (S3 polling part 4, rule 5), so the
+// observation that forgets the host still arrives.
+func (m *Manager) ReplicaHeld(host string) bool {
+	m.replicaMu.Lock()
+	_, noted := m.replicaNotes[host]
+	_, answered := m.replicaOutcomes[host]
+	m.replicaMu.Unlock()
+	if noted || answered {
+		return true
+	}
+	h, ok := m.d.Act.(interface{ ReplicaHeld(string) bool })
+	return ok && h.ReplicaHeld(host)
+}
+
 // ReplicaOutcome is this box's answer to permit of attempt id on host, once
 // its step has one: ok false while it has none, and the permit stays open.
 func (m *Manager) ReplicaOutcome(host, id string, permit uint64) (ReplicaAnswer, bool) {

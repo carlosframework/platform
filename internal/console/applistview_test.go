@@ -3,6 +3,7 @@ package console
 import (
 	"bytes"
 	"net/http"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -10,14 +11,18 @@ import (
 
 func TestAppListGroupsRenderExpiryAndOwnerControls(t *testing.T) {
 	expiry := time.Date(2026, 11, 7, 14, 0, 0, 0, time.UTC)
-	starred := appRow{App: "tmp-favourite", URL: "tmp-favourite.example.com", Starred: true, ExpiresAt: expiry}
-	regular := appRow{App: "permanent"}
-	temporary := appRow{App: "tmp-other", ExpiresAt: expiry}
+	starredTemp := appRow{App: "tmp-favourite", URL: "tmp-favourite.example.com", Verdict: "ok", Starred: true, ExpiresAt: expiry}
+	attention := appRow{App: "broken", URL: "broken.example.com", Verdict: "attention", VerdictLabel: "Needs attention"}
+	permanent := appRow{App: "permanent", URL: "permanent.example.com", Verdict: "ok", VerdictLabel: "Deployed"}
+	undeployed := appRow{App: "draft", URL: "draft.example.com", Verdict: "notdeployed", VerdictLabel: "Not deployed yet", CanaryN: 1}
+	temporary := appRow{App: "tmp-other", Verdict: "ok", ExpiresAt: expiry}
+	all := []appRow{starredTemp, permanent, attention, undeployed, temporary}
+	c := approvedAppListCopy
+	c.Deployed, c.Temporary, c.NotDeployed = "deployed-heading", "temporary-heading", "undeployed-heading"
 	for _, owner := range []bool{false, true} {
 		p := page{Account: &Account{Name: "Example"}, Nav: "/a/example", Base: "/a/tst", CSRF: "test-csrf", Role: RoleMember,
-			Apps: []appRow{starred, regular, temporary}, StarredApps: []appRow{starred}, RegularApps: []appRow{regular}, TemporaryApps: []appRow{temporary},
-			AppListCopy: appListCopy{Starred: "starred-heading", Regular: "regular-heading", Temporary: "temporary-heading"},
-		}
+			Apps: all, AppListCopy: c, AppSummary: summarizeApps(all, c)}
+		p.DeployedApps, p.TemporaryApps, p.UndeployedApps = partitionApps(all)
 		if owner {
 			p.Role = RoleOwner
 		}
@@ -26,7 +31,7 @@ func TestAppListGroupsRenderExpiryAndOwnerControls(t *testing.T) {
 			t.Fatal(err)
 		}
 		body := out.String()
-		if strings.Count(body, `class="app-mark"`) != 3 {
+		if strings.Count(body, `class="app-mark"`) != 5 {
 			t.Fatal("app identity marks missing from grouped lists")
 		}
 		if strings.Contains(body, `action="/a/example`) {
@@ -35,15 +40,61 @@ func TestAppListGroupsRenderExpiryAndOwnerControls(t *testing.T) {
 		if !strings.Contains(body, `action="/a/tst/apps/tmp-favourite/star"`) {
 			t.Fatal("star form lacks canonical account path")
 		}
-		if strings.Count(body, `data-app-row data-app-name=`) != 3 {
+		if strings.Count(body, `data-app-row data-app-name=`) != 5 {
 			t.Fatalf("wrong row count: %d", strings.Count(body, `data-app-row data-app-name=`))
 		}
-		a, b, c := strings.Index(body, "starred-heading"), strings.Index(body, "regular-heading"), strings.Index(body, "temporary-heading")
-		if !(a >= 0 && a < b && b < c) {
+		// The never-deployed app has no star form and no status words; it
+		// is a name to open.
+		if strings.Contains(body, `/apps/draft/star"`) {
+			t.Fatal("a never-deployed app carries a star form")
+		}
+		a, b, cc := strings.Index(body, "deployed-heading"), strings.Index(body, "temporary-heading"), strings.Index(body, "undeployed-heading")
+		if !(a >= 0 && a < b && b < cc) {
 			t.Fatal("groups out of order")
 		}
-		if strings.Count(body, `datetime="2026-11-07T14:00:00Z"`) != 2 {
+		// Each section holds exactly its own apps, in order.
+		section := func(from, to string) string {
+			i := strings.Index(body, from)
+			j := len(body)
+			if to != "" {
+				j = strings.Index(body, to)
+			}
+			if i < 0 || j < i {
+				t.Fatalf("section %q missing", from)
+			}
+			var n []string
+			for _, m := range regexp.MustCompile(`data-app-name="([^"]*)"`).FindAllStringSubmatch(body[i:j], -1) {
+				n = append(n, m[1])
+			}
+			return strings.Join(n, ",")
+		}
+		if got := section("deployed-heading", "temporary-heading"); got != "broken,permanent" {
+			t.Fatalf("deployed section = %q", got)
+		}
+		if got := section("temporary-heading", "undeployed-heading"); got != "tmp-favourite,tmp-other" {
+			t.Fatalf("temporary section = %q", got)
+		}
+		if got := section("undeployed-heading", ""); got != "draft" {
+			t.Fatalf("undeployed section = %q", got)
+		}
+		// A never-deployed app keeps its address (a platform alias can
+		// match the filter) and its test-version count.
+		if !strings.Contains(body, `<span class="app-label">draft</span></a><a class="small app-undeployed-host" href="https://draft.example.com">draft.example.com</a><span class="chip chip-canary">1 test version</span>`) {
+			t.Fatal("a never-deployed app lost its address or test-version count")
+		}
+		if !strings.Contains(body, `app-row app-row-attention" data-app-row data-app-name="broken"`) {
+			t.Fatal("the app that needs attention is not marked")
+		}
+		if strings.Count(body, `datetime="2026-11-07T14:00:00Z"`) != 2 || !strings.Contains(body, `· expires <time`) {
 			t.Fatal("temporary expiry missing, including starred temporary app")
+		}
+		for _, want := range []string{"1 needs attention", "3 deployed", "1 not deployed", c.Summary} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("count line lacks %q", want)
+			}
+		}
+		if strings.Contains(body, "—") {
+			t.Fatal("an empty cell still prints a dash")
 		}
 		if got := strings.Count(body, `/extend"`); got != 0 {
 			t.Fatalf("owner=%v: %d extension forms", owner, got)

@@ -30,6 +30,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/apppolicy"
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/edgerules"
 	"github.com/carlosframework/platform/internal/fleetapi"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -502,6 +503,147 @@ func TestPolicyRefusalFromAnOldDoorIsNotAbsence(t *testing.T) {
 	}
 	if _, err := apppolicy.ListETags(ctx, s); !errors.Is(err, release.ErrRefused) || errors.Is(err, errors.ErrUnsupported) {
 		t.Errorf("apppolicy.ListETags from an old door: %v; want ErrRefused", err)
+	}
+}
+
+// TestEdgeRulesThroughTheDoor: the box's own edge-rules object reads through
+// the door, and a missing one is a confirmed absence, which is what lets the
+// host pass clear an app's rules (#1689 spec §3, B2). Another account's key
+// is a refusal, never an absence.
+func TestEdgeRulesThroughTheDoor(t *testing.T) {
+	ctx := context.Background()
+	d := newTestDoor(t)
+	box := d.box(t)
+	op := box.(release.Opener)
+	own := edgerules.Key(testSqid, "web")
+
+	if _, _, err := box.Get(ctx, own); !errors.Is(err, os.ErrNotExist) || errors.Is(err, release.ErrRefused) {
+		t.Fatalf("Get own absent edge rules: %v; want os.ErrNotExist", err)
+	}
+	if _, _, err := op.Open(ctx, own); !errors.Is(err, os.ErrNotExist) || errors.Is(err, release.ErrRefused) {
+		t.Fatalf("Open own absent edge rules: %v; want os.ErrNotExist", err)
+	}
+
+	const body = `{"schema":1,"headers":["X-Admin-Token"],"paths":["/admin"]}`
+	seed(t, d.store, own, body)
+	got, _, err := box.Get(ctx, own)
+	if err != nil || string(got) != body {
+		t.Fatalf("Get own edge rules: %q, %v; want %q", got, err, body)
+	}
+	rc, _, err := op.Open(ctx, own)
+	if err != nil {
+		t.Fatalf("Open own edge rules: %v", err)
+	}
+	streamed, err := io.ReadAll(rc)
+	rc.Close()
+	if err != nil || string(streamed) != body {
+		t.Fatalf("Open own edge rules: %q, %v; want %q", streamed, err, body)
+	}
+
+	seed(t, d.store, edgerules.Key("zzz", "web"), body)
+	for _, key := range []string{edgerules.Key("zzz", "web"), edgerules.Key("bab", "web")} { // seeded, and absent
+		if _, _, err := box.Get(ctx, key); !errors.Is(err, release.ErrRefused) || errors.Is(err, os.ErrNotExist) {
+			t.Errorf("Get another account's edge rules (%s): %v; want ErrRefused", key, err)
+		}
+	}
+}
+
+// TestEdgeRulesRefusalFromAnOldDoorIsNotAbsence: an edge that predates the
+// mark answers a missing edge-rules key with its bare 404. That is a
+// refusal, and a box that read it as "no rules" would clear the app's rules.
+func TestEdgeRulesRefusalFromAnOldDoorIsNotAbsence(t *testing.T) {
+	ctx := context.Background()
+	old := httptest.NewServer(http.HandlerFunc(http.NotFound))
+	t.Cleanup(old.Close)
+	s, err := fleetapi.New(old.URL, testFleet+"/"+testLabel, testToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := edgerules.Key(testSqid, "web")
+	op := s.(release.Opener)
+
+	if _, _, err := s.Get(ctx, key); !errors.Is(err, release.ErrRefused) || errors.Is(err, os.ErrNotExist) {
+		t.Errorf("Get %s: %v; want ErrRefused, not os.ErrNotExist", key, err)
+	}
+	if _, _, err := op.Open(ctx, key); !errors.Is(err, release.ErrRefused) || errors.Is(err, os.ErrNotExist) {
+		t.Errorf("Open %s: %v; want ErrRefused, not os.ErrNotExist", key, err)
+	}
+	for _, other := range []string{"apps/" + testSqid + "/web/other.json", "apps/" + testSqid + "/web/sub/edge-rules.json"} {
+		if _, _, err := s.Get(ctx, other); !errors.Is(err, os.ErrNotExist) || errors.Is(err, release.ErrRefused) {
+			t.Errorf("Get %s: %v; want os.ErrNotExist as before", other, err)
+		}
+	}
+}
+
+// doorMarks is the capability the host asks a store about (internal/host
+// edgerules_pass.go): whether its door has said it marks edge-rules
+// absence.
+type doorMarks interface{ StoreMarksEdgeRules() bool }
+
+// TestStoreLearnsTheDoorMarksEdgeRules: the client records the door's
+// Carlos-Store-Marks capability from any 2xx object answer (Get, Open, Put),
+// never from a 404, and an old door that never sends it leaves the client
+// not knowing (#1689, Astra R1 P1-7). The host reads an unmarked edge-rules
+// 404 as an old hub's only while this is false.
+func TestStoreLearnsTheDoorMarksEdgeRules(t *testing.T) {
+	ctx := context.Background()
+	d := newTestDoor(t)
+	seed(t, d.store, edgerules.Key(testSqid, "web"), `{"schema":1}`)
+	seed(t, d.store, edgerules.Key("zzz", "web"), `{"schema":1}`)
+
+	marks := func(s release.Store) bool {
+		m, ok := s.(doorMarks)
+		if !ok {
+			t.Fatal("the fleet store does not report the door's marks")
+		}
+		return m.StoreMarksEdgeRules()
+	}
+	box := d.box(t)
+	if marks(box) {
+		t.Fatal("a fresh client reports marks it has not seen")
+	}
+	_, _, _ = box.Get(ctx, edgerules.Key("zzz", "web"))       // refused
+	_, _, _ = box.Get(ctx, edgerules.Key(testSqid, "absent")) // marked absent
+	if marks(box) {
+		t.Fatal("a 404 taught the client the door's marks")
+	}
+	if _, _, err := box.Get(ctx, edgerules.Key(testSqid, "web")); err != nil {
+		t.Fatal(err)
+	}
+	if !marks(box) {
+		t.Fatal("a 200 Get did not teach the client the door's marks")
+	}
+
+	opened := d.box(t)
+	rc, _, err := opened.(release.Opener).Open(ctx, edgerules.Key(testSqid, "web"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc.Close()
+	if !marks(opened) {
+		t.Fatal("a 200 Open did not teach the client the door's marks")
+	}
+
+	put := d.box(t)
+	if _, err := put.Put(ctx, "fleets/"+testFleet+"/status/boxes/"+testLabel+".json", []byte("{}"), ""); err != nil {
+		t.Fatal(err)
+	}
+	if !marks(put) {
+		t.Fatal("a 200 Put did not teach the client the door's marks")
+	}
+
+	// An old door answers 200 without the header: still unknown.
+	old := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("{}")) }))
+	t.Cleanup(old.Close)
+	s, err := fleetapi.New(old.URL, testFleet+"/"+testLabel, testToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Get(ctx, edgerules.Key(testSqid, "web")); err != nil {
+		t.Fatal(err)
+	}
+	if marks(s) {
+		t.Fatal("an old door's 200 taught the client marks it never sent")
 	}
 }
 

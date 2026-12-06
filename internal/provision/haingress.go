@@ -70,13 +70,20 @@ func HAIngressRoutesFromRecords(ctx context.Context, s release.Store, records []
 // withdrawing pools, or running any reconciliation hooks.
 func ScanHAIngress(ctx context.Context, s release.Store, cfg ReconcileConfig) ([]Record, error) {
 	cfg.HAIngress = func([]Record, error) {}
-	sc, err := scanInstanceRecords(WithLifetimes(ctx, cfg.Judge), s, cfg, nil)
+	sc, err := scanInstanceRecords(WithLifetimes(ctx, cfg.Judge), s, cfg, nil, nil)
 	return sc.ingress, sc.ingressError(err)
 }
 
+// ingressError is the scan's error for HA ingress: an incomplete scan, and a
+// filtered one (Coverage.Certifies, the one whole-set rule), certify no
+// ingress set. A pass with ingress from the scan never filters (rule 8), so
+// the second holds only under ForceFilteredForTest, or if that rule broke.
 func (sc recordScan) ingressError(err error) error {
 	if sc.readFailed || sc.partial || len(sc.unread) > 0 || len(sc.protect) > 0 {
-		return errors.Join(err, errors.New("HA ingress: incomplete instance scan"))
+		err = errors.Join(err, errors.New("HA ingress: incomplete instance scan"))
+	}
+	if !sc.cov.Certifies(true) {
+		err = errors.Join(err, errors.New("HA ingress: filtered scan certifies no ingress set"))
 	}
 	return err
 }

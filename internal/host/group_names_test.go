@@ -260,13 +260,13 @@ func TestGroupNameClassCensus(t *testing.T) {
 	}{
 		{registry.Route{}, "DemoID DemoHost DemoLifetime DemoExpiresAt ClaimOwnership WakeIncarnation Host Slug Kind Socket Addr Addrs Health Status HoldOp Incarnation ServingSeq SeedSource ImportGate AssetsOff AssetGen PagesOff LastError Stateless FleetBoxes Copies ReplicaRevision ReplicaIncarnation DBPath Version PrevVersion GoodVersion GoodDigest GoodDemand ServingVersion App Pool Region Channel Environment Tunnel FleetBox FleetLabel Assigned Moved Caps Hibernate HA Runtime Gate RateLimit Canary Replication NextDue StatusNamed Backing Unit Platform Provisioned Seed Args IdleSeconds MaxRunSeconds DNSStatus DNSCheckedAt CertExpiresAt Account Steering UpdateSettings EgressAllow Size PolicyExpiresAt BuildState Replicas Replica CreatedAt"},
 		{provision.Record{}, "DemoClaim Demo ReplicaAssignment Coordinator ReplicaDeploy RecordSeq Acquisition Maintenance Schema Host Slug App Account Pool Region Channel CreatedAt CreatedBy FleetBox FleetBoxAt FleetBoxMoved HA Move LastMove RegionChangedAt ActiveRun Interactive RunKeys Seed Kind Addr Unit Hibernate Runtime Environment StatusNamed Addrs Health Steering Assets AssetGen Pages Gate Incarnation IncarnationMigrating MoveSeq Retired RateLimit Role Replicas Updates Major Pin InstallRequest"},
-		{edgeHost{}, "Role Platform Alias Replica Wildcard Account App Stamp Incarnation ServingSeq TargetHost Assets DNSPointing RouteAccount RouteApp PathFront PathTarget"},
+		{edgeHost{}, "Role Platform Alias Replica Fleet Wildcard Account App Stamp Incarnation ServingSeq TargetHost Assets DNSPointing RouteAccount RouteApp PathFront PathTarget"},
 		{domains.Claim{}, "Acquisition RecordIncarnation OwnershipState Schema Host Account App Route CreatedAt CreatedBy Wildcard Catchall Paths Instances AccountNamespace RetiredAt Revision Placements Pending PendingUntil"},
 		{registry.RouteAlias{}, "Alias Host Account App DNSStatus DNSCheckedAt CertExpiresAt CreatedAt"},
 		{registry.RoutePath{}, "Host Prefix Target Account App"},
 		{registry.WildcardDomain{}, "Host Account App CreatedAt"},
 		{registry.RegionalDomain{}, "Host Target Account App Region CreatedAt"},
-		{edgesfile.NameClaim{}, "Source Name Class Account App TargetHost Stamp Incarnation ServingSeq Eligible AdmissionAware Local Dial Box"},
+		{edgesfile.NameClaim{}, "Source Name Class Account App TargetHost Stamp Incarnation ServingSeq Eligible Fleet AdmissionAware Local Dial Box"},
 	} {
 		typ := reflect.TypeOf(schema.value)
 		var fields []string
@@ -483,6 +483,17 @@ func (p *haIngressProjection) publishAliases(names map[string]Route) { p.aliases
 //     imported certificate (<alias>+import) bound to the alias row's
 //     account and app, read once by domains.ReadImportedCert. Same class,
 //     marked dns_pointing false, published earlier; no new name or class.
+//   - edgesFileWriteClaims (hub HA §3.3) marks "fleet" each name it
+//     already publishes whose row the hub serves through a fleet's or a
+//     link's channel (edge.FleetServedArm), an alias, platform alias or
+//     served catch-all taking its primary's mark, and says fleet_serving on
+//     the hub. The names, owners and classes are unchanged; readers keep
+//     such a claim eligible by fleet_serving (edgesfile ClaimEligible, the
+//     NameClaim Fleet field), not by the box's admission. No name derived.
+//   - Reload (#1722) gives an attached name whose own claim publishes path
+//     rows that map in place of its primary's (attachAliasPaths), and folds
+//     a fleet forward entry's rows (attachPaths). Prefix maps only: no name
+//     is added or removed, and no owner, class or mark changes.
 //   - Reload keeps route_paths rows whose host this box does not serve as a
 //     remote path map (buildRemotePaths) beside the hosts map, in one
 //     published snapshot. It is keyed by a claim's own exact host, skips
@@ -533,12 +544,25 @@ var groupNameProducerInventory = map[string]string{
 	// canaryPointer (built on appKeyOwner for the same key) replaced before
 	// any read; every canary name is minted from the same values; no name
 	// class.
-	"../domains/reconcile.go:Reconcile":       "99411971c4ecde7c00124e78e87f4231a06b174bea31826eb7a88eccdb98b560",
+	// S3 polling 5: Reconcile's apps steps (1c, 1b, 1d, 2, 3), the minting
+	// among them, move verbatim into reconcileApps behind a registry seam,
+	// so the producer is reconcileApps and Reconcile no longer mints. Same
+	// names from the same values; planApps runs the same code over a
+	// recording registry that mints nothing. No new name class.
+	"../domains/reconcile.go:reconcileApps":   "0daa204fd14a84903c476ec077d19615f5a90fc6969d695ff9f08157fbab81c9",
 	"../domains/reconcile.go:mintedRoute":     "dbd2211f62fc606661c6d8258ecfbf18f0b3c865e775522c5b363d01c442fca9",
 	"../edge/assetcatch.go:*Edge.AssetOwners": "2b9ce5620a6defa16f12cb38d389ac59aa594049d37d84746f0a76419ab05b5f",
 	// Name resolution and owner binding unchanged in class; farForward now resolves owner and destination from one snapshot via backhaul; no new name class produced.
 	// Instance usage: serveAssetFar passes the instance host (the asset block's Primary when it equals host, else "") to the usage meter's Record. No new name and no new name class is produced.
-	"../edge/assetcatch.go:*Edge.serveAssetFar": "f3efda75a50705fb81fc7fabcef621aa96d03151e005d218a3b6f710add3ea01",
+	// App edge rules (#1689 R3 I1): serveAssetFar's first step for an
+	// owner, and again after a joined flight's wait, is
+	// deferredDeliveryAllowed on the route it already built from the owner's
+	// account and app; a refusal returns false (the request goes on to its
+	// home as an ordinary backhaul) or is forwarded. leadAssetFill takes the
+	// same route to ask again before a buffered delivery. It only forwards
+	// instead of serving; no name is derived, published or routed anew; no
+	// name class.
+	"../edge/assetcatch.go:*Edge.serveAssetFar": "ef6b7a6fd20553169f4e1e15f981e306b9a65f7023b5f27afc7ac425007f44b0",
 	// Demo protections wrap existing proxies and retain refusal-only names.
 	// They do not derive or publish a new group-name class. The site demo API
 	// proxy is built over an existing exact console row and publishes no name.
@@ -575,7 +599,26 @@ var groupNameProducerInventory = map[string]string{
 	// whole under bufferBody's bounds before the same replica transport;
 	// the entry's host, arm and channel are unchanged, and no name is
 	// derived, published, renamed or routed anew; no name class.
-	"../edge/edge.go:*Edge.Reload": "677b36482f2a3118491db4be46ed11793e0f2809873ec476545eea3857fc0d16",
+	// Hub HA §3.3: Reload stores its hub test (hubArmed) for the admission
+	// check, which only lets a fleet-arm row past this box's tenant
+	// admission; it publishes, derives and routes no name; no name class.
+	// Hub HA §3.4: the fleet and replica proxies Reload builds get the
+	// edge's warm-up, which only holds a request for a channel or a copy
+	// before answering as before; the replica body admission
+	// (replicaBodyProxy) gets the replica proxy's transport and error
+	// handler to wait the same way before it reads a body; no name is
+	// derived, published or routed anew; no name class. Whole-branch fix:
+	// that wiring moves into newReplicaBodyProxy (the same three values),
+	// and only the body admission holds; no name class.
+	// App edge rules (#1689 R3): when armed, Reload reads app_edge_rules
+	// once and gives each route's upstream its app's compiled rules, a
+	// pending mark or an unconfirmed mark (edgeRulesFor), keyed by the
+	// route's existing account and app, and publishes the rules map with the
+	// hosts map. After the swap it also ends the held streams of a host
+	// whose app's compiled rules changed (edgeRulesSame). It adds, renames,
+	// derives and routes no name; it only decides what a served request may
+	// carry and ends a hold; no name class.
+	"../edge/edge.go:*Edge.Reload": "199a8cd02c9beaf4cb3a9672b7cb23b959bf98e9f686f0993c61baed9b0e0585",
 	// Edge page cache slice 1: routeScope builds an in-memory upstream only to
 	// read the route's page scope (account, app, primary host). It publishes,
 	// registers and routes no name; no name class.
@@ -605,7 +648,14 @@ var groupNameProducerInventory = map[string]string{
 	// H2 flat-tier: one log line's text ("the box's layout could not be
 	// decided"); no name derived, minted or published differently, same
 	// class.
-	"../provision/reconcile.go:Reconcile": "59d5c2a8a1a6f81a24f9c4df9ab21a30382a7d87ff6f237eea0344949fd8abe7",
+	// S3 polling part 4 (#336): the scan start moved unchanged into
+	// ReconcileConfig.instanceScan, which on the agent's filtered pass
+	// (JudgeSelected) judges only the records this box can act on, and the
+	// removal phase keeps a row whose host the filtered scan skipped. The
+	// filter changes which slots are read, not which names are produced: a
+	// judged record derives, mints and publishes the same names; a skipped
+	// one is one this box would not act on. No name-class consequence.
+	"../provision/reconcile.go:Reconcile": "fac84094c3b42b7d66f474f70429269611b4f5c69257b738a0d59a16eb0e7adc",
 	// Resident replicas use nested local paths; exact-route names and owners do not change.
 	"../provision/reconcile.go:RouteFor":                  "f42827f4faca3572837e627a694c72928048e245573c50a75c357a44be28bb8d",
 	"../provision/reconcile.go:mintHeld":                  "9fe4ad876c727af36cc06bd0105baf344748c61e6f21ced48e5288a323851344",
@@ -622,7 +672,7 @@ var groupNameProducerInventory = map[string]string{
 	"claimunit_binding.go:claimUnitShape.route":                 "f38fd6e10aba680354ee908c255fd34e731fe2d1a22fffd41ac449e8b763dd2c",
 	"claimunit_policy.go:claimUnitShapeCheck":                   "45f16830e5ed834995ca573a710f1e390a504b7eb78c3c0465ac70e7f306e50c",
 	"claimunit_policy.go:rootClaimRestartShape":                 "1d0370516c32482b1784f4bd4ab0deb042c31120d81f4dc8c417f52b24ef76ac",
-	"edgesfile.go:edgesFileWriteClaims":                         "dcfd545ebeca8d8abe754dfc4b62a84d4bcf453291330a9092b0a16c53ed1491", // held floor capability: constant ha_handover=1 on every pass; linked deployments: link forward rows published as exact forward names; path routes across boxes (#186): route owner and path_front/path_target on exact route rows only; pre-issued plain aliases before pointing (#1293), same class, dns_pointing false; imported-certificate aliases before pointing (#1429), same class, dns_pointing false, bound to the alias row's account and app; no name or class derivation
+	"edgesfile.go:edgesFileWriteClaims":                         "c6ed3d7e1d202413c2cf90134827020af18a5ab8cae8770ca507de4e7bf1ad6b", // held floor capability: constant ha_handover=1 on every pass; linked deployments: link forward rows published as exact forward names; path routes across boxes (#186): route owner and path_front/path_target on exact route rows only; pre-issued plain aliases before pointing (#1293), same class, dns_pointing false; imported-certificate aliases before pointing (#1429), same class, dns_pointing false, bound to the alias row's account and app; hub HA §3.3: fleet mark and fleet_serving on the names it already publishes; no name or class derivation
 	"movesheldenv.go:composeHeldEnv":                            "17ad3714758d1c07a71375734c125496855a16ca800eb814bde58283d3a5318b",
 	"movesheldrelease_root.go:heldReleaseRoute":                 "10bf824edc963319a38a47b91877b865977b1dc4a27c6e7680c46704289a7df7",
 	"movesstage.go:heldReleasePublished":                        "edad51c04a01657b77a9fc469404db5fde51cff1f2c61e243d6a717fb6224e85",

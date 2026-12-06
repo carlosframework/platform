@@ -435,20 +435,9 @@ func SyncExecWithCallbacks(ctx context.Context, reg *registry.Registry, s releas
 		fmt.Printf("  config sync: all %d resolvable (non-errored) config groups on this box resolved absent — refusing to remove any config files this pass; check the registry's account column and the deployment bucket\n", eligible)
 	}
 
-	// The instance layer (senders design §6.2), resolved per route after the
-	// group base. Same loader, same cost, same failure contract as the unit
-	// pass's: one listing per app, a Get only for a host it named, and an
-	// unresolved overlay leaves the file exactly as it is.
-	overlayFor := instanceOverlayLoader(ctx, s)
-	// One line per app when the LISTING fails, not one per route: every
-	// route of that app fails identically and for the same reason, since
-	// instanceOverlayLoader caches that failure per (account, app) —
-	// independent of Environment, which is why this is keyed on appKey and
-	// not groupKey. A per-host Get or parse failure is a DIFFERENT claim —
-	// two routes can have two separately corrupt overlay objects, each
-	// wrong for its own reason — so that case is never folded in here; see
-	// the errors.As branch below.
-	said := map[appKey]bool{}
+	// The instance layer, resolved per route after the group base
+	// (routeOverlays).
+	overlays := newRouteOverlays(ctx, s, o.overlays, routes, o.keep == nil)
 
 	// done is WithHostOutcome's answer per in-scope host: false until the
 	// host's file is as this pass resolved it.
@@ -493,36 +482,15 @@ func SyncExecWithCallbacks(ctx context.Context, reg *registry.Registry, s releas
 		// stop a REMOVAL too: deciding a file is orphaned while unable to see
 		// whether this instance has an overlay would delete a live tenant's
 		// delivered secrets on a listing blip.
-		inst, instETag, instErr := overlayFor(k.acct, k.app, rt.Host)
+		//
+		// resolveOverlay is re-entered at most once per route, after Confirm
+		// replaced a cached host set with a live one: every guard below is
+		// then judged again over the live answer.
+		confirmed := false
+	resolveOverlay:
+		inst, instETag, cached, instErr := overlays.load(k.acct, k.app, rt.Host)
 		if instErr != nil {
-			var listErr *instanceOverlayListErr
-			if errors.As(instErr, &listErr) {
-				// Said ONCE per (account, app), not once per route: the
-				// listing this failed on is cached per app inside the
-				// loader, so every route of the app, across every
-				// environment it is bound to, fails identically and for
-				// the same reason; a line each would bury the cause under
-				// its own repetitions on a box with many routes.
-				ak := appKey{k.acct, k.app}
-				if !said[ak] {
-					said[ak] = true
-					// rt.Host anchors the line to a real route (the first
-					// one this pass happened to reach), matching sync.go's
-					// own wording, so an operator scanning the log has a
-					// hostname to grep for — every other route of this app
-					// is silently covered by the same line.
-					fmt.Printf("  %s/%s: instance config unresolved (seen at %s), config files left as-is: %v\n", k.acct, k.app, rt.Host, instErr)
-				}
-			} else {
-				// A per-host Get or parse failure, unlike the listing
-				// above, is specific to THIS route: the listing already
-				// succeeded (it named this host), so another route of
-				// the same app can have a perfectly good overlay, or a
-				// failure of its own for a different reason. Folding this
-				// into the app-level line would leave that route's stale
-				// config file invisible, so it is reported every time.
-				fmt.Printf("  %s: instance config unresolved, config file left as-is: %v\n", rt.Host, instErr)
-			}
+			overlays.report(k.acct, k.app, rt.Host, instErr)
 			continue
 		}
 		// An overlay is configuration, so a route that has one is never
@@ -650,7 +618,16 @@ func SyncExecWithCallbacks(ctx context.Context, reg *registry.Registry, s releas
 				hostCallbacks.Delivered = nil
 			}
 		}
+		// A cached overlay answer stops the write path at its first
+		// mutation; the app is confirmed live and the route resolved again.
+		overlays.gate(&hostCallbacks, cached && !confirmed)
 		err := syncExecHostMaking(ctx, o.makeDir && !hostWrites.Enabled, selected[rt.Host], rt, m, Key(k.acct, k.app), priv, dataDir, hostBounce, header, instETag, ack, hostCallbacks)
+		if errors.Is(err, errOverlayUnconfirmed) {
+			if confirmed = overlays.confirm(k.acct, k.app, rt.Host); confirmed {
+				goto resolveOverlay
+			}
+			continue
+		}
 		// A nested row's bundle lives in its instance directory, which the
 		// activator makes at the first wake. Before then the write cannot
 		// land, so the row is named and the pass goes on to the other
@@ -790,6 +767,7 @@ type syncOptions struct {
 	outcome        func(host string, done bool)
 	hostWrites     hostwrite.Config
 	hostWriteCount int
+	overlays       *OverlayIndex
 }
 
 // WithRouteFilter narrows one SyncExec pass to the routes keep accepts. A
@@ -1325,6 +1303,17 @@ func syncExecHostClaimed(ctx context.Context, work hostwrite.Work, rt registry.R
 	}
 	path := ConfigEnvPath(dataDir, rt)
 	if m == nil {
+		// An absent file is no removal, so a cached answer asks nothing of
+		// it; a file that is there is removed only once beforeMutate allows
+		// it (errOverlayUnconfirmed: the caller confirms first).
+		if callbacks.beforeMutate != nil {
+			if _, err := os.Lstat(path); os.IsNotExist(err) {
+				return nil
+			}
+			if err := callbacks.beforeMutate(); err != nil {
+				return err
+			}
+		}
 		id := renderedIdentity(nil, false, rt.Environment != "", instETag != "")
 		if err := guarded(ctx, work, id, func() error { return os.Remove(path) }); err != nil {
 			if !os.IsNotExist(err) {
@@ -1355,7 +1344,7 @@ func syncExecHostClaimed(ctx context.Context, work hostwrite.Work, rt registry.R
 	}
 	// keepAbsent: no instance overlay. A bundle that renders nothing for a
 	// route whose file is absent leaves it absent (renderExecConfig).
-	r, err := renderExecConfig(ctx, work, rt, m, priv, dataDir, header, instETag, instETag == "")
+	r, err := renderExecConfigGated(ctx, work, rt, m, priv, dataDir, header, instETag, nil, callbacks.beforeMutate, instETag == "")
 	if err != nil {
 		return err
 	}
@@ -1472,6 +1461,11 @@ func renderExecConfig(ctx context.Context, work hostwrite.Work, rt registry.Rout
 	return renderExecConfigBefore(ctx, work, rt, m, priv, dataDir, header, instETag, nil, keepAbsent)
 }
 
+// errOverlayUnconfirmed is the write path stopping, before it touched
+// anything, for a route whose overlay answer came from the index: SyncExec
+// confirms the app against a live listing and resolves the route again.
+var errOverlayUnconfirmed = errors.New("overlay answer is cached; confirm before writing")
+
 // renderExecConfigBefore is renderExecConfig with before, when not nil,
 // called with the hex sha256 of the rendered bytes once they are known and
 // before the file is written or found up to date (RenderHeldBefore). An
@@ -1486,6 +1480,15 @@ func renderExecConfig(ctx context.Context, work hostwrite.Work, rt registry.Rout
 // that someday passes both gets before called with the hash of an empty
 // render that was then deliberately not written.
 func renderExecConfigBefore(ctx context.Context, work hostwrite.Work, rt registry.Route, m *Manifest, priv *ecdh.PrivateKey, dataDir, header, instETag string, before func(string) error, keepAbsent bool) (execRender, error) {
+	return renderExecConfigGated(ctx, work, rt, m, priv, dataDir, header, instETag, before, nil, keepAbsent)
+}
+
+// renderExecConfigGated is renderExecConfigBefore with beforeWrite, when not
+// nil, called once the render is known to differ from the file and before
+// anything is written: an error from it ends the render with nothing
+// written. Config sync sets it for a route whose overlay answer is cached
+// (errOverlayUnconfirmed), so the decision to write is never the cache's.
+func renderExecConfigGated(ctx context.Context, work hostwrite.Work, rt registry.Route, m *Manifest, priv *ecdh.PrivateKey, dataDir, header, instETag string, before func(string) error, beforeWrite func() error, keepAbsent bool) (execRender, error) {
 	path := ConfigEnvPath(dataDir, rt)
 	// A nested row's current file lives on tenant-owned ground, so its read
 	// goes through instancefs the same way its write below does: a plain
@@ -1550,6 +1553,11 @@ func renderExecConfigBefore(ctx context.Context, work hostwrite.Work, rt registr
 	}
 	if keepAbsent && !existed && len(rendered) == 0 {
 		return out, nil // absent, and nothing to put in it: as an unconfigured app's
+	}
+	if beforeWrite != nil {
+		if err := beforeWrite(); err != nil {
+			return execRender{}, err
+		}
 	}
 	id := renderedIdentity(rendered, true, rt.Environment != "", instETag != "")
 	out.id = id

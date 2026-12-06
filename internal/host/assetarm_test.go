@@ -45,7 +45,7 @@ func armFromEnv(t *testing.T, w *assetWorld, fs assetcache.FS) (*assetPolicy, *e
 	t.Helper()
 	p := armAssetPolicy(os.Getenv, w.reg, w.auth, w.cache, w.servingBuild)
 	rec := &enableRecorder{}
-	armEdgeAssetCache(os.Getenv, dataDir(), fs, p, rec.enable)
+	armEdgeAssetCache(os.Getenv, dataDir(), fs, p, rec.enable, nil)
 	return p, rec
 }
 
@@ -134,7 +134,7 @@ func TestAssetCacheArmingSharesTheWritersPolicy(t *testing.T) {
 	}
 
 	rec := &enableRecorder{}
-	armEdgeAssetCache(os.Getenv, dataDir(), roomyFS, p, rec.enable)
+	armEdgeAssetCache(os.Getenv, dataDir(), roomyFS, p, rec.enable, nil)
 	if rec.local == nil {
 		t.Fatal("the edge was handed no policy")
 	}
@@ -173,7 +173,7 @@ func TestAssetCacheArmingFailureLeavesItOff(t *testing.T) {
 		wantNothingPublished(t, w, p, "after a Statfs error")
 		wantNothingPublished(t, w, p, "on the next pass")
 
-		armEdgeAssetCache(os.Getenv, dataDir(), roomyFS, p, rec.enable)
+		armEdgeAssetCache(os.Getenv, dataDir(), roomyFS, p, rec.enable, nil)
 		if rec.calls != 1 {
 			t.Fatalf("%d EnableAssetCache call(s) after the open succeeded", rec.calls)
 		}
@@ -197,7 +197,7 @@ func TestAssetCacheArmingFailureLeavesItOff(t *testing.T) {
 		if err := os.Remove(blocker); err != nil {
 			t.Fatal(err)
 		}
-		armEdgeAssetCache(os.Getenv, dataDir(), roomyFS, p, rec.enable)
+		armEdgeAssetCache(os.Getenv, dataDir(), roomyFS, p, rec.enable, nil)
 		if rec.calls != 1 {
 			t.Fatalf("%d EnableAssetCache call(s) after the open succeeded", rec.calls)
 		}

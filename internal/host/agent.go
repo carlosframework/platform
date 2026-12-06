@@ -200,7 +200,6 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/fleetapi"
-	"github.com/carlosframework/platform/internal/groupadmission"
 	"github.com/carlosframework/platform/internal/hadeparture"
 	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/hairpin"
@@ -248,8 +247,9 @@ func dataDirFrom(getenv func(string) string) string {
 // account or region IMDS did not answer within 2 seconds is asked for
 // again every minute.
 func RunAgent(args []string) {
-	// The instant every startup timing line is measured from (startuptiming.go).
-	markAgentStart(time.Now())
+	// systemd's public listeners first (agentlisteners.go), then the instant
+	// every startup timing line is measured from (startuptiming.go).
+	inheritedListeners := beginAgent(time.Now())
 	// The agent process's own lifetime: RunAgent is the process entry and
 	// has no caller context.
 	ctx := context.Background()
@@ -282,11 +282,11 @@ func RunAgent(args []string) {
 	}
 	agentEntry(entryEnv, resolveGroupBoxReference, groupReferenceBackoff, log.Printf, identity, func() {
 		startHASelfRetry(ctx, self, os.Getenv, haIMDSClient, time.Minute, lease.SetSelf)
-		runAgent(args, productionClaimFactory)
+		runAgent(args, productionClaimFactory, inheritedListeners)
 	})
 }
 
-func runAgent(args []string, buildClaims ClaimFactory) {
+func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.InheritedListeners) {
 	_, sandboxEffective, sandboxErr := execSandboxConfig(os.Getenv)
 	if sandboxErr != nil {
 		log.Printf("agent: %v", sandboxErr)
@@ -1242,7 +1242,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			log.Printf("agent: ingress drain not armed yet: %s", a.Reason)
 		}
 	}
-	edgeOpts := append([]edge.RunOption{
+	edgeOpts := append([]edge.RunOption{edge.WithInheritedListeners(inheritedListeners), edge.WithProcessStart(agentStart()),
 		edge.WithShutdownStarted(func(at time.Time) {
 			shutdownDeadline = at.Add(agentShutdownBudget)
 			ingress.shutdownStarted()
@@ -1298,6 +1298,28 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	var healthWG sync.WaitGroup
 	defer func() { healthCancel(); healthWG.Wait() }()
 	edge.RunWithActivatorReady(args, act, cache, func(e *edge.Edge) {
+		// App edge rules (#1689, spec 2026-12-04-edge-reserved-rules §3),
+		// first: the tunnel and link loops below dispatch through e, so it
+		// is armed before either starts or anything else is handed it. The
+		// passes beside telemetryPass keep the rows, and the fetcher reads a
+		// missing app's at once (armEdgeRules). A fleet box on the door does
+		// not arm (out of v1). The devbox edge (edge.ServeDevbox) and the
+		// standalone carlos edge (edge.Run, a nil ready hook) never run
+		// this hook, so they stay unarmed.
+		armEdgeRules(agentCtx, e, reg)
+		// The edge caches (asset design §7, §10; page cache), second: before
+		// anything below hands e to a request handler (the tunnel and link
+		// loops, the door, the drain socket), the page cache's opening state
+		// keeps every instance off the LRU while the opt-in marks are unread
+		// (H9). The opens themselves start once the edge serves (OnServing),
+		// after this hook has set the meter, rate ceiling and plan throttle;
+		// nothing listens until this hook returns, and on a big store the
+		// opens took 37 s (v0.47.0, #421). With CARLOS_ASSET_CACHE=1, the
+		// disk store under the data dir and the policy the edges file loop
+		// fills; unarmed, or when a store will not open, the edge forwards
+		// as today. An open that finishes once the shutdown began arms
+		// nothing.
+		armEdgeCaches(os.Getenv, dataDir(), assetcache.Statfs, boxAssets, e)
 		var counter demo.TrafficCounter
 		if traffic != nil {
 			counter = traffic
@@ -1446,15 +1468,6 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			e.EnableRequestRecords(rec)
 			go reqrecLoop(rec, time.NewTicker(time.Minute).C)
 		}
-		// The edge asset cache (design §7, §10), last, so the meter, the rate
-		// ceiling and the plan throttle are in place before it answers
-		// anything: with CARLOS_ASSET_CACHE=1, the disk store under the data
-		// dir and the policy the edges file loop fills. Unarmed, or when the
-		// store will not open, the edge forwards as today.
-		assetStore := armEdgeAssetCache(os.Getenv, dataDir(), assetcache.Statfs, boxAssets, e.EnableAssetCache)
-		// The page cache rides on the asset store, and is called from the
-		// ready hook because EnablePageCache reloads the edge.
-		armEdgePageCache(os.Getenv, dataDir(), assetStore, e.EnablePageCache)
 	}, edgeOpts...)
 
 	admission.Close()
@@ -2186,142 +2199,6 @@ var armedPolicyCache atomic.Pointer[provision.PolicyCache]
 // watch. RunAgent calls it once, after armChangeIndex.
 func armPolicyCache() {
 	armedPolicyCache.Store(provision.NewPolicyCache(armedChangeWatch.Load()))
-}
-
-// reconcileSerialized is the one way any agent loop runs the record-family
-// reconcile passes — the mutex lives in a shared wrapper, not at the call
-// sites, so a future third caller cannot forget it. Pinned by
-// TestReconcileSerializedHoldsTheMutex.
-//
-// BOTH families run here, under ONE hold of the mutex: the instance pass and
-// the sidecar pass. Each pass's removal phase is scoped to its own route Kind
-// (provision.ReconcileSidecars' doc comment), so they cannot delete each
-// other's rows — but they read and write the same registry, and the
-// overlapping-pass hazard the mutex exists for (a route minted by a newer
-// pass looking exactly like a retired record to an older one) applies within
-// each family just as much. Running them as one serialized unit also means a
-// caller cannot converge instances while leaving sidecars a tick behind.
-//
-// Errors are JOINED rather than short-circuited: a sidecar-side failure must
-// not hide an instance-side one, and neither must stop the other running —
-// each pass is independently safe to run and independently valuable.
-func reconcileSerialized(ctx context.Context, s release.Store, reg *registry.Registry, cfg provision.ReconcileConfig) error {
-	return reconcileSerializedWith(ctx, s, reg, cfg, armedMovesWorker.Load())
-}
-
-// reconcileSerializedWith is reconcileSerialized with the moves worker whose
-// offline hooks the pass takes (movesoffline.go): the armed worker in the
-// agent, a box's own worker in a test. A nil worker, or one on a box that
-// cannot take part in an offline move, adds nothing.
-func reconcileSerializedWith(ctx context.Context, s release.Store, reg *registry.Registry, cfg provision.ReconcileConfig, w *movesWorker) error {
-	return reconcileSerializedAuth(ctx, s, reg, cfg, w, boxAssetAuthority)
-}
-
-// reconcileSerializedAuth is reconcileSerializedWith reporting to auth, the
-// box's asset authority (edge asset cache design §4.2): every app the
-// instance pass read completely and applied gets the pass's START time as its
-// records confirmed time, taken before the pass refreshes the record view or
-// reads anything, because a record written while the pass ran may not have
-// been seen. The report is fresh per pass (ReconcileReport is overwritten).
-// Sidecar records decide no host's catch: sidecars are never published.
-func reconcileSerializedAuth(ctx context.Context, s release.Store, reg *registry.Registry, cfg provision.ReconcileConfig, w *movesWorker, auth *assetAuthority) error {
-	reconcileMu.Lock()
-	defer reconcileMu.Unlock()
-	if cfg.WithdrawPool == nil {
-		cfg.WithdrawPool = preparePoolWithdrawal
-		cfg.PoolWithdrawn = finishPoolWithdrawal
-		if cfg.WithdrawalBackoff == nil {
-			cfg.WithdrawalBackoff = &poolWithdrawalBackoff
-		}
-	}
-	start := auth.passBegin()
-	defer auth.passEnd() // after the sidecar pass's writes too
-	// Claims off, the pass judges every record by the box's judge and its
-	// record writes run judged and sequenced (nil claims on: unchanged). A
-	// held row whose own record is gone is deleted only while its op holds
-	// it, with the move's timers.
-	ctx = provision.WithLifetimes(ctx, cfg.Judge)
-	if cfg.DeleteIfHold == nil && reg != nil {
-		cfg.DeleteIfHold = reg.DeleteIfHoldWithTimers
-	}
-	// With the change index armed, the record walks below read the record
-	// view's snapshot, refreshed here under reconcileMu so a pass's snapshot
-	// is never older than the previous pass's (S3 change-index design §4.3).
-	// Writes still go to s, and a key written through the snapshot store is
-	// read from s afterwards. Disarmed, or when the view cannot vouch, rs is
-	// s and the pass walks the bucket as before.
-	rs, epoch, cached := viewStore(ctx, s)
-	source, complete := provision.DepartureSource(rs)
-	walkStarted := time.Now()
-	// One record listing for the hold (fresh-read rules, walkshare.go):
-	// the offline view's re-read below, then the instance scan, then the
-	// sidecar scan list through cfg.Walk, and each still reads every
-	// record itself. The boot walk's listing on the first pass only, if no
-	// reconcile began since it was read; then the epoch marks this hold
-	// until it returns. A pass that takes the boot walk's listing read the
-	// bucket as of that listing: the walk's start, and the start the asset
-	// authority is told, are the listing's when earlier.
-	defer beginHoldWalk(ctx, cached, &cfg.Walk, &walkStarted, &start)()
-	if !cached {
-		source = walkStarted
-		complete = true
-		if v := armedRecordView.Load(); v != nil {
-			if sn := v.Snapshot(); sn != nil {
-				epoch = sn.Epoch
-			}
-		}
-	}
-	cfg.Departures = boxDepartureInventory.Begin(fmt.Sprintf("%d/%d", epoch, walkStarted.UnixNano()), walkStarted, source, complete && cfg.PolicyScope == nil)
-	// A fresh row is minted at the layout this box's intent names
-	// (ReconcileConfig.Layout): nested on a nested box, so a new tenant
-	// never runs flat there. Set here, the one place both callers pass
-	// through, because the intent is read from the store this pass has in
-	// hand and scoped to the label this box publishes under.
-	if cfg.Layout == nil {
-		cfg.Layout = func(ctx context.Context, s release.Store) (string, error) {
-			return mintLayoutIntentWith(ctx, s, reg.List)
-		}
-	}
-	// Seeded records (seeded-instances spec §3.2): acted on only once the
-	// activator has armed the data bucket (wireSeedPlacement).
-	if cfg.Seeds == nil {
-		cfg.Seeds = armedSeedHooks.Load()
-	}
-	// Move holds (moves spec §9.6): participant rows minted held and kept.
-	// Unchanged with the Phase 1 switch off.
-	cfg = withMovesHolds(cfg)
-	// Offline move holds: the hold from the record alone, the keep from the
-	// view, which is read here first if no listing has been read yet or the
-	// last one failed, so keep never fails closed on a box whose listing
-	// reads. That listing reads the bucket, never the record view: what a
-	// move keeps is decided on live data (S3 change-index final review R1,
-	// finding 1). Nothing on a box that cannot take part, and nothing where
-	// Phase 1's hooks are set.
-	if w != nil && w.cfg.OfflineCapable && w.cfg.Offline != nil {
-		if !w.cfg.Offline.built() || w.cfg.Offline.failed() {
-			refreshOfflineView(ctx, s, w.cfg.Offline, cfg.Walk)
-		}
-		cfg = withOfflineHolds(cfg, offlineHold(w.cfg), w.cfg.Offline)
-	}
-	// Runs ride this pass's record reads (run spec §5.2): the worker notes
-	// every in-scope record with a run, and acts after the pass.
-	cfg = withRunsHook(cfg)
-	// Sessions ride them too (rootfs apps Plan 6 Task 12): the worker notes
-	// every in-scope record with a session marker.
-	cfg = withInteractiveHook(cfg)
-	var rep provision.ReconcileReport
-	instances := cfg
-	instances.Report = &rep
-	if armedRecordView.Load() == nil {
-		wireHAIngressScan(ctx, rs, &instances)
-	}
-	err := provision.Reconcile(ctx, rs, reg, instances)
-	auth.recordsPass(start, rep)
-	err = errors.Join(err, provision.ReconcileSidecars(ctx, rs, reg, cfg))
-	if err == nil && cfg.PolicyScope == nil && boxDepartureInventory.Snapshot().Complete {
-		armedFixedAdmission.Load().observe(groupadmission.Facts{Reconciled: true})
-	}
-	return err
 }
 
 // bounce builds the restart callback SyncExec calls for a route whose
@@ -3731,6 +3608,10 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 		declinedHoldsStay("no deploy store")
 		return // adoptLoop already logged this
 	}
+	// The armed edge's missing-rules fetcher reads through this store, and
+	// the seed fills the rows of the apps already routed here
+	// (edgerules_pass.go).
+	seedEdgeRules(ctx, store, reg)
 	viewStore, viewOps := countStore(store)
 	arming.done("deploy store")
 	arming.count(viewOps)
@@ -4152,6 +4033,9 @@ func BoxProvisionConfig(reg *registry.Registry, getenv func(string) string, judg
 			// this config may have been built.
 			replicaObserved(placement, deploy, armedRollout())(rec)
 		}
+		// A filtered pass still judges every host one of them holds state
+		// for, so that observation arrives (S3 polling part 4, rule 5).
+		cfg.ReplicaWatched = replicaWatched(placement, deploy, armedRollout)
 	}
 	if publisher := armedStatelessBindings.Load(); publisher != nil {
 		cfg.StatelessBinding = publisher.publish
@@ -4493,6 +4377,7 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string, hostClaim bool) {
 	} else if cfg.ReleasePub == nil {
 		log.Printf("agent: domains loop auto-purge disabled: CARLOS_RELEASE_PUBKEY is not set — trashed apps will be hidden but never destroyed")
 	}
+	armDomainsIndex(&cfg, os.Getenv)
 	duty := domainsDuty(func(ctx context.Context) error {
 		return domains.Reconcile(ctx, store, reg, cfg)
 	})
@@ -4522,27 +4407,6 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string, hostClaim bool) {
 			repairPlatformAliases(reg, liveSocket)
 		}
 	}
-}
-
-// domainsDuty wraps one domains reconcile pass as a housekeeper duty. The
-// pass is deployment-wide state — materializing routes from claims, minting
-// platform-domain and canary hosts, purging trashed apps — with one correct
-// writer, and since multi-region (spec 2026-08-20) every platform box in a
-// deployment carries PLATFORM_APPS_DOMAIN (the per-account wildcards and the
-// steering probe need it), so an ungated loop would be N reconcilers racing
-// over the same records. Gating on the lease is what makes the env safe to
-// set fleet-wide. (The DNS/TLS health stamps are NOT in this pass: they are
-// per-box, domains.StampHealth, run by domainsLoop on every box — #303.) Single-box
-// deployments are unchanged: the one box always holds the lease. A box that
-// never contends (a fleet box) never runs the pass — which is right, the
-// pass is a platform-box job.
-func domainsDuty(pass func(context.Context) error) housekeeperDuty {
-	return housekeeperDuty{"domains reconcile", func(ctx context.Context) error {
-		if pass == nil {
-			return nil
-		}
-		return pass(ctx)
-	}}
 }
 
 // instancesLoop runs the instance-provisioning reconcile pass forever on the
@@ -4575,6 +4439,7 @@ func instancesLoop(reg *registry.Registry, writes hostwrite.Config, bs *buildSta
 		log.Printf("agent: instances loop disabled: %v", err)
 		return
 	}
+	publishEdgeRulesStore(store)
 	cfg := BoxProvisionConfig(reg, os.Getenv, judge, configure)
 	backfill := newClaimBackfill(writes, store, cfg.ReleasePub, os.Getenv("CARLOS_DEPLOYMENT_BUCKET"))
 	log.Printf("agent: instances loop armed (5min + jitter), region %q pools %v", cfg.Region, cfg.Pools)

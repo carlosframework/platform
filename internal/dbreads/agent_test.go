@@ -10,6 +10,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/release/requestwitness"
 )
 
 // The identity check (spec §8.2): the record as the envelope named it, or a
@@ -151,4 +152,153 @@ type failingGets struct{ release.Store }
 
 func (failingGets) Get(context.Context, string) ([]byte, string, error) {
 	return nil, "", errors.New("timeout")
+}
+
+// listingStore records the prefix of every List.
+type listingStore struct {
+	release.Store
+	mu       sync.Mutex
+	prefixes []string
+}
+
+func (s *listingStore) List(ctx context.Context, prefix string) ([]string, error) {
+	s.mu.Lock()
+	s.prefixes = append(s.prefixes, prefix)
+	s.mu.Unlock()
+	return s.Store.List(ctx, prefix)
+}
+
+func (s *listingStore) listed() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.prefixes...)
+}
+
+// Spec §3.5: last hour's queue can hold an in-window entry only while
+// now-PickupWindow-Skew falls in the previous hour, the first two minutes
+// of an hour; after that a pass lists this hour's queue alone.
+func TestPassListsPreviousHourOnlyEarly(t *testing.T) {
+	t.Parallel()
+	hour := time.Date(2026, 10, 22, 11, 0, 0, 0, time.UTC)
+	this, last := QueueHourPrefix("uk", hour), QueueHourPrefix("uk", hour.Add(-time.Hour))
+	for _, c := range []struct {
+		at   time.Duration
+		want []string
+	}{
+		{0, []string{last, this}},
+		{90 * time.Second, []string{last, this}},
+		{2*time.Minute - time.Millisecond, []string{last, this}},
+		{2 * time.Minute, []string{this}},
+		{5 * time.Minute, []string{this}},
+		{59 * time.Minute, []string{this}},
+	} {
+		fx := newFixture(t, 0)
+		ls := &listingStore{Store: fx.store}
+		now := hour.Add(c.at)
+		a, _ := fx.agent("uk-1", func(cfg *AgentConfig, _ *inProcWorkers) {
+			cfg.Store = ls
+			cfg.Now = func() time.Time { return now }
+		})
+		a.Pass(context.Background())
+		got := ls.listed()
+		if len(got) != len(c.want) {
+			t.Errorf("at %s: listed %q, want %q", now.Format("15:04:05.000"), got, c.want)
+			continue
+		}
+		for i := range got {
+			if got[i] != c.want[i] {
+				t.Errorf("at %s: listed %q, want %q", now.Format("15:04:05.000"), got, c.want)
+				break
+			}
+		}
+		if open := previousHourOpen(now); open != (len(c.want) == 2) {
+			t.Errorf("at %s: previousHourOpen %v", now.Format("15:04:05.000"), open)
+		}
+	}
+}
+
+// An in-window entry under last hour's prefix is still served a minute into
+// the hour, and one at InWindow's very edge is still considered.
+func TestPreviousHourEntryStillServedAtMinuteOne(t *testing.T) {
+	t.Parallel()
+	fx := newFixture(t, 1)
+	fx.now = time.Date(2026, 10, 22, 10, 59, 50, 0, time.UTC)
+	a, _ := fx.agent("uk-1", func(c *AgentConfig, _ *inProcWorkers) {
+		c.Now = func() time.Time { return time.Date(2026, 10, 22, 11, 0, 50, 0, time.UTC) }
+	})
+	req := fx.request("SELECT count(*) FROM t", "")
+	fx.submit(req)
+	a.Pass(context.Background())
+	a.Wait()
+	if _, _, r := fx.answer(req.ID); r.State != StateDone {
+		t.Fatalf("%+v", r)
+	}
+
+	// The edge: issued 10:59:59, now 11:01:59, so InWindow holds and the
+	// request is read (Verify's own, tighter age bound then refuses it).
+	edge := newFixture(t, 0)
+	cs := &countingStore{Store: edge.store}
+	edge.now = time.Date(2026, 10, 22, 10, 59, 59, 0, time.UTC)
+	now := time.Date(2026, 10, 22, 11, 1, 59, 0, time.UTC)
+	e := edge.submit(edge.request("SELECT 1", ""))
+	if !InWindow(e.Issued, now) {
+		t.Fatal("the edge entry is out of window")
+	}
+	b, _ := edge.agent("uk-1", func(c *AgentConfig, _ *inProcWorkers) {
+		c.Store = cs
+		c.Now = func() time.Time { return now }
+	})
+	b.Pass(context.Background())
+	b.Wait()
+	if cs.requestGets.Load() != 1 {
+		t.Fatalf("the edge entry's request was read %d times, want 1", cs.requestGets.Load())
+	}
+}
+
+// The request witness for a pass (spec 2026-11-28 §3.5, §6): an idle
+// agent's first pass and its repeated pass ListEvery later, on one agent
+// over a counting DirStore, inside an hour's first two minutes (both
+// queues) and outside them (this hour's alone). An empty queue costs its
+// LISTs and nothing else.
+func TestPassRequestWitness(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name  string
+		start time.Time
+		lists int
+	}{
+		{"first two minutes", time.Date(2026, 10, 22, 11, 0, 20, 0, time.UTC), 2},
+		{"rest of the hour", time.Date(2026, 10, 22, 11, 5, 0, 0, time.UTC), 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			fx := newFixture(t, 0)
+			d := release.NewDirStore(t.TempDir())
+			d.Requests = &release.RequestCounter{}
+			wit := requestwitness.New(d.Requests)
+			var mu sync.Mutex
+			now := c.start
+			a, w := fx.agent("uk-1", func(cfg *AgentConfig, _ *inProcWorkers) {
+				cfg.Store = d
+				cfg.Now = func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+			})
+			want := map[string]int{"ListObjectsV2 other": c.lists}
+
+			wit.Reset()
+			a.Pass(context.Background())
+			a.Wait()
+			requestwitness.Require(t, "a cold idle pass", wit.Counts(), want)
+
+			mu.Lock()
+			now = now.Add(ListEvery)
+			mu.Unlock()
+			wit.Reset()
+			a.Pass(context.Background())
+			a.Wait()
+			requestwitness.Require(t, "a warm idle pass", wit.Counts(), want)
+			if w.dials.Load() != 0 {
+				t.Fatalf("an idle pass dialed %d workers", w.dials.Load())
+			}
+		})
+	}
 }

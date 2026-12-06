@@ -7,6 +7,10 @@ func WithShutdownStarted(started func(time.Time)) RunOption {
 }
 
 func (e *Edge) beginShutdown() {
+	// First, so no handoff (ArmUnlessStopping) lands once it has begun.
+	e.handoffMu.Lock()
+	e.stopping = true
+	e.handoffMu.Unlock()
 	if e.shutdownStarted != nil {
 		e.shutdownStarted(time.Now())
 	}

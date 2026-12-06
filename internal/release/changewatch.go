@@ -247,6 +247,34 @@ func (g *ReadGate) Mark(scope string, gen uint64, now time.Time, ok bool) {
 	g.mu.Unlock()
 }
 
+// Forget drops scope's mark, as if it had never been read: its next Due is
+// due. A caller that stops caching a scope's read (the agent's overlay index,
+// for an app that left the box) forgets it so the marks do not outlive it.
+func (g *ReadGate) Forget(scope string) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	delete(g.marks, scope)
+	g.mu.Unlock()
+}
+
+// Marked lists the scopes the gate holds a mark for, in no order. It is for
+// a caller's tests: a cache that frees its marks (Forget) checks with it
+// that none outlives the entry it gates.
+func (g *ReadGate) Marked() []string {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := make([]string, 0, len(g.marks))
+	for scope := range g.marks {
+		out = append(out, scope)
+	}
+	return out
+}
+
 // Changes closes when a poll observes movement or restores usability. Each consumer takes its own
 // snapshot before reading Observed; no subscriber owns or adds polling.
 func (w *ChangeWatch) Changes() <-chan struct{} {

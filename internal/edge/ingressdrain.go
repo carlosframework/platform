@@ -2,9 +2,10 @@ package edge
 
 // The fixed box's ingress drain, the edge's half (W6 spec §4.2 steps 1
 // and 3, §4.3): keep serving with Connection: close while the load
-// balancer withdraws the box, then close the public listeners gracefully.
-// The driver is internal/host's ingress drain; nothing here runs unless
-// it asks. It shares connDrain with §25's connection drain (its
+// balancer withdraws the box, then close the public listeners gracefully
+// (a hub keeps them open and drains only what it had admitted:
+// keepIngressOpen). The driver is internal/host's ingress drain; nothing
+// here runs unless it asks. It shares connDrain with §25's connection drain (its
 // Connection: close switch, its request tracking and bound) but never its
 // barrier, and the two refuse each other.
 
@@ -35,11 +36,16 @@ var ErrNoPublicListeners = errors.New("ingress drain: no public listener is regi
 type IngressClose struct {
 	// HeldClosed: edge-held streams closed at the start of the wait.
 	HeldClosed int
-	// Finished: requests that finished during the wait.
+	// Finished: requests that finished during the wait. On a hub, only
+	// those of the drain cohort (admitted before step 3 began).
 	Finished int
 	// Closed: requests still running at the bound, whose contexts were
-	// cancelled and connections closed.
+	// cancelled and connections closed. On a hub, only the cohort's, and
+	// a connection a newer request shares stays open.
 	Closed int
+	// KeptListening: the edge is a hub (tunnels enabled) and kept its
+	// public listeners open (hub HA spec §3.2, S0); they close at SIGTERM.
+	KeptListening bool
 }
 
 // BeginIngressDrain is step 1's edge half: from now every response on
@@ -147,6 +153,9 @@ const publicIdleTimeout = 120 * time.Second
 // with ErrConnectionDrainOn while §25's drain is on. With no public server
 // registered it closes nothing and fails with ErrNoPublicListeners. The SIGTERM shutdown
 // that follows finds both servers shut and returns at once.
+//
+// A hub (tunnels enabled) keeps its listeners open instead: see
+// keepIngressOpen.
 func (e *Edge) CloseIngress(ctx context.Context, wait time.Duration) (IngressClose, error) {
 	var out IngressClose
 	e.conns.mu.Lock()
@@ -160,6 +169,9 @@ func (e *Edge) CloseIngress(ctx context.Context, wait time.Duration) (IngressClo
 		return out, ErrNoPublicListeners
 	}
 	listeners := []*connDrain{&e.conns, &e.plain}
+	if e.tunnels != nil {
+		return e.keepIngressOpen(ctx, wait, srvs, listeners), nil
+	}
 	endedBefore := make([]uint64, len(listeners))
 	for i, d := range listeners {
 		d.mu.Lock()
@@ -211,6 +223,70 @@ func (e *Edge) CloseIngress(ctx context.Context, wait time.Duration) (IngressClo
 		}
 	}
 	return out, nil
+}
+
+// keepIngressOpen is step 3 on a hub (hub HA spec §3.2, S0). Other edges
+// send it hops for its fleets' hosts, which do not depend on the tenant
+// units that stop next, so it keeps accepting through the wait rather
+// than refusing every hop for 30 s:
+//
+//  1. The drain cohort is what each listener has admitted so far; the
+//     ingress drain's Connection: close is already on, so every newer
+//     response closes its connection (a GOAWAY on HTTP/2).
+//  2. Keep-alives are turned off on the public servers (idle connections
+//     close) instead of shutting them down, and the edge-held streams
+//     still open here are closed at an event boundary.
+//  3. It waits up to wait, or until ctx ends, for the cohort only.
+//  4. What is left of both cohorts is cut (cutBefore): its stream ended
+//     (read and write deadlines; an HTTP/2 stream is reset), its context
+//     cancelled, its connection closed unless a newer request shares it.
+//     Then both are joined under one deadline: drainJoinBound, within
+//     ctx. Newer requests are left to SIGTERM's drain, so one admitted
+//     just before the bound is not cut at once.
+//
+// The servers are not closed: they close at SIGTERM, as on a box without
+// W6. Nothing fails it: a cut request still running after the join is
+// SIGTERM's too.
+func (e *Edge) keepIngressOpen(ctx context.Context, wait time.Duration, srvs []*http.Server, listeners []*connDrain) IngressClose {
+	out := IngressClose{KeptListening: true}
+	limits := make([]uint64, len(listeners))
+	cohorts := make([]int, len(listeners))
+	for i, d := range listeners {
+		limits[i], cohorts[i] = d.cohort()
+	}
+	for _, s := range srvs {
+		s.SetKeepAlivesEnabled(false)
+	}
+	out.HeldClosed = e.closeAllHeld()
+	wctx, wcancel := hubWaitBound(ctx, wait)
+	defer wcancel()
+	for i, d := range listeners {
+		d.waitIdleBefore(limits[i], wctx.Done())
+	}
+	// Both cohorts are cut before either is joined, and the join has one
+	// deadline, within ctx: a handler stuck on one listener does not delay
+	// the other's cut, and step 3 still ends inside the driver's
+	// deadline.
+	for i, d := range listeners {
+		cut := d.cutBefore(limits[i])
+		out.Closed += cut
+		out.Finished += cohorts[i] - cut
+	}
+	if out.Closed == 0 {
+		return out
+	}
+	jctx, jcancel := context.WithTimeout(ctx, drainJoinBound)
+	defer jcancel()
+	for i, d := range listeners {
+		d.waitIdleBefore(limits[i], jctx.Done())
+	}
+	return out
+}
+
+// hubWaitBound is keepIngressOpen's connection wait: wait from now,
+// within ctx. A test seam.
+var hubWaitBound = func(ctx context.Context, wait time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, wait)
 }
 
 // listenerFailed is whether a public serve loop ended in error. Shutdown

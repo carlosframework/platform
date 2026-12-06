@@ -15,7 +15,9 @@ import (
 	"log"
 	"maps"
 
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // remotePathMap is one unserved host's prefix map.
@@ -28,6 +30,10 @@ type remotePathMap struct {
 type routeTable struct {
 	hosts  map[string]upstream
 	remote map[string]remotePathMap
+	// rules is every app's compiled edge rules by edgeRulesKey, as the
+	// reload that built hosts loaded them, for apps served without a route
+	// here (the far asset catch, deferredDeliveryAllowed). Nil when unarmed.
+	rules map[string]loadedRules
 }
 
 // table is the whole published snapshot; nil before the first Reload.
@@ -86,17 +92,28 @@ func (c *pathRowCache) load(generation func() (registry.PathsGen, error), read f
 // attached: it is a host another box serves, and goes to the remote map
 // (buildRemotePaths), built after every fold.
 //
-// A forward host has no path map here (spec §4.4): every path of it is the
-// forward row's, and the fleet edge, which holds the app's own paths, routes
-// inside it. The gate's login POST relies on this (§4.8): it is never
-// re-resolved at the hub.
+// A fleet forward host keeps its map here too (#1722, Paul 2026-12-06,
+// lifting the fleet public routes spec's §4.4 non-goal): a prefix whose
+// target is an ungated, same-account route served on this box selects it
+// (pathMatch's same-box case, held to fleetFrontTarget), and every other
+// path stays the forward row's, so the fleet edge routes inside it as
+// before. A forward row is never a front across boxes (registry.PathFront),
+// so nothing here reaches a third box. Its login POST is never read here
+// (edge.go, loginPost): no target under it has a gate here, so every login
+// goes down the tunnel whole. A link-placed forward row (ArmLink) has no map here: its contract
+// sends every request home (linked deployments spec §6.2).
+//
+// The edge's own segment (domains.ReservedPathPrefix) is never folded, on
+// any host (#1722, Paul 2026-12-06): the console refuses it at publish and
+// the reconcile pass derives no row for it, and this holds the same rule
+// for a row stored before either, which a box keeps until its next pass.
 //
 // Each host's map is new on every call: filterDemoRoutes deletes from it,
 // and rows may be a cache another Reload reuses.
 func attachPaths(m map[string]upstream, rows []registry.RoutePath) {
 	for _, p := range rows {
 		up, ok := m[p.Host]
-		if !ok || up.route.IsForward() {
+		if !ok || (up.route.IsForward() && !fleetForwardEntry(up)) || p.Prefix == domains.ReservedPathPrefix {
 			continue
 		}
 		if up.paths == nil {
@@ -105,6 +122,66 @@ func attachPaths(m map[string]upstream, rows []registry.RoutePath) {
 		up.paths[p.Prefix] = p.Target
 		m[p.Host] = up
 	}
+}
+
+// attachAliasPaths gives an attached hostname whose claim publishes its own
+// prefix map that map, in place of the one it inherited from its primary in
+// the attached-hostname fold (#1722, Paul 2026-12-06: Tito's ti.to is one of
+// thirteen names attached to one route, and its map must not spread to the
+// other twelve). An attached hostname with no rows of its own keeps
+// inheriting its primary's map, as before.
+//
+// Runs after the attached-hostname fold, so an entry m holds under an alias
+// row's name is that alias's. A row counts only when it is the alias row's
+// own claim: the same account and app as the alias row (both come from the
+// one claim), never the reserved segment (attachPaths' rule). Everything
+// downstream treats the entry as before: an alias never selects across boxes
+// (isFrontRoute), and sameBoxTarget's same-box rules, fleet fronts included,
+// still decide what a prefix may select.
+func attachAliasPaths(m map[string]upstream, aliases []registry.RouteAlias, rows []registry.RoutePath) {
+	own := make(map[string]registry.RouteAlias, len(aliases))
+	for _, a := range aliases {
+		own[a.Alias] = a
+	}
+	maps := map[string]map[string]string{}
+	for _, p := range rows {
+		a, ok := own[p.Host]
+		if !ok || p.Account != a.Account || p.App != a.App || p.Prefix == domains.ReservedPathPrefix {
+			continue
+		}
+		up, served := m[p.Host]
+		if !served || !up.alias || up.platformAlias || up.route.Host == p.Host {
+			continue
+		}
+		// The entry is the primary's as of THIS reload, and a stale alias
+		// row can outlive a primary that changed hands: the map is the
+		// alias's only while the primary it resolves to is still the alias
+		// claim's own account and app (Task 7 review P1-1). And never under
+		// a link-forwarded primary, whose contract sends every request home
+		// (attachPaths' rule, review P1-2).
+		if release.RouteAccount(up.route) != a.Account || up.route.App != a.App ||
+			(up.route.IsForward() && !fleetForwardEntry(up)) {
+			continue
+		}
+		if maps[p.Host] == nil {
+			maps[p.Host] = map[string]string{}
+		}
+		maps[p.Host][p.Prefix] = p.Target
+	}
+	for host, pm := range maps {
+		up := m[host]
+		up.paths = pm
+		m[host] = up
+	}
+}
+
+// fleetForwardEntry reports whether up is an admitted fleet forward row,
+// served through its fleet (ArmForward) or its live replicas (ArmReplica):
+// the one kind of forward entry that keeps a path map here (#1722), so
+// scaling a fleet app onto replicas keeps its map. A link-placed forward
+// row (ArmLink) never does.
+func fleetForwardEntry(up upstream) bool {
+	return up.route.IsForward() && (up.tenancy.Arm == ArmForward || up.tenancy.Arm == ArmReplica)
 }
 
 // forwardHostsOf is the hosts of the forward rows in routes, ready or not.
@@ -165,8 +242,12 @@ func (e *Edge) heldNames(routes []registry.Route, refused map[string]string, dem
 // forward host, is a regional name on this box (Review Focus 3: no
 // cross-box selection for it), is held out of m on purpose (held:
 // heldNames), or when its host or target is demo-reserved (filterDemoRoutes'
-// rules). Only a claim's own host is keyed: the rows are
-// keyed by it, and aliases and catch-alls have none.
+// rules), or its prefix is the edge's own segment (attachPaths). Only a
+// claim's own host is keyed: the rows are keyed by it. An attached name's
+// own rows are keyed by that name, but a name this box serves is skipped
+// above (its map is attachAliasPaths'), and a name it does not serve is
+// never a front across boxes (case 3 needs a front route); catch-alls
+// have none.
 //
 // One host's rows come from one claim. A host whose rows name two owners is
 // dropped, and logged, rather than routed for either.
@@ -175,7 +256,7 @@ func buildRemotePaths(m map[string]upstream, rows []registry.RoutePath, forwardH
 	split := map[string]bool{}
 	for _, p := range rows {
 		if _, served := m[p.Host]; served || forwardHosts[p.Host] || regional[p.Host] || held[p.Host] || split[p.Host] ||
-			demoReserved(p.Host) || demoReserved(p.Target) {
+			demoReserved(p.Host) || demoReserved(p.Target) || p.Prefix == domains.ReservedPathPrefix {
 			continue
 		}
 		rm, ok := out[p.Host]

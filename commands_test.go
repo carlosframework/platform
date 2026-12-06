@@ -93,6 +93,8 @@ func TestTopLevelWordsUnchanged(t *testing.T) {
 		"share",
 		// Instance usage (carlos usage, instance-usage branch).
 		"usage",
+		// App edge rules (carlos reserved, #1689 Task 7).
+		"reserved",
 	}
 	var got []string
 	for _, c := range commandRoot().Children {

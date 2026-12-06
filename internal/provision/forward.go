@@ -141,6 +141,11 @@ type forwardView struct {
 	// phase does not log its keep line for them again.
 	collide  map[string]bool
 	trashFor func(acct, app string) trashState
+	// skipped holds the hosts a filtered scan judged no key of (S3 polling
+	// part 4). A forward row there was minted after the scan selected (every
+	// row's host is selected), so the hub has no verdict for it this pass and
+	// keeps it. Nil on a full scan.
+	skipped map[string]bool
 }
 
 func (v forwardView) decide(rec Record, owners map[string]string) (forwardDecision, string) {
@@ -168,7 +173,7 @@ func (v forwardView) retirements(rows []registry.Route, hub bool, owners map[str
 			out[rt.Host] = "this box is not the hub"
 			continue
 		}
-		if v.disputed[rt.Host] {
+		if v.disputed[rt.Host] || v.skipped[rt.Host] {
 			continue
 		}
 		rec, ok := v.fleet[rt.Host]

@@ -23,8 +23,10 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/carlosframework/platform/internal/edgerules"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -49,6 +51,10 @@ type store struct {
 	name   string // Carlos-Tunnel-Name: "<fleet>/<label>"
 	token  string // bearer token; NEVER placed in an error string (see errorf)
 	client *http.Client
+
+	// marks is set once the door has answered a 2xx object request with
+	// marksHeader naming edge-rules (StoreMarksEdgeRules).
+	marks atomic.Bool
 }
 
 // New builds a release.Store speaking the edge's store door at base
@@ -130,13 +136,15 @@ func (s *store) newRequest(ctx context.Context, method, rawURL string, body io.R
 // tenant, or the caller's credential is bad (spec: no response distinguishes
 // them) — is mapped onto release.Store's os.ErrNotExist contract: this
 // client cannot tell those apart either, by design, and must not pretend
-// otherwise. The one exception is an app policy key (notFound).
+// otherwise. There are two exceptions, an app policy key and the box's own
+// edge-rules key: their 404 is absent only when the door marks it, and a
+// refusal otherwise (notFound).
 func (s *store) Get(ctx context.Context, key string) ([]byte, string, error) {
 	req, err := s.newRequest(ctx, http.MethodGet, s.objectURL(key), nil)
 	if err != nil {
 		return nil, "", err
 	}
-	resp, err := s.client.Do(req)
+	resp, err := s.do(req)
 	if err != nil {
 		return nil, "", errorf("get %s: %w", key, err)
 	}
@@ -163,7 +171,7 @@ func (s *store) Open(ctx context.Context, key string) (io.ReadCloser, string, er
 	if err != nil {
 		return nil, "", err
 	}
-	resp, err := s.client.Do(req)
+	resp, err := s.do(req)
 	if err != nil {
 		return nil, "", errorf("open %s: %w", key, err)
 	}
@@ -189,23 +197,77 @@ func (s *store) AccountScopedListDirs() bool { return true }
 
 var _ release.AccountListDirs = (*store)(nil)
 
+// do sends req and notes the door's capability header on a 2xx answer.
+func (s *store) do(req *http.Request) (*http.Response, error) {
+	resp, err := s.client.Do(req)
+	if err == nil && resp.StatusCode/100 == 2 && marksEdgeRules(resp.Header) {
+		s.marks.Store(true)
+	}
+	return resp, err
+}
+
+// marksHeader is the door's capability header (internal/edge/storedoor.go,
+// storeMarksHeader): on every 2xx object answer, a door that marks the
+// absence of a box's own edge-rules keys says so with marksValue. It is
+// never on a 404, so a refusal teaches the client nothing.
+const (
+	marksHeader = "Carlos-Store-Marks"
+	marksValue  = "edge-rules"
+)
+
+// marksEdgeRules reports whether h's marksHeader lists marksValue (a comma
+// list, so a later door can name more).
+func marksEdgeRules(h http.Header) bool {
+	for _, v := range h.Values(marksHeader) {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.TrimSpace(tok) == marksValue {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// StoreMarksEdgeRules reports whether this client has seen its door say it
+// marks edge-rules absence. Once it has, an unmarked 404 on an edge-rules
+// key is a current door's refusal, and the host keeps the app's row (or
+// keeps the app pending). Until then the host may read it as an old hub that
+// cannot confirm absence (spec 2026-12-04-edge-reserved-rules §3, version
+// skew). The host asks through a small interface of its own, so a store
+// without this method keeps the old-hub reading.
+func (s *store) StoreMarksEdgeRules() bool { return s.marks.Load() }
+
 // absentHeader is the door's mark on a 404 that means "absent" rather than
 // "refused" (internal/edge/storedoor.go, storeAbsentHeader). The door sets it
-// only on a GET of an app policy key it would have served.
+// only on a GET of an app policy key or the box's own edge-rules key that it
+// would have served.
 const absentHeader = "Carlos-Store-Absent"
 
 // notFound maps a 404 for key onto the Store contract. Every key reads it as
 // os.ErrNotExist, as it always has, except a key under
-// release.AppPolicyPrefix: there a 404 is absent only when the door marked
-// it so, and otherwise wraps release.ErrRefused. A refusal read as absence
-// is "this app has no policy", which drops the operator's egress allow and
-// sizes (Astra R3-3), and the bare 404 is exactly what an older edge
-// without the grant, or a bad token, answers. Unknown is not absent.
+// release.AppPolicyPrefix or an edge-rules key (edgerules.KeyFor): there a
+// 404 is absent only when the door marked it so, and otherwise wraps
+// release.ErrRefused. A refusal read as absence is "this app has no policy",
+// which drops the operator's egress allow and sizes (Astra R3-3), or "this
+// app has no edge rules", which clears the app's reserved headers and
+// private paths (#1689). The bare 404 is exactly what an older edge without
+// the grant or the mark, or a bad token, answers. Unknown is not absent.
 func notFound(key string, h http.Header) error {
-	if strings.HasPrefix(key, release.AppPolicyPrefix) && h.Get(absentHeader) != "1" {
+	if markedOnly(key) && h.Get(absentHeader) != "1" {
 		return fmt.Errorf("fleetapi: %s: %w", key, release.ErrRefused)
 	}
 	return fmt.Errorf("fleetapi: %s: %w", key, os.ErrNotExist)
+}
+
+// markedOnly is the keys whose 404 is absent only when the door marks it.
+// Edge-rules keys sit under apps/, beside keys a bare 404 still means absent
+// for, so they are matched by shape, not by prefix.
+func markedOnly(key string) bool {
+	if strings.HasPrefix(key, release.AppPolicyPrefix) {
+		return true
+	}
+	_, _, ok := edgerules.KeyFor(key)
+	return ok
 }
 
 // No release.PutStreamer here, deliberately: the console never writes
@@ -232,7 +294,7 @@ func (s *store) Put(ctx context.Context, key string, body []byte, ifMatch string
 	} else {
 		req.Header.Set("If-Match", ifMatch)
 	}
-	resp, err := s.client.Do(req)
+	resp, err := s.do(req)
 	if err != nil {
 		return "", errorf("put %s: %w", key, err)
 	}
@@ -261,7 +323,7 @@ func (s *store) Delete(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	resp, err := s.client.Do(req)
+	resp, err := s.do(req)
 	if err != nil {
 		return errorf("delete %s: %w", key, err)
 	}
@@ -295,7 +357,7 @@ func (s *store) ListETags(ctx context.Context, prefix string) ([]release.KeyETag
 	if err != nil {
 		return nil, err
 	}
-	resp, err := s.client.Do(req)
+	resp, err := s.do(req)
 	if err != nil {
 		return nil, errorf("list etags %s: %w", prefix, err)
 	}
@@ -333,7 +395,7 @@ func (s *store) listDecode(ctx context.Context, path, prefix string) ([]string, 
 	if err != nil {
 		return nil, err
 	}
-	resp, err := s.client.Do(req)
+	resp, err := s.do(req)
 	if err != nil {
 		return nil, errorf("list %s: %w", prefix, err)
 	}

@@ -27,6 +27,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/gate"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -541,26 +542,332 @@ func TestForwardLoginBodyReachesTheFleetEdge(t *testing.T) {
 		}
 	}
 
-	// A path row at the hub for the forward host's /shop prefix is not
-	// folded: the login POST whose next names it, and a GET under it, both
-	// reach the box (the fleet edge holds the app's own paths).
-	if err := hub.reg.UpsertPath(registry.RoutePath{Host: "shop.example.com", Prefix: "shop", Target: "other.example.com", Account: fwdOwner, App: "other"}); err != nil {
+	// With a path map (#1722) every login still reaches the box byte for
+	// byte, whatever its next names: no target under a fleet host has a
+	// gate at the hub (fleetFrontTarget), so the hub never judges one.
+	if err := hub.reg.UpsertPath(registry.RoutePath{Host: "shop.example.com", Prefix: "shop", Target: "other.example.com", Account: fwdOwner, App: "shop"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := hub.Reload(); err != nil {
 		t.Fatal(err)
 	}
-	body := []byte("password=right&next=%2Fshop%2Fx")
-	if resp, got := fwdDo(t, hubURL, http.MethodPost, "shop.example.com", gate.LoginPath, form, body); resp.StatusCode != 200 || string(got) != "box" {
-		t.Errorf("login POST with next=/shop/x: hub answered %d %q, want the box", resp.StatusCode, got)
+	for _, c := range []struct {
+		name, contentType string
+		body              []byte
+	}{
+		{"urlencoded, next on the forward row", form, []byte("password=right&next=%2Fup")},
+		{"urlencoded, next on the hub prefix", form, []byte("password=right&next=%2Fshop%2Fx")},
+		{"multipart", mpType, mp},
+	} {
+		resp, got := fwdDo(t, hubURL, http.MethodPost, "shop.example.com", gate.LoginPath, c.contentType, c.body)
+		if resp.StatusCode != 200 || string(got) != "box" {
+			t.Errorf("%s: hub answered %d %q, want the box", c.name, resp.StatusCode, got)
+		}
+		if seen := rec.take(); len(seen) != 1 || !bytes.Equal(seen[0].body, c.body) || seen[0].length != int64(len(c.body)) || seen[0].contentType != c.contentType {
+			t.Errorf("%s: the box saw %+v, want the body byte for byte", c.name, seen)
+		}
 	}
-	if seen := rec.take(); len(seen) != 1 || !bytes.Equal(seen[0].body, body) {
-		t.Errorf("login POST with next=/shop/x: the box saw %+v, want the body byte for byte", seen)
+}
+
+// A forward host's path map at the hub (#1722): a prefix whose target is a
+// ready, ungated, same-account route served on the hub selects it, with the
+// request's Host kept; every other path, and every prefix whose target is
+// gated, not ready, in another account, another fleet's forward row or not
+// on the hub, goes down the forward row to the fleet edge. Every login goes
+// down whole: the hub never judges a password for a fleet hostname.
+func TestForwardHostPathMap(t *testing.T) {
+	hashB, err := bcrypt.GenerateFromPassword([]byte("right"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if resp, got := fwdDo(t, hubURL, http.MethodGet, "shop.example.com", "/shop/x", "", nil); resp.StatusCode != 200 || string(got) != "box" {
-		t.Errorf("GET /shop/x: hub answered %d %q, want the box (no path map at the hub for a forward host)", resp.StatusCode, got)
+	marketing, seenHost := hostEchoBackend(t, "marketing")
+	docs, _ := hostEchoBackend(t, "docs")
+	gated, _ := hostEchoBackend(t, "gated")
+	foreign, _ := hostEchoBackend(t, "foreign")
+	rec := &loginRecorder{}
+	hubURL, hub, _ := forwardHubAndBox(t, []registry.Route{
+		forwardRow("shop.example.com", "home", fwdOwner),
+		{Host: "marketing.example.com", Kind: "instance", Status: "ready", Addr: marketing.Listener.Addr().String(), Account: fwdOwner, App: "marketing"},
+		{Host: "docs.example.com", Kind: "static", Status: "ready", Addr: docs.Listener.Addr().String(), Account: fwdOwner, App: "docs"},
+		{Host: "gated.example.com", Kind: "instance", Status: "ready", Addr: gated.Listener.Addr().String(), Account: fwdOwner, App: "gated", Gate: string(hashB)},
+		{Host: "starting.example.com", Kind: "instance", Status: "starting", Addr: marketing.Listener.Addr().String(), Account: fwdOwner, App: "starting"},
+		{Host: "foreign.example.com", Kind: "instance", Status: "ready", Addr: foreign.Listener.Addr().String(), Account: "someone-else", App: "foreign"},
+		forwardRow("away.example.com", "away", fwdOwner),
+	}, nil, rec)
+	if err := hub.reg.UpsertAlias(registry.RouteAlias{Alias: "tickets.example.com", Host: "shop.example.com", Account: fwdOwner, App: "shop"}); err != nil {
+		t.Fatal(err)
+	}
+	for prefix, target := range map[string]string{
+		"home":      "marketing.example.com",
+		"docs":      "docs.example.com",
+		"private":   "gated.example.com",
+		"soon":      "starting.example.com",
+		"theirs":    "foreign.example.com",
+		"elsewhere": "not-on-this-box.example.com",
+		"away":      "away.example.com",
+	} {
+		if err := hub.reg.UpsertPath(registry.RoutePath{Host: "shop.example.com", Prefix: prefix, Target: target, Account: fwdOwner, App: "shop"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := hub.Reload(); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, c := range []struct {
+		host, path, want string
+	}{
+		{"shop.example.com", "/home/pricing", "marketing"},
+		{"shop.example.com", "/home", "marketing"},
+		{"shop.example.com", "/docs/api", "docs"},
+		{"tickets.example.com", "/home/x", "marketing"}, // an alias inherits the map
+		{"shop.example.com", "/", "box"},
+		{"shop.example.com", "/events/x", "box"},
+		{"shop.example.com", "/private/x", "box"},   // target gated at the hub
+		{"shop.example.com", "/soon/x", "box"},      // target not ready
+		{"shop.example.com", "/theirs/x", "box"},    // target in another account
+		{"shop.example.com", "/elsewhere/x", "box"}, // target not on the hub
+		{"shop.example.com", "/away/x", "box"},      // another fleet's forward row
+	} {
+		resp, got := fwdDo(t, hubURL, http.MethodGet, c.host, c.path, "", nil)
+		if resp.StatusCode != 200 || string(got) != c.want {
+			t.Errorf("GET %s%s: hub answered %d %q, want %q", c.host, c.path, resp.StatusCode, got, c.want)
+		}
+		if c.want == "marketing" && *seenHost != c.host {
+			t.Errorf("GET %s%s: marketing saw Host %q, want the request's", c.host, c.path, *seenHost)
+		}
 	}
 	rec.take()
+
+	// Every login, whichever page its next names, reaches the box whole.
+	const form = "application/x-www-form-urlencoded"
+	mp, mpType := multipartLogin(t, "right", "/private/x")
+	for _, c := range []struct {
+		name, contentType string
+		body              []byte
+	}{
+		{"next on a hub target", form, []byte("password=right&next=%2Fhome")},
+		{"next on a gated target", form, []byte("password=right&next=%2Fprivate%2Fx")},
+		{"next on the forward row", form, []byte("password=right&next=%2Fevents")},
+		{"multipart", mpType, mp},
+	} {
+		resp, got := fwdDo(t, hubURL, http.MethodPost, "shop.example.com", gate.LoginPath, c.contentType, c.body)
+		if resp.StatusCode != 200 || string(got) != "box" || hasGateCookie(resp) {
+			t.Errorf("login, %s: hub answered %d %q, want the box's answer and no hub cookie", c.name, resp.StatusCode, got)
+		}
+		if seen := rec.take(); len(seen) != 1 || !bytes.Equal(seen[0].body, c.body) || seen[0].length != int64(len(c.body)) {
+			t.Errorf("login, %s: the box saw %+v, want the body byte for byte", c.name, seen)
+		}
+	}
+}
+
+// A prefix-selected hub target with no gate never sees a gate cookie
+// (review R1 P1-5): the fleet's gate cookie for the hostname is that gate's
+// credential. Other cookies pass. The forward row itself keeps it, for the
+// fleet edge's gate. The selection also carries the target's HA identity
+// (review R1 P1-7) for the exact fleet front, not for an alias.
+func TestForwardHostPathMapCookieAndHAIdentity(t *testing.T) {
+	var mu sync.Mutex
+	var seenCookie string
+	marketing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenCookie = r.Header.Get("Cookie")
+		mu.Unlock()
+		io.WriteString(w, "marketing")
+	}))
+	t.Cleanup(marketing.Close)
+	rec := &cookieRecorder{}
+	hubURL, hub, _ := forwardHubAndBox(t, []registry.Route{
+		forwardRow("shop.example.com", "home", fwdOwner),
+		{Host: "marketing.example.com", Kind: "instance", Status: "ready", Addr: marketing.Listener.Addr().String(), Account: fwdOwner, App: "marketing"},
+	}, nil, rec)
+	if err := hub.reg.UpsertAlias(registry.RouteAlias{Alias: "tickets.example.com", Host: "shop.example.com", Account: fwdOwner, App: "shop"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.reg.UpsertPath(registry.RoutePath{Host: "shop.example.com", Prefix: "home", Target: "marketing.example.com", Account: fwdOwner, App: "shop"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	get := func(path string) string {
+		req, err := http.NewRequest(http.MethodGet, hubURL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = "shop.example.com"
+		req.Header.Set("Cookie", gate.CookieName+"=fleet-token; theme=dark")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return string(b)
+	}
+	if got := get("/home/x"); got != "marketing" {
+		t.Fatalf("GET /home/x = %q, want marketing", got)
+	}
+	mu.Lock()
+	c := seenCookie
+	mu.Unlock()
+	if strings.Contains(c, gate.CookieName) || !strings.Contains(c, "theme=dark") {
+		t.Errorf("marketing saw Cookie %q, want theme=dark without %s", c, gate.CookieName)
+	}
+	if got := get("/events"); got != "box" {
+		t.Fatalf("GET /events = %q, want the box", got)
+	}
+	if c := rec.last(); !strings.Contains(c, gate.CookieName+"=fleet-token") {
+		t.Errorf("the box saw Cookie %q, want the gate cookie kept for the fleet edge's gate", c)
+	}
+
+	// A gate cookie net/http cannot read (over its cookie count limit) is
+	// never handed to the hub app: 400, and marketing sees nothing.
+	var many strings.Builder
+	for i := 0; i < 5000; i++ {
+		fmt.Fprintf(&many, "c%d=v; ", i)
+	}
+	many.WriteString(gate.CookieName + "=fleet-token")
+	mu.Lock()
+	seenCookie = "untouched"
+	mu.Unlock()
+	req, err := http.NewRequest(http.MethodGet, hubURL+"/home/x", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = "shop.example.com"
+	req.Header.Set("Cookie", many.String())
+	if len(req.Cookies()) == 0 {
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		mu.Lock()
+		c := seenCookie
+		mu.Unlock()
+		if resp.StatusCode != http.StatusBadRequest || c != "untouched" {
+			t.Errorf("unreadable gate cookie: hub answered %d and marketing saw %.40q, want 400 and nothing", resp.StatusCode, c)
+		}
+	}
+
+	// A hand-stored row with an empty prefix (census check 3): whatever it
+	// selects here never sees the gate cookie either.
+	if err := hub.reg.UpsertPath(registry.RoutePath{Host: "shop.example.com", Prefix: "", Target: "marketing.example.com", Account: fwdOwner, App: "shop"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if s := hub.selectUpstream(httptest.NewRequest(http.MethodGet, "https://shop.example.com/", nil), "shop.example.com", "/"); s.LocalTarget {
+		mu.Lock()
+		seenCookie = ""
+		mu.Unlock()
+		if got := get("/"); got == "marketing" {
+			mu.Lock()
+			c := seenCookie
+			mu.Unlock()
+			if strings.Contains(c, gate.CookieName) {
+				t.Errorf("empty-prefix selection: marketing saw Cookie %q", c)
+			}
+		}
+	}
+	if err := hub.reg.DeletePath("shop.example.com", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.Reload(); err != nil {
+		t.Fatal(err)
+	}
+
+	sel := hub.selectUpstream(httptest.NewRequest(http.MethodGet, "https://shop.example.com/home/x", nil), "shop.example.com", "/home/x")
+	if !sel.LocalTarget || sel.haRouteName("shop.example.com") != "marketing.example.com" {
+		t.Errorf("exact fleet front: HA identity %q (local %v), want the selected target's", sel.haRouteName("shop.example.com"), sel.LocalTarget)
+	}
+	sel = hub.selectUpstream(httptest.NewRequest(http.MethodGet, "https://tickets.example.com/home/x", nil), "tickets.example.com", "/home/x")
+	if !sel.LocalTarget || sel.haRouteName("tickets.example.com") != "tickets.example.com" {
+		t.Errorf("alias of a fleet front: HA identity %q, want the request's own name", sel.haRouteName("tickets.example.com"))
+	}
+}
+
+// A forward host's login body is never read at the hub, map or no map
+// (#1722): one larger than the hub's form bound reaches the box whole.
+func TestForwardLoginIsNotReadAtTheHub(t *testing.T) {
+	marketing, _ := hostEchoBackend(t, "marketing")
+	rec := &loginRecorder{}
+	hubURL, hub, _ := forwardHubAndBox(t, []registry.Route{
+		forwardRow("shop.example.com", "home", fwdOwner),
+		{Host: "marketing.example.com", Kind: "instance", Status: "ready", Addr: marketing.Listener.Addr().String(), Account: fwdOwner, App: "marketing"},
+	}, nil, rec)
+	body := []byte("password=right&next=%2Fhome&pad=" + strings.Repeat("x", gate.MaxFormBody+1024))
+	check := func(when string) {
+		resp, got := fwdDo(t, hubURL, http.MethodPost, "shop.example.com", gate.LoginPath, "application/x-www-form-urlencoded", body)
+		if resp.StatusCode != 200 || string(got) != "box" {
+			t.Fatalf("%s: oversized login: hub answered %d %q, want the box", when, resp.StatusCode, got)
+		}
+		if seen := rec.take(); len(seen) != 1 || !bytes.Equal(seen[0].body, body) {
+			t.Fatalf("%s: oversized login: the box saw %d requests, want the body whole", when, len(seen))
+		}
+	}
+	check("no map")
+	if err := hub.reg.UpsertPath(registry.RoutePath{Host: "shop.example.com", Prefix: "home", Target: "marketing.example.com", Account: fwdOwner, App: "shop"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	check("with a map")
+}
+
+// A link-placed forward row keeps no path map (review R1 P1-8): its
+// contract sends every request home. attachPaths folds rows onto a fleet
+// forward entry (ArmForward, or ArmReplica once it scales onto replicas,
+// review R2 P1-3), never an ArmLink one.
+func TestAttachPathsSkipsLinkedForwardRows(t *testing.T) {
+	fleet := upstream{route: forwardRow("fleet.example.com", "home", fwdOwner), tenancy: tenancy{Arm: ArmForward}}
+	replica := upstream{route: forwardRow("replica.example.com", "home", fwdOwner), tenancy: tenancy{Arm: ArmReplica}}
+	link := upstream{route: forwardRow("linked.example.com", "home", fwdOwner), tenancy: tenancy{Arm: ArmLink}}
+	m := map[string]upstream{"fleet.example.com": fleet, "replica.example.com": replica, "linked.example.com": link}
+	attachPaths(m, []registry.RoutePath{
+		{Host: "fleet.example.com", Prefix: "home", Target: "marketing.example.com", Account: fwdOwner, App: "shop"},
+		{Host: "replica.example.com", Prefix: "home", Target: "marketing.example.com", Account: fwdOwner, App: "shop"},
+		{Host: "linked.example.com", Prefix: "home", Target: "marketing.example.com", Account: fwdOwner, App: "shop"},
+	})
+	for _, h := range []string{"fleet.example.com", "replica.example.com"} {
+		if len(m[h].paths) != 1 {
+			t.Errorf("%s paths = %v, want the row (fleet and replica-served forward rows keep a map)", h, m[h].paths)
+		}
+	}
+	if m["linked.example.com"].paths != nil {
+		t.Errorf("linked forward entry paths = %v, want none", m["linked.example.com"].paths)
+	}
+}
+
+// cookieRecorder is a box that records the Cookie header it was sent.
+type cookieRecorder struct {
+	mu sync.Mutex
+	c  string
+}
+
+func (c *cookieRecorder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	c.mu.Lock()
+	c.c = r.Header.Get("Cookie")
+	c.mu.Unlock()
+	io.WriteString(w, "box")
+}
+
+func (c *cookieRecorder) last() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.c
+}
+
+func hasGateCookie(resp *http.Response) bool {
+	for _, c := range resp.Cookies() {
+		if c.Name == gate.CookieName && c.Value != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func TestForwardLoginThroughTheRealFleetGate(t *testing.T) {
@@ -825,4 +1132,287 @@ func TestRefusedHostIsNotRevivedByAWildcard(t *testing.T) {
 	}
 	wantRefused(t, hubURL, hub, cb, "bad.shop.example.com")
 	wantRefused(t, hubURL, hub, cb, "bad-hand.shop.example.com")
+}
+
+// Cross-app purge authority follows dispatch (#1722 review R2 P1-4, P2-2):
+// pathRoutesTo grants it to exactly the routes sameBoxTarget would select,
+// so a listed target dispatch refuses grants nothing, and a platform-alias
+// target grants its instance, which is what serves.
+func TestPathRoutesToFollowsDispatch(t *testing.T) {
+	inst := func(host, app, gate string) upstream {
+		return upstream{route: registry.Route{Host: host, Kind: "instance", Status: "ready", Account: fwdOwner, App: app, Gate: gate}}
+	}
+	m := map[string]upstream{
+		"marketing.example.com": inst("marketing.example.com", "marketing", ""),
+		"gated.example.com":     inst("gated.example.com", "gated", "hash"),
+		"tenant.example.com":    inst("tenant.example.com", "tenant", ""),
+		"away.example.com":      {route: forwardRow("away.example.com", "away", fwdOwner), tenancy: tenancy{Arm: ArmForward}, viaTunnel: true},
+		"foreign.example.com":   {route: registry.Route{Host: "foreign.example.com", Kind: "instance", Status: "ready", Account: "someone-else", App: "foreign"}},
+	}
+	// A platform alias: an alias entry carrying its instance's route.
+	pa := m["tenant.example.com"]
+	pa.alias, pa.platformAlias = true, true
+	m["t.example.com"] = pa
+	paths := map[string]string{
+		"home": "marketing.example.com", "private": "gated.example.com", "alias": "t.example.com",
+		"away": "away.example.com", "theirs": "foreign.example.com",
+	}
+	fleetFront := upstream{route: forwardRow("shop.example.com", "home", fwdOwner), tenancy: tenancy{Arm: ArmForward}, viaTunnel: true, paths: paths}
+	plainFront := upstream{route: registry.Route{Host: "plain.example.com", Kind: "instance", Status: "ready", Account: fwdOwner, App: "plain"}, paths: paths}
+	for _, c := range []struct {
+		name   string
+		front  upstream
+		target string
+		want   bool
+	}{
+		{"fleet front, hub target", fleetFront, "marketing.example.com", true},
+		{"fleet front, platform-alias target's instance", fleetFront, "tenant.example.com", true},
+		{"fleet front, gated target", fleetFront, "gated.example.com", false},
+		{"fleet front, another fleet's forward row", fleetFront, "away.example.com", false},
+		{"fleet front, another account", fleetFront, "foreign.example.com", false},
+		{"fleet front, the alias name itself", fleetFront, "t.example.com", false},
+		{"plain front, gated target", plainFront, "gated.example.com", true},
+		{"plain front, forward target", plainFront, "away.example.com", true},
+		{"plain front, another account", plainFront, "foreign.example.com", false},
+	} {
+		if got := pathRoutesTo(m, c.front, c.target); got != c.want {
+			t.Errorf("%s: pathRoutesTo(%s) = %v, want %v", c.name, c.target, got, c.want)
+		}
+	}
+}
+
+// A .carlos row stored before the door refused it (#1722 review R3 P1): a
+// box keeps such a row until its next reconcile pass, and the fold never
+// uses it, so a fleet hostname's login still reaches the box byte for byte
+// and the segment's other paths stay the forward row's. The remote map
+// skips it too.
+func TestForwardHostIgnoresAStoredReservedRow(t *testing.T) {
+	marketing, _ := hostEchoBackend(t, "marketing")
+	rec := &loginRecorder{}
+	hubURL, hub, _ := forwardHubAndBox(t, []registry.Route{
+		forwardRow("shop.example.com", "home", fwdOwner),
+		{Host: "marketing.example.com", Kind: "instance", Status: "ready", Addr: marketing.Listener.Addr().String(), Account: fwdOwner, App: "marketing"},
+	}, nil, rec)
+	for _, p := range []registry.RoutePath{
+		{Host: "shop.example.com", Prefix: domains.ReservedPathPrefix, Target: "marketing.example.com", Account: fwdOwner, App: "shop"},
+		{Host: "shop.example.com", Prefix: "home", Target: "marketing.example.com", Account: fwdOwner, App: "shop"},
+	} {
+		if err := hub.reg.UpsertPath(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := hub.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := hub.current()["shop.example.com"].paths[domains.ReservedPathPrefix]; ok {
+		t.Fatal("the stored reserved row was folded into the fleet front's map")
+	}
+	body := []byte("password=right&next=%2Fup")
+	resp, got := fwdDo(t, hubURL, http.MethodPost, "shop.example.com", gate.LoginPath, "application/x-www-form-urlencoded", body)
+	if resp.StatusCode != 200 || string(got) != "box" {
+		t.Fatalf("login: hub answered %d %q, want the box", resp.StatusCode, got)
+	}
+	if seen := rec.take(); len(seen) != 1 || !bytes.Equal(seen[0].body, body) {
+		t.Fatalf("login: the box saw %+v, want the body byte for byte", seen)
+	}
+	if resp, got := fwdDo(t, hubURL, http.MethodGet, "shop.example.com", "/.carlos/x", "", nil); resp.StatusCode != 200 || string(got) != "box" {
+		t.Fatalf("GET /.carlos/x: hub answered %d %q, want the box", resp.StatusCode, got)
+	}
+	if resp, got := fwdDo(t, hubURL, http.MethodGet, "shop.example.com", "/home/x", "", nil); string(got) != "marketing" {
+		t.Fatalf("GET /home/x: hub answered %d %q, want marketing (the rest of the map still folds)", resp.StatusCode, got)
+	}
+
+	remote := buildRemotePaths(map[string]upstream{}, []registry.RoutePath{
+		{Host: "far.example.com", Prefix: domains.ReservedPathPrefix, Target: "t.example.com", Account: fwdOwner, App: "far"},
+		{Host: "far.example.com", Prefix: "home", Target: "t.example.com", Account: fwdOwner, App: "far"},
+	}, nil, nil, nil, func(string) bool { return false })
+	if _, ok := remote["far.example.com"].prefixes[domains.ReservedPathPrefix]; ok || remote["far.example.com"].prefixes["home"] == "" {
+		t.Fatalf("remote map = %+v, want home without the reserved segment", remote["far.example.com"])
+	}
+}
+
+// Both purge checks admit a platform-alias target's instance (review R3
+// P2-1): admission (purgeHostInTenancy) and execution (purgeOwns) agree
+// with dispatch, which serves the alias's prefix from the instance. This
+// widens main's literal comparison by exactly that case; another account
+// and an app no prefix selects stay refused.
+func TestPurgeChecksAdmitAPlatformAliasTarget(t *testing.T) {
+	tenant := registry.Route{Host: "tenant.example.com", Kind: "instance", Status: "ready", Account: fwdOwner, App: "tenant"}
+	other := registry.Route{Host: "other.example.com", Kind: "instance", Status: "ready", Account: fwdOwner, App: "other"}
+	m := map[string]upstream{
+		"tenant.example.com": {route: tenant},
+		"other.example.com":  {route: other},
+	}
+	pa := m["tenant.example.com"]
+	pa.alias, pa.platformAlias = true, true
+	m["t.example.com"] = pa
+	m["front.example.com"] = upstream{
+		route: registry.Route{Host: "front.example.com", Kind: "instance", Status: "ready", Account: fwdOwner, App: "front"},
+		paths: map[string]string{"app": "t.example.com"},
+	}
+	if !purgeHostInTenancy(m, tenant, m["front.example.com"]) {
+		t.Error("admission refused the platform-alias target's instance")
+	}
+	if !purgeOwns(m, tenant, "front.example.com") {
+		t.Error("execution refused the platform-alias target's instance")
+	}
+	if purgeHostInTenancy(m, other, m["front.example.com"]) || purgeOwns(m, other, "front.example.com") {
+		t.Error("an app no prefix selects was admitted")
+	}
+}
+
+// An attached hostname's own path rows replace the map it inherits
+// (#1722: ti.to is one of thirteen names attached to Classic's route). On
+// the hub's fleet forward entry: the attached name routes by its own map,
+// its primary and a sibling attached name without rows keep the primary's,
+// and a row naming another app or account than the alias row's claim, or
+// the reserved segment, is not the alias's.
+func TestForwardAttachedNameOwnPathMap(t *testing.T) {
+	marketing, seenHost := hostEchoBackend(t, "marketing")
+	docs, _ := hostEchoBackend(t, "docs")
+	rec := &loginRecorder{}
+	hubURL, hub, _ := forwardHubAndBox(t, []registry.Route{
+		forwardRow("shop.example.com", "home", fwdOwner),
+		{Host: "marketing.example.com", Kind: "instance", Status: "ready", Addr: marketing.Listener.Addr().String(), Account: fwdOwner, App: "marketing"},
+		{Host: "docs.example.com", Kind: "static", Status: "ready", Addr: docs.Listener.Addr().String(), Account: fwdOwner, App: "docs"},
+	}, nil, rec)
+	for _, a := range []string{"ti.example.com", "api.example.com"} {
+		if err := hub.reg.UpsertAlias(registry.RouteAlias{Alias: a, Host: "shop.example.com", Account: fwdOwner, App: "shop"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range []registry.RoutePath{
+		{Host: "shop.example.com", Prefix: "status", Target: "marketing.example.com", Account: fwdOwner, App: "shop"},
+		{Host: "ti.example.com", Prefix: "home", Target: "marketing.example.com", Account: fwdOwner, App: "shop"},
+		{Host: "ti.example.com", Prefix: "docs", Target: "docs.example.com", Account: fwdOwner, App: "shop"},
+		{Host: "ti.example.com", Prefix: domains.ReservedPathPrefix, Target: "marketing.example.com", Account: fwdOwner, App: "shop"},
+		{Host: "api.example.com", Prefix: "home", Target: "marketing.example.com", Account: fwdOwner, App: "not-the-claim"},
+	} {
+		if err := hub.reg.UpsertPath(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := hub.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ host, path, want string }{
+		{"ti.example.com", "/home/pricing", "marketing"},
+		{"ti.example.com", "/docs/api", "docs"},
+		{"ti.example.com", "/status", "box"},    // its own map replaces the primary's
+		{"ti.example.com", "/.carlos/x", "box"}, // never the reserved segment
+		{"ti.example.com", "/events", "box"},
+		{"shop.example.com", "/status", "marketing"}, // the primary keeps its own
+		{"shop.example.com", "/home", "box"},         // and never gets the alias's
+		{"api.example.com", "/status", "marketing"},  // no rows of its own: inherits
+		{"api.example.com", "/home", "box"},          // another app's row is not its
+	} {
+		resp, got := fwdDo(t, hubURL, http.MethodGet, c.host, c.path, "", nil)
+		if resp.StatusCode != 200 || string(got) != c.want {
+			t.Errorf("GET %s%s: hub answered %d %q, want %q", c.host, c.path, resp.StatusCode, got, c.want)
+		}
+		if c.want == "marketing" && *seenHost != c.host {
+			t.Errorf("GET %s%s: marketing saw Host %q, want the request's", c.host, c.path, *seenHost)
+		}
+	}
+	body := []byte("password=right&next=%2Fhome")
+	if resp, got := fwdDo(t, hubURL, http.MethodPost, "ti.example.com", gate.LoginPath, "application/x-www-form-urlencoded", body); resp.StatusCode != 200 || string(got) != "box" {
+		t.Errorf("login on the attached name: hub answered %d %q, want the box", resp.StatusCode, got)
+	}
+	rec.take()
+}
+
+// attachAliasPaths binds an alias's own map to its CURRENT primary (Task 7
+// review P1-1, P1-2): a stale alias row whose primary is now another
+// account's or another app's keeps no map of its own, nor does an alias of
+// a link-forwarded primary.
+func TestAttachAliasPathsBindsToTheCurrentPrimary(t *testing.T) {
+	row := func(alias string) registry.RoutePath {
+		return registry.RoutePath{Host: alias, Prefix: "home", Target: "marketing.example.com", Account: fwdOwner, App: "shop"}
+	}
+	aliasOf := func(primary registry.Route, arm Arm) upstream {
+		return upstream{route: primary, alias: true, tenancy: tenancy{Arm: arm}}
+	}
+	mine := registry.Route{Host: "shop.example.com", Kind: "instance", Status: "ready", Account: fwdOwner, App: "shop"}
+	moved := registry.Route{Host: "shop.example.com", Kind: "instance", Status: "ready", Account: "someone-else", App: "shop"}
+	renamed := registry.Route{Host: "shop.example.com", Kind: "instance", Status: "ready", Account: fwdOwner, App: "other"}
+	m := map[string]upstream{
+		"ok.example.com":      aliasOf(mine, ArmSocket),
+		"fleet.example.com":   aliasOf(forwardRow("shop.example.com", "home", fwdOwner), ArmForward),
+		"moved.example.com":   aliasOf(moved, ArmSocket),
+		"renamed.example.com": aliasOf(renamed, ArmSocket),
+		"linked.example.com":  aliasOf(forwardRow("shop.example.com", "home", fwdOwner), ArmLink),
+	}
+	var aliases []registry.RouteAlias
+	var rows []registry.RoutePath
+	for host := range m {
+		aliases = append(aliases, registry.RouteAlias{Alias: host, Host: "shop.example.com", Account: fwdOwner, App: "shop"})
+		rows = append(rows, row(host))
+	}
+	attachAliasPaths(m, aliases, rows)
+	for host, want := range map[string]bool{
+		"ok.example.com": true, "fleet.example.com": true,
+		"moved.example.com": false, "renamed.example.com": false, "linked.example.com": false,
+	} {
+		if got := m[host].paths["home"] != ""; got != want {
+			t.Errorf("%s: own map installed = %v, want %v", host, got, want)
+		}
+	}
+}
+
+// End to end through the hub to the fleet box (Task 7 review P2): on the
+// box, where ti is an attached name of the local route, ti's own map selects
+// a gated local target; the box's gate judges the login whose next names it
+// (the hub passes it on whole); a sibling with no rows still inherits.
+func TestAttachedNameOwnMapOnTheFleetBox(t *testing.T) {
+	hashB, err := bcrypt.GenerateFromPassword([]byte("right"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, _ := hostEchoBackend(t, "the app")
+	private, _ := hostEchoBackend(t, "private")
+	status, _ := hostEchoBackend(t, "status")
+	hubURL, hub, box := forwardHubAndBox(t,
+		[]registry.Route{forwardRow("shop.example.com", "home", fwdOwner)},
+		[]registry.Route{
+			{Host: "shop.example.com", Kind: "instance", Status: "ready", Addr: app.Listener.Addr().String(), Account: fwdOwner, App: "shop"},
+			{Host: "private.example.com", Kind: "instance", Status: "ready", Addr: private.Listener.Addr().String(), Account: fwdOwner, App: "private", Gate: string(hashB)},
+			{Host: "status.example.com", Kind: "instance", Status: "ready", Addr: status.Listener.Addr().String(), Account: fwdOwner, App: "status"},
+		}, nil)
+	for _, e := range []*Edge{hub, box} {
+		for _, a := range []string{"ti.example.com", "api.example.com"} {
+			if err := e.reg.UpsertAlias(registry.RouteAlias{Alias: a, Host: "shop.example.com", Account: fwdOwner, App: "shop"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, p := range []registry.RoutePath{
+		{Host: "shop.example.com", Prefix: "status", Target: "status.example.com", Account: fwdOwner, App: "shop"},
+		{Host: "ti.example.com", Prefix: "private", Target: "private.example.com", Account: fwdOwner, App: "shop"},
+	} {
+		if err := box.reg.UpsertPath(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, e := range []*Edge{hub, box} {
+		if err := e.Reload(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct{ host, path, want string }{
+		{"api.example.com", "/status", "status"}, // no rows of its own: inherits
+		{"ti.example.com", "/status", "the app"}, // its own map replaces the inherited one
+		{"ti.example.com", "/events", "the app"},
+	} {
+		resp, got := fwdDo(t, hubURL, http.MethodGet, c.host, c.path, "", nil)
+		if resp.StatusCode != 200 || string(got) != c.want {
+			t.Errorf("GET %s%s: %d %q, want %q", c.host, c.path, resp.StatusCode, got, c.want)
+		}
+	}
+	if resp, _ := fwdDo(t, hubURL, http.MethodGet, "ti.example.com", "/private/x", "", nil); resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("GET ti /private/x without a cookie: %d, want the box gate's 401", resp.StatusCode)
+	}
+	resp, _ := fwdDo(t, hubURL, http.MethodPost, "ti.example.com", gate.LoginPath, "application/x-www-form-urlencoded", []byte("password=right&next=%2Fprivate%2Fx"))
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/private/x" || !hasGateCookie(resp) {
+		t.Errorf("login on ti with next=/private/x: %d to %q, want the box gate's 303 to /private/x with a cookie", resp.StatusCode, resp.Header.Get("Location"))
+	}
 }

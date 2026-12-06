@@ -59,6 +59,78 @@ func TestPrintStatusInstancesLabelsPlatformAndStatesItsLimits(t *testing.T) {
 	}
 }
 
+// TestPrintStatusInstancesShowsFleetAndWindow is #1716 on the CLI side:
+// a fleet box's row names its fleet beside its box (the copy), every row
+// carries its 48h mean/peak, the legend for those cells follows the table,
+// and a fleet the console could not read is named rather than silently
+// missing.
+func TestPrintStatusInstancesShowsFleetAndWindow(t *testing.T) {
+	rows := []statusInstanceRow{
+		{Box: "betty", Host: "app.example.com", Account: "cdef", App: "widgets",
+			CPU: f64(0.25), Mem: i64(1 << 20), CPUMean: f64(0.012), CPUPeak: f64(0.31), MemMean: i64(120 << 20), MemPeak: i64(310 << 20), RequestsPerHour: f64(693.84)},
+		{Fleet: "tito-production", Box: "box-a", Host: "tito-pro.bae.example.com", Account: "bae", App: "tito-pro",
+			CPU: f64(0.033), Mem: i64(2600 << 20)},
+	}
+	var buf bytes.Buffer
+	printStatusInstancesReport(&buf, rows, "", []string{"broken"}, nil)
+	out := buf.String()
+	for _, want := range []string{
+		"tito-production", "box-a", "tito-pro",
+		"0.012/0.310", "120MB/310MB", "694",
+		statusInstancesCopy.WindowNote,
+		fmt.Sprintf(statusInstancesCopy.FleetUnread, "broken"),
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	// A platform box's FLEET cell and a row with no 48h figures print as
+	// dashes, never as blanks or zeros.
+	lines := strings.Split(out, "\n")
+	if got, want := strings.Fields(lines[0]), strings.Fields(statusInstancesCopy.Header); strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("heading = %q, want the approved %q", lines[0], statusInstancesCopy.Header)
+	}
+	if !strings.HasPrefix(lines[1], "—") {
+		t.Errorf("platform row's fleet cell = %q, want a dash first", lines[1])
+	}
+	if !strings.Contains(lines[2], "—/—") || !strings.HasSuffix(strings.TrimSpace(lines[2]), "—") {
+		t.Errorf("row with no window figures = %q, want —/— cells", lines[2])
+	}
+}
+
+// TestPrintStatusInstancesQuotesControlBytes: a cell the console passes on
+// with a control byte in it prints quoted, so it cannot start a row or
+// move the cursor (#1716, review round 1).
+func TestPrintStatusInstancesQuotesControlBytes(t *testing.T) {
+	rows := []statusInstanceRow{{Fleet: "prod", Box: "box-a", Host: "x\nprod\tbox-a\tforged\x1b[2J", Unattributed: true}}
+	var buf bytes.Buffer
+	printStatusInstances(&buf, rows, "")
+	out := buf.String()
+	if strings.ContainsAny(out, "\t\x1b") || strings.Count(out, "\n") != 5 {
+		t.Errorf("control bytes reached the table:\n%q", out)
+	}
+	if !strings.Contains(out, `"x\nprod\tbox-a\tforged\x1b[2J"`) {
+		t.Errorf("want the host quoted:\n%s", out)
+	}
+}
+
+// TestPrintStatusInstancesNamesRefusedBoxes: a fleet box whose readings
+// were past the console's limits is named under the table, since some of
+// its hours are left out of the rows (#1716, stopping rule 2 option 1).
+func TestPrintStatusInstancesNamesRefusedBoxes(t *testing.T) {
+	rows := []statusInstanceRow{{Fleet: "prod", Box: "box-a", Host: "a.example.com", Account: "cdef", App: "w"}}
+	var buf bytes.Buffer
+	printStatusInstancesReport(&buf, rows, "", nil, []string{"prod/box-b"})
+	if want := fmt.Sprintf(statusInstancesCopy.BoxRefused, "prod/box-b"); !strings.Contains(buf.String(), want) {
+		t.Errorf("missing %q in:\n%s", want, buf.String())
+	}
+	buf.Reset()
+	printStatusInstancesReport(&buf, nil, "", nil, []string{"prod/box-\x1b[2J"})
+	if strings.Contains(buf.String(), "\x1b") {
+		t.Errorf("a control byte in a refused box's name reached the terminal: %q", buf.String())
+	}
+}
+
 // TestPrintStatusLayoutRendersSortedAndMarksStale pins the CLI table for
 // `carlos status --layout` (R21): the approved heading, byte for byte; rows
 // sorted by box then host regardless of the order the door answered in; and

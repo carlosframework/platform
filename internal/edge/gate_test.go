@@ -453,7 +453,7 @@ func TestOversizedLoginPostIs413AndSpendsNoAttempt(t *testing.T) {
 func TestGatedRouteCacheIsNeverConsultedBeforeTheGate(t *testing.T) {
 	e, srv, _, _ := gatedEdge(t, &fakeActivator{}, false)
 	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
-	e.cache.Put(CacheKey{Host: "gated.example.com", Method: "GET", Path: "/"}, "", &CachedResponse{
+	putServed(t, e, CacheKey{Host: "gated.example.com", Method: "GET", Path: "/"}, &CachedResponse{
 		StatusCode: 200, Header: http.Header{"Content-Type": {"text/plain"}}, Body: []byte("cached secret"),
 		StoredAt: time.Now(), TTL: time.Minute,
 	})

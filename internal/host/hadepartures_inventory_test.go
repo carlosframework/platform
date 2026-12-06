@@ -23,6 +23,13 @@ import (
 
 func departureInventoryRig(t *testing.T, withoutIndex ...bool) (*Controller, departureArm, release.Store, *provision.RecordView, string) {
 	t.Helper()
+	return departureInventoryRigBefore(t, nil, withoutIndex...)
+}
+
+// departureInventoryRigBefore is departureInventoryRig running before, when
+// set, after the rig's own full pass and before the departure enrolls.
+func departureInventoryRigBefore(t *testing.T, before func(departureArm, release.Store), withoutIndex ...bool) (*Controller, departureArm, release.Store, *provision.RecordView, string) {
+	t.Helper()
 	oldNudges := departureInventoryNudges
 	departureInventoryNudges = newInventoryNudger(time.Now)
 	t.Cleanup(func() { departureInventoryNudges = oldNudges })
@@ -82,6 +89,9 @@ func departureInventoryRig(t *testing.T, withoutIndex ...bool) (*Controller, dep
 	departureInventoryReconcile(t, a, s)
 	if inv := a.Inventory.Snapshot(); !inv.Complete || len(inv.Records) != 1 {
 		t.Fatalf("initial inventory: %+v", inv)
+	}
+	if before != nil {
+		before(a, s)
 	}
 	c, life, err := armHADepartures(t.Context(), a)
 	if err != nil {

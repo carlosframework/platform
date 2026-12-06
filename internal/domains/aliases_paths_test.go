@@ -613,3 +613,26 @@ func TestReconcileKeepsPathRowsOfAnUnreadClaim(t *testing.T) {
 		}
 	}
 }
+
+// TestReconcileDropsReservedPrefix (#1722): a map stored before the door
+// refused .carlos derives no row for it, on any box, so the edge's own
+// /.carlos/ pages are never sent to an app; the rest of the map derives.
+func TestReconcileDropsReservedPrefix(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	reg := aliasRegWith(t)
+	addRoute(t, reg, "ti.to", "tito", "classic")
+	addRoute(t, reg, "go.tito.io", "tito", "classic")
+	putClaim(t, s, Claim{
+		Host: "ti.to", Account: "tito", App: "classic", Route: "ti.to",
+		CreatedAt: "2026-09-03T00:00:00Z",
+		Paths:     map[string]string{ReservedPathPrefix: "go.tito.io", "paulca": "go.tito.io"},
+	})
+	if err := ReconcileAliases(ctx, s, reg, aliasNow(), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	got := pathsByPrefix(t, reg, "ti.to")
+	if _, ok := got[ReservedPathPrefix]; ok || got["paulca"] != "go.tito.io" || len(got) != 1 {
+		t.Fatalf("route_paths = %v, want only paulca", got)
+	}
+}

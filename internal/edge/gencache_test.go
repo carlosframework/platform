@@ -176,7 +176,8 @@ func TestGenerationsOffCachesUntagged(t *testing.T) {
 	e, act, _ := genFixture(t, false, true)
 	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
 	e.cache.Put(CacheKey{Host: "inst.example.com", Method: "GET", Path: "/p"}, "", &CachedResponse{
-		StatusCode: 200, Body: []byte("cached"), StoredAt: time.Now(), TTL: time.Minute})
+		StatusCode: 200, Body: []byte("cached"), StoredAt: time.Now(), TTL: time.Minute,
+		Served: servedIdentity(e.current()["inst.example.com"].route)})
 	act.switchTo("inst.example.com", GenInfo{Socket: "/nonexistent.sock", N: 9, Build: "v9"})
 	if got := serve(t, e, "http://inst.example.com/p").Body.String(); got != "cached" {
 		t.Fatalf("GET = %q, want the untagged cached body", got)

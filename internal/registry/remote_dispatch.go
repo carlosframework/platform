@@ -99,6 +99,7 @@ type remoteRequest struct {
 	W                 WildcardDomain
 	RDs               []RegionalDomain
 	Names             map[string]string // SetAccountNamespaces
+	EdgeRules         EdgeRulesRow      // SetEdgeRules, DeleteEdgeRules
 	P                 RoutePath
 	PathUpserts       []RoutePath // ApplyPaths
 	PathDeletes       [][2]string // ApplyPaths
@@ -170,6 +171,7 @@ type remoteResponse struct {
 	Times      map[string]int64
 	Hosts      []string
 	LinkSeen   map[string]LinkSeen
+	EdgeRules  []EdgeRulesRow // ListEdgeRules
 
 	// The home side of a link (homelink.go).
 	HomeLink     *HomeLink
@@ -531,7 +533,7 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 	case "EarliestTimers":
 		out.Times, err = r.EarliestTimers()
 	default:
-		err = errRemoteMethod
+		err = r.dispatchRemoteEdgeRules(ctx, q, &out)
 	}
 	return
 }

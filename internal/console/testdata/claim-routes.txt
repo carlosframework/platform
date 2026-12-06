@@ -98,6 +98,7 @@ route GET /api/cli/apps/{account}/{app}/domains/{host}
 route GET /api/cli/apps/{account}/{app}/domains/{host}/placements
 route GET /api/cli/apps/{account}/{app}/door-keys
 route GET /api/cli/apps/{account}/{app}/edge-refs/{code}
+route GET /api/cli/apps/{account}/{app}/edge-rules
 route GET /api/cli/apps/{account}/{app}/email
 route GET /api/cli/apps/{account}/{app}/email/events
 route GET /api/cli/apps/{account}/{app}/email/events/push
@@ -458,6 +459,7 @@ route PUT /api/cli/apps/{account}/{app}/region
 route PUT /api/cli/apps/{account}/{app}/sidecars-manifest
 route PUT /api/cli/apps/{account}/{app}/swap
 route PUT /api/cli/apps/{account}/{app}/telemetry
+route PUT /api/cli/apps/{account}/{app}/edge-rules
 route PUT /api/cli/apps/{account}/{app}/updates
 route PUT /api/cli/apps/{account}/{app}/version-target
 route PUT /api/cli/fleets/{account}/{fleet}/secrets-key

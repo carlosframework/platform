@@ -6,6 +6,7 @@ package console
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"html"
 	"net/http"
 	"regexp"
@@ -990,5 +991,49 @@ func TestDomainWithLiveTransferLinksItsCard(t *testing.T) {
 		if !strings.Contains(main, moving) || strings.Contains(main, "/purchases/") || strings.Contains(main, domainMoveCopy.Move) {
 			t.Errorf("member's %s: want Moving here, no card link, no move:\n%s", path, main)
 		}
+	}
+}
+
+// A domain page lists each address's published path map (#1722), sorted by
+// address then prefix, to every member, with the note naming the command
+// that changes it; a domain whose addresses have none shows no section.
+func TestDomainPageShowsPathRoutes(t *testing.T) {
+	fx, acct := adFixture(t, consoleFixtureOptions{})
+	adApp(t, fx, acct, "a")
+	adPutClaim(t, fx, domains.Claim{Schema: 1, Host: "example.org", Account: acct.Sqid, App: "a", Route: "r.a",
+		Paths: map[string]string{"home": "marketing.example.net", "docs": "docs.example.net", domains.ReservedPathPrefix: "marketing.example.net"}})
+	adPutClaim(t, fx, domains.Claim{Schema: 1, Host: "www.example.org", Account: acct.Sqid, App: "a", Route: "r.a"})
+	adClaim(t, fx, acct, "a", "plain.example.com")
+	c := adMember(t, fx, acct)
+
+	status, body := adGet(t, fx, c, acct, "/domains/example.org")
+	if status != http.StatusOK {
+		t.Fatalf("GET example.org = %d:\n%s", status, body)
+	}
+	main := mainOf(t, body)
+	_, section, ok := strings.Cut(main, "<h2>"+domainPathsCopy.Title+"</h2>")
+	if !ok {
+		t.Fatalf("no path routes section:\n%s", main)
+	}
+	section, _, _ = strings.Cut(section, "<h2>")
+	row := `<td><code>example.org</code></td>\s*<td><code>%s</code></td>\s*<td><code>%s</code></td>`
+	docs := regexp.MustCompile(fmt.Sprintf(row, "/docs", "docs.example.net")).FindStringIndex(section)
+	home := regexp.MustCompile(fmt.Sprintf(row, "/home", "marketing.example.net")).FindStringIndex(section)
+	if docs == nil || home == nil || docs[0] > home[0] {
+		t.Errorf("path routes lack /docs then /home for example.org:\n%s", section)
+	}
+	if strings.Contains(section, "/"+domains.ReservedPathPrefix) {
+		t.Errorf("the reserved segment, which routes nothing, is listed:\n%s", section)
+	}
+	if strings.Contains(section, "www.example.org") {
+		t.Errorf("an address with no map is listed:\n%s", section)
+	}
+	if !strings.Contains(section, "carlos domains paths") {
+		t.Errorf("no note naming the command:\n%s", section)
+	}
+
+	_, body = adGet(t, fx, c, acct, "/domains/example.com")
+	if strings.Contains(mainOf(t, body), domainPathsCopy.Title) {
+		t.Error("a domain with no path maps shows the section")
 	}
 }

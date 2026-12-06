@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -88,25 +89,65 @@ func (s *Store) StarredLifetimes(ctx context.Context, accountID int64, address s
 	return out, rows.Err()
 }
 
-// partitionApps splits the rows into the page's three lists, in their
-// given order. A star wins: a starred temporary app is listed under
-// Starred and keeps its ExpiresAt.
-func partitionApps(rows []appRow) (starred, regular, temporary []appRow) {
+// partitionApps splits the rows into the page's three lists. Temporary
+// apps keep their own list whatever their state, so the expiry stays in
+// view. Permanent apps that were never deployed go to a compact list of
+// their own. The deployed list puts the apps that need attention first,
+// then the viewer's starred apps, each group in its given order.
+func partitionApps(rows []appRow) (deployed, temporary, undeployed []appRow) {
+	var attention, starred, rest []appRow
 	for _, r := range rows {
 		switch {
-		case r.Starred:
-			starred = append(starred, r)
 		case !r.ExpiresAt.IsZero():
 			temporary = append(temporary, r)
+		case r.Verdict == "notdeployed":
+			undeployed = append(undeployed, r)
+		case r.Verdict == "attention":
+			attention = append(attention, r)
+		case r.Starred:
+			starred = append(starred, r)
 		default:
-			regular = append(regular, r)
+			rest = append(rest, r)
 		}
 	}
-	return starred, regular, temporary
+	deployed = append(append(attention, starred...), rest...)
+	return deployed, temporary, undeployed
+}
+
+// appSummaryItem is one count on the line above the lists. Verdict picks
+// the lamp (the chip-health tone); Text is the approved wording with the
+// count filled in.
+type appSummaryItem struct {
+	Verdict, Text string
+}
+
+// summarizeApps counts every app by verdict, in the order the line shows
+// them, and leaves out the counts that are zero.
+func summarizeApps(rows []appRow, c appListCopy) []appSummaryItem {
+	n := map[string]int{}
+	for _, r := range rows {
+		n[r.Verdict]++
+	}
+	count := func(tmpl string, k int) string { return strings.ReplaceAll(tmpl, "{n}", strconv.Itoa(k)) }
+	var out []appSummaryItem
+	if k := n["attention"]; k == 1 {
+		out = append(out, appSummaryItem{"attention", c.CountAttentionOne})
+	} else if k > 1 {
+		out = append(out, appSummaryItem{"attention", count(c.CountAttentionMany, k)})
+	}
+	for _, v := range []struct {
+		verdict, tmpl string
+	}{{"unknown", c.CountUnknown}, {"ok", c.CountDeployed}, {"notdeployed", c.CountNotDeployed}} {
+		if k := n[v.verdict]; k > 0 {
+			out = append(out, appSummaryItem{v.verdict, count(v.tmpl, k)})
+		}
+	}
+	return out
 }
 
 // fillAppLists marks p.Apps with the viewer's stars and each temporary
-// app's expiry, then fills the page's three lists from the rows q keeps.
+// app's expiry, then fills the page's three lists from the rows q keeps
+// and the count line from all of them.
 // p.Apps stays every live app, so the page can tell "no apps" from "no
 // matches".
 func (s *Server) fillAppLists(ctx context.Context, p *page, acct *Account, addr, q string) error {
@@ -133,7 +174,8 @@ func (s *Server) fillAppLists(ctx context.Context, p *page, acct *Account, addr,
 		}
 	}
 	p.AppFilter = appFilter(q)
-	p.StarredApps, p.RegularApps, p.TemporaryApps = partitionApps(filterApps(p.Apps, p.AppFilter))
+	p.DeployedApps, p.TemporaryApps, p.UndeployedApps = partitionApps(filterApps(p.Apps, p.AppFilter))
+	p.AppSummary = summarizeApps(p.Apps, approvedAppListCopy)
 	return nil
 }
 
@@ -300,3 +342,13 @@ func (s *Server) handleAppExtend(w http.ResponseWriter, r *http.Request) {
 	s.audit(acct, app, addr, "ttl", "set "+app+" to expire "+exp.UTC().Format("2006-01-02 15:04 UTC"))
 	back("ok", strings.NewReplacer("{app}", app, "{date}", exp.UTC().Format("2006-01-02 15:04 UTC")).Replace(approvedAppListRefusals.ExtendSuccess))
 }
+
+// appRowsView is one list on the account home with the page around it, so
+// the shared row template can reach the CSRF token, the filter and the copy.
+type appRowsView struct {
+	Page page
+	Rows []appRow
+}
+
+// RowsOf hands a list to the "app_rows" template.
+func (p page) RowsOf(rows []appRow) appRowsView { return appRowsView{Page: p, Rows: rows} }

@@ -40,3 +40,33 @@ func TestTerminationChildEnvironmentKeepsAWSSettings(t *testing.T) {
 		}
 	}
 }
+
+// Fable M1: what systemd hands the edge unit's own process (the notify
+// socket for its file-descriptor store, the passed descriptors) never
+// reaches a tenant's process, even if the agent still had it; an
+// instance's own file value of the same name is its own.
+func TestChildEnvDropsSystemdHandoff(t *testing.T) {
+	keys := []string{"NOTIFY_SOCKET", "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"}
+	for _, k := range keys {
+		t.Setenv(k, "agent-only")
+	}
+	t.Setenv("LISTEN_ADDR_KEPT", "kept")
+	env := childEnv(nil)
+	kept := false
+	for _, kv := range env {
+		if strings.HasSuffix(kv, "=agent-only") {
+			t.Fatal("handed to the child:", strings.SplitN(kv, "=", 2)[0])
+		}
+		kept = kept || kv == "LISTEN_ADDR_KEPT=kept"
+	}
+	if !kept {
+		t.Fatal("an unrelated variable was dropped")
+	}
+	found := false
+	for _, kv := range childEnv(map[string]string{"NOTIFY_SOCKET": "/app/own"}) {
+		found = found || kv == "NOTIFY_SOCKET=/app/own"
+	}
+	if !found {
+		t.Fatal("the instance's own NOTIFY_SOCKET value was dropped")
+	}
+}

@@ -8,7 +8,27 @@ import (
 
 type HAAdmission interface{ TenantAdmitted() bool }
 
-func (e *Edge) admissionRefuses(w http.ResponseWriter, r *http.Request, rt registry.Route) bool {
+// fleetArmAdmitted reports whether a row on arm skips this box's tenant
+// admission (hub HA spec §3.3): on the hub, a row served through a fleet's
+// or a link's channel (FleetServedArm) runs no tenant code here, so the
+// hub's own admission has nothing to protect. A group member never
+// exempts one; an admission without GroupMember is not a member.
+func (e *Edge) fleetArmAdmitted(arm Arm) bool {
+	if !e.hubArmed.Load() || !FleetServedArm(arm) {
+		return false
+	}
+	g, ok := e.tenantAdmission().(interface{ GroupMember() bool })
+	return !ok || !g.GroupMember()
+}
+
+// admissionRefuses answers r with the tenant-admission refusal and reports
+// true when this box's admission is closed to rt; arm is the dispatch arm rt
+// is served on (its tenancy's Arm), ArmNone where no fleet arm can reach.
+// A fleet-arm row on the hub is never refused here (fleetArmAdmitted).
+func (e *Edge) admissionRefuses(w http.ResponseWriter, r *http.Request, rt registry.Route, arm Arm) bool {
+	if e.fleetArmAdmitted(arm) {
+		return false
+	}
 	a := e.tenantAdmission()
 	if a == nil || a.TenantAdmitted() {
 		return false

@@ -51,6 +51,13 @@ func (m *homeMap) backhaulSuspect(box string, now time.Time) bool {
 // backhaulAlternative retains namespace authority while excluding a failed
 // box from service. All candidates belong to the destination's region view,
 // and a refreshed snapshot must still name the expected owner, class and target.
+//
+// A fleet claim (hub HA spec §3.3) takes the fleet candidate rule instead of
+// the holder view (boxInRegionSnapshot): another hub is a candidate when its
+// file is in the failed box's region and says fleet_serving, and the claim
+// has an address. Admission, headroom, data bucket and placement are tenant
+// holder checks; a booting hub, or one in a region with no headroom record,
+// still serves fleet names.
 func (m *homeMap) backhaulAlternative(host, failed string, expected backhaulOwner, now time.Time) (string, string, bool) {
 	if m == nil || m.self == "" {
 		return "", "", false
@@ -71,6 +78,10 @@ func (m *homeMap) backhaulAlternative(host, failed string, expected backhaulOwne
 	})
 	for i := range claims {
 		c := &claims[i]
+		if owner.Fleet {
+			c.Eligible = c.Eligible && c.Box != failed && fleetCandidate(snap, *c, failed)
+			continue
+		}
 		dial, valid := m.boxInRegionSnapshot(snap, c.Box, failed, now)
 		c.Eligible = c.Eligible && c.Box != failed && valid
 		c.Dial = dial
@@ -90,6 +101,24 @@ func (m *homeMap) backhaulAlternative(host, failed string, expected backhaulOwne
 		chosen = preferred
 	}
 	return chosen.Serving.Dial, chosen.Serving.Box, true
+}
+
+// fleetCandidate is the fleet candidate rule for c, a claim of a fleet
+// name (backhaulAlternative, which leaves failed's own claims out): c's
+// own file says fleet_serving and is in the region of failed's file,
+// which must name one, and c has a dial address (folded from the same
+// snapshot, which leaves this box's own file out).
+func fleetCandidate(snap *homeSnapshot, c edgesfile.NameClaim, failed string) bool {
+	f, ok := snap.files[c.Source]
+	if !ok || f.Box != c.Box || c.Dial == "" || !f.fleetServing() {
+		return false
+	}
+	for _, g := range snap.files {
+		if g.Box == failed {
+			return g.Region != "" && g.Region == f.Region
+		}
+	}
+	return false
 }
 
 // handoverAlternative checks the ref a handover answer from destination

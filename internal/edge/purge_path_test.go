@@ -1,8 +1,10 @@
 package edge
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/registry"
@@ -157,5 +159,90 @@ func TestPurgeHostOverrideRefusedWhenNoPrefixPointsAtTheRoute(t *testing.T) {
 
 	if !cached(e.cache, "ti.to", "/paulca/events/42", "") {
 		t.Fatal("a route no prefix points at purged ti.to — the exception is not scoped to the path target")
+	}
+}
+
+// TestCacheHitFollowsTheSelectedRoute (#1733): a front URL cached while a
+// prefix selected one app is a miss once the owner points the prefix at
+// another app. Without it the new app's visitors got the old app's page,
+// a gated app's included, until the entry's TTL ran out.
+func TestCacheHitFollowsTheSelectedRoute(t *testing.T) {
+	var oldCalls atomic.Int32
+	backendFor := func(body string) string {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if body == "old" {
+				oldCalls.Add(1)
+			}
+			w.Header().Set("Cache-Control", "public, max-age=300")
+			io.WriteString(w, body)
+		}))
+		t.Cleanup(ts.Close)
+		return ts.Listener.Addr().String()
+	}
+	reg := openReg(t)
+	for _, rt := range []registry.Route{
+		{Host: "ti.to", Account: "tenanta", App: "classic", Addr: backendFor("classic")},
+		{Host: "old.example", Account: "tenanta", App: "old", Addr: backendFor("old")},
+		{Host: "new.example", Account: "tenanta", App: "new", Addr: backendFor("new")},
+	} {
+		rt.Kind, rt.Status = "instance", "ready"
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	point := func(target string) {
+		t.Helper()
+		if err := reg.UpsertPath(registry.RoutePath{Host: "ti.to", Prefix: "home", Target: target, Account: "tenanta", App: "classic"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	point("old.example")
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
+	get := func() string {
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://ti.to/home/pricing", nil))
+		return rec.Body.String()
+	}
+	if got := get(); got != "old" {
+		t.Fatalf("first GET = %q, want old", got)
+	}
+	if !cached(e.cache, "ti.to", "/home/pricing", "") {
+		t.Fatal("fixture: the old app's page was not cached")
+	}
+	if got := get(); got != "old" || oldCalls.Load() != 1 {
+		t.Fatalf("second GET = %q with %d backend calls, want old from the cache (one call)", got, oldCalls.Load())
+	}
+	point("new.example")
+	if err := e.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if got := get(); got != "new" {
+		t.Fatalf("after the remap GET = %q, want new: the old app's cached page answered the new app's visitors", got)
+	}
+}
+
+// putServed seeds resp under key as the edge itself would have stored it:
+// stamped with the identity of the route e serves key.Host by (#1733), and
+// checked to be one the production lookup would replay for that route. A
+// test that proves a path BYPASSES the cache needs exactly that: a sentinel
+// the lookup would otherwise serve.
+func putServed(t *testing.T, e *Edge, key CacheKey, resp *CachedResponse) {
+	t.Helper()
+	up, ok := lookupIn(e.current(), key.Host)
+	if !ok {
+		t.Fatalf("fixture: no route for %s to stamp the sentinel with", key.Host)
+	}
+	resp.Served = servedIdentity(up.route)
+	e.cache.Put(key, "", resp)
+	target := "http://" + key.Host + key.Path
+	if key.RawQuery != "" {
+		target += "?" + key.RawQuery
+	}
+	if _, hit := e.cache.GetForRoute(key, httptest.NewRequest(key.Method, target, nil), resp.Served); !hit {
+		t.Fatalf("fixture: the sentinel for %s%s is not one the lookup would replay", key.Host, key.Path)
 	}
 }

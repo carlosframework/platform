@@ -517,7 +517,7 @@ func TestDemoAPIAliasIsolation(t *testing.T) {
 			io.WriteString(w, body)
 		}))
 		for _, host := range []string{demoAPISite, demoAPIConsole} {
-			e.cache.Put(CacheKey{Host: host, Method: "GET", Path: "/api/demo/jobs/a"}, "", &CachedResponse{StatusCode: 200, Header: http.Header{"Cache-Control": {"public"}}, Body: []byte("cached"), StoredAt: time.Now(), TTL: time.Hour})
+			putServed(t, e, CacheKey{Host: host, Method: "GET", Path: "/api/demo/jobs/a"}, &CachedResponse{StatusCode: 200, Header: http.Header{"Cache-Control": {"public"}}, Body: []byte("cached"), StoredAt: time.Now(), TTL: time.Hour})
 			for i := 0; i < 2; i++ {
 				w := demoAPIRequest(e, host, "GET", "/api/demo/jobs/a", http.Header{"Accept": {"text/markdown"}, "Accept-Encoding": {"gzip"}, "If-None-Match": {"*"}, "If-Modified-Since": {"Wed, 21 Oct 2015 07:28:00 GMT"}, "Range": {"bytes=0-1"}})
 				if w.Code != 200 || w.Body.String() != body || w.Header().Get("Content-Encoding") != "" {

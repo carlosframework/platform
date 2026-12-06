@@ -12,59 +12,14 @@
 <label for="app-filter">{{.AppListCopy.Filter}}</label>
 <input id="app-filter" name="q" type="search" value="{{.AppFilter}}" placeholder="{{.AppListCopy.FilterPlaceholder}}" autocomplete="off" aria-controls="app-lists">
 <button type="submit">{{.AppListCopy.Filter}}</button></form>
+{{if .AppSummary}}<div class="app-summary"><h2 class="visually-hidden">{{.AppListCopy.Summary}}</h2><p>{{range .AppSummary}}<span class="chip chip-health-{{.Verdict}}">{{.Text}}</span>{{end}}</p></div>{{end}}
 <div id="app-lists">
-{{if .StarredApps}}<section class="app-group" data-app-group><h2>{{.AppListCopy.Starred}}</h2><div class="tablewrap app-list"><table role="table">
-  <tr class="app-head" role="row"><th role="columnheader" scope="col">App</th><th role="columnheader" scope="col">Running at</th><th role="columnheader" scope="col">{{$.RegionCopy.PickerLabel}}</th><th role="columnheader" scope="col">Health</th><th role="columnheader" scope="col">{{$.StatusCopy.ObservedLabel}}</th><th role="columnheader" scope="col">{{$.AppListCopy.Expires}}</th></tr>
-{{range .StarredApps}}
-  <tr role="row" data-app-row data-app-name="{{.App}}" data-app-host="{{.URL}}">
-    <td role="cell" class="app-name"><div class="app-name-line"><form class="app-star" method="post" action="{{$.Base}}/apps/{{.App}}/star">
-      <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="q" value="{{$.AppFilter}}">
-      <input type="hidden" name="starred" value="{{if .Starred}}false{{else}}true{{end}}">
-      <button class="linkish" type="submit" aria-label="{{if .Starred}}{{$.AppListCopy.Unstar}}{{else}}{{$.AppListCopy.Star}}{{end}}" aria-pressed="{{.Starred}}"> {{icon "star"}}</button>
-    </form><a href="{{$.Nav}}/apps/{{.App}}">{{template "app_mark" .App}}<span class="app-label">{{.App}}</span></a></div></td>
-    <td role="cell" class="app-host">{{if .URL}}<a href="https://{{.URL}}">{{.URL}}</a>{{else}}—{{end}}</td>
-    <td role="cell" class="app-region">{{if .ServedFrom}}{{.ServedFrom}}{{else if .Region.Known}}{{.Region.Text}}{{range .Elsewhere}}<br><span class="small">{{.Line}}</span>{{end}}{{else}}—{{end}}</td>
-    <td role="cell" class="app-health"><span class="chip chip-health-{{.Verdict}}">{{.VerdictLabel}}</span></td>
-    <td role="cell" class="app-observed{{if not (or .Deployment.Mixed .Deployment.UniformVersion .CanaryN)}} app-empty{{end}}"><span class="app-meta-label">{{$.StatusCopy.ObservedLabel}}</span>{{if .Deployment.Mixed}}{{$.StatusCopy.Mixed}}{{else if .Deployment.UniformVersion}}<code>{{.Deployment.UniformVersion}}</code>{{else}}—{{end}}{{if .CanaryN}} <span class="chip chip-canary">{{.CanaryN}} test version{{if ne .CanaryN 1}}s{{end}}</span>{{end}}</td>
-    <td role="cell" class="app-expiry{{if .ExpiresAt.IsZero}} app-empty{{end}}"><span class="app-meta-label">{{$.AppListCopy.Expires}}</span>{{if not .ExpiresAt.IsZero}}<time datetime="{{.ExpiresAt.Format "2006-01-02T15:04:05Z07:00"}}">{{fmtTime .ExpiresAt}}</time>
-    {{else}}—{{end}}</td>
-  </tr>
-{{end}}</table></div></section>{{end}}
-{{if .RegularApps}}<section class="app-group" data-app-group><h2>{{.AppListCopy.Regular}}</h2><div class="tablewrap app-list"><table role="table">
-  <tr class="app-head" role="row"><th role="columnheader" scope="col">App</th><th role="columnheader" scope="col">Running at</th><th role="columnheader" scope="col">{{$.RegionCopy.PickerLabel}}</th><th role="columnheader" scope="col">Health</th><th role="columnheader" scope="col">{{$.StatusCopy.ObservedLabel}}</th><th role="columnheader" scope="col">{{$.AppListCopy.Expires}}</th></tr>
-{{range .RegularApps}}
-  <tr role="row" data-app-row data-app-name="{{.App}}" data-app-host="{{.URL}}">
-    <td role="cell" class="app-name"><div class="app-name-line"><form class="app-star" method="post" action="{{$.Base}}/apps/{{.App}}/star">
-      <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="q" value="{{$.AppFilter}}">
-      <input type="hidden" name="starred" value="{{if .Starred}}false{{else}}true{{end}}">
-      <button class="linkish" type="submit" aria-label="{{if .Starred}}{{$.AppListCopy.Unstar}}{{else}}{{$.AppListCopy.Star}}{{end}}" aria-pressed="{{.Starred}}"> {{icon "star"}}</button>
-    </form><a href="{{$.Nav}}/apps/{{.App}}">{{template "app_mark" .App}}<span class="app-label">{{.App}}</span></a></div></td>
-    <td role="cell" class="app-host">{{if .URL}}<a href="https://{{.URL}}">{{.URL}}</a>{{else}}—{{end}}</td>
-    <td role="cell" class="app-region">{{if .ServedFrom}}{{.ServedFrom}}{{else if .Region.Known}}{{.Region.Text}}{{range .Elsewhere}}<br><span class="small">{{.Line}}</span>{{end}}{{else}}—{{end}}</td>
-    <td role="cell" class="app-health"><span class="chip chip-health-{{.Verdict}}">{{.VerdictLabel}}</span></td>
-    <td role="cell" class="app-observed{{if not (or .Deployment.Mixed .Deployment.UniformVersion .CanaryN)}} app-empty{{end}}"><span class="app-meta-label">{{$.StatusCopy.ObservedLabel}}</span>{{if .Deployment.Mixed}}{{$.StatusCopy.Mixed}}{{else if .Deployment.UniformVersion}}<code>{{.Deployment.UniformVersion}}</code>{{else}}—{{end}}{{if .CanaryN}} <span class="chip chip-canary">{{.CanaryN}} test version{{if ne .CanaryN 1}}s{{end}}</span>{{end}}</td>
-    <td role="cell" class="app-expiry{{if .ExpiresAt.IsZero}} app-empty{{end}}"><span class="app-meta-label">{{$.AppListCopy.Expires}}</span>{{if not .ExpiresAt.IsZero}}<time datetime="{{.ExpiresAt.Format "2006-01-02T15:04:05Z07:00"}}">{{fmtTime .ExpiresAt}}</time>
-    {{else}}—{{end}}</td>
-  </tr>
-{{end}}</table></div></section>{{end}}
-{{if .TemporaryApps}}<section class="app-group" data-app-group><h2>{{.AppListCopy.Temporary}}</h2><div class="tablewrap app-list"><table role="table">
-  <tr class="app-head" role="row"><th role="columnheader" scope="col">App</th><th role="columnheader" scope="col">Running at</th><th role="columnheader" scope="col">{{$.RegionCopy.PickerLabel}}</th><th role="columnheader" scope="col">Health</th><th role="columnheader" scope="col">{{$.StatusCopy.ObservedLabel}}</th><th role="columnheader" scope="col">{{$.AppListCopy.Expires}}</th></tr>
-{{range .TemporaryApps}}
-  <tr role="row" data-app-row data-app-name="{{.App}}" data-app-host="{{.URL}}">
-    <td role="cell" class="app-name"><div class="app-name-line"><form class="app-star" method="post" action="{{$.Base}}/apps/{{.App}}/star">
-      <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="q" value="{{$.AppFilter}}">
-      <input type="hidden" name="starred" value="{{if .Starred}}false{{else}}true{{end}}">
-      <button class="linkish" type="submit" aria-label="{{if .Starred}}{{$.AppListCopy.Unstar}}{{else}}{{$.AppListCopy.Star}}{{end}}" aria-pressed="{{.Starred}}"> {{icon "star"}}</button>
-    </form><a href="{{$.Nav}}/apps/{{.App}}">{{template "app_mark" .App}}<span class="app-label">{{.App}}</span></a></div></td>
-    <td role="cell" class="app-host">{{if .URL}}<a href="https://{{.URL}}">{{.URL}}</a>{{else}}—{{end}}</td>
-    <td role="cell" class="app-region">{{if .ServedFrom}}{{.ServedFrom}}{{else if .Region.Known}}{{.Region.Text}}{{range .Elsewhere}}<br><span class="small">{{.Line}}</span>{{end}}{{else}}—{{end}}</td>
-    <td role="cell" class="app-health"><span class="chip chip-health-{{.Verdict}}">{{.VerdictLabel}}</span></td>
-    <td role="cell" class="app-observed{{if not (or .Deployment.Mixed .Deployment.UniformVersion .CanaryN)}} app-empty{{end}}"><span class="app-meta-label">{{$.StatusCopy.ObservedLabel}}</span>{{if .Deployment.Mixed}}{{$.StatusCopy.Mixed}}{{else if .Deployment.UniformVersion}}<code>{{.Deployment.UniformVersion}}</code>{{else}}—{{end}}{{if .CanaryN}} <span class="chip chip-canary">{{.CanaryN}} test version{{if ne .CanaryN 1}}s{{end}}</span>{{end}}</td>
-    <td role="cell" class="app-expiry{{if .ExpiresAt.IsZero}} app-empty{{end}}"><span class="app-meta-label">{{$.AppListCopy.Expires}}</span>{{if not .ExpiresAt.IsZero}}<time datetime="{{.ExpiresAt.Format "2006-01-02T15:04:05Z07:00"}}">{{fmtTime .ExpiresAt}}</time>
-    {{else}}—{{end}}</td>
-  </tr>
-{{end}}</table></div></section>{{end}}
-</div><p id="app-no-matches" role="status" {{if or .StarredApps .RegularApps .TemporaryApps}}hidden{{end}}>{{.AppListCopy.NoMatches}}</p>
+{{if .DeployedApps}}<section class="app-group" data-app-group><h2>{{.AppListCopy.Deployed}}</h2><div class="tablewrap app-list"><ul role="list">{{template "app_rows" ($.RowsOf .DeployedApps)}}</ul></div></section>{{end}}
+{{if .TemporaryApps}}<section class="app-group" data-app-group><h2>{{.AppListCopy.Temporary}}</h2><div class="tablewrap app-list"><ul role="list">{{template "app_rows" ($.RowsOf .TemporaryApps)}}</ul></div></section>{{end}}
+{{if .UndeployedApps}}<section class="app-group" data-app-group><h2>{{.AppListCopy.NotDeployed}}</h2><ul class="app-undeployed" role="list">
+{{range .UndeployedApps}}<li data-app-row data-app-name="{{.App}}" data-app-host="{{.URL}}"><a href="{{$.Nav}}/apps/{{.App}}">{{template "app_mark" .App}}<span class="app-label">{{.App}}</span></a>{{if .URL}}<a class="small app-undeployed-host" href="https://{{.URL}}">{{.URL}}</a>{{end}}{{if .CanaryN}}<span class="chip chip-canary">{{.CanaryN}} test version{{if ne .CanaryN 1}}s{{end}}</span>{{end}}</li>
+{{end}}</ul><p class="small">{{.AppListCopy.NotDeployedHelp}}</p></section>{{end}}
+</div><p id="app-no-matches" role="status" {{if or .DeployedApps .TemporaryApps .UndeployedApps}}hidden{{end}}>{{.AppListCopy.NoMatches}}</p>
 {{else}}
   <h1>Welcome to {{.ConsoleName}}</h1>
 </div>
@@ -81,65 +36,79 @@
 .app-filter label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .app-filter input { flex: 1; min-width: 0; width: auto; max-width: none; box-sizing: border-box; min-height: 40px; font-size: 16px; }
 .app-filter button { flex-shrink: 0; width: auto; margin: 0; min-height: 40px; padding: 8px 12px; font-size: 13px; }
-.app-group { margin: 1.5rem 0; }.app-group h2 { margin: 0 0 .5rem; }
-.app-star { display: inline; margin-right: .5rem; }.app-star button { background: none; border: 0; color: var(--accent); padding: .4rem; }
+.app-group { margin: 1.5rem 0; } .app-group h2 { margin: 0 0 .5rem; }
+
+/* Status words: a lamp and a word, never a pill, so they never wrap. The
+   lamps come from the chip-health set in console_chrome.html. */
+.app-summary p { display: flex; flex-wrap: wrap; gap: .25rem 1.5rem; margin: 0 0 .5rem; }
+.app-summary .chip, .app-list .app-health .chip { display: inline-flex; align-items: center; margin: 0; padding: 0; border: 0; border-radius: 0; background: none; white-space: nowrap; font: 400 .85rem/1.5 var(--sans); }
+.app-summary .chip { font-size: .95rem; }
+.app-summary .chip-health-attention, .app-list .app-health .chip-health-attention { color: var(--warn, #a6790f); font-weight: 600; }
+.app-summary .chip-health-attention::before, .app-list .app-health .chip-health-attention::before { background: var(--warn, #a6790f); }
+
+.app-list > ul { list-style: none; margin: 0; padding: 0; }
+.app-row { position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 0 .75rem; padding: .6rem 1rem .6rem .25rem; border-top: 1px solid var(--rule); }
+.app-row:first-child { border-top: 0; }
+.app-row-attention { background: color-mix(in srgb, var(--warn, #a6790f) 9%, transparent); }
+@media (hover: hover) { .app-row:has(.app-name:hover) { background: var(--accent-soft); } }
+.app-star { margin: 0; position: relative; z-index: 2; }
+.app-star button { display: grid; place-items: center; min-width: 44px; min-height: 44px; padding: 0; background: none; border: 0; color: var(--accent); }
 .app-star button[aria-pressed="true"] svg { fill: currentColor; }
-.app-star button:focus-visible { outline: 2px solid var(--accent); }.app-extend { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .5rem; }.app-extend select { width: auto; }.app-group time { white-space: nowrap; }
-.app-meta-label { display: none; }
+.app-star button:focus-visible { outline: 2px solid var(--accent); }
+.app-who { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 0 .75rem; min-width: 0; }
+.app-who .app-mark { grid-row: span 2; }
+.app-name { font-weight: 600; font-size: 1.05rem; text-decoration: none; overflow-wrap: anywhere; }
+.app-name::after { content: ""; position: absolute; inset: 0; z-index: 1; }
+.app-name:focus-visible { outline: none; }
+.app-name:focus-visible::after { outline: 2px solid var(--accent); outline-offset: -2px; }
+.app-sub { font-size: .85rem; color: var(--muted); overflow-wrap: anywhere; }
+.app-sub:empty { display: none; }
+.app-sub a { position: relative; z-index: 2; color: var(--muted); }
+.app-sub time { white-space: nowrap; }
+.app-facts { display: grid; grid-template-columns: 10.5rem 9rem 13.5rem; align-items: center; gap: 1rem; font-size: .85rem; color: var(--muted); }
+.app-facts > * { min-width: 0; }
+.app-facts .app-region { overflow-wrap: anywhere; }
+.app-facts .app-observed { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: .3rem; }
+.app-facts code { overflow-wrap: anywhere; white-space: normal; }
+.app-facts .app-observed code { font-size: .8rem; }
+.app-facts .chip-canary { margin: 0; }
+.app-facts .small { display: block; }
 
-.app-list .app-meta-label { display: none; }
-.app-list tr[data-app-row] { position: relative; }
-.app-list .app-name a { display: inline-flex; align-items: center; gap: 0.65rem; max-width: 100%; min-height: 44px; }
-.app-name-line { display: flex; align-items: center; min-width: 0; }
-.app-name-line .app-star { flex: none; }
-.app-name-line > a { min-width: 0; }
-.app-label { min-width: 0; overflow-wrap: anywhere; }
-.app-list .app-name a::after { content: ""; position: absolute; inset: 0; z-index: 1; border-radius: var(--rst-radius-sm); }
-.app-list .app-name a:focus-visible { outline: none; }
-.app-list .app-name a:focus-visible::after { outline: 2px solid var(--accent); outline-offset: -2px; }
-.app-list .app-host a { position: relative; z-index: 2; }
-@media (hover: hover) {
-  .app-list tr[data-app-row]:has(.app-name a:hover) { background: var(--accent-soft); }
-}
-@media (max-width: 800px) {
-.tablewrap.app-list .app-mark { width: 2.75rem; height: 2.75rem; font-size: 1.25rem; }
-.tablewrap.app-list { overflow: visible; }
-.tablewrap.app-list > table { display: block; width: 100%; margin: 0; }
-.tablewrap.app-list > table > tbody { display: block; }
-.tablewrap.app-list tr.app-head { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-.tablewrap.app-list tr[data-app-row] { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-areas: "name name" "host host" "health region" "observed observed" "expiry expiry"; gap: 4px 12px; padding: 12px 16px; border-bottom: 1px solid var(--rule); }
-.tablewrap.app-list > table > tbody > tr[data-app-row]:last-child { border-bottom: 0; }
-.tablewrap.app-list > table tr[data-app-row] > td { display: block; min-width: 0; margin: 0; padding: 0; border: 0; overflow-wrap: anywhere; white-space: normal; }
-.tablewrap.app-list > table tr[data-app-row] > td.app-name { grid-area: name; padding-left: 0; font-size: 17px; line-height: 24px; font-weight: 600; }
-.tablewrap.app-list td.app-name a { display: inline-flex; align-items: center; gap: 0.65rem; max-width: 100%; min-height: 44px; overflow-wrap: anywhere; }
-.tablewrap.app-list td.app-host a { display: inline-flex; align-items: center; max-width: 100%; min-height: 44px; overflow-wrap: anywhere; }
-.tablewrap.app-list td.app-name a { font-size: 17px; font-weight: 600; text-decoration: none; }
-.tablewrap.app-list > table tr[data-app-row] > td.app-host { grid-area: host; font-size: 13px; line-height: 1.4; color: var(--muted); }
-.tablewrap.app-list > table tr[data-app-row] > td.app-health { grid-area: health; align-self: center; font-size: 12px; line-height: 20px; }
-.tablewrap.app-list .app-health .chip { display: inline-flex; align-items: center; max-width: 100%; margin: 0; padding: 0; border: 0; border-radius: 0; background: none; font: 400 12px/20px var(--sans); }
-.tablewrap.app-list .app-health .chip::before { flex: none; margin: 0 6px 0 0; }
-.tablewrap.app-list .app-health .chip-health-attention { color: var(--warn, #a6790f); }
-.tablewrap.app-list .app-health .chip-health-attention::before { background: var(--warn, #a6790f); }
-.tablewrap.app-list > table tr[data-app-row] > td.app-region { grid-area: region; align-self: center; justify-self: end; text-align: right; font-size: 12px; line-height: 20px; color: var(--muted); }
-.tablewrap.app-list > table tr[data-app-row] > td.app-observed { grid-area: observed; font-size: 12px; line-height: 20px; }
-.tablewrap.app-list .app-meta-label { display: inline; margin-right: 6px; font-size: 12px; color: var(--muted); }
-.tablewrap.app-list > table tr[data-app-row] > td.app-empty { display: none; }
-}
+.app-undeployed { display: flex; flex-wrap: wrap; gap: .5rem; margin: 0; padding: 0; list-style: none; }
+.app-undeployed li { display: flex; align-items: center; gap: .4rem; max-width: 100%; min-width: 0; }
+.app-undeployed .app-label, .app-undeployed-host { min-width: 0; overflow-wrap: anywhere; }
+.app-undeployed a { max-width: 100%; display: inline-flex; align-items: center; gap: .5rem; min-height: 44px; box-sizing: border-box; padding: .3rem .75rem .3rem .3rem; border: 1px solid var(--rule); border-radius: .75rem; text-decoration: none; }
+.app-undeployed a:hover { background: var(--accent-soft); }
+.app-undeployed .app-mark { width: 1.75rem; height: 1.75rem; font-size: .85rem; box-shadow: none; }
+.app-undeployed + .small { margin: .4rem 0 0; }
 
-.app-list .app-star, .app-list .app-extend { position: relative; z-index: 2; }
-.app-list .app-star button { min-width: 44px; min-height: 44px; }
 @media (max-width: 800px) {
-.app-group { margin: 20px 0 0; }
-.app-group h2 { font-size: 14px; line-height: 20px; margin: 0 0 4px; }
-.tablewrap.app-list > table tr[data-app-row] > td.app-name { padding-right: 48px; }
-.app-list .app-star { position: absolute; right: 8px; top: 12px; margin: 0; }
-.app-list .app-star button { display: grid; place-items: center; width: 44px; height: 44px; padding: 0; margin: 0; }
-.app-list .app-star svg { width: 18px; height: 18px; }
-.tablewrap.app-list > table tr[data-app-row] > td.app-expiry { grid-area: expiry; font-size: 13px; line-height: 20px; }
-.app-list .app-expiry time { white-space: normal; }
-.app-list .app-extend { max-width: 100%; margin-top: 6px; }
-.app-list .app-extend select, .app-list .app-extend button { min-height: 44px; font-size: 13px; padding: 0 12px; max-width: 100%; box-sizing: border-box; }
+  .app-group { margin: 20px 0; }
+  .app-row { grid-template-columns: minmax(0, 1fr) auto; padding: .6rem .25rem .6rem 1rem; }
+  .app-row .app-star { grid-column: 2; grid-row: 1; }
+  .app-who { grid-column: 1; grid-row: 1; }
+  .app-who .app-mark { width: 2.75rem; height: 2.75rem; font-size: 1.25rem; }
+  .app-facts { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: .25rem .9rem; padding: .25rem 0 0 3.5rem; }
+  .app-facts .app-observed { justify-content: flex-start; }
+  .app-sub a { display: inline-flex; align-items: center; min-height: 44px; }
+  .app-facts > :empty { display: none; }
 }
 </style>
 
 {{template "bottom" .}}{{end}}
+
+{{define "app_rows"}}{{$p := .Page}}{{range .Rows}}<li class="app-row{{if eq .Verdict "attention"}} app-row-attention{{end}}" data-app-row data-app-name="{{.App}}" data-app-host="{{.URL}}">
+  <form class="app-star" method="post" action="{{$p.Base}}/apps/{{.App}}/star">
+    <input type="hidden" name="csrf" value="{{$p.CSRF}}"><input type="hidden" name="q" value="{{$p.AppFilter}}">
+    <input type="hidden" name="starred" value="{{if .Starred}}false{{else}}true{{end}}">
+    <button class="linkish" type="submit" aria-label="{{if .Starred}}{{$p.AppListCopy.Unstar}}{{else}}{{$p.AppListCopy.Star}}{{end}}" aria-pressed="{{.Starred}}">{{icon "star"}}</button>
+  </form>
+  <div class="app-who">{{template "app_mark" .App}}<a class="app-name" href="{{$p.Nav}}/apps/{{.App}}"><span class="app-label">{{.App}}</span></a>
+    <span class="app-sub">{{if .URL}}<a href="https://{{.URL}}">{{.URL}}</a>{{end}}{{if not .ExpiresAt.IsZero}}{{if .URL}} · {{end}}{{$p.AppListCopy.ExpiresBefore}}<time datetime="{{.ExpiresAt.Format "2006-01-02T15:04:05Z07:00"}}">{{fmtTime .ExpiresAt}}</time>{{$p.AppListCopy.ExpiresAfter}}{{end}}</span></div>
+  <div class="app-facts">
+    <span class="app-health"><span class="chip chip-health-{{.Verdict}}">{{.VerdictLabel}}</span></span>
+    <span class="app-region">{{if or .ServedFrom .Region.Known}}<span class="visually-hidden">{{$p.RegionCopy.PickerLabel}}</span> {{end}}{{if .ServedFrom}}{{.ServedFrom}}{{else if .Region.Known}}{{.Region.Text}}{{range .Elsewhere}}<span class="small">{{.Line}}</span>{{end}}{{end}}</span>
+    <span class="app-observed">{{if or .Deployment.Mixed .Deployment.UniformVersion}}<span class="visually-hidden">{{$p.StatusCopy.ObservedLabel}}</span> {{end}}{{if .Deployment.Mixed}}{{$p.StatusCopy.Mixed}}{{else if .Deployment.UniformVersion}}<code>{{.Deployment.UniformVersion}}</code>{{end}}{{if .CanaryN}}<span class="chip chip-canary">{{.CanaryN}} test version{{if ne .CanaryN 1}}s{{end}}</span>{{end}}</span>
+  </div>
+</li>
+{{end}}{{end}}

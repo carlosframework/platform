@@ -1,0 +1,120 @@
+# Review brief: branch fix/1716-fleet-instance-metrics, round 2 of 3
+
+Repo carlos/platform, branch `fix/1716-fleet-instance-metrics`.
+Under review: the diff `origin/main..fix/1716-fleet-instance-metrics`
+at this brief's commit (base 1693bf61c). Round 1 was at 18e2c597a; the
+round-1 fixes are the commit this brief is in.
+Authorities, merged on main: `internal/console/apistatusinstances.go` and
+`internal/console/usageattrib.go` (their package comments: the operator
+door's gate and the #390 attribution rule),
+`docs/superpowers/notes/remote-instance-metrics.md`, and
+`internal/host/agent.go`'s `resolveStatusPrefix` (fleet boxes publish under
+`fleets/<fleet>/`). Issue: `amadan discuss show carlos/platform 1716`.
+
+You are an independent reviewer. Read the diff, then the code it
+touches and calls, and check every claim in its comments against that
+code.
+
+## What the change does
+
+`carlos status --instances` (operator-only console door
+`GET /api/cli/status/instances`) listed only platform boxes, because
+`LoadMetrics` reads only the root `metrics/boxes/`, while fleet boxes
+publish under `fleets/<fleet>/metrics/boxes/`. The branch adds a separate
+sweep of each registered fleet's prefix, for this door only
+(`internal/console/fleetmetrics.go`), with its own cache; adds a FLEET
+column, a 48h mean/peak per row, and requests per hour from the
+per-instance usage days; and updates the CLI table, help text, golden
+file and the census chain.
+
+## Fixed: do not re-argue
+
+- Design accepted by Paul's delegate (carlos-infrastructure-e7, 2026-12-05):
+  a fleet box's reading counts as an account's only when that account owns
+  the fleet; the box's own overhead (unit matching no instance) is the
+  fleet owner's; FLEET column; the operator dashboard (`/fleet/metrics`),
+  alerts and owner app pages stay root-only and unchanged; the owner
+  Running tab's per-copy rows are a later PR.
+- CLI copy (`statusInstancesCopy`, `statusUsage`): approved by Luna review
+  under Paul's delegation. Do not copy-edit it.
+
+## What to check
+
+1. Trust boundary: a fleet box is customer hardware and writes any tag and
+   any unit name under its prefix. Can any fleet-box input put a row under
+   an account that does not own that fleet, or under the platform's ops
+   account, or let the `--account` filter show one account's rows for
+   another? (`fleetStatusRow`, `usageAttribution.attribute`,
+   `statusRequestRates`.)
+2. No leak into other readers: does anything the fleet sweep reads or
+   caches reach `LoadMetrics`, the dashboard, alerts, owner pages or the
+   economics passes? Is the refactor of `sweepBox`/`discoverChunks`/
+   `discoverBoxes` into `sweepBoxIn`/`discoverChunksIn`/`discoverBoxesIn`
+   behaviour-preserving for the root path, including the #336 ETag chunk
+   cache and the new `errors.ErrUnsupported` fallback?
+3. Cache correctness: `fleetMetricsCache` (mutex held across the sweep,
+   keyed by the fleet list, per-fleet chunk caches). Races, stale entries
+   when a fleet is deleted or changes owner, a hung store, a panic.
+4. Cost: bucket requests per call (fleet listings, chunk GETs, the two
+   usage-day GETs per box/account/app) against the S3 request budget work
+   in #336. Is anything unbounded?
+5. Correctness of `unitWindowStats` (tag filtering, NaN/-1 handling) and
+   `statusRequestRates` (window, missing objects, key safety: fleet names
+   and boxes reach `usage.InstanceDayKey` and a prefix).
+6. Census (you are the cross-family census reviewer under AGENTS.md "The
+   census"): card `docs/superpowers/notes/census-proposal-1716-fleet-instance-metrics.md`.
+   Give a verdict for the unit `cli.go const statusUsage` and the
+   re-pinned envelope `.`; read every changed function in the root
+   package (`status_instances.go`, `cli.go`).
+
+## Round 2
+
+Earlier rounds: round 1 at 18e2c597a,
+`docs/superpowers/reviews/REVIEW-1716-fleet-instance-metrics-R1-astra.md`
+and `...-R1-fable.md`; what was done is in
+`docs/superpowers/reviews/REVIEW-FINDINGS-1716-fleet-instance-metrics-R1.md`.
+The round number counts every earlier review of this change.
+
+First give one line per P1 and P2 from round 1 (both reviewers' files):
+resolved, partly, or not. Carry every unresolved or partly resolved
+finding forward at its current severity, then add new findings. The
+verdict covers everything outstanding, earlier rounds included. Round 1's
+P3s are on the follow-up list in the findings file; do not raise them
+again. All round-1 findings are one fault family (untrusted fleet-box
+input must not affect rows, availability or cost outside its own fleet):
+a new finding in that family is the second round in it (stopping rule 2),
+so say so.
+
+Also re-check the census after the fixes: the root package changed
+again (`status_instances.go`: `textCell`), re-pinned in the same overlay.
+
+## Severity
+
+- **P1**: unsafe, would not compile, a test fails, or it would not work.
+  Blocks merge.
+- **P2**: wrong or missing. Fixed without reopening this review. (The
+  census, and review of any newly changed security, root, termination
+  or production-storage behaviour, still check the fix; see AGENTS.md,
+  "Stopping rules".)
+- **P3**: clarity or polish. Goes on a follow-up list; never a reason for
+  another round.
+
+A P1 states its failure scenario and the evidence (file:line). Do not
+raise a P2 to P1 to keep the review open.
+
+## Output
+
+Findings ranked P1, P2, P3. Each gives the section or task, the problem,
+the evidence (file:line, verified), the failure scenario, a concrete
+fix and the invariant or trust boundary it breaks (that is its fault
+family). Then the census verdict per unit and envelope, citing the lines
+read. End with exactly one verdict:
+
+- **READY**: no P1 and no P2.
+- **READY AFTER FIXES**: no P1. The listed P2s are fixed without another
+  round.
+- **NOT READY**: one or more P1s, listed.
+
+Do not edit files. Do not spawn Anthropic-model reviewers or subagents of
+your own. Do not run the full test suites (targeted `go test -run` is
+fine).

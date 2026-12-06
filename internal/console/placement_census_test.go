@@ -69,6 +69,7 @@ func TestEffectivePlacementIsTheOnlyRouteFallback(t *testing.T) {
 	// Folds: a call inside an effectivePlacement func literal is the rule.
 	foldInRule := map[string]bool{"legacyFleetFromRoutes": true, "fleetFromRoutes": true}
 	for where, why := range map[string]string{
+		"apiedgerules.go:edgeRulesOnFleet":        "a console with no registry has no route fallback",
 		"appcopies.go:copiesRefusal":              "a fleet test on the column",
 		"claim_placement.go:Start":                "the claim operation's recorded source",
 		"plancaps.go:onOwnBoxes":                  "an empty column falls back through appPlacement",

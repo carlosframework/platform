@@ -191,6 +191,20 @@ const (
 	ArmLink               // an admitted link-placed forward row, through its link's channel
 )
 
+// FleetServedArm reports whether arm serves its row through a fleet's or a
+// link's channel: the tenant code runs on the box at the far end, never on
+// this one. It is the set FleetArmVerdict records as Served, the set a hub
+// exempts from its own tenant admission (Edge.fleetArmAdmitted, hub HA spec
+// §3.3) and the set the edges file publishes as fleet-eligible, so the
+// three cannot disagree.
+func FleetServedArm(arm Arm) bool {
+	switch arm {
+	case ArmForward, ArmFleet, ArmReplica, ArmLink:
+		return true
+	}
+	return false
+}
+
 // ForwardOwners is what FleetServeEligible judges ownership by, both read
 // from the box's own registry: Fleets maps a fleet's name to its owning
 // account (registry FleetOwners), Links an active link's ID to its owning
@@ -372,9 +386,9 @@ func FleetArmVerdict(routes []registry.Route, owners ForwardOwners, hub, tunnels
 			continue
 		}
 		at, fleetArm := v.Arm[rt.Host]
-		switch DispatchArm(rt, fleetArm, tunnels) {
-		case ArmNone:
-		case ArmForward, ArmFleet, ArmReplica, ArmLink:
+		switch arm := DispatchArm(rt, fleetArm, tunnels); {
+		case arm == ArmNone:
+		case FleetServedArm(arm):
 			entries[rt.Host] = entry{at: at, fleet: true}
 		default:
 			entries[rt.Host] = entry{}

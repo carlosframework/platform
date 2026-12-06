@@ -263,7 +263,7 @@ func (e *Edge) serveDemoTraffic(dst http.ResponseWriter, r *http.Request, up ups
 		wire.finish()
 	}()
 	refusal := &demoRefusalWriter{dst: policy, request: r, header: make(http.Header)}
-	if e.admissionRefuses(refusal, r, up.route) || !e.importGateAdmit(refusal, r, host, up.route) || !e.planDisabledAdmit(refusal, r, host, up.route) {
+	if e.admissionRefuses(refusal, r, up.route, ArmNone) || !e.importGateAdmit(refusal, r, host, up.route) || !e.planDisabledAdmit(refusal, r, host, up.route) {
 		return
 	}
 	if geoAsk {

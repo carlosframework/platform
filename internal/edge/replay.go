@@ -174,3 +174,30 @@ func finishEarlyAnswer(w http.ResponseWriter, body *streamedBody) {
 	_ = rc.Flush()
 	_, _ = io.Copy(io.Discard, body.ReadCloser)
 }
+
+// answerWithoutBody writes answer, a refusal given before the request's
+// body was read: a fleet request held through the warm-up's bound
+// (fleetwarm.go) answers 503 with its body still on the wire, and a
+// client may have sent its headers and nothing more. Left alone, net/http
+// would read that body with no bound, before the answer and after the
+// handler. Instead, for a request with a body, it asks the connection to
+// close (Connection: close, set before answer writes the header, so the
+// client is told), writes answer, puts the read deadline exitLingerBound
+// ahead, flushes the answer, and reads and discards the body until it
+// ends or the deadline passes: the client gets its 503 and the handler
+// returns within about exitLingerBound, however much of the body it
+// sends.
+func answerWithoutBody(w http.ResponseWriter, r *http.Request, answer func()) {
+	if r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0 {
+		answer()
+		return
+	}
+	if r.ProtoMajor == 1 {
+		w.Header().Set("Connection", "close")
+	}
+	answer()
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(exitLingerBound))
+	_ = rc.Flush()
+	_, _ = io.Copy(io.Discard, r.Body)
+}

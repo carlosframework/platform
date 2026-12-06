@@ -53,6 +53,7 @@ import (
 	"github.com/carlosframework/platform/internal/democlaim"
 	"github.com/carlosframework/platform/internal/edgeguard"
 	"github.com/carlosframework/platform/internal/edgeproof"
+	"github.com/carlosframework/platform/internal/edgerules"
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/gate"
 	"github.com/carlosframework/platform/internal/geo"
@@ -116,6 +117,9 @@ type Activator interface {
 // zero-downtime deploys never drop a live connection.
 type Edge struct {
 	shutdownStarted func(time.Time)
+	// inherited is what the agent took from systemd at its entry
+	// (WithInheritedListeners); nil: RunWithActivatorReady's own take.
+	inherited *InheritedListeners
 	// replicaConsole forwards fleet replica calls to the operator-configured
 	// console endpoint (replicaConsoleAddrEnv); nil uses the accountless
 	// console.service route. Set before serving.
@@ -212,6 +216,10 @@ type Edge struct {
 	// waiting on a lock, so a wedged lock costs one goroutine, not one a
 	// tick.
 	probing atomic.Bool
+	// hubArmed is Reload's hub test (HubArmed on a box whose tunnels are
+	// enabled), stored by every Reload: on the hub a fleet-arm row skips
+	// the box's own tenant admission (fleetArmAdmitted).
+	hubArmed atomic.Bool
 	// demoMoved is independent of live routes and retains only verified notices.
 	demoMoved atomic.Pointer[map[string]democlaim.Moved]
 	// appsDomain is the platform apps domain (PLATFORM_APPS_DOMAIN,
@@ -288,6 +296,11 @@ type Edge struct {
 	// to its socket/addr, or goes unserved if it has neither — the same
 	// nil-means-disabled convention as act/cache/staticStore.
 	tunnels *TunnelHub
+	// warm is the fleet warm-up (fleetwarm.go, hub HA spec §3.4): from
+	// the moment this edge starts serving, fleet requests with no channel
+	// or no live copy are held for one instead of refused. Made by newEdge
+	// and handed to the hub (EnableTunnels) and the replica prober.
+	warm *fleetWarm
 	// door, when non-nil, is the fleet store door (storedoor.go): the five
 	// release.Store operations served over HTTPS under /store/ on the SAME
 	// reserved hostname the hub answers on, so a fleet box needs no AWS
@@ -339,6 +352,15 @@ type Edge struct {
 	// which runs while the tunnel loop may already be serving, hence the
 	// atomic. Once armed it is never set back to nil.
 	assets atomic.Pointer[assetState]
+	// edgeRules, when non-nil, arms app edge rules (edgerules.go, #1689):
+	// Reload loads app_edge_rules into each upstream, and ServeHTTP enforces
+	// them and holds a route whose app has no row. Stored by EnableEdgeRules
+	// from the agent's ready hook; never set back to nil.
+	edgeRules atomic.Pointer[edgeRulesArm]
+	// reloadOwed is set when a reload fails on an armed edge and cleared by
+	// the next successful one (noteReloadDone); Watch reloads on its next
+	// tick while it is set, even with the fingerprint unchanged.
+	reloadOwed atomic.Bool
 	// pages, when non-nil, is the home box's page index (pagecache.go),
 	// stored by EnablePageCache. Nil serves no page and stores none; the
 	// page diagnostics still run.
@@ -353,6 +375,21 @@ type Edge struct {
 	// pageHookOnce registers applyPageRoutes with OnReload once, however
 	// often EnablePageCache runs.
 	pageHookOnce sync.Once
+	// pageOpening is set while the page cache is configured but its index
+	// is not open (SetPageCacheOpening): every instance stays off the LRU.
+	pageOpening atomic.Bool
+	// preBind times the steps before the public bind and holds their
+	// shared deadline (prebind.go).
+	preBind preBindClock
+	// onServing is what OnServing registered before the listeners served;
+	// serving says they do. Both guarded by servingMu.
+	servingMu sync.Mutex
+	serving   bool
+	onServing []func()
+	// stopping is set when the graceful shutdown begins (beginShutdown),
+	// under handoffMu, which ArmUnlessStopping holds across its handoff.
+	handoffMu sync.Mutex
+	stopping  bool
 	// gzipOn is the CARLOS_EDGE_GZIP kill switch, read once in New. When
 	// false, ServeHTTP never constructs a gzipWriter and the writer stack is
 	// byte-for-byte what it was before compression existed (compress.go).
@@ -429,6 +466,9 @@ type Edge struct {
 	// address (hatake.go).
 	takeTransports  sync.Map
 	backhaulHolders backhaulHolderCache
+	// backhaulHolds counts the requests held through a refused backhaul
+	// destination (backhaul_hold.go).
+	backhaulHolds backhaulHolds
 	// forwardTransports is the same for region HA forwards (forwardha.go),
 	// keyed by the holder's dial address: their own cache, with their own
 	// 2 s connect bound, so backhaulTo's transports never change.
@@ -674,6 +714,15 @@ type upstream struct {
 	// the rest of the entry. An open upgrade stays only while the current
 	// map still serves its host with the tenancy it was admitted under.
 	tenancy tenancy
+	// rules is the route's app's compiled edge rules (edgerules.go, #1689)
+	// and rulesPending says an armed edge has no row for that app yet. Set
+	// by Reload only when edge rules are armed, on every route with an app
+	// but a status route; both zero otherwise. The alias, path and regional
+	// folds copy them with the rest of the entry, so a request is always
+	// checked against the rules of the app that serves it. rulesUnconfirmed
+	// says the app's row is unconfirmed: enforced, never held (#1689 R3).
+	rules                          *edgerules.Matcher
+	rulesPending, rulesUnconfirmed bool
 }
 
 // New builds an Edge over reg and performs the startup reload. act may be nil
@@ -692,7 +741,7 @@ func newEdge(reg *registry.Registry, act Activator, hold localHold) (*Edge, erro
 	e := &Edge{demoAPIAlias: demoAPI, demoReportOrigin: os.Getenv("CARLOS_DEMO_CONSOLE_URL"), demoTermsURL: demoTermsURLFromEnv(os.Getenv), demo: demoEdgeConfig(), reg: reg, act: act, hold: hold, gate: gate.New(), probers: newProberSet(hold), gzipOn: gzipEnabled(), guard: guardModeFromEnv(os.Getenv), steeringHost: steeringProbeHostFromEnv(), appsDomain: appsDomainFromEnv(),
 		lbHealth: lbHealthFromEnv(os.Getenv, act), rateMode: rateModeFromEnv(), rateLimiter: ratelimit.NewLimiter(time.Now, 100_000),
 		planLimiter: ratelimit.NewLimiter(time.Now, 100_000), burst: newBurstLimiter(time.Now), notices: newBurstNotices(),
-		held: newHeldSet(DefaultHeldConfig)}
+		held: newHeldSet(DefaultHeldConfig), warm: newFleetWarm(time.Now)}
 	e.geo = geo.NewSwappable()
 	e.geoLookup = e.geo.Lookup
 	e.withConsoleFleet(productionConsoleFleet())
@@ -777,6 +826,7 @@ func (e *Edge) EnableTunnels(hub *TunnelHub) {
 	e.tunnels = hub
 	if hub != nil {
 		hub.edge = e
+		hub.warm = e.warm
 		if e.reg != nil {
 			if err := e.reg.ResetLinkSeen(); err != nil {
 				log.Printf("edge: reset link connection records: %v", err)
@@ -986,7 +1036,7 @@ func (e *Edge) statusHandlerFor(rt registry.Route) http.Handler {
 // enableTunnelsFromEnv, Watch, SIGHUP, the agent's layout pass) takes the
 // lock by calling Reload. Right after the swap, sweepUpgrades closes every
 // open upgrade the new map no longer serves for its tenancy.
-func (e *Edge) Reload() error {
+func (e *Edge) Reload() (err error) {
 	var id uint64
 	if h := e.hooks; h != nil {
 		id = e.reloadSeq.Add(1)
@@ -996,6 +1046,9 @@ func (e *Edge) Reload() error {
 	}
 	e.reloadMu.Lock()
 	defer e.reloadMu.Unlock()
+	// A failed reload on an armed edge owes one that Watch makes on its next
+	// tick, whatever the fingerprint (edgerules.go); a successful one pays it.
+	defer func() { e.noteReloadDone(err) }()
 	e.loadDemoMoved()
 	// Link credentials first, and applied at once (SetLinkAuth): a link's
 	// revocation or rotation (linked deployments spec §5.3, §6.2) closes
@@ -1100,7 +1153,23 @@ func (e *Edge) Reload() error {
 		}
 		hub = HubArmed(os.Getenv)
 	}
+	e.hubArmed.Store(hub)
 	verdict := FleetArmVerdict(routes, owners, hub, e.tunnels != nil)
+	// App edge rules (edgerules.go, #1689), read only when armed: each
+	// route's upstream below takes its app's rules, or is pending when its
+	// app has no row. A failed read aborts the reload like every other
+	// registry read here, so the old map, rules included, keeps serving.
+	// Unarmed, rulesByApp stays nil and no upstream carries rules.
+	rulesArm := e.edgeRules.Load()
+	var rulesByApp map[string]loadedRules
+	rulesPending := map[edgeRulesPair]bool{}
+	if rulesArm != nil {
+		rows, err := e.reg.ListEdgeRules()
+		if err != nil {
+			return err
+		}
+		rulesByApp = loadEdgeRules(rows)
+	}
 	for _, t := range routes {
 		// A sidecar is a member that serves nothing: it binds no socket, and
 		// nothing — inside the box or outside it — may ever dial it. Refused
@@ -1142,6 +1211,9 @@ func (e *Edge) Reload() error {
 		var ten tenancy
 		// handoff: an ArmReplica entry's replaced forward row (R23).
 		var handoff *replicaHandoff
+		// replicaP: an ArmReplica entry's replica proxy, whose transport
+		// and error handler its body admission waits and refuses with.
+		var replicaP *httputil.ReverseProxy
 		// served is the fleet arm's answer for this row (FleetArmVerdict's
 		// Arm): the fleet cases below take their fleet from it, and nothing
 		// else reaches a fleet's tunnel. The arm itself is DispatchArm, the
@@ -1159,8 +1231,9 @@ func (e *Edge) Reload() error {
 			handoff = replicaHandoffFor(t, served, prevUp, had, prober)
 			p := replicaProxy(t.Host, served.Fleet, prober, e.tunnels)
 			p.Transport.(*replicaTransport).handoff = handoff
+			p.Transport.(*replicaTransport).warm = e.warm
 			p.ModifyResponse = classifyMoveStreams(e.responseModifier(t))
-			proxy, viaTunnel = p, true
+			proxy, viaTunnel, replicaP = p, true, p
 			ten = tenancy{Arm: ArmReplica, Account: served.Account, App: served.App, Fleet: served.Fleet}
 			replicaRoutes = append(replicaRoutes, t)
 		// A forward row (fleet public routes spec §4.2) is the hub's row for
@@ -1176,7 +1249,7 @@ func (e *Edge) Reload() error {
 		// is always in Arm; one that is not is ArmNone, never another arm.
 		case ArmForward:
 			box, authoritative := fleetBoxOf(t)
-			p := fleetProxy(served.Fleet, box, authoritative, e.tunnels)
+			p := fleetProxy(served.Fleet, box, authoritative, e.tunnels, e.warm)
 			p.ModifyResponse = classifyMoveStreams(e.responseModifier(t))
 			proxy = p
 			viaTunnel = true
@@ -1263,7 +1336,7 @@ func (e *Edge) Reload() error {
 				e.logThrottled("fleet-accountless "+t.Host, fmt.Sprintf("route %s: %s", t.Host, why))
 			}
 			box, authoritative := fleetBoxOf(t)
-			p := fleetProxy(served.Fleet, box, authoritative, e.tunnels)
+			p := fleetProxy(served.Fleet, box, authoritative, e.tunnels, e.warm)
 			p.ModifyResponse = classifyMoveStreams(e.responseModifier(t))
 			proxy = p
 			viaTunnel = true
@@ -1400,8 +1473,10 @@ func (e *Edge) Reload() error {
 		// A replica set may send a body to a second copy, so it takes the
 		// body whole first, through bufferBody's bounds, before the proxy
 		// (replicaBodyProxy): the transport never reads the client itself.
+		// While the edge warms up it first waits for a copy (the request's
+		// one hold), so a held request has none of its body read.
 		if arm == ArmReplica {
-			proxy = replicaBodyProxy{e: e, next: proxy}
+			proxy = newReplicaBodyProxy(e, proxy, replicaP)
 		}
 		if t.Version != "" && t.Kind != "static" && t.Kind != "status" && !genManaged {
 			proxy = versionHeader(t.Version, proxy)
@@ -1466,14 +1541,17 @@ func (e *Edge) Reload() error {
 				"route %s is a hibernating instance but this box has no activator, so nothing here will create %s or start its process. If this box runs `carlos agent`, set CARLOS_HIBERNATE_BUCKET in /etc/carlos/host.env and restart carlos-edge; `carlos edge` on its own never runs instances.",
 				t.Host, t.Socket))
 		}
-		m[t.Host] = upstream{demoAPIProxy: demoAPIProxy, proxy: proxy, route: t, hibernating: hib, viaTunnel: viaTunnel, genManaged: genManaged, handoff: handoff,
+		up := upstream{demoAPIProxy: demoAPIProxy, proxy: proxy, route: t, hibernating: hib, viaTunnel: viaTunnel, genManaged: genManaged, handoff: handoff,
 			rate: e.parseRateSettings(t), tenancy: ten, localBackend: !viaTunnel && (arm == ArmSocket || hib)}
+		edgeRulesFor(&up, t, rulesByApp, rulesPending)
+		m[t.Host] = up
 	}
 	// Path routes, folded BEFORE aliases so an alias of a prefix-routed
-	// hostname inherits its map along with everything else it copies — an
-	// alias is meant to be indistinguishable from its primary, and a
-	// hostname that routed by prefix under one name but not the other would
-	// be a trap. Rows for hosts this box does not serve are kept for the
+	// hostname inherits its map along with everything else it copies, by
+	// default: an alias routes as its primary does unless its own claim
+	// publishes a map, which then replaces the inherited one after the
+	// attached-hostname fold (attachAliasPaths, #1722). Rows for hosts this
+	// box does not serve are kept for the
 	// remote map, built after every fold (attachPaths, pathremote.go). The
 	// read stays here, in Reload's body, for TestReloadAppliesLinkAuthFirst.
 	paths, err := e.pathRows.load(e.reg.PathsGeneration, func() ([]registry.RoutePath, error) { return e.reg.ListPaths() })
@@ -1536,6 +1614,9 @@ func (e *Edge) Reload() error {
 		up.alias, up.platformAlias = true, false
 		m[a.Alias] = up
 	}
+	// An attached hostname's OWN path rows replace the map it inherited
+	// (attachAliasPaths, #1722).
+	attachAliasPaths(m, aliases, paths)
 	// Regional names (#447, regional.go): after the alias fold, so a
 	// regional row replaces any alias of the same key, and over a real route
 	// at its own key too (ruling 5b): every row becomes a serve or a deny
@@ -1614,7 +1695,7 @@ func (e *Edge) Reload() error {
 	// Before the publication: a request that misses a retiring copy's host
 	// in m must already find it retiring (R28).
 	e.noteRetiredCopies(prevMap, m)
-	e.upstreams.Store(&routeTable{hosts: m, remote: remote})
+	e.upstreams.Store(&routeTable{hosts: m, remote: remote, rules: rulesByApp})
 	if h := e.hooks; h != nil && h.afterPublish != nil {
 		_ = h.afterPublish(id)
 	}
@@ -1633,15 +1714,23 @@ func (e *Edge) Reload() error {
 	// Edge-held streams (spec 2026-10-28 §3.4): a host this edge no longer
 	// holds streams for (removed, moved, made always-on, repointed to a
 	// tunnel or fleet box) has its held streams closed, after the swap, so
-	// each browser reconnects and is routed by the new map.
+	// each browser reconnects and is routed by the new map. So does a host
+	// whose app's edge rules changed (edgeRulesSame): a held stream opens
+	// each leg from the request admitted under the old rules.
 	if e.held != nil {
 		for _, h := range e.held.hosts() {
-			if u, ok := m[h]; !ok || !u.hibernating || !u.route.Hibernate {
+			if u, ok := m[h]; !ok || !u.hibernating || !u.route.Hibernate || !edgeRulesSame(prevMap[h], u) {
 				e.held.closeHost(h)
 			}
 		}
 	}
 	e.pageRoutes, e.pageRoutesRead = routes, true
+	// Apps the map holds pending (no edge-rules row): logged, and handed to
+	// the host's hook to read at once. reportMissing calls the hook on its
+	// own goroutine, never under reloadMu.
+	if rulesArm != nil {
+		e.reportMissing(rulesArm.missing, rulesPending)
+	}
 	e.runReloadHooks()
 	return nil
 }
@@ -2416,7 +2505,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if ok && e.admissionRefuses(w, r, up.route) {
+	if ok && e.admissionRefuses(w, r, up.route, up.tenancy.Arm) {
 		return
 	}
 	if !pinned && r.URL.Path == replicaProbePath {
@@ -2562,7 +2651,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// edge has no activator (Reload), so the hold branch is unreachable on
 	// `carlos edge`.
 	isLogin := r.Method == http.MethodPost && r.URL.Path == gate.LoginPath
-	r, held, answered := classifyHold(w, r, up, !isLogin)
+	r, held, answered := classifyHold(w, r, up, !isLogin, e.holdableRules(up))
 	if answered {
 		return
 	}
@@ -2649,7 +2738,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if target, hit := loginSel.sameBox(); hit {
 			up = target
-			if e.admissionRefuses(w, r, up.route) {
+			if e.admissionRefuses(w, r, up.route, up.tenancy.Arm) {
 				return
 			}
 		}
@@ -2669,7 +2758,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// The second classification of a login POST, on the upstream its
 	// `next` settled on (see the first, above).
 	if isLogin {
-		if r, held, answered = classifyHold(w, r, up, true); answered {
+		if r, held, answered = classifyHold(w, r, up, true, e.holdableRules(up)); answered {
 			return
 		}
 	}
@@ -2691,7 +2780,16 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// A route or host a lapse turned off (plandisabled.go): the same place,
 	// so it is not metered, gated, cached or woken either.
-	if !e.planDisabledAdmit(w, r, host, up.route) {
+	//
+	// Then app edge rules (edgerules.go, #1689), on the final upstream's
+	// app: a pending app's 503, a private path's 404, and the app's
+	// reserved headers and trailers deleted. Here because everything that
+	// decides who serves the request has run (the forwards, the login
+	// re-resolution, the door's scope, the import gate, a lapse's page),
+	// and ahead of the meter, the guard, the password gate, held streams,
+	// the upgrade branch, the caches, the rate limit, the activator and the
+	// proxy. A door caller is checked like any visitor.
+	if !e.planDisabledAdmit(w, r, host, up.route) || !e.edgeRulesAdmit(w, r, up) {
 		return
 	}
 	// The visitor's country for the site's own pages (geoanswer.go,
@@ -2869,7 +2967,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if up.route.Gate != "" && !e.gate.Admit(w, r, up.route.Host, up.route.Gate) {
+	if !e.admitGate(w, r, up, sel) {
 		return
 	}
 
@@ -3068,7 +3166,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// against the Vary names each stored variant recorded for itself, so
 		// the entry it returns is one maybeStore stored under exactly these
 		// request headers.
-		if resp, hit := e.cache.GetFor(key, r); hit {
+		if resp, hit := e.cache.GetForRoute(key, r, servedIdentity(up.route)); hit {
 			writeCached(w, resp)
 			return
 		}
@@ -3108,7 +3206,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// (as hopTo's is), outside the recorder so the recorder's Flush and
 		// Hijack still find the writers beneath it: a 1xx the activator or
 		// the proxy writes loses the client scrub vocabulary on every path.
-		rec := &recordingResponseWriter{ResponseWriter: w, request: r, cacheable: cacheable, genManaged: up.genManaged, maxBody: e.cacheMaxBody()}
+		rec := &recordingResponseWriter{ResponseWriter: w, request: r, cacheable: cacheable, genManaged: up.genManaged, maxBody: e.cacheMaxBody(), served: servedIdentity(up.route)}
 		if e.act.ServeHTTP(assetInformationalScrub{rec}, r, up.route, up.proxy) {
 			e.maybeStore(key, rec)
 			return
@@ -3119,7 +3217,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if cacheable {
-		rec := &recordingResponseWriter{ResponseWriter: w, request: r, cacheable: true, maxBody: e.cacheMaxBody()}
+		rec := &recordingResponseWriter{ResponseWriter: w, request: r, cacheable: true, maxBody: e.cacheMaxBody(), served: servedIdentity(up.route)}
 		up.proxy.ServeHTTP(assetInformationalScrub{rec}, r)
 		e.maybeStore(key, rec)
 		return
@@ -3182,11 +3280,20 @@ func isHeldStreamRequest(r *http.Request) bool {
 // served as an ordinary request. It reads the mark ServeHTTP recorded
 // (markedRequest), never the query, so it can run again after the query
 // has been cleaned.
-func classifyHold(w http.ResponseWriter, r *http.Request, up upstream, strip bool) (_ *http.Request, held, answered bool) {
+//
+// An app whose edge rules are not confirmed empty (rulesEmpty false, from
+// holdableRules) is never held, here or downstream (#1689 R3 I3): its
+// marked request is served like one to any other route, through the
+// activator and the proxy, and its marker is stripped even on a tunnel or
+// fleet forward row, so no box past this one holds it either. A held
+// stream replays the request admitted at its start, leg after leg, which
+// no later rules change could reach.
+func classifyHold(w http.ResponseWriter, r *http.Request, up upstream, strip, rulesEmpty bool) (_ *http.Request, held, answered bool) {
 	if !markedRequest(r) {
 		return r, false, false
 	}
 	switch {
+	case !rulesEmpty:
 	case up.hibernating && up.route.Hibernate:
 		if !isHeldStreamRequest(r) {
 			w.Header().Set("Cache-Control", "no-store")
@@ -3375,7 +3482,15 @@ func (e *Edge) maybeStore(key CacheKey, rec *recordingResponseWriter) {
 		}
 		resp.Route, resp.Gen = route, n
 	}
+	resp.Served = rec.served
 	e.cache.Put(key, vary, resp)
+}
+
+// servedIdentity is the selected route as the response LRU keys its hits
+// (#1733): host, account and app. A prefix pointed at another route, or a
+// hostname re-stamped to another tenant, makes earlier entries misses.
+func servedIdentity(rt registry.Route) string {
+	return rt.Host + "\x00" + release.RouteAccount(rt) + "\x00" + rt.App
 }
 
 // hasTrailerSetCookie reports whether h carries a Set-Cookie TRAILER. An
@@ -3674,11 +3789,16 @@ type recordingResponseWriter struct {
 	// genManaged: the response came through appSocketProxy, so maybeStore
 	// stores it only tagged with the generation that served it.
 	genManaged bool
-	maxBody    int
-	status     int
-	body       []byte
-	truncated  bool
-	wroteHdr   bool
+	// served is the selected route's identity (servedIdentity), stamped on
+	// the stored response as it was when this request was dispatched, so a
+	// write still in flight across a remap is tagged with the route that
+	// produced it (#1733).
+	served    string
+	maxBody   int
+	status    int
+	body      []byte
+	truncated bool
+	wroteHdr  bool
 }
 
 func (r *recordingResponseWriter) WriteHeader(status int) {
@@ -3726,6 +3846,11 @@ func (r *recordingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) 
 	}
 	return hj.Hijack()
 }
+
+// Unwrap gives http.NewResponseController the writer below, so a deadline
+// set through the recorder reaches the connection (answerWithoutBody,
+// finishEarlyAnswer); Flush and Hijack stay the recorder's own.
+func (r *recordingResponseWriter) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
 // Flush forwards to the underlying ResponseWriter's http.Flusher, when it
 // implements one — needed so a recorded (non-upgrade) response can still
@@ -3896,7 +4021,10 @@ func (e *Edge) Watch(stop <-chan struct{}) {
 		if e.lbHealth != nil && e.servingPathLive() {
 			e.lbHealth.EdgeBeat(time.Now())
 		}
-		if fp == last {
+		// A reload owed (noteReloadDone: an armed edge's failed reload,
+		// whoever ran it) is made even when the fingerprint has not moved.
+		changed := fp != last
+		if !changed && !e.reloadOwed.Load() {
 			continue
 		}
 		// last is baselined only on a SUCCESSFUL reload: a fleet detach is a
@@ -3925,7 +4053,11 @@ func (e *Edge) Watch(stop <-chan struct{}) {
 		if h := e.hooks; h != nil && h.afterRecord != nil {
 			h.afterRecord(fp)
 		}
-		log.Printf("edge: registry changed — reloaded (%d route(s))", len(e.current()))
+		if changed {
+			log.Printf("edge: registry changed — reloaded (%d route(s))", len(e.current()))
+		} else {
+			log.Printf("edge: retried a failed reload (registry unchanged), reloaded (%d route(s))", len(e.current()))
+		}
 	}
 }
 
@@ -4444,6 +4576,29 @@ func bodyClientKey(r *http.Request) string {
 	return ""
 }
 
+// admitGate is the password gate step of ServeHTTP: a gated route's Admit
+// (which strips the gate cookie on the way through), and for a
+// prefix-selected target served here with no gate, the cookie stripped
+// anyway (#1722): one on this request belongs to the hostname's own gate
+// (here, or a fleet edge's for a forward host), not to this app. A target
+// reached over a reverse channel keeps it for the gate on the far edge. It
+// reports whether the request goes on.
+func (e *Edge) admitGate(w http.ResponseWriter, r *http.Request, up upstream, sel requestSelection) bool {
+	if up.route.Gate != "" {
+		return e.gate.Admit(w, r, up.route.Host, up.route.Gate)
+	}
+	// LocalTarget alone, not with a non-empty Prefix: any selection of a
+	// target here is the case, whatever its row's prefix (census check 3:
+	// a hand-stored empty prefix selected without one).
+	if sel.LocalTarget && !up.viaTunnel && !gate.StripCookie(r) {
+		// A gate cookie the parser could not read is never handed to the
+		// app (Paul, 2026-12-06: refuse up front); see gate.StripCookie.
+		http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
 // loginPassesThrough reports whether a login POST that arrived on front, an
 // ungated static -tunnel row, and whose `next` selected target, goes down
 // front's tunnel to the box that holds the gate (#471 spec §4.5): only when
@@ -4574,11 +4729,20 @@ func fleetBoxOf(t registry.Route) (string, bool) {
 // instead of falling into ReverseProxy's default 502 (see errFleetDark).
 // authoritative is fleetChannelFor's: the route's FleetLabel is set, and
 // boxLabel is that label (fleetBoxOf).
-func fleetProxy(fleet, boxLabel string, authoritative bool, hub *TunnelHub) *httputil.ReverseProxy {
+//
+// While the edge warms up (warm, hub HA spec §3.4), a request that finds
+// no channel is held, before any of its body is read, until one registers
+// or the hold's bound, and then picks again; only a fleet still dark gets
+// the 503.
+func fleetProxy(fleet, boxLabel string, authoritative bool, hub *TunnelHub, warm *fleetWarm) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: tunnelRewrite,
 		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 			name := fleetChannelFor(fleet, boxLabel, authoritative, hub)
+			if name == "" {
+				warm.hold(req.Context(), req.Host, func() bool { return fleetChannelFor(fleet, boxLabel, authoritative, hub) != "" })
+				name = fleetChannelFor(fleet, boxLabel, authoritative, hub)
+			}
 			if name == "" {
 				return nil, errFleetDark
 			}
@@ -4625,7 +4789,7 @@ func fleetProxy(fleet, boxLabel string, authoritative bool, hub *TunnelHub) *htt
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if errors.Is(err, errFleetDark) {
 				noteCause(r, apperr.CauseFleetDark)
-				Unavailable(w, "fleet-unreachable", "fleet unreachable: no connected box", 2)
+				answerWithoutBody(w, r, func() { Unavailable(w, "fleet-unreachable", "fleet unreachable: no connected box", 2) })
 				return
 			}
 			if tunnelUpgradeError(w, r, err, hub) {
@@ -5437,6 +5601,10 @@ func RunWithActivator(args []string, act Activator, cache *Cache) {
 // The ready hook is the wrong home for those: it fires once, at the end, for
 // state a caller wants to REACH.
 func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready func(*Edge), opts ...RunOption) {
+	// Before anything here can start a child (TakeInheritedListeners). The
+	// agent has normally taken them already at its own entry, and this
+	// finds nothing.
+	inherited := TakeInheritedListeners()
 	dataDir := envOr("CARLOS_DATA_DIR", "/data")
 	fs := flag.NewFlagSet("edge", flag.ExitOnError)
 	registryPath := fs.String("registry", filepath.Join(dataDir, "registry.db"), "registry SQLite path (default $CARLOS_DATA_DIR/registry.db)")
@@ -5448,6 +5616,7 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
 
+	setupBegan := time.Now()
 	reg, err := registry.Open(*registryPath)
 	if err != nil {
 		log.Fatalf("edge: open registry %s: %v", *registryPath, err)
@@ -5463,21 +5632,27 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	for _, opt := range opts {
 		opt(e)
 	}
+	e.preBind.record("registry and first reload", time.Since(setupBegan))
 	e.fallbackURL = *fallbackURL
 	e.setPlatformDomains(platformDomainsFromEnv(os.Getenv))
 	e.EnableCache(cache)
 
 	// Static serving lights up when the environment carries a deployment
 	// store and the release pubkey; otherwise static routes 404 until it does.
+	endStep := e.preBind.step("static")
 	if err := enableStaticFromEnv(e, dataDir); err != nil {
 		log.Fatalf("edge: static serving: %v", err)
 	}
+	endStep()
 
 	// Reverse channels light up when the environment names a reserved
 	// hostname and at least one client; otherwise tunnel routes stay skipped.
+	// Its Reload reads the local registry only.
+	endStep = e.preBind.step("tunnels")
 	if err := enableTunnelsFromEnv(e); err != nil {
 		log.Fatalf("edge: tunnels: %v", err)
 	}
+	endStep()
 
 	// The backhaul in-flight cap, read from the environment once here rather
 	// than per request (backhaulMaxInflight). Inert on a single-box
@@ -5494,7 +5669,9 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	case e.staticStore != nil:
 		e.geoMode = "mirror"
 		e.geoMirror = newGeoMirror(e.staticStore, filepath.Join(dataDir, "carlos", "geoip"), e.geo)
+		endStep = e.preBind.step("geoip boot")
 		e.geoMirror.Boot()
+		endStep()
 	default:
 		e.geoMode = "none"
 	}
@@ -5536,7 +5713,11 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	// The Edge is fully configured here — every EnableXxx applied and the
 	// route table rebuilt behind them — and nothing is listening yet.
 	if ready != nil {
+		// Nothing listens until the hook returns: the listeners line names
+		// it when it is slow (prebind.go).
+		endStep = e.preBind.step("ready hook")
 		ready(e)
+		endStep()
 	}
 
 	if *dev {
@@ -5548,8 +5729,10 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 		// those would break long-lived proxied WebSockets.
 		srv := &http.Server{Addr: *httpAddr, Handler: e, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: publicIdleTimeout}
 		// Bound here, on this goroutine, as ListenAndServe would; the line
-		// below means the bind succeeded.
-		ln, err := listen("http", *httpAddr, ":http")
+		// below means the bind succeeded. Dev mode serves no inherited
+		// listener: they are closed first, so one on the same port does
+		// not hold it.
+		ln, err := devListener(*httpAddr, inherited, e.inherited)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -5557,7 +5740,8 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 		if err != nil {
 			log.Fatal(err)
 		}
-		log.Print(listenersLine(ln, *httpAddr, nil, ""))
+		log.Print(listenersLine(ln, *httpAddr, "bound itself", nil, "", "") + e.preBind.boundLine())
+		e.warm.startServing(time.Now())
 		go func() {
 			log.Printf("edge: DEV MODE — plain HTTP, serving %d route(s) on %s (registry %s)",
 				len(e.current()), *httpAddr, *registryPath)
@@ -5565,6 +5749,7 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 				log.Fatalf("edge: http listener %s: %v", *httpAddr, err)
 			}
 		}()
+		e.servingStarted()
 		<-stop
 		e.beginShutdown()
 		log.Printf("edge: draining and shutting down")
@@ -5601,11 +5786,13 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 		// booted must not spend its first 30 seconds handshaking with nothing,
 		// and the wildcard manager's first pass (below) reads what this lands
 		// in the local cache.
+		endStep = e.preBind.step("cert mirror refresh")
 		ctx, cancel := context.WithTimeout(context.Background(), certMirrorBootTimeout)
 		if err := mirror.Refresh(ctx); err != nil {
 			log.Printf("edge: first cert mirror refresh failed: %v — serving from this box's own cache until a later poll lands", err)
 		}
 		cancel()
+		endStep()
 	}
 
 	// The home map and the mesh keys (homemap.go), armed beside the cert
@@ -5613,16 +5800,20 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	// mirror from, one synchronous refresh before anything listens so the
 	// first request does not meet an empty map, then the 30s loop. Stored
 	// before either listener binds, so ServeHTTP never sees a half-armed edge.
+	endStep = e.preBind.step("home map refresh")
 	if run := e.ArmHomeMap(); run != nil {
 		go run(make(chan struct{})) // process-lifetime; never stopped, like the cert mirror's
 	}
+	endStep()
 
 	// The edge-local door (door.go, #175 P7), armed right after the home map
 	// it dials through: its own key mirror, one synchronous refresh, its
 	// loop, then the socket. Off, with the reason in the journal, when there
 	// is no store, no release key or no public address. Closed in the
 	// shutdown below, ahead of the public listeners.
+	endStep = e.preBind.step("door keys")
 	_ = e.armDoor(context.Background())
+	endStep()
 
 	m := &autocert.Manager{
 		Prompt: autocert.AcceptTOS,
@@ -5745,17 +5936,22 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	// :80 is tracked for the ingress drain (publicServers, ingressdrain.go).
 	httpsSrv, httpSrv := e.publicServers(e, acmeAndFallback, tlsCfg, *httpAddr, *httpsAddr)
 
-	// Bind both before serving either, on this goroutine, as ListenAndServe
-	// and ListenAndServeTLS do internally (empty flags become :http and
-	// :https). The line below means both binds succeeded.
-	httpLn, err := listen("http", *httpAddr, ":http")
+	// Take both before serving either, on this goroutine, as ListenAndServe
+	// and ListenAndServeTLS bind internally (empty flags become :http and
+	// :https): from the unit's file-descriptor store when the previous
+	// process left them there, bound here otherwise (S4, listeners.go).
+	// The line below says which, and means both are ready.
+	if e.inherited != nil {
+		inherited = e.inherited
+	}
+	httpLn, httpsLn, listenersReady, err := PublicListeners(inherited, *httpAddr, *httpsAddr, storesListeners(TunnelsArmed(os.Getenv), e.tenantAdmission()))
 	if err != nil {
 		log.Fatal(err)
 	}
-	httpsLn, err := listen("https", *httpsAddr, ":https")
-	if err != nil {
-		log.Fatal(err)
-	}
+	// Innermost, so SIGTERM's drain stops this process accepting under
+	// every other wrapper (sigterm_drain.go).
+	drain, gated := NewSigtermDrain([]*http.Server{httpsSrv, httpSrv}, httpsLn, httpLn)
+	httpsLn, httpLn = gated[0], gated[1]
 	httpLn, err = ConfigureGroupHairpin(httpSrv, httpLn)
 	if err != nil {
 		log.Fatal(err)
@@ -5767,8 +5963,10 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	// Outermost, after the hairpin: hairpinListener.Accept still classifies
 	// the raw socket and never waits on a header. Unarmed, a no-op.
 	httpsLn, httpLn = e.wrapProxyIngress(httpsSrv, httpSrv, httpsLn, httpLn)
+	// The fleet warm-up's window opens as serving starts (fleetwarm.go).
+	e.warm.startServing(time.Now())
 	e.conns.serve(httpsSrv, httpSrv)
-	log.Print(listenersLine(httpLn, *httpAddr, httpsLn, *httpsAddr))
+	log.Print(listenersReady + e.preBind.boundLine())
 	if p := e.proxy.Load(); p != nil {
 		log.Print(p.armedLine())
 		go e.runProxyJournal() // process-lifetime; never stopped
@@ -5787,20 +5985,37 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 			log.Fatalf("edge: https listener %s: %v", *httpsAddr, err)
 		}
 	}()
+	// Both listeners are taken and served: what waits for that starts now
+	// (OnServing).
+	e.servingStarted()
 
 	// Graceful shutdown on SIGTERM/SIGINT (e.g. an edge binary upgrade): stop
 	// accepting and drain in-flight HTTP before exiting. Proxied WebSockets are
 	// hijacked (not drained); they reconnect through the new edge.
 	<-stop
+	e.sigtermShutdown(drain)
+}
+
+// sigtermShutdown is the public servers' SIGTERM shutdown, once the
+// signal arrived: tenant admission closes, the door closes, edge-held
+// streams close, then drain (SigtermDrain) runs within 10 s.
+func (e *Edge) sigtermShutdown(drain interface{ Shutdown(context.Context) }) {
 	e.beginShutdown()
 	log.Printf("edge: draining and shutting down")
 	if e.closeDoor != nil {
 		e.closeDoor()
 	}
+	// Edge-held SSE streams close at an event boundary BEFORE the 10 s
+	// in-flight wait, so a long stream no longer holds the wait (and the
+	// connections queued behind the restart, S4) for the whole 10 s.
+	e.closeAllHeld()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_ = httpsSrv.Shutdown(ctx)
-	_ = httpSrv.Shutdown(ctx)
+	// Stop accepting at once (the store keeps the sockets, so new
+	// connections queue for the next process), let every connection
+	// already accepted have its request read, then shut down; all within
+	// the 10 s.
+	drain.Shutdown(ctx)
 }
 
 // enableStaticFromEnv configures static serving when the environment names a

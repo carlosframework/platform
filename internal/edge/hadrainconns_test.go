@@ -4,12 +4,15 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -494,4 +497,324 @@ type notSupportedHijacker struct{ http.ResponseWriter }
 
 func (notSupportedHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return nil, nil, http.ErrNotSupported
+}
+
+// closeSeenConn records Close; nothing else of it is used.
+type closeSeenConn struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (c *closeSeenConn) Close() error { c.closed.Store(true); return nil }
+
+// cutBefore ends only the requests at or below its limit (the drain
+// cohort, hub HA spec §3.2): their contexts are cancelled and a
+// connection is closed only when no newer request shares it. Newer
+// requests survive and waitIdleBefore ignores them. cutBefore does not
+// join: the caller does, with waitIdleBefore.
+func TestConnDrainCutBefore(t *testing.T) {
+	d := &connDrain{}
+	shared, own, newer := &closeSeenConn{}, &closeSeenConn{}, &closeSeenConn{}
+	release := make(chan struct{})
+	var handlers sync.WaitGroup
+	trackOn := func(c net.Conn) context.Context {
+		t.Helper()
+		r := httptest.NewRequest("GET", "/", nil)
+		if c != nil {
+			r = r.WithContext(context.WithValue(r.Context(), drainConnKey{}, c))
+		}
+		r, done, ok := d.track(httptest.NewRecorder(), r)
+		if !ok {
+			t.Fatal("refused")
+		}
+		// The handler: once its context is cancelled it returns when the
+		// test releases it.
+		handlers.Add(1)
+		go func() {
+			defer handlers.Done()
+			<-r.Context().Done()
+			<-release
+			done()
+		}()
+		return r.Context()
+	}
+	defer func() {
+		d.cut()
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		handlers.Wait()
+	}()
+	old := []context.Context{
+		trackOn(shared), // an HTTP/2 stream on a connection a newer one shares
+		trackOn(own),    // alone on its connection (HTTP/1)
+		trackOn(nil),    // no connection recorded
+	}
+	limit := d.boundary()
+	if limit != 3 {
+		t.Fatalf("boundary %d, want 3", limit)
+	}
+	young := []context.Context{trackOn(shared), trackOn(newer)}
+
+	ended := make(chan struct{})
+	close(ended)
+	if d.waitIdleBefore(limit, ended) {
+		t.Fatal("waitIdleBefore: idle with the cohort in flight")
+	}
+	if n := d.cutBefore(limit); n != 3 {
+		t.Fatalf("cut %d, want 3", n)
+	}
+	for i, ctx := range old {
+		if ctx.Err() == nil {
+			t.Fatalf("cohort request %d not cancelled", i)
+		}
+	}
+	for i, ctx := range young {
+		if ctx.Err() != nil {
+			t.Fatalf("newer request %d cancelled", i)
+		}
+	}
+	if shared.closed.Load() || newer.closed.Load() || !own.closed.Load() {
+		t.Fatalf("closed: shared %v, newer %v, own %v; want only own", shared.closed.Load(), newer.closed.Load(), own.closed.Load())
+	}
+	// Not joined: the cut handlers have not returned yet.
+	if d.waitIdleBefore(limit, ended) {
+		t.Fatal("waitIdleBefore: idle before the cut handlers returned")
+	}
+	close(release)
+	if !d.waitIdleBefore(limit, make(chan struct{})) {
+		t.Fatal("waitIdleBefore: not idle with only newer requests in flight")
+	}
+	d.mu.Lock()
+	inFlight := len(d.active)
+	d.mu.Unlock()
+	if inFlight != 2 {
+		t.Fatalf("in flight %d after the join; want the 2 newer", inFlight)
+	}
+	if d.waitIdle(ended) {
+		t.Fatal("waitIdle ignored the newer requests")
+	}
+	if n := d.cutBefore(limit); n != 0 {
+		t.Fatalf("a second cutBefore cut %d", n)
+	}
+	// cut is unchanged: it ends everything.
+	if n := d.cut(); n != 2 || !shared.closed.Load() || !newer.closed.Load() {
+		t.Fatalf("cut %d, shared closed %v, newer closed %v", n, shared.closed.Load(), newer.closed.Load())
+	}
+}
+
+// sharedH2 is an HTTP/2 TLS server whose handler goes through d as
+// ServeHTTP does, and a client whose requests record the connection they
+// rode.
+type sharedH2 struct {
+	srv   *httptest.Server
+	c     *http.Client
+	mu    sync.Mutex
+	conns []net.Conn
+}
+
+func newSharedH2(t *testing.T, d *connDrain, h http.HandlerFunc) *sharedH2 {
+	t.Helper()
+	s := &sharedH2{}
+	s.srv = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r, done, ok := d.track(w, r)
+		if !ok {
+			handoverExit(w, r, answerHolderUnreachable)
+			return
+		}
+		defer done()
+		h(w, r)
+	}))
+	s.srv.EnableHTTP2 = true
+	d.serve(s.srv.Config)
+	s.srv.StartTLS()
+	t.Cleanup(s.srv.Close)
+	s.c = s.srv.Client()
+	return s
+}
+
+func (s *sharedH2) req(t *testing.T, method, path string, body io.Reader, length int64) *http.Request {
+	t.Helper()
+	ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+		GotConn: func(i httptrace.GotConnInfo) {
+			s.mu.Lock()
+			s.conns = append(s.conns, i.Conn)
+			s.mu.Unlock()
+		},
+	})
+	req, err := http.NewRequestWithContext(ctx, method, s.srv.URL+path, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ContentLength = length
+	return req
+}
+
+// oneConn fails unless every request so far rode the same connection.
+func (s *sharedH2) oneConn(t *testing.T, want int) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.conns) != want {
+		t.Fatalf("%d requests traced, want %d", len(s.conns), want)
+	}
+	for _, c := range s.conns {
+		if c != s.conns[0] {
+			t.Fatalf("connections %v; want every request on one", s.conns)
+		}
+	}
+}
+
+type h2Answer struct {
+	resp *http.Response
+	body string
+	err  error
+}
+
+func (s *sharedH2) do(req *http.Request) chan h2Answer {
+	ch := make(chan h2Answer, 1)
+	go func() {
+		resp, err := s.c.Do(req)
+		if err != nil {
+			ch <- h2Answer{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		ch <- h2Answer{resp, string(b), err}
+	}()
+	return ch
+}
+
+// streamReset is whether err is an HTTP/2 stream reset as the client
+// reports it.
+func streamReset(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "stream error")
+}
+
+// One HTTP/2 connection carries an old long response and a newer POST.
+// The old stream is reset by the cut itself (its handler only returns on
+// its context, as a forwarded response does), the POST completes 200 on
+// the same connection, and the connection stays open for the next
+// request.
+func TestCutBeforeKeepsNewerStreamOnSharedH2Conn(t *testing.T) {
+	d := &connDrain{}
+	postEntered := make(chan struct{})
+	s := newSharedH2(t, d, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/long":
+			w.WriteHeader(200)
+			io.WriteString(w, "data: one\n\n")
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		case "/post":
+			close(postEntered)
+			b, _ := io.ReadAll(r.Body)
+			io.WriteString(w, "ok "+string(b))
+		default:
+			io.WriteString(w, "ok")
+		}
+	})
+	long, err := s.c.Do(s.req(t, "GET", "/long", nil, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer long.Body.Close()
+	if long.ProtoMajor != 2 {
+		t.Fatalf("the long stream is %s, want HTTP/2", long.Proto)
+	}
+	limit := d.boundary()
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	post := s.do(s.req(t, "POST", "/post", pr, -1))
+	select {
+	case <-postEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the POST was never admitted")
+	}
+
+	if n := d.cutBefore(limit); n != 1 {
+		t.Fatalf("cut %d, want the long stream", n)
+	}
+	if _, err := readFor(long.Body, 2*time.Second); !streamReset(err) {
+		t.Fatalf("the long stream ended with %v; want it reset", err)
+	}
+	joined, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if !d.waitIdleBefore(limit, joined.Done()) {
+		t.Fatal("the cut stream did not leave the tracker")
+	}
+	io.WriteString(pw, "body")
+	pw.Close()
+	g := <-post
+	if g.err != nil || g.resp.StatusCode != 200 || g.resp.ProtoMajor != 2 || g.body != "ok body" {
+		t.Fatalf("the newer POST: %+v", g)
+	}
+	after, err := s.c.Do(s.req(t, "GET", "/after", nil, 0))
+	if err != nil {
+		t.Fatalf("a request after the cut: %v", err)
+	}
+	after.Body.Close()
+	s.oneConn(t, 3)
+}
+
+// The production body path (hub HA review F1): an old small upload stalled
+// in replicaReplayableBody's io.ReadFull, through a replica-set row's
+// proxy, shares an HTTP/2 connection with a newer POST through the same
+// proxy. Cancelling the request's context does not interrupt that read
+// and the connection stays open, so the cut must end the stream itself:
+// the old upload ends (reset) and leaves the tracker, the newer POST
+// reaches the copy and completes 200 on the same connection.
+func TestCutBeforeEndsStalledReplicaUploadOnSharedH2Conn(t *testing.T) {
+	hub, p, rt := replicaProxyFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		io.WriteString(w, "copy "+string(b))
+	})
+	proxy := replicaProxy(rt.Host, "pi", p, hub)
+	d := &connDrain{}
+	s := newSharedH2(t, d, proxy.ServeHTTP)
+	inFlight := func(n int) {
+		t.Helper()
+		waitFor(t, 5*time.Second, fmt.Sprintf("%d in flight", n), func() bool {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			return len(d.active) == n
+		})
+	}
+
+	// Ten bytes declared, three sent: replicaReplayableBody waits for the
+	// rest.
+	oldR, oldW := io.Pipe()
+	defer oldW.Close()
+	upload := s.do(s.req(t, "POST", "/upload", oldR, 10))
+	if _, err := oldW.Write([]byte("abc")); err != nil {
+		t.Fatal(err)
+	}
+	inFlight(1)
+	limit := d.boundary()
+	newR, newW := io.Pipe()
+	defer newW.Close()
+	post := s.do(s.req(t, "POST", "/post", newR, -1))
+	inFlight(2)
+
+	if n := d.cutBefore(limit); n != 1 {
+		t.Fatalf("cut %d, want the stalled upload", n)
+	}
+	joined, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if !d.waitIdleBefore(limit, joined.Done()) {
+		t.Fatal("the stalled upload survived the cut")
+	}
+	if g := <-upload; !streamReset(g.err) {
+		t.Fatalf("the stalled upload: %+v; want its stream reset", g)
+	}
+	io.WriteString(newW, "body")
+	newW.Close()
+	g := <-post
+	if g.err != nil || g.resp.StatusCode != 200 || g.resp.ProtoMajor != 2 || g.body != "copy body" {
+		t.Fatalf("the newer POST: %+v", g)
+	}
+	s.oneConn(t, 2)
 }

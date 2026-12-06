@@ -191,26 +191,52 @@ func (w *ciWorld) record(t *testing.T, app, host string) {
 
 func (w *ciWorld) scope(app string) string { return "apps/" + w.acct + "/" + app }
 
-// armView arms the change index over live for one test, as RunAgent does,
-// and disarms it afterwards. Tests that call it stay serial.
+// changeIndexGlobals is the process state armChangeIndex sets together: the
+// watch, the record view and the overlay index over that watch. Every test
+// helper that arms, swaps or clears one of them saves, restores or clears
+// the three at once, so no test inherits an overlay index (or a view) tied
+// to an earlier fixture's watch.
+type changeIndexGlobals struct {
+	watch    *release.ChangeWatch
+	view     *provision.RecordView
+	overlays *appconfig.OverlayIndex
+}
+
+func saveChangeIndex() changeIndexGlobals {
+	return changeIndexGlobals{armedChangeWatch.Load(), armedRecordView.Load(), armedOverlayIndex.Load()}
+}
+
+func (g changeIndexGlobals) restore() {
+	armedChangeWatch.Store(g.watch)
+	armedRecordView.Store(g.view)
+	armedOverlayIndex.Store(g.overlays)
+}
+
+// clearChangeIndex disarms the three globals.
+func clearChangeIndex() { changeIndexGlobals{}.restore() }
+
+// keepChangeIndex restores the three globals as they are now when t ends.
+func keepChangeIndex(t testing.TB) {
+	t.Helper()
+	t.Cleanup(saveChangeIndex().restore)
+}
+
+// armView arms the change index over live for one test, as RunAgent does
+// but with no overlay index, and disarms it afterwards. Tests that call it
+// stay serial.
 func armView(t *testing.T, live release.Store) *provision.RecordView {
 	t.Helper()
 	watch := release.NewChangeWatch(live)
 	v := provision.NewRecordView(live, watch)
-	armedChangeWatch.Store(watch)
-	armedRecordView.Store(v)
-	t.Cleanup(func() {
-		armedChangeWatch.Store(nil)
-		armedRecordView.Store(nil)
-	})
+	changeIndexGlobals{watch: watch, view: v}.restore()
+	t.Cleanup(clearChangeIndex)
 	return v
 }
 
-// disarmView makes sure no earlier test left the view armed.
+// disarmView makes sure no earlier test left the index armed.
 func disarmView(t *testing.T) {
 	t.Helper()
-	armedChangeWatch.Store(nil)
-	armedRecordView.Store(nil)
+	clearChangeIndex()
 }
 
 // ciReconcileConfig is a pass config as the box's provisioning loops build
@@ -261,7 +287,7 @@ func TestChangeIndexStaysDisarmedOnFleetBox(t *testing.T) {
 	open := func(context.Context) (release.Store, error) { opened++; return newCICountingStore(t), nil }
 	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
 
-	if v := armChangeIndex(context.Background(), env(map[string]string{"CARLOS_CHANGE_INDEX": "read", "CARLOS_FLEET": "pi"}), open); v != nil || armedRecordView.Load() != nil || armedChangeWatch.Load() != nil {
+	if v := armChangeIndex(context.Background(), env(map[string]string{"CARLOS_CHANGE_INDEX": "read", "CARLOS_FLEET": "pi"}), open); v != nil || armedRecordView.Load() != nil || armedChangeWatch.Load() != nil || armedOverlayIndex.Load() != nil {
 		t.Fatal("a fleet box armed the change index")
 	}
 	if v := armChangeIndex(context.Background(), env(nil), open); v != nil || armedRecordView.Load() != nil {
@@ -271,7 +297,7 @@ func TestChangeIndexStaysDisarmedOnFleetBox(t *testing.T) {
 		t.Fatalf("a disarmed box opened the deployment store %d time(s)", opened)
 	}
 	v := armChangeIndex(context.Background(), env(map[string]string{"CARLOS_CHANGE_INDEX": "read"}), open)
-	if v == nil || armedRecordView.Load() != v || armedChangeWatch.Load() == nil {
+	if v == nil || armedRecordView.Load() != v || armedChangeWatch.Load() == nil || armedOverlayIndex.Load() == nil {
 		t.Fatal("a platform box with CARLOS_CHANGE_INDEX=read did not arm")
 	}
 }

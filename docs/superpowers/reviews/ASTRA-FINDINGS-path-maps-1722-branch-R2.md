@@ -1,0 +1,81 @@
+## Round-one disposition
+
+Reviewed `origin/main...ab45586ccf6da367ef78bf798e3447213d3287bf` from merge base `ada7f8d3a`. The supplied commit `78ddb1103` adds only the R2 brief. The targeted Go tests stopped before compilation because the filesystem refused creation of Go’s work directory. The findings below are from source inspection. `git diff --check` and `gofmt -l` on the changed Go files were clean.
+
+| R1 finding | R2 disposition |
+|---|---|
+| P1-1 — another fleet selected as a local target | **Resolved.** `pathMatch` rejects tunnel-backed and forward targets. The fallback stays on the original fleet row. `internal/edge/pathselect.go:356`, `:411` |
+| P1-2 — stale hub login form | **Resolved by the brief’s ruling.** I found no evidence that the stale form’s password reaches an app, a log, or another account. `internal/edge/edge.go:2738`, `:2959` |
+| P1-3 — multipart login forwarded | **Resolved.** A mapped fleet front retains no multipart body for passthrough. The fleet-delivery test covers both local and fleet `next` values. `internal/edge/edge.go:2711`, `:2738`, `internal/edge/fleetforward_test.go:663` |
+| P1-4 — `.carlos` captures the login action | **Resolved for the reported login.** The fix also disables ordinary published routes. See R2 P1-2. `internal/edge/pathselect.go:327` |
+| P1-5 — gate cookie reaches an ungated app | **Partly resolved.** The hub strips the fleet cookie on a local prefix. A hub-issued cookie still reaches an ungated fleet app in the reverse direction. See R2 P1-1. `internal/edge/edge.go:2972` |
+| P1-6 — stale response after remap | **Not resolved on this branch.** Deferred to #1733 by the brief. |
+| P1-7 — exact fleet front skips target HA identity | **Resolved for the reported case.** The exact front sets `FrontAccount`, and HA ingress receives the selected target’s hostname. An attached alias retains its public-name ordering. `internal/edge/pathselect.go:107`, `:146`, `:468`, `internal/edge/edge.go:2531` |
+| P1-8 — linked deployments intercepted | **Resolved.** `ArmLink` is excluded from path attachment, and link placement is excluded from owner publication. `internal/edge/pathremote.go:109`, `:124`, `internal/host/edgesfile.go:231` |
+| P1-9 — census inventory and approval | **Partly resolved.** The group-name inventory was updated and the overlay is chained. Approval of this tip is withheld for the units identified below. `internal/host/group_names_test.go:675`, `internal/provision/testdata/plan14-root-reads-chain.tsv:349` |
+| P2-1 — ineligible target erases published owner | **Partly resolved.** Explicitly withheld targets are excluded. An admitted route served through `ArmFleet` can still erase the owner. See R2 P2-1. `internal/host/edgesfile.go:238` |
+| P2-2 — platform-alias target cannot purge | **Not resolved.** Dispatch resolves the alias to its instance. Both purge checks still compare the literal hostname. `internal/edge/pathselect.go:342`, `internal/edge/purge_header.go:645`, `:874` |
+| P2-3 — no-map login witness | **Partly resolved.** The length check handles an empty map. The oversized-body test covers an absent map only. `internal/edge/edge.go:2691`, `internal/edge/fleetforward_test.go:756` |
+
+## P1
+
+1. **A hub-issued gate credential reaches an ungated fleet app.** Signing in to a gated hub prefix issues `carlos_gate` with `Path=/`. On a subsequent request to the same hostname outside that prefix, the hub preserves the cookie for the fleet edge. If the fleet’s default app is ungated, that edge skips `Admit`, has no selected prefix, and proxies the cookie to the app. The existing test stops at a recording fleet handler and explicitly expects the cookie there. Enforce stripping at the final app handoff while preserving it between edges. Test both directions with a real fleet edge, a browser cookie jar, and an ungated backend. The boundary is between the judging gate and application code. `internal/gate/gate.go:161`, `internal/edge/edge.go:2963`, `:2972`, `:3227`, `internal/edge/fleetforward_test.go:737`
+
+2. **The login fix silently reroutes existing `.carlos` maps.** The publisher accepts `.carlos` as a segment. `pathMatch` now ignores that segment for every method, path, and local front. An existing `GET /.carlos/help` can consequently reach the default app instead of its configured, potentially gated target. A sibling using the remote map still matches the segment, so the ingress box can change the answer. Resolve the exact login POST against the front before selecting by `next`. Preserve ordinary segment matching elsewhere and test the same published map through both ingress paths. `internal/domains/claims.go:1137`, `:1145`, `internal/edge/pathselect.go:327`, `:492`, `internal/edge/edge.go:2690`, `internal/edge/fleetforward_test.go:627`
+
+3. **A replicated fleet forward host loses its hub path map.** Provisioning creates `KindForward` rows with a replica assignment. An admitted row of that shape receives `ArmReplica`, but `fleetForwardEntry` accepts only `ArmForward`. Scaling a fleet app onto replicas therefore sends a previously hub-served prefix to the fleet, while the edges-file writer continues counting its local target. Include admitted replica-backed fleet forward rows in the shared rule. Test local dispatch, fleet fallback, login, and published ownership across that transition. Fleet replication must preserve the hostname’s map. `internal/provision/forward.go:32`, `:44`, `internal/edge/fleetforward.go:233`, `internal/edge/edge.go:1223`, `internal/edge/pathremote.go:109`, `:124`, `internal/host/edgesfile.go:792`, `:872`
+
+4. **A map entry that dispatch refuses can grant cross-app cache purge authority.** A fleet front now retains its raw path map. A local app named only by an ignored `.carlos` entry passes both purge checks because they search the raw values. That app can invalidate the front’s LRU entries, including pages produced by a different app under a working prefix. Use the same snapshot and effective target eligibility for dispatch, purge admission, and purge execution. Test refusal for an unselectable target alongside the valid platform-alias case in P2-2. Serving authority is what justifies the cross-app purge. `internal/edge/pathremote.go:115`, `internal/edge/pathselect.go:327`, `internal/edge/purge_header.go:624`, `:645`, `:747`, `:753`, `:874`
+
+5. **The CLI can commit a valid map and then exit with an error on the required read-back.** The API accepts up to 10,000 prefixes and an 8 MiB request. The GET returns the whole map, but `domainPaths` uses the 1 MiB default reader. A valid map above that threshold changes live routing before the command reports failure. Use the bounded `getJSONLimit` reader with room for the largest supported map and its response envelope. Cover a successful PUT followed by a GET over 1 MiB. `internal/domains/claims.go:1107`, `internal/console/apidomains.go:987`, `:1708`, `domains_cli.go:536`, `:550`, `apimode.go:5014`, `apimode_limit.go:13`, `:21`
+
+6. **A malformed `--file` can clear a live map.** After reading the closing brace, `readPathsFile` uses `Decoder.More()` to check for trailing input. That method also returns false before a closing bracket or brace. A file containing `{}]` is accepted as an empty replacement and reaches the PUT. Require a final decode to return `io.EOF`, and test that trailing delimiters produce zero PUTs. A destructive wholesale write requires one complete JSON object. `domains_cli.go:522`, `:536`, `:644`, `:647`
+
+7. **Two checked-in gates disagree with the branch.** The `domains paths -h` and unknown-flag golden records still contain the old usage. `TestCLIGolden` compares stderr byte for byte. Independently, `runDomainsPaths` now has two `log.Fatal` and three `log.Fatalf` calls against allowances of one each. `Edge.ServeHTTP` grows from 369 to 372 code lines and `apimode.go` from 4,120 to 4,142, both above their records. Update the affected golden cases after correcting the parent help, return writer errors to the command boundary, and split the oversized code by concern. These are deterministic source-to-record mismatches, independent of the test-start failure in this session. `domains_cli.go:86`, `:506`, `:515`, `:524`, `:538`, `:552`, `testdata/clireg-golden.jsonl:259`, `:260`, `clireg_golden_test.go:779`, `.amadan/code-health.tsv:205`, `:206`, `:2180`, `:2212`
+
+## P2
+
+1. **The published owner can disagree with the edge’s effective target.** A same-account, different-app route with fleet placement and empty `Tunnel` and `FleetBoxes` passes `fleetForwardPathRow`. Reload serves it through `ArmFleet`, so `pathMatch` refuses it as a hub-local target. Publication still marks the front and its aliases mixed, and a remote door loses the owner lookup. Use the dispatch verdict and resolved platform-alias source when computing ownership, preserving the documented treatment of temporarily unready local routes. `internal/host/edgesfile.go:213`, `:238`, `:877`, `:983`, `internal/edge/fleetforward.go:251`, `internal/edge/edge.go:1328`, `internal/edge/pathselect.go:356`, `internal/edge/homemap.go:1394`
+
+2. **A selected platform-alias target still cannot purge its own pages.** The map holds the alias, while the response hook presents the canonical instance hostname. The literal comparison refuses both admission and execution. Resolve the target on the same routing snapshot at both checks and retain the account check. Test a purge of a page actually served through the alias. `internal/edge/pathselect.go:339`, `:378`, `internal/edge/purge_header.go:624`, `:647`, `:874`
+
+3. **The fully filtered map still lacks its no-read witness.** Demo filtering can delete the last entry while leaving an allocated map. The implementation’s `len` check is correct, but the oversized-body test creates no path row. Add the same assertion after Reload filters the sole target. That protects the no-buffering contract if the condition ever changes back to a nil check. `internal/edge/demo.go:186`, `internal/edge/edge.go:2691`, `internal/edge/fleetforward_test.go:758`
+
+4. **The parent CLI help still tells owners there is no writer.** Someone discovering the command through `carlos domains` is explicitly told the map is read-only. Update that entry to describe whole-map replacement and the three write modes. `domains_cli.go:53`, `:86`, `:496`
+
+5. **The console presents desired state as a routing guarantee.** The note says matching requests go to the listed hostname. A map can name a target that is unavailable on the hub, in which case traffic stays with the fleet. It also describes a string-prefix match where dispatch compares a whole first segment. Label the table as the published map and describe the segment and fallback rules. The account scope and escaping are sound. `internal/console/accountdomains_copy.go:261`, `internal/console/accountdomainspage.go:167`, `internal/edge/pathselect.go:243`, `:349`, `:411`
+
+The Task 2 owner check follows account/app authorization and precedes claim access. It applies only to `PrincipalUser`, checks `RoleOwner`, and preserves the Publish/Instance service rule and neutral claim 404. Task 3 builds a replacement, rejects duplicate prefixes in both input modes, and serializes `--clear` as `{"paths":{}}`. Task 4 reads the already account-filtered claims and renders host, prefix, and target as escaped text. `internal/console/apidomains.go:267`, `:1002`, `:1023`, `:1104`, `internal/console/apiservices.go:211`, `internal/console/routedecls.go:998`, `domains_cli.go:509`, `:528`, `:599`, `:639`, `internal/console/accountdomains.go:172`, `internal/console/templates/account_domain.html:39`
+
+## P3
+
+- **`FrontAccount` has contradictory field documentation.** The field comment says every non-`PathFront` route leaves it empty. The new exact-fleet case sets it, and HA ingress consumes it. Document the exception on the field so a future routing change preserves the intended identity. `internal/edge/pathselect.go:54`, `:107`, `:146`
+
+## Plan 14 census verdicts
+
+The group-name inventory, overlay, and chain entry are present. The rejected units concern credential handling and authorization decisions reached through existing in-memory reads. The only new operating-system file read is the interactive CLI’s `--file` input. `internal/host/group_names_test.go:675`, `internal/provision/testdata/plan14-root-reads-path-maps-1722.tsv:7`, `internal/provision/testdata/plan14-root-reads-chain.tsv:349`
+
+| Card unit | Verdict | Evidence and basis |
+|---|---|---|
+| `Edge.ServeHTTP` | **Reject** | The bounded form read is appropriate. The final credential check still permits delivery of a hub gate cookie to a fleet app. `internal/edge/edge.go:2700`, `:2738`, `:2963`, `:2972`, `:3227` |
+| `attachPaths` | **Reject** | It exposes raw fleet map entries to a purge authority check that treats a listed target as selectable. `internal/edge/pathremote.go:109`, `:115`, `internal/edge/purge_header.go:624`, `:647` |
+| `Edge.selectUpstream` | **Approve** | The exact-front change derives HA identity from the same-account selection and current in-memory table. `internal/edge/pathselect.go:135`, `:145`, `:349`, `:468` |
+| `loginPassesThrough` | **Approve** | It compares the original and selected route hosts, full tenancy, and gate state before restoring the body. `internal/edge/edge.go:2738`, `:4576` |
+| `Edge.pathMatch` | **Reject** | Broad `.carlos` suppression can replace a configured gated target with the default app for ordinary requests. `internal/edge/pathselect.go:322`, `:327`, `internal/edge/fleetforward_test.go:627` |
+| `edgesFileWriteClaims` | **Reject** | The existing registry listing suffices, but the new filter does not establish the card’s claim that published ownership follows effective dispatch. `internal/host/edgesfile.go:731`, `:850`, `:872`, `:879` |
+| `readPathsFile` | **Approve for root reads** | Its inputs are stdin or the path selected by the interactive CLI caller. The malformed-file finding concerns write validation. `domains_cli.go:497`, `:522`, `:616`, `:619` |
+| `loginMayPassThrough` | **Approve** | Reads the existing in-memory gate and tenancy arm. The same-destination check remains at the passthrough call. `internal/edge/edge.go:4576`, `:4591` |
+| `fleetForwardEntry` | **Approve for root reads** | Reads route kind and admitted arm. Omitting replicated forward hosts is a functional restriction recorded in P1-3. `internal/edge/pathremote.go:123`, `internal/edge/edge.go:1223` |
+| `isFleetForwardFront` | **Approve** | Requires exact table membership, canonical host equality, and an admitted fleet front. It excludes aliases and regional entries. `internal/edge/pathselect.go:468` |
+| `fleetForwardPathRow` | **Reject** | Raw target columns do not determine the effective dispatch arm on which the published-owner decision depends. `internal/host/edgesfile.go:226`, `:238`, `internal/edge/fleetforward.go:251` |
+
+| Re-pinned envelope | Verdict | Evidence and basis |
+|---|---|---|
+| `.` | **Approve for root reads** | The new file read belongs to the interactive command. Its network write uses the existing authenticated console client and owner-checked endpoint. `domains_cli.go:522`, `:536`, `:619`, `apimode.go:5045` |
+| `internal/edge` | **Reject** | The final cookie handoff, ordinary `.carlos` dispatch, and purge authorization have the failures above. `internal/edge/edge.go:2972`, `internal/edge/pathselect.go:327`, `internal/edge/pathremote.go:115` |
+| `internal/gate` | **Approve** | The exported wrapper delegates to the existing request-header scrubber. It adds no external input or authority. `internal/gate/gate.go:287`, `:289` |
+| `internal/host` | **Reject** | The writer publishes an owner decision using a target filter that differs from Reload’s dispatch rule. `internal/host/edgesfile.go:238`, `:872`, `:879` |
+
+Gate-cookie delivery and routing-derived authority have now produced findings in both rounds. Under the repository’s stopping rule, pause before a third incremental fix. My recommendation is to enforce cookie removal at final app delivery and derive ownership and purge decisions from the same effective target selection, with guard tests for each boundary.
+
+**NOT READY**

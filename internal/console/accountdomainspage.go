@@ -18,12 +18,14 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"golang.org/x/net/publicsuffix"
 
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/plans"
 	"github.com/carlosframework/platform/internal/registrar"
 )
@@ -54,6 +56,9 @@ func (p page) DNSElsewhereCopy() any { return domainDNSElsewhereCopy }
 
 // DomainMoveCopy is Move to Carloku and a live transfer's words.
 func (p page) DomainMoveCopy() any { return domainMoveCopy }
+
+// DomainPathsCopy is a domain page's Path routes section (#1722).
+func (p page) DomainPathsCopy() any { return domainPathsCopy }
 
 // domainAddressView is one address row.
 type domainAddressView struct {
@@ -139,6 +144,35 @@ type domainPageView struct {
 	// is not offered for such a domain (spec §12.3).
 	DNSElsewhereLine string
 	AddAddressHref   string
+	// PathRoutes is every address's published prefix map (#1722), sorted
+	// by address and then prefix; shown to every member, as the CLI read is.
+	PathRoutes []domainPathRow
+}
+
+// domainPathRow is one prefix of an address's published map.
+type domainPathRow struct {
+	Host, Prefix, Target string
+}
+
+// domainPathRows is c's addresses' published prefix maps as rows, sorted by
+// address (the card's order) and then prefix.
+func domainPathRows(c domainCard) []domainPathRow {
+	var out []domainPathRow
+	for _, a := range c.Addresses {
+		prefixes := make([]string, 0, len(a.claim.Paths))
+		for p := range a.claim.Paths {
+			// The edge's own segment routes nothing on any box (#1722),
+			// whatever an old claim still holds, so it is not shown.
+			if p != domains.ReservedPathPrefix {
+				prefixes = append(prefixes, p)
+			}
+		}
+		sort.Strings(prefixes)
+		for _, p := range prefixes {
+			out = append(out, domainPathRow{Host: a.Host, Prefix: "/" + p, Target: a.claim.Paths[p]})
+		}
+	}
+	return out
 }
 
 // domainRecordRow is one record to set at the other registrar. Or marks
@@ -463,7 +497,8 @@ func (s *Server) domainPage(ctx context.Context, acct *Account, owner bool, c do
 		apps = s.domainActionApps(ctx, acct)
 	}
 	cv := s.domainCardFor(acct, c, s.domainCurrency(acct), owner, ready, detachableApps(apps))
-	v := &domainPageView{Eyebrow: domainsFill(domainsPageCopy.PageEyebrow, "{account}", acct.Name), Card: cv}
+	v := &domainPageView{Eyebrow: domainsFill(domainsPageCopy.PageEyebrow, "{account}", acct.Name), Card: cv,
+		PathRoutes: domainPathRows(c)}
 	if !cv.Bought {
 		if t := domainLiveTile(cv.live, cv.total); t != nil {
 			v.Tiles = append(v.Tiles, *t)

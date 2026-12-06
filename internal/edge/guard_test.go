@@ -222,7 +222,7 @@ func TestGuardBeforeGateAndCache(t *testing.T) {
 		e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
 		e.cache.Put(CacheKey{Host: host, Method: "GET", Path: "/.env"}, "", &CachedResponse{
 			StatusCode: 200, Header: http.Header{"Content-Type": {"text/plain"}}, Body: []byte("cached secret"),
-			StoredAt: time.Now(), TTL: time.Minute,
+			StoredAt: time.Now(), TTL: time.Minute, Served: servedIdentity(e.current()[host].route),
 		})
 	}
 

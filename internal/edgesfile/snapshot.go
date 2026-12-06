@@ -86,6 +86,10 @@ type PlacementView struct {
 	// publishes (ruling C3); a reader falls back to that one at 0.
 	BoxMemTotalMiB int64                      `json:"box_mem_total_mib"`
 	Hosts          map[string]json.RawMessage `json:"hosts"`
+	// FleetServing is the hub's fleet_serving (hub HA spec §3.3), read
+	// only by the home election (FleetServing, ClaimEligible). Tenant
+	// placement keeps HomeEligible and never reads it.
+	FleetServing json.RawMessage `json:"fleet_serving,omitempty"`
 
 	// Generation is when the box last wrote the file (RFC 3339), which
 	// region HA spec 2's placement policy reads as headroom's age.

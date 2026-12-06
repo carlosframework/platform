@@ -44,6 +44,11 @@
 // account, the opposite of what an operator asking "who is using what"
 // would take from it.
 //
+// Fleet boxes (#1716) publish under fleets/<fleet>/ instead, and are read
+// for this door alone (fleetmetrics.go). A fleet box's reading is an
+// account's only when that account owns the fleet, the box's own overhead is
+// the fleet owner's, and each such row names its fleet beside its box.
+//
 // The other limit is by design rather than a defect: an instance that is
 // ASLEEP has no cgroup and therefore no sample, so it is not here at all.
 // That is the right shape for the question ("who is using what RIGHT NOW")
@@ -53,9 +58,15 @@ package console
 
 import (
 	"log"
+	"math"
 	"net/http"
 	"sort"
+	"strconv"
+	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -81,6 +92,22 @@ type apiStatusInstance struct {
 	// number an operator would act on.
 	CPU *float64 `json:"cpu,omitempty"`
 	Mem *int64   `json:"mem_bytes,omitempty"`
+	// Fleet is the fleet the box belongs to, "" for a platform box. A fleet
+	// box's label is unique only within its fleet, so Fleet and Box together
+	// name the box, which is the instance's copy (#1716).
+	Fleet string `json:"fleet,omitempty"`
+	// CPUMean, CPUPeak, MemMean and MemPeak summarise the 48 hours of
+	// readings the sweep holds for the unit, from the samples tagged as its
+	// latest is (the same tenant, or none), so a previous tenant's load on
+	// the same unit name is not counted (#1716). Absent with no reading.
+	CPUMean *float64 `json:"cpu_mean,omitempty"`
+	CPUPeak *float64 `json:"cpu_peak,omitempty"`
+	MemMean *int64   `json:"mem_mean_bytes,omitempty"`
+	MemPeak *int64   `json:"mem_peak_bytes,omitempty"`
+	// RequestsPerHour is the instance's requests per hour since 00:00 UTC
+	// yesterday, from its box's usage days (statusRequestRates). Absent when
+	// those days hold no count for it.
+	RequestsPerHour *float64 `json:"requests_per_hour,omitempty"`
 	// Platform marks a unit that matched no route: the console's own unit,
 	// system units, the agent itself. They are charged to the ops account by
 	// the economics pass and they are shown here for the same reason — an
@@ -146,41 +173,68 @@ func (s *Server) handleAPIStatusInstances(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	fleets, err := reg.ListFleets()
+	if err != nil {
+		log.Printf("console: api status instances: fleets: %v", err)
+		jsonError(w, http.StatusBadGateway, "could not read the fleet list — try again")
+		return
+	}
+	targets, fleetsUnread := fleetSweepTargets(r.Context(), reg, fleets)
+	fleetBoxes, sweptUnread, boxesRefused := s.loadFleetMetrics(r.Context(), targets)
+	fleetsUnread = append(fleetsUnread, sweptUnread...)
+	sort.Strings(fleetsUnread)
+
 	want := r.URL.Query().Get("account")
 	rows := []apiStatusInstance{}
+	add := func(row apiStatusInstance) {
+		if want != "" && row.Account != want {
+			return
+		}
+		rows = append(rows, row)
+	}
 	for _, b := range boxes {
 		for _, u := range b.Units {
-			row := apiStatusInstance{Box: b.Box, Unit: u.Unit, CPU: u.CPUFrac, Mem: u.MemBytes}
+			row := statusRowBase(b, u)
 			row.Region, row.RegionName = s.boxRegion(b.Box)
 			who := attrib.attribute(u.Unit, b.latestOwner(u))
 			switch who.class {
 			case unitTenant:
 				row.Host, row.Account, row.App = who.host, who.owner.Account, who.owner.App
-				// The app, for display only: the host's record, else the
-				// console box's route, when it names the same account.
-				if rec, ok := apps[who.host]; ok && row.App == "" && rec.Account == row.Account {
-					row.App = rec.App
-				}
-				if rt, ok := localApps[who.host]; ok && row.App == "" && release.RouteAccount(rt) == row.Account {
-					row.App = rt.App
-				}
+				fillStatusApp(&row, who.host, apps, localApps)
 			case unitPlatform:
 				row.Platform, row.Account = true, release.OpsAccount
 			default:
-				row.Unattributed, row.Host = true, who.host
-				if row.Host == "" {
-					row.Host = u.Unit
-				}
+				markUnattributed(&row, who.host, u.Unit)
 			}
-			if want != "" && row.Account != want {
-				continue
-			}
-			rows = append(rows, row)
+			add(row)
 		}
 	}
-	// Sorted by box then host then unit: the sweep's order is not stable
-	// between calls, and a listing that reshuffles is one nobody can diff.
+	for _, fb := range fleetBoxes {
+		for _, u := range fb.View.Units {
+			// No region: the console's name map knows platform boxes, and
+			// a fleet box's label may be a platform box's name too.
+			row := statusRowBase(fb.View, u)
+			row.Fleet = fb.Fleet
+			if !printableName(u.Unit) {
+				// The box names its units, and a name with control bytes
+				// would draw rows of its own in a terminal (review round 1,
+				// P2-3). Listed quoted, and nobody's.
+				row.Unit = strconv.QuoteToASCII(u.Unit)
+				markUnattributed(&row, "", row.Unit)
+				add(row)
+				continue
+			}
+			fleetStatusRow(&row, attrib.attribute(u.Unit, fb.View.latestOwner(u)), fb.Account, u.Unit, apps, localApps)
+			add(row)
+		}
+	}
+	// Sorted by fleet (platform boxes first), box, host, then unit: the
+	// sweep's order is not stable between calls, and a listing that
+	// reshuffles is one nobody can diff.
 	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].Fleet != rows[j].Fleet {
+			return rows[i].Fleet < rows[j].Fleet
+		}
 		if rows[i].Box != rows[j].Box {
 			return rows[i].Box < rows[j].Box
 		}
@@ -189,5 +243,143 @@ func (s *Server) handleAPIStatusInstances(w http.ResponseWriter, r *http.Request
 		}
 		return rows[i].Unit < rows[j].Unit
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"instances": rows})
+	recorded := map[metrics.Owner]bool{}
+	for _, o := range apps {
+		recorded[o] = true
+	}
+	s.statusRequestRates(r.Context(), rows, time.Now(), recorded)
+	out := map[string]any{"instances": rows}
+	if len(fleetsUnread) > 0 {
+		// Said rather than left out: a fleet whose readings could not be
+		// read would otherwise look like a fleet with nothing awake.
+		out["fleets_unread"] = fleetsUnread
+	}
+	if len(boxesRefused) > 0 {
+		// A box past the strict fleet-chunk limits (fleetmetrics.go) has
+		// hours left out; said, so a short row list is not read as the
+		// box's whole load.
+		out["fleet_boxes_refused"] = boxesRefused
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// statusRowBase is a row's box, unit, latest readings and 48h summary.
+func statusRowBase(b BoxMetricsView, u UnitRow) apiStatusInstance {
+	row := apiStatusInstance{Box: b.Box, Unit: u.Unit, CPU: u.CPUFrac, Mem: u.MemBytes}
+	row.CPUMean, row.CPUPeak, row.MemMean, row.MemPeak = unitWindowStats(b, u)
+	return row
+}
+
+// fillStatusApp names a tenant row's app, for display only, when the
+// evidence did not: the host's record, else the console box's route, when
+// either names the same account.
+func fillStatusApp(row *apiStatusInstance, host string, apps map[string]metrics.Owner, localApps map[string]registry.Route) {
+	if rec, ok := apps[host]; ok && row.App == "" && rec.Account == row.Account {
+		row.App = rec.App
+	}
+	if rt, ok := localApps[host]; ok && row.App == "" && release.RouteAccount(rt) == row.Account {
+		row.App = rt.App
+	}
+}
+
+// markUnattributed is a row whose account cannot be established: named by
+// its host, else its unit.
+func markUnattributed(row *apiStatusInstance, host, unit string) {
+	row.Unattributed, row.Host = true, host
+	if row.Host == "" {
+		row.Host = unit
+	}
+}
+
+// fleetStatusRow attributes a fleet box's reading (see fleetmetrics.go's
+// TRUST): a tenant's only when the evidence names the fleet's own account,
+// the box's overhead to that account, anything else unattributed.
+func fleetStatusRow(row *apiStatusInstance, who unitOwnership, fleetAccount, unit string, apps map[string]metrics.Owner, localApps map[string]registry.Route) {
+	switch {
+	case who.class == unitTenant && fleetAccount != "" && who.owner.Account == fleetAccount:
+		row.Host, row.Account, row.App = who.host, who.owner.Account, who.owner.App
+		fillStatusApp(row, who.host, apps, localApps)
+	case who.class == unitPlatform && fleetAccount != "":
+		row.Platform, row.Account = true, fleetAccount
+	default:
+		markUnattributed(row, who.host, unit)
+	}
+}
+
+// printableName reports whether a name a box chose is fit to show: valid
+// UTF-8, every rune printable, and no longer than any unit name needs.
+func printableName(s string) bool {
+	if len(s) > 512 || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if !unicode.IsPrint(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// unitWindowStats is the mean and peak of u's swept readings, over the
+// samples tagged with the same tenant as its latest (or, latest untagged,
+// the untagged ones). Each figure is nil when no such sample has that
+// reading.
+//
+// The readings may come from a fleet box, which publishes any number JSON
+// allows (fleetmetrics.go's TRUST), and one figure the encoder cannot write
+// fails the whole listing. So a CPU reading that is not finite in the
+// compact float32 series (a float64 past its range) is skipped, and memory
+// is summed in float64 so a sum past int64 cannot wrap: the mean of
+// int64 readings is itself within int64, clamped against rounding.
+func unitWindowStats(b BoxMetricsView, u UnitRow) (cpuMean, cpuPeak *float64, memMean, memPeak *int64) {
+	n := len(u.cpu)
+	if n == 0 || len(u.mem) != n {
+		return nil, nil, nil, nil
+	}
+	tagged := len(u.owner) == n
+	var latest int32 = -1
+	if tagged {
+		latest = u.owner[n-1]
+	}
+	var (
+		cpuSum, cpuMax float64
+		cpuN           int
+		memSum         float64
+		memMax         int64
+		memN           int
+	)
+	for i := 0; i < n; i++ {
+		if tagged && u.owner[i] != latest {
+			continue
+		}
+		if c := float64(u.cpu[i]); !math.IsNaN(c) && !math.IsInf(c, 0) {
+			cpuSum += c
+			if cpuN == 0 || c > cpuMax {
+				cpuMax = c
+			}
+			cpuN++
+		}
+		if m := u.mem[i]; m >= 0 {
+			memSum += float64(m)
+			if memN == 0 || m > memMax {
+				memMax = m
+			}
+			memN++
+		}
+	}
+	if cpuN > 0 {
+		mean := cpuSum / float64(cpuN)
+		if !math.IsInf(mean, 0) {
+			cpuMean = &mean
+		}
+		cpuPeak = &cpuMax
+	}
+	if memN > 0 {
+		mean := int64(math.MaxInt64)
+		if f := memSum / float64(memN); f < math.MaxInt64 {
+			mean = int64(f)
+		}
+		memMean, memPeak = &mean, &memMax
+	}
+	return cpuMean, cpuPeak, memMean, memPeak
 }

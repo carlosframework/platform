@@ -349,38 +349,74 @@ func (e *instanceOverlayListErr) Unwrap() error { return e.error }
 // route loop — never two goroutines sharing one closure. A caller that ever
 // shared one instanceOverlayLoader value across concurrently running sweeps
 // would race on this map; don't.
+//
+// It is indexedOverlayLoader with no index: Sync, Reach and SyncExec without
+// WithOverlayIndex list every app once per pass.
 func instanceOverlayLoader(ctx context.Context, s release.Store) func(acct, app, host string) (*Manifest, string, error) {
+	load := indexedOverlayLoader(ctx, s, nil)
+	return func(acct, app, host string) (*Manifest, string, error) {
+		m, etag, _, err := load(acct, app, host)
+		return m, etag, err
+	}
+}
+
+// indexedOverlayLoader is instanceOverlayLoader with the per-app listing
+// served from ix when its gate says the app is unchanged (SyncExec with
+// WithOverlayIndex). cached is true when the host set came from the index
+// rather than from a listing made during this pass; the caller must not act
+// on a change such an answer implies before ix.Confirm, after which every
+// later call for that app answers from the confirmed listing with cached
+// false. A nil ix lists once per app per pass exactly as
+// instanceOverlayLoader does, and never answers cached. The per-host Get is
+// always live.
+func indexedOverlayLoader(ctx context.Context, s release.Store, ix *OverlayIndex) func(acct, app, host string) (*Manifest, string, bool, error) {
 	type appKey struct{ acct, app string }
 	type indexRes struct {
-		hosts map[string]bool
-		err   error
+		hosts  map[string]bool
+		err    error
+		cached bool
+		stamp  uint64
 	}
 	index := map[appKey]indexRes{}
-	return func(acct, app, host string) (*Manifest, string, error) {
+	return func(acct, app, host string) (*Manifest, string, bool, error) {
 		ak := appKey{acct, app}
 		idx, done := index[ak]
+		if done && idx.cached {
+			// A listing stored after this pass memoized a cached answer was
+			// made during the pass (its own Confirm): live from here on.
+			if hosts, stamp, ok := ix.stored(acct, app); ok && stamp != idx.stamp {
+				idx = indexRes{hosts: hosts, stamp: stamp}
+				index[ak] = idx
+			}
+		}
 		if !done {
-			hosts, err := instanceOverlays(ctx, s, acct, app)
+			var hosts map[string]bool
+			var err error
+			if ix == nil {
+				hosts, err = instanceOverlays(ctx, s, acct, app)
+			} else {
+				hosts, idx.cached, idx.stamp, err = ix.lookup(ctx, s, acct, app)
+			}
 			if err != nil {
 				err = &instanceOverlayListErr{fmt.Errorf("%s/%s: instance config listing failed: %w", acct, app, err)}
 			}
-			idx = indexRes{hosts: hosts, err: err}
+			idx.hosts, idx.err = hosts, err
 			index[ak] = idx
 		}
 		if idx.err != nil {
-			return nil, "", idx.err
+			return nil, "", false, idx.err
 		}
 		if !idx.hosts[host] {
-			return nil, "", nil
+			return nil, "", idx.cached, nil
 		}
 		m, etag, found, err := LoadInstanceConfig(ctx, s, acct, app, host)
 		if err != nil {
-			return nil, "", fmt.Errorf("%s/%s: instance config for %s: %w", acct, app, host, err)
+			return nil, "", idx.cached, fmt.Errorf("%s/%s: instance config for %s: %w", acct, app, host, err)
 		}
 		if !found {
-			return nil, "", nil
+			return nil, "", idx.cached, nil
 		}
-		return m, etag, nil
+		return m, etag, idx.cached, nil
 	}
 }
 func ApplyInstance(ctx context.Context, s release.Store, acct, app, host string, sets map[string]Var, unsets []string) (claimResult0 int, claimResult1 string, claimResult2 error) {

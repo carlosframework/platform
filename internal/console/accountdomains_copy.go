@@ -247,3 +247,16 @@ var domainMoveCopy = struct {
 
 // A live transfer's one-line status on its domain's card and page is its
 // purchase card's (transferStatusLine), from transferCardCopy.
+
+// domainPathsCopy is a domain page's Path routes section (#1722): every
+// address with a published prefix map, each prefix and the hostname that
+// serves it. Read-only; the note names the command that changes it.
+var domainPathsCopy = struct {
+	Title, Address, Path, ServedBy, Note string
+}{
+	Title:    "Path routes",
+	Address:  "Address",
+	Path:     "Path",
+	ServedBy: "Goes to",
+	Note:     "This is the published map. A request whose path starts with one of these segments goes to the app beside it, if that app can take it here. Everything else stays with the address’s own app. Change the map with carlos domains paths.",
+}

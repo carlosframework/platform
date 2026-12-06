@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/release"
@@ -16,45 +15,40 @@ import (
 // it first, and an empty or failed listing is "no evidence".
 type evidenceFunc func(ctx context.Context) bool
 
-// isTrashMarkerKey reports whether key is some app's trash marker,
-// apps/<sqid>/<app>/deleted.json exactly.
-func isTrashMarkerKey(key string) bool {
-	parts := strings.SplitN(key, "/", 4)
-	return len(parts) == 4 && parts[0] == "apps" && key == release.AppTombstoneKey(parts[1], parts[2])
-}
-
 // bucketEvidence is the tripwire over a listing already taken. Markers do not
 // count: they are the one thing this feature writes into a bucket that holds
 // nothing else, so a wrong, empty bucket would otherwise vouch for itself
 // with the pass's own markers (astra 5.2).
 func bucketEvidence(keys []string) bool {
 	for _, key := range keys {
-		if !isTrashMarkerKey(key) {
+		if !release.IsTrashMarkerKey(key) {
 			return true
 		}
 	}
 	return false
 }
 
-// listEvidence lists apps/ once. listed is false when the listing failed;
-// evidence is the tripwire's answer, false for a failed listing too.
-func (s *Server) listEvidence(ctx context.Context) (keys []string, listed, evidence bool) {
+// evidence probes apps/ for the tripwire (release.ListEvidence): one page on
+// a bucket with live apps, the whole walk on one of nothing but markers.
+// listed is false when the listing failed; evidence is the tripwire's answer,
+// false for a failed listing too.
+func (s *Server) evidence(ctx context.Context) (listed, evidence bool) {
 	if s.cfg.Releases == nil {
-		return nil, false, false
+		return false, false
 	}
-	keys, err := s.cfg.Releases.List(ctx, "apps/")
+	listed, evidence, err := release.ListEvidence(ctx, s.cfg.Releases, "apps/")
 	if err != nil {
 		log.Printf("console: list apps/ for the empty-bucket tripwire: %v", err)
 		jobFailed(ctx, fmt.Errorf("list apps/ for the empty-bucket tripwire: %w", err))
-		return nil, false, false
+		return false, false
 	}
-	return keys, true, bucketEvidence(keys)
+	return listed, evidence
 }
 
-// doorEvidence is the evidenceFunc a door passes to settleApp: it lists only
+// doorEvidence is the evidenceFunc a door passes to settleApp: it probes only
 // if settleApp actually reaches an absence branch.
 func (s *Server) doorEvidence(ctx context.Context) bool {
-	_, _, ev := s.listEvidence(ctx)
+	_, ev := s.evidence(ctx)
 	return ev
 }
 

@@ -521,6 +521,7 @@ func TestServeHTTPCacheHitNeverInvokesActivator(t *testing.T) {
 		Body:       []byte("cached page"),
 		StoredAt:   time.Now(),
 		TTL:        time.Minute,
+		Served:     servedIdentity(e.current()["cached.example.com"].route),
 	})
 
 	rec := httptest.NewRecorder()

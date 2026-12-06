@@ -95,3 +95,11 @@ func TestErrshipLostAckDoesNotStrandLaterChunks(t *testing.T) {
 		}
 	}
 }
+
+// TestErrshipUploadErrorForgetsLedger: see requireUploadErrorForgetsLedger.
+func TestErrshipUploadErrorForgetsLedger(t *testing.T) {
+	t.Parallel()
+	requireUploadErrorForgetsLedger(t, applog.FamilyErrors, func(ctx context.Context, s release.Store, f *pruneFixture, l *pruneLedger, at time.Time) {
+		errshipFlush(ctx, s, map[applog.AppKey][]apperr.Record{f.k: {{TS: at, Box: "box1", Seq: 99, Source: "log", Name: "boom", FP: "fp"}}}, l)
+	})
+}

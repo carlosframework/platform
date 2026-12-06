@@ -40,16 +40,8 @@ func TestStatusElectsTheSameHomeAsTheEdge(t *testing.T) {
 		return fmt.Sprintf(`{"v":1,"box":%q,"eip":"","private_ip":%q,"private_cidr":"10.0.0.0/16","region":"eu-west-1","placement":"ie","hosts":{%q:{%s}}}`, box, privateIP, host, entry)
 	}
 	const owner = `"account":"acct1","app":"shop"`
-	const unknown = "(unknown)"
-	rows := []struct {
-		name  string
-		files map[string]string // bucket key name -> body
-		// edgeHA is the in-region region HA reader's winner, edge every
-		// other reader's; "" = no winner.
-		edge, edgeHA string
-		// door is what the door shows: a box, "" for no winner, or unknown.
-		door string
-	}{
+	const unknown = electionUnknown
+	rows := []statusElectionRow{
 		{"the higher stamp wins",
 			map[string]string{
 				"box-a": public("box-a", "192.0.2.1", `"role":"home","stamp":1,`+owner+`,`+block("/old/", "aaaaaaaaaaaaaaaa", 1761382800)),
@@ -121,6 +113,30 @@ func TestStatusElectsTheSameHomeAsTheEdge(t *testing.T) {
 				"box-b": public("box-b", "192.0.2.2", `"role":"home","stamp":"bad",`+owner+`,`+block("/new/", "bbbbbbbbbbbbbbbb", 1761382800)),
 			}, "box-a", "box-a", unknown},
 	}
+	assertStatusElection(t, host, rows)
+}
+
+// electionUnknown is a row's door when the door shows unknown.
+const electionUnknown = "(unknown)"
+
+// statusElectionRow is one world of the status election table: its files,
+// keyed by bucket key name, and each answer.
+type statusElectionRow struct {
+	name  string
+	files map[string]string // bucket key name -> body
+	// edgeHA is the in-region region HA reader's winner, edge every
+	// other reader's; "" = no winner.
+	edge, edgeHA string
+	// door is what the door shows: a box, "" for no winner, or unknown.
+	door string
+}
+
+// assertStatusElection runs every row for every reader: a real homeMap for
+// that reader folds the files, and the door elects over a ReadSnapshot of
+// the same store (TestStatusElectsTheSameHomeAsTheEdge).
+func assertStatusElection(t *testing.T, host string, rows []statusElectionRow) {
+	t.Helper()
+	const unknown = electionUnknown
 	readers := []struct {
 		name, file  string
 		privateDial bool
@@ -196,4 +212,26 @@ func sameAssetsBlock(a *edgesfile.HostAssets, b *edgesAssetsView) bool {
 		return a == nil && b == nil
 	}
 	return slices.Equal(a.Paths, b.Paths) && a.Gen == b.Gen && a.At == b.At && a.Primary == b.Primary
+}
+
+// TestStatusElectionAgreesOnBootingFleetHub (hub HA spec §3.3): a booting
+// hub's fleet name (a "fleet" entry on a file with "fleet_serving") is
+// elected by the door as the edge folds it, while a booting box's ordinary
+// tenant name is elected by neither.
+func TestStatusElectionAgreesOnBootingFleetHub(t *testing.T) {
+	const host = "shop.example.com"
+	booting := func(box, eip, top, entry string) string {
+		return fmt.Sprintf(`{"v":1,"box":%q,"eip":%q,"region":"eu-west-1","placement":"ie","box_role":"booting","admitted":false,"drained":false%s,"hosts":{%q:{%s}}}`, box, eip, top, host, entry)
+	}
+	const owner = `"account":"acct1","app":"shop"`
+	assertStatusElection(t, host, []statusElectionRow{
+		{"a booting fleet hub is elected",
+			map[string]string{
+				"hub": booting("hub", "192.0.2.1", `,"fleet_serving":true`, `"role":"home","fleet":true,`+owner),
+			}, "hub", "hub", "hub"},
+		{"a booting ordinary tenant is not elected",
+			map[string]string{
+				"box-a": booting("box-a", "192.0.2.1", `,"fleet_serving":true`, `"role":"home",`+owner),
+			}, "", "", ""},
+	})
 }

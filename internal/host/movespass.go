@@ -1346,17 +1346,44 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 // doubt is work: the pass walks the bucket. A move started by a write whose
 // bump failed waits for the backstop rebuild (or for any pass that walks).
 // The snapshot is listed under the pass's judge, as the walk is.
+//
+// Only records whose body carries a move are judged (movesIdleSelector, S3
+// polling part 4 §3.1); an unread or undecodable body makes the walk judge
+// every key, as before. So a slot that cannot be read for a record with no
+// move no longer makes the pass walk: the one stated exception to part 4's
+// "decisions are unchanged" (spec §3.1). movesPass's own walk still judges
+// every record and fails on that slot as before.
 func (w *movesWorker) movesIdle(ctx context.Context, s release.Store, judge *provision.LifetimeJudge) bool {
 	vs, _, ok := viewStore(ctx, s)
 	if !ok || !w.walkedIdle {
 		return false
 	}
-	recs, unreadable, err := provision.ListAllRecordsStrictJudged(ctx, vs, judge)
+	recs, _, unreadable, cov, err := provision.ListAllRecordsSelected(ctx, vs, judge, true, nil, movesIdleSelector)
+	if movesIdleWalked != nil {
+		movesIdleWalked(recs, unreadable, cov, err)
+	}
 	if err != nil || len(unreadable) > 0 || slices.ContainsFunc(recs, func(r provision.Record) bool { return r.Move != nil }) {
 		return false
 	}
 	return !w.localMoveState()
 }
+
+// movesIdleSelector picks the records the idle check acts on: those whose
+// body carries a move. A body that did not read or decode is judged by the
+// walk itself (provision.selectForWalk), so it is not picked here.
+func movesIdleSelector(listed []provision.ListedRecord) map[string]bool {
+	out := map[string]bool{}
+	for _, lr := range listed {
+		if lr.Rec != nil && lr.Rec.Move != nil {
+			out[lr.Key] = true
+		}
+	}
+	return out
+}
+
+// movesIdleWalked, set only by tests, is told what each idle check's walk
+// of the view returned.
+var movesIdleWalked func(recs []provision.Record, unreadable map[string]bool, cov provision.Coverage, err error)
 
 // localMoveState reports whether this worker holds anything a moves pass
 // acts on or cleans up from its record walk, whatever the records say: a

@@ -1398,6 +1398,9 @@ type Server struct {
 	// dashboard and every owner's app-metrics page don't each re-sweep 48h of
 	// chunks per request.
 	metricsCache metricsCache
+	// fleetMetrics is the fleet boxes' sweep for the operator's
+	// live-tenancy read only (fleetmetrics.go, #1716).
+	fleetMetrics fleetMetricsCache
 	// economicsCache holds LoadEconomics's last successful sweep per period
 	// ("mtd", "last", "7d" — economicsview.go). Same shape as metricsCache,
 	// keyed by period so a cold sweep for one period never blocks a caller
@@ -1535,11 +1538,16 @@ type Server struct {
 	// (apilinks.go). Tests only: the barrier between the apps row and the
 	// forward row.
 	linkPublishHook func(linkID, stage string)
-	// appSettingHook, when non-nil, is called by appSettingWrite after it
+	// appSettingHook, when non-nil, is called by appSettingMutation (so by
+	// appSettingWrite and the edge-rules PUT) after it
 	// has read the app it was admitted for and before it takes the app
 	// lock. Tests only: the barrier that delays a setting write past an
 	// unpublish.
 	appSettingHook func(sqid, app string)
+	// edgeRulesGateHook, when non-nil, is called by the edge-rules PUT as
+	// soon as its gate has admitted the app. Tests only: the barrier that
+	// replaces the app between admission and the write.
+	edgeRulesGateHook func(sqid, app string)
 	// homeLink is the home side's link state (homelink.go): the link
 	// request in flight, a pending unlink, and the lock that serializes the
 	// home link doors.
@@ -2483,13 +2491,16 @@ type page struct {
 
 	Apps []appRow // account home
 	// The account home's lists (applist.go): Apps after the q filter
-	// (AppFilter), split into the viewer's starred apps, the other permanent
-	// apps and the other temporary apps. Apps stays every live app.
-	StarredApps   []appRow
-	RegularApps   []appRow
-	TemporaryApps []appRow
-	AppFilter     string
-	AppListCopy   appListCopy
+	// (AppFilter), split into the deployed permanent apps (attention first,
+	// then the viewer's stars), the temporary apps and the permanent apps
+	// never deployed. Apps stays every live app; AppSummary counts all of
+	// them, whatever the filter.
+	DeployedApps   []appRow
+	TemporaryApps  []appRow
+	UndeployedApps []appRow
+	AppSummary     []appSummaryItem
+	AppFilter      string
+	AppListCopy    appListCopy
 	// AccountSubdomain is the account's subdomain on the settings page
 	// ("" for none), read-only (account subdomains spec §4.8);
 	// AccountSubdomainKnown is false when that could not be told, and the

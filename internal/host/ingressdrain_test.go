@@ -1168,3 +1168,24 @@ func TestIngressDrainClosesStartsAtStepOne(t *testing.T) {
 		t.Fatal("a refused drain closed the starts")
 	}
 }
+
+// On a hub (hub HA spec §3.2, S0) the edge kept its listeners open at step
+// 3: the report leaves listeners_closed_at unset, the log says so, and the
+// 3-minute exit is still scheduled.
+func TestIngressDrainReportKeptListening(t *testing.T) {
+	logs := captureLog(t)
+	f := newIngressFixture(t, healthyUntil(6*time.Second, ingresshealth.StateUnhealthy, ingresshealth.StateUnhealthy))
+	f.edge.out = edge.IngressClose{HeldClosed: 1, Finished: 3, Closed: 2, KeptListening: true}
+	rep := f.drain(t)
+	if rep.Result != "done" || rep.Verdict != ingressWithdrawn || rep.ListenersClosedAt != nil || rep.FinishedAt == nil ||
+		rep.HeldClosed != 1 || rep.Finished != 3 || rep.Closed != 2 || rep.CloseError != "" {
+		t.Fatalf("report %+v", rep)
+	}
+	want := "agent: ingress drain done: withdrawn; listeners kept open (hub), 3 request(s) finished, 2 cut, 1 held stream(s) closed"
+	if got := logs(); !strings.Contains(got, want) || strings.Contains(got, "listeners closed") {
+		t.Fatalf("log %q; want %q", got, want)
+	}
+	if as := f.clock.afters(); len(as) != 1 || as[0].d != ingressExitAfter {
+		t.Fatalf("scheduled %+v; want the 3-minute exit", as)
+	}
+}

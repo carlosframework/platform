@@ -69,6 +69,7 @@ type witnessWorld struct {
 	apps  [][2]string // account, app
 	now   time.Time
 	token string // paul's CLI token: an operator, owner of the ops account
+	root  string // the DirStore's directory, for bulk filler written uncounted
 }
 
 func newWitnessWorld(t *testing.T) *witnessWorld {
@@ -79,7 +80,7 @@ func newWitnessWorld(t *testing.T) *witnessWorld {
 	d.EnableChangeIndex()
 	s := newBucketShapedDirStore(d)
 	fx := newConsoleFixtureWith(t, consoleFixtureOptions{WithKey: true, Releases: s})
-	w := &witnessWorld{fx: fx, s: s, now: time.Now().UTC()}
+	w := &witnessWorld{fx: fx, s: s, now: time.Now().UTC(), root: root}
 	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
 		t.Fatal(err)
 	}
@@ -233,15 +234,16 @@ func TestRequestWitnessRunSweep(t *testing.T) {
 		housekeeping bool
 		want         map[string]int
 	}{
+		// Between housekeeping passes only records with a run or a session
+		// marker are judged (part 4, Task 5): the fixture has none.
 		{false, map[string]int{
-			"GetObject control": 1,  // the change index poll
-			"GetObject slots":   40, // baseline 2026-11-27; part 4 lowers slots
+			"GetObject control": 1, // the change index poll
 		}},
 		// Warm, a day's full orphan sweep has run (cold), so only apps with a
 		// recent run start are listed: none here.
 		{true, map[string]int{
 			"GetObject control": 1,  // the change index poll
-			"GetObject slots":   40, // baseline 2026-11-27; part 4 lowers slots
+			"GetObject slots":   40, // a housekeeping pass judges every record
 		}},
 	} {
 		got := witnessColdWarm(t, w, true, func() {
@@ -258,19 +260,21 @@ func TestRequestWitnessRunSweep(t *testing.T) {
 	}
 }
 
-// The seeds pass with no snapshot anywhere: it judges every record from the
-// record view all the same.
+// The seeds pass with no snapshot anywhere and no record carrying a seed:
+// it has nothing to sweep, so it judges no record and reads no slot (part
+// 4, Task 6; the baseline 2026-11-27 was 40 slot GETs).
 func TestRequestWitnessSeedSweep(t *testing.T) {
 	w := newWitnessWorld(t)
 	got := witnessColdWarm(t, w, true, func() { w.fx.srv.seedsIteration(context.Background()) })
 	requestwitness.Require(t, "seed sweep", got, map[string]int{
-		"GetObject control": 1,  // the change index poll
-		"GetObject slots":   40, // baseline 2026-11-27; part 4 lowers slots
+		"GetObject control": 1, // the change index poll; no slot GETs
 	})
 }
 
 // The lifetime migration worker's idle walk: every record already has its
 // lifetime, so the pass attempts nothing, and it walks the bucket itself.
+// It judges only pre-lifetime bodies (part 4, Task 7), and there are none,
+// so it reads no slot (the baseline 2026-11-27 was 40 slot GETs).
 func TestRequestWitnessMigrationIdleWalk(t *testing.T) {
 	w := newWitnessWorld(t)
 	w.fx.srv.cfg.LifetimesMigrate = true
@@ -283,8 +287,7 @@ func TestRequestWitnessMigrationIdleWalk(t *testing.T) {
 		"ListObjectsV2 accounts": 1,  // accounts/
 		"GetObject accounts":     4,  // the account manifests
 		"ListObjectsV2 apps":     25, // apps/, each account's app directories and each app's instances/
-		"GetObject apps":         40, // every instance record
-		"GetObject slots":        40, // baseline 2026-11-27; part 4 lowers slots
+		"GetObject apps":         40, // every instance record; no slot GETs
 	})
 }
 
@@ -432,5 +435,184 @@ func TestRequestWitnessRelayReconcile(t *testing.T) {
 			})
 			requestwitness.Require(t, "relay reconcile "+c.name, got, c.want)
 		})
+	}
+}
+
+// The expiry pass with every temporary row agreeing with its marker, so
+// nothing settles, expires or purges (spec 2026-11-28-s3-polling-5-tier1
+// §3.1). The bucket holds over 1,000 keys under apps/, so a flat walk would
+// cost two pages: the evidence probe stops at the first page's first key
+// that is not a marker, and each non-restoring temporary row costs one
+// marker GET.
+func TestRequestWitnessExpiryPass(t *testing.T) {
+	w := newWitnessWorld(t)
+	ctx := context.Background()
+	acct := w.accts[0]
+	for _, app := range []string{"tmp-a", "tmp-b", "tmp-c"} {
+		if ok, err := w.fx.st.CreateTemporaryAppIn(OpsAccountID, app, "paul@keymail.dev", w.now, w.now.Add(24*time.Hour)); err != nil || !ok {
+			t.Fatalf("CreateTemporaryAppIn(%s) = %v %v", app, ok, err)
+		}
+		w.putJSON(t, "apps/"+acct+"/"+app+"/channels/edge.json", map[string]any{})
+	}
+	// tmp-c is in the trash, row and marker agreeing, its purge not due.
+	trashedAt := w.now.Add(-time.Hour).Truncate(time.Second)
+	if err := release.TrashApp(ctx, w.s, acct, "tmp-c", "paul@keymail.dev", trashedAt); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := w.fx.st.ExpireAppRow(OpsAccountID, "tmp-c", trashedAt); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	for i := range 1000 {
+		p := filepath.Join(w.root, "apps", acct, "app01", "assets", fmt.Sprintf("f%04d.txt", i))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	settleObjects(t, w.root, w.now.Add(-time.Hour))
+	if keys, err := w.s.List(ctx, "apps/"); err != nil || len(keys) <= 1000 {
+		t.Fatalf("fixture: apps/ holds %d keys (%v); want more than one page", len(keys), err)
+	}
+	if !release.HasBucketListDirs(w.fx.srv.cfg.Releases) {
+		t.Fatal("fixture: the console's store does not say it is bucket-shaped")
+	}
+	// The pass's own requests are the same cold and warm. A fresh console's
+	// first pass also runs the hourly trash sweep it defers, whose refresh is
+	// the record view's first build (pinned on its own in
+	// TestTrashSweepFromViewColdWarm): still no flat walk of apps/. The warm
+	// pass, expiryPassInterval later, is inside the sweep's hour.
+	own := map[string]int{
+		"ListObjectsV2 apps-flat": 1, // the evidence probe: one page of apps/, not the walk (was 2)
+		"GetObject apps":          3, // each non-restoring temporary row's trash marker
+	}
+	wants := map[string]map[string]int{
+		"cold": {
+			"ListObjectsV2 apps-flat": 1,
+			"GetObject apps":          3 + 109, // the markers, and the view's walk
+			"ListObjectsV2 accounts":  1,       // the view's walk: accounts/
+			"GetObject accounts":      4,       // each account manifest
+			"ListObjectsV2 apps":      51,      // apps/, each account's apps, each app's dirs
+			"GetObject control":       1,       // the change index poll
+		},
+		"warm idle": own,
+	}
+	at := w.now
+	for _, phase := range []string{"cold", "warm idle"} {
+		w.s.wit.Reset()
+		if err := w.fx.srv.jobs.Run(ctx, "StartExpiryPass", func(ctx context.Context) error {
+			w.fx.srv.expiryPass(ctx, at)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		at = at.Add(expiryPassInterval)
+		for _, app := range []string{"tmp-a", "tmp-b"} {
+			if l, err := w.fx.st.AppLife(OpsAccountID, app); err != nil || l == nil || l.Trashed() {
+				t.Fatalf("%s: %s = %+v, %v; want live", phase, app, l, err)
+			}
+		}
+		requestwitness.Require(t, "expiry pass "+phase, w.s.wit.Counts(), wants[phase])
+	}
+}
+
+// trashViewWorld is the witness world with three apps in the trash, the
+// first (the ops account's) past release.TrashCooloff and marked as the
+// control plane, so a purge of it stops after its live marker re-read. The
+// record view is armed and has not been built; the counts are reset.
+func trashViewWorld(t *testing.T) (*witnessWorld, [2]string) {
+	t.Helper()
+	w := newWitnessWorld(t)
+	ctx := context.Background()
+	old := w.apps[0]
+	for i, a := range [][2]string{old, w.apps[5], w.apps[10]} {
+		at := w.now.Add(-time.Hour)
+		if i == 0 {
+			at = w.now.Add(-release.TrashCooloff - time.Hour)
+		}
+		if err := release.TrashApp(ctx, w.s, a[0], a[1], "paul@keymail.dev", at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.fx.st.SetAppControlPlane(OpsAccountID, old[1], true); err != nil {
+		t.Fatal(err)
+	}
+	settleObjects(t, w.root, w.now.Add(-time.Hour))
+	w.s.wit.Reset()
+	return w, old
+}
+
+// The hourly trash sweep nominates from the armed record view (spec
+// 2026-11-28-s3-polling-5-tier1 §3.4), cold (the view's first build) and
+// warm. Each phase is counted on its own: the view's build or refresh, the
+// nomination over the snapshot (no request at all, cold or warm), and the
+// purge's live marker re-read under the app lock.
+func TestTrashSweepFromViewNoRequests(t *testing.T) {
+	w, old := trashViewWorld(t)
+	ctx := context.Background()
+	for _, c := range []struct {
+		name string
+		view map[string]int
+	}{
+		{"cold", map[string]int{
+			"ListObjectsV2 accounts": 1,   // the view's first walk: accounts/
+			"GetObject accounts":     4,   // each account manifest
+			"ListObjectsV2 apps":     45,  // apps/, each account's apps, each app's instances/ and sidecars/
+			"GetObject apps":         100, // 40 records, and each app's manifest, sidecar manifest and marker
+			"GetObject control":      1,   // the change index poll
+		}},
+		{"warm", map[string]int{
+			"GetObject control": 1, // the change index poll
+		}},
+	} {
+		w.s.wit.Reset()
+		st, ok := w.fx.srv.recordWalkStore(ctx, w.fx.srv.cfg.Releases)
+		if !ok {
+			t.Fatalf("%s: the record view did not vouch", c.name)
+		}
+		requestwitness.Require(t, c.name+" record view", w.s.wit.Counts(), c.view)
+
+		w.s.wit.Reset()
+		got, err := release.ExpiredTrashAppsByDirs(ctx, st, w.now)
+		if err != nil || len(got) != 1 || got[0].Account != old[0] || got[0].App != old[1] {
+			t.Fatalf("%s: nominated %+v, %v; want %s/%s alone", c.name, got, err, old[0], old[1])
+		}
+		requestwitness.Require(t, c.name+" trash sweep nomination", w.s.wit.Counts(), map[string]int{})
+
+		w.s.wit.Reset()
+		w.fx.srv.sweepTrashedApp(ctx, got[0], w.now)
+		requestwitness.Require(t, c.name+" trash sweep live marker read", w.s.wit.Counts(), map[string]int{
+			"GetObject apps": 1, // the marker, re-read live under the app lock
+		})
+	}
+}
+
+// The whole hourly sweep, cold on a fresh console (its refresh is the
+// view's first build) and then warm: no listing of apps/ either way, only
+// the view's reads and the nominated app's marker, live.
+func TestTrashSweepFromViewColdWarm(t *testing.T) {
+	w, _ := trashViewWorld(t)
+	ctx := context.Background()
+	for _, c := range []struct {
+		name string
+		at   time.Time
+		want map[string]int
+	}{
+		{"cold", w.now, map[string]int{
+			"ListObjectsV2 accounts": 1,   // the view's first walk: accounts/
+			"GetObject accounts":     4,   // each account manifest
+			"ListObjectsV2 apps":     45,  // apps/, each account's apps, each app's instances/ and sidecars/
+			"GetObject apps":         101, // the walk's 100, and the nominated app's marker, live
+			"GetObject control":      1,   // the change index poll
+		}},
+		{"warm", w.now.Add(trashSweepEvery), map[string]int{
+			"GetObject control": 1, // the change index poll
+			"GetObject apps":    1, // the nominated app's marker, live
+		}},
+	} {
+		w.s.wit.Reset()
+		w.fx.srv.trashSweep(ctx, c.at)
+		requestwitness.Require(t, c.name+" trash sweep", w.s.wit.Counts(), c.want)
 	}
 }

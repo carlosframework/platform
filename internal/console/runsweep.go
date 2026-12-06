@@ -72,7 +72,9 @@ func (s *Server) runSweep(ctx context.Context, now time.Time) { s.runSweepPass(c
 // must not stop expiry and lost-run closing for the rest of the fleet, and
 // each of those acts on a record it read. The orphan phase is the exception:
 // a run directory no record names is deleted, so it runs only on a read that
-// saw every record.
+// saw every record. Between housekeeping passes only the records with a run
+// or a session marker are judged (runSweepSelector); a housekeeping pass
+// judges them all.
 //
 // With the record view armed the records are read from it (recordWalkStore);
 // every write, and the orphan phase's listing of runs/, stays on the bucket,
@@ -114,7 +116,10 @@ func (s *Server) runSweepPass(ctx context.Context, now time.Time, housekeeping b
 	// forgotten here, and expired below like any queued run.
 	s.runRelays.prune(now)
 	src, viewed := s.recordWalkStore(ctx, s.cfg.Releases)
-	recs, complete, err := provision.ListAllRecordsTolerantJudged(ctx, src, provision.JudgeFrom(ctx))
+	recs, complete, _, cov, err := provision.ListAllRecordsSelected(ctx, src, provision.JudgeFrom(ctx), false, nil, runSweepSelector(housekeeping))
+	if runSweepWalked != nil {
+		runSweepWalked(recs, complete, cov, err)
+	}
 	if err != nil {
 		log.Printf("console: run sweep: list records: %v", err)
 		jobFailed(ctx, fmt.Errorf("run sweep: list records: %w", err))
@@ -160,7 +165,11 @@ func (s *Server) runSweepPass(ctx context.Context, now time.Time, housekeeping b
 			s.sweepTerminalRun(ctx, c, r, now)
 		}
 	}
-	if !housekeeping || !complete {
+	// The orphan phase deletes what no record names, so it needs the whole
+	// record set: a housekeeping pass (which judges every record) whose
+	// walk was complete. Coverage.Certifies is the one place that is
+	// decided (S3 polling part 4, spec §3.1).
+	if !housekeeping || !cov.Certifies(complete) {
 		return
 	}
 	candidates, full := s.orphanCandidates(ctx, apps, now)
@@ -176,6 +185,34 @@ func (s *Server) runSweepPass(ctx context.Context, now time.Time, housekeeping b
 	}
 	s.scanOrphanGrants(ctx, apps, grants, now)
 }
+
+// runSweepSelector is the run sweep's judged selection (S3 polling part 4,
+// spec §3.2). A housekeeping pass judges every record (nil): it builds the
+// app set and the named runs and grants the orphan phase deletes against.
+// Every other pass judges only the records whose body carries an ActiveRun
+// or an Interactive marker: there the app set and completeness are not
+// consulted (the orphan phase returns first; complete only logs), the
+// marker phase acts only on records with Interactive, and the run phase
+// only on records with ActiveRun. A body that did not read or decode is
+// judged whatever this returns (provision.selectJudged).
+func runSweepSelector(housekeeping bool) provision.Selector {
+	if housekeeping {
+		return nil
+	}
+	return func(listed []provision.ListedRecord) map[string]bool {
+		out := map[string]bool{}
+		for _, lr := range listed {
+			if lr.Rec != nil && (lr.Rec.ActiveRun != nil || lr.Rec.Interactive != nil) {
+				out[lr.Key] = true
+			}
+		}
+		return out
+	}
+}
+
+// runSweepWalked, set only by tests, is told what each pass's record walk
+// returned.
+var runSweepWalked func(recs []provision.Record, complete bool, cov provision.Coverage, err error)
 
 // orphanGrantScanEvery is how often each app's interactive/ is scanned for
 // orphan grants, whatever the record view's mode (fix round 1, P2 4).

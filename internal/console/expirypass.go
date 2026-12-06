@@ -41,7 +41,7 @@ func (s *Server) StartExpiryPass(ctx context.Context) {
 
 // expiryPass is one pass at the given clock.
 //
-// It lists apps/ once, for the tripwire and the settle sweep. With no
+// It probes apps/ once for the tripwire (Server.evidence). With no
 // evidence (spec §2, a tripped pass) it expires nothing and finalises nothing
 // from absence, but it still runs the sweep's presence branch and still
 // retries early purges: PurgeAppIfTrashedAt acts only on a marker whose clock
@@ -74,7 +74,7 @@ func (s *Server) expiryPass(ctx context.Context, now time.Time) {
 	if len(rows) == 0 && len(due) == 0 {
 		return
 	}
-	keys, listed, evidence := s.listEvidence(ctx)
+	listed, evidence := s.evidence(ctx)
 	s.expireDemos(ctx, now, evidence)
 	ev := func(context.Context) bool { return evidence }
 	if !evidence {
@@ -82,7 +82,7 @@ func (s *Server) expiryPass(ctx context.Context, now time.Time) {
 			"expiring nothing and finalising nothing this pass. Is CARLOS_DEPLOYMENT_BUCKET pointing at the right bucket?")
 	}
 	if listed {
-		s.settleSweep(ctx, rows, keys, now, ev)
+		s.settleSweep(ctx, rows, now, ev)
 	}
 	if evidence {
 		for _, r := range rows {
@@ -96,22 +96,37 @@ func (s *Server) expiryPass(ctx context.Context, now time.Time) {
 	}
 }
 
-// settleSweep (spec §5, astra 8.1) compares every temporary row with the
-// listing already taken: a row whose trash state disagrees with its marker,
-// or that is mid-restore, is settled under its lock. This repairs a trash door
-// that wrote the marker and failed its row update while the expiry is still
-// far off. No extra listing; a GET only for the rows that disagree.
-func (s *Server) settleSweep(ctx context.Context, rows []AppRow, keys []string, now time.Time, ev evidenceFunc) {
-	markers := make(map[string]bool)
-	for _, k := range keys {
-		if isTrashMarkerKey(k) {
-			markers[k] = true
-		}
-	}
+// settleSweep (spec §5, astra 8.1) compares every temporary row with its
+// trash marker: a row whose trash state disagrees with its marker, or that is
+// mid-restore, is settled under its lock. This repairs a trash door that
+// wrote the marker and failed its row update while the expiry is still far
+// off.
+//
+// A restoring row settles whatever its marker says, so it is not read here.
+// Every other row's marker is read for existence only, all before any row is
+// settled and before each row's lock, as the apps/ listing this replaces was
+// (S3 polling part 5 spec §3.1): one GET per row, where the listing cost a
+// page per 1,000 keys of the whole bucket. What it reads is only a hint;
+// settleApp re-reads under the lock. A read that fails skips that row this
+// pass, as a failed listing skipped the sweep.
+func (s *Server) settleSweep(ctx context.Context, rows []AppRow, now time.Time, ev evidenceFunc) {
+	var settle []AppRow
 	for _, r := range rows {
-		if markers[release.AppTombstoneKey(r.Sqid, r.App)] == r.Deleted && !r.Restoring {
+		if r.Restoring {
+			settle = append(settle, r)
 			continue
 		}
+		marked, err := release.AppTombstoneExists(ctx, s.cfg.Releases, r.Sqid, r.App)
+		if err != nil {
+			log.Printf("console: expiry pass: read the trash marker of %s/%s: %v; not settling it this pass", r.Sqid, r.App, err)
+			jobFailed(ctx, fmt.Errorf("expiry pass: read the trash marker of %s/%s: %w", r.Sqid, r.App, err))
+			continue
+		}
+		if marked != r.Deleted {
+			settle = append(settle, r)
+		}
+	}
+	for _, r := range settle {
 		func() {
 			defer s.lockApp(r.Sqid, r.App)()
 			s.settleAndReport(ctx, r, now, ev)

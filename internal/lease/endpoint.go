@@ -146,7 +146,9 @@ func newReplicaClientForUID(bucket, prefix, region string, euid int, offcloud fu
 	c.Bucket = bucket
 	c.Path = prefix
 	c.Region = region
-	c.ClientOptions = []func(*awss3.Options){s3meter.Option()}
+	// Labelled so Litestream's own listings show apart from the moves
+	// pass's in the hourly line (spec 2026-11-28-s3-polling-5-tier1 §3.7).
+	c.ClientOptions = []func(*awss3.Options){s3meter.Option(), s3meter.Label("litestream")}
 	if ep := s3Endpoint(); ep != "" {
 		c.Endpoint = ep
 		c.ForcePathStyle = true

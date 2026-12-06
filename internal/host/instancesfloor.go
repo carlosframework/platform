@@ -66,6 +66,16 @@ func instancesFloorPass(ctx context.Context, store release.Store, reg *registry.
 		log.Printf("agent: instances pass: %v", err)
 	}
 	st.mark("reconcile")
+	// The plans snapshot, then runs and console sessions, as in the pass
+	// set (#1682 M2): plans publishes the disabled-host snapshot the
+	// activator checks before a wake; nothing after them is theirs to wait
+	// for.
+	plansPass(ctx, store, reg, os.Getenv)
+	st.mark("plans")
+	runRunsPass(ctx)
+	st.mark("runs")
+	runInteractivePass(ctx)
+	st.mark("interactive")
 	// Every reconcile refreshes the build-state copies (settings spec
 	// §4.2), this 5-minute one too: the fast leg runs only on a serial
 	// move.
@@ -73,16 +83,12 @@ func instancesFloorPass(ctx context.Context, store release.Store, reg *registry.
 		bs.refreshAll(ctx)
 		st.mark("build states")
 	}
+	edgeRulesPass(ctx, store, reg)
+	st.mark("edge rules")
 	telemetryPass(ctx, store, reg)
 	st.mark("telemetry")
-	plansPass(ctx, store, reg, os.Getenv)
-	st.mark("plans")
 	runMovesPass(ctx, store)
 	st.mark("moves")
-	runRunsPass(ctx)
-	st.mark("runs")
-	runInteractivePass(ctx)
-	st.mark("interactive")
 	if err := aliasPassReporting(ctx, store, reg, &aliasClaimCache, boxAssetAuthority, cfg.Region); err != nil {
 		log.Printf("agent: instances alias pass: %v", err)
 	}

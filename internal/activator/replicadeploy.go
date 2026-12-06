@@ -109,6 +109,16 @@ func (a *Service) SetReplicaDeploy(host string, deploy replicas.Deploy, box stri
 	a.bindInstallTargetLocked(host, deploy.Incarnation, deploy.Target.Version)
 }
 
+// ReplicaHeld reports whether the service holds replica state for host
+// that SetReplicaDeploy with an empty deploy would change: an observed
+// replica policy, or a kept answer's fence (replicaKeptFencePrefix).
+func (a *Service) ReplicaHeld(host string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, policy := a.replicaPolicies[host]
+	return policy || strings.HasPrefix(a.fenceOwners[host], replicaKeptFencePrefix)
+}
+
 // replicaPolicyAllows is Allows over the observed policy for rt's lifetime
 // and the build with canonical digest, on this box.
 func (a *Service) replicaPolicyAllows(rt registry.Route, digest string) bool {

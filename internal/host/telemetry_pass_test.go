@@ -88,16 +88,15 @@ func testTelemetryPassRecordOnlySerialized(t *testing.T, armed, beforeRead bool)
 	meter := &telemetryObservations{}
 	e.EnableAnalytics(meter)
 	prevA, prevP, prevO := analyticsSink.Load(), protectionSink.Load(), assetOwnersSource.Load()
-	prevW := armedChangeWatch.Load()
+	keepChangeIndex(t)
 	t.Cleanup(func() {
 		analyticsSink.Store(prevA)
 		protectionSink.Store(prevP)
 		assetOwnersSource.Store(prevO)
-		armedChangeWatch.Store(prevW)
 		recordOnlyLast.reset()
 	})
 	recordOnlyLast.reset()
-	armedChangeWatch.Store(nil)
+	clearChangeIndex()
 	if armed {
 		armedChangeWatch.Store(release.NewChangeWatch(s))
 	}

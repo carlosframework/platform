@@ -321,6 +321,18 @@ func TestReadGateDue(t *testing.T) {
 			_, due := g.Due(scope, t0)
 			return due
 		}, true},
+		{"forgotten mark is due", func(t *testing.T) bool {
+			w, _ := usableWatch(t)
+			g := NewReadGate(w, maxAge)
+			gen, _ := g.Due(scope, t0)
+			g.Mark(scope, gen, t0, true)
+			if _, due := g.Due(scope, t0); due {
+				t.Fatal("marked scope due before Forget")
+			}
+			g.Forget(scope)
+			_, due := g.Due(scope, t0)
+			return due
+		}, true},
 		{"never marked is due", func(t *testing.T) bool {
 			w, _ := usableWatch(t)
 			_, due := NewReadGate(w, maxAge).Due(scope, t0)
