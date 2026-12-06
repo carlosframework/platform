@@ -91,7 +91,7 @@ domains-buy	domains	both	domains check ; domains buy	GET /a/{sqid}/domains/buy ;
 domains-contacts	domains	both	domains contacts list ; domains contacts add ; domains contacts edit ; domains contacts remove	POST /a/{sqid}/domains/contacts ; POST /a/{sqid}/domains/contacts/{id} ; POST /a/{sqid}/domains/contacts/{id}/remove			Saved contacts are added, edited and removed on the Domains page and with domains contacts; a purchase with no contact named uses the most recently used one.
 domains-transfer	domains	both	domains transfer	GET /a/{sqid}/domains/transfer/{domain} ; POST /a/{sqid}/domains/transfer/{domain}			Moving a domain registered elsewhere here (Move to Carloku): the form and its start, and domains transfer, which moves one by name; the move's card is the purchase card, and the CLI waits on its status.
 domains-point	domains	both	domains point	POST /a/{sqid}/apps/{app}/domains/point			
-domains-paths	domains	gap	domains paths		wp-settings		
+domains-paths	domains	partial	domains paths [--set,--file,--clear]	GET /a/{sqid}/domains/{domain}			The domain page shows each address's path routes; only the CLI writes them.
 domains-placements	domains	gap	domains placements		wp-settings		
 domains-cert	domains	operator	domains cert import ; domains cert remove				Operator only: a platform operator imports a certificate and key they already hold for an attached hostname, so it is served before its DNS moves, and removes it.
 gate	domains	both	gate set ; gate clear ; gate list	POST /a/{sqid}/apps/{app}/gate ; GET /a/{sqid}/apps/{app}/settings/{section}			

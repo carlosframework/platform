@@ -1613,6 +1613,9 @@ func (e *Edge) Reload() (err error) {
 		up.alias, up.platformAlias = true, false
 		m[a.Alias] = up
 	}
+	// An attached hostname's OWN path rows replace the map it inherited
+	// (attachAliasPaths, #1722).
+	attachAliasPaths(m, aliases, paths)
 	// Regional names (#447, regional.go): after the alias fold, so a
 	// regional row replaces any alias of the same key, and over a real route
 	// at its own key too (ruling 5b): every row becomes a serve or a deny
@@ -2963,7 +2966,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if up.route.Gate != "" && !e.gate.Admit(w, r, up.route.Host, up.route.Gate) {
+	if !e.admitGate(w, r, up, sel) {
 		return
 	}
 
@@ -4557,6 +4560,29 @@ func bodyClientKey(r *http.Request) string {
 		return p.String()
 	}
 	return ""
+}
+
+// admitGate is the password gate step of ServeHTTP: a gated route's Admit
+// (which strips the gate cookie on the way through), and for a
+// prefix-selected target served here with no gate, the cookie stripped
+// anyway (#1722): one on this request belongs to the hostname's own gate
+// (here, or a fleet edge's for a forward host), not to this app. A target
+// reached over a reverse channel keeps it for the gate on the far edge. It
+// reports whether the request goes on.
+func (e *Edge) admitGate(w http.ResponseWriter, r *http.Request, up upstream, sel requestSelection) bool {
+	if up.route.Gate != "" {
+		return e.gate.Admit(w, r, up.route.Host, up.route.Gate)
+	}
+	// LocalTarget alone, not with a non-empty Prefix: any selection of a
+	// target here is the case, whatever its row's prefix (census check 3:
+	// a hand-stored empty prefix selected without one).
+	if sel.LocalTarget && !up.viaTunnel && !gate.StripCookie(r) {
+		// A gate cookie the parser could not read is never handed to the
+		// app (Paul, 2026-12-06: refuse up front); see gate.StripCookie.
+		http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+		return false
+	}
+	return true
 }
 
 // loginPassesThrough reports whether a login POST that arrived on front, an

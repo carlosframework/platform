@@ -120,9 +120,10 @@ func TestRemotePathsSkipRegionalName(t *testing.T) {
 	}
 }
 
-// TestRemotePathsSkipForwardHost: a forward host has no path map here (spec
-// §4.4): the fleet edge holds the app's own paths. That holds when this box
-// does not serve the forward row either.
+// TestRemotePathsSkipForwardHost: a forward host never has a remote map
+// here: it never selects a target on another box (PathFront), and where this
+// box does not serve the forward row its paths are the fleet edge's. (A
+// served fleet forward host keeps a local map for hub-local targets, #1722.)
 func TestRemotePathsSkipForwardHost(t *testing.T) {
 	reg := openReg(t)
 	if err := reg.PutForward(forwardRow("shop.example.com", "home", "acct")); err != nil {

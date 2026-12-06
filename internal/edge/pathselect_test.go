@@ -342,8 +342,8 @@ func TestSelectCase2ForwardFrontNeverRemote(t *testing.T) {
 	s.publish("betty", selTarget, targetRow(selAcct, "tenant"))
 	s.build()
 	wantFront(t, s.sel("svc.example.com", "/acme"), "svc.example.com")
-	// A forward row's entry never carries a path map (attachPaths); the
-	// rule holds even if one did.
+	// A forward row's entry may carry a path map (attachPaths, #1722), but
+	// it never selects a target on another box: PathFront is false for it.
 	s.replaceHosts(func(m map[string]upstream) {
 		up := m[selFront]
 		up.route.Kind = registry.KindForward

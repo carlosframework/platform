@@ -30,6 +30,21 @@
 {{if $v.MoveHint}}<p class="small">{{$c.MoveHint}}</p>{{end}}
 {{end}}
 
+{{with $v.PathRoutes}}{{$pc := $.DomainPathsCopy}}
+<h2>{{$pc.Title}}</h2>
+<div class="tablewrap">
+<table>
+  <tr><th>{{$pc.Address}}</th><th>{{$pc.Path}}</th><th>{{$pc.ServedBy}}</th></tr>
+  {{range .}}<tr>
+    <td><code>{{.Host}}</code></td>
+    <td><code>{{.Prefix}}</code></td>
+    <td><code>{{.Target}}</code></td>
+  </tr>{{end}}
+</table>
+</div>
+<p class="small">{{$pc.Note}}</p>
+{{end}}
+
 {{if $v.PointApps}}
 <h2 id="point">{{$v.PointTitle}}</h2>
 <form method="post" action="{{(index $v.PointApps 0).Action}}" class="settings-row">

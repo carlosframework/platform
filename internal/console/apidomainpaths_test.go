@@ -14,6 +14,7 @@ package console
 // traffic goes.
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -344,5 +345,46 @@ func TestAPIDomainPathsReachesPublishAndInstance(t *testing.T) {
 	op := serviceToken(t, fx.st, OpsAccountID, "ops", "titogo", svcrole.Operate)
 	if code, _, out := rawReq(t, http.MethodPut, pathsURL(fx, "bab", "titogo", "ti.to"), op, body); code != http.StatusForbidden {
 		t.Fatalf("operate-role publish = %d %s, want 403 — the door is two named roles, not every service role", code, out)
+	}
+}
+
+// TestAPIDomainPathsPersonMustBeOwner (#1722): a person writing a hostname's
+// map must own the account, as attaching it does; a member is refused with
+// the owner sentence and the stored map is untouched. Service credentials
+// keep the door's role rule (TestAPIDomainPathsReachesPublishAndInstance).
+func TestAPIDomainPathsPersonMustBeOwner(t *testing.T) {
+	fx, alice := domainOwnerFixture(t, "code-dom-paths-owner")
+	claimedHost(t, fx, alice, "ti.to")
+	publishPaths(t, fx, alice, "ti.to", map[string]string{"home": "go.tito.io"})
+
+	if err := fx.st.AddMember(OpsAccountID, "alice@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	code, _, out := rawReq(t, http.MethodPut, pathsURL(fx, "bab", "titogo", "ti.to"), alice, pathsBody(t, map[string]string{}))
+	if code != http.StatusForbidden || !strings.Contains(out, "only an account owner can publish path routes") {
+		t.Fatalf("member publish = %d %s, want 403 naming the owner rule", code, out)
+	}
+	c, err := domains.GetClaim(context.Background(), fx.rel, "ti.to")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Paths["home"] != "go.tito.io" || len(c.Paths) != 1 {
+		t.Fatalf("a refused member publish changed the map: %v", c.Paths)
+	}
+}
+
+// TestAPIDomainPathsRejectsReservedPrefix (#1722): the edge answers /.carlos/
+// itself (its password gate's login form posts there), so a map naming it
+// is refused whole with its own sentence, and nothing lands.
+func TestAPIDomainPathsRejectsReservedPrefix(t *testing.T) {
+	fx, member := domainOwnerFixture(t, "code-dom-paths-reserved")
+	claimedHost(t, fx, member, "ti.to")
+	code, _, out := rawReq(t, http.MethodPut, pathsURL(fx, "bab", "titogo", "ti.to"), member,
+		pathsBody(t, map[string]string{".carlos": "go.tito.io", "home": "go.tito.io"}))
+	if code != http.StatusUnprocessableEntity || !strings.Contains(out, "the prefix .carlos is reserved") {
+		t.Fatalf("reserved prefix = %d %s, want 422 naming .carlos", code, out)
+	}
+	if c := claimOf(t, fx, "ti.to"); len(c.Paths) != 0 {
+		t.Fatalf("claim paths = %v, want none", c.Paths)
 	}
 }

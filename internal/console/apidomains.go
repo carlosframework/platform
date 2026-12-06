@@ -977,6 +977,10 @@ func (s *Server) delegationCNAMEDelegated(ctx context.Context, host string) bool
 	return strings.EqualFold(strings.TrimSuffix(got, "."), strings.TrimSuffix(want, "."))
 }
 
+// pathsReservedPrefixMsg is the paths door's refusal of the edge's own
+// segment as a prefix (#1722).
+const pathsReservedPrefixMsg = "the prefix .carlos is reserved for the platform's own pages, so it can't be sent to an app"
+
 // maxPathsBody is the byte cap on a prefix-map publish, and it is the ONE
 // door in this family that cannot live inside readJSON's 8KiB: the ceiling is
 // MaxPathsPerClaim entries, each a segment of up to 255 bytes pointing at a
@@ -1012,6 +1016,15 @@ func (s *Server) handleAPIDomainPaths(w http.ResponseWriter, r *http.Request) {
 	// person doing it is an ordinary operator act, a machine doing it is the
 	// console's own address being carved up by something with no standing.
 	if s.refuseServiceControlPlane(w, p, acct.ID, app, "publish path routes for it") {
+		return
+	}
+	// A person writing the map must own the account (#1722, Paul
+	// 2026-12-06), as attaching the hostname does: the map decides which
+	// app answers the hostname's traffic. Service credentials keep the
+	// door's role rule (Publish, Instance): the platform that regenerates
+	// the map from its own database publishes through one of those, and
+	// this ruling is about people.
+	if p.Kind == PrincipalUser && !s.apiOwnerOnly(w, r, acct, "publish path routes") {
 		return
 	}
 	principal := auditActor(p, acct)
@@ -1075,6 +1088,9 @@ func (s *Server) handleAPIDomainPaths(w http.ResponseWriter, r *http.Request) {
 	if errors.Is(err, domains.ErrTooManyPaths) {
 		jsonError(w, http.StatusUnprocessableEntity,
 			fmt.Sprintf("a hostname may carry at most %d path prefixes", domains.MaxPathsPerClaim))
+		return
+	} else if errors.Is(err, domains.ErrReservedPathPrefix) {
+		jsonError(w, http.StatusUnprocessableEntity, pathsReservedPrefixMsg)
 		return
 	} else if errors.Is(err, domains.ErrBadPathPrefix) {
 		jsonError(w, http.StatusUnprocessableEntity,

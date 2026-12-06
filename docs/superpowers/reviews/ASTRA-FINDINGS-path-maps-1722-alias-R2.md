@@ -1,0 +1,43 @@
+1. **R1 P1 · Primary tenancy — resolved.** The path row must match the alias row’s account and app, and the resolved primary must still have that effective account and app. The regression test covers both an account change and an app change. [Admission checks](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/pathremote.go:149) · [Regression test](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/fleetforward_test.go:1335)
+2. **R1 P1 · Link forwarding — resolved.** A forward primary can give its alias an override only on `ArmForward` or `ArmReplica`. The test checks that `ArmLink` receives no map. [Forward check](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/pathremote.go:162) · [Arm predicate](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/pathremote.go:183) · [Regression test](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/fleetforward_test.go:1352)
+3. **R1 P2 · Receiving-edge coverage — resolved.** The new test sends requests through the hub to a real fleet edge. It asserts a 401 for the alias’s gated target, a 303 with the requested `next` and a gate cookie after login, and continued inheritance for the sibling. [Fixture and assertions](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/fleetforward_test.go:1374)
+
+### New findings
+
+**P3 · Two comments still describe unconditional inheritance.** The `Reload` comment says an alias is meant to route indistinguishably from its primary, and `buildRemotePaths` says aliases have no rows. Task 7 makes inheritance the fallback when the attached name has no qualifying rows of its own. Update both comments as a follow-up. No new P1 or P2. [Reload comment](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/edge.go:1549) · [Remote-map comment](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/pathremote.go:245)
+
+### Census verdicts
+
+Reviewed `bd2b0af50` and `4014468da` on `path-maps-1722` at `3a7af4bcbfd569915819a7a5494eb34c007c462f`. The tip adds only the R2 brief. Prior approvals carry forward for units outside the Task 7 diff.
+
+| Unit | Verdict | Basis |
+|---|---|---|
+| `attachAliasPaths` | Approve | Checks claim and current-primary tenancy, excludes link forwards and `.carlos`, and assigns a fresh map only to the qualifying alias. [Admission and assignment](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/pathremote.go:149) |
+| `Edge.Reload` | Approve | Passes already-loaded rows to the fold. Regional replacement, demo filtering, and final refusals still run before publication. [Reload order](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/edge.go:1618) |
+| `Edge.selectUpstream` | Approve | Local selection uses one routing snapshot. The exact-front predicates preserve the alias’s existing HA treatment. [Selection](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/pathselect.go:145) |
+| `Edge.resolvePurgeOwnersIn` | Approve | Rechecks the serving route’s current app and account before evaluating an override. [Owner check](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/purge_header.go:548) |
+| `purgeHostInTenancy` | Approve | Cross-app purge requires a selected path to the serving route and a matching effective account. [Tenancy check](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/purge_header.go:624) |
+| `purgeOwns` | Approve | Rechecks path selection and the owner’s current primary instance at execution. [Execution check](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/purge_header.go:878) |
+| `Edge.ServeHTTP` | Approve | Re-resolves a non-forward login by `next` and stops delivery on gate refusal. [Login selection](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/edge.go:2734) · [Gate refusal](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/edge.go:2969) |
+| `attachPaths` | Approve | Excludes ineligible forward primaries and the reserved prefix. [Local fold](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/pathremote.go:116) |
+| `buildRemotePaths` | Approve | Excludes served, held, regional, forward, and demo-reserved names and drops conflicting claim owners. [Remote fold](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/pathremote.go:254) |
+| `readPathsFile` | Approve | Reads the CLI caller’s named file or stdin. [Input handling](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/domains_cli.go:630) |
+| `Edge.admitGate` | Approve | Applies the selected route’s gate or enforces cookie stripping for an ungated local selection. [Gate decision](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/edge.go:4572) |
+| `fleetForwardEntry` | Approve | Requires a forward route on an admitted fleet or replica arm. [Predicate](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/pathremote.go:183) |
+| `fleetFrontTarget` | Approve | Requires an ungated target served locally without a reverse tunnel. [Predicate](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/pathselect.go:488) |
+| `isFleetForwardFront` | Approve | Requires the exact fleet-front hostname and excludes attached, platform, and regional aliases. [Predicate](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/pathselect.go:475) |
+| `sameBoxTarget` | Approve | Resolves the exact target, enforces account equality, and applies the fleet-front restrictions. [Target check](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/pathselect.go:361) |
+| `pathRoutesTo` | Approve | Grants path-based purge authority using dispatch’s target check. [Purge predicate](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/purge_header.go:649) |
+| `Edge.pathMatch` | Approve quiet disposition | Delegates route-field reads to `sameBoxTarget` and returns a one-hop selection. [Delegation](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/pathselect.go:327) |
+
+| Envelope | Verdict | Basis |
+|---|---|---|
+| `.` | Approve | The file read remains scoped to the CLI caller’s input. [CLI file read](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/domains_cli.go:630) |
+| `internal/domains` | Approve | The alias and path writers take the hostname, account, and app from the same claim. The registry admits one alias row per name. [Alias writer](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/domains/aliases.go:621) · [Path writer](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/domains/aliases.go:1172) · [Registry key](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/registry/registry.go:825) |
+| `internal/edge` | Approve | The alias override uses the resolved primary’s tenancy and arm, changes only that alias’s map, and leaves dispatch and purge on the shared target check. The edges file continues to publish the primary’s owner. [Alias fold](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/pathremote.go:162) · [Target check](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/edge/pathselect.go:361) · [Published owner](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/host/edgesfile.go:953) |
+| `internal/gate` | Approve | Cookie removal and refusal still use the existing gate-cookie checks. [Cookie handling](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/path-maps-1722/internal/gate/gate.go:312) |
+
+The targeted edge and census tests could not start because the sandbox denied creation of Go’s work directory. Amadan was unreachable, so CI status is unverified and the verdict could not be recorded on #280.
+
+**READY**  
+**CENSUS APPROVED**

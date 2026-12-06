@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -280,6 +281,12 @@ type fakeDomainsConsole struct {
 	// predating path routing sends.
 	paths         map[string]string
 	lastPathsPath string
+	// The paths PUT (#1722): its body, raw, so a test can tell an empty map
+	// from a null or an absent field; how many PUTs arrived; and whether it
+	// answers changed. A PUT also becomes the map the GET answers.
+	lastPathsPut   map[string]json.RawMessage
+	pathsPuts      int
+	pathsUnchanged bool
 	// placements is what the placements GET answers, and
 	// lastPlacementsPath records the URL it was asked for.
 	placements         map[string]any
@@ -330,6 +337,14 @@ func newFakeDomainsConsole(t *testing.T) *fakeDomainsConsole {
 				return
 			}
 			json.NewEncoder(w).Encode(fc.placements)
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/paths"):
+			fc.pathsPuts++
+			fc.lastPathsPut = nil
+			json.NewDecoder(r.Body).Decode(&fc.lastPathsPut)
+			var m map[string]string
+			json.Unmarshal(fc.lastPathsPut["paths"], &m)
+			fc.paths = m
+			json.NewEncoder(w).Encode(map[string]any{"host": "ti.to", "prefixes": len(m), "changed": !fc.pathsUnchanged})
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/placements"):
 			fc.lastPlacementsPath = r.URL.Path
 			json.NewEncoder(w).Encode(fc.placements)
@@ -712,6 +727,139 @@ func TestRunDomainsPathsSaysSoWhenThereAreNone(t *testing.T) {
 	}
 }
 
+// TestRunDomainsPathsSetPublishesTheWholeMap (#1722): --set flags are the
+// whole map, sent once to the paths door, never merged with what is
+// published; the answer is said in words and the map is read back.
+func TestRunDomainsPathsSetPublishesTheWholeMap(t *testing.T) {
+	fc := domainsCLIFixture(t)
+	fc.paths = map[string]string{"old": "old.example.com"}
+	buf := captureStdout(t)
+
+	runDomains([]string{"paths", "-app", "tito", "-set", "home=marketing.example.com", "-set", "docs=docs.example.com", "ti.to"})
+
+	if fc.pathsPuts != 1 {
+		t.Fatalf("paths PUTs = %d, want 1", fc.pathsPuts)
+	}
+	var sent map[string]string
+	if err := json.Unmarshal(fc.lastPathsPut["paths"], &sent); err != nil {
+		t.Fatalf("paths body %v: %v", fc.lastPathsPut, err)
+	}
+	if len(sent) != 2 || sent["home"] != "marketing.example.com" || sent["docs"] != "docs.example.com" {
+		t.Fatalf("sent %v, want exactly the two --set prefixes (no merge with the published old)", sent)
+	}
+	out := buf.String()
+	for _, want := range []string{"ti.to now splits its traffic by 2 path prefixes.", "/docs", "/home", "marketing.example.com"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "/old") {
+		t.Fatalf("stdout still lists the replaced prefix:\n%s", out)
+	}
+}
+
+// TestRunDomainsPathsClearSendsAnEmptyMap: --clear is {"paths": {}}, the
+// door's spelling of "clear it", never a missing or null field (which the
+// door refuses).
+func TestRunDomainsPathsClearSendsAnEmptyMap(t *testing.T) {
+	fc := domainsCLIFixture(t)
+	fc.paths = map[string]string{"home": "marketing.example.com"}
+	buf := captureStdout(t)
+
+	runDomains([]string{"paths", "-app", "tito", "-clear", "ti.to"})
+
+	if got := string(fc.lastPathsPut["paths"]); got != "{}" {
+		t.Fatalf("--clear sent paths %q, want {}", got)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "ti.to no longer splits its traffic by path.") || !strings.Contains(out, "splits no traffic by path") {
+		t.Fatalf("stdout = %q", out)
+	}
+}
+
+// TestRunDomainsPathsFile: --file is the whole map from a JSON object, and
+// an unchanged republish says so.
+func TestRunDomainsPathsFile(t *testing.T) {
+	fc := domainsCLIFixture(t)
+	fc.pathsUnchanged = true
+	f := filepath.Join(t.TempDir(), "paths.json")
+	if err := os.WriteFile(f, []byte(`{"home": "marketing.example.com", "docs": "docs.example.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	buf := captureStdout(t)
+
+	runDomains([]string{"paths", "-app", "tito", "-file", f, "ti.to"})
+
+	var sent map[string]string
+	json.Unmarshal(fc.lastPathsPut["paths"], &sent)
+	if len(sent) != 2 || sent["docs"] != "docs.example.com" {
+		t.Fatalf("sent %v, want the file's map", sent)
+	}
+	if out := buf.String(); !strings.Contains(out, "ti.to already had this map. nothing changed.") {
+		t.Fatalf("stdout = %q", out)
+	}
+}
+
+// TestRunDomainsPathsReadsALargeMap (#1722 review R2 P1-5): a map the
+// console accepts reads back whole past getJSON's 1 MiB default.
+func TestRunDomainsPathsReadsALargeMap(t *testing.T) {
+	fc := domainsCLIFixture(t)
+	fc.paths = map[string]string{}
+	target := strings.Repeat("a", 120) + ".example.com"
+	for i := 0; i < 10000; i++ {
+		fc.paths[fmt.Sprintf("p%05d", i)] = target
+	}
+	if b, _ := json.Marshal(fc.paths); len(b) <= 1<<20 {
+		t.Fatalf("fixture: the map is %d bytes as JSON, want over 1 MiB", len(b))
+	}
+	buf := captureStdout(t)
+
+	runDomains([]string{"paths", "-app", "tito", "ti.to"})
+
+	if out := buf.String(); !strings.Contains(out, "/p00000") || !strings.Contains(out, "/p09999") {
+		t.Fatalf("read back %d bytes, want the whole map, /p00000 through /p09999", len(out))
+	}
+}
+
+// TestRunDomainsPathsEmptyFileIsNotARead: --file "" names a write with a
+// bad path; it never falls back to the read.
+func TestRunDomainsPathsEmptyFileIsNotARead(t *testing.T) {
+	if err := domainsPaths("ti.to", "tito", "", new(string), new(string), pathSet{}, "", true, false); err == nil {
+		t.Fatal("--file \"\" was accepted")
+	}
+}
+
+// TestReadPathsFileRefusesWhatAMapWouldHide: a duplicate prefix (which
+// encoding/json would settle by keeping the last), a non-object, a
+// non-string target and trailing data are refused, each naming the file.
+func TestReadPathsFileRefusesWhatAMapWouldHide(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct{ name, body, want string }{
+		{"duplicate", `{"docs": "a.example.com", "docs": "b.example.com"}`, "names the prefix docs twice"},
+		{"array", `["docs"]`, "is not a JSON object of prefix to hostname"},
+		{"null", `null`, "is not a JSON object of prefix to hostname"},
+		{"number target", `{"docs": 1}`, "is not a JSON object of prefix to hostname"},
+		{"wrapped", `{"paths": {"docs": "a.example.com"}}`, "is not a JSON object of prefix to hostname"},
+		{"trailing", `{"docs": "a.example.com"} {}`, "is not a JSON object of prefix to hostname"},
+		{"stray bracket", `{}]`, "is not a JSON object of prefix to hostname"},
+		{"stray brace", `{"docs": "a.example.com"}}`, "is not a JSON object of prefix to hostname"},
+	} {
+		f := filepath.Join(dir, tc.name+".json")
+		if err := os.WriteFile(f, []byte(tc.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := readPathsFile(f)
+		if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), f) {
+			t.Errorf("%s: err = %v, want %q naming the file", tc.name, err, tc.want)
+		}
+	}
+	f := filepath.Join(dir, "empty.json")
+	os.WriteFile(f, []byte(`{}`), 0o600)
+	if m, err := readPathsFile(f); err != nil || m == nil || len(m) != 0 {
+		t.Errorf("{}: got %v, %v; want an empty, non-nil map (a clear)", m, err)
+	}
+}
+
 // ---- subprocess: the usage-error / bad-argument paths ---------------------
 
 // TestDomainsCLIUsageErrors drives every domains verb with missing or
@@ -752,6 +900,16 @@ func TestDomainsCLIUsageErrors(t *testing.T) {
 		{"paths no app", []string{"domains", "paths", "ti.to"}, "no deployment target configured"},
 		{"paths no positional host", []string{"domains", "paths", "-app", "tito"}, "usage: carlos domains paths"},
 		{"placements no positional host", []string{"domains", "placements", "-app", "tito"}, "usage: carlos domains placements"},
+		// The paths writer (#1722): one write at a time, and the shapes it
+		// alone can see are refused before anything is sent.
+		{"paths set and clear", []string{"domains", "paths", "-app", "tito", "-set", "docs=docs.example.com", "-clear", "ti.to"},
+			"use one of --set, --file or --clear, not more than one"},
+		{"paths set without =", []string{"domains", "paths", "-app", "tito", "-set", "docs", "ti.to"},
+			"write each --set as prefix=hostname, like docs=docs.example.com"},
+		{"paths empty file and clear", []string{"domains", "paths", "-app", "tito", "-file", "", "-clear", "ti.to"},
+			"use one of --set, --file or --clear, not more than one"},
+		{"paths set twice", []string{"domains", "paths", "-app", "tito", "-set", "docs=a.example.com", "-set", "docs=b.example.com", "ti.to"},
+			"--set names the prefix docs twice. give each prefix once"},
 		// A --set value is region=instance; without the "=" it is refused
 		// before anything is sent (RD-42).
 		{"placements set without =", []string{"domains", "placements", "-app", "tito", "-set", "shop-uk.example.net", "shop.example.com"},

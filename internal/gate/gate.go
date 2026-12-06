@@ -295,3 +295,41 @@ func stripCookie(r *http.Request) {
 		r.Header.Set("Cookie", strings.Join(parts, "; "))
 	}
 }
+
+// StripCookie removes every gate cookie from r, for an edge handing a
+// request to an app that is not the gate's (a prefix-selected target,
+// #1722), and reports whether r may go on. A request with no gate cookie is
+// left exactly as it came. One with a gate cookie is rewritten by
+// stripCookie, as Admit rewrites every request it admits: the same parser
+// (net/http's) decides what a gate cookie is here and at the gate.
+//
+// It reports false, and the caller refuses the request, when the header
+// text names a gate cookie that net/http did not read (above its cookie
+// count limit it reads none at all): nothing here can vouch that the
+// credential is gone, so it is never handed on (Paul, 2026-12-06: refuse
+// up front). A gated route refuses such a request at Admit for the same
+// reason, finding no cookie it can verify.
+func StripCookie(r *http.Request) bool {
+	for _, c := range r.Cookies() {
+		if c.Name == CookieName {
+			stripCookie(r)
+			return true
+		}
+	}
+	return !namesGateCookie(r.Header.Values("Cookie"))
+}
+
+// namesGateCookie reports whether any pair in the Cookie header text is
+// named CookieName, by net/http's own trimming (spaces and tabs around the
+// pair and around the name).
+func namesGateCookie(vals []string) bool {
+	for _, v := range vals {
+		for _, part := range strings.Split(v, ";") {
+			name, _, _ := strings.Cut(strings.Trim(part, " \t"), "=")
+			if strings.Trim(name, " \t") == CookieName {
+				return true
+			}
+		}
+	}
+	return false
+}

@@ -8,13 +8,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -46,11 +50,12 @@ const domainsUsage = `usage: carlos domains <check|buy|transfer|attach|verify|de
                   the app's first route, when the app follows several.
   detach --app <a> [flags] <hostname>
                   release a hostname claim
-` + domainsAccountHelp + `  paths  --app <a> [flags] <hostname>
-                  the leading path segments this hostname's traffic is split
-                  by, as PUBLISHED. Read-only: the platform that owns the
-                  hostname republishes the whole map, so there is no verb
-                  here that writes one.
+` + domainsAccountHelp + `  paths  --app <a> [--set <prefix>=<hostname>]... [--file <path>] [--clear] [flags] <hostname>
+                  without --set, --file or --clear, shows the leading path
+                  segments this hostname's traffic is split by, as
+                  PUBLISHED. With one of them, an account owner replaces
+                  the whole map: --set flags build it, --file reads it
+                  from a JSON object, --clear empties it.
   placements --app <a> [--set <region>=<instance>]... [--wildcard] [--catchall] [flags] <hostname>
                   without --set, shows which instance serves the hostname in
                   each region, whether it is ready, and the addresses to
@@ -79,7 +84,7 @@ const domainsVerifyUsage = `usage: carlos domains verify --app <a> [--channel <c
 const domainsDetachUsage = `usage: carlos domains detach --app <a> [--account <a>] [--account-id <id>] [--console <origin>] <hostname>
 `
 
-const domainsPathsUsage = `usage: carlos domains paths --app <a> [--account <a>] [--account-id <id>] [--console <origin>] <hostname>
+const domainsPathsUsage = `usage: carlos domains paths --app <a> [--set <prefix>=<hostname>]... [--file <path>] [--clear] [--account <a>] [--account-id <id>] [--console <origin>] <hostname>
 `
 
 const domainsPlacementsUsage = `usage: carlos domains placements --app <a> [--set <region>=<instance>]... [--wildcard] [--catchall] [--account <a>] [--account-id <id>] [--console <origin>] <hostname>
@@ -462,10 +467,11 @@ func printDomainClaims(recs []apiDomainRecord) {
 }
 
 // runDomainsPaths prints one hostname's PUBLISHED prefix map — the leading
-// path segments its traffic is split by, and the route each is served by.
+// path segments its traffic is split by, and the route each is served by —
+// and, with --set, --file or --clear, first replaces it.
 //
 // This is desired state, and the distinction from `carlos routes` is the whole
-// reason the verb exists. `carlos routes` prints the route_paths rows the
+// reason the read exists. `carlos routes` prints the route_paths rows the
 // console's box derived. Since path routes across boxes (#186, spec
 // 2026-11-19 §5.1) every box derives a row for every prefix of every
 // path-routed host, whether or not it serves the host or the target, except
@@ -477,14 +483,20 @@ func printDomainClaims(recs []apiDomainRecord) {
 // edge checks the target's published eligibility on each request (§5.3). The
 // footer says so rather than leaving the reader to know it.
 //
-// READ-ONLY, and there is deliberately no sibling that writes: the platform
-// that owns the hostname regenerates this map from its own database and
-// republishes it wholesale, so a CLI writer would be a second writer of state
-// whose source of truth is elsewhere, and the two would drift the first time
-// anyone used it.
+// The write is WHOLESALE, like the door it calls (#1722, Paul 2026-12-06):
+// --set flags build the whole map, never merged into what is published;
+// --file is the whole map; --clear is the empty one. A platform that
+// regenerates the map from its own database publishes through the API; a
+// person who keeps the map by hand keeps it in a file, and that file is
+// the source of truth. There is deliberately no per-prefix add or remove:
+// two ways to write the same state is two ways for it to drift.
 func runDomainsPaths(args []string) {
 	fs := flag.NewFlagSet("domains paths", flag.ExitOnError)
 	app := appFlag(fs, "app the hostname belongs to")
+	var set pathSet
+	fs.Var(&set, "set", domainsPathsCopy.SetFlag)
+	file := fs.String("file", "", domainsPathsCopy.FileFlag)
+	clear := fs.Bool("clear", false, domainsPathsCopy.ClearFlag)
 	consoleFlag := consoleOption(fs, "console to read through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
@@ -494,17 +506,67 @@ func runDomainsPaths(args []string) {
 	if host == "" || fs.NArg() > 1 {
 		log.Fatal(domainsPathsUsage)
 	}
-	sess := requireAPISession("paths", *consoleFlag)
+	// Named, not non-empty: --file "" is a write with a bad path, never a
+	// read, and counts against --set and --clear like any --file.
+	fileNamed := false
+	fs.Visit(func(f *flag.Flag) { fileNamed = fileNamed || f.Name == "file" })
+	if err := domainsPaths(host, *app, *consoleFlag, acctRaw, acctIDRaw, set, *file, fileNamed, *clear); err != nil {
+		log.Fatalf("domains paths: %v", err)
+	}
+}
+
+// domainsPaths is runDomainsPaths past its flags: the write, when one was
+// asked for, then the read-back. Errors go back to the command boundary.
+func domainsPaths(host, app, consoleFlag string, acctRaw, acctIDRaw *string, set pathSet, file string, fileNamed, clear bool) error {
+	writes := 0
+	for _, named := range []bool{len(set.m) > 0, fileNamed, clear} {
+		if named {
+			writes++
+		}
+	}
+	if writes > 1 {
+		return errors.New(domainsPathsCopy.OneWrite)
+	}
+	var publish map[string]string
+	switch {
+	case len(set.m) > 0:
+		publish = set.m
+	case fileNamed:
+		m, err := readPathsFile(file)
+		if err != nil {
+			return err
+		}
+		publish = m
+	case clear:
+		publish = map[string]string{}
+	}
+	sess := requireAPISession("paths", consoleFlag)
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
-	app2 := resolvedApp(sess, acct, *app, domainsPathsUsage)
-	paths, err := sess.domainPaths(context.Background(), acct, app2, host)
+	app2 := resolvedApp(sess, acct, app, domainsPathsUsage)
+	ctx := context.Background()
+	if publish != nil {
+		res, err := sess.domainPutPaths(ctx, acct, app2, host, publish)
+		if err != nil {
+			return err
+		}
+		switch {
+		case !res.Changed:
+			fmt.Fprintln(stdout, pathsFill(domainsPathsCopy.Unchanged, "{host}", res.Host))
+		case res.Prefixes == 0:
+			fmt.Fprintln(stdout, pathsFill(domainsPathsCopy.Cleared, "{host}", res.Host))
+		default:
+			fmt.Fprintln(stdout, pathsFill(domainsPathsCopy.Published, "{host}", res.Host, "{n}", strconv.Itoa(res.Prefixes)))
+		}
+		host = res.Host
+	}
+	paths, err := sess.domainPaths(ctx, acct, app2, host)
 	if err != nil {
-		log.Fatalf("domains paths: %v", err)
+		return err
 	}
 	if len(paths) == 0 {
 		mutedf(stdout, "%s splits no traffic by path", host)
-		return
+		return nil
 	}
 	// Sorted by prefix: a map has no order, and a listing that reshuffles
 	// between calls is one nobody can diff.
@@ -520,6 +582,114 @@ func runDomainsPaths(args []string) {
 	}
 	w.Flush()
 	mutedf(stdout, "(published desired state; \"carlos routes --app %s\" shows which of these a box accepted)", app2)
+	return nil
+}
+
+// pathSet is --set: each value a prefix=hostname pair. The console judges
+// the prefix and the target (its 422s name the bad entry), so the CLI only
+// splits, and refuses what it alone can see: no "=", and a prefix given
+// twice, which a map would otherwise settle silently by keeping the last.
+type pathSet struct {
+	m     map[string]string
+	order []string
+}
+
+func (p *pathSet) String() string {
+	if p == nil {
+		return ""
+	}
+	pairs := make([]string, 0, len(p.order))
+	for _, k := range p.order {
+		pairs = append(pairs, k+"="+p.m[k])
+	}
+	return strings.Join(pairs, ",")
+}
+
+func (p *pathSet) Set(v string) error {
+	prefix, target, ok := strings.Cut(v, "=")
+	if !ok {
+		return errors.New(domainsPathsCopy.SetShape)
+	}
+	if _, dup := p.m[prefix]; dup {
+		return errors.New(pathsFill(domainsPathsCopy.SetTwice, "{prefix}", prefix))
+	}
+	if p.m == nil {
+		p.m = map[string]string{}
+	}
+	p.m[prefix] = target
+	p.order = append(p.order, prefix)
+	return nil
+}
+
+// readPathsFile reads --file: one JSON object of prefix to hostname, the
+// whole map. "-" is stdin. A duplicate key is refused rather than settled
+// by encoding/json's last-wins, for --set's reason.
+func readPathsFile(name string) (map[string]string, error) {
+	var b []byte
+	var err error
+	if name == "-" {
+		b, err = io.ReadAll(os.Stdin)
+	} else {
+		b, err = os.ReadFile(name)
+	}
+	if err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil, errors.New(pathsFill(domainsPathsCopy.FileShape, "{file}", name))
+	}
+	out := map[string]string{}
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return nil, errors.New(pathsFill(domainsPathsCopy.FileShape, "{file}", name))
+		}
+		k := kt.(string)
+		var v string
+		if err := dec.Decode(&v); err != nil {
+			return nil, errors.New(pathsFill(domainsPathsCopy.FileShape, "{file}", name))
+		}
+		if _, dup := out[k]; dup {
+			return nil, errors.New(pathsFill(domainsPathsCopy.FileTwice, "{file}", name, "{prefix}", k))
+		}
+		out[k] = v
+	}
+	// The closing brace, then the end of the input and nothing else: More
+	// is false before a stray ] or } too, so it cannot say the object was
+	// the whole file (#1722 review R2 P1-6), and a destructive wholesale
+	// write needs exactly one complete object.
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
+		return nil, errors.New(pathsFill(domainsPathsCopy.FileShape, "{file}", name))
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New(pathsFill(domainsPathsCopy.FileShape, "{file}", name))
+	}
+	return out, nil
+}
+
+// pathsFill fills a domainsPathsCopy template's {name} slots.
+func pathsFill(s string, kv ...string) string { return strings.NewReplacer(kv...).Replace(s) }
+
+// domainsPathsCopy is the human text `carlos domains paths` adds for its
+// writer (#1722), in one place for the copy review.
+var domainsPathsCopy = struct {
+	SetFlag, FileFlag, ClearFlag  string
+	OneWrite, SetShape, SetTwice  string
+	FileShape, FileTwice          string
+	Published, Cleared, Unchanged string
+}{
+	SetFlag:   "send one prefix and the hostname that serves it, as prefix=hostname. repeat it for each prefix. the flags you give replace the whole map",
+	FileFlag:  "replace the whole map with the one in this JSON file, an object of prefix to hostname. - reads it from standard input",
+	ClearFlag: "remove every prefix, so the hostname's own app serves all of its paths",
+	OneWrite:  "use one of --set, --file or --clear, not more than one",
+	SetShape:  "write each --set as prefix=hostname, like docs=docs.example.com",
+	SetTwice:  "--set names the prefix {prefix} twice. give each prefix once",
+	FileShape: "{file} is not a JSON object of prefix to hostname, like {\"docs\": \"docs.example.com\"}",
+	FileTwice: "{file} names the prefix {prefix} twice. give each prefix once",
+	Published: "{host} now splits its traffic by {n} path prefixes.",
+	Cleared:   "{host} no longer splits its traffic by path.",
+	Unchanged: "{host} already had this map. nothing changed.",
 }
 
 // runDomainsPlacements prints one hostname's placements (#447): per region,

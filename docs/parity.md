@@ -11,8 +11,8 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | Status | Rows |
 |---|---:|
 | both | 49 |
-| partial | 9 |
-| gap | 74 |
+| partial | 10 |
+| gap | 73 |
 | cli-only | 21 |
 | console-only | 19 |
 | Total | 172 |
@@ -113,7 +113,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | domains-contacts | both | `domains contacts list`<br>`domains contacts add`<br>`domains contacts edit`<br>`domains contacts remove` | `POST /a/{sqid}/domains/contacts`<br>`POST /a/{sqid}/domains/contacts/{id}`<br>`POST /a/{sqid}/domains/contacts/{id}/remove` |  | Saved contacts are added, edited and removed on the Domains page and with domains contacts; a purchase with no contact named uses the most recently used one. |
 | domains-transfer | both | `domains transfer` | `GET /a/{sqid}/domains/transfer/{domain}`<br>`POST /a/{sqid}/domains/transfer/{domain}` |  | Moving a domain registered elsewhere here (Move to Carloku): the form and its start, and domains transfer, which moves one by name; the move's card is the purchase card, and the CLI waits on its status. |
 | domains-point | both | `domains point` | `POST /a/{sqid}/apps/{app}/domains/point` |  |  |
-| domains-paths | gap | `domains paths` |  | [wp-settings](#wp-settings) |  |
+| domains-paths | partial | `domains paths [--set,--file,--clear]` | `GET /a/{sqid}/domains/{domain}` |  | The domain page shows each address's path routes; only the CLI writes them. |
 | domains-placements | gap | `domains placements` |  | [wp-settings](#wp-settings) |  |
 | gate | both | `gate set`<br>`gate clear`<br>`gate list` | `POST /a/{sqid}/apps/{app}/gate`<br>`GET /a/{sqid}/apps/{app}/settings/{section}` |  |  |
 | ratelimit | both | `ratelimit show`<br>`ratelimit set`<br>`ratelimit clear` | `POST /a/{sqid}/apps/{app}/ratelimit`<br>`GET /a/{sqid}/apps/{app}/settings/{section}` |  |  |
@@ -316,7 +316,6 @@ Discussion #735.
 - `env-ownership` (config), CLI has `env adopt`, `env release`, `env fork`
 - `env-effective` (config), CLI has `env effective`
 - `features-set` (config), CLI has `features set`
-- `domains-paths` (domains), CLI has `domains paths`
 - `domains-placements` (domains), CLI has `domains placements`
 - `reserved` (domains), CLI has `reserved show`, `reserved set`, `reserved clear`
 - `assets` (domains), CLI has `assets status`, `assets purge`

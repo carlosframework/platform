@@ -593,11 +593,13 @@ func TestEdgesFileForwardHostPublishesNoAssetBlock(t *testing.T) {
 	}
 }
 
-// A forward host has no path map at the hub (spec §4.4): Reload folds none of
-// its path rows, so every path of it reaches the forward row and the fleet
-// edge routes inside it. Its published owner is the forward row's alone,
-// whatever a path row on it targets here; a non-forward host keeps the
-// mixed-owner rule.
+// A forward host's published owner is the forward row's alone, whatever a
+// path row on it targets here; a non-forward host keeps the mixed-owner
+// rule. Since #1722 the hub does select an ungated hub-local target for a
+// fleet forward host's prefix, but Paul ruled (2026-12-06) to leave the
+// owner as it was: the edge's door-scope check (doorOwnsRoute) judges the
+// FINAL upstream, so a door call that a prefix sends to another app is
+// refused at the hub whatever the published owner says.
 func TestEdgesFileForwardHostOwnerIgnoresItsPathRows(t *testing.T) {
 	setHubEnv(t, fpTunnel, "")
 	reg := fpRegistry(t)

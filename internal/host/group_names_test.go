@@ -490,6 +490,10 @@ func (p *haIngressProjection) publishAliases(names map[string]Route) { p.aliases
 //     the hub. The names, owners and classes are unchanged; readers keep
 //     such a claim eligible by fleet_serving (edgesfile ClaimEligible, the
 //     NameClaim Fleet field), not by the box's admission. No name derived.
+//   - Reload (#1722) gives an attached name whose own claim publishes path
+//     rows that map in place of its primary's (attachAliasPaths), and folds
+//     a fleet forward entry's rows (attachPaths). Prefix maps only: no name
+//     is added or removed, and no owner, class or mark changes.
 //   - Reload keeps route_paths rows whose host this box does not serve as a
 //     remote path map (buildRemotePaths) beside the hosts map, in one
 //     published snapshot. It is keyed by a claim's own exact host, skips
@@ -614,7 +618,7 @@ var groupNameProducerInventory = map[string]string{
 	// whose app's compiled rules changed (edgeRulesSame). It adds, renames,
 	// derives and routes no name; it only decides what a served request may
 	// carry and ends a hold; no name class.
-	"../edge/edge.go:*Edge.Reload": "e838eac64a467c6918e0defca7436bd6199ada0f6100943e5294092fa818a5fa",
+	"../edge/edge.go:*Edge.Reload": "199a8cd02c9beaf4cb3a9672b7cb23b959bf98e9f686f0993c61baed9b0e0585",
 	// Edge page cache slice 1: routeScope builds an in-memory upstream only to
 	// read the route's page scope (account, app, primary host). It publishes,
 	// registers and routes no name; no name class.

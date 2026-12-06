@@ -1115,6 +1115,14 @@ var ErrTooManyPaths = errors.New("too many path prefixes")
 // single path segment.
 var ErrBadPathPrefix = errors.New("path prefix must be a single bare segment")
 
+// ErrReservedPathPrefix is returned by SetClaimPaths for ReservedPathPrefix
+// (#1722): the edge answers that segment itself (its password gate's login
+// form posts to /.carlos/gate), so no map may send it to an app.
+var ErrReservedPathPrefix = errors.New("path prefix is reserved for the platform")
+
+// ReservedPathPrefix is the first path segment the edge answers itself.
+const ReservedPathPrefix = ".carlos"
+
 // ErrBadPathTarget is returned by SetClaimPaths for a VALUE that is not a
 // normalised hostname. A sentinel rather than a bare fmt.Errorf so the API
 // door above can answer it as the caller's error (422, naming the entry) —
@@ -1141,8 +1149,9 @@ func validPathPrefix(p string) bool {
 	}
 	// "." and ".." would be normalised away by any path cleaner between the
 	// browser and here, so a row keyed on either is unreachable by
-	// construction.
-	return p != "." && p != ".."
+	// construction. ReservedPathPrefix is the edge's own (#1722): a map
+	// stored before the door refused it derives no row for it, on any box.
+	return p != "." && p != ".." && p != ReservedPathPrefix
 }
 
 // SetClaimPaths is the ONLY writer of a claim's Paths field, the same
@@ -1164,6 +1173,9 @@ func claimRawSetClaimPaths(ctx context.Context, s release.Store, host, account, 
 		return false, ErrTooManyPaths
 	}
 	for prefix, target := range paths {
+		if prefix == ReservedPathPrefix {
+			return false, ErrReservedPathPrefix
+		}
 		if !validPathPrefix(prefix) {
 			return false, ErrBadPathPrefix
 		}

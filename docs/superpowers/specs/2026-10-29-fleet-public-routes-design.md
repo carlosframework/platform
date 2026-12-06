@@ -1,5 +1,16 @@
 # Fleet public routes: an app on a fleet serves at its URL with no hand row
 
+> **Amended 2026-12-06 (#1722, Paul's rulings):** a fleet forward host
+> (ArmForward or ArmReplica, never a link's) now keeps its path map at the
+> hub. A prefix whose target is a ready, same-account, UNGATED route served
+> on the hub itself selects it there; every other path, and every gated,
+> tunnel-served or forward target, still goes down the forward row. Logins
+> are unchanged from §4.8: the hub never puts up a gate form or judges a
+> password for a fleet hostname, and every login goes down whole. The
+> published owner is unchanged (§4.4's rows still do not count). This
+> lifts the non-goal in §2 and §4.4's "no path map at the hub". Plan:
+> `docs/superpowers/plans/2026-12-06-path-maps-1722.md`.
+
 Status: DRAFT rev 4, 2026-10-30. Discussion: amadan carlos/platform #457
 (this is its Phase 1a, pulled out on its own because it needs no rented
 boxes and no billing). Branch `design-fleet-public-routes`, cut from main

@@ -54,7 +54,10 @@ type requestSelection struct {
 	// selectForUnservedFront for case 3) and Prefix is that front's match:
 	// the prefix map's account. Empty for every front that may never send
 	// a prefix across (an alias, a platform alias, a regional name, a
-	// catch-all, a non-PathFront route) and for a door call's cases 2 and 3
+	// catch-all, a non-PathFront route), except an exact fleet forward
+	// front's case 1 selection (isFleetForwardFront, #1722: it never
+	// selects across boxes, but its target's HA checks apply, so the
+	// target's identity is used), and for a door call's cases 2 and 3
 	// (a door call never selects across boxes). Kept on a verified hop's
 	// fallback. The login refusal and the HA identity (haRouteName) read it.
 	FrontAccount string
@@ -141,7 +144,7 @@ func (e *Edge) selectUpstream(r *http.Request, host, urlPath string) requestSele
 	shadowed := ok && !exact && mapped
 	if local && !shadowed {
 		sel := requestSelection{Up: up, OK: true, Prefix: prefix, Target: target, LocalTarget: true, Front: front, FrontOK: true, sameBoxUp: up, sameBoxOK: true}
-		if isFrontRoute(t, host, front) {
+		if isFrontRoute(t, host, front) || isFleetForwardFront(t, host, front) {
 			sel.FrontAccount = release.RouteAccount(front.route)
 		}
 		return sel
@@ -321,26 +324,8 @@ func (e *Edge) pathMatch(m map[string]upstream, host, urlPath string) (up upstre
 	if !hit {
 		return up, true, "", "", false, front
 	}
-	// m[target], not lookupIn(m, target): the TARGET is resolved exactly,
-	// while the host half above also accepts a one-label wildcard key. Every
-	// box derives the rows of every path-routed host (#186), so a target is
-	// any hostname a claim named in its own account: a route on this box, a
-	// route on another box (case 2, selectAcross), or nothing at all. A
-	// target missing from m is not local and falls through here to the
-	// host's own route. A target reachable ONLY through "*.parent" misses
-	// here too, and is never a target route on another box either
-	// (exactPathRoute is exact): the safe direction, deliberately.
-	tu, found := m[target]
-	if found {
-		// A platform-alias target is its instance (selectedEntry).
-		tu, found = selectedEntry(m, tu)
-	}
-	// The same-box guard, the one tenancy check case 1 adds to the 09-02
-	// answer: never an attached alias (whoever's route it names; a
-	// platform alias resolved to its instance's own entry above), and
-	// never a route in another account than the front's. Every route kind
-	// stays eligible here, unlike across boxes.
-	if !found || tu.alias || release.RouteAccount(tu.route) != release.RouteAccount(up.route) {
+	tu, local := sameBoxTarget(m, up, target)
+	if !local {
 		return up, true, prefix, target, false, front
 	}
 	// ONE HOP, deliberately: if tu itself carries a prefix map, it is NOT
@@ -350,6 +335,41 @@ func (e *Edge) pathMatch(m map[string]upstream, host, urlPath string) (up upstre
 	// publisher cannot express by pointing the prefix at the final target
 	// directly, and it would introduce a cycle to detect.
 	return tu, true, prefix, target, true, front
+}
+
+// sameBoxTarget is the same-box selection rule (case 1): the entry front's
+// prefix naming target selects on m, and whether it selects one. It is the
+// ONE rule dispatch (pathMatch) and cross-app purge authority (pathRoutesTo)
+// share (#1722, Paul 2026-12-06), so an app can purge pages under front's
+// hostname exactly when a prefix sends that hostname's traffic to it.
+//
+// m[target], not lookupIn(m, target): the TARGET is resolved exactly,
+// while the front's own lookup also accepts a one-label wildcard key. Every
+// box derives the rows of every path-routed host (#186), so a target is
+// any hostname a claim named in its own account: a route on this box, a
+// route on another box (case 2, selectAcross), or nothing at all. A
+// target missing from m is not local. A target reachable ONLY through
+// "*.parent" misses here too, and is never a target route on another box
+// either (exactPathRoute is exact): the safe direction, deliberately.
+//
+// The guard, the one tenancy check case 1 adds to the 09-02 answer: never
+// an attached alias (whoever's route it names; a platform alias is
+// resolved to its instance's own entry, selectedEntry), and never a route
+// in another account than the front's. Every route kind stays eligible,
+// unlike across boxes, except under a fleet forward front, which selects
+// only fleetFrontTarget.
+func sameBoxTarget(m map[string]upstream, front upstream, target string) (upstream, bool) {
+	tu, found := m[target]
+	if found {
+		tu, found = selectedEntry(m, tu)
+	}
+	if !found || tu.alias || release.RouteAccount(tu.route) != release.RouteAccount(front.route) {
+		return upstream{}, false
+	}
+	if fleetForwardEntry(front) && !fleetFrontTarget(tu) {
+		return upstream{}, false
+	}
+	return tu, true
 }
 
 // selectedEntry is the entry a target selected on m is dispatched under
@@ -393,6 +413,13 @@ func (e *Edge) selectAcross(t *routeTable, host, urlPath string, h pathHit, door
 		}
 		if _, here := t.hosts[h.target]; here {
 			// A local target pathMatch refused: same-box rules decided it.
+			return stay
+		}
+		if fleetForwardEntry(h.up) {
+			// A fleet forward host's prefix naming a route not on this
+			// box (#1722): the fleet edge holds the app's own map and
+			// routes it there, so this is not a refusal worth a log line.
+			// A forward row is never a front across boxes (PathFront).
 			return stay
 		}
 		return e.selectFromServedFront(t, host, h.up, h.prefix, h.target, stay)
@@ -439,6 +466,27 @@ func isFrontRoute(t *routeTable, host string, front upstream) bool {
 	_, exact := t.hosts[host]
 	return exact && !front.alias && !front.platformAlias && front.regional == regionalNone &&
 		front.route.Host == host && registry.PathFront(front.route)
+}
+
+// isFleetForwardFront is isFrontRoute's shape for an exact, admitted fleet
+// forward row (#1722): its prefix selects only hub-local targets (case 1),
+// and the selected target's region HA checks apply (haRouteName), as they
+// would to a direct request for it. Never a front across boxes.
+func isFleetForwardFront(t *routeTable, host string, front upstream) bool {
+	_, exact := t.hosts[host]
+	return exact && !front.alias && !front.platformAlias && front.regional == regionalNone &&
+		front.route.Host == host && fleetForwardEntry(front)
+}
+
+// fleetFrontTarget is whether tu may be selected by a fleet forward front's
+// prefix (#1722, Paul 2026-12-06): a route served on this box itself (never
+// another forward row, a link or anything else that leaves over a reverse
+// channel, which would carry the hostname down another fleet's tunnel), and
+// one with no password gate. A gated target stays the fleet's, so the hub
+// never puts up a login form or issues a gate cookie for a fleet hostname:
+// every login on one goes down the tunnel whole, as before #1722.
+func fleetFrontTarget(tu upstream) bool {
+	return !tu.viaTunnel && !tu.route.IsForward() && tu.route.Gate == ""
 }
 
 // selectForUnservedFront is case 3: this box does not serve host exactly
